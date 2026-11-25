@@ -79,6 +79,7 @@ resource %[1]q "test" {
   cluster_type      = %[3]q
   adopt_only        = var.adopt_only
   create_token      = var.create_token
+  on_create_timeout = "keep"
   display_name      = "acceptance"
   node_pool = {
     "gpu-workers" = { node_count = 2 }
@@ -536,7 +537,6 @@ func TestAccAdoptOnlyRecordsACreatingClusterBeforeDestroy(t *testing.T) {
 	t.Cleanup(func() { cancelAndRemoveFromFake(t, name) })
 	config := strings.Replace(adoptOnlyConfig(name), `"10m"`, `"1s"`, 1)
 	config = strings.Replace(config, `"acceptance"`, `"`+neverSettles+`"`, 1)
-	config = strings.Replace(config, "  timeouts {", "  on_create_timeout = \"keep\"\n  timeouts {", 1)
 	writeFile(t, filepath.Join(c.dir, "main.tf"), config)
 	out, ok := planAndApply(t, c, "create.tfplan")
 	if ok {

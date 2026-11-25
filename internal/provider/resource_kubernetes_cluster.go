@@ -644,6 +644,8 @@ func (r *clusterResource) Create(ctx context.Context, req resource.CreateRequest
 	// A 504 whose workflow start timed out names the cluster it persisted in
 	// `details[].metadata.clusterId`. That is the service's own answer to this
 	// request, so that cluster is recorded and waited out like a 201.
+	var acceptedCreate bool
+	timeoutID := timeoutMetadataID("clusterId")
 	create := convergingCreate{
 		key: key, kind: "cluster", what: "create the cluster", adoptOnly: plan.AdoptOnly.ValueBool(),
 		resourceName: ResourceName(clusterResourceSuffix),
@@ -657,6 +659,7 @@ func (r *clusterResource) Create(ctx context.Context, req resource.CreateRequest
 			if created.JSON201 != nil {
 				a.id, a.uid = created.JSON201.Id, uidOf(created.JSON201.Uid)
 			}
+			acceptedCreate = statusOf(a.resp)/100 == 2 || timeoutID(a.resp, a.body) == key.id
 			return a
 		},
 		lookup: func(ctx context.Context, id string) createLookup {
@@ -668,7 +671,7 @@ func (r *clusterResource) Create(ctx context.Context, req resource.CreateRequest
 				return createTokenOf(presentMap(got.JSON200.Tags)), uidOf(got.JSON200.Uid)
 			})
 		},
-		timeoutID: timeoutMetadataID("clusterId"),
+		timeoutID: timeoutID,
 		// Placing the hosted control plane, or an address pool, changed while
 		// the create ran. The contract says to retry the create.
 		retryOn:   []string{conflictVersion},
@@ -680,6 +683,10 @@ func (r *clusterResource) Create(ctx context.Context, req resource.CreateRequest
 		// A CI cancel or a job timeout interrupts the run. Tainted, the next
 		// apply would cancel and delete the cluster, so an opt-in keeps it.
 		keepInterrupt: keep || key.durableToken,
+		reportWait: func(_ *diag.Diagnostics, summary string, err error) {
+			// A durable token can match a cluster whose create had already succeeded.
+			reportClusterCreateWait(ctx, resp, keep, acceptedCreate || !key.durableToken, summary, err)
+		},
 		wait: func(ctx context.Context, id string) error {
 			if plan.AdoptOnly.ValueBool() {
 				return nil
@@ -776,6 +783,9 @@ func (r *clusterResource) Read(ctx context.Context, req resource.ReadRequest, re
 			resp.Diagnostics.Append(recordSSHAccess(ctx, resp.Private)...)
 		}
 		resp.Diagnostics.Append(recordFailed(ctx, resp.Private, state.State.ValueString(), state.failed)...)
+		if state.State.ValueString() == string(k0rdent.ClusterStateActive) && hasFailedCreate(ctx, req.Private) {
+			resp.Diagnostics.Append(recordFailedCreate(ctx, resp.Private, false)...)
+		}
 	}
 	if !found {
 		// Gone. Dropping it from state is the provider's call, not the
@@ -1390,17 +1400,21 @@ func (r *clusterResource) waitForSettled(ctx context.Context, target clusterTarg
 	read := r.reader(target, id)
 	events := &eventFollower{r: r, target: target, id: id}
 	var failed bool
-	var execution string
+	var execution, uid string
 	err := clusterStates.awaitSettled(ctx, r.meta.Wait, what, func(ctx context.Context) (*k0rdent.Cluster, *http.Response, []byte, error) {
 		body, resp, raw, err := read(ctx)
 		if body != nil {
 			failed = body.State != nil && *body.State == k0rdent.ClusterStateFailed
-			execution = executionOf(body)
+			execution, uid = executionOf(body), uidOf(body.Uid)
 		}
 		events.poll(ctx)
 		return body, resp, raw, err
 	})
-	return r.explainWait(ctx, target, id, err, failed, execution, events)
+	err = r.explainWait(ctx, target, id, err, failed, execution, events)
+	if failed && (refusedByPlatform(err) || failedWhenStopped(err)) {
+		return failedClusterWait{error: err, uid: uid}
+	}
+	return err
 }
 
 // waitForDeleted blocks until the cluster is gone, following the runtime

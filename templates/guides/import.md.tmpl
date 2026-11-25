@@ -263,6 +263,7 @@ resource "k0rdent_kubernetes_cluster" "test" {
   cluster_type      = "/v1/regions/us-texas-1/compute/cluster-types/gpu-training"
   adopt_only        = var.adopt_only
   create_token      = var.create_token
+  on_create_timeout = "keep"
   display_name      = "acceptance"
   node_pool = {
     "gpu-workers" = { node_count = 2 }
@@ -279,8 +280,9 @@ resource "k0rdent_kubernetes_cluster" "test" {
 }
 ```
 
-The postcondition requires an active cluster during normal applies and lets
-the adopt apply run during teardown even when the cluster isn't active.
+`on_create_timeout = "keep"` lets the provider record the UID and the last
+observed state without taint. The postcondition fails a normal apply if the
+cluster isn't active and lets the adopt apply record it before teardown.
 
 If an existing configuration managed the cluster without `for_each`, add this `moved` block once, using the cluster id as the key:
 
@@ -317,11 +319,23 @@ guards the subsequent destroy, which can cancel a create that's still running.
 A run interrupted while the create waits, such as by a CI cancel or a job
 timeout, saves the cluster untainted when `create_token` is set. Terraform
 still ends that run with `execution halted`. The next normal apply waits for
-the same cluster. An adopt-only apply records it without waiting. A row
-Terraform holds tainted, such as after a create the platform failed, is
-replaced instead: the adopt-only apply
-deletes the cluster and then fails with no cluster to adopt. Its plan warns
-about this before the apply.
+the same cluster. An adopt-only apply records it without waiting.
+
+When the platform fails a create, `keep` leaves the cluster untainted with
+its UID and `state = "failed"`. The provider warns with the platform reason
+and message, and the postcondition fails the normal apply. If the create
+waited through the provisional failure window and the cluster is still
+`failed`, the next normal plan replaces that UID. If the cluster recovers to
+`active` before the plan, the plan is empty. `on_failed = "keep"` prevents
+the automatic replacement. An adopt-only apply records a `failed` cluster
+without writing to it, including a token match after a runner died before
+saving state. The destroy then deletes that UID.
+
+Without `keep`, a failed create returns an error even when `create_token` is
+set. Terraform taints the row and keeps its UID and `failed` state. A normal
+retry plans to replace it. To remove it without creating again, plan a destroy
+directly. Don't apply an adopt-only plan that lists a replacement for a
+tainted row. Terraform would delete it before the provider can adopt it.
 
 If provenance changes between a saved plan and its apply, the import completes
 before the apply refuses it. No create or delete is sent. The failed apply

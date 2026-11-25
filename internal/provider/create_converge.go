@@ -495,6 +495,12 @@ func (c convergingCreate) namedOnTimeout(a createAnswer) string {
 // still read back, and the one the answer named may not be this
 // configuration's at all, so both are left for the operator to look at.
 func (c convergingCreate) addNamedAnother(diags *diag.Diagnostics, status int, named string) {
+	if c.key.durableToken {
+		diags.AddError("The platform named another cluster than the one this create sent",
+			redactDiagnosticText(fmt.Sprintf("The create sent cluster %q, and the platform answered %d naming %q. Nothing was recorded. Check which cluster exists, then plan again with the same `id`, scope and `create_token`.",
+				c.key.id, status, named)))
+		return
+	}
 	diags.AddError(
 		fmt.Sprintf("The platform named another %s than the one this create sent", c.kind),
 		redactDiagnosticText(fmt.Sprintf("The create sent %s %q, and the platform answered %d naming %q. "+
@@ -559,19 +565,18 @@ func (c convergingCreate) addNotOurs(diags *diag.Diagnostics, id string, l creat
 			"Most often that's an apply stopped before it could save state, such as a killed process or a lost " +
 			"CI runner. Another configuration that uses the same `id` leaves one too."
 	}
-	if c.key.durableToken {
-		likely += " To recover a run interrupted while creating this cluster, pass the same `create_token` " +
-			"it used, with the same `id`, `region`, and `project`. If those values don't belong to this " +
-			"interrupted run, don't adopt it."
-	}
 	detail := fmt.Sprintf("The create for %s %q %s. Reading it back found one this apply cannot "+
-		"show it created, since %s, so it is not taken over.%s\n\n"+
-		"If it is the one this configuration describes, import it, replacing <address> with this "+
-		"resource's address, such as %s.example:\n\n"+
-		"    terraform import <address> %s\n\n"+
-		"If another configuration or workspace manages it, choose another `id` for this one.",
-		c.kind, id, why, cannot, likely, c.resourceName, c.importID(id))
-	// The platform's own next step is left out: the import above is the one to take.
+		"show it created, since %s, so it is not taken over.%s\n\n", c.kind, id, why, cannot, likely)
+	if c.key.durableToken {
+		detail += "To recover a run interrupted while creating this cluster, pass the same `create_token` " +
+			"it used, with the same `id`, `region`, and `project`. Otherwise choose another `id`."
+	} else {
+		detail += fmt.Sprintf("If it is the one this configuration describes, import it, replacing <address> with this "+
+			"resource's address, such as %s.example:\n\n    terraform import <address> %s\n\n"+
+			"If another configuration or workspace manages it, choose another `id` for this one.",
+			c.resourceName, c.importID(id))
+	}
+	// The platform's next step might bypass the ownership check.
 	var apiErr *k0rdent.APIError
 	if a.resp != nil && errors.As(k0rdent.CheckResponse(a.resp, a.body), &apiErr) {
 		detail += "\n\n" + apiErrorDetailGuided(apiErr, false)
@@ -622,7 +627,9 @@ func (c convergingCreate) addUnconfirmed(diags *diag.Diagnostics, sendErr error,
 		detail += fmt.Sprintf("\n\nReading %q back to see whether it landed failed too: %s",
 			c.key.id, lookupErrorText(*l))
 	}
-	if c.key.generated {
+	if c.key.durableToken {
+		detail += "\n\nNothing is recorded. Plan again with the same `id`, `region`, `project`, and `create_token` so the next apply can recover the cluster if the create landed."
+	} else if c.key.generated {
 		detail += fmt.Sprintf("\n\nState records %q so that the next run reads it back rather than "+
 			"creating another. Terraform marks it tainted: if the next plan finds it and proposes to "+
 			"replace it, `terraform untaint` keeps it as it is.", c.key.id)

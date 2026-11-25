@@ -33,13 +33,15 @@ import (
 // Every request is recorded, and interrupt, when set, is called on the next
 // read.
 type slowPlatform struct {
-	t         *testing.T
-	id        string
-	body      map[string]any
-	mu        sync.Mutex
-	state     string // "" before the create and after the reap
-	requests  []string
-	interrupt func()
+	t                *testing.T
+	id               string
+	body             map[string]any
+	mu               sync.Mutex
+	state            string // "" before the create and after the reap
+	requests         []string
+	interrupt        func()
+	failCreate       bool
+	conflictOnCreate bool
 }
 
 func (p *slowPlatform) settle() { p.set("active") }
@@ -66,7 +68,15 @@ func (p *slowPlatform) serve() *httptest.Server {
 		ours := strings.HasSuffix(r.URL.Path, "/"+p.id)
 		switch {
 		case r.Method == http.MethodPost && !strings.HasSuffix(r.URL.Path, "/cancel"):
+			if p.conflictOnCreate && p.state != "" {
+				p.mu.Unlock()
+				writeTestError(p.t, w, http.StatusConflict, "already exists")
+				return
+			}
 			p.state = "creating"
+			if p.failCreate {
+				p.state = "failed"
+			}
 			var sent struct {
 				Tags map[string]any `json:"tags"`
 			}

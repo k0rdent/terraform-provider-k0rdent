@@ -90,8 +90,7 @@ func addAnotherObject(diags *diag.Diagnostics, kind, id, was, now string) {
 		fmt.Sprintf("The %s %q is another %s now", kind, id, kind),
 		fmt.Sprintf("This state's %s %q has uid %s. The platform's %s under that id has uid %s, so the one "+
 			"this state was for was deleted, and another was created under the same id. It was dropped from "+
-			"state rather than adopted, so Terraform won't change or delete it. To manage it from this "+
-			"configuration, import it.", kind, id, was, kind, now),
+			"state rather than adopted, so Terraform won't change or delete it.", kind, id, was, kind, now),
 	)
 }
 

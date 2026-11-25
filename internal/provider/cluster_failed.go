@@ -73,8 +73,10 @@ func onFailedSchemaAttribute() schema.StringAttribute {
 			"`description` can still change. With either value, an apply that pins another version of " +
 			"its ClusterType fails, changing nothing on the cluster, until `cluster_type` is set back to " +
 			"the version in `cluster_type_resolved`, as `cluster_type` says. The plan only warns, so " +
-			"`terraform destroy` still " +
-			"works. A cluster left `failed` by the `" +
+			"`terraform destroy` still works. A create that failed after the provisional window with " +
+			"`on_create_timeout = \"keep\"` is different: the next plan calls for replacement if it still " +
+			"reads `failed`, unless `on_failed = \"keep\"` or `adopt_only = true`. If it recovers to `active`, its create " +
+			"failure no longer triggers replacement. A cluster left `failed` by the `" +
 			ResourceName(clusterCancelOperationActionSuffix) + "` action plans nothing either way.\n\n" +
 			"Never sent to the platform.",
 	}
@@ -157,8 +159,12 @@ func planFailed(ctx context.Context, req resource.ModifyPlanRequest, resp *resou
 		return
 	}
 	f := lastFailed(ctx, req.Private)
+	kept := onFailed.ValueString() == failedKept
+	if !kept && !onFailed.IsUnknown() && planFailedCreateReplacement(ctx, req, resp, id.ValueString(), f) {
+		return
+	}
 	waits := waitsOnFailed(onFailed, f)
-	warnFailed(&resp.Diagnostics, id.ValueString(), f, onFailed.ValueString() == failedKept, window)
+	warnFailed(&resp.Diagnostics, id.ValueString(), f, kept, window)
 	if waits {
 		planWaitOn(ctx, req, resp, failedState)
 	}

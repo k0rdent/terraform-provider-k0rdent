@@ -22,7 +22,7 @@ func adoptOnlySchemaAttribute() schema.BoolAttribute {
 		MarkdownDescription: "Adopt an existing cluster by `create_token` without ever creating one. " +
 			"Requires a non-empty `create_token`. Use the `" + ResourceName(clusterDataSourceSuffix+"s") + "` lookup with import and " +
 			"resource `for_each`, as the recovery guide shows, so absence plans no managed instance. An exact " +
-			"match records the platform UID and current state, including `creating`. The apply doesn't " +
+			"match records the platform UID and current state, including `creating` and `failed`. The apply doesn't " +
 			"send platform writes or wait for an operation to settle. The plan keeps the observed values " +
 			"and warns about configured changes, including a different `cluster_type` version. " +
 			"Missing or different provenance is refused. A later destroy uses the recorded UID, so a " +
@@ -56,7 +56,9 @@ func createTokenSchemaAttribute() schema.StringAttribute {
 			"whitespace-only string is refused rather than silently reverting to a per-call token.\n\n" +
 			"A run interrupted while the create waits, such as by a CI cancel or a job timeout, records the " +
 			"cluster untainted with the last state it read, as `on_create_timeout = \"keep\"` does for a " +
-			"timeout. So the next apply waits for the same cluster rather than replacing it.\n\n" +
+			"timeout. So the next apply waits for the same cluster rather than replacing it. A failed create " +
+			"still errors and leaves the UID in tainted state unless `on_create_timeout = \"keep\"`. An " +
+			"adopt-only apply can record a matching `failed` cluster after a runner dies before saving state.\n\n" +
 			"This is proof of provenance, not a secret credential. The platform returns the tag on reads. " +
 			"Terraform passes the value to Create on each run but never writes it to plan or state. Use " +
 			"an ephemeral input variable so a saved plan's apply also receives it without persisting the " +

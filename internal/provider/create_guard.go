@@ -59,9 +59,6 @@ type existing struct {
 	id, state          string
 	// tagged is false for a kind with no tags to carry a create token.
 	tagged bool
-	// ours is true when its create token equals the configured
-	// `create_token`, so an apply that doesn't hold it adopts it.
-	ours bool
 	// busyNote follows what applying does to one still being built, when
 	// the kind can be told to wait for it instead.
 	busyNote string
@@ -77,10 +74,8 @@ func (e existing) warnDropped(diags *diag.Diagnostics) {
 		redactDiagnosticText(fmt.Sprintf("The refresh removed this state's %s %q, because the platform's %s "+
 			"with that name is another one, now `%s`. The configuration still has the name, so this plan "+
 			"creates it. `terraform destroy` finishes. `terraform apply` is refused when it plans again, and "+
-			"sends nothing. To manage the %s that's there, import it with `terraform import <address> %s`, "+
-			"replacing <address> with this resource's address, such as %s.example. Otherwise choose another "+
-			"`id`, or remove the resource from the configuration.",
-			e.kind, e.id, e.kind, e.state, e.kind, scopedImportID(e.target)(e.id), e.resourceName)))
+			"sends nothing. Choose another `id`, or remove the resource from the configuration.",
+			e.kind, e.id, e.kind, e.state)))
 }
 
 // refuse fails the plan for an object the platform already holds under the
@@ -125,25 +120,25 @@ func (e existing) refuseTokenMismatch(diags *diag.Diagnostics) {
 		"The platform reports %s %q as `%s`, and it carries no create token. This configuration supplied "+
 			"`create_token`, which must match exactly, so the provider won't adopt it. Nothing was recorded "+
 			"or deleted. If an interrupted run of this configuration created it, pass the same `create_token` "+
-			"that run used, with the same `id`, `region`, and `project`. If those values don't belong to "+
-			"that run, choose another `id`, or import the existing cluster deliberately with "+
-			"`terraform import <address> %s`. To replace it on purpose, set `allow_replace = true`.",
-		e.kind, e.id, e.state, scopedImportID(e.target)(e.id))))
+			"that run used, with the same `id`, `region`, and `project`. Otherwise choose another `id`.",
+		e.kind, e.id, e.state)))
 }
 
-// warnAdopt confirms the exact durable-token match before an apply records it.
-// The provider can't see taint, and a tainted row's replacement reaches it as
-// this same plan to create, so the text covers both.
-func (e existing) warnAdopt(diags *diag.Diagnostics) {
-	diags.AddAttributeWarning(path.Root("id"),
-		fmt.Sprintf("Adopting the existing %s %q", e.kind, e.id),
-		redactDiagnosticText(fmt.Sprintf("The platform reports %s %q as `%s`, with the exact `create_token` "+
-			"this configuration supplied. If this state doesn't hold it, the apply records its UID and state "+
-			"without waiting and sends no create request. If this state holds it tainted, Terraform replaces it: "+
-			"the apply deletes it first, cancelling anything still being built, and then fails with no %s to "+
-			"adopt. To keep a tainted %s, run `terraform untaint <address>` before planning, replacing <address> "+
-			"with this resource's address, such as %s.example.",
-			e.kind, e.id, e.state, e.kind, e.kind, e.resourceName)))
+// Terraform plans a tainted replacement with null prior state and no prior
+// private data, just like a new create. Only the listed action distinguishes them.
+func (e existing) warnTokenMatch(diags *diag.Diagnostics, adoptOnly bool) {
+	adopt := "If this plan lists a create for it, applying adopts it, records its UID and waits for it."
+	replace := "If it lists a replace, applying deletes it and creates it again."
+	if _, busy := inFlight[e.state]; busy {
+		replace = "If it lists a replace, applying cancels it and creates it again." + e.busyNote
+	}
+	if adoptOnly {
+		adopt = "If this plan lists a create for it, applying adopts it, records its UID and state without waiting, and sends no create request."
+		replace = "If it lists a replace, applying deletes it first and then fails because there's no cluster to adopt."
+	}
+	diags.AddAttributeWarning(path.Root("id"), fmt.Sprintf("The %s %q matches the configured create token", e.kind, e.id),
+		redactDiagnosticText(fmt.Sprintf("The platform reports %s %q as `%s`. Its create token equals the `create_token` this configuration supplied. %s %s",
+			e.kind, e.id, e.state, adopt, replace)))
 }
 
 // refuseAdopt rejects absent or different provenance during adopt-only,
@@ -189,16 +184,6 @@ func (e existing) warnReplacing(diags *diag.Diagnostics) {
 	if e.tagged {
 		origin = "It carries this provider's create token, so a Terraform apply made it."
 	}
-	if e.ours {
-		origin = "Its create token equals the `create_token` this configuration supplied."
-		notHeld = fmt.Sprintf("If this state doesn't hold it, as after a run killed before it saved state, the "+
-			"apply adopts it: the create finds it under the same token, records its UID and waits for it. "+
-			"Nothing is deleted. That's the usual case for a %s with this configuration's token.", e.kind)
-		if e.state == "failed" {
-			notHeld = "If this state doesn't hold it, the apply adopts it, then fails because it's `failed`, " +
-				"and Terraform keeps it tainted. Nothing is deleted."
-		}
-	}
 	if e.state == "failed" {
 		diags.AddAttributeWarning(path.Root("id"),
 			fmt.Sprintf("The %s %q failed: applying this plan replaces it if this state holds it", e.kind, e.id),
@@ -220,13 +205,6 @@ func (e existing) warnReplacing(diags *diag.Diagnostics) {
 			e.kind, e.id, verb)
 		does = fmt.Sprintf("applying this plan stops what the platform is still doing, deletes the %s, and "+
 			"creates it again.%s", e.kind, e.busyNote)
-		if e.ours {
-			summary = fmt.Sprintf("The %s %q is still being %s: applying this plan adopts it, or cancels it if "+
-				"this state holds it tainted", e.kind, e.id, verb)
-		}
-	} else if e.ours {
-		summary = fmt.Sprintf("The %s %q exists: applying this plan adopts it, or replaces it if this state "+
-			"holds it tainted", e.kind, e.id)
 	}
 	diags.AddAttributeWarning(path.Root("id"), summary, redactDiagnosticText(fmt.Sprintf(
 		"The platform reports %s %q as `%s`. %s If this state holds it tainted, as a create that stopped "+
@@ -346,27 +324,29 @@ func (r *clusterResource) refuseExisting(ctx context.Context, plan tfsdk.Plan, c
 		busyNote: " With `on_destroy_busy = \"wait\"`, it waits for the operation to finish instead of " +
 			"cancelling it.",
 	}
-	found.ours = token != "" && !configuredToken.IsNull() && !configuredToken.IsUnknown() &&
-		token == configuredToken.ValueString()
+	if token != "" && token == configuredToken.ValueString() {
+		found.warnTokenMatch(diags, adoptOnly.ValueBool())
+		return
+	}
 	if adoptOnly.ValueBool() {
-		if found.ours {
-			found.warnAdopt(diags)
+		found.refuseAdopt(diags, token, false)
+		return
+	}
+	if token == "" && got.JSON200.Uid != nil && wasDropped(id, got.JSON200.Uid.String()) {
+		found.warnDropped(diags)
+		return
+	}
+	if !configuredToken.IsNull() && !configuredToken.IsUnknown() {
+		if token == "" {
+			found.refuseTokenMismatch(diags)
 		} else {
-			// The guard only runs on a plan with no prior state.
-			found.refuseAdopt(diags, token, false)
+			diags.AddAttributeWarning(path.Root("id"), fmt.Sprintf("Cluster %q has a different create token", id),
+				"If this plan lists a create for it, applying refuses to adopt it. If it lists a replace, applying deletes the cluster first. Only apply a replacement if that's what you intend.")
 		}
 		return
 	}
 	if token != "" {
 		found.warnReplacing(diags)
-		return
-	}
-	if got.JSON200.Uid != nil && wasDropped(id, got.JSON200.Uid.String()) {
-		found.warnDropped(diags)
-		return
-	}
-	if !configuredToken.IsNull() && !configuredToken.IsUnknown() {
-		found.refuseTokenMismatch(diags)
 		return
 	}
 	found.refuse(diags)

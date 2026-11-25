@@ -93,7 +93,7 @@ func TestThePlanGuardAdoptsOnlyAnExactTokenMatch(t *testing.T) {
 	}{
 		"no token":      {tags: map[string]string{}, refused: true, wantInAll: "carries no create token"},
 		"another token": {tags: map[string]string{createTokenTag(): "another-run"}, refused: true, wantInAll: "create token differs"},
-		"match":         {tags: map[string]string{createTokenTag(): "wanted"}, wantInAll: "Adopting the existing cluster"},
+		"match":         {tags: map[string]string{createTokenTag(): "wanted"}, wantInAll: "matches the configured create token"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
@@ -122,11 +122,14 @@ func TestThePlanGuardAdoptsOnlyAnExactTokenMatch(t *testing.T) {
 func TestTheAdoptOnlyWarningCoversATaintedRow(t *testing.T) {
 	t.Parallel()
 	var diags diag.Diagnostics
-	existing{kind: "cluster", resourceName: ResourceName(clusterResourceSuffix), id: "c1", state: "creating"}.warnAdopt(&diags)
-	containsAll(t, "the adopt warning", diagText(diags),
-		"If this state doesn't hold it, the apply records its UID", "sends no create request",
-		"If this state holds it tainted, Terraform replaces it", "deletes it first", "no cluster to adopt",
-		"terraform untaint <address>")
+	existing{kind: "cluster", id: "c1", state: "creating"}.warnTokenMatch(&diags, true)
+	text := diagText(diags)
+	containsAll(t, "the adopt warning", text,
+		"If this plan lists a create for it, applying adopts it", "sends no create request",
+		"If it lists a replace, applying deletes it first", "no cluster to adopt")
+	if strings.Contains(text, "terraform untaint") || strings.Contains(text, "terraform import") {
+		t.Errorf("the adopt warning suggests manual recovery: %s", text)
+	}
 }
 
 // Adopt-only without a token is refused at plan, before any read. Without
@@ -206,19 +209,19 @@ func TestTheReplacingWarningSaysAMatchingTokenIsAdopted(t *testing.T) {
 		want, never  []string
 	}{
 		"match, creating": {token: "wanted", state: "creating",
-			want: []string{"applying this plan adopts it, or cancels it if this state holds it tainted",
-				"equals the `create_token` this configuration supplied", "the apply adopts it",
-				"records its UID and waits for it", "terraform untaint <address>"},
-			never: []string{"already exists", "terraform import"}},
+			want: []string{"If this plan lists a create for it, applying adopts it",
+				"equals the `create_token` this configuration supplied", "If it lists a replace, applying cancels it",
+				"records its UID and waits for it"},
+			never: []string{"already exists", "terraform import", "terraform untaint"}},
 		"match, active": {token: "wanted", state: "active",
-			want:  []string{"applying this plan adopts it, or replaces it if this state holds it tainted", "the apply adopts it"},
-			never: []string{"already exists"}},
+			want:  []string{"If this plan lists a create for it, applying adopts it", "If it lists a replace, applying deletes it"},
+			never: []string{"already exists", "terraform untaint"}},
 		"match, failed": {token: "wanted", state: "failed",
-			want:  []string{"the apply adopts it, then fails because it's `failed`"},
-			never: []string{"already exists"}},
+			want:  []string{"as `failed`", "If this plan lists a create for it, applying adopts it"},
+			never: []string{"already exists", "terraform untaint"}},
 		"another token": {token: "another-run", state: "creating",
-			want:  []string{"cancels it if this state holds it", "the create fails with \"already exists\"", "terraform import"},
-			never: []string{"adopts it"}},
+			want:  []string{"applying refuses to adopt it", "If it lists a replace"},
+			never: []string{"adopts it", "terraform import", "terraform untaint"}},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
@@ -269,7 +272,7 @@ func TestACreateTokenEqualToTheIDIsNotBlanked(t *testing.T) {
 	if !resp.Diagnostics.HasError() {
 		t.Fatalf("a cluster with another token was adopted:\n%s", text)
 	}
-	containsAll(t, "the refusal", text, `named "c1" already exists`, "terraform import <address> test/test/c1")
+	containsAll(t, "the refusal", text, `named "c1" already exists`, "pass the same `create_token`")
 	if strings.Contains(text, "[REDACTED]") {
 		t.Errorf("the refusal blanks the token's text:\n%s", text)
 	}

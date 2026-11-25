@@ -36,8 +36,14 @@ func onCreateTimeoutSchemaAttribute() schema.StringAttribute {
 			"without an error or taint. The next plan is an in-place update with `state` unknown, and its " +
 			"apply waits for the same cluster. If it settled between runs, the refresh reads `active` and " +
 			"the plan is empty.\n\n" +
-			"With `keep`, put a postcondition such as `condition = self.state == \"active\"` on the " +
-			"resource when a pipeline requires a ready cluster. The postcondition fails the timed-out run. " +
+			"When the platform fails a create, the provider records its UID and `state = \"failed\"`. Without " +
+			"`keep`, the create returns an error and Terraform taints the cluster. With `keep`, the provider " +
+			"warns and Terraform leaves it untainted. If the create waited through the failure window and the " +
+			"cluster is still `failed`, the next normal plan calls for replacement unless `on_failed = \"keep\"`. " +
+			"An adopt-only plan keeps it for a later " +
+			"destroy. A `create_token` alone doesn't change the failed create's error to a warning.\n\n" +
+			"With `keep`, use a postcondition such as `condition = self.state == \"active\"` when a pipeline " +
+			"requires a ready cluster. The postcondition fails the run when creation timed out or failed. " +
 			"On a retry while the cluster is still creating, `state` is unknown at plan, so the saved plan " +
 			"reaches its apply and waits.\n\n" +
 			"`keep` also covers a run that's interrupted while the create waits, such as by a CI cancel or a " +
