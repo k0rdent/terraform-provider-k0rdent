@@ -3,7 +3,7 @@ k0rdent_kubernetes_clusters
 ```
 
 ```release-note:enhancement
-resource/k0rdent_kubernetes_cluster: Add `on_create_timeout`. With `keep`, a create that reaches its timeout stays in state untainted, and the next apply waits for the same cluster
+resource/k0rdent_kubernetes_cluster: Add `on_create_timeout`. With `keep`, a create that reaches its timeout stays in state untainted, and the next apply waits for the same cluster. A failed create records its UID and stays untainted only with `keep`.
 ```
 
 ```release-note:enhancement
