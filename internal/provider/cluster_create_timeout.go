@@ -31,8 +31,8 @@ func onCreateTimeoutSchemaAttribute() schema.StringAttribute {
 		Validators: []validator.String{stringvalidator.OneOf(createTimeoutTaints, createTimeoutKeeps)},
 		MarkdownDescription: "What a create does when its wait reaches `timeouts.create`. `taint`, the " +
 			"default when unset, returns an error. Terraform keeps the cluster in state and taints it, so " +
-			"the next apply plans a replacement unless you run `terraform untaint` first. `keep` reads no " +
-			"state as ready: Create records the last lifecycle state the wait read, normally `creating`, " +
+			"the next apply plans a replacement. `keep` records the last lifecycle state the wait read, " +
+			"normally `creating`, " +
 			"without an error or taint. The next plan is an in-place update with `state` unknown, and its " +
 			"apply waits for the same cluster. If it settled between runs, the refresh reads `active` and " +
 			"the plan is empty.\n\n" +

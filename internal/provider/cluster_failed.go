@@ -65,7 +65,9 @@ func onFailedSchemaAttribute() schema.StringAttribute {
 		Optional:   true,
 		Validators: []validator.String{stringvalidator.OneOf(failedWaits, failedKept)},
 		MarkdownDescription: "What a plan does with a cluster the platform reports `failed`. `wait`, the " +
-			"default when unset, plans an update and warns with the platform's reason: the apply waits " +
+			"default when unset, plans replacement if a create used `on_create_timeout = \"keep\"`, waited " +
+			"through the provisional failure window, and the platform still reports that same UID `failed`. " +
+			"Otherwise `wait` plans an update and warns with the platform's reason: the apply waits " +
 			"up to " + shortDuration(DefaultProvisionalFailureWindow) + " for the platform to bring the " +
 			"cluster back to `active`, and fails, deleting nothing, if it doesn't. `keep` warns and plans " +
 			"nothing, for a cluster you keep as it is, such as one whose upgrade failed: the platform " +
@@ -73,10 +75,8 @@ func onFailedSchemaAttribute() schema.StringAttribute {
 			"`description` can still change. With either value, an apply that pins another version of " +
 			"its ClusterType fails, changing nothing on the cluster, until `cluster_type` is set back to " +
 			"the version in `cluster_type_resolved`, as `cluster_type` says. The plan only warns, so " +
-			"`terraform destroy` still works. A create that failed after the provisional window with " +
-			"`on_create_timeout = \"keep\"` is different: the next plan calls for replacement if it still " +
-			"reads `failed`, unless `on_failed = \"keep\"` or `adopt_only = true`. If it recovers to `active`, its create " +
-			"failure no longer triggers replacement. A cluster left `failed` by the `" +
+			"`terraform destroy` still works. Recovery to `active` clears the create failure. An adopt-only " +
+			"plan doesn't replace a failed create. A cluster left `failed` by the `" +
 			ResourceName(clusterCancelOperationActionSuffix) + "` action plans nothing either way.\n\n" +
 			"Never sent to the platform.",
 	}
@@ -148,7 +148,7 @@ func waitsOnFailed(onFailed types.String, f failedRead) bool {
 // planFailed warns about a cluster the refresh read `failed`, and plans the
 // update that waits for it unless it's kept or cancelled. It runs from
 // ModifyPlan next to planResume, before the check for a plan with no change.
-func planFailed(ctx context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse, window time.Duration) {
+func (r *clusterResource) planFailed(ctx context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse, window time.Duration) {
 	if req.State.Raw.IsNull() || resp.Plan.Raw.IsNull() || priorState(ctx, req.State) != failedState {
 		return
 	}
@@ -160,7 +160,7 @@ func planFailed(ctx context.Context, req resource.ModifyPlanRequest, resp *resou
 	}
 	f := lastFailed(ctx, req.Private)
 	kept := onFailed.ValueString() == failedKept
-	if !kept && !onFailed.IsUnknown() && planFailedCreateReplacement(ctx, req, resp, id.ValueString(), f) {
+	if !kept && !onFailed.IsUnknown() && r.planFailedCreateReplacement(ctx, req, resp) {
 		return
 	}
 	waits := waitsOnFailed(onFailed, f)

@@ -40,7 +40,7 @@ type slowPlatform struct {
 	state            string // "" before the create and after the reap
 	requests         []string
 	interrupt        func()
-	failCreate       bool
+	createState      string
 	conflictOnCreate bool
 }
 
@@ -74,8 +74,8 @@ func (p *slowPlatform) serve() *httptest.Server {
 				return
 			}
 			p.state = "creating"
-			if p.failCreate {
-				p.state = "failed"
+			if p.createState != "" {
+				p.state = p.createState
 			}
 			var sent struct {
 				Tags map[string]any `json:"tags"`

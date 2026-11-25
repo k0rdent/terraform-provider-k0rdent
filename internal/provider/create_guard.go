@@ -68,14 +68,19 @@ type existing struct {
 // refresh just removed from state, because it holds the id. Refused, the
 // plan would stop `terraform destroy`, which runs it first. An apply plans
 // again in a new process, where the guard refuses, so nothing is sent.
-func (e existing) warnDropped(diags *diag.Diagnostics) {
+func (e existing) warnDropped(diags *diag.Diagnostics, importAdvice bool) {
+	next := "Choose another `id`, or remove the resource from the configuration."
+	if importAdvice {
+		next = fmt.Sprintf("To manage the %s that's there, import it with `terraform import <address> %s`, "+
+			"replacing <address> with this resource's address, such as %s.example. Otherwise choose another "+
+			"`id`, or remove the resource from the configuration.", e.kind, scopedImportID(e.target)(e.id), e.resourceName)
+	}
 	diags.AddAttributeWarning(path.Root("id"),
 		fmt.Sprintf("Another %s has the name %q", e.kind, e.id),
 		redactDiagnosticText(fmt.Sprintf("The refresh removed this state's %s %q, because the platform's %s "+
 			"with that name is another one, now `%s`. The configuration still has the name, so this plan "+
 			"creates it. `terraform destroy` finishes. `terraform apply` is refused when it plans again, and "+
-			"sends nothing. Choose another `id`, or remove the resource from the configuration.",
-			e.kind, e.id, e.kind, e.state)))
+			"sends nothing. %s", e.kind, e.id, e.kind, e.state, next)))
 }
 
 // refuse fails the plan for an object the platform already holds under the
@@ -324,6 +329,11 @@ func (r *clusterResource) refuseExisting(ctx context.Context, plan tfsdk.Plan, c
 		busyNote: " With `on_destroy_busy = \"wait\"`, it waits for the operation to finish instead of " +
 			"cancelling it.",
 	}
+	if configuredToken.IsUnknown() {
+		diags.AddAttributeWarning(path.Root("id"), fmt.Sprintf("The create token for cluster %q isn't known at plan time", id),
+			"If this plan lists a create for it, applying requires the original token before it can adopt. If it lists a replace, applying deletes the cluster first.")
+		return
+	}
 	if token != "" && token == configuredToken.ValueString() {
 		found.warnTokenMatch(diags, adoptOnly.ValueBool())
 		return
@@ -333,10 +343,10 @@ func (r *clusterResource) refuseExisting(ctx context.Context, plan tfsdk.Plan, c
 		return
 	}
 	if token == "" && got.JSON200.Uid != nil && wasDropped(id, got.JSON200.Uid.String()) {
-		found.warnDropped(diags)
+		found.warnDropped(diags, configuredToken.IsNull())
 		return
 	}
-	if !configuredToken.IsNull() && !configuredToken.IsUnknown() {
+	if !configuredToken.IsNull() {
 		if token == "" {
 			found.refuseTokenMismatch(diags)
 		} else {

@@ -2,6 +2,7 @@ package provider
 
 import (
 	"context"
+	"encoding/json"
 	"maps"
 	"net/http"
 	"strings"
@@ -19,7 +20,7 @@ func TestFailedClusterCreateWarnsOnlyWithKeep(t *testing.T) {
 		for _, token := range []string{"", "durable-token"} {
 			t.Run(mode+"/"+token, func(t *testing.T) {
 				platform := hardwarePlatform(t, "cluster")
-				platform.failCreate = true
+				platform.createState = "failed"
 				platform.body["stateReason"] = "INSUFFICIENT_CAPACITY"
 				platform.body["stateMessage"] = "no hosts available"
 				set := map[string]tftypes.Value{}
@@ -65,6 +66,23 @@ func TestFailedClusterCreateWarnsOnlyWithKeep(t *testing.T) {
 				}
 				if mode == "keep" {
 					checkKeptCreatePlans(t, run, platform, refreshed, private, token != "")
+					platform.settle()
+					if got := run.plan(refreshed, private); len(got.replace) != 0 {
+						t.Error("a plan without refresh replaced a platform cluster that recovered")
+					}
+					platform.set("failed")
+					platform.body["stateReason"] = "CANCELLED"
+					cancelled, cancelledPrivate := run.read(refreshed, private)
+					if got := run.plan(cancelled, cancelledPrivate); len(got.replace) != 0 {
+						t.Error("a cancelled cluster's plan replaced it")
+					}
+					platform.body["stateReason"] = "INSUFFICIENT_CAPACITY"
+					oldUID := platform.body["uid"]
+					platform.body["uid"] = "00000000-0000-4000-8000-00000000000b"
+					if got := run.plan(refreshed, private); len(got.replace) != 0 {
+						t.Error("the plan replaced a cluster with a different UID")
+					}
+					platform.body["uid"] = oldUID
 				}
 				platform.settle()
 				active, private := run.read(refreshed, private)
@@ -100,6 +118,72 @@ func TestFailedClusterCreateWarnsOnlyWithKeep(t *testing.T) {
 		refreshed, private := run.read(adopted.state, adopted.private)
 		if got := run.plan(refreshed, private); len(got.replace) != 0 || stateOf(t, got.state) != "(known after apply)" {
 			t.Error("the next plan should wait for the adopted cluster without replacing it")
+		}
+	})
+	t.Run("a cancelled create doesn't set a failed create mark", func(t *testing.T) {
+		platform := hardwarePlatform(t, "cluster")
+		platform.createState = "failed"
+		platform.body["stateReason"] = "CANCELLED"
+		run := hardwareRun(t, "cluster", platform, map[string]tftypes.Value{
+			onCreateTimeoutAttribute: tftypes.NewValue(tftypes.String, "keep"),
+		}, map[string]string{"create": "5s"})
+		null := tftypes.NewValue(run.obj, nil)
+		cancelled := run.apply(context.Background(), null, run.plan(null, nil))
+		if errs := diagnosticErrors(cancelled.diags); len(errs) != 0 || stateOf(t, cancelled.state) != "failed" {
+			t.Fatalf("the cancelled create didn't record failed state without an error: %v", errs)
+		}
+		var marks map[string]json.RawMessage
+		if err := json.Unmarshal(cancelled.private, &marks); err != nil {
+			t.Fatal(err)
+		}
+		if _, marked := marks[failedCreateKey]; marked {
+			t.Error("the cancelled create set the failed-create mark")
+		}
+	})
+	t.Run("a successful replacement carries no failed create mark", func(t *testing.T) {
+		platform := hardwarePlatform(t, "cluster")
+		platform.createState = "failed"
+		run := hardwareRun(t, "cluster", platform, map[string]tftypes.Value{
+			onCreateTimeoutAttribute: tftypes.NewValue(tftypes.String, "keep"),
+		}, map[string]string{"create": "5s"})
+		null := tftypes.NewValue(run.obj, nil)
+		first := run.apply(context.Background(), null, run.plan(null, nil))
+		refreshed, private := run.read(first.state, first.private)
+		replace := run.plan(refreshed, private)
+		if len(replace.replace) != 1 {
+			t.Fatal("failed cluster didn't plan replacement")
+		}
+		var prior map[string][]byte
+		if err := json.Unmarshal(replace.private, &prior); err != nil || len(prior[failedCreateKey]) == 0 {
+			t.Fatalf("the replacement lost the prior failed-create mark: %v", err)
+		}
+		prior[failedCreateKey] = []byte(`"00000000-0000-4000-8000-00000000000b"`)
+		wrongMarker, err := json.Marshal(prior)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := run.plan(refreshed, wrongMarker); len(got.replace) != 0 {
+			t.Error("a mark for the wrong UID allowed replacement")
+		}
+		platform.reap()
+		platform.body["uid"] = "00000000-0000-4000-8000-00000000000b"
+		platform.createState = "active"
+		create := run.plan(null, replace.private)
+		second := run.apply(context.Background(), null, create)
+		if errs := diagnosticErrors(second.diags); len(errs) != 0 || stateOf(t, second.state) != "active" {
+			t.Fatalf("the replacement didn't complete: %v", errs)
+		}
+		var marks map[string]json.RawMessage
+		if err := json.Unmarshal(second.private, &marks); err != nil {
+			t.Fatal(err)
+		}
+		if _, stale := marks[failedCreateKey]; stale {
+			t.Error("the replacement inherited the failed-create mark")
+		}
+		platform.set("failed")
+		later, private := run.read(second.state, second.private)
+		if got := run.plan(later, private); len(got.replace) != 0 || stateOf(t, got.state) != "(known after apply)" {
+			t.Error("a failure after successful replacement should plan a wait without another replacement")
 		}
 	})
 }

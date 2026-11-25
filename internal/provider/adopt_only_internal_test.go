@@ -222,6 +222,9 @@ func TestTheReplacingWarningSaysAMatchingTokenIsAdopted(t *testing.T) {
 		"another token": {token: "another-run", state: "creating",
 			want:  []string{"applying refuses to adopt it", "If it lists a replace"},
 			never: []string{"adopts it", "terraform import", "terraform untaint"}},
+		"unknown token": {token: "another-run", state: "creating",
+			want:  []string{"isn't known at plan time", "requires the original token", "If it lists a replace"},
+			never: []string{"terraform import", "terraform untaint"}},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
@@ -235,7 +238,11 @@ func TestTheReplacingWarningSaysAMatchingTokenIsAdopted(t *testing.T) {
 			}
 			r := &clusterResource{meta: testClusterMeta(t, api.serve().URL, time.Minute)}
 			s := testClusterState(t, "c1", "/v1/regions/test/compute/cluster-types/test")
-			if d := s.SetAttribute(context.Background(), path.Root(createTokenAttribute), types.StringValue("wanted")); d.HasError() {
+			configured := types.StringValue("wanted")
+			if name == "unknown token" {
+				configured = types.StringUnknown()
+			}
+			if d := s.SetAttribute(context.Background(), path.Root(createTokenAttribute), configured); d.HasError() {
 				t.Fatal(d)
 			}
 			var diags diag.Diagnostics

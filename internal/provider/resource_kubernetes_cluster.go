@@ -529,7 +529,7 @@ func (r *clusterResource) ModifyPlan(ctx context.Context, req resource.ModifyPla
 	if r.meta != nil {
 		window = r.meta.Wait.ProvisionalFailureWindow
 	}
-	planFailed(ctx, req, resp, window)
+	r.planFailed(ctx, req, resp, window)
 	// A normal resume must not turn omitted metadata into a computed value.
 	planUnconfiguredClusterMetadata(ctx, req, resp)
 	// resp.Plan, not req.Plan: the scope has just been resolved into it.
@@ -700,7 +700,7 @@ func (r *clusterResource) Create(ctx context.Context, req resource.CreateRequest
 			}
 			if plan.AdoptOnly.ValueBool() {
 				if held, same := heldObject(ctx, resp.Private, m.uid); !same {
-					addAnotherObject(&diags, "cluster", id, held, m.uid)
+					addAnotherObject(&diags, "cluster", id, held, m.uid, false)
 					diags.AddError("The cluster changed during adoption", "Plan again before adopting this cluster. Nothing was changed on the platform.")
 					return m, false, diags
 				}
@@ -748,7 +748,8 @@ func (r *clusterResource) Read(ctx context.Context, req resource.ReadRequest, re
 	if resp.Diagnostics.HasError() {
 		return
 	}
-	if found && !refreshedOwnObject(ctx, req.Private, resp, "cluster", prior.ID.ValueString(), state.uid) {
+	if found && !refreshedOwnObjectWithAdvice(ctx, req.Private, resp, "cluster", prior.ID.ValueString(), state.uid,
+		prior.OnCreateTimeout.ValueString() != createTimeoutKeeps && !prior.AdoptOnly.ValueBool()) {
 		return
 	}
 	if found && prior.ClusterType.IsNull() {
@@ -783,8 +784,8 @@ func (r *clusterResource) Read(ctx context.Context, req resource.ReadRequest, re
 			resp.Diagnostics.Append(recordSSHAccess(ctx, resp.Private)...)
 		}
 		resp.Diagnostics.Append(recordFailed(ctx, resp.Private, state.State.ValueString(), state.failed)...)
-		if state.State.ValueString() == string(k0rdent.ClusterStateActive) && hasFailedCreate(ctx, req.Private) {
-			resp.Diagnostics.Append(recordFailedCreate(ctx, resp.Private, false)...)
+		if state.State.ValueString() == string(k0rdent.ClusterStateActive) && failedCreateUID(ctx, req.Private) != "" {
+			resp.Diagnostics.Append(recordFailedCreate(ctx, resp.Private, "")...)
 		}
 	}
 	if !found {
@@ -1400,19 +1401,19 @@ func (r *clusterResource) waitForSettled(ctx context.Context, target clusterTarg
 	read := r.reader(target, id)
 	events := &eventFollower{r: r, target: target, id: id}
 	var failed bool
-	var execution, uid string
+	var execution, uid, reason string
 	err := clusterStates.awaitSettled(ctx, r.meta.Wait, what, func(ctx context.Context) (*k0rdent.Cluster, *http.Response, []byte, error) {
 		body, resp, raw, err := read(ctx)
 		if body != nil {
 			failed = body.State != nil && *body.State == k0rdent.ClusterStateFailed
-			execution, uid = executionOf(body), uidOf(body.Uid)
+			execution, uid, reason = executionOf(body), uidOf(body.Uid), reasonString(body.StateReason)
 		}
 		events.poll(ctx)
 		return body, resp, raw, err
 	})
 	err = r.explainWait(ctx, target, id, err, failed, execution, events)
 	if failed && (refusedByPlatform(err) || failedWhenStopped(err)) {
-		return failedClusterWait{error: err, uid: uid}
+		return failedClusterWait{error: err, uid: uid, reason: reason}
 	}
 	return err
 }
