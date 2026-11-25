@@ -33,9 +33,17 @@ cleanup() {
   local pid
   for pid in ${pids[@]+"${pids[@]}"}; do kill "$pid" 2>/dev/null || true; done
 }
+runner_pid=
+stop_runner() {
+  if [ -n "$runner_pid" ]; then
+    kill -TERM "$runner_pid" 2>/dev/null || true
+    wait "$runner_pid" || true
+  fi
+  exit "$1"
+}
 trap cleanup EXIT
-trap 'exit 130' INT
-trap 'exit 143' TERM
+trap 'stop_runner 130' INT
+trap 'stop_runner 143' TERM
 
 if [ "$mode" = fake ]; then
   go build -o "$work/fakeapi" ./internal/tools/fakeapi
@@ -53,4 +61,6 @@ pids+=("$SERVER_PID")
 . "$work/backend.env"
 export TF_HTTP_PASSWORD="$STATE_BACKEND_PASSWORD" TF_CLI_CONFIG_FILE="$work/terraform.rc"
 export TF_IN_AUTOMATION=1 TF_INPUT=0 CHECKPOINT_DISABLE=1
-python3 -B "$REPO/scripts/lib/pipeline_check.py" "$mode" "$work" "$(command -v "$TF_BIN")" "$@"
+python3 -B "$REPO/scripts/lib/pipeline_check.py" "$mode" "$work" "$(command -v "$TF_BIN")" "$@" &
+runner_pid=$!
+wait "$runner_pid"

@@ -2,6 +2,7 @@
 
 import argparse
 import base64
+from contextlib import contextmanager
 import json
 import os
 from pathlib import Path
@@ -32,6 +33,7 @@ CASES = {
     8: "Refuse a missing or wrong token",
     9: "Move the singleton to the keyed address",
     10: "Delete while creation is still running",
+    11: "Create fails",
 }
 
 
@@ -160,7 +162,6 @@ def module_config(plain=False):
     module = module.replace('  display_name      = "acceptance"', '  display_name      = var.display_name')
     module = re.sub(r'  node_pool = \{\n.*?\n  \}', '  node_pool = var.node_pool', module, count=1, flags=re.S)
     module = module.replace('    create = "10m"', '    create = var.create_timeout')
-    module = module.replace('  timeouts {', '  on_create_timeout = "keep"\n  timeouts {')
     if plain:
         begin = module.index('data "k0rdent_kubernetes_clusters"')
         end = module.index('resource "k0rdent_kubernetes_cluster"', begin)
@@ -416,11 +417,13 @@ class Run:
         self.env["TF_VAR_adopt_only"] = "true"
         start = len(self.rec.rows)
         out, plan = self.plan("adopt")
-        self.apply("adopt")
+        require(actions(plan) in ([], [["update"]]), "The adopt plan didn't keep the cluster.")
+        applied, _ = self.apply("adopt")
+        require_no_manual_recovery(out + "\n" + applied)
         self.no_write(start)
         return out, plan
 
-    def destroy(self, expected=1):
+    def destroy(self, expected=1, uid=None):
         if not self.state():
             require(expected == 0, "The delete flow lost the managed cluster before destroy.")
             self.record("- Destroy skipped because Terraform state had no managed instances.")
@@ -428,7 +431,13 @@ class Run:
         require(expected != 0, "The delete flow would destroy a cluster it doesn't own.")
         _, plan = self.plan("destroy", "-destroy")
         require(actions(plan) == [["delete"]], "The destroy plan didn't delete exactly one cluster.")
-        self.apply("destroy")
+        if uid is not None:
+            require(changes(plan)[0]["change"]["before"]["uid"] == uid,
+                    f"The destroy plan didn't target UID {uid}.")
+            self.record(f"- Destroy plan targets UID `{uid}`.")
+        applied, _ = self.apply("destroy")
+        if uid is not None:
+            require_no_manual_recovery(applied)
         require(not self.state(), "Destroy left a managed instance in Terraform state.")
         self.require_gone()
 
@@ -553,7 +562,7 @@ def lost_runner(run):
     require(not run.state(), "Terraform recorded the cluster before the kill.")
     run.reclaim_backend_lock()
     out, _ = run.plan("recover")
-    require("apply adopts it" in " ".join(out.replace("│", " ").split()),
+    require("If this plan lists a create for it, applying adopts it" in plan_text(out),
             "The recovery plan didn't describe token adoption.")
     run.apply("recover")
     after_recovery = len(run.rec.rows)
@@ -654,7 +663,7 @@ def wrong_provenance(run):
             run.env["TF_VAR_adopt_only"] = "true"
             start = len(run.rec.rows)
             out, _ = run.plan("adopt", want=1)
-            text = " ".join(out.replace("│", " ").split())
+            text = plan_text(out)
             why = "its create token differs" if wrong else "it carries no create token"
             require(why in text and "pass the original `create_token`" in text and "choose another `id`" in text,
                     "The refusal didn't name the provenance problem and the way out.")
@@ -704,9 +713,135 @@ def delete_while_creating(run):
     run.creates(1)
 
 
+def plan_text(out):
+    return " ".join(out.replace("│", " ").split())
+
+
+@contextmanager
+def capacity_blocker(run):
+    if run.land.mode != "live" or os.environ.get("PIPELINE_FAILED_CREATE_BLOCKER", "1") == "0":
+        yield
+        return
+    name = run.name + "-b"
+    path = run.land.collection + "/" + name
+    token = uuid.uuid4().hex
+    payload = {"id": name, "displayName": name, "clusterType": run.env["TF_VAR_cluster_type"],
+               "nodePools": [{"id": pool, "nodeCount": value["node_count"]}
+                             for pool, value in json.loads(run.env["TF_VAR_node_pool"]).items()],
+               "tags": {TAG: token}}
+    run.api("GET", path, expected=(404,))
+    try:
+        run.api("POST", run.land.collection, payload, (200, 201, 202))
+        wait_for_blocker(run, path, token, remove=False)
+        yield
+    finally:
+        wait_for_blocker(run, path, token, remove=True)
+
+
+def wait_for_blocker(run, path, token, remove):
+    deadline = time.monotonic() + run.land.deadline
+    while time.monotonic() < deadline:
+        current = run.api("GET", path, expected=(200, 404))
+        if current is None:
+            require(remove, "The live capacity blocker disappeared.")
+            return
+        require((current.get("tags") or {}).get(TAG) == token, "The capacity blocker no longer belongs to this run.")
+        state = current.get("state")
+        if not remove:
+            require(state != "failed", "The live capacity blocker failed to create.")
+            if state == "active":
+                run.record(f"- Capacity blocker UID: `{current['uid']}`.")
+                return
+        elif state in ("creating", "updating"):
+            execution = (current.get("operation") or {}).get("executionId")
+            if execution:
+                run.api("POST", path + "/cancel", {"executionId": execution}, (200, 202, 204, 404, 409))
+        elif state not in ("deleting", "deleted"):
+            run.api("DELETE", path, expected=(200, 202, 204, 404, 409))
+        time.sleep(1)
+    raise Failure("The live capacity blocker didn't " + ("reach 404." if remove else "become active."))
+
+
+def require_no_manual_recovery(out):
+    text = plan_text(out)
+    require(not any(command in text for command in ("terraform untaint", "terraform import", "terraform state rm")),
+            "The failed-create flow advised manual state recovery.")
+
+
+def fail_create(run):
+    if run.land.mode == "fake":
+        run.env["TF_VAR_display_name"] = "fake-create-fails"
+    with capacity_blocker(run):
+        run.plan("fail")
+        out, _ = run.apply("fail", want=1)
+        row = run.observe()
+        uid = row["uid"]
+        run.owned.add(uid)
+        require(row["state"] == "failed", "The platform didn't settle the create as failed.")
+        if run.land.mode == "live" and os.environ.get("PIPELINE_FAILED_CREATE_BLOCKER", "1") != "0":
+            require(row.get("stateReason") == "INSUFFICIENT_CAPACITY", "The blocked create didn't fail for capacity.")
+        errors = re.findall(r"Error: [^\n]+", out)
+        require(errors == ["Error: Resource postcondition failed"] and POSTCONDITION in out
+                and "Warning: The platform failed the cluster create" in out
+                and row.get("stateReason") and row["stateReason"] in out,
+                "The apply didn't warn with the platform reason and fail only on the active postcondition.")
+        require_no_manual_recovery(out)
+        run.check_state(uid, "failed")
+        return uid
+
+
+def retry_failed_create(run, uid):
+    run.env["TF_VAR_display_name"] = run.name
+    start = len(run.rec.rows)
+    out, plan = run.plan("replace")
+    require(actions(plan) == [["delete", "create"]] and changes(plan)[0]["change"]["before"]["uid"] == uid,
+            "The retry didn't plan to replace the failed UID.")
+    require(uid in out and "after its create failed" in plan_text(out), "The retry didn't warn which UID it replaces.")
+    run.record(f"- Replacement plan targets UID `{uid}`.")
+    require_no_manual_recovery(out)
+    run.no_write(start)
+    out, _ = run.apply("replace")
+    require_no_manual_recovery(out)
+    writes = [(method, path) for method, path, _ in run.writes(start)]
+    require(writes == [("DELETE", run.path), ("POST", run.land.collection)],
+            "The replacement didn't delete the old cluster before creating a new one.")
+    new = run.observe()
+    require(new["uid"] != uid and new["state"] == "active", "The replacement didn't reach active with a new UID.")
+    run.owned.add(new["uid"])
+    run.check_state(new["uid"])
+    return new["uid"]
+
+
+def failed_create(run):
+    for suffix, retry in (("-d", False), ("-r", True)):
+        run.suffix = suffix
+        run.record("\n### " + ("Replace the failed create, then destroy" if retry else "Adopt and destroy the failed create"))
+        before = run.create_count()
+        fixtures = run.fixture_creates
+        run.configure()
+        try:
+            uid = fail_create(run)
+            if retry:
+                uid = retry_failed_create(run, uid)
+            start = len(run.rec.rows)
+            run.adopt()
+            require(not any(path == run.path + "/runtime/events" for _, path, _ in run.rec.rows[start:]),
+                    "Adopting a failed create waited on an operation.")
+            run.check_state(uid, "active" if retry else "failed")
+            require(run.observe()["uid"] == uid, "The adoption changed the platform UID.")
+            run.destroy(uid=uid)
+            run.api("GET", run.path, expected=(404,))
+            count = run.create_count() - before - (run.fixture_creates - fixtures)
+            require(count == (2 if retry else 1), f"The recorder saw {count} pipeline create requests.")
+            run.record(f"- Pipeline create requests: {count}. No untaint, import command, or state edit ran.")
+            run.verify_backend()
+        finally:
+            run.cleanup()
+
+
 SCENARIOS = (lambda r: timeout_retry(r, True), lambda r: timeout_retry(r, False), lost_runner,
              refused_version, reused_name, normal_delete, absent_delete, wrong_provenance, migrate_address,
-             delete_while_creating)
+             delete_while_creating, failed_create)
 
 
 def run_case(land, work, tf, number, log):
@@ -717,7 +852,7 @@ def run_case(land, work, tf, number, log):
     with run.rec:
         try:
             SCENARIOS[number - 1](run)
-            if number != 8:
+            if number not in (8, 11):
                 run.verify_backend()
         except Exception as error:
             if getattr(run, "cleanup_ready", False) and number != 8:
@@ -733,7 +868,12 @@ def run_case(land, work, tf, number, log):
             run.cleanup()
 
 
+def interrupted(signum, _):
+    raise SystemExit(128 + signum)
+
+
 def main():
+    signal.signal(signal.SIGTERM, interrupted)
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("mode", choices=("fake", "live"))
     parser.add_argument("work", type=Path)
