@@ -645,7 +645,7 @@ func (r *clusterResource) Create(ctx context.Context, req resource.CreateRequest
 	// A 504 whose workflow start timed out names the cluster it persisted in
 	// `details[].metadata.clusterId`. That is the service's own answer to this
 	// request, so that cluster is recorded and waited out like a 201.
-	var acceptedCreate bool
+	var observed clusterCreateObservation
 	timeoutID := timeoutMetadataID("clusterId")
 	create := convergingCreate{
 		key: key, kind: "cluster", what: "create the cluster", adoptOnly: plan.AdoptOnly.ValueBool(),
@@ -659,8 +659,11 @@ func (r *clusterResource) Create(ctx context.Context, req resource.CreateRequest
 			a := createAnswer{resp: created.HTTPResponse, body: created.Body}
 			if created.JSON201 != nil {
 				a.id, a.uid = created.JSON201.Id, uidOf(created.JSON201.Uid)
+				if a.id == "" || a.id == key.id {
+					observed.see(*created.JSON201)
+				}
 			}
-			acceptedCreate = statusOf(a.resp)/100 == 2 || timeoutID(a.resp, a.body) == key.id
+			observed.createdHere = statusOf(a.resp)/100 == 2 || timeoutID(a.resp, a.body) == key.id
 			return a
 		},
 		lookup: func(ctx context.Context, id string) createLookup {
@@ -669,6 +672,7 @@ func (r *clusterResource) Create(ctx context.Context, req resource.CreateRequest
 				return createLookup{err: err}
 			}
 			return lookupFrom(got.HTTPResponse, got.Body, got.JSON200 != nil, func() (string, string) {
+				observed.see(*got.JSON200)
 				return createTokenOf(presentMap(got.JSON200.Tags)), uidOf(got.JSON200.Uid)
 			})
 		},
@@ -678,51 +682,9 @@ func (r *clusterResource) Create(ctx context.Context, req resource.CreateRequest
 		retryOn:   []string{conflictVersion},
 		retryWait: r.meta.Wait,
 	}
-	keep := plan.OnCreateTimeout.ValueString() == createTimeoutKeeps
-	created, found := createFinish[clusterModel]{
-		operation: "createCluster", target: target, keepTimeout: keep,
-		// A CI cancel or a job timeout interrupts the run. Tainted, the next
-		// apply would cancel and delete the cluster, so an opt-in keeps it.
-		keepInterrupt: keep || key.durableToken,
-		reportWait: func(_ *diag.Diagnostics, summary string, err error) {
-			// A durable token can match a cluster whose create had already succeeded.
-			reportClusterCreateWait(ctx, resp, keep, acceptedCreate || !key.durableToken, summary, err)
-		},
-		wait: func(ctx context.Context, id string) error {
-			if plan.AdoptOnly.ValueBool() {
-				return nil
-			}
-			return r.waitForSettled(ctx, target, id, "the cluster to finish creating")
-		},
-		read: func(ctx context.Context, id string) (clusterModel, bool, diag.Diagnostics) {
-			m, found, diags := r.read(ctx, target, id, plan)
-			if !found || diags.HasError() {
-				return m, found, diags
-			}
-			if plan.AdoptOnly.ValueBool() {
-				if held, same := heldObject(ctx, resp.Private, m.uid); !same {
-					addAnotherObject(&diags, "cluster", id, held, m.uid, false)
-					diags.AddError("The cluster changed during adoption", "Plan again before adopting this cluster. Nothing was changed on the platform.")
-					return m, false, diags
-				}
-			}
-			// The platform registers the keys as credentials: read back the
-			// references it made, which state holds from here on.
-			users, reported, d := r.readSSHAccess(ctx, target, id, m.SSHAccess)
-			diags.Append(d...)
-			// A read that races the create and reports none says nothing.
-			if reported && (!noSSHUsers(users) || noSSHUsers(m.SSHAccess)) {
-				m.SSHAccess = users
-			}
-			m.SSHAccess = sshAccessWithoutUnknownCredentials(ctx, m.SSHAccess, &diags)
-			return m, found, diags
-		},
-	}.run(ctx, create, req.Plan, &resp.State, resp.Private, &resp.Diagnostics)
+	r.finishClusterCreate(ctx, create, target, req.Plan, plan, &observed, resp)
 	if resp.Diagnostics.HasError() {
 		keepDestroySettings(ctx, plan, &resp.State, &resp.Diagnostics)
-	}
-	if found {
-		resp.Diagnostics.Append(recordUID(ctx, resp.Private, created.uid)...)
 	}
 	// Recorded whenever the cluster is in state, tainted included, since the
 	// create carried the users either way.
@@ -1399,7 +1361,10 @@ func clusterStateFrom(ctx context.Context, c k0rdent.Cluster, prior clusterModel
 // runtime event log does: see explainFailure. That covers every wait on a
 // cluster, a create's, a scale's and each upgrade step's alike.
 func (r *clusterResource) waitForSettled(ctx context.Context, target clusterTarget, id, what string) error {
-	read := r.reader(target, id)
+	return r.waitForCluster(ctx, target, id, what, r.reader(target, id))
+}
+
+func (r *clusterResource) waitForCluster(ctx context.Context, target clusterTarget, id, what string, read stateRead[k0rdent.Cluster]) error {
 	events := &eventFollower{r: r, target: target, id: id}
 	var failed bool
 	var execution, uid, reason string

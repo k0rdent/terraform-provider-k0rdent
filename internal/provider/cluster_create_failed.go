@@ -62,7 +62,7 @@ type failedClusterWait struct {
 
 func (e failedClusterWait) Unwrap() error { return e.error }
 
-func reportClusterCreateWait(ctx context.Context, resp *resource.CreateResponse, keep, createdHere bool, summary string, err error) {
+func reportClusterCreateWait(ctx context.Context, resp *resource.CreateResponse, keep, createdHere, afterReady bool, summary string, err error) {
 	var failed failedClusterWait
 	if !errors.As(err, &failed) {
 		addWaitError(&resp.Diagnostics, summary, err)
@@ -89,7 +89,7 @@ func reportClusterCreateWait(ctx context.Context, resp *resource.CreateResponse,
 	switch {
 	case failed.reason == string(k0rdent.StateReasonCANCELLED):
 		next = "The next plan keeps it as cancelled."
-	case createdHere && !failedWhenStopped(err):
+	case createdHere && !afterReady && !failedWhenStopped(err):
 		resp.Diagnostics.Append(recordFailedCreate(ctx, resp.Private, uid)...)
 		next = "The next plan replaces it if it still reads `failed`, unless `on_failed` is `keep` or the plan is adopt-only."
 	}

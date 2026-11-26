@@ -323,6 +323,12 @@ timeout, saves the cluster untainted when `create_token` is set. Terraform
 still ends that run with `execution halted`. The next normal apply waits for
 the same cluster. An adopt-only apply records it without waiting.
 
+If the create has a cluster UID and a wait or readback fails, `keep` records
+that UID untainted and warns. The postcondition fails the normal apply. If the
+last read was `active`, the warning reports it and Terraform leaves `state`
+unset until a refresh confirms readiness. A refusal before the create is
+accepted still fails with a provider error.
+
 When the platform fails a create, `keep` leaves the cluster untainted with
 its UID and `state = "failed"`. The provider warns with the platform reason
 and message, and the postcondition fails the normal apply. If the create

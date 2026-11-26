@@ -1,0 +1,180 @@
+package provider
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"net/http"
+
+	"github.com/hashicorp/terraform-plugin-framework/diag"
+	"github.com/hashicorp/terraform-plugin-framework/path"
+	"github.com/hashicorp/terraform-plugin-framework/resource"
+	"github.com/hashicorp/terraform-plugin-framework/tfsdk"
+	"github.com/hashicorp/terraform-plugin-framework/types"
+
+	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent"
+)
+
+type clusterCreateObservation struct {
+	uid, state  string
+	createdHere bool
+}
+
+func (o *clusterCreateObservation) see(c k0rdent.Cluster) {
+	if uid := uidOf(c.Uid); o.uid == "" {
+		o.uid = uid
+	}
+	if state := stateString(c.State); state != "" {
+		o.state = state
+	}
+}
+
+func (o *clusterCreateObservation) record(ctx context.Context, resp *resource.CreateResponse) {
+	if o.uid == "" {
+		return
+	}
+	resp.Diagnostics.Append(resp.State.SetAttribute(ctx, path.Root("uid"), types.StringValue(o.uid))...)
+	resp.Diagnostics.Append(recordUID(ctx, resp.Private, o.uid)...)
+}
+
+func (r *clusterResource) finishClusterCreate(ctx context.Context, create convergingCreate, target clusterTarget, plan tfsdk.Plan, model clusterModel, observed *clusterCreateObservation, resp *resource.CreateResponse) {
+	outcome, made, ds := create.run(ctx)
+	resp.Diagnostics.Append(ds...)
+	if outcome == createAdoptAbsent {
+		addAdoptAbsent(&resp.Diagnostics, create)
+		return
+	}
+	if outcome == createFailed {
+		return
+	}
+	keep := model.OnCreateTimeout.ValueString() == createTimeoutKeeps
+	if !create.adoptOnly && !observed.createdHere && create.key.durableToken && !keep && observed.state == failedState {
+		resp.Diagnostics.AddError("The cluster matching the create token is already failed",
+			"Nothing was recorded or deleted. Set `adopt_only = true` with `on_create_timeout = \"keep\"` to record it before a destroy, or set `on_create_timeout = \"keep\"` to retain it on a normal apply.")
+		return
+	}
+	resp.Diagnostics.Append(recordUnconfirmed(ctx, plan, &resp.State, made.id)...)
+	setCreatedScope(ctx, target, &resp.State, &resp.Diagnostics)
+	observed.record(ctx, resp)
+	if resp.Diagnostics.HasError() || outcome == createUnconfirmed {
+		return
+	}
+	if !create.adoptOnly {
+		err := r.waitForCluster(ctx, target, made.id, "the cluster to finish creating", observed.read(r.reader(target, made.id)))
+		observed.record(ctx, resp)
+		if err != nil {
+			observed.reportWait(ctx, resp, create.key, keep, err)
+			return
+		}
+	}
+	r.finishClusterReadback(ctx, target, made.id, model, observed, resp)
+}
+
+func (o *clusterCreateObservation) read(read stateRead[k0rdent.Cluster]) stateRead[k0rdent.Cluster] {
+	return func(ctx context.Context) (*k0rdent.Cluster, *http.Response, []byte, error) {
+		got, httpResp, raw, err := read(ctx)
+		if got != nil {
+			if o.differentUID(uidOf(got.Uid)) {
+				return nil, httpResp, raw, errors.New("the cluster UID changed while the create waited")
+			}
+			o.see(*got)
+		}
+		return got, httpResp, raw, err
+	}
+}
+
+func (o *clusterCreateObservation) differentUID(uid string) bool {
+	return o.uid != "" && uid != "" && uid != o.uid
+}
+
+func (o *clusterCreateObservation) reportWait(ctx context.Context, resp *resource.CreateResponse, key createKey, keep bool, err error) {
+	var failed failedClusterWait
+	switch {
+	case errors.As(err, &failed):
+		reportClusterCreateWait(ctx, resp, keep, o.createdHere || !key.durableToken, false, clusterCreateWaitSummary, err)
+	case stillRunning(err) && !failedWhenStopped(err) && (keep || waitInterrupted(err) && key.durableToken):
+		keepStoppedCreate(ctx, "cluster", ResourceName(clusterResourceSuffix), o.uid, &resp.State, err, &resp.Diagnostics)
+	case keep && o.uid != "":
+		var ds diag.Diagnostics
+		addWaitError(&ds, clusterCreateWaitSummary, err)
+		o.warnUnconfirmed(ctx, resp, ds)
+	case stillRunning(err) && !failedWhenStopped(err):
+		addCreateStillRunning(&resp.Diagnostics, "cluster", ResourceName(clusterResourceSuffix), err, true)
+	default:
+		addWaitError(&resp.Diagnostics, clusterCreateWaitSummary, err)
+	}
+}
+
+const clusterCreateWaitSummary = "The cluster did not become active"
+
+func (r *clusterResource) finishClusterReadback(ctx context.Context, target clusterTarget, id string, plan clusterModel, observed *clusterCreateObservation, resp *resource.CreateResponse) {
+	got, found, ds := r.readCreatedCluster(ctx, target, id, plan, observed)
+	adopt := plan.AdoptOnly.ValueBool()
+	keep := plan.OnCreateTimeout.ValueString() == createTimeoutKeeps
+	if !adopt && found && got.State.ValueString() == failedState {
+		observed.record(ctx, resp)
+		reportClusterCreateWait(ctx, resp, keep, observed.createdHere, true, clusterCreateWaitSummary, failedClusterWait{
+			error: fmt.Errorf("the cluster reads `failed`%s", got.failed.Detail), uid: got.uid, reason: got.failed.Reason,
+		})
+		return
+	}
+	if !found && !ds.HasError() {
+		ds.AddError("The new cluster could not be read back", fmt.Sprintf("`createCluster` reported %q as created but reading it answered 404.", id))
+	}
+	if !adopt && found && !ds.HasError() && got.State.ValueString() != string(k0rdent.ClusterStateActive) {
+		ds.AddError(clusterCreateWaitSummary, fmt.Sprintf("The cluster readback reports %q.", got.State.ValueString()))
+	}
+	if ds.HasError() && !adopt && keep && observed.uid != "" {
+		observed.warnUnconfirmed(ctx, resp, ds)
+		return
+	}
+	resp.Diagnostics.Append(ds...)
+	if !ds.HasError() {
+		resp.Diagnostics.Append(resp.State.Set(ctx, &got)...)
+		observed.record(ctx, resp)
+	}
+}
+
+func (r *clusterResource) readCreatedCluster(ctx context.Context, target clusterTarget, id string, plan clusterModel, observed *clusterCreateObservation) (clusterModel, bool, diag.Diagnostics) {
+	m, found, ds := r.read(ctx, target, id, plan)
+	if observed.differentUID(m.uid) {
+		ds.AddError("The cluster UID changed before readback", "Plan again to read the original cluster. Nothing was deleted.")
+		return clusterModel{}, false, ds
+	}
+	if !found {
+		return m, false, ds
+	}
+	if observed.uid == "" {
+		observed.uid = m.uid
+	}
+	if state := m.State.ValueString(); state != "" {
+		observed.state = state
+	}
+	if ds.HasError() {
+		return m, true, ds
+	}
+	users, reported, d := r.readSSHAccess(ctx, target, id, m.SSHAccess)
+	ds.Append(d...)
+	if reported && (!noSSHUsers(users) || noSSHUsers(m.SSHAccess)) {
+		m.SSHAccess = users
+	}
+	m.SSHAccess = sshAccessWithoutUnknownCredentials(ctx, m.SSHAccess, &ds)
+	return m, true, ds
+}
+
+func (o *clusterCreateObservation) warnUnconfirmed(ctx context.Context, resp *resource.CreateResponse, ds diag.Diagnostics) {
+	o.record(ctx, resp)
+	last := "The platform hasn't reported a lifecycle state."
+	if o.state != "" {
+		last = fmt.Sprintf("The last observed lifecycle state was `%s`.", o.state)
+	}
+	// Stale readiness must not satisfy an active postcondition.
+	if o.state != "" && o.state != string(k0rdent.ClusterStateActive) {
+		resp.Diagnostics.Append(resp.State.SetAttribute(ctx, path.Root("state"), types.StringValue(o.state))...)
+	}
+	for _, d := range ds.Errors() {
+		resp.Diagnostics.AddWarning("Could not confirm the cluster after create", redactDiagnosticText(d.Summary()+": "+d.Detail())+
+			"\n\n"+last+" State records the cluster UID untainted. Nothing was deleted. Plan again to refresh it. Use a `self.state == \"active\"` postcondition to fail the run when readiness isn't confirmed.")
+	}
+	resp.Diagnostics.Append(ds.Warnings()...)
+}

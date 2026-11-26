@@ -765,12 +765,7 @@ func (f createFinish[M]) run(ctx context.Context, create convergingCreate, plan 
 	outcome, made, createDiags := create.run(ctx)
 	diags.Append(createDiags...)
 	if outcome == createAdoptAbsent {
-		diags.AddError(
-			fmt.Sprintf("No %s to adopt", create.kind),
-			fmt.Sprintf("There is no %s %q in the configured region and project. Nothing was created or "+
-				"recorded. Drive the managed resource's `for_each` from `"+ResourceName(clusterDataSourceSuffix+"s")+
-				"`, as the recovery guide shows, so absence plans no managed instance instead.", create.kind, create.key.id),
-		)
+		addAdoptAbsent(diags, create)
 		return none, false
 	}
 	if outcome == createFailed {
@@ -832,6 +827,15 @@ func (f createFinish[M]) run(ctx context.Context, create convergingCreate, plan 
 	}
 	diags.Append(state.Set(ctx, &got)...)
 	return got, true
+}
+
+func addAdoptAbsent(diags *diag.Diagnostics, create convergingCreate) {
+	diags.AddError(
+		fmt.Sprintf("No %s to adopt", create.kind),
+		fmt.Sprintf("There is no %s %q in the configured region and project. Nothing was created or "+
+			"recorded. Drive the managed resource's `for_each` from `"+ResourceName(clusterDataSourceSuffix+"s")+
+			"`, as the recovery guide shows, so absence plans no managed instance instead.", create.kind, create.key.id),
+	)
 }
 
 // pause waits before the nth resend of a create that lost a race.

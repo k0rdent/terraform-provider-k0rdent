@@ -40,8 +40,11 @@ func onCreateTimeoutSchemaAttribute() schema.StringAttribute {
 			"`keep`, the create returns an error and Terraform taints the cluster. With `keep`, the provider " +
 			"warns and Terraform leaves it untainted. If the create waited through the failure window and the " +
 			"cluster is still `failed`, the next normal plan calls for replacement unless `on_failed = \"keep\"`. " +
-			"An adopt-only plan keeps it for a later " +
-			"destroy. A `create_token` alone doesn't change the failed create's error to a warning.\n\n" +
+			"An adopt-only plan keeps it for a later destroy. A `create_token` alone doesn't change a failed create's error to a warning. " +
+			"If the create finds a token-matched cluster that's already `failed`, it needs `keep` to record it.\n\n" +
+			"When a create has a UID but the wait or readback can't confirm the outcome, `keep` records that UID " +
+			"and warns. It records the last known state unless that state was `active`. In that case it leaves `state` " +
+			"unset so a stale observation can't satisfy an active postcondition. A create rejected before acceptance still errors.\n\n" +
 			"With `keep`, use a postcondition such as `condition = self.state == \"active\"` when a pipeline " +
 			"requires a ready cluster. The postcondition fails the run when creation timed out or failed. " +
 			"On a retry while the cluster is still creating, `state` is unknown at plan, so the saved plan " +
