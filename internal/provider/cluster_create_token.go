@@ -20,7 +20,9 @@ func adoptOnlySchemaAttribute() schema.BoolAttribute {
 	return schema.BoolAttribute{
 		Optional: true,
 		MarkdownDescription: "Adopt an existing cluster by `create_token` without ever creating one. " +
-			"Requires a non-empty `create_token`. Use the `" + ResourceName(clusterDataSourceSuffix+"s") + "` lookup with import and " +
+			"Requires a non-empty `create_token` and `on_create_timeout = \"keep\"`. The no-write apply " +
+			"requires an untainted row or no prior state. `keep` leaves a failed create untainted. " +
+			"Use the `" + ResourceName(clusterDataSourceSuffix+"s") + "` lookup with import and " +
 			"resource `for_each`, as the recovery guide shows, so absence plans no managed instance. An exact " +
 			"match records the platform UID and current state, including `creating` and `failed`. The apply doesn't " +
 			"send platform writes or wait for an operation to settle. The plan keeps the observed values " +

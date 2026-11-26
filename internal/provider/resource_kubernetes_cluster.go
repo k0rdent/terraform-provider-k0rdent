@@ -34,13 +34,14 @@ import (
 )
 
 var (
-	_ resource.Resource                 = (*clusterResource)(nil)
-	_ resource.ResourceWithConfigure    = (*clusterResource)(nil)
-	_ resource.ResourceWithImportState  = (*clusterResource)(nil)
-	_ resource.ResourceWithIdentity     = (*clusterResource)(nil)
-	_ resource.ResourceWithModifyPlan   = (*clusterResource)(nil)
-	_ resource.ResourceWithUpgradeState = (*clusterResource)(nil)
-	_ resource.ResourceWithMoveState    = (*clusterResource)(nil)
+	_ resource.Resource                   = (*clusterResource)(nil)
+	_ resource.ResourceWithConfigure      = (*clusterResource)(nil)
+	_ resource.ResourceWithImportState    = (*clusterResource)(nil)
+	_ resource.ResourceWithIdentity       = (*clusterResource)(nil)
+	_ resource.ResourceWithModifyPlan     = (*clusterResource)(nil)
+	_ resource.ResourceWithUpgradeState   = (*clusterResource)(nil)
+	_ resource.ResourceWithMoveState      = (*clusterResource)(nil)
+	_ resource.ResourceWithValidateConfig = (*clusterResource)(nil)
 )
 
 // clusterResourceSuffix is this resource's half of its Terraform name. The

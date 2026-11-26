@@ -293,8 +293,10 @@ moved {
 }
 ```
 
-Set `adopt_only = true`, keep the same cluster id, token, region and project,
-then apply once before the normal destroy:
+Keep `on_create_timeout = "keep"` on the resource from the first create.
+Terraform refuses an adopt-only plan without `keep`. Set `adopt_only = true`,
+keep the same cluster id, token, region and project, then apply once before
+the normal destroy:
 
 ```bash
 terraform init
@@ -334,8 +336,10 @@ saving state. The destroy then deletes that UID.
 Without `keep`, a failed create returns an error even when `create_token` is
 set. Terraform taints the row and keeps its UID and `failed` state. A normal
 retry plans to replace it. To remove it without creating again, plan a destroy
-directly. Don't apply an adopt-only plan that lists a replacement for a
-tainted row. Terraform would delete it before the provider can adopt it.
+directly. A no-write adopt apply needs an untainted row or no prior state.
+Turning on `keep` after a failure doesn't clear an existing taint. Don't apply
+an adopt-only plan that lists a replacement. Terraform hides taint from the
+provider and would delete the cluster before the provider can adopt it.
 
 If provenance changes between a saved plan and its apply, the import completes
 before the apply refuses it. No create or delete is sent. The failed apply

@@ -13,6 +13,20 @@ import (
 	"github.com/hashicorp/terraform-plugin-go/tftypes"
 )
 
+func (r *clusterResource) ValidateConfig(ctx context.Context, req resource.ValidateConfigRequest, resp *resource.ValidateConfigResponse) {
+	if !isAdoptOnly(ctx, req.Config) {
+		return
+	}
+	var timeout types.String
+	resp.Diagnostics.Append(req.Config.GetAttribute(ctx, path.Root(onCreateTimeoutAttribute), &timeout)...)
+	if resp.Diagnostics.HasError() || timeout.IsUnknown() || timeout.ValueString() == createTimeoutKeeps {
+		return
+	}
+	resp.Diagnostics.AddAttributeError(path.Root(onCreateTimeoutAttribute), "Adopt-only requires keeping failed creates",
+		"Set `on_create_timeout = \"keep\"` when `adopt_only = true`. Without keep, a failed create can leave the row tainted. "+
+			"Terraform hides taint from the provider, so an adopt plan can tell Terraform to delete and create the cluster instead of adopting it.")
+}
+
 func isAdoptOnly(ctx context.Context, config tfsdk.Config) bool {
 	if config.Schema == nil || config.Raw.IsNull() {
 		return false

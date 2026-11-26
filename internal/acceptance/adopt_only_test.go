@@ -155,6 +155,53 @@ func requireNoManagedResourceState(t *testing.T, c *cliRun) {
 	}
 }
 
+func TestAccAdoptOnlyRequiresKeep(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name, adopt, timeout string
+		wantExit             int
+	}{
+		{name: "unset timeout", adopt: "var.adopt_only", wantExit: 1},
+		{name: "taint", adopt: "var.adopt_only", timeout: `"taint"`, wantExit: 1},
+		{name: "keep", adopt: "var.adopt_only", timeout: `"keep"`},
+		{name: "false", adopt: "false"},
+		{name: "unset adopt"},
+		{name: "unknown timeout", adopt: "var.adopt_only", timeout: `terraform_data.input.id == "pending" ? "keep" : "taint"`},
+		{name: "unknown adopt", adopt: `terraform_data.input.id == "pending"`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			c := newCLIRun(t)
+			c.addEnv("TF_VAR_adopt_only", "true")
+			c.addEnv("TF_VAR_create_token", "adopt-requires-keep-token")
+			config := `
+variable "adopt_only" {
+  type = bool
+}
+
+resource "terraform_data" "input" {}
+` + createTokenConfig("acc-adopt-only-requires-keep", "")
+			args := "  create_token      = var.create_token"
+			settings := args
+			if tc.adopt != "" {
+				settings += "\n  adopt_only        = " + tc.adopt
+			}
+			if tc.timeout != "" {
+				settings += "\n  on_create_timeout = " + tc.timeout
+			}
+			c.write(strings.Replace(config, args, settings, 1))
+			out, code := c.runCode("plan", "-out=adopt.tfplan")
+			if code != tc.wantExit {
+				t.Fatalf("plan exited %d, want %d:\n%s", code, tc.wantExit, out)
+			}
+			if code == 1 {
+				mustSay(t, "the plan refusal", out, `on_create_timeout = "keep"`,
+					"Terraform hides taint from the provider", "delete and create")
+			}
+		})
+	}
+}
+
 func TestAccKubernetesClusterAdoptOnlyAbsentIsNoop(t *testing.T) { //nolint:paralleltest // it counts creates shared fake serves
 	const name = "acc-adopt-only-absent"
 	c := newCLIRun(t)
@@ -206,7 +253,8 @@ func TestAccKubernetesClusterAdoptOnlyWithoutImportSendsNoCreate(t *testing.T) {
 	uid := fakeUID(t, path)
 	c := newCLIRun(t)
 	c.addEnv("TF_VAR_create_token", token)
-	config := strings.Replace(createTokenConfig(name, ""), "  create_token      = var.create_token", "  create_token      = var.create_token\n  adopt_only        = true", 1)
+	config := strings.Replace(createTokenConfig(name, ""), "  create_token      = var.create_token",
+		"  create_token      = var.create_token\n  adopt_only        = true\n  on_create_timeout = \"keep\"", 1)
 	config = strings.Replace(config, `"fake-creates-slowly"`, `"`+neverSettles+`"`, 1)
 	config = strings.Replace(config, `"10m"`, `"1s"`, 1)
 	c.write(config)
@@ -644,7 +692,7 @@ func TestAccKubernetesClusterAdoptOnlyMismatchWithAllowReplaceIsRefused(t *testi
 	c := newCLIRun(t)
 	c.addEnv("TF_VAR_create_token", "wanted-token")
 	config := strings.Replace(createTokenConfig(name, ""), "  create_token      = var.create_token",
-		"  create_token      = var.create_token\n  adopt_only        = true\n  allow_replace     = true", 1)
+		"  create_token      = var.create_token\n  adopt_only        = true\n  on_create_timeout = \"keep\"\n  allow_replace     = true", 1)
 	config = strings.Replace(config, `display_name      = "fake-creates-slowly"`, `display_name      = "acceptance"`, 1)
 	c.write(config)
 	path := clusterAPIPath(name)
