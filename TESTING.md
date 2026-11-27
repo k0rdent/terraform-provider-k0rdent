@@ -278,10 +278,18 @@ configuration can't gain capacity between runs. Enabling the blocker with
 that only when the landscape can fail the first create in each variant and let
 the retry succeed without reserving capacity first.
 
-The fake always runs both variants. Live runs skip `Resume with a missing UID`
-and `Resume without lifecycle state`, reporting one line for each. Those
-scenarios need fake markers and response fixtures, which a real platform
-can't provide.
+The fake always runs both variants. Its replacement variant uses byte-identical
+HCL and the same `TF_VAR_*` inputs for the failed create and retry. Any input
+change fails the case. Two fake-only scenarios then cover a kept create whose
+UID or lifecycle state isn't confirmed: each must resume in place without a
+write, retain the untainted row and refuse readiness until the held UID and
+lifecycle state return. Additional fake response fixtures cover identity loss
+at refresh and apply, remote metadata drift, destroy absence and a later
+operation's execution ID.
+
+Live runs skip `Resume with a missing UID` and `Resume without lifecycle state`,
+reporting one line for each. Those scenarios need fake markers and response
+fixtures, which a real platform can't provide.
 
 ### `make walkthrough-test` and `make walkthrough-api-test`
 
