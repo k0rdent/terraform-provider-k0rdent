@@ -285,10 +285,7 @@ func TestACreateTokenEqualToTheIDIsNotBlanked(t *testing.T) {
 	}
 }
 
-// What the warning says of a `failed` cluster with this configuration's token,
-// run: the create's 409 finds it under the same token and adopts it, its wait
-// fails on `failed`, and the error with state set is what Terraform taints.
-func TestAFailedClusterWithTheTokenIsAdoptedThenFails(t *testing.T) {
+func TestAlreadyFailedTokenMatchIsRefusedBeforeStateWithoutKeep(t *testing.T) {
 	t.Parallel()
 	api := newClusterAPI(t)
 	api.tags["c1"] = map[string]string{createTokenTag(): "wanted"}
@@ -307,10 +304,10 @@ func TestAFailedClusterWithTheTokenIsAdoptedThenFails(t *testing.T) {
 	(&clusterResource{meta: meta}).Create(context.Background(),
 		resource.CreateRequest{Plan: tfsdk.Plan(s), Config: tfsdk.Config(s)}, &resp)
 	text := diagText(resp.Diagnostics)
-	if !resp.Diagnostics.HasError() || resp.State.Raw.IsNull() {
-		t.Fatalf("want an error with the cluster in state, got state null = %v:\n%s", resp.State.Raw.IsNull(), text)
+	if !resp.Diagnostics.HasError() || !resp.State.Raw.IsNull() {
+		t.Fatalf("want an error without writing state, got state null = %v:\n%s", resp.State.Raw.IsNull(), text)
 	}
-	containsAll(t, "the create", text, "its create token matches", "did not become active")
+	containsAll(t, "the create", text, "matching the create token is already failed", `adopt_only = true`, `on_create_timeout = "keep"`)
 	if len(api.sent) != 1 {
 		t.Errorf("%d creates sent, want one", len(api.sent))
 	}
