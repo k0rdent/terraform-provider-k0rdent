@@ -39,7 +39,7 @@ func onCreateTimeoutSchemaAttribute() schema.StringAttribute {
 			"When the platform fails a create, the provider records its UID and `state = \"failed\"`. Without " +
 			"`keep`, the create returns an error and Terraform taints the cluster. With `keep`, the provider " +
 			"warns and Terraform leaves it untainted. After the failure window, the next normal plan calls for " +
-			"replacement only if the same UID and create execution still report `failed` and `on_failed` isn't `keep`. " +
+			"replacement only if the same UID and create execution still report `failed`, the operation completion time is unchanged, and `on_failed` isn't `keep`. " +
 			"An adopt-only plan keeps it for a later destroy. A `create_token` alone doesn't change a failed create's error to a warning. " +
 			"If the create finds a token-matched cluster that's already `failed`, it needs `keep` to record it.\n\n" +
 			"When a create has a UID but the wait or readback can't confirm the outcome, `keep` records that UID " +
@@ -47,8 +47,8 @@ func onCreateTimeoutSchemaAttribute() schema.StringAttribute {
 			"unset so a stale observation can't satisfy an active postcondition. A create rejected before acceptance still errors.\n\n" +
 			"With `keep`, use a postcondition such as `condition = self.state == \"active\"` when a pipeline " +
 			"requires a ready cluster. The postcondition fails the run when creation timed out or failed. " +
-			"On a retry while the cluster is still creating, `state` is unknown at plan, so the saved plan " +
-			"reaches its apply and waits.\n\n" +
+			"On a retry while the cluster is still creating or its lifecycle state is unavailable, `state` is unknown at plan, " +
+			"so the saved plan reaches its apply and waits. The apply requires the recorded UID and a confirmed lifecycle state.\n\n" +
 			"`keep` also covers a run that's interrupted while the create waits, such as by a CI cancel or a " +
 			"job timeout: Create records the cluster the same way. Terraform still ends that run with " +
 			"`execution halted` and a non-zero exit code. A `create_token` does the same for an interrupt, " +

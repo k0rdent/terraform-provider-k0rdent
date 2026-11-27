@@ -66,7 +66,7 @@ func onFailedSchemaAttribute() schema.StringAttribute {
 		Validators: []validator.String{stringvalidator.OneOf(failedWaits, failedKept)},
 		MarkdownDescription: "What a plan does with a cluster the platform reports `failed`. `wait`, the " +
 			"default when unset, plans replacement if a create used `on_create_timeout = \"keep\"`, waited " +
-			"through the provisional failure window, and the same UID and create execution still report `failed`. " +
+			"through the provisional failure window, and the same UID and create execution still report `failed` with an unchanged operation completion time. " +
 			"Otherwise `wait` plans an update and warns with the platform's reason: the apply waits " +
 			"up to " + shortDuration(DefaultProvisionalFailureWindow) + " for the platform to bring the " +
 			"cluster back to `active`, and fails, deleting nothing, if it doesn't. `keep` warns and plans " +
@@ -75,7 +75,7 @@ func onFailedSchemaAttribute() schema.StringAttribute {
 			"`description` can still change. With either value, an apply that pins another version of " +
 			"its ClusterType fails, changing nothing on the cluster, until `cluster_type` is set back to " +
 			"the version in `cluster_type_resolved`, as `cluster_type` says. The plan only warns, so " +
-			"`terraform destroy` still works. A different execution or a missing execution ID prevents replacement. An adopt-only " +
+			"`terraform destroy` still works. A different execution or completion time, or a missing execution ID or completion time, prevents replacement. An adopt-only " +
 			"plan doesn't replace a failed create. A cluster left `failed` by the `" +
 			ResourceName(clusterCancelOperationActionSuffix) + "` action plans nothing either way.\n\n" +
 			"Never sent to the platform.",
