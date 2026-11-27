@@ -193,9 +193,10 @@ func (r *clusterResource) Schema(ctx context.Context, _ resource.SchemaRequest, 
 			"destroy. With the same durable `create_token` on the next apply, it adopts that cluster and " +
 			"records its UID. A supplied durable token that doesn't match is refused without import advice. " +
 			"If no durable token is configured and the name is taken, the provider can give a `terraform import` command.\n\n" +
-			"The only replacement that doesn't need `allow_replace` is a failed create retained with " +
-			"[`on_create_timeout = \"keep\"`](#on_create_timeout). It replaces the cluster only while its recorded " +
-			"UID and failed create operation still match the platform.\n\n" +
+			"A failed create retained with [`on_create_timeout = \"keep\"`](#on_create_timeout) is an exception " +
+			"to the provider's replacement guard. It can plan replacement without `allow_replace` while its recorded " +
+			"UID and failed create operation still match the platform. Terraform's own `-replace` and taint-driven " +
+			"replacement are outside that guard.\n\n" +
 			"The platform deletes a cluster only once nothing is running on it, so destroying one that " +
 			"is still `creating` or `updating` " +
 			"cancels that operation first and warns that it did, all within the delete timeout. A plan " +
@@ -340,9 +341,10 @@ func (r *clusterResource) Schema(ctx context.Context, _ resource.SchemaRequest, 
 				MarkdownDescription: "Lifecycle state as last read. This resource waits for a settled state, " +
 					"so it is normally `active`. A plan on a cluster the platform reports `failed` warns with " +
 					"the platform's reason, and plans an update that waits for the cluster to come back " +
-					"unless `on_failed` is `keep`. The only replacement that doesn't need `allow_replace` is a failed " +
-					"create retained with [`on_create_timeout = \"keep\"`](#on_create_timeout), while its recorded UID " +
-					"and failed create operation still match the platform.",
+					"unless `on_failed` is `keep`. A failed create retained with " +
+					"[`on_create_timeout = \"keep\"`](#on_create_timeout) is an exception to the provider's replacement guard. " +
+					"It can plan replacement without `allow_replace` while its recorded UID and failed create operation " +
+					"still match the platform.",
 				PlanModifiers: []planmodifier.String{stringplanmodifier.UseStateForUnknown()},
 			},
 			"self_link": schema.StringAttribute{
@@ -671,7 +673,7 @@ func (r *clusterResource) Create(ctx context.Context, req resource.CreateRequest
 			if created.JSON201 != nil {
 				a.id, a.uid = created.JSON201.Id, uidOf(created.JSON201.Uid)
 				if a.id == "" || a.id == key.id {
-					observed.see(*created.JSON201)
+					observed.seeCreate(*created.JSON201)
 				}
 			}
 			observed.createdHere = statusOf(a.resp)/100 == 2 || timeoutID(a.resp, a.body) == key.id
@@ -720,6 +722,12 @@ func (r *clusterResource) Read(ctx context.Context, req resource.ReadRequest, re
 	state, found, diags := r.read(ctx, target, prior.ID.ValueString(), prior)
 	resp.Diagnostics.Append(diags...)
 	if resp.Diagnostics.HasError() {
+		return
+	}
+	if found && heldUID(ctx, req.Private) != "" && state.uid == "" {
+		resp.Diagnostics.AddWarning("The platform didn't confirm which cluster answered",
+			"The cluster read omitted its UID. State keeps the previously recorded UID and lifecycle state. This read confirms no readiness. Plan again to retry identity confirmation.")
+		resp.Diagnostics.Append(resp.State.Set(ctx, &prior)...)
 		return
 	}
 	if found && !refreshedOwnObjectWithAdvice(ctx, req.Private, resp, "cluster", prior.ID.ValueString(), state.uid,
@@ -793,6 +801,8 @@ func (r *clusterResource) Update(ctx context.Context, req resource.UpdateRequest
 		return
 	}
 	id := state.ID.ValueString()
+	unconfirmed := unconfirmedClusterCreate(ctx, state, req.Private)
+	held := heldUID(ctx, req.Private)
 	resumed := resumable[clusterModel]{
 		kind: "cluster", resourceName: ResourceName(clusterResourceSuffix),
 		timeout: plan.Timeouts.Create, fallback: clusterStates.timeout(r.meta.Wait),
@@ -802,17 +812,16 @@ func (r *clusterResource) Update(ctx context.Context, req resource.UpdateRequest
 				what = "the cluster to come back from `failed`"
 			}
 			read := r.reader(target, id)
-			if uid := state.UID.ValueString(); uid != "" && state.OnCreateTimeout.ValueString() == createTimeoutKeeps {
-				read = readHeldCluster(read, uid)
+			if unconfirmed {
+				read = readHeldCluster(read, held, "poll")
 			}
 			return r.waitForCluster(ctx, target, id, what, read)
 		},
 		read: func(ctx context.Context) (clusterModel, bool, diag.Diagnostics) {
 			got, found, diags := r.read(ctx, target, id, plan)
-			if found && state.OnCreateTimeout.ValueString() == createTimeoutKeeps {
-				if held := state.UID.ValueString(); held != "" && got.UID.ValueString() != held {
-					diags.AddError("Could not confirm the resumed cluster's identity",
-						fmt.Sprintf("The cluster read returned UID %q, but state holds %q. Nothing was written. Plan again.", got.UID.ValueString(), held))
+			if found && unconfirmed {
+				if err := heldClusterReadError(got.UID.ValueString(), held, "readback"); err != nil {
+					diags.AddError("Could not confirm the resumed cluster's identity", err.Error())
 				}
 				if got.State.IsNull() {
 					diags.AddError("Could not confirm the resumed cluster is ready",
@@ -828,8 +837,21 @@ func (r *clusterResource) Update(ctx context.Context, req resource.UpdateRequest
 			return diags
 		},
 		waitsOutFailed: plan.OnFailed.ValueString() != failedKept,
-		resumeUnknown:  plan.OnCreateTimeout.ValueString() == createTimeoutKeeps,
+		resumeUnknown:  unconfirmed && state.State.IsNull(),
 		guardsCreate:   true,
+	}
+	if unconfirmed {
+		resumed.finish(ctx, req, resp)
+		if resp.Diagnostics.HasError() {
+			return
+		}
+		if onlyResume(req.Plan.Raw, req.State.Raw) {
+			return
+		}
+		resp.Diagnostics.Append(resp.State.Get(ctx, &state)...)
+		if resp.Diagnostics.HasError() {
+			return
+		}
 	}
 	if resumed.resume(ctx, req, resp) {
 		return
@@ -1168,7 +1190,9 @@ func (r *clusterResource) Delete(ctx context.Context, req resource.DeleteRequest
 		return
 	}
 
-	clusterStates.reportDeleteWait(&resp.Diagnostics, r.waitForDeleted(ctx, target, id))
+	if err := r.waitForDeleted(ctx, target, id, heldUID(ctx, req.Private)); !errors.Is(err, errHeldClusterGone) {
+		clusterStates.reportDeleteWait(&resp.Diagnostics, err)
+	}
 }
 
 // ImportState accepts either the cluster id on its own, using the provider's
@@ -1415,13 +1439,24 @@ func (r *clusterResource) waitForCluster(ctx context.Context, target clusterTarg
 
 // waitForDeleted blocks until the cluster is gone, following the runtime
 // event log and explaining a failure or a timeout the way waitForSettled does.
-func (r *clusterResource) waitForDeleted(ctx context.Context, target clusterTarget, id string) error {
+var errHeldClusterGone = errors.New("the held cluster is gone")
+
+func (r *clusterResource) waitForDeleted(ctx context.Context, target clusterTarget, id, held string) error {
 	read := r.reader(target, id)
 	events := &eventFollower{r: r, target: target, id: id}
 	var failed bool
 	var execution string
 	err := clusterStates.awaitDeleted(ctx, r.meta.Wait, "the cluster to finish deleting", func(ctx context.Context) (*k0rdent.Cluster, *http.Response, []byte, error) {
 		body, resp, raw, err := read(ctx)
+		if body != nil && held != "" {
+			answered := uidOf(body.Uid)
+			if answered == "" {
+				return nil, resp, raw, errors.New("the cluster delete read returned no UID, so the recorded UID can't be confirmed")
+			}
+			if answered != held {
+				return nil, resp, raw, errHeldClusterGone
+			}
+		}
 		if body != nil {
 			failed = body.State != nil && *body.State == k0rdent.ClusterStateFailed
 			execution = executionOf(body)

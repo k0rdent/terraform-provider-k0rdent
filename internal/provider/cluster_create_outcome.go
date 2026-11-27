@@ -28,12 +28,20 @@ func (o *clusterCreateObservation) see(c k0rdent.Cluster) {
 		o.uid = uid
 	}
 	o.latest = snapshotOfCluster(c)
-	if o.firstExecution == "" {
+	if o.firstExecution == "" && o.latest.uid == o.uid && o.latest.state == k0rdent.ClusterStateCreating &&
+		o.latest.status == k0rdent.OperationStatusRunning {
 		o.firstExecution = o.latest.execution
 	}
 	if state := stateString(c.State); state != "" {
 		o.state = state
 		o.sawActive = o.sawActive || state == string(k0rdent.ClusterStateActive)
+	}
+}
+
+func (o *clusterCreateObservation) seeCreate(c k0rdent.Cluster) {
+	o.see(c)
+	if o.firstExecution == "" && o.latest.uid == o.uid {
+		o.firstExecution = o.latest.execution
 	}
 }
 
@@ -96,14 +104,33 @@ func (o *clusterCreateObservation) differentUID(uid string) bool {
 }
 
 // A resumed create may trust readiness only from the UID its state holds.
-func readHeldCluster(read stateRead[k0rdent.Cluster], uid string) stateRead[k0rdent.Cluster] {
+func readHeldCluster(read stateRead[k0rdent.Cluster], uid, phase string) stateRead[k0rdent.Cluster] {
 	return func(ctx context.Context) (*k0rdent.Cluster, *http.Response, []byte, error) {
 		got, httpResp, raw, err := read(ctx)
-		if got != nil && uidOf(got.Uid) != uid {
-			return nil, httpResp, raw, fmt.Errorf("the cluster read returned UID %q, but state holds %q. Nothing was written. Plan again", uidOf(got.Uid), uid)
+		if got == nil {
+			return got, httpResp, raw, err
+		}
+		if err := heldClusterReadError(uidOf(got.Uid), uid, phase); err != nil {
+			return nil, httpResp, raw, err
 		}
 		return got, httpResp, raw, err
 	}
+}
+
+func heldClusterReadError(answered, held, phase string) error {
+	if answered == "" {
+		return fmt.Errorf("the cluster %s returned no UID, but state holds %q. Nothing was written. Plan again", phase, held)
+	}
+	if answered != held {
+		return fmt.Errorf("the cluster %s returned UID %q, but state holds %q. Nothing was written. Plan again", phase, answered, held)
+	}
+	return nil
+}
+
+func unconfirmedClusterCreate(ctx context.Context, state clusterModel, private privateState) bool {
+	lifecycle := state.State
+	return state.OnCreateTimeout.ValueString() == createTimeoutKeeps && heldUID(ctx, private) != "" &&
+		(lifecycle.IsNull() || lifecycle.ValueString() == creatingState)
 }
 
 // A kept row with no lifecycle state still needs a saved plan that can wait.
@@ -111,10 +138,9 @@ func planUnconfirmedResume(ctx context.Context, req resource.ModifyPlanRequest, 
 	if req.State.Raw.IsNull() || resp.Plan.Raw.IsNull() || priorState(ctx, req.State) != "" {
 		return
 	}
-	var uid, timeout types.String
-	resp.Diagnostics.Append(req.State.GetAttribute(ctx, path.Root("uid"), &uid)...)
-	resp.Diagnostics.Append(req.Plan.GetAttribute(ctx, path.Root(onCreateTimeoutAttribute), &timeout)...)
-	if resp.Diagnostics.HasError() || uid.ValueString() == "" || timeout.ValueString() != createTimeoutKeeps {
+	var state clusterModel
+	resp.Diagnostics.Append(req.State.Get(ctx, &state)...)
+	if resp.Diagnostics.HasError() || !unconfirmedClusterCreate(ctx, state, req.Private) {
 		return
 	}
 	planWaitOn(ctx, req, resp, "")

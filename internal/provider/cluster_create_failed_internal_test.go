@@ -9,7 +9,12 @@ import (
 	"testing"
 	"time"
 
+	"github.com/google/uuid"
+	"github.com/hashicorp/terraform-plugin-framework/types"
 	"github.com/hashicorp/terraform-plugin-go/tftypes"
+	openapi_types "github.com/oapi-codegen/runtime/types"
+
+	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent"
 )
 
 func TestFailedClusterCreateWarnsOnlyWithKeep(t *testing.T) {
@@ -189,6 +194,63 @@ func TestFailedClusterCreateWarnsOnlyWithKeep(t *testing.T) {
 			t.Error("a failure after successful replacement should plan a wait without another replacement")
 		}
 	})
+}
+
+func TestUnconfirmedResumeUsesPrivateUIDAndOnePredicate(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	private := memPrivate{}
+	if ds := recordUID(ctx, private, "held"); ds.HasError() {
+		t.Fatal(ds)
+	}
+	state := clusterModel{OnCreateTimeout: types.StringValue(createTimeoutKeeps), State: types.StringNull(), UID: types.StringNull()}
+	if !unconfirmedClusterCreate(ctx, state, private) {
+		t.Fatal("a null public UID disabled the unconfirmed resume predicate")
+	}
+	state.State = types.StringValue(creatingState)
+	if !unconfirmedClusterCreate(ctx, state, private) {
+		t.Fatal("a creating kept row didn't need confirmation")
+	}
+	state.State = types.StringValue("active")
+	if unconfirmedClusterCreate(ctx, state, private) {
+		t.Fatal("an active cluster still needed create confirmation")
+	}
+	state.State = types.StringNull()
+	state.OnCreateTimeout = types.StringNull()
+	if unconfirmedClusterCreate(ctx, state, private) {
+		t.Fatal("a row without keep used the unconfirmed resume predicate")
+	}
+	if got := heldClusterReadError("", "held", "poll"); got == nil || !strings.Contains(got.Error(), "poll returned no UID") {
+		t.Fatalf("poll diagnostic = %v", got)
+	}
+	if got := heldClusterReadError("another", "held", "readback"); got == nil || !strings.Contains(got.Error(), "readback returned UID") {
+		t.Fatalf("readback diagnostic = %v", got)
+	}
+}
+
+func TestCreateExecutionComesOnlyFromTheRunningCreate(t *testing.T) {
+	t.Parallel()
+	uid := openapi_types.UUID(uuid.MustParse("00000000-0000-4000-8000-000000000001"))
+	creating, failed := k0rdent.ClusterStateCreating, k0rdent.ClusterStateFailed
+	running, unsuccessful := k0rdent.OperationStatusRunning, k0rdent.OperationStatusFailed
+	original, later := "original", "later"
+	var observed clusterCreateObservation
+	observed.see(k0rdent.Cluster{Uid: &uid, State: &creating,
+		Operation: &k0rdent.Operation{ExecutionId: &original, Status: &running}})
+	if observed.firstExecution != original {
+		t.Fatalf("create execution = %q, want %q", observed.firstExecution, original)
+	}
+	observed.see(k0rdent.Cluster{Uid: &uid, State: &failed,
+		Operation: &k0rdent.Operation{ExecutionId: &later, Status: &unsuccessful}})
+	if observed.firstExecution != original {
+		t.Fatalf("a failed later operation replaced the execution with %q", observed.firstExecution)
+	}
+	var unproven clusterCreateObservation
+	unproven.see(k0rdent.Cluster{Uid: &uid, State: &failed,
+		Operation: &k0rdent.Operation{ExecutionId: &later, Status: &unsuccessful}})
+	if unproven.firstExecution != "" {
+		t.Fatalf("a failed response supplied create execution %q", unproven.firstExecution)
+	}
 }
 
 func TestFailedCreateMarkMustBelongToHeldUID(t *testing.T) {
