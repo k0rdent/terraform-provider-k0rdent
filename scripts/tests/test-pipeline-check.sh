@@ -90,6 +90,10 @@ assert 'for_each' not in plain and 'import {' not in plain
 assert 'for_each          = local.adoptees' in keyed and 'import {' in keyed
 assert 'on_create_timeout = "keep"' in keyed
 assert CASES[11] == "Create fails"
+testing = " ".join(Path("TESTING.md").read_text().split())
+assert "byte-identical HCL" in testing
+assert "Resume with a missing UID" in testing and "Resume without lifecycle state" in testing
+assert "Additional fake response fixtures cover identity loss" in testing
 
 PY
 PYTHONPATH=scripts/lib python3 -B scripts/tests/pipeline_cases_test.py

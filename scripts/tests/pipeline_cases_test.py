@@ -1,4 +1,4 @@
-from itertools import count
+import base64
 import json
 import os
 from pathlib import Path
@@ -7,6 +7,7 @@ import subprocess
 import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
+from urllib.error import URLError
 
 from pipeline_check import Failure, POSTCONDITION, Run, capacity_blocker, failed_create, failed_create_with_uncertain, interrupted
 
@@ -20,11 +21,12 @@ class BlockerRun:
     def __init__(self, scenario):
         self.scenario = scenario
         self.row = None
-        self.calls, self.evidence = [], []
+        self.calls, self.evidence, self.timeouts = [], [], []
         self.gets = 0
 
-    def api(self, method, path, body=None, expected=()):
+    def api(self, method, path, body=None, expected=(), timeout=45):
         self.calls.append((method, path))
+        self.timeouts.append(timeout)
         if method == "GET":
             self.gets += 1
             if self.gets == 3 and self.scenario == "cleanup-read-503":
@@ -69,9 +71,10 @@ class BlockerRun:
 
 class BlockerTests(unittest.TestCase):
     def setUp(self):
-        ticks = count()
+        now = [0.0]
         for cm in (patch.dict(os.environ, {"PIPELINE_FAILED_CREATE_BLOCKER": "1"}),
-                   patch("pipeline_check.time.monotonic", lambda: next(ticks)), patch("pipeline_check.time.sleep")):
+                   patch("pipeline_check.time.monotonic", lambda: now[0]),
+                   patch("pipeline_check.time.sleep", lambda seconds: now.__setitem__(0, now[0] + seconds))):
             cm.start()
             self.addCleanup(cm.stop)
         old = signal.signal(signal.SIGTERM, interrupted)
@@ -162,6 +165,48 @@ class BlockerTests(unittest.TestCase):
         self.assert_removed(run)
         self.assertEqual(run.calls[-5:], [("GET", run.path), ("POST", run.path + "/cancel"),
                                          ("GET", run.path), ("DELETE", run.path), ("GET", run.path)])
+
+    def test_transport_failures_retry_cleanup(self):
+        for error in (URLError("connection reset"), OSError("socket closed"), TimeoutError("deadline")):
+            with self.subTest(error=type(error).__name__):
+                run = BlockerRun("active")
+                actual = run.api
+                pending = False
+
+                def api(method, path, *args, **kwargs):
+                    nonlocal pending
+                    if method == "GET" and pending:
+                        pending = False
+                        raise error
+                    return actual(method, path, *args, **kwargs)
+
+                run.api = api
+                with capacity_blocker(run):
+                    pending = True
+                self.assert_removed(run)
+
+    def test_outage_after_initial_404_reports_uncertain_creation(self):
+        run = BlockerRun("delayed")
+        actual = run.api
+
+        def api(method, path, *args, **kwargs):
+            if method == "GET" and run.gets >= 2:
+                raise Failure("GET answered HTTP 503")
+            return actual(method, path, *args, **kwargs)
+
+        run.api = api
+        with self.assertRaisesRegex(Failure, "pipeline-test-b.*UID unknown.*last state not yet seen.*503"), capacity_blocker(run):
+            self.fail("the uncertain POST succeeded")
+        self.assertFalse(any("stayed absent" in line for line in run.evidence))
+
+    def test_cleanup_requests_use_remaining_time(self):
+        run = BlockerRun("active")
+        with capacity_blocker(run):
+            run.timeouts = []
+        bounded = run.timeouts
+        self.assertGreaterEqual(len(bounded), 2, run.timeouts)
+        self.assertTrue(all(0 < timeout < 45 for timeout in bounded), bounded)
+        self.assertEqual(bounded, sorted(bounded, reverse=True))
 
     def test_disabled_blocker_never_calls_api(self):
         run = BlockerRun("disabled")
@@ -275,7 +320,8 @@ class FailedRun:
         return self.rec.rows[start:]
 
     def state(self):
-        return [self.uid] if self.uid else []
+        empty = base64.b64encode(b"{}").decode()
+        return [(None, {"private": empty})] if self.uid else []
 
     def check_state(self, uid, state="active"):
         assert uid == self.uid and state == ("active" if uid == "new" else "failed")
@@ -316,8 +362,8 @@ class FailedCreateTests(unittest.TestCase):
         with patch("pipeline_check.failed_create"), \
                 patch("pipeline_check.uncertain_resume", side_effect=AssertionError("ran a live uncertain resume")):
             failed_create_with_uncertain(run)
-        skips = [line for line in run.evidence if line.startswith("- Skipped Resume")]
-        self.assertEqual(len(skips), 2, run.evidence)
+        skips = [line for line in run.evidence if line.startswith("- Skipped ")]
+        self.assertEqual(len(skips), 5, run.evidence)
         self.assertTrue(all("fake markers and response fixtures" in line for line in skips), skips)
 
     def test_case11(self):

@@ -58,10 +58,10 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
 OPENER = urllib.request.build_opener(NoRedirect())
 
 
-def request(url, method, body=None, headers=None):
+def request(url, method, body=None, headers=None, timeout=45):
     req = urllib.request.Request(url, data=body, method=method, headers=headers or {})
     try:
-        response = OPENER.open(req, timeout=45)
+        response = OPENER.open(req, timeout=timeout)
     except urllib.error.HTTPError as err:
         response = err
     with response:
@@ -214,7 +214,7 @@ class Landscape:
         self.token = None
         self.token_until = 0
 
-    def credentials(self, endpoint):
+    def credentials(self, endpoint, timeout=45):
         if not self.token or time.monotonic() >= self.token_until:
             if os.environ.get("K0RDENT_CLIENT_ID"):
                 body = {"grant_type": "client_credentials", "client_id": os.environ["K0RDENT_CLIENT_ID"],
@@ -222,7 +222,7 @@ class Landscape:
             else:
                 body = {"grant_type": "api_key", "api_key": os.environ["K0RDENT_API_KEY"]}
             status, _, data = request(endpoint + "/v1/regions/global/auth/token", "POST", json_body(body),
-                                      {"Content-Type": "application/json"})
+                                      {"Content-Type": "application/json"}, timeout=timeout)
             require(status == 200, f"Token mint answered HTTP {status}.")
             result = json.loads(data)
             self.token = result["access_token"]
@@ -356,10 +356,11 @@ class Run:
                 f"State didn't hold the untainted {status} cluster with UID {uid}.")
         self.record(f"- State: UID `{uid}`, `{status}`, untainted.")
 
-    def api(self, method, path, payload=None, expected=(200,)):
-        headers = self.land.credentials(self.rec.endpoint)
+    def api(self, method, path, payload=None, expected=(200,), timeout=45):
+        headers = self.land.credentials(self.rec.endpoint, timeout=timeout)
         start = time.monotonic()
-        status, _, data = request(self.rec.endpoint + path, method, None if payload is None else json_body(payload), headers)
+        status, _, data = request(self.rec.endpoint + path, method, None if payload is None else json_body(payload), headers,
+                                  timeout=timeout)
         self.record(f"- API `{method} {path}`: HTTP {status}. Time: {time.monotonic() - start:.3f} s.")
         if method == "POST" and path == self.land.collection:
             self.fixture_creates += 1
@@ -789,8 +790,8 @@ class Blocker:
             self.run.record(f"- Capacity blocker `{self.name}` UID: `{uid}`.")
         self.last = row.get("state") or self.last
 
-    def read(self):
-        row = self.run.api("GET", self.path, expected=(200, 404))
+    def read(self, timeout=45):
+        row = self.run.api("GET", self.path, expected=(200, 404), timeout=timeout)
         if row is None:
             return None
         if (row.get("tags") or {}).get(TAG) != self.token:
@@ -808,7 +809,7 @@ class Blocker:
     def wait_active(self):
         deadline = time.monotonic() + self.run.land.deadline
         while time.monotonic() < deadline:
-            row = self.read()
+            row = self.read(max(0.001, deadline - time.monotonic()))
             if row is not None:
                 require(self.last != "failed", f"The live capacity blocker failed to create: {self.description()}.")
                 if self.last == "active":
@@ -821,17 +822,18 @@ class Blocker:
         last_error = "none"
         confirmed_absent = False
         while time.monotonic() < deadline:
+            confirmed_absent = False
             try:
-                row = self.read()
+                row = self.read(max(0.001, deadline - time.monotonic()))
                 if row is None:
                     confirmed_absent = True
                     if self.visible:
                         return
                 else:
-                    self.remove_observed(row)
+                    self.remove_observed(row, max(0.001, deadline - time.monotonic()))
             except OwnershipFailure:
                 raise
-            except Failure as error:
+            except (Failure, urllib.error.URLError, OSError, TimeoutError) as error:
                 # A failed read or uncertain write is settled by the next read.
                 last_error = str(error)
             time.sleep(1)
@@ -840,12 +842,13 @@ class Blocker:
             return
         raise Failure(f"The live capacity blocker didn't reach 404: {self.description()}. Last error: {last_error}.")
 
-    def remove_observed(self, row):
+    def remove_observed(self, row, timeout=45):
         execution = (row.get("operation") or {}).get("executionId")
         if self.last in ("creating", "updating") and execution:
-            self.run.api("POST", self.path + "/cancel", {"executionId": execution}, (200, 202, 204, 404, 409))
+            self.run.api("POST", self.path + "/cancel", {"executionId": execution}, (200, 202, 204, 404, 409),
+                         timeout=timeout)
         elif self.last not in ("deleting", "deleted"):
-            self.run.api("DELETE", self.path, expected=(200, 202, 204, 404, 409))
+            self.run.api("DELETE", self.path, expected=(200, 202, 204, 404, 409), timeout=timeout)
 
 
 def require_no_manual_recovery(out):
@@ -893,6 +896,9 @@ def fail_create(run, pool=None):
                 "The apply didn't warn with the platform reason and fail only on the active postcondition.")
         require_no_manual_recovery(out)
         run.check_state(uid, "failed")
+        private = json.loads(base64.b64decode(run.state()[0][1]["private"]))
+        if "failed_create" in private:
+            run.record("- Failed-create mark: `" + private["failed_create"] + "`.")
         if run.land.mode == "fake":
             require(run.rec.failed_create_fixtures == 1, "The recorder didn't fail exactly the first create POST.")
         return uid
@@ -1020,16 +1026,236 @@ def uncertain_resume(run, scenario):
         run.rec.response_fixture = None
         run.cleanup()
 
+def unconfirmed_identity(run, scenario):
+    run.configure()
+    run.env["TF_VAR_display_name"] = "fake-never-settles"
+    phase, reads = "initial", 0
+
+    def fixture(method, path, status, headers, data):
+        nonlocal reads
+        if method != "GET" or path != run.path or status != 200:
+            return status, headers, data
+        row = json.loads(data)
+        if phase == "initial":
+            reads += 1
+            if reads == 1:
+                return 403, headers, data
+        if phase == "plan":
+            if scenario == "drift":
+                row["displayName"] = "out-of-band-change"
+            else:
+                row.pop("uid", None)
+                if scenario == "refresh":
+                    row["state"] = "active"
+        if phase == "apply" and scenario == "refresh":
+            row["state"] = "active"
+        if phase == "apply" and scenario in ("resume", "drift"):
+            row.update(state="active", uid="00000000-0000-4000-8000-000000000123")
+        return status, headers, json_body(row)
+
+    run.rec.response_fixture = fixture
+    try:
+        run.plan("identity-initial")
+        out, _ = run.apply("identity-initial", want=1)
+        require("Warning: Could not confirm the cluster after create" in out and POSTCONDITION in out,
+                "The identity fixture didn't leave an unconfirmed kept create.")
+        uid = run.observe()["uid"]
+        run.owned.add(uid)
+        run.check_state(uid, "creating")
+        phase = "plan"
+        start = len(run.rec.rows)
+        out, plan = run.plan("identity-retry")
+        require(actions(plan) == [["update"]], "The unconfirmed identity didn't plan an in-place resume.")
+        if scenario == "refresh":
+            require("didn't confirm which cluster answered" in plan_text(out),
+                    "The refresh omitted its identity warning.")
+        run.check_state(uid, "creating")
+        phase = "apply"
+        out, code = run.apply("identity-retry", want=(0, 1))
+        if scenario == "refresh":
+            require(code == 0, "A fresh confirmed read couldn't finish the saved resume.")
+            run.check_state(uid)
+        else:
+            text = plan_text(out)
+            require(code == 1 and "Nothing was written" in text and "Plan again" in text,
+                    "The saved resume accepted an unconfirmed UID.")
+            run.no_write(start)
+            run.check_state(uid, "creating")
+        if scenario == "drift":
+            def ready(method, path, status, headers, data):
+                if method == "GET" and path == run.path and status == 200:
+                    row = json.loads(data)
+                    row["state"] = "active"
+                    data = json_body(row)
+                return status, headers, data
+
+            run.rec.response_fixture = ready
+            run.env["TF_VAR_display_name"] = run.name
+            before = len(run.rec.rows)
+            run.plan("identity-reconciled")
+            run.apply("identity-reconciled")
+            require(any(method == "PATCH" for method, _, _ in run.writes(before)),
+                    "Confirmed readiness didn't allow metadata reconciliation.")
+            run.check_state(uid)
+    finally:
+        run.rec.response_fixture = None
+        run.adopt()
+        run.destroy(uid=uid)
+        run.cleanup()
+
+
+def destroy_absence(run, scenario):
+    run.configure()
+    run.env["TF_VAR_display_name"] = "fake-never-settles"
+    run.env["TF_VAR_create_timeout"] = "1s"
+    if scenario == "wait-404":
+        run.config.write_text(run.config.read_text().replace(
+            "adopt_only        = var.adopt_only", "adopt_only        = var.adopt_only\n  on_destroy_busy   = \"wait\""))
+    run.plan("absence-initial")
+    run.apply("absence-initial", want=1)
+    uid = run.observe()["uid"]
+    run.owned.add(uid)
+    run.adopt()
+    run.plan("absence-destroy", "-destroy")
+    conflict, cancelled, injected = False, False, False
+    injection_index = -1
+    trace = []
+
+    def fixture(method, path, status, headers, data):
+        nonlocal conflict, cancelled, injected, injection_index
+        if path not in (run.path, run.path + "/cancel"):
+            return status, headers, data
+        if method == "DELETE" and status == 409:
+            conflict = True
+        if method == "POST" and path.endswith("/cancel"):
+            cancelled = True
+        if method == "GET" and path == run.path and conflict and not injected:
+            inject = scenario == "wait-404" or cancelled
+            if inject:
+                injected, injection_index = True, len(trace)
+                if scenario == "replacement":
+                    row = json.loads(data)
+                    row.update(state="active", uid="00000000-0000-4000-8000-000000000123")
+                    data = json_body(row)
+                else:
+                    status, data = 404, json_body({"error": {"code": 404, "reason": "NOT_FOUND", "message": "no such cluster"}})
+        trace.append((method, path, status))
+        return status, headers, data
+
+    run.rec.response_fixture = fixture
+    try:
+        run.apply("absence-destroy")
+        require(injected, "The destroy absence fixture never fired.")
+        require(injection_index >= 0, "The destroy didn't read after the operation.")
+        require(not any(method in ("DELETE", "POST") for method, _, _ in trace[injection_index + 1:]),
+                "A destroy wrote after the held cluster was confirmed gone.")
+        require(not run.state(), "Confirmed absence left the destroyed row in state.")
+    finally:
+        run.rec.response_fixture = None
+        run.cleanup()
+
+
+def delete_wait_identity(run):
+    run.configure()
+    run.plan("delete-wait-initial")
+    run.apply("delete-wait-initial")
+    uid = run.observe()["uid"]
+    run.owned.add(uid)
+    run.adopt()
+    run.plan("delete-wait-destroy", "-destroy")
+    deleted, injected = False, False
+    later_reads = []
+
+    def fixture(method, path, status, headers, data):
+        nonlocal deleted, injected
+        if path == run.path and method == "DELETE" and status in (200, 202, 204):
+            deleted = True
+        if deleted and path == run.path and method == "GET" and status == 200:
+            injected = True
+            row = json.loads(data)
+            row.update(state="active", uid="00000000-0000-4000-8000-000000000123")
+            data = json_body(row)
+        if injected:
+            later_reads.append((method, path))
+        return status, headers, data
+
+    run.rec.response_fixture = fixture
+    try:
+        run.apply("delete-wait-destroy")
+        require(deleted and injected and not run.state(), "A different UID didn't prove the deleted cluster was gone.")
+        require(not any(path.endswith("/runtime/events") for _, path in later_reads),
+                "The delete poll read another cluster's operation log.")
+    finally:
+        run.rec.response_fixture = None
+        run.cleanup()
+
+
+def later_execution_first_observed(run):
+    run.configure()
+    upstream_active = False
+
+    def fixture(method, path, status, headers, data):
+        nonlocal upstream_active
+        if (method, path, status) == ("POST", run.land.collection, 201):
+            row = json.loads(data)
+            (row.get("operation") or {}).pop("executionId", None)
+            data = json_body(row)
+        elif (method, path, status) == ("GET", run.path, 200):
+            row = json.loads(data)
+            operation = row.setdefault("operation", {})
+            if row.get("state") == "creating":
+                operation.pop("executionId", None)
+            elif row.get("state") == "active":
+                upstream_active = True
+                row.update(state="failed", stateReason="RESERVATION_FAILED", stateMessage="injected later operation failed")
+                operation.update(executionId="later-operation", status="failed", completedAt="2026-09-21T00:20:01Z")
+            data = json_body(row)
+        return status, headers, data
+
+    run.rec.response_fixture = fixture
+    try:
+        run.plan("later-execution-initial")
+        out, _ = run.apply("later-execution-initial", want=1)
+        require(upstream_active and POSTCONDITION in out, "The later operation fixture didn't reach fake active first.")
+        uid = run.observe()["uid"]
+        run.owned.add(uid)
+        run.check_state(uid, "failed")
+        private = json.loads(base64.b64decode(run.state()[0][1]["private"]))
+        require("failed_create" not in private, "A later operation supplied the create execution ID.")
+        _, plan = run.plan("later-execution-retry")
+        require(actions(plan) == [["update"]], "A later operation's failure planned replacement.")
+    finally:
+        run.rec.response_fixture = None
+        run.adopt()
+        run.destroy(uid=uid)
+
+
 def failed_create_with_uncertain(run):
     failed_create(run)
-    for suffix, scenario in (("-u", "uid"), ("-n", "state")):
-        title = "Resume with a missing UID" if scenario == "uid" else "Resume without lifecycle state"
+    scenarios = [("-u", "uid", "Resume with a missing UID"), ("-n", "state", "Resume without lifecycle state")]
+    scenarios += [("-i", "refresh", "Refresh with a missing UID"), ("-a", "resume", "Apply with a missing UID"),
+                  ("-m", "drift", "Resume with remote metadata drift")]
+    for suffix, scenario, title in scenarios:
         if run.land.mode == "live":
             run.record(f"- Skipped {title}: this scenario needs fake markers and response fixtures.")
             continue
         run.suffix = suffix
         run.record(f"\n### {title}")
-        uncertain_resume(run, scenario)
+        if scenario in ("refresh", "resume", "drift"):
+            unconfirmed_identity(run, scenario)
+        else:
+            uncertain_resume(run, scenario)
+    if run.land.mode == "fake":
+        for suffix, scenario in (("-c", "cancel-404"), ("-w", "wait-404"), ("-x", "replacement")):
+            run.suffix = suffix
+            run.record(f"\n### Destroy after confirmed absence ({scenario})")
+            destroy_absence(run, scenario)
+        run.suffix = "-v"
+        run.record("\n### Delete wait with a different UID")
+        delete_wait_identity(run)
+        run.suffix = "-e"
+        run.record("\n### First execution observed on a later operation")
+        later_execution_first_observed(run)
 
 
 SCENARIOS = (lambda r: timeout_retry(r, True), lambda r: timeout_retry(r, False), lost_runner,
