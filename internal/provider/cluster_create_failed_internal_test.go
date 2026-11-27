@@ -21,6 +21,7 @@ func TestFailedClusterCreateWarnsOnlyWithKeep(t *testing.T) {
 			t.Run(mode+"/"+token, func(t *testing.T) {
 				platform := hardwarePlatform(t, "cluster")
 				platform.createState = "failed"
+				platform.body["operation"] = map[string]any{"executionId": "original", "status": "failed"}
 				platform.body["stateReason"] = "INSUFFICIENT_CAPACITY"
 				platform.body["stateMessage"] = "no hosts available"
 				set := map[string]tftypes.Value{}
@@ -124,6 +125,7 @@ func TestFailedClusterCreateWarnsOnlyWithKeep(t *testing.T) {
 		platform := hardwarePlatform(t, "cluster")
 		platform.createState = "failed"
 		platform.body["stateReason"] = "CANCELLED"
+		platform.body["operation"] = map[string]any{"executionId": "original", "status": "cancelled"}
 		run := hardwareRun(t, "cluster", platform, map[string]tftypes.Value{
 			onCreateTimeoutAttribute: tftypes.NewValue(tftypes.String, "keep"),
 		}, map[string]string{"create": "5s"})
@@ -143,6 +145,7 @@ func TestFailedClusterCreateWarnsOnlyWithKeep(t *testing.T) {
 	t.Run("a successful replacement carries no failed create mark", func(t *testing.T) {
 		platform := hardwarePlatform(t, "cluster")
 		platform.createState = "failed"
+		platform.body["operation"] = map[string]any{"executionId": "original", "status": "failed"}
 		run := hardwareRun(t, "cluster", platform, map[string]tftypes.Value{
 			onCreateTimeoutAttribute: tftypes.NewValue(tftypes.String, "keep"),
 		}, map[string]string{"create": "5s"})
@@ -157,7 +160,7 @@ func TestFailedClusterCreateWarnsOnlyWithKeep(t *testing.T) {
 		if err := json.Unmarshal(replace.private, &prior); err != nil || len(prior[failedCreateKey]) == 0 {
 			t.Fatalf("the replacement lost the prior failed-create mark: %v", err)
 		}
-		prior[failedCreateKey] = []byte(`"00000000-0000-4000-8000-00000000000b"`)
+		prior[failedCreateKey] = []byte(`{"uid":"00000000-0000-4000-8000-00000000000b","execution":"original"}`)
 		wrongMarker, err := json.Marshal(prior)
 		if err != nil {
 			t.Fatal(err)
@@ -186,6 +189,28 @@ func TestFailedClusterCreateWarnsOnlyWithKeep(t *testing.T) {
 			t.Error("a failure after successful replacement should plan a wait without another replacement")
 		}
 	})
+}
+
+func TestFailedCreateMarkMustBelongToHeldUID(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	private := memPrivate{}
+	mark := failedCreateMark{UID: "held", Execution: "original"}
+	if ds := recordFailedCreate(ctx, private, mark); ds.HasError() {
+		t.Fatal(ds)
+	}
+	if ds := recordUID(ctx, private, "held"); ds.HasError() {
+		t.Fatal(ds)
+	}
+	if got := heldFailedCreate(ctx, private); got != mark {
+		t.Fatalf("matching mark = %+v, want %+v", got, mark)
+	}
+	if ds := recordUID(ctx, private, "another"); ds.HasError() {
+		t.Fatal(ds)
+	}
+	if got := heldFailedCreate(ctx, private); !got.missing() {
+		t.Fatalf("the row held another UID but accepted mark %+v", got)
+	}
 }
 
 func checkKeptCreatePlans(t *testing.T, run *protocolRun, platform *slowPlatform, refreshed tftypes.Value, private []byte, token bool) {

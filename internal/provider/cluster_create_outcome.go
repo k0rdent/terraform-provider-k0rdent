@@ -16,16 +16,24 @@ import (
 )
 
 type clusterCreateObservation struct {
-	uid, state  string
-	createdHere bool
+	uid, state     string
+	firstExecution string
+	latest         clusterNow
+	sawActive      bool
+	createdHere    bool
 }
 
 func (o *clusterCreateObservation) see(c k0rdent.Cluster) {
 	if uid := uidOf(c.Uid); o.uid == "" {
 		o.uid = uid
 	}
+	o.latest = snapshotOfCluster(c)
+	if o.firstExecution == "" {
+		o.firstExecution = o.latest.execution
+	}
 	if state := stateString(c.State); state != "" {
 		o.state = state
+		o.sawActive = o.sawActive || state == string(k0rdent.ClusterStateActive)
 	}
 }
 
@@ -91,7 +99,11 @@ func (o *clusterCreateObservation) reportWait(ctx context.Context, resp *resourc
 	var failed failedClusterWait
 	switch {
 	case errors.As(err, &failed):
-		reportClusterCreateWait(ctx, resp, keep, o.createdHere || !key.durableToken, false, clusterCreateWaitSummary, err)
+		mark := failedCreateMark{UID: o.uid, Execution: o.firstExecution}
+		if o.sawActive || !mark.matches(o.latest) {
+			mark = failedCreateMark{}
+		}
+		reportClusterCreateWait(ctx, resp, keep, o.createdHere || !key.durableToken, mark, clusterCreateWaitSummary, err)
 	case stillRunning(err) && !failedWhenStopped(err) && (keep || waitInterrupted(err) && key.durableToken):
 		keepStoppedCreate(ctx, "cluster", ResourceName(clusterResourceSuffix), o.uid, &resp.State, err, &resp.Diagnostics)
 	case keep && o.uid != "":
@@ -113,7 +125,7 @@ func (r *clusterResource) finishClusterReadback(ctx context.Context, target clus
 	keep := plan.OnCreateTimeout.ValueString() == createTimeoutKeeps
 	if !adopt && found && got.State.ValueString() == failedState {
 		observed.record(ctx, resp)
-		reportClusterCreateWait(ctx, resp, keep, observed.createdHere, true, clusterCreateWaitSummary, failedClusterWait{
+		reportClusterCreateWait(ctx, resp, keep, observed.createdHere, failedCreateMark{}, clusterCreateWaitSummary, failedClusterWait{
 			error: fmt.Errorf("the cluster reads `failed`%s", got.failed.Detail), uid: got.uid, reason: got.failed.Reason,
 		})
 		return

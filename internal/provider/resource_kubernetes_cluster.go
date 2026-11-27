@@ -518,6 +518,9 @@ func (r *clusterResource) ModifyPlan(ctx context.Context, req resource.ModifyPla
 	if !req.State.Raw.IsNull() && (req.Plan.Raw.IsNull() || len(resp.RequiresReplace) > 0) {
 		warnOnBusyDestroy(ctx, req.State, &resp.Diagnostics)
 	}
+	if req.Plan.Raw.IsNull() && !heldFailedCreate(ctx, req.Private).missing() {
+		resp.Diagnostics.Append(recordFailedCreate(ctx, resp.Private, failedCreateMark{})...)
+	}
 	if req.State.Raw.IsNull() || req.Plan.Raw.IsNull() {
 		return // create or destroy; the framework already handles both
 	}
@@ -747,8 +750,8 @@ func (r *clusterResource) Read(ctx context.Context, req resource.ReadRequest, re
 			resp.Diagnostics.Append(recordSSHAccess(ctx, resp.Private)...)
 		}
 		resp.Diagnostics.Append(recordFailed(ctx, resp.Private, state.State.ValueString(), state.failed)...)
-		if state.State.ValueString() == string(k0rdent.ClusterStateActive) && failedCreateUID(ctx, req.Private) != "" {
-			resp.Diagnostics.Append(recordFailedCreate(ctx, resp.Private, "")...)
+		if state.State.ValueString() == string(k0rdent.ClusterStateActive) && !failedCreate(ctx, req.Private).missing() {
+			resp.Diagnostics.Append(recordFailedCreate(ctx, resp.Private, failedCreateMark{})...)
 		}
 	}
 	if !found {
@@ -1135,7 +1138,7 @@ func (r *clusterResource) Delete(ctx context.Context, req resource.DeleteRequest
 	}
 	id := state.ID.ValueString()
 
-	if !r.startDelete(ctx, target, id, heldUID(ctx, req.Private), destroyBusyOf(state.OnDestroyBusy), &resp.Diagnostics) {
+	if !r.startDelete(ctx, target, id, heldUID(ctx, req.Private), destroyBusyOf(state.OnDestroyBusy), heldFailedCreate(ctx, req.Private), &resp.Diagnostics) {
 		return
 	}
 

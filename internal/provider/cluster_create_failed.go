@@ -2,10 +2,10 @@ package provider
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"reflect"
-	"strconv"
 
 	"github.com/hashicorp/terraform-plugin-framework/diag"
 	"github.com/hashicorp/terraform-plugin-framework/path"
@@ -18,39 +18,51 @@ import (
 
 const failedCreateKey = "failed_create"
 
-// Only a create that ended in failure can mark its UID. The framework starts
-// every Create with empty private data, including the create in a replacement.
-func recordFailedCreate(ctx context.Context, private privateWriter, uid string) diag.Diagnostics {
+type failedCreateMark struct {
+	UID       string `json:"uid"`
+	Execution string `json:"execution"`
+}
+
+func (m failedCreateMark) missing() bool { return m.UID == "" || m.Execution == "" }
+
+func (m failedCreateMark) matches(now clusterNow) bool {
+	return now.found && now.uid == m.UID && now.state == k0rdent.ClusterStateFailed &&
+		now.execution == m.Execution && now.status == k0rdent.OperationStatusFailed &&
+		now.reason != string(k0rdent.StateReasonCANCELLED)
+}
+
+func recordFailedCreate(ctx context.Context, private privateWriter, mark failedCreateMark) diag.Diagnostics {
 	if v := reflect.ValueOf(private); !v.IsValid() || (v.Kind() == reflect.Pointer && v.IsNil()) {
 		return nil
 	}
 	var raw []byte
-	if uid != "" {
-		raw = []byte(strconv.Quote(uid))
+	if !mark.missing() {
+		var err error
+		raw, err = json.Marshal(mark)
+		if err != nil {
+			return diag.Diagnostics{diag.NewErrorDiagnostic("Could not record the failed create", err.Error())}
+		}
 	}
 	return private.SetKey(ctx, failedCreateKey, raw)
 }
 
-func failedCreateUID(ctx context.Context, private privateState) string {
+func failedCreate(ctx context.Context, private privateState) failedCreateMark {
 	if v := reflect.ValueOf(private); !v.IsValid() || (v.Kind() == reflect.Pointer && v.IsNil()) {
-		return ""
+		return failedCreateMark{}
 	}
 	raw, diags := private.GetKey(ctx, failedCreateKey)
-	if diags.HasError() {
-		return ""
+	var mark failedCreateMark
+	if diags.HasError() || json.Unmarshal(raw, &mark) != nil || mark.missing() {
+		return failedCreateMark{}
 	}
-	uid, err := strconv.Unquote(string(raw))
-	if err != nil {
-		return ""
-	}
-	return uid
+	return mark
 }
 
-func heldFailedCreateUID(ctx context.Context, private privateState) string {
-	if uid := failedCreateUID(ctx, private); uid == heldUID(ctx, private) {
-		return uid
+func heldFailedCreate(ctx context.Context, private privateState) failedCreateMark {
+	if mark := failedCreate(ctx, private); mark.UID == heldUID(ctx, private) {
+		return mark
 	}
-	return ""
+	return failedCreateMark{}
 }
 
 // failedClusterWait carries the UID from the read that found the failure.
@@ -62,7 +74,7 @@ type failedClusterWait struct {
 
 func (e failedClusterWait) Unwrap() error { return e.error }
 
-func reportClusterCreateWait(ctx context.Context, resp *resource.CreateResponse, keep, createdHere, afterReady bool, summary string, err error) {
+func reportClusterCreateWait(ctx context.Context, resp *resource.CreateResponse, keep, createdHere bool, mark failedCreateMark, summary string, err error) {
 	var failed failedClusterWait
 	if !errors.As(err, &failed) {
 		addWaitError(&resp.Diagnostics, summary, err)
@@ -89,9 +101,9 @@ func reportClusterCreateWait(ctx context.Context, resp *resource.CreateResponse,
 	switch {
 	case failed.reason == string(k0rdent.StateReasonCANCELLED):
 		next = "The next plan keeps it as cancelled."
-	case createdHere && !afterReady && !failedWhenStopped(err):
-		resp.Diagnostics.Append(recordFailedCreate(ctx, resp.Private, uid)...)
-		next = "The next plan replaces it if it still reads `failed`, unless `on_failed` is `keep` or the plan is adopt-only."
+	case createdHere && !mark.missing() && !failedWhenStopped(err):
+		resp.Diagnostics.Append(recordFailedCreate(ctx, resp.Private, mark)...)
+		next = "The next plan replaces it if the same create operation still reads `failed`, unless `on_failed` is `keep` or the plan is adopt-only."
 	}
 	warning := "The platform failed the cluster create"
 	if !createdHere {
@@ -107,8 +119,8 @@ func reportClusterCreateWait(ctx context.Context, resp *resource.CreateResponse,
 var failedCreateReplacementPath = path.Root("state")
 
 func (r *clusterResource) planFailedCreateReplacement(ctx context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse) bool {
-	uid := heldFailedCreateUID(ctx, req.Private)
-	if uid == "" || r.meta == nil || r.meta.Client == nil {
+	mark := heldFailedCreate(ctx, req.Private)
+	if mark.missing() || r.meta == nil || r.meta.Client == nil {
 		return false
 	}
 	target, id, ok := plannedTarget(ctx, r.meta, tfsdk.Plan(req.State))
@@ -117,15 +129,12 @@ func (r *clusterResource) planFailedCreateReplacement(ctx context.Context, req r
 	}
 	// Terraform can skip refresh. Require a current read before planning a delete.
 	got, _, _, err := r.reader(target, id)(ctx)
-	if err != nil || got == nil || uidOf(got.Uid) != uid || stateString(got.State) != failedState {
-		return false
-	}
-	if reasonString(got.StateReason) == string(k0rdent.StateReasonCANCELLED) {
+	if err != nil || got == nil || !mark.matches(snapshotOfCluster(*got)) {
 		return false
 	}
 	resp.Diagnostics.Append(resp.Plan.SetAttribute(ctx, failedCreateReplacementPath, types.StringUnknown())...)
 	resp.RequiresReplace = append(resp.RequiresReplace, failedCreateReplacementPath)
 	resp.Diagnostics.AddWarning(fmt.Sprintf("The plan replaces cluster %q after its create failed", id),
-		redactDiagnosticText(fmt.Sprintf("The platform still reports the cluster `failed`%s. Applying this plan deletes UID %s and creates the cluster again.", clusterStates.detail(*got), uid)))
+		redactDiagnosticText(fmt.Sprintf("The platform still reports the cluster `failed`%s. Applying this plan deletes UID %s and creates the cluster again.", clusterStates.detail(*got), mark.UID)))
 	return true
 }

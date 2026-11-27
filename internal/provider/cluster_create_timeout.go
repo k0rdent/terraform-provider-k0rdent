@@ -38,8 +38,8 @@ func onCreateTimeoutSchemaAttribute() schema.StringAttribute {
 			"the plan is empty.\n\n" +
 			"When the platform fails a create, the provider records its UID and `state = \"failed\"`. Without " +
 			"`keep`, the create returns an error and Terraform taints the cluster. With `keep`, the provider " +
-			"warns and Terraform leaves it untainted. If the create waited through the failure window and the " +
-			"cluster is still `failed`, the next normal plan calls for replacement unless `on_failed = \"keep\"`. " +
+			"warns and Terraform leaves it untainted. After the failure window, the next normal plan calls for " +
+			"replacement only if the same UID and create execution still report `failed` and `on_failed` isn't `keep`. " +
 			"An adopt-only plan keeps it for a later destroy. A `create_token` alone doesn't change a failed create's error to a warning. " +
 			"If the create finds a token-matched cluster that's already `failed`, it needs `keep` to record it.\n\n" +
 			"When a create has a UID but the wait or readback can't confirm the outcome, `keep` records that UID " +

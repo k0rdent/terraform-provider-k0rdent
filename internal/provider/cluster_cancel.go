@@ -115,13 +115,16 @@ func warnOnBusyDestroy(ctx context.Context, st tfsdk.State, diags *diag.Diagnost
 // held is the uid the row holds, "" for none. A cancel and a delete go by id,
 // so every read before one checks the uid: a cluster under the id with
 // another uid reads as gone, and nothing more is sent. See own_object.go.
-func (r *clusterResource) startDelete(ctx context.Context, target clusterTarget, id, held, onBusy string, diags *diag.Diagnostics) bool {
+func (r *clusterResource) startDelete(ctx context.Context, target clusterTarget, id, held, onBusy string, mark failedCreateMark, diags *diag.Diagnostics) bool {
 	var refused *k0rdent.DeleteClusterResponse
 	cancelled := false
 	waits := 0
 	another := ""
 	read := func(ctx context.Context) (clusterNow, error) {
 		now, err := r.clusterNow(ctx, target, id)
+		if err == nil && !mark.missing() && !mark.matches(now) {
+			return clusterNow{}, errors.New("the cluster changed since the plan. Plan again before deleting it")
+		}
 		if err == nil && now.found && held != "" && now.uid != "" && now.uid != held {
 			another = now.uid
 			return clusterNow{another: now.uid}, nil
@@ -256,8 +259,8 @@ type clusterNow struct {
 	execution string
 	// status is `operation.status`, which reads `cancelled` once a cancel
 	// has settled the cluster.
-	status k0rdent.OperationStatus
-	uid    string
+	status      k0rdent.OperationStatus
+	uid, reason string
 	// another is the uid of a cluster under the id that isn't the row's,
 	// which a destroy reads as its own being gone.
 	another string
@@ -472,11 +475,15 @@ func readClusterNow(ctx context.Context, client *k0rdent.ClientWithResponses, ta
 		}
 		return clusterNow{}, answeredWithout(got.HTTPResponse, "cluster")
 	}
-	out := clusterNow{found: true, uid: uidOf(got.JSON200.Uid)}
-	if got.JSON200.State != nil {
-		out.state = *got.JSON200.State
+	return snapshotOfCluster(*got.JSON200), nil
+}
+
+func snapshotOfCluster(c k0rdent.Cluster) clusterNow {
+	out := clusterNow{found: true, uid: uidOf(c.Uid), reason: reasonString(c.StateReason)}
+	if c.State != nil {
+		out.state = *c.State
 	}
-	if op := got.JSON200.Operation; op != nil {
+	if op := c.Operation; op != nil {
 		if op.ExecutionId != nil {
 			out.execution = *op.ExecutionId
 		}
@@ -484,5 +491,5 @@ func readClusterNow(ctx context.Context, client *k0rdent.ClientWithResponses, ta
 			out.status = *op.Status
 		}
 	}
-	return out, nil
+	return out
 }
