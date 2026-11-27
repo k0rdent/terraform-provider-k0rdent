@@ -121,8 +121,12 @@ func (r *clusterResource) startDelete(ctx context.Context, target clusterTarget,
 	cancelled := false
 	waits := 0
 	another := ""
+	gone := false
 	read := func(ctx context.Context) (clusterNow, error) {
 		now, err := r.clusterNow(ctx, target, id)
+		if err == nil && !now.found {
+			gone = true
+		}
 		if err == nil && !mark.missing() && !mark.matches(now) {
 			return clusterNow{}, errors.New("the cluster changed since the plan. Plan again before deleting it")
 		}
@@ -163,7 +167,7 @@ func (r *clusterResource) startDelete(ctx context.Context, target clusterTarget,
 		}
 	}
 	for asked := 0; asked < maxDeleteAsks; {
-		if another != "" {
+		if another != "" || gone {
 			return false
 		}
 		deleted, err := r.meta.Client.DeleteClusterWithResponse(ctx, target.region, target.project, id)
@@ -314,7 +318,7 @@ func (r *clusterResource) cancelOperation(ctx context.Context, target clusterTar
 			break
 		}
 		if isNotFound(got.HTTPResponse, got.Body) {
-			return true // gone; the next delete says so
+			return false
 		}
 		advice := fmt.Sprintf("The cluster is `%s`, and the platform deletes a cluster only once it is `active` "+
 			"or `failed`, so the destroy cancels the running operation first. The platform refused the cancel. "+

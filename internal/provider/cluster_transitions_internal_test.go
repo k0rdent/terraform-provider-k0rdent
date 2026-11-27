@@ -114,8 +114,8 @@ func TestEveryStateAfterARefusedDelete(t *testing.T) {
 			reads: []string{"creating", "quiescing"}, calls: "delete cancel", err: "accepted the cancel of `e1`, and that isn't undone"},
 		{name: "a refused cancel on a cluster that settled asks again", deletes: []int{409}, cancelStatus: 409,
 			reads: []string{"creating", "active"}, calls: "delete cancel delete"},
-		{name: "a refused cancel on a cluster that is gone asks again", deletes: []int{409}, cancelStatus: 409,
-			reads: []string{"creating"}, calls: "delete cancel delete"},
+		{name: "a refused cancel on a cluster that is gone stops", deletes: []int{409}, cancelStatus: 409,
+			reads: []string{"creating"}, calls: "delete cancel"},
 		{name: "a refused cancel on a busy cluster stops", deletes: []int{409}, cancelStatus: 409,
 			reads: []string{"updating", "updating"}, calls: "delete cancel", err: "Could not cancel"},
 	} {

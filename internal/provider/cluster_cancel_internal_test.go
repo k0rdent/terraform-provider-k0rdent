@@ -77,7 +77,9 @@ type cancelAPI struct {
 	// a new one under the id, with uid newcomer, `creating` and settling
 	// `active` two reads later. Zero never.
 	replacedOnRead int
-	reads          int
+	// goneAfterRead makes that numbered read answer 404.
+	goneAfterRead int
+	reads         int
 	// readsFail answers every read 500.
 	readsFail bool
 }
@@ -121,6 +123,9 @@ func (a *cancelAPI) serve(t *testing.T) *httptest.Server {
 		if a.reads++; a.reads == a.replacedOnRead {
 			a.state, a.uid, a.execution, a.opStatus, a.busyReads, a.settlesAfter = "creating", newcomer, "theirs", "", 0, 2
 		}
+		if a.goneAfterRead == a.reads {
+			a.state = ""
+		}
 		if a.readsFail {
 			writeTestError(t, w, http.StatusInternalServerError, "unavailable")
 			return
@@ -131,7 +136,11 @@ func (a *cancelAPI) serve(t *testing.T) *httptest.Server {
 			return
 		case "deleting":
 			a.state = "" // gone on the next read
-			writeJSON(w, map[string]any{"id": "c1", "state": "deleting"})
+			body := map[string]any{"id": "c1", "state": "deleting"}
+			if a.uid != "" {
+				body["uid"] = a.uid
+			}
+			writeJSON(w, body)
 			return
 		}
 		if (a.state == "creating" || a.state == "updating") && a.settlesAfter > 0 {
@@ -1066,6 +1075,40 @@ func TestDestroySendsNothingUncheckedWhenTheReadFails(t *testing.T) {
 				if strings.Contains(d.Summary()+d.Detail(), "finish deleting") {
 					t.Errorf("waited for a delete it never sent: %s: %s", d.Summary(), d.Detail())
 				}
+			}
+		})
+	}
+}
+
+func TestDestroyStopsWhenCancelWaitFindsAbsence(t *testing.T) {
+	const ours = "00000000-0000-4000-8000-0000000000aa"
+	for _, tc := range []struct {
+		name        string
+		afterCancel string
+		goneRead    int
+		onBusy      string
+	}{
+		{name: "cancel response then 404", afterCancel: "gone"},
+		{name: "busy wait then 404", goneRead: 3, onBusy: destroyWaits},
+		{name: "another UID before a resend", goneRead: 3, onBusy: destroyWaits},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			api := &cancelAPI{state: "creating", uid: ours, held: ours, afterCancel: tc.afterCancel, onBusy: tc.onBusy}
+			if tc.name == "another UID before a resend" {
+				api.replacedOnRead = tc.goneRead
+			} else {
+				api.goneAfterRead = tc.goneRead
+			}
+			resp := api.destroy(t)
+			if resp.Diagnostics.HasError() {
+				t.Fatalf("destroy after confirmed absence: %v", resp.Diagnostics.Errors())
+			}
+			want := "delete"
+			if tc.afterCancel != "" {
+				want = "delete cancel"
+			}
+			if got := api.callList(); got != want {
+				t.Fatalf("destroy calls = %q, want %q", got, want)
 			}
 		})
 	}
