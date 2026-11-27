@@ -28,6 +28,11 @@ func createOutcomeConfig(name, display, extras string) string {
 
 func proxyCluster(t *testing.T, c *cliRun, modify func(*http.Response) error) {
 	t.Helper()
+	proxyClusterRequests(t, c, modify, nil)
+}
+
+func proxyClusterRequests(t *testing.T, c *cliRun, modify func(*http.Response) error, intercept func(http.ResponseWriter, *http.Request) bool) {
+	t.Helper()
 	upstream, err := url.Parse(endpoint)
 	if err != nil {
 		t.Fatal(err)
@@ -36,7 +41,11 @@ func proxyCluster(t *testing.T, c *cliRun, modify func(*http.Response) error) {
 	direct := proxy.Director
 	proxy.Director = func(r *http.Request) { direct(r); r.Host = upstream.Host }
 	proxy.ModifyResponse = modify
-	server := httptest.NewServer(proxy)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		if intercept == nil || !intercept(w, req) {
+			proxy.ServeHTTP(w, req)
+		}
+	}))
 	t.Cleanup(server.Close)
 	c.addEnv(provider.EnvVar("ENDPOINT"), server.URL)
 }

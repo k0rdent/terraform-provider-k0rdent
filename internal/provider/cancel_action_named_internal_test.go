@@ -24,7 +24,7 @@ func TestEveryCancelExplanationNamesTheAction(t *testing.T) {
 
 	for _, tc := range []struct{ where, text string }{
 		{"the cluster's description", cluster.Schema.MarkdownDescription},
-		{"a destroy's wait that timed out", awaitTimedOutAdvice("updating")},
+		{"a destroy's wait that timed out", awaitTimedOutAdvice("updating", false)},
 		{"a change's wait that timed out", changeKeepsRunning},
 	} {
 		if !strings.Contains(tc.text, name) {

@@ -308,8 +308,8 @@ terraform apply destroy.tfplan
 
 The lookup returns at most one cluster. No match means both `for_each` maps
 are empty, so the apply creates nothing and records no managed cluster. An
-exact match imports that cluster with its UID and sends no create request.
-The adopt apply records the cluster's current state without changing it or
+exact token match in the configured region and project is adopted whatever its UID.
+The import records that UID and sends no create request. The adopt apply records the cluster's current state without changing it or
 waiting for its operation to settle. The plan keeps the observed values and
 names any configured differences in warnings. For example, pinning an earlier `cluster_type` version doesn't
 block the delete flow. If Terraform can't retain an unset platform value

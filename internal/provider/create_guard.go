@@ -132,14 +132,15 @@ func (e existing) refuseTokenMismatch(diags *diag.Diagnostics) {
 // Terraform plans a tainted replacement with null prior state and no prior
 // private data, just like a new create. Only the listed action distinguishes them.
 func (e existing) warnTokenMatch(diags *diag.Diagnostics, adoptOnly bool) {
-	adopt := "If this plan lists a create for it, applying adopts it, records its UID and waits for it."
-	replace := "If it lists a replace, applying deletes it and creates it again."
+	adopt := "If this plan lists a create for it, applying sends a create request. If the platform answers 409 and the token still matches, " +
+		"the provider adopts the cluster, records its UID and waits for it. An already failed cluster requires `on_create_timeout = \"keep\"`."
+	replace := "If it lists a replace, applying starts with a delete of the cluster held in state. If the delete succeeds, it sends a create request."
 	if _, busy := inFlight[e.state]; busy {
-		replace = "If it lists a replace, applying cancels it and creates it again." + e.busyNote
+		replace += " A busy delete cancels the running operation by default." + e.busyNote
 	}
 	if adoptOnly {
 		adopt = "If this plan lists a create for it, applying adopts it, records its UID and state without waiting, and sends no create request."
-		replace = "If it lists a replace, applying deletes it first and then fails because there's no cluster to adopt."
+		replace = "If it lists a replace, don't apply it. Terraform would delete the cluster before the provider can adopt it."
 	}
 	diags.AddAttributeWarning(path.Root("id"), fmt.Sprintf("The %s %q matches the configured create token", e.kind, e.id),
 		redactDiagnosticText(fmt.Sprintf("The platform reports %s %q as `%s`. Its create token equals the `create_token` this configuration supplied. %s %s",

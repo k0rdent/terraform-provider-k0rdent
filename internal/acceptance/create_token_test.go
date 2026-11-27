@@ -330,7 +330,7 @@ func TestAccKubernetesClusterCreateTokenFreshPlanAfterKillSaysItAdopts(t *testin
 	if !ok {
 		t.Fatalf("the plan after the kill failed:\n%s", out)
 	}
-	mustSay(t, "the plan after the kill", out, "If this plan lists a create for it, applying adopts it",
+	mustSay(t, "the plan after the kill", out, "If this plan lists a create for it, applying sends a create request", "answers 409",
 		"equals the `create_token` this configuration supplied", "If it lists a replace", "records its UID")
 	if strings.Contains(out, "already exists") {
 		t.Errorf("the plan after the kill says the create fails:\n%s", out)

@@ -191,8 +191,8 @@ func (r *clusterResource) Schema(ctx context.Context, _ resource.SchemaRequest, 
 			"A run killed before the create returns, such as by `kill -9` or a lost CI runner, saves no managed object. " +
 			"The cluster keeps being built with nothing in state: `terraform destroy` finds nothing to " +
 			"destroy. With the same durable `create_token` on the next apply, it adopts that cluster and " +
-			"records its UID. Without a matching token, the next apply fails with \"already exists\" and " +
-			"gives the `terraform import` that takes it back.\n\n" +
+			"records its UID. A supplied durable token that doesn't match is refused without import advice. " +
+			"If no durable token is configured and the name is taken, the provider can give a `terraform import` command.\n\n" +
 			"The platform deletes a cluster only once nothing is running on it, so destroying one that " +
 			"is still `creating` or `updating` " +
 			"cancels that operation first and warns that it did, all within the delete timeout. A plan " +
@@ -1138,7 +1138,9 @@ func (r *clusterResource) Delete(ctx context.Context, req resource.DeleteRequest
 	}
 	id := state.ID.ValueString()
 
-	if !r.startDelete(ctx, target, id, heldUID(ctx, req.Private), destroyBusyOf(state.OnDestroyBusy), heldFailedCreate(ctx, req.Private), &resp.Diagnostics) {
+	keep := state.OnCreateTimeout.ValueString() == createTimeoutKeeps
+	if !r.startDelete(ctx, target, id, heldUID(ctx, req.Private), destroyBusyOf(state.OnDestroyBusy), keep,
+		heldFailedCreate(ctx, req.Private), &resp.Diagnostics) {
 		return
 	}
 

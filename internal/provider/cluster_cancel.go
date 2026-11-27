@@ -63,11 +63,12 @@ func addClusterWaitError(diags *diag.Diagnostics, summary, advice string, err er
 // that replacement with a null prior state, so the plan looks like a create,
 // and createGuard's warning names the cancel instead.
 func warnOnBusyDestroy(ctx context.Context, st tfsdk.State, diags *diag.Diagnostics) {
-	var prior, id, onBusy types.String
+	var prior, id, onBusy, onCreate types.String
 	// Not worth failing a plan over: a state that can't be read warns nobody.
 	if st.GetAttribute(ctx, path.Root("state"), &prior).HasError() ||
 		st.GetAttribute(ctx, path.Root("id"), &id).HasError() ||
-		st.GetAttribute(ctx, path.Root(onDestroyBusyAttribute), &onBusy).HasError() {
+		st.GetAttribute(ctx, path.Root(onDestroyBusyAttribute), &onBusy).HasError() ||
+		st.GetAttribute(ctx, path.Root(onCreateTimeoutAttribute), &onCreate).HasError() {
 		return
 	}
 	from := k0rdent.ClusterState(prior.ValueString())
@@ -92,8 +93,8 @@ func warnOnBusyDestroy(ctx context.Context, st tfsdk.State, diags *diag.Diagnost
 			"upgrade leaves the cluster `failed`, which the platform does not upgrade again. If the "+
 			"destroy then fails, running it again deletes the `failed` cluster.\n\nTo let the operation finish, wait "+
 			"until the cluster reads `active` and plan again, or set `on_destroy_busy = \"wait\"` and apply it "+
-			"before destroying. That apply sends nothing and doesn't wait. If the cluster is tainted, run "+
-			"`terraform untaint` on it first, or the apply replaces it rather than recording the change.", from)))
+			"before destroying. That apply sends nothing and doesn't wait.%s", from,
+			busyUntaintAdvice(onCreate.ValueString() == createTimeoutKeeps))))
 }
 
 // startDelete sends deleteCluster and reports whether there is a delete to
@@ -115,7 +116,7 @@ func warnOnBusyDestroy(ctx context.Context, st tfsdk.State, diags *diag.Diagnost
 // held is the uid the row holds, "" for none. A cancel and a delete go by id,
 // so every read before one checks the uid: a cluster under the id with
 // another uid reads as gone, and nothing more is sent. See own_object.go.
-func (r *clusterResource) startDelete(ctx context.Context, target clusterTarget, id, held, onBusy string, mark failedCreateMark, diags *diag.Diagnostics) bool {
+func (r *clusterResource) startDelete(ctx context.Context, target clusterTarget, id, held, onBusy string, keep bool, mark failedCreateMark, diags *diag.Diagnostics) bool {
 	var refused *k0rdent.DeleteClusterResponse
 	cancelled := false
 	waits := 0
@@ -198,7 +199,7 @@ func (r *clusterResource) startDelete(ctx context.Context, target clusterTarget,
 			cancelled = true
 			asked++
 		case deleteAwaitsOperation:
-			if !r.awaitOperation(ctx, id, read, current, waits, diags) {
+			if !r.awaitOperation(ctx, id, read, current, waits, keep, diags) {
 				return false
 			}
 			waits++
@@ -225,9 +226,9 @@ const maxDeleteAsks = 3
 // states the platform deletes from, and a delete another run started is
 // waited for by the delete that follows. read is startDelete's read of the
 // cluster.
-func (r *clusterResource) awaitOperation(ctx context.Context, id string, read func(context.Context) (clusterNow, error), now clusterNow, waited int, diags *diag.Diagnostics) bool {
+func (r *clusterResource) awaitOperation(ctx context.Context, id string, read func(context.Context) (clusterNow, error), now clusterNow, waited int, keep bool, diags *diag.Diagnostics) bool {
 	const summary = "The cluster's operation did not finish before the destroy timed out"
-	advice := awaitTimedOutAdvice(string(now.state))
+	advice := awaitTimedOutAdvice(string(now.state), keep)
 	if waited > 0 {
 		if err := sleepOrCancel(ctx, fullJitter(backoffCeiling(r.meta.Wait, waited-1, time.Minute))); err != nil {
 			addAdvisedError(diags, summary, advice, err)

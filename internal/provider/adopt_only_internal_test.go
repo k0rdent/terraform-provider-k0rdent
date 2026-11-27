@@ -126,7 +126,7 @@ func TestTheAdoptOnlyWarningCoversATaintedRow(t *testing.T) {
 	text := diagText(diags)
 	containsAll(t, "the adopt warning", text,
 		"If this plan lists a create for it, applying adopts it", "sends no create request",
-		"If it lists a replace, applying deletes it first", "no cluster to adopt")
+		"If it lists a replace, don't apply it", "Terraform would delete the cluster before the provider can adopt it")
 	if strings.Contains(text, "terraform untaint") || strings.Contains(text, "terraform import") {
 		t.Errorf("the adopt warning suggests manual recovery: %s", text)
 	}
@@ -209,15 +209,15 @@ func TestTheReplacingWarningSaysAMatchingTokenIsAdopted(t *testing.T) {
 		want, never  []string
 	}{
 		"match, creating": {token: "wanted", state: "creating",
-			want: []string{"If this plan lists a create for it, applying adopts it",
-				"equals the `create_token` this configuration supplied", "If it lists a replace, applying cancels it",
+			want: []string{"If this plan lists a create for it, applying sends a create request", "answers 409",
+				"equals the `create_token` this configuration supplied", "A busy delete cancels the running operation by default",
 				"records its UID and waits for it"},
 			never: []string{"already exists", "terraform import", "terraform untaint"}},
 		"match, active": {token: "wanted", state: "active",
-			want:  []string{"If this plan lists a create for it, applying adopts it", "If it lists a replace, applying deletes it"},
+			want:  []string{"If this plan lists a create for it, applying sends a create request", "If it lists a replace, applying starts with a delete"},
 			never: []string{"already exists", "terraform untaint"}},
 		"match, failed": {token: "wanted", state: "failed",
-			want:  []string{"as `failed`", "If this plan lists a create for it, applying adopts it"},
+			want:  []string{"as `failed`", "An already failed cluster requires `on_create_timeout = \"keep\"`"},
 			never: []string{"already exists", "terraform untaint"}},
 		"another token": {token: "another-run", state: "creating",
 			want:  []string{"applying refuses to adopt it", "If it lists a replace"},
