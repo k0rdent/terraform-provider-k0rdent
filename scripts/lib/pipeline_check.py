@@ -429,15 +429,15 @@ class Run:
             self.record("- Destroy skipped because Terraform state had no managed instances.")
             return
         require(expected != 0, "The delete flow would destroy a cluster it doesn't own.")
-        _, plan = self.plan("destroy", "-destroy")
+        out, plan = self.plan("destroy", "-destroy")
+        require_no_manual_recovery(out)
         require(actions(plan) == [["delete"]], "The destroy plan didn't delete exactly one cluster.")
         if uid is not None:
             require(changes(plan)[0]["change"]["before"]["uid"] == uid,
                     f"The destroy plan didn't target UID {uid}.")
             self.record(f"- Destroy plan targets UID `{uid}`.")
         applied, _ = self.apply("destroy")
-        if uid is not None:
-            require_no_manual_recovery(applied)
+        require_no_manual_recovery(applied)
         require(not self.state(), "Destroy left a managed instance in Terraform state.")
         self.require_gone()
 
@@ -562,8 +562,9 @@ def lost_runner(run):
     require(not run.state(), "Terraform recorded the cluster before the kill.")
     run.reclaim_backend_lock()
     out, _ = run.plan("recover")
-    require("If this plan lists a create for it, applying adopts it" in plan_text(out),
-            "The recovery plan didn't describe token adoption.")
+    warning = plan_text(out)
+    require(all(text in warning for text in ("applying sends a create request", "answers 409", "adopts the cluster")),
+            "The recovery plan didn't describe token adoption after a create conflict.")
     run.apply("recover")
     after_recovery = len(run.rec.rows)
     run.check_state(uid)
@@ -729,42 +730,101 @@ def capacity_blocker(run):
                "nodePools": [{"id": pool, "nodeCount": value["node_count"]}
                              for pool, value in json.loads(run.env["TF_VAR_node_pool"]).items()],
                "tags": {TAG: token}}
+    blocker = Blocker(run, name, path, token)
     run.api("GET", path, expected=(404,))
     try:
-        run.api("POST", run.land.collection, payload, (200, 201, 202))
-        wait_for_blocker(run, path, token, remove=False)
+        answer = run.api("POST", run.land.collection, payload, (200, 201, 202))
+        blocker.note(answer or {})
+        blocker.wait_active()
         yield
     finally:
-        wait_for_blocker(run, path, token, remove=True)
+        with defer_termination():
+            blocker.remove()
 
 
-def wait_for_blocker(run, path, token, remove):
-    deadline = time.monotonic() + run.land.deadline
-    while time.monotonic() < deadline:
-        current = run.api("GET", path, expected=(200, 404))
-        if current is None:
-            require(remove, "The live capacity blocker disappeared.")
-            return
-        require((current.get("tags") or {}).get(TAG) == token, "The capacity blocker no longer belongs to this run.")
-        state = current.get("state")
-        if not remove:
-            require(state != "failed", "The live capacity blocker failed to create.")
-            if state == "active":
-                run.record(f"- Capacity blocker UID: `{current['uid']}`.")
+@contextmanager
+def defer_termination():
+    pending = []
+
+    def remember(signum, _):
+        if not pending:
+            pending.append(signum)
+
+    previous = {s: signal.signal(s, remember) for s in (signal.SIGINT, signal.SIGTERM)}
+    try:
+        yield
+    finally:
+        for signum, handler in previous.items():
+            signal.signal(signum, handler)
+    if pending:
+        interrupted(pending[0], None)
+
+
+class Blocker:
+    def __init__(self, run, name, path, token):
+        self.run, self.name, self.path, self.token = run, name, path, token
+        self.uid, self.last = None, "not yet seen"
+        self.visible = False
+
+    def note(self, row):
+        uid = row.get("uid")
+        if uid and self.uid is None:
+            self.uid = uid
+            self.run.record(f"- Capacity blocker `{self.name}` UID: `{uid}`.")
+        self.last = row.get("state") or self.last
+
+    def read(self):
+        row = self.run.api("GET", self.path, expected=(200, 404))
+        if row is None:
+            return None
+        require((row.get("tags") or {}).get(TAG) == self.token,
+                f"The capacity blocker {self.name} no longer belongs to this run.")
+        uid = row.get("uid")
+        require(uid and (self.uid is None or uid == self.uid),
+                f"The capacity blocker {self.name} has an unexpected or missing UID. No write was sent.")
+        self.note(row)
+        self.visible = True
+        return row
+
+    def description(self):
+        return f"{self.name} (UID {self.uid or 'unknown'}, last state {self.last})"
+
+    def wait_active(self):
+        deadline = time.monotonic() + self.run.land.deadline
+        while time.monotonic() < deadline:
+            row = self.read()
+            if row is not None:
+                require(self.last != "failed", f"The live capacity blocker failed to create: {self.description()}.")
+                if self.last == "active":
+                    return
+            time.sleep(1)
+        raise Failure(f"The live capacity blocker didn't become active: {self.description()}.")
+
+    def remove(self):
+        deadline = time.monotonic() + self.run.land.deadline
+        while time.monotonic() < deadline:
+            row = self.read()
+            if row is None and self.visible:
                 return
-        elif state in ("creating", "updating"):
-            execution = (current.get("operation") or {}).get("executionId")
-            if execution:
-                run.api("POST", path + "/cancel", {"executionId": execution}, (200, 202, 204, 404, 409))
-        elif state not in ("deleting", "deleted"):
-            run.api("DELETE", path, expected=(200, 202, 204, 404, 409))
-        time.sleep(1)
-    raise Failure("The live capacity blocker didn't " + ("reach 404." if remove else "become active."))
+            if row is not None:
+                self.remove_observed(row)
+            time.sleep(1)
+        if self.uid is None and not self.visible:
+            self.run.record(f"- Capacity blocker `{self.name}` stayed absent through the create reconciliation window.")
+            return
+        raise Failure(f"The live capacity blocker didn't reach 404: {self.description()}.")
+
+    def remove_observed(self, row):
+        execution = (row.get("operation") or {}).get("executionId")
+        if self.last in ("creating", "updating") and execution:
+            self.run.api("POST", self.path + "/cancel", {"executionId": execution}, (200, 202, 204, 404, 409))
+        elif self.last not in ("deleting", "deleted"):
+            self.run.api("DELETE", self.path, expected=(200, 202, 204, 404, 409))
 
 
 def require_no_manual_recovery(out):
     text = plan_text(out)
-    require(not any(command in text for command in ("terraform untaint", "terraform import", "terraform state rm")),
+    require(not re.search(r"\bterraform (?:untaint|import|state (?:rm|mv|push|replace-provider))\b", text),
             "The failed-create flow advised manual state recovery.")
 
 
@@ -772,7 +832,8 @@ def fail_create(run):
     if run.land.mode == "fake":
         run.env["TF_VAR_display_name"] = "fake-create-fails"
     with capacity_blocker(run):
-        run.plan("fail")
+        out, _ = run.plan("fail")
+        require_no_manual_recovery(out)
         out, _ = run.apply("fail", want=1)
         row = run.observe()
         uid = row["uid"]

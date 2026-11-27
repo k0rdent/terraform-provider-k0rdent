@@ -260,9 +260,12 @@ and checks that a normal retry replaces the failed UID. In live mode the case
 creates a blocker under `PIPELINE_PREFIX` with the same ClusterType and node
 counts. Choose a pool that can fit the blocker but can't fit a second cluster.
 The platform must accept the second create and then report `INSUFFICIENT_CAPACITY`.
-The case removes the blocker before retrying. Set `PIPELINE_FAILED_CREATE_BLOCKER=0`
-if the landscape can fail the first create in each variant and let the retry
-succeed without reserving capacity first.
+The case removes the blocker before retrying. Cleanup checks the blocker UID
+and token before each cancel or delete. After an uncertain create it checks for
+late visibility for up to `PIPELINE_WAIT_SECONDS`. If cleanup can't confirm a
+404, check the blocker id and last observed state in the failure output.
+Set `PIPELINE_FAILED_CREATE_BLOCKER=0` if the landscape can fail the first create
+in each variant and let the retry succeed without reserving capacity first.
 
 ### `make walkthrough-test` and `make walkthrough-api-test`
 

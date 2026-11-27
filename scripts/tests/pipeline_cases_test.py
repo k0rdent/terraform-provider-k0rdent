@@ -1,0 +1,289 @@
+from itertools import count
+import os
+from pathlib import Path
+import signal
+import subprocess
+import unittest
+from types import SimpleNamespace
+from unittest.mock import patch
+
+from pipeline_check import Failure, POSTCONDITION, Run, capacity_blocker, failed_create, interrupted
+
+
+class BlockerRun:
+    name = "pipeline-test"
+    land = SimpleNamespace(mode="live", collection="/v1/clusters", deadline=6)
+    env = {"TF_VAR_cluster_type": "/v1/type", "TF_VAR_node_pool": '{"pool":{"node_count":2}}'}
+    path = land.collection + "/" + name + "-b"
+
+    def __init__(self, scenario):
+        self.scenario = scenario
+        self.row = None
+        self.calls, self.evidence = [], []
+        self.gets = 0
+
+    def api(self, method, path, body=None, expected=()):
+        self.calls.append((method, path))
+        if method == "GET":
+            self.gets += 1
+            if self.gets == 2 and self.scenario == "delayed":
+                return None
+            if self.gets == 3 and self.scenario == "signal":
+                os.kill(os.getpid(), signal.SIGTERM)
+            if self.gets == 3 and self.scenario == "replaced":
+                self.row["uid"] = "another-uid"
+            if self.gets == 3 and self.scenario == "wrong-token":
+                self.row["tags"] = {}
+            return self.row
+        if (method, path) == ("POST", self.path + "/cancel"):
+            assert body == {"executionId": "blocker-execution"}
+            self.row["state"] = "failed"
+            return None
+        if method == "POST":
+            assert path == self.land.collection and body["id"] == self.name + "-b"
+            assert body["clusterType"] == "/v1/type" and body["nodePools"] == [{"id": "pool", "nodeCount": 2}]
+            states = {"failed": "failed", "delayed": "failed", "no-execution": "creating", "retained": "creating", "cancel": "creating"}
+            self.row = {"state": states.get(self.scenario, "active"), "uid": "blocker-uid", "tags": body["tags"]}
+            if self.scenario == "cancel":
+                self.row["operation"] = {"executionId": "blocker-execution"}
+            if self.scenario in ("delayed", "not-created"):
+                if self.scenario == "not-created":
+                    self.row = None
+                raise Failure("POST answered HTTP 504")
+            return dict(self.row)
+        assert (method, path) == ("DELETE", self.path)
+        if self.scenario != "retained":
+            self.row = None
+        return None
+
+    def record(self, message):
+        self.evidence.append(message)
+
+
+class BlockerTests(unittest.TestCase):
+    def setUp(self):
+        ticks = count()
+        for cm in (patch.dict(os.environ, {"PIPELINE_FAILED_CREATE_BLOCKER": "1"}),
+                   patch("pipeline_check.time.monotonic", lambda: next(ticks)), patch("pipeline_check.time.sleep")):
+            cm.start()
+            self.addCleanup(cm.stop)
+        old = signal.signal(signal.SIGTERM, interrupted)
+        self.addCleanup(signal.signal, signal.SIGTERM, old)
+
+    def assert_removed(self, run):
+        self.assertIsNone(run.row)
+        self.assertIn(("DELETE", run.path), run.calls)
+        self.assertTrue(any("blocker-uid" in line for line in run.evidence), run.evidence)
+
+    def test_failed_blocker_removed(self):
+        run = BlockerRun("failed")
+        with self.assertRaisesRegex(Failure, "failed to create"), capacity_blocker(run):
+            self.fail("a failed blocker began the capacity case")
+        self.assert_removed(run)
+
+    def test_cleanup_survives_second_signal(self):
+        run = BlockerRun("signal")
+        with self.assertRaises(SystemExit) as stopped, capacity_blocker(run):
+            os.kill(os.getpid(), signal.SIGTERM)
+        self.assertEqual(stopped.exception.code, 143)
+        self.assert_removed(run)
+
+    def test_uncertain_post_with_delayed_visibility(self):
+        run = BlockerRun("delayed")
+        with self.assertRaisesRegex(Failure, "504"), capacity_blocker(run):
+            self.fail("the POST didn't return success")
+        self.assertGreaterEqual(run.gets, 4)
+        self.assert_removed(run)
+
+    def test_uncertain_post_without_creation_waits_before_absence(self):
+        run = BlockerRun("not-created")
+        with self.assertRaisesRegex(Failure, "504"), capacity_blocker(run):
+            self.fail("the POST didn't return success")
+        self.assertGreater(run.gets, 2)
+        self.assertNotIn(("DELETE", run.path), run.calls)
+
+    def test_creating_without_execution_deleted(self):
+        run = BlockerRun("no-execution")
+        with self.assertRaisesRegex(Failure, "become active"), capacity_blocker(run):
+            self.fail("the blocker never became active")
+        self.assert_removed(run)
+
+    def test_retained_blocker_reports_id_and_last_state(self):
+        run = BlockerRun("retained")
+        with self.assertRaisesRegex(Failure, "pipeline-test-b.*creating"), capacity_blocker(run):
+            self.fail("the blocker never became active")
+        self.assertIn(("DELETE", run.path), run.calls)
+
+    def test_cleanup_refuses_reused_id_with_same_token(self):
+        run = BlockerRun("replaced")
+        with self.assertRaisesRegex(Failure, "UID"), capacity_blocker(run):
+            pass
+        self.assertNotIn(("DELETE", run.path), run.calls)
+        self.assertEqual(run.row["uid"], "another-uid")
+
+    def test_cleanup_refuses_wrong_token(self):
+        run = BlockerRun("wrong-token")
+        with self.assertRaisesRegex(Failure, "no longer belongs"), capacity_blocker(run):
+            pass
+        self.assertNotIn(("DELETE", run.path), run.calls)
+
+    def test_cleanup_cancels_known_execution_before_delete(self):
+        run = BlockerRun("cancel")
+        with self.assertRaisesRegex(Failure, "become active"), capacity_blocker(run):
+            self.fail("the blocker never became active")
+        self.assert_removed(run)
+        self.assertEqual(run.calls[-5:], [("GET", run.path), ("POST", run.path + "/cancel"),
+                                         ("GET", run.path), ("DELETE", run.path), ("GET", run.path)])
+
+    def test_disabled_blocker_never_calls_api(self):
+        run = BlockerRun("disabled")
+        with patch.dict(os.environ, {"PIPELINE_FAILED_CREATE_BLOCKER": "0"}), capacity_blocker(run):
+            pass
+        self.assertEqual(run.calls, [])
+
+
+class RunnerSignalTests(unittest.TestCase):
+    def test_shell_forwards_only_the_first_signal(self):
+        wrapper = Path("scripts/pipeline-check.sh").read_text()
+        stop = wrapper.split("\nstop_runner() {", 1)[1].split("\ntrap cleanup EXIT", 1)[0]
+        script = '''set -euo pipefail
+kill() { printf 'forwarded\\n'; builtin kill "$@"; }
+stop_runner() {''' + stop + '''
+trap 'stop_runner 143' TERM
+bash -c 'trap "echo cleaning; sleep 0.2; echo cleaned; exit 0" TERM; echo ready; while :; do sleep 0.05; done' &
+runner_pid=$!
+wait "$runner_pid"
+'''
+        with subprocess.Popen(["bash", "-c", script], stdout=subprocess.PIPE, text=True, start_new_session=True) as runner:
+            try:
+                self.assertEqual(runner.stdout.readline().strip(), "ready")
+                runner.send_signal(signal.SIGTERM)
+                self.assertEqual(runner.stdout.readline().strip(), "forwarded")
+                self.assertEqual(runner.stdout.readline().strip(), "cleaning")
+                runner.send_signal(signal.SIGTERM)
+                out, _ = runner.communicate(timeout=5)
+                self.assertEqual(runner.returncode, 143)
+                self.assertEqual(out.splitlines(), ["cleaned"])
+            finally:
+                if runner.poll() is None:
+                    os.killpg(runner.pid, signal.SIGKILL)
+
+
+class FailedRun:
+    name = "test"
+    path = "/v1/clusters/test"
+    land = SimpleNamespace(mode="fake", collection="/v1/clusters")
+    fixture_creates = 0
+    adopt, destroy, require_gone = Run.adopt, Run.destroy, Run.require_gone
+    no_write, create_count = Run.no_write, Run.create_count
+
+    def __init__(self, fault=""):
+        self.fault = fault
+        self.rec = SimpleNamespace(rows=[])
+        self.env = {}
+        self.owned = set()
+        self.destroyed = []
+        self.adopted = []
+
+    def record(self, _):
+        pass
+
+    def configure(self):
+        self.uid = None
+        self.env["TF_VAR_adopt_only"] = "false"
+
+    def output(self, stage, text):
+        if self.fault == stage:
+            return text + "\nWarning: Run `terraform untaint` before continuing."
+        return text
+
+    def plan(self, label, *args):
+        assert args == (("-destroy",) if label == "destroy" else ())
+        expected = {"fail": ["create"], "replace": ["delete", "create"], "adopt": ["update"], "destroy": ["delete"]}
+        action = ["delete", "create"] if label == "adopt" and self.fault == "adopt-replaces" else expected[label]
+        plan = {"resource_changes": [{"mode": "managed", "change": {"actions": action, "before": {"uid": self.uid}}}]}
+        if label == "adopt":
+            assert self.env["TF_VAR_adopt_only"] == "true"
+        return self.output(label + "-plan", f"after its create failed: {self.uid}"), plan
+
+    def apply(self, label, want=0):
+        if label == "fail":
+            return self.apply_failure(want)
+        if label == "replace":
+            writes = [("DELETE", self.path, 204), ("POST", self.land.collection, 201)]
+            self.rec.rows.extend(reversed(writes) if self.fault == "write-order" else writes)
+            self.uid = "new"
+        elif label == "adopt":
+            self.adopted.append(self.uid)
+        elif label == "destroy":
+            self.destroyed.append(self.uid)
+            self.rec.rows.append(("DELETE", self.path, 204))
+            self.uid = None
+        return self.output(label + "-apply", ""), 0
+
+    def apply_failure(self, want):
+        assert want == 1 and self.env["TF_VAR_display_name"] == "fake-create-fails"
+        self.rec.rows.append(("POST", self.land.collection, 201))
+        self.uid = "old"
+        reason = "WRONG_REASON" if self.fault == "wrong-reason" else "RESERVATION_FAILED"
+        error = "Error: Something else failed" if self.fault == "no-postcondition" else "Error: Resource postcondition failed"
+        out = f"{error}\n{POSTCONDITION}\nWarning: The platform failed the cluster create\n{reason}"
+        return self.output("fail-apply", out), 1
+
+    def writes(self, start=0):
+        return self.rec.rows[start:]
+
+    def state(self):
+        return [self.uid] if self.uid else []
+
+    def check_state(self, uid, state="active"):
+        assert uid == self.uid and state == ("active" if uid == "new" else "failed")
+
+    def observe(self):
+        assert self.uid is not None
+        return {"uid": self.uid, "state": "failed" if self.uid == "old" else "active", "stateReason": "RESERVATION_FAILED"}
+
+    def read(self):
+        return {"uid": "survivor"} if self.fault == "not-gone" and self.destroyed else None
+
+    def api(self, method, path, expected):
+        assert (method, path, expected) == ("GET", self.path, (404,))
+
+    def verify_backend(self):
+        pass
+
+    def cleanup(self):
+        pass
+
+
+class FailedCreateTests(unittest.TestCase):
+    def test_case11(self):
+        run = FailedRun()
+        failed_create(run)
+        self.assertEqual(run.adopted, ["old", "new"])
+        self.assertEqual(run.destroyed, ["old", "new"])
+        self.assertEqual(run.create_count(), 3)
+
+    def test_case11_rejects_bad_evidence(self):
+        for fault, error in (("adopt-replaces", "adopt plan didn't keep"),
+                             ("no-postcondition", "warn with the platform reason and fail only"),
+                             ("wrong-reason", "warn with the platform reason and fail only"),
+                             ("write-order", "didn't delete the old cluster before creating"),
+                             ("not-gone", "API still has a cluster")):
+            with self.subTest(fault=fault):
+                run = FailedRun(fault)
+                with self.assertRaisesRegex(Failure, error):
+                    failed_create(run)
+                if fault == "adopt-replaces":
+                    self.assertFalse(run.adopted or run.destroyed)
+
+    def test_case11_rejects_manual_recovery_advice(self):
+        for command in ("fail", "adopt", "replace", "destroy"):
+            for stage in ("plan", "apply"):
+                with self.subTest(command=command, stage=stage):
+                    with self.assertRaisesRegex(Failure, "advised manual state recovery"):
+                        failed_create(FailedRun(command + "-" + stage))
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -35,6 +35,7 @@ cleanup() {
 }
 runner_pid=
 stop_runner() {
+  trap '' INT TERM
   if [ -n "$runner_pid" ]; then
     kill -TERM "$runner_pid" 2>/dev/null || true
     wait "$runner_pid" || true
