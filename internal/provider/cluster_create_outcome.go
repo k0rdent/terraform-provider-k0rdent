@@ -95,11 +95,36 @@ func (o *clusterCreateObservation) differentUID(uid string) bool {
 	return o.uid != "" && uid != "" && uid != o.uid
 }
 
+// A resumed create may trust readiness only from the UID its state holds.
+func readHeldCluster(read stateRead[k0rdent.Cluster], uid string) stateRead[k0rdent.Cluster] {
+	return func(ctx context.Context) (*k0rdent.Cluster, *http.Response, []byte, error) {
+		got, httpResp, raw, err := read(ctx)
+		if got != nil && uidOf(got.Uid) != uid {
+			return nil, httpResp, raw, fmt.Errorf("the cluster read returned UID %q, but state holds %q. Nothing was written. Plan again", uidOf(got.Uid), uid)
+		}
+		return got, httpResp, raw, err
+	}
+}
+
+// A kept row with no lifecycle state still needs a saved plan that can wait.
+func planUnconfirmedResume(ctx context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse) {
+	if req.State.Raw.IsNull() || resp.Plan.Raw.IsNull() || priorState(ctx, req.State) != "" {
+		return
+	}
+	var uid, timeout types.String
+	resp.Diagnostics.Append(req.State.GetAttribute(ctx, path.Root("uid"), &uid)...)
+	resp.Diagnostics.Append(req.Plan.GetAttribute(ctx, path.Root(onCreateTimeoutAttribute), &timeout)...)
+	if resp.Diagnostics.HasError() || uid.ValueString() == "" || timeout.ValueString() != createTimeoutKeeps {
+		return
+	}
+	planWaitOn(ctx, req, resp, "")
+}
+
 func (o *clusterCreateObservation) reportWait(ctx context.Context, resp *resource.CreateResponse, key createKey, keep bool, err error) {
 	var failed failedClusterWait
 	switch {
 	case errors.As(err, &failed):
-		mark := failedCreateMark{UID: o.uid, Execution: o.firstExecution}
+		mark := failedCreateMark{UID: o.uid, Execution: o.firstExecution, CompletedAt: o.latest.completed}
 		if o.sawActive || !mark.matches(o.latest) {
 			mark = failedCreateMark{}
 		}

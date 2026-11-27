@@ -126,9 +126,14 @@ func (r *clusterResource) startDelete(ctx context.Context, target clusterTarget,
 		if err == nil && !mark.missing() && !mark.matches(now) {
 			return clusterNow{}, errors.New("the cluster changed since the plan. Plan again before deleting it")
 		}
-		if err == nil && now.found && held != "" && now.uid != "" && now.uid != held {
-			another = now.uid
-			return clusterNow{another: now.uid}, nil
+		if err == nil && now.found && held != "" {
+			if now.uid == "" {
+				return clusterNow{}, errors.New("the cluster read returned no UID, so the recorded UID can't be confirmed. Plan again before deleting it")
+			}
+			if now.uid != held {
+				another = now.uid
+				return clusterNow{another: now.uid}, nil
+			}
 		}
 		return now, err
 	}
@@ -261,6 +266,7 @@ type clusterNow struct {
 	// status is `operation.status`, which reads `cancelled` once a cancel
 	// has settled the cluster.
 	status      k0rdent.OperationStatus
+	completed   time.Time
 	uid, reason string
 	// another is the uid of a cluster under the id that isn't the row's,
 	// which a destroy reads as its own being gone.
@@ -490,6 +496,9 @@ func snapshotOfCluster(c k0rdent.Cluster) clusterNow {
 		}
 		if op.Status != nil {
 			out.status = *op.Status
+		}
+		if op.CompletedAt != nil {
+			out.completed = *op.CompletedAt
 		}
 	}
 	return out

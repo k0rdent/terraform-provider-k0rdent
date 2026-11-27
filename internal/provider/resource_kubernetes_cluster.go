@@ -193,6 +193,9 @@ func (r *clusterResource) Schema(ctx context.Context, _ resource.SchemaRequest, 
 			"destroy. With the same durable `create_token` on the next apply, it adopts that cluster and " +
 			"records its UID. A supplied durable token that doesn't match is refused without import advice. " +
 			"If no durable token is configured and the name is taken, the provider can give a `terraform import` command.\n\n" +
+			"The only replacement that doesn't need `allow_replace` is a failed create retained with " +
+			"[`on_create_timeout = \"keep\"`](#on_create_timeout). It replaces the cluster only while its recorded " +
+			"UID and failed create operation still match the platform.\n\n" +
 			"The platform deletes a cluster only once nothing is running on it, so destroying one that " +
 			"is still `creating` or `updating` " +
 			"cancels that operation first and warns that it did, all within the delete timeout. A plan " +
@@ -337,7 +340,9 @@ func (r *clusterResource) Schema(ctx context.Context, _ resource.SchemaRequest, 
 				MarkdownDescription: "Lifecycle state as last read. This resource waits for a settled state, " +
 					"so it is normally `active`. A plan on a cluster the platform reports `failed` warns with " +
 					"the platform's reason, and plans an update that waits for the cluster to come back " +
-					"unless `on_failed` is `keep`.",
+					"unless `on_failed` is `keep`. The only replacement that doesn't need `allow_replace` is a failed " +
+					"create retained with [`on_create_timeout = \"keep\"`](#on_create_timeout), while its recorded UID " +
+					"and failed create operation still match the platform.",
 				PlanModifiers: []planmodifier.String{stringplanmodifier.UseStateForUnknown()},
 			},
 			"self_link": schema.StringAttribute{
@@ -527,6 +532,9 @@ func (r *clusterResource) ModifyPlan(ctx context.Context, req resource.ModifyPla
 	// A create an earlier apply stopped waiting for plans an update that
 	// waits for it, though nothing in the configuration moved.
 	planResume(ctx, req, resp)
+	// A kept row with no lifecycle state also waits when its UID proves which
+	// object to read.
+	planUnconfirmedResume(ctx, req, resp)
 	// So does a cluster the last read found `failed`, unless it's kept or a
 	// cancel left it so (cluster_failed.go).
 	window := DefaultProvisionalFailureWindow
@@ -793,10 +801,25 @@ func (r *clusterResource) Update(ctx context.Context, req resource.UpdateRequest
 			if state.State.ValueString() == failedState {
 				what = "the cluster to come back from `failed`"
 			}
-			return r.waitForSettled(ctx, target, id, what)
+			read := r.reader(target, id)
+			if uid := state.UID.ValueString(); uid != "" && state.OnCreateTimeout.ValueString() == createTimeoutKeeps {
+				read = readHeldCluster(read, uid)
+			}
+			return r.waitForCluster(ctx, target, id, what, read)
 		},
 		read: func(ctx context.Context) (clusterModel, bool, diag.Diagnostics) {
-			return r.read(ctx, target, id, plan)
+			got, found, diags := r.read(ctx, target, id, plan)
+			if found && state.OnCreateTimeout.ValueString() == createTimeoutKeeps {
+				if held := state.UID.ValueString(); held != "" && got.UID.ValueString() != held {
+					diags.AddError("Could not confirm the resumed cluster's identity",
+						fmt.Sprintf("The cluster read returned UID %q, but state holds %q. Nothing was written. Plan again.", got.UID.ValueString(), held))
+				}
+				if got.State.IsNull() {
+					diags.AddError("Could not confirm the resumed cluster is ready",
+						"The cluster read returned no lifecycle state. Nothing was written. Plan again to retry readiness.")
+				}
+			}
+			return got, found, diags
 		},
 		errorState: func(ctx context.Context, st *tfsdk.State) diag.Diagnostics {
 			var diags diag.Diagnostics
@@ -805,6 +828,7 @@ func (r *clusterResource) Update(ctx context.Context, req resource.UpdateRequest
 			return diags
 		},
 		waitsOutFailed: plan.OnFailed.ValueString() != failedKept,
+		resumeUnknown:  plan.OnCreateTimeout.ValueString() == createTimeoutKeeps,
 		guardsCreate:   true,
 	}
 	if resumed.resume(ctx, req, resp) {

@@ -178,6 +178,9 @@ type resumable[M any] struct {
 	// back, and whose configuration doesn't keep it, so an object last read
 	// `failed` is waited on too (cluster_failed.go).
 	waitsOutFailed bool
+	// resumeUnknown lets a kept cluster with a held UID and no lifecycle state
+	// finish its create. The cluster's callbacks prove the UID and readiness.
+	resumeUnknown bool
 	// guardsCreate is a kind whose plan to replace an object without this
 	// provider's create token is refused without `allow_replace`
 	// (create_guard.go), so its advice names it.
@@ -204,7 +207,7 @@ func (p resumable[M]) resume(ctx context.Context, req resource.UpdateRequest, re
 func (p resumable[M]) finish(ctx context.Context, req resource.UpdateRequest, resp *resource.UpdateResponse) bool {
 	was := priorState(ctx, req.State)
 	failed := p.waitsOutFailed && was == failedState && lastFailed(ctx, req.Private).waits()
-	if was != creatingState && !failed {
+	if was != creatingState && !failed && !(p.resumeUnknown && was == "") {
 		return false
 	}
 	ctx, cancel := withTimeout(ctx, p.timeout, p.fallback, &resp.Diagnostics)
