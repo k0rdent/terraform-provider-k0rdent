@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"reflect"
+	"time"
 
 	"github.com/hashicorp/terraform-plugin-framework/diag"
 	"github.com/hashicorp/terraform-plugin-framework/path"
@@ -19,16 +20,19 @@ import (
 const failedCreateKey = "failed_create"
 
 type failedCreateMark struct {
-	UID       string `json:"uid"`
-	Execution string `json:"execution"`
+	UID         string    `json:"uid"`
+	Execution   string    `json:"execution"`
+	CompletedAt time.Time `json:"completedAt"`
 }
 
-func (m failedCreateMark) missing() bool { return m.UID == "" || m.Execution == "" }
+func (m failedCreateMark) missing() bool {
+	return m.UID == "" || m.Execution == "" || m.CompletedAt.IsZero()
+}
 
 func (m failedCreateMark) matches(now clusterNow) bool {
 	return now.found && now.uid == m.UID && now.state == k0rdent.ClusterStateFailed &&
-		now.execution == m.Execution && now.status == k0rdent.OperationStatusFailed &&
-		now.reason != string(k0rdent.StateReasonCANCELLED)
+		now.execution == m.Execution && now.completed.Equal(m.CompletedAt) &&
+		now.status == k0rdent.OperationStatusFailed && now.reason != string(k0rdent.StateReasonCANCELLED)
 }
 
 func recordFailedCreate(ctx context.Context, private privateWriter, mark failedCreateMark) diag.Diagnostics {

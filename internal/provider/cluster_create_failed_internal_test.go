@@ -21,7 +21,7 @@ func TestFailedClusterCreateWarnsOnlyWithKeep(t *testing.T) {
 			t.Run(mode+"/"+token, func(t *testing.T) {
 				platform := hardwarePlatform(t, "cluster")
 				platform.createState = "failed"
-				platform.body["operation"] = map[string]any{"executionId": "original", "status": "failed"}
+				platform.body["operation"] = map[string]any{"executionId": "original", "status": "failed", "completedAt": "2026-01-01T00:00:00Z"}
 				platform.body["stateReason"] = "INSUFFICIENT_CAPACITY"
 				platform.body["stateMessage"] = "no hosts available"
 				set := map[string]tftypes.Value{}
@@ -145,7 +145,7 @@ func TestFailedClusterCreateWarnsOnlyWithKeep(t *testing.T) {
 	t.Run("a successful replacement carries no failed create mark", func(t *testing.T) {
 		platform := hardwarePlatform(t, "cluster")
 		platform.createState = "failed"
-		platform.body["operation"] = map[string]any{"executionId": "original", "status": "failed"}
+		platform.body["operation"] = map[string]any{"executionId": "original", "status": "failed", "completedAt": "2026-01-01T00:00:00Z"}
 		run := hardwareRun(t, "cluster", platform, map[string]tftypes.Value{
 			onCreateTimeoutAttribute: tftypes.NewValue(tftypes.String, "keep"),
 		}, map[string]string{"create": "5s"})
@@ -160,7 +160,7 @@ func TestFailedClusterCreateWarnsOnlyWithKeep(t *testing.T) {
 		if err := json.Unmarshal(replace.private, &prior); err != nil || len(prior[failedCreateKey]) == 0 {
 			t.Fatalf("the replacement lost the prior failed-create mark: %v", err)
 		}
-		prior[failedCreateKey] = []byte(`{"uid":"00000000-0000-4000-8000-00000000000b","execution":"original"}`)
+		prior[failedCreateKey] = []byte(`{"uid":"00000000-0000-4000-8000-00000000000b","execution":"original","completedAt":"2026-01-01T00:00:00Z"}`)
 		wrongMarker, err := json.Marshal(prior)
 		if err != nil {
 			t.Fatal(err)
@@ -195,7 +195,7 @@ func TestFailedCreateMarkMustBelongToHeldUID(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
 	private := memPrivate{}
-	mark := failedCreateMark{UID: "held", Execution: "original"}
+	mark := failedCreateMark{UID: "held", Execution: "original", CompletedAt: time.Unix(1, 0).UTC()}
 	if ds := recordFailedCreate(ctx, private, mark); ds.HasError() {
 		t.Fatal(ds)
 	}
