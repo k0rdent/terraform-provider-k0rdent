@@ -1,4 +1,5 @@
 from itertools import count
+import json
 import os
 from pathlib import Path
 import signal
@@ -7,7 +8,7 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from pipeline_check import Failure, POSTCONDITION, Run, capacity_blocker, failed_create, interrupted
+from pipeline_check import Failure, POSTCONDITION, Run, capacity_blocker, failed_create, failed_create_with_uncertain, interrupted
 
 
 class BlockerRun:
@@ -204,8 +205,11 @@ class FailedRun:
     adopt, destroy, require_gone = Run.adopt, Run.destroy, Run.require_gone
     no_write, create_count = Run.no_write, Run.create_count
 
-    def __init__(self, fault=""):
+    def __init__(self, fault="", live=False):
         self.fault = fault
+        if live:
+            self.land = SimpleNamespace(mode="live", collection="/v1/clusters")
+        self.evidence = []
         self.rec = SimpleNamespace(rows=[], fail_first_create=False, failed_create_fixtures=0, response_fixture=None)
         self.env = {}
         self.config = SimpleNamespace(read_bytes=lambda: b"identical module")
@@ -213,8 +217,8 @@ class FailedRun:
         self.destroyed = []
         self.adopted = []
 
-    def record(self, _):
-        pass
+    def record(self, message):
+        self.evidence.append(message)
 
     def configure(self):
         self.uid = None
@@ -250,14 +254,19 @@ class FailedRun:
         return self.output(label + "-apply", ""), 0
 
     def apply_failure(self, want):
-        assert want == 1 and self.rec.fail_first_create
-        self.rec.fail_first_create = False
-        self.rec.failed_create_fixtures += 1
+        assert want == 1
+        if self.land.mode == "live":
+            assert not self.rec.fail_first_create and self.rec.response_fixture is None
+        else:
+            assert self.rec.fail_first_create
+            self.rec.fail_first_create = False
+            self.rec.failed_create_fixtures += 1
         self.rec.rows.append(("POST", self.land.collection, 201))
         if self.fault == "changed-input":
             self.env["TF_VAR_display_name"] = self.env.get("TF_VAR_display_name", "changed") + "-again"
         self.uid = "old"
-        reason = "WRONG_REASON" if self.fault == "wrong-reason" else "RESERVATION_FAILED"
+        expected = "INSUFFICIENT_CAPACITY" if self.land.mode == "live" else "RESERVATION_FAILED"
+        reason = "WRONG_REASON" if self.fault == "wrong-reason" else expected
         error = "Error: Something else failed" if self.fault == "no-postcondition" else "Error: Resource postcondition failed"
         out = f"{error}\n{POSTCONDITION}\nWarning: The platform failed the cluster create\n{reason}"
         return self.output("fail-apply", out), 1
@@ -273,7 +282,8 @@ class FailedRun:
 
     def observe(self):
         assert self.uid is not None
-        return {"uid": self.uid, "state": "failed" if self.uid == "old" else "active", "stateReason": "RESERVATION_FAILED"}
+        reason = "INSUFFICIENT_CAPACITY" if self.land.mode == "live" else "RESERVATION_FAILED"
+        return {"uid": self.uid, "state": "failed" if self.uid == "old" else "active", "stateReason": reason}
 
     def read(self):
         return {"uid": "survivor"} if self.fault == "not-gone" and self.destroyed else None
@@ -289,6 +299,27 @@ class FailedRun:
 
 
 class FailedCreateTests(unittest.TestCase):
+    def test_live_pool_needs_no_blocker_or_retry(self):
+        pool = '{"gpu-workers":{"node_count":8}}'
+        run = FailedRun(live=True)
+        with patch.dict(os.environ, {"PIPELINE_FAILED_CREATE_POOL": pool}), \
+                patch("pipeline_check.capacity_blocker", side_effect=AssertionError("created a blocker")):
+            failed_create(run)
+        self.assertEqual(run.adopted, ["old"])
+        self.assertEqual(run.destroyed, ["old"])
+        self.assertEqual(run.create_count(), 1)
+        self.assertEqual(json.loads(run.env["TF_VAR_node_pool"]), json.loads(pool))
+        self.assertTrue(any("Skipped replacement retry" in line for line in run.evidence), run.evidence)
+
+    def test_live_uncertain_resume_never_runs(self):
+        run = FailedRun(live=True)
+        with patch("pipeline_check.failed_create"), \
+                patch("pipeline_check.uncertain_resume", side_effect=AssertionError("ran a live uncertain resume")):
+            failed_create_with_uncertain(run)
+        skips = [line for line in run.evidence if line.startswith("- Skipped Resume")]
+        self.assertEqual(len(skips), 2, run.evidence)
+        self.assertTrue(all("fake markers and response fixtures" in line for line in skips), skips)
+
     def test_case11(self):
         run = FailedRun()
         failed_create(run)

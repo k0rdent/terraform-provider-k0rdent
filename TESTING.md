@@ -255,17 +255,33 @@ deletes clusters. Hold the stack's lock for a shared kind run. Set
 longer waits or different pool counts. The default live pool counts use the
 type's minimums. `PIPELINE_NODE_POOL` takes the resource's `node_pool` map as JSON.
 
-Case 11 checks adopt and destroy after a failed create, then repeats the create
-and checks that a normal retry replaces the failed UID. In live mode the case
-creates a blocker under `PIPELINE_PREFIX` with the same ClusterType and node
-counts. Choose a pool that can fit the blocker but can't fit a second cluster.
-The platform must accept the second create and then report `INSUFFICIENT_CAPACITY`.
-The case removes the blocker before retrying. Cleanup checks the blocker UID
-and token before each cancel or delete. After an uncertain create it checks for
+Case 11 has two live modes. The default blocker mode creates a blocker under
+`PIPELINE_PREFIX` with the same ClusterType and node counts as the pipeline.
+Choose a pool that can fit the blocker but can't fit a second cluster. The
+platform must accept the second create and then report `INSUFFICIENT_CAPACITY`.
+The case proves a failed create, a write-free adopt, deletion of the recorded
+UID and a normal replacement after the blocker releases capacity. Both variants
+must end with the platform answering 404. Cleanup checks the blocker UID and
+token before each cancel or delete. After an uncertain create it checks for
 late visibility for up to `PIPELINE_WAIT_SECONDS`. If cleanup can't confirm a
 404, check the blocker id and last observed state in the failure output.
-Set `PIPELINE_FAILED_CREATE_BLOCKER=0` if the landscape can fail the first create
-in each variant and let the retry succeed without reserving capacity first.
+
+For a landscape where an oversized create fails without a blocker, set
+`PIPELINE_FAILED_CREATE_POOL` to a `node_pool` JSON map large enough to produce
+`INSUFFICIENT_CAPACITY`. It replaces `PIPELINE_NODE_POOL` only for case 11's
+first live variant and creates no blocker. This mode proves the failed create,
+postcondition failure, write-free adopt, saved destroy of the same UID and
+final 404. It skips the replacement retry because the same oversized
+configuration can't gain capacity between runs. Enabling the blocker with
+`PIPELINE_FAILED_CREATE_BLOCKER=1` while the pool is set is refused at start.
+`PIPELINE_FAILED_CREATE_BLOCKER=0` disables the blocker without a pool. Use
+that only when the landscape can fail the first create in each variant and let
+the retry succeed without reserving capacity first.
+
+The fake always runs both variants. Live runs skip `Resume with a missing UID`
+and `Resume without lifecycle state`, reporting one line for each. Those
+scenarios need fake markers and response fixtures, which a real platform
+can't provide.
 
 ### `make walkthrough-test` and `make walkthrough-api-test`
 

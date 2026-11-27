@@ -2,7 +2,7 @@
 
 import argparse
 import base64
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 import json
 import os
 from pathlib import Path
@@ -871,12 +871,12 @@ def complete_failed_operation(run):
     run.rec.response_fixture = fixture
 
 
-def fail_create(run):
+def fail_create(run, pool=None):
     if run.land.mode == "fake":
         complete_failed_operation(run)
         run.rec.failed_create_fixtures = 0
         run.rec.fail_first_create = run.land.collection
-    with capacity_blocker(run):
+    with (nullcontext() if pool else capacity_blocker(run)):
         out, _ = run.plan("fail")
         require_no_manual_recovery(out)
         out, _ = run.apply("fail", want=1)
@@ -884,8 +884,8 @@ def fail_create(run):
         uid = row["uid"]
         run.owned.add(uid)
         require(row["state"] == "failed", "The platform didn't settle the create as failed.")
-        if run.land.mode == "live" and os.environ.get("PIPELINE_FAILED_CREATE_BLOCKER", "1") != "0":
-            require(row.get("stateReason") == "INSUFFICIENT_CAPACITY", "The blocked create didn't fail for capacity.")
+        if run.land.mode == "live" and (pool or os.environ.get("PIPELINE_FAILED_CREATE_BLOCKER", "1") != "0"):
+            require(row.get("stateReason") == "INSUFFICIENT_CAPACITY", "The create didn't fail for capacity.")
         errors = re.findall(r"Error: [^\n]+", out)
         require(errors == ["Error: Resource postcondition failed"] and POSTCONDITION in out
                 and "Warning: The platform failed the cluster create" in out
@@ -922,15 +922,22 @@ def retry_failed_create(run, uid, configuration):
 
 
 def failed_create(run):
-    for suffix, retry in (("-d", False), ("-r", True)):
+    pool = os.environ.get("PIPELINE_FAILED_CREATE_POOL") if run.land.mode == "live" else None
+    variants = (("-d", False),) if pool else (("-d", False), ("-r", True))
+    if pool:
+        run.record("- Skipped replacement retry: a same-config live retry needs capacity to appear after the failure. "
+                   "Making that happen for this pool would require holding most of the free machines.")
+    for suffix, retry in variants:
         run.suffix = suffix
         run.record("\n### " + ("Replace the failed create, then destroy" if retry else "Adopt and destroy the failed create"))
         before = run.create_count()
         fixtures = run.fixture_creates
         run.configure()
         try:
+            if pool:
+                run.env["TF_VAR_node_pool"] = json.dumps(json.loads(pool))
             configuration = (run.config.read_bytes(), {key: value for key, value in run.env.items() if key.startswith("TF_VAR_")})
-            uid = fail_create(run)
+            uid = fail_create(run, pool)
             if retry:
                 uid = retry_failed_create(run, uid, configuration)
             start = len(run.rec.rows)
@@ -1016,8 +1023,12 @@ def uncertain_resume(run, scenario):
 def failed_create_with_uncertain(run):
     failed_create(run)
     for suffix, scenario in (("-u", "uid"), ("-n", "state")):
+        title = "Resume with a missing UID" if scenario == "uid" else "Resume without lifecycle state"
+        if run.land.mode == "live":
+            run.record(f"- Skipped {title}: this scenario needs fake markers and response fixtures.")
+            continue
         run.suffix = suffix
-        run.record("\n### Resume with a missing UID" if scenario == "uid" else "\n### Resume without lifecycle state")
+        run.record(f"\n### {title}")
         uncertain_resume(run, scenario)
 
 

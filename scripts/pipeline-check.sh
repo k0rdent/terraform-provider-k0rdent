@@ -10,6 +10,9 @@ mode=${PIPELINE_MODE:-fake}
 case "$mode" in
   fake) ;;
   live)
+    if [ -n "${PIPELINE_FAILED_CREATE_POOL:-}" ] && [ -n "${PIPELINE_FAILED_CREATE_BLOCKER:-}" ] && [ "$PIPELINE_FAILED_CREATE_BLOCKER" != 0 ]; then
+      die 'Set PIPELINE_FAILED_CREATE_POOL or enable PIPELINE_FAILED_CREATE_BLOCKER, not both.'
+    fi
     [ -n "${K0RDENT_ENDPOINT:-}" ] && endpoint_is_encrypted "$K0RDENT_ENDPOINT" || die 'Set an HTTPS or loopback K0RDENT_ENDPOINT.'
     [ "${PIPELINE_CONFIRM:-}" = "$(endpoint_host "$K0RDENT_ENDPOINT")" ] || die 'Set PIPELINE_CONFIRM to the endpoint host and port before creating live clusters.'
     : "${PIPELINE_PREFIX:?Set a prefix for cluster ids on the live endpoint.}"

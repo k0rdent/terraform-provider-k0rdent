@@ -21,6 +21,10 @@ refuses() {
 refuses 'Use HashiCorp Terraform 1.15.5' PIPELINE_MODE=fake TF_BIN="$work/terraform"
 refuses 'Set PIPELINE_CONFIRM' PIPELINE_MODE=live K0RDENT_ENDPOINT=http://127.0.0.1:1 PIPELINE_CONFIRM=
 refuses 'Set an HTTPS or loopback K0RDENT_ENDPOINT' PIPELINE_MODE=live K0RDENT_ENDPOINT=http://example.com
+refuses 'Set PIPELINE_FAILED_CREATE_POOL or enable PIPELINE_FAILED_CREATE_BLOCKER, not both.' \
+  PIPELINE_MODE=live PIPELINE_FAILED_CREATE_POOL='{"gpu-workers":{"node_count":8}}' PIPELINE_FAILED_CREATE_BLOCKER=1 \
+  K0RDENT_ENDPOINT=http://127.0.0.1:1 PIPELINE_CONFIRM=127.0.0.1:1 PIPELINE_PREFIX=fixture \
+  K0RDENT_REGION=fixture K0RDENT_PROJECT=fixture REAL_API_CLUSTER_TYPE=fixture TF_BIN="$work/terraform"
 
 PYTHONPATH=scripts/lib python3 -B - "$work" <<'PY'
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
