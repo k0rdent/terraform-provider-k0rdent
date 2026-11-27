@@ -207,7 +207,7 @@ func (p resumable[M]) resume(ctx context.Context, req resource.UpdateRequest, re
 func (p resumable[M]) finish(ctx context.Context, req resource.UpdateRequest, resp *resource.UpdateResponse) bool {
 	was := priorState(ctx, req.State)
 	failed := p.waitsOutFailed && was == failedState && lastFailed(ctx, req.Private).waits()
-	if was != creatingState && !failed && !(p.resumeUnknown && was == "") {
+	if was != creatingState && !failed && (!p.resumeUnknown || was != "") {
 		return false
 	}
 	ctx, cancel := withTimeout(ctx, p.timeout, p.fallback, &resp.Diagnostics)
