@@ -25,6 +25,7 @@ refuses 'Set an HTTPS or loopback K0RDENT_ENDPOINT' PIPELINE_MODE=live K0RDENT_E
 PYTHONPATH=scripts/lib python3 -B - "$work" <<'PY'
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+import json
 import signal
 import subprocess
 import sys
@@ -34,9 +35,11 @@ from pipeline_check import CASES, Recorder, json_body, module_config, request
 
 
 class API(BaseHTTPRequestHandler):
+    bodies = []
+
     def do_POST(self):
         assert self.headers["Authorization"] == "Bearer fixture"
-        self.rfile.read(int(self.headers["Content-Length"]))
+        self.bodies.append(json.loads(self.rfile.read(int(self.headers["Content-Length"]))))
         self.send_response(201)
         self.end_headers()
         self.wfile.write(b'{"uid":"original"}')
@@ -55,11 +58,16 @@ with ThreadingHTTPServer(("127.0.0.1", 0), API) as api:
             path = "/v1/clusters"
             headers = {"Authorization": "Bearer fixture"}
             rec.kill_on_create = (child, path, "mine")
-            assert request(rec.endpoint + path, "POST", json_body({"id": "other"}), headers)[0] == 201
-            assert child.poll() is None, "the recorder killed the runner for an unrelated cluster"
-            status, _, body = request(rec.endpoint + path, "POST", json_body({"id": "mine"}), headers)
+            rec.fail_first_create = path
+            assert request(rec.endpoint + "/v1/regions/global/auth/token", "POST", json_body({"grant": "fixture"}), headers)[0] == 201
+            assert rec.fail_first_create == path, "the auth POST consumed the cluster create fixture"
+            assert request(rec.endpoint + path, "POST", json_body({"id": "other", "displayName": "other"}), headers)[0] == 201
+            assert API.bodies[-1]["displayName"] == "fake-create-fails", f"the first cluster POST wasn't rewritten: {API.bodies}"
+            assert child.poll() is None, f"the recorder killed the runner for an unrelated cluster: {child.poll()} {API.bodies}"
+            status, _, body = request(rec.endpoint + path, "POST", json_body({"id": "mine", "displayName": "mine"}), headers)
             assert (status, body) == (201, b'{"uid":"original"}')
             assert child.wait(timeout=2) == -signal.SIGKILL, "the answered create didn't kill the runner"
+            assert API.bodies[-1]["displayName"] == "mine", f"a later cluster POST was rewritten: {API.bodies}"
             assert rec.cluster_writes(path) == [("POST", path, 201), ("POST", path, 201)]
             assert "fixture" not in log.read_text() and "original" not in log.read_text()
     finally:

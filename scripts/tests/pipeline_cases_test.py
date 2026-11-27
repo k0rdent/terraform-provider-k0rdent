@@ -26,6 +26,10 @@ class BlockerRun:
         self.calls.append((method, path))
         if method == "GET":
             self.gets += 1
+            if self.gets == 3 and self.scenario == "cleanup-read-503":
+                raise Failure("GET answered HTTP 503")
+            if self.gets >= 3 and self.scenario == "cleanup-read-stuck":
+                raise Failure("GET answered HTTP 503")
             if self.gets == 2 and self.scenario == "delayed":
                 return None
             if self.gets == 3 and self.scenario == "signal":
@@ -52,6 +56,8 @@ class BlockerRun:
                 raise Failure("POST answered HTTP 504")
             return dict(self.row)
         assert (method, path) == ("DELETE", self.path)
+        if self.scenario == "uncertain-delete" and not any(call == ("DELETE", self.path) for call in self.calls[:-1]):
+            raise Failure("DELETE connection failed after the request")
         if self.scenario != "retained":
             self.row = None
         return None
@@ -113,6 +119,27 @@ class BlockerTests(unittest.TestCase):
         with self.assertRaisesRegex(Failure, "pipeline-test-b.*creating"), capacity_blocker(run):
             self.fail("the blocker never became active")
         self.assertIn(("DELETE", run.path), run.calls)
+
+    def test_cleanup_retries_first_get_503(self):
+        run = BlockerRun("cleanup-read-503")
+        with capacity_blocker(run):
+            pass
+        self.assert_removed(run)
+        self.assertEqual(run.gets, 5)
+
+    def test_cleanup_reads_after_uncertain_delete(self):
+        run = BlockerRun("uncertain-delete")
+        with capacity_blocker(run):
+            pass
+        self.assert_removed(run)
+        delete = run.calls.index(("DELETE", run.path))
+        self.assertEqual(run.calls[delete + 1], ("GET", run.path))
+
+    def test_cleanup_final_error_names_identity_and_last_error(self):
+        run = BlockerRun("cleanup-read-stuck")
+        with self.assertRaisesRegex(Failure, "pipeline-test-b.*blocker-uid.*active.*HTTP 503"), capacity_blocker(run):
+            pass
+        self.assertNotIn(("DELETE", run.path), run.calls)
 
     def test_cleanup_refuses_reused_id_with_same_token(self):
         run = BlockerRun("replaced")
@@ -179,8 +206,9 @@ class FailedRun:
 
     def __init__(self, fault=""):
         self.fault = fault
-        self.rec = SimpleNamespace(rows=[])
+        self.rec = SimpleNamespace(rows=[], fail_first_create=False, failed_create_fixtures=0, response_fixture=None)
         self.env = {}
+        self.config = SimpleNamespace(read_bytes=lambda: b"identical module")
         self.owned = set()
         self.destroyed = []
         self.adopted = []
@@ -222,8 +250,12 @@ class FailedRun:
         return self.output(label + "-apply", ""), 0
 
     def apply_failure(self, want):
-        assert want == 1 and self.env["TF_VAR_display_name"] == "fake-create-fails"
+        assert want == 1 and self.rec.fail_first_create
+        self.rec.fail_first_create = False
+        self.rec.failed_create_fixtures += 1
         self.rec.rows.append(("POST", self.land.collection, 201))
+        if self.fault == "changed-input":
+            self.env["TF_VAR_display_name"] = self.env.get("TF_VAR_display_name", "changed") + "-again"
         self.uid = "old"
         reason = "WRONG_REASON" if self.fault == "wrong-reason" else "RESERVATION_FAILED"
         error = "Error: Something else failed" if self.fault == "no-postcondition" else "Error: Resource postcondition failed"
@@ -263,6 +295,11 @@ class FailedCreateTests(unittest.TestCase):
         self.assertEqual(run.adopted, ["old", "new"])
         self.assertEqual(run.destroyed, ["old", "new"])
         self.assertEqual(run.create_count(), 3)
+        self.assertNotIn("TF_VAR_display_name", run.env)
+
+    def test_case11_requires_identical_retry_inputs(self):
+        with self.assertRaisesRegex(Failure, "identical configuration and inputs"):
+            failed_create(FailedRun("changed-input"))
 
     def test_case11_rejects_bad_evidence(self):
         for fault, error in (("adopt-replaces", "adopt plan didn't keep"),

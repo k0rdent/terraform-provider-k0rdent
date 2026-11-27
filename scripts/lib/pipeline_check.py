@@ -41,6 +41,10 @@ class Failure(Exception):
     pass
 
 
+class OwnershipFailure(Failure):
+    pass
+
+
 def require(condition, message):
     if not condition:
         raise Failure(message)
@@ -74,6 +78,9 @@ class Recorder:
         self.path = path
         self.rows = []
         self.kill_on_create = None
+        self.fail_first_create = False
+        self.failed_create_fixtures = 0
+        self.response_fixture = None
         self.lock = threading.Lock()
         self.server = ThreadingHTTPServer(("127.0.0.1", 0), self.handler())
         self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
@@ -112,11 +119,20 @@ class Recorder:
                     self.send_error(404)
                     return
                 start = time.monotonic()
+                if recorder.fail_first_create and self.command == "POST" and path == recorder.fail_first_create:
+                    payload = json.loads(body or b"{}")
+                    payload["displayName"] = "fake-create-fails"
+                    body = json_body(payload)
+                    recorder.fail_first_create = False
+                    recorder.failed_create_fixtures += 1
                 try:
                     status, upstream_headers, data = request(recorder.upstream + self.path, self.command, body, headers)
                 except (OSError, ValueError):
                     self.send_error(502)
                     return
+                if recorder.response_fixture is not None:
+                    status, upstream_headers, data = recorder.response_fixture(
+                        self.command, path, status, upstream_headers, data)
                 with recorder.lock:
                     recorder.rows.append((self.command, path, status))
                     with recorder.path.open("a") as log:
@@ -777,11 +793,11 @@ class Blocker:
         row = self.run.api("GET", self.path, expected=(200, 404))
         if row is None:
             return None
-        require((row.get("tags") or {}).get(TAG) == self.token,
-                f"The capacity blocker {self.name} no longer belongs to this run.")
+        if (row.get("tags") or {}).get(TAG) != self.token:
+            raise OwnershipFailure(f"The capacity blocker {self.name} no longer belongs to this run.")
         uid = row.get("uid")
-        require(uid and (self.uid is None or uid == self.uid),
-                f"The capacity blocker {self.name} has an unexpected or missing UID. No write was sent.")
+        if not uid or (self.uid is not None and uid != self.uid):
+            raise OwnershipFailure(f"The capacity blocker {self.name} has an unexpected or missing UID. No write was sent.")
         self.note(row)
         self.visible = True
         return row
@@ -802,17 +818,27 @@ class Blocker:
 
     def remove(self):
         deadline = time.monotonic() + self.run.land.deadline
+        last_error = "none"
+        confirmed_absent = False
         while time.monotonic() < deadline:
-            row = self.read()
-            if row is None and self.visible:
-                return
-            if row is not None:
-                self.remove_observed(row)
+            try:
+                row = self.read()
+                if row is None:
+                    confirmed_absent = True
+                    if self.visible:
+                        return
+                else:
+                    self.remove_observed(row)
+            except OwnershipFailure:
+                raise
+            except Failure as error:
+                # A failed read or uncertain write is settled by the next read.
+                last_error = str(error)
             time.sleep(1)
-        if self.uid is None and not self.visible:
+        if self.uid is None and not self.visible and confirmed_absent:
             self.run.record(f"- Capacity blocker `{self.name}` stayed absent through the create reconciliation window.")
             return
-        raise Failure(f"The live capacity blocker didn't reach 404: {self.description()}.")
+        raise Failure(f"The live capacity blocker didn't reach 404: {self.description()}. Last error: {last_error}.")
 
     def remove_observed(self, row):
         execution = (row.get("operation") or {}).get("executionId")
@@ -828,9 +854,28 @@ def require_no_manual_recovery(out):
             "The failed-create flow advised manual state recovery.")
 
 
+def complete_failed_operation(run):
+    previous = run.rec.response_fixture
+
+    def fixture(method, path, status, headers, data):
+        if previous is not None:
+            status, headers, data = previous(method, path, status, headers, data)
+        if method == "GET" and path == run.path and status == 200:
+            row = json.loads(data)
+            operation = row.get("operation") or {}
+            if operation.get("status") == "failed":
+                operation.setdefault("completedAt", "2026-01-01T00:00:01Z")
+                data = json_body(row)
+        return status, headers, data
+
+    run.rec.response_fixture = fixture
+
+
 def fail_create(run):
     if run.land.mode == "fake":
-        run.env["TF_VAR_display_name"] = "fake-create-fails"
+        complete_failed_operation(run)
+        run.rec.failed_create_fixtures = 0
+        run.rec.fail_first_create = run.land.collection
     with capacity_blocker(run):
         out, _ = run.plan("fail")
         require_no_manual_recovery(out)
@@ -848,11 +893,14 @@ def fail_create(run):
                 "The apply didn't warn with the platform reason and fail only on the active postcondition.")
         require_no_manual_recovery(out)
         run.check_state(uid, "failed")
+        if run.land.mode == "fake":
+            require(run.rec.failed_create_fixtures == 1, "The recorder didn't fail exactly the first create POST.")
         return uid
 
 
-def retry_failed_create(run, uid):
-    run.env["TF_VAR_display_name"] = run.name
+def retry_failed_create(run, uid, configuration):
+    current = (run.config.read_bytes(), {key: value for key, value in run.env.items() if key.startswith("TF_VAR_")})
+    require(current == configuration, "The failed create and its retry didn't use identical configuration and inputs.")
     start = len(run.rec.rows)
     out, plan = run.plan("replace")
     require(actions(plan) == [["delete", "create"]] and changes(plan)[0]["change"]["before"]["uid"] == uid,
@@ -881,9 +929,10 @@ def failed_create(run):
         fixtures = run.fixture_creates
         run.configure()
         try:
+            configuration = (run.config.read_bytes(), {key: value for key, value in run.env.items() if key.startswith("TF_VAR_")})
             uid = fail_create(run)
             if retry:
-                uid = retry_failed_create(run, uid)
+                uid = retry_failed_create(run, uid, configuration)
             start = len(run.rec.rows)
             run.adopt()
             require(not any(path == run.path + "/runtime/events" for _, path, _ in run.rec.rows[start:]),
@@ -900,9 +949,81 @@ def failed_create(run):
             run.cleanup()
 
 
+def uncertain_resume(run, scenario):
+    run.configure()
+    run.env["TF_VAR_display_name"] = "fake-never-settles" if scenario == "uid" else "readback"
+    phase = "initial"
+    reads = 0
+    active_reads = 0
+
+    def fixture(method, path, status, headers, data):
+        nonlocal phase, reads, active_reads
+        if method != "GET" or path != run.path or status != 200:
+            return status, headers, data
+        reads += 1
+        if scenario == "uid" and phase == "initial" and reads == 1:
+            return 403, headers, data
+        if scenario == "state":
+            if phase == "initial":
+                row = json.loads(data)
+                if row.get("state") == "active":
+                    active_reads += 1
+                    if active_reads == 2:
+                        return 403, headers, data
+            if phase == "hidden":
+                row = json.loads(data)
+                row.pop("state", None)
+                return status, headers, json_body(row)
+        if scenario == "uid" and phase == "resume":
+            row = json.loads(data)
+            row.pop("uid", None)
+            return status, headers, json_body(row)
+        return status, headers, data
+
+    run.rec.response_fixture = fixture
+    try:
+        run.plan("uncertain")
+        out, _ = run.apply("uncertain", want=1)
+        require("Warning: Could not confirm the cluster after create" in out and POSTCONDITION in out,
+                "The uncertain create didn't keep its UID and fail on the active postcondition.")
+        row = run.observe()
+        uid = row["uid"]
+        run.owned.add(uid)
+        run.check_state(uid, "creating" if scenario == "uid" else None)
+        phase = "hidden" if scenario == "state" else "ready"
+        out, plan = run.plan("resume")
+        require(actions(plan) == [["update"]] and changes(plan)[0]["change"]["after_unknown"].get("state") is True,
+                "The kept row didn't plan an in-place resume with unknown state.")
+        phase = "resume" if scenario == "uid" else "hidden"
+        start = len(run.rec.rows)
+        out, _ = run.apply("resume", want=1)
+        require("Nothing was written" in out and "Plan again" in out, "The saved resume didn't refuse unconfirmed readiness.")
+        run.no_write(start)
+        run.check_state(uid, "creating" if scenario == "uid" else None)
+        run.rec.response_fixture = None
+        if scenario == "state":
+            run.plan("ready")
+            run.apply("ready")
+            run.check_state(uid)
+        run.adopt()
+        run.destroy(uid=uid)
+        run.api("GET", run.path, expected=(404,))
+        run.verify_backend()
+    finally:
+        run.rec.response_fixture = None
+        run.cleanup()
+
+def failed_create_with_uncertain(run):
+    failed_create(run)
+    for suffix, scenario in (("-u", "uid"), ("-n", "state")):
+        run.suffix = suffix
+        run.record("\n### Resume with a missing UID" if scenario == "uid" else "\n### Resume without lifecycle state")
+        uncertain_resume(run, scenario)
+
+
 SCENARIOS = (lambda r: timeout_retry(r, True), lambda r: timeout_retry(r, False), lost_runner,
              refused_version, reused_name, normal_delete, absent_delete, wrong_provenance, migrate_address,
-             delete_while_creating, failed_create)
+             delete_while_creating, failed_create_with_uncertain)
 
 
 def run_case(land, work, tf, number, log):
