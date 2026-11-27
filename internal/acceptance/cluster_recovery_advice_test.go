@@ -83,7 +83,8 @@ func TestAccCreateTokenWarningExplainsConflictAndAdopts(t *testing.T) { //nolint
 	if code != 0 {
 		t.Fatalf("normal plan exited %d:\n%s", code, out)
 	}
-	mustSay(t, "normal plan", out, "1 to add, 0 to change, 0 to destroy", "sends a create request", "answers 409", "adopts the cluster")
+	mustSay(t, "normal plan", out, "1 to add, 0 to change, 0 to destroy",
+		"If this plan lists a create for it, applying sends a create request. If the platform answers 409 and the token still matches, the provider adopts the cluster, records its UID and waits for it.")
 	assertManualAdvice(t, out, false)
 	creates := &requestCounter{method: http.MethodPost, path: clusterCollection}
 	creates.start(t)()
