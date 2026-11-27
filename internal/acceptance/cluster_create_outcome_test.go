@@ -37,10 +37,10 @@ func proxyClusterRequests(t *testing.T, c *cliRun, modify func(*http.Response) e
 	if err != nil {
 		t.Fatal(err)
 	}
-	proxy := httputil.NewSingleHostReverseProxy(upstream)
-	direct := proxy.Director
-	proxy.Director = func(r *http.Request) { direct(r); r.Host = upstream.Host }
-	proxy.ModifyResponse = modify
+	proxy := &httputil.ReverseProxy{
+		Rewrite:        func(req *httputil.ProxyRequest) { req.SetURL(upstream) },
+		ModifyResponse: modify,
+	}
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
 		if intercept == nil || !intercept(w, req) {
 			proxy.ServeHTTP(w, req)
@@ -110,6 +110,9 @@ func TestAccClusterCreateReadbackFailure(t *testing.T) {
 				mustSay(t, "kept late failure", out, "Warning: The platform failed the cluster create")
 			}
 			assertCreateOutcome(t, c, name, "failed", !keep)
+			if _, marked := c.privateState(clusterType + ".test")["failed_create"]; marked {
+				t.Fatal("the cluster that already read active got a failed-create mark")
+			}
 		})
 	}
 }
@@ -117,14 +120,15 @@ func TestAccClusterCreateReadbackFailure(t *testing.T) {
 func TestAccKeptCreateCannotConfirmReadiness(t *testing.T) {
 	t.Parallel()
 	for _, tc := range []struct {
-		name, display, last string
-		status              int
-		readback            bool
+		name, display, last   string
+		status                int
+		readback, accepted504 bool
 	}{
-		{"wait-error", neverSettles, "creating", http.StatusForbidden, false},
-		{"wait-missing", neverSettles, "creating", http.StatusNotFound, false},
-		{"readback-error", "readback", "", http.StatusForbidden, true},
-		{"readback-missing", "readback", "", http.StatusNotFound, true},
+		{"wait-error", neverSettles, "creating", http.StatusForbidden, false, false},
+		{"wait-missing", neverSettles, "creating", http.StatusNotFound, false, false},
+		{"unconfirmed-timeout", neverSettles, "creating", http.StatusForbidden, false, true},
+		{"readback-error", "readback", "", http.StatusForbidden, true, false},
+		{"readback-missing", "readback", "", http.StatusNotFound, true, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
@@ -134,6 +138,13 @@ func TestAccKeptCreateCannotConfirmReadiness(t *testing.T) {
 			var seen atomic.Int32
 			var fault atomic.Bool
 			proxyCluster(t, c, func(resp *http.Response) error {
+				if tc.accepted504 && resp.StatusCode == http.StatusCreated && resp.Request.URL.Path == clusterCollection {
+					defer resp.Body.Close()
+					return rewriteResponse(resp, http.StatusGatewayTimeout, map[string]any{"error": map[string]any{
+						"code": 504, "message": "deadline exceeded", "reason": "DEADLINE_EXCEEDED",
+						"details": []any{map[string]any{"metadata": map[string]any{"clusterId": name}}},
+					}})
+				}
 				return editClusterRead(resp, clusterAPIPath(name), func(row map[string]any) int {
 					if (row["state"] == "active") == tc.readback && seen.Add(1) >= 2 && fault.CompareAndSwap(false, true) {
 						row["message"] = "fixture read failure"
@@ -149,6 +160,9 @@ func TestAccKeptCreateCannotConfirmReadiness(t *testing.T) {
 			}
 			mustSay(t, "kept create with uncertain readiness", out,
 				"Warning: Could not confirm the cluster after create", "Error: Resource postcondition failed")
+			if tc.accepted504 {
+				mustSay(t, "persisted create with a 504", out, "its workflow was slow to start")
+			}
 			uid := assertCreateOutcome(t, c, name, tc.last, false)
 			c.write(createOutcomeConfig(name, tc.display, keepCreate+"  adopt_only = true\n"))
 			unchanged := clusterWrites(t, clusterAPIPath(name))

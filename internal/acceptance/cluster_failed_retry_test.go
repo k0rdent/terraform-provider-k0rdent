@@ -9,22 +9,27 @@ import (
 )
 
 func changeFailedCluster(row map[string]any, change string) {
+	op, hasOperation := row["operation"].(map[string]any)
 	switch change {
 	case "active":
 		row["state"] = "active"
 		delete(row, "stateReason")
 		delete(row, "stateMessage")
-		if op, ok := row["operation"].(map[string]any); ok {
+		if hasOperation {
 			op["status"] = "succeeded"
 		}
 	case "cancelled":
-		row["operation"].(map[string]any)["status"] = "cancelled"
+		if hasOperation {
+			op["status"] = "cancelled"
+		}
 	case "later-operation":
-		row["operation"].(map[string]any)["executionId"] = "later-operation"
+		if hasOperation {
+			op["executionId"] = "later-operation"
+		}
 	case "different-uid":
 		row["uid"] = "00000000-0000-4000-8000-000000000123"
 	case "no-execution":
-		delete(row["operation"].(map[string]any), "executionId")
+		delete(op, "executionId")
 	}
 }
 
