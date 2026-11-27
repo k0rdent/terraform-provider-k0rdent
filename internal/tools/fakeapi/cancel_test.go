@@ -52,6 +52,20 @@ func TestDeleteIsRefusedMidOperationAndNamesTheCancel(t *testing.T) {
 	}
 }
 
+func TestEverySettleGetsAFreshCompletionInstant(t *testing.T) {
+	cluster := &cluster{op: &fakeOperation{executionID: "create-1"}}
+	cluster.finish("failed")
+	first := cluster.op.json()
+	cluster.finish("succeeded")
+	second := cluster.op.json()
+	if first["executionId"] != second["executionId"] {
+		t.Fatalf("execution changed from %v to %v", first["executionId"], second["executionId"])
+	}
+	if first["completedAt"] == second["completedAt"] {
+		t.Fatalf("both settles completed at %v", first["completedAt"])
+	}
+}
+
 func TestACancelWindsDownThenSettlesFailedAndThenItDeletes(t *testing.T) {
 	s := newState()
 	createStuck(t, s)

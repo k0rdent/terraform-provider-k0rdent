@@ -397,6 +397,7 @@ type cluster struct {
 	failedReads  int
 	op           *fakeOperation
 	opSeq        int
+	settles      int
 	// events is the runtime event log of the current or last operation.
 	events []fakeEvent
 
@@ -1706,7 +1707,9 @@ func (c *cluster) start(message string, stages ...string) {
 // A succeeded one reports neither, as no recording ever answered one on a
 // settled cluster.
 func (c *cluster) finish(status string) {
-	c.op.status, c.op.completedAt = status, fixedTimeDone
+	c.settles++
+	completed := time.Date(2026, time.September, 21, 0, 20, 0, 0, time.UTC).Add(time.Duration(c.settles) * time.Nanosecond)
+	c.op.status, c.op.completedAt = status, completed.Format(time.RFC3339Nano)
 	if status != "succeeded" {
 		c.op.reason, c.op.message = c.stateReason, c.stateMessage
 		return
@@ -2003,10 +2006,7 @@ func clusterHealth(c *cluster) map[string]any {
 	return health
 }
 
-const (
-	fixedTime     = "2026-09-21T00:00:00Z"
-	fixedTimeDone = "2026-09-21T00:20:00Z"
-)
+const fixedTime = "2026-09-21T00:00:00Z"
 
 // hostedControlPlane is the observed control plane, or nil while there is
 // nothing observed yet. The contract never publishes the block partially, and
