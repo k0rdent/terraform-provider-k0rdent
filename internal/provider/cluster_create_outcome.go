@@ -110,8 +110,8 @@ func readHeldCluster(read stateRead[k0rdent.Cluster], uid, phase string) stateRe
 		if got == nil {
 			return got, httpResp, raw, err
 		}
-		if err := heldClusterReadError(uidOf(got.Uid), uid, phase); err != nil {
-			return nil, httpResp, raw, err
+		if identityErr := heldClusterReadError(uidOf(got.Uid), uid, phase); identityErr != nil {
+			return nil, httpResp, raw, identityErr
 		}
 		return got, httpResp, raw, err
 	}

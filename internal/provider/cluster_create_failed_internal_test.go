@@ -12,7 +12,6 @@ import (
 	"github.com/google/uuid"
 	"github.com/hashicorp/terraform-plugin-framework/types"
 	"github.com/hashicorp/terraform-plugin-go/tftypes"
-	openapi_types "github.com/oapi-codegen/runtime/types"
 
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent"
 )
@@ -230,7 +229,7 @@ func TestUnconfirmedResumeUsesPrivateUIDAndOnePredicate(t *testing.T) {
 
 func TestCreateExecutionComesOnlyFromTheRunningCreate(t *testing.T) {
 	t.Parallel()
-	uid := openapi_types.UUID(uuid.MustParse("00000000-0000-4000-8000-000000000001"))
+	uid := uuid.MustParse("00000000-0000-4000-8000-000000000001")
 	creating, failed := k0rdent.ClusterStateCreating, k0rdent.ClusterStateFailed
 	running, unsuccessful := k0rdent.OperationStatusRunning, k0rdent.OperationStatusFailed
 	original, later := "original", "later"
