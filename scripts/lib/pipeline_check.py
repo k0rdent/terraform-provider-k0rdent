@@ -1352,7 +1352,8 @@ def update_tag_identity(run):
 
 def late_create_failure(run):
     run.configure()
-    run.env["TF_VAR_create_timeout"] = "1s"
+    # The resumed wait must outlast the provisional failure window.
+    run.env["TF_VAR_create_timeout"] = "3m"
     run.rec.fail_first_create = run.land.collection
     original_op = None
     phase, first_read = "initial", False
