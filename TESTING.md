@@ -263,8 +263,12 @@ The case proves a failed create, a write-free adopt, deletion of the recorded
 UID and a normal replacement after the blocker releases capacity. Both variants
 must end with the platform answering 404. Cleanup checks the blocker UID and
 token before each cancel or delete. After an uncertain create it checks for
-late visibility for up to `PIPELINE_WAIT_SECONDS`. If cleanup can't confirm a
-404, check the blocker id and last observed state in the failure output.
+late visibility for up to `PIPELINE_WAIT_SECONDS`. Only a fresh 404 near the
+cleanup deadline confirms absence, even if the accepted POST named a UID.
+Transport errors, HTTP protocol errors and non-JSON 200 responses are retried.
+Every request uses the time left after credential minting. UID or token
+mismatches stop writes immediately. Final errors name the blocker id, recorded
+UID, last state and last error, including ownership refusals.
 
 For a landscape where an oversized create fails without a blocker, set
 `PIPELINE_FAILED_CREATE_POOL` to a `node_pool` JSON map large enough to produce
@@ -287,9 +291,11 @@ lifecycle state return. Additional fake response fixtures cover identity loss
 at refresh and apply, remote metadata drift, destroy absence and a later
 operation's execution ID.
 
-Live runs skip `Resume with a missing UID` and `Resume without lifecycle state`,
-reporting one line for each. Those scenarios need fake markers and response
-fixtures, which a real platform can't provide.
+Live runs report one skip line for each of `Resume with a missing UID`,
+`Resume without lifecycle state`, `Refresh with a missing UID`, `Apply with a
+missing UID` and `Resume with remote metadata drift`. The destroy-absence,
+delete-wait UID and later-execution scenarios are also fake-only. All of these
+need fake markers or response fixtures, which a real platform can't provide.
 
 ### `make walkthrough-test` and `make walkthrough-api-test`
 
