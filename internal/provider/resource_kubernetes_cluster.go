@@ -860,8 +860,8 @@ func (r *clusterResource) Update(ctx context.Context, req resource.UpdateRequest
 			return r.waitForCluster(ctx, target, id, what, read)
 		},
 		read: func(ctx context.Context) (clusterModel, bool, diag.Diagnostics) {
-			got, found, diags := r.read(ctx, target, id, observed)
-			if found && held != "" {
+			got, readback, diags := r.read(ctx, target, id, observed)
+			if readback && held != "" {
 				if err := heldClusterReadError(got.UID.ValueString(), held, "readback"); err != nil {
 					diags.AddError("Could not confirm the cluster's identity", err.Error())
 				}
@@ -870,10 +870,10 @@ func (r *clusterResource) Update(ctx context.Context, req resource.UpdateRequest
 						"The cluster read returned no lifecycle state. Nothing was written. Plan again to retry readiness.")
 				}
 			}
-			if found {
+			if readback {
 				observed = got
 			}
-			return got, found, diags
+			return got, readback, diags
 		},
 		errorState: func(ctx context.Context, st *tfsdk.State) diag.Diagnostics {
 			var diags diag.Diagnostics
@@ -1081,13 +1081,13 @@ func (r *clusterResource) Update(ctx context.Context, req resource.UpdateRequest
 	prior := recordedOver(ctx, plan, &resp.State)
 	next, found, diags, err := settledRead(ctx, plan.State, clusterStates.settle,
 		func(ctx context.Context) (clusterModel, bool, diag.Diagnostics) {
-			got, found, diags := r.read(ctx, target, id, prior)
-			if found && held != "" {
+			got, readback, readDiags := r.read(ctx, target, id, prior)
+			if readback && held != "" {
 				if identityErr := heldClusterReadError(got.uid, held, "final readback"); identityErr != nil {
-					diags.AddError("Could not confirm the cluster's identity", identityErr.Error())
+					readDiags.AddError("Could not confirm the cluster's identity", identityErr.Error())
 				}
 			}
-			return got, found, diags
+			return got, readback, readDiags
 		},
 		func(m clusterModel) types.String { return m.State },
 		func(ctx context.Context) error {
