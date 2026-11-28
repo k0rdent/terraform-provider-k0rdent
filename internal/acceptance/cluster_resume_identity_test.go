@@ -53,11 +53,11 @@ func TestAccKeptResumeRequiresHeldUID(t *testing.T) {
 				if code != 1 {
 					t.Fatalf("resume with %s UID exited %d, want 1:\n%s", change, code, out)
 				}
-				mustSay(t, "refused resume", out, "Nothing was written", "Plan again")
-				if where == "poll" {
-					mustSay(t, "poll identity refusal", out, "The cluster's create failed")
-				} else {
-					mustSay(t, "readback identity refusal", out, "Could not confirm the resumed cluster's identity")
+				mustSay(t, "refused resume", out, "Could not confirm the cluster's identity", "Nothing was written. Plan again")
+				for _, unwanted := range []string{"The cluster's create failed", "allow_replace", "-replace"} {
+					if strings.Contains(out, unwanted) {
+						t.Errorf("identity refusal advises %q:\n%s", unwanted, out)
+					}
 				}
 				unchanged("resume with an unconfirmed UID")
 				assertCreateOutcome(t, c, name, "creating", false)

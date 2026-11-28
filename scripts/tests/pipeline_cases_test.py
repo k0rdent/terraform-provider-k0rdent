@@ -1,4 +1,5 @@
 import base64
+import http.client
 import json
 import os
 from pathlib import Path
@@ -9,7 +10,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 from urllib.error import URLError
 
-from pipeline_check import Failure, POSTCONDITION, Run, capacity_blocker, failed_create, failed_create_with_uncertain, interrupted
+from pipeline_check import Blocker, Failure, POSTCONDITION, Run, capacity_blocker, failed_create, failed_create_with_uncertain, interrupted
 
 
 class BlockerRun:
@@ -199,6 +200,61 @@ class BlockerTests(unittest.TestCase):
             self.fail("the uncertain POST succeeded")
         self.assertFalse(any("stayed absent" in line for line in run.evidence))
 
+    def test_protocol_and_json_failures_retry_cleanup(self):
+        for error in (http.client.IncompleteRead(b"{"), http.client.BadStatusLine("bad"), ValueError("not JSON")):
+            with self.subTest(error=type(error).__name__):
+                run = BlockerRun("active")
+                actual = run.api
+                pending = False
+
+                def api(method, path, *args, **kwargs):
+                    nonlocal pending
+                    if method == "GET" and pending:
+                        pending = False
+                        raise error
+                    return actual(method, path, *args, **kwargs)
+
+                run.api = api
+                with capacity_blocker(run):
+                    pending = True
+                self.assert_removed(run)
+
+    def test_post_uid_with_terminal_absence_succeeds(self):
+        run = SimpleNamespace(land=SimpleNamespace(deadline=6), api=lambda *args, **kwargs: None, record=lambda _: None)
+        blocker = Blocker(run, "pipeline-test-b", "/v1/clusters/pipeline-test-b", "token")
+        blocker.note({"uid": "recorded-uid", "state": "creating"})
+        blocker.remove()
+        self.assertGreaterEqual(blocker.last_absence, 5)
+
+    def test_ownership_refusal_has_full_context(self):
+        run = BlockerRun("wrong-token")
+        with self.assertRaisesRegex(Failure, "pipeline-test-b.*blocker-uid.*active.*no longer belongs"), capacity_blocker(run):
+            pass
+        self.assertNotIn(("DELETE", run.path), run.calls)
+
+    def test_api_recomputes_budget_after_credentials(self):
+        calls = []
+
+        def credentials(_, timeout):
+            self.assertEqual(timeout, 6)
+            time_sleep(5.5)
+            return {}
+
+        def request(*args, timeout):
+            calls.append(timeout)
+            return 404, {}, b""
+
+        clock = [0.0]
+
+        def time_sleep(seconds):
+            clock[0] += seconds
+
+        run = SimpleNamespace(rec=SimpleNamespace(endpoint="http://127.0.0.1:1"),
+                              land=SimpleNamespace(credentials=credentials, collection="/v1/clusters"), record=lambda _: None)
+        with patch("pipeline_check.request", request), patch("pipeline_check.time.monotonic", lambda: clock[0]):
+            self.assertIsNone(Run.api(run, "GET", "/v1/clusters/test-blocker", expected=(404,), timeout=6))
+        self.assertLessEqual(calls[0], 0.5)
+
     def test_cleanup_requests_use_remaining_time(self):
         run = BlockerRun("active")
         with capacity_blocker(run):
@@ -345,6 +401,10 @@ class FailedRun:
 
 
 class FailedCreateTests(unittest.TestCase):
+    def test_case11_has_no_completion_fallback(self):
+        import pipeline_check
+        self.assertFalse(hasattr(pipeline_check, "complete_failed_operation"))
+
     def test_live_pool_needs_no_blocker_or_retry(self):
         pool = '{"gpu-workers":{"node_count":8}}'
         run = FailedRun(live=True)

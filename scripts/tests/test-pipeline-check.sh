@@ -94,6 +94,12 @@ testing = " ".join(Path("TESTING.md").read_text().split())
 assert "byte-identical HCL" in testing
 assert "Resume with a missing UID" in testing and "Resume without lifecycle state" in testing
 assert "Additional fake response fixtures cover identity loss" in testing
+for title in ("Resume with a missing UID", "Resume without lifecycle state", "Refresh with a missing UID",
+              "Apply with a missing UID", "Resume with remote metadata drift"):
+    assert title in testing, title
+assert "destroy-absence" in testing and "delete-wait UID" in testing and "later-execution" in testing
+assert "HTTP protocol errors" in testing and "fresh 404 near the" in testing
+assert "time left after credential minting" in testing
 
 PY
 PYTHONPATH=scripts/lib python3 -B scripts/tests/pipeline_cases_test.py

@@ -2,6 +2,7 @@
 
 import argparse
 import base64
+import http.client
 from contextlib import contextmanager, nullcontext
 import json
 import os
@@ -357,10 +358,12 @@ class Run:
         self.record(f"- State: UID `{uid}`, `{status}`, untainted.")
 
     def api(self, method, path, payload=None, expected=(200,), timeout=45):
+        started = time.monotonic()
         headers = self.land.credentials(self.rec.endpoint, timeout=timeout)
+        remaining = max(0.001, timeout - (time.monotonic() - started))
         start = time.monotonic()
         status, _, data = request(self.rec.endpoint + path, method, None if payload is None else json_body(payload), headers,
-                                  timeout=timeout)
+                                  timeout=remaining)
         self.record(f"- API `{method} {path}`: HTTP {status}. Time: {time.monotonic() - start:.3f} s.")
         if method == "POST" and path == self.land.collection:
             self.fixture_creates += 1
@@ -782,6 +785,7 @@ class Blocker:
         self.run, self.name, self.path, self.token = run, name, path, token
         self.uid, self.last = None, "not yet seen"
         self.visible = False
+        self.last_absence = None
 
     def note(self, row):
         uid = row.get("uid")
@@ -794,11 +798,14 @@ class Blocker:
         row = self.run.api("GET", self.path, expected=(200, 404), timeout=timeout)
         if row is None:
             return None
-        if (row.get("tags") or {}).get(TAG) != self.token:
-            raise OwnershipFailure(f"The capacity blocker {self.name} no longer belongs to this run.")
-        uid = row.get("uid")
-        if not uid or (self.uid is not None and uid != self.uid):
-            raise OwnershipFailure(f"The capacity blocker {self.name} has an unexpected or missing UID. No write was sent.")
+        try:
+            if (row.get("tags") or {}).get(TAG) != self.token:
+                raise OwnershipFailure(f"The capacity blocker {self.name} no longer belongs to this run.")
+            uid = row.get("uid")
+            if not uid or (self.uid is not None and uid != self.uid):
+                raise OwnershipFailure(f"The capacity blocker {self.name} has an unexpected or missing UID. No write was sent.")
+        except OwnershipFailure as error:
+            raise OwnershipFailure(f"{self.description()}: {error}") from error
         self.note(row)
         self.visible = True
         return row
@@ -827,17 +834,20 @@ class Blocker:
                 row = self.read(max(0.001, deadline - time.monotonic()))
                 if row is None:
                     confirmed_absent = True
+                    self.last_absence = time.monotonic()
                     if self.visible:
                         return
                 else:
                     self.remove_observed(row, max(0.001, deadline - time.monotonic()))
             except OwnershipFailure:
                 raise
-            except (Failure, urllib.error.URLError, OSError, TimeoutError) as error:
+            except (Failure, urllib.error.URLError, OSError, TimeoutError,
+                    http.client.HTTPException, ValueError) as error:
                 # A failed read or uncertain write is settled by the next read.
                 last_error = str(error)
+                self.last_absence = None
             time.sleep(1)
-        if self.uid is None and not self.visible and confirmed_absent:
+        if not self.visible and self.last_absence is not None and deadline - self.last_absence <= 1:
             self.run.record(f"- Capacity blocker `{self.name}` stayed absent through the create reconciliation window.")
             return
         raise Failure(f"The live capacity blocker didn't reach 404: {self.description()}. Last error: {last_error}.")
@@ -857,26 +867,8 @@ def require_no_manual_recovery(out):
             "The failed-create flow advised manual state recovery.")
 
 
-def complete_failed_operation(run):
-    previous = run.rec.response_fixture
-
-    def fixture(method, path, status, headers, data):
-        if previous is not None:
-            status, headers, data = previous(method, path, status, headers, data)
-        if method == "GET" and path == run.path and status == 200:
-            row = json.loads(data)
-            operation = row.get("operation") or {}
-            if operation.get("status") == "failed":
-                operation.setdefault("completedAt", "2026-01-01T00:00:01Z")
-                data = json_body(row)
-        return status, headers, data
-
-    run.rec.response_fixture = fixture
-
-
 def fail_create(run, pool=None):
     if run.land.mode == "fake":
-        complete_failed_operation(run)
         run.rec.failed_create_fixtures = 0
         run.rec.fail_first_create = run.land.collection
     with (nullcontext() if pool else capacity_blocker(run)):
@@ -1230,6 +1222,205 @@ def later_execution_first_observed(run):
         run.destroy(uid=uid)
 
 
+def omitted_uid_create(run, adopt=False, only_readback=False):
+    run.configure(plain=adopt)
+    if adopt:
+        run.seed(run.token)
+        run.env["TF_VAR_adopt_only"] = "true"
+    reads, omissions = 0, 0
+
+    def fixture(method, path, status, headers, data):
+        nonlocal reads, omissions
+        if (method, path, status) == ("GET", run.path, 200):
+            reads += 1
+            if not adopt or reads >= (4 if only_readback else 2):
+                omissions += 1
+                row = json.loads(data)
+                row.pop("uid", None)
+                data = json_body(row)
+        return status, headers, data
+
+    try:
+        run.plan("omitted-uid-initial")
+        run.rec.response_fixture = fixture
+        out, code = run.apply("omitted-uid-initial", want=(0, 1))
+        rows = run.state()
+        attrs = rows[0][1]["attributes"] if rows else {}
+        require(omissions > 0, "The omitted-UID fixture never fired.")
+        if not adopt:
+            require(code == 1 and attrs.get("state") != "active", "An initial create accepted an omitted UID.")
+        elif only_readback:
+            require(code == 1 and "Nothing was written. Plan again" in plan_text(out),
+                    "An adopt readback accepted an omitted UID.")
+        else:
+            require(code == 1 and "Nothing was adopted. Plan again" in plan_text(out),
+                    "An adopt lookup without a UID was accepted.")
+    finally:
+        run.rec.response_fixture = None
+        run.cleanup()
+
+
+def failed_resume_identity(run, flavor):
+    run.configure()
+    run.env["TF_VAR_display_name"] = "fake-never-settles"
+    phase, reads = "initial", 0
+    patched = False
+    wrong_uid = "00000000-0000-4000-8000-000000000123"
+
+    def fixture(method, path, status, headers, data):
+        nonlocal reads, patched
+        if method == "PATCH" and path == run.path and 200 <= status < 300:
+            patched = True
+        if (method, path, status) != ("GET", run.path, 200):
+            return status, headers, data
+        reads += 1
+        if phase == "initial" and reads == 1:
+            return 403, headers, data
+        row = json.loads(data)
+        if flavor == "failed" and phase == "plan":
+            row.update(state="failed", stateReason="RESERVATION_FAILED")
+        if flavor in ("drift", "drift-failure") and not patched:
+            row["displayName"] = "out-of-band-change"
+        if phase == "apply":
+            row["state"] = "active"
+            if flavor in ("failed", "drift-failure"):
+                row["uid"] = wrong_uid
+        return status, headers, json_body(row)
+
+    run.rec.response_fixture = fixture
+    uid = None
+    try:
+        run.plan("resume-identity-initial")
+        out, _ = run.apply("resume-identity-initial", want=1)
+        require(POSTCONDITION in out, "The resume fixture didn't leave a kept create.")
+        uid = run.observe()["uid"]
+        run.check_state(uid, "creating")
+        phase = "plan"
+        _, plan = run.plan("resume-identity-retry")
+        require(actions(plan) == [["update"]], "The identity retry didn't plan an update.")
+        phase = "apply"
+        start = len(run.rec.rows)
+        out, code = run.apply("resume-identity-retry", want=(0, 1))
+        writes = [method for method, _, _ in run.writes(start)]
+        attrs = run.state()[0][1]["attributes"]
+        if flavor == "drift":
+            require(code == 0 and "PATCH" in writes and attrs["display_name"] == "fake-never-settles",
+                    "Same-UID drift didn't send its metadata PATCH.")
+        elif flavor == "drift-failure":
+            require(code == 1 and not writes and attrs["display_name"] == "out-of-band-change",
+                    "An identity refusal recorded planned metadata instead of observed metadata.")
+        else:
+            require(code == 1 and not writes and attrs["state"] != "active",
+                    "A failed resume accepted another UID as readiness.")
+    finally:
+        run.rec.response_fixture = None
+        run.cleanup()
+
+
+def update_tag_identity(run):
+    run.configure()
+    run.config.write_text(run.config.read_text().replace(
+        "  adopt_only        = var.adopt_only", "  adopt_only        = var.adopt_only\n  tags              = { owner = \"desired\" }"))
+    uid = run.create()
+    phase = "plan"
+    wrong_uid = "00000000-0000-4000-8000-000000000123"
+
+    def fixture(method, path, status, headers, data):
+        if (method, path, status) == ("GET", run.path, 200):
+            row = json.loads(data)
+            if phase == "plan":
+                row.setdefault("tags", {})["owner"] = "drifted"
+            else:
+                row["uid"] = wrong_uid
+            data = json_body(row)
+        return status, headers, data
+
+    run.rec.response_fixture = fixture
+    try:
+        _, plan = run.plan("update-tag-identity")
+        require(actions(plan) == [["update"]], "Tag drift didn't plan an update.")
+        phase = "apply"
+        start = len(run.rec.rows)
+        out, code = run.apply("update-tag-identity", want=(0, 1))
+        require(code == 1 and not run.writes(start) and "Nothing was written. Plan again" in plan_text(out),
+                "Tag reconciliation wrote after another UID answered.")
+        assert uid
+    finally:
+        run.rec.response_fixture = None
+        run.cleanup()
+
+
+def late_create_failure(run):
+    run.configure()
+    run.env["TF_VAR_create_timeout"] = "1s"
+    run.rec.fail_first_create = run.land.collection
+    original_op = None
+    phase, first_read = "initial", False
+
+    def fixture(method, path, status, headers, data):
+        nonlocal original_op, first_read
+        if (method, path, status) == ("POST", run.land.collection, 201):
+            original_op = json.loads(data)["operation"]["executionId"]
+        if phase == "initial" and not first_read and (method, path, status) == ("GET", run.path, 200):
+            first_read = True
+            return 403, headers, data
+        return status, headers, data
+
+    run.rec.response_fixture = fixture
+    uid = None
+    try:
+        run.plan("late-failure-initial")
+        out, _ = run.apply("late-failure-initial", want=1)
+        require(POSTCONDITION in out and original_op and first_read, "The late-failure fixture didn't keep its execution.")
+        phase = "settle"
+        for _ in range(20):
+            row = run.observe()
+            if row["state"] == "failed":
+                break
+            time.sleep(0.1)
+        operation = row["operation"]
+        require(row["state"] == "failed" and operation["status"] == "failed" and operation["executionId"] == original_op
+                and operation.get("completedAt"), "The original create didn't settle failed.")
+        uid = row["uid"]
+        replaced = False
+        for _ in range(3):
+            _, plan = run.plan("late-failure-retry")
+            if actions(plan) == [["delete", "create"]]:
+                replaced = True
+                break
+            run.apply("late-failure-retry", want=(0, 1))
+        require(replaced, "Three same-configuration plans never replaced the original failed execution.")
+    finally:
+        run.rec.response_fixture = None
+        run.cleanup()
+
+
+def direct_cancel_absence(run):
+    run.configure()
+    run.env["TF_VAR_display_name"] = "fake-never-settles"
+    run.env["TF_VAR_create_timeout"] = "1s"
+    run.plan("direct-cancel-initial")
+    run.apply("direct-cancel-initial", want=1)
+    run.adopt()
+    run.plan("direct-cancel-destroy", "-destroy")
+
+    def fixture(method, path, status, headers, data):
+        if (method, path) == ("POST", run.path + "/cancel"):
+            return 404, headers, json_body({"error": {"code": 404, "reason": "NOT_FOUND", "message": "fixture: gone"}})
+        return status, headers, data
+
+    run.rec.response_fixture = fixture
+    try:
+        start = len(run.rec.rows)
+        _, code = run.apply("direct-cancel-destroy", want=(0, 1))
+        writes = [(method, status) for method, _, status in run.writes(start)]
+        require(code == 0 and not run.state() and writes == [("DELETE", 409), ("POST", 404)],
+                "Destroy wrote after a direct cancel 404.")
+    finally:
+        run.rec.response_fixture = None
+        run.cleanup()
+
+
 def failed_create_with_uncertain(run):
     failed_create(run)
     scenarios = [("-u", "uid", "Resume with a missing UID"), ("-n", "state", "Resume without lifecycle state")]
@@ -1256,6 +1447,19 @@ def failed_create_with_uncertain(run):
         run.suffix = "-e"
         run.record("\n### First execution observed on a later operation")
         later_execution_first_observed(run)
+        for suffix, title, scenario in (
+                ("-q", "Create with an omitted UID", lambda r: omitted_uid_create(r)),
+                ("-j", "Adopt with omitted UIDs", lambda r: omitted_uid_create(r, adopt=True)),
+                ("-f", "Failed resume with another UID", lambda r: failed_resume_identity(r, "failed")),
+                ("-g", "Same-UID metadata drift", lambda r: failed_resume_identity(r, "drift")),
+                ("-t", "Tag update with another UID", update_tag_identity),
+                ("-l", "Kept create later fails", late_create_failure),
+                ("-z", "Direct cancel response 404", direct_cancel_absence),
+                ("-y", "Metadata drift with another UID", lambda r: failed_resume_identity(r, "drift-failure")),
+                ("-k", "Adopt readback with an omitted UID", lambda r: omitted_uid_create(r, adopt=True, only_readback=True))):
+            run.suffix = suffix
+            run.record(f"\n### {title}")
+            scenario(run)
 
 
 SCENARIOS = (lambda r: timeout_retry(r, True), lambda r: timeout_retry(r, False), lost_runner,
