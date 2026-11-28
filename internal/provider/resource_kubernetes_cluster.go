@@ -887,9 +887,12 @@ func (r *clusterResource) Update(ctx context.Context, req resource.UpdateRequest
 			return reportPendingCreateFailure(ctx, pending, failureWatch, req.Private, err, &resp.Diagnostics)
 		},
 	}
-	if unconfirmed {
+	if unconfirmed || !pending.missing() && state.State.ValueString() == failedState {
 		resumed.finish(ctx, req, resp)
 		if resp.Diagnostics.HasError() {
+			return
+		}
+		if !failedCreate(ctx, req.Private).missing() {
 			return
 		}
 		if onlyResume(req.Plan.Raw, req.State.Raw) {

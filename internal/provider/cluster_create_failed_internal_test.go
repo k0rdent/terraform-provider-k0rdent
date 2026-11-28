@@ -3,6 +3,7 @@ package provider
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"maps"
 	"net/http"
 	"strings"
@@ -10,6 +11,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/hashicorp/terraform-plugin-framework/diag"
 	"github.com/hashicorp/terraform-plugin-framework/types"
 	"github.com/hashicorp/terraform-plugin-go/tftypes"
 
@@ -193,6 +195,29 @@ func TestFailedClusterCreateWarnsOnlyWithKeep(t *testing.T) {
 			t.Error("a failure after successful replacement should plan a wait without another replacement")
 		}
 	})
+}
+
+func TestPendingCreateFailureRecordsItsMark(t *testing.T) {
+	t.Parallel()
+	now := time.Date(2026, time.January, 1, 0, 0, 0, 0, time.UTC)
+	pending := pendingCreate{UID: "held", Execution: "original"}
+	observed := &clusterCreateObservation{latest: clusterNow{found: true, uid: pending.UID, state: k0rdent.ClusterStateFailed,
+		execution: pending.Execution, status: k0rdent.OperationStatusFailed, completed: now, reason: "RESERVATION_FAILED"}}
+	private := memPrivate{}
+	var diags diag.Diagnostics
+	err := failedClusterWait{error: errors.New("create failed"), uid: pending.UID, reason: "RESERVATION_FAILED"}
+	if !reportPendingCreateFailure(context.Background(), pending, observed, private, err, &diags) {
+		t.Fatal("the pending create's own failed execution wasn't classified")
+	}
+	if got := failedCreate(context.Background(), private); got.UID != pending.UID || got.Execution != pending.Execution || !got.CompletedAt.Equal(now) {
+		t.Fatalf("mark = %+v, want the pending create operation", got)
+	}
+	if !pendingCreateOf(context.Background(), private).missing() {
+		t.Fatal("pending provenance wasn't cleared after classification")
+	}
+	if len(diags.Warnings()) != 1 || diags.HasError() {
+		t.Fatalf("diagnostics = %v, want one untainted warning", diags)
+	}
 }
 
 func TestUnconfirmedResumeUsesPrivateUIDAndOnePredicate(t *testing.T) {
