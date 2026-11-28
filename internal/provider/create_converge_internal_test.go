@@ -84,6 +84,10 @@ func (a *clusterAPI) handle(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusCreated)
 		a.write(w, a.cluster(body.ID))
 	case http.MethodGet:
+		if strings.HasSuffix(r.URL.Path, "/networking/vpcs") {
+			a.write(w, map[string]any{"items": []any{}})
+			return
+		}
 		if a.readAnswer != nil && a.readAnswer(w) {
 			return
 		}
@@ -115,6 +119,7 @@ func (a *clusterAPI) cluster(id string) map[string]any {
 		"health": map[string]string{"state": "unknown"},
 	}
 	if tags := a.tags[id]; tags != nil {
+		c["uid"] = "00000000-0000-4000-8000-0000000000aa"
 		c["tags"] = tags
 	}
 	return c

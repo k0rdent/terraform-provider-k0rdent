@@ -661,7 +661,7 @@ func (r *clusterResource) Create(ctx context.Context, req resource.CreateRequest
 	var observed clusterCreateObservation
 	timeoutID := timeoutMetadataID("clusterId")
 	create := convergingCreate{
-		key: key, kind: "cluster", what: "create the cluster", adoptOnly: plan.AdoptOnly.ValueBool(),
+		key: key, kind: "cluster", what: "create the cluster", adoptOnly: plan.AdoptOnly.ValueBool(), requireUID: true,
 		resourceName: ResourceName(clusterResourceSuffix),
 		importID:     scopedImportID(target),
 		send: func(ctx context.Context) createAnswer {
@@ -769,6 +769,9 @@ func (r *clusterResource) Read(ctx context.Context, req resource.ReadRequest, re
 		if state.State.ValueString() == string(k0rdent.ClusterStateActive) && !failedCreate(ctx, req.Private).missing() {
 			resp.Diagnostics.Append(recordFailedCreate(ctx, resp.Private, failedCreateMark{})...)
 		}
+		if state.State.ValueString() == string(k0rdent.ClusterStateActive) && !pendingCreateOf(ctx, req.Private).missing() {
+			resp.Diagnostics.Append(recordPendingCreate(ctx, resp.Private, pendingCreate{})...)
+		}
 	}
 	if !found {
 		// Gone. Dropping it from state is the provider's call, not the
@@ -803,6 +806,44 @@ func (r *clusterResource) Update(ctx context.Context, req resource.UpdateRequest
 	id := state.ID.ValueString()
 	unconfirmed := unconfirmedClusterCreate(ctx, state, req.Private)
 	held := heldUID(ctx, req.Private)
+	observed := state
+	remoteToken := ""
+	found := true
+	_, metadataMayChange, _ := plan.metadata().patch(ctx, state.metadata())
+	var confirmedDiags diag.Diagnostics
+	if metadataMayChange || !onlyProviderSettingsChanged(plan, state) || unconfirmed {
+		observed, remoteToken, found, confirmedDiags = r.readConfirmedCluster(ctx, target, id, state, held)
+		resp.Diagnostics.Append(confirmedDiags...)
+		if resp.Diagnostics.HasError() {
+			resp.Diagnostics.Append(resp.State.Set(ctx, &observed)...)
+			return
+		}
+		if !found {
+			resp.Diagnostics.AddError("Could not confirm the cluster's identity", "Nothing was written. Plan again.")
+			return
+		}
+	}
+	state = observed
+	resp.Diagnostics.Append(req.State.Set(ctx, &state)...)
+	resp.Diagnostics.Append(resp.State.Set(ctx, &state)...)
+	pending := pendingCreateOf(ctx, req.Private)
+	failureWatch := &clusterCreateObservation{uid: held, firstExecution: pending.Execution, createdHere: true}
+	confirm := func() bool {
+		observed, remoteToken, found, confirmedDiags = r.readConfirmedCluster(ctx, target, id, state, held)
+		resp.Diagnostics.Append(confirmedDiags...)
+		if resp.Diagnostics.HasError() {
+			resp.Diagnostics.Append(resp.State.Set(ctx, &observed)...)
+			return false
+		}
+		if !found {
+			resp.Diagnostics.AddError("Could not confirm the cluster's identity", "Nothing was written. Plan again.")
+			return false
+		}
+		state = observed
+		resp.Diagnostics.Append(req.State.Set(ctx, &state)...)
+		resp.Diagnostics.Append(resp.State.Set(ctx, &state)...)
+		return true
+	}
 	resumed := resumable[clusterModel]{
 		kind: "cluster", resourceName: ResourceName(clusterResourceSuffix),
 		timeout: plan.Timeouts.Create, fallback: clusterStates.timeout(r.meta.Wait),
@@ -812,33 +853,39 @@ func (r *clusterResource) Update(ctx context.Context, req resource.UpdateRequest
 				what = "the cluster to come back from `failed`"
 			}
 			read := r.reader(target, id)
-			if unconfirmed {
+			if held != "" {
 				read = readHeldCluster(read, held, "poll")
 			}
+			read = failureWatch.read(read)
 			return r.waitForCluster(ctx, target, id, what, read)
 		},
 		read: func(ctx context.Context) (clusterModel, bool, diag.Diagnostics) {
-			got, found, diags := r.read(ctx, target, id, plan)
-			if found && unconfirmed {
+			got, found, diags := r.read(ctx, target, id, observed)
+			if found && held != "" {
 				if err := heldClusterReadError(got.UID.ValueString(), held, "readback"); err != nil {
-					diags.AddError("Could not confirm the resumed cluster's identity", err.Error())
+					diags.AddError("Could not confirm the cluster's identity", err.Error())
 				}
 				if got.State.IsNull() {
 					diags.AddError("Could not confirm the resumed cluster is ready",
 						"The cluster read returned no lifecycle state. Nothing was written. Plan again to retry readiness.")
 				}
 			}
+			if found {
+				observed = got
+			}
 			return got, found, diags
 		},
 		errorState: func(ctx context.Context, st *tfsdk.State) diag.Diagnostics {
 			var diags diag.Diagnostics
-			next := planOverPrior(plan, state)
-			diags.Append(st.Set(ctx, &next)...)
+			diags.Append(st.Set(ctx, &observed)...)
 			return diags
 		},
 		waitsOutFailed: plan.OnFailed.ValueString() != failedKept,
 		resumeUnknown:  unconfirmed && state.State.IsNull(),
 		guardsCreate:   true,
+		reportWait: func(err error) bool {
+			return reportPendingCreateFailure(ctx, pending, failureWatch, req.Private, err, &resp.Diagnostics)
+		},
 	}
 	if unconfirmed {
 		resumed.finish(ctx, req, resp)
@@ -849,7 +896,7 @@ func (r *clusterResource) Update(ctx context.Context, req resource.UpdateRequest
 			return
 		}
 		resp.Diagnostics.Append(resp.State.Get(ctx, &state)...)
-		if resp.Diagnostics.HasError() {
+		if resp.Diagnostics.HasError() || !confirm() {
 			return
 		}
 	}
@@ -906,22 +953,15 @@ func (r *clusterResource) Update(ctx context.Context, req resource.UpdateRequest
 		return
 	}
 
+	if metadataChanged && !confirm() {
+		return
+	}
 	leftFailed := false
 	if metadataChanged {
 		// A PATCH's tags replace the platform's. The create token isn't in
 		// state, so it's read back and sent with them.
 		if md.Tags != nil {
-			got, err := r.meta.Client.GetClusterWithResponse(ctx, target.region, target.project, id, nil)
-			if err != nil || got.JSON200 == nil {
-				var respBody []byte
-				var httpResp *http.Response
-				if got != nil {
-					respBody, httpResp = got.Body, got.HTTPResponse
-				}
-				addAPIError(&resp.Diagnostics, "read the cluster before updating its tags", httpResp, respBody, err)
-				return
-			}
-			md.Tags = keepCreateToken(md.Tags, createTokenOf(presentMap(got.JSON200.Tags)))
+			md.Tags = keepCreateToken(md.Tags, remoteToken)
 		}
 		body := k0rdent.ClusterUpdateRequest{
 			DisplayName: md.DisplayName,
@@ -958,8 +998,11 @@ func (r *clusterResource) Update(ctx context.Context, req resource.UpdateRequest
 	// queued says a change went that the platform works on after answering.
 	queued := false
 	if securityGroupsChanged(plan, state) {
+		if !confirm() {
+			return
+		}
 		queued = true
-		resp.Diagnostics.Append(r.setSecurityGroups(ctx, target, id, plan.SecurityGroups)...)
+		resp.Diagnostics.Append(r.setSecurityGroups(ctx, target, id, held, plan.SecurityGroups)...)
 		if resp.Diagnostics.HasError() {
 			return
 		}
@@ -969,6 +1012,9 @@ func (r *clusterResource) Update(ctx context.Context, req resource.UpdateRequest
 	// a raise is refused while the cluster isn't `active`. The platform
 	// refuses `storage` alongside `securityGroups` in any case.
 	if storageRaised(plan, state) {
+		if !confirm() {
+			return
+		}
 		queued = true
 		resp.Diagnostics.Append(r.raiseStorage(ctx, target, id, plan.StorageCeilingGiB)...)
 		if resp.Diagnostics.HasError() {
@@ -976,6 +1022,9 @@ func (r *clusterResource) Update(ctx context.Context, req resource.UpdateRequest
 		}
 	}
 
+	if (metadataChanged || queued) && !confirm() {
+		return
+	}
 	// refuseVersionChange stopped a refRefused change before anything was
 	// sent, so one never reaches here. Were it to, the upgrade waits on the
 	// cluster and reports what it finds.
@@ -985,14 +1034,14 @@ func (r *clusterResource) Update(ctx context.Context, req resource.UpdateRequest
 		// The upgrade makes the node count changes too, each before or after
 		// the step whose bounds admit it.
 		queued = true
-		resp.Diagnostics.Append(r.upgrade(ctx, target, id, plan, &resp.State)...)
+		resp.Diagnostics.Append(r.upgrade(ctx, target, id, held, plan, &resp.State)...)
 	default:
 		want, have, d := r.poolCounts(ctx, target, id, plan, state)
 		resp.Diagnostics.Append(d...)
 		if !resp.Diagnostics.HasError() {
 			up, down := poolChanges(want, have)
 			queued = queued || len(up.NodePools)+len(down.NodePools) > 0
-			resp.Diagnostics.Append(r.scaleEach(ctx, target, id, up, down)...)
+			resp.Diagnostics.Append(r.scaleEach(ctx, target, id, held, up, down)...)
 		}
 	}
 	if resp.Diagnostics.HasError() {
@@ -1017,7 +1066,11 @@ func (r *clusterResource) Update(ctx context.Context, req resource.UpdateRequest
 
 	// Metadata alone on a `failed` cluster has nothing to wait for.
 	if queued || !leftFailed {
-		if err := r.waitForSettled(ctx, target, id, "the cluster to finish updating"); err != nil {
+		read := r.reader(target, id)
+		if held != "" {
+			read = readHeldCluster(read, held, "update poll")
+		}
+		if err := r.waitForCluster(ctx, target, id, "the cluster to finish updating", read); err != nil {
 			addClusterWaitError(&resp.Diagnostics, "The cluster did not settle after the change", changeKeepsRunning, err)
 			return
 		}
@@ -1028,11 +1081,21 @@ func (r *clusterResource) Update(ctx context.Context, req resource.UpdateRequest
 	prior := recordedOver(ctx, plan, &resp.State)
 	next, found, diags, err := settledRead(ctx, plan.State, clusterStates.settle,
 		func(ctx context.Context) (clusterModel, bool, diag.Diagnostics) {
-			return r.read(ctx, target, id, prior)
+			got, found, diags := r.read(ctx, target, id, prior)
+			if found && held != "" {
+				if identityErr := heldClusterReadError(got.uid, held, "final readback"); identityErr != nil {
+					diags.AddError("Could not confirm the cluster's identity", identityErr.Error())
+				}
+			}
+			return got, found, diags
 		},
 		func(m clusterModel) types.String { return m.State },
 		func(ctx context.Context) error {
-			return r.waitForSettled(ctx, target, id, "the cluster to finish updating")
+			read := r.reader(target, id)
+			if held != "" {
+				read = readHeldCluster(read, held, "update poll")
+			}
+			return r.waitForCluster(ctx, target, id, "the cluster to finish updating", read)
 		})
 	resp.Diagnostics.Append(diags...)
 	if err != nil {
@@ -1109,13 +1172,13 @@ func poolChanges(want, have map[string]int) (up, down k0rdent.ClusterScaleReques
 
 // scaleEach sends each non-empty request in turn, waiting each out before the
 // next: a second request against a running workflow is answered 409.
-func (r *clusterResource) scaleEach(ctx context.Context, target clusterTarget, id string, requests ...k0rdent.ClusterScaleRequest) diag.Diagnostics {
+func (r *clusterResource) scaleEach(ctx context.Context, target clusterTarget, id, held string, requests ...k0rdent.ClusterScaleRequest) diag.Diagnostics {
 	var diags diag.Diagnostics
 	for _, body := range requests {
 		if len(body.NodePools) == 0 {
 			continue
 		}
-		diags.Append(r.scaleOnce(ctx, target, id, body)...)
+		diags.Append(r.scaleOnce(ctx, target, id, held, body)...)
 		if diags.HasError() {
 			return diags
 		}
@@ -1123,7 +1186,7 @@ func (r *clusterResource) scaleEach(ctx context.Context, target clusterTarget, i
 	return diags
 }
 
-func (r *clusterResource) scaleOnce(ctx context.Context, target clusterTarget, id string, body k0rdent.ClusterScaleRequest) diag.Diagnostics {
+func (r *clusterResource) scaleOnce(ctx context.Context, target clusterTarget, id, held string, body k0rdent.ClusterScaleRequest) diag.Diagnostics {
 	var diags diag.Diagnostics
 
 	// A refusal that scaleMayRetry admits is waited out.
@@ -1148,6 +1211,9 @@ func (r *clusterResource) scaleOnce(ctx context.Context, target clusterTarget, i
 				if readErr != nil || got.JSON200 == nil || got.JSON200.State == nil {
 					return "", false
 				}
+				if held != "" && heldClusterReadError(uidOf(got.JSON200.Uid), held, "scale preflight") != nil {
+					return "", false
+				}
 				return *got.JSON200.State, true
 			}) {
 				return false, refusal, nil
@@ -1161,7 +1227,11 @@ func (r *clusterResource) scaleOnce(ctx context.Context, target clusterTarget, i
 		addWaitError(&diags, "Could not scale the cluster", err)
 		return diags
 	}
-	if err := r.waitForSettled(ctx, target, id, "the cluster to finish scaling"); err != nil {
+	read := r.reader(target, id)
+	if held != "" {
+		read = readHeldCluster(read, held, "scale poll")
+	}
+	if err := r.waitForCluster(ctx, target, id, "the cluster to finish scaling", read); err != nil {
 		addClusterWaitError(&diags, "The cluster did not settle after scaling", changeKeepsRunning, err)
 	}
 	return diags
@@ -1529,7 +1599,7 @@ func securityGroupsChanged(plan, state clusterModel) bool {
 // setSecurityGroups replaces the cluster's whole binding and waits for the
 // cluster to settle. The platform answers 202 and re-renders every network
 // bundle the cluster has, which moves it to `updating` until that finishes.
-func (r *clusterResource) setSecurityGroups(ctx context.Context, target clusterTarget, id string, list types.List) diag.Diagnostics {
+func (r *clusterResource) setSecurityGroups(ctx context.Context, target clusterTarget, id, held string, list types.List) diag.Diagnostics {
 	var diags diag.Diagnostics
 	groups, d := optionalStringList(ctx, list)
 	diags.Append(d...)
@@ -1548,7 +1618,11 @@ func (r *clusterResource) setSecurityGroups(ctx context.Context, target clusterT
 		addAPIError(&diags, "change the cluster's security groups", httpResp, respBody, err)
 		return diags
 	}
-	if err := r.waitForSettled(ctx, target, id, "the cluster to apply its security groups"); err != nil {
+	read := r.reader(target, id)
+	if held != "" {
+		read = readHeldCluster(read, held, "security group poll")
+	}
+	if err := r.waitForCluster(ctx, target, id, "the cluster to apply its security groups", read); err != nil {
 		addClusterWaitError(&diags, "The cluster did not settle after its security groups changed",
 			changeKeepsRunning, err)
 	}

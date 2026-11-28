@@ -2,6 +2,7 @@ package provider
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"time"
 
@@ -169,6 +170,8 @@ type resumable[M any] struct {
 	fallback time.Duration
 	// wait waits for the object to settle.
 	wait func(ctx context.Context) error
+	// reportWait handles a platform failure with resource-specific evidence.
+	reportWait func(error) bool
 	// read reads the settled object, reconciled against the plan.
 	read func(ctx context.Context) (M, bool, diag.Diagnostics)
 	// errorState preserves provider-only settings from the plan after a
@@ -221,6 +224,14 @@ func (p resumable[M]) finish(ctx context.Context, req resource.UpdateRequest, re
 		return true
 	}
 	if err := p.wait(ctx); err != nil {
+		var identity *clusterIdentityError
+		if errors.As(err, &identity) {
+			addClusterIdentityError(&resp.Diagnostics)
+			return true
+		}
+		if p.reportWait != nil && p.reportWait(err) {
+			return true
+		}
 		switch {
 		case stillRunning(err) && !failedWhenStopped(err):
 			addCreateStillRunning(&resp.Diagnostics, p.kind, p.resourceName, err, false)

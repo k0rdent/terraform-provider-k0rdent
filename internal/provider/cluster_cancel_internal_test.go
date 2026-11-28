@@ -1080,6 +1080,18 @@ func TestDestroySendsNothingUncheckedWhenTheReadFails(t *testing.T) {
 	}
 }
 
+func TestDirectCancel404StopsDestroy(t *testing.T) {
+	const ours = "00000000-0000-4000-8000-0000000000aa"
+	api := &cancelAPI{state: "creating", uid: ours, held: ours, cancelStatus: http.StatusNotFound}
+	resp := api.destroy(t)
+	if resp.Diagnostics.HasError() {
+		t.Fatalf("destroy after a cancel 404: %v", resp.Diagnostics.Errors())
+	}
+	if got := api.callList(); got != "delete cancel" {
+		t.Fatalf("destroy calls = %q, want delete cancel without another delete", got)
+	}
+}
+
 func TestDestroyStopsWhenCancelWaitFindsAbsence(t *testing.T) {
 	const ours = "00000000-0000-4000-8000-0000000000aa"
 	for _, tc := range []struct {

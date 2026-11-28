@@ -27,15 +27,16 @@ import (
 // `securityGroups` with 202 as the platform does, and a POST with 201. Reads
 // always find the cluster active.
 type groupsServer struct {
-	mu   sync.Mutex
-	sent []map[string]any
+	mu      sync.Mutex
+	sent    []map[string]any
+	current []any
 }
 
 func (g *groupsServer) start(t *testing.T) *httptest.Server {
 	t.Helper()
 	cluster := map[string]any{
 		"id": "c1", "clusterType": "/v1/regions/test/compute/cluster-types/test",
-		"nodePools": []any{}, "nodeCount": 0, "state": "active", "securityGroups": []any{},
+		"nodePools": []any{}, "nodeCount": 0, "state": "active", "securityGroups": g.current,
 		"selfLink":  "/v1/regions/test/projects/test/compute/clusters/c1",
 		"uid":       "00000000-0000-4000-8000-000000000009",
 		"createdAt": "2026-09-22T00:00:00Z", "updatedAt": "2026-09-22T00:00:00Z",
@@ -54,6 +55,9 @@ func (g *groupsServer) start(t *testing.T) *httptest.Server {
 			}
 			g.mu.Lock()
 			g.sent = append(g.sent, body)
+			if groups, ok := body["securityGroups"].([]any); ok {
+				g.current = groups
+			}
 			g.mu.Unlock()
 			_, groups := body["securityGroups"]
 			switch {
@@ -115,6 +119,21 @@ func existingCluster(set map[string]tftypes.Value) map[string]tftypes.Value {
 func runClusterUpdate(t *testing.T, state, plan map[string]tftypes.Value) []map[string]any {
 	t.Helper()
 	var g groupsServer
+	if configured, ok := state["security_groups"]; ok && configured.IsKnown() && !configured.IsNull() {
+		var values []tftypes.Value
+		if err := configured.As(&values); err != nil {
+			t.Fatal(err)
+		}
+		for _, value := range values {
+			var group string
+			if err := value.As(&group); err != nil {
+				t.Fatal(err)
+			}
+			g.current = append(g.current, group)
+		}
+	} else {
+		g.current = []any{}
+	}
 	server := g.start(t)
 	r := &clusterResource{meta: testClusterMeta(t, server.URL, time.Minute)}
 	stateRaw, s := testValue(t, r, existingCluster(state))

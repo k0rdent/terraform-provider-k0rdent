@@ -430,7 +430,7 @@ func boundRef(m clusterModel) string {
 // cannot redirect it, and makes the plan's node count changes on the way, each
 // at the point the bounds admit it. Every pass sets state from a fresh read,
 // so a failure part way leaves state at the version the cluster reached.
-func (r *clusterResource) upgrade(ctx context.Context, target clusterTarget, id string, plan clusterModel, st *tfsdk.State) diag.Diagnostics {
+func (r *clusterResource) upgrade(ctx context.Context, target clusterTarget, id, held string, plan clusterModel, st *tfsdk.State) diag.Diagnostics {
 	var diags diag.Diagnostics
 	want := plan.ClusterType.ValueString()
 	wantPools, d := clusterPoolsFromModel(ctx, plan.NodePool)
@@ -438,7 +438,11 @@ func (r *clusterResource) upgrade(ctx context.Context, target clusterTarget, id 
 	if diags.HasError() {
 		return diags
 	}
-	if err := r.waitForSettled(ctx, target, id, "the cluster to settle before upgrading"); err != nil {
+	read := r.reader(target, id)
+	if held != "" {
+		read = readHeldCluster(read, held, "upgrade preflight")
+	}
+	if err := r.waitForCluster(ctx, target, id, "the cluster to settle before upgrading", read); err != nil {
 		addWaitError(&diags, "The cluster did not settle before the upgrade", err)
 		return diags
 	}
@@ -452,7 +456,7 @@ func (r *clusterResource) upgrade(ctx context.Context, target clusterTarget, id 
 		}
 		if change, _ := classifyRefChange(want, bound, ""); change == refUnchanged {
 			up, down := poolChanges(wantPools, have)
-			diags.Append(r.scaleEach(ctx, target, id, up, down)...)
+			diags.Append(r.scaleEach(ctx, target, id, held, up, down)...)
 			return diags
 		}
 
@@ -469,7 +473,7 @@ func (r *clusterResource) upgrade(ctx context.Context, target clusterTarget, id 
 		if !ok {
 			return diags
 		}
-		took, again := r.takeStep(ctx, target, id, typeID, plan, st, rt, at, have, wantPools, busy, &diags)
+		took, again := r.takeStep(ctx, target, id, held, typeID, plan, st, rt, at, have, wantPools, busy, &diags)
 		if !took {
 			return diags
 		}
@@ -581,7 +585,7 @@ func (r *clusterResource) refuseVersionChange(ctx context.Context, target cluste
 // takeStep makes the node pool changes due before the route's first step,
 // then takes that step and waits it out. It returns false when the upgrade
 // stops here, having set state to the version reached and said why.
-func (r *clusterResource) takeStep(ctx context.Context, target clusterTarget, id, typeID string, plan clusterModel, st *tfsdk.State, rt upgradeRoute, at, have, wantPools map[string]int, busy *upgradeBusy, diags *diag.Diagnostics) (took, again bool) {
+func (r *clusterResource) takeStep(ctx context.Context, target clusterTarget, id, held, typeID string, plan clusterModel, st *tfsdk.State, rt upgradeRoute, at, have, wantPools map[string]int, busy *upgradeBusy, diags *diag.Diagnostics) (took, again bool) {
 	now := map[string]int{}
 	for pool, k := range at {
 		if k == 0 {
@@ -589,13 +593,13 @@ func (r *clusterResource) takeStep(ctx context.Context, target clusterTarget, id
 		}
 	}
 	up, down := poolChanges(now, have)
-	if diags.Append(r.scaleEach(ctx, target, id, up, down)...); diags.HasError() {
+	if diags.Append(r.scaleEach(ctx, target, id, held, up, down)...); diags.HasError() {
 		r.recordReached(ctx, target, id, plan, st)
 		return false, false
 	}
 
 	from, to := rt.bounds[0].number, *rt.steps[0].Version
-	accepted, again, waitErr := r.upgradeStep(ctx, target, id, typeID, from, rt.steps[0], busy, diags)
+	accepted, again, waitErr := r.upgradeStep(ctx, target, id, held, typeID, from, rt.steps[0], busy, diags)
 	if again {
 		return true, true
 	}
@@ -658,7 +662,7 @@ func upgradeWaitError(diags *diag.Diagnostics, waitErr error, from, to int32, fa
 // whether the platform accepted the call, and the wait's error if it did.
 // again says the platform refused the call because the cluster was busy, and
 // that has been waited out, so the step is to be planned again.
-func (r *clusterResource) upgradeStep(ctx context.Context, target clusterTarget, id, typeID string, from int32, next k0rdent.ClusterTypeVersion, busy *upgradeBusy, diags *diag.Diagnostics) (accepted, again bool, waitErr error) {
+func (r *clusterResource) upgradeStep(ctx context.Context, target clusterTarget, id, held, typeID string, from int32, next k0rdent.ClusterTypeVersion, busy *upgradeBusy, diags *diag.Diagnostics) (accepted, again bool, waitErr error) {
 	up, err := r.meta.Client.UpgradeClusterWithResponse(ctx, target.region, target.project, id,
 		k0rdent.UpgradeClusterRequest{ClusterTypeVersionId: next.VersionId})
 	if err != nil {
@@ -689,7 +693,11 @@ func (r *clusterResource) upgradeStep(ctx context.Context, target clusterTarget,
 		r.upgradeRefused(ctx, target, id, typeID, from, next, up, diags)
 		return false, false, nil
 	}
-	return true, false, r.waitForSettled(ctx, target, id, fmt.Sprintf("the cluster to finish upgrading to version %d", *next.Version))
+	read := r.reader(target, id)
+	if held != "" {
+		read = readHeldCluster(read, held, "upgrade poll")
+	}
+	return true, false, r.waitForCluster(ctx, target, id, fmt.Sprintf("the cluster to finish upgrading to version %d", *next.Version), read)
 }
 
 // upgradeBusy is what one upgrade has done about refusals from a busy

@@ -292,6 +292,7 @@ func TestAlreadyFailedTokenMatchIsRefusedBeforeStateWithoutKeep(t *testing.T) {
 	api.readAnswer = func(w http.ResponseWriter) bool {
 		c := api.cluster("c1")
 		c["state"] = "failed"
+		c["uid"] = "00000000-0000-4000-8000-0000000000aa"
 		api.write(w, c)
 		return true
 	}

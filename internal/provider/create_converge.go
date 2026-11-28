@@ -279,6 +279,8 @@ type convergingCreate struct {
 	// adoptOnly checks the id first and never sends a create. Exact durable
 	// provenance adopts, absence leaves state null, and mismatch is refused.
 	adoptOnly bool
+	// requireUID makes a token match without a UID unusable as an adoption proof.
+	requireUID bool
 	// busy waits out a 409 the platform answers while something the create
 	// depends on is mid-change. Nil for a kind whose create has no such 409.
 	busy *busyRetry
@@ -456,6 +458,10 @@ func (c convergingCreate) adopt(ctx context.Context) (createOutcome, createdAs, 
 		c.addNotOurs(&diags, c.key.id, l, "was checked by an adopt-only apply", createAnswer{})
 		return createFailed, createdAs{}, diags
 	}
+	if c.requireUID && c.key.durableToken && l.uid == "" {
+		diags.AddError("Could not confirm the cluster's identity", "The token-matched cluster lookup returned no UID. Nothing was adopted. Plan again.")
+		return createFailed, createdAs{}, diags
+	}
 	diags.AddWarning(
 		fmt.Sprintf("Adopting the existing %s", c.kind),
 		fmt.Sprintf("The platform's %s %q has the exact `create_token` this configuration supplied. "+
@@ -518,6 +524,10 @@ func (c convergingCreate) addNamedAnother(diags *diag.Diagnostics, status int, n
 // refusal.
 func (c convergingCreate) claim(diags *diag.Diagnostics, id string, l createLookup, why string, a createAnswer) (createOutcome, createdAs, diag.Diagnostics) {
 	proof := c.proof(id, l)
+	if c.requireUID && c.key.durableToken && l.uid == "" {
+		diags.AddError("Could not confirm the cluster's identity", "The token-matched cluster lookup returned no UID. Nothing was adopted. Plan again.")
+		return createFailed, createdAs{}, *diags
+	}
 	if proof == "" {
 		c.addNotOurs(diags, id, l, why, a)
 		return createFailed, createdAs{}, *diags
