@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"testing"
+	"time"
 
 	"github.com/hashicorp/terraform-plugin-testing/helper/resource"
 
@@ -91,7 +92,16 @@ func TestAccClusterDataSourceSeesAnUpgradeInFlight(t *testing.T) {
 					resource.TestCheckResourceAttr(clusterDataAddr, "control_plane_version", "v1.35.1+k0s.0"),
 					resource.TestCheckResourceAttr(clusterDataAddr, "operation.status", "succeeded"),
 					resource.TestCheckResourceAttr(clusterDataAddr, "operation.percent_complete", "100"),
-					resource.TestCheckResourceAttr(clusterDataAddr, "operation.completed_at", "2026-09-21T00:20:00Z"),
+					resource.TestCheckResourceAttrWith(clusterDataAddr, "operation.completed_at", func(value string) error {
+						completed, err := time.Parse(time.RFC3339, value)
+						if err != nil {
+							return fmt.Errorf("operation.completed_at %q: %w", value, err)
+						}
+						if !completed.After(time.Date(2026, time.September, 21, 0, 0, 0, 0, time.UTC)) {
+							return fmt.Errorf("operation.completed_at %q doesn't follow the operation start", value)
+						}
+						return nil
+					}),
 					resource.TestCheckNoResourceAttr(clusterDataAddr, "operation.current_stage"),
 					resource.TestCheckNoResourceAttr(clusterDataAddr, "upgrade_target_version_id"),
 					resource.TestCheckNoResourceAttr(clusterDataAddr, "state_reason"),

@@ -52,6 +52,16 @@ func TestDeleteIsRefusedMidOperationAndNamesTheCancel(t *testing.T) {
 	}
 }
 
+func TestFakeRefusesFailureFromActiveUnderOneExecution(t *testing.T) {
+	cluster := &cluster{state: "active", op: &fakeOperation{executionID: "create-1"}}
+	defer func() {
+		if recover() == nil {
+			t.Fatal("the fake settled an active cluster failed under the same execution")
+		}
+	}()
+	cluster.finish("failed")
+}
+
 func TestEverySettleGetsAFreshCompletionInstant(t *testing.T) {
 	cluster := &cluster{op: &fakeOperation{executionID: "create-1"}}
 	cluster.finish("failed")

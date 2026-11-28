@@ -1707,6 +1707,9 @@ func (c *cluster) start(message string, stages ...string) {
 // A succeeded one reports neither, as no recording ever answered one on a
 // settled cluster.
 func (c *cluster) finish(status string) {
+	if status == "failed" && c.state == "active" {
+		panic("the fake refuses to settle a cluster failed from active under the same execution")
+	}
 	c.settles++
 	completed := time.Date(2026, time.September, 21, 0, 20, 0, 0, time.UTC).Add(time.Duration(c.settles) * time.Nanosecond)
 	c.op.status, c.op.completedAt = status, completed.Format(time.RFC3339Nano)
