@@ -187,7 +187,8 @@ func (r *clusterResource) finishClusterReadback(ctx context.Context, target clus
 	got, found, ds := r.readCreatedCluster(ctx, target, id, plan, observed)
 	adopt := plan.AdoptOnly.ValueBool()
 	keep := plan.OnCreateTimeout.ValueString() == createTimeoutKeeps
-	if !adopt && found && got.State.ValueString() == failedState {
+	// An identity error comes first: another UID's `failed` is no result.
+	if !adopt && found && !ds.HasError() && got.State.ValueString() == failedState {
 		observed.record(ctx, resp)
 		reportClusterCreateWait(ctx, resp, keep, observed.createdHere, failedCreateMark{}, clusterCreateWaitSummary, failedClusterWait{
 			error: fmt.Errorf("the cluster reads `failed`%s", got.failed.Detail), uid: got.uid, reason: got.failed.Reason,
@@ -200,7 +201,9 @@ func (r *clusterResource) finishClusterReadback(ctx context.Context, target clus
 	if !adopt && found && !ds.HasError() && got.State.ValueString() != string(k0rdent.ClusterStateActive) {
 		ds.AddError(clusterCreateWaitSummary, fmt.Sprintf("The cluster readback reports %q.", got.State.ValueString()))
 	}
-	if ds.HasError() && !adopt && keep && observed.uid != "" {
+	// Create taints a row it errors on, so with keep, which adopt_only
+	// requires, a refusal is a warning over the held UID.
+	if ds.HasError() && keep && observed.uid != "" {
 		observed.warnUnconfirmed(ctx, resp, ds)
 		return
 	}

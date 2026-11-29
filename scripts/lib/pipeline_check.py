@@ -1246,15 +1246,73 @@ def omitted_uid_create(run, adopt=False, only_readback=False):
         out, code = run.apply("omitted-uid-initial", want=(0, 1))
         rows = run.state()
         attrs = rows[0][1]["attributes"] if rows else {}
+        untainted = bool(rows) and rows[0][1].get("status") != "tainted"
         require(omissions > 0, "The omitted-UID fixture never fired.")
         if not adopt:
-            require(code == 1 and attrs.get("state") != "active", "An initial create accepted an omitted UID.")
+            require(code == 1 and attrs.get("state") != "active" and untainted,
+                    "An initial create accepted an omitted UID or left a tainted row.")
         elif only_readback:
-            require(code == 1 and "Nothing was written. Plan again" in plan_text(out),
-                    "An adopt readback accepted an omitted UID.")
+            run.rec.response_fixture = None
+            require(code == 0 and "Warning: Could not confirm the cluster after create" in out
+                    and "Could not confirm the cluster's identity" in plan_text(out) and untainted
+                    and attrs.get("uid") == run.observe()["uid"],
+                    "An adopt readback without a UID didn't warn over the untainted held UID.")
+            _, plan = run.plan("omitted-uid-adopt-again")
+            require(actions(plan) in ([], [["update"]]),
+                    "The adopt plan after a readback refusal didn't keep the cluster.")
         else:
             require(code == 1 and "Nothing was adopted. Plan again" in plan_text(out),
                     "An adopt lookup without a UID was accepted.")
+    finally:
+        run.rec.response_fixture = None
+        run.cleanup()
+
+
+def readback_identity(run, flavor):
+    run.configure()
+    seen_active, fired = False, False
+
+    def fixture(method, path, status, headers, data):
+        nonlocal seen_active, fired
+        if (method, path, status) == ("GET", run.path, 200):
+            row = json.loads(data)
+            if row.get("state") == "active":
+                if not seen_active:
+                    seen_active = True
+                    return status, headers, data
+                fired = True
+                row.update(state="failed", stateReason="RESERVATION_FAILED", stateMessage="fixture failure")
+                if flavor == "other":
+                    row["uid"] = "00000000-0000-4000-8000-000000000123"
+                else:
+                    row.pop("uid", None)
+                data = json_body(row)
+        return status, headers, data
+
+    try:
+        run.plan("readback-identity")
+        run.rec.response_fixture = fixture
+        out, _ = run.apply("readback-identity", want=1)
+        run.rec.response_fixture = None
+        errors = re.findall(r"Error: [^\n]+", out)
+        require(fired and errors == ["Error: Resource postcondition failed"] and POSTCONDITION in out
+                and "Warning: Could not confirm the cluster after create" in out
+                and "Could not confirm the cluster's identity" in plan_text(out)
+                and "The platform failed the cluster create" not in out,
+                "The create readback didn't warn about another or a missing UID and fail only on the postcondition.")
+        uid = run.observe()["uid"]
+        run.owned.add(uid)
+        _, row = run.state()[0]
+        attrs = row["attributes"]
+        require(row.get("status") != "tainted" and attrs["uid"] == uid and attrs["state"] != "failed",
+                "The readback refusal tainted the row, lost the held UID or recorded a failure.")
+        run.record(f"- State: UID `{uid}`, untainted, `{attrs['state']}`.")
+        _, plan = run.plan("readback-identity-again")
+        require(["delete", "create"] not in actions(plan),
+                "The same-configuration plan after a readback refusal replaced the cluster.")
+        run.record(f"- Same-configuration plan actions: {actions(plan)}.")
+        run.adopt()
+        run.destroy(uid=uid)
     finally:
         run.rec.response_fixture = None
         run.cleanup()
@@ -1457,7 +1515,9 @@ def failed_create_with_uncertain(run):
                 ("-l", "Kept create later fails", late_create_failure),
                 ("-z", "Direct cancel response 404", direct_cancel_absence),
                 ("-y", "Metadata drift with another UID", lambda r: failed_resume_identity(r, "drift-failure")),
-                ("-k", "Adopt readback with an omitted UID", lambda r: omitted_uid_create(r, adopt=True, only_readback=True))):
+                ("-k", "Adopt readback with an omitted UID", lambda r: omitted_uid_create(r, adopt=True, only_readback=True)),
+                ("-p", "Create readback with another UID reading failed", lambda r: readback_identity(r, "other")),
+                ("-b", "Create readback without a UID reading failed", lambda r: readback_identity(r, "missing"))):
             run.suffix = suffix
             run.record(f"\n### {title}")
             scenario(run)

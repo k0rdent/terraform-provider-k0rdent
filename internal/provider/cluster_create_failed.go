@@ -86,6 +86,11 @@ func reportClusterCreateWait(ctx context.Context, resp *resource.CreateResponse,
 	}
 	uid := heldUID(ctx, resp.Private)
 	if uid != "" && failed.uid != "" && uid != failed.uid {
+		if keep {
+			resp.Diagnostics.AddWarning(summary, fmt.Sprintf("The cluster UID changed while the create waited. "+
+				"State keeps UID %s untainted and records nothing as failed. Nothing was deleted. Plan again.", uid))
+			return
+		}
 		resp.Diagnostics.AddError(summary, "The cluster UID changed while the create waited. Nothing was deleted.")
 		return
 	}

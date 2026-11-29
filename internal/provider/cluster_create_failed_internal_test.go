@@ -12,6 +12,8 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/hashicorp/terraform-plugin-framework/diag"
+	"github.com/hashicorp/terraform-plugin-framework/resource"
+	"github.com/hashicorp/terraform-plugin-framework/tfsdk"
 	"github.com/hashicorp/terraform-plugin-framework/types"
 	"github.com/hashicorp/terraform-plugin-go/tftypes"
 
@@ -329,5 +331,32 @@ func checkKeptCreatePlans(t *testing.T, run *protocolRun, platform *slowPlatform
 	}
 	if platform.sent(http.MethodPost, "") != 1 || platform.sent(http.MethodPatch, "") != 0 || platform.sent(http.MethodDelete, "") != 0 {
 		t.Error("the adopt apply wrote to the platform")
+	}
+}
+
+func TestCreateWaitWithAnotherUIDWarnsUnderKeep(t *testing.T) {
+	t.Parallel()
+	const held, other = "00000000-0000-4000-8000-000000000009", "00000000-0000-4000-8000-000000000123"
+	ctx := context.Background()
+	for _, keep := range []bool{false, true} {
+		r := &clusterResource{}
+		raw, s := testValue(t, r, existingCluster(map[string]tftypes.Value{"uid": str(held)}))
+		resp := resource.CreateResponse{State: tfsdk.State{Raw: raw, Schema: s.Schema}}
+		freshPrivate(t, &resp.Private, nil)
+		if d := recordUID(ctx, resp.Private, held); d.HasError() {
+			t.Fatal(d)
+		}
+		err := failedClusterWait{error: errors.New("the cluster reads `failed`"), uid: other, reason: "RESERVATION_FAILED"}
+		reportClusterCreateWait(ctx, &resp, keep, true, failedCreateMark{}, clusterCreateWaitSummary, err)
+		if resp.Diagnostics.HasError() == keep {
+			t.Errorf("keep %t: another UID's failure gave %s", keep, diagText(resp.Diagnostics))
+		}
+		var got clusterModel
+		if d := resp.State.Get(ctx, &got); d.HasError() {
+			t.Fatal(d)
+		}
+		if got.State.ValueString() == failedState || got.UID.ValueString() != held || heldUID(ctx, resp.Private) != held {
+			t.Errorf("keep %t: state %s UID %s, want the held UID and no failure", keep, got.State, got.UID)
+		}
 	}
 }
