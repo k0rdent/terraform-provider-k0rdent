@@ -111,15 +111,20 @@ func TestPendingCreateFailedNeedsItsOwnFailedOperation(t *testing.T) {
 		{"another execution", held, held, "update-2", "failed", "RESERVATION_FAILED", false},
 		{"still running", held, held, "create-1", "running", "", false},
 		{"cancelled", held, held, "create-1", "failed", "CANCELLED", false},
+		{"no completion time", held, held, "create-1", "failed", "RESERVATION_FAILED", false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
+			operation := map[string]any{"executionId": tc.execution, "status": tc.status, "completedAt": "2026-09-22T00:20:00Z"}
+			if tc.name == "no completion time" {
+				delete(operation, "completedAt")
+			}
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 				writeJSON(w, map[string]any{
 					"id": "c1", "uid": tc.uid, "state": "failed", "stateReason": tc.reason, "clusterType": "/v1/regions/test/compute/cluster-types/test",
 					"nodePools": []any{}, "nodeCount": 0, "selfLink": "/v1/regions/test/projects/test/compute/clusters/c1",
 					"createdAt": "2026-09-22T00:00:00Z", "updatedAt": "2026-09-22T00:00:00Z", "tags": map[string]string{},
-					"operation": map[string]any{"executionId": tc.execution, "status": tc.status, "completedAt": "2026-09-22T00:20:00Z"},
+					"operation": operation,
 				})
 			}))
 			t.Cleanup(server.Close)

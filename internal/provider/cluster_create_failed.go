@@ -29,8 +29,10 @@ func (m failedCreateMark) missing() bool {
 	return m.UID == "" || m.Execution == "" || m.CompletedAt.IsZero()
 }
 
+// matches requires a complete mark, so nothing promises a replacement that
+// recordFailedCreate would then refuse to record.
 func (m failedCreateMark) matches(now clusterNow) bool {
-	return now.found && now.uid == m.UID && now.state == k0rdent.ClusterStateFailed &&
+	return !m.missing() && now.found && now.uid == m.UID && now.state == k0rdent.ClusterStateFailed &&
 		now.execution == m.Execution && now.completed.Equal(m.CompletedAt) &&
 		now.status == k0rdent.OperationStatusFailed && now.reason != string(k0rdent.StateReasonCANCELLED)
 }

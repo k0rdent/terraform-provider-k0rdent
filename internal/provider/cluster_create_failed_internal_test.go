@@ -387,3 +387,25 @@ func TestPendingCreateFailureInsideTheWindowRecordsNothing(t *testing.T) {
 		t.Error("a failure inside the window recorded a mark or cleared the pending provenance")
 	}
 }
+
+// A failure without a completion time can't be recorded, so no caller may
+// classify it, promise replacement or clear the pending provenance.
+func TestAFailureWithoutACompletionTimeRecordsNothing(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	pending := pendingCreate{UID: "held", Execution: "original"}
+	observed := &clusterCreateObservation{latest: clusterNow{found: true, uid: pending.UID, state: k0rdent.ClusterStateFailed,
+		execution: pending.Execution, status: k0rdent.OperationStatusFailed, reason: "RESERVATION_FAILED"}}
+	private := memPrivate{}
+	if ds := recordPendingCreate(ctx, private, pending); ds.HasError() {
+		t.Fatal(ds)
+	}
+	var diags diag.Diagnostics
+	err := failedClusterWait{error: errors.New("create failed"), uid: pending.UID, reason: "RESERVATION_FAILED"}
+	if reportPendingCreateFailure(ctx, pending, observed, private, err, time.Minute, &diags) || len(diags) != 0 {
+		t.Errorf("a failure without a completion time was classified: %v", diags)
+	}
+	if pendingCreateOf(ctx, private) != pending {
+		t.Error("the pending provenance was cleared without a mark")
+	}
+}

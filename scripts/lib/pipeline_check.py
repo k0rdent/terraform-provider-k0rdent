@@ -1879,6 +1879,59 @@ def metadata_read_error_after_write(run):
         run.cleanup()
 
 
+def missing_completion(run):
+    run.configure()
+    run.env["TF_VAR_create_timeout"] = "2s"
+    run.rec.fail_first_create = run.land.collection
+    masked, execution = True, None
+
+    def fixture(method, path, status, headers, data):
+        nonlocal execution
+        if (method, path, status) == ("POST", run.land.collection, 201):
+            execution = json.loads(data)["operation"]["executionId"]
+        if (method, path, status) == ("GET", run.path, 200):
+            row = json.loads(data)
+            if masked:
+                row.update(state="creating", operation={"executionId": execution, "status": "running"})
+            else:
+                (row.get("operation") or {}).pop("completedAt", None)
+            data = json_body(row)
+        return status, headers, data
+
+    def marks():
+        return json.loads(base64.b64decode(run.state()[0][1]["private"]))
+
+    run.rec.response_fixture = fixture
+    try:
+        run.plan("no-completion-initial")
+        run.apply("no-completion-initial", want=1)
+        masked = False
+        for _ in range(50):
+            row = run.observe()
+            if row["state"] == "failed":
+                break
+            time.sleep(0.1)
+        uid = row["uid"]
+        run.owned.add(uid)
+        require(row["state"] == "failed" and row["operation"]["executionId"] == execution
+                and not row["operation"].get("completedAt"), "The fixture didn't fail the create without a completion time.")
+        require("pending_create" in marks(), "The kept create didn't save its pending provenance.")
+        out, plan = run.plan("no-completion-retry")
+        require(actions(plan) == [["update"]] and "the next plan replaces the cluster" not in plan_text(out),
+                "The plan without a completion time promised replacement.")
+        applied, _ = run.apply("no-completion-retry", want=1)
+        require("The next same-configuration plan replaces it" not in plan_text(applied)
+                and "failed_create" not in marks() and "pending_create" in marks(),
+                "The apply without a completion time promised or recorded a replacement, or dropped the pending create.")
+        require_no_manual_recovery(out + "\n" + applied)
+        _, plan = run.plan("no-completion-again")
+        require(actions(plan) == [["update"]], "The plan without a completion time replaced the cluster.")
+        run.record("- No completion time: no replacement promised, no mark, pending provenance kept.")
+    finally:
+        run.rec.response_fixture = None
+        run.cleanup()
+
+
 def failed_create_with_uncertain(run):
     failed_create(run)
     scenarios = [("-u", "uid", "Resume with a missing UID"), ("-n", "state", "Resume without lifecycle state")]
@@ -1924,7 +1977,8 @@ def failed_create_with_uncertain(run):
                 ("-ep", "Create execution learned from a poll", lambda r: short_timeout_late_failure(r, omit_execution=True)),
                 ("-nu", "First poll with another UID after a 201 without one", unproven_first_uid),
                 ("-rf", "Resume poll answering 403", resume_read_forbidden),
-                ("-mw", "Read error after a metadata write", metadata_read_error_after_write)):
+                ("-mw", "Read error after a metadata write", metadata_read_error_after_write),
+                ("-mc", "Create failure without a completion time", missing_completion)):
             run.suffix = suffix
             run.record(f"\n### {title}")
             scenario(run)
