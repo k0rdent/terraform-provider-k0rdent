@@ -1797,7 +1797,8 @@ def failed_create_with_uncertain(run):
                 ("-p", "Create readback with another UID reading failed", lambda r: readback_identity(r, "other")),
                 ("-b", "Create readback without a UID reading failed", lambda r: readback_identity(r, "missing")),
                 ("-ha", "Refused confirm after a resume", resume_confirm_refusal),
-                ("-st", "Short create timeout, then the failure window passes", short_timeout_late_failure)):
+                ("-st", "Short create timeout, then the failure window passes", short_timeout_late_failure),
+                ("-ep", "Create execution learned from a poll", lambda r: short_timeout_late_failure(r, omit_execution=True))):
             run.suffix = suffix
             run.record(f"\n### {title}")
             scenario(run)

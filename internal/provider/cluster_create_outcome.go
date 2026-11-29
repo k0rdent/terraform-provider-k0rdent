@@ -21,6 +21,9 @@ type clusterCreateObservation struct {
 	latest         clusterNow
 	sawActive      bool
 	createdHere    bool
+	// keep saves the create's provenance with its UID, since a poll can
+	// learn the execution a 201 left out.
+	keep bool
 }
 
 func (o *clusterCreateObservation) see(c k0rdent.Cluster) {
@@ -51,6 +54,9 @@ func (o *clusterCreateObservation) record(ctx context.Context, resp *resource.Cr
 	}
 	resp.Diagnostics.Append(resp.State.SetAttribute(ctx, path.Root("uid"), types.StringValue(o.uid))...)
 	resp.Diagnostics.Append(recordUID(ctx, resp.Private, o.uid)...)
+	if o.keep && o.createdHere {
+		resp.Diagnostics.Append(recordPendingCreate(ctx, resp.Private, pendingCreate{UID: o.uid, Execution: o.firstExecution})...)
+	}
 }
 
 func (r *clusterResource) finishClusterCreate(ctx context.Context, create convergingCreate, target clusterTarget, plan tfsdk.Plan, model clusterModel, observed *clusterCreateObservation, resp *resource.CreateResponse) {
@@ -75,10 +81,8 @@ func (r *clusterResource) finishClusterCreate(ctx context.Context, create conver
 	}
 	resp.Diagnostics.Append(recordUnconfirmed(ctx, plan, &resp.State, made.id)...)
 	setCreatedScope(ctx, target, &resp.State, &resp.Diagnostics)
+	observed.keep = keep
 	observed.record(ctx, resp)
-	if keep && observed.createdHere {
-		resp.Diagnostics.Append(recordPendingCreate(ctx, resp.Private, pendingCreate{UID: observed.uid, Execution: observed.firstExecution})...)
-	}
 	if resp.Diagnostics.HasError() || outcome == createUnconfirmed {
 		return
 	}
