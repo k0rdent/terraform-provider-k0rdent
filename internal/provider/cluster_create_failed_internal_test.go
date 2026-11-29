@@ -361,30 +361,40 @@ func TestCreateWaitWithAnotherUIDWarnsUnderKeep(t *testing.T) {
 	}
 }
 
-// A run whose create timeout ends inside the failure window records nothing,
-// keeps the pending provenance and says a same-configuration plan retries.
+// A run whose create timeout or interrupt ends inside the failure window
+// records nothing, keeps the pending provenance, says a same-configuration
+// plan retries and names what stopped it.
 func TestPendingCreateFailureInsideTheWindowRecordsNothing(t *testing.T) {
 	t.Parallel()
-	ctx := context.Background()
-	pending := pendingCreate{UID: "held", Execution: "original"}
-	observed := &clusterCreateObservation{latest: clusterNow{found: true, uid: pending.UID, state: k0rdent.ClusterStateFailed,
-		execution: pending.Execution, status: k0rdent.OperationStatusFailed, completed: time.Now(), reason: "RESERVATION_FAILED"}}
-	private := memPrivate{}
-	if ds := recordPendingCreate(ctx, private, pending); ds.HasError() {
-		t.Fatal(ds)
-	}
-	var diags diag.Diagnostics
-	err := failedClusterWait{error: stoppedWaiting{what: "the cluster", failing: platformRefusal{"failed"}}, uid: pending.UID}
-	if !reportPendingCreateFailure(ctx, pending, observed, private, err, 2*time.Minute, &diags) {
-		t.Fatal("the pending create's own failure inside the window wasn't reported")
-	}
-	text := diagText(diags)
-	if !diags.HasError() || !strings.Contains(text, "Plan again with the same configuration") || strings.Contains(text, "-replace") ||
-		strings.Contains(text, "allow_replace") {
-		t.Errorf("diagnostics:\n%s", text)
-	}
-	if !failedCreate(ctx, private).missing() || pendingCreateOf(ctx, private) != pending {
-		t.Error("a failure inside the window recorded a mark or cleared the pending provenance")
+	for _, tc := range []struct {
+		interrupted bool
+		cause       string
+	}{
+		{false, "this run's create timeout ended first"},
+		{true, "this run was interrupted first"},
+	} {
+		ctx := context.Background()
+		pending := pendingCreate{UID: "held", Execution: "original"}
+		observed := &clusterCreateObservation{latest: clusterNow{found: true, uid: pending.UID, state: k0rdent.ClusterStateFailed,
+			execution: pending.Execution, status: k0rdent.OperationStatusFailed, completed: time.Now(), reason: "RESERVATION_FAILED"}}
+		private := memPrivate{}
+		if ds := recordPendingCreate(ctx, private, pending); ds.HasError() {
+			t.Fatal(ds)
+		}
+		var diags diag.Diagnostics
+		err := failedClusterWait{error: stoppedWaiting{what: "the cluster", interrupted: tc.interrupted,
+			failing: platformRefusal{"failed"}}, uid: pending.UID}
+		if !reportPendingCreateFailure(ctx, pending, observed, private, err, 2*time.Minute, &diags) {
+			t.Fatal("the pending create's own failure inside the window wasn't reported")
+		}
+		text := strings.Join(strings.Fields(diagText(diags)), " ")
+		if !diags.HasError() || !strings.Contains(text, "Plan again with the same configuration") || strings.Contains(text, "-replace") ||
+			strings.Contains(text, "allow_replace") || !strings.Contains(text, tc.cause) {
+			t.Errorf("interrupted %t, want %q:\n%s", tc.interrupted, tc.cause, text)
+		}
+		if !failedCreate(ctx, private).missing() || pendingCreateOf(ctx, private) != pending {
+			t.Error("a failure inside the window recorded a mark or cleared the pending provenance")
+		}
 	}
 }
 

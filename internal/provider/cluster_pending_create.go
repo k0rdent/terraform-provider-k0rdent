@@ -45,11 +45,15 @@ func reportPendingCreateFailure(ctx context.Context, pending pendingCreate, obse
 		return false
 	}
 	if failedWhenStopped(err) {
+		stopped := "this run's create timeout ended first"
+		if waitInterrupted(err) {
+			stopped = "this run was interrupted first"
+		}
 		diags.AddError("The platform failed the cluster create", redactDiagnosticText(failed.Error())+"\n\n"+
 			fmt.Sprintf("The provider records a failed create once it has stayed `failed` for %s after its operation "+
-				"completed, and this run's create timeout ended first. Nothing was deleted. Plan again with the same "+
+				"completed, and %s. Nothing was deleted. Plan again with the same "+
 				"configuration: once that time has passed, the apply records the failed create without waiting, and "+
-				"the plan after it replaces the cluster.", shortDuration(window)))
+				"the plan after it replaces the cluster.", shortDuration(window), stopped))
 		return true
 	}
 	// Platform source settles failed only under the running execution. A new
