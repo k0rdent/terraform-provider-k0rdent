@@ -10,7 +10,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 from urllib.error import URLError
 
-from pipeline_check import (Blocker, Failure, POSTCONDITION, Run, capacity_blocker, failed_create, failed_create_with_uncertain,
+from pipeline_check import (Blocker, Failure, POSTCONDITION, TAG, Run, capacity_blocker, failed_create, failed_create_with_uncertain,
                             interrupted, require_no_manual_recovery)
 
 
@@ -248,6 +248,42 @@ class BlockerTests(unittest.TestCase):
                         self.assertRaisesRegex(Failure, "didn't reach 404.*without a JSON object"):
                     blocker.remove()
                 self.assertFalse(any("stayed absent" in line for line in log), log)
+
+    def test_spent_budget_sends_no_write(self):
+        # The mint spends the whole budget, and the last read's floor never reaches a write.
+        clock, calls = [0.0], []
+
+        def credentials(_, timeout):
+            clock[0] += timeout
+            return {}
+
+        def request(url, method, body, headers, timeout):
+            calls.append((method, timeout))
+            return 204, {}, b""
+
+        run = SimpleNamespace(rec=SimpleNamespace(endpoint="http://127.0.0.1:1"), record=lambda _: None,
+                              land=SimpleNamespace(credentials=credentials, collection="/v1/clusters", deadline=2))
+        run.api = lambda *a, **kw: Run.api(run, *a, **kw)
+        blocker = Blocker(run, "pipeline-test-b", "/v1/clusters/pipeline-test-b", "token")
+        with patch("pipeline_check.request", request), patch("pipeline_check.time.monotonic", lambda: clock[0]):
+            with self.assertRaises(TimeoutError):
+                blocker.remove_observed({"uid": "held-uid", "state": "active", "tags": {TAG: "token"}}, timeout=2)
+            self.assertEqual(calls, [])
+            reads = []
+
+            def api(method, path, *args, timeout=45, **kwargs):
+                reads.append((method, timeout))
+                clock[0] += 3
+                if method == "GET":
+                    return {"uid": "held-uid", "state": "active", "tags": {TAG: "token"}}
+                return Run.api(run, method, path, *args, timeout=timeout, **kwargs)
+
+            run.api = api
+            clock[0] = 0.0
+            with self.assertRaisesRegex(Failure, "didn't reach 404"):
+                blocker.remove()
+        self.assertEqual(calls, [], reads)
+        self.assertTrue(all(timeout <= 0 for method, timeout in reads if method != "GET"), reads)
 
     def test_api_recomputes_budget_after_credentials(self):
         calls = []

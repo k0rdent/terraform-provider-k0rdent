@@ -267,7 +267,9 @@ late visibility for up to `PIPELINE_WAIT_SECONDS`. Only a fresh 404 near the
 cleanup deadline confirms absence, even if the accepted POST named a UID.
 Transport errors, HTTP protocol errors and any 200 that isn't a JSON object,
 an empty or `null` body included, are retried and never count as absence.
-Every request uses the time left after credential minting. UID or token
+Every request uses the time left after credential minting. No cancel or
+delete starts once that time is spent, and only a read gets a five-second
+floor near the deadline. UID or token
 mismatches stop writes immediately. Final errors name the blocker id, recorded
 UID, last state and last error, including ownership refusals.
 

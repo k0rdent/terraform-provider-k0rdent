@@ -361,7 +361,9 @@ class Run:
     def api(self, method, path, payload=None, expected=(200,), timeout=45):
         started = time.monotonic()
         headers = self.land.credentials(self.rec.endpoint, timeout=timeout)
-        remaining = max(0.001, timeout - (time.monotonic() - started))
+        remaining = timeout - (time.monotonic() - started)
+        if remaining <= 0:
+            raise TimeoutError(f"No time was left for {method} {path} after minting credentials. Nothing was sent.")
         start = time.monotonic()
         status, _, data = request(self.rec.endpoint + path, method, None if payload is None else json_body(payload), headers,
                                   timeout=remaining)
@@ -840,14 +842,14 @@ class Blocker:
         last_error = "none"
         confirmed_absent = False
 
-        # A read started near the deadline still gets long enough to answer.
-        def budget():
-            return max(READ_FLOOR, deadline - time.monotonic())
+        # A read started near the deadline still gets long enough to answer. A write never does.
+        def budget(floor=0):
+            return max(floor, deadline - time.monotonic())
 
         while time.monotonic() < deadline:
             confirmed_absent = False
             try:
-                row = self.read(budget())
+                row = self.read(budget(READ_FLOOR))
                 if row is None:
                     confirmed_absent = True
                     self.last_absence = time.monotonic()
