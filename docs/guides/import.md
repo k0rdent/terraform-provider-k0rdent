@@ -324,7 +324,9 @@ still ends that run with `execution halted`. The next normal apply waits for
 the same cluster. An adopt-only apply records it without waiting.
 
 If the create has a cluster UID and a wait or readback fails, `keep` records
-that UID untainted and warns. The postcondition fails the normal apply. If the
+that UID untainted and warns. A readback that answers another UID or none
+warns the same way, records no failure, and an adopt-only apply that meets
+one does too. The postcondition fails the normal apply. If the
 last read was `active`, the warning reports it and Terraform leaves `state`
 unset until a refresh confirms readiness. If the lifecycle state is still
 unavailable, the next saved plan waits for the recorded UID and its apply
@@ -338,7 +340,11 @@ waited through the provisional failure window, the next normal plan replaces
 the cluster only while the same UID and create execution still report
 `failed` and the operation's `completedAt` is unchanged. A saved retry checks all three again
 before deleting. If any changed, plan again. If the cluster recovered to
-`active`, the next plan is empty. A later completion time prevents
+`active`, the next plan is empty. A create kept after a timeout or an
+unconfirmed read that the platform fails later takes one more run: the next
+normal plan is an in-place update whose apply waits through the failure
+window, warns that the platform failed the create and records it, and the
+plan after that replaces the cluster. A later completion time prevents
 replacement even when the execution ID is unchanged. A missing execution ID
 or completion time follows `on_failed`, and
 `on_failed = "keep"` prevents automatic replacement. An adopt-only apply records a `failed` cluster

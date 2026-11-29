@@ -28,3 +28,32 @@ func TestClusterDocumentsFailedCreateReplacement(t *testing.T) {
 		}
 	}
 }
+
+// A create kept after a timeout or an unconfirmed read, then failed by the
+// platform, takes an in-place wait before the replacing plan. Each page that
+// describes replacement after a failed create says so.
+func TestDocsDescribeTheKeptCreateLaterFailed(t *testing.T) {
+	t.Parallel()
+	for page, wants := range map[string][]string{
+		filepath.Join("resources", "kubernetes_cluster.md"): {
+			"A create kept after a timeout or an unconfirmed read that the platform then failed under its own operation is the exception",
+			"which the platform fails later, takes one more run",
+			"a read that answers another UID or none, which is never recorded as a failure",
+		},
+		filepath.Join("guides", "import.md"): {
+			"unconfirmed read that the platform fails later takes one more run",
+			"A readback that answers another UID or none warns the same way",
+		},
+	} {
+		raw, err := os.ReadFile(filepath.Join("..", "..", "docs", page))
+		if err != nil {
+			t.Fatal(err)
+		}
+		text := strings.Join(strings.Fields(string(raw)), " ")
+		for _, want := range wants {
+			if !strings.Contains(text, want) {
+				t.Errorf("%s doesn't say %q", page, want)
+			}
+		}
+	}
+}
