@@ -127,7 +127,8 @@ func (r *clusterResource) startDelete(ctx context.Context, target clusterTarget,
 		if err == nil && !now.found {
 			gone = true
 		}
-		if err == nil && !mark.missing() && !mark.matches(now) {
+		// An authoritative 404 ends a replacement's delete as it ends any other.
+		if err == nil && now.found && !mark.missing() && !mark.matches(now) {
 			return clusterNow{}, errors.New("the cluster changed since the plan. Plan again before deleting it")
 		}
 		if err == nil && now.found && held != "" {

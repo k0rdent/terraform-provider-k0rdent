@@ -1186,3 +1186,29 @@ func TestAChangeWaitThatStopsOnAFailedClusterDoesNotSayItIsStillRunning(t *testi
 		}
 	}
 }
+
+// A failed-create replacement whose cluster is already gone ends its delete
+// as any destroy that reads 404 does: with success and nothing sent.
+func TestReplacementDeleteSucceedsWhenTheClusterIsGone(t *testing.T) {
+	const held = "00000000-0000-4000-8000-000000000009"
+	api := &cancelAPI{state: "", held: held, uid: held}
+	server := api.serve(t)
+	r := &clusterResource{meta: testClusterMeta(t, server.URL, time.Minute)}
+	raw, s := testValue(t, r, clusterValues(verRef(1), verRef(1), 2, "failed"))
+	st := tfsdk.State{Raw: raw, Schema: s.Schema}
+	req := resource.DeleteRequest{State: st}
+	freshPrivate(t, &req.Private, nil)
+	ctx := context.Background()
+	if d := recordUID(ctx, req.Private, held); d.HasError() {
+		t.Fatal(d)
+	}
+	mark := failedCreateMark{UID: held, Execution: "e1", CompletedAt: time.Date(2026, 9, 21, 0, 20, 0, 1, time.UTC)}
+	if d := recordFailedCreate(ctx, req.Private, mark); d.HasError() {
+		t.Fatal(d)
+	}
+	resp := resource.DeleteResponse{State: st}
+	r.Delete(ctx, req, &resp)
+	if resp.Diagnostics.HasError() || api.callList() != "" {
+		t.Errorf("calls %q, diagnostics:\n%s", api.callList(), diagText(resp.Diagnostics))
+	}
+}
