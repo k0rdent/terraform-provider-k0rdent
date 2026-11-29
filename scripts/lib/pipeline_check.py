@@ -1840,6 +1840,45 @@ def resume_read_forbidden(run):
         run.cleanup()
 
 
+def metadata_read_error_after_write(run):
+    run.configure()
+    uid = run.create()
+    phase, gets = "plan", 0
+
+    def fixture(method, path, status, headers, data):
+        nonlocal gets
+        if (method, path, status) != ("GET", run.path, 200):
+            return status, headers, data
+        if phase == "apply":
+            # Read 1 is the preflight, 2 the confirm after the PATCH and 3 the poll.
+            gets += 1
+            if gets == 3:
+                return 403, headers, json_body({"error": {"code": 403, "reason": "PERMISSION_DENIED",
+                                                          "message": "fixture: refused"}})
+        row = json.loads(data)
+        if phase == "plan" or gets == 1:
+            row["displayName"] = "observed-out-of-band"
+        return status, headers, json_body(row)
+
+    run.rec.response_fixture = fixture
+    try:
+        _, plan = run.plan("metadata-read-error")
+        require(actions(plan) == [["update"]], "Metadata drift didn't plan an update.")
+        phase = "apply"
+        start = len(run.rec.rows)
+        out, _ = run.apply("metadata-read-error", want=1)
+        writes = [method for method, _, _ in run.writes(start)]
+        require(gets == 3 and writes == ["PATCH"] and plan_text(out).count("The metadata update was sent") == 1,
+                "The read error after the metadata write didn't say once what was sent.")
+        run.record("- The read error after the PATCH says the metadata update was sent.")
+        run.rec.response_fixture = None
+        run.adopt()
+        run.destroy(uid=uid)
+    finally:
+        run.rec.response_fixture = None
+        run.cleanup()
+
+
 def failed_create_with_uncertain(run):
     failed_create(run)
     scenarios = [("-u", "uid", "Resume with a missing UID"), ("-n", "state", "Resume without lifecycle state")]
@@ -1884,7 +1923,8 @@ def failed_create_with_uncertain(run):
                 ("-st", "Short create timeout, then the failure window passes", short_timeout_late_failure),
                 ("-ep", "Create execution learned from a poll", lambda r: short_timeout_late_failure(r, omit_execution=True)),
                 ("-nu", "First poll with another UID after a 201 without one", unproven_first_uid),
-                ("-rf", "Resume poll answering 403", resume_read_forbidden)):
+                ("-rf", "Resume poll answering 403", resume_read_forbidden),
+                ("-mw", "Read error after a metadata write", metadata_read_error_after_write)):
             run.suffix = suffix
             run.record(f"\n### {title}")
             scenario(run)

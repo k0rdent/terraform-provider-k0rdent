@@ -216,34 +216,61 @@ func TestRefusalAfterAWriteSaysWhatWasSent(t *testing.T) {
 			if calls := p.writes(); len(calls) != tc.writes {
 				t.Fatalf("calls = %v, want %d", calls, tc.writes)
 			}
-			if !strings.Contains(text, tc.want) || strings.Contains(text, "Nothing was written") {
+			if strings.Count(text, tc.want) != 1 || strings.Contains(text, "Nothing was written") {
 				t.Errorf("the refusal after the write says:\n%s", text)
 			}
 		})
 	}
 }
 
+// Any read or wait error after a write says what was sent, once.
 func TestReadErrorAfterAWriteSaysWhatWasSent(t *testing.T) {
 	t.Parallel()
-	p := &identityAPI{groups: []any{"a"}}
-	p.onGet = func(_ int, _ map[string]any) int {
-		if len(p.calls) > 0 {
-			return http.StatusForbidden
-		}
-		return http.StatusOK
-	}
-	state := map[string]tftypes.Value{"display_name": str("old"), "security_groups": stringList("a")}
-	plan := map[string]tftypes.Value{"display_name": str("new"), "security_groups": stringList("b")}
-	for _, m := range []map[string]tftypes.Value{state, plan} {
-		m["uid"], m["state"] = str(identityHeld), str("active")
-	}
-	resp := p.update(t, state, plan)
-	text := strings.Join(strings.Fields(diagText(resp.Diagnostics)), " ")
-	if calls := p.writes(); len(calls) != 1 {
-		t.Fatalf("calls = %v, want the metadata PATCH only", calls)
-	}
-	if !resp.Diagnostics.HasError() || !strings.Contains(text, "The metadata update was sent. Nothing more was written. Plan again") {
-		t.Errorf("the read error after the write says:\n%s", text)
+	for _, tc := range []struct {
+		name        string
+		state, plan map[string]tftypes.Value
+		failing     int // the read after the write that answers 403
+		want        string
+	}{
+		// Metadata alone: read 1 is the confirm, 2 the poll and 3 the final readback.
+		{"metadata confirm", map[string]tftypes.Value{"display_name": str("old")}, map[string]tftypes.Value{"display_name": str("new")},
+			1, "The metadata update was sent. Nothing more was written. Plan again"},
+		{"metadata poll", map[string]tftypes.Value{"display_name": str("old")}, map[string]tftypes.Value{"display_name": str("new")},
+			2, "The metadata update was sent. Nothing more was written. Plan again"},
+		{"metadata readback", map[string]tftypes.Value{"display_name": str("old")}, map[string]tftypes.Value{"display_name": str("new")},
+			3, "The metadata update was sent. Nothing more was written. Plan again"},
+		{"metadata then groups", map[string]tftypes.Value{"display_name": str("old"), "security_groups": stringList("a")},
+			map[string]tftypes.Value{"display_name": str("new"), "security_groups": stringList("b")},
+			1, "The metadata update was sent. Nothing more was written. Plan again"},
+		{"storage wait", map[string]tftypes.Value{"display_name": str("old"), "storage_ceiling_gib": tftypes.NewValue(tftypes.Number, 10)},
+			map[string]tftypes.Value{"display_name": str("old"), "storage_ceiling_gib": tftypes.NewValue(tftypes.Number, 20)},
+			1, "The storage raise was sent. Nothing more was written. Plan again"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			p := &identityAPI{groups: []any{"a"}}
+			after := 0
+			p.onGet = func(_ int, body map[string]any) int {
+				body["storage"] = map[string]any{"ceilingGiB": 10}
+				if len(p.calls) > 0 {
+					if after++; after == tc.failing {
+						return http.StatusForbidden
+					}
+				}
+				return http.StatusOK
+			}
+			for _, m := range []map[string]tftypes.Value{tc.state, tc.plan} {
+				m["uid"], m["state"] = str(identityHeld), str("active")
+			}
+			resp := p.update(t, tc.state, tc.plan)
+			text := strings.Join(strings.Fields(diagText(resp.Diagnostics)), " ")
+			if calls := p.writes(); len(calls) != 1 {
+				t.Fatalf("calls = %v, want one write", calls)
+			}
+			if !resp.Diagnostics.HasError() || strings.Count(text, tc.want) != 1 {
+				t.Errorf("the read error after the write says:\n%s", text)
+			}
+		})
 	}
 }
 

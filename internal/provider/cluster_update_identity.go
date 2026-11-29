@@ -31,13 +31,11 @@ func (r *clusterResource) readConfirmedCluster(ctx context.Context, target clust
 	switch {
 	case err != nil:
 		addAPIError(&diags, "read the cluster before updating it", nil, nil, err)
-		sentBeforeError(ctx, &diags)
 		return prior, "", false, diags
 	case isNotFound(raw.HTTPResponse, raw.Body):
 		return prior, "", false, diags
 	case raw.JSON200 == nil:
 		addAPIError(&diags, "read the cluster before updating it", raw.HTTPResponse, raw.Body, nil)
-		sentBeforeError(ctx, &diags)
 		return prior, "", false, diags
 	}
 	if held != "" {
@@ -78,12 +76,21 @@ func noteSent(ctx context.Context, what string) {
 	}
 }
 
-// sentBeforeError adds what the apply already sent to a read error that
-// stops it after a write, since the error alone reads as if nothing went out.
+// sentBeforeError adds what the apply already sent to any error that stops
+// it after a write, since a read or wait error alone reads as if nothing went
+// out. An identity refusal already says it.
 func sentBeforeError(ctx context.Context, diags *diag.Diagnostics) {
-	if sent, ok := ctx.Value(sentKey{}).(*[]string); ok && len(*sent) > 0 {
-		diags.AddWarning("Part of the update was sent", writtenSoFar(ctx)+" Plan again.")
+	sent, ok := ctx.Value(sentKey{}).(*[]string)
+	if !ok || len(*sent) == 0 || !diags.HasError() {
+		return
 	}
+	said := writtenSoFar(ctx)
+	for _, d := range *diags {
+		if strings.Contains(strings.Join(strings.Fields(d.Detail()), " "), said) {
+			return
+		}
+	}
+	diags.AddWarning("Part of the update was sent", said+" Plan again.")
 }
 
 // writtenSoFar says what the apply sent before a refusal.

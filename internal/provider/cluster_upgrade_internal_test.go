@@ -90,6 +90,9 @@ type upgradeAPI struct {
 
 	// uidAt, when set, is the UID cluster read n, from 1, answers.
 	uidAt func(n int) string
+	// forbiddenAfterWrite answers every cluster read after the first upgrade
+	// or scale with a 403.
+	forbiddenAfterWrite bool
 }
 
 // k8sAt is the Kubernetes version that version n carries.
@@ -167,6 +170,10 @@ func (a *upgradeAPI) serve(t *testing.T) *httptest.Server {
 		defer a.mu.Unlock()
 		if a.clusterGET++; a.goneAtRead != 0 && a.clusterGET >= a.goneAtRead {
 			writeTestError(t, w, http.StatusNotFound, "not found")
+			return
+		}
+		if a.forbiddenAfterWrite && len(a.calls) > 0 {
+			writeTestError(t, w, http.StatusForbidden, "refused")
 			return
 		}
 		if a.state == "updating" && !a.busyForever {
@@ -1119,6 +1126,29 @@ func TestSettledCountsRequireTheHeldUID(t *testing.T) {
 	if have, ok := r.settledCounts(context.Background(), clusterTarget{region: "test", project: "test"}, "c1", held, &diags); ok ||
 		!strings.Contains(diagText(diags), "Could not confirm the cluster's identity") {
 		t.Errorf("counts %v from another UID, diagnostics:\n%s", have, diagText(diags))
+	}
+}
+
+// An upgrade's or a scale's wait that fails on a read says the request was sent.
+func TestUpgradeAndScaleWaitErrorsSayWhatWasSent(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name            string
+		target, workers int
+		want            string
+	}{
+		{"upgrade", 2, 2, "The upgrade request was sent. Nothing more was written."},
+		{"scale", 1, 3, "The scale request was sent. Nothing more was written."},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			api := &upgradeAPI{bound: 1, state: "active", workers: 2, forbiddenAfterWrite: true}
+			resp := runUpgrade(t, api, tc.target, tc.workers)
+			text := strings.Join(strings.Fields(diagText(resp.Diagnostics)), " ")
+			if len(api.calls) != 1 || !resp.Diagnostics.HasError() || strings.Count(text, tc.want) != 1 {
+				t.Errorf("calls %v, diagnostics:\n%s", api.calls, text)
+			}
+		})
 	}
 }
 
