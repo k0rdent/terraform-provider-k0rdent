@@ -70,7 +70,9 @@ func onFailedSchemaAttribute() schema.StringAttribute {
 			"through the provisional failure window, and the same UID and create execution still report `failed` with an unchanged operation completion time. " +
 			"Otherwise `wait` plans an update and warns with the platform's reason: the apply waits " +
 			"up to " + shortDuration(DefaultProvisionalFailureWindow) + " for the platform to bring the " +
-			"cluster back to `active`, and fails, deleting nothing, if it doesn't. A create kept after a " +
+			"cluster back to `active`, and fails, deleting nothing, if it doesn't. That time counts from when the " +
+			"operation that failed the cluster completed, by the platform's clock, so a cluster that failed " +
+			"longer ago fails the apply at its first read. A create kept after a " +
 			"timeout or an unconfirmed read that the platform then failed under its own operation is the " +
 			"exception: that apply waits until the cluster has stayed `failed` for the window, counted from " +
 			"its operation's completion time, and then records the failed create and deletes nothing, and the " +

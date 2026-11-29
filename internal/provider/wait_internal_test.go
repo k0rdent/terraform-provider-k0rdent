@@ -5,8 +5,11 @@ import (
 	"errors"
 	"net/http"
 	"regexp"
+	"strings"
 	"testing"
 	"time"
+
+	"github.com/hashicorp/terraform-plugin-framework/resource"
 
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent"
 )
@@ -115,5 +118,18 @@ func TestTheFailureWindowCountsFromTheOperationsCompletion(t *testing.T) {
 				t.Errorf("err = %v, want refused %v", err, tc.refused)
 			}
 		})
+	}
+}
+
+// The wait on a `failed` cluster can end at its first read, so on_failed says
+// where the window starts.
+func TestOnFailedSaysWhereTheWindowStarts(t *testing.T) {
+	t.Parallel()
+	var s resource.SchemaResponse
+	(&clusterResource{}).Schema(context.Background(), resource.SchemaRequest{}, &s)
+	text := s.Schema.Attributes[onFailedAttribute].GetMarkdownDescription()
+	if !strings.Contains(text, "waits up to 2m for the platform to bring the cluster back to `active`, and fails, deleting "+
+		"nothing, if it doesn't. That time counts from when the operation that failed the cluster completed") {
+		t.Errorf("on_failed's description:\n%s", text)
 	}
 }
