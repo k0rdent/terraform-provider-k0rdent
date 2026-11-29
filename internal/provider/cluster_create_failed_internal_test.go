@@ -419,3 +419,63 @@ func TestAFailureWithoutACompletionTimeRecordsNothing(t *testing.T) {
 		t.Error("the pending provenance was cleared without a mark")
 	}
 }
+
+// A 201 without a UID leaves the first poll to name the cluster. Under a
+// create token, a poll that names another UID without the token records no
+// row, so the next same-configuration plan finds the create by its token.
+func TestAFirstPollWithoutTheCreateTokenRecordsNoUID(t *testing.T) {
+	t.Parallel()
+	const other = "00000000-0000-4000-8000-000000000123"
+	platform := hardwarePlatform(t, "cluster")
+	polled := false
+	platform.answer = func(method string, body map[string]any) {
+		if method == http.MethodPost {
+			delete(body, "uid")
+			return
+		}
+		polled = true
+		body["uid"], body["state"], body["tags"] = other, "active", map[string]any{}
+	}
+	run := hardwareRun(t, "cluster", platform, map[string]tftypes.Value{
+		createTokenAttribute:     tftypes.NewValue(tftypes.String, "durable-token"),
+		onCreateTimeoutAttribute: tftypes.NewValue(tftypes.String, createTimeoutKeeps),
+	}, map[string]string{"create": "5s"})
+	null := tftypes.NewValue(run.obj, nil)
+	got := run.apply(context.Background(), null, run.plan(null, nil))
+	text := strings.Join(diagnosticErrors(got.diags), "\n")
+	if !polled || !strings.Contains(text, "Could not confirm the cluster's identity") || !got.state.IsNull() {
+		t.Errorf("polled %t, recorded a row %t, errors:\n%s", polled, !got.state.IsNull(), text)
+	}
+}
+
+// A kept create whose 201 named no execution saves the one a `creating`
+// poll under the running operation learns, so a later failure of that
+// execution can be classified.
+func TestAKeptCreateSavesTheExecutionItsPollLearned(t *testing.T) {
+	t.Parallel()
+	platform := hardwarePlatform(t, "cluster")
+	platform.answer = func(method string, body map[string]any) {
+		body["operation"] = map[string]any{"executionId": "original", "status": "running"}
+		if method == http.MethodPost {
+			body["operation"] = map[string]any{"status": "running"}
+		}
+	}
+	run := hardwareRun(t, "cluster", platform, map[string]tftypes.Value{
+		onCreateTimeoutAttribute: tftypes.NewValue(tftypes.String, createTimeoutKeeps),
+	}, map[string]string{"create": "1s"})
+	null := tftypes.NewValue(run.obj, nil)
+	got := run.apply(context.Background(), null, run.plan(null, nil))
+	var marks map[string][]byte
+	if err := json.Unmarshal(got.private, &marks); err != nil {
+		t.Fatal(err)
+	}
+	uid, ok := platform.body["uid"].(string)
+	if !ok {
+		t.Fatal("the platform fixture has no UID")
+	}
+	var pending pendingCreate
+	if err := json.Unmarshal(marks[pendingCreateKey], &pending); err != nil ||
+		pending != (pendingCreate{UID: uid, Execution: "original"}) {
+		t.Errorf("pending create = %+v (%v), want the polled execution", pending, err)
+	}
+}
