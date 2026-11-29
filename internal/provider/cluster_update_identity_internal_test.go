@@ -223,6 +223,30 @@ func TestRefusalAfterAWriteSaysWhatWasSent(t *testing.T) {
 	}
 }
 
+func TestReadErrorAfterAWriteSaysWhatWasSent(t *testing.T) {
+	t.Parallel()
+	p := &identityAPI{groups: []any{"a"}}
+	p.onGet = func(_ int, _ map[string]any) int {
+		if len(p.calls) > 0 {
+			return http.StatusForbidden
+		}
+		return http.StatusOK
+	}
+	state := map[string]tftypes.Value{"display_name": str("old"), "security_groups": stringList("a")}
+	plan := map[string]tftypes.Value{"display_name": str("new"), "security_groups": stringList("b")}
+	for _, m := range []map[string]tftypes.Value{state, plan} {
+		m["uid"], m["state"] = str(identityHeld), str("active")
+	}
+	resp := p.update(t, state, plan)
+	text := strings.Join(strings.Fields(diagText(resp.Diagnostics)), " ")
+	if calls := p.writes(); len(calls) != 1 {
+		t.Fatalf("calls = %v, want the metadata PATCH only", calls)
+	}
+	if !resp.Diagnostics.HasError() || !strings.Contains(text, "The metadata update was sent. Nothing more was written. Plan again") {
+		t.Errorf("the read error after the write says:\n%s", text)
+	}
+}
+
 func TestWrittenSoFarNamesEveryWrite(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()

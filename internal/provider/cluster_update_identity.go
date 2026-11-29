@@ -31,11 +31,13 @@ func (r *clusterResource) readConfirmedCluster(ctx context.Context, target clust
 	switch {
 	case err != nil:
 		addAPIError(&diags, "read the cluster before updating it", nil, nil, err)
+		sentBeforeError(ctx, &diags)
 		return prior, "", false, diags
 	case isNotFound(raw.HTTPResponse, raw.Body):
 		return prior, "", false, diags
 	case raw.JSON200 == nil:
 		addAPIError(&diags, "read the cluster before updating it", raw.HTTPResponse, raw.Body, nil)
+		sentBeforeError(ctx, &diags)
 		return prior, "", false, diags
 	}
 	if held != "" {
@@ -73,6 +75,14 @@ func trackSent(ctx context.Context) context.Context {
 func noteSent(ctx context.Context, what string) {
 	if sent, ok := ctx.Value(sentKey{}).(*[]string); ok && !slices.Contains(*sent, what) {
 		*sent = append(*sent, what)
+	}
+}
+
+// sentBeforeError adds what the apply already sent to a read error that
+// stops it after a write, since the error alone reads as if nothing went out.
+func sentBeforeError(ctx context.Context, diags *diag.Diagnostics) {
+	if sent, ok := ctx.Value(sentKey{}).(*[]string); ok && len(*sent) > 0 {
+		diags.AddWarning("Part of the update was sent", writtenSoFar(ctx)+" Plan again.")
 	}
 }
 
