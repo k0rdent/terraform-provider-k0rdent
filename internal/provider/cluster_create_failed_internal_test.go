@@ -246,10 +246,10 @@ func TestUnconfirmedResumeUsesPrivateUIDAndOnePredicate(t *testing.T) {
 	if unconfirmedClusterCreate(ctx, state, private) {
 		t.Fatal("a row without keep used the unconfirmed resume predicate")
 	}
-	if got := heldClusterReadError("", "held", "poll"); got == nil || !strings.Contains(got.Error(), "poll returned no UID") {
+	if got := heldClusterReadError(context.Background(), "", "held", "poll"); got == nil || !strings.Contains(got.Error(), "poll returned no UID") {
 		t.Fatalf("poll diagnostic = %v", got)
 	}
-	if got := heldClusterReadError("another", "held", "readback"); got == nil || !strings.Contains(got.Error(), "readback returned UID") {
+	if got := heldClusterReadError(context.Background(), "another", "held", "readback"); got == nil || !strings.Contains(got.Error(), "readback returned UID") {
 		t.Fatalf("readback diagnostic = %v", got)
 	}
 }

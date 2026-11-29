@@ -395,7 +395,7 @@ func (r *clusterResource) settledCounts(ctx context.Context, target clusterTarge
 		return nil, false
 	}
 	if held != "" {
-		if identityErr := heldClusterReadError(uidOf(got.JSON200.Uid), held, "node count read"); identityErr != nil {
+		if identityErr := heldClusterReadError(ctx, uidOf(got.JSON200.Uid), held, "node count read"); identityErr != nil {
 			diags.AddError("Could not confirm the cluster's identity", identityErr.Error())
 			return nil, false
 		}
@@ -700,6 +700,7 @@ func (r *clusterResource) upgradeStep(ctx context.Context, target clusterTarget,
 		r.upgradeRefused(ctx, target, id, held, typeID, from, next, up, diags)
 		return false, false, nil
 	}
+	noteSent(ctx, "upgrade request")
 	read := r.reader(target, id)
 	if held != "" {
 		read = readHeldCluster(read, held, "upgrade poll")

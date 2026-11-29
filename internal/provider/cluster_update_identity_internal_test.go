@@ -177,3 +177,63 @@ func TestResumePollRefusesAnotherUID(t *testing.T) {
 		t.Errorf("the refused resume sent %v", calls)
 	}
 }
+
+// A refusal after a write says which writes went: the read before the next
+// write, or the poll after the last, answers another UID.
+func TestRefusalAfterAWriteSaysWhatWasSent(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name        string
+		state, plan map[string]tftypes.Value
+		writes      int
+		want        string
+	}{
+		{"metadata", map[string]tftypes.Value{"display_name": str("old"), "security_groups": stringList("a")},
+			map[string]tftypes.Value{"display_name": str("new"), "security_groups": stringList("b")},
+			1, "The metadata update was sent. Nothing more was written. Plan again"},
+		{"security groups", map[string]tftypes.Value{"display_name": str("old"), "security_groups": stringList("a")},
+			map[string]tftypes.Value{"display_name": str("old"), "security_groups": stringList("b")},
+			1, "The security group update was sent. Nothing more was written. Plan again"},
+		{"storage", map[string]tftypes.Value{"display_name": str("old"), "storage_ceiling_gib": tftypes.NewValue(tftypes.Number, 10)},
+			map[string]tftypes.Value{"display_name": str("old"), "storage_ceiling_gib": tftypes.NewValue(tftypes.Number, 20)},
+			1, "The storage raise was sent. Nothing more was written. Plan again"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			p := &identityAPI{groups: []any{"a"}}
+			p.onGet = func(_ int, body map[string]any) int {
+				body["storage"] = map[string]any{"ceilingGiB": 10}
+				if len(p.calls) > 0 {
+					body["uid"] = identityOther
+				}
+				return http.StatusOK
+			}
+			for _, m := range []map[string]tftypes.Value{tc.state, tc.plan} {
+				m["uid"], m["state"] = str(identityHeld), str("active")
+			}
+			resp := p.update(t, tc.state, tc.plan)
+			text := strings.Join(strings.Fields(diagText(resp.Diagnostics)), " ")
+			if calls := p.writes(); len(calls) != tc.writes {
+				t.Fatalf("calls = %v, want %d", calls, tc.writes)
+			}
+			if !strings.Contains(text, tc.want) || strings.Contains(text, "Nothing was written") {
+				t.Errorf("the refusal after the write says:\n%s", text)
+			}
+		})
+	}
+}
+
+func TestWrittenSoFarNamesEveryWrite(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	if got := writtenSoFar(ctx); got != "Nothing was written." {
+		t.Errorf("untracked = %q", got)
+	}
+	ctx = trackSent(ctx)
+	for _, what := range []string{"metadata update", "security group update", "security group update", "scale request"} {
+		noteSent(ctx, what)
+	}
+	if got, want := writtenSoFar(ctx), "The metadata update, the security group update and the scale request were sent. Nothing more was written."; got != want {
+		t.Errorf("writtenSoFar = %q, want %q", got, want)
+	}
+}

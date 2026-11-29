@@ -133,6 +133,7 @@ func (r *clusterResource) raiseStorage(ctx context.Context, target clusterTarget
 			return diags
 		}
 		if got.JSON200 != nil || got.JSON202 != nil {
+			noteSent(ctx, "storage raise")
 			return diags
 		}
 		if !unsettledRaise(got.HTTPResponse, got.Body) || attempt == maxStorageRaises {

@@ -64,6 +64,11 @@ func TestAccKeptCreateReadbackIdentityStaysUntainted(t *testing.T) {
 			}
 			mustSay(t, "unconfirmed readback", out, "Warning: Could not confirm the cluster after create",
 				"Could not confirm the cluster's identity", "State records the cluster UID untainted")
+			written := "The create request was sent. Nothing more was written. Plan again"
+			if change == "adopt" {
+				written = "Nothing was written. Plan again"
+			}
+			mustSay(t, "unconfirmed readback", out, written)
 			for _, unwanted := range []string{"The platform failed the cluster create", "Error: Could not confirm", "Error: The cluster did not become active"} {
 				if strings.Contains(out, unwanted) {
 					t.Errorf("unconfirmed readback says %q:\n%s", unwanted, out)

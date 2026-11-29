@@ -2,6 +2,8 @@ package provider
 
 import (
 	"context"
+	"slices"
+	"strings"
 
 	"github.com/hashicorp/terraform-plugin-framework/diag"
 )
@@ -37,7 +39,7 @@ func (r *clusterResource) readConfirmedCluster(ctx context.Context, target clust
 		return prior, "", false, diags
 	}
 	if held != "" {
-		if identityErr := heldClusterReadError(uidOf(raw.JSON200.Uid), held, "update preflight"); identityErr != nil {
+		if identityErr := heldClusterReadError(ctx, uidOf(raw.JSON200.Uid), held, "update preflight"); identityErr != nil {
 			diags.AddError("Could not confirm the cluster's identity", identityErr.Error())
 			return prior, "", true, diags
 		}
@@ -53,9 +55,36 @@ func (r *clusterResource) readConfirmedCluster(ctx context.Context, target clust
 func (r *clusterResource) readHeld(ctx context.Context, target clusterTarget, id string, prior clusterModel, held, phase string) (clusterModel, bool, diag.Diagnostics) {
 	got, found, diags := r.read(ctx, target, id, prior)
 	if found && held != "" {
-		if identityErr := heldClusterReadError(got.uid, held, phase); identityErr != nil {
+		if identityErr := heldClusterReadError(ctx, got.uid, held, phase); identityErr != nil {
 			diags.AddError("Could not confirm the cluster's identity", identityErr.Error())
 		}
 	}
 	return got, found, diags
+}
+
+type sentKey struct{}
+
+// trackSent starts the record of what one apply sends, so a refusal after a
+// write says what went and what didn't.
+func trackSent(ctx context.Context) context.Context {
+	return context.WithValue(ctx, sentKey{}, new([]string))
+}
+
+func noteSent(ctx context.Context, what string) {
+	if sent, ok := ctx.Value(sentKey{}).(*[]string); ok && !slices.Contains(*sent, what) {
+		*sent = append(*sent, what)
+	}
+}
+
+// writtenSoFar says what the apply sent before a refusal.
+func writtenSoFar(ctx context.Context) string {
+	sent, ok := ctx.Value(sentKey{}).(*[]string)
+	switch {
+	case !ok || len(*sent) == 0:
+		return "Nothing was written."
+	case len(*sent) == 1:
+		return "The " + (*sent)[0] + " was sent. Nothing more was written."
+	}
+	last := len(*sent) - 1
+	return "The " + strings.Join((*sent)[:last], ", the ") + " and the " + (*sent)[last] + " were sent. Nothing more was written."
 }

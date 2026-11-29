@@ -226,7 +226,7 @@ func (p resumable[M]) finish(ctx context.Context, req resource.UpdateRequest, re
 	if err := p.wait(ctx); err != nil {
 		var identity *clusterIdentityError
 		if errors.As(err, &identity) {
-			addClusterIdentityError(&resp.Diagnostics)
+			addClusterIdentityError(ctx, &resp.Diagnostics)
 			return true
 		}
 		if p.reportWait != nil && p.reportWait(err) {

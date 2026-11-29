@@ -1121,3 +1121,39 @@ func TestSettledCountsRequireTheHeldUID(t *testing.T) {
 		t.Errorf("counts %v from another UID, diagnostics:\n%s", have, diagText(diags))
 	}
 }
+
+// An upgrade or a scale whose poll then reads another UID says it was sent.
+func TestUpgradeAndScaleRefusalsSayWhatWasSent(t *testing.T) {
+	t.Parallel()
+	const held, other = "00000000-0000-4000-8000-000000000009", "00000000-0000-4000-8000-000000000123"
+	target := clusterTarget{region: "test", project: "test"}
+	t.Run("upgrade", func(t *testing.T) {
+		t.Parallel()
+		// Read 1 is the preflight wait, read 2 the pass, read 3 the poll after the upgrade.
+		api := &upgradeAPI{bound: 1, state: "active", workers: 2, uidAt: func(n int) string {
+			return map[bool]string{true: other, false: held}[n >= 3]
+		}}
+		r := &clusterResource{meta: testClusterMeta(t, api.serve(t).URL, time.Minute)}
+		stateRaw, s := testValue(t, r, clusterValues(verRef(1), verRef(1), 2, "active"))
+		planRaw, _ := testValue(t, r, clusterValues(verRef(2), "", 2, ""))
+		var plan clusterModel
+		if d := (tfsdk.Plan{Raw: planRaw, Schema: s.Schema}).Get(context.Background(), &plan); d.HasError() {
+			t.Fatal(d)
+		}
+		st := tfsdk.State{Raw: stateRaw, Schema: s.Schema}
+		diags := r.upgrade(trackSent(context.Background()), target, "c1", held, plan, &st)
+		if text := strings.Join(strings.Fields(diagText(diags)), " "); !strings.Contains(text, "The upgrade request was sent. Nothing more was written.") {
+			t.Errorf("calls %v, diagnostics:\n%s", api.calls, text)
+		}
+	})
+	t.Run("scale", func(t *testing.T) {
+		t.Parallel()
+		api := &upgradeAPI{bound: 1, state: "active", workers: 2, uidAt: func(int) string { return other }}
+		r := &clusterResource{meta: testClusterMeta(t, api.serve(t).URL, time.Minute)}
+		up, _ := poolChanges(map[string]int{"workers": 3}, map[string]int{"workers": 2})
+		diags := r.scaleEach(trackSent(context.Background()), target, "c1", held, up)
+		if text := strings.Join(strings.Fields(diagText(diags)), " "); !strings.Contains(text, "The scale request was sent. Nothing more was written.") {
+			t.Errorf("calls %v, diagnostics:\n%s", api.calls, text)
+		}
+	})
+}

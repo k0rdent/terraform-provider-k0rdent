@@ -784,6 +784,7 @@ func (r *clusterResource) Read(ctx context.Context, req resource.ReadRequest, re
 
 func (r *clusterResource) Update(ctx context.Context, req resource.UpdateRequest, resp *resource.UpdateResponse) {
 	defer syncIdentity(ctx, r.meta, resp.Identity, &resp.Diagnostics, &resp.State)
+	ctx = trackSent(ctx)
 	var plan, state clusterModel
 	resp.Diagnostics.Append(req.Plan.Get(ctx, &plan)...)
 	resp.Diagnostics.Append(req.State.Get(ctx, &state)...)
@@ -817,7 +818,7 @@ func (r *clusterResource) Update(ctx context.Context, req resource.UpdateRequest
 			return
 		}
 		if !found {
-			resp.Diagnostics.AddError("Could not confirm the cluster's identity", "Nothing was written. Plan again.")
+			addClusterIdentityError(ctx, &resp.Diagnostics)
 			return
 		}
 	}
@@ -835,7 +836,7 @@ func (r *clusterResource) Update(ctx context.Context, req resource.UpdateRequest
 			return false
 		}
 		if !found {
-			resp.Diagnostics.AddError("Could not confirm the cluster's identity", "Nothing was written. Plan again.")
+			addClusterIdentityError(ctx, &resp.Diagnostics)
 			return false
 		}
 		state = clusterUpdateSettings(plan, observed)
@@ -857,7 +858,7 @@ func (r *clusterResource) Update(ctx context.Context, req resource.UpdateRequest
 		read: func(ctx context.Context) (clusterModel, bool, diag.Diagnostics) {
 			got, readback, diags := r.read(ctx, target, id, observed)
 			if readback && held != "" {
-				if err := heldClusterReadError(got.UID.ValueString(), held, "readback"); err != nil {
+				if err := heldClusterReadError(ctx, got.UID.ValueString(), held, "readback"); err != nil {
 					diags.AddError("Could not confirm the cluster's identity", err.Error())
 				}
 				if got.State.IsNull() {
@@ -986,6 +987,7 @@ func (r *clusterResource) Update(ctx context.Context, req resource.UpdateRequest
 			addAPIError(&resp.Diagnostics, "update the cluster", httpResp, respBody, err)
 			return
 		}
+		noteSent(ctx, "metadata update")
 		// The platform leaves a `failed` cluster `failed` through this PATCH.
 		// One that failed since the plan read it is still waited on, which
 		// reports why.
@@ -1209,7 +1211,7 @@ func (r *clusterResource) scaleOnce(ctx context.Context, target clusterTarget, i
 				if readErr != nil || got.JSON200 == nil || got.JSON200.State == nil {
 					return "", false
 				}
-				if held != "" && heldClusterReadError(uidOf(got.JSON200.Uid), held, "scale preflight") != nil {
+				if held != "" && heldClusterReadError(ctx, uidOf(got.JSON200.Uid), held, "scale preflight") != nil {
 					return "", false
 				}
 				return *got.JSON200.State, true
@@ -1225,6 +1227,7 @@ func (r *clusterResource) scaleOnce(ctx context.Context, target clusterTarget, i
 		addWaitError(&diags, "Could not scale the cluster", err)
 		return diags
 	}
+	noteSent(ctx, "scale request")
 	read := r.reader(target, id)
 	if held != "" {
 		read = readHeldCluster(read, held, "scale poll")
@@ -1622,6 +1625,7 @@ func (r *clusterResource) setSecurityGroups(ctx context.Context, target clusterT
 		addAPIError(&diags, "change the cluster's security groups", httpResp, respBody, err)
 		return diags
 	}
+	noteSent(ctx, "security group update")
 	read := r.reader(target, id)
 	if held != "" {
 		read = readHeldCluster(read, held, "security group poll")

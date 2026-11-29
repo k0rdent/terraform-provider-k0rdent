@@ -54,8 +54,12 @@ func (o *clusterCreateObservation) record(ctx context.Context, resp *resource.Cr
 }
 
 func (r *clusterResource) finishClusterCreate(ctx context.Context, create convergingCreate, target clusterTarget, plan tfsdk.Plan, model clusterModel, observed *clusterCreateObservation, resp *resource.CreateResponse) {
+	ctx = trackSent(ctx)
 	outcome, made, ds := create.run(ctx)
 	resp.Diagnostics.Append(ds...)
+	if observed.createdHere {
+		noteSent(ctx, "create request")
+	}
 	if outcome == createAdoptAbsent {
 		addAdoptAbsent(&resp.Diagnostics, create)
 		return
@@ -94,7 +98,7 @@ func (o *clusterCreateObservation) read(read stateRead[k0rdent.Cluster]) stateRe
 		got, httpResp, raw, err := read(ctx)
 		if got != nil {
 			if o.uid != "" {
-				if identityErr := heldClusterReadError(uidOf(got.Uid), o.uid, "poll"); identityErr != nil {
+				if identityErr := heldClusterReadError(ctx, uidOf(got.Uid), o.uid, "poll"); identityErr != nil {
 					return nil, httpResp, raw, identityErr
 				}
 			}
@@ -106,17 +110,19 @@ func (o *clusterCreateObservation) read(read stateRead[k0rdent.Cluster]) stateRe
 
 type clusterIdentityError struct {
 	phase, answered, held string
+	// written is what the apply had sent when the read refused, as writtenSoFar says it.
+	written string
 }
 
 func (e *clusterIdentityError) Error() string {
 	if e.answered == "" {
-		return fmt.Sprintf("the cluster %s returned no UID, but state holds %q. Nothing was written. Plan again", e.phase, e.held)
+		return fmt.Sprintf("the cluster %s returned no UID, but state holds %q. %s Plan again", e.phase, e.held, e.written)
 	}
-	return fmt.Sprintf("the cluster %s returned UID %q, but state holds %q. Nothing was written. Plan again", e.phase, e.answered, e.held)
+	return fmt.Sprintf("the cluster %s returned UID %q, but state holds %q. %s Plan again", e.phase, e.answered, e.held, e.written)
 }
 
-func addClusterIdentityError(diags *diag.Diagnostics) {
-	diags.AddError("Could not confirm the cluster's identity", "Nothing was written. Plan again.")
+func addClusterIdentityError(ctx context.Context, diags *diag.Diagnostics) {
+	diags.AddError("Could not confirm the cluster's identity", writtenSoFar(ctx)+" Plan again.")
 }
 
 // A resumed create may trust readiness only from the UID its state holds.
@@ -126,16 +132,16 @@ func readHeldCluster(read stateRead[k0rdent.Cluster], uid, phase string) stateRe
 		if got == nil {
 			return got, httpResp, raw, err
 		}
-		if identityErr := heldClusterReadError(uidOf(got.Uid), uid, phase); identityErr != nil {
+		if identityErr := heldClusterReadError(ctx, uidOf(got.Uid), uid, phase); identityErr != nil {
 			return nil, httpResp, raw, identityErr
 		}
 		return got, httpResp, raw, err
 	}
 }
 
-func heldClusterReadError(answered, held, phase string) error {
+func heldClusterReadError(ctx context.Context, answered, held, phase string) error {
 	if answered == "" || answered != held {
-		return &clusterIdentityError{phase: phase, answered: answered, held: held}
+		return &clusterIdentityError{phase: phase, answered: answered, held: held, written: writtenSoFar(ctx)}
 	}
 	return nil
 }
@@ -217,7 +223,7 @@ func (r *clusterResource) finishClusterReadback(ctx context.Context, target clus
 func (r *clusterResource) readCreatedCluster(ctx context.Context, target clusterTarget, id string, plan clusterModel, observed *clusterCreateObservation) (clusterModel, bool, diag.Diagnostics) {
 	m, found, ds := r.read(ctx, target, id, plan)
 	if observed.uid != "" {
-		if identityErr := heldClusterReadError(m.uid, observed.uid, "readback"); identityErr != nil {
+		if identityErr := heldClusterReadError(ctx, m.uid, observed.uid, "readback"); identityErr != nil {
 			ds.AddError("Could not confirm the cluster's identity", identityErr.Error())
 			return m, found, ds
 		}
