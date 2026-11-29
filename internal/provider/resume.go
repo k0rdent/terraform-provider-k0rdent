@@ -184,10 +184,9 @@ type resumable[M any] struct {
 	// resumeUnknown lets a kept cluster with a held UID and no lifecycle state
 	// finish its create. The cluster's callbacks prove the UID and readiness.
 	resumeUnknown bool
-	// guardsCreate is a kind whose plan to replace an object without this
-	// provider's create token is refused without `allow_replace`
-	// (create_guard.go), so its advice names it.
-	guardsCreate bool
+	// replace is the advice to create a failed object again, the
+	// `-replace` command when empty.
+	replace string
 }
 
 // resume runs first in an Update. When the last read found the object still
@@ -232,19 +231,24 @@ func (p resumable[M]) finish(ctx context.Context, req resource.UpdateRequest, re
 		if p.reportWait != nil && p.reportWait(err) {
 			return true
 		}
+		advice := p.replace
+		if advice == "" {
+			advice = fmt.Sprintf("To create it again, run `terraform apply -replace=<address>`, with this "+
+				"resource's address, such as %s.example.", p.resourceName)
+		}
 		switch {
 		case stillRunning(err) && !failedWhenStopped(err):
 			addCreateStillRunning(&resp.Diagnostics, p.kind, p.resourceName, err, false)
+		case !refusedByPlatform(err) && !failedWhenStopped(err):
+			// Only the platform's lifecycle answer says the create failed.
+			addAdvisedError(&resp.Diagnostics, fmt.Sprintf("Could not finish waiting for the %s's create", p.kind),
+				fmt.Sprintf("%s The %s stays in state as it was. Plan again with the same configuration to "+
+					"wait for it again.", writtenSoFar(ctx), p.kind), err)
 		case failed:
 			addAdvisedError(&resp.Diagnostics, fmt.Sprintf("The %s is still failed", p.kind),
 				fmt.Sprintf("The platform reported this %s `failed`, and it didn't return to `active` while "+
-					"the apply waited. Nothing was deleted. %s", p.kind, replaceAdvice(p.kind, p.resourceName)), err)
+					"the apply waited. Nothing was deleted. %s", p.kind, advice), err)
 		default:
-			advice := fmt.Sprintf("To create it again, run `terraform apply -replace=<address>`, with this "+
-				"resource's address, such as %s.example.", p.resourceName)
-			if p.guardsCreate {
-				advice = replaceAdvice(p.kind, p.resourceName)
-			}
 			addAdvisedError(&resp.Diagnostics, fmt.Sprintf("The %s's create failed", p.kind),
 				fmt.Sprintf("An earlier apply stopped waiting for this %s's create, and the platform has since "+
 					"reported it failed. Nothing was deleted. %s", p.kind, advice), err)

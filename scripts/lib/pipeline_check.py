@@ -1223,8 +1223,9 @@ def later_execution_first_observed(run):
         run.check_state(uid, "failed")
         private = json.loads(base64.b64decode(run.state()[0][1]["private"]))
         require("failed_create" not in private, "A later operation supplied the create execution ID.")
-        _, plan = run.plan("later-execution-retry")
+        out, plan = run.plan("later-execution-retry")
         require(actions(plan) == [["update"]], "A later operation's failure planned replacement.")
+        require_no_manual_recovery(out)
     finally:
         run.rec.response_fixture = None
         run.adopt()
@@ -1800,6 +1801,45 @@ def unproven_first_uid(run):
         run.cleanup()
 
 
+def resume_read_forbidden(run):
+    run.configure()
+    run.env["TF_VAR_display_name"] = "fake-never-settles"
+    run.env["TF_VAR_create_timeout"] = "2s"
+    phase, reads = "initial", 0
+
+    def fixture(method, path, status, headers, data):
+        nonlocal reads
+        if phase == "apply" and (method, path, status) == ("GET", run.path, 200):
+            # Read 1 is the preflight, which reads `creating`. Read 2 is the resume poll.
+            reads += 1
+            if reads == 2:
+                return 403, headers, json_body({"error": {"code": 403, "reason": "PERMISSION_DENIED",
+                                                          "message": "fixture: refused"}})
+        return status, headers, data
+
+    run.rec.response_fixture = fixture
+    try:
+        run.plan("resume-forbidden-initial")
+        run.apply("resume-forbidden-initial", want=1)
+        uid = run.observe()["uid"]
+        run.owned.add(uid)
+        phase = "plan"
+        out, plan = run.plan("resume-forbidden")
+        require(actions(plan) == [["update"]], "The kept create didn't plan the resume.")
+        phase = "apply"
+        start = len(run.rec.rows)
+        applied, _ = run.apply("resume-forbidden", want=1)
+        run.no_write(start)
+        text = plan_text(applied)
+        require(reads >= 2 and "Could not finish waiting for the cluster's create" in text and "403" in text
+                and "create failed" not in text, "The 403 on the resume poll wasn't reported as a read error.")
+        require_no_manual_recovery(out + "\n" + applied)
+        run.check_state(uid, "creating")
+    finally:
+        run.rec.response_fixture = None
+        run.cleanup()
+
+
 def failed_create_with_uncertain(run):
     failed_create(run)
     scenarios = [("-u", "uid", "Resume with a missing UID"), ("-n", "state", "Resume without lifecycle state")]
@@ -1843,7 +1883,8 @@ def failed_create_with_uncertain(run):
                 ("-ha", "Refused confirm after a resume", resume_confirm_refusal),
                 ("-st", "Short create timeout, then the failure window passes", short_timeout_late_failure),
                 ("-ep", "Create execution learned from a poll", lambda r: short_timeout_late_failure(r, omit_execution=True)),
-                ("-nu", "First poll with another UID after a 201 without one", unproven_first_uid)):
+                ("-nu", "First poll with another UID after a 201 without one", unproven_first_uid),
+                ("-rf", "Resume poll answering 403", resume_read_forbidden)):
             run.suffix = suffix
             run.record(f"\n### {title}")
             scenario(run)

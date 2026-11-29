@@ -881,7 +881,7 @@ func (r *clusterResource) Update(ctx context.Context, req resource.UpdateRequest
 		},
 		waitsOutFailed: plan.OnFailed.ValueString() != failedKept,
 		resumeUnknown:  unconfirmed && state.State.IsNull(),
-		guardsCreate:   true,
+		replace:        failedAdvice(plan.OnCreateTimeout.ValueString() == createTimeoutKeeps),
 		reportWait: func(err error) bool {
 			handled := reportPendingCreateFailure(ctx, pending, failureWatch, req.Private, err,
 				r.meta.Wait.ProvisionalFailureWindow, &resp.Diagnostics)

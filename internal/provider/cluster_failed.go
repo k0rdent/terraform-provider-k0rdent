@@ -169,8 +169,11 @@ func (r *clusterResource) planFailed(ctx context.Context, req resource.ModifyPla
 	if !kept && !onFailed.IsUnknown() && r.planFailedCreateReplacement(ctx, req, resp) {
 		return
 	}
+	var onCreateTimeout types.String
+	resp.Diagnostics.Append(resp.Plan.GetAttribute(ctx, path.Root(onCreateTimeoutAttribute), &onCreateTimeout)...)
 	waits := waitsOnFailed(onFailed, f)
-	warnFailed(&resp.Diagnostics, id.ValueString(), f, kept, waits && r.pendingCreateFailed(ctx, req), window)
+	warnFailed(&resp.Diagnostics, id.ValueString(), f, kept, waits && r.pendingCreateFailed(ctx, req), window,
+		onCreateTimeout.ValueString() == createTimeoutKeeps)
 	if waits {
 		planWaitOn(ctx, req, resp, failedState)
 	}
@@ -197,7 +200,7 @@ func (r *clusterResource) pendingCreateFailed(ctx context.Context, req resource.
 
 // warnFailed is the plan's warning for a cluster read `failed`. createFailed
 // says the kept create's own operation failed, which replaces on its own.
-func warnFailed(diags *diag.Diagnostics, id string, f failedRead, kept, createFailed bool, window time.Duration) {
+func warnFailed(diags *diag.Diagnostics, id string, f failedRead, kept, createFailed bool, window time.Duration, keepsCreates bool) {
 	summary := fmt.Sprintf("Cluster %q is failed", id)
 	limits := "The platform doesn't scale or upgrade a `failed` cluster, though its `tags`, " +
 		"`display_name` and `description` can still change."
@@ -222,12 +225,22 @@ func warnFailed(diags *diag.Diagnostics, id string, f failedRead, kept, createFa
 	}
 	detail := fmt.Sprintf("The platform reports the cluster `failed`%s. %s", f.Detail, what)
 	if !createFailed {
-		detail += " " + replaceAdvice("cluster", ResourceName(clusterResourceSuffix))
+		detail += " " + failedAdvice(keepsCreates)
 	}
 	if f.waits() && !kept {
 		detail += " To keep the cluster as it is, and plan no change for it, set `on_failed = \"keep\"`."
 	}
 	diags.AddWarning(summary, redactDiagnosticText(detail))
+}
+
+// failedAdvice is the way to create a failed cluster again. A configuration
+// that keeps creates, such as an unattended pipeline, recovers with plan,
+// apply and destroy alone, so it isn't told to run `-replace`.
+func failedAdvice(keepsCreates bool) string {
+	if keepsCreates {
+		return "To create the cluster again, run `terraform destroy`, then `terraform apply`."
+	}
+	return replaceAdvice("cluster", ResourceName(clusterResourceSuffix))
 }
 
 // replaceAdvice is the way out of a failed object: create it again, or

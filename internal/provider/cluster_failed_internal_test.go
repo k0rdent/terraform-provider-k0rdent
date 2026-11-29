@@ -37,7 +37,7 @@ func TestAFailedClusterWarningAdvisesKeepOnlyWhereThePlanWaits(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var diags diag.Diagnostics
-			warnFailed(&diags, "c1", failedRead{Reason: tc.reason}, tc.kept, false, time.Minute)
+			warnFailed(&diags, "c1", failedRead{Reason: tc.reason}, tc.kept, false, time.Minute, false)
 			warnings := diags.Warnings()
 			if len(warnings) != 1 || diags.HasError() {
 				t.Fatalf("want one warning and no error, got %v", diags)
@@ -50,6 +50,18 @@ func TestAFailedClusterWarningAdvisesKeepOnlyWhereThePlanWaits(t *testing.T) {
 				t.Errorf("the advice isn't the warning's last sentence:\n%s", detail)
 			}
 		})
+	}
+}
+
+// A configuration that keeps creates, such as an unattended pipeline, is
+// never told to run `-replace` or set `allow_replace` on a failed cluster.
+func TestAFailedKeptCreateIsNeverAdvisedToReplace(t *testing.T) {
+	t.Parallel()
+	var diags diag.Diagnostics
+	warnFailed(&diags, "c1", failedRead{Reason: "RESERVATION_FAILED"}, false, false, time.Minute, true)
+	if text := diagText(diags); strings.Contains(text, "-replace") || strings.Contains(text, "allow_replace") ||
+		!strings.Contains(text, "`terraform destroy`, then `terraform apply`") {
+		t.Errorf("the plan warning for a kept create says:\n%s", text)
 	}
 }
 

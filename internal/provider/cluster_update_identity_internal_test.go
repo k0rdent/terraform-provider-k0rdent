@@ -261,3 +261,27 @@ func TestWrittenSoFarNamesEveryWrite(t *testing.T) {
 		t.Errorf("writtenSoFar = %q, want %q", got, want)
 	}
 }
+
+// A resumed create's poll that answers 403 is no failed create: the error
+// names the cause and says a same-configuration plan waits again.
+func TestResumeReadErrorIsNoFailedCreate(t *testing.T) {
+	t.Parallel()
+	p := &identityAPI{groups: []any{}, onGet: func(n int, body map[string]any) int {
+		body["state"] = "creating"
+		if n > 1 {
+			return http.StatusForbidden
+		}
+		return http.StatusOK
+	}}
+	kept := map[string]tftypes.Value{"uid": str(identityHeld), "state": str("creating"), onCreateTimeoutAttribute: str(createTimeoutKeeps)}
+	resp := p.update(t, kept, kept)
+	text := strings.Join(strings.Fields(diagText(resp.Diagnostics)), " ")
+	if p.gets < 2 || !strings.Contains(text, "Could not finish waiting for the cluster's create") ||
+		!strings.Contains(text, "Plan again with the same configuration") || strings.Contains(text, "create failed") ||
+		strings.Contains(text, "-replace") || strings.Contains(text, "allow_replace") {
+		t.Errorf("after %d reads, a 403 on the resume poll gave:\n%s", p.gets, text)
+	}
+	if calls := p.writes(); len(calls) != 0 {
+		t.Errorf("the resume sent %v", calls)
+	}
+}
