@@ -1756,6 +1756,50 @@ def short_timeout_late_failure(run, omit_execution=False):
         run.cleanup()
 
 
+def unproven_first_uid(run):
+    # The 201 names no UID, and the first poll answers another UID without the create token.
+    run.configure()
+    wrong, seen = "00000000-0000-4000-8000-000000000123", False
+
+    def fixture(method, path, status, headers, data):
+        nonlocal seen
+        if (method, path, status) == ("POST", run.land.collection, 201):
+            row = json.loads(data)
+            del row["uid"]
+            return status, headers, json_body(row)
+        if (method, path, status) == ("GET", run.path, 200):
+            seen = True
+            row = json.loads(data)
+            row.update(uid=wrong, state="active", tags={})
+            return status, headers, json_body(row)
+        return status, headers, data
+
+    try:
+        start = len(run.rec.rows)
+        run.plan("unproven-uid")
+        run.rec.response_fixture = fixture
+        out, _ = run.apply("unproven-uid", want=1)
+        run.rec.response_fixture = None
+        original = run.observe()["uid"]
+        run.owned.add(original)
+        require(seen and not run.state() and "without this configuration's create token" in plan_text(out),
+                "The first poll accepted another UID without the create token, or state kept a row.")
+        require_no_manual_recovery(out)
+        run.record("- State after the refusal: no managed instance.")
+        out, plan = run.plan("unproven-uid-again")
+        require(actions(plan) == [["create"]], "The same-configuration plan didn't plan to find the cluster again.")
+        require_no_manual_recovery(out)
+        run.apply("unproven-uid-again")
+        posts = [status for method, path, status in run.writes(start) if (method, path) == ("POST", run.land.collection)]
+        require(posts == [201, 409], f"The create and the token recovery sent {posts}, expected one create and one claim.")
+        run.check_state(original)
+        run.adopt()
+        run.destroy(uid=original)
+    finally:
+        run.rec.response_fixture = None
+        run.cleanup()
+
+
 def failed_create_with_uncertain(run):
     failed_create(run)
     scenarios = [("-u", "uid", "Resume with a missing UID"), ("-n", "state", "Resume without lifecycle state")]
@@ -1798,7 +1842,8 @@ def failed_create_with_uncertain(run):
                 ("-b", "Create readback without a UID reading failed", lambda r: readback_identity(r, "missing")),
                 ("-ha", "Refused confirm after a resume", resume_confirm_refusal),
                 ("-st", "Short create timeout, then the failure window passes", short_timeout_late_failure),
-                ("-ep", "Create execution learned from a poll", lambda r: short_timeout_late_failure(r, omit_execution=True))):
+                ("-ep", "Create execution learned from a poll", lambda r: short_timeout_late_failure(r, omit_execution=True)),
+                ("-nu", "First poll with another UID after a 201 without one", unproven_first_uid)):
             run.suffix = suffix
             run.record(f"\n### {title}")
             scenario(run)

@@ -660,6 +660,9 @@ func (r *clusterResource) Create(ctx context.Context, req resource.CreateRequest
 	// `details[].metadata.clusterId`. That is the service's own answer to this
 	// request, so that cluster is recorded and waited out like a 201.
 	var observed clusterCreateObservation
+	if key.durableToken {
+		observed.token = key.token
+	}
 	timeoutID := timeoutMetadataID("clusterId")
 	create := convergingCreate{
 		key: key, kind: "cluster", what: "create the cluster", adoptOnly: plan.AdoptOnly.ValueBool(), requireUID: true,

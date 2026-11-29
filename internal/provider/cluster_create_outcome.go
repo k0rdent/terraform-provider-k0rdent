@@ -11,6 +11,7 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/tfsdk"
 	"github.com/hashicorp/terraform-plugin-framework/types"
+	"github.com/hashicorp/terraform-plugin-go/tftypes"
 
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent"
 )
@@ -24,10 +25,17 @@ type clusterCreateObservation struct {
 	// keep saves the create's provenance with its UID, since a poll can
 	// learn the execution a 201 left out.
 	keep bool
+	// token is a durable create token. A read must carry it to name the UID
+	// the create's answer left out.
+	token string
+}
+
+func (o *clusterCreateObservation) proves(c k0rdent.Cluster) bool {
+	return o.token == "" || createTokenOf(presentMap(c.Tags)) == o.token
 }
 
 func (o *clusterCreateObservation) see(c k0rdent.Cluster) {
-	if uid := uidOf(c.Uid); o.uid == "" {
+	if uid := uidOf(c.Uid); o.uid == "" && o.proves(c) {
 		o.uid = uid
 	}
 	o.latest = snapshotOfCluster(c)
@@ -42,6 +50,9 @@ func (o *clusterCreateObservation) see(c k0rdent.Cluster) {
 }
 
 func (o *clusterCreateObservation) seeCreate(c k0rdent.Cluster) {
+	if o.uid == "" {
+		o.uid = uidOf(c.Uid)
+	}
 	o.see(c)
 	if o.firstExecution == "" && o.latest.uid == o.uid {
 		o.firstExecution = o.latest.execution
@@ -101,6 +112,9 @@ func (o *clusterCreateObservation) read(read stateRead[k0rdent.Cluster]) stateRe
 	return func(ctx context.Context) (*k0rdent.Cluster, *http.Response, []byte, error) {
 		got, httpResp, raw, err := read(ctx)
 		if got != nil {
+			if answered := uidOf(got.Uid); o.uid == "" && answered != "" && !o.proves(*got) {
+				return nil, httpResp, raw, &clusterIdentityError{phase: "poll", answered: answered, written: writtenSoFar(ctx)}
+			}
 			if o.uid != "" {
 				if identityErr := heldClusterReadError(ctx, uidOf(got.Uid), o.uid, "poll"); identityErr != nil {
 					return nil, httpResp, raw, identityErr
@@ -119,6 +133,9 @@ type clusterIdentityError struct {
 }
 
 func (e *clusterIdentityError) Error() string {
+	if e.held == "" {
+		return fmt.Sprintf("the cluster %s returned UID %q without this configuration's create token, and the create's answer named no UID. %s Plan again", e.phase, e.answered, e.written)
+	}
 	if e.answered == "" {
 		return fmt.Sprintf("the cluster %s returned no UID, but state holds %q. %s Plan again", e.phase, e.held, e.written)
 	}
@@ -171,7 +188,14 @@ func planUnconfirmedResume(ctx context.Context, req resource.ModifyPlanRequest, 
 
 func (o *clusterCreateObservation) reportWait(ctx context.Context, resp *resource.CreateResponse, key createKey, keep bool, err error) {
 	var failed failedClusterWait
+	var identity *clusterIdentityError
 	switch {
+	case errors.As(err, &identity) && o.uid == "":
+		// No read proved which cluster is this create's, so nothing is
+		// recorded, and the token finds it at the next plan.
+		resp.State.Raw = tftypes.NewValue(resp.State.Raw.Type(), nil)
+		addAdvisedError(&resp.Diagnostics, "Could not confirm the cluster's identity",
+			"State records no cluster. The next plan with the same configuration finds this create's cluster by its create token.", err)
 	case errors.As(err, &failed):
 		mark := failedCreateMark{UID: o.uid, Execution: o.firstExecution, CompletedAt: o.latest.completed}
 		if o.sawActive || !mark.matches(o.latest) {
