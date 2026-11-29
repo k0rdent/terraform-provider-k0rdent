@@ -863,7 +863,7 @@ class Blocker:
 
 def require_no_manual_recovery(out):
     text = plan_text(out)
-    require(not re.search(r"\bterraform (?:untaint|import|state (?:rm|mv|push|replace-provider))\b", text),
+    require(not re.search(r"\bterraform (?:untaint|import|state (?:rm|mv|push|replace-provider))\b|-replace\b|\ballow_replace\b", text),
             "The failed-create flow advised manual state recovery.")
 
 
@@ -1441,9 +1441,11 @@ def late_create_failure(run):
         require(row["state"] == "failed" and operation["status"] == "failed" and operation["executionId"] == original_op
                 and operation.get("completedAt"), "The original create didn't settle failed.")
         uid = row["uid"]
-        _, plan = run.plan("late-failure-wait")
+        out, plan = run.plan("late-failure-wait")
         require(actions(plan) == [["update"]], "The first plan after the late failure didn't plan the in-place wait.")
+        require_no_manual_recovery(out)
         out, _ = run.apply("late-failure-wait", want=1)
+        require_no_manual_recovery(out)
         require("Warning: The platform failed the cluster create" in out and POSTCONDITION in out
                 and re.findall(r"Error: [^\n]+", out) == ["Error: Resource postcondition failed"],
                 "The wait apply didn't record the create's failure and fail only on the postcondition.")
@@ -1452,7 +1454,9 @@ def late_create_failure(run):
         out, plan = run.plan("late-failure-replace")
         require(actions(plan) == [["delete", "create"]] and changes(plan)[0]["change"]["before"]["uid"] == uid,
                 "The plan after the recorded failure didn't replace the failed UID.")
-        run.apply("late-failure-replace")
+        require_no_manual_recovery(out)
+        out, _ = run.apply("late-failure-replace")
+        require_no_manual_recovery(out)
         writes = [(method, path) for method, path, _ in run.writes(start)]
         require(writes == [("DELETE", run.path), ("POST", run.land.collection)],
                 "The replacement didn't delete the failed cluster before creating a new one.")
@@ -1461,6 +1465,70 @@ def late_create_failure(run):
         run.check_state(new["uid"])
         logs = "".join(log.read_text() for log in sorted(run.case_dir.glob("*.log")))
         require("Provider produced inconsistent result" not in logs, "A late-failure step returned an inconsistent result.")
+    finally:
+        run.rec.response_fixture = None
+        run.cleanup()
+
+
+def timeout_then_failed(run):
+    run.configure()
+    run.env["TF_VAR_display_name"] = "fake-create-fails"
+    # Longer than the provisional failure window, which the resumed wait outlasts under it.
+    run.env["TF_VAR_create_timeout"] = "2m20s"
+    masked, execution = True, None
+
+    def fixture(method, path, status, headers, data):
+        nonlocal execution
+        if (method, path, status) == ("POST", run.land.collection, 201):
+            execution = json.loads(data)["operation"]["executionId"]
+        if masked and (method, path, status) == ("GET", run.path, 200):
+            row = json.loads(data)
+            for key in ("stateReason", "stateMessage"):
+                row.pop(key, None)
+            row.update(state="creating", operation={"executionId": execution, "status": "running",
+                                                    "startedAt": row.get("operation", {}).get("startedAt")})
+            data = json_body(row)
+        return status, headers, data
+
+    run.rec.response_fixture = fixture
+    try:
+        run.plan("timeout-failed-initial")
+        out, _ = run.apply("timeout-failed-initial", want=1)
+        require("Warning: The cluster is still being created" in out and POSTCONDITION in out,
+                "The masked create didn't time out while creating.")
+        masked = False
+        row = run.observe()
+        uid = row["uid"]
+        run.owned.add(uid)
+        require(row["state"] == "failed" and row["operation"]["executionId"] == execution,
+                "The platform didn't fail the create under its own execution.")
+        run.check_state(uid, "creating")
+        out, plan = run.plan("timeout-failed-wait")
+        require(actions(plan) == [["update"]] and "the next plan replaces the cluster" in plan_text(out),
+                "The first plan after the failure didn't plan the in-place wait that leads to replacement.")
+        require_no_manual_recovery(out)
+        out, _ = run.apply("timeout-failed-wait", want=1)
+        require("Warning: The platform failed the cluster create" in out
+                and re.findall(r"Error: [^\n]+", out) == ["Error: Resource postcondition failed"],
+                "The wait apply didn't record the create's failure and fail only on the postcondition.")
+        require_no_manual_recovery(out)
+        run.check_state(uid, "failed")
+        start = len(run.rec.rows)
+        out, plan = run.plan("timeout-failed-replace")
+        require(actions(plan) == [["delete", "create"]] and changes(plan)[0]["change"]["before"]["uid"] == uid,
+                "The plan after the recorded failure didn't replace the failed UID.")
+        require_no_manual_recovery(out)
+        run.no_write(start)
+        out, _ = run.apply("timeout-failed-replace", want=1)
+        require_no_manual_recovery(out)
+        writes = [(method, path) for method, path, _ in run.writes(start)]
+        require(writes == [("DELETE", run.path), ("POST", run.land.collection)],
+                "The replacement didn't delete the failed cluster before creating a new one.")
+        new = run.observe()
+        run.owned.add(new["uid"])
+        require(new["uid"] != uid, "The replacement kept the failed UID.")
+        run.adopt()
+        run.destroy(uid=new["uid"])
     finally:
         run.rec.response_fixture = None
         run.cleanup()
@@ -1525,6 +1593,7 @@ def failed_create_with_uncertain(run):
                 ("-g", "Same-UID metadata drift", lambda r: failed_resume_identity(r, "drift")),
                 ("-t", "Tag update with another UID", update_tag_identity),
                 ("-l", "Kept create later fails", late_create_failure),
+                ("-o", "Timed-out create later fails", timeout_then_failed),
                 ("-z", "Direct cancel response 404", direct_cancel_absence),
                 ("-y", "Metadata drift with another UID", lambda r: failed_resume_identity(r, "drift-failure")),
                 ("-k", "Adopt readback with an omitted UID", lambda r: omitted_uid_create(r, adopt=True, only_readback=True)),

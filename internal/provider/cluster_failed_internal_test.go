@@ -3,12 +3,16 @@ package provider
 import (
 	"context"
 	"net/http"
+	"net/http/httptest"
 	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/hashicorp/terraform-plugin-framework/diag"
+	"github.com/hashicorp/terraform-plugin-framework/resource"
+	"github.com/hashicorp/terraform-plugin-framework/tfsdk"
+	"github.com/hashicorp/terraform-plugin-go/tftypes"
 
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent"
 )
@@ -33,7 +37,7 @@ func TestAFailedClusterWarningAdvisesKeepOnlyWhereThePlanWaits(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var diags diag.Diagnostics
-			warnFailed(&diags, "c1", failedRead{Reason: tc.reason}, tc.kept, time.Minute)
+			warnFailed(&diags, "c1", failedRead{Reason: tc.reason}, tc.kept, false, time.Minute)
 			warnings := diags.Warnings()
 			if len(warnings) != 1 || diags.HasError() {
 				t.Fatalf("want one warning and no error, got %v", diags)
@@ -76,5 +80,50 @@ func TestASettleWaitStopsOnACancelledCluster(t *testing.T) {
 		if got := reads.Load() == 1; got != tc.stops {
 			t.Errorf("%s: stopped on the first read = %t (%d reads), want %t: %v", tc.reason, got, reads.Load(), tc.stops, err)
 		}
+	}
+}
+
+// Only a fresh read of the kept create's own failed operation drops the
+// replace advice from the plan's warning.
+func TestPendingCreateFailedNeedsItsOwnFailedOperation(t *testing.T) {
+	t.Parallel()
+	const held, other = "00000000-0000-4000-8000-000000000009", "00000000-0000-4000-8000-000000000123"
+	ctx := context.Background()
+	for _, tc := range []struct {
+		name, pending, uid, execution, status, reason string
+		want                                          bool
+	}{
+		{"own failure", held, held, "create-1", "failed", "RESERVATION_FAILED", true},
+		{"another UID", held, other, "create-1", "failed", "RESERVATION_FAILED", false},
+		{"pending for another UID", other, other, "create-1", "failed", "RESERVATION_FAILED", false},
+		{"another execution", held, held, "update-2", "failed", "RESERVATION_FAILED", false},
+		{"still running", held, held, "create-1", "running", "", false},
+		{"cancelled", held, held, "create-1", "failed", "CANCELLED", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				writeJSON(w, map[string]any{
+					"id": "c1", "uid": tc.uid, "state": "failed", "stateReason": tc.reason, "clusterType": "/v1/regions/test/compute/cluster-types/test",
+					"nodePools": []any{}, "nodeCount": 0, "selfLink": "/v1/regions/test/projects/test/compute/clusters/c1",
+					"createdAt": "2026-09-22T00:00:00Z", "updatedAt": "2026-09-22T00:00:00Z", "tags": map[string]string{},
+					"operation": map[string]any{"executionId": tc.execution, "status": tc.status, "completedAt": "2026-09-22T00:20:00Z"},
+				})
+			}))
+			t.Cleanup(server.Close)
+			r := &clusterResource{meta: testClusterMeta(t, server.URL, time.Second)}
+			raw, s := testValue(t, r, existingCluster(map[string]tftypes.Value{"uid": str(held), "state": str("failed")}))
+			req := resource.ModifyPlanRequest{State: tfsdk.State{Raw: raw, Schema: s.Schema}}
+			freshPrivate(t, &req.Private, nil)
+			if d := recordUID(ctx, req.Private, held); d.HasError() {
+				t.Fatal(d)
+			}
+			if d := recordPendingCreate(ctx, req.Private, pendingCreate{UID: tc.pending, Execution: "create-1"}); d.HasError() {
+				t.Fatal(d)
+			}
+			if got := r.pendingCreateFailed(ctx, req); got != tc.want {
+				t.Errorf("pendingCreateFailed = %t, want %t", got, tc.want)
+			}
+		})
 	}
 }

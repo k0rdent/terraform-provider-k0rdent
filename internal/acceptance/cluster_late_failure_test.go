@@ -50,6 +50,13 @@ func TestAccKeptCreateLaterFailedConverges(t *testing.T) {
 			if code != 0 || !strings.Contains(out, "0 to add, 1 to change, 0 to destroy") {
 				t.Fatalf("first plan after the failure exited %d:\n%s", code, out)
 			}
+			mustSay(t, "first plan", out, "If it stays `failed`, the apply records that its create failed", "the next plan replaces the cluster")
+			flat := strings.Join(strings.Fields(strings.ReplaceAll(out, "│", " ")), " ")
+			for _, unwanted := range []string{"-replace", "allow_replace", "the apply fails and nothing is deleted"} {
+				if strings.Contains(flat, unwanted) {
+					t.Errorf("first plan after the failure says %q:\n%s", unwanted, out)
+				}
+			}
 			out, code = c.runCode("apply", "wait.tfplan")
 			if code != 1 || strings.Count(out, "Error:") != 1 {
 				t.Fatalf("wait apply exited %d, want 1 with only the postcondition error:\n%s", code, out)

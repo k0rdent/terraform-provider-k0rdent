@@ -10,7 +10,8 @@ from types import SimpleNamespace
 from unittest.mock import patch
 from urllib.error import URLError
 
-from pipeline_check import Blocker, Failure, POSTCONDITION, Run, capacity_blocker, failed_create, failed_create_with_uncertain, interrupted
+from pipeline_check import (Blocker, Failure, POSTCONDITION, Run, capacity_blocker, failed_create, failed_create_with_uncertain,
+                            interrupted, require_no_manual_recovery)
 
 
 class BlockerRun:
@@ -457,6 +458,13 @@ class FailedCreateTests(unittest.TestCase):
                 with self.subTest(command=command, stage=stage):
                     with self.assertRaisesRegex(Failure, "advised manual state recovery"):
                         failed_create(FailedRun(command + "-" + stage))
+
+    def test_manual_recovery_includes_replace_advice(self):
+        for text in ("run `terraform apply\n-replace=<address>`", "set `allow_replace = true` on this resource"):
+            with self.subTest(text=text):
+                with self.assertRaisesRegex(Failure, "advised manual state recovery"):
+                    require_no_manual_recovery(text)
+        require_no_manual_recovery("-/+ destroy and then create replacement\n# must be replaced")
 
 
 if __name__ == "__main__":

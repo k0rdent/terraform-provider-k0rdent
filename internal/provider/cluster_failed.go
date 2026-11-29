@@ -13,6 +13,7 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema"
 	"github.com/hashicorp/terraform-plugin-framework/schema/validator"
+	"github.com/hashicorp/terraform-plugin-framework/tfsdk"
 	"github.com/hashicorp/terraform-plugin-framework/types"
 
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent"
@@ -164,14 +165,34 @@ func (r *clusterResource) planFailed(ctx context.Context, req resource.ModifyPla
 		return
 	}
 	waits := waitsOnFailed(onFailed, f)
-	warnFailed(&resp.Diagnostics, id.ValueString(), f, kept, window)
+	warnFailed(&resp.Diagnostics, id.ValueString(), f, kept, waits && r.pendingCreateFailed(ctx, req), window)
 	if waits {
 		planWaitOn(ctx, req, resp, failedState)
 	}
 }
 
-// warnFailed is the plan's warning for a cluster read `failed`.
-func warnFailed(diags *diag.Diagnostics, id string, f failedRead, kept bool, window time.Duration) {
+// pendingCreateFailed reports whether a fresh read finds the kept create's
+// own operation `failed`, which the apply records so the next plan replaces.
+func (r *clusterResource) pendingCreateFailed(ctx context.Context, req resource.ModifyPlanRequest) bool {
+	pending := pendingCreateOf(ctx, req.Private)
+	if pending.missing() || pending.UID != heldUID(ctx, req.Private) || r.meta == nil || r.meta.Client == nil {
+		return false
+	}
+	target, id, ok := plannedTarget(ctx, r.meta, tfsdk.Plan(req.State))
+	if !ok {
+		return false
+	}
+	got, _, _, err := r.reader(target, id)(ctx)
+	if err != nil || got == nil {
+		return false
+	}
+	now := snapshotOfCluster(*got)
+	return failedCreateMark{UID: pending.UID, Execution: pending.Execution, CompletedAt: now.completed}.matches(now)
+}
+
+// warnFailed is the plan's warning for a cluster read `failed`. createFailed
+// says the kept create's own operation failed, which replaces on its own.
+func warnFailed(diags *diag.Diagnostics, id string, f failedRead, kept, createFailed bool, window time.Duration) {
 	summary := fmt.Sprintf("Cluster %q is failed", id)
 	limits := "The platform doesn't scale or upgrade a `failed` cluster, though its `tags`, " +
 		"`display_name` and `description` can still change."
@@ -182,13 +203,20 @@ func warnFailed(diags *diag.Diagnostics, id string, f failedRead, kept bool, win
 		what = "That's what cancelling its operation leaves, so the plan doesn't change it. " + limits
 	case kept:
 		what = "`on_failed` is `keep`, so the plan doesn't change it. " + limits
+	case createFailed:
+		what = fmt.Sprintf("Its create didn't finish, and the platform can still bring it back to "+
+			"`active` on its own, so the plan updates it: `terraform apply` waits up to %s and passes if "+
+			"it comes back. If it stays `failed`, the apply records that its create failed and deletes "+
+			"nothing, and the next plan replaces the cluster.", shortDuration(window))
 	default:
 		what = fmt.Sprintf("Its last change didn't finish, and the platform can still bring it back to "+
 			"`active` on its own, so the plan updates it: `terraform apply` waits up to %s and passes if "+
 			"it comes back. If it doesn't, the apply fails and nothing is deleted.", shortDuration(window))
 	}
-	detail := fmt.Sprintf("The platform reports the cluster `failed`%s. %s %s", f.Detail, what,
-		replaceAdvice("cluster", ResourceName(clusterResourceSuffix)))
+	detail := fmt.Sprintf("The platform reports the cluster `failed`%s. %s", f.Detail, what)
+	if !createFailed {
+		detail += " " + replaceAdvice("cluster", ResourceName(clusterResourceSuffix))
+	}
 	if f.waits() && !kept {
 		detail += " To keep the cluster as it is, and plan no change for it, set `on_failed = \"keep\"`."
 	}
