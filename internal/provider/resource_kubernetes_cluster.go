@@ -914,8 +914,9 @@ func (r *clusterResource) Update(ctx context.Context, req resource.UpdateRequest
 		// The rest of the plan still goes, so the result matches it, but the
 		// failure window isn't waited out a second time.
 		resumed.waitsOutFailed = resumed.waitsOutFailed && !classified
-		resp.Diagnostics.Append(resp.State.Get(ctx, &state)...)
-		if resp.Diagnostics.HasError() || !confirm() {
+		// A refused confirm keeps the settled readback, never the plan-overlaid result.
+		state = clusterUpdateSettings(plan, observed)
+		if !confirm() {
 			return
 		}
 	}

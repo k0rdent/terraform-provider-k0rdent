@@ -1604,6 +1604,51 @@ def direct_cancel_absence(run):
         run.cleanup()
 
 
+def resume_confirm_refusal(run):
+    run.configure()
+    run.env["TF_VAR_display_name"] = "fake-never-settles"
+    run.env["TF_VAR_create_timeout"] = "2s"
+    phase, reads = "initial", 0
+
+    def fixture(method, path, status, headers, data):
+        nonlocal reads
+        if phase == "initial" or (method, path, status) != ("GET", run.path, 200):
+            return status, headers, data
+        row = json.loads(data)
+        row["displayName"] = "observed-out-of-band"
+        if phase == "apply":
+            # Read 1 is the preflight, 2 the poll, 3 the readback and 4 the confirm before the PATCH.
+            reads += 1
+            if reads >= 2:
+                row["state"] = "active"
+            if reads >= 4:
+                row["uid"] = "00000000-0000-4000-8000-000000000123"
+        return status, headers, json_body(row)
+
+    run.rec.response_fixture = fixture
+    try:
+        run.plan("resume-confirm-initial")
+        run.apply("resume-confirm-initial", want=1)
+        uid = run.observe()["uid"]
+        run.owned.add(uid)
+        phase = "plan"
+        _, plan = run.plan("resume-confirm")
+        require(actions(plan) == [["update"]], "The resume with metadata drift didn't plan an update.")
+        phase = "apply"
+        start = len(run.rec.rows)
+        out, _ = run.apply("resume-confirm", want=1)
+        run.no_write(start)
+        _, row = run.state()[0]
+        attrs = row["attributes"]
+        require(reads == 4 and "update preflight returned UID" in plan_text(out) and row.get("status") != "tainted"
+                and attrs["uid"] == uid and attrs["state"] == "active" and attrs["display_name"] == "observed-out-of-band",
+                "The refused confirm after a resume didn't keep the settled readback.")
+        run.record(f"- State after the refused confirm: UID `{uid}`, `active`, the observed display name.")
+    finally:
+        run.rec.response_fixture = None
+        run.cleanup()
+
+
 def failed_create_with_uncertain(run):
     failed_create(run)
     scenarios = [("-u", "uid", "Resume with a missing UID"), ("-n", "state", "Resume without lifecycle state")]
@@ -1643,7 +1688,8 @@ def failed_create_with_uncertain(run):
                 ("-y", "Metadata drift with another UID", lambda r: failed_resume_identity(r, "drift-failure")),
                 ("-k", "Adopt readback with an omitted UID", lambda r: omitted_uid_create(r, adopt=True, only_readback=True)),
                 ("-p", "Create readback with another UID reading failed", lambda r: readback_identity(r, "other")),
-                ("-b", "Create readback without a UID reading failed", lambda r: readback_identity(r, "missing"))):
+                ("-b", "Create readback without a UID reading failed", lambda r: readback_identity(r, "missing")),
+                ("-ha", "Refused confirm after a resume", resume_confirm_refusal)):
             run.suffix = suffix
             run.record(f"\n### {title}")
             scenario(run)
