@@ -10,8 +10,13 @@ func clusterUpdateSettings(plan, state clusterModel) clusterModel {
 	state.Timeouts = plan.Timeouts
 	state.OnCreateTimeout = plan.OnCreateTimeout
 	state.OnFailed = plan.OnFailed
-	state.OnDestroyBusy = plan.OnDestroyBusy
 	state.AdoptOnly = plan.AdoptOnly
+	return state
+}
+
+func clusterUpdateResult(plan, state clusterModel) clusterModel {
+	state = clusterUpdateSettings(plan, state)
+	state.OnDestroyBusy = plan.OnDestroyBusy
 	return state
 }
 

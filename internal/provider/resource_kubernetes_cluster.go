@@ -812,7 +812,7 @@ func (r *clusterResource) Update(ctx context.Context, req resource.UpdateRequest
 		observed, remoteToken, found, confirmedDiags = r.readConfirmedCluster(ctx, target, id, state, held)
 		resp.Diagnostics.Append(confirmedDiags...)
 		if resp.Diagnostics.HasError() {
-			resp.Diagnostics.Append(resp.State.Set(ctx, clusterUpdateSettings(plan, observed))...)
+			resp.Diagnostics.Append(resp.State.Set(ctx, clusterUpdateResult(plan, observed))...)
 			return
 		}
 		if !found {
@@ -822,7 +822,7 @@ func (r *clusterResource) Update(ctx context.Context, req resource.UpdateRequest
 	}
 	state = clusterUpdateSettings(plan, observed)
 	resp.Diagnostics.Append(req.State.Set(ctx, &state)...)
-	resp.Diagnostics.Append(resp.State.Set(ctx, &state)...)
+	resp.Diagnostics.Append(resp.State.Set(ctx, clusterUpdateResult(plan, state))...)
 	pending := pendingCreateOf(ctx, req.Private)
 	failureWatch := &clusterCreateObservation{uid: held, firstExecution: pending.Execution, createdHere: true}
 	confirm := func() bool {
@@ -838,7 +838,7 @@ func (r *clusterResource) Update(ctx context.Context, req resource.UpdateRequest
 		}
 		state = clusterUpdateSettings(plan, observed)
 		resp.Diagnostics.Append(req.State.Set(ctx, &state)...)
-		resp.Diagnostics.Append(resp.State.Set(ctx, &state)...)
+		resp.Diagnostics.Append(resp.State.Set(ctx, clusterUpdateResult(plan, state))...)
 		return true
 	}
 	resumed := resumable[clusterModel]{
@@ -874,7 +874,7 @@ func (r *clusterResource) Update(ctx context.Context, req resource.UpdateRequest
 		},
 		errorState: func(ctx context.Context, st *tfsdk.State) diag.Diagnostics {
 			var diags diag.Diagnostics
-			diags.Append(st.Set(ctx, clusterUpdateSettings(plan, observed))...)
+			diags.Append(st.Set(ctx, clusterUpdateResult(plan, observed))...)
 			return diags
 		},
 		waitsOutFailed: plan.OnFailed.ValueString() != failedKept,
@@ -884,6 +884,28 @@ func (r *clusterResource) Update(ctx context.Context, req resource.UpdateRequest
 			return reportPendingCreateFailure(ctx, pending, failureWatch, req.Private, err, &resp.Diagnostics)
 		},
 	}
+	refusalCtx, refusalCancel := withTimeout(ctx, plan.Timeouts.Update, r.meta.Wait.Timeout, &resp.Diagnostics)
+	if resp.Diagnostics.HasError() {
+		refusalCancel()
+		return
+	}
+
+	// A ceiling unknown at plan time got past neverLowered. Lower than the
+	// cluster's, it's refused before anything is sent, since the platform
+	// would refuse it and sending the rest would leave half an update.
+	if from, to, lowered := storageLowered(plan, state); lowered {
+		addLoweredCeilingError(&resp.Diagnostics, from, to)
+		refusalCancel()
+		return
+	}
+	// The plan only warns about a version change the apply refuses, so it's
+	// refused here, before any write or resume wait.
+	if r.refuseVersionChange(refusalCtx, target, id, plan, state, req.Private, &resp.Diagnostics) {
+		refusalCancel()
+		return
+	}
+	refusalCancel()
+
 	if unconfirmed || !pending.missing() && state.State.ValueString() == failedState {
 		resumed.finish(ctx, req, resp)
 		if resp.Diagnostics.HasError() {
@@ -907,19 +929,6 @@ func (r *clusterResource) Update(ctx context.Context, req resource.UpdateRequest
 	ctx, cancel := withTimeout(ctx, plan.Timeouts.Update, r.meta.Wait.Timeout, &resp.Diagnostics)
 	defer cancel()
 	if resp.Diagnostics.HasError() {
-		return
-	}
-
-	// A ceiling unknown at plan time got past neverLowered. Lower than the
-	// cluster's, it's refused before anything is sent, since the platform
-	// would refuse it and sending the rest would leave half an update.
-	if from, to, lowered := storageLowered(plan, state); lowered {
-		addLoweredCeilingError(&resp.Diagnostics, from, to)
-		return
-	}
-	// The plan only warns about a version change the apply refuses, so it's
-	// refused here, before any write, or the rest would land without it.
-	if r.refuseVersionChange(ctx, target, id, plan, state, req.Private, &resp.Diagnostics) {
 		return
 	}
 
