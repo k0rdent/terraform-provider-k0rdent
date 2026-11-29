@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 )
 
 func createStuck(t *testing.T, s *state) {
@@ -167,7 +168,7 @@ func TestASecondCancelIsIdempotentAndAnyOtherIsRefused(t *testing.T) {
 	if code, out := call(t, s.cancelCluster, http.MethodPost, "c", same); code != http.StatusOK || out["state"] != "failed" {
 		t.Errorf("the same cancel once settled: %d %v", code, out)
 	}
-	if code, out := call(t, s.cancelCluster, http.MethodPost, "c", `{"executionId":"c-op-9"}`); code != http.StatusConflict ||
+	if code, out := call(t, s.cancelCluster, http.MethodPost, "c", `{"executionId":"c-op-stale"}`); code != http.StatusConflict ||
 		!strings.Contains(errorMessage(out), "failed") {
 		t.Errorf("a cancel naming another operation: %d %v", code, out)
 	}
@@ -403,5 +404,92 @@ func TestACancelKeepsTheTargetsUntilItSettles(t *testing.T) {
 				t.Errorf("settled bound to %v, target %v", out["clusterType"], out["targetClusterTypeVersionId"])
 			}
 		})
+	}
+}
+
+// A real create runs to `active`, then takes the step every fake failure
+// path takes, `failed` first and then the settle, under the same execution.
+// The fake refuses it even though the state no longer reads `active`.
+func TestFakeRefusesFailureAfterItsExecutionWasActive(t *testing.T) {
+	s := newState()
+	body := `{"id":"c","clusterType":"` + inferenceRef + `/versions/` + inferenceV2 + `"}`
+	if code, out := call(t, s.createCluster, http.MethodPost, "", body); code != http.StatusCreated {
+		t.Fatalf("create: %d %v", code, out)
+	}
+	for range 20 {
+		if _, out := read(t, s); out["state"] == "active" {
+			break
+		}
+	}
+	c := s.scopes[scope{"r", "p"}].clusters[at{id: "c"}]
+	if c.state != "active" {
+		t.Fatalf("the create didn't settle active: %s", c.state)
+	}
+	defer func() {
+		if recover() == nil {
+			t.Fatal("the fake settled failed an execution that was active")
+		}
+	}()
+	c.state = "failed"
+	c.finish("failed")
+}
+
+// Every operation gets its own execution ID, a cluster made again under the
+// same id included, and its own real start and completion instants.
+func TestFakeOperationsAreUniqueAndStampedNow(t *testing.T) {
+	s := newState()
+	before := time.Now().UTC()
+	body := `{"id":"c","clusterType":"` + inferenceRef + `/versions/` + inferenceV2 + `"}`
+	var executions []any
+	for range 2 {
+		if code, out := call(t, s.createCluster, http.MethodPost, "", body); code != http.StatusCreated {
+			t.Fatalf("create: %d %v", code, out)
+		}
+		var op map[string]any
+		for range 20 {
+			_, out := read(t, s)
+			if op = object(t, out["operation"]); out["state"] == "active" {
+				break
+			}
+		}
+		startedAt, _ := op["startedAt"].(string) //nolint:errcheck // a missing one fails the parse
+		started, err := time.Parse(time.RFC3339Nano, startedAt)
+		if err != nil || started.Before(before) {
+			t.Errorf("startedAt %v (%v) isn't a real start after %s", op["startedAt"], err, before)
+		}
+		completedAt, _ := op["completedAt"].(string) //nolint:errcheck // a missing one fails the parse
+		completed, err := time.Parse(time.RFC3339Nano, completedAt)
+		if err != nil || !completed.After(started) {
+			t.Errorf("completedAt %v (%v) doesn't follow startedAt %s", op["completedAt"], err, started)
+		}
+		executions = append(executions, op["executionId"])
+		if code, out := call(t, s.deleteCluster, http.MethodDelete, "c", ""); code != http.StatusNoContent {
+			t.Fatalf("delete: %d %v", code, out)
+		}
+		for range 40 {
+			if code, _ := read(t, s); code == http.StatusNotFound {
+				break
+			}
+		}
+	}
+	if executions[0] == executions[1] {
+		t.Errorf("the cluster made again under its id reused execution %v", executions[0])
+	}
+}
+
+// Instance groups under one id in two projects never share an execution ID.
+func TestFakeGroupExecutionsAreUnique(t *testing.T) {
+	s := newState()
+	var executions []any
+	for _, project := range []string{"p", "q"} {
+		code, out := in(t, s.createInstanceGroup, http.MethodPost, "r", project, nil,
+			`{"id":"g","clusterType":"`+inferenceRef+`/versions/`+inferenceV2+`","nodePools":[{"nodePool":"workers","size":1}]}`)
+		if code != http.StatusCreated || out["executionId"] == nil {
+			t.Fatalf("group in %s: %d %v", project, code, out)
+		}
+		executions = append(executions, out["executionId"])
+	}
+	if executions[0] == executions[1] {
+		t.Errorf("both groups run execution %v", executions[0])
 	}
 }

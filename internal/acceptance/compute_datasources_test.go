@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/hashicorp/terraform-plugin-testing/helper/resource"
+	"github.com/hashicorp/terraform-plugin-testing/terraform"
 
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/provider"
 )
@@ -92,16 +93,7 @@ func TestAccClusterDataSourceSeesAnUpgradeInFlight(t *testing.T) {
 					resource.TestCheckResourceAttr(clusterDataAddr, "control_plane_version", "v1.35.1+k0s.0"),
 					resource.TestCheckResourceAttr(clusterDataAddr, "operation.status", "succeeded"),
 					resource.TestCheckResourceAttr(clusterDataAddr, "operation.percent_complete", "100"),
-					resource.TestCheckResourceAttrWith(clusterDataAddr, "operation.completed_at", func(value string) error {
-						completed, err := time.Parse(time.RFC3339, value)
-						if err != nil {
-							return fmt.Errorf("operation.completed_at %q: %w", value, err)
-						}
-						if !completed.After(time.Date(2026, time.September, 21, 0, 0, 0, 0, time.UTC)) {
-							return fmt.Errorf("operation.completed_at %q doesn't follow the operation start", value)
-						}
-						return nil
-					}),
+					operationFollowsItsStart(clusterDataAddr),
 					resource.TestCheckNoResourceAttr(clusterDataAddr, "operation.current_stage"),
 					resource.TestCheckNoResourceAttr(clusterDataAddr, "upgrade_target_version_id"),
 					resource.TestCheckNoResourceAttr(clusterDataAddr, "state_reason"),
@@ -122,7 +114,10 @@ func TestAccClusterDataSourceSeesAnUpgradeInFlight(t *testing.T) {
 					resource.TestCheckResourceAttr(clusterDataAddr, "cluster_type", clusterTypeV2),
 					resource.TestCheckResourceAttr(clusterDataAddr, "control_plane_state", "progressing"),
 					resource.TestCheckResourceAttr(clusterDataAddr, "operation.status", "running"),
-					resource.TestCheckResourceAttr(clusterDataAddr, "operation.started_at", "2026-09-21T00:00:00Z"),
+					resource.TestCheckResourceAttrWith(clusterDataAddr, "operation.started_at", func(value string) error {
+						_, err := time.Parse(time.RFC3339, value)
+						return err
+					}),
 					resource.TestCheckResourceAttr(clusterDataAddr, "operation.current_stage", "applying-config"),
 					resource.TestCheckResourceAttr(clusterDataAddr, "operation.percent_complete", "25"),
 					resource.TestCheckNoResourceAttr(clusterDataAddr, "operation.completed_at"),
@@ -353,4 +348,29 @@ resource "terraform_data" "pick" {
 			{Config: config, Destroy: true},
 		},
 	})
+}
+
+// operationFollowsItsStart checks that the read's operation completed no
+// earlier than the same read's operation started. The data source reports
+// whole seconds, so a fast fake operation can start and end in one.
+func operationFollowsItsStart(addr string) resource.TestCheckFunc {
+	return func(s *terraform.State) error {
+		rs, ok := s.RootModule().Resources[addr]
+		if !ok {
+			return fmt.Errorf("%s isn't in state", addr)
+		}
+		attrs := rs.Primary.Attributes
+		started, err := time.Parse(time.RFC3339, attrs["operation.started_at"])
+		if err != nil {
+			return fmt.Errorf("operation.started_at %q: %w", attrs["operation.started_at"], err)
+		}
+		completed, err := time.Parse(time.RFC3339, attrs["operation.completed_at"])
+		if err != nil {
+			return fmt.Errorf("operation.completed_at %q: %w", attrs["operation.completed_at"], err)
+		}
+		if completed.Before(started) {
+			return fmt.Errorf("operation.completed_at %s precedes operation.started_at %s", completed, started)
+		}
+		return nil
+	}
 }

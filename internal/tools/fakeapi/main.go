@@ -62,6 +62,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -396,8 +397,6 @@ type cluster struct {
 	watchdogDone bool
 	failedReads  int
 	op           *fakeOperation
-	opSeq        int
-	settles      int
 	// events is the runtime event log of the current or last operation.
 	events []fakeEvent
 
@@ -468,8 +467,12 @@ type fakeOperation struct {
 	note        string
 	startedAt   string
 	completedAt string
-	stages      []string
-	done        int // stages finished so far
+	// settled is the last completedAt as a time, or startedAt before any.
+	settled time.Time
+	// sawActive says the operation has once settled the cluster `active`.
+	sawActive bool
+	stages    []string
+	done      int // stages finished so far
 }
 
 type instanceGroup struct {
@@ -490,7 +493,6 @@ type instanceGroup struct {
 	// createFailed is whether the group is `failed` because its create was,
 	// which is the failure it answers the detail of.
 	createFailed bool
-	opSeq        int    // operations started, which names each execution
 	execution    string // the current or last operation's execution id
 	state        string
 	reads        int
@@ -1675,7 +1677,6 @@ func (s *state) scaleCluster(w http.ResponseWriter, r *http.Request) {
 }
 
 func (c *cluster) start(message string, stages ...string) {
-	c.opSeq++
 	// The message is what the workflow says it is doing. It goes to the
 	// event log at once, and from the first read that sees the operation in
 	// flight it is the cluster's stateMessage and the operation's own message,
@@ -1684,10 +1685,12 @@ func (c *cluster) start(message string, stages ...string) {
 	// workflow writes no message in flight, so its record accepts the
 	// difference. A mutating answer carries neither: both recordings agree
 	// there, so advance sets it rather than this.
+	started := time.Now().UTC()
 	c.op = &fakeOperation{
-		executionID: fmt.Sprintf("%s-op-%d", c.id, c.opSeq),
+		executionID: fmt.Sprintf("%s-op-%d", c.id, executions.Add(1)),
 		status:      "running",
-		startedAt:   fixedTime,
+		settled:     started,
+		startedAt:   started.Format(time.RFC3339Nano),
 		stages:      stages,
 		note:        message,
 	}
@@ -1707,11 +1710,20 @@ func (c *cluster) start(message string, stages ...string) {
 // A succeeded one reports neither, as no recording ever answered one on a
 // settled cluster.
 func (c *cluster) finish(status string) {
-	if status == "failed" && c.state == "active" {
+	// Platform source settles `failed` only under the running execution, and
+	// one that has been `active` has ended.
+	if status == "failed" && (c.state == "active" || c.op.sawActive) {
 		panic("the fake refuses to settle a cluster failed from active under the same execution")
 	}
-	c.settles++
-	completed := time.Date(2026, time.September, 21, 0, 20, 0, 0, time.UTC).Add(time.Duration(c.settles) * time.Nanosecond)
+	c.op.sawActive = c.op.sawActive || status == "succeeded"
+	// Each settle completes at its own instant, after the start and any
+	// earlier settle, as a real clock that ticks coarser than the settles
+	// would not keep.
+	completed := time.Now().UTC()
+	if !completed.After(c.op.settled) {
+		completed = c.op.settled.Add(time.Nanosecond)
+	}
+	c.op.settled = completed
 	c.op.status, c.op.completedAt = status, completed.Format(time.RFC3339Nano)
 	if status != "succeeded" {
 		c.op.reason, c.op.message = c.stateReason, c.stateMessage
@@ -2525,9 +2537,12 @@ var refusedReason = regexp.MustCompile(regexp.QuoteMeta(scaleRefuses) + `([A-Z_]
 // run starts an operation: create, scale or delete each run a workflow
 // execution, and the group names it while it is in flight.
 func (g *instanceGroup) run() {
-	g.opSeq++
-	g.execution = fmt.Sprintf("%s-op-%d", g.id, g.opSeq)
+	g.execution = fmt.Sprintf("%s-op-%d", g.id, executions.Add(1))
 }
+
+// executions numbers every operation the fake starts, so an object made
+// again under the same id never reuses an execution ID.
+var executions atomic.Int64
 
 // provision records what the pools being provisioned now hold. A pool created
 // at size 0 is never reserved, so it holds no reservation to count and its

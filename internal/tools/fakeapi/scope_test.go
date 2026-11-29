@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -293,10 +294,11 @@ func TestAClusterAndWhatItCarriesAreInvisibleFromAnotherProject(t *testing.T) {
 		// Cancel needs an operation in flight, so its cluster is left creating.
 		inFlight bool
 	}{
-		"update":             {func(s *state) http.HandlerFunc { return s.updateCluster }, http.MethodPatch, c, `{"displayName":"moved"}`, false},
-		"scale":              {func(s *state) http.HandlerFunc { return s.scaleCluster }, http.MethodPost, c, `{"nodePools":[{"id":"workers","nodeCount":3}]}`, false},
-		"upgrade":            {func(s *state) http.HandlerFunc { return s.upgradeCluster }, http.MethodPost, c, "", false},
-		"cancel":             {func(s *state) http.HandlerFunc { return s.cancelCluster }, http.MethodPost, c, `{"executionId":"c-op-1"}`, true},
+		"update":  {func(s *state) http.HandlerFunc { return s.updateCluster }, http.MethodPatch, c, `{"displayName":"moved"}`, false},
+		"scale":   {func(s *state) http.HandlerFunc { return s.scaleCluster }, http.MethodPost, c, `{"nodePools":[{"id":"workers","nodeCount":3}]}`, false},
+		"upgrade": {func(s *state) http.HandlerFunc { return s.upgradeCluster }, http.MethodPost, c, "", false},
+		// Cancel names the execution the cluster reports, filled in below.
+		"cancel":             {func(s *state) http.HandlerFunc { return s.cancelCluster }, http.MethodPost, c, `{"executionId":%q}`, true},
 		"kubeconfig list":    {func(s *state) http.HandlerFunc { return s.listKubeconfigs }, http.MethodGet, c, "", false},
 		"kubeconfig":         {func(s *state) http.HandlerFunc { return s.getClusterKubeconfig }, http.MethodGet, c, "", false},
 		"kubeconfig by id":   {func(s *state) http.HandlerFunc { return s.downloadKubeconfig }, http.MethodGet, map[string]string{"id": "c", "kid": "kc-c"}, "", false},
@@ -315,6 +317,10 @@ func TestAClusterAndWhatItCarriesAreInvisibleFromAnotherProject(t *testing.T) {
 				}
 			}
 			h := row.h(s)
+			if row.inFlight {
+				_, got := in(t, s.getCluster, http.MethodGet, "r", "p", c, "")
+				row.body = fmt.Sprintf(row.body, object(t, got["operation"])["executionId"])
+			}
 			if code, out := in(t, h, row.method, "r", "q", row.path, row.body); code != http.StatusNotFound {
 				t.Errorf("from q: %d %v", code, out)
 			}
