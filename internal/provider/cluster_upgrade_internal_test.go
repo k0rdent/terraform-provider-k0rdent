@@ -87,6 +87,9 @@ type upgradeAPI struct {
 	busyUpgrades  int
 	othersUpgrade bool
 	busyForever   bool
+
+	// uidAt, when set, is the UID cluster read n, from 1, answers.
+	uidAt func(n int) string
 }
 
 // k8sAt is the Kubernetes version that version n carries.
@@ -188,6 +191,9 @@ func (a *upgradeAPI) serve(t *testing.T) *httptest.Server {
 		}
 		if a.state == "failed" {
 			body["stateMessage"] = "the upgrade did not reconcile"
+		}
+		if a.uidAt != nil {
+			body["uid"] = a.uidAt(a.clusterGET)
 		}
 		if a.ceiling > 0 {
 			body["storage"] = map[string]any{"ceilingGiB": a.ceiling}
@@ -291,6 +297,10 @@ func (a *upgradeAPI) serve(t *testing.T) *httptest.Server {
 		}
 	})
 	mux.HandleFunc("GET /v1/regions/{r}/projects/{p}/compute/clusters/{id}/runtime/events", a.events.serve(t))
+	// A read that reports a UID looks up the cluster's VPC by it.
+	mux.HandleFunc("GET /v1/regions/{r}/projects/{p}/networking/vpcs", func(w http.ResponseWriter, _ *http.Request) {
+		writeJSON(w, map[string]any{"items": []any{}})
+	})
 	server := httptest.NewServer(mux)
 	t.Cleanup(server.Close)
 	return server
@@ -1035,5 +1045,79 @@ func TestAnUpgradeReportsAnOperationThatOutlastsIt(t *testing.T) {
 		if !strings.Contains(text, want) {
 			t.Errorf("diagnostic does not say %q:\n%s", want, text)
 		}
+	}
+}
+
+// Every upgrade read that records state, drives the next write or decides a
+// resend requires the held UID, read after read.
+func TestUpgradeReadsRequireTheHeldUID(t *testing.T) {
+	t.Parallel()
+	const held, other = "00000000-0000-4000-8000-000000000009", "00000000-0000-4000-8000-000000000123"
+	for _, tc := range []struct {
+		name    string
+		refuse  int // status the upgrade into version 2 is answered with, 0 to accept it
+		otherAt int // the first cluster read that answers another UID
+		upgrade int // upgrade requests the test allows
+	}{
+		// Read 1 is the preflight wait, read 2 the pass that drives the step.
+		{"pass", 0, 2, 0},
+		// The refused step's recordReached is read 3.
+		{"reached", http.StatusNotFound, 3, 1},
+		// A 409 reads the cluster before sending the step again.
+		{"refused", http.StatusConflict, 3, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			api := &upgradeAPI{bound: 1, state: "active", workers: 2, uidAt: func(n int) string {
+				if n >= tc.otherAt {
+					return other
+				}
+				return held
+			}}
+			if tc.refuse != 0 {
+				api.refuse = map[int]int{2: tc.refuse}
+			}
+			server := api.serve(t)
+			r := &clusterResource{meta: testClusterMeta(t, server.URL, time.Minute)}
+			stateRaw, s := testValue(t, r, clusterValues(verRef(1), verRef(1), 2, "active"))
+			planRaw, _ := testValue(t, r, clusterValues(verRef(2), "", 2, ""))
+			var plan clusterModel
+			if d := (tfsdk.Plan{Raw: planRaw, Schema: s.Schema}).Get(context.Background(), &plan); d.HasError() {
+				t.Fatal(d)
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			st := tfsdk.State{Raw: stateRaw, Schema: s.Schema}
+			diags := r.upgrade(ctx, clusterTarget{region: "test", project: "test"}, "c1", held, plan, &st)
+			var recorded clusterModel
+			if d := st.Get(context.Background(), &recorded); d.HasError() {
+				t.Fatal(d)
+			}
+			upgrades := 0
+			for _, c := range api.calls {
+				if strings.HasPrefix(c, "upgrade") {
+					upgrades++
+				}
+			}
+			if upgrades != tc.upgrade || recorded.UID.ValueString() == other ||
+				(tc.name == "pass") != strings.Contains(diagText(diags), "Could not confirm the cluster's identity") {
+				t.Errorf("calls %v, recorded UID %s, diagnostics:\n%s\nwant %d upgrade requests, no other UID recorded and an error",
+					api.calls, recorded.UID, diagText(diags), tc.upgrade)
+			}
+		})
+	}
+}
+
+// The node counts a version change is checked against come from the held UID.
+func TestSettledCountsRequireTheHeldUID(t *testing.T) {
+	t.Parallel()
+	const held, other = "00000000-0000-4000-8000-000000000009", "00000000-0000-4000-8000-000000000123"
+	api := &upgradeAPI{bound: 1, state: "active", workers: 2, uidAt: func(int) string { return other }}
+	server := api.serve(t)
+	r := &clusterResource{meta: testClusterMeta(t, server.URL, time.Minute)}
+	var diags diag.Diagnostics
+	if have, ok := r.settledCounts(context.Background(), clusterTarget{region: "test", project: "test"}, "c1", held, &diags); ok ||
+		!strings.Contains(diagText(diags), "Could not confirm the cluster's identity") {
+		t.Errorf("counts %v from another UID, diagnostics:\n%s", have, diagText(diags))
 	}
 }

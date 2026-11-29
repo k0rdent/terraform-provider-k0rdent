@@ -51,3 +51,14 @@ func (r *clusterResource) readConfirmedCluster(ctx context.Context, target clust
 	}
 	return got, createTokenOf(presentMap(raw.JSON200.Tags)), found, diags
 }
+
+// readHeld is read, refusing a cluster that answers without the held UID.
+func (r *clusterResource) readHeld(ctx context.Context, target clusterTarget, id string, prior clusterModel, held, phase string) (clusterModel, bool, diag.Diagnostics) {
+	got, found, diags := r.read(ctx, target, id, prior)
+	if found && held != "" {
+		if identityErr := heldClusterReadError(got.uid, held, phase); identityErr != nil {
+			diags.AddError("Could not confirm the cluster's identity", identityErr.Error())
+		}
+	}
+	return got, found, diags
+}

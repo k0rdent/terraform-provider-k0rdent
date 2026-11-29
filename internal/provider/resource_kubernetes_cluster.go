@@ -1045,7 +1045,7 @@ func (r *clusterResource) Update(ctx context.Context, req resource.UpdateRequest
 		queued = true
 		resp.Diagnostics.Append(r.upgrade(ctx, target, id, held, plan, &resp.State)...)
 	default:
-		want, have, d := r.poolCounts(ctx, target, id, plan, state)
+		want, have, d := r.poolCounts(ctx, target, id, held, plan, state)
 		resp.Diagnostics.Append(d...)
 		if !resp.Diagnostics.HasError() {
 			up, down := poolChanges(want, have)
@@ -1090,13 +1090,7 @@ func (r *clusterResource) Update(ctx context.Context, req resource.UpdateRequest
 	prior := recordedOver(ctx, plan, &resp.State)
 	next, found, diags, err := settledRead(ctx, plan.State, clusterStates.settle,
 		func(ctx context.Context) (clusterModel, bool, diag.Diagnostics) {
-			got, readback, readDiags := r.read(ctx, target, id, prior)
-			if readback && held != "" {
-				if identityErr := heldClusterReadError(got.uid, held, "final readback"); identityErr != nil {
-					readDiags.AddError("Could not confirm the cluster's identity", identityErr.Error())
-				}
-			}
-			return got, readback, readDiags
+			return r.readHeld(ctx, target, id, prior, held, "final readback")
 		},
 		func(m clusterModel) types.String { return m.State },
 		func(ctx context.Context) error {
@@ -1127,7 +1121,7 @@ func (r *clusterResource) Update(ctx context.Context, req resource.UpdateRequest
 // poolCounts returns the counts the plan wants and the ones the cluster has.
 // A pool the plan names that prior state does not is compared with the count
 // the platform reports, since growing and shrinking go as separate requests.
-func (r *clusterResource) poolCounts(ctx context.Context, target clusterTarget, id string, plan, state clusterModel) (want, have map[string]int, diags diag.Diagnostics) {
+func (r *clusterResource) poolCounts(ctx context.Context, target clusterTarget, id, held string, plan, state clusterModel) (want, have map[string]int, diags diag.Diagnostics) {
 	want, d := clusterPoolsFromModel(ctx, plan.NodePool)
 	diags.Append(d...)
 	have, d = clusterPoolsFromModel(ctx, state.NodePool)
@@ -1139,7 +1133,7 @@ func (r *clusterResource) poolCounts(ctx context.Context, target clusterTarget, 
 		if _, known := have[pool]; known {
 			continue
 		}
-		settled, ok := r.settledCounts(ctx, target, id, &diags)
+		settled, ok := r.settledCounts(ctx, target, id, held, &diags)
 		if !ok {
 			return nil, nil, diags
 		}
