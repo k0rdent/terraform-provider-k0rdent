@@ -48,7 +48,13 @@ func (c waitConfig) long() time.Duration {
 // contract does not promise reads `deleting` at once, and an instance group
 // whose create a delete cancelled, which reads `failed` on its way to gone.
 // KubeconfigStatus calls `failed` terminal outright.
-type provisionalFailure struct{ err error }
+type provisionalFailure struct {
+	err error
+	// since is when the platform says the failure happened, zero when it
+	// doesn't. The window counts from it, so a later run that reads the same
+	// failure past the window reports it at once.
+	since time.Time
+}
 
 func (p provisionalFailure) Error() string { return p.err.Error() }
 func (p provisionalFailure) Unwrap() error { return p.err }
@@ -213,6 +219,9 @@ func waitFor(ctx context.Context, cfg waitConfig, what string, probe func(contex
 		case errors.As(err, &provisional):
 			if failingSince.IsZero() {
 				failingSince = time.Now()
+			}
+			if !provisional.since.IsZero() && provisional.since.Before(failingSince) {
+				failingSince = provisional.since
 			}
 			if held := time.Since(failingSince); held >= cfg.ProvisionalFailureWindow {
 				return fmt.Errorf("%w, and stayed that way for %s",

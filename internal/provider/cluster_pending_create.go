@@ -4,7 +4,9 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"reflect"
+	"time"
 
 	"github.com/hashicorp/terraform-plugin-framework/diag"
 )
@@ -33,14 +35,22 @@ func recordPendingCreate(ctx context.Context, private privateWriter, pending pen
 	return private.SetKey(ctx, pendingCreateKey, raw)
 }
 
-func reportPendingCreateFailure(ctx context.Context, pending pendingCreate, observed *clusterCreateObservation, private privateWriter, err error, diags *diag.Diagnostics) bool {
+func reportPendingCreateFailure(ctx context.Context, pending pendingCreate, observed *clusterCreateObservation, private privateWriter, err error, window time.Duration, diags *diag.Diagnostics) bool {
 	var failed failedClusterWait
-	if pending.missing() || observed.sawActive || failedWhenStopped(err) || !errors.As(err, &failed) {
+	if pending.missing() || observed.sawActive || !errors.As(err, &failed) {
 		return false
 	}
 	mark := failedCreateMark{UID: pending.UID, Execution: pending.Execution, CompletedAt: observed.latest.completed}
 	if !mark.matches(observed.latest) {
 		return false
+	}
+	if failedWhenStopped(err) {
+		diags.AddError("The platform failed the cluster create", redactDiagnosticText(failed.Error())+"\n\n"+
+			fmt.Sprintf("The provider records a failed create once it has stayed `failed` for %s after its operation "+
+				"completed, and this run's create timeout ended first. Nothing was deleted. Plan again with the same "+
+				"configuration: once that time has passed, the apply records the failed create without waiting, and "+
+				"the plan after it replaces the cluster.", shortDuration(window)))
+		return true
 	}
 	// Platform source settles failed only under the running execution. A new
 	// operation gets a new ID, so this failure can't follow active under the create.

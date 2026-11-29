@@ -3,9 +3,12 @@ package provider
 import (
 	"context"
 	"errors"
+	"net/http"
 	"regexp"
 	"testing"
 	"time"
+
+	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent"
 )
 
 // A per-resource `timeouts` block exists to give one slow cluster longer than
@@ -66,5 +69,32 @@ func TestATimeoutSaysWhatItWaitedFor(t *testing.T) {
 	}
 	if !regexp.MustCompile(`: waited \S+ for the cluster to finish creating, `).MatchString(err.Error()) {
 		t.Errorf("waitFor() error = %q, want it to say what it waited for", err)
+	}
+}
+
+// A cluster's failure window counts from its failed operation's completion,
+// so a run that reads an old failure reports it at once, whatever its timeout.
+func TestTheFailureWindowCountsFromTheOperationsCompletion(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name    string
+		ago     time.Duration
+		refused bool
+	}{
+		{"past the window", 3 * time.Minute, true},
+		{"inside the window", time.Second, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			state, status, completed := k0rdent.ClusterStateFailed, k0rdent.OperationStatusFailed, time.Now().Add(-tc.ago)
+			c := k0rdent.Cluster{State: &state, Operation: &k0rdent.Operation{Status: &status, CompletedAt: &completed}}
+			ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+			defer cancel()
+			err := clusterStates.awaitSettled(ctx, waitConfig{Interval: 10 * time.Millisecond, ProvisionalFailureWindow: 2 * time.Minute},
+				"the cluster", func(context.Context) (*k0rdent.Cluster, *http.Response, []byte, error) { return &c, nil, nil, nil })
+			if refusedByPlatform(err) != tc.refused || failedWhenStopped(err) == tc.refused {
+				t.Errorf("err = %v, want refused %v", err, tc.refused)
+			}
+		})
 	}
 }

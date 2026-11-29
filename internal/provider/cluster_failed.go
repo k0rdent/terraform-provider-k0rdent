@@ -72,8 +72,10 @@ func onFailedSchemaAttribute() schema.StringAttribute {
 			"up to " + shortDuration(DefaultProvisionalFailureWindow) + " for the platform to bring the " +
 			"cluster back to `active`, and fails, deleting nothing, if it doesn't. A create kept after a " +
 			"timeout or an unconfirmed read that the platform then failed under its own operation is the " +
-			"exception: that apply waits the same way and, if it stays `failed`, records the failed create " +
-			"and deletes nothing, and the next plan calls for replacement. `keep` warns and plans " +
+			"exception: that apply waits until the cluster has stayed `failed` for the window, counted from " +
+			"its operation's completion time, and then records the failed create and deletes nothing, and the " +
+			"next plan calls for replacement. An apply whose `timeouts.create` ends first deletes nothing, and " +
+			"a same-configuration plan tries again. `keep` warns and plans " +
 			"nothing, for a cluster you keep as it is, such as one whose upgrade failed: the platform " +
 			"doesn't scale or upgrade a `failed` cluster, though its `tags`, `display_name` and " +
 			"`description` can still change. With either value, an apply that pins another version of " +
@@ -208,9 +210,11 @@ func warnFailed(diags *diag.Diagnostics, id string, f failedRead, kept, createFa
 		what = "`on_failed` is `keep`, so the plan doesn't change it. " + limits
 	case createFailed:
 		what = fmt.Sprintf("Its create didn't finish, and the platform can still bring it back to "+
-			"`active` on its own, so the plan updates it: `terraform apply` waits up to %s and passes if "+
-			"it comes back. If it stays `failed`, the apply records that its create failed and deletes "+
-			"nothing, and the next plan replaces the cluster.", shortDuration(window))
+			"`active` on its own, so the plan updates it: `terraform apply` waits until it has stayed "+
+			"`failed` for %s after its operation completed, and passes if it comes back. If it stays "+
+			"`failed` that long, the apply records that its create failed and deletes nothing, and the next "+
+			"plan replaces the cluster. If the create timeout ends first, nothing is deleted and the next "+
+			"plan tries again.", shortDuration(window))
 	default:
 		what = fmt.Sprintf("Its last change didn't finish, and the platform can still bring it back to "+
 			"`active` on its own, so the plan updates it: `terraform apply` waits up to %s and passes if "+

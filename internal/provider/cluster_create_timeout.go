@@ -41,8 +41,9 @@ func onCreateTimeoutSchemaAttribute() schema.StringAttribute {
 			"warns and Terraform leaves it untainted. After the failure window, the next normal plan calls for " +
 			"replacement only if the same UID and create execution still report `failed`, the operation completion time is unchanged, and `on_failed` isn't `keep`. " +
 			"An adopt-only plan keeps it for a later destroy. A create kept after a timeout or an unconfirmed read, " +
-			"which the platform fails later, takes one more run: the next plan is an in-place update whose apply " +
-			"waits through the failure window and records the failed create, and the plan after it calls for replacement. " +
+			"which the platform fails later, takes one more run once the failure window has passed: the next plan is an in-place update whose apply " +
+			"waits until the cluster has stayed `failed` for the window, counted from its operation's completion time, and records the failed create, " +
+			"and the plan after it calls for replacement. An apply whose `timeouts.create` ends first deletes nothing, and a same-configuration plan tries again. " +
 			"A `create_token` alone doesn't change a failed create's error to a warning. " +
 			"If the create finds a token-matched cluster that's already `failed`, it needs `keep` to record it.\n\n" +
 			"When a create has a UID but the wait or readback can't confirm the outcome, `keep` records that UID " +

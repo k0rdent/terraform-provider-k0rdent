@@ -95,6 +95,9 @@ type stateKind[T any] struct {
 	// final says a failsProvisionally body is one the platform won't take
 	// back, so the wait reports it on sight.
 	final func(T) bool
+	// failedSince is when the platform says a failsProvisionally body
+	// failed, zero when it doesn't say.
+	failedSince func(T) time.Time
 
 	// settle is the policy while a create or update settles.
 	settle stateTable
@@ -215,6 +218,10 @@ func (k stateKind[T]) awaitSettled(ctx context.Context, cfg waitConfig, what str
 		var provisional provisionalFailure
 		if errors.As(err, &provisional) {
 			failing = provisional.err
+			if k.failedSince != nil {
+				provisional.since = k.failedSince(*body)
+				err = provisional
+			}
 		}
 		return done, err
 	})
@@ -502,7 +509,7 @@ func probeVerdict(v verdict, err error) (bool, error) {
 	case keepWaiting:
 		return false, nil
 	case failsProvisionally:
-		return false, provisionalFailure{err}
+		return false, provisionalFailure{err: err}
 	default:
 		return false, err
 	}

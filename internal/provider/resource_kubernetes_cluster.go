@@ -880,8 +880,10 @@ func (r *clusterResource) Update(ctx context.Context, req resource.UpdateRequest
 		resumeUnknown:  unconfirmed && state.State.IsNull(),
 		guardsCreate:   true,
 		reportWait: func(err error) bool {
-			classified = reportPendingCreateFailure(ctx, pending, failureWatch, req.Private, err, &resp.Diagnostics)
-			return classified
+			handled := reportPendingCreateFailure(ctx, pending, failureWatch, req.Private, err,
+				r.meta.Wait.ProvisionalFailureWindow, &resp.Diagnostics)
+			classified = handled && !resp.Diagnostics.HasError()
+			return handled
 		},
 	}
 	refusalCtx, refusalCancel := withTimeout(ctx, plan.Timeouts.Update, r.meta.Wait.Timeout, &resp.Diagnostics)

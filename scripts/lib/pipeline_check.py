@@ -4,6 +4,7 @@ import argparse
 import base64
 import http.client
 from contextlib import contextmanager, nullcontext
+from datetime import datetime
 import json
 import os
 from pathlib import Path
@@ -1649,6 +1650,112 @@ def resume_confirm_refusal(run):
         run.cleanup()
 
 
+def short_timeout_late_failure(run, omit_execution=False):
+    # A create timeout far shorter than the real two-minute failure window.
+    run.configure()
+    run.env["TF_VAR_create_timeout"] = "2s"
+    run.rec.fail_first_create = run.land.collection
+    masked, execution, polls = True, None, 0
+
+    def fixture(method, path, status, headers, data):
+        nonlocal execution, polls
+        if (method, path, status) == ("POST", run.land.collection, 201):
+            row = json.loads(data)
+            execution = row["operation"]["executionId"]
+            if omit_execution:
+                row["operation"].pop("executionId")
+                data = json_body(row)
+        if masked and (method, path, status) == ("GET", run.path, 200):
+            row = json.loads(data)
+            for key in ("stateReason", "stateMessage"):
+                row.pop(key, None)
+            row.update(state="creating", operation={"executionId": execution, "status": "running",
+                                                    "startedAt": row.get("operation", {}).get("startedAt")})
+            polls += 1
+            data = json_body(row)
+        return status, headers, data
+
+    def private():
+        return json.loads(base64.b64decode(run.state()[0][1]["private"]))
+
+    run.rec.response_fixture = fixture
+    try:
+        configuration = (run.config.read_bytes(), {k: v for k, v in run.env.items() if k.startswith("TF_VAR_")})
+        run.plan("short-initial")
+        out, _ = run.apply("short-initial", want=1)
+        require(POSTCONDITION in out and "Warning: The cluster is still being created" in out and polls,
+                "The masked create didn't time out while creating.")
+        masked = False
+        for _ in range(50):
+            row = run.observe()
+            if row["state"] == "failed":
+                break
+            time.sleep(0.1)
+        uid = row["uid"]
+        run.owned.add(uid)
+        operation = row["operation"]
+        require(row["state"] == "failed" and operation["executionId"] == execution and operation.get("completedAt"),
+                "The platform didn't fail the create under its own execution.")
+        pending = json.loads(base64.b64decode(private().get("pending_create") or "e30="))
+        require(pending == {"uid": uid, "execution": execution},
+                "The kept create didn't save the create execution it learned.")
+        run.record(f"- Pending create: UID `{uid}`, execution `{execution}`.")
+        completed = datetime.fromisoformat(operation["completedAt"]).timestamp()
+
+        # Inside the window: the short timeout ends the wait, and nothing is recorded or deleted.
+        start = len(run.rec.rows)
+        out, plan = run.plan("short-inside")
+        require(actions(plan) == [["update"]] and "the next plan replaces the cluster" in plan_text(out),
+                "The plan inside the window didn't plan the in-place wait.")
+        require_no_manual_recovery(out)
+        out, _ = run.apply("short-inside", want=1)
+        require(time.time() - completed < 120, "The window passed before the apply inside it.")
+        require(re.findall(r"Error: [^\n]+", out)[0] == "Error: The platform failed the cluster create"
+                and "Plan again with the same configuration" in plan_text(out),
+                "The apply inside the window didn't say a same-configuration plan retries.")
+        require_no_manual_recovery(out)
+        run.no_write(start)
+        run.check_state(uid, "failed")
+        require("failed_create" not in private() and "pending_create" in private(),
+                "The apply inside the window recorded a failure or dropped the pending create.")
+
+        # Past the window: the next run records the failure without waiting.
+        pause = completed + 120 + 2 - time.time()
+        run.record(f"- Waited {pause:.1f} s for the failure window to pass.")
+        time.sleep(max(0, pause))
+        out, plan = run.plan("short-after")
+        require(actions(plan) == [["update"]], "The plan past the window didn't plan the in-place update.")
+        require_no_manual_recovery(out)
+        started = time.monotonic()
+        out, _ = run.apply("short-after", want=1)
+        require(time.monotonic() - started < 60 and "Warning: The platform failed the cluster create" in out
+                and re.findall(r"Error: [^\n]+", out) == ["Error: Resource postcondition failed"],
+                "The apply past the window didn't record the failure at once.")
+        require_no_manual_recovery(out)
+        require("failed_create" in private(), "The apply past the window didn't record the failed create.")
+        require(configuration == (run.config.read_bytes(), {k: v for k, v in run.env.items() if k.startswith("TF_VAR_")}),
+                "The retries didn't use the original configuration and inputs.")
+
+        start = len(run.rec.rows)
+        out, plan = run.plan("short-replace")
+        require(actions(plan) == [["delete", "create"]] and changes(plan)[0]["change"]["before"]["uid"] == uid,
+                "The plan after the recorded failure didn't replace the failed UID.")
+        require_no_manual_recovery(out)
+        out, _ = run.apply("short-replace", want=(0, 1))
+        require_no_manual_recovery(out)
+        writes = [(method, path) for method, path, _ in run.writes(start)]
+        require(writes == [("DELETE", run.path), ("POST", run.land.collection)],
+                "The replacement didn't delete the failed cluster before creating a new one.")
+        new = run.wait("active")
+        run.owned.add(new["uid"])
+        require(new["uid"] != uid, "The replacement kept the failed UID.")
+        run.adopt()
+        run.destroy(uid=new["uid"])
+    finally:
+        run.rec.response_fixture = None
+        run.cleanup()
+
+
 def failed_create_with_uncertain(run):
     failed_create(run)
     scenarios = [("-u", "uid", "Resume with a missing UID"), ("-n", "state", "Resume without lifecycle state")]
@@ -1689,7 +1796,8 @@ def failed_create_with_uncertain(run):
                 ("-k", "Adopt readback with an omitted UID", lambda r: omitted_uid_create(r, adopt=True, only_readback=True)),
                 ("-p", "Create readback with another UID reading failed", lambda r: readback_identity(r, "other")),
                 ("-b", "Create readback without a UID reading failed", lambda r: readback_identity(r, "missing")),
-                ("-ha", "Refused confirm after a resume", resume_confirm_refusal)):
+                ("-ha", "Refused confirm after a resume", resume_confirm_refusal),
+                ("-st", "Short create timeout, then the failure window passes", short_timeout_late_failure)):
             run.suffix = suffix
             run.record(f"\n### {title}")
             scenario(run)

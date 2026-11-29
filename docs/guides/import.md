@@ -341,10 +341,13 @@ the cluster only while the same UID and create execution still report
 `failed` and the operation's `completedAt` is unchanged. A saved retry checks all three again
 before deleting. If any changed, plan again. If the cluster recovered to
 `active`, the next plan is empty. A create kept after a timeout or an
-unconfirmed read that the platform fails later takes one more run: the next
-normal plan is an in-place update whose apply waits through the failure
-window, warns that the platform failed the create and records it, and the
-plan after that replaces the cluster. A later completion time prevents
+unconfirmed read that the platform fails later takes one more run once the
+failure window has passed: the next normal plan is an in-place update whose
+apply waits until the cluster has stayed `failed` for the window, counted from
+its operation's `completedAt`, warns that the platform failed the create and
+records it, and the plan after that replaces the cluster. An apply whose
+`timeouts.create` ends first deletes nothing, and a same-configuration plan
+tries again, so a create timeout shorter than the window still converges. A later completion time prevents
 replacement even when the execution ID is unchanged. A missing execution ID
 or completion time follows `on_failed`, and
 `on_failed = "keep"` prevents automatic replacement. An adopt-only apply records a `failed` cluster

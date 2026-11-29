@@ -1052,7 +1052,7 @@ func TestADeleteThePlatformEndedSaysWhatNext(t *testing.T) {
 
 	var running diag.Diagnostics
 	addDeleteWaitError(&running, "cluster", ResourceName(clusterResourceSuffix), "The cluster did not finish deleting",
-		fmt.Errorf("%w: %w", errWaitTimeout, provisionalFailure{platformRefusal{"failed"}}))
+		fmt.Errorf("%w: %w", errWaitTimeout, provisionalFailure{err: platformRefusal{"failed"}}))
 	d := running.Errors()[0].Detail()
 	if strings.Contains(d, deleteRefusedAdvice) {
 		t.Errorf("a delete still running got the advice for one the platform ended:\n%s", d)

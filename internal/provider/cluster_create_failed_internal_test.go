@@ -208,7 +208,7 @@ func TestPendingCreateFailureRecordsItsMark(t *testing.T) {
 	private := memPrivate{}
 	var diags diag.Diagnostics
 	err := failedClusterWait{error: errors.New("create failed"), uid: pending.UID, reason: "RESERVATION_FAILED"}
-	if !reportPendingCreateFailure(context.Background(), pending, observed, private, err, &diags) {
+	if !reportPendingCreateFailure(context.Background(), pending, observed, private, err, time.Minute, &diags) {
 		t.Fatal("the pending create's own failed execution wasn't classified")
 	}
 	if got := failedCreate(context.Background(), private); got.UID != pending.UID || got.Execution != pending.Execution || !got.CompletedAt.Equal(now) {
@@ -358,5 +358,32 @@ func TestCreateWaitWithAnotherUIDWarnsUnderKeep(t *testing.T) {
 		if got.State.ValueString() == failedState || got.UID.ValueString() != held || heldUID(ctx, resp.Private) != held {
 			t.Errorf("keep %t: state %s UID %s, want the held UID and no failure", keep, got.State, got.UID)
 		}
+	}
+}
+
+// A run whose create timeout ends inside the failure window records nothing,
+// keeps the pending provenance and says a same-configuration plan retries.
+func TestPendingCreateFailureInsideTheWindowRecordsNothing(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	pending := pendingCreate{UID: "held", Execution: "original"}
+	observed := &clusterCreateObservation{latest: clusterNow{found: true, uid: pending.UID, state: k0rdent.ClusterStateFailed,
+		execution: pending.Execution, status: k0rdent.OperationStatusFailed, completed: time.Now(), reason: "RESERVATION_FAILED"}}
+	private := memPrivate{}
+	if ds := recordPendingCreate(ctx, private, pending); ds.HasError() {
+		t.Fatal(ds)
+	}
+	var diags diag.Diagnostics
+	err := failedClusterWait{error: stoppedWaiting{what: "the cluster", failing: platformRefusal{"failed"}}, uid: pending.UID}
+	if !reportPendingCreateFailure(ctx, pending, observed, private, err, 2*time.Minute, &diags) {
+		t.Fatal("the pending create's own failure inside the window wasn't reported")
+	}
+	text := diagText(diags)
+	if !diags.HasError() || !strings.Contains(text, "Plan again with the same configuration") || strings.Contains(text, "-replace") ||
+		strings.Contains(text, "allow_replace") {
+		t.Errorf("diagnostics:\n%s", text)
+	}
+	if !failedCreate(ctx, private).missing() || pendingCreateOf(ctx, private) != pending {
+		t.Error("a failure inside the window recorded a mark or cleared the pending provenance")
 	}
 }
