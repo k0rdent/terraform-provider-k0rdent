@@ -779,15 +779,23 @@ func (r *clusterResource) afterRefusedUpgrade(ctx context.Context, target cluste
 			"so it's planned again once that finishes", withRequestID(map[string]any{
 			"cluster": id, "state": string(now.state), "execution": now.execution, "waits": busy.waits,
 		}, up.HTTPResponse, up.Body))
+		gone := false
 		err := waitFor(ctx, r.meta.Wait, "the cluster's other operation to finish", func(ctx context.Context) (bool, error) {
 			after, readErr := r.clusterNow(ctx, target, id)
-			if readErr != nil || !after.found {
-				return !after.found, readErr
+			if readErr != nil {
+				return false, readErr
+			}
+			// As above: no held UID, no readiness and no resend.
+			if gone = !after.found || held != "" && after.uid != held; gone {
+				return true, nil
 			}
 			return probeVerdict(settledAfterCancel(after.state))
 		})
-		if err != nil {
+		switch {
+		case err != nil:
 			return false, now.state, err
+		case gone:
+			return false, "", nil
 		}
 		return true, "", nil
 	}

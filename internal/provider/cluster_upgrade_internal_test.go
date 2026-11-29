@@ -1115,6 +1115,40 @@ func TestUpgradeReadsRequireTheHeldUID(t *testing.T) {
 	}
 }
 
+// A refused upgrade step waits out the cluster's other operation. A read in
+// that wait that answers another UID ends it, and the refusal stands, rather
+// than waiting on another cluster's operation.
+func TestUpgradeBusyWaitRequiresTheHeldUID(t *testing.T) {
+	t.Parallel()
+	const held, other = "00000000-0000-4000-8000-000000000009", "00000000-0000-4000-8000-000000000123"
+	// Read 1 is the preflight wait, 2 the pass, 3 the read after the 409 and 4 the busy wait's first.
+	api := &upgradeAPI{bound: 1, state: "active", workers: 2, busyUpgrades: 1, busyForever: true, uidAt: func(n int) string {
+		if n >= 4 {
+			return other
+		}
+		return held
+	}}
+	r := &clusterResource{meta: testClusterMeta(t, api.serve(t).URL, time.Minute)}
+	r.meta.Wait.Interval = 10 * time.Millisecond
+	stateRaw, s := testValue(t, r, clusterValues(verRef(1), verRef(1), 2, "active"))
+	planRaw, _ := testValue(t, r, clusterValues(verRef(2), "", 2, ""))
+	var plan clusterModel
+	if d := (tfsdk.Plan{Raw: planRaw, Schema: s.Schema}).Get(context.Background(), &plan); d.HasError() {
+		t.Fatal(d)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	st := tfsdk.State{Raw: stateRaw, Schema: s.Schema}
+	diags := r.upgrade(ctx, clusterTarget{region: "test", project: "test"}, "c1", held, plan, &st)
+	text := diagText(diags)
+	api.mu.Lock()
+	defer api.mu.Unlock()
+	if fmt.Sprint(api.calls) != "[upgrade 2]" || strings.Contains(text, "timeout ran out") ||
+		!strings.Contains(text, "cannot be upgraded in its current state") {
+		t.Errorf("after %d reads and calls %v, the busy wait on another UID gave:\n%s", api.clusterGET, api.calls, text)
+	}
+}
+
 // The node counts a version change is checked against come from the held UID.
 func TestSettledCountsRequireTheHeldUID(t *testing.T) {
 	t.Parallel()
