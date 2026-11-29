@@ -6,6 +6,15 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/diag"
 )
 
+func clusterUpdateSettings(plan, state clusterModel) clusterModel {
+	state.Timeouts = plan.Timeouts
+	state.OnCreateTimeout = plan.OnCreateTimeout
+	state.OnFailed = plan.OnFailed
+	state.OnDestroyBusy = plan.OnDestroyBusy
+	state.AdoptOnly = plan.AdoptOnly
+	return state
+}
+
 // readConfirmedCluster is the only update preflight. It requires the held UID
 // before a remote model can drive a write or be recorded as a result.
 func (r *clusterResource) readConfirmedCluster(ctx context.Context, target clusterTarget, id string, prior clusterModel, held string) (clusterModel, string, bool, diag.Diagnostics) {
@@ -32,7 +41,7 @@ func (r *clusterResource) readConfirmedCluster(ctx context.Context, target clust
 	if found {
 		if identityErr := heldClusterReadError(got.uid, held, "update readback"); identityErr != nil {
 			diags.AddError("Could not confirm the cluster's identity", identityErr.Error())
-			return got, "", found, diags
+			return prior, "", found, diags
 		}
 	}
 	return got, createTokenOf(presentMap(raw.JSON200.Tags)), found, diags

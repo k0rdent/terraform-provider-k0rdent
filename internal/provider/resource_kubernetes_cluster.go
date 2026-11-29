@@ -769,9 +769,6 @@ func (r *clusterResource) Read(ctx context.Context, req resource.ReadRequest, re
 		if state.State.ValueString() == string(k0rdent.ClusterStateActive) && !failedCreate(ctx, req.Private).missing() {
 			resp.Diagnostics.Append(recordFailedCreate(ctx, resp.Private, failedCreateMark{})...)
 		}
-		if state.State.ValueString() == string(k0rdent.ClusterStateActive) && !pendingCreateOf(ctx, req.Private).missing() {
-			resp.Diagnostics.Append(recordPendingCreate(ctx, resp.Private, pendingCreate{})...)
-		}
 	}
 	if !found {
 		// Gone. Dropping it from state is the provider's call, not the
@@ -815,7 +812,7 @@ func (r *clusterResource) Update(ctx context.Context, req resource.UpdateRequest
 		observed, remoteToken, found, confirmedDiags = r.readConfirmedCluster(ctx, target, id, state, held)
 		resp.Diagnostics.Append(confirmedDiags...)
 		if resp.Diagnostics.HasError() {
-			resp.Diagnostics.Append(resp.State.Set(ctx, &observed)...)
+			resp.Diagnostics.Append(resp.State.Set(ctx, clusterUpdateSettings(plan, observed))...)
 			return
 		}
 		if !found {
@@ -823,7 +820,7 @@ func (r *clusterResource) Update(ctx context.Context, req resource.UpdateRequest
 			return
 		}
 	}
-	state = observed
+	state = clusterUpdateSettings(plan, observed)
 	resp.Diagnostics.Append(req.State.Set(ctx, &state)...)
 	resp.Diagnostics.Append(resp.State.Set(ctx, &state)...)
 	pending := pendingCreateOf(ctx, req.Private)
@@ -839,7 +836,7 @@ func (r *clusterResource) Update(ctx context.Context, req resource.UpdateRequest
 			resp.Diagnostics.AddError("Could not confirm the cluster's identity", "Nothing was written. Plan again.")
 			return false
 		}
-		state = observed
+		state = clusterUpdateSettings(plan, observed)
 		resp.Diagnostics.Append(req.State.Set(ctx, &state)...)
 		resp.Diagnostics.Append(resp.State.Set(ctx, &state)...)
 		return true
@@ -870,14 +867,14 @@ func (r *clusterResource) Update(ctx context.Context, req resource.UpdateRequest
 						"The cluster read returned no lifecycle state. Nothing was written. Plan again to retry readiness.")
 				}
 			}
-			if readback {
+			if readback && !diags.HasError() {
 				observed = got
 			}
 			return got, readback, diags
 		},
 		errorState: func(ctx context.Context, st *tfsdk.State) diag.Diagnostics {
 			var diags diag.Diagnostics
-			diags.Append(st.Set(ctx, &observed)...)
+			diags.Append(st.Set(ctx, clusterUpdateSettings(plan, observed))...)
 			return diags
 		},
 		waitsOutFailed: plan.OnFailed.ValueString() != failedKept,
