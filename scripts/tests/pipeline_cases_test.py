@@ -229,7 +229,8 @@ class BlockerTests(unittest.TestCase):
 
     def test_ownership_refusal_has_full_context(self):
         run = BlockerRun("wrong-token")
-        with self.assertRaisesRegex(Failure, "pipeline-test-b.*blocker-uid.*active.*no longer belongs"), capacity_blocker(run):
+        with self.assertRaisesRegex(Failure, "pipeline-test-b.*blocker-uid.*active.*no longer belongs.*Last error: none"), \
+                capacity_blocker(run):
             pass
         self.assertNotIn(("DELETE", run.path), run.calls)
 
@@ -264,6 +265,27 @@ class BlockerTests(unittest.TestCase):
         self.assertGreaterEqual(len(bounded), 2, run.timeouts)
         self.assertTrue(all(0 < timeout < 45 for timeout in bounded), bounded)
         self.assertEqual(bounded, sorted(bounded, reverse=True))
+
+    def test_absent_blocker_survives_reads_slower_than_the_last_budget(self):
+        # Every read answers 404 after its latency, or times out when its budget is shorter.
+        for start in (0.0, 0.25, 0.5, 0.75):
+            for latency in (0.05, 0.3):
+                with self.subTest(start=start, latency=latency):
+                    clock = [start]
+
+                    def api(method, path, expected=(), timeout=45, latency=latency, clock=clock):
+                        if latency > timeout:
+                            clock[0] += timeout
+                            raise TimeoutError("timed out")
+                        clock[0] += latency
+                        return None
+
+                    run = SimpleNamespace(land=SimpleNamespace(deadline=30), api=api, record=lambda _: None)
+                    with patch("pipeline_check.time.monotonic", lambda clock=clock: clock[0]), \
+                            patch("pipeline_check.time.sleep", lambda seconds, clock=clock: clock.__setitem__(0, clock[0] + seconds)):
+                        blocker = Blocker(run, "pipeline-test-b", "/v1/clusters/pipeline-test-b", "token")
+                        blocker.note({"uid": "posted-uid", "state": "creating"})
+                        blocker.remove()
 
     def test_disabled_blocker_never_calls_api(self):
         run = BlockerRun("disabled")

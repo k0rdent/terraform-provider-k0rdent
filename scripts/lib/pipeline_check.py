@@ -780,6 +780,9 @@ def defer_termination():
         interrupted(pending[0], None)
 
 
+READ_FLOOR = 5
+
+
 class Blocker:
     def __init__(self, run, name, path, token):
         self.run, self.name, self.path, self.token = run, name, path, token
@@ -828,19 +831,24 @@ class Blocker:
         deadline = time.monotonic() + self.run.land.deadline
         last_error = "none"
         confirmed_absent = False
+
+        # A read started near the deadline still gets long enough to answer.
+        def budget():
+            return max(READ_FLOOR, deadline - time.monotonic())
+
         while time.monotonic() < deadline:
             confirmed_absent = False
             try:
-                row = self.read(max(0.001, deadline - time.monotonic()))
+                row = self.read(budget())
                 if row is None:
                     confirmed_absent = True
                     self.last_absence = time.monotonic()
                     if self.visible:
                         return
                 else:
-                    self.remove_observed(row, max(0.001, deadline - time.monotonic()))
-            except OwnershipFailure:
-                raise
+                    self.remove_observed(row, budget())
+            except OwnershipFailure as error:
+                raise OwnershipFailure(f"{error} Last error: {last_error}.") from error
             except (Failure, urllib.error.URLError, OSError, TimeoutError,
                     http.client.HTTPException, ValueError) as error:
                 # A failed read or uncertain write is settled by the next read.
