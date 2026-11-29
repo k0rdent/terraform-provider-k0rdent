@@ -1441,14 +1441,26 @@ def late_create_failure(run):
         require(row["state"] == "failed" and operation["status"] == "failed" and operation["executionId"] == original_op
                 and operation.get("completedAt"), "The original create didn't settle failed.")
         uid = row["uid"]
-        replaced = False
-        for _ in range(3):
-            _, plan = run.plan("late-failure-retry")
-            if actions(plan) == [["delete", "create"]]:
-                replaced = True
-                break
-            run.apply("late-failure-retry", want=(0, 1))
-        require(replaced, "Three same-configuration plans never replaced the original failed execution.")
+        _, plan = run.plan("late-failure-wait")
+        require(actions(plan) == [["update"]], "The first plan after the late failure didn't plan the in-place wait.")
+        out, _ = run.apply("late-failure-wait", want=1)
+        require("Warning: The platform failed the cluster create" in out and POSTCONDITION in out
+                and re.findall(r"Error: [^\n]+", out) == ["Error: Resource postcondition failed"],
+                "The wait apply didn't record the create's failure and fail only on the postcondition.")
+        run.check_state(uid, "failed")
+        start = len(run.rec.rows)
+        out, plan = run.plan("late-failure-replace")
+        require(actions(plan) == [["delete", "create"]] and changes(plan)[0]["change"]["before"]["uid"] == uid,
+                "The plan after the recorded failure didn't replace the failed UID.")
+        run.apply("late-failure-replace")
+        writes = [(method, path) for method, path, _ in run.writes(start)]
+        require(writes == [("DELETE", run.path), ("POST", run.land.collection)],
+                "The replacement didn't delete the failed cluster before creating a new one.")
+        new = run.observe()
+        run.owned.add(new["uid"])
+        run.check_state(new["uid"])
+        logs = "".join(log.read_text() for log in sorted(run.case_dir.glob("*.log")))
+        require("Provider produced inconsistent result" not in logs, "A late-failure step returned an inconsistent result.")
     finally:
         run.rec.response_fixture = None
         run.cleanup()

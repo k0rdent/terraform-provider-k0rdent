@@ -826,6 +826,7 @@ func (r *clusterResource) Update(ctx context.Context, req resource.UpdateRequest
 	resp.Diagnostics.Append(resp.State.Set(ctx, clusterUpdateResult(plan, state))...)
 	pending := pendingCreateOf(ctx, req.Private)
 	failureWatch := &clusterCreateObservation{uid: held, firstExecution: pending.Execution, createdHere: true}
+	classified := false
 	confirm := func() bool {
 		observed, remoteToken, found, confirmedDiags = r.readConfirmedCluster(ctx, target, id, state, held)
 		resp.Diagnostics.Append(confirmedDiags...)
@@ -882,7 +883,8 @@ func (r *clusterResource) Update(ctx context.Context, req resource.UpdateRequest
 		resumeUnknown:  unconfirmed && state.State.IsNull(),
 		guardsCreate:   true,
 		reportWait: func(err error) bool {
-			return reportPendingCreateFailure(ctx, pending, failureWatch, req.Private, err, &resp.Diagnostics)
+			classified = reportPendingCreateFailure(ctx, pending, failureWatch, req.Private, err, &resp.Diagnostics)
+			return classified
 		},
 	}
 	refusalCtx, refusalCancel := withTimeout(ctx, plan.Timeouts.Update, r.meta.Wait.Timeout, &resp.Diagnostics)
@@ -909,15 +911,12 @@ func (r *clusterResource) Update(ctx context.Context, req resource.UpdateRequest
 
 	if unconfirmed || !pending.missing() && state.State.ValueString() == failedState {
 		resumed.finish(ctx, req, resp)
-		if resp.Diagnostics.HasError() {
+		if resp.Diagnostics.HasError() || onlyResume(req.Plan.Raw, req.State.Raw) {
 			return
 		}
-		if !failedCreate(ctx, req.Private).missing() {
-			return
-		}
-		if onlyResume(req.Plan.Raw, req.State.Raw) {
-			return
-		}
+		// The rest of the plan still goes, so the result matches it, but the
+		// failure window isn't waited out a second time.
+		resumed.waitsOutFailed = resumed.waitsOutFailed && !classified
 		resp.Diagnostics.Append(resp.State.Get(ctx, &state)...)
 		if resp.Diagnostics.HasError() || !confirm() {
 			return

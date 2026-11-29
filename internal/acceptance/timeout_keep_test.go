@@ -33,6 +33,7 @@ type cliInstance struct {
 		UID             string `json:"uid"`
 		State           string `json:"state"`
 		OnCreateTimeout string `json:"on_create_timeout"`
+		DisplayName     string `json:"display_name"`
 	} `json:"attributes"`
 }
 
