@@ -1408,6 +1408,42 @@ def update_tag_identity(run):
         run.cleanup()
 
 
+def update_read_error(run):
+    run.configure()
+    uid = run.create()
+    phase, gets, failing = "plan", 0, 0
+
+    def fixture(method, path, status, headers, data):
+        nonlocal gets
+        if (method, path, status) == ("GET", run.path, 200):
+            if phase == "apply":
+                gets += 1
+                if gets == failing:
+                    return 403, headers, json_body({"error": {"code": 403, "message": "fixture: refused", "requestId": "req-fixture"}})
+            row = json.loads(data)
+            row["displayName"] = "out-of-band-change"
+            data = json_body(row)
+        return status, headers, data
+
+    run.rec.response_fixture = fixture
+    try:
+        # Read 1 is the update preflight, and read 2 the poll after the PATCH.
+        for failing in (1, 2):
+            phase, gets = "plan", 0
+            _, plan = run.plan(f"update-read-error-{failing}")
+            require(actions(plan) == [["update"]], "Metadata drift didn't plan an update.")
+            phase = "apply"
+            out, _ = run.apply(f"update-read-error-{failing}", want=1)
+            attrs = run.state()[0][1]["attributes"]
+            require("Value Conversion Error" not in out and "always an error in the provider" not in out
+                    and attrs["uid"] == uid and attrs["display_name"] == "out-of-band-change",
+                    f"A 403 on update read {failing} didn't keep the observed row.")
+            run.record(f"- Update read {failing} answered 403: state kept UID `{uid}` and the observed display name.")
+    finally:
+        run.rec.response_fixture = None
+        run.cleanup()
+
+
 def late_create_failure(run):
     run.configure()
     # The resumed wait must outlast the provisional failure window.
@@ -1594,6 +1630,7 @@ def failed_create_with_uncertain(run):
                 ("-t", "Tag update with another UID", update_tag_identity),
                 ("-l", "Kept create later fails", late_create_failure),
                 ("-o", "Timed-out create later fails", timeout_then_failed),
+                ("-s", "Update reads answering 403", update_read_error),
                 ("-z", "Direct cancel response 404", direct_cancel_absence),
                 ("-y", "Metadata drift with another UID", lambda r: failed_resume_identity(r, "drift-failure")),
                 ("-k", "Adopt readback with an omitted UID", lambda r: omitted_uid_create(r, adopt=True, only_readback=True)),

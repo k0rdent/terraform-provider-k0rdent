@@ -851,12 +851,8 @@ func (r *clusterResource) Update(ctx context.Context, req resource.UpdateRequest
 			if state.State.ValueString() == failedState {
 				what = "the cluster to come back from `failed`"
 			}
-			read := r.reader(target, id)
-			if held != "" {
-				read = readHeldCluster(read, held, "poll")
-			}
-			read = failureWatch.read(read)
-			return r.waitForCluster(ctx, target, id, what, read)
+			// failureWatch holds the held UID, so it refuses any other.
+			return r.waitForCluster(ctx, target, id, what, failureWatch.read(r.reader(target, id)))
 		},
 		read: func(ctx context.Context) (clusterModel, bool, diag.Diagnostics) {
 			got, readback, diags := r.read(ctx, target, id, observed)
@@ -962,9 +958,8 @@ func (r *clusterResource) Update(ctx context.Context, req resource.UpdateRequest
 		return
 	}
 
-	if metadataChanged && !confirm() {
-		return
-	}
+	// The preflight, or the confirm after a resume, read the model md was
+	// computed from, with nothing sent or waited for since.
 	leftFailed := false
 	if metadataChanged {
 		// A PATCH's tags replace the platform's. The create token isn't in
@@ -1309,9 +1304,14 @@ func (r *clusterResource) read(ctx context.Context, target clusterTarget, id str
 		addAPIError(&diags, "read the cluster", got.HTTPResponse, got.Body, nil)
 		return clusterModel{}, false, diags
 	}
+	out, d := r.model(ctx, target, *got.JSON200, prior)
+	return out, true, d
+}
 
-	out, d := clusterStateFrom(ctx, *got.JSON200, prior, r.meta.defaultTags())
-	diags.Append(d...)
+// model is the Terraform model of a cluster read, with what it takes more
+// reads to know.
+func (r *clusterResource) model(ctx context.Context, target clusterTarget, c k0rdent.Cluster, prior clusterModel) (clusterModel, diag.Diagnostics) {
+	out, diags := clusterStateFrom(ctx, c, prior, r.meta.defaultTags())
 	// A ClusterType version is a snapshot that doesn't change, so a cluster
 	// still bound to the one prior recorded keeps the Kubernetes version
 	// recorded with it, and only a new binding asks again.
@@ -1321,18 +1321,19 @@ func (r *clusterResource) read(ctx context.Context, target clusterTarget, id str
 	} else {
 		out.KubernetesVersion = r.meta.boundKubernetesVersion(ctx, target.region, resolved, &diags)
 	}
-	out.failed.Reason, out.failed.Detail = reasonString(got.JSON200.StateReason), clusterStates.detail(*got.JSON200)
+	out.failed.Reason, out.failed.Detail = reasonString(c.StateReason), clusterStates.detail(c)
 	out.VPC = types.StringNull()
-	if got.JSON200.Uid != nil {
-		uid := got.JSON200.Uid.String()
+	if c.Uid != nil {
+		uid := c.Uid.String()
 		out.uid = uid
+		var d diag.Diagnostics
 		out.VPC, d = ownedVPC(ctx, r.meta, target, k0rdent.ListVPCsParams{ClusterId: &uid})
 		diags.Append(d...)
 	}
 	if !diags.HasError() {
-		out.VPC = holdVPCThroughTeardown(r.meta, target, clusterStates.releasedInputs(*got.JSON200), out.VPC, prior.VPC)
+		out.VPC = holdVPCThroughTeardown(r.meta, target, clusterStates.releasedInputs(c), out.VPC, prior.VPC)
 	}
-	return out, true, diags
+	return out, diags
 }
 
 // clusterStateFrom maps a Cluster onto the Terraform model.

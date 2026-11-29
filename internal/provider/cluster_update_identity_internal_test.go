@@ -1,0 +1,179 @@
+package provider
+
+import (
+	"context"
+	"encoding/json"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/hashicorp/terraform-plugin-framework/resource"
+	"github.com/hashicorp/terraform-plugin-framework/tfsdk"
+	"github.com/hashicorp/terraform-plugin-go/tftypes"
+)
+
+const (
+	identityHeld  = "00000000-0000-4000-8000-000000000009"
+	identityOther = "00000000-0000-4000-8000-000000000123"
+	identityPath  = "/v1/regions/test/projects/test/compute/clusters/c1"
+)
+
+// identityAPI answers every request with the cluster, and lets a test rewrite
+// the nth read of the cluster itself or answer it with a status.
+type identityAPI struct {
+	mu     sync.Mutex
+	gets   int
+	calls  []string
+	groups []any
+	onGet  func(n int, body map[string]any) int
+}
+
+func (p *identityAPI) server(t *testing.T) *httptest.Server {
+	t.Helper()
+	s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		p.mu.Lock()
+		defer p.mu.Unlock()
+		body := map[string]any{
+			"id": "c1", "clusterType": "/v1/regions/test/compute/cluster-types/test",
+			"nodePools": []any{}, "nodeCount": 0, "state": "active", "securityGroups": p.groups,
+			"displayName": "old", "selfLink": identityPath, "uid": identityHeld,
+			"createdAt": "2026-09-22T00:00:00Z", "updatedAt": "2026-09-22T00:00:00Z",
+			"health": map[string]string{"state": "unknown"},
+		}
+		status := http.StatusOK
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == identityPath:
+			p.gets++
+			if p.onGet != nil {
+				status = p.onGet(p.gets, body)
+			}
+		case r.Method != http.MethodGet:
+			raw, err := io.ReadAll(r.Body)
+			if err != nil {
+				t.Error(err)
+			}
+			p.calls = append(p.calls, r.Method+" "+r.URL.Path+" "+string(raw))
+			var sent map[string]any
+			if err := json.Unmarshal(raw, &sent); err != nil {
+				t.Error(err)
+			}
+			if groups, ok := sent["securityGroups"].([]any); ok {
+				p.groups = groups
+				status = http.StatusAccepted
+			}
+		}
+		if status >= 400 {
+			writeTestError(t, w, status, "fixture: refused")
+			return
+		}
+		writeTestJSON(t, w, status, body)
+	}))
+	t.Cleanup(s.Close)
+	return s
+}
+
+func (p *identityAPI) update(t *testing.T, state, plan map[string]tftypes.Value) resource.UpdateResponse {
+	t.Helper()
+	server := p.server(t)
+	r := &clusterResource{meta: testClusterMeta(t, server.URL, 5*time.Second)}
+	stateRaw, s := testValue(t, r, existingCluster(state))
+	planRaw, _ := testValue(t, r, existingCluster(plan))
+	req := resource.UpdateRequest{
+		State: tfsdk.State{Raw: stateRaw, Schema: s.Schema},
+		Plan:  tfsdk.Plan{Raw: planRaw, Schema: s.Schema},
+	}
+	freshPrivate(t, &req.Private, nil)
+	if d := recordUID(context.Background(), req.Private, identityHeld); d.HasError() {
+		t.Fatal(d)
+	}
+	// As the framework does, the response starts as the plan.
+	resp := resource.UpdateResponse{State: tfsdk.State{Raw: planRaw, Schema: s.Schema}}
+	r.Update(context.Background(), req, &resp)
+	return resp
+}
+
+func (p *identityAPI) writes() []string {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return append([]string(nil), p.calls...)
+}
+
+func recordedModel(t *testing.T, resp resource.UpdateResponse) clusterModel {
+	t.Helper()
+	var got clusterModel
+	if d := resp.State.Get(context.Background(), &got); d.HasError() {
+		t.Fatal(d)
+	}
+	return got
+}
+
+// A failed read anywhere in a metadata update keeps the observed row. None
+// records an empty model.
+func TestUpdateReadFailureKeepsTheObservedRow(t *testing.T) {
+	t.Parallel()
+	for _, failing := range []int{1, 2} {
+		p := &identityAPI{groups: []any{}, onGet: func(n int, _ map[string]any) int {
+			if n == failing {
+				return http.StatusForbidden
+			}
+			return http.StatusOK
+		}}
+		resp := p.update(t,
+			map[string]tftypes.Value{"display_name": str("old"), "uid": str(identityHeld), "state": str("active")},
+			map[string]tftypes.Value{"display_name": str("new"), "uid": str(identityHeld), "state": str("active")})
+		text := diagText(resp.Diagnostics)
+		if !resp.Diagnostics.HasError() || strings.Contains(text, "Value Conversion Error") {
+			t.Fatalf("read %d answering 403 gave:\n%s", failing, text)
+		}
+		got := recordedModel(t, resp)
+		if got.ID.ValueString() != "c1" || got.UID.ValueString() != identityHeld || got.DisplayName.ValueString() != "old" {
+			t.Errorf("read %d answering 403 recorded id %s, UID %s, display_name %s, want the observed row", failing, got.ID, got.UID, got.DisplayName)
+		}
+	}
+}
+
+// The preflight's one read is the only check before the metadata write.
+func TestUpdatePreflightRefusesAnotherUID(t *testing.T) {
+	t.Parallel()
+	p := &identityAPI{groups: []any{}, onGet: func(n int, body map[string]any) int {
+		if n == 1 {
+			body["uid"] = identityOther
+		}
+		return http.StatusOK
+	}}
+	resp := p.update(t,
+		map[string]tftypes.Value{"display_name": str("old"), "uid": str(identityHeld), "state": str("active")},
+		map[string]tftypes.Value{"display_name": str("new"), "uid": str(identityHeld), "state": str("active")})
+	if calls := p.writes(); len(calls) != 0 || !strings.Contains(diagText(resp.Diagnostics), "update preflight returned UID") {
+		t.Errorf("calls %v after the preflight read another UID:\n%s", calls, diagText(resp.Diagnostics))
+	}
+	if got := recordedModel(t, resp); got.DisplayName.ValueString() != "old" {
+		t.Errorf("refusal recorded display_name %s, want the observed \"old\"", got.DisplayName)
+	}
+}
+
+// After the preflight, a resumed create's poll that reads another UID
+// `failed` refuses, rather than report the held cluster's create as failed.
+func TestResumePollRefusesAnotherUID(t *testing.T) {
+	t.Parallel()
+	p := &identityAPI{groups: []any{}, onGet: func(n int, body map[string]any) int {
+		body["state"] = "creating"
+		if n > 1 {
+			body["uid"], body["state"], body["stateReason"] = identityOther, "failed", "RESERVATION_FAILED"
+		}
+		return http.StatusOK
+	}}
+	kept := map[string]tftypes.Value{"uid": str(identityHeld), "state": str("creating"), onCreateTimeoutAttribute: str(createTimeoutKeeps)}
+	resp := p.update(t, kept, kept)
+	text := diagText(resp.Diagnostics)
+	if p.gets < 2 || !strings.Contains(text, "Could not confirm the cluster's identity") || strings.Contains(text, "create failed") {
+		t.Errorf("after %d reads, a poll of another failed UID gave:\n%s", p.gets, text)
+	}
+	if calls := p.writes(); len(calls) != 0 {
+		t.Errorf("the refused resume sent %v", calls)
+	}
+}

@@ -25,8 +25,16 @@ func TestAccKeptResumeRequiresHeldUID(t *testing.T) {
 							return http.StatusForbidden
 						}
 						if resumed.Load() {
-							row["state"] = "active"
-							if where == "poll" || reads.Add(1) > 1 {
+							// Read 1 is the update preflight, which must see the held
+							// UID still creating for the resume to wait. The poll's
+							// reads follow, then the readback. A poll that took
+							// another UID's failure would blame the create.
+							n := reads.Add(1)
+							row["state"] = map[bool]string{true: "creating", false: "active"}[n == 1]
+							if where == "poll" && n > 1 {
+								row["state"], row["stateReason"] = "failed", "RESERVATION_FAILED"
+							}
+							if where == "poll" && n > 1 || n > 2 {
 								if change == "changed" {
 									row["uid"] = "00000000-0000-4000-8000-000000000123"
 								} else {
