@@ -312,3 +312,44 @@ func TestResumeReadErrorIsNoFailedCreate(t *testing.T) {
 		t.Errorf("the resume sent %v", calls)
 	}
 }
+
+// A refused confirm after a resumed create keeps the settled readback: its
+// state and the observed metadata, never the plan's unwritten values.
+func TestRefusedConfirmAfterAResumeKeepsTheSettledReadback(t *testing.T) {
+	t.Parallel()
+	for _, fault := range []string{"another UID", "404", "403"} {
+		t.Run(fault, func(t *testing.T) {
+			t.Parallel()
+			// Read 1 is the preflight, 2 the resume poll, 3 its readback and 4 the confirm.
+			p := &identityAPI{groups: []any{}, onGet: func(n int, body map[string]any) int {
+				body["displayName"] = "observed"
+				if n == 1 {
+					body["state"] = "creating"
+				}
+				if n < 4 {
+					return http.StatusOK
+				}
+				switch fault {
+				case "404":
+					return http.StatusNotFound
+				case "403":
+					return http.StatusForbidden
+				}
+				body["uid"] = identityOther
+				return http.StatusOK
+			}}
+			kept := func(name string) map[string]tftypes.Value {
+				return map[string]tftypes.Value{"display_name": str(name), "uid": str(identityHeld), "state": str("creating"),
+					onCreateTimeoutAttribute: str(createTimeoutKeeps)}
+			}
+			resp := p.update(t, kept("old"), kept("new"))
+			if calls := p.writes(); p.gets != 4 || len(calls) != 0 || !resp.Diagnostics.HasError() {
+				t.Fatalf("after %d reads, writes %v:\n%s", p.gets, calls, diagText(resp.Diagnostics))
+			}
+			if got := recordedModel(t, resp); got.State.ValueString() != "active" || got.DisplayName.ValueString() != "observed" ||
+				got.UID.ValueString() != identityHeld {
+				t.Errorf("recorded state %s, display_name %s, UID %s, want the settled readback", got.State, got.DisplayName, got.UID)
+			}
+		})
+	}
+}

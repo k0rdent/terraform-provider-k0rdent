@@ -836,7 +836,6 @@ func (r *clusterResource) Update(ctx context.Context, req resource.UpdateRequest
 		observed, remoteToken, found, confirmedDiags = r.readConfirmedCluster(ctx, target, id, state, held)
 		resp.Diagnostics.Append(confirmedDiags...)
 		if resp.Diagnostics.HasError() {
-			resp.Diagnostics.Append(resp.State.Set(ctx, &observed)...)
 			return false
 		}
 		if !found {
@@ -920,8 +919,9 @@ func (r *clusterResource) Update(ctx context.Context, req resource.UpdateRequest
 		// The rest of the plan still goes, so the result matches it, but the
 		// failure window isn't waited out a second time.
 		resumed.waitsOutFailed = resumed.waitsOutFailed && !classified
-		// A refused confirm keeps the settled readback, never the plan-overlaid result.
+		// From here a refusal keeps the settled readback, never the plan-overlaid result.
 		state = clusterUpdateSettings(plan, observed)
+		resp.Diagnostics.Append(resp.State.Set(ctx, clusterUpdateResult(plan, state))...)
 		if !confirm() {
 			return
 		}

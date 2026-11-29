@@ -1615,7 +1615,7 @@ def direct_cancel_absence(run):
         run.cleanup()
 
 
-def resume_confirm_refusal(run):
+def resume_confirm_refusal(run, fault="uid"):
     run.configure()
     run.env["TF_VAR_display_name"] = "fake-never-settles"
     run.env["TF_VAR_create_timeout"] = "2s"
@@ -1632,6 +1632,8 @@ def resume_confirm_refusal(run):
             reads += 1
             if reads >= 2:
                 row["state"] = "active"
+            if reads >= 4 and fault == "404":
+                return 404, headers, json_body({"error": {"code": 404, "reason": "NOT_FOUND", "message": "fixture: gone"}})
             if reads >= 4:
                 row["uid"] = "00000000-0000-4000-8000-000000000123"
         return status, headers, json_body(row)
@@ -1651,7 +1653,8 @@ def resume_confirm_refusal(run):
         run.no_write(start)
         _, row = run.state()[0]
         attrs = row["attributes"]
-        require(reads == 4 and "update preflight returned UID" in plan_text(out) and row.get("status") != "tainted"
+        refusal = "Could not confirm the cluster's identity" if fault == "404" else "update preflight returned UID"
+        require(reads == 4 and refusal in plan_text(out) and row.get("status") != "tainted"
                 and attrs["uid"] == uid and attrs["state"] == "active" and attrs["display_name"] == "observed-out-of-band",
                 "The refused confirm after a resume didn't keep the settled readback.")
         run.record(f"- State after the refused confirm: UID `{uid}`, `active`, the observed display name.")
@@ -1982,6 +1985,7 @@ def failed_create_with_uncertain(run):
                 ("-p", "Create readback with another UID reading failed", lambda r: readback_identity(r, "other")),
                 ("-b", "Create readback without a UID reading failed", lambda r: readback_identity(r, "missing")),
                 ("-ha", "Refused confirm after a resume", resume_confirm_refusal),
+                ("-hn", "Confirm answering 404 after a resume", lambda r: resume_confirm_refusal(r, "404")),
                 ("-st", "Short create timeout, then the failure window passes", short_timeout_late_failure),
                 ("-ep", "Create execution learned from a poll", lambda r: short_timeout_late_failure(r, omit_execution=True)),
                 ("-nu", "First poll with another UID after a 201 without one", unproven_first_uid),
