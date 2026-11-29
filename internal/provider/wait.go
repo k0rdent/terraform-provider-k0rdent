@@ -50,9 +50,9 @@ func (c waitConfig) long() time.Duration {
 // KubeconfigStatus calls `failed` terminal outright.
 type provisionalFailure struct {
 	err error
-	// since is when the platform says the failure happened, zero when it
-	// doesn't. The window counts from it, so a later run that reads the same
-	// failure past the window reports it at once.
+	// since is when the platform says the failure happened, on the runner's
+	// clock, zero when it doesn't. The window counts from it, so a later run
+	// that reads the same failure past the window reports it at once.
 	since time.Time
 }
 

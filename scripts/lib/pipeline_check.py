@@ -4,7 +4,8 @@ import argparse
 import base64
 import http.client
 from contextlib import contextmanager, nullcontext
-from datetime import datetime
+from datetime import datetime, timedelta
+from email.utils import format_datetime, parsedate_to_datetime
 import json
 import os
 from pathlib import Path
@@ -146,7 +147,9 @@ class Recorder:
                             runner.kill()
                             recorder.kill_on_create = None
                 try:
-                    self.send_response(status)
+                    # The platform's Date, so a fixture can set the platform's clock.
+                    self.send_response_only(status)
+                    self.send_header("Date", upstream_headers.get("Date") or self.date_time_string())
                     for header in ("Content-Type", "Content-Encoding", "Retry-After"):
                         if header in upstream_headers:
                             self.send_header(header, upstream_headers[header])
@@ -1891,6 +1894,52 @@ def metadata_read_error_after_write(run):
         run.cleanup()
 
 
+def skewed_platform_clock(run, shift):
+    # The platform's clock is `shift` seconds off the runner's: its completedAt
+    # and its Date header both move. The create must still wait the whole window.
+    run.configure()
+    run.env["TF_VAR_create_timeout"] = "10m"
+    run.rec.fail_first_create = run.land.collection
+    first_failed = None
+
+    def moved(stamp):
+        return stamp + timedelta(seconds=shift)
+
+    def fixture(method, path, status, headers, data):
+        nonlocal first_failed
+        headers = dict(headers.items())
+        if "Date" in headers:
+            headers["Date"] = format_datetime(moved(parsedate_to_datetime(headers["Date"])), usegmt=True)
+        if (method, path, status) == ("GET", run.path, 200):
+            row = json.loads(data)
+            op = row.get("operation") or {}
+            if row.get("state") == "failed" and op.get("completedAt"):
+                first_failed = first_failed or time.monotonic()
+                op["completedAt"] = moved(datetime.fromisoformat(op["completedAt"])).isoformat()
+                data = json_body(row)
+        return status, headers, data
+
+    run.rec.response_fixture = fixture
+    try:
+        run.plan("skew-initial")
+        out, _ = run.apply("skew-initial", want=1)
+        failed_for = time.monotonic() - first_failed
+        uid = run.observe()["uid"]
+        run.owned.add(uid)
+        require("Warning: The platform failed the cluster create" in out
+                and re.findall(r"Error: [^\n]+", out) == ["Error: Resource postcondition failed"],
+                "The skewed create didn't record its failure and fail only on the postcondition.")
+        require(failed_for >= 115, f"The create recorded its failure after {failed_for:.1f}s of the 120s window.")
+        run.check_state(uid, "failed")
+        out, plan = run.plan("skew-replace")
+        require(actions(plan) == [["delete", "create"]], "The plan after the recorded failure didn't replace it.")
+        require_no_manual_recovery(out)
+        run.record(f"- Platform clock {shift:+d}s: the create waited {failed_for:.1f}s of reads `failed`, then recorded the failure.")
+    finally:
+        run.rec.response_fixture = None
+        run.cleanup()
+
+
 def missing_completion(run):
     run.configure()
     run.env["TF_VAR_create_timeout"] = "2s"
@@ -1991,7 +2040,9 @@ def failed_create_with_uncertain(run):
                 ("-nu", "First poll with another UID after a 201 without one", unproven_first_uid),
                 ("-rf", "Resume poll answering 403", resume_read_forbidden),
                 ("-mw", "Read error after a metadata write", metadata_read_error_after_write),
-                ("-mc", "Create failure without a completion time", missing_completion)):
+                ("-mc", "Create failure without a completion time", missing_completion),
+                ("-cb", "Platform clock five minutes behind", lambda r: skewed_platform_clock(r, -300)),
+                ("-ca", "Platform clock five minutes ahead", lambda r: skewed_platform_clock(r, 300))):
             run.suffix = suffix
             run.record(f"\n### {title}")
             scenario(run)
