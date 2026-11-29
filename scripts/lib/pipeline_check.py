@@ -369,7 +369,14 @@ class Run:
         if method == "POST" and path == self.land.collection:
             self.fixture_creates += 1
         require(status in expected, f"{method} {path} answered HTTP {status}, expected {expected}.")
-        return json.loads(data) if data and 200 <= status < 300 else None
+        if not 200 <= status < 300:
+            return None
+        if method == "GET":
+            # Only a 404 is absence. Any other 200 shape is a failed read.
+            row = json.loads(data) if data else None
+            require(isinstance(row, dict), f"GET {path} answered HTTP {status} without a JSON object.")
+            return row
+        return json.loads(data) if data else None
 
     def read(self):
         row = self.api("GET", self.path, expected=(200, 404))

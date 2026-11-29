@@ -265,7 +265,8 @@ must end with the platform answering 404. Cleanup checks the blocker UID and
 token before each cancel or delete. After an uncertain create it checks for
 late visibility for up to `PIPELINE_WAIT_SECONDS`. Only a fresh 404 near the
 cleanup deadline confirms absence, even if the accepted POST named a UID.
-Transport errors, HTTP protocol errors and non-JSON 200 responses are retried.
+Transport errors, HTTP protocol errors and any 200 that isn't a JSON object,
+an empty or `null` body included, are retried and never count as absence.
 Every request uses the time left after credential minting. UID or token
 mismatches stop writes immediately. Final errors name the blocker id, recorded
 UID, last state and last error, including ownership refusals.

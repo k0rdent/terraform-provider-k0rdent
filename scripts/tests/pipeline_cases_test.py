@@ -234,6 +234,21 @@ class BlockerTests(unittest.TestCase):
             pass
         self.assertNotIn(("DELETE", run.path), run.calls)
 
+    def test_only_a_404_confirms_absence(self):
+        # Exercises the real Run.api and Blocker.remove with a stubbed transport.
+        for body in (b"", b"null", b"[]"):
+            with self.subTest(body=body):
+                log = []
+                run = SimpleNamespace(rec=SimpleNamespace(endpoint="http://127.0.0.1:1"), record=log.append,
+                                      land=SimpleNamespace(credentials=lambda *a, **kw: {}, collection="/v1/clusters", deadline=6))
+                run.api = lambda *a, run=run, **kw: Run.api(run, *a, **kw)
+                blocker = Blocker(run, "pipeline-test-b", "/v1/clusters/pipeline-test-b", "token")
+                blocker.note({"uid": "posted-uid", "state": "creating"})
+                with patch("pipeline_check.request", return_value=(200, {}, body)), \
+                        self.assertRaisesRegex(Failure, "didn't reach 404.*without a JSON object"):
+                    blocker.remove()
+                self.assertFalse(any("stayed absent" in line for line in log), log)
+
     def test_api_recomputes_budget_after_credentials(self):
         calls = []
 
