@@ -77,6 +77,10 @@ type rateLimitTransport struct {
 	now    func() time.Time
 	jitter func(time.Duration) time.Duration
 	sleep  func(context.Context, time.Duration) error
+
+	// stamp gives a resend a live bearer. Nil sends it as it is. See
+	// stampWith.
+	stamp func(*http.Request) (*http.Request, error)
 }
 
 func newRateLimitTransport(base http.RoundTripper) rateLimitTransport {
@@ -97,6 +101,11 @@ func (t rateLimitTransport) RoundTrip(req *http.Request) (*http.Response, error)
 		return nil, errNoBase("retry layer")
 	}
 	ctx := req.Context()
+	// The probe's own mint carries its context, and is sent.
+	if slot, probe := ctx.Value(stampProbeKey{}).(*string); probe && !isMint(ctx) {
+		*slot = req.Header.Get("Authorization")
+		return nil, errStampProbe
+	}
 	confirm, held := ctx.Value(confirmKey{}).(func(context.Context) error)
 	// The token mint a held write sets off carries that write's context, but
 	// it isn't the write. Its confirming read needs a token, which waits on
@@ -143,6 +152,15 @@ func (t rateLimitTransport) RoundTrip(req *http.Request) (*http.Response, error)
 			}
 		}
 
+		// The wait, or the read before a held resend, may have outlasted the
+		// token the first attempt carried.
+		if t.stamp != nil {
+			stamped, stampErr := t.stamp(req)
+			if stampErr != nil {
+				return nil, stampErr
+			}
+			req = stamped
+		}
 		if req.GetBody != nil {
 			body, err := req.GetBody()
 			if err != nil {
@@ -150,6 +168,57 @@ func (t rateLimitTransport) RoundTrip(req *http.Request) (*http.Response, error)
 			}
 			req.Body = body
 		}
+	}
+}
+
+type stampProbeKey struct{}
+
+func isMint(ctx context.Context) bool {
+	operation, _ := k0rdent.OperationIDFromContext(ctx)
+	return operation == mintTokenOperation
+}
+
+var errStampProbe = errors.New("stamp probe, not sent")
+
+// stampWith lets t give each resend a live bearer from client's token cache.
+// The client stamps one token per request, above this layer, and a wait here
+// can outlast it. The cache isn't reachable from here, since the client is
+// copied from k0rdent-clients as it is, so a resend runs the client's
+// authenticating transport again on a copy without its Authorization header.
+// That stamps a live token, minting if it must, and comes back down to this
+// layer, which reads the header and sends nothing. A 401 is still never
+// resent.
+func (t *rateLimitTransport) stampWith(client *k0rdent.ClientWithResponses) {
+	inner, ok := client.ClientInterface.(*k0rdent.Client)
+	if !ok {
+		return
+	}
+	doer, ok := inner.Client.(*http.Client)
+	if !ok || doer.Transport == nil {
+		return
+	}
+	auth := doer.Transport
+	t.stamp = func(req *http.Request) (*http.Request, error) {
+		// Only a request the client stamped. The mint carries none, and
+		// probing it would wait on the very mint it is.
+		if req.Header.Get("Authorization") == "" {
+			return req, nil
+		}
+		var bearer string
+		probe := req.Clone(context.WithValue(req.Context(), stampProbeKey{}, &bearer))
+		probe.Header.Del("Authorization")
+		if _, err := auth.RoundTrip(probe); !errors.Is(err, errStampProbe) {
+			if err == nil {
+				err = errors.New("the client sent a request meant only to take a token")
+			}
+			return nil, err
+		}
+		if bearer == "" {
+			return req, nil
+		}
+		out := req.Clone(req.Context())
+		out.Header.Set("Authorization", bearer)
+		return out, nil
 	}
 }
 

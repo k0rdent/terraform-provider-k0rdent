@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"math/rand/v2"
 	"net/http"
@@ -1044,6 +1045,57 @@ func TestARetryWaitIsLoggedAtInfoOrWarn(t *testing.T) {
 		}
 		if !found {
 			t.Errorf("Retry-After %q: want a %s wait entry, log:\n%s", tc.retryAfter, tc.level, out.String())
+		}
+	}
+}
+
+// A request the retry layer sends again after a wait carries a live token,
+// not the one the first attempt had, which may have expired while it waited.
+// So does a held cluster's write, whose confirming read already minted anew.
+func TestAResendCarriesALiveToken(t *testing.T) {
+	for _, held := range []bool{false, true} {
+		var mu sync.Mutex
+		mints, patches := 0, []string{}
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			mu.Lock()
+			defer mu.Unlock()
+			switch {
+			case strings.HasSuffix(r.URL.Path, "/auth/token"):
+				mints++
+				writeJSON(w, map[string]any{"access_token": fmt.Sprintf("t%d", mints), "token_type": "Bearer", "expires_in": 1})
+			case r.Method == http.MethodPatch:
+				patches = append(patches, r.Header.Get("Authorization"))
+				if len(patches) == 1 {
+					w.Header().Set("Retry-After", "2")
+					writeTestError(t, w, http.StatusTooManyRequests, "fixture: slow down")
+					return
+				}
+				if r.Header.Get("Authorization") != fmt.Sprintf("Bearer t%d", mints) {
+					writeTestError(t, w, http.StatusUnauthorized, "fixture: expired token")
+					return
+				}
+				writeJSON(w, map[string]any{"id": "c1"})
+			default:
+				writeJSON(w, map[string]any{"id": "c1", "uid": identityHeld, "state": "active"})
+			}
+		}))
+		meta, err := newMeta(Settings{Endpoint: srv.URL, Credential: CredentialSource{
+			Kind: ServiceAccountCredential, ClientID: "id", ClientSecret: "secret"}}, UserAgent("test", "", ""))
+		if err != nil {
+			t.Fatal(err)
+		}
+		client := meta.Client
+		ctx := context.Background()
+		if held {
+			ctx = confirmBeforeResend(ctx, func(ctx context.Context) error {
+				_, readErr := client.GetClusterWithResponse(ctx, "test", "test", "c1", nil)
+				return readErr
+			})
+		}
+		got, err := client.UpdateClusterWithResponse(ctx, "test", "test", "c1", k0rdent.ClusterUpdateRequest{})
+		srv.Close()
+		if err != nil || got.StatusCode() != http.StatusOK || len(patches) != 2 || patches[1] == patches[0] {
+			t.Errorf("held %t: err %v, PATCH bearers %q, mints %d", held, err, patches, mints)
 		}
 	}
 }

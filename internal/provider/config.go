@@ -723,7 +723,9 @@ func newMeta(s Settings, userAgent string) (*Meta, error) {
 	}
 	// One pool per configured provider, cloned rather than shared. See
 	// NewPlatformTransport.
-	mismatch.next = newRateLimitTransport(loggingTransport{base: NewPlatformTransport()})
+	retry := newRateLimitTransport(loggingTransport{base: NewPlatformTransport()})
+	retry.stampWith(client)
+	mismatch.next = retry
 	meta := &Meta{
 		Client:   client,
 		Endpoint: s.Endpoint,
