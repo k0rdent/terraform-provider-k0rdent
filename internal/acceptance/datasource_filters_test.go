@@ -161,7 +161,7 @@ func TestAccVPCPeeringsDataSourceFiltersOnTagsAndName(t *testing.T) {
 			Config: vpcOwnerConfig(cluster) + fmt.Sprintf(`
 resource %[1]q "tagged" {
   id           = "acc-filter-peer-tagged"
-  vpc          = "vpc-%[3]s"
+  vpc          = %[4]s.test.vpc
   remote_vpc   = %[5]q
   display_name = "to-inference"
   tags         = { route = "inference" }
@@ -171,7 +171,7 @@ resource %[1]q "tagged" {
 # Fails only the tags filter.
 resource %[1]q "plain" {
   id           = "acc-filter-peer-plain"
-  vpc          = "vpc-%[3]s"
+  vpc          = %[4]s.test.vpc
   remote_vpc   = %[6]q
   display_name = "to-inference-too"
   depends_on   = [%[4]s.test]
@@ -180,7 +180,7 @@ resource %[1]q "plain" {
 # Fails only the regex.
 resource %[1]q "renamed" {
   id           = "acc-filter-peer-renamed"
-  vpc          = "vpc-%[3]s"
+  vpc          = %[4]s.test.vpc
   remote_vpc   = %[7]q
   display_name = "batch-link"
   tags         = { route = "inference" }
@@ -188,7 +188,7 @@ resource %[1]q "renamed" {
 }
 
 data %[2]q "tagged" {
-  vpc                = "vpc-%[3]s"
+  vpc                = %[4]s.test.vpc
   tags               = { route = "inference" }
   display_name_regex = "^to-"
   state              = "active"
@@ -197,7 +197,7 @@ data %[2]q "tagged" {
 
 # Fails only the state filter.
 data %[2]q "failed" {
-  vpc                = "vpc-%[3]s"
+  vpc                = %[4]s.test.vpc
   tags               = { route = "inference" }
   display_name_regex = "^to-"
   state              = "failed"

@@ -5,7 +5,8 @@ data "k0rdent_network" "training" {
   id = "training-fabric"
 }
 
-# The VLAN the network got, even if it was created with vlan_id = "auto".
+# The VLAN as the platform reports it. For a network created with
+# vlan_id = "auto", that's "auto" until the platform reports a number.
 output "vlan" {
   value = data.k0rdent_network.training.vlan_id
 }

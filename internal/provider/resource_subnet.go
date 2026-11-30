@@ -143,9 +143,16 @@ func (r *subnetResource) Schema(ctx context.Context, _ resource.SchemaRequest, r
 			},
 			"address_pool": schema.StringAttribute{
 				Required: true,
-				MarkdownDescription: "URI of the regional AddressPool the CIDR is allocated from. " +
-					"Must resolve in the network's region.",
-				PlanModifiers: replaceString,
+				MarkdownDescription: "URI of the regional AddressPool the CIDR is allocated from. Must be an " +
+					"address pool's URI, as its `self_link` gives it, in the subnet's region. The platform also " +
+					"takes the older form with `compute` in place of `networking`, and changing one form to the " +
+					"other for the same pool records the new spelling without replacing the subnet. The platform " +
+					"refuses a bare pool id, so the plan refuses one for a new subnet or a move to another pool.",
+				PlanModifiers: []planmodifier.String{stringplanmodifier.RequiresReplaceIf(poolReplacesUnlessUnreported,
+					"replaces the subnet when it changes. A subnet a cluster made reports no pool, so after "+
+						"importing one the first apply records the configured value without replacing anything",
+					"replaces the subnet when it changes. A subnet a cluster made reports no pool, so after "+
+						"importing one the first apply records the configured value without replacing anything")},
 			},
 			"prefix_length": schema.Int64Attribute{
 				Required: true,
@@ -172,7 +179,8 @@ func (r *subnetResource) Schema(ctx context.Context, _ resource.SchemaRequest, r
 				Computed: true,
 				Default:  booldefault.StaticBool(false),
 				MarkdownDescription: "Ask the platform to populate `gateway` with the last usable " +
-					"host address. Only takes effect when the AddressPool is routable.",
+					"host address. Only takes effect when the AddressPool is routable, and the plan warns " +
+					"when it is set for a pool that isn't.",
 				PlanModifiers: []planmodifier.Bool{boolplanmodifier.RequiresReplaceIf(replaceUnlessUnrecorded,
 					"replaces the subnet when it changes. The platform doesn't report it, so after "+
 						"importing a subnet on a pool that isn't routable the provider can't tell what it "+
@@ -274,6 +282,7 @@ func (r *subnetResource) ModifyPlan(ctx context.Context, req resource.ModifyPlan
 	if resp.Diagnostics.HasError() {
 		return
 	}
+	refuseBareAddressPool(ctx, req, resp)
 	checkSubnetFitsPool(ctx, r.meta, req, resp)
 	if resp.Diagnostics.HasError() {
 		return
@@ -448,6 +457,26 @@ func (r *subnetResource) Update(ctx context.Context, req resource.UpdateRequest,
 		return
 	}
 	resp.Diagnostics.Append(resp.State.Set(ctx, &next)...)
+}
+
+// poolReplacesUnlessUnreported is RequiresReplace for `address_pool`, except
+// over a null in state: API v1.3.0 reports no pool on a subnet a cluster made,
+// so an import of one records none, and the first apply takes the configured
+// value instead of planning to replace a subnet nobody can replace.
+//
+// The two URI forms of one pool, the networking path and the compute alias,
+// are the same pool, so moving between them records the new spelling in
+// place.
+func poolReplacesUnlessUnreported(ctx context.Context, req planmodifier.StringRequest, resp *stringplanmodifier.RequiresReplaceIfFuncResponse) {
+	// The provider's region fills an unset one later in the plan, so the
+	// region state holds stands in: a change of region replaces the subnet
+	// anyway.
+	var region types.String
+	resp.Diagnostics.Append(req.Plan.GetAttribute(ctx, path.Root("region"), &region)...)
+	if region.IsUnknown() || region.IsNull() {
+		resp.Diagnostics.Append(req.State.GetAttribute(ctx, path.Root("region"), &region)...)
+	}
+	resp.RequiresReplace = !req.StateValue.IsNull() && !heldPoolKept(req.StateValue, req.PlanValue, region)
 }
 
 // replaceUnlessUnrecorded is RequiresReplace for a value the API does not
@@ -734,11 +763,11 @@ func subnetStateFrom(ctx context.Context, s k0rdent.Subnet, network string, prio
 // create waits for it. One `deleting` or `failed` doesn't, and its refusal is
 // reported. A reference this can't read as a pool's names nothing to wait on.
 func (r *subnetResource) dependencies(pool string) []dependency {
-	p, ok := addressPoolRoute.params(pool)
+	// Either URI form: the compute/ alias names the same pool.
+	region, id, ok := addressPoolRef(pool, types.StringNull())
 	if !ok {
 		return nil
 	}
-	region, id := p["region"], p["id"]
 	read := func(ctx context.Context) (*k0rdent.AddressPool, *http.Response, []byte, error) {
 		got, err := r.meta.Client.GetAddressPoolWithResponse(ctx, region, id)
 		if err != nil {

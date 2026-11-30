@@ -13,7 +13,7 @@ import (
 func TestASecondBindingWhileUpdatingIs409InUse(t *testing.T) {
 	s := newState()
 	clusterInP(t, s)
-	vpc := map[string]string{"id": "vpc-c"}
+	vpc := map[string]string{"id": vpcOf(t, s, "p", "c")}
 	settleIn(t, s.getVPC, "p", vpc)
 
 	if code, out := in(t, s.setVPCSecurityGroups, http.MethodPost, "r", "p", vpc, `{"securityGroups":[]}`); code != http.StatusAccepted {

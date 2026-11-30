@@ -30,8 +30,9 @@ import (
 // object the provider manages has an id and not every one has a display name.
 // A webhook subscription's id is the platform's to choose, so for one the
 // marker is in its endpoint URL.
-// The VPC binding has neither of its own, and churns through the cluster that
-// owns the VPC, whose id the VPC's carries.
+// The VPC binding has neither of its own. A VPC's id is generated, as API
+// v1.3.0 generates it, so a VPC churns when a security group bound to it
+// carries the marker.
 const churnsOnEveryRead = "fake-churns"
 
 // churning wraps the routes and varies every GET answer that names a marked
@@ -98,7 +99,7 @@ func churnWalk(v any, read int64) bool {
 	found := false
 	switch v := v.(type) {
 	case map[string]any:
-		if id, ok := v["id"].(string); ok && strings.Contains(id, churnsOnEveryRead) {
+		if id, ok := v["id"].(string); ok && (strings.Contains(id, churnsOnEveryRead) || bindsAChurningGroup(v)) {
 			churnObject(v, read)
 			found = true
 		} else if owner, ok := v["serviceAccountId"].(string); ok && strings.Contains(owner, churnsOnEveryRead) {
@@ -122,6 +123,23 @@ func churnWalk(v any, read int64) bool {
 		}
 	}
 	return found
+}
+
+// bindsAChurningGroup reports a VPC with a marked security group bound to it.
+func bindsAChurningGroup(obj map[string]any) bool {
+	if _, isVPC := obj["ownerKind"]; !isVPC {
+		return false
+	}
+	groups, ok := obj["securityGroups"].([]any)
+	if !ok {
+		return false
+	}
+	for _, g := range groups {
+		if id, ok := g.(string); ok && strings.Contains(id, churnsOnEveryRead) {
+			return true
+		}
+	}
+	return false
 }
 
 // churnEpoch is fixedTime as a time, the instant churned timestamps count from.

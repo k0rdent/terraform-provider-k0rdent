@@ -13,13 +13,14 @@ resource "k0rdent_network" "training" {
     mtu          = 9000
     dns_servers  = ["10.0.0.2", "10.0.0.3"]
 
-    # "auto" lets the platform pick. The chosen id is in `vlan_id_resolved`.
+    # "auto" lets the platform pick. `vlan_id_resolved` holds what the
+    # platform reports: "auto" until it reports a number.
     vlan_id = "auto"
   }
 }
 
-# An InfiniBand fabric. Without `pkey`, the platform picks one and reports it
-# in `pkey_allocated`.
+# An InfiniBand fabric. Without `pkey`, the platform may pick one, and
+# `pkey_allocated` holds whatever PKey it reports.
 resource "k0rdent_network" "gpu_interconnect" {
   id = "gpu-interconnect"
 

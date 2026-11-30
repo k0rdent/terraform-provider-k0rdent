@@ -97,7 +97,7 @@ func (d *networkDataSource) Schema(_ context.Context, _ datasource.SchemaRequest
 			"subnet.\n\n" +
 			"The fabric-specific values are flattened rather than nested by kind, because a reader " +
 			"is asking what this network resolved to rather than declaring which kind to build. " +
-			"`vlan_id` here is always what the platform allocated.",
+			"`vlan_id` here is the VLAN as the platform reports it.",
 		Attributes: map[string]schema.Attribute{
 			"id":      schema.StringAttribute{Required: true, MarkdownDescription: "The network's name.", Validators: []validator.String{urlSafeIdentifier{}}},
 			"region":  dataSourceRegionAttribute(),
@@ -128,14 +128,16 @@ func (d *networkDataSource) Schema(_ context.Context, _ datasource.SchemaRequest
 			"self_link":     schema.StringAttribute{Computed: true, MarkdownDescription: "Platform-defined reference to this object."},
 			"vlan_id": schema.StringAttribute{
 				Computed: true,
-				MarkdownDescription: "The VLAN the platform allocated, on an EVPN network. Never " +
-					"`auto`: this is the resolved value, not the request.",
+				MarkdownDescription: "The VLAN as the platform reports it, on an EVPN network. For " +
+					"one created with `auto` that's `auto` until the platform reports a number, which " +
+					"API v1.3.0 never does, since it reads back the request unchanged.",
 			},
 			"mtu":       schema.Int64Attribute{Computed: true, MarkdownDescription: "MTU, on an EVPN network."},
 			"partition": schema.StringAttribute{Computed: true, MarkdownDescription: "Partition, on an InfiniBand network."},
 			"pkey": schema.StringAttribute{
-				Computed:            true,
-				MarkdownDescription: "The partition key the platform allocated, on an InfiniBand network.",
+				Computed: true,
+				MarkdownDescription: "The partition key the platform reports, on an InfiniBand network. " +
+					"API v1.3.0 reports the one the network was created with, and null when none was asked for.",
 			},
 		},
 	}

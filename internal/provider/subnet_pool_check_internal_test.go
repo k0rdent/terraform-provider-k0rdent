@@ -120,7 +120,7 @@ func TestASubnetItsPoolCannotGiveIsRefusedAtPlan(t *testing.T) {
 		{"a prefix still bounds a pool with no range", "unbound", 4, []string{"larger than any prefix", "a /8"}},
 		{"a lone minimum", "only-min", 16, []string{"/20 or smaller", "to 20 or more"}},
 		{"a pool that can't be read is left to the platform", "missing", 24, nil},
-		{"a bare id in the subnet's region", "tenant", 12, []string{"between 16 and 28"}},
+		{"a bare id is refused before its size is read", "tenant", 12, []string{"isn't the URI of an address pool"}},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

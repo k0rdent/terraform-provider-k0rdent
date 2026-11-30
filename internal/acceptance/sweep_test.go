@@ -1079,14 +1079,14 @@ resource %[5]q "keep" {
 
 resource %[6]q "acc" {
   id         = "acc-sweep-peering"
-  vpc        = "vpc-acc-sweep-cluster"
+  vpc        = %[5]s.acc.vpc
   remote_vpc = %[13]q
   depends_on = [%[5]s.acc]
 }
 
 resource %[6]q "keep" {
   id         = "keep-sweep-peering"
-  vpc        = "vpc-keep-sweep-cluster"
+  vpc        = %[5]s.keep.vpc
   remote_vpc = %[13]q
   depends_on = [%[5]s.keep]
 }
@@ -1199,7 +1199,8 @@ var sweepPaths = map[bool][]string{
 		"/v1/regions/us-texas-1/projects/demo/networking/networks/keep-sweep-net",
 		"/v1/regions/us-texas-1/projects/demo/networking/security-groups/keep-sweep-sg",
 		"/v1/regions/us-texas-1/projects/demo/compute/clusters/keep-sweep-cluster",
-		"/v1/regions/us-texas-1/projects/demo/networking/vpcs/vpc-keep-sweep-cluster/peerings/keep-sweep-peering",
+		// The cluster's VPC id is generated, so checkSwept fills it in.
+		"/v1/regions/us-texas-1/projects/demo/networking/vpcs/" + ownedVPCToken + "/peerings/keep-sweep-peering",
 		"/v1/regions/us-texas-1/projects/demo/storage/file-stores/keep-sweep-store",
 	},
 }
@@ -1312,8 +1313,13 @@ func makeInnerNetwork(id string) error {
 func checkSwept() resource.TestCheckFunc {
 	return func(*terraform.State) error {
 		var errs []error
+		keptVPC, err := ownedVPC("demo", "cluster", "keep-sweep-cluster")
+		if err != nil {
+			return err
+		}
 		for swept, paths := range sweepPaths {
 			for _, path := range paths {
+				path = strings.ReplaceAll(path, ownedVPCToken, keptVPC)
 				code, _, err := readFakeStore(path)
 				switch {
 				case err != nil:

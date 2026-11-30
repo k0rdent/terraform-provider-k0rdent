@@ -22,7 +22,9 @@ The reference can be a full URL or a path. Both are accepted.
 ### 2. A network's automatic VLAN id is chosen during the apply
 
 With `evpn.vlan_id = "auto"`, the platform picks the VLAN. The plan shows
-`"auto"`, and the chosen id is in `vlan_id_resolved` afterwards.
+`"auto"`, and `vlan_id_resolved` holds what the platform reports afterwards:
+`"auto"` until it reports a number. API v1.3.0 reports the VLAN back as
+`"auto"`, as it was asked for, and never the id it chose.
 
 ### 3. An id you leave out is generated during the apply
 

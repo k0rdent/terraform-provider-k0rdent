@@ -23,6 +23,10 @@ var (
 	vpcsAddr    = "data." + vpcsType + ".all"
 )
 
+// vlanResolves in a network's display name has the fake answer
+// `vlan_id = "auto"` with VLAN 4001.
+const vlanResolves = "fake-vlan-resolves"
+
 func evpnConfig(name, displayName string) string {
 	return fmt.Sprintf(`
 resource %q "test" {
@@ -51,10 +55,9 @@ resource %q "test" {
 `, subnetType, name, networkType)
 }
 
-// The VLAN is the point of this test. `vlan_id = "auto"` is answered with a
-// concrete id, so a provider that wrote the response back into the configured
-// attribute would propose replacing the network on the second plan. The
-// PlanOnly step is what catches that.
+// The VLAN is the point of this test. The platform keeps `vlan.id` as the
+// create sent it, so `"auto"` reads back as `"auto"`, and `vlan_id_resolved`
+// reports it as it is.
 func TestAccNetworkEVPN(t *testing.T) {
 	t.Parallel()
 	const name = "acc-fabric"
@@ -71,7 +74,7 @@ func TestAccNetworkEVPN(t *testing.T) {
 					resource.TestCheckResourceAttr(networkAddr, "region", "us-texas-1"),
 					resource.TestCheckResourceAttr(networkAddr, "project", "demo"),
 					resource.TestCheckResourceAttr(networkAddr, "evpn.vlan_id", "auto"),
-					resource.TestCheckResourceAttr(networkAddr, "evpn.vlan_id_resolved", "4001"),
+					resource.TestCheckResourceAttr(networkAddr, "evpn.vlan_id_resolved", "auto"),
 				),
 			},
 			{
@@ -89,8 +92,37 @@ func TestAccNetworkEVPN(t *testing.T) {
 				ImportState:       true,
 				ImportStateId:     "us-texas-1/demo/" + name,
 				ImportStateVerify: true,
+			},
+		},
+	})
+}
+
+// A platform may answer `vlan_id = "auto"` with the id it picked. A provider
+// that wrote that into the configured attribute would propose replacing the
+// network on the second plan, and the PlanOnly step is what catches that.
+func TestAccNetworkEVPNResolvedVLAN(t *testing.T) {
+	t.Parallel()
+	const name = "acc-fabric-resolved"
+	resource.Test(t, resource.TestCase{
+		ProtoV6ProviderFactories: protoV6,
+		CheckDestroy:             checkGone(networkType, networkPath),
+		Steps: []resource.TestStep{
+			{
+				Config: evpnConfig(name, vlanResolves),
+				Check: resource.ComposeAggregateTestCheckFunc(
+					resource.TestCheckResourceAttr(networkAddr, "evpn.vlan_id", "auto"),
+					resource.TestCheckResourceAttr(networkAddr, "evpn.vlan_id_resolved", "4001"),
+				),
+			},
+			{Config: evpnConfig(name, vlanResolves), PlanOnly: true},
+			{
+				Config:            evpnConfig(name, vlanResolves),
+				ResourceName:      networkAddr,
+				ImportState:       true,
+				ImportStateId:     "us-texas-1/demo/" + name,
+				ImportStateVerify: true,
 				// An import has no configured vlan_id, so it adopts the one the
-				// platform resolved "auto" to. Every other attribute, including
+				// platform reports. Every other attribute, including
 				// vlan_id_resolved, has to match.
 				ImportStateVerifyIgnore: []string{"evpn.vlan_id"},
 			},
@@ -98,9 +130,49 @@ func TestAccNetworkEVPN(t *testing.T) {
 	})
 }
 
+// The platform reports the PKey the create asked for, so it lands in both
+// `pkey` and `pkey_allocated`, and one never asked for leaves both null.
 func TestAccNetworkInfiniBand(t *testing.T) {
 	t.Parallel()
 	const name = "acc-ib"
+	config := func(pkey string) string {
+		return fmt.Sprintf(`
+resource %q "test" {
+  id = %q
+  infiniband = {
+    partition = "training"
+    %s
+  }
+}
+`, networkType, name, pkey)
+	}
+
+	resource.Test(t, resource.TestCase{
+		ProtoV6ProviderFactories: protoV6,
+		CheckDestroy:             checkGone(networkType, networkPath),
+		Steps: []resource.TestStep{
+			{
+				Config: config(`pkey = "0x10"`),
+				Check: resource.ComposeAggregateTestCheckFunc(
+					resource.TestCheckResourceAttr(networkAddr, "type", "infiniband"),
+					resource.TestCheckResourceAttr(networkAddr, "infiniband.pkey", "0x10"),
+					resource.TestCheckResourceAttr(networkAddr, "infiniband.pkey_allocated", "0x10"),
+				),
+			},
+			{Config: config(`pkey = "0x10"`), PlanOnly: true},
+			// The platform holds 0x10, so another PKey is another network.
+			{
+				Config:      config(`pkey = "0x20"`),
+				PlanOnly:    true,
+				ExpectError: refusal("infiniband", "network"),
+			},
+		},
+	})
+}
+
+func TestAccNetworkInfiniBandWithoutAPKey(t *testing.T) {
+	t.Parallel()
+	const name = "acc-ib-nopkey"
 	config := fmt.Sprintf(`
 resource %q "test" {
   id = %q
@@ -117,16 +189,11 @@ resource %q "test" {
 			{
 				Config: config,
 				Check: resource.ComposeAggregateTestCheckFunc(
-					resource.TestCheckResourceAttr(networkAddr, "type", "infiniband"),
-					// Allocated by the platform, not asked for. It has to land
-					// somewhere other than `pkey`, or the next plan replaces.
-					resource.TestCheckResourceAttr(networkAddr, "infiniband.pkey_allocated", "0x8001"),
+					resource.TestCheckNoResourceAttr(networkAddr, "infiniband.pkey"),
+					resource.TestCheckNoResourceAttr(networkAddr, "infiniband.pkey_allocated"),
 				),
 			},
-			{
-				Config:   config,
-				PlanOnly: true,
-			},
+			{Config: config, PlanOnly: true},
 		},
 	})
 }
@@ -218,11 +285,14 @@ data %q "all" {
 			{
 				Config: config,
 				Check: resource.ComposeAggregateTestCheckFunc(
-					resource.TestCheckResourceAttr(vpcsAddr, "vpcs.0.id", "vpc-"+name),
+					// The id the platform generated, which the cluster reports.
+					resource.TestCheckResourceAttrPair(vpcsAddr, "vpcs.0.id", clusterType+".test", "vpc"),
 					resource.TestCheckResourceAttr(vpcsAddr, "vpcs.0.owner_kind", "cluster"),
 					resource.TestCheckResourceAttr(vpcsAddr, "vpcs.0.backend", "nico"),
 					// The default binding is always reported, never an empty list.
-					resource.TestCheckResourceAttrWith(vpcsAddr, "vpcs.0.security_groups.0", isDefaultGroupOf(project, "vpc-"+name)),
+					withVPCOf(clusterType+".test", func(vpc string) resource.TestCheckFunc {
+						return resource.TestCheckResourceAttrWith(vpcsAddr, "vpcs.0.security_groups.0", isDefaultGroupOf(project, vpc))
+					}),
 				),
 			},
 		}),
@@ -250,7 +320,7 @@ resource %q "test" {
 		Steps: stepsInProject(project, []resource.TestStep{
 			{
 				Config: config(1),
-				Check:  resource.TestCheckResourceAttr(clusterType+".test", "vpc", "vpc-"+name),
+				Check:  resource.TestMatchResourceAttr(clusterType+".test", "vpc", generatedVPCID),
 			},
 			{
 				Config: config(2),
@@ -278,9 +348,8 @@ import {
 }
 
 // An import has no configured value to keep, so the read records what the
-// platform reports. `vlan_id = "auto"` comes back as the allocated id, which
-// satisfies it, so the import plans no change at all, not a replacement or an
-// update.
+// platform reports. `vlan_id = "auto"` comes back as `"auto"`, which matches,
+// so the import plans no change at all, not a replacement or an update.
 func TestAccNetworkImportDoesNotReplace(t *testing.T) {
 	t.Parallel()
 	const name = "acc-adopt-evpn"
@@ -296,10 +365,13 @@ func TestAccNetworkImportDoesNotReplace(t *testing.T) {
 				ConfigPlanChecks: resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{
 					plancheck.ExpectResourceAction(networkAddr, plancheck.ResourceActionNoop),
 				}},
-				Check: resource.TestCheckResourceAttr(networkAddr, "evpn.vlan_id", "4001"),
+				Check: resource.ComposeAggregateTestCheckFunc(
+					resource.TestCheckResourceAttr(networkAddr, "evpn.vlan_id", "auto"),
+					resource.TestCheckResourceAttr(networkAddr, "evpn.vlan_id_resolved", "auto"),
+				),
 			},
 			{Config: evpnConfig(name, "a"), PlanOnly: true},
-			// A named id other than the allocated one is still a replacement.
+			// A named id is a replacement: nothing says the platform picked it.
 			{
 				Config:      strings.Replace(evpnConfig(name, "a"), `vlan_id      = "auto"`, `vlan_id      = "4002"`, 1),
 				PlanOnly:    true,
@@ -309,8 +381,38 @@ func TestAccNetworkImportDoesNotReplace(t *testing.T) {
 	})
 }
 
-// NICo ignores a requested PKey, so an imported InfiniBand network reports the
-// partition's own and the configured one never matches it.
+// On a platform that reports the VLAN it picked for `"auto"`, the import
+// records that id, which `"auto"` is satisfied by, so it plans no change.
+func TestAccNetworkImportOfAResolvedVLANDoesNotReplace(t *testing.T) {
+	t.Parallel()
+	const name = "acc-adopt-evpn-resolved"
+	seed := strings.Replace(evpnConfig(name, vlanResolves), `"test"`, `"seed"`, 1)
+	adopted := adopt(evpnConfig(name, vlanResolves), networkType, "us-texas-1/demo/"+name)
+	resource.Test(t, resource.TestCase{
+		ProtoV6ProviderFactories: protoV6,
+		CheckDestroy:             checkGone(networkType, networkPath),
+		Steps: []resource.TestStep{
+			{Config: seed},
+			{
+				Config: adopted,
+				ConfigPlanChecks: resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{
+					plancheck.ExpectResourceAction(networkAddr, plancheck.ResourceActionNoop),
+				}},
+				Check: resource.TestCheckResourceAttr(networkAddr, "evpn.vlan_id", "4001"),
+			},
+			{Config: evpnConfig(name, vlanResolves), PlanOnly: true},
+			// A named id other than the allocated one is still a replacement.
+			{
+				Config:      strings.Replace(evpnConfig(name, vlanResolves), `vlan_id      = "auto"`, `vlan_id      = "4002"`, 1),
+				PlanOnly:    true,
+				ExpectError: regexp.MustCompile("Changing `evpn` would replace this network"),
+			},
+		},
+	})
+}
+
+// The platform reports the PKey the create asked for, so an import records it
+// and a configuration naming the same one plans no change.
 func TestAccNetworkInfiniBandImportDoesNotReplace(t *testing.T) {
 	t.Parallel()
 	const name = "acc-adopt-ib"
@@ -325,7 +427,7 @@ resource %q "test" {
 }
 `, networkType, name, pkey)
 	}
-	seed := strings.Replace(config(""), `"test"`, `"seed"`, 1)
+	seed := strings.Replace(config(`pkey = "0x10"`), `"test"`, `"seed"`, 1)
 	resource.Test(t, resource.TestCase{
 		ProtoV6ProviderFactories: protoV6,
 		CheckDestroy:             checkGone(networkType, networkPath),
@@ -334,15 +436,15 @@ resource %q "test" {
 			{
 				Config: adopt(config(`pkey = "0x10"`), networkType, "us-texas-1/demo/"+name),
 				ConfigPlanChecks: resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{
-					plancheck.ExpectResourceAction(networkAddr, plancheck.ResourceActionUpdate),
+					plancheck.ExpectResourceAction(networkAddr, plancheck.ResourceActionNoop),
 				}},
 				Check: resource.ComposeAggregateTestCheckFunc(
 					resource.TestCheckResourceAttr(networkAddr, "infiniband.pkey", "0x10"),
-					resource.TestCheckResourceAttr(networkAddr, "infiniband.pkey_allocated", "0x8001"),
+					resource.TestCheckResourceAttr(networkAddr, "infiniband.pkey_allocated", "0x10"),
 				),
 			},
 			{Config: config(`pkey = "0x10"`), PlanOnly: true},
-			// Once recorded, a changed PKey is a real request again.
+			// A changed PKey is a real request.
 			{
 				Config: permitReplace(config(`pkey = "0x20"`), networkType),
 				ConfigPlanChecks: resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{
@@ -490,7 +592,8 @@ func TestAccSubnetTimeoutsChangeInPlace(t *testing.T) {
 }
 
 // An import that plans no change must not leave anything behind that later
-// swallows a real change.
+// swallows a real change. A network made with no PKey holds none, so adding
+// one asks for a network the platform doesn't have.
 func TestAccNetworkChangeAfterQuietImportReplaces(t *testing.T) {
 	t.Parallel()
 	const name = "acc-quiet-ib"
@@ -511,13 +614,19 @@ resource %q "test" {
 		CheckDestroy:             checkGone(networkType, networkPath),
 		Steps: []resource.TestStep{
 			{Config: seed},
-			{Config: adopt(config(""), networkType, "us-texas-1/demo/"+name)},
+			{
+				Config: adopt(config(""), networkType, "us-texas-1/demo/"+name),
+				ConfigPlanChecks: resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{
+					plancheck.ExpectResourceAction(networkAddr, plancheck.ResourceActionNoop),
+				}},
+			},
 			{Config: config(""), PlanOnly: true},
 			{
 				Config: permitReplace(config(`pkey = "0x20"`), networkType),
 				ConfigPlanChecks: resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{
 					plancheck.ExpectResourceAction(networkAddr, plancheck.ResourceActionReplace),
 				}},
+				Check: resource.TestCheckResourceAttr(networkAddr, "infiniband.pkey_allocated", "0x20"),
 			},
 		},
 	})
@@ -585,7 +694,7 @@ func TestAccNetworkInfiniBandImportKeepsASetFlag(t *testing.T) {
 			{
 				Config: adopt(config, networkType, "us-texas-1/demo/"+name),
 				ConfigPlanChecks: resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{
-					plancheck.ExpectResourceAction(networkAddr, plancheck.ResourceActionUpdate),
+					plancheck.ExpectResourceAction(networkAddr, plancheck.ResourceActionNoop),
 				}},
 				Check: resource.TestCheckResourceAttr(networkAddr, "infiniband.ip_over_ib", "true"),
 			},
@@ -626,8 +735,8 @@ func TestAccNetworkInfiniBandImportWithoutIPOverIB(t *testing.T) {
 					}
 					t.Fatalf("%s is still %q after 20 reads", name, n.State)
 				},
-				// An update, not a replacement: the import records the
-				// reported PKey and nothing else changes.
+				// No change, not a replacement: everything the import reads
+				// matches the configuration.
 				Config: config("") + fmt.Sprintf(`
 import {
   to = %s
@@ -635,7 +744,7 @@ import {
 }
 `, networkAddr, name),
 				ConfigPlanChecks: resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{
-					plancheck.ExpectResourceAction(networkAddr, plancheck.ResourceActionUpdate),
+					plancheck.ExpectResourceAction(networkAddr, plancheck.ResourceActionNoop),
 				}},
 				Check: resource.TestCheckNoResourceAttr(networkAddr, "infiniband.ip_over_ib"),
 			},
@@ -768,14 +877,17 @@ func TestAccNetworkStopsOnAFailedOrUnrecognisedState(t *testing.T) {
 func TestAccNetworkRefusesToManageAClusterOwnedOne(t *testing.T) {
 	t.Parallel()
 	const cluster = "acc-owned-net"
-	owned := "vpc-" + cluster + "-net"
 
 	// Declared to match what the platform created, so that only the
-	// ownership guard can fail the second step.
+	// ownership guard can fail the second step. The network's id is
+	// generated, so it's found among the networks the cluster made, as a
+	// configuration would find it.
 	adoption := func(displayName string) string {
 		return clusterConfig(cluster, 1) + fmt.Sprintf(`
+data %q "all" {}
+
 resource %q "adopted" {
-  id           = %q
+  id           = one([for n in data.%s.all.networks : n.id if n.cluster_id == %s.test.uid])
   display_name = %q
   evpn = {
     service_type = "l2vpn"
@@ -783,7 +895,7 @@ resource %q "adopted" {
   }
   depends_on = [%s.test]
 }
-`, networkType, owned, displayName, clusterType)
+`, networksType, networkType, networksType, clusterType, displayName, clusterType)
 	}
 
 	resource.Test(t, resource.TestCase{
@@ -795,10 +907,13 @@ resource %q "adopted" {
 				Config: clusterConfig(cluster, 1),
 			},
 			{
-				Config:             adoption("cluster network"),
-				ResourceName:       networkType + ".adopted",
-				ImportState:        true,
-				ImportStateId:      "us-texas-1/demo/" + owned,
+				Config:       adoption("cluster network"),
+				ResourceName: networkType + ".adopted",
+				ImportState:  true,
+				ImportStateIdFunc: func(s *terraform.State) (string, error) {
+					network, _ := vpcNetwork(t, "demo", s.RootModule().Resources[clusterType+".test"].Primary.Attributes["vpc"])
+					return "us-texas-1/demo/" + network, nil
+				},
 				ImportStatePersist: true,
 				ImportStateVerify:  false,
 			},
@@ -1011,5 +1126,44 @@ import {
 				},
 			})
 		})
+	}
+}
+
+// A configuration from before this provider interpolates the VLAN as a
+// string, as the walkthroughs did. It has to keep planning, and a destroy has
+// to go through, with what the platform reports for `"auto"`.
+func TestAccNetworkVLANInterpolatesAsAString(t *testing.T) {
+	t.Parallel()
+	const name = "acc-vlan-string"
+	config := evpnConfig(name, "acceptance") + fmt.Sprintf(`
+data %q "read" {
+  id         = %s.test.id
+}
+
+output "vlan" {
+  value = "vlan-${%s.test.evpn.vlan_id_resolved}"
+}
+
+output "read_vlan" {
+  value = "vlan-${data.%s.read.vlan_id}"
+}
+`, networkType, networkType, networkType, networkType)
+	c := newCLIRun(t)
+	c.write(config)
+	if out, ok := c.run("apply", "-auto-approve"); !ok {
+		t.Fatalf("the apply failed:\n%s", out)
+	}
+	if out, code := c.runCode("plan", "-detailed-exitcode"); code != 0 {
+		t.Errorf("the plan after it exits %d, want 0:\n%s", code, out)
+	}
+	if out, code := c.runCode("plan", "-destroy", "-detailed-exitcode"); code == 1 {
+		t.Errorf("the destroy plan failed:\n%s", out)
+	}
+	out, ok := c.run("output", "-raw", "vlan")
+	if !ok || out != "vlan-auto" {
+		t.Errorf("output vlan = %q, want vlan-auto", out)
+	}
+	if out, ok := c.run("destroy", "-auto-approve"); !ok {
+		t.Errorf("the destroy failed:\n%s", out)
 	}
 }

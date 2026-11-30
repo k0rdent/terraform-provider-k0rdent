@@ -2,6 +2,7 @@ package main
 
 import (
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
 	"net/http"
@@ -31,7 +32,7 @@ type fakeNetwork struct {
 	mtu         *int
 	dhcpEnabled *bool
 	dnsServers  *[]string
-	vlanID      string // as resolved, never "auto"
+	vlanID      string // as the create sent it, "auto" included, or "" for none
 
 	// InfiniBand
 	partition string
@@ -71,6 +72,7 @@ type fakeVPC struct {
 	owner          string
 	ownerKind      string
 	ownerUID       string
+	schemaEntry    string // the network schema's vpcs[] entry it was made for
 	backend        string // "nico" carries security groups; "ufo" answers 409
 	securityGroups []string
 	// defaultGroup is the id of the VPC's own default security group, which
@@ -83,8 +85,19 @@ type fakeVPC struct {
 // vpcForOwner is how a VPC comes into being. There is no create operation: the
 // cluster and instance-group workflows make one, which is exactly why
 // the provider exposes VPCs as a data source and not a resource.
-func (o *objects) vpcForOwner(ownerKind, ownerID, ownerUID string) {
-	vpc := "vpc-" + ownerID
+//
+// The id is generated, as API v1.3.0 generates it, and never carries the
+// owner's id: the owner is linked only by `ownerKind` and `ownerId`, the
+// owner's uid. A provider or a test that built `vpc-<cluster id>` would pass
+// against a fake that named it so and fail on a platform. See vpcIDFor.
+//
+// API v1.3.0 makes one VPC per `vpcs[]` entry in the owner's network schema
+// and keys it by owner kind, owner uid and that entry
+// (services/compute/db/queries/vpcs.sql, the VPC upsert). Every cluster type
+// the fake serves has one entry, fabric, so an owner gets one VPC, found the
+// same way.
+func (o *objects) vpcForOwner(ownerKind, ownerID, ownerUID string) *fakeVPC {
+	vpc := vpcIDFor(ownerKind, ownerUID, ownerVPCEntry)
 	// The fabric backend, which used to be the constant "nico" for every VPC.
 	// Only a `nico` VPC can carry security groups, the provider has a dedicated
 	// 409 handler that says so, and with one backend in the fake that handler
@@ -95,7 +108,7 @@ func (o *objects) vpcForOwner(ownerKind, ownerID, ownerUID string) {
 	}
 	v := &fakeVPC{
 		id: vpc, uid: uidFor(o.scope, "vpc", vpc), backend: backend,
-		owner: ownerID, ownerKind: ownerKind, ownerUID: ownerUID,
+		owner: ownerID, ownerKind: ownerKind, ownerUID: ownerUID, schemaEntry: ownerVPCEntry,
 		securityGroups: []string{}, state: "active",
 	}
 	o.vpcs[at{id: vpc}] = v
@@ -104,17 +117,21 @@ func (o *objects) vpcForOwner(ownerKind, ownerID, ownerUID string) {
 	// asks for a VPC with none. Both are the platform's, not the tenant's, and
 	// the tenant API answers 409 to any write.
 	var prefixes []string
+	// Their ids are generated apart from the VPC's, as API v1.3.0 generates
+	// them (services/compute/internal/service/network.go,
+	// subnet_cluster_owned.go), and their clusterId is the owner's uid.
 	if !strings.Contains(ownerID, noSubnetsMarker) {
-		o.networks[at{id: vpc + "-net"}] = &fakeNetwork{
-			id: vpc + "-net", uid: o.newUID("network", vpc+"-net"),
+		network, subnet := generatedID("net", vpc+"/cluster-net"), generatedID("sn", vpc+"/cluster-subnet")
+		o.networks[at{id: network}] = &fakeNetwork{
+			id: network, uid: o.newUID("network", network),
 			kind: "evpn", serviceType: "l2vpn", vlanID: "4002",
-			clusterID: ownerID, vpc: ufoCRName(vpc), schemaEntryID: "cluster-net",
+			clusterID: ownerUID, vpc: ufoCRName(vpc), schemaEntryID: "cluster-net",
 			state: "active", displayName: ptr("cluster network"),
 		}
-		o.subnets[at{vpc + "-net", vpc + "-net-sub"}] = &fakeSubnet{
-			id: vpc + "-net-sub", uid: o.newUID("subnet", vpc+"-net/"+vpc+"-net-sub"), network: vpc + "-net",
-			addressPool: "pool-routable", prefixLength: 24,
-			cidr: "10.90.0.0/24", clusterID: ownerID, schemaEntryID: "cluster-subnet", state: "active",
+		o.subnets[at{network, subnet}] = &fakeSubnet{
+			id: subnet, uid: o.newUID("subnet", network+"/"+subnet), network: network,
+			prefixLength: 24,
+			cidr:         "10.90.0.0/24", clusterID: ownerUID, schemaEntryID: "cluster-subnet", state: "active",
 			displayName: ptr("cluster subnet"),
 		}
 		prefixes = append(prefixes, "10.90.0.0/24")
@@ -122,16 +139,72 @@ func (o *objects) vpcForOwner(ownerKind, ownerID, ownerUID string) {
 
 	// The contract: "Only VPCs on the `nico` fabric backend get one."
 	if backend != "nico" {
-		return
+		return v
 	}
 	g := defaultGroup(v, prefixes)
 	if g == nil {
-		return
+		return v
 	}
 	g.uid = o.newUID("security group", g.id)
 	o.groupsSec[at{id: g.id}] = g
 	v.defaultGroup = g.id
 	v.securityGroups = []string{g.id}
+	return v
+}
+
+// ownerVPCEntry is the one `vpcs[]` entry in every network schema the fake
+// serves, named as API v1.3.0's seed cluster type names it.
+const ownerVPCEntry = "fabric"
+
+// vpcIDFor is the id of the VPC an owner's workflow makes for a schema entry:
+// `vpc-` and 26 characters of lowercase Crockford base32, the form API v1.3.0
+// answers on kind (`vpc-4xgsy7236e8rp8epvwrn18tbxr`). The platform's is
+// random. This one is a hash of the owner's uid and the entry, so a run reads
+// the same id every time, and an owner made again under the same id, which
+// gets a new uid, gets a new VPC.
+func vpcIDFor(ownerKind, ownerUID, entry string) string {
+	return generatedID("vpc", ownerKind+"/"+ownerUID+"/"+entry)
+}
+
+// generatedID is prefix, a dash and 26 characters of lowercase Crockford
+// base32 hashed from seed: the shape of the ids API v1.3.0 generates for the
+// VPCs, networks (`net-`) and subnets (`sn-`) a cluster's workflow makes.
+func generatedID(prefix, seed string) string {
+	const alphabet = "0123456789abcdefghjkmnpqrstvwxyz"
+	sum := sha256.Sum256([]byte(seed))
+	// 26 characters of 5 bits each take 130 bits, read off the hash's first
+	// 17 bytes.
+	out := make([]byte, 26)
+	for i := range out {
+		bit := i * 5
+		v := (uint16(sum[bit/8])<<8 | uint16(sum[bit/8+1])) >> (11 - bit%8) & 0x1f
+		out[i] = alphabet[v]
+	}
+	return prefix + "-" + string(out)
+}
+
+// vpcOwnedBy is the VPC an owner's workflow made for a schema entry, found the
+// way the platform keys it: by `ownerKind`, the owner's uid and the entry.
+// It's nil when there is none.
+func (o *objects) vpcOwnedBy(ownerKind, ownerUID, entry string) *fakeVPC {
+	for _, v := range o.vpcs {
+		if v.ownerKind == ownerKind && v.ownerUID == ownerUID && v.schemaEntry == entry {
+			return v
+		}
+	}
+	return nil
+}
+
+// dropOwnedVPC takes away every VPC an owner's workflow made, with the
+// networks, subnets and default groups that came with them. The caller holds
+// s.mu.
+func (o *objects) dropOwnedVPC(ownerKind, ownerUID string) {
+	for _, v := range o.vpcs {
+		if v.ownerKind == ownerKind && v.ownerUID == ownerUID {
+			o.dropOwnerNetwork(v.id)
+			o.dropVPC(v.id)
+		}
+	}
 }
 
 // maxDefaultGroupPrefixes is the most distinct subnet prefixes a default
@@ -221,18 +294,18 @@ func (o *objects) dropVPC(id string) {
 // own subnets go. A tenant's can't be there, since createSubnet refuses one under
 // an owner's network. The caller holds s.mu.
 func (o *objects) dropOwnerNetwork(vpc string) {
-	network := vpc + "-net"
-	n, ok := o.networks[at{id: network}]
-	if !ok || n.clusterID == "" {
-		return
-	}
-	for k, sub := range o.subnets {
-		if k.parent == network && sub.clusterID != "" {
-			delete(o.subnets, k)
+	for key, n := range o.networks {
+		if n.clusterID == "" || n.vpc != ufoCRName(vpc) {
+			continue
 		}
-	}
-	if len(subnetKind.under(o, network)) == 0 {
-		delete(o.networks, at{id: network})
+		for k, sub := range o.subnets {
+			if k.parent == key.id && sub.clusterID != "" {
+				delete(o.subnets, k)
+			}
+		}
+		if len(subnetKind.under(o, key.id)) == 0 {
+			delete(o.networks, key)
+		}
 	}
 }
 
@@ -328,15 +401,19 @@ func (s *state) createNetwork(w http.ResponseWriter, r *http.Request) {
 	switch body.Type {
 	case "evpn":
 		n.serviceType = body.Evpn.Type
-		// ASSUMPTION: `vlan.id = "auto"` is **resolved to a concrete id** on
-		// write and never echoed back as "auto". The contract says `auto` lets
-		// the platform pick and says nothing about what a later read returns,
-		// and of the two readings this is the one that breaks a provider: a
-		// provider that writes the response into the same attribute the user
-		// configured proposes replacing the network on every subsequent plan.
-		n.vlanID = "4001"
-		if body.Vlan != nil && body.Vlan.ID != nil && *body.Vlan.ID != "auto" {
+		// API v1.3.0 stores the create request's fabric and never rewrites
+		// it, so `vlan.id` reads back as it was sent, `"auto"` included, on
+		// every landscape (services/compute/internal/service/network.go,
+		// CreateNetwork). The contract also lets a platform report the id it
+		// picked, so a display name carrying vlanResolves answers `"auto"`
+		// with 4001, which is the reading where a provider that wrote the
+		// response into the attribute the user configured would propose a
+		// replacement on every plan.
+		if body.Vlan != nil && body.Vlan.ID != nil {
 			n.vlanID = *body.Vlan.ID
+		}
+		if n.vlanID == "auto" && nameCarries(body.DisplayName, vlanResolves) {
+			n.vlanID = "4001"
 		}
 	case "infiniband":
 		if body.Infiniband != nil {
@@ -345,11 +422,13 @@ func (s *state) createNetwork(w http.ResponseWriter, r *http.Request) {
 			}
 			n.index0, n.ipOverIB = body.Infiniband.Index0, body.Infiniband.IPOverIB
 		}
-		// ASSUMPTION: an omitted PKey is allocated by the platform, and a
-		// supplied one is ignored in favour of the partition's own. The
-		// contract states both behaviours, UFO allocating and NICo ignoring, so
-		// a fake that echoed the request would model neither backend.
-		n.pkey = "0x8001"
+		// API v1.3.0 stores the PKey the create sent and reports it back
+		// unchanged, and reports none when none was sent, whichever backend
+		// serves the network: a backend that ignores it (NICo) or allocates
+		// one (UFO) does so out of the API's sight.
+		if body.Infiniband != nil && body.Infiniband.Pkey != nil {
+			n.pkey = *body.Infiniband.Pkey
+		}
 	case "nvlink":
 		if body.Nvlink != nil && body.Nvlink.Partition != nil {
 			n.partition = *body.Nvlink.Partition
@@ -497,6 +576,16 @@ func (s *state) createSubnet(w http.ResponseWriter, r *http.Request) {
 		fmt.Sprintf("network %q is cluster-provisioned and does not accept tenant subnets", network)) {
 		return
 	}
+	// API v1.3.0 takes only a pool's URI and refuses a bare id with this 422,
+	// once the network has passed its checks (services/compute/internal/service/subnet.go,
+	// CreateSubnet). It also refuses a pool in another region, which this
+	// fake's one-region pool catalog doesn't model.
+	if _, _, isURI := addressPoolURI(body.AddressPool); !isURI {
+		message := "validation: addressPool is not a valid AddressPool URI"
+		errorEnvelope(w, http.StatusUnprocessableEntity, "", message,
+			[]any{errorDetail{Reason: "INVALID_ARGUMENT", Message: message}})
+		return
+	}
 	id, ok := subnetKind.claim(s, w, o, network, body.ID)
 	if !ok {
 		return
@@ -641,7 +730,9 @@ func networkJSON(o *objects, n *fakeNetwork) map[string]any {
 	switch n.kind {
 	case "evpn":
 		out["evpn"] = map[string]any{"type": n.serviceType}
-		out["vlan"] = map[string]any{"id": n.vlanID}
+		if n.vlanID != "" {
+			out["vlan"] = map[string]any{"id": n.vlanID}
+		}
 		if n.mtu != nil {
 			out["mtu"] = *n.mtu
 		}
@@ -688,13 +779,18 @@ func subnetJSON(sub *fakeSubnet) map[string]any {
 	out := map[string]any{
 		"id":           sub.id,
 		"uid":          sub.uid,
-		"addressPool":  sub.addressPool,
 		"prefixLength": sub.prefixLength,
 		"state":        sub.state,
 		"network":      "/v1/networking/networks/" + sub.network,
 		"selfLink":     "/v1/networking/networks/" + sub.network + "/subnets/" + sub.id,
 		"createdAt":    fixedTime,
 		"updatedAt":    fixedTime,
+	}
+	// A subnet the cluster lifecycle made has no pool: API v1.3.0 stores
+	// none for it (services/compute/internal/service/subnet_cluster_owned.go),
+	// so the field is left out.
+	if sub.addressPool != "" {
+		out["addressPool"] = sub.addressPool
 	}
 	failureDetail(sub.state, out)
 	if sub.clusterID != "" {
@@ -849,9 +945,32 @@ func (s *state) listAddressPools(w http.ResponseWriter, r *http.Request) {
 // findAddressPool resolves the selfLink or the bare id a subnet was created
 // with. Both forms are accepted because the contract types the field as a URI
 // and the platform has been observed answering with a relative path.
+// addressPoolURI splits an address pool's URI into its region and id, as API
+// v1.3.0's parseAddressPoolURI does, under either path it accepts.
+func addressPoolURI(uri string) (region, id string, ok bool) {
+	rest, found := strings.CutPrefix(uri, "/v1/regions/")
+	if !found {
+		return "", "", false
+	}
+	for _, middle := range []string{"/networking/address-pools/", "/compute/address-pools/"} {
+		i := strings.Index(rest, middle)
+		if i <= 0 {
+			continue
+		}
+		region, id = rest[:i], rest[i+len(middle):]
+		if id == "" || strings.ContainsRune(region, '/') || strings.ContainsRune(id, '/') {
+			return "", "", false
+		}
+		return region, id, true
+	}
+	return "", "", false
+}
+
 func findAddressPool(ref string) (map[string]any, bool) {
+	// The deprecated compute/ form of a URI names the same pool.
+	_, id, isURI := addressPoolURI(ref)
 	for _, pool := range addressPools {
-		if pool["selfLink"] == ref || pool["id"] == ref {
+		if pool["selfLink"] == ref || pool["id"] == ref || isURI && pool["id"] == id {
 			return pool, true
 		}
 	}
@@ -1197,11 +1316,9 @@ func allocateInPool(prefix string, seq, length int) (cidr, last string) {
 
 // poolIsRoutable reads `routable` off the catalog entry a pool URI names.
 func poolIsRoutable(uri string) bool {
-	for _, pool := range addressPools {
-		if pool["selfLink"] == uri {
-			routable, ok := pool["routable"].(bool)
-			return ok && routable
-		}
+	if pool, ok := findAddressPool(uri); ok {
+		routable, ok := pool["routable"].(bool)
+		return ok && routable
 	}
 	return false
 }

@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"reflect"
+	"regexp"
 	"slices"
 	"sort"
 	"strings"
@@ -404,6 +405,9 @@ func TestAccWebhookSubscriptionPlansOnlyWhatMoves(t *testing.T) {
 // the way examples/walkthrough/full does it with every switch on, each
 // VPC also read through the data source as full/ reads it. remote names the
 // far side of the cluster's peering.
+// generatedVPCID is the form of a VPC id the platform generates.
+var generatedVPCID = regexp.MustCompile(`^vpc-[0-9a-hjkmnp-tv-z]{26}$`)
+
 func peeredOwnersConfig(cluster, group, remote string) string {
 	vpcData := provider.ResourceName("vpc")
 	return clusterConfig(cluster, 1) + instanceGroupConfig(group, 1) + fmt.Sprintf(`
@@ -460,9 +464,9 @@ func TestAccRenamingAPeeredClusterReplacesNoPeering(t *testing.T) {
 			{
 				Config: byID,
 				Check: resource.ComposeAggregateTestCheckFunc(
-					resource.TestCheckResourceAttr(to("to_hosts"), "remote_vpc", "vpc-"+group),
+					resource.TestCheckResourceAttrPair(to("to_hosts"), "remote_vpc", instanceGroupType+".test", "vpc"),
 					resource.TestCheckResourceAttr(to("to_hosts"), "state", "active"),
-					resource.TestCheckResourceAttr(to("to_cluster"), "remote_vpc", "vpc-"+cluster),
+					resource.TestCheckResourceAttrPair(to("to_cluster"), "remote_vpc", clusterType+".test", "vpc"),
 				),
 			},
 			{
@@ -471,9 +475,14 @@ func TestAccRenamingAPeeredClusterReplacesNoPeering(t *testing.T) {
 					plancheck.ExpectResourceAction(clusterAddr, plancheck.ResourceActionUpdate),
 					plancheck.ExpectResourceAction(to("to_hosts"), plancheck.ResourceActionNoop),
 					plancheck.ExpectResourceAction(to("to_cluster"), plancheck.ResourceActionNoop),
-					known(to("to_hosts"), "remote_vpc", knownvalue.StringExact("vpc-"+group)),
-					known(to("to_cluster"), "remote_vpc", knownvalue.StringExact("vpc-"+cluster)),
+					// Known at plan. Which VPC each one is, the Check says.
+					known(to("to_hosts"), "remote_vpc", knownvalue.StringRegexp(generatedVPCID)),
+					known(to("to_cluster"), "remote_vpc", knownvalue.StringRegexp(generatedVPCID)),
 				}},
+				Check: resource.ComposeAggregateTestCheckFunc(
+					resource.TestCheckResourceAttrPair(to("to_hosts"), "remote_vpc", instanceGroupType+".test", "vpc"),
+					resource.TestCheckResourceAttrPair(to("to_cluster"), "remote_vpc", clusterType+".test", "vpc"),
+				),
 			},
 			{
 				// The same VPC through its self_link: an update that sends
@@ -483,8 +492,10 @@ func TestAccRenamingAPeeredClusterReplacesNoPeering(t *testing.T) {
 					plancheck.ExpectResourceAction(to("to_hosts"), plancheck.ResourceActionUpdate),
 					plancheck.ExpectResourceAction(to("to_cluster"), plancheck.ResourceActionNoop),
 				}},
-				Check: resource.TestCheckResourceAttr(to("to_hosts"), "remote_vpc",
-					"/v1/regions/us-texas-1/projects/demo/networking/vpcs/vpc-"+group),
+				Check: withVPCOf(instanceGroupType+".test", func(vpc string) resource.TestCheckFunc {
+					return resource.TestCheckResourceAttr(to("to_hosts"), "remote_vpc",
+						"/v1/regions/us-texas-1/projects/demo/networking/vpcs/"+vpc)
+				}),
 			},
 			{
 				// And back to the id.

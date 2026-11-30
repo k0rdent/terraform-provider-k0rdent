@@ -7,7 +7,7 @@ description: |-
   Exactly one of evpn, infiniband or nvlink must be set, and it is the one that decides the network's type. Everything except display_name, description and tags is immutable: the API offers no way to change a fabric in place, so a change anywhere else replaces the network.
   Networks created by a cluster are not managed here. They carry a cluster_id, and the tenant API answers 409 to any write against them.
   Requires region and project on the provider.
-  What replaces it. Changing id, nvlink, project or region cannot be done in place and replaces the network. Some changes to evpn or infiniband replace it too, and the others are made in place. evpn: replaces the network unless the only difference is a vlan_id the allocated id satisfies. infiniband: replaces the network, except for a pkey an import could not record. A project is locked to one region, so a plan that changes region fails unless project changes with it, to a project in that region. allow_replace = true doesn't change that. A network carries the subnets and interfaces tenant workloads attach to, and a replacement deletes it and allocates a new fabric segment. So a plan that would replace it fails and names the attribute, unless allow_replace = true is set on the resource. Everything else changes in place.
+  What replaces it. Changing id, nvlink, project or region cannot be done in place and replaces the network. Some changes to evpn or infiniband replace it too, and the others are made in place. evpn: replaces the network unless the only difference is a vlan_id the allocated id satisfies. infiniband: replaces the network when the block changes. A pkey state never recorded is the one the platform reports. A project is locked to one region, so a plan that changes region fails unless project changes with it, to a project in that region. allow_replace = true doesn't change that. A network carries the subnets and interfaces tenant workloads attach to, and a replacement deletes it and allocates a new fabric segment. So a plan that would replace it fails and names the attribute, unless allow_replace = true is set on the resource. Everything else changes in place.
 ---
 
 # k0rdent_network (Resource)
@@ -20,7 +20,7 @@ Networks created by a cluster are not managed here. They carry a `cluster_id`, a
 
 Requires `region` and `project` on the provider.
 
-**What replaces it.** Changing `id`, `nvlink`, `project` or `region` cannot be done in place and replaces the network. Some changes to `evpn` or `infiniband` replace it too, and the others are made in place. `evpn`: replaces the network unless the only difference is a `vlan_id` the allocated id satisfies. `infiniband`: replaces the network, except for a `pkey` an import could not record. A project is locked to one region, so a plan that changes `region` fails unless `project` changes with it, to a project in that region. `allow_replace = true` doesn't change that. A network carries the subnets and interfaces tenant workloads attach to, and a replacement deletes it and allocates a new fabric segment. So a plan that would replace it fails and names the attribute, unless `allow_replace = true` is set on the resource. Everything else changes in place.
+**What replaces it.** Changing `id`, `nvlink`, `project` or `region` cannot be done in place and replaces the network. Some changes to `evpn` or `infiniband` replace it too, and the others are made in place. `evpn`: replaces the network unless the only difference is a `vlan_id` the allocated id satisfies. `infiniband`: replaces the network when the block changes. A `pkey` state never recorded is the one the platform reports. A project is locked to one region, so a plan that changes `region` fails unless `project` changes with it, to a project in that region. `allow_replace = true` doesn't change that. A network carries the subnets and interfaces tenant workloads attach to, and a replacement deletes it and allocates a new fabric segment. So a plan that would replace it fails and names the attribute, unless `allow_replace = true` is set on the resource. Everything else changes in place.
 
 ## Example Usage
 
@@ -40,13 +40,14 @@ resource "k0rdent_network" "training" {
     mtu          = 9000
     dns_servers  = ["10.0.0.2", "10.0.0.3"]
 
-    # "auto" lets the platform pick. The chosen id is in `vlan_id_resolved`.
+    # "auto" lets the platform pick. `vlan_id_resolved` holds what the
+    # platform reports: "auto" until it reports a number.
     vlan_id = "auto"
   }
 }
 
-# An InfiniBand fabric. Without `pkey`, the platform picks one and reports it
-# in `pkey_allocated`.
+# An InfiniBand fabric. Without `pkey`, the platform may pick one, and
+# `pkey_allocated` holds whatever PKey it reports.
 resource "k0rdent_network" "gpu_interconnect" {
   id = "gpu-interconnect"
 
@@ -73,7 +74,7 @@ resource "k0rdent_network" "nvlink" {
 - `display_name` (String) Human-friendly name. One of three mutable fields.
 - `evpn` (Attributes) An Ethernet fabric network. Sets `type` to `evpn`. **Can force replacement** (needs `allow_replace = true`): replaces the network unless the only difference is a `vlan_id` the allocated id satisfies. (see [below for nested schema](#nestedatt--evpn))
 - `id` (String) Network name, and the id this resource is imported by. Omit it and the provider generates one, `tf-` and 16 hex digits, so that a create whose answer is lost can be read back rather than sent twice. Cannot be changed after creation. **Forces replacement** (needs `allow_replace = true`). **Constraints:** Must be lower-case letters, digits and hyphens, starting with a letter and not ending with a hyphen (`[a-z]([-a-z0-9]*[a-z0-9])?`), because it becomes a segment of a request URL. String length must be at most 63.
-- `infiniband` (Attributes) An InfiniBand fabric network. Sets `type` to `infiniband`. **Can force replacement** (needs `allow_replace = true`): replaces the network, except for a `pkey` an import could not record. (see [below for nested schema](#nestedatt--infiniband))
+- `infiniband` (Attributes) An InfiniBand fabric network. Sets `type` to `infiniband`. **Can force replacement** (needs `allow_replace = true`): replaces the network when the block changes. A `pkey` state never recorded is the one the platform reports. (see [below for nested schema](#nestedatt--infiniband))
 - `nvlink` (Attributes) An NVLink fabric network. Sets `type` to `nvlink`. Write `nvlink = {}` to let the fabric bind the partition itself. **Forces replacement** (needs `allow_replace = true`). (see [below for nested schema](#nestedatt--nvlink))
 - `project` (String) Project this resource belongs to. Defaults to the provider's `project`. It's part of the resource's API path, so a resource can't move between projects. **Forces replacement** (needs `allow_replace = true`). **Constraints:** Must be lower-case letters, digits and hyphens, starting with a letter and not ending with a hyphen (`[a-z]([-a-z0-9]*[a-z0-9])?`), because it becomes a segment of a request URL.
 - `region` (String) Region this resource lives in. Defaults to the provider's `region`. It's part of the resource's API path, so a resource can't move between regions. **Can force replacement** (needs `allow_replace = true`): when `project` changes with it, to a project in the new region. A change to `region` alone is refused, `allow_replace = true` or not. **Constraints:** Must be lower-case letters, digits and hyphens, starting with a letter and not ending with a hyphen (`[a-z]([-a-z0-9]*[a-z0-9])?`), because it becomes a segment of a request URL.
@@ -101,11 +102,11 @@ Optional:
 - `dhcp_enabled` (Boolean) Whether DHCP serves addresses on this network. When the platform reports no value, as for a network created without one, state holds `false`, the fabric's default. Defaults to `false`.
 - `dns_servers` (List of String) Resolver addresses, in order. A List rather than a Set because resolver order is significant.
 - `mtu` (Number) Maximum transmission unit. The platform applies its own when unset. **Constraints:** Value must be between 68 and 65535.
-- `vlan_id` (String) VLAN id as a string, e.g. `"100"`, or `"auto"` to let the platform allocate one. See `vlan_id_resolved` for what it chose. **Constraints:** Must be "auto" or a VLAN number from 1 to 9999 with no leading zero.
+- `vlan_id` (String) VLAN id as a string, e.g. `"100"`, or `"auto"` to let the platform allocate one. See `vlan_id_resolved` for what it reports. **Constraints:** Must be "auto" or a VLAN number from 1 to 9999 with no leading zero.
 
 Read-Only:
 
-- `vlan_id_resolved` (String) The VLAN id the platform actually assigned. Equal to `vlan_id` unless that was `"auto"`.
+- `vlan_id_resolved` (String) The VLAN id as the platform reports it. Equal to `vlan_id` unless that was `"auto"`, where it's what the platform reports for the network: `"auto"` until the platform reports a number, which API v1.3.0 never does, since it reads back the request unchanged.
 
 
 <a id="nestedatt--infiniband"></a>
@@ -116,11 +117,11 @@ Optional:
 - `index0` (Boolean) Store the PKey at index 0. Unset, the provider sends no value. When the platform reports no value, state holds `false`, the fabric's default.
 - `ip_over_ib` (Boolean) Whether the partition takes part in IP-over-InfiniBand multicast. Unset, the provider sends no value and the fabric applies its own default, which is on for a UFM fabric. When the platform reports no value, state holds null.
 - `partition` (String) Name of an operator-defined InfiniBand Partition in the region. Required on the `nico` backend. The contract does not gate by backend, so the server decides and this attribute cannot. **Known gap.** No operation in the contract lists partitions, so the name comes from the operator. The [hardcoded values](../guides/hardcoded-values.md) guide names the side that has to change. **Constraints:** String length must be at least 1.
-- `pkey` (String) Partition key in hex, e.g. `0x1234`. Omitted, the platform may allocate one. The `nico` backend ignores it and uses the partition name. See `pkey_allocated`. An import cannot recover the requested value, so the first apply after one records the configured value without replacing the network. **Constraints:** Must be 0x and hex digits, such as 0x1234.
+- `pkey` (String) Partition key in hex, e.g. `0x1234`. Omitted, the platform may allocate one. The `nico` backend ignores it and uses the partition name, but the platform still records the requested value and reports it back, and a network doesn't say which backend serves it, so a `pkey` change is a replacement of the network either way. An import records the PKey the platform reports. **Constraints:** Must be 0x and hex digits, such as 0x1234.
 
 Read-Only:
 
-- `pkey_allocated` (String) The PKey the platform reports, whether it was asked for or allocated.
+- `pkey_allocated` (String) The PKey the platform reports. API v1.3.0 reports the one the create asked for, and null when it asked for none, so this is never an allocated PKey there.
 
 
 <a id="nestedatt--nvlink"></a>

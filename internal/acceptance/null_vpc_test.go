@@ -19,18 +19,21 @@ import (
 )
 
 type nullVPCOwner struct {
-	name, ownerType, ownerPath string
+	// kind is the owner's kind as its VPC's `ownerKind` says it.
+	name, ownerType, ownerPath, kind string
 }
 
 var nullVPCOwners = []nullVPCOwner{
 	{
 		name:      "acc-nullvpc-cluster-retry",
 		ownerType: clusterType,
+		kind:      "cluster",
 		ownerPath: "/v1/regions/us-texas-1/projects/demo/compute/clusters/acc-nullvpc-cluster-retry",
 	},
 	{
 		name:      "acc-nullvpc-group-retry",
 		ownerType: instanceGroupType,
+		kind:      "instance_group",
 		ownerPath: "/v1/regions/us-texas-1/projects/demo/compute/instance-groups/acc-nullvpc-group-retry",
 	},
 }
@@ -89,7 +92,7 @@ func liveVPCOwner(t *testing.T, name string) string {
 			t.Errorf("destroying the live owner failed:\n%s", out)
 		}
 	})
-	return "vpc-" + name
+	return clusterVPC(t, "demo", name)
 }
 
 // countSaid is how many times out, folded to single spaces, says want.
@@ -124,10 +127,16 @@ func goneVPCWarnings(t *testing.T, c *cliRun) map[string]int {
 	return warned
 }
 
-func dropFakeVPC(t *testing.T, name string) {
+// dropFakeVPC drops the VPC the owner of kind and name has, and answers its
+// id, which nothing can find by owner after the drop.
+func dropFakeVPC(t *testing.T, kind, name string) string {
 	t.Helper()
+	vpc, err := ownedVPC("demo", kind, name)
+	if err != nil {
+		t.Fatal(err)
+	}
 	req, err := http.NewRequest(http.MethodPost, endpoint+
-		"/_harness/regions/us-texas-1/projects/demo/vpcs/vpc-"+name+"/drop", nil)
+		"/_harness/regions/us-texas-1/projects/demo/vpcs/"+vpc+"/drop", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -140,10 +149,11 @@ func dropFakeVPC(t *testing.T, name string) {
 	if resp.StatusCode != http.StatusNoContent {
 		t.Fatalf("dropping the VPC answered %d", resp.StatusCode)
 	}
-	vpcPath := vpcAPIPath("demo", "vpc-"+name)
+	vpcPath := vpcAPIPath("demo", vpc)
 	if status, _, err := readFakeStore(vpcPath); err != nil || status != http.StatusNotFound {
 		t.Fatalf("the VPC still resolves after the drop: %d %v", status, err)
 	}
+	return vpc
 }
 
 // An interrupted destroy can leave an owner deleting after the platform has
@@ -156,7 +166,6 @@ func TestAccADestroyRetryAfterTheOwnedVPCIsGone(t *testing.T) { //nolint:paralle
 	for _, tc := range nullVPCOwners {
 		t.Run(tc.ownerType, func(t *testing.T) {
 			name, ownerPath := tc.name, tc.ownerPath
-			vpcPath := vpcAPIPath("demo", "vpc-"+name)
 			liveVPC := liveVPCOwner(t, name+"-live")
 			config := nullVPCDestroyConfig(tc.ownerType, name) + nullVPCWrites(tc.ownerType, name, liveVPC)
 			c := newCLIRun(t)
@@ -222,11 +231,12 @@ func TestAccADestroyRetryAfterTheOwnedVPCIsGone(t *testing.T) { //nolint:paralle
 				t.Fatalf("owner state = %v, want deleting", got)
 			}
 
-			dropFakeVPC(t, name)
+			vpc := dropFakeVPC(t, tc.kind, name)
+			vpcPath := vpcAPIPath("demo", vpc)
 
 			gone := fmt.Sprintf(`VPC %q in project "demo" of region "us-texas-1" is gone because its `+
 				"owner's teardown started. Applying this plan will fail for this resource if the VPC is still gone "+
-				"when the apply runs. Run `terraform destroy` to finish the teardown.", "vpc-"+name)
+				"when the apply runs. Run `terraform destroy` to finish the teardown.", vpc)
 			planned, ok := c.run("plan")
 			if !ok {
 				t.Fatalf("a plain plan after the interrupt failed:\n%s", planned)
@@ -259,10 +269,10 @@ func TestAccADestroyRetryAfterTheOwnedVPCIsGone(t *testing.T) { //nolint:paralle
 			}
 			advice := fmt.Sprintf(`VPC %q doesn't exist in project "demo" of region "us-texas-1". If its `+
 				"owner's teardown started, run `terraform destroy` to finish it. "+
-				"Otherwise check the VPC id in", "vpc-"+name)
+				"Otherwise check the VPC id in", vpc)
 			mustSay(t, "the plain apply", applied,
-				fmt.Sprintf(`Error: Could not create the VPC peering because VPC %q doesn't exist`, "vpc-"+name),
-				fmt.Sprintf(`Error: Could not attach the security groups to the VPC because VPC %q doesn't exist`, "vpc-"+name),
+				fmt.Sprintf(`Error: Could not create the VPC peering because VPC %q doesn't exist`, vpc),
+				fmt.Sprintf(`Error: Could not attach the security groups to the VPC because VPC %q doesn't exist`, vpc),
 				"The platform answered 404 Not Found.", "The platform answered 422 Unprocessable Entity.",
 				advice+" `vpc`.", advice+" `remote_vpc`.")
 			if n := countSaid(applied, advice); n != 4 {
@@ -337,7 +347,7 @@ data %q "also_missing" {
 
 // assertHeldVPCPlan pins every value a successful plan's held read returns.
 // A required argument can instead stop the plan after its recovery warning.
-func assertHeldVPCPlan(t *testing.T, c *cliRun, owner nullVPCOwner, planError string) {
+func assertHeldVPCPlan(t *testing.T, c *cliRun, vpc, planError string) {
 	t.Helper()
 	planned, ok := c.run("plan", "-out=held.tfplan")
 	if planError != "" {
@@ -383,10 +393,10 @@ func assertHeldVPCPlan(t *testing.T, c *cliRun, owner nullVPCOwner, planError st
 		t.Fatalf("the held VPC isn't in the prior state:\n%s", shown)
 	}
 	want := map[string]string{
-		"id":              string(mustJSON(t, "vpc-"+owner.name)),
+		"id":              string(mustJSON(t, vpc)),
 		"region":          `"us-texas-1"`,
 		"project":         `"demo"`,
-		"self_link":       string(mustJSON(t, vpcAPIPath("demo", "vpc-"+owner.name))),
+		"self_link":       string(mustJSON(t, vpcAPIPath("demo", vpc))),
 		"security_groups": "[]",
 		"display_name":    "null",
 		"backend":         "null",
@@ -513,14 +523,14 @@ resource %q "b" {
 						vpcType, vpcType, vpcType)
 				}
 
-				c := nullVPCDeletingOwner(t, owner, extra)
+				c, vpc := nullVPCDeletingOwner(t, owner, extra)
 				planError := ""
 				destroyArgs := []string{"destroy", "-auto-approve"}
 				if repro == "one" {
 					planError = "Missing Configuration for Required Attribute"
 					destroyArgs = []string{"destroy", "-refresh=false", "-auto-approve"}
 				}
-				assertHeldVPCPlan(t, c, owner, planError)
+				assertHeldVPCPlan(t, c, vpc, planError)
 				destroyed, ok := c.run(destroyArgs...)
 				if !ok {
 					t.Fatalf("the destroy retry using %s failed:\n%s", repro, destroyed)
@@ -567,7 +577,9 @@ func TestAccADestroyRetryAfterLiteralVPCReadNamesRecovery(t *testing.T) { //noli
 				if err != nil {
 					t.Fatal(err)
 				}
-				extra := strings.ReplaceAll(string(body), `"`+example.literal+`"`, fmt.Sprintf("%q", "vpc-"+owner.name))
+				// The owner's VPC id is generated, so the token is filled in
+				// once the owner exists.
+				extra := strings.ReplaceAll(string(body), `"`+example.literal+`"`, `"`+ownedVPCToken+`"`)
 				if example.name == "security-group" {
 					extra = strings.Replace(extra, `"shared-ingress"`, securityGroupType+".shared.id", 1)
 					extra = fmt.Sprintf(`
@@ -593,7 +605,11 @@ resource %q "shared" {
 				if out, ok := c.run("apply", "-auto-approve"); !ok {
 					t.Fatalf("applying the owner failed:\n%s", out)
 				}
-				c.write(ownerConfig + extra)
+				vpc, err := ownedVPC("demo", owner.kind, owner.name)
+				if err != nil {
+					t.Fatal(err)
+				}
+				c.write(ownerConfig + strings.ReplaceAll(extra, ownedVPCToken, vpc))
 				if out, ok := c.run("apply", "-auto-approve"); !ok {
 					t.Fatalf("applying the checked-in example failed:\n%s", out)
 				}
@@ -604,7 +620,7 @@ resource %q "shared" {
 				}
 
 				interruptOwnerDestroy(t, c, owner.ownerPath)
-				dropFakeVPC(t, owner.name)
+				dropFakeVPC(t, owner.kind, owner.name)
 				planned, _ := c.run("plan")
 				mustSay(t, "the plan after the interrupt", planned, "`terraform destroy -refresh=false`")
 				if !strings.Contains(planned, "No such VPC") {
@@ -661,7 +677,7 @@ func TestAccAFailedDestroyRetryAfterTheOwnedVPCIsGone(t *testing.T) {
 					t.Fatalf("owner state = %v, want failed", state)
 				}
 			}
-			dropFakeVPC(t, name)
+			dropFakeVPC(t, tc.kind, name)
 
 			planned, ok := c.run("plan")
 			if !ok {
@@ -788,7 +804,7 @@ test_purpose        = %q
 	}
 
 	interruptOwnerDestroy(t, c, ownerPath)
-	dropFakeVPC(t, name)
+	dropFakeVPC(t, "cluster", name)
 
 	planned, planOK := c.run("plan")
 	if !planOK {
@@ -808,7 +824,7 @@ test_purpose        = %q
 	}
 }
 
-func nullVPCDeletingOwner(t *testing.T, owner nullVPCOwner, extraConfig string) *cliRun {
+func nullVPCDeletingOwner(t *testing.T, owner nullVPCOwner, extraConfig string) (*cliRun, string) {
 	t.Helper()
 	t.Cleanup(func() {
 		if status, _, err := readFakeStore(owner.ownerPath); err == nil && status == http.StatusOK {
@@ -834,8 +850,7 @@ func nullVPCDeletingOwner(t *testing.T, owner nullVPCOwner, extraConfig string) 
 	}
 
 	interruptOwnerDestroy(t, c, owner.ownerPath)
-	dropFakeVPC(t, owner.name)
-	return c
+	return c, dropFakeVPC(t, owner.kind, owner.name)
 }
 
 // nullVPCSetOwnerVPCNull writes vpc = null into the owner's state, as a run
@@ -906,7 +921,7 @@ func TestAccADestroyReleasedVPCWithoutRefresh(t *testing.T) { //nolint:parallelt
 		t.Run(owner.ownerType, func(t *testing.T) {
 			owner.name = strings.Replace(owner.name, "-retry", "-no-refresh", 1)
 			owner.ownerPath = strings.Replace(owner.ownerPath, nullVPCOwners[i].name, owner.name, 1)
-			c := nullVPCDeletingOwner(t, owner, "")
+			c, _ := nullVPCDeletingOwner(t, owner, "")
 
 			if i == 1 {
 				nullVPCSetOwnerVPCNull(t, c, owner)

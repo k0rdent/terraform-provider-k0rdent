@@ -92,7 +92,7 @@ var scopedKinds = []struct {
 			return scopedRoutes{s.createSubnet, s.getSubnet, s.listSubnets, s.deleteSubnet}
 		},
 		path:    map[string]string{"networkId": "n"},
-		body:    `{"id":"x","addressPool":"tenant","prefixLength":24}`,
+		body:    `{"id":"x","addressPool":"/v1/regions/us-texas-1/networking/address-pools/tenant","prefixLength":24}`,
 		listKey: "subnets",
 		parent: func(t *testing.T, s *state) {
 			t.Helper()
@@ -115,7 +115,7 @@ var scopedKinds = []struct {
 		routes: func(s *state) scopedRoutes {
 			return scopedRoutes{s.createVPCPeering, s.getVPCPeering, s.listVPCPeerings, s.deleteVPCPeering}
 		},
-		path:    map[string]string{"vpcId": "vpc-c"},
+		path:    map[string]string{"vpcId": vpcOfC},
 		body:    `{"id":"x","remoteVpc":"/v1/regions/r/projects/elsewhere/networking/vpcs/vpc-elsewhere"}`,
 		listKey: "peerings",
 		parent:  clusterInP,
@@ -130,8 +130,28 @@ var scopedKinds = []struct {
 	},
 }
 
-// clusterInP creates cluster "c" in project "p", and with it VPC
-// "vpc-c" there.
+// vpcOfC stands in a path for the id of the VPC cluster "c" brings, which the
+// fake generates as the platform does. resolved puts the real id in.
+const vpcOfC = "vpc-of-c"
+
+// resolved is path with vpcOfC replaced by the id of the VPC cluster "c" has
+// in project. It's path itself when nothing stands in.
+func resolved(t *testing.T, s *state, project string, path map[string]string) map[string]string {
+	t.Helper()
+	out := map[string]string{}
+	for k, v := range path {
+		if v == vpcOfC {
+			v = vpcOf(t, s, project, "c")
+		}
+		out[k] = v
+	}
+	if path == nil {
+		return nil
+	}
+	return out
+}
+
+// clusterInP creates cluster "c" in project "p", and with it a VPC there.
 func clusterInP(t *testing.T, s *state) {
 	t.Helper()
 	if code, out := in(t, s.createCluster, http.MethodPost, "r", "p", nil,
@@ -189,30 +209,31 @@ func TestAnObjectIsInvisibleFromAnotherProject(t *testing.T) {
 			if k.parent != nil {
 				k.parent(t, s)
 			}
-			if code, out := in(t, h.create, http.MethodPost, "r", "p", k.path, k.body); code != http.StatusCreated {
+			path := resolved(t, s, "p", k.path)
+			if code, out := in(t, h.create, http.MethodPost, "r", "p", path, k.body); code != http.StatusCreated {
 				t.Fatalf("create in p: %d %v", code, out)
 			}
 			// Settled, so a delete that reached p's copy would be admitted.
-			settleIn(t, h.get, "p", withID(k.path, "x"))
+			settleIn(t, h.get, "p", withID(path, "x"))
 
-			_, missing := in(t, k.routes(newState()).get, http.MethodGet, "r", "q", withID(k.path, "x"), "")
-			code, out := in(t, h.get, http.MethodGet, "r", "q", withID(k.path, "x"), "")
+			_, missing := in(t, k.routes(newState()).get, http.MethodGet, "r", "q", withID(path, "x"), "")
+			code, out := in(t, h.get, http.MethodGet, "r", "q", withID(path, "x"), "")
 			if code != http.StatusNotFound {
 				t.Errorf("get from q: %d %v", code, out)
 			}
 			if errorMessage(out) != errorMessage(missing) {
 				t.Errorf("get from q says %q, a missing one says %q", errorMessage(out), errorMessage(missing))
 			}
-			if _, out := in(t, h.list, http.MethodGet, "r", "q", k.path, ""); listed(out, k.listKey) != 0 {
+			if _, out := in(t, h.list, http.MethodGet, "r", "q", path, ""); listed(out, k.listKey) != 0 {
 				t.Errorf("list in q: %v", out)
 			}
-			if code, out := in(t, h.del, http.MethodDelete, "r", "q", withID(k.path, "x"), ""); code != http.StatusNotFound {
+			if code, out := in(t, h.del, http.MethodDelete, "r", "q", withID(path, "x"), ""); code != http.StatusNotFound {
 				t.Errorf("delete from q: %d %v", code, out)
 			}
 
 			// Still there, and still listed, where it was made.
-			stillThere(t, h.get, "p", withID(k.path, "x"))
-			if _, out := in(t, h.list, http.MethodGet, "r", "p", k.path, ""); listed(out, k.listKey) == 0 {
+			stillThere(t, h.get, "p", withID(path, "x"))
+			if _, out := in(t, h.list, http.MethodGet, "r", "p", path, ""); listed(out, k.listKey) == 0 {
 				t.Errorf("list in p: %v", out)
 			}
 		})
@@ -238,21 +259,27 @@ func TestTheSameIDInTwoProjectsIsTwoObjects(t *testing.T) {
 					}
 				}
 			}
+			// A VPC id is generated per owner, so each project's is its own.
+			x := map[string]map[string]string{}
 			for _, project := range []string{"p", "q"} {
-				if code, out := in(t, h.create, http.MethodPost, "r", project, k.path, k.body); code != http.StatusCreated {
+				path := k.path
+				if k.parent != nil {
+					path = resolved(t, s, project, k.path)
+				}
+				if code, out := in(t, h.create, http.MethodPost, "r", project, path, k.body); code != http.StatusCreated {
 					t.Fatalf("create in %s: %d %v", project, code, out)
 				}
+				x[project] = withID(path, "x")
 			}
-			x := withID(k.path, "x")
-			settleIn(t, h.get, "p", x)
-			settleIn(t, h.get, "q", x)
-			if code, out := in(t, h.del, http.MethodDelete, "r", "q", x, ""); code != http.StatusNoContent && code != http.StatusAccepted {
+			settleIn(t, h.get, "p", x["p"])
+			settleIn(t, h.get, "q", x["q"])
+			if code, out := in(t, h.del, http.MethodDelete, "r", "q", x["q"], ""); code != http.StatusNoContent && code != http.StatusAccepted {
 				t.Fatalf("delete from q: %d %v", code, out)
 			}
 			// q's copy goes, however long its teardown takes, and p's stays.
 			gone := false
 			for range 10 {
-				if code, _ := in(t, h.get, http.MethodGet, "r", "q", x, ""); code == http.StatusNotFound {
+				if code, _ := in(t, h.get, http.MethodGet, "r", "q", x["q"], ""); code == http.StatusNotFound {
 					gone = true
 					break
 				}
@@ -260,7 +287,7 @@ func TestTheSameIDInTwoProjectsIsTwoObjects(t *testing.T) {
 			if !gone {
 				t.Fatal("q's copy never went away")
 			}
-			stillThere(t, h.get, "p", x)
+			stillThere(t, h.get, "p", x["p"])
 		})
 	}
 }
@@ -284,7 +311,7 @@ func TestAnObjectIsInvisibleFromAnotherRegion(t *testing.T) {
 // says the project decided it and not the cluster's state.
 func TestAClusterAndWhatItCarriesAreInvisibleFromAnotherProject(t *testing.T) {
 	c := map[string]string{"id": "c"}
-	vpc := map[string]string{"id": "vpc-c"}
+	vpc := map[string]string{"id": vpcOfC}
 
 	for name, row := range map[string]struct {
 		h      func(*state) http.HandlerFunc
@@ -304,7 +331,7 @@ func TestAClusterAndWhatItCarriesAreInvisibleFromAnotherProject(t *testing.T) {
 		"kubeconfig by id":   {func(s *state) http.HandlerFunc { return s.downloadKubeconfig }, http.MethodGet, map[string]string{"id": "c", "kid": "kc-c"}, "", false},
 		"vpc":                {func(s *state) http.HandlerFunc { return s.getVPC }, http.MethodGet, vpc, "", false},
 		"vpc binding":        {func(s *state) http.HandlerFunc { return s.setVPCSecurityGroups }, http.MethodPost, vpc, `{"securityGroups":[]}`, false},
-		"peering on its vpc": {func(s *state) http.HandlerFunc { return s.createVPCPeering }, http.MethodPost, map[string]string{"vpcId": "vpc-c"}, `{"remoteVpc":"/v1/regions/r/projects/elsewhere/networking/vpcs/vpc-elsewhere"}`, false},
+		"peering on its vpc": {func(s *state) http.HandlerFunc { return s.createVPCPeering }, http.MethodPost, map[string]string{"vpcId": vpcOfC}, `{"remoteVpc":"/v1/regions/r/projects/elsewhere/networking/vpcs/vpc-elsewhere"}`, false},
 	} {
 		t.Run(name, func(t *testing.T) {
 			s := newState()
@@ -321,10 +348,11 @@ func TestAClusterAndWhatItCarriesAreInvisibleFromAnotherProject(t *testing.T) {
 				_, got := in(t, s.getCluster, http.MethodGet, "r", "p", c, "")
 				row.body = fmt.Sprintf(row.body, object(t, got["operation"])["executionId"])
 			}
-			if code, out := in(t, h, row.method, "r", "q", row.path, row.body); code != http.StatusNotFound {
+			path := resolved(t, s, "p", row.path)
+			if code, out := in(t, h, row.method, "r", "q", path, row.body); code != http.StatusNotFound {
 				t.Errorf("from q: %d %v", code, out)
 			}
-			if code := rawCode(t, h, row.method, "p", row.path, row.body); code < 200 || code >= 300 {
+			if code := rawCode(t, h, row.method, "p", path, row.body); code < 200 || code >= 300 {
 				t.Errorf("from p: %d", code)
 			}
 		})
@@ -424,7 +452,7 @@ func TestTheSameIDInTwoProjectsHasTwoUIDs(t *testing.T) {
 			`{"id":"c","clusterType":"`+inferenceRef+`/versions/`+inferenceV2+`"}`)
 		_, fs := in(t, s.createFileStore, http.MethodPost, "r", project, nil,
 			`{"id":"fs","shareType":"general","capacityGiB":10}`)
-		_, vpc := in(t, s.getVPC, http.MethodGet, "r", project, map[string]string{"id": "vpc-c"}, "")
+		_, vpc := in(t, s.getVPC, http.MethodGet, "r", project, map[string]string{"id": vpcOf(t, s, project, "c")}, "")
 		if vpc["ownerId"] != c["uid"] {
 			t.Errorf("%s: the VPC's ownerId %v is not its cluster's uid %v", project, vpc["ownerId"], c["uid"])
 		}
@@ -443,18 +471,19 @@ func TestTheSameIDInTwoProjectsHasTwoUIDs(t *testing.T) {
 func TestAPeeringRefusesOnlyTheLocalVPC(t *testing.T) {
 	s := newState()
 	clusterInP(t, s)
-	vpc := map[string]string{"vpcId": "vpc-c"}
+	id := vpcOf(t, s, "p", "c")
+	vpc := map[string]string{"vpcId": id}
 	if code, out := in(t, s.createVPCPeering, http.MethodPost, "r", "p", vpc,
-		`{"remoteVpc":"/v1/regions/r/projects/q/networking/vpcs/vpc-c"}`); code != http.StatusCreated {
+		`{"remoteVpc":"/v1/regions/r/projects/q/networking/vpcs/`+id+`"}`); code != http.StatusCreated {
 		t.Errorf("the same id in q: %d %v", code, out)
 	}
 	for _, self := range []string{
-		"/v1/regions/r/projects/p/networking/vpcs/vpc-c",
-		"https://api.example.invalid/v1/regions/r/projects/p/networking/vpcs/vpc-c/",
+		"/v1/regions/r/projects/p/networking/vpcs/" + id,
+		"https://api.example.invalid/v1/regions/r/projects/p/networking/vpcs/" + id + "/",
 		// Not the contract's shape, or not this region.
 		"vpc-d",
 		"/v1/networking/vpcs/vpc-d",
-		"/v1/regions/other/projects/q/networking/vpcs/vpc-c",
+		"/v1/regions/other/projects/q/networking/vpcs/" + id,
 	} {
 		if code, out := in(t, s.createVPCPeering, http.MethodPost, "r", "p", vpc,
 			`{"remoteVpc":"`+self+`"}`); code != http.StatusUnprocessableEntity {

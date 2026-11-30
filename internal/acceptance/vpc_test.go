@@ -35,13 +35,13 @@ func peeringConfig(cluster, name, remote string) string {
 	return vpcOwnerConfig(cluster) + fmt.Sprintf(`
 resource %q "test" {
   id         = %q
-  vpc        = "vpc-%s"
+  vpc        = %s.test.vpc
   remote_vpc = %q
 
   display_name = "acceptance"
   depends_on   = [%s.test]
 }
-`, peeringType, name, cluster, remote, clusterType)
+`, peeringType, name, clusterType, remote, clusterType)
 }
 
 // `state = active` on one side says nothing about the other side existing. The
@@ -64,7 +64,8 @@ func TestAccVPCPeeringIsOneSided(t *testing.T) {
 				Config: peeringConfig(cluster, name, remote),
 				Check: resource.ComposeAggregateTestCheckFunc(
 					resource.TestCheckResourceAttr(peeringAddr, "id", name),
-					resource.TestCheckResourceAttr(peeringAddr, "vpc", "vpc-"+cluster),
+					// The cluster's VPC, whatever id the platform gave it.
+					resource.TestCheckResourceAttrPair(peeringAddr, "vpc", clusterType+".test", "vpc"),
 					resource.TestCheckResourceAttr(peeringAddr, "remote_vpc", remote),
 					// Active with no counterpart declared anywhere.
 					resource.TestCheckResourceAttr(peeringAddr, "state", "active"),
@@ -79,10 +80,12 @@ func TestAccVPCPeeringIsOneSided(t *testing.T) {
 				PlanOnly: true,
 			},
 			{
-				Config:            peeringConfig(cluster, name, remote),
-				ResourceName:      peeringAddr,
-				ImportState:       true,
-				ImportStateId:     "us-texas-1/demo/vpc-" + cluster + "/" + name,
+				Config:       peeringConfig(cluster, name, remote),
+				ResourceName: peeringAddr,
+				ImportState:  true,
+				ImportStateIdFunc: func(s *terraform.State) (string, error) {
+					return "us-texas-1/demo/" + s.RootModule().Resources[peeringAddr].Primary.Attributes["vpc"] + "/" + name, nil
+				},
 				ImportStateVerify: true,
 			},
 		},
@@ -112,7 +115,7 @@ func TestAccVPCPeeringWaitsOutALostVPCLock(t *testing.T) {
 				Check: resource.ComposeAggregateTestCheckFunc(
 					resource.TestCheckResourceAttr(peeringAddr, "id", name),
 					resource.TestCheckResourceAttr(peeringAddr, "state", "active"),
-					checkPeeringCount("vpc-"+cluster, 1),
+					withVPCOf(clusterType+".test", func(vpc string) resource.TestCheckFunc { return checkPeeringCount(vpc, 1) }),
 				),
 			},
 			{
@@ -162,12 +165,12 @@ func vpcBindingConfig(cluster, group string, attach bool) string {
 	}
 	return vpcOwnerConfig(cluster) + securityGroupConfig(group, false) + fmt.Sprintf(`
 resource %q "test" {
-  vpc             = "vpc-%s"
+  vpc             = %s.test.vpc
   security_groups = %s
 
   depends_on = [%s.test]
 }
-`, vpcBindingType, cluster, groups, clusterType)
+`, vpcBindingType, clusterType, groups, clusterType)
 }
 
 // The empty list is the case worth testing. It does not clear the binding, it
@@ -188,7 +191,7 @@ func TestAccVPCSecurityGroupsEmptyMeansDefault(t *testing.T) {
 			{
 				Config: vpcBindingConfig(cluster, group, true),
 				Check: resource.ComposeAggregateTestCheckFunc(
-					resource.TestCheckResourceAttr(vpcBindingAddr, "vpc", "vpc-"+cluster),
+					resource.TestCheckResourceAttrPair(vpcBindingAddr, "vpc", clusterType+".test", "vpc"),
 					resource.TestCheckResourceAttr(vpcBindingAddr, "security_groups.0", group),
 					resource.TestCheckResourceAttr(vpcBindingAddr, "attached.0", group),
 					resource.TestCheckResourceAttr(vpcBindingAddr, "state", "active"),
@@ -203,7 +206,9 @@ func TestAccVPCSecurityGroupsEmptyMeansDefault(t *testing.T) {
 				Check: resource.ComposeAggregateTestCheckFunc(
 					resource.TestCheckResourceAttr(vpcBindingAddr, "security_groups.#", "0"),
 					// Not empty. The default came back, explicitly.
-					resource.TestCheckResourceAttrWith(vpcBindingAddr, "attached.0", isDefaultGroupOf(project, "vpc-"+cluster)),
+					withVPCOf(vpcBindingAddr, func(vpc string) resource.TestCheckFunc {
+						return resource.TestCheckResourceAttrWith(vpcBindingAddr, "attached.0", isDefaultGroupOf(project, vpc))
+					}),
 				),
 			},
 			{
@@ -211,10 +216,12 @@ func TestAccVPCSecurityGroupsEmptyMeansDefault(t *testing.T) {
 				PlanOnly: true,
 			},
 			{
-				Config:            vpcBindingConfig(cluster, group, false),
-				ResourceName:      vpcBindingAddr,
-				ImportState:       true,
-				ImportStateId:     "us-texas-1/" + project + "/vpc-" + cluster,
+				Config:       vpcBindingConfig(cluster, group, false),
+				ResourceName: vpcBindingAddr,
+				ImportState:  true,
+				ImportStateIdFunc: func(s *terraform.State) (string, error) {
+					return "us-texas-1/" + project + "/" + s.RootModule().Resources[vpcBindingAddr].Primary.Attributes["vpc"], nil
+				},
 				ImportStateVerify: true,
 				// The binding has no id attribute. It is named by its VPC.
 				// Nothing is ignored: a binding holding only the VPC's default
@@ -228,7 +235,9 @@ func TestAccVPCSecurityGroupsEmptyMeansDefault(t *testing.T) {
 				// CheckDestroy runs after the cluster has gone too, and the VPC
 				// goes with it.
 				Config: clusterConfig(cluster, 1),
-				Check:  checkVPCCarriesOnlyDefault(project, "vpc-"+cluster),
+				Check: withVPCOf(clusterType+".test", func(vpc string) resource.TestCheckFunc {
+					return checkVPCCarriesOnlyDefault(project, vpc)
+				}),
 			},
 		}),
 	})
@@ -258,7 +267,7 @@ func TestAccVPCSecurityGroupsDetectsOutOfBandChange(t *testing.T) {
 			},
 			{
 				PreConfig: func() {
-					if err := setVPCGroupsOutOfBand(t, project, "vpc-"+cluster, []string{}); err != nil {
+					if err := setVPCGroupsOutOfBand(t, project, clusterVPC(t, project, cluster), []string{}); err != nil {
 						t.Fatalf("could not change the binding out of band: %v", err)
 					}
 				},
@@ -368,7 +377,7 @@ func TestAccVPCSecurityGroupsEmptyStillReportsDrift(t *testing.T) {
 	const cluster, group = "acc-bind-quiet", "acc-bind-quiet-filter"
 	project := ownProject(t, "acc-bind-quiet-drift")
 	attach := func() {
-		if err := setVPCGroupsOutOfBand(t, project, "vpc-"+cluster, []string{group}); err != nil {
+		if err := setVPCGroupsOutOfBand(t, project, clusterVPC(t, project, cluster), []string{group}); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -385,7 +394,9 @@ func TestAccVPCSecurityGroupsEmptyStillReportsDrift(t *testing.T) {
 			{Config: vpcBindingConfig(cluster, group, false), PlanOnly: true, ExpectNonEmptyPlan: true},
 			{
 				Config: vpcBindingConfig(cluster, group, false),
-				Check:  resource.TestCheckResourceAttrWith(vpcBindingAddr, "attached.0", isDefaultGroupOf(project, "vpc-"+cluster)),
+				Check: withVPCOf(vpcBindingAddr, func(vpc string) resource.TestCheckFunc {
+					return resource.TestCheckResourceAttrWith(vpcBindingAddr, "attached.0", isDefaultGroupOf(project, vpc))
+				}),
 			},
 			{Config: vpcBindingConfig(cluster, group, false), PlanOnly: true},
 		}),
@@ -411,17 +422,20 @@ func TestAccVPCPeeringImportedWhileCreatingPlansCleanAfterApply(t *testing.T) {
 			{Config: vpcOwnerConfig(cluster)},
 			{
 				PreConfig: func() {
-					if err := postFake("/v1/regions/us-texas-1/projects/demo/networking/vpcs/vpc-"+cluster+"/peerings",
+					if err := postFake("/v1/regions/us-texas-1/projects/demo/networking/vpcs/"+clusterVPC(t, "demo", cluster)+"/peerings",
 						fmt.Sprintf(`{"id":%q,"remoteVpc":%q,"displayName":%q}`, name, remotePath, createsSlowly)); err != nil {
 						t.Fatal(err)
 					}
 				},
-				Config: config + fmt.Sprintf(`
+				// The import id spells the cluster's VPC, which is generated.
+				ConfigFile: lateConfig(t, "demo", cluster, func(vpc string) string {
+					return config + fmt.Sprintf(`
 import {
   to = %s
-  id = "us-texas-1/demo/vpc-%s/%s"
+  id = "us-texas-1/demo/%s/%s"
 }
-`, peeringAddr, cluster, name),
+`, peeringAddr, vpc, name)
+				}),
 				ConfigPlanChecks: resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{
 					plancheck.ExpectResourceAction(peeringAddr, plancheck.ResourceActionUpdate),
 				}},
@@ -497,7 +511,7 @@ resource "terraform_data" "rev" {
 }
 
 resource %q "test" {
-  vpc             = "vpc-%s"
+  vpc             = %s.test.vpc
   security_groups = [%q]
 
   depends_on = [%s.test, %s.test, %s.second]
@@ -507,7 +521,7 @@ resource %q "test" {
     replace_triggered_by  = [terraform_data.rev]
   }
 }
-`, rev, vpcBindingType, cluster, attach, clusterType, securityGroupType, securityGroupType)
+`, rev, vpcBindingType, clusterType, attach, clusterType, securityGroupType, securityGroupType)
 }
 
 // A replacement with create_before_destroy on the same VPC writes the new
@@ -519,8 +533,11 @@ resource %q "test" {
 func TestAccVPCSecurityGroupsReplacedBeforeDestroyKeepsTheNewBinding(t *testing.T) {
 	t.Parallel()
 	const cluster, first, second = "acc-cbd-owner", "acc-cbd-first", "acc-cbd-second"
-	vpc := "vpc-" + cluster
 	project := ownProject(t, "acc-bind-cbd")
+	// The cluster's VPC, read when each check runs: its id is generated.
+	holds := func(want string) resource.TestCheckFunc {
+		return withVPCOf(clusterType+".test", func(vpc string) resource.TestCheckFunc { return checkVPCHolds(project, vpc, want) })
+	}
 	replaced := resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{
 		plancheck.ExpectResourceAction(vpcBindingAddr, plancheck.ResourceActionCreateBeforeDestroy),
 	}}
@@ -531,14 +548,14 @@ func TestAccVPCSecurityGroupsReplacedBeforeDestroyKeepsTheNewBinding(t *testing.
 		Steps: stepsInProject(project, []resource.TestStep{
 			{
 				Config: vpcBindingReplacedConfig(cluster, first, second, first, "1"),
-				Check:  checkVPCHolds(project, vpc, first),
+				Check:  holds(first),
 			},
 			{
 				// Other groups.
 				Config:           vpcBindingReplacedConfig(cluster, first, second, second, "2"),
 				ConfigPlanChecks: replaced,
 				Check: resource.ComposeAggregateTestCheckFunc(
-					checkVPCHolds(project, vpc, second),
+					holds(second),
 					resource.TestCheckResourceAttr(vpcBindingAddr, "attached.0", second),
 				),
 			},
@@ -547,13 +564,15 @@ func TestAccVPCSecurityGroupsReplacedBeforeDestroyKeepsTheNewBinding(t *testing.
 				// The same groups, written again by the new instance.
 				Config:           vpcBindingReplacedConfig(cluster, first, second, second, "3"),
 				ConfigPlanChecks: replaced,
-				Check:            checkVPCHolds(project, vpc, second),
+				Check:            holds(second),
 			},
 			{Config: vpcBindingReplacedConfig(cluster, first, second, second, "3"), PlanOnly: true},
 			{
 				// And a plain destroy still hands the VPC back to DEFAULT.
 				Config: clusterConfig(cluster, 1),
-				Check:  checkVPCCarriesOnlyDefault(project, vpc),
+				Check: withVPCOf(clusterType+".test", func(vpc string) resource.TestCheckFunc {
+					return checkVPCCarriesOnlyDefault(project, vpc)
+				}),
 			},
 		}),
 	})

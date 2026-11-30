@@ -43,7 +43,15 @@ func TestAccADestroyAfterAnInterruptWaitsOutEachCreate(t *testing.T) {
 		networkType + ".slow":       project + "/networking/networks/" + network,
 		subnetType + ".slow":        project + "/networking/networks/" + parent + "/subnets/" + subnet,
 		securityGroupType + ".slow": project + "/networking/security-groups/" + group,
-		peeringType + ".slow":       project + "/networking/vpcs/vpc-" + owner + "/peerings/" + peering,
+		// Filled in once the owner's VPC exists: its id is generated.
+		peeringType + ".slow": "",
+	}
+	peeringPath := func() string {
+		vpc, err := ownedVPC("demo", "cluster", owner)
+		if err != nil {
+			return ""
+		}
+		return project + "/networking/vpcs/" + vpc + "/peerings/" + peering
 	}
 	c := newCLIRun(t)
 	// Every slow create waits for the cluster and the parent network, so all
@@ -79,7 +87,7 @@ resource %[7]q "slow" {
 
 resource %[9]q "slow" {
   id           = %[10]q
-  vpc          = "vpc-%[11]s"
+  vpc          = %[13]s.test.vpc
   remote_vpc   = %[12]q
   display_name = %[3]q
   depends_on   = [%[13]s.test, %[6]s.test]
@@ -95,6 +103,9 @@ resource %[9]q "slow" {
 		// Let every create finish, so the destroy that cleans up isn't the
 		// one under test.
 		for _, path := range slow {
+			if path == "" {
+				continue
+			}
 			if status, _, err := readFake(path); err == nil && status == http.StatusOK {
 				awaitFakeState(t, path, "active")
 			}
@@ -117,6 +128,12 @@ resource %[9]q "slow" {
 		for addr, path := range slow {
 			if seen[addr] {
 				continue
+			}
+			if path == "" {
+				if path = peeringPath(); path == "" {
+					continue
+				}
+				slow[addr] = path
 			}
 			if status, _, err := readFake(path); err == nil && status == http.StatusOK {
 				seen[addr] = true

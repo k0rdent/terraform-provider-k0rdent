@@ -1,0 +1,31 @@
+```release-note:bug
+resource/k0rdent_network: Fix a `pkey` added to an InfiniBand network that has none being recorded in state without reaching the platform. It now plans a replacement, as any other `pkey` change does
+```
+
+```release-note:enhancement
+resource/k0rdent_network: An import records the `infiniband.pkey` the platform reports, so a configuration naming the same PKey plans no change instead of an update
+```
+
+```release-note:bug
+resource/k0rdent_subnet: Refuse at plan an `address_pool` that isn't an address pool's URI, such as a bare pool id, or that names a pool in another region, when the subnet is created or moved to another pool. The platform refuses both when the subnet is created. A bare id state already holds doesn't block a plan or destroy, and moving it to the same pool's URI records it in place. Both URI forms it takes, under `networking/` and the older `compute/`, are accepted, and moving between them for the same pool doesn't replace the subnet
+```
+
+```release-note:bug
+resource/k0rdent_subnet: Fix the import of a subnet a cluster made planning a refused replacement of `address_pool`. The platform reports no pool for one, so the first apply records the configured value
+```
+
+```release-note:enhancement
+resource/k0rdent_subnet: Warn at plan when `allocate_gateway = true` names an address pool that isn't routable, where the platform sets no `gateway`
+```
+
+```release-note:enhancement
+resource/k0rdent_kubernetes_cluster: A scale the platform refuses because the pool has no infrastructure reservation now says what the apply sent before it, that state holds the last node counts the provider confirmed, and how to get past it
+```
+
+```release-note:bug
+resource/k0rdent_kubernetes_cluster: Fix state keeping the node counts from before an apply when one pool's scale went through and a later one was refused. State now takes the counts the cluster has after the scale that went through
+```
+
+```release-note:note
+resource/k0rdent_network: An InfiniBand network imported with an earlier version holds no `infiniband.pkey`. If its configuration sets a `pkey` the platform doesn't report, the earlier version planned an update that recorded it, and this one plans a replacement, which the plan refuses without `allow_replace`. To keep the network, take `pkey` out of its configuration. A `pkey` an earlier apply already recorded that way stays in state, and the platform still doesn't hold it
+```

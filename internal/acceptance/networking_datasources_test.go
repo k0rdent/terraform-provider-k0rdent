@@ -45,8 +45,9 @@ data %q "read" {
 				resource.TestCheckResourceAttr(networkDataAddr, "type", "evpn"),
 				resource.TestCheckResourceAttr(networkDataAddr, "tags.team", "ml"),
 				resource.TestCheckResourceAttr(networkDataAddr, "mtu", "9000"),
-				// The allocated value, never the "auto" that was asked for.
-				resource.TestMatchResourceAttr(networkDataAddr, "vlan_id", regexp.MustCompile(`^[0-9]+$`)),
+				// The platform reports the "auto" that was asked for, and the
+				// data source reports it as it is.
+				resource.TestCheckResourceAttr(networkDataAddr, "vlan_id", "auto"),
 				resource.TestCheckNoResourceAttr(networkDataAddr, "cluster_id"),
 				resource.TestCheckResourceAttr(subnetDataAddr, "state", "active"),
 				resource.TestCheckResourceAttrPair(subnetDataAddr, "cidr", subnetAddr, "cidr"),
@@ -56,6 +57,26 @@ data %q "read" {
 				resource.TestCheckResourceAttr(subnetDataAddr, "tags.%", "0"),
 				resource.TestCheckNoResourceAttr(subnetDataAddr, "state_reason"),
 			),
+		}},
+	})
+}
+
+// A platform that reports the VLAN it picked for "auto" has the data source
+// report that number.
+func TestAccNetworkDataSourceReportsAResolvedVLAN(t *testing.T) {
+	t.Parallel()
+	const network = "acc-fabric-read-resolved"
+	resource.Test(t, resource.TestCase{
+		ProtoV6ProviderFactories: protoV6,
+		CheckDestroy:             checkGone(networkType, networkPath),
+		Steps: []resource.TestStep{{
+			Config: evpnConfig(network, vlanResolves) + fmt.Sprintf(`
+data %q "read" {
+  id         = %q
+  depends_on = [%s.test]
+}
+`, networkType, network, networkType),
+			Check: resource.TestCheckResourceAttr(networkDataAddr, "vlan_id", "4001"),
 		}},
 	})
 }
@@ -114,11 +135,15 @@ data %q "read" {
 				resource.TestCheckResourceAttr(securityGroupDataAddr, "egress.0.destination_prefix", "0.0.0.0/0"),
 
 				resource.TestCheckResourceAttr(defaultGroupDataAddr, "owner_kind", "vpc"),
-				resource.TestCheckResourceAttrWith(defaultGroupDataAddr, "owner_id", isUIDOf("demo", "vpc-"+cluster)),
-				resource.TestCheckResourceAttrWith(defaultGroupDataAddr, "id", isDefaultGroupOf("demo", "vpc-"+cluster)),
-				resource.TestMatchResourceAttr(defaultGroupDataAddr, "id", regexp.MustCompile(`^vpc-`+cluster+`-[0-9a-f]{8}-default$`)),
-				resource.TestCheckResourceAttr(defaultGroupDataAddr, "display_name", "Default (vpc-"+cluster+")"),
-				resource.TestMatchResourceAttr(defaultGroupDataAddr, "description", regexp.MustCompile(`^Platform-managed default security group for VPC vpc-`+cluster+`\. `)),
+				withVPCOf(clusterType+".test", func(vpc string) resource.TestCheckFunc {
+					return resource.ComposeAggregateTestCheckFunc(
+						resource.TestCheckResourceAttrWith(defaultGroupDataAddr, "owner_id", isUIDOf("demo", vpc)),
+						resource.TestCheckResourceAttrWith(defaultGroupDataAddr, "id", isDefaultGroupOf("demo", vpc)),
+						resource.TestMatchResourceAttr(defaultGroupDataAddr, "id", regexp.MustCompile(`^`+vpc+`-[0-9a-f]{8}-default$`)),
+						resource.TestCheckResourceAttr(defaultGroupDataAddr, "display_name", "Default ("+vpc+")"),
+						resource.TestMatchResourceAttr(defaultGroupDataAddr, "description", regexp.MustCompile(`^Platform-managed default security group for VPC `+vpc+`\. `)),
+					)
+				}),
 				// The fake's VPC has one subnet prefix: a permit from it to
 				// itself each way, and no allow-all egress.
 				resource.TestCheckResourceAttr(defaultGroupDataAddr, "rule_count", "2"),
@@ -176,10 +201,10 @@ func TestAccVPCPeeringDataSource(t *testing.T) {
 			Config: peeringConfig(cluster, name, remote) + fmt.Sprintf(`
 data %q "read" {
   id         = %q
-  vpc        = "vpc-%s"
+  vpc        = %s.test.vpc
   depends_on = [%s.test]
 }
-`, peeringType, name, cluster, peeringType),
+`, peeringType, name, clusterType, peeringType),
 			Check: resource.ComposeAggregateTestCheckFunc(
 				resource.TestCheckResourceAttr(peeringDataAddr, "state", "active"),
 				resource.TestCheckResourceAttr(peeringDataAddr, "remote_vpc", remote),

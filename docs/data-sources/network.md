@@ -5,7 +5,7 @@ subcategory: ""
 description: |-
   One network, by name, read rather than managed.
   Unlike the resource, this reads a cluster-provisioned network as readily as a tenant one. Those carry a cluster_id, cannot be written through the tenant API at all, and are what a module has to find when it needs to place a workload beside a cluster's own subnet.
-  The fabric-specific values are flattened rather than nested by kind, because a reader is asking what this network resolved to rather than declaring which kind to build. vlan_id here is always what the platform allocated.
+  The fabric-specific values are flattened rather than nested by kind, because a reader is asking what this network resolved to rather than declaring which kind to build. vlan_id here is the VLAN as the platform reports it.
 ---
 
 # k0rdent_network (Data Source)
@@ -14,7 +14,7 @@ One network, by name, read rather than managed.
 
 Unlike the resource, this reads a cluster-provisioned network as readily as a tenant one. Those carry a `cluster_id`, cannot be written through the tenant API at all, and are what a module has to find when it needs to place a workload beside a cluster's own subnet.
 
-The fabric-specific values are flattened rather than nested by kind, because a reader is asking what this network resolved to rather than declaring which kind to build. `vlan_id` here is always what the platform allocated.
+The fabric-specific values are flattened rather than nested by kind, because a reader is asking what this network resolved to rather than declaring which kind to build. `vlan_id` here is the VLAN as the platform reports it.
 
 ## Example Usage
 
@@ -26,7 +26,8 @@ data "k0rdent_network" "training" {
   id = "training-fabric"
 }
 
-# The VLAN the network got, even if it was created with vlan_id = "auto".
+# The VLAN as the platform reports it. For a network created with
+# vlan_id = "auto", that's "auto" until the platform reports a number.
 output "vlan" {
   value = data.k0rdent_network.training.vlan_id
 }
@@ -59,13 +60,13 @@ check "network_is_ours_to_manage" {
 - `display_name` (String) Human-friendly name, for display only.
 - `mtu` (Number) MTU, on an EVPN network.
 - `partition` (String) Partition, on an InfiniBand network.
-- `pkey` (String) The partition key the platform allocated, on an InfiniBand network.
+- `pkey` (String) The partition key the platform reports, on an InfiniBand network. API v1.3.0 reports the one the network was created with, and null when none was asked for.
 - `self_link` (String) Platform-defined reference to this object.
 - `state` (String) Lifecycle state as last read from the platform.
 - `state_message` (String) The platform's own explanation of the state.
 - `tags` (Map of String) User-defined labels, as key-value pairs.
 - `type` (String) `evpn`, `infiniband` or `nvlink`. The other attributes depend on it.
-- `vlan_id` (String) The VLAN the platform allocated, on an EVPN network. Never `auto`: this is the resolved value, not the request.
+- `vlan_id` (String) The VLAN as the platform reports it, on an EVPN network. For one created with `auto` that's `auto` until the platform reports a number, which API v1.3.0 never does, since it reads back the request unchanged.
 - `vpc` (String) The fabric VPC this network attaches to, on a cluster-provisioned network.
 
 ## Related

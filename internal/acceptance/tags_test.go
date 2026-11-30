@@ -341,12 +341,12 @@ resource %q "test" {
 
 resource %q "test" {
   id         = %q
-  vpc        = "vpc-%s"
+  vpc        = %s.test.vpc
   remote_vpc = %q
   tags       = %s
   depends_on = [%s.test]
 }
-`, networkType, network, peeringType, peer, cluster, remote, peerTags, clusterType)
+`, networkType, network, peeringType, peer, clusterType, remote, peerTags, clusterType)
 	}
 	every := []string{clusterAddr, networkAddr, securityGroupAddr, peeringAddr}
 
@@ -432,12 +432,12 @@ func TestAccDefaultTagsTakeOverAPeeringsTag(t *testing.T) {
 		return withDefaultTags(defaults) + clusterConfig(cluster, 1) + fmt.Sprintf(`
 resource %q "test" {
   id         = %q
-  vpc        = "vpc-%s"
+  vpc        = %s.test.vpc
   remote_vpc = %q
   tags       = %s
   depends_on = [%s.test]
 }
-`, peeringType, peer, cluster, remote, peerTags, clusterType)
+`, peeringType, peer, clusterType, remote, peerTags, clusterType)
 	}
 
 	resource.Test(t, resource.TestCase{

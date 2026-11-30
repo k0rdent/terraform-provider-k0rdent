@@ -114,6 +114,16 @@ const (
 	// control plane does when it's observed only after the cluster is
 	// `active`.
 	endpointLate = "fake-endpoint-late"
+
+	// An EVPN network created with `vlan.id = "auto"` and a display name
+	// that carries this reports VLAN 4001 rather than "auto", as a platform
+	// that reports the id it picked would.
+	vlanResolves = "fake-vlan-resolves"
+
+	// A cluster whose display name carries this has no infrastructure
+	// reservation on any pool, so a scale that grows a pool with nodes, or
+	// shrinks any, gets API v1.3.0's 422 for that.
+	noReservation = "fake-no-reservation"
 )
 
 // settle advances a transient state once it has been read settleAfter times,
@@ -232,6 +242,7 @@ func newHandler(s *state, secrets runSecrets, port string, shutdown func()) http
 	mux.HandleFunc("POST /_harness/regions/{region}/projects/{project}/credentials/{id}/{action}", secrets.owner(s.sshKeyHarness))
 	mux.HandleFunc("POST /_harness/regions/{region}/projects/{project}/clusters/{id}/endpoint/{action}", secrets.owner(s.clusterEndpointHarness))
 	mux.HandleFunc("POST /_harness/regions/{region}/projects/{project}/vpcs/{id}/drop", secrets.owner(s.dropVPCHarness))
+	mux.HandleFunc("GET /_harness/regions/{region}/projects/{project}/owners/{kind}/{id}/vpc", secrets.owner(s.ownedVPCHarness))
 	counts := newRequestCounts()
 	mux.HandleFunc("GET /_harness/requests", secrets.owner(counts.serve))
 	s.routes(mux, secrets.auth)
@@ -590,11 +601,12 @@ func seedLeftoverCluster(s *state) {
 		o = newObjects(sc)
 		s.scopes[sc] = o
 	}
-	o.vpcForOwner("cluster", leftover, uidFor(o.scope, "cluster", leftover))
-	o.networks[at{id: "vpc-" + leftover + "-ib"}] = &fakeNetwork{
-		id: "vpc-" + leftover + "-ib", uid: o.newUID("network", leftover+"-ib"),
+	v := o.vpcForOwner("cluster", leftover, uidFor(o.scope, "cluster", leftover))
+	ib := generatedID("net", v.id+"/cluster-ib")
+	o.networks[at{id: ib}] = &fakeNetwork{
+		id: ib, uid: o.newUID("network", ib),
 		kind:      "infiniband",
-		clusterID: leftover, vpc: ufoCRName("vpc-" + leftover), schemaEntryID: "cluster-ib",
+		clusterID: v.ownerUID, vpc: ufoCRName(v.id), schemaEntryID: "cluster-ib",
 		state: "active", displayName: ptr("cluster infiniband network"),
 	}
 }
@@ -847,6 +859,7 @@ var catalog = []fakeClusterType{
 		fakeVersion{}, fakeVersion{}, fakeVersion{poolMax: map[string]int32{"workers": 1}},
 		fakeVersion{bmaasOnly: true}, fakeVersion{}),
 	poolGrowType(),
+	mixedPoolsType(),
 	{
 		// No `available` version, so the list leaves it out unless asked, and
 		// a create can't bind it.
@@ -876,6 +889,17 @@ func poolGrowType() fakeClusterType {
 		fakeVersion{}, fakeVersion{})
 	ct.pools = append(ct.pools,
 		fakePool{id: "system", role: "worker", displayName: "System", def: i32(1), min: i32(1), max: i32(1), since: 2})
+	return ct
+}
+
+// mixedPoolsType is a ClusterType with two worker pools, one of which can
+// stand at zero, so one apply can grow a pool from nothing and shrink
+// another. API v1.3.0 admits the first on a pool with no reservation and
+// refuses the second.
+func mixedPoolsType() fakeClusterType {
+	ct := boundsType("gpu-mixed-pools", "abababab", "Two worker pools, one of which can stand at zero.", fakeVersion{})
+	ct.pools = append(ct.pools,
+		fakePool{id: "batch", role: "worker", displayName: "Batch", def: i32(0), min: i32(0), max: i32(8)})
 	return ct
 }
 
@@ -1664,6 +1688,12 @@ func (s *state) scaleCluster(w http.ResponseWriter, r *http.Request) {
 		apiError(w, http.StatusUnprocessableEntity, "INVALID_ARGUMENT", msg)
 		return
 	}
+	for _, want := range body.NodePools {
+		if msg := unreservedScale(c.pools, want.ID, want.NodeCount); msg != "" && nameCarries(c.displayName, noReservation) {
+			errorEnvelope(w, http.StatusUnprocessableEntity, "", msg, nil)
+			return
+		}
+	}
 
 	c.targets = map[string]int{}
 	for _, want := range body.NodePools {
@@ -1674,6 +1704,24 @@ func (s *state) scaleCluster(w http.ResponseWriter, r *http.Request) {
 	c.start("scaling node pools", "reserving-hardware", "provisioning-nodes")
 
 	writeJSON(w, http.StatusOK, s.clusterBody(region, c, false))
+}
+
+// unreservedScale is API v1.3.0's 422 for scaling pool to count when the pool
+// has no infrastructure reservation, or "" when it admits the scale
+// (services/compute/internal/service/cluster.go,
+// validateClusterScaleNodePoolInput). Growing is allowed only from zero nodes,
+// and shrinking never. On a kind stack, with no hardware to reserve, every
+// pool is unreserved, so only a scale up from zero is admitted.
+func unreservedScale(pools map[string]int, pool string, count int) string {
+	current := pools[pool]
+	switch {
+	case count < current:
+		return fmt.Sprintf("validation: node pool %q has no reservation; scale-down requires a bound infrastructure reservation", pool)
+	case current != 0:
+		return fmt.Sprintf("validation: node pool %q has no reservation and %d existing node(s); scale-up "+
+			"without a reservation is only supported when the pool has zero nodes", pool, current)
+	}
+	return ""
 }
 
 func (c *cluster) start(message string, stages ...string) {
@@ -2103,6 +2151,26 @@ func (s *state) dropVPCHarness(w http.ResponseWriter, r *http.Request) {
 	o.dropOwnerNetwork(id)
 	o.dropVPC(id)
 	w.WriteHeader(http.StatusNoContent)
+}
+
+// ownedVPCHarness answers the id of the VPC an owner's workflow made, as
+// {"id": ...}, without moving any row a step. The id is generated, so a test
+// that needs it outside Terraform asks here rather than spelling it. {kind}
+// is `cluster` or `instance_group`, as a VPC's `ownerKind` says, and {id} is
+// the owner's id for the test's convenience: the platform links a VPC by the
+// owner's uid. Every owner here has one VPC, from the fabric schema entry.
+func (s *state) ownedVPCHarness(w http.ResponseWriter, r *http.Request) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	o := s.in(r)
+	kind, owner := r.PathValue("kind"), r.PathValue("id")
+	for _, v := range o.vpcs {
+		if v.ownerKind == kind && v.owner == owner {
+			writeJSON(w, http.StatusOK, map[string]any{"id": v.id})
+			return
+		}
+	}
+	http.Error(w, "no VPC is owned by that "+kind, http.StatusNotFound)
 }
 
 // ---------------------------------------------------------------------------
