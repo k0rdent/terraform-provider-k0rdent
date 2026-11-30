@@ -147,13 +147,12 @@ func (r *subnetResource) Schema(ctx context.Context, _ resource.SchemaRequest, r
 					"address pool's URI, as its `self_link` gives it, in the subnet's region. The platform also " +
 					"takes the older form with `compute` in place of `networking`, and changing one form to the " +
 					"other for the same pool records the new spelling without replacing the subnet. The platform " +
-					"refuses a bare pool id, so the plan does.",
+					"refuses a bare pool id, so the plan refuses one for a new subnet or a move to another pool.",
 				PlanModifiers: []planmodifier.String{stringplanmodifier.RequiresReplaceIf(poolReplacesUnlessUnreported,
 					"replaces the subnet when it changes. A subnet a cluster made reports no pool, so after "+
 						"importing one the first apply records the configured value without replacing anything",
 					"replaces the subnet when it changes. A subnet a cluster made reports no pool, so after "+
 						"importing one the first apply records the configured value without replacing anything")},
-				Validators: []validator.String{addressPoolURI{}},
 			},
 			"prefix_length": schema.Int64Attribute{
 				Required: true,
@@ -283,6 +282,7 @@ func (r *subnetResource) ModifyPlan(ctx context.Context, req resource.ModifyPlan
 	if resp.Diagnostics.HasError() {
 		return
 	}
+	refuseBareAddressPool(ctx, req, resp)
 	checkSubnetFitsPool(ctx, r.meta, req, resp)
 	if resp.Diagnostics.HasError() {
 		return
@@ -467,8 +467,16 @@ func (r *subnetResource) Update(ctx context.Context, req resource.UpdateRequest,
 // The two URI forms of one pool, the networking path and the compute alias,
 // are the same pool, so moving between them records the new spelling in
 // place.
-func poolReplacesUnlessUnreported(_ context.Context, req planmodifier.StringRequest, resp *stringplanmodifier.RequiresReplaceIfFuncResponse) {
-	resp.RequiresReplace = !req.StateValue.IsNull() && !samePool(req.StateValue, req.PlanValue)
+func poolReplacesUnlessUnreported(ctx context.Context, req planmodifier.StringRequest, resp *stringplanmodifier.RequiresReplaceIfFuncResponse) {
+	// The provider's region fills an unset one later in the plan, so the
+	// region state holds stands in: a change of region replaces the subnet
+	// anyway.
+	var region types.String
+	resp.Diagnostics.Append(req.Plan.GetAttribute(ctx, path.Root("region"), &region)...)
+	if region.IsUnknown() || region.IsNull() {
+		resp.Diagnostics.Append(req.State.GetAttribute(ctx, path.Root("region"), &region)...)
+	}
+	resp.RequiresReplace = !req.StateValue.IsNull() && !samePool(req.StateValue, req.PlanValue, region)
 }
 
 // replaceUnlessUnrecorded is RequiresReplace for a value the API does not

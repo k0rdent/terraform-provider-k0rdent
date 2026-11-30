@@ -1,6 +1,8 @@
 package acceptance
 
 import (
+	"encoding/json"
+	"path/filepath"
 	"regexp"
 	"strings"
 	"testing"
@@ -132,4 +134,104 @@ func TestAccSubnetGatewayRecordedAfterAnImportWarns(t *testing.T) {
 	}
 	mustSay(t, "the import plan", out, "The subnet's address pool isn't routable",
 		"1 to import, 0 to add, 1 to change, 0 to destroy")
+}
+
+// A provider before the URI check let a subnet hold a bare pool id. The
+// platform never accepted one at create, but such a state may exist, and it
+// mustn't block a plan or a destroy: the value is never sent again. Moving
+// it to the pool's URI in the same region records the new spelling in place.
+func TestAccSubnetBarePoolIDInStateDoesNotBlock(t *testing.T) {
+	t.Parallel()
+	const network, name = "acc-bare-pool-net", "acc-bare-pool"
+	uri := subnetConfig(network, name)
+	bare := strings.Replace(uri, `"/v1/regions/us-texas-1/networking/address-pools/tenant"`, `"tenant"`, 1)
+	c := newCLIRun(t)
+	c.write(uri)
+	if out, ok := c.run("apply", "-auto-approve"); !ok {
+		t.Fatalf("the create failed:\n%s", out)
+	}
+	// What the earlier provider left: the bare id in state.
+	pulled, ok := c.run("state", "pull")
+	if !ok {
+		t.Fatalf("state pull failed:\n%s", pulled)
+	}
+	var st struct {
+		Serial    int `json:"serial"`
+		Resources []struct {
+			Type string `json:"type"`
+		} `json:"resources"`
+	}
+	if err := json.Unmarshal([]byte(pulled), &st); err != nil {
+		t.Fatal(err)
+	}
+	var raw map[string]any
+	if err := json.Unmarshal([]byte(pulled), &raw); err != nil {
+		t.Fatal(err)
+	}
+	resources, ok := raw["resources"].([]any)
+	if !ok {
+		t.Fatalf("state has no resources:\n%s", pulled)
+	}
+	for i, r := range st.Resources {
+		if r.Type != subnetType {
+			continue
+		}
+		res, isMap := resources[i].(map[string]any)
+		instances, isList := res["instances"].([]any)
+		if !isMap || !isList || len(instances) != 1 {
+			t.Fatalf("subnet in state isn't one instance:\n%s", pulled)
+		}
+		instance, isMap := instances[0].(map[string]any)
+		attrs, hasAttrs := instance["attributes"].(map[string]any)
+		if !isMap || !hasAttrs {
+			t.Fatalf("subnet in state has no attributes:\n%s", pulled)
+		}
+		attrs["address_pool"] = "tenant"
+	}
+	raw["serial"] = st.Serial + 1
+	legacy, err := json.Marshal(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeFile(t, filepath.Join(c.dir, "legacy.tfstate"), string(legacy))
+	if out, ok := c.run("state", "push", "legacy.tfstate"); !ok {
+		t.Fatalf("state push failed:\n%s", out)
+	}
+
+	c.write(bare)
+	if out, code := c.runCode("plan", "-detailed-exitcode"); code != 0 {
+		t.Errorf("a plan with the bare id in state and configuration exits %d, want 0:\n%s", code, out)
+	}
+	c.write(uri)
+	out, code := c.runCode("plan", "-detailed-exitcode")
+	if code != 2 {
+		t.Errorf("a plan moving to the pool's URI exits %d, want 2:\n%s", code, out)
+	}
+	mustSay(t, "the plan moving to the URI", out, "0 to add, 1 to change, 0 to destroy")
+	c.write(bare)
+	if out, ok := c.run("destroy", "-auto-approve"); !ok {
+		t.Errorf("the destroy with the bare id in state failed:\n%s", out)
+	}
+}
+
+// A new subnet, or one moved to another pool, can't name a bare id.
+func TestAccSubnetBarePoolIDRefusedOnAChange(t *testing.T) {
+	t.Parallel()
+	const network, name = "acc-bare-change-net", "acc-bare-change"
+	uri := subnetConfig(network, name)
+	resource.Test(t, resource.TestCase{
+		ProtoV6ProviderFactories: protoV6,
+		CheckDestroy: resource.ComposeAggregateTestCheckFunc(
+			checkGone(subnetType, subnetPath),
+			checkGone(networkType, networkPath),
+		),
+		Steps: []resource.TestStep{
+			{Config: uri},
+			{
+				Config:      strings.Replace(uri, `"/v1/regions/us-texas-1/networking/address-pools/tenant"`, `"cluster-local"`, 1),
+				PlanOnly:    true,
+				ExpectError: regexp.MustCompile(`address_pool isn't an address pool's URI`),
+			},
+		},
+	})
 }

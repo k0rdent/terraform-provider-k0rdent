@@ -15,7 +15,7 @@ resource/k0rdent_network: An import records the `infiniband.pkey` the platform r
 ```
 
 ```release-note:bug
-resource/k0rdent_subnet: Refuse at plan an `address_pool` that isn't an address pool's URI, such as a bare pool id, or that names a pool in another region. The platform refuses both when the subnet is created. Both URI forms it takes, under `networking/` and the older `compute/`, are accepted, and moving between them for the same pool doesn't replace the subnet
+resource/k0rdent_subnet: Refuse at plan an `address_pool` that isn't an address pool's URI, such as a bare pool id, or that names a pool in another region, when the subnet is created or moved to another pool. The platform refuses both when the subnet is created. A bare id state already holds doesn't block a plan or destroy, and moving it to the same pool's URI records it in place. Both URI forms it takes, under `networking/` and the older `compute/`, are accepted, and moving between them for the same pool doesn't replace the subnet
 ```
 
 ```release-note:bug

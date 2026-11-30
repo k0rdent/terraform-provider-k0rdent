@@ -11,7 +11,6 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/diag"
 	"github.com/hashicorp/terraform-plugin-framework/path"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
-	"github.com/hashicorp/terraform-plugin-framework/schema/validator"
 	"github.com/hashicorp/terraform-plugin-framework/types"
 	"github.com/hashicorp/terraform-plugin-log/tflog"
 
@@ -98,7 +97,7 @@ func checkSubnetFitsPool(ctx context.Context, meta *Meta, req resource.ModifyPla
 		// A subnet a cluster made reports no pool, so an import of one holds
 		// none. Its first apply only records the configured pool, which is
 		// never sent, so the subnet it already is isn't checked against it.
-		checkSize = !priorPool.IsNull() && (!samePool(priorPool, pool) || !priorLength.Equal(length))
+		checkSize = !priorPool.IsNull() && (!samePool(priorPool, pool, region) || !priorLength.Equal(length))
 		checkGateway = checkGateway && (checkSize || !priorGateway.ValueBool())
 	}
 	if !checkSize && !checkGateway {
@@ -137,25 +136,35 @@ func checkSubnetFitsPool(ctx context.Context, meta *Meta, req resource.ModifyPla
 	}
 }
 
-// addressPoolURI refuses an `address_pool` that isn't an address pool's URI.
+// refuseBareAddressPool refuses an `address_pool` that isn't an address
+// pool's URI when the plan creates the subnet or moves it to another pool.
 // API v1.3.0 answers anything else, a bare pool id included, with a 422 at
-// create (services/compute/internal/service/subnet.go, CreateSubnet).
-type addressPoolURI struct{}
-
-func (addressPoolURI) Description(context.Context) string {
-	return "Must be an address pool's URI, as its `self_link` gives it"
-}
-
-func (v addressPoolURI) MarkdownDescription(ctx context.Context) string { return v.Description(ctx) }
-
-func (addressPoolURI) ValidateString(_ context.Context, req validator.StringRequest, resp *validator.StringResponse) {
-	if req.ConfigValue.IsNull() || req.ConfigValue.IsUnknown() || isAddressPoolURI(req.ConfigValue.ValueString()) {
+// create (services/compute/internal/service/subnet.go, CreateSubnet). A value
+// state already holds, or one an import only records, is never sent, so it's
+// left alone: a plan or destroy of a subnet that has it goes ahead.
+func refuseBareAddressPool(ctx context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse) {
+	if req.Plan.Raw.IsNull() {
 		return
 	}
-	resp.Diagnostics.AddAttributeError(req.Path, "address_pool isn't an address pool's URI",
+	var pool, region types.String
+	if resp.Plan.GetAttribute(ctx, path.Root("address_pool"), &pool).HasError() ||
+		resp.Plan.GetAttribute(ctx, path.Root("region"), &region).HasError() {
+		return
+	}
+	if pool.IsUnknown() || pool.IsNull() || isAddressPoolURI(pool.ValueString()) {
+		return
+	}
+	if !req.State.Raw.IsNull() {
+		var prior types.String
+		if req.State.GetAttribute(ctx, path.Root("address_pool"), &prior).HasError() ||
+			prior.IsNull() || samePool(prior, pool, region) {
+			return
+		}
+	}
+	resp.Diagnostics.AddAttributeError(path.Root("address_pool"), "address_pool isn't an address pool's URI",
 		fmt.Sprintf("%q isn't the URI of an address pool, and the platform takes nothing else: it refuses a "+
 			"bare pool id when the subnet is created. Use the pool's `self_link`, which the `%s` and `%s` "+
-			"data sources report.", req.ConfigValue.ValueString(),
+			"data sources report.", pool.ValueString(),
 			ResourceName(addressPoolsDataSourceSuffix), ResourceName(addressPoolDataSourceSuffix)))
 }
 
@@ -218,16 +227,17 @@ func addressPoolRef(ref string, region types.String) (string, string, bool) {
 }
 
 // samePool reports whether two address_pool values name the same pool, as
-// the two URI forms of one pool do.
-func samePool(a, b types.String) bool {
+// the two URI forms of one pool do, and as a bare id does a URI of the pool
+// by that id in the subnet's region.
+func samePool(a, b, region types.String) bool {
 	if a.Equal(b) {
 		return true
 	}
 	if a.IsNull() || a.IsUnknown() || b.IsNull() || b.IsUnknown() {
 		return false
 	}
-	ra, ia, okA := addressPoolRef(a.ValueString(), types.StringNull())
-	rb, ib, okB := addressPoolRef(b.ValueString(), types.StringNull())
+	ra, ia, okA := addressPoolRef(a.ValueString(), region)
+	rb, ib, okB := addressPoolRef(b.ValueString(), region)
 	return okA && okB && ra == rb && ia == ib
 }
 
