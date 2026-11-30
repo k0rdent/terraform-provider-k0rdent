@@ -96,6 +96,12 @@ A 502 or 504, or a connection that drops before an answer, is retried on a
 GET, PUT or DELETE only. A refused connection is reported at once: nothing is
 listening at `endpoint`.
 
+A cluster is the exception, because its update and delete go by name and a
+cluster made under the same name since could get the resend. Its update or
+delete is sent again only after a read finds the same UID. A 502, a 504 or a
+dropped connection there isn't resent: a destroy reads the cluster to learn
+what happened, and an update asks for a new plan.
+
 A resent DELETE can get a 409 if the first one already worked. So a destroy
 that gets a 409 reads the resource first. If it's `deleting` or gone, the
 destroy waits for it. Otherwise the 409 is reported. The security group and

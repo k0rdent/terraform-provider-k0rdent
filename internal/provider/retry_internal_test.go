@@ -807,9 +807,10 @@ func TestRetriedStatusesAreWhatRetryableRetries(t *testing.T) {
 	}
 }
 
-// A held write is resent only after a deferral, a 429 or a 503 with
-// Retry-After, and only once a fresh read confirms the object. Any other
-// answer goes back to the caller. A read is retried as before.
+// A held write is resent only after a deferral, a 429, a 503 with
+// Retry-After or a 503 retryable resends anywhere, and only once a fresh read
+// confirms the object. Any other answer goes back to the caller. A read is
+// retried as before.
 func TestAHeldWriteIsResentOnlyAfterADeferralAndARead(t *testing.T) {
 	for _, tc := range []struct {
 		method   string
@@ -824,7 +825,8 @@ func TestAHeldWriteIsResentOnlyAfterADeferralAndARead(t *testing.T) {
 		{http.MethodPatch, reply{status: http.StatusTooManyRequests}, true, 1, 1},
 		{http.MethodPatch, reply{status: http.StatusServiceUnavailable}, false, 1, 0},
 		{http.MethodPost, reply{status: http.StatusServiceUnavailable}, false, 1, 0},
-		{http.MethodDelete, reply{status: http.StatusServiceUnavailable}, false, 1, 0},
+		{http.MethodDelete, reply{status: http.StatusServiceUnavailable}, false, 2, 1},
+		{http.MethodDelete, reply{status: http.StatusServiceUnavailable}, true, 1, 1},
 		{http.MethodDelete, reply{status: http.StatusGatewayTimeout}, false, 1, 0},
 		{http.MethodGet, reply{status: http.StatusGatewayTimeout}, false, 2, 0},
 	} {
@@ -875,5 +877,36 @@ func TestAHeldDeleteIsNotResentAfterADrop(t *testing.T) {
 	ctx := confirmBeforeResend(context.Background(), func(context.Context) error { return nil })
 	if _, err := send(t, ctx, rt, http.MethodDelete, srv.URL, ""); err == nil || calls != 1 {
 		t.Errorf("a dropped held DELETE: %d sends, error %v, want one send and the drop", calls, err)
+	}
+}
+
+// The contract says a 503 on updateCluster changed nothing, so a held
+// cluster's PATCH that gets one is sent again once a read confirms the UID,
+// and not at all when the read finds another cluster.
+func TestAHeldClusterUpdate503IsResentAfterARead(t *testing.T) {
+	for _, refuse := range []bool{false, true} {
+		srv := newScriptedServer(t, reply{status: http.StatusServiceUnavailable}, reply{status: http.StatusOK})
+		rt := newRateLimitTransport(testTransport(t))
+		rt.jitter = func(time.Duration) time.Duration { return 0 }
+		rt.sleep = func(context.Context, time.Duration) error { return nil }
+		confirms := 0
+		ctx := confirmBeforeResend(context.Background(), func(context.Context) error {
+			confirms++
+			if refuse {
+				return errors.New("another cluster")
+			}
+			return nil
+		})
+		_, err := sendAs(t, ctx, rt, srv.URL, func(ctx context.Context, c *k0rdent.Client) (*http.Response, error) {
+			return c.UpdateClusterWithBody(ctx, "us-texas-1", "demo", "c1", "application/json", strings.NewReader(`{"displayName":"new"}`))
+		})
+		wantCalls := 2
+		if refuse {
+			wantCalls = 1
+		}
+		if srv.calls() != wantCalls || confirms != 1 || (err != nil) != refuse {
+			t.Errorf("held updateCluster 503 (read refuses %v): %d calls, %d reads, error %v, want %d calls and 1 read",
+				refuse, srv.calls(), confirms, err, wantCalls)
+		}
 	}
 }

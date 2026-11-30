@@ -445,9 +445,10 @@ func TestAHeldDeleteIsReadBeforeAnythingMore(t *testing.T) {
 	}
 }
 
-// An update of a held cluster resends a PATCH only after a 429, and only
-// once a read confirms the held UID. A 503 without Retry-After may have been
-// acted on, so it's reported for a re-plan.
+// An update of a held cluster resends a PATCH only after a 429 or a 503,
+// which the contract says changed nothing on updateCluster, and only once a
+// read confirms the held UID. A 504 may have been acted on, so it's reported
+// for a re-plan.
 func TestAHeldClusterUpdateResendsOnlyAfterADeferral(t *testing.T) {
 	t.Parallel()
 	for _, tc := range []struct {
@@ -458,7 +459,9 @@ func TestAHeldClusterUpdateResendsOnlyAfterADeferral(t *testing.T) {
 	}{
 		{http.StatusTooManyRequests, false, 2, false},
 		{http.StatusTooManyRequests, true, 1, true},
-		{http.StatusServiceUnavailable, false, 1, true},
+		{http.StatusServiceUnavailable, false, 2, false},
+		{http.StatusServiceUnavailable, true, 1, true},
+		{http.StatusGatewayTimeout, false, 1, true},
 	} {
 		p := &identityAPI{groups: []any{}, retrying: true, onWrite: func(n int) int {
 			if n == 1 {

@@ -39,10 +39,12 @@ import (
 //
 // A write made under confirmBeforeResend, which a held cluster's update and
 // destroy use, goes by name, and a resend could reach another object made
-// under it since. So it's resent only after a deferral, a 429 or a 503 with
-// Retry-After, which say the request wasn't processed, and only once a fresh
-// read confirms the object it's for. Any other answer, a drop included, is
-// handed back for the caller to reconcile.
+// under it since. So it's resent only after an answer that says the request
+// wasn't processed, and only once a fresh read confirms the object it's for.
+// That's a 429, a 503 with Retry-After, or a 503 that retryable resends on
+// any request: one the contract says changed nothing, as on updateCluster, or
+// one on a DELETE, which can be sent twice. Any other answer, a drop
+// included, is handed back for the caller to reconcile.
 //
 // Nothing else is retried. A 5xx on a POST may have been acted on, a 500 is a
 // fault that sending again repeats, a 401 from a revoked credential looks like
@@ -112,7 +114,8 @@ func (t rateLimitTransport) RoundTrip(req *http.Request) (*http.Response, error)
 			operation, _ := k0rdent.OperationIDFromContext(ctx)
 			what, retry := retryable(req.Method, operation, resp.StatusCode)
 			if confirm != nil {
-				retry, what = deferred(resp, t.now()), whyRateLimited
+				contract := retry && resp.StatusCode == http.StatusServiceUnavailable
+				retry, what = deferred(resp, t.now()) || contract, whyRateLimited
 				if resp.StatusCode == http.StatusServiceUnavailable {
 					what = whyUnavailable
 				}
