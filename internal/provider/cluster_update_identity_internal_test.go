@@ -654,3 +654,39 @@ func TestAReplacementDeleteChecksTheFailedCreateMark(t *testing.T) {
 		t.Errorf("deletes %d:\n%s", deletes, diagText(diags))
 	}
 }
+
+// A held DELETE the platform keeps answering 503 is resent by the transport
+// as far as it goes, after a read each time, and then reported. The destroy
+// doesn't start the transport's resends over again.
+func TestAHeldDeleteThatKeepsMeetingA503IsReported(t *testing.T) {
+	t.Parallel()
+	var mu sync.Mutex
+	deletes := 0
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		defer mu.Unlock()
+		if r.Method == http.MethodDelete {
+			deletes++
+			writeTestError(t, w, http.StatusServiceUnavailable, "fixture: unavailable")
+			return
+		}
+		writeTestJSON(t, w, http.StatusOK, map[string]any{"id": "c1", "uid": identityHeld, "state": "active"})
+	}))
+	t.Cleanup(server.Close)
+	rt := newRateLimitTransport(testTransport(t))
+	rt.jitter = func(time.Duration) time.Duration { return 0 }
+	client, err := k0rdent.New(server.URL, k0rdent.WithTransport(rt))
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := &clusterResource{meta: &Meta{Client: client, Region: "test", Project: "test",
+		Wait: waitConfig{Timeout: 5 * time.Second, Interval: time.Millisecond}}}
+	var diags diag.Diagnostics
+	r.startDelete(context.Background(), clusterTarget{region: "test", project: "test"}, "c1", identityHeld,
+		destroyCancels, true, failedCreateMark{}, &diags)
+	mu.Lock()
+	defer mu.Unlock()
+	if deletes != rt.retries+1 || !diags.HasError() || !strings.Contains(diagText(diags), "503") {
+		t.Errorf("deletes %d, want %d:\n%s", deletes, rt.retries+1, diagText(diags))
+	}
+}

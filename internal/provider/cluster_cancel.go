@@ -4,7 +4,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
+	"syscall"
 	"time"
 
 	"github.com/hashicorp/terraform-plugin-framework/diag"
@@ -191,7 +193,10 @@ func (r *clusterResource) startDelete(ctx context.Context, target clusterTarget,
 			// nothing landed, and the DELETE goes again. One that did land and
 			// meets this resend is answered 409, which the path below waits out.
 			current, readErr := read(ctx)
-			settled := current.state == k0rdent.ClusterStateActive || current.state == k0rdent.ClusterStateFailed
+			// Only a gateway timeout or a drop is sent again here. The
+			// transport already resent a 429 or a 503 as far as it would.
+			settled := (current.state == k0rdent.ClusterStateActive || current.state == k0rdent.ClusterStateFailed) &&
+				gatewayOrDrop(answer, err)
 			switch {
 			case readErr != nil:
 			case !current.found || current.state == k0rdent.ClusterStateDeleting:
@@ -255,6 +260,15 @@ func (r *clusterResource) startDelete(ctx context.Context, target clusterTarget,
 	}
 	addAPIError(diags, "delete the cluster", refused.HTTPResponse, refused.Body, nil)
 	return false
+}
+
+// gatewayOrDrop is an answer that doesn't say whether the platform acted: a
+// 502, a 504 or a connection dropped before any answer.
+func gatewayOrDrop(resp *http.Response, err error) bool {
+	if err != nil {
+		return errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, syscall.ECONNRESET)
+	}
+	return resp != nil && (resp.StatusCode == http.StatusBadGateway || resp.StatusCode == http.StatusGatewayTimeout)
 }
 
 // deleteAnswer is the error a DELETE's answer stands for.
