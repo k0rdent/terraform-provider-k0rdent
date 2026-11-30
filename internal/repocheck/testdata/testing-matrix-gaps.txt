@@ -31,7 +31,6 @@ k0rdent_instance_group timeouts.update import
 k0rdent_instance_group timeouts.update update
 k0rdent_kubernetes_cluster allow_replace import
 k0rdent_kubernetes_cluster adopt_only import
-k0rdent_kubernetes_cluster create_token update
 k0rdent_kubernetes_cluster description import
 k0rdent_kubernetes_cluster on_destroy_busy import
 k0rdent_kubernetes_cluster on_failed import
@@ -39,7 +38,6 @@ k0rdent_kubernetes_cluster ssh_access.ssh_public_key_refs update
 k0rdent_kubernetes_cluster ssh_access.ssh_public_keys import
 k0rdent_kubernetes_cluster ssh_access.sudo update
 k0rdent_kubernetes_cluster storage_ceiling_gib import
-k0rdent_kubernetes_cluster tags import
 k0rdent_kubernetes_cluster timeouts.delete import
 k0rdent_kubernetes_cluster timeouts.update import
 k0rdent_network allow_replace import
