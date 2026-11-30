@@ -98,9 +98,12 @@ listening at `endpoint`.
 
 A cluster is the exception, because its update and delete go by name and a
 cluster made under the same name since could get the resend. Its update or
-delete is sent again only after a read finds the same UID. A 502, a 504 or a
-dropped connection there isn't resent: a destroy reads the cluster to learn
-what happened, and an update asks for a new plan.
+delete is sent again only after a read finds the same UID. After a 502, a 504
+or a dropped connection, a destroy reads the cluster: gone or `deleting`
+means the delete landed, and still `active` or `failed` under the same UID
+means it didn't, so the delete goes again, up to three times in all. An
+update asks for a new plan. A cluster's scale, upgrade or cancel isn't
+resent after a 503, which there can mean it was acted on.
 
 A resent DELETE can get a 409 if the first one already worked. So a destroy
 that gets a 409 reads the resource first. If it's `deleting` or gone, the

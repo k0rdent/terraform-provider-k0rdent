@@ -532,3 +532,75 @@ func TestAResumeThatReadsDeletedIsNoFailedCreate(t *testing.T) {
 		t.Errorf("a resume that read `deleted` gave:\n%s", text)
 	}
 }
+
+// A held cluster's DELETE that met a 502, a 504 or a dropped connection, and
+// that a read then finds still settled under the held UID, landed nothing, so
+// it's sent again, at most maxDeleteAsks times in all.
+func TestAnUnansweredHeldDeleteIsSentAgainWhenNothingLanded(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name    string
+		first   int // 0 drops the connection
+		state   string
+		always  bool // every DELETE goes unanswered
+		deletes int
+		waits   bool
+	}{
+		{"502 active", http.StatusBadGateway, "active", false, 2, true},
+		{"504 failed", http.StatusGatewayTimeout, "failed", false, 2, true},
+		{"drop active", 0, "active", false, 2, true},
+		{"504 every time", http.StatusGatewayTimeout, "active", true, maxDeleteAsks, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			var mu sync.Mutex
+			deletes := 0
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				mu.Lock()
+				defer mu.Unlock()
+				if r.Method == http.MethodDelete {
+					if deletes++; deletes == 1 || tc.always {
+						if tc.first == 0 {
+							hijacker, ok := w.(http.Hijacker)
+							if !ok {
+								t.Error("the test server can't drop a connection")
+								return
+							}
+							conn, _, err := hijacker.Hijack()
+							if err != nil {
+								t.Error(err)
+								return
+							}
+							_ = conn.Close()
+							return
+						}
+						writeTestError(t, w, tc.first, "fixture: no answer")
+						return
+					}
+					w.WriteHeader(http.StatusNoContent)
+					return
+				}
+				writeTestJSON(t, w, http.StatusOK, map[string]any{"id": "c1", "uid": identityHeld, "state": tc.state})
+			}))
+			t.Cleanup(server.Close)
+			rt := newRateLimitTransport(testTransport(t))
+			rt.jitter = func(time.Duration) time.Duration { return 0 }
+			client, err := k0rdent.New(server.URL, k0rdent.WithTransport(rt))
+			if err != nil {
+				t.Fatal(err)
+			}
+			r := &clusterResource{meta: &Meta{Client: client, Region: "test", Project: "test",
+				Wait: waitConfig{Timeout: 5 * time.Second, Interval: time.Millisecond}}}
+			var diags diag.Diagnostics
+			waits := r.startDelete(context.Background(), clusterTarget{region: "test", project: "test"}, "c1", identityHeld,
+				destroyCancels, true, failedCreateMark{}, &diags)
+			mu.Lock()
+			defer mu.Unlock()
+			text := strings.Join(strings.Fields(diagText(diags)), " ")
+			if deletes != tc.deletes || waits != tc.waits || diags.HasError() != tc.always ||
+				tc.always && !strings.Contains(text, "Run `terraform destroy` again") {
+				t.Errorf("deletes %d, waits %t, diagnostics:\n%s", deletes, waits, text)
+			}
+		})
+	}
+}

@@ -185,10 +185,26 @@ func (r *clusterResource) startDelete(ctx context.Context, target clusterTarget,
 		if deleted != nil {
 			answer = deleted.HTTPResponse
 		}
-		if held != "" && unanswered(answer, err) {
-			// Never resent on such an answer (confirmBeforeResend), so a read of the held UID says what it did.
-			if current, readErr := read(ctx); readErr == nil && (!current.found || current.state == k0rdent.ClusterStateDeleting) {
+		if held != "" && unanswered(answer, err) && ctx.Err() == nil {
+			// The transport doesn't resend this (confirmBeforeResend), so a read
+			// of the held UID says what it did. Still settled under the held UID,
+			// nothing landed, and the DELETE goes again. One that did land and
+			// meets this resend is answered 409, which the path below waits out.
+			current, readErr := read(ctx)
+			settled := current.state == k0rdent.ClusterStateActive || current.state == k0rdent.ClusterStateFailed
+			switch {
+			case readErr != nil:
+			case !current.found || current.state == k0rdent.ClusterStateDeleting:
 				return current.found
+			case settled && asked+1 < maxDeleteAsks:
+				asked++
+				continue
+			case settled:
+				addAdvisedError(diags, "Could not delete the cluster", fmt.Sprintf("The platform didn't say whether it "+
+					"took the delete, %d times, and the cluster still reads `%s` under the UID this state holds. "+
+					"Nothing more was sent. Run `terraform destroy` again: it reads the cluster first, and waits "+
+					"for a delete already under way.", maxDeleteAsks, current.state), deleteAnswer(answer, deleted, err))
+				return false
 			}
 		}
 		switch {
@@ -239,6 +255,14 @@ func (r *clusterResource) startDelete(ctx context.Context, target clusterTarget,
 	}
 	addAPIError(diags, "delete the cluster", refused.HTTPResponse, refused.Body, nil)
 	return false
+}
+
+// deleteAnswer is the error a DELETE's answer stands for.
+func deleteAnswer(resp *http.Response, deleted *k0rdent.DeleteClusterResponse, err error) error {
+	if err != nil || deleted == nil {
+		return err
+	}
+	return k0rdent.CheckResponse(resp, deleted.Body)
 }
 
 // maxDeleteAsks is how many times a destroy sends deleteCluster before it
