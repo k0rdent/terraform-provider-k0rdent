@@ -40,8 +40,8 @@ resource "k0rdent_network" "training" {
     mtu          = 9000
     dns_servers  = ["10.0.0.2", "10.0.0.3"]
 
-    # "auto" lets the platform pick. `vlan_id_resolved` holds the id once the
-    # platform reports one, and is null while it reports "auto".
+    # "auto" lets the platform pick. `vlan_id_resolved` holds what the
+    # platform reports: "auto" until it reports a number.
     vlan_id = "auto"
   }
 }
@@ -102,11 +102,11 @@ Optional:
 - `dhcp_enabled` (Boolean) Whether DHCP serves addresses on this network. When the platform reports no value, as for a network created without one, state holds `false`, the fabric's default. Defaults to `false`.
 - `dns_servers` (List of String) Resolver addresses, in order. A List rather than a Set because resolver order is significant.
 - `mtu` (Number) Maximum transmission unit. The platform applies its own when unset. **Constraints:** Value must be between 68 and 65535.
-- `vlan_id` (String) VLAN id as a string, e.g. `"100"`, or `"auto"` to let the platform allocate one. See `vlan_id_resolved` for what it chose. **Constraints:** Must be "auto" or a VLAN number from 1 to 9999 with no leading zero.
+- `vlan_id` (String) VLAN id as a string, e.g. `"100"`, or `"auto"` to let the platform allocate one. See `vlan_id_resolved` for what it reports. **Constraints:** Must be "auto" or a VLAN number from 1 to 9999 with no leading zero.
 
 Read-Only:
 
-- `vlan_id_resolved` (String) The VLAN id the platform actually assigned. Equal to `vlan_id` unless that was `"auto"`. Null while the platform reports no number, as API v1.3.0 does for `"auto"`: it reads back the request unchanged.
+- `vlan_id_resolved` (String) The VLAN id as the platform reports it. Equal to `vlan_id` unless that was `"auto"`, where it's what the platform reports for the network: `"auto"` until the platform reports a number, which API v1.3.0 never does, since it reads back the request unchanged.
 
 
 <a id="nestedatt--infiniband"></a>

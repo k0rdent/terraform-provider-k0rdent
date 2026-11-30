@@ -229,7 +229,7 @@ func (r *networkResource) Schema(ctx context.Context, _ resource.SchemaRequest, 
 						Optional: true,
 						Computed: true,
 						MarkdownDescription: "VLAN id as a string, e.g. `\"100\"`, or `\"auto\"` to let " +
-							"the platform allocate one. See `vlan_id_resolved` for what it chose.",
+							"the platform allocate one. See `vlan_id_resolved` for what it reports.",
 						PlanModifiers: []planmodifier.String{stringplanmodifier.UseStateForUnknown(), autoKeepsAllocated{}},
 						Validators: []validator.String{stringvalidator.RegexMatches(vlanIDPattern,
 							"must be \"auto\" or a VLAN number from 1 to 9999 with no leading zero")},
@@ -238,9 +238,10 @@ func (r *networkResource) Schema(ctx context.Context, _ resource.SchemaRequest, 
 					// network has settled, and so is pkey_allocated.
 					"vlan_id_resolved": schema.StringAttribute{
 						Computed: true,
-						MarkdownDescription: "The VLAN id the platform actually assigned. Equal to " +
-							"`vlan_id` unless that was `\"auto\"`. Null while the platform reports no number, " +
-							"as API v1.3.0 does for `\"auto\"`: it reads back the request unchanged.",
+						MarkdownDescription: "The VLAN id as the platform reports it. Equal to `vlan_id` " +
+							"unless that was `\"auto\"`, where it's what the platform reports for the network: " +
+							"`\"auto\"` until the platform reports a number, which API v1.3.0 never does, " +
+							"since it reads back the request unchanged.",
 						PlanModifiers: []planmodifier.String{keepUnlessChanged().onceSettled(networkStates.settle)},
 					},
 				},
@@ -1160,12 +1161,11 @@ func networkStateFrom(ctx context.Context, n k0rdent.Network, prior networkModel
 		if view.evpn.Vlan != nil {
 			reported = view.evpn.Vlan.Id
 		}
-		// The platform keeps the create request's VLAN as it was sent, so
-		// `"auto"` can read back as `"auto"`. That isn't a VLAN, so the
-		// resolved id stays null until the platform reports a number.
-		if reported != nil && *reported != vlanAuto {
-			e.VlanIDResolved = types.StringValue(*reported)
-		}
+		// What the platform reports, as it reports it. API v1.3.0 keeps the
+		// create request's VLAN as it was sent, so `"auto"` reads back as
+		// `"auto"`. Configurations interpolate this as a string, so it's
+		// never turned into a null.
+		e.VlanIDResolved = stringOrNull(reported)
 		e.VlanID = stringOrNull(reported)
 		if prior.EVPN != nil {
 			e.VlanID = keepConfigured(prior.EVPN.VlanID, reported)

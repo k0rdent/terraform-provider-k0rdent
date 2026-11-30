@@ -5,7 +5,7 @@ subcategory: ""
 description: |-
   One network, by name, read rather than managed.
   Unlike the resource, this reads a cluster-provisioned network as readily as a tenant one. Those carry a cluster_id, cannot be written through the tenant API at all, and are what a module has to find when it needs to place a workload beside a cluster's own subnet.
-  The fabric-specific values are flattened rather than nested by kind, because a reader is asking what this network resolved to rather than declaring which kind to build. vlan_id here is the VLAN the platform reports, never auto.
+  The fabric-specific values are flattened rather than nested by kind, because a reader is asking what this network resolved to rather than declaring which kind to build. vlan_id here is the VLAN as the platform reports it.
 ---
 
 # k0rdent_network (Data Source)
@@ -14,7 +14,7 @@ One network, by name, read rather than managed.
 
 Unlike the resource, this reads a cluster-provisioned network as readily as a tenant one. Those carry a `cluster_id`, cannot be written through the tenant API at all, and are what a module has to find when it needs to place a workload beside a cluster's own subnet.
 
-The fabric-specific values are flattened rather than nested by kind, because a reader is asking what this network resolved to rather than declaring which kind to build. `vlan_id` here is the VLAN the platform reports, never `auto`.
+The fabric-specific values are flattened rather than nested by kind, because a reader is asking what this network resolved to rather than declaring which kind to build. `vlan_id` here is the VLAN as the platform reports it.
 
 ## Example Usage
 
@@ -26,8 +26,8 @@ data "k0rdent_network" "training" {
   id = "training-fabric"
 }
 
-# The VLAN the network got, even if it was created with vlan_id = "auto". Null
-# while the platform reports "auto" rather than a number.
+# The VLAN as the platform reports it. For a network created with
+# vlan_id = "auto", that's "auto" until the platform reports a number.
 output "vlan" {
   value = data.k0rdent_network.training.vlan_id
 }
@@ -66,7 +66,7 @@ check "network_is_ours_to_manage" {
 - `state_message` (String) The platform's own explanation of the state.
 - `tags` (Map of String) User-defined labels, as key-value pairs.
 - `type` (String) `evpn`, `infiniband` or `nvlink`. The other attributes depend on it.
-- `vlan_id` (String) The VLAN the platform reports, on an EVPN network. Never `auto`: a network created with `auto` that the platform still reports that way has null here, as on API v1.3.0, which reads back the request unchanged.
+- `vlan_id` (String) The VLAN as the platform reports it, on an EVPN network. For one created with `auto` that's `auto` until the platform reports a number, which API v1.3.0 never does, since it reads back the request unchanged.
 - `vpc` (String) The fabric VPC this network attaches to, on a cluster-provisioned network.
 
 ## Related

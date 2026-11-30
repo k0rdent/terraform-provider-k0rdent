@@ -13,8 +13,8 @@ resource "k0rdent_network" "training" {
     mtu          = 9000
     dns_servers  = ["10.0.0.2", "10.0.0.3"]
 
-    # "auto" lets the platform pick. `vlan_id_resolved` holds the id once the
-    # platform reports one, and is null while it reports "auto".
+    # "auto" lets the platform pick. `vlan_id_resolved` holds what the
+    # platform reports: "auto" until it reports a number.
     vlan_id = "auto"
   }
 }

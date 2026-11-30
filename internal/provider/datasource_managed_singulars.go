@@ -97,7 +97,7 @@ func (d *networkDataSource) Schema(_ context.Context, _ datasource.SchemaRequest
 			"subnet.\n\n" +
 			"The fabric-specific values are flattened rather than nested by kind, because a reader " +
 			"is asking what this network resolved to rather than declaring which kind to build. " +
-			"`vlan_id` here is the VLAN the platform reports, never `auto`.",
+			"`vlan_id` here is the VLAN as the platform reports it.",
 		Attributes: map[string]schema.Attribute{
 			"id":      schema.StringAttribute{Required: true, MarkdownDescription: "The network's name.", Validators: []validator.String{urlSafeIdentifier{}}},
 			"region":  dataSourceRegionAttribute(),
@@ -128,9 +128,9 @@ func (d *networkDataSource) Schema(_ context.Context, _ datasource.SchemaRequest
 			"self_link":     schema.StringAttribute{Computed: true, MarkdownDescription: "Platform-defined reference to this object."},
 			"vlan_id": schema.StringAttribute{
 				Computed: true,
-				MarkdownDescription: "The VLAN the platform reports, on an EVPN network. Never " +
-					"`auto`: a network created with `auto` that the platform still reports that way " +
-					"has null here, as on API v1.3.0, which reads back the request unchanged.",
+				MarkdownDescription: "The VLAN as the platform reports it, on an EVPN network. For " +
+					"one created with `auto` that's `auto` until the platform reports a number, which " +
+					"API v1.3.0 never does, since it reads back the request unchanged.",
 			},
 			"mtu":       schema.Int64Attribute{Computed: true, MarkdownDescription: "MTU, on an EVPN network."},
 			"partition": schema.StringAttribute{Computed: true, MarkdownDescription: "Partition, on an InfiniBand network."},
@@ -203,8 +203,8 @@ func (d *networkDataSource) Read(ctx context.Context, req datasource.ReadRequest
 	switch {
 	case view.evpn != nil:
 		data.MTU = int64OrNull(view.evpn.Mtu)
-		if view.evpn.Vlan != nil && view.evpn.Vlan.Id != nil && *view.evpn.Vlan.Id != vlanAuto {
-			data.VlanID = types.StringValue(*view.evpn.Vlan.Id)
+		if view.evpn.Vlan != nil {
+			data.VlanID = stringOrNull(view.evpn.Vlan.Id)
 		}
 	case view.ib != nil:
 		data.Partition = stringOrNull(view.ib.Infiniband.Partition)

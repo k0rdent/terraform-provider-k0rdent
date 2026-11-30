@@ -56,8 +56,8 @@ resource %q "test" {
 }
 
 // The VLAN is the point of this test. The platform keeps `vlan.id` as the
-// create sent it, so `"auto"` reads back as `"auto"`, which isn't a VLAN and
-// mustn't land in `vlan_id_resolved`.
+// create sent it, so `"auto"` reads back as `"auto"`, and `vlan_id_resolved`
+// reports it as it is.
 func TestAccNetworkEVPN(t *testing.T) {
 	t.Parallel()
 	const name = "acc-fabric"
@@ -74,7 +74,7 @@ func TestAccNetworkEVPN(t *testing.T) {
 					resource.TestCheckResourceAttr(networkAddr, "region", "us-texas-1"),
 					resource.TestCheckResourceAttr(networkAddr, "project", "demo"),
 					resource.TestCheckResourceAttr(networkAddr, "evpn.vlan_id", "auto"),
-					resource.TestCheckNoResourceAttr(networkAddr, "evpn.vlan_id_resolved"),
+					resource.TestCheckResourceAttr(networkAddr, "evpn.vlan_id_resolved", "auto"),
 				),
 			},
 			{
@@ -367,7 +367,7 @@ func TestAccNetworkImportDoesNotReplace(t *testing.T) {
 				}},
 				Check: resource.ComposeAggregateTestCheckFunc(
 					resource.TestCheckResourceAttr(networkAddr, "evpn.vlan_id", "auto"),
-					resource.TestCheckNoResourceAttr(networkAddr, "evpn.vlan_id_resolved"),
+					resource.TestCheckResourceAttr(networkAddr, "evpn.vlan_id_resolved", "auto"),
 				),
 			},
 			{Config: evpnConfig(name, "a"), PlanOnly: true},
@@ -1126,5 +1126,44 @@ import {
 				},
 			})
 		})
+	}
+}
+
+// A configuration from before this provider interpolates the VLAN as a
+// string, as the walkthroughs did. It has to keep planning, and a destroy has
+// to go through, with what the platform reports for `"auto"`.
+func TestAccNetworkVLANInterpolatesAsAString(t *testing.T) {
+	t.Parallel()
+	const name = "acc-vlan-string"
+	config := evpnConfig(name, "acceptance") + fmt.Sprintf(`
+data %q "read" {
+  id         = %s.test.id
+}
+
+output "vlan" {
+  value = "vlan-${%s.test.evpn.vlan_id_resolved}"
+}
+
+output "read_vlan" {
+  value = "vlan-${data.%s.read.vlan_id}"
+}
+`, networkType, networkType, networkType, networkType)
+	c := newCLIRun(t)
+	c.write(config)
+	if out, ok := c.run("apply", "-auto-approve"); !ok {
+		t.Fatalf("the apply failed:\n%s", out)
+	}
+	if out, code := c.runCode("plan", "-detailed-exitcode"); code != 0 {
+		t.Errorf("the plan after it exits %d, want 0:\n%s", code, out)
+	}
+	if out, code := c.runCode("plan", "-destroy", "-detailed-exitcode"); code == 1 {
+		t.Errorf("the destroy plan failed:\n%s", out)
+	}
+	out, ok := c.run("output", "-raw", "vlan")
+	if !ok || out != "vlan-auto" {
+		t.Errorf("output vlan = %q, want vlan-auto", out)
+	}
+	if out, ok := c.run("destroy", "-auto-approve"); !ok {
+		t.Errorf("the destroy failed:\n%s", out)
 	}
 }

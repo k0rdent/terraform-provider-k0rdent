@@ -79,7 +79,7 @@ output "ssh" {
 
 output "network" {
   value = var.build.network ? {
-    network = "${k0rdent_network.this[0].id}: ${k0rdent_network.this[0].type}, VLAN ${coalesce(k0rdent_network.this[0].evpn.vlan_id_resolved, "not reported")}, ${k0rdent_network.this[0].state}"
+    network = "${k0rdent_network.this[0].id}: ${k0rdent_network.this[0].type}, VLAN ${k0rdent_network.this[0].evpn.vlan_id_resolved}, ${k0rdent_network.this[0].state}"
     pool    = "${local.pool.id}: ${join(", ", local.pool.prefixes)}, not routable, /${local.pool.min_prefix_length} to /${local.pool.max_prefix_length}"
     subnets = {
       for purpose, s in k0rdent_subnet.this :

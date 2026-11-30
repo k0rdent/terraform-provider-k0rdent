@@ -212,7 +212,7 @@ output "network" {
     id    = k0rdent_network.this.id
     type  = k0rdent_network.this.type
     state = k0rdent_network.this.state
-    vlan  = "asked for ${k0rdent_network.this.evpn.vlan_id}, given ${coalesce(k0rdent_network.this.evpn.vlan_id_resolved, "none reported")}"
+    vlan  = "asked for ${k0rdent_network.this.evpn.vlan_id}, given ${k0rdent_network.this.evpn.vlan_id_resolved}"
   }
 }
 

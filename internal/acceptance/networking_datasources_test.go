@@ -47,7 +47,7 @@ data %q "read" {
 				resource.TestCheckResourceAttr(networkDataAddr, "mtu", "9000"),
 				// The platform reports the "auto" that was asked for, which
 				// isn't a VLAN, so the data source has none.
-				resource.TestCheckNoResourceAttr(networkDataAddr, "vlan_id"),
+				resource.TestCheckResourceAttr(networkDataAddr, "vlan_id", "auto"),
 				resource.TestCheckNoResourceAttr(networkDataAddr, "cluster_id"),
 				resource.TestCheckResourceAttr(subnetDataAddr, "state", "active"),
 				resource.TestCheckResourceAttrPair(subnetDataAddr, "cidr", subnetAddr, "cidr"),

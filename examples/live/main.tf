@@ -353,7 +353,7 @@ output "subnet_cidr" {
 }
 
 output "vlan_round_trip" {
-  description = "What was written against what the platform resolved. A platform that reports `vlan.id = \"auto\"` back as written leaves resolved null."
+  description = "What was written against what the platform resolved. A platform that reports `vlan.id = \"auto\"` back as written gives \"auto\" for both."
   value = local.exercise.vpc_and_subnets ? {
     written  = k0rdent_network.live[0].evpn.vlan_id
     resolved = k0rdent_network.live[0].evpn.vlan_id_resolved
