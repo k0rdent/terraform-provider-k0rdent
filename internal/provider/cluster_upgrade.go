@@ -463,7 +463,10 @@ func (r *clusterResource) upgrade(ctx context.Context, target clusterTarget, id,
 		}
 		if change, _ := classifyRefChange(want, bound, ""); change == refUnchanged {
 			up, down := poolChanges(wantPools, have)
-			diags.Append(r.scaleEach(ctx, target, id, held, up, down)...)
+			scaled, d := r.scaleEach(ctx, target, id, held, up, down)
+			if diags.Append(d...); diags.HasError() && scaled {
+				r.recordReached(ctx, target, id, held, plan, st)
+			}
 			return diags
 		}
 
@@ -600,7 +603,8 @@ func (r *clusterResource) takeStep(ctx context.Context, target clusterTarget, id
 		}
 	}
 	up, down := poolChanges(now, have)
-	if diags.Append(r.scaleEach(ctx, target, id, held, up, down)...); diags.HasError() {
+	_, scaleDiags := r.scaleEach(ctx, target, id, held, up, down)
+	if diags.Append(scaleDiags...); diags.HasError() {
 		r.recordReached(ctx, target, id, held, plan, st)
 		return false, false
 	}

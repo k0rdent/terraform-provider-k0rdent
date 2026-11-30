@@ -27,5 +27,9 @@ resource/k0rdent_subnet: Warn at plan when `allocate_gateway = true` names an ad
 ```
 
 ```release-note:enhancement
-resource/k0rdent_kubernetes_cluster: A scale the platform refuses because the pool has no infrastructure reservation now says that nothing was written, that state keeps the current node counts, and how to get past it
+resource/k0rdent_kubernetes_cluster: A scale the platform refuses because the pool has no infrastructure reservation now says what the apply sent before it, that state holds the node counts the cluster has, and how to get past it
+```
+
+```release-note:bug
+resource/k0rdent_kubernetes_cluster: Fix state keeping the node counts from before an apply when one pool's scale went through and a later one was refused. State now takes the counts the cluster has after the scale that went through
 ```

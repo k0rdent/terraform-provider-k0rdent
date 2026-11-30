@@ -1,6 +1,7 @@
 package acceptance
 
 import (
+	"fmt"
 	"regexp"
 	"strings"
 	"testing"
@@ -35,7 +36,7 @@ func TestAccClusterScaleWithoutAReservationFails(t *testing.T) {
 			{
 				Config: config(3),
 				ExpectError: regexp.MustCompile(`(?s)Could not scale the cluster.*has\s+no\s+reservation\s+and\s+2\s+existing\s+node\(s\)` +
-					`.*Nothing\s+was\s+written\..*state\s+keeps.*set\s+` + "`node_count`" + `\s+back`),
+					`.*Nothing\s+was\s+written\..*state\s+holds.*set\s+` + "`node_count`" + `\s+back`),
 			},
 			{Config: config(2), PlanOnly: true},
 			{
@@ -80,5 +81,52 @@ func TestAccClusterScaleWithoutAReservationKeepsState(t *testing.T) {
 	c.write(config(2))
 	if out, code := c.runCode("plan", "-refresh=false", "-detailed-exitcode"); code != 0 {
 		t.Errorf("a plan back at 2 without a refresh exits %d, want 0:\n%s", code, out)
+	}
+}
+
+// One apply that grows a pool from zero, which a pool with no reservation
+// admits, and shrinks another, which it refuses. The first scale went
+// through, so state holds the counts the cluster has after it, not the ones
+// from before the apply, and a plan without a refresh agrees.
+func TestAccClusterScaleRefusedAfterAnotherWentThroughKeepsIt(t *testing.T) {
+	t.Parallel()
+	const name = "acc-no-reservation-mixed"
+	config := func(workers, batch int) string {
+		return fmt.Sprintf(`
+resource %q "test" {
+  id           = %q
+  cluster_type = "/v1/regions/us-texas-1/compute/cluster-types/gpu-mixed-pools"
+  display_name = %q
+  node_pool = {
+    workers = { node_count = %d }
+    batch   = { node_count = %d }
+  }
+}
+`, clusterType, name, noReservation, workers, batch)
+	}
+	c := newCLIRun(t)
+	c.write(config(2, 0))
+	if out, ok := c.run("apply", "-auto-approve"); !ok {
+		t.Fatalf("the create failed:\n%s", out)
+	}
+	t.Cleanup(func() {
+		if out, ok := c.run("destroy", "-auto-approve"); !ok {
+			t.Errorf("the destroy failed:\n%s", out)
+		}
+	})
+	c.write(config(1, 1))
+	out, ok := c.run("apply", "-auto-approve")
+	if ok {
+		t.Fatalf("the shrink of workers applied, and the pool has no reservation:\n%s", out)
+	}
+	mustSay(t, "the refused apply", out, "The scale request was sent. Nothing more was written.",
+		"state holds the node counts the cluster has")
+	if out, ok = c.run("state", "show", clusterType+".test"); !ok {
+		t.Fatalf("state show failed:\n%s", out)
+	}
+	mustSay(t, "the state after the refused scale", out, `"batch" = { node_count = 1 }`, `"workers" = { node_count = 2 }`)
+	c.write(config(2, 1))
+	if out, code := c.runCode("plan", "-refresh=false", "-detailed-exitcode"); code != 0 {
+		t.Errorf("a plan at the cluster's counts without a refresh exits %d, want 0:\n%s", code, out)
 	}
 }

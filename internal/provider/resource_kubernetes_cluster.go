@@ -1112,7 +1112,17 @@ func (r *clusterResource) Update(ctx context.Context, req resource.UpdateRequest
 		if !resp.Diagnostics.HasError() {
 			up, down := poolChanges(want, have)
 			queued = queued || len(up.NodePools)+len(down.NodePools) > 0
-			resp.Diagnostics.Append(r.scaleEach(ctx, target, id, held, up, down)...)
+			scaled, d := r.scaleEach(ctx, target, id, held, up, down)
+			resp.Diagnostics.Append(d...)
+			// A scale the platform took before a later one was refused moved
+			// the cluster, so state takes its counts from a fresh read rather
+			// than keeping the ones from before the apply.
+			if scaled && resp.Diagnostics.HasError() {
+				if got, _, reached, readDiags := r.readConfirmedCluster(ctx, target, id, state, held); reached && !readDiags.HasError() {
+					state = clusterUpdateSettings(plan, got)
+					resp.Diagnostics.Append(resp.State.Set(ctx, clusterUpdateResult(plan, state))...)
+				}
+			}
 		}
 	}
 	if resp.Diagnostics.HasError() {
@@ -1238,21 +1248,27 @@ func poolChanges(want, have map[string]int) (up, down k0rdent.ClusterScaleReques
 
 // scaleEach sends each non-empty request in turn, waiting each out before the
 // next: a second request against a running workflow is answered 409.
-func (r *clusterResource) scaleEach(ctx context.Context, target clusterTarget, id, held string, requests ...k0rdent.ClusterScaleRequest) diag.Diagnostics {
+//
+// It also reports whether the platform took any of them, which a refusal of a
+// later one doesn't undo.
+func (r *clusterResource) scaleEach(ctx context.Context, target clusterTarget, id, held string, requests ...k0rdent.ClusterScaleRequest) (bool, diag.Diagnostics) {
 	var diags diag.Diagnostics
+	scaled := false
 	for _, body := range requests {
 		if len(body.NodePools) == 0 {
 			continue
 		}
-		diags.Append(r.scaleOnce(ctx, target, id, held, body)...)
+		admitted, d := r.scaleOnce(ctx, target, id, held, body)
+		diags.Append(d...)
+		scaled = scaled || admitted
 		if diags.HasError() {
-			return diags
+			return scaled, diags
 		}
 	}
-	return diags
+	return scaled, diags
 }
 
-func (r *clusterResource) scaleOnce(ctx context.Context, target clusterTarget, id, held string, body k0rdent.ClusterScaleRequest) diag.Diagnostics {
+func (r *clusterResource) scaleOnce(ctx context.Context, target clusterTarget, id, held string, body k0rdent.ClusterScaleRequest) (bool, diag.Diagnostics) {
 	var diags diag.Diagnostics
 
 	// A refusal that scaleMayRetry admits is waited out.
@@ -1292,14 +1308,14 @@ func (r *clusterResource) scaleOnce(ctx context.Context, target clusterTarget, i
 	if err != nil {
 		if unreservedPool(err) {
 			addAdvisedError(&diags, "Could not scale the cluster", writtenSoFar(ctx)+" This scale was refused, "+
-				"so state keeps the node counts the platform reports and the next plan proposes it again. "+
+				"so state holds the node counts the cluster has and the next plan proposes it again. "+
 				"The platform adds nodes to a pool that has some, or removes any, only through an "+
 				"infrastructure reservation bound to that pool, and this pool has none. Binding one is for "+
 				"whoever runs the platform. Until then, set `node_count` back to the pool's current count.", err)
-			return diags
+			return false, diags
 		}
 		addWaitError(&diags, "Could not scale the cluster", err)
-		return diags
+		return false, diags
 	}
 	noteSent(ctx, "scale request")
 	read := r.reader(target, id)
@@ -1309,7 +1325,7 @@ func (r *clusterResource) scaleOnce(ctx context.Context, target clusterTarget, i
 	if err := r.waitForCluster(ctx, target, id, "the cluster to finish scaling", read); err != nil {
 		addClusterWaitError(&diags, "The cluster did not settle after scaling", changeKeepsRunning, err)
 	}
-	return diags
+	return true, diags
 }
 
 // unreservedPool reports API v1.3.0's 422 for a scale of a pool with no

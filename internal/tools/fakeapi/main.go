@@ -121,7 +121,8 @@ const (
 	vlanResolves = "fake-vlan-resolves"
 
 	// A cluster whose display name carries this has no infrastructure
-	// reservation on any pool, so its scales get API v1.3.0's 422 for that.
+	// reservation on any pool, so a scale that grows a pool with nodes, or
+	// shrinks any, gets API v1.3.0's 422 for that.
 	noReservation = "fake-no-reservation"
 )
 
@@ -857,6 +858,7 @@ var catalog = []fakeClusterType{
 		fakeVersion{}, fakeVersion{}, fakeVersion{poolMax: map[string]int32{"workers": 1}},
 		fakeVersion{bmaasOnly: true}, fakeVersion{}),
 	poolGrowType(),
+	mixedPoolsType(),
 	{
 		// No `available` version, so the list leaves it out unless asked, and
 		// a create can't bind it.
@@ -886,6 +888,17 @@ func poolGrowType() fakeClusterType {
 		fakeVersion{}, fakeVersion{})
 	ct.pools = append(ct.pools,
 		fakePool{id: "system", role: "worker", displayName: "System", def: i32(1), min: i32(1), max: i32(1), since: 2})
+	return ct
+}
+
+// mixedPoolsType is a ClusterType with two worker pools, one of which can
+// stand at zero, so one apply can grow a pool from nothing and shrink
+// another. API v1.3.0 admits the first on a pool with no reservation and
+// refuses the second.
+func mixedPoolsType() fakeClusterType {
+	ct := boundsType("gpu-mixed-pools", "abababab", "Two worker pools, one of which can stand at zero.", fakeVersion{})
+	ct.pools = append(ct.pools,
+		fakePool{id: "batch", role: "worker", displayName: "Batch", def: i32(0), min: i32(0), max: i32(8)})
 	return ct
 }
 
@@ -1696,8 +1709,8 @@ func (s *state) scaleCluster(w http.ResponseWriter, r *http.Request) {
 // has no infrastructure reservation, or "" when it admits the scale
 // (services/compute/internal/service/cluster.go,
 // validateClusterScaleNodePoolInput). Growing is allowed only from zero nodes,
-// and shrinking never. A kind stack, with no hardware to reserve, answers
-// every scale this way.
+// and shrinking never. On a kind stack, with no hardware to reserve, every
+// pool is unreserved, so only a scale up from zero is admitted.
 func unreservedScale(pools map[string]int, pool string, count int) string {
 	current := pools[pool]
 	switch {
