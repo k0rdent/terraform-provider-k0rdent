@@ -122,8 +122,10 @@ func storageRaised(plan, state clusterModel) bool {
 // be retried shortly". Alone in the request, that 409 can only be about the
 // raise, so it waits for the cluster to settle and is sent again, at most
 // maxStorageRaises times. Every other refusal, a quota one included, is the
-// answer. A 503 the quota check couldn't make is resent by the transport.
-func (r *clusterResource) raiseStorage(ctx context.Context, target clusterTarget, id string, ceiling types.Int64) diag.Diagnostics {
+// answer. A 503 the quota check couldn't make is resent by the transport
+// only when the row holds no UID (sendWritesOnce). The wait reads only the
+// held UID, so the resend goes only after a read of it.
+func (r *clusterResource) raiseStorage(ctx context.Context, target clusterTarget, id, held string, ceiling types.Int64) diag.Diagnostics {
 	var diags diag.Diagnostics
 	body := k0rdent.ClusterUpdateRequest{Storage: storageRequest(ceiling)}
 	for attempt := 1; ; attempt++ {
@@ -154,7 +156,11 @@ func (r *clusterResource) raiseStorage(ctx context.Context, target clusterTarget
 			"it's sent again once the cluster settles", withRequestID(map[string]any{
 			"cluster": id, "attempt": attempt,
 		}, got.HTTPResponse, got.Body))
-		if err := r.waitForSettled(ctx, target, id, "the cluster to settle before raising its storage ceiling"); err != nil {
+		read := r.reader(target, id)
+		if held != "" {
+			read = readHeldCluster(read, held, "storage poll")
+		}
+		if err := r.waitForCluster(ctx, target, id, "the cluster to settle before raising its storage ceiling", read); err != nil {
 			addClusterWaitError(&diags, "The cluster did not settle for its storage ceiling raise", changeKeepsRunning, err)
 			return diags
 		}

@@ -450,3 +450,31 @@ func TestAHeldClusterUpdateWriteIsSentOnce(t *testing.T) {
 		}
 	}
 }
+
+// A storage raise the platform answers 409 waits on reads of the held UID
+// only, so a cluster made under the id since is never sent the raise again.
+func TestAStorageRaiseWaitsOnlyOnTheHeldUID(t *testing.T) {
+	t.Parallel()
+	p := &identityAPI{groups: []any{}, onWrite: func(n int) int {
+		if n == 1 {
+			return http.StatusConflict
+		}
+		return http.StatusOK
+	}}
+	p.onGet = func(_ int, body map[string]any) int {
+		body["storage"] = map[string]any{"ceilingGiB": 10}
+		if len(p.calls) > 0 {
+			body["uid"] = identityOther
+		}
+		return http.StatusOK
+	}
+	resp := p.update(t,
+		map[string]tftypes.Value{"display_name": str("old"), "uid": str(identityHeld), "state": str("active"),
+			"storage_ceiling_gib": tftypes.NewValue(tftypes.Number, 10)},
+		map[string]tftypes.Value{"display_name": str("old"), "uid": str(identityHeld), "state": str("active"),
+			"storage_ceiling_gib": tftypes.NewValue(tftypes.Number, 20)})
+	text := diagText(resp.Diagnostics)
+	if calls := p.writes(); len(calls) != 1 || !strings.Contains(text, "returned UID") {
+		t.Errorf("writes %v after the wait read another UID:\n%s", calls, text)
+	}
+}

@@ -1032,7 +1032,7 @@ func (r *clusterResource) Update(ctx context.Context, req resource.UpdateRequest
 			return
 		}
 		queued = true
-		resp.Diagnostics.Append(r.raiseStorage(ctx, target, id, plan.StorageCeilingGiB)...)
+		resp.Diagnostics.Append(r.raiseStorage(ctx, target, id, held, plan.StorageCeilingGiB)...)
 		if resp.Diagnostics.HasError() {
 			return
 		}
