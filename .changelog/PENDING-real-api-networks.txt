@@ -1,9 +1,9 @@
 ```release-note:bug
-resource/k0rdent_network: Fix `evpn.vlan_id_resolved` reading as `"auto"`. The platform reports `vlan.id` as the create sent it, so a network made with `vlan_id = "auto"` now has a null `vlan_id_resolved` until the platform reports a number
+resource/k0rdent_network: Fix `evpn.vlan_id_resolved` reading as `"auto"`. The platform reports `vlan.id` as the create sent it, so a network made with `vlan_id = "auto"` now has a null `vlan_id_resolved` until the platform reports a number. The first refresh after upgrading changes it once from `"auto"` to null, so an output that reads it changes once too, and string interpolation of it needs a fallback such as `coalesce(..., "not reported")`
 ```
 
 ```release-note:bug
-data-source/k0rdent_network: Fix `vlan_id` reading as `"auto"` on a network made with `vlan_id = "auto"`. It's null until the platform reports a number
+data-source/k0rdent_network: Fix `vlan_id` reading as `"auto"` on a network made with `vlan_id = "auto"`. It's null until the platform reports a number, so a configuration reading it sees it change once from `"auto"` to null after upgrading
 ```
 
 ```release-note:bug
