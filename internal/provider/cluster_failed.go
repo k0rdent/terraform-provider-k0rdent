@@ -175,7 +175,7 @@ func (r *clusterResource) planFailed(ctx context.Context, req resource.ModifyPla
 	resp.Diagnostics.Append(resp.Plan.GetAttribute(ctx, path.Root(onCreateTimeoutAttribute), &onCreateTimeout)...)
 	waits := waitsOnFailed(onFailed, f)
 	warnFailed(&resp.Diagnostics, id.ValueString(), f, kept, waits && r.pendingCreateFailed(ctx, req), window,
-		onCreateTimeout.ValueString() == createTimeoutKeeps)
+		recoversUnattended(ctx, req.Private, onCreateTimeout))
 	if waits {
 		planWaitOn(ctx, req, resp, failedState)
 	}

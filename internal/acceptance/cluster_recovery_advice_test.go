@@ -47,30 +47,32 @@ func TestAccBusyClusterDestroyAdvice(t *testing.T) {
 				if code != 0 {
 					t.Fatalf("busy destroy plan exited %d:\n%s", code, out)
 				}
+				// The fixture creates under a create token, so the adopt-then-destroy
+				// flow recovers either way, and no untaint is advised.
 				if busy == "cancel" {
 					mustSay(t, "busy destroy plan", out, "will cancel the operation it is running")
-					assertManualAdvice(t, out, !keep)
+					assertManualAdvice(t, out)
 					return
 				}
 				mustSay(t, "busy destroy plan", out, "will wait for the operation it is running")
-				assertManualAdvice(t, out, false)
+				assertManualAdvice(t, out)
 				out, code = c.runCode("apply", "destroy.tfplan")
 				if code != 1 {
 					t.Fatalf("busy destroy apply exited %d:\n%s", code, out)
 				}
 				mustSay(t, "busy destroy apply", out, "operation did not finish before the destroy timed out")
-				assertManualAdvice(t, out, !keep)
+				assertManualAdvice(t, out)
 			})
 		}
 	}
 }
 
-func assertManualAdvice(t *testing.T, out string, untaint bool) {
+func assertManualAdvice(t *testing.T, out string) {
 	t.Helper()
 	flat := strings.Join(strings.Fields(strings.ReplaceAll(out, "│", " ")), " ")
-	if strings.Contains(flat, "terraform untaint") != untaint || strings.Contains(flat, "terraform import") ||
+	if strings.Contains(flat, "terraform untaint") || strings.Contains(flat, "terraform import") ||
 		strings.Contains(flat, "terraform state ") {
-		t.Errorf("manual recovery advice (want untaint = %t):\n%s", untaint, out)
+		t.Errorf("manual recovery advice:\n%s", out)
 	}
 }
 
@@ -85,7 +87,7 @@ func TestAccCreateTokenWarningExplainsConflictAndAdopts(t *testing.T) { //nolint
 	}
 	mustSay(t, "normal plan", out, "1 to add, 0 to change, 0 to destroy",
 		"If this plan lists a create for it, applying sends a create request. If the platform answers 409 and the token still matches, the provider adopts the cluster, records its UID and waits for it.")
-	assertManualAdvice(t, out, false)
+	assertManualAdvice(t, out)
 	creates := &requestCounter{method: http.MethodPost, path: clusterCollection}
 	creates.start(t)()
 	if out, ok := c.run("apply", "normal.tfplan"); !ok {

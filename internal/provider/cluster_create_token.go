@@ -1,11 +1,15 @@
 package provider
 
 import (
+	"context"
+	"reflect"
 	"regexp"
 
 	"github.com/hashicorp/terraform-plugin-framework-validators/stringvalidator"
+	"github.com/hashicorp/terraform-plugin-framework/diag"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema"
 	"github.com/hashicorp/terraform-plugin-framework/schema/validator"
+	"github.com/hashicorp/terraform-plugin-framework/types"
 )
 
 // createTokenAttribute is the durable create token's attribute name.
@@ -67,4 +71,30 @@ func createTokenSchemaAttribute() schema.StringAttribute {
 			"plan file. Removing this attribute affects only future creates. An existing cluster keeps " +
 			"its tag. Never sent except in that tag.",
 	}
+}
+
+// tokenCreateKey marks a row whose cluster this provider created or adopted
+// under a durable create token, so a destroy, which has no configuration,
+// knows too.
+const tokenCreateKey = "token_create"
+
+func recordTokenCreate(ctx context.Context, private privateWriter) diag.Diagnostics {
+	if v := reflect.ValueOf(private); !v.IsValid() || (v.Kind() == reflect.Pointer && v.IsNil()) {
+		return nil
+	}
+	return private.SetKey(ctx, tokenCreateKey, []byte("true"))
+}
+
+// recoversUnattended says a plan, an apply and the adopt-then-destroy flow
+// recover this row, as they do for a kept create or one under a create token.
+// Its advice then names no `-replace`, `untaint` or `import`.
+func recoversUnattended(ctx context.Context, private privateState, onCreateTimeout types.String) bool {
+	if onCreateTimeout.ValueString() == createTimeoutKeeps {
+		return true
+	}
+	if v := reflect.ValueOf(private); !v.IsValid() || (v.Kind() == reflect.Pointer && v.IsNil()) {
+		return false
+	}
+	raw, diags := private.GetKey(ctx, tokenCreateKey)
+	return !diags.HasError() && string(raw) == "true"
 }

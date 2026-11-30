@@ -62,6 +62,9 @@ type existing struct {
 	// busyNote follows what applying does to one still being built, when
 	// the kind can be told to wait for it instead.
 	busyNote string
+	// keeps is a configuration that `on_create_timeout = "keep"` recovers
+	// with a plan and an apply, so no `untaint` is advised.
+	keeps bool
 }
 
 // warnDropped warns instead of refusing for an object this command's
@@ -202,7 +205,10 @@ func (e existing) warnReplacing(diags *diag.Diagnostics) {
 	keep := fmt.Sprintf("To keep it and wait for it instead, replacing <address> with this resource's address, "+
 		"such as %s.example:\n\n"+
 		"    terraform untaint <address>\n"+
-		"    terraform apply", e.resourceName)
+		"    terraform apply\n\n", e.resourceName)
+	if e.keeps {
+		keep = ""
+	}
 	summary := fmt.Sprintf("The %s %q exists: applying this plan replaces it if this state holds it", e.kind, e.id)
 	does := "applying this plan deletes it and creates it again. An earlier apply may have stopped waiting " +
 		"for it before it finished."
@@ -214,7 +220,7 @@ func (e existing) warnReplacing(diags *diag.Diagnostics) {
 	}
 	diags.AddAttributeWarning(path.Root("id"), summary, redactDiagnosticText(fmt.Sprintf(
 		"The platform reports %s %q as `%s`. %s If this state holds it tainted, as a create that stopped "+
-			"waiting leaves it, %s\n\n%s\n\n%s", e.kind, e.id, e.state, origin, does, keep, notHeld)))
+			"waiting leaves it, %s\n\n%s%s", e.kind, e.id, e.state, origin, does, keep, notHeld)))
 }
 
 // aKindMidSentence is aKind for the middle of a sentence: "an instance group".
@@ -306,7 +312,9 @@ func (r *clusterResource) refuseExisting(ctx context.Context, plan tfsdk.Plan, c
 		return
 	}
 	var adoptOnly types.Bool
+	var onCreate types.String
 	diags.Append(plan.GetAttribute(ctx, path.Root(adoptOnlyAttribute), &adoptOnly)...)
+	diags.Append(plan.GetAttribute(ctx, path.Root(onCreateTimeoutAttribute), &onCreate)...)
 	if diags.HasError() {
 		return
 	}
@@ -326,7 +334,7 @@ func (r *clusterResource) refuseExisting(ctx context.Context, plan tfsdk.Plan, c
 	}
 	found := existing{
 		kind: "cluster", resourceName: ResourceName(clusterResourceSuffix), target: target, id: id, state: state,
-		tagged: true,
+		tagged: true, keeps: onCreate.ValueString() == createTimeoutKeeps,
 		busyNote: " With `on_destroy_busy = \"wait\"`, it waits for the operation to finish instead of " +
 			"cancelling it.",
 	}

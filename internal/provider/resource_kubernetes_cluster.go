@@ -524,7 +524,7 @@ func (r *clusterResource) ModifyPlan(ctx context.Context, req resource.ModifyPla
 	replaceOnChangedKeys(ctx, req, resp)
 
 	if !req.State.Raw.IsNull() && (req.Plan.Raw.IsNull() || len(resp.RequiresReplace) > 0) {
-		warnOnBusyDestroy(ctx, req.State, &resp.Diagnostics)
+		warnOnBusyDestroy(ctx, req.State, req.Private, &resp.Diagnostics)
 	}
 	if req.Plan.Raw.IsNull() && !heldFailedCreate(ctx, req.Private).missing() {
 		resp.Diagnostics.Append(recordFailedCreate(ctx, resp.Private, failedCreateMark{})...)
@@ -666,6 +666,7 @@ func (r *clusterResource) Create(ctx context.Context, req resource.CreateRequest
 	timeoutID := timeoutMetadataID("clusterId")
 	create := convergingCreate{
 		key: key, kind: "cluster", what: "create the cluster", adoptOnly: plan.AdoptOnly.ValueBool(), requireUID: true,
+		keeps:        plan.OnCreateTimeout.ValueString() == createTimeoutKeeps,
 		resourceName: ResourceName(clusterResourceSuffix),
 		importID:     scopedImportID(target),
 		send: func(ctx context.Context) createAnswer {
@@ -735,7 +736,7 @@ func (r *clusterResource) Read(ctx context.Context, req resource.ReadRequest, re
 		return
 	}
 	if found && !refreshedOwnObjectWithAdvice(ctx, req.Private, resp, "cluster", prior.ID.ValueString(), state.uid,
-		prior.OnCreateTimeout.ValueString() != createTimeoutKeeps && !prior.AdoptOnly.ValueBool()) {
+		!recoversUnattended(ctx, req.Private, prior.OnCreateTimeout) && !prior.AdoptOnly.ValueBool()) {
 		return
 	}
 	if found && prior.ClusterType.IsNull() {
@@ -893,7 +894,7 @@ func (r *clusterResource) Update(ctx context.Context, req resource.UpdateRequest
 		},
 		waitsOutFailed: plan.OnFailed.ValueString() != failedKept,
 		resumeUnknown:  unconfirmed && state.State.IsNull(),
-		replace:        failedAdvice(plan.OnCreateTimeout.ValueString() == createTimeoutKeeps),
+		replace:        failedAdvice(recoversUnattended(ctx, req.Private, plan.OnCreateTimeout)),
 		reportWait: func(err error) bool {
 			// Only a `failed` read is a failed create. The platform's other end, `deleted`, is not.
 			var failed failedClusterWait
@@ -1282,7 +1283,7 @@ func (r *clusterResource) Delete(ctx context.Context, req resource.DeleteRequest
 	}
 	id := state.ID.ValueString()
 
-	keep := state.OnCreateTimeout.ValueString() == createTimeoutKeeps
+	keep := recoversUnattended(ctx, req.Private, state.OnCreateTimeout)
 	if !r.startDelete(ctx, target, id, heldUID(ctx, req.Private), destroyBusyOf(state.OnDestroyBusy), keep,
 		heldFailedCreate(ctx, req.Private), &resp.Diagnostics) {
 		return

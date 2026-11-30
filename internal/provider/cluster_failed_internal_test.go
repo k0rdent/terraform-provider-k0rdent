@@ -2,6 +2,8 @@ package provider
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -12,6 +14,7 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/diag"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/tfsdk"
+	"github.com/hashicorp/terraform-plugin-framework/types"
 	"github.com/hashicorp/terraform-plugin-go/tftypes"
 
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent"
@@ -142,5 +145,56 @@ func TestPendingCreateFailedNeedsItsOwnFailedOperation(t *testing.T) {
 				t.Errorf("pendingCreateFailed = %t, want %t", got, tc.want)
 			}
 		})
+	}
+}
+
+// A kept create, or one under a create token, recovers by plan, apply and the
+// adopt-then-destroy flow, so none of its advice names `untaint` or `-replace`.
+func TestUnattendedRecoveryAdvisesNoManualCommand(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	marked := memPrivate{}
+	if d := recordTokenCreate(ctx, marked); d.HasError() {
+		t.Fatal(d)
+	}
+	if !recoversUnattended(ctx, marked, types.StringNull()) || !recoversUnattended(ctx, memPrivate{}, types.StringValue(createTimeoutKeeps)) ||
+		recoversUnattended(ctx, memPrivate{}, types.StringNull()) {
+		t.Error("recoversUnattended doesn't follow keep and the token mark")
+	}
+	var unconfirmed, replacing diag.Diagnostics
+	convergingCreate{kind: "cluster", keeps: true, key: createKey{id: "c1", generated: true}}.addUnconfirmed(&unconfirmed, errors.New("lost"), nil)
+	existing{kind: "cluster", resourceName: ResourceName(clusterResourceSuffix), id: "c1", state: "creating", tagged: true,
+		keeps: true}.warnReplacing(&replacing)
+	for name, text := range map[string]string{
+		"the destroy's busy advice": awaitTimedOutAdvice("creating", true),
+		"an unconfirmed create":     diagText(unconfirmed),
+		"the replace warning":       diagText(replacing),
+		"a failed cluster's advice": failedAdvice(true),
+	} {
+		if strings.Contains(text, "terraform untaint") || strings.Contains(text, "-replace") {
+			t.Errorf("%s names a manual command:\n%s", name, text)
+		}
+	}
+}
+
+// A create under a create token whose wait times out is replaced by the next
+// apply, so it isn't told to untaint, and its row carries the token mark a
+// destroy reads.
+func TestATokenCreateThatTimesOutAdvisesNoUntaint(t *testing.T) {
+	t.Parallel()
+	platform := hardwarePlatform(t, "cluster")
+	run := hardwareRun(t, "cluster", platform, map[string]tftypes.Value{
+		createTokenAttribute: tftypes.NewValue(tftypes.String, "durable-token"),
+	}, map[string]string{"create": "1s"})
+	null := tftypes.NewValue(run.obj, nil)
+	got := run.apply(context.Background(), null, run.plan(null, nil))
+	text := strings.Join(diagnosticErrors(got.diags), "\n")
+	var marks map[string][]byte
+	if err := json.Unmarshal(got.private, &marks); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(text, "The cluster is still being created") || strings.Contains(text, "terraform untaint") ||
+		string(marks[tokenCreateKey]) != "true" {
+		t.Errorf("token mark %q, errors:\n%s", marks[tokenCreateKey], text)
 	}
 }

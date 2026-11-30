@@ -62,7 +62,7 @@ func addClusterWaitError(diags *diag.Diagnostics, summary, advice string, err er
 // can't see a tainted cluster that's being replaced either: Terraform plans
 // that replacement with a null prior state, so the plan looks like a create,
 // and createGuard's warning names the cancel instead.
-func warnOnBusyDestroy(ctx context.Context, st tfsdk.State, diags *diag.Diagnostics) {
+func warnOnBusyDestroy(ctx context.Context, st tfsdk.State, private privateState, diags *diag.Diagnostics) {
 	var prior, id, onBusy, onCreate types.String
 	// Not worth failing a plan over: a state that can't be read warns nobody.
 	if st.GetAttribute(ctx, path.Root("state"), &prior).HasError() ||
@@ -94,7 +94,7 @@ func warnOnBusyDestroy(ctx context.Context, st tfsdk.State, diags *diag.Diagnost
 			"destroy then fails, running it again deletes the `failed` cluster.\n\nTo let the operation finish, wait "+
 			"until the cluster reads `active` and plan again, or set `on_destroy_busy = \"wait\"` and apply it "+
 			"before destroying. That apply sends nothing and doesn't wait.%s", from,
-			busyUntaintAdvice(onCreate.ValueString() == createTimeoutKeeps))))
+			busyUntaintAdvice(recoversUnattended(ctx, private, onCreate)))))
 }
 
 // startDelete sends deleteCluster and reports whether there is a delete to

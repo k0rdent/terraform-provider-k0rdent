@@ -276,6 +276,9 @@ type convergingCreate struct {
 	// timeoutID is the id a 504 names in its metadata, if it names one. Nil
 	// for a kind whose 504 names none.
 	timeoutID func(resp *http.Response, body []byte) string
+	// keeps is a create that `on_create_timeout = "keep"` recovers with a
+	// plan and an apply, so its advice names no `untaint`.
+	keeps bool
 	// adoptOnly checks the id first and never sends a create. Exact durable
 	// provenance adopts, absence leaves state null, and mismatch is refused.
 	adoptOnly bool
@@ -639,6 +642,9 @@ func (c convergingCreate) addUnconfirmed(diags *diag.Diagnostics, sendErr error,
 	}
 	if c.key.durableToken {
 		detail += "\n\nNothing is recorded. Plan again with the same `id`, `region`, `project`, and `create_token` so the next apply can recover the cluster if the create landed."
+	} else if c.key.generated && c.keeps {
+		detail += fmt.Sprintf("\n\nState records %q so that the next run reads it back rather than "+
+			"creating another. Terraform marks it tainted, so if the next plan finds it, applying replaces it.", c.key.id)
 	} else if c.key.generated {
 		detail += fmt.Sprintf("\n\nState records %q so that the next run reads it back rather than "+
 			"creating another. Terraform marks it tainted: if the next plan finds it and proposes to "+

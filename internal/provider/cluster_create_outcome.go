@@ -65,6 +65,9 @@ func (o *clusterCreateObservation) record(ctx context.Context, resp *resource.Cr
 	}
 	resp.Diagnostics.Append(resp.State.SetAttribute(ctx, path.Root("uid"), types.StringValue(o.uid))...)
 	resp.Diagnostics.Append(recordUID(ctx, resp.Private, o.uid)...)
+	if o.token != "" {
+		resp.Diagnostics.Append(recordTokenCreate(ctx, resp.Private)...)
+	}
 	if o.keep && o.createdHere {
 		resp.Diagnostics.Append(recordPendingCreate(ctx, resp.Private, pendingCreate{UID: o.uid, Execution: o.firstExecution})...)
 	}
@@ -212,6 +215,14 @@ func (o *clusterCreateObservation) reportWait(ctx context.Context, resp *resourc
 		var ds diag.Diagnostics
 		addWaitError(&ds, clusterCreateWaitSummary, err)
 		o.warnUnconfirmed(ctx, resp, ds)
+	case stillRunning(err) && !failedWhenStopped(err) && o.token != "":
+		// The next apply recovers by replacing it, so no untaint is advised.
+		resp.Diagnostics.AddError("The cluster is still being created", redactDiagnosticText(err.Error()+requestIDLine(requestIDIn(err)))+
+			"\n\nNothing was cancelled or deleted. Terraform marks the cluster tainted because its create returned this "+
+			"error, so the next apply replaces it, and that destroy cancels or waits out what the platform is still "+
+			"building, as `on_destroy_busy` says. With `on_create_timeout = \"keep\"`, a create that stops waiting is "+
+			"recorded untainted and the next apply waits for the same cluster. If a create routinely takes this long, "+
+			"raise `create` in the resource's `timeouts` block before applying.")
 	case stillRunning(err) && !failedWhenStopped(err):
 		addCreateStillRunning(&resp.Diagnostics, "cluster", ResourceName(clusterResourceSuffix), err, true)
 	default:

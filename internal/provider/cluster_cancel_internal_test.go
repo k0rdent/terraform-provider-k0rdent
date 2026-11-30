@@ -724,7 +724,7 @@ func TestPlanWarnsAboutTheDestroyItWillDo(t *testing.T) {
 			}
 			raw, s := testValue(t, r, values)
 			var diags diag.Diagnostics
-			warnOnBusyDestroy(context.Background(), tfsdk.State{Raw: raw, Schema: s.Schema}, &diags)
+			warnOnBusyDestroy(context.Background(), tfsdk.State{Raw: raw, Schema: s.Schema}, nil, &diags)
 			if !hasWarning(diags, tc.want) || hasWarning(diags, tc.not) {
 				t.Errorf("warnings = %v, want one that says %q", diags.Warnings(), tc.want)
 			}
@@ -1210,5 +1210,25 @@ func TestReplacementDeleteSucceedsWhenTheClusterIsGone(t *testing.T) {
 	r.Delete(ctx, req, &resp)
 	if resp.Diagnostics.HasError() || api.callList() != "" {
 		t.Errorf("calls %q, diagnostics:\n%s", api.callList(), diagText(resp.Diagnostics))
+	}
+}
+
+// A destroy plan over a cluster made under a create token gives no untaint
+// advice, though the destroy has no configuration to read the token from.
+func TestTheBusyDestroyWarningReadsTheTokenMark(t *testing.T) {
+	r := &clusterResource{}
+	raw, s := testValue(t, r, clusterValues(verRef(1), verRef(1), 2, "updating"))
+	for _, marked := range []bool{false, true} {
+		private := memPrivate{}
+		if marked {
+			if d := recordTokenCreate(context.Background(), private); d.HasError() {
+				t.Fatal(d)
+			}
+		}
+		var diags diag.Diagnostics
+		warnOnBusyDestroy(context.Background(), tfsdk.State{Raw: raw, Schema: s.Schema}, private, &diags)
+		if strings.Contains(diagText(diags), "terraform untaint") == marked {
+			t.Errorf("token mark %t:\n%s", marked, diagText(diags))
+		}
 	}
 }
