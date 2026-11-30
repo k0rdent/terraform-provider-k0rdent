@@ -38,6 +38,7 @@ CASES = {
     10: "Delete while creation is still running",
     11: "Create fails",
     12: "Ride out an unanswered write to a held cluster",
+    13: "Write the configured token to an older cluster",
 }
 
 
@@ -2117,9 +2118,42 @@ def unanswered_held_writes(run):
             run.cleanup()
 
 
+def older_token(run):
+    # A cluster made before its configuration set create_token carries another
+    # token. The next apply writes the configured one, so a recovery in a new
+    # state adopts it.
+    run.configure()
+    uid = run.create()
+    old = uuid.uuid4().hex
+    run.api("PATCH", run.path, {"tags": {TAG: old}}, (200, 202))
+    require((run.observe().get("tags") or {}).get(TAG) == old, "The fixture didn't give the cluster another token.")
+    run.record("- Fixture: the platform's tag holds another token, as a create without `create_token` leaves it.")
+    out, plan = run.plan("retag")
+    require(actions(plan) == [["update"]] and "create token tag will be written" in plan_text(out),
+            "The configured token didn't plan an update that writes the tag.")
+    start = len(run.rec.rows)
+    run.apply("retag")
+    patches = [status for method, _, status in run.writes(start) if method == "PATCH"]
+    row = run.observe()
+    require(row["uid"] == uid and (row.get("tags") or {}).get(TAG) == run.token,
+            "The apply didn't write the configured token to the held cluster's tag.")
+    run.record(f"- Tag write: PATCH answers {patches}. The tag holds the configured token.")
+    _, plan = run.plan("settled")
+    require(not actions(plan), "The plan after the tag write wasn't empty.")
+    run.cli("state", "rm", f'{CLUSTER}["{run.name}"]')
+    require(not run.state(), "State still held the cluster after state rm.")
+    run.env["TF_VAR_adopt_only"] = "true"
+    start = len(run.rec.rows)
+    run.plan("recover")
+    run.apply("recover")
+    run.no_write(start)
+    run.check_state(uid)
+    run.destroy(uid=uid)
+
+
 SCENARIOS = (lambda r: timeout_retry(r, True), lambda r: timeout_retry(r, False), lost_runner,
              refused_version, reused_name, normal_delete, absent_delete, wrong_provenance, migrate_address,
-             delete_while_creating, failed_create_with_uncertain, unanswered_held_writes)
+             delete_while_creating, failed_create_with_uncertain, unanswered_held_writes, older_token)
 
 
 def run_case(land, work, tf, number, log):

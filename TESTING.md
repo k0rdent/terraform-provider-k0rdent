@@ -307,6 +307,12 @@ cluster stays `active` under the same UID each time. The destroys must finish
 with the cluster gone and the rename must reach the platform, each after the
 write is sent again.
 
+Case 13 gives a managed cluster's tag another token, as a create without
+`create_token` leaves it. The next plan must show an update, its apply must
+write the configured token under the same UID, and the plan after it must be
+empty. Then `terraform state rm` drops the row, and an adopt-only apply in that
+empty state must record the cluster by its token without a write.
+
 ### `make walkthrough-test` and `make walkthrough-api-test`
 
 Follow [docs/walkthrough-hardware.md](docs/walkthrough-hardware.md) and
