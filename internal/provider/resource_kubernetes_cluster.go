@@ -1112,13 +1112,17 @@ func (r *clusterResource) Update(ctx context.Context, req resource.UpdateRequest
 		if !resp.Diagnostics.HasError() {
 			up, down := poolChanges(want, have)
 			queued = queued || len(up.NodePools)+len(down.NodePools) > 0
-			scaled, d := r.scaleEach(ctx, target, id, held, up, down)
+			takenThenRefused, d := r.scaleEach(ctx, target, id, held, up, down)
 			resp.Diagnostics.Append(d...)
 			// A scale the platform took before a later one was refused moved
 			// the cluster, so state takes its counts from a fresh read rather
-			// than keeping the ones from before the apply.
-			if scaled && resp.Diagnostics.HasError() {
-				if got, _, reached, readDiags := r.readConfirmedCluster(ctx, target, id, state, held); reached && !readDiags.HasError() {
+			// than keeping the ones from before the apply. The read gets a
+			// deadline of its own, since the apply's may be spent.
+			if takenThenRefused {
+				readCtx, cancelRead := context.WithTimeout(context.WithoutCancel(ctx), time.Minute)
+				got, _, reached, readDiags := r.readConfirmedCluster(readCtx, target, id, state, held)
+				cancelRead()
+				if reached && !readDiags.HasError() {
 					state = clusterUpdateSettings(plan, got)
 					resp.Diagnostics.Append(resp.State.Set(ctx, clusterUpdateResult(plan, state))...)
 				} else {
@@ -1254,23 +1258,25 @@ func poolChanges(want, have map[string]int) (up, down k0rdent.ClusterScaleReques
 // scaleEach sends each non-empty request in turn, waiting each out before the
 // next: a second request against a running workflow is answered 409.
 //
-// It also reports whether the platform took any of them, which a refusal of a
-// later one doesn't undo.
+// It also reports whether the platform took one of them and then refused a
+// later one, which leaves the cluster moved by the first though the apply
+// failed. A request taken whose wait then failed isn't that: it's still the
+// operation the error is about.
 func (r *clusterResource) scaleEach(ctx context.Context, target clusterTarget, id, held string, requests ...k0rdent.ClusterScaleRequest) (bool, diag.Diagnostics) {
 	var diags diag.Diagnostics
-	scaled := false
+	taken := false
 	for _, body := range requests {
 		if len(body.NodePools) == 0 {
 			continue
 		}
 		admitted, d := r.scaleOnce(ctx, target, id, held, body)
 		diags.Append(d...)
-		scaled = scaled || admitted
 		if diags.HasError() {
-			return scaled, diags
+			return taken && !admitted, diags
 		}
+		taken = taken || admitted
 	}
-	return scaled, diags
+	return false, diags
 }
 
 func (r *clusterResource) scaleOnce(ctx context.Context, target clusterTarget, id, held string, body k0rdent.ClusterScaleRequest) (bool, diag.Diagnostics) {

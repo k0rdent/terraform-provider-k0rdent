@@ -130,3 +130,46 @@ resource %q "test" {
 		t.Errorf("a plan at the cluster's counts without a refresh exits %d, want 0:\n%s", code, out)
 	}
 }
+
+// A single scale the platform took whose wait then times out is that scale's
+// error alone. Nothing was refused after it, so nothing warns that a read
+// after a refusal failed.
+func TestAccClusterScaleThatTimesOutDoesNotWarnOfARefusal(t *testing.T) {
+	t.Parallel()
+	const name = "acc-scale-times-out"
+	config := func(displayName string, count int) string {
+		return fmt.Sprintf(`
+resource %q "test" {
+  id           = %q
+  cluster_type = %q
+  display_name = %q
+  node_pool = {
+    "gpu-workers" = { node_count = %d }
+  }
+  timeouts {
+    update = "1s"
+  }
+}
+`, clusterType, name, clusterTypeRef, displayName, count)
+	}
+	c := newCLIRun(t)
+	c.write(config("acceptance", 2))
+	if out, ok := c.run("apply", "-auto-approve"); !ok {
+		t.Fatalf("the create failed:\n%s", out)
+	}
+	t.Cleanup(func() {
+		if out, ok := c.run("destroy", "-auto-approve"); !ok {
+			t.Errorf("the destroy failed:\n%s", out)
+		}
+	})
+	// The marker in the display name keeps the scale from settling.
+	c.write(config("acceptance "+neverSettles, 3))
+	out, ok := c.run("apply", "-auto-approve")
+	if ok {
+		t.Fatalf("the scale settled, and the cluster never settles:\n%s", out)
+	}
+	mustSay(t, "the timed-out apply", out, "The cluster did not settle after scaling")
+	if strings.Contains(out, "after the refusal") {
+		t.Errorf("a timed-out scale warns of a refusal:\n%s", out)
+	}
+}
