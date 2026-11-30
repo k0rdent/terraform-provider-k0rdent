@@ -361,10 +361,14 @@ class Run:
                 f"State didn't hold the untainted {status} cluster with UID {uid}.")
         self.record(f"- State: UID `{uid}`, `{status}`, untainted.")
 
-    def api(self, method, path, payload=None, expected=(200,), timeout=45):
-        started = time.monotonic()
-        headers = self.land.credentials(self.rec.endpoint, timeout=timeout)
-        remaining = timeout - (time.monotonic() - started)
+    def api(self, method, path, payload=None, expected=(200,), timeout=45, deadline=None):
+        # A caller's absolute deadline, so no delay before this call moves it.
+        if deadline is None:
+            deadline = time.monotonic() + timeout
+        if deadline <= time.monotonic():
+            raise TimeoutError(f"No time was left for {method} {path}. Nothing was sent.")
+        headers = self.land.credentials(self.rec.endpoint, timeout=deadline - time.monotonic())
+        remaining = deadline - time.monotonic()
         if remaining <= 0:
             raise TimeoutError(f"No time was left for {method} {path} after minting credentials. Nothing was sent.")
         start = time.monotonic()
@@ -859,7 +863,7 @@ class Blocker:
                     if self.visible:
                         return
                 else:
-                    self.remove_observed(row, budget())
+                    self.remove_observed(row, deadline)
             except OwnershipFailure as error:
                 raise OwnershipFailure(f"{error} Last error: {last_error}.") from error
             except (Failure, urllib.error.URLError, OSError, TimeoutError,
@@ -873,13 +877,13 @@ class Blocker:
             return
         raise Failure(f"The live capacity blocker didn't reach 404: {self.description()}. Last error: {last_error}.")
 
-    def remove_observed(self, row, timeout=45):
+    def remove_observed(self, row, deadline):
         execution = (row.get("operation") or {}).get("executionId")
         if self.last in ("creating", "updating") and execution:
             self.run.api("POST", self.path + "/cancel", {"executionId": execution}, (200, 202, 204, 404, 409),
-                         timeout=timeout)
+                         deadline=deadline)
         elif self.last not in ("deleting", "deleted"):
-            self.run.api("DELETE", self.path, expected=(200, 202, 204, 404, 409), timeout=timeout)
+            self.run.api("DELETE", self.path, expected=(200, 202, 204, 404, 409), deadline=deadline)
 
 
 def require_no_manual_recovery(out):

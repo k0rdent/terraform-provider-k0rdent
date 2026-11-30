@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import signal
 import subprocess
+import time
 import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -26,9 +27,9 @@ class BlockerRun:
         self.calls, self.evidence, self.timeouts = [], [], []
         self.gets = 0
 
-    def api(self, method, path, body=None, expected=(), timeout=45):
+    def api(self, method, path, body=None, expected=(), timeout=45, deadline=None):
         self.calls.append((method, path))
-        self.timeouts.append(timeout)
+        self.timeouts.append(timeout if deadline is None else deadline - time.monotonic())
         if method == "GET":
             self.gets += 1
             if self.gets == 3 and self.scenario == "cleanup-read-503":
@@ -267,23 +268,49 @@ class BlockerTests(unittest.TestCase):
         blocker = Blocker(run, "pipeline-test-b", "/v1/clusters/pipeline-test-b", "token")
         with patch("pipeline_check.request", request), patch("pipeline_check.time.monotonic", lambda: clock[0]):
             with self.assertRaises(TimeoutError):
-                blocker.remove_observed({"uid": "held-uid", "state": "active", "tags": {TAG: "token"}}, timeout=2)
+                blocker.remove_observed({"uid": "held-uid", "state": "active", "tags": {TAG: "token"}}, deadline=2)
             self.assertEqual(calls, [])
             reads = []
 
-            def api(method, path, *args, timeout=45, **kwargs):
-                reads.append((method, timeout))
+            def api(method, path, *args, **kwargs):
+                reads.append((method, kwargs))
                 clock[0] += 3
                 if method == "GET":
                     return {"uid": "held-uid", "state": "active", "tags": {TAG: "token"}}
-                return Run.api(run, method, path, *args, timeout=timeout, **kwargs)
+                return Run.api(run, method, path, *args, **kwargs)
 
             run.api = api
             clock[0] = 0.0
             with self.assertRaisesRegex(Failure, "didn't reach 404"):
                 blocker.remove()
         self.assertEqual(calls, [], reads)
-        self.assertTrue(all(timeout <= 0 for method, timeout in reads if method != "GET"), reads)
+        self.assertTrue(all(kwargs["deadline"] <= clock[0] for method, kwargs in reads if method != "GET"), reads)
+
+    def test_a_dispatch_delay_sends_no_write_past_the_deadline(self):
+        # remove() hands a write its absolute deadline, so a delay before Run.api starts doesn't move it.
+        now, writes, mints = [0.0], [], []
+        run = SimpleNamespace(rec=SimpleNamespace(endpoint="http://127.0.0.1:1"), record=lambda _: None,
+                              land=SimpleNamespace(credentials=lambda *a, **kw: mints.append(now[0]) or {},
+                                                   collection="/v1/clusters", deadline=2))
+        blocker = Blocker(run, "pipeline-test-b", "/v1/clusters/pipeline-test-b", "token")
+
+        def api(method, path, *args, **kwargs):
+            if method == "GET":
+                now[0] = 1.9
+                return {"uid": "held-uid", "state": "active", "tags": {TAG: "token"}}
+            now[0] = 2.1
+            return Run.api(run, method, path, *args, **kwargs)
+
+        def request(url, method, body, headers, timeout):
+            writes.append((method, now[0]))
+            return 204, {}, b""
+
+        run.api = api
+        with patch("pipeline_check.request", request), patch("pipeline_check.time.monotonic", lambda: now[0]), \
+                patch("pipeline_check.time.sleep", lambda n: now.__setitem__(0, now[0] + n)), \
+                self.assertRaisesRegex(Failure, "didn't reach 404"):
+            blocker.remove()
+        self.assertEqual((writes, mints), ([], []))
 
     def test_api_recomputes_budget_after_credentials(self):
         calls = []
