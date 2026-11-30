@@ -162,7 +162,9 @@ func TestUnattendedRecoveryAdvisesNoManualCommand(t *testing.T) {
 		recoversUnattended(ctx, memPrivate{}, types.StringNull()) {
 		t.Error("recoversUnattended doesn't follow keep and the token mark")
 	}
-	var unconfirmed, replacing diag.Diagnostics
+	var unconfirmed, replacing, refused diag.Diagnostics
+	existing{kind: "cluster", resourceName: ResourceName(clusterResourceSuffix), id: "c1", state: "active", tagged: true,
+		keeps: true}.refuse(&refused)
 	convergingCreate{kind: "cluster", keeps: true, key: createKey{id: "c1", generated: true}}.addUnconfirmed(&unconfirmed, errors.New("lost"), nil)
 	existing{kind: "cluster", resourceName: ResourceName(clusterResourceSuffix), id: "c1", state: "creating", tagged: true,
 		keeps: true}.warnReplacing(&replacing)
@@ -171,8 +173,10 @@ func TestUnattendedRecoveryAdvisesNoManualCommand(t *testing.T) {
 		"an unconfirmed create":     diagText(unconfirmed),
 		"the replace warning":       diagText(replacing),
 		"a failed cluster's advice": failedAdvice(true),
+		"the ownership refusal":     diagText(refused),
 	} {
-		if strings.Contains(text, "terraform untaint") || strings.Contains(text, "-replace") {
+		if strings.Contains(text, "terraform untaint") || strings.Contains(text, "-replace") ||
+			name == "the ownership refusal" && strings.Contains(text, "terraform import") {
 			t.Errorf("%s names a manual command:\n%s", name, text)
 		}
 	}
@@ -284,6 +288,47 @@ func TestATokenCreatedClusterDestroyTimeoutAdvisesNoUntaint(t *testing.T) {
 		text := diagText(resp.Diagnostics)
 		if !strings.Contains(text, "did not finish before the destroy timed out") || strings.Contains(text, "terraform untaint") == marked {
 			t.Errorf("token mark %t, the destroy says:\n%s", marked, text)
+		}
+	}
+}
+
+// A cluster an earlier provider created under a token has no mark. The
+// adopt-only apply before a destroy has the configuration, so it marks the
+// row when the cluster carries the same token, and only then.
+func TestAnApplyMarksAClusterThatCarriesItsCreateToken(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		tag  string
+		want bool
+	}{
+		{"durable-token", true},
+		{"another-token", false},
+	} {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			writeTestJSON(t, w, http.StatusOK, map[string]any{"id": "c1", "uid": identityHeld, "state": "active",
+				"tags": map[string]any{createTokenTag(): tc.tag}})
+		}))
+		t.Cleanup(server.Close)
+		r := &clusterResource{meta: testClusterMeta(t, server.URL, time.Second)}
+		row := map[string]tftypes.Value{"uid": str(identityHeld), "state": str("active")}
+		stateRaw, s := testValue(t, r, existingCluster(row))
+		adopt := map[string]tftypes.Value{"uid": str(identityHeld), "state": str("active"),
+			adoptOnlyAttribute: tftypes.NewValue(tftypes.Bool, true)}
+		planRaw, _ := testValue(t, r, existingCluster(adopt))
+		adopt[createTokenAttribute] = str("durable-token")
+		configRaw, _ := testValue(t, r, existingCluster(adopt))
+		req := resource.UpdateRequest{
+			State: tfsdk.State{Raw: stateRaw, Schema: s.Schema}, Plan: tfsdk.Plan{Raw: planRaw, Schema: s.Schema},
+			Config: tfsdk.Config{Raw: configRaw, Schema: s.Schema},
+		}
+		freshPrivate(t, &req.Private, nil)
+		if d := recordUID(context.Background(), req.Private, identityHeld); d.HasError() {
+			t.Fatal(d)
+		}
+		resp := resource.UpdateResponse{State: tfsdk.State{Raw: stateRaw, Schema: s.Schema}, Private: req.Private}
+		r.Update(context.Background(), req, &resp)
+		if resp.Diagnostics.HasError() || recoversUnattended(context.Background(), resp.Private, types.StringNull()) != tc.want {
+			t.Errorf("tag %q: marked %t, want %t: %v", tc.tag, !tc.want, tc.want, resp.Diagnostics)
 		}
 	}
 }

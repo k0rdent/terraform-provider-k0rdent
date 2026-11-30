@@ -97,6 +97,18 @@ func (e existing) refuse(diags *diag.Diagnostics) {
 	if verb, busy := inFlight[e.state]; busy {
 		summary = fmt.Sprintf("The %s %q is still being %s", e.kind, e.id, verb)
 	}
+	// Under keep no create leaves the row tainted, so there's nothing to untaint.
+	if e.keeps {
+		diags.AddAttributeError(path.Root("id"), summary, redactDiagnosticText(fmt.Sprintf(
+			"The platform reports %s %q as `%s`, and it carries no create token from this provider, so this "+
+				"configuration can't adopt it, and this plan would create a second %s under an id that's taken. "+
+				"Choose another `id`, or set `allow_replace = true` on this resource to replace it on purpose. "+
+				"Nothing was sent: the plan was refused.\n\n"+
+				"`terraform destroy` runs this plan first to refresh state, so it's refused too. "+
+				"`terraform destroy -refresh=false` skips that plan and destroys the rest of the configuration, "+
+				"leaving the %s alone.", e.kind, e.id, e.state, e.kind, e.kind)))
+		return
+	}
 	diags.AddAttributeError(path.Root("id"), summary, redactDiagnosticText(fmt.Sprintf(
 		"The platform reports %s %q as `%s`, and it carries no create token from this provider. This plan "+
 			"would create it, so the provider can't tell this state's tainted copy of it from a second %s "+

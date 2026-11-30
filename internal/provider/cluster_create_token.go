@@ -7,6 +7,8 @@ import (
 
 	"github.com/hashicorp/terraform-plugin-framework-validators/stringvalidator"
 	"github.com/hashicorp/terraform-plugin-framework/diag"
+	"github.com/hashicorp/terraform-plugin-framework/path"
+	"github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema"
 	"github.com/hashicorp/terraform-plugin-framework/schema/validator"
 	"github.com/hashicorp/terraform-plugin-framework/types"
@@ -97,4 +99,29 @@ func recoversUnattended(ctx context.Context, private privateState, onCreateTimeo
 	}
 	raw, diags := private.GetKey(ctx, tokenCreateKey)
 	return !diags.HasError() && string(raw) == "true"
+}
+
+// markTokenCreate marks a row whose cluster carries the configuration's
+// create token, as a create under it does. A cluster an earlier provider made
+// under a token has no mark, and create_token is write-only, so an apply that
+// has the configuration is the one place to learn it. Nothing is reported:
+// without the mark the advice is only the default one.
+func (r *clusterResource) markTokenCreate(ctx context.Context, req resource.UpdateRequest, resp *resource.UpdateResponse, state clusterModel) {
+	var token types.String
+	held := heldUID(ctx, req.Private)
+	if held == "" || recoversUnattended(ctx, req.Private, types.StringNull()) || r.meta == nil || r.meta.Client == nil ||
+		req.Config.Schema == nil || req.Config.GetAttribute(ctx, path.Root(createTokenAttribute), &token).HasError() || token.IsNull() || token.IsUnknown() {
+		return
+	}
+	var ignored diag.Diagnostics
+	target, ok := resolveScope(r.meta, state.Region, state.Project, &ignored)
+	if !ok {
+		return
+	}
+	got, err := r.meta.Client.GetClusterWithResponse(ctx, target.region, target.project, state.ID.ValueString(), nil)
+	if err != nil || got.JSON200 == nil || uidOf(got.JSON200.Uid) != held ||
+		createTokenOf(presentMap(got.JSON200.Tags)) != token.ValueString() {
+		return
+	}
+	resp.Diagnostics.Append(recordTokenCreate(ctx, resp.Private)...)
 }

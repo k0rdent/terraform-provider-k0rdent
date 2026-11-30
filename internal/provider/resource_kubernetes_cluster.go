@@ -796,6 +796,7 @@ func (r *clusterResource) Update(ctx context.Context, req resource.UpdateRequest
 	if resp.Diagnostics.HasError() {
 		return
 	}
+	r.markTokenCreate(ctx, req, resp, state)
 	if plan.AdoptOnly.ValueBool() {
 		resp.Diagnostics.Append(resp.State.Set(ctx, planOverPrior(plan, state))...)
 		return
