@@ -755,11 +755,11 @@ func subnetStateFrom(ctx context.Context, s k0rdent.Subnet, network string, prio
 // create waits for it. One `deleting` or `failed` doesn't, and its refusal is
 // reported. A reference this can't read as a pool's names nothing to wait on.
 func (r *subnetResource) dependencies(pool string) []dependency {
-	p, ok := addressPoolRoute.params(pool)
+	// Either URI form: the compute/ alias names the same pool.
+	region, id, ok := addressPoolRef(pool, types.StringNull())
 	if !ok {
 		return nil
 	}
-	region, id := p["region"], p["id"]
 	read := func(ctx context.Context) (*k0rdent.AddressPool, *http.Response, []byte, error) {
 		got, err := r.meta.Client.GetAddressPoolWithResponse(ctx, region, id)
 		if err != nil {

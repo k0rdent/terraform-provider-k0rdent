@@ -42,3 +42,18 @@ func TestAnAddressPoolURIIsExactlyWhatTheAPITakes(t *testing.T) {
 		}
 	}
 }
+
+// A subnet create waits out a busy pool named in either URI form. The
+// compute/ alias used to name nothing to wait on, so a 409 while the pool
+// was updating failed the create.
+func TestASubnetCreateWaitsOnAPoolInEitherForm(t *testing.T) {
+	r := &subnetResource{}
+	for _, ref := range []string{
+		"/v1/regions/us-texas-1/networking/address-pools/tenant",
+		"/v1/regions/us-texas-1/compute/address-pools/tenant",
+	} {
+		if got := len(r.dependencies(ref)); got != 1 {
+			t.Errorf("%s: %d dependencies, want the pool", ref, got)
+		}
+	}
+}
