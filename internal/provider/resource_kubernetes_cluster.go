@@ -1121,6 +1121,11 @@ func (r *clusterResource) Update(ctx context.Context, req resource.UpdateRequest
 				if got, _, reached, readDiags := r.readConfirmedCluster(ctx, target, id, state, held); reached && !readDiags.HasError() {
 					state = clusterUpdateSettings(plan, got)
 					resp.Diagnostics.Append(resp.State.Set(ctx, clusterUpdateResult(plan, state))...)
+				} else {
+					resp.Diagnostics.AddWarning("Could not read the cluster's node counts after the refusal",
+						"A scale earlier in this apply went through, and the read after the refusal failed, so "+
+							"state holds the node counts from before the apply, not the ones the cluster has now. "+
+							"Plan again: the plan reads the cluster's current counts before proposing a scale.")
 				}
 			}
 		}
@@ -1307,8 +1312,9 @@ func (r *clusterResource) scaleOnce(ctx context.Context, target clusterTarget, i
 		})
 	if err != nil {
 		if unreservedPool(err) {
-			addAdvisedError(&diags, "Could not scale the cluster", writtenSoFar(ctx)+" This scale was refused, "+
-				"so state holds the node counts the cluster has and the next plan proposes it again. "+
+			addAdvisedError(&diags, "Could not scale the cluster", writtenSoFar(ctx)+" This scale was refused. "+
+				"State holds the last node counts the provider confirmed, and the next plan reads the counts "+
+				"the cluster has now and proposes only what's still to change. "+
 				"The platform adds nodes to a pool that has some, or removes any, only through an "+
 				"infrastructure reservation bound to that pool, and this pool has none. Binding one is for "+
 				"whoever runs the platform. Until then, set `node_count` back to the pool's current count.", err)

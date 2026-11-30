@@ -36,7 +36,7 @@ func TestAccClusterScaleWithoutAReservationFails(t *testing.T) {
 			{
 				Config: config(3),
 				ExpectError: regexp.MustCompile(`(?s)Could not scale the cluster.*has\s+no\s+reservation\s+and\s+2\s+existing\s+node\(s\)` +
-					`.*Nothing\s+was\s+written\..*state\s+holds.*set\s+` + "`node_count`" + `\s+back`),
+					`.*Nothing\s+was\s+written\..*State\s+holds\s+the\s+last\s+node\s+counts.*set\s+` + "`node_count`" + `\s+back`),
 			},
 			{Config: config(2), PlanOnly: true},
 			{
@@ -120,7 +120,7 @@ resource %q "test" {
 		t.Fatalf("the shrink of workers applied, and the pool has no reservation:\n%s", out)
 	}
 	mustSay(t, "the refused apply", out, "The scale request was sent. Nothing more was written.",
-		"state holds the node counts the cluster has")
+		"State holds the last node counts the provider confirmed", "reads the counts the cluster has now")
 	if out, ok = c.run("state", "show", clusterType+".test"); !ok {
 		t.Fatalf("state show failed:\n%s", out)
 	}
