@@ -223,7 +223,7 @@ func (t rateLimitTransport) waitAfterAnswer(ctx context.Context, req *http.Reque
 	_ = resp.Body.Close()
 	answer := k0rdent.CheckResponse(resp, body)
 
-	tflog.Debug(ctx, what+", waiting before retrying", withRequestID(map[string]any{
+	logWait(ctx, what+", waiting before retrying", wait, withRequestID(map[string]any{
 		"status":         resp.StatusCode,
 		"method":         req.Method,
 		"path":           req.URL.EscapedPath(),
@@ -246,7 +246,7 @@ func (t rateLimitTransport) waitAfterDrop(ctx context.Context, req *http.Request
 	if t.pastDeadline(ctx, wait) {
 		return dropped
 	}
-	tflog.Debug(ctx, whyDropped+", waiting before retrying", map[string]any{
+	logWait(ctx, whyDropped+", waiting before retrying", wait, map[string]any{
 		"method":  req.Method,
 		"path":    req.URL.EscapedPath(),
 		"wait":    wait.String(),
@@ -257,6 +257,16 @@ func (t rateLimitTransport) waitAfterDrop(ctx context.Context, req *http.Request
 		return fmt.Errorf("stopped waiting to retry %s %s after %w: %w", req.Method, req.URL.EscapedPath(), dropped, err)
 	}
 	return nil
+}
+
+// logWait says a retry is waiting, at Info so a run held up by many pipelines
+// on one credential isn't silent, and at Warn once the wait passes a minute.
+func logWait(ctx context.Context, msg string, wait time.Duration, fields map[string]any) {
+	if wait > time.Minute {
+		tflog.Warn(ctx, msg, fields)
+		return
+	}
+	tflog.Info(ctx, msg, fields)
 }
 
 // pastDeadline is whether a wait would end after the request's deadline.

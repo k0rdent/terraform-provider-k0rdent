@@ -1,7 +1,9 @@
 package provider
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"io"
 	"math/rand/v2"
@@ -13,6 +15,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/hashicorp/terraform-plugin-log/tflogtest"
 
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent"
 )
@@ -1012,3 +1016,34 @@ func TestAHeldClusterPOSTIsNotResentOnA503(t *testing.T) {
 	}
 }
 
+// Every retry wait is logged where a default run shows it: at Info, and at
+// Warn once it passes a minute, saying what waits, why and for how long.
+func TestARetryWaitIsLoggedAtInfoOrWarn(t *testing.T) {
+	for _, tc := range []struct {
+		retryAfter, level string
+	}{
+		{"", "info"},
+		{"90", "warn"},
+	} {
+		srv := newScriptedServer(t, reply{status: http.StatusTooManyRequests, retryAfter: tc.retryAfter}, reply{status: http.StatusOK})
+		rt := newRateLimitTransport(testTransport(t))
+		rt.jitter = func(time.Duration) time.Duration { return 0 }
+		rt.sleep = func(context.Context, time.Duration) error { return nil }
+		var out bytes.Buffer
+		ctx := tflogtest.RootLogger(context.Background(), &out)
+		if _, err := send(t, ctx, rt, http.MethodGet, srv.URL+"/v1/clusters/c1", ""); err != nil {
+			t.Fatal(err)
+		}
+		var found bool
+		for _, line := range strings.Split(strings.TrimSpace(out.String()), "\n") {
+			var entry map[string]any
+			if json.Unmarshal([]byte(line), &entry) == nil && entry["@message"] == whyRateLimited+", waiting before retrying" {
+				found = entry["@level"] == tc.level && entry["method"] == http.MethodGet && entry["path"] == "/v1/clusters/c1" &&
+					entry["wait"] != nil
+			}
+		}
+		if !found {
+			t.Errorf("Retry-After %q: want a %s wait entry, log:\n%s", tc.retryAfter, tc.level, out.String())
+		}
+	}
+}
