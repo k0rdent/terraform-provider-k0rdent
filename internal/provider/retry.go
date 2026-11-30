@@ -41,10 +41,11 @@ import (
 // destroy use, goes by name, and a resend could reach another object made
 // under it since. So it's resent only after an answer that says the request
 // wasn't processed, and only once a fresh read confirms the object it's for.
-// That's a 429, a 503 with Retry-After, or a 503 that retryable resends on
-// any request: one the contract says changed nothing, as on updateCluster, or
-// one on a DELETE, which can be sent twice. Any other answer, a drop
-// included, is handed back for the caller to reconcile.
+// That's a 429, or a 503 that retryable resends on any request: one the
+// contract says changed nothing, as on updateCluster, or one on a DELETE,
+// which can be sent twice. A scale, upgrade or cancel's 503 is the generic
+// one, Retry-After or not, so it isn't. Any other answer, a drop included, is
+// handed back for the caller to reconcile.
 //
 // Nothing else is retried. A 5xx on a POST may have been acted on, a 500 is a
 // fault that sending again repeats, a 401 from a revoked credential looks like
@@ -118,12 +119,11 @@ func (t rateLimitTransport) RoundTrip(req *http.Request) (*http.Response, error)
 		} else {
 			operation, _ := k0rdent.OperationIDFromContext(ctx)
 			what, retry := retryable(req.Method, operation, resp.StatusCode)
-			if confirm != nil {
-				contract := retry && resp.StatusCode == http.StatusServiceUnavailable
-				retry, what = deferred(resp, t.now()) || contract, whyRateLimited
-				if resp.StatusCode == http.StatusServiceUnavailable {
-					what = whyUnavailable
-				}
+			// A held write is resent only on what says nothing was done: a
+			// 429, or a 503 where retryable resends it, which is the contract's
+			// word on a PATCH and a DELETE. Never on a POST's generic 503.
+			if confirm != nil && resp.StatusCode != http.StatusTooManyRequests && resp.StatusCode != http.StatusServiceUnavailable {
+				retry = false
 			}
 			if !retry || !t.mayResend(req, attempt) {
 				return resp, nil
@@ -169,13 +169,6 @@ const mintTokenOperation = "mintToken"
 // the write is for, passes.
 func confirmBeforeResend(ctx context.Context, confirm func(context.Context) error) context.Context {
 	return context.WithValue(ctx, confirmKey{}, confirm)
-}
-
-// deferred is an answer that says the platform didn't process the request:
-// a 429, or a 503 that names when to come back.
-func deferred(resp *http.Response, now time.Time) bool {
-	wait, asked := retryAfter(resp.Header, now)
-	return resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode == http.StatusServiceUnavailable && asked && wait > 0
 }
 
 // unanswered is a write's answer that doesn't say what the platform did: a

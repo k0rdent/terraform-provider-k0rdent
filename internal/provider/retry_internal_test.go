@@ -821,8 +821,8 @@ func TestAHeldWriteIsResentOnlyAfterADeferralAndARead(t *testing.T) {
 		confirms int
 	}{
 		{http.MethodDelete, reply{status: http.StatusTooManyRequests}, false, 2, 1},
-		{http.MethodPatch, reply{status: http.StatusServiceUnavailable, retryAfter: "1"}, false, 2, 1},
-		{http.MethodPost, reply{status: http.StatusServiceUnavailable, retryAfter: "1"}, false, 2, 1},
+		{http.MethodPatch, reply{status: http.StatusServiceUnavailable, retryAfter: "1"}, false, 1, 0},
+		{http.MethodPost, reply{status: http.StatusServiceUnavailable, retryAfter: "1"}, false, 1, 0},
 		{http.MethodPatch, reply{status: http.StatusTooManyRequests}, true, 1, 1},
 		{http.MethodPatch, reply{status: http.StatusServiceUnavailable}, false, 1, 0},
 		{http.MethodPost, reply{status: http.StatusServiceUnavailable}, false, 1, 0},
@@ -969,3 +969,46 @@ func TestADeferredMintUnderAHeldUpdateIsResentWithoutARead(t *testing.T) {
 			mints.Load(), reads.Load(), patches.Load())
 	}
 }
+
+// A held cluster's scale or upgrade answered 503 isn't resent, Retry-After
+// or not: the contract's 503 there is the generic one, and a second upgrade
+// after one that landed would advance another version. An update's 503 is
+// resent after the read, on the contract's word that it changed nothing.
+func TestAHeldClusterPOSTIsNotResentOnA503(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		first reply
+		send  func(context.Context, *k0rdent.ClientWithResponses) error
+		calls int
+	}{
+		{"scale", reply{status: http.StatusServiceUnavailable, retryAfter: "1"}, func(ctx context.Context, c *k0rdent.ClientWithResponses) error {
+			_, err := c.ScaleClusterWithResponse(ctx, "test", "test", "c1", k0rdent.ClusterScaleRequest{})
+			return err
+		}, 1},
+		{"upgrade", reply{status: http.StatusServiceUnavailable, retryAfter: "1"}, func(ctx context.Context, c *k0rdent.ClientWithResponses) error {
+			_, err := c.UpgradeClusterWithResponse(ctx, "test", "test", "c1", k0rdent.UpgradeClusterRequest{})
+			return err
+		}, 1},
+		{"update", reply{status: http.StatusServiceUnavailable}, func(ctx context.Context, c *k0rdent.ClientWithResponses) error {
+			_, err := c.UpdateClusterWithResponse(ctx, "test", "test", "c1", k0rdent.ClusterUpdateRequest{})
+			return err
+		}, 2},
+	} {
+		srv := newScriptedServer(t, tc.first, reply{status: http.StatusOK})
+		rt := newRateLimitTransport(testTransport(t))
+		rt.jitter = func(time.Duration) time.Duration { return 0 }
+		rt.sleep = func(context.Context, time.Duration) error { return nil }
+		client, err := k0rdent.New(srv.URL, k0rdent.WithTransport(rt))
+		if err != nil {
+			t.Fatal(err)
+		}
+		ctx := confirmBeforeResend(context.Background(), func(context.Context) error { return nil })
+		if err := tc.send(ctx, client); err != nil {
+			t.Fatal(err)
+		}
+		if srv.calls() != tc.calls {
+			t.Errorf("a held %s answered 503: %d sends, want %d", tc.name, srv.calls(), tc.calls)
+		}
+	}
+}
+
