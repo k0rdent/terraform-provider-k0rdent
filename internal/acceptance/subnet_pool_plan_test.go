@@ -6,6 +6,7 @@ import (
 	"testing"
 
 	"github.com/hashicorp/terraform-plugin-testing/helper/resource"
+	"github.com/hashicorp/terraform-plugin-testing/plancheck"
 )
 
 // The platform sets a subnet's gateway only when its address pool is routable,
@@ -67,4 +68,38 @@ func TestAccSubnetAddressPoolMustBeAURIInItsRegion(t *testing.T) {
 			})
 		})
 	}
+}
+
+// The platform takes a pool's URI under compute/ as well as networking/, and
+// both name the same pool. A subnet made with the older form plans clean, and
+// moving to the other form for the same pool records it in place rather than
+// replacing the subnet.
+func TestAccSubnetAddressPoolComputeAlias(t *testing.T) {
+	t.Parallel()
+	const network, name = "acc-pool-alias-net", "acc-pool-alias"
+	networking := subnetConfig(network, name)
+	compute := strings.Replace(networking, "/networking/address-pools/tenant", "/compute/address-pools/tenant", 1)
+	resource.Test(t, resource.TestCase{
+		ProtoV6ProviderFactories: protoV6,
+		CheckDestroy: resource.ComposeAggregateTestCheckFunc(
+			checkGone(subnetType, subnetPath),
+			checkGone(networkType, networkPath),
+		),
+		Steps: []resource.TestStep{
+			{
+				Config: compute,
+				Check: resource.TestCheckResourceAttr(subnetAddr, "address_pool",
+					"/v1/regions/us-texas-1/compute/address-pools/tenant"),
+			},
+			{Config: compute, PlanOnly: true},
+			{
+				Config: networking,
+				ConfigPlanChecks: resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{
+					plancheck.ExpectResourceAction(subnetAddr, plancheck.ResourceActionUpdate),
+					expectOnly(subnetAddr, "address_pool"),
+				}},
+			},
+			{Config: networking, PlanOnly: true},
+		},
+	})
 }

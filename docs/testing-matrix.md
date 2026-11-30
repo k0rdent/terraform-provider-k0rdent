@@ -227,7 +227,7 @@ How to read a row:
 
 | Attribute | Kind | Changes | Import | Update |
 | --- | --- | --- | --- | --- |
-| `address_pool` | required | sometimes replaces | `TestAccImport`, `TestAccQueryGeneratesConfigThatPlansClean`, `TestAccSubnetChangeAfterQuietImportReplaces`, `TestAccSubnetImportDoesNotReplace`, `TestAccSubnetImportedWhileCreatingPlansCleanAfterApply`, `TestReplacementsFollowTheDocumentedRules` | `TestReplacementsFollowTheDocumentedRules` (replace) |
+| `address_pool` | required | sometimes replaces | `TestAccImport`, `TestAccQueryGeneratesConfigThatPlansClean`, `TestAccSubnetChangeAfterQuietImportReplaces`, `TestAccSubnetImportDoesNotReplace`, `TestAccSubnetImportedWhileCreatingPlansCleanAfterApply`, `TestReplacementsFollowTheDocumentedRules` | `TestAccSubnetAddressPoolComputeAlias` (update), `TestReplacementsFollowTheDocumentedRules` (replace) |
 | `allocate_gateway` | optional+computed | sometimes replaces | `TestAccImport`, `TestAccQueryGeneratesConfigThatPlansClean`, `TestAccSubnetChangeAfterQuietImportReplaces`, `TestAccSubnetImportDoesNotReplace`, `TestAccSubnetImportedWhileCreatingPlansCleanAfterApply`, `TestReplacementsFollowTheDocumentedRules` | `TestAccSubnetChangeAfterQuietImportReplaces` (replace), `TestReplacementsFollowTheDocumentedRules` (replace) |
 | `allow_replace` | optional | in place | **gap** | `TestAccSubnetReplacementNeedsThePermission`, `TestReplacementsFollowTheDocumentedRules` |
 | `cidr` | computed | n/a | `TestAccImport`, `TestAccQueryGeneratesConfigThatPlansClean`, `TestAccSubnetChangeAfterQuietImportReplaces`, `TestAccSubnetImportDoesNotReplace`, `TestAccSubnetImportedWhileCreatingPlansCleanAfterApply`, `TestReplacementsFollowTheDocumentedRules` | n/a (computed only) |

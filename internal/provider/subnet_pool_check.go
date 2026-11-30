@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"net/netip"
+	"slices"
 	"strings"
 	"sync"
 
@@ -94,7 +95,7 @@ func checkSubnetFitsPool(ctx context.Context, meta *Meta, req resource.ModifyPla
 			req.State.GetAttribute(ctx, path.Root("allocate_gateway"), &priorGateway).HasError() {
 			return
 		}
-		checkSize = !priorPool.Equal(pool) || !priorLength.Equal(length)
+		checkSize = !samePool(priorPool, pool) || !priorLength.Equal(length)
 		checkGateway = checkGateway && (checkSize || !priorGateway.ValueBool())
 	}
 	if !checkSize && !checkGateway {
@@ -152,28 +153,66 @@ func (addressPoolURI) ValidateString(_ context.Context, req validator.StringRequ
 			ResourceName(addressPoolsDataSourceSuffix), ResourceName(addressPoolDataSourceSuffix)))
 }
 
-// isAddressPoolURI reports whether ref is an address pool's URI: the route's
-// path itself, not one that ends in it.
+// addressPoolRoutes are the paths API v1.3.0 takes a pool's URI in:
+// getAddressPool's, and the deprecated alias under compute/ it still accepts
+// (services/compute/internal/service/cluster.go, parseAddressPoolURI).
+var addressPoolRoutes = []route{addressPoolRoute, computeAlias(addressPoolRoute)}
+
+// computeAlias is r with its networking segment under compute instead.
+func computeAlias(r route) route {
+	out := slices.Clone(r)
+	for i, segment := range out {
+		if segment == "networking" {
+			out[i] = "compute"
+		}
+	}
+	return out
+}
+
+// isAddressPoolURI reports whether ref is an address pool's URI in either
+// form: the route's path itself, not one that ends in it.
 func isAddressPoolURI(ref string) bool {
-	p, ok := addressPoolRoute.params(ref)
-	return ok && strings.HasPrefix(ref, "/") && len(strings.Split(strings.Trim(ref, "/"), "/")) == len(addressPoolRoute) &&
-		pathSegment.MatchString(p["region"]) && pathSegment.MatchString(p["id"])
+	for _, r := range addressPoolRoutes {
+		p, ok := r.params(ref)
+		if ok && strings.HasPrefix(ref, "/") && len(strings.Split(strings.Trim(ref, "/"), "/")) == len(r) &&
+			pathSegment.MatchString(p["region"]) && pathSegment.MatchString(p["id"]) {
+			return true
+		}
+	}
+	return false
 }
 
 // addressPoolRef is the region and id a subnet's address_pool names: a URI
-// the platform gave, or a bare id in the subnet's own region. Either form must
-// be one plain path segment, since a URI's segments arrive unescaped.
+// the platform gave, in either form, or a bare id in the subnet's own region.
+// Either form must be one plain path segment, since a URI's segments arrive
+// unescaped.
 func addressPoolRef(ref string, region types.String) (string, string, bool) {
-	if p, ok := addressPoolRoute.params(ref); ok {
-		if !pathSegment.MatchString(p["region"]) || !pathSegment.MatchString(p["id"]) {
-			return "", "", false
+	for _, r := range addressPoolRoutes {
+		if p, ok := r.params(ref); ok {
+			if !pathSegment.MatchString(p["region"]) || !pathSegment.MatchString(p["id"]) {
+				return "", "", false
+			}
+			return p["region"], p["id"], true
 		}
-		return p["region"], p["id"], true
 	}
 	if pathSegment.MatchString(ref) && !region.IsUnknown() && region.ValueString() != "" {
 		return region.ValueString(), ref, true
 	}
 	return "", "", false
+}
+
+// samePool reports whether two address_pool values name the same pool, as
+// the two URI forms of one pool do.
+func samePool(a, b types.String) bool {
+	if a.Equal(b) {
+		return true
+	}
+	if a.IsNull() || a.IsUnknown() || b.IsNull() || b.IsUnknown() {
+		return false
+	}
+	ra, ia, okA := addressPoolRef(a.ValueString(), types.StringNull())
+	rb, ib, okB := addressPoolRef(b.ValueString(), types.StringNull())
+	return okA && okB && ra == rb && ia == ib
 }
 
 // subnetPoolProblems is what's wrong with asking pool id for a /length,

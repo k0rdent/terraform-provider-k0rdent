@@ -144,8 +144,10 @@ func (r *subnetResource) Schema(ctx context.Context, _ resource.SchemaRequest, r
 			"address_pool": schema.StringAttribute{
 				Required: true,
 				MarkdownDescription: "URI of the regional AddressPool the CIDR is allocated from. Must be an " +
-					"address pool's URI, as its `self_link` gives it, in the subnet's region. The platform refuses " +
-					"a bare pool id, so the plan does.",
+					"address pool's URI, as its `self_link` gives it, in the subnet's region. The platform also " +
+					"takes the older form with `compute` in place of `networking`, and changing one form to the " +
+					"other for the same pool records the new spelling without replacing the subnet. The platform " +
+					"refuses a bare pool id, so the plan does.",
 				PlanModifiers: []planmodifier.String{stringplanmodifier.RequiresReplaceIf(poolReplacesUnlessUnreported,
 					"replaces the subnet when it changes. A subnet a cluster made reports no pool, so after "+
 						"importing one the first apply records the configured value without replacing anything",
@@ -461,8 +463,12 @@ func (r *subnetResource) Update(ctx context.Context, req resource.UpdateRequest,
 // over a null in state: API v1.3.0 reports no pool on a subnet a cluster made,
 // so an import of one records none, and the first apply takes the configured
 // value instead of planning to replace a subnet nobody can replace.
+//
+// The two URI forms of one pool, the networking path and the compute alias,
+// are the same pool, so moving between them records the new spelling in
+// place.
 func poolReplacesUnlessUnreported(_ context.Context, req planmodifier.StringRequest, resp *stringplanmodifier.RequiresReplaceIfFuncResponse) {
-	resp.RequiresReplace = !req.StateValue.IsNull()
+	resp.RequiresReplace = !req.StateValue.IsNull() && !samePool(req.StateValue, req.PlanValue)
 }
 
 // replaceUnlessUnrecorded is RequiresReplace for a value the API does not

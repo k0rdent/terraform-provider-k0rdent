@@ -940,8 +940,10 @@ func addressPoolURI(uri string) (region, id string, ok bool) {
 }
 
 func findAddressPool(ref string) (map[string]any, bool) {
+	// The deprecated compute/ form of a URI names the same pool.
+	_, id, isURI := addressPoolURI(ref)
 	for _, pool := range addressPools {
-		if pool["selfLink"] == ref || pool["id"] == ref {
+		if pool["selfLink"] == ref || pool["id"] == ref || isURI && pool["id"] == id {
 			return pool, true
 		}
 	}
@@ -1287,11 +1289,9 @@ func allocateInPool(prefix string, seq, length int) (cidr, last string) {
 
 // poolIsRoutable reads `routable` off the catalog entry a pool URI names.
 func poolIsRoutable(uri string) bool {
-	for _, pool := range addressPools {
-		if pool["selfLink"] == uri {
-			routable, ok := pool["routable"].(bool)
-			return ok && routable
-		}
+	if pool, ok := findAddressPool(uri); ok {
+		routable, ok := pool["routable"].(bool)
+		return ok && routable
 	}
 	return false
 }
