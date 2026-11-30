@@ -138,10 +138,13 @@ func checkSubnetFitsPool(ctx context.Context, meta *Meta, req resource.ModifyPla
 
 // refuseBareAddressPool refuses an `address_pool` that isn't an address
 // pool's URI when the plan creates the subnet or moves it to another pool.
-// API v1.3.0 answers anything else, a bare pool id included, with a 422 at
-// create (services/compute/internal/service/subnet.go, CreateSubnet). A value
-// state already holds, or one an import only records, is never sent, so it's
-// left alone: a plan or destroy of a subnet that has it goes ahead.
+// API v1.3.0 refuses anything else at create (services/compute/internal/
+// service/subnet.go, CreateSubnet): a bare pool id or a URI that doesn't parse,
+// such as one with a trailing slash, with a 422, and a URI whose id carries a
+// query or fragment as a pool by that whole id, which doesn't exist, with a
+// 404. A value state already holds, or one an import only records, is never
+// sent, so it's left alone: a plan or destroy of a subnet that has it goes
+// ahead.
 func refuseBareAddressPool(ctx context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse) {
 	if req.Plan.Raw.IsNull() {
 		return
@@ -188,7 +191,9 @@ func computeAlias(r route) route {
 
 // isAddressPoolURI reports whether ref is an address pool's URI in either
 // form, exactly: the route's path itself, not one that ends in it, and with
-// no trailing slash or query, which the API refuses at create.
+// no trailing slash, query or fragment: the API refuses a trailing slash as a
+// malformed URI and reads a query or fragment as part of a pool id no pool
+// has.
 func isAddressPoolURI(ref string) bool {
 	for _, r := range addressPoolRoutes {
 		p, ok := r.params(ref)
