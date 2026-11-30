@@ -68,8 +68,10 @@ func createTokenSchemaAttribute() schema.StringAttribute {
 			"This is proof of provenance, not a secret credential. The platform returns the tag on reads. " +
 			"Terraform passes the value to Create on each run but never writes it to plan or state. Use " +
 			"an ephemeral input variable so a saved plan's apply also receives it without persisting the " +
-			"plan file. Removing this attribute affects only future creates. An existing cluster keeps " +
-			"its tag. Never sent except in that tag.",
+			"plan file. Adding it to a cluster already in state, such as one created before the token was " +
+			"configured, plans an update that writes the token to that tag in place, on the cluster with the " +
+			"UID state holds. The cluster's other tags stay as they are. Removing this attribute affects only " +
+			"future creates. An existing cluster keeps its tag. Never sent except in that tag.",
 	}
 }
 

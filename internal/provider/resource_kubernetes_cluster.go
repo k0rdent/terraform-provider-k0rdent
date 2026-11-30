@@ -101,6 +101,9 @@ type clusterModel struct {
 	// cluster_failed.go keeps in private state. Not an attribute: it moves
 	// without a write.
 	failed failedRead
+	// createToken is the token the platform's tag held at this read, for
+	// cluster_token_tag.go. Never an attribute: it stays out of state.
+	createToken string
 }
 
 func (m clusterModel) metadata() tenantMetadata {
@@ -547,6 +550,9 @@ func (r *clusterResource) ModifyPlan(ctx context.Context, req resource.ModifyPla
 	r.planFailed(ctx, req, resp, window)
 	// A normal resume must not turn omitted metadata into a computed value.
 	planUnconfiguredClusterMetadata(ctx, req, resp)
+	// A configured token the held cluster's tag doesn't carry is a change,
+	// though nothing in state moved (cluster_token_tag.go).
+	planCreateTokenTag(ctx, req, resp)
 	// resp.Plan, not req.Plan: the scope has just been resolved into it.
 	if resp.Plan.Raw.Equal(req.State.Raw) {
 		return // no-op
@@ -735,6 +741,9 @@ func (r *clusterResource) Read(ctx context.Context, req resource.ReadRequest, re
 		resp.Diagnostics.Append(resp.State.Set(ctx, &prior)...)
 		return
 	}
+	// The UID the row held before this read, which refreshedOwnObject records
+	// when there was none.
+	heldBefore := heldUID(ctx, req.Private)
 	if found && !refreshedOwnObjectWithAdvice(ctx, req.Private, resp, "cluster", prior.ID.ValueString(), state.uid,
 		!recoversUnattended(ctx, req.Private, prior.OnCreateTimeout) && !prior.AdoptOnly.ValueBool()) {
 		return
@@ -771,6 +780,7 @@ func (r *clusterResource) Read(ctx context.Context, req resource.ReadRequest, re
 			resp.Diagnostics.Append(recordSSHAccess(ctx, resp.Private)...)
 		}
 		resp.Diagnostics.Append(recordFailed(ctx, resp.Private, state.State.ValueString(), state.failed)...)
+		resp.Diagnostics.Append(recordTokenTag(ctx, resp.Private, heldBefore, state.uid, state.createToken)...)
 		if state.State.ValueString() == string(k0rdent.ClusterStateActive) && !failedCreate(ctx, req.Private).missing() {
 			resp.Diagnostics.Append(recordFailedCreate(ctx, resp.Private, failedCreateMark{})...)
 		}
@@ -810,6 +820,16 @@ func (r *clusterResource) Update(ctx context.Context, req resource.UpdateRequest
 	id := state.ID.ValueString()
 	unconfirmed := unconfirmedClusterCreate(ctx, state, req.Private)
 	held := heldUID(ctx, req.Private)
+	// A configured token the held cluster's tag didn't carry at the plan's
+	// read. Its plan left `tags_all` unknown, which is the merge again here.
+	token, retag := tokenTagStale(ctx, req.Config, req.Private)
+	if retag && plan.TagsAll.IsUnknown() {
+		var d diag.Diagnostics
+		plan.TagsAll, d = r.meta.defaultTags().merge(ctx, plan.Tags)
+		if resp.Diagnostics.Append(d...); resp.Diagnostics.HasError() {
+			return
+		}
+	}
 	if held != "" {
 		ctx = confirmBeforeResend(ctx, func(ctx context.Context) error {
 			now, err := r.clusterNow(ctx, target, id)
@@ -827,7 +847,7 @@ func (r *clusterResource) Update(ctx context.Context, req resource.UpdateRequest
 	found := true
 	_, metadataMayChange, _ := plan.metadata().patch(ctx, state.metadata())
 	var confirmedDiags diag.Diagnostics
-	if metadataMayChange || !onlyProviderSettingsChanged(plan, state) || unconfirmed {
+	if metadataMayChange || !onlyProviderSettingsChanged(plan, state) || unconfirmed || retag {
 		observed, remoteToken, found, confirmedDiags = r.readConfirmedCluster(ctx, target, id, state, held)
 		resp.Diagnostics.Append(confirmedDiags...)
 		if resp.Diagnostics.HasError() {
@@ -838,7 +858,10 @@ func (r *clusterResource) Update(ctx context.Context, req resource.UpdateRequest
 			addClusterIdentityError(ctx, &resp.Diagnostics)
 			return
 		}
+		resp.Diagnostics.Append(recordTokenTag(ctx, resp.Private, held, observed.uid, remoteToken)...)
 	}
+	// Only the held UID's read decides it: readConfirmedCluster refused any other.
+	retag = retag && held != "" && remoteToken != token
 	state = clusterUpdateSettings(plan, observed)
 	resp.Diagnostics.Append(req.State.Set(ctx, &state)...)
 	resp.Diagnostics.Append(resp.State.Set(ctx, clusterUpdateResult(plan, state))...)
@@ -965,6 +988,7 @@ func (r *clusterResource) Update(ctx context.Context, req resource.UpdateRequest
 	if resp.Diagnostics.HasError() {
 		return
 	}
+	metadataChanged = metadataChanged || retag
 
 	// Nothing the platform holds is changing: `on_destroy_busy` or a new
 	// `timeouts` block on their own, which is how a configuration changes what
@@ -992,8 +1016,24 @@ func (r *clusterResource) Update(ctx context.Context, req resource.UpdateRequest
 	leftFailed := false
 	if metadataChanged {
 		// A PATCH's tags replace the platform's. The create token isn't in
-		// state, so it's read back and sent with them.
-		if md.Tags != nil {
+		// state, so it's read back and sent with them, or the configured one
+		// when the tag is being written.
+		switch {
+		case retag:
+			tags := md.Tags
+			if tags == nil {
+				// The plan names no tags, so the platform's own go back as
+				// they are.
+				tags, diags = optionalStringMap(ctx, state.metadata().sent())
+				if resp.Diagnostics.Append(diags...); resp.Diagnostics.HasError() {
+					return
+				}
+				if tags == nil {
+					tags = &map[string]string{}
+				}
+			}
+			md.Tags = keepCreateToken(tags, token)
+		case md.Tags != nil:
 			md.Tags = keepCreateToken(md.Tags, remoteToken)
 		}
 		body := k0rdent.ClusterUpdateRequest{
@@ -1140,6 +1180,7 @@ func (r *clusterResource) Update(ctx context.Context, req resource.UpdateRequest
 		)
 		return
 	}
+	resp.Diagnostics.Append(recordTokenTag(ctx, resp.Private, held, next.uid, next.createToken)...)
 	resp.Diagnostics.Append(resp.State.Set(ctx, &next)...)
 }
 
@@ -1404,6 +1445,8 @@ func clusterStateFrom(ctx context.Context, c k0rdent.Cluster, prior clusterModel
 		APIEndpoint:     apiEndpointOf(c),
 		State:           types.StringNull(),
 		NodeCount:       types.Int64Null(),
+
+		createToken: createTokenOf(presentMap(c.Tags)),
 	}
 	if c.State != nil {
 		out.State = types.StringValue(string(*c.State))

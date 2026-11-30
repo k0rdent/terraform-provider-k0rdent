@@ -260,6 +260,9 @@ func (r *clusterResource) finishClusterReadback(ctx context.Context, target clus
 	if !ds.HasError() {
 		resp.Diagnostics.Append(resp.State.Set(ctx, &got)...)
 		observed.record(ctx, resp)
+		// The tag as a refresh of the held UID would record it, so the first
+		// refresh leaves private state as the create did.
+		resp.Diagnostics.Append(recordTokenTag(ctx, resp.Private, observed.uid, got.uid, got.createToken)...)
 	}
 }
 

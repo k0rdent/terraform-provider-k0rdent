@@ -7,7 +7,7 @@ resource/k0rdent_kubernetes_cluster: Add `on_create_timeout`. With `keep`, a cre
 ```
 
 ```release-note:enhancement
-resource/k0rdent_kubernetes_cluster: Add the write-only `create_token`. A create interrupted before state was saved is adopted on the next apply only when the token, project and region match, and the cluster's UID guards later deletes
+resource/k0rdent_kubernetes_cluster: Add the write-only `create_token`. A create interrupted before state was saved is adopted on the next apply only when the token, project and region match, and the cluster's UID guards later deletes. Adding it to a cluster already in state writes the token to the cluster's tag in place, so a later recovery by the token finds it
 ```
 
 ```release-note:enhancement
