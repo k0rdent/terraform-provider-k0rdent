@@ -45,8 +45,8 @@ data %q "read" {
 				resource.TestCheckResourceAttr(networkDataAddr, "type", "evpn"),
 				resource.TestCheckResourceAttr(networkDataAddr, "tags.team", "ml"),
 				resource.TestCheckResourceAttr(networkDataAddr, "mtu", "9000"),
-				// The platform reports the "auto" that was asked for, which
-				// isn't a VLAN, so the data source has none.
+				// The platform reports the "auto" that was asked for, and the
+				// data source reports it as it is.
 				resource.TestCheckResourceAttr(networkDataAddr, "vlan_id", "auto"),
 				resource.TestCheckNoResourceAttr(networkDataAddr, "cluster_id"),
 				resource.TestCheckResourceAttr(subnetDataAddr, "state", "active"),
