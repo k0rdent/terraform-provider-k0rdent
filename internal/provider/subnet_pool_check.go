@@ -125,11 +125,14 @@ func checkSubnetFitsPool(ctx context.Context, meta *Meta, req resource.ModifyPla
 	}
 	if checkGateway && !got.Routable {
 		resp.Diagnostics.AddAttributeWarning(path.Root("allocate_gateway"),
-			"The subnet's address pool isn't routable, so it gets no gateway",
-			redactDiagnosticText(fmt.Sprintf("Address pool %q reports `routable = false`, and the platform "+
-				"sets a subnet's gateway only on a routable pool, so `gateway` will stay null. Remove "+
-				"`allocate_gateway` to stop this warning, or choose a routable `address_pool` if the subnet "+
-				"needs a gateway. The `%s` data source reports which pools are routable.",
+			"The subnet's address pool isn't routable",
+			redactDiagnosticText(fmt.Sprintf("Address pool %q reports `routable = false`. The API contract "+
+				"populates a subnet's `gateway` only when its pool is routable and the create set "+
+				"`allocate_gateway`, so expect `gateway` to stay null. Before the subnet is created, leave "+
+				"`allocate_gateway` out to stop this warning, or choose a routable `address_pool` if the subnet "+
+				"needs a gateway. A subnet that already exists keeps working as it is, so leave its "+
+				"configuration alone unless you mean to replace it. The `%s` data source reports which pools "+
+				"are routable.",
 				id, ResourceName(addressPoolsDataSourceSuffix))))
 	}
 }

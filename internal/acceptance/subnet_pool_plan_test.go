@@ -15,7 +15,7 @@ import (
 // On a routable pool the same configuration plans without the warning.
 func TestAccSubnetGatewayOnAPoolThatIsNotRoutableWarns(t *testing.T) {
 	t.Parallel()
-	const warning = "The subnet's address pool isn't routable, so it gets no gateway"
+	const warning = "The subnet's address pool isn't routable"
 	for _, tc := range []struct {
 		name, pool string
 		warns      bool
@@ -37,7 +37,7 @@ func TestAccSubnetGatewayOnAPoolThatIsNotRoutableWarns(t *testing.T) {
 			}
 			if tc.warns {
 				mustSay(t, "the plan", out, `Address pool "cluster-local" reports `+"`routable = false`",
-					"`gateway` will stay null")
+					"expect `gateway` to stay null", "Before the subnet is created", "keeps working as it is")
 			}
 		})
 	}
@@ -102,4 +102,34 @@ func TestAccSubnetAddressPoolComputeAlias(t *testing.T) {
 			{Config: networking, PlanOnly: true},
 		},
 	})
+}
+
+// An import can't tell what allocate_gateway was on a pool that isn't
+// routable, so a configuration saying true records it in place. That record
+// is the flag being set on the subnet in state, so the plan warns, and it
+// still doesn't replace the subnet.
+func TestAccSubnetGatewayRecordedAfterAnImportWarns(t *testing.T) {
+	t.Parallel()
+	const network, name = "acc-gw-import-net", "acc-gw-import"
+	config := clusterLocalSubnetConfig(network, name)
+	seed := strings.Replace(config, `"test" {
+  id               = "`+name, `"seed" {
+  id               = "`+name, 1)
+	c := newCLIRun(t)
+	c.write(seed)
+	if out, ok := c.run("apply", "-auto-approve"); !ok {
+		t.Fatalf("the seed failed:\n%s", out)
+	}
+	t.Cleanup(func() {
+		if out, ok := c.run("destroy", "-auto-approve"); !ok {
+			t.Errorf("the destroy failed:\n%s", out)
+		}
+	})
+	c.write(adopt(config, subnetType, "us-texas-1/demo/"+network+"/"+name))
+	out, ok := c.run("plan")
+	if !ok {
+		t.Fatalf("the import plan failed:\n%s", out)
+	}
+	mustSay(t, "the import plan", out, "The subnet's address pool isn't routable",
+		"1 to import, 0 to add, 1 to change, 0 to destroy")
 }
