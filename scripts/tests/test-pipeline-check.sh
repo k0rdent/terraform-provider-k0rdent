@@ -90,6 +90,8 @@ assert 'for_each' not in plain and 'import {' not in plain
 assert 'for_each          = local.adoptees' in keyed and 'import {' in keyed
 assert 'on_create_timeout = "keep"' in keyed
 assert CASES[11] == "Create fails"
+assert CASES[12] == "Ride out an unanswered write to a held cluster"
+assert "Case 12 is fake-only" in " ".join(Path("TESTING.md").read_text().split())
 testing = " ".join(Path("TESTING.md").read_text().split())
 assert "byte-identical HCL" in testing
 assert "Resume with a missing UID" in testing and "Resume without lifecycle state" in testing

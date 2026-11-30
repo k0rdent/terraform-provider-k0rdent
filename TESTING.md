@@ -300,6 +300,13 @@ missing UID` and `Resume with remote metadata drift`. The destroy-absence,
 delete-wait UID and later-execution scenarios are also fake-only. All of these
 need fake markers or response fixtures, which a real platform can't provide.
 
+Case 12 is fake-only and skips on a live landscape. The recorder answers a
+held cluster's first write itself and doesn't forward it: a DELETE with a 504,
+a DELETE with a dropped connection, and a rename's PATCH with a plain 503. The
+cluster stays `active` under the same UID each time. The destroys must finish
+with the cluster gone and the rename must reach the platform, each after the
+write is sent again.
+
 ### `make walkthrough-test` and `make walkthrough-api-test`
 
 Follow [docs/walkthrough-hardware.md](docs/walkthrough-hardware.md) and

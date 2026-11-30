@@ -37,6 +37,7 @@ CASES = {
     9: "Move the singleton to the keyed address",
     10: "Delete while creation is still running",
     11: "Create fails",
+    12: "Ride out an unanswered write to a held cluster",
 }
 
 
@@ -84,6 +85,10 @@ class Recorder:
         self.fail_first_create = False
         self.failed_create_fixtures = 0
         self.response_fixture = None
+        # request_fixture answers a request in the platform's place, before it's
+        # forwarded: a (status, headers, body) answer, "drop" to close the
+        # connection unanswered, or None to forward it.
+        self.request_fixture = None
         self.lock = threading.Lock()
         self.server = ThreadingHTTPServer(("127.0.0.1", 0), self.handler())
         self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
@@ -128,12 +133,21 @@ class Recorder:
                     body = json_body(payload)
                     recorder.fail_first_create = False
                     recorder.failed_create_fixtures += 1
-                try:
-                    status, upstream_headers, data = request(recorder.upstream + self.path, self.command, body, headers)
-                except (OSError, ValueError):
-                    self.send_error(502)
+                fixed = recorder.request_fixture(self.command, path) if recorder.request_fixture else None
+                if fixed == "drop":
+                    with recorder.lock:
+                        recorder.rows.append((self.command, path, 0))
+                    self.close_connection = True
                     return
-                if recorder.response_fixture is not None:
+                if fixed is not None:
+                    status, upstream_headers, data = fixed
+                else:
+                    try:
+                        status, upstream_headers, data = request(recorder.upstream + self.path, self.command, body, headers)
+                    except (OSError, ValueError):
+                        self.send_error(502)
+                        return
+                if fixed is None and recorder.response_fixture is not None:
                     status, upstream_headers, data = recorder.response_fixture(
                         self.command, path, status, upstream_headers, data)
                 with recorder.lock:
@@ -2052,9 +2066,60 @@ def failed_create_with_uncertain(run):
             scenario(run)
 
 
+def unanswered_held_writes(run):
+    # A write to a held cluster that the platform never acted on, answered with
+    # a gateway timeout, a dropped connection or a plain 503, still finishes.
+    if run.land.mode == "live":
+        run.record("- Skipped: these scenarios need fake request fixtures.")
+        return
+    for suffix, method, answer, title in (
+            ("-g", "DELETE", 504, "Destroy whose first DELETE gets a 504"),
+            ("-d", "DELETE", "drop", "Destroy whose first DELETE loses its connection"),
+            ("-u", "PATCH", 503, "Update whose first PATCH gets a plain 503")):
+        run.suffix = suffix
+        run.record(f"\n### {title}")
+        run.configure()
+        try:
+            uid = run.create()
+            answered = []
+
+            def fixture(m, path, method=method, answer=answer, answered=answered):
+                if m != method or path != run.path or answered:
+                    return None
+                answered.append(answer)
+                if answer == "drop":
+                    return answer
+                return answer, {"Content-Type": "application/json"}, json_body(
+                    {"error": {"code": answer, "reason": "UNAVAILABLE", "message": "fixture: no answer"}})
+
+            if method == "PATCH":
+                run.env["TF_VAR_display_name"] += "-renamed"
+                _, plan = run.plan("rename")
+                require(actions(plan) == [["update"]], "The rename didn't plan an in-place update.")
+                run.rec.request_fixture = fixture
+                start = len(run.rec.rows)
+                run.apply("rename")
+                run.rec.request_fixture = None
+                require(run.observe()["displayName"] == run.env["TF_VAR_display_name"], "The rename didn't reach the platform.")
+                run.check_state(uid)
+                run.adopt()
+                run.destroy(uid=uid)
+            else:
+                run.adopt()
+                run.rec.request_fixture = fixture
+                start = len(run.rec.rows)
+                run.destroy(uid=uid)
+            writes = [(m, status) for m, _, status in run.writes(start) if m == method]
+            run.record(f"- {method} answers: {writes}.")
+            require(answered and len(writes) >= 2, f"The {method} wasn't answered by the fixture and then sent again.")
+        finally:
+            run.rec.request_fixture = None
+            run.cleanup()
+
+
 SCENARIOS = (lambda r: timeout_retry(r, True), lambda r: timeout_retry(r, False), lost_runner,
              refused_version, reused_name, normal_delete, absent_delete, wrong_provenance, migrate_address,
-             delete_while_creating, failed_create_with_uncertain)
+             delete_while_creating, failed_create_with_uncertain, unanswered_held_writes)
 
 
 def run_case(land, work, tf, number, log):
