@@ -24,3 +24,21 @@ func TestAddressPoolRefHoldsEachSegmentToOne(t *testing.T) {
 		}
 	}
 }
+
+// An address_pool passes only in a form API v1.3.0's parseAddressPoolURI
+// takes at create: either path, exactly, with nothing after the id.
+func TestAnAddressPoolURIIsExactlyWhatTheAPITakes(t *testing.T) {
+	for ref, want := range map[string]bool{
+		"/v1/regions/us-texas-1/networking/address-pools/tenant":                        true,
+		"/v1/regions/us-texas-1/compute/address-pools/tenant":                           true,
+		"/v1/regions/us-texas-1/networking/address-pools/tenant/":                       false,
+		"/v1/regions/us-texas-1/networking/address-pools/tenant?x=1":                    false,
+		"/v1/regions/us-texas-1/networking/address-pools/tenant#x":                      false,
+		"https://api.example.com/v1/regions/us-texas-1/networking/address-pools/tenant": false,
+		"tenant": false,
+	} {
+		if got := isAddressPoolURI(ref); got != want {
+			t.Errorf("isAddressPoolURI(%q) = %v, want %v", ref, got, want)
+		}
+	}
+}

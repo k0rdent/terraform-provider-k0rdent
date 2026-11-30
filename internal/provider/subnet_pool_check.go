@@ -95,7 +95,10 @@ func checkSubnetFitsPool(ctx context.Context, meta *Meta, req resource.ModifyPla
 			req.State.GetAttribute(ctx, path.Root("allocate_gateway"), &priorGateway).HasError() {
 			return
 		}
-		checkSize = !samePool(priorPool, pool) || !priorLength.Equal(length)
+		// A subnet a cluster made reports no pool, so an import of one holds
+		// none. Its first apply only records the configured pool, which is
+		// never sent, so the subnet it already is isn't checked against it.
+		checkSize = !priorPool.IsNull() && (!samePool(priorPool, pool) || !priorLength.Equal(length))
 		checkGateway = checkGateway && (checkSize || !priorGateway.ValueBool())
 	}
 	if !checkSize && !checkGateway {
@@ -170,12 +173,22 @@ func computeAlias(r route) route {
 }
 
 // isAddressPoolURI reports whether ref is an address pool's URI in either
-// form: the route's path itself, not one that ends in it.
+// form, exactly: the route's path itself, not one that ends in it, and with
+// no trailing slash or query, which the API refuses at create.
 func isAddressPoolURI(ref string) bool {
 	for _, r := range addressPoolRoutes {
 		p, ok := r.params(ref)
-		if ok && strings.HasPrefix(ref, "/") && len(strings.Split(strings.Trim(ref, "/"), "/")) == len(r) &&
-			pathSegment.MatchString(p["region"]) && pathSegment.MatchString(p["id"]) {
+		if !ok || !pathSegment.MatchString(p["region"]) || !pathSegment.MatchString(p["id"]) {
+			continue
+		}
+		filled := make([]string, len(r))
+		for i, segment := range r {
+			if name, isParam := strings.CutPrefix(segment, "{"); isParam {
+				segment = p[strings.TrimSuffix(name, "}")]
+			}
+			filled[i] = segment
+		}
+		if ref == "/"+strings.Join(filled, "/") {
 			return true
 		}
 	}
