@@ -10,6 +10,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -908,5 +909,63 @@ func TestAHeldClusterUpdate503IsResentAfterARead(t *testing.T) {
 			t.Errorf("held updateCluster 503 (read refuses %v): %d calls, %d reads, error %v, want %d calls and 1 read",
 				refuse, srv.calls(), confirms, err, wantCalls)
 		}
+	}
+}
+
+// A held cluster's update whose token mint the platform defers, as it does
+// past ten mints a minute, waits out the Retry-After and goes on. The mint
+// used to be resent only after the update's confirming read, which needs a
+// token and so waited on that same mint, until the update's deadline.
+func TestADeferredMintUnderAHeldUpdateIsResentWithoutARead(t *testing.T) {
+	var mints, reads, patches atomic.Int32
+	reply := func(w http.ResponseWriter, body string) {
+		if _, err := io.WriteString(w, body); err != nil {
+			t.Error(err)
+		}
+	}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/auth/token"):
+			if mints.Add(1) == 1 {
+				w.Header().Set("Retry-After", "1")
+				w.WriteHeader(http.StatusTooManyRequests)
+				reply(w, `{"error":{"code":429,"message":"too many token requests"}}`)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			reply(w, `{"access_token":"t","token_type":"Bearer","expires_in":900}`)
+		case r.Method == http.MethodGet:
+			reads.Add(1)
+			w.Header().Set("Content-Type", "application/json")
+			reply(w, `{"id":"c1"}`)
+		default:
+			patches.Add(1)
+			w.Header().Set("Content-Type", "application/json")
+			reply(w, `{"id":"c1"}`)
+		}
+	}))
+	t.Cleanup(server.Close)
+	meta, err := newMeta(Settings{Endpoint: server.URL, Credential: CredentialSource{
+		Kind: ServiceAccountCredential, ClientID: "id", ClientSecret: "secret"}}, UserAgent("test", "", ""))
+	if err != nil {
+		t.Fatalf("new meta: %v", err)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	ctx = confirmBeforeResend(ctx, func(ctx context.Context) error {
+		_, readErr := meta.Client.GetClusterWithResponse(ctx, "us-texas-1", "demo", "c1", nil)
+		return readErr
+	})
+	start := time.Now()
+	resp, err := meta.Client.UpdateClusterWithBody(ctx, "us-texas-1", "demo", "c1", "application/json",
+		strings.NewReader(`{"displayName":"new"}`))
+	if resp != nil {
+		_ = resp.Body.Close()
+	}
+	if took := time.Since(start); err != nil || took > 5*time.Second || mints.Load() != 2 || patches.Load() != 1 {
+		t.Errorf("after a deferred mint: error %v after %s, %d mints, %d reads, %d updates, "+
+			"want the update sent within a few seconds after 2 mints", err, took.Round(time.Millisecond),
+			mints.Load(), reads.Load(), patches.Load())
 	}
 }

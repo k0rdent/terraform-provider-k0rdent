@@ -97,7 +97,12 @@ func (t rateLimitTransport) RoundTrip(req *http.Request) (*http.Response, error)
 	}
 	ctx := req.Context()
 	confirm, held := ctx.Value(confirmKey{}).(func(context.Context) error)
-	if !held || req.Method == http.MethodGet || req.Method == http.MethodHead {
+	// The token mint a held write sets off carries that write's context, but
+	// it isn't the write. Its confirming read needs a token, which waits on
+	// this very mint, so a deferred mint under confirm waited on itself until
+	// the operation's deadline. A mint is resent like any other deferral.
+	if operation, _ := k0rdent.OperationIDFromContext(ctx); !held || operation == mintTokenOperation ||
+		req.Method == http.MethodGet || req.Method == http.MethodHead {
 		confirm = nil
 	}
 
@@ -155,6 +160,9 @@ func (t rateLimitTransport) mayResend(req *http.Request, attempt int) bool {
 }
 
 type confirmKey struct{}
+
+// mintTokenOperation is the token mint's operationId.
+const mintTokenOperation = "mintToken"
 
 // confirmBeforeResend marks ctx so the transport resends a write made under it
 // only after a deferral, and only once confirm, a fresh read of the object
