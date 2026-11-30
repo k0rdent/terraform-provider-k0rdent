@@ -236,11 +236,12 @@ func warnFailed(diags *diag.Diagnostics, id string, f failedRead, kept, createFa
 }
 
 // failedAdvice is the way to create a failed cluster again. A configuration
-// that keeps creates, such as an unattended pipeline, recovers with plan,
-// apply and destroy alone, so it isn't told to run `-replace`.
+// that keeps creates, such as an unattended pipeline, is never told to run
+// `-replace`, and replacement there needs proof its own create failed.
 func failedAdvice(keepsCreates bool) string {
 	if keepsCreates {
-		return "To create the cluster again, run `terraform destroy`, then `terraform apply`."
+		return "The provider plans no replacement without proof that this cluster's own create failed, so " +
+			"the next plan with the same configuration waits on it again. A destroy removes the cluster."
 	}
 	return replaceAdvice("cluster", ResourceName(clusterResourceSuffix))
 }

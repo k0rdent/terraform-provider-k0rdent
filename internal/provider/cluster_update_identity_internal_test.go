@@ -478,3 +478,23 @@ func TestAStorageRaiseWaitsOnlyOnTheHeldUID(t *testing.T) {
 		t.Errorf("writes %v after the wait read another UID:\n%s", calls, text)
 	}
 }
+
+// A resumed create that reads `deleted` isn't a failed create: only a
+// `failed` read is.
+func TestAResumeThatReadsDeletedIsNoFailedCreate(t *testing.T) {
+	t.Parallel()
+	p := &identityAPI{groups: []any{}, onGet: func(n int, body map[string]any) int {
+		body["state"] = "creating"
+		if n > 1 {
+			body["state"] = "deleted"
+		}
+		return http.StatusOK
+	}}
+	kept := map[string]tftypes.Value{"uid": str(identityHeld), "state": str("creating"), onCreateTimeoutAttribute: str(createTimeoutKeeps)}
+	resp := p.update(t, kept, kept)
+	text := strings.Join(strings.Fields(diagText(resp.Diagnostics)), " ")
+	if !strings.Contains(text, "The cluster was deleted while its create was waited for") || strings.Contains(text, "create failed") ||
+		strings.Contains(text, "-replace") || len(p.writes()) != 0 {
+		t.Errorf("a resume that read `deleted` gave:\n%s", text)
+	}
+}

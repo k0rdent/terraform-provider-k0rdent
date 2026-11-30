@@ -886,6 +886,14 @@ func (r *clusterResource) Update(ctx context.Context, req resource.UpdateRequest
 		resumeUnknown:  unconfirmed && state.State.IsNull(),
 		replace:        failedAdvice(plan.OnCreateTimeout.ValueString() == createTimeoutKeeps),
 		reportWait: func(err error) bool {
+			// Only a `failed` read is a failed create. The platform's other end, `deleted`, is not.
+			var failed failedClusterWait
+			if refusedByPlatform(err) && !errors.As(err, &failed) {
+				addAdvisedError(&resp.Diagnostics, "The cluster was deleted while its create was waited for",
+					writtenSoFar(ctx)+" Plan again with the same configuration: once the platform answers 404 for "+
+						"the cluster, the plan creates it again.", err)
+				return true
+			}
 			handled := reportPendingCreateFailure(ctx, pending, failureWatch, req.Private, err,
 				r.meta.Wait.ProvisionalFailureWindow, &resp.Diagnostics)
 			classified = handled && !resp.Diagnostics.HasError()

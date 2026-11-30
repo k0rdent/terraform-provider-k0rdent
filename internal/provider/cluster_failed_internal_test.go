@@ -60,7 +60,7 @@ func TestAFailedKeptCreateIsNeverAdvisedToReplace(t *testing.T) {
 	var diags diag.Diagnostics
 	warnFailed(&diags, "c1", failedRead{Reason: "RESERVATION_FAILED"}, false, false, time.Minute, true)
 	if text := diagText(diags); strings.Contains(text, "-replace") || strings.Contains(text, "allow_replace") ||
-		!strings.Contains(text, "`terraform destroy`, then `terraform apply`") {
+		strings.Contains(text, "then `terraform apply`") || !strings.Contains(text, "plans no replacement without proof") {
 		t.Errorf("the plan warning for a kept create says:\n%s", text)
 	}
 }
