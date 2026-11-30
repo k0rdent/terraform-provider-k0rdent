@@ -97,7 +97,7 @@ func checkSubnetFitsPool(ctx context.Context, meta *Meta, req resource.ModifyPla
 		// A subnet a cluster made reports no pool, so an import of one holds
 		// none. Its first apply only records the configured pool, which is
 		// never sent, so the subnet it already is isn't checked against it.
-		checkSize = !priorPool.IsNull() && (!samePool(priorPool, pool, region) || !priorLength.Equal(length))
+		checkSize = !priorPool.IsNull() && (!heldPoolKept(priorPool, pool, region) || !priorLength.Equal(length))
 		checkGateway = checkGateway && (checkSize || !priorGateway.ValueBool())
 	}
 	if !checkSize && !checkGateway {
@@ -154,10 +154,12 @@ func refuseBareAddressPool(ctx context.Context, req resource.ModifyPlanRequest, 
 	if pool.IsUnknown() || pool.IsNull() || isAddressPoolURI(pool.ValueString()) {
 		return
 	}
+	// Only the bare id state already holds, or a pool an import left
+	// unrecorded, is let through: a URI in state is never overwritten by one.
 	if !req.State.Raw.IsNull() {
 		var prior types.String
 		if req.State.GetAttribute(ctx, path.Root("address_pool"), &prior).HasError() ||
-			prior.IsNull() || samePool(prior, pool, region) {
+			prior.IsNull() || prior.Equal(pool) {
 			return
 		}
 	}
@@ -224,6 +226,20 @@ func addressPoolRef(ref string, region types.String) (string, string, bool) {
 		return region.ValueString(), ref, true
 	}
 	return "", "", false
+}
+
+// heldPoolKept reports whether moving `address_pool` from held, the value
+// in state, to planned keeps the subnet on the same pool: either URI form for
+// the other, or a bare id an earlier provider left in state for the URI of
+// that pool in the subnet's region. A URI in state is never kept by a bare id.
+func heldPoolKept(held, planned, region types.String) bool {
+	if held.Equal(planned) {
+		return true
+	}
+	if planned.IsNull() || planned.IsUnknown() || !isAddressPoolURI(planned.ValueString()) {
+		return false
+	}
+	return samePool(held, planned, region)
 }
 
 // samePool reports whether two address_pool values name the same pool, as

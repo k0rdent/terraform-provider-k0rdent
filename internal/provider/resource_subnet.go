@@ -476,7 +476,7 @@ func poolReplacesUnlessUnreported(ctx context.Context, req planmodifier.StringRe
 	if region.IsUnknown() || region.IsNull() {
 		resp.Diagnostics.Append(req.State.GetAttribute(ctx, path.Root("region"), &region)...)
 	}
-	resp.RequiresReplace = !req.StateValue.IsNull() && !samePool(req.StateValue, req.PlanValue, region)
+	resp.RequiresReplace = !req.StateValue.IsNull() && !heldPoolKept(req.StateValue, req.PlanValue, region)
 }
 
 // replaceUnlessUnrecorded is RequiresReplace for a value the API does not

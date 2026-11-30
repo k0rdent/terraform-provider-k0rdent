@@ -235,3 +235,27 @@ func TestAccSubnetBarePoolIDRefusedOnAChange(t *testing.T) {
 		},
 	})
 }
+
+// A pool URI in state stays what it was when configuration names the pool by
+// a bare id: a replacement the plan refuses, as before the URI check, and not
+// an update that would record a value the platform can't create from.
+func TestAccSubnetBarePoolIDNeverOverwritesAURI(t *testing.T) {
+	t.Parallel()
+	const network, name = "acc-bare-over-uri-net", "acc-bare-over-uri"
+	uri := subnetConfig(network, name)
+	resource.Test(t, resource.TestCase{
+		ProtoV6ProviderFactories: protoV6,
+		CheckDestroy: resource.ComposeAggregateTestCheckFunc(
+			checkGone(subnetType, subnetPath),
+			checkGone(networkType, networkPath),
+		),
+		Steps: []resource.TestStep{
+			{Config: uri},
+			{
+				Config:      strings.Replace(uri, `"/v1/regions/us-texas-1/networking/address-pools/tenant"`, `"tenant"`, 1),
+				PlanOnly:    true,
+				ExpectError: regexp.MustCompile("Changing `address_pool` would replace this subnet"),
+			},
+		},
+	})
+}
