@@ -117,6 +117,9 @@ func warnOnBusyDestroy(ctx context.Context, st tfsdk.State, diags *diag.Diagnost
 // so every read before one checks the uid: a cluster under the id with
 // another uid reads as gone, and nothing more is sent. See own_object.go.
 func (r *clusterResource) startDelete(ctx context.Context, target clusterTarget, id, held, onBusy string, keep bool, mark failedCreateMark, diags *diag.Diagnostics) bool {
+	if held != "" {
+		ctx = sendWritesOnce(ctx)
+	}
 	var refused *k0rdent.DeleteClusterResponse
 	cancelled := false
 	waits := 0
@@ -172,6 +175,16 @@ func (r *clusterResource) startDelete(ctx context.Context, target clusterTarget,
 			return false
 		}
 		deleted, err := r.meta.Client.DeleteClusterWithResponse(ctx, target.region, target.project, id)
+		var answer *http.Response
+		if deleted != nil {
+			answer = deleted.HTTPResponse
+		}
+		if held != "" && unanswered(answer, err) {
+			// Sent once (sendWritesOnce), so a read of the held UID says what it did.
+			if current, readErr := read(ctx); readErr == nil && (!current.found || current.state == k0rdent.ClusterStateDeleting) {
+				return current.found
+			}
+		}
 		switch {
 		case err != nil:
 			addAPIError(diags, "delete the cluster", nil, nil, err)

@@ -37,6 +37,9 @@ import (
 // connection isn't retried at all: that's an endpoint nothing listens on, and
 // a minute of backoff would only delay saying so.
 //
+// A write made under sendWritesOnce, which a held cluster's update and
+// destroy use, is never resent: its caller reads the UID it holds instead.
+//
 // Nothing else is retried. A 5xx on a POST may have been acted on, a 500 is a
 // fault that sending again repeats, a 401 from a revoked credential looks like
 // an expired one, and a 409 means something real.
@@ -123,9 +126,34 @@ func (t rateLimitTransport) RoundTrip(req *http.Request) (*http.Response, error)
 }
 
 // mayResend is whether attempt can be followed by another: the budget isn't
-// spent, and a body that was sent can be sent again.
+// spent, a body that was sent can be sent again, and it isn't a write
+// sendWritesOnce marked.
 func (t rateLimitTransport) mayResend(req *http.Request, attempt int) bool {
-	return attempt < t.retries && (req.Body == nil || req.GetBody != nil)
+	once := req.Context().Value(sendOnceKey{}) != nil && req.Method != http.MethodGet && req.Method != http.MethodHead
+	return attempt < t.retries && (req.Body == nil || req.GetBody != nil) && !once
+}
+
+type sendOnceKey struct{}
+
+// sendWritesOnce marks ctx so the transport sends each write made under it
+// once. A write goes by name, and a resend could reach another object made
+// under it since, so the caller reconciles the answer with a read of the UID
+// it holds.
+func sendWritesOnce(ctx context.Context) context.Context {
+	return context.WithValue(ctx, sendOnceKey{}, true)
+}
+
+// unanswered is a write's answer that doesn't say what the platform did: a
+// deferral, a gateway timeout, or no answer at all.
+func unanswered(resp *http.Response, err error) bool {
+	if err != nil || resp == nil {
+		return true
+	}
+	switch resp.StatusCode {
+	case http.StatusTooManyRequests, http.StatusBadGateway, http.StatusServiceUnavailable, http.StatusGatewayTimeout:
+		return true
+	}
+	return false
 }
 
 // waitAfterAnswer sleeps out a deferral the platform answered with. It hands

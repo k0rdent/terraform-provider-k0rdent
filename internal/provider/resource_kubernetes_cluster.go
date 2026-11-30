@@ -809,6 +809,9 @@ func (r *clusterResource) Update(ctx context.Context, req resource.UpdateRequest
 	id := state.ID.ValueString()
 	unconfirmed := unconfirmedClusterCreate(ctx, state, req.Private)
 	held := heldUID(ctx, req.Private)
+	if held != "" {
+		ctx = sendWritesOnce(ctx)
+	}
 	observed := state
 	remoteToken := ""
 	found := true

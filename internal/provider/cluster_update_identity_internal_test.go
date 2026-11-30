@@ -11,9 +11,12 @@ import (
 	"testing"
 	"time"
 
+	"github.com/hashicorp/terraform-plugin-framework/diag"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/tfsdk"
 	"github.com/hashicorp/terraform-plugin-go/tftypes"
+
+	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent"
 )
 
 const (
@@ -30,6 +33,10 @@ type identityAPI struct {
 	calls  []string
 	groups []any
 	onGet  func(n int, body map[string]any) int
+	// onWrite, when set, answers the nth write with a status.
+	onWrite func(n int) int
+	// retrying sends through the provider's retry layer.
+	retrying bool
 }
 
 func (p *identityAPI) server(t *testing.T) *httptest.Server {
@@ -57,6 +64,12 @@ func (p *identityAPI) server(t *testing.T) *httptest.Server {
 				t.Error(err)
 			}
 			p.calls = append(p.calls, r.Method+" "+r.URL.Path+" "+string(raw))
+			if p.onWrite != nil {
+				if status = p.onWrite(len(p.calls)); status >= 400 {
+					writeTestError(t, w, status, "fixture: refused")
+					return
+				}
+			}
 			var sent map[string]any
 			if err := json.Unmarshal(raw, &sent); err != nil {
 				t.Error(err)
@@ -80,6 +93,15 @@ func (p *identityAPI) update(t *testing.T, state, plan map[string]tftypes.Value)
 	t.Helper()
 	server := p.server(t)
 	r := &clusterResource{meta: testClusterMeta(t, server.URL, 5*time.Second)}
+	if p.retrying {
+		rt := newRateLimitTransport(testTransport(t))
+		rt.jitter = func(time.Duration) time.Duration { return 0 }
+		client, err := k0rdent.New(server.URL, k0rdent.WithTransport(rt))
+		if err != nil {
+			t.Fatal(err)
+		}
+		r.meta.Client = client
+	}
 	stateRaw, s := testValue(t, r, existingCluster(state))
 	planRaw, _ := testValue(t, r, existingCluster(plan))
 	req := resource.UpdateRequest{
@@ -351,5 +373,80 @@ func TestRefusedConfirmAfterAResumeKeepsTheSettledReadback(t *testing.T) {
 				t.Errorf("recorded state %s, display_name %s, UID %s, want the settled readback", got.State, got.DisplayName, got.UID)
 			}
 		})
+	}
+}
+
+// A held cluster's DELETE that meets a gateway timeout isn't resent. A read of
+// the held UID says what it did: another cluster under the id, or none, ends
+// the destroy, and a delete under way is waited for.
+func TestAnUnansweredDeleteIsReadNotResent(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		after   string // what the read after the DELETE finds
+		waits   bool
+		warning bool
+	}{
+		{"another UID", false, true},
+		{"404", false, false},
+		{"deleting", true, false},
+	} {
+		t.Run(tc.after, func(t *testing.T) {
+			t.Parallel()
+			var mu sync.Mutex
+			deletes := 0
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				mu.Lock()
+				defer mu.Unlock()
+				if r.Method == http.MethodDelete {
+					deletes++
+					writeTestError(t, w, http.StatusGatewayTimeout, "fixture: gateway timeout")
+					return
+				}
+				body := map[string]any{"id": "c1", "uid": identityHeld, "state": "active"}
+				switch {
+				case deletes == 0:
+				case tc.after == "404":
+					writeTestError(t, w, http.StatusNotFound, "fixture: gone")
+					return
+				case tc.after == "deleting":
+					body["state"] = "deleting"
+				default:
+					body["uid"] = identityOther
+				}
+				writeTestJSON(t, w, http.StatusOK, body)
+			}))
+			t.Cleanup(server.Close)
+			rt := newRateLimitTransport(testTransport(t))
+			rt.jitter = func(time.Duration) time.Duration { return 0 }
+			client, err := k0rdent.New(server.URL, k0rdent.WithTransport(rt))
+			if err != nil {
+				t.Fatal(err)
+			}
+			r := &clusterResource{meta: &Meta{Client: client, Region: "test", Project: "test",
+				Wait: waitConfig{Timeout: 5 * time.Second, Interval: time.Millisecond}}}
+			var diags diag.Diagnostics
+			waits := r.startDelete(context.Background(), clusterTarget{region: "test", project: "test"}, "c1", identityHeld,
+				destroyCancels, true, failedCreateMark{}, &diags)
+			mu.Lock()
+			defer mu.Unlock()
+			if deletes != 1 || waits != tc.waits || diags.HasError() || (len(diags.Warnings()) > 0) != tc.warning {
+				t.Errorf("deletes %d, waits %t, diagnostics:\n%s", deletes, waits, diagText(diags))
+			}
+		})
+	}
+}
+
+// An update of a held cluster sends each write once: a 429 or 503 on the
+// PATCH is reported for a re-plan, never resent to whatever holds the name.
+func TestAHeldClusterUpdateWriteIsSentOnce(t *testing.T) {
+	t.Parallel()
+	for _, status := range []int{http.StatusTooManyRequests, http.StatusServiceUnavailable} {
+		p := &identityAPI{groups: []any{}, retrying: true, onWrite: func(int) int { return status }}
+		resp := p.update(t,
+			map[string]tftypes.Value{"display_name": str("old"), "uid": str(identityHeld), "state": str("active")},
+			map[string]tftypes.Value{"display_name": str("new"), "uid": str(identityHeld), "state": str("active")})
+		if calls := p.writes(); len(calls) != 1 || !resp.Diagnostics.HasError() {
+			t.Errorf("a PATCH answered %d was sent %d times:\n%s", status, len(calls), diagText(resp.Diagnostics))
+		}
 	}
 }

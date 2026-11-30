@@ -806,3 +806,31 @@ func TestRetriedStatusesAreWhatRetryableRetries(t *testing.T) {
 		t.Errorf("RetriedStatuses() = %v, want %v", got, want)
 	}
 }
+
+// A write sendWritesOnce marked goes once, whatever the answer, since a resend
+// by name could reach another object. A read under the mark is still retried.
+func TestAWriteMarkedSendOnceIsNeverResent(t *testing.T) {
+	for _, tc := range []struct {
+		method string
+		status int
+		calls  int
+	}{
+		{http.MethodDelete, http.StatusGatewayTimeout, 1},
+		{http.MethodPatch, http.StatusTooManyRequests, 1},
+		{http.MethodGet, http.StatusGatewayTimeout, 2},
+	} {
+		srv := newScriptedServer(t, reply{status: tc.status}, reply{status: http.StatusOK})
+		rt := newRateLimitTransport(testTransport(t))
+		rt.jitter = func(time.Duration) time.Duration { return 0 }
+		body := ""
+		if tc.method == http.MethodPatch {
+			body = `{"displayName":"new"}`
+		}
+		if _, err := send(t, sendWritesOnce(context.Background()), rt, tc.method, srv.URL, body); err != nil {
+			t.Fatal(err)
+		}
+		if srv.calls() != tc.calls {
+			t.Errorf("%s answered %d: %d calls, want %d", tc.method, tc.status, srv.calls(), tc.calls)
+		}
+	}
+}
