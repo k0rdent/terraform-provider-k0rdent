@@ -43,7 +43,7 @@ type slowPlatform struct {
 	createState      string
 	conflictOnCreate bool
 	// answer, when set, rewrites each answer's body before it's sent.
-	answer func(method string, body map[string]any)
+	answer func(r *http.Request, body map[string]any)
 }
 
 func (p *slowPlatform) settle() { p.set("active") }
@@ -100,7 +100,7 @@ func (p *slowPlatform) serve() *httptest.Server {
 		}
 		body["state"] = state
 		if p.answer != nil {
-			p.answer(r.Method, body)
+			p.answer(r, body)
 		}
 		switch {
 		case r.Method == http.MethodPost:

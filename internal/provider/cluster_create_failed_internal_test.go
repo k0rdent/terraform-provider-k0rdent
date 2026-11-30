@@ -428,8 +428,8 @@ func TestAFirstPollWithoutTheCreateTokenRecordsNoUID(t *testing.T) {
 	const other = "00000000-0000-4000-8000-000000000123"
 	platform := hardwarePlatform(t, "cluster")
 	polled := false
-	platform.answer = func(method string, body map[string]any) {
-		if method == http.MethodPost {
+	platform.answer = func(r *http.Request, body map[string]any) {
+		if r.Method == http.MethodPost {
 			delete(body, "uid")
 			return
 		}
@@ -454,9 +454,9 @@ func TestAFirstPollWithoutTheCreateTokenRecordsNoUID(t *testing.T) {
 func TestAKeptCreateSavesTheExecutionItsPollLearned(t *testing.T) {
 	t.Parallel()
 	platform := hardwarePlatform(t, "cluster")
-	platform.answer = func(method string, body map[string]any) {
+	platform.answer = func(r *http.Request, body map[string]any) {
 		body["operation"] = map[string]any{"executionId": "original", "status": "running"}
-		if method == http.MethodPost {
+		if r.Method == http.MethodPost {
 			body["operation"] = map[string]any{"status": "running"}
 		}
 	}
@@ -477,5 +477,39 @@ func TestAKeptCreateSavesTheExecutionItsPollLearned(t *testing.T) {
 	if err := json.Unmarshal(marks[pendingCreateKey], &pending); err != nil ||
 		pending != (pendingCreate{UID: uid, Execution: "original"}) {
 		t.Errorf("pending create = %+v (%v), want the polled execution", pending, err)
+	}
+}
+
+// Under a create token, a first poll without a UID isn't readiness either, so
+// a readback can't then name another cluster's UID without the token.
+func TestAFirstPollWithoutAUIDIsNoReadiness(t *testing.T) {
+	t.Parallel()
+	const other = "00000000-0000-4000-8000-000000000123"
+	platform := hardwarePlatform(t, "cluster")
+	gets := 0
+	platform.answer = func(r *http.Request, body map[string]any) {
+		if r.Method == http.MethodPost {
+			delete(body, "uid")
+			return
+		}
+		if !strings.HasSuffix(r.URL.Path, "/c1") || body["state"] == "" {
+			return
+		}
+		if gets++; gets == 1 {
+			delete(body, "uid")
+			body["state"] = "active"
+			return
+		}
+		body["uid"], body["state"], body["tags"] = other, "active", map[string]any{}
+	}
+	run := hardwareRun(t, "cluster", platform, map[string]tftypes.Value{
+		createTokenAttribute:     tftypes.NewValue(tftypes.String, "durable-token"),
+		onCreateTimeoutAttribute: tftypes.NewValue(tftypes.String, createTimeoutKeeps),
+	}, map[string]string{"create": "5s"})
+	null := tftypes.NewValue(run.obj, nil)
+	got := run.apply(context.Background(), null, run.plan(null, nil))
+	text := strings.Join(diagnosticErrors(got.diags), "\n")
+	if !strings.Contains(text, "poll returned no UID") || !got.state.IsNull() {
+		t.Errorf("recorded a row %t, errors:\n%s", !got.state.IsNull(), text)
 	}
 }

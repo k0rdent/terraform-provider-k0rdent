@@ -112,7 +112,8 @@ func (o *clusterCreateObservation) read(read stateRead[k0rdent.Cluster]) stateRe
 	return func(ctx context.Context) (*k0rdent.Cluster, *http.Response, []byte, error) {
 		got, httpResp, raw, err := read(ctx)
 		if got != nil {
-			if answered := uidOf(got.Uid); o.uid == "" && answered != "" && !o.proves(*got) {
+			// Under a create token, no read is readiness until one carrying it names the UID.
+			if answered := uidOf(got.Uid); o.uid == "" && o.token != "" && (answered == "" || !o.proves(*got)) {
 				return nil, httpResp, raw, &clusterIdentityError{phase: "poll", answered: answered, written: writtenSoFar(ctx)}
 			}
 			if o.uid != "" {
@@ -133,6 +134,9 @@ type clusterIdentityError struct {
 }
 
 func (e *clusterIdentityError) Error() string {
+	if e.held == "" && e.answered == "" {
+		return fmt.Sprintf("the cluster %s returned no UID, and the create's answer named none. %s Plan again", e.phase, e.written)
+	}
 	if e.held == "" {
 		return fmt.Sprintf("the cluster %s returned UID %q without this configuration's create token, and the create's answer named no UID. %s Plan again", e.phase, e.answered, e.written)
 	}
