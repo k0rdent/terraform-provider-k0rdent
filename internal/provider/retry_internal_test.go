@@ -807,30 +807,73 @@ func TestRetriedStatusesAreWhatRetryableRetries(t *testing.T) {
 	}
 }
 
-// A write sendWritesOnce marked goes once, whatever the answer, since a resend
-// by name could reach another object. A read under the mark is still retried.
-func TestAWriteMarkedSendOnceIsNeverResent(t *testing.T) {
+// A held write is resent only after a deferral, a 429 or a 503 with
+// Retry-After, and only once a fresh read confirms the object. Any other
+// answer goes back to the caller. A read is retried as before.
+func TestAHeldWriteIsResentOnlyAfterADeferralAndARead(t *testing.T) {
 	for _, tc := range []struct {
-		method string
-		status int
-		calls  int
+		method   string
+		first    reply
+		refuse   bool // the read before the resend finds another object
+		calls    int
+		confirms int
 	}{
-		{http.MethodDelete, http.StatusGatewayTimeout, 1},
-		{http.MethodPatch, http.StatusTooManyRequests, 1},
-		{http.MethodGet, http.StatusGatewayTimeout, 2},
+		{http.MethodDelete, reply{status: http.StatusTooManyRequests}, false, 2, 1},
+		{http.MethodPatch, reply{status: http.StatusServiceUnavailable, retryAfter: "1"}, false, 2, 1},
+		{http.MethodPost, reply{status: http.StatusServiceUnavailable, retryAfter: "1"}, false, 2, 1},
+		{http.MethodPatch, reply{status: http.StatusTooManyRequests}, true, 1, 1},
+		{http.MethodPatch, reply{status: http.StatusServiceUnavailable}, false, 1, 0},
+		{http.MethodPost, reply{status: http.StatusServiceUnavailable}, false, 1, 0},
+		{http.MethodDelete, reply{status: http.StatusServiceUnavailable}, false, 1, 0},
+		{http.MethodDelete, reply{status: http.StatusGatewayTimeout}, false, 1, 0},
+		{http.MethodGet, reply{status: http.StatusGatewayTimeout}, false, 2, 0},
 	} {
-		srv := newScriptedServer(t, reply{status: tc.status}, reply{status: http.StatusOK})
+		srv := newScriptedServer(t, tc.first, reply{status: http.StatusOK})
 		rt := newRateLimitTransport(testTransport(t))
 		rt.jitter = func(time.Duration) time.Duration { return 0 }
+		rt.sleep = func(context.Context, time.Duration) error { return nil }
+		confirms := 0
+		ctx := confirmBeforeResend(context.Background(), func(context.Context) error {
+			confirms++
+			if tc.refuse {
+				return errors.New("another object")
+			}
+			return nil
+		})
 		body := ""
-		if tc.method == http.MethodPatch {
+		if tc.method != http.MethodGet && tc.method != http.MethodDelete {
 			body = `{"displayName":"new"}`
 		}
-		if _, err := send(t, sendWritesOnce(context.Background()), rt, tc.method, srv.URL, body); err != nil {
-			t.Fatal(err)
+		_, err := send(t, ctx, rt, tc.method, srv.URL, body)
+		if srv.calls() != tc.calls || confirms != tc.confirms || (err != nil) != tc.refuse {
+			t.Errorf("%s answered %d (Retry-After %q): %d calls, %d reads, error %v, want %d calls and %d reads",
+				tc.method, tc.first.status, tc.first.retryAfter, srv.calls(), confirms, err, tc.calls, tc.confirms)
 		}
-		if srv.calls() != tc.calls {
-			t.Errorf("%s answered %d: %d calls, want %d", tc.method, tc.status, srv.calls(), tc.calls)
-		}
+	}
+}
+
+// droppingTransport drops the first connection before any answer.
+type droppingTransport struct {
+	base  http.RoundTripper
+	calls *int
+}
+
+func (d droppingTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	if *d.calls++; *d.calls == 1 {
+		return nil, io.ErrUnexpectedEOF
+	}
+	return d.base.RoundTrip(req)
+}
+
+// A held DELETE whose connection dropped before an answer isn't resent: the
+// platform may have acted on it.
+func TestAHeldDeleteIsNotResentAfterADrop(t *testing.T) {
+	srv := newScriptedServer(t, reply{status: http.StatusNoContent})
+	calls := 0
+	rt := newRateLimitTransport(droppingTransport{base: testTransport(t), calls: &calls})
+	rt.jitter = func(time.Duration) time.Duration { return 0 }
+	ctx := confirmBeforeResend(context.Background(), func(context.Context) error { return nil })
+	if _, err := send(t, ctx, rt, http.MethodDelete, srv.URL, ""); err == nil || calls != 1 {
+		t.Errorf("a dropped held DELETE: %d sends, error %v, want one send and the drop", calls, err)
 	}
 }

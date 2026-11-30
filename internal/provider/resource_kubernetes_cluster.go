@@ -810,7 +810,16 @@ func (r *clusterResource) Update(ctx context.Context, req resource.UpdateRequest
 	unconfirmed := unconfirmedClusterCreate(ctx, state, req.Private)
 	held := heldUID(ctx, req.Private)
 	if held != "" {
-		ctx = sendWritesOnce(ctx)
+		ctx = confirmBeforeResend(ctx, func(ctx context.Context) error {
+			now, err := r.clusterNow(ctx, target, id)
+			if err == nil && !now.found {
+				err = errors.New("the cluster is gone")
+			}
+			if err == nil {
+				err = heldClusterReadError(ctx, now.uid, held, "read before a resend")
+			}
+			return err
+		})
 	}
 	observed := state
 	remoteToken := ""

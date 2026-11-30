@@ -37,8 +37,12 @@ import (
 // connection isn't retried at all: that's an endpoint nothing listens on, and
 // a minute of backoff would only delay saying so.
 //
-// A write made under sendWritesOnce, which a held cluster's update and
-// destroy use, is never resent: its caller reads the UID it holds instead.
+// A write made under confirmBeforeResend, which a held cluster's update and
+// destroy use, goes by name, and a resend could reach another object made
+// under it since. So it's resent only after a deferral, a 429 or a 503 with
+// Retry-After, which say the request wasn't processed, and only once a fresh
+// read confirms the object it's for. Any other answer, a drop included, is
+// handed back for the caller to reconcile.
 //
 // Nothing else is retried. A 5xx on a POST may have been acted on, a 500 is a
 // fault that sending again repeats, a 401 from a revoked credential looks like
@@ -90,11 +94,15 @@ func (t rateLimitTransport) RoundTrip(req *http.Request) (*http.Response, error)
 		return nil, errNoBase("retry layer")
 	}
 	ctx := req.Context()
+	confirm, held := ctx.Value(confirmKey{}).(func(context.Context) error)
+	if !held || req.Method == http.MethodGet || req.Method == http.MethodHead {
+		confirm = nil
+	}
 
 	for attempt := 0; ; attempt++ {
 		resp, err := t.base.RoundTrip(req)
 		if err != nil {
-			if !t.mayResend(req, attempt) || !droppedConnection(ctx, req, err) {
+			if confirm != nil || !t.mayResend(req, attempt) || !droppedConnection(ctx, req, err) {
 				return resp, err
 			}
 			if waitErr := t.waitAfterDrop(ctx, req, err, attempt); waitErr != nil {
@@ -103,6 +111,12 @@ func (t rateLimitTransport) RoundTrip(req *http.Request) (*http.Response, error)
 		} else {
 			operation, _ := k0rdent.OperationIDFromContext(ctx)
 			what, retry := retryable(req.Method, operation, resp.StatusCode)
+			if confirm != nil {
+				retry, what = deferred(resp, t.now()), whyRateLimited
+				if resp.StatusCode == http.StatusServiceUnavailable {
+					what = whyUnavailable
+				}
+			}
 			if !retry || !t.mayResend(req, attempt) {
 				return resp, nil
 			}
@@ -112,6 +126,12 @@ func (t rateLimitTransport) RoundTrip(req *http.Request) (*http.Response, error)
 			}
 			if giveBack {
 				return resp, nil
+			}
+			if confirm != nil {
+				if err := confirm(ctx); err != nil {
+					return nil, fmt.Errorf("the platform deferred %s %s, and the read before sending it again "+
+						"stopped it: %w", req.Method, req.URL.EscapedPath(), err)
+				}
 			}
 		}
 
@@ -126,21 +146,25 @@ func (t rateLimitTransport) RoundTrip(req *http.Request) (*http.Response, error)
 }
 
 // mayResend is whether attempt can be followed by another: the budget isn't
-// spent, a body that was sent can be sent again, and it isn't a write
-// sendWritesOnce marked.
+// spent, and a body that was sent can be sent again.
 func (t rateLimitTransport) mayResend(req *http.Request, attempt int) bool {
-	once := req.Context().Value(sendOnceKey{}) != nil && req.Method != http.MethodGet && req.Method != http.MethodHead
-	return attempt < t.retries && (req.Body == nil || req.GetBody != nil) && !once
+	return attempt < t.retries && (req.Body == nil || req.GetBody != nil)
 }
 
-type sendOnceKey struct{}
+type confirmKey struct{}
 
-// sendWritesOnce marks ctx so the transport sends each write made under it
-// once. A write goes by name, and a resend could reach another object made
-// under it since, so the caller reconciles the answer with a read of the UID
-// it holds.
-func sendWritesOnce(ctx context.Context) context.Context {
-	return context.WithValue(ctx, sendOnceKey{}, true)
+// confirmBeforeResend marks ctx so the transport resends a write made under it
+// only after a deferral, and only once confirm, a fresh read of the object
+// the write is for, passes.
+func confirmBeforeResend(ctx context.Context, confirm func(context.Context) error) context.Context {
+	return context.WithValue(ctx, confirmKey{}, confirm)
+}
+
+// deferred is an answer that says the platform didn't process the request:
+// a 429, or a 503 that names when to come back.
+func deferred(resp *http.Response, now time.Time) bool {
+	wait, asked := retryAfter(resp.Header, now)
+	return resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode == http.StatusServiceUnavailable && asked && wait > 0
 }
 
 // unanswered is a write's answer that doesn't say what the platform did: a

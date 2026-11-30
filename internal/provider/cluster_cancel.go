@@ -117,9 +117,6 @@ func warnOnBusyDestroy(ctx context.Context, st tfsdk.State, diags *diag.Diagnost
 // so every read before one checks the uid: a cluster under the id with
 // another uid reads as gone, and nothing more is sent. See own_object.go.
 func (r *clusterResource) startDelete(ctx context.Context, target clusterTarget, id, held, onBusy string, keep bool, mark failedCreateMark, diags *diag.Diagnostics) bool {
-	if held != "" {
-		ctx = sendWritesOnce(ctx)
-	}
 	var refused *k0rdent.DeleteClusterResponse
 	cancelled := false
 	waits := 0
@@ -150,6 +147,15 @@ func (r *clusterResource) startDelete(ctx context.Context, target clusterTarget,
 			addAnotherObjectAtDestroy(diags, "cluster", id, held, another)
 		}
 	}()
+	if held != "" {
+		ctx = confirmBeforeResend(ctx, func(ctx context.Context) error {
+			now, err := read(ctx)
+			if err == nil && !now.found {
+				err = errors.New("the cluster under the id isn't the one this state holds")
+			}
+			return err
+		})
+	}
 	// A destroy that stopped waiting left the cluster `deleting`, and this one
 	// waits for that delete rather than send another, which the platform
 	// answers 409. A failed read leaves it to the DELETE, as before, unless
@@ -180,7 +186,7 @@ func (r *clusterResource) startDelete(ctx context.Context, target clusterTarget,
 			answer = deleted.HTTPResponse
 		}
 		if held != "" && unanswered(answer, err) {
-			// Sent once (sendWritesOnce), so a read of the held UID says what it did.
+			// Never resent on such an answer (confirmBeforeResend), so a read of the held UID says what it did.
 			if current, readErr := read(ctx); readErr == nil && (!current.found || current.state == k0rdent.ClusterStateDeleting) {
 				return current.found
 			}

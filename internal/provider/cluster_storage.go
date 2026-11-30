@@ -122,9 +122,9 @@ func storageRaised(plan, state clusterModel) bool {
 // be retried shortly". Alone in the request, that 409 can only be about the
 // raise, so it waits for the cluster to settle and is sent again, at most
 // maxStorageRaises times. Every other refusal, a quota one included, is the
-// answer. A 503 the quota check couldn't make is resent by the transport
-// only when the row holds no UID (sendWritesOnce). The wait reads only the
-// held UID, so the resend goes only after a read of it.
+// answer. A 503 the quota check couldn't make is resent by the transport. For
+// a row that holds a UID, only one with Retry-After is, after a read of the
+// UID (confirmBeforeResend). The 409 wait reads only the held UID too.
 func (r *clusterResource) raiseStorage(ctx context.Context, target clusterTarget, id, held string, ceiling types.Int64) diag.Diagnostics {
 	var diags diag.Diagnostics
 	body := k0rdent.ClusterUpdateRequest{Storage: storageRequest(ceiling)}

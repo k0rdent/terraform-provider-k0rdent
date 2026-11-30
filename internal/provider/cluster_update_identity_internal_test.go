@@ -3,6 +3,7 @@ package provider
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -376,21 +377,26 @@ func TestRefusedConfirmAfterAResumeKeepsTheSettledReadback(t *testing.T) {
 	}
 }
 
-// A held cluster's DELETE that meets a gateway timeout isn't resent. A read of
-// the held UID says what it did: another cluster under the id, or none, ends
-// the destroy, and a delete under way is waited for.
-func TestAnUnansweredDeleteIsReadNotResent(t *testing.T) {
+// A held cluster's DELETE is never resent blind. After a gateway timeout, a
+// read of the held UID says what happened: another cluster under the id, or
+// none, ends the destroy, and a delete under way is waited for. After a 429,
+// the DELETE goes again only once a read confirms the held UID.
+func TestAHeldDeleteIsReadBeforeAnythingMore(t *testing.T) {
 	t.Parallel()
 	for _, tc := range []struct {
-		after   string // what the read after the DELETE finds
+		first   int
+		after   string // what reads after the first DELETE find
+		deletes int
 		waits   bool
 		warning bool
 	}{
-		{"another UID", false, true},
-		{"404", false, false},
-		{"deleting", true, false},
+		{http.StatusGatewayTimeout, "another UID", 1, false, true},
+		{http.StatusGatewayTimeout, "404", 1, false, false},
+		{http.StatusGatewayTimeout, "deleting", 1, true, false},
+		{http.StatusTooManyRequests, "held", 2, true, false},
+		{http.StatusTooManyRequests, "another UID", 1, false, true},
 	} {
-		t.Run(tc.after, func(t *testing.T) {
+		t.Run(fmt.Sprintf("%d then %s", tc.first, tc.after), func(t *testing.T) {
 			t.Parallel()
 			var mu sync.Mutex
 			deletes := 0
@@ -398,13 +404,16 @@ func TestAnUnansweredDeleteIsReadNotResent(t *testing.T) {
 				mu.Lock()
 				defer mu.Unlock()
 				if r.Method == http.MethodDelete {
-					deletes++
-					writeTestError(t, w, http.StatusGatewayTimeout, "fixture: gateway timeout")
+					if deletes++; deletes == 1 {
+						writeTestError(t, w, tc.first, "fixture: no answer")
+						return
+					}
+					w.WriteHeader(http.StatusNoContent)
 					return
 				}
 				body := map[string]any{"id": "c1", "uid": identityHeld, "state": "active"}
 				switch {
-				case deletes == 0:
+				case deletes == 0, tc.after == "held":
 				case tc.after == "404":
 					writeTestError(t, w, http.StatusNotFound, "fixture: gone")
 					return
@@ -429,24 +438,46 @@ func TestAnUnansweredDeleteIsReadNotResent(t *testing.T) {
 				destroyCancels, true, failedCreateMark{}, &diags)
 			mu.Lock()
 			defer mu.Unlock()
-			if deletes != 1 || waits != tc.waits || diags.HasError() || (len(diags.Warnings()) > 0) != tc.warning {
+			if deletes != tc.deletes || waits != tc.waits || diags.HasError() || (len(diags.Warnings()) > 0) != tc.warning {
 				t.Errorf("deletes %d, waits %t, diagnostics:\n%s", deletes, waits, diagText(diags))
 			}
 		})
 	}
 }
 
-// An update of a held cluster sends each write once: a 429 or 503 on the
-// PATCH is reported for a re-plan, never resent to whatever holds the name.
-func TestAHeldClusterUpdateWriteIsSentOnce(t *testing.T) {
+// An update of a held cluster resends a PATCH only after a 429, and only
+// once a read confirms the held UID. A 503 without Retry-After may have been
+// acted on, so it's reported for a re-plan.
+func TestAHeldClusterUpdateResendsOnlyAfterADeferral(t *testing.T) {
 	t.Parallel()
-	for _, status := range []int{http.StatusTooManyRequests, http.StatusServiceUnavailable} {
-		p := &identityAPI{groups: []any{}, retrying: true, onWrite: func(int) int { return status }}
+	for _, tc := range []struct {
+		first   int
+		another bool
+		writes  int
+		fails   bool
+	}{
+		{http.StatusTooManyRequests, false, 2, false},
+		{http.StatusTooManyRequests, true, 1, true},
+		{http.StatusServiceUnavailable, false, 1, true},
+	} {
+		p := &identityAPI{groups: []any{}, retrying: true, onWrite: func(n int) int {
+			if n == 1 {
+				return tc.first
+			}
+			return http.StatusOK
+		}}
+		p.onGet = func(_ int, body map[string]any) int {
+			if tc.another && len(p.calls) > 0 {
+				body["uid"] = identityOther
+			}
+			return http.StatusOK
+		}
 		resp := p.update(t,
 			map[string]tftypes.Value{"display_name": str("old"), "uid": str(identityHeld), "state": str("active")},
 			map[string]tftypes.Value{"display_name": str("new"), "uid": str(identityHeld), "state": str("active")})
-		if calls := p.writes(); len(calls) != 1 || !resp.Diagnostics.HasError() {
-			t.Errorf("a PATCH answered %d was sent %d times:\n%s", status, len(calls), diagText(resp.Diagnostics))
+		if calls := p.writes(); len(calls) != tc.writes || resp.Diagnostics.HasError() != tc.fails {
+			t.Errorf("a PATCH answered %d (another UID %t) was sent %d times:\n%s", tc.first, tc.another, len(calls),
+				diagText(resp.Diagnostics))
 		}
 	}
 }
