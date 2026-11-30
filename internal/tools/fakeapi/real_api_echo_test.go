@@ -33,3 +33,15 @@ func TestANetworkReportsItsFabricAsSent(t *testing.T) {
 		}
 	}
 }
+
+// API v1.3.0 takes a subnet's addressPool only as a pool's URI.
+func TestASubnetWithABarePoolIDIs422(t *testing.T) {
+	s := newState()
+	in(t, s.createNetwork, http.MethodPost, "r", "p", nil, `{"id":"n","type":"evpn","evpn":{"type":"l2vpn"}}`)
+	code, out := in(t, s.createSubnet, http.MethodPost, "r", "p", map[string]string{"networkId": "n"},
+		`{"id":"x","addressPool":"tenant","prefixLength":24}`)
+	e, ok := out["error"].(map[string]any)
+	if !ok || code != http.StatusUnprocessableEntity || e["message"] != "validation: addressPool is not a valid AddressPool URI" {
+		t.Errorf("a bare pool id: %d %v, want 422 saying it isn't a valid AddressPool URI", code, out)
+	}
+}

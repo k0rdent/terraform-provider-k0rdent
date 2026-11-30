@@ -26,7 +26,7 @@ func TestANetworkAnswersItsUIDAndItsSubnets(t *testing.T) {
 			t.Errorf("a tenant network answers %s %v", key, created[key])
 		}
 	}
-	if code, out := in(t, s.createSubnet, http.MethodPost, "r", "p", n, `{"id":"x","addressPool":"tenant","prefixLength":24}`); code != http.StatusCreated {
+	if code, out := in(t, s.createSubnet, http.MethodPost, "r", "p", n, `{"id":"x","addressPool":"/v1/regions/us-texas-1/networking/address-pools/tenant","prefixLength":24}`); code != http.StatusCreated {
 		t.Fatalf("subnet: %d %v", code, out)
 	}
 	_, got := in(t, s.getNetwork, http.MethodGet, "r", "p", n, "")
@@ -62,7 +62,7 @@ func TestASubnetAnswersItsIPVersionOnceAllocated(t *testing.T) {
 		t.Fatalf("network: %d %v", code, out)
 	}
 	path := map[string]string{"networkId": "n", "id": "x"}
-	_, created := in(t, s.createSubnet, http.MethodPost, "r", "p", path, `{"id":"x","addressPool":"tenant","prefixLength":24}`)
+	_, created := in(t, s.createSubnet, http.MethodPost, "r", "p", path, `{"id":"x","addressPool":"/v1/regions/us-texas-1/networking/address-pools/tenant","prefixLength":24}`)
 	if created["state"] != "creating" || created["uid"] == nil || created["createdAt"] == nil || created["updatedAt"] == nil {
 		t.Errorf("create: %v, want creating with a uid and both timestamps", created)
 	}

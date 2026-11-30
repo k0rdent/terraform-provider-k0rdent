@@ -143,9 +143,15 @@ func (r *subnetResource) Schema(ctx context.Context, _ resource.SchemaRequest, r
 			},
 			"address_pool": schema.StringAttribute{
 				Required: true,
-				MarkdownDescription: "URI of the regional AddressPool the CIDR is allocated from. " +
-					"Must resolve in the network's region.",
-				PlanModifiers: replaceString,
+				MarkdownDescription: "URI of the regional AddressPool the CIDR is allocated from. Must be an " +
+					"address pool's URI, as its `self_link` gives it, in the subnet's region. The platform refuses " +
+					"a bare pool id, so the plan does.",
+				PlanModifiers: []planmodifier.String{stringplanmodifier.RequiresReplaceIf(poolReplacesUnlessUnreported,
+					"replaces the subnet when it changes. A subnet a cluster made reports no pool, so after "+
+						"importing one the first apply records the configured value without replacing anything",
+					"replaces the subnet when it changes. A subnet a cluster made reports no pool, so after "+
+						"importing one the first apply records the configured value without replacing anything")},
+				Validators: []validator.String{addressPoolURI{}},
 			},
 			"prefix_length": schema.Int64Attribute{
 				Required: true,
@@ -172,7 +178,8 @@ func (r *subnetResource) Schema(ctx context.Context, _ resource.SchemaRequest, r
 				Computed: true,
 				Default:  booldefault.StaticBool(false),
 				MarkdownDescription: "Ask the platform to populate `gateway` with the last usable " +
-					"host address. Only takes effect when the AddressPool is routable.",
+					"host address. Only takes effect when the AddressPool is routable, and the plan warns " +
+					"when it is set for a pool that isn't.",
 				PlanModifiers: []planmodifier.Bool{boolplanmodifier.RequiresReplaceIf(replaceUnlessUnrecorded,
 					"replaces the subnet when it changes. The platform doesn't report it, so after "+
 						"importing a subnet on a pool that isn't routable the provider can't tell what it "+
@@ -448,6 +455,14 @@ func (r *subnetResource) Update(ctx context.Context, req resource.UpdateRequest,
 		return
 	}
 	resp.Diagnostics.Append(resp.State.Set(ctx, &next)...)
+}
+
+// poolReplacesUnlessUnreported is RequiresReplace for `address_pool`, except
+// over a null in state: API v1.3.0 reports no pool on a subnet a cluster made,
+// so an import of one records none, and the first apply takes the configured
+// value instead of planning to replace a subnet nobody can replace.
+func poolReplacesUnlessUnreported(_ context.Context, req planmodifier.StringRequest, resp *stringplanmodifier.RequiresReplaceIfFuncResponse) {
+	resp.RequiresReplace = !req.StateValue.IsNull()
 }
 
 // replaceUnlessUnrecorded is RequiresReplace for a value the API does not

@@ -74,7 +74,7 @@ egress {
 		{"subnet", "acc-owned-obj-sub", subnetType, ownedVPCToken + "-net-sub",
 			"networks/" + ownedVPCToken + "-net/subnets/", "us-texas-1/demo/" + ownedVPCToken + "-net/",
 			map[string]string{"display_name": `"cluster subnet"`, "network": `"` + ownedVPCToken + `-net"`,
-				"address_pool": `"pool-routable"`, "prefix_length": "24"}, "", "", nil},
+				"address_pool": `"/v1/regions/us-texas-1/networking/address-pools/tenant"`, "prefix_length": "24"}, "", "", nil},
 		{"security group", "acc-owned-obj-sg", securityGroupType, "", "security-groups/", "us-texas-1/demo/",
 			map[string]string{"display_name": `"Default (` + ownedVPCToken + `)"`}, sgRules, `timeouts { update = "5m" }`,
 			append(attrs, edit{"ingress", rule("ingress")}, edit{"egress", rule("egress")})},

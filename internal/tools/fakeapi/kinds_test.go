@@ -285,7 +285,7 @@ func TestAChildUnderAParentNotTakingChildrenIs409InUse(t *testing.T) {
 		listKey string
 	}{
 		"subnet in a deleting network": {s.createSubnet, map[string]string{"networkId": "n"},
-			`{"id":"x","addressPool":"tenant","prefixLength":24}`, s.listSubnets, "subnets"},
+			`{"id":"x","addressPool":"/v1/regions/us-texas-1/networking/address-pools/tenant","prefixLength":24}`, s.listSubnets, "subnets"},
 		"peering on an updating VPC": {s.createVPCPeering, map[string]string{"vpcId": vpc},
 			`{"id":"x","remoteVpc":"/v1/regions/r/projects/elsewhere/networking/vpcs/vpc-elsewhere"}`, s.listVPCPeerings, "peerings"},
 	} {
@@ -319,7 +319,7 @@ func TestSubnetsGroupsAndPeeringsTearDownLikeThePlatform(t *testing.T) {
 		again            int
 	}{
 		"subnet": {s.createSubnet, s.getSubnet, s.deleteSubnet, map[string]string{"networkId": "n"},
-			`{"id":"x","addressPool":"tenant","prefixLength":24}`, http.StatusConflict},
+			`{"id":"x","addressPool":"/v1/regions/us-texas-1/networking/address-pools/tenant","prefixLength":24}`, http.StatusConflict},
 		"security group": {s.createSecurityGroup, s.getSecurityGroup, s.deleteSecurityGroup, nil,
 			`{` + oneRule + `,"id":"x"}`, http.StatusNoContent},
 		"peering": {s.createVPCPeering, s.getVPCPeering, s.deleteVPCPeering, map[string]string{"vpcId": vpcOf(t, s, "p", "c")},
@@ -477,7 +477,7 @@ func TestACreateUnderAMissingParentCarriesDetails(t *testing.T) {
 		body string
 		want string
 	}{
-		"subnet": {s.createSubnet, map[string]string{"networkId": "zz-missing"}, `{"id":"x","addressPool":"tenant","prefixLength":24}`,
+		"subnet": {s.createSubnet, map[string]string{"networkId": "zz-missing"}, `{"id":"x","addressPool":"/v1/regions/us-texas-1/networking/address-pools/tenant","prefixLength":24}`,
 			`{"error":{"code":404,"message":"not found: network \"zz-missing\"","requestId":"fake-request-id","details":[{"reason":"NOT_FOUND","message":"not found: network \"zz-missing\""}]}}`},
 		"vpc peering": {s.createVPCPeering, map[string]string{"vpcId": "zz-missing"}, `{"id":"x","remoteVpc":"/v1/regions/r/projects/elsewhere/networking/vpcs/v"}`,
 			`{"error":{"code":404,"message":"not found: vpc \"zz-missing\"","requestId":"fake-request-id","details":[{"reason":"NOT_FOUND","message":"not found: vpc \"zz-missing\""}]}}`},

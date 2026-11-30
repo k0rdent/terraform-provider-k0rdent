@@ -119,8 +119,8 @@ func (o *objects) vpcForOwner(ownerKind, ownerID, ownerUID string) *fakeVPC {
 		}
 		o.subnets[at{vpc + "-net", vpc + "-net-sub"}] = &fakeSubnet{
 			id: vpc + "-net-sub", uid: o.newUID("subnet", vpc+"-net/"+vpc+"-net-sub"), network: vpc + "-net",
-			addressPool: "pool-routable", prefixLength: 24,
-			cidr: "10.90.0.0/24", clusterID: ownerID, schemaEntryID: "cluster-subnet", state: "active",
+			prefixLength: 24,
+			cidr:         "10.90.0.0/24", clusterID: ownerID, schemaEntryID: "cluster-subnet", state: "active",
 			displayName: ptr("cluster subnet"),
 		}
 		prefixes = append(prefixes, "10.90.0.0/24")
@@ -549,6 +549,16 @@ func (s *state) createSubnet(w http.ResponseWriter, r *http.Request) {
 		fmt.Sprintf("network %q is cluster-provisioned and does not accept tenant subnets", network)) {
 		return
 	}
+	// API v1.3.0 takes only a pool's URI and refuses a bare id with this 422,
+	// once the network has passed its checks (services/compute/internal/service/subnet.go,
+	// CreateSubnet). It also refuses a pool in another region, which this
+	// fake's one-region pool catalog doesn't model.
+	if _, _, isURI := addressPoolURI(body.AddressPool); !isURI {
+		message := "validation: addressPool is not a valid AddressPool URI"
+		errorEnvelope(w, http.StatusUnprocessableEntity, "", message,
+			[]any{errorDetail{Reason: "INVALID_ARGUMENT", Message: message}})
+		return
+	}
 	id, ok := subnetKind.claim(s, w, o, network, body.ID)
 	if !ok {
 		return
@@ -742,13 +752,18 @@ func subnetJSON(sub *fakeSubnet) map[string]any {
 	out := map[string]any{
 		"id":           sub.id,
 		"uid":          sub.uid,
-		"addressPool":  sub.addressPool,
 		"prefixLength": sub.prefixLength,
 		"state":        sub.state,
 		"network":      "/v1/networking/networks/" + sub.network,
 		"selfLink":     "/v1/networking/networks/" + sub.network + "/subnets/" + sub.id,
 		"createdAt":    fixedTime,
 		"updatedAt":    fixedTime,
+	}
+	// A subnet the cluster lifecycle made has no pool: API v1.3.0 stores
+	// none for it (services/compute/internal/service/subnet_cluster_owned.go),
+	// so the field is left out.
+	if sub.addressPool != "" {
+		out["addressPool"] = sub.addressPool
 	}
 	failureDetail(sub.state, out)
 	if sub.clusterID != "" {
@@ -903,6 +918,27 @@ func (s *state) listAddressPools(w http.ResponseWriter, r *http.Request) {
 // findAddressPool resolves the selfLink or the bare id a subnet was created
 // with. Both forms are accepted because the contract types the field as a URI
 // and the platform has been observed answering with a relative path.
+// addressPoolURI splits an address pool's URI into its region and id, as API
+// v1.3.0's parseAddressPoolURI does, under either path it accepts.
+func addressPoolURI(uri string) (region, id string, ok bool) {
+	rest, found := strings.CutPrefix(uri, "/v1/regions/")
+	if !found {
+		return "", "", false
+	}
+	for _, middle := range []string{"/networking/address-pools/", "/compute/address-pools/"} {
+		i := strings.Index(rest, middle)
+		if i <= 0 {
+			continue
+		}
+		region, id = rest[:i], rest[i+len(middle):]
+		if id == "" || strings.ContainsRune(region, '/') || strings.ContainsRune(id, '/') {
+			return "", "", false
+		}
+		return region, id, true
+	}
+	return "", "", false
+}
+
 func findAddressPool(ref string) (map[string]any, bool) {
 	for _, pool := range addressPools {
 		if pool["selfLink"] == ref || pool["id"] == ref {

@@ -13,3 +13,15 @@ resource/k0rdent_network: Fix a `pkey` added to an InfiniBand network that has n
 ```release-note:enhancement
 resource/k0rdent_network: An import records the `infiniband.pkey` the platform reports, so a configuration naming the same PKey plans no change instead of an update
 ```
+
+```release-note:bug
+resource/k0rdent_subnet: Refuse at plan an `address_pool` that isn't an address pool's URI, such as a bare pool id, or that names a pool in another region. The platform refuses both when the subnet is created
+```
+
+```release-note:bug
+resource/k0rdent_subnet: Fix the import of a subnet a cluster made planning a refused replacement of `address_pool`. The platform reports no pool for one, so the first apply records the configured value
+```
+
+```release-note:enhancement
+resource/k0rdent_subnet: Warn at plan when `allocate_gateway = true` names an address pool that isn't routable, where the platform sets no `gateway`
+```

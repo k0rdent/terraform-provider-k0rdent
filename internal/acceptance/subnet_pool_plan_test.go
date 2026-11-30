@@ -1,0 +1,70 @@
+package acceptance
+
+import (
+	"regexp"
+	"strings"
+	"testing"
+
+	"github.com/hashicorp/terraform-plugin-testing/helper/resource"
+)
+
+// The platform sets a subnet's gateway only when its address pool is routable,
+// so `allocate_gateway = true` on a pool that isn't does nothing, and the plan
+// says so before the create rather than leaving `gateway` null without a word.
+// On a routable pool the same configuration plans without the warning.
+func TestAccSubnetGatewayOnAPoolThatIsNotRoutableWarns(t *testing.T) {
+	t.Parallel()
+	const warning = "The subnet's address pool isn't routable, so it gets no gateway"
+	for _, tc := range []struct {
+		name, pool string
+		warns      bool
+	}{
+		{"not routable", "cluster-local", true},
+		{"routable", "tenant", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			c := newCLIRun(t)
+			c.write(strings.Replace(subnetConfig("acc-gw-net", "acc-gw-sub"),
+				"address-pools/tenant", "address-pools/"+tc.pool, 1))
+			out, ok := c.run("plan")
+			if !ok {
+				t.Fatalf("the plan failed:\n%s", out)
+			}
+			if got := countSaid(out, warning); got != map[bool]int{true: 1, false: 0}[tc.warns] {
+				t.Errorf("the plan on pool %s says %q %d times:\n%s", tc.pool, warning, got, out)
+			}
+			if tc.warns {
+				mustSay(t, "the plan", out, `Address pool "cluster-local" reports `+"`routable = false`",
+					"`gateway` will stay null")
+			}
+		})
+	}
+}
+
+// The platform takes a subnet's address pool only as the pool's URI, in the
+// subnet's own region, and refuses anything else at create, so the plan does.
+func TestAccSubnetAddressPoolMustBeAURIInItsRegion(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name, pool string
+		want       *regexp.Regexp
+	}{
+		{"bare id", "tenant", regexp.MustCompile(`(?s)address_pool isn't an address pool's URI.*"tenant" isn't the URI`)},
+		{"another region", "/v1/regions/eu-west-1/networking/address-pools/tenant",
+			regexp.MustCompile(`(?s)The subnet's address pool is in another region.*"eu-west-1"`)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			resource.Test(t, resource.TestCase{
+				ProtoV6ProviderFactories: protoV6,
+				Steps: []resource.TestStep{{
+					Config: strings.Replace(subnetConfig("acc-pool-uri-net", "acc-pool-uri"),
+						"/v1/regions/us-texas-1/networking/address-pools/tenant", tc.pool, 1),
+					PlanOnly:    true,
+					ExpectError: tc.want,
+				}},
+			})
+		})
+	}
+}

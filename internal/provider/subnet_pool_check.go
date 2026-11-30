@@ -10,6 +10,7 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/diag"
 	"github.com/hashicorp/terraform-plugin-framework/path"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
+	"github.com/hashicorp/terraform-plugin-framework/schema/validator"
 	"github.com/hashicorp/terraform-plugin-framework/types"
 	"github.com/hashicorp/terraform-plugin-log/tflog"
 
@@ -63,7 +64,9 @@ func (m *Meta) addressPool(ctx context.Context, region, id string) (k0rdent.Addr
 // checkSubnetFitsPool refuses a subnet create whose prefix_length its pool
 // can't give. A subnet that exists keeps its size whatever the pool says now,
 // so only a new one, or one being replaced onto another pool or size, asks.
-// Any value unknown at plan, or a pool that can't be read, is left to the
+// It also warns when `allocate_gateway = true` is about to be sent or recorded
+// for a pool that isn't routable, where the platform sets no gateway. Any
+// value unknown at plan, or a pool that can't be read, is left to the
 // platform.
 func checkSubnetFitsPool(ctx context.Context, meta *Meta, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse) {
 	if meta == nil || meta.Client == nil || req.Plan.Raw.IsNull() {
@@ -71,27 +74,41 @@ func checkSubnetFitsPool(ctx context.Context, meta *Meta, req resource.ModifyPla
 	}
 	var pool, region types.String
 	var length types.Int64
+	var gateway types.Bool
 	if resp.Plan.GetAttribute(ctx, path.Root("address_pool"), &pool).HasError() ||
 		resp.Plan.GetAttribute(ctx, path.Root("prefix_length"), &length).HasError() ||
-		resp.Plan.GetAttribute(ctx, path.Root("region"), &region).HasError() {
+		resp.Plan.GetAttribute(ctx, path.Root("region"), &region).HasError() ||
+		resp.Plan.GetAttribute(ctx, path.Root("allocate_gateway"), &gateway).HasError() {
 		return
 	}
 	if pool.IsUnknown() || pool.IsNull() || length.IsUnknown() || length.IsNull() {
 		return
 	}
+	checkSize, checkGateway := true, gateway.ValueBool()
 	if !req.State.Raw.IsNull() {
 		var priorPool types.String
 		var priorLength types.Int64
+		var priorGateway types.Bool
 		if req.State.GetAttribute(ctx, path.Root("address_pool"), &priorPool).HasError() ||
-			req.State.GetAttribute(ctx, path.Root("prefix_length"), &priorLength).HasError() {
+			req.State.GetAttribute(ctx, path.Root("prefix_length"), &priorLength).HasError() ||
+			req.State.GetAttribute(ctx, path.Root("allocate_gateway"), &priorGateway).HasError() {
 			return
 		}
-		if priorPool.Equal(pool) && priorLength.Equal(length) {
-			return
-		}
+		checkSize = !priorPool.Equal(pool) || !priorLength.Equal(length)
+		checkGateway = checkGateway && (checkSize || !priorGateway.ValueBool())
+	}
+	if !checkSize && !checkGateway {
+		return
 	}
 	poolRegion, id, ok := addressPoolRef(pool.ValueString(), region)
 	if !ok {
+		return
+	}
+	if checkSize && !region.IsUnknown() && region.ValueString() != "" && poolRegion != region.ValueString() {
+		resp.Diagnostics.AddAttributeError(path.Root("address_pool"), "The subnet's address pool is in another region",
+			fmt.Sprintf("Address pool %q is in region %q, and the subnet is in %q. The platform allocates a subnet "+
+				"only from a pool in its own region. Choose a pool in %q.", id, poolRegion, region.ValueString(),
+				region.ValueString()))
 		return
 	}
 	got, ok := meta.addressPool(ctx, poolRegion, id)
@@ -99,7 +116,48 @@ func checkSubnetFitsPool(ctx context.Context, meta *Meta, req resource.ModifyPla
 		return
 	}
 	// Local: decided from the pool's read, which the platform answered.
-	resp.Diagnostics.Append(subnetPoolProblems(id, got, length.ValueInt64())...)
+	if checkSize {
+		resp.Diagnostics.Append(subnetPoolProblems(id, got, length.ValueInt64())...)
+	}
+	if checkGateway && !got.Routable {
+		resp.Diagnostics.AddAttributeWarning(path.Root("allocate_gateway"),
+			"The subnet's address pool isn't routable, so it gets no gateway",
+			redactDiagnosticText(fmt.Sprintf("Address pool %q reports `routable = false`, and the platform "+
+				"sets a subnet's gateway only on a routable pool, so `gateway` will stay null. Remove "+
+				"`allocate_gateway` to stop this warning, or choose a routable `address_pool` if the subnet "+
+				"needs a gateway. The `%s` data source reports which pools are routable.",
+				id, ResourceName(addressPoolsDataSourceSuffix))))
+	}
+}
+
+// addressPoolURI refuses an `address_pool` that isn't an address pool's URI.
+// API v1.3.0 answers anything else, a bare pool id included, with a 422 at
+// create (services/compute/internal/service/subnet.go, CreateSubnet).
+type addressPoolURI struct{}
+
+func (addressPoolURI) Description(context.Context) string {
+	return "Must be an address pool's URI, as its `self_link` gives it"
+}
+
+func (v addressPoolURI) MarkdownDescription(ctx context.Context) string { return v.Description(ctx) }
+
+func (addressPoolURI) ValidateString(_ context.Context, req validator.StringRequest, resp *validator.StringResponse) {
+	if req.ConfigValue.IsNull() || req.ConfigValue.IsUnknown() || isAddressPoolURI(req.ConfigValue.ValueString()) {
+		return
+	}
+	resp.Diagnostics.AddAttributeError(req.Path, "address_pool isn't an address pool's URI",
+		fmt.Sprintf("%q isn't the URI of an address pool, and the platform takes nothing else: it refuses a "+
+			"bare pool id when the subnet is created. Use the pool's `self_link`, which the `%s` and `%s` "+
+			"data sources report.", req.ConfigValue.ValueString(),
+			ResourceName(addressPoolsDataSourceSuffix), ResourceName(addressPoolDataSourceSuffix)))
+}
+
+// isAddressPoolURI reports whether ref is an address pool's URI: the route's
+// path itself, not one that ends in it.
+func isAddressPoolURI(ref string) bool {
+	p, ok := addressPoolRoute.params(ref)
+	return ok && strings.HasPrefix(ref, "/") && len(strings.Split(strings.Trim(ref, "/"), "/")) == len(addressPoolRoute) &&
+		pathSegment.MatchString(p["region"]) && pathSegment.MatchString(p["id"])
 }
 
 // addressPoolRef is the region and id a subnet's address_pool names: a URI

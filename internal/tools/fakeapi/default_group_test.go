@@ -359,7 +359,7 @@ func TestATenantCantWriteToAClusterNetwork(t *testing.T) {
 		want string
 	}{
 		"create a subnet": {s.createSubnet, http.MethodPost, map[string]string{"networkId": network},
-			`{"id":"mine","addressPool":"tenant","prefixLength":28}`, "does not accept tenant subnets"},
+			`{"id":"mine","addressPool":"/v1/regions/us-texas-1/networking/address-pools/tenant","prefixLength":28}`, "does not accept tenant subnets"},
 		"delete its subnet": {s.deleteSubnet, http.MethodDelete, map[string]string{"networkId": network, "id": network + "-sub"},
 			"", "cannot be deleted by tenants"},
 		"update the network": {s.updateNetwork, http.MethodPatch, map[string]string{"id": network},
