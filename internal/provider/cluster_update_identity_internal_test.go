@@ -604,3 +604,53 @@ func TestAnUnansweredHeldDeleteIsSentAgainWhenNothingLanded(t *testing.T) {
 		})
 	}
 }
+
+// An update's PATCH the platform deferred isn't resent when the read before
+// the resend finds no cluster under the id, and the error says it's gone.
+func TestADeferredUpdateIsNotResentToAGoneCluster(t *testing.T) {
+	t.Parallel()
+	p := &identityAPI{groups: []any{}, retrying: true, onWrite: func(int) int { return http.StatusTooManyRequests }}
+	p.onGet = func(int, map[string]any) int {
+		if len(p.calls) > 0 {
+			return http.StatusNotFound
+		}
+		return http.StatusOK
+	}
+	resp := p.update(t,
+		map[string]tftypes.Value{"display_name": str("old"), "uid": str(identityHeld), "state": str("active")},
+		map[string]tftypes.Value{"display_name": str("new"), "uid": str(identityHeld), "state": str("active")})
+	if calls := p.writes(); len(calls) != 1 || !strings.Contains(diagText(resp.Diagnostics), "the cluster is gone") {
+		t.Errorf("writes %v:\n%s", calls, diagText(resp.Diagnostics))
+	}
+}
+
+// A failed-create replacement's delete reads the mark before it sends: a
+// cluster that still has the held UID but another failed operation since the
+// plan is sent nothing.
+func TestAReplacementDeleteChecksTheFailedCreateMark(t *testing.T) {
+	t.Parallel()
+	var mu sync.Mutex
+	deletes := 0
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		defer mu.Unlock()
+		if r.Method == http.MethodDelete {
+			deletes++
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		writeTestJSON(t, w, http.StatusOK, map[string]any{"id": "c1", "uid": identityHeld, "state": "failed",
+			"operation": map[string]any{"executionId": "later", "status": "failed", "completedAt": "2026-01-02T00:00:00Z"}})
+	}))
+	t.Cleanup(server.Close)
+	r := &clusterResource{meta: testClusterMeta(t, server.URL, 5*time.Second)}
+	mark := failedCreateMark{UID: identityHeld, Execution: "original", CompletedAt: time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)}
+	var diags diag.Diagnostics
+	r.startDelete(context.Background(), clusterTarget{region: "test", project: "test"}, "c1", identityHeld,
+		destroyCancels, true, mark, &diags)
+	mu.Lock()
+	defer mu.Unlock()
+	if deletes != 0 || !strings.Contains(diagText(diags), "changed since the plan") {
+		t.Errorf("deletes %d:\n%s", deletes, diagText(diags))
+	}
+}
