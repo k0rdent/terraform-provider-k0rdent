@@ -25,3 +25,7 @@ resource/k0rdent_subnet: Fix the import of a subnet a cluster made planning a re
 ```release-note:enhancement
 resource/k0rdent_subnet: Warn at plan when `allocate_gateway = true` names an address pool that isn't routable, where the platform sets no `gateway`
 ```
+
+```release-note:enhancement
+resource/k0rdent_kubernetes_cluster: A scale the platform refuses because the pool has no infrastructure reservation now says that nothing was written, that state keeps the current node counts, and how to get past it
+```

@@ -119,6 +119,10 @@ const (
 	// that carries this reports VLAN 4001 rather than "auto", as a platform
 	// that reports the id it picked would.
 	vlanResolves = "fake-vlan-resolves"
+
+	// A cluster whose display name carries this has no infrastructure
+	// reservation on any pool, so its scales get API v1.3.0's 422 for that.
+	noReservation = "fake-no-reservation"
 )
 
 // settle advances a transient state once it has been read settleAfter times,
@@ -1670,6 +1674,12 @@ func (s *state) scaleCluster(w http.ResponseWriter, r *http.Request) {
 		apiError(w, http.StatusUnprocessableEntity, "INVALID_ARGUMENT", msg)
 		return
 	}
+	for _, want := range body.NodePools {
+		if msg := unreservedScale(c.pools, want.ID, want.NodeCount); msg != "" && nameCarries(c.displayName, noReservation) {
+			errorEnvelope(w, http.StatusUnprocessableEntity, "", msg, nil)
+			return
+		}
+	}
 
 	c.targets = map[string]int{}
 	for _, want := range body.NodePools {
@@ -1680,6 +1690,24 @@ func (s *state) scaleCluster(w http.ResponseWriter, r *http.Request) {
 	c.start("scaling node pools", "reserving-hardware", "provisioning-nodes")
 
 	writeJSON(w, http.StatusOK, s.clusterBody(region, c, false))
+}
+
+// unreservedScale is API v1.3.0's 422 for scaling pool to count when the pool
+// has no infrastructure reservation, or "" when it admits the scale
+// (services/compute/internal/service/cluster.go,
+// validateClusterScaleNodePoolInput). Growing is allowed only from zero nodes,
+// and shrinking never. A kind stack, with no hardware to reserve, answers
+// every scale this way.
+func unreservedScale(pools map[string]int, pool string, count int) string {
+	current := pools[pool]
+	switch {
+	case count < current:
+		return fmt.Sprintf("validation: node pool %q has no reservation; scale-down requires a bound infrastructure reservation", pool)
+	case current != 0:
+		return fmt.Sprintf("validation: node pool %q has no reservation and %d existing node(s); scale-up "+
+			"without a reservation is only supported when the pool has zero nodes", pool, current)
+	}
+	return ""
 }
 
 func (c *cluster) start(message string, stages ...string) {

@@ -45,3 +45,22 @@ func TestASubnetWithABarePoolIDIs422(t *testing.T) {
 		t.Errorf("a bare pool id: %d %v, want 422 saying it isn't a valid AddressPool URI", code, out)
 	}
 }
+
+// A pool with no reservation grows only from zero nodes and never shrinks.
+func TestAnUnreservedPoolScalesOnlyFromZero(t *testing.T) {
+	pools := map[string]int{"empty": 0, "one": 1}
+	for _, tc := range []struct {
+		pool   string
+		count  int
+		admits bool
+	}{
+		{"empty", 2, true},
+		{"one", 2, false},
+		{"one", 0, false},
+	} {
+		msg := unreservedScale(pools, tc.pool, tc.count)
+		if (msg == "") != tc.admits {
+			t.Errorf("%s to %d: %q, want admitted %v", tc.pool, tc.count, msg, tc.admits)
+		}
+	}
+}

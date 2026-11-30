@@ -1290,6 +1290,14 @@ func (r *clusterResource) scaleOnce(ctx context.Context, target clusterTarget, i
 			return false, nil, checked
 		})
 	if err != nil {
+		if unreservedPool(err) {
+			addAdvisedError(&diags, "Could not scale the cluster", writtenSoFar(ctx)+" This scale was refused, "+
+				"so state keeps the node counts the platform reports and the next plan proposes it again. "+
+				"The platform adds nodes to a pool that has some, or removes any, only through an "+
+				"infrastructure reservation bound to that pool, and this pool has none. Binding one is for "+
+				"whoever runs the platform. Until then, set `node_count` back to the pool's current count.", err)
+			return diags
+		}
 		addWaitError(&diags, "Could not scale the cluster", err)
 		return diags
 	}
@@ -1302,6 +1310,16 @@ func (r *clusterResource) scaleOnce(ctx context.Context, target clusterTarget, i
 		addClusterWaitError(&diags, "The cluster did not settle after scaling", changeKeepsRunning, err)
 	}
 	return diags
+}
+
+// unreservedPool reports API v1.3.0's 422 for a scale of a pool with no
+// infrastructure reservation, which carries no reason code, only its message
+// (services/compute/internal/service/cluster.go,
+// validateClusterScaleNodePoolInput).
+func unreservedPool(err error) bool {
+	var apiErr *k0rdent.APIError
+	return errors.As(err, &apiErr) && apiErr.StatusCode == http.StatusUnprocessableEntity &&
+		strings.Contains(apiErr.Message, "has no reservation")
 }
 
 func (r *clusterResource) Delete(ctx context.Context, req resource.DeleteRequest, resp *resource.DeleteResponse) {
