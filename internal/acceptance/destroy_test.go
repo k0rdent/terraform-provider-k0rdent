@@ -4,9 +4,12 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
+	"github.com/hashicorp/terraform-plugin-testing/config"
 	"github.com/hashicorp/terraform-plugin-testing/helper/resource"
 	"github.com/hashicorp/terraform-plugin-testing/terraform"
 )
@@ -137,6 +140,72 @@ func defaultGroupOf(project, vpc string) (string, error) {
 // vpcAPIPath is where the fake serves vpc in project.
 func vpcAPIPath(project, vpc string) string {
 	return "/v1/regions/us-texas-1/projects/" + project + "/networking/vpcs/" + vpc
+}
+
+// ownedVPC is the id of the VPC an owner's workflow made, which the platform
+// generates and links to the owner only by uid, so no test can spell it. kind
+// is `cluster` or `instance_group`. It asks the fake's harness, which moves no
+// row a step.
+func ownedVPC(project, kind, owner string) (string, error) {
+	path := "/_harness/regions/us-texas-1/projects/" + project + "/owners/" + kind + "/" + owner + "/vpc"
+	status, body, err := getFake(path, fakeOwnerToken)
+	if err != nil {
+		return "", err
+	}
+	var v struct {
+		ID string `json:"id"`
+	}
+	if status != http.StatusOK || json.Unmarshal(body, &v) != nil || v.ID == "" {
+		return "", fmt.Errorf("%s %s in %s owns no VPC: %d %s", kind, owner, project, status, body)
+	}
+	return v.ID, nil
+}
+
+// clusterVPC is ownedVPC for a cluster, failing the test when there is none.
+func clusterVPC(t *testing.T, project, cluster string) string {
+	t.Helper()
+	id, err := ownedVPC(project, "cluster", cluster)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return id
+}
+
+// withVPCOf runs the checks check builds for the VPC the resource at addr
+// names in its `vpc` attribute, as a cluster or an instance group reports
+// the one its workflow made. The id is generated, so a check can't spell it.
+func withVPCOf(addr string, check func(vpc string) resource.TestCheckFunc) resource.TestCheckFunc {
+	return func(s *terraform.State) error {
+		rs, ok := s.RootModule().Resources[addr]
+		if !ok {
+			return fmt.Errorf("%s is not in state", addr)
+		}
+		vpc := rs.Primary.Attributes["vpc"]
+		if vpc == "" {
+			return fmt.Errorf("%s names no VPC", addr)
+		}
+		return check(vpc)(s)
+	}
+}
+
+// lateConfig is a step's configuration written when the step runs, for one
+// that has to spell the generated id of cluster's VPC in project, such as an
+// import block's id. The harness reads every step's configuration once before
+// the first step runs, when there is no VPC yet, and build gets
+// "vpc-not-made-yet" then.
+func lateConfig(t *testing.T, project, cluster string, build func(vpc string) string) func(config.TestStepConfigRequest) string {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "late.tf")
+	return func(config.TestStepConfigRequest) string {
+		vpc, err := ownedVPC(project, "cluster", cluster)
+		if err != nil {
+			vpc = "vpc-not-made-yet"
+		}
+		if err := os.WriteFile(path, []byte(build(vpc)), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return path
+	}
 }
 
 // vpcUID reads a VPC's uid, which no data source reports.

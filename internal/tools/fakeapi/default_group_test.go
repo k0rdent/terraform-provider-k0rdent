@@ -54,6 +54,44 @@ func clusterNamed(t *testing.T, s *state, id string) {
 	}
 }
 
+// vpcOf is the id of the VPC cluster's workflow made in region r, project
+// p. The fake generates it as the platform does, so nothing can spell it.
+func vpcOf(t *testing.T, s *state, project, cluster string) string {
+	t.Helper()
+	return ownedVPC(t, s, scope{"r", project}, "cluster", cluster)
+}
+
+// ownedVPC finds the VPC an owner's workflow made, the way the platform links
+// them: by the owner's uid.
+func ownedVPC(t *testing.T, s *state, sc scope, ownerKind, owner string) string {
+	t.Helper()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	o, ok := s.scopes[sc]
+	if !ok {
+		t.Fatalf("no scope %v", sc)
+	}
+	uid := ""
+	switch ownerKind {
+	case "cluster":
+		if c, ok := o.clusters[at{id: owner}]; ok {
+			uid = c.uid
+		}
+	case "instance_group":
+		if g, ok := o.groups[at{id: owner}]; ok {
+			uid = g.uid
+		}
+	}
+	if uid == "" {
+		uid = uidFor(sc, ownerKind, owner)
+	}
+	v := o.vpcOwnedBy(ownerKind, uid)
+	if v == nil {
+		t.Fatalf("%s %s in %v owns no VPC", ownerKind, owner, sc)
+	}
+	return v.id
+}
+
 // The k0rdent API v1.3.0-rc.3's answer for a VPC's default group with two
 // subnet prefixes, recorded on kind. Only the fields defaultGroup decides.
 const rc3DefaultGroup = `{
@@ -101,17 +139,18 @@ func TestEachVPCGetsItsOwnDefaultGroup(t *testing.T) {
 	s := newState()
 	clusterNamed(t, s, "a")
 	clusterNamed(t, s, "b")
-	a, b := defaultGroupOf(t, s, "vpc-a"), defaultGroupOf(t, s, "vpc-b")
+	vpcA := vpcOf(t, s, "p", "a")
+	a, b := defaultGroupOf(t, s, vpcA), defaultGroupOf(t, s, vpcOf(t, s, "p", "b"))
 	if a == b {
 		t.Fatalf("both VPCs are bound to %q", a)
 	}
 
-	_, vpc := call(t, s.getVPC, http.MethodGet, "vpc-a", "")
+	_, vpc := call(t, s.getVPC, http.MethodGet, vpcA, "")
 	code, g := call(t, s.getSecurityGroup, http.MethodGet, a, "")
 	if code != http.StatusOK || g["ownerKind"] != "vpc" || g["ownerId"] != vpc["uid"] {
 		t.Fatalf("read %s: %d, ownerKind %v, ownerId %v, want vpc and %v", a, code, g["ownerKind"], g["ownerId"], vpc["uid"])
 	}
-	if want := "Platform-managed default security group for VPC vpc-a. "; g["displayName"] != "Default (vpc-a)" ||
+	if want := "Platform-managed default security group for VPC " + vpcA + ". "; g["displayName"] != "Default ("+vpcA+")" ||
 		!strings.HasPrefix(jsonOf(t, g["description"]), `"`+want) {
 		t.Errorf("displayName %v, description %v", g["displayName"], g["description"])
 	}
@@ -137,7 +176,7 @@ func TestAVPCWithNoSubnetsHasNoDefaultGroup(t *testing.T) {
 	s := newState()
 	clusterNamed(t, s, "c-"+noSubnetsMarker)
 	group(t, s, "mine")
-	vpcID := "vpc-c-" + noSubnetsMarker
+	vpcID := vpcOf(t, s, "p", "c-"+noSubnetsMarker)
 	_, vpc := call(t, s.getVPC, http.MethodGet, vpcID, "")
 	if groups := listOf(t, vpc["securityGroups"]); len(groups) != 0 {
 		t.Errorf("securityGroups = %v, want []", groups)
@@ -188,7 +227,7 @@ func TestADefaultGroupCoversAtMostSixteenPrefixes(t *testing.T) {
 func TestAUfoVPCHasNoDefaultGroup(t *testing.T) {
 	s := newState()
 	clusterNamed(t, s, "c-"+ufoBackendMarker)
-	_, vpc := call(t, s.getVPC, http.MethodGet, "vpc-c-"+ufoBackendMarker, "")
+	_, vpc := call(t, s.getVPC, http.MethodGet, vpcOf(t, s, "p", "c-"+ufoBackendMarker), "")
 	if groups := listOf(t, vpc["securityGroups"]); vpc["backend"] != "ufo" || len(groups) != 0 {
 		t.Errorf("backend %v, securityGroups %v: want ufo and []", vpc["backend"], groups)
 	}
@@ -205,12 +244,13 @@ func TestAnEmptyBindingPutsTheVPCsOwnDefaultBack(t *testing.T) {
 	clusterNamed(t, s, "a")
 	clusterNamed(t, s, "b")
 	group(t, s, "mine")
-	a, b := defaultGroupOf(t, s, "vpc-a"), defaultGroupOf(t, s, "vpc-b")
-	vpc := map[string]string{"id": "vpc-a"}
+	vpcA := vpcOf(t, s, "p", "a")
+	a, b := defaultGroupOf(t, s, vpcA), defaultGroupOf(t, s, vpcOf(t, s, "p", "b"))
+	vpc := map[string]string{"id": vpcA}
 
 	code, out := in(t, s.setVPCSecurityGroups, http.MethodPost, "r", "p", vpc, `{"securityGroups":["`+b+`"]}`)
 	want := `{"code":422,"message":"validation: security group \"` + b + `\" is the platform-managed default of a different VPC and ` +
-		`cannot be attached to vpc \"vpc-a\"; send an empty list to reinstate this VPC's own default","requestId":"` + fakeRequestID + `"}`
+		`cannot be attached to vpc \"` + vpcA + `\"; send an empty list to reinstate this VPC's own default","requestId":"` + fakeRequestID + `"}`
 	if got := jsonOf(t, out["error"]); code != http.StatusUnprocessableEntity || got != want {
 		t.Errorf("another VPC's default: %d %s\nwant 422 %s", code, got, want)
 	}
@@ -225,7 +265,7 @@ func TestAnEmptyBindingPutsTheVPCsOwnDefaultBack(t *testing.T) {
 		t.Fatalf("[]: %d %s, want 202 naming %s", code, got, a)
 	}
 	settleIn(t, s.getVPC, "p", vpc)
-	if got := defaultGroupOf(t, s, "vpc-a"); got != a {
+	if got := defaultGroupOf(t, s, vpcA); got != a {
 		t.Errorf("read after []: %s, want %s", got, a)
 	}
 
@@ -239,9 +279,10 @@ func TestAnEmptyBindingPutsTheVPCsOwnDefaultBack(t *testing.T) {
 func TestADefaultGroupGoesWithItsVPC(t *testing.T) {
 	s := newState()
 	clusterNamed(t, s, "c")
-	id := defaultGroupOf(t, s, "vpc-c")
+	vpc := vpcOf(t, s, "p", "c")
+	id := defaultGroupOf(t, s, vpc)
 	s.mu.Lock()
-	s.scopes[scope{"r", "p"}].dropVPC("vpc-c")
+	s.scopes[scope{"r", "p"}].dropVPC(vpc)
 	s.mu.Unlock()
 	if code, _ := call(t, s.getSecurityGroup, http.MethodGet, id, ""); code != http.StatusNotFound {
 		t.Errorf("read %s after its VPC went: %d, want 404", id, code)
@@ -291,11 +332,12 @@ func TestAClusterTakesOnlyItsOwnSubnet(t *testing.T) {
 	s := newState()
 	clusterNamed(t, s, "c")
 	o := s.scopes[scope{"r", "p"}]
-	o.subnets[at{"vpc-c-net", "mine"}] = &fakeSubnet{id: "mine", network: "vpc-c-net", state: "active"}
+	network := vpcOf(t, s, "p", "c") + "-net"
+	o.subnets[at{network, "mine"}] = &fakeSubnet{id: "mine", network: network, state: "active"}
 	s.mu.Lock()
 	clusterKind.gone(o, o.clusters[at{id: "c"}])
 	s.mu.Unlock()
-	if _, ok := o.subnets[at{"vpc-c-net", "mine"}]; !ok || len(o.subnets) != 1 {
+	if _, ok := o.subnets[at{network, "mine"}]; !ok || len(o.subnets) != 1 {
 		t.Errorf("after the cluster went: %d subnets, want only the tenant's", len(o.subnets))
 	}
 	if len(o.networks) != 1 {
@@ -308,6 +350,7 @@ func TestAClusterTakesOnlyItsOwnSubnet(t *testing.T) {
 func TestATenantCantWriteToAClusterNetwork(t *testing.T) {
 	s := newState()
 	clusterNamed(t, s, "c")
+	network := vpcOf(t, s, "p", "c") + "-net"
 	for name, tt := range map[string]struct {
 		h    http.HandlerFunc
 		verb string
@@ -315,13 +358,13 @@ func TestATenantCantWriteToAClusterNetwork(t *testing.T) {
 		body string
 		want string
 	}{
-		"create a subnet": {s.createSubnet, http.MethodPost, map[string]string{"networkId": "vpc-c-net"},
+		"create a subnet": {s.createSubnet, http.MethodPost, map[string]string{"networkId": network},
 			`{"id":"mine","addressPool":"tenant","prefixLength":28}`, "does not accept tenant subnets"},
-		"delete its subnet": {s.deleteSubnet, http.MethodDelete, map[string]string{"networkId": "vpc-c-net", "id": "vpc-c-net-sub"},
+		"delete its subnet": {s.deleteSubnet, http.MethodDelete, map[string]string{"networkId": network, "id": network + "-sub"},
 			"", "cannot be deleted by tenants"},
-		"update the network": {s.updateNetwork, http.MethodPatch, map[string]string{"id": "vpc-c-net"},
+		"update the network": {s.updateNetwork, http.MethodPatch, map[string]string{"id": network},
 			`{"description":"x"}`, "cannot be modified"},
-		"delete the network": {s.deleteNetwork, http.MethodDelete, map[string]string{"id": "vpc-c-net"},
+		"delete the network": {s.deleteNetwork, http.MethodDelete, map[string]string{"id": network},
 			"", "cannot be deleted"},
 	} {
 		code, out := in(t, tt.h, tt.verb, "r", "p", tt.path, tt.body)
@@ -341,7 +384,7 @@ func TestATenantCantWriteToAClusterNetwork(t *testing.T) {
 func TestADefaultGroupRefusesWrites(t *testing.T) {
 	s := newState()
 	clusterNamed(t, s, "c")
-	id := defaultGroupOf(t, s, "vpc-c")
+	id := defaultGroupOf(t, s, vpcOf(t, s, "p", "c"))
 	for _, tt := range []struct {
 		name string
 		h    http.HandlerFunc
@@ -369,8 +412,8 @@ func TestABindingReportsUnknownIDsFirst(t *testing.T) {
 	s := newState()
 	clusterNamed(t, s, "a")
 	clusterNamed(t, s, "b")
-	b := defaultGroupOf(t, s, "vpc-b")
-	code, out := in(t, s.setVPCSecurityGroups, http.MethodPost, "r", "p", map[string]string{"id": "vpc-a"},
+	b := defaultGroupOf(t, s, vpcOf(t, s, "p", "b"))
+	code, out := in(t, s.setVPCSecurityGroups, http.MethodPost, "r", "p", map[string]string{"id": vpcOf(t, s, "p", "a")},
 		`{"securityGroups":["`+b+`","nope","gone"]}`)
 	want := `{"code":422,"message":"validation: unknown security group(s): nope, gone","requestId":"` + fakeRequestID + `"}`
 	if got := jsonOf(t, out["error"]); code != http.StatusUnprocessableEntity || got != want {
@@ -384,5 +427,39 @@ func TestALongVPCIDStillMakesAValidName(t *testing.T) {
 	g := defaultGroup(&fakeVPC{id: "vpc-" + strings.Repeat("a", 41) + "-" + strings.Repeat("b", 20)}, []string{"10.0.0.0/24"})
 	if len(g.id) > 63 || !regexp.MustCompile(`^vpc-a+-[0-9a-f]{8}-default$`).MatchString(g.id) {
 		t.Errorf("id = %q (%d characters), want at most 63 ending in -<8 hex>-default", g.id, len(g.id))
+	}
+}
+
+// A VPC's id is generated as API v1.3.0 generates one: `vpc-` and 26 base32
+// characters, with nothing of its owner's id in it. Its owner is named only by
+// `ownerKind` and `ownerId`, the owner's uid, and an owner made again under the
+// same id gets a VPC with another id.
+func TestAVPCIDIsGeneratedAndLinkedByTheOwnersUID(t *testing.T) {
+	s := newState()
+	clusterNamed(t, s, "c")
+	id := vpcOf(t, s, "p", "c")
+	if !regexp.MustCompile(`^vpc-[0-9a-hjkmnp-tv-z]{26}$`).MatchString(id) || strings.Contains(id, "-c-") {
+		t.Fatalf("VPC id %q, want vpc- and 26 base32 characters", id)
+	}
+	_, c := call(t, s.getCluster, http.MethodGet, "c", "")
+	_, vpc := call(t, s.getVPC, http.MethodGet, id, "")
+	if vpc["ownerKind"] != "cluster" || vpc["ownerId"] != c["uid"] {
+		t.Errorf("ownerKind %v, ownerId %v, want cluster and %v", vpc["ownerKind"], vpc["ownerId"], c["uid"])
+	}
+	if code, _ := call(t, s.getVPC, http.MethodGet, "vpc-c", ""); code != http.StatusNotFound {
+		t.Errorf("vpc-c: %d, want 404, as no VPC is named after its owner", code)
+	}
+
+	s.mu.Lock()
+	o := s.scopes[scope{"r", "p"}]
+	clusterKind.gone(o, o.clusters[at{id: "c"}])
+	delete(o.clusters, at{id: "c"})
+	s.mu.Unlock()
+	if len(o.vpcs) != 0 {
+		t.Fatalf("after the cluster went: %d VPCs, want none", len(o.vpcs))
+	}
+	clusterNamed(t, s, "c")
+	if again := vpcOf(t, s, "p", "c"); again == id {
+		t.Errorf("the cluster made again got the same VPC id %s", id)
 	}
 }

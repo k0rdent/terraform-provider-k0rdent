@@ -218,11 +218,14 @@ data %q "all" {
 			{
 				Config: config,
 				Check: resource.ComposeAggregateTestCheckFunc(
-					resource.TestCheckResourceAttr(vpcsAddr, "vpcs.0.id", "vpc-"+name),
+					// The id the platform generated, which the cluster reports.
+					resource.TestCheckResourceAttrPair(vpcsAddr, "vpcs.0.id", clusterType+".test", "vpc"),
 					resource.TestCheckResourceAttr(vpcsAddr, "vpcs.0.owner_kind", "cluster"),
 					resource.TestCheckResourceAttr(vpcsAddr, "vpcs.0.backend", "nico"),
 					// The default binding is always reported, never an empty list.
-					resource.TestCheckResourceAttrWith(vpcsAddr, "vpcs.0.security_groups.0", isDefaultGroupOf(project, "vpc-"+name)),
+					withVPCOf(clusterType+".test", func(vpc string) resource.TestCheckFunc {
+						return resource.TestCheckResourceAttrWith(vpcsAddr, "vpcs.0.security_groups.0", isDefaultGroupOf(project, vpc))
+					}),
 				),
 			},
 		}),
@@ -250,7 +253,7 @@ resource %q "test" {
 		Steps: stepsInProject(project, []resource.TestStep{
 			{
 				Config: config(1),
-				Check:  resource.TestCheckResourceAttr(clusterType+".test", "vpc", "vpc-"+name),
+				Check:  resource.TestMatchResourceAttr(clusterType+".test", "vpc", generatedVPCID),
 			},
 			{
 				Config: config(2),
@@ -768,14 +771,14 @@ func TestAccNetworkStopsOnAFailedOrUnrecognisedState(t *testing.T) {
 func TestAccNetworkRefusesToManageAClusterOwnedOne(t *testing.T) {
 	t.Parallel()
 	const cluster = "acc-owned-net"
-	owned := "vpc-" + cluster + "-net"
 
 	// Declared to match what the platform created, so that only the
-	// ownership guard can fail the second step.
+	// ownership guard can fail the second step. The network is named after
+	// the cluster's VPC, whose id is generated, so it's read from the cluster.
 	adoption := func(displayName string) string {
 		return clusterConfig(cluster, 1) + fmt.Sprintf(`
 resource %q "adopted" {
-  id           = %q
+  id           = "${%s.test.vpc}-net"
   display_name = %q
   evpn = {
     service_type = "l2vpn"
@@ -783,7 +786,7 @@ resource %q "adopted" {
   }
   depends_on = [%s.test]
 }
-`, networkType, owned, displayName, clusterType)
+`, networkType, clusterType, displayName, clusterType)
 	}
 
 	resource.Test(t, resource.TestCase{
@@ -795,10 +798,12 @@ resource %q "adopted" {
 				Config: clusterConfig(cluster, 1),
 			},
 			{
-				Config:             adoption("cluster network"),
-				ResourceName:       networkType + ".adopted",
-				ImportState:        true,
-				ImportStateId:      "us-texas-1/demo/" + owned,
+				Config:       adoption("cluster network"),
+				ResourceName: networkType + ".adopted",
+				ImportState:  true,
+				ImportStateIdFunc: func(s *terraform.State) (string, error) {
+					return "us-texas-1/demo/" + s.RootModule().Resources[clusterType+".test"].Primary.Attributes["vpc"] + "-net", nil
+				},
 				ImportStatePersist: true,
 				ImportStateVerify:  false,
 			},

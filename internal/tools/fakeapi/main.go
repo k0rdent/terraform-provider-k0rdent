@@ -232,6 +232,7 @@ func newHandler(s *state, secrets runSecrets, port string, shutdown func()) http
 	mux.HandleFunc("POST /_harness/regions/{region}/projects/{project}/credentials/{id}/{action}", secrets.owner(s.sshKeyHarness))
 	mux.HandleFunc("POST /_harness/regions/{region}/projects/{project}/clusters/{id}/endpoint/{action}", secrets.owner(s.clusterEndpointHarness))
 	mux.HandleFunc("POST /_harness/regions/{region}/projects/{project}/vpcs/{id}/drop", secrets.owner(s.dropVPCHarness))
+	mux.HandleFunc("GET /_harness/regions/{region}/projects/{project}/owners/{kind}/{id}/vpc", secrets.owner(s.ownedVPCHarness))
 	counts := newRequestCounts()
 	mux.HandleFunc("GET /_harness/requests", secrets.owner(counts.serve))
 	s.routes(mux, secrets.auth)
@@ -590,11 +591,11 @@ func seedLeftoverCluster(s *state) {
 		o = newObjects(sc)
 		s.scopes[sc] = o
 	}
-	o.vpcForOwner("cluster", leftover, uidFor(o.scope, "cluster", leftover))
-	o.networks[at{id: "vpc-" + leftover + "-ib"}] = &fakeNetwork{
-		id: "vpc-" + leftover + "-ib", uid: o.newUID("network", leftover+"-ib"),
+	v := o.vpcForOwner("cluster", leftover, uidFor(o.scope, "cluster", leftover))
+	o.networks[at{id: v.id + "-ib"}] = &fakeNetwork{
+		id: v.id + "-ib", uid: o.newUID("network", leftover+"-ib"),
 		kind:      "infiniband",
-		clusterID: leftover, vpc: ufoCRName("vpc-" + leftover), schemaEntryID: "cluster-ib",
+		clusterID: leftover, vpc: ufoCRName(v.id), schemaEntryID: "cluster-ib",
 		state: "active", displayName: ptr("cluster infiniband network"),
 	}
 }
@@ -2103,6 +2104,24 @@ func (s *state) dropVPCHarness(w http.ResponseWriter, r *http.Request) {
 	o.dropOwnerNetwork(id)
 	o.dropVPC(id)
 	w.WriteHeader(http.StatusNoContent)
+}
+
+// ownedVPCHarness answers the id of the VPC an owner's workflow made, as
+// {"id": ...}, without moving any row a step. The id is generated, so a test
+// that needs it outside Terraform asks here rather than spelling it. {kind}
+// is `cluster` or `instance_group`, as a VPC's `ownerKind` says.
+func (s *state) ownedVPCHarness(w http.ResponseWriter, r *http.Request) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	o := s.in(r)
+	kind, owner := r.PathValue("kind"), r.PathValue("id")
+	for _, v := range o.vpcs {
+		if v.ownerKind == kind && v.owner == owner {
+			writeJSON(w, http.StatusOK, map[string]any{"id": v.id})
+			return
+		}
+	}
+	http.Error(w, "no VPC is owned by that "+kind, http.StatusNotFound)
 }
 
 // ---------------------------------------------------------------------------

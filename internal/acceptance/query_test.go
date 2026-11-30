@@ -108,14 +108,14 @@ resource %[9]q "seed" {
 
 resource %[10]q "seed" {
   id           = "acc-query-peer"
-  vpc          = "vpc-acc-query-cluster"
+  vpc          = %[4]s.seed.vpc
   remote_vpc   = "/v1/regions/us-texas-1/projects/other/networking/vpcs/vpc-inference"
   display_name = "Query peering"
   depends_on   = [%[4]s.seed]
 }
 
 resource %[11]q "seed" {
-  vpc             = "vpc-acc-query-cluster"
+  vpc             = %[4]s.seed.vpc
   security_groups = [%[9]s.seed.id]
   depends_on      = [%[4]s.seed]
 }

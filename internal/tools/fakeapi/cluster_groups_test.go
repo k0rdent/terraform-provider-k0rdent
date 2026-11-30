@@ -80,7 +80,7 @@ func TestClusterGroupRefusals(t *testing.T) {
 	// A VPC's default group, which a cluster may not name.
 	call(t, s.createCluster, http.MethodPost, "",
 		`{"id":"other","clusterType":"/v1/regions/r/compute/cluster-types/gpu-training"}`)
-	otherDefault := defaultGroupOf(t, s, "vpc-other")
+	otherDefault := defaultGroupOf(t, s, vpcOf(t, s, "p", "other"))
 
 	many := make([]string, 17)
 	for i := range many {

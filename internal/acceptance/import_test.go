@@ -2,6 +2,7 @@ package acceptance
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"os"
@@ -70,6 +71,9 @@ type importCase struct {
 	// project, when set, is a project of the case's own, which ownProject
 	// makes. A binding lists every security group in its project.
 	project string
+	// identityExprs says identity's values are HCL expressions, written
+	// as they are, rather than strings to quote.
+	identityExprs bool
 }
 
 func (c importCase) addr() string { return c.resourceType + ".test" }
@@ -99,10 +103,20 @@ func (c importCase) identityHCL() string {
 	sort.Strings(keys)
 	var b strings.Builder
 	for _, k := range keys {
+		if c.identityExprs {
+			fmt.Fprintf(&b, "    %s = %s\n", k, c.identity[k])
+			continue
+		}
 		fmt.Fprintf(&b, "    %s = %q\n", k, c.identity[k])
 	}
 	return b.String()
 }
+
+// lateVariable is a configuration variable whose value is read when the
+// step that uses it runs, not when the test case is built.
+type lateVariable func() string
+
+func (v lateVariable) MarshalJSON() ([]byte, error) { return json.Marshal(v()) }
 
 func (c importCase) adoption() string {
 	return c.adopted() + fmt.Sprintf(`
@@ -121,6 +135,10 @@ import {
 func (c importCase) run(t *testing.T) {
 	t.Helper()
 	adoptedAddr := c.resourceType + ".adopted"
+	project := ""
+	if c.project != "" {
+		project = ownProject(t, c.project)
+	}
 
 	// An id the platform makes is known only once the first step has made
 	// it, so a case that names one through fromState reads it from that
@@ -155,17 +173,24 @@ func (c importCase) run(t *testing.T) {
 			created = rs.Primary.Attributes
 			return nil
 		}
-		dir := t.TempDir()
-		adoption.Config = ""
-		adoption.ConfigFile = func(config.TestStepConfigRequest) string {
-			late := c
-			_, late.identity = c.fromState(created)
-			path := filepath.Join(dir, "adoption.tf")
-			if err := os.WriteFile(path, []byte(late.adoption()), 0o600); err != nil {
-				t.Fatal(err)
-			}
-			return path
+		// The identity is known only once the first step has run, so each
+		// value is a variable whose value is read from that step's state
+		// when the step runs.
+		_, keys := c.fromState(map[string]string{})
+		late := c
+		late.identity, late.identityExprs = map[string]string{}, true
+		adoption.ConfigVariables = config.Variables{}
+		var declared strings.Builder
+		for k := range keys {
+			name := "identity_" + k
+			late.identity[k] = "var." + name
+			fmt.Fprintf(&declared, "variable %q {\n  type = string\n}\n", name)
+			adoption.ConfigVariables[name] = lateVariable(func() string {
+				_, identity := c.fromState(created)
+				return identity[k]
+			})
 		}
+		adoption.Config = late.adoption() + declared.String()
 	}
 
 	generate := resource.TestStep{
@@ -208,8 +233,8 @@ func (c importCase) run(t *testing.T) {
 		adoption,
 		{Config: c.adopted(), PlanOnly: true},
 	}
-	if c.project != "" {
-		steps = stepsInProject(ownProject(t, c.project), steps)
+	if project != "" {
+		steps = stepsInProject(project, steps)
 	}
 	resource.Test(t, resource.TestCase{
 		ProtoV6ProviderFactories: protoV6,
@@ -326,13 +351,15 @@ resource %q "test" {
 		peeringType: func() importCase {
 			const cluster, name = "acc-import-peer-owner", "to-inference"
 			const remote = "/v1/regions/us-texas-1/projects/other/networking/vpcs/vpc-inference"
-			identity := scoped(name)
-			identity["vpc"] = "vpc-" + cluster
 			return importCase{
 				config:       peeringConfig(cluster, name, remote),
 				resourceType: peeringType,
-				importID:     "us-texas-1/demo/vpc-" + cluster + "/" + name,
-				identity:     identity,
+				// The cluster's VPC id is generated, so it's read from state.
+				fromState: func(a map[string]string) (string, map[string]string) {
+					identity := scoped(name)
+					identity["vpc"] = a["vpc"]
+					return "us-texas-1/demo/" + a["vpc"] + "/" + name, identity
+				},
 				checkDestroy: resource.ComposeAggregateTestCheckFunc(
 					checkGone(peeringType, peeringPath),
 					checkGone(clusterType, clusterPath),
@@ -345,8 +372,7 @@ resource %q "test" {
 				project:      project,
 				config:       vpcBindingConfig(cluster, group, true),
 				resourceType: vpcBindingType,
-				importID:     "us-texas-1/" + project + "/vpc-" + cluster,
-				identity:     map[string]string{"region": "us-texas-1", "project": project, "vpc": "vpc-" + cluster},
+				fromState:    bindingFromState(project),
 				verifyBy:     "vpc",
 				checkDestroy: checkGone(clusterType, clusterPath),
 			}
@@ -678,9 +704,17 @@ func TestAccImportABindingAtItsDefault(t *testing.T) {
 		project:      project,
 		config:       vpcBindingConfig(cluster, group, false),
 		resourceType: vpcBindingType,
-		importID:     "us-texas-1/" + project + "/vpc-" + cluster,
-		identity:     map[string]string{"region": "us-texas-1", "project": project, "vpc": "vpc-" + cluster},
+		fromState:    bindingFromState(project),
 		verifyBy:     "vpc",
 		checkDestroy: checkGone(clusterType, clusterPath),
 	}.run(t)
+}
+
+// bindingFromState is a binding's import id and identity, from the VPC it
+// names in state: the cluster's VPC id is generated, so no literal can.
+func bindingFromState(project string) func(map[string]string) (string, map[string]string) {
+	return func(a map[string]string) (string, map[string]string) {
+		return "us-texas-1/" + project + "/" + a["vpc"],
+			map[string]string{"region": "us-texas-1", "project": project, "vpc": a["vpc"]}
+	}
 }

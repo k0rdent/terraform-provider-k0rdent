@@ -145,8 +145,12 @@ type invKind struct {
 	// importID is the import id, or nil when no start imports.
 	importID func(name string) string
 	pathOf   func(name string) string
-	changes  []invChange
-	starts   []invStart
+	// gone, when set, is the destroy check instead of pathOf's, for a kind
+	// whose path names an id only state knows, such as a VPC the platform
+	// generated.
+	gone    func(name string) resource.TestCheckFunc
+	changes []invChange
+	starts  []invStart
 	// replaceRefused is the refusal of a replacement from a start whose
 	// configuration can't make the new one.
 	replaceRefused map[invStart]*regexp.Regexp
@@ -336,9 +340,13 @@ func TestReplacementsFollowTheDocumentedRules(t *testing.T) {
 					if k.ownProject {
 						steps = stepsInProject(ownProject(t, name+"-project"), steps)
 					}
+					gone := checkGoneAt(k.pathOf(name))
+					if k.gone != nil {
+						gone = k.gone(name)
+					}
 					resource.Test(t, resource.TestCase{
 						ProtoV6ProviderFactories: protoV6,
-						CheckDestroy:             checkGoneAt(k.pathOf(name)),
+						CheckDestroy:             gone,
 						Steps:                    steps,
 					})
 				})
@@ -505,6 +513,23 @@ func clusterOutside(t *testing.T, name, display, want string) {
 }
 
 // checkGoneAt checks the fake no longer holds path, past the provider.
+// checkGoneFromState is checkGoneAt for each resource of resourceType in
+// the state the destroy started from, at the path pathOf builds from its
+// attributes. State that holds none checks nothing, as an empty path does.
+func checkGoneFromState(resourceType string, pathOf func(attrs map[string]string) string) resource.TestCheckFunc {
+	return func(state *terraform.State) error {
+		for name, rs := range state.RootModule().Resources {
+			if rs.Type != resourceType || strings.HasPrefix(name, "data.") {
+				continue
+			}
+			if err := checkGoneAt(pathOf(rs.Primary.Attributes))(state); err != nil {
+				return fmt.Errorf("%s: %w", name, err)
+			}
+		}
+		return nil
+	}
+}
+
 func checkGoneAt(path string) resource.TestCheckFunc {
 	return func(*terraform.State) error {
 		if path == "" {

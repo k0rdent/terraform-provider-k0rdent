@@ -28,14 +28,15 @@ func TestASecondCreateWithTheSameIDAnswers409AndMakesNothing(t *testing.T) {
 			if k.parent != nil {
 				k.parent(t, s)
 			}
-			if code, out := in(t, h.create, http.MethodPost, "r", "p", k.path, k.body); code != http.StatusCreated {
+			path := resolved(t, s, "p", k.path)
+			if code, out := in(t, h.create, http.MethodPost, "r", "p", path, k.body); code != http.StatusCreated {
 				t.Fatalf("first create: %d %v", code, out)
 			}
-			code, out := in(t, h.create, http.MethodPost, "r", "p", k.path, k.body)
+			code, out := in(t, h.create, http.MethodPost, "r", "p", path, k.body)
 			if code != http.StatusConflict || !strings.Contains(errorMessage(out), "already exists") {
 				t.Errorf("second create: %d %v, want 409 already exists", code, out)
 			}
-			if _, list := in(t, h.list, http.MethodGet, "r", "p", k.path, ""); listed(list, k.listKey) != 1 {
+			if _, list := in(t, h.list, http.MethodGet, "r", "p", path, ""); listed(list, k.listKey) != 1 {
 				t.Errorf("list after two creates: %v, want one", list)
 			}
 		})
@@ -54,10 +55,11 @@ func TestACreatesTagsReadBack(t *testing.T) {
 			if k.parent != nil {
 				k.parent(t, s)
 			}
-			if code, out := in(t, h.create, http.MethodPost, "r", "p", k.path, body); code != http.StatusCreated {
+			path := resolved(t, s, "p", k.path)
+			if code, out := in(t, h.create, http.MethodPost, "r", "p", path, body); code != http.StatusCreated {
 				t.Fatalf("create: %d %v", code, out)
 			}
-			_, out := in(t, h.get, http.MethodGet, "r", "p", withID(k.path, "x"), "")
+			_, out := in(t, h.get, http.MethodGet, "r", "p", withID(path, "x"), "")
 			tags, ok := out["tags"].(map[string]any)
 			if !ok || tags["terraform-provider-k0rdent/create-token"] != "t1" {
 				t.Errorf("tags read back = %v, want the one sent", out["tags"])

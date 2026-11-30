@@ -67,16 +67,16 @@ egress {
 		// name is a block to add.
 		edits []edit
 	}{
-		{"network", "acc-owned-obj-net", networkType, "vpc-acc-owned-obj-net-net", "networks/", "us-texas-1/demo/",
+		{"network", "acc-owned-obj-net", networkType, ownedVPCToken + "-net", "networks/", "us-texas-1/demo/",
 			map[string]string{"display_name": `"cluster network"`, "evpn": `{ service_type = "l2vpn", vlan_id = "4002" }`},
 			"", `timeouts { update = "5m" }`, attrs},
 		// Its first apply after the import records `allocate_gateway`.
-		{"subnet", "acc-owned-obj-sub", subnetType, "vpc-acc-owned-obj-sub-net-sub",
-			"networks/vpc-acc-owned-obj-sub-net/subnets/", "us-texas-1/demo/vpc-acc-owned-obj-sub-net/",
-			map[string]string{"display_name": `"cluster subnet"`, "network": `"vpc-acc-owned-obj-sub-net"`,
+		{"subnet", "acc-owned-obj-sub", subnetType, ownedVPCToken + "-net-sub",
+			"networks/" + ownedVPCToken + "-net/subnets/", "us-texas-1/demo/" + ownedVPCToken + "-net/",
+			map[string]string{"display_name": `"cluster subnet"`, "network": `"` + ownedVPCToken + `-net"`,
 				"address_pool": `"pool-routable"`, "prefix_length": "24"}, "", "", nil},
 		{"security group", "acc-owned-obj-sg", securityGroupType, "", "security-groups/", "us-texas-1/demo/",
-			map[string]string{"display_name": `"Default (vpc-acc-owned-obj-sg)"`}, sgRules, `timeouts { update = "5m" }`,
+			map[string]string{"display_name": `"Default (` + ownedVPCToken + `)"`}, sgRules, `timeouts { update = "5m" }`,
 			append(attrs, edit{"ingress", rule("ingress")}, edit{"egress", rule("egress")})},
 	} {
 		t.Run(tc.kind, func(t *testing.T) {
@@ -87,7 +87,15 @@ egress {
 				t.Fatalf("the cluster's create failed:\n%s", out)
 			}
 			t.Cleanup(func() { c.run("destroy", "-auto-approve", "-refresh=false") })
+			// The cluster's VPC id is generated, so the rows name it by a
+			// token, filled in now that the cluster has made it.
+			vpc := clusterVPC(t, "demo", tc.cluster)
+			fill := func(v string) string { return strings.ReplaceAll(v, ownedVPCToken, vpc) }
+			tc.id, tc.under, tc.importUnder = fill(tc.id), fill(tc.under), fill(tc.importUnder)
 			id, held := tc.id, maps.Clone(tc.attrs)
+			for k, v := range held {
+				held[k] = fill(v)
+			}
 			if id == "" {
 				id = defaultGroupID(t, tc.cluster)
 				held["description"] = fmt.Sprintf("%q", storedDescription(t, id))
@@ -209,6 +217,10 @@ func readStored(t *testing.T, path string, into any) {
 	}
 }
 
+// ownedVPCToken stands for a cluster's generated VPC id in a row written
+// before the cluster exists.
+const ownedVPCToken = "<cluster vpc>"
+
 // defaultGroupID reads the id of the cluster's VPC's default security group,
 // which the platform generates.
 func defaultGroupID(t *testing.T, cluster string) string {
@@ -216,7 +228,7 @@ func defaultGroupID(t *testing.T, cluster string) string {
 	var v struct {
 		SecurityGroups []string `json:"securityGroups"`
 	}
-	readStored(t, "/v1/regions/us-texas-1/projects/demo/networking/vpcs/vpc-"+cluster, &v)
+	readStored(t, "/v1/regions/us-texas-1/projects/demo/networking/vpcs/"+clusterVPC(t, "demo", cluster), &v)
 	if len(v.SecurityGroups) != 1 {
 		t.Fatalf("the VPC has groups %v, want one", v.SecurityGroups)
 	}
@@ -242,13 +254,13 @@ func TestAccAPlatformOwnedNetworkNotInStateFailsAtPlan(t *testing.T) {
 		skipTest(t, "the CLI sequence runs on unix")
 	}
 	const cluster = "acc-owned-unheld"
-	id := "vpc-" + cluster + "-net"
 	c := newCLIRun(t)
 	c.write(clusterConfig(cluster, 1))
 	if out, ok := c.run("apply", "-auto-approve"); !ok {
 		t.Fatalf("the cluster's create failed:\n%s", out)
 	}
 	t.Cleanup(func() { c.run("destroy", "-auto-approve", "-refresh=false") })
+	id := clusterVPC(t, "demo", cluster) + "-net"
 	c.write(clusterConfig(cluster, 1) + fmt.Sprintf(`
 resource %q "adopted" {
   id   = %q

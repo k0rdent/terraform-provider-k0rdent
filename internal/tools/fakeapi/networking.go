@@ -2,6 +2,7 @@ package main
 
 import (
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
 	"net/http"
@@ -83,8 +84,13 @@ type fakeVPC struct {
 // vpcForOwner is how a VPC comes into being. There is no create operation: the
 // cluster and instance-group workflows make one, which is exactly why
 // the provider exposes VPCs as a data source and not a resource.
-func (o *objects) vpcForOwner(ownerKind, ownerID, ownerUID string) {
-	vpc := "vpc-" + ownerID
+//
+// The id is generated, as API v1.3.0 generates it, and never carries the
+// owner's id: the owner is linked only by `ownerKind` and `ownerId`, the
+// owner's uid. A provider or a test that built `vpc-<cluster id>` would pass
+// against a fake that named it so and fail on a platform. See vpcIDFor.
+func (o *objects) vpcForOwner(ownerKind, ownerID, ownerUID string) *fakeVPC {
+	vpc := vpcIDFor(ownerKind, ownerUID)
 	// The fabric backend, which used to be the constant "nico" for every VPC.
 	// Only a `nico` VPC can carry security groups, the provider has a dedicated
 	// 409 handler that says so, and with one backend in the fake that handler
@@ -122,16 +128,56 @@ func (o *objects) vpcForOwner(ownerKind, ownerID, ownerUID string) {
 
 	// The contract: "Only VPCs on the `nico` fabric backend get one."
 	if backend != "nico" {
-		return
+		return v
 	}
 	g := defaultGroup(v, prefixes)
 	if g == nil {
-		return
+		return v
 	}
 	g.uid = o.newUID("security group", g.id)
 	o.groupsSec[at{id: g.id}] = g
 	v.defaultGroup = g.id
 	v.securityGroups = []string{g.id}
+	return v
+}
+
+// vpcIDFor is the id of the VPC an owner's workflow makes: `vpc-` and 26
+// characters of lowercase Crockford base32, the form API v1.3.0 answers on
+// kind (`vpc-4xgsy7236e8rp8epvwrn18tbxr`). The platform's is random. This one
+// is a hash of the owner's uid, so a run reads the same id every time, and an
+// owner made again under the same id, which gets a new uid, gets a new VPC.
+func vpcIDFor(ownerKind, ownerUID string) string {
+	const alphabet = "0123456789abcdefghjkmnpqrstvwxyz"
+	sum := sha256.Sum256([]byte(ownerKind + "/" + ownerUID))
+	// 26 characters of 5 bits each take 130 bits, read off the hash's first
+	// 17 bytes.
+	out := make([]byte, 26)
+	for i := range out {
+		bit := i * 5
+		v := (uint16(sum[bit/8])<<8 | uint16(sum[bit/8+1])) >> (11 - bit%8) & 0x1f
+		out[i] = alphabet[v]
+	}
+	return "vpc-" + string(out)
+}
+
+// vpcOwnedBy is the VPC an owner's workflow made, found the way the platform
+// links them: by `ownerKind` and the owner's uid. It's nil when there is none.
+func (o *objects) vpcOwnedBy(ownerKind, ownerUID string) *fakeVPC {
+	for _, v := range o.vpcs {
+		if v.ownerKind == ownerKind && v.ownerUID == ownerUID {
+			return v
+		}
+	}
+	return nil
+}
+
+// dropOwnedVPC takes away an owner's VPC, with the network, subnet and default
+// group its workflow made. The caller holds s.mu.
+func (o *objects) dropOwnedVPC(ownerKind, ownerUID string) {
+	if v := o.vpcOwnedBy(ownerKind, ownerUID); v != nil {
+		o.dropOwnerNetwork(v.id)
+		o.dropVPC(v.id)
+	}
 }
 
 // maxDefaultGroupPrefixes is the most distinct subnet prefixes a default

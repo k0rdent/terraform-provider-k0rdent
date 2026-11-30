@@ -3,6 +3,8 @@ package acceptance
 import (
 	"fmt"
 	"regexp"
+
+	"github.com/hashicorp/terraform-plugin-testing/helper/resource"
 )
 
 // The rows for each kind, written from its resource doc. A row's rule is the
@@ -292,14 +294,16 @@ resource %[1]q "other" {
 			base: func(name string) block {
 				return block{
 					"id":           q("id", name),
-					"vpc":          q("vpc", "vpc-"+name+"-owner"),
+					"vpc":          fmt.Sprintf("vpc = %s.test.vpc", clusterType),
 					"remote_vpc":   q("remote_vpc", "/v1/regions/us-texas-1/projects/other/networking/vpcs/vpc-inference"),
 					"display_name": q("display_name", "inv"),
 					"depends_on":   fmt.Sprintf("depends_on = [%s.test]", clusterType),
 				}
 			},
-			pathOf: func(name string) string {
-				return peeringPath(map[string]string{"region": "us-texas-1", "project": "demo", "vpc": "vpc-" + name + "-owner", "id": name})
+			// The owner's VPC id is generated, so only state can name the path.
+			pathOf: func(string) string { return "" },
+			gone: func(string) resource.TestCheckFunc {
+				return checkGoneFromState(peeringType, peeringPath)
 			},
 			changes: append(scopeRows(`id = "acc-inv-renamed"`),
 				invChange{label: "description", attr: "description", rule: replaces, edit: set("description", q("description", "renamed"))},
@@ -338,7 +342,7 @@ resource %q "test" {
 			},
 			base: func(name string) block {
 				return block{
-					"vpc":             q("vpc", "vpc-"+name+"-owner"),
+					"vpc":             fmt.Sprintf("vpc = %s.test.vpc", clusterType),
 					"security_groups": fmt.Sprintf("security_groups = [%s.test.id]", securityGroupType),
 					"depends_on":      fmt.Sprintf("depends_on = [%s.test]", clusterType),
 				}

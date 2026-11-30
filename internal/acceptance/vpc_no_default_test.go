@@ -48,14 +48,15 @@ func TestAccABindingOnAVPCWithNoDefaultGroupDestroysInOneRun(t *testing.T) {
 		t.Fatalf("the apply failed:\n%s", out)
 	}
 	// The VPC isn't known until the cluster exists, so only the apply can say.
+	vpc := clusterVPC(t, project, cluster)
 	mustSay(t, "the apply", out, "This binding can't be taken off the VPC later",
-		`"vpc-`+cluster+`" has no default security group to fall back to`)
+		`"`+vpc+`" has no default security group to fall back to`)
 
 	if out, ok = c.run("plan", "-detailed-exitcode"); !ok {
 		t.Errorf("the plan after the apply isn't empty:\n%s", out)
 	}
 
-	vpcPath := vpcAPIPath(project, "vpc-"+cluster)
+	vpcPath := vpcAPIPath(project, vpc)
 	written, err := fakeServed(http.MethodPost, vpcPath)
 	if err != nil {
 		t.Fatal(err)
@@ -123,7 +124,7 @@ resource %q "test" {
 	if out, ok := c.run("apply", "-auto-approve"); !ok {
 		t.Fatalf("the apply failed:\n%s", out)
 	}
-	vpc := "vpc-" + cluster
+	vpc := clusterVPC(t, "demo", cluster)
 	if err := postFake("/v1/regions/us-texas-1/projects/demo/networking/vpcs/"+vpc,
 		`{"securityGroups":["`+group+`"]}`); err != nil {
 		t.Fatal(err)
@@ -167,10 +168,10 @@ func TestAccAPlanWarnsBeforeBindingAVPCWithNoDefaultGroup(t *testing.T) {
 			}
 			c.write(inProject(project, clusterConfig(tc.cluster, 1)+securityGroupConfig(group, false)+fmt.Sprintf(`
 resource %q "test" {
-  vpc             = "vpc-%s"
+  vpc             = %s.test.vpc
   security_groups = [%s.test.id]
 }
-`, vpcBindingType, tc.cluster, securityGroupType)))
+`, vpcBindingType, clusterType, securityGroupType)))
 			out, ok := c.run("plan")
 			if !ok {
 				t.Fatalf("the plan failed:\n%s", out)
@@ -191,13 +192,13 @@ func TestAccAnEmptyBindingOnAVPCWithNoDefaultGroupFailsAtPlan(t *testing.T) {
 		skipTest(t, "the CLI sequence runs on unix")
 	}
 	const refusal = "This VPC can't take an empty list"
-	binding := func(cluster, groups string) string {
+	binding := func(groups string) string {
 		return fmt.Sprintf(`
 resource %q "test" {
-  vpc             = "vpc-%s"
+  vpc             = %s.test.vpc
   security_groups = [%s]
 }
-`, vpcBindingType, cluster, groups)
+`, vpcBindingType, clusterType, groups)
 	}
 	for _, tc := range []struct {
 		cluster string
@@ -221,23 +222,24 @@ resource %q "test" {
 				t.Fatalf("the apply failed:\n%s", out)
 			}
 			if tc.first != "" {
-				c.write(inProject(project, base+binding(tc.cluster, tc.first)))
+				c.write(inProject(project, base+binding(tc.first)))
 				if out, ok := c.run("apply", "-auto-approve"); !ok {
 					t.Fatalf("the apply of the first binding failed:\n%s", out)
 				}
 			}
-			vpcPath := vpcAPIPath(project, "vpc-"+tc.cluster)
+			vpc := clusterVPC(t, project, tc.cluster)
+			vpcPath := vpcAPIPath(project, vpc)
 			written, err := fakeServed(http.MethodPost, vpcPath)
 			if err != nil {
 				t.Fatal(err)
 			}
-			c.write(inProject(project, base+binding(tc.cluster, "")))
+			c.write(inProject(project, base+binding("")))
 			out, ok := c.run("plan", "-out", "empty.tfplan")
 			if refused := !ok && strings.Contains(strings.Join(strings.Fields(out), " "), refusal); refused != tc.refuses {
 				t.Fatalf("the plan refused %v, want %v:\n%s", refused, tc.refuses, out)
 			}
 			if tc.refuses {
-				mustSay(t, "the plan", out, `"vpc-`+tc.cluster+`" has no default security group`)
+				mustSay(t, "the plan", out, `"`+vpc+`" has no default security group`)
 				if after, err := fakeServed(http.MethodPost, vpcPath); err != nil || after != written {
 					t.Errorf("the plan wrote the VPC's binding %d times, want none: %v", after-written, err)
 				}

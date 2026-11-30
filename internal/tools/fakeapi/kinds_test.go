@@ -157,7 +157,8 @@ func TestACreateInADeletingProjectAnswersAsRecorded(t *testing.T) {
 			// holding a cluster can't be deleted through the API.
 			s.global().projects[at{id: "p"}].status = "deleting"
 
-			code, body := rawCall(t, h.create, http.MethodPost, "p", k.path, k.body)
+			path := resolved(t, s, "p", k.path)
+			code, body := rawCall(t, h.create, http.MethodPost, "p", path, k.body)
 			want, refused := liveDeletingProject[k.name]
 			switch {
 			case refused && (code != http.StatusConflict || body != want):
@@ -169,7 +170,7 @@ func TestACreateInADeletingProjectAnswersAsRecorded(t *testing.T) {
 			if !refused {
 				made = 1
 			}
-			if _, list := in(t, h.list, http.MethodGet, "r", "p", k.path, ""); listed(list, k.listKey) != made {
+			if _, list := in(t, h.list, http.MethodGet, "r", "p", path, ""); listed(list, k.listKey) != made {
 				t.Errorf("listed after the create: %v, want %d", list, made)
 			}
 		})
@@ -268,9 +269,10 @@ func TestAChildUnderAParentNotTakingChildrenIs409InUse(t *testing.T) {
 	s.scopes[scope{"r", "p"}].networks[at{id: "n"}].state = "deleting"
 
 	clusterInP(t, s)
-	settleIn(t, s.getVPC, "p", map[string]string{"id": "vpc-c"})
+	vpc := vpcOf(t, s, "p", "c")
+	settleIn(t, s.getVPC, "p", map[string]string{"id": vpc})
 	// Rebinding the VPC's groups leaves it `updating` until it settles.
-	if code, out := in(t, s.setVPCSecurityGroups, http.MethodPost, "r", "p", map[string]string{"id": "vpc-c"},
+	if code, out := in(t, s.setVPCSecurityGroups, http.MethodPost, "r", "p", map[string]string{"id": vpc},
 		`{"securityGroups":[]}`); code != http.StatusAccepted {
 		t.Fatalf("binding: %d %v", code, out)
 	}
@@ -284,7 +286,7 @@ func TestAChildUnderAParentNotTakingChildrenIs409InUse(t *testing.T) {
 	}{
 		"subnet in a deleting network": {s.createSubnet, map[string]string{"networkId": "n"},
 			`{"id":"x","addressPool":"tenant","prefixLength":24}`, s.listSubnets, "subnets"},
-		"peering on an updating VPC": {s.createVPCPeering, map[string]string{"vpcId": "vpc-c"},
+		"peering on an updating VPC": {s.createVPCPeering, map[string]string{"vpcId": vpc},
 			`{"id":"x","remoteVpc":"/v1/regions/r/projects/elsewhere/networking/vpcs/vpc-elsewhere"}`, s.listVPCPeerings, "peerings"},
 	} {
 		code, out := in(t, c.h, http.MethodPost, "r", "p", c.path, c.body)
@@ -320,7 +322,7 @@ func TestSubnetsGroupsAndPeeringsTearDownLikeThePlatform(t *testing.T) {
 			`{"id":"x","addressPool":"tenant","prefixLength":24}`, http.StatusConflict},
 		"security group": {s.createSecurityGroup, s.getSecurityGroup, s.deleteSecurityGroup, nil,
 			`{` + oneRule + `,"id":"x"}`, http.StatusNoContent},
-		"peering": {s.createVPCPeering, s.getVPCPeering, s.deleteVPCPeering, map[string]string{"vpcId": "vpc-c"},
+		"peering": {s.createVPCPeering, s.getVPCPeering, s.deleteVPCPeering, map[string]string{"vpcId": vpcOf(t, s, "p", "c")},
 			`{"id":"x","remoteVpc":"/v1/regions/r/projects/elsewhere/networking/vpcs/vpc-elsewhere"}`, http.StatusConflict},
 	} {
 		x := withID(k.path, "x")
@@ -384,7 +386,7 @@ func TestAnswersDontDependOnMapOrder(t *testing.T) {
 		if _, out := in(t, s.getInstanceGroup, http.MethodGet, "r", "p", map[string]string{"id": "g"}, ""); !slices.IsSorted(pools(out, "nodePool")) {
 			t.Fatalf("group pools %v", pools(out, "nodePool"))
 		}
-		_, out := in(t, s.createVPCPeering, http.MethodPost, "r", "p", map[string]string{"vpcId": "vpc-c"},
+		_, out := in(t, s.createVPCPeering, http.MethodPost, "r", "p", map[string]string{"vpcId": vpcOf(t, s, "p", "c")},
 			`{"remoteVpc":"/v1/regions/r/projects/elsewhere/networking/vpcs/v","region":"r","projectId":"p","localVpc":"l","state":"s","selfLink":"x"}`)
 		if !strings.HasPrefix(errorMessage(out), "selfLink ") {
 			t.Fatalf("server-owned fields refused as %q, want selfLink first", errorMessage(out))
@@ -512,10 +514,11 @@ func TestASecondDeleteAnswersAsRecorded(t *testing.T) {
 			if k.parent != nil {
 				k.parent(t, s)
 			}
-			if code, out := in(t, h.create, http.MethodPost, "r", "p", k.path, k.body); code != http.StatusCreated {
+			path := resolved(t, s, "p", k.path)
+			if code, out := in(t, h.create, http.MethodPost, "r", "p", path, k.body); code != http.StatusCreated {
 				t.Fatalf("create: %d %v", code, out)
 			}
-			x := withID(k.path, "x")
+			x := withID(path, "x")
 			settleIn(t, h.get, "p", x)
 			if code, body := rawCall(t, h.del, http.MethodDelete, "p", x, ""); code != http.StatusNoContent {
 				t.Fatalf("first delete: %d %s", code, body)
@@ -580,11 +583,12 @@ func TestAGroupAVPCCarriesIsNotDeleted(t *testing.T) {
 		t.Fatalf("group: %d %v", code, out)
 	}
 	settleIn(t, s.getSecurityGroup, "p", map[string]string{"id": "psg"})
-	if code, out := in(t, s.setVPCSecurityGroups, http.MethodPost, "r", "p", map[string]string{"id": "vpc-c"},
+	vpc := vpcOf(t, s, "p", "c")
+	if code, out := in(t, s.setVPCSecurityGroups, http.MethodPost, "r", "p", map[string]string{"id": vpc},
 		`{"securityGroups":["psg"]}`); code != http.StatusAccepted {
 		t.Fatalf("binding: %d %v", code, out)
 	}
-	message := "conflict: security group \\\"psg\\\" is attached to: vpc vpc-c \u2014 detach it before deleting"
+	message := "conflict: security group \\\"psg\\\" is attached to: vpc " + vpc + " \u2014 detach it before deleting"
 	want := `{"error":{"code":409,"message":"` + message + `","requestId":"fake-request-id","details":[{"reason":"CONFLICT_IN_USE","message":"` + message + `"}]}}`
 	if code, body := rawCall(t, s.deleteSecurityGroup, http.MethodDelete, "p", map[string]string{"id": "psg"}, ""); code != http.StatusConflict || body != want {
 		t.Errorf("delete: %d\n got %s\nwant %s", code, body, want)

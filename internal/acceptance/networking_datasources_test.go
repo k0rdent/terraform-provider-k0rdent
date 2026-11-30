@@ -114,11 +114,15 @@ data %q "read" {
 				resource.TestCheckResourceAttr(securityGroupDataAddr, "egress.0.destination_prefix", "0.0.0.0/0"),
 
 				resource.TestCheckResourceAttr(defaultGroupDataAddr, "owner_kind", "vpc"),
-				resource.TestCheckResourceAttrWith(defaultGroupDataAddr, "owner_id", isUIDOf("demo", "vpc-"+cluster)),
-				resource.TestCheckResourceAttrWith(defaultGroupDataAddr, "id", isDefaultGroupOf("demo", "vpc-"+cluster)),
-				resource.TestMatchResourceAttr(defaultGroupDataAddr, "id", regexp.MustCompile(`^vpc-`+cluster+`-[0-9a-f]{8}-default$`)),
-				resource.TestCheckResourceAttr(defaultGroupDataAddr, "display_name", "Default (vpc-"+cluster+")"),
-				resource.TestMatchResourceAttr(defaultGroupDataAddr, "description", regexp.MustCompile(`^Platform-managed default security group for VPC vpc-`+cluster+`\. `)),
+				withVPCOf(clusterType+".test", func(vpc string) resource.TestCheckFunc {
+					return resource.ComposeAggregateTestCheckFunc(
+						resource.TestCheckResourceAttrWith(defaultGroupDataAddr, "owner_id", isUIDOf("demo", vpc)),
+						resource.TestCheckResourceAttrWith(defaultGroupDataAddr, "id", isDefaultGroupOf("demo", vpc)),
+						resource.TestMatchResourceAttr(defaultGroupDataAddr, "id", regexp.MustCompile(`^`+vpc+`-[0-9a-f]{8}-default$`)),
+						resource.TestCheckResourceAttr(defaultGroupDataAddr, "display_name", "Default ("+vpc+")"),
+						resource.TestMatchResourceAttr(defaultGroupDataAddr, "description", regexp.MustCompile(`^Platform-managed default security group for VPC `+vpc+`\. `)),
+					)
+				}),
 				// The fake's VPC has one subnet prefix: a permit from it to
 				// itself each way, and no allow-all egress.
 				resource.TestCheckResourceAttr(defaultGroupDataAddr, "rule_count", "2"),
@@ -176,10 +180,10 @@ func TestAccVPCPeeringDataSource(t *testing.T) {
 			Config: peeringConfig(cluster, name, remote) + fmt.Sprintf(`
 data %q "read" {
   id         = %q
-  vpc        = "vpc-%s"
+  vpc        = %s.test.vpc
   depends_on = [%s.test]
 }
-`, peeringType, name, cluster, peeringType),
+`, peeringType, name, clusterType, peeringType),
 			Check: resource.ComposeAggregateTestCheckFunc(
 				resource.TestCheckResourceAttr(peeringDataAddr, "state", "active"),
 				resource.TestCheckResourceAttr(peeringDataAddr, "remote_vpc", remote),

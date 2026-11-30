@@ -59,8 +59,7 @@ var (
 		rows:    func(o *objects) table[*cluster] { return o.clusters },
 		advance: (*objects).advance,
 		gone: func(o *objects, c *cluster) {
-			o.dropOwnerNetwork("vpc-" + c.id)
-			o.dropVPC("vpc-" + c.id)
+			o.dropOwnedVPC("cluster", c.uid)
 		},
 		duplicate: alreadyExists("cluster", ""),
 	}
@@ -79,8 +78,7 @@ var (
 		rows:          func(o *objects) table[*instanceGroup] { return o.groups },
 		advance:       advanceGroup,
 		gone: func(o *objects, g *instanceGroup) {
-			o.dropOwnerNetwork("vpc-" + g.id)
-			o.dropVPC("vpc-" + g.id)
+			o.dropOwnedVPC("instance_group", g.uid)
 			o.release(g)
 		},
 		duplicate: alreadyExists("instance group", ""),

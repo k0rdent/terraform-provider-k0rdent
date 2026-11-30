@@ -11,7 +11,7 @@ import (
 func TestAMarkedPeeringLosesItsVPCLockOnce(t *testing.T) {
 	s := newState()
 	clusterInP(t, s)
-	vpc := map[string]string{"vpcId": "vpc-c"}
+	vpc := map[string]string{"vpcId": vpcOf(t, s, "p", "c")}
 	const marked = `{"id":"p-` + vpcLockLostMarker + `","remoteVpc":"/v1/regions/r/projects/elsewhere/networking/vpcs/vpc-elsewhere"}`
 
 	code, out := in(t, s.createVPCPeering, http.MethodPost, "r", "p", vpc, marked)
