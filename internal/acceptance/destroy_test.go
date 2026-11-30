@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -169,6 +170,66 @@ func clusterVPC(t *testing.T, project, cluster string) string {
 		t.Fatal(err)
 	}
 	return id
+}
+
+// vpcNetwork finds the network and subnet a VPC's workflow made in project
+// from the networks the API lists: the network attaching to the VPC with its
+// schema entry, and the subnet in it. Their ids are generated apart from the
+// VPC's, so nothing can derive them.
+func vpcNetwork(t *testing.T, project, vpc string) (network, subnet string) {
+	t.Helper()
+	// A network names the VPC it attaches to by the VPC's ufoCrName.
+	status, body, err := readFake("/v1/regions/us-texas-1/projects/" + project + "/networking/vpcs/" + vpc)
+	var v struct {
+		UfoCrName string `json:"ufoCrName"`
+	}
+	if err != nil || status != http.StatusOK || json.Unmarshal(body, &v) != nil || v.UfoCrName == "" {
+		t.Fatalf("reading VPC %s in %s: %d %v %s", vpc, project, status, err, body)
+	}
+	path := "/v1/regions/us-texas-1/projects/" + project + "/networking/networks?pageSize=500"
+	for {
+		network, subnet, next := vpcNetworkPage(t, path, v.UfoCrName)
+		if network != "" {
+			return network, subnet
+		}
+		if next == "" {
+			t.Fatalf("VPC %s has no network and subnet from its workflow in %s", vpc, project)
+		}
+		path = "/v1/regions/us-texas-1/projects/" + project + "/networking/networks?pageSize=500&pageToken=" + url.QueryEscape(next)
+	}
+}
+
+// vpcNetworkPage looks for the network attaching to the VPC whose ufoCrName
+// is crName in one page of networks, and answers the next page's token.
+func vpcNetworkPage(t *testing.T, path, crName string) (network, subnet, next string) {
+	t.Helper()
+	status, body, err := readFake(path)
+	var list struct {
+		NextPageToken string `json:"nextPageToken"`
+		Networks      []struct {
+			ID            string `json:"id"`
+			VPC           string `json:"vpc"`
+			SchemaEntryID string `json:"schemaEntryId"`
+			Subnets       []struct {
+				ID            string `json:"id"`
+				SchemaEntryID string `json:"schemaEntryId"`
+			} `json:"subnets"`
+		} `json:"networks"`
+	}
+	if err != nil || status != http.StatusOK || json.Unmarshal(body, &list) != nil {
+		t.Fatalf("listing %s: %d %v %s", path, status, err, body)
+	}
+	for _, n := range list.Networks {
+		if n.SchemaEntryID != "cluster-net" || n.VPC != crName {
+			continue
+		}
+		for _, sub := range n.Subnets {
+			if sub.SchemaEntryID == "cluster-subnet" {
+				return n.ID, sub.ID, ""
+			}
+		}
+	}
+	return "", "", list.NextPageToken
 }
 
 // withVPCOf runs the checks check builds for the VPC the resource at addr

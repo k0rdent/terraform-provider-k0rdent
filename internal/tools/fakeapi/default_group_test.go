@@ -85,11 +85,36 @@ func ownedVPC(t *testing.T, s *state, sc scope, ownerKind, owner string) string 
 	if uid == "" {
 		uid = uidFor(sc, ownerKind, owner)
 	}
-	v := o.vpcOwnedBy(ownerKind, uid)
+	v := o.vpcOwnedBy(ownerKind, uid, ownerVPCEntry)
 	if v == nil {
 		t.Fatalf("%s %s in %v owns no VPC", ownerKind, owner, sc)
 	}
 	return v.id
+}
+
+// ownedNetwork finds the network and subnet a VPC's workflow made from the
+// records the fake answers, by the VPC they attach to and their schema
+// entries, as a client finds them: their ids are generated apart from the
+// VPC's.
+func ownedNetwork(t *testing.T, s *state, sc scope, vpc string) (network, subnet string) {
+	t.Helper()
+	_, list := in(t, s.listNetworks, http.MethodGet, sc.region, sc.project, nil, "")
+	for _, row := range listOf(t, list["networks"]) {
+		n := object(t, row)
+		if n["vpc"] != ufoCRName(vpc) || n["schemaEntryId"] != "cluster-net" {
+			continue
+		}
+		network = fmt.Sprint(n["id"])
+		for _, sub := range listOf(t, n["subnets"]) {
+			if object(t, sub)["schemaEntryId"] == "cluster-subnet" {
+				subnet = fmt.Sprint(object(t, sub)["id"])
+			}
+		}
+	}
+	if network == "" || subnet == "" {
+		t.Fatalf("VPC %s has no network and subnet from its workflow in %v", vpc, list["networks"])
+	}
+	return network, subnet
 }
 
 // The k0rdent API v1.3.0-rc.3's answer for a VPC's default group with two
@@ -332,7 +357,7 @@ func TestAClusterTakesOnlyItsOwnSubnet(t *testing.T) {
 	s := newState()
 	clusterNamed(t, s, "c")
 	o := s.scopes[scope{"r", "p"}]
-	network := vpcOf(t, s, "p", "c") + "-net"
+	network, _ := ownedNetwork(t, s, scope{"r", "p"}, vpcOf(t, s, "p", "c"))
 	o.subnets[at{network, "mine"}] = &fakeSubnet{id: "mine", network: network, state: "active"}
 	s.mu.Lock()
 	clusterKind.gone(o, o.clusters[at{id: "c"}])
@@ -350,7 +375,7 @@ func TestAClusterTakesOnlyItsOwnSubnet(t *testing.T) {
 func TestATenantCantWriteToAClusterNetwork(t *testing.T) {
 	s := newState()
 	clusterNamed(t, s, "c")
-	network := vpcOf(t, s, "p", "c") + "-net"
+	network, subnet := ownedNetwork(t, s, scope{"r", "p"}, vpcOf(t, s, "p", "c"))
 	for name, tt := range map[string]struct {
 		h    http.HandlerFunc
 		verb string
@@ -360,7 +385,7 @@ func TestATenantCantWriteToAClusterNetwork(t *testing.T) {
 	}{
 		"create a subnet": {s.createSubnet, http.MethodPost, map[string]string{"networkId": network},
 			`{"id":"mine","addressPool":"/v1/regions/us-texas-1/networking/address-pools/tenant","prefixLength":28}`, "does not accept tenant subnets"},
-		"delete its subnet": {s.deleteSubnet, http.MethodDelete, map[string]string{"networkId": network, "id": network + "-sub"},
+		"delete its subnet": {s.deleteSubnet, http.MethodDelete, map[string]string{"networkId": network, "id": subnet},
 			"", "cannot be deleted by tenants"},
 		"update the network": {s.updateNetwork, http.MethodPatch, map[string]string{"id": network},
 			`{"description":"x"}`, "cannot be modified"},

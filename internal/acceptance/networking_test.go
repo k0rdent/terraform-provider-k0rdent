@@ -879,12 +879,15 @@ func TestAccNetworkRefusesToManageAClusterOwnedOne(t *testing.T) {
 	const cluster = "acc-owned-net"
 
 	// Declared to match what the platform created, so that only the
-	// ownership guard can fail the second step. The network is named after
-	// the cluster's VPC, whose id is generated, so it's read from the cluster.
+	// ownership guard can fail the second step. The network's id is
+	// generated, so it's found among the networks the cluster made, as a
+	// configuration would find it.
 	adoption := func(displayName string) string {
 		return clusterConfig(cluster, 1) + fmt.Sprintf(`
+data %q "all" {}
+
 resource %q "adopted" {
-  id           = "${%s.test.vpc}-net"
+  id           = one([for n in data.%s.all.networks : n.id if n.cluster_id == %s.test.uid])
   display_name = %q
   evpn = {
     service_type = "l2vpn"
@@ -892,7 +895,7 @@ resource %q "adopted" {
   }
   depends_on = [%s.test]
 }
-`, networkType, clusterType, displayName, clusterType)
+`, networksType, networkType, networksType, clusterType, displayName, clusterType)
 	}
 
 	resource.Test(t, resource.TestCase{
@@ -908,7 +911,8 @@ resource %q "adopted" {
 				ResourceName: networkType + ".adopted",
 				ImportState:  true,
 				ImportStateIdFunc: func(s *terraform.State) (string, error) {
-					return "us-texas-1/demo/" + s.RootModule().Resources[clusterType+".test"].Primary.Attributes["vpc"] + "-net", nil
+					network, _ := vpcNetwork(t, "demo", s.RootModule().Resources[clusterType+".test"].Primary.Attributes["vpc"])
+					return "us-texas-1/demo/" + network, nil
 				},
 				ImportStatePersist: true,
 				ImportStateVerify:  false,

@@ -602,10 +602,11 @@ func seedLeftoverCluster(s *state) {
 		s.scopes[sc] = o
 	}
 	v := o.vpcForOwner("cluster", leftover, uidFor(o.scope, "cluster", leftover))
-	o.networks[at{id: v.id + "-ib"}] = &fakeNetwork{
-		id: v.id + "-ib", uid: o.newUID("network", leftover+"-ib"),
+	ib := generatedID("net", v.id+"/cluster-ib")
+	o.networks[at{id: ib}] = &fakeNetwork{
+		id: ib, uid: o.newUID("network", ib),
 		kind:      "infiniband",
-		clusterID: leftover, vpc: ufoCRName(v.id), schemaEntryID: "cluster-ib",
+		clusterID: v.ownerUID, vpc: ufoCRName(v.id), schemaEntryID: "cluster-ib",
 		state: "active", displayName: ptr("cluster infiniband network"),
 	}
 }
@@ -2155,7 +2156,9 @@ func (s *state) dropVPCHarness(w http.ResponseWriter, r *http.Request) {
 // ownedVPCHarness answers the id of the VPC an owner's workflow made, as
 // {"id": ...}, without moving any row a step. The id is generated, so a test
 // that needs it outside Terraform asks here rather than spelling it. {kind}
-// is `cluster` or `instance_group`, as a VPC's `ownerKind` says.
+// is `cluster` or `instance_group`, as a VPC's `ownerKind` says, and {id} is
+// the owner's id for the test's convenience: the platform links a VPC by the
+// owner's uid. Every owner here has one VPC, from the fabric schema entry.
 func (s *state) ownedVPCHarness(w http.ResponseWriter, r *http.Request) {
 	s.mu.Lock()
 	defer s.mu.Unlock()

@@ -67,13 +67,13 @@ egress {
 		// name is a block to add.
 		edits []edit
 	}{
-		{"network", "acc-owned-obj-net", networkType, ownedVPCToken + "-net", "networks/", "us-texas-1/demo/",
+		{"network", "acc-owned-obj-net", networkType, ownedNetToken, "networks/", "us-texas-1/demo/",
 			map[string]string{"display_name": `"cluster network"`, "evpn": `{ service_type = "l2vpn", vlan_id = "4002" }`},
 			"", `timeouts { update = "5m" }`, attrs},
 		// Its first apply after the import records `allocate_gateway`.
-		{"subnet", "acc-owned-obj-sub", subnetType, ownedVPCToken + "-net-sub",
-			"networks/" + ownedVPCToken + "-net/subnets/", "us-texas-1/demo/" + ownedVPCToken + "-net/",
-			map[string]string{"display_name": `"cluster subnet"`, "network": `"` + ownedVPCToken + `-net"`,
+		{"subnet", "acc-owned-obj-sub", subnetType, ownedSubnetToken,
+			"networks/" + ownedNetToken + "/subnets/", "us-texas-1/demo/" + ownedNetToken + "/",
+			map[string]string{"display_name": `"cluster subnet"`, "network": `"` + ownedNetToken + `"`,
 				// vip gives only a /32. The pool is recorded, never sent, so
 				// nothing checks the /24 the platform made against it.
 				"address_pool": `"/v1/regions/us-texas-1/networking/address-pools/vip"`, "prefix_length": "24"}, "", "", nil},
@@ -92,7 +92,8 @@ egress {
 			// The cluster's VPC id is generated, so the rows name it by a
 			// token, filled in now that the cluster has made it.
 			vpc := clusterVPC(t, "demo", tc.cluster)
-			fill := func(v string) string { return strings.ReplaceAll(v, ownedVPCToken, vpc) }
+			network, subnet := vpcNetwork(t, "demo", vpc)
+			fill := strings.NewReplacer(ownedVPCToken, vpc, ownedNetToken, network, ownedSubnetToken, subnet).Replace
 			tc.id, tc.under, tc.importUnder = fill(tc.id), fill(tc.under), fill(tc.importUnder)
 			id, held := tc.id, maps.Clone(tc.attrs)
 			for k, v := range held {
@@ -223,6 +224,11 @@ func readStored(t *testing.T, path string, into any) {
 // before the cluster exists.
 const ownedVPCToken = "<cluster vpc>"
 
+// ownedNetToken and ownedSubnetToken stand for the network and subnet a
+// cluster's VPC workflow made, whose ids are generated apart from the VPC's,
+// so they're found in what the API lists once the cluster has made them.
+const ownedNetToken, ownedSubnetToken = "<cluster network>", "<cluster subnet>"
+
 // defaultGroupID reads the id of the cluster's VPC's default security group,
 // which the platform generates.
 func defaultGroupID(t *testing.T, cluster string) string {
@@ -262,7 +268,7 @@ func TestAccAPlatformOwnedNetworkNotInStateFailsAtPlan(t *testing.T) {
 		t.Fatalf("the cluster's create failed:\n%s", out)
 	}
 	t.Cleanup(func() { c.run("destroy", "-auto-approve", "-refresh=false") })
-	id := clusterVPC(t, "demo", cluster) + "-net"
+	id, _ := vpcNetwork(t, "demo", clusterVPC(t, "demo", cluster))
 	c.write(clusterConfig(cluster, 1) + fmt.Sprintf(`
 resource %q "adopted" {
   id   = %q

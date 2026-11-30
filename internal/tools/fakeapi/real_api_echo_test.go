@@ -2,6 +2,7 @@ package main
 
 import (
 	"net/http"
+	"strings"
 	"testing"
 )
 
@@ -62,5 +63,33 @@ func TestAnUnreservedPoolScalesOnlyFromZero(t *testing.T) {
 		if (msg == "") != tc.admits {
 			t.Errorf("%s to %d: %q, want admitted %v", tc.pool, tc.count, msg, tc.admits)
 		}
+	}
+}
+
+// API v1.3.0 keys a cluster's VPC by owner kind, owner uid and schema entry,
+// generates the network and subnet ids apart from the VPC's, and gives them
+// the cluster's uid as clusterId.
+func TestAClusterVPCIsKeyedByItsSchemaEntryAndItsChildrenAreGenerated(t *testing.T) {
+	s := newState()
+	clusterNamed(t, s, "c")
+	sc := scope{"r", "p"}
+	vpc := vpcOf(t, s, "p", "c")
+	uid := uidFor(sc, "cluster", "c")
+	o := s.scopes[sc]
+	if o.vpcOwnedBy("cluster", uid, ownerVPCEntry) == nil || o.vpcOwnedBy("cluster", uid, "storage") != nil {
+		t.Errorf("the VPC isn't found by its owner and entry alone")
+	}
+	if vpcIDFor("cluster", uid, "storage") == vpc {
+		t.Errorf("two schema entries of one owner get the same VPC id %s", vpc)
+	}
+	network, subnet := ownedNetwork(t, s, sc, vpc)
+	for _, id := range []string{network, subnet} {
+		if strings.HasPrefix(id, vpc) {
+			t.Errorf("%s is derived from the VPC id %s", id, vpc)
+		}
+	}
+	_, got := in(t, s.getNetwork, http.MethodGet, "r", "p", map[string]string{"id": network}, "")
+	if got["clusterId"] != uid {
+		t.Errorf("the cluster's network names clusterId %v, want the cluster's uid %s", got["clusterId"], uid)
 	}
 }

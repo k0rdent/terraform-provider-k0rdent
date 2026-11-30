@@ -72,6 +72,7 @@ type fakeVPC struct {
 	owner          string
 	ownerKind      string
 	ownerUID       string
+	schemaEntry    string // the network schema's vpcs[] entry it was made for
 	backend        string // "nico" carries security groups; "ufo" answers 409
 	securityGroups []string
 	// defaultGroup is the id of the VPC's own default security group, which
@@ -89,8 +90,14 @@ type fakeVPC struct {
 // owner's id: the owner is linked only by `ownerKind` and `ownerId`, the
 // owner's uid. A provider or a test that built `vpc-<cluster id>` would pass
 // against a fake that named it so and fail on a platform. See vpcIDFor.
+//
+// API v1.3.0 makes one VPC per `vpcs[]` entry in the owner's network schema
+// and keys it by owner kind, owner uid and that entry
+// (services/compute/db/queries/vpcs.sql, the VPC upsert). Every cluster type
+// the fake serves has one entry, fabric, so an owner gets one VPC, found the
+// same way.
 func (o *objects) vpcForOwner(ownerKind, ownerID, ownerUID string) *fakeVPC {
-	vpc := vpcIDFor(ownerKind, ownerUID)
+	vpc := vpcIDFor(ownerKind, ownerUID, ownerVPCEntry)
 	// The fabric backend, which used to be the constant "nico" for every VPC.
 	// Only a `nico` VPC can carry security groups, the provider has a dedicated
 	// 409 handler that says so, and with one backend in the fake that handler
@@ -101,7 +108,7 @@ func (o *objects) vpcForOwner(ownerKind, ownerID, ownerUID string) *fakeVPC {
 	}
 	v := &fakeVPC{
 		id: vpc, uid: uidFor(o.scope, "vpc", vpc), backend: backend,
-		owner: ownerID, ownerKind: ownerKind, ownerUID: ownerUID,
+		owner: ownerID, ownerKind: ownerKind, ownerUID: ownerUID, schemaEntry: ownerVPCEntry,
 		securityGroups: []string{}, state: "active",
 	}
 	o.vpcs[at{id: vpc}] = v
@@ -110,17 +117,21 @@ func (o *objects) vpcForOwner(ownerKind, ownerID, ownerUID string) *fakeVPC {
 	// asks for a VPC with none. Both are the platform's, not the tenant's, and
 	// the tenant API answers 409 to any write.
 	var prefixes []string
+	// Their ids are generated apart from the VPC's, as API v1.3.0 generates
+	// them (services/compute/internal/service/network.go,
+	// subnet_cluster_owned.go), and their clusterId is the owner's uid.
 	if !strings.Contains(ownerID, noSubnetsMarker) {
-		o.networks[at{id: vpc + "-net"}] = &fakeNetwork{
-			id: vpc + "-net", uid: o.newUID("network", vpc+"-net"),
+		network, subnet := generatedID("net", vpc+"/cluster-net"), generatedID("sn", vpc+"/cluster-subnet")
+		o.networks[at{id: network}] = &fakeNetwork{
+			id: network, uid: o.newUID("network", network),
 			kind: "evpn", serviceType: "l2vpn", vlanID: "4002",
-			clusterID: ownerID, vpc: ufoCRName(vpc), schemaEntryID: "cluster-net",
+			clusterID: ownerUID, vpc: ufoCRName(vpc), schemaEntryID: "cluster-net",
 			state: "active", displayName: ptr("cluster network"),
 		}
-		o.subnets[at{vpc + "-net", vpc + "-net-sub"}] = &fakeSubnet{
-			id: vpc + "-net-sub", uid: o.newUID("subnet", vpc+"-net/"+vpc+"-net-sub"), network: vpc + "-net",
+		o.subnets[at{network, subnet}] = &fakeSubnet{
+			id: subnet, uid: o.newUID("subnet", network+"/"+subnet), network: network,
 			prefixLength: 24,
-			cidr:         "10.90.0.0/24", clusterID: ownerID, schemaEntryID: "cluster-subnet", state: "active",
+			cidr:         "10.90.0.0/24", clusterID: ownerUID, schemaEntryID: "cluster-subnet", state: "active",
 			displayName: ptr("cluster subnet"),
 		}
 		prefixes = append(prefixes, "10.90.0.0/24")
@@ -141,14 +152,26 @@ func (o *objects) vpcForOwner(ownerKind, ownerID, ownerUID string) *fakeVPC {
 	return v
 }
 
-// vpcIDFor is the id of the VPC an owner's workflow makes: `vpc-` and 26
-// characters of lowercase Crockford base32, the form API v1.3.0 answers on
-// kind (`vpc-4xgsy7236e8rp8epvwrn18tbxr`). The platform's is random. This one
-// is a hash of the owner's uid, so a run reads the same id every time, and an
-// owner made again under the same id, which gets a new uid, gets a new VPC.
-func vpcIDFor(ownerKind, ownerUID string) string {
+// ownerVPCEntry is the one `vpcs[]` entry in every network schema the fake
+// serves, named as API v1.3.0's seed cluster type names it.
+const ownerVPCEntry = "fabric"
+
+// vpcIDFor is the id of the VPC an owner's workflow makes for a schema entry:
+// `vpc-` and 26 characters of lowercase Crockford base32, the form API v1.3.0
+// answers on kind (`vpc-4xgsy7236e8rp8epvwrn18tbxr`). The platform's is
+// random. This one is a hash of the owner's uid and the entry, so a run reads
+// the same id every time, and an owner made again under the same id, which
+// gets a new uid, gets a new VPC.
+func vpcIDFor(ownerKind, ownerUID, entry string) string {
+	return generatedID("vpc", ownerKind+"/"+ownerUID+"/"+entry)
+}
+
+// generatedID is prefix, a dash and 26 characters of lowercase Crockford
+// base32 hashed from seed: the shape of the ids API v1.3.0 generates for the
+// VPCs, networks (`net-`) and subnets (`sn-`) a cluster's workflow makes.
+func generatedID(prefix, seed string) string {
 	const alphabet = "0123456789abcdefghjkmnpqrstvwxyz"
-	sum := sha256.Sum256([]byte(ownerKind + "/" + ownerUID))
+	sum := sha256.Sum256([]byte(seed))
 	// 26 characters of 5 bits each take 130 bits, read off the hash's first
 	// 17 bytes.
 	out := make([]byte, 26)
@@ -157,26 +180,30 @@ func vpcIDFor(ownerKind, ownerUID string) string {
 		v := (uint16(sum[bit/8])<<8 | uint16(sum[bit/8+1])) >> (11 - bit%8) & 0x1f
 		out[i] = alphabet[v]
 	}
-	return "vpc-" + string(out)
+	return prefix + "-" + string(out)
 }
 
-// vpcOwnedBy is the VPC an owner's workflow made, found the way the platform
-// links them: by `ownerKind` and the owner's uid. It's nil when there is none.
-func (o *objects) vpcOwnedBy(ownerKind, ownerUID string) *fakeVPC {
+// vpcOwnedBy is the VPC an owner's workflow made for a schema entry, found the
+// way the platform keys it: by `ownerKind`, the owner's uid and the entry.
+// It's nil when there is none.
+func (o *objects) vpcOwnedBy(ownerKind, ownerUID, entry string) *fakeVPC {
 	for _, v := range o.vpcs {
-		if v.ownerKind == ownerKind && v.ownerUID == ownerUID {
+		if v.ownerKind == ownerKind && v.ownerUID == ownerUID && v.schemaEntry == entry {
 			return v
 		}
 	}
 	return nil
 }
 
-// dropOwnedVPC takes away an owner's VPC, with the network, subnet and default
-// group its workflow made. The caller holds s.mu.
+// dropOwnedVPC takes away every VPC an owner's workflow made, with the
+// networks, subnets and default groups that came with them. The caller holds
+// s.mu.
 func (o *objects) dropOwnedVPC(ownerKind, ownerUID string) {
-	if v := o.vpcOwnedBy(ownerKind, ownerUID); v != nil {
-		o.dropOwnerNetwork(v.id)
-		o.dropVPC(v.id)
+	for _, v := range o.vpcs {
+		if v.ownerKind == ownerKind && v.ownerUID == ownerUID {
+			o.dropOwnerNetwork(v.id)
+			o.dropVPC(v.id)
+		}
 	}
 }
 
@@ -267,18 +294,18 @@ func (o *objects) dropVPC(id string) {
 // own subnets go. A tenant's can't be there, since createSubnet refuses one under
 // an owner's network. The caller holds s.mu.
 func (o *objects) dropOwnerNetwork(vpc string) {
-	network := vpc + "-net"
-	n, ok := o.networks[at{id: network}]
-	if !ok || n.clusterID == "" {
-		return
-	}
-	for k, sub := range o.subnets {
-		if k.parent == network && sub.clusterID != "" {
-			delete(o.subnets, k)
+	for key, n := range o.networks {
+		if n.clusterID == "" || n.vpc != ufoCRName(vpc) {
+			continue
 		}
-	}
-	if len(subnetKind.under(o, network)) == 0 {
-		delete(o.networks, at{id: network})
+		for k, sub := range o.subnets {
+			if k.parent == key.id && sub.clusterID != "" {
+				delete(o.subnets, k)
+			}
+		}
+		if len(subnetKind.under(o, key.id)) == 0 {
+			delete(o.networks, key)
+		}
 	}
 }
 

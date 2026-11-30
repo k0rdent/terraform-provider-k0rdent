@@ -128,13 +128,15 @@ func TestTheSeededLeftoverClusterRowsCarryWhatTheWorkflowMade(t *testing.T) {
 	const region, project = "us-texas-1", "demo"
 	const leftover = "ml-platform-01"
 	vpcID := ownedVPC(t, s, scope{region, project}, "cluster", leftover)
+	owner := uidFor(scope{region, project}, "cluster", leftover)
+	netID, subID := ownedNetwork(t, s, scope{region, project}, vpcID)
 	_, list := in(t, s.listNetworks, http.MethodGet, region, project, nil, "")
 	var net, ib map[string]any
 	for _, row := range listOf(t, list["networks"]) {
-		switch object(t, row)["id"] {
-		case vpcID + "-net":
+		switch object(t, row)["schemaEntryId"] {
+		case "cluster-net":
 			net = object(t, row)
-		case vpcID + "-ib":
+		case "cluster-ib":
 			ib = object(t, row)
 		}
 	}
@@ -142,31 +144,31 @@ func TestTheSeededLeftoverClusterRowsCarryWhatTheWorkflowMade(t *testing.T) {
 		t.Fatalf("the leftover rows are missing from %v", list["networks"])
 	}
 	for key, want := range map[string]string{
-		"clusterId": leftover, "vpc": ufoCRName(vpcID), "schemaEntryId": "cluster-net",
+		"clusterId": owner, "vpc": ufoCRName(vpcID), "schemaEntryId": "cluster-net",
 	} {
 		if net[key] != want {
 			t.Errorf("leftover network %s = %v, want %q", key, net[key], want)
 		}
 	}
 	sub := object(t, listOf(t, net["subnets"])[0])
-	if sub["clusterId"] != leftover || sub["schemaEntryId"] != "cluster-subnet" {
-		t.Errorf("leftover subnet = %v, want the cluster id and its schema entry", sub)
+	if sub["clusterId"] != owner || sub["schemaEntryId"] != "cluster-subnet" {
+		t.Errorf("leftover subnet = %v, want the cluster's uid and its schema entry", sub)
 	}
 	fabric, ok := ib["infiniband"].(map[string]any)
 	if ib["type"] != "infiniband" || !ok || len(fabric) != 0 {
 		t.Errorf("leftover infiniband = %v %v, want an empty object", ib["type"], ib["infiniband"])
 	}
-	if ib["clusterId"] != leftover || ib["vpc"] != ufoCRName(vpcID) || ib["schemaEntryId"] != "cluster-ib" {
+	if ib["clusterId"] != owner || ib["vpc"] != ufoCRName(vpcID) || ib["schemaEntryId"] != "cluster-ib" {
 		t.Errorf("leftover infiniband network = %v", ib)
 	}
 
-	_, got := in(t, s.getNetwork, http.MethodGet, region, project, map[string]string{"id": vpcID + "-net"}, "")
-	if got["clusterId"] != leftover || got["vpc"] != ufoCRName(vpcID) {
+	_, got := in(t, s.getNetwork, http.MethodGet, region, project, map[string]string{"id": netID}, "")
+	if got["clusterId"] != owner || got["vpc"] != ufoCRName(vpcID) {
 		t.Errorf("leftover network by id = %v", got)
 	}
 	_, subnet := in(t, s.getSubnet, http.MethodGet, region, project,
-		map[string]string{"networkId": vpcID + "-net", "id": vpcID + "-net-sub"}, "")
-	if subnet["clusterId"] != leftover || subnet["schemaEntryId"] != "cluster-subnet" {
+		map[string]string{"networkId": netID, "id": subID}, "")
+	if subnet["clusterId"] != owner || subnet["schemaEntryId"] != "cluster-subnet" {
 		t.Errorf("leftover subnet by id = %v", subnet)
 	}
 
