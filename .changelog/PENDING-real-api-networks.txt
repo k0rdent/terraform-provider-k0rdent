@@ -33,3 +33,7 @@ resource/k0rdent_kubernetes_cluster: A scale the platform refuses because the po
 ```release-note:bug
 resource/k0rdent_kubernetes_cluster: Fix state keeping the node counts from before an apply when one pool's scale went through and a later one was refused. State now takes the counts the cluster has after the scale that went through
 ```
+
+```release-note:note
+resource/k0rdent_network: An InfiniBand network imported with an earlier version holds no `infiniband.pkey`. If its configuration sets a `pkey` the platform doesn't report, the earlier version planned an update that recorded it, and this one plans a replacement, which the plan refuses without `allow_replace`. To keep the network, take `pkey` out of its configuration. A `pkey` an earlier apply already recorded that way stays in state, and the platform still doesn't hold it
+```
