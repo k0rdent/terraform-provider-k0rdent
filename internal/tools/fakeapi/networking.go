@@ -32,7 +32,7 @@ type fakeNetwork struct {
 	mtu         *int
 	dhcpEnabled *bool
 	dnsServers  *[]string
-	vlanID      string // as resolved, never "auto"
+	vlanID      string // as the create sent it, "auto" included, or "" for none
 
 	// InfiniBand
 	partition string
@@ -374,15 +374,19 @@ func (s *state) createNetwork(w http.ResponseWriter, r *http.Request) {
 	switch body.Type {
 	case "evpn":
 		n.serviceType = body.Evpn.Type
-		// ASSUMPTION: `vlan.id = "auto"` is **resolved to a concrete id** on
-		// write and never echoed back as "auto". The contract says `auto` lets
-		// the platform pick and says nothing about what a later read returns,
-		// and of the two readings this is the one that breaks a provider: a
-		// provider that writes the response into the same attribute the user
-		// configured proposes replacing the network on every subsequent plan.
-		n.vlanID = "4001"
-		if body.Vlan != nil && body.Vlan.ID != nil && *body.Vlan.ID != "auto" {
+		// API v1.3.0 stores the create request's fabric and never rewrites
+		// it, so `vlan.id` reads back as it was sent, `"auto"` included, on
+		// every landscape (services/compute/internal/service/network.go,
+		// CreateNetwork). The contract also lets a platform report the id it
+		// picked, so a display name carrying vlanResolves answers `"auto"`
+		// with 4001, which is the reading where a provider that wrote the
+		// response into the attribute the user configured would propose a
+		// replacement on every plan.
+		if body.Vlan != nil && body.Vlan.ID != nil {
 			n.vlanID = *body.Vlan.ID
+		}
+		if n.vlanID == "auto" && nameCarries(body.DisplayName, vlanResolves) {
+			n.vlanID = "4001"
 		}
 	case "infiniband":
 		if body.Infiniband != nil {
@@ -391,11 +395,13 @@ func (s *state) createNetwork(w http.ResponseWriter, r *http.Request) {
 			}
 			n.index0, n.ipOverIB = body.Infiniband.Index0, body.Infiniband.IPOverIB
 		}
-		// ASSUMPTION: an omitted PKey is allocated by the platform, and a
-		// supplied one is ignored in favour of the partition's own. The
-		// contract states both behaviours, UFO allocating and NICo ignoring, so
-		// a fake that echoed the request would model neither backend.
-		n.pkey = "0x8001"
+		// API v1.3.0 stores the PKey the create sent and reports it back
+		// unchanged, and reports none when none was sent, whichever backend
+		// serves the network: a backend that ignores it (NICo) or allocates
+		// one (UFO) does so out of the API's sight.
+		if body.Infiniband != nil && body.Infiniband.Pkey != nil {
+			n.pkey = *body.Infiniband.Pkey
+		}
 	case "nvlink":
 		if body.Nvlink != nil && body.Nvlink.Partition != nil {
 			n.partition = *body.Nvlink.Partition
@@ -687,7 +693,9 @@ func networkJSON(o *objects, n *fakeNetwork) map[string]any {
 	switch n.kind {
 	case "evpn":
 		out["evpn"] = map[string]any{"type": n.serviceType}
-		out["vlan"] = map[string]any{"id": n.vlanID}
+		if n.vlanID != "" {
+			out["vlan"] = map[string]any{"id": n.vlanID}
+		}
 		if n.mtu != nil {
 			out["mtu"] = *n.mtu
 		}

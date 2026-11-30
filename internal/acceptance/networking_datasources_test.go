@@ -45,8 +45,9 @@ data %q "read" {
 				resource.TestCheckResourceAttr(networkDataAddr, "type", "evpn"),
 				resource.TestCheckResourceAttr(networkDataAddr, "tags.team", "ml"),
 				resource.TestCheckResourceAttr(networkDataAddr, "mtu", "9000"),
-				// The allocated value, never the "auto" that was asked for.
-				resource.TestMatchResourceAttr(networkDataAddr, "vlan_id", regexp.MustCompile(`^[0-9]+$`)),
+				// The platform reports the "auto" that was asked for, which
+				// isn't a VLAN, so the data source has none.
+				resource.TestCheckNoResourceAttr(networkDataAddr, "vlan_id"),
 				resource.TestCheckNoResourceAttr(networkDataAddr, "cluster_id"),
 				resource.TestCheckResourceAttr(subnetDataAddr, "state", "active"),
 				resource.TestCheckResourceAttrPair(subnetDataAddr, "cidr", subnetAddr, "cidr"),
@@ -56,6 +57,26 @@ data %q "read" {
 				resource.TestCheckResourceAttr(subnetDataAddr, "tags.%", "0"),
 				resource.TestCheckNoResourceAttr(subnetDataAddr, "state_reason"),
 			),
+		}},
+	})
+}
+
+// A platform that reports the VLAN it picked for "auto" has the data source
+// report that number.
+func TestAccNetworkDataSourceReportsAResolvedVLAN(t *testing.T) {
+	t.Parallel()
+	const network = "acc-fabric-read-resolved"
+	resource.Test(t, resource.TestCase{
+		ProtoV6ProviderFactories: protoV6,
+		CheckDestroy:             checkGone(networkType, networkPath),
+		Steps: []resource.TestStep{{
+			Config: evpnConfig(network, vlanResolves) + fmt.Sprintf(`
+data %q "read" {
+  id         = %q
+  depends_on = [%s.test]
+}
+`, networkType, network, networkType),
+			Check: resource.TestCheckResourceAttr(networkDataAddr, "vlan_id", "4001"),
 		}},
 	})
 }

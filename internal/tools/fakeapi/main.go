@@ -114,6 +114,11 @@ const (
 	// control plane does when it's observed only after the cluster is
 	// `active`.
 	endpointLate = "fake-endpoint-late"
+
+	// An EVPN network created with `vlan.id = "auto"` and a display name
+	// that carries this reports VLAN 4001 rather than "auto", as a platform
+	// that reports the id it picked would.
+	vlanResolves = "fake-vlan-resolves"
 )
 
 // settle advances a transient state once it has been read settleAfter times,

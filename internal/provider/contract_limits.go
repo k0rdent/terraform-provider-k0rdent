@@ -26,6 +26,9 @@ import (
 // idMaxLength is the length every id the contract names caps at.
 const idMaxLength = 63
 
+// vlanAuto is the `vlan.id` that asks the platform to pick the VLAN.
+const vlanAuto = "auto"
+
 var (
 	macAddressPattern = regexp.MustCompile(k0rdent.ConsumerNetworkMacAddressPattern)
 	guidPattern       = regexp.MustCompile(k0rdent.ConsumerNetworkGuidPattern)
