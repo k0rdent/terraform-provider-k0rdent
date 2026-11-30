@@ -8,18 +8,31 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/k0rdent/terraform-provider-k0rdent/internal/provider"
 )
 
-// tokenTagConfig is the adopt-only guide's module with a user tag. Without
-// the token it's a cluster as a release before `create_token` made it: the
-// platform holds that release's per-call token in the tag.
+// tokenTagConfig is the adopt-only guide's module with a user tag and a
+// default tag. Without the token it's a cluster as a release before
+// `create_token` made it: the platform holds that release's per-call token in
+// the tag.
 func tokenTagConfig(withToken bool) string {
 	config := strings.Replace(adoptOnlyConfig(""), "  display_name      = \"acceptance\"\n",
 		"  display_name      = \"acceptance\"\n  tags              = { owner = \"team-a\" }\n", 1)
 	if !withToken {
 		config = strings.Replace(config, "  create_token      = var.create_token\n", "", 1)
 	}
-	return config
+	return config + fmt.Sprintf("\nprovider %q {\n  default_tags = { env = \"prod\" }\n}\n", provider.ProviderTypeName)
+}
+
+// requireTokenTags fails unless the platform holds the user tag, the default
+// tag and token, and nothing else.
+func requireTokenTags(t *testing.T, path, token, step string) {
+	t.Helper()
+	tags := fakeTags(t, path)
+	if tags[createTokenKey] != token || tags["owner"] != "team-a" || tags["env"] != "prod" || len(tags) != 3 {
+		t.Fatalf("the platform's tags after %s are %v, want owner team-a, env prod and the configured token", step, tags)
+	}
 }
 
 // olderTokenCluster creates name the way a release without `create_token`
@@ -76,10 +89,7 @@ func TestAccAnOlderClusterTakesTheConfiguredTokenTag(t *testing.T) {
 	if n, err := fakeServed(http.MethodPatch, path); err != nil || n-patches.before != 1 {
 		t.Errorf("the token apply sent %d PATCH, want one: %v", n-patches.before, err)
 	}
-	tags := fakeTags(t, path)
-	if tags[createTokenKey] != token || tags["owner"] != "team-a" || len(tags) != 2 {
-		t.Fatalf("the platform's tags after the token apply are %v, want owner team-a and the configured token", tags)
-	}
+	requireTokenTags(t, path, token, "the token apply")
 	if got := fakeUID(t, path); got != uid {
 		t.Fatalf("the token apply changed the UID from %s to %s", uid, got)
 	}
@@ -110,37 +120,66 @@ func TestAccAnOlderClusterTakesTheConfiguredTokenTag(t *testing.T) {
 	}
 }
 
-// A row that held no UID before its read takes it from that read. The tag
-// isn't written in the same run, since nothing showed that cluster is the
-// one the row was made for. The next apply, with the UID held, writes it.
-func TestAccTheTokenTagWaitsForAHeldUID(t *testing.T) {
+// A row with no held UID takes the UID its refresh reads, as any row does,
+// and the same apply writes the token to that cluster. The plan after it is
+// empty.
+func TestAccARowWithoutAHeldUIDTakesTheTokenInOneApply(t *testing.T) {
 	t.Parallel()
 	const name, token = "acc-token-tag-unheld", "unheld-cluster-token"
-	c, uid, old := olderTokenCluster(t, name, token)
+	c, uid, _ := olderTokenCluster(t, name, token)
 	path := clusterAPIPath(name)
 	forgetHeldUID(t, c, clusterType+".test")
 
-	unchanged := clusterWrites(t, path)
+	patches := &requestCounter{method: http.MethodPatch, path: path}
+	patches.start(t)()
 	if out, ok := c.run("apply", "-auto-approve"); !ok {
 		t.Fatalf("the apply without a held UID failed:\n%s", out)
-	} else {
-		mustSay(t, "the apply without a held UID", out, "No changes.")
 	}
-	unchanged("the apply without a held UID")
-	if got := fakeTags(t, path)[createTokenKey]; got != old {
-		t.Fatalf("the tag went from %q to %q without a held UID", old, got)
+	if n, err := fakeServed(http.MethodPatch, path); err != nil || n-patches.before != 1 {
+		t.Errorf("the apply without a held UID sent %d PATCH, want one: %v", n-patches.before, err)
 	}
+	requireTokenTags(t, path, token, "the apply without a held UID")
 	if held := c.heldUID(clusterType + ".test"); held != uid {
 		t.Fatalf("the refresh bound UID %q, want %q", held, uid)
 	}
-
-	if out, ok := c.run("apply", "-auto-approve"); !ok {
-		t.Fatalf("the apply with the UID held failed:\n%s", out)
-	}
-	if got := fakeTags(t, path)[createTokenKey]; got != token {
-		t.Fatalf("the tag is %q after the UID was held, want the configured token", got)
+	if out, code := c.runCode("plan", "-detailed-exitcode"); code != 0 {
+		t.Fatalf("the plan after the token apply exited %d:\n%s", code, out)
 	}
 	if out, ok := c.run("destroy", "-auto-approve"); !ok {
+		t.Fatalf("the destroy failed:\n%s", out)
+	}
+}
+
+// A tag that already holds the configured token when the apply reads it,
+// though the plan saw another, takes no write. The plan after it is empty.
+func TestAccATokenTagThatMatchesAtApplySendsNoWrite(t *testing.T) {
+	t.Parallel()
+	const name, token = "acc-token-tag-matches", "matching-cluster-token"
+	c, uid, _ := olderTokenCluster(t, name, token)
+	path := clusterAPIPath(name)
+	out, ok := c.run("plan", "-out=tag.tfplan")
+	if !ok {
+		t.Fatalf("the plan with the token failed:\n%s", out)
+	}
+	mustSay(t, "the token plan", out, "0 to add, 1 to change, 0 to destroy")
+	if err := patchFake(path, fmt.Sprintf(`{"tags": {"owner": "team-a", "env": "prod", %q: %q}}`,
+		createTokenKey, token)); err != nil {
+		t.Fatalf("writing the token outside Terraform: %v", err)
+	}
+
+	unchanged := clusterWrites(t, path)
+	if out, ok = c.run("apply", "tag.tfplan"); !ok {
+		t.Fatalf("the apply over a matching tag failed:\n%s", out)
+	}
+	unchanged("the apply over a matching tag")
+	requireTokenTags(t, path, token, "the apply over a matching tag")
+	if got := fakeUID(t, path); got != uid {
+		t.Fatalf("the apply changed the UID from %s to %s", uid, got)
+	}
+	if settled, code := c.runCode("plan", "-detailed-exitcode"); code != 0 {
+		t.Fatalf("the plan after the apply exited %d:\n%s", code, settled)
+	}
+	if out, ok = c.run("destroy", "-auto-approve"); !ok {
 		t.Fatalf("the destroy failed:\n%s", out)
 	}
 }

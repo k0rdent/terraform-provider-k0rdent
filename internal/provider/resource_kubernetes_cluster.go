@@ -741,9 +741,6 @@ func (r *clusterResource) Read(ctx context.Context, req resource.ReadRequest, re
 		resp.Diagnostics.Append(resp.State.Set(ctx, &prior)...)
 		return
 	}
-	// The UID the row held before this read, which refreshedOwnObject records
-	// when there was none.
-	heldBefore := heldUID(ctx, req.Private)
 	if found && !refreshedOwnObjectWithAdvice(ctx, req.Private, resp, "cluster", prior.ID.ValueString(), state.uid,
 		!recoversUnattended(ctx, req.Private, prior.OnCreateTimeout) && !prior.AdoptOnly.ValueBool()) {
 		return
@@ -780,7 +777,7 @@ func (r *clusterResource) Read(ctx context.Context, req resource.ReadRequest, re
 			resp.Diagnostics.Append(recordSSHAccess(ctx, resp.Private)...)
 		}
 		resp.Diagnostics.Append(recordFailed(ctx, resp.Private, state.State.ValueString(), state.failed)...)
-		resp.Diagnostics.Append(recordTokenTag(ctx, resp.Private, heldBefore, state.uid, state.createToken)...)
+		resp.Diagnostics.Append(recordTokenTag(ctx, resp.Private, heldUID(ctx, resp.Private), state.uid, state.createToken)...)
 		if state.State.ValueString() == string(k0rdent.ClusterStateActive) && !failedCreate(ctx, req.Private).missing() {
 			resp.Diagnostics.Append(recordFailedCreate(ctx, resp.Private, failedCreateMark{})...)
 		}

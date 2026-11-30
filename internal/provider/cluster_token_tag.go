@@ -30,11 +30,12 @@ import (
 // digest, not the token, so private state holds no more of it than state
 // does.
 //
-// The read keeps the digest only when the cluster answers with the UID the
-// row held before that read. A row with no UID, or a cluster made under the
-// id since, leaves none, so no write is planned. The write goes through the
-// update's read of the held UID, so a cluster made under the id after the
-// plan is refused before anything is sent.
+// The read keeps the digest only for the UID the row holds once the read is
+// done. A row with none takes the first UID it reads, as own_object.go says,
+// and a cluster made under the id since drops the row, so no write is
+// planned for it. The write goes through the update's read of the held UID,
+// so a cluster made under the id after the plan is refused before anything
+// is sent.
 
 // tokenTagKey is the private state key for the digest of the token the
 // platform's tag held at the last read of the held UID.
@@ -46,7 +47,7 @@ func tokenDigest(token string) string {
 }
 
 // recordTokenTag keeps the digest of token, the tag a read found, when uid
-// is the UID the row held before that read, and forgets any digest otherwise.
+// is the UID the row holds, and forgets any digest otherwise.
 func recordTokenTag(ctx context.Context, private privateWriter, held, uid, token string) diag.Diagnostics {
 	if v := reflect.ValueOf(private); !v.IsValid() || (v.Kind() == reflect.Pointer && v.IsNil()) {
 		return nil
