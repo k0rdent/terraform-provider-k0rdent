@@ -122,19 +122,13 @@ func planOverPrior(plan, prior clusterModel) clusterModel {
 }
 
 // awaitTimedOutAdvice is the advice when a destroy told to wait ran out of time.
-func awaitTimedOutAdvice(state string, keep bool) string {
+func awaitTimedOutAdvice(state string) string {
 	return fmt.Sprintf("The cluster is `%s`, and `on_destroy_busy` is `wait`, so the destroy waited for "+
 		"that operation to finish rather than cancel it, and the delete timeout ran out first. Nothing "+
 		"was deleted and the cluster stays in state. Run the destroy again to keep waiting, raise "+
 		"`timeouts.delete`, or set `on_destroy_busy = \"cancel\"` and apply before destroying to cancel "+
-		"the operation instead. That apply sends nothing and doesn't wait.%s To "+
+		"the operation instead. That apply sends nothing and doesn't wait. If the cluster is tainted, run "+
+		"`terraform untaint` on it first, or the apply replaces it rather than recording the change. To "+
 		"cancel the operation and keep the cluster, invoke the `%s` action.", state,
-		busyUntaintAdvice(keep), ResourceName(clusterCancelOperationActionSuffix))
-}
-
-func busyUntaintAdvice(keep bool) string {
-	if keep {
-		return ""
-	}
-	return " If the cluster is tainted, run `terraform untaint` on it first, or the apply replaces it rather than recording the change."
+		ResourceName(clusterCancelOperationActionSuffix))
 }

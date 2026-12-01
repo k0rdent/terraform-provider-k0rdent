@@ -85,14 +85,14 @@ func heldUID(ctx context.Context, private privateState) string {
 
 // addAnotherObject warns that the row was dropped because id now names
 // another object than the one it was made for.
-func addAnotherObject(diags *diag.Diagnostics, kind, id, was, now string, importAdvice bool) {
-	detail := fmt.Sprintf("This state's %s %q has uid %s. The platform's %s under that id has uid %s, so the one "+
-		"this state was for was deleted, and another was created under the same id. It was dropped from "+
-		"state rather than adopted, so Terraform won't change or delete it.", kind, id, was, kind, now)
-	if importAdvice {
-		detail += " To manage it from this configuration, import it."
-	}
-	diags.AddWarning(fmt.Sprintf("The %s %q is another %s now", kind, id, kind), detail)
+func addAnotherObject(diags *diag.Diagnostics, kind, id, was, now string) {
+	diags.AddWarning(
+		fmt.Sprintf("The %s %q is another %s now", kind, id, kind),
+		fmt.Sprintf("This state's %s %q has uid %s. The platform's %s under that id has uid %s, so the one "+
+			"this state was for was deleted, and another was created under the same id. It was dropped from "+
+			"state rather than adopted, so Terraform won't change or delete it. To manage it from this "+
+			"configuration, import it.", kind, id, was, kind, now),
+	)
 }
 
 // addAnotherObjectAtDestroy warns that a destroy sent nothing, because id now
@@ -111,12 +111,8 @@ func addAnotherObjectAtDestroy(diags *diag.Diagnostics, kind, id, was, now strin
 // whether uid is the one the row is for. It records uid when it is, and
 // otherwise warns, drops the row, and reports false.
 func refreshedOwnObject(ctx context.Context, held privateState, resp *resource.ReadResponse, kind, id, uid string) bool {
-	return refreshedOwnObjectWithAdvice(ctx, held, resp, kind, id, uid, true)
-}
-
-func refreshedOwnObjectWithAdvice(ctx context.Context, held privateState, resp *resource.ReadResponse, kind, id, uid string, importAdvice bool) bool {
 	if was, same := heldObject(ctx, held, uid); !same {
-		addAnotherObject(&resp.Diagnostics, kind, id, was, uid, importAdvice)
+		addAnotherObject(&resp.Diagnostics, kind, id, was, uid)
 		resp.State.RemoveResource(ctx)
 		droppedFor.Store(id, uid)
 		return false

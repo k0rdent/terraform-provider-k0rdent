@@ -2,7 +2,6 @@ package provider
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"time"
 
@@ -116,8 +115,7 @@ func planWaitOn(ctx context.Context, req resource.ModifyPlanRequest, resp *resou
 // is told to stop waiting (cluster_destroy_busy.go). `on_failed` is: setting
 // it back to `wait` on a `failed` cluster asks the apply to wait for it
 // (cluster_failed.go).
-var providerOnly = map[string]bool{"timeouts": true, allowReplaceAttribute: true, onFailedAttribute: true,
-	onCreateTimeoutAttribute: true}
+var providerOnly = map[string]bool{"timeouts": true, allowReplaceAttribute: true, onFailedAttribute: true}
 
 // onlyResume reports whether an update's plan changes nothing the platform
 // holds beyond what planResume marked unknown.
@@ -170,23 +168,16 @@ type resumable[M any] struct {
 	fallback time.Duration
 	// wait waits for the object to settle.
 	wait func(ctx context.Context) error
-	// reportWait handles a platform failure with resource-specific evidence.
-	reportWait func(error) bool
 	// read reads the settled object, reconciled against the plan.
 	read func(ctx context.Context) (M, bool, diag.Diagnostics)
-	// errorState preserves provider-only settings from the plan after a
-	// failed resume, without accepting unknown computed values.
-	errorState func(ctx context.Context, state *tfsdk.State) diag.Diagnostics
 	// waitsOutFailed is a kind whose `failed` the platform can still take
 	// back, and whose configuration doesn't keep it, so an object last read
 	// `failed` is waited on too (cluster_failed.go).
 	waitsOutFailed bool
-	// resumeUnknown lets a kept cluster with a held UID and no lifecycle state
-	// finish its create. The cluster's callbacks prove the UID and readiness.
-	resumeUnknown bool
-	// replace is the advice to create a failed object again, the
-	// `-replace` command when empty.
-	replace string
+	// guardsCreate is a kind whose plan to replace an object without this
+	// provider's create token is refused without `allow_replace`
+	// (create_guard.go), so its advice names it.
+	guardsCreate bool
 }
 
 // resume runs first in an Update. When the last read found the object still
@@ -209,46 +200,28 @@ func (p resumable[M]) resume(ctx context.Context, req resource.UpdateRequest, re
 func (p resumable[M]) finish(ctx context.Context, req resource.UpdateRequest, resp *resource.UpdateResponse) bool {
 	was := priorState(ctx, req.State)
 	failed := p.waitsOutFailed && was == failedState && lastFailed(ctx, req.Private).waits()
-	if was != creatingState && !failed && (!p.resumeUnknown || was != "") {
+	if was != creatingState && !failed {
 		return false
 	}
 	ctx, cancel := withTimeout(ctx, p.timeout, p.fallback, &resp.Diagnostics)
 	defer cancel()
-	defer func() {
-		if resp.Diagnostics.HasError() && p.errorState != nil {
-			resp.Diagnostics.Append(p.errorState(ctx, &resp.State)...)
-		}
-	}()
 	if resp.Diagnostics.HasError() {
 		return true
 	}
 	if err := p.wait(ctx); err != nil {
-		var identity *clusterIdentityError
-		if errors.As(err, &identity) {
-			addClusterIdentityError(ctx, &resp.Diagnostics)
-			return true
-		}
-		if p.reportWait != nil && p.reportWait(err) {
-			return true
-		}
-		advice := p.replace
-		if advice == "" {
-			advice = fmt.Sprintf("To create it again, run `terraform apply -replace=<address>`, with this "+
-				"resource's address, such as %s.example.", p.resourceName)
-		}
 		switch {
 		case stillRunning(err) && !failedWhenStopped(err):
 			addCreateStillRunning(&resp.Diagnostics, p.kind, p.resourceName, err, false)
-		case !refusedByPlatform(err) && !failedWhenStopped(err):
-			// Only the platform's lifecycle answer says the create failed.
-			addAdvisedError(&resp.Diagnostics, fmt.Sprintf("Could not finish waiting for the %s's create", p.kind),
-				fmt.Sprintf("%s The %s stays in state as it was. Plan again with the same configuration to "+
-					"wait for it again.", writtenSoFar(ctx), p.kind), err)
 		case failed:
 			addAdvisedError(&resp.Diagnostics, fmt.Sprintf("The %s is still failed", p.kind),
 				fmt.Sprintf("The platform reported this %s `failed`, and it didn't return to `active` while "+
-					"the apply waited. Nothing was deleted. %s", p.kind, advice), err)
+					"the apply waited. Nothing was deleted. %s", p.kind, replaceAdvice(p.kind, p.resourceName)), err)
 		default:
+			advice := fmt.Sprintf("To create it again, run `terraform apply -replace=<address>`, with this "+
+				"resource's address, such as %s.example.", p.resourceName)
+			if p.guardsCreate {
+				advice = replaceAdvice(p.kind, p.resourceName)
+			}
 			addAdvisedError(&resp.Diagnostics, fmt.Sprintf("The %s's create failed", p.kind),
 				fmt.Sprintf("An earlier apply stopped waiting for this %s's create, and the platform has since "+
 					"reported it failed. Nothing was deleted. %s", p.kind, advice), err)

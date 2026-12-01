@@ -807,7 +807,7 @@ func (r *instanceGroupResource) scaleOnce(ctx context.Context, target clusterTar
 			switch {
 			case refusal.StatusCode == http.StatusServiceUnavailable:
 				logScaleRetry(ctx, id, attempt, refusal)
-				return false, refusal, provisionalFailure{err: refusal}
+				return false, refusal, provisionalFailure{refusal}
 			case isLifecycleConflict(refusal):
 				got, readErr := r.meta.Client.GetInstanceGroupWithResponse(ctx, target.region, target.project, id, nil)
 				if readErr != nil {

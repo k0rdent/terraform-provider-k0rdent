@@ -3,15 +3,9 @@ package provider
 import (
 	"context"
 	"errors"
-	"net/http"
 	"regexp"
-	"strings"
 	"testing"
 	"time"
-
-	"github.com/hashicorp/terraform-plugin-framework/resource"
-
-	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent"
 )
 
 // A per-resource `timeouts` block exists to give one slow cluster longer than
@@ -72,64 +66,5 @@ func TestATimeoutSaysWhatItWaitedFor(t *testing.T) {
 	}
 	if !regexp.MustCompile(`: waited \S+ for the cluster to finish creating, `).MatchString(err.Error()) {
 		t.Errorf("waitFor() error = %q, want it to say what it waited for", err)
-	}
-}
-
-// A cluster's failure window counts from its failed operation's completion,
-// so a run that reads an old failure reports it at once, whatever its timeout.
-// The failure's age is taken on the platform's clock, from the answer's Date
-// header, so a platform clock behind the runner's doesn't shorten the window.
-func TestTheFailureWindowCountsFromTheOperationsCompletion(t *testing.T) {
-	t.Parallel()
-	for _, tc := range []struct {
-		name string
-		// ago is the failure's age and skew the platform's clock less the
-		// runner's.
-		ago, skew time.Duration
-		noDate    bool
-		window    time.Duration
-		refused   bool
-	}{
-		{name: "past the window", ago: 3 * time.Minute, refused: true},
-		{name: "inside the window", ago: time.Second},
-		{name: "platform clock behind the runner's", ago: time.Second, skew: -5 * time.Minute},
-		{name: "platform clock ahead of the runner's", ago: 3 * time.Minute, skew: 5 * time.Minute, refused: true},
-		{name: "no Date header counts from the first read", ago: 3 * time.Minute, noDate: true},
-		{name: "a completion after the Date still converges", ago: -5 * time.Minute, window: 30 * time.Millisecond, refused: true},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			t.Parallel()
-			date := time.Now().Add(tc.skew).Truncate(time.Second)
-			state, status, completed := k0rdent.ClusterStateFailed, k0rdent.OperationStatusFailed, date.Add(-tc.ago)
-			c := k0rdent.Cluster{State: &state, Operation: &k0rdent.Operation{Status: &status, CompletedAt: &completed}}
-			resp := &http.Response{Header: http.Header{"Date": {date.UTC().Format(http.TimeFormat)}}}
-			if tc.noDate {
-				resp.Header = http.Header{}
-			}
-			window := tc.window
-			if window == 0 {
-				window = 2 * time.Minute
-			}
-			ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
-			defer cancel()
-			err := clusterStates.awaitSettled(ctx, waitConfig{Interval: 10 * time.Millisecond, ProvisionalFailureWindow: window},
-				"the cluster", func(context.Context) (*k0rdent.Cluster, *http.Response, []byte, error) { return &c, resp, nil, nil })
-			if refusedByPlatform(err) != tc.refused || failedWhenStopped(err) == tc.refused {
-				t.Errorf("err = %v, want refused %v", err, tc.refused)
-			}
-		})
-	}
-}
-
-// The wait on a `failed` cluster can end at its first read, so on_failed says
-// where the window starts.
-func TestOnFailedSaysWhereTheWindowStarts(t *testing.T) {
-	t.Parallel()
-	var s resource.SchemaResponse
-	(&clusterResource{}).Schema(context.Background(), resource.SchemaRequest{}, &s)
-	text := s.Schema.Attributes[onFailedAttribute].GetMarkdownDescription()
-	if !strings.Contains(text, "waits up to 2m for the platform to bring the cluster back to `active`, and fails, deleting "+
-		"nothing, if it doesn't. That time counts from when the operation that failed the cluster completed") {
-		t.Errorf("on_failed's description:\n%s", text)
 	}
 }
