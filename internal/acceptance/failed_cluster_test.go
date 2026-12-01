@@ -210,14 +210,11 @@ func TestAccAClusterFailedWhenItsWaitTimesOutIsReportedFailed(t *testing.T) {
 		reads    int
 	}{
 		{name: "acc-failed-create-wait", markers: createFails,
-			want: []string{"The cluster did not become active", "The next apply plans to replace it", "terraform destroy", "At the last read"}},
-		// The window counts from the failure's completion, so a failure the
-		// import already found may be past it, or still inside it, when the
-		// apply's 1s timeout ends. Either way it's still failed.
+			want: []string{"The cluster did not become active", "terraform destroy"}},
 		{name: "acc-failed-before-wait", markers: createFails, imported: true,
 			want: []string{"The cluster is still failed", "terraform destroy"}},
 		{name: "acc-failed-during-wait", markers: createsSlowly + " " + createFails, imported: true, reads: 24,
-			want: []string{"The cluster's create failed", "At the last read"}},
+			want: []string{"The cluster's create failed"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
@@ -242,10 +239,8 @@ func TestAccAClusterFailedWhenItsWaitTimesOutIsReportedFailed(t *testing.T) {
 			if ok {
 				t.Fatalf("the apply passed on a cluster that's failed:\n%s", out)
 			}
-			mustSay(t, "the apply", out, append(tc.want, "reason RESERVATION_FAILED", "Nothing was deleted")...)
-			if tc.imported {
-				mustSay(t, "the apply", out, replaceAdvice)
-			}
+			mustSay(t, "the apply", out, append(tc.want, "At the last read", "reason RESERVATION_FAILED",
+				"Nothing was deleted", replaceAdvice)...)
 			if strings.Contains(out, "is still being created") {
 				t.Errorf("the apply calls a failed cluster still being created:\n%s", out)
 			}

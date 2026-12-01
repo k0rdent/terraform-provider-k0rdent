@@ -64,10 +64,7 @@ func (neverLowered) Description(context.Context) string {
 
 func (n neverLowered) MarkdownDescription(ctx context.Context) string { return n.Description(ctx) }
 
-func (neverLowered) PlanModifyInt64(ctx context.Context, req planmodifier.Int64Request, resp *planmodifier.Int64Response) {
-	if isAdoptOnly(ctx, req.Config) {
-		return
-	}
+func (neverLowered) PlanModifyInt64(_ context.Context, req planmodifier.Int64Request, resp *planmodifier.Int64Response) {
 	from, to := req.StateValue, resp.PlanValue
 	if from.IsNull() || from.IsUnknown() || to.IsNull() || to.IsUnknown() || to.ValueInt64() >= from.ValueInt64() {
 		return
@@ -122,11 +119,8 @@ func storageRaised(plan, state clusterModel) bool {
 // be retried shortly". Alone in the request, that 409 can only be about the
 // raise, so it waits for the cluster to settle and is sent again, at most
 // maxStorageRaises times. Every other refusal, a quota one included, is the
-// answer. A 503 the quota check couldn't make is resent by the transport,
-// since the contract says it changed nothing. For a row that holds a UID, the
-// resend goes only after a read of the UID (confirmBeforeResend). The 409
-// wait reads only the held UID too.
-func (r *clusterResource) raiseStorage(ctx context.Context, target clusterTarget, id, held string, ceiling types.Int64) diag.Diagnostics {
+// answer. A 503 the quota check couldn't make is resent by the transport.
+func (r *clusterResource) raiseStorage(ctx context.Context, target clusterTarget, id string, ceiling types.Int64) diag.Diagnostics {
 	var diags diag.Diagnostics
 	body := k0rdent.ClusterUpdateRequest{Storage: storageRequest(ceiling)}
 	for attempt := 1; ; attempt++ {
@@ -136,7 +130,6 @@ func (r *clusterResource) raiseStorage(ctx context.Context, target clusterTarget
 			return diags
 		}
 		if got.JSON200 != nil || got.JSON202 != nil {
-			noteSent(ctx, "storage raise")
 			return diags
 		}
 		if !unsettledRaise(got.HTTPResponse, got.Body) || attempt == maxStorageRaises {
@@ -157,11 +150,7 @@ func (r *clusterResource) raiseStorage(ctx context.Context, target clusterTarget
 			"it's sent again once the cluster settles", withRequestID(map[string]any{
 			"cluster": id, "attempt": attempt,
 		}, got.HTTPResponse, got.Body))
-		read := r.reader(target, id)
-		if held != "" {
-			read = readHeldCluster(read, held, "storage poll")
-		}
-		if err := r.waitForCluster(ctx, target, id, "the cluster to settle before raising its storage ceiling", read); err != nil {
+		if err := r.waitForSettled(ctx, target, id, "the cluster to settle before raising its storage ceiling"); err != nil {
 			addClusterWaitError(&diags, "The cluster did not settle for its storage ceiling raise", changeKeepsRunning, err)
 			return diags
 		}

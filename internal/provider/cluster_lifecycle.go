@@ -2,7 +2,6 @@ package provider
 
 import (
 	"net/http"
-	"time"
 
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent"
 )
@@ -43,14 +42,6 @@ var clusterStates = stateKind[k0rdent.Cluster]{
 	// already treats as final (cluster_failed.go).
 	final: func(c k0rdent.Cluster) bool {
 		return !failedRead{Reason: reasonString(c.StateReason)}.waits()
-	},
-	// The failed operation's completion, so the window a later run reads
-	// isn't restarted by a create timeout shorter than it.
-	failedSince: func(c k0rdent.Cluster) time.Time {
-		if now := snapshotOfCluster(c); now.status == k0rdent.OperationStatusFailed {
-			return now.completed
-		}
-		return time.Time{}
 	},
 	settle: stateTable{
 		// Required by the contract, absent in practice: there is nothing to

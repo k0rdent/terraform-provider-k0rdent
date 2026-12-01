@@ -68,7 +68,7 @@ func TestAwaitAdmittedReportsAProvisionalRefusalAtTimeout(t *testing.T) {
 	cfg.ProvisionalFailureWindow = time.Minute
 	err := awaitAdmitted(context.Background(), cfg, "the write to be admitted", sendOK(&sends),
 		func(context.Context, *http.Response, []byte) (bool, *k0rdent.APIError, error) {
-			return false, busyRefusal, provisionalFailure{err: busyRefusal}
+			return false, busyRefusal, provisionalFailure{busyRefusal}
 		})
 	if !isRefusedUntilTimeout(err) {
 		t.Fatalf("err = %v, want the refusal through the timeout", err)

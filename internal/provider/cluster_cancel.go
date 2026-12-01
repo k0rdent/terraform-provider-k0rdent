@@ -4,9 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"io"
 	"net/http"
-	"syscall"
 	"time"
 
 	"github.com/hashicorp/terraform-plugin-framework/diag"
@@ -64,13 +62,12 @@ func addClusterWaitError(diags *diag.Diagnostics, summary, advice string, err er
 // can't see a tainted cluster that's being replaced either: Terraform plans
 // that replacement with a null prior state, so the plan looks like a create,
 // and createGuard's warning names the cancel instead.
-func warnOnBusyDestroy(ctx context.Context, st tfsdk.State, private privateState, diags *diag.Diagnostics) {
-	var prior, id, onBusy, onCreate types.String
+func warnOnBusyDestroy(ctx context.Context, st tfsdk.State, diags *diag.Diagnostics) {
+	var prior, id, onBusy types.String
 	// Not worth failing a plan over: a state that can't be read warns nobody.
 	if st.GetAttribute(ctx, path.Root("state"), &prior).HasError() ||
 		st.GetAttribute(ctx, path.Root("id"), &id).HasError() ||
-		st.GetAttribute(ctx, path.Root(onDestroyBusyAttribute), &onBusy).HasError() ||
-		st.GetAttribute(ctx, path.Root(onCreateTimeoutAttribute), &onCreate).HasError() {
+		st.GetAttribute(ctx, path.Root(onDestroyBusyAttribute), &onBusy).HasError() {
 		return
 	}
 	from := k0rdent.ClusterState(prior.ValueString())
@@ -95,8 +92,8 @@ func warnOnBusyDestroy(ctx context.Context, st tfsdk.State, private privateState
 			"upgrade leaves the cluster `failed`, which the platform does not upgrade again. If the "+
 			"destroy then fails, running it again deletes the `failed` cluster.\n\nTo let the operation finish, wait "+
 			"until the cluster reads `active` and plan again, or set `on_destroy_busy = \"wait\"` and apply it "+
-			"before destroying. That apply sends nothing and doesn't wait.%s", from,
-			busyUntaintAdvice(recoversUnattended(ctx, private, onCreate)))))
+			"before destroying. That apply sends nothing and doesn't wait. If the cluster is tainted, run "+
+			"`terraform untaint` on it first, or the apply replaces it rather than recording the change.", from)))
 }
 
 // startDelete sends deleteCluster and reports whether there is a delete to
@@ -118,29 +115,16 @@ func warnOnBusyDestroy(ctx context.Context, st tfsdk.State, private privateState
 // held is the uid the row holds, "" for none. A cancel and a delete go by id,
 // so every read before one checks the uid: a cluster under the id with
 // another uid reads as gone, and nothing more is sent. See own_object.go.
-func (r *clusterResource) startDelete(ctx context.Context, target clusterTarget, id, held, onBusy string, keep bool, mark failedCreateMark, diags *diag.Diagnostics) bool {
+func (r *clusterResource) startDelete(ctx context.Context, target clusterTarget, id, held, onBusy string, diags *diag.Diagnostics) bool {
 	var refused *k0rdent.DeleteClusterResponse
 	cancelled := false
 	waits := 0
 	another := ""
-	gone := false
 	read := func(ctx context.Context) (clusterNow, error) {
 		now, err := r.clusterNow(ctx, target, id)
-		if err == nil && !now.found {
-			gone = true
-		}
-		// An authoritative 404 ends a replacement's delete as it ends any other.
-		if err == nil && now.found && !mark.missing() && !mark.matches(now) {
-			return clusterNow{}, errors.New("the cluster changed since the plan. Plan again before deleting it")
-		}
-		if err == nil && now.found && held != "" {
-			if now.uid == "" {
-				return clusterNow{}, errors.New("the cluster read returned no UID, so the recorded UID can't be confirmed. Plan again before deleting it")
-			}
-			if now.uid != held {
-				another = now.uid
-				return clusterNow{another: now.uid}, nil
-			}
+		if err == nil && now.found && held != "" && now.uid != "" && now.uid != held {
+			another = now.uid
+			return clusterNow{another: now.uid}, nil
 		}
 		return now, err
 	}
@@ -149,15 +133,6 @@ func (r *clusterResource) startDelete(ctx context.Context, target clusterTarget,
 			addAnotherObjectAtDestroy(diags, "cluster", id, held, another)
 		}
 	}()
-	if held != "" {
-		ctx = confirmBeforeResend(ctx, func(ctx context.Context) error {
-			now, err := read(ctx)
-			if err == nil && !now.found {
-				err = errors.New("the cluster under the id isn't the one this state holds")
-			}
-			return err
-		})
-	}
 	// A destroy that stopped waiting left the cluster `deleting`, and this one
 	// waits for that delete rather than send another, which the platform
 	// answers 409. A failed read leaves it to the DELETE, as before, unless
@@ -179,39 +154,10 @@ func (r *clusterResource) startDelete(ctx context.Context, target clusterTarget,
 		}
 	}
 	for asked := 0; asked < maxDeleteAsks; {
-		if another != "" || gone {
+		if another != "" {
 			return false
 		}
 		deleted, err := r.meta.Client.DeleteClusterWithResponse(ctx, target.region, target.project, id)
-		var answer *http.Response
-		if deleted != nil {
-			answer = deleted.HTTPResponse
-		}
-		if held != "" && unanswered(answer, err) && ctx.Err() == nil {
-			// The transport doesn't resend this (confirmBeforeResend), so a read
-			// of the held UID says what it did. Still settled under the held UID,
-			// nothing landed, and the DELETE goes again. One that did land and
-			// meets this resend is answered 409, which the path below waits out.
-			current, readErr := read(ctx)
-			// Only a gateway timeout or a drop is sent again here. The
-			// transport already resent a 429 or a 503 as far as it would.
-			settled := (current.state == k0rdent.ClusterStateActive || current.state == k0rdent.ClusterStateFailed) &&
-				gatewayOrDrop(answer, err)
-			switch {
-			case readErr != nil:
-			case !current.found || current.state == k0rdent.ClusterStateDeleting:
-				return current.found
-			case settled && asked+1 < maxDeleteAsks:
-				asked++
-				continue
-			case settled:
-				addAdvisedError(diags, "Could not delete the cluster", fmt.Sprintf("The platform didn't say whether it "+
-					"took the delete, %d times, and the cluster still reads `%s` under the UID this state holds. "+
-					"Nothing more was sent. Run `terraform destroy` again: it reads the cluster first, and waits "+
-					"for a delete already under way.", maxDeleteAsks, current.state), deleteAnswer(answer, deleted, err))
-				return false
-			}
-		}
 		switch {
 		case err != nil:
 			addAPIError(diags, "delete the cluster", nil, nil, err)
@@ -249,7 +195,7 @@ func (r *clusterResource) startDelete(ctx context.Context, target clusterTarget,
 			cancelled = true
 			asked++
 		case deleteAwaitsOperation:
-			if !r.awaitOperation(ctx, id, read, current, waits, keep, diags) {
+			if !r.awaitOperation(ctx, id, read, current, waits, diags) {
 				return false
 			}
 			waits++
@@ -260,23 +206,6 @@ func (r *clusterResource) startDelete(ctx context.Context, target clusterTarget,
 	}
 	addAPIError(diags, "delete the cluster", refused.HTTPResponse, refused.Body, nil)
 	return false
-}
-
-// gatewayOrDrop is an answer that doesn't say whether the platform acted: a
-// 502, a 504 or a connection dropped before any answer.
-func gatewayOrDrop(resp *http.Response, err error) bool {
-	if err != nil {
-		return errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, syscall.ECONNRESET)
-	}
-	return resp != nil && (resp.StatusCode == http.StatusBadGateway || resp.StatusCode == http.StatusGatewayTimeout)
-}
-
-// deleteAnswer is the error a DELETE's answer stands for.
-func deleteAnswer(resp *http.Response, deleted *k0rdent.DeleteClusterResponse, err error) error {
-	if err != nil || deleted == nil {
-		return err
-	}
-	return k0rdent.CheckResponse(resp, deleted.Body)
 }
 
 // maxDeleteAsks is how many times a destroy sends deleteCluster before it
@@ -293,9 +222,9 @@ const maxDeleteAsks = 3
 // states the platform deletes from, and a delete another run started is
 // waited for by the delete that follows. read is startDelete's read of the
 // cluster.
-func (r *clusterResource) awaitOperation(ctx context.Context, id string, read func(context.Context) (clusterNow, error), now clusterNow, waited int, keep bool, diags *diag.Diagnostics) bool {
+func (r *clusterResource) awaitOperation(ctx context.Context, id string, read func(context.Context) (clusterNow, error), now clusterNow, waited int, diags *diag.Diagnostics) bool {
 	const summary = "The cluster's operation did not finish before the destroy timed out"
-	advice := awaitTimedOutAdvice(string(now.state), keep)
+	advice := awaitTimedOutAdvice(string(now.state))
 	if waited > 0 {
 		if err := sleepOrCancel(ctx, fullJitter(backoffCeiling(r.meta.Wait, waited-1, time.Minute))); err != nil {
 			addAdvisedError(diags, summary, advice, err)
@@ -327,9 +256,8 @@ type clusterNow struct {
 	execution string
 	// status is `operation.status`, which reads `cancelled` once a cancel
 	// has settled the cluster.
-	status      k0rdent.OperationStatus
-	completed   time.Time
-	uid, reason string
+	status k0rdent.OperationStatus
+	uid    string
 	// another is the uid of a cluster under the id that isn't the row's,
 	// which a destroy reads as its own being gone.
 	another string
@@ -376,7 +304,7 @@ func (r *clusterResource) cancelOperation(ctx context.Context, target clusterTar
 			break
 		}
 		if isNotFound(got.HTTPResponse, got.Body) {
-			return false
+			return true // gone; the next delete says so
 		}
 		advice := fmt.Sprintf("The cluster is `%s`, and the platform deletes a cluster only once it is `active` "+
 			"or `failed`, so the destroy cancels the running operation first. The platform refused the cancel. "+
@@ -544,24 +472,17 @@ func readClusterNow(ctx context.Context, client *k0rdent.ClientWithResponses, ta
 		}
 		return clusterNow{}, answeredWithout(got.HTTPResponse, "cluster")
 	}
-	return snapshotOfCluster(*got.JSON200), nil
-}
-
-func snapshotOfCluster(c k0rdent.Cluster) clusterNow {
-	out := clusterNow{found: true, uid: uidOf(c.Uid), reason: reasonString(c.StateReason)}
-	if c.State != nil {
-		out.state = *c.State
+	out := clusterNow{found: true, uid: uidOf(got.JSON200.Uid)}
+	if got.JSON200.State != nil {
+		out.state = *got.JSON200.State
 	}
-	if op := c.Operation; op != nil {
+	if op := got.JSON200.Operation; op != nil {
 		if op.ExecutionId != nil {
 			out.execution = *op.ExecutionId
 		}
 		if op.Status != nil {
 			out.status = *op.Status
 		}
-		if op.CompletedAt != nil {
-			out.completed = *op.CompletedAt
-		}
 	}
-	return out
+	return out, nil
 }
