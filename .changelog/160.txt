@@ -1,0 +1,19 @@
+```release-note:new-data-source
+k0rdent_kubernetes_clusters
+```
+
+```release-note:enhancement
+resource/k0rdent_kubernetes_cluster: Add `on_create_timeout`. With `keep`, a create that reaches its timeout stays in state untainted, and the next apply waits for the same cluster. A failed create records its UID and stays untainted only with `keep`.
+```
+
+```release-note:enhancement
+resource/k0rdent_kubernetes_cluster: Add the write-only `create_token`. A create interrupted before state was saved is adopted on the next apply only when the token, project and region match, and the cluster's UID guards later deletes. Adding it to a cluster already in state writes the token to the cluster's tag in place, so a later recovery by the token finds it
+```
+
+```release-note:enhancement
+resource/k0rdent_kubernetes_cluster: Add `adopt_only` for recovery by `create_token`. It requires `on_create_timeout = "keep"` and records the cluster's current state without writing to it or waiting for an operation, so a destroy can follow an interrupted create.
+```
+
+```release-note:note
+provider: Terraform 1.15.5 is tested alongside the latest two minor releases
+```

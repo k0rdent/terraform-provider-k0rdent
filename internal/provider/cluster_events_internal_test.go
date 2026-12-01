@@ -255,6 +255,38 @@ func TestATimedOutWaitNamesTheLastRuntimeEvent(t *testing.T) {
 	}
 }
 
+func TestDeletePollUsesTheHeldUID(t *testing.T) {
+	const ours, theirs = "00000000-0000-4000-8000-0000000000aa", "00000000-0000-4000-8000-0000000000bb"
+	for _, tc := range []struct {
+		name, uid, want string
+	}{
+		{name: "another UID means the held cluster is gone", uid: theirs, want: errHeldClusterGone.Error()},
+		{name: "an omitted UID confirms nothing", want: "returned no UID"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mux := http.NewServeMux()
+			mux.HandleFunc("GET /v1/regions/{r}/projects/{p}/compute/clusters/{id}", func(w http.ResponseWriter, _ *http.Request) {
+				body := map[string]any{"id": "c1", "state": "active"}
+				if tc.uid != "" {
+					body["uid"] = tc.uid
+				}
+				writeJSON(w, body)
+			})
+			mux.HandleFunc("GET /v1/regions/{r}/projects/{p}/compute/clusters/{id}/runtime/events", func(w http.ResponseWriter, _ *http.Request) {
+				t.Error("the delete poll read the other cluster's lifecycle log")
+				http.NotFound(w, nil)
+			})
+			server := httptest.NewServer(mux)
+			t.Cleanup(server.Close)
+			r := &clusterResource{meta: testClusterMeta(t, server.URL, time.Minute)}
+			err := r.waitForDeleted(context.Background(), clusterTarget{region: "test", project: "test"}, "c1", ours)
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("waitForDeleted() = %v, want %q", err, tc.want)
+			}
+		})
+	}
+}
+
 // A delete is followed and explained the way a create is, and both name the
 // execution id, which is what the platform's operators look a run up by.
 // Without it, a delete that ended `failed` said only "an internal error occurred".
@@ -271,7 +303,7 @@ func TestADeleteThatEndsFailedNamesItsExecution(t *testing.T) {
 	server := httptest.NewServer(mux)
 	t.Cleanup(server.Close)
 	r := &clusterResource{meta: testClusterMeta(t, server.URL, time.Minute)}
-	err := r.waitForDeleted(context.Background(), clusterTarget{region: "test", project: "test"}, "c1")
+	err := r.waitForDeleted(context.Background(), clusterTarget{region: "test", project: "test"}, "c1", "")
 	if err == nil {
 		t.Fatal("a failed delete finished")
 	}
@@ -295,7 +327,7 @@ func TestATimedOutDeleteNamesTheLastEventAndItsExecution(t *testing.T) {
 	}))
 	t.Cleanup(server.Close)
 	r := &clusterResource{meta: testClusterMeta(t, server.URL, 200*time.Millisecond)}
-	err := r.waitForDeleted(context.Background(), clusterTarget{region: "test", project: "test"}, "c1")
+	err := r.waitForDeleted(context.Background(), clusterTarget{region: "test", project: "test"}, "c1", "")
 	if err == nil || !strings.Contains(err.Error(), "waited") {
 		t.Fatalf("waitForDeleted() = %v, want a timeout", err)
 	}

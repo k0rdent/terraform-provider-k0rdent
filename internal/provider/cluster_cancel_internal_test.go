@@ -77,7 +77,9 @@ type cancelAPI struct {
 	// a new one under the id, with uid newcomer, `creating` and settling
 	// `active` two reads later. Zero never.
 	replacedOnRead int
-	reads          int
+	// goneAfterRead makes that numbered read answer 404.
+	goneAfterRead int
+	reads         int
 	// readsFail answers every read 500.
 	readsFail bool
 }
@@ -121,6 +123,9 @@ func (a *cancelAPI) serve(t *testing.T) *httptest.Server {
 		if a.reads++; a.reads == a.replacedOnRead {
 			a.state, a.uid, a.execution, a.opStatus, a.busyReads, a.settlesAfter = "creating", newcomer, "theirs", "", 0, 2
 		}
+		if a.goneAfterRead == a.reads {
+			a.state = ""
+		}
 		if a.readsFail {
 			writeTestError(t, w, http.StatusInternalServerError, "unavailable")
 			return
@@ -131,7 +136,11 @@ func (a *cancelAPI) serve(t *testing.T) *httptest.Server {
 			return
 		case "deleting":
 			a.state = "" // gone on the next read
-			writeJSON(w, map[string]any{"id": "c1", "state": "deleting"})
+			body := map[string]any{"id": "c1", "state": "deleting"}
+			if a.uid != "" {
+				body["uid"] = a.uid
+			}
+			writeJSON(w, body)
 			return
 		}
 		if (a.state == "creating" || a.state == "updating") && a.settlesAfter > 0 {
@@ -715,7 +724,7 @@ func TestPlanWarnsAboutTheDestroyItWillDo(t *testing.T) {
 			}
 			raw, s := testValue(t, r, values)
 			var diags diag.Diagnostics
-			warnOnBusyDestroy(context.Background(), tfsdk.State{Raw: raw, Schema: s.Schema}, &diags)
+			warnOnBusyDestroy(context.Background(), tfsdk.State{Raw: raw, Schema: s.Schema}, nil, &diags)
 			if !hasWarning(diags, tc.want) || hasWarning(diags, tc.not) {
 				t.Errorf("warnings = %v, want one that says %q", diags.Warnings(), tc.want)
 			}
@@ -728,29 +737,75 @@ func TestPlanWarnsAboutTheDestroyItWillDo(t *testing.T) {
 // mid-create, the commonest one a destroy meets mid-operation, would always be
 // cancelled.
 func TestATimedOutCreateKeepsTheDestroySettings(t *testing.T) {
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	// The POST answers before the second read expires the wait's deadline. A
+	// wall-clock timeout could expire during the POST and test another path.
+	ctx := newTestDeadline(t)
+	var reads atomic.Int32
+	server := resettingServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method == http.MethodPost {
 			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(http.StatusCreated)
 			_, _ = fmt.Fprint(w, `{"id":"c1","state":"creating"}`)
 			return
 		}
+		if reads.Add(1) == 2 {
+			ctx.expire()
+		}
 		writeJSON(w, map[string]any{"id": "c1", "state": "creating"})
 	}))
 	t.Cleanup(server.Close)
 
-	r := &clusterResource{meta: testClusterMeta(t, server.URL, 20*time.Millisecond)}
+	r := &clusterResource{meta: testClusterMeta(t, server.URL, time.Hour)}
 	values := clusterValues(verRef(1), "", 2, "")
 	values[onDestroyBusyAttribute] = str(destroyWaits)
 	planRaw, s := testValue(t, r, values)
 	nullRaw := tftypes.NewValue(planRaw.Type(), nil)
 	resp := resource.CreateResponse{State: tfsdk.State{Raw: nullRaw, Schema: s.Schema}}
-	r.Create(context.Background(), resource.CreateRequest{Plan: tfsdk.Plan{Raw: planRaw, Schema: s.Schema}}, &resp)
+	r.Create(ctx, resource.CreateRequest{Plan: tfsdk.Plan{Raw: planRaw, Schema: s.Schema}}, &resp)
 	if !resp.Diagnostics.HasError() {
 		t.Fatal("a create that never settled reported success")
 	}
+	if got := stateAttr(t, resp.State, "id"); got != "c1" {
+		t.Errorf("id in state = %q, want the answered create's id", got)
+	}
 	if got := stateAttr(t, resp.State, onDestroyBusyAttribute); got != destroyWaits {
 		t.Errorf("on_destroy_busy in state = %q, want %q", got, destroyWaits)
+	}
+}
+
+// A configured id isn't enough to record a create whose answer never arrived:
+// it may name a cluster this state has never managed.
+func TestATimeoutBeforeTheCreateAnswerRecordsNothing(t *testing.T) {
+	ctx := newTestDeadline(t)
+	release := make(chan struct{})
+	defer close(release)
+	server := resettingServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			t.Errorf("request after the unanswered POST: %s %s", r.Method, r.URL.Path)
+			writeJSON(w, map[string]any{"id": "c1", "state": "creating"})
+			return
+		}
+		ctx.expire()
+		<-release
+	}))
+	t.Cleanup(server.Close)
+
+	r := &clusterResource{meta: testClusterMeta(t, server.URL, time.Hour)}
+	planRaw, s := testValue(t, r, clusterValues(verRef(1), "", 2, ""))
+	nullRaw := tftypes.NewValue(planRaw.Type(), nil)
+	resp := resource.CreateResponse{State: tfsdk.State{Raw: nullRaw, Schema: s.Schema}}
+	r.Create(ctx, resource.CreateRequest{Plan: tfsdk.Plan{Raw: planRaw, Schema: s.Schema}}, &resp)
+	if !resp.Diagnostics.HasError() {
+		t.Fatal("an unanswered create reported success")
+	}
+	if !resp.State.Raw.IsNull() {
+		t.Errorf("id in state = %q, want nothing recorded", stateAttr(t, resp.State, "id"))
+	}
+	text := diagText(resp.Diagnostics)
+	for _, want := range []string{"got no answer", "Nothing is recorded in state", `"c1" was set in configuration`} {
+		if !strings.Contains(text, want) {
+			t.Errorf("diagnostic does not say %q:\n%s", want, text)
+		}
 	}
 }
 
@@ -1025,6 +1080,52 @@ func TestDestroySendsNothingUncheckedWhenTheReadFails(t *testing.T) {
 	}
 }
 
+func TestDirectCancel404StopsDestroy(t *testing.T) {
+	const ours = "00000000-0000-4000-8000-0000000000aa"
+	api := &cancelAPI{state: "creating", uid: ours, held: ours, cancelStatus: http.StatusNotFound}
+	resp := api.destroy(t)
+	if resp.Diagnostics.HasError() {
+		t.Fatalf("destroy after a cancel 404: %v", resp.Diagnostics.Errors())
+	}
+	if got := api.callList(); got != "delete cancel" {
+		t.Fatalf("destroy calls = %q, want delete cancel without another delete", got)
+	}
+}
+
+func TestDestroyStopsWhenCancelWaitFindsAbsence(t *testing.T) {
+	const ours = "00000000-0000-4000-8000-0000000000aa"
+	for _, tc := range []struct {
+		name        string
+		afterCancel string
+		goneRead    int
+		onBusy      string
+	}{
+		{name: "cancel response then 404", afterCancel: "gone"},
+		{name: "busy wait then 404", goneRead: 3, onBusy: destroyWaits},
+		{name: "another UID before a resend", goneRead: 3, onBusy: destroyWaits},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			api := &cancelAPI{state: "creating", uid: ours, held: ours, afterCancel: tc.afterCancel, onBusy: tc.onBusy}
+			if tc.name == "another UID before a resend" {
+				api.replacedOnRead = tc.goneRead
+			} else {
+				api.goneAfterRead = tc.goneRead
+			}
+			resp := api.destroy(t)
+			if resp.Diagnostics.HasError() {
+				t.Fatalf("destroy after confirmed absence: %v", resp.Diagnostics.Errors())
+			}
+			want := "delete"
+			if tc.afterCancel != "" {
+				want = "delete cancel"
+			}
+			if got := api.callList(); got != want {
+				t.Fatalf("destroy calls = %q, want %q", got, want)
+			}
+		})
+	}
+}
+
 // A row holding the uid of the cluster it reads is destroyed as before, and
 // so is a row holding none, which can't tell the clusters apart.
 func TestDestroyDeletesTheClusterItHolds(t *testing.T) {
@@ -1082,6 +1183,52 @@ func TestAChangeWaitThatStopsOnAFailedClusterDoesNotSayItIsStillRunning(t *testi
 					t.Errorf("failed: doesn't say %q:\n%s", want, detail)
 				}
 			}
+		}
+	}
+}
+
+// A failed-create replacement whose cluster is already gone ends its delete
+// as any destroy that reads 404 does: with success and nothing sent.
+func TestReplacementDeleteSucceedsWhenTheClusterIsGone(t *testing.T) {
+	const held = "00000000-0000-4000-8000-000000000009"
+	api := &cancelAPI{state: "", held: held, uid: held}
+	server := api.serve(t)
+	r := &clusterResource{meta: testClusterMeta(t, server.URL, time.Minute)}
+	raw, s := testValue(t, r, clusterValues(verRef(1), verRef(1), 2, "failed"))
+	st := tfsdk.State{Raw: raw, Schema: s.Schema}
+	req := resource.DeleteRequest{State: st}
+	freshPrivate(t, &req.Private, nil)
+	ctx := context.Background()
+	if d := recordUID(ctx, req.Private, held); d.HasError() {
+		t.Fatal(d)
+	}
+	mark := failedCreateMark{UID: held, Execution: "e1", CompletedAt: time.Date(2026, 9, 21, 0, 20, 0, 1, time.UTC)}
+	if d := recordFailedCreate(ctx, req.Private, mark); d.HasError() {
+		t.Fatal(d)
+	}
+	resp := resource.DeleteResponse{State: st}
+	r.Delete(ctx, req, &resp)
+	if resp.Diagnostics.HasError() || api.callList() != "" {
+		t.Errorf("calls %q, diagnostics:\n%s", api.callList(), diagText(resp.Diagnostics))
+	}
+}
+
+// A destroy plan over a cluster made under a create token gives no untaint
+// advice, though the destroy has no configuration to read the token from.
+func TestTheBusyDestroyWarningReadsTheTokenMark(t *testing.T) {
+	r := &clusterResource{}
+	raw, s := testValue(t, r, clusterValues(verRef(1), verRef(1), 2, "updating"))
+	for _, marked := range []bool{false, true} {
+		private := memPrivate{}
+		if marked {
+			if d := recordTokenCreate(context.Background(), private); d.HasError() {
+				t.Fatal(d)
+			}
+		}
+		var diags diag.Diagnostics
+		warnOnBusyDestroy(context.Background(), tfsdk.State{Raw: raw, Schema: s.Schema}, private, &diags)
+		if strings.Contains(diagText(diags), "terraform untaint") == marked {
+			t.Errorf("token mark %t:\n%s", marked, diagText(diags))
 		}
 	}
 }

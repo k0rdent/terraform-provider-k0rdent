@@ -95,6 +95,9 @@ type stateKind[T any] struct {
 	// final says a failsProvisionally body is one the platform won't take
 	// back, so the wait reports it on sight.
 	final func(T) bool
+	// failedSince is when the platform says a failsProvisionally body
+	// failed, on its own clock, zero when it doesn't say.
+	failedSince func(T) time.Time
 
 	// settle is the policy while a create or update settles.
 	settle stateTable
@@ -215,10 +218,30 @@ func (k stateKind[T]) awaitSettled(ctx context.Context, cfg waitConfig, what str
 		var provisional provisionalFailure
 		if errors.As(err, &provisional) {
 			failing = provisional.err
+			if k.failedSince != nil {
+				provisional.since = failedAtLocally(k.failedSince(*body), resp)
+				err = provisional
+			}
 		}
 		return done, err
 	})
 	return withFailure(withLastState(err, last), failing)
+}
+
+// failedAtLocally is when a failure the platform timed at completed happened,
+// on the runner's clock. Its age is taken on the platform's clock alone, from
+// the same answer's Date header, so clock skew can't shorten the window. Zero
+// without a usable Date. Either that or a completion after the Date leaves
+// waitFor counting from this read.
+func failedAtLocally(completed time.Time, resp *http.Response) time.Time {
+	if completed.IsZero() || resp == nil {
+		return time.Time{}
+	}
+	date, err := http.ParseTime(resp.Header.Get("Date"))
+	if err != nil {
+		return time.Time{}
+	}
+	return time.Now().Add(completed.Sub(date))
 }
 
 // awaitDeleted waits for a delete to finish, which a 404 says it has.
@@ -502,7 +525,7 @@ func probeVerdict(v verdict, err error) (bool, error) {
 	case keepWaiting:
 		return false, nil
 	case failsProvisionally:
-		return false, provisionalFailure{err}
+		return false, provisionalFailure{err: err}
 	default:
 		return false, err
 	}

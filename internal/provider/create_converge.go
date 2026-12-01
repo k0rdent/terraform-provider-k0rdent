@@ -71,7 +71,9 @@ import (
 //     digits made in this call, so finding it is the same proof. A configured
 //     id proves nothing, and a 409 on one is reported with the import command.
 //
-// Nothing is adopted across runs: a token lives only as long as one Create.
+// With no configured token, nothing is adopted across runs: a random token
+// lives only as long as one Create. A cluster can opt into a durable token.
+// Its 409 readback then uses the same proof to recover an interrupted run.
 
 // createTokenTagSuffix follows the provider's name in the token's tag key.
 const createTokenTagSuffix = "/create-token"
@@ -99,6 +101,8 @@ type createKey struct {
 	generated bool
 	// token is empty for a kind that has no tags to carry one.
 	token string
+	// durableToken is a token configuration supplied for recovery across runs.
+	durableToken bool
 }
 
 // newCreateKey takes the configured id, or makes one, and a token when the
@@ -239,6 +243,10 @@ const (
 	// the create landed. Record the id in state, so the next run refreshes it
 	// rather than creating again, and fail.
 	createUnconfirmed
+	// createAdoptAbsent: an adopt-only lookup found no object. The caller
+	// reports it. A configuration can plan no instance through the presence
+	// lookup instead.
+	createAdoptAbsent
 )
 
 // createdAs is the object a converging create ended on.
@@ -268,6 +276,14 @@ type convergingCreate struct {
 	// timeoutID is the id a 504 names in its metadata, if it names one. Nil
 	// for a kind whose 504 names none.
 	timeoutID func(resp *http.Response, body []byte) string
+	// keeps is a create that `on_create_timeout = "keep"` recovers with a
+	// plan and an apply, so its advice names no `untaint`.
+	keeps bool
+	// adoptOnly checks the id first and never sends a create. Exact durable
+	// provenance adopts, absence leaves state null, and mismatch is refused.
+	adoptOnly bool
+	// requireUID makes a token match without a UID unusable as an adoption proof.
+	requireUID bool
 	// busy waits out a 409 the platform answers while something the create
 	// depends on is mid-change. Nil for a kind whose create has no such 409.
 	busy *busyRetry
@@ -310,6 +326,9 @@ type convergingCreate struct {
 // A resource found by reading it back is done with the uid that read named.
 func (c convergingCreate) run(ctx context.Context) (createOutcome, createdAs, diag.Diagnostics) {
 	var diags diag.Diagnostics
+	if c.adoptOnly {
+		return c.adopt(ctx)
+	}
 	lost, raced := 0, 0
 	for {
 		a := c.send(ctx)
@@ -426,6 +445,34 @@ func (c convergingCreate) run(ctx context.Context) (createOutcome, createdAs, di
 	}
 }
 
+// adopt checks an existing object without sending a create. This is the
+// unattended apply counterpart of import, with a clean exit when it's absent.
+func (c convergingCreate) adopt(ctx context.Context) (createOutcome, createdAs, diag.Diagnostics) {
+	var diags diag.Diagnostics
+	l := c.lookup(ctx, c.key.id)
+	if l.failed() {
+		addLookupError(&diags, c.kind, c.key.id, l)
+		return createFailed, createdAs{}, diags
+	}
+	if !l.found {
+		return createAdoptAbsent, createdAs{}, diags
+	}
+	if c.proof(c.key.id, l) == "" {
+		c.addNotOurs(&diags, c.key.id, l, "was checked by an adopt-only apply", createAnswer{})
+		return createFailed, createdAs{}, diags
+	}
+	if c.requireUID && c.key.durableToken && l.uid == "" {
+		diags.AddError("Could not confirm the cluster's identity", "The token-matched cluster lookup returned no UID. Nothing was adopted. Plan again.")
+		return createFailed, createdAs{}, diags
+	}
+	diags.AddWarning(
+		fmt.Sprintf("Adopting the existing %s", c.kind),
+		fmt.Sprintf("The platform's %s %q has the exact `create_token` this configuration supplied. "+
+			"No create request was sent. The apply records its UID and state without waiting.",
+			c.kind, c.key.id))
+	return createDone, createdAs{id: c.key.id, uid: l.uid}, diags
+}
+
 // unconfirmed ends a create that a read could not settle. A generated id is
 // returned to be recorded: it was made in this call, so whatever it names is
 // this call's. A configured id is not, since it may name something this state
@@ -457,6 +504,12 @@ func (c convergingCreate) namedOnTimeout(a createAnswer) string {
 // still read back, and the one the answer named may not be this
 // configuration's at all, so both are left for the operator to look at.
 func (c convergingCreate) addNamedAnother(diags *diag.Diagnostics, status int, named string) {
+	if c.key.durableToken {
+		diags.AddError("The platform named another cluster than the one this create sent",
+			redactDiagnosticText(fmt.Sprintf("The create sent cluster %q, and the platform answered %d naming %q. Nothing was recorded. Check which cluster exists, then plan again with the same `id`, scope and `create_token`.",
+				c.key.id, status, named)))
+		return
+	}
 	diags.AddError(
 		fmt.Sprintf("The platform named another %s than the one this create sent", c.kind),
 		redactDiagnosticText(fmt.Sprintf("The create sent %s %q, and the platform answered %d naming %q. "+
@@ -474,6 +527,10 @@ func (c convergingCreate) addNamedAnother(diags *diag.Diagnostics, status int, n
 // refusal.
 func (c convergingCreate) claim(diags *diag.Diagnostics, id string, l createLookup, why string, a createAnswer) (createOutcome, createdAs, diag.Diagnostics) {
 	proof := c.proof(id, l)
+	if c.requireUID && c.key.durableToken && l.uid == "" {
+		diags.AddError("Could not confirm the cluster's identity", "The token-matched cluster lookup returned no UID. Nothing was adopted. Plan again.")
+		return createFailed, createdAs{}, *diags
+	}
 	if proof == "" {
 		c.addNotOurs(diags, id, l, why, a)
 		return createFailed, createdAs{}, *diags
@@ -504,6 +561,12 @@ func (c convergingCreate) proof(id string, l createLookup) string {
 // the platform answered when it answered. l is the read that found it.
 func (c convergingCreate) addNotOurs(diags *diag.Diagnostics, id string, l createLookup, why string, a createAnswer) {
 	cannot := "it carries no create token from this apply"
+	if c.key.durableToken {
+		cannot = "its create token does not exactly match the `create_token` this configuration supplied"
+		if l.token == "" {
+			cannot = "it carries no create token, so it cannot exactly match the `create_token` this configuration supplied"
+		}
+	}
 	if c.key.token == "" {
 		cannot = aKindMidSentence(c.kind) + " has no tags to carry a create token, and its id was set in configuration"
 	}
@@ -516,13 +579,17 @@ func (c convergingCreate) addNotOurs(diags *diag.Diagnostics, id string, l creat
 			"CI runner. Another configuration that uses the same `id` leaves one too."
 	}
 	detail := fmt.Sprintf("The create for %s %q %s. Reading it back found one this apply cannot "+
-		"show it created, since %s, so it is not taken over.%s\n\n"+
-		"If it is the one this configuration describes, import it, replacing <address> with this "+
-		"resource's address, such as %s.example:\n\n"+
-		"    terraform import <address> %s\n\n"+
-		"If another configuration or workspace manages it, choose another `id` for this one.",
-		c.kind, id, why, cannot, likely, c.resourceName, c.importID(id))
-	// The platform's own next step is left out: the import above is the one to take.
+		"show it created, since %s, so it is not taken over.%s\n\n", c.kind, id, why, cannot, likely)
+	if c.key.durableToken {
+		detail += "To recover a run interrupted while creating this cluster, pass the same `create_token` " +
+			"it used, with the same `id`, `region`, and `project`. Otherwise choose another `id`."
+	} else {
+		detail += fmt.Sprintf("If it is the one this configuration describes, import it, replacing <address> with this "+
+			"resource's address, such as %s.example:\n\n    terraform import <address> %s\n\n"+
+			"If another configuration or workspace manages it, choose another `id` for this one.",
+			c.resourceName, c.importID(id))
+	}
+	// The platform's next step might bypass the ownership check.
 	var apiErr *k0rdent.APIError
 	if a.resp != nil && errors.As(k0rdent.CheckResponse(a.resp, a.body), &apiErr) {
 		detail += "\n\n" + apiErrorDetailGuided(apiErr, false)
@@ -573,7 +640,12 @@ func (c convergingCreate) addUnconfirmed(diags *diag.Diagnostics, sendErr error,
 		detail += fmt.Sprintf("\n\nReading %q back to see whether it landed failed too: %s",
 			c.key.id, lookupErrorText(*l))
 	}
-	if c.key.generated {
+	if c.key.durableToken {
+		detail += "\n\nNothing is recorded. Plan again with the same `id`, `region`, `project`, and `create_token` so the next apply can recover the cluster if the create landed."
+	} else if c.key.generated && c.keeps {
+		detail += fmt.Sprintf("\n\nState records %q so that the next run reads it back rather than "+
+			"creating another. Terraform marks it tainted, so if the next plan finds it, applying replaces it.", c.key.id)
+	} else if c.key.generated {
 		detail += fmt.Sprintf("\n\nState records %q so that the next run reads it back rather than "+
 			"creating another. Terraform marks it tainted: if the next plan finds it and proposes to "+
 			"replace it, `terraform untaint` keeps it as it is.", c.key.id)
@@ -691,6 +763,10 @@ type createFinish[M any] struct {
 	waitSummary string
 	// reportWait reports a failed wait. Nil means the plain addWaitError.
 	reportWait func(diags *diag.Diagnostics, summary string, err error)
+	// keepTimeout records the last observed state without an error on a create
+	// timeout, and keepInterrupt does the same when the run is interrupted. Any
+	// other failure keeps the ordinary error.
+	keepTimeout, keepInterrupt bool
 	// read reads the settled resource back. found is false on a 404.
 	read func(ctx context.Context, id string) (state M, found bool, diags diag.Diagnostics)
 }
@@ -704,6 +780,10 @@ func (f createFinish[M]) run(ctx context.Context, create convergingCreate, plan 
 	var none M
 	outcome, made, createDiags := create.run(ctx)
 	diags.Append(createDiags...)
+	if outcome == createAdoptAbsent {
+		addAdoptAbsent(diags, create)
+		return none, false
+	}
 	if outcome == createFailed {
 		return none, false
 	}
@@ -722,6 +802,10 @@ func (f createFinish[M]) run(ctx context.Context, create convergingCreate, plan 
 		// A wait that stopped while the object read `failed` is reported as
 		// the failure, not as a create still running.
 		if stillRunning(err) && !failedWhenStopped(err) {
+			if interrupted := waitInterrupted(err); (interrupted && f.keepInterrupt) || (!interrupted && f.keepTimeout) {
+				keepStoppedCreate(ctx, create.kind, create.resourceName, made.uid, state, err, diags)
+				return none, false
+			}
 			addCreateStillRunning(diags, create.kind, create.resourceName, err, true)
 			return none, false
 		}
@@ -759,6 +843,15 @@ func (f createFinish[M]) run(ctx context.Context, create convergingCreate, plan 
 	}
 	diags.Append(state.Set(ctx, &got)...)
 	return got, true
+}
+
+func addAdoptAbsent(diags *diag.Diagnostics, create convergingCreate) {
+	diags.AddError(
+		fmt.Sprintf("No %s to adopt", create.kind),
+		fmt.Sprintf("There is no %s %q in the configured region and project. Nothing was created or "+
+			"recorded. Drive the managed resource's `for_each` from `"+ResourceName(clusterDataSourceSuffix+"s")+
+			"`, as the recovery guide shows, so absence plans no managed instance instead.", create.kind, create.key.id),
+	)
 }
 
 // pause waits before the nth resend of a create that lost a race.

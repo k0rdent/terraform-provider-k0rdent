@@ -114,8 +114,8 @@ func TestEveryStateAfterARefusedDelete(t *testing.T) {
 			reads: []string{"creating", "quiescing"}, calls: "delete cancel", err: "accepted the cancel of `e1`, and that isn't undone"},
 		{name: "a refused cancel on a cluster that settled asks again", deletes: []int{409}, cancelStatus: 409,
 			reads: []string{"creating", "active"}, calls: "delete cancel delete"},
-		{name: "a refused cancel on a cluster that is gone asks again", deletes: []int{409}, cancelStatus: 409,
-			reads: []string{"creating"}, calls: "delete cancel delete"},
+		{name: "a refused cancel on a cluster that is gone stops", deletes: []int{409}, cancelStatus: 409,
+			reads: []string{"creating"}, calls: "delete cancel"},
 		{name: "a refused cancel on a busy cluster stops", deletes: []int{409}, cancelStatus: 409,
 			reads: []string{"updating", "updating"}, calls: "delete cancel", err: "Could not cancel"},
 	} {
@@ -169,7 +169,7 @@ func TestEveryStateAfterARefusedScale(t *testing.T) {
 		t.Run(tc.state+" "+tc.conflict, func(t *testing.T) {
 			server, posts := scaleServerIn(t, tc.state, tc.conflict, 1)
 			r := &clusterResource{meta: testClusterMeta(t, server.URL, time.Minute)}
-			r.scaleOnce(context.Background(), clusterTarget{region: "test", project: "test"}, "c1",
+			r.scaleOnce(context.Background(), clusterTarget{region: "test", project: "test"}, "c1", "",
 				k0rdent.ClusterScaleRequest{})
 			if got := posts.Load() > 1; got != tc.retried {
 				t.Errorf("retried = %v (posts=%d), want %v", got, posts.Load(), tc.retried)
@@ -377,7 +377,7 @@ func upgradeTo(t *testing.T, api *upgradeAPI, want string) resource.UpdateRespon
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	resp := resource.UpdateResponse{State: tfsdk.State{Raw: planRaw, Schema: s.Schema}}
-	resp.Diagnostics = r.upgrade(ctx, clusterTarget{region: "test", project: "test"}, "c1", plan, &resp.State)
+	resp.Diagnostics = r.upgrade(ctx, clusterTarget{region: "test", project: "test"}, "c1", "", plan, &resp.State)
 	return resp
 }
 

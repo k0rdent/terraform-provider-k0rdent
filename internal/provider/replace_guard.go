@@ -354,6 +354,9 @@ func guardReplacement(ctx context.Context, what tenantState, req resource.Modify
 		return
 	}
 	for _, r := range replacing {
+		if what == clusterTenantState && r.path.Equal(failedCreateReplacementPath) && !heldFailedCreate(ctx, req.Private).missing() {
+			continue
+		}
 		refuseReplacement(&resp.Diagnostics, r.path, r.from, r.to, what)
 	}
 }

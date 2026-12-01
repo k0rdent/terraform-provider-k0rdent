@@ -27,19 +27,21 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/setplanmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/stringplanmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/schema/validator"
+	"github.com/hashicorp/terraform-plugin-framework/tfsdk"
 	"github.com/hashicorp/terraform-plugin-framework/types"
 
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent"
 )
 
 var (
-	_ resource.Resource                 = (*clusterResource)(nil)
-	_ resource.ResourceWithConfigure    = (*clusterResource)(nil)
-	_ resource.ResourceWithImportState  = (*clusterResource)(nil)
-	_ resource.ResourceWithIdentity     = (*clusterResource)(nil)
-	_ resource.ResourceWithModifyPlan   = (*clusterResource)(nil)
-	_ resource.ResourceWithUpgradeState = (*clusterResource)(nil)
-	_ resource.ResourceWithMoveState    = (*clusterResource)(nil)
+	_ resource.Resource                   = (*clusterResource)(nil)
+	_ resource.ResourceWithConfigure      = (*clusterResource)(nil)
+	_ resource.ResourceWithImportState    = (*clusterResource)(nil)
+	_ resource.ResourceWithIdentity       = (*clusterResource)(nil)
+	_ resource.ResourceWithModifyPlan     = (*clusterResource)(nil)
+	_ resource.ResourceWithUpgradeState   = (*clusterResource)(nil)
+	_ resource.ResourceWithMoveState      = (*clusterResource)(nil)
+	_ resource.ResourceWithValidateConfig = (*clusterResource)(nil)
 )
 
 // clusterResourceSuffix is this resource's half of its Terraform name. The
@@ -64,6 +66,8 @@ type clusterModel struct {
 	// OnFailed is what a plan does with a cluster read `failed`. It is never
 	// sent to the platform: see cluster_failed.go.
 	OnFailed types.String `tfsdk:"on_failed"`
+	// OnCreateTimeout is what a create wait does at its deadline.
+	OnCreateTimeout types.String `tfsdk:"on_create_timeout"`
 
 	ID                  types.String   `tfsdk:"id"`
 	UID                 types.String   `tfsdk:"uid"`
@@ -86,6 +90,8 @@ type clusterModel struct {
 	StorageCeilingGiB   types.Int64    `tfsdk:"storage_ceiling_gib"`
 	SSHAccess           types.Set      `tfsdk:"ssh_access"`
 	SSHPublicKeysWO     types.Map      `tfsdk:"ssh_public_keys_wo"`
+	CreateToken         types.String   `tfsdk:"create_token"`
+	AdoptOnly           types.Bool     `tfsdk:"adopt_only"`
 	Timeouts            timeouts.Value `tfsdk:"timeouts"`
 
 	// uid is the platform's uid for the cluster read, which own_object.go
@@ -95,6 +101,9 @@ type clusterModel struct {
 	// cluster_failed.go keeps in private state. Not an attribute: it moves
 	// without a write.
 	failed failedRead
+	// createToken is the token the platform's tag held at this read, for
+	// cluster_token_tag.go. Never an attribute: it stays out of state.
+	createToken string
 }
 
 func (m clusterModel) metadata() tenantMetadata {
@@ -164,8 +173,12 @@ func (r *clusterResource) Schema(ctx context.Context, _ resource.SchemaRequest, 
 			"each to settle, bounded by its `timeouts` block. Create and delete default to `" +
 			shortDuration(DefaultLongOperationTimeout) + "`, the rest to the provider's `operation_timeout`.\n\n" +
 			"A wait that times out, or a run that is interrupted, does not stop the operation, which keeps " +
-			"running on the platform. A create that stops waiting fails, and Terraform taints the cluster. " +
-			"Run `terraform untaint` on it and then `terraform apply`, which waits for the same cluster. " +
+			"running on the platform. By default a create that stops waiting fails, and Terraform taints " +
+			"the cluster. `on_create_timeout = \"keep\"` instead records a timed-out create untainted with " +
+			"the last lifecycle state it read, usually `creating`. A postcondition on that state can fail " +
+			"the run, and the next apply waits for the same cluster. With `keep` or a `create_token`, an " +
+			"interrupted create is recorded the same way. Otherwise, run `terraform untaint` " +
+			"on it and then `terraform apply`, which waits for the same cluster. " +
 			"A plan that would replace it instead warns before the approval, in whatever state the " +
 			"platform reports, that applying it cancels what's still being built, or deletes the " +
 			"cluster, and creates it again. A failed cluster's delete can fail too. " +
@@ -178,10 +191,15 @@ func (r *clusterResource) Schema(ctx context.Context, _ resource.SchemaRequest, 
 			"A tainted cluster without the token, such as an imported one, refuses `terraform destroy` too, " +
 			"since destroy runs that plan first: run `terraform untaint` on it, then `terraform destroy`. " +
 			"If the state doesn't hold it, `terraform destroy -refresh=false` skips that plan. " +
-			"A run killed before the create returns, such as by `kill -9` or a lost CI runner, saves nothing, " +
-			"so the cluster keeps being built with nothing in state: `terraform destroy` finds nothing to " +
-			"destroy, and the next apply fails with \"already exists\" and gives the `terraform import` " +
-			"that takes it back.\n\n" +
+			"A run killed before the create returns, such as by `kill -9` or a lost CI runner, saves no managed object. " +
+			"The cluster keeps being built with nothing in state: `terraform destroy` finds nothing to " +
+			"destroy. With the same durable `create_token` on the next apply, it adopts that cluster and " +
+			"records its UID. A supplied durable token that doesn't match is refused without import advice. " +
+			"If no durable token is configured and the name is taken, the provider can give a `terraform import` command.\n\n" +
+			"A failed create retained with [`on_create_timeout = \"keep\"`](#on_create_timeout) is an exception " +
+			"to the provider's replacement guard. It can plan replacement without `allow_replace` while its recorded " +
+			"UID and failed create operation still match the platform. Terraform's own `-replace` and taint-driven " +
+			"replacement are outside that guard.\n\n" +
 			"The platform deletes a cluster only once nothing is running on it, so destroying one that " +
 			"is still `creating` or `updating` " +
 			"cancels that operation first and warns that it did, all within the delete timeout. A plan " +
@@ -263,17 +281,21 @@ func (r *clusterResource) Schema(ctx context.Context, _ resource.SchemaRequest, 
 			},
 			"display_name": schema.StringAttribute{
 				Optional:            true,
+				Computed:            true,
 				MarkdownDescription: "Human-friendly name. Mutable.",
 			},
 			"description": schema.StringAttribute{
 				Optional:            true,
+				Computed:            true,
 				MarkdownDescription: "Free-form description. Mutable.",
 			},
 			"tags": schema.MapAttribute{
-				Optional:            true,
-				ElementType:         types.StringType,
-				MarkdownDescription: "User-defined labels. Mutable.",
-				Validators:          []validator.Map{reservedTagKey{}},
+				Optional:    true,
+				Computed:    true,
+				ElementType: types.StringType,
+				MarkdownDescription: "User-defined labels. Terraform owns the whole map, and the next apply " +
+					"removes a tag set another way. An apply with `adopt_only = true` keeps the platform's tags. Mutable.",
+				Validators: []validator.Map{reservedTagKey{}},
 			},
 			tagsAllAttribute: tagsAllSchemaAttribute(""),
 			// Optional+Computed, and the drift cost is real and accepted: a pool
@@ -323,7 +345,10 @@ func (r *clusterResource) Schema(ctx context.Context, _ resource.SchemaRequest, 
 				MarkdownDescription: "Lifecycle state as last read. This resource waits for a settled state, " +
 					"so it is normally `active`. A plan on a cluster the platform reports `failed` warns with " +
 					"the platform's reason, and plans an update that waits for the cluster to come back " +
-					"unless `on_failed` is `keep`.",
+					"unless `on_failed` is `keep`. A failed create retained with " +
+					"[`on_create_timeout = \"keep\"`](#on_create_timeout) is an exception to the provider's replacement guard. " +
+					"It can plan replacement without `allow_replace` while its recorded UID and failed create operation " +
+					"still match the platform.",
 				PlanModifiers: []planmodifier.String{stringplanmodifier.UseStateForUnknown()},
 			},
 			"self_link": schema.StringAttribute{
@@ -376,9 +401,12 @@ func (r *clusterResource) Schema(ctx context.Context, _ resource.SchemaRequest, 
 					"replaced when it changes, unless state has no record of the nodes' users")},
 				NestedObject: sshUserNestedObject(),
 			},
-			"ssh_public_keys_wo":   sshPublicKeysWOAttribute(),
-			onDestroyBusyAttribute: onDestroyBusySchemaAttribute(),
-			onFailedAttribute:      onFailedSchemaAttribute(),
+			"ssh_public_keys_wo":     sshPublicKeysWOAttribute(),
+			createTokenAttribute:     createTokenSchemaAttribute(),
+			adoptOnlyAttribute:       adoptOnlySchemaAttribute(),
+			onDestroyBusyAttribute:   onDestroyBusySchemaAttribute(),
+			onFailedAttribute:        onFailedSchemaAttribute(),
+			onCreateTimeoutAttribute: onCreateTimeoutSchemaAttribute(),
 		},
 	}
 }
@@ -472,6 +500,15 @@ func (r *clusterResource) Configure(_ context.Context, req resource.ConfigureReq
 func (r *clusterResource) ModifyPlan(ctx context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse) {
 	// Runs on every plan, create included: the resolved scope has to reach state.
 	modifyScopePlan(ctx, r.meta, req, resp)
+	if !resp.Plan.Raw.IsNull() && isAdoptOnly(ctx, req.Config) {
+		r.checkAdoptOnly(ctx, resp.Plan, req.State, req.Config, &resp.Diagnostics)
+		if !resp.Diagnostics.HasError() {
+			planNoUsersWhenLeftOut(ctx, req, resp)
+			planAdoptedCluster(ctx, req, resp)
+		}
+		return
+	}
+	planUnconfiguredClusterMetadata(ctx, req, resp)
 	// After the scope resolves the region, so a cluster type from another
 	// region is refused here rather than by the create.
 	refuseClusterTypeRegionMove(ctx, resp.Plan, &resp.Diagnostics, "cluster")
@@ -490,7 +527,10 @@ func (r *clusterResource) ModifyPlan(ctx context.Context, req resource.ModifyPla
 	replaceOnChangedKeys(ctx, req, resp)
 
 	if !req.State.Raw.IsNull() && (req.Plan.Raw.IsNull() || len(resp.RequiresReplace) > 0) {
-		warnOnBusyDestroy(ctx, req.State, &resp.Diagnostics)
+		warnOnBusyDestroy(ctx, req.State, req.Private, &resp.Diagnostics)
+	}
+	if req.Plan.Raw.IsNull() && !heldFailedCreate(ctx, req.Private).missing() {
+		resp.Diagnostics.Append(recordFailedCreate(ctx, resp.Private, failedCreateMark{})...)
 	}
 	if req.State.Raw.IsNull() || req.Plan.Raw.IsNull() {
 		return // create or destroy; the framework already handles both
@@ -498,13 +538,21 @@ func (r *clusterResource) ModifyPlan(ctx context.Context, req resource.ModifyPla
 	// A create an earlier apply stopped waiting for plans an update that
 	// waits for it, though nothing in the configuration moved.
 	planResume(ctx, req, resp)
+	// A kept row with no lifecycle state also waits when its UID proves which
+	// object to read.
+	planUnconfirmedResume(ctx, req, resp)
 	// So does a cluster the last read found `failed`, unless it's kept or a
 	// cancel left it so (cluster_failed.go).
 	window := DefaultProvisionalFailureWindow
 	if r.meta != nil {
 		window = r.meta.Wait.ProvisionalFailureWindow
 	}
-	planFailed(ctx, req, resp, window)
+	r.planFailed(ctx, req, resp, window)
+	// A normal resume must not turn omitted metadata into a computed value.
+	planUnconfiguredClusterMetadata(ctx, req, resp)
+	// A configured token the held cluster's tag doesn't carry is a change,
+	// though nothing in state moved (cluster_token_tag.go).
+	planCreateTokenTag(ctx, req, resp)
 	// resp.Plan, not req.Plan: the scope has just been resolved into it.
 	if resp.Plan.Raw.Equal(req.State.Raw) {
 		return // no-op
@@ -542,6 +590,27 @@ func (r *clusterResource) Create(ctx context.Context, req resource.CreateRequest
 	key, err := newCreateKey(plan.ID, true)
 	if err != nil {
 		addCreateKeyError(&resp.Diagnostics, "cluster", err)
+		return
+	}
+	configuredToken := types.StringNull()
+	if !req.Config.Raw.IsNull() {
+		resp.Diagnostics.Append(req.Config.GetAttribute(ctx, path.Root(createTokenAttribute), &configuredToken)...)
+	}
+	if resp.Diagnostics.HasError() {
+		return
+	}
+	if configuredToken.IsUnknown() {
+		resp.Diagnostics.AddError("The create token isn't known yet",
+			"Supply a known `create_token` before applying this saved plan. Nothing was sent, so the next run can't adopt the cluster this create makes.")
+		return
+	}
+	if !configuredToken.IsNull() {
+		key.token = configuredToken.ValueString()
+		key.durableToken = true
+	}
+	if plan.AdoptOnly.ValueBool() && !key.durableToken {
+		resp.Diagnostics.AddError("Adopt-only requires a create token",
+			"Set a non-empty `create_token` to prove which interrupted create this configuration owns. No lookup or create was sent.")
 		return
 	}
 	body := k0rdent.ClusterCreateRequest{
@@ -596,8 +665,14 @@ func (r *clusterResource) Create(ctx context.Context, req resource.CreateRequest
 	// A 504 whose workflow start timed out names the cluster it persisted in
 	// `details[].metadata.clusterId`. That is the service's own answer to this
 	// request, so that cluster is recorded and waited out like a 201.
+	var observed clusterCreateObservation
+	if key.durableToken {
+		observed.token = key.token
+	}
+	timeoutID := timeoutMetadataID("clusterId")
 	create := convergingCreate{
-		key: key, kind: "cluster", what: "create the cluster",
+		key: key, kind: "cluster", what: "create the cluster", adoptOnly: plan.AdoptOnly.ValueBool(), requireUID: true,
+		keeps:        plan.OnCreateTimeout.ValueString() == createTimeoutKeeps,
 		resourceName: ResourceName(clusterResourceSuffix),
 		importID:     scopedImportID(target),
 		send: func(ctx context.Context) createAnswer {
@@ -608,7 +683,11 @@ func (r *clusterResource) Create(ctx context.Context, req resource.CreateRequest
 			a := createAnswer{resp: created.HTTPResponse, body: created.Body}
 			if created.JSON201 != nil {
 				a.id, a.uid = created.JSON201.Id, uidOf(created.JSON201.Uid)
+				if a.id == "" || a.id == key.id {
+					observed.seeCreate(*created.JSON201)
+				}
 			}
+			observed.createdHere = statusOf(a.resp)/100 == 2 || timeoutID(a.resp, a.body) == key.id
 			return a
 		},
 		lookup: func(ctx context.Context, id string) createLookup {
@@ -617,42 +696,19 @@ func (r *clusterResource) Create(ctx context.Context, req resource.CreateRequest
 				return createLookup{err: err}
 			}
 			return lookupFrom(got.HTTPResponse, got.Body, got.JSON200 != nil, func() (string, string) {
+				observed.see(*got.JSON200)
 				return createTokenOf(presentMap(got.JSON200.Tags)), uidOf(got.JSON200.Uid)
 			})
 		},
-		timeoutID: timeoutMetadataID("clusterId"),
+		timeoutID: timeoutID,
 		// Placing the hosted control plane, or an address pool, changed while
 		// the create ran. The contract says to retry the create.
 		retryOn:   []string{conflictVersion},
 		retryWait: r.meta.Wait,
 	}
-	created, found := createFinish[clusterModel]{
-		operation: "createCluster", target: target,
-		wait: func(ctx context.Context, id string) error {
-			return r.waitForSettled(ctx, target, id, "the cluster to finish creating")
-		},
-		read: func(ctx context.Context, id string) (clusterModel, bool, diag.Diagnostics) {
-			m, found, diags := r.read(ctx, target, id, plan)
-			if !found || diags.HasError() {
-				return m, found, diags
-			}
-			// The platform registers the keys as credentials: read back the
-			// references it made, which state holds from here on.
-			users, reported, d := r.readSSHAccess(ctx, target, id, m.SSHAccess)
-			diags.Append(d...)
-			// A read that races the create and reports none says nothing.
-			if reported && (!noSSHUsers(users) || noSSHUsers(m.SSHAccess)) {
-				m.SSHAccess = users
-			}
-			m.SSHAccess = sshAccessWithoutUnknownCredentials(ctx, m.SSHAccess, &diags)
-			return m, found, diags
-		},
-	}.run(ctx, create, req.Plan, &resp.State, resp.Private, &resp.Diagnostics)
+	r.finishClusterCreate(ctx, create, target, req.Plan, plan, &observed, resp)
 	if resp.Diagnostics.HasError() {
 		keepDestroySettings(ctx, plan, &resp.State, &resp.Diagnostics)
-	}
-	if found {
-		resp.Diagnostics.Append(recordUID(ctx, resp.Private, created.uid)...)
 	}
 	// Recorded whenever the cluster is in state, tainted included, since the
 	// create carried the users either way.
@@ -679,7 +735,14 @@ func (r *clusterResource) Read(ctx context.Context, req resource.ReadRequest, re
 	if resp.Diagnostics.HasError() {
 		return
 	}
-	if found && !refreshedOwnObject(ctx, req.Private, resp, "cluster", prior.ID.ValueString(), state.uid) {
+	if found && heldUID(ctx, req.Private) != "" && state.uid == "" {
+		resp.Diagnostics.AddWarning("The platform didn't confirm which cluster answered",
+			"The cluster read omitted its UID. State keeps the previously recorded UID and lifecycle state. This read confirms no readiness. Plan again to retry identity confirmation.")
+		resp.Diagnostics.Append(resp.State.Set(ctx, &prior)...)
+		return
+	}
+	if found && !refreshedOwnObjectWithAdvice(ctx, req.Private, resp, "cluster", prior.ID.ValueString(), state.uid,
+		!recoversUnattended(ctx, req.Private, prior.OnCreateTimeout) && !prior.AdoptOnly.ValueBool()) {
 		return
 	}
 	if found && prior.ClusterType.IsNull() {
@@ -714,6 +777,10 @@ func (r *clusterResource) Read(ctx context.Context, req resource.ReadRequest, re
 			resp.Diagnostics.Append(recordSSHAccess(ctx, resp.Private)...)
 		}
 		resp.Diagnostics.Append(recordFailed(ctx, resp.Private, state.State.ValueString(), state.failed)...)
+		resp.Diagnostics.Append(recordTokenTag(ctx, resp.Private, heldUID(ctx, resp.Private), state.uid, state.createToken)...)
+		if state.State.ValueString() == string(k0rdent.ClusterStateActive) && !failedCreate(ctx, req.Private).missing() {
+			resp.Diagnostics.Append(recordFailedCreate(ctx, resp.Private, failedCreateMark{})...)
+		}
 	}
 	if !found {
 		// Gone. Dropping it from state is the provider's call, not the
@@ -728,13 +795,19 @@ func (r *clusterResource) Read(ctx context.Context, req resource.ReadRequest, re
 
 func (r *clusterResource) Update(ctx context.Context, req resource.UpdateRequest, resp *resource.UpdateResponse) {
 	defer syncIdentity(ctx, r.meta, resp.Identity, &resp.Diagnostics, &resp.State)
-	if refuseUncheckedKeys(ctx, req.Private, &resp.Diagnostics) {
-		return
-	}
+	ctx = trackSent(ctx)
+	defer sentBeforeError(ctx, &resp.Diagnostics)
 	var plan, state clusterModel
 	resp.Diagnostics.Append(req.Plan.Get(ctx, &plan)...)
 	resp.Diagnostics.Append(req.State.Get(ctx, &state)...)
 	if resp.Diagnostics.HasError() {
+		return
+	}
+	if plan.AdoptOnly.ValueBool() {
+		resp.Diagnostics.Append(resp.State.Set(ctx, planOverPrior(plan, state))...)
+		return
+	}
+	if refuseUncheckedKeys(ctx, req.Private, &resp.Diagnostics) {
 		return
 	}
 	target, ok := resolveScope(r.meta, state.Region, state.Project, &resp.Diagnostics)
@@ -742,6 +815,71 @@ func (r *clusterResource) Update(ctx context.Context, req resource.UpdateRequest
 		return
 	}
 	id := state.ID.ValueString()
+	unconfirmed := unconfirmedClusterCreate(ctx, state, req.Private)
+	held := heldUID(ctx, req.Private)
+	// A configured token the held cluster's tag didn't carry at the plan's
+	// read. Its plan left `tags_all` unknown, which is the merge again here.
+	token, retag := tokenTagStale(ctx, req.Config, req.Private)
+	if retag && plan.TagsAll.IsUnknown() {
+		var d diag.Diagnostics
+		plan.TagsAll, d = r.meta.defaultTags().merge(ctx, plan.Tags)
+		if resp.Diagnostics.Append(d...); resp.Diagnostics.HasError() {
+			return
+		}
+	}
+	if held != "" {
+		ctx = confirmBeforeResend(ctx, func(ctx context.Context) error {
+			now, err := r.clusterNow(ctx, target, id)
+			if err == nil && !now.found {
+				err = errors.New("the cluster is gone")
+			}
+			if err == nil {
+				err = heldClusterReadError(ctx, now.uid, held, "read before a resend")
+			}
+			return err
+		})
+	}
+	observed := state
+	remoteToken := ""
+	found := true
+	_, metadataMayChange, _ := plan.metadata().patch(ctx, state.metadata())
+	var confirmedDiags diag.Diagnostics
+	if metadataMayChange || !onlyProviderSettingsChanged(plan, state) || unconfirmed || retag {
+		observed, remoteToken, found, confirmedDiags = r.readConfirmedCluster(ctx, target, id, state, held)
+		resp.Diagnostics.Append(confirmedDiags...)
+		if resp.Diagnostics.HasError() {
+			resp.Diagnostics.Append(resp.State.Set(ctx, clusterUpdateResult(plan, observed))...)
+			return
+		}
+		if !found {
+			addClusterIdentityError(ctx, &resp.Diagnostics)
+			return
+		}
+		resp.Diagnostics.Append(recordTokenTag(ctx, resp.Private, held, observed.uid, remoteToken)...)
+	}
+	// Only the held UID's read decides it: readConfirmedCluster refused any other.
+	retag = retag && held != "" && remoteToken != token
+	state = clusterUpdateSettings(plan, observed)
+	resp.Diagnostics.Append(req.State.Set(ctx, &state)...)
+	resp.Diagnostics.Append(resp.State.Set(ctx, clusterUpdateResult(plan, state))...)
+	pending := pendingCreateOf(ctx, req.Private)
+	failureWatch := &clusterCreateObservation{uid: held, firstExecution: pending.Execution, createdHere: true}
+	classified := false
+	confirm := func() bool {
+		observed, remoteToken, found, confirmedDiags = r.readConfirmedCluster(ctx, target, id, state, held)
+		resp.Diagnostics.Append(confirmedDiags...)
+		if resp.Diagnostics.HasError() {
+			return false
+		}
+		if !found {
+			addClusterIdentityError(ctx, &resp.Diagnostics)
+			return false
+		}
+		state = clusterUpdateSettings(plan, observed)
+		resp.Diagnostics.Append(req.State.Set(ctx, &state)...)
+		resp.Diagnostics.Append(resp.State.Set(ctx, clusterUpdateResult(plan, state))...)
+		return true
+	}
 	resumed := resumable[clusterModel]{
 		kind: "cluster", resourceName: ResourceName(clusterResourceSuffix),
 		timeout: plan.Timeouts.Create, fallback: clusterStates.timeout(r.meta.Wait),
@@ -750,13 +888,84 @@ func (r *clusterResource) Update(ctx context.Context, req resource.UpdateRequest
 			if state.State.ValueString() == failedState {
 				what = "the cluster to come back from `failed`"
 			}
-			return r.waitForSettled(ctx, target, id, what)
+			// failureWatch holds the held UID, so it refuses any other.
+			return r.waitForCluster(ctx, target, id, what, failureWatch.read(r.reader(target, id)))
 		},
 		read: func(ctx context.Context) (clusterModel, bool, diag.Diagnostics) {
-			return r.read(ctx, target, id, plan)
+			got, readback, diags := r.read(ctx, target, id, observed)
+			if readback && held != "" {
+				if err := heldClusterReadError(ctx, got.UID.ValueString(), held, "readback"); err != nil {
+					diags.AddError("Could not confirm the cluster's identity", err.Error())
+				}
+				if got.State.IsNull() {
+					diags.AddError("Could not confirm the resumed cluster is ready",
+						"The cluster read returned no lifecycle state. Nothing was written. Plan again to retry readiness.")
+				}
+			}
+			if readback && !diags.HasError() {
+				observed = got
+			}
+			return got, readback, diags
+		},
+		errorState: func(ctx context.Context, st *tfsdk.State) diag.Diagnostics {
+			var diags diag.Diagnostics
+			diags.Append(st.Set(ctx, clusterUpdateResult(plan, observed))...)
+			return diags
 		},
 		waitsOutFailed: plan.OnFailed.ValueString() != failedKept,
-		guardsCreate:   true,
+		resumeUnknown:  unconfirmed && state.State.IsNull(),
+		replace:        failedAdvice(recoversUnattended(ctx, req.Private, plan.OnCreateTimeout)),
+		reportWait: func(err error) bool {
+			// Only a `failed` read is a failed create. The platform's other end, `deleted`, is not.
+			var failed failedClusterWait
+			if refusedByPlatform(err) && !errors.As(err, &failed) {
+				addAdvisedError(&resp.Diagnostics, "The cluster was deleted while its create was waited for",
+					writtenSoFar(ctx)+" Plan again with the same configuration: once the platform answers 404 for "+
+						"the cluster, the plan creates it again.", err)
+				return true
+			}
+			handled := reportPendingCreateFailure(ctx, pending, failureWatch, req.Private, err,
+				r.meta.Wait.ProvisionalFailureWindow, &resp.Diagnostics)
+			classified = handled && !resp.Diagnostics.HasError()
+			return handled
+		},
+	}
+	refusalCtx, refusalCancel := withTimeout(ctx, plan.Timeouts.Update, r.meta.Wait.Timeout, &resp.Diagnostics)
+	if resp.Diagnostics.HasError() {
+		refusalCancel()
+		return
+	}
+
+	// A ceiling unknown at plan time got past neverLowered. Lower than the
+	// cluster's, it's refused before anything is sent, since the platform
+	// would refuse it and sending the rest would leave half an update.
+	if from, to, lowered := storageLowered(plan, state); lowered {
+		addLoweredCeilingError(&resp.Diagnostics, from, to)
+		refusalCancel()
+		return
+	}
+	// The plan only warns about a version change the apply refuses, so it's
+	// refused here, before any write or resume wait.
+	if r.refuseVersionChange(refusalCtx, target, id, plan, state, req.Private, &resp.Diagnostics) {
+		refusalCancel()
+		return
+	}
+	refusalCancel()
+
+	if unconfirmed || !pending.missing() && state.State.ValueString() == failedState {
+		resumed.finish(ctx, req, resp)
+		if resp.Diagnostics.HasError() || onlyResume(req.Plan.Raw, req.State.Raw) {
+			return
+		}
+		// The rest of the plan still goes, so the result matches it, but the
+		// failure window isn't waited out a second time.
+		resumed.waitsOutFailed = resumed.waitsOutFailed && !classified
+		// From here a refusal keeps the settled readback, never the plan-overlaid result.
+		state = clusterUpdateSettings(plan, observed)
+		resp.Diagnostics.Append(resp.State.Set(ctx, clusterUpdateResult(plan, state))...)
+		if !confirm() {
+			return
+		}
 	}
 	if resumed.resume(ctx, req, resp) {
 		return
@@ -768,19 +977,6 @@ func (r *clusterResource) Update(ctx context.Context, req resource.UpdateRequest
 		return
 	}
 
-	// A ceiling unknown at plan time got past neverLowered. Lower than the
-	// cluster's, it's refused before anything is sent, since the platform
-	// would refuse it and sending the rest would leave half an update.
-	if from, to, lowered := storageLowered(plan, state); lowered {
-		addLoweredCeilingError(&resp.Diagnostics, from, to)
-		return
-	}
-	// The plan only warns about a version change the apply refuses, so it's
-	// refused here, before any write, or the rest would land without it.
-	if r.refuseVersionChange(ctx, target, id, plan, state, req.Private, &resp.Diagnostics) {
-		return
-	}
-
 	// Two different operations, chosen by what moved. `updateCluster` carries
 	// the metadata fields; node counts go through `scaleCluster`, which is a
 	// separate operation with its own validation.
@@ -789,6 +985,7 @@ func (r *clusterResource) Update(ctx context.Context, req resource.UpdateRequest
 	if resp.Diagnostics.HasError() {
 		return
 	}
+	metadataChanged = metadataChanged || retag
 
 	// Nothing the platform holds is changing: `on_destroy_busy` or a new
 	// `timeouts` block on their own, which is how a configuration changes what
@@ -811,22 +1008,30 @@ func (r *clusterResource) Update(ctx context.Context, req resource.UpdateRequest
 		return
 	}
 
+	// The preflight, or the confirm after a resume, read the model md was
+	// computed from, with nothing sent or waited for since.
 	leftFailed := false
 	if metadataChanged {
 		// A PATCH's tags replace the platform's. The create token isn't in
-		// state, so it's read back and sent with them.
-		if md.Tags != nil {
-			got, err := r.meta.Client.GetClusterWithResponse(ctx, target.region, target.project, id, nil)
-			if err != nil || got.JSON200 == nil {
-				var respBody []byte
-				var httpResp *http.Response
-				if got != nil {
-					respBody, httpResp = got.Body, got.HTTPResponse
+		// state, so it's read back and sent with them, or the configured one
+		// when the tag is being written.
+		switch {
+		case retag:
+			tags := md.Tags
+			if tags == nil {
+				// The plan names no tags, so the platform's own go back as
+				// they are.
+				tags, diags = optionalStringMap(ctx, state.metadata().sent())
+				if resp.Diagnostics.Append(diags...); resp.Diagnostics.HasError() {
+					return
 				}
-				addAPIError(&resp.Diagnostics, "read the cluster before updating its tags", httpResp, respBody, err)
-				return
+				if tags == nil {
+					tags = &map[string]string{}
+				}
 			}
-			md.Tags = keepCreateToken(md.Tags, createTokenOf(presentMap(got.JSON200.Tags)))
+			md.Tags = keepCreateToken(tags, token)
+		case md.Tags != nil:
+			md.Tags = keepCreateToken(md.Tags, remoteToken)
 		}
 		body := k0rdent.ClusterUpdateRequest{
 			DisplayName: md.DisplayName,
@@ -847,6 +1052,7 @@ func (r *clusterResource) Update(ctx context.Context, req resource.UpdateRequest
 			addAPIError(&resp.Diagnostics, "update the cluster", httpResp, respBody, err)
 			return
 		}
+		noteSent(ctx, "metadata update")
 		// The platform leaves a `failed` cluster `failed` through this PATCH.
 		// One that failed since the plan read it is still waited on, which
 		// reports why.
@@ -863,8 +1069,11 @@ func (r *clusterResource) Update(ctx context.Context, req resource.UpdateRequest
 	// queued says a change went that the platform works on after answering.
 	queued := false
 	if securityGroupsChanged(plan, state) {
+		if !confirm() {
+			return
+		}
 		queued = true
-		resp.Diagnostics.Append(r.setSecurityGroups(ctx, target, id, plan.SecurityGroups)...)
+		resp.Diagnostics.Append(r.setSecurityGroups(ctx, target, id, held, plan.SecurityGroups)...)
 		if resp.Diagnostics.HasError() {
 			return
 		}
@@ -874,13 +1083,19 @@ func (r *clusterResource) Update(ctx context.Context, req resource.UpdateRequest
 	// a raise is refused while the cluster isn't `active`. The platform
 	// refuses `storage` alongside `securityGroups` in any case.
 	if storageRaised(plan, state) {
+		if !confirm() {
+			return
+		}
 		queued = true
-		resp.Diagnostics.Append(r.raiseStorage(ctx, target, id, plan.StorageCeilingGiB)...)
+		resp.Diagnostics.Append(r.raiseStorage(ctx, target, id, held, plan.StorageCeilingGiB)...)
 		if resp.Diagnostics.HasError() {
 			return
 		}
 	}
 
+	if (metadataChanged || queued) && !confirm() {
+		return
+	}
 	// refuseVersionChange stopped a refRefused change before anything was
 	// sent, so one never reaches here. Were it to, the upgrade waits on the
 	// cluster and reports what it finds.
@@ -890,14 +1105,14 @@ func (r *clusterResource) Update(ctx context.Context, req resource.UpdateRequest
 		// The upgrade makes the node count changes too, each before or after
 		// the step whose bounds admit it.
 		queued = true
-		resp.Diagnostics.Append(r.upgrade(ctx, target, id, plan, &resp.State)...)
+		resp.Diagnostics.Append(r.upgrade(ctx, target, id, held, plan, &resp.State)...)
 	default:
-		want, have, d := r.poolCounts(ctx, target, id, plan, state)
+		want, have, d := r.poolCounts(ctx, target, id, held, plan, state)
 		resp.Diagnostics.Append(d...)
 		if !resp.Diagnostics.HasError() {
 			up, down := poolChanges(want, have)
 			queued = queued || len(up.NodePools)+len(down.NodePools) > 0
-			resp.Diagnostics.Append(r.scaleEach(ctx, target, id, up, down)...)
+			resp.Diagnostics.Append(r.scaleEach(ctx, target, id, held, up, down)...)
 		}
 	}
 	if resp.Diagnostics.HasError() {
@@ -922,7 +1137,11 @@ func (r *clusterResource) Update(ctx context.Context, req resource.UpdateRequest
 
 	// Metadata alone on a `failed` cluster has nothing to wait for.
 	if queued || !leftFailed {
-		if err := r.waitForSettled(ctx, target, id, "the cluster to finish updating"); err != nil {
+		read := r.reader(target, id)
+		if held != "" {
+			read = readHeldCluster(read, held, "update poll")
+		}
+		if err := r.waitForCluster(ctx, target, id, "the cluster to finish updating", read); err != nil {
 			addClusterWaitError(&resp.Diagnostics, "The cluster did not settle after the change", changeKeepsRunning, err)
 			return
 		}
@@ -933,11 +1152,15 @@ func (r *clusterResource) Update(ctx context.Context, req resource.UpdateRequest
 	prior := recordedOver(ctx, plan, &resp.State)
 	next, found, diags, err := settledRead(ctx, plan.State, clusterStates.settle,
 		func(ctx context.Context) (clusterModel, bool, diag.Diagnostics) {
-			return r.read(ctx, target, id, prior)
+			return r.readHeld(ctx, target, id, prior, held, "final readback")
 		},
 		func(m clusterModel) types.String { return m.State },
 		func(ctx context.Context) error {
-			return r.waitForSettled(ctx, target, id, "the cluster to finish updating")
+			read := r.reader(target, id)
+			if held != "" {
+				read = readHeldCluster(read, held, "update poll")
+			}
+			return r.waitForCluster(ctx, target, id, "the cluster to finish updating", read)
 		})
 	resp.Diagnostics.Append(diags...)
 	if err != nil {
@@ -954,13 +1177,14 @@ func (r *clusterResource) Update(ctx context.Context, req resource.UpdateRequest
 		)
 		return
 	}
+	resp.Diagnostics.Append(recordTokenTag(ctx, resp.Private, held, next.uid, next.createToken)...)
 	resp.Diagnostics.Append(resp.State.Set(ctx, &next)...)
 }
 
 // poolCounts returns the counts the plan wants and the ones the cluster has.
 // A pool the plan names that prior state does not is compared with the count
 // the platform reports, since growing and shrinking go as separate requests.
-func (r *clusterResource) poolCounts(ctx context.Context, target clusterTarget, id string, plan, state clusterModel) (want, have map[string]int, diags diag.Diagnostics) {
+func (r *clusterResource) poolCounts(ctx context.Context, target clusterTarget, id, held string, plan, state clusterModel) (want, have map[string]int, diags diag.Diagnostics) {
 	want, d := clusterPoolsFromModel(ctx, plan.NodePool)
 	diags.Append(d...)
 	have, d = clusterPoolsFromModel(ctx, state.NodePool)
@@ -972,7 +1196,7 @@ func (r *clusterResource) poolCounts(ctx context.Context, target clusterTarget, 
 		if _, known := have[pool]; known {
 			continue
 		}
-		settled, ok := r.settledCounts(ctx, target, id, &diags)
+		settled, ok := r.settledCounts(ctx, target, id, held, &diags)
 		if !ok {
 			return nil, nil, diags
 		}
@@ -1014,13 +1238,13 @@ func poolChanges(want, have map[string]int) (up, down k0rdent.ClusterScaleReques
 
 // scaleEach sends each non-empty request in turn, waiting each out before the
 // next: a second request against a running workflow is answered 409.
-func (r *clusterResource) scaleEach(ctx context.Context, target clusterTarget, id string, requests ...k0rdent.ClusterScaleRequest) diag.Diagnostics {
+func (r *clusterResource) scaleEach(ctx context.Context, target clusterTarget, id, held string, requests ...k0rdent.ClusterScaleRequest) diag.Diagnostics {
 	var diags diag.Diagnostics
 	for _, body := range requests {
 		if len(body.NodePools) == 0 {
 			continue
 		}
-		diags.Append(r.scaleOnce(ctx, target, id, body)...)
+		diags.Append(r.scaleOnce(ctx, target, id, held, body)...)
 		if diags.HasError() {
 			return diags
 		}
@@ -1028,7 +1252,7 @@ func (r *clusterResource) scaleEach(ctx context.Context, target clusterTarget, i
 	return diags
 }
 
-func (r *clusterResource) scaleOnce(ctx context.Context, target clusterTarget, id string, body k0rdent.ClusterScaleRequest) diag.Diagnostics {
+func (r *clusterResource) scaleOnce(ctx context.Context, target clusterTarget, id, held string, body k0rdent.ClusterScaleRequest) diag.Diagnostics {
 	var diags diag.Diagnostics
 
 	// A refusal that scaleMayRetry admits is waited out.
@@ -1053,6 +1277,9 @@ func (r *clusterResource) scaleOnce(ctx context.Context, target clusterTarget, i
 				if readErr != nil || got.JSON200 == nil || got.JSON200.State == nil {
 					return "", false
 				}
+				if held != "" && heldClusterReadError(ctx, uidOf(got.JSON200.Uid), held, "scale preflight") != nil {
+					return "", false
+				}
 				return *got.JSON200.State, true
 			}) {
 				return false, refusal, nil
@@ -1066,7 +1293,12 @@ func (r *clusterResource) scaleOnce(ctx context.Context, target clusterTarget, i
 		addWaitError(&diags, "Could not scale the cluster", err)
 		return diags
 	}
-	if err := r.waitForSettled(ctx, target, id, "the cluster to finish scaling"); err != nil {
+	noteSent(ctx, "scale request")
+	read := r.reader(target, id)
+	if held != "" {
+		read = readHeldCluster(read, held, "scale poll")
+	}
+	if err := r.waitForCluster(ctx, target, id, "the cluster to finish scaling", read); err != nil {
 		addClusterWaitError(&diags, "The cluster did not settle after scaling", changeKeepsRunning, err)
 	}
 	return diags
@@ -1089,11 +1321,15 @@ func (r *clusterResource) Delete(ctx context.Context, req resource.DeleteRequest
 	}
 	id := state.ID.ValueString()
 
-	if !r.startDelete(ctx, target, id, heldUID(ctx, req.Private), destroyBusyOf(state.OnDestroyBusy), &resp.Diagnostics) {
+	keep := recoversUnattended(ctx, req.Private, state.OnCreateTimeout)
+	if !r.startDelete(ctx, target, id, heldUID(ctx, req.Private), destroyBusyOf(state.OnDestroyBusy), keep,
+		heldFailedCreate(ctx, req.Private), &resp.Diagnostics) {
 		return
 	}
 
-	clusterStates.reportDeleteWait(&resp.Diagnostics, r.waitForDeleted(ctx, target, id))
+	if err := r.waitForDeleted(ctx, target, id, heldUID(ctx, req.Private)); !errors.Is(err, errHeldClusterGone) {
+		clusterStates.reportDeleteWait(&resp.Diagnostics, err)
+	}
 }
 
 // ImportState accepts either the cluster id on its own, using the provider's
@@ -1137,9 +1373,14 @@ func (r *clusterResource) read(ctx context.Context, target clusterTarget, id str
 		addAPIError(&diags, "read the cluster", got.HTTPResponse, got.Body, nil)
 		return clusterModel{}, false, diags
 	}
+	out, d := r.model(ctx, target, *got.JSON200, prior)
+	return out, true, d
+}
 
-	out, d := clusterStateFrom(ctx, *got.JSON200, prior, r.meta.defaultTags())
-	diags.Append(d...)
+// model is the Terraform model of a cluster read, with what it takes more
+// reads to know.
+func (r *clusterResource) model(ctx context.Context, target clusterTarget, c k0rdent.Cluster, prior clusterModel) (clusterModel, diag.Diagnostics) {
+	out, diags := clusterStateFrom(ctx, c, prior, r.meta.defaultTags())
 	// A ClusterType version is a snapshot that doesn't change, so a cluster
 	// still bound to the one prior recorded keeps the Kubernetes version
 	// recorded with it, and only a new binding asks again.
@@ -1149,18 +1390,19 @@ func (r *clusterResource) read(ctx context.Context, target clusterTarget, id str
 	} else {
 		out.KubernetesVersion = r.meta.boundKubernetesVersion(ctx, target.region, resolved, &diags)
 	}
-	out.failed.Reason, out.failed.Detail = reasonString(got.JSON200.StateReason), clusterStates.detail(*got.JSON200)
+	out.failed.Reason, out.failed.Detail = reasonString(c.StateReason), clusterStates.detail(c)
 	out.VPC = types.StringNull()
-	if got.JSON200.Uid != nil {
-		uid := got.JSON200.Uid.String()
+	if c.Uid != nil {
+		uid := c.Uid.String()
 		out.uid = uid
+		var d diag.Diagnostics
 		out.VPC, d = ownedVPC(ctx, r.meta, target, k0rdent.ListVPCsParams{ClusterId: &uid})
 		diags.Append(d...)
 	}
 	if !diags.HasError() {
-		out.VPC = holdVPCThroughTeardown(r.meta, target, clusterStates.releasedInputs(*got.JSON200), out.VPC, prior.VPC)
+		out.VPC = holdVPCThroughTeardown(r.meta, target, clusterStates.releasedInputs(c), out.VPC, prior.VPC)
 	}
-	return out, true, diags
+	return out, diags
 }
 
 // clusterStateFrom maps a Cluster onto the Terraform model.
@@ -1177,8 +1419,9 @@ func clusterStateFrom(ctx context.Context, c k0rdent.Cluster, prior clusterModel
 	md := prior.metadata().read(metadataAnswer{DisplayName: c.DisplayName, Description: c.Description, Tags: tags, Defaults: defaults})
 
 	out := clusterModel{
-		OnDestroyBusy: prior.OnDestroyBusy,
-		OnFailed:      prior.OnFailed,
+		OnDestroyBusy:   prior.OnDestroyBusy,
+		OnFailed:        prior.OnFailed,
+		OnCreateTimeout: prior.OnCreateTimeout,
 
 		ID: types.StringValue(c.Id),
 		// From prior state: the response does not echo them.
@@ -1187,6 +1430,8 @@ func clusterStateFrom(ctx context.Context, c k0rdent.Cluster, prior clusterModel
 		SSHAccess: clusterSSHAccessState(prior.SSHAccess),
 		// Write-only: never held in state.
 		SSHPublicKeysWO: types.MapNull(types.ListType{ElemType: types.StringType}),
+		CreateToken:     types.StringNull(),
+		AdoptOnly:       prior.AdoptOnly,
 		Project:         prior.Project,
 		DisplayName:     md.DisplayName,
 		Description:     md.Description,
@@ -1197,6 +1442,8 @@ func clusterStateFrom(ctx context.Context, c k0rdent.Cluster, prior clusterModel
 		APIEndpoint:     apiEndpointOf(c),
 		State:           types.StringNull(),
 		NodeCount:       types.Int64Null(),
+
+		createToken: createTokenOf(presentMap(c.Tags)),
 	}
 	if c.State != nil {
 		out.State = types.StringValue(string(*c.State))
@@ -1312,31 +1559,49 @@ func clusterStateFrom(ctx context.Context, c k0rdent.Cluster, prior clusterModel
 // runtime event log does: see explainFailure. That covers every wait on a
 // cluster, a create's, a scale's and each upgrade step's alike.
 func (r *clusterResource) waitForSettled(ctx context.Context, target clusterTarget, id, what string) error {
-	read := r.reader(target, id)
+	return r.waitForCluster(ctx, target, id, what, r.reader(target, id))
+}
+
+func (r *clusterResource) waitForCluster(ctx context.Context, target clusterTarget, id, what string, read stateRead[k0rdent.Cluster]) error {
 	events := &eventFollower{r: r, target: target, id: id}
 	var failed bool
-	var execution string
+	var execution, uid, reason string
 	err := clusterStates.awaitSettled(ctx, r.meta.Wait, what, func(ctx context.Context) (*k0rdent.Cluster, *http.Response, []byte, error) {
 		body, resp, raw, err := read(ctx)
 		if body != nil {
 			failed = body.State != nil && *body.State == k0rdent.ClusterStateFailed
-			execution = executionOf(body)
+			execution, uid, reason = executionOf(body), uidOf(body.Uid), reasonString(body.StateReason)
 		}
 		events.poll(ctx)
 		return body, resp, raw, err
 	})
-	return r.explainWait(ctx, target, id, err, failed, execution, events)
+	err = r.explainWait(ctx, target, id, err, failed, execution, events)
+	if failed && (refusedByPlatform(err) || failedWhenStopped(err)) {
+		return failedClusterWait{error: err, uid: uid, reason: reason}
+	}
+	return err
 }
 
 // waitForDeleted blocks until the cluster is gone, following the runtime
 // event log and explaining a failure or a timeout the way waitForSettled does.
-func (r *clusterResource) waitForDeleted(ctx context.Context, target clusterTarget, id string) error {
+var errHeldClusterGone = errors.New("the held cluster is gone")
+
+func (r *clusterResource) waitForDeleted(ctx context.Context, target clusterTarget, id, held string) error {
 	read := r.reader(target, id)
 	events := &eventFollower{r: r, target: target, id: id}
 	var failed bool
 	var execution string
 	err := clusterStates.awaitDeleted(ctx, r.meta.Wait, "the cluster to finish deleting", func(ctx context.Context) (*k0rdent.Cluster, *http.Response, []byte, error) {
 		body, resp, raw, err := read(ctx)
+		if body != nil && held != "" {
+			answered := uidOf(body.Uid)
+			if answered == "" {
+				return nil, resp, raw, errors.New("the cluster delete read returned no UID, so the recorded UID can't be confirmed")
+			}
+			if answered != held {
+				return nil, resp, raw, errHeldClusterGone
+			}
+		}
 		if body != nil {
 			failed = body.State != nil && *body.State == k0rdent.ClusterStateFailed
 			execution = executionOf(body)
@@ -1409,7 +1674,7 @@ func securityGroupsChanged(plan, state clusterModel) bool {
 // setSecurityGroups replaces the cluster's whole binding and waits for the
 // cluster to settle. The platform answers 202 and re-renders every network
 // bundle the cluster has, which moves it to `updating` until that finishes.
-func (r *clusterResource) setSecurityGroups(ctx context.Context, target clusterTarget, id string, list types.List) diag.Diagnostics {
+func (r *clusterResource) setSecurityGroups(ctx context.Context, target clusterTarget, id, held string, list types.List) diag.Diagnostics {
 	var diags diag.Diagnostics
 	groups, d := optionalStringList(ctx, list)
 	diags.Append(d...)
@@ -1428,7 +1693,12 @@ func (r *clusterResource) setSecurityGroups(ctx context.Context, target clusterT
 		addAPIError(&diags, "change the cluster's security groups", httpResp, respBody, err)
 		return diags
 	}
-	if err := r.waitForSettled(ctx, target, id, "the cluster to apply its security groups"); err != nil {
+	noteSent(ctx, "security group update")
+	read := r.reader(target, id)
+	if held != "" {
+		read = readHeldCluster(read, held, "security group poll")
+	}
+	if err := r.waitForCluster(ctx, target, id, "the cluster to apply its security groups", read); err != nil {
 		addClusterWaitError(&diags, "The cluster did not settle after its security groups changed",
 			changeKeepsRunning, err)
 	}

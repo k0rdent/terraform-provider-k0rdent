@@ -37,6 +37,16 @@ import (
 // connection isn't retried at all: that's an endpoint nothing listens on, and
 // a minute of backoff would only delay saying so.
 //
+// A write made under confirmBeforeResend, which a held cluster's update and
+// destroy use, goes by name, and a resend could reach another object made
+// under it since. So it's resent only after an answer that says the request
+// wasn't processed, and only once a fresh read confirms the object it's for.
+// That's a 429, or a 503 that retryable resends on any request: one the
+// contract says changed nothing, as on updateCluster, or one on a DELETE,
+// which can be sent twice. A scale, upgrade or cancel's 503 is the generic
+// one, Retry-After or not, so it isn't. Any other answer, a drop included, is
+// handed back for the caller to reconcile.
+//
 // Nothing else is retried. A 5xx on a POST may have been acted on, a 500 is a
 // fault that sending again repeats, a 401 from a revoked credential looks like
 // an expired one, and a 409 means something real.
@@ -67,6 +77,10 @@ type rateLimitTransport struct {
 	now    func() time.Time
 	jitter func(time.Duration) time.Duration
 	sleep  func(context.Context, time.Duration) error
+
+	// stamp gives a resend a live bearer. Nil sends it as it is. See
+	// stampWith.
+	stamp func(*http.Request) (*http.Request, error)
 }
 
 func newRateLimitTransport(base http.RoundTripper) rateLimitTransport {
@@ -87,11 +101,25 @@ func (t rateLimitTransport) RoundTrip(req *http.Request) (*http.Response, error)
 		return nil, errNoBase("retry layer")
 	}
 	ctx := req.Context()
+	// The probe's own mint carries its context, and is sent.
+	if slot, probe := ctx.Value(stampProbeKey{}).(*string); probe && !isMint(ctx) {
+		*slot = req.Header.Get("Authorization")
+		return nil, errStampProbe
+	}
+	confirm, held := ctx.Value(confirmKey{}).(func(context.Context) error)
+	// The token mint a held write sets off carries that write's context, but
+	// it isn't the write. Its confirming read needs a token, which waits on
+	// this very mint, so a deferred mint under confirm waited on itself until
+	// the operation's deadline. A mint is resent like any other deferral.
+	if operation, _ := k0rdent.OperationIDFromContext(ctx); !held || operation == mintTokenOperation ||
+		req.Method == http.MethodGet || req.Method == http.MethodHead {
+		confirm = nil
+	}
 
 	for attempt := 0; ; attempt++ {
 		resp, err := t.base.RoundTrip(req)
 		if err != nil {
-			if !t.mayResend(req, attempt) || !droppedConnection(ctx, req, err) {
+			if confirm != nil || !t.mayResend(req, attempt) || !droppedConnection(ctx, req, err) {
 				return resp, err
 			}
 			if waitErr := t.waitAfterDrop(ctx, req, err, attempt); waitErr != nil {
@@ -100,6 +128,12 @@ func (t rateLimitTransport) RoundTrip(req *http.Request) (*http.Response, error)
 		} else {
 			operation, _ := k0rdent.OperationIDFromContext(ctx)
 			what, retry := retryable(req.Method, operation, resp.StatusCode)
+			// A held write is resent only on what says nothing was done: a
+			// 429, or a 503 where retryable resends it, which is the contract's
+			// word on a PATCH and a DELETE. Never on a POST's generic 503.
+			if confirm != nil && resp.StatusCode != http.StatusTooManyRequests && resp.StatusCode != http.StatusServiceUnavailable {
+				retry = false
+			}
 			if !retry || !t.mayResend(req, attempt) {
 				return resp, nil
 			}
@@ -110,8 +144,23 @@ func (t rateLimitTransport) RoundTrip(req *http.Request) (*http.Response, error)
 			if giveBack {
 				return resp, nil
 			}
+			if confirm != nil {
+				if err := confirm(ctx); err != nil {
+					return nil, fmt.Errorf("the platform deferred %s %s, and the read before sending it again "+
+						"stopped it: %w", req.Method, req.URL.EscapedPath(), err)
+				}
+			}
 		}
 
+		// The wait, or the read before a held resend, may have outlasted the
+		// token the first attempt carried.
+		if t.stamp != nil {
+			stamped, stampErr := t.stamp(req)
+			if stampErr != nil {
+				return nil, stampErr
+			}
+			req = stamped
+		}
 		if req.GetBody != nil {
 			body, err := req.GetBody()
 			if err != nil {
@@ -122,10 +171,86 @@ func (t rateLimitTransport) RoundTrip(req *http.Request) (*http.Response, error)
 	}
 }
 
+type stampProbeKey struct{}
+
+func isMint(ctx context.Context) bool {
+	operation, _ := k0rdent.OperationIDFromContext(ctx)
+	return operation == mintTokenOperation
+}
+
+var errStampProbe = errors.New("stamp probe, not sent")
+
+// stampWith lets t give each resend a live bearer from client's token cache.
+// The client stamps one token per request, above this layer, and a wait here
+// can outlast it. The cache isn't reachable from here, since the client is
+// copied from k0rdent-clients as it is, so a resend runs the client's
+// authenticating transport again on a copy without its Authorization header.
+// That stamps a live token, minting if it must, and comes back down to this
+// layer, which reads the header and sends nothing. A 401 is still never
+// resent.
+func (t *rateLimitTransport) stampWith(client *k0rdent.ClientWithResponses) {
+	inner, ok := client.ClientInterface.(*k0rdent.Client)
+	if !ok {
+		return
+	}
+	doer, ok := inner.Client.(*http.Client)
+	if !ok || doer.Transport == nil {
+		return
+	}
+	auth := doer.Transport
+	t.stamp = func(req *http.Request) (*http.Request, error) {
+		// Only a request the client stamped. The mint carries none, and
+		// probing it would wait on the very mint it is.
+		if req.Header.Get("Authorization") == "" {
+			return req, nil
+		}
+		var bearer string
+		probe := req.Clone(context.WithValue(req.Context(), stampProbeKey{}, &bearer))
+		probe.Header.Del("Authorization")
+		if _, err := auth.RoundTrip(probe); !errors.Is(err, errStampProbe) {
+			if err == nil {
+				err = errors.New("the client sent a request meant only to take a token")
+			}
+			return nil, err
+		}
+		if bearer == "" {
+			return req, nil
+		}
+		out := req.Clone(req.Context())
+		out.Header.Set("Authorization", bearer)
+		return out, nil
+	}
+}
+
 // mayResend is whether attempt can be followed by another: the budget isn't
 // spent, and a body that was sent can be sent again.
 func (t rateLimitTransport) mayResend(req *http.Request, attempt int) bool {
 	return attempt < t.retries && (req.Body == nil || req.GetBody != nil)
+}
+
+type confirmKey struct{}
+
+// mintTokenOperation is the token mint's operationId.
+const mintTokenOperation = "mintToken"
+
+// confirmBeforeResend marks ctx so the transport resends a write made under it
+// only after a deferral, and only once confirm, a fresh read of the object
+// the write is for, passes.
+func confirmBeforeResend(ctx context.Context, confirm func(context.Context) error) context.Context {
+	return context.WithValue(ctx, confirmKey{}, confirm)
+}
+
+// unanswered is a write's answer that doesn't say what the platform did: a
+// deferral, a gateway timeout, or no answer at all.
+func unanswered(resp *http.Response, err error) bool {
+	if err != nil || resp == nil {
+		return true
+	}
+	switch resp.StatusCode {
+	case http.StatusTooManyRequests, http.StatusBadGateway, http.StatusServiceUnavailable, http.StatusGatewayTimeout:
+		return true
+	}
+	return false
 }
 
 // waitAfterAnswer sleeps out a deferral the platform answered with. It hands
@@ -167,7 +292,7 @@ func (t rateLimitTransport) waitAfterAnswer(ctx context.Context, req *http.Reque
 	_ = resp.Body.Close()
 	answer := k0rdent.CheckResponse(resp, body)
 
-	tflog.Debug(ctx, what+", waiting before retrying", withRequestID(map[string]any{
+	logWait(ctx, what+", waiting before retrying", wait, withRequestID(map[string]any{
 		"status":         resp.StatusCode,
 		"method":         req.Method,
 		"path":           req.URL.EscapedPath(),
@@ -190,7 +315,7 @@ func (t rateLimitTransport) waitAfterDrop(ctx context.Context, req *http.Request
 	if t.pastDeadline(ctx, wait) {
 		return dropped
 	}
-	tflog.Debug(ctx, whyDropped+", waiting before retrying", map[string]any{
+	logWait(ctx, whyDropped+", waiting before retrying", wait, map[string]any{
 		"method":  req.Method,
 		"path":    req.URL.EscapedPath(),
 		"wait":    wait.String(),
@@ -201,6 +326,16 @@ func (t rateLimitTransport) waitAfterDrop(ctx context.Context, req *http.Request
 		return fmt.Errorf("stopped waiting to retry %s %s after %w: %w", req.Method, req.URL.EscapedPath(), dropped, err)
 	}
 	return nil
+}
+
+// logWait says a retry is waiting, at Info so a run held up by many pipelines
+// on one credential isn't silent, and at Warn once the wait passes a minute.
+func logWait(ctx context.Context, msg string, wait time.Duration, fields map[string]any) {
+	if wait > time.Minute {
+		tflog.Warn(ctx, msg, fields)
+		return
+	}
+	tflog.Info(ctx, msg, fields)
 }
 
 // pastDeadline is whether a wait would end after the request's deadline.

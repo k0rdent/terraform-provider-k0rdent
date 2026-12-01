@@ -102,9 +102,10 @@ local run sees what CI sees.
 CI runs the acceptance suite under the two newest releases of Terraform and
 of OpenTofu: for each, the newest patch of the newest minor, and the newest
 patch of the minor before it. HashiCorp fixes only those two Terraform
-minors. The `testacc` job's matrix in `.github/workflows/ci.yml` holds the
-Terraform pair, and the `testacc-opentofu` job's matrix the OpenTofu pair.
-Every other job runs the newer one.
+minors. The Terraform matrix also pins 1.15.5 for a large deployment. The
+`testacc` job's matrix in `.github/workflows/ci.yml` holds the two current
+Terraform releases and that pinned line, and the `testacc-opentofu` job's
+matrix holds the OpenTofu pair. Every other job runs the newest release.
 
 - When either project ships a new patch or minor, the nightly's
   `make cli-releases-check` fails, and the nightly-failing issue says so.
@@ -114,9 +115,10 @@ Every other job runs the newer one.
   1.17's newest patch and 1.18.0.
 - A new minor also changes the versions in `docs/support-matrix.md` and
   `templates/guides/getting-started.md.tmpl`.
-- `scripts/check-workflow-actions.sh` refuses anything else: a third version,
-  two that aren't adjacent minors, a matrix check name that doesn't show its
-  version, or a job outside the matrix on the older release.
+- `scripts/check-workflow-actions.sh` holds the newest two entries to adjacent
+  minors, permits one older pinned Terraform line, and refuses any additional
+  version. It also requires a matrix check name that shows its version and a
+  job outside the matrix to use the newest release.
 
 ### The testing matrix
 
@@ -221,6 +223,95 @@ git diff ci/unknown-budget.json
 Give every new path a reason, since an empty one fails. Run
 `make plan-quality`, then commit the file. If a count goes up, say why in the
 pull request.
+
+### `make pipeline-check`
+
+Use HashiCorp Terraform 1.15.5 to run the cluster recovery and delete flows
+from [the import guide](docs/guides/import.md) against a fresh fake:
+
+```sh
+make pipeline-check TF_BIN=/path/to/terraform
+make pipeline-check-test
+```
+
+Each cluster gets a separate locked HTTP state. The runner applies saved plans
+and retries a timed-out create with the same ephemeral token until the cluster
+is active or the wait window ends. The active postcondition doesn't apply to
+adopt-only runs, which record a cluster without waiting for it to settle.
+In the runner loss case, the backend releases the interrupted
+runner's lock after confirming it died.
+Terraform doesn't run an unlock command or change state by hand.
+
+The command prints the private directory for the evidence report, saved plans,
+CLI output and request logs. Use `PIPELINE_CASES="6 9"` to run selected cases.
+
+For a dedicated test landscape, set `PIPELINE_MODE=live`, the provider's
+`K0RDENT_*` settings, `REAL_API_CLUSTER_TYPE` to a type with at least two
+available versions, `PIPELINE_CONFIRM` to the endpoint host and port, and
+`PIPELINE_PREFIX` to a prefix for the run's cluster ids. Live mode creates and
+deletes clusters. Hold the stack's lock for a shared kind run. Set
+`PIPELINE_SHORT_TIMEOUT` for the timeout cases and `PIPELINE_CREATE_TIMEOUT`,
+`PIPELINE_WAIT_SECONDS` and `PIPELINE_NODE_POOL` when the landscape needs
+longer waits or different pool counts. The default live pool counts use the
+type's minimums. `PIPELINE_NODE_POOL` takes the resource's `node_pool` map as JSON.
+
+Case 11 has two live modes. The default blocker mode creates a blocker under
+`PIPELINE_PREFIX` with the same ClusterType and node counts as the pipeline.
+Choose a pool that can fit the blocker but can't fit a second cluster. The
+platform must accept the second create and then report `INSUFFICIENT_CAPACITY`.
+The case proves a failed create, a write-free adopt, deletion of the recorded
+UID and a normal replacement after the blocker releases capacity. Both variants
+must end with the platform answering 404. Cleanup checks the blocker UID and
+token before each cancel or delete. After an uncertain create it checks for
+late visibility for up to `PIPELINE_WAIT_SECONDS`. Only a fresh 404 near the
+cleanup deadline confirms absence, even if the accepted POST named a UID.
+Transport errors, HTTP protocol errors and any 200 that isn't a JSON object,
+an empty or `null` body included, are retried and never count as absence.
+Every request uses the time left after credential minting. No cancel or
+delete starts once that time is spent, and only a read gets a five-second
+floor near the deadline. UID or token
+mismatches stop writes immediately. Final errors name the blocker id, recorded
+UID, last state and last error, including ownership refusals.
+
+For a landscape where an oversized create fails without a blocker, set
+`PIPELINE_FAILED_CREATE_POOL` to a `node_pool` JSON map large enough to produce
+`INSUFFICIENT_CAPACITY`. It replaces `PIPELINE_NODE_POOL` only for case 11's
+first live variant and creates no blocker. This mode proves the failed create,
+postcondition failure, write-free adopt, saved destroy of the same UID and
+final 404. It skips the replacement retry because the same oversized
+configuration can't gain capacity between runs. Enabling the blocker with
+`PIPELINE_FAILED_CREATE_BLOCKER=1` while the pool is set is refused at start.
+`PIPELINE_FAILED_CREATE_BLOCKER=0` disables the blocker without a pool. Use
+that only when the landscape can fail the first create in each variant and let
+the retry succeed without reserving capacity first.
+
+The fake always runs both variants. Its replacement variant uses byte-identical
+HCL and the same `TF_VAR_*` inputs for the failed create and retry. Any input
+change fails the case. Two fake-only scenarios then cover a kept create whose
+UID or lifecycle state isn't confirmed: each must resume in place without a
+write, retain the untainted row and refuse readiness until the held UID and
+lifecycle state return. Additional fake response fixtures cover identity loss
+at refresh and apply, remote metadata drift, destroy absence and a later
+operation's execution ID.
+
+Live runs report one skip line for each of `Resume with a missing UID`,
+`Resume without lifecycle state`, `Refresh with a missing UID`, `Apply with a
+missing UID` and `Resume with remote metadata drift`. The destroy-absence,
+delete-wait UID and later-execution scenarios are also fake-only. All of these
+need fake markers or response fixtures, which a real platform can't provide.
+
+Case 12 is fake-only and skips on a live landscape. The recorder answers a
+held cluster's first write itself and doesn't forward it: a DELETE with a 504,
+a DELETE with a dropped connection, and a rename's PATCH with a plain 503. The
+cluster stays `active` under the same UID each time. The destroys must finish
+with the cluster gone and the rename must reach the platform, each after the
+write is sent again.
+
+Case 13 gives a managed cluster's tag another token, as a create without
+`create_token` leaves it. The next plan must show an update, its apply must
+write the configured token under the same UID, and the plan after it must be
+empty. Then `terraform state rm` drops the row, and an adopt-only apply in that
+empty state must record the cluster by its token without a write.
 
 ### `make walkthrough-test` and `make walkthrough-api-test`
 

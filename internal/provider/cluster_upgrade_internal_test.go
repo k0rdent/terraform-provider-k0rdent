@@ -87,6 +87,12 @@ type upgradeAPI struct {
 	busyUpgrades  int
 	othersUpgrade bool
 	busyForever   bool
+
+	// uidAt, when set, is the UID cluster read n, from 1, answers.
+	uidAt func(n int) string
+	// forbiddenAfterWrite answers every cluster read after the first upgrade
+	// or scale with a 403.
+	forbiddenAfterWrite bool
 }
 
 // k8sAt is the Kubernetes version that version n carries.
@@ -166,6 +172,10 @@ func (a *upgradeAPI) serve(t *testing.T) *httptest.Server {
 			writeTestError(t, w, http.StatusNotFound, "not found")
 			return
 		}
+		if a.forbiddenAfterWrite && len(a.calls) > 0 {
+			writeTestError(t, w, http.StatusForbidden, "refused")
+			return
+		}
 		if a.state == "updating" && !a.busyForever {
 			if a.reads++; a.reads >= 2 {
 				a.state, a.reads = "active", 0
@@ -188,6 +198,9 @@ func (a *upgradeAPI) serve(t *testing.T) *httptest.Server {
 		}
 		if a.state == "failed" {
 			body["stateMessage"] = "the upgrade did not reconcile"
+		}
+		if a.uidAt != nil {
+			body["uid"] = a.uidAt(a.clusterGET)
 		}
 		if a.ceiling > 0 {
 			body["storage"] = map[string]any{"ceilingGiB": a.ceiling}
@@ -291,6 +304,10 @@ func (a *upgradeAPI) serve(t *testing.T) *httptest.Server {
 		}
 	})
 	mux.HandleFunc("GET /v1/regions/{r}/projects/{p}/compute/clusters/{id}/runtime/events", a.events.serve(t))
+	// A read that reports a UID looks up the cluster's VPC by it.
+	mux.HandleFunc("GET /v1/regions/{r}/projects/{p}/networking/vpcs", func(w http.ResponseWriter, _ *http.Request) {
+		writeJSON(w, map[string]any{"items": []any{}})
+	})
 	server := httptest.NewServer(mux)
 	t.Cleanup(server.Close)
 	return server
@@ -1036,4 +1053,171 @@ func TestAnUpgradeReportsAnOperationThatOutlastsIt(t *testing.T) {
 			t.Errorf("diagnostic does not say %q:\n%s", want, text)
 		}
 	}
+}
+
+// Every upgrade read that records state, drives the next write or decides a
+// resend requires the held UID, read after read.
+func TestUpgradeReadsRequireTheHeldUID(t *testing.T) {
+	t.Parallel()
+	const held, other = "00000000-0000-4000-8000-000000000009", "00000000-0000-4000-8000-000000000123"
+	for _, tc := range []struct {
+		name    string
+		refuse  int // status the upgrade into version 2 is answered with, 0 to accept it
+		otherAt int // the first cluster read that answers another UID
+		upgrade int // upgrade requests the test allows
+	}{
+		// Read 1 is the preflight wait, read 2 the pass that drives the step.
+		{"pass", 0, 2, 0},
+		// The refused step's recordReached is read 3.
+		{"reached", http.StatusNotFound, 3, 1},
+		// A 409 reads the cluster before sending the step again.
+		{"refused", http.StatusConflict, 3, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			api := &upgradeAPI{bound: 1, state: "active", workers: 2, uidAt: func(n int) string {
+				if n >= tc.otherAt {
+					return other
+				}
+				return held
+			}}
+			if tc.refuse != 0 {
+				api.refuse = map[int]int{2: tc.refuse}
+			}
+			server := api.serve(t)
+			r := &clusterResource{meta: testClusterMeta(t, server.URL, time.Minute)}
+			stateRaw, s := testValue(t, r, clusterValues(verRef(1), verRef(1), 2, "active"))
+			planRaw, _ := testValue(t, r, clusterValues(verRef(2), "", 2, ""))
+			var plan clusterModel
+			if d := (tfsdk.Plan{Raw: planRaw, Schema: s.Schema}).Get(context.Background(), &plan); d.HasError() {
+				t.Fatal(d)
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			st := tfsdk.State{Raw: stateRaw, Schema: s.Schema}
+			diags := r.upgrade(ctx, clusterTarget{region: "test", project: "test"}, "c1", held, plan, &st)
+			var recorded clusterModel
+			if d := st.Get(context.Background(), &recorded); d.HasError() {
+				t.Fatal(d)
+			}
+			upgrades := 0
+			for _, c := range api.calls {
+				if strings.HasPrefix(c, "upgrade") {
+					upgrades++
+				}
+			}
+			if upgrades != tc.upgrade || recorded.UID.ValueString() == other ||
+				(tc.name == "pass") != strings.Contains(diagText(diags), "Could not confirm the cluster's identity") {
+				t.Errorf("calls %v, recorded UID %s, diagnostics:\n%s\nwant %d upgrade requests, no other UID recorded and an error",
+					api.calls, recorded.UID, diagText(diags), tc.upgrade)
+			}
+		})
+	}
+}
+
+// A refused upgrade step waits out the cluster's other operation. A read in
+// that wait that answers another UID ends it, and the refusal stands, rather
+// than waiting on another cluster's operation.
+func TestUpgradeBusyWaitRequiresTheHeldUID(t *testing.T) {
+	t.Parallel()
+	const held, other = "00000000-0000-4000-8000-000000000009", "00000000-0000-4000-8000-000000000123"
+	// Read 1 is the preflight wait, 2 the pass, 3 the read after the 409 and 4 the busy wait's first.
+	api := &upgradeAPI{bound: 1, state: "active", workers: 2, busyUpgrades: 1, busyForever: true, uidAt: func(n int) string {
+		if n >= 4 {
+			return other
+		}
+		return held
+	}}
+	r := &clusterResource{meta: testClusterMeta(t, api.serve(t).URL, time.Minute)}
+	r.meta.Wait.Interval = 10 * time.Millisecond
+	stateRaw, s := testValue(t, r, clusterValues(verRef(1), verRef(1), 2, "active"))
+	planRaw, _ := testValue(t, r, clusterValues(verRef(2), "", 2, ""))
+	var plan clusterModel
+	if d := (tfsdk.Plan{Raw: planRaw, Schema: s.Schema}).Get(context.Background(), &plan); d.HasError() {
+		t.Fatal(d)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	st := tfsdk.State{Raw: stateRaw, Schema: s.Schema}
+	diags := r.upgrade(ctx, clusterTarget{region: "test", project: "test"}, "c1", held, plan, &st)
+	text := diagText(diags)
+	api.mu.Lock()
+	defer api.mu.Unlock()
+	if fmt.Sprint(api.calls) != "[upgrade 2]" || strings.Contains(text, "timeout ran out") ||
+		!strings.Contains(text, "cannot be upgraded in its current state") {
+		t.Errorf("after %d reads and calls %v, the busy wait on another UID gave:\n%s", api.clusterGET, api.calls, text)
+	}
+}
+
+// The node counts a version change is checked against come from the held UID.
+func TestSettledCountsRequireTheHeldUID(t *testing.T) {
+	t.Parallel()
+	const held, other = "00000000-0000-4000-8000-000000000009", "00000000-0000-4000-8000-000000000123"
+	api := &upgradeAPI{bound: 1, state: "active", workers: 2, uidAt: func(int) string { return other }}
+	server := api.serve(t)
+	r := &clusterResource{meta: testClusterMeta(t, server.URL, time.Minute)}
+	var diags diag.Diagnostics
+	if have, ok := r.settledCounts(context.Background(), clusterTarget{region: "test", project: "test"}, "c1", held, &diags); ok ||
+		!strings.Contains(diagText(diags), "Could not confirm the cluster's identity") {
+		t.Errorf("counts %v from another UID, diagnostics:\n%s", have, diagText(diags))
+	}
+}
+
+// An upgrade's or a scale's wait that fails on a read says the request was sent.
+func TestUpgradeAndScaleWaitErrorsSayWhatWasSent(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name            string
+		target, workers int
+		want            string
+	}{
+		{"upgrade", 2, 2, "The upgrade request was sent. Nothing more was written."},
+		{"scale", 1, 3, "The scale request was sent. Nothing more was written."},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			api := &upgradeAPI{bound: 1, state: "active", workers: 2, forbiddenAfterWrite: true}
+			resp := runUpgrade(t, api, tc.target, tc.workers)
+			text := strings.Join(strings.Fields(diagText(resp.Diagnostics)), " ")
+			if len(api.calls) != 1 || !resp.Diagnostics.HasError() || strings.Count(text, tc.want) != 1 {
+				t.Errorf("calls %v, diagnostics:\n%s", api.calls, text)
+			}
+		})
+	}
+}
+
+// An upgrade or a scale whose poll then reads another UID says it was sent.
+func TestUpgradeAndScaleRefusalsSayWhatWasSent(t *testing.T) {
+	t.Parallel()
+	const held, other = "00000000-0000-4000-8000-000000000009", "00000000-0000-4000-8000-000000000123"
+	target := clusterTarget{region: "test", project: "test"}
+	t.Run("upgrade", func(t *testing.T) {
+		t.Parallel()
+		// Read 1 is the preflight wait, read 2 the pass, read 3 the poll after the upgrade.
+		api := &upgradeAPI{bound: 1, state: "active", workers: 2, uidAt: func(n int) string {
+			return map[bool]string{true: other, false: held}[n >= 3]
+		}}
+		r := &clusterResource{meta: testClusterMeta(t, api.serve(t).URL, time.Minute)}
+		stateRaw, s := testValue(t, r, clusterValues(verRef(1), verRef(1), 2, "active"))
+		planRaw, _ := testValue(t, r, clusterValues(verRef(2), "", 2, ""))
+		var plan clusterModel
+		if d := (tfsdk.Plan{Raw: planRaw, Schema: s.Schema}).Get(context.Background(), &plan); d.HasError() {
+			t.Fatal(d)
+		}
+		st := tfsdk.State{Raw: stateRaw, Schema: s.Schema}
+		diags := r.upgrade(trackSent(context.Background()), target, "c1", held, plan, &st)
+		if text := strings.Join(strings.Fields(diagText(diags)), " "); !strings.Contains(text, "The upgrade request was sent. Nothing more was written.") {
+			t.Errorf("calls %v, diagnostics:\n%s", api.calls, text)
+		}
+	})
+	t.Run("scale", func(t *testing.T) {
+		t.Parallel()
+		api := &upgradeAPI{bound: 1, state: "active", workers: 2, uidAt: func(int) string { return other }}
+		r := &clusterResource{meta: testClusterMeta(t, api.serve(t).URL, time.Minute)}
+		up, _ := poolChanges(map[string]int{"workers": 3}, map[string]int{"workers": 2})
+		diags := r.scaleEach(trackSent(context.Background()), target, "c1", held, up)
+		if text := strings.Join(strings.Fields(diagText(diags)), " "); !strings.Contains(text, "The scale request was sent. Nothing more was written.") {
+			t.Errorf("calls %v, diagnostics:\n%s", api.calls, text)
+		}
+	})
 }

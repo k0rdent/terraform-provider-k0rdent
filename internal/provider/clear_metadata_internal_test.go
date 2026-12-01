@@ -69,6 +69,7 @@ func TestClusterUpdateClearsRemovedMetadata(t *testing.T) {
 	server := rec.server(t, map[string]any{
 		"id": "c1", "clusterType": "/v1/regions/test/compute/cluster-types/test",
 		"nodePools": []any{}, "nodeCount": 0, "state": "active", "securityGroups": []any{},
+		"displayName": "old", "description": "old", "tags": map[string]string{"team": "ml"},
 		"selfLink":  "/v1/regions/test/projects/test/compute/clusters/c1",
 		"uid":       "00000000-0000-4000-8000-000000000009",
 		"createdAt": "2026-09-22T00:00:00Z", "updatedAt": "2026-09-22T00:00:00Z",

@@ -311,7 +311,7 @@ func kubeconfigIsComing(ctx context.Context, meta *Meta, target clusterTarget, c
 	switch kubeconfigOutlookFor(state) {
 	case kubeconfigIssuing:
 		// The provisional window bounds a wait that is not issuance.
-		return provisionalFailure{notIssued(ctx, meta, target, clusterID, waitForProvisioning)}
+		return provisionalFailure{err: notIssued(ctx, meta, target, clusterID, waitForProvisioning)}
 	case kubeconfigAfterProvisioning:
 		if waitForProvisioning {
 			return nil
@@ -321,7 +321,7 @@ func kubeconfigIsComing(ctx context.Context, meta *Meta, target clusterTarget, c
 		failed := fmt.Errorf("the platform reports cluster %q as failed%s, and issues a kubeconfig only "+
 			"to an active cluster", clusterID, stateDetail(got.JSON200.StateMessage, reasonString(got.JSON200.StateReason)))
 		if waitForProvisioning {
-			return provisionalFailure{failed}
+			return provisionalFailure{err: failed}
 		}
 		return failed
 	case kubeconfigNever:
