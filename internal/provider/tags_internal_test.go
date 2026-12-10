@@ -300,13 +300,13 @@ func TestEveryTaggedKindKeepsTheTokenOutOfTagsAll(t *testing.T) {
 	wantTags(t, "network tags_all", n.TagsAll, want)
 
 	freeform := map[string]any{"owner": "pipeline", createTokenTag(): "t0k3n"}
-	g, diags := securityGroupStateFrom(ctx, k0rdent.SecurityGroup{Id: "g1", Tags: freeform}, securityGroupModel{}, defaults)
+	g, diags := securityGroupStateFrom(k0rdent.SecurityGroup{Id: "g1", Tags: freeform}, securityGroupModel{}, defaults)
 	if diags.HasError() {
 		t.Fatal(diags)
 	}
 	wantTags(t, "security group tags_all", g.TagsAll, want)
 
-	p, diags := vpcPeeringStateFrom(ctx, k0rdent.VPCPeering{Id: ptr("p1"), Tags: &answer}, "vpc", vpcPeeringModel{}, defaults)
+	p, diags := vpcPeeringStateFrom(k0rdent.VPCPeering{Id: ptr("p1"), Tags: &answer}, "vpc", vpcPeeringModel{}, defaults)
 	if diags.HasError() {
 		t.Fatal(diags)
 	}

@@ -224,9 +224,10 @@
           }
         },
         "k0rdent_webhook_subscription": {
-          "count": 6,
+          "count": 7,
           "unknown": {
             "created_at": "set by the platform on create",
+            "disabled_at": "when the platform turned it off, read back with is_active after the create",
             "id": "a UUID the platform assigns",
             "is_active": "whether the platform delivers, read back after the create",
             "previous_secret_expires_at": "set by the platform, and only while a rotation's overlap is open",
@@ -530,9 +531,10 @@
           }
         },
         "k0rdent_webhook_subscription": {
-          "count": 6,
+          "count": 7,
           "unknown": {
             "created_at": "set by the platform on create",
+            "disabled_at": "when the platform turned it off, read back with is_active after the create",
             "id": "a UUID the platform assigns",
             "is_active": "whether the platform delivers, read back after the create",
             "previous_secret_expires_at": "set by the platform, and only while a rotation's overlap is open",

@@ -17,14 +17,14 @@ import (
 // the project's region.
 func TestAccACreateInAnotherRegionThanItsProjectStopsAtPlan(t *testing.T) {
 	t.Parallel()
-	resource.Test(t, resource.TestCase{
+	accTest(t, resource.TestCase{
 		ProtoV6ProviderFactories: protoV6,
 		Steps: []resource.TestStep{{
 			Config: fmt.Sprintf(`
 resource %q "test" {
   id      = "acc-wrong-region"
   region  = "eu-west-1"
-  project = "demo"
+  project = "`+accProject+`"
   evpn = {
     service_type = "l3vpn"
     vlan_id      = "auto"
@@ -32,7 +32,7 @@ resource %q "test" {
 }
 `, networkType),
 			PlanOnly:    true,
-			ExpectError: regexp.MustCompile(`(?s)isn't its project's.*"demo" is in region "us-texas-1"`),
+			ExpectError: regexp.MustCompile(`(?s)isn't its project's.*"` + accProject + `" is in region "` + accRegion + `"`),
 		}},
 	})
 }
@@ -41,16 +41,16 @@ resource %q "test" {
 // project is in and what to set.
 func TestAccARegionMismatchNamesTheProjectsRegion(t *testing.T) {
 	t.Parallel()
-	resource.Test(t, resource.TestCase{
+	accTest(t, resource.TestCase{
 		ProtoV6ProviderFactories: protoV6,
 		Steps: []resource.TestStep{{
 			Config: fmt.Sprintf(`
 data %q "elsewhere" {
   region  = "eu-west-1"
-  project = "demo"
+  project = "`+accProject+`"
 }
 `, networksType),
-			ExpectError: regexp.MustCompile(`(?s)PROJECT_REGION_MISMATCH.*"demo" is in region "us-texas-1".*set\s+` + "`region`"),
+			ExpectError: regexp.MustCompile(`(?s)PROJECT_REGION_MISMATCH.*"` + accProject + `" is in region "` + accRegion + `".*set\s+` + "`region`"),
 		}},
 	})
 }

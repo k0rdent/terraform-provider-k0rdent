@@ -87,7 +87,7 @@ func TestAClusterPatchChecksInThePlatformsOrder(t *testing.T) {
 		t.Fatalf("create: %d %v", code, out)
 	}
 	settleNow(t, s)
-	call(t, s.updateCluster, http.MethodPatch, "c", `{"displayName":"`+neverSettles+`"}`)
+	call(t, s.updateCluster, http.MethodPatch, "c", `{"displayName":"`+neverSettles+` `+scaleCancelUnconfirmed+`"}`)
 	call(t, s.scaleCluster, http.MethodPost, "c", `{"nodePools":[{"id":"workers","nodeCount":3}]}`)
 	cancelNow(t, s)
 	if out := settleNow(t, s); out["state"] != "failed" {
@@ -121,11 +121,11 @@ func TestAGroupsPatchOnAFailedClusterSettlesActive(t *testing.T) {
 }
 
 // cancelledScale leaves cluster c `failed` by cancelling a scale from 2 to 3
-// workers.
+// workers that the platform can't confirm left the cluster unchanged.
 func cancelledScale(t *testing.T, s *state) {
 	t.Helper()
 	createAt(t, s, inferenceV2, 2)
-	call(t, s.updateCluster, http.MethodPatch, "c", `{"displayName":"`+neverSettles+`"}`)
+	call(t, s.updateCluster, http.MethodPatch, "c", `{"displayName":"`+neverSettles+` `+scaleCancelUnconfirmed+`"}`)
 	if code, out := call(t, s.scaleCluster, http.MethodPost, "c", `{"nodePools":[{"id":"workers","nodeCount":3}]}`); code != http.StatusOK {
 		t.Fatalf("scale: %d %v", code, out)
 	}

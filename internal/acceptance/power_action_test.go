@@ -34,7 +34,7 @@ resource %[1]q "test" {
   cluster_type = %[3]q
   display_name = %[4]q
   node_pool = {
-    "gpu-workers" = { size = 1 }
+    "`+accWorkerPool+`" = { size = 1 }
   }
 }
 
@@ -75,7 +75,7 @@ func checkPowerSent(verb string, n int) resource.TestCheckFunc {
 			return fmt.Errorf("the instances data source isn't in state")
 		}
 		id := rs.Primary.Attributes["ids.0"]
-		got, err := fakeServed(http.MethodPost, "/v1/regions/us-texas-1/projects/demo/compute/instances/"+id+"/"+verb)
+		got, err := fakeServed(http.MethodPost, "/v1/regions/"+accRegion+"/projects/"+accProject+"/compute/instances/"+id+"/"+verb)
 		if err != nil {
 			return err
 		}
@@ -90,10 +90,11 @@ func checkPowerSent(verb string, n int) resource.TestCheckFunc {
 // inside the platform's guard interval fails with the wait, sending nothing
 // more: the provider never sends a power action again on its own.
 func TestAccPowerActionIsSentOnceAndRefusedInFlight(t *testing.T) {
+	fakeOnly(t, countsServed)
 	t.Parallel()
 	skipUnderOpenTofu(t, openTofuHasNoActions)
 	const group = "acc-power"
-	resource.Test(t, resource.TestCase{
+	accTest(t, resource.TestCase{
 		TerraformVersionChecks:   actionsVersion,
 		ProtoV6ProviderFactories: protoV6,
 		CheckDestroy:             checkGone(instanceGroupType, instanceGroupPath),
@@ -130,12 +131,13 @@ func TestAccPowerActionIsSentOnceAndRefusedInFlight(t *testing.T) {
 // action itself succeeded. The data source reads the host before the action
 // is sent, so it's the next refresh that sees it.
 func TestAccPowerActionFailureShowsOnTheInstance(t *testing.T) {
+	fakeOnly(t, countsServed)
 	t.Parallel()
 	skipUnderOpenTofu(t, openTofuHasNoActions)
 	const group = "acc-power-fails"
 	list := "data." + instancesType + ".group"
 	config := powerTriggered(group, "acceptance "+powerFails, "powerOff")
-	resource.Test(t, resource.TestCase{
+	accTest(t, resource.TestCase{
 		TerraformVersionChecks:   actionsVersion,
 		ProtoV6ProviderFactories: protoV6,
 		CheckDestroy:             checkGone(instanceGroupType, instanceGroupPath),

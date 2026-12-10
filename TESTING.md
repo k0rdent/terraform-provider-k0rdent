@@ -45,9 +45,8 @@ Fastest first:
 | `make testacc` | Each resource's lifecycle works through real Terraform, and `docs/testing-matrix.md` is what those tests do |
 | `make plan-quality` | Refresh-only plans find nothing, and plans stay within the unknown budget |
 | `make walkthrough-test` | The hardware walkthrough's directories work as the page says |
-| `make upgrade-test` | State from the previous release plans empty under this tree, but for accepted changes |
+| `make upgrade-test` | State from the previous release plans empty under this build |
 | `make upgrade-test-real` | The same, against the kind stack or a confirmed landscape with hardware |
-| `make bench` | Plan, refresh and apply stay within the performance budget at 10 to 1,000 resources |
 
 CI also runs `make docs-check`, `make doc-commands`, `make client-check`,
 `make changelog-check`, `make shellcheck` and each script's own test.
@@ -115,7 +114,7 @@ matrix holds the OpenTofu pair. Every other job runs the newest release.
   1.17's newest patch and 1.18.0.
 - A new minor also changes the versions in `docs/support-matrix.md` and
   `templates/guides/getting-started.md.tmpl`.
-- `scripts/check-workflow-actions.sh` holds the newest two entries to adjacent
+- `make workflow-actions-test` holds the newest two entries to adjacent
   minors, permits one older pinned Terraform line, and refuses any additional
   version. It also requires a matrix check name that shows its version and a
   job outside the matrix to use the newest release.
@@ -145,11 +144,10 @@ Upgrades aren't on the page and the check doesn't gate them.
 [`make upgrade-test`](#make-upgrade-test) is what gates upgrades. After the
 check, `make testacc` reports upgrade coverage as information: which
 attributes the tests upgrade from an older schema version, and which the
-previous release's walkthrough sets, for the release `make upgrade-test`
-upgrades from. It's in the job summary of CI's acceptance job, and in
+previous release's walkthrough sets, for the release the last
+`make upgrade-test` recorded, or else the newest one `CHANGELOG.md` dates. It's in the job summary of CI's acceptance job, and in
 `.testing-matrix/upgrade-coverage.md` after a local run. It never fails the
-run. Without that release's tag, or without the network the release rule
-needs, it says so in one line.
+run. Without that release's tag, it says so in one line.
 
 When the check says the page isn't current, regenerate it and commit it:
 
@@ -185,9 +183,13 @@ Set a different `DEMO_RUN_DIR` for each demo you run at the same time.
 
 ### `make plan-fake`
 
-Checks the error for a missing credential, a bad secret, an endpoint ending
-in `/v1`, and a service account and an API key set together. Also checks a
-rejected token request isn't retried. Creates no resources.
+`TestAccPlanFake` reads a build's schema through the CLI and holds it to the
+provider's promises: every provider attribute optional and not sensitive, no
+credential or organization, and every name derived from the one name
+constant. Then it checks the error for a missing credential and a bad secret,
+that a rejected token request isn't retried, and what the fake refuses.
+Creates no resources. As with `make walkthrough-test`, `make testacc` leaves
+it out.
 
 ### `make drift`
 
@@ -203,8 +205,9 @@ planned change fails the run.
 
 ### `make plan-quality` and the unknown budget
 
-Applies every directory in `examples/walkthrough` against the fake, except
-`nodes/`, which needs real hardware.
+`TestAccPlanQuality` applies every directory in `examples/walkthrough`
+against the fake, except `nodes/`, which needs real hardware. As with
+`make walkthrough-test`, `make testacc` leaves it out.
 
 - After each apply and change, `terraform plan -refresh-only` must report no
   drift and no change.
@@ -230,46 +233,72 @@ Follow [docs/walkthrough-hardware.md](docs/walkthrough-hardware.md) and
 [docs/walkthrough-api.md](docs/walkthrough-api.md) against the fake. A page
 that no longer matches its directories or commands fails here.
 
+- `TestAccWalkthrough` sources `setup.sh` as a reader does and applies
+  `look/`. Then it copies each other directory, fills in only its
+  `terraform.tfvars`, applies, plans again and destroys. `nodes/` is only
+  validated. `network/` runs again through `walkthrough.sh`, and `full/` runs
+  as shipped and with every switch on.
+- `TestAccWalkthroughAPI` runs the page's `sh` blocks in bash and zsh, in
+  the page's order and with a cancel in place of step 5. curl is wrapped, and
+  no run may hand it the client secret or the token as an argument.
+- Each make target sets `AGAINST_FAKE=1`, which `make testacc` leaves unset,
+  so each runs in its own CI job.
+
 ### `make upgrade-test`
 
-Applies each walkthrough directory, as the previous release shipped it, with
-the previous release from the public registry. Then it switches to this
-tree's build and plans again. Runs under `terraform` and `tofu`, and needs the
-network.
+`TestAccUpgradeFromPreviousRelease` applies each case with the previous
+release, then plans it with this build. Only `make upgrade-test` runs it,
+under each CLI in `UPGRADE_CLIS`, `terraform tofu` by default. It needs the
+network and the release tags, so `make testacc` stays offline and leaves it
+off.
 
-- The previous release is the newest one both registries serve, leaving out
-  a tag on `HEAD`. For a pull request into, or a push to, a `release-vX.Y.x`
-  branch it's the newest up to X.Y. Locally, a branch with commits from a
-  release branch counts as that branch. A tag either registry doesn't serve
-  yet is skipped, with a warning on the run.
-- A finding is a planned change, a changed output, drift, a failing
-  `show -json` of the old state, or a plan that fails. Drift is an attribute
-  the new build reads back differently, such as a renamed one. Drift the
-  previous release sees on its own state too is the fake's, and isn't one.
-- The directories are the previous release's, except `nodes/`. A variable
-  in a `terraform.tfvars` that `scripts/lib/walkthrough.sh` doesn't fill in
-  fails the run.
-- Every resource type the previous release registers has to end up in some
-  directory's state.
-- `DIRS="look cluster"` runs only those directories, and skips the coverage
-  check. `UPGRADE_KEEP=1` keeps the run directory.
+- The previous release is the newest one `CHANGELOG.md` dates that both
+  registries serve. Only the newest may be missing from them, since the
+  release pull request dates it before it's published.
+- It's downloaded once, with three tries, into a filesystem mirror every
+  case installs from, with this tree's build beside it.
+- The cases are each resource's acceptance configuration and every
+  directory of the previous release's `examples/walkthrough` from its tag,
+  but `nodes/`, plus `full-everything`, `full/` with every build switch on.
+  The walkthrough runs one directory at a time, with the values a reader
+  picks from `look/`, and with the commands the removed script ran: the
+  previous release applies and plans, then this build runs `show -json` on
+  the old state, plans and destroys. Four of them sign in.
+- A case fails on a planned change, a changed output, a data source read
+  left to apply, drift it doesn't list, and old state `show -json` under
+  this build can't read: a schema version or an attribute this build
+  doesn't have. The acceptance configurations also plan without a refresh,
+  under both releases. Drift the previous release sees on its own state is
+  the platform's, and isn't counted.
+- Every resource type the previous release registers has to reach some
+  case's state, or be in `notUpgraded` with a reason for that landscape.
+- A walkthrough case is destroyed with whichever release last installed, so
+  the previous release destroys what this build can't plan.
+- `PREVIOUS=0.1.0-rc.2` upgrades from that release instead, which both
+  registries still have to serve. Accepted findings from other releases
+  aren't read, so read such a run, don't gate on it.
+- `DIRS="look cluster"` runs only those walkthrough directories, without the
+  acceptance configurations, and skips the coverage check.
+  `UPGRADE_KEEP=1` keeps each case's working directory and says where.
+- In `make upgrade-test-real`, each command that signs in waits
+  `UPGRADE_PACE` seconds first.
+- It records the release it upgraded from in
+  `.testing-matrix/upgrade-release`, unless `PREVIOUS` chose it, and `make
+  testacc`'s upgrade coverage summary reports on that release when it's
+  there.
 
-**Accepting a change**, when it's meant and the upgrade notes say so: add it
-to `changes` in `ci/upgrade-accepted.json`, with the release it's from, the
-directory, the change as the run prints it and a reason. The release has to
-be the one the check upgrades from by default: an entry for any other fails
-the run, as does one nothing matches. So once a new release ships, its
-entries go. A resource type no directory can create goes under
-`not_covered`, with a reason.
-
-`PREVIOUS=0.1.0-rc.1` upgrades from another release. The file only holds
-changes from the default, so such a run reports every change from that
-release, accepted or not. Read it, don't gate on it.
+**Accepting a change**, when it's meant and the upgrade notes say so:
+drift goes in the case's `drift`, by address. A planned change, a
+`show -json` failure or a plan that fails goes in its `accept`, as an
+`accepted` with the release it's from and a reason. Each has to happen, and
+an entry from any other release fails, so once a new release ships its
+entries go.
 
 ### `make upgrade-test-real`
 
-The same run against an endpoint that already exists, instead of the fake.
-The endpoint's host picks the landscape:
+The same run against an endpoint that already exists, instead of the fake,
+with the walkthrough's directories alone. The endpoint's host picks the
+landscape:
 
 - On this machine, the kind stack [`make real-api-stack`](#make-real-api-stack)
   builds. Source the env file it writes and run:
@@ -279,17 +308,16 @@ The endpoint's host picks the landscape:
   make upgrade-test-real
   ```
 
-  The run starts with `scripts/real-api-check.sh stack-check`, which vets
-  the stack's API version and refuses one holding what an earlier run left.
+  The run starts with the stack check `make real-api-check` makes first,
+  which vets the stack's API version and refuses one holding what an
+  earlier run left.
   `REAL_API_FRESH=1 make real-api-stack` rebuilds it clean. The walkthroughs
   run as the organization's service account, since `cluster-own-project`
   needs `organizations-admin`. A kind stack answers a subnet's CIDR without
   allocating it from a pool, so `full/`'s check that each subnet is inside
   its pool is dropped, and `instance_group`, `file_store` and `vpc_peering`
   go off, since the stack has no host and no storage service. Polls run at
-  200ms, as against the fake. The three resource types those switches leave
-  out are accepted under `not_covered` with `"landscape": "kind"` in
-  `ci/upgrade-accepted.json`.
+  200ms, as against the fake.
 
 - Elsewhere, a landscape with hardware. It refuses to start unless
   `UPGRADE_REAL_CONFIRM` names the endpoint's host, and unless the endpoint
@@ -310,34 +338,20 @@ The endpoint's host picks the landscape:
   go off, for the same reasons the hardware check turns them off.
   `REAL_API_CLUSTER_TYPE` names the cluster type to build and
   `REAL_API_ADDRESS_POOL` the pool to take subnets from, since on a shared
-  landscape the first one `look/` lists may be someone else's. The two
-  resource types those switches leave out are accepted under `not_covered`
-  with `"landscape": "hardware"`.
+  landscape the first one `look/` lists may be someone else's.
+  The landscape's API version comes as hardware mode takes it: read from the
+  API's images in `REAL_API_KUBE_CONTEXT`, or as `REAL_API_VERSION` states
+  it. The run refuses to start when the two differ or neither is set.
 
-The findings rules, the accepted file and the coverage check are the fake
-run's, per landscape. An entry in `ci/upgrade-accepted.json` may name a
-landscape, and one without one applies to every landscape for `changes` and
-to the fake run for `not_covered`.
+Either way, the run says at the start which API version it meets and where
+that came from, and `make testacc`'s upgrade coverage summary names it, so an
+upgrade result never reads as proof for another API version.
 
-A landscape's credential gets ten token mints a minute, so the run waits
-`UPGRADE_PACE` seconds, 7 by default, before each Terraform command that
-signs in. A run takes hours. `UPGRADE_KEEP=1`, `DIRS` and `PREVIOUS` work as
-in `make upgrade-test`.
-
-### `make bench`
-
-Plan, refresh and apply at size, against a fresh fake with a delay added to
-every request. A plan after the apply that isn't empty fails the run.
-[docs/performance.md](docs/performance.md) has the figures.
-
-The second line sets the sizes, parallelism and delay. The third is what the
-nightly runs:
-
-```sh
-make bench
-make bench BENCH_SIZES=100,1000 BENCH_PARALLELISM=10 BENCH_LATENCY=50ms
-make bench BENCH_SIZES=100,500,1000 BENCH_PARALLELISM=10 BENCH_BUDGET=internal/tools/bench/budget.json
-```
+The resource types a landscape's switches leave out are in `notUpgraded`
+for that landscape. A landscape's credential gets ten token mints a minute,
+so the run waits `UPGRADE_PACE` seconds, 7 by default, before each
+Terraform command that signs in. A run takes hours. `UPGRADE_CLIS`,
+`PREVIOUS`, `DIRS` and `UPGRADE_KEEP` work as in `make upgrade-test`.
 
 ## Live tests
 
@@ -368,6 +382,7 @@ read -rs K0RDENT_CLIENT_SECRET && export K0RDENT_CLIENT_SECRET && echo >&2
 | `make live-preflight` | nothing | The credential works, regions and cluster types read, and `terraform plan` runs |
 | `make live` | a cluster, then destroys it | Apply, re-plan, scale, upgrade, import and destroy work against the real API |
 | `make live-storage` | a cluster, a volume claim and a pod | A volume claim binds through the kubeconfig the provider hands over |
+| `make testacc-real` | what each acceptance test makes, then destroys it | The acceptance suite passes against the real API, less the tests that need the fake |
 | `make sweep` | nothing, it deletes | No `acc-` test object from a killed run is left |
 
 Run the preflight first. `LIVE_CONFIRM` has to name the endpoint's host:
@@ -448,15 +463,15 @@ with the change. The record holds two hashes:
 
 | Hash | Covers | CI checks it |
 | --- | --- | --- |
-| `fake` | The fake, the API client and its spec, `fakedrift`, the accepted list, the lifecycle and the script | On every pull request, with the API version in `ci/real-api/api-version` |
-| `code` | Everything in `fake`, plus the provider, `make live` and the walkthroughs | Before a release, with `scripts/real-api-check.sh verify-release` |
+| `fake` | The fake, the API client and its spec, `fakedrift`, the accepted list, the lifecycle and the check itself in `internal/realapi` | On every pull request, with the API version in `ci/real-api/api-version` |
+| `code` | Everything in `fake`, plus the provider, `make live` and the walkthroughs | Before a release, with `go run ./internal/tools/realapi verify-release` |
 
 So a pull request needs a new run when it changes the fake or the API client,
 or moves `ci/real-api/api-version` to a new API. A change to the provider alone
 doesn't, since its tests run against a fake that's known to match. A release
 does.
 
-`ci/real-api/paths` lists what each hash covers. The script reads it from the
+`ci/real-api/paths` lists what each hash covers. The check reads it from the
 tree it checks, so a release branch's tag is held to that branch's own lists,
 and a change to the lists says so when the record is checked.
 
@@ -470,9 +485,9 @@ You need:
   with `read:packages` for its images on `ghcr.io`. Both are private to the
   GitHub organization. Ask a platform maintainer for the repository and for
   access to it.
-- Docker, kind, kubectl, helm, jq and curl, as well as what [Set up](#set-up)
-  installs. The API source's `go.work` names the Go it builds with, 1.27.3 at
-  v1.3.0. An older Go downloads that version the first time, as Go does
+- Docker, kind, kubectl and helm, as well as what [Set up](#set-up)
+  installs. The API source's `go.work` names the Go it builds with, 1.27.4 at
+  v1.3.1-rc.2. An older Go downloads that version the first time, as Go does
   by default.
 
 1. Check out the API's source at the version `ci/real-api/api-version` names,
@@ -590,7 +605,7 @@ When every step passes, it writes `ci/real-api/hardware-record.json`: the
 landscape's label, the API version and where it came from, the code hash, the
 build switches and the resources covered. A record names each run that wrote it
 and what that run covered, and runs on the same code merge, so a landscape run
-in pieces still covers it all together. `scripts/real-api-check.sh
+in pieces still covers it all together. `go run ./internal/tools/realapi
 verify-release` prints the union. When it doesn't cover the release's code, or a
 resource kind can't run isn't in it, the release check says so plainly, such as
 `kind only, no hardware for: k0rdent_file_store`.
@@ -645,6 +660,44 @@ It needs:
 
 Results go to `.live/storage/results.txt`. `make live-storage-validate`
 checks the configuration without an endpoint and creates nothing.
+
+### `make testacc-real`
+
+The acceptance suite from `make testacc`, against the API the provider's
+variables name instead of the fake. `ACC_REAL_CONFIRM` has to name the
+endpoint's host:
+
+```sh
+ACC_REAL_CONFIRM=api.example.com ACC_REAL_CLUSTER_TYPE=<cluster type id> \
+  ACC_REAL_WORKER_POOL=<its worker pool> make testacc-real
+```
+
+| Variable | What it is |
+| --- | --- |
+| `ACC_REAL_CLUSTER_TYPE` | A cluster type in the region with a worker pool. The tests build clusters from it |
+| `ACC_REAL_WORKER_POOL` | That cluster type's worker pool, the fake's `gpu-workers` |
+| `ACC_REAL_ORGANIZATION` | The project's organization. Optional: the tests that name it skip without it |
+| `ACC_REAL_ADDRESS_POOL` | An address pool in the region, for subnets. Optional, as above |
+| `ACC_REAL_GAPS` | What the landscape can't do, from `no-file-store`, `no-hosts` and `subnet-cidr`, as `REAL_API_WALKTHROUGH_GAPS` names them. The tests that need it skip |
+| `ACC_REAL_KEEP_LOG` | Set, it keeps the run's TRACE log and prints where |
+
+- A test that needs the fake skips and says why: one that sends a marker
+  the fake injects a fault on, names an object only the fake seeds, or calls
+  the fake's harness.
+- A test that checks what only the fake seeds, such as a project's display
+  name, skips too. On the kind stack some tests still fail for what kind
+  lacks: a VLAN or PKey allocation, a cluster API endpoint, a reservation to
+  scale into, or a routable pool. Read a failure before taking it as a
+  provider bug.
+- The tests that make or read projects need `organizations-admin` on the
+  organization. With a credential scoped to the project they fail with a
+  403, so run them again with the organization's.
+- Gate S4 still searches the TRACE log for the client secret. The request
+  visibility audit reads the fake's log, so it doesn't run.
+- The API allows a credential ten token mints a minute, and each Terraform
+  command mints one, so a whole run takes hours. `RUN=<regexp>` narrows it.
+- Every test's object has an `acc-` id, so `make sweep` removes what a
+  killed run left.
 
 ### `make sweep`
 
@@ -710,8 +763,6 @@ Five rules keep the suite fast to run and easy to trust:
 - **`make check` prints a long list under "Places a rename must edit".**
   That's the name audit listing files. It fails only when a Go file is
   listed. Check `make check; echo $?`.
-- **`Terminated: 15` after the PASS of `make demo` or `make plan-fake`.** The
-  script stopping its fake.
 - **"Provider development overrides are in effect"** on every command. The
   local build is in use, as intended.
 - **Don't run `terraform init` with `dev_overrides`.** There's nothing to

@@ -75,7 +75,7 @@ func TestAccATagChangeKeepsTheCreateToken(t *testing.T) {
 		skipTest(t, "the CLI sequence runs on unix")
 	}
 	const name = "acc-retagged"
-	path := "/v1/regions/us-texas-1/projects/demo/compute/clusters/" + name
+	path := "/v1/regions/" + accRegion + "/projects/" + accProject + "/compute/clusters/" + name
 	c := newCLIRun(t)
 	base := heldObject(clusterType, name, "retag")
 	withTags := func(tags string) string {

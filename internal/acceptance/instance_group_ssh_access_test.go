@@ -19,7 +19,7 @@ resource %q "test" {
   id           = %q
   cluster_type = %q
   node_pool = {
-    "gpu-workers" = { size = 1 }
+    "`+accWorkerPool+`" = { size = 1 }
   }
   ssh_access = [%s
   ]
@@ -69,7 +69,7 @@ func TestAccInstanceGroupSSHAccess(t *testing.T) {
 	const name = "acc-ig-ssh"
 	both := sshAccessConfig(name, sshZoe+sshAdam)
 	zoeOnly := sshAccessConfig(name, sshZoe)
-	resource.Test(t, resource.TestCase{
+	accTest(t, resource.TestCase{
 		ProtoV6ProviderFactories: protoV6,
 		CheckDestroy:             checkGone(instanceGroupType, instanceGroupPath),
 		Steps: []resource.TestStep{
@@ -136,13 +136,13 @@ resource %q "test" {
   cluster_type = %q
   display_name = "acceptance fake-deletes-slowly"
   node_pool = {
-    "gpu-workers" = { size = 1 }
+    "`+accWorkerPool+`" = { size = 1 }
   }
   ssh_access = [%s
   ]
 }
 `, instanceGroupType, name, clusterTypeRef, sshAdam)
-	resource.Test(t, resource.TestCase{
+	accTest(t, resource.TestCase{
 		ProtoV6ProviderFactories: protoV6,
 		CheckDestroy:             checkGone(instanceGroupType, instanceGroupPath),
 		Steps: []resource.TestStep{
@@ -150,7 +150,7 @@ resource %q "test" {
 			{
 				PreConfig: func() {
 					status, _, err := callFake(http.MethodDelete, instanceGroupPath(map[string]string{
-						"region": "us-texas-1", "project": "demo", "id": name,
+						"region": accRegion, "project": accProject, "id": name,
 					}))
 					if err != nil || status != http.StatusNoContent {
 						t.Fatalf("starting the delete out of band: %d %v", status, err)
@@ -177,7 +177,7 @@ resource %q "test" {
   cluster_type = %q
   display_name = "acceptance fake-teardown-fails"
   node_pool = {
-    "gpu-workers" = { size = 1 }
+    "`+accWorkerPool+`" = { size = 1 }
   }%s
 }
 `, instanceGroupType, name, clusterTypeRef, access)
@@ -185,8 +185,8 @@ resource %q "test" {
 	withAccess := group(`
   ssh_access = [` + sshAdam + `
   ]`)
-	path := instanceGroupPath(map[string]string{"region": "us-texas-1", "project": "demo", "id": name})
-	resource.Test(t, resource.TestCase{
+	path := instanceGroupPath(map[string]string{"region": accRegion, "project": accProject, "id": name})
+	accTest(t, resource.TestCase{
 		ProtoV6ProviderFactories: protoV6,
 		CheckDestroy:             checkGone(instanceGroupType, instanceGroupPath),
 		Steps: []resource.TestStep{

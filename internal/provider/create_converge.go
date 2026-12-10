@@ -689,47 +689,27 @@ func (f createFinish[M]) run(ctx context.Context, create convergingCreate, plan 
 		return none, false
 	}
 
-	if err := f.wait(ctx, id); err != nil {
-		// A wait that stopped while the object read `failed` is reported as
-		// the failure, not as a create still running.
-		if stillRunning(err) && !failedWhenStopped(err) {
-			addCreateStillRunning(diags, create.kind, create.resourceName, err, true)
-			return none, false
-		}
+	got, ok := finishCreateWait(f.wait(ctx, id), create.kind, create.resourceName, true, func(err error) {
 		summary := f.waitSummary
 		if summary == "" {
 			summary = fmt.Sprintf("The %s did not become active", create.kind)
 		}
-		report := f.reportWait
 		switch {
-		case report != nil:
+		case f.reportWait != nil:
+			f.reportWait(diags, summary, err)
 		case failedWhenStopped(err):
-			report = func(diags *diag.Diagnostics, summary string, err error) {
-				addAdvisedError(diags, summary, "Nothing was deleted. "+
-					replaceAdvice(create.kind, create.resourceName), err)
-			}
+			addAdvisedError(diags, summary, "Nothing was deleted. "+
+				replaceAdvice(create.kind, create.resourceName), err)
 		default:
-			report = addWaitError
+			addWaitError(diags, summary, err)
 		}
-		report(diags, summary, err)
-		return none, false
+	}, func() (M, bool, diag.Diagnostics) { return f.read(ctx, id) },
+		fmt.Sprintf("The new %s could not be read back", create.kind),
+		fmt.Sprintf("`%s` reported %q as created but reading it answered 404.", f.operation, id), diags)
+	if ok {
+		diags.Append(state.Set(ctx, &got)...)
 	}
-
-	got, found, readDiags := f.read(ctx, id)
-	diags.Append(readDiags...)
-	if diags.HasError() {
-		return none, false
-	}
-	if !found {
-		// Local: the provider's conclusion from two calls.
-		diags.AddError(
-			fmt.Sprintf("The new %s could not be read back", create.kind),
-			fmt.Sprintf("`%s` reported %q as created but reading it answered 404.", f.operation, id),
-		)
-		return none, false
-	}
-	diags.Append(state.Set(ctx, &got)...)
-	return got, true
+	return got, ok
 }
 
 func (c convergingCreate) pause(ctx context.Context, n int) error {

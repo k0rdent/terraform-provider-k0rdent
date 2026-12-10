@@ -16,7 +16,7 @@ resource %q "test" {
   display_name        = "acceptance"
   storage_ceiling_gib = %d
   node_pool = {
-    "gpu-workers" = { node_count = 1 }
+    "`+accWorkerPool+`" = { node_count = 1 }
   }
 }
 `, clusterType, name, clusterTypeRef, gib)
@@ -28,7 +28,7 @@ func TestAccClusterStorageCeiling(t *testing.T) {
 	t.Parallel()
 	const name = "acc-storage"
 	addr := clusterType + ".test"
-	resource.Test(t, resource.TestCase{
+	accTest(t, resource.TestCase{
 		ProtoV6ProviderFactories: protoV6,
 		CheckDestroy:             checkGone(clusterType, clusterPath),
 		Steps: []resource.TestStep{

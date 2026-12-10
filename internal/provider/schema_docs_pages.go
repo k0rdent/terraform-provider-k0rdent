@@ -4,32 +4,120 @@ import (
 	"context"
 	"fmt"
 	"reflect"
-	"slices"
 	"strings"
+
+	"github.com/hashicorp/terraform-plugin-framework/action"
+	"github.com/hashicorp/terraform-plugin-framework/datasource"
+	"github.com/hashicorp/terraform-plugin-framework/ephemeral"
+	"github.com/hashicorp/terraform-plugin-framework/list"
+	fwprovider "github.com/hashicorp/terraform-plugin-framework/provider"
+	"github.com/hashicorp/terraform-plugin-framework/resource"
 )
 
-// Page sections the schema can't carry: a Timeouts section on every page whose
-// surface has a timeouts block, and a Related section on every page.
-//
-// The documentation generator has nowhere for either. internal/tools/docsections
-// writes them into the generated pages from PageSections after the generator
-// runs, so they come from the same code as everything else on the page and
-// `make docs-check` sees them go stale.
-
-// relatedLink is one entry in a page's Related section.
-type relatedLink struct {
-	// page is the target's page path, as on docSurface: "resources/network".
-	page string
-	// why says what the target is to this surface, as a clause after the link:
-	// "the network the subnet is allocated in."
-	why string
+type docSurface struct {
+	kind, name, page, doc, deprecation string
+	attributes, blocks                 reflect.Value
+	importable                         bool
 }
 
-// relatedPages are the links a reader of one page wants that the names alone
-// don't give. A resource's data source and list resource of the same name, and
-// a data source's singular or plural sibling, are linked without being listed
-// here (counterpartLinks). TestEveryPageLinksItsRelated fails on a surface with
-// no link at all, and on a link to a page nothing registers.
+var pageDirs = map[string]string{
+	"resource":           "resources",
+	"data source":        "data-sources",
+	"ephemeral resource": "ephemeral-resources",
+	"list resource":      "list-resources",
+	"action":             "actions",
+}
+
+func schemaSurface(kind, name, doc, deprecation string, attributes, blocks any) docSurface {
+	s := docSurface{kind: kind, name: name, doc: doc, deprecation: deprecation,
+		attributes: reflect.ValueOf(attributes), blocks: reflect.ValueOf(blocks)}
+	if dir := pageDirs[kind]; dir != "" {
+		s.page = dir + "/" + strings.TrimPrefix(name, ResourcePrefix())
+	}
+	return s
+}
+
+func docSurfaces(ctx context.Context) []docSurface {
+	p := &aiProvider{version: "docs"}
+	var ps fwprovider.SchemaResponse
+	p.Schema(ctx, fwprovider.SchemaRequest{}, &ps)
+	s := ps.Schema
+	out := []docSurface{schemaSurface("provider", ProviderTypeName, s.MarkdownDescription, s.DeprecationMessage, s.Attributes, s.Blocks)}
+	mdReq := resource.MetadataRequest{ProviderTypeName: ProviderTypeName}
+	for _, newResource := range p.Resources(ctx) {
+		r := newResource()
+		var md resource.MetadataResponse
+		var sr resource.SchemaResponse
+		r.Metadata(ctx, mdReq, &md)
+		r.Schema(ctx, resource.SchemaRequest{}, &sr)
+		s := sr.Schema
+		doc := schemaSurface("resource", md.TypeName, s.MarkdownDescription, s.DeprecationMessage, s.Attributes, s.Blocks)
+		_, doc.importable = r.(resource.ResourceWithImportState)
+		out = append(out, doc)
+	}
+	for _, newDataSource := range p.DataSources(ctx) {
+		d := newDataSource()
+		var md datasource.MetadataResponse
+		var sr datasource.SchemaResponse
+		d.Metadata(ctx, datasource.MetadataRequest{ProviderTypeName: ProviderTypeName}, &md)
+		d.Schema(ctx, datasource.SchemaRequest{}, &sr)
+		s := sr.Schema
+		out = append(out, schemaSurface("data source", md.TypeName, s.MarkdownDescription, s.DeprecationMessage, s.Attributes, s.Blocks))
+	}
+	for _, newEphemeral := range p.EphemeralResources(ctx) {
+		e := newEphemeral()
+		var md ephemeral.MetadataResponse
+		var sr ephemeral.SchemaResponse
+		e.Metadata(ctx, ephemeral.MetadataRequest{ProviderTypeName: ProviderTypeName}, &md)
+		e.Schema(ctx, ephemeral.SchemaRequest{}, &sr)
+		s := sr.Schema
+		out = append(out, schemaSurface("ephemeral resource", md.TypeName, s.MarkdownDescription, s.DeprecationMessage, s.Attributes, s.Blocks))
+	}
+	return append(out, listAndActionSurfaces(ctx, p)...)
+}
+
+func listAndActionSurfaces(ctx context.Context, p interface {
+	ListResources(context.Context) []func() list.ListResource
+	Actions(context.Context) []func() action.Action
+}) []docSurface {
+	var out []docSurface
+	mdReq := resource.MetadataRequest{ProviderTypeName: ProviderTypeName}
+	for _, newList := range p.ListResources(ctx) {
+		l := newList()
+		var md resource.MetadataResponse
+		var sr list.ListResourceSchemaResponse
+		l.Metadata(ctx, mdReq, &md)
+		l.ListResourceConfigSchema(ctx, list.ListResourceSchemaRequest{}, &sr)
+		s := sr.Schema
+		out = append(out, schemaSurface("list resource", md.TypeName, s.MarkdownDescription, s.DeprecationMessage, s.Attributes, s.Blocks))
+	}
+	for _, newAction := range p.Actions(ctx) {
+		a := newAction()
+		var md action.MetadataResponse
+		var sr action.SchemaResponse
+		a.Metadata(ctx, action.MetadataRequest{ProviderTypeName: ProviderTypeName}, &md)
+		a.Schema(ctx, action.SchemaRequest{}, &sr)
+		s := sr.Schema
+		out = append(out, schemaSurface("action", md.TypeName, s.MarkdownDescription, s.DeprecationMessage, s.Attributes, s.Blocks))
+	}
+	return out
+}
+
+func registeredDocPages(ctx context.Context) map[string]docSurface {
+	pages := map[string]docSurface{}
+	for _, s := range docSurfaces(ctx) {
+		if s.page != "" {
+			pages[s.page] = s
+		}
+	}
+	return pages
+}
+
+type relatedLink struct {
+	page, why string
+}
+
+// Counterpart links are inferred from names. Keep only the other links here.
 var relatedPages = map[string][]relatedLink{
 	"resources/kubernetes_cluster": {
 		{"data-sources/cluster_types", "lists the ClusterTypes whose `self_link` `cluster_type` takes."},
@@ -46,12 +134,12 @@ var relatedPages = map[string][]relatedLink{
 		{"data-sources/cluster_types", "lists the ClusterTypes whose `self_link` `cluster_type` takes."},
 		{"data-sources/cluster_type", "reads one ClusterType, whose `self_link` `cluster_type` takes."},
 		{"data-sources/instances", "lists the hosts the group holds."},
-		{"resources/file_store", "mounts storage on every host in the group."},
+		{"resources/file_store", "lets the group's hosts mount storage."},
 		{"data-sources/effective_security_groups", "reports what actually filters the group's interfaces."},
 	},
 	"resources/file_store": {
 		{"data-sources/share_types", "lists the classes `share_type` takes."},
-		{"resources/instance_group", "a consumer that grants every host in the group."},
+		{"resources/instance_group", "a consumer that grants the group's hosts."},
 		{"data-sources/instances", "reads the addresses a narrower grant names."},
 	},
 	"resources/network": {
@@ -221,48 +309,38 @@ var relatedPages = map[string][]relatedLink{
 	},
 }
 
-// counterpartLinks are the links the names give.
 func counterpartLinks(page string, registered map[string]docSurface) []relatedLink {
 	dir, short, _ := strings.Cut(page, "/")
 	var out []relatedLink
+	link := func(path, why string) {
+		if _, ok := registered[path]; ok {
+			out = append(out, relatedLink{path, why})
+		}
+	}
 	switch dir {
 	case "resources":
-		if _, ok := registered["data-sources/"+short]; ok {
-			out = append(out, relatedLink{"data-sources/" + short, "reads one this configuration doesn't manage."})
-		}
-		if _, ok := registered["list-resources/"+short]; ok {
-			out = append(out, relatedLink{"list-resources/" + short, "finds every one, for `terraform query` to adopt."})
-		}
+		link("data-sources/"+short, "reads one this configuration doesn't manage.")
+		link("list-resources/"+short, "finds every one, for `terraform query` to adopt.")
 	case "list-resources":
-		if _, ok := registered["resources/"+short]; ok {
-			out = append(out, relatedLink{"resources/" + short, "manages one, and is what each result is adopted as."})
-		}
+		link("resources/"+short, "manages one, and is what each result is adopted as.")
 	case "data-sources":
-		if _, ok := registered["resources/"+short]; ok {
-			out = append(out, relatedLink{"resources/" + short, "manages one."})
+		link("resources/"+short, "manages one.")
+		lists := "lists every one."
+		if short == clusterDataSourceSuffix {
+			// The recovery lookup returns at most one cluster.
+			lists = "finds one by exact id, or none, for adopt-only recovery."
 		}
-		if _, ok := registered["data-sources/"+short+"s"]; ok {
-			lists := "lists every one."
-			if short == clusterDataSourceSuffix {
-				// The recovery lookup, not a list.
-				lists = "finds one by exact id, or none, for adopt-only recovery."
-			}
-			out = append(out, relatedLink{"data-sources/" + short + "s", lists})
-		}
+		link("data-sources/"+short+"s", lists)
 		if singular, ok := strings.CutSuffix(short, "s"); ok {
-			if _, ok := registered["data-sources/"+singular]; ok {
-				out = append(out, relatedLink{"data-sources/" + singular, "reads one by id."})
-			}
-			if _, ok := registered["resources/"+singular]; ok && singular == clusterDataSourceSuffix {
-				out = append(out, relatedLink{"resources/" + singular, "adopts what this finds, with `adopt_only`."})
+			link("data-sources/"+singular, "reads one by id.")
+			if singular == clusterDataSourceSuffix {
+				link("resources/"+singular, "adopts what this finds, with `adopt_only`.")
 			}
 		}
 	}
 	return out
 }
 
-// relatedLinks is a page's whole Related list: its counterparts, then the
-// curated links, each target once.
 func relatedLinks(page string, registered map[string]docSurface) []relatedLink {
 	var out []relatedLink
 	seen := map[string]bool{page: true}
@@ -276,125 +354,72 @@ func relatedLinks(page string, registered map[string]docSurface) []relatedLink {
 	return out
 }
 
-// kindOfPage is the noun a Related entry shows after its link.
-func kindOfPage(page string) string {
-	for kind, dir := range pageDirs {
-		if strings.HasPrefix(page, dir+"/") {
-			return kind
-		}
-	}
-	return ""
-}
-
-// PageSections is what internal/tools/docsections adds to each generated page,
-// keyed by the page's path under docs/ without ".md". Each value is markdown
-// made of whole `## ` sections.
+// PageSections returns Timeouts and Related Markdown by page path, without the .md suffix.
 func PageSections(ctx context.Context) map[string]string {
-	all := docSurfaces(ctx)
-	registered := map[string]docSurface{}
-	for _, s := range all {
-		if s.page != "" {
-			registered[s.page] = s
-		}
-	}
-	out := map[string]string{}
-	for _, s := range all {
-		if s.page == "" {
-			continue
-		}
+	registered := registeredDocPages(ctx)
+	out := make(map[string]string, len(registered))
+	for page, s := range registered {
 		var b strings.Builder
-		if t := timeoutsSection(s); t != "" {
-			b.WriteString(t)
-		}
-		if links := relatedLinks(s.page, registered); len(links) > 0 {
+		b.WriteString(timeoutsSection(s))
+		if links := relatedLinks(page, registered); len(links) > 0 {
 			if b.Len() > 0 {
-				b.WriteString("\n")
+				b.WriteByte('\n')
 			}
 			b.WriteString("## Related\n\n")
 			for _, l := range links {
 				target := registered[l.page]
-				fmt.Fprintf(&b, "- [`%s`](../%s.md) %s: %s\n", target.name, l.page, kindOfPage(l.page), l.why)
+				fmt.Fprintf(&b, "- [`%s`](../%s.md) %s: %s\n", target.name, l.page, target.kind, l.why)
 			}
 		}
-		out[s.page] = b.String()
+		out[page] = b.String()
 	}
 	return out
 }
 
-// timeoutOrder is the order a reader expects the operations in.
-var timeoutOrder = []string{"create", "read", "update", "delete", "open", "invoke"}
+var timeoutOrder = [...]string{"create", "read", "update", "delete", "open", "invoke"}
 
-// timeoutOperationsOf reads a surface's operations from the timeouts block it
-// declares, so the list can't drift from the schema.
-func timeoutOperationsOf(s docSurface) []string {
-	if !s.blocks.IsValid() || s.blocks.Kind() != reflect.Map || s.blocks.IsNil() {
-		return nil
-	}
-	block := concrete(s.blocks.MapIndex(reflect.ValueOf("timeouts")))
+type documentedTimeout struct {
+	name string
+	long bool
+}
+
+func documentedTimeouts(s docSurface) []documentedTimeout {
+	block := timeoutBlock(s.blocks)
 	if !block.IsValid() {
 		return nil
 	}
 	attrs := block.FieldByName("Attributes")
-	if !attrs.IsValid() || attrs.Kind() != reflect.Map {
-		return nil
-	}
-	var ops []string
-	for _, op := range timeoutOrder {
-		if attrs.MapIndex(reflect.ValueOf(op)).IsValid() {
-			ops = append(ops, op)
+	longSentence := longTimeoutDefaultSentence()
+	var ops []documentedTimeout
+	for _, name := range timeoutOrder {
+		op := concrete(attrs.MapIndex(reflect.ValueOf(name)))
+		if op.IsValid() {
+			ops = append(ops, documentedTimeout{name, strings.Contains(op.FieldByName("MarkdownDescription").String(), longSentence)})
 		}
 	}
 	return ops
 }
 
-// longTimeoutOperations are the operations whose default is
-// DefaultLongOperationTimeout, read from the block hardwareTimeouts made.
-func longTimeoutOperations(s docSurface) map[string]bool {
-	if !s.blocks.IsValid() || s.blocks.Kind() != reflect.Map || s.blocks.IsNil() {
-		return nil
-	}
-	block := concrete(s.blocks.MapIndex(reflect.ValueOf("timeouts")))
-	if !block.IsValid() {
-		return nil
-	}
-	attrs := block.FieldByName("Attributes")
-	if !attrs.IsValid() || attrs.Kind() != reflect.Map {
-		return nil
-	}
-	long := map[string]bool{}
-	for _, k := range attrs.MapKeys() {
-		op := concrete(attrs.MapIndex(k))
-		if !op.IsValid() {
-			continue
-		}
-		if d := op.FieldByName("MarkdownDescription"); d.IsValid() &&
-			strings.Contains(d.String(), longTimeoutDefaultSentence()) {
-			long[k.String()] = true
-		}
-	}
-	return long
-}
-
-// timeoutsSection is the Timeouts section of a page whose surface has a
-// timeouts block: each operation with its default, and the block written out.
 func timeoutsSection(s docSurface) string {
-	ops := timeoutOperationsOf(s)
+	ops := documentedTimeouts(s)
 	if len(ops) == 0 {
 		return ""
 	}
 	def := shortDuration(DefaultOperationTimeout)
-	long := longTimeoutOperations(s)
+	var long, canCreate bool
 	var b strings.Builder
 	b.WriteString("## Timeouts\n\n")
 	b.WriteString("The `timeouts` block sets how long each operation may take before it fails:\n\n")
 	for _, op := range ops {
 		d := def
-		if long[op] {
+		if op.long {
 			d = shortDuration(DefaultLongOperationTimeout)
+			long = true
 		}
-		fmt.Fprintf(&b, "- `%s` (default `%s`). %s\n", op, d, timeoutOperations[op])
+		canCreate = canCreate || op.name == "create"
+		fmt.Fprintf(&b, "- `%s` (default `%s`). %s\n", op.name, d, timeoutOperations[op.name])
 	}
-	if len(long) > 0 {
+	if long {
 		fmt.Fprintf(&b, "\nA create or a delete builds or frees hardware, which can take more than 2 "+
 			"hours, so it defaults to `%s`. Every other default is "+
 			"the provider's `operation_timeout`, which is `%s` unless the provider block or `%s` sets "+
@@ -407,7 +432,7 @@ func timeoutsSection(s docSurface) string {
 			def, EnvVar(envOperationTimeout))
 	}
 	b.WriteString("A value of zero or less is refused at plan time rather than read as no limit.\n\n")
-	if s.kind == "resource" && slices.Contains(ops, "create") {
+	if s.kind == "resource" && canCreate {
 		b.WriteString("A wait that runs out, or a run that is interrupted, stops nothing on the platform. " +
 			"A create that stops waiting fails, and Terraform taints the object: run `terraform untaint` on it " +
 			"and then `terraform apply`, which waits for the same object. ")
@@ -418,61 +443,26 @@ func timeoutsSection(s docSurface) string {
 		b.WriteString("A delete that stops waiting fails and stays in state, and the next `terraform destroy` " +
 			"waits for the same delete without sending another.\n\n")
 	}
-	block, indent := "resource", "  "
-	switch s.kind {
-	case "ephemeral resource":
-		block = "ephemeral"
-	case "action":
-		// An action's arguments, its timeouts block among them, go in its
-		// `config` block.
-		block, indent = "action", "    "
-	}
-	fmt.Fprintf(&b, "```terraform\n%s %q \"example\" {\n", block, s.name)
-	if s.kind == "action" {
-		b.WriteString("  config {\n")
-	}
-	fmt.Fprintf(&b, "%s# ...\n\n%stimeouts {\n", indent, indent)
-	width := 0
-	for _, op := range ops {
-		width = max(width, len(op))
-	}
-	for _, op := range ops {
-		fmt.Fprintf(&b, "%s  %-*s = \"45m\"\n", indent, width, op)
-	}
-	fmt.Fprintf(&b, "%s}\n", indent)
-	if s.kind == "action" {
-		b.WriteString("  }\n")
-	}
-	b.WriteString("}\n```\n")
+	writeTimeoutExample(&b, s, ops)
 	return b.String()
 }
 
-// RelatedGaps lists every page with no Related link, and every link to a page
-// nothing registers.
-func RelatedGaps(ctx context.Context) []string {
-	registered := map[string]docSurface{}
-	for _, s := range docSurfaces(ctx) {
-		if s.page != "" {
-			registered[s.page] = s
-		}
+func writeTimeoutExample(b *strings.Builder, s docSurface, ops []documentedTimeout) {
+	kind, indent, open, close := "resource", "  ", "", ""
+	switch s.kind {
+	case "ephemeral resource":
+		kind = "ephemeral"
+	case "action":
+		// Action arguments go inside config.
+		kind, indent, open, close = "action", "    ", "  config {\n", "  }\n"
 	}
-	var gaps []string
-	for page := range relatedPages {
-		if _, ok := registered[page]; !ok {
-			gaps = append(gaps, fmt.Sprintf("%s: listed in relatedPages, and nothing registers it", page))
-		}
+	fmt.Fprintf(b, "```terraform\n%s %q \"example\" {\n%s%s# ...\n\n%stimeouts {\n", kind, s.name, open, indent, indent)
+	width := 0
+	for _, op := range ops {
+		width = max(width, len(op.name))
 	}
-	for page := range registered {
-		links := relatedLinks(page, registered)
-		if len(links) == 0 {
-			gaps = append(gaps, page+": links to nothing related")
-		}
-		for _, l := range links {
-			if _, ok := registered[l.page]; !ok {
-				gaps = append(gaps, fmt.Sprintf("%s: links to %s, and nothing registers it", page, l.page))
-			}
-		}
+	for _, op := range ops {
+		fmt.Fprintf(b, "%s  %-*s = \"45m\"\n", indent, width, op.name)
 	}
-	slices.Sort(gaps)
-	return gaps
+	fmt.Fprintf(b, "%s}\n%s}\n```\n", indent, close)
 }

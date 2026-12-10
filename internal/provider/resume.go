@@ -220,23 +220,22 @@ func (p resumable[M]) finish(ctx context.Context, req resource.UpdateRequest, re
 	if resp.Diagnostics.HasError() {
 		return true
 	}
-	if err := p.wait(ctx); err != nil {
-		var identity *clusterIdentityError
-		if errors.As(err, &identity) {
-			addClusterIdentityError(ctx, &resp.Diagnostics)
-			return true
-		}
-		if p.reportWait != nil && p.reportWait(err) {
-			return true
-		}
+	err := p.wait(ctx)
+	var identity *clusterIdentityError
+	switch {
+	case errors.As(err, &identity):
+		addClusterIdentityError(ctx, &resp.Diagnostics)
+		return true
+	case err != nil && p.reportWait != nil && p.reportWait(err):
+		return true
+	}
+	got, ok := finishCreateWait(err, p.kind, p.resourceName, false, func(err error) {
 		advice := p.replace
 		if advice == "" {
 			advice = fmt.Sprintf("To create it again, run `terraform apply -replace=<address>`, with this "+
 				"resource's address, such as %s.example.", p.resourceName)
 		}
 		switch {
-		case stillRunning(err) && !failedWhenStopped(err):
-			addCreateStillRunning(&resp.Diagnostics, p.kind, p.resourceName, err, false)
 		case !refusedByPlatform(err) && !failedWhenStopped(err):
 			// Only the platform's lifecycle answer says the create failed.
 			addAdvisedError(&resp.Diagnostics, fmt.Sprintf("Could not finish waiting for the %s's create", p.kind),
@@ -251,20 +250,10 @@ func (p resumable[M]) finish(ctx context.Context, req resource.UpdateRequest, re
 				fmt.Sprintf("An earlier apply stopped waiting for this %s's create, and the platform has since "+
 					"reported it failed. Nothing was deleted. %s", p.kind, advice), err)
 		}
-		return true
-	}
-
-	got, found, diags := p.read(ctx)
-	resp.Diagnostics.Append(diags...)
-	if resp.Diagnostics.HasError() {
-		return true
-	}
-	if !found {
-		// Local: the provider's conclusion from two calls.
-		resp.Diagnostics.AddError(
-			fmt.Sprintf("The %s disappeared while its create finished", p.kind),
-			fmt.Sprintf("The %s settled, and reading it back answered 404.", p.kind),
-		)
+	}, func() (M, bool, diag.Diagnostics) { return p.read(ctx) },
+		fmt.Sprintf("The %s disappeared while its create finished", p.kind),
+		fmt.Sprintf("The %s settled, and reading it back answered 404.", p.kind), &resp.Diagnostics)
+	if !ok {
 		return true
 	}
 	fresh := tfsdk.State{Schema: req.Plan.Schema, Raw: tftypes.NewValue(req.Plan.Raw.Type(), nil)}
@@ -301,6 +290,37 @@ func untaintAdvice(kind, resourceName string) string {
 		"    terraform apply\n\n"+
 		"Don't run `terraform apply` first: Terraform would plan to destroy the %s, cancelling what the "+
 		"platform has built so far, and create it again.", kind, addressHint(resourceName), kind)
+}
+
+// finishCreateWait ends a create's wait, in Create or in the Update that
+// resumes it, and returns the object read back. A wait that stopped while the
+// platform was still building is addCreateStillRunning's. A wait that stopped
+// while the object read `failed` is reported as the failure, not as a create
+// still running, and so is any other failed wait: by failed, which knows the
+// caller's advice. A settled object that reads back 404 is an error with
+// goneSummary and goneDetail.
+func finishCreateWait[M any](err error, kind, resourceName string, tainted bool, failed func(error),
+	read func() (M, bool, diag.Diagnostics), goneSummary, goneDetail string, diags *diag.Diagnostics) (M, bool) {
+	var none M
+	if err != nil {
+		if stillRunning(err) && !failedWhenStopped(err) {
+			addCreateStillRunning(diags, kind, resourceName, err, tainted)
+		} else {
+			failed(err)
+		}
+		return none, false
+	}
+	got, found, readDiags := read()
+	diags.Append(readDiags...)
+	if diags.HasError() {
+		return none, false
+	}
+	if !found {
+		// Local: the provider's conclusion from two calls.
+		diags.AddError(goneSummary, goneDetail)
+		return none, false
+	}
+	return got, true
 }
 
 // addCreateStillRunning reports a create whose wait stopped while the platform

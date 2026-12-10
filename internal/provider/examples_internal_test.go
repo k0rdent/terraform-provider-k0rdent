@@ -514,3 +514,9 @@ func referencedPages(src string, registered map[string]docSurface) []string {
 	}
 	return out
 }
+
+// boolField is a schema attribute's flag, such as Computed, by its field name.
+func boolField(v reflect.Value, name string) bool {
+	f := v.FieldByName(name)
+	return f.IsValid() && f.Bool()
+}

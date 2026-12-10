@@ -48,7 +48,7 @@ func querySeed(webhookURL string) string {
 resource %[1]q "seed" {
   id              = %[2]q
   organization_id = %[3]q
-  region          = "us-texas-1"
+  region          = "`+accRegion+`"
   display_name    = "Query"
 }
 
@@ -57,7 +57,7 @@ resource %[4]q "seed" {
   cluster_type = %[5]q
   display_name = "Query cluster"
   node_pool = {
-    "gpu-workers" = { node_count = 1 }
+    "`+accWorkerPool+`" = { node_count = 1 }
   }
   depends_on = [%[1]s.seed]
 }
@@ -67,7 +67,7 @@ resource %[6]q "seed" {
   cluster_type = %[5]q
   display_name = "Query hosts"
   node_pool = {
-    "gpu-workers" = { size = 1 }
+    "`+accWorkerPool+`" = { size = 1 }
   }
   depends_on = [%[1]s.seed]
 }
@@ -86,7 +86,7 @@ resource %[7]q "seed" {
 resource %[8]q "seed" {
   id            = "acc-query-pods"
   network       = %[7]s.seed.id
-  address_pool  = "/v1/regions/us-texas-1/networking/address-pools/tenant"
+  address_pool  = "/v1/regions/`+accRegion+`/networking/address-pools/`+accAddressPool+`"
   prefix_length = 24
 }
 
@@ -109,7 +109,7 @@ resource %[9]q "seed" {
 resource %[10]q "seed" {
   id           = "acc-query-peer"
   vpc          = "vpc-acc-query-cluster"
-  remote_vpc   = "/v1/regions/us-texas-1/projects/other/networking/vpcs/vpc-inference"
+  remote_vpc   = "/v1/regions/`+accRegion+`/projects/other/networking/vpcs/vpc-inference"
   display_name = "Query peering"
   depends_on   = [%[4]s.seed]
 }
@@ -464,7 +464,7 @@ import {
   to = NETWORK.found_1
   identity = {
     id      = "theirs"
-    project = "demo"
+    project = "`+accProject+`"
   }
 }
 `, "NETWORK", networkType))

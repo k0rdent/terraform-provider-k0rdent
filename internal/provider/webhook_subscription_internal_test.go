@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/hashicorp/terraform-plugin-framework/diag"
 	"github.com/hashicorp/terraform-plugin-framework/path"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
@@ -17,6 +18,8 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/tfsdk"
 	"github.com/hashicorp/terraform-plugin-framework/types"
 	"github.com/hashicorp/terraform-plugin-go/tftypes"
+
+	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent"
 )
 
 const testSubscriptionID = "0f8fad5b-d9cb-469f-a165-70867728950e"
@@ -386,5 +389,23 @@ func TestAListAnswerWithoutSubscriptionsKeepsTheSubscription(t *testing.T) {
 				t.Errorf("after %s Read raised no error", c.body)
 			}
 		})
+	}
+}
+
+// Both read-only forms and the resource say when the platform turned a
+// subscription off, from the list row.
+func TestDisabledAtIsReadFromTheList(t *testing.T) {
+	t.Parallel()
+	id := uuid.New()
+	off := time.Date(2026, 11, 30, 12, 0, 0, 0, time.UTC)
+	active := false
+	row := k0rdent.WebhookSubscription{Id: &id, IsActive: &active, DisabledAt: &off}
+	view, diags := webhookSubscriptionViewFrom(context.Background(), row)
+	if diags.HasError() || view.DisabledAt.ValueString() != "2026-11-30T12:00:00Z" {
+		t.Errorf("the data sources read disabled_at %v: %v", view.DisabledAt, diags)
+	}
+	state, diags := webhookSubscriptionStateFrom(context.Background(), row, webhookSubscriptionModel{})
+	if diags.HasError() || state.DisabledAt.ValueString() != "2026-11-30T12:00:00Z" {
+		t.Errorf("the resource reads disabled_at %v: %v", state.DisabledAt, diags)
 	}
 }

@@ -59,7 +59,7 @@ func perpetualDiffCases() []perpetualDiffCase {
 		binding = "acc-bind-owner-" + churns
 		project = "acc-project-" + churns
 	)
-	remote := "/v1/regions/us-texas-1/projects/other/networking/vpcs/vpc-inference"
+	remote := "/v1/regions/" + accRegion + "/projects/other/networking/vpcs/vpc-inference"
 	vpcPath := func(a map[string]string) string {
 		return fmt.Sprintf("/v1/regions/%s/projects/%s/networking/vpcs/%s", a["region"], a["project"], a["vpc"])
 	}
@@ -170,7 +170,7 @@ func TestAccPerpetualDiff(t *testing.T) {
 			if c.project != "" {
 				steps = stepsInProject(ownProject(t, c.project), steps)
 			}
-			resource.Test(t, resource.TestCase{
+			accTest(t, resource.TestCase{
 				ProtoV6ProviderFactories: protoV6,
 				CheckDestroy:             c.gone,
 				Steps:                    steps,

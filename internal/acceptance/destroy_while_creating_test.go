@@ -29,15 +29,15 @@ func TestAccADestroyAfterAnInterruptWaitsOutEachCreate(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		skipTest(t, "the CLI sequence runs on unix")
 	}
-	const (
+	var (
 		owner   = "acc-mid-create-owner"
 		parent  = "acc-mid-create-parent"
 		network = "acc-mid-create-network"
 		subnet  = "acc-mid-create-subnet"
 		group   = "acc-mid-create-sg"
 		peering = "acc-mid-create-peering"
-		project = "/v1/regions/us-texas-1/projects/demo"
-		remote  = "/v1/regions/us-texas-1/projects/other/networking/vpcs/vpc-inference"
+		project = "/v1/regions/" + accRegion + "/projects/" + accProject
+		remote  = "/v1/regions/" + accRegion + "/projects/other/networking/vpcs/vpc-inference"
 	)
 	slow := map[string]string{
 		networkType + ".slow":       project + "/networking/networks/" + network,
@@ -64,7 +64,7 @@ resource %[1]q "slow" {
 resource %[4]q "slow" {
   id            = %[5]q
   network       = %[6]s.test.id
-  address_pool  = "/v1/regions/us-texas-1/networking/address-pools/tenant"
+  address_pool  = "/v1/regions/`+accRegion+`/networking/address-pools/`+accAddressPool+`"
   prefix_length = 24
   display_name  = %[3]q
   depends_on    = [%[13]s.test]

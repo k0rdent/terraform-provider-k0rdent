@@ -45,7 +45,7 @@ or through `terraform_remote_state`.
 
 ## Figures at `-parallelism=10`
 
-From `make bench` against the local fake, 3ms a request:
+Measured against the local fake, 3ms a request:
 
 | Resources | plan (s) | refresh (s) | apply (s) | destroy (s) |
 | ---: | ---: | ---: | ---: | ---: |
@@ -63,45 +63,10 @@ From `make bench` against the local fake, 3ms a request:
 - The provider's memory grows by about 0.1 MiB a resource during a plan,
   about 140 MiB at 1,000.
 
-## Run it
-
-```bash
-make bench
-make bench BENCH_SIZES=100,1000 BENCH_PARALLELISM=10 BENCH_LATENCY=50ms
-```
-
-For each size and parallelism it starts a fresh fake, writes a configuration
-of that many resources, and runs apply, plan three times, refresh three times
-and destroy. Any plan after the apply that isn't empty fails the run. Results
-go to `.bench/results.json` and `.bench/results.md`.
-
-The configuration is mostly networks, subnets, security groups and file
-stores, with 10 clusters, 10 instance groups and 10 webhook subscriptions at
-1,000. `internal/tools/bench/config.go` writes it.
-
-## Nightly check
-
-The nightly run fails when a figure at `-parallelism=10` breaks a limit in
-`internal/tools/bench/budget.json`:
-
-```bash
-make bench BENCH_SIZES=100,500,1000 BENCH_PARALLELISM=10 BENCH_BUDGET=internal/tools/bench/budget.json
-```
-
-| Limit | Value | What breaking it means |
-| --- | --- | --- |
-| Requests a resource | plan and refresh 1.15, apply 7.5, destroy 5.9 | A command sends more requests per resource than before |
-| Lists read | exact counts at each size, 21 in a plan of 1,000 | A lookup that lists every object for each object is back |
-| Growth | plan and refresh time a resource, at the largest size over 100: 2.0 | The work no longer grows in step with the size |
-| Seconds at 1,000 | plan 15, refresh 10, apply 120, destroy 150 | A large slowdown |
-
-When a change moves a figure on purpose, rerun `make bench`, update the
-tables here, and change the budget in the same pull request.
-
 ## Not covered
 
 - **A real platform at this size.** No run at 1,000 has been made against a
   real deployment yet.
 - **Timeouts at size.** Each timeout is tested on its own in unit tests.
-- **Data sources.** The benchmark has none. A list data source reads every
+- **Data sources.** The figures cover none. A list data source reads every
   page of its collection on each plan.

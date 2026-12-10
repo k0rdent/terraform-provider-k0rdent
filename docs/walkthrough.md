@@ -14,7 +14,7 @@ the run.
 Go 1.26.12 or newer, `terraform` or `tofu`, `curl` and `lsof`. Check with:
 
 ```sh
-scripts/doctor.sh
+go run ./internal/tools/doctor
 ```
 
 ## 1. Build the provider and start the fake

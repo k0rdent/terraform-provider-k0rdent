@@ -92,7 +92,7 @@ resource %q "test" {
   display_name = %q
   node_pool = {
     "control-plane" = { node_count = 1 }
-    "gpu-workers"   = { node_count = 2 }
+    "`+accWorkerPool+`"   = { node_count = 2 }
   }
 %s}
 `, clusterType, name, clusterTypeRef, markers, extra)
@@ -145,8 +145,9 @@ func TestAccAFailedClusterKeptPlansNothing(t *testing.T) {
 // fake reports it `failed`.
 func failedOutside(t *testing.T, name, markers string) {
 	t.Helper()
-	if err := postFake("/v1/regions/us-texas-1/projects/demo/compute/clusters", fmt.Sprintf(
-		`{"id":%q,"clusterType":%q,"displayName":%q,"nodePools":[{"id":"gpu-workers","nodeCount":2}]}`,
+	skipOnFakeMarker(t, "the cluster it makes out of band", markers)
+	if err := postFake("/v1/regions/"+accRegion+"/projects/"+accProject+"/compute/clusters", fmt.Sprintf(
+		`{"id":%q,"clusterType":%q,"displayName":%q,"nodePools":[{"id":"`+accWorkerPool+`","nodeCount":2}]}`,
 		name, clusterTypeRef, markers)); err != nil {
 		t.Fatal(err)
 	}
@@ -286,8 +287,9 @@ func TestAccAClusterFailedWhenItsWaitTimesOutIsReportedFailed(t *testing.T) {
 // settling. It fails the test if the cluster isn't still `creating`.
 func creatingOutside(t *testing.T, name, markers string, reads int) {
 	t.Helper()
-	if err := postFake("/v1/regions/us-texas-1/projects/demo/compute/clusters", fmt.Sprintf(
-		`{"id":%q,"clusterType":%q,"displayName":%q,"nodePools":[{"id":"gpu-workers","nodeCount":2}]}`,
+	skipOnFakeMarker(t, "the cluster it makes out of band", markers)
+	if err := postFake("/v1/regions/"+accRegion+"/projects/"+accProject+"/compute/clusters", fmt.Sprintf(
+		`{"id":%q,"clusterType":%q,"displayName":%q,"nodePools":[{"id":"`+accWorkerPool+`","nodeCount":2}]}`,
 		name, clusterTypeRef, markers)); err != nil {
 		t.Fatal(err)
 	}
@@ -319,7 +321,7 @@ resource %q "test" {
   cluster_type = %q
   display_name = %q
   node_pool = {
-    "gpu-workers" = { node_count = 2 }
+    "`+accWorkerPool+`" = { node_count = 2 }
   }
 }
 `, clusterType, name, clusterTypeRef, createFails))
@@ -344,6 +346,7 @@ resource %q "test" {
 // `on_destroy_busy` still records its value and doesn't wait, which is how a
 // destroy is told to stop waiting.
 func TestAccProviderSettingsOnlyOnAFailedClusterWaitsAsThePlanSays(t *testing.T) {
+	fakeOnly(t, countsServed)
 	t.Parallel()
 	if runtime.GOOS == "windows" {
 		skipTest(t, "the CLI sequence runs on unix")
@@ -360,7 +363,7 @@ resource %q "test" {
   display_name = %q
   node_pool = {
     "control-plane" = { node_count = 1 }
-    "gpu-workers"   = { node_count = 2 }
+    "`+accWorkerPool+`"   = { node_count = 2 }
   }
   timeouts {
     update = "2s"
@@ -388,7 +391,7 @@ resource %q "test" {
   on_destroy_busy = "cancel"
   node_pool = {
     "control-plane" = { node_count = 1 }
-    "gpu-workers"   = { node_count = 2 }
+    "`+accWorkerPool+`"   = { node_count = 2 }
   }
   timeouts {
     update = "2s"

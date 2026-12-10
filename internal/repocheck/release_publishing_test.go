@@ -143,6 +143,18 @@ func releasePublishingInputs(t *testing.T) (map[string]string, string) {
 	return releaseSigningTestWorkflows(t), string(raw)
 }
 
+// The one release guard that isn't a workflow: the README's dev_overrides
+// selector names the provider by its registry address.
+func TestReadmeDevOverridesSelectorIsCanonical(t *testing.T) {
+	raw, err := os.ReadFile(filepath.Join(repoRoot(t), "README.md"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(raw), `    "registry.terraform.io/k0rdent/k0rdent" =`) {
+		t.Fatal("README dev_overrides selector is not canonical")
+	}
+}
+
 func TestReleasePublishingAcceptsCurrentConfig(t *testing.T) {
 	workflows, goreleaser := releasePublishingInputs(t)
 	if err := validateReleasePublishing(workflows, goreleaser); err != nil {

@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 
@@ -13,7 +14,6 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/datasource"
 	"github.com/hashicorp/terraform-plugin-framework/list"
 	lschema "github.com/hashicorp/terraform-plugin-framework/list/schema"
-	fwprovider "github.com/hashicorp/terraform-plugin-framework/provider"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema"
 )
@@ -58,6 +58,13 @@ func TestReleasedMajorReadsBothHeadingStyles(t *testing.T) {
 		if got := ReleasedMajor([]byte(body)); got != want {
 			t.Errorf("ReleasedMajor(%q) = %d, want %d", body, got, want)
 		}
+	}
+}
+
+func TestReleasesListsEachDatedReleaseOnceNewestFirst(t *testing.T) {
+	body := "## 1.1.0 (Unreleased)\n\n## 1.0.0-rc.1 (November 3, 2026)\n\n## [0.3.0] - 2026-10-20\n\n## [0.3.0] - 2026-10-20, again\n"
+	if got, want := Releases([]byte(body)), []string{"1.0.0-rc.1", "0.3.0"}; !slices.Equal(got, want) {
+		t.Errorf("Releases = %q, want %q", got, want)
 	}
 }
 
@@ -145,9 +152,6 @@ func TestDeprecationGapsReadTheSurfaceItself(t *testing.T) {
 	}
 }
 
-// The provider registers no list resource or action yet. When it does, their
-// deprecations are held to the same policy, so the walk reads them through
-// the same interfaces Terraform does.
 func TestDeprecationSurfacesIncludeListResourcesAndActions(t *testing.T) {
 	surfaces := listAndActionSurfaces(context.Background(), stubProvider{})
 	if len(surfaces) != 2 {
@@ -177,7 +181,7 @@ func surfaceForTest(attrs map[string]schema.Attribute, blocks map[string]schema.
 	}
 }
 
-type stubProvider struct{ fwprovider.Provider }
+type stubProvider struct{}
 
 func (stubProvider) ListResources(context.Context) []func() list.ListResource {
 	return []func() list.ListResource{func() list.ListResource { return stubList{} }}

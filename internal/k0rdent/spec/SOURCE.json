@@ -1,12 +1,12 @@
 {
   "clientsRepo": "k0rdent/k0rdent-clients",
-  "clientsCommit": "9743a7ef5047200a04d1a79845273f1252933d12",
+  "clientsCommit": "63adeef51d30360f50e4bcdd8daf71da3e139553",
   "preparedSpec": "go/spec/prepared/openapi.yaml",
-  "preparedSHA256": "b5b43f6aa2433256ab294a509b86b4019aee28bc4249f93749f3eb93222c769d",
+  "preparedSHA256": "21305005c45716016e2a7bcc03967a425c1e07c81b09827d4fcaa437e7581170",
   "contract": {
-    "releaseTag": "v1.3.0-rc.2",
-    "sourceCommit": "93639ea7f19b64fdfccc198f6e2361254057f7ea",
-    "sha256": "81f76b9055ffeb2ed06950389f0638e7488a6a4f8fc1855d7d3f45ee25cb51d2"
+    "releaseTag": "v1.3.1-rc.2",
+    "sourceCommit": "18aa8fd53cb8dbfe3184777753c521706b3e9e66",
+    "sha256": "008a6525172710601aaa128a2b4def2ac1e50c9d9911b67194bb496f43e9d367"
   },
   "operations": 78,
   "paths": 55,

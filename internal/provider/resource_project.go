@@ -541,22 +541,14 @@ func (r *projectResource) IdentitySchema(_ context.Context, _ resource.IdentityS
 // segments of the request URL, and an import id writes straight to state
 // without passing the schema validator, so they are checked here.
 func splitProjectImportID(raw string) (org, id string, ok bool) {
-	parts := strings.Split(raw, "/")
-	switch len(parts) {
-	case 1:
-		id = parts[0]
-	case 2:
-		org, id = parts[0], parts[1]
-		if !pathSegment.MatchString(org) {
-			return "", "", false
-		}
-	default:
+	parts, counted, _ := splitImportID(raw, 1, 2)
+	if !counted || slices.ContainsFunc(parts, func(part string) bool { return !pathSegment.MatchString(part) }) {
 		return "", "", false
 	}
-	if !pathSegment.MatchString(id) {
-		return "", "", false
+	if len(parts) == 2 {
+		return parts[0], parts[1], true
 	}
-	return org, id, true
+	return "", parts[0], true
 }
 
 // findProjectOrganization looks up the organization that holds a live project.

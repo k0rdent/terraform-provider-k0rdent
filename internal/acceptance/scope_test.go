@@ -8,6 +8,7 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/hashicorp/terraform-plugin-testing/helper/resource"
 	"github.com/hashicorp/terraform-plugin-testing/terraform"
@@ -27,7 +28,7 @@ func ownProject(t *testing.T, id string) string {
 		return id
 	}
 	if err := postFake("/v1/regions/global/organizations/"+accOrg+"/projects",
-		fmt.Sprintf(`{"id":%q,"region":"us-texas-1"}`, id)); err != nil {
+		fmt.Sprintf(`{"id":%q,"region":"`+accRegion+`"}`, id)); err != nil {
 		t.Fatalf("making the project %s: %v", id, err)
 	}
 	t.Cleanup(func() {
@@ -41,6 +42,10 @@ func ownProject(t *testing.T, id string) string {
 		for range 200 {
 			if status, _, err := readFake(path); err != nil || status == http.StatusNotFound {
 				return
+			}
+			if realAPI {
+				// A real project's teardown runs in its own time.
+				time.Sleep(time.Second)
 			}
 		}
 		t.Errorf("the project %s is still there after its delete", id)
@@ -115,7 +120,7 @@ data %[6]q "b" {
 `, projectType, accOrg, networkType, network, displayA, networksType)
 	}
 
-	resource.Test(t, resource.TestCase{
+	accTest(t, resource.TestCase{
 		ProtoV6ProviderFactories: protoV6,
 		CheckDestroy: resource.ComposeAggregateTestCheckFunc(
 			checkGone(networkType, networkPath),
@@ -172,7 +177,7 @@ resource %[3]q "a" {
   cluster_type = %[5]q
   display_name = %[6]q
   node_pool = {
-    "gpu-workers" = { node_count = 1 }
+    "`+accWorkerPool+`" = { node_count = 1 }
   }
 }
 
@@ -182,13 +187,13 @@ resource %[3]q "b" {
   cluster_type = %[5]q
   display_name = "in b"
   node_pool = {
-    "gpu-workers" = { node_count = 1 }
+    "`+accWorkerPool+`" = { node_count = 1 }
   }
 }
 `, projectType, accOrg, clusterType, cluster, clusterTypeRef, displayA)
 	}
 
-	resource.Test(t, resource.TestCase{
+	accTest(t, resource.TestCase{
 		ProtoV6ProviderFactories: protoV6,
 		CheckDestroy: resource.ComposeAggregateTestCheckFunc(
 			checkGone(clusterType, clusterPath),
@@ -276,7 +281,7 @@ resource %q "test" {
 	if out, ok := c.run("state", "rm", addr); !ok {
 		t.Fatalf("state rm failed:\n%s", out)
 	}
-	out, ok := c.run("import", addr, "us-texas-1/"+project+"/"+name)
+	out, ok := c.run("import", addr, accRegion+"/"+project+"/"+name)
 	if !ok {
 		t.Fatalf("the import failed:\n%s", out)
 	}

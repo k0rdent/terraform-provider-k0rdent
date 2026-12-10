@@ -186,6 +186,7 @@ func (p plannedAs) CheckPlan(_ context.Context, req plancheck.CheckPlanRequest, 
 }
 
 func TestSSHKeyPlansFollowTheDocumentedRules(t *testing.T) {
+	fakeOnly(t, "it revokes and restores an SSH key through the fake's harness")
 	t.Parallel()
 	eachKeyKind(t, func(t *testing.T, k keyKind) {
 		for i, start := range []keyStart{madeWithWriteOnly, madeWithText, importedChecked, importedUnchecked} {
@@ -228,7 +229,7 @@ func TestSSHKeyPlansFollowTheDocumentedRules(t *testing.T) {
 						steps = append(steps, step)
 					}
 				}
-				resource.Test(t, resource.TestCase{
+				accTest(t, resource.TestCase{
 					ProtoV6ProviderFactories: protoV6,
 					CheckDestroy:             checkGone(k.typ, k.pathOf),
 					Steps:                    steps,

@@ -206,7 +206,7 @@ func adoptInputs() []string {
 	}
 }
 
-func planAdoptedCluster(ctx context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse) {
+func planAdoptedCluster(req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse) {
 	if req.State.Raw.IsNull() {
 		return
 	}

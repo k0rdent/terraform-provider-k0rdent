@@ -9,10 +9,8 @@ import (
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/provider"
 )
 
-const clusterTypeRef = "/v1/regions/us-texas-1/compute/cluster-types/gpu-training"
+var clusterTypeRef = "/v1/regions/" + accRegion + "/compute/cluster-types/" + accClusterType
 
-// Derived, never written out: `make name-audit` is what keeps the provider
-// name in one constant, and a test config is Go source like any other.
 var (
 	clusterType       = provider.ResourceName("kubernetes_cluster")
 	instanceGroupType = provider.ResourceName("instance_group")
@@ -27,7 +25,7 @@ resource %q "test" {
   cluster_type = %q
   display_name = "acceptance"
   node_pool = {
-    "gpu-workers" = { node_count = %d }
+    "`+accWorkerPool+`" = { node_count = %d }
   }
 }
 `, clusterType, name, clusterTypeRef, count)
@@ -40,7 +38,7 @@ resource %q "test" {
   cluster_type = %q
   display_name = "acceptance"
   node_pool = {
-    "gpu-workers" = { size = %d }
+    "`+accWorkerPool+`" = { size = %d }
   }
 }
 `, instanceGroupType, name, clusterTypeRef, size)
@@ -56,7 +54,7 @@ resource %q "test" {
   display_name = "acceptance"
   node_pool = {
     "control-plane" = { size = 1 }
-    "gpu-workers"   = { size = %d }
+    "`+accWorkerPool+`"   = { size = %d }
   }
 }
 `, instanceGroupType, name, clusterTypeRef, size)
@@ -65,7 +63,7 @@ resource %q "test" {
 func TestAccCluster(t *testing.T) {
 	t.Parallel()
 	const name = "acc-cluster"
-	resource.Test(t, resource.TestCase{
+	accTest(t, resource.TestCase{
 		ProtoV6ProviderFactories: protoV6,
 		CheckDestroy:             checkGone(clusterType, clusterPath),
 		Steps: []resource.TestStep{
@@ -76,8 +74,8 @@ func TestAccCluster(t *testing.T) {
 					resource.TestCheckResourceAttr(clusterAddr, "state", "active"),
 					// The scope has to reach state, or a later provider-block
 					// change retargets this resource instead of replacing it.
-					resource.TestCheckResourceAttr(clusterAddr, "region", "us-texas-1"),
-					resource.TestCheckResourceAttr(clusterAddr, "project", "demo"),
+					resource.TestCheckResourceAttr(clusterAddr, "region", accRegion),
+					resource.TestCheckResourceAttr(clusterAddr, "project", accProject),
 				),
 			},
 			{
@@ -87,7 +85,7 @@ func TestAccCluster(t *testing.T) {
 			{
 				Config: clusterConfig(name, 3), // scale in place
 				Check: resource.TestCheckResourceAttr(
-					clusterAddr, "node_pool.gpu-workers.node_count", "3"),
+					clusterAddr, "node_pool."+accWorkerPool+".node_count", "3"),
 			},
 			{
 				Config:            clusterConfig(name, 3),
@@ -104,7 +102,7 @@ func TestAccCluster(t *testing.T) {
 				Config:            clusterConfig(name, 3),
 				ResourceName:      clusterAddr,
 				ImportState:       true,
-				ImportStateId:     "us-texas-1/demo/" + name,
+				ImportStateId:     accRegion + "/" + accProject + "/" + name,
 				ImportStateVerify: true,
 				// An import adopts every pool, so the pool count and the
 				// control-plane pool the configuration doesn't manage are
@@ -120,7 +118,7 @@ func TestAccCluster(t *testing.T) {
 func TestAccInstanceGroup(t *testing.T) {
 	t.Parallel()
 	const name = "acc-hosts"
-	resource.Test(t, resource.TestCase{
+	accTest(t, resource.TestCase{
 		ProtoV6ProviderFactories: protoV6,
 		CheckDestroy:             checkGone(instanceGroupType, instanceGroupPath),
 		Steps: []resource.TestStep{
@@ -130,8 +128,8 @@ func TestAccInstanceGroup(t *testing.T) {
 				Config: instanceGroupConfig(name, 1),
 				Check: resource.ComposeAggregateTestCheckFunc(
 					resource.TestCheckResourceAttr(instanceGroupAddr, "id", name),
-					resource.TestCheckResourceAttr(instanceGroupAddr, "region", "us-texas-1"),
-					resource.TestCheckResourceAttr(instanceGroupAddr, "project", "demo"),
+					resource.TestCheckResourceAttr(instanceGroupAddr, "region", accRegion),
+					resource.TestCheckResourceAttr(instanceGroupAddr, "project", accProject),
 					resource.TestCheckResourceAttr(instanceGroupAddr, "node_pool.%", "1"),
 				),
 			},
@@ -148,9 +146,9 @@ data %q "read" {
 }
 `, instanceGroupType, name, instanceGroupType),
 				Check: resource.ComposeAggregateTestCheckFunc(
-					resource.TestCheckResourceAttr(instanceGroupAddr, "node_pool.gpu-workers.size", "2"),
+					resource.TestCheckResourceAttr(instanceGroupAddr, "node_pool."+accWorkerPool+".size", "2"),
 					resource.TestCheckResourceAttr(instanceGroupAddr, "node_pool.%", "1"),
-					resource.TestCheckResourceAttr(instanceGroupDataAddr, "node_pools.gpu-workers.desired_count", "2"),
+					resource.TestCheckResourceAttr(instanceGroupDataAddr, "node_pools."+accWorkerPool+".desired_count", "2"),
 					resource.TestCheckResourceAttr(instanceGroupDataAddr, "node_pools.control-plane.desired_count", "1"),
 				),
 			},
@@ -158,7 +156,7 @@ data %q "read" {
 				Config:                  instanceGroupConfig(name, 2),
 				ResourceName:            instanceGroupAddr,
 				ImportState:             true,
-				ImportStateId:           "us-texas-1/demo/" + name,
+				ImportStateId:           accRegion + "/" + accProject + "/" + name,
 				ImportStateVerify:       true,
 				ImportStateVerifyIgnore: []string{"node_pool"},
 			},

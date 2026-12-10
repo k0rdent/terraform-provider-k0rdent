@@ -310,11 +310,11 @@ func (d *subnetDataSource) Read(ctx context.Context, req datasource.ReadRequest,
 	}
 	data.Region = types.StringValue(target.region)
 	data.Project = types.StringValue(target.project)
-	resp.Diagnostics.Append(data.fill(ctx, *got.JSON200)...)
+	resp.Diagnostics.Append(data.fill(*got.JSON200)...)
 	resp.Diagnostics.Append(resp.State.Set(ctx, &data)...)
 }
 
-func (data *subnetDataSourceModel) fill(ctx context.Context, s k0rdent.Subnet) diag.Diagnostics {
+func (data *subnetDataSourceModel) fill(s k0rdent.Subnet) diag.Diagnostics {
 	var diags diag.Diagnostics
 	data.CIDR = stringOrNull(s.Cidr)
 	data.Gateway = stringOrNull(s.Gateway)

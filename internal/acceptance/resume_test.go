@@ -31,9 +31,9 @@ const (
 // slowObject is a cluster or an instance group the fake builds slowly, with
 // the given timeouts.
 func slowObject(typeName, name, markers, timeouts string) string {
-	pool := `"gpu-workers" = { node_count = 2 }`
+	pool := `"` + accWorkerPool + `" = { node_count = 2 }`
 	if typeName == instanceGroupType {
-		pool = `"gpu-workers" = { size = 1 }`
+		pool = `"` + accWorkerPool + `" = { size = 1 }`
 	}
 	return fmt.Sprintf(`
 resource %q "test" {
@@ -58,6 +58,7 @@ type requestCounter struct {
 }
 
 func (c *requestCounter) start(t *testing.T) func() {
+	fakeOnly(t, countsServed)
 	return func() {
 		n, err := fakeServed(c.method, c.path)
 		if err != nil {
@@ -192,14 +193,15 @@ func mustSay(t *testing.T, step, out string, wants ...string) {
 //
 // One create is sent in all, and the destroy at the end cleans up.
 func TestAccACreateThatTimesOutIsWaitedForAfterAnUntaint(t *testing.T) { //nolint:paralleltest // it counts every create the fake serves
+	fakeOnly(t, countsServed)
 	if runtime.GOOS == "windows" {
 		skipTest(t, "the CLI sequence runs on unix")
 	}
 	for _, tc := range []struct {
 		typeName, name, path string
 	}{
-		{clusterType, "acc-untaint-cluster", "/v1/regions/us-texas-1/projects/demo/compute/clusters"},
-		{instanceGroupType, "acc-untaint-group", "/v1/regions/us-texas-1/projects/demo/compute/instance-groups"},
+		{clusterType, "acc-untaint-cluster", "/v1/regions/" + accRegion + "/projects/" + accProject + "/compute/clusters"},
+		{instanceGroupType, "acc-untaint-group", "/v1/regions/" + accRegion + "/projects/" + accProject + "/compute/instance-groups"},
 	} {
 		t.Run(tc.typeName, func(t *testing.T) {
 			c := newCLIRun(t)
@@ -259,11 +261,12 @@ func TestAccACreateThatTimesOutIsWaitedForAfterAnUntaint(t *testing.T) { //nolin
 // changes `on_destroy_busy` doesn't wait, since it's how a destroy is told to
 // stop waiting, and the next apply does.
 func TestAccAClusterImportedWhileCreatingIsWaitedFor(t *testing.T) {
+	fakeOnly(t, "it imports a cluster while the fake holds it creating")
 	t.Parallel()
 	if runtime.GOOS == "windows" {
 		skipTest(t, "the CLI sequence runs on unix")
 	}
-	const some = `node_pool = { "gpu-workers" = { node_count = 2 } }`
+	var some = `node_pool = { "` + accWorkerPool + `" = { node_count = 2 } }`
 	for _, tc := range []struct {
 		name, lines string
 		// ref follows the ClusterType reference, to pin a version.
@@ -290,8 +293,8 @@ func TestAccAClusterImportedWhileCreatingIsWaitedFor(t *testing.T) {
 			c := newCLIRun(t)
 			addr := clusterType + ".test"
 			t.Cleanup(func() { removeFromFake(t, tc.name) })
-			if err := postFake("/v1/regions/us-texas-1/projects/demo/compute/clusters", fmt.Sprintf(
-				`{"id":%q,"clusterType":%q,"displayName":%q,"nodePools":[{"id":"gpu-workers","nodeCount":2}]%s}`,
+			if err := postFake("/v1/regions/"+accRegion+"/projects/"+accProject+"/compute/clusters", fmt.Sprintf(
+				`{"id":%q,"clusterType":%q,"displayName":%q,"nodePools":[{"id":"`+accWorkerPool+`","nodeCount":2}]%s}`,
 				tc.name, clusterTypeRef, createsSlowly, tc.tags)); err != nil {
 				t.Fatal(err)
 			}
@@ -330,14 +333,15 @@ func TestAccAClusterImportedWhileCreatingIsWaitedFor(t *testing.T) {
 //     built
 //  3. `terraform destroy` runs without an untaint and leaves state empty
 func TestAccADestroyRunsPastACreateThePlatformFailed(t *testing.T) {
+	fakeOnly(t, countsServed)
 	if runtime.GOOS == "windows" {
 		skipTest(t, "the CLI sequence runs on unix")
 	}
 	for _, tc := range []struct {
 		typeName, name, path string
 	}{
-		{clusterType, "acc-failed-cluster", "/v1/regions/us-texas-1/projects/demo/compute/clusters"},
-		{instanceGroupType, "acc-failed-group", "/v1/regions/us-texas-1/projects/demo/compute/instance-groups"},
+		{clusterType, "acc-failed-cluster", "/v1/regions/" + accRegion + "/projects/" + accProject + "/compute/clusters"},
+		{instanceGroupType, "acc-failed-group", "/v1/regions/" + accRegion + "/projects/" + accProject + "/compute/instance-groups"},
 	} {
 		t.Run(tc.typeName, func(t *testing.T) {
 			c := newCLIRun(t)
@@ -381,10 +385,11 @@ func TestAccADestroyRunsPastACreateThePlatformFailed(t *testing.T) {
 // the delete up. That destroy, with the timeout raised, waits for the same
 // delete: the fake serves one DELETE in all, and the cluster is gone.
 func TestAccADestroyThatTimesOutResumesOnTheNextDestroy(t *testing.T) {
+	fakeOnly(t, countsServed)
 	t.Parallel()
 	const name = "acc-resume-destroy"
-	deletes := &requestCounter{method: "DELETE", path: "/v1/regions/us-texas-1/projects/demo/compute/clusters/" + name}
-	resource.Test(t, resource.TestCase{
+	deletes := &requestCounter{method: "DELETE", path: "/v1/regions/" + accRegion + "/projects/" + accProject + "/compute/clusters/" + name}
+	accTest(t, resource.TestCase{
 		ProtoV6ProviderFactories: protoV6,
 		CheckDestroy: resource.ComposeAggregateTestCheckFunc(
 			checkGone(clusterType, clusterPath),

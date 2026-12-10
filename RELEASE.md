@@ -314,10 +314,10 @@ branch, `release-vMAJOR.MINOR.x`, so `main` can take new work meanwhile.
    ```
 
    Check the primary key fingerprint gpg prints is the one in `SECURITY.md`. To rerun the full
-   check from the repository root, on Linux:
+   check from the repository root:
 
    ```sh
-   EXPECTED_VERSION="$VERSION" GPG_KEY_FINGERPRINT=<fingerprint> ./scripts/validate-release-artifacts.sh "release-v$VERSION"
+   EXPECTED_VERSION="$VERSION" GPG_KEY_FINGERPRINT=<fingerprint> go run ./internal/tools/release artifacts "release-v$VERSION"
    ```
 
    Then check GitHub's attestation. It exits 1 with "No attestations for

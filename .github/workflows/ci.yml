@@ -31,8 +31,12 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
           persist-credentials: false
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e  # v7.0.0
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          cache: false
       - name: check that no tracked file matches .gitignore
-        run: scripts/check-tracked-ignored.sh
+        run: make tracked-ignored
 
   # What tracked-ignored above does not cover. That job answers "is anything
   # here already forbidden"; this one answers "has the tree grown in a way
@@ -53,8 +57,12 @@ jobs:
           # this event introduced.
           fetch-depth: 0
           persist-credentials: false
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e  # v7.0.0
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          cache: false
       - name: repository hygiene
-        run: ./scripts/repo-hygiene.sh
+        run: make hygiene
       - name: the hygiene gates can still fail
         run: make hygiene-test
       - name: shell blocks in the docs paste into zsh
@@ -63,18 +71,6 @@ jobs:
         run: make doc-commands-test
       - name: the public-text gate can still fail
         run: make public-text-test
-      # Needs bash, python3 and jq, and no client checkout: curl and go are
-      # shims, and the only server is on 127.0.0.1.
-      - name: the live scripts keep credentials on https and off the command line
-        run: make script-credentials-test
-      - name: the storage run cleans up and ignores KUBE_* settings
-        run: make live-storage-script-test
-      - name: a kept live run records the type and version it ended on
-        run: make live-kept-vars-test
-      - name: the helpers the scripts share
-        run: make script-lib-test
-      - name: the upgrade check's landscapes and refusals
-        run: make upgrade-against-fake-test
       # shellcheck comes with the ubuntu-latest image.
       - name: shellcheck the scripts
         run: make shellcheck
@@ -111,6 +107,10 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
           persist-credentials: false
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e  # v7.0.0
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          cache: false
       - name: no text that isn't for a public repository
         run: make public-text-check
 
@@ -126,10 +126,19 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
           persist-credentials: false
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e  # v7.0.0
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          cache: true
       - name: the fake was last checked against the real API at this tree and API version
         run: make real-api-record-check
-      - name: the record check can still fail
+      # The record, the stack, hardware mode, make live and make live-storage
+      # refuse what they should. No credential and no stack: the only servers
+      # are on 127.0.0.1.
+      - name: the record check and the live runs can still fail
         run: make real-api-check-test
+      - name: the live runs and the demo keep credentials on https and off the command line
+        run: make script-credentials-test
 
   # make real-api-check-hardware creates clusters and hosts on a landscape for
   # hours, so CI runs it against a fake standing in for one: a run that
@@ -207,8 +216,6 @@ jobs:
         run: make fmt-check
       - name: go vet
         run: make vet
-      - name: provider name audit
-        run: make name-audit
       - name: the generated API client matches its spec
         run: make client-check
 
@@ -245,10 +252,9 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
-          # The upgrade coverage summary picks the previous release from the
-          # tags, as the upgrade job does, and reads its walkthrough and state
-          # schemas from its tag. It's information: without them it says so
-          # and passes.
+          # The upgrade coverage summary reads the previous release's
+          # walkthrough and state schemas from its tag. It's information:
+          # without them it says so and passes.
           fetch-depth: 0
           persist-credentials: false
       - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e  # v7.0.0
@@ -275,7 +281,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        tofu: ["1.12.12", "1.13.10"]
+        tofu: ["1.12.13", "1.13.11"]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
@@ -391,18 +397,21 @@ jobs:
       - name: refresh-only plans find nothing, and plans stay within the unknown budget
         run: make plan-quality
 
-  # State the previous release wrote must plan empty under this tree. The
-  # previous release is installed from the public registries, under the CLI
-  # versions the nightly pins.
+  # State the previous release wrote must plan empty under this build, under
+  # the testacc job's Terraform versions, and under OpenTofu in the job after.
+  # Each CLI installs the previous release from its own registry.
   upgrade:
-    name: upgrade from the previous release
+    name: upgrade from the previous release under Terraform ${{ matrix.terraform }}
     runs-on: ubuntu-latest
     timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        terraform: ["1.16.7", "1.17.2", "1.15.5"]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
-          # The previous release is worked out from the tags, and its
-          # walkthrough is read from its tag.
+          # The previous release's walkthrough is read from its tag.
           fetch-depth: 0
           persist-credentials: false
       - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e  # v7.0.0
@@ -411,14 +420,30 @@ jobs:
           cache: true
       - uses: hashicorp/setup-terraform@dfe3c3f87815947d99a8997f908cb6525fc44e9e  # v4.0.1
         with:
-          terraform_version: "1.17.2"
+          terraform_version: ${{ matrix.terraform }}
           terraform_wrapper: false
+      - name: state from the previous release plans empty under this build
+        run: make upgrade-test UPGRADE_CLIS=terraform
+
+  upgrade-tofu:
+    name: upgrade from the previous release under OpenTofu
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e  # v7.0.0
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          cache: true
       - uses: opentofu/setup-opentofu@a1320f892987e89d278cc92dc5adc984fb93aca4  # v2.0.2
         with:
-          tofu_version: "1.13.10"
+          tofu_version: "1.13.11"
           tofu_wrapper: false
-      - name: state from the previous release plans empty under this tree
-        run: make upgrade-test
+      - name: state from the previous release plans empty under this build
+        run: make upgrade-test UPGRADE_CLIS=tofu
 
   release-validation:
     name: release artifact validation
@@ -429,6 +454,10 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e  # v7.0.0
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          cache: true
       - name: verify release dispatcher configuration
         run: make release-config-test
       # Every job that holds a secret also runs actions from other
@@ -462,7 +491,7 @@ jobs:
           if [ -n "$BASE" ]; then
             changed="$(git diff --name-only "$BASE" HEAD)"
             if ! echo "$changed" |
-              grep -E '^(\.goreleaser\.yaml|\.go-release-version|terraform-registry-manifest\.json|main\.go|go\.(mod|sum|work)|\.syft\.ya?ml|Makefile|scripts/.*(release|manifest|syft).*|\.github/)' >/dev/null; then
+              grep -E '^(\.goreleaser\.yaml|\.go-release-version|terraform-registry-manifest\.json|main\.go|go\.(mod|sum|work)|\.syft\.ya?ml|Makefile|scripts/.*(release|manifest|syft).*|internal/tools/release/|\.github/)' >/dev/null; then
               rehearse=false
             fi
           fi
@@ -559,6 +588,7 @@ jobs:
       - against-fake
       - plan-quality
       - upgrade
+      - upgrade-tofu
       - release-validation
       - release-checkout
     steps:

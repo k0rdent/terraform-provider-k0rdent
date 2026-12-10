@@ -21,92 +21,172 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/mapplanmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/numberplanmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/objectplanmodifier"
-	"github.com/hashicorp/terraform-plugin-framework/resource/schema/planmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/setplanmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/stringplanmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/schema/validator"
 	"github.com/hashicorp/terraform-plugin-framework/types"
 )
 
-// The reference has to say, on every attribute, what its schema already
-// enforces. The list comes from the registered schemas, so an attribute added
-// without its facts fails here rather than reaching the registry page bare.
 func TestEveryAttributeDescriptionStatesItsSchema(t *testing.T) {
-	if gaps := DocumentationGaps(context.Background()); len(gaps) > 0 {
-		t.Fatalf("%d gaps in the per-attribute reference:\n%s", len(gaps), strings.Join(gaps, "\n"))
+	ctx := context.Background()
+	samples := map[string]string{
+		"resource k0rdent_webhook_subscription.url":                "**Forces replacement**.",
+		"resource k0rdent_kubernetes_cluster.cluster_type":         "**Can force replacement** (needs `allow_replace = true`):",
+		"resource k0rdent_kubernetes_cluster.create_token":         "**Write-only:** Terraform sends it to the provider and never writes it to plan or state.",
+		"resource k0rdent_kubernetes_cluster.node_pool.node_count": "**Constraints:** Value must be at least 0.",
+		"resource k0rdent_subnet.allocate_gateway":                 "Defaults to `false`.",
+		"ephemeral resource k0rdent_cluster_kubeconfig.raw":        "**Sensitive:** Terraform hides it in output, and an ephemeral resource's values are never written to plan or state.",
+	}
+	for _, s := range docSurfaces(ctx) {
+		prefix := s.kind + " " + s.name
+		if strings.TrimSpace(s.doc) == "" {
+			t.Errorf("%s: no description", prefix)
+		}
+		for i, m := range []reflect.Value{s.attributes, s.blocks} {
+			walkSchema(m, "", func(path string, v reflect.Value) reflect.Value {
+				scope := scopeOf(m, path, s.kind == "resource" && i == 0)
+				key := prefix + "." + path
+				checkAttributeProse(t, ctx, key, v, scope, s.kind == "provider", samples[key])
+				delete(samples, key)
+				return reflect.Value{}
+			})
+		}
+	}
+	for key := range samples {
+		t.Errorf("%s: sample attribute not found", key)
 	}
 }
 
-// Every page links the pages a reader of it wants next, and every link lands
-// on a page something registers.
+var unreadableConstraint = regexp.MustCompile(`\b1 elements\b| \+ |satisfy all validations|-1\.5h`)
+
+func checkAttributeProse(t *testing.T, ctx context.Context, key string, v reflect.Value, scope scopeRole, providerConfig bool, want string) {
+	t.Helper()
+	d, ok := v.Interface().(interface {
+		GetMarkdownDescription() string
+		GetDescription() string
+	})
+	if !ok {
+		t.Fatalf("%s: %T has no description", key, v.Interface())
+	}
+	doc := d.GetMarkdownDescription()
+	if doc == "" {
+		doc = d.GetDescription()
+	}
+	if problem := proseProblem(doc, (factWriter{}).replacementSentence(ctx, v, scope)); problem != "" {
+		t.Errorf("%s: %s", key, problem)
+	}
+	if want != "" && !strings.Contains(doc, want) {
+		t.Errorf("%s: missing %q", key, want)
+	}
+	for _, limit := range validatorDescriptions(ctx, v) {
+		if unreadableConstraint.MatchString(limit) {
+			t.Errorf("%s: %q", key, limit)
+		}
+		// Provider configuration has no fact pass.
+		if providerConfig && !strings.Contains(strings.ToLower(doc), strings.ToLower(strings.TrimSuffix(limit, "."))) {
+			t.Errorf("%s: its description doesn't state the validator's limit %q", key, limit)
+		}
+	}
+}
+
+var (
+	deniesReplacement = regexp.MustCompile(`(?i)\b(never|doesn't|does not|won't|will not|can't|cannot)\s+(force|replace|be replaced)`)
+	claimsAlways      = regexp.MustCompile(`(?i)\bimmutable\b|\bcan(not|'t)\s+(be\s+)?change`)
+	claimsReplacement = regexp.MustCompile(`(?i)\bforces? replacement|\breplaces (it|the)\b`)
+)
+
+func proseProblem(doc, replacement string) string {
+	for _, marker := range []string{forcesReplacementMarker, canForceReplacementMarker, "**Constraints:**", "Defaults to `", "**Sensitive:**", "**Write-only:**"} {
+		doc, _, _ = strings.Cut(doc, marker)
+	}
+	if len(strings.Fields(doc)) < 3 {
+		return "description is too short to say what it is for"
+	}
+	denies, always := deniesReplacement.MatchString(doc), claimsAlways.MatchString(doc)
+	switch {
+	case strings.HasPrefix(replacement, forcesReplacementMarker) && denies:
+		return "forces replacement, and its prose says it doesn't"
+	case strings.HasPrefix(replacement, canForceReplacementMarker) && (denies || always):
+		return "replaces only sometimes, and its prose says always or never"
+	case replacement == "" && (always || claimsReplacement.MatchString(doc)):
+		return "changes in place, and its prose says it replaces"
+	}
+	return ""
+}
+
+func TestMisleadingOrBareDescriptionsFail(t *testing.T) {
+	for _, tc := range []struct{ doc, fact, want string }{
+		{"The pool to draw from. Changing it never forces replacement.", forcesReplacementMarker, "its prose says it doesn't"},
+		{"Users on every host. Immutable.", canForceReplacementMarker, "says always or never"},
+		{"Human-friendly name. Immutable once set.", "", "its prose says it replaces"},
+		{"Id.", "", "too short"},
+	} {
+		if got := proseProblem(tc.doc+" "+tc.fact, tc.fact); !strings.Contains(got, tc.want) {
+			t.Errorf("%q: want %q, got %q", tc.doc, tc.want, got)
+		}
+	}
+}
+
 func TestEveryPageLinksItsRelated(t *testing.T) {
-	if gaps := RelatedGaps(context.Background()); len(gaps) > 0 {
-		t.Fatalf("%d gaps in the Related sections:\n%s", len(gaps), strings.Join(gaps, "\n"))
+	registered := registeredDocPages(context.Background())
+	for page := range relatedPages {
+		if _, ok := registered[page]; !ok {
+			t.Errorf("%s: listed in relatedPages, and nothing registers it", page)
+		}
+	}
+	for page := range registered {
+		links := relatedLinks(page, registered)
+		if len(links) == 0 {
+			t.Errorf("%s: links to nothing related", page)
+		}
+		for _, l := range links {
+			if _, ok := registered[l.page]; !ok {
+				t.Errorf("%s: links to %s, and nothing registers it", page, l.page)
+			}
+		}
 	}
 }
 
-// A surface with a timeouts block gets a Timeouts section naming each
-// operation the block takes with the default the code applies, and a surface
-// without one gets none.
 func TestEveryTimeoutsBlockGetsASection(t *testing.T) {
 	ctx := context.Background()
 	sections := PageSections(ctx)
-	def := "(default `" + shortDuration(DefaultOperationTimeout) + "`)"
 	withBlock := 0
-	for _, s := range docSurfaces(ctx) {
-		if s.page == "" {
-			continue
+	for page, s := range registeredDocPages(ctx) {
+		ops := documentedTimeouts(s)
+		got := sections[page]
+		if strings.Contains(got, "## Timeouts\n") != (len(ops) != 0) {
+			t.Errorf("%s: Timeouts section and timeouts block disagree", page)
 		}
-		ops := timeoutOperationsOf(s)
-		got := sections[s.page]
 		if len(ops) == 0 {
-			if strings.Contains(got, "## Timeouts") {
-				t.Errorf("%s has no timeouts block and still gets a Timeouts section", s.page)
-			}
 			continue
 		}
 		withBlock++
-		if !strings.Contains(got, "## Timeouts\n") {
-			t.Errorf("%s has a timeouts block and no Timeouts section", s.page)
-			continue
-		}
-		// A cluster's and an instance group's create and delete build and
-		// free hardware, and default to the long timeout.
 		hardware := s.kind == "resource" &&
 			(s.name == ResourceName(clusterResourceSuffix) || s.name == ResourceName(instanceGroupResourceSuffix))
 		for _, op := range ops {
-			want := def
-			if hardware && (op == "create" || op == "delete") {
-				want = "(default `" + shortDuration(DefaultLongOperationTimeout) + "`)"
+			def := DefaultOperationTimeout
+			if hardware && (op.name == "create" || op.name == "delete") {
+				def = DefaultLongOperationTimeout
 			}
-			if !strings.Contains(got, "- `"+op+"` "+want) {
-				t.Errorf("%s: the Timeouts section doesn't give %s its default %s:\n%s", s.page, op, want, got)
+			if want := "- `" + op.name + "` (default `" + shortDuration(def) + "`)"; !strings.Contains(got, want) {
+				t.Errorf("%s: Timeouts section doesn't contain %q", page, want)
 			}
 		}
 	}
-	// Nine resources and the ephemeral kubeconfig, today.
 	if withBlock < 10 {
-		t.Fatalf("only %d surfaces have a timeouts block; the walk has stopped finding them", withBlock)
+		t.Fatalf("only %d surfaces have a timeouts block", withBlock)
 	}
 }
 
-// 30m, not 30m0s, and an hour as 1h.
 func TestShortDuration(t *testing.T) {
-	for d, want := range map[string]string{"30m0s": "30m", "1h0m0s": "1h", "1h30m0s": "1h30m", "45s": "45s"} {
-		parsed, err := time.ParseDuration(d)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if got := shortDuration(parsed); got != want {
+	for d, want := range map[time.Duration]string{30 * time.Minute: "30m", time.Hour: "1h", 90 * time.Minute: "1h30m", 45 * time.Second: "45s"} {
+		if got := shortDuration(d); got != want {
 			t.Errorf("shortDuration(%s) = %s, want %s", d, got, want)
 		}
 	}
 }
 
-// The fact pass tells an unconditional RequiresReplace from a conditional one
-// by the description the framework gives it. An upgrade that rewords it would
-// turn every **Forces replacement** into a **Can force replacement** quoting
-// the framework, so this pins the text for every kind of attribute.
+// A change to this framework text would label unconditional replacements as conditional.
 func TestRequiresReplaceDescriptionIsTheFrameworks(t *testing.T) {
 	ctx := context.Background()
 	for name, m := range map[string]describer{
@@ -129,69 +209,17 @@ func TestRequiresReplaceDescriptionIsTheFrameworks(t *testing.T) {
 	}
 }
 
-// A description can carry the marker and still mislead, or be too short to
-// help. Each of these passes an emptiness check and a search for the words.
-func TestMisleadingOrBareDescriptionsFail(t *testing.T) {
-	ctx := context.Background()
-	always := []planmodifier.String{stringplanmodifier.RequiresReplace()}
-	sometimes := []planmodifier.String{stringplanmodifier.RequiresReplaceIf(
-		func(context.Context, planmodifier.StringRequest, *stringplanmodifier.RequiresReplaceIfFuncResponse) {},
-		"replaced when the pool shrinks", "replaced when the pool shrinks")}
-	for name, tc := range map[string]struct {
-		attr schema.StringAttribute
-		want string
-	}{
-		"denies a replacement it forces": {schema.StringAttribute{
-			MarkdownDescription: "The pool to draw from. Changing it never forces replacement. **Forces replacement**.",
-			PlanModifiers:       always}, "its prose says it doesn't"},
-		"calls a conditional replacement unconditional": {schema.StringAttribute{
-			MarkdownDescription: "Users on every host. Immutable. **Can force replacement**: replaced when the pool shrinks.",
-			PlanModifiers:       sometimes}, "says always or never"},
-		"claims a replacement that doesn't happen": {schema.StringAttribute{
-			MarkdownDescription: "Human-friendly name. Immutable once set."}, "its prose says it replaces"},
-		"one word": {schema.StringAttribute{MarkdownDescription: "Id."}, "too short"},
-	} {
-		gaps := attributeGaps(ctx, "test_resource.attr", reflect.ValueOf(tc.attr), notScope)
-		if !strings.Contains(strings.Join(gaps, "\n"), tc.want) {
-			t.Errorf("%s: want a gap saying %q, got %q", name, tc.want, gaps)
-		}
-	}
-}
-
-// Constraint sentences are written for a tenant. The framework's composed
-// validators describe themselves in a grammar nobody would write ("at least 1
-// elements", "satisfy all validations: a + b"), and the timeouts library
-// offers "-1.5h" as an example of a value the provider would quietly replace
-// with its default.
-func TestConstraintSentencesReadAsEnglish(t *testing.T) {
-	ctx := context.Background()
-	unreadable := regexp.MustCompile(`\b1 elements\b| \+ |satisfy all validations|-1\.5h`)
-	for _, s := range docSurfaces(ctx) {
-		for _, m := range []reflect.Value{s.attributes, s.blocks} {
-			walkDocumented(m, s.kind+" "+s.name+".", false, func(path string, v reflect.Value, _ scopeRole) {
-				for _, d := range validatorDescriptions(ctx, v) {
-					if unreadable.MatchString(d) {
-						t.Errorf("%s: %q", path, d)
-					}
-				}
-			})
-		}
-	}
-}
-
-// A timeout of zero or less would fall back to the default without a word
-// (withTimeout), so the plan refuses it.
 func TestTimeoutsRefuseNonPositiveDurations(t *testing.T) {
 	ctx := context.Background()
 	var sr resource.SchemaResponse
 	newSubnetResource().Schema(ctx, resource.SchemaRequest{}, &sr)
 	block, ok := sr.Schema.Blocks["timeouts"].(schema.SingleNestedBlock)
 	if !ok {
-		t.Fatal("the subnet has no timeouts block")
+		t.Fatal("subnet's timeouts block isn't a SingleNestedBlock")
 	}
 	create, ok := block.Attributes["create"].(schema.StringAttribute)
 	if !ok {
-		t.Fatal("the timeouts block has no create")
+		t.Fatal("subnet's create timeout isn't a StringAttribute")
 	}
 	for value, wantError := range map[string]bool{"45m": false, "2h30m": false, "0s": true, "-1h": true, "soon": true} {
 		var resp validator.StringResponse

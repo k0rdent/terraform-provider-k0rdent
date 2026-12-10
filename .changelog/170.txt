@@ -1,0 +1,27 @@
+```release-note:bug
+resource/k0rdent_kubernetes_cluster: Fix an apply whose scale someone else cancelled before it changed the cluster failing with "Provider produced inconsistent result after apply". From API v1.3.1 such a cluster settles `active` with its old node counts, and the apply now fails saying the scale was cancelled, with state at the counts the cluster has
+```
+
+```release-note:note
+action/k0rdent_cluster_cancel_operation: From API v1.3.1 a scale cancelled before it changed the cluster settles `active` with its old node counts, and the next apply runs the scale. A scale the platform can't confirm that for, and a cancelled create or upgrade, still settle `failed`. The action's description and warnings say which
+```
+
+```release-note:enhancement
+resource/k0rdent_webhook_subscription: Add `disabled_at`, when the platform turned the subscription off after deliveries kept failing
+```
+
+```release-note:enhancement
+data-source/k0rdent_webhook_subscription: Add `disabled_at`
+```
+
+```release-note:enhancement
+data-source/k0rdent_webhook_subscriptions: Add `disabled_at` to each subscription
+```
+
+```release-note:note
+resource/k0rdent_file_store: The `consumers` description says what API v1.3.1 grants an `instanceGroup` entry: the addresses its members already have, with members being provisioned, wiped or `degraded` not checked and one being released left out
+```
+
+```release-note:note
+provider: Built against API contract v1.3.1-rc.2
+```

@@ -38,9 +38,9 @@ func TestAccADestroyRunsPastATaintedCreateInEveryState(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		skipTest(t, "the CLI sequence runs on unix")
 	}
-	const (
-		clusters = "/v1/regions/us-texas-1/projects/demo/compute/clusters/"
-		groups   = "/v1/regions/us-texas-1/projects/demo/compute/instance-groups/"
+	var (
+		clusters = "/v1/regions/" + accRegion + "/projects/" + accProject + "/compute/clusters/"
+		groups   = "/v1/regions/" + accRegion + "/projects/" + accProject + "/compute/instance-groups/"
 	)
 	for _, tc := range []struct {
 		typeName, name, markers, state string
@@ -135,13 +135,14 @@ func TestAccADestroyRunsPastATaintedCreateInEveryState(t *testing.T) {
 // refused at plan in every state, and so is the destroy that would replace
 // nothing: the configuration doesn't hold it, so nothing is destroyed.
 func TestAccAPlanToCreateOverAClusterMadeElsewhereIsRefused(t *testing.T) {
+	fakeOnly(t, "it makes a cluster out of band at a version only the fake seeds")
 	t.Parallel()
 	if runtime.GOOS == "windows" {
 		skipTest(t, "the CLI sequence runs on unix")
 	}
 	const name = "acc-made-elsewhere"
 	c := newCLIRun(t)
-	path := "/v1/regions/us-texas-1/projects/demo/compute/clusters"
+	path := "/v1/regions/" + accRegion + "/projects/" + accProject + "/compute/clusters"
 	if err := postFake(path, fmt.Sprintf(`{"id":%q,"clusterType":%q,"displayName":%q}`,
 		name, clusterTypeV2, neverSettles)); err != nil {
 		t.Fatal(err)
@@ -172,9 +173,9 @@ func TestAccAPlanToCreateOverAClusterMadeElsewhereIsRefused(t *testing.T) {
 // after a second. A held upgrade needs a version to upgrade to, so a cluster
 // is pinned to one that has a next.
 func taintedObject(typeName, name, markers string) string {
-	ref, pool := clusterTypeV2, `"gpu-workers" = { node_count = 1 }`
+	ref, pool := clusterTypeV2, `"`+accWorkerPool+`" = { node_count = 1 }`
 	if typeName == instanceGroupType {
-		ref, pool = clusterTypeRef, `"gpu-workers" = { size = 1 }`
+		ref, pool = clusterTypeRef, `"`+accWorkerPool+`" = { size = 1 }`
 	}
 	return fmt.Sprintf(`
 resource %q "test" {
