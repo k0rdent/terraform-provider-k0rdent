@@ -10,7 +10,8 @@ import (
 
 // redactDiagnosticText is the boundary before TF_LOG as well as before a
 // diagnostic, and an error's text can carry whatever the platform or the
-// token endpoint answered. So every log field holding one goes through it.
+// token endpoint answered. So every log field holding one goes through it or
+// its call-specific form.
 func TestEveryLoggedErrorIsRedacted(t *testing.T) {
 	files, err := filepath.Glob("*.go")
 	if err != nil {

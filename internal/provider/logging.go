@@ -10,13 +10,9 @@ import (
 )
 
 // loggingTransport writes one TRACE line per request: method, path, status,
-// duration and the platform's correlation id. That traces a run that surprises
-// without failing, which no diagnostic covers. TRACE rather than DEBUG, because
-// DEBUG is where a user looks at their own configuration.
-//
-// Headers, bodies and query strings are never logged. The mint and kubeconfig
-// bodies carry credentials, and no redaction list survives the API adding a
-// field.
+// duration and the platform's correlation id. TRACE rather than DEBUG, which is
+// where a user looks at their own configuration. Headers, bodies and query strings
+// are never logged: the mint and kubeconfig bodies carry credentials.
 type loggingTransport struct{ base http.RoundTripper }
 
 func (t loggingTransport) RoundTrip(req *http.Request) (*http.Response, error) {
@@ -33,9 +29,7 @@ func (t loggingTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	resp, err := t.base.RoundTrip(req)
 	elapsed := time.Since(started).Round(time.Millisecond)
 	if err != nil {
-		// The error is the transport's own, not the platform's: a DNS failure,
-		// a refused connection, a TLS rejection. It carries no server-controlled
-		// text, so logging it whole is safe and it is usually the whole answer.
+		// Transport errors can wrap an upstream answer, so redaction applies.
 		tflog.Trace(ctx, "platform request failed before a response", map[string]any{
 			"method":   req.Method,
 			"path":     req.URL.Path,
@@ -51,10 +45,8 @@ func (t loggingTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 		"status":   resp.StatusCode,
 		"duration": elapsed.String(),
 	}
-	// The correlation handle the requirement actually asks for. On a failure it
-	// reaches the operator through the diagnostic; on a success it has nowhere
-	// else to go, and a successful request nobody can find in the gateway log
-	// is the case that makes a platform-side investigation impossible.
+	// On a failure the id also reaches the operator through the diagnostic; on a
+	// success this is the only place it goes.
 	if id := k0rdent.RequestIDFromHeader(resp.Header); id != "" {
 		fields["request_id"] = id
 	}
@@ -63,10 +55,8 @@ func (t loggingTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	return resp, nil
 }
 
-// withRequestID adds the platform's request id to the fields of a log line
-// about resp, and returns them. The error body's id comes first, since the
-// contract says it mirrors the headers and the generated client reads it the
-// same way. Without a response there's no id to add.
+// withRequestID adds the platform's request id to fields. The error body's id wins
+// over the header's, since the contract says it mirrors the headers.
 func withRequestID(fields map[string]any, resp *http.Response, body []byte) map[string]any {
 	if resp == nil {
 		return fields

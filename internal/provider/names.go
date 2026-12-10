@@ -99,3 +99,5 @@ func UserAgent(version, terraformVersion, appended string) string {
 // appendUserAgentEnv is the variable Terraform's tooling reads for product
 // tokens to add to every provider's User-Agent.
 const appendUserAgentEnv = "TF_APPEND_USER_AGENT"
+
+const nameStorageCeilingGiB = "storage_ceiling_gib"

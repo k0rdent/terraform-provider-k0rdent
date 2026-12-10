@@ -749,6 +749,7 @@ func TestAClusterCreateKeepsItsUsersOverAnEmptyReadBack(t *testing.T) {
 	r := &clusterResource{meta: testClusterMeta(t, server.URL, time.Minute)}
 	planRaw, s := testValue(t, r, existingCluster(map[string]tftypes.Value{"ssh_access": opsAccess()}))
 	resp := resource.CreateResponse{State: tfsdk.State{Raw: tftypes.NewValue(planRaw.Type(), nil), Schema: s.Schema}}
+	freshPrivate(t, &resp.Private, nil)
 	r.Create(context.Background(), resource.CreateRequest{Plan: tfsdk.Plan{Raw: planRaw, Schema: s.Schema},
 		Config: tfsdk.Config{Raw: planRaw, Schema: s.Schema}}, &resp)
 	var stored types.Set

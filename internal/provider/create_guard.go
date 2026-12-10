@@ -18,11 +18,11 @@ import (
 
 // The plan-time read behind createGuard. See replace_guard_resource.go.
 
-// hardwareIDAttribute is a cluster's or an instance group's `id`. It's
-// required, unlike the generated id other kinds offer, so that a plan to
-// create one can read it first: Terraform plans the replacement of a tainted
-// object with no prior state, and an id made inside Create would be unknown
-// there. The platform can't rename one, so a change replaces it.
+// hardwareIDAttribute is a cluster's or an instance group's `id`. Required,
+// unlike the generated id other kinds offer, so that a plan to create one can
+// read it first: Terraform plans the replacement of a tainted object with no
+// prior state, where an id made inside Create would be unknown. The platform
+// cannot rename one, so a change replaces it.
 func hardwareIDAttribute(name string) schema.StringAttribute {
 	return schema.StringAttribute{
 		Required: true,
@@ -35,8 +35,8 @@ func hardwareIDAttribute(name string) schema.StringAttribute {
 	}
 }
 
-// plannedTarget is the id and scope a plan to create names, or false when
-// one of them isn't known yet and there is nothing to read.
+// plannedTarget is the id and scope a plan to create names, or false when one of
+// them isn't known yet and there is nothing to read.
 func plannedTarget(ctx context.Context, meta *Meta, plan tfsdk.Plan) (clusterTarget, string, bool) {
 	var id, region, project types.String
 	if plan.GetAttribute(ctx, path.Root("id"), &id).HasError() ||
@@ -62,34 +62,51 @@ type existing struct {
 	// busyNote follows what applying does to one still being built, when
 	// the kind can be told to wait for it instead.
 	busyNote string
+	// keeps is a configuration that `on_create_timeout = "keep"` recovers
+	// with a plan and an apply, so no `untaint` is advised.
+	keeps bool
 }
 
-// warnDropped warns instead of refusing for an object this command's
-// refresh just removed from state, because it holds the id. Refused, the
-// plan would stop `terraform destroy`, which runs it first. An apply plans
-// again in a new process, where the guard refuses, so nothing is sent.
-func (e existing) warnDropped(diags *diag.Diagnostics) {
+// warnDropped warns instead of refusing for an object this command's refresh
+// just removed from state, because a refusal would stop `terraform destroy`,
+// which runs this plan first. An apply plans again in a new process, where the
+// guard refuses, so nothing is sent.
+func (e existing) warnDropped(diags *diag.Diagnostics, importAdvice bool) {
+	next := "Choose another `id`, or remove the resource from the configuration."
+	if importAdvice {
+		next = fmt.Sprintf("To manage the %s that's there, import it with `terraform import <address> %s`, "+
+			"replacing <address> with this resource's address, such as %s.example. Otherwise choose another "+
+			"`id`, or remove the resource from the configuration.", e.kind, scopedImportID(e.target)(e.id), e.resourceName)
+	}
 	diags.AddAttributeWarning(path.Root("id"),
 		fmt.Sprintf("Another %s has the name %q", e.kind, e.id),
 		redactDiagnosticText(fmt.Sprintf("The refresh removed this state's %s %q, because the platform's %s "+
 			"with that name is another one, now `%s`. The configuration still has the name, so this plan "+
 			"creates it. `terraform destroy` finishes. `terraform apply` is refused when it plans again, and "+
-			"sends nothing. To manage the %s that's there, import it with `terraform import <address> %s`, "+
-			"replacing <address> with this resource's address, such as %s.example. Otherwise choose another "+
-			"`id`, or remove the resource from the configuration.",
-			e.kind, e.id, e.kind, e.state, e.kind, scopedImportID(e.target)(e.id), e.resourceName)))
+			"sends nothing. %s", e.kind, e.id, e.kind, e.state, next)))
 }
 
 // refuse fails the plan for an object the platform already holds under the
-// configured id that carries no create token from this provider, and says how
-// to keep it, replace it, or leave it alone. No token doesn't mean no
-// Terraform apply made it: an imported cluster has none, and neither has one
-// whose tags an older provider updated, so the advice covers this state
-// holding it too.
+// configured id that carries no create token from this provider, and says how to
+// keep it, replace it, or leave it alone. No token doesn't mean no Terraform
+// apply made it: an import has none, and neither has one whose tags an older
+// provider updated.
 func (e existing) refuse(diags *diag.Diagnostics) {
 	summary := fmt.Sprintf("%s named %q already exists", aKind(e.kind), e.id)
 	if verb, busy := inFlight[e.state]; busy {
 		summary = fmt.Sprintf("The %s %q is still being %s", e.kind, e.id, verb)
+	}
+	// Under keep no create leaves the row tainted, so there's nothing to untaint.
+	if e.keeps {
+		diags.AddAttributeError(path.Root("id"), summary, redactDiagnosticText(fmt.Sprintf(
+			"The platform reports %s %q as `%s`, and it carries no create token from this provider, so this "+
+				"configuration can't adopt it, and this plan would create a second %s under an id that's taken. "+
+				"Choose another `id`, or set `allow_replace = true` on this resource to replace it on purpose. "+
+				"Nothing was sent: the plan was refused.\n\n"+
+				"`terraform destroy` runs this plan first to refresh state, so it's refused too. "+
+				"`terraform destroy -refresh=false` skips that plan and destroys the rest of the configuration, "+
+				"leaving the %s alone.", e.kind, e.id, e.state, e.kind, e.kind)))
+		return
 	}
 	diags.AddAttributeError(path.Root("id"), summary, redactDiagnosticText(fmt.Sprintf(
 		"The platform reports %s %q as `%s`, and it carries no create token from this provider. This plan "+
@@ -111,15 +128,45 @@ func (e existing) refuse(diags *diag.Diagnostics) {
 		e.kind, e.id, e.state, e.kind, e.resourceName, scopedImportID(e.target)(e.id), e.kind, e.kind)))
 }
 
-// warnReplacing passes a plan to create over an object the provider can
-// take for this configuration's, and says what applying it does. A tainted
-// object plans this way, and so does the plan a destroy refreshes with, which
-// the provider can't tell apart: refusing it would block the destroy. So the
-// plan passes in every state. Nor can the provider tell whether this state
-// holds the object at all: a second configuration that names the same id
-// plans the same create. So the warning says what each case does, and how to
-// keep the object instead. It's in front of the approval, as the cancel it
-// names would be.
+// refuseTokenMismatch refuses an untagged cluster when configuration supplied
+// a durable token, and names the values an interrupted run has to reuse.
+func (e existing) refuseTokenMismatch(diags *diag.Diagnostics) {
+	summary := fmt.Sprintf("%s named %q already exists with different provenance", aKind(e.kind), e.id)
+	if verb, busy := inFlight[e.state]; busy {
+		summary = fmt.Sprintf("The %s %q is still being %s with different provenance", e.kind, e.id, verb)
+	}
+	diags.AddAttributeError(path.Root("id"), summary, redactDiagnosticText(fmt.Sprintf(
+		"The platform reports %s %q as `%s`, and it carries no create token. This configuration supplied "+
+			"`create_token`, which must match exactly, so the provider won't adopt it. Nothing was recorded "+
+			"or deleted. If an interrupted run of this configuration created it, pass the same `create_token` "+
+			"that run used, with the same `id`, `region`, and `project`. Otherwise choose another `id`.",
+		e.kind, e.id, e.state)))
+}
+
+// Terraform plans a tainted replacement with null prior state and no prior
+// private data, just like a new create. Only the listed action distinguishes them.
+func (e existing) warnTokenMatch(diags *diag.Diagnostics, adoptOnly bool) {
+	adopt := "If this plan lists a create for it, applying sends a create request. If the platform answers 409 and the token still matches, " +
+		"the provider adopts the cluster, records its UID and waits for it. An already failed cluster requires `on_create_timeout = \"keep\"`."
+	replace := "If it lists a replace, applying starts with a delete of the cluster held in state. If the delete succeeds, it sends a create request."
+	if _, busy := inFlight[e.state]; busy {
+		replace += " A busy delete cancels the running operation by default." + e.busyNote
+	}
+	if adoptOnly {
+		adopt = "If this plan lists a create for it, applying adopts it, records its UID and state without waiting, and sends no create request."
+		replace = "If it lists a replace, don't apply it. Terraform would delete the cluster before the provider can adopt it."
+	}
+	diags.AddAttributeWarning(path.Root("id"), fmt.Sprintf("The %s %q matches the configured create token", e.kind, e.id),
+		redactDiagnosticText(fmt.Sprintf("The platform reports %s %q as `%s`. Its create token equals the `create_token` this configuration supplied. %s %s",
+			e.kind, e.id, e.state, adopt, replace)))
+}
+
+// warnReplacing passes a plan to create over an object the provider can take for
+// this configuration's, and says what applying it does. A tainted object plans
+// this way, and so does the plan a destroy refreshes with, which the provider
+// can't tell apart, so refusing would block the destroy. Nor can it tell whether
+// this state holds the object at all: a second configuration naming the same id
+// plans the same create.
 func (e existing) warnReplacing(diags *diag.Diagnostics) {
 	notHeld := fmt.Sprintf("If this state doesn't hold it, applying replaces nothing: the create fails with "+
 		"\"already exists\" and nothing is deleted. If another configuration or workspace manages it, choose "+
@@ -143,7 +190,10 @@ func (e existing) warnReplacing(diags *diag.Diagnostics) {
 	keep := fmt.Sprintf("To keep it and wait for it instead, replacing <address> with this resource's address, "+
 		"such as %s.example:\n\n"+
 		"    terraform untaint <address>\n"+
-		"    terraform apply", e.resourceName)
+		"    terraform apply\n\n", e.resourceName)
+	if e.keeps {
+		keep = ""
+	}
 	summary := fmt.Sprintf("The %s %q exists: applying this plan replaces it if this state holds it", e.kind, e.id)
 	does := "applying this plan deletes it and creates it again. An earlier apply may have stopped waiting " +
 		"for it before it finished."
@@ -155,17 +205,15 @@ func (e existing) warnReplacing(diags *diag.Diagnostics) {
 	}
 	diags.AddAttributeWarning(path.Root("id"), summary, redactDiagnosticText(fmt.Sprintf(
 		"The platform reports %s %q as `%s`. %s If this state holds it tainted, as a create that stopped "+
-			"waiting leaves it, %s\n\n%s\n\n%s", e.kind, e.id, e.state, origin, does, keep, notHeld)))
+			"waiting leaves it, %s\n\n%s%s", e.kind, e.id, e.state, origin, does, keep, notHeld)))
 }
 
-// aKindMidSentence is aKind for the middle of a sentence: "an instance group".
 func aKindMidSentence(kind string) string {
 	s := aKind(kind)
 	return strings.ToLower(s[:1]) + s[1:]
 }
 
-// aKind is kind with its indefinite article, capitalized to start a sentence:
-// "A cluster", "An instance group".
+// aKind is kind with its indefinite article, capitalized: "A cluster".
 func aKind(kind string) string {
 	if kind != "" && strings.ContainsRune("aeiou", rune(kind[0])) {
 		return "An " + kind
@@ -177,53 +225,84 @@ func aKind(kind string) string {
 // the word a sentence uses for each.
 var inFlight = map[string]string{creatingState: "created", "updating": "updated"}
 
-// refuseExisting is createGuard for a cluster. One that carries this
-// provider's create token passes with a warning, in any state: a Terraform
-// apply made it, and when it's tainted, the plan to replace it is also the
-// plan a destroy refreshes with. One without a token was made some other way,
-// so the plan is refused: it isn't this configuration's to replace.
-func (r *clusterResource) refuseExisting(ctx context.Context, plan tfsdk.Plan, diags *diag.Diagnostics) {
+// refuseExisting is createGuard for a cluster. One carrying this provider's
+// create token warns for replacement handling, since a Terraform apply made it
+// and a tainted plan to replace it is also the plan a destroy refreshes with. An
+// untagged row matching a dropped object warns too. Any other untagged row gets
+// the durable-token mismatch refusal when configuration supplies a token, or the
+// ownership refusal otherwise.
+func (r *clusterResource) refuseExisting(ctx context.Context, plan tfsdk.Plan, config tfsdk.Config, diags *diag.Diagnostics) {
 	target, id, ok := plannedTarget(ctx, r.meta, plan)
 	if !ok || r.meta == nil || r.meta.Client == nil {
 		return
 	}
-	got, err := r.meta.Client.GetClusterWithResponse(ctx, target.region, target.project, id, nil)
-	if err != nil || got.JSON200 == nil {
-		// A 404 is a create like any other. A read that failed leaves it to
-		// the create, which reads the id back on a 409.
-		if err != nil {
-			tflog.Debug(ctx, "the plan-time read of the cluster failed", map[string]any{"error": redactDiagnosticText(err.Error())})
+	configuredToken := configuredCreateToken(ctx, config, diags)
+	if diags.HasError() {
+		return
+	}
+	var adoptOnly types.Bool
+	var onCreate types.String
+	diags.Append(plan.GetAttribute(ctx, path.Root(adoptOnlyAttribute), &adoptOnly)...)
+	diags.Append(plan.GetAttribute(ctx, path.Root(onCreateTimeoutAttribute), &onCreate)...)
+	if diags.HasError() {
+		return
+	}
+	a := readPlannedCluster(ctx, heldCluster{client: r.meta.Client, target: target, id: id})
+	if !a.accepted() {
+		if a.transport != nil {
+			tflog.Debug(ctx, "the plan-time read of the cluster failed", map[string]any{"error": redactDiagnosticText(a.transport.Error())})
 		}
 		return
 	}
-	state := stateString(got.JSON200.State)
-	token := createTokenOf(presentMap(got.JSON200.Tags)) != ""
+	state := stateString(a.cluster.State)
+	token := createTokenOf(presentMap(a.cluster.Tags))
 	if state == "deleting" || state == "deleted" {
 		return
 	}
 	found := existing{
 		kind: "cluster", resourceName: ResourceName(clusterResourceSuffix), target: target, id: id, state: state,
-		tagged: true,
+		tagged: true, keeps: onCreate.ValueString() == createTimeoutKeeps,
 		busyNote: " With `on_destroy_busy = \"wait\"`, it waits for the operation to finish instead of " +
 			"cancelling it.",
 	}
-	if token {
-		found.warnReplacing(diags)
+	if configuredToken.IsUnknown() {
+		diags.AddAttributeWarning(path.Root("id"), fmt.Sprintf("The create token for cluster %q isn't known at plan time", id),
+			"If this plan lists a create for it, applying requires the original token before it can adopt. If it lists a replace, applying deletes the cluster first.")
 		return
 	}
-	if got.JSON200.Uid != nil && wasDropped(id, got.JSON200.Uid.String()) {
-		found.warnDropped(diags)
+	if matchesCreateToken(configuredToken.ValueString(), token) {
+		found.warnTokenMatch(diags, adoptOnly.ValueBool())
+		return
+	}
+	if adoptOnly.ValueBool() {
+		found.refuseAdopt(diags, token, false)
+		return
+	}
+	if token == "" && a.uid != "" && wasDropped(id, a.uid) {
+		found.warnDropped(diags, configuredToken.IsNull())
+		return
+	}
+	if !configuredToken.IsNull() {
+		if token == "" {
+			found.refuseTokenMismatch(diags)
+		} else {
+			diags.AddAttributeWarning(path.Root("id"), fmt.Sprintf("Cluster %q has a different create token", id),
+				"If this plan lists a create for it, applying refuses to adopt it. If it lists a replace, applying deletes the cluster first. Only apply a replacement if that's what you intend.")
+		}
+		return
+	}
+	if token != "" {
+		found.warnReplacing(diags)
 		return
 	}
 	found.refuse(diags)
 }
 
-// refuseExisting is createGuard for an instance group. An instance group has
-// no tags to carry a create token, so it passes on its state alone, with a
-// warning: refusing one would block the destroy of a tainted group. A group
-// this state doesn't hold fails at apply instead, by the create's 409, and
-// nothing is deleted first.
-func (r *instanceGroupResource) refuseExisting(ctx context.Context, plan tfsdk.Plan, diags *diag.Diagnostics) {
+// refuseExisting is createGuard for an instance group. It has no tags to carry a
+// create token, so it passes on its state alone, since refusing one would block
+// the destroy of a tainted group. A group this state doesn't hold fails at apply
+// instead, by the create's 409, and nothing is deleted first.
+func (r *instanceGroupResource) refuseExisting(ctx context.Context, plan tfsdk.Plan, _ tfsdk.Config, diags *diag.Diagnostics) {
 	target, id, ok := plannedTarget(ctx, r.meta, plan)
 	if !ok || r.meta == nil || r.meta.Client == nil {
 		return
@@ -245,17 +324,17 @@ func (r *instanceGroupResource) refuseExisting(ctx context.Context, plan tfsdk.P
 	}.warnReplacing(diags)
 }
 
-// ownedBy is what a plan-time read found the platform holds under an id:
-// the value of the attribute that says the platform owns it, and the id to
-// import it by. ok is false for an object the tenant owns, none, or a read
-// that failed, which leaves it to the create as before.
+// ownedBy is what a plan-time read found the platform holds under an id: the
+// value of the attribute that says the platform owns it, and the id to import it
+// by. ok is false for an object the tenant owns, none, or a read that failed,
+// which leaves it to the create as before.
 type ownedBy func(ctx context.Context, target clusterTarget, id string) (owner, importID string, ok bool)
 
-// refuseOwnedCreate fails a plan to create an object the platform holds under
-// the configured id and owns. `terraform apply -replace` plans one for an
-// object this state holds, and applying it would drop the object from state
-// (forgetPlatformOwned), then fail the create on the taken id. A
-// configuration that names one this state doesn't hold fails the same create.
+// refuseOwnedCreate fails a plan to create an object the platform holds under the
+// configured id and owns. `terraform apply -replace` plans one for an object this
+// state holds, and applying it would drop the object from state
+// (forgetPlatformOwned), then fail the create on the taken id. A configuration
+// naming one this state doesn't hold fails the same create.
 func refuseOwnedCreate(ctx context.Context, meta *Meta, kind, resourceName, attribute string, read ownedBy,
 	req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse) {
 	if !req.State.Raw.IsNull() || resp.Plan.Raw.IsNull() || meta == nil || meta.Client == nil {

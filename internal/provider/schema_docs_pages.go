@@ -8,30 +8,28 @@ import (
 	"strings"
 )
 
-// Page sections the schema can't carry: a Timeouts section on every page
-// whose surface has a timeouts block, and a Related section on every page.
+// Page sections the schema can't carry: a Timeouts section on every page whose
+// surface has a timeouts block, and a Related section on every page.
 //
-// The documentation generator renders a schema's description above the
-// examples and its attributes below them, and has nowhere for either of
-// these. internal/tools/docsections writes them into the generated pages from
-// PageSections, after the generator runs, so they come from the same code as
-// everything else on the page and `make docs-check` sees them go stale.
+// The documentation generator has nowhere for either. internal/tools/docsections
+// writes them into the generated pages from PageSections after the generator
+// runs, so they come from the same code as everything else on the page and
+// `make docs-check` sees them go stale.
 
 // relatedLink is one entry in a page's Related section.
 type relatedLink struct {
 	// page is the target's page path, as on docSurface: "resources/network".
 	page string
-	// why says what the target is to this surface, as a clause after the
-	// link: "the network the subnet is allocated in."
+	// why says what the target is to this surface, as a clause after the link:
+	// "the network the subnet is allocated in."
 	why string
 }
 
-// relatedPages are the links a reader of one page wants and that the names
-// alone don't give. A resource's data source and list resource of the same
-// name, and a data source's singular or plural sibling, are linked without
-// being listed here
-// (counterpartLinks). TestEveryPageLinksItsRelated fails on a surface with no
-// link at all, and on a link to a page nothing registers.
+// relatedPages are the links a reader of one page wants that the names alone
+// don't give. A resource's data source and list resource of the same name, and
+// a data source's singular or plural sibling, are linked without being listed
+// here (counterpartLinks). TestEveryPageLinksItsRelated fails on a surface with
+// no link at all, and on a link to a page nothing registers.
 var relatedPages = map[string][]relatedLink{
 	"resources/kubernetes_cluster": {
 		{"data-sources/cluster_types", "lists the ClusterTypes whose `self_link` `cluster_type` takes."},
@@ -223,9 +221,7 @@ var relatedPages = map[string][]relatedLink{
 	},
 }
 
-// counterpartLinks are the links the names give: a resource and the data
-// source and list resource of the same name, and a data source and its
-// singular or plural.
+// counterpartLinks are the links the names give.
 func counterpartLinks(page string, registered map[string]docSurface) []relatedLink {
 	dir, short, _ := strings.Cut(page, "/")
 	var out []relatedLink
@@ -246,11 +242,19 @@ func counterpartLinks(page string, registered map[string]docSurface) []relatedLi
 			out = append(out, relatedLink{"resources/" + short, "manages one."})
 		}
 		if _, ok := registered["data-sources/"+short+"s"]; ok {
-			out = append(out, relatedLink{"data-sources/" + short + "s", "lists every one."})
+			lists := "lists every one."
+			if short == clusterDataSourceSuffix {
+				// The recovery lookup, not a list.
+				lists = "finds one by exact id, or none, for adopt-only recovery."
+			}
+			out = append(out, relatedLink{"data-sources/" + short + "s", lists})
 		}
 		if singular, ok := strings.CutSuffix(short, "s"); ok {
 			if _, ok := registered["data-sources/"+singular]; ok {
 				out = append(out, relatedLink{"data-sources/" + singular, "reads one by id."})
+			}
+			if _, ok := registered["resources/"+singular]; ok && singular == clusterDataSourceSuffix {
+				out = append(out, relatedLink{"resources/" + singular, "adopts what this finds, with `adopt_only`."})
 			}
 		}
 	}
@@ -282,9 +286,9 @@ func kindOfPage(page string) string {
 	return ""
 }
 
-// PageSections is what internal/tools/docsections adds to each generated
-// page, keyed by the page's path under docs/ without ".md". Each value is
-// markdown made of whole `## ` sections.
+// PageSections is what internal/tools/docsections adds to each generated page,
+// keyed by the page's path under docs/ without ".md". Each value is markdown
+// made of whole `## ` sections.
 func PageSections(ctx context.Context) map[string]string {
 	all := docSurfaces(ctx)
 	registered := map[string]docSurface{}
@@ -320,8 +324,8 @@ func PageSections(ctx context.Context) map[string]string {
 // timeoutOrder is the order a reader expects the operations in.
 var timeoutOrder = []string{"create", "read", "update", "delete", "open", "invoke"}
 
-// timeoutOperationsOf lists the operations a surface's timeouts block takes,
-// read from the block itself.
+// timeoutOperationsOf reads a surface's operations from the timeouts block it
+// declares, so the list can't drift from the schema.
 func timeoutOperationsOf(s docSurface) []string {
 	if !s.blocks.IsValid() || s.blocks.Kind() != reflect.Map || s.blocks.IsNil() {
 		return nil
@@ -343,7 +347,7 @@ func timeoutOperationsOf(s docSurface) []string {
 	return ops
 }
 
-// longTimeoutOperations are the operations of a surface whose default is
+// longTimeoutOperations are the operations whose default is
 // DefaultLongOperationTimeout, read from the block hardwareTimeouts made.
 func longTimeoutOperations(s docSurface) map[string]bool {
 	if !s.blocks.IsValid() || s.blocks.Kind() != reflect.Map || s.blocks.IsNil() {
@@ -406,9 +410,13 @@ func timeoutsSection(s docSurface) string {
 	if s.kind == "resource" && slices.Contains(ops, "create") {
 		b.WriteString("A wait that runs out, or a run that is interrupted, stops nothing on the platform. " +
 			"A create that stops waiting fails, and Terraform taints the object: run `terraform untaint` on it " +
-			"and then `terraform apply`, which waits for the same object. A delete that stops waiting fails " +
-			"and stays in state, and the next `terraform destroy` waits for the same delete without sending " +
-			"another.\n\n")
+			"and then `terraform apply`, which waits for the same object. ")
+		if s.name == ResourceName(clusterResourceSuffix) {
+			b.WriteString("`on_create_timeout` and `create_token` change that for a cluster, as their " +
+				"descriptions say. ")
+		}
+		b.WriteString("A delete that stops waiting fails and stays in state, and the next `terraform destroy` " +
+			"waits for the same delete without sending another.\n\n")
 	}
 	block, indent := "resource", "  "
 	switch s.kind {
