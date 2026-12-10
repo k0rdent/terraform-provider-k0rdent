@@ -13,7 +13,6 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema"
 	"github.com/hashicorp/terraform-plugin-framework/schema/validator"
-	"github.com/hashicorp/terraform-plugin-framework/tfsdk"
 	"github.com/hashicorp/terraform-plugin-framework/types"
 
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent"
@@ -66,25 +65,16 @@ func onFailedSchemaAttribute() schema.StringAttribute {
 		Optional:   true,
 		Validators: []validator.String{stringvalidator.OneOf(failedWaits, failedKept)},
 		MarkdownDescription: "What a plan does with a cluster the platform reports `failed`. `wait`, the " +
-			"default when unset, plans replacement if a create used `on_create_timeout = \"keep\"`, waited " +
-			"through the provisional failure window, and the same UID and create execution still report `failed` with an unchanged operation completion time. " +
-			"Otherwise `wait` plans an update and warns with the platform's reason: the apply waits " +
+			"default when unset, plans an update and warns with the platform's reason: the apply waits " +
 			"up to " + shortDuration(DefaultProvisionalFailureWindow) + " for the platform to bring the " +
-			"cluster back to `active`, and fails, deleting nothing, if it doesn't. That time counts from when the " +
-			"operation that failed the cluster completed, by the platform's clock, so a cluster that failed " +
-			"longer ago fails the apply at its first read. A create kept after a " +
-			"timeout or an unconfirmed read that the platform then failed under its own operation is the " +
-			"exception: that apply waits until the cluster has stayed `failed` for the window, counted from " +
-			"its operation's completion time, and then records the failed create and deletes nothing, and the " +
-			"next plan calls for replacement. An apply whose `timeouts.create` ends first deletes nothing, and " +
-			"a same-configuration plan tries again. `keep` warns and plans " +
+			"cluster back to `active`, and fails, deleting nothing, if it doesn't. `keep` warns and plans " +
 			"nothing, for a cluster you keep as it is, such as one whose upgrade failed: the platform " +
 			"doesn't scale or upgrade a `failed` cluster, though its `tags`, `display_name` and " +
 			"`description` can still change. With either value, an apply that pins another version of " +
 			"its ClusterType fails, changing nothing on the cluster, until `cluster_type` is set back to " +
 			"the version in `cluster_type_resolved`, as `cluster_type` says. The plan only warns, so " +
-			"`terraform destroy` still works. A different execution or completion time, or a missing execution ID or completion time, prevents replacement. An adopt-only " +
-			"plan doesn't replace a failed create. A cluster left `failed` by the `" +
+			"`terraform destroy` still " +
+			"works. A cluster left `failed` by the `" +
 			ResourceName(clusterCancelOperationActionSuffix) + "` action plans nothing either way.\n\n" +
 			"Never sent to the platform.",
 	}
@@ -156,7 +146,7 @@ func waitsOnFailed(onFailed types.String, f failedRead) bool {
 // planFailed warns about a cluster the refresh read `failed`, and plans the
 // update that waits for it unless it's kept or cancelled. It runs from
 // ModifyPlan next to planResume, before the check for a plan with no change.
-func (r *clusterResource) planFailed(ctx context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse, window time.Duration) {
+func planFailed(ctx context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse, window time.Duration) {
 	if req.State.Raw.IsNull() || resp.Plan.Raw.IsNull() || priorState(ctx, req.State) != failedState {
 		return
 	}
@@ -167,42 +157,15 @@ func (r *clusterResource) planFailed(ctx context.Context, req resource.ModifyPla
 		return
 	}
 	f := lastFailed(ctx, req.Private)
-	kept := onFailed.ValueString() == failedKept
-	if !kept && !onFailed.IsUnknown() && r.planFailedCreateReplacement(ctx, req, resp) {
-		return
-	}
-	var onCreateTimeout types.String
-	resp.Diagnostics.Append(resp.Plan.GetAttribute(ctx, path.Root(onCreateTimeoutAttribute), &onCreateTimeout)...)
 	waits := waitsOnFailed(onFailed, f)
-	warnFailed(&resp.Diagnostics, id.ValueString(), f, kept, waits && r.pendingCreateFailed(ctx, req), window,
-		recoversUnattended(ctx, req.Private, onCreateTimeout))
+	warnFailed(&resp.Diagnostics, id.ValueString(), f, onFailed.ValueString() == failedKept, window)
 	if waits {
 		planWaitOn(ctx, req, resp, failedState)
 	}
 }
 
-// pendingCreateFailed reports whether a fresh read finds the kept create's
-// own operation `failed`, which the apply records so the next plan replaces.
-func (r *clusterResource) pendingCreateFailed(ctx context.Context, req resource.ModifyPlanRequest) bool {
-	pending := pendingCreateOf(ctx, req.Private)
-	if pending.missing() || pending.UID != heldUID(ctx, req.Private) || r.meta == nil || r.meta.Client == nil {
-		return false
-	}
-	target, id, ok := plannedTarget(ctx, r.meta, tfsdk.Plan(req.State))
-	if !ok {
-		return false
-	}
-	got, _, _, err := r.reader(target, id)(ctx)
-	if err != nil || got == nil {
-		return false
-	}
-	now := snapshotOfCluster(*got)
-	return failedCreateMark{UID: pending.UID, Execution: pending.Execution, CompletedAt: now.completed}.matches(now)
-}
-
-// warnFailed is the plan's warning for a cluster read `failed`. createFailed
-// says the kept create's own operation failed, which replaces on its own.
-func warnFailed(diags *diag.Diagnostics, id string, f failedRead, kept, createFailed bool, window time.Duration, keepsCreates bool) {
+// warnFailed is the plan's warning for a cluster read `failed`.
+func warnFailed(diags *diag.Diagnostics, id string, f failedRead, kept bool, window time.Duration) {
 	summary := fmt.Sprintf("Cluster %q is failed", id)
 	limits := "The platform doesn't scale or upgrade a `failed` cluster, though its `tags`, " +
 		"`display_name` and `description` can still change."
@@ -213,37 +176,17 @@ func warnFailed(diags *diag.Diagnostics, id string, f failedRead, kept, createFa
 		what = "That's what cancelling its operation leaves, so the plan doesn't change it. " + limits
 	case kept:
 		what = "`on_failed` is `keep`, so the plan doesn't change it. " + limits
-	case createFailed:
-		what = fmt.Sprintf("Its create didn't finish, and the platform can still bring it back to "+
-			"`active` on its own, so the plan updates it: `terraform apply` waits until it has stayed "+
-			"`failed` for %s after its operation completed, and passes if it comes back. If it stays "+
-			"`failed` that long, the apply records that its create failed and deletes nothing, and the next "+
-			"plan replaces the cluster. If the create timeout ends first, nothing is deleted and the next "+
-			"plan tries again.", shortDuration(window))
 	default:
 		what = fmt.Sprintf("Its last change didn't finish, and the platform can still bring it back to "+
 			"`active` on its own, so the plan updates it: `terraform apply` waits up to %s and passes if "+
 			"it comes back. If it doesn't, the apply fails and nothing is deleted.", shortDuration(window))
 	}
-	detail := fmt.Sprintf("The platform reports the cluster `failed`%s. %s", f.Detail, what)
-	if !createFailed {
-		detail += " " + failedAdvice(keepsCreates)
-	}
+	detail := fmt.Sprintf("The platform reports the cluster `failed`%s. %s %s", f.Detail, what,
+		replaceAdvice("cluster", ResourceName(clusterResourceSuffix)))
 	if f.waits() && !kept {
 		detail += " To keep the cluster as it is, and plan no change for it, set `on_failed = \"keep\"`."
 	}
 	diags.AddWarning(summary, redactDiagnosticText(detail))
-}
-
-// failedAdvice is the way to create a failed cluster again. A configuration
-// that keeps creates, such as an unattended pipeline, is never told to run
-// `-replace`, and replacement there needs proof its own create failed.
-func failedAdvice(keepsCreates bool) string {
-	if keepsCreates {
-		return "The provider plans no replacement without proof that this cluster's own create failed, so " +
-			"the next plan with the same configuration waits on it again. A destroy removes the cluster."
-	}
-	return replaceAdvice("cluster", ResourceName(clusterResourceSuffix))
 }
 
 // replaceAdvice is the way out of a failed object: create it again, or
