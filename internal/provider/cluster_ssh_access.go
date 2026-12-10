@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"maps"
 	"net/http"
-	"reflect"
 	"slices"
 
 	"github.com/hashicorp/terraform-plugin-framework/attr"
@@ -36,29 +35,20 @@ import (
 // older version, has no such value. There a changed value is recorded in
 // place, sends nothing, and the plan says the nodes keep the users they have.
 
-// sshAccessRecordedKey is the private state key set once the cluster's
-// `ssh_access` in state is what its nodes carry: on a create, and on every
-// read that got the users from the platform.
-const sshAccessRecordedKey = "ssh_access_recorded"
+// sshAccessRecordedKey is set once the cluster's `ssh_access` in state is what
+// its nodes carry: on a create, and on every read that got the users from the
+// platform.
+var sshAccessRecordedKey = privateKey[bool]{"ssh_access_recorded", "the recorded SSH access"}
 
-// recordSSHAccess marks the cluster's `ssh_access` in state as what its nodes
-// carry. Terraform always hands a create and a read their private state. A
-// test that calls one directly may not, and there's nothing to record into.
 func recordSSHAccess(ctx context.Context, private privateWriter) diag.Diagnostics {
-	if v := reflect.ValueOf(private); !v.IsValid() || (v.Kind() == reflect.Pointer && v.IsNil()) {
-		return nil
-	}
-	return private.SetKey(ctx, sshAccessRecordedKey, []byte("true"))
+	return sshAccessRecordedKey.set(ctx, private, true)
 }
 
 // sshAccessRecorded reports whether state's `ssh_access` is what the nodes
 // carry.
 func sshAccessRecorded(ctx context.Context, private privateState) bool {
-	if v := reflect.ValueOf(private); !v.IsValid() || (v.Kind() == reflect.Pointer && v.IsNil()) {
-		return false
-	}
-	raw, diags := private.GetKey(ctx, sshAccessRecordedKey)
-	return !diags.HasError() && string(raw) == "true"
+	recorded, _ := sshAccessRecordedKey.get(ctx, private)
+	return recorded
 }
 
 // noSSHUsers is a set with no users in it: null or empty.
@@ -153,11 +143,7 @@ func (r *clusterResource) readSSHAccess(ctx context.Context, target clusterTarge
 		return clusterSSHAccessState(prior), false, nil
 	}
 	var failed, diags diag.Diagnostics
-	var httpResp *http.Response
-	var body []byte
-	if got != nil {
-		httpResp, body = got.HTTPResponse, got.Body
-	}
+	httpResp, body := got.HTTPResult()
 	addAPIError(&failed, "read the cluster's SSH access", httpResp, body, err)
 	for _, d := range failed.Errors() {
 		diags.AddWarning(d.Summary(), d.Detail()+"\n\nState keeps the `ssh_access` it held. A read that "+
@@ -217,8 +203,8 @@ func replaceOnChangedKeys(ctx context.Context, req resource.ModifyPlanRequest, r
 		return
 	}
 	// The marker is a plan's, for its own apply: none carries over.
-	if was, d := req.Private.GetKey(ctx, sshKeysBlockedKey); !d.HasError() && len(was) > 0 {
-		resp.Diagnostics.Append(resp.Private.SetKey(ctx, sshKeysBlockedKey, nil)...)
+	if _, held := sshKeysBlockedKey.get(ctx, req.Private); held {
+		resp.Diagnostics.Append(sshKeysBlockedKey.clear(ctx, resp.Private)...)
 	}
 	held := loadFingerprints(ctx, req.Private)
 	text := usersWithConfiguredKeys(ctx, req.Config)

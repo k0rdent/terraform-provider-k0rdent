@@ -113,7 +113,7 @@ func protocolCreateRecord(t *testing.T, raw []byte) createRecord {
 		t.Fatal(err)
 	}
 	var record createRecord
-	if raw := private[createRecordKey]; len(raw) != 0 {
+	if raw := private[createRecordKey.name]; len(raw) != 0 {
 		if err := json.Unmarshal(raw, &record); err != nil {
 			t.Fatal(err)
 		}
@@ -142,7 +142,7 @@ func TestCreateRecord(t *testing.T) {
 			t.Errorf("UID %q: record = %+v, want %+v", tc.held, got, tc.want)
 		}
 	}
-	raw, _ := private.GetKey(ctx, createRecordKey)
+	raw, _ := private.GetKey(ctx, createRecordKey.name)
 	if len(private) != 1 || strings.Contains(string(raw), "durable-token") || record.TagDigest != tokenDigest("durable-token") {
 		t.Errorf("private record didn't store only the digest: %s", raw)
 	}

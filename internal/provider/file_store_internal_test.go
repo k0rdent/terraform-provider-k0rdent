@@ -783,7 +783,7 @@ func freshPrivate[T any](t *testing.T, field *T, marker map[string]string) {
 	if !ok {
 		t.Fatal("private state cannot be written")
 	}
-	if d := w.SetKey(context.Background(), refusedDriftKey, raw); d.HasError() {
+	if d := w.SetKey(context.Background(), refusedDriftKey.name, raw); d.HasError() {
 		t.Fatal(d)
 	}
 }
@@ -795,12 +795,7 @@ func refusedIn(t *testing.T, private any) refusedResends {
 	if !ok {
 		t.Fatal("private state cannot be read")
 	}
-	var diags diag.Diagnostics
-	got := readRefused(context.Background(), p, &diags)
-	if diags.HasError() {
-		t.Fatal(diags)
-	}
-	return got
+	return readRefused(context.Background(), p)
 }
 
 // driftedStatus is a `consumer_status` map with one drifted group and the
@@ -1007,4 +1002,52 @@ func TestFileStoreUpdateReportsTheRetrysOwnRefusal(t *testing.T) {
 	if got := refusedIn(t, resp.Private); len(got) != 0 {
 		t.Errorf("remembered %v from a 422 nobody showed was the re-send's", got)
 	}
+}
+
+// A lower capacity is refused as a shrink only when the plan keeps the store.
+// A plan that replaces it makes a new store, at any size, whether the
+// replacement comes from an attribute's own rule or from the scope.
+func TestALowerCapacityOnAReplacementIsNoShrink(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		also    map[string]tftypes.Value
+		refused bool
+	}{
+		{"alone", nil, true},
+		{"with a new share_type", map[string]tftypes.Value{"share_type": str("high-speed")}, false},
+		{"with a new id", map[string]tftypes.Value{"id": str("fs2")}, false},
+		{"with a new project", map[string]tftypes.Value{"project": str("another")}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			platform, run := resumableRun(t, "file store")
+			platform.createState = "active"
+			null := tftypes.NewValue(run.obj, nil)
+			created := run.apply(context.Background(), null, run.plan(null, nil))
+			if errs := diagnosticErrors(created.diags); len(errs) > 0 {
+				t.Fatalf("the create failed: %v", errs)
+			}
+			change := map[string]tftypes.Value{"capacity_gib": tftypes.NewValue(tftypes.Number, 50)}
+			for k, v := range tc.also {
+				change[k] = v
+			}
+			run.config = withValues(t, run.config, change)
+			_, errs := run.tryPlan(created.state, created.private)
+			shrink := strings.Contains(strings.Join(errs, "\n"), "A file store cannot be shrunk")
+			if shrink != tc.refused {
+				t.Errorf("refused as a shrink: %v, want %v. Errors: %v", shrink, tc.refused, errs)
+			}
+		})
+	}
+}
+
+func withValues(t *testing.T, config tftypes.Value, set map[string]tftypes.Value) tftypes.Value {
+	t.Helper()
+	var attrs map[string]tftypes.Value
+	if err := config.As(&attrs); err != nil {
+		t.Fatal(err)
+	}
+	for k, v := range set {
+		attrs[k] = v
+	}
+	return tftypes.NewValue(config.Type(), attrs)
 }

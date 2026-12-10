@@ -112,9 +112,12 @@ func runOperation(t *testing.T, r resource.Resource, values map[string]tftypes.V
 	case "resume":
 		values["state"] = str("creating")
 		raw, _ = testValue(t, r, values)
+		// As planResume plans it: `state` unknown, the rest as last read.
+		planned, _ := testValue(t, r, with(values, map[string]tftypes.Value{
+			"state": tftypes.NewValue(tftypes.String, tftypes.UnknownValue)}))
 		resp := resource.UpdateResponse{State: tfsdk.State{Raw: raw, Schema: s.Schema}}
 		r.Update(ctx, resource.UpdateRequest{State: tfsdk.State{Raw: raw, Schema: s.Schema},
-			Plan: tfsdk.Plan{Raw: raw, Schema: s.Schema}}, &resp)
+			Plan: tfsdk.Plan{Raw: planned, Schema: s.Schema}}, &resp)
 		return resp.Diagnostics
 	default:
 		resp := resource.DeleteResponse{State: tfsdk.State{Raw: raw, Schema: s.Schema}}

@@ -47,30 +47,22 @@ func storageCeilingAttribute() schema.Int64Attribute {
 			k0rdent.ClusterStorageCeilingGiBMinimum, k0rdent.ClusterStorageCeilingGiBMaximum)},
 		PlanModifiers: []planmodifier.Int64{
 			int64planmodifier.UseStateForUnknown(),
-			neverLowered{},
+			neverLowered{"The storage ceiling can be raised and never lowered."},
 		},
 	}
 }
 
 // neverLowered refuses a plan that lowers the ceiling. Replacing the cluster
 // instead would destroy its workloads over a quota number, so the plan stops.
-type neverLowered struct{}
-
-func (neverLowered) Description(context.Context) string {
-	return "The storage ceiling can be raised and never lowered."
-}
-
-func (n neverLowered) MarkdownDescription(ctx context.Context) string { return n.Description(ctx) }
+type neverLowered struct{ described }
 
 func (neverLowered) PlanModifyInt64(ctx context.Context, req planmodifier.Int64Request, resp *planmodifier.Int64Response) {
 	if isAdoptOnly(ctx, req.Config) {
 		return
 	}
-	from, to := req.StateValue, resp.PlanValue
-	if from.IsNull() || from.IsUnknown() || to.IsNull() || to.IsUnknown() || to.ValueInt64() >= from.ValueInt64() {
-		return
+	if from, to := req.StateValue, resp.PlanValue; lowered(from, to) {
+		addLoweredCeilingError(&resp.Diagnostics, from.ValueInt64(), to.ValueInt64())
 	}
-	addLoweredCeilingError(&resp.Diagnostics, from.ValueInt64(), to.ValueInt64())
 }
 
 // Local: decided from state and the plan, at plan time or, for a value the plan
@@ -84,12 +76,15 @@ func addLoweredCeilingError(diags *diag.Diagnostics, from, to int64) {
 
 // neverLowered catches a known value at plan time, and this catches one that was
 // unknown there.
-func storageLowered(plan, state clusterModel) (from, to int64, lowered bool) {
-	p, s := plan.StorageCeilingGiB, state.StorageCeilingGiB
-	if p.IsNull() || p.IsUnknown() || s.IsNull() || s.IsUnknown() {
-		return 0, 0, false
-	}
-	return s.ValueInt64(), p.ValueInt64(), p.ValueInt64() < s.ValueInt64()
+func storageLowered(plan, state clusterModel) (from, to int64, down bool) {
+	s, p := state.StorageCeilingGiB, plan.StorageCeilingGiB
+	return s.ValueInt64(), p.ValueInt64(), lowered(s, p)
+}
+
+// lowered is a size that goes down, when both values are known: the one
+// change the cluster's storage ceiling and a file store's capacity refuse.
+func lowered(from, to types.Int64) bool {
+	return !from.IsNull() && !from.IsUnknown() && !to.IsNull() && !to.IsUnknown() && to.ValueInt64() < from.ValueInt64()
 }
 
 // storageRequest is the ceiling as a request body carries it, nil for none.

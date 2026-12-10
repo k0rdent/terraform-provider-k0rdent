@@ -137,19 +137,19 @@ func (e *clusterKubeconfigEphemeral) Schema(ctx context.Context, _ ephemeral.Sch
 			"cluster_id": schema.StringAttribute{
 				Required:            true,
 				MarkdownDescription: "The cluster to fetch a kubeconfig for.",
-				Validators:          []validator.String{urlSafeIdentifier{}},
+				Validators:          []validator.String{urlSafeIdentifier},
 			},
 			// A cluster can be created outside the provider's scope, so the
 			// credential has to be reachable there too.
 			"region": schema.StringAttribute{
 				Optional:            true,
 				MarkdownDescription: "Region the cluster is in. Defaults to the provider's `region`.",
-				Validators:          []validator.String{urlSafeIdentifier{}},
+				Validators:          []validator.String{urlSafeIdentifier},
 			},
 			"project": schema.StringAttribute{
 				Optional:            true,
 				MarkdownDescription: "Project the cluster is in. Defaults to the provider's `project`.",
-				Validators:          []validator.String{urlSafeIdentifier{}},
+				Validators:          []validator.String{urlSafeIdentifier},
 			},
 			"relay": schema.BoolAttribute{
 				Optional: true,

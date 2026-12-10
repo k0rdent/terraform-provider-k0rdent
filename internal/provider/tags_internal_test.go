@@ -617,6 +617,38 @@ func TestAPeeringKeepsItsTagsUnlessReplaced(t *testing.T) {
 	}
 }
 
+// A kind the provider's defaults don't reach plans the tags_all it holds,
+// even from a plan that left it unknown, and says the defaults would differ.
+func TestTagsAllTheDefaultsDontReachIsHeld(t *testing.T) {
+	unknown := tftypes.NewValue(tftypes.Map{ElementType: tftypes.String}, tftypes.UnknownValue)
+	for _, tc := range []struct {
+		name  string
+		r     resource.Resource
+		prior map[string]tftypes.Value
+	}{
+		{"a VPC peering", &vpcPeeringResource{meta: taggedMeta(map[string]string{"owner": "new"})},
+			map[string]tftypes.Value{"vpc": str("v"), "remote_vpc": str("/remote")}},
+		{"a platform-owned network", &networkResource{meta: taggedMeta(map[string]string{"owner": "new"})},
+			map[string]tftypes.Value{"cluster_id": str("c1")}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			prior := with(tc.prior, map[string]tftypes.Value{
+				"id": str("x1"), "region": str("r"), "project": str("p"),
+				"tags":           tfTags(nil),
+				tagsAllAttribute: tfTags(map[string]string{"owner": "old"}),
+			})
+			resp := planOf(t, tc.r, prior, with(prior, map[string]tftypes.Value{tagsAllAttribute: unknown}))
+			if resp.Diagnostics.HasError() {
+				t.Fatal(resp.Diagnostics)
+			}
+			wantTags(t, "tags_all", plannedTagsAll(t, resp), map[string]string{"owner": "old"})
+			if w := resp.Diagnostics.Warnings(); len(w) != 1 || !strings.Contains(w[0].Detail(), `owner = "new"`) {
+				t.Errorf("warnings = %v, want one naming the defaults it doesn't apply", w)
+			}
+		})
+	}
+}
+
 // Configure takes default_tags whether or not it's known yet, and refuses the
 // create token's key.
 func TestConfigureReadsDefaultTags(t *testing.T) {

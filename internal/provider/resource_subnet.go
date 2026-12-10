@@ -38,7 +38,7 @@ var (
 const subnetResourceSuffix = "subnet"
 
 func newSubnetResource() resource.Resource {
-	return guardReplacements(&subnetResource{}, subnetTenantState)
+	return &subnetResource{}
 }
 
 type subnetResource struct {
@@ -63,6 +63,7 @@ type subnetModel struct {
 	SelfLink        types.String   `tfsdk:"self_link"`
 	ClusterID       types.String   `tfsdk:"cluster_id"`
 	Timeouts        timeouts.Value `tfsdk:"timeouts"`
+	AllowReplace    types.Bool     `tfsdk:"allow_replace"`
 
 	// uid is the platform's uid for the subnet read, which own_object.go
 	// keeps in private state. Not an attribute.
@@ -139,7 +140,7 @@ func (r *subnetResource) Schema(ctx context.Context, _ resource.SchemaRequest, r
 				MarkdownDescription: "Id of the parent `" + ResourceName(networkResourceSuffix) +
 					"`. A subnet cannot move between networks.",
 				PlanModifiers: replaceString,
-				Validators:    []validator.String{urlSafeIdentifier{}},
+				Validators:    []validator.String{urlSafeIdentifier},
 			},
 			"address_pool": schema.StringAttribute{
 				Required: true,
@@ -250,6 +251,7 @@ func (r *subnetResource) Schema(ctx context.Context, _ resource.SchemaRequest, r
 			},
 		},
 	}
+	declareReplacementGuard(&resp.Schema, subnetTenantState)
 }
 
 func (r *subnetResource) Configure(_ context.Context, req resource.ConfigureRequest, resp *resource.ConfigureResponse) {
@@ -257,6 +259,7 @@ func (r *subnetResource) Configure(_ context.Context, req resource.ConfigureRequ
 }
 
 func (r *subnetResource) ModifyPlan(ctx context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse) {
+	defer guardPlan(ctx, r, subnetTenantState, req, resp)
 	modifyScopePlan(ctx, r.meta, req, resp)
 	refusePlatformOwned(ctx, "cluster_id", "", nil, req, resp) // its update sends nothing
 	refuseOwnedCreate(ctx, r.meta, "subnet", ResourceName(subnetResourceSuffix), "cluster_id",
@@ -283,6 +286,7 @@ func (r *subnetResource) ModifyPlan(ctx context.Context, req resource.ModifyPlan
 }
 
 func (r *subnetResource) Create(ctx context.Context, req resource.CreateRequest, resp *resource.CreateResponse) {
+	defer recordOptIn(ctx, req.Plan, &resp.State, &resp.Diagnostics)
 	defer syncIdentity(ctx, r.meta, resp.Identity, &resp.Diagnostics, &resp.State)
 	var plan subnetModel
 	resp.Diagnostics.Append(req.Plan.Get(ctx, &plan)...)
@@ -367,30 +371,8 @@ func (r *subnetResource) Create(ctx context.Context, req resource.CreateRequest,
 }
 
 func (r *subnetResource) Read(ctx context.Context, req resource.ReadRequest, resp *resource.ReadResponse) {
-	defer syncIdentity(ctx, r.meta, resp.Identity, &resp.Diagnostics, &resp.State, &req.State)
-	var prior subnetModel
-	resp.Diagnostics.Append(req.State.Get(ctx, &prior)...)
-	if resp.Diagnostics.HasError() {
-		return
-	}
-	target, ok := resolveScope(r.meta, prior.Region, prior.Project, &resp.Diagnostics)
-	if !ok {
-		return
-	}
-
-	state, found, diags := r.read(ctx, target, prior.Network.ValueString(), prior.ID.ValueString(), prior)
-	resp.Diagnostics.Append(diags...)
-	if resp.Diagnostics.HasError() {
-		return
-	}
-	if !found {
-		resp.State.RemoveResource(ctx)
-		return
-	}
-	if !refreshedOwnObject(ctx, req.Private, resp, "subnet", prior.ID.ValueString(), state.uid) {
-		return
-	}
-	resp.Diagnostics.Append(resp.State.Set(ctx, &state)...)
+	defer recordOptIn(ctx, req.State, &resp.State, &resp.Diagnostics)
+	r.ops().Read(ctx, req, resp)
 }
 
 // Update makes no request: the API has none. What reaches here is a new
@@ -398,6 +380,10 @@ func (r *subnetResource) Read(ctx context.Context, req resource.ReadRequest, res
 // writing to state.
 func (r *subnetResource) Update(ctx context.Context, req resource.UpdateRequest, resp *resource.UpdateResponse) {
 	defer syncIdentity(ctx, r.meta, resp.Identity, &resp.Diagnostics, &resp.State)
+	defer recordUpdatedOptIn(ctx, req, resp)
+	if onlyOptIn(req) {
+		return
+	}
 	var plan, state subnetModel
 	resp.Diagnostics.Append(req.Plan.Get(ctx, &plan)...)
 	resp.Diagnostics.Append(req.State.Get(ctx, &state)...)
@@ -408,46 +394,18 @@ func (r *subnetResource) Update(ctx context.Context, req resource.UpdateRequest,
 	if !ok {
 		return
 	}
-	id, network := state.ID.ValueString(), state.Network.ValueString()
-	if (resumable[subnetModel]{
-		kind: "subnet", resourceName: ResourceName(subnetResourceSuffix),
-		timeout: plan.Timeouts.Create, fallback: subnetStates.timeout(r.meta.Wait),
-		wait: func(ctx context.Context) error { return r.waitForSettled(ctx, target, network, id) },
-		read: func(ctx context.Context) (subnetModel, bool, diag.Diagnostics) {
-			return r.read(ctx, target, network, id, plan)
-		},
-	}).resume(ctx, req, resp) {
+	o, what := r.ops(), "the subnet's CIDR to be allocated"
+	if o.resume(ctx, target, plan, state, what, req, resp) {
 		return
 	}
 	if state.State.ValueString() == creatingState {
 		// Imported mid-create with a value to record: wait as a resume would.
-		if err := r.waitForSettled(ctx, target, network, id); err != nil {
+		if err := o.wait(ctx, target, state, what); err != nil {
 			addWaitError(&resp.Diagnostics, "The subnet did not finish provisioning", err)
 			return
 		}
 	}
-	next, found, diags, err := settledRead(ctx, plan.State, subnetStates.settle,
-		func(ctx context.Context) (subnetModel, bool, diag.Diagnostics) {
-			return r.read(ctx, target, network, id, plan)
-		},
-		func(m subnetModel) types.String { return m.State },
-		func(ctx context.Context) error { return r.waitForSettled(ctx, target, network, id) })
-	resp.Diagnostics.Append(diags...)
-	if err != nil {
-		addWaitError(&resp.Diagnostics, "The subnet did not settle", err)
-	}
-	if resp.Diagnostics.HasError() {
-		return
-	}
-	if !found {
-		// Local: the provider's conclusion from two calls, as in createFinish.
-		resp.Diagnostics.AddError(
-			"The subnet disappeared during the update",
-			fmt.Sprintf("Reading %q after the change answered 404.", id),
-		)
-		return
-	}
-	resp.Diagnostics.Append(resp.State.Set(ctx, &next)...)
+	o.readBack(ctx, target, plan, state, what, "The subnet did not settle", resp)
 }
 
 // replaceUnlessUnrecorded is RequiresReplace for a value the API does not
@@ -529,33 +487,31 @@ func lastAddr(p netip.Prefix) netip.Addr {
 }
 
 func (r *subnetResource) Delete(ctx context.Context, req resource.DeleteRequest, resp *resource.DeleteResponse) {
-	var state subnetModel
-	resp.Diagnostics.Append(req.State.Get(ctx, &state)...)
-	if resp.Diagnostics.HasError() {
-		return
-	}
-	if forgetPlatformOwned(ctx, "cluster_id", "", req.State, &resp.Diagnostics) {
-		return
-	}
-	target, ok := resolveScope(r.meta, state.Region, state.Project, &resp.Diagnostics)
-	if !ok {
-		return
-	}
-	ctx, cancel := withTimeout(ctx, state.Timeouts.Delete, subnetStates.timeout(r.meta.Wait), &resp.Diagnostics)
-	defer cancel()
-	if resp.Diagnostics.HasError() {
-		return
-	}
-	network, id := state.Network.ValueString(), state.ID.ValueString()
-
-	send := func(ctx context.Context) (*http.Response, []byte, error) {
-		deleted, err := r.meta.Client.DeleteSubnetWithResponse(ctx, target.region, target.project, network, id)
-		if err != nil {
-			return nil, nil, err
+	r.ops().Delete(ctx, req, resp, func(t clusterTarget, at subnetModel) func(context.Context) (*http.Response, []byte, error) {
+		return func(ctx context.Context) (*http.Response, []byte, error) {
+			deleted, err := r.meta.Client.DeleteSubnetWithResponse(ctx, t.region, t.project, at.Network.ValueString(), at.ID.ValueString())
+			if err != nil {
+				return nil, nil, err
+			}
+			return deleted.HTTPResponse, deleted.Body, nil
 		}
-		return deleted.HTTPResponse, deleted.Body, nil
+	})
+}
+
+func (r *subnetResource) ops() scopedOps[subnetModel, k0rdent.Subnet] {
+	return scopedOps[subnetModel, k0rdent.Subnet]{
+		meta: r.meta, states: subnetStates, ownedBy: "cluster_id",
+		reader: func(t clusterTarget, at subnetModel) stateRead[k0rdent.Subnet] {
+			return r.reader(t, at.Network.ValueString(), at.ID.ValueString())
+		},
+		read: func(ctx context.Context, t clusterTarget, at, prior subnetModel) (subnetModel, bool, diag.Diagnostics) {
+			return r.read(ctx, t, at.Network.ValueString(), at.ID.ValueString(), prior)
+		},
 	}
-	subnetStates.destroy(ctx, r.meta.Wait, send, r.reader(target, network, id), &resp.Diagnostics)
+}
+
+func (m subnetModel) scoped() scopedFields {
+	return scopedFields{m.Region, m.Project, m.ID.ValueString(), m.uid, m.State, m.Timeouts}
 }
 
 // ImportState takes the parent network too, because a subnet's id is unique
@@ -575,31 +531,20 @@ func (r *subnetResource) IdentitySchema(_ context.Context, _ resource.IdentitySc
 }
 
 func (r *subnetResource) read(ctx context.Context, target clusterTarget, network, id string, prior subnetModel) (subnetModel, bool, diag.Diagnostics) {
-	var diags diag.Diagnostics
-
-	got, err := r.meta.Client.GetSubnetWithResponse(ctx, target.region, target.project, network, id)
-	if err != nil {
-		addAPIError(&diags, "read the subnet", nil, nil, err)
+	got, diags := readObject(ctx, "subnet", r.reader(target, network, id))
+	if got == nil {
 		return subnetModel{}, false, diags
 	}
-	if isNotFound(got.HTTPResponse, got.Body) {
-		return subnetModel{}, false, diags
-	}
-	if got.JSON200 == nil {
-		addAPIError(&diags, "read the subnet", got.HTTPResponse, got.Body, nil)
-		return subnetModel{}, false, diags
-	}
-
-	out, d := subnetStateFrom(ctx, *got.JSON200, network, prior)
+	out, d := subnetStateFrom(ctx, *got, network, prior)
 	diags.Append(d...)
-	if out.AllocateGateway.IsNull() && deref(got.JSON200.Gateway) == "" && r.poolIsRoutable(ctx, target.region, got.JSON200.AddressPool) {
+	if out.AllocateGateway.IsNull() && deref(got.Gateway) == "" && r.poolIsRoutable(ctx, target.region, got.AddressPool) {
 		// A routable pool fills `gateway` whenever the flag was set, so an
 		// empty one there proves it wasn't. subnetStateFrom can't tell
 		// without the pool, and null would have the plan after an import set
 		// the default it already has.
 		out.AllocateGateway = types.BoolValue(false)
 	}
-	out.uid = uidOf(got.JSON200.Uid)
+	out.uid = uidOf(got.Uid)
 	return out, true, diags
 }
 

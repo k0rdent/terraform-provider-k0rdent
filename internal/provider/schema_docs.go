@@ -775,9 +775,9 @@ func describeTimeouts(blocks reflect.Value) {
 			// The library's own check accepts a negative duration, which
 			// withTimeout would quietly replace with the default.
 			if f := a.FieldByName("Validators"); f.IsValid() && f.CanSet() &&
-				reflect.TypeOf(positiveDuration{}).AssignableTo(f.Type().Elem()) {
+				reflect.TypeOf(positiveDuration).AssignableTo(f.Type().Elem()) {
 				one := reflect.MakeSlice(f.Type(), 0, 1)
-				f.Set(reflect.Append(one, reflect.ValueOf(positiveDuration{})))
+				f.Set(reflect.Append(one, reflect.ValueOf(positiveDuration)))
 			}
 			attrs.SetMapIndex(k, a)
 		}

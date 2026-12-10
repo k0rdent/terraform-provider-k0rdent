@@ -84,3 +84,47 @@ func TestNetworkDeleteReportsARefusalAfterTheWindow(t *testing.T) {
 		t.Errorf("error does not name the state: %s", got)
 	}
 }
+
+// A destroy of an object the platform owns sends nothing: it drops the row
+// and says the object is still there.
+func TestADestroyForgetsAPlatformOwnedObject(t *testing.T) {
+	var sent atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, "/auth/token") {
+			writeJSON(w, map[string]any{"access_token": "t", "token_type": "Bearer", "expires_in": 900})
+			return
+		}
+		sent.Add(1)
+		writeTestError(t, w, http.StatusConflict, "platform-owned")
+	}))
+	defer server.Close()
+	meta := testClusterMeta(t, server.URL, time.Minute)
+	scope := map[string]tftypes.Value{"id": str("x1"), "region": str("test"), "project": str("test")}
+	for _, tc := range []struct {
+		name  string
+		r     resource.Resource
+		owner map[string]tftypes.Value
+	}{
+		{"network", &networkResource{meta: meta}, map[string]tftypes.Value{"cluster_id": str("c1")}},
+		{"subnet", &subnetResource{meta: meta}, map[string]tftypes.Value{"network": str("n1"), "cluster_id": str("c1")}},
+		{"security group", &securityGroupResource{meta: meta}, map[string]tftypes.Value{"owner_kind": str("vpc")}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			sent.Store(0)
+			raw, s := testValue(t, tc.r, with(scope, tc.owner))
+			state := tfsdk.State{Raw: raw, Schema: s.Schema}
+			resp := resource.DeleteResponse{State: state}
+			tc.r.Delete(context.Background(), resource.DeleteRequest{State: state}, &resp)
+			if resp.Diagnostics.HasError() {
+				t.Fatalf("delete: %v", resp.Diagnostics.Errors())
+			}
+			if w := resp.Diagnostics.Warnings(); len(w) != 1 ||
+				w[0].Summary() != "Stopped tracking a platform-owned object rather than deleting it" {
+				t.Errorf("warnings = %v", w)
+			}
+			if n := sent.Load(); n != 0 {
+				t.Errorf("%d requests sent, want none", n)
+			}
+		})
+	}
+}

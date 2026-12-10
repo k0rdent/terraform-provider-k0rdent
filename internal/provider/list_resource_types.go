@@ -40,7 +40,7 @@ func clusterListSpec() listSpec {
 		attributes: scopedAttributes(map[string]listschema.Attribute{
 			"id": listschema.StringAttribute{
 				Optional:            true,
-				Validators:          []validator.String{urlSafeIdentifier{}},
+				Validators:          []validator.String{urlSafeIdentifier},
 				MarkdownDescription: "Only return the cluster with this exact id. Omit to list every cluster in scope.",
 			},
 			"create_token": listschema.StringAttribute{

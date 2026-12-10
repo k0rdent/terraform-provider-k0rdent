@@ -4,9 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/base64"
-	"encoding/json"
 	"fmt"
-	"reflect"
 	"regexp"
 	"slices"
 	"strings"
@@ -411,7 +409,7 @@ func sshFingerprint(line string) string {
 
 // sshKeyFingerprintsKey holds, by username, the fingerprints of the keys the
 // nodes were made with.
-const sshKeyFingerprintsKey = "ssh_key_fingerprints"
+var sshKeyFingerprintsKey = privateKey[map[string][]string]{"ssh_key_fingerprints", "the SSH key fingerprints"}
 
 func fingerprintsOf(keys map[string][]string) map[string][]string {
 	out := make(map[string][]string, len(keys))
@@ -432,26 +430,11 @@ func fingerprintList(keys []string) []string {
 }
 
 func saveFingerprints(ctx context.Context, private privateWriter, fps map[string][]string) diag.Diagnostics {
-	// As recordSSHAccess: a test that calls a create directly may hand it none.
-	if v := reflect.ValueOf(private); !v.IsValid() || (v.Kind() == reflect.Pointer && v.IsNil()) {
-		return nil
-	}
-	b, err := json.Marshal(fps)
-	if err != nil {
-		return nil
-	}
-	return private.SetKey(ctx, sshKeyFingerprintsKey, b)
+	return sshKeyFingerprintsKey.set(ctx, private, fps)
 }
 
 func loadFingerprints(ctx context.Context, private privateState) map[string][]string {
-	raw, diags := private.GetKey(ctx, sshKeyFingerprintsKey)
-	if diags.HasError() || len(raw) == 0 {
-		return nil
-	}
-	var fps map[string][]string
-	if json.Unmarshal(raw, &fps) != nil {
-		return nil
-	}
+	fps, _ := sshKeyFingerprintsKey.get(ctx, private)
 	return fps
 }
 
@@ -511,13 +494,9 @@ func configuredWriteOnlyKeys(ctx context.Context, config tfsdk.Config) (map[stri
 // username, where the configuration leaves them out. So moving keys to
 // `ssh_public_keys_wo` plans no change. UseStateForUnknown matches set
 // elements by position, which swaps them. On a create there's nothing to keep.
-type refsByUsername struct{}
+type refsByUsername struct{ described }
 
-func (refsByUsername) Description(context.Context) string {
-	return "keys and references kept from state, by username"
-}
-
-func (m refsByUsername) MarkdownDescription(ctx context.Context) string { return m.Description(ctx) }
+var keepRefsByUsername = refsByUsername{"keys and references kept from state, by username"}
 
 func (refsByUsername) PlanModifySet(ctx context.Context, req planmodifier.SetRequest, resp *planmodifier.SetResponse) {
 	plan, state := resp.PlanValue, req.StateValue
@@ -579,7 +558,7 @@ func holdKeysInState(ctx context.Context, private interface {
 	privateState
 	privateWriter
 }, access types.Set) diag.Diagnostics {
-	if v := reflect.ValueOf(private); !v.IsValid() || (v.Kind() == reflect.Pointer && v.IsNil()) ||
+	if absent(private) ||
 		access.IsNull() || access.IsUnknown() {
 		return nil
 	}

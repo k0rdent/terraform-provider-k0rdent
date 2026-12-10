@@ -2,7 +2,6 @@ package provider
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
@@ -248,46 +247,24 @@ func (r refusedResends) forget(refs []string) {
 	}
 }
 
-// refusedDriftKey is the private-state key refusedResends is kept under.
-const refusedDriftKey = "refused_drift"
-
-type privateState interface {
-	GetKey(ctx context.Context, key string) ([]byte, diag.Diagnostics)
-}
-
-type privateWriter interface {
-	SetKey(ctx context.Context, key string, value []byte) diag.Diagnostics
-}
+var refusedDriftKey = privateKey[refusedResends]{"refused_drift", "the refused re-send"}
 
 // readRefused loads the refusals from private state. Something unreadable
 // there is treated as nothing refused, which at worst proposes a re-send the
 // platform refuses once more.
-func readRefused(ctx context.Context, private privateState, diags *diag.Diagnostics) refusedResends {
-	marker := refusedResends{}
-	if private == nil {
+func readRefused(ctx context.Context, private privateState) refusedResends {
+	if marker, _ := refusedDriftKey.get(ctx, private); marker != nil {
 		return marker
 	}
-	raw, d := private.GetKey(ctx, refusedDriftKey)
-	diags.Append(d...)
-	if len(raw) > 0 && json.Unmarshal(raw, &marker) != nil {
-		return refusedResends{}
-	}
-	return marker
+	return refusedResends{}
 }
 
 // writeRefused stores the refusals, and clears the key once there are none.
 func writeRefused(ctx context.Context, private privateWriter, marker refusedResends) diag.Diagnostics {
 	if len(marker) == 0 {
-		return private.SetKey(ctx, refusedDriftKey, nil)
+		return refusedDriftKey.clear(ctx, private)
 	}
-	var diags diag.Diagnostics
-	raw, err := json.Marshal(marker)
-	if err != nil {
-		// Local: encoding the provider's own private state.
-		diags.AddError("Could not record the refused re-send", err.Error())
-		return diags
-	}
-	return append(diags, private.SetKey(ctx, refusedDriftKey, raw)...)
+	return refusedDriftKey.set(ctx, private, marker)
 }
 
 // warnOnConsumerFailures surfaces a grant that did not settle.

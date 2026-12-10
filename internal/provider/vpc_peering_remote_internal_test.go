@@ -101,7 +101,7 @@ func TestRemoteVPCChecksAnIdAsOne(t *testing.T) {
 		"vpc-0h2wq6d": true,
 	} {
 		var resp validator.StringResponse
-		remoteVPCReference{}.ValidateString(context.Background(), validator.StringRequest{
+		remoteVPCReference.ValidateString(context.Background(), validator.StringRequest{
 			Path: path.Root("remote_vpc"), ConfigValue: types.StringValue(value),
 		}, &resp)
 		if resp.Diagnostics.HasError() == ok {

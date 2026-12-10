@@ -10,7 +10,6 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/path"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/planmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/stringplanmodifier"
-	"github.com/hashicorp/terraform-plugin-framework/schema/validator"
 	"github.com/hashicorp/terraform-plugin-framework/tfsdk"
 	"github.com/hashicorp/terraform-plugin-framework/types"
 	"github.com/hashicorp/terraform-plugin-log/tflog"
@@ -243,31 +242,19 @@ func clusterTypeCreateRef(ref string) string {
 // with 422 "clusterType is not a valid ClusterType URI", at plan rather than after
 // the plan was approved: the contract types the field `uri-reference`, so it refuses
 // nothing itself.
-type clusterTypeRefForm struct{}
-
-func (clusterTypeRefForm) Description(context.Context) string {
-	return "must be a ClusterType reference, " + clusterTypeRefFormText
-}
-
-func (v clusterTypeRefForm) MarkdownDescription(ctx context.Context) string {
-	return v.Description(ctx)
-}
-
-func (clusterTypeRefForm) ValidateString(_ context.Context, req validator.StringRequest, resp *validator.StringResponse) {
-	if req.ConfigValue.IsNull() || req.ConfigValue.IsUnknown() {
-		return
-	}
-	ref := req.ConfigValue.ValueString()
-	if p, parseable := clusterTypeSentPath(ref); parseable {
-		if _, ok := clusterTypeURIRegion(p); ok {
-			return
+var clusterTypeRefForm = stringCheck{
+	described: described("must be a ClusterType reference, " + clusterTypeRefFormText),
+	check: func(ref string) (string, string) {
+		if p, parseable := clusterTypeSentPath(ref); parseable {
+			if _, ok := clusterTypeURIRegion(p); ok {
+				return "", ""
+			}
 		}
-	}
-	// Local: configuration validation, no request made.
-	resp.Diagnostics.AddAttributeError(req.Path, "Not a ClusterType reference",
-		fmt.Sprintf("%q is not a ClusterType reference. A reference is %s. "+
-			"Use the `self_link` of the `%s` data source, which has that form in the region it read.",
-			ref, clusterTypeRefFormText, ResourceName(clusterTypeDataSourceSuffix)))
+		return "Not a ClusterType reference",
+			fmt.Sprintf("%q is not a ClusterType reference. A reference is %s. "+
+				"Use the `self_link` of the `%s` data source, which has that form in the region it read.",
+				ref, clusterTypeRefFormText, ResourceName(clusterTypeDataSourceSuffix))
+	},
 }
 
 // refuseClusterTypeRegionMove fails a plan whose `cluster_type` names a region other

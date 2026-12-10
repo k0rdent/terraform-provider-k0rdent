@@ -2,9 +2,7 @@ package provider
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
-	"reflect"
 
 	"github.com/hashicorp/terraform-plugin-framework-validators/stringvalidator"
 	"github.com/hashicorp/terraform-plugin-framework/diag"
@@ -69,10 +67,10 @@ func onFailedSchemaAttribute() schema.StringAttribute {
 
 const failedState = string(k0rdent.ClusterStateFailed)
 
-// failedReadKey is the private state key a read sets for a `failed` cluster. A
-// plan reads it because neither the reason nor the message is an attribute: both
-// move without a write.
-const failedReadKey = "failed_read"
+// failedReadKey is what a read keeps for a `failed` cluster, as v0.1.0 wrote it.
+// A plan reads it because neither the reason nor the message is an attribute:
+// both move without a write.
+var failedReadKey = privateKey[failedRead]{"failed_read", "the failed cluster's reason"}
 
 // failedRead is what the platform said about a cluster read `failed`.
 type failedRead struct {
@@ -90,33 +88,16 @@ func (f failedRead) waits() bool {
 
 // Any state but `failed` clears what a read recorded.
 func recordFailed(ctx context.Context, private privateWriter, state string, f failedRead) diag.Diagnostics {
-	if v := reflect.ValueOf(private); !v.IsValid() || (v.Kind() == reflect.Pointer && v.IsNil()) {
-		return nil
-	}
-	var raw []byte
 	if state == failedState {
-		var err error
-		if raw, err = json.Marshal(f); err != nil {
-			var diags diag.Diagnostics
-			// Local: the provider could not encode its own record.
-			diags.AddError("Could not record the failed cluster's reason", err.Error())
-			return diags
-		}
+		return failedReadKey.set(ctx, private, f)
 	}
-	return private.SetKey(ctx, failedReadKey, raw)
+	return failedReadKey.clear(ctx, private)
 }
 
 // A read that recorded nothing reads as a `failed` with no reason, which is
 // waited on.
 func lastFailed(ctx context.Context, private privateState) failedRead {
-	var f failedRead
-	if v := reflect.ValueOf(private); !v.IsValid() || (v.Kind() == reflect.Pointer && v.IsNil()) {
-		return f
-	}
-	raw, diags := private.GetKey(ctx, failedReadKey)
-	if diags.HasError() || len(raw) == 0 || json.Unmarshal(raw, &f) != nil {
-		return failedRead{}
-	}
+	f, _ := failedReadKey.get(ctx, private)
 	return f
 }
 

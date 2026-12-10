@@ -2,7 +2,6 @@ package provider
 
 import (
 	"context"
-	"net/http"
 
 	"github.com/hashicorp/terraform-plugin-framework/datasource"
 	"github.com/hashicorp/terraform-plugin-framework/datasource/schema"
@@ -102,11 +101,7 @@ func (d *organizationDataSource) Read(ctx context.Context, req datasource.ReadRe
 
 	got, err := d.meta.Client.GetOrganizationWithResponse(ctx, data.ID.ValueString())
 	if err != nil || got.JSON200 == nil {
-		var body []byte
-		var httpResp *http.Response
-		if got != nil {
-			body, httpResp = got.Body, got.HTTPResponse
-		}
+		httpResp, body := got.HTTPResult()
 		// A 404 is an error here: a data source naming something absent is a
 		// broken configuration, not drift to reconcile.
 		addAPIError(&resp.Diagnostics, "read the organization", httpResp, body, err)

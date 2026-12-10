@@ -37,7 +37,7 @@ func regionAttribute() schema.StringAttribute {
 		Computed: true,
 		MarkdownDescription: "Region this resource lives in. Defaults to the provider's `region`. " +
 			"It's part of the resource's API path, so a resource can't move between regions.",
-		Validators: []validator.String{urlSafeIdentifier{}},
+		Validators: []validator.String{urlSafeIdentifier},
 	}
 }
 
@@ -49,7 +49,7 @@ func projectAttribute() schema.StringAttribute {
 		MarkdownDescription: "Project this resource belongs to. Defaults to the provider's " +
 			"`project`. It's part of the resource's API path, so a resource can't move between " +
 			"projects.",
-		Validators: []validator.String{urlSafeIdentifier{}},
+		Validators: []validator.String{urlSafeIdentifier},
 	}
 }
 
@@ -237,6 +237,17 @@ func resolveScope(meta *Meta, region, project types.String, diags *diag.Diagnost
 		return clusterTarget{}, false
 	}
 	return t, true
+}
+
+// knownTarget is resolveScope for a plan-time read, which reports nothing: it's
+// false while either value is unknown, and where resolveScope would fail the
+// later step reports that.
+func knownTarget(meta *Meta, region, project types.String) (clusterTarget, bool) {
+	if region.IsUnknown() || project.IsUnknown() {
+		return clusterTarget{}, false
+	}
+	var ignored diag.Diagnostics
+	return resolveScope(meta, region, project, &ignored)
 }
 
 // resolveRegion is resolveScope for the region-wide catalogs, which are not

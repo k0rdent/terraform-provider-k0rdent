@@ -36,7 +36,7 @@ var (
 const projectResourceSuffix = "project"
 
 func newProjectResource() resource.Resource {
-	return guardReplacements(&projectResource{}, projectTenantState)
+	return &projectResource{}
 }
 
 // projectResource manages the scope every other resource in this provider is
@@ -66,6 +66,7 @@ type projectModel struct {
 	Status         types.String   `tfsdk:"status"`
 	SelfLink       types.String   `tfsdk:"self_link"`
 	Timeouts       timeouts.Value `tfsdk:"timeouts"`
+	AllowReplace   types.Bool     `tfsdk:"allow_replace"`
 
 	// uid is the platform's uid for the project read, which own_object.go
 	// keeps in private state. Not an attribute.
@@ -139,7 +140,7 @@ func (r *projectResource) Schema(ctx context.Context, _ resource.SchemaRequest, 
 						"already holds a project. So the first project in an organization takes "+
 						"its id as a literal."),
 				PlanModifiers: []planmodifier.String{stringplanmodifier.RequiresReplace()},
-				Validators:    []validator.String{urlSafeIdentifier{}},
+				Validators:    []validator.String{urlSafeIdentifier},
 			},
 			"region": schema.StringAttribute{
 				Optional: true,
@@ -177,11 +178,13 @@ func (r *projectResource) Schema(ctx context.Context, _ resource.SchemaRequest, 
 			},
 		},
 	}
+	declareReplacementGuard(&resp.Schema, projectTenantState)
 }
 
 // ModifyPlan resolves the project's region. The replacement guard runs after
 // it (replace_guard_resource.go).
 func (r *projectResource) ModifyPlan(ctx context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse) {
+	defer guardPlan(ctx, r, projectTenantState, req, resp)
 	r.planRegion(ctx, req, resp)
 }
 
@@ -255,6 +258,7 @@ func (r *projectResource) Configure(_ context.Context, req resource.ConfigureReq
 }
 
 func (r *projectResource) Create(ctx context.Context, req resource.CreateRequest, resp *resource.CreateResponse) {
+	defer recordOptIn(ctx, req.Plan, &resp.State, &resp.Diagnostics)
 	defer syncIdentity(ctx, r.meta, resp.Identity, &resp.Diagnostics, &resp.State)
 	var plan projectModel
 	resp.Diagnostics.Append(req.Plan.Get(ctx, &plan)...)
@@ -332,6 +336,7 @@ func (r *projectResource) Create(ctx context.Context, req resource.CreateRequest
 }
 
 func (r *projectResource) Read(ctx context.Context, req resource.ReadRequest, resp *resource.ReadResponse) {
+	defer recordOptIn(ctx, req.State, &resp.State, &resp.Diagnostics)
 	defer syncIdentity(ctx, r.meta, resp.Identity, &resp.Diagnostics, &resp.State, &req.State)
 	var state projectModel
 	resp.Diagnostics.Append(req.State.Get(ctx, &state)...)
@@ -339,24 +344,19 @@ func (r *projectResource) Read(ctx context.Context, req resource.ReadRequest, re
 		return
 	}
 
-	got, err := r.meta.Client.GetProjectInOrgWithResponse(ctx,
-		state.OrganizationID.ValueString(), state.ID.ValueString())
-	if err != nil {
-		addAPIError(&resp.Diagnostics, "read the project", nil, nil, err)
+	got, diags := readObject(ctx, "project", r.reader(state.OrganizationID.ValueString(), state.ID.ValueString()))
+	resp.Diagnostics.Append(diags...)
+	if resp.Diagnostics.HasError() {
 		return
 	}
-	if isNotFound(got.HTTPResponse, got.Body) {
+	if got == nil {
 		// Deleted outside the provider. Absent, not an error: the next plan
 		// proposes to create it.
 		resp.State.RemoveResource(ctx)
 		return
 	}
-	if got.JSON200 == nil {
-		addAPIError(&resp.Diagnostics, "read the project", got.HTTPResponse, got.Body, nil)
-		return
-	}
 
-	out := projectStateFrom(*got.JSON200, state)
+	out := projectStateFrom(*got, state)
 	if !refreshedOwnObject(ctx, req.Private, resp, "project", state.ID.ValueString(), out.uid) {
 		return
 	}
@@ -365,6 +365,10 @@ func (r *projectResource) Read(ctx context.Context, req resource.ReadRequest, re
 
 func (r *projectResource) Update(ctx context.Context, req resource.UpdateRequest, resp *resource.UpdateResponse) {
 	defer syncIdentity(ctx, r.meta, resp.Identity, &resp.Diagnostics, &resp.State)
+	defer recordUpdatedOptIn(ctx, req, resp)
+	if onlyOptIn(req) {
+		return
+	}
 	var plan, state projectModel
 	resp.Diagnostics.Append(req.Plan.Get(ctx, &plan)...)
 	resp.Diagnostics.Append(req.State.Get(ctx, &state)...)
@@ -424,14 +428,17 @@ func (r *projectResource) Delete(ctx context.Context, req resource.DeleteRequest
 		}
 		return deleted.HTTPResponse, deleted.Body, nil
 	}
-	read := func(ctx context.Context) (*k0rdent.Project, *http.Response, []byte, error) {
+	projectStates.destroy(ctx, r.meta.Wait, send, r.reader(org, id), &resp.Diagnostics)
+}
+
+func (r *projectResource) reader(org, id string) stateRead[k0rdent.Project] {
+	return func(ctx context.Context) (*k0rdent.Project, *http.Response, []byte, error) {
 		got, err := r.meta.Client.GetProjectInOrgWithResponse(ctx, org, id)
 		if err != nil {
 			return nil, nil, nil, err
 		}
 		return got.JSON200, got.HTTPResponse, got.Body, nil
 	}
-	projectStates.destroy(ctx, r.meta.Wait, send, read, &resp.Diagnostics)
 }
 
 // projectStates is what a project's delete makes of each status it reports. A

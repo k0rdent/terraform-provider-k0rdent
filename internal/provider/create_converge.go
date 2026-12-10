@@ -438,9 +438,9 @@ func (c convergingCreate) addNamedAnother(diags *diag.Diagnostics, status int, n
 			"The platform makes a resource under the id it is sent, so the provider doesn't take "+
 			"the answer at its word, and nothing is recorded in state.\n\n"+
 			"Check which of the two exists. If %q is the one this configuration describes, import it, "+
-			"replacing <address> with this resource's address, such as %s.example:\n\n"+
+			"%s:\n\n"+
 			"    terraform import <address> %s",
-			c.kind, c.key.id, status, named, named, c.resourceName, c.importID(named))),
+			c.kind, c.key.id, status, named, named, addressHint(c.resourceName), c.importID(named))),
 	)
 }
 
@@ -503,10 +503,9 @@ func (c convergingCreate) addNotOurs(diags *diag.Diagnostics, id string, l creat
 		detail += "To recover a run interrupted while creating this cluster, pass the same `create_token` " +
 			"it used, with the same `id`, `region`, and `project`. Otherwise choose another `id`."
 	} else {
-		detail += fmt.Sprintf("If it is the one this configuration describes, import it, replacing <address> with this "+
-			"resource's address, such as %s.example:\n\n    terraform import <address> %s\n\n"+
+		detail += fmt.Sprintf("If it is the one this configuration describes, import it, %s:\n\n    terraform import <address> %s\n\n"+
 			"If another configuration or workspace manages it, choose another `id` for this one.",
-			c.resourceName, c.importID(id))
+			addressHint(c.resourceName), c.importID(id))
 	}
 	// The platform's next step might bypass the ownership check.
 	var apiErr *k0rdent.APIError

@@ -2,7 +2,6 @@ package provider
 
 import (
 	"context"
-	"net/http"
 	"sort"
 
 	"github.com/hashicorp/terraform-plugin-framework/datasource"
@@ -326,11 +325,7 @@ func (d *effectiveSecurityGroupsDataSource) Read(ctx context.Context, req dataso
 	}
 	got, err := d.meta.Client.ListSecurityGroupsEffectiveWithResponse(ctx, target.region, target.project, &params)
 	if err != nil || got.JSON200 == nil {
-		var body []byte
-		var httpResp *http.Response
-		if got != nil {
-			body, httpResp = got.Body, got.HTTPResponse
-		}
+		httpResp, body := got.HTTPResult()
 		addAPIError(&resp.Diagnostics, "read the effective security groups", httpResp, body, err)
 		return
 	}
@@ -378,7 +373,7 @@ func (d *vpcPeeringsDataSource) Schema(_ context.Context, _ datasource.SchemaReq
 			"vpc": schema.StringAttribute{
 				Required:            true,
 				MarkdownDescription: "Id of the local VPC whose peerings to read.",
-				Validators:          []validator.String{urlSafeIdentifier{}},
+				Validators:          []validator.String{urlSafeIdentifier},
 			},
 			"tags":               tagsFilterAttribute("peerings"),
 			"display_name_regex": displayNameRegexAttribute("peerings"),

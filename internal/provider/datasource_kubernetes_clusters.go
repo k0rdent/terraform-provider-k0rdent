@@ -53,7 +53,7 @@ func (d *clusterCandidatesDataSource) Schema(_ context.Context, _ datasource.Sch
 			"id": schema.StringAttribute{
 				Required:            true,
 				MarkdownDescription: "The cluster's exact id.",
-				Validators:          []validator.String{urlSafeIdentifier{}},
+				Validators:          []validator.String{urlSafeIdentifier},
 			},
 			"state": schema.StringAttribute{
 				Optional: true,

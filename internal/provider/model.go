@@ -128,8 +128,7 @@ func importID(raw, resourceName string) (id, region, project string, diags diag.
 			)
 			return id, "", "", diags
 		}
-		diags.Append(validatePathSegment("id", id)...)
-		return id, "", "", diags
+		return id, "", "", importParts([]string{id}, "id")
 	case 2:
 		parts := strings.Split(id, "/")
 		for i, part := range parts {
@@ -141,10 +140,7 @@ func importID(raw, resourceName string) (id, region, project string, diags diag.
 				return "", "", "", diags
 			}
 		}
-		diags.Append(validateRegion(parts[0])...)
-		diags.Append(validateProject(parts[1])...)
-		diags.Append(validatePathSegment("id", parts[2])...)
-		if diags.HasError() {
+		if diags = importParts(parts, "id"); diags.HasError() {
 			return "", "", "", diags
 		}
 		return parts[2], parts[0], parts[1], diags
@@ -317,20 +313,12 @@ func nestedImportID(raw, resourceName, parentName, example string) (parent, id, 
 	}
 
 	switch len(parts) {
-	case 2:
-		diags.Append(validatePathSegment(parentName, parts[0])...)
-		diags.Append(validatePathSegment("id", parts[1])...)
-		if diags.HasError() {
+	case 2, 4:
+		if diags = importParts(parts, parentName, "id"); diags.HasError() {
 			return "", "", "", "", diags
 		}
-		return parts[0], parts[1], "", "", diags
-	case 4:
-		diags.Append(validateRegion(parts[0])...)
-		diags.Append(validateProject(parts[1])...)
-		diags.Append(validatePathSegment(parentName, parts[2])...)
-		diags.Append(validatePathSegment("id", parts[3])...)
-		if diags.HasError() {
-			return "", "", "", "", diags
+		if len(parts) == 2 {
+			return parts[0], parts[1], "", "", diags
 		}
 		return parts[2], parts[3], parts[0], parts[1], diags
 	default:
@@ -342,6 +330,21 @@ func nestedImportID(raw, resourceName, parentName, example string) (parent, id, 
 		)
 		return "", "", "", "", diags
 	}
+}
+
+// importParts checks an import id's segments: the region and project when it
+// leads with them, then one segment for each name.
+func importParts(parts []string, names ...string) diag.Diagnostics {
+	var diags diag.Diagnostics
+	if len(parts) == len(names)+2 {
+		diags.Append(validateRegion(parts[0])...)
+		diags.Append(validateProject(parts[1])...)
+		parts = parts[2:]
+	}
+	for i, name := range names {
+		diags.Append(validatePathSegment(name, parts[i])...)
+	}
+	return diags
 }
 
 // freeformTags maps the string tags a request carries onto the contract's

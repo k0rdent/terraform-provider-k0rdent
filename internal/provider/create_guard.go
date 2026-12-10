@@ -44,11 +44,10 @@ func plannedTarget(ctx context.Context, meta *Meta, plan tfsdk.Plan) (clusterTar
 		plan.GetAttribute(ctx, path.Root("project"), &project).HasError() {
 		return clusterTarget{}, "", false
 	}
-	if id.IsNull() || id.IsUnknown() || id.ValueString() == "" || region.IsUnknown() || project.IsUnknown() {
+	if id.IsNull() || id.IsUnknown() || id.ValueString() == "" {
 		return clusterTarget{}, "", false
 	}
-	var ignored diag.Diagnostics
-	target, ok := resolveScope(meta, region, project, &ignored)
+	target, ok := knownTarget(meta, region, project)
 	return target, id.ValueString(), ok
 }
 
@@ -75,8 +74,8 @@ func (e existing) warnDropped(diags *diag.Diagnostics, importAdvice bool) {
 	next := "Choose another `id`, or remove the resource from the configuration."
 	if importAdvice {
 		next = fmt.Sprintf("To manage the %s that's there, import it with `terraform import <address> %s`, "+
-			"replacing <address> with this resource's address, such as %s.example. Otherwise choose another "+
-			"`id`, or remove the resource from the configuration.", e.kind, scopedImportID(e.target)(e.id), e.resourceName)
+			"%s. Otherwise choose another "+
+			"`id`, or remove the resource from the configuration.", e.kind, scopedImportID(e.target)(e.id), addressHint(e.resourceName))
 	}
 	diags.AddAttributeWarning(path.Root("id"),
 		fmt.Sprintf("Another %s has the name %q", e.kind, e.id),
@@ -112,8 +111,7 @@ func (e existing) refuse(diags *diag.Diagnostics) {
 		"The platform reports %s %q as `%s`, and it carries no create token from this provider. This plan "+
 			"would create it, so the provider can't tell this state's tainted copy of it from a second %s "+
 			"under an id that's taken.\n\n"+
-			"If this state holds it, as an import or a failed apply leaves it, keep it, replacing <address> "+
-			"with this resource's address, such as %s.example:\n\n"+
+			"If this state holds it, as an import or a failed apply leaves it, keep it, %s:\n\n"+
 			"    terraform untaint <address>\n"+
 			"    terraform apply\n\n"+
 			"If this state should manage it and doesn't yet, import it with `terraform import <address> %s`. "+
@@ -125,7 +123,7 @@ func (e existing) refuse(diags *diag.Diagnostics) {
 			"    terraform destroy\n\n"+
 			"If this state doesn't hold it, `terraform destroy -refresh=false` skips that plan and destroys the "+
 			"rest of the configuration, leaving the %s alone.",
-		e.kind, e.id, e.state, e.kind, e.resourceName, scopedImportID(e.target)(e.id), e.kind, e.kind)))
+		e.kind, e.id, e.state, e.kind, addressHint(e.resourceName), scopedImportID(e.target)(e.id), e.kind, e.kind)))
 }
 
 // refuseTokenMismatch refuses an untagged cluster when configuration supplied
@@ -170,10 +168,9 @@ func (e existing) warnTokenMatch(diags *diag.Diagnostics, adoptOnly bool) {
 func (e existing) warnReplacing(diags *diag.Diagnostics) {
 	notHeld := fmt.Sprintf("If this state doesn't hold it, applying replaces nothing: the create fails with "+
 		"\"already exists\" and nothing is deleted. If another configuration or workspace manages it, choose "+
-		"another `id` for this one. If none does, import it, replacing <address> with this resource's "+
-		"address, such as %s.example:\n\n"+
+		"another `id` for this one. If none does, import it, %s:\n\n"+
 		"    terraform import <address> %s",
-		e.resourceName, scopedImportID(e.target)(e.id))
+		addressHint(e.resourceName), scopedImportID(e.target)(e.id))
 	origin := aKind(e.kind) + " has no tags to carry a create token, so it passes on its state alone."
 	if e.tagged {
 		origin = "It carries this provider's create token, so a Terraform apply made it."
@@ -187,10 +184,9 @@ func (e existing) warnReplacing(diags *diag.Diagnostics) {
 				e.kind, e.id, origin, notHeld)))
 		return
 	}
-	keep := fmt.Sprintf("To keep it and wait for it instead, replacing <address> with this resource's address, "+
-		"such as %s.example:\n\n"+
+	keep := fmt.Sprintf("To keep it and wait for it instead, %s:\n\n"+
 		"    terraform untaint <address>\n"+
-		"    terraform apply\n\n", e.resourceName)
+		"    terraform apply\n\n", addressHint(e.resourceName))
 	if e.keeps {
 		keep = ""
 	}
@@ -367,10 +363,10 @@ func refuseOwnedCreate(ctx context.Context, meta *Meta, kind, resourceName, attr
 			"fails on the taken id, and under `terraform apply -replace` it would first remove the %s from "+
 			"state. So the plan is refused and nothing was sent.\n\n"+
 			"If this state holds it, as it does for `terraform apply -replace`, apply without `-replace`. If it "+
-			"doesn't, import it, replacing <address> with this resource's address, such as %s.example:\n\n"+
+			"doesn't, import it, %s:\n\n"+
 			"    terraform import <address> %s\n\n"+
 			"Otherwise choose another `id`. `terraform destroy` runs this plan first, so it's refused too while "+
 			"this state doesn't hold the %s. `terraform destroy -refresh=false` skips that plan and destroys the "+
 			"rest of the configuration.",
-			aKindMidSentence(kind), id, attribute, owner, kind, resourceName, importID, kind)))
+			aKindMidSentence(kind), id, attribute, owner, kind, addressHint(resourceName), importID, kind)))
 }

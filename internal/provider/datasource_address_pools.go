@@ -246,7 +246,7 @@ func (d *addressPoolDataSource) Schema(_ context.Context, _ datasource.SchemaReq
 	attrs["id"] = schema.StringAttribute{
 		Required:            true,
 		MarkdownDescription: "The pool's name.",
-		Validators:          []validator.String{urlSafeIdentifier{}},
+		Validators:          []validator.String{urlSafeIdentifier},
 	}
 	attrs["region"] = dataSourceRegionAttribute()
 

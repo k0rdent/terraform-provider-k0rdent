@@ -329,8 +329,7 @@ func planGrowthFrom(t *testing.T, state string, ready, notReady any, planned map
 	}))
 	defer server.Close()
 
-	r := guardedModifier(t, &instanceGroupResource{meta: testClusterMeta(t, server.URL, time.Minute)},
-		instanceGroupTenantState)
+	r := &instanceGroupResource{meta: testClusterMeta(t, server.URL, time.Minute)}
 	common := map[string]tftypes.Value{
 		"id": str("g1"), "region": str("test"), "project": str("test"),
 		"cluster_type": str("/v1/regions/test/compute/cluster-types/t"),
