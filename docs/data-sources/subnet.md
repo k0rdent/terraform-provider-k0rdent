@@ -31,7 +31,7 @@ output "pod_cidr" {
 
 # For a firewall or route configured elsewhere.
 output "route_target" {
-  description = "Route target applied to the subnet."
+  description = "CIDR and gateway for a route configured elsewhere."
   value = {
     cidr    = data.k0rdent_subnet.pods.cidr
     gateway = data.k0rdent_subnet.pods.gateway

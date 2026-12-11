@@ -2,6 +2,8 @@ package provider
 
 import (
 	"context"
+	"encoding/json"
+	"net/http"
 	"reflect"
 	"slices"
 	"strings"
@@ -676,6 +678,98 @@ func TestConfigureReadsDefaultTags(t *testing.T) {
 	}, &v)
 	if !v.Diagnostics.HasError() {
 		t.Error("the create token's key was accepted")
+	}
+}
+
+func TestASecurityGroupTagUpdateKeepsTheCreateToken(t *testing.T) {
+	var rec patchRecorder
+	server := rec.server(t, map[string]any{
+		"id": "g1", "state": "active", "ruleCount": 0, "ownerKind": "tenant",
+		"tags":  map[string]any{"team": "old", createTokenTag(): "derived-create-token"},
+		"rules": map[string]any{"ingress": []any{}, "egress": []any{}},
+	})
+	defer server.Close()
+
+	r := &securityGroupResource{meta: testClusterMeta(t, server.URL, time.Minute)}
+	state := map[string]tftypes.Value{
+		"id": str("g1"), "region": str("test"), "project": str("test"), "state": str("active"),
+		"tags":           tfTags(map[string]string{"team": "old"}),
+		tagsAllAttribute: tfTags(map[string]string{"team": "old"}),
+	}
+	stateRaw, s := testValue(t, r, state)
+	planRaw, _ := testValue(t, r, with(state, map[string]tftypes.Value{
+		"tags":           tfTags(map[string]string{"team": "new"}),
+		tagsAllAttribute: tfTags(map[string]string{"team": "new"}),
+	}))
+	resp := resource.UpdateResponse{State: tfsdk.State{Raw: stateRaw, Schema: s.Schema}}
+	r.Update(context.Background(), resource.UpdateRequest{
+		State: tfsdk.State{Raw: stateRaw, Schema: s.Schema},
+		Plan:  tfsdk.Plan{Raw: planRaw, Schema: s.Schema},
+	}, &resp)
+	if resp.Diagnostics.HasError() {
+		t.Fatalf("update: %v", resp.Diagnostics.Errors())
+	}
+	if rec.sent == nil {
+		t.Fatal("a tag change sent no PATCH")
+	}
+	tags, ok := rec.sent["tags"].(map[string]any)
+	if !ok {
+		t.Fatalf("PATCH tags have type %T, want map[string]any", rec.sent["tags"])
+	}
+	if got := tags[createTokenTag()]; got != "derived-create-token" {
+		t.Errorf("PATCH create token = %v, want %q; body = %v", got, "derived-create-token", rec.sent)
+	}
+	if got := tags["team"]; got != "new" {
+		t.Errorf("PATCH team tag = %v, want new; body = %v", got, rec.sent)
+	}
+}
+
+func TestASecurityGroupTagUpdateRefusesAnIdentityChangeOnTheTagRead(t *testing.T) {
+	var reads, writes int
+	p := &protocolHandlerProvider{
+		aiProvider: &aiProvider{version: "test", lookupEnv: envMap(saEnv(nil))},
+		t:          t,
+		handler: http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+			if req.Method != http.MethodGet {
+				writes++
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			reads++
+			uid := heldUpdateUID
+			if reads > 1 {
+				uid = otherUpdateUID
+			}
+			w.Header().Set("Content-Type", "application/json")
+			if err := json.NewEncoder(w).Encode(map[string]any{
+				"id": "g1", "uid": uid, "state": "active", "ownerKind": "tenant",
+				"tags": map[string]string{"team": "old", createTokenTag(): "synthetic-marker"},
+			}); err != nil {
+				t.Fatal(err)
+			}
+		}),
+	}
+	oldTags := tfTags(map[string]string{"team": "old"})
+	run := newProtocolRunWithProvider(t, "http://127.0.0.1", securityGroupResourceSuffix, map[string]tftypes.Value{
+		"id": str("g1"), "region": str("test"), "project": str("test"), "state": str("active"),
+		"tags": oldTags, tagsAllAttribute: oldTags,
+	}, nil, p)
+	var prior map[string]tftypes.Value
+	if err := run.config.As(&prior); err != nil {
+		t.Fatal(err)
+	}
+	newTags := tfTags(map[string]string{"team": "new"})
+	planned := with(prior, map[string]tftypes.Value{"tags": newTags, tagsAllAttribute: newTags})
+	private, err := json.Marshal(map[string][]byte{"uid": []byte(`"` + heldUpdateUID + `"`)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := run.apply(t.Context(), run.config, protoPlan{state: tftypes.NewValue(run.obj, planned), private: private})
+	if reads != 2 || writes != 0 {
+		t.Errorf("update made %d reads and %d write attempts, want two reads and no writes", reads, writes)
+	}
+	if errs := diagnosticErrors(got.diags); !strings.Contains(strings.Join(errs, "\n"), "changed identity before the update") {
+		t.Errorf("update did not diagnose the identity change: %v", errs)
 	}
 }
 

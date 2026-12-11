@@ -326,7 +326,9 @@ func (r *vpcPeeringResource) Update(ctx context.Context, req resource.UpdateRequ
 }
 
 func (r *vpcPeeringResource) Delete(ctx context.Context, req resource.DeleteRequest, resp *resource.DeleteResponse) {
-	r.ops().Delete(ctx, req, resp, func(t clusterTarget, at vpcPeeringModel) func(context.Context) (*http.Response, []byte, error) {
+	r.ops().Delete(ctx, req, resp, func(t clusterTarget, at vpcPeeringModel) (string, error) {
+		return deleteRequestPath(k0rdent.NewDeleteVPCPeeringRequest(deleteRequestOrigin(r.meta.Endpoint), t.region, t.project, at.VPC.ValueString(), at.ID.ValueString()))
+	}, func(t clusterTarget, at vpcPeeringModel) func(context.Context) (*http.Response, []byte, error) {
 		return func(ctx context.Context) (*http.Response, []byte, error) {
 			return sdkHTTPResult(r.meta.peeringScope().Client.DeleteVPCPeering(ctx, t.region, t.project, at.VPC.ValueString(), at.ID.ValueString()))
 		}

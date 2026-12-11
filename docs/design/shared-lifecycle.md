@@ -73,7 +73,7 @@ The [replacement guard notes](networking-and-project-resources.md) say why a tai
 
 ## Resuming a create
 
-- Terraform taints any create that returns an error, which no provider can avoid, and plans to replace a tainted object. A create whose wait stops still fails, so no pipeline reads the object as ready, and the error says to run `terraform untaint` and then `terraform apply`.
+- Terraform taints any create that returns an error, which no provider can avoid, and plans to replace a tainted object. On that tainted path a create whose wait stops still fails, so no pipeline reads the object as ready, and the error says to run `terraform untaint` and then `terraform apply`. With `on_create_timeout = "keep"`, a stopped create wait returns a warning with the last observed lifecycle state, normally `creating`, so readiness requires an active-state postcondition.
 - After the untaint the next plan reads the object `creating`. `planResume` plans an update though the configuration didn't move, and `resume` waits for the same object under the create's timeout without sending a second create. This also finishes an object imported mid-create.
 - `planResume` runs in `ModifyPlan` before the no-change check, since a plan with no change is what it changes. It plans `state` unknown, with every computed attribute the configuration leaves out that is still null.
 - An update's error doesn't taint, so a resumed wait that stops again leaves the object in state for the next apply.
@@ -92,9 +92,9 @@ On an update the framework plans every Computed attribute the configuration leav
 
 ## Instance power action
 
-`action_instance_power.go` sends one request and never waits. The contract says a 202 is "submitted, not settled" and is the last word the API gives on an action that succeeds, because the hardware controller exposes no power state and no task status to poll. The instance's `state` has `stopping` and `stopped`, and the contract says nothing reaches them yet. A wait would end every success in a timeout. A failure the platform learns of later shows as `last_power_action_error`. The invoke timeout bounds the one request, which otherwise waits as long as the platform holds it open.
+`action_instance_power.go` makes one logical invocation and never waits. The contract says a 202 is "submitted, not settled" and is the last word the API gives on an action that succeeds, because the hardware controller exposes no power state and no task status to poll. The instance's `state` has `stopping` and `stopped`, and the contract says nothing reaches them yet. A wait would end every success in a timeout. A failure the platform learns of later shows as `last_power_action_error`. The invoke timeout bounds the whole invocation, including transport deferrals, which otherwise wait as long as the platform holds each request open.
 
-The action is never sent twice. The platform's guard claims every action it accepts and keeps the claim when it can't tell whether the dispatch started, so a second invoke can be refused though nothing ran. With the guard off, the platform's dedup is a fixed 60-second bucket, so a repeat isn't reliably dropped either. Only a request that got no answer or a 5xx can have reached the machine (`mayHaveLanded`).
+The action never dispatches again after acceptance or an ambiguous result. A 429 deferral before acceptance can be retried by transport. The platform's guard claims every action it accepts and keeps the claim when it can't tell whether the dispatch started, so a second invoke can be refused though nothing ran. With the guard off, the platform's dedup is a fixed 60-second bucket, so a repeat isn't reliably dropped either. Only a request that got no answer or a 5xx can have reached the machine (`mayHaveLanded`).
 
 ## Tags
 

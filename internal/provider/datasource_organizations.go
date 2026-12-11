@@ -142,7 +142,7 @@ func (d *organizationsDataSource) Read(ctx context.Context, req datasource.ReadR
 	}
 
 	scope := d.meta.organizationScope()
-	organizations, ok := listByOffset(&resp.Diagnostics, "organizations",
+	organizations, ok := listByOffsetAt(&resp.Diagnostics, projectCatalogPager(), "organizations",
 		func(o k0rdent.Organization) string { return deref(o.Id) },
 		func(offset, limit int32) (page[k0rdent.Organization], error) {
 			params.Offset, params.Limit = &offset, &limit

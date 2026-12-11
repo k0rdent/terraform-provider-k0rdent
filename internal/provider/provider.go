@@ -110,8 +110,9 @@ func (p *aiProvider) Schema(_ context.Context, _ provider.SchemaRequest, resp *p
 					".\n\nWhen unset, cluster and instance group creates and deletes wait up to `" +
 					shortDuration(DefaultLongOperationTimeout) +
 					"`. Building or freeing hardware can take more than 2 hours. Set, it applies to those too.\n\nA " +
-					"wait that runs out stops nothing on the platform. A create that stops waiting fails and " +
-					"Terraform taints it: `terraform untaint` and then `terraform apply` wait for it. A delete that " +
+					"wait that runs out stops nothing on the platform. On the tainted recovery path a create that stops waiting fails and " +
+					"Terraform taints it: `terraform untaint` and then `terraform apply` wait for it. With `on_create_timeout = \"keep\"`, " +
+					"a stopped create wait returns a warning with the last observed lifecycle state, normally `creating`, so readiness requires an active-state postcondition. A delete that " +
 					"stops waiting stays in state, and the next `terraform destroy` waits for it.",
 			},
 			defaultTagsAttribute: schema.MapAttribute{
@@ -138,8 +139,9 @@ func (p *aiProvider) Schema(_ context.Context, _ provider.SchemaRequest, resp *p
 					".\n\nLeft `false`, a project's destroy first lists what the project holds and fails, naming each " +
 					"object, when anything is left. A VPC's default security group and a cluster's own network go " +
 					"with their owner and don't count. It also fails when a list can't be read. Terraform deletes " +
-					"what a configuration manages before the project, so whatever is left was most likely made " +
-					"outside it.\n\nIt exists because deleting a project doesn't delete what it holds. The API keeps " +
+					"what a configuration manages before the project only when resource references or `depends_on` " +
+					"create that graph edge. Missing graph dependencies can also leave objects for this refusal to name." +
+					"\n\nIt exists because deleting a project doesn't delete what it holds. The API keeps " +
 					"a deleted project's objects under its ID, and they still count against quota. Creating a " +
 					"project with the same ID restores access to those objects. Set it to `true` to delete the " +
 					"project anyway. The destroy then names what's left in a warning and carries on.\n\nIt's read " +

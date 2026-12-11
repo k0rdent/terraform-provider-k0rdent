@@ -106,11 +106,11 @@ passing kind proof for all five CLIs on the tagged tree.
 
 ## Set up
 
-You need make, Go 1.26.12 or later, Python 3, and Terraform or OpenTofu. On
+You need make, Go 1.26.12 or later, and Terraform or OpenTofu. On
 macOS:
 
 ```sh
-brew install make go python hashicorp/tap/terraform
+brew install make go hashicorp/tap/terraform
 ```
 
 Then install the pinned linter, put Go's bin directory on `PATH`, and check
@@ -124,8 +124,8 @@ make doctor
 
 - `make lint-install` builds the golangci-lint version `make check` expects.
   Any other version can fail lint for reasons that aren't the code's.
-- `make doctor` checks every local prerequisite and says how to install what's
-  missing.
+- `make doctor` checks the toolchain and reports missing tools for local tests
+  and the kind stack.
 
 ## Local tests
 

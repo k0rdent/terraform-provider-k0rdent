@@ -197,7 +197,8 @@ terraform plan -generate-config-out=generated.tf
 ```
 
 This writes a configuration from what the import finds, including every node
-pool and the allocated VLAN id. Edit it down rather than writing from scratch.
+pool and the returned VLAN setting, which can remain `"auto"` after import.
+Edit it down rather than writing from scratch.
 
 ## What can't be imported
 

@@ -128,7 +128,7 @@ func TestADeleteResentAfterA504IsWaitedOut(t *testing.T) {
 			func(m *Meta) resource.Resource { return &securityGroupResource{meta: m} }},
 		{"file store", stateBody("state"), nil,
 			func(m *Meta) resource.Resource { return &fileStoreResource{meta: m} }},
-		{"project", stateBody("status"), map[string]tftypes.Value{"organization_id": str("org-1")},
+		{"project", stateBody("status"), map[string]tftypes.Value{"organization_id": str("org-1"), "region": str("test")},
 			func(m *Meta) resource.Resource { return &projectResource{meta: m} }},
 	}
 	for _, k := range kinds {

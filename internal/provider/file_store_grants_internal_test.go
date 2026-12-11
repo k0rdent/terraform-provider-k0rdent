@@ -9,6 +9,8 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/diag"
 	"github.com/hashicorp/terraform-plugin-framework/path"
 	"github.com/hashicorp/terraform-plugin-framework/types"
+
+	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent/filestore"
 )
 
 type memPrivate map[string][]byte
@@ -123,10 +125,14 @@ func TestJudgeGrantsHoldsARefusedResendUntilTheReportMoves(t *testing.T) {
 // and the plan never went clean.
 func TestRefusedDriftAccumulatesAcrossGroups(t *testing.T) {
 	ctx := context.Background()
-	report := grantReport{"a": drifted(), "b": drifted()}
+	report := grantReport{"a": drifted("10.0.0.1"), "b": drifted()}
 	configured := []string{"a", "b"}
-	private := memPrivate{}
+	private := memPrivate{"refused_drift": []byte(`{"a":"10.0.0.1"}`)}
 	var diags diag.Diagnostics
+
+	initial := judgeGrants(report, configured, readRefused(ctx, private))
+	sameRefs(t, "legacy marker held", initial.held, "a")
+	sameRefs(t, "legacy marker resend", initial.resend, "b")
 
 	for _, ref := range configured {
 		refused := readRefused(ctx, private)
@@ -146,7 +152,7 @@ func TestRefusedDriftAccumulatesAcrossGroups(t *testing.T) {
 	refused = readRefused(ctx, private)
 	refused.forget([]string{"a"})
 	diags.Append(writeRefused(ctx, private, refused)...)
-	if _, kept := private[refusedDriftKey.name]; kept {
+	if _, kept := private["refused_drift"]; kept {
 		t.Error("an empty memory was written instead of cleared")
 	}
 	if diags.HasError() {
@@ -202,7 +208,7 @@ func TestAnUngrantableGroupIsRefusedOneWay(t *testing.T) {
 }
 
 // A drifted grant is still enforced, so its warning is distinct from other
-// failures. Any other failed grant is one this consumer cannot mount.
+// failures. An unenforced failure says that this consumer cannot mount.
 func TestFailureWarningsTellDriftFromAFailedGrant(t *testing.T) {
 	diags := grantReport{
 		"trainers": drifted("10.0.1.7"),
@@ -217,6 +223,33 @@ func TestFailureWarningsTellDriftFromAFailedGrant(t *testing.T) {
 	}
 	if w := diags.Warnings()[1]; !strings.Contains(w.Summary(), "no longer matches its grant") || !strings.Contains(w.Detail(), "trainers") {
 		t.Errorf("second warning %q / %q", w.Summary(), w.Detail())
+	}
+}
+
+func TestFailureWarningsAgreeWithHeldRetryAndEnforcement(t *testing.T) {
+	report := grantReport{
+		"trainers": drifted("10.0.1.7"),
+		"retired":  ungrantable("10.0.1.3"),
+	}
+	refused := refusedResends{}
+	refused.remember(report, []string{"trainers"})
+	verdicts := judgeGrants(report, []string{"trainers", "retired"}, refused)
+	sameRefs(t, "held", verdicts.held, "trainers")
+	sameRefs(t, "resend", verdicts.resend)
+	if got := report["retired"].enforcement(); got != filestore.GrantEnforced {
+		t.Fatalf("ungrantable grant enforcement = %v, want %v", got, filestore.GrantEnforced)
+	}
+
+	planText := diagText(verdicts.planDiagnostics(false))
+	if !strings.Contains(planText, "does not propose the re-send again") {
+		t.Errorf("the plan no longer reports the held re-send: %s", planText)
+	}
+	for _, warning := range report.failureWarnings().Warnings() {
+		for _, unwanted := range []string{"The next plan proposes", "cannot mount it"} {
+			if strings.Contains(warning.Detail(), unwanted) {
+				t.Errorf("refresh warning contradicts its verdict with %q: %s", unwanted, warning.Detail())
+			}
+		}
 	}
 }
 

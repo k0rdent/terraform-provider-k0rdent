@@ -189,12 +189,12 @@ check "claim_bound" {
   }
 
   assert {
-    condition     = length(data.kubernetes_persistent_volume_claim_v1.probe.spec) == 1 && alltrue([for s in data.kubernetes_persistent_volume_claim_v1.probe.spec : s.volume_name != ""])
+    condition     = length(data.kubernetes_persistent_volume_claim_v1.probe.spec) == 1 && alltrue([for s in data.kubernetes_persistent_volume_claim_v1.probe.spec : try(coalesce(s.volume_name, "") != "", false)])
     error_message = "The claim ${local.claim_name} isn't bound to a volume. The cluster's storage class didn't provision one."
   }
 
   assert {
-    condition     = length(data.kubernetes_persistent_volume_claim_v1.probe.spec) == 1 && alltrue([for s in data.kubernetes_persistent_volume_claim_v1.probe.spec : s.storage_class_name != ""])
+    condition     = length(data.kubernetes_persistent_volume_claim_v1.probe.spec) == 1 && alltrue([for s in data.kubernetes_persistent_volume_claim_v1.probe.spec : try(coalesce(s.storage_class_name, "") != "", false)])
     error_message = "The claim ${local.claim_name} names no storage class, so the cluster has no default class and none was given."
   }
 }

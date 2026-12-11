@@ -47,7 +47,7 @@
     },
     {
       "model": ["action.RecordFailure", "phase.failed"],
-      "code": ["internal/provider/cluster_create_failed.go#ownCreateFailure", "internal/provider/cluster_create_failed.go#resumedFailureVerdict", "internal/provider/cluster_create_record.go#createRecord.matches", "internal/provider/cluster_create_record.go#createRecord.save", "internal/provider/cluster_failed.go#planCreateVerdict"],
+      "code": ["internal/provider/cluster_create_failed.go#ownCreateFailure", "internal/provider/cluster_create_failed.go#resumedFailureVerdict", "internal/provider/cluster_create_record.go#createRecord.matches", "internal/provider/cluster_create_record.go#createRecord.save", "internal/provider/cluster_create_record.go#holdsLegacyCreateKeys", "internal/provider/cluster_create_record.go#createRecord.saveRead", "internal/provider/cluster_create_record.go#recoverLegacyCreateRecord", "internal/provider/cluster_failed.go#planCreateVerdict"],
       "tests": ["internal/provider/cluster_model_replay_internal_test.go#TestClusterCreateModelReplay", "internal/acceptance/cluster_late_failure_test.go#TestAccCluster_KeptCreateLaterFailedConverges"]
     }
   ],

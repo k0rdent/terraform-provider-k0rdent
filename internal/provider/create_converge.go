@@ -112,6 +112,19 @@ func keepCreateToken(tags *map[string]string, token string) *map[string]string {
 	return createKey{token: token}.tagged(tags)
 }
 
+func readTagUpdateTarget[B any](ctx context.Context, kind, id string, read stateRead[B], diags *diag.Diagnostics) *B {
+	current, readDiags := readObject(ctx, kind, read)
+	diags.Append(readDiags...)
+	if diags.HasError() {
+		return nil
+	}
+	if current == nil {
+		diags.AddError(fmt.Sprintf("The %s disappeared before the update", kind), fmt.Sprintf(
+			"Reading %q before updating its tags answered 404. No update was sent. Run a fresh plan to reconcile state.", id))
+	}
+	return current
+}
+
 func createTokenOfFreeform(tags *map[string]any) string {
 	if tags == nil {
 		return ""
