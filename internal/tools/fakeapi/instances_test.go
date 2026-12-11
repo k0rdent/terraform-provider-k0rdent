@@ -39,34 +39,12 @@ func TestInstancesComeFromWhatEachGroupHolds(t *testing.T) {
 		if pages > 10 {
 			t.Fatal("the list never ended")
 		}
-		rec := httptest.NewRecorder()
-		s.listInstances(rec, httptest.NewRequest(http.MethodGet, "/?pageSize=200&instanceGroupId=trainers&pageToken="+token, nil))
-		if rec.Code != http.StatusOK {
-			t.Fatalf("%d %s", rec.Code, rec.Body)
-		}
-		var out struct {
-			Instances []struct {
-				ID                   string `json:"id"`
-				InstanceGroupID      string `json:"instanceGroupId"`
-				NetworkConfiguration []struct {
-					Type, MacAddress, GUID string
-				} `json:"networkConfiguration"`
-			} `json:"instances"`
-			NextPageToken string `json:"nextPageToken"`
-		}
-		if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil {
-			t.Fatal(err)
-		}
-		for _, in := range out.Instances {
-			if in.InstanceGroupID != "trainers" || len(in.NetworkConfiguration) != 2 {
-				t.Errorf("instance %s: group %q, %d interfaces", in.ID, in.InstanceGroupID, len(in.NetworkConfiguration))
-			}
-			ids = append(ids, in.ID)
-		}
-		if out.NextPageToken == "" {
+		pageIDs, next := trainersInstancesPage(t, s, token)
+		ids = append(ids, pageIDs...)
+		if next == "" {
 			break
 		}
-		token = out.NextPageToken
+		token = next
 	}
 	if len(ids) != 3 {
 		t.Errorf("trainers holds %v, want its three hosts", ids)
@@ -327,24 +305,7 @@ func failedFiredGroup(t *testing.T, s *state) []map[string]any {
 func TestAFailedCreateGivesBackThePoolsThatNeverStartedProvisioning(t *testing.T) {
 	s := newState()
 	reads := failedFiredGroup(t, s)
-	var phases []string
-	for _, out := range reads[:len(reads)-1] {
-		pools := poolsOf(t, out)
-		if phase, ok := pools["control-plane"]["reservationPhase"]; ok {
-			t.Errorf("the kept pool read phase %v", phase)
-		}
-		if phase, ok := pools["gpu-workers"]["reservationPhase"]; ok {
-			if out["statusReason"] != rollbackInFlight || out["stateMessage"] != rollbackInFlight {
-				t.Errorf("rolling back, the group says %v", out["statusReason"])
-			}
-			if len(phases) == 0 || phases[len(phases)-1] != phase {
-				phases = append(phases, fmt.Sprint(phase))
-			}
-		}
-	}
-	if fmt.Sprint(phases) != "[releasing released]" {
-		t.Errorf("the unfired pool read phases %v, want releasing then released", phases)
-	}
+	checkUnstartedPoolRelease(t, reads[:len(reads)-1])
 	final := reads[len(reads)-1]
 	const want = "provisioning failed; node pool(s) control-plane were kept because their hosts had started " +
 		"provisioning; delete the group to remove them; node pool(s) gpu-workers were released"
@@ -363,31 +324,7 @@ func TestAFailedCreateGivesBackThePoolsThatNeverStartedProvisioning(t *testing.T
 func TestAHostThatFailedProvisioningPartWayReadsDegraded(t *testing.T) {
 	s := newState()
 	failedFiredGroup(t, s)
-	hosts := func(query string) []map[string]any {
-		t.Helper()
-		code, out := in(t, s.listInstances, http.MethodGet, "r", "p", nil, "")
-		if query != "" {
-			req := httptest.NewRequest(http.MethodGet, "/?"+query, nil)
-			req.SetPathValue("region", "r")
-			req.SetPathValue("project", "p")
-			rec := httptest.NewRecorder()
-			s.listInstances(rec, req)
-			code = rec.Code
-			out = nil
-			if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil {
-				t.Fatal(err)
-			}
-		}
-		if code != http.StatusOK {
-			t.Fatalf("list: %d %v", code, out)
-		}
-		var got []map[string]any
-		for _, in := range listOf(t, out["instances"]) {
-			got = append(got, object(t, in))
-		}
-		return got
-	}
-	got := hosts("")
+	got := listFailedGroupHosts(t, s, "")
 	if len(got) != 1 || got[0]["state"] != "degraded" || got[0]["stateMessage"] != provisionFailedPartWay {
 		t.Fatalf("the failed group's hosts read %v, want one degraded", got)
 	}
@@ -399,9 +336,34 @@ func TestAHostThatFailedProvisioningPartWayReadsDegraded(t *testing.T) {
 			break
 		}
 	}
-	if got := hosts("showDeleted=true"); len(got) != 1 || got[0]["state"] != "deleted" {
+	if got := listFailedGroupHosts(t, s, "showDeleted=true"); len(got) != 1 || got[0]["state"] != "deleted" {
 		t.Errorf("after the delete the hosts read %v", got)
 	}
+}
+
+func listFailedGroupHosts(t *testing.T, s *state, query string) []map[string]any {
+	t.Helper()
+	code, out := in(t, s.listInstances, http.MethodGet, "r", "p", nil, "")
+	if query != "" {
+		req := httptest.NewRequest(http.MethodGet, "/?"+query, nil)
+		req.SetPathValue("region", "r")
+		req.SetPathValue("project", "p")
+		rec := httptest.NewRecorder()
+		s.listInstances(rec, req)
+		code = rec.Code
+		out = nil
+		if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if code != http.StatusOK {
+		t.Fatalf("list: %d %v", code, out)
+	}
+	var got []map[string]any
+	for _, in := range listOf(t, out["instances"]) {
+		got = append(got, object(t, in))
+	}
+	return got
 }
 
 // API v1.3.1 grants a group only the addresses its running members have. A
@@ -442,6 +404,100 @@ func TestAGroupGrantTakesOnlyTheAddressesMembersHave(t *testing.T) {
 	if got := grant(); got["state"] != "active" || len(listOf(t, got["resolvedAddresses"])) != 2 {
 		t.Fatalf("granted: %v", got)
 	}
+	checkScaledGroupGrant(t, s, grant)
+
+	g.kept = "workers"
+	got := grant()
+	if got["state"] != "failed" || got["stateReason"] != "GROUP_NO_READY_HOSTS" || len(listOf(t, got["resolvedAddresses"])) != 3 {
+		t.Errorf("with no member addressed, the grant reads %v, want its stored three kept", got)
+	}
+}
+
+// The instance list pages by offset as the contract documents it: the page
+// asked for, the filtered `totalCount`, and a 422 for a `limit` past 200, for
+// a value out of range, or for a request that mixes in the cursor.
+func TestInstancesPageByOffset(t *testing.T) {
+	s := newState()
+	groupHolding(s, "trainers", map[string]int32{"gpu": 2, "cpu": 1})
+	groupHolding(s, "loaders", map[string]int32{"cpu": 1})
+
+	seen := map[string]bool{}
+	for offset := 0; offset < 4; offset += 3 {
+		code, out := readInstancesOffsetPage(t, s, fmt.Sprintf("offset=%d&limit=3", offset))
+		if code != http.StatusOK || out.TotalCount == nil || *out.TotalCount != 4 ||
+			*out.Offset != offset || *out.Limit != 3 || out.Next != "" {
+			t.Fatalf("offset %d: %d %+v, want a page at %d of limit 3, totalCount 4 and no token", offset, code, out, offset)
+		}
+		for _, in := range out.Instances {
+			seen[in.ID] = true
+		}
+	}
+	if len(seen) != 4 {
+		t.Errorf("two offset pages of 3 held %d distinct instances, want all 4", len(seen))
+	}
+	if _, out := readInstancesOffsetPage(t, s, "offset=0&limit=200&instanceGroupId=trainers"); len(out.Instances) != 3 || *out.TotalCount != 3 {
+		t.Errorf("a filtered page: %d rows, totalCount %v, want 3 and 3", len(out.Instances), out.TotalCount)
+	}
+	for _, query := range []string{"limit=201", "limit=0", "offset=-1", "includeTotal=maybe", "offset=0&pageSize=2", "limit=2&pageToken=x"} {
+		if code, _ := readInstancesOffsetPage(t, s, query); code != http.StatusUnprocessableEntity {
+			t.Errorf("?%s answered %d, want the contract's 422", query, code)
+		}
+	}
+}
+
+func trainersInstancesPage(t *testing.T, s *state, token string) (ids []string, next string) {
+	t.Helper()
+	rec := httptest.NewRecorder()
+	s.listInstances(rec, httptest.NewRequest(http.MethodGet, "/?pageSize=200&instanceGroupId=trainers&pageToken="+token, nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("%d %s", rec.Code, rec.Body)
+	}
+	var out struct {
+		Instances []struct {
+			ID                   string `json:"id"`
+			InstanceGroupID      string `json:"instanceGroupId"`
+			NetworkConfiguration []struct {
+				Type, MacAddress, GUID string
+			} `json:"networkConfiguration"`
+		} `json:"instances"`
+		NextPageToken string `json:"nextPageToken"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil {
+		t.Fatal(err)
+	}
+	for _, in := range out.Instances {
+		if in.InstanceGroupID != "trainers" || len(in.NetworkConfiguration) != 2 {
+			t.Errorf("instance %s: group %q, %d interfaces", in.ID, in.InstanceGroupID, len(in.NetworkConfiguration))
+		}
+		ids = append(ids, in.ID)
+	}
+	return ids, out.NextPageToken
+}
+
+func checkUnstartedPoolRelease(t *testing.T, reads []map[string]any) {
+	t.Helper()
+	var phases []string
+	for _, out := range reads {
+		pools := poolsOf(t, out)
+		if phase, ok := pools["control-plane"]["reservationPhase"]; ok {
+			t.Errorf("the kept pool read phase %v", phase)
+		}
+		if phase, ok := pools["gpu-workers"]["reservationPhase"]; ok {
+			if out["statusReason"] != rollbackInFlight || out["stateMessage"] != rollbackInFlight {
+				t.Errorf("rolling back, the group says %v", out["statusReason"])
+			}
+			if len(phases) == 0 || phases[len(phases)-1] != phase {
+				phases = append(phases, fmt.Sprint(phase))
+			}
+		}
+	}
+	if fmt.Sprint(phases) != "[releasing released]" {
+		t.Errorf("the unfired pool read phases %v, want releasing then released", phases)
+	}
+}
+
+func checkScaledGroupGrant(t *testing.T, s *state, grant func() map[string]any) {
+	t.Helper()
 	if code, out := in(t, s.scaleInstanceGroup, http.MethodPost, "r", "p", map[string]string{"id": "g"},
 		`{"nodePools":[{"nodePool":"workers","size":3}]}`); code != http.StatusOK {
 		t.Fatalf("scale: %d %v", code, out)
@@ -459,60 +515,25 @@ func TestAGroupGrantTakesOnlyTheAddressesMembersHave(t *testing.T) {
 		t.Errorf("once the host runs, the grant reads %v", got)
 	}
 
-	g.kept = "workers"
-	got := grant()
-	if got["state"] != "failed" || got["stateReason"] != "GROUP_NO_READY_HOSTS" || len(listOf(t, got["resolvedAddresses"])) != 3 {
-		t.Errorf("with no member addressed, the grant reads %v, want its stored three kept", got)
-	}
 }
 
-// The instance list pages by offset as the contract documents it: the page
-// asked for, the filtered `totalCount`, and a 422 for a `limit` past 200, for
-// a value out of range, or for a request that mixes in the cursor.
-func TestInstancesPageByOffset(t *testing.T) {
-	s := newState()
-	groupHolding(s, "trainers", map[string]int32{"gpu": 2, "cpu": 1})
-	groupHolding(s, "loaders", map[string]int32{"cpu": 1})
+type instancesOffsetPage struct {
+	Instances  []struct{ ID string } `json:"instances"`
+	TotalCount *int                  `json:"totalCount"`
+	Offset     *int                  `json:"offset"`
+	Limit      *int                  `json:"limit"`
+	Next       string                `json:"nextPageToken"`
+}
 
-	type answer struct {
-		Instances  []struct{ ID string } `json:"instances"`
-		TotalCount *int                  `json:"totalCount"`
-		Offset     *int                  `json:"offset"`
-		Limit      *int                  `json:"limit"`
-		Next       string                `json:"nextPageToken"`
-	}
-	get := func(query string) (int, answer) {
-		rec := httptest.NewRecorder()
-		s.listInstances(rec, httptest.NewRequest(http.MethodGet, "/?"+query, nil))
-		var out answer
-		if rec.Code == http.StatusOK {
-			if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil {
-				t.Fatalf("%s: %v", rec.Body, err)
-			}
-		}
-		return rec.Code, out
-	}
-
-	seen := map[string]bool{}
-	for offset := 0; offset < 4; offset += 3 {
-		code, out := get(fmt.Sprintf("offset=%d&limit=3", offset))
-		if code != http.StatusOK || out.TotalCount == nil || *out.TotalCount != 4 ||
-			*out.Offset != offset || *out.Limit != 3 || out.Next != "" {
-			t.Fatalf("offset %d: %d %+v, want a page at %d of limit 3, totalCount 4 and no token", offset, code, out, offset)
-		}
-		for _, in := range out.Instances {
-			seen[in.ID] = true
+func readInstancesOffsetPage(t *testing.T, s *state, query string) (int, instancesOffsetPage) {
+	t.Helper()
+	rec := httptest.NewRecorder()
+	s.listInstances(rec, httptest.NewRequest(http.MethodGet, "/?"+query, nil))
+	var out instancesOffsetPage
+	if rec.Code == http.StatusOK {
+		if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil {
+			t.Fatalf("%s: %v", rec.Body, err)
 		}
 	}
-	if len(seen) != 4 {
-		t.Errorf("two offset pages of 3 held %d distinct instances, want all 4", len(seen))
-	}
-	if _, out := get("offset=0&limit=200&instanceGroupId=trainers"); len(out.Instances) != 3 || *out.TotalCount != 3 {
-		t.Errorf("a filtered page: %d rows, totalCount %v, want 3 and 3", len(out.Instances), out.TotalCount)
-	}
-	for _, query := range []string{"limit=201", "limit=0", "offset=-1", "includeTotal=maybe", "offset=0&pageSize=2", "limit=2&pageToken=x"} {
-		if code, _ := get(query); code != http.StatusUnprocessableEntity {
-			t.Errorf("?%s answered %d, want the contract's 422", query, code)
-		}
-	}
+	return rec.Code, out
 }

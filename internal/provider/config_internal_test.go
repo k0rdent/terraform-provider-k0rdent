@@ -358,20 +358,7 @@ func TestTheProviderRestatesNoAPIPath(t *testing.T) {
 			continue
 		}
 		scanned++
-		source, err := os.ReadFile(file)
-		if err != nil {
-			t.Fatalf("read %s: %v", file, err)
-		}
-		for i, line := range strings.Split(string(source), "\n") {
-			if !strings.Contains(line, "/v1") || strings.HasPrefix(strings.TrimSpace(line), "//") {
-				continue
-			}
-			if slices.ContainsFunc(allowed, func(a string) bool { return strings.Contains(line, a) }) {
-				continue
-			}
-			t.Errorf("%s:%d writes an API path out; use a generated client operation, or one of "+
-				"the help-text constants in config.go:\n  %s", file, i+1, strings.TrimSpace(line))
-		}
+		checkGoFileForAPIPaths(t, file, allowed)
 	}
 	if scanned < 5 {
 		t.Fatalf("only scanned %d files; the glob is not finding the package", scanned)
@@ -411,13 +398,7 @@ func TestRequireRegionAndProjectExplainHowToSetThem(t *testing.T) {
 func TestCredentialResolution(t *testing.T) {
 	t.Parallel()
 
-	tests := []struct {
-		name        string
-		env         map[string]string
-		wantKind    CredentialKind
-		wantErr     string
-		wantWarning bool
-	}{
+	tests := []credentialResolutionCase{
 		{
 			name: "service account",
 			env: map[string]string{
@@ -470,34 +451,42 @@ func TestCredentialResolution(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 
-			got, diags := resolveSettings(blockValues{}, envMap(tc.env))
-
-			if tc.wantErr != "" {
-				if !diags.HasError() {
-					t.Fatalf("expected error %q, got none", tc.wantErr)
-				}
-				if !containsSummary(diags.Errors(), tc.wantErr) {
-					t.Fatalf("expected error %q, got %v", tc.wantErr, diags.Errors())
-				}
-				return
-			}
-
-			if diags.HasError() {
-				t.Fatalf("unexpected errors: %v", diags.Errors())
-			}
-			if got.Credential.Kind != tc.wantKind {
-				t.Fatalf("Kind = %q, want %q", got.Credential.Kind, tc.wantKind)
-			}
-			if tc.wantWarning && diags.WarningsCount() == 0 {
-				t.Error("expected a warning, got none")
-			}
-			if !tc.wantWarning && diags.WarningsCount() != 0 {
-				t.Errorf("unexpected warnings: %v", diags.Warnings())
-			}
-			if got.Credential.build() == nil {
-				t.Error("build() returned a nil Credential")
-			}
+			checkCredentialResolution(t, tc)
 		})
+	}
+}
+
+type credentialResolutionCase struct {
+	name        string
+	env         map[string]string
+	wantKind    CredentialKind
+	wantErr     string
+	wantWarning bool
+}
+
+func checkCredentialResolution(t *testing.T, tc credentialResolutionCase) {
+	t.Helper()
+	got, diags := resolveSettings(blockValues{}, envMap(tc.env))
+
+	if tc.wantErr != "" {
+		checkCredentialResolutionError(t, diags, tc.wantErr)
+		return
+	}
+
+	if diags.HasError() {
+		t.Fatalf("unexpected errors: %v", diags.Errors())
+	}
+	if got.Credential.Kind != tc.wantKind {
+		t.Fatalf("Kind = %q, want %q", got.Credential.Kind, tc.wantKind)
+	}
+	if tc.wantWarning && diags.WarningsCount() == 0 {
+		t.Error("expected a warning, got none")
+	}
+	if !tc.wantWarning && diags.WarningsCount() != 0 {
+		t.Errorf("unexpected warnings: %v", diags.Warnings())
+	}
+	if got.Credential.build() == nil {
+		t.Error("build() returned a nil Credential")
 	}
 }
 
@@ -733,5 +722,33 @@ func TestDeleteNonemptyProjectsPrecedence(t *testing.T) {
 	}
 	if d := diags.Errors()[0].Detail(); !strings.Contains(d, EnvVar(envDeleteNonempty)) || !strings.Contains(d, deleteNonemptyAttribute) {
 		t.Errorf("the error doesn't name the variable and the attribute: %q", d)
+	}
+}
+
+func checkGoFileForAPIPaths(t *testing.T, file string, allowed []string) {
+	t.Helper()
+	source, err := os.ReadFile(file)
+	if err != nil {
+		t.Fatalf("read %s: %v", file, err)
+	}
+	for i, line := range strings.Split(string(source), "\n") {
+		if !strings.Contains(line, "/v1") || strings.HasPrefix(strings.TrimSpace(line), "//") {
+			continue
+		}
+		if slices.ContainsFunc(allowed, func(a string) bool { return strings.Contains(line, a) }) {
+			continue
+		}
+		t.Errorf("%s:%d writes an API path out; use a generated client operation, or one of "+
+			"the help-text constants in config.go:\n  %s", file, i+1, strings.TrimSpace(line))
+	}
+}
+
+func checkCredentialResolutionError(t *testing.T, diags diag.Diagnostics, want string) {
+	t.Helper()
+	if !diags.HasError() {
+		t.Fatalf("expected error %q, got none", want)
+	}
+	if !containsSummary(diags.Errors(), want) {
+		t.Fatalf("expected error %q, got %v", want, diags.Errors())
 	}
 }

@@ -19,6 +19,8 @@ import (
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent"
 )
 
+const vpcPeeringKind = "VPC peering"
+
 var (
 	_ resource.Resource                 = (*vpcPeeringResource)(nil)
 	_ resource.ResourceWithConfigure    = (*vpcPeeringResource)(nil)
@@ -27,8 +29,6 @@ var (
 	_ resource.ResourceWithModifyPlan   = (*vpcPeeringResource)(nil)
 	_ resource.ResourceWithUpgradeState = (*vpcPeeringResource)(nil)
 )
-
-const vpcPeeringResourceSuffix = "vpc_peering"
 
 // vpcPeeringResourceWith is the peering as the provider registers it, sharing
 // the provider's default_tags with its tags plan modifier.
@@ -233,7 +233,7 @@ func (r *vpcPeeringResource) Configure(_ context.Context, req resource.Configure
 func (r *vpcPeeringResource) ModifyPlan(ctx context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse) {
 	modifyScopePlan(ctx, r.meta, req, resp)
 	warnHeldVPCWrite(ctx, r.meta, req, resp, "vpc", "remote_vpc")
-	planTagsAllAtCreation(ctx, r.meta, "VPC peering", req, resp)
+	planTagsAllAtCreation(ctx, r.meta, vpcPeeringKind, req, resp)
 	if resp.Diagnostics.HasError() {
 		return
 	}
@@ -266,7 +266,7 @@ func (r *vpcPeeringResource) Create(ctx context.Context, req resource.CreateRequ
 
 	key, err := newCreateKey(plan.ID, true)
 	if err != nil {
-		addCreateKeyError(&resp.Diagnostics, "VPC peering", err)
+		addCreateKeyError(&resp.Diagnostics, vpcPeeringKind, err)
 		return
 	}
 
@@ -288,7 +288,7 @@ func (r *vpcPeeringResource) Create(ctx context.Context, req resource.CreateRequ
 	// recorded and waited out like a 201. A 409 for the same direction under
 	// another id finds nothing under this one, and is reported as it came.
 	create := convergingCreate{
-		key: key, kind: "VPC peering", what: "create the VPC peering",
+		key: key, kind: vpcPeeringKind, what: "create the VPC peering",
 		resourceName: ResourceName(vpcPeeringResourceSuffix),
 		importID:     nestedScopedImportID(target, vpc),
 		send: func(ctx context.Context) createAnswer {
@@ -489,7 +489,7 @@ func (r *vpcPeeringResource) IdentitySchema(_ context.Context, _ resource.Identi
 }
 
 func (r *vpcPeeringResource) read(ctx context.Context, target clusterTarget, vpc, id string, prior vpcPeeringModel) (vpcPeeringModel, bool, diag.Diagnostics) {
-	got, diags := readObject(ctx, "VPC peering", r.reader(target, vpc, id))
+	got, diags := readObject(ctx, vpcPeeringKind, r.reader(target, vpc, id))
 	if got == nil {
 		return vpcPeeringModel{}, false, diags
 	}
@@ -516,32 +516,6 @@ func (r *vpcPeeringResource) dependencies(target clusterTarget, vpc, remote stri
 		deps = append(deps, vpcDependency(r.meta, target, p["id"]))
 	}
 	return deps
-}
-
-// vpcRoute is getVPC's route, which a VPC's self_link is: region, project
-// and id.
-var vpcRoute = routeOf("getVPC")
-
-// remoteVPCURI is the URI the API takes for what `remote_vpc` names. A bare
-// id is a VPC in the peering's own region and project, the same as `vpc`, and
-// its URI is getVPC's path filled in from the contract's route, which is the
-// shape the create request documents. Anything with a slash is a URI already
-// and goes as written.
-func remoteVPCURI(target clusterTarget, remote string) string {
-	if strings.Contains(remote, "/") {
-		return remote
-	}
-	return vpcRoute.path(map[string]string{"region": target.region, "project": target.project, "id": remote})
-}
-
-// remoteVPCTarget is the scope and id of the VPC `remote_vpc` names, read
-// against the peering's own scope.
-func remoteVPCTarget(local clusterTarget, remote string) (clusterTarget, string, bool) {
-	p, ok := vpcRoute.params(remoteVPCURI(local, remote))
-	if !ok {
-		return clusterTarget{}, "", false
-	}
-	return clusterTarget{region: p["region"], project: p["project"]}, p["id"], true
 }
 
 // sameRemoteVPC reports whether two spellings of `remote_vpc` name one VPC,
@@ -610,7 +584,7 @@ func (r *vpcPeeringResource) reader(target clusterTarget, vpc, id string) stateR
 // "the other side is missing", which is exactly why Create warns instead of
 // waiting for one.
 var vpcPeeringStates = stateKind[k0rdent.VPCPeering]{
-	name:     "VPC peering",
+	name:     vpcPeeringKind,
 	resource: vpcPeeringResourceSuffix,
 	subject:  "this side of the peering",
 	// "an operation is already in flight (`creating` or `deleting`)."

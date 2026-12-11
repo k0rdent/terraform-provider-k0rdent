@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/hashicorp/terraform-plugin-framework/diag"
@@ -520,4 +521,32 @@ func probeVerdict(v verdict, err error) (bool, error) {
 	default:
 		return false, err
 	}
+}
+
+func stateDetail(message *string, reason string) string {
+	var parts []string
+	if reason != "" {
+		parts = append(parts, "reason "+reason)
+	}
+	if message != nil && *message != "" {
+		parts = append(parts, *message)
+	}
+	if len(parts) == 0 {
+		return ""
+	}
+	return ": " + strings.Join(parts, "; ")
+}
+
+func reasonString(r *k0rdent.StateReason) string {
+	if r == nil {
+		return ""
+	}
+	return string(*r)
+}
+
+// goingAway is a state that says the object is being deleted or already is.
+// It's left out of a list: adopting it plans against an object about to be
+// gone, and the apply after that would create it again.
+func goingAway(state string) bool {
+	return state == "deleting" || state == "deleted"
 }

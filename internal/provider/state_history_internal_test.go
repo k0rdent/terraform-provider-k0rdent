@@ -159,33 +159,9 @@ func parseStateType(raw json.RawMessage) (tftypes.Type, error) {
 		}
 		return tftypes.Map{ElementType: el}, nil
 	case "object":
-		var fields map[string]json.RawMessage
-		if err := json.Unmarshal(parts[1], &fields); err != nil {
-			return nil, err
-		}
-		attrs := make(map[string]tftypes.Type, len(fields))
-		for name, field := range fields {
-			t, err := parseStateType(field)
-			if err != nil {
-				return nil, fmt.Errorf("%s: %w", name, err)
-			}
-			attrs[name] = t
-		}
-		return tftypes.Object{AttributeTypes: attrs}, nil
+		return parseStateObject(parts[1])
 	case "tuple":
-		var fields []json.RawMessage
-		if err := json.Unmarshal(parts[1], &fields); err != nil {
-			return nil, err
-		}
-		var elems []tftypes.Type
-		for _, field := range fields {
-			t, err := parseStateType(field)
-			if err != nil {
-				return nil, err
-			}
-			elems = append(elems, t)
-		}
-		return tftypes.Tuple{ElementTypes: elems}, nil
+		return parseStateTuple(parts[1])
 	}
 	return nil, fmt.Errorf("unknown type kind %q", kind)
 }
@@ -230,46 +206,7 @@ func TestEveryResourceDeclaresItsStateHistory(t *testing.T) {
 			t.Errorf("%s has no entry in stateHistories", rr.typeName)
 			continue
 		}
-		if h.version() < 1 {
-			t.Errorf("%s is at schema version %d. Version 0 is what every build wrote before versions were declared, so a resource starts at 1", rr.typeName, h.version())
-		}
-		if rr.schema.Version != h.version() {
-			t.Errorf("%s declares schema version %d and its history is %d steps long. Set Version from the history, never by hand", rr.typeName, rr.schema.Version, h.version())
-		}
-		for i, step := range h.steps {
-			if strings.TrimSpace(step.why) == "" {
-				t.Errorf("%s: the step from version %d says nothing about what it migrates", rr.typeName, i)
-			}
-		}
-
-		upgrading, ok := rr.resource.(resource.ResourceWithUpgradeState)
-		if !ok {
-			t.Errorf("%s doesn't implement UpgradeState", rr.typeName)
-			continue
-		}
-		var got []int64
-		for v := range upgrading.UpgradeState(ctx) {
-			got = append(got, v)
-		}
-		slices.Sort(got)
-		if h.firstVersion < 0 || h.firstVersion > h.version() {
-			t.Errorf("%s says its first release declared version %d, and its history runs 0 to %d", rr.typeName, h.firstVersion, h.version())
-		}
-		var want []int64
-		for v := h.firstVersion; v < h.version(); v++ {
-			want = append(want, v)
-		}
-		if !slices.Equal(got, want) {
-			t.Errorf("%s upgrades from versions %v, want every prior version %v", rr.typeName, got, want)
-		}
-
-		_, moves := rr.resource.(resource.ResourceWithMoveState)
-		switch {
-		case len(h.formerNames) > 0 && !moves:
-			t.Errorf("%s was once registered under another name and doesn't implement MoveState, so a moved block from that name fails", rr.typeName)
-		case len(h.formerNames) == 0 && moves:
-			t.Errorf("%s implements MoveState with no former name to move from", rr.typeName)
-		}
+		checkDeclaredStateHistory(t, ctx, rr, h)
 	}
 	for suffix := range stateHistories {
 		if !seen[suffix] {
@@ -325,42 +262,8 @@ func snapshotProblems(dir, typeName, suffix string, h stateHistory, got []byte, 
 		return problems
 	}
 
-	// Every earlier version stays committed and parseable, because the
-	// upgrade test below builds its prior states from them.
-	var problems []string
-	shapes := map[int64]tftypes.Type{}
-	for v := h.firstVersion; v <= current; v++ {
-		typ, loadErr := loadSnapshot(dir, suffix, v)
-		switch {
-		case errors.Is(loadErr, fs.ErrNotExist):
-			problems = append(problems, fmt.Sprintf("%s: %s doesn't exist.\n"+
-				"If the resource is new and no release has ever stored it at version %d, say so: set firstVersion: %d in its\n"+
-				"stateHistories entry (state_history.go), so that nothing expects a state from before it.\n"+
-				"If a release did store it there, restore the file from git: it's the shape in people's state files.",
-				typeName, snapshotPath(dir, suffix, v), v, current))
-			continue
-		case loadErr != nil:
-			problems = append(problems, fmt.Sprintf("%s: %v", typeName, loadErr))
-			continue
-		}
-		shapes[v] = typ
-	}
-	// Every attribute that leaves the shape at a step has to be accounted
-	// for by that step, or a rename could drop a value with nothing failing.
-	for v := h.firstVersion; v < current; v++ {
-		before, haveBefore := shapes[v]
-		after, haveAfter := shapes[v+1]
-		if haveBefore && haveAfter {
-			// What a build added to version v later is in some states at v,
-			// so the step from v accounts for it too.
-			if grown, errs := withAdded(before, h.addedAt(v)); len(errs) == 0 {
-				before = grown
-			} else {
-				problems = append(problems, fmt.Sprintf("%s: version %d's addedLater: %s", typeName, v, strings.Join(errs, ", ")))
-			}
-			problems = append(problems, stepProblems(typeName, v, h.steps[v], before, after)...)
-		}
-	}
+	shapes, problems := readPriorStateShapes(dir, typeName, suffix, h)
+	problems = append(problems, checkSnapshotTransitions(typeName, h, shapes)...)
 	entries, err := os.ReadDir(filepath.Join(dir, suffix))
 	if err != nil {
 		return append(problems, err.Error())
@@ -489,29 +392,7 @@ func TestEveryPriorStateVersionUpgradesThroughTheProtocol(t *testing.T) {
 		// lacks whatever was added to it later, and has to read with each
 		// of those null.
 		for v := h.firstVersion; v <= h.version(); v++ {
-			prior := populated(readSnapshot(t, rr.suffix, v), "")
-			raw, err := json.Marshal(prior)
-			if err != nil {
-				t.Fatal(err)
-			}
-			got, diags := upgradeThroughProtocol(t, server, rr.typeName, v, raw)
-			if errs := diagnosticErrors(diags); len(errs) > 0 {
-				t.Errorf("%s: upgrading a version %d state failed: %v", rr.typeName, v, errs)
-				continue
-			}
-			if !h.shapeUnchangedSince(v) {
-				// A step that rewrites the state carries its own test, with the
-				// before and after it was written for.
-				continue
-			}
-			want, err := tftypes.ValueFromJSONWithOpts(raw, typ, tftypes.ValueFromJSONOpts{IgnoreUndefinedAttributes: true})
-			if err != nil {
-				t.Fatalf("%s: %v", rr.typeName, err)
-			}
-			if !got.Equal(want) {
-				diffs, diffErr := want.Diff(got)
-				t.Errorf("%s: upgrading from version %d changed the value, and no step since then changes the shape:\n%v %v", rr.typeName, v, diffs, diffErr)
-			}
+			checkPriorStateUpgrade(t, server, rr, h, typ, v)
 		}
 	}
 }
@@ -923,27 +804,7 @@ func stepProblems(typeName string, v int64, step stateStep, before, after tftype
 		return append(problems, fmt.Sprintf("%s: the step from version %d to %d moves %d attributes and has no apply to carry them", typeName, v, v+1, len(step.moved)))
 	}
 
-	// populated gives every string a value of its own path, so a value that
-	// lands in the wrong place, or nowhere, shows.
-	original, isObject := populated(before, "").(map[string]any)
-	state, alsoObject := populated(before, "").(map[string]any)
-	if !isObject || !alsoObject {
-		return append(problems, fmt.Sprintf("%s: the version %d state isn't an object", typeName, v))
-	}
-	if err := step.apply(state); err != nil {
-		return append(problems, fmt.Sprintf("%s: the step from version %d to %d fails on a fully populated state: %v", typeName, v, v+1, err))
-	}
-	for from, to := range step.moved {
-		want, _ := valueAt(before, original, strings.Split(from, "."))
-		got, ok := valueAt(after, state, strings.Split(to, "."))
-		switch {
-		case !ok:
-			problems = append(problems, fmt.Sprintf("%s: the step from version %d to %d moves %s to %s, which isn't in v%d.json or isn't set after the step", typeName, v, v+1, from, to, v+1))
-		case !reflect.DeepEqual(got, want):
-			problems = append(problems, fmt.Sprintf("%s: the step from version %d to %d moves %s to %s, and after it %s holds %v, not %v", typeName, v, v+1, from, to, to, got, want))
-		}
-	}
-	return problems
+	return append(problems, checkMovedStateValues(typeName, v, step, before, after)...)
 }
 
 // addedLaterProblems compares the shape the schema stores now with the
@@ -1109,13 +970,8 @@ func valueAt(typ tftypes.Type, value any, path []string) (any, bool) {
 			typ, value = tt.ElementType, m["key"]
 			continue
 		case tftypes.Object:
-			attr, ok := tt.AttributeTypes[path[0]]
-			m, isObject := value.(map[string]any)
-			if !ok || !isObject {
-				return nil, false
-			}
-			held, set := m[path[0]]
-			if !set {
+			attr, held, ok := objectStateValue(tt, value, path[0])
+			if !ok {
 				return nil, false
 			}
 			typ, value, path = attr, held, path[1:]
@@ -1354,4 +1210,199 @@ func (h stateHistory) shapeUnchangedSince(v int64) bool {
 		}
 	}
 	return true
+}
+
+func parseStateObject(raw json.RawMessage) (tftypes.Type, error) {
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &fields); err != nil {
+		return nil, err
+	}
+	attrs := make(map[string]tftypes.Type, len(fields))
+	for name, field := range fields {
+		t, err := parseStateType(field)
+		if err != nil {
+			return nil, fmt.Errorf("%s: %w", name, err)
+		}
+		attrs[name] = t
+	}
+	return tftypes.Object{AttributeTypes: attrs}, nil
+}
+
+func parseStateTuple(raw json.RawMessage) (tftypes.Type, error) {
+	var fields []json.RawMessage
+	if err := json.Unmarshal(raw, &fields); err != nil {
+		return nil, err
+	}
+	var elems []tftypes.Type
+	for _, field := range fields {
+		t, err := parseStateType(field)
+		if err != nil {
+			return nil, err
+		}
+		elems = append(elems, t)
+	}
+	return tftypes.Tuple{ElementTypes: elems}, nil
+}
+
+func checkDeclaredStateHistory(t *testing.T, ctx context.Context, rr registeredResource, h stateHistory) {
+	t.Helper()
+	if h.version() < 1 {
+		t.Errorf("%s is at schema version %d. Version 0 is what every build wrote before versions were declared, so a resource starts at 1", rr.typeName, h.version())
+	}
+	if rr.schema.Version != h.version() {
+		t.Errorf("%s declares schema version %d and its history is %d steps long. Set Version from the history, never by hand", rr.typeName, rr.schema.Version, h.version())
+	}
+	for i, step := range h.steps {
+		if strings.TrimSpace(step.why) == "" {
+			t.Errorf("%s: the step from version %d says nothing about what it migrates", rr.typeName, i)
+		}
+	}
+
+	if !checkStateHistoryUpgraders(t, ctx, rr, h) {
+		return
+	}
+
+	_, moves := rr.resource.(resource.ResourceWithMoveState)
+	switch {
+	case len(h.formerNames) > 0 && !moves:
+		t.Errorf("%s was once registered under another name and doesn't implement MoveState, so a moved block from that name fails", rr.typeName)
+	case len(h.formerNames) == 0 && moves:
+		t.Errorf("%s implements MoveState with no former name to move from", rr.typeName)
+	}
+}
+
+func checkStateHistoryUpgraders(t *testing.T, ctx context.Context, rr registeredResource, h stateHistory) bool {
+	t.Helper()
+	upgrading, ok := rr.resource.(resource.ResourceWithUpgradeState)
+	if !ok {
+		t.Errorf("%s doesn't implement UpgradeState", rr.typeName)
+		return false
+	}
+	var got []int64
+	for v := range upgrading.UpgradeState(ctx) {
+		got = append(got, v)
+	}
+	slices.Sort(got)
+	if h.firstVersion < 0 || h.firstVersion > h.version() {
+		t.Errorf("%s says its first release declared version %d, and its history runs 0 to %d", rr.typeName, h.firstVersion, h.version())
+	}
+	var want []int64
+	for v := h.firstVersion; v < h.version(); v++ {
+		want = append(want, v)
+	}
+	if !slices.Equal(got, want) {
+		t.Errorf("%s upgrades from versions %v, want every prior version %v", rr.typeName, got, want)
+	}
+
+	return true
+}
+
+func readPriorStateShapes(dir, typeName, suffix string, h stateHistory) (map[int64]tftypes.Type, []string) {
+	// Every earlier version stays committed and parseable, because the
+	// upgrade test below builds its prior states from them.
+	var problems []string
+	shapes := map[int64]tftypes.Type{}
+	for v := h.firstVersion; v <= h.version(); v++ {
+		typ, loadErr := loadSnapshot(dir, suffix, v)
+		switch {
+		case errors.Is(loadErr, fs.ErrNotExist):
+			problems = append(problems, fmt.Sprintf("%s: %s doesn't exist.\n"+
+				"If the resource is new and no release has ever stored it at version %d, say so: set firstVersion: %d in its\n"+
+				"stateHistories entry (state_history.go), so that nothing expects a state from before it.\n"+
+				"If a release did store it there, restore the file from git: it's the shape in people's state files.",
+				typeName, snapshotPath(dir, suffix, v), v, h.version()))
+			continue
+		case loadErr != nil:
+			problems = append(problems, fmt.Sprintf("%s: %v", typeName, loadErr))
+			continue
+		}
+		shapes[v] = typ
+	}
+	return shapes, problems
+}
+
+func checkSnapshotTransitions(typeName string, h stateHistory, shapes map[int64]tftypes.Type) []string {
+	// Every attribute that leaves the shape at a step has to be accounted
+	// for by that step, or a rename could drop a value with nothing failing.
+	var problems []string
+	for v := h.firstVersion; v < h.version(); v++ {
+		before, haveBefore := shapes[v]
+		after, haveAfter := shapes[v+1]
+		if haveBefore && haveAfter {
+			// What a build added to version v later is in some states at v,
+			// so the step from v accounts for it too.
+			if grown, errs := withAdded(before, h.addedAt(v)); len(errs) == 0 {
+				before = grown
+			} else {
+				problems = append(problems, fmt.Sprintf("%s: version %d's addedLater: %s", typeName, v, strings.Join(errs, ", ")))
+			}
+			problems = append(problems, stepProblems(typeName, v, h.steps[v], before, after)...)
+		}
+	}
+	return problems
+}
+
+func checkPriorStateUpgrade(t *testing.T, server tfprotov6.ProviderServer, rr registeredResource, h stateHistory, typ tftypes.Type, v int64) {
+	t.Helper()
+	prior := populated(readSnapshot(t, rr.suffix, v), "")
+	raw, err := json.Marshal(prior)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, diags := upgradeThroughProtocol(t, server, rr.typeName, v, raw)
+	if errs := diagnosticErrors(diags); len(errs) > 0 {
+		t.Errorf("%s: upgrading a version %d state failed: %v", rr.typeName, v, errs)
+		return
+	}
+	if !h.shapeUnchangedSince(v) {
+		// A step that rewrites the state carries its own test, with the
+		// before and after it was written for.
+		return
+	}
+	want, err := tftypes.ValueFromJSONWithOpts(raw, typ, tftypes.ValueFromJSONOpts{IgnoreUndefinedAttributes: true})
+	if err != nil {
+		t.Fatalf("%s: %v", rr.typeName, err)
+	}
+	if !got.Equal(want) {
+		diffs, diffErr := want.Diff(got)
+		t.Errorf("%s: upgrading from version %d changed the value, and no step since then changes the shape:\n%v %v", rr.typeName, v, diffs, diffErr)
+	}
+}
+
+func checkMovedStateValues(typeName string, v int64, step stateStep, before, after tftypes.Type) []string {
+	var problems []string
+	// populated gives every string a value of its own path, so a value that
+	// lands in the wrong place, or nowhere, shows.
+	original, isObject := populated(before, "").(map[string]any)
+	state, alsoObject := populated(before, "").(map[string]any)
+	if !isObject || !alsoObject {
+		return append(problems, fmt.Sprintf("%s: the version %d state isn't an object", typeName, v))
+	}
+	if err := step.apply(state); err != nil {
+		return append(problems, fmt.Sprintf("%s: the step from version %d to %d fails on a fully populated state: %v", typeName, v, v+1, err))
+	}
+	for from, to := range step.moved {
+		want, _ := valueAt(before, original, strings.Split(from, "."))
+		got, ok := valueAt(after, state, strings.Split(to, "."))
+		switch {
+		case !ok:
+			problems = append(problems, fmt.Sprintf("%s: the step from version %d to %d moves %s to %s, which isn't in v%d.json or isn't set after the step", typeName, v, v+1, from, to, v+1))
+		case !reflect.DeepEqual(got, want):
+			problems = append(problems, fmt.Sprintf("%s: the step from version %d to %d moves %s to %s, and after it %s holds %v, not %v", typeName, v, v+1, from, to, to, got, want))
+		}
+	}
+	return problems
+}
+
+func objectStateValue(typ tftypes.Object, value any, name string) (tftypes.Type, any, bool) {
+	attr, ok := typ.AttributeTypes[name]
+	m, isObject := value.(map[string]any)
+	if !ok || !isObject {
+		return nil, nil, false
+	}
+	held, set := m[name]
+	if !set {
+		return nil, nil, false
+	}
+	return attr, held, true
 }

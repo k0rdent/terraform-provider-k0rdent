@@ -55,12 +55,12 @@ type tenantState struct {
 	noun string
 	// loses says what a replacement destroys, as a sentence.
 	loses string
+	// letsThrough is a replacement of the attribute at p the kind allows
+	// without allow_replace.
+	letsThrough func(ctx context.Context, p path.Path, private privateState) bool
 }
 
 var (
-	clusterTenantState = tenantState{noun: "cluster",
-		loses: "A cluster runs tenant workloads, and a replacement deletes it, its nodes and " +
-			"everything scheduled on them before a new, empty cluster is created."}
 	instanceGroupTenantState = tenantState{noun: "instance group",
 		loses: "An instance group's hosts run tenant workloads, and a replacement deprovisions " +
 			"every host in it before new ones are provisioned."}
@@ -298,7 +298,7 @@ func guardReplacement(ctx context.Context, what tenantState, req resource.Modify
 		return
 	}
 	for _, r := range replacing {
-		if what == clusterTenantState && r.path.Equal(failedCreateReplacementPath) && loadCreateRecord(ctx, req.Private, heldUID(ctx, req.Private)).failed() {
+		if what.letsThrough != nil && what.letsThrough(ctx, r.path, req.Private) {
 			continue
 		}
 		refuseReplacement(&resp.Diagnostics, r.path, r.from, r.to, what)
@@ -496,4 +496,28 @@ func (in probeInput) replaces(a schema.Attribute, p path.Path) (from, to attr.Va
 		}
 	}
 	return nil, nil, false
+}
+
+// onlyReferencesUnknown reports whether two `ssh_access` values differ only
+// in references planned unknown by replaceOnChangedKeys.
+func onlyReferencesUnknown(from, to attr.Value) bool {
+	f, okFrom := from.(types.Set)
+	t, okTo := to.(types.Set)
+	if !okFrom || !okTo || f.IsNull() || t.IsNull() || f.IsUnknown() || t.IsUnknown() {
+		return from.Equal(to)
+	}
+	strip := func(s types.Set) (types.Set, bool) {
+		var users []sshUserModel
+		if s.ElementsAs(context.Background(), &users, false).HasError() {
+			return s, false
+		}
+		for i := range users {
+			users[i].Credentials = types.ListNull(types.StringType)
+		}
+		out, d := types.SetValueFrom(context.Background(), sshUserObjectType(), users)
+		return out, !d.HasError()
+	}
+	fs, ok1 := strip(f)
+	ts, ok2 := strip(t)
+	return ok1 && ok2 && fs.Equal(ts)
 }

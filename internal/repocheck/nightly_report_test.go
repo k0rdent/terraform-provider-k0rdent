@@ -87,10 +87,7 @@ func TestNightlyReportActsOnlyOnItsOwnIssue(t *testing.T) {
 		pull   = `{"number":8,"user":{"login":"github-actions[bot]"},"pull_request":{"url":"x"}}`
 		own    = `{"number":9,"user":{"login":"github-actions[bot]"}}`
 	)
-	for _, c := range []struct {
-		name, result, issues string
-		want, never          []string
-	}{
+	for _, c := range []nightlyReportCase{
 		{"a failure edits the workflow's issue", "failure", "[" + others + "," + pull + "," + own + "]",
 			[]string{"issue edit 9"}, []string{" 7", " 8", "issue create"}},
 		{"a failure opens one when only someone else's is labeled", "failure", "[" + others + "," + pull + "]",
@@ -102,47 +99,62 @@ func TestNightlyReportActsOnlyOnItsOwnIssue(t *testing.T) {
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			t.Parallel()
-			dir := t.TempDir()
-			bin := filepath.Join(dir, "bin")
-			if err := os.Mkdir(bin, 0o700); err != nil {
-				t.Fatal(err)
-			}
-			if err := os.WriteFile(filepath.Join(bin, "gh"), []byte(fakeGH), 0o700); err != nil { //nolint:gosec // a test shim
-				t.Fatal(err)
-			}
-			if err := os.WriteFile(filepath.Join(dir, "report.sh"), []byte(script), 0o600); err != nil {
-				t.Fatal(err)
-			}
-			log := filepath.Join(dir, "gh.log")
-			// The runner's own bash flags for a run block.
-			cmd := exec.Command("bash", "--noprofile", "--norc", "-eo", "pipefail", filepath.Join(dir, "report.sh"))
-			cmd.Env = append(os.Environ(),
-				"PATH="+bin+string(os.PathListSeparator)+os.Getenv("PATH"),
-				"GH_LOG="+log, "ISSUES="+c.issues, "GH_REPO=o/r", "RUN_ID=1", "RUN_URL=https://example.invalid/run/1",
-				"DEMO="+c.result, "SIGNING_KEY="+c.result, "CLI_RELEASES="+c.result)
-			if out, err := cmd.CombinedOutput(); err != nil {
-				t.Fatalf("the report step failed: %v\n%s", err, out)
-			}
-			raw, err := os.ReadFile(log) //nolint:gosec // the test's own log
-			if err != nil {
-				t.Fatal(err)
-			}
-			calls := string(raw)
-			for _, want := range c.want {
-				if !strings.Contains(calls, want) {
-					t.Errorf("no gh call with %q. Calls:\n%s", want, calls)
-				}
-			}
-			for _, line := range strings.Split(strings.TrimSpace(calls), "\n") {
-				if !strings.HasPrefix(line, "issue ") {
-					continue
-				}
-				for _, never := range c.never {
-					if strings.Contains(line, never) {
-						t.Errorf("gh %s touches what it must not (%q)", line, never)
-					}
-				}
-			}
+			calls := runNightlyReport(t, script, c)
+			checkNightlyCalls(t, calls, c)
 		})
+	}
+}
+
+type nightlyReportCase struct {
+	name, result, issues string
+	want, never          []string
+}
+
+func runNightlyReport(t *testing.T, script string, c nightlyReportCase) string {
+	t.Helper()
+	dir := t.TempDir()
+	bin := filepath.Join(dir, "bin")
+	if err := os.Mkdir(bin, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(bin, "gh"), []byte(fakeGH), 0o700); err != nil { //nolint:gosec // a test shim
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "report.sh"), []byte(script), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	log := filepath.Join(dir, "gh.log")
+	// The runner's own bash flags for a run block.
+	cmd := exec.Command("bash", "--noprofile", "--norc", "-eo", "pipefail", filepath.Join(dir, "report.sh"))
+	cmd.Env = append(os.Environ(),
+		"PATH="+bin+string(os.PathListSeparator)+os.Getenv("PATH"),
+		"GH_LOG="+log, "ISSUES="+c.issues, "GH_REPO=o/r", "RUN_ID=1", "RUN_URL=https://example.invalid/run/1",
+		"DEMO="+c.result, "SIGNING_KEY="+c.result, "CLI_RELEASES="+c.result)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("the report step failed: %v\n%s", err, out)
+	}
+	raw, err := os.ReadFile(log) //nolint:gosec // the test's own log
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(raw)
+}
+
+func checkNightlyCalls(t *testing.T, calls string, c nightlyReportCase) {
+	t.Helper()
+	for _, want := range c.want {
+		if !strings.Contains(calls, want) {
+			t.Errorf("no gh call with %q. Calls:\n%s", want, calls)
+		}
+	}
+	for _, line := range strings.Split(strings.TrimSpace(calls), "\n") {
+		if !strings.HasPrefix(line, "issue ") {
+			continue
+		}
+		for _, never := range c.never {
+			if strings.Contains(line, never) {
+				t.Errorf("gh %s touches what it must not (%q)", line, never)
+			}
+		}
 	}
 }

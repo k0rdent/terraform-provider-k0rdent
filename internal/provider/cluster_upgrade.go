@@ -99,16 +99,6 @@ func upgradePath(versions []k0rdent.ClusterTypeVersion, boundID, targetID string
 	return steps, ""
 }
 
-func (m *Meta) listVersions(ctx context.Context, region, typeID string, diags *diag.Diagnostics) ([]k0rdent.ClusterTypeVersion, bool) {
-	got, err := m.Client.ListClusterTypeVersionsWithResponse(ctx, region, typeID, nil)
-	if err != nil || got.JSON200 == nil {
-		httpResp, body := got.HTTPResult()
-		addAPIError(diags, "list the cluster type's versions", httpResp, body, err)
-		return nil, false
-	}
-	return got.JSON200.Versions, true
-}
-
 // versionBounds is one version on an upgrade route and the node pool bounds
 // it declares.
 type versionBounds struct {
@@ -150,7 +140,7 @@ type upgradeRoute struct {
 // route reads what an upgrade from boundID to wantID passes through. A refusal
 // says why there is no way there, and ok is false when a read failed.
 func (r *clusterResource) route(ctx context.Context, region, typeID, boundID, wantID string, diags *diag.Diagnostics) (upgradeRoute, string, bool) {
-	versions, ok := r.meta.listVersions(ctx, region, typeID, diags)
+	versions, ok := listVersions(ctx, r.meta, region, typeID, diags)
 	if !ok {
 		return upgradeRoute{}, "", false
 	}
@@ -168,7 +158,7 @@ func (r *clusterResource) route(ctx context.Context, region, typeID, boundID, wa
 	}
 	out := upgradeRoute{steps: steps}
 	for i, id := range ids {
-		v, found := r.meta.readVersion(ctx, region, typeID, id, diags)
+		v, found := readVersion(ctx, r.meta, region, typeID, id, diags)
 		if !found {
 			return upgradeRoute{}, "", false
 		}
@@ -818,7 +808,7 @@ func (r *clusterResource) upgradeRefused(ctx context.Context, h heldCluster, typ
 // bounds do not admit, which is the one 422 a user can fix from configuration.
 func (r *clusterResource) outsideBounds(ctx context.Context, h heldCluster, typeID string, to int32, next k0rdent.ClusterTypeVersion) (pool string, count int, allows string, ok bool) {
 	var ignored diag.Diagnostics
-	version, found := r.meta.readVersion(ctx, h.target.region, typeID, *next.VersionId, &ignored)
+	version, found := readVersion(ctx, r.meta, h.target.region, typeID, *next.VersionId, &ignored)
 	if !found {
 		return "", 0, "", false
 	}

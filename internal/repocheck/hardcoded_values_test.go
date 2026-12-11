@@ -381,45 +381,57 @@ func judgeInputs() (problems []string, inputs int, used map[attrRef]bool) {
 		walkAttributes(s.Attributes, "", func(path string, a attribute) {
 			ref := attrRef{s.Kind, suffix, path}
 			hardcoded := isHardcoded(s.Kind, suffix, path)
-			if catalogName.MatchString(path) && !hardcoded {
-				problems = append(problems, fmt.Sprintf("%s is named like a catalog value and is not on %s", ref, hardcodedValuesPage))
-			}
-			if strings.Contains(a.Doc, hardcodedValuesLink) && !hardcoded {
-				problems = append(problems, fmt.Sprintf("%s links %s from its description and is not on the page: drop the known-gap note or list it", ref, hardcodedValuesLink))
-			}
+			problems = append(problems, unlistedHardcodedValue(ref, a, hardcoded)...)
 			if !a.Required && !a.Optional {
 				return
 			}
 			inputs++
-			if hardcoded {
-				return
-			}
-			c, ok := classify(s.Kind, suffix, path)
-			if !ok {
-				problems = append(problems, fmt.Sprintf("%s is an input nobody has judged: classify it in internal/repocheck/hardcoded_values_test.go as free, read through a data source, or hardcoded and named on %s", ref, hardcodedValuesPage))
-				return
-			}
-			if _, exact := inputClasses[ref]; exact {
-				used[ref] = true
-			} else {
-				used[attrRef{s.Kind, "", path}] = true
-			}
-			if c.ReadBy == "" {
-				return
-			}
-			ds, registered := dataSources[c.ReadBy]
-			if !registered {
-				problems = append(problems, fmt.Sprintf("%s is said to be read through %s, which is not a registered data source", ref, provider.ResourceName(c.ReadBy)))
-				return
-			}
-			if c.From != "" {
-				if _, ok := ds.lookup(c.From); !ok {
-					problems = append(problems, fmt.Sprintf("%s is said to be read from %s.%s, which has no such attribute", ref, provider.ResourceName(c.ReadBy), c.From))
-				}
+			if !hardcoded {
+				problems = append(problems, classifyInput(ref, used, dataSources)...)
 			}
 		})
 	}
 	return problems, inputs, used
+}
+
+func unlistedHardcodedValue(ref attrRef, a attribute, hardcoded bool) []string {
+	var problems []string
+	if catalogName.MatchString(ref.Path) && !hardcoded {
+		problems = append(problems, fmt.Sprintf("%s is named like a catalog value and is not on %s", ref, hardcodedValuesPage))
+	}
+	if strings.Contains(a.Doc, hardcodedValuesLink) && !hardcoded {
+		problems = append(problems, fmt.Sprintf("%s links %s from its description and is not on the page: drop the known-gap note or list it", ref, hardcodedValuesLink))
+	}
+	return problems
+}
+
+func classifyInput(ref attrRef, used map[attrRef]bool, dataSources map[string]surface) []string {
+	c, ok := classify(ref.Kind, ref.Suffix, ref.Path)
+	if !ok {
+		return []string{fmt.Sprintf("%s is an input nobody has judged: classify it in internal/repocheck/hardcoded_values_test.go as free, read through a data source, or hardcoded and named on %s", ref, hardcodedValuesPage)}
+	}
+	if _, exact := inputClasses[ref]; exact {
+		used[ref] = true
+	} else {
+		used[attrRef{ref.Kind, "", ref.Path}] = true
+	}
+	return checkInputReadRule(ref, c, dataSources)
+}
+
+func checkInputReadRule(ref attrRef, c inputClass, dataSources map[string]surface) []string {
+	if c.ReadBy == "" {
+		return nil
+	}
+	ds, registered := dataSources[c.ReadBy]
+	if !registered {
+		return []string{fmt.Sprintf("%s is said to be read through %s, which is not a registered data source", ref, provider.ResourceName(c.ReadBy))}
+	}
+	if c.From != "" {
+		if _, ok := ds.lookup(c.From); !ok {
+			return []string{fmt.Sprintf("%s is said to be read from %s.%s, which has no such attribute", ref, provider.ResourceName(c.ReadBy), c.From)}
+		}
+	}
+	return nil
 }
 
 func staleRules(used map[attrRef]bool) []string {

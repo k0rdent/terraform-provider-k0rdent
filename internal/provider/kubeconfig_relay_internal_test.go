@@ -826,8 +826,8 @@ func TestTheEphemeralResultPointsAtTheRelay(t *testing.T) {
 	if _, err := client.Get(got.Host.ValueString() + "/version"); err == nil {
 		t.Error("the relay still answers after Close")
 	}
-	if len(meta.relays.open) != 0 {
-		t.Errorf("%d relays still registered after Close", len(meta.relays.open))
+	if len(relaysOf(meta).open) != 0 {
+		t.Errorf("%d relays still registered after Close", len(relaysOf(meta).open))
 	}
 }
 
@@ -1271,9 +1271,9 @@ func TestAnOpenThatFailsStopsTheRelay(t *testing.T) {
 			if !resp.Diagnostics.HasError() {
 				t.Fatal("the open succeeded")
 			}
-			meta.relays.mu.Lock()
-			defer meta.relays.mu.Unlock()
-			if n := len(meta.relays.open); n != 0 {
+			relaysOf(meta).mu.Lock()
+			defer relaysOf(meta).mu.Unlock()
+			if n := len(relaysOf(meta).open); n != 0 {
 				t.Errorf("%d relays still open after the open failed", n)
 			}
 		})
@@ -1448,11 +1448,11 @@ func TestAKubeconfigThatCantBeParsedIsNotRelayed(t *testing.T) {
 	if resp.Diagnostics.HasError() || resp.Diagnostics.WarningsCount() != 1 {
 		t.Fatalf("diagnostics: %v, want the open to succeed with the parse's warning", resp.Diagnostics)
 	}
-	meta.relays.mu.Lock()
-	defer meta.relays.mu.Unlock()
-	if !got.Host.IsNull() || got.Raw.ValueString() != body || len(meta.relays.open) != 0 {
+	relaysOf(meta).mu.Lock()
+	defer relaysOf(meta).mu.Unlock()
+	if !got.Host.IsNull() || got.Raw.ValueString() != body || len(relaysOf(meta).open) != 0 {
 		t.Errorf("host %v, raw changed %t, %d relays: want a null host, the platform's raw and no relay",
-			got.Host, got.Raw.ValueString() != body, len(meta.relays.open))
+			got.Host, got.Raw.ValueString() != body, len(relaysOf(meta).open))
 	}
 }
 
@@ -1472,12 +1472,12 @@ func TestTheRelayFetchesWithTheOpensTimeLimit(t *testing.T) {
 	if resp.Diagnostics.HasError() {
 		t.Fatalf("diagnostics: %v", resp.Diagnostics)
 	}
-	meta.relays.mu.Lock()
-	defer meta.relays.mu.Unlock()
-	if len(meta.relays.open) != 1 {
-		t.Fatalf("%d relays open, want 1", len(meta.relays.open))
+	relaysOf(meta).mu.Lock()
+	defer relaysOf(meta).mu.Unlock()
+	if len(relaysOf(meta).open) != 1 {
+		t.Fatalf("%d relays open, want 1", len(relaysOf(meta).open))
 	}
-	for _, r := range meta.relays.open {
+	for _, r := range relaysOf(meta).open {
 		if r.fetchTimeout != 7*time.Minute {
 			t.Errorf("the relay fetches with a %v limit, want the open's 7m", r.fetchTimeout)
 		}

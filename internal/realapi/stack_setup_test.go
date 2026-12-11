@@ -147,50 +147,15 @@ func checkStackInputs(o *output, repo string) (*kindStack, error) {
 	if s.version, err = WantAPIVersion(repo); err != nil {
 		return nil, err
 	}
-	// The tag's commit, not a tag name read off HEAD, which could be another
-	// tag on the same commit.
-	want, err := git(s.src, "", "rev-parse", "-q", "--verify", "refs/tags/"+s.version+"^{commit}")
-	if err != nil {
-		return nil, fail("%s has no tag %s, which %s names. Run: git -C %s fetch --tags && git -C %s checkout %s", s.src, s.version, apiVersionFile, s.src, s.src, s.version)
-	}
-	have, err := git(s.src, "", "rev-parse", "HEAD")
-	if err != nil {
-		return nil, fail("could not read %s's HEAD", s.src)
-	}
-	if have != want {
-		return nil, fail("%s is at %s, not at %s, which %s names. Run: git -C %s checkout %s", s.src, strings.TrimSpace(have)[:min(12, len(strings.TrimSpace(have)))], s.version, apiVersionFile, s.src, s.version)
-	}
-	if dirty, derr := git(s.src, "", "status", "--porcelain", "--untracked-files=no"); derr != nil || dirty != "" {
-		return nil, fail("%s has local changes. The stack has to run the API as tagged; commit or drop them first", s.src)
-	}
-	// The kind manifest the stack extends: the one YAML file in the source
-	// that declares the administrator and its policies.
-	found, err := git(s.src, "", "grep", "-l", "--all-match", "-e", "^users:$", "-e", "^policies:$", "-e", "^  - id: "+kindAdminID+"$", "--", "*.yaml", "*.yml")
-	if files := strings.Fields(found); err != nil || len(files) != 1 {
-		return nil, fail("%s has %d manifests declaring %s with policies, not one. The stack setup needs updating for the API's version", s.src, len(files), kindAdminID)
-	}
-	s.manifest = filepath.Join(s.src, strings.TrimSpace(found))
-	raw, err := os.ReadFile(s.manifest) //nolint:gosec // a file in the API source
-	if err != nil {
+	if err := s.checkSourceTag(); err != nil {
 		return nil, err
 	}
-	s.adminEmail, s.adminKind = manifestField(string(raw), "email"), manifestField(string(raw), "principalType")
-	if s.adminEmail == "" || s.adminKind == "" {
-		return nil, fail("could not read %s's email and principal type from %s. The stack setup needs updating for the API's version", kindAdminID, s.manifest)
+
+	if err := s.readSourceManifest(); err != nil {
+		return nil, err
 	}
-	s.chart, s.vals = filepath.Join(s.src, s.srcVar("HELM_UMBRELLA")), filepath.Join(s.src, s.srcVar("KIND_VALUES"))
-	if _, err := os.Stat(filepath.Join(s.chart, "Chart.yaml")); err != nil {
-		return nil, errors.New("the source's HELM_UMBRELLA and KIND_VALUES make variables don't name a chart and its kind values. The stack setup needs updating for the API's version")
-	}
-	if _, err := os.Stat(s.vals); err != nil {
-		return nil, errors.New("the source's HELM_UMBRELLA and KIND_VALUES make variables don't name a chart and its kind values. The stack setup needs updating for the API's version")
-	}
-	for _, d := range []string{filepath.Join(repo, ".live"), s.run} {
-		if err := privateDir(d); err != nil {
-			return nil, err
-		}
-	}
-	if err := os.MkdirAll(s.logs, 0o700); err != nil {
+
+	if err := s.makeRunDirectories(); err != nil {
 		return nil, err
 	}
 	s.gw, s.auth, s.mock = s.url(8000), s.url(8083), s.url(8190)
@@ -1079,22 +1044,8 @@ esac`)
 		t.Errorf("a source past the tag: not refused:\n%s", out)
 	}
 	gitIn(t, src, "checkout", "-q", "v1.3.0-rc.5")
-	for _, kv := range [][]string{{"STUB_COMPUTE", "1"}, {"STUB_MADE", "x", "STUB_REUSED", "true"}} {
-		out := setup(append([]string{"STUB_CLUSTER", "k0rdent-rc5", "REAL_API_FRESH", "1"}, kv...)...)
-		if _, err := os.Stat(deleted); err == nil || !strings.Contains(out, "REAL_API_FRESH=1 deletes only a kind cluster make real-api-stack made") {
-			t.Errorf("REAL_API_FRESH=1 with a cluster it didn't make (%v): not refused:\n%s", kv, out)
-		}
-	}
-	for _, kv := range [][]string{{"STUB_MADE", "x"}, {"STUB_MADE", "x", "STUB_REUSED", "false"}} {
-		out := setup(append([]string{"STUB_CLUSTER", "k0rdent-rc5", "REAL_API_FRESH", "1"}, kv...)...)
-		reachedInstall(fmt.Sprintf("REAL_API_FRESH=1 with its own cluster (%v)", kv), out)
-		if b := []byte(readText(deleted)); string(b) != "delete cluster --name k0rdent-rc5\n" {
-			t.Errorf("REAL_API_FRESH=1 with its own cluster (%v): not deleted:\n%s", kv, out)
-		}
-	}
-	if out := setup("STUB_CLUSTER", "k0rdent-rc5"); !strings.Contains(out, "make real-api-stack didn't make it, and it runs no platform API") {
-		t.Errorf("a cluster it didn't make, running no API: not refused:\n%s", out)
-	}
+	checkStackFreshBehavior(t, setup, reachedInstall, deleted)
+
 	overlay := filepath.Join(repo, ".live", "real-api-kind", "values.yaml")
 	for _, c := range []struct {
 		flag, want string
@@ -1111,3 +1062,81 @@ esac`)
 // ownPool is a connection pool for one client, so nothing else in the
 // process can close a connection under a request of the stack setup's.
 func ownPool() *http.Transport { return &http.Transport{Proxy: http.ProxyFromEnvironment} }
+
+func (s *kindStack) makeRunDirectories() error {
+	for _, d := range []string{filepath.Join(s.repo, ".live"), s.run} {
+		if err := privateDir(d); err != nil {
+			return err
+		}
+	}
+	if err := os.MkdirAll(s.logs, 0o700); err != nil {
+		return err
+	}
+	return nil
+}
+
+func (s *kindStack) checkSourceTag() error {
+	// The tag's commit, not a tag name read off HEAD, which could be another
+	// tag on the same commit.
+	want, err := git(s.src, "", "rev-parse", "-q", "--verify", "refs/tags/"+s.version+"^{commit}")
+	if err != nil {
+		return fail("%s has no tag %s, which %s names. Run: git -C %s fetch --tags && git -C %s checkout %s", s.src, s.version, apiVersionFile, s.src, s.src, s.version)
+	}
+	have, err := git(s.src, "", "rev-parse", "HEAD")
+	if err != nil {
+		return fail("could not read %s's HEAD", s.src)
+	}
+	if have != want {
+		return fail("%s is at %s, not at %s, which %s names. Run: git -C %s checkout %s", s.src, strings.TrimSpace(have)[:min(12, len(strings.TrimSpace(have)))], s.version, apiVersionFile, s.src, s.version)
+	}
+	if dirty, derr := git(s.src, "", "status", "--porcelain", "--untracked-files=no"); derr != nil || dirty != "" {
+		return fail("%s has local changes. The stack has to run the API as tagged; commit or drop them first", s.src)
+	}
+	return nil
+}
+
+func (s *kindStack) readSourceManifest() error {
+	// The kind manifest the stack extends: the one YAML file in the source
+	// that declares the administrator and its policies.
+	found, err := git(s.src, "", "grep", "-l", "--all-match", "-e", "^users:$", "-e", "^policies:$", "-e", "^  - id: "+kindAdminID+"$", "--", "*.yaml", "*.yml")
+	if files := strings.Fields(found); err != nil || len(files) != 1 {
+		return fail("%s has %d manifests declaring %s with policies, not one. The stack setup needs updating for the API's version", s.src, len(files), kindAdminID)
+	}
+	s.manifest = filepath.Join(s.src, strings.TrimSpace(found))
+	raw, err := os.ReadFile(s.manifest) //nolint:gosec // a file in the API source
+	if err != nil {
+		return err
+	}
+	s.adminEmail, s.adminKind = manifestField(string(raw), "email"), manifestField(string(raw), "principalType")
+	if s.adminEmail == "" || s.adminKind == "" {
+		return fail("could not read %s's email and principal type from %s. The stack setup needs updating for the API's version", kindAdminID, s.manifest)
+	}
+	s.chart, s.vals = filepath.Join(s.src, s.srcVar("HELM_UMBRELLA")), filepath.Join(s.src, s.srcVar("KIND_VALUES"))
+	if _, err := os.Stat(filepath.Join(s.chart, "Chart.yaml")); err != nil {
+		return errors.New("the source's HELM_UMBRELLA and KIND_VALUES make variables don't name a chart and its kind values. The stack setup needs updating for the API's version")
+	}
+	if _, err := os.Stat(s.vals); err != nil {
+		return errors.New("the source's HELM_UMBRELLA and KIND_VALUES make variables don't name a chart and its kind values. The stack setup needs updating for the API's version")
+	}
+	return nil
+}
+
+func checkStackFreshBehavior(t *testing.T, setup func(...string) string, reachedInstall func(string, string), deleted string) {
+	t.Helper()
+	for _, kv := range [][]string{{"STUB_COMPUTE", "1"}, {"STUB_MADE", "x", "STUB_REUSED", "true"}} {
+		out := setup(append([]string{"STUB_CLUSTER", "k0rdent-rc5", "REAL_API_FRESH", "1"}, kv...)...)
+		if _, err := os.Stat(deleted); err == nil || !strings.Contains(out, "REAL_API_FRESH=1 deletes only a kind cluster make real-api-stack made") {
+			t.Errorf("REAL_API_FRESH=1 with a cluster it didn't make (%v): not refused:\n%s", kv, out)
+		}
+	}
+	for _, kv := range [][]string{{"STUB_MADE", "x"}, {"STUB_MADE", "x", "STUB_REUSED", "false"}} {
+		out := setup(append([]string{"STUB_CLUSTER", "k0rdent-rc5", "REAL_API_FRESH", "1"}, kv...)...)
+		reachedInstall(fmt.Sprintf("REAL_API_FRESH=1 with its own cluster (%v)", kv), out)
+		if b := []byte(readText(deleted)); string(b) != "delete cluster --name k0rdent-rc5\n" {
+			t.Errorf("REAL_API_FRESH=1 with its own cluster (%v): not deleted:\n%s", kv, out)
+		}
+	}
+	if out := setup("STUB_CLUSTER", "k0rdent-rc5"); !strings.Contains(out, "make real-api-stack didn't make it, and it runs no platform API") {
+		t.Errorf("a cluster it didn't make, running no API: not refused:\n%s", out)
+	}
+}

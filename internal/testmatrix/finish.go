@@ -69,8 +69,6 @@ type touch struct {
 //     replace for the paths that make it replace and nothing else, since it
 //     updates nothing in place.
 func Finish(file string, complete bool) error {
-	type key struct{ test, resource, object string }
-	objects := map[key]map[string]*touch{}
 	facts, err := readFacts(file)
 	if err != nil {
 		return err
@@ -79,63 +77,11 @@ func Finish(file string, complete bool) error {
 	skipped := skips[file]
 	delete(skips, file)
 	keptMu.Unlock()
-	for _, f := range facts {
-		k := key{f.Test, f.Resource, f.Object}
-		if objects[k] == nil {
-			objects[k] = map[string]*touch{}
-		}
-		t := objects[k][f.Instance]
-		if t == nil {
-			t = &touch{started: f.Started, dir: f.Dir}
-			objects[k][f.Instance] = t
-		}
-		switch {
-		case f.Import:
-			t.imported = true
-		case f.Read:
-			t.read = true
-		default:
-			if !slices.ContainsFunc(t.configs, func(c map[string]string) bool { return maps.Equal(c, f.Config) }) {
-				t.configs = append(t.configs, f.Config)
-			}
-			if f.Prior {
-				t.plans = append(t.plans, f)
-			}
-		}
-	}
 
 	lines := map[Line]bool{}
-	for k, byInstance := range objects {
-		add := func(cell string, paths ...string) {
-			for _, p := range paths {
-				lines[Line{Test: k.test, Resource: k.resource, Path: p, Cell: cell}] = true
-			}
-		}
-		touches := slices.SortedFunc(maps.Values(byInstance), func(a, b *touch) int { return cmp.Compare(a.started, b.started) })
-		for i, t := range touches {
-			prev := lastIn(touches[:i], t.dir)
-			t.afterImport = t.imported || prev != nil && prev.afterImport && !t.read
-			if t.afterImport {
-				add(CellImport, keptByAll(t.plans)...)
-				continue
-			}
-			history := historyBefore(touches[:i], t.dir)
-			if len(history) == 0 {
-				continue
-			}
-			for _, f := range t.plans {
-				for _, path := range f.Moved {
-					if slices.ContainsFunc(history, func(c map[string]string) bool { return c[path] == f.Config[path] }) {
-						continue
-					}
-					switch {
-					case !f.Replacing:
-						add(CellUpdate, path)
-					case coveredBy(path, f.Replaces):
-						add(CellReplace, path)
-					}
-				}
-			}
+	for k, byInstance := range touchesByObject(facts) {
+		for _, c := range credits(byInstance) {
+			lines[Line{Test: k.test, Resource: k.resource, Path: c.path, Cell: c.cell}] = true
 		}
 	}
 	sorted := slices.SortedFunc(maps.Keys(lines), func(a, b Line) int {
@@ -153,6 +99,88 @@ func Finish(file string, complete bool) error {
 		values = append(values, Line{Cell: CellFinished})
 	}
 	return appendJSON(file, values)
+}
+
+type objectKey struct{ test, resource, object string }
+
+// touchesByObject groups the facts by object, then by the provider
+// instance that touched it.
+func touchesByObject(facts []fact) map[objectKey]map[string]*touch {
+	objects := map[objectKey]map[string]*touch{}
+	for _, f := range facts {
+		k := objectKey{f.Test, f.Resource, f.Object}
+		if objects[k] == nil {
+			objects[k] = map[string]*touch{}
+		}
+		t := objects[k][f.Instance]
+		if t == nil {
+			t = &touch{started: f.Started, dir: f.Dir}
+			objects[k][f.Instance] = t
+		}
+		t.add(f)
+	}
+	return objects
+}
+
+// add records what one fact says the instance did.
+func (t *touch) add(f fact) {
+	switch {
+	case f.Import:
+		t.imported = true
+	case f.Read:
+		t.read = true
+	default:
+		if !slices.ContainsFunc(t.configs, func(c map[string]string) bool { return maps.Equal(c, f.Config) }) {
+			t.configs = append(t.configs, f.Config)
+		}
+		if f.Prior {
+			t.plans = append(t.plans, f)
+		}
+	}
+}
+
+// credit is a cell a path earns.
+type credit struct{ cell, path string }
+
+// credits is what one object's touches earn, in the order they started.
+func credits(byInstance map[string]*touch) []credit {
+	var out []credit
+	touches := slices.SortedFunc(maps.Values(byInstance), func(a, b *touch) int { return cmp.Compare(a.started, b.started) })
+	for i, t := range touches {
+		prev := lastIn(touches[:i], t.dir)
+		t.afterImport = t.imported || prev != nil && prev.afterImport && !t.read
+		if t.afterImport {
+			for _, p := range keptByAll(t.plans) {
+				out = append(out, credit{CellImport, p})
+			}
+			continue
+		}
+		out = append(out, t.planCredits(historyBefore(touches[:i], t.dir))...)
+	}
+	return out
+}
+
+// planCredits is the update and replace cells t's plans earn for the paths
+// they move to a value no configuration in history had.
+func (t *touch) planCredits(history []map[string]string) []credit {
+	if len(history) == 0 {
+		return nil
+	}
+	var out []credit
+	for _, f := range t.plans {
+		for _, path := range f.Moved {
+			if slices.ContainsFunc(history, func(c map[string]string) bool { return c[path] == f.Config[path] }) {
+				continue
+			}
+			switch {
+			case !f.Replacing:
+				out = append(out, credit{CellUpdate, path})
+			case coveredBy(path, f.Replaces):
+				out = append(out, credit{CellReplace, path})
+			}
+		}
+	}
+	return out
 }
 
 // lastIn is the last of earlier in dir, or nil.

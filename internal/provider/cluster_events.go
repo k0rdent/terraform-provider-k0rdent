@@ -3,10 +3,8 @@ package provider
 import (
 	"context"
 	"fmt"
-	"strconv"
 	"strings"
 	"time"
-	"unicode"
 
 	"github.com/hashicorp/terraform-plugin-log/tflog"
 
@@ -177,24 +175,6 @@ func runtimeEventLine(e k0rdent.ClusterRuntimeEvent) string {
 		message = strings.ToValidUTF8(message[:runtimeEventMessageMax], "") + "… (truncated)"
 	}
 	return strings.TrimSpace(head) + ": " + message
-}
-
-// oneLine is escapeControl without its exception for newline and tab.
-func oneLine(text string) string {
-	escaped := func(r rune) bool { return unicode.IsControl(r) || isEscapedControl(r) }
-	if strings.IndexFunc(text, escaped) < 0 {
-		return text
-	}
-	var b strings.Builder
-	for _, r := range text {
-		if escaped(r) {
-			q := strconv.QuoteRune(r)
-			b.WriteString(q[1 : len(q)-1])
-			continue
-		}
-		b.WriteRune(r)
-	}
-	return b.String()
 }
 
 // eventFollower reads the runtime event log as a wait polls, so a create that

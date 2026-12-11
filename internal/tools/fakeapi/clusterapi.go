@@ -104,14 +104,14 @@ func (a *clusterAPI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	log.Printf("cluster-api %s %s 200", r.Method, r.URL.EscapedPath())
-	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set(contentType, "application/json")
 	_, _ = fmt.Fprintf(w, `{"kind":"Status","apiVersion":"v1","status":"Success","bodyBytes":%d}`, len(body))
 }
 
 // A 401's reason and message are "Unauthorized", as Kubernetes sends them.
 // The relay reads that as a refused token.
 func clusterStatus(w http.ResponseWriter, code int, reason, message string) {
-	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set(contentType, "application/json")
 	w.WriteHeader(code)
 	_, _ = fmt.Fprintf(w, `{"kind":"Status","apiVersion":"v1","metadata":{},"status":"Failure","message":%q,"reason":%q,"code":%d}`,
 		message, reason, code)

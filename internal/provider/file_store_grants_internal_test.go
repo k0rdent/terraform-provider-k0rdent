@@ -197,22 +197,7 @@ func TestAnUngrantableGroupIsRefusedOneWay(t *testing.T) {
 	for name, diags := range map[string]diag.Diagnostics{
 		"replacement": v.planDiagnostics(true), "apply": v.ungrantableErrors(),
 	} {
-		if diags.ErrorsCount() != 2 || len(diags) != 2 {
-			t.Fatalf("%s: %d diagnostics, want one error per group: %v", name, len(diags), diags)
-		}
-		for i, ref := range v.ungrantable {
-			d, ok := diags[i].(diag.DiagnosticWithPath)
-			if !ok || !d.Path().Equal(path.Root("consumers").AtMapKey(ref)) {
-				t.Errorf("%s: error %d is not on %s: %v", name, i, ref, diags[i])
-				continue
-			}
-			if d.Summary() != summary {
-				t.Errorf("%s: summary %q, want %q", name, d.Summary(), summary)
-			}
-			if d.Detail() != detail(ref) {
-				t.Errorf("%s: detail\n%q\nwant\n%q", name, d.Detail(), detail(ref))
-			}
-		}
+		checkUngrantableGroupErrors(t, name, diags, v.ungrantable, summary, detail)
 	}
 }
 
@@ -347,5 +332,25 @@ func TestDestroyListsAGrantBeingAppliedAsUncertain(t *testing.T) {
 func TestDestroyIsSilentWhenNothingIsBound(t *testing.T) {
 	if diags := destroyWarnings(grantReport{}); diags.WarningsCount() != 0 {
 		t.Errorf("warned on an unbound store: %v", diags)
+	}
+}
+
+func checkUngrantableGroupErrors(t *testing.T, name string, diags diag.Diagnostics, refs []string, summary string, detail func(string) string) {
+	t.Helper()
+	if diags.ErrorsCount() != 2 || len(diags) != 2 {
+		t.Fatalf("%s: %d diagnostics, want one error per group: %v", name, len(diags), diags)
+	}
+	for i, ref := range refs {
+		d, ok := diags[i].(diag.DiagnosticWithPath)
+		if !ok || !d.Path().Equal(path.Root("consumers").AtMapKey(ref)) {
+			t.Errorf("%s: error %d is not on %s: %v", name, i, ref, diags[i])
+			continue
+		}
+		if d.Summary() != summary {
+			t.Errorf("%s: summary %q, want %q", name, d.Summary(), summary)
+		}
+		if d.Detail() != detail(ref) {
+			t.Errorf("%s: detail\n%q\nwant\n%q", name, d.Detail(), detail(ref))
+		}
 	}
 }

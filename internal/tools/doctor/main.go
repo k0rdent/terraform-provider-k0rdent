@@ -9,7 +9,8 @@
 // Tier 2 is a local kind stack serving the real API on http://localhost:8000.
 // A missing tool is a warning, since most people never need it.
 //
-// Exits 0 when tier 1 can run and 1 when it can't. Tier 2 never fails it.
+// Exits 0 when tier 1 can run, 1 when it can't, and 2 when the report can't
+// be written. Tier 2 never fails it.
 // Go itself is checked before this runs: make doctor says so when go isn't
 // on PATH, and go run refuses a toolchain older than go.mod, naming both
 // versions.
@@ -26,6 +27,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/k0rdent/terraform-provider-k0rdent/internal/cliout"
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/quiet"
 )
 
@@ -45,18 +47,18 @@ func osKind(goos string) string {
 type doctor struct {
 	env                           []string
 	os, repo, goMin               string
-	out                           io.Writer
+	out                           *cliout.Writer
 	bold, dim, green, yellow, red string
 	reset                         string
 	tier1, tier2                  int
 	tier2Cmds                     []string
 }
 
-func (d *doctor) step(s string) { fmt.Fprintf(d.out, "\n%s━━ %s %s\n", d.bold, s, d.reset) }
-func (d *doctor) good(s string) { fmt.Fprintf(d.out, "%s   ok   %s%s\n", d.green, s, d.reset) }
-func (d *doctor) warn(s string) { fmt.Fprintf(d.out, "%s   warn %s%s\n", d.yellow, s, d.reset) }
-func (d *doctor) bad(s string)  { fmt.Fprintf(d.out, "%s   MISS %s%s\n", d.red, s, d.reset) }
-func (d *doctor) note(s string) { fmt.Fprintf(d.out, "%s        %s%s\n", d.dim, s, d.reset) }
+func (d *doctor) step(s string) { d.out.Printf("\n%s━━ %s %s\n", d.bold, s, d.reset) }
+func (d *doctor) good(s string) { d.out.Printf("%s   ok   %s%s\n", d.green, s, d.reset) }
+func (d *doctor) warn(s string) { d.out.Printf("%s   warn %s%s\n", d.yellow, s, d.reset) }
+func (d *doctor) bad(s string)  { d.out.Printf("%s   MISS %s%s\n", d.red, s, d.reset) }
+func (d *doctor) note(s string) { d.out.Printf("%s        %s%s\n", d.dim, s, d.reset) }
 
 func (d *doctor) getenv(k string) string {
 	for i := len(d.env) - 1; i >= 0; i-- {
@@ -128,7 +130,7 @@ func run(env []string, osName, repo string, out io.Writer) int {
 	if err != nil {
 		abs = repo
 	}
-	d := &doctor{env: env, os: osName, repo: abs, out: out}
+	d := &doctor{env: env, os: osName, repo: abs, out: cliout.New(out)}
 	if f, ok := out.(*os.File); ok {
 		if info, err := f.Stat(); err == nil && info.Mode()&os.ModeCharDevice != 0 {
 			d.bold, d.dim, d.green, d.yellow, d.red, d.reset = "\033[1m", "\033[2m", "\033[32m", "\033[33m", "\033[31m", "\033[0m"
@@ -143,7 +145,7 @@ func run(env []string, osName, repo string, out io.Writer) int {
 		}
 	}
 
-	fmt.Fprintf(out, "%sk0rdent AI Terraform provider: setup check%s\n", d.bold, d.reset)
+	d.out.Printf("%sk0rdent AI Terraform provider: setup check%s\n", d.bold, d.reset)
 	d.note("repository: " + abs)
 	d.step("Tier 1: the local fake. Everything here is required.")
 	d.tierOne()
@@ -153,18 +155,27 @@ func run(env []string, osName, repo string, out io.Writer) int {
 
 	d.step("Result")
 	if d.tier1 > 0 {
-		fmt.Fprintf(out, "%s%sTier 1 cannot run%s: %d prerequisite(s) missing above.\n\n", d.red, d.bold, d.reset, d.tier1)
-		return 1
+		d.out.Printf("%s%sTier 1 cannot run%s: %d prerequisite(s) missing above.\n\n", d.red, d.bold, d.reset, d.tier1)
+		return d.exit(1)
 	}
-	fmt.Fprintf(out, "%s%sTier 1 is ready.%s Run, in order:\n\n", d.green, d.bold, d.reset)
-	fmt.Fprintf(out, "    cd %s\n    make check\n    make demo\n    make plan-fake\n\n", abs)
+	d.out.Printf("%s%sTier 1 is ready.%s Run, in order:\n\n", d.green, d.bold, d.reset)
+	d.out.Printf("    cd %s\n    make check\n    make demo\n    make plan-fake\n\n", abs)
 	if d.tier2 > 0 {
-		fmt.Fprintf(out, "%sTier 2 is not ready%s: %d item(s) flagged above. That is fine unless you\n", d.yellow, d.reset, d.tier2)
-		fmt.Fprintf(out, "are running %smake live%s. See TESTING.md.\n\n", d.bold, d.reset)
+		d.out.Printf("%sTier 2 is not ready%s: %d item(s) flagged above. That is fine unless you\n", d.yellow, d.reset, d.tier2)
+		d.out.Printf("are running %smake live%s. See TESTING.md.\n\n", d.bold, d.reset)
 	} else {
-		fmt.Fprintf(out, "%sTier 2 looks ready too.%s See TESTING.md for the kind bring-up.\n\n", d.green, d.reset)
+		d.out.Printf("%sTier 2 looks ready too.%s See TESTING.md for the kind bring-up.\n\n", d.green, d.reset)
 	}
-	return 0
+	return d.exit(0)
+}
+
+// exit is code, or 2 when the report didn't all reach out.
+func (d *doctor) exit(code int) int {
+	if err := d.out.Err(); err != nil {
+		fmt.Fprintln(os.Stderr, "doctor: write the report:", err)
+		return 2
+	}
+	return code
 }
 
 // hints are how to install or fix each thing the doctor checks, on macOS,

@@ -51,9 +51,7 @@ func goreleaserPlatforms(text string) ([]string, error) {
 		}
 		for _, goos := range b.Goos {
 			for _, goarch := range b.Goarch {
-				if slices.ContainsFunc(b.Ignore, func(i map[string]string) bool {
-					return (i["goos"] == "" || i["goos"] == goos) && (i["goarch"] == "" || i["goarch"] == goarch)
-				}) {
+				if ignoredBuildPlatform(b.Ignore, goos, goarch) {
 					continue
 				}
 				platforms = append(platforms, goos+"_"+goarch)
@@ -62,6 +60,12 @@ func goreleaserPlatforms(text string) ([]string, error) {
 	}
 	slices.Sort(platforms)
 	return slices.Compact(platforms), nil
+}
+
+func ignoredBuildPlatform(rules []map[string]string, goos, goarch string) bool {
+	return slices.ContainsFunc(rules, func(rule map[string]string) bool {
+		return (rule["goos"] == "" || rule["goos"] == goos) && (rule["goarch"] == "" || rule["goarch"] == goarch)
+	})
 }
 
 var makePlatforms = regexp.MustCompile(`(?m)^RELEASE_PLATFORMS\s*:?=\s*(.*)$`)
@@ -99,13 +103,7 @@ func artifactPlatforms(src string) ([]string, error) {
 			return false
 		}
 		found = true
-		for _, e := range lit.Elts {
-			if s, ok := e.(*ast.BasicLit); ok && s.Kind == token.STRING {
-				if v, err := strconv.Unquote(s.Value); err == nil {
-					platforms = append(platforms, v)
-				}
-			}
-		}
+		platforms = platformStrings(lit.Elts)
 		return false
 	})
 	if !found {
@@ -113,6 +111,18 @@ func artifactPlatforms(src string) ([]string, error) {
 	}
 	slices.Sort(platforms)
 	return platforms, nil
+}
+
+func platformStrings(elts []ast.Expr) []string {
+	var platforms []string
+	for _, e := range elts {
+		if s, ok := e.(*ast.BasicLit); ok && s.Kind == token.STRING {
+			if v, err := strconv.Unquote(s.Value); err == nil {
+				platforms = append(platforms, v)
+			}
+		}
+	}
+	return platforms
 }
 
 func releasePlatformProblems(goreleaser, makefile, artifacts string) []string {

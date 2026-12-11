@@ -2,7 +2,6 @@ package provider
 
 import (
 	"context"
-	"time"
 
 	"github.com/hashicorp/terraform-plugin-framework/datasource"
 	"github.com/hashicorp/terraform-plugin-framework/datasource/schema"
@@ -17,8 +16,6 @@ var (
 	_ datasource.DataSource              = (*clusterDataSource)(nil)
 	_ datasource.DataSourceWithConfigure = (*clusterDataSource)(nil)
 )
-
-const clusterDataSourceSuffix = "kubernetes_cluster"
 
 func newClusterDataSource() datasource.DataSource { return &clusterDataSource{} }
 
@@ -148,13 +145,9 @@ func (d *clusterDataSource) Schema(_ context.Context, _ datasource.SchemaRequest
 				Computed:            true,
 				MarkdownDescription: "Display name of the bound ClusterType version, as of binding.",
 			},
-			"display_name": schema.StringAttribute{Computed: true, MarkdownDescription: "Human-friendly name, for display only."},
-			"description":  schema.StringAttribute{Computed: true, MarkdownDescription: "Free-form text describing it, for people to read."},
-			"tags": schema.MapAttribute{
-				Computed:            true,
-				ElementType:         types.StringType,
-				MarkdownDescription: "User-defined labels, as key-value pairs.",
-			},
+			"display_name": readDisplayNameAttribute(),
+			"description":  readDescriptionAttribute(),
+			"tags":         readTagsAttribute(),
 			"self_link": schema.StringAttribute{
 				Computed:            true,
 				MarkdownDescription: "Platform-defined reference to this cluster.",
@@ -342,7 +335,7 @@ func (d *clusterDataSource) Read(ctx context.Context, req datasource.ReadRequest
 	data.Region = types.StringValue(target.region)
 	data.Project = types.StringValue(target.project)
 	resp.Diagnostics.Append(data.fill(*got.JSON200)...)
-	data.K8sVersion = d.meta.boundKubernetesVersion(ctx, target.region, data.ClusterType.ValueString(), &resp.Diagnostics)
+	data.K8sVersion = boundKubernetesVersion(ctx, d.meta, target.region, data.ClusterType.ValueString(), &resp.Diagnostics)
 	resp.Diagnostics.Append(resp.State.Set(ctx, &data)...)
 }
 
@@ -442,21 +435,4 @@ func operationFrom(op *k0rdent.Operation) *clusterOperationModel {
 		out.CurrentStage = stringOrNull(op.Progress.Current)
 	}
 	return out
-}
-
-// enumOrNull flattens one of the contract's named string enums.
-func enumOrNull[T ~string](p *T) types.String {
-	if p == nil {
-		return types.StringNull()
-	}
-	return types.StringValue(string(*p))
-}
-
-// timeOrNull renders a timestamp in UTC, so the same instant always reads the
-// same.
-func timeOrNull(p *time.Time) types.String {
-	if p == nil {
-		return types.StringNull()
-	}
-	return types.StringValue(p.UTC().Format(time.RFC3339))
 }

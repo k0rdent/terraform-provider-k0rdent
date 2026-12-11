@@ -12,12 +12,7 @@ import (
 // securityGroups only from `active` or `failed`, and never once a delete was
 // accepted.
 func TestAClusterPatchIsAdmittedByState(t *testing.T) {
-	for _, tc := range []struct {
-		name     string
-		to       func(t *testing.T, s *state)
-		metadata int
-		groups   int
-	}{
+	for _, tc := range []clusterPatchCase{
 		{"active", func(t *testing.T, s *state) { createAt(t, s, inferenceV2, 2) }, http.StatusOK, http.StatusAccepted},
 		{"creating", func(t *testing.T, s *state) { createStuck(t, s) }, http.StatusOK, http.StatusConflict},
 		{"updating", func(t *testing.T, s *state) {
@@ -41,26 +36,7 @@ func TestAClusterPatchIsAdmittedByState(t *testing.T) {
 		}, http.StatusConflict, http.StatusConflict},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			s := newState()
-			group(t, s, "a")
-			tc.to(t, s)
-			if _, now := read(t, s); !strings.HasPrefix(tc.name, fmt.Sprint(now["state"])) {
-				t.Fatalf("the cluster is %v, want %s", now["state"], tc.name)
-			}
-			code, out := call(t, s.updateCluster, http.MethodPatch, "c",
-				`{"tags":{"team":"ml"},"displayName":"renamed","description":"kept"}`)
-			if code != tc.metadata {
-				t.Errorf("tags, displayName and description: %d %v, want %d", code, out, tc.metadata)
-			}
-			if code == http.StatusOK {
-				if object(t, out["tags"])["team"] != "ml" ||
-					out["displayName"] != "renamed" || out["description"] != "kept" {
-					t.Errorf("the PATCH didn't land: %v", out)
-				}
-			}
-			if code, out := call(t, s.updateCluster, http.MethodPatch, "c", `{"securityGroups":["a"]}`); code != tc.groups {
-				t.Errorf("securityGroups: %d %v, want %d", code, out, tc.groups)
-			}
+			checkClusterPatch(t, tc)
 		})
 	}
 }
@@ -141,13 +117,7 @@ func cancelledScale(t *testing.T, s *state) {
 // leaves the state as it was, as v1.3.0-rc.3 does: it starts no workflow, and
 // its query neither reads nor writes the state.
 func TestANetworkOrGroupPatchKeepsItsState(t *testing.T) {
-	for _, tc := range []struct {
-		kind, body string
-		make       func(t *testing.T, s *state)
-		put        func(s *state, to string)
-		patch      func(s *state) http.HandlerFunc
-		landed     func(t *testing.T, out map[string]any) bool
-	}{
+	for _, tc := range []statePatchCase{
 		{
 			kind: "network",
 			body: `{"tags":{"team":"ml"},"displayName":"renamed","description":"kept"}`,
@@ -177,20 +147,64 @@ func TestANetworkOrGroupPatchKeepsItsState(t *testing.T) {
 	} {
 		for _, st := range []string{"active", "creating", "updating", "failed", "deleting"} {
 			t.Run(tc.kind+" "+st, func(t *testing.T) {
-				s := newState()
-				tc.make(t, s)
-				tc.put(s, st)
-				code, out := call(t, tc.patch(s), http.MethodPatch, "x", tc.body)
-				if code != http.StatusOK {
-					t.Fatalf("PATCH: %d %v, want 200", code, out)
-				}
-				if !tc.landed(t, out) {
-					t.Errorf("the PATCH didn't land: %v", out)
-				}
-				if out["state"] != st {
-					t.Errorf("the PATCH answered %v, want %s", out["state"], st)
-				}
+				checkPatchPreservesState(t, tc, st)
 			})
 		}
+	}
+}
+
+type clusterPatchCase struct {
+	name     string
+	to       func(t *testing.T, s *state)
+	metadata int
+	groups   int
+}
+
+func checkClusterPatch(t *testing.T, tc clusterPatchCase) {
+	t.Helper()
+	s := newState()
+	group(t, s, "a")
+	tc.to(t, s)
+	if _, now := read(t, s); !strings.HasPrefix(tc.name, fmt.Sprint(now["state"])) {
+		t.Fatalf("the cluster is %v, want %s", now["state"], tc.name)
+	}
+	code, out := call(t, s.updateCluster, http.MethodPatch, "c",
+		`{"tags":{"team":"ml"},"displayName":"renamed","description":"kept"}`)
+	if code != tc.metadata {
+		t.Errorf("tags, displayName and description: %d %v, want %d", code, out, tc.metadata)
+	}
+	if code == http.StatusOK {
+		if object(t, out["tags"])["team"] != "ml" ||
+			out["displayName"] != "renamed" || out["description"] != "kept" {
+			t.Errorf("the PATCH didn't land: %v", out)
+		}
+	}
+	if code, out := call(t, s.updateCluster, http.MethodPatch, "c", `{"securityGroups":["a"]}`); code != tc.groups {
+		t.Errorf("securityGroups: %d %v, want %d", code, out, tc.groups)
+	}
+}
+
+type statePatchCase struct {
+	kind, body string
+	make       func(t *testing.T, s *state)
+	put        func(s *state, to string)
+	patch      func(s *state) http.HandlerFunc
+	landed     func(t *testing.T, out map[string]any) bool
+}
+
+func checkPatchPreservesState(t *testing.T, tc statePatchCase, st string) {
+	t.Helper()
+	s := newState()
+	tc.make(t, s)
+	tc.put(s, st)
+	code, out := call(t, tc.patch(s), http.MethodPatch, "x", tc.body)
+	if code != http.StatusOK {
+		t.Fatalf("PATCH: %d %v, want 200", code, out)
+	}
+	if !tc.landed(t, out) {
+		t.Errorf("the PATCH didn't land: %v", out)
+	}
+	if out["state"] != st {
+		t.Errorf("the PATCH answered %v, want %s", out["state"], st)
 	}
 }

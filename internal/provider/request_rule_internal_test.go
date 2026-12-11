@@ -91,66 +91,11 @@ func TestNothingWidensTheHandBuiltRequestRule(t *testing.T) {
 	root := filepath.Join("..", "..")
 
 	t.Run("no nolint directive can silence it", func(t *testing.T) {
-		var offenders []string
-		err := filepath.WalkDir(filepath.Join(root, "internal"), func(path string, d os.DirEntry, err error) error {
-			// Test files are outside the rule already, so a directive in one
-			// silences nothing it guards.
-			if err != nil || d.IsDir() || !strings.HasSuffix(path, ".go") || strings.HasSuffix(path, "_test.go") {
-				return err
-			}
-			raw, err := os.ReadFile(path) //nolint:gosec // paths come from walking the repository
-			if err != nil {
-				return err
-			}
-			for i, line := range strings.Split(string(raw), "\n") {
-				if why := silencesRequestRule(line); why != "" {
-					rel, err := filepath.Rel(root, path)
-					if err != nil {
-						return err
-					}
-					offenders = append(offenders, rel+":"+strconv.Itoa(i+1)+": "+why)
-				}
-			}
-			return nil
-		})
-		if err != nil {
-			t.Fatal(err)
-		}
-		if len(offenders) > 0 {
-			t.Errorf("a nolint directive would silence the hand-built request rule:\n  %s",
-				strings.Join(offenders, "\n  "))
-		}
+		checkRequestRuleDirectives(t, root)
 	})
 
 	t.Run("no file under internal/ passes for generated code", func(t *testing.T) {
-		var offenders []string
-		err := filepath.WalkDir(filepath.Join(root, "internal"), func(path string, d os.DirEntry, err error) error {
-			if err != nil || d.IsDir() || !strings.HasSuffix(path, ".go") || strings.HasSuffix(path, "_test.go") {
-				return err
-			}
-			marker, err := generatedMarker(path)
-			if err != nil {
-				return err
-			}
-			if marker != "" {
-				rel, err := filepath.Rel(root, path)
-				if err != nil {
-					return err
-				}
-				if generatedClientFile(filepath.ToSlash(rel)) {
-					return nil
-				}
-				offenders = append(offenders, rel+": a comment says "+strconv.Quote(marker))
-			}
-			return nil
-		})
-		if err != nil {
-			t.Fatal(err)
-		}
-		if len(offenders) > 0 {
-			t.Errorf("golangci-lint would skip these as generated, so forbidigo wouldn't check them:\n  %s",
-				strings.Join(offenders, "\n  "))
-		}
+		checkRequestRuleGeneratedFiles(t, root)
 	})
 
 	raw, err := os.ReadFile(filepath.Join(root, ".golangci.yml"))
@@ -163,53 +108,131 @@ func TestNothingWidensTheHandBuiltRequestRule(t *testing.T) {
 	}
 
 	t.Run("it is still on, with every pattern", func(t *testing.T) {
-		if !slices.Contains(cfg.Linters.Enable, "forbidigo") {
-			t.Error(".golangci.yml no longer enables forbidigo")
-		}
-		if slices.Contains(cfg.Linters.Disable, "forbidigo") {
-			t.Error(".golangci.yml disables forbidigo")
-		}
-		f := cfg.Linters.Settings.Forbidigo
-		if f["analyze-types"] != true {
-			t.Errorf("forbidigo analyze-types is %v, want true, or an import alias gets past it", f["analyze-types"])
-		}
-		for key := range f {
-			if key != "analyze-types" && key != "forbid" {
-				t.Errorf("forbidigo has a setting this test doesn't know: %s", key)
-			}
-		}
-		got, err := forbidPatterns(f["forbid"])
-		if err != nil {
-			t.Fatal(err)
-		}
-		if !slices.Equal(got, wantRequestRulePatterns) {
-			t.Errorf("forbidigo patterns changed:\n got  %q\n want %q", got, wantRequestRulePatterns)
-		}
+		checkRequestRulePatterns(t, cfg)
 	})
 
 	t.Run("its exemptions are exactly the agreed ones", func(t *testing.T) {
-		ex := cfg.Linters.Exclusions
-		if len(ex.Paths) > 0 || len(ex.PathsExcept) > 0 {
-			t.Errorf("exclusions.paths %q and paths-except %q take files away from every linter, forbidigo included",
-				ex.Paths, ex.PathsExcept)
-		}
-		if ex.Generated != "lax" {
-			t.Errorf("exclusions.generated is %q, and the generated-file guard above is written for lax", ex.Generated)
-		}
-		if m := cfg.Run.RelativePathMode; m != "" {
-			t.Errorf("run.relative-path-mode is %q, which moves what the exemption paths match", m)
-		}
-		got, err := forbidigoExemptions(ex.Rules)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if !slices.Equal(got, wantRequestRuleExemptions) {
-			t.Errorf("exclusion rules reaching forbidigo in .golangci.yml changed:\n got  %q\n want %q\n"+
-				"Widening one lets the provider build a request by hand. If the change is "+
-				"intended, update wantRequestRuleExemptions in the same pull request so a "+
-				"reviewer sees both.", got, wantRequestRuleExemptions)
-		}
+		checkRequestRuleExemptions(t, cfg)
 	})
+}
+
+func walkRequestRuleSources(root string, visit func(string) error) error {
+	return filepath.WalkDir(filepath.Join(root, "internal"), func(path string, d os.DirEntry, err error) error {
+		// Test files are outside the rule already, so a directive in one
+		// silences nothing it guards.
+		if err != nil || d.IsDir() || !strings.HasSuffix(path, ".go") || strings.HasSuffix(path, "_test.go") {
+			return err
+		}
+		return visit(path)
+	})
+}
+
+func checkRequestRuleDirectives(t *testing.T, root string) {
+	t.Helper()
+	var offenders []string
+	err := walkRequestRuleSources(root, func(path string) error {
+		raw, err := os.ReadFile(path) //nolint:gosec // paths come from walking the repository
+		if err != nil {
+			return err
+		}
+		for i, line := range strings.Split(string(raw), "\n") {
+			why := silencesRequestRule(line)
+			if why == "" {
+				continue
+			}
+			rel, err := filepath.Rel(root, path)
+			if err != nil {
+				return err
+			}
+			offenders = append(offenders, rel+":"+strconv.Itoa(i+1)+": "+why)
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(offenders) > 0 {
+		t.Errorf("a nolint directive would silence the hand-built request rule:\n  %s",
+			strings.Join(offenders, "\n  "))
+	}
+}
+
+func checkRequestRuleGeneratedFiles(t *testing.T, root string) {
+	t.Helper()
+	var offenders []string
+	err := walkRequestRuleSources(root, func(path string) error {
+		marker, err := generatedMarker(path)
+		if err != nil || marker == "" {
+			return err
+		}
+		rel, err := filepath.Rel(root, path)
+		if err != nil {
+			return err
+		}
+		if generatedClientFile(filepath.ToSlash(rel)) {
+			return nil
+		}
+		offenders = append(offenders, rel+": a comment says "+strconv.Quote(marker))
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(offenders) > 0 {
+		t.Errorf("golangci-lint would skip these as generated, so forbidigo wouldn't check them:\n  %s",
+			strings.Join(offenders, "\n  "))
+	}
+}
+
+func checkRequestRulePatterns(t *testing.T, cfg golangciConfig) {
+	t.Helper()
+	if !slices.Contains(cfg.Linters.Enable, "forbidigo") {
+		t.Error(".golangci.yml no longer enables forbidigo")
+	}
+	if slices.Contains(cfg.Linters.Disable, "forbidigo") {
+		t.Error(".golangci.yml disables forbidigo")
+	}
+	f := cfg.Linters.Settings.Forbidigo
+	if f["analyze-types"] != true {
+		t.Errorf("forbidigo analyze-types is %v, want true, or an import alias gets past it", f["analyze-types"])
+	}
+	for key := range f {
+		if key != "analyze-types" && key != "forbid" {
+			t.Errorf("forbidigo has a setting this test doesn't know: %s", key)
+		}
+	}
+	got, err := forbidPatterns(f["forbid"])
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(got, wantRequestRulePatterns) {
+		t.Errorf("forbidigo patterns changed:\n got  %q\n want %q", got, wantRequestRulePatterns)
+	}
+}
+
+func checkRequestRuleExemptions(t *testing.T, cfg golangciConfig) {
+	t.Helper()
+	ex := cfg.Linters.Exclusions
+	if len(ex.Paths) > 0 || len(ex.PathsExcept) > 0 {
+		t.Errorf("exclusions.paths %q and paths-except %q take files away from every linter, forbidigo included",
+			ex.Paths, ex.PathsExcept)
+	}
+	if ex.Generated != "lax" {
+		t.Errorf("exclusions.generated is %q, and the generated-file guard above is written for lax", ex.Generated)
+	}
+	if m := cfg.Run.RelativePathMode; m != "" {
+		t.Errorf("run.relative-path-mode is %q, which moves what the exemption paths match", m)
+	}
+	got, err := forbidigoExemptions(ex.Rules)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(got, wantRequestRuleExemptions) {
+		t.Errorf("exclusion rules reaching forbidigo in .golangci.yml changed:\n got  %q\n want %q\n"+
+			"Widening one lets the provider build a request by hand. If the change is "+
+			"intended, update wantRequestRuleExemptions in the same pull request so a "+
+			"reviewer sees both.", got, wantRequestRuleExemptions)
+	}
 }
 
 // golangci-lint trims and lowercases each name in a nolint list
@@ -313,15 +336,9 @@ func forbidPatterns(forbid any) ([]string, error) {
 func forbidigoExemptions(rules []map[string]any) ([]string, error) {
 	var out []string
 	for _, rule := range rules {
-		var linters []string
-		if raw, ok := rule["linters"]; ok {
-			list, ok := raw.([]any)
-			if !ok {
-				return nil, fmt.Errorf("an exclusion rule's linters is %T, not a list", raw)
-			}
-			for _, l := range list {
-				linters = append(linters, fmt.Sprint(l))
-			}
+		linters, err := exclusionLinters(rule)
+		if err != nil {
+			return nil, err
 		}
 		if len(linters) > 0 && !slices.Contains(linters, "forbidigo") {
 			continue
@@ -341,4 +358,18 @@ func forbidigoExemptions(rules []map[string]any) ([]string, error) {
 		out = append(out, strings.Join(parts, " "))
 	}
 	return out, nil
+}
+
+func exclusionLinters(rule map[string]any) ([]string, error) {
+	var linters []string
+	if raw, ok := rule["linters"]; ok {
+		list, ok := raw.([]any)
+		if !ok {
+			return nil, fmt.Errorf("an exclusion rule's linters is %T, not a list", raw)
+		}
+		for _, l := range list {
+			linters = append(linters, fmt.Sprint(l))
+		}
+	}
+	return linters, nil
 }

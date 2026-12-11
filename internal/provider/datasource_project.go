@@ -20,8 +20,6 @@ var (
 	_ datasource.DataSourceWithConfigure = (*projectDataSource)(nil)
 )
 
-const projectDataSourceSuffix = "project"
-
 func newProjectDataSource() datasource.DataSource { return &projectDataSource{} }
 
 // projectDataSource reads one project this configuration does not manage.

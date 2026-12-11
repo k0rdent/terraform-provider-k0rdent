@@ -17,6 +17,8 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/schema/validator"
 	"github.com/hashicorp/terraform-plugin-framework/types"
+
+	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent"
 )
 
 var (
@@ -70,6 +72,16 @@ func (p *aiProvider) Metadata(_ context.Context, _ provider.MetadataRequest, res
 	resp.Version = p.version
 }
 
+// fallsBack says an attribute falls back to the variable named by suffix,
+// then to def unless def is empty, as one clause of its description.
+func fallsBack(suffix, def string) string {
+	clause := "Falls back to the `" + EnvVar(suffix) + "` environment variable"
+	if def != "" {
+		clause += ", then to `" + def + "`"
+	}
+	return clause
+}
+
 // Schema declares the provider-level configuration block.
 //
 // Region and project are URL path segments; organization is neither, and is omitted
@@ -96,14 +108,13 @@ func (p *aiProvider) Schema(_ context.Context, _ provider.SchemaRequest, resp *p
 			"endpoint": schema.StringAttribute{
 				Optional: true,
 				MarkdownDescription: "Base URL of the k0rdent AI API, for example `" + DefaultEndpoint + "`. " +
-					"Falls back to the `" + EnvVar(envEndpoint) + "` environment variable, then to `" +
-					DefaultEndpoint + "`, which is the contract's declared server and has not been " +
+					fallsBack(envEndpoint, DefaultEndpoint) + ", which is the contract's declared server and has not been " +
 					"verified against any landscape.",
 			},
 			"region": schema.StringAttribute{
 				Optional: true,
 				MarkdownDescription: "Region id for regional resources, used as the `{region}` URL segment. " +
-					"Falls back to the `" + EnvVar(envRegion) + "` environment variable. " +
+					fallsBack(envRegion, "") + ". " +
 					"Ids are operator-declared and deployment-specific; read them from `" + regionsOperation + "`, " +
 					"where each entry's `id` is this value. It's also the region a new `" +
 					ResourceName(projectResourceSuffix) + "` defaults to, so in practice it's the region your " +
@@ -115,7 +126,7 @@ func (p *aiProvider) Schema(_ context.Context, _ provider.SchemaRequest, resp *p
 			"project": schema.StringAttribute{
 				Optional: true,
 				MarkdownDescription: "Project slug for project-scoped resources, used as the `{project}` URL segment. " +
-					"Falls back to the `" + EnvVar(envProject) + "` environment variable. " +
+					fallsBack(envProject, "") + ". " +
 					"This is the project's `id`, as the `" + ResourceName(projectsDataSourceSuffix) + "` data source reports it. " +
 					"Optional, because the region-wide catalogs are not project-scoped.",
 			},
@@ -123,8 +134,7 @@ func (p *aiProvider) Schema(_ context.Context, _ provider.SchemaRequest, resp *p
 				Optional: true,
 				MarkdownDescription: "How long to wait for an asynchronous change — a cluster create, a scale, " +
 					"a destroy — to settle before giving up. A Go duration string such as `45m`. " +
-					"Falls back to the `" + EnvVar(envOperationTimeout) + "` environment variable, then to `" +
-					DefaultOperationTimeout.String() + "`.\n\n" +
+					fallsBack(envOperationTimeout, DefaultOperationTimeout.String()) + ".\n\n" +
 					"Unset, a cluster's and an instance group's create and delete wait up to `" +
 					shortDuration(DefaultLongOperationTimeout) + "` instead, because building or freeing hardware can take " +
 					"more than 2 hours. Set, it applies to those too.\n\n" +
@@ -150,8 +160,8 @@ func (p *aiProvider) Schema(_ context.Context, _ provider.SchemaRequest, resp *p
 			deleteNonemptyAttribute: schema.BoolAttribute{
 				Optional: true,
 				MarkdownDescription: "Let a destroy delete a `" + ResourceName(projectResourceSuffix) + "` that still " +
-					"holds clusters, instance groups, networks, security groups or file stores. Falls back " +
-					"to the `" + EnvVar(envDeleteNonempty) + "` environment variable, then to `false`.\n\n" +
+					"holds clusters, instance groups, networks, security groups or file stores. " +
+					fallsBack(envDeleteNonempty, "false") + ".\n\n" +
 					"Left `false`, a project's destroy first lists what the project holds and fails, naming each " +
 					"object, when anything is left. A VPC's default security group and a cluster's own network go " +
 					"with their owner and don't count. It also fails when a list can't be read. Terraform deletes " +
@@ -167,8 +177,7 @@ func (p *aiProvider) Schema(_ context.Context, _ provider.SchemaRequest, resp *p
 			"poll_interval": schema.StringAttribute{
 				Optional: true,
 				MarkdownDescription: "How often to re-read a resource while waiting for it to settle. A Go " +
-					"duration string such as `10s`. Falls back to the `" + EnvVar(envPollInterval) +
-					"` environment variable, then to `" + DefaultPollInterval.String() + "`.",
+					"duration string such as `10s`. " + fallsBack(envPollInterval, DefaultPollInterval.String()) + ".",
 			},
 		},
 	}
@@ -243,10 +252,6 @@ type providerBlock struct {
 
 	DeleteNonemptyProjects types.Bool `tfsdk:"delete_nonempty_projects"`
 }
-
-// deleteNonemptyAttribute is the provider block's setting that lets a destroy
-// delete a project still holding objects. See project_holdings.go.
-const deleteNonemptyAttribute = "delete_nonempty_projects"
 
 // values flattens the block to plain strings, reporting any attribute whose value
 // is not known yet.
@@ -383,4 +388,50 @@ func (p *aiProvider) DataSources(_ context.Context) []func() datasource.DataSour
 		newWebhookSubscriptionsDataSource,
 		newWebhookDeliveriesDataSource,
 	}
+}
+
+// newMeta builds the client from resolved settings.
+//
+// It makes no API call: a probe here would turn every `terraform plan` into a network
+// round trip and a mint, and would spend one of the ten mints a credential is allowed
+// per minute before any resource has asked for anything.
+func newMeta(s Settings, userAgent string) (*Meta, error) {
+	// Outermost, so a 409 it reads is the final answer after any retry. It names
+	// a refused project's region, through the client it's part of.
+	mismatch := &regionMismatchTransport{}
+	client, err := k0rdent.New(s.Endpoint,
+		k0rdent.WithCredential(s.Credential.build()),
+		// The order is load-bearing: rate limit handling is outermost so a retried
+		// request is logged as the separate request it is.
+		k0rdent.WithTransport(mismatch),
+		// Terraform, the provider and their versions, on every request including the
+		// mint. Version skew between a pinned provider and a moving platform is normal
+		// here, so a server-side log saying which provider version sent a request is
+		// worth one header.
+		k0rdent.WithUserAgent(userAgent),
+	)
+	if err != nil {
+		return nil, err
+	}
+	// One pool per configured provider, cloned rather than shared. See
+	// NewPlatformTransport.
+	retry := newRateLimitTransport(loggingTransport{base: NewPlatformTransport()})
+	retry.stampWith(client)
+	mismatch.next = retry
+	meta := &Meta{
+		Client:                 client,
+		Endpoint:               s.Endpoint,
+		Region:                 s.Region,
+		Project:                s.Project,
+		DeleteNonemptyProjects: s.DeleteNonemptyProjects,
+		Wait: waitConfig{
+			Timeout:                  s.OperationTimeout,
+			Long:                     s.LongOperationTimeout,
+			Interval:                 s.PollInterval,
+			ProvisionalFailureWindow: ProvisionalFailureWindow,
+			LeftoverWindow:           DefaultLeftoverWindow,
+		},
+	}
+	mismatch.lookup = meta.projectRegion
+	return meta, nil
 }

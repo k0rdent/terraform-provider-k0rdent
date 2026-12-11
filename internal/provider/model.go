@@ -4,8 +4,11 @@ import (
 	"context"
 	"fmt"
 	"slices"
+	"sort"
 	"strings"
+	"time"
 
+	"github.com/hashicorp/terraform-plugin-framework/attr"
 	"github.com/hashicorp/terraform-plugin-framework/diag"
 	"github.com/hashicorp/terraform-plugin-framework/types"
 )
@@ -373,4 +376,78 @@ func presentList(s []string) *[]string {
 		return nil
 	}
 	return &s
+}
+
+// timeOrNull renders a timestamp in UTC, so the same instant always reads the
+// same.
+func timeOrNull(p *time.Time) types.String {
+	if p == nil {
+		return types.StringNull()
+	}
+	return types.StringValue(p.UTC().Format(time.RFC3339))
+}
+
+// enumOrNull flattens one of the contract's named string enums.
+func enumOrNull[T ~string](p *T) types.String {
+	if p == nil {
+		return types.StringNull()
+	}
+	return types.StringValue(string(*p))
+}
+
+func sortedKeys[V any](m map[string]V) []string {
+	keys := make([]string, 0, len(m))
+	for k := range m {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	return keys
+}
+
+// known is a string filter's value when it's set and known.
+func known(v types.String) (string, bool) {
+	if v.IsNull() || v.IsUnknown() {
+		return "", false
+	}
+	return v.ValueString(), true
+}
+
+// lowered is a size that goes down, when both values are known: the one
+// change the cluster's storage ceiling and a file store's capacity refuse.
+func lowered(from, to types.Int64) bool {
+	return !from.IsNull() && !from.IsUnknown() && !to.IsNull() && !to.IsUnknown() && to.ValueInt64() < from.ValueInt64()
+}
+
+type sshUserModel struct {
+	Username      types.String `tfsdk:"username"`
+	SSHPublicKeys types.List   `tfsdk:"ssh_public_keys"`
+	Credentials   types.List   `tfsdk:"ssh_public_key_refs"`
+	Sudo          types.String `tfsdk:"sudo"`
+	DisplayName   types.String `tfsdk:"display_name"`
+}
+
+func sshUserObjectType() types.ObjectType {
+	return types.ObjectType{AttrTypes: map[string]attr.Type{
+		"username":            types.StringType,
+		"ssh_public_keys":     types.ListType{ElemType: types.StringType},
+		"ssh_public_key_refs": types.ListType{ElemType: types.StringType},
+		"sudo":                types.StringType,
+		"display_name":        types.StringType,
+	}}
+}
+
+// zeroElem returns the zero value of a slice's element type.
+//
+// It exists so that request bodies whose generated shape is an anonymous struct
+// (`ClusterScaleRequest.NodePools` and the two `InstanceGroup` equivalents) can
+// be built without this repository restating that shape. A literal spelling out
+// the anonymous type's fields and JSON tags would compile until the day the
+// field names matched but the tags did not.
+func zeroElem[S ~[]E, E any](_ S) (zero E) { return }
+
+func derefOrNil[S ~[]E, E any](p *S) S {
+	if p == nil {
+		return nil
+	}
+	return *p
 }

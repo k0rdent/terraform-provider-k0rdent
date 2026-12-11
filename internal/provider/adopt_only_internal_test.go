@@ -52,7 +52,7 @@ func TestAnAdoptOnlyCreateRecordsOnlyAnExactTokenMatch(t *testing.T) {
 				},
 				lookup: func(context.Context, string) createLookup { return tc.lookup },
 			}
-			outcome, made, diags := c.adoptCluster(context.Background())
+			outcome, made, diags := adoptCluster(context.Background(), c)
 			if outcome != tc.outcome {
 				t.Fatalf("outcome = %v, want %v: %s", outcome, tc.outcome, diagText(diags))
 			}

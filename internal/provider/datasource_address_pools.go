@@ -22,8 +22,7 @@ var (
 )
 
 const (
-	addressPoolsDataSourceSuffix = "address_pools"
-	addressPoolDataSourceSuffix  = "address_pool"
+	addressPoolDataSourceSuffix = "address_pool"
 )
 
 func newAddressPoolsDataSource() datasource.DataSource { return &addressPoolsDataSource{} }
@@ -78,14 +77,8 @@ func addressPoolEntryAttributes() map[string]schema.Attribute {
 			Computed:            true,
 			MarkdownDescription: "The pool's name.",
 		},
-		"display_name": schema.StringAttribute{
-			Computed:            true,
-			MarkdownDescription: "Human-friendly name, for display only.",
-		},
-		"description": schema.StringAttribute{
-			Computed:            true,
-			MarkdownDescription: "Free-form text describing it, for people to read.",
-		},
+		"display_name": readDisplayNameAttribute(),
+		"description":  readDescriptionAttribute(),
 		"ip_version": schema.StringAttribute{
 			Computed:            true,
 			MarkdownDescription: "IP family of every prefix in the pool. IPv4 only, today.",

@@ -377,6 +377,30 @@ func resolve(doc map[string]any, node any) map[string]any {
 // specConstraints lists every constrained value in the operations named.
 func specConstraints(t *testing.T, doc map[string]any, ops []string) []specConstraint {
 	t.Helper()
+	byID, pathParams := specOperationIndex(doc)
+	walk := constraintWalk{doc: doc}
+
+	for _, id := range ops {
+		op, ok := byID[id]
+		if !ok {
+			t.Errorf("the provider calls %s, which the client's spec doesn't have", id)
+			continue
+		}
+		params := asList(op["parameters"])
+		for _, p := range append(slices.Clone(pathParams[id]), params...) {
+			p := resolve(doc, p)
+			walk.visit(id, fmt.Sprintf("%s:%s", p["in"], p["name"]), p["schema"], 0)
+		}
+		if body := resolve(doc, op["requestBody"]); body != nil {
+			for _, media := range asMap(body["content"]) {
+				walk.visit(id, "body", asMap(media)["schema"], 0)
+			}
+		}
+	}
+	return mergeSpecConstraints(walk.found)
+}
+
+func specOperationIndex(doc map[string]any) (map[string]map[string]any, map[string][]any) {
 	byID := map[string]map[string]any{}
 	pathParams := map[string][]any{}
 	for _, item := range asMap(doc["paths"]) {
@@ -391,64 +415,58 @@ func specConstraints(t *testing.T, doc map[string]any, ops []string) []specConst
 		}
 	}
 
-	var out []specConstraint
-	var walk func(op, loc string, node any, depth int)
-	walk = func(op, loc string, node any, depth int) {
-		s := resolve(doc, node)
-		if s == nil || depth > 16 || s["readOnly"] == true {
-			return
-		}
-		if all, ok := s["allOf"].([]any); ok {
-			for _, sub := range all {
-				walk(op, loc, sub, depth+1)
-			}
-		}
-		for _, key := range []string{"oneOf", "anyOf"} {
-			if subs, ok := s[key].([]any); ok {
-				for i, sub := range subs {
-					walk(op, fmt.Sprintf("%s|%s%d", loc, key, i), sub, depth+1)
-				}
-			}
-		}
-		constrained := map[string]any{}
-		for _, k := range constraintKeywords {
-			if v, ok := s[k]; ok {
-				constrained[k] = v
-			}
-		}
-		if len(constrained) > 0 {
-			out = append(out, specConstraint{op: op, loc: loc, schema: constrained})
-		}
-		if props, ok := s["properties"].(map[string]any); ok {
-			for name, p := range props {
-				walk(op, loc+"."+name, p, depth+1)
-			}
-		}
-		if items, ok := s["items"]; ok {
-			walk(op, loc+"[]", items, depth+1)
-		}
-		if extra, ok := s["additionalProperties"].(map[string]any); ok {
-			walk(op, loc+"{}", extra, depth+1)
-		}
-	}
+	return byID, pathParams
+}
 
-	for _, id := range ops {
-		op, ok := byID[id]
-		if !ok {
-			t.Errorf("the provider calls %s, which the client's spec doesn't have", id)
-			continue
+type constraintWalk struct {
+	doc   map[string]any
+	found []specConstraint
+}
+
+func (w *constraintWalk) visit(op, loc string, node any, depth int) {
+	s := resolve(w.doc, node)
+	if s == nil || depth > 16 || s["readOnly"] == true {
+		return
+	}
+	w.visitCompositions(op, loc, s, depth)
+	constrained := map[string]any{}
+	for _, k := range constraintKeywords {
+		if v, ok := s[k]; ok {
+			constrained[k] = v
 		}
-		params := asList(op["parameters"])
-		for _, p := range append(slices.Clone(pathParams[id]), params...) {
-			p := resolve(doc, p)
-			walk(id, fmt.Sprintf("%s:%s", p["in"], p["name"]), p["schema"], 0)
+	}
+	if len(constrained) > 0 {
+		w.found = append(w.found, specConstraint{op: op, loc: loc, schema: constrained})
+	}
+	if props, ok := s["properties"].(map[string]any); ok {
+		for name, p := range props {
+			w.visit(op, loc+"."+name, p, depth+1)
 		}
-		if body := resolve(doc, op["requestBody"]); body != nil {
-			for _, media := range asMap(body["content"]) {
-				walk(id, "body", asMap(media)["schema"], 0)
+	}
+	if items, ok := s["items"]; ok {
+		w.visit(op, loc+"[]", items, depth+1)
+	}
+	if extra, ok := s["additionalProperties"].(map[string]any); ok {
+		w.visit(op, loc+"{}", extra, depth+1)
+	}
+}
+
+func (w *constraintWalk) visitCompositions(op, loc string, s map[string]any, depth int) {
+	if all, ok := s["allOf"].([]any); ok {
+		for _, sub := range all {
+			w.visit(op, loc, sub, depth+1)
+		}
+	}
+	for _, key := range []string{"oneOf", "anyOf"} {
+		if subs, ok := s[key].([]any); ok {
+			for i, sub := range subs {
+				w.visit(op, fmt.Sprintf("%s|%s%d", loc, key, i), sub, depth+1)
 			}
 		}
 	}
+}
+
+func mergeSpecConstraints(out []specConstraint) []specConstraint {
 	// One entry per location: allOf can name the same one twice.
 	merged := map[string]specConstraint{}
 	for _, c := range out {
@@ -522,26 +540,26 @@ func registeredAttributes(t *testing.T) map[string]any {
 	t.Helper()
 	out := map[string]any{}
 	for _, s := range identifierSurfaces(t) {
-		var walk func(v reflect.Value, prefix string)
-		walk = func(v reflect.Value, prefix string) {
-			for _, method := range []string{"GetAttributes", "GetBlocks"} {
-				get := v.MethodByName(method)
-				if !get.IsValid() {
-					continue
-				}
-				for it := get.Call(nil)[0].MapRange(); it.Next(); {
-					name := prefix + it.Key().String()
-					child := it.Value().Elem()
-					out[s.kind+" "+s.name+"."+name] = child.Interface()
-					if nested := child.MethodByName("GetNestedObject"); nested.IsValid() {
-						walk(nested.Call(nil)[0], name+".")
-					}
-				}
-			}
-		}
-		walk(reflect.ValueOf(s.schema), "")
+		indexSchemaAttributes(out, reflect.ValueOf(s.schema), s.kind+" "+s.name+".")
 	}
 	return out
+}
+
+func indexSchemaAttributes(out map[string]any, v reflect.Value, prefix string) {
+	for _, method := range []string{"GetAttributes", "GetBlocks"} {
+		get := v.MethodByName(method)
+		if !get.IsValid() {
+			continue
+		}
+		for it := get.Call(nil)[0].MapRange(); it.Next(); {
+			name := prefix + it.Key().String()
+			child := it.Value().Elem()
+			out[name] = child.Interface()
+			if nested := child.MethodByName("GetNestedObject"); nested.IsValid() {
+				indexSchemaAttributes(out, nested.Call(nil)[0], name+".")
+			}
+		}
+	}
 }
 
 // probeConstraint checks an attribute's validators against one constraint:
@@ -604,41 +622,51 @@ func (p probe) String() string {
 // probes makes the values to try from a constraint's keywords.
 func probes(s map[string]any, mode probeMode) (refuse, accept []probe) {
 	if mode == asSize {
-		lo, hasLo := intKeyword(s, "minItems")
-		hi, hasHi := intKeyword(s, "maxItems")
-		if hasLo && lo > 0 {
-			refuse = append(refuse, probe{kind: "size", size: int(lo) - 1})
-			accept = append(accept, probe{kind: "size", size: int(lo)})
-		}
-		if hasHi {
-			refuse = append(refuse, probe{kind: "size", size: int(hi) + 1})
-			accept = append(accept, probe{kind: "size", size: int(hi)})
-		}
-		return refuse, accept
+		return sizeProbes(s)
 	}
-
 	if _, numeric := s["minimum"]; numeric || s["format"] == "int32" || s["format"] == "int64" {
-		lo, hasLo := intKeyword(s, "minimum")
-		hi, hasHi := intKeyword(s, "maximum")
-		if s["format"] == "int32" {
-			if !hasHi {
-				hi, hasHi = math.MaxInt32, true
-			}
-			if !hasLo {
-				lo, hasLo = math.MinInt32, true
-			}
-		}
-		if hasLo {
-			refuse = append(refuse, probe{kind: "number", num: lo - 1})
-			accept = append(accept, probe{kind: "number", num: lo})
-		}
-		if hasHi {
-			refuse = append(refuse, probe{kind: "number", num: hi + 1})
-			accept = append(accept, probe{kind: "number", num: hi})
-		}
-		return refuse, accept
+		return numberProbes(s)
 	}
+	return stringProbes(s)
+}
 
+func sizeProbes(s map[string]any) (refuse, accept []probe) {
+	lo, hasLo := intKeyword(s, "minItems")
+	hi, hasHi := intKeyword(s, "maxItems")
+	if hasLo && lo > 0 {
+		refuse = append(refuse, probe{kind: "size", size: int(lo) - 1})
+		accept = append(accept, probe{kind: "size", size: int(lo)})
+	}
+	if hasHi {
+		refuse = append(refuse, probe{kind: "size", size: int(hi) + 1})
+		accept = append(accept, probe{kind: "size", size: int(hi)})
+	}
+	return refuse, accept
+}
+
+func numberProbes(s map[string]any) (refuse, accept []probe) {
+	lo, hasLo := intKeyword(s, "minimum")
+	hi, hasHi := intKeyword(s, "maximum")
+	if s["format"] == "int32" {
+		if !hasHi {
+			hi, hasHi = math.MaxInt32, true
+		}
+		if !hasLo {
+			lo, hasLo = math.MinInt32, true
+		}
+	}
+	if hasLo {
+		refuse = append(refuse, probe{kind: "number", num: lo - 1})
+		accept = append(accept, probe{kind: "number", num: lo})
+	}
+	if hasHi {
+		refuse = append(refuse, probe{kind: "number", num: hi + 1})
+		accept = append(accept, probe{kind: "number", num: hi})
+	}
+	return refuse, accept
+}
+
+func stringProbes(s map[string]any) (refuse, accept []probe) {
 	ok := stringAcceptor(s)
 	var candidates []string
 	if enum, isEnum := s["enum"].([]any); isEnum {
@@ -648,14 +676,9 @@ func probes(s map[string]any, mode probeMode) (refuse, accept []probe) {
 		candidates = append(candidates, "not-in-the-enum", "", strings.ToUpper(fmt.Sprint(enum[0])))
 	} else if sample, found := sampleString(s); found {
 		accept = append(accept, probe{kind: "string", str: sample})
-		if hi, has := intKeyword(s, "maxLength"); has {
-			if long, found := padTo(sample, int(hi), ok); found {
-				accept = append(accept, probe{kind: "string", str: long})
-			}
-			if long, found := padTo(sample, int(hi)+1, func(v string) bool { return ok(v[:len(v)-1]) || ok(v[1:]) }); found {
-				candidates = append(candidates, long)
-			}
-		}
+		within, outside := stringLengthBoundary(s, sample, ok)
+		accept = append(accept, within...)
+		candidates = append(candidates, outside...)
 		candidates = append(candidates, sample+" ", " "+sample, sample+"\n", strings.ToUpper(sample)+"Z", sample+"/x")
 	}
 	candidates = append(candidates, probeCorpus...)
@@ -667,6 +690,18 @@ func probes(s map[string]any, mode probeMode) (refuse, accept []probe) {
 		seen[v] = true
 	}
 	return refuse, accept
+}
+
+func stringLengthBoundary(s map[string]any, sample string, ok func(string) bool) (accept []probe, candidates []string) {
+	if hi, has := intKeyword(s, "maxLength"); has {
+		if long, found := padTo(sample, int(hi), ok); found {
+			accept = append(accept, probe{kind: "string", str: long})
+		}
+		if long, found := padTo(sample, int(hi)+1, func(v string) bool { return ok(v[:len(v)-1]) || ok(v[1:]) }); found {
+			candidates = append(candidates, long)
+		}
+	}
+	return accept, candidates
 }
 
 // probeCorpus is a fixed set of values that break one common rule or another:
@@ -827,63 +862,77 @@ func runValidators(a any, b specBinding, p probe) (bool, error) {
 
 	switch b.mode {
 	case asValue:
-		switch v := a.(type) {
-		case interface{ StringValidators() []validator.String }:
-			var resp validator.StringResponse
-			for _, val := range v.StringValidators() {
-				val.ValidateString(ctx, validator.StringRequest{Path: at, ConfigValue: types.StringValue(str)}, &resp)
-			}
-			return !resp.Diagnostics.HasError(), nil
-		case interface{ Int64Validators() []validator.Int64 }:
-			var resp validator.Int64Response
-			for _, val := range v.Int64Validators() {
-				val.ValidateInt64(ctx, validator.Int64Request{Path: at, ConfigValue: types.Int64Value(p.num)}, &resp)
-			}
-			return !resp.Diagnostics.HasError(), nil
-		}
+		return runScalarValidators(ctx, at, a, str, p.num)
 	case asElement, asKey, asSize:
-		typed, isTyped := a.(interface{ GetType() attr.Type })
-		if !isTyped {
-			return false, fmt.Errorf("%T has no type", a)
-		}
-		value, err := collectionOf(typed.GetType(), b.mode, p)
-		if err != nil {
-			return false, err
-		}
-		switch v := a.(type) {
-		case interface{ ListValidators() []validator.List }:
-			list, isList := value.(types.List)
-			if !isList {
-				return false, fmt.Errorf("built a %T for a list", value)
-			}
-			var resp validator.ListResponse
-			for _, val := range v.ListValidators() {
-				val.ValidateList(ctx, validator.ListRequest{Path: at, ConfigValue: list}, &resp)
-			}
-			return !resp.Diagnostics.HasError(), nil
-		case interface{ SetValidators() []validator.Set }:
-			set, isSet := value.(types.Set)
-			if !isSet {
-				return false, fmt.Errorf("built a %T for a set", value)
-			}
-			var resp validator.SetResponse
-			for _, val := range v.SetValidators() {
-				val.ValidateSet(ctx, validator.SetRequest{Path: at, ConfigValue: set}, &resp)
-			}
-			return !resp.Diagnostics.HasError(), nil
-		case interface{ MapValidators() []validator.Map }:
-			m, isMap := value.(types.Map)
-			if !isMap {
-				return false, fmt.Errorf("built a %T for a map", value)
-			}
-			var resp validator.MapResponse
-			for _, val := range v.MapValidators() {
-				val.ValidateMap(ctx, validator.MapRequest{Path: at, ConfigValue: m}, &resp)
-			}
-			return !resp.Diagnostics.HasError(), nil
-		}
+		return runCollectionProbe(ctx, at, a, b.mode, p)
 	}
 	return false, fmt.Errorf("can't probe a %T as %v", a, b.mode)
+}
+
+func runScalarValidators(ctx context.Context, at path.Path, a any, str string, num int64) (bool, error) {
+	switch v := a.(type) {
+	case interface{ StringValidators() []validator.String }:
+		var resp validator.StringResponse
+		for _, val := range v.StringValidators() {
+			val.ValidateString(ctx, validator.StringRequest{Path: at, ConfigValue: types.StringValue(str)}, &resp)
+		}
+		return !resp.Diagnostics.HasError(), nil
+	case interface{ Int64Validators() []validator.Int64 }:
+		var resp validator.Int64Response
+		for _, val := range v.Int64Validators() {
+			val.ValidateInt64(ctx, validator.Int64Request{Path: at, ConfigValue: types.Int64Value(num)}, &resp)
+		}
+		return !resp.Diagnostics.HasError(), nil
+	}
+	return false, fmt.Errorf("can't probe a %T as %v", a, asValue)
+}
+
+func runCollectionProbe(ctx context.Context, at path.Path, a any, mode probeMode, p probe) (bool, error) {
+	typed, isTyped := a.(interface{ GetType() attr.Type })
+	if !isTyped {
+		return false, fmt.Errorf("%T has no type", a)
+	}
+	value, err := collectionOf(typed.GetType(), mode, p)
+	if err != nil {
+		return false, err
+	}
+	return runCollectionValidators(ctx, at, a, value, mode)
+}
+
+func runCollectionValidators(ctx context.Context, at path.Path, a any, value attr.Value, mode probeMode) (bool, error) {
+	switch v := a.(type) {
+	case interface{ ListValidators() []validator.List }:
+		list, isList := value.(types.List)
+		if !isList {
+			return false, fmt.Errorf("built a %T for a list", value)
+		}
+		var resp validator.ListResponse
+		for _, val := range v.ListValidators() {
+			val.ValidateList(ctx, validator.ListRequest{Path: at, ConfigValue: list}, &resp)
+		}
+		return !resp.Diagnostics.HasError(), nil
+	case interface{ SetValidators() []validator.Set }:
+		set, isSet := value.(types.Set)
+		if !isSet {
+			return false, fmt.Errorf("built a %T for a set", value)
+		}
+		var resp validator.SetResponse
+		for _, val := range v.SetValidators() {
+			val.ValidateSet(ctx, validator.SetRequest{Path: at, ConfigValue: set}, &resp)
+		}
+		return !resp.Diagnostics.HasError(), nil
+	case interface{ MapValidators() []validator.Map }:
+		m, isMap := value.(types.Map)
+		if !isMap {
+			return false, fmt.Errorf("built a %T for a map", value)
+		}
+		var resp validator.MapResponse
+		for _, val := range v.MapValidators() {
+			val.ValidateMap(ctx, validator.MapRequest{Path: at, ConfigValue: m}, &resp)
+		}
+		return !resp.Diagnostics.HasError(), nil
+	}
+	return false, fmt.Errorf("can't probe a %T as %v", a, mode)
 }
 
 // collectionOf builds a list, set or map for a probe: one element or key

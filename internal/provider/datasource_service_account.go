@@ -13,8 +13,6 @@ var (
 	_ datasource.DataSourceWithConfigure = (*serviceAccountDataSource)(nil)
 )
 
-const serviceAccountDataSourceSuffix = "service_account"
-
 func newServiceAccountDataSource() datasource.DataSource { return &serviceAccountDataSource{} }
 
 // serviceAccountDataSource reads one service account this configuration does

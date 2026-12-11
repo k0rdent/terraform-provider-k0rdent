@@ -104,13 +104,9 @@ func (d *networkDataSource) Schema(_ context.Context, _ datasource.SchemaRequest
 				Computed:            true,
 				MarkdownDescription: "`evpn`, `infiniband` or `nvlink`. The other attributes depend on it.",
 			},
-			"display_name": schema.StringAttribute{Computed: true, MarkdownDescription: "Human-friendly name, for display only."},
-			"description":  schema.StringAttribute{Computed: true, MarkdownDescription: "Free-form text describing it, for people to read."},
-			"tags": schema.MapAttribute{
-				Computed:            true,
-				ElementType:         types.StringType,
-				MarkdownDescription: "User-defined labels, as key-value pairs.",
-			},
+			"display_name": readDisplayNameAttribute(),
+			"description":  readDescriptionAttribute(),
+			"tags":         readTagsAttribute(),
 			"vpc": schema.StringAttribute{
 				Computed:            true,
 				MarkdownDescription: "The fabric VPC this network attaches to, on a cluster-provisioned network.",
@@ -121,9 +117,9 @@ func (d *networkDataSource) Schema(_ context.Context, _ datasource.SchemaRequest
 					"tenant created, set on one the cluster lifecycle owns. A network with this set " +
 					"cannot be managed by the resource.",
 			},
-			"state":         schema.StringAttribute{Computed: true, MarkdownDescription: "Lifecycle state as last read from the platform."},
+			"state":         readStateAttribute(),
 			"state_message": schema.StringAttribute{Computed: true, MarkdownDescription: "The platform's own explanation of the state."},
-			"self_link":     schema.StringAttribute{Computed: true, MarkdownDescription: "Platform-defined reference to this object."},
+			"self_link":     readSelfLinkAttribute(),
 			"vlan_id": schema.StringAttribute{
 				Computed: true,
 				MarkdownDescription: "The VLAN id the platform reports, on an EVPN network. It reads " +
@@ -263,25 +259,21 @@ func (d *subnetDataSource) Schema(_ context.Context, _ datasource.SchemaRequest,
 				ElementType:         types.StringType,
 				MarkdownDescription: "Addresses inside the block that are not allocatable.",
 			},
-			"display_name": schema.StringAttribute{Computed: true, MarkdownDescription: "Human-friendly name, for display only."},
-			"description":  schema.StringAttribute{Computed: true, MarkdownDescription: "Free-form text describing it, for people to read."},
+			"display_name": readDisplayNameAttribute(),
+			"description":  readDescriptionAttribute(),
 			"cluster_id": schema.StringAttribute{
 				Computed:            true,
 				MarkdownDescription: "UID of the cluster that provisioned it, on a subnet the cluster lifecycle owns.",
 			},
-			"tags": schema.MapAttribute{
-				Computed:            true,
-				ElementType:         types.StringType,
-				MarkdownDescription: "User-defined labels, as key-value pairs.",
-			},
-			"state":         schema.StringAttribute{Computed: true, MarkdownDescription: "Lifecycle state as last read from the platform."},
+			"tags":          readTagsAttribute(),
+			"state":         readStateAttribute(),
 			"state_message": schema.StringAttribute{Computed: true, MarkdownDescription: "The platform's own explanation of the state. Read it, do not branch on it."},
 			"state_reason": schema.StringAttribute{
 				Computed: true,
 				MarkdownDescription: "Machine-readable cause of a `failed` state, such as " +
 					"`INVALID_CONFIGURATION`. Stable enough to branch on. Null when no failure is recorded.",
 			},
-			"self_link": schema.StringAttribute{Computed: true, MarkdownDescription: "Platform-defined reference to this object."},
+			"self_link": readSelfLinkAttribute(),
 		},
 	}
 	documentDataSourceSchema(&resp.Schema)
@@ -390,8 +382,8 @@ func (d *securityGroupDataSource) Schema(_ context.Context, _ datasource.SchemaR
 			"id":           schema.StringAttribute{Required: true, MarkdownDescription: "The group's name.", Validators: []validator.String{urlSafeIdentifier}},
 			"region":       dataSourceRegionAttribute(),
 			"project":      dataSourceProjectAttribute(),
-			"display_name": schema.StringAttribute{Computed: true, MarkdownDescription: "Human-friendly name, for display only."},
-			"description":  schema.StringAttribute{Computed: true, MarkdownDescription: "Free-form text describing it, for people to read."},
+			"display_name": readDisplayNameAttribute(),
+			"description":  readDescriptionAttribute(),
 			"rule_count":   schema.Int64Attribute{Computed: true, MarkdownDescription: "How many rules the group holds."},
 			"owner_kind": schema.StringAttribute{
 				Computed: true,
@@ -403,9 +395,9 @@ func (d *securityGroupDataSource) Schema(_ context.Context, _ datasource.SchemaR
 				MarkdownDescription: "UID of the owning resource: the VPC's `uid` when `owner_kind` " +
 					"is `vpc`. Null on a group a tenant created.",
 			},
-			"state":         schema.StringAttribute{Computed: true, MarkdownDescription: "Lifecycle state as last read from the platform."},
+			"state":         readStateAttribute(),
 			"status_reason": schema.StringAttribute{Computed: true, MarkdownDescription: "Why the group is in this state, where the platform gives a reason."},
-			"self_link":     schema.StringAttribute{Computed: true, MarkdownDescription: "Platform-defined reference to this object."},
+			"self_link":     readSelfLinkAttribute(),
 			"ingress": schema.ListNestedAttribute{
 				Computed:            true,
 				MarkdownDescription: ingressRulesDescription,
@@ -525,20 +517,16 @@ func (d *vpcPeeringDataSource) Schema(_ context.Context, _ datasource.SchemaRequ
 				MarkdownDescription: "The VPC the peering is read from. A peering is addressed under one of its two VPCs.",
 				Validators:          []validator.String{urlSafeIdentifier},
 			},
-			"region":       dataSourceRegionAttribute(),
-			"project":      dataSourceProjectAttribute(),
-			"local_vpc":    schema.StringAttribute{Computed: true, MarkdownDescription: "The VPC this peering is defined on."},
-			"remote_vpc":   schema.StringAttribute{Computed: true, MarkdownDescription: "The VPC on the other side."},
-			"display_name": schema.StringAttribute{Computed: true, MarkdownDescription: "Human-friendly name, for display only."},
-			"description":  schema.StringAttribute{Computed: true, MarkdownDescription: "Free-form text describing it, for people to read."},
-			"tags": schema.MapAttribute{
-				Computed:            true,
-				ElementType:         types.StringType,
-				MarkdownDescription: "User-defined labels, as key-value pairs.",
-			},
+			"region":        dataSourceRegionAttribute(),
+			"project":       dataSourceProjectAttribute(),
+			"local_vpc":     schema.StringAttribute{Computed: true, MarkdownDescription: "The VPC this peering is defined on."},
+			"remote_vpc":    schema.StringAttribute{Computed: true, MarkdownDescription: "The VPC on the other side."},
+			"display_name":  readDisplayNameAttribute(),
+			"description":   readDescriptionAttribute(),
+			"tags":          readTagsAttribute(),
 			"state":         schema.StringAttribute{Computed: true, MarkdownDescription: "Lifecycle state. `active` means traffic is carried."},
 			"state_message": schema.StringAttribute{Computed: true, MarkdownDescription: "The platform's own explanation of the state."},
-			"self_link":     schema.StringAttribute{Computed: true, MarkdownDescription: "Platform-defined reference to this object."},
+			"self_link":     readSelfLinkAttribute(),
 		},
 	}
 	documentDataSourceSchema(&resp.Schema)

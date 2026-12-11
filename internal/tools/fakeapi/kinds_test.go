@@ -148,30 +148,7 @@ func rawCall(t *testing.T, h http.HandlerFunc, method, project string, path map[
 func TestACreateInADeletingProjectAnswersAsRecorded(t *testing.T) {
 	for _, k := range scopedKinds {
 		t.Run(k.name, func(t *testing.T) {
-			s := newState()
-			h := k.routes(s)
-			if k.parent != nil {
-				k.parent(t, s)
-			}
-			// Put there directly: a peering's VPC is a cluster's, and a project
-			// holding a cluster can't be deleted through the API.
-			s.global().projects[at{id: "p"}].status = "deleting"
-
-			code, body := rawCall(t, h.create, http.MethodPost, "p", k.path, k.body)
-			want, refused := liveDeletingProject[k.name]
-			switch {
-			case refused && (code != http.StatusConflict || body != want):
-				t.Errorf("create: %d\n got %s\nwant %s", code, body, want)
-			case !refused && code != http.StatusCreated:
-				t.Errorf("create: %d %s, want 201", code, body)
-			}
-			made := 0
-			if !refused {
-				made = 1
-			}
-			if _, list := in(t, h.list, http.MethodGet, "r", "p", k.path, ""); listed(list, k.listKey) != made {
-				t.Errorf("listed after the create: %v, want %d", list, made)
-			}
+			checkCreateInDeletingProject(t, k)
 		})
 	}
 }
@@ -234,13 +211,7 @@ func TestTheObjectTable(t *testing.T) {
 		t.Fatalf("find: %s", rec.Body)
 	}
 	child.tearDown(o, where, got)
-	for read := 1; read <= 3; read++ {
-		rec = httptest.NewRecorder()
-		_, ok := child.read(rec, request("b", id), o)
-		if want := read < 3; ok != want {
-			t.Fatalf("read %d after the delete: %v %d, want found %v", read, ok, rec.Code, want)
-		}
-	}
+	checkTableTeardownReads(t, child, request, id, o)
 	if len(children) != 0 || len(gone) != 1 || gone[0] != "deleting" {
 		t.Errorf("after the teardown: %v rows, gone %v", len(children), gone)
 	}
@@ -310,12 +281,7 @@ func TestSubnetsGroupsAndPeeringsTearDownLikeThePlatform(t *testing.T) {
 		t.Fatalf("network: %d %v", code, out)
 	}
 	clusterInP(t, s)
-	for name, k := range map[string]struct {
-		create, get, del http.HandlerFunc
-		path             map[string]string
-		body             string
-		again            int
-	}{
+	for name, k := range map[string]networkTeardownCase{
 		"subnet": {s.createSubnet, s.getSubnet, s.deleteSubnet, map[string]string{"networkId": "n"},
 			`{"id":"x","addressPool":"tenant","prefixLength":24}`, http.StatusConflict},
 		"security group": {s.createSecurityGroup, s.getSecurityGroup, s.deleteSecurityGroup, nil,
@@ -323,31 +289,7 @@ func TestSubnetsGroupsAndPeeringsTearDownLikeThePlatform(t *testing.T) {
 		"peering": {s.createVPCPeering, s.getVPCPeering, s.deleteVPCPeering, map[string]string{"vpcId": "vpc-c"},
 			`{"id":"x","remoteVpc":"/v1/regions/r/projects/elsewhere/networking/vpcs/vpc-elsewhere"}`, http.StatusConflict},
 	} {
-		x := withID(k.path, "x")
-		if code, out := in(t, k.create, http.MethodPost, "r", "p", k.path, k.body); code != http.StatusCreated {
-			t.Fatalf("%s: create: %d %v", name, code, out)
-		}
-		if code, out := in(t, k.del, http.MethodDelete, "r", "p", x, ""); code != http.StatusConflict || detailReason(out) != "CONFLICT_IN_USE" {
-			t.Errorf("%s: delete while creating: %d %v, want 409 CONFLICT_IN_USE", name, code, out)
-		}
-		settleIn(t, k.get, "p", x)
-		if code, out := in(t, k.del, http.MethodDelete, "r", "p", x, ""); code != http.StatusNoContent {
-			t.Fatalf("%s: delete: %d %v", name, code, out)
-		}
-		if code, out := in(t, k.del, http.MethodDelete, "r", "p", x, ""); code != k.again {
-			t.Errorf("%s: delete while deleting: %d %v, want %d", name, code, out, k.again)
-		}
-		if name == "subnet" {
-			if code, out := in(t, s.deleteNetwork, http.MethodDelete, "r", "p", map[string]string{"id": "n"}, ""); code != http.StatusConflict {
-				t.Errorf("network delete under a deleting subnet: %d %v, want 409", code, out)
-			}
-		}
-		if code, out := in(t, k.get, http.MethodGet, "r", "p", x, ""); code != http.StatusOK || out["state"] != "deleting" {
-			t.Errorf("%s: read after the delete: %d %v, want it `deleting`", name, code, out)
-		}
-		if code, out := in(t, k.get, http.MethodGet, "r", "p", x, ""); code != http.StatusNotFound {
-			t.Errorf("%s: second read after the delete: %d %v, want 404", name, code, out)
-		}
+		checkNetworkTeardown(t, s, name, k)
 	}
 }
 
@@ -507,29 +449,7 @@ func TestASecondDeleteAnswersAsRecorded(t *testing.T) {
 			continue
 		}
 		t.Run(k.name, func(t *testing.T) {
-			s := newState()
-			h := k.routes(s)
-			if k.parent != nil {
-				k.parent(t, s)
-			}
-			if code, out := in(t, h.create, http.MethodPost, "r", "p", k.path, k.body); code != http.StatusCreated {
-				t.Fatalf("create: %d %v", code, out)
-			}
-			x := withID(k.path, "x")
-			settleIn(t, h.get, "p", x)
-			if code, body := rawCall(t, h.del, http.MethodDelete, "p", x, ""); code != http.StatusNoContent {
-				t.Fatalf("first delete: %d %s", code, body)
-			}
-			if code, out := in(t, h.get, http.MethodGet, "r", "p", x, ""); code != http.StatusOK || out["state"] != "deleting" {
-				t.Errorf("read after the delete: %d %v, want it `deleting`", code, out)
-			}
-			code, body := rawCall(t, h.del, http.MethodDelete, "p", x, "")
-			switch {
-			case want == "" && code != http.StatusNoContent:
-				t.Errorf("second delete: %d %s, want the idempotent 204", code, body)
-			case want != "" && (code != http.StatusConflict || body != want):
-				t.Errorf("second delete: %d\n got %s\nwant %s", code, body, want)
-			}
+			checkRecordedSecondDelete(t, k, want)
 		})
 	}
 	s := newState()
@@ -626,6 +546,108 @@ func TestTheProjectsOfOneOrganization(t *testing.T) {
 		s.listProjectsInOrg(rec, req)
 		if rec.Code != want {
 			t.Errorf("?%s: %d %s, want %d", query, rec.Code, rec.Body, want)
+		}
+	}
+}
+
+func checkCreateInDeletingProject(t *testing.T, k scopedKind) {
+	t.Helper()
+	s := newState()
+	h := k.routes(s)
+	if k.parent != nil {
+		k.parent(t, s)
+	}
+	// Put there directly: a peering's VPC is a cluster's, and a project
+	// holding a cluster can't be deleted through the API.
+	s.global().projects[at{id: "p"}].status = "deleting"
+
+	code, body := rawCall(t, h.create, http.MethodPost, "p", k.path, k.body)
+	want, refused := liveDeletingProject[k.name]
+	switch {
+	case refused && (code != http.StatusConflict || body != want):
+		t.Errorf("create: %d\n got %s\nwant %s", code, body, want)
+	case !refused && code != http.StatusCreated:
+		t.Errorf("create: %d %s, want 201", code, body)
+	}
+	made := 0
+	if !refused {
+		made = 1
+	}
+	if _, list := in(t, h.list, http.MethodGet, "r", "p", k.path, ""); listed(list, k.listKey) != made {
+		t.Errorf("listed after the create: %v, want %d", list, made)
+	}
+}
+
+func checkRecordedSecondDelete(t *testing.T, k scopedKind, want string) {
+	t.Helper()
+	s := newState()
+	h := k.routes(s)
+	if k.parent != nil {
+		k.parent(t, s)
+	}
+	if code, out := in(t, h.create, http.MethodPost, "r", "p", k.path, k.body); code != http.StatusCreated {
+		t.Fatalf("create: %d %v", code, out)
+	}
+	x := withID(k.path, "x")
+	settleIn(t, h.get, "p", x)
+	if code, body := rawCall(t, h.del, http.MethodDelete, "p", x, ""); code != http.StatusNoContent {
+		t.Fatalf("first delete: %d %s", code, body)
+	}
+	if code, out := in(t, h.get, http.MethodGet, "r", "p", x, ""); code != http.StatusOK || out["state"] != "deleting" {
+		t.Errorf("read after the delete: %d %v, want it `deleting`", code, out)
+	}
+	code, body := rawCall(t, h.del, http.MethodDelete, "p", x, "")
+	switch {
+	case want == "" && code != http.StatusNoContent:
+		t.Errorf("second delete: %d %s, want the idempotent 204", code, body)
+	case want != "" && (code != http.StatusConflict || body != want):
+		t.Errorf("second delete: %d\n got %s\nwant %s", code, body, want)
+	}
+}
+
+type networkTeardownCase struct {
+	create, get, del http.HandlerFunc
+	path             map[string]string
+	body             string
+	again            int
+}
+
+func checkNetworkTeardown(t *testing.T, s *state, name string, k networkTeardownCase) {
+	t.Helper()
+	x := withID(k.path, "x")
+	if code, out := in(t, k.create, http.MethodPost, "r", "p", k.path, k.body); code != http.StatusCreated {
+		t.Fatalf("%s: create: %d %v", name, code, out)
+	}
+	if code, out := in(t, k.del, http.MethodDelete, "r", "p", x, ""); code != http.StatusConflict || detailReason(out) != "CONFLICT_IN_USE" {
+		t.Errorf("%s: delete while creating: %d %v, want 409 CONFLICT_IN_USE", name, code, out)
+	}
+	settleIn(t, k.get, "p", x)
+	if code, out := in(t, k.del, http.MethodDelete, "r", "p", x, ""); code != http.StatusNoContent {
+		t.Fatalf("%s: delete: %d %v", name, code, out)
+	}
+	if code, out := in(t, k.del, http.MethodDelete, "r", "p", x, ""); code != k.again {
+		t.Errorf("%s: delete while deleting: %d %v, want %d", name, code, out, k.again)
+	}
+	if name == "subnet" {
+		if code, out := in(t, s.deleteNetwork, http.MethodDelete, "r", "p", map[string]string{"id": "n"}, ""); code != http.StatusConflict {
+			t.Errorf("network delete under a deleting subnet: %d %v, want 409", code, out)
+		}
+	}
+	if code, out := in(t, k.get, http.MethodGet, "r", "p", x, ""); code != http.StatusOK || out["state"] != "deleting" {
+		t.Errorf("%s: read after the delete: %d %v, want it `deleting`", name, code, out)
+	}
+	if code, out := in(t, k.get, http.MethodGet, "r", "p", x, ""); code != http.StatusNotFound {
+		t.Errorf("%s: second read after the delete: %d %v, want 404", name, code, out)
+	}
+}
+
+func checkTableTeardownReads(t *testing.T, child *kind[*testRow], request func(string, string) *http.Request, id string, o *objects) {
+	t.Helper()
+	for read := 1; read <= 3; read++ {
+		rec := httptest.NewRecorder()
+		_, ok := child.read(rec, request("b", id), o)
+		if want := read < 3; ok != want {
+			t.Fatalf("read %d after the delete: %v %d, want found %v", read, ok, rec.Code, want)
 		}
 	}
 }

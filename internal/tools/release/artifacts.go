@@ -8,13 +8,13 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
-	"io"
 	"os"
 	"path/filepath"
 	"regexp"
 	"slices"
 	"strings"
 
+	"github.com/k0rdent/terraform-provider-k0rdent/internal/cliout"
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/quiet"
 )
 
@@ -32,7 +32,7 @@ var releasePlatforms = []string{"darwin_amd64", "darwin_arm64", "linux_amd64", "
 // REQUIRE_SIGNATURE=true, the default, the checksums carry a valid signature
 // from GPG_KEY_FINGERPRINT. It reads terraform-registry-manifest.json from
 // root, the repository.
-func validateArtifacts(root, dir string, e env, stdout io.Writer) error {
+func validateArtifacts(root, dir string, e env, stdout *cliout.Writer) error {
 	if info, err := os.Stat(dir); err != nil || !info.IsDir() {
 		return fmt.Errorf("%s does not exist", dir)
 	}
@@ -158,25 +158,19 @@ func validateArtifacts(root, dir string, e env, stdout io.Writer) error {
 		}
 	}
 
-	fmt.Fprintf(stdout, "release artifact validation: verified %d archives, %s, and signature requirement=%s\n", len(archives), checksums, requireSignature)
+	stdout.Printf("release artifact validation: verified %d archives, %s, and signature requirement=%s\n", len(archives), checksums, requireSignature)
 	return nil
 }
 
 // validSig is whether gpg's status lines hold a VALIDSIG whose signing key or
 // primary key is fingerprint.
 func validSig(status []byte, fingerprint string) bool {
-	for _, line := range strings.Split(string(status), "\n") {
-		f := strings.Fields(line)
-		if len(f) > 2 && f[0] == "[GNUPG:]" && f[1] == "VALIDSIG" && (f[2] == fingerprint || f[len(f)-1] == fingerprint) {
-			return true
-		}
-	}
-	return false
+	return validSigFields(status, func(f []string) bool { return f[2] == fingerprint || f[len(f)-1] == fingerprint }) != nil
 }
 
 // verifyChecksums checks every file the SHA256SUMS file in dir lists, as
 // sha256sum --check does, and returns their names.
-func verifyChecksums(dir, name string, stdout io.Writer) ([]string, error) {
+func verifyChecksums(dir, name string, stdout *cliout.Writer) ([]string, error) {
 	f, err := os.Open(filepath.Join(dir, name)) //nolint:gosec // a file in the release directory
 	if err != nil {
 		return nil, err
@@ -195,11 +189,11 @@ func verifyChecksums(dir, name string, stdout io.Writer) ([]string, error) {
 		raw, err := os.ReadFile(filepath.Join(dir, file)) //nolint:gosec // a file the checksums name
 		sum := sha256.Sum256(raw)
 		if err != nil || hex.EncodeToString(sum[:]) != strings.ToLower(fields[0]) {
-			fmt.Fprintf(stdout, "%s: FAILED\n", file)
+			stdout.Printf("%s: FAILED\n", file)
 			failed++
 			continue
 		}
-		fmt.Fprintf(stdout, "%s: OK\n", file)
+		stdout.Printf("%s: OK\n", file)
 	}
 	if err := scanner.Err(); err != nil {
 		return nil, err

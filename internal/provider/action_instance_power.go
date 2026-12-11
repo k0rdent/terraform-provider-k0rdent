@@ -38,8 +38,6 @@ import (
 // mean. A failure the platform learns of later is the instance's
 // `last_power_action_error`.
 
-const instancePowerActionSuffix = "instance_power"
-
 var (
 	_ action.Action               = (*instancePowerAction)(nil)
 	_ action.ActionWithConfigure  = (*instancePowerAction)(nil)

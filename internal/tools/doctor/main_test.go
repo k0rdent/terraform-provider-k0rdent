@@ -128,25 +128,7 @@ func TestDoctorGivesLinuxHints(t *testing.T) {
 	var path []string
 	for i, dir := range filepath.SplitList(os.Getenv("PATH")) {
 		if _, err := os.Stat(filepath.Join(dir, "kind")); err == nil {
-			// A mirror of everything else in the directory, so go, terraform
-			// and python stay visible.
-			mirror := filepath.Join(mirrors, fmt.Sprint(i))
-			if err := os.MkdirAll(mirror, 0o750); err != nil {
-				t.Fatal(err)
-			}
-			entries, err := os.ReadDir(dir)
-			if err != nil {
-				t.Fatal(err)
-			}
-			for _, e := range entries {
-				if e.Name() == "kind" {
-					continue
-				}
-				if err := os.Symlink(filepath.Join(dir, e.Name()), filepath.Join(mirror, e.Name())); err != nil {
-					t.Fatal(err)
-				}
-			}
-			dir = mirror
+			dir = mirrorWithoutKind(t, dir, filepath.Join(mirrors, fmt.Sprint(i)))
 		}
 		path = append(path, dir)
 	}
@@ -177,4 +159,26 @@ func TestDoctorFailsTierOneOnAMissingTool(t *testing.T) {
 	if code != 1 {
 		t.Errorf("an empty PATH exited %d, want 1", code)
 	}
+}
+
+func mirrorWithoutKind(t *testing.T, dir, mirror string) string {
+	t.Helper()
+	// A mirror of everything else in the directory, so go, terraform
+	// and python stay visible.
+	if err := os.MkdirAll(mirror, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range entries {
+		if e.Name() == "kind" {
+			continue
+		}
+		if err := os.Symlink(filepath.Join(dir, e.Name()), filepath.Join(mirror, e.Name())); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return mirror
 }

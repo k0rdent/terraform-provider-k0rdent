@@ -227,39 +227,44 @@ func TestFileStoreDestroySendsTheDetachOnceMoreWhenTheStoreIsInUse(t *testing.T)
 		{refusals: 1, patches: 2},
 		{refusals: 2, patches: 2, fails: true},
 	} {
-		patched, refusals := false, tc.refusals
-		api := &storeAPI{
-			get: func(int) map[string]any {
-				if patched {
-					return fileStoreBody("active")
-				}
-				return withConsumers("active", "10.0.0.31")
-			},
-			remove: accepted,
-		}
-		api.patch = func(w http.ResponseWriter) {
-			if refusals > 0 {
-				refusals--
-				refuse(t, w, `{"error":{"code":409,"message":"a capacity change is still settling",`+
-					`"details":[{"reason":"CONFLICT_IN_USE"}]}}`)
-				return
+		checkFileStoreDetachRetry(t, tc.refusals, tc.patches, tc.fails)
+	}
+}
+
+func checkFileStoreDetachRetry(t *testing.T, refusals, wantPatches int, fails bool) {
+	t.Helper()
+	patched, remaining := false, refusals
+	api := &storeAPI{
+		get: func(int) map[string]any {
+			if patched {
+				return fileStoreBody("active")
 			}
-			patched = true
-			if err := json.NewEncoder(w).Encode(fileStoreBody("active")); err != nil {
-				t.Errorf("write: %v", err)
-			}
+			return withConsumers("active", "10.0.0.31")
+		},
+		remove: accepted,
+	}
+	api.patch = func(w http.ResponseWriter) {
+		if remaining > 0 {
+			remaining--
+			refuse(t, w, `{"error":{"code":409,"message":"a capacity change is still settling",`+
+				`"details":[{"reason":"CONFLICT_IN_USE"}]}}`)
+			return
 		}
-		resp := deleteFileStore(t, api.serve(t).URL, map[string]tftypes.Value{
-			"state": str("active"), "consumers": consumersValue(t, &fileStoreResource{}, "10.0.0.31"),
-		})
-		if resp.Diagnostics.HasError() != tc.fails {
-			t.Errorf("%d refusals: errors %v, want failure %v", tc.refusals, resp.Diagnostics.Errors(), tc.fails)
+		patched = true
+		if err := json.NewEncoder(w).Encode(fileStoreBody("active")); err != nil {
+			t.Errorf("write: %v", err)
 		}
-		if got := len(api.patches); got != tc.patches {
-			t.Errorf("%d refusals: %d PATCHes, want %d", tc.refusals, got, tc.patches)
-		}
-		if deleted := len(api.query) > 0; deleted == tc.fails {
-			t.Errorf("%d refusals: DELETE sent %v", tc.refusals, deleted)
-		}
+	}
+	resp := deleteFileStore(t, api.serve(t).URL, map[string]tftypes.Value{
+		"state": str("active"), "consumers": consumersValue(t, &fileStoreResource{}, "10.0.0.31"),
+	})
+	if resp.Diagnostics.HasError() != fails {
+		t.Errorf("%d refusals: errors %v, want failure %v", refusals, resp.Diagnostics.Errors(), fails)
+	}
+	if got := len(api.patches); got != wantPatches {
+		t.Errorf("%d refusals: %d PATCHes, want %d", refusals, got, wantPatches)
+	}
+	if deleted := len(api.query) > 0; deleted == fails {
+		t.Errorf("%d refusals: DELETE sent %v", refusals, deleted)
 	}
 }

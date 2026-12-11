@@ -8,6 +8,8 @@ import (
 	"testing"
 )
 
+type credentialRequest func(bearer, path string) (int, string)
+
 // The project credential mints its own token, and that token is refused what
 // the k0rdent API v1.3.0-rc.3 refused a credential bound to one project, with
 // the same bare 403. It still reads its own project's routes and the flat
@@ -16,6 +18,22 @@ func TestAProjectCredentialReachesOnlyItsProject(t *testing.T) {
 	h, secrets := guardedFake(t)
 	host := "127.0.0.1:" + testPort
 
+	checkProjectMint(t, h, host, secrets)
+
+	get := func(bearer, path string) (int, string) {
+		req := httptest.NewRequest(http.MethodGet, path, nil)
+		req.Host = host
+		req.Header.Set("Authorization", "Bearer "+bearer)
+		rec := serve(h, req)
+		return rec.Code, strings.TrimSpace(rec.Body.String())
+	}
+	checkProjectCredentialRoutes(t, get, secrets)
+
+	checkProjectCredentialLists(t, get, secrets)
+}
+
+func checkProjectMint(t *testing.T, h http.Handler, host string, secrets runSecrets) {
+	t.Helper()
 	grant := grantJSON(map[string]string{
 		"grant_type": "client_credentials", "client_id": projectClientID, "client_secret": secrets.ProjectClientSecret,
 	})
@@ -34,13 +52,10 @@ func TestAProjectCredentialReachesOnlyItsProject(t *testing.T) {
 		t.Errorf("the project client id minted with the run's secret: %d", rec.Code)
 	}
 
-	get := func(bearer, path string) (int, string) {
-		req := httptest.NewRequest(http.MethodGet, path, nil)
-		req.Host = host
-		req.Header.Set("Authorization", "Bearer "+bearer)
-		rec := serve(h, req)
-		return rec.Code, strings.TrimSpace(rec.Body.String())
-	}
+}
+
+func checkProjectCredentialRoutes(t *testing.T, get credentialRequest, secrets runSecrets) {
+	t.Helper()
 	org := "/v1/regions/global/organizations/" + projectPrincipal.org
 	for _, path := range []string{
 		org,
@@ -72,40 +87,46 @@ func TestAProjectCredentialReachesOnlyItsProject(t *testing.T) {
 		}
 	}
 
+}
+
+func checkProjectCredentialLists(t *testing.T, get credentialRequest, secrets runSecrets) {
+	t.Helper()
 	// Both lists page one row at a time, so totalCount is what each shows.
-	listed := func(bearer, path, key string) (int, []string) {
-		code, body := get(bearer, path)
-		if code != http.StatusOK {
-			t.Fatalf("GET %s answered %d %s", path, code, body)
-		}
-		var page struct {
-			TotalCount int `json:"totalCount"`
-		}
-		var raw map[string]json.RawMessage
-		if err := json.Unmarshal([]byte(body), &raw); err != nil {
-			t.Fatalf("GET %s: %v", path, err)
-		}
-		var items []struct {
-			ID string `json:"id"`
-		}
-		if json.Unmarshal([]byte(body), &page) != nil || json.Unmarshal(raw[key], &items) != nil {
-			t.Fatalf("GET %s: %s", path, body)
-		}
-		var ids []string
-		for _, it := range items {
-			ids = append(ids, it.ID)
-		}
-		return page.TotalCount, ids
-	}
-	if n, ids := listed(secrets.ProjectAccessToken, "/v1/regions/global/projects", "projects"); n != 1 ||
+	if n, ids := projectCredentialList(t, get, secrets.ProjectAccessToken, "/v1/regions/global/projects", "projects"); n != 1 ||
 		len(ids) != 1 || ids[0] != projectPrincipal.project {
 		t.Errorf("the project list showed the project credential %d: %v, want only %s", n, ids, projectPrincipal.project)
 	}
-	if n, _ := listed(secrets.AccessToken, "/v1/regions/global/projects", "projects"); n < 2 {
+	if n, _ := projectCredentialList(t, get, secrets.AccessToken, "/v1/regions/global/projects", "projects"); n < 2 {
 		t.Errorf("the project list showed the run's credential %d projects", n)
 	}
-	if n, ids := listed(secrets.ProjectAccessToken, "/v1/regions/global/organizations", "organizations"); n != 1 ||
+	if n, ids := projectCredentialList(t, get, secrets.ProjectAccessToken, "/v1/regions/global/organizations", "organizations"); n != 1 ||
 		len(ids) != 1 || ids[0] != projectPrincipal.org {
 		t.Errorf("the organization list showed the project credential %d: %v, want only %s", n, ids, projectPrincipal.org)
 	}
+}
+
+func projectCredentialList(t *testing.T, get credentialRequest, bearer, path, key string) (int, []string) {
+	t.Helper()
+	code, body := get(bearer, path)
+	if code != http.StatusOK {
+		t.Fatalf("GET %s answered %d %s", path, code, body)
+	}
+	var page struct {
+		TotalCount int `json:"totalCount"`
+	}
+	var raw map[string]json.RawMessage
+	if err := json.Unmarshal([]byte(body), &raw); err != nil {
+		t.Fatalf("GET %s: %v", path, err)
+	}
+	var items []struct {
+		ID string `json:"id"`
+	}
+	if json.Unmarshal([]byte(body), &page) != nil || json.Unmarshal(raw[key], &items) != nil {
+		t.Fatalf("GET %s: %s", path, body)
+	}
+	var ids []string
+	for _, it := range items {
+		ids = append(ids, it.ID)
+	}
+	return page.TotalCount, ids
 }

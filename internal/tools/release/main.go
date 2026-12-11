@@ -16,11 +16,14 @@
 package main
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"os"
 	"os/exec"
 	"strings"
+
+	"github.com/k0rdent/terraform-provider-k0rdent/internal/cliout"
 )
 
 func main() {
@@ -41,8 +44,19 @@ func environ(kvs []string) env {
 }
 
 func run(args []string, e env, stdout, stderr io.Writer) int {
+	out, errOut := cliout.New(stdout), cliout.New(stderr)
+	code := subcommand(args, e, out, errOut)
+	if err := errors.Join(out.Err(), errOut.Err()); err != nil && code == 0 {
+		errOut.Printf("release: write the output: %v\n", err)
+		return 1
+	}
+	return code
+}
+
+// subcommand runs the one args names and returns its exit code.
+func subcommand(args []string, e env, stdout, stderr *cliout.Writer) int {
 	if len(args) == 0 {
-		fmt.Fprintln(stderr, "usage: release tag|artifacts|signing-key|signing-reminder ...")
+		stderr.Println("usage: release tag|artifacts|signing-key|signing-reminder ...")
 		return 2
 	}
 	switch args[0] {
@@ -54,28 +68,28 @@ func run(args []string, e env, stdout, stderr io.Writer) int {
 			dir = args[1]
 		}
 		if err := validateArtifacts(".", dir, e, stdout); err != nil {
-			fmt.Fprintf(stderr, "release artifact validation: %v\n", err)
+			stderr.Printf("release artifact validation: %v\n", err)
 			return 1
 		}
 		return 0
 	case "signing-key":
 		if len(args) != 3 || (args[1] != "public" && args[1] != "secret") {
-			fmt.Fprintln(stderr, "usage: release signing-key public|secret KEYFILE")
+			stderr.Println("usage: release signing-key public|secret KEYFILE")
 			return 2
 		}
 		return checkSigningKey(args[1], args[2], e, stdout, stderr)
 	case "signing-reminder":
 		if len(args) != 2 {
-			fmt.Fprintln(stderr, "usage: release signing-reminder DUE_FILE")
+			stderr.Println("usage: release signing-reminder DUE_FILE")
 			return 2
 		}
 		if err := remind(args[1], e, execGH(e), stdout); err != nil {
-			fmt.Fprintf(stderr, "signing key reminder: %v\n", err)
+			stderr.Printf("signing key reminder: %v\n", err)
 			return 1
 		}
 		return 0
 	}
-	fmt.Fprintf(stderr, "release: no subcommand %q\n", args[0])
+	stderr.Printf("release: no subcommand %q\n", args[0])
 	return 2
 }
 

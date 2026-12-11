@@ -216,18 +216,6 @@ func (b *busyRetry) resendOnceSettled(ctx context.Context, dep *dependency, resp
 // settledState is the state every dependency's kind calls settled.
 const settledState = "active"
 
-// conflictInUse is the refusal a dependency mid-change answers with on every
-// operation but one.
-const conflictInUse = "CONFLICT_IN_USE"
-
-// API v1.4 names the cause of every compute 409, where v1.3 answered some with
-// no reason or with CONFLICT_IN_USE. Each of these clears by itself or on a
-// fresh read: a state still settling, and a write that lost a race.
-const (
-	conflictState   = "CONFLICT_STATE"
-	conflictVersion = "CONFLICT_VERSION"
-)
-
 // onlyReasons reports whether every reason e names, at the top level or on
 // details[], is one of allowed. One that names none passes, as v1.3 answers
 // the same refusals.
@@ -290,53 +278,6 @@ func backoffCeiling(cfg waitConfig, n int, most time.Duration) time.Duration {
 		d *= 2
 	}
 	return min(d, most)
-}
-
-// route is an operation's path template from the generated table, split
-// into segments, so a path the contract moves moves with it.
-type route []string
-
-// routeOf is operation id's route. An id the client doesn't have is a
-// programming error.
-func routeOf(id string) route {
-	op, ok := k0rdent.Operations[id]
-	if !ok {
-		panic("the client has no operation " + id)
-	}
-	return strings.Split(strings.Trim(op.Path, "/"), "/")
-}
-
-// params matches a path, or a reference such as a self_link, against r, and
-// returns its parameters by name. The route has to match the end of the
-// path, so a reference that carries the endpoint's own prefix still matches.
-// The path is read escaped, so an id carrying an escaped slash stays one
-// segment.
-func (r route) params(ref string) (map[string]string, bool) {
-	u, err := url.Parse(ref)
-	if err != nil {
-		return nil, false
-	}
-	got := strings.Split(strings.Trim(u.EscapedPath(), "/"), "/")
-	if len(got) < len(r) {
-		return nil, false
-	}
-	got = got[len(got)-len(r):]
-	out := map[string]string{}
-	for i, want := range r {
-		name, isParam := strings.CutPrefix(want, "{")
-		if !isParam {
-			if want != got[i] {
-				return nil, false
-			}
-			continue
-		}
-		v, err := url.PathUnescape(got[i])
-		if err != nil || v == "" {
-			return nil, false
-		}
-		out[strings.TrimSuffix(name, "}")] = v
-	}
-	return out, true
 }
 
 // path fills r's parameters in from values, each escaped as one segment.

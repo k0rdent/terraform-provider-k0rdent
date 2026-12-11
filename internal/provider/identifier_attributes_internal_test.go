@@ -163,20 +163,7 @@ func configurableStrings(v reflect.Value, prefix string, fn func(path string, a 
 				configurableStrings(nested.Call(nil)[0], name+".", fn)
 				continue
 			}
-			a := child.Interface()
-			c, ok := a.(interface {
-				IsRequired() bool
-				IsOptional() bool
-			})
-			if !ok || (!c.IsRequired() && !c.IsOptional()) {
-				continue
-			}
-			switch a.(type) {
-			case interface{ StringValidators() []validator.String },
-				interface{ ListValidators() []validator.List },
-				interface{ SetValidators() []validator.Set }:
-				fn(name, a)
-			}
+			visitConfigurableString(name, child.Interface(), fn)
 		}
 	}
 }
@@ -268,5 +255,21 @@ func TestEveryNameThatIsNotAnIdentifierIsStillInUse(t *testing.T) {
 		if !used[name] {
 			t.Errorf("notAnIdentifier lists %q, which no configuration can set any more", name)
 		}
+	}
+}
+
+func visitConfigurableString(name string, a any, fn func(string, any)) {
+	c, ok := a.(interface {
+		IsRequired() bool
+		IsOptional() bool
+	})
+	if !ok || (!c.IsRequired() && !c.IsOptional()) {
+		return
+	}
+	switch a.(type) {
+	case interface{ StringValidators() []validator.String },
+		interface{ ListValidators() []validator.List },
+		interface{ SetValidators() []validator.Set }:
+		fn(name, a)
 	}
 }

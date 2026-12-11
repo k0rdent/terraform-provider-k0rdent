@@ -46,6 +46,8 @@ import (
 	"sync"
 
 	"go.yaml.in/yaml/v3"
+
+	"github.com/k0rdent/terraform-provider-k0rdent/internal/cliout"
 )
 
 func main() {
@@ -250,7 +252,8 @@ func (a *acceptedDiff) excuses(op string, d difference, landscape string) bool {
 	return a.Field == d.field
 }
 
-func compare(args []string, w io.Writer) (bool, error) {
+func compare(args []string, stdout io.Writer) (bool, error) {
+	w := cliout.New(stdout)
 	fs := flag.NewFlagSet("compare", flag.ContinueOnError)
 	spec := fs.String("spec", "", "the OpenAPI spec whose path templates name the operations")
 	fakeFile := fs.String("fake", "", "the fake's recording")
@@ -277,7 +280,7 @@ func compare(args []string, w io.Writer) (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	real, err := load(*realFile, templates)
+	actual, err := load(*realFile, templates)
 	if err != nil {
 		return false, err
 	}
@@ -318,14 +321,14 @@ func compare(args []string, w io.Writer) (bool, error) {
 	for op := range fake {
 		ops[op] = true
 	}
-	for op := range real {
+	for op := range actual {
 		ops[op] = true
 	}
 	var compared, onlyFake, onlyReal []string
 	unexcused, excused := 0, 0
 	for _, op := range sorted(ops) {
 		f, inFake := fake[op]
-		r, inReal := real[op]
+		r, inReal := actual[op]
 		switch {
 		case !inReal:
 			onlyFake = append(onlyFake, op)
@@ -341,7 +344,7 @@ func compare(args []string, w io.Writer) (bool, error) {
 				continue
 			}
 			unexcused++
-			fmt.Fprintf(w, "%s\n  %s: %s\n", op, d.field, d.what)
+			w.Printf("%s\n  %s: %s\n", op, d.field, d.what)
 		}
 	}
 	stale, unseen := 0, 0
@@ -352,24 +355,24 @@ func compare(args []string, w io.Writer) (bool, error) {
 			// The other landscape's run keeps this line current.
 		case *partial:
 			unseen++
-			fmt.Fprintf(w, "not seen in this partial run: %s %s (%s)\n", a.Operation, a.Field, a.Side)
+			w.Printf("not seen in this partial run: %s %s (%s)\n", a.Operation, a.Field, a.Side)
 		default:
 			stale++
-			fmt.Fprintf(w, "accepted, but no longer differs: %s %s (%s)\n", a.Operation, a.Field, a.Side)
+			w.Printf("accepted, but no longer differs: %s %s (%s)\n", a.Operation, a.Field, a.Side)
 		}
 	}
-	fmt.Fprintf(w, "\n%d operations compared, %d unexcused differences, %d accepted, %d stale accepted lines", len(compared), unexcused, excused, stale)
+	w.Printf("\n%d operations compared, %d unexcused differences, %d accepted, %d stale accepted lines", len(compared), unexcused, excused, stale)
 	if *partial {
-		fmt.Fprintf(w, ", %d not seen", unseen)
+		w.Printf(", %d not seen", unseen)
 	}
-	fmt.Fprintln(w)
+	w.Println()
 	if len(onlyReal) > 0 {
-		fmt.Fprintf(w, "recorded on the real API only, so not compared:\n  %s\n", strings.Join(onlyReal, "\n  "))
+		w.Printf("recorded on the real API only, so not compared:\n  %s\n", strings.Join(onlyReal, "\n  "))
 	}
 	if len(onlyFake) > 0 {
-		fmt.Fprintf(w, "recorded on the fake only, so not compared:\n  %s\n", strings.Join(onlyFake, "\n  "))
+		w.Printf("recorded on the fake only, so not compared:\n  %s\n", strings.Join(onlyFake, "\n  "))
 	}
-	return unexcused == 0 && stale == 0, nil
+	return unexcused == 0 && stale == 0, w.Err()
 }
 
 // fields is one operation's request and response fields, each with the JSON
@@ -378,17 +381,17 @@ type fields map[string]map[string]bool
 
 type difference struct{ field, side, what string }
 
-func diff(fake, real fields) []difference {
+func diff(fake, actual fields) []difference {
 	all := map[string]bool{}
 	for k := range fake {
 		all[k] = true
 	}
-	for k := range real {
+	for k := range actual {
 		all[k] = true
 	}
 	var out []difference
 	for _, field := range sorted(all) {
-		ft, rt := fake[field], real[field]
+		ft, rt := fake[field], actual[field]
 		switch {
 		case rt == nil:
 			out = append(out, difference{field, "fake", "the fake answers it, the real API never did"})

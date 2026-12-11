@@ -43,91 +43,121 @@ func TestEveryExampleMatchesItsSchema(t *testing.T) {
 	}
 	identities := identitySchemas(ctx)
 
-	files := 0
-	checked := map[string]bool{}
+	check := exampleSchemaCheck{
+		schemas:    schemas,
+		identities: identities,
+		checked:    map[string]bool{},
+	}
 	err := filepath.WalkDir(examplesDir, func(path string, d fs.DirEntry, err error) error {
 		if err != nil || d.IsDir() || (filepath.Ext(path) != ".tf" && !strings.HasSuffix(path, ".tfquery.hcl")) {
 			return err
 		}
-		src, err := os.ReadFile(path) //nolint:gosec // an example in this repository
-		if err != nil {
-			return err
-		}
-		f, diags := hclsyntax.ParseConfig(src, path, hcl.InitialPos)
-		if diags.HasErrors() {
-			t.Errorf("%s does not parse: %s", path, diags.Error())
-			return nil
-		}
-		files++
-		body, ok := f.Body.(*hclsyntax.Body)
-		if !ok {
-			t.Errorf("%s is not native HCL syntax", path)
-			return nil
-		}
-		for _, b := range body.Blocks {
-			switch {
-			case (b.Type == "resource" || b.Type == "data" || b.Type == "ephemeral") && len(b.Labels) == 2:
-				s, ok := schemas[b.Type+" "+b.Labels[0]]
-				if !ok {
-					if strings.HasPrefix(b.Labels[0], ResourcePrefix()) {
-						t.Errorf("%s:%d: %s %q is not registered", path, b.DefRange().Start.Line, b.Type, b.Labels[0])
-					}
-					continue
-				}
-				checked[b.Type+" "+b.Labels[0]] = true
-				where := fmt.Sprintf("%s:%d: %s.%s", path, b.DefRange().Start.Line, b.Labels[0], b.Labels[1])
-				for _, problem := range checkBody(b.Body, s.attributes, s.blocks, true) {
-					t.Errorf("%s%s", where, problem)
-				}
-			case b.Type == "list" && len(b.Labels) == 2:
-				for _, problem := range checkList(b, schemas) {
-					t.Errorf("%s:%d: list.%s.%s%s", path, b.DefRange().Start.Line, b.Labels[0], b.Labels[1], problem)
-				}
-				checked["list "+b.Labels[0]] = true
-			case b.Type == "action" && len(b.Labels) == 2:
-				s, ok := schemas[b.Type+" "+b.Labels[0]]
-				if !ok {
-					if strings.HasPrefix(b.Labels[0], ResourcePrefix()) {
-						t.Errorf("%s:%d: action %q is not registered", path, b.DefRange().Start.Line, b.Labels[0])
-					}
-					continue
-				}
-				checked[b.Type+" "+b.Labels[0]] = true
-				where := fmt.Sprintf("%s:%d: action.%s.%s", path, b.DefRange().Start.Line, b.Labels[0], b.Labels[1])
-				// An action's arguments go in its `config` block. Everything
-				// else in the action block is Terraform's.
-				var config *hclsyntax.Body
-				for _, inner := range b.Body.Blocks {
-					if inner.Type == "config" {
-						config = inner.Body
-					}
-				}
-				if config == nil {
-					t.Errorf("%s: has no config block", where)
-					continue
-				}
-				for _, problem := range checkBody(config, s.attributes, s.blocks, false) {
-					t.Errorf("%s%s", where, problem)
-				}
-			case b.Type == "import":
-				for _, problem := range checkImport(b.Body, identities) {
-					t.Errorf("%s:%d: %s", path, b.DefRange().Start.Line, problem)
-				}
-			}
-		}
-		return nil
+		return check.file(t, path)
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if files == 0 {
+	if check.files == 0 {
 		t.Fatalf("no examples found under %s", examplesDir)
 	}
 	// Every registered surface is configured by at least one example.
 	for key := range schemas {
-		if !checked[key] {
+		if !check.checked[key] {
 			t.Errorf("no example configures %s", key)
 		}
+	}
+}
+
+type exampleSchemaCheck struct {
+	schemas    map[string]docSurface
+	identities map[string]map[string]bool
+	checked    map[string]bool
+	files      int
+}
+
+func (c *exampleSchemaCheck) file(t *testing.T, path string) error {
+	t.Helper()
+	src, err := os.ReadFile(path) //nolint:gosec // an example in this repository
+	if err != nil {
+		return err
+	}
+	f, diags := hclsyntax.ParseConfig(src, path, hcl.InitialPos)
+	if diags.HasErrors() {
+		t.Errorf("%s does not parse: %s", path, diags.Error())
+		return nil
+	}
+	c.files++
+	body, ok := f.Body.(*hclsyntax.Body)
+	if !ok {
+		t.Errorf("%s is not native HCL syntax", path)
+		return nil
+	}
+	for _, block := range body.Blocks {
+		c.block(t, path, block)
+	}
+	return nil
+}
+
+func (c *exampleSchemaCheck) block(t *testing.T, path string, b *hclsyntax.Block) {
+	t.Helper()
+	if b.Type == "import" {
+		for _, problem := range checkImport(b.Body, c.identities) {
+			t.Errorf("%s:%d: %s", path, b.DefRange().Start.Line, problem)
+		}
+		return
+	}
+	if len(b.Labels) != 2 {
+		return
+	}
+	switch b.Type {
+	case "list":
+		for _, problem := range checkList(b, c.schemas) {
+			t.Errorf("%s:%d: list.%s.%s%s", path, b.DefRange().Start.Line, b.Labels[0], b.Labels[1], problem)
+		}
+		c.checked["list "+b.Labels[0]] = true
+	case "resource", "data", "ephemeral", "action":
+		c.registeredBlock(t, path, b)
+	}
+}
+
+func (c *exampleSchemaCheck) registeredBlock(t *testing.T, path string, b *hclsyntax.Block) {
+	t.Helper()
+	key := b.Type + " " + b.Labels[0]
+	s, ok := c.schemas[key]
+	if !ok {
+		if strings.HasPrefix(b.Labels[0], ResourcePrefix()) {
+			t.Errorf("%s:%d: %s %q is not registered", path, b.DefRange().Start.Line, b.Type, b.Labels[0])
+		}
+		return
+	}
+	c.checked[key] = true
+	where := fmt.Sprintf("%s:%d: %s.%s", path, b.DefRange().Start.Line, b.Labels[0], b.Labels[1])
+	if b.Type == "action" {
+		where = fmt.Sprintf("%s:%d: action.%s.%s", path, b.DefRange().Start.Line, b.Labels[0], b.Labels[1])
+		checkActionExample(t, where, b, s)
+		return
+	}
+	for _, problem := range checkBody(b.Body, s.attributes, s.blocks, true) {
+		t.Errorf("%s%s", where, problem)
+	}
+}
+
+func checkActionExample(t *testing.T, where string, b *hclsyntax.Block, s docSurface) {
+	t.Helper()
+	// An action's arguments go in its `config` block. Everything
+	// else in the action block is Terraform's.
+	var config *hclsyntax.Body
+	for _, inner := range b.Body.Blocks {
+		if inner.Type == "config" {
+			config = inner.Body
+		}
+	}
+	if config == nil {
+		t.Errorf("%s: has no config block", where)
+		return
+	}
+	for _, problem := range checkBody(config, s.attributes, s.blocks, false) {
+		t.Errorf("%s%s", where, problem)
 	}
 }
 
@@ -274,51 +304,65 @@ func checkBody(body *hclsyntax.Body, attrs, blocks reflect.Value, top bool) []st
 		if top && metaArguments[name] {
 			continue
 		}
-		v := lookup(attrs, name)
-		if !v.IsValid() {
-			out = append(out, fmt.Sprintf(": sets %q, which the schema doesn't have", name))
-			continue
-		}
-		if boolField(v, "Computed") && !boolField(v, "Optional") && !boolField(v, "Required") {
-			out = append(out, fmt.Sprintf(": sets %q, which is read-only", name))
-			continue
-		}
-		for _, p := range checkValue(a.Expr, v) {
-			out = append(out, "."+name+p)
-		}
+		out = append(out, checkExampleAttribute(name, a.Expr, attrs)...)
 	}
 	for _, b := range body.Blocks {
 		if top && metaArguments[b.Type] {
 			continue
 		}
-		// `dynamic "ingress" { content { ... } }` writes ingress blocks.
-		if b.Type == "dynamic" && len(b.Labels) == 1 {
-			v := lookup(blocks, b.Labels[0])
-			if !v.IsValid() {
-				out = append(out, fmt.Sprintf(": has a dynamic %q block, which the schema doesn't have", b.Labels[0]))
-				continue
-			}
-			inner, innerBlocks := nestedOf(v)
-			for _, c := range b.Body.Blocks {
-				if c.Type == "content" {
-					for _, p := range checkBody(c.Body, inner, innerBlocks, false) {
-						out = append(out, "."+b.Labels[0]+p)
-					}
-				}
-			}
+		out = append(out, checkExampleNestedBlock(b, blocks)...)
+	}
+	return append(out, missingRequired(body, attrs)...)
+}
+
+func checkExampleAttribute(name string, expr hclsyntax.Expression, attrs reflect.Value) []string {
+	v := lookup(attrs, name)
+	if !v.IsValid() {
+		return []string{fmt.Sprintf(": sets %q, which the schema doesn't have", name)}
+	}
+	if boolField(v, "Computed") && !boolField(v, "Optional") && !boolField(v, "Required") {
+		return []string{fmt.Sprintf(": sets %q, which is read-only", name)}
+	}
+	problems := checkValue(expr, v)
+	for i, problem := range problems {
+		problems[i] = "." + name + problem
+	}
+	return problems
+}
+
+func checkExampleNestedBlock(b *hclsyntax.Block, blocks reflect.Value) []string {
+	// `dynamic "ingress" { content { ... } }` writes ingress blocks.
+	if b.Type == "dynamic" && len(b.Labels) == 1 {
+		return checkExampleDynamicBlock(b, blocks)
+	}
+	v := lookup(blocks, b.Type)
+	if !v.IsValid() {
+		return []string{fmt.Sprintf(": has a %q block, which the schema doesn't have", b.Type)}
+	}
+	inner, innerBlocks := nestedOf(v)
+	problems := checkBody(b.Body, inner, innerBlocks, false)
+	for i, problem := range problems {
+		problems[i] = "." + b.Type + problem
+	}
+	return problems
+}
+
+func checkExampleDynamicBlock(b *hclsyntax.Block, blocks reflect.Value) []string {
+	name := b.Labels[0]
+	v := lookup(blocks, name)
+	if !v.IsValid() {
+		return []string{fmt.Sprintf(": has a dynamic %q block, which the schema doesn't have", name)}
+	}
+	inner, innerBlocks := nestedOf(v)
+	var out []string
+	for _, content := range b.Body.Blocks {
+		if content.Type != "content" {
 			continue
 		}
-		v := lookup(blocks, b.Type)
-		if !v.IsValid() {
-			out = append(out, fmt.Sprintf(": has a %q block, which the schema doesn't have", b.Type))
-			continue
-		}
-		inner, innerBlocks := nestedOf(v)
-		for _, p := range checkBody(b.Body, inner, innerBlocks, false) {
-			out = append(out, "."+b.Type+p)
+		for _, problem := range checkBody(content.Body, inner, innerBlocks, false) {
+			out = append(out, "."+name+problem)
 		}
 	}
-	out = append(out, missingRequired(body, attrs)...)
 	return out
 }
 
@@ -336,27 +380,39 @@ func checkValue(expr hclsyntax.Expression, v reflect.Value) []string {
 			return checkObject(obj, attrs)
 		}
 	case "MapNestedAttribute":
-		if obj, ok := expr.(*hclsyntax.ObjectConsExpr); ok {
-			var out []string
-			for _, item := range obj.Items {
-				if inner, ok := item.ValueExpr.(*hclsyntax.ObjectConsExpr); ok {
-					out = append(out, checkObject(inner, attrs)...)
-				}
-			}
-			return out
-		}
+		return checkMapExample(expr, attrs)
 	case "ListNestedAttribute", "SetNestedAttribute":
-		if tuple, ok := expr.(*hclsyntax.TupleConsExpr); ok {
-			var out []string
-			for _, e := range tuple.Exprs {
-				if inner, ok := e.(*hclsyntax.ObjectConsExpr); ok {
-					out = append(out, checkObject(inner, attrs)...)
-				}
-			}
-			return out
-		}
+		return checkCollectionExample(expr, attrs)
 	}
 	return nil
+}
+
+func checkMapExample(expr hclsyntax.Expression, attrs reflect.Value) []string {
+	obj, ok := expr.(*hclsyntax.ObjectConsExpr)
+	if !ok {
+		return nil
+	}
+	var out []string
+	for _, item := range obj.Items {
+		if inner, ok := item.ValueExpr.(*hclsyntax.ObjectConsExpr); ok {
+			out = append(out, checkObject(inner, attrs)...)
+		}
+	}
+	return out
+}
+
+func checkCollectionExample(expr hclsyntax.Expression, attrs reflect.Value) []string {
+	tuple, ok := expr.(*hclsyntax.TupleConsExpr)
+	if !ok {
+		return nil
+	}
+	var out []string
+	for _, e := range tuple.Exprs {
+		if inner, ok := e.(*hclsyntax.ObjectConsExpr); ok {
+			out = append(out, checkObject(inner, attrs)...)
+		}
+	}
+	return out
 }
 
 func checkObject(obj *hclsyntax.ObjectConsExpr, attrs reflect.Value) []string {
@@ -368,18 +424,7 @@ func checkObject(obj *hclsyntax.ObjectConsExpr, attrs reflect.Value) []string {
 			continue
 		}
 		seen[key] = true
-		v := lookup(attrs, key)
-		if !v.IsValid() {
-			out = append(out, fmt.Sprintf(": sets %q, which the schema doesn't have", key))
-			continue
-		}
-		if boolField(v, "Computed") && !boolField(v, "Optional") && !boolField(v, "Required") {
-			out = append(out, fmt.Sprintf(": sets %q, which is read-only", key))
-			continue
-		}
-		for _, p := range checkValue(item.ValueExpr, v) {
-			out = append(out, "."+key+p)
-		}
+		out = append(out, checkExampleAttribute(key, item.ValueExpr, attrs)...)
 	}
 	for _, name := range requiredNames(attrs) {
 		if !seen[name] {
@@ -475,16 +520,21 @@ func TestEveryPageLinksWhatItsExamplesUse(t *testing.T) {
 		for _, l := range relatedLinks(page, registered) {
 			linked[l.page] = true
 		}
-		for _, f := range matches {
-			src, err := os.ReadFile(f) //nolint:gosec // an example in this repository
-			if err != nil {
-				t.Fatal(err)
-			}
-			for _, used := range referencedPages(string(src), registered) {
-				if used != page && !linked[used] {
-					t.Errorf("%s uses %s, and %s's Related section doesn't link it", f, used, page)
-				}
-			}
+		for _, file := range matches {
+			checkExampleLinks(t, file, page, registered, linked)
+		}
+	}
+}
+
+func checkExampleLinks(t *testing.T, file, page string, registered map[string]docSurface, linked map[string]bool) {
+	t.Helper()
+	src, err := os.ReadFile(file) //nolint:gosec // an example in this repository
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, used := range referencedPages(string(src), registered) {
+		if used != page && !linked[used] {
+			t.Errorf("%s uses %s, and %s's Related section doesn't link it", file, used, page)
 		}
 	}
 }

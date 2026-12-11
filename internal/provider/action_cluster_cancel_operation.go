@@ -28,8 +28,6 @@ import (
 // -invoke`, or binds it to a resource with `action_trigger`. Nothing in a
 // plan or an apply reaches it otherwise.
 
-const clusterCancelOperationActionSuffix = "cluster_cancel_operation"
-
 var (
 	_ action.Action               = (*clusterCancelOperationAction)(nil)
 	_ action.ActionWithConfigure  = (*clusterCancelOperationAction)(nil)

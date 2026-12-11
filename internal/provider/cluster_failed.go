@@ -26,8 +26,6 @@ import (
 // like any other failure: at v1.3.0-rc.4 the platform keeps a cluster's node
 // pools until the delete settles `deleted`.
 
-const onFailedAttribute = "on_failed"
-
 // The two values `on_failed` takes.
 const (
 	failedWaits = "wait"
@@ -71,14 +69,6 @@ const failedState = string(k0rdent.ClusterStateFailed)
 // A plan reads it because neither the reason nor the message is an attribute:
 // both move without a write.
 var failedReadKey = privateKey[failedRead]{"failed_read", "the failed cluster's reason"}
-
-// failedRead is what the platform said about a cluster read `failed`.
-type failedRead struct {
-	// Reason is `stateReason`, and Detail it with `stateMessage` as
-	// stateDetail words them.
-	Reason string `json:"reason"`
-	Detail string `json:"detail"`
-}
 
 // Every reason is waited on, the empty one included, except the one a cancel
 // leaves.
@@ -203,13 +193,13 @@ func failedAdvice(keepsCreates bool) string {
 	return replaceAdvice("cluster", ResourceName(clusterResourceSuffix))
 }
 
-// replaceAdvice is the way out of a failed object: create it again, or delete it.
-// `allow_replace` is there because replacing a cluster without this provider's
-// create token, such as an imported one, is refused without it
-// (create_guard.go). Only a cluster reaches it: it's the only kind with
-// `waitsOutFailed` and a provisional create failure without a `reportWait`.
-func replaceAdvice(kind, resourceName string) string {
-	return fmt.Sprintf("To create the %s again, set `allow_replace = true` on this resource, run "+
-		"`terraform apply -replace=<address>` with this resource's address, such as %s.example, then "+
-		"remove `allow_replace`. To delete it, run `terraform destroy`.", kind, resourceName)
+// clusterWaitsOutFailed is resumable's waitsOutFailed for a cluster, nil when
+// its on_failed keeps a failed cluster.
+func clusterWaitsOutFailed(on bool) func(context.Context, string, privateState) bool {
+	if !on {
+		return nil
+	}
+	return func(ctx context.Context, was string, private privateState) bool {
+		return was == failedState && lastFailed(ctx, private).waits()
+	}
 }

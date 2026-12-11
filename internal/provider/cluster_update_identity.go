@@ -3,6 +3,7 @@ package provider
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
 	"slices"
 	"strings"
@@ -181,8 +182,6 @@ func (r *clusterResource) projectAnswer(ctx context.Context, target clusterTarge
 	return got, true, diags
 }
 
-type sentKey struct{}
-
 // trackSent starts the record of what one apply sends, so a refusal after a
 // write says what went out.
 func trackSent(ctx context.Context) context.Context {
@@ -212,14 +211,21 @@ func sentBeforeError(ctx context.Context, diags *diag.Diagnostics) {
 	diags.AddWarning("Part of the update was sent", said+" Plan again.")
 }
 
-func writtenSoFar(ctx context.Context) string {
-	sent, ok := ctx.Value(sentKey{}).(*[]string)
-	switch {
-	case !ok || len(*sent) == 0:
-		return "Nothing was written."
-	case len(*sent) == 1:
-		return "The " + (*sent)[0] + " was sent. Nothing more was written."
+type clusterIdentityError struct {
+	phase, answered, held string
+	// written is what the apply had sent when the read refused, as writtenSoFar says it.
+	written string
+}
+
+func (e *clusterIdentityError) Error() string {
+	if e.held == "" && e.answered == "" {
+		return fmt.Sprintf("the cluster %s returned no UID, and the create's answer named none. %s Plan again", e.phase, e.written)
 	}
-	last := len(*sent) - 1
-	return "The " + strings.Join((*sent)[:last], ", the ") + " and the " + (*sent)[last] + " were sent. Nothing more was written."
+	if e.held == "" {
+		return fmt.Sprintf("the cluster %s returned UID %q without this configuration's create token, and the create's answer named no UID. %s Plan again", e.phase, e.answered, e.written)
+	}
+	if e.answered == "" {
+		return fmt.Sprintf("the cluster %s returned no UID, but state holds %q. %s Plan again", e.phase, e.held, e.written)
+	}
+	return fmt.Sprintf("the cluster %s returned UID %q, but state holds %q. %s Plan again", e.phase, e.answered, e.held, e.written)
 }

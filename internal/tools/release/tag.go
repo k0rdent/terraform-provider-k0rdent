@@ -12,6 +12,8 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+
+	"github.com/k0rdent/terraform-provider-k0rdent/internal/cliout"
 )
 
 // Strict SemVer with an optional prerelease and no build metadata.
@@ -52,12 +54,12 @@ type tagValidation struct {
 	env env
 	gh  gh
 	dir string
-	out io.Writer
+	out *cliout.Writer
 }
 
 // refuse prints a workflow error and returns the step's failing exit code.
 func (v tagValidation) refuse(title, format string, args ...any) int {
-	fmt.Fprintf(v.out, "::error title=%s::%s\n", title, fmt.Sprintf(format, args...))
+	v.out.Printf("::error title=%s::%s\n", title, fmt.Sprintf(format, args...))
 	return 1
 }
 
@@ -80,9 +82,10 @@ func (v tagValidation) onOwnHistory(commit, ref string) bool {
 	return err == nil && slices.Contains(strings.Split(history, "\n"), commit)
 }
 
-// api is a gh api call's JSON, every page of it when paginate is set: gh
-// prints each page as its own value.
-func (v tagValidation) api(path string, paginate bool, into any) error {
+// api is the JSON of a gh api call under repos/repo/, every page of it when
+// paginate is set: gh prints each page as its own value.
+func (v tagValidation) api(repo, path string, paginate bool, into any) error {
+	path = "repos/" + repo + "/" + path
 	args := []string{"api", path}
 	if paginate {
 		args = []string{"api", "--paginate", path}
@@ -117,6 +120,9 @@ func decodePages(out []byte, into any) error {
 	return json.Unmarshal(raw, into)
 }
 
+// mainRef is main as fetched from GitHub.
+const mainRef = "origin/main"
+
 func validateTag(v tagValidation) int {
 	if v.env["GITHUB_REF"] != "refs/heads/main" {
 		return v.refuse("Dispatcher must run from main", "Start this workflow from the default branch.")
@@ -137,66 +143,9 @@ func validateTag(v tagValidation) int {
 	// never merge back into main, so a tag that is reachable from main but
 	// not on its own history takes the release-branch path below and has to
 	// pass it.
-	if !v.onOwnHistory(tagCommit, "origin/main") {
-		branch := fmt.Sprintf("release-v%s.%s.x", m[1], m[2])
-		if _, rerr := v.git("rev-parse", "--verify", "--quiet", "refs/remotes/origin/"+branch); rerr != nil || !v.onOwnHistory(tagCommit, "origin/"+branch) {
-			return v.refuse("Release tag is not a commit of a release branch",
-				"%s resolves to %s, which is on the own history of neither origin/main nor origin/%s. Tag a commit made on one of them, such as a pull request's merge.",
-				tag, tagCommit, branch)
-		}
-
-		// The branch's rules, as GitHub enforces them now. Every one main
-		// has, plus no deletion. A failed or empty answer stops here.
-		var rules []branchRule
-		if err = v.api("repos/"+repo+"/rules/branches/"+branch, false, &rules); err != nil {
-			fmt.Fprintln(v.out, err)
-			return 1
-		}
-		for _, want := range []string{"pull_request", "required_signatures", "required_status_checks", "non_fast_forward", "deletion"} {
-			if !slices.ContainsFunc(rules, func(r branchRule) bool {
-				return r.Type == want
-			}) {
-				return v.refuse("Release branch is not protected", "%s has no %s rule. Protect it like main before releasing from it.", branch, want)
-			}
-		}
-		approvals, ci := 0, false
-		for _, r := range rules {
-			if r.Type == "pull_request" && r.Parameters.Approvals != nil {
-				approvals = max(approvals, *r.Parameters.Approvals)
-			}
-			if r.Type == "required_status_checks" {
-				for _, c := range r.Parameters.Checks {
-					ci = ci || c.Context == "CI"
-				}
-			}
-		}
-		if approvals < 1 {
-			return v.refuse("Release branch is not protected", "%s lets a pull request merge without an approval.", branch)
-		}
-		if !ci {
-			return v.refuse("Release branch is not protected", "%s doesn't require the CI check.", branch)
-		}
-
-		// Rules say what GitHub refuses from now on, not how the branch got
-		// its commits. A pull_request rule doesn't stop the push that creates
-		// a branch, so a branch could start with commits nobody reviewed. The
-		// branch has to start from main's own history, and every commit on its
-		// own history since then has to have landed through an approved pull
-		// request into it.
-		var branchPoint, commits string
-		branchPoint, err = v.git("merge-base", "origin/main", "origin/"+branch)
-		if err != nil || !v.onOwnHistory(branchPoint, "origin/main") {
-			return v.refuse("Release branch doesn't start from main", "%s leaves main at %s, which is not a commit of main's own history.", branch, branchPoint)
-		}
-		commits, err = v.git("rev-list", "--first-parent", tagCommit, "^"+branchPoint)
-		if err != nil {
-			fmt.Fprintln(v.out, "git rev-list:", err)
-			return 1
-		}
-		for _, commit := range strings.Fields(commits) {
-			if code := v.reviewed(repo, branch, commit); code != 0 {
-				return code
-			}
+	if !v.onOwnHistory(tagCommit, mainRef) {
+		if code := v.validateReleaseBranch(repo, tag, tagCommit, fmt.Sprintf("release-v%s.%s.x", m[1], m[2])); code != 0 {
+			return code
 		}
 	}
 
@@ -211,8 +160,8 @@ func validateTag(v tagValidation) int {
 			Login string `json:"login"`
 		} `json:"author"`
 	}
-	if err = v.api("repos/"+repo+"/releases?per_page=100", true, &releases); err != nil {
-		fmt.Fprintln(v.out, err)
+	if err = v.api(repo, "releases?per_page=100", true, &releases); err != nil {
+		v.out.Println(err)
 		return 1
 	}
 	var published []string
@@ -227,7 +176,7 @@ func validateTag(v tagValidation) int {
 
 	f, err := os.OpenFile(v.env["GITHUB_OUTPUT"], os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600)
 	if err != nil {
-		fmt.Fprintln(v.out, "GITHUB_OUTPUT:", err)
+		v.out.Println("GITHUB_OUTPUT:", err)
 		return 1
 	}
 	_, err = fmt.Fprintf(f, "tag=%s\ntag_commit=%s\n", tag, tagCommit)
@@ -235,7 +184,7 @@ func validateTag(v tagValidation) int {
 		err = cerr
 	}
 	if err != nil {
-		fmt.Fprintln(v.out, "GITHUB_OUTPUT:", err)
+		v.out.Println("GITHUB_OUTPUT:", err)
 		return 1
 	}
 	return 0
@@ -249,11 +198,86 @@ func validateTag(v tagValidation) int {
 // The approval has to be of that head: GitHub keeps an approval through later
 // pushes unless stale reviews are dismissed, so an approval of an earlier head
 // proves nothing about what merged. The rule may have been added, or
+// validateReleaseBranch checks a tag that isn't on main's own history is on
+// its own minor's release branch, which GitHub protects like main and whose
+// every commit landed through an approved pull request.
+func (v tagValidation) validateReleaseBranch(repo, tag, tagCommit, branch string) int {
+	remote := "origin/" + branch
+	if _, rerr := v.git("rev-parse", "--verify", "--quiet", "refs/remotes/"+remote); rerr != nil || !v.onOwnHistory(tagCommit, remote) {
+		return v.refuse("Release tag is not a commit of a release branch",
+			"%s resolves to %s, which is on the own history of neither origin/main nor origin/%s. Tag a commit made on one of them, such as a pull request's merge.",
+			tag, tagCommit, branch)
+	}
+
+	// The branch's rules, as GitHub enforces them now. Every one main
+	// has, plus no deletion. A failed or empty answer stops here.
+	var rules []branchRule
+	if err := v.api(repo, "rules/branches/"+branch, false, &rules); err != nil {
+		v.out.Println(err)
+		return 1
+	}
+	if gap := protectionGap(rules); gap != "" {
+		return v.refuse("Release branch is not protected", "%s %s", branch, gap)
+	}
+
+	// Rules say what GitHub refuses from now on, not how the branch got
+	// its commits. A pull_request rule doesn't stop the push that creates
+	// a branch, so a branch could start with commits nobody reviewed. The
+	// branch has to start from main's own history, and every commit on its
+	// own history since then has to have landed through an approved pull
+	// request into it.
+	branchPoint, err := v.git("merge-base", mainRef, remote)
+	if err != nil || !v.onOwnHistory(branchPoint, mainRef) {
+		return v.refuse("Release branch doesn't start from main", "%s leaves main at %s, which is not a commit of main's own history.", branch, branchPoint)
+	}
+	commits, err := v.git("rev-list", "--first-parent", tagCommit, "^"+branchPoint)
+	if err != nil {
+		v.out.Println("git rev-list:", err)
+		return 1
+	}
+	for _, commit := range strings.Fields(commits) {
+		if code := v.reviewed(repo, branch, commit); code != 0 {
+			return code
+		}
+	}
+	return 0
+}
+
+// protectionGap says what a release branch's rules lack, finishing a sentence
+// that starts with the branch's name, or is "" when nothing.
+func protectionGap(rules []branchRule) string {
+	for _, want := range []string{"pull_request", "required_signatures", "required_status_checks", "non_fast_forward", "deletion"} {
+		if !slices.ContainsFunc(rules, func(r branchRule) bool {
+			return r.Type == want
+		}) {
+			return "has no " + want + " rule. Protect it like main before releasing from it."
+		}
+	}
+	approvals, ci := 0, false
+	for _, r := range rules {
+		if r.Type == "pull_request" && r.Parameters.Approvals != nil {
+			approvals = max(approvals, *r.Parameters.Approvals)
+		}
+		if r.Type == "required_status_checks" {
+			for _, c := range r.Parameters.Checks {
+				ci = ci || c.Context == "CI"
+			}
+		}
+	}
+	if approvals < 1 {
+		return "lets a pull request merge without an approval."
+	}
+	if !ci {
+		return "doesn't require the CI check."
+	}
+	return ""
+}
+
 // loosened, after the pull request merged, so this asks anyway.
 func (v tagValidation) reviewed(repo, branch, commit string) int {
 	var pulls []pullRequest
-	if err := v.api("repos/"+repo+"/commits/"+commit+"/pulls", false, &pulls); err != nil {
-		fmt.Fprintln(v.out, err)
+	if err := v.api(repo, "commits/"+commit+"/pulls", false, &pulls); err != nil {
+		v.out.Println(err)
 		return 1
 	}
 	i := slices.IndexFunc(pulls, func(p pullRequest) bool {
@@ -262,7 +286,7 @@ func (v tagValidation) reviewed(repo, branch, commit string) int {
 	if i < 0 {
 		var err error
 		if i, err = v.fastForwarded(repo, branch, commit, pulls); err != nil {
-			fmt.Fprintln(v.out, err)
+			v.out.Println(err)
 			return 1
 		}
 	}
@@ -280,8 +304,8 @@ func (v tagValidation) reviewed(repo, branch, commit string) int {
 			Login string `json:"login"`
 		} `json:"user"`
 	}
-	if err := v.api("repos/"+repo+"/pulls/"+strconv.Itoa(pull.Number)+"/reviews", true, &reviews); err != nil {
-		fmt.Fprintln(v.out, err)
+	if err := v.api(repo, "pulls/"+strconv.Itoa(pull.Number)+"/reviews", true, &reviews); err != nil {
+		v.out.Println(err)
 		return 1
 	}
 	// Each reviewer's last word on the merged head counts, so an approval
@@ -316,7 +340,7 @@ func (v tagValidation) fastForwarded(repo, branch, commit string, pulls []pullRe
 		var commits []struct {
 			SHA string `json:"sha"`
 		}
-		if err := v.api("repos/"+repo+"/pulls/"+strconv.Itoa(p.Number)+"/commits", true, &commits); err != nil {
+		if err := v.api(repo, "pulls/"+strconv.Itoa(p.Number)+"/commits", true, &commits); err != nil {
 			return -1, err
 		}
 		for _, c := range commits {
@@ -341,15 +365,15 @@ func (v tagValidation) fastForwarded(repo, branch, commit string, pulls []pullRe
 // nothing, since pushing one starts nothing and the tag ruleset keeps a
 // mistaken one forever. Counted, a v1.0.0-rc.1 pushed by mistake would wave
 // every later v1 through, with nobody deciding anything.
-func majorGate(tag string, published []string, allow bool, stdout, stderr io.Writer) bool {
+func majorGate(tag string, published []string, allow bool, stdout, stderr *cliout.Writer) bool {
 	m := semver.FindStringSubmatch(tag)
 	if m == nil {
-		fmt.Fprintf(stderr, "check-major-release: %q is not vMAJOR.MINOR.PATCH with an optional prerelease\n", tag)
+		stderr.Printf("check-major-release: %q is not vMAJOR.MINOR.PATCH with an optional prerelease\n", tag)
 		return false
 	}
 	major, err := strconv.Atoi(m[1])
 	if err != nil {
-		fmt.Fprintf(stderr, "check-major-release: %q has a major version too large to read\n", tag)
+		stderr.Printf("check-major-release: %q has a major version too large to read\n", tag)
 		return false
 	}
 	latest := 0
@@ -364,14 +388,14 @@ func majorGate(tag string, published []string, allow bool, stdout, stderr io.Wri
 		return true
 	}
 	if allow {
-		fmt.Fprintf(stdout, "check-major-release: %s cleared by the allow_major input\n", tag)
+		stdout.Printf("check-major-release: %s cleared by the allow_major input\n", tag)
 		return true
 	}
-	fmt.Fprintf(stderr, "::error title=Major version release is gated::%s raises the major version from %d to %d. It needs a decision, not a tag.\n", tag, latest, major)
+	stderr.Printf("::error title=Major version release is gated::%s raises the major version from %d to %d. It needs a decision, not a tag.\n", tag, latest, major)
 	// Printed rather than linked, because the person holding the tag is the
 	// person who needs the list.
 	if latest == 0 {
-		fmt.Fprint(stderr, `
+		stderr.Print(`
 Still open, and each one is harder to undo after the publish than before it:
 
   1. The upstream API is 0.x. A v1 provider claims a compatibility promise
@@ -387,14 +411,14 @@ Still open, and each one is harder to undo after the publish than before it:
      irreversible step in the sequence.
 `)
 	} else {
-		fmt.Fprint(stderr, `
+		stderr.Print(`
 A new major tells every user their configuration may break. Before it ships,
 CHANGELOG.md needs this version's BREAKING CHANGES section, rendered from the
 breaking-change entries in .changelog/, and docs/public-compatibility.md the
 migration for each line in it. The registry has no unpublish.
 `)
 	}
-	fmt.Fprint(stderr, `
+	stderr.Print(`
 When that is settled, re-run the Dispatch signed provider release workflow
 with the allow_major input ticked.
 `)

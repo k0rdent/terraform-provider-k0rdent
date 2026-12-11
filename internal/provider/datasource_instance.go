@@ -15,8 +15,6 @@ var (
 	_ datasource.DataSourceWithConfigure = (*instanceDataSource)(nil)
 )
 
-const instanceDataSourceSuffix = "instance"
-
 func newInstanceDataSource() datasource.DataSource { return &instanceDataSource{} }
 
 // instanceDataSource reads one instance by id, through getInstance. It carries

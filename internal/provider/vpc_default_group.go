@@ -126,7 +126,7 @@ func releasedByLeftVPCs(meta *Meta, target clusterTarget, group string, send fun
 		var resp *http.Response
 		var body []byte
 		var sendErr error
-		left := meta.vpcBindings.leftHolding(target, group)
+		left := vpcBindingsOf(meta).leftHolding(target, group)
 		what := fmt.Sprintf("the teardown of the cluster or instance group that owns the VPC %s, "+
 			"which holds the group until it's deleted because it has no default group to fall back to",
 			strings.Join(left, ", "))

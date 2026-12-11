@@ -391,7 +391,7 @@ func securityGroupJSON(g *fakeSecurityGroup) map[string]any {
 // where the project's smaller headroom binds.
 func quotaView(project string) map[string]any {
 	tenant := func(extra map[string]any) map[string]any {
-		out := map[string]any{"scope": "tenant", "targetId": "org-demo", "overLimit": false}
+		out := map[string]any{"scope": "tenant", "targetId": demoOrg, "overLimit": false}
 		for k, v := range extra {
 			out[k] = v
 		}

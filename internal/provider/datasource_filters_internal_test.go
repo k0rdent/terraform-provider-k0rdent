@@ -140,46 +140,60 @@ func TestEveryPluralDataSourceFiltersOnWhatItsObjectsCarry(t *testing.T) {
 		var s datasource.SchemaResponse
 		ds.Schema(ctx, datasource.SchemaRequest{}, &s)
 
-		for listName, a := range s.Schema.Attributes {
-			list, ok := a.(schema.ListNestedAttribute)
-			if !ok || !list.Computed {
-				continue
-			}
-			carried := list.NestedObject.Attributes
-			for field, filter := range map[string]string{
-				"display_name": "display_name_regex",
-				"tags":         "tags",
-				"state":        "state",
-				"status":       "status",
-			} {
-				if _, has := carried[field]; !has {
-					continue
-				}
-				got, has := s.Schema.Attributes[filter]
-				if !has {
-					t.Errorf("%s: `%s` carries `%s` but there's no `%s` filter", md.TypeName, listName, field, filter)
-					continue
-				}
-				if !got.IsOptional() || got.IsRequired() || got.IsComputed() {
-					t.Errorf("%s: `%s` has to be Optional only", md.TypeName, filter)
-				}
-				if re, ok := got.(schema.StringAttribute); ok && filter == "display_name_regex" {
-					var resp validator.StringResponse
-					for _, v := range re.Validators {
-						v.ValidateString(ctx, validator.StringRequest{
-							Path: path.Root(filter), ConfigValue: types.StringValue("(prod"),
-						}, &resp)
-					}
-					if !resp.Diagnostics.HasError() {
-						t.Errorf("%s: `%s` takes `(prod` at plan time", md.TypeName, filter)
-					}
-				}
-				if !strings.Contains(got.GetMarkdownDescription(), "Filtered") &&
-					!strings.Contains(got.GetMarkdownDescription(), "Sent to the platform") {
-					t.Errorf("%s: `%s` doesn't say where it's filtered: %q", md.TypeName, filter, got.GetMarkdownDescription())
-				}
-			}
+		checkPluralDataSourceFilters(t, ctx, md.TypeName, s.Schema.Attributes)
+	}
+}
+
+func checkPluralDataSourceFilters(t *testing.T, ctx context.Context, typeName string, attrs map[string]schema.Attribute) {
+	t.Helper()
+	for listName, a := range attrs {
+		list, ok := a.(schema.ListNestedAttribute)
+		if !ok || !list.Computed {
+			continue
 		}
+		checkCarriedFilters(t, ctx, typeName, listName, list.NestedObject.Attributes, attrs)
+	}
+}
+
+func checkCarriedFilters(t *testing.T, ctx context.Context, typeName, listName string, carried, attrs map[string]schema.Attribute) {
+	t.Helper()
+	for field, filter := range map[string]string{
+		"display_name": "display_name_regex",
+		"tags":         "tags",
+		"state":        "state",
+		"status":       "status",
+	} {
+		if _, has := carried[field]; !has {
+			continue
+		}
+		got, has := attrs[filter]
+		if !has {
+			t.Errorf("%s: `%s` carries `%s` but there's no `%s` filter", typeName, listName, field, filter)
+			continue
+		}
+		checkPluralDataSourceFilter(t, ctx, typeName, filter, got)
+	}
+}
+
+func checkPluralDataSourceFilter(t *testing.T, ctx context.Context, typeName, filter string, got schema.Attribute) {
+	t.Helper()
+	if !got.IsOptional() || got.IsRequired() || got.IsComputed() {
+		t.Errorf("%s: `%s` has to be Optional only", typeName, filter)
+	}
+	if re, ok := got.(schema.StringAttribute); ok && filter == "display_name_regex" {
+		var resp validator.StringResponse
+		for _, v := range re.Validators {
+			v.ValidateString(ctx, validator.StringRequest{
+				Path: path.Root(filter), ConfigValue: types.StringValue("(prod"),
+			}, &resp)
+		}
+		if !resp.Diagnostics.HasError() {
+			t.Errorf("%s: `%s` takes `(prod` at plan time", typeName, filter)
+		}
+	}
+	if !strings.Contains(got.GetMarkdownDescription(), "Filtered") &&
+		!strings.Contains(got.GetMarkdownDescription(), "Sent to the platform") {
+		t.Errorf("%s: `%s` doesn't say where it's filtered: %q", typeName, filter, got.GetMarkdownDescription())
 	}
 }
 
@@ -425,14 +439,7 @@ func TestEveryListReportsNoTagsAsNull(t *testing.T) {
 	t.Parallel()
 
 	token := map[string]any{createTokenTag(): "t"}
-	for _, tc := range []struct {
-		name string
-		key  string
-		rows []any
-		ds   func(*Meta) datasource.DataSource
-		set  map[string]tftypes.Value
-		tags func(t *testing.T, resp datasource.ReadResponse) []types.Map
-	}{
+	for _, tc := range []listTagsCase{
 		{
 			name: "networks", key: "networks",
 			rows: []any{
@@ -506,25 +513,39 @@ func TestEveryListReportsNoTagsAsNull(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-				writeTestJSON(t, w, http.StatusOK, map[string]any{tc.key: tc.rows, "totalCount": len(tc.rows)})
-			}))
-			t.Cleanup(server.Close)
-
-			resp := readTestDataSource(t, tc.ds(testClusterMeta(t, server.URL, time.Minute)), tc.set)
-			if resp.Diagnostics.HasError() {
-				t.Fatalf("read: %v", resp.Diagnostics.Errors())
-			}
-			got := tc.tags(t, resp)
-			if len(got) != 2 {
-				t.Fatalf("read %d rows, want 2", len(got))
-			}
-			for i, m := range got {
-				if !m.IsNull() {
-					t.Errorf("row %d: tags read as %v, want null", i, m)
-				}
-			}
+			checkNullListTags(t, tc)
 		})
+	}
+}
+
+type listTagsCase struct {
+	name string
+	key  string
+	rows []any
+	ds   func(*Meta) datasource.DataSource
+	set  map[string]tftypes.Value
+	tags func(t *testing.T, resp datasource.ReadResponse) []types.Map
+}
+
+func checkNullListTags(t *testing.T, tc listTagsCase) {
+	t.Helper()
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		writeTestJSON(t, w, http.StatusOK, map[string]any{tc.key: tc.rows, "totalCount": len(tc.rows)})
+	}))
+	t.Cleanup(server.Close)
+
+	resp := readTestDataSource(t, tc.ds(testClusterMeta(t, server.URL, time.Minute)), tc.set)
+	if resp.Diagnostics.HasError() {
+		t.Fatalf("read: %v", resp.Diagnostics.Errors())
+	}
+	got := tc.tags(t, resp)
+	if len(got) != 2 {
+		t.Fatalf("read %d rows, want 2", len(got))
+	}
+	for i, m := range got {
+		if !m.IsNull() {
+			t.Errorf("row %d: tags read as %v, want null", i, m)
+		}
 	}
 }
 

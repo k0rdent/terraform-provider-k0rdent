@@ -27,15 +27,23 @@ var (
 // any workflow that can write, apart from two nightly jobs that write issues
 // only: report, and signing-key-reminder.
 func validateReleasePublishing(workflows map[string]string, goreleaser string) error {
-	const (
-		dispatcher = "release-dispatch.yml"
-		signingJob = "build-signed-artifacts"
-		nightly    = "nightly.yml"
-	)
-	// The nightly jobs that keep one issue open: report while the nightly
-	// fails, signing-key-reminder while the signing key is due to rotate.
-	nightlyIssueJobs := []string{"report", "signing-key-reminder"}
+	if err := validateDraftRelease(goreleaser); err != nil {
+		return err
+	}
+	for name, workflow := range workflows {
+		if err := validatePublishingPermissions(name, workflow); err != nil {
+			return err
+		}
+	}
+	return validateDraftPublishJob(workflows[releaseWorkflow])
+}
 
+const (
+	releaseWorkflow   = "release-dispatch.yml"
+	releaseSigningJob = "build-signed-artifacts"
+)
+
+func validateDraftRelease(goreleaser string) error {
 	release, ok := yamlBlock(goreleaser, "release")
 	if !ok {
 		return fmt.Errorf(".goreleaser.yaml has no release section, so no GitHub Release for the registries")
@@ -55,55 +63,68 @@ func validateReleasePublishing(workflows map[string]string, goreleaser string) e
 		return fmt.Errorf(".goreleaser.yaml sets prerelease: %s, and registry.terraform.io ignores a release marked pre-release", m[1])
 	}
 
-	for name, workflow := range workflows {
-		if !topLevelReadOnly.MatchString(workflow) {
-			return fmt.Errorf("%s doesn't start from permissions: contents: read", name)
+	return nil
+}
+
+func validatePublishingPermissions(name, workflow string) error {
+	if !topLevelReadOnly.MatchString(workflow) {
+		return fmt.Errorf("%s doesn't start from permissions: contents: read", name)
+	}
+	outside := workflow
+	switch name {
+	case releaseWorkflow:
+		if job, found := workflowJobBlock(workflow, releaseSigningJob); found {
+			outside = strings.Replace(workflow, job, "", 1)
 		}
-		outside := workflow
-		if name == dispatcher {
-			if job, found := workflowJobBlock(workflow, signingJob); found {
-				outside = strings.Replace(workflow, job, "", 1)
-			}
+	case "nightly.yml":
+		outside = withoutNightlyIssueJobs(workflow)
+	}
+	if m := writePermission.FindString(outside); m != "" {
+		return fmt.Errorf("%s grants %q outside the %s job", name, strings.TrimSpace(m), releaseSigningJob)
+	}
+	if m := inlineWritePermission.FindString(workflow); m != "" {
+		return fmt.Errorf("%s grants write inline as %q, which this check can't scope to a job; write it as a block", name, m)
+	}
+	if strings.Contains(workflow, "pull_request_target") {
+		return fmt.Errorf("%s runs on pull_request_target, which hands a fork's code this repository's token", name)
+	}
+	return nil
+}
+
+func withoutNightlyIssueJobs(workflow string) string {
+	outside := workflow
+	// Each writes issues and nothing else, so it can't touch a release.
+	for _, name := range []string{"report", "signing-key-reminder"} {
+		job, found := workflowJobBlock(workflow, name)
+		if !found {
+			continue
 		}
-		// Each writes issues and nothing else, so it can't touch a release.
-		if name == nightly {
-			for _, issueJob := range nightlyIssueJobs {
-				if job, found := workflowJobBlock(workflow, issueJob); found {
-					grants := writePermission.FindAllString(job, -1)
-					if len(grants) == 1 && strings.TrimSpace(grants[0]) == "issues: write" {
-						outside = strings.Replace(outside, job, "", 1)
-					}
-				}
-			}
-		}
-		if m := writePermission.FindString(outside); m != "" {
-			return fmt.Errorf("%s grants %q outside the %s job", name, strings.TrimSpace(m), signingJob)
-		}
-		if m := inlineWritePermission.FindString(workflow); m != "" {
-			return fmt.Errorf("%s grants write inline as %q, which this check can't scope to a job; write it as a block", name, m)
-		}
-		if strings.Contains(workflow, "pull_request_target") {
-			return fmt.Errorf("%s runs on pull_request_target, which hands a fork's code this repository's token", name)
+		grants := writePermission.FindAllString(job, -1)
+		if len(grants) == 1 && strings.TrimSpace(grants[0]) == "issues: write" {
+			outside = strings.Replace(outside, job, "", 1)
 		}
 	}
+	return outside
+}
 
-	job, ok := workflowJobBlock(workflows[dispatcher], signingJob)
+func validateDraftPublishJob(workflow string) error {
+	job, ok := workflowJobBlock(workflow, releaseSigningJob)
 	if !ok {
-		return fmt.Errorf("%s has no %s job", dispatcher, signingJob)
+		return fmt.Errorf("%s has no %s job", releaseWorkflow, releaseSigningJob)
 	}
 	validate := strings.Index(job, "- name: Validate release artifact layout")
 	check := strings.Index(job, "- name: Check the draft holds the validated files")
 	publish := strings.Index(job, "-F draft=false")
 	switch {
 	case publish == -1:
-		return fmt.Errorf("%s never publishes the draft release", signingJob)
+		return fmt.Errorf("%s never publishes the draft release", releaseSigningJob)
 	case validate == -1 || validate > publish:
-		return fmt.Errorf("%s publishes the release before validating the artifacts", signingJob)
+		return fmt.Errorf("%s publishes the release before validating the artifacts", releaseSigningJob)
 	case check == -1 || check > publish:
-		return fmt.Errorf("%s publishes the release without checking the draft holds the validated files", signingJob)
+		return fmt.Errorf("%s publishes the release without checking the draft holds the validated files", releaseSigningJob)
 	}
 	if !strings.Contains(job, "sha256sum --check --strict") {
-		return fmt.Errorf("%s doesn't compare the draft's files with dist/", signingJob)
+		return fmt.Errorf("%s doesn't compare the draft's files with dist/", releaseSigningJob)
 	}
 	// The tag's .goreleaser.yaml can predate the fix, as a release branch's
 	// does, so the publish clears the flag itself.
@@ -112,7 +133,7 @@ func validateReleasePublishing(workflows map[string]string, goreleaser string) e
 		publishLine = publishLine[:end]
 	}
 	if !strings.Contains(publishLine, "-F prerelease=false") {
-		return fmt.Errorf("%s publishes without -F prerelease=false, so a draft marked pre-release stays one and registry.terraform.io ignores it", signingJob)
+		return fmt.Errorf("%s publishes without -F prerelease=false, so a draft marked pre-release stays one and registry.terraform.io ignores it", releaseSigningJob)
 	}
 	return nil
 }

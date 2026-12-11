@@ -271,21 +271,6 @@ func (r *clusterResource) awaitOperation(ctx context.Context, id string, read fu
 	return true
 }
 
-type clusterNow struct {
-	found bool
-	state k0rdent.ClusterState
-	// execution is `operation.executionId`, the id a cancel has to name.
-	execution string
-	// status is `operation.status`, which reads `cancelled` once a cancel
-	// has settled the cluster.
-	status      k0rdent.OperationStatus
-	completed   time.Time
-	uid, reason string
-	// another is the uid of a cluster under the id that isn't the row's,
-	// which a destroy reads as its own being gone.
-	another string
-}
-
 // cancelOperation cancels the operation a `creating` or `updating` cluster is
 // running, waits for it to settle, and reports whether the delete can be asked
 // again. The platform cancels only the operation a request names by execution id,
@@ -468,21 +453,46 @@ func readClusterNow(ctx context.Context, client *k0rdent.ClientWithResponses, ta
 	})(ctx)
 }
 
-func snapshotOfCluster(c k0rdent.Cluster) clusterNow {
-	out := clusterNow{found: true, uid: uidOf(c.Uid), reason: reasonString(c.StateReason)}
-	if c.State != nil {
-		out.state = *c.State
+// deleteStep is what a destroy does once the platform has refused the delete
+// with a 409 and the cluster has been read again.
+type deleteStep int
+
+const (
+	// deleteUnrecognised is a state the contract does not name.
+	deleteUnrecognised deleteStep = iota
+	// deleteWaits is a delete already running, which the destroy waits for.
+	deleteWaits
+	// deleteAsksAgain is a cluster that has settled since the refusal.
+	deleteAsksAgain
+	// deleteCancelsFirst is an operation in flight. The platform deletes a
+	// cluster only from `active` or `failed`, and its 409 names cancelCluster
+	// as the remedy.
+	deleteCancelsFirst
+	// deleteGivesUp is an operation in flight after one was already
+	// cancelled, so the refusal is the answer.
+	deleteGivesUp
+	// deleteAwaitsOperation is an operation in flight that the destroy was
+	// told to wait for, with `on_destroy_busy = "wait"`, rather than cancel.
+	deleteAwaitsOperation
+)
+
+// cancelled says whether this destroy has cancelled an operation already, and
+// onBusy is what `on_destroy_busy` asks of an operation in flight.
+func afterRefusedDelete(state k0rdent.ClusterState, cancelled bool, onBusy string) deleteStep {
+	switch state {
+	case k0rdent.ClusterStateDeleting, k0rdent.ClusterStateDeleted:
+		return deleteWaits
+	case k0rdent.ClusterStateActive, k0rdent.ClusterStateFailed:
+		return deleteAsksAgain
+	case k0rdent.ClusterStateCreating, k0rdent.ClusterStateUpdating:
+		switch {
+		case onBusy == destroyWaits:
+			return deleteAwaitsOperation
+		case cancelled:
+			return deleteGivesUp
+		}
+		return deleteCancelsFirst
+	default:
+		return deleteUnrecognised
 	}
-	if op := c.Operation; op != nil {
-		if op.ExecutionId != nil {
-			out.execution = *op.ExecutionId
-		}
-		if op.Status != nil {
-			out.status = *op.Status
-		}
-		if op.CompletedAt != nil {
-			out.completed = *op.CompletedAt
-		}
-	}
-	return out
 }

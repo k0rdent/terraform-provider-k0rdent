@@ -57,6 +57,16 @@ type hwRun struct {
 	r                                       *tfRun
 }
 
+const (
+	// realAPIDir is the repo's directory for real API runs.
+	realAPIDir = ".real-api"
+	// comparedMarker ends the line of fakedrift's report that counts the
+	// operations it compared.
+	comparedMarker = "operations compared"
+	stepFakeDrift  = "fake drift"
+	filterActive   = "state=active"
+)
+
 func (hw *hwRun) on(s string) bool { return slices.Contains(hw.onSwitches, s) }
 
 // switches turns full/'s build switches this run turns on on, and every other
@@ -220,14 +230,14 @@ func hardware(ctx context.Context, o *output, repo string) (err error) {
 	}
 	hw.start = time.Now()
 	hw.id = fmt.Sprintf("rapi-hw-%d", time.Now().Unix()%1000000)
-	if err = privateDir(filepath.Join(repo, ".real-api")); err != nil {
+	if err = privateDir(filepath.Join(repo, realAPIDir)); err != nil {
 		return err
 	}
-	hw.dir = filepath.Join(repo, ".real-api", "hardware", hw.id)
+	hw.dir = filepath.Join(repo, realAPIDir, "hardware", hw.id)
 	if err = os.MkdirAll(hw.dir, 0o700); err != nil {
 		return fail("could not make %s: %v", hw.dir, err)
 	}
-	hw.lock = filepath.Join(repo, ".real-api", "hardware", hw.host+".lock")
+	hw.lock = filepath.Join(repo, realAPIDir, "hardware", hw.host+".lock")
 	if err = os.Mkdir(hw.lock, 0o700); err != nil {
 		return fail("another hardware run against %s holds %s (pid %s). If none is running, remove the directory", hw.host, hw.lock, strings.TrimSpace(readText(filepath.Join(hw.lock, "pid"))))
 	}
@@ -338,12 +348,12 @@ func hardware(ctx context.Context, o *output, repo string) (err error) {
 	// matched nor stale.
 	compared, ok := compare(ctx, t.drift, repo, hw.dir, "hardware", true)
 	if ok {
-		o.good("%s", firstLine(compared, "operations compared"))
-		hw.r.result("PASS", "fake drift", firstLine(compared, "operations compared"))
+		o.good("%s", firstLine(compared, comparedMarker))
+		hw.r.result("PASS", stepFakeDrift, firstLine(compared, comparedMarker))
 	} else {
 		o.say("%s", compared)
 		o.warn("fix the fake to answer as the real API does, or add a line with the reason to ci/fake-drift-accepted.json")
-		hw.r.result("FAIL", "fake drift", filepath.Join(hw.dir, "compare.txt"))
+		hw.r.result("FAIL", stepFakeDrift, filepath.Join(hw.dir, "compare.txt"))
 	}
 	if os.Getenv("REAL_API_KEEP") == "1" {
 		hw.recordSays = "no record written: REAL_API_KEEP=1 skips the destroys, so the run isn't whole"
@@ -367,7 +377,7 @@ func hardware(ctx context.Context, o *output, repo string) (err error) {
 	covered := hw.covered()
 	if err := mergeHardwareRecord(filepath.Join(repo, hwRecordFile), HardwareRecord{
 		Landscape: hw.label, APIVersion: hw.api, APIVersionSource: hw.apiSource, ProviderTracks: hw.want, Fake: hw.fake, Code: hw.code,
-		Terraform: cliVersion(bin), Steps: orderedSteps{{"walkthroughs", "PASS"}, {"fake drift", "PASS"}}, Took: took(time.Since(hw.start)),
+		Terraform: cliVersion(bin), Steps: orderedSteps{{"walkthroughs", "PASS"}, {stepFakeDrift, "PASS"}}, Took: took(time.Since(hw.start)),
 	}, HardwareRun{ID: hw.id, Ran: now(), Build: build, Covered: covered}); err != nil {
 		return fail("could not write %s: %v", hwRecordFile, err)
 	}
@@ -471,12 +481,12 @@ func (hw *hwRun) preflight(ctx context.Context) error {
 			return err
 		}
 		if pool := os.Getenv("REAL_API_ADDRESS_POOL"); pool != "" {
-			if len(find(pools, "id="+pool, "state=active")) == 0 {
+			if len(find(pools, "id="+pool, filterActive)) == 0 {
 				return fail("no active address pool %s in %s", pool, hw.region)
 			}
 			o.good("address pool %s is active", pool)
 		} else {
-			if len(find(pools, "state=active", "routable=false")) == 0 {
+			if len(find(pools, filterActive, "routable=false")) == 0 {
 				return fail("no active address pool that isn't routable in %s, for the subnets. Name one in REAL_API_ADDRESS_POOL", hw.region)
 			}
 			o.good("an active address pool that isn't routable")
@@ -487,7 +497,7 @@ func (hw *hwRun) preflight(ctx context.Context) error {
 		if err != nil {
 			return err
 		}
-		if len(find(types, "state=active")) == 0 {
+		if len(find(types, filterActive)) == 0 {
 			return fail("no active share type in %s for the file store. Turn it off with REAL_API_BUILD_OFF=file_store, and the record says so", hw.region)
 		}
 		o.good("an active share type")
@@ -537,7 +547,7 @@ func (hw *hwRun) cleanup(ctx context.Context) {
 		rel := strings.TrimPrefix(d, hw.dir+"/")
 		hw.o.say("%s[%s]%s cleanup: destroying what %s still holds. Log: %s-cleanup.log", hw.o.dim, time.Now().Format("15:04:05"), hw.o.rset, rel, d)
 		r.dir, r.results = filepath.Dir(d), ""
-		if r.step(context.WithoutCancel(ctx), filepath.Base(d)+"-cleanup", d, "destroy", "-auto-approve", "-input=false") == nil {
+		if r.step(context.WithoutCancel(ctx), filepath.Base(d)+"-cleanup", d, "destroy", flagAutoApprove, flagNoInput) == nil {
 			hw.r.result("PASS", "cleanup "+rel, "")
 		} else {
 			hw.r.result("FAIL", "cleanup "+rel, d+"-cleanup.log")
@@ -558,7 +568,7 @@ func (hw *hwRun) summary() {
 		}
 	}
 	if c, err := os.ReadFile(filepath.Join(hw.dir, "compare.txt")); err == nil && len(c) > 0 {
-		o.note("fake drift: %s", firstLine(string(c), "operations compared"))
+		o.note("fake drift: %s", firstLine(string(c), comparedMarker))
 	}
 	o.note("%s", hw.recordSays)
 	anyLeft := false

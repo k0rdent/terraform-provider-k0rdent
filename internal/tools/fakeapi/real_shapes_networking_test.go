@@ -35,23 +35,7 @@ func TestANetworkAnswersItsUIDAndItsSubnets(t *testing.T) {
 		t.Errorf("get: uid %v, subnets %v, want the create's uid and subnet x", got["uid"], subs)
 	}
 
-	clusterInP(t, s)
-	_, list := in(t, s.listNetworks, http.MethodGet, "r", "p", nil, "")
-	var owned map[string]any
-	for _, row := range listOf(t, list["networks"]) {
-		if net := object(t, row); net["clusterId"] != nil {
-			owned = net
-		}
-	}
-	if owned == nil {
-		t.Fatalf("no cluster network in %v", list)
-	}
-	if owned["vpc"] != ufoCRName("vpc-c") || owned["schemaEntryId"] == nil || owned["schemaEntryId"] == "" {
-		t.Errorf("cluster network: vpc %v, schemaEntryId %v, want vpc %s and an entry", owned["vpc"], owned["schemaEntryId"], ufoCRName("vpc-c"))
-	}
-	if sub := object(t, listOf(t, owned["subnets"])[0]); sub["schemaEntryId"] == nil || sub["uid"] == nil {
-		t.Errorf("cluster subnet: %v, want a uid and a schema entry", sub)
-	}
+	checkClusterOwnedNetwork(t, s)
 }
 
 // A subnet answers its uid and timestamps always, and its IP version with its
@@ -159,38 +143,9 @@ func TestTheSeededLeftoverClusterRowsCarryWhatTheWorkflowMade(t *testing.T) {
 		t.Errorf("leftover infiniband network = %v", ib)
 	}
 
-	_, got := in(t, s.getNetwork, http.MethodGet, region, project, map[string]string{"id": "vpc-" + leftover + "-net"}, "")
-	if got["clusterId"] != leftover || got["vpc"] != ufoCRName("vpc-"+leftover) {
-		t.Errorf("leftover network by id = %v", got)
-	}
-	_, subnet := in(t, s.getSubnet, http.MethodGet, region, project,
-		map[string]string{"networkId": "vpc-" + leftover + "-net", "id": "vpc-" + leftover + "-net-sub"}, "")
-	if subnet["clusterId"] != leftover || subnet["schemaEntryId"] != "cluster-subnet" {
-		t.Errorf("leftover subnet by id = %v", subnet)
-	}
+	checkSeededNetworkReads(t, s, region, project, leftover)
 
-	_, vpc := in(t, s.getVPC, http.MethodGet, region, project, map[string]string{"id": "vpc-" + leftover}, "")
-	if vpc["ownerKind"] != "cluster" || vpc["ownerId"] == nil || vpc["ownerId"] == "" {
-		t.Errorf("leftover vpc = %v, want the cluster's ownership", vpc)
-	}
-
-	_, groups := in(t, s.listSecurityGroups, http.MethodGet, region, project, nil, "")
-	rows := listOf(t, groups["securityGroups"])
-	if len(rows) != 1 {
-		t.Fatalf("the seeded project holds %d security groups, want the default one", len(rows))
-	}
-	g := object(t, rows[0])
-	if g["ownerKind"] != "vpc" || g["ownerId"] == nil || g["ownerId"] == "" {
-		t.Errorf("default group = %v, want the VPC's ownership", g)
-	}
-	id, ok := g["id"].(string)
-	if !ok {
-		t.Fatalf("default group id = %v, want a string", g["id"])
-	}
-	_, byID := in(t, s.getSecurityGroup, http.MethodGet, region, project, map[string]string{"id": id}, "")
-	if byID["ownerKind"] != "vpc" || byID["ownerId"] != g["ownerId"] {
-		t.Errorf("default group by id = %v, want the VPC's ownership", byID)
-	}
+	checkSeededDefaultGroup(t, s, region, project)
 }
 
 // The catalog documents its three named pools, as a landscape's admin has
@@ -215,5 +170,66 @@ func TestTheNamedAddressPoolsAnswerDescriptions(t *testing.T) {
 	_, filler := in(t, s.getAddressPool, http.MethodGet, "us-texas-1", "demo", map[string]string{"id": "filler-000"}, "")
 	if _, ok := filler["description"]; ok {
 		t.Errorf("a filler pool answers a description: %v", filler)
+	}
+}
+
+func checkSeededDefaultGroup(t *testing.T, s *state, region, project string) {
+	t.Helper()
+	_, groups := in(t, s.listSecurityGroups, http.MethodGet, region, project, nil, "")
+	rows := listOf(t, groups["securityGroups"])
+	if len(rows) != 1 {
+		t.Fatalf("the seeded project holds %d security groups, want the default one", len(rows))
+	}
+	g := object(t, rows[0])
+	if g["ownerKind"] != "vpc" || g["ownerId"] == nil || g["ownerId"] == "" {
+		t.Errorf("default group = %v, want the VPC's ownership", g)
+	}
+	id, ok := g["id"].(string)
+	if !ok {
+		t.Fatalf("default group id = %v, want a string", g["id"])
+	}
+	_, byID := in(t, s.getSecurityGroup, http.MethodGet, region, project, map[string]string{"id": id}, "")
+	if byID["ownerKind"] != "vpc" || byID["ownerId"] != g["ownerId"] {
+		t.Errorf("default group by id = %v, want the VPC's ownership", byID)
+	}
+}
+
+func checkSeededNetworkReads(t *testing.T, s *state, region, project, leftover string) {
+	t.Helper()
+	_, got := in(t, s.getNetwork, http.MethodGet, region, project, map[string]string{"id": "vpc-" + leftover + "-net"}, "")
+	if got["clusterId"] != leftover || got["vpc"] != ufoCRName("vpc-"+leftover) {
+		t.Errorf("leftover network by id = %v", got)
+	}
+	_, subnet := in(t, s.getSubnet, http.MethodGet, region, project,
+		map[string]string{"networkId": "vpc-" + leftover + "-net", "id": "vpc-" + leftover + "-net-sub"}, "")
+	if subnet["clusterId"] != leftover || subnet["schemaEntryId"] != "cluster-subnet" {
+		t.Errorf("leftover subnet by id = %v", subnet)
+	}
+
+	_, vpc := in(t, s.getVPC, http.MethodGet, region, project, map[string]string{"id": "vpc-" + leftover}, "")
+	if vpc["ownerKind"] != "cluster" || vpc["ownerId"] == nil || vpc["ownerId"] == "" {
+		t.Errorf("leftover vpc = %v, want the cluster's ownership", vpc)
+	}
+
+}
+
+func checkClusterOwnedNetwork(t *testing.T, s *state) {
+	t.Helper()
+	clusterInP(t, s)
+	_, list := in(t, s.listNetworks, http.MethodGet, "r", "p", nil, "")
+	var owned map[string]any
+	for _, row := range listOf(t, list["networks"]) {
+		if net := object(t, row); net["clusterId"] != nil {
+			owned = net
+		}
+	}
+	if owned == nil {
+		t.Fatalf("no cluster network in %v", list)
+	}
+	if owned["vpc"] != ufoCRName("vpc-c") || owned["schemaEntryId"] == nil || owned["schemaEntryId"] == "" {
+		t.Errorf("cluster network: vpc %v, schemaEntryId %v, want vpc %s and an entry", owned["vpc"], owned["schemaEntryId"], ufoCRName("vpc-c"))
+	}
+	if sub := object(t, listOf(t, owned["subnets"])[0]); sub["schemaEntryId"] == nil || sub["uid"] == nil {
+		t.Errorf("cluster subnet: %v, want a uid and a schema entry", sub)
 	}
 }

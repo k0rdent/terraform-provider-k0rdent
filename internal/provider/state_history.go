@@ -225,13 +225,6 @@ var stateHistories = map[string]stateHistory{
 // version is the schema version a resource declares: one per step taken.
 func (h stateHistory) version() int64 { return int64(len(h.steps)) }
 
-// FirstStateVersion is the earliest schema version any build stored the
-// resource typeName at, so the earliest a state Terraform hands back can be.
-// The conformance run upgrades a state from every version from there on.
-func FirstStateVersion(typeName string) int64 {
-	return stateHistories[strings.TrimPrefix(typeName, ResourcePrefix())].firstVersion
-}
-
 // upgraders is a resource's UpgradeState: one entry per prior version a
 // release could have stored it at, each running every step from there to now.
 func (h stateHistory) upgraders() map[int64]resource.StateUpgrader {
@@ -285,33 +278,34 @@ func (h stateHistory) formerlyNamed(providerAddress, typeName string) bool {
 // one.
 func (h stateHistory) migrate(ctx context.Context, raw *tfprotov6.RawState, from int64, out *tfsdk.State) diag.Diagnostics {
 	var diags diag.Diagnostics
+	if problem := h.upgrade(ctx, raw, from, out); problem != "" {
+		diags.AddError("Unable to upgrade resource state", problem)
+	}
+	return diags
+}
+
+// upgrade is migrate's work. It returns what went wrong, as the diagnostic's
+// detail, or "".
+func (h stateHistory) upgrade(ctx context.Context, raw *tfprotov6.RawState, from int64, out *tfsdk.State) string {
 	if from > h.version() {
-		diags.AddError("Unable to upgrade resource state",
-			fmt.Sprintf("The state is at schema version %d and this build knows versions %d to %d. "+
-				"A newer build of the provider wrote it, and this one can't read it.", from, h.firstVersion, h.version()))
-		return diags
+		return fmt.Sprintf("The state is at schema version %d and this build knows versions %d to %d. "+
+			"A newer build of the provider wrote it, and this one can't read it.", from, h.firstVersion, h.version())
 	}
 	if from < h.firstVersion {
-		diags.AddError("Unable to upgrade resource state",
-			fmt.Sprintf("The state is at schema version %d, and no build of the provider ever stored this resource "+
-				"below version %d, so it wasn't written by this provider.", from, h.firstVersion))
-		return diags
+		return fmt.Sprintf("The state is at schema version %d, and no build of the provider ever stored this resource "+
+			"below version %d, so it wasn't written by this provider.", from, h.firstVersion)
 	}
 	if raw == nil || raw.JSON == nil {
 		// Flatmap state is what Terraform 0.11 and earlier stored, and no
 		// build of this provider has ever been run by one.
-		diags.AddError("Unable to upgrade resource state",
-			"The state isn't stored as JSON, so it predates Terraform 0.12 and no build of this provider wrote it.")
-		return diags
+		return "The state isn't stored as JSON, so it predates Terraform 0.12 and no build of this provider wrote it."
 	}
 
 	dec := json.NewDecoder(bytes.NewReader(raw.JSON))
 	dec.UseNumber()
 	var state map[string]any
 	if err := dec.Decode(&state); err != nil {
-		diags.AddError("Unable to upgrade resource state",
-			fmt.Sprintf("The version %d state isn't a JSON object: %v", from, err))
-		return diags
+		return fmt.Sprintf("The version %d state isn't a JSON object: %v", from, err)
 	}
 	for v := from; v < h.version(); v++ {
 		step := h.steps[v]
@@ -319,17 +313,14 @@ func (h stateHistory) migrate(ctx context.Context, raw *tfprotov6.RawState, from
 			continue
 		}
 		if err := step.apply(state); err != nil {
-			diags.AddError("Unable to upgrade resource state",
-				fmt.Sprintf("Migrating the state from schema version %d to %d (%s) failed: %v. "+
-					"This is a bug in the provider. The state file hasn't been changed.", v, v+1, step.why, err))
-			return diags
+			return fmt.Sprintf("Migrating the state from schema version %d to %d (%s) failed: %v. "+
+				"This is a bug in the provider. The state file hasn't been changed.", v, v+1, step.why, err)
 		}
 	}
 
 	upgraded, err := json.Marshal(state)
 	if err != nil {
-		diags.AddError("Unable to upgrade resource state", err.Error())
-		return diags
+		return err.Error()
 	}
 	// Attributes the current schema doesn't have are dropped, which is what
 	// the framework does to a same-version state too. Pre-release builds wrote
@@ -338,11 +329,9 @@ func (h stateHistory) migrate(ctx context.Context, raw *tfprotov6.RawState, from
 	value, err := tftypes.ValueFromJSONWithOpts(upgraded, out.Schema.Type().TerraformType(ctx),
 		tftypes.ValueFromJSONOpts{IgnoreUndefinedAttributes: true})
 	if err != nil {
-		diags.AddError("Unable to upgrade resource state",
-			fmt.Sprintf("After migrating from schema version %d the state doesn't fit the current schema: %v. "+
-				"This is a bug in the provider: the shape changed without a step that migrates it.", from, err))
-		return diags
+		return fmt.Sprintf("After migrating from schema version %d the state doesn't fit the current schema: %v. "+
+			"This is a bug in the provider: the shape changed without a step that migrates it.", from, err)
 	}
 	out.Raw = value
-	return diags
+	return ""
 }

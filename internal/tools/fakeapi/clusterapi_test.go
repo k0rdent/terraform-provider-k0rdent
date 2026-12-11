@@ -37,17 +37,7 @@ func TestTheClusterAPIRefusesATokenOnceItExpires(t *testing.T) {
 	}
 
 	jwt, opaque := a.mint(false), a.mint(true)
-	parts := strings.Split(jwt, ".")
-	if len(parts) != 3 {
-		t.Fatalf("the JWT is %q", jwt)
-	}
-	payload, err := base64.RawURLEncoding.DecodeString(parts[1])
-	if err != nil || !strings.Contains(string(payload), `"exp":`) || !strings.HasPrefix(parts[2], "not-a-real-token-") {
-		t.Errorf("the JWT is %q", jwt)
-	}
-	if strings.Contains(opaque, ".") || !strings.HasPrefix(opaque, "not-a-real-token-") {
-		t.Errorf("the opaque token is %q", opaque)
-	}
+	checkMintedTokenShapes(t, jwt, opaque)
 	for _, tok := range []string{jwt, opaque} {
 		if code := get(tok); code != http.StatusOK {
 			t.Errorf("a live token got %d", code)
@@ -61,5 +51,20 @@ func TestTheClusterAPIRefusesATokenOnceItExpires(t *testing.T) {
 		if code := get(tok); code != http.StatusUnauthorized {
 			t.Errorf("an expired token got %d", code)
 		}
+	}
+}
+
+func checkMintedTokenShapes(t *testing.T, jwt, opaque string) {
+	t.Helper()
+	parts := strings.Split(jwt, ".")
+	if len(parts) != 3 {
+		t.Fatalf("the JWT is %q", jwt)
+	}
+	payload, err := base64.RawURLEncoding.DecodeString(parts[1])
+	if err != nil || !strings.Contains(string(payload), `"exp":`) || !strings.HasPrefix(parts[2], "not-a-real-token-") {
+		t.Errorf("the JWT is %q", jwt)
+	}
+	if strings.Contains(opaque, ".") || !strings.HasPrefix(opaque, "not-a-real-token-") {
+		t.Errorf("the opaque token is %q", opaque)
 	}
 }
