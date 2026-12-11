@@ -101,11 +101,8 @@ func TestEveryGuidanceEntryIsTested(t *testing.T) {
 	}
 }
 
-// A bare 403 on a call only an organization role can make says which role it
-// needs, and that the platform gives the same 403 for an organization that
-// doesn't exist. The same 403 on another operation, or with a reason, isn't
-// given that guidance.
-func TestAForbiddenOrganizationCallSaysWhichRoleItNeeds(t *testing.T) {
+// A bare 403 names the role and its scope for operations with guidance.
+func TestAForbiddenCallSaysWhichRoleItNeeds(t *testing.T) {
 	forbidden := func(operation, reason string) *k0rdent.APIError {
 		resp, body := refusal(t, http.StatusForbidden, reason, "forbidden", false)
 		apiErr := k0rdent.NewAPIError(resp, body)
@@ -138,11 +135,21 @@ func TestAForbiddenOrganizationCallSaysWhichRoleItNeeds(t *testing.T) {
 	}
 	// Each next step is one or two sentences, except these.
 	sentences := map[string]int{"createProjectInOrg": 3}
-	tested := map[string]bool{}
+	tested := make(map[string]bool)
+	for _, operation := range []string{"createCluster", "createNetwork"} {
+		tested[operation] = true
+		t.Run(operation, func(t *testing.T) {
+			checkForbiddenRoleGuidance(t, forbidden, operation, []string{
+				"Ask a project administrator", "credential's compute role on the project or its organization",
+				"`compute-admin` role covers both create and destroy",
+			}, 2)
+		})
+	}
 	for _, tt := range tests {
 		tested[tt.operation] = true
 		t.Run(tt.operation, func(t *testing.T) {
-			checkForbiddenOrganizationGuidance(t, forbidden, tt.operation, tt.want, sentences[tt.operation])
+			wants := append(tt.want, "same 403 for an organization id that doesn't exist")
+			checkForbiddenRoleGuidance(t, forbidden, tt.operation, wants, sentences[tt.operation])
 		})
 	}
 	for op := range forbiddenGuidance {
@@ -190,11 +197,11 @@ func TestAdviceOfTheCallersOwnReplacesTheGuidance(t *testing.T) {
 	}
 }
 
-func checkForbiddenOrganizationGuidance(t *testing.T, forbidden func(string, string) *k0rdent.APIError, operation string, wants []string, most int) {
+func checkForbiddenRoleGuidance(t *testing.T, forbidden func(string, string) *k0rdent.APIError, operation string, wants []string, most int) {
 	t.Helper()
 	apiErr := forbidden(operation, "")
 	next := guidanceFor(apiErr)
-	checkOrganizationNextStep(t, next, wants, most)
+	checkRoleNextStep(t, next, wants, most)
 	detail := apiErrorDetail(apiErr)
 	if at, id := strings.Index(detail, next), strings.Index(detail, "Request id: req-guide"); at < 0 || id < at {
 		t.Errorf("the next step isn't between the platform's answer and the request id:\n%s", detail)
@@ -208,11 +215,9 @@ func checkForbiddenOrganizationGuidance(t *testing.T, forbidden func(string, str
 	}
 }
 
-func checkOrganizationNextStep(t *testing.T, next string, wants []string, most int) {
+func checkRoleNextStep(t *testing.T, next string, wants []string, most int) {
 	t.Helper()
-	// The gateway's 403 for an organization that doesn't exist is
-	// the same answer, so a wrong id is named alongside the role.
-	for _, want := range append(wants, "same 403 for an organization id that doesn't exist") {
+	for _, want := range wants {
 		if !strings.Contains(next, want) {
 			t.Errorf("the next step doesn't say %q: %s", want, next)
 		}

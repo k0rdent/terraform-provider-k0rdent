@@ -153,6 +153,7 @@ var inputClasses = map[attrRef]inputClass{
 	{"resource", "kubernetes_cluster", "on_create_timeout"}: free,
 	{"resource", "kubernetes_cluster", "on_destroy_busy"}:   free,
 	{"resource", "kubernetes_cluster", "on_failed"}:         free,
+	{"resource", "network", "create_token"}:                 free,
 
 	// Resources. An id of something the tenant made itself is free: the
 	// configuration that made it, or the person who did, already has it.

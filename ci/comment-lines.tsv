@@ -196,7 +196,7 @@ internal/provider/environment_meta.go	0
 internal/provider/environment_meta_internal_test.go	0
 internal/provider/ephemeral_cluster_kubeconfig.go	7
 internal/provider/error_guidance.go	19
-internal/provider/error_guidance_internal_test.go	7
+internal/provider/error_guidance_internal_test.go	5
 internal/provider/examples_internal_test.go	10
 internal/provider/failed_wait_internal_test.go	13
 internal/provider/file_store_grants.go	20
@@ -271,7 +271,7 @@ internal/provider/required_collections_internal_test.go	9
 internal/provider/resource_file_store.go	150
 internal/provider/resource_instance_group.go	64
 internal/provider/resource_kubernetes_cluster.go	127
-internal/provider/resource_network.go	74
+internal/provider/resource_network.go	70
 internal/provider/resource_project.go	35
 internal/provider/resource_security_group.go	47
 internal/provider/resource_state_internal_test.go	8

@@ -536,6 +536,10 @@ func (tr *lifecycleTrace) writeState() {
 				address += "[" + string(in.IndexKey) + "]"
 			}
 			fmt.Fprintf(&tr.out, "  %s status=%q\n", address, in.Status)
+			// Terraform lists a write-only schema placeholder even when no token is recorded.
+			if r.Type == networkType && in.Attributes["create_token"] == nil {
+				delete(in.Attributes, "create_token")
+			}
 			var attrs []string
 			flattenValues(tr.t, "", in.Attributes, &attrs)
 			sort.Strings(attrs)
