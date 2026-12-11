@@ -191,7 +191,12 @@ pool and the allocated VLAN id. Edit it down rather than writing from scratch.
 
 If a runner dies after the platform accepts a create and before Terraform
 saves state, a normal apply with the same `create_token` adopts the cluster on
-its next readback. A delete flow can adopt before destroy without creating an
+its next readback. If the platform changed one of the cluster's configured
+values since then, that apply records nothing and changes nothing on the
+cluster. Recording the platform's values would taint the row, since they differ
+from the plan, and the next plan would replace the cluster. The apply's error
+gives each platform value as HCL. Set the configuration to those values and
+apply again. A delete flow can adopt before destroy without creating an
 absent cluster, with no query commands, extra workspaces, import commands or
 state edits. Put this module around the managed resource:
 
@@ -361,6 +366,14 @@ directly. A no-write adopt apply needs an untainted row or no prior state.
 Turning on `keep` after a failure doesn't clear an existing taint. Don't apply
 an adopt-only plan that lists a replacement. Terraform hides taint from the
 provider and would delete the cluster before the provider can adopt it.
+
+With no prior state, as when a runner died before saving it, the adopt plan
+compares each configured value with the platform's. Terraform would taint a
+created row whose result differs from its plan, so a difference fails the
+plan. The error gives each attribute's platform value as HCL. Set the
+configuration to the values the error names. Don't remove `adopt_only`. A
+plain create without state adopts the same cluster, and its apply refuses to
+record it the same way. A cluster that's absent fails the plan the same way.
 
 If provenance changes between a saved plan and its apply, the import completes
 before the apply refuses it. No create or delete is sent. The failed apply

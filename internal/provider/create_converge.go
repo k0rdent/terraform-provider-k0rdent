@@ -746,3 +746,22 @@ func (c convergingCreate) lostRace(a createAnswer) bool {
 	var refusal *k0rdent.APIError
 	return errors.As(k0rdent.CheckResponse(a.resp, a.body), &refusal) && slices.ContainsFunc(c.retryOn, refusal.HasReason)
 }
+
+// refuseAdoptedDrift refuses to record an object this create adopted by its
+// token when the state it would record differs from the plan. It clears the
+// state, so nothing is recorded, and reports true.
+func refuseAdoptedDrift(c convergingCreate, plan tfsdk.Plan, state *tfsdk.State, diags *diag.Diagnostics) bool {
+	if state.Raw.IsNull() || diags.HasError() {
+		return false
+	}
+	drift := newCreateDrift(c.kind, false, plan)
+	var refused diag.Diagnostics
+	// The create records allow_replace from the plan after this, and create_token is write-only.
+	drift.compareAll(&refused, plan.Raw, state.Raw, allowReplaceAttribute, createTokenAttribute)
+	if !refused.HasError() {
+		return false
+	}
+	diags.Append(refused...)
+	state.Raw = tftypes.NewValue(state.Raw.Type(), nil)
+	return true
+}

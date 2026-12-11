@@ -2,6 +2,7 @@ package provider
 
 import (
 	"context"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -100,23 +101,49 @@ func TestAdoptReadbackKeepsTheClaimedUID(t *testing.T) {
 	}
 }
 
+var (
+	renamed       = map[string]any{"displayName": "platform name"}
+	renamedConfig = map[string]tftypes.Value{"display_name": str("platform name")}
+)
+
 func TestAdoptOnlyPlan(t *testing.T) {
 	t.Parallel()
 	for _, tc := range []struct {
 		name, remote                   string
 		held, noToken, absent, refused bool
+		platform                       map[string]any
+		set                            map[string]tftypes.Value
 		reads                          int32
 		want                           []string
 	}{
 		{name: "matching create", remote: "wanted", reads: 2, want: []string{"matches the configured create token",
 			"If this plan lists a create for it, applying adopts it", "sends no create request", "If it lists a replace, don't apply it",
 			"Terraform would delete the cluster before the provider can adopt it"}},
+		{name: "matching values", remote: "wanted", reads: 2, platform: renamed, set: renamedConfig},
+		{name: "drifted create", remote: "wanted", platform: renamed, set: map[string]tftypes.Value{"display_name": str("configured name")},
+			refused: true, reads: 1, want: []string{
+				"Adopt-only configuration differs from the platform",
+				"The platform has `display_name = \"platform name\"`. Set that in the configuration and plan again.",
+				"Terraform taints a created row", "Don't remove `adopt_only` or set it to `false`",
+				"Nothing was sent: the plan was refused."}},
+		{name: "drifted groups and storage", remote: "wanted", platform: map[string]any{"securityGroups": []any{"sg-platform"}, "storage": map[string]any{"ceilingGib": 200}},
+			set: map[string]tftypes.Value{
+				"security_groups":     tftypes.NewValue(tftypes.List{ElementType: tftypes.String}, []tftypes.Value{str("sg-configured")}),
+				nameStorageCeilingGiB: tftypes.NewValue(tftypes.Number, 100),
+			}, refused: true, reads: 1, want: []string{"The platform has `security_groups = [\"sg-platform\"]`.",
+				"The platform has `storage_ceiling_gib = 200`."}},
+		{name: "drifted tags", remote: "wanted", platform: map[string]any{"tags": map[string]any{createTokenTag(): "wanted", "team": "platform"}},
+			set:     map[string]tftypes.Value{"tags": tftypes.NewValue(tftypes.Map{ElementType: tftypes.String}, map[string]tftypes.Value{"team": str("ml")})},
+			refused: true, reads: 1, want: []string{"The platform has `tags = { \"team\" = \"platform\" }`."}},
+		{name: "description the platform doesn't have", remote: "wanted", set: map[string]tftypes.Value{"description": str("configured")},
+			refused: true, reads: 1, want: []string{"The platform has no `description`. Remove `description` from the configuration and plan again."}},
+		{name: "drifted import", remote: "wanted", platform: renamed, set: map[string]tftypes.Value{"display_name": str("configured name")}, held: true, reads: 1},
 		{name: "matching import", remote: "wanted", held: true, reads: 1},
 		{name: "untagged", refused: true, reads: 1, want: []string{"carries no create token"}},
 		{name: "different token", remote: "another-run", refused: true, reads: 1, want: []string{"create token differs"}},
 		{name: "different token after import", remote: "another-run", held: true, refused: true, reads: 1,
 			want: []string{"create token differs", "This check ran after the import"}},
-		{name: "absent create", absent: true, reads: 2},
+		{name: "absent create", absent: true, refused: true, reads: 1, want: []string{"No cluster to adopt", "Nothing was created or recorded"}},
 		{name: "absent import", absent: true, held: true, refused: true, reads: 1,
 			want: []string{`The cluster "c1" is gone`, "answers 404", "Nothing was recorded, created or deleted", "Run `terraform plan` again"}},
 		{name: "create without token", noToken: true, refused: true, want: []string{"Adopt-only requires a create token"}},
@@ -132,6 +159,15 @@ func TestAdoptOnlyPlan(t *testing.T) {
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
 				if req.Method == http.MethodGet && req.URL.Path == identityPath {
 					reads.Add(1)
+					if tc.platform != nil {
+						api.mu.Lock()
+						c := api.cluster("c1")
+						api.mu.Unlock()
+						maps.Copy(c, tc.platform)
+						w.Header().Set("Content-Type", "application/json")
+						api.write(w, c)
+						return
+					}
 				}
 				api.handle(w, req)
 			}))
@@ -142,14 +178,17 @@ func TestAdoptOnlyPlan(t *testing.T) {
 			if !tc.noToken {
 				attrs[createTokenAttribute] = str("wanted")
 			}
+			maps.Copy(attrs, tc.set)
 			raw, s := testValue(t, guard, attrs)
-			plan := tfsdk.Plan{Raw: raw, Schema: s.Schema}
+			config := tfsdk.Config{Raw: raw, Schema: s.Schema}
+			plan := tfsdk.Plan{Raw: plannedCreate(t, raw, s), Schema: s.Schema}
 			state := tfsdk.State{Raw: tftypes.NewValue(raw.Type(), nil), Schema: s.Schema}
 			if tc.held {
+				plan.Raw = raw
 				state = tfsdk.State(plan)
 			}
 			resp := resource.ModifyPlanResponse{Plan: plan}
-			guard.ModifyPlan(context.Background(), resource.ModifyPlanRequest{Plan: plan, State: state, Config: tfsdk.Config(plan)}, &resp)
+			guard.ModifyPlan(context.Background(), resource.ModifyPlanRequest{Plan: plan, State: state, Config: config}, &resp)
 			text := diagText(resp.Diagnostics)
 			api.mu.Lock()
 			defer api.mu.Unlock()
@@ -161,11 +200,63 @@ func TestAdoptOnlyPlan(t *testing.T) {
 				containsAll(t, "refusal", text, "No create or delete was sent", "pass the original `create_token`", "Otherwise choose another `id`.")
 			}
 			if !tc.held && strings.Contains(text, "after the import") || strings.Contains(text, "allow a create") ||
-				tc.remote == "another-run" && strings.Contains(text, "remove `adopt_only`") || strings.Contains(text, "terraform untaint") || strings.Contains(text, "terraform import") {
+				tc.remote == "another-run" && strings.Contains(text, "remove `adopt_only`") || strings.Contains(text, "terraform untaint") ||
+				strings.Contains(text, "terraform import") || strings.Contains(text, "and import") {
 				t.Errorf("unexpected adoption advice:\n%s", text)
 			}
 		})
 	}
+}
+
+func TestAdoptCreateComparisonAdmitsUnknownParts(t *testing.T) {
+	t.Parallel()
+	user := tftypes.Object{AttributeTypes: map[string]tftypes.Type{"name": tftypes.String, "ref": tftypes.String}}
+	unknown := tftypes.NewValue(tftypes.String, tftypes.UnknownValue)
+	obj := func(name string, ref tftypes.Value) tftypes.Value {
+		return tftypes.NewValue(user, map[string]tftypes.Value{"name": str(name), "ref": ref})
+	}
+	set := func(v ...tftypes.Value) tftypes.Value { return tftypes.NewValue(tftypes.Set{ElementType: user}, v) }
+	list := func(v ...tftypes.Value) tftypes.Value {
+		return tftypes.NewValue(tftypes.List{ElementType: tftypes.String}, v)
+	}
+	pools := func(v tftypes.Value) tftypes.Value {
+		return tftypes.NewValue(tftypes.Map{ElementType: tftypes.Number}, map[string]tftypes.Value{"workers": v})
+	}
+	for _, tc := range []struct {
+		name         string
+		planned, got tftypes.Value
+		want         bool
+	}{
+		{"unknown admits a value", unknown, str("x"), true},
+		{"known values must be equal", str("a"), str("b"), false},
+		{"null differs from a value", tftypes.NewValue(tftypes.String, nil), str("b"), false},
+		{"set with an unknown part", set(obj("ops", unknown)), set(obj("ops", str("k1"))), true},
+		{"set with another user", set(obj("ops", unknown)), set(obj("dev", str("k1"))), false},
+		{"set of another size", set(obj("ops", unknown)), set(obj("ops", str("k1")), obj("dev", str("k2"))), false},
+		{"list order", list(str("a"), str("b")), list(str("b"), str("a")), false},
+		{"map with an unknown count", pools(tftypes.NewValue(tftypes.Number, tftypes.UnknownValue)), pools(tftypes.NewValue(tftypes.Number, 3)), true},
+		{"map with another count", pools(tftypes.NewValue(tftypes.Number, 2)), pools(tftypes.NewValue(tftypes.Number, 3)), false},
+	} {
+		if got := admits(tc.planned, tc.got); got != tc.want {
+			t.Errorf("%s: admits = %v, want %v", tc.name, got, tc.want)
+		}
+	}
+}
+
+// plannedCreate marks each computed attribute the configuration leaves null
+// as unknown, as a create plan does.
+func plannedCreate(t *testing.T, config tftypes.Value, s resource.SchemaResponse) tftypes.Value {
+	t.Helper()
+	var values map[string]tftypes.Value
+	if err := config.As(&values); err != nil {
+		t.Fatal(err)
+	}
+	for name, a := range s.Schema.GetAttributes() {
+		if a.IsComputed() && values[name].IsNull() {
+			values[name] = tftypes.NewValue(values[name].Type(), tftypes.UnknownValue)
+		}
+	}
+	return tftypes.NewValue(config.Type(), values)
 }
 
 func TestClusterRecoveryConfiguration(t *testing.T) {

@@ -12,6 +12,8 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/tfsdk"
 	"github.com/hashicorp/terraform-plugin-framework/types"
 	"github.com/hashicorp/terraform-plugin-go/tftypes"
+
+	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent"
 )
 
 // An exact, nonempty token proves provenance, and apply needs a UID before it
@@ -55,8 +57,7 @@ func (c convergingCreate) adoptCluster(ctx context.Context) (createOutcome, crea
 		return createFailed, createdAs{}, diags
 	}
 	if !l.found {
-		diags.AddError("No cluster to adopt", fmt.Sprintf("No cluster %q exists in the configured region and project. Nothing was created or recorded. "+
-			"Use `"+ResourceName(clusterDataSourceSuffix+"s")+"` for the resource's `for_each` so absence plans no instance. See the recovery guide.", c.key.id))
+		refuseAbsentAdopt(&diags, c.key.id)
 		return createFailed, createdAs{}, diags
 	}
 	if c.proof(c.key.id, l) == "" {
@@ -74,47 +75,91 @@ func (c convergingCreate) adoptCluster(ctx context.Context) (createOutcome, crea
 	return createDone, createdAs{id: c.key.id, uid: l.uid}, diags
 }
 
+// adoptedCreate is the token-matched cluster that a no-state adopt plan read.
+type adoptedCreate struct {
+	target  clusterTarget
+	id      string
+	cluster k0rdent.Cluster
+}
+
 // state is the plan's prior state, which an import block's plan refreshes.
-func (r *clusterResource) checkAdoptOnly(ctx context.Context, plan tfsdk.Plan, state tfsdk.State, config tfsdk.Config, diags *diag.Diagnostics) {
+func (r *clusterResource) checkAdoptOnly(ctx context.Context, plan tfsdk.Plan, state tfsdk.State, config tfsdk.Config, diags *diag.Diagnostics) *adoptedCreate {
 	configuredToken := configuredCreateToken(ctx, config, diags)
 	if diags.HasError() {
-		return
+		return nil
 	}
 	if configuredToken.IsNull() {
 		diags.AddAttributeError(path.Root(adoptOnlyAttribute), "Adopt-only requires a create token",
 			"Set a non-empty `create_token` to prove which interrupted create this configuration owns, or remove `adopt_only`. No lookup or create was sent.")
-		return
-	}
-	target, id, ok := plannedTarget(ctx, r.meta, plan)
-	if !ok || r.meta == nil || r.meta.Client == nil {
-		return
-	}
-	a := (heldCluster{client: r.meta.Client, target: target, id: id}).get(ctx)
-	if a.transport != nil {
-		addAPIError(diags, "read the cluster before adopting it", nil, nil, a.transport)
-		return
+		return nil
 	}
 	held := !state.Raw.IsNull()
-	if !a.accepted() {
-		if held && a.kind == clusterGone {
-			// A plan's refresh drops a row whose cluster is gone, so prior
-			// state over a 404 is a saved plan applied after the cluster went.
-			diags.AddAttributeError(path.Root("id"), fmt.Sprintf("The cluster %q is gone", id),
-				fmt.Sprintf("This plan adopts cluster %q, which state holds, but the platform now answers 404 for "+
-					"it. Nothing was recorded, created or deleted. Run `terraform plan` again: its refresh drops "+
-					"the row, and the lookup plans no managed cluster.", id))
+	target, id, ok := plannedTarget(ctx, r.meta, plan)
+	if !ok || r.meta == nil || r.meta.Client == nil {
+		if !held {
+			refuseUnverifiedAdoptCreate(diags, "The cluster's `id`, `region` or `project` isn't known yet, so the plan can't read the cluster.")
 		}
-		return
+		return nil
+	}
+	a := (heldCluster{client: r.meta.Client, target: target, id: id}).get(ctx)
+	if !adoptReadAccepted(diags, a, id, held) {
+		return nil
 	}
 	token := createTokenOf(presentMap(a.cluster.Tags))
-	if configuredToken.IsUnknown() || matchesCreateToken(configuredToken.ValueString(), token) {
-		return
+	if !configuredToken.IsUnknown() && !matchesCreateToken(configuredToken.ValueString(), token) {
+		found := existing{
+			kind: "cluster", resourceName: ResourceName(clusterResourceSuffix), target: target, id: id,
+			state: stateString(a.cluster.State), tagged: true,
+		}
+		found.refuseAdopt(diags, token, held)
+		return nil
 	}
-	found := existing{
-		kind: "cluster", resourceName: ResourceName(clusterResourceSuffix), target: target, id: id,
-		state: stateString(a.cluster.State), tagged: true,
+	if held {
+		return nil
 	}
-	found.refuseAdopt(diags, token, held)
+	return &adoptedCreate{target: target, id: id, cluster: *a.cluster}
+}
+
+func adoptReadAccepted(diags *diag.Diagnostics, a clusterAnswer, id string, held bool) bool {
+	switch {
+	case a.kind == clusterUnreadable:
+		if !held {
+			refuseUnverifiedAdoptCreate(diags, fmt.Sprintf("The plan's read of cluster %q failed.", id))
+		}
+		if a.transport != nil || !held {
+			addAPIError(diags, "read the cluster before adopting it", a.response, a.raw, a.transport)
+		}
+		return false
+	case a.kind == clusterGone && held:
+		// A plan's refresh drops a row whose cluster is gone, so prior
+		// state over a 404 is a saved plan applied after the cluster went.
+		diags.AddAttributeError(path.Root("id"), fmt.Sprintf("The cluster %q is gone", id),
+			fmt.Sprintf("This plan adopts cluster %q, which state holds, but the platform now answers 404 for "+
+				"it. Nothing was recorded, created or deleted. Run `terraform plan` again: its refresh drops "+
+				"the row, and the lookup plans no managed cluster.", id))
+		return false
+	case a.kind == clusterGone:
+		refuseAbsentAdopt(diags, id)
+		return false
+	case !a.accepted():
+		return false
+	}
+	return true
+}
+
+func refuseAbsentAdopt(diags *diag.Diagnostics, id string) {
+	diags.AddError("No cluster to adopt", fmt.Sprintf("No cluster %q exists in the configured region and project. Nothing was created or recorded. "+
+		"Use `"+ResourceName(clusterDataSourceSuffix+"s")+"` for the resource's `for_each` so absence plans no instance. See the recovery guide.", id))
+}
+
+const unverifiedAdoptCreateAdvice = "The plan can't compare the configuration with the platform, so it was refused. " +
+	"Make `id`, `region` and `project` known at plan time, or plan again once the platform answers. " +
+	"Don't remove `adopt_only` or set it to `false`. Without prior state that plan creates the cluster if it's " +
+	"absent, and its apply refuses to record the cluster if the platform's values differ. Nothing was sent."
+
+func refuseUnverifiedAdoptCreate(diags *diag.Diagnostics, reason string) {
+	diags.AddAttributeError(path.Root(adoptOnlyAttribute), "Could not verify adopt-only inputs before create",
+		redactDiagnosticText(reason+" "+unverifiedAdoptCreateAdvice))
 }
 
 // held is true when the plan has prior state, as an import block's plan does.
@@ -152,19 +197,13 @@ func (r *clusterResource) ValidateConfig(ctx context.Context, req resource.Valid
 			"Terraform hides taint from the provider, so an adopt plan can tell Terraform to delete and create the cluster instead of adopting it.")
 }
 
-func isAdoptOnly(ctx context.Context, config tfsdk.Config) bool {
-	if config.Schema == nil || config.Raw.IsNull() {
-		return false
-	}
-	var value types.Bool
-	return !config.GetAttribute(ctx, path.Root(adoptOnlyAttribute), &value).HasError() && value.ValueBool()
-}
-
 // Settings that control Terraform's next operation stay configurable, and
 // everything else comes from the refresh or import.
-var adoptInputs = []string{
-	"cluster_type", "description", "display_name", "node_pool", "security_groups",
-	"ssh_access", nameStorageCeilingGiB, "tags",
+func adoptInputs() []string {
+	return []string{
+		"cluster_type", "description", "display_name", "node_pool", "security_groups",
+		"ssh_access", nameStorageCeilingGiB, "tags",
+	}
 }
 
 func planAdoptedCluster(ctx context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse) {
@@ -176,7 +215,7 @@ func planAdoptedCluster(ctx context.Context, req resource.ModifyPlanRequest, res
 		resp.Diagnostics.AddError("The adopt plan couldn't read cluster state", "Plan again to refresh the cluster before adopting it.")
 		return
 	}
-	for _, name := range adoptInputs {
+	for _, name := range adoptInputs() {
 		observed, input := prior[name], configured[name]
 		if !input.IsNull() && !observed.Equal(input) {
 			if observed.IsNull() {
@@ -194,7 +233,7 @@ func planAdoptedCluster(ctx context.Context, req resource.ModifyPlanRequest, res
 			"This run doesn't change or compare `ssh_public_keys_wo`. Set `adopt_only = false` to apply a change to the cluster.")
 	}
 	resp.RequiresReplace = slices.DeleteFunc(resp.RequiresReplace, func(p path.Path) bool {
-		for _, name := range adoptInputs {
+		for _, name := range adoptInputs() {
 			if p.Equal(path.Root(name)) {
 				return true
 			}

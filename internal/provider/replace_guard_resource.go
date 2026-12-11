@@ -168,7 +168,8 @@ func (g *guardedResource) ModifyPlan(ctx context.Context, req resource.ModifyPla
 	guardReplacement(ctx, g.what, req, resp)
 	if c, ok := g.inner.(createGuard); ok && req.State.Raw.IsNull() && !resp.Plan.Raw.IsNull() &&
 		!resp.Diagnostics.HasError() && !replacementAllowed(ctx, req.Config) {
-		c.refuseExisting(ctx, resp.Plan, req.Config, &resp.Diagnostics)
+		// The plan the inner resource sees, so it reads into the inner model.
+		c.refuseExisting(ctx, g.hidePlan(ctx, resp.Plan, &resp.Diagnostics), req.Config, &resp.Diagnostics)
 	}
 }
 

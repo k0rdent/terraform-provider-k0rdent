@@ -29,6 +29,7 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/schema/validator"
 	"github.com/hashicorp/terraform-plugin-framework/tfsdk"
 	"github.com/hashicorp/terraform-plugin-framework/types"
+	"github.com/hashicorp/terraform-plugin-go/tftypes"
 
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent"
 )
@@ -480,12 +481,7 @@ func (r *clusterResource) ModifyPlan(ctx context.Context, req resource.ModifyPla
 	ctx = withClusterPlanRead(ctx)
 	// Runs on every plan, create included: the resolved scope has to reach state.
 	modifyScopePlan(ctx, r.meta, req, resp)
-	if !resp.Plan.Raw.IsNull() && isAdoptOnly(ctx, req.Config) {
-		r.checkAdoptOnly(ctx, resp.Plan, req.State, req.Config, &resp.Diagnostics)
-		if !resp.Diagnostics.HasError() {
-			planNoUsersWhenLeftOut(ctx, req, resp)
-			planAdoptedCluster(ctx, req, resp)
-		}
+	if r.planAdoptOnly(ctx, req, resp) {
 		return
 	}
 	planUnconfiguredClusterMetadata(ctx, req, resp)
@@ -539,6 +535,22 @@ func (r *clusterResource) ModifyPlan(ctx context.Context, req resource.ModifyPla
 	r.planVersionChange(ctx, req, resp)
 }
 
+func (r *clusterResource) planAdoptOnly(ctx context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse) bool {
+	if resp.Plan.Raw.IsNull() || !isAdoptOnly(ctx, req.Config) {
+		return false
+	}
+	found := r.checkAdoptOnly(ctx, resp.Plan, req.State, req.Config, &resp.Diagnostics)
+	if resp.Diagnostics.HasError() {
+		return true
+	}
+	planNoUsersWhenLeftOut(ctx, req, resp)
+	if found != nil {
+		r.checkAdoptCreatePlan(ctx, *found, resp.Plan, &resp.Diagnostics)
+	}
+	planAdoptedCluster(ctx, req, resp)
+	return true
+}
+
 func (r *clusterResource) Create(ctx context.Context, req resource.CreateRequest, resp *resource.CreateResponse) {
 	defer syncIdentity(ctx, r.meta, resp.Identity, &resp.Diagnostics, &resp.State)
 	var plan clusterModel
@@ -556,61 +568,11 @@ func (r *clusterResource) Create(ctx context.Context, req resource.CreateRequest
 		return
 	}
 
-	key, err := newCreateKey(plan.ID, true)
-	if err != nil {
-		addCreateKeyError(&resp.Diagnostics, "cluster", err)
+	key, ok := clusterCreateKeyForPlan(ctx, req.Config, plan, &resp.Diagnostics)
+	if !ok {
 		return
 	}
-	configuredToken := configuredCreateToken(ctx, req.Config, &resp.Diagnostics)
-	if resp.Diagnostics.HasError() {
-		return
-	}
-	if !configuredToken.IsNull() {
-		key.token = configuredToken.ValueString()
-		key.durableToken = true
-	}
-	if plan.AdoptOnly.ValueBool() && !key.durableToken {
-		resp.Diagnostics.AddError("Adopt-only requires a create token",
-			"Set a non-empty `create_token` to prove which interrupted create this configuration owns. No lookup or create was sent.")
-		return
-	}
-	body := k0rdent.ClusterCreateRequest{
-		Id:          &key.id,
-		ClusterType: clusterTypeCreateRef(plan.ClusterType.ValueString()),
-	}
-	md, diags := plan.metadata().create(ctx)
-	resp.Diagnostics.Append(diags...)
-	body.DisplayName, body.Description, body.Tags = md.DisplayName, md.Description, key.tagged(md.Tags)
-
-	pools, diags := clusterPoolsFromModel(ctx, plan.NodePool)
-	resp.Diagnostics.Append(diags...)
-	if resp.Diagnostics.HasError() {
-		return
-	}
-	if len(pools) > 0 {
-		overrides := make([]k0rdent.ClusterNodePoolCreateRequest, 0, len(pools))
-		for _, id := range sortedKeys(pools) {
-			count := pools[id]
-			overrides = append(overrides, k0rdent.ClusterNodePoolCreateRequest{Id: id, NodeCount: &count})
-		}
-		body.NodePools = &overrides
-	}
-	// Only a list with entries goes on the create. Left out, the platform
-	// starts the cluster with none, which is also what `[]` asks for, so
-	// sending `[]` would say nothing more.
-	groups, diags := optionalStringList(ctx, plan.SecurityGroups)
-	resp.Diagnostics.Append(diags...)
-	if resp.Diagnostics.HasError() {
-		return
-	}
-	if groups != nil && len(*groups) > 0 {
-		body.SecurityGroups = groups
-	}
-	body.Storage = storageRequest(plan.StorageCeilingGiB)
-	writeOnly, _, diags := configuredWriteOnlyKeys(ctx, req.Config)
-	resp.Diagnostics.Append(diags...)
-	body.SshAccess, diags = sshAccessRequest(ctx, plan.SSHAccess, writeOnly)
-	resp.Diagnostics.Append(diags...)
+	body := clusterCreateBodyForPlan(ctx, req.Config, plan, key, &resp.Diagnostics)
 	if resp.Diagnostics.HasError() {
 		return
 	}
@@ -654,12 +616,79 @@ func (r *clusterResource) Create(ctx context.Context, req resource.CreateRequest
 	if resp.Diagnostics.HasError() {
 		keepDestroySettings(ctx, plan, &resp.State, &resp.Diagnostics)
 	}
+	// An adopt-only plan was compared at plan time. A plain create can only tell at apply that it adopted.
+	if !plan.AdoptOnly.ValueBool() && !observed.createdHere && key.durableToken {
+		refuseAdoptedDrift(create, req.Plan, &resp.State, &resp.Diagnostics)
+	}
 	// Recorded whenever the cluster is in state, tainted included, since the
 	// create carried the users either way.
 	if !resp.State.Raw.IsNull() {
 		resp.Diagnostics.Append(recordSSHAccess(ctx, resp.Private)...)
 		resp.Diagnostics.Append(saveFingerprints(ctx, resp.Private, fingerprintsOf(sentKeys(body.SshAccess)))...)
 	}
+}
+
+func clusterCreateKeyForPlan(ctx context.Context, config tfsdk.Config, plan clusterModel, diags *diag.Diagnostics) (createKey, bool) {
+	key, err := newCreateKey(plan.ID, true)
+	if err != nil {
+		addCreateKeyError(diags, "cluster", err)
+		return key, false
+	}
+	configuredToken := configuredCreateToken(ctx, config, diags)
+	if diags.HasError() {
+		return key, false
+	}
+	if !configuredToken.IsNull() {
+		key.token = configuredToken.ValueString()
+		key.durableToken = true
+	}
+	if plan.AdoptOnly.ValueBool() && !key.durableToken {
+		diags.AddError("Adopt-only requires a create token",
+			"Set a non-empty `create_token` to prove which interrupted create this configuration owns. No lookup or create was sent.")
+		return key, false
+	}
+	return key, true
+}
+
+func clusterCreateBodyForPlan(ctx context.Context, config tfsdk.Config, plan clusterModel, key createKey, diagnostics *diag.Diagnostics) k0rdent.ClusterCreateRequest {
+	body := k0rdent.ClusterCreateRequest{
+		Id:          &key.id,
+		ClusterType: clusterTypeCreateRef(plan.ClusterType.ValueString()),
+	}
+	md, diags := plan.metadata().create(ctx)
+	diagnostics.Append(diags...)
+	body.DisplayName, body.Description, body.Tags = md.DisplayName, md.Description, key.tagged(md.Tags)
+
+	pools, diags := clusterPoolsFromModel(ctx, plan.NodePool)
+	diagnostics.Append(diags...)
+	if diagnostics.HasError() {
+		return body
+	}
+	if len(pools) > 0 {
+		overrides := make([]k0rdent.ClusterNodePoolCreateRequest, 0, len(pools))
+		for _, id := range sortedKeys(pools) {
+			count := pools[id]
+			overrides = append(overrides, k0rdent.ClusterNodePoolCreateRequest{Id: id, NodeCount: &count})
+		}
+		body.NodePools = &overrides
+	}
+	// Only a list with entries goes on the create. Left out, the platform
+	// starts the cluster with none, which is also what `[]` asks for, so
+	// sending `[]` would say nothing more.
+	groups, diags := optionalStringList(ctx, plan.SecurityGroups)
+	diagnostics.Append(diags...)
+	if diagnostics.HasError() {
+		return body
+	}
+	if groups != nil && len(*groups) > 0 {
+		body.SecurityGroups = groups
+	}
+	body.Storage = storageRequest(plan.StorageCeilingGiB)
+	writeOnly, _, diags := configuredWriteOnlyKeys(ctx, config)
+	diagnostics.Append(diags...)
+	body.SshAccess, diags = sshAccessRequest(ctx, plan.SSHAccess, writeOnly)
+	diagnostics.Append(diags...)
+	return body
 }
 
 func (r *clusterResource) Read(ctx context.Context, req resource.ReadRequest, resp *resource.ReadResponse) {
@@ -1605,4 +1634,67 @@ func derefOrNil[S ~[]E, E any](p *S) S {
 		return nil
 	}
 	return *p
+}
+
+// clusterCreateInputs are what a create plan compares with the cluster it
+// would adopt. The rest are unknown in the plan, or the create records them
+// from the plan.
+func clusterCreateInputs() []string {
+	return append(adoptInputs(), tagsAllAttribute)
+}
+
+// checkAdoptCreatePlan refuses an adopt-only plan without prior state whose
+// planned inputs differ from what the create readback records for the
+// token-matched cluster the plan read.
+func (r *clusterResource) checkAdoptCreatePlan(ctx context.Context, found adoptedCreate, plan tfsdk.Plan, diags *diag.Diagnostics) {
+	if recorded, ok := r.adoptedCreateState(ctx, found, plan, true, diags); ok {
+		newCreateDrift("cluster", true, plan).compare(diags, plan.Raw, recorded, clusterCreateInputs())
+	}
+}
+
+// warnPlainCreateDrift warns when a plain create plan without prior state
+// differs from the token-matched cluster the plan read. Its apply would adopt
+// that cluster and refuse to record it. This plan can't tell a lost-state
+// retry from a tainted row's replacement, so it only warns. It skips the SSH
+// access read, which the plan doesn't otherwise send, so it doesn't compare
+// `ssh_access`. The apply still does.
+func (r *clusterResource) warnPlainCreateDrift(ctx context.Context, found adoptedCreate, plan tfsdk.Plan, diags *diag.Diagnostics) {
+	var unread diag.Diagnostics
+	recorded, ok := r.adoptedCreateState(ctx, found, plan, false, &unread)
+	if !ok || unread.HasError() {
+		return
+	}
+	drift := newCreateDrift("cluster", false, plan)
+	drift.planWarning = true
+	drift.compare(diags, plan.Raw, recorded, slices.DeleteFunc(clusterCreateInputs(), func(name string) bool { return name == "ssh_access" }))
+}
+
+// adoptedCreateState is the state the create readback would record for the
+// token-matched cluster the plan read. readSSH reads its SSH access too.
+func (r *clusterResource) adoptedCreateState(ctx context.Context, found adoptedCreate, plan tfsdk.Plan, readSSH bool, diags *diag.Diagnostics) (tftypes.Value, bool) {
+	var planned clusterModel
+	if d := plan.Get(ctx, &planned); d.HasError() {
+		diags.Append(d...)
+		return tftypes.Value{}, false
+	}
+	// The projection the create readback applies. Its warnings repeat at apply.
+	got, d := clusterStateFrom(ctx, found.cluster, planned, r.meta.defaultTags())
+	if d.HasError() {
+		refuseUnverifiedAdoptCreate(diags, fmt.Sprintf("The plan couldn't project cluster %q: %s.", found.id, d.Errors()[0].Summary()))
+		return tftypes.Value{}, false
+	}
+	if readSSH {
+		// A failed read leaves the planned value, as the readback does when its read fails.
+		users, reported, _ := r.readSSHAccess(ctx, found.target, found.id, planned.SSHAccess)
+		if reported && (!noSSHUsers(users) || noSSHUsers(got.SSHAccess)) {
+			got.SSHAccess = users
+		}
+	}
+	got.SSHAccess = sshAccessWithoutUnknownCredentials(ctx, got.SSHAccess, &d)
+	recorded := tfsdk.State{Schema: plan.Schema, Raw: tftypes.NewValue(plan.Raw.Type(), nil)}
+	if d := recorded.Set(ctx, &got); d.HasError() {
+		diags.Append(d...)
+		return tftypes.Value{}, false
+	}
+	return recorded.Raw, true
 }

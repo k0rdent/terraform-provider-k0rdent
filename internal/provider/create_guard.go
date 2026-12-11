@@ -255,7 +255,6 @@ func (r *clusterResource) refuseExisting(ctx context.Context, plan tfsdk.Plan, c
 		return
 	}
 	state := stateString(a.cluster.State)
-	token := createTokenOf(presentMap(a.cluster.Tags))
 	if state == "deleting" || state == "deleted" {
 		return
 	}
@@ -265,6 +264,12 @@ func (r *clusterResource) refuseExisting(ctx context.Context, plan tfsdk.Plan, c
 		busyNote: " With `on_destroy_busy = \"wait\"`, it waits for the operation to finish instead of " +
 			"cancelling it.",
 	}
+	r.reportExistingCreate(ctx, plan, diags, found, a, configuredToken, adoptOnly)
+}
+
+func (r *clusterResource) reportExistingCreate(ctx context.Context, plan tfsdk.Plan, diags *diag.Diagnostics,
+	found existing, a clusterAnswer, configuredToken types.String, adoptOnly types.Bool) {
+	id, token := found.id, createTokenOf(presentMap(a.cluster.Tags))
 	if configuredToken.IsUnknown() {
 		diags.AddAttributeWarning(path.Root("id"), fmt.Sprintf("The create token for cluster %q isn't known at plan time", id),
 			"If this plan lists a create for it, applying requires the original token before it can adopt. If it lists a replace, applying deletes the cluster first.")
@@ -272,6 +277,9 @@ func (r *clusterResource) refuseExisting(ctx context.Context, plan tfsdk.Plan, c
 	}
 	if matchesCreateToken(configuredToken.ValueString(), token) {
 		found.warnTokenMatch(diags, adoptOnly.ValueBool())
+		if !adoptOnly.ValueBool() {
+			r.warnPlainCreateDrift(ctx, adoptedCreate{target: found.target, id: id, cluster: *a.cluster}, plan, diags)
+		}
 		return
 	}
 	if adoptOnly.ValueBool() {
@@ -283,12 +291,7 @@ func (r *clusterResource) refuseExisting(ctx context.Context, plan tfsdk.Plan, c
 		return
 	}
 	if !configuredToken.IsNull() {
-		if token == "" {
-			found.refuseTokenMismatch(diags)
-		} else {
-			diags.AddAttributeWarning(path.Root("id"), fmt.Sprintf("Cluster %q has a different create token", id),
-				"If this plan lists a create for it, applying refuses to adopt it. If it lists a replace, applying deletes the cluster first. Only apply a replacement if that's what you intend.")
-		}
+		found.reportConfiguredTokenMismatch(diags, token)
 		return
 	}
 	if token != "" {
@@ -296,6 +299,15 @@ func (r *clusterResource) refuseExisting(ctx context.Context, plan tfsdk.Plan, c
 		return
 	}
 	found.refuse(diags)
+}
+
+func (e existing) reportConfiguredTokenMismatch(diags *diag.Diagnostics, token string) {
+	if token == "" {
+		e.refuseTokenMismatch(diags)
+	} else {
+		diags.AddAttributeWarning(path.Root("id"), fmt.Sprintf("Cluster %q has a different create token", e.id),
+			"If this plan lists a create for it, applying refuses to adopt it. If it lists a replace, applying deletes the cluster first. Only apply a replacement if that's what you intend.")
+	}
 }
 
 // refuseExisting is createGuard for an instance group. It has no tags to carry a

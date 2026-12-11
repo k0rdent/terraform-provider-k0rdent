@@ -100,4 +100,7 @@ func UserAgent(version, terraformVersion, appended string) string {
 // tokens to add to every provider's User-Agent.
 const appendUserAgentEnv = "TF_APPEND_USER_AGENT"
 
+// tagsAllAttribute is every tagged resource's computed merge.
+const tagsAllAttribute = "tags_all"
+
 const nameStorageCeilingGiB = "storage_ceiling_gib"

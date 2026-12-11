@@ -1,11 +1,15 @@
 package provider
 
 import (
+	"context"
 	"regexp"
 
 	"github.com/hashicorp/terraform-plugin-framework-validators/stringvalidator"
+	"github.com/hashicorp/terraform-plugin-framework/path"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema"
 	"github.com/hashicorp/terraform-plugin-framework/schema/validator"
+	"github.com/hashicorp/terraform-plugin-framework/tfsdk"
+	"github.com/hashicorp/terraform-plugin-framework/types"
 )
 
 const createTokenAttribute = "create_token"
@@ -67,4 +71,12 @@ func createTokenSchemaAttribute() schema.StringAttribute {
 			"UID state holds. The cluster's other tags stay as they are. Removing this attribute affects only " +
 			"future creates. An existing cluster keeps its tag. Never sent except in that tag.",
 	}
+}
+
+func isAdoptOnly(ctx context.Context, config tfsdk.Config) bool {
+	if config.Schema == nil || config.Raw.IsNull() {
+		return false
+	}
+	var value types.Bool
+	return !config.GetAttribute(ctx, path.Root(adoptOnlyAttribute), &value).HasError() && value.ValueBool()
 }
