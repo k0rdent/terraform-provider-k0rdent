@@ -17,6 +17,8 @@ import (
 	"time"
 
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/provider"
+
+	"github.com/k0rdent/terraform-provider-k0rdent/internal/testwait"
 )
 
 func TestAccPipelineRecoverAfterRunnerLoss(t *testing.T) {
@@ -198,21 +200,15 @@ func pipelineProviderChildren(runnerPID int) ([]int, error) {
 
 func requireProcessGone(t *testing.T, pid int, role string) {
 	t.Helper()
-	deadline := time.Now().Add(5 * time.Second)
-	for {
+	if !testwait.Within(t.Context(), 5*time.Second, 10*time.Millisecond, func() bool {
 		running, err := pipelineProcessRunning(pid)
 		if err != nil {
 			t.Errorf("checking the %s process %d: %v", role, pid, err)
-			return
+			return true
 		}
-		if !running {
-			return
-		}
-		if time.Now().After(deadline) {
-			t.Errorf("%s process %d is still running after the process-group kill", role, pid)
-			return
-		}
-		time.Sleep(10 * time.Millisecond)
+		return !running
+	}) {
+		t.Errorf("%s process %d is still running after the process-group kill", role, pid)
 	}
 }
 

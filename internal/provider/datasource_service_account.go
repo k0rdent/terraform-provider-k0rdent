@@ -15,18 +15,6 @@ var (
 
 func newServiceAccountDataSource() datasource.DataSource { return &serviceAccountDataSource{} }
 
-// serviceAccountDataSource reads one service account this configuration does
-// not manage.
-//
-// The case it's for is the pipeline whose identity another configuration
-// owns: the configuration that issues its credential, or the one that checks
-// it's still `active` before an apply that depends on it, needs the account's
-// `client_id` and status without taking over its destroy.
-//
-// It carries what the resource leaves out because it moves without a write:
-// `active_credential_count` drops when a credential lapses, and `updated_at`
-// with every change anyone makes. A data source is re-read every run and
-// compared against nothing, so neither is noise here.
 type serviceAccountDataSource struct{ meta *Meta }
 
 type serviceAccountDataSourceModel struct {
@@ -140,8 +128,6 @@ func (d *serviceAccountDataSource) Read(ctx context.Context, req datasource.Read
 	got, err := d.meta.Client.GetServiceAccountWithResponse(ctx, data.OrganizationID.ValueString(), data.ID.ValueString())
 	if err != nil || got.JSON200 == nil {
 		httpResp, body := got.HTTPResult()
-		// A 404 is an error here: a data source naming something absent is
-		// a broken configuration, not drift to reconcile.
 		addAPIError(&resp.Diagnostics, "read the service account", httpResp, body, err)
 		return
 	}

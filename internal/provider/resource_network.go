@@ -27,7 +27,6 @@ import (
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent"
 )
 
-// networkProvisioning is what the waits for a new network say they wait for.
 const networkProvisioning = "the network to finish provisioning"
 
 var (
@@ -68,8 +67,6 @@ type networkModel struct {
 	Timeouts     timeouts.Value      `tfsdk:"timeouts"`
 	AllowReplace types.Bool          `tfsdk:"allow_replace"`
 
-	// uid is the platform's uid for the network read, which own_object.go
-	// keeps in private state. Not an attribute.
 	uid string
 }
 
@@ -107,26 +104,10 @@ func (r *networkResource) Metadata(_ context.Context, _ resource.MetadataRequest
 	resp.TypeName = ResourceName(networkResourceSuffix)
 }
 
-// UpgradeState migrates a state written at an earlier schema version. See
-// state_history.go.
 func (r *networkResource) UpgradeState(context.Context) map[int64]resource.StateUpgrader {
 	return stateHistories[networkResourceSuffix].upgraders()
 }
 
-// Schema declares the resource.
-//
-// # Why the fabric kind is a block and not a string
-//
-// `Network` is a discriminated union on `type`, with three branches that share
-// almost nothing: an EVPN network carries MTU, DHCP, DNS and a VLAN, an
-// InfiniBand network carries a partition and a PKey, an NVLink network carries
-// a partition and nothing else. Flattening every branch's fields alongside a
-// `type` string would make a wrong combination a runtime 422 instead of a
-// plan-time error.
-//
-// So the branch is the block, `type` is derived from which block is present,
-// and the user never writes the discriminator. A configuration that names two
-// fabrics, or none, fails validation before a request is made.
 func (r *networkResource) Schema(ctx context.Context, _ resource.SchemaRequest, resp *resource.SchemaResponse) {
 	resp.Schema = schema.Schema{
 		Version: stateHistories[networkResourceSuffix].version(),
@@ -160,21 +141,10 @@ func (r *networkResource) Schema(ctx context.Context, _ resource.SchemaRequest, 
 					"variable when applying a saved plan. The platform stores the value in its create-token tag and " +
 					"returns it on reads. It is used on create and recovery. Updates preserve the existing tag.",
 			},
-			// Optional+Computed: the provider generates a name when one is
-			// omitted, and the name is immutable, so there is no drift to lose.
-			"id": schema.StringAttribute{
-				Optional: true,
-				Computed: true,
-				MarkdownDescription: "Network name, and the id this resource is imported by. " +
-					"Omit it and the provider generates one, `tf-` and 16 hex digits, so that a " +
-					"create whose answer is lost can be read back rather than sent twice. Cannot be " +
-					"changed after creation.",
-				PlanModifiers: []planmodifier.String{
-					stringplanmodifier.RequiresReplace(),
-					stringplanmodifier.UseStateForUnknown(),
-				},
-				Validators: idValidators(),
-			},
+			"id": generatedIDAttribute("Network name, and the id this resource is imported by. " +
+				"Omit it and the provider generates one, `tf-` and 16 hex digits, so that a " +
+				"create whose answer is lost can be read back rather than sent twice. Cannot be " +
+				"changed after creation."),
 			nameDisplayName: schema.StringAttribute{
 				Optional:            true,
 				MarkdownDescription: "Human-friendly name. One of three mutable fields.",
@@ -205,10 +175,6 @@ func (r *networkResource) Schema(ctx context.Context, _ resource.SchemaRequest, 
 						MarkdownDescription: "`l2vpn` for an L2 EVPN fabric, `l3vpn` for an L3 one.",
 						Validators:          []validator.String{oneOfEnum(k0rdent.NetworkCreateRequestEVPNEvpnTypeValues())},
 					},
-					// Optional+Computed, and so are the rest of this block: each
-					// one is immutable and server-defaultable, so an unset value
-					// has to hold what the platform chose rather than a null
-					// that proposes replacing the network on the next plan.
 					"mtu": schema.Int64Attribute{
 						Optional:            true,
 						Computed:            true,
@@ -217,7 +183,6 @@ func (r *networkResource) Schema(ctx context.Context, _ resource.SchemaRequest, 
 						Validators: []validator.Int64{int64validator.Between(
 							k0rdent.NetworkCreateRequestEVPNMtuMinimum, k0rdent.NetworkCreateRequestEVPNMtuMaximum)},
 					},
-					// Optional+Computed with a default: immutable either way.
 					"dhcp_enabled": schema.BoolAttribute{
 						Optional: true,
 						Computed: true,
@@ -227,9 +192,6 @@ func (r *networkResource) Schema(ctx context.Context, _ resource.SchemaRequest, 
 							"fabric's default.",
 						PlanModifiers: []planmodifier.Bool{boolplanmodifier.UseStateForUnknown()},
 					},
-					// A List, not a Set: resolver order is what decides which
-					// server is asked first, so it is significant and the
-					// platform returns it as written.
 					"dns_servers": schema.ListAttribute{
 						Optional:    true,
 						Computed:    true,
@@ -238,20 +200,14 @@ func (r *networkResource) Schema(ctx context.Context, _ resource.SchemaRequest, 
 							"because resolver order is significant.",
 						PlanModifiers: []planmodifier.List{listplanmodifier.UseStateForUnknown()},
 					},
-					// Optional+Computed, and the read keeps what was configured:
-					// `"auto"` comes back as a concrete id, so taking the
-					// response would propose a replacement every plan.
 					"vlan_id": schema.StringAttribute{
 						Optional: true,
 						Computed: true,
 						MarkdownDescription: "VLAN id as a string, e.g. `\"100\"`, or `\"auto\"` to let " +
 							"the platform allocate one. The API doesn't report the id it allocates.",
 						PlanModifiers: []planmodifier.String{stringplanmodifier.UseStateForUnknown(), autoKeepsAllocated{"Keeps the allocated VLAN id in state when configuration asks for \"auto\"."}},
-						Validators: []validator.String{stringvalidator.RegexMatches(vlanIDPattern,
-							"must be \"auto\" or a VLAN number from 1 to 9999 with no leading zero")},
+						Validators:    []validator.String{evpnVLANID},
 					},
-					// Allocated while the network is made, so it's kept once the
-					// network has settled, and so is pkey_allocated.
 					"vlan_id_resolved": schema.StringAttribute{
 						Computed: true,
 						MarkdownDescription: "The VLAN id the platform reports. It reads `\"auto\"` when " +
@@ -268,9 +224,6 @@ func (r *networkResource) Schema(ctx context.Context, _ resource.SchemaRequest, 
 					"Replaces the network, except for a `pkey` an import could not record.",
 					"Replaces the network, except for a `pkey` an import could not record.")},
 				Attributes: map[string]schema.Attribute{
-					// Optional+Computed: required on `nico` only, and
-					// the contract does not gate by backend, so the server is
-					// the only thing that knows whether it had to be set.
 					namePartition: schema.StringAttribute{
 						Optional: true,
 						Computed: true,
@@ -281,9 +234,6 @@ func (r *networkResource) Schema(ctx context.Context, _ resource.SchemaRequest, 
 						PlanModifiers: []planmodifier.String{stringplanmodifier.UseStateForUnknown()},
 						Validators:    []validator.String{stringvalidator.LengthAtLeast(1)},
 					},
-					// Optional+Computed, keeping the configured value on read:
-					// the platform may allocate one when it is omitted, and `nico` ignores one
-					// that is supplied, so the response is not what was asked for.
 					"pkey": schema.StringAttribute{
 						Optional: true,
 						Computed: true,
@@ -301,8 +251,6 @@ func (r *networkResource) Schema(ctx context.Context, _ resource.SchemaRequest, 
 							"because the API doesn't report a PKey it allocates.",
 						PlanModifiers: []planmodifier.String{keepUnlessChanged().onceSettled(networkStates.settle)},
 					},
-					// Optional+Computed with no default: unset, the request
-					// leaves it out and the fabric applies its own.
 					"index0": schema.BoolAttribute{
 						Optional: true,
 						Computed: true,
@@ -310,9 +258,6 @@ func (r *networkResource) Schema(ctx context.Context, _ resource.SchemaRequest, 
 							"When the platform reports no value, state holds `false`, the fabric's default.",
 						PlanModifiers: []planmodifier.Bool{boolplanmodifier.UseStateForUnknown()},
 					},
-					// See index0. The fabric operator documents the UFM default
-					// for an omitted ipOverIb as true, so an absent value reads
-					// as null rather than false.
 					"ip_over_ib": schema.BoolAttribute{
 						Optional: true,
 						Computed: true,
@@ -330,8 +275,6 @@ func (r *networkResource) Schema(ctx context.Context, _ resource.SchemaRequest, 
 					"`nvlink = {}` to let the fabric bind the partition itself.",
 				PlanModifiers: []planmodifier.Object{objectplanmodifier.RequiresReplace()},
 				Attributes: map[string]schema.Attribute{
-					// Optional+Computed: omitting it asks the fabric to bind a
-					// partition, and the one it bound is what a read returns.
 					namePartition: schema.StringAttribute{
 						Optional: true,
 						Computed: true,
@@ -359,8 +302,6 @@ func (r *networkResource) Schema(ctx context.Context, _ resource.SchemaRequest, 
 				MarkdownDescription: "Platform-defined reference to this network.",
 				PlanModifiers:       []planmodifier.String{stringplanmodifier.UseStateForUnknown()},
 			},
-			// Both are fixed when the network is made, and a network that
-			// carries either can't be written here at all.
 			"vpc": schema.StringAttribute{
 				Computed: true,
 				MarkdownDescription: "The fabric VPC this network attaches to. Reported only for " +
@@ -379,94 +320,63 @@ func (r *networkResource) Schema(ctx context.Context, _ resource.SchemaRequest, 
 	declareReplacementGuard(&resp.Schema, networkTenantState)
 }
 
-// ValidateConfig enforces exactly one fabric block.
-//
-// Hand-written rather than three `objectvalidator.ExactlyOneOf` declarations:
-// those produce three diagnostics naming two blocks each, this produces one
-// naming all three and the resource that has to be replaced to change it.
 func (r *networkResource) ValidateConfig(ctx context.Context, req resource.ValidateConfigRequest, resp *resource.ValidateConfigResponse) {
-	// A fabric from a variable or a conditional is unknown under
-	// `terraform validate`, so the count waits for it unless two are already set.
-	var set []string
-	unknown := false
-	for _, f := range networkFabrics {
-		name := f.block
-		var fabric types.Object
-		resp.Diagnostics.Append(req.Config.GetAttribute(ctx, path.Root(name), &fabric)...)
-		if resp.Diagnostics.HasError() {
-			return
-		}
-		switch {
-		case fabric.IsUnknown():
-			unknown = true
-		case !fabric.IsNull():
-			set = append(set, name)
-		}
-	}
-
+	set, unknown := fabricBlocksIn(ctx, req.Config.GetAttribute, &resp.Diagnostics)
 	switch {
-	case len(set) == 1, unknown && len(set) < 2:
+	case resp.Diagnostics.HasError(), len(set) == 1, unknown && len(set) < 2:
 		return
 	case len(set) == 0:
-		// Local: configuration validation, no request made.
 		resp.Diagnostics.AddError(
 			"A network needs a fabric",
 			"Set exactly one of `evpn`, `infiniband` or `nvlink`. The one you set decides the "+
 				"network's `type`, which is why there is no `type` to write.",
 		)
 	default:
-		// Local: configuration validation, no request made.
+		names := make([]string, len(set))
+		for i, f := range set {
+			names[i] = f.block
+		}
 		resp.Diagnostics.AddError(
 			"A network has one fabric, not several",
 			fmt.Sprintf("`%s` are all set. A network is one of the three, and the platform has no "+
-				"request body that carries two.", joinWithAnd(set)),
+				"request body that carries two.", joinWithAnd(names)),
 		)
 	}
 }
 
-// networkFabrics pairs each fabric block with the `type` it sends, which is
-// the discriminator the platform answers with.
-var networkFabrics = []struct{ block, kind string }{
+type networkFabric struct{ block, kind string }
+
+var networkFabrics = []networkFabric{
 	{"evpn", string(k0rdent.NetworkEVPNTypeEvpn)},
 	{"infiniband", string(k0rdent.NetworkInfiniBandTypeInfiniband)},
 	{"nvlink", string(k0rdent.NetworkNVLinkTypeNvlink)},
 }
 
-// networkTypeFromFabric plans `type` from the one fabric block the plan sets,
-// so a create shows it rather than "known after apply". The create sends that
-// block's discriminator and the read takes `type` from the one the platform
-// answers with, so the two can't differ. A block the plan doesn't know yet,
-// or two set at once, which ValidateConfig refuses, leaves it as it was.
+func fabricBlocksIn(ctx context.Context, read func(context.Context, path.Path, any) diag.Diagnostics, diags *diag.Diagnostics) (set []networkFabric, unknown bool) {
+	for _, f := range networkFabrics {
+		var block types.Object
+		diags.Append(read(ctx, path.Root(f.block), &block)...)
+		switch {
+		case diags.HasError():
+			return nil, false
+		case block.IsUnknown():
+			unknown = true
+		case !block.IsNull():
+			set = append(set, f)
+		}
+	}
+	return set, unknown
+}
+
 type networkTypeFromFabric struct{ described }
 
 func (networkTypeFromFabric) PlanModifyString(ctx context.Context, req planmodifier.StringRequest, resp *planmodifier.StringResponse) {
-	if req.Plan.Raw.IsNull() {
-		return
-	}
-	kind := ""
-	for _, f := range networkFabrics {
-		var fabric types.Object
-		resp.Diagnostics.Append(req.Plan.GetAttribute(ctx, path.Root(f.block), &fabric)...)
-		if resp.Diagnostics.HasError() || fabric.IsUnknown() {
-			return
-		}
-		if fabric.IsNull() {
-			continue
-		}
-		if kind != "" {
-			return
-		}
-		kind = f.kind
-	}
-	if kind != "" {
-		resp.PlanValue = types.StringValue(kind)
+	if set, unknown := fabricBlocksIn(ctx, req.Plan.GetAttribute, &resp.Diagnostics); len(set) == 1 && !unknown {
+		resp.PlanValue = types.StringValue(set[0].kind)
 	}
 }
 
-// evpnRequiresReplace replaces the network when the block changes, except that
-// `vlan_id = "auto"` is satisfied by whatever id the platform allocated, and a
-// configured id by the same id reached through `auto`. An import records the
-// allocated id, so without this an imported `auto` network plans a replacement.
+// "auto" is satisfied by any allocated id, and a configured id by the same one reached through "auto".
 func evpnRequiresReplace(ctx context.Context, req planmodifier.ObjectRequest, resp *objectplanmodifier.RequiresReplaceIfFuncResponse) {
 	if fabricChanged(req) {
 		resp.RequiresReplace = true
@@ -484,12 +394,7 @@ func evpnRequiresReplace(ctx context.Context, req planmodifier.ObjectRequest, re
 	resp.RequiresReplace = !sameObject(ctx, plan, req, &resp.Diagnostics)
 }
 
-// infinibandRequiresReplace replaces the network when the block changes, except
-// for a `pkey` state does not know while the platform reports one. An import
-// records none, because NICo ignores a requested PKey and the response cannot
-// say what was asked for, so the first apply takes it from configuration. A
-// network the platform reports no PKey for has none, so a configured one is a
-// change. After that a change replaces as usual.
+// An import records no pkey, so the first one configured is recorded rather than replaced.
 func infinibandRequiresReplace(ctx context.Context, req planmodifier.ObjectRequest, resp *objectplanmodifier.RequiresReplaceIfFuncResponse) {
 	if fabricChanged(req) {
 		resp.RequiresReplace = true
@@ -516,10 +421,6 @@ func infinibandRequiresReplace(ctx context.Context, req planmodifier.ObjectReque
 	resp.RequiresReplace = !sameObject(ctx, plan, req, &resp.Diagnostics)
 }
 
-// autoKeepsAllocated plans the id state holds when configuration says
-// `"auto"`, which any allocated id satisfies. An import records the allocated
-// id, so without this its plan updates `vlan_id` to `"auto"` and changes
-// nothing else.
 type autoKeepsAllocated struct{ described }
 
 func (autoKeepsAllocated) PlanModifyString(_ context.Context, req planmodifier.StringRequest, resp *planmodifier.StringResponse) {
@@ -528,9 +429,6 @@ func (autoKeepsAllocated) PlanModifyString(_ context.Context, req planmodifier.S
 	}
 }
 
-// recordPkey fills a `pkey` an import left null with the one the platform
-// reports, when configuration does not set one. The first apply then leaves
-// state knowing it, and a later change to `pkey` replaces as usual.
 type recordPkey struct{ described }
 
 func (recordPkey) PlanModifyObject(ctx context.Context, req planmodifier.ObjectRequest, resp *planmodifier.ObjectResponse) {
@@ -550,16 +448,12 @@ func (recordPkey) PlanModifyObject(ctx context.Context, req planmodifier.ObjectR
 	resp.PlanValue = obj
 }
 
-// fabricChanged reports a switch to or from this fabric: the block is null on
-// one side, so there is nothing to compare.
 func fabricChanged(req planmodifier.ObjectRequest) bool {
 	return req.PlanValue.IsNull() || req.StateValue.IsNull() || req.PlanValue.IsUnknown()
 }
 
-// sameObject compares a planned block with the prior one. An attribute the
-// configuration leaves unset is still unknown here, because the block's own
-// modifiers run before its attributes' UseStateForUnknown, so it counts as
-// unchanged. An unknown the configuration set is a real change.
+// The block's modifiers run before its attributes' UseStateForUnknown, so an attribute the
+// configuration leaves unset is still unknown here and counts as unchanged.
 func sameObject(ctx context.Context, model any, req planmodifier.ObjectRequest, diags *diag.Diagnostics) bool {
 	got, d := types.ObjectValueFrom(ctx, req.StateValue.AttributeTypes(ctx), model)
 	diags.Append(d...)
@@ -599,9 +493,11 @@ func (r *networkResource) ModifyPlan(ctx context.Context, req resource.ModifyPla
 		return
 	}
 
-	// It compares resp.Plan, not req.Plan: a change to the provider's
-	// default_tags is in tags_all alone, and it's a PATCH like any other tag
-	// change.
+	if req.State.Raw.IsNull() && !resp.Plan.Raw.IsNull() {
+		resp.Diagnostics.Append(resp.Plan.SetAttribute(ctx, path.Root(nameClusterID), types.StringNull())...)
+		resp.Diagnostics.Append(resp.Plan.SetAttribute(ctx, path.Root("vpc"), types.StringNull())...)
+	}
+
 	planResume(ctx, req, resp)
 	planSettledState(ctx, networkStates.settle, req, resp)
 }
@@ -610,19 +506,11 @@ func (r *networkResource) Create(ctx context.Context, req resource.CreateRequest
 	defer recordOptIn(ctx, req.Plan, &resp.State, &resp.Diagnostics)
 	defer syncIdentity(ctx, r.meta, resp.Identity, &resp.Diagnostics, &resp.State)
 	var plan networkModel
-	resp.Diagnostics.Append(req.Plan.Get(ctx, &plan)...)
-	if resp.Diagnostics.HasError() {
-		return
-	}
-	target, ok := resolveScope(r.meta, plan.Region, plan.Project, &resp.Diagnostics)
+	ctx, cancel, target, ok := beginScoped(ctx, req.Plan.Get, timeouts.Value.Create, &resp.Diagnostics, r.meta, networkStates, &plan)
 	if !ok {
 		return
 	}
-	ctx, cancel := withTimeout(ctx, plan.Timeouts.Create, networkStates.timeout(r.meta.Wait), &resp.Diagnostics)
 	defer cancel()
-	if resp.Diagnostics.HasError() {
-		return
-	}
 
 	key := networkCreateKey(ctx, req.Config, plan.ID, &resp.Diagnostics)
 	if resp.Diagnostics.HasError() {
@@ -640,27 +528,23 @@ func (r *networkResource) Create(ctx context.Context, req resource.CreateRequest
 		importID:         scopedImportID(target),
 		lookupBeforeSend: key.durableToken,
 		send: func(ctx context.Context) createAnswer {
-			created, err := r.meta.Client.CreateNetworkWithResponse(ctx, target.region, target.project, body)
-			if err != nil {
-				return createAnswer{err: err}
-			}
-			// A 201 whose union does not decode still made the network
-			// it was sent, so its id is the one in the request.
-			view := networkIdentity(created.JSON201)
-			return createAnswer{resp: created.HTTPResponse, body: created.Body, id: view.id, uid: view.uid}
+			response, err := r.meta.Client.CreateNetworkWithResponse(ctx, target.region, target.project, body)
+			return createAnswerFrom(response, err, func(created *k0rdent.Network) (string, string) {
+				view := networkIdentity(created)
+				return view.id, view.uid
+			})
 		},
 		lookup: func(ctx context.Context, id string) createLookup {
-			got, response, body, err := r.getNetwork(ctx, target, id)
-			if err != nil {
-				return createLookup{err: err}
+			read := func(ctx context.Context) (*k0rdent.Network, *http.Response, []byte, error) {
+				return r.getNetwork(ctx, target, id)
 			}
-			return lookupFrom(response, body, got != nil, func() (string, string) {
-				view := networkIdentity(got)
+			return lookupCreate(ctx, read, func(found *k0rdent.Network) (string, string) {
+				view := networkIdentity(found)
 				return view.createProof(key, id), view.uid
 			})
 		},
 	}
-	created, found := createFinish[networkModel]{
+	createFinish[networkModel]{
 		operation: "createNetwork", target: target,
 		wait: func(ctx context.Context, id string) error {
 			return r.waitForSettled(ctx, target, id, networkProvisioning)
@@ -669,9 +553,6 @@ func (r *networkResource) Create(ctx context.Context, req resource.CreateRequest
 			return r.read(ctx, target, id, plan)
 		},
 	}.run(ctx, create, req.Plan, &resp.State, resp.Private, &resp.Diagnostics)
-	if found {
-		resp.Diagnostics.Append(recordUID(ctx, resp.Private, created.uid)...)
-	}
 }
 
 func networkCreateKey(ctx context.Context, config tfsdk.Config, id types.String, diags *diag.Diagnostics) createKey {
@@ -717,56 +598,35 @@ func (r *networkResource) Read(ctx context.Context, req resource.ReadRequest, re
 	r.ops().Read(ctx, req, resp)
 }
 
-// Update covers the three mutable fields. A fabric change replaces the network,
-// except for the equivalent values its replace rules let through, which only
-// need writing to state.
 func (r *networkResource) Update(ctx context.Context, req resource.UpdateRequest, resp *resource.UpdateResponse) {
 	defer syncIdentity(ctx, r.meta, resp.Identity, &resp.Diagnostics, &resp.State)
 	defer recordUpdatedOptIn(ctx, req, resp)
 	if onlyOptIn(req) {
 		return
 	}
-	var plan, state networkModel
-	resp.Diagnostics.Append(req.Plan.Get(ctx, &plan)...)
-	resp.Diagnostics.Append(req.State.Get(ctx, &state)...)
-	if resp.Diagnostics.HasError() {
-		return
-	}
-	target, ok := resolveScope(r.meta, state.Region, state.Project, &resp.Diagnostics)
+	o := r.ops()
+	update, ok := beginScopedUpdate(ctx, o, req, resp, networkProvisioning)
 	if !ok {
 		return
 	}
+	defer update.cancel()
+	ctx, plan, state, target := update.ctx, update.plan, update.prior, update.target
 	id := state.ID.ValueString()
-	if r.ops().resume(ctx, target, plan, state, networkProvisioning, req, resp) {
-		return
-	}
-	ctx, cancel := withTimeout(ctx, plan.Timeouts.Update, r.meta.Wait.Timeout, &resp.Diagnostics)
-	defer cancel()
-	if resp.Diagnostics.HasError() {
-		return
-	}
+	md, changed := update.metadata, update.changed
 
-	// An adopted fabric value or a new `timeouts` block reaches here with the
-	// metadata unchanged, and needs no request.
-	md, changed, diags := plan.metadata().patch(ctx, state.metadata())
-	resp.Diagnostics.Append(diags...)
-	if resp.Diagnostics.HasError() {
-		return
-	}
 	if changed {
 		if !r.patchNetworkMetadata(ctx, target, state, req.Private, md, &resp.Diagnostics) {
 			return
 		}
 	} else if state.State.ValueString() == creatingState {
-		// Imported mid-create with a fabric value to record: nothing to send,
-		// but the create is waited for, as a resume would.
+		// Imported mid-create with only a fabric value to record: nothing is sent, but the create is waited for.
 		if err := r.waitForSettled(ctx, target, id, networkProvisioning); err != nil {
 			addWaitError(&resp.Diagnostics, "The network did not finish provisioning", err)
 			return
 		}
 	}
 
-	r.ops().readBack(ctx, target, plan, state, "the network to settle", "The network did not settle after the change", resp)
+	o.readBack(ctx, target, plan, state, "the network to settle", "The network did not settle after the change", resp)
 }
 
 func (r *networkResource) patchNetworkMetadata(ctx context.Context, target clusterTarget, prior networkModel,
@@ -782,8 +642,7 @@ func (r *networkResource) patchNetworkMetadata(ctx context.Context, target clust
 		addAPIError(diags, "update the network", httpResp, respBody, err)
 		return false
 	}
-	// All three fabrics can report `updating`. A network already `failed` stays
-	// there through the PATCH, while a new failure reaches the waiter for its reason.
+	// The PATCH leaves a failed network failed, so only a new failure is waited on.
 	answer, err := networkViewOf(*updated.JSON200)
 	if err == nil && answer.state == string(k0rdent.NetworkEVPNStateFailed) &&
 		prior.State.ValueString() == string(k0rdent.NetworkEVPNStateFailed) {
@@ -796,7 +655,7 @@ func (r *networkResource) patchNetworkMetadata(ctx context.Context, target clust
 	return true
 }
 
-// A tag PATCH replaces the map. Keep the remote ownership tag without storing it in Terraform.
+// A tag PATCH replaces the map, so the create token tag is read back and sent with it.
 func (r *networkResource) keepNetworkCreateToken(ctx context.Context, target clusterTarget, id string,
 	private privateState, md *metadataFields, diags *diag.Diagnostics) bool {
 	if md.Tags == nil {
@@ -824,11 +683,7 @@ func (r *networkResource) keepNetworkCreateToken(ctx context.Context, target clu
 func (r *networkResource) Delete(ctx context.Context, req resource.DeleteRequest, resp *resource.DeleteResponse) {
 	r.ops().Delete(ctx, req, resp, func(t clusterTarget, at networkModel) func(context.Context) (*http.Response, []byte, error) {
 		return func(ctx context.Context) (*http.Response, []byte, error) {
-			deleted, err := r.meta.Client.DeleteNetworkWithResponse(ctx, t.region, t.project, at.ID.ValueString())
-			if err != nil {
-				return nil, nil, err
-			}
-			return deleted.HTTPResponse, deleted.Body, nil
+			return rawWriteResult(r.meta.Client.DeleteNetworkWithResponse(ctx, t.region, t.project, at.ID.ValueString()))
 		}
 	})
 }
@@ -854,7 +709,6 @@ func (r *networkResource) ImportState(ctx context.Context, req resource.ImportSt
 	}, req, resp)
 }
 
-// IdentitySchema is what an import block's `identity` takes.
 func (r *networkResource) IdentitySchema(_ context.Context, _ resource.IdentitySchemaRequest, resp *resource.IdentitySchemaResponse) {
 	resp.IdentitySchema = scopedIdentitySchema("id", "")
 }
@@ -890,23 +744,14 @@ func (r *networkResource) reader(target clusterTarget, id string) stateRead[netw
 }
 
 func (r *networkResource) getNetwork(ctx context.Context, target clusterTarget, id string) (*k0rdent.Network, *http.Response, []byte, error) {
-	got, err := r.meta.Client.GetNetworkWithResponse(ctx, target.region, target.project, id)
-	if err != nil {
-		return nil, nil, nil, err
-	}
-	return got.JSON200, got.HTTPResponse, got.Body, nil
+	return readJSON200(r.meta.Client.GetNetworkWithResponse(ctx, target.region, target.project, id))
 }
 
 var networkStates = stateKind[networkView]{
 	name:     nameNetwork,
 	resource: networkResourceSuffix,
-	// The contract's 409s on a network delete are a read-only network and
-	// one with subnets. Neither is a delete running, but the network reads
-	// `deleting` while one is, and only then is a 409 waited out.
 	deleting: string(k0rdent.NetworkEVPNStateDeleting),
-	// The contract doesn't say so, but the platform starts a delete only
-	// from `active` or `failed`, and refuses the rest with CONFLICT_IN_USE,
-	// so a network still being created or updated is waited out.
+	// The platform starts a delete only from active or failed, though the contract doesn't say so.
 	busy:  []string{string(k0rdent.NetworkEVPNStateCreating), string(k0rdent.NetworkEVPNStateUpdating)},
 	state: func(v networkView) (string, bool) { return v.state, v.state != "" },
 	detail: func(v networkView) string {
@@ -922,9 +767,7 @@ var networkStates = stateKind[networkView]{
 			string(k0rdent.NetworkEVPNStateFailed):   {verdict: failsTerminally, detail: true},
 		},
 	},
-	// A network is the exception: the contract does not promise it reads
-	// `deleting` as soon as the delete is accepted, so its prior state is
-	// tolerated for a while.
+	// The contract doesn't promise deleting as soon as a delete is accepted, so earlier states fail provisionally.
 	delete: stateTable{
 		missing: stateRule{verdict: keepWaiting},
 		states: map[string]stateRule{
@@ -937,9 +780,6 @@ var networkStates = stateKind[networkView]{
 	},
 }
 
-// networkView is the part of a Network that does not depend on which branch of
-// the union it is. Reading it once keeps every caller from repeating the
-// three-way switch.
 type networkView struct {
 	kind         string
 	id           string
@@ -965,53 +805,44 @@ func networkViewOf(n k0rdent.Network) (networkView, error) {
 		return networkView{}, fmt.Errorf("the network's `type` could not be read: %w", err)
 	}
 
+	var view networkView
 	switch kind {
 	case string(k0rdent.NetworkEVPNTypeEvpn):
-		v, err := n.AsNetworkEVPN()
-		if err != nil {
-			return networkView{}, err
-		}
-		return networkView{
+		v, asErr := n.AsNetworkEVPN()
+		view, err = networkView{
 			kind: kind, id: deref(v.Id), displayName: v.DisplayName, description: v.Description,
 			tags: v.Tags, selfLink: v.SelfLink, uid: uidOf(v.Uid), vpc: v.Vpc, clusterID: v.ClusterId,
 			state: stateString(v.State), stateMessage: v.StateMessage, stateReason: v.StateReason,
 			evpn: &v,
-		}, nil
+		}, asErr
 	case string(k0rdent.NetworkInfiniBandTypeInfiniband):
-		v, err := n.AsNetworkInfiniBand()
-		if err != nil {
-			return networkView{}, err
-		}
-		return networkView{
+		v, asErr := n.AsNetworkInfiniBand()
+		view, err = networkView{
 			kind: kind, id: deref(v.Id), displayName: v.DisplayName, description: v.Description,
 			tags: v.Tags, selfLink: v.SelfLink, uid: uidOf(v.Uid), vpc: v.Vpc, clusterID: v.ClusterId,
 			state: stateString(v.State), stateMessage: v.StateMessage, stateReason: v.StateReason,
 			ib: &v,
-		}, nil
+		}, asErr
 	case string(k0rdent.NetworkNVLinkTypeNvlink):
-		v, err := n.AsNetworkNVLink()
-		if err != nil {
-			return networkView{}, err
-		}
-		return networkView{
+		v, asErr := n.AsNetworkNVLink()
+		view, err = networkView{
 			kind: kind, id: deref(v.Id), displayName: v.DisplayName, description: v.Description,
 			tags: v.Tags, selfLink: v.SelfLink, uid: uidOf(v.Uid), vpc: v.Vpc, clusterID: v.ClusterId,
 			state: stateString(v.State), stateMessage: v.StateMessage, stateReason: v.StateReason,
 			nv: &v,
-		}, nil
+		}, asErr
 	default:
-		// The same reasoning as unknownStateError: a fourth branch upstream is
-		// a newer API, and guessing which of the three it resembles would put
-		// invented values in state.
-		return networkView{}, fmt.Errorf(
+		err = fmt.Errorf(
 			"the platform reports a network of type %q, which this provider does not recognise. "+
 				"Either the landscape is running a newer API than this provider was built against, "+
 				"or the value is a typo upstream", kind)
 	}
+	if err != nil {
+		return networkView{}, err
+	}
+	return view, nil
 }
 
-// networkCreateRequest builds the branch of the union the configuration chose.
-// ValidateConfig has already established that exactly one is set.
 func networkCreateRequest(ctx context.Context, plan networkModel, key createKey) (k0rdent.NetworkCreateRequest, diag.Diagnostics) {
 	var (
 		body  k0rdent.NetworkCreateRequest
@@ -1025,6 +856,10 @@ func networkCreateRequest(ctx context.Context, plan networkModel, key createKey)
 	}
 	tags := key.tagged(md.Tags)
 
+	var (
+		fabric string
+		err    error
+	)
 	switch {
 	case plan.EVPN != nil:
 		req := k0rdent.NetworkCreateRequestEVPN{
@@ -1036,23 +871,18 @@ func networkCreateRequest(ctx context.Context, plan networkModel, key createKey)
 			DhcpEnabled: optionalBool(plan.EVPN.DHCPEnabled),
 		}
 		req.Evpn.Type = k0rdent.NetworkCreateRequestEVPNEvpnType(plan.EVPN.ServiceType.ValueString())
-		if mtu := optionalInt(plan.EVPN.MTU); mtu != nil {
-			req.Mtu = mtu
-		}
-		if servers, d := optionalStringList(ctx, plan.EVPN.DNSServers); d.HasError() {
-			diags.Append(d...)
+		req.Mtu = optionalInt(plan.EVPN.MTU)
+		servers, dnsDiags := optionalStringList(ctx, plan.EVPN.DNSServers)
+		if dnsDiags.HasError() {
+			diags.Append(dnsDiags...)
 			return body, diags
-		} else if servers != nil {
-			req.DnsServers = servers
 		}
+		req.DnsServers = servers
 		if vlan := optionalString(plan.EVPN.VlanID); vlan != nil {
 			req.Vlan = zeroPtr(req.Vlan)
 			req.Vlan.Id = vlan
 		}
-		if err := body.FromNetworkCreateRequestEVPN(req); err != nil {
-			// Local: the provider could not encode its own request body, no call made.
-			diags.AddError("The EVPN network request could not be encoded", err.Error())
-		}
+		fabric, err = "EVPN", body.FromNetworkCreateRequestEVPN(req)
 
 	case plan.InfiniBand != nil:
 		req := k0rdent.NetworkCreateRequestInfiniBand{
@@ -1066,10 +896,7 @@ func networkCreateRequest(ctx context.Context, plan networkModel, key createKey)
 		req.Infiniband.Pkey = optionalString(plan.InfiniBand.Pkey)
 		req.Infiniband.Index0 = optionalBool(plan.InfiniBand.Index0)
 		req.Infiniband.IpOverIb = optionalBool(plan.InfiniBand.IPOverIB)
-		if err := body.FromNetworkCreateRequestInfiniBand(req); err != nil {
-			// Local: the provider could not encode its own request body, no call made.
-			diags.AddError("The InfiniBand network request could not be encoded", err.Error())
-		}
+		fabric, err = "InfiniBand", body.FromNetworkCreateRequestInfiniBand(req)
 
 	case plan.NVLink != nil:
 		req := k0rdent.NetworkCreateRequestNVLink{
@@ -1079,24 +906,21 @@ func networkCreateRequest(ctx context.Context, plan networkModel, key createKey)
 			Tags:        tags,
 			Type:        k0rdent.NetworkCreateRequestNVLinkTypeNvlink,
 		}
-		// `nvlink = {}` and no partition are the same request: the block is
-		// omitted so the fabric binds one, which is what the contract asks for.
+		// With no partition the block is omitted, which is how the contract asks the fabric to bind one.
 		if partition := optionalString(plan.NVLink.Partition); partition != nil {
 			req.Nvlink = zeroPtr(req.Nvlink)
 			req.Nvlink.Partition = partition
 		}
-		if err := body.FromNetworkCreateRequestNVLink(req); err != nil {
-			// Local: the provider could not encode its own request body, no call made.
-			diags.AddError("The NVLink network request could not be encoded", err.Error())
-		}
+		fabric, err = "NVLink", body.FromNetworkCreateRequestNVLink(req)
 
 	default:
-		// Local: unreachable given ValidateConfig, and said out loud rather
-		// than silently sending an empty union.
 		diags.AddError(
 			"A network reached create with no fabric",
 			"This is always a bug in the provider: ValidateConfig should have rejected it.",
 		)
+	}
+	if err != nil {
+		diags.AddError("The "+fabric+" network request could not be encoded", err.Error())
 	}
 
 	return body, diags
@@ -1107,7 +931,6 @@ func networkStateFrom(ctx context.Context, n k0rdent.Network, prior networkModel
 
 	view, err := networkViewOf(n)
 	if err != nil {
-		// Local: the provider could not decode a body it received.
 		diags.AddError("The network could not be read", redactDiagnosticText(err.Error()))
 		return networkModel{}, diags
 	}
@@ -1165,10 +988,7 @@ func networkStateFrom(ctx context.Context, n k0rdent.Network, prior networkModel
 			// Null when absent: the fabric's default for an unset value is on.
 			IPOverIB: boolOrNull(view.ib.Infiniband.IpOverIb),
 		}
-		// NICo ignores a requested PKey and answers with the partition's own,
-		// so a configured value has to survive the read or every plan against a
-		// NICo landscape proposes replacing the network. An import has nothing
-		// to keep and records none: see infinibandRequiresReplace.
+		// The nico backend answers the partition's own PKey whatever was asked, so the configured one is kept.
 		i.Pkey = types.StringNull()
 		if prior.InfiniBand != nil {
 			i.Pkey = prior.InfiniBand.Pkey
@@ -1193,18 +1013,12 @@ func listNetworks(ctx context.Context, meta *Meta, target clusterTarget, diags *
 	return listByOffset(diags, "networks", networkKey, func(offset, limit int32) (page[k0rdent.Network], error) {
 		got, err := meta.Client.ListNetworksWithResponse(ctx, target.region, target.project,
 			&k0rdent.ListNetworksParams{Offset: &offset, Limit: &limit})
-		if err != nil {
-			return page[k0rdent.Network]{}, err
-		}
-		if got.JSON200 == nil {
-			return page[k0rdent.Network]{}, unreadPage(got.HTTPResponse, got.Body)
-		}
-		return page[k0rdent.Network]{items: got.JSON200.Networks, total: got.JSON200.TotalCount}, nil
+		return listPageFromResponse(got, err, func(payload *k0rdent.NetworkPage) page[k0rdent.Network] {
+			return page[k0rdent.Network]{items: payload.Networks, total: payload.TotalCount}
+		})
 	})
 }
 
-// networkKey is a network's id for listByOffset, or "" for one whose type this
-// provider can't read, which the caller then reports.
 func networkKey(n k0rdent.Network) string {
 	view, err := networkViewOf(n)
 	if err != nil {

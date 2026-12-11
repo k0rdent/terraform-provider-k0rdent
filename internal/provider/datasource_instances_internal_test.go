@@ -12,8 +12,6 @@ import (
 	"github.com/hashicorp/terraform-plugin-go/tftypes"
 )
 
-// oneInstance is a host with one interface on each fabric, as the contract
-// reports them: a MAC address on Ethernet and a GUID on InfiniBand.
 var oneInstance = map[string]any{
 	"id": "inst-0000000000000000000000000000000b", "uid": "00000000-0000-4000-8000-00000000000b",
 	"instanceGroupId": "trainers", "nodePool": "gpu", "serverSlug": "srv-b", "hostname": "srv-b",
@@ -25,8 +23,6 @@ var oneInstance = map[string]any{
 	},
 }
 
-// The two interface identifiers land where a file store grant reads them, and
-// the filters reach the request.
 func TestInstancesCarryEachInterfaceIdentifier(t *testing.T) {
 	var query string
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -64,15 +60,11 @@ func TestInstancesCarryEachInterfaceIdentifier(t *testing.T) {
 	if ib.GUID.ValueString() != "0x0002c90300a1b2c3" || !ib.MacAddress.IsNull() {
 		t.Errorf("the InfiniBand interface read as %+v", ib)
 	}
-	// A host with nothing provisioned has no interfaces, which is an empty
-	// list rather than a null a `for` expression would fail on.
 	if a := got.Instances[0]; a.NetworkInterfaces == nil || len(a.NetworkInterfaces) != 0 {
 		t.Errorf("instance a interfaces read as %v, want an empty list", a.NetworkInterfaces)
 	}
 }
 
-// A singular read that names something absent is an error, not an empty
-// state: the configuration that named it is wrong.
 func TestTheSingularReadsFailOnA404(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		writeTestJSON(t, w, http.StatusNotFound, map[string]any{
@@ -93,7 +85,6 @@ func TestTheSingularReadsFailOnA404(t *testing.T) {
 	}
 }
 
-// The singular instance reads the same fields a row of the list does.
 func TestTheInstanceDataSourceReadsOneHost(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if !strings.HasSuffix(r.URL.Path, "/compute/instances/inst-0000000000000000000000000000000b") {

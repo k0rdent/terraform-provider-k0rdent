@@ -190,7 +190,10 @@ var specBindings = func() map[string]specBinding {
 		b["createNetwork "+at+"type"] = notConfigurable(discriminator)
 	}
 	b["createNetwork body|oneOf0.evpn.type"] = onResource(network, "evpn.service_type", asValue)
-	b["createNetwork body|oneOf0.vlan.id"] = onResource(network, "evpn.vlan_id", asValue)
+	vlan := onResource(network, "evpn.vlan_id", asValue)
+	vlan.stricter = "the API enforces the 802.1Q range of 1 through 4094 beyond the digit pattern"
+	vlan.accepts = []string{"auto", "1", "4094"}
+	b["createNetwork body|oneOf0.vlan.id"] = vlan
 	b["createNetwork body|oneOf0.mtu"] = onResource(network, "evpn.mtu", asValue)
 	b["createNetwork body|oneOf1.infiniband.pkey"] = onResource(network, "infiniband.pkey", asValue)
 	b["createNetwork body|oneOf1.infiniband.partition"] = onResource(network, "infiniband.partition", asValue)
@@ -517,6 +520,25 @@ func TestEverySpecConstraintIsCheckedAtPlanTime(t *testing.T) {
 	for key := range specBindings {
 		if !used[key] {
 			t.Errorf("specBindings has %q, which the contract no longer constrains in an operation the provider calls", key)
+		}
+	}
+}
+
+func TestEVPNVLANRangeIsCheckedAtPlanTime(t *testing.T) {
+	attr := registeredAttributes(t)["resource "+ResourceName(networkResourceSuffix)+".evpn.vlan_id"]
+	for _, check := range []struct {
+		value string
+		valid bool
+	}{
+		{"auto", true}, {"1", true}, {"4094", true},
+		{"0", false}, {"01", false}, {"4095", false}, {"9999", false},
+	} {
+		got, err := runValidators(attr, specBinding{}, probe{kind: "string", str: check.value})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got != check.valid {
+			t.Errorf("EVPN VLAN %q accepted = %t, want %t", check.value, got, check.valid)
 		}
 	}
 }

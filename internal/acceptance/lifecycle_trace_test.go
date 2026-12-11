@@ -26,6 +26,8 @@ import (
 
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/provider"
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/testmatrix"
+
+	"github.com/k0rdent/terraform-provider-k0rdent/internal/testwait"
 )
 
 // The lifecycle trace harness. Each scenario drives the real CLI against the
@@ -257,18 +259,15 @@ func (tr *lifecycleTrace) runWith(started func(*exec.Cmd), args ...string) int {
 // signalAfter waits for the proxy to record the request before signalling Terraform.
 func (tr *lifecycleTrace) signalAfter(prefix string, signal os.Signal) func(*exec.Cmd) {
 	return func(cmd *exec.Cmd) {
-		deadline := time.Now().Add(time.Minute)
-		for time.Now().Before(deadline) {
+		if testwait.Within(tr.t.Context(), time.Minute, 5*time.Millisecond, func() bool {
 			tr.mu.Lock()
-			seen := slices.ContainsFunc(tr.requests, func(l string) bool { return strings.HasPrefix(l, prefix) })
-			tr.mu.Unlock()
-			if seen {
-				if err := cmd.Process.Signal(signal); err != nil {
-					tr.t.Error(err)
-				}
-				return
+			defer tr.mu.Unlock()
+			return slices.ContainsFunc(tr.requests, func(l string) bool { return strings.HasPrefix(l, prefix) })
+		}) {
+			if err := cmd.Process.Signal(signal); err != nil {
+				tr.t.Error(err)
 			}
-			time.Sleep(5 * time.Millisecond)
+			return
 		}
 		tr.t.Errorf("never saw %q", prefix)
 		if err := cmd.Process.Kill(); err != nil {

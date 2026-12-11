@@ -153,45 +153,40 @@ func (e *APIError) decode(body []byte) Envelope {
 		return EnvelopeNone
 	}
 
-	// The contract shape, via the generated envelope type.
+	// encoding/json does not enforce required fields. The contract envelope
+	// is present only if it carried at least one of its defined values.
 	var contract Error
-	if err := json.Unmarshal(body, &contract); err == nil {
-		inner := contract.Error
-		// encoding/json does not enforce `required`, so a gateway body
-		// unmarshals into this struct as all-zero. Treat the envelope as
-		// present only if it carried something.
-		if inner.Code != 0 || inner.Message != "" || inner.Reason != nil ||
-			inner.RequestId != nil || inner.Details != nil {
-			e.Code = inner.Code
-			e.Message = inner.Message
-			if inner.Reason != nil {
-				e.Reason = *inner.Reason
-			}
-			if inner.RequestId != nil {
-				e.RequestID = *inner.RequestId
-			}
-			if inner.Details != nil {
-				e.Details = detailMaps(*inner.Details)
-			}
-			return EnvelopeContract
+	inner := &contract.Error
+	if err := json.Unmarshal(body, &contract); err == nil &&
+		(inner.Code != 0 || inner.Message != "" || inner.Reason != nil ||
+			inner.RequestId != nil || inner.Details != nil) {
+		e.Code, e.Message = inner.Code, inner.Message
+		if inner.Reason != nil {
+			e.Reason = *inner.Reason
 		}
+		if inner.RequestId != nil {
+			e.RequestID = *inner.RequestId
+		}
+		if inner.Details != nil {
+			e.Details = detailMaps(*inner.Details)
+		}
+		return EnvelopeContract
 	}
 
-	// The gateway shape. Decoded as a map rather than a struct: it is not in
-	// the contract, so there is no generated type for it and D1 does not
-	// allow inventing one.
+	// The gateway envelope is outside the contract and has no generated type.
 	var loose map[string]any
-	if err := json.Unmarshal(body, &loose); err == nil {
-		if msg, ok := loose["message"].(string); ok && msg != "" {
-			e.Message = msg
-			if id, ok := loose["requestId"].(string); ok {
-				e.RequestID = id
-			}
-			return EnvelopeGateway
-		}
+	if err := json.Unmarshal(body, &loose); err != nil {
+		return EnvelopeNone
 	}
-
-	return EnvelopeNone
+	message, ok := loose["message"].(string)
+	if !ok || message == "" {
+		return EnvelopeNone
+	}
+	e.Message = message
+	if id, ok := loose["requestId"].(string); ok {
+		e.RequestID = id
+	}
+	return EnvelopeGateway
 }
 
 // detailMaps re-encodes the generated detail entries as maps. An entry that
@@ -249,6 +244,11 @@ func (e *APIError) DetailReasons() []string {
 // says is not the service's answer about the resource.
 func (e *APIError) FromService() bool {
 	return e.Envelope == EnvelopeContract
+}
+
+// IsServiceNotFound reports whether the service itself ruled an object missing.
+func (e *APIError) IsServiceNotFound() bool {
+	return e != nil && e.StatusCode == http.StatusNotFound && e.FromService()
 }
 
 // HasReason reports whether reason appears as the top-level `error.reason` or

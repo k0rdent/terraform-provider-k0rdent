@@ -127,8 +127,6 @@ func TestClusterDataLeavesWhatIsAbsentNull(t *testing.T) {
 	}
 }
 
-// A progress block only arrives with includeStages, and an operation without
-// one must not read as 0% done.
 func TestClusterDataOperationWithoutProgressIsNotZeroPercent(t *testing.T) {
 	data := filledCluster(t, `{"id":"c","uid":"00000000-0000-4000-8000-000000000001","selfLink":"/c",
 		"nodePools":[],"securityGroups":[],

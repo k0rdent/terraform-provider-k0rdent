@@ -17,9 +17,6 @@ var (
 
 func newInstanceDataSource() datasource.DataSource { return &instanceDataSource{} }
 
-// instanceDataSource reads one instance by id, through getInstance. It carries
-// exactly what one row of `instances` carries, from the same mapping, so the
-// two cannot describe a host differently.
 type instanceDataSource struct{ meta *Meta }
 
 type instanceDataSourceModel struct {
@@ -77,7 +74,6 @@ func (d *instanceDataSource) Read(ctx context.Context, req datasource.ReadReques
 
 	id := data.ID
 	data.instanceEntryModel = instanceEntryOf(*got.JSON200)
-	// The id is the one asked for, should the response leave it out.
 	if data.ID.IsNull() {
 		data.ID = id
 	}

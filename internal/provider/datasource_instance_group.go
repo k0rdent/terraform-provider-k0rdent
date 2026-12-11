@@ -19,14 +19,6 @@ var (
 
 func newInstanceGroupDataSource() datasource.DataSource { return &instanceGroupDataSource{} }
 
-// instanceGroupDataSource reads a group of bare hosts this configuration does
-// not manage. See the cluster data source for why a read-only form carries
-// more than its resource does.
-//
-// It carries the group's SSH access list, the same shape the resource takes.
-// Those are the public keys and usernames the group was created with, never a
-// private key, and the resource already holds them in state. Here they let a
-// configuration that reads a group another one owns see who can log in.
 type instanceGroupDataSource struct{ meta *Meta }
 
 type instanceGroupDataSourceModel struct {

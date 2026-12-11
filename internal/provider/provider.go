@@ -28,23 +28,15 @@ var (
 	_ provider.ProviderWithActions            = (*aiProvider)(nil)
 )
 
-// Unexported because the framework only sees it through New, and named for the
-// product rather than the Terraform type name so a rename does not reach it.
 type aiProvider struct {
-	// Stamped at build time, and reported in the user agent the client sends.
 	version string
 
-	// Tests replace it, which is why it's a field rather than a second public
-	// constructor.
 	lookupEnv func(string) string
 
-	// default_tags as Configure resolved the block, for this provider's resources'
-	// plan modifiers. See providerDefaults.
 	defaults     *providerDefaults
 	defaultsOnce sync.Once
 }
 
-// Made on first use so a provider built in a test without New has one too.
 func (p *aiProvider) sharedDefaults() *providerDefaults {
 	p.defaultsOnce.Do(func() { p.defaults = &providerDefaults{} })
 	return p.defaults
@@ -57,23 +49,17 @@ func (p *aiProvider) getenv() func(string) string {
 	return os.Getenv
 }
 
-// New returns the constructor Terraform's plugin server expects.
 func New(version string) func() provider.Provider {
 	return func() provider.Provider {
 		return &aiProvider{version: version}
 	}
 }
 
-// Metadata reports the type name from a single constant (names.go), since this
-// decides what users write in `required_providers` and what every resource name
-// starts with.
 func (p *aiProvider) Metadata(_ context.Context, _ provider.MetadataRequest, resp *provider.MetadataResponse) {
 	resp.TypeName = ProviderTypeName
 	resp.Version = p.version
 }
 
-// fallsBack says an attribute falls back to the variable named by suffix,
-// then to def unless def is empty, as one clause of its description.
 func fallsBack(suffix, def string) string {
 	clause := "Falls back to the `" + EnvVar(suffix) + "` environment variable"
 	if def != "" {
@@ -82,20 +68,6 @@ func fallsBack(suffix, def string) string {
 	return clause
 }
 
-// Schema declares the provider-level configuration block.
-//
-// Region and project are URL path segments; organization is neither, and is omitted
-// because the caller never sends it: the gateway resolves the owning organization
-// from the membership tree in the validated token, stripping any `x-k0r-*` header a
-// client sets.
-//
-// Credentials have no attribute at all, since `Sensitive: true` controls display
-// and not persistence. Reading them from the environment keeps the secret out of a
-// `.tf` file and out of a plan saved by `terraform plan -out`, at the cost of not
-// being wireable from a variable or a vault data source:
-//
-//	<PREFIX>_CLIENT_ID + <PREFIX>_CLIENT_SECRET   service account (supported)
-//	<PREFIX>_API_KEY                              API key (discouraged)
 func (p *aiProvider) Schema(_ context.Context, _ provider.SchemaRequest, resp *provider.SchemaResponse) {
 	resp.Schema = schema.Schema{
 		MarkdownDescription: "Manages k0rdent AI infrastructure through the k0rdent AI API.\n\n" +
@@ -183,18 +155,10 @@ func (p *aiProvider) Schema(_ context.Context, _ provider.SchemaRequest, resp *p
 	}
 }
 
-// Configure resolves the provider block against the environment, builds the
-// generated client once, and hands it to resources and data sources.
-//
-// Nothing else: ADR D4 keeps waiting, polling, retrying and collapsed 404s out of
-// the client, and the transport already holds the token and shares one mint, so
-// there is no token handling here either.
 func (p *aiProvider) Configure(ctx context.Context, req provider.ConfigureRequest, resp *provider.ConfigureResponse) {
 	var block providerBlock
 
-	// A null configuration object is not a block with null attributes: decoding it
-	// produces the framework's "always an error in the provider" diagnostic, which
-	// tells the user to report a bug.
+	// Decoding a null configuration object itself produces a framework error.
 	if !req.Config.Raw.IsNull() {
 		resp.Diagnostics.Append(req.Config.Get(ctx, &block)...)
 		if resp.Diagnostics.HasError() {
@@ -216,7 +180,6 @@ func (p *aiProvider) Configure(ctx context.Context, req provider.ConfigureReques
 
 	meta, err := newMeta(settings, UserAgent(p.version, req.TerraformVersion, getenv(appendUserAgentEnv)))
 	if err != nil {
-		// Local: nothing has been sent yet, so there is no upstream code.
 		resp.Diagnostics.AddError(
 			"Could not build the API client",
 			fmt.Sprintf("Endpoint %q: %s", settings.Endpoint, err),
@@ -224,8 +187,6 @@ func (p *aiProvider) Configure(ctx context.Context, req provider.ConfigureReques
 		return
 	}
 
-	// An unknown here is allowed, and leaves each resource's tags_all unknown until
-	// apply rather than failing the plan.
 	meta.DefaultTags, diags = defaultTagsFrom(ctx, block.DefaultTags)
 	resp.Diagnostics.Append(diags...)
 	if resp.Diagnostics.HasError() {
@@ -240,8 +201,6 @@ func (p *aiProvider) Configure(ctx context.Context, req provider.ConfigureReques
 	resp.ActionData = meta
 }
 
-// providerBlock mirrors the schema. A Terraform configuration model, not an API
-// type, so ADR D1 does not reach it.
 type providerBlock struct {
 	Endpoint         types.String `tfsdk:"endpoint"`
 	Region           types.String `tfsdk:"region"`
@@ -253,13 +212,6 @@ type providerBlock struct {
 	DeleteNonemptyProjects types.Bool `tfsdk:"delete_nonempty_projects"`
 }
 
-// values flattens the block to plain strings, reporting any attribute whose value
-// is not known yet.
-//
-// An unknown means a reference to something that does not exist until apply, where
-// Terraform's own message is generic: naming the attribute and the environment
-// variable that sidesteps it is the difference between a one-minute fix and a
-// bisect.
 func (b providerBlock) values(diags *diag.Diagnostics) (blockValues, bool) {
 	unknown := func(name, envSuffix string, v interface{ IsUnknown() bool }) bool {
 		if !v.IsUnknown() {
@@ -299,10 +251,6 @@ func (b providerBlock) values(diags *diag.Diagnostics) (blockValues, bool) {
 	}, true
 }
 
-// Resources returns every managed resource.
-//
-// Each entry's Metadata names itself with ResourceName("<suffix>"), never a literal,
-// which is the rule the name audit enforces.
 func (p *aiProvider) Resources(_ context.Context) []func() resource.Resource {
 	return []func() resource.Resource{
 		newClusterResource,
@@ -318,25 +266,16 @@ func (p *aiProvider) Resources(_ context.Context) []func() resource.Resource {
 	}
 }
 
-// EphemeralResources returns every ephemeral resource. Secret-bearing surfaces
-// live here: nothing in this list is written to state.
 func (p *aiProvider) EphemeralResources(_ context.Context) []func() ephemeral.EphemeralResource {
 	return []func() ephemeral.EphemeralResource{
 		newClusterKubeconfigEphemeral,
 	}
 }
 
-// ListResources returns every list resource, one for each managed resource whose
-// platform type has a list operation a tenant can call. Each shares its managed
-// resource's name, which is how Terraform pairs a `list` block's results with the
-// resource and identity schemas.
 func (p *aiProvider) ListResources(_ context.Context) []func() list.ListResource {
 	return listResources()
 }
 
-// Actions returns every action. One runs only when a configuration invokes it, or
-// binds it with `action_trigger`, which is what makes it the place for a side
-// effect such as cancelling an operation. Needs Terraform 1.14.
 func (p *aiProvider) Actions(_ context.Context) []func() action.Action {
 	return []func() action.Action{
 		newClusterCancelOperationAction,
@@ -344,7 +283,6 @@ func (p *aiProvider) Actions(_ context.Context) []func() action.Action {
 	}
 }
 
-// DataSources returns every data source.
 func (p *aiProvider) DataSources(_ context.Context) []func() datasource.DataSource {
 	return []func() datasource.DataSource{
 		newRegionsDataSource,
@@ -390,31 +328,17 @@ func (p *aiProvider) DataSources(_ context.Context) []func() datasource.DataSour
 	}
 }
 
-// newMeta builds the client from resolved settings.
-//
-// It makes no API call: a probe here would turn every `terraform plan` into a network
-// round trip and a mint, and would spend one of the ten mints a credential is allowed
-// per minute before any resource has asked for anything.
 func newMeta(s Settings, userAgent string) (*Meta, error) {
-	// Outermost, so a 409 it reads is the final answer after any retry. It names
-	// a refused project's region, through the client it's part of.
 	mismatch := &regionMismatchTransport{}
 	client, err := k0rdent.New(s.Endpoint,
 		k0rdent.WithCredential(s.Credential.build()),
-		// The order is load-bearing: rate limit handling is outermost so a retried
-		// request is logged as the separate request it is.
+		// Keep rate limiting outside request logging so each retry is logged.
 		k0rdent.WithTransport(mismatch),
-		// Terraform, the provider and their versions, on every request including the
-		// mint. Version skew between a pinned provider and a moving platform is normal
-		// here, so a server-side log saying which provider version sent a request is
-		// worth one header.
 		k0rdent.WithUserAgent(userAgent),
 	)
 	if err != nil {
 		return nil, err
 	}
-	// One pool per configured provider, cloned rather than shared. See
-	// NewPlatformTransport.
 	retry := newRateLimitTransport(loggingTransport{base: NewPlatformTransport()})
 	retry.stampWith(client)
 	mismatch.next = retry

@@ -1,4 +1,3 @@
-// Command repoaudit runs the pinned repository security audits.
 package main
 
 import (

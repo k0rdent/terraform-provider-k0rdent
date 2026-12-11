@@ -1,30 +1,3 @@
-// fakedrift checks that the fake answers in the same shape as the real API.
-//
-// The acceptance tests run against internal/tools/fakeapi, so a field the real
-// API answers and the fake doesn't is a field no test ever reads. That is how
-// an import of SSH users passed every test and failed on the real API: the
-// fake echoed the keys it was sent, and the API answered references to them.
-//
-//	fakedrift record -upstream URL -listen ADDR -out FILE
-//	    a reverse proxy to URL that appends one line per answer to FILE: the
-//	    method, the path, the status, and the shape of the request and the
-//	    response bodies. A shape is every field's path and JSON type, never a
-//	    value, so no token, key or name lands in FILE. It prints its URL on
-//	    the first line of stdout once it's listening.
-//
-//	fakedrift compare -spec openapi.yaml -fake FILE -real FILE -landscape KIND
-//	               [-accepted FILE]
-//	    groups both recordings by operation (method, the spec's path template,
-//	    status) and, for every operation both recorded, lists the fields only
-//	    one side answered and the fields whose types differ. A line of the
-//	    accepted file (JSON, see acceptedDiff) excuses one difference. Exit 1
-//	    while any difference is unexcused. The landscape says which run's real
-//	    recording it judges, kind or hardware, and an accepted line for the
-//	    other landscape is neither matched nor stale.
-//
-// A field only one side answered can be data, not drift: an optional field the
-// fake's fixtures never set. The accepted file says which, with a reason, so
-// every difference is either fixed in the fake or written down.
 package main
 
 import (
@@ -35,12 +8,14 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"maps"
 	"net"
 	"net/http"
 	"net/http/httputil"
 	"net/url"
 	"os"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -74,7 +49,6 @@ func main() {
 	}
 }
 
-// exchange is one recorded answer.
 type exchange struct {
 	Method   string   `json:"method"`
 	Path     string   `json:"path"`
@@ -123,9 +97,6 @@ func record(args []string) error {
 	return http.Serve(ln, recorder(target, write))
 }
 
-// recorder is a reverse proxy to target that hands write each answer's shape,
-// beside the shape of the request that got it. An answer write can't record
-// fails the request, so a run never compares a recording with holes in it.
 func recorder(target *url.URL, write func(exchange) error) http.Handler {
 	proxy := httputil.NewSingleHostReverseProxy(target)
 	proxy.ModifyResponse = func(resp *http.Response) error {
@@ -145,8 +116,6 @@ func recorder(target *url.URL, write func(exchange) error) http.Handler {
 		return nil
 	}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		// The request body is read here, before the proxy sends it on, so its
-		// shape can sit beside the answer's.
 		if r.Body != nil {
 			sent, err := io.ReadAll(r.Body)
 			_ = r.Body.Close()
@@ -162,15 +131,12 @@ func recorder(target *url.URL, write func(exchange) error) http.Handler {
 	})
 }
 
-// sentKey carries a request's body to the answer it gets.
 type sentKey struct{}
 
 func contextWith(r *http.Request, sent []byte) context.Context {
 	return context.WithValue(r.Context(), sentKey{}, sent)
 }
 
-// shapeOf is every field of a JSON body as "path type", sorted, with an
-// array's elements merged under "path[]". A body that isn't JSON has no shape.
 func shapeOf(body []byte) []string {
 	if len(bytes.TrimSpace(body)) == 0 {
 		return nil
@@ -218,14 +184,6 @@ func sorted(set map[string]bool) []string {
 	return out
 }
 
-// acceptedDiff excuses one difference: the operation, the field's path, and
-// which side alone answers it ("fake", "real") or "type" for a type that
-// differs. A field ending in "*" excuses every field under that prefix, for a
-// subtree the fake leaves out on purpose. Landscape, when set, is the one run
-// whose real recording shows the difference, kind or hardware; a line without
-// one applies to every landscape. Reason says why it's data rather
-// than drift. A line that excuses nothing fails the compare, so the file can't
-// keep excuses for differences that are gone.
 type acceptedDiff struct {
 	Operation string `json:"operation"`
 	Field     string `json:"field"`
@@ -235,9 +193,6 @@ type acceptedDiff struct {
 	used      bool
 }
 
-// appliesTo says whether the entry is judged in landscape, the one whose real
-// recording compare was pointed at: an entry without a landscape applies to
-// every one, and an entry for another landscape is neither matched nor stale.
 func (a *acceptedDiff) appliesTo(landscape string) bool {
 	return a.Landscape == "" || a.Landscape == landscape
 }
@@ -284,76 +239,103 @@ func compare(args []string, stdout io.Writer) (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	var accepted []acceptedDiff
-	if *acceptedFile != "" {
-		raw, err := os.ReadFile(*acceptedFile)
-		if err != nil {
-			return false, err
-		}
-		if err := json.Unmarshal(raw, &accepted); err != nil {
-			return false, fmt.Errorf("%s: %w", *acceptedFile, err)
-		}
-		for _, a := range accepted {
-			if a.Reason == "" {
-				return false, fmt.Errorf("%s: %s %s has no reason", *acceptedFile, a.Operation, a.Field)
-			}
-			switch a.Landscape {
-			case "", "kind", "hardware":
-			default:
-				return false, fmt.Errorf("%s: %s %s names landscape %q, and the landscapes are kind and hardware", *acceptedFile, a.Operation, a.Field, a.Landscape)
-			}
-			if a.Landscape != "" && *landscape == "" {
-				return false, fmt.Errorf("%s: %s %s is for the %s landscape, so compare needs -landscape kind or hardware to judge it", *acceptedFile, a.Operation, a.Field, a.Landscape)
-			}
-		}
+	accepted, err := readAccepted(*acceptedFile, *landscape)
+	if err != nil {
+		return false, err
 	}
-	excusedBy := func(op string, d difference) bool {
-		for i := range accepted {
-			if accepted[i].excuses(op, d, *landscape) {
-				accepted[i].used = true
-				return true
-			}
-		}
-		return false
-	}
+	return compareRecordings(w, fake, actual, accepted, *landscape, *partial)
+}
 
-	ops := map[string]bool{}
-	for op := range fake {
-		ops[op] = true
+func readAccepted(file, landscape string) ([]acceptedDiff, error) {
+	if file == "" {
+		return nil, nil
 	}
-	for op := range actual {
-		ops[op] = true
+	raw, err := os.ReadFile(file)
+	if err != nil {
+		return nil, err
 	}
-	var compared, onlyFake, onlyReal []string
-	unexcused, excused := 0, 0
-	for _, op := range sorted(ops) {
+	var accepted []acceptedDiff
+	if err := json.Unmarshal(raw, &accepted); err != nil {
+		return nil, fmt.Errorf("%s: %w", file, err)
+	}
+	for _, a := range accepted {
+		switch {
+		case a.Reason == "":
+			return nil, fmt.Errorf("%s: %s %s has no reason", file, a.Operation, a.Field)
+		case a.Landscape != "" && a.Landscape != "kind" && a.Landscape != "hardware":
+			return nil, fmt.Errorf("%s: %s %s names landscape %q, and the landscapes are kind and hardware", file, a.Operation, a.Field, a.Landscape)
+		case a.Landscape != "" && landscape == "":
+			return nil, fmt.Errorf("%s: %s %s is for the %s landscape, so compare needs -landscape kind or hardware to judge it", file, a.Operation, a.Field, a.Landscape)
+		}
+	}
+	return accepted, nil
+}
+
+func compareRecordings(w *cliout.Writer, fake, actual map[string]fields, accepted []acceptedDiff, landscape string, partial bool) (bool, error) {
+	counts := compareOperations(w, fake, actual, accepted, landscape)
+	stale, unseen := unusedAcceptances(w, accepted, landscape, partial)
+	w.Printf("\n%d operations compared, %d unexcused differences, %d accepted, %d stale accepted lines", counts.compared, counts.unexcused, counts.excused, stale)
+	if partial {
+		w.Printf(", %d not seen", unseen)
+	}
+	w.Println()
+	if len(counts.onlyReal) > 0 {
+		w.Printf("recorded on the real API only, so not compared:\n  %s\n", strings.Join(counts.onlyReal, "\n  "))
+	}
+	if len(counts.onlyFake) > 0 {
+		w.Printf("recorded on the fake only, so not compared:\n  %s\n", strings.Join(counts.onlyFake, "\n  "))
+	}
+	return counts.unexcused == 0 && stale == 0, w.Err()
+}
+
+type comparison struct {
+	onlyFake, onlyReal           []string
+	compared, unexcused, excused int
+}
+
+func compareOperations(w *cliout.Writer, fake, actual map[string]fields, accepted []acceptedDiff, landscape string) comparison {
+	var counts comparison
+	for _, op := range mergedKeys(fake, actual) {
 		f, inFake := fake[op]
 		r, inReal := actual[op]
 		switch {
 		case !inReal:
-			onlyFake = append(onlyFake, op)
+			counts.onlyFake = append(counts.onlyFake, op)
 			continue
 		case !inFake:
-			onlyReal = append(onlyReal, op)
+			counts.onlyReal = append(counts.onlyReal, op)
 			continue
 		}
-		compared = append(compared, op)
+		counts.compared++
 		for _, d := range diff(f, r) {
-			if excusedBy(op, d) {
-				excused++
+			if excusedBy(accepted, op, d, landscape) {
+				counts.excused++
 				continue
 			}
-			unexcused++
+			counts.unexcused++
 			w.Printf("%s\n  %s: %s\n", op, d.field, d.what)
 		}
 	}
+	return counts
+}
+
+func excusedBy(accepted []acceptedDiff, op string, d difference, landscape string) bool {
+	for i := range accepted {
+		if accepted[i].excuses(op, d, landscape) {
+			accepted[i].used = true
+			return true
+		}
+	}
+	return false
+}
+
+func unusedAcceptances(w *cliout.Writer, accepted []acceptedDiff, landscape string, partial bool) (int, int) {
 	stale, unseen := 0, 0
 	for _, a := range accepted {
 		switch {
 		case a.used:
-		case !a.appliesTo(*landscape):
-			// The other landscape's run keeps this line current.
-		case *partial:
+		case !a.appliesTo(landscape):
+		case partial:
 			unseen++
 			w.Printf("not seen in this partial run: %s %s (%s)\n", a.Operation, a.Field, a.Side)
 		default:
@@ -361,36 +343,17 @@ func compare(args []string, stdout io.Writer) (bool, error) {
 			w.Printf("accepted, but no longer differs: %s %s (%s)\n", a.Operation, a.Field, a.Side)
 		}
 	}
-	w.Printf("\n%d operations compared, %d unexcused differences, %d accepted, %d stale accepted lines", len(compared), unexcused, excused, stale)
-	if *partial {
-		w.Printf(", %d not seen", unseen)
-	}
-	w.Println()
-	if len(onlyReal) > 0 {
-		w.Printf("recorded on the real API only, so not compared:\n  %s\n", strings.Join(onlyReal, "\n  "))
-	}
-	if len(onlyFake) > 0 {
-		w.Printf("recorded on the fake only, so not compared:\n  %s\n", strings.Join(onlyFake, "\n  "))
-	}
-	return unexcused == 0 && stale == 0, w.Err()
+
+	return stale, unseen
 }
 
-// fields is one operation's request and response fields, each with the JSON
-// types seen at it.
 type fields map[string]map[string]bool
 
 type difference struct{ field, side, what string }
 
 func diff(fake, actual fields) []difference {
-	all := map[string]bool{}
-	for k := range fake {
-		all[k] = true
-	}
-	for k := range actual {
-		all[k] = true
-	}
 	var out []difference
-	for _, field := range sorted(all) {
+	for _, field := range mergedKeys(fake, actual) {
 		ft, rt := fake[field], actual[field]
 		switch {
 		case rt == nil:
@@ -398,20 +361,28 @@ func diff(fake, actual fields) []difference {
 		case ft == nil:
 			out = append(out, difference{field, "real", "the real API answers it, the fake never did"})
 		default:
-			if a, b := typesOf(ft), typesOf(rt); a != b {
-				out = append(out, difference{field, "type", fmt.Sprintf("the fake answers %s, the real API %s", a, b)})
+			a, b := typesOf(ft), typesOf(rt)
+			if a == b {
+				continue
 			}
+			out = append(out, difference{field, "type", fmt.Sprintf("the fake answers %s, the real API %s", a, b)})
 		}
 	}
 	return out
+}
+
+func mergedKeys[V any](a, b map[string]V) []string {
+	keys := make([]string, 0, len(a)+len(b))
+	keys = slices.AppendSeq(keys, maps.Keys(a))
+	keys = slices.AppendSeq(keys, maps.Keys(b))
+	slices.Sort(keys)
+	return slices.Compact(keys)
 }
 
 func typesOf(t map[string]bool) string {
 	return strings.Join(sorted(t), "|")
 }
 
-// load reads a recording into operation, then field, then types. A path no
-// template matches, such as the fake's own /_harness calls, is left out.
 func load(file string, templates []template) (map[string]fields, error) {
 	f, err := os.Open(file)
 	if err != nil {

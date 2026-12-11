@@ -11,32 +11,31 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
+	"time"
+
+	tfjson "github.com/hashicorp/terraform-json"
 
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent"
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/walkthrough"
 )
 
-// The fake's own seeded landscape.
 const (
 	fakeRegion      = "us-texas-1"
 	fakeProject     = "demo"
 	fakeClusterType = "gpu-training"
 )
 
-// server is a process this run started that serves on loopback: the fake, or
-// fakedrift's recorder in front of an API.
 type server struct {
 	cmd *exec.Cmd
 	url string
 }
 
-// start runs bin with args, and waits for it to print its URL on the first
-// line of its stdout. The rest is drained, or it blocks on a full pipe.
 func start(bin, log string, args ...string) (*server, error) {
 	cmd := exec.Command(bin, args...) //nolint:gosec // a tool this run built
 	stdout, err := cmd.StdoutPipe()
@@ -66,8 +65,6 @@ func (s *server) stop() {
 	}
 }
 
-// stopProcess kills a process this run started and reaps it. A kill is how
-// it ends, so the status it ends with says nothing.
 func stopProcess(cmd *exec.Cmd) {
 	if err := cmd.Process.Kill(); err != nil && !errors.Is(err, os.ErrProcessDone) {
 		fmt.Fprintln(os.Stderr, "could not stop", filepath.Base(cmd.Path)+":", err)
@@ -77,15 +74,13 @@ func stopProcess(cmd *exec.Cmd) {
 	}
 }
 
-// drain reads a server's output after its first line until it closes, or it
-// blocks on a full pipe and stops serving.
+// Without the drain a server blocks on a full pipe and stops serving.
 func drain(r io.Reader) {
 	if _, err := io.Copy(io.Discard, r); err != nil {
 		return
 	}
 }
 
-// fakeSecrets reads the credentials the fake wrote for this run.
 func fakeSecrets(path string) (map[string]string, error) {
 	raw, err := os.ReadFile(path) //nolint:gosec // the fake wrote it, under the run's own directory
 	if err != nil {
@@ -100,7 +95,6 @@ func fakeSecrets(path string) (map[string]string, error) {
 	return out, nil
 }
 
-// tools is what a run builds: the provider, the fake and fakedrift.
 type tools struct{ rc, fake, drift string }
 
 func buildTools(ctx context.Context, o *output, repo, work string) (tools, error) {
@@ -116,8 +110,6 @@ func buildTools(ctx context.Context, o *output, repo, work string) (tools, error
 	return t, err
 }
 
-// sshKey makes a key pair under dir, as a reader makes theirs, and returns
-// the public key's path.
 func sshKey(dir, comment string) (string, error) {
 	key := filepath.Join(dir, "id_ed25519")
 	if out, err := exec.Command("ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", comment, "-f", key).CombinedOutput(); err != nil { //nolint:gosec // a path under the run's own directory
@@ -126,9 +118,6 @@ func sshKey(dir, comment string) (string, error) {
 	return key + ".pub", nil
 }
 
-// lifecycle applies ci/real-api/lifecycle in dir, plans again, imports both
-// resources by their ids, plans, and destroys. Each step's exit status goes
-// to dir/steps.
 func lifecycle(ctx context.Context, r *tfRun, repo, region, project string) error {
 	if err := os.MkdirAll(r.dir, 0o700); err != nil {
 		return err
@@ -149,8 +138,6 @@ func lifecycle(ctx context.Context, r *tfRun, repo, region, project string) erro
 		{"plan-after-import", []string{"plan", flagDetailedExitcode, flagNoInput}},
 	} {
 		if s.name == "" {
-			// state rm reads no API, so it mints nothing, needs no pause, and
-			// isn't a step of its own.
 			if _, err := r.output(r.dir, s.args...); err != nil {
 				r.o.warn("%s: %v", strings.Join(s.args, " "), err)
 			}
@@ -161,8 +148,74 @@ func lifecycle(ctx context.Context, r *tfRun, repo, region, project string) erro
 	return r.destroyAndCheck(ctx, "destroy", r.dir, region, project, "")
 }
 
-// side is which walkthrough a run applies: kind's fake or real side, or
-// hardware mode's.
+const kindSubnetType = "kind-ct-subnets"
+
+const peeringFixture = "ci/real-api/peering"
+const peeringDestroyStep = "peering-destroy"
+
+func (r *tfRun) peering(ctx context.Context, repo, region, project, clusterType string, enabled bool) error {
+	if !enabled {
+		return nil
+	}
+	dir := filepath.Join(r.dir, "peering")
+	if err := os.CopyFS(dir, os.DirFS(filepath.Join(repo, peeringFixture))); err != nil {
+		return err
+	}
+	vars := "-var=cluster_type=" + clusterType
+	target := "-var=enable_peering=true"
+	steps := []struct {
+		name string
+		args []string
+	}{
+		{"peering-owners", []string{"apply", flagAutoApprove, flagNoInput, vars}},
+		{"peering-apply", []string{"apply", flagAutoApprove, flagNoInput, vars, target}},
+		{"peering-replan", []string{"plan", flagDetailedExitcode, flagNoInput, vars, target}},
+	}
+	var result error
+	for _, step := range steps {
+		result = r.step(ctx, step.name, dir, step.args...)
+		if result != nil {
+			break
+		}
+	}
+	if result == nil {
+		result = r.peeringRefresh(ctx, dir, vars, target)
+	}
+	if errors.Is(result, errStopped) {
+		return result
+	}
+	return errors.Join(result, r.destroyAndCheck(ctx, peeringDestroyStep, dir, region, project, "", vars, target))
+}
+
+func (r *tfRun) peeringRefresh(ctx context.Context, dir string, vars ...string) error {
+	const file = "refresh.tfplan"
+	args := append([]string{"plan", "-refresh-only", flagNoInput, "-out=" + file}, vars...)
+	if err := r.step(ctx, "peering-refresh", dir, args...); err != nil {
+		return err
+	}
+	raw, err := r.output(dir, "show", "-json", file)
+	if err != nil {
+		return err
+	}
+	return checkPeeringRefresh(raw)
+}
+
+func checkPeeringRefresh(raw []byte) error {
+	var plan tfjson.Plan
+	if err := json.Unmarshal(raw, &plan); err != nil {
+		return fmt.Errorf("decode the peering refresh plan: %w", err)
+	}
+	if len(plan.ResourceDrift)+len(plan.OutputChanges)+len(plan.DeferredChanges) != 0 {
+		return fail("peering refresh reported drift, output changes or deferred actions")
+	}
+	for _, change := range plan.ResourceChanges {
+		if change.Change == nil || !change.Change.Actions.NoOp() {
+			return fail("peering refresh planned a change to %s", change.Address)
+		}
+	}
+	return nil
+}
+
 type side string
 
 const (
@@ -172,112 +225,141 @@ const (
 	hwReal   side = "hw-real"
 )
 
-// fullEverything is the walkthrough directory hardware mode runs.
 const fullEverything = "full-everything"
 
-// walkthroughs applies look/, then every directory of examples/walkthrough the
-// fake can apply, as a reader runs them: terraform.tfvars filled in from what
-// look/ printed, apply, plan again, destroy. On kind the landscape gaps apply.
-// Hardware mode runs only full-everything, with its build switches, and
-// hw-real builds where the runner said, not where look/ pointed. Each step's
-// exit status goes to r.dir/steps.
 func walkthroughs(ctx context.Context, r *tfRun, repo string, sd side, hw *hwRun) error {
-	examples := filepath.Join(repo, "examples", "walkthrough")
-	if err := os.MkdirAll(r.dir, 0o700); err != nil {
+	job := walkthroughRun{runner: r, examples: filepath.Join(repo, "examples", "walkthrough"), mode: sd, hw: hw}
+	ready, err := job.prepare(ctx)
+	if !ready {
 		return err
 	}
-	bad := func(step string, err error) {
-		appendLine(filepath.Join(r.dir, "steps"), step+" 1")
-		appendLine(filepath.Join(r.dir, step+".log"), err.Error())
-		r.result("FAIL", filepath.Base(r.dir)+"/"+step, err.Error())
-	}
-	look := filepath.Join(r.dir, "look")
-	if err := os.CopyFS(look, os.DirFS(filepath.Join(examples, "look"))); err != nil {
-		return err
-	}
-	if err := r.step(ctx, "look", look, "apply", flagAutoApprove, flagNoInput); err != nil {
-		return stopped(err)
-	}
-	out, err := r.output(look, "output", "-json")
-	pick, perr := walkthrough.Pick(out)
-	if err = cmp.Or(err, perr); err != nil {
-		bad("look-output", err)
-		return nil
-	}
-	if sd == hwReal {
-		// What the runner named, not what look/ listed first: on a shared
-		// landscape the first project or cluster type is someone else's.
-		pick.Region, pick.Project, pick.ClusterType, pick.Filtered = hw.region, hw.project, hw.clusterType, hw.clusterType
-		pick.Organization = cmp.Or(os.Getenv("REAL_API_ORGANIZATION"), pick.Organization)
-	}
-	key, err := sshKey(r.dir, "walkthrough@ci")
+	dirs, err := walkthrough.Dirs(job.examples)
 	if err != nil {
 		return err
+	}
+	for _, name := range dirs[1:] {
+		if job.hardware() && name != fullEverything {
+			continue
+		}
+		if err := job.run(ctx, name); err != nil {
+			return err
+		}
+	}
+	if job.keep {
+		return nil
+	}
+	return r.destroyAndCheck(ctx, "look-destroy", job.look, job.pick.Region, job.pick.Project, "")
+}
+
+type walkthroughRun struct {
+	runner   *tfRun
+	examples string
+	mode     side
+	hw       *hwRun
+	pick     walkthrough.Picks
+	look     string
+	key      string
+	prefix   string
+	keep     bool
+}
+
+func (w *walkthroughRun) prepare(ctx context.Context) (bool, error) {
+	r := w.runner
+	if err := os.MkdirAll(r.dir, 0o700); err != nil {
+		return false, err
+	}
+	w.look = filepath.Join(r.dir, "look")
+	if err := os.CopyFS(w.look, os.DirFS(filepath.Join(w.examples, "look"))); err != nil {
+		return false, err
+	}
+	if err := r.step(ctx, "look", w.look, "apply", flagAutoApprove, flagNoInput); err != nil {
+		return false, stopped(err)
+	}
+	out, err := r.output(w.look, "output", "-json")
+	pick, pickErr := walkthrough.Pick(out)
+	if outputErr := cmp.Or(err, pickErr); outputErr != nil {
+		r.failStep("look-output", outputErr)
+		return false, nil
+	}
+	w.pick = pick
+	if w.mode == hwReal {
+		w.pick.Region, w.pick.Project = w.hw.region, w.hw.project
+		w.pick.ClusterType, w.pick.Filtered = w.hw.clusterType, w.hw.clusterType
+		w.pick.Organization = cmp.Or(os.Getenv("REAL_API_ORGANIZATION"), pick.Organization)
+	}
+	w.key, err = sshKey(r.dir, "walkthrough@ci")
+	if err != nil {
+		return false, err
 	}
 	secret := make([]byte, 32)
 	_, _ = rand.Read(secret)
 	r.env = append(slices.Clip(r.env), "TF_VAR_webhook_secret="+hex.EncodeToString(secret))
-	keep := sd == hwReal && os.Getenv("REAL_API_KEEP") == "1"
-	dirs, err := walkthrough.Dirs(examples)
-	if err != nil {
-		return err
+	w.keep = w.mode == hwReal && os.Getenv("REAL_API_KEEP") == "1"
+	w.prefix = "rapi"
+	if w.hw != nil {
+		w.prefix = w.hw.id
 	}
-	prefix := "rapi"
-	if hw != nil {
-		prefix = hw.id
-	}
-	for _, d := range dirs[1:] {
-		if (sd == hwFake || sd == hwReal) && d != fullEverything {
-			continue
-		}
-		dir := filepath.Join(r.dir, d)
-		if err = os.CopyFS(dir, os.DirFS(filepath.Join(examples, strings.TrimSuffix(d, "-everything")))); err != nil {
-			return err
-		}
-		f := walkthrough.Reader(d, prefix, key, pick)
-		if sd == hwFake || sd == hwReal {
-			hw.switches(&f, sd)
-		} else if err = kindGaps(&f, dir, d, sd); err != nil {
-			bad(d+"-gaps", err)
-			continue
-		}
-		if err = f.Fill(d, dir); err != nil {
-			bad(d+"-tfvars", err)
-			continue
-		}
-		if err = r.step(ctx, d+"-apply", dir, "apply", flagAutoApprove, flagNoInput); err == nil {
-			err = r.step(ctx, d+"-replan", dir, "plan", flagDetailedExitcode, flagNoInput)
-		}
-		if errors.Is(err, errStopped) {
-			return err
-		}
-		// A run with no cluster grows the group's worker pool by one and
-		// plans again, so the scale path meets the landscape too. On a quota
-		// of three servers that is the peak: two for the group, one more
-		// while it grows.
-		if hw != nil && !hw.on("cluster") && hw.on("instance_group") {
-			if err = hw.grow(r, dir); err != nil {
-				bad(d+"-grow", fail("could not read the instance group's worker pool from %s: %v", dir, err))
-			} else if err = r.step(ctx, d+"-grow-apply", dir, "apply", flagAutoApprove, flagNoInput); err == nil {
-				err = r.step(ctx, d+"-grow-replan", dir, "plan", flagDetailedExitcode, flagNoInput)
-			}
-		}
-		if errors.Is(err, errStopped) || ctx.Err() != nil {
-			return errStopped
-		}
-		if !keep {
-			if err := r.destroyWalkthrough(ctx, d, dir, pick, prefix); err != nil {
-				return err
-			}
-		}
-	}
-	if !keep {
-		return r.destroyAndCheck(ctx, "look-destroy", look, pick.Region, pick.Project, "")
-	}
-	return nil
+	return true, nil
 }
 
-// stopped passes on only a step a signal stopped.
+func (w walkthroughRun) hardware() bool {
+	return w.mode == hwFake || w.mode == hwReal
+}
+
+func (w walkthroughRun) run(ctx context.Context, name string) error {
+	r := w.runner
+	dir := filepath.Join(r.dir, name)
+	if err := os.CopyFS(dir, os.DirFS(filepath.Join(w.examples, strings.TrimSuffix(name, "-everything")))); err != nil {
+		return err
+	}
+	f := walkthrough.Reader(name, w.prefix, w.key, w.pick)
+	if w.hardware() {
+		w.hw.switches(&f, w.mode)
+	} else if err := kindGaps(&f, dir, name, w.mode); err != nil {
+		r.failStep(name+"-gaps", err)
+		return nil
+	}
+	if err := f.Fill(name, dir); err != nil {
+		r.failStep(name+"-tfvars", err)
+		return nil
+	}
+	err := r.applyAndReplan(ctx, name, dir)
+	if errors.Is(err, errStopped) {
+		return err
+	}
+	if w.hw != nil && !w.hw.on("cluster") && w.hw.on("instance_group") {
+		err = r.growAndReplan(ctx, name, dir, w.hw)
+	}
+	if errors.Is(err, errStopped) || ctx.Err() != nil {
+		return errStopped
+	}
+	if w.keep {
+		return nil
+	}
+	return r.destroyWalkthrough(ctx, name, dir, w.pick, w.prefix)
+}
+
+func (r *tfRun) failStep(step string, err error) {
+	appendLine(filepath.Join(r.dir, "steps"), step+" 1")
+	appendLine(filepath.Join(r.dir, step+".log"), err.Error())
+	r.result("FAIL", filepath.Base(r.dir)+"/"+step, err.Error())
+}
+
+func (r *tfRun) applyAndReplan(ctx context.Context, step, dir string) error {
+	if err := r.step(ctx, step+"-apply", dir, "apply", flagAutoApprove, flagNoInput); err != nil {
+		return err
+	}
+	return r.step(ctx, step+"-replan", dir, "plan", flagDetailedExitcode, flagNoInput)
+}
+
+func (r *tfRun) growAndReplan(ctx context.Context, step, dir string, hw *hwRun) error {
+	if err := hw.grow(r, dir); err != nil {
+		r.failStep(step+"-grow", fail("could not read the instance group's worker pool from %s: %v", dir, err))
+		return err
+	}
+	return r.applyAndReplan(ctx, step+"-grow", dir)
+}
+
 func stopped(err error) error {
 	if err == errStopped {
 		return err
@@ -285,21 +367,6 @@ func stopped(err error) error {
 	return nil
 }
 
-// kindGaps changes the copy dir of walkthrough d for each gap
-// REAL_API_WALKTHROUGH_GAPS names, in one stated way each, and fails when the
-// line it changes has moved. subnet-cidr drops a check, so only the real
-// side's copy. The others turn a resource off, so both sides' copies, or the
-// fake records requests the stack never got and the compare reads them as
-// drift.
-//
-//	subnet-cidr    the stack answers a subnet's CIDR without allocating it
-//	               from the pool, as kind does. full/ drops its check that
-//	               each subnet is inside its pool
-//	no-file-store  the stack runs no storage service, as kind doesn't.
-//	               full-everything leaves file_store off
-//	no-hosts       the stack has no server for an instance group's host, as
-//	               kind has none. full-everything leaves instance_group off,
-//	               and vpc_peering, which peers with the group's VPC
 func kindGaps(f *walkthrough.Tfvars, dir, d string, sd side) error {
 	named := strings.Fields(os.Getenv("REAL_API_WALKTHROUGH_GAPS"))
 	if d != "full" && d != fullEverything {
@@ -330,14 +397,13 @@ func kindGaps(f *walkthrough.Tfvars, dir, d string, sd side) error {
 		if slices.Contains(named, "no-file-store") {
 			f.Build["file_store"] = false
 		}
-		if slices.Contains(named, "no-hosts") {
+		if slices.Contains(named, gapNoHosts) {
 			f.Build["instance_group"], f.Build["vpc_peering"] = false, false
 		}
 	}
 	return nil
 }
 
-// failedSteps names each step in dir/steps that didn't exit 0.
 func failedSteps(dir string) []string {
 	raw := []byte(readText(filepath.Join(dir, "steps")))
 	var bad []string
@@ -349,7 +415,6 @@ func failedSteps(dir string) []string {
 	return bad
 }
 
-// passed says whether every step in dir passed, naming the ones that didn't.
 func passed(o *output, dir, label string) bool {
 	if bad := failedSteps(dir); len(bad) > 0 {
 		o.warn("%s: %s", label, strings.Join(bad, " "))
@@ -361,11 +426,6 @@ func passed(o *output, dir, label string) bool {
 	return true
 }
 
-// checkRun is make real-api-check: the lifecycle and the walkthroughs against
-// the fake and against the kind stack, through fakedrift's recorder, then
-// fakedrift compare, then make live against the stack. It writes
-// ci/real-api/record.json when every step passes, and refuses an endpoint
-// that isn't on localhost.
 func checkRun(ctx context.Context, o *output, repo string) error {
 	s, err := readStackEnv("TESTING.md lists what make real-api-check needs.")
 	if err != nil {
@@ -382,6 +442,7 @@ func checkRun(ctx context.Context, o *output, repo string) error {
 			return fail("REAL_API_WALKTHROUGH_GAPS names %s. The gaps are: %s", g, strings.Join(gaps, " "))
 		}
 	}
+	zeroHostPeering := slices.Contains(landscapeGaps, gapNoHosts)
 	clusterType := os.Getenv("REAL_API_CLUSTER_TYPE")
 	if clusterType == "" {
 		return fail("REAL_API_CLUSTER_TYPE is not set. It is a cluster type id in %s with a worker pool", envVar("REGION"))
@@ -417,7 +478,7 @@ func checkRun(ctx context.Context, o *output, repo string) error {
 	common := map[string]string{"TF_CLI_CONFIG_FILE": t.rc, "TF_IN_AUTOMATION": "1", "TF_VAR_ssh_public_key": strings.TrimSpace(string(pub))}
 
 	o.step("Fake drift: the lifecycle against the fake")
-	fake, err := start(t.fake, filepath.Join(work, "fake.log"), "-secrets-file", filepath.Join(work, "fake-secrets.env"))
+	fake, err := start(t.fake, filepath.Join(work, "fake.log"), "-kind-storage-exports", "-secrets-file", filepath.Join(work, "fake-secrets.env"))
 	if err != nil {
 		return err
 	}
@@ -432,27 +493,15 @@ func checkRun(ctx context.Context, o *output, repo string) error {
 	}
 	defer rec.stop()
 	fakeEnv := map[string]string{envVar("ENDPOINT"): rec.url, envVar("CLIENT_ID"): secrets["FAKE_CLIENT_ID"], envVar("CLIENT_SECRET"): secrets["FAKE_CLIENT_SECRET"]}
-	merge := func(ms ...map[string]string) map[string]string {
-		out := map[string]string{}
-		for _, m := range ms {
-			for k, v := range m {
-				out[k] = v
-			}
-		}
-		return out
-	}
-	run := func(dir string, set map[string]string, unset ...string) *tfRun {
-		return &tfRun{o: o, bin: bin, dir: filepath.Join(work, dir), env: env(set, append(unset, envVar("API_KEY"))...)}
-	}
-	r := run("fake", merge(common, fakeEnv, map[string]string{envVar("REGION"): fakeRegion, envVar("PROJECT"): fakeProject, "TF_VAR_cluster_type": fakeClusterType}))
-	if err = lifecycle(ctx, r, repo, fakeRegion, fakeProject); err != nil {
+
+	runner := kindRunner{output: o, bin: bin, repo: repo, work: work, common: common, zeroHostPeering: zeroHostPeering}
+	fakePassed, err := runner.run(ctx, kindLeg{
+		side: kindFake, label: "the fake", scope: map[string]string{envVar("REGION"): fakeRegion, envVar("PROJECT"): fakeProject},
+		baseEnv: fakeEnv, region: fakeRegion, project: fakeProject, clusterType: fakeClusterType, peeringType: fakeClusterType,
+	})
+	if err != nil {
 		return err
 	}
-	if err = walkthroughs(ctx, run("fake-walkthrough", merge(common, fakeEnv), envVar("REGION"), envVar("PROJECT")), repo, kindFake, nil); err != nil {
-		return err
-	}
-	drift := passed(o, filepath.Join(work, "fake"), "the lifecycle against the fake")
-	drift = passed(o, filepath.Join(work, "fake-walkthrough"), "the walkthroughs against the fake") && drift
 
 	o.step("Fake drift: the lifecycle against the real API")
 	recorder, err := start(t.drift, filepath.Join(work, "real.ndjson.log"), "record", "-upstream", s.endpoint, "-out", filepath.Join(work, "real.ndjson"))
@@ -468,32 +517,24 @@ func checkRun(ctx context.Context, o *output, repo string) error {
 	if err != nil {
 		return err
 	}
-	inventory := &destroyInventory{client: c, seedProject: s.project, otherProject: os.Getenv("REAL_API_OTHER_PROJECT")}
-	r = run("real", merge(common, map[string]string{envVar("ENDPOINT"): recorder.url, "TF_VAR_cluster_type": clusterType}))
-	r.pace = pace
-	r.inventory = inventory
-	if err = lifecycle(ctx, r, repo, s.region, s.project); err != nil {
+	inventory := &destroyInventory{client: c, seedProject: s.project, otherProject: os.Getenv("REAL_API_OTHER_PROJECT"),
+		managedResources: make(map[string]struct{})}
+
+	realPassed, err := runner.run(ctx, kindLeg{
+		side: kindReal, label: "the real API", region: s.region, project: s.project,
+		clusterType: clusterType, peeringType: kindSubnetType, pace: pace, inventory: inventory,
+		baseEnv:                map[string]string{envVar("ENDPOINT"): recorder.url},
+		walkthroughCredentials: map[string]string{envVar("CLIENT_ID"): s.orgID, envVar("CLIENT_SECRET"): s.orgSecret},
+	})
+	if err != nil {
 		return err
 	}
-	// The walkthroughs as a reader with an organization's account runs
-	// them: the endpoint and the credential only.
-	r = run("real-walkthrough", merge(common, map[string]string{envVar("ENDPOINT"): recorder.url, envVar("CLIENT_ID"): s.orgID, envVar("CLIENT_SECRET"): s.orgSecret}),
-		envVar("REGION"), envVar("PROJECT"))
-	r.pace = pace
-	r.inventory = inventory
-	if err = walkthroughs(ctx, r, repo, kindReal, nil); err != nil {
-		return err
-	}
-	drift = passed(o, filepath.Join(work, "real"), "the lifecycle against the real API") && drift
-	drift = passed(o, filepath.Join(work, "real-walkthrough"), "the walkthroughs against the real API") && drift
+	drift := fakePassed && realPassed
 
 	o.step("Fake drift: compare")
-	// -landscape kind: this run's real recording is the kind stack's, so an
-	// accepted line for the hardware landscape is neither matched nor stale.
 	compared, ok := compare(ctx, t.drift, repo, work, "kind", false)
 	if ok {
 		o.good("%s", firstLine(compared, " operations compared, "))
-		// An operation only one side made isn't compared, so it's listed.
 		if i := strings.Index(compared, "recorded on the "); i >= 0 {
 			o.say("%s", strings.TrimRight(compared[i:], "\n"))
 		}
@@ -504,8 +545,6 @@ func checkRun(ctx context.Context, o *output, repo string) error {
 	}
 
 	o.step("make live against the stack")
-	// make live mints a token per command, and the fake drift legs just used
-	// some of the minute's.
 	pause, err := seconds("REAL_API_MINT_PAUSE", 60)
 	if err != nil {
 		return err
@@ -518,7 +557,6 @@ func checkRun(ctx context.Context, o *output, repo string) error {
 	}
 	_ = os.Setenv("LIVE_CONFIRM", host(s.endpoint))
 	live := liveRun(ctx, o, repo) == nil
-	// A skipped step proves nothing, so the record needs every step run.
 	if raw := []byte(readText(filepath.Join(repo, ".live", "results.txt"))); bytes.Contains(raw, []byte("\nSKIP")) {
 		live = false
 		o.warn("make live skipped a step")
@@ -527,7 +565,8 @@ func checkRun(ctx context.Context, o *output, repo string) error {
 		status := map[bool]string{true: "PASS", false: "FAIL"}
 		return fail("fake drift %s, live %s. %s is unchanged, so CI still asks for a run", status[drift], status[live], recordFile)
 	}
-	if err := WriteRecord(repo, api, cliVersion(bin), landscapeGaps, inventory.steps); err != nil {
+	observed := slices.Sorted(maps.Keys(inventory.managedResources))
+	if err := WriteRecord(repo, api, cliVersion(bin), landscapeGaps, inventory.steps, observed); err != nil {
 		return err
 	}
 	o.good("wrote %s. Commit it with the change.", recordFile)
@@ -535,9 +574,49 @@ func checkRun(ctx context.Context, o *output, repo string) error {
 	return nil
 }
 
-// compare runs fakedrift compare on the run's two recordings, judging the
-// named landscape's, and returns what it printed and whether it passed.
-// partial lists an accepted line the run didn't see instead of failing on it.
+type kindRunner struct {
+	output          *output
+	bin, repo, work string
+	common          map[string]string
+	zeroHostPeering bool
+}
+
+type kindLeg struct {
+	side                                             side
+	label, region, project, clusterType, peeringType string
+	baseEnv, scope, walkthroughCredentials           map[string]string
+	pace                                             time.Duration
+	inventory                                        *destroyInventory
+}
+
+func (r kindRunner) run(ctx context.Context, leg kindLeg) (bool, error) {
+	name := string(leg.side)
+	life := r.terraform(name, leg, []map[string]string{leg.scope, {"TF_VAR_cluster_type": leg.clusterType}})
+	if err := lifecycle(ctx, life, r.repo, leg.region, leg.project); err != nil {
+		return false, err
+	}
+	if err := life.peering(ctx, r.repo, leg.region, leg.project, leg.peeringType, r.zeroHostPeering); err != nil {
+		return false, err
+	}
+	walk := r.terraform(name+"-walkthrough", leg, []map[string]string{leg.walkthroughCredentials}, envVar("REGION"), envVar("PROJECT"))
+	if err := walkthroughs(ctx, walk, r.repo, leg.side, nil); err != nil {
+		return false, err
+	}
+	lifePassed := passed(r.output, life.dir, "the lifecycle against "+leg.label)
+	walkPassed := passed(r.output, walk.dir, "the walkthroughs against "+leg.label)
+	return lifePassed && walkPassed, nil
+}
+
+func (r kindRunner) terraform(name string, leg kindLeg, overrides []map[string]string, unset ...string) *tfRun {
+	values := maps.Clone(r.common)
+	maps.Copy(values, leg.baseEnv)
+	for _, override := range overrides {
+		maps.Copy(values, override)
+	}
+	return &tfRun{o: r.output, bin: r.bin, dir: filepath.Join(r.work, name),
+		env: env(values, append(unset, envVar("API_KEY"))...), pace: leg.pace, inventory: leg.inventory}
+}
+
 func compare(ctx context.Context, drift, repo, work, landscape string, partial bool) (string, bool) {
 	args := []string{"compare", "-landscape", landscape, "-spec", filepath.Join(repo, "internal", "k0rdent", "spec", "openapi.yaml"),
 		"-fake", filepath.Join(work, "fake.ndjson"), "-real", filepath.Join(work, "real.ndjson"), "-accepted", filepath.Join(repo, "ci", "fake-drift-accepted.json")}
@@ -551,7 +630,6 @@ func compare(ctx context.Context, drift, repo, work, landscape string, partial b
 	return string(out), err == nil
 }
 
-// firstLine is the first line of s that holds sub.
 func firstLine(s, sub string) string {
 	for _, l := range strings.Split(s, "\n") {
 		if strings.Contains(l, sub) {
@@ -561,7 +639,6 @@ func firstLine(s, sub string) string {
 	return ""
 }
 
-// jsonState is the part of `terraform show -json` the runs read.
 type jsonState struct {
 	Values struct {
 		RootModule jsonModule `json:"root_module"`
@@ -576,7 +653,6 @@ type jsonModule struct {
 	ChildModules []jsonModule `json:"child_modules"`
 }
 
-// showState reads dir's state through the CLI.
 func showState(r *tfRun, dir string) (jsonState, error) {
 	var s jsonState
 	out, err := r.output(dir, "show", "-json")

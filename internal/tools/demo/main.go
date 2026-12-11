@@ -1,27 +1,3 @@
-// Command demo is the whole provider working on a laptop, against a local
-// fake control plane.
-//
-//	make demo           the full sequence, then clean up
-//	make demo-up        start the fake and build the provider (setup, or up)
-//	make demo-session   run an interactive shell that owns the fake (session)
-//	make demo-down      stop only the fake owned by this run directory (cleanup, or down)
-//	make demo-env       print the exports setup created, for a new shell (env)
-//
-// Each target is `go run ./internal/tools/demo [MODE]`. Needs no secret and no
-// network beyond the fake on 127.0.0.1. Needs Go 1.26.12 or newer (go.mod),
-// terraform or tofu on PATH, and a populated Go module cache or network
-// access on the first run.
-//
-// DEMO_RUN_DIR is the run directory, .demo by default. DEMO_TF_DIR is where
-// Terraform runs, DEMO_RUN_DIR/terraform by default. TF_BIN picks the CLI,
-// terraform and then tofu by default. DEMO_KEEP=1 leaves the fake running
-// after a full run. DEMO_WORKERS and DEMO_CLUSTER change the scale and the
-// imported cluster's name.
-//
-// Caveats: everything on the provider's side of the wire is real, the control
-// plane is not. A pass says the provider is right given the behaviour the fake
-// models, which the ASSUMPTION comments in internal/tools/fakeapi/main.go list.
-// It says nothing about the real server.
 package main
 
 import (
@@ -35,6 +11,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -47,10 +24,8 @@ import (
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/quiet"
 )
 
-// demoVersion is the version the demo builds the provider as.
 const demoVersion = "0.0.0-demo"
 
-// The Terraform flags the demo passes.
 const (
 	flagAutoApprove      = "-auto-approve"
 	flagDetailedExitcode = "-detailed-exitcode"
@@ -62,7 +37,6 @@ func main() {
 	os.Exit(run(os.Args[1:], os.Stdout, os.Stderr))
 }
 
-// failure is a die: the message, then exit 1, after the cleanup a mode set.
 type failure string
 
 func (f failure) Error() string { return string(f) }
@@ -73,7 +47,7 @@ type demo struct {
 	repo, runDir, tfDir        string
 	portFile, secretsFile, log string
 	tfBin, endpoint            string
-	env                        []string // the environment Terraform and go run in
+	env                        []string
 	// stdout and stderr are as given, so a subprocess on a terminal keeps it.
 	// The demo's own lines go through out and errOut.
 	stdout, stderr                io.Writer
@@ -81,12 +55,9 @@ type demo struct {
 	bold, dim, green, yellow, red string
 	reset                         string
 	interrupted                   atomic.Bool
-	started                       bool // this run started the fake, rather than reusing one
-	// keep leaves the fake running after this process: up, and a run with
-	// DEMO_KEEP=1. Otherwise the fake ends with this process however it
-	// ends, and fake holds the pipe that ties them.
-	keep bool
-	fake *fakeserver.Fake
+	started                       bool
+	keep                          bool
+	fake                          *fakeserver.Fake
 }
 
 func run(args []string, stdout, stderr io.Writer) int {
@@ -125,7 +96,6 @@ func run(args []string, stdout, stderr io.Writer) int {
 	return 0
 }
 
-// repoRoot is the module root above the working directory.
 func repoRoot() (string, error) {
 	if mod, _ := quiet.Run(nil, "", "go", "env", "GOMOD"); strings.HasSuffix(strings.TrimSpace(mod), "go.mod") {
 		return filepath.Dir(strings.TrimSpace(mod)), nil
@@ -149,8 +119,6 @@ func newDemo(stdout, stderr io.Writer) (*demo, error) {
 	}
 	d := &demo{repo: repo, stdout: stdout, stderr: stderr, out: cliout.New(stdout), errOut: cliout.New(stderr),
 		env: os.Environ()}
-	// Colours, off when the output isn't a terminal so a piped run stays
-	// readable.
 	if isTerminal(stdout) {
 		d.bold, d.dim, d.green, d.yellow, d.red, d.reset = "\033[1m", "\033[2m", "\033[32m", "\033[33m", "\033[31m", "\033[0m"
 	}
@@ -163,8 +131,6 @@ func newDemo(stdout, stderr io.Writer) (*demo, error) {
 	d.runDir = abs(cmp.Or(os.Getenv("DEMO_RUN_DIR"), ".demo"))
 	d.tfDir = abs(cmp.Or(os.Getenv("DEMO_TF_DIR"), filepath.Join(d.runDir, "terraform")))
 	d.portFile = filepath.Join(d.runDir, "endpoint")
-	// The fake's credentials for this run, 0600. Its owner token is how this
-	// demo knows the fake on the port is the one it started.
 	d.secretsFile = filepath.Join(d.runDir, "fake-secrets.env")
 	d.log = filepath.Join(d.runDir, "fake.log")
 	return d, nil
@@ -177,8 +143,6 @@ func (d *demo) warn(s string) { d.out.Printf("%s   ! %s%s\n", d.yellow, s, d.res
 
 func (d *demo) setenv(k, v string) { d.env = append(d.env, k+"="+v) }
 
-// findTerraform sets the CLI, keeping a TF_BIN the caller set. It prefers
-// terraform and falls back to tofu.
 func (d *demo) findTerraform() error {
 	if d.tfBin = os.Getenv("TF_BIN"); d.tfBin != "" {
 		return nil
@@ -192,11 +156,6 @@ func (d *demo) findTerraform() error {
 	return die("neither terraform nor tofu is on PATH. On macOS: brew install terraform")
 }
 
-// privateDir makes dir a directory only this user can enter, and refuses a
-// symlink or another user's directory, which anyone can plant first under a
-// shared /tmp. The checks run again after making it, since a symlink planted
-// in between is taken as the directory. The mode is read back because a
-// filesystem that ignores modes lets chmod succeed and change nothing.
 func privateDir(dir string) error {
 	if info, err := os.Lstat(dir); err == nil && info.Mode()&os.ModeSymlink != 0 {
 		return die("%s is a symlink. Refusing to use it as a private directory; remove it, or point at another path.", dir)
@@ -233,8 +192,6 @@ func nonEmpty(path string) bool {
 	return err == nil && info.Size() > 0
 }
 
-// owned is the endpoint and owner token of the fake this run directory
-// started, read from its files, or ok false when either is missing.
 func (d *demo) owned() (endpoint, token string, ok bool) {
 	if !nonEmpty(d.portFile) || !nonEmpty(d.secretsFile) {
 		return "", "", false
@@ -289,8 +246,6 @@ func (d *demo) startFake() error {
 		}
 		time.Sleep(100 * time.Millisecond)
 	}
-	// One that never answers its owner token is stopped here, not left
-	// behind.
 	if err == nil {
 		err = fake.Kill()
 	}
@@ -310,12 +265,16 @@ func (d *demo) stopFake() error {
 	}
 	switch status := fakeserver.Ready(endpoint, token); status {
 	case http.StatusNoContent:
-		if shut := fakeserver.Shutdown(endpoint, token); shut != http.StatusAccepted {
+		// The fake can close the connection before curl sees its reply.
+		if shut := fakeserver.Shutdown(endpoint, token); shut != http.StatusAccepted && shut != 0 {
 			return die("the fake rejected owner-token shutdown (HTTP %03d); preserving run files", shut)
 		}
-		for range 100 {
+		for attempt := 1; ; attempt++ {
 			if fakeserver.Ready(endpoint, token) == 0 {
 				break
+			}
+			if attempt == 100 {
+				return die("the owned fake is still answering after shutdown; preserving run files")
 			}
 			time.Sleep(100 * time.Millisecond)
 		}
@@ -330,7 +289,6 @@ func (d *demo) stopFake() error {
 	return nil
 }
 
-// goEnv is `go env NAME` as this demo's go commands see it.
 func (d *demo) goEnv(name string) (string, error) {
 	cmd := exec.Command("go", "env", name)
 	cmd.Env = d.env
@@ -338,8 +296,6 @@ func (d *demo) goEnv(name string) (string, error) {
 	return strings.TrimSpace(string(out)), err
 }
 
-// buildProvider builds the provider under the run directory's plugins and
-// writes its terraform.rc, a dev_overrides block that points Terraform at it.
 func (d *demo) buildProvider() error {
 	binDir, err := d.buildBinary()
 	if err != nil {
@@ -354,8 +310,6 @@ func (d *demo) buildProvider() error {
 	return nil
 }
 
-// buildBinary builds the provider for this machine and returns the directory
-// it's in.
 func (d *demo) buildBinary() (string, error) {
 	goos, err := d.goEnv("GOOS")
 	if err != nil {
@@ -375,7 +329,6 @@ func (d *demo) buildBinary() (string, error) {
 	return binDir, cmd.Run()
 }
 
-// cliConfig is the terraform.rc buildProvider writes.
 func (d *demo) cliConfig() string { return filepath.Join(d.runDir, "terraform.rc") }
 
 func (d *demo) seedTerraformDir() error {
@@ -388,9 +341,6 @@ func (d *demo) seedTerraformDir() error {
 	return os.CopyFS(d.tfDir, os.DirFS(filepath.Join(d.repo, "examples", "demo")))
 }
 
-// exportCredential puts the fake's credential for this run and the CLI
-// configuration buildProvider wrote into the environment Terraform runs in.
-// The provider reads credentials from the environment only.
 func (d *demo) exportCredential() error {
 	secrets, err := fakeserver.ReadSecrets(d.secretsFile)
 	if err != nil {
@@ -424,8 +374,6 @@ cd "%s"
 	return nil
 }
 
-// prepare starts the fake and builds the provider, puts the fake's credential
-// in Terraform's environment, and with seed copies examples/demo in.
 func (d *demo) prepare(seed bool) error {
 	if err := d.startFake(); err != nil {
 		return err
@@ -441,8 +389,6 @@ func (d *demo) prepare(seed bool) error {
 	return d.exportCredential()
 }
 
-// setup leaves the fake running for demo-down, once everything is ready. A
-// setup that fails stops a fake it started, and leaves one it reused.
 func (d *demo) setup() (result error) {
 	d.keep = true
 	if err := d.findTerraform(); err != nil {
@@ -464,8 +410,6 @@ func (d *demo) setup() (result error) {
 	return nil
 }
 
-// cleanup and env read the run directory's secrets file, so they check the
-// directory first, the way setup does. cleanup doesn't make a missing one.
 func (d *demo) cleanup() error {
 	if _, err := os.Lstat(d.runDir); errors.Is(err, os.ErrNotExist) {
 		d.note("no owned fake was running")
@@ -491,9 +435,6 @@ func (d *demo) printEnvOfRunning() error {
 	return d.printEnv()
 }
 
-// session keeps the fake and an interactive shell together. Some command
-// runners kill every background child once a command exits, so the fake and
-// the user's shell share one process tree. Leaving the shell stops the fake.
 func (d *demo) session() (result error) {
 	if err := privateDir(d.runDir); err != nil {
 		return err
@@ -523,8 +464,6 @@ func (d *demo) session() (result error) {
 	d.out.Printf("Run Terraform from a private work directory with -var endpoint=%s.\n\n", d.endpoint)
 	shell := exec.Command("bash", "--noprofile", "--norc", "-i")
 	shell.Env, shell.Stdin, shell.Stdout, shell.Stderr = d.env, os.Stdin, d.stdout, d.stderr
-	// The shell's own exit status is the user's business, as it always was.
-	// Only a shell that didn't start is a failure.
 	var exit *exec.ExitError
 	if err := shell.Run(); err != nil && !errors.As(err, &exit) {
 		return die("could not start bash: %v", err)
@@ -532,12 +471,6 @@ func (d *demo) session() (result error) {
 	return nil
 }
 
-// onSignal handles an interrupt or a terminate, so the owned fake is still
-// stopped, as the shell version's EXIT trap stopped it. Without immediate, it
-// lets the command running now finish, since it got the signal too, and tf
-// refuses to start another, so the run ends through its cleanup. With
-// immediate, it stops the fake and exits. The returned function stops
-// listening.
 func (d *demo) onSignal(immediate bool) func() {
 	signals := make(chan os.Signal, 1)
 	signal.Notify(signals, os.Interrupt, syscall.SIGTERM)
@@ -563,9 +496,6 @@ func (d *demo) onSignal(immediate bool) func() {
 	return func() { signal.Stop(signals); close(done) }
 }
 
-// tf runs the CLI in the Terraform directory and returns its exit code. Its
-// output goes to stdout and stderr, or this terminal where they're nil.
-// Once interrupted, it runs nothing more.
 func (d *demo) tf(stdout, stderr io.Writer, args ...string) int {
 	if d.interrupted.Load() {
 		return 130
@@ -605,9 +535,7 @@ func (d *demo) runAll() (result error) {
 			d.out.Printf("\n%sThe fake is still running on %s.%s Stop it with: %smake demo-down%s\n\n", d.dim, d.endpoint, d.reset, d.bold, d.reset)
 			return
 		}
-		if stopErr := d.stopFake(); result == nil {
-			result = stopErr
-		}
+		result = errors.Join(result, d.stopFake())
 	}()
 	stop := d.onSignal(false)
 	defer stop()
@@ -627,6 +555,54 @@ func (d *demo) runAll() (result error) {
 	}
 	d.note("the API credential is the fake's own, made for this run and exported into this shell only")
 
+	if err := d.skipInit(); err != nil {
+		return err
+	}
+
+	endpoint := "endpoint=" + d.endpoint
+	d.step("3/8  terraform apply — create the cluster and the instance group")
+	if d.apply(nil, []string{"-var", endpoint}) != 0 {
+		return die("terraform apply failed")
+	}
+	d.good("applied")
+
+	if err := d.verifyInitialPlan(endpoint); err != nil {
+		return err
+	}
+
+	d.step("5/8  The round trip, made visible")
+	if d.tf(nil, nil, "output", flagNoColor, "cluster_type_round_trip") != 0 {
+		return die("terraform output failed")
+	}
+	d.note("different strings, no diff: the provider tolerates the platform's resolution")
+	d.note("and records it, rather than proposing to change an immutable field forever.")
+
+	vars, err := d.scaleAndReplan(endpoint)
+	if err != nil {
+		return err
+	}
+
+	if err := d.importAndReplan(vars); err != nil {
+		return err
+	}
+
+	d.step("8/8  terraform destroy")
+	if d.tf(nil, nil, append([]string{"destroy", flagAutoApprove, flagNoInput, flagNoColor}, vars...)...) != 0 {
+		return die("terraform destroy failed")
+	}
+	d.good("destroyed")
+
+	d.step("What the fake saw")
+	if err := d.summary(); err != nil {
+		return err
+	}
+
+	d.out.Printf("\n%s%sPASS%s — against a fake. Read the header of internal/tools/demo/main.go for the caveats.\n", d.green, d.bold, d.reset)
+	d.out.Printf("\nIterate: %smake demo-up%s, then edit %sexamples/demo/main.tf%s and run terraform there.\n\n", d.bold, d.reset, d.bold, d.reset)
+	return nil
+}
+
+func (d *demo) skipInit() error {
 	d.step("2/8  No init — and why, because this is the confusing part")
 	for _, f := range []string{".terraform", ".terraform.lock.hcl", "terraform.tfstate", "terraform.tfstate.backup"} {
 		if err := os.RemoveAll(filepath.Join(d.tfDir, f)); err != nil {
@@ -647,19 +623,15 @@ func (d *demo) runAll() (result error) {
 		d.warn(line)
 	}
 	d.good("nothing to initialise; skipping init is correct here")
+	return nil
+}
 
-	endpoint := "endpoint=" + d.endpoint
-	d.step("3/8  terraform apply — create the cluster and the instance group")
-	if d.tf(nil, nil, "apply", flagAutoApprove, flagNoInput, flagNoColor, "-var", endpoint) != 0 {
-		return die("terraform apply failed")
-	}
-	d.good("applied")
-
+func (d *demo) verifyInitialPlan(endpoint string) error {
 	d.step("4/8  terraform plan — THE MEASUREMENT")
 	d.out.Printf("%s   Everything else here is setup. This is the claim: a plan straight after an\n", d.dim)
 	d.out.Printf("   apply, with the configuration untouched, must report no changes. Exit code 0\n")
 	d.out.Printf("   means no changes, 2 means changes, 1 means error.%s\n", d.reset)
-	switch status := d.tf(nil, nil, "plan", flagDetailedExitcode, flagNoInput, flagNoColor, "-var", endpoint); status {
+	switch status := d.plan(nil, nil, []string{"-var", endpoint}); status {
 	case 0:
 		d.good("exit 0 — no changes. The round trip held.")
 	case 2:
@@ -678,33 +650,32 @@ func (d *demo) runAll() (result error) {
    assumptions — not a tautology. None of them has been checked against a real
 `)
 	d.out.Printf("   server.%s\n", d.reset)
+	return nil
+}
 
-	d.step("5/8  The round trip, made visible")
-	if d.tf(nil, nil, "output", flagNoColor, "cluster_type_round_trip") != 0 {
-		return die("terraform output failed")
-	}
-	d.note("different strings, no diff: the provider tolerates the platform's resolution")
-	d.note("and records it, rather than proposing to change an immutable field forever.")
-
+func (d *demo) scaleAndReplan(endpoint string) ([]string, error) {
 	d.step("6/8  Scale the cluster, then plan again")
 	workers, err := strconv.Atoi(cmp.Or(os.Getenv("DEMO_WORKERS"), "2"))
 	if err != nil {
-		return die("DEMO_WORKERS=%q is not a number", os.Getenv("DEMO_WORKERS"))
+		return nil, die("DEMO_WORKERS=%q is not a number", os.Getenv("DEMO_WORKERS"))
 	}
 	scaled := strconv.Itoa(workers + 2)
 	d.note("worker pool 2 -> " + scaled + " nodes")
 	vars := []string{"-var", endpoint, "-var", "worker_nodes=" + scaled}
-	if d.tf(nil, nil, append([]string{"apply", flagAutoApprove, flagNoInput, flagNoColor}, vars...)...) != 0 {
-		return die("the scale apply failed")
+	if d.apply(nil, vars) != 0 {
+		return nil, die("the scale apply failed")
 	}
-	if status := d.tf(io.Discard, nil, append([]string{"plan", flagDetailedExitcode, flagNoInput, flagNoColor}, vars...)...); status != 0 {
-		return die("the plan after scaling proposes changes (exit %d)", status)
+	if status := d.plan(io.Discard, nil, vars); status != 0 {
+		return nil, die("the plan after scaling proposes changes (exit %d)", status)
 	}
 	d.good("scaled, and the plan is still clean")
 	if d.tf(nil, nil, "output", flagNoColor, "cluster") != 0 {
-		return die("terraform output failed")
+		return nil, die("terraform output failed")
 	}
+	return vars, nil
+}
 
+func (d *demo) importAndReplan(vars []string) error {
 	d.step("7/8  Import — drop the cluster from state and adopt it back")
 	cluster := provider.ProviderTypeName + "_kubernetes_cluster.demo"
 	if d.tf(io.Discard, nil, "state", "rm", flagNoColor, cluster) != 0 {
@@ -716,15 +687,12 @@ func (d *demo) runAll() (result error) {
 	}
 	d.good("imported — state rebuilt from the platform alone, with no configuration to copy from")
 
-	// Import adopts every node pool the platform made and this configuration
-	// manages one, so the first plan narrows the set. Its apply makes no API
-	// call.
 	planFile := filepath.Join(d.runDir, "import-plan.txt")
 	f, err := os.OpenFile(planFile, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
 	if err != nil {
 		return err
 	}
-	status := d.tf(f, f, append([]string{"plan", flagDetailedExitcode, flagNoInput, flagNoColor}, vars...)...)
+	status := d.plan(f, f, vars)
 	_ = f.Close()
 	switch status {
 	case 0:
@@ -734,38 +702,10 @@ func (d *demo) runAll() (result error) {
 		if err != nil {
 			return err
 		}
-		lines := strings.Split(string(plan), "\n")
-		// A replacement here destroys a cluster nobody touched. An early
-		// version of the provider did that over cluster_type's resolved
-		// reference.
-		if regexp.MustCompile(`must be replaced|forces replacement|destroy and then create`).Match(plan) {
-			show := 0
-			for _, line := range lines {
-				if strings.Contains(line, "must be replaced") {
-					show = 14
-				}
-				if show > 0 {
-					d.out.Println("     " + line)
-					show--
-				}
-			}
-			return die(`the plan after import proposes REPLACING a running resource.
-   Nothing changed but the state's provenance, so this is a provider bug, not a
-   user error. Read internal/provider/clustertyperef.go.`)
+		if err := d.explainImportPlan(plan); err != nil {
+			return err
 		}
-		d.note("the plan proposes one change to the cluster, and it is expected:")
-		show := false
-		for _, line := range lines {
-			if strings.Contains(line, "will be updated in-place") {
-				show = true
-			}
-			if show {
-				d.out.Println("     " + line)
-				if strings.HasPrefix(line, "    }") {
-					break
-				}
-			}
-		}
+
 		for _, line := range []string{
 			"Two things converge, and neither is a defect:",
 			"  cluster_type moves from the platform's resolved reference to the head form",
@@ -778,38 +718,66 @@ func (d *demo) runAll() (result error) {
 			d.note(line)
 		}
 		before := lineCount(d.log)
-		if d.tf(io.Discard, nil, append([]string{"apply", flagAutoApprove, flagNoInput, flagNoColor}, vars...)...) != 0 {
+		if d.apply(io.Discard, vars) != 0 {
 			return die("the reconciling apply failed")
 		}
 		d.note(fmt.Sprintf("requests during that apply: %d (reads only — no PATCH, no scale)", lineCount(d.log)-before))
-		if after := d.tf(io.Discard, nil, append([]string{"plan", flagDetailedExitcode, flagNoInput, flagNoColor}, vars...)...); after != 0 {
+		if after := d.plan(io.Discard, nil, vars); after != 0 {
 			return die("the plan after reconciling still proposes changes (exit %d)", after)
 		}
 		d.good("reconciled, and the plan is clean")
 	default:
 		return die("the plan after import failed with exit %d", status)
 	}
-
-	d.step("8/8  terraform destroy")
-	if d.tf(nil, nil, append([]string{"destroy", flagAutoApprove, flagNoInput, flagNoColor}, vars...)...) != 0 {
-		return die("terraform destroy failed")
-	}
-	d.good("destroyed")
-
-	d.step("What the fake saw")
-	if err := d.summary(); err != nil {
-		return err
-	}
-
-	d.out.Printf("\n%s%sPASS%s — against a fake. Read the header of internal/tools/demo/main.go for the caveats.\n", d.green, d.bold, d.reset)
-	d.out.Printf("\nIterate: %smake demo-up%s, then edit %sexamples/demo/main.tf%s and run terraform there.\n\n", d.bold, d.reset, d.bold, d.reset)
 	return nil
+}
+
+var replacementPlan = regexp.MustCompile(`must be replaced|forces replacement|destroy and then create`)
+
+func (d *demo) apply(stdout io.Writer, vars []string) int {
+	return d.tf(stdout, nil, append([]string{"apply", flagAutoApprove, flagNoInput, flagNoColor}, vars...)...)
+}
+
+func (d *demo) plan(stdout, stderr io.Writer, vars []string) int {
+	return d.tf(stdout, stderr, append([]string{"plan", flagDetailedExitcode, flagNoInput, flagNoColor}, vars...)...)
+}
+
+func (d *demo) explainImportPlan(plan []byte) error {
+	lines := strings.Split(string(plan), "\n")
+	if replacementPlan.Match(plan) {
+		d.showReplacements(lines)
+		return die(`the plan after import proposes REPLACING a running resource.
+   Nothing changed but the state's provenance, so this is a provider bug, not a
+   user error. Read internal/provider/clustertyperef.go.`)
+	}
+	d.note("the plan proposes one change to the cluster, and it is expected:")
+	first := slices.IndexFunc(lines, func(line string) bool { return strings.Contains(line, "will be updated in-place") })
+	if first >= 0 {
+		for _, line := range lines[first:] {
+			d.out.Println("     " + line)
+			if strings.HasPrefix(line, "    }") {
+				break
+			}
+		}
+	}
+	return nil
+}
+
+func (d *demo) showReplacements(lines []string) {
+	show := 0
+	for _, line := range lines {
+		if strings.Contains(line, "must be replaced") {
+			show = 14
+		}
+		if show > 0 {
+			d.out.Println("     " + line)
+			show--
+		}
+	}
 }
 
 var logTime = regexp.MustCompile(`^[0-9/]+ [0-9:]+ `)
 
-// summary is what the fake saw: its last 25 requests, and how many token
-// mints there were for how many requests.
 func (d *demo) summary() error {
 	raw, err := os.ReadFile(d.log)
 	if err != nil {

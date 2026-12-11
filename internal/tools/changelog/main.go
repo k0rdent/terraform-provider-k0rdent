@@ -1,31 +1,3 @@
-// Command changelog checks the entries in .changelog/ and renders them as a
-// release's section of CHANGELOG.md, in the format HashiCorp's changelog
-// specification sets out and the AWS and Google providers publish.
-//
-// Each pull request adds .changelog/<number>.txt holding one or more
-// go-changelog blocks:
-//
-//	```release-note:enhancement
-//	resource/<prefix>project: Add `region` argument
-//	```
-//
-// Entries live one file per pull request so that two branches never edit the
-// same lines, which is what a hand-edited CHANGELOG.md does on every merge.
-// .changelog/README.md is the guide for writing one.
-//
-// `make changelog-check` runs -check, which checks that every entry in the
-// directory parses. The changelog workflow runs it on every pull request with
-// CHANGELOG_PR, CHANGELOG_BASE and CHANGELOG_LABELS from the event, and then
-// it also diffs the directory against the base: the pull request has to add
-// or edit its own entry unless it carries the no-changelog-needed label, and
-// mustn't add a placeholder or touch another pull request's entry. `make
-// changelog` runs -render.
-//
-// The render reads the files on disk rather than diffing two git refs the way
-// go-changelog's changelog-build does. The release is cut from one branch and
-// the release pull request moves the rendered entries out of the directory, so
-// the directory is the unreleased section, and the check and the render read
-// the same thing CI just validated.
 package main
 
 import (
@@ -43,28 +15,19 @@ import (
 	"time"
 )
 
-// Note is one release-note block.
 type Note struct {
-	Type string
-	Body string
-	// Issue is the pull request number the file is named for, or the
-	// placeholder's name before the pull request exists.
+	Type  string
+	Body  string
 	Issue string
 }
 
-// noChangelogLabel excuses a pull request from adding an entry. It's the
-// label the AWS provider's readiness check reads. It excuses a missing entry
-// only: every entry in the directory is still checked.
 const noChangelogLabel = "no-changelog-needed"
 
-// The two new-* types whose body isn't a type name.
 const (
 	typeNewGuide    = "new-guide"
 	typeNewFunction = "new-function"
 )
 
-// The section each type renders under, in the order the specification lists
-// them. FEATURES gathers every new-* type, as the AWS template does.
 var sections = []struct {
 	heading string
 	types   []string
@@ -76,8 +39,6 @@ var sections = []struct {
 	{"BUG FIXES", []string{"bug"}},
 }
 
-// featureLabels is how a new-* entry is introduced. The body of one is only
-// the name, so the label carries what kind of thing it is.
 var featureLabels = map[string]string{
 	"new-resource":      "New Resource",
 	"new-data-source":   "New Data Source",
@@ -103,14 +64,6 @@ var (
 	functionID = `[a-z][a-z0-9_]*`
 )
 
-// parse reads one entry file. name is the file's base name. prefix is the
-// provider's type prefix, such as "example_", which every resource, data source,
-// ephemeral resource, list resource and action name starts with.
-//
-// It's stricter than go-changelog, which reads whatever blocks it finds and
-// ignores the rest. A fence that's indented, misspelled or never closed is a
-// note go-changelog drops without a word, and the release ships without it.
-// Here anything that isn't a well-formed block is refused.
 func parse(name, body, prefix string) ([]Note, []string) {
 	issue := strings.TrimSuffix(name, ".txt")
 	rules := newBodyRules(prefix)
@@ -159,8 +112,6 @@ func parse(name, body, prefix string) ([]Note, []string) {
 	return notes, problems
 }
 
-// blockText reads a block's lines from from on, without blank ones. It
-// returns the index of the closing fence, and whether there was one.
 func blockText(lines []string, from int) (text []string, end int, closed bool) {
 	for end = from; end < len(lines); end++ {
 		if lines[end] == "```" {
@@ -173,7 +124,6 @@ func blockText(lines []string, from int) (text []string, end int, closed bool) {
 	return text, end, false
 }
 
-// bodyRules is what a note's one line must look like, by type.
 type bodyRules struct {
 	prefix                            string
 	subsystem, bareName, bareFunction *regexp.Regexp
@@ -190,7 +140,6 @@ func newBodyRules(prefix string) bodyRules {
 	}
 }
 
-// problem says what's wrong with a note of type typ, or is "" when nothing.
 func (r bodyRules) problem(typ, body string) string {
 	switch {
 	case typ == typeNewGuide:
@@ -211,13 +160,10 @@ func (r bodyRules) problem(typ, body string) string {
 	return ""
 }
 
-// notAnEntry is a file in the directory that isn't an entry: the guide, and
-// dotfiles an editor or the operating system leaves behind.
 func notAnEntry(name string) bool {
 	return name == "README.md" || strings.HasPrefix(name, ".")
 }
 
-// load parses every entry in dir.
 func load(dir, prefix string) ([]Note, []string) {
 	entries, err := os.ReadDir(dir)
 	if err != nil {
@@ -246,30 +192,16 @@ func load(dir, prefix string) ([]Note, []string) {
 	return notes, problems
 }
 
-// check validates the format of every entry in dir. It's all `make check`
-// runs, since a local tree has no pull request to judge.
 func check(dir, prefix string) []string {
 	_, problems := load(dir, prefix)
 	return problems
 }
 
-// change is one file the pull request changed in the entries directory, as
-// git diff --name-status reports it: 'A'dded, 'M'odified, 'D'eleted, or 'T'
-// for a type change.
 type change struct {
 	status byte
 	name   string
 }
 
-// diffChanges lists what the pull request changed in dir, from where its
-// branch left base to HEAD. In CI HEAD is the pull request merged into its
-// base, and the three-dot form diffs from their merge base, so a base that
-// has moved on since doesn't show up as this pull request undoing it.
-// When HEAD is that merge, its first parent is the base as it is now, so the
-// diff starts there instead: the event's base sha can be older (a reopened
-// pull request or a rerun keeps it), and what the base gained since isn't
-// this pull request's. Renames are a delete and an add, so a renamed entry is
-// judged as both.
 func diffChanges(repoDir, base, dir string) ([]change, error) {
 	if err := exec.Command("git", "-C", repoDir, "rev-parse", "--verify", "-q", "HEAD^2").Run(); err == nil {
 		if err := exec.Command("git", "-C", repoDir, "cat-file", "-e", base+"^{commit}").Run(); err != nil {
@@ -286,7 +218,6 @@ func diffChanges(repoDir, base, dir string) ([]change, error) {
 		}
 		return nil, fmt.Errorf("git diff against %s: %w", base, err)
 	}
-	// -z writes status NUL path NUL, so a path can't be misread.
 	fields := strings.Split(strings.TrimSuffix(string(out), "\x00"), "\x00")
 	var changes []change
 	for i := 0; i+1 < len(fields); i += 2 {
@@ -295,16 +226,6 @@ func diffChanges(repoDir, base, dir string) ([]change, error) {
 	return changes, nil
 }
 
-// prCheck judges what pull request pr changed in the entries directory.
-//
-// It passes when the pull request adds or edits its own <pr>.txt, or carries
-// the no-changelog-needed label. A placeholder fails only when this pull
-// request adds it, since one it inherits from a base branch further down a
-// stack is that branch's to rename. Adding, editing or deleting any other
-// pull request's entry fails unless the label is set, because each entry
-// belongs to the pull request it's named for. The label excuses that, for a
-// pull request whose purpose is to fix up entries, and never excuses adding
-// a placeholder.
 func prCheck(pr string, prLabels []string, changes []change) []string {
 	if !prNumber.MatchString(pr) {
 		return []string{fmt.Sprintf("%q isn't a pull request number", pr)}
@@ -331,7 +252,6 @@ func prCheck(pr string, prLabels []string, changes []change) []string {
 				"Label it %s if changing it is the point", c.name, noChangelogLabel))
 		}
 	}
-	// The rename is the whole fix, so a missing entry isn't reported as well.
 	if !hasOwn && !addsPlaceholder && !labelled {
 		problems = append(problems, fmt.Sprintf("this pull request adds no .changelog/%s. Add one as .changelog/README.md "+
 			"describes, or, for a change no configuration can see, label the pull request %s", own, noChangelogLabel))
@@ -339,9 +259,6 @@ func prCheck(pr string, prLabels []string, changes []change) []string {
 	return problems
 }
 
-// labels reads the pull request's labels from what CI passes: the JSON array
-// toJSON(github.event.pull_request.labels.*.name) writes, or, by hand, a
-// comma-separated list.
 func labels(s string) []string {
 	s = strings.TrimSpace(s)
 	if s == "" {
@@ -359,8 +276,6 @@ func labels(s string) []string {
 	return out
 }
 
-// providerFirst orders provider-wide note lines before the rest, and then
-// alphabetically.
 func providerFirst(a, b string) int {
 	pa, pb := strings.HasPrefix(a, "* provider: "), strings.HasPrefix(b, "* provider: ")
 	if pa != pb {
@@ -372,12 +287,6 @@ func providerFirst(a, b string) int {
 	return strings.Compare(a, b)
 }
 
-// render writes one release's section. An empty date is the unreleased
-// section, which the specification heads "(Unreleased)".
-//
-// Within a section, provider-wide notes come first and the rest go in
-// alphabetical order, which sorts them by what they change, as the
-// specification asks. FEATURES sorts by kind, then name.
 func render(notes []Note, version, date, repo string) string {
 	when := "Unreleased"
 	if d, err := time.Parse(time.DateOnly, date); err == nil {
@@ -473,7 +382,6 @@ func fail(msg string) {
 	os.Exit(1)
 }
 
-// failOn says each problem, then fails with msg if there was one.
 func failOn(problems []string, msg string) {
 	for _, p := range problems {
 		say(p)

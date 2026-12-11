@@ -1,54 +1,3 @@
-// Command commentratchet holds the Go files listed in ci/comment-lines.tsv at
-// or below their comment-line ceilings, and lowers a ceiling when a file's
-// count drops. docs/adr/0012-repository-quality-gates.md says why.
-//
-// It counts comment lines in the tracked and untracked, not-ignored Go files
-// outside internal/k0rdent, the generated client. Two kinds don't count:
-//
-//   - Doc comments. That's the group go/ast attaches as Doc to a FuncDecl,
-//     GenDecl, TypeSpec, ValueSpec, Field or ImportSpec outside a function
-//     body, and the package doc. Go expects them on exported names, so a
-//     ceiling must never stop someone documenting a new one. Review
-//     catches a doc comment that only restates the code.
-//   - Directives: `//go:`, `//nolint:`, `//line `, `// +build `, `//export `,
-//     `//extern ` and the generated-code marker. The compiler, cgo, gccgo
-//     and the linters read them, so they're machine input, not prose, and
-//     deleting one changes a build or a lint. The reason after a `//nolint:`
-//     list is part of the same comment and doesn't count either. One
-//     without a list does count. The request-rule test refuses that form
-//     outside tests, so it isn't a directive this repository uses.
-//
-// Every other comment line counts: those inside function bodies, including
-// one above a local declaration, trailing line comments, and loose groups
-// between declarations.
-//
-// Only listed files are checked. A file that isn't listed has no ceiling, and
-// the tool never adds one, so the list only loses rows or lowers numbers. A
-// listed file that's gone loses its row, unless git sees it renamed. Then its
-// ceiling moves to the new path. Renames come from git's own detection
-// between the merge base of HEAD and -base and the worktree as it is:
-//
-//	git merge-base HEAD origin/main
-//	GIT_INDEX_FILE=<temp> git add -A -- '*.go'
-//	git diff --cached -M --name-status <merge base> -- '*.go'
-//
-// The throwaway index holds every Go file in the worktree, so a rename is seen
-// whether it's committed, staged or a plain mv. The merge base covers every
-// commit on the branch, locally and in CI, where the checkout fetches the full
-// history so origin/main is there. Git only runs when a listed file is gone
-// and an unlisted one exists, the one case where a rename could be hiding.
-//
-// Usage, from the repository root:
-//
-//	go run ./internal/tools/commentratchet [-baseline FILE] [-base REF]
-//	    fail when any listed file grew past its ceiling, and write nothing.
-//	    Otherwise rewrite FILE with the lower counts, the renamed paths and
-//	    without the deleted files. CI fails when that rewrite isn't committed.
-//	go run ./internal/tools/commentratchet -write [-baseline FILE]
-//	    replace FILE with the current counts of every file. Only for the
-//	    first baseline: it accepts growth and lists new files.
-//
-// Exits 0 when no listed file grew, 1 when one did, 2 when it can't run.
 package main
 
 import (
@@ -75,7 +24,6 @@ func main() {
 	os.Exit(run(os.Args[1:], ".", os.Stdout, os.Stderr))
 }
 
-// errGrew is the one failure that exits 1.
 var errGrew = errors.New("comment lines grew past the baseline")
 
 func run(args []string, dir string, stdout, stderr io.Writer) int {
@@ -100,43 +48,70 @@ func ratchet(args []string, dir string, stdout, stderr *cliout.Writer) error {
 	flags := flag.NewFlagSet("commentratchet", flag.ContinueOnError)
 	flags.SetOutput(stderr)
 	baseline := flags.String("baseline", "ci/comment-lines.tsv", "per-file comment-line ceilings")
+	density := flags.String("density-baseline", "", "check the whole-source comment ratio against this file")
 	base := flags.String("base", "origin/main", "the branch whose merge base with HEAD renames are found from")
 	write := flags.Bool("write", false, "replace the baseline with the current counts")
 	if err := flags.Parse(args); err != nil {
 		return err
 	}
-	path := filepath.Join(dir, *baseline)
+	if *density != "" {
+		if *write {
+			return errors.New("the comment density check does not write a baseline")
+		}
+		return checkDensity(dir, *density, stdout)
+	}
+	return fileRatchet(dir, *baseline, *base, *write, stdout, stderr)
+}
+
+func fileRatchet(dir, baseline, base string, write bool, stdout, stderr *cliout.Writer) error {
+	path := filepath.Join(dir, baseline)
 	current, err := currentCounts(dir)
 	if err != nil {
 		return err
 	}
-	if *write {
-		if err = writeBaseline(path, current); err != nil {
+	if write {
+		if err := writeBaseline(path, current); err != nil {
 			return err
 		}
 		stdout.Printf("wrote a baseline of %d lines in %d files\n", total(current), len(current))
 		return nil
 	}
+	return checkCeilings(dir, path, baseline, base, current, stdout, stderr)
+}
+
+func checkCeilings(dir, path, baseline, base string, current map[string]int, stdout, stderr *cliout.Writer) error {
 	recorded, err := readBaseline(path)
 	if err != nil {
 		return fmt.Errorf("read the baseline: %w", err)
 	}
 	moved := map[string]string{}
 	if renameable(recorded, current) {
-		if moved, err = renames(dir, *base); err != nil {
+		if moved, err = renames(dir, base); err != nil {
 			return fmt.Errorf("find renamed files: %w", err)
 		}
 	}
+	next, err := tightenCeilings(recorded, current, moved, stderr)
+	if err != nil {
+		return err
+	}
+	if !same(next, recorded) {
+		if err = writeBaseline(path, next); err != nil {
+			return fmt.Errorf("lower the baseline: %w", err)
+		}
+		stdout.Printf("comment baseline moved from %d lines in %d files to %d in %d. Commit %s\n", total(recorded), len(recorded), total(next), len(next), baseline)
+		return nil
+	}
+	stdout.Printf("comment baseline holds at %d lines in %d files\n", total(next), len(next))
+	return nil
+}
+
+func tightenCeilings(recorded, current map[string]int, moved map[string]string, stderr *cliout.Writer) (map[string]int, error) {
 	next := make(map[string]int, len(recorded))
 	grew := false
 	for _, name := range union(recorded, nil) {
-		now := name
-		if _, ok := current[name]; !ok {
-			to, renamed := moved[name]
-			if _, listed := recorded[to]; !renamed || listed {
-				continue
-			}
-			now = to
+		now := ceilingPath(name, recorded, current, moved)
+		if now == "" {
+			continue
 		}
 		ceiling, count := recorded[name], current[now]
 		if count > ceiling {
@@ -150,20 +125,22 @@ func ratchet(args []string, dir string, stdout, stderr *cliout.Writer) error {
 		next[now] = count
 	}
 	if grew {
-		return errGrew
+		return nil, errGrew
 	}
-	if !same(next, recorded) {
-		if err = writeBaseline(path, next); err != nil {
-			return fmt.Errorf("lower the baseline: %w", err)
-		}
-		stdout.Printf("comment baseline moved from %d lines in %d files to %d in %d. Commit %s\n", total(recorded), len(recorded), total(next), len(next), *baseline)
-		return nil
-	}
-	stdout.Printf("comment baseline holds at %d lines in %d files\n", total(next), len(next))
-	return nil
+	return next, nil
 }
 
-// renameable reports whether a listed file is gone and an unlisted one exists.
+func ceilingPath(name string, recorded, current map[string]int, moved map[string]string) string {
+	if _, exists := current[name]; exists {
+		return name
+	}
+	to := moved[name]
+	if _, listed := recorded[to]; listed {
+		return ""
+	}
+	return to
+}
+
 func renameable(recorded, current map[string]int) bool {
 	gone, unlisted := false, false
 	for name := range recorded {
@@ -181,8 +158,6 @@ func renameable(recorded, current map[string]int) bool {
 
 var goFiles = []string{"--", "*.go", ":(exclude)internal/k0rdent/**"}
 
-// renames maps each Go file git sees renamed since the merge base of HEAD
-// and base to its new path.
 func renames(dir, base string) (_ map[string]string, err error) {
 	mergeBase, err := gitOut(dir, nil, "merge-base", "HEAD", base)
 	if err != nil {
@@ -291,9 +266,6 @@ func countFile(path string) (int, error) {
 	return n, nil
 }
 
-// docComments returns the package doc and the Doc group of every declaration,
-// spec and field outside a function body. Inside a body, a comment above a
-// local declaration is a line comment like any other.
 func docComments(file *ast.File) map[*ast.CommentGroup]bool {
 	docs := map[*ast.CommentGroup]bool{}
 	add := func(group *ast.CommentGroup) {

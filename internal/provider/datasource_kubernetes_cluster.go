@@ -19,32 +19,6 @@ var (
 
 func newClusterDataSource() datasource.DataSource { return &clusterDataSource{} }
 
-// clusterDataSource reads a cluster this configuration does not manage.
-//
-// # Why this is not just the resource with Read
-//
-// It carries what the resource must not: health, the state message and reason,
-// the hosted control plane's judgement and the current operation with its
-// start and end times. Each of those moves without the configuration moving,
-// so on the resource it would be a diff on every refresh. A data source is
-// re-read every run and compared against nothing.
-//
-// # Why it exists at all
-//
-// A configuration in one state boundary has to be able to name a cluster
-// managed in another without taking ownership of it. Passing the cluster's id
-// to the kubeconfig data source as a bare string couples the two
-// configurations through a literal and says nothing about whether the cluster
-// is even up.
-//
-// # What it deliberately does not carry
-//
-// The control plane's CA certificate. The platform returns it beside the API
-// server URL and a data source writes everything it reads into plain-text
-// state, so it is left out under the same rule that keeps the kubeconfig body
-// in an ephemeral resource. The URL alone is what a configuration needs to
-// decide where to point something; the material to authenticate with belongs
-// on the ephemeral path.
 type clusterDataSource struct{ meta *Meta }
 
 type clusterDataSourceModel struct {
@@ -325,7 +299,6 @@ func (d *clusterDataSource) Read(ctx context.Context, req datasource.ReadRequest
 
 	includeStages := true
 	got, err := d.meta.Client.GetClusterWithResponse(ctx, target.region, target.project, data.ID.ValueString(),
-		// Without it the operation carries no progress.
 		&k0rdent.GetClusterParams{IncludeStages: &includeStages})
 	if err != nil || got.JSON200 == nil {
 		httpResp, body := got.HTTPResult()
@@ -400,15 +373,12 @@ func (data *clusterDataSourceModel) fill(c k0rdent.Cluster) diag.Diagnostics {
 	return diags
 }
 
-// apiEndpointDescription is `api_endpoint` on the cluster resource and data
-// source alike.
 func apiEndpointDescription() string {
 	return "URL of the Kubernetes API server. Null until the control plane has one. The certificate to " +
 		"trust it with isn't returned here: the `" + ResourceName("cluster_kubeconfig") + "` ephemeral " +
 		"resource carries it."
 }
 
-// apiEndpointOf is the cluster's API server URL, null until it has one.
 func apiEndpointOf(c k0rdent.Cluster) types.String {
 	if c.ControlPlane == nil || c.ControlPlane.Endpoint == nil {
 		return types.StringNull()

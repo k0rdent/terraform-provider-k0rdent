@@ -61,19 +61,19 @@ func TestANarrowedGrantMatchesOneInterface(t *testing.T) {
 	hosts := o.instancesOf(g)
 
 	mac := hosts[1].mac
-	got, ok := o.narrowedAddresses(g, fakeConsumerNetwork{Type: "ethernet", MacAddress: &mac})
+	got, ok := narrowedAddresses(hosts, fakeConsumerNetwork{Type: "ethernet", MacAddress: &mac})
 	if !ok || len(got) != 1 || got[0] != hosts[1].ethernet {
 		t.Errorf("narrowed to %s: got %v, want [%s]", mac, got, hosts[1].ethernet)
 	}
 
 	guid := hosts[0].guid
-	got, ok = o.narrowedAddresses(g, fakeConsumerNetwork{Type: "infiniband", GUID: &guid})
+	got, ok = narrowedAddresses(hosts, fakeConsumerNetwork{Type: "infiniband", GUID: &guid})
 	if !ok || len(got) != 1 || got[0] != hosts[0].ibA {
 		t.Errorf("narrowed to %s: got %v, want [%s]", guid, got, hosts[0].ibA)
 	}
 
 	other := "02:00:00:00:00:00"
-	if _, ok := o.narrowedAddresses(g, fakeConsumerNetwork{Type: "ethernet", MacAddress: &other}); ok {
+	if _, ok := narrowedAddresses(hosts, fakeConsumerNetwork{Type: "ethernet", MacAddress: &other}); ok {
 		t.Error("a MAC address on no member matched")
 	}
 }

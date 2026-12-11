@@ -14,22 +14,6 @@ import (
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent"
 )
 
-// The singular read-only forms of the four networking resources.
-//
-// The plural data sources beside these answer a different question. They exist
-// for discovery: what networks does this project have, which of them did a
-// cluster create for itself, which security groups are in play. They
-// return summaries, and selecting one means filtering a list.
-//
-// These answer the question a second state boundary asks, which is not a
-// question about discovery at all. It already knows the name. What it needs is
-// to say that name and get the thing, without adopting it and without the
-// configuration that built it. Filtering a list to find something you can
-// already name is a workaround for a data source that does not exist.
-//
-// They are together in one file because they are one idea repeated four times
-// and reading them side by side is how you check that they are consistent.
-
 var (
 	_ datasource.DataSource              = (*networkDataSource)(nil)
 	_ datasource.DataSourceWithConfigure = (*networkDataSource)(nil)
@@ -57,10 +41,6 @@ type networkDataSource struct{ meta *Meta }
 type subnetDataSource struct{ meta *Meta }
 type securityGroupDataSource struct{ meta *Meta }
 type vpcPeeringDataSource struct{ meta *Meta }
-
-// ---------------------------------------------------------------------------
-// Network
-// ---------------------------------------------------------------------------
 
 type networkDataSourceModel struct {
 	ID      types.String `tfsdk:"id"`
@@ -160,13 +140,8 @@ func (d *networkDataSource) Read(ctx context.Context, req datasource.ReadRequest
 		return
 	}
 
-	// The same union decoder the resource uses, rather than a second one. A
-	// data source and a resource disagreeing about what a network's `type` is
-	// would be a very confusing bug to find.
 	view, err := networkViewOf(*got.JSON200)
 	if err != nil {
-		// Local: the response decoded but its union did not, so there is no
-		// upstream code to report.
 		resp.Diagnostics.AddError("The network could not be read", redactDiagnosticText(err.Error()))
 		return
 	}
@@ -203,10 +178,6 @@ func (d *networkDataSource) Read(ctx context.Context, req datasource.ReadRequest
 
 	resp.Diagnostics.Append(resp.State.Set(ctx, &data)...)
 }
-
-// ---------------------------------------------------------------------------
-// Subnet
-// ---------------------------------------------------------------------------
 
 type subnetDataSourceModel struct {
 	ID      types.String `tfsdk:"id"`
@@ -339,10 +310,6 @@ func (data *subnetDataSourceModel) fill(s k0rdent.Subnet) diag.Diagnostics {
 	return diags
 }
 
-// ---------------------------------------------------------------------------
-// Security group
-// ---------------------------------------------------------------------------
-
 type securityGroupDataSourceModel struct {
 	ID      types.String `tfsdk:"id"`
 	Region  types.String `tfsdk:"region"`
@@ -413,15 +380,11 @@ func (d *securityGroupDataSource) Schema(_ context.Context, _ datasource.SchemaR
 	documentDataSourceSchema(&resp.Schema)
 }
 
-// ruleDataSourceAttributes is the resource's rule shape, read only. It's built
-// from ruleAttributes so the names and descriptions can't drift apart.
 func ruleDataSourceAttributes() map[string]schema.Attribute {
 	out := map[string]schema.Attribute{}
 	for name, attr := range ruleAttributes() {
 		s, ok := attr.(rschema.StringAttribute)
 		if !ok {
-			// Every rule field is a string today. Another type needs its own
-			// case here, and every schema test fails until it has one.
 			panic(fmt.Sprintf("rule attribute %q is a %T, which the data source can't mirror", name, attr))
 		}
 		out[name] = schema.StringAttribute{Computed: true, MarkdownDescription: s.MarkdownDescription}
@@ -473,15 +436,9 @@ func (data *securityGroupDataSourceModel) fill(g k0rdent.SecurityGroup) {
 		data.State = types.StringValue(string(*g.State))
 	}
 
-	// The resource's conversion, with no configuration to keep a port spelling
-	// from. Never nil: an empty group reads as [], so length() works on it.
 	data.Ingress = append([]ruleModel{}, rulesFrom(g.Rules.Ingress, nil)...)
 	data.Egress = append([]ruleModel{}, rulesFrom(g.Rules.Egress, nil)...)
 }
-
-// ---------------------------------------------------------------------------
-// VPC peering
-// ---------------------------------------------------------------------------
 
 type vpcPeeringDataSourceModel struct {
 	ID      types.String `tfsdk:"id"`

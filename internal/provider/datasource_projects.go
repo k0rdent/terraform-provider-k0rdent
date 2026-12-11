@@ -1,8 +1,9 @@
 package provider
 
 import (
+	"cmp"
 	"context"
-	"sort"
+	"slices"
 
 	"github.com/hashicorp/terraform-plugin-framework/datasource"
 	"github.com/hashicorp/terraform-plugin-framework/datasource/schema"
@@ -55,7 +56,6 @@ func (d *projectsDataSource) Schema(_ context.Context, _ datasource.SchemaReques
 			},
 			nameDisplayNameRegex: displayNameRegexAttribute("projects"),
 			nameStatus:           stateFilterAttribute("projects", nameStatus, projectStatusesFilter, true),
-			// See ADR 0006.
 			"projects": schema.ListNestedAttribute{
 				Computed: true,
 				MarkdownDescription: "The projects. Sorted by `id`, then `organization_id`. " +
@@ -96,7 +96,6 @@ func (d *projectsDataSource) Schema(_ context.Context, _ datasource.SchemaReques
 					},
 				},
 			},
-			// Same positions as `projects`.
 			"ids": schema.ListAttribute{
 				Computed:    true,
 				ElementType: types.StringType,
@@ -115,17 +114,13 @@ func (d *projectsDataSource) Configure(_ context.Context, req datasource.Configu
 func (d *projectsDataSource) Read(ctx context.Context, req datasource.ReadRequest, resp *datasource.ReadResponse) {
 	var data projectsModel
 	resp.Diagnostics.Append(req.Config.Get(ctx, &data)...)
-	if resp.Diagnostics.HasError() {
-		return
-	}
-	if !providerConfigured(d.meta, &resp.Diagnostics) {
+	if resp.Diagnostics.HasError() || !providerConfigured(d.meta, &resp.Diagnostics) {
 		return
 	}
 
 	var params k0rdent.ListProjectsParams
-	if !data.OrganizationID.IsNull() && !data.OrganizationID.IsUnknown() {
-		v := data.OrganizationID.ValueString()
-		params.OrganizationId = &v
+	if org, ok := known(data.OrganizationID); ok {
+		params.OrganizationId = &org
 	}
 	filter, diags := readObjectFilter(ctx, types.MapNull(types.StringType), data.DisplayNameRegex, data.Status)
 	resp.Diagnostics.Append(diags...)
@@ -141,12 +136,12 @@ func (d *projectsDataSource) Read(ctx context.Context, req datasource.ReadReques
 	if !ok {
 		return
 	}
-	data.Projects = []projectEntryModel{}
+	projects = slices.DeleteFunc(projects, func(p k0rdent.Project) bool {
+		return !filter.keeps(filterSubject{displayName: p.DisplayName, state: stateString(p.Status)})
+	})
+	data.Projects = make([]projectEntryModel, 0, len(projects))
 	for _, p := range projects {
-		if !filter.keeps(filterSubject{displayName: p.DisplayName, state: stateString(p.Status)}) {
-			continue
-		}
-		entry := projectEntryModel{
+		data.Projects = append(data.Projects, projectEntryModel{
 			ID:             stringOrNull(p.Id),
 			DisplayName:    textOrNull(p.DisplayName),
 			Description:    textOrNull(p.Description),
@@ -154,25 +149,19 @@ func (d *projectsDataSource) Read(ctx context.Context, req datasource.ReadReques
 			OrganizationID: stringOrNull(p.OrganizationId),
 			Region:         stringOrNull(p.Region),
 			SelfLink:       stringOrNull(p.SelfLink),
-		}
-		data.Projects = append(data.Projects, entry)
+		})
 	}
 
-	// See ADR 0006.
-	sort.SliceStable(data.Projects, func(i, j int) bool {
-		a, b := data.Projects[i], data.Projects[j]
-		if a.ID.ValueString() != b.ID.ValueString() {
-			return a.ID.ValueString() < b.ID.ValueString()
-		}
-		return a.OrganizationID.ValueString() < b.OrganizationID.ValueString()
+	slices.SortStableFunc(data.Projects, func(a, b projectEntryModel) int {
+		return cmp.Or(cmp.Compare(a.ID.ValueString(), b.ID.ValueString()),
+			cmp.Compare(a.OrganizationID.ValueString(), b.OrganizationID.ValueString()))
 	})
 
-	list, diags := listedIDs(ctx, data.Projects, func(row projectEntryModel) types.String { return row.ID })
+	data.IDs, diags = listedIDs(ctx, data.Projects, func(row projectEntryModel) types.String { return row.ID })
 	resp.Diagnostics.Append(diags...)
 	if resp.Diagnostics.HasError() {
 		return
 	}
-	data.IDs = list
 
 	resp.Diagnostics.Append(resp.State.Set(ctx, &data)...)
 }

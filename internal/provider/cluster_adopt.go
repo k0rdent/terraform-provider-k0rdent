@@ -16,8 +16,6 @@ import (
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent"
 )
 
-// adoptCluster is import's unattended counterpart: it checks without creating,
-// and absence is a clean exit.
 func adoptCluster(ctx context.Context, c convergingCreate) (createOutcome, createdAs, diag.Diagnostics) {
 	var diags diag.Diagnostics
 	l := c.lookup(ctx, c.key.id)
@@ -51,7 +49,6 @@ type adoptedCreate struct {
 	cluster k0rdent.Cluster
 }
 
-// state is the plan's prior state, which an import block's plan refreshes.
 func (r *clusterResource) checkAdoptOnly(ctx context.Context, plan tfsdk.Plan, state tfsdk.State, config tfsdk.Config, diags *diag.Diagnostics) *adoptedCreate {
 	configuredToken := configuredCreateToken(ctx, config, diags)
 	if diags.HasError() {
@@ -100,8 +97,6 @@ func adoptReadAccepted(diags *diag.Diagnostics, a clusterAnswer, id string, held
 		}
 		return false
 	case a.kind == clusterGone && held:
-		// A plan's refresh drops a row whose cluster is gone, so prior
-		// state over a 404 is a saved plan applied after the cluster went.
 		diags.AddAttributeError(path.Root("id"), fmt.Sprintf("The cluster %q is gone", id),
 			fmt.Sprintf("This plan adopts cluster %q, which state holds, but the platform now answers 404 for "+
 				"it. Nothing was recorded, created or deleted. Run `terraform plan` again: its refresh drops "+
@@ -131,7 +126,72 @@ func refuseUnverifiedAdoptCreate(diags *diag.Diagnostics, reason string) {
 		redactDiagnosticText(reason+" "+unverifiedAdoptCreateAdvice))
 }
 
-// held is true when the plan has prior state, as an import block's plan does.
+// clusterCreateInputs are what a create plan compares with the cluster it
+// would adopt. The rest are unknown in the plan, or the create records them
+// from the plan.
+func clusterCreateInputs() []string {
+	return []string{
+		nameClusterType, nameDescription, nameDisplayName, nameNodePool, nameSecurityGroups,
+		nameSSHAccess, nameStorageCeilingGiB, "tags", tagsAllAttribute,
+	}
+}
+
+// checkAdoptCreatePlan refuses an adopt-only plan without prior state whose
+// planned inputs differ from what the create readback records for the
+// token-matched cluster the plan read.
+func (r *clusterResource) checkAdoptCreatePlan(ctx context.Context, found adoptedCreate, plan tfsdk.Plan, diags *diag.Diagnostics) {
+	if recorded, ok := r.adoptedCreateState(ctx, found, plan, true, diags); ok {
+		newCreateDrift(nameCluster, true, plan).compare(diags, plan.Raw, recorded, clusterCreateInputs())
+	}
+}
+
+// warnPlainCreateDrift warns when a plain create plan without prior state
+// differs from the token-matched cluster the plan read. Its apply would adopt
+// that cluster and refuse to record it. This plan can't tell a lost-state
+// retry from a tainted row's replacement, so it only warns. It skips the SSH
+// access read, which the plan doesn't otherwise send, so it doesn't compare
+// `ssh_access`. The apply still does.
+func (r *clusterResource) warnPlainCreateDrift(ctx context.Context, found adoptedCreate, plan tfsdk.Plan, diags *diag.Diagnostics) {
+	var unread diag.Diagnostics
+	recorded, ok := r.adoptedCreateState(ctx, found, plan, false, &unread)
+	if !ok || unread.HasError() {
+		return
+	}
+	drift := newCreateDrift(nameCluster, false, plan)
+	drift.planWarning = true
+	drift.compare(diags, plan.Raw, recorded, slices.DeleteFunc(clusterCreateInputs(), func(name string) bool { return name == nameSSHAccess }))
+}
+
+// adoptedCreateState is the state the create readback would record for the
+// token-matched cluster the plan read. readSSH reads its SSH access too.
+func (r *clusterResource) adoptedCreateState(ctx context.Context, found adoptedCreate, plan tfsdk.Plan, readSSH bool, diags *diag.Diagnostics) (tftypes.Value, bool) {
+	var planned clusterModel
+	if d := plan.Get(ctx, &planned); d.HasError() {
+		diags.Append(d...)
+		return tftypes.Value{}, false
+	}
+	// The projection the create readback applies. Its warnings repeat at apply.
+	got, d := clusterStateFrom(ctx, found.cluster, planned, r.meta.defaultTags())
+	if d.HasError() {
+		refuseUnverifiedAdoptCreate(diags, fmt.Sprintf("The plan couldn't project cluster %q: %s.", found.id, d.Errors()[0].Summary()))
+		return tftypes.Value{}, false
+	}
+	if readSSH {
+		// A failed read leaves the planned value, as the readback does when its read fails.
+		users, reported, _ := r.readSSHAccess(ctx, found.target, found.id, planned.SSHAccess)
+		if reported && (!noSSHUsers(users) || noSSHUsers(got.SSHAccess)) {
+			got.SSHAccess = users
+		}
+	}
+	got.SSHAccess = sshAccessWithoutUnknownCredentials(ctx, got.SSHAccess, &d)
+	recorded := tfsdk.State{Schema: plan.Schema, Raw: tftypes.NewValue(plan.Raw.Type(), nil)}
+	if d := recorded.Set(ctx, &got); d.HasError() {
+		diags.Append(d...)
+		return tftypes.Value{}, false
+	}
+	return recorded.Raw, true
+}
+
 func (e existing) refuseAdopt(diags *diag.Diagnostics, token string, held bool) {
 	provenance := "it carries no create token"
 	if token != "" {
@@ -166,8 +226,6 @@ func (r *clusterResource) ValidateConfig(ctx context.Context, req resource.Valid
 			"Terraform hides taint from the provider, so an adopt plan can tell Terraform to delete and create the cluster instead of adopting it.")
 }
 
-// Settings that control Terraform's next operation stay configurable, and
-// everything else comes from the refresh or import.
 func adoptInputs() []string {
 	return []string{
 		nameClusterType, nameDescription, nameDisplayName, nameNodePool, nameSecurityGroups,
@@ -185,6 +243,7 @@ func planAdoptedCluster(req resource.ModifyPlanRequest, resp *resource.ModifyPla
 		return
 	}
 	for _, name := range adoptInputs() {
+		resp.RequiresReplace = slices.DeleteFunc(resp.RequiresReplace, path.Root(name).Equal)
 		observed, input := prior[name], configured[name]
 		if !input.IsNull() && !observed.Equal(input) {
 			if observed.IsNull() {
@@ -201,14 +260,6 @@ func planAdoptedCluster(req resource.ModifyPlanRequest, resp *resource.ModifyPla
 		resp.Diagnostics.AddAttributeWarning(path.Root(nameSSHPublicKeysWO), "Adopt-only ignores configured SSH keys",
 			"This run doesn't change or compare `ssh_public_keys_wo`. Set `adopt_only = false` to apply a change to the cluster.")
 	}
-	resp.RequiresReplace = slices.DeleteFunc(resp.RequiresReplace, func(p path.Path) bool {
-		for _, name := range adoptInputs() {
-			if p.Equal(path.Root(name)) {
-				return true
-			}
-		}
-		return false
-	})
 	for name, attribute := range resp.Plan.Schema.GetAttributes() {
 		if attribute.IsComputed() && !attribute.IsOptional() {
 			planned[name] = prior[name]
@@ -217,8 +268,6 @@ func planAdoptedCluster(req resource.ModifyPlanRequest, resp *resource.ModifyPla
 	resp.Plan.Raw = tftypes.NewValue(resp.Plan.Raw.Type(), planned)
 }
 
-// An omitted optional value still clears that metadata, as it did before
-// adopt-only.
 func planUnconfiguredClusterMetadata(ctx context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse) {
 	if resp.Plan.Raw.IsNull() || req.Config.Raw.IsNull() {
 		return

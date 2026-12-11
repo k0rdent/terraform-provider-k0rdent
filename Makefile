@@ -48,7 +48,7 @@ help: ## List targets
 		| awk 'BEGIN {FS = ":.*?## "}; {printf "  \033[36m%-16s\033[0m %s\n", $$1, $$2}'
 
 .PHONY: check
-check: hygiene public-text-check secrets-check doc-commands golden-commits-test golden-commits-check fmt-check comment-ratchet vet lint deadcode cognitive-ratchet test client-check docs-check vulncheck changelog-check actionlint zizmor ## Everything CI runs
+check: hygiene public-text-check secrets-check doc-commands golden-commits-test golden-commits-check fmt-check comment-ratchet vet lint nolint-check deadcode cognitive-ratchet test client-check docs-check vulncheck changelog-check actionlint zizmor weighted-crud-check ## Everything CI runs
 
 .PHONY: vulncheck
 vulncheck: ## Gate S6: reachable known vulnerabilities, under the CI Go and the release Go
@@ -345,12 +345,29 @@ fmt-check: ## Fail when sources are unformatted
 	fi
 
 .PHONY: comment-ratchet
-comment-ratchet: ## Fail when a listed Go file's comment lines grow past ci/comment-lines.tsv, and lower, move or drop its ceilings
+comment-ratchet: ## Check Go comment density and the listed per-file ceilings
+	go run ./internal/tools/commentratchet -density-baseline ci/comment-density.tsv
 	go run ./internal/tools/commentratchet -baseline ci/comment-lines.tsv
+
+.PHONY: weighted-crud-check
+weighted-crud-check: ## Print weighted CRUD and hold both ceilings
+	@go run ./internal/tools/providerlines -check .
 
 .PHONY: lint
 lint: ## golangci-lint
 	golangci-lint run ./...
+
+.PHONY: nolint-check
+nolint-check: ## Fail when a Go lint suppression does not give a reason
+	go run ./internal/tools/scorecard -nolint-only
+
+.PHONY: scorecard
+scorecard: ## Print the provider quality score and the evidence for each check
+	@go run ./internal/tools/scorecard
+
+.PHONY: scorecard-check
+scorecard-check: ## Print the provider quality scorecard and fail if a check fails
+	@go run ./internal/tools/scorecard -check
 
 .PHONY: deadcode
 deadcode: ## Fail on a function the provider binary never reaches that ci/deadcode-kept.tsv doesn't list, or a listed one it reaches

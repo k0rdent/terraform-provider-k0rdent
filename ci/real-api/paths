@@ -16,8 +16,11 @@ fake internal/tools/fakedrift
 fake internal/k0rdent
 fake ci/fake-drift-accepted.json
 fake ci/real-api/lifecycle
+fake ci/real-api/peering
 fake ci/real-api/paths
+fake ci/real-api/required-managed-resources
 fake internal/realapi/check.go
+fake internal/realapi/coverage.go
 fake internal/realapi/cli.go
 fake internal/realapi/hardware.go
 fake internal/realapi/inventory.go

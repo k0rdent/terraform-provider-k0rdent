@@ -11,25 +11,11 @@ import (
 
 	"github.com/hashicorp/terraform-plugin-framework/diag"
 	"github.com/hashicorp/terraform-plugin-framework/path"
-	"github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/tfsdk"
 	"github.com/hashicorp/terraform-plugin-framework/types"
-	"github.com/hashicorp/terraform-plugin-go/tftypes"
 )
 
-// The two format-constrained strings on the networking surface that
-// terraform-plugin-framework-validators has no ready answer for.
-//
-// Both exist for the same reason as the enum validators beside them: the server
-// answers 422, and a 422 arrives halfway through an apply the user has already
-// approved. A plan-time message costs nothing and lands before the approval.
-
-// cidrHostBitsZero accepts a prefix whose host bits are all zero.
-//
-// `net/netip` rather than `net.ParseCIDR`, because ParseCIDR masks the address
-// for you and so accepts `10.0.0.5/24` silently. The platform does not: the
-// contract says host bits must be zero, and a rule written with the wrong one
-// filters something other than what it reads as.
+// ParsePrefix preserves the host bits this check needs to inspect.
 var cidrHostBitsZero = stringCheck{
 	described: "must be a CIDR prefix with all host bits zero, such as `10.0.0.0/24`",
 	check: func(raw string) (string, string) {
@@ -47,11 +33,6 @@ var cidrHostBitsZero = stringCheck{
 	},
 }
 
-// portRange accepts a single port or an inclusive `low-high` range.
-//
-// A string rather than a number because the contract models it as one, and a
-// range has to be expressible. Ordering is checked here too: `443-80` parses as
-// two valid ports and matches nothing.
 var portRange = stringCheck{
 	described: "must be a port (`\"80\"`) or an inclusive range (`\"80-81\"`)",
 	check: func(raw string) (string, string) {
@@ -76,9 +57,6 @@ var portRange = stringCheck{
 	},
 }
 
-// parsePort takes digits only. strconv.Atoi alone takes a sign, so `+80`
-// passed here and was refused by the platform, whose pattern is
-// `^[0-9]{1,5}(-[0-9]{1,5})?$`.
 var portDigits = regexp.MustCompile(`^[0-9]{1,5}$`)
 
 func parsePort(s string) (int, error) {
@@ -95,87 +73,11 @@ func parsePort(s string) (int, error) {
 	return n, nil
 }
 
-// refusePlatformOwned stops a plan that would write to an object the platform
-// owns rather than the tenant: one that replaces it, or changes one of sent,
-// the attributes its update sends. An update that sends nothing, such as a new
-// `timeouts` block or a value an import couldn't recover, passes.
-//
-// Three resources expose a Computed attribute that says so: `cluster_id` on a
-// network or subnet the cluster lifecycle created, and `owner_kind` on a
-// VPC's DEFAULT security group. The tenant API answers 409 to any write to one,
-// so without this an import plans cleanly and fails partway through the apply.
-//
-// A destroy is deliberately not refused here; see forgetPlatformOwned.
-//
-// The check is on prior state, so it only ever fires on something imported or
-// previously read. A create cannot reach it.
-func refusePlatformOwned(ctx context.Context, attribute, owned string, sent []string, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse) {
-	if req.State.Raw.IsNull() || req.Plan.Raw.IsNull() {
-		return
-	}
-	value, ok := platformOwner(ctx, attribute, owned, req.State)
-	if !ok {
-		return
-	}
-	replacing, known := plannedReplacements(ctx, req, resp)
-	var changed []string
-	for _, r := range replacing {
-		changed = append(changed, "`"+r.path.String()+"`")
-	}
-	var plan, prior map[string]tftypes.Value
-	readable := known && resp.Plan.Raw.As(&plan) == nil && req.State.Raw.As(&prior) == nil
-	for _, name := range sent {
-		if readable && !plan[name].Equal(prior[name]) {
-			changed = append(changed, "`"+name+"`")
-		}
-	}
-	if readable && len(changed) == 0 {
-		return
-	}
-	what, undo := "it", "undo the change"
-	switch n := len(changed); {
-	case n == 1:
-		what, undo = changed[0], "undo that change"
-	case n > 1:
-		what, undo = strings.Join(changed[:n-1], ", ")+" and "+changed[n-1], "undo those changes"
-	}
-	// Local: read from prior state, no request made. The upstream 409 this
-	// replaces would have carried a code and a request id; the point is that it
-	// is never sent.
-	resp.Diagnostics.AddError(
-		"This object is owned by the platform, not by the tenant",
-		fmt.Sprintf("`%s` is %q, which means the platform provisioned this object and the tenant "+
-			"API rejects any write to it. This plan would change %s, so the plan is refused and "+
-			"nothing's changed.\n\n"+
-			"To keep managing it here, %s in the configuration. To stop managing it, "+
-			"remove its block from the configuration and run `terraform state rm` with its address.\n\n"+
-			"`terraform destroy` plans first, so while the change is in the configuration it fails "+
-			"here too. If you're destroying the whole configuration, run `terraform destroy "+
-			"-refresh=false` instead. It removes this object from state, leaves it on the platform, "+
-			"and destroys the rest as usual.",
-			attribute, value, what, undo),
-	)
-}
-
-// forgetPlatformOwned reports whether Delete should drop the resource from
-// state without calling the API.
-//
-// Refusing the destroy as well would be consistent and would also be a trap: an
-// object adopted by mistake could then never leave the state file through
-// Terraform, and one of them would block `terraform destroy` for the whole
-// configuration at plan time, with no partial progress. The delete would 409
-// anyway, so there is nothing to call.
-//
-// This is what AWS does with `aws_default_vpc` and its siblings, for the same
-// reason: the resource adopts something it did not create, and destroying it
-// stops tracking it rather than deleting it. The warning is not optional: a
-// practitioner reading "1 destroyed" has to be told the object is still there.
 func forgetPlatformOwned(ctx context.Context, attribute, owned string, state tfsdk.State, diags *diag.Diagnostics) bool {
 	value, ok := platformOwner(ctx, attribute, owned, state)
 	if !ok {
 		return false
 	}
-	// Local: as above, and nothing is deleted.
 	diags.AddWarning(
 		"Stopped tracking a platform-owned object rather than deleting it",
 		fmt.Sprintf("`%s` is %q, so the platform provisioned this object and the tenant API "+
@@ -185,8 +87,6 @@ func forgetPlatformOwned(ctx context.Context, attribute, owned string, state tfs
 	return true
 }
 
-// platformOwner reads the ownership attribute out of prior state, and reports
-// whether it names the platform.
 func platformOwner(ctx context.Context, attribute, owned string, state tfsdk.State) (string, bool) {
 	if state.Raw.IsNull() {
 		return "", false
@@ -198,32 +98,12 @@ func platformOwner(ctx context.Context, attribute, owned string, state tfsdk.Sta
 	if value.IsNull() || value.ValueString() == "" {
 		return "", false
 	}
-	// An empty `owned` means any value counts: `cluster_id` is either set or
-	// absent. `owner_kind` carries a named kind and only `vpc` is declared.
 	if owned != "" && value.ValueString() != owned {
 		return "", false
 	}
 	return value.ValueString(), true
 }
 
-// urlSafeIdentifier refuses a value that would edit the request URL rather than
-// fill a slot in it.
-//
-// `validatePathSegment` in config.go already does this for the provider block's
-// `region` and `project`, and for the per-resource overrides of both, at read
-// time. The project surface needs the same rule and cannot reuse that path: a
-// project is addressed by `organization_id` and `id` on the global tier and
-// carries neither of the two scope attributes, so nothing was checking either
-// of them and `organization_id = ".."` sent the request to a different route.
-//
-// It is a schema validator rather than a check inside Create, because a
-// resource's Create runs at apply time and the whole point of the rule beside
-// it is that a 422 arrives after the user has already approved the plan. A
-// data source is read during the plan either way, so this costs it nothing.
-//
-// See validatePathSegment for the measurement behind the pattern. The short
-// version: the generated client escapes `/` and not `.`, and the request
-// builder ends in RFC 3986 reference resolution, which removes dot segments.
 var urlSafeIdentifier = stringCheck{
 	described: "must be lower-case letters, digits and hyphens, starting with a letter and not " +
 		"ending with a hyphen (`[a-z]([-a-z0-9]*[a-z0-9])?`), because it becomes a segment of a request URL",
@@ -239,11 +119,6 @@ var urlSafeIdentifier = stringCheck{
 	},
 }
 
-// positiveDuration is the check on a timeout. The timeouts library accepts any
-// Go duration, "-1.5h" included, and withTimeout replaces one of zero or less
-// with the provider's default without a word, so a configuration that meant
-// "no limit" would get 30 minutes. Refused at plan time instead, with the
-// reason.
 var positiveDuration = stringCheck{
 	described: "must be a positive duration of hours, minutes or seconds, such as `45m`, `2h` or `1h30m`",
 	check: func(raw string) (string, string) {

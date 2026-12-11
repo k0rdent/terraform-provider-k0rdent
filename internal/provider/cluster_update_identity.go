@@ -105,14 +105,9 @@ type clusterPlanRead struct {
 }
 
 func withClusterPlanRead(ctx context.Context) context.Context {
-	if ctx.Value(clusterPlanReadKey{}) != nil {
-		return ctx
-	}
 	return context.WithValue(ctx, clusterPlanReadKey{}, &clusterPlanRead{})
 }
 
-// The replacement guard runs after the resource's ModifyPlan, under the same
-// snapshot. Apply reads again to prove the identity before it acts.
 func readPlannedCluster(ctx context.Context, h heldCluster) clusterAnswer {
 	read, ok := ctx.Value(clusterPlanReadKey{}).(*clusterPlanRead)
 	if !ok {
@@ -166,8 +161,6 @@ func (h heldCluster) withResendConfirm(ctx context.Context, read clusterNowRead,
 	})
 }
 
-// trackSent starts the record of what one apply sends, so a refusal after a
-// write says what went out.
 func trackSent(ctx context.Context) context.Context {
 	return context.WithValue(ctx, sentKey{}, new([]string))
 }
@@ -178,9 +171,6 @@ func noteSent(ctx context.Context, what string) {
 	}
 }
 
-// sentBeforeError adds what the apply already sent to any error that stops it
-// after a write, since a read or wait error alone reads as if nothing went out.
-// An identity refusal already says it.
 func sentBeforeError(ctx context.Context, diags *diag.Diagnostics) {
 	sent, ok := ctx.Value(sentKey{}).(*[]string)
 	if !ok || len(*sent) == 0 || !diags.HasError() {
@@ -197,8 +187,7 @@ func sentBeforeError(ctx context.Context, diags *diag.Diagnostics) {
 
 type clusterIdentityError struct {
 	phase, answered, held string
-	// written is what the apply had sent when the read refused, as writtenSoFar says it.
-	written string
+	written               string
 }
 
 func (e *clusterIdentityError) Error() string {

@@ -1,6 +1,7 @@
 package provider
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 	"slices"
@@ -16,15 +17,6 @@ import (
 
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent"
 )
-
-// Service accounts and their credentials, read only.
-//
-// Only a person can create a service account or a credential, and the
-// provider signs in with client_credentials, so it manages neither and reads
-// both. The
-// reads answer what a pipeline needs to know about its own identity: whether
-// the account is still active, what roles it holds, and when each credential
-// expires.
 
 var (
 	_ datasource.DataSource                   = (*serviceAccountsDataSource)(nil)
@@ -48,8 +40,6 @@ func newServiceAccountCredentialsDataSource() datasource.DataSource {
 type serviceAccountsDataSource struct{ meta *Meta }
 type serviceAccountCredentialsDataSource struct{ meta *Meta }
 
-// serviceAccountScopeAttributes narrow a search to one scope. The credentials
-// form shares them, to search the accounts they find when it isn't named one.
 func serviceAccountScopeAttributes() map[string]schema.Attribute {
 	return map[string]schema.Attribute{
 		nameOrganizationID: schema.StringAttribute{
@@ -75,8 +65,6 @@ func serviceAccountScopeAttributes() map[string]schema.Attribute {
 	}
 }
 
-// validateServiceAccountScope refuses a scope_id without a scope, and a
-// folder or project scope without the id it needs.
 func validateServiceAccountScope(scope, scopeID types.String, diags *diag.Diagnostics) {
 	if scope.IsUnknown() || scopeID.IsUnknown() {
 		return
@@ -91,57 +79,54 @@ func validateServiceAccountScope(scope, scopeID types.String, diags *diag.Diagno
 	}
 }
 
-// serviceAccountsIn is every account the scope filters find in an
-// organization: one scope when the configuration names it, or the
-// organization's own and every project's.
 func serviceAccountsIn(ctx context.Context, meta *Meta, org string, scope, scopeID types.String, diags *diag.Diagnostics) ([]k0rdent.ServiceAccount, bool) {
-	type at struct {
-		scope k0rdent.ListServiceAccountsParamsScope
-		id    string
+	scopeName, explicit := known(scope)
+	scopeParent := org
+	if id, given := known(scopeID); explicit && given {
+		scopeParent = id
 	}
-	var scopes []at
-	s, named := known(scope)
-	if named {
-		id, given := known(scopeID)
-		if !given {
-			id = org
-		}
-		scopes = append(scopes, at{k0rdent.ListServiceAccountsParamsScope(s), id})
-	} else {
-		scopes = append(scopes, at{k0rdent.ListServiceAccountsParamsScopeOrganization, org})
-		projects, ok := listProjects(ctx, meta, k0rdent.ListProjectsParams{OrganizationId: &org}, diags)
+	var projects []string
+	if !explicit {
+		scopeName = string(k0rdent.ListServiceAccountsParamsScopeOrganization)
+		var ok bool
+		projects, ok = listServiceAccountProjectIDs(ctx, meta, org, diags)
 		if !ok {
 			return nil, false
 		}
-		for _, p := range projects {
-			if id := deref(p.Id); id != "" && deref(p.OrganizationId) == org && !goingAway(stateString(p.Status)) {
-				scopes = append(scopes, at{k0rdent.ListServiceAccountsParamsScopeProject, id})
-			}
-		}
 	}
-	var out []k0rdent.ServiceAccount
-	for i, s := range scopes {
-		// The organization's own scope, and one the configuration named, are
-		// never a walk: a 404 there is an error. A project found by the
-		// project list and gone since is skipped with a warning.
-		walked := !named && i > 0
-		ok := underEach([]string{s.id}, string(s.scope), walked, diags, func(_ string, d *diag.Diagnostics) bool {
-			rows, ok := listServiceAccounts(ctx, meta, org, s.scope, s.id, d)
-			out = append(out, rows...)
-			return ok
-		})
-		if !ok {
-			return nil, false
-		}
+	out, ok := listServiceAccounts(ctx, meta, org, k0rdent.ListServiceAccountsParamsScope(scopeName), scopeParent, diags)
+	if !ok {
+		return nil, false
+	}
+	projectScope := k0rdent.ListServiceAccountsParamsScopeProject
+	ok = underEach(projects, string(projectScope), true, diags, func(project string, d *diag.Diagnostics) bool {
+		rows, listed := listServiceAccounts(ctx, meta, org, projectScope, project, d)
+		out = append(out, rows...)
+		return listed
+	})
+	if !ok {
+		return nil, false
 	}
 	out = firstOfEach(out, func(sa k0rdent.ServiceAccount) string { return sa.Id })
 	out = slices.DeleteFunc(out, func(sa k0rdent.ServiceAccount) bool { return sa.Id == "" })
-	// See ADR 0006.
 	slices.SortFunc(out, func(a, b k0rdent.ServiceAccount) int { return strings.Compare(a.Id, b.Id) })
 	return out, true
 }
 
-// listedObjectType is the object type of one row of a nested list.
+func listServiceAccountProjectIDs(ctx context.Context, meta *Meta, org string, diags *diag.Diagnostics) ([]string, bool) {
+	projects, ok := listProjects(ctx, meta, k0rdent.ListProjectsParams{OrganizationId: &org}, diags)
+	if !ok {
+		return nil, false
+	}
+	var ids []string
+	for _, p := range projects {
+		if id := deref(p.Id); id != "" && deref(p.OrganizationId) == org && !goingAway(stateString(p.Status)) {
+			ids = append(ids, id)
+		}
+	}
+	return ids, true
+}
+
 func listedObjectType(attrs map[string]schema.Attribute) types.ObjectType {
 	out := map[string]attr.Type{}
 	for name, a := range attrs {
@@ -149,10 +134,6 @@ func listedObjectType(attrs map[string]schema.Attribute) types.ObjectType {
 	}
 	return types.ObjectType{AttrTypes: out}
 }
-
-// ---------------------------------------------------------------------------
-// Every service account
-// ---------------------------------------------------------------------------
 
 type serviceAccountView struct {
 	ID                    types.String `tfsdk:"id"`
@@ -255,7 +236,6 @@ func (d *serviceAccountsDataSource) ValidateConfig(ctx context.Context, req data
 	if resp.Diagnostics.HasError() {
 		return
 	}
-	// Local: configuration validation, no request made.
 	validateServiceAccountScope(data.Scope, data.ScopeID, &resp.Diagnostics)
 }
 
@@ -274,14 +254,14 @@ func (d *serviceAccountsDataSource) Read(ctx context.Context, req datasource.Rea
 	if !ok {
 		return
 	}
-	views := []serviceAccountView{}
-	for _, sa := range accounts {
-		if !filter.keeps(filterSubject{displayName: &sa.DisplayName, state: stateString(sa.Status)}) {
-			continue
-		}
+	accounts = slices.DeleteFunc(accounts, func(sa k0rdent.ServiceAccount) bool {
+		return !filter.keeps(filterSubject{displayName: &sa.DisplayName, state: stateString(sa.Status)})
+	})
+	views := make([]serviceAccountView, len(accounts))
+	for i, sa := range accounts {
 		view, viewDiags := serviceAccountViewFrom(ctx, sa)
 		resp.Diagnostics.Append(viewDiags...)
-		views = append(views, view)
+		views[i] = view
 	}
 	if resp.Diagnostics.HasError() {
 		return
@@ -291,10 +271,6 @@ func (d *serviceAccountsDataSource) Read(ctx context.Context, req datasource.Rea
 	data.ServiceAccounts = list
 	resp.Diagnostics.Append(resp.State.Set(ctx, &data)...)
 }
-
-// ---------------------------------------------------------------------------
-// Every credential
-// ---------------------------------------------------------------------------
 
 type serviceAccountCredentialView struct {
 	ID               types.String `tfsdk:"id"`
@@ -309,12 +285,7 @@ type serviceAccountCredentialView struct {
 }
 
 func serviceAccountCredentialViewFrom(account string, c k0rdent.ServiceAccountCredential) serviceAccountCredentialView {
-	// The row's own parent wins. The account searched is the fallback for a
-	// row that leaves it out.
-	parent := deref(c.ServiceAccountId)
-	if parent == "" {
-		parent = account
-	}
+	parent := cmp.Or(deref(c.ServiceAccountId), account)
 	return serviceAccountCredentialView{
 		ID:               types.StringValue(deref(c.Id)),
 		ServiceAccountID: types.StringValue(parent),
@@ -372,8 +343,6 @@ func (d *serviceAccountCredentialsDataSource) Schema(_ context.Context, _ dataso
 		"every credential but the `expired` ones: expiry is final, and they authenticate nothing. " +
 		filteredInProvider
 	attrs[nameStatus] = status
-	// Not `credentials`: the credential gate reads that name as a secret, and
-	// none is here.
 	attrs["issued"] = schema.ListNestedAttribute{
 		Computed: true,
 		MarkdownDescription: "Each credential issued, by account then id: when it expires and when it was " +
@@ -401,9 +370,7 @@ func (d *serviceAccountCredentialsDataSource) ValidateConfig(ctx context.Context
 	if resp.Diagnostics.HasError() {
 		return
 	}
-	// Local: configuration validation, no request made.
 	validateServiceAccountScope(data.Scope, data.ScopeID, &resp.Diagnostics)
-	// Unknown under `terraform validate`, and it may still turn out null.
 	if !data.ServiceAccountID.IsNull() && !data.ServiceAccountID.IsUnknown() && !data.Scope.IsNull() && !data.Scope.IsUnknown() {
 		resp.Diagnostics.AddAttributeError(path.Root(nameScope), "`scope` and `service_account_id` don't go together",
 			"`service_account_id` names the one account to search, and `scope` narrows a search of "+
@@ -418,17 +385,16 @@ func (d *serviceAccountCredentialsDataSource) Read(ctx context.Context, req data
 		return
 	}
 	org := data.OrganizationID.ValueString()
-	var accounts []string
 	account, named := known(data.ServiceAccountID)
-	if named {
-		accounts = []string{account}
-	} else {
+	accounts := []string{account}
+	if !named {
 		found, ok := serviceAccountsIn(ctx, d.meta, org, data.Scope, data.ScopeID, &resp.Diagnostics)
 		if !ok {
 			return
 		}
-		for _, sa := range found {
-			accounts = append(accounts, sa.Id)
+		accounts = make([]string, len(found))
+		for i, sa := range found {
+			accounts[i] = sa.Id
 		}
 	}
 	want, filtered := known(data.Status)
@@ -436,8 +402,6 @@ func (d *serviceAccountCredentialsDataSource) Read(ctx context.Context, req data
 	ok := underEach(accounts, "service account", !named, &resp.Diagnostics, func(account string, diags *diag.Diagnostics) bool {
 		rows, ok := listServiceAccountCredentials(ctx, d.meta, org, account, diags)
 		rows = slices.DeleteFunc(rows, func(c k0rdent.ServiceAccountCredential) bool {
-			// Expired is terminal in the contract: the credential
-			// authenticates nothing and is never revived.
 			status := stateString(c.Status)
 			return deref(c.Id) == "" || (filtered && status != want) ||
 				(!filtered && status == string(k0rdent.ServiceAccountCredentialStatusExpired))

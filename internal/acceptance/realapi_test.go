@@ -397,7 +397,7 @@ func runReal(m *testing.M) (int, error) {
 	}
 	fmt.Fprintf(os.Stderr, "acceptance: real API at %s, region %s, project %s, cluster type %s\n",
 		endpoint, accRegion, accProject, accClusterType)
-	code := m.Run()
+	code := runWithCLIProvider(m)
 	if keep {
 		fmt.Fprintln(os.Stderr, "acceptance: the TRACE log is kept at", logPath)
 	}

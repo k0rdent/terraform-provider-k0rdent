@@ -381,7 +381,7 @@ func TestUpgradePath(t *testing.T) {
 		{"to a draft", 2, 3, nil, "draft"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			steps, refusal := upgradePath(versions, ver(tc.from), ver(tc.to))
+			steps, refusal := indexUpgradeVersions(versions).path(ver(tc.from), ver(tc.to))
 			var got []int
 			for _, s := range steps {
 				got = append(got, int(*s.Version))
@@ -391,12 +391,38 @@ func TestUpgradePath(t *testing.T) {
 			}
 		})
 	}
-	if _, refusal := upgradePath(versions, ver(1), "99999999-0000-4000-8000-000000000000"); !strings.Contains(refusal, "not a version") {
+	if _, refusal := indexUpgradeVersions(versions).path(ver(1), "99999999-0000-4000-8000-000000000000"); !strings.Contains(refusal, "not a version") {
 		t.Errorf("an unknown version: %q", refusal)
 	}
 	// State's version, which -refresh=false doesn't update, isn't called the platform's.
-	if _, refusal := upgradePath(versions, "99999999-0000-4000-8000-000000000000", ver(1)); !strings.Contains(refusal, "State has the cluster bound to version id") {
+	if _, refusal := indexUpgradeVersions(versions).path("99999999-0000-4000-8000-000000000000", ver(1)); !strings.Contains(refusal, "State has the cluster bound to version id") {
 		t.Errorf("an unknown bound version: %q", refusal)
+	}
+}
+
+func TestScaleScheduleChecksBothCountsAtTheScaleStep(t *testing.T) {
+	bounds := func(minimum, maximum int32) versionBounds {
+		return versionBounds{pools: map[string]k0rdent.ClusterTypeNodePool{
+			"workers": {NodeCountMin: &minimum, NodeCountMax: &maximum},
+		}}
+	}
+	for _, tc := range []struct {
+		name          string
+		route         []versionBounds
+		desired, step int
+		ok            bool
+	}{
+		{"old size must reach the scale step", []versionBounds{bounds(0, 2), bounds(3, 5)}, 5, 0, false},
+		{"scale after the last narrow version", []versionBounds{bounds(0, 6), bounds(0, 2), bounds(0, 6)}, 5, 2, true},
+		{"unchanged size is already running on the bound version", []versionBounds{bounds(3, 5), bounds(0, 5)}, 2, 0, true},
+		{"no route", nil, 5, 0, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			step, ok := earliestStep("workers", 2, tc.desired, tc.route)
+			if step != tc.step || ok != tc.ok {
+				t.Errorf("step %d, possible %v, want step %d, possible %v", step, ok, tc.step, tc.ok)
+			}
+		})
 	}
 }
 

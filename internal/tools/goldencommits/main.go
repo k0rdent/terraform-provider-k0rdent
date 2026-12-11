@@ -1,5 +1,3 @@
-// Command goldencommits checks that lifecycle goldens and production Go code
-// change in separate commits, so the recorded behavior can be reviewed on its own.
 package main
 
 import (

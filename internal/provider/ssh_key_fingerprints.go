@@ -15,31 +15,11 @@ import (
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent"
 )
 
-// The platform answers a user's SSH keys only as references to
-// `ssh_public_key` credentials, never as the keys. Each credential's metadata
-// carries the key's SHA-256 fingerprint, readable by an account with
-// `credentials.metadata.read` (among the built-in roles, `credentials-admin`).
-//
-// A create holds the fingerprints of the keys it sent. Anything else that puts
-// a resource in state, an import above all, holds none, so a refresh reads
-// them from the platform for each user with references and none held. A plan
-// then checks the configured keys against them, and fails for a user it can't
-// check: a changed key that planned no change would leave the old key on the
-// nodes with nobody told.
-
-// sshKeysUncheckedKey holds, by username, why the last refresh couldn't read
-// that user's fingerprints, and sshKeysRevokedKey the users with a key whose
-// credential the platform has revoked or is revoking.
 var (
 	sshKeysUncheckedKey = privateKey[map[string]string]{"ssh_keys_unchecked", "the unchecked SSH keys"}
 	sshKeysRevokedKey   = privateKey[[]string]{"ssh_keys_revoked", "the revoked SSH keys"}
 )
 
-// holdPlatformFingerprints reads each user's keys as the platform holds them:
-// their fingerprints, which replace any held, and whether one was revoked. A
-// user it can't read keeps what's held. One with none held is recorded with
-// the reason, for the plan's error, and on an import that's also a warning,
-// since the import itself succeeds.
 func holdPlatformFingerprints(ctx context.Context, meta *Meta, private interface {
 	privateState
 	privateWriter
@@ -93,10 +73,6 @@ func holdPlatformFingerprints(ctx context.Context, meta *Meta, private interface
 	return diags
 }
 
-// readFingerprints is the fingerprint of each referenced key, in order, and
-// whether any key's credential is revoked or being revoked, or why one
-// couldn't be read. A revoked key keeps its fingerprint, and the nodes keep
-// the key, so it's compared like any other.
 func readFingerprints(ctx context.Context, meta *Meta, refs []string) (fps []string, revoked bool, why string) {
 	out := make([]string, 0, len(refs))
 	for _, ref := range refs {
@@ -126,11 +102,6 @@ func readFingerprints(ctx context.Context, meta *Meta, refs []string) (fps []str
 	return out, revoked, ""
 }
 
-// credentialRevoked is whether a key's credential is revoked, deleted, or
-// being revoked. A revocation keeps the fingerprint while it runs (kind, API
-// v1.3.0-rc.5), and it can't take the key off a node that's running: the
-// platform's own design says its revocation "cannot remove a key from a
-// provisioned host" (the k0rdent API's own design, v1.3.0-rc.6).
 func credentialRevoked(c *k0rdent.CredentialRecord) bool {
 	if c.State != k0rdent.CredentialRecordStateACTIVE && c.State != k0rdent.CredentialRecordStatePENDING {
 		return true
@@ -141,9 +112,6 @@ func credentialRevoked(c *k0rdent.CredentialRecord) bool {
 		*op.Status != k0rdent.CredentialOperationStatusFailed
 }
 
-// warnRevokedKeys says which users have a key whose credential is revoked. The
-// nodes still take it, and the configuration still names it, so there's
-// nothing to plan: a replacement would put the same key back.
 func warnRevokedKeys(diags *diag.Diagnostics, users []string) {
 	if len(users) == 0 {
 		return
@@ -155,13 +123,11 @@ func warnRevokedKeys(diags *diag.Diagnostics, users []string) {
 			strings.Join(users, ", ")))
 }
 
-// loadRevoked is sshKeysRevokedKey's users.
 func loadRevoked(ctx context.Context, private privateState) []string {
 	users, _ := sshKeysRevokedKey.get(ctx, private)
 	return users
 }
 
-// loadUnchecked is sshKeysUncheckedKey's reasons by username.
 func loadUnchecked(ctx context.Context, private privateState) map[string]string {
 	why, _ := sshKeysUncheckedKey.get(ctx, private)
 	return why
@@ -175,26 +141,14 @@ func describeUnchecked(why map[string]string) string {
 	return strings.Join(parts, "; ")
 }
 
-// sshKeysBlockedKey holds, from a plan to its apply, why the configured keys
-// of some users couldn't be checked: the apply stops on it.
 var sshKeysBlockedKey = privateKey[string]{"ssh_keys_blocked", "why the SSH keys can't be checked"}
 
-// keysNeedRole is how an account gets to read a key's fingerprint. The
-// platform applies `credentials-admin` only at platform or project scope
-// (k0rdent API v1.3.0-rc.5, its built-in roles). On kind an
-// organization-scoped account holding it across the organization was
-// refused, and the same account read the key once a policy bound the role
-// in the project. The platform passes only compute permissions from an
-// organization binding down to its projects, so a role with this permission
-// bound across the organization (a custom one, on kind) reads nothing.
 const keysNeedRole = "The read needs `credentials.metadata.read` bound in the resource's project. A " +
 	"custom role holding only that permission is enough. The built-in `credentials-admin` has it " +
 	"too, but can also change and revoke credentials. An organization-scoped account needs the " +
 	"role bound in each project it imports into: the platform passes only compute roles from an " +
 	"organization down to its projects."
 
-// uncheckedKeysText says which users' configured keys couldn't be checked,
-// and why.
 func uncheckedKeysText(users []string, why map[string]string) string {
 	slices.Sort(users)
 	reason := "the last refresh read none: plan with a refresh"
@@ -223,10 +177,7 @@ func uncheckedKeysText(users []string, why map[string]string) string {
 		"checked or sent.", strings.Join(users, ", "), reason, advice)
 }
 
-// planUncheckedKeys plans an update for users whose configured keys can't be
-// checked, with a warning, and leaves the apply a marker to stop on. The plan
-// itself doesn't fail, since `terraform destroy` runs one first and has to
-// get past it; it never plans no change either.
+// A warning, not an error: `terraform destroy` plans first and has to get past it.
 func planUncheckedKeys(ctx context.Context, resp *resource.ModifyPlanResponse, users []string, why map[string]string) {
 	if len(users) == 0 {
 		return
@@ -235,11 +186,42 @@ func planUncheckedKeys(ctx context.Context, resp *resource.ModifyPlanResponse, u
 	resp.Diagnostics.AddWarning("The SSH keys can't be checked, so the apply will stop",
 		text+"\n\nThe plan shows an update so that the apply runs and stops with this message: no "+
 			"change is made. A destroy isn't affected.")
+	if markSSHReferencesUnknown(ctx, resp, users) {
+		resp.Diagnostics.Append(sshKeysBlockedKey.set(ctx, resp.Private, text)...)
+	}
+}
+
+func refuseUncheckedKeys(ctx context.Context, private privateState, diags *diag.Diagnostics) bool {
+	text, _ := sshKeysBlockedKey.get(ctx, private)
+	if text == "" {
+		return false
+	}
+	diags.AddError("The SSH keys can't be checked", text)
+	return true
+}
+
+func sameFingerprints(a, b []string) bool {
+	a, b = slices.Clone(a), slices.Clone(b)
+	slices.Sort(a)
+	slices.Sort(b)
+	return slices.Equal(a, b)
+}
+
+func saveFingerprints(ctx context.Context, private privateWriter, fps map[string][]string) diag.Diagnostics {
+	return sshKeyFingerprintsKey.set(ctx, private, fps)
+}
+
+func loadFingerprints(ctx context.Context, private privateState) map[string][]string {
+	fps, _ := sshKeyFingerprintsKey.get(ctx, private)
+	return fps
+}
+
+func markSSHReferencesUnknown(ctx context.Context, resp *resource.ModifyPlanResponse, users []string) bool {
 	var planned types.Set
 	var all []sshUserModel
 	resp.Diagnostics.Append(resp.Plan.GetAttribute(ctx, path.Root(nameSSHAccess), &planned)...)
 	if resp.Diagnostics.HasError() || planned.IsNull() || planned.IsUnknown() {
-		return
+		return false
 	}
 	resp.Diagnostics.Append(planned.ElementsAs(ctx, &all, false)...)
 	for i := range all {
@@ -250,29 +232,10 @@ func planUncheckedKeys(ctx context.Context, resp *resource.ModifyPlanResponse, u
 	marked, d := types.SetValueFrom(ctx, sshUserObjectType(), all)
 	resp.Diagnostics.Append(d...)
 	if resp.Diagnostics.HasError() {
-		return
-	}
-	resp.Diagnostics.Append(resp.Plan.SetAttribute(ctx, path.Root(nameSSHAccess), marked)...)
-	resp.Diagnostics.Append(sshKeysBlockedKey.set(ctx, resp.Private, text)...)
-}
-
-// refuseUncheckedKeys stops an apply whose plan couldn't check the configured
-// keys, before anything is sent, and reports whether it did.
-func refuseUncheckedKeys(ctx context.Context, private privateState, diags *diag.Diagnostics) bool {
-	text, _ := sshKeysBlockedKey.get(ctx, private)
-	if text == "" {
 		return false
 	}
-	diags.AddError("The SSH keys can't be checked", text)
+	resp.Diagnostics.Append(resp.Plan.SetAttribute(ctx, path.Root(nameSSHAccess), marked)...)
 	return true
 }
 
-// sameFingerprints compares two users' keys without regard to order: the
-// nodes take a set of keys, and the platform's order needn't be the
-// configuration's.
-func sameFingerprints(a, b []string) bool {
-	a, b = slices.Clone(a), slices.Clone(b)
-	slices.Sort(a)
-	slices.Sort(b)
-	return slices.Equal(a, b)
-}
+var sshKeyFingerprintsKey = privateKey[map[string][]string]{"ssh_key_fingerprints", "the SSH key fingerprints"}

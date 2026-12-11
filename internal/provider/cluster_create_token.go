@@ -14,11 +14,8 @@ import (
 
 const createTokenAttribute = "create_token"
 
-// adoptOnlyAttribute controls recovery without creation on the ordinary managed resource.
 const adoptOnlyAttribute = "adopt_only"
 
-// Absence is a clean no-op, and provenance a precondition for recording an
-// existing cluster.
 func adoptOnlySchemaAttribute() schema.BoolAttribute {
 	return schema.BoolAttribute{
 		Optional: true,
@@ -35,16 +32,10 @@ func adoptOnlySchemaAttribute() schema.BoolAttribute {
 	}
 }
 
-// createTokenNonBlankValidator rejects blank provenance without changing any
-// nonblank byte, since the platform tag comparison is exact.
 func createTokenNonBlankValidator() validator.String {
 	return stringvalidator.RegexMatches(regexp.MustCompile(`\S`), "must contain at least one non-whitespace character")
 }
 
-// It is provenance, not a credential, so the platform can return it as a tag
-// after the runner is gone. Write-only keeps it out of plan and state, and
-// configuration supplies it on every run, which is how a later Create can ask
-// an existing 409 readback whether this is the same intended creation.
 func createTokenSchemaAttribute() schema.StringAttribute {
 	return schema.StringAttribute{
 		Optional:   true,

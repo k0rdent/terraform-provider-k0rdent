@@ -1,6 +1,7 @@
 package acceptance
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -14,6 +15,8 @@ import (
 	"github.com/hashicorp/terraform-plugin-testing/terraform"
 
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/provider"
+
+	"github.com/k0rdent/terraform-provider-k0rdent/internal/testwait"
 )
 
 var networksType = provider.ResourceName("networks")
@@ -42,14 +45,15 @@ func ownProject(t *testing.T, id string) string {
 		}
 		// The delete settles as the project is read, and a run with -count
 		// makes it again.
-		for range 200 {
-			if status, _, err := readFake(path); err != nil || status == http.StatusNotFound {
-				return
-			}
-			if realAPI {
-				// A real project's teardown runs in its own time.
-				time.Sleep(time.Second)
-			}
+		var delay time.Duration
+		if realAPI {
+			delay = time.Second
+		}
+		if testwait.Retry(context.WithoutCancel(t.Context()), 200, 0, func(_ int) (bool, time.Duration) {
+			status, _, err := readFake(path)
+			return err != nil || status == http.StatusNotFound, delay
+		}) {
+			return
 		}
 		t.Errorf("the project %s is still there after its delete", id)
 	})
@@ -105,16 +109,24 @@ func emptyProject(t *testing.T, id string) bool {
 	// An object still being made refuses its delete with 409 until it
 	// settles, so each round deletes what is still listed.
 	var last string
-	for range 120 {
+	deleteListed := func() {
 		for _, p := range found {
 			if status, body, err := callFake(http.MethodDelete, p); err != nil || status/100 != 2 {
 				last = fmt.Sprintf("; deleting %s last answered %d: %v %s", p, status, err, body)
 			}
 		}
-		time.Sleep(5 * time.Second)
+	}
+	deleteListed()
+	if testwait.Retry(context.WithoutCancel(t.Context()), 120, 5*time.Second, func(attempt int) (bool, time.Duration) {
 		if found = left(); len(found) == 0 {
-			return true
+			return true, 0
 		}
+		if attempt < 120 {
+			deleteListed()
+		}
+		return false, 5 * time.Second
+	}) {
+		return true
 	}
 	t.Errorf("the project %s is kept: it still holds %s%s", id, strings.Join(found, ", "), last)
 	return false

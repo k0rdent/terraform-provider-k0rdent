@@ -21,24 +21,18 @@ import (
 	"time"
 )
 
-// Display-name markers. The usual kubeconfig's server doesn't exist. These get
-// a real TLS server that refuses the token after expiringTokenTTL.
 const (
-	// A JWT whose `exp` is when the server starts refusing it, as the platform's is.
-	kubeconfigExpires = "fake-kubeconfig-expires"
-	// Opaque, so only a 401 says it expired.
+	kubeconfigExpires       = "fake-kubeconfig-expires"
 	kubeconfigExpiresOpaque = "fake-kubeconfig-expires-opaque"
-	// The second read answers 403, like revoked access. Later reads succeed, so destroy works.
 	kubeconfigReissueDenied = "fake-kubeconfig-reissue-denied"
 
 	expiringTokenTTL = 5 * time.Second
 )
 
-// clusterAPI serves every expiring cluster, with the id in the path.
 type clusterAPI struct {
 	url   string
 	caPEM []byte
-	ttl   time.Duration // shorter in tests
+	ttl   time.Duration
 
 	mu     sync.Mutex
 	tokens map[string]time.Time
@@ -108,8 +102,6 @@ func (a *clusterAPI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	_, _ = fmt.Fprintf(w, `{"kind":"Status","apiVersion":"v1","status":"Success","bodyBytes":%d}`, len(body))
 }
 
-// A 401's reason and message are "Unauthorized", as Kubernetes sends them.
-// The relay reads that as a refused token.
 func clusterStatus(w http.ResponseWriter, code int, reason, message string) {
 	w.Header().Set(contentType, "application/json")
 	w.WriteHeader(code)
@@ -117,7 +109,6 @@ func clusterStatus(w http.ResponseWriter, code int, reason, message string) {
 		message, reason, code)
 }
 
-// A private CA, as a real cluster has, so clients verify against the kubeconfig's CA.
 func clusterAPICertificates() ([]byte, tls.Certificate, error) {
 	now := time.Now()
 	caKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)

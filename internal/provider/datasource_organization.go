@@ -17,16 +17,6 @@ const organizationDataSourceSuffix = "organization"
 
 func newOrganizationDataSource() datasource.DataSource { return &organizationDataSource{} }
 
-// organizationDataSource reads one organization by id, through getOrganization.
-//
-// It is the singular beside `organizations` for the same reason `project` sits
-// beside `projects`: a configuration that already knows the id wants to check
-// it names a real organization, and whether that organization is `active`,
-// before creating a project in it, without filtering a list for one row.
-//
-// It does not carry the contact email or the member and invitation counts.
-// The email is a person's address, and the counts move with people joining,
-// which nothing in a configuration acts on.
 type organizationDataSource struct{ meta *Meta }
 
 type organizationDataSourceModel struct {
@@ -102,8 +92,6 @@ func (d *organizationDataSource) Read(ctx context.Context, req datasource.ReadRe
 	got, err := d.meta.Client.GetOrganizationWithResponse(ctx, data.ID.ValueString())
 	if err != nil || got.JSON200 == nil {
 		httpResp, body := got.HTTPResult()
-		// A 404 is an error here: a data source naming something absent is a
-		// broken configuration, not drift to reconcile.
 		addAPIError(&resp.Diagnostics, "read the organization", httpResp, body, err)
 		return
 	}

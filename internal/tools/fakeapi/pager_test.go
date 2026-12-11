@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/json"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"strconv"
@@ -135,6 +136,18 @@ func TestTheRefusingAndTheLenientCursors(t *testing.T) {
 		if code != http.StatusOK || string(out["vpcs"]) != `[{"id":"a"},{"id":"b"}]` {
 			t.Errorf("VPCs ?%s: %d %v, want the whole list from the start", query, code, out)
 		}
+	}
+}
+
+func TestAFullPageFromANonzeroCursor(t *testing.T) {
+	rows := []any{"first", "second", "third"}
+	query := "pageToken=1&pageSize=" + strconv.Itoa(math.MaxInt)
+	code, out := servePage(t, shareTypeList, rows, query)
+	if code != http.StatusOK || string(out["shareTypes"]) != `["second","third"]` {
+		t.Fatalf("remaining share types: status %d, body %v", code, out)
+	}
+	if _, hasNext := out["nextPageToken"]; hasNext {
+		t.Errorf("the last page returned a next token: %v", out)
 	}
 }
 

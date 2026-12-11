@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/hashicorp/terraform-plugin-go/tftypes"
@@ -88,7 +89,12 @@ func (a *storeAPI) etags() []any {
 
 func updateBusyStore(t *testing.T, b *busyStore, timeout time.Duration) (*fileStoreResource, []string) {
 	t.Helper()
-	r := &fileStoreResource{meta: testClusterMeta(t, b.api.serve(t).URL, timeout)}
+	return updateBusyStoreWithMeta(t, testClusterMeta(t, b.api.serve(t).URL, timeout))
+}
+
+func updateBusyStoreWithMeta(t *testing.T, meta *Meta) (*fileStoreResource, []string) {
+	t.Helper()
+	r := &fileStoreResource{meta: meta}
 	resp := runFileStoreUpdate(r, t, map[string]tftypes.Value{
 		"etag": str("e1"), "state": str("creating"),
 	}, map[string]tftypes.Value{"etag": str("e1"), "description": str("later")})
@@ -134,19 +140,23 @@ func TestFileStoreUpdateAfterAWaitKeepsTheEtagWhenTheStoreChanged(t *testing.T) 
 // A store that is still `creating` when the update timeout runs out is
 // reported with the platform's refusal and what the wait was for.
 func TestFileStoreUpdateReportsAStoreThatOutlastsTheWait(t *testing.T) {
-	b := newBusyStore(t, 1<<30)
-	_, errs := updateBusyStore(t, b, 50*time.Millisecond)
-	if len(errs) == 0 {
-		t.Fatal("an update that never got through reported success")
-	}
-	for _, want := range []string{"409", "CONFLICT_IN_USE", "creating", "settle"} {
-		if !strings.Contains(errs[0], want) {
-			t.Errorf("the error doesn't say %q:\n%s", want, errs[0])
+	synctest.Test(t, func(t *testing.T) {
+		b := newBusyStore(t, 1<<30)
+		meta := &Meta{Client: testHandlerClient(t, b.api.handler(t)), Region: "test", Project: "test",
+			Wait: waitConfig{Timeout: 50 * time.Millisecond, Interval: 5 * time.Millisecond}}
+		_, errs := updateBusyStoreWithMeta(t, meta)
+		if len(errs) == 0 {
+			t.Fatal("an update that never got through reported success")
 		}
-	}
-	if got := len(b.api.etags()); got != 1 {
-		t.Errorf("%d PATCHes, want the one refused", got)
-	}
+		for _, want := range []string{"409", "CONFLICT_IN_USE", "creating", "settle"} {
+			if !strings.Contains(errs[0], want) {
+				t.Errorf("the error doesn't say %q:\n%s", want, errs[0])
+			}
+		}
+		if got := len(b.api.etags()); got != 1 {
+			t.Errorf("%d PATCHes, want the one refused", got)
+		}
+	})
 }
 
 // The contract's other unsettled CONFLICT_IN_USE, a capacity change still

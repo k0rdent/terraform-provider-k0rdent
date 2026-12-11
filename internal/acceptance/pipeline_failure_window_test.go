@@ -74,9 +74,15 @@ func (p *pipelineRun) checkInsideFailureWindow(clock *pipelineFailureClock, fail
 func (p *pipelineRun) checkAfterFailureWindow(clock *pipelineFailureClock, failed *pipelineCluster) {
 	p.t.Helper()
 	first, _ := clock.samples(p.recorder)
-	pause := pipelineFailureWindow + 2*time.Second - first.ageAt(time.Now())
-	p.t.Logf("waiting %s for the failure window to pass", pause.Round(time.Millisecond))
-	time.Sleep(pause)
+	deadline := first.seen.Add(pipelineFailureWindow + 2*time.Second - first.date.Sub(first.completed))
+	wait := time.NewTimer(time.Until(deadline))
+	defer wait.Stop()
+	p.t.Logf("waiting until %s for the failure window to pass", deadline.Format(time.RFC3339Nano))
+	select {
+	case <-wait.C:
+	case <-p.t.Context().Done():
+		p.t.Fatal("the test ended before the failure window passed")
+	}
 	began := time.Now()
 	p.planTimedFailureWait("short-after", failed.UID)
 	_, last := clock.samples(p.recorder)
