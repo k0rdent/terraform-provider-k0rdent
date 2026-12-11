@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"slices"
 	"strconv"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -201,6 +202,36 @@ var offsetCallers = []struct {
 		ds: func(m *Meta) datasource.DataSource { return &clusterTypesDataSource{meta: m} }},
 }
 
+func TestOrganizationListReadsOneRowResponsesPastFortyPages(t *testing.T) {
+	const total = 41
+	calls := 0
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls++
+		offset, err := strconv.Atoi(r.URL.Query().Get("offset"))
+		if err != nil {
+			t.Errorf("offset: %v", err)
+		}
+		rows := []any{}
+		if offset < total {
+			rows = append(rows, map[string]any{"id": fmt.Sprintf("o-%02d", offset), "displayName": "organization"})
+		}
+		writeTestJSON(t, w, http.StatusOK, map[string]any{"totalCount": total, "organizations": rows})
+	}))
+	t.Cleanup(server.Close)
+	resp := readTestDataSource(t, &organizationsDataSource{meta: testClusterMeta(t, server.URL, time.Minute)}, nil)
+	if resp.Diagnostics.HasError() {
+		t.Fatalf("read: %v", resp.Diagnostics.Errors())
+	}
+	var rows types.List
+	resp.Diagnostics.Append(resp.State.GetAttribute(context.Background(), path.Root("organizations"), &rows)...)
+	if got := len(rows.Elements()); got != total {
+		t.Errorf("organizations holds %d rows, want %d", got, total)
+	}
+	if calls != total {
+		t.Errorf("%d calls, want one for each of %d rows", calls, total)
+	}
+}
+
 func TestEveryOffsetListSendsOffsetAndLimit(t *testing.T) {
 	want := []string{"0/" + strconv.Itoa(catalogPageSize), "1/" + strconv.Itoa(catalogPageSize)}
 	for _, tc := range offsetCallers {
@@ -226,19 +257,17 @@ func TestEveryOffsetListSendsOffsetAndLimit(t *testing.T) {
 	}
 }
 
-func TestEveryOffsetListDropsARowItReadTwice(t *testing.T) {
+func TestEveryOffsetListRefusesADuplicateCatalogShortOfItsCount(t *testing.T) {
 	for _, tc := range offsetCallers {
 		t.Run(tc.name, func(t *testing.T) {
 			list := &offsetList{key: tc.key, kind: tc.kind, repeat: true}
 			server := list.serve(t)
 			resp := readTestDataSource(t, tc.ds(testClusterMeta(t, server.URL, time.Minute)), tc.set)
-			if resp.Diagnostics.HasError() {
-				t.Fatalf("read: %v", resp.Diagnostics.Errors())
+			if !resp.Diagnostics.HasError() {
+				t.Fatal("a catalog with fewer unique rows than its reported count was returned")
 			}
-			var rows types.List
-			resp.Diagnostics.Append(resp.State.GetAttribute(context.Background(), path.Root(tc.name), &rows)...)
-			if got := len(rows.Elements()); got != 1 {
-				t.Errorf("%s holds %d rows, want the repeated one once", tc.name, got)
+			if text := diagText(resp.Diagnostics); !strings.Contains(text, "could not be verified") {
+				t.Errorf("read error does not report the unverified catalog: %s", text)
 			}
 		})
 	}

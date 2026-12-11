@@ -32,9 +32,9 @@ proves each refusal still fires. CI runs it.
 - **Actions are pinned to a full commit**, with the release in a `# vX.Y.Z`
   comment. A tag like `@v4` can be moved by its owner.
 - **Every checkout sets `persist-credentials: false`**, so later steps can't
-  read the token from `.git/config`. The one exception is the tag check's
-  checkout, which needs the token to fetch while the repository isn't public.
-  That job holds no other secret.
+  read the token from `.git/config`. The full checkout supplies the branch and
+  tag refs and leaves no checkout token in Git configuration. The tag check
+  fetches nothing later and holds no other secret.
 - **The signing job deletes the keyring** in an `if: always()` step before
   uploading anything.
 - **The signing check holds to the same rules.** It's dispatched by hand from
@@ -46,7 +46,14 @@ proves each refusal still fires. CI runs it.
 1. A maintainer pushes a release tag on `main`, or on the version's release
    branch. That alone signs nothing.
 2. A maintainer runs **Dispatch signed provider release** from `main`, with
-   the tag as input.
+   `tag` and `proof_commit` as its required inputs. Follow [RELEASE.md's receipt
+   preparation and dispatch steps](../RELEASE.md#cut-a-release) to create the
+   signed receipt commit, then dispatch both inputs:
+
+   ```sh
+   gh workflow run release-dispatch.yml --ref main \
+     -f tag="v$VERSION" -f proof_commit="$(git rev-parse HEAD)"
+   ```
 3. A job with no secrets checks the tag is a valid version on `main`'s own
    history, or on a protected `release-vMAJOR.MINOR.x` branch for its version, and
    records its commit. For a release branch it also checks the branch's rules,
@@ -82,10 +89,12 @@ the secrets, checks the signature against `signing-key.asc`, and fails if:
 - GitHub signs with a subkey that isn't the newest one committed, or isn't
   committed at all
 
-`go run ./internal/tools/release/signingkey` does the checking, and
-`make signing-key-check-test` proves each refusal against throwaway keys.
+In the workflow's secret mode, `go run ./internal/tools/release/signingkey secret docs/signing-key.asc`
+does the checking, and `make signing-key-check-test` proves each refusal against
+throwaway keys.
 
-The nightly reads `signing-key.asc` with no secret. It warns once the signing
+The nightly runs `go run ./internal/tools/release/signingkey public docs/signing-key.asc`
+with no secret. It warns once the signing
 subkey is a year old or the parent five, which is when they rotate. It fails
 when either has under 90 days left, which turns the nightly red. Run it with
 `make signing-key-check`. While either is due, the nightly keeps one
@@ -117,8 +126,11 @@ Run the commands below from the repository root.
 | `go run ./internal/tools/release/signingkey public\|secret KEYFILE` | Check the public key or test the configured signing secret. |
 | `go run ./internal/tools/release signing-reminder DUE_FILE` | Update the key rotation issue from the latest check. |
 
-Exit status 0 means the check passed, 1 means it refused and 2 means the
-command was used incorrectly. The signing-key check builds from the Go
+The compiled utilities use exit status 0 for a pass, 1 for a refusal and 2
+for incorrect use. `release signatures` is the exception for a Git failure: it
+returns Git's own failure status, such as 128 for an unknown revision, before
+any GitHub call. `go run` maps every nonzero child status to shell status 1
+and prints the child's status in its diagnostic. The signing-key check builds from the Go
 standard library and local packages only. The other release checks use
 third-party Go modules, so jobs running those checks need those module
 sources available when they build the tool.

@@ -122,8 +122,9 @@ func vpcEntryAttributes() map[string]schema.Attribute {
 			Computed:    true,
 			ElementType: types.StringType,
 			MarkdownDescription: "Ids of the attached security groups, in the order they were last " +
-				"set. Never empty on a live `nico` VPC: clearing the binding reinstates the platform's " +
-				"DEFAULT group rather than leaving none.",
+				"set. Usually non-empty on a live `nico` VPC: clearing the binding reinstates the " +
+				"platform's DEFAULT group rather than leaving none. A VPC with no subnet prefixes, or " +
+				"more than 16, has no default group and starts with an empty binding instead.",
 		},
 		nameState: schema.StringAttribute{
 			Computed: true,

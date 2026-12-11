@@ -84,7 +84,8 @@ func (r *projectResource) Schema(ctx context.Context, _ resource.SchemaRequest, 
 			"to count against the organization's quota after deletion. Destroy fails while the project still " +
 			"holds objects that block deletion. It names each one. Set the provider's `" +
 			deleteNonemptyAttribute +
-			"` to `true` to delete it anyway. Destroy then lists the remaining objects in a warning. A " +
+			"` to `true` to delete it anyway. Destroy then names any remaining objects it finds and " +
+			"warns when it cannot list the project's holdings. A " +
 			"create names what a new project already holds. Delete those objects themselves to remove them. " +
 			"Platform-owned objects don't block destroy. A VPC, its default security group and a cluster's " +
 			"own network go with their cluster or instance group. If the owner is gone, the provider waits " +
@@ -360,9 +361,14 @@ func (r *projectResource) Delete(ctx context.Context, req resource.DeleteRequest
 	}
 	org, id := state.OrganizationID.ValueString(), state.ID.ValueString()
 	region := state.Region.ValueString()
+	path, err := deleteRequestPath(k0rdent.NewDeleteProjectInOrgRequest(deleteRequestOrigin(r.meta.Endpoint), org, id))
+	if err != nil {
+		addAPIError(&resp.Diagnostics, "delete the project", nil, nil, err)
+		return
+	}
 	identity := deleteIdentity{id: id, uid: heldUID(ctx, req.Private)}
 	owned := projectStates.deleteTarget(identity, r.reader(org, id))
-	projectStates.destroy(ctx, r.meta.Wait, func(ctx context.Context) (*http.Response, []byte, error) {
+	projectStates.destroy(ctx, r.meta.Wait, path, func(ctx context.Context) (*http.Response, []byte, error) {
 		if err := checkOwnProjectDelete(ctx, r.meta, region, owned, &resp.Diagnostics); err != nil {
 			return nil, nil, err
 		}
@@ -505,13 +511,16 @@ func findProject(ctx context.Context, meta *Meta, id string, diags *diag.Diagnos
 	search := id
 	params := k0rdent.ListProjectsParams{Search: &search}
 	rows, err := readProjects(ctx, meta, params)
-	var unended errListDidNotEnd
+	var (
+		unended   errListDidNotEnd
+		unsettled errListDidNotSettle
+	)
 	switch {
 	case errors.As(err, &unended):
-		diags.AddError("The list of projects did not end",
-			fmt.Sprintf("%s So there's no telling whether another organization also holds %q. Name "+
-				"the organization: `organization/project` when importing, or `organization_id` when "+
-				"reading it with the data source.", unended.Error(), id))
+		diags.AddError("The list of projects did not end", projectOrganizationAdvice(unended.Error(), id))
+		return k0rdent.Project{}, false
+	case errors.As(err, &unsettled):
+		diags.AddError("The list of projects could not be verified", projectOrganizationAdvice(unsettled.Error(), id))
 		return k0rdent.Project{}, false
 	case err != nil:
 		addListError(diags, "projects", err)
@@ -543,6 +552,12 @@ func findProject(ctx context.Context, meta *Meta, id string, diags *diag.Diagnos
 		fmt.Sprintf("No project with id %q is visible to this credential. Check the id, or name "+
 			"the organization as well if the credential cannot list projects.", id))
 	return k0rdent.Project{}, false
+}
+
+func projectOrganizationAdvice(err, id string) string {
+	return fmt.Sprintf("%s So there's no telling whether another organization also holds %q. Name "+
+		"the organization: `organization/project` when importing, or `organization_id` when "+
+		"reading it with the data source.", err, id)
 }
 
 func projectStateFrom(p k0rdent.Project, prior projectModel) projectModel {

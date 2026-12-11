@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/hashicorp/terraform-plugin-framework/datasource"
 	"github.com/hashicorp/terraform-plugin-framework/diag"
 	"github.com/hashicorp/terraform-plugin-framework/path"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
@@ -25,6 +26,95 @@ import (
 const testSubscriptionID = "0f8fad5b-d9cb-469f-a165-70867728950e"
 
 func num(n int64) tftypes.Value { return tftypes.NewValue(tftypes.Number, big.NewFloat(float64(n))) }
+
+func TestWebhookRecoveryRequiresConfirmingDuplicateURLMatches(t *testing.T) {
+	var resp datasource.SchemaResponse
+	(&webhookSubscriptionsDataSource{}).Schema(context.Background(), datasource.SchemaRequest{}, &resp)
+	doc := resp.Schema.MarkdownDescription
+	for _, want := range []string{"created_at", "is_active", "event_types", "even if only one entry matches", "confirm", "URL alone"} {
+		if !strings.Contains(doc, want) {
+			t.Errorf("recovery description lacks %q: %s", want, doc)
+		}
+	}
+}
+
+func TestWebhookLostCreateRequiresConfirmingTheMatch(t *testing.T) {
+	const endpoint = "https://hooks.example.test/x"
+	const older = `{"id":"` + testSubscriptionID + `","url":"` + endpoint +
+		`","created_at":"2026-10-10T00:00:00Z","is_active":true,"event_types":[]}`
+	const newer = `{"id":"f9c3911d-4380-47a9-92da-763d1230552a","url":"` + endpoint +
+		`","created_at":"2026-10-11T00:00:00Z","is_active":true,"event_types":["io.k0rdent.cluster.ready.v1"]}`
+
+	for _, tc := range []struct {
+		name  string
+		after string
+		count int
+	}{
+		{"only the older subscription is visible", older, 1},
+		{"both subscriptions share the URL", older + "," + newer, 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			checkWebhookLostCreateWarning(t, endpoint, older, tc.after, tc.count)
+		})
+	}
+}
+
+func checkWebhookLostCreateWarning(t *testing.T, endpoint, older, after string, count int) {
+	t.Helper()
+	ctx := context.Background()
+	rows := older
+	client := testHandlerClient(t, http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if req.Method == http.MethodPost {
+			rows = after
+			writeRotatedSubscriptionList(t, w, false)
+			return
+		}
+		if _, err := w.Write([]byte(`{"subscriptions":[` + rows + `]}`)); err != nil {
+			t.Error(err)
+		}
+	}))
+	meta := &Meta{Client: client}
+	r := &webhookSubscriptionResource{meta: meta}
+	raw, schema := testValue(t, r, map[string]tftypes.Value{"url": str(endpoint)})
+	created := resource.CreateResponse{State: tfsdk.State{Raw: tftypes.NewValue(raw.Type(), nil), Schema: schema.Schema}}
+	r.Create(ctx, resource.CreateRequest{
+		Config: tfsdk.Config{Raw: raw, Schema: schema.Schema},
+		Plan:   tfsdk.Plan{Raw: raw, Schema: schema.Schema},
+	}, &created)
+	if !created.Diagnostics.HasError() || !created.State.Raw.IsNull() {
+		t.Fatal("the failed create must leave the subscription ID unknown")
+	}
+
+	source := &webhookSubscriptionsDataSource{meta: meta}
+	var listSchema datasource.SchemaResponse
+	source.Schema(ctx, datasource.SchemaRequest{}, &listSchema)
+	listed := datasource.ReadResponse{State: tfsdk.State{Schema: listSchema.Schema}}
+	data := webhookSubscriptionsModel{
+		URL:           types.StringValue(endpoint),
+		Subscriptions: types.ListNull(types.ObjectType{AttrTypes: webhookSubscriptionViewTypes()}),
+	}
+	if diags := listed.State.Set(ctx, &data); diags.HasError() {
+		t.Fatal(diags)
+	}
+	source.Read(ctx, datasource.ReadRequest{Config: tfsdk.Config(listed.State)}, &listed)
+	listed.Diagnostics.Append(listed.State.Get(ctx, &data)...)
+	if listed.Diagnostics.HasError() || len(data.Subscriptions.Elements()) != count {
+		t.Fatalf("URL lookup found %d subscriptions, want %d: %s",
+			len(data.Subscriptions.Elements()), count, diagText(listed.Diagnostics))
+	}
+
+	warning := diagText(created.Diagnostics.Warnings())
+	for _, want := range []string{
+		"k0rdent_webhook_subscriptions", "`url`", "created_at", "is_active", "event_types",
+		"even if only one entry matches", "Import only an entry you can confirm",
+	} {
+		if !strings.Contains(warning, want) {
+			t.Errorf("recovery warning must require confirmation using the lookup fields, got:\n%s", warning)
+			break
+		}
+	}
+}
 
 // A rotation the platform accepted is in state even when the read after it
 // fails. Otherwise state keeps the old secret_wo_version, and the next apply

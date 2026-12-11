@@ -29,11 +29,94 @@ func loadCreateRecord(ctx context.Context, private privateState, held string) cr
 	if record, ok := createRecordKey.get(ctx, private); ok && record.UID == held {
 		return record
 	}
-	return createRecord{UID: held}
+	return legacyCreateRecord(ctx, private, held)
+}
+
+var (
+	legacyFailedCreateKey  = privateKey[createRecord]{"failed_create", "the legacy failed create"}
+	legacyPendingCreateKey = privateKey[createRecord]{"pending_create", "the legacy pending create"}
+	legacyCreateTokenKey   = privateKey[bool]{"token_create", "the legacy create token marker"}
+	legacyCreateTagKey     = privateKey[string]{"create_token_tag", "the legacy create token tag"}
+)
+
+func legacyCreateRecord(ctx context.Context, private privateState, held string) createRecord {
+	record := createRecord{UID: held}
+	if failed, ok := legacyFailedCreateKey.get(ctx, private); ok && failed.UID == held {
+		record.Execution, record.CompletedAt = failed.Execution, failed.CompletedAt
+	} else if pending, ok := legacyPendingCreateKey.get(ctx, private); ok && pending.UID == held {
+		record.Execution = pending.Execution
+	}
+	if sent, ok := legacyCreateTokenKey.get(ctx, private); ok {
+		record.TokenSent = sent
+	}
+	if digest, ok := legacyCreateTagKey.get(ctx, private); ok {
+		record.TagDigest = digest
+	}
+	return record
+}
+
+// An unreadable private state counts as holding legacy keys.
+func holdsLegacyCreateKeys(ctx context.Context, private privateWriter) bool {
+	held, ok := private.(privateState)
+	if !ok || absent(held) {
+		return !ok
+	}
+	for _, name := range []string{
+		legacyFailedCreateKey.name, legacyPendingCreateKey.name,
+		legacyCreateTokenKey.name, legacyCreateTagKey.name,
+	} {
+		if raw, diags := held.GetKey(ctx, name); diags.HasError() || len(raw) > 0 {
+			return true
+		}
+	}
+	return false
+}
+
+// recoverLegacyCreateRecord fills a partial migration only when the live
+// failed operation confirms the legacy record's UID, execution and completion.
+func recoverLegacyCreateRecord(ctx context.Context, private privateState, record createRecord, now clusterNow) createRecord {
+	if record.UID != now.uid || (record.Execution != "" && record.Execution != now.execution) {
+		return record
+	}
+	legacy := legacyCreateRecord(ctx, private, record.UID)
+	if legacy.pending() {
+		legacy.CompletedAt = now.completed
+	}
+	if !legacy.failed() || !legacy.matchesOperation(now) {
+		return record
+	}
+	if record.Execution == "" {
+		record.Execution = legacy.Execution
+	}
+	if record.CompletedAt.IsZero() {
+		record.CompletedAt = legacy.CompletedAt
+	}
+	record.TokenSent = record.TokenSent || legacy.TokenSent
+	if record.TagDigest == "" {
+		record.TagDigest = legacy.TagDigest
+	}
+	return record
+}
+
+func (r createRecord) saveRead(ctx context.Context, prior privateState, private privateWriter, now clusterNow, token string) diag.Diagnostics {
+	r.UID = now.uid
+	current := recoverLegacyCreateRecord(ctx, prior, r, now)
+	current.observeTag(now.uid, token)
+	if now.state == k0rdent.ClusterStateActive {
+		current.forgetFailure()
+	}
+	diags := current.save(ctx, private)
+	if !diags.HasError() && !r.failed() && current.failed() {
+		diags.Append(legacyPendingCreateKey.clear(ctx, private)...)
+		diags.Append(legacyFailedCreateKey.clear(ctx, private)...)
+	}
+	return diags
 }
 
 func (r createRecord) save(ctx context.Context, private privateWriter) diag.Diagnostics {
-	if r.UID != "" && (r.Execution != "" || r.TokenSent || r.TagDigest != "") {
+	hasContent := r.Execution != "" || r.TokenSent || r.TagDigest != ""
+	// A UID-only record blocks the fallback to stale legacy keys.
+	if r.UID != "" && (hasContent || holdsLegacyCreateKeys(ctx, private)) {
 		return createRecordKey.set(ctx, private, r)
 	}
 	return createRecordKey.clear(ctx, private)

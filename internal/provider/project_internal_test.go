@@ -1,8 +1,15 @@
 package provider
 
 import (
+	"context"
+	"fmt"
+	"net/http"
+	"strconv"
+	"strings"
 	"testing"
+	"time"
 
+	"github.com/hashicorp/terraform-plugin-framework/diag"
 	"github.com/hashicorp/terraform-plugin-framework/types"
 
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent"
@@ -79,6 +86,74 @@ func TestProjectStateKeepsTheOrganizationWhenTheResponseOmitsIt(t *testing.T) {
 // in an acceptance run, so this is the one check that a status other than
 // active reaches state as it is. No wait reads these: a create doesn't wait,
 // and the delete wait is covered by the lifecycle tests.
+func TestProjectListReadsOneRowResponsesPastFortyPages(t *testing.T) {
+	const total = 41
+	api := &projectAPI{list: func(r *http.Request) map[string]any {
+		if got := r.URL.Query().Get("limit"); got != "500" {
+			t.Errorf("limit = %q, want 500", got)
+		}
+		offset, err := strconv.Atoi(r.URL.Query().Get("offset"))
+		if err != nil {
+			t.Errorf("offset: %v", err)
+		}
+		rows := []any{}
+		if offset < total {
+			rows = append(rows, map[string]any{
+				"id": fmt.Sprintf("p-%02d", offset), "organizationId": "org-ml",
+			})
+		}
+		return map[string]any{"totalCount": total, "projects": rows}
+	}}
+	server := api.serve(t)
+	defer server.Close()
+
+	var diags diag.Diagnostics
+	rows, ok := listProjects(context.Background(), testClusterMeta(t, server.URL, time.Minute),
+		k0rdent.ListProjectsParams{}, &diags)
+	if !ok || diags.HasError() || len(rows) != total {
+		t.Fatalf("list returned %d rows, ok %v, diagnostics %v, want %d rows", len(rows), ok, diags, total)
+	}
+	if len(api.calls) != total {
+		t.Errorf("%d calls, want one for each of %d rows", len(api.calls), total)
+	}
+}
+
+func TestBareProjectLookupRefusesAnUnverifiedOrganization(t *testing.T) {
+	api := &projectAPI{list: func(_ *http.Request) map[string]any {
+		return map[string]any{"totalCount": 2, "projects": []any{
+			map[string]any{"id": "cp-production", "organizationId": "org-ml"},
+		}}
+	}}
+	server := api.serve(t)
+	defer server.Close()
+
+	var diags diag.Diagnostics
+	org, ok := findProjectOrganization(context.Background(), testClusterMeta(t, server.URL, time.Minute),
+		"cp-production", &diags)
+	if ok || org != "" || !diags.HasError() {
+		t.Fatalf("lookup returned organization %q, ok %v, diagnostics %v", org, ok, diags)
+	}
+	if text := diagText(diags); !strings.Contains(text, "organization/project") {
+		t.Errorf("error does not give the explicit organization import form: %s", text)
+	}
+}
+
+func TestProjectDestroyDropsStateWhenIDIsReusedAfterDelete(t *testing.T) {
+	var c deleteUIDCase
+	for _, candidate := range deleteUIDCases() {
+		if candidate.suffix == projectResourceSuffix {
+			c = candidate
+		}
+	}
+	read := func(writes, _ int) deleteView {
+		if writes == 0 {
+			return deleteView{uid: heldDeleteUID, state: "active"}
+		}
+		return deleteView{uid: otherDeleteUID, state: "active"}
+	}
+	c.destroy(t, read, always(http.StatusAccepted)).checkLeftForAnother(t, 1)
+}
+
 func TestProjectStateReportsEverySteadyStatus(t *testing.T) {
 	for _, status := range []k0rdent.ProjectStatus{
 		k0rdent.ProjectStatusActive,

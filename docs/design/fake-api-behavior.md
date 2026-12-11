@@ -74,7 +74,7 @@ The lists don't page alike, and that's deliberate. Each declaration in `pager.go
 - The instance list caps `pageSize` and `limit` at 200, and a larger one is a 422, not a clamp.
 - The kubeconfig list's `total` counts every page.
 - The cursor paths for clusters and instance groups leave the collection out when it's empty. A provider must read omitted, null and `[]` the same.
-- Cluster type versions return the whole history on a bare request and use offset paging when requested. Regions and attachments return the whole list. None of these routes issues a `nextPageToken`.
+- Cluster type versions support optional offset paging and return the whole history on a bare request. Regions and attachments return the whole list. None of these routes issues a `nextPageToken`.
 - Webhook deliveries take `limit` from 1 to 200, 50 by default. A malformed query string, a repeated parameter, an invalid subscription UUID, an out-of-range limit or an undecodable cursor returns 400. An empty `cursor=` reads as absent.
 - Lists answer in id order unless noted, so plans stay quiet.
 

@@ -190,8 +190,9 @@ func (d *webhookSubscriptionsDataSource) Schema(_ context.Context, _ datasource.
 	resp.Schema = schema.Schema{
 		MarkdownDescription: "Every webhook subscription the credential's organization has, with each endpoint's delivery " +
 			"health.\n\nSet `url` to find the subscriptions to one endpoint. Look here when a create reply is " +
-			"lost. The platform chooses the subscription ID and returns it in the list. Use that ID to " +
-			"import the subscription.",
+			"lost. The platform chooses the subscription ID and returns it in the list. Compare `created_at`, " +
+			"`is_active`, and `event_types` with the interrupted create, even if only one entry matches. " +
+			"URL alone is insufficient. Import only an entry you can confirm was created by that attempt.",
 		Attributes: map[string]schema.Attribute{
 			"url": schema.StringAttribute{
 				Optional: true,

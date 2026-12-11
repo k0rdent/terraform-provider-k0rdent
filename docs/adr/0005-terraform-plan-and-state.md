@@ -12,7 +12,7 @@ Model Terraform null and unknown values separately from API zero values. Keep pr
 
 ## Mapping and imports
 
-Keep a configured value when the API resolves it to another value for an immutable field. For example, an automatic VLAN keeps its configured `auto` and exposes the numeric result separately. This prevents refresh from turning resolution into a replacement. Preserve unordered collections as sets and canonicalize timestamps to UTC. For the DHCP flag, an omitted platform value represents the same off state as Terraform's default.
+Keep a configured value when the API resolves it to another value for an immutable field. For example, an automatic VLAN keeps its configured `auto` and exposes the returned VLAN setting separately, which can remain `"auto"` after import. This prevents refresh from turning resolution into a replacement. Preserve unordered collections as sets and canonicalize timestamps to UTC. For the DHCP flag, an omitted platform value represents the same off state as Terraform's default.
 
 Scoped imports accept a bare ID with configured scope or a fully qualified ID with region and project. Subnet IDs are scoped to a network and peering IDs to a VPC, so their import forms also name the parent. Validate all import path fields because import values bypass schema validation. Repeat an imported object's scope in configuration when the provider defaults differ. See the [import guide](../guides/import.md).
 
