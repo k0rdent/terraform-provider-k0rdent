@@ -28,6 +28,8 @@ import (
 	"github.com/hashicorp/terraform-plugin-log/tflog"
 
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent"
+	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent/behavior"
+	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent/filestore"
 )
 
 const fileStoreKind = "file store"
@@ -50,7 +52,7 @@ func newFileStoreResource() resource.Resource {
 
 type fileStoreResource struct {
 	meta *Meta
-	scopedResource[fileStoreModel, k0rdent.FileStore]
+	scopedResource[fileStoreModel, filestore.FileStore]
 }
 
 func (m fileStoreModel) metadata() tenantMetadata {
@@ -575,7 +577,7 @@ func (r *fileStoreResource) Create(ctx context.Context, req resource.CreateReque
 		Id:          &key.id,
 		ShareType:   plan.ShareType.ValueString(),
 		CapacityGiB: plan.CapacityGiB.ValueInt64(),
-		Consumers:   consumersRequest(consumersOf(ctx, plan.Consumers, &resp.Diagnostics)),
+		Consumers:   plannedConsumers(consumersOf(ctx, plan.Consumers, &resp.Diagnostics)).Optional(),
 	}
 	md, diags := plan.metadata().create(ctx)
 	resp.Diagnostics.Append(diags...)
@@ -586,13 +588,15 @@ func (r *fileStoreResource) Create(ctx context.Context, req resource.CreateReque
 		resourceName: ResourceName(fileStoreResourceSuffix),
 		importID:     scopedImportID(target),
 		send: func(ctx context.Context) createAnswer {
-			response, err := r.meta.Client.CreateFileStoreWithResponse(ctx, target.region, target.project, body)
-			return createAnswerFrom(response, err, func(created *k0rdent.FileStore) (string, string) {
-				return created.Id, uidOf(created.Uid)
-			})
+			store, answer, err := r.meta.fileStoreScope().Client.CreateFileStore(ctx, target.region, target.project, body)
+			if filestore.IsWriteScopeMismatch(err) {
+				return createAnswer{rejected: err}
+			}
+			response, raw, err := sdkHTTPResult(answer, err)
+			return createAnswer{id: store.Id, uid: uidOf(store.Uid), resp: response, body: raw, err: err}
 		},
 		lookup: func(ctx context.Context, id string) createLookup {
-			return lookupCreate(ctx, r.reader(target, id), func(found *k0rdent.FileStore) (string, string) {
+			return lookupCreate(ctx, r.reader(target, id), func(found *filestore.FileStore) (string, string) {
 				return "", uidOf(found.Uid)
 			})
 		},
@@ -637,22 +641,23 @@ func (r *fileStoreResource) Update(ctx context.Context, req resource.UpdateReque
 	if !ok {
 		return
 	}
-	if grants.sends() && !r.grantsStillAllowed(ctx, target, id, plan, grants, &resp.Diagnostics) {
+	watch := r.meta.fileStoreScope().Client.WatchFileStore(target.region, target.project, id, heldUID(ctx, req.Private))
+	patch := fileStorePatch{
+		target: target, id: id, grants: grants, prior: state, private: resp.Private, watch: watch,
+	}
+	if grants.sends() && !patch.grantsStillAllowed(ctx, &resp.Diagnostics) {
 		return
 	}
-	restChanged := metadataChanged || !plan.CapacityGiB.Equal(state.CapacityGiB)
+	patch.restChanged = metadataChanged || !plan.CapacityGiB.Equal(state.CapacityGiB)
 
-	if !grants.sends() && !restChanged {
+	if !grants.sends() && !patch.restChanged {
 		state.Timeouts = plan.Timeouts
 		resp.Diagnostics.Append(resp.State.Set(ctx, &state)...)
 		return
 	}
 
-	body := updateRequest(ctx, plan, state, md, grants.sends(), &resp.Diagnostics)
-	applied := r.patch(ctx, fileStorePatch{
-		target: target, id: id, body: body, grants: grants,
-		restChanged: restChanged, prior: state, private: resp.Private,
-	}, &resp.Diagnostics)
+	patch.body = updateRequest(ctx, plan, state, md, grants.sends(), &resp.Diagnostics)
+	applied := r.patch(ctx, patch, &resp.Diagnostics)
 	if resp.Diagnostics.HasError() {
 		return
 	}
@@ -667,13 +672,9 @@ func updateRequest(ctx context.Context, plan, state fileStoreModel, md metadataF
 		CapacityGiB: &capacity,
 		Etag:        optionalString(state.Etag),
 	}
-	if !sendConsumers {
-		return body
-	}
-	body.Consumers = consumersRequest(consumersOf(ctx, plan.Consumers, diags))
-	// An absent `consumers` leaves the grants alone, so an empty list is sent to clear them.
-	if body.Consumers == nil {
-		body.Consumers = &[]k0rdent.Consumer{}
+	// An omitted consumers field keeps the current grants. A replacement sends an array.
+	if sendConsumers {
+		body.Consumers = plannedConsumers(consumersOf(ctx, plan.Consumers, diags)).Replacement()
 	}
 	return body
 }
@@ -691,10 +692,10 @@ func (r *fileStoreResource) recordUpdate(ctx context.Context, target clusterTarg
 	}
 }
 
-func (r *fileStoreResource) ops() scopedOps[fileStoreModel, k0rdent.FileStore] {
-	return scopedOps[fileStoreModel, k0rdent.FileStore]{
+func (r *fileStoreResource) ops() scopedOps[fileStoreModel, filestore.FileStore] {
+	return scopedOps[fileStoreModel, filestore.FileStore]{
 		meta: r.meta, states: fileStoreStates,
-		reader: func(t clusterTarget, at fileStoreModel) stateRead[k0rdent.FileStore] {
+		reader: func(t clusterTarget, at fileStoreModel) stateRead[filestore.FileStore] {
 			return r.reader(t, at.ID.ValueString())
 		},
 		read: func(ctx context.Context, t clusterTarget, at, prior fileStoreModel) (fileStoreModel, bool, diag.Diagnostics) {
@@ -731,20 +732,6 @@ func planGrantChange(ctx context.Context, plan, state fileStoreModel, private pr
 	return g, true
 }
 
-func (r *fileStoreResource) grantsStillAllowed(ctx context.Context, target clusterTarget, id string, plan fileStoreModel, g grantChange, diags *diag.Diagnostics) bool {
-	live, found, d := r.read(ctx, target, id, plan)
-	diags.Append(d...)
-	if diags.HasError() {
-		return false
-	}
-	if !found {
-		return true
-	}
-	report := grantReportOf(ctx, live.ConsumerStatus, diags)
-	diags.Append(judgeGrants(report, configuredRefs(plan.Consumers), g.refusals).ungrantableErrors()...)
-	return !diags.HasError()
-}
-
 func (g grantChange) sends() bool { return g.changed || len(g.drifted) > 0 }
 
 func (g grantChange) driftOnly() bool { return !g.changed && len(g.drifted) > 0 }
@@ -757,28 +744,39 @@ type fileStorePatch struct {
 	restChanged bool
 	prior       fileStoreModel
 	private     privateWriter
+	watch       *filestore.StoreWatch
+}
+
+func (p *fileStorePatch) grantsStillAllowed(ctx context.Context, diags *diag.Diagnostics) bool {
+	live, d := readObject(ctx, fileStoreKind, sdkHTTPReader(p.watch.Read))
+	diags.Append(d...)
+	if diags.HasError() {
+		return false
+	}
+	diags.Append(grantsRefusedBy(live, p.grants.configured)...)
+	return !diags.HasError()
 }
 
 func (r *fileStoreResource) patch(ctx context.Context, p fileStorePatch, diags *diag.Diagnostics) bool {
-	updated, sent, err := r.sendUpdate(ctx, p.target, p.id, &p.body, p.grants, p.prior, diags)
+	answer, sent := r.sendUpdate(ctx, &p, diags)
 	if !sent {
 		return false
 	}
-	if p.grants.driftOnly() && err == nil && updated.StatusCode() == http.StatusUnprocessableEntity {
-		return r.patchWithoutResend(ctx, p, updated, diags)
+	if p.grants.driftOnly() && answer.err == nil && statusOf(answer.response) == http.StatusUnprocessableEntity {
+		return r.patchWithoutResend(ctx, p, answer, diags)
 	}
 	if len(p.grants.drifted) > 0 {
 		p.grants.refusals.forget(p.grants.drifted)
 		diags.Append(writeRefused(ctx, p.private, p.grants.refusals)...)
 	}
-	return updateAccepted(updated, err, diags)
+	return updateAccepted(answer, diags)
 }
 
-func (r *fileStoreResource) sendUpdate(ctx context.Context, target clusterTarget, id string, body *k0rdent.FileStoreUpdateRequest, g grantChange, prior fileStoreModel, diags *diag.Diagnostics) (*k0rdent.UpdateFileStoreResponse, bool, error) {
-	var last *k0rdent.FileStore
-	read := r.reader(target, id)
-	self := dependsOn(fmt.Sprintf("the file store %q", id),
-		func(ctx context.Context) (*k0rdent.FileStore, *http.Response, []byte, error) {
+func (r *fileStoreResource) sendUpdate(ctx context.Context, patch *fileStorePatch, diags *diag.Diagnostics) (sdkHTTPAnswer, bool) {
+	var last *filestore.FileStore
+	read := sdkHTTPReader(patch.watch.Read)
+	self := dependsOn(fmt.Sprintf("the file store %q", patch.id),
+		func(ctx context.Context) (*filestore.FileStore, *http.Response, []byte, error) {
 			fs, resp, raw, err := read(ctx)
 			if err == nil && fs != nil {
 				last = fs
@@ -788,56 +786,55 @@ func (r *fileStoreResource) sendUpdate(ctx context.Context, target clusterTarget
 		fileStoreStates.state, string(k0rdent.FileStoreStateCreating))
 	busy := newBusyRetry("updateFileStore", r.meta.Wait, self)
 
-	var updated *k0rdent.UpdateFileStoreResponse
-	var sendErr error
+	var answer sdkHTTPAnswer
+	body := &patch.body
 	resend, refused := false, false
 	waitErr := busy.sendUntilSettled(ctx, func(ctx context.Context) (*http.Response, []byte, error) {
 		if resend {
-			if refusal := grantsRefusedBy(ctx, last, prior, g); body.Consumers != nil && refusal.HasError() {
+			if refusal := grantsRefusedBy(last, patch.grants.configured); body.Consumers != nil && refusal.HasError() {
 				diags.Append(refusal...)
 				refused = true
 				return nil, nil, errGrantsRefused
 			}
-			body.Etag = etagAfterWait(ctx, last, prior, body.Etag)
+			body.Etag = etagAfterWait(ctx, last, patch.prior, body.Etag)
 		}
 		resend, last = true, nil
-		updated, sendErr = r.meta.Client.UpdateFileStoreWithResponse(ctx, target.region, target.project, id, *body)
-		return rawWriteResult(updated, sendErr)
+		_, exchange, err := r.meta.fileStoreScope().Client.UpdateFileStore(ctx, patch.target.region, patch.target.project, patch.id, *body)
+		answer = sdkAnswer(exchange, err)
+		return answer.result()
 	})
 	if waitErr != nil {
-		busy.report(diags, "update the file store", updated.HTTPResponse, updated.Body, waitErr)
-		return nil, false, nil
+		busy.report(diags, "update the file store", answer.response, answer.body, waitErr)
+		return sdkHTTPAnswer{}, false
 	}
-	if refused {
-		return nil, false, nil
+	if err := patch.watch.IdentityError(); err != nil {
+		addTypedAPIError(diags, "read the file store", err)
+		return sdkHTTPAnswer{}, false
 	}
-	return updated, true, sendErr
+	return answer, !refused
 }
 
 var errGrantsRefused = errors.New("a consumer group can no longer be granted")
 
-func grantsRefusedBy(ctx context.Context, last *k0rdent.FileStore, prior fileStoreModel, g grantChange) diag.Diagnostics {
-	var diags diag.Diagnostics
-	if last == nil {
-		return diags
+func grantsRefusedBy(store *filestore.FileStore, configured []string) diag.Diagnostics {
+	if store == nil || len(configured) == 0 {
+		return nil
 	}
-	now, d := fileStoreStateFrom(ctx, *last, prior)
-	if d.HasError() {
-		return diags
-	}
-	return judgeGrants(grantReportOf(ctx, now.ConsumerStatus, &d), g.configured, g.refusals).ungrantableErrors()
+	return ungrantableGroupErrors(store.ConsumerStatus.UngrantableGroups(configured))
 }
 
-func etagAfterWait(ctx context.Context, fresh *k0rdent.FileStore, prior fileStoreModel, sent *string) *string {
+func etagAfterWait(ctx context.Context, fresh *filestore.FileStore, prior fileStoreModel, sent *string) *string {
 	if fresh == nil || fresh.Etag == nil || sent == nil {
 		return sent
 	}
-	now, diags := fileStoreStateFrom(ctx, *fresh, prior)
+	var diags diag.Diagnostics
+	consumers := fileStoreConsumersFrom(ctx, *fresh, prior.Consumers, &diags)
 	if diags.HasError() {
 		return sent
 	}
-	if !now.DisplayName.Equal(prior.DisplayName) || !now.Description.Equal(prior.Description) ||
-		!now.CapacityGiB.Equal(prior.CapacityGiB) || !now.Consumers.Equal(prior.Consumers) {
+	if !answeredString(fresh.DisplayName, prior.DisplayName).Equal(prior.DisplayName) ||
+		!answeredString(fresh.Description, prior.Description).Equal(prior.Description) ||
+		!types.Int64Value(fresh.CapacityGiB).Equal(prior.CapacityGiB) || !consumers.Equal(prior.Consumers) {
 		tflog.Info(ctx, "the file store changed while the update waited for it, so the update keeps the "+
 			"etag state holds and the platform can refuse it as a concurrent edit", map[string]any{nameStore: fresh.Id})
 		return sent
@@ -845,26 +842,26 @@ func etagAfterWait(ctx context.Context, fresh *k0rdent.FileStore, prior fileStor
 	return fresh.Etag
 }
 
-func (r *fileStoreResource) patchWithoutResend(ctx context.Context, p fileStorePatch, refused *k0rdent.UpdateFileStoreResponse, diags *diag.Diagnostics) bool {
+func (r *fileStoreResource) patchWithoutResend(ctx context.Context, p fileStorePatch, refused sdkHTTPAnswer, diags *diag.Diagnostics) bool {
 	if p.restChanged {
 		p.body.Consumers = nil
-		retried, err := r.meta.Client.UpdateFileStoreWithResponse(ctx, p.target.region, p.target.project, p.id, p.body)
-		if !updateAccepted(retried, err, diags) {
+		_, exchange, err := r.meta.fileStoreScope().Client.UpdateFileStore(ctx, p.target.region, p.target.project, p.id, p.body)
+		if !updateAccepted(sdkAnswer(exchange, err), diags) {
 			return false
 		}
 	}
 	g := p.grants
 	g.refusals.remember(g.report, g.drifted)
 	diags.Append(writeRefused(ctx, p.private, g.refusals)...)
-	diags.Append(refusedResendWarning(g.drifted, refusalMessage(refused.HTTPResponse, refused.Body))...)
+	diags.Append(refusedResendWarning(g.drifted, refusalMessage(refused.response, refused.body))...)
 	return p.restChanged
 }
 
-func updateAccepted(updated *k0rdent.UpdateFileStoreResponse, err error, diags *diag.Diagnostics) bool {
-	if err == nil && updated.JSON200 != nil {
+func updateAccepted(answer sdkHTTPAnswer, diags *diag.Diagnostics) bool {
+	httpResp, respBody, err := answer.result()
+	if err == nil && statusOf(httpResp) == http.StatusOK {
 		return true
 	}
-	httpResp, respBody := updated.HTTPResult()
 	addAPIError(diags, "update the file store", httpResp, respBody, err)
 	addConcurrentEditHint(httpResp, respBody, diags)
 	return false
@@ -901,7 +898,7 @@ func (r *fileStoreResource) Delete(ctx context.Context, req resource.DeleteReque
 	if detached {
 		hooks := detachHooks{
 			sending: func() { warnOnUnlistedConsumers(ctx, state, *live, &resp.Diagnostics) },
-			record:  func(fs k0rdent.FileStore) { recordDetach(ctx, fs, state, &resp.State, &resp.Diagnostics) },
+			record:  func(fs filestore.FileStore) { recordFileStoreDetach(ctx, fs, state, &resp.State, &resp.Diagnostics) },
 		}
 		if !r.detachConsumers(ctx, target, owned, live.CapacityGiB, hooks, &resp.Diagnostics) {
 			return
@@ -924,18 +921,14 @@ func (r *fileStoreResource) Delete(ctx context.Context, req resource.DeleteReque
 }
 
 // The platform checks consumers on an active store alone, and refuses a detach on a failed one.
-func consumersBlockDelete(fs k0rdent.FileStore) bool {
-	return stateString(fs.State) == string(k0rdent.FileStoreStateActive) && attached(fs)
+func consumersBlockDelete(fs filestore.FileStore) bool {
+	return stateString(fs.State) == string(k0rdent.FileStoreStateActive) && fs.HasConsumerGrants()
 }
 
-func attached(fs k0rdent.FileStore) bool {
-	return fs.Consumers != nil && len(*fs.Consumers) > 0
-}
-
-func warnOnUnlistedConsumers(ctx context.Context, state fileStoreModel, fs k0rdent.FileStore, diags *diag.Diagnostics) {
+func warnOnUnlistedConsumers(ctx context.Context, state fileStoreModel, fs filestore.FileStore, diags *diag.Diagnostics) {
 	var unlisted []string
 	known := state.Consumers.Elements()
-	for _, c := range *fs.Consumers {
+	for c := range fs.ConsumerGrants() {
 		if _, ok := known[c.Ref]; !ok {
 			unlisted = append(unlisted, c.Ref)
 		}
@@ -951,9 +944,13 @@ func warnOnUnlistedConsumers(ctx context.Context, state fileStoreModel, fs k0rde
 		state.ID.ValueString(), strings.Join(unlisted, "\n  "))))
 }
 
-// It only warns: an error would fail a destroy whose DELETE then goes through.
 func recordDetach(ctx context.Context, fs k0rdent.FileStore, prior fileStoreModel, st *tfsdk.State, diags *diag.Diagnostics) {
-	next, d := fileStoreStateFrom(ctx, fs, prior)
+	recordFileStoreDetach(ctx, filestore.FromWire(fs), prior, st, diags)
+}
+
+// It only warns: an error would fail a destroy whose DELETE then goes through.
+func recordFileStoreDetach(ctx context.Context, fs filestore.FileStore, prior fileStoreModel, st *tfsdk.State, diags *diag.Diagnostics) {
+	next, d := fileStoreState(ctx, fs, prior)
 	if !d.HasError() {
 		d.Append(st.Set(ctx, &next)...)
 	}
@@ -988,17 +985,17 @@ func addDetachedNote(id string, diags *diag.Diagnostics) {
 			"here. Running `terraform apply` instead grants the configured consumers again.", id)))
 }
 
-func (r *fileStoreResource) deleteTarget(target clusterTarget, identity deleteIdentity) deleteTarget[k0rdent.FileStore] {
+func (r *fileStoreResource) deleteTarget(target clusterTarget, identity deleteIdentity) deleteTarget[filestore.FileStore] {
 	return fileStoreStates.deleteTarget(identity, r.reader(target, identity.id))
 }
 
-func (r *fileStoreResource) deleteOnceIdle(ctx context.Context, target clusterTarget, owned deleteTarget[k0rdent.FileStore]) (bool, error) {
+func (r *fileStoreResource) deleteOnceIdle(ctx context.Context, target clusterTarget, owned deleteTarget[filestore.FileStore]) (bool, error) {
 	var gone bool
 	// Never `force=true`: it drops the record and leaves the backing data orphaned.
 	err := awaitAdmitted(ctx, r.meta.Wait, "the file store to accept the delete",
 		func(ctx context.Context) (*http.Response, []byte, error) {
 			return owned.checkThenDelete(ctx, func(ctx context.Context) (*http.Response, []byte, error) {
-				return rawWriteResult(r.meta.Client.DeleteFileStoreWithResponse(ctx, target.region, target.project, owned.identity.id,
+				return sdkHTTPResult(r.meta.fileStoreScope().Client.DeleteFileStore(ctx, target.region, target.project, owned.identity.id,
 					&k0rdent.DeleteFileStoreParams{}))
 			})
 		},
@@ -1029,7 +1026,7 @@ func (r *fileStoreResource) deleteOnceIdle(ctx context.Context, target clusterTa
 				return false, nil, checked
 			case stateString(live.State) == fileStoreStates.deleting:
 				return true, nil, nil
-			case stateString(live.State) == string(k0rdent.FileStoreStateActive) && !attached(*live):
+			case stateString(live.State) == string(k0rdent.FileStoreStateActive) && !live.HasConsumerGrants():
 				return false, refusal, nil
 			}
 			return false, nil, checked
@@ -1043,8 +1040,8 @@ func (r *fileStoreResource) deleteOnceIdle(ctx context.Context, target clusterTa
 	return gone, err
 }
 
-func (r *fileStoreResource) awaitDeletable(ctx context.Context, owned deleteTarget[k0rdent.FileStore]) (*k0rdent.FileStore, error) {
-	var live *k0rdent.FileStore
+func (r *fileStoreResource) awaitDeletable(ctx context.Context, owned deleteTarget[filestore.FileStore]) (*filestore.FileStore, error) {
+	var live *filestore.FileStore
 	err := waitFor(ctx, r.meta.Wait, "the file store to finish provisioning before it is deleted", func(ctx context.Context) (bool, error) {
 		var gone bool
 		var err error
@@ -1059,32 +1056,30 @@ func (r *fileStoreResource) awaitDeletable(ctx context.Context, owned deleteTarg
 
 type detachHooks struct {
 	sending func()
-	record  func(k0rdent.FileStore)
+	record  func(filestore.FileStore)
 }
 
-func (r *fileStoreResource) detachConsumers(ctx context.Context, target clusterTarget, owned deleteTarget[k0rdent.FileStore], capacity int64, hooks detachHooks, diags *diag.Diagnostics) bool {
+func (r *fileStoreResource) detachConsumers(ctx context.Context, target clusterTarget, owned deleteTarget[filestore.FileStore], capacity int64, hooks detachHooks, diags *diag.Diagnostics) bool {
 	const action = "detach the file store's consumers before deleting it"
 	// The contract wants an updatable field, so capacity goes unchanged. No etag: a stale one would refuse an approved destroy.
 	id := owned.identity.id
 	busy := newBusyRetry("updateFileStore", r.meta.Wait, dependsOn(fmt.Sprintf("the file store %q", id),
 		owned.read, fileStoreStates.state, string(k0rdent.FileStoreStateCreating)))
-	var detached *k0rdent.UpdateFileStoreResponse
-	var err error
-	waitErr := busy.sendUntilSettled(ctx, func(ctx context.Context) (*http.Response, []byte, error) {
-		if err = owned.verify(ctx); err != nil {
-			return nil, nil, err
+	detached, answer, waitErr := sendSDKUntilSettled(ctx, busy, func(ctx context.Context) (filestore.FileStore, behavior.Response, error) {
+		if err := owned.verify(ctx); err != nil {
+			return filestore.FileStore{}, behavior.Response{}, err
 		}
 		if hooks.sending != nil {
 			hooks.sending()
 			hooks.sending = nil
 		}
-		detached, err = r.meta.Client.UpdateFileStoreWithResponse(owned.withConfirmation(ctx), target.region, target.project, id,
+		return r.meta.fileStoreScope().Client.UpdateFileStore(owned.withConfirmation(ctx), target.region, target.project, id,
 			k0rdent.FileStoreUpdateRequest{
 				CapacityGiB: &capacity,
 				Consumers:   &[]k0rdent.Consumer{},
 			})
-		return rawWriteResult(detached, err)
 	})
+	httpResp, raw, err := answer.result()
 	var another anotherObject
 	switch {
 	case errors.Is(err, errDeleteTargetGone):
@@ -1093,21 +1088,20 @@ func (r *fileStoreResource) detachConsumers(ctx context.Context, target clusterT
 		another.report(diags)
 		return false
 	case waitErr != nil:
-		busy.report(diags, action, detached.HTTPResponse, detached.Body, waitErr)
+		busy.report(diags, action, httpResp, raw, waitErr)
 		return false
 	case err != nil:
-		addAPIError(diags, action, nil, nil, err)
+		addAPIError(diags, action, httpResp, raw, err)
 		return false
-	case isNotFound(detached.HTTPResponse, detached.Body):
+	case isNotFound(httpResp, raw):
 		return true
-	case detached.JSON200 == nil:
-		addAPIError(diags, action,
-			detached.HTTPResponse, detached.Body, nil)
-		addConcurrentEditHint(detached.HTTPResponse, detached.Body, diags)
+	case statusOf(httpResp) != http.StatusOK:
+		addAPIError(diags, action, httpResp, raw, nil)
+		addConcurrentEditHint(httpResp, raw, diags)
 		return false
 	}
 	if hooks.record != nil {
-		hooks.record(*detached.JSON200)
+		hooks.record(detached)
 	}
 
 	err = waitFor(ctx, r.meta.Wait, "the file store's consumers to be detached", func(ctx context.Context) (bool, error) {
@@ -1118,7 +1112,7 @@ func (r *fileStoreResource) detachConsumers(ctx context.Context, target clusterT
 		if hooks.record != nil {
 			hooks.record(*got)
 		}
-		return detachSettled(*got), nil
+		return got.ConsumersDetached(), nil
 	})
 	if err != nil {
 		if !addDeleteError(diags, "The file store's consumers did not finish detaching before the delete", err) {
@@ -1129,40 +1123,12 @@ func (r *fileStoreResource) detachConsumers(ctx context.Context, target clusterT
 	return true
 }
 
-// A failed store, or an active one whose last change failed, keeps `reconciling` true for good.
-func detachSettled(fs k0rdent.FileStore) bool {
-	if attached(fs) {
-		return false
-	}
-	if fs.Reconciling == nil || !*fs.Reconciling {
-		return true
-	}
-	return lastChangeFailed(fs) && !revoking(fs)
-}
-
-func lastChangeFailed(fs k0rdent.FileStore) bool {
-	return stateString(fs.State) == string(k0rdent.FileStoreStateFailed) ||
-		stateString(fs.StateReason) != "" || deref(fs.StateMessage) != "" || deref(fs.StatusReason) != ""
-}
-
-func revoking(fs k0rdent.FileStore) bool {
-	if fs.ConsumerStatus == nil {
-		return false
-	}
-	for _, cs := range *fs.ConsumerStatus {
-		if stateString(cs.State) == string(k0rdent.FileStoreConsumerStatusStateDeleting) {
-			return true
-		}
-	}
-	return false
-}
-
 func (r *fileStoreResource) read(ctx context.Context, target clusterTarget, id string, prior fileStoreModel) (fileStoreModel, bool, diag.Diagnostics) {
 	got, diags := readObject(ctx, fileStoreKind, r.reader(target, id))
 	if got == nil {
 		return fileStoreModel{}, false, diags
 	}
-	out, d := fileStoreStateFrom(ctx, *got, prior)
+	out, d := fileStoreState(ctx, *got, prior)
 	diags.Append(d...)
 	out.uid = uidOf(got.Uid)
 	return out, true, diags
@@ -1172,10 +1138,8 @@ func (r *fileStoreResource) waitForSettled(ctx context.Context, target clusterTa
 	return fileStoreStates.awaitSettled(ctx, r.meta.Wait, what, r.reader(target, id))
 }
 
-func (r *fileStoreResource) reader(target clusterTarget, id string) stateRead[k0rdent.FileStore] {
-	return func(ctx context.Context) (*k0rdent.FileStore, *http.Response, []byte, error) {
-		return readJSON200(r.meta.Client.GetFileStoreWithResponse(ctx, target.region, target.project, id))
-	}
+func (r *fileStoreResource) reader(target clusterTarget, id string) stateRead[filestore.FileStore] {
+	return sdkHTTPReader(r.meta.fileStoreScope().Client.FileStoreReader(target.region, target.project, id))
 }
 
 func (r *fileStoreResource) refuseExisting(ctx context.Context, plan tfsdk.Plan, _ tfsdk.Config, diags *diag.Diagnostics) {
@@ -1191,15 +1155,16 @@ func (r *fileStoreResource) refuseExisting(ctx context.Context, plan tfsdk.Plan,
 	}
 }
 
-var fileStoreStates = stateKind[k0rdent.FileStore]{
+var fileStoreStates = stateKind[filestore.FileStore]{
 	name:     fileStoreKind,
 	resource: fileStoreResourceSuffix,
-	uid:      func(fs k0rdent.FileStore) string { return uidOf(fs.Uid) },
+	uid:      func(fs filestore.FileStore) string { return uidOf(fs.Uid) },
 	deleting: string(k0rdent.FileStoreStateDeleting),
-	state: func(fs k0rdent.FileStore) (string, bool) {
-		return stateString(fs.State), stateString(fs.State) != ""
+	state: func(fs filestore.FileStore) (string, bool) {
+		state := stateString(fs.State)
+		return state, state != ""
 	},
-	detail: func(fs k0rdent.FileStore) string {
+	detail: func(fs filestore.FileStore) string {
 		return stateDetail(fs.StateMessage, stateString(fs.StateReason))
 	},
 	ready: fileStoreApplied,
@@ -1226,26 +1191,12 @@ var fileStoreStates = stateKind[k0rdent.FileStore]{
 	},
 }
 
-func fileStoreApplied(fs k0rdent.FileStore) (bool, error) {
-	if reason := stateString(fs.StateReason); reason != "" || deref(fs.StateMessage) != "" ||
-		deref(fs.StatusReason) != "" {
+func fileStoreApplied(fs filestore.FileStore) (bool, error) {
+	if fs.LastChangeFailed() {
 		return false, fmt.Errorf("a change to the file store failed, and the store stays active%s",
-			stateDetail(fs.StateMessage, reason))
+			stateDetail(fs.StateMessage, stateString(fs.StateReason)))
 	}
-	// A failed consumer can hold `reconciling` true for good, so it ends the wait and is warned about.
-	grantFailed := false
-	if fs.ConsumerStatus != nil {
-		for _, cs := range *fs.ConsumerStatus {
-			switch stateString(cs.State) {
-			case string(k0rdent.FileStoreConsumerStatusStateCreating),
-				string(k0rdent.FileStoreConsumerStatusStateDeleting):
-				return false, nil
-			case string(k0rdent.FileStoreConsumerStatusStateFailed):
-				grantFailed = true
-			}
-		}
-	}
-	return grantFailed || fs.Reconciling == nil || !*fs.Reconciling, nil
+	return fs.ConsumersSettled(), nil
 }
 
 func addConcurrentEditHint(resp *http.Response, body []byte, diags *diag.Diagnostics) {
@@ -1264,54 +1215,58 @@ func addConcurrentEditHint(resp *http.Response, body []byte, diags *diag.Diagnos
 	)
 }
 
-func fileStoreStateFrom(ctx context.Context, fs k0rdent.FileStore, prior fileStoreModel) (fileStoreModel, diag.Diagnostics) {
-	var diags diag.Diagnostics
-	md := prior.metadata().read(metadataAnswer{DisplayName: fs.DisplayName, Description: fs.Description})
+func fileStoreSummaryFrom(ctx context.Context, fs filestore.FileStore, diags *diag.Diagnostics) fileStoreModel {
 	out := fileStoreModel{
-		ID:          types.StringValue(fs.Id),
-		Region:      prior.Region,
-		Project:     prior.Project,
-		Timeouts:    prior.Timeouts,
 		ShareType:   types.StringValue(fs.ShareType),
 		CapacityGiB: types.Int64Value(fs.CapacityGiB),
-		DisplayName: md.DisplayName,
-		Description: md.Description,
 		State:       enumOrNull(fs.State),
-		Etag:        stringOrNull(fs.Etag),
 		SelfLink:    stringOrNull(fs.SelfLink),
 	}
-	out.Consumers = fileStoreConsumersFrom(ctx, derefOrNil(fs.Consumers), prior.Consumers, &diags)
-	out.ConsumerStatus = fileStoreStatusesFrom(ctx, fs, &diags)
-	out.ExportLocations, out.PreferredExport = fileStoreExportsFrom(ctx, derefOrNil(fs.ExportLocations), &diags)
+	out.ExportLocations, out.PreferredExport = fileStoreExportsFrom(ctx, fs, diags)
+	return out
+}
+
+func fileStoreStateFrom(ctx context.Context, fs k0rdent.FileStore, prior fileStoreModel) (fileStoreModel, diag.Diagnostics) {
+	return fileStoreState(ctx, filestore.FromWire(fs), prior)
+}
+
+func fileStoreState(ctx context.Context, fs filestore.FileStore, prior fileStoreModel) (fileStoreModel, diag.Diagnostics) {
+	var diags diag.Diagnostics
+	md := prior.metadata().read(metadataAnswer{DisplayName: fs.DisplayName, Description: fs.Description})
+	consumers := fileStoreConsumersFrom(ctx, fs, prior.Consumers, &diags)
+	statuses := fileStoreStatusesFrom(ctx, fs.ConsumerStatus, &diags)
+	out := fileStoreSummaryFrom(ctx, fs, &diags)
+	out.ID = types.StringValue(fs.Id)
+	out.Region = prior.Region
+	out.Project = prior.Project
+	out.Timeouts = prior.Timeouts
+	out.DisplayName = md.DisplayName
+	out.Description = md.Description
+	out.Etag = stringOrNull(fs.Etag)
+	out.Consumers = consumers
+	out.ConsumerStatus = statuses
 	return out, diags
 }
 
-func fileStoreConsumersFrom(ctx context.Context, listed []k0rdent.Consumer, prior types.Map, diags *diag.Diagnostics) types.Map {
-	// The API answers an empty list for omitted and empty input alike, so a null stays null.
-	if len(listed) == 0 && prior.IsNull() {
-		return types.MapNull(fileStoreConsumerType())
+func fileStoreConsumersFrom(ctx context.Context, store filestore.FileStore, prior types.Map, diags *diag.Diagnostics) types.Map {
+	grants := make(map[string]fileStoreConsumerModel)
+	for grant := range store.ConsumerGrants() {
+		grants[grant.Ref] = fileStoreConsumerFrom(grant)
 	}
-	grants := make(map[string]fileStoreConsumerModel, len(listed))
-	for _, c := range listed {
-		grants[c.Ref] = fileStoreConsumerFrom(c)
+	// The API answers an empty list for omitted and empty input alike, so a null stays null.
+	if len(grants) == 0 && prior.IsNull() {
+		return types.MapNull(fileStoreConsumerType())
 	}
 	out, d := types.MapValueFrom(ctx, fileStoreConsumerType(), grants)
 	diags.Append(d...)
 	return out
 }
 
-func fileStoreConsumerFrom(c k0rdent.Consumer) fileStoreConsumerModel {
-	// The platform can omit its defaults, `ipAddress` and `rw`.
+func fileStoreConsumerFrom(c filestore.ConsumerGrant) fileStoreConsumerModel {
 	out := fileStoreConsumerModel{
-		Type:        types.StringValue(string(k0rdent.ConsumerTypeIpAddress)),
-		AccessLevel: types.StringValue(string(k0rdent.ConsumerAccessLevelRw)),
+		Type:        types.StringValue(string(c.Type)),
+		AccessLevel: types.StringValue(string(c.AccessLevel)),
 		MountPath:   stringOrNull(c.MountPath),
-	}
-	if c.Type != nil {
-		out.Type = enumOrNull(c.Type)
-	}
-	if c.AccessLevel != nil {
-		out.AccessLevel = enumOrNull(c.AccessLevel)
 	}
 	if c.Network != nil {
 		out.Network = &fileStoreConsumerNetworkModel{
@@ -1323,62 +1278,59 @@ func fileStoreConsumerFrom(c k0rdent.Consumer) fileStoreConsumerModel {
 	return out
 }
 
-func fileStoreStatusesFrom(ctx context.Context, fs k0rdent.FileStore, diags *diag.Diagnostics) types.Map {
+func fileStoreStatusesFrom(ctx context.Context, observed filestore.ConsumerStatuses, diags *diag.Diagnostics) types.Map {
 	statuses := make(map[string]fileStoreConsumerStatusModel)
-	for _, cs := range derefOrNil(fs.ConsumerStatus) {
-		ref := deref(cs.Ref)
-		if ref == "" {
-			continue
-		}
-		addresses, d := stringSetOrNull(ctx, cs.ResolvedAddresses)
-		diags.Append(d...)
-		statuses[ref] = fileStoreConsumerStatusModel{
-			State:             enumOrNull(cs.State),
-			StateReason:       enumOrNull(cs.StateReason),
-			ResolvedAddresses: addresses,
-		}
+	for ref, status := range observed.ByRef() {
+		statuses[ref] = fileStoreConsumerStateFrom(ctx, status, diags)
 	}
 	out, d := types.MapValueFrom(ctx, fileStoreConsumerStatusType(), statuses)
 	diags.Append(d...)
 	return out
 }
 
-func fileStoreExportsFrom(ctx context.Context, exports []k0rdent.ExportLocation, diags *diag.Diagnostics) (types.List, types.Object) {
-	locations := make([]fileStoreExportLocationModel, 0, len(exports))
-	for _, e := range exports {
-		locations = append(locations, fileStoreExportLocationModel{
-			Path:      stringOrNull(e.Path),
-			Server:    stringOrNull(e.Server),
-			Protocol:  enumOrNull(e.Protocol),
-			Options:   stringOrNull(e.Options),
-			Preferred: boolOrNull(e.Preferred),
-			AdminOnly: boolOrNull(e.AdminOnly),
-		})
+func fileStoreConsumerStateFrom(ctx context.Context, status filestore.ConsumerStatus, diags *diag.Diagnostics) fileStoreConsumerStatusModel {
+	addresses, d := stringSetOrNull(ctx, status.ResolvedAddresses)
+	diags.Append(d...)
+	return fileStoreConsumerStatusModel{
+		State:             enumOrNull(status.State),
+		StateReason:       enumOrNull(status.Reason()),
+		ResolvedAddresses: addresses,
 	}
-	sort.SliceStable(locations, func(i, j int) bool {
-		a, b := locations[i], locations[j]
-		if a.Server.ValueString() != b.Server.ValueString() {
-			return a.Server.ValueString() < b.Server.ValueString()
-		}
-		return a.Path.ValueString() < b.Path.ValueString()
-	})
+}
+
+func fileStoreExportsFrom(ctx context.Context, store filestore.FileStore, diags *diag.Diagnostics) (types.List, types.Object) {
+	exports, tenant := store.Exports()
+	locations := make([]fileStoreExportLocationModel, 0, len(exports))
+	for _, export := range exports {
+		locations = append(locations, fileStoreExportFrom(export))
+	}
 	out, d := types.ListValueFrom(ctx, fileStoreExportLocationType(), locations)
 	diags.Append(d...)
-	preferred, d := fileStorePreferredExport(locations)
+	preferred, d := fileStorePreferredExport(tenant)
 	diags.Append(d...)
 	return out, preferred
 }
 
-func fileStorePreferredExport(locations []fileStoreExportLocationModel) (types.Object, diag.Diagnostics) {
-	attributes := preferredExportType().AttrTypes
-	for _, location := range locations {
-		if location.Preferred.ValueBool() && !location.AdminOnly.ValueBool() {
-			return types.ObjectValue(attributes, map[string]attr.Value{
-				"path": location.Path, nameServer: location.Server, nameProtocol: location.Protocol, nameOptions: location.Options,
-			})
-		}
+func fileStoreExportFrom(export k0rdent.ExportLocation) fileStoreExportLocationModel {
+	return fileStoreExportLocationModel{
+		Path:      stringOrNull(export.Path),
+		Server:    stringOrNull(export.Server),
+		Protocol:  enumOrNull(export.Protocol),
+		Options:   stringOrNull(export.Options),
+		Preferred: boolOrNull(export.Preferred),
+		AdminOnly: boolOrNull(export.AdminOnly),
 	}
-	return types.ObjectNull(attributes), nil
+}
+
+func fileStorePreferredExport(export *k0rdent.ExportLocation) (types.Object, diag.Diagnostics) {
+	attributes := preferredExportType().AttrTypes
+	if export == nil {
+		return types.ObjectNull(attributes), nil
+	}
+	location := fileStoreExportFrom(*export)
+	return types.ObjectValue(attributes, map[string]attr.Value{
+		"path": location.Path, nameServer: location.Server, nameProtocol: location.Protocol, nameOptions: location.Options,
+	})
 }
 
 func grantableIPv4(ref string) bool {

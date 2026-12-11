@@ -8,6 +8,8 @@ import (
 
 	"github.com/hashicorp/terraform-plugin-framework/types"
 	"go.yaml.in/yaml/v3"
+
+	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent"
 )
 
 type kubeconfigConnection struct {
@@ -172,12 +174,14 @@ func (file kubeconfigFile) connection(names kubeconfigNames, relay bool) (kubeco
 	// Returning a host alone could pair it with a caller's environment credential. See ADR 7.
 	user := file.Users[userIndex].User
 	conn := kubeconfigConnection{Host: cluster.Server, Token: user.Token}
+	k0rdent.RegisterDiagnosticSecret(conn.Token)
 	if user.ClientCertData != "" && user.ClientKeyData != "" {
 		cert, certErr := base64.StdEncoding.DecodeString(user.ClientCertData)
 		key, keyErr := base64.StdEncoding.DecodeString(user.ClientKeyData)
 		switch {
 		case certErr == nil && keyErr == nil:
 			conn.ClientCertificate, conn.ClientKey = string(cert), string(key)
+			k0rdent.RegisterDiagnosticSecret(conn.ClientKey)
 		case conn.Token == "":
 			return unusableKubeconfig(fmt.Sprintf("The kubeconfig's user %q has a client certificate or key "+
 				"that is not base64.", names.user))

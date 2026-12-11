@@ -2,6 +2,7 @@ package provider
 
 import (
 	"context"
+	"fmt"
 	"time"
 
 	"github.com/hashicorp/terraform-plugin-framework-timeouts/resource/timeouts"
@@ -10,6 +11,7 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/types"
 
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent"
+	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent/cluster"
 )
 
 type clusterResource struct {
@@ -69,7 +71,7 @@ type clusterNow struct {
 	another string
 }
 
-func snapshotOfCluster(c k0rdent.Cluster) clusterNow {
+func snapshotOfCluster(c cluster.Observation) clusterNow {
 	out := clusterNow{found: true, uid: uidOf(c.Uid), reason: reasonString(c.StateReason)}
 	if c.State != nil {
 		out.state = *c.State
@@ -102,8 +104,20 @@ func (f failedRead) waits() bool {
 }
 
 func clusterPoolsFromModel(ctx context.Context, m types.Map) (map[string]int, diag.Diagnostics) {
+	counts, diags := clusterPoolSizes(ctx, m)
+	out := make(map[string]int, len(counts))
+	for id, count := range counts {
+		n, ok := clusterPoolSizeForWrite(id, count, &diags)
+		if ok {
+			out[id] = n
+		}
+	}
+	return out, diags
+}
+
+func clusterPoolSizes(ctx context.Context, m types.Map) (map[string]int64, diag.Diagnostics) {
 	var diags diag.Diagnostics
-	out := map[string]int{}
+	out := map[string]int64{}
 	if m.IsNull() || m.IsUnknown() {
 		return out, diags
 	}
@@ -113,12 +127,21 @@ func clusterPoolsFromModel(ctx context.Context, m types.Map) (map[string]int, di
 		if p.NodeCount.IsNull() || p.NodeCount.IsUnknown() {
 			continue
 		}
-		out[id] = int(p.NodeCount.ValueInt64())
+		out[id] = p.NodeCount.ValueInt64()
 	}
 	return out, diags
 }
 
-func executionOf(c *k0rdent.Cluster) string {
+func clusterPoolSizeForWrite(id string, count int64, diags *diag.Diagnostics) (int, bool) {
+	n := int(count)
+	if int64(n) != count {
+		diags.AddError("The cluster pool count exceeds the write client's range", fmt.Sprintf("Pool %q has a node count of %d.", id, count))
+		return 0, false
+	}
+	return n, true
+}
+
+func executionOf(c *cluster.Observation) string {
 	if c.Operation == nil || c.Operation.ExecutionId == nil {
 		return ""
 	}

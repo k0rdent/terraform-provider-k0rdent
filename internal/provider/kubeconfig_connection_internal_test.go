@@ -10,6 +10,8 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/ephemeral"
 	"github.com/hashicorp/terraform-plugin-framework/tfsdk"
 	"github.com/hashicorp/terraform-plugin-go/tftypes"
+
+	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent"
 )
 
 const (
@@ -46,6 +48,30 @@ users:
 - name: training-user
   user: {token: training-token}
 `
+
+func TestEphemeralCredentialsRegisterForDiagnosticRedaction(t *testing.T) {
+	freshProviderDiagnosticSecrets(t)
+	const token = "ephemeral-token-0123456789abcdef"
+	const key = "ephemeral-client-key-abcdefghijklmnop"
+	body := `clusters:
+- name: c
+  cluster: {server: "https://c.invalid"}
+contexts:
+- name: c
+  context: {cluster: c, user: u}
+current-context: c
+users:
+- name: u
+  user:
+    token: ` + token + `
+    client-certificate-data: ` + b64(testCertPEM) + `
+    client-key-data: ` + b64(key) + `
+`
+	parseKubeconfigDetails(body, false)
+	if got := k0rdent.RedactDiagnosticText(token + " / " + key); got != "[REDACTED] / [REDACTED]" {
+		t.Fatalf("ephemeral credentials were not registered: %q", got)
+	}
+}
 
 func TestTheConnectionComesFromTheCurrentContext(t *testing.T) {
 	t.Parallel()

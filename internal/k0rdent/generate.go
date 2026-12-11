@@ -8,3 +8,4 @@ package k0rdent
 //go:generate go run ../tools/clientlimits
 //go:generate go tool oapi-codegen -config oapi-codegen.types.yaml spec/openapi.yaml
 //go:generate go tool oapi-codegen -config oapi-codegen.client.yaml spec/openapi.yaml
+//go:generate go run ../tools/sdkoperations

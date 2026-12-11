@@ -39,6 +39,8 @@ var fakeLogPath string
 // own store, which the provider's credentials can't.
 var fakeOwnerToken string
 
+const fakeCredentialMarkerEnv = "FAKE_SERVICE_ACCOUNT_CREDENTIAL_MARKER"
+
 // fakeProjectCredential is the fake's second service account, bound to the
 // project `demo` alone, for a test that has to show what such a credential
 // can read. See useProjectCredential.
@@ -58,7 +60,11 @@ var (
 // default_tags into another test running beside it.
 var protoV6 = map[string]func() (tfprotov6.ProviderServer, error){
 	provider.ProviderTypeName: func() (tfprotov6.ProviderServer, error) {
-		return providerserver.NewProtocol6WithError(provider.New("acc")())()
+		server, err := providerserver.NewProtocol6WithError(provider.New("acc")())()
+		if err != nil {
+			return nil, err
+		}
+		return provider.WrapProtocolServer(server), nil
 	},
 }
 
@@ -158,6 +164,9 @@ func run(m *testing.M) (int, error) {
 	}()
 	endpoint = fake.URL
 	secrets := fake.Secrets
+	if secrets[fakeCredentialMarkerEnv] == "" {
+		return 0, errors.New("the fake did not provide its service-account credential marker")
+	}
 	fakeOwnerToken = secrets["FAKE_OWNER_TOKEN"]
 	fakeProjectCredential.clientID = secrets["FAKE_PROJECT_CLIENT_ID"]
 	fakeProjectCredential.clientSecret = secrets["FAKE_PROJECT_CLIENT_SECRET"]
@@ -168,6 +177,7 @@ func run(m *testing.M) (int, error) {
 		}
 	}
 	for k, v := range map[string]string{
+		fakeCredentialMarkerEnv:          secrets[fakeCredentialMarkerEnv],
 		provider.EnvVar("ENDPOINT"):      endpoint,
 		provider.EnvVar("CLIENT_ID"):     secrets["FAKE_CLIENT_ID"],
 		provider.EnvVar("CLIENT_SECRET"): secrets["FAKE_CLIENT_SECRET"],
@@ -276,12 +286,7 @@ func auditVerdict(audit apiaudit.RequestAudit) bool {
 	return true
 }
 
-// secretNeedles are the values gate S4 searches for. `not-a-real-token` is the
-// only one with a producer today: it is the kubeconfig body, which crosses the
-// plugin protocol through the ephemeral resource. The others are kept as a
-// tripwire for the day a logging transport or a wider fake log gives them one.
-// The fake makes its secrets for each run, behind fixed prefixes, so the
-// prefixes find one whichever run wrote it.
+// secretNeedles lists the test credentials gate S4 searches for in logs.
 func secretNeedles() []string {
 	return []string{
 		os.Getenv(provider.EnvVar("CLIENT_SECRET")),
@@ -296,7 +301,7 @@ func secretNeedles() []string {
 		// The prefix of every secret a service account credential is issued.
 		// The provider seals it before state sees it, and nothing should ever
 		// write it down in the clear.
-		"k0r_fake_sa_secret_",
+		os.Getenv(fakeCredentialMarkerEnv),
 	}
 }
 
@@ -388,9 +393,12 @@ func TestAuditVerdictRefusesAVacuousRun(t *testing.T) {
 
 func TestGateS4CanFail(t *testing.T) {
 	t.Setenv(provider.EnvVar("CLIENT_SECRET"), "planted-client-secret")
+	marker := "planted-service-account-marker_"
+	t.Setenv(fakeCredentialMarkerEnv, marker)
 
 	for _, needle := range []string{
 		"planted-client-secret",
+		marker + "issued-credential",
 		"fake-access-token-0123",
 		"not-a-real-token",
 		"k0r_fake_secret_0123",

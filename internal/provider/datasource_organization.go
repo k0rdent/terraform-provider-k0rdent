@@ -20,13 +20,9 @@ func newOrganizationDataSource() datasource.DataSource { return &organizationDat
 type organizationDataSource struct{ meta *Meta }
 
 type organizationDataSourceModel struct {
-	ID types.String `tfsdk:"id"`
+	organizationEntryModel
 
-	DisplayName types.String `tfsdk:"display_name"`
-	Description types.String `tfsdk:"description"`
-	Status      types.String `tfsdk:"status"`
-	CreatedAt   types.String `tfsdk:"created_at"`
-	SelfLink    types.String `tfsdk:"self_link"`
+	CreatedAt types.String `tfsdk:"created_at"`
 }
 
 func (d *organizationDataSource) Metadata(_ context.Context, _ datasource.MetadataRequest, resp *datasource.MetadataResponse) {
@@ -92,19 +88,15 @@ func (d *organizationDataSource) Read(ctx context.Context, req datasource.ReadRe
 		return
 	}
 
-	got, err := d.meta.Client.GetOrganizationWithResponse(ctx, data.ID.ValueString())
-	if err != nil || got.JSON200 == nil {
-		httpResp, body := got.HTTPResult()
-		addAPIError(&resp.Diagnostics, "read the organization", httpResp, body, err)
+	id := data.ID.ValueString()
+	o, err := d.meta.organizationScope().Client.GetOrganization(ctx, id)
+	if err != nil {
+		addTypedAPIError(&resp.Diagnostics, "read the organization", err)
 		return
 	}
-	o := *got.JSON200
 
-	data.DisplayName = textOrNull(o.DisplayName)
-	data.Description = textOrNull(o.Description)
-	data.Status = enumOrNull(o.Status)
+	data.organizationEntryModel = organizationEntryFrom(&id, o.DisplayName, o.Description, o.SelfLink, o.Status)
 	data.CreatedAt = timeOrNull(o.CreatedAt)
-	data.SelfLink = stringOrNull(o.SelfLink)
 
 	resp.Diagnostics.Append(resp.State.Set(ctx, &data)...)
 }

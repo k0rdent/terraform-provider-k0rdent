@@ -14,6 +14,8 @@ import (
 	"github.com/hashicorp/terraform-plugin-go/tftypes"
 
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent"
+	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent/behavior"
+	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent/cluster"
 )
 
 type clusterCreateObservation struct {
@@ -26,11 +28,15 @@ type clusterCreateObservation struct {
 	durableToken   bool
 }
 
-func (o *clusterCreateObservation) proves(c k0rdent.Cluster) bool {
+func (o *clusterCreateObservation) proves(c cluster.Observation) bool {
 	return o.token == "" || matchesCreateToken(o.token, createTokenOf(presentMap(c.Tags)))
 }
 
 func (o *clusterCreateObservation) see(c k0rdent.Cluster) {
+	o.seeObservation(cluster.FromWire(c))
+}
+
+func (o *clusterCreateObservation) seeObservation(c cluster.Observation) {
 	if uid := uidOf(c.Uid); o.uid == "" && o.proves(c) {
 		o.uid = uid
 	}
@@ -45,12 +51,31 @@ func (o *clusterCreateObservation) see(c k0rdent.Cluster) {
 	}
 }
 
-func (o *clusterCreateObservation) seeCreate(c k0rdent.Cluster) {
+func (o *clusterCreateObservation) seeCreate(c cluster.Observation) {
 	o.uid = cmp.Or(o.uid, uidOf(c.Uid))
-	o.see(c)
+	o.seeObservation(c)
 	if o.latest.uid == o.uid {
 		o.firstExecution = cmp.Or(o.firstExecution, o.latest.execution)
 	}
+}
+
+func (o *clusterCreateObservation) recordCreateAnswer(id string, result behavior.Result[cluster.Observation], sendErr error,
+	timeoutID func(*http.Response, []byte) string) createAnswer {
+	created, response, raw, err := sdkResult(result, sendErr)
+	if created == nil && statusOf(response) == http.StatusCreated {
+		return createAnswer{err: sendErr}
+	}
+	a := createAnswer{resp: response, body: raw, err: err}
+	if created != nil {
+		a.id, a.uid = created.Id, uidOf(created.Uid)
+		if a.id == "" || a.id == id {
+			o.seeCreate(*created)
+		}
+	}
+	if a.err == nil {
+		o.createdHere = statusOf(a.resp)/100 == 2 || timeoutID(a.resp, a.body) == id
+	}
+	return a
 }
 
 func clusterCreateLookup(h heldCluster, observed *clusterCreateObservation) func(context.Context, string) createLookup {
@@ -62,7 +87,7 @@ func clusterCreateLookup(h heldCluster, observed *clusterCreateObservation) func
 		case clusterGone:
 			return createLookup{}
 		case clusterUnbound:
-			observed.see(*a.cluster)
+			observed.seeObservation(*a.cluster)
 			return createLookup{found: true, token: createTokenOf(presentMap(a.cluster.Tags)), uid: a.uid}
 		default:
 			return createLookup{resp: a.response, body: a.raw, err: a.transport}
@@ -153,8 +178,8 @@ func (r *createRecord) saveClusterCreate(ctx context.Context, observed *clusterC
 	resp.Diagnostics.Append(r.save(ctx, resp.Private)...)
 }
 
-func (o *clusterCreateObservation) read(h heldCluster) stateRead[k0rdent.Cluster] {
-	return func(ctx context.Context) (*k0rdent.Cluster, *http.Response, []byte, error) {
+func (o *clusterCreateObservation) read(h heldCluster) stateRead[cluster.Observation] {
+	return func(ctx context.Context) (*cluster.Observation, *http.Response, []byte, error) {
 		poll := h
 		poll.uid = o.uid
 		a := poll.get(ctx)
@@ -162,7 +187,7 @@ func (o *clusterCreateObservation) read(h heldCluster) stateRead[k0rdent.Cluster
 			return nil, a.response, a.raw, a.identityError(ctx, "poll")
 		}
 		if a.accepted() {
-			o.see(*a.cluster)
+			o.seeObservation(*a.cluster)
 		}
 		return a.pollResult(ctx, "poll")
 	}
@@ -279,18 +304,4 @@ func (u *clusterUpdate) resumeErrorState(ctx context.Context, st *tfsdk.State) d
 	var diags diag.Diagnostics
 	diags.Append(st.Set(ctx, clusterUpdateResult(u.plan, u.observed))...)
 	return diags
-}
-
-func (o *clusterCreateObservation) recordCreateAnswer(requestedID string, response *k0rdent.CreateClusterResponse, err error, timeoutID func(*http.Response, []byte) string) createAnswer {
-	a := createAnswerFrom(response, err, func(created *k0rdent.Cluster) (string, string) {
-		id := created.Id
-		if id == "" || id == requestedID {
-			o.seeCreate(*created)
-		}
-		return id, uidOf(created.Uid)
-	})
-	if a.err == nil {
-		o.createdHere = statusOf(a.resp)/100 == 2 || timeoutID(a.resp, a.body) == requestedID
-	}
-	return a
 }

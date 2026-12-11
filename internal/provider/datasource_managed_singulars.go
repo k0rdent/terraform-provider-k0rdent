@@ -13,6 +13,9 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/types"
 
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent"
+	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent/network"
+	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent/securitygroup"
+	subnetapi "github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent/subnet"
 )
 
 var (
@@ -132,14 +135,13 @@ func (d *networkDataSource) Read(ctx context.Context, req datasource.ReadRequest
 		return
 	}
 
-	got, err := d.meta.Client.GetNetworkWithResponse(ctx, target.region, target.project, data.ID.ValueString())
-	if err != nil || got.JSON200 == nil {
-		httpResp, body := got.HTTPResult()
+	got, httpResp, body, err := sdkResult(d.meta.networkScope().Client.GetNetwork(ctx, target.region, target.project, data.ID.ValueString()))
+	if got == nil {
 		addAPIError(&resp.Diagnostics, "read the network", httpResp, body, err)
 		return
 	}
 
-	view, err := networkViewOf(*got.JSON200)
+	view, err := knownNetwork(*got)
 	if err != nil {
 		resp.Diagnostics.AddError("The network could not be read", redactDiagnosticText(err.Error()))
 		return
@@ -147,32 +149,34 @@ func (d *networkDataSource) Read(ctx context.Context, req datasource.ReadRequest
 
 	data.Region = types.StringValue(target.region)
 	data.Project = types.StringValue(target.project)
-	data.Type = types.StringValue(view.kind)
-	data.ID = types.StringValue(view.id)
-	data.DisplayName = stringOrNull(view.displayName)
-	data.Description = stringOrNull(view.description)
-	data.VPC = stringOrNull(view.vpc)
-	data.ClusterID = stringOrNull(view.clusterID)
-	data.SelfLink = stringOrNull(view.selfLink)
-	data.StateMessage = stringOrNull(view.stateMessage)
+	data.Type = types.StringValue(view.Type)
+	data.ID = types.StringValue(view.ID)
+	data.DisplayName = stringOrNull(view.DisplayName)
+	data.Description = stringOrNull(view.Description)
+	data.VPC = stringOrNull(view.VPC)
+	data.ClusterID = stringOrNull(view.ClusterID)
+	data.SelfLink = stringOrNull(view.SelfLink)
+	data.StateMessage = stringOrNull(view.StateMessage)
 	data.State = types.StringNull()
-	if view.state != "" {
-		data.State = types.StringValue(view.state)
+	if view.State != "" {
+		data.State = types.StringValue(view.State)
 	}
 
-	data.Tags = tagAnswerOf(view.tags).forDataSource()
+	data.Tags = tagAnswerOf(view.Tags).forDataSource()
 
 	data.VlanID, data.MTU = types.StringNull(), types.Int64Null()
 	data.Partition, data.Pkey = types.StringNull(), types.StringNull()
+	evpn, isEVPN := view.AsEVPN()
+	ib, isInfiniBand := view.AsInfiniBand()
 	switch {
-	case view.evpn != nil:
-		data.MTU = int64OrNull(view.evpn.Mtu)
-		if view.evpn.Vlan != nil {
-			data.VlanID = stringOrNull(view.evpn.Vlan.Id)
+	case isEVPN:
+		data.MTU = int64OrNull(evpn.Mtu)
+		if evpn.Vlan != nil {
+			data.VlanID = stringOrNull(evpn.Vlan.Id)
 		}
-	case view.ib != nil:
-		data.Partition = stringOrNull(view.ib.Infiniband.Partition)
-		data.Pkey = stringOrNull(view.ib.Infiniband.Pkey)
+	case isInfiniBand:
+		data.Partition = stringOrNull(ib.Infiniband.Partition)
+		data.Pkey = stringOrNull(ib.Infiniband.Pkey)
 	}
 
 	resp.Diagnostics.Append(resp.State.Set(ctx, &data)...)
@@ -263,49 +267,40 @@ func (d *subnetDataSource) Read(ctx context.Context, req datasource.ReadRequest,
 		return
 	}
 
-	got, err := d.meta.Client.GetSubnetWithResponse(ctx, target.region, target.project,
+	got, err := d.meta.networkScope().Client.GetSubnet(ctx, target.region, target.project,
 		data.Network.ValueString(), data.ID.ValueString())
-	if err != nil || got.JSON200 == nil {
+	subnet := got.GetJSON200()
+	if err != nil || subnet == nil {
 		httpResp, body := got.HTTPResult()
 		addAPIError(&resp.Diagnostics, "read the subnet", httpResp, body, err)
 		return
 	}
 	data.Region = types.StringValue(target.region)
 	data.Project = types.StringValue(target.project)
-	resp.Diagnostics.Append(data.fill(*got.JSON200)...)
+	data.fillSubnet(*subnet)
 	resp.Diagnostics.Append(resp.State.Set(ctx, &data)...)
 }
 
 func (data *subnetDataSourceModel) fill(s k0rdent.Subnet) diag.Diagnostics {
-	var diags diag.Diagnostics
-	data.CIDR = stringOrNull(s.Cidr)
-	data.Gateway = stringOrNull(s.Gateway)
-	data.PrefixLength = types.Int64Value(int64(s.PrefixLength))
-	data.AddressPool = stringOrNull(s.AddressPool)
-	data.DisplayName = stringOrNull(s.DisplayName)
+	data.fillSubnet(subnetapi.FromWire(s))
+	return nil
+}
+
+func (data *subnetDataSourceModel) fillSubnet(s network.Subnet) {
+	observed := subnetSummary(s)
+	data.CIDR, data.Gateway, data.PrefixLength = observed.CIDR, observed.Gateway, observed.PrefixLength
+	data.AddressPool, data.DisplayName = observed.AddressPool, observed.DisplayName
+	data.ClusterID, data.SelfLink, data.State = observed.ClusterID, observed.SelfLink, observed.State
 	data.Description = stringOrNull(s.Description)
-	data.ClusterID = stringOrNull(s.ClusterId)
-	data.SelfLink = stringOrNull(s.SelfLink)
 	data.StateMessage = stringOrNull(s.StateMessage)
 	data.StateReason = enumOrNull(s.StateReason)
-
 	data.Tags = tagAnswerOfRequired(s.Tags).forDataSource()
-
-	data.IPVersion = types.StringNull()
-	if s.IpVersion != nil {
-		data.IPVersion = types.StringValue(string(*s.IpVersion))
-	}
-	data.State = types.StringNull()
-	if s.State != nil {
-		data.State = types.StringValue(string(*s.State))
-	}
+	data.IPVersion = enumOrNull(s.IpVersion)
 
 	data.ExcludeRanges = []types.String{}
 	for _, r := range s.ExcludeRanges {
 		data.ExcludeRanges = append(data.ExcludeRanges, types.StringValue(r))
 	}
-
-	return diags
 }
 
 type securityGroupDataSourceModel struct {
@@ -315,12 +310,9 @@ type securityGroupDataSourceModel struct {
 
 	DisplayName  types.String `tfsdk:"display_name"`
 	Description  types.String `tfsdk:"description"`
-	RuleCount    types.Int64  `tfsdk:"rule_count"`
-	OwnerKind    types.String `tfsdk:"owner_kind"`
 	OwnerID      types.String `tfsdk:"owner_id"`
-	State        types.String `tfsdk:"state"`
 	StatusReason types.String `tfsdk:"status_reason"`
-	SelfLink     types.String `tfsdk:"self_link"`
+	securityGroupReadFields
 
 	Ingress []ruleModel `tfsdk:"ingress"`
 	Egress  []ruleModel `tfsdk:"egress"`
@@ -408,53 +400,45 @@ func (d *securityGroupDataSource) Read(ctx context.Context, req datasource.ReadR
 		return
 	}
 
-	got, err := d.meta.Client.GetSecurityGroupWithResponse(ctx, target.region, target.project, data.ID.ValueString())
-	if err != nil || got.JSON200 == nil {
-		httpResp, body := got.HTTPResult()
+	group, httpResp, body, err := securityGroupReader(d.meta, target, data.ID.ValueString())(ctx)
+	if err != nil || group == nil {
 		addAPIError(&resp.Diagnostics, "read the security group", httpResp, body, err)
 		return
 	}
 	data.Region = types.StringValue(target.region)
 	data.Project = types.StringValue(target.project)
-	data.fill(*got.JSON200)
+	data.fillGroup(*group)
 	resp.Diagnostics.Append(resp.State.Set(ctx, &data)...)
 }
 
 func (data *securityGroupDataSourceModel) fill(g k0rdent.SecurityGroup) {
+	data.fillGroup(securitygroup.FromWire(g))
+}
+
+func (data *securityGroupDataSourceModel) fillGroup(g securitygroup.Group) {
+	data.securityGroupReadFields = securityGroupFieldsFrom(g)
 	data.DisplayName = stringOrNull(g.DisplayName)
 	data.Description = stringOrNull(g.Description)
-	data.RuleCount = int64OrNull(g.RuleCount)
-	data.SelfLink = stringOrNull(g.SelfLink)
 	data.StatusReason = stringOrNull(g.StatusReason)
-
-	data.OwnerKind = enumOrNull(g.OwnerKind)
-	data.OwnerID = types.StringNull()
-	if g.OwnerId != nil {
-		data.OwnerID = types.StringValue(g.OwnerId.String())
-	}
-	data.State = types.StringNull()
-	if g.State != nil {
-		data.State = types.StringValue(string(*g.State))
-	}
+	data.OwnerID = uidValue(g.OwnerId)
 
 	data.Ingress = append([]ruleModel{}, rulesFrom(g.Rules.Ingress, nil)...)
 	data.Egress = append([]ruleModel{}, rulesFrom(g.Rules.Egress, nil)...)
 }
 
 type vpcPeeringDataSourceModel struct {
-	ID      types.String `tfsdk:"id"`
-	VPC     types.String `tfsdk:"vpc"`
-	Region  types.String `tfsdk:"region"`
-	Project types.String `tfsdk:"project"`
+	peeringReadFields
 
-	LocalVPC     types.String `tfsdk:"local_vpc"`
-	RemoteVPC    types.String `tfsdk:"remote_vpc"`
+	ID       types.String `tfsdk:"id"`
+	VPC      types.String `tfsdk:"vpc"`
+	LocalVPC types.String `tfsdk:"local_vpc"`
+	Region   types.String `tfsdk:"region"`
+	Project  types.String `tfsdk:"project"`
+
 	DisplayName  types.String `tfsdk:"display_name"`
 	Description  types.String `tfsdk:"description"`
 	Tags         types.Map    `tfsdk:"tags"`
-	State        types.String `tfsdk:"state"`
 	StateMessage types.String `tfsdk:"state_message"`
-	SelfLink     types.String `tfsdk:"self_link"`
 }
 
 func (d *vpcPeeringDataSource) Metadata(_ context.Context, _ datasource.MetadataRequest, resp *datasource.MetadataResponse) {
@@ -503,28 +487,20 @@ func (d *vpcPeeringDataSource) Read(ctx context.Context, req datasource.ReadRequ
 		return
 	}
 
-	got, err := d.meta.Client.GetVPCPeeringWithResponse(ctx, target.region, target.project,
-		data.VPC.ValueString(), data.ID.ValueString())
-	if err != nil || got.JSON200 == nil {
-		httpResp, body := got.HTTPResult()
+	got, httpResp, body, err := vpcPeeringReader(d.meta, target, data.VPC.ValueString(), data.ID.ValueString())(ctx)
+	if err != nil || got == nil {
 		addAPIError(&resp.Diagnostics, "read the VPC peering", httpResp, body, err)
 		return
 	}
-	p := *got.JSON200
+	p := *got
 
 	data.Region = types.StringValue(target.region)
 	data.Project = types.StringValue(target.project)
+	data.peeringReadFields = peeringFieldsFrom(p)
 	data.LocalVPC = stringOrNull(p.LocalVpc)
-	data.RemoteVPC = stringOrNull(p.RemoteVpc)
 	data.DisplayName = stringOrNull(p.DisplayName)
 	data.Description = stringOrNull(p.Description)
-	data.SelfLink = stringOrNull(p.SelfLink)
 	data.StateMessage = stringOrNull(p.StateMessage)
-
-	data.State = types.StringNull()
-	if p.State != nil {
-		data.State = types.StringValue(string(*p.State))
-	}
 
 	data.Tags = tagAnswerOf(p.Tags).forDataSource()
 

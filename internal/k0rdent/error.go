@@ -5,26 +5,20 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"regexp"
+	"slices"
+	"strconv"
 	"strings"
+	"sync"
+	"unicode"
+	"unicode/utf16"
+	"unicode/utf8"
 )
 
-// Request-id response headers, in the order they are trusted. The contract says
-// `error.requestId` mirrors the gateway's `X-Kong-Request-Id` and the services'
-// `X-Request-Id`, so when the body carries no id these are the same value.
 var requestIDHeaders = []string{"X-Kong-Request-Id", "X-Request-Id"}
 
-// Envelope records which error body shape the server actually sent.
-//
-// There are two, and they disagree. The contract declares
-// `{error: {code, message, reason, requestId, details}}`, but denials at the
-// gateway -- before any service is reached -- return a bare
-// `{"message": "..."}` instead. A client that decodes only the contract shape
-// reads an empty reason on exactly the failures where the reason matters most,
-// which is every 403 the gateway raises.
-//
-// Keeping the shape on the error makes that visible rather than silent: a
-// caller can tell "the server said nothing about a reason" from "the server
-// could not have said anything about a reason".
+// Envelope names the error body shape a response used. It decides which fields
+// of an APIError are filled and whether the error counts as a service error.
 type Envelope string
 
 const (
@@ -32,92 +26,52 @@ const (
 	EnvelopeContract Envelope = "contract"
 	// EnvelopeGateway is the gateway's undocumented bare `{"message": "..."}`.
 	EnvelopeGateway Envelope = "gateway"
-	// EnvelopeNone means the body was empty, not JSON, or neither known shape.
+	// EnvelopeOAuth is a token endpoint error with a recognized OAuth code.
+	EnvelopeOAuth Envelope = "oauth"
+	// EnvelopeNone means the body was empty or did not match a known shape.
 	EnvelopeNone Envelope = "none"
 )
 
-// ErrTokenMint is wrapped by every failure to get an access token: a refused
-// or unreachable mint, a grant that could not be built, or a mint answer with
-// no token in it. A 401 on an operation and a 401 on the mint read the same,
-// and only the second says the credential itself is the problem, so a caller
-// checks [errors.Is] rather than the text. The mint's own *APIError, when
-// there is one, is still in the chain.
-//
-// One failure is not wrapped. A call whose context ends while it waits for
-// another call's mint gets ctx.Err() as it is, because nothing refused it and
-// the credential may be fine. A context that ends during the call's own mint
-// is wrapped, since that mint failed.
-//
-// It is a sentinel value, not a second error type, so D3 still holds.
+// ErrTokenMint marks a mint or grant failure. A context that ends before minting stays a caller error.
 var ErrTokenMint = errors.New("mint access token")
 
-// APIError is the only error type the hand-written layer defines (ADR D3).
-// The other, [PathParamError], is generated with the request builders and is
-// returned before anything is sent. APIError carries
-// everything the platform says about a failure and interprets none of it: no
-// status is collapsed, no 404 is turned into a nil result, no retry is implied.
-// Deciding what a 409 means is the caller's job, because in Terraform that
-// decision is the difference between a no-op and a destroy.
-//
-// Details holds each `error.details[]` entry as a map. The contract types an
-// entry as [ErrorDetail], whose `metadata` shape depends on `reason`, so the
-// generated entries are re-encoded into maps: `reason`, `message` and the raw
-// `metadata` survive, and callers read the keys they branch on without
-// choosing a metadata variant first. [APIError.DetailReasons] and
-// [APIError.HasReason] read `reason` out of the maps.
-type APIError struct {
-	// StatusCode is the HTTP status code.
-	StatusCode int
-	// Status is the HTTP status line, e.g. "403 Forbidden".
-	Status string
+// ErrNotFound matches a missing resource reported by the API service.
+var ErrNotFound = errors.New("resource not found")
 
-	// Envelope is which body shape decoded.
+// ErrAttemptTimeout matches an elapsed SDK HTTP attempt budget. A caller
+// deadline is still reported as context.DeadlineExceeded.
+var ErrAttemptTimeout = errors.New("HTTP attempt timed out")
+
+// APIError preserves the response status and any underlying request failure. Details retain their original fields.
+type APIError struct {
+	// StatusCode is the HTTP status code, or zero without a response.
+	StatusCode int
+	Status     string
+
 	Envelope Envelope
 
-	// Code is `error.code`. The contract describes it as the HTTP status
-	// repeated in the body; it is reported as sent, not reconciled with
-	// StatusCode.
 	Code int
 	// Message is `error.message`, or the gateway envelope's `message`.
 	Message string
-	// Reason is the top-level `error.reason`: a machine-readable failure
-	// class, present when the status alone does not distinguish one.
-	Reason string
-	// Details is `error.details[]`, verbatim.
+	// Reason comes from error.reason or from an OAuth error code.
+	Reason  string
 	Details []map[string]any
 
-	// RequestID is `error.requestId`, falling back to the request-id response
-	// header when the body carries none.
+	// RequestID prefers error.requestId and falls back to the headers.
 	RequestID string
 
-	// Header is the full response header set.
+	// Header is the response header set. Refused redirects omit Location.
 	Header http.Header
-	// Operation is the operationId of the generated call that got this
-	// answer, read from its request's context, or "" when no generated call
-	// made the request. A 403 means a different missing permission on each
-	// operation, and this is how a caller tells which one was refused.
+	// Operation identifies the generated call even when it received no response.
 	Operation string
-	// Body is the undecoded response body, so a caller can see what a
-	// third envelope shape said.
+	// Body is the undecoded error response body. Bodies from 2xx responses and
+	// recognized OAuth errors are omitted to keep credentials out of diagnostics.
 	Body []byte
+
+	cause error
 }
 
-// CheckResponse returns an *APIError for any non-2xx response and nil
-// otherwise. Pass the HTTPResponse and Body fields the generated client
-// already returns:
-//
-//	r, err := c.ListClustersWithResponse(ctx, region, project, nil)
-//	if err != nil {
-//	        return err
-//	}
-//	if err := k0rdent.CheckResponse(r.HTTPResponse, r.Body); err != nil {
-//	        return err
-//	}
-//
-// It takes the response and body rather than the generated response value
-// because every generated response type is a distinct struct with no common
-// interface, and reflection here would trade a compile-time signature for a
-// runtime surprise.
+// CheckResponse reports unsuccessful HTTP responses. Call it with the response and body from HTTPResult.
 func CheckResponse(resp *http.Response, body []byte) error {
 	if resp == nil {
 		return nil
@@ -128,18 +82,27 @@ func CheckResponse(resp *http.Response, body []byte) error {
 	return NewAPIError(resp, body)
 }
 
-// NewAPIError builds an *APIError from a response and its body, whatever the
-// status. It never returns nil.
+// NewAPIError always returns an error, including when response metadata is missing.
 func NewAPIError(resp *http.Response, body []byte) *APIError {
-	e := &APIError{Body: body}
+	return NewAPIErrorForOperation(resp, body, "")
+}
+
+// NewAPIErrorForOperation uses the call's operation even when an injected
+// transport leaves the response's Request field unset.
+func NewAPIErrorForOperation(resp *http.Response, body []byte, operation string) *APIError {
+	e := &APIError{Operation: operation}
 	if resp != nil {
 		e.StatusCode = resp.StatusCode
 		e.Status = resp.Status
 		e.Header = resp.Header
-		if resp.Request != nil {
+		if resp.StatusCode >= 200 && resp.StatusCode < 300 {
+			body = nil
+		}
+		if e.Operation == "" && resp.Request != nil {
 			e.Operation, _ = OperationIDFromContext(resp.Request.Context())
 		}
 	}
+	e.Body = body
 	e.Envelope = e.decode(body)
 	if e.RequestID == "" {
 		e.RequestID = RequestIDFromHeader(e.Header)
@@ -147,7 +110,16 @@ func NewAPIError(resp *http.Response, body []byte) *APIError {
 	return e
 }
 
-// decode fills the body-sourced fields and reports which shape it found.
+// NewRequestError wraps a failure that produced no response, such as an encode
+// error, and reports the operation it belonged to.
+func NewRequestError(operation string, cause error) *APIError {
+	return &APIError{Operation: operation, Envelope: EnvelopeNone, cause: cause}
+}
+
+// Unwrap returns the underlying failure, if any, so errors.Is and errors.As can
+// reach it.
+func (e *APIError) Unwrap() error { return e.cause }
+
 func (e *APIError) decode(body []byte) Envelope {
 	if len(body) == 0 {
 		return EnvelopeNone
@@ -173,10 +145,20 @@ func (e *APIError) decode(body []byte) Envelope {
 		return EnvelopeContract
 	}
 
-	// The gateway envelope is outside the contract and has no generated type.
+	return e.decodeLooseError(body)
+}
+
+func (e *APIError) decodeLooseError(body []byte) Envelope {
 	var loose map[string]any
 	if err := json.Unmarshal(body, &loose); err != nil {
 		return EnvelopeNone
+	}
+	code, ok := loose["error"].(string)
+	if ok && e.Operation == mintTokenOperation && e.StatusCode >= 400 && isOAuthTokenErrorCode(code) &&
+		IsJSONMediaType(e.Header.Get("Content-Type")) {
+		e.Reason = code
+		e.Body = nil
+		return EnvelopeOAuth
 	}
 	message, ok := loose["message"].(string)
 	if !ok || message == "" {
@@ -189,8 +171,16 @@ func (e *APIError) decode(body []byte) Envelope {
 	return EnvelopeGateway
 }
 
-// detailMaps re-encodes the generated detail entries as maps. An entry that
-// fails to round-trip is kept as an empty map, so indexes still line up.
+func isOAuthTokenErrorCode(code string) bool {
+	switch code {
+	case "invalid_request", "invalid_client", "invalid_grant", "unauthorized_client", "unsupported_grant_type", "invalid_scope",
+		"temporarily_unavailable", "server_error":
+		return true
+	default:
+		return false
+	}
+}
+
 func detailMaps(details []ErrorDetail) []map[string]any {
 	out := make([]map[string]any, len(details))
 	for i, d := range details {
@@ -207,10 +197,8 @@ func detailMaps(details []ErrorDetail) []map[string]any {
 	return out
 }
 
-// RequestIDFromHeader returns the platform's request id from a response's
-// headers, `X-Kong-Request-Id` first and then `X-Request-Id`, or "" when
-// neither is set. It is the lookup [NewAPIError] falls back to, exported so a
-// caller quoting the id of a successful response names the same one.
+// RequestIDFromHeader returns the first request ID the gateway or the API set,
+// or an empty string when neither header is present.
 func RequestIDFromHeader(h http.Header) string {
 	for _, name := range requestIDHeaders {
 		if v := h.Get(name); v != "" {
@@ -220,14 +208,8 @@ func RequestIDFromHeader(h http.Header) string {
 	return ""
 }
 
-// DetailReasons returns the `reason` of each entry in `error.details[]`, in
-// order, skipping entries that carry none.
-//
-// The contract puts the machine-readable failure class in one of two places
-// depending on the operation: top level as `error.reason` where the status
-// alone is ambiguous, or per detail where structured recovery data travels
-// with it. Branching on the class means checking both, which is what
-// [APIError.HasReason] does.
+// DetailReasons lists the non-empty reasons of the decoded error details, in
+// their original order.
 func (e *APIError) DetailReasons() []string {
 	var out []string
 	for _, d := range e.Details {
@@ -238,21 +220,136 @@ func (e *APIError) DetailReasons() []string {
 	return out
 }
 
-// FromService reports whether the body was the contract's error envelope,
-// which only a service sends. A gateway denial, a router's 404 or an
-// undecodable body came from something in front of the service, so what it
-// says is not the service's answer about the resource.
+// StructuredDetails returns the service's error details with their modeled
+// metadata. Gateway and transport errors have no structured details.
+func (e *APIError) StructuredDetails() []ErrorDetail {
+	if e == nil || !e.FromService() {
+		return nil
+	}
+	var contract Error
+	if err := json.Unmarshal(e.Body, &contract); err != nil || contract.Error.Details == nil {
+		return nil
+	}
+	return *contract.Error.Details
+}
+
+const (
+	quotaExceededReason                = "QUOTA_EXCEEDED"
+	quotaAcknowledgementRequiredReason = "QUOTA_ENFORCEMENT_ACKNOWLEDGEMENT_REQUIRED"
+)
+
+// AsQuotaRefusal returns the metadata of a quota-exceeded detail when its
+// required fields are present and its counts are valid.
+func (d ErrorDetail) AsQuotaRefusal() (QuotaRefusal, bool) {
+	if d.Metadata == nil || d.Reason == nil || *d.Reason != quotaExceededReason {
+		return QuotaRefusal{}, false
+	}
+	var wire struct {
+		QuotaRefusal
+		Dimension  *string                `json:"dimension"`
+		Requested  *int32                 `json:"requested"`
+		Admissible *int32                 `json:"admissible"`
+		Scopes     *quotaRefusalScopeList `json:"scopes"`
+	}
+	if err := json.Unmarshal(d.Metadata.union, &wire); err != nil || wire.Dimension == nil ||
+		!validQuotaCount(wire.Requested) || !validQuotaCount(wire.Admissible) {
+		return QuotaRefusal{}, false
+	}
+	refusal := wire.QuotaRefusal
+	refusal.Dimension = *wire.Dimension
+	refusal.Requested = *wire.Requested
+	refusal.Admissible = *wire.Admissible
+	refusal.Scopes = (*[]QuotaRefusalScope)(wire.Scopes)
+	return refusal, true
+}
+
+// AsQuotaEnforcementAcknowledgement returns the metadata of a detail that
+// requires acknowledgement when the dimension, count and report are present.
+func (d ErrorDetail) AsQuotaEnforcementAcknowledgement() (QuotaEnforcementAcknowledgement, bool) {
+	if d.Metadata == nil || d.Reason == nil || *d.Reason != quotaAcknowledgementRequiredReason {
+		return QuotaEnforcementAcknowledgement{}, false
+	}
+	var wire struct {
+		Dimension     *string `json:"dimension"`
+		BlockedScopes *int64  `json:"blockedScopes"`
+		Report        *string `json:"report"`
+	}
+	if err := json.Unmarshal(d.Metadata.union, &wire); err != nil || wire.Dimension == nil ||
+		!validQuotaCount(wire.BlockedScopes) || wire.Report == nil {
+		return QuotaEnforcementAcknowledgement{}, false
+	}
+	return QuotaEnforcementAcknowledgement{
+		Dimension:     *wire.Dimension,
+		BlockedScopes: *wire.BlockedScopes,
+		Report:        *wire.Report,
+	}, true
+}
+
+type quotaRefusalScopeList []QuotaRefusalScope
+
+// UnmarshalJSON rejects a scope list whose entries lack a field or report a
+// negative count.
+func (s *quotaRefusalScopeList) UnmarshalJSON(data []byte) error {
+	var wire []struct {
+		Scope    *QuotaRefusalScopeScope `json:"scope"`
+		TargetID *string                 `json:"targetId"`
+		Limit    *int32                  `json:"limit"`
+		Used     *int32                  `json:"used"`
+		Headroom *int32                  `json:"headroom"`
+	}
+	if err := json.Unmarshal(data, &wire); err != nil {
+		return err
+	}
+	scopes := make(quotaRefusalScopeList, len(wire))
+	for i, item := range wire {
+		if item.Scope == nil || item.TargetID == nil || !validQuotaCount(item.Limit) ||
+			!validQuotaCount(item.Used) || !validQuotaCount(item.Headroom) {
+			return fmt.Errorf("quota scope %d has missing fields or invalid counts", i)
+		}
+		scopes[i] = QuotaRefusalScope{
+			Scope:    *item.Scope,
+			TargetId: *item.TargetID,
+			Limit:    *item.Limit,
+			Used:     *item.Used,
+			Headroom: *item.Headroom,
+		}
+	}
+	*s = scopes
+	return nil
+}
+
+func validQuotaCount[T int32 | int64](count *T) bool { return count != nil && *count >= 0 }
+
+// AsFreeFormMetadata returns the metadata of a detail that is neither a quota
+// refusal nor a quota acknowledgement. A false result means the metadata is
+// missing, unreadable, or belongs to one of those quota reasons.
+func (d ErrorDetail) AsFreeFormMetadata() (ErrorDetailFreeFormMetadata, bool) {
+	if d.Metadata == nil || d.Reason != nil && (*d.Reason == quotaExceededReason || *d.Reason == quotaAcknowledgementRequiredReason) {
+		return nil, false
+	}
+	metadata, err := d.Metadata.AsErrorDetailFreeFormMetadata()
+	return metadata, err == nil && metadata != nil
+}
+
+// FromService distinguishes a service error from a gateway denial or unreadable body.
 func (e *APIError) FromService() bool {
 	return e.Envelope == EnvelopeContract
 }
 
-// IsServiceNotFound reports whether the service itself ruled an object missing.
+// IsServiceNotFound reports whether the API service answered 404 with a
+// recognized contract error body.
 func (e *APIError) IsServiceNotFound() bool {
 	return e != nil && e.StatusCode == http.StatusNotFound && e.FromService()
 }
 
-// HasReason reports whether reason appears as the top-level `error.reason` or
-// as any `error.details[].reason`.
+// Is matches ErrNotFound for a resource response. A token mint may also
+// return a service 404, which callers inspect through ErrTokenMint.
+// A token 404 never matches ErrNotFound.
+func (e *APIError) Is(target error) bool {
+	return target == ErrNotFound && e.IsServiceNotFound() && e.Operation != mintTokenOperation
+}
+
+// HasReason reports whether the error code or any detail reason equals reason.
 func (e *APIError) HasReason(reason string) bool {
 	if e.Reason == reason {
 		return true
@@ -265,18 +362,22 @@ func (e *APIError) HasReason(reason string) bool {
 	return false
 }
 
+// Error formats the status, message, reason and request ID. An error that
+// carries an underlying request failure is reported from that failure instead.
 func (e *APIError) Error() string {
 	return e.format(true)
 }
 
-// ErrorWithoutRequestID is [APIError.Error] with the request id left out, for
-// a caller that prints [APIError.RequestID] on its own line and wants it
-// there once.
+// ErrorWithoutRequestID formats the error without its request ID, for messages
+// that should not change between attempts.
 func (e *APIError) ErrorWithoutRequestID() string {
 	return e.format(false)
 }
 
 func (e *APIError) format(withRequestID bool) string {
+	if e.cause != nil {
+		return e.formatCause(withRequestID)
+	}
 	var b strings.Builder
 	if e.Status != "" {
 		b.WriteString(e.Status)
@@ -307,4 +408,357 @@ func (e *APIError) format(withRequestID bool) string {
 		b.WriteString(")")
 	}
 	return b.String()
+}
+
+func (e *APIError) formatCause(withRequestID bool) string {
+	message := e.cause.Error()
+	if e.Operation != "" {
+		message = e.Operation + ": " + message
+	}
+	if withRequestID && e.RequestID != "" {
+		message += fmt.Sprintf(" (requestId %q)", e.RequestID)
+	}
+	return message
+}
+
+var (
+	diagnosticSecretsMu sync.RWMutex
+	diagnosticSecrets   = map[string]struct{}{}
+)
+
+var diagnosticBearerValue = regexp.MustCompile(`(?i)bearer\s+[A-Za-z0-9._~+/-]{16,}`)
+
+// ResetDiagnosticSecrets clears the credentials used to redact diagnostic text.
+func ResetDiagnosticSecrets() {
+	diagnosticSecretsMu.Lock()
+	diagnosticSecrets = map[string]struct{}{}
+	diagnosticSecretsMu.Unlock()
+}
+
+// RegisterDiagnosticSecret remembers a credential and the forms an error can
+// carry after an HTTP header or an inner diagnostic helper has normalized it.
+func RegisterDiagnosticSecret(secret string) {
+	if !usableDiagnosticSecret(secret) {
+		return
+	}
+	diagnosticSecretsMu.Lock()
+	diagnosticSecrets[secret] = struct{}{}
+	diagnosticSecretsMu.Unlock()
+}
+
+func usableDiagnosticSecret(secret string) bool {
+	return utf8.RuneCountInString(secret) >= 8 && strings.TrimSpace(secret) != ""
+}
+
+type diagnosticRange struct {
+	start, end int
+}
+
+type normalizedDiagnostic struct {
+	text    string
+	starts  []int
+	ends    []int
+	builder *strings.Builder
+}
+
+const maxDiagnosticUnescapeLayers = 3
+
+// RedactDiagnosticText hides every registered secret and bearer credential in text.
+func RedactDiagnosticText(text string) string {
+	diagnosticSecretsMu.RLock()
+	values := make([]string, 0, len(diagnosticSecrets))
+	for secret := range diagnosticSecrets {
+		values = append(values, secret)
+	}
+	diagnosticSecretsMu.RUnlock()
+	forms := make(map[string][2]string, len(values))
+	var ranges []diagnosticRange
+	for _, secret := range values {
+		forms[secret] = [2]string{
+			normalizeDiagnosticSecretForm(secret, false),
+			normalizeDiagnosticSecretForm(secret, true),
+		}
+		if !usableDiagnosticSecret(forms[secret][0]) {
+			ranges = appendDiagnosticMatches(ranges, text, secret, nil)
+		}
+	}
+	layer := identityDiagnostic(text)
+	scratch := newNormalizedDiagnostic(len(text))
+	for depth := 0; ; depth++ {
+		ranges = appendDiagnosticLayerMatches(ranges, layer, values, forms, &scratch)
+		if depth == maxDiagnosticUnescapeLayers || !strings.Contains(layer.text, `\`) {
+			break
+		}
+		unescapeDiagnosticLayer(layer, &scratch)
+		if scratch.text == layer.text {
+			break
+		}
+		layer, scratch = scratch, layer
+	}
+	text = replaceDiagnosticRanges(text, ranges)
+	return RedactDiagnosticBearer(text)
+}
+
+func appendDiagnosticLayerMatches(ranges []diagnosticRange, layer normalizedDiagnostic,
+	values []string, forms map[string][2]string, scratch *normalizedDiagnostic,
+) []diagnosticRange {
+	for removeWhitespaceControls := range 2 {
+		normalizeDiagnosticLayer(layer, removeWhitespaceControls == 1, scratch)
+		normalized := *scratch
+		for _, secret := range values {
+			canonical := forms[secret][removeWhitespaceControls]
+			if usableDiagnosticSecret(canonical) {
+				ranges = appendDiagnosticMatches(ranges, normalized.text, canonical, normalized.originalRange)
+			}
+		}
+	}
+	return ranges
+}
+
+func appendDiagnosticMatches(ranges []diagnosticRange, text, secret string,
+	original func(int, int) diagnosticRange,
+) []diagnosticRange {
+	for offset := 0; offset <= len(text)-len(secret); {
+		found := strings.Index(text[offset:], secret)
+		if found < 0 {
+			break
+		}
+		start := offset + found
+		end := start + len(secret)
+		if original != nil {
+			ranges = append(ranges, original(start, end))
+		} else {
+			ranges = append(ranges, diagnosticRange{start: start, end: end})
+		}
+		offset = start + 1
+	}
+	return ranges
+}
+
+func replaceDiagnosticRanges(text string, ranges []diagnosticRange) string {
+	if len(ranges) == 0 {
+		return text
+	}
+	slices.SortFunc(ranges, func(a, b diagnosticRange) int {
+		if a.start != b.start {
+			return a.start - b.start
+		}
+		return b.end - a.end
+	})
+	merged := ranges[:0]
+	for _, next := range ranges {
+		if len(merged) > 0 && next.start <= merged[len(merged)-1].end {
+			if next.end > merged[len(merged)-1].end {
+				merged[len(merged)-1].end = next.end
+			}
+			continue
+		}
+		merged = append(merged, next)
+	}
+	var out strings.Builder
+	position := 0
+	for _, next := range merged {
+		out.WriteString(text[position:next.start])
+		out.WriteString("[REDACTED]")
+		position = next.end
+	}
+	out.WriteString(text[position:])
+	return out.String()
+}
+
+func normalizeDiagnosticSecretForm(text string, removeWhitespaceControls bool) string {
+	normalized := normalizeDiagnosticText(text, removeWhitespaceControls)
+	return strings.TrimSpace(normalized.text)
+}
+
+func newNormalizedDiagnostic(size int) normalizedDiagnostic {
+	out := normalizedDiagnostic{
+		starts:  make([]int, 0, size),
+		ends:    make([]int, 0, size),
+		builder: &strings.Builder{},
+	}
+	out.builder.Grow(size)
+	return out
+}
+
+func (n *normalizedDiagnostic) reset(size int) {
+	n.text = ""
+	n.starts = n.starts[:0]
+	n.ends = n.ends[:0]
+	n.builder.Reset()
+	n.builder.Grow(size)
+}
+
+func identityDiagnostic(text string) normalizedDiagnostic {
+	out := newNormalizedDiagnostic(len(text))
+	out.text = text
+	out.starts = out.starts[:len(text)]
+	out.ends = out.ends[:len(text)]
+	for i := range len(text) {
+		out.starts[i] = i
+		out.ends[i] = i + 1
+	}
+	return out
+}
+
+func normalizeDiagnosticLayer(layer normalizedDiagnostic, removeWhitespaceControls bool, out *normalizedDiagnostic) {
+	normalizeDiagnosticTextInto(layer.text, removeWhitespaceControls, out)
+	composeDiagnosticMapping(layer, out)
+}
+
+func normalizeDiagnosticText(text string, removeWhitespaceControls bool) normalizedDiagnostic {
+	out := newNormalizedDiagnostic(len(text))
+	normalizeDiagnosticTextInto(text, removeWhitespaceControls, &out)
+	return out
+}
+
+func normalizeDiagnosticTextInto(text string, removeWhitespaceControls bool, out *normalizedDiagnostic) {
+	out.reset(len(text))
+	lastSpace := false
+	for offset := 0; offset < len(text); {
+		start := offset
+		r, size := utf8.DecodeRuneInString(text[offset:])
+		offset += size
+		if removeWhitespaceControls && unicode.IsSpace(r) && unicode.IsControl(r) {
+			continue
+		}
+		if unicode.IsSpace(r) {
+			r = ' '
+		} else if unicode.In(r, unicode.Cc, unicode.Cf) {
+			continue
+		}
+		if r == ' ' {
+			if lastSpace {
+				out.ends[len(out.ends)-1] = offset
+				continue
+			}
+			lastSpace = true
+		} else {
+			lastSpace = false
+		}
+		token := string(r)
+		appendDiagnosticBytes(out.builder, &out.starts, &out.ends, token, start, offset)
+	}
+	out.text = out.builder.String()
+}
+
+func unescapeDiagnosticLayer(layer normalizedDiagnostic, out *normalizedDiagnostic) {
+	unescapeDiagnosticInto(layer.text, out)
+	composeDiagnosticMapping(layer, out)
+}
+
+func unescapeDiagnosticInto(text string, out *normalizedDiagnostic) {
+	out.reset(len(text))
+	for offset := 0; offset < len(text); {
+		start := offset
+		if token, size, ok := diagnosticEscape(text[offset:]); ok {
+			offset += size
+			appendDiagnosticBytes(out.builder, &out.starts, &out.ends, token, start, offset)
+			continue
+		}
+		_, size := utf8.DecodeRuneInString(text[offset:])
+		offset += size
+		appendDiagnosticBytes(out.builder, &out.starts, &out.ends, text[start:offset], start, offset)
+	}
+	out.text = out.builder.String()
+}
+
+func diagnosticEscape(text string) (string, int, bool) {
+	if len(text) < 2 || text[0] != '\\' {
+		return "", 0, false
+	}
+	if text[1] == '/' {
+		return "/", 2, true
+	}
+	if token, ok := diagnosticSurrogatePair(text); ok {
+		return token, 12, true
+	}
+	if text[1] == 'x' {
+		if len(text) < 4 {
+			return "", 0, false
+		}
+		value, err := strconv.ParseUint(text[2:4], 16, 8)
+		if err != nil {
+			return "", 0, false
+		}
+		return string([]byte{byte(value)}), 4, true
+	}
+	r, _, tail, err := strconv.UnquoteChar(text, '"')
+	if err != nil {
+		return "", 0, false
+	}
+	return string(r), len(text) - len(tail), true
+}
+
+func diagnosticSurrogatePair(text string) (string, bool) {
+	if !hasDiagnosticSurrogateShape(text) {
+		return "", false
+	}
+	first, ok := diagnosticCodeUnit(text[2:6], 0xd800, 0xdbff)
+	if !ok {
+		return "", false
+	}
+	second, ok := diagnosticCodeUnit(text[8:12], 0xdc00, 0xdfff)
+	if !ok {
+		return "", false
+	}
+	return string(utf16.DecodeRune(first, second)), true
+}
+
+func hasDiagnosticSurrogateShape(text string) bool {
+	return len(text) >= 12 && text[1] == 'u' && text[6] == '\\' && text[7] == 'u'
+}
+
+func diagnosticCodeUnit(text string, low, high uint64) (rune, bool) {
+	value, err := strconv.ParseUint(text, 16, 16)
+	if err != nil || value < low || value > high {
+		return 0, false
+	}
+	return rune(uint16(value)), true
+}
+
+func appendDiagnosticBytes(b *strings.Builder, starts, ends *[]int, token string, start, end int) {
+	b.WriteString(token)
+	for range len(token) {
+		*starts = append(*starts, start)
+		*ends = append(*ends, end)
+	}
+}
+
+func composeDiagnosticMapping(outer normalizedDiagnostic, inner *normalizedDiagnostic) {
+	for i := range len(inner.text) {
+		start, end := inner.starts[i], inner.ends[i]
+		inner.starts[i] = outer.starts[start]
+		inner.ends[i] = outer.ends[end-1]
+	}
+}
+
+func (n normalizedDiagnostic) originalRange(start, end int) diagnosticRange {
+	return diagnosticRange{start: n.starts[start], end: n.ends[end-1]}
+}
+
+// RedactDiagnosticBearer hides bearer credentials without consulting the secret registry.
+func RedactDiagnosticBearer(text string) string {
+	return diagnosticBearerValue.ReplaceAllString(text, "Bearer [REDACTED]")
+}
+
+// EscapeDiagnosticControl makes terminal controls visible while retaining diagnostic layout.
+func EscapeDiagnosticControl(text string) string {
+	if strings.IndexFunc(text, isEscapedDiagnosticControl) < 0 {
+		return text
+	}
+	var b strings.Builder
+	for _, r := range text {
+		if isEscapedDiagnosticControl(r) {
+			q := strconv.QuoteRune(r)
+			b.WriteString(q[1 : len(q)-1])
+			continue
+		}
+		b.WriteRune(r)
+	}
+	return b.String()
+}
+
+func isEscapedDiagnosticControl(r rune) bool {
+	return (unicode.IsControl(r) && r != '\n' && r != '\t') || unicode.In(r, unicode.Zl, unicode.Zp, unicode.Cf)
 }

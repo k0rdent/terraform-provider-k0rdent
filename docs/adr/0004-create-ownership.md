@@ -12,6 +12,8 @@ Every create names an id, generated in Create when the configuration sets none. 
 
 A Kubernetes cluster or network with an explicit `id` can supply a write-only `create_token` before its first apply. A retry with that token records the existing object only when the token matches and the API returns a UID. This lets a retry recover the object when the runner lost its state before Terraform could save it. Without a `create_token`, every create sends a random token, so no later create can match it. That retry fails with "already exists" and gives the import command. So does a replacement whose create finds the object it replaces.
 
+A cluster create can return HTTP 201 with an unreadable receipt. The provider uses a read to confirm the cluster's identity before saving it.
+
 ## Rejected alternatives
 
 Blind create retries, adoption by display name and immediate failure after a lost response. They can duplicate, capture or strand resources.

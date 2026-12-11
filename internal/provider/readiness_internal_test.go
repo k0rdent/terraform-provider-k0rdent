@@ -17,6 +17,7 @@ import (
 	"github.com/hashicorp/terraform-plugin-go/tftypes"
 
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent"
+	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent/kubeconfig"
 )
 
 func TestCreateConflictDiagnostic(t *testing.T) {
@@ -149,14 +150,17 @@ func TestCredentialRedaction(t *testing.T) {
 	t.Setenv(EnvVar(envClientID), "service-account-id")
 	t.Setenv(EnvVar(envAPIKey), "api-key-value")
 
-	got := redactDiagnosticText("super-secret service-account-id api-key-value Bearer access-token")
-	for _, secret := range []string{"super-secret", "service-account-id", "api-key-value", "access-token"} {
+	got := redactDiagnosticText("super-secret service-account-id api-key-value Bearer access-token-1234")
+	for _, secret := range []string{"super-secret", "api-key-value", "access-token-1234"} {
 		if strings.Contains(got, secret) {
 			t.Fatalf("redacted diagnostic still contains %q: %q", secret, got)
 		}
 	}
-	if strings.Count(got, "[REDACTED]") != 4 {
-		t.Fatalf("redacted diagnostic = %q, want four redactions", got)
+	if !strings.Contains(got, "service-account-id") {
+		t.Fatalf("redacted diagnostic hides the public client id: %q", got)
+	}
+	if strings.Count(got, "[REDACTED]") != 3 {
+		t.Fatalf("redacted diagnostic = %q, want three redactions", got)
 	}
 }
 
@@ -273,6 +277,88 @@ func TestAnUnknownStateStopsTheWait(t *testing.T) {
 	if !strings.Contains(err.Error(), "quiescing") {
 		t.Errorf("error does not name the state: %v", err)
 	}
+}
+
+func TestCredentialLimitReportsAnOversizedConflict(t *testing.T) {
+	transport := &regionMismatchTransport{
+		next: testTransport(t),
+		lookup: func(context.Context, string) (string, bool) {
+			return "", false
+		},
+	}
+	err := readOversizedKubeconfig(t, http.StatusConflict, transport)
+	if !strings.Contains(err.Error(), "response body exceeds 1048576 byte limit") {
+		t.Fatalf("oversized conflict returned %v, want the size rejection", err)
+	}
+}
+
+func TestKubeconfigDiagnosticExplainsSizeRejection(t *testing.T) {
+	err := readOversizedKubeconfig(t, http.StatusOK, testTransport(t))
+	for name, render := range map[string]func(*diag.Diagnostics, string, error){
+		"typed": func(diags *diag.Diagnostics, summary string, err error) {
+			addTypedAPIError(diags, apiCall(strings.TrimPrefix(summary, "Could not ")), err)
+		},
+		"wait": addWaitError,
+	} {
+		t.Run(name, func(t *testing.T) {
+			var diags diag.Diagnostics
+			render(&diags, "Could not download the kubeconfig", err)
+			const wantSummary = "Could not download the kubeconfig"
+			const wantDetail = "The response body exceeded the size limit: " +
+				"response body exceeds 1048576 byte limit: response body limit exceeded"
+			if len(diags) != 1 {
+				t.Fatalf("size rejection produced %d diagnostics, want 1", len(diags))
+			}
+			if diags[0].Summary() != wantSummary || diags[0].Detail() != wantDetail {
+				t.Fatalf("size rejection diagnostic = %q / %q, want %q / %q",
+					diags[0].Summary(), diags[0].Detail(), wantSummary, wantDetail)
+			}
+		})
+	}
+}
+
+func TestKubeconfigDiagnosticKeepsOversizedConflictContext(t *testing.T) {
+	err := readOversizedKubeconfig(t, http.StatusConflict, testTransport(t))
+	var diags diag.Diagnostics
+	addTypedAPIError(&diags, "download the kubeconfig", err)
+	if len(diags) != 1 || !diags.HasError() {
+		t.Fatalf("oversized conflict diagnostics = %q, want one error", diagText(diags))
+	}
+	const wantSummary = "Could not download the kubeconfig"
+	if got := diags[0].Summary(); got != wantSummary {
+		t.Errorf("summary = %q, want %q", got, wantSummary)
+	}
+	detail := diags[0].Detail()
+	for _, want := range []string{
+		"getClusterKubeconfig: 409 Conflict",
+		"response body exceeds 1048576 byte limit: response body limit exceeded",
+	} {
+		if !strings.Contains(detail, want) {
+			t.Errorf("detail = %q, want it to contain %q", detail, want)
+		}
+	}
+}
+
+func readOversizedKubeconfig(t *testing.T, status int, transport http.RoundTripper) error {
+	t.Helper()
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/octet-stream")
+		w.WriteHeader(status)
+		if _, err := w.Write([]byte(strings.Repeat("a", (1<<20)+1))); err != nil {
+			t.Error(err)
+		}
+	}))
+	defer server.Close()
+	client, err := k0rdent.New(server.URL, k0rdent.WithTransport(transport))
+	if err != nil {
+		t.Fatal(err)
+	}
+	reader := kubeconfig.Reader{Wire: client.ClientInterface}
+	body, err := reader.GetClusterKubeconfig(t.Context(), "test", "test", "cluster-1")
+	if err == nil || body != nil {
+		t.Fatalf("oversized download returned %d bytes and %v", len(body), err)
+	}
+	return err
 }
 
 // The kubeconfig body is YAML and the generated parser rejects it, so the

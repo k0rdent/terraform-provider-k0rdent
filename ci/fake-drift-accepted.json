@@ -1,51 +1,9 @@
 [
   {
     "operation": "GET /v1/regions/{region}/compute/cluster-types/{id} 200",
-    "field": "response $.createdAt",
-    "side": "real",
-    "reason": "Not read: ClusterType.CreatedAt has no use in internal/provider."
-  },
-  {
-    "operation": "GET /v1/regions/{region}/compute/cluster-types/{id} 200",
-    "field": "response $.updatedAt",
-    "side": "real",
-    "reason": "Not read: ClusterType.UpdatedAt has no use in internal/provider."
-  },
-  {
-    "operation": "GET /v1/regions/{region}/compute/cluster-types/{id} 200",
-    "field": "response $.uid",
-    "side": "real",
-    "reason": "Not read: ClusterType.Uid has no use in internal/provider."
-  },
-  {
-    "operation": "GET /v1/regions/{region}/compute/cluster-types/{id} 200",
     "field": "response $.k8s.controlPlane*",
     "side": "real",
     "reason": "Not read: of ClusterTypeK8s the provider reads only K0sVersion (cluster_upgrade.go:173, datasource_cluster_types.go:375); ControlPlane and its fields have no use."
-  },
-  {
-    "operation": "GET /v1/regions/{region}/compute/cluster-types/{id} 200",
-    "field": "response $.k8s.k0sNetworkProvider",
-    "side": "real",
-    "reason": "Not read: ClusterTypeK8s.K0sNetworkProvider has no use in internal/provider."
-  },
-  {
-    "operation": "GET /v1/regions/{region}/compute/cluster-types/{id} 200",
-    "field": "response $.k8s.podCidrs*",
-    "side": "real",
-    "reason": "Not read: ClusterTypeK8s.PodCidrs has no use in internal/provider."
-  },
-  {
-    "operation": "GET /v1/regions/{region}/compute/cluster-types/{id} 200",
-    "field": "response $.k8s.service*",
-    "side": "real",
-    "reason": "Not read: ClusterTypeK8s.ServiceCidrs, ServiceDomain, Services and ServicesLoadBalancerSubnet, every field this prefix covers, have no use in internal/provider."
-  },
-  {
-    "operation": "GET /v1/regions/{region}/compute/cluster-types/{id} 200",
-    "field": "response $.k8s.workers*",
-    "side": "real",
-    "reason": "Not read: ClusterTypeK8s.Workers has no use in internal/provider."
   },
   {
     "operation": "GET /v1/regions/{region}/compute/cluster-types/{id} 200",
@@ -58,18 +16,6 @@
     "field": "response $.nodePools[].networkAttachment.*",
     "side": "real",
     "reason": "Not read: ClusterTypeNodePool.NetworkAttachment has no use in internal/provider."
-  },
-  {
-    "operation": "GET /v1/regions/{region}/compute/cluster-types/{id} 200",
-    "field": "response $.nodePools[].uid",
-    "side": "real",
-    "reason": "Not read: ClusterTypeNodePool.Uid has no use in internal/provider."
-  },
-  {
-    "operation": "GET /v1/regions/{region}/compute/cluster-types/{id} 200",
-    "field": "response $.nodePools[].versionIntroduced",
-    "side": "real",
-    "reason": "Not read: ClusterTypeNodePool.VersionIntroduced has no use in internal/provider."
   },
   {
     "operation": "GET /v1/regions/{region}/compute/cluster-types/{id} 200",
@@ -92,51 +38,9 @@
 
   {
     "operation": "GET /v1/regions/{region}/compute/cluster-types/{id}/versions/{versionId} 200",
-    "field": "response $.createdAt",
-    "side": "real",
-    "reason": "Not read: getClusterTypeVersion answers a ClusterType, and ClusterType.CreatedAt has no use in internal/provider."
-  },
-  {
-    "operation": "GET /v1/regions/{region}/compute/cluster-types/{id}/versions/{versionId} 200",
-    "field": "response $.updatedAt",
-    "side": "real",
-    "reason": "Not read: ClusterType.UpdatedAt has no use in internal/provider."
-  },
-  {
-    "operation": "GET /v1/regions/{region}/compute/cluster-types/{id}/versions/{versionId} 200",
-    "field": "response $.uid",
-    "side": "real",
-    "reason": "Not read: ClusterType.Uid has no use in internal/provider."
-  },
-  {
-    "operation": "GET /v1/regions/{region}/compute/cluster-types/{id}/versions/{versionId} 200",
     "field": "response $.k8s.controlPlane*",
     "side": "real",
     "reason": "Not read: of ClusterTypeK8s the provider reads only K0sVersion (cluster_upgrade.go:173, datasource_cluster_type_versions.go:235); ControlPlane has no use."
-  },
-  {
-    "operation": "GET /v1/regions/{region}/compute/cluster-types/{id}/versions/{versionId} 200",
-    "field": "response $.k8s.k0sNetworkProvider",
-    "side": "real",
-    "reason": "Not read: ClusterTypeK8s.K0sNetworkProvider has no use in internal/provider."
-  },
-  {
-    "operation": "GET /v1/regions/{region}/compute/cluster-types/{id}/versions/{versionId} 200",
-    "field": "response $.k8s.podCidrs*",
-    "side": "real",
-    "reason": "Not read: ClusterTypeK8s.PodCidrs has no use in internal/provider."
-  },
-  {
-    "operation": "GET /v1/regions/{region}/compute/cluster-types/{id}/versions/{versionId} 200",
-    "field": "response $.k8s.service*",
-    "side": "real",
-    "reason": "Not read: ClusterTypeK8s.ServiceCidrs, ServiceDomain, Services and ServicesLoadBalancerSubnet, every field this prefix covers, have no use in internal/provider."
-  },
-  {
-    "operation": "GET /v1/regions/{region}/compute/cluster-types/{id}/versions/{versionId} 200",
-    "field": "response $.k8s.workers*",
-    "side": "real",
-    "reason": "Not read: ClusterTypeK8s.Workers has no use in internal/provider."
   },
   {
     "operation": "GET /v1/regions/{region}/compute/cluster-types/{id}/versions/{versionId} 200",
@@ -149,18 +53,6 @@
     "field": "response $.nodePools[].networkAttachment.*",
     "side": "real",
     "reason": "Not read: ClusterTypeNodePool.NetworkAttachment has no use in internal/provider."
-  },
-  {
-    "operation": "GET /v1/regions/{region}/compute/cluster-types/{id}/versions/{versionId} 200",
-    "field": "response $.nodePools[].uid",
-    "side": "real",
-    "reason": "Not read: ClusterTypeNodePool.Uid has no use in internal/provider."
-  },
-  {
-    "operation": "GET /v1/regions/{region}/compute/cluster-types/{id}/versions/{versionId} 200",
-    "field": "response $.nodePools[].versionIntroduced",
-    "side": "real",
-    "reason": "Not read: ClusterTypeNodePool.VersionIntroduced has no use in internal/provider."
   },
   {
     "operation": "GET /v1/regions/{region}/compute/cluster-types/{id}/versions/{versionId} 200",
@@ -187,12 +79,6 @@
     "side": "fake",
     "reason": "Landscape data: the kind type is hcp, but the real API omits controlPlane until a watcher has reported the hosted K0smotronControlPlane (API v1.3.0-rc.5), and kind runs none. Read at datasource_kubernetes_cluster.go:385-394, nil-checked; TestClusterDataLeavesWhatIsAbsentNull covers it absent, and the fake answers it absent while creating."
   },
-  {
-    "operation": "GET /v1/regions/{region}/projects/{project}/compute/clusters/{id} 200",
-    "field": "response $.nodePools[].uid",
-    "side": "real",
-    "reason": "Not read: ClusterNodePool.Uid has no use in internal/provider."
-  },
 
   {
     "operation": "GET /v1/regions/{region}/projects/{project}/compute/clusters/{id}/runtime/events 200",
@@ -208,48 +94,10 @@
   },
 
   {
-    "operation": "GET /v1/regions/{region}/projects/{project}/compute/instance-groups/{id} 200",
-    "field": "response $.nodePools[].id",
-    "side": "real",
-    "reason": "Not read: NodePool.Id has no use in internal/provider."
-  },
-  {
-    "operation": "GET /v1/regions/{region}/projects/{project}/compute/instance-groups/{id} 200",
-    "field": "response $.serialConsole*",
-    "side": "real",
-    "reason": "Not read: InstanceGroup.SerialConsole and its fields have no use in internal/provider."
-  },
-
-  {
     "operation": "GET /v1/regions/{region}/projects/{project}/credentials/{id} 200",
     "field": "response $.description",
     "side": "real",
     "reason": "Not read: of CredentialRecord the provider reads only MaterialAttributes, Operation and State (ssh_key_fingerprints.go:124, :141, :144)."
-  },
-  {
-    "operation": "GET /v1/regions/{region}/projects/{project}/credentials/{id} 200",
-    "field": "response $.orgId",
-    "side": "real",
-    "reason": "Not read: CredentialRecord.OrgId has no use in internal/provider."
-  },
-
-  {
-    "operation": "GET /v1/regions/{region}/projects/{project}/networking/vpcs 200",
-    "field": "response $.vpcs[].createdAt",
-    "side": "real",
-    "reason": "Not read: VPC.CreatedAt has no use in internal/provider."
-  },
-  {
-    "operation": "GET /v1/regions/{region}/projects/{project}/networking/vpcs 200",
-    "field": "response $.vpcs[].projectId",
-    "side": "real",
-    "reason": "Not read: VPC.ProjectId has no use in internal/provider."
-  },
-  {
-    "operation": "GET /v1/regions/{region}/projects/{project}/networking/vpcs 200",
-    "field": "response $.vpcs[].region",
-    "side": "real",
-    "reason": "Not read: VPC.Region has no use in internal/provider."
   },
   {
     "operation": "GET /v1/regions/{region}/projects/{project}/networking/vpcs 200",
@@ -257,38 +105,6 @@
     "side": "real",
     "reason": "Not read: VPC.SchemaEntryId has no use in internal/provider."
   },
-  {
-    "operation": "GET /v1/regions/{region}/projects/{project}/networking/vpcs 200",
-    "field": "response $.vpcs[].systemTags",
-    "side": "real",
-    "reason": "Not read: VPC.SystemTags has no use in internal/provider."
-  },
-  {
-    "operation": "GET /v1/regions/{region}/projects/{project}/networking/vpcs 200",
-    "field": "response $.vpcs[].updatedAt",
-    "side": "real",
-    "reason": "Not read: VPC.UpdatedAt has no use in internal/provider."
-  },
-
-  {
-    "operation": "POST /v1/regions/{region}/projects/{project}/compute/clusters 201",
-    "field": "response $.nodePools[].uid",
-    "side": "real",
-    "reason": "Not read: ClusterNodePool.Uid has no use in internal/provider."
-  },
-
-  {
-    "operation": "POST /v1/regions/{region}/projects/{project}/compute/instance-groups 201",
-    "field": "response $.nodePools[].id",
-    "side": "real",
-    "reason": "Not read: NodePool.Id has no use in internal/provider."
-  },
-  {
-    "operation": "POST /v1/regions/{region}/projects/{project}/compute/instance-groups 201",
-    "field": "response $.serialConsole*",
-    "side": "real",
-    "reason": "Not read: InstanceGroup.SerialConsole and its fields have no use in internal/provider."
-  },
 
   {
     "operation": "GET /v1/regions/global/organizations/{orgId}/quota 200",
@@ -316,30 +132,6 @@
     "reason": "Landscape data: the kind stack's organization has no quota limits, so the real view is `dimensions: []` with no profile, which API v1.3.0-rc.5 leaves out when the target has no limits (services/organizations/internal/model/quota_view.go:151-159). Read at datasource_tenant_quota.go:262-293 (TenantQuotaView, types.gen.go:11808), which nil-checks the profile and loops over the rows, so an empty view reads as none. The fake's view is the one the acceptance tests read. No named test reads an empty view."
   },
 
-  {
-    "operation": "GET /v1/regions/{region}/compute/cluster-types 200",
-    "field": "response $.clusterTypes[].createdAt",
-    "side": "real",
-    "reason": "Not read: ClusterTypeSummary.CreatedAt (types.gen.go:5499) has no use in internal/provider."
-  },
-  {
-    "operation": "GET /v1/regions/{region}/compute/cluster-types 200",
-    "field": "response $.clusterTypes[].updatedAt",
-    "side": "real",
-    "reason": "Not read: ClusterTypeSummary.UpdatedAt (types.gen.go:5526) has no use in internal/provider."
-  },
-  {
-    "operation": "GET /v1/regions/{region}/compute/cluster-types 200",
-    "field": "response $.clusterTypes[].uid",
-    "side": "real",
-    "reason": "Not read: ClusterTypeSummary.Uid (types.gen.go:5525) has no use in internal/provider."
-  },
-  {
-    "operation": "GET /v1/regions/{region}/compute/cluster-types 200",
-    "field": "response $.clusterTypes[].versionId",
-    "side": "real",
-    "reason": "Not read: ClusterTypeSummary.VersionId (types.gen.go:5532) has no use in internal/provider."
-  },
   {
     "operation": "GET /v1/regions/{region}/compute/cluster-types 200",
     "field": "response $.clusterTypes[].k8s*",
@@ -398,8 +190,6 @@
     "reason": "Not read: Operation.Stages and every OperationStage field (types.gen.go:9834, 9901-9918) have no use in internal/provider."
   },
 
-
-
   {
     "operation": "GET /v1/regions/{region}/projects/{project}/networking/networks 200",
     "field": "response $.networks[].systemTags.managed-by",
@@ -420,84 +210,17 @@
   },
 
   {
-    "operation": "GET /v1/regions/{region}/projects/{project}/networking/security-groups-effective 200",
-    "field": "response $.vpcs[].securityGroupRules.*",
-    "side": "real",
-    "reason": "Not read: EffectiveSecurityGroupsVPC.SecurityGroupRules and its rules (types.gen.go:6759, 6610-6677) have no use in internal/provider. The fake answers both lists empty."
-  },
-
-  {
-    "operation": "GET /v1/regions/{region}/projects/{project}/networking/vpcs/{id} 200",
-    "field": "response $.createdAt",
-    "side": "real",
-    "reason": "Not read: VPC.CreatedAt (types.gen.go:11910) has no use in internal/provider."
-  },
-  {
-    "operation": "GET /v1/regions/{region}/projects/{project}/networking/vpcs/{id} 200",
-    "field": "response $.updatedAt",
-    "side": "real",
-    "reason": "Not read: VPC.UpdatedAt (types.gen.go:11997) has no use in internal/provider."
-  },
-  {
-    "operation": "GET /v1/regions/{region}/projects/{project}/networking/vpcs/{id} 200",
-    "field": "response $.projectId",
-    "side": "real",
-    "reason": "Not read: VPC.ProjectId (types.gen.go:11925) has no use in internal/provider."
-  },
-  {
-    "operation": "GET /v1/regions/{region}/projects/{project}/networking/vpcs/{id} 200",
-    "field": "response $.region",
-    "side": "real",
-    "reason": "Not read: VPC.Region (types.gen.go:11928) has no use in internal/provider."
-  },
-  {
     "operation": "GET /v1/regions/{region}/projects/{project}/networking/vpcs/{id} 200",
     "field": "response $.schemaEntryId",
     "side": "real",
     "reason": "Not read: VPC.SchemaEntryId (types.gen.go:11931) has no use in internal/provider."
   },
-  {
-    "operation": "GET /v1/regions/{region}/projects/{project}/networking/vpcs/{id} 200",
-    "field": "response $.systemTags",
-    "side": "real",
-    "reason": "Not read: VPC.SystemTags (types.gen.go:11988) has no use in internal/provider."
-  },
 
-  {
-    "operation": "POST /v1/regions/{region}/projects/{project}/networking/vpcs/{id} 202",
-    "field": "response $.createdAt",
-    "side": "real",
-    "reason": "Not read: VPC.CreatedAt (types.gen.go:11910) has no use in internal/provider."
-  },
-  {
-    "operation": "POST /v1/regions/{region}/projects/{project}/networking/vpcs/{id} 202",
-    "field": "response $.updatedAt",
-    "side": "real",
-    "reason": "Not read: VPC.UpdatedAt (types.gen.go:11997) has no use in internal/provider."
-  },
-  {
-    "operation": "POST /v1/regions/{region}/projects/{project}/networking/vpcs/{id} 202",
-    "field": "response $.projectId",
-    "side": "real",
-    "reason": "Not read: VPC.ProjectId (types.gen.go:11925) has no use in internal/provider."
-  },
-  {
-    "operation": "POST /v1/regions/{region}/projects/{project}/networking/vpcs/{id} 202",
-    "field": "response $.region",
-    "side": "real",
-    "reason": "Not read: VPC.Region (types.gen.go:11928) has no use in internal/provider."
-  },
   {
     "operation": "POST /v1/regions/{region}/projects/{project}/networking/vpcs/{id} 202",
     "field": "response $.schemaEntryId",
     "side": "real",
     "reason": "Not read: VPC.SchemaEntryId (types.gen.go:11931) has no use in internal/provider."
-  },
-  {
-    "operation": "POST /v1/regions/{region}/projects/{project}/networking/vpcs/{id} 202",
-    "field": "response $.systemTags",
-    "side": "real",
-    "reason": "Not read: VPC.SystemTags (types.gen.go:11988) has no use in internal/provider."
   },
   {
     "operation": "GET /v1/regions/{region}/projects/{project}/compute/instance-groups/{id} 200",

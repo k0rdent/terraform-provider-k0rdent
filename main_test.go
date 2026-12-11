@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net"
 	"os"
 	"os/exec"
@@ -12,6 +13,10 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/hashicorp/terraform-plugin-framework/providerserver"
+	"github.com/hashicorp/terraform-plugin-go/tfprotov6"
+	"github.com/hashicorp/terraform-plugin-go/tfprotov6/tf6server"
 
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/testmatrix"
 )
@@ -39,6 +44,63 @@ func launchProvider(t *testing.T, record string, args ...string) *exec.Cmd {
 	cmd.Dir = t.TempDir()
 	cmd.Env = append(cmd.Environ(), bootstrapProcessEnv+"=1", testmatrix.RecordEnv+"="+record, "TF_PLUGIN_MAGIC_COOKIE=")
 	return cmd
+}
+
+func TestRunServesProtocolWrapperAndValidatesOptions(t *testing.T) {
+	t.Setenv(testmatrix.RecordEnv, "")
+	var factory func() tfprotov6.ProviderServer
+	serve := func(address string, f func() tfprotov6.ProviderServer, _ ...tf6server.ServeOpt) error {
+		if address != "registry.terraform.io/k0rdent/k0rdent" {
+			t.Errorf("serve address = %q", address)
+		}
+		factory = f
+		return nil
+	}
+	opts := providerserver.ServeOpts{Address: "registry.terraform.io/k0rdent/k0rdent"}
+	if err := run(nil, serve, opts); err != nil {
+		t.Fatal(err)
+	}
+	if factory == nil {
+		t.Fatal("the serve function didn't receive a provider factory")
+	}
+	if got := fmt.Sprintf("%T", factory()); got != "*provider.redactingProtocolServer" {
+		t.Fatalf("the provider factory installed %s, want the diagnostic boundary", got)
+	}
+
+	served := false
+	err := run(nil, func(string, func() tfprotov6.ProviderServer, ...tf6server.ServeOpt) error {
+		served = true
+		return nil
+	}, providerserver.ServeOpts{})
+	if err == nil || !strings.Contains(err.Error(), "Address must be provided") || served {
+		t.Fatalf("run with invalid options returned %v and called serve = %t", err, served)
+	}
+}
+
+func TestProviderServeOptionValidation(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		opts    providerserver.ServeOpts
+		wantErr string
+	}{
+		{name: "default protocol", opts: providerserver.ServeOpts{Address: "registry.terraform.io/k0rdent/k0rdent"}},
+		{name: "protocol 5", opts: providerserver.ServeOpts{Address: "registry.terraform.io/k0rdent/k0rdent", ProtocolVersion: 5}},
+		{name: "protocol 6", opts: providerserver.ServeOpts{Address: "registry.terraform.io/k0rdent/k0rdent", ProtocolVersion: 6}},
+		{name: "missing address", wantErr: "Address must be provided"},
+		{name: "short address", opts: providerserver.ServeOpts{Address: "k0rdent/k0rdent"}, wantErr: "expected hostname/namespace/type format"},
+		{name: "empty address part", opts: providerserver.ServeOpts{Address: "registry.terraform.io//k0rdent"}, wantErr: "expected hostname/namespace/type format"},
+		{name: "unsupported protocol", opts: providerserver.ServeOpts{Address: "registry.terraform.io/k0rdent/k0rdent", ProtocolVersion: 4}, wantErr: "must be 5 or 6"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			err := validateProviderServeOpts(tc.opts)
+			if tc.wantErr == "" && err != nil {
+				t.Fatal(err)
+			}
+			if tc.wantErr != "" && (err == nil || !strings.Contains(err.Error(), tc.wantErr)) {
+				t.Fatalf("validation error = %v, want %q", err, tc.wantErr)
+			}
+		})
+	}
 }
 
 func TestProviderDebugAdvertisesProtocol6(t *testing.T) {
@@ -100,6 +162,17 @@ func TestProviderDebugAdvertisesProtocol6(t *testing.T) {
 	}
 	if err := conn.Close(); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestProviderHelpExitsSuccessfully(t *testing.T) {
+	output, err := launchProvider(t, "", "-h").CombinedOutput()
+	if err != nil {
+		t.Fatalf("provider -h exited with %v\n%s", err, output)
+	}
+	text := string(output)
+	if !strings.Contains(text, "Usage of k0rdent:") || !strings.Contains(text, "-debug") {
+		t.Fatalf("provider -h did not print the flag usage:\n%s", output)
 	}
 }
 

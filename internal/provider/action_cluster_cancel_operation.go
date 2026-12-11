@@ -245,14 +245,11 @@ func (c cancelRun) cancel(ctx context.Context) {
 	}
 
 	c.say(ctx, "Cancelling operation %s.", now.execution)
-	got, err := c.client.CancelClusterWithResponse(ctx, c.target.region, c.target.project, c.id,
-		k0rdent.CancelClusterJSONRequestBody{ExecutionId: now.execution})
-	if err != nil {
-		addAdvisedError(c.diags, msgCancelOperationFailed, c.mayHaveLanded(now), err)
-		return
-	}
-	reply := classifyClusterCancel(got)
+	reply, resp, cause := cancelCluster(ctx, c.client, c.target, c.id, now.execution)
 	switch reply {
+	case clusterCancelUnanswered:
+		addAdvisedError(c.diags, msgCancelOperationFailed, c.mayHaveLanded(now), cause)
+		return
 	case clusterCancelAccepted:
 		c.settle(ctx, now)
 		return
@@ -261,7 +258,7 @@ func (c cancelRun) cancel(ctx context.Context) {
 			"platform answered 404 and there's no operation left to cancel.", c.id))
 		return
 	}
-	advice := c.refusalAdvice(now, got.HTTPResponse)
+	advice := c.refusalAdvice(now, resp)
 	if reply == clusterCancelConflict {
 		again, readErr := readClusterNow(ctx, c.client, c.target, c.id)
 		step := cancelStepFor(again, now.execution)
@@ -287,7 +284,7 @@ func (c cancelRun) cancel(ctx context.Context) {
 				"invoke the action again.", now.execution, c.id, again.execution, again.execution, again.execution)
 		}
 	}
-	addAdvisedError(c.diags, msgCancelOperationFailed, advice, clusterCancelError(got))
+	addAdvisedError(c.diags, msgCancelOperationFailed, advice, cause)
 }
 
 func (c cancelRun) refusalAdvice(now clusterNow, resp *http.Response) string {

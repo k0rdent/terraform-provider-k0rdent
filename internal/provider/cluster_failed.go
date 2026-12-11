@@ -126,7 +126,7 @@ func (r *clusterResource) plannedCreatePoll(ctx context.Context, req resource.Mo
 		return event, ""
 	}
 	event.now = a.snapshot()
-	return event, clusterStates.detail(*a.cluster)
+	return event, clusterReadStates.detail(*a.cluster)
 }
 
 type failedCreatePlanPolicy struct {

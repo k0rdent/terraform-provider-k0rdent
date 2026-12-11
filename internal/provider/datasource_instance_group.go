@@ -10,6 +10,7 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/types"
 
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent"
+	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent/instancegroup"
 )
 
 var (
@@ -185,15 +186,14 @@ func (d *instanceGroupDataSource) Read(ctx context.Context, req datasource.ReadR
 		return
 	}
 
-	got, err := d.meta.Client.GetInstanceGroupWithResponse(ctx, target.region, target.project, data.ID.ValueString(), nil)
-	if err != nil || got.JSON200 == nil {
-		httpResp, body := got.HTTPResult()
-		addAPIError(&resp.Diagnostics, "read the instance group", httpResp, body, err)
+	got, err := d.meta.instanceGroupScope().Client.GetInstanceGroup(ctx, target.region, target.project, data.ID.ValueString(), nil)
+	if err != nil {
+		addTypedAPIError(&resp.Diagnostics, "read the instance group", err)
 		return
 	}
 	data.Region = types.StringValue(target.region)
 	data.Project = types.StringValue(target.project)
-	resp.Diagnostics.Append(data.fill(ctx, *got.JSON200)...)
+	resp.Diagnostics.Append(data.fillGroup(ctx, got.Value)...)
 	if resp.Diagnostics.HasError() {
 		return
 	}
@@ -201,32 +201,31 @@ func (d *instanceGroupDataSource) Read(ctx context.Context, req datasource.ReadR
 }
 
 func (data *instanceGroupDataSourceModel) fill(ctx context.Context, g k0rdent.InstanceGroup) diag.Diagnostics {
-	data.UID = uidValue(g.Uid)
-	data.ClusterType = types.StringValue(g.ClusterType)
+	return data.fillGroup(ctx, instancegroup.FromWire(g))
+}
+
+func (data *instanceGroupDataSourceModel) fillGroup(ctx context.Context, g instancegroup.Group) diag.Diagnostics {
+	summary := instanceGroupSummary(g)
+	data.UID = summary.UID
+	data.ClusterType = summary.ClusterTypeResolved
 	data.DisplayName = stringOrNull(g.DisplayName)
 	data.Description = stringOrNull(g.Description)
-	data.SelfLink = stringOrNull(g.SelfLink)
+	data.SelfLink = summary.SelfLink
 	data.StateMessage = stringOrNull(g.StateMessage)
 	data.ExecutionID = stringOrNull(g.ExecutionId)
 
-	data.State = enumOrNull(g.State)
+	data.State = summary.State
 	data.StateReason = enumOrNull(g.StateReason)
 	data.ProgressUpdatedAt = timeOrNull(g.ProgressUpdatedAt)
 
-	data.NodePools = map[string]instanceGroupDataSourcePoolModel{}
-	if g.NodePools != nil {
-		for _, p := range *g.NodePools {
-			entry := instanceGroupDataSourcePoolModel{
-				MachineType:      stringOrNull(p.MachineType),
-				DesiredCount:     types.Int64Value(int64(p.DesiredCount)),
-				ReadyCount:       int64OrNull(p.ReadyCount),
-				NotReadyCount:    int64OrNull(p.NotReadyCount),
-				ReservationPhase: types.StringNull(),
-			}
-			if p.ReservationPhase != nil {
-				entry.ReservationPhase = types.StringValue(string(*p.ReservationPhase))
-			}
-			data.NodePools[p.NodePool] = entry
+	data.NodePools = make(map[string]instanceGroupDataSourcePoolModel, len(g.NodePools))
+	for _, p := range g.NodePools {
+		data.NodePools[p.NodePool] = instanceGroupDataSourcePoolModel{
+			MachineType:      stringOrNull(p.MachineType),
+			DesiredCount:     types.Int64Value(p.DesiredCount),
+			ReadyCount:       int64OrNull(p.ReadyCount),
+			NotReadyCount:    int64OrNull(p.NotReadyCount),
+			ReservationPhase: enumOrNull(p.ReservationPhase),
 		}
 	}
 

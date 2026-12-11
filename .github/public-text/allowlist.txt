@@ -29,6 +29,9 @@
 _test\.go$:^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$
 ^internal/tools/fakeapi/:^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$
 
+^internal/k0rdent/fake/networking\.go$:^(10\.90\.0\.0|192\.168\.0\.0)$
+^internal/k0rdent/fake/storage\.go$:^10\.9[67]\.0\.20$
+
 # home-path: the placeholder user
 .:^/Users/you$
 
@@ -36,6 +39,8 @@ _test\.go$:^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$
 ^internal/provider/(cluster_events|datasource_webhook_deliveries)\.go$:^Cursor$
 ^internal/tools/fakeapi/pager\.go$:^Cursor$
 ^internal/k0rdent/(spec/openapi\.yaml|types\.gen\.go|client\.gen\.go)$:^Cursor$
+^internal/k0rdent/(cluster/runtime_events|fake/runtime_events|sdk/operations\.gen|sdk/runtime_events_test|webhook/history/delivery)\.go$:^Cursor$
+^internal/tools/sdkoperations/pagination\.go$:^Cursor$
 # ai-trailer: "generated with the request builders", copied client prose
 ^internal/k0rdent/error\.go$:^generated with$
 

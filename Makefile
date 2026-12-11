@@ -56,6 +56,42 @@ help: ## List targets
 .PHONY: check
 check: hygiene pin-age-check dependency-age-check public-text-check secrets-check doc-commands golden-commits-test golden-commits-check fmt-check comment-ratchet vet lint nolint-check deadcode cognitive-ratchet test client-check docs-check docs-hcl-check provider-lint examples-lint vulncheck vulncheck-binary security-exceptions-check osv-check changelog-check actionlint zizmor weighted-crud-check build real-api-record-check shellcheck install-syft-test signing-key-check-test repo-advisories scorecard-check ## The default local verification suite
 
+# List the split SDK release checks for one resolved commit. Each machine uses
+# a detached worktree at that commit and records its results with the full SHA.
+.PHONY: sdk-gates
+sdk-gates: export SDK_GATE_TREE = $(TREE)
+sdk-gates: ## List the SDK release checks for TREE=<sha>
+	@test -n "$$SDK_GATE_TREE" || { printf '%s\n' 'Usage: make sdk-gates TREE=<sha>'; exit 1; }
+	@tree="$$(git rev-parse --verify --end-of-options "$$SDK_GATE_TREE^{commit}")" || exit 1; \
+	printf '%s\n' "SDK gate tree $$tree" 'Use a detached worktree at this commit and the comparison base named in SDK-GATES.md.' \
+	  '' 'Builder checks' \
+	  '  make hygiene' \
+	  '  sdk_base_archive=$$(mktemp -d)' \
+	  '  git archive "$$BASE" | tar -x -C "$$sdk_base_archive"' \
+	  '  GOSEC_BASE="$$sdk_base_archive" make gosec-check' \
+	  '  git diff --exit-code "$$BASE" HEAD -- internal/acceptance/testdata/lifecycle ci/tested-resource-attributes.tsv docs/testing-matrix.md' \
+	  '  make -k check GOLDEN_RANGE="$$BASE..HEAD"' \
+	  '  FORMAL_TLA_JAR="$$JAR" JAVA_BIN="$$JAVA" go test ./formal/... -count=1 -v -timeout 15m' \
+	  '  make scorecard-check' \
+	  '  Run the human-facing checker on the public text and review the commit messages.' \
+	  '' 'First computer' \
+	  '  Use Terraform 1.15.5, 1.16.7, 1.17.2 and the 1.15.8 control, plus OpenTofu 1.12.13 and 1.13.11.' \
+	  '  Put each verified CLI on PATH in turn and set CLI to terraform or tofu.' \
+	  '  make test-fake-lifecycle test-fake-plan-quality test-fake-upgrade TF_BIN="$$CLI" UPGRADE_CLIS="$$CLI" PREVIOUS=v0.1.0' \
+	  '  Set TESTACC_ATTRIBUTE_RECORD=1 on Terraform 1.15.5 and compare the record with ci/tested-resource-attributes.tsv.' \
+	  '  Set TESTACC_HCL=1 for the rendered-HCL lifecycle check on Terraform 1.16.7.' \
+	  '  make test-fake-walkthrough test-fake-walkthrough-api test-fake-pipeline test-fake-drift test-fake-configuration' \
+	  '  With the authorized rc.4 stack, run these in order.' \
+	  '  make test-kind-stack' \
+	  '  make test-kind-verify' \
+	  '  make test-kind-release' \
+	  '  make real-api-record-release-check' \
+	  '  Hardware runs once on the final tree after fake and kind pass there. Use make test-hardware-release.' \
+	  '' 'Independent SDK verification' \
+	  '  SONAR_CI_RUN=1 SONAR_RESULT_OUT="$$RECEIPT" go test ./internal/repocheck -count=1 -v -run "^TestSonarCI$$"' \
+	  '  SONAR_RESULT="$$RECEIPT" make scorecard-check' \
+	  '  Compare every scorecard axis with the freeze and run the paired mutation replay and planted checks from SDK-GATES.md.'
+
 .PHONY: vulncheck
 vulncheck: ## Gate S6: reachable known vulnerabilities, under the CI Go and the release Go
 	# Reachability analysis reports the vulnerable code this build can call
@@ -201,12 +237,15 @@ install: build ## Install into the local plugin mirror for dev_overrides
 test: ## Unit tests
 	go test -race -count=1 ./...
 
-.PHONY: test-unit test-fake-lifecycle test-fake-pipeline test-fake-drift test-fake-configuration
+.PHONY: test-unit test-linear test-fake-lifecycle test-fake-pipeline test-fake-drift test-fake-configuration
 .PHONY: test-fake-walkthrough test-fake-walkthrough-api test-fake-plan-quality test-fake-upgrade
 .PHONY: test-kind-stack test-kind-verify test-kind-upgrade test-kind-pipeline test-kind-release test-hardware-release
 
 test-unit: ## Run Go unit tests with the race detector
-	@$(MAKE) --no-print-directory test TF_ACC= ACC_REAL_CONFIRM=
+	@$(MAKE) --no-print-directory test TF_ACC= ACC_REAL_CONFIRM= K0RDENT_LINEAR_TIMING=
+
+test-linear: ## Run diagnostic growth tests without the race detector
+	K0RDENT_LINEAR_TIMING=1 go test -count=1 -run Linear ./internal/k0rdent/
 
 test-fake-lifecycle: ## Exercise resource lifecycles against the local fake
 	@$(MAKE) --no-print-directory testacc ACC_REAL_CONFIRM=
@@ -503,10 +542,14 @@ fmt-check: ## Fail when sources are unformatted
 		echo "gofmt needed:"; echo "$$unformatted"; exit 1; \
 	fi
 
+COMMENT_BASE ?= origin/main
+
 .PHONY: comment-ratchet
-comment-ratchet: ## Check Go comment density and the listed per-file ceilings
+comment-ratchet: ## Report comment counts and check SDK Godoc coverage
 	go run ./internal/tools/commentratchet -density-baseline ci/comment-density.tsv
-	go run ./internal/tools/commentratchet -baseline ci/comment-lines.tsv
+	go run ./internal/tools/commentratchet -baseline ci/comment-lines.tsv -base "$(COMMENT_BASE)"
+	go run ./internal/tools/commentratchet -sdk-godoc
+	go run ./internal/tools/commentratchet -sdk-baseline ci/comment-density.tsv
 
 .PHONY: weighted-crud-check
 weighted-crud-check: ## Print weighted CRUD and hold both ceilings
@@ -825,7 +868,8 @@ tidy: ## Tidy go.mod and go.sum
 # ---------------------------------------------------------------------------
 CLIENT_DIR       := internal/k0rdent
 CLIENT_GENERATED := $(CLIENT_DIR)/types.gen.go $(CLIENT_DIR)/client.gen.go \
-                    $(CLIENT_DIR)/contract.gen.go $(CLIENT_DIR)/limits.gen.go
+                    $(CLIENT_DIR)/contract.gen.go $(CLIENT_DIR)/limits.gen.go \
+                    $(CLIENT_DIR)/sdk/operations.gen.go
 CLIENTS_GO       ?= ../k0rdent-clients/go
 CODEGEN_MODULE   := github.com/oapi-codegen/oapi-codegen/v2
 

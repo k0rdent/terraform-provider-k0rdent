@@ -4,7 +4,6 @@ import (
 	"context"
 	"fmt"
 	"regexp"
-	"sort"
 	"strings"
 
 	"github.com/hashicorp/terraform-plugin-framework-validators/stringvalidator"
@@ -14,6 +13,7 @@ import (
 	"github.com/hashicorp/terraform-plugin-log/tflog"
 
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent"
+	regionapi "github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent/region"
 )
 
 var regionIDPattern = regexp.MustCompile(k0rdent.ProjectCreateRequestRegionPattern)
@@ -26,33 +26,19 @@ func regionIDValidators() []validator.String {
 	}
 }
 
-func (m *Meta) regions(ctx context.Context) ([]k0rdent.Region, error) {
-	var err error
-	rows, _ := m.regionList.get(struct{}{}, func() ([]k0rdent.Region, bool) {
-		var got *k0rdent.ListRegionsResponse
-		if got, err = m.Client.ListRegionsWithResponse(ctx); err != nil {
-			return nil, false
-		}
-		if got.JSON200 == nil {
-			if err = k0rdent.CheckResponse(got.HTTPResponse, got.Body); err == nil {
-				err = answeredWithout(got.HTTPResponse, "region list")
-			}
-			return nil, false
-		}
-		return got.JSON200.Regions, true
-	})
-	return rows, err
+func (m *Meta) readRegions(ctx context.Context) (k0rdent.RegionPage, error) {
+	scope := struct{ Client regionapi.Catalog }{Client: regionapi.Catalog{Wire: m.Client.ClientInterface}}
+	return scope.Client.ListRegions(ctx)
 }
 
-func projectRegionIDs(rows []k0rdent.Region) []string {
-	var out []string
-	for _, r := range rows {
-		if r.HostsProjects {
-			out = append(out, r.Id)
-		}
-	}
-	sort.Strings(out)
-	return out
+func (m *Meta) regions(ctx context.Context) (k0rdent.RegionPage, error) {
+	var err error
+	page, _ := m.regionList.get(struct{}{}, func() (k0rdent.RegionPage, bool) {
+		var reply k0rdent.RegionPage
+		reply, err = m.readRegions(ctx)
+		return reply, err == nil
+	})
+	return page, err
 }
 
 func whereProjectsGo(ctx context.Context, meta *Meta) string {
@@ -61,11 +47,11 @@ func whereProjectsGo(ctx context.Context, meta *Meta) string {
 	if meta == nil {
 		return lister
 	}
-	rows, err := meta.regions(ctx)
+	page, err := meta.regions(ctx)
 	if err != nil {
 		return lister
 	}
-	ids := projectRegionIDs(rows)
+	ids := page.ProjectRegionIDs()
 	if len(ids) == 0 {
 		return "None of the regions this credential can list holds projects. " + lister
 	}
@@ -80,25 +66,21 @@ func checkProjectRegion(ctx context.Context, meta *Meta, region string, diags *d
 	if meta == nil {
 		return
 	}
-	rows, err := meta.regions(ctx)
+	page, err := meta.regions(ctx)
 	if err != nil {
 		tflog.Debug(ctx, "could not read the region list, so the project's region is left to the create",
 			map[string]any{nameRegion: region, nameError: redactDiagnosticText(err.Error())})
 		return
 	}
-	for _, r := range rows {
-		if r.Id == region && r.HostsProjects {
-			return
-		}
+	hostsProjects, found := page.ProjectHosting(region)
+	if hostsProjects {
+		return
 	}
 	why := "isn't in the region list"
-	for _, r := range rows {
-		if r.Id == region {
-			why = "is listed with `hostsProjects` false"
-			if r.Id == globalRegion {
-				why += ": on this installation `global` is the control-plane tier alone, and holds no " +
-					"compute"
-			}
+	if found {
+		why = "is listed with `hostsProjects` false"
+		if region == globalRegion {
+			why += ": on this installation `global` is the control-plane tier alone, and holds no compute"
 		}
 	}
 	diags.AddAttributeError(path.Root(nameRegion), "This region can't hold a project",

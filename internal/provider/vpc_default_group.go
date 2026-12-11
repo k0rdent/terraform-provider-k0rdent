@@ -30,30 +30,20 @@ func vpcDefaultGroup(ctx context.Context, meta *Meta, target clusterTarget, vpc 
 	if meta == nil || meta.Client == nil {
 		return defaultGroupUnknown
 	}
-	got, err := meta.Client.GetVPCWithResponse(ctx, target.region, target.project, vpc)
-	if err != nil || got.JSON200 == nil {
-		return defaultGroupUnknown
-	}
-	return defaultGroupOf(ctx, meta, target, *got.JSON200)
+	p := cappedPager(OffsetPageLimit)
+	client := meta.vpcScope().Client
+	return defaultGroupStatus(client.HasDefaultGroupForVPC(ctx, target.region, target.project, vpc, p.size, p.maxPages))
 }
 
-func defaultGroupOf(ctx context.Context, meta *Meta, target clusterTarget, v k0rdent.VPC) defaultGroupState {
-	uid := uidOf(v.Uid)
-	if uid == "" {
+func defaultGroupStatus(found bool, err error) defaultGroupState {
+	switch {
+	case err != nil:
 		return defaultGroupUnknown
+	case found:
+		return defaultGroupPresent
+	default:
+		return defaultGroupMissing
 	}
-	var diags diag.Diagnostics
-	// A binding can replace the default in the VPC's own list, and the group list has no owner filter.
-	groups, ok := listSecurityGroups(ctx, meta, target, k0rdent.ListSecurityGroupsParams{}, &diags)
-	if !ok || diags.HasError() || diags.WarningsCount() > 0 {
-		return defaultGroupUnknown
-	}
-	for _, g := range groups {
-		if g.OwnerKind != nil && *g.OwnerKind == k0rdent.SecurityGroupOwnerKindVpc && uidOf(g.OwnerId) == uid {
-			return defaultGroupPresent
-		}
-	}
-	return defaultGroupMissing
 }
 
 // CONFLICT_IN_USE is shared with other refusals, so only the message tells this one apart.
@@ -133,15 +123,6 @@ func heldOnlyBy(ctx context.Context, meta *Meta, target clusterTarget, group str
 	if len(vpcs) == 0 {
 		return false
 	}
-	got, err := meta.Client.ListSecurityGroupAttachmentsWithResponse(ctx, target.region, target.project, group)
-	if err != nil || got.JSON200 == nil {
-		return false
-	}
-	// No attachments counts: a VPC tearing down holds the group but isn't listed.
-	for _, a := range got.JSON200.Attachments {
-		if a.Kind != "vpc" || !slices.Contains(vpcs, a.Id) {
-			return false
-		}
-	}
-	return true
+	got, err := meta.networkScope().Client.ListSecurityGroupAttachments(ctx, target.region, target.project, group)
+	return err == nil && got.HeldOnlyByVPCs(vpcs)
 }

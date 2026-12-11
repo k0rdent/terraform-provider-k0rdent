@@ -2,6 +2,7 @@ package provider
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sort"
 
@@ -179,7 +180,6 @@ func (d *addressPoolsDataSource) Read(ctx context.Context, req datasource.ReadRe
 
 	data.Region = types.StringValue(region)
 	data.AddressPools = []addressPoolEntryModel{}
-	ids := []string{}
 	for _, pool := range pools {
 		if onlyRoutable && !pool.Routable {
 			continue
@@ -193,10 +193,9 @@ func (d *addressPoolsDataSource) Read(ctx context.Context, req datasource.ReadRe
 			return
 		}
 		data.AddressPools = append(data.AddressPools, entry)
-		ids = append(ids, deref(pool.Id))
 	}
 
-	list, diags := types.ListValueFrom(ctx, types.StringType, ids)
+	list, diags := listedIDs(ctx, data.AddressPools, func(pool addressPoolEntryModel) types.String { return pool.ID })
 	resp.Diagnostics.Append(diags...)
 	if resp.Diagnostics.HasError() {
 		return
@@ -244,12 +243,8 @@ func (d *addressPoolDataSource) Read(ctx context.Context, req datasource.ReadReq
 	}
 	id := data.ID.ValueString()
 
-	got, err := d.meta.Client.GetAddressPoolWithResponse(ctx, region, id)
-	if err != nil {
-		addAPIError(&resp.Diagnostics, "read the address pool", nil, nil, err)
-		return
-	}
-	if isNotFound(got.HTTPResponse, got.Body) {
+	got, _, err := d.meta.addressPoolScope().Client.GetAddressPool(ctx, region, id)
+	if errors.Is(err, k0rdent.ErrNotFound) {
 		resp.Diagnostics.AddError(
 			"No such address pool",
 			fmt.Sprintf("No AddressPool named %q in region %q. Pools are operator-authored; `%s` "+
@@ -258,12 +253,12 @@ func (d *addressPoolDataSource) Read(ctx context.Context, req datasource.ReadReq
 		)
 		return
 	}
-	if got.JSON200 == nil {
-		addAPIError(&resp.Diagnostics, "read the address pool", got.HTTPResponse, got.Body, nil)
+	if err != nil {
+		addTypedAPIError(&resp.Diagnostics, "read the address pool", err)
 		return
 	}
 
-	entry, diags := addressPoolEntryFrom(ctx, *got.JSON200)
+	entry, diags := addressPoolEntryFrom(ctx, *got)
 	resp.Diagnostics.Append(diags...)
 	if resp.Diagnostics.HasError() {
 		return
@@ -301,11 +296,8 @@ func addressPoolEntryFrom(ctx context.Context, p k0rdent.AddressPool) (addressPo
 		MinPrefixLength: int64OrNull(p.MinPrefixLength),
 		MaxPrefixLength: int64OrNull(p.MaxPrefixLength),
 		Routable:        types.BoolValue(p.Routable),
-		State:           types.StringNull(),
+		State:           enumOrNull(p.State),
 		SelfLink:        stringOrNull(p.SelfLink),
-	}
-	if p.State != nil {
-		out.State = types.StringValue(string(*p.State))
 	}
 	return out, diags
 }

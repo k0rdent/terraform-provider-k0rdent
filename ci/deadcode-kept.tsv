@@ -1,6 +1,48 @@
 internal/k0rdent.WithRefreshSkew	copied from k0rdent-clients with client.go, covered by its tests
+internal/k0rdent.WithBearerToken	static credentials for the Go client, exercised by the SDK prototype tests
+internal/k0rdent.WithBaseHTTPClient	custom HTTP clients for the Go client, exercised by the SDK prototype tests
+internal/k0rdent.NewForSDK	opens the SDK transport with its configured request timeout
 internal/k0rdent.WithTimeout	copied from k0rdent-clients with client.go, used by internal/realapi
 internal/k0rdent.WithClientOption	copied from k0rdent-clients with client.go, covered by its tests
+internal/k0rdent.ResetDiagnosticSecrets	isolates the process-wide diagnostic secret registry between tests
+internal/k0rdent/cluster/template.NewEVPNTemplateNetwork	builds EVPN template networks for SDK callers
+internal/k0rdent/cluster/template.NewInfiniBandTemplateNetwork	builds InfiniBand template networks for SDK callers
+internal/k0rdent/cluster/template.NewNVLinkTemplateNetwork	builds NVLink template networks for SDK callers
+internal/k0rdent/cluster/template.newTemplateNetwork	sets the common fields for the SDK template network constructors
+internal/k0rdent/behavior.CallJSON	encodes typed SDK writes, exercised by the SDK tests
+internal/k0rdent/behavior.Connect	used when SDK callers construct their own authenticated HTTP pipeline
+internal/k0rdent/behavior.DefaultRetryPolicy	used by SDK callers without a configured provider transport
+internal/k0rdent/behavior.PageItemsByLimit	follows the share type catalog's position-based offsets in the SDK
+internal/k0rdent/behavior.SinglePageItems	supports SDK iterators over unpaginated responses
+internal/k0rdent/behavior.nextOffsetByLimit	advances the SDK share type iterator through short and empty pages
+internal/k0rdent/cluster.SettledPoolSizes	keeps the generated-model pool count fixtures usable
+internal/provider.addScaleOutcomeError	adapts generated cluster responses used by the scale outcome fixtures
+internal/provider.clusterStateFrom	adapts generated cluster responses used by the resource state fixtures
+internal/provider.clusterCreateObservation.see	adapts generated responses used by the create recovery fixtures
+internal/k0rdent/instancegroup.FromWire	adapts the existing instance group state fixtures to the SDK model
+internal/k0rdent/instancegroup.widePoolCount	preserves optional counts when adapting instance group state fixtures
+internal/k0rdent/network.New	constructs the authenticated network client in its tests
+internal/k0rdent/subnet.FromWire	adapts existing subnet projection fixtures to the shared model
+internal/k0rdent/securitygroup.FromWire	adapts existing security group projection fixtures to the SDK model
+internal/k0rdent/webhook.FromWire	adapts the original webhook subscription fixtures to the layered model
+internal/k0rdent/webhook.widen	preserves optional counters when adapting the original webhook subscription fixtures
+internal/provider.clusterDataSourceModel.fill	keeps the existing cluster data source fixture entry point
+internal/provider.fileStoreDataConsumers	keeps the existing file store data source fixture entry point
+internal/k0rdent/filestore.FromWire	adapts the existing file store state, consumer, and detach fixtures to the SDK model
+internal/provider.fileStoreStateFrom	keeps the existing file store resource fixture entry point
+internal/provider.instanceGroupDataSourceModel.fill	keeps the existing instance group data source fixture entry point
+internal/provider.instanceGroupStateFrom	keeps the existing instance group resource fixture entry point
+internal/provider.recordDetach	keeps the existing file store detach fixture entry point
+internal/provider.securityGroupDataSourceModel.fill	keeps the existing security group data source fixture entry point
+internal/provider.securityGroupStateFrom	keeps the existing managed security group fixture entry point
+internal/provider.subnetDataSourceModel.fill	keeps the existing subnet data source fixture entry point
+internal/provider.subnetStateFrom	keeps the existing managed subnet fixture entry point
+internal/provider.webhookSubscriptionStateFrom	keeps the existing webhook resource fixture entry point
+internal/provider.webhookSubscriptionViewFrom	keeps the existing webhook data source fixture entry point
+internal/provider.zeroElem	keeps the existing instance group scale fixture's generated element helper
+internal/provider.bindingLedger.newerThan	keeps the existing VPC binding ledger test's groups-only lookup
+internal/provider.byOffset	adapts the existing provider tests for a single offset walk to the shared pager
+internal/provider.offsetPageNumber	keeps the provider's existing offset range tests on the shared check
 internal/provider.LooksLikeCredential	the credential gate, run by credential_gate_test.go over every schema
 internal/provider.nameWords	the credential gate, run by credential_gate_test.go over every schema
 internal/provider.CredentialViolations	the credential gate, run by credential_gate_test.go over every schema
@@ -20,6 +62,7 @@ internal/provider.PageSections	builds the doc page sections for internal/tools/d
 internal/provider.documentedTimeouts	builds the doc page sections for internal/tools/docsections
 internal/provider.timeoutsSection	builds the doc page sections for internal/tools/docsections
 internal/provider.writeTimeoutExample	builds the doc page sections for internal/tools/docsections
+internal/provider.vpcSecurityGroupsResource.waitForSettled	exercises the VPC binding waiter with legacy replies that omit a UID
 internal/testmatrix.Finish	the testing matrix recorder, run by the acceptance suite
 internal/testmatrix.touchesByObject	the testing matrix recorder, run by the acceptance suite
 internal/testmatrix.touch.add	the testing matrix recorder, run by the acceptance suite

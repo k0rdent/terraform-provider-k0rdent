@@ -148,14 +148,14 @@ func TestVPCPeeringCreateSaysWhyTheFarSideWasNotChecked(t *testing.T) {
 // hostilePeerText is what a platform answer must not carry into a terminal as is: an
 // ESC that starts a terminal sequence, a bidi override that reorders what's
 // shown, and a bearer token.
-const hostilePeerText = "forbidden \x1b[2J\u202e Bearer abc.def"
+const hostilePeerText = "forbidden \x1b[2J\u202e Bearer peering-token-0123456789"
 
 func assertDefused(t *testing.T, got string) {
 	t.Helper()
 	if strings.ContainsAny(got, "\x1b\u202e") {
 		t.Errorf("a control or bidi character reached the warning raw:\n%q", got)
 	}
-	if strings.Contains(got, "abc.def") {
+	if strings.Contains(got, "peering-token-0123456789") {
 		t.Errorf("a bearer token reached the warning:\n%q", got)
 	}
 }

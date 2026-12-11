@@ -3,13 +3,13 @@ package provider
 import (
 	"context"
 	"fmt"
-	"slices"
 	"strings"
 	"time"
 
 	"github.com/hashicorp/terraform-plugin-log/tflog"
 
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent"
+	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent/cluster"
 )
 
 const (
@@ -48,42 +48,25 @@ func (r *clusterResource) explainFailure(ctx context.Context, target clusterTarg
 	return withRuntimeEvents{err: err, quoted: quoted}
 }
 
+type runtimeEventScope struct{ Client cluster.RuntimeEventReader }
+
+func (m *Meta) runtimeEventScope() runtimeEventScope {
+	return runtimeEventScope{Client: cluster.RuntimeEventReader{Wire: m.Client.ClientInterface}}
+}
+
 func (r *clusterResource) runtimeEvents(ctx context.Context, target clusterTarget, id string) (string, error) {
-	limit := int32(runtimeEventPageSize)
 	levels := k0rdent.ClusterRuntimeEventLevelFilter{"warn", nameError}
-	params := &k0rdent.ListClusterRuntimeEventsParams{
-		Limit: &limit,
+	params := k0rdent.ListClusterRuntimeEventsParams{
+		Limit: new(int32(runtimeEventPageSize)),
 		Level: &levels,
 	}
-	var last []k0rdent.ClusterRuntimeEvent
-	total := 0
-	for range runtimeEventPages {
-		got, err := r.meta.Client.ListClusterRuntimeEventsWithResponse(ctx, target.region, target.project, id, params)
-		if err != nil {
-			return "", err
-		}
-		if got.JSON200 == nil {
-			return "", k0rdent.CheckResponse(got.HTTPResponse, got.Body)
-		}
-		if got.JSON200.Events == nil {
-			return "", fmt.Errorf("listClusterRuntimeEvents answered %d without `events`", got.StatusCode())
-		}
-		// Checked again so a line the platform's filter let through can't pass for a warning.
-		kept := slices.DeleteFunc(slices.Clone(got.JSON200.Events), func(e k0rdent.ClusterRuntimeEvent) bool {
-			return !slices.Contains(levels, stateString(e.Level))
-		})
-		total += len(kept)
-		last = append(last, kept...)
-		if over := len(last) - runtimeEventsShown; over > 0 {
-			last = last[over:]
-		}
-		cursor := got.JSON200.Cursor
-		if len(got.JSON200.Events) < runtimeEventPageSize || cursor == nil || *cursor == "" {
-			return quoteRuntimeEvents(last, total, false), nil
-		}
-		params.After = cursor
+	reader := r.meta.runtimeEventScope().Client
+	limits := cluster.RuntimeEventTailLimits{Pages: runtimeEventPages, Keep: runtimeEventsShown}
+	tail, err := reader.Tail(ctx, target.region, target.project, id, params, limits)
+	if err != nil {
+		return "", err
 	}
-	return quoteRuntimeEvents(last, total, true), nil
+	return quoteRuntimeEvents(tail.Events, tail.Matched, tail.MayHaveMore), nil
 }
 
 func quoteRuntimeEvents(last []k0rdent.ClusterRuntimeEvent, total int, stopped bool) string {
@@ -144,24 +127,20 @@ func (f *eventFollower) poll(ctx context.Context) {
 	if f.off {
 		return
 	}
-	limit := int32(runtimeEventPageSize)
-	got, err := f.r.meta.Client.ListClusterRuntimeEventsWithResponse(ctx, f.target.region, f.target.project, f.id,
-		&k0rdent.ListClusterRuntimeEventsParams{Limit: &limit, After: f.after})
-	if err == nil && got.JSON200 == nil {
-		err = k0rdent.CheckResponse(got.HTTPResponse, got.Body)
-	}
+	scope := f.r.meta.runtimeEventScope()
+	page, err := scope.Client.ListClusterRuntimeEvents(ctx, f.target.region, f.target.project, f.id,
+		&k0rdent.ListClusterRuntimeEventsParams{Limit: new(int32(runtimeEventPageSize)), After: f.after})
 	if err != nil {
 		f.off = true
 		tflog.Debug(ctx, "the runtime event log could not be read, so the wait goes on without it",
 			map[string]any{nameCluster: f.id, nameError: redactDiagnosticText(err.Error())})
 		return
 	}
-	for i := range got.JSON200.Events {
-		e := got.JSON200.Events[i]
+	for _, e := range page.Events {
 		tflog.Info(ctx, "k0rdent: "+redactDiagnosticText(runtimeEventLine(e)), map[string]any{nameCluster: f.id})
 		f.last = &e
 	}
-	if c := got.JSON200.Cursor; c != nil && *c != "" {
+	if c := page.Cursor; c != nil && *c != "" {
 		f.after = c
 	}
 }

@@ -54,6 +54,8 @@ var conflictStateGuidance = map[string]string{
 
 const operationCreateNetwork = "createNetwork"
 
+const getClusterKubeconfigOperation = "getClusterKubeconfig"
+
 // forbiddenGuidance names the roles to check when the gateway only says "forbidden".
 // A role on a project can't authorize calls the gateway checks against its organization.
 var forbiddenGuidance = func() map[string]string {
@@ -105,6 +107,8 @@ var forbiddenGuidance = func() map[string]string {
 		"createProjectInOrg":            createProject,
 		"updateProjectInOrg":            updateProject,
 		"deleteProjectInOrg":            deleteProject,
+		getClusterKubeconfigOperation: "The provider's credential may no longer read the kubeconfig. " +
+			"Ask a project administrator to check the credential's compute role on the project or its organization.",
 	}
 }()
 
