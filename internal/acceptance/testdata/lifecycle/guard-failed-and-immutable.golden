@@ -1,0 +1,237 @@
+# row: guard and message parity
+
+== config create settles failed and is kept
+
+== terraform apply -auto-approve
+exit 0
+requests:
+  GET /v1/regions/global/projects?offset=0&limit=500&search=demo -> 200
+  GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-guard-failed-and-immutable -> 404
+  (repeated)
+  POST /v1/regions/us-texas-1/projects/demo/compute/clusters -> 201 {"clusterType":"/v1/regions/us-texas-1/compute/cluster-types/gpu-training","displayName":"fake-create-fails","id":"lc-guard-failed-and-immutable","nodePools":[{"id":"control-plane","nodeCount":1},{"id":"gpu-workers","nodeCount":2}],"tags":{"terraform-provider-k0rdent/create-token":"<token-1>"}}
+  GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-guard-failed-and-immutable -> 200
+  GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-guard-failed-and-immutable/runtime/events?limit=500 -> 200
+  GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-guard-failed-and-immutable -> 200
+  GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-guard-failed-and-immutable/runtime/events?after=lc-guard-failed-and-immutable%3A5&limit=500 -> 200
+  (repeated)
+  GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-guard-failed-and-immutable/runtime/events?limit=500&level=warn&level=error -> 200
+output:
+  planned_change k0rdent_kubernetes_cluster.test create
+  Plan: 1 to add, 0 to change, 0 to destroy.
+  warning [k0rdent_kubernetes_cluster.test] The platform failed the cluster create
+    | the platform reports the cluster as failed: reason RESERVATION_FAILED; no hosts could be reserved for the node pools, and stayed that way for 2s
+    |
+    | The platform's runtime event log records no warning or error for this operation.
+    |
+    | The platform's execution id for this operation is <execution-1>. Quote it to whoever runs the landscape.
+    |
+    | State records the cluster untainted. Nothing was deleted. The next plan replaces it if the same create operation still reads `failed`, unless `on_failed` is `keep` or the plan is adopt-only. Use a `self.state == "active"` postcondition to fail the run when the cluster isn't ready.
+  Apply complete! Resources: 1 added, 0 changed, 0 destroyed.
+state:
+  k0rdent_kubernetes_cluster.test status=""
+    adopt_only = null
+    allow_replace = null
+    api_endpoint = null
+    cluster_type = "/v1/regions/us-texas-1/compute/cluster-types/gpu-training"
+    cluster_type_resolved = null
+    create_token = null
+    description = null
+    display_name = "fake-create-fails"
+    id = "lc-guard-failed-and-immutable"
+    kubernetes_version = null
+    node_count = null
+    node_pool.control-plane.node_count = 1
+    node_pool.gpu-workers.node_count = 2
+    on_create_timeout = "keep"
+    on_destroy_busy = null
+    on_failed = null
+    project = "demo"
+    region = "us-texas-1"
+    security_groups = null
+    self_link = null
+    ssh_access = null
+    ssh_public_keys_wo = null
+    state = "failed"
+    storage_ceiling_gib = null
+    tags = null
+    tags_all = {}
+    timeouts = null
+    uid = "<uid-1>"
+    vpc = null
+    private cluster_create = {"uid":"<uid-1>","execution":"<execution-1>","completedAt":"<time-1>"}
+    private ssh_access_recorded = true
+    private ssh_key_fingerprints = {}
+    private uid = "<uid-1>"
+    identity {"id":"lc-guard-failed-and-immutable","project":"demo","region":"us-texas-1"}
+
+== terraform plan -out=failed.tfplan
+exit 0
+requests:
+  GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-guard-failed-and-immutable -> 200
+  GET /v1/regions/us-texas-1/compute/cluster-types/gpu-training/versions/<uid-2> -> 200
+  GET /v1/regions/us-texas-1/projects/demo/networking/vpcs?offset=0&limit=500&clusterId=<uid-1> -> 200
+  GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-guard-failed-and-immutable/ssh-access -> 200
+  GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-guard-failed-and-immutable -> 200
+  GET /v1/regions/global/projects?offset=0&limit=500&search=demo -> 200
+  GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-guard-failed-and-immutable -> 200
+output:
+  resource_drift k0rdent_kubernetes_cluster.test update
+  planned_change k0rdent_kubernetes_cluster.test replace cannot_update
+  Plan: 1 to add, 0 to change, 1 to destroy.
+  warning [k0rdent_kubernetes_cluster.test] The plan replaces cluster "lc-guard-failed-and-immutable" after its create failed
+    | The platform still reports the cluster `failed`: reason RESERVATION_FAILED; no hosts could be reserved for the node pools. Applying this plan deletes UID <uid-1> and creates the cluster again.
+plan:
+  k0rdent_kubernetes_cluster.test [delete create] replace_because_cannot_update replace=[["state"]]
+    unknown: api_endpoint cluster_type_resolved kubernetes_version node_count security_groups self_link state storage_ceiling_gib uid vpc
+state:
+  k0rdent_kubernetes_cluster.test status=""
+    adopt_only = null
+    allow_replace = null
+    api_endpoint = null
+    cluster_type = "/v1/regions/us-texas-1/compute/cluster-types/gpu-training"
+    cluster_type_resolved = null
+    create_token = null
+    description = null
+    display_name = "fake-create-fails"
+    id = "lc-guard-failed-and-immutable"
+    kubernetes_version = null
+    node_count = null
+    node_pool.control-plane.node_count = 1
+    node_pool.gpu-workers.node_count = 2
+    on_create_timeout = "keep"
+    on_destroy_busy = null
+    on_failed = null
+    project = "demo"
+    region = "us-texas-1"
+    security_groups = null
+    self_link = null
+    ssh_access = null
+    ssh_public_keys_wo = null
+    state = "failed"
+    storage_ceiling_gib = null
+    tags = null
+    tags_all = {}
+    timeouts = null
+    uid = "<uid-1>"
+    vpc = null
+    private cluster_create = {"uid":"<uid-1>","execution":"<execution-1>","completedAt":"<time-1>"}
+    private ssh_access_recorded = true
+    private ssh_key_fingerprints = {}
+    private uid = "<uid-1>"
+    identity {"id":"lc-guard-failed-and-immutable","project":"demo","region":"us-texas-1"}
+
+== config failed create plus a cluster type change
+
+== terraform plan -out=refused.tfplan
+exit 1
+requests:
+  GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-guard-failed-and-immutable -> 200
+  GET /v1/regions/us-texas-1/compute/cluster-types/gpu-training/versions/<uid-2> -> 200
+  GET /v1/regions/us-texas-1/projects/demo/networking/vpcs?offset=0&limit=500&clusterId=<uid-1> -> 200
+  GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-guard-failed-and-immutable/ssh-access -> 200
+  GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-guard-failed-and-immutable -> 200
+output:
+  resource_drift k0rdent_kubernetes_cluster.test update
+  Plan: 0 to add, 0 to change, 0 to destroy.
+  warning [k0rdent_kubernetes_cluster.test] The plan replaces cluster "lc-guard-failed-and-immutable" after its create failed
+    | The platform still reports the cluster `failed`: reason RESERVATION_FAILED; no hosts could be reserved for the node pools. Applying this plan deletes UID <uid-1> and creates the cluster again.
+  error [k0rdent_kubernetes_cluster.test] Changing `cluster_type` would replace this cluster
+    | `cluster_type` goes from "/v1/regions/us-texas-1/compute/cluster-types/gpu-training" to "/v1/regions/us-texas-1/compute/cluster-types/cpu-general". That cannot be done in place, so Terraform would destroy this cluster and create another. A cluster runs tenant workloads, and a replacement deletes it, its nodes and everything scheduled on them before a new, empty cluster is created.
+    |
+    | The plan is refused rather than making the replacement silently. To replace the cluster on purpose, add `allow_replace = true` to this resource and plan again. To keep it, put `cluster_type` back to its current value.
+    |
+    | If you ran `terraform destroy`: Terraform plans a refresh before every destroy as if applying, and this refusal stops that plan. Run `terraform destroy -refresh=false` to destroy from state as it is.
+plan:
+state:
+  k0rdent_kubernetes_cluster.test status=""
+    adopt_only = null
+    allow_replace = null
+    api_endpoint = null
+    cluster_type = "/v1/regions/us-texas-1/compute/cluster-types/gpu-training"
+    cluster_type_resolved = null
+    create_token = null
+    description = null
+    display_name = "fake-create-fails"
+    id = "lc-guard-failed-and-immutable"
+    kubernetes_version = null
+    node_count = null
+    node_pool.control-plane.node_count = 1
+    node_pool.gpu-workers.node_count = 2
+    on_create_timeout = "keep"
+    on_destroy_busy = null
+    on_failed = null
+    project = "demo"
+    region = "us-texas-1"
+    security_groups = null
+    self_link = null
+    ssh_access = null
+    ssh_public_keys_wo = null
+    state = "failed"
+    storage_ceiling_gib = null
+    tags = null
+    tags_all = {}
+    timeouts = null
+    uid = "<uid-1>"
+    vpc = null
+    private cluster_create = {"uid":"<uid-1>","execution":"<execution-1>","completedAt":"<time-1>"}
+    private ssh_access_recorded = true
+    private ssh_key_fingerprints = {}
+    private uid = "<uid-1>"
+    identity {"id":"lc-guard-failed-and-immutable","project":"demo","region":"us-texas-1"}
+
+== config failed create plus an opted-in type change
+
+== terraform plan -out=allowed.tfplan
+exit 0
+requests:
+  GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-guard-failed-and-immutable -> 200
+  GET /v1/regions/us-texas-1/compute/cluster-types/gpu-training/versions/<uid-2> -> 200
+  GET /v1/regions/us-texas-1/projects/demo/networking/vpcs?offset=0&limit=500&clusterId=<uid-1> -> 200
+  GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-guard-failed-and-immutable/ssh-access -> 200
+  GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-guard-failed-and-immutable -> 200
+  GET /v1/regions/global/projects?offset=0&limit=500&search=demo -> 200
+output:
+  resource_drift k0rdent_kubernetes_cluster.test update
+  planned_change k0rdent_kubernetes_cluster.test replace cannot_update
+  Plan: 1 to add, 0 to change, 1 to destroy.
+  warning [k0rdent_kubernetes_cluster.test] The plan replaces cluster "lc-guard-failed-and-immutable" after its create failed
+    | The platform still reports the cluster `failed`: reason RESERVATION_FAILED; no hosts could be reserved for the node pools. Applying this plan deletes UID <uid-1> and creates the cluster again.
+plan:
+  k0rdent_kubernetes_cluster.test [delete create] replace_because_cannot_update replace=[["state"],["cluster_type"]]
+    unknown: api_endpoint cluster_type_resolved kubernetes_version node_count security_groups self_link state storage_ceiling_gib uid vpc
+state:
+  k0rdent_kubernetes_cluster.test status=""
+    adopt_only = null
+    allow_replace = null
+    api_endpoint = null
+    cluster_type = "/v1/regions/us-texas-1/compute/cluster-types/gpu-training"
+    cluster_type_resolved = null
+    create_token = null
+    description = null
+    display_name = "fake-create-fails"
+    id = "lc-guard-failed-and-immutable"
+    kubernetes_version = null
+    node_count = null
+    node_pool.control-plane.node_count = 1
+    node_pool.gpu-workers.node_count = 2
+    on_create_timeout = "keep"
+    on_destroy_busy = null
+    on_failed = null
+    project = "demo"
+    region = "us-texas-1"
+    security_groups = null
+    self_link = null
+    ssh_access = null
+    ssh_public_keys_wo = null
+    state = "failed"
+    storage_ceiling_gib = null
+    tags = null
+    tags_all = {}
+    timeouts = null
+    uid = "<uid-1>"
+    vpc = null
+    private cluster_create = {"uid":"<uid-1>","execution":"<execution-1>","completedAt":"<time-1>"}
+    private ssh_access_recorded = true
+    private ssh_key_fingerprints = {}
+    private uid = "<uid-1>"
+    identity {"id":"lc-guard-failed-and-immutable","project":"demo","region":"us-texas-1"}

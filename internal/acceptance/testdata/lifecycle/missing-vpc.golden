@@ -1,0 +1,15 @@
+# row: busy destroy, stopped destroy, VPC gone
+
+== config ordinary lookup for a missing VPC
+
+== terraform plan -out=missing.tfplan
+exit 1
+requests:
+  GET /v1/regions/us-texas-1/projects/demo/networking/vpcs/lc-ordinary-missing -> 404
+output:
+  Plan: 0 to add, 0 to change, 0 to destroy.
+  error [data.k0rdent_vpc.missing] No such VPC
+    | No VPC named "lc-ordinary-missing" in project "demo" of region "us-texas-1". A VPC comes with a cluster or an instance group, so the owning resource may not have been applied yet. If a destroy of the cluster or instance group that owns the VPC was interrupted, `terraform destroy -refresh=false` finishes the teardown.
+plan:
+state:
+  (no state)

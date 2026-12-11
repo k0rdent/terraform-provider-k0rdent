@@ -1,0 +1,353 @@
+# row: shared initial and resumed create
+
+== config initial create through readiness
+
+== terraform apply -auto-approve
+exit 0
+requests:
+  GET /v1/regions/global/projects?offset=0&limit=500&search=demo -> 200
+  (repeated)
+  POST /v1/regions/us-texas-1/projects/demo/storage/file-stores -> 201 {"capacityGiB":1024,"consumers":[],"displayName":"fresh","id":"lc-file-store-create-and-resume-fresh","shareType":"general"}
+  GET /v1/regions/us-texas-1/projects/demo/storage/file-stores/lc-file-store-create-and-resume-fresh -> 200
+  (repeated)
+output:
+  planned_change k0rdent_file_store.test create
+  Plan: 1 to add, 0 to change, 0 to destroy.
+  Apply complete! Resources: 1 added, 0 changed, 0 destroyed.
+state:
+  k0rdent_file_store.test status=""
+    allow_replace = null
+    capacity_gib = 1024
+    consumer_status = {}
+    consumers = {}
+    description = null
+    display_name = "fresh"
+    etag = "rev-2"
+    export_locations[0].admin_only = null
+    export_locations[0].options = "vers=4.1,hard"
+    export_locations[0].path = "/exports/lc-file-store-create-and-resume-fresh"
+    export_locations[0].preferred = true
+    export_locations[0].protocol = "nfs"
+    export_locations[0].server = "10.96.0.20"
+    export_locations[1].admin_only = true
+    export_locations[1].options = null
+    export_locations[1].path = "/exports/lc-file-store-create-and-resume-fresh"
+    export_locations[1].preferred = null
+    export_locations[1].protocol = "nfs"
+    export_locations[1].server = "10.97.0.20"
+    id = "lc-file-store-create-and-resume-fresh"
+    preferred_export_location.options = "vers=4.1,hard"
+    preferred_export_location.path = "/exports/lc-file-store-create-and-resume-fresh"
+    preferred_export_location.protocol = "nfs"
+    preferred_export_location.server = "10.96.0.20"
+    project = "demo"
+    region = "us-texas-1"
+    self_link = "/v1/regions/us-texas-1/projects/demo/storage/file-stores/lc-file-store-create-and-resume-fresh"
+    share_type = "general"
+    state = "active"
+    timeouts.create = "2m"
+    timeouts.delete = null
+    timeouts.update = null
+    private uid = "<uid-1>"
+    identity {"id":"lc-file-store-create-and-resume-fresh","project":"demo","region":"us-texas-1"}
+
+== terraform destroy -auto-approve
+exit 0
+requests:
+  GET /v1/regions/us-texas-1/projects/demo/storage/file-stores/lc-file-store-create-and-resume-fresh -> 200
+  (repeated)
+  DELETE /v1/regions/us-texas-1/projects/demo/storage/file-stores/lc-file-store-create-and-resume-fresh -> 204
+  GET /v1/regions/us-texas-1/projects/demo/storage/file-stores/lc-file-store-create-and-resume-fresh -> 200
+  (repeated)
+  GET /v1/regions/us-texas-1/projects/demo/storage/file-stores/lc-file-store-create-and-resume-fresh -> 404
+output:
+  planned_change k0rdent_file_store.test delete
+  Plan: 0 to add, 0 to change, 1 to destroy.
+  Destroy complete! Resources: 1 destroyed.
+state:
+  (no managed rows)
+
+== config initial create runs out of time
+
+== terraform apply -auto-approve
+exit 1
+requests:
+  GET /v1/regions/global/projects?offset=0&limit=500&search=demo -> 200
+  (repeated)
+  POST /v1/regions/us-texas-1/projects/demo/storage/file-stores -> 201 {"capacityGiB":1024,"consumers":[],"displayName":"fake-creates-slowly","id":"lc-file-store-create-and-resume","shareType":"general"}
+  GET /v1/regions/us-texas-1/projects/demo/storage/file-stores/lc-file-store-create-and-resume -> 200
+  (repeated)
+output:
+  planned_change k0rdent_file_store.test create
+  Plan: 1 to add, 0 to change, 0 to destroy.
+  error [k0rdent_file_store.test] The file store is still being created
+    | timed out waiting for the operation to settle: waited 1s for the file store to finish provisioning, which is as long as the timeout allows. It was still `creating` at the last read. The operation may still be running on the platform: the provider never cancels one because it stopped waiting, so read the resource again before assuming it failed. Raise the resource's `timeouts` block, or `operation_timeout` in the provider block, or set K0RDENT_OPERATION_TIMEOUT, if this is normal for your landscape
+    |
+    | Nothing was cancelled or deleted. The file store is in state, and Terraform marks it tainted because its create returned this error.
+    |
+    | Next, to wait for this same file store, replacing <address> with this resource's address, such as k0rdent_file_store.example:
+    |
+    |     terraform untaint <address>
+    |     terraform apply
+    |
+    | Don't run `terraform apply` first: Terraform would plan to destroy the file store, cancelling what the platform has built so far, and create it again. If a create routinely takes this long, raise `create` in the resource's `timeouts` block before applying.
+state:
+  k0rdent_file_store.test status="tainted"
+    allow_replace = null
+    capacity_gib = 1024
+    consumer_status = null
+    consumers = {}
+    description = null
+    display_name = "fake-creates-slowly"
+    etag = null
+    export_locations = null
+    id = "lc-file-store-create-and-resume"
+    preferred_export_location = null
+    project = "demo"
+    region = "us-texas-1"
+    self_link = null
+    share_type = "general"
+    state = null
+    timeouts.create = "1s"
+    timeouts.delete = null
+    timeouts.update = null
+    private uid = "<uid-2>"
+    identity {"id":"lc-file-store-create-and-resume","project":"demo","region":"us-texas-1"}
+
+== terraform untaint k0rdent_file_store.test
+exit 0
+requests:
+output:
+state:
+  k0rdent_file_store.test status=""
+    allow_replace = null
+    capacity_gib = 1024
+    consumer_status = null
+    consumers = {}
+    description = null
+    display_name = "fake-creates-slowly"
+    etag = null
+    export_locations = null
+    id = "lc-file-store-create-and-resume"
+    preferred_export_location = null
+    project = "demo"
+    region = "us-texas-1"
+    self_link = null
+    share_type = "general"
+    state = null
+    timeouts.create = "1s"
+    timeouts.delete = null
+    timeouts.update = null
+    private uid = "<uid-2>"
+    identity {"id":"lc-file-store-create-and-resume","project":"demo","region":"us-texas-1"}
+
+== terraform plan -out=short-resume.tfplan
+exit 0
+requests:
+  GET /v1/regions/us-texas-1/projects/demo/storage/file-stores/lc-file-store-create-and-resume -> 200
+output:
+  resource_drift k0rdent_file_store.test update
+  planned_change k0rdent_file_store.test update
+  Plan: 0 to add, 1 to change, 0 to destroy.
+plan:
+  k0rdent_file_store.test [update]  replace=null
+    unknown: preferred_export_location state
+state:
+  k0rdent_file_store.test status=""
+    allow_replace = null
+    capacity_gib = 1024
+    consumer_status = null
+    consumers = {}
+    description = null
+    display_name = "fake-creates-slowly"
+    etag = null
+    export_locations = null
+    id = "lc-file-store-create-and-resume"
+    preferred_export_location = null
+    project = "demo"
+    region = "us-texas-1"
+    self_link = null
+    share_type = "general"
+    state = null
+    timeouts.create = "1s"
+    timeouts.delete = null
+    timeouts.update = null
+    private uid = "<uid-2>"
+    identity {"id":"lc-file-store-create-and-resume","project":"demo","region":"us-texas-1"}
+
+== terraform apply short-resume.tfplan
+exit 1
+requests:
+  GET /v1/regions/us-texas-1/projects/demo/storage/file-stores/lc-file-store-create-and-resume -> 200
+  (repeated)
+output:
+  planned_change k0rdent_file_store.test update
+  error [k0rdent_file_store.test] The file store is still being created
+    | timed out waiting for the operation to settle: waited 1s for the file store to finish provisioning, which is as long as the timeout allows. It was still `creating` at the last read. The operation may still be running on the platform: the provider never cancels one because it stopped waiting, so read the resource again before assuming it failed. Raise the resource's `timeouts` block, or `operation_timeout` in the provider block, or set K0RDENT_OPERATION_TIMEOUT, if this is normal for your landscape
+    |
+    | Nothing was cancelled or deleted, and the file store stays in state. Next, run `terraform apply` again to keep waiting for it. If a create routinely takes this long, raise `create` in the resource's `timeouts` block before applying.
+state:
+  k0rdent_file_store.test status=""
+    allow_replace = null
+    capacity_gib = 1024
+    consumer_status = {}
+    consumers = {}
+    description = null
+    display_name = "fake-creates-slowly"
+    etag = "rev-1"
+    export_locations = []
+    id = "lc-file-store-create-and-resume"
+    preferred_export_location = null
+    project = "demo"
+    region = "us-texas-1"
+    self_link = "/v1/regions/us-texas-1/projects/demo/storage/file-stores/lc-file-store-create-and-resume"
+    share_type = "general"
+    state = "creating"
+    timeouts.create = "1s"
+    timeouts.delete = null
+    timeouts.update = null
+    private uid = "<uid-2>"
+    identity {"id":"lc-file-store-create-and-resume","project":"demo","region":"us-texas-1"}
+
+== config wait for the same object with a longer create budget
+
+== terraform plan -out=resume.tfplan
+exit 0
+requests:
+  GET /v1/regions/us-texas-1/projects/demo/storage/file-stores/lc-file-store-create-and-resume -> 200
+output:
+  planned_change k0rdent_file_store.test update
+  Plan: 0 to add, 1 to change, 0 to destroy.
+plan:
+  k0rdent_file_store.test [update]  replace=null
+    unknown: consumer_status export_locations preferred_export_location state
+state:
+  k0rdent_file_store.test status=""
+    allow_replace = null
+    capacity_gib = 1024
+    consumer_status = {}
+    consumers = {}
+    description = null
+    display_name = "fake-creates-slowly"
+    etag = "rev-1"
+    export_locations = []
+    id = "lc-file-store-create-and-resume"
+    preferred_export_location = null
+    project = "demo"
+    region = "us-texas-1"
+    self_link = "/v1/regions/us-texas-1/projects/demo/storage/file-stores/lc-file-store-create-and-resume"
+    share_type = "general"
+    state = "creating"
+    timeouts.create = "1s"
+    timeouts.delete = null
+    timeouts.update = null
+    private uid = "<uid-2>"
+    identity {"id":"lc-file-store-create-and-resume","project":"demo","region":"us-texas-1"}
+
+== terraform apply resume.tfplan
+exit 0
+requests:
+  GET /v1/regions/us-texas-1/projects/demo/storage/file-stores/lc-file-store-create-and-resume -> 200
+  (repeated)
+output:
+  planned_change k0rdent_file_store.test update
+  Apply complete! Resources: 0 added, 1 changed, 0 destroyed.
+state:
+  k0rdent_file_store.test status=""
+    allow_replace = null
+    capacity_gib = 1024
+    consumer_status = {}
+    consumers = {}
+    description = null
+    display_name = "fake-creates-slowly"
+    etag = "rev-1"
+    export_locations[0].admin_only = null
+    export_locations[0].options = "vers=4.1,hard"
+    export_locations[0].path = "/exports/lc-file-store-create-and-resume"
+    export_locations[0].preferred = true
+    export_locations[0].protocol = "nfs"
+    export_locations[0].server = "10.96.0.20"
+    export_locations[1].admin_only = true
+    export_locations[1].options = null
+    export_locations[1].path = "/exports/lc-file-store-create-and-resume"
+    export_locations[1].preferred = null
+    export_locations[1].protocol = "nfs"
+    export_locations[1].server = "10.97.0.20"
+    id = "lc-file-store-create-and-resume"
+    preferred_export_location.options = "vers=4.1,hard"
+    preferred_export_location.path = "/exports/lc-file-store-create-and-resume"
+    preferred_export_location.protocol = "nfs"
+    preferred_export_location.server = "10.96.0.20"
+    project = "demo"
+    region = "us-texas-1"
+    self_link = "/v1/regions/us-texas-1/projects/demo/storage/file-stores/lc-file-store-create-and-resume"
+    share_type = "general"
+    state = "active"
+    timeouts.create = "2m"
+    timeouts.delete = null
+    timeouts.update = null
+    private uid = "<uid-2>"
+    identity {"id":"lc-file-store-create-and-resume","project":"demo","region":"us-texas-1"}
+
+== terraform plan -detailed-exitcode -out=clean.tfplan
+exit 0
+requests:
+  GET /v1/regions/us-texas-1/projects/demo/storage/file-stores/lc-file-store-create-and-resume -> 200
+output:
+  resource_drift k0rdent_file_store.test update
+  Plan: 0 to add, 0 to change, 0 to destroy.
+plan:
+  k0rdent_file_store.test [no-op]  replace=null
+    unknown:
+state:
+  k0rdent_file_store.test status=""
+    allow_replace = null
+    capacity_gib = 1024
+    consumer_status = {}
+    consumers = {}
+    description = null
+    display_name = "fake-creates-slowly"
+    etag = "rev-1"
+    export_locations[0].admin_only = null
+    export_locations[0].options = "vers=4.1,hard"
+    export_locations[0].path = "/exports/lc-file-store-create-and-resume"
+    export_locations[0].preferred = true
+    export_locations[0].protocol = "nfs"
+    export_locations[0].server = "10.96.0.20"
+    export_locations[1].admin_only = true
+    export_locations[1].options = null
+    export_locations[1].path = "/exports/lc-file-store-create-and-resume"
+    export_locations[1].preferred = null
+    export_locations[1].protocol = "nfs"
+    export_locations[1].server = "10.97.0.20"
+    id = "lc-file-store-create-and-resume"
+    preferred_export_location.options = "vers=4.1,hard"
+    preferred_export_location.path = "/exports/lc-file-store-create-and-resume"
+    preferred_export_location.protocol = "nfs"
+    preferred_export_location.server = "10.96.0.20"
+    project = "demo"
+    region = "us-texas-1"
+    self_link = "/v1/regions/us-texas-1/projects/demo/storage/file-stores/lc-file-store-create-and-resume"
+    share_type = "general"
+    state = "active"
+    timeouts.create = "2m"
+    timeouts.delete = null
+    timeouts.update = null
+    private uid = "<uid-2>"
+    identity {"id":"lc-file-store-create-and-resume","project":"demo","region":"us-texas-1"}
+
+== terraform destroy -auto-approve
+exit 0
+requests:
+  GET /v1/regions/us-texas-1/projects/demo/storage/file-stores/lc-file-store-create-and-resume -> 200
+  (repeated)
+  DELETE /v1/regions/us-texas-1/projects/demo/storage/file-stores/lc-file-store-create-and-resume -> 204
+  GET /v1/regions/us-texas-1/projects/demo/storage/file-stores/lc-file-store-create-and-resume -> 200
+  (repeated)
+  GET /v1/regions/us-texas-1/projects/demo/storage/file-stores/lc-file-store-create-and-resume -> 404
+output:
+  planned_change k0rdent_file_store.test delete
+  Plan: 0 to add, 0 to change, 1 to destroy.
+  Destroy complete! Resources: 1 destroyed.
+state:
+  (no managed rows)

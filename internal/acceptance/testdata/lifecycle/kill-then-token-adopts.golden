@@ -1,0 +1,157 @@
+# row: keep timeout, interrupt with token, hard kill
+
+== config durable token, first event read held
+
+== terraform apply -auto-approve
+exit -1
+requests:
+  GET /v1/regions/global/projects?offset=0&limit=500&search=demo -> 200
+  GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-kill-token -> 404
+  (repeated)
+  POST /v1/regions/us-texas-1/projects/demo/compute/clusters -> 201 {"clusterType":"/v1/regions/us-texas-1/compute/cluster-types/gpu-training","displayName":"fake-creates-slowly","id":"lc-kill-token","nodePools":[{"id":"control-plane","nodeCount":1},{"id":"gpu-workers","nodeCount":2}],"tags":{"terraform-provider-k0rdent/create-token":"lc-kill-token"}}
+  GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-kill-token -> 200
+  GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-kill-token/runtime/events?limit=500 -> held
+output:
+  planned_change k0rdent_kubernetes_cluster.test create
+  Plan: 1 to add, 0 to change, 0 to destroy.
+state:
+  (no state)
+
+== config wrong token, original scope
+
+== terraform apply -auto-approve
+exit 1
+requests:
+  GET /v1/regions/global/projects?offset=0&limit=500&search=demo -> 200
+  GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-kill-token -> 200
+  (repeated)
+  POST /v1/regions/us-texas-1/projects/demo/compute/clusters -> 409 {"clusterType":"/v1/regions/us-texas-1/compute/cluster-types/gpu-training","displayName":"fake-creates-slowly","id":"lc-kill-token","nodePools":[{"id":"control-plane","nodeCount":1},{"id":"gpu-workers","nodeCount":2}],"tags":{"terraform-provider-k0rdent/create-token":"wrong-trace-token"}}
+  GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-kill-token -> 200
+output:
+  planned_change k0rdent_kubernetes_cluster.test create
+  Plan: 1 to add, 0 to change, 0 to destroy.
+  warning [k0rdent_kubernetes_cluster.test] Cluster "lc-kill-token" has a different create token
+    | If this plan lists a create for it, applying refuses to adopt it. If it lists a replace, applying deletes the cluster first. Only apply a replacement if that's what you intend.
+  warning [k0rdent_kubernetes_cluster.test] Cluster "lc-kill-token" has a different create token
+    | If this plan lists a create for it, applying refuses to adopt it. If it lists a replace, applying deletes the cluster first. Only apply a replacement if that's what you intend.
+  error [k0rdent_kubernetes_cluster.test] A cluster named "lc-kill-token" already exists
+    | The create for cluster "lc-kill-token" answered 409. Reading it back found one this apply cannot show it created, since its create token does not exactly match the `create_token` this configuration supplied, so it is not taken over. It carries this provider's create token from another apply, so a Terraform apply made it. Most often that's an apply stopped before it could save state, such as a killed process or a lost CI runner. Another configuration that uses the same `id` leaves one too, and so does a project deleted and created again with the same id, since the platform keeps what a deleted project held and lists it under the new one.
+    |
+    | To recover a run interrupted while creating this cluster, pass the same `create_token` it used, with the same `id`, `region`, and `project`. Otherwise choose another `id`.
+    |
+    | The platform answered 409 Conflict.
+    |
+    | a cluster named lc-kill-token already exists
+    |
+    | Reason: ALREADY_EXISTS
+    |
+    | Request id: fake-request-id
+state:
+  (no managed rows)
+
+== config correct token, wrong project
+
+== terraform apply -auto-approve
+exit 1
+requests:
+  GET /v1/regions/global/projects?offset=0&limit=500&search=example -> 200
+  GET /v1/regions/us-texas-1/projects/example/compute/clusters/lc-kill-token -> 404
+output:
+  error [k0rdent_kubernetes_cluster.test] No cluster to adopt
+    | No cluster "lc-kill-token" exists in the configured region and project. Nothing was created or recorded. Use `k0rdent_kubernetes_clusters` for the resource's `for_each` so absence plans no instance. See the recovery guide.
+state:
+  (no managed rows)
+
+== config correct token and scope
+
+== terraform plan -out=claim.tfplan
+exit 0
+requests:
+  GET /v1/regions/global/projects?offset=0&limit=500&search=demo -> 200
+  GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-kill-token -> 200
+output:
+  planned_change k0rdent_kubernetes_cluster.test create
+  Plan: 1 to add, 0 to change, 0 to destroy.
+  warning [k0rdent_kubernetes_cluster.test] The cluster "lc-kill-token" matches the configured create token
+    | The platform reports cluster "lc-kill-token" as `active`. Its create token equals the `create_token` this configuration supplied. If this plan lists a create for it, applying sends a create request. If the platform answers 409 and the token still matches, the provider adopts the cluster, records its UID and waits for it. An already failed cluster requires `on_create_timeout = "keep"`. If it lists a replace, applying starts with a delete of the cluster held in state. If the delete succeeds, it sends a create request.
+plan:
+  k0rdent_kubernetes_cluster.test [create]  replace=null
+    unknown: api_endpoint cluster_type_resolved kubernetes_version node_count security_groups self_link state storage_ceiling_gib uid vpc
+state:
+  (no managed rows)
+
+== terraform apply claim.tfplan
+exit 0
+requests:
+  GET /v1/regions/global/projects?offset=0&limit=500&search=demo -> 200
+  GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-kill-token -> 200
+  POST /v1/regions/us-texas-1/projects/demo/compute/clusters -> 409 {"clusterType":"/v1/regions/us-texas-1/compute/cluster-types/gpu-training","displayName":"fake-creates-slowly","id":"lc-kill-token","nodePools":[{"id":"control-plane","nodeCount":1},{"id":"gpu-workers","nodeCount":2}],"tags":{"terraform-provider-k0rdent/create-token":"lc-kill-token"}}
+  GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-kill-token -> 200
+  (repeated)
+  GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-kill-token/runtime/events?limit=500 -> 200
+  GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-kill-token -> 200
+  GET /v1/regions/us-texas-1/compute/cluster-types/gpu-training/versions/<uid-1> -> 200
+  GET /v1/regions/us-texas-1/projects/demo/networking/vpcs?offset=0&limit=500&clusterId=<uid-2> -> 200
+  GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-kill-token/ssh-access -> 200
+output:
+  planned_change k0rdent_kubernetes_cluster.test create
+  warning [k0rdent_kubernetes_cluster.test] The cluster "lc-kill-token" matches the configured create token
+    | The platform reports cluster "lc-kill-token" as `active`. Its create token equals the `create_token` this configuration supplied. If this plan lists a create for it, applying sends a create request. If the platform answers 409 and the token still matches, the provider adopts the cluster, records its UID and waits for it. An already failed cluster requires `on_create_timeout = "keep"`. If it lists a replace, applying starts with a delete of the cluster held in state. If the delete succeeds, it sends a create request.
+  warning [k0rdent_kubernetes_cluster.test] The cluster was created, though the create did not say so
+    | The create for cluster "lc-kill-token" answered 409. Reading it back found it, and its create token matches the one this apply sent, so this apply carries on with it rather than creating another.
+  Apply complete! Resources: 1 added, 0 changed, 0 destroyed.
+state:
+  k0rdent_kubernetes_cluster.test status=""
+    adopt_only = null
+    allow_replace = null
+    api_endpoint = "https://lc-kill-token.us-texas-1.k8s.example.invalid:6443"
+    cluster_type = "/v1/regions/us-texas-1/compute/cluster-types/gpu-training"
+    cluster_type_resolved = "/v1/regions/us-texas-1/compute/cluster-types/gpu-training/versions/<uid-1>"
+    create_token = null
+    description = null
+    display_name = "fake-creates-slowly"
+    id = "lc-kill-token"
+    kubernetes_version = "v1.35.1+k0s.0"
+    node_count = 3
+    node_pool.control-plane.node_count = 1
+    node_pool.gpu-workers.node_count = 2
+    on_create_timeout = "keep"
+    on_destroy_busy = null
+    on_failed = null
+    project = "demo"
+    region = "us-texas-1"
+    security_groups = []
+    self_link = "/v1/regions/us-texas-1/projects/demo/compute/clusters/lc-kill-token"
+    ssh_access = null
+    ssh_public_keys_wo = null
+    state = "active"
+    storage_ceiling_gib = null
+    tags = null
+    tags_all = {}
+    timeouts = null
+    uid = "<uid-2>"
+    vpc = "vpc-lc-kill-token"
+    private cluster_create = {"uid":"<uid-2>","tokenSent":true,"tagDigest":"<digest-1>"}
+    private ssh_access_recorded = true
+    private ssh_key_fingerprints = {}
+    private uid = "<uid-2>"
+    identity {"id":"lc-kill-token","project":"demo","region":"us-texas-1"}
+
+== terraform destroy -auto-approve
+exit 0
+requests:
+  GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-kill-token -> 200
+  GET /v1/regions/us-texas-1/projects/demo/networking/vpcs?offset=0&limit=500&clusterId=<uid-2> -> 200
+  GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-kill-token/ssh-access -> 200
+  GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-kill-token -> 200
+  DELETE /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-kill-token -> 204
+  GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-kill-token -> 200
+  GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-kill-token/runtime/events?limit=500 -> 200
+  GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-kill-token -> 404
+  GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-kill-token/runtime/events?after=lc-kill-token%3A3&limit=500 -> 404
+output:
+  planned_change k0rdent_kubernetes_cluster.test delete
+  Plan: 0 to add, 0 to change, 1 to destroy.
+  Destroy complete! Resources: 1 destroyed.
+state:
+  (no managed rows)
