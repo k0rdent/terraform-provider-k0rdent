@@ -2,12 +2,14 @@ package provider
 
 import (
 	"context"
+	"fmt"
 	"go/ast"
 	"go/parser"
 	"go/token"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -38,6 +40,9 @@ func TestAnUpdateThatFindsTheObjectGoneSaysSo(t *testing.T) {
 			got := run.apply(context.Background(), created.state, update)
 			containsAll(t, "the update's error", strings.Join(diagnosticErrors(got.diags), "\n"),
 				"The "+kind+" disappeared during the update", "after the change answered 404")
+			if !got.state.Equal(created.state) {
+				t.Errorf("state after the missing-object update = %v, want the complete created state %v", got.state, created.state)
+			}
 		})
 	}
 }
@@ -209,6 +214,130 @@ func TestVPCBindingUpdateChecksTheHeldUID(t *testing.T) {
 	}
 }
 
+func TestVPCBindingKeepsHeldUID(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		changes bool
+	}{
+		{"identity changes between attempts", true},
+		{"acceptance names another UID", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			server, posts := bindingUIDServer(t, tc.changes)
+			r := &vpcSecurityGroupsResource{meta: testClusterMeta(t, server.URL, time.Minute)}
+			raw, schema := testValue(t, r, bindingValues("v1", "original"))
+			plan, _ := testValue(t, r, bindingValues("v1", "planned"))
+			state := tfsdk.State{Raw: raw, Schema: schema.Schema}
+			req := resource.UpdateRequest{State: state, Plan: tfsdk.Plan{Raw: plan, Schema: schema.Schema}}
+			freshPrivate(t, &req.Private, nil)
+			if d := recordUID(t.Context(), req.Private, heldUpdateUID); d.HasError() {
+				t.Fatal(d)
+			}
+			resp := resource.UpdateResponse{State: state, Private: req.Private}
+			r.Update(t.Context(), req, &resp)
+			if got := heldUID(t.Context(), resp.Private); got != heldUpdateUID || posts.Load() != 1 ||
+				!resp.Diagnostics.HasError() || !strings.Contains(diagText(resp.Diagnostics), otherUpdateUID) {
+				t.Fatalf("POSTs = %d, held UID = %q, diagnostics = %s", posts.Load(), got, diagText(resp.Diagnostics))
+			}
+			if !resp.State.Raw.Equal(raw) {
+				t.Fatal("the update overwrote the binding state despite an unresolved identity")
+			}
+		})
+	}
+}
+
+func TestConflictingReceiptKeepsVPC(t *testing.T) {
+	for _, tc := range []struct{ name, liveUID, diagnostic string }{
+		{"held UID still visible", heldUpdateUID, "Left the VPC binding after a newer write"},
+		{"replacement UID visible", otherUpdateUID, "is another VPC now"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			checkConflictThenDestroy(t, tc.liveUID, tc.diagnostic)
+		})
+	}
+}
+
+func checkConflictThenDestroy(t *testing.T, liveUID, diagnostic string) {
+	t.Helper()
+	var writes atomic.Int32
+	plat := &bindingServer{t: t, groups: []string{"original", "floor"}, uid: heldUpdateUID}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if req.Method == http.MethodPost || req.Method == http.MethodDelete {
+			if writes.Add(1) == 1 {
+				w.WriteHeader(http.StatusAccepted)
+				fmt.Fprintf(w, `{"id":"v1","state":"active","uid":%q,"securityGroups":["planned"]}`, otherUpdateUID)
+				return
+			}
+		}
+		if strings.HasSuffix(req.URL.Path, "/security-groups") {
+			fmt.Fprintf(w, `{"securityGroups":[{"id":"default","ownerKind":"vpc","ownerId":%q}],"totalCount":1}`, liveUID)
+			return
+		}
+		plat.ServeHTTP(w, req)
+	}))
+	t.Cleanup(server.Close)
+
+	r := &vpcSecurityGroupsResource{meta: testClusterMeta(t, server.URL, time.Minute)}
+	raw, schema := testValue(t, r, bindingValues("v1", "original", "floor"))
+	plan, _ := testValue(t, r, bindingValues("v1", "planned"))
+	state := tfsdk.State{Raw: raw, Schema: schema.Schema}
+	req := resource.UpdateRequest{State: state, Plan: tfsdk.Plan{Raw: plan, Schema: schema.Schema}}
+	freshPrivate(t, &req.Private, nil)
+	if d := recordUID(t.Context(), req.Private, heldUpdateUID); d.HasError() {
+		t.Fatal(d)
+	}
+	updated := resource.UpdateResponse{State: state, Private: req.Private}
+	r.Update(t.Context(), req, &updated)
+	if !updated.Diagnostics.HasError() || !strings.Contains(diagText(updated.Diagnostics), otherUpdateUID) ||
+		!updated.State.Raw.Equal(raw) || heldUID(t.Context(), updated.Private) != heldUpdateUID || writes.Load() != 1 {
+		t.Fatalf("the update did not reject the conflicting receipt and keep its state: %v", updated.Diagnostics)
+	}
+
+	plat.mu.Lock()
+	plat.uid = liveUID
+	plat.mu.Unlock()
+	var destroyed resource.DeleteResponse
+	r.Delete(t.Context(), resource.DeleteRequest{State: updated.State, Private: updated.Private}, &destroyed)
+	if got := writes.Load(); got != 1 {
+		t.Errorf("destroy sent %d additional writes after a conflicting receipt, want none", got-1)
+	}
+	if destroyed.Diagnostics.HasError() || !strings.Contains(diagText(destroyed.Diagnostics), diagnostic) {
+		t.Errorf("destroy diagnostics = %v, want %q", destroyed.Diagnostics, diagnostic)
+	}
+}
+
+func bindingUIDServer(t *testing.T, changes bool) (*httptest.Server, *atomic.Int32) {
+	t.Helper()
+	var posts atomic.Int32
+	platform := &bindingServer{t: t, groups: []string{"original"}, uid: heldUpdateUID}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		if req.Method != http.MethodPost {
+			if changes && posts.Load() != 0 {
+				w.Header().Set("Content-Type", "application/json")
+				fmt.Fprintf(w, `{"id":"v1","state":"active","uid":%q,"securityGroups":["original"]}`, otherUpdateUID)
+				return
+			}
+			platform.ServeHTTP(w, req)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		if posts.Add(1) > 1 {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		if changes {
+			w.WriteHeader(http.StatusConflict)
+			fmt.Fprint(w, `{"error":{"code":409,"message":"binding is busy","reason":"CONFLICT_IN_USE"}}`)
+			return
+		}
+		w.WriteHeader(http.StatusAccepted)
+		fmt.Fprintf(w, `{"id":"v1","state":"active","uid":%q,"securityGroups":["planned"]}`, otherUpdateUID)
+	}))
+	t.Cleanup(server.Close)
+	return server, &posts
+}
+
 func checkVPCBindingUpdateUID(t *testing.T, tc updateUIDCase) {
 	t.Helper()
 	posts := 0
@@ -252,6 +381,50 @@ func checkUpdateUIDResult(t *testing.T, diags any, writes int, tc updateUIDCase)
 		t.Errorf("writes = %d, want none when the preflight refuses", writes)
 	}
 	containsAll(t, "the update's identity error", text, tc.want...)
+}
+
+func TestSecurityGroupDeleteConflictSurvivesFollowUpReadFailure(t *testing.T) {
+	var c deleteUIDCase
+	for _, each := range deleteUIDCases() {
+		if each.suffix == securityGroupResourceSuffix {
+			c = each
+		}
+	}
+	t.Run("immediate", func(t *testing.T) { checkSecurityGroupDeleteConflict(t, c, 2) })
+	t.Run("while busy", func(t *testing.T) { checkSecurityGroupDeleteConflict(t, c, 3) })
+}
+
+func checkSecurityGroupDeleteConflict(t *testing.T, c deleteUIDCase, failureRead int) {
+	t.Helper()
+	read := func(_, reads int) deleteView {
+		switch {
+		case reads == 1:
+			return deleteView{uid: heldDeleteUID, state: "active"}
+		case reads < failureRead:
+			return deleteView{uid: heldDeleteUID, state: c.busy}
+		default:
+			return deleteView{fails: true}
+		}
+	}
+	run := c.destroy(t, read, always(http.StatusConflict))
+	run.api.mu.Lock()
+	reads := run.api.reads
+	run.api.mu.Unlock()
+	if reads != failureRead {
+		t.Errorf("made %d object reads, want %d", reads, failureRead)
+	}
+	run.checkKeptSaying(t, 1, "409 Conflict", "CONFLICT_IN_USE")
+	if text := strings.Join(diagnosticErrors(run.resp.Diagnostics), "\n"); strings.Contains(text, "Could not read") {
+		t.Errorf("the follow-up GET hid the conflict: %s", text)
+	}
+	var warnings []string
+	for _, d := range run.resp.Diagnostics {
+		if d.Severity == tfprotov6.DiagnosticSeverityWarning {
+			warnings = append(warnings, d.Summary+": "+d.Detail)
+		}
+	}
+	containsAll(t, "security-group refusal warnings", strings.Join(warnings, "\n"),
+		"What is holding this security group: Detach it", "cluster c1 (active)")
 }
 
 // A delete the platform refuses with a 409 is reported, and the kind then adds

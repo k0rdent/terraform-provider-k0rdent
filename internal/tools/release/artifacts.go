@@ -21,6 +21,7 @@ import (
 )
 
 const providerName = "terraform-provider-k0rdent"
+const maxProviderBinarySize = 512 << 20
 
 type releasePlatform struct {
 	name, binarySuffix string
@@ -138,9 +139,28 @@ func verifyArchive(dist *os.Root, name, binary string) error {
 	}
 	var binaries []string
 	for _, f := range zr.File {
-		if providerBinary.MatchString(f.Name) {
-			binaries = append(binaries, f.Name)
+		if !providerBinary.MatchString(f.Name) {
+			continue
 		}
+		if !f.Mode().IsRegular() || f.UncompressedSize64 == 0 {
+			return fmt.Errorf("%s: %s is not a regular nonempty file", name, f.Name)
+		}
+		if f.UncompressedSize64 > maxProviderBinarySize {
+			return fmt.Errorf("%s: %s declares %d uncompressed bytes, over the %d-byte limit", name, f.Name, f.UncompressedSize64, maxProviderBinarySize)
+		}
+		provider, err := f.Open()
+		if err != nil {
+			return fmt.Errorf("%s: open %s: %w", name, f.Name, err)
+		}
+		read, readErr := io.Copy(io.Discard, io.LimitReader(provider, maxProviderBinarySize+1))
+		closeErr := provider.Close()
+		if read > maxProviderBinarySize {
+			readErr = fmt.Errorf("provider exceeds the %d-byte limit", maxProviderBinarySize)
+		}
+		if err := errors.Join(readErr, closeErr); err != nil {
+			return fmt.Errorf("%s: read %s: %w", name, f.Name, err)
+		}
+		binaries = append(binaries, f.Name)
 	}
 	if !slices.Equal(binaries, []string{binary}) {
 		return fmt.Errorf("%s does not contain %s", name, binary)

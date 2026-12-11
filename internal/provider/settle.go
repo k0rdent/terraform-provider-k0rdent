@@ -216,6 +216,7 @@ type deleteTarget[T any] struct {
 	identity deleteIdentity
 	read     stateRead[T]
 	uid      func(T) string
+	same     func(T) error
 	deleting func(T) bool
 }
 
@@ -226,20 +227,29 @@ var (
 
 func (d deleteTarget[T]) current(ctx context.Context) (*T, bool, error) {
 	body, gone, err := readWhileDeleting(ctx, d.read)
-	if d.identity.uid == "" || d.uid == nil || gone || err != nil {
+	if gone || err != nil {
 		return body, gone, err
 	}
-	if body == nil {
-		return nil, false, d.identity.check(d.kind, "")
+	if d.identity.uid != "" {
+		if body == nil {
+			return nil, false, d.identity.check(d.kind, "")
+		}
+		if d.uid != nil {
+			if err := d.identity.check(d.kind, d.uid(*body)); err != nil {
+				return nil, false, err
+			}
+		}
 	}
-	if err := d.identity.check(d.kind, d.uid(*body)); err != nil {
-		return nil, false, err
+	if body != nil && d.same != nil {
+		if err := d.same(*body); err != nil {
+			return nil, false, err
+		}
 	}
 	return body, false, nil
 }
 
 func (d deleteTarget[T]) verify(ctx context.Context) error {
-	if d.identity.uid == "" {
+	if d.identity.uid == "" && d.same == nil {
 		return nil
 	}
 	_, gone, err := d.current(ctx)
@@ -263,14 +273,14 @@ func (d deleteTarget[T]) confirmDelete(ctx context.Context) error {
 }
 
 func (d deleteTarget[T]) withConfirmation(ctx context.Context) context.Context {
-	if d.identity.uid == "" {
+	if d.identity.uid == "" && d.same == nil {
 		return ctx
 	}
 	return confirmBeforeResend(ctx, d.verify)
 }
 
 func (d deleteTarget[T]) withDeleteConfirmation(ctx context.Context) context.Context {
-	if d.identity.uid == "" {
+	if d.identity.uid == "" && d.same == nil {
 		return ctx
 	}
 	return confirmBeforeAnyResend(ctx, d.confirmDelete)
@@ -356,11 +366,16 @@ func addUnansweredDelete(diags *diag.Diagnostics, kind string, answer error) {
 		if stopped.status == http.StatusTooManyRequests {
 			outcome = "The platform turned the delete away with 429 Too Many Requests before running it, " +
 				"and the read before sending it again failed, so nothing was deleted"
+			if stopped.earlier != "" {
+				outcome = "The platform turned the latest delete away with 429 Too Many Requests before running it, " +
+					"but an earlier delete's answer was lost, so the destroy cannot say whether anything was deleted"
+			}
 		}
+	} else if !errors.Is(answer, k0rdent.ErrTokenMint) && gatewayOrDrop(nil, answer) {
+		answer = requestIncompleteError{answer}
 	}
-	addAdvisedError(diags, "Could not delete the "+kind, fmt.Sprintf("%s, and the %s stays in state. Next: run "+
-		"`terraform destroy` again. It reads the %s first, waits for a delete already under way, and sends one "+
-		"only if none is.", outcome, kind, kind), answer)
+	advice := fmt.Sprintf("%s, and the %s stays in state. %s", outcome, kind, deleteCommandAdvice)
+	addAdvisedError(diags, "Could not delete the "+kind, advice, answer)
 }
 
 type deleteStart int
@@ -569,7 +584,7 @@ func (k stateKind[T]) reportBusyWait(diags *diag.Diagnostics, err error) {
 		"and the %s stays in state. Next: run `terraform destroy` again, which waits for the same operation "+
 		"and then deletes the %s.", k.name, orList(k.busy), k.name, k.name)
 	if !waitInterrupted(err) {
-		advice += raiseDeleteTimeoutAdvice("the operation", k.name)
+		advice += raiseDeleteTimeoutAdvice("the operation", k.name) + taintedDeleteRetry(k.name)
 	}
 	addAdvisedError(diags, summary, advice, err)
 }
@@ -584,8 +599,7 @@ func (k stateKind[T]) reportStoppedBeforeWait(ctx context.Context, cfg waitConfi
 		interrupted: !errors.Is(ctx.Err(), context.DeadlineExceeded),
 	}
 	advice := fmt.Sprintf("The destroy stopped before the platform answered it, so the %s may or may not "+
-		"be deleting, and it stays in state. Next: run `terraform destroy` again. It reads the %s first, "+
-		"waits for a delete already under way, and sends one only if none is.", k.name, k.name)
+		"be deleting, and it stays in state. %s", k.name, deleteCommandAdvice)
 	if !err.interrupted {
 		advice += raiseDeleteTimeoutAdvice("a delete", k.name)
 	}
@@ -601,7 +615,11 @@ func raiseDeleteTimeoutAdvice(what, kind string) string {
 	return fmt.Sprintf(" If %s routinely takes this long, raise `delete` in the resource's `timeouts` "+
 		"block and apply before destroying, since a destroy reads its timeout from state. That doesn't work "+
 		"for a tainted %s: apply replaces it, and the destroy half of that replacement still reads the old "+
-		"timeout. Run `terraform destroy` again instead, which waits once more.", what, kind)
+		"timeout.", what, kind)
+}
+
+func taintedDeleteRetry(kind string) string {
+	return fmt.Sprintf(" For a tainted %s, run the same command again, using a fresh plan if you applied a saved plan.", kind)
 }
 
 func refusedInUse(resp *http.Response, body []byte) bool {
@@ -722,7 +740,7 @@ func addDeleteWaitError(diags *diag.Diagnostics, kind, resourceName, summary str
 		"Next: run `terraform destroy` again. It reads the %s first and waits for this same delete "+
 		"rather than sending another.", kind, kind)
 	if !waitInterrupted(err) {
-		advice += raiseDeleteTimeoutAdvice("a delete", kind)
+		advice += raiseDeleteTimeoutAdvice("a delete", kind) + taintedDeleteRetry(kind)
 	}
 	addAdvisedError(diags, summary, advice, err)
 }

@@ -491,6 +491,40 @@ func TestAnUnknownSecretVersionPlans(t *testing.T) {
 	}
 }
 
+func TestWebhookLostDeleteThenFailureSaysSo(t *testing.T) {
+	deletes := 0
+	answers := []int{http.StatusBadGateway, http.StatusInternalServerError}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodDelete {
+			status := answers[min(deletes, len(answers)-1)]
+			deletes++
+			writeTestError(t, w, status, "delete answer")
+			return
+		}
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	t.Cleanup(server.Close)
+	client, err := k0rdent.New(server.URL, k0rdent.WithTransport(noWaitRetry(testTransport(t))))
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := &webhookSubscriptionResource{meta: testClusterMeta(t, server.URL, time.Minute)}
+	r.meta.Client = client
+	raw, s := testValue(t, r, map[string]tftypes.Value{
+		"id": str(testSubscriptionID), "url": str("https://hooks.example.test/x"),
+	})
+	state := tfsdk.State{Raw: raw, Schema: s.Schema}
+	resp := resource.DeleteResponse{State: state}
+	r.Delete(context.Background(), resource.DeleteRequest{State: state}, &resp)
+	text := diagText(resp.Diagnostics)
+	if deletes != 2 {
+		t.Errorf("DELETEs = %d, want 2 with the lost-delete diagnostic:\n%s", deletes, text)
+	}
+	if got, want := lastDiagnosticParagraph(text), lostDeleteAdvice("webhook subscription"); got != want {
+		t.Errorf("lost-delete advice = %q, want %q", got, want)
+	}
+}
+
 func TestWebhookURLValidationNeverEchoesUserinfo(t *testing.T) {
 	for _, tc := range []struct {
 		raw, wantSummary string
@@ -643,6 +677,7 @@ func createSubscription(t *testing.T, r *webhookSubscriptionResource) resource.C
 	})
 	empty, _ := testValue(t, r, nil)
 	resp := resource.CreateResponse{State: tfsdk.State{Raw: empty, Schema: s.Schema}}
+	freshPrivate(t, &resp.Private, nil)
 	r.Create(context.Background(), resource.CreateRequest{
 		Plan:   tfsdk.Plan{Raw: planned, Schema: s.Schema},
 		Config: tfsdk.Config{Raw: config, Schema: s.Schema},
@@ -653,6 +688,98 @@ func createSubscription(t *testing.T, r *webhookSubscriptionResource) resource.C
 // A create the platform accepted is in state before the list is read back.
 // When that read fails, the next apply still knows the subscription, and
 // doesn't make a second one that would get every event delivered twice.
+func pendingWebhookServer(t *testing.T, listed *bool, posts *int) *httptest.Server {
+	t.Helper()
+	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.Method != http.MethodPost {
+			if *listed {
+				writeRotatedSubscriptionList(t, w, true)
+			} else if err := json.NewEncoder(w).Encode(map[string]any{"subscriptions": []any{}}); err != nil {
+				t.Error(err)
+			}
+			return
+		}
+		*posts++
+		w.WriteHeader(http.StatusCreated)
+		if _, err := w.Write([]byte(`{"id":"` + testSubscriptionID + `","signing_secret":"s","created_at":"2026-10-11T00:00:00Z"}`)); err != nil {
+			t.Error(err)
+		}
+	}))
+}
+
+func TestAPendingCreateSurvivesEmptyRefreshes(t *testing.T) {
+	listed := false
+	posts := 0
+	server := pendingWebhookServer(t, &listed, &posts)
+	defer server.Close()
+	r := &webhookSubscriptionResource{meta: testClusterMeta(t, server.URL, time.Minute)}
+	created := createSubscription(t, r)
+	if created.Diagnostics.HasError() {
+		t.Fatalf("the accepted create was left tainted: %v", created.Diagnostics.Errors())
+	}
+	if created.Diagnostics.WarningsCount() != 1 {
+		t.Fatalf("the pending create has %d warnings, want one", created.Diagnostics.WarningsCount())
+	}
+	pending, _ := webhookPendingCreateKey.get(context.Background(), created.Private)
+	if pending != testSubscriptionID {
+		t.Fatalf("pending create id = %q, want %s", pending, testSubscriptionID)
+	}
+
+	for refresh := 1; refresh <= 2; refresh++ {
+		read := resource.ReadResponse{State: created.State, Private: created.Private}
+		r.Read(context.Background(), resource.ReadRequest{State: created.State, Private: created.Private}, &read)
+		if read.Diagnostics.HasError() {
+			t.Fatalf("empty refresh %d: %v", refresh, read.Diagnostics.Errors())
+		}
+		if read.State.Raw.IsNull() {
+			t.Fatalf("empty refresh %d removed the accepted subscription", refresh)
+		}
+		created.State, created.Private = read.State, read.Private
+	}
+	if created.State.Raw.IsNull() {
+		createSubscription(t, r)
+	}
+	if posts != 1 {
+		t.Fatalf("retry after empty refreshes sent %d POSTs, want 1", posts)
+	}
+
+	listed = true
+	webhookListOf(r.meta).forget()
+	observed := resource.ReadResponse{State: created.State, Private: created.Private}
+	r.Read(context.Background(), resource.ReadRequest{State: created.State, Private: created.Private}, &observed)
+	if observed.Diagnostics.HasError() || observed.State.Raw.IsNull() {
+		t.Fatalf("observing the accepted subscription failed: %v", observed.Diagnostics)
+	}
+	listed = false
+	webhookListOf(r.meta).forget()
+	gone := resource.ReadResponse{State: observed.State, Private: observed.Private}
+	r.Read(context.Background(), resource.ReadRequest{State: observed.State, Private: observed.Private}, &gone)
+	if !gone.State.Raw.IsNull() {
+		t.Error("an empty refresh after the subscription was observed still kept it in state")
+	}
+}
+
+func TestWebhookPendingExpires(t *testing.T) {
+	listed := false
+	posts := 0
+	server := pendingWebhookServer(t, &listed, &posts)
+	t.Cleanup(server.Close)
+	r := &webhookSubscriptionResource{meta: testClusterMeta(t, server.URL, time.Minute)}
+	now := time.Date(2026, 10, 11, 0, 0, 0, 0, time.UTC)
+	webhookListOf(r.meta).now = func() time.Time { return now }
+	created := createSubscription(t, r)
+	if created.Diagnostics.HasError() || created.State.Raw.IsNull() || posts != 1 {
+		t.Fatalf("create sent %d POSTs and returned diagnostics %v", posts, created.Diagnostics)
+	}
+	now = now.Add(2 * time.Minute)
+	resp := resource.ReadResponse{State: created.State, Private: created.Private}
+	r.Read(t.Context(), resource.ReadRequest{State: created.State, Private: created.Private}, &resp)
+	if resp.Diagnostics.HasError() || !resp.State.Raw.IsNull() {
+		t.Fatalf("a fresh empty list after the visibility window must remove the subscription: %s", diagText(resp.Diagnostics))
+	}
+}
+
 func TestACreateIsRecordedWhenTheReadAfterItFails(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
@@ -667,8 +794,8 @@ func TestACreateIsRecordedWhenTheReadAfterItFails(t *testing.T) {
 	}))
 	defer server.Close()
 	resp := createSubscription(t, &webhookSubscriptionResource{meta: testClusterMeta(t, server.URL, time.Minute)})
-	if !resp.Diagnostics.HasError() {
-		t.Fatal("a create whose read back failed reported success")
+	if resp.Diagnostics.HasError() {
+		t.Fatalf("a create whose read back missed was left tainted: %v", resp.Diagnostics.Errors())
 	}
 	var got webhookSubscriptionModel
 	if d := resp.State.Get(context.Background(), &got); d.HasError() {

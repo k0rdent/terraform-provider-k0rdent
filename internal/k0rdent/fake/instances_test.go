@@ -429,6 +429,24 @@ func TestAHostThatFailedProvisioningPartWayReadsDegraded(t *testing.T) {
 	if len(got) != 1 || got[0]["state"] != "degraded" || got[0]["stateMessage"] != provisionFailedPartWay {
 		t.Fatalf("the failed group's hosts read %v, want one degraded", got)
 	}
+	networks := listOf(t, got[0]["networkConfiguration"])
+	if len(networks) != 2 {
+		t.Fatalf("degraded host has %d interfaces, want Ethernet and InfiniBand", len(networks))
+	}
+	selectors := map[string]string{"ethernet": "macAddress", "infiniband": "guid"}
+	for _, raw := range networks {
+		network := object(t, raw)
+		kind, typed := network["type"].(string)
+		field := selectors[kind]
+		selector, hasSelector := network[field].(string)
+		if !typed || field == "" || !hasSelector || selector == "" {
+			t.Errorf("degraded interface lacks an expected hardware selector: %v", network)
+		}
+		delete(selectors, kind)
+		if addresses := listOf(t, network["ipAddresses"]); len(addresses) != 0 {
+			t.Errorf("degraded interface %v has addresses %v, want none", network, addresses)
+		}
+	}
 	if code, out := in(t, s.deleteInstanceGroup, http.MethodDelete, "r", "p", map[string]string{"id": "g"}, ""); code != http.StatusNoContent {
 		t.Fatalf("delete: %d %v", code, out)
 	}
@@ -512,7 +530,7 @@ func TestAnInfiniBandGroupGrantKeepsInfiniBandAddressesAfterScale(t *testing.T) 
 }
 
 // API v1.3.1 grants a group only the addresses its running members have. A
-// member being provisioned or `degraded` isn't checked and has none to give,
+// member being provisioned or `degraded` has none to give,
 // so a group of only those is refused with group_no_ready_hosts, a grant
 // stays on the old members through a scale and takes the new ones once they
 // run, and while no member gives an address the stored set is kept.
@@ -524,6 +542,20 @@ func TestAGroupGrantTakesOnlyTheAddressesMembersHave(t *testing.T) {
 		`{"id":"fs","shareType":"general","capacityGiB":10,`+consumer+`}`)
 	if code != http.StatusUnprocessableEntity || !strings.Contains(errorMessage(out), "group_no_ready_hosts") {
 		t.Fatalf("a grant to a group of degraded hosts: %d %v", code, out)
+	}
+
+	host := listFailedGroupHosts(t, s, "")[0]
+	network := object(t, listOf(t, host["networkConfiguration"])[0])
+	mac, ok := network["macAddress"].(string)
+	if !ok {
+		t.Fatalf("MAC address has type %T, want string", network["macAddress"])
+	}
+	narrowedConsumer := fmt.Sprintf(`"consumers":[{"type":"instanceGroup","ref":"g","network":{"type":"ethernet","macAddress":%q}}]`, mac)
+	code, out = in(t, s.createFileStore, http.MethodPost, "r", "p", nil,
+		`{"id":"fs","shareType":"general","capacityGiB":10,`+narrowedConsumer+`}`)
+	if code != http.StatusUnprocessableEntity || !strings.Contains(errorMessage(out), "group_no_ready_hosts") ||
+		strings.Contains(errorMessage(out), "matches no interface") {
+		t.Fatalf("a narrowed grant to a degraded host: %d %v", code, out)
 	}
 
 	s = newState()
@@ -555,6 +587,54 @@ func TestAGroupGrantTakesOnlyTheAddressesMembersHave(t *testing.T) {
 	got := grant()
 	if got["state"] != "failed" || got["stateReason"] != "GROUP_NO_READY_HOSTS" || len(listOf(t, got["resolvedAddresses"])) != 3 {
 		t.Errorf("with no member addressed, the grant reads %v, want its stored three kept", got)
+	}
+}
+
+func TestAGroupGrantUsesTheSelectedFabric(t *testing.T) {
+	for _, tc := range []struct {
+		fabric, initial, scaled string
+	}{
+		{fabric: "ethernet", initial: "[10.80.11.1 10.80.11.2]", scaled: "[10.80.11.1 10.80.11.2 10.80.11.3]"},
+		{fabric: "infiniband", initial: "[10.81.11.1 10.81.11.2]", scaled: "[10.81.11.1 10.81.11.2 10.81.11.3]"},
+	} {
+		t.Run(tc.fabric, func(t *testing.T) {
+			s := newState()
+			if code, out := in(t, s.createInstanceGroup, http.MethodPost, "r", "p", nil, groupSized(2)); code != http.StatusCreated {
+				t.Fatalf("group: %d %v", code, out)
+			}
+			for range settleAfter {
+				readGroup(t, s)
+			}
+			consumer := fmt.Sprintf(`"consumers":[{"type":"instanceGroup","ref":"g","network":{"type":%q}}]`, tc.fabric)
+			if code, out := in(t, s.createFileStore, http.MethodPost, "r", "p", nil,
+				`{"id":"fs","shareType":"general","capacityGiB":10,`+consumer+`}`); code != http.StatusCreated {
+				t.Fatalf("store: %d %v", code, out)
+			}
+			grant := func() map[string]any {
+				t.Helper()
+				_, out := call(t, s.getFileStore, http.MethodGet, "fs", "")
+				return object(t, listOf(t, out["consumerStatus"])[0])
+			}
+			for range 2 * settleAfter {
+				grant()
+			}
+			if got := grant(); got["state"] != "active" || fmt.Sprint(got["resolvedAddresses"]) != tc.initial {
+				t.Fatalf("initial grant = %v, want addresses %s", got, tc.initial)
+			}
+			if code, out := in(t, s.scaleInstanceGroup, http.MethodPost, "r", "p", map[string]string{"id": "g"},
+				`{"nodePools":[{"nodePool":"workers","size":3}]}`); code != http.StatusOK {
+				t.Fatalf("scale: %d %v", code, out)
+			}
+			for range settleAfter {
+				readGroup(t, s)
+			}
+			for range 4 * settleAfter {
+				grant()
+			}
+			if got := grant(); got["state"] != "active" || fmt.Sprint(got["resolvedAddresses"]) != tc.scaled {
+				t.Fatalf("refreshed grant = %v, want addresses %s", got, tc.scaled)
+			}
+		})
 	}
 }
 
@@ -698,8 +778,18 @@ func TestAGroupPoolIsNeverShrunkOrResizedInPlace(t *testing.T) {
 				t.Fatalf("scale to %s: %d %v, want 422 naming the settled count", size, code, out)
 			}
 			_, got := in(t, s.getInstanceGroup, http.MethodGet, "r", "p", id, "")
-			if got["state"] != "active" || !strings.Contains(fmt.Sprint(got["nodePools"]), "2") {
-				t.Errorf("after the refused scale: state %v, pools %v, want active with workers at 2", got["state"], got["nodePools"])
+			pools := listOf(t, got["nodePools"])
+			if got["state"] != "active" {
+				t.Fatalf("after the refused scale: state %v, pools %v, want active", got["state"], pools)
+			}
+			var workers map[string]any
+			for _, row := range pools {
+				if pool := object(t, row); pool["nodePool"] == "workers" {
+					workers = pool
+				}
+			}
+			if workers == nil || workers["desiredCount"] != float64(2) || workers["readyCount"] != float64(2) {
+				t.Errorf("after the refused scale: pool %v, want workers desiredCount=2 and readyCount=2", workers)
 			}
 		})
 	}

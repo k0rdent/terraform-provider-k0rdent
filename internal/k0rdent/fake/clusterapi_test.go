@@ -1,12 +1,12 @@
 package fake
 
 import (
-	"context"
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/base64"
 	"net/http"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -16,12 +16,17 @@ func TestTheClusterAPIRefusesATokenOnceItExpires(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	a.ttl = 300 * time.Millisecond
+	a.ttl = 5 * time.Minute
+	clock := newClusterTestClock(time.Now())
+	a.now = clock.now
 	pool := x509.NewCertPool()
 	if !pool.AppendCertsFromPEM(a.caPEM) {
 		t.Fatal("the CA is not PEM")
 	}
-	client := &http.Client{Transport: &http.Transport{TLSClientConfig: &tls.Config{RootCAs: pool, MinVersion: tls.VersionTLS12}}}
+	client := &http.Client{
+		Timeout:   time.Second,
+		Transport: &http.Transport{TLSClientConfig: &tls.Config{RootCAs: pool, MinVersion: tls.VersionTLS12}},
+	}
 	get := func(token string) int {
 		t.Helper()
 		req, reqErr := http.NewRequest(http.MethodGet, a.url+"/clusters/c1/api", nil)
@@ -47,23 +52,29 @@ func TestTheClusterAPIRefusesATokenOnceItExpires(t *testing.T) {
 	if code := get("not-a-real-token-unknown"); code != http.StatusUnauthorized {
 		t.Errorf("a token it never minted got %d", code)
 	}
-	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
-	defer cancel()
-	tick := time.NewTicker(10 * time.Millisecond)
-	defer tick.Stop()
+	issuedAt := clock.now()
 	for _, tok := range []string{jwt, opaque} {
-		for code := get(tok); code != http.StatusUnauthorized; code = get(tok) {
-			if code != http.StatusOK {
-				t.Fatalf("token returned %d while waiting for expiry", code)
-			}
-			select {
-			case <-tick.C:
-			case <-ctx.Done():
-				t.Fatalf("an expired token still returned %d", code)
-			}
+		clock.set(issuedAt.Add(a.ttl - time.Nanosecond))
+		if code := get(tok); code != http.StatusOK {
+			t.Errorf("a token just before expiry got %d", code)
+		}
+		clock.set(issuedAt.Add(a.ttl))
+		if code := get(tok); code != http.StatusUnauthorized {
+			t.Errorf("a token at expiry got %d", code)
 		}
 	}
 }
+
+type clusterTestClock struct{ value atomic.Pointer[time.Time] }
+
+func newClusterTestClock(now time.Time) *clusterTestClock {
+	c := &clusterTestClock{}
+	c.value.Store(&now)
+	return c
+}
+
+func (c *clusterTestClock) now() time.Time    { return *c.value.Load() }
+func (c *clusterTestClock) set(now time.Time) { c.value.Store(&now) }
 
 func checkMintedTokenShapes(t *testing.T, jwt, opaque string) {
 	t.Helper()

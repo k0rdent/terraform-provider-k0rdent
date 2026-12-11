@@ -634,6 +634,22 @@ func checkConfiguredKeys(ctx context.Context, req resource.ModifyPlanRequest, di
 	if creating {
 		report = diags.AddAttributeError
 	}
+	named, allKnown := checkNamedSSHUsers(users, keys, creating, report)
+	if !allKnown {
+		return
+	}
+	for _, user := range slices.Sorted(maps.Keys(keys)) {
+		if !named[user] {
+			report(path.Root(nameSSHPublicKeysWO), "Keys for a user `ssh_access` doesn't name",
+				fmt.Sprintf("`ssh_public_keys_wo` has keys for %q, but `ssh_access` has no user of that name, so "+
+					"the keys would go nowhere. Add the user to `ssh_access`, or correct the name.", user))
+		}
+	}
+}
+
+func checkNamedSSHUsers(users []sshUserModel, keys map[string][]string, creating bool,
+	report func(path.Path, string, string),
+) (map[string]bool, bool) {
 	named, allKnown := map[string]bool{}, true
 	for _, u := range users {
 		if u.Username.IsUnknown() {
@@ -649,16 +665,7 @@ func checkConfiguredKeys(ctx context.Context, req resource.ModifyPlanRequest, di
 		wo, written := keys[name]
 		checkSSHUserKeyInputs(name, u, wo, written, creating, report)
 	}
-	if !allKnown {
-		return
-	}
-	for _, user := range slices.Sorted(maps.Keys(keys)) {
-		if !named[user] {
-			report(path.Root(nameSSHPublicKeysWO), "Keys for a user `ssh_access` doesn't name",
-				fmt.Sprintf("`ssh_public_keys_wo` has keys for %q, but `ssh_access` has no user of that name, so "+
-					"the keys would go nowhere. Add the user to `ssh_access`, or correct the name.", user))
-		}
-	}
+	return named, allKnown
 }
 
 func checkSSHUserKeyInputs(name string, u sshUserModel, wo []string, written, creating bool,

@@ -141,6 +141,9 @@ func (b *capacityBlocker) removeOnce(ctx context.Context, deadline time.Time) (t
 
 func (b *capacityBlocker) reconcile(ctx context.Context, deadline time.Time, row *pipelineCluster) error {
 	accepted := []int{http.StatusOK, http.StatusAccepted, http.StatusNoContent, http.StatusNotFound, http.StatusConflict}
+	if row.Operation.Status == "cancelling" {
+		return nil
+	}
 	if slices.Contains([]string{"creating", "updating"}, b.last) && row.Operation.ExecutionID != "" {
 		_, err := b.api.request(ctx, deadline, http.MethodPost, b.path+"/cancel", map[string]string{"executionId": row.Operation.ExecutionID}, accepted...)
 		return err

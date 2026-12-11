@@ -71,6 +71,9 @@ func listAll(ctx context.Context, key string, call func(context.Context, int) (*
 			return all, err
 		}
 		page, err := rows(body, key)
+		if err != nil && emptyOptionalList(body, key) {
+			return all, nil
+		}
 		if err != nil || len(page) == 0 {
 			return all, err
 		}
@@ -84,13 +87,44 @@ func rows(body []byte, key string) ([]map[string]any, error) {
 	if err := json.Unmarshal(body, &page); err != nil {
 		return nil, err
 	}
-	var r []map[string]any
-	if raw, ok := page[key]; ok {
-		if err := json.Unmarshal(raw, &r); err != nil {
-			return nil, fmt.Errorf("%s: %w", key, err)
-		}
+	return decodeList[map[string]any](page, key)
+}
+
+func decodeList[T any](page map[string]json.RawMessage, key string) ([]T, error) {
+	raw, ok := page[key]
+	if !ok {
+		return nil, fmt.Errorf("response has no %s list", key)
 	}
-	return r, nil
+	var list []T
+	if err := json.Unmarshal(raw, &list); err != nil {
+		return nil, fmt.Errorf("%s: %w", key, err)
+	}
+	if list == nil && key != "clusters" && key != "instanceGroups" {
+		return nil, fmt.Errorf("%s is null, want an array", key)
+	}
+	return list, nil
+}
+
+func emptyOptionalList(body []byte, key string) bool {
+	if !slices.Contains([]string{"organizations", "projects", "fileStores"}, key) {
+		return false
+	}
+	var page map[string]json.RawMessage
+	if json.Unmarshal(body, &page) != nil {
+		return false
+	}
+	if _, present := page[key]; present {
+		return false
+	}
+	var next string
+	if raw, ok := page["nextPageToken"]; ok && (json.Unmarshal(raw, &next) != nil || next != "") {
+		return false
+	}
+	var total int64
+	if raw, ok := page["totalCount"]; ok && (json.Unmarshal(raw, &total) != nil || total != 0) {
+		return false
+	}
+	return true
 }
 
 func pageOf(offset int) (*k0rdent.Offset, *k0rdent.Limit) {
@@ -442,11 +476,26 @@ func liveRun(ctx context.Context, o *output, repo string) (err error) {
 func (l *live) cleanup(ctx context.Context, host string) bool {
 	o := l.o
 	o.step("Cleaning up")
-	o.note("attempting a destroy even though the run did not finish")
+	o.note("recovering state before attempting a destroy")
 	// The cluster must be back in state before a destroy can find it.
+	recoveryFailed := false
 	if l.outOfState != "" && l.clusterTF(ctx, io.Discard, cmpOr(l.workers, "0"), "import",
 		provider.ResourceName("kubernetes_cluster")+".live", l.outOfState) != 0 {
+		recoveryFailed = true
 		o.warn("could not import %s back into state for the destroy", l.cluster)
+	}
+	if recoveryFailed {
+		o.warn("the recovery import FAILED, so no destroy was attempted. %s may still exist on %s.", l.cluster, host)
+		if err := l.writeKeptVars(); err != nil {
+			o.warn("could not write %s: %v", filepath.Join(l.runDir, keptVarsFile), err)
+		} else {
+			o.warn("restore the missing address with the saved import id: cd %s && TF_CLI_CONFIG_FILE=%s %s import -var-file=%s %s %s",
+				shellArg(l.dir), shellArg(l.rc), shellArg(l.bin), shellArg(filepath.Join(l.runDir, keptVarsFile)),
+				shellArg(provider.ResourceName("kubernetes_cluster")+".live"), shellArg(l.outOfState))
+		}
+		o.warn("confirm the import succeeded, then destroy with that provider configuration and those variables")
+		l.record("FAIL", "destroy", "recovery import failed; "+l.cluster+" may still exist")
+		return false
 	}
 	args := []string{"destroy", flagAutoApprove, "-var", varClusterName + l.cluster}
 	if l.workers != "" {
@@ -465,6 +514,10 @@ func (l *live) cleanup(ctx context.Context, host string) bool {
 	o.warn("check it by hand: cd %s && %s destroy -var cluster_name=%s", l.dir, filepath.Base(l.bin), l.cluster)
 	l.record("FAIL", "destroy", "cleanup destroy failed; "+l.cluster+" may still exist")
 	return false
+}
+
+func shellArg(value string) string {
+	return "'" + strings.ReplaceAll(value, "'", `'"'"'`) + "'"
 }
 
 func (l *live) cleanupDestroy(ctx context.Context, args []string) (int, string) {

@@ -5,10 +5,101 @@ import (
 	"bytes"
 	"encoding/base64"
 	"encoding/json"
+	"go/ast"
+	"go/format"
+	"go/parser"
+	"go/token"
 	"io"
+	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
+	"testing"
+
+	"google.golang.org/protobuf/encoding/protowire"
 )
+
+func TestPlanTokenAuditDecodesPrivateResourceChanges(t *testing.T) {
+	const helper = "ACC_PLAN_TOKEN_AUDIT_HELPER"
+	if field := os.Getenv(helper); field != "" {
+		const token = "encoded-plan-private-token"
+		value, err := json.Marshal(token)
+		if err != nil {
+			t.Fatal(err)
+		}
+		private, err := json.Marshal(map[string]string{
+			"cluster_create": base64.StdEncoding.EncodeToString(value),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		change := protowire.AppendTag(nil, 10, protowire.BytesType)
+		change = protowire.AppendBytes(change, private)
+		number := protowire.Number(3)
+		switch field {
+		case "resource_drift":
+			number = 18
+		case "deferred_changes":
+			number = 27
+			deferred := protowire.AppendTag(nil, 2, protowire.BytesType)
+			change = protowire.AppendBytes(deferred, change)
+		case "resource_changes":
+		default:
+			t.Fatalf("unknown plan field fixture %q", field)
+		}
+		plan := protowire.AppendTag(nil, number, protowire.BytesType)
+		plan = protowire.AppendBytes(plan, change)
+		tr := lifecycleTrace{t: t}
+		tr.checkTokenBytes(token, "tfplan", plan)
+		return
+	}
+	t.Setenv("TF_ACC", "1")
+	t.Setenv("WALKTHROUGH_API_ONLY", "1")
+	t.Setenv(realConfirm, "example.invalid")
+	for _, field := range []string{"resource_changes", "resource_drift", "deferred_changes"} {
+		t.Run(field, func(t *testing.T) {
+			cmd := exec.Command(os.Args[0], "-test.run=^TestPlanTokenAuditDecodesPrivateResourceChanges$") //nolint:gosec // this test's own binary
+			cmd.Env = append(environWithout("TF_ACC"), helper+"="+field)
+			out, err := cmd.CombinedOutput()
+			if err == nil {
+				t.Fatalf("the plan token audit passed encoded private data in %s:\n%s", field, out)
+			}
+			if !strings.Contains(string(out), "private key cluster_create") {
+				t.Fatalf("the plan token audit failed for another reason:\n%s", out)
+			}
+		})
+	}
+}
+
+func TestLegacyTokenTraceAuditsEachSavedPlan(t *testing.T) {
+	t.Parallel()
+	files := token.NewFileSet()
+	src, err := parser.ParseFile(files, "lifecycle_compatibility_trace_test.go", nil, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var statements []string
+	for _, decl := range src.Decls {
+		fn, ok := decl.(*ast.FuncDecl)
+		if !ok || fn.Name.Name != "traceLegacyToken" {
+			continue
+		}
+		for _, stmt := range fn.Body.List {
+			var text bytes.Buffer
+			if err := format.Node(&text, files, stmt); err != nil {
+				t.Fatal(err)
+			}
+			statements = append(statements, text.String())
+		}
+	}
+	for _, plan := range []string{"retag-team-b.tfplan", "retag-team-c.tfplan"} {
+		audit := `tr.checkTokenArtifacts(token, "` + plan + `")`
+		want := []string{`tr.savePlanForTokenAudit("` + plan + `")`, audit, `tr.expect(0, "apply", "-auto-approve")`, audit}
+		if !strings.Contains("\n"+strings.Join(statements, "\n")+"\n", "\n"+strings.Join(want, "\n")+"\n") {
+			t.Errorf("trace must save %s and audit it before and after apply", plan)
+		}
+	}
+}
 
 func traceLegacyToken(tr *lifecycleTrace) {
 	const name, token = "lc-legacy", "trace-legacy-token-fixture"
@@ -43,17 +134,30 @@ variable "create_token" {
 	tr.checkTokenArtifacts(token, "retag.tfplan")
 
 	tr.config("edit user tags with the token still set", strings.Replace(tokenConfig, "team-a", "team-b", 1))
+	tr.savePlanForTokenAudit("retag-team-b.tfplan")
+	tr.checkTokenArtifacts(token, "retag-team-b.tfplan")
 	tr.expect(0, "apply", "-auto-approve")
-	tr.checkTokenArtifacts(token, "retag.tfplan")
+	tr.checkTokenArtifacts(token, "retag-team-b.tfplan")
 	tr.config("remove the token setting and edit user tags again", strings.Replace(config, "team-a", "team-c", 1))
+	tr.savePlanForTokenAudit("retag-team-c.tfplan")
+	tr.checkTokenArtifacts(token, "retag-team-c.tfplan")
 	tr.expect(0, "apply", "-auto-approve")
-	tr.checkTokenArtifacts(token, "retag.tfplan")
+	tr.checkTokenArtifacts(token, "retag-team-c.tfplan")
 	platformTags := fakeTags(tr.t, path)
 	if platformTags[createTokenKey] != token || platformTags["owner"] != "team-c" {
 		tr.t.Error("the platform didn't retain the reserved token tag alongside the updated user tag")
 	}
 	tr.note("verified the reserved token tag remains and state and plan contain no raw token")
 	tr.expect(0, "destroy", "-auto-approve")
+}
+
+// It runs outside the trace, whose golden records these edits as
+// apply -auto-approve, and the next recorded command drops its requests.
+func (tr *lifecycleTrace) savePlanForTokenAudit(file string) {
+	tr.t.Helper()
+	if out, err := tr.command("plan", "-no-color", "-out="+file).CombinedOutput(); err != nil {
+		tr.t.Fatalf("terraform plan -out=%s: %v\n%s", file, err, out)
+	}
 }
 
 func (tr *lifecycleTrace) checkTokenArtifacts(token, plan string) {
@@ -87,6 +191,9 @@ func (tr *lifecycleTrace) checkTokenBytes(token, part string, raw []byte) {
 	if bytes.Contains(raw, []byte(token)) {
 		tr.t.Errorf("%s contains the raw create token", part)
 	}
+	if !json.Valid(raw) {
+		tr.checkBinaryPlanToken(token, part, raw)
+	}
 
 	var state struct {
 		Resources []struct {
@@ -100,23 +207,117 @@ func (tr *lifecycleTrace) checkTokenBytes(token, part string, raw []byte) {
 	}
 	for _, resource := range state.Resources {
 		for _, instance := range resource.Instances {
-			if bytes.Contains(instance.Private, []byte(token)) {
-				tr.t.Errorf("%s contains the create token in private state", part)
+			tr.checkPrivateToken(token, part, instance.Private)
+		}
+	}
+
+	var plan struct {
+		ResourceChanges []struct {
+			Change struct {
+				BeforePrivate []byte `json:"before_private"`
+				AfterPrivate  []byte `json:"after_private"`
+			} `json:"change"`
+		} `json:"resource_changes"`
+	}
+	if json.Unmarshal(raw, &plan) != nil {
+		return
+	}
+	for _, resource := range plan.ResourceChanges {
+		tr.checkPrivateToken(token, part, resource.Change.BeforePrivate)
+		tr.checkPrivateToken(token, part, resource.Change.AfterPrivate)
+	}
+}
+
+func (tr *lifecycleTrace) checkBinaryPlanToken(token, part string, raw []byte) {
+	tr.t.Helper()
+	for len(raw) > 0 {
+		number, kind, n := protowire.ConsumeTag(raw)
+		if n < 0 {
+			return
+		}
+		raw = raw[n:]
+		if (number == 3 || number == 18 || number == 27) && kind == protowire.BytesType {
+			change, consumed := protowire.ConsumeBytes(raw)
+			if consumed < 0 {
+				return
 			}
-			var private map[string]json.RawMessage
-			if json.Unmarshal(instance.Private, &private) != nil {
-				continue
+			raw = raw[consumed:]
+			if number == 27 {
+				change = deferredResourceChange(change)
 			}
-			for key, value := range private {
-				var decoded string
-				if json.Unmarshal(value, &decoded) != nil {
-					continue
-				}
-				data, err := base64.StdEncoding.DecodeString(decoded)
-				if err == nil && bytes.Contains(data, []byte(token)) {
-					tr.t.Errorf("%s contains the create token in private key %s", part, key)
-				}
+			tr.checkResourceChangeToken(token, part, change)
+			continue
+		}
+		n = protowire.ConsumeFieldValue(number, kind, raw)
+		if n < 0 {
+			return
+		}
+		raw = raw[n:]
+	}
+}
+
+func deferredResourceChange(raw []byte) []byte {
+	for len(raw) > 0 {
+		number, kind, n := protowire.ConsumeTag(raw)
+		if n < 0 {
+			return nil
+		}
+		raw = raw[n:]
+		if number == 2 && kind == protowire.BytesType {
+			change, _ := protowire.ConsumeBytes(raw)
+			return change
+		}
+		n = protowire.ConsumeFieldValue(number, kind, raw)
+		if n < 0 {
+			return nil
+		}
+		raw = raw[n:]
+	}
+	return nil
+}
+
+func (tr *lifecycleTrace) checkResourceChangeToken(token, part string, raw []byte) {
+	tr.t.Helper()
+	for len(raw) > 0 {
+		number, kind, n := protowire.ConsumeTag(raw)
+		if n < 0 {
+			return
+		}
+		raw = raw[n:]
+		if number == 10 && kind == protowire.BytesType {
+			private, consumed := protowire.ConsumeBytes(raw)
+			if consumed < 0 {
+				return
 			}
+			tr.checkPrivateToken(token, part, private)
+			raw = raw[consumed:]
+			continue
+		}
+		n = protowire.ConsumeFieldValue(number, kind, raw)
+		if n < 0 {
+			return
+		}
+		raw = raw[n:]
+	}
+}
+
+func (tr *lifecycleTrace) checkPrivateToken(token, part string, raw []byte) {
+	tr.t.Helper()
+	if bytes.Contains(raw, []byte(token)) {
+		tr.t.Errorf("%s contains the create token in private state", part)
+	}
+	var private map[string]json.RawMessage
+	if json.Unmarshal(raw, &private) != nil {
+		return
+	}
+	for key, value := range private {
+		var decoded string
+		if json.Unmarshal(value, &decoded) != nil {
+			continue
+		}
+		data, err := base64.StdEncoding.DecodeString(decoded)
+		if err == nil && json.Valid(data) && bytes.Contains(data, []byte(token)) {
+			tr.t.Errorf("%s contains the create token in private key %s", part, key)
 		}
 	}
 }

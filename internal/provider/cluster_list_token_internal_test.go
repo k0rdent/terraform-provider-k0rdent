@@ -1,10 +1,13 @@
 package provider
 
 import (
+	"context"
 	"net/http"
 	"slices"
 	"strings"
 	"testing"
+
+	"github.com/hashicorp/terraform-plugin-go/tfprotov6"
 )
 
 // A cluster list can name an interrupted create by all three parts of its
@@ -42,6 +45,40 @@ func TestAClusterListMatchesIDScopeAndCreateToken(t *testing.T) {
 			}
 			if !slices.Equal(ids, tc.want) {
 				t.Errorf("found %v with config %v, want %v", ids, tc.set, tc.want)
+			}
+		})
+	}
+}
+
+func TestClusterQueryRejectsBlankTokens(t *testing.T) {
+	server, schemas := listServer(t, "http://127.0.0.1")
+	lists, ok := server.(tfprotov6.ProviderServerWithListResource) //nolint:staticcheck // the protocol's list-resource interface
+	if !ok {
+		t.Fatal("the protocol server serves no list resources")
+	}
+	typeName := ResourceName(clusterResourceSuffix)
+	for _, tc := range []struct {
+		name       string
+		token      string
+		wantErrors int
+	}{
+		{"empty", "", 1},
+		{"single space", " ", 1},
+		{"mixed whitespace", " \t\n", 1},
+		{"durable token", strings.Repeat("01234567", 4), 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			resp, err := lists.ValidateListResourceConfig(context.Background(), &tfprotov6.ValidateListResourceConfigRequest{
+				TypeName: typeName,
+				Config: listConfigValue(t, schemas.ListResourceSchemas[typeName], map[string]any{
+					"id": "cluster", "create_token": tc.token,
+				}),
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := len(diagnosticErrors(resp.Diagnostics)); got != tc.wantErrors {
+				t.Errorf("validation returned %d error diagnostic(s), want %d: %v", got, tc.wantErrors, resp.Diagnostics)
 			}
 		})
 	}

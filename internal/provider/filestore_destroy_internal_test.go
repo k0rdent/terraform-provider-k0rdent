@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
@@ -104,6 +105,99 @@ func TestFileStoreReplacementWarnsAboutEnforcedConsumers(t *testing.T) {
 			t.Errorf("a capacity change warned as if it deleted the store: %v", diags)
 		}
 	})
+}
+
+func TestFileStoreLostDeleteMatchesEveryEndpointForm(t *testing.T) {
+	for _, suffix := range []string{"", "/", "/api", "/api/"} {
+		t.Run("endpoint suffix "+suffix, func(t *testing.T) {
+			script := &fileStoreLostDeleteScript{answers: []int{http.StatusBadGateway, http.StatusAccepted}}
+			server := script.serve(t)
+			resp := deleteFileStoreWithRetry(t, server.URL+suffix)
+			checkFileStoreLostDelete(t, resp, script.deletes, 2, true)
+		})
+	}
+}
+
+func TestFileStoreDestroyKeepsEarlierLostDelete(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		answers  []int
+		wantLost bool
+	}{
+		{name: "502 then 202 then wait timeout", answers: []int{http.StatusBadGateway, http.StatusAccepted}, wantLost: true},
+		{name: "502 then 400", answers: []int{http.StatusBadGateway, http.StatusBadRequest}, wantLost: true},
+		{name: "502 then 500", answers: []int{http.StatusBadGateway, http.StatusInternalServerError}, wantLost: true},
+		{name: "202 then wait timeout", answers: []int{http.StatusAccepted}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			script := &fileStoreLostDeleteScript{answers: tc.answers}
+			server := script.serve(t)
+			resp := deleteFileStoreWithRetry(t, server.URL)
+			checkFileStoreLostDelete(t, resp, script.deletes, len(tc.answers), tc.wantLost)
+		})
+	}
+}
+
+type fileStoreLostDeleteScript struct {
+	answers []int
+	deletes int
+}
+
+func (s *fileStoreLostDeleteScript) serve(t *testing.T) *httptest.Server {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		s.answer(t, w, r)
+	}))
+	t.Cleanup(server.Close)
+	return server
+}
+
+func (s *fileStoreLostDeleteScript) answer(t *testing.T, w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	switch r.Method {
+	case http.MethodGet:
+		state := "active"
+		if s.deletes == len(s.answers) {
+			state = "deleting"
+		}
+		if err := json.NewEncoder(w).Encode(fileStoreBody(state)); err != nil {
+			t.Errorf("write: %v", err)
+		}
+	case http.MethodDelete:
+		status := s.answers[min(s.deletes, len(s.answers)-1)]
+		s.deletes++
+		if status >= 300 {
+			writeTestError(t, w, status, "delete answer")
+			return
+		}
+		w.WriteHeader(status)
+	}
+}
+
+func deleteFileStoreWithRetry(t *testing.T, endpoint string) resource.DeleteResponse {
+	t.Helper()
+	client, err := k0rdent.New(endpoint, k0rdent.WithTransport(noWaitRetry(testTransport(t))))
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := &fileStoreResource{meta: testClusterMeta(t, endpoint, 2*time.Second)}
+	r.meta.Client = client
+	raw, s := testValue(t, r, fileStorePlan(map[string]tftypes.Value{"state": str("active")}))
+	state := tfsdk.State{Raw: raw, Schema: s.Schema}
+	resp := resource.DeleteResponse{State: state}
+	r.Delete(context.Background(), resource.DeleteRequest{State: state}, &resp)
+	return resp
+}
+
+func checkFileStoreLostDelete(t *testing.T, resp resource.DeleteResponse, deletes, wantDeletes int, wantLost bool) {
+	t.Helper()
+	text := diagText(resp.Diagnostics)
+	if deletes != wantDeletes || !resp.Diagnostics.HasError() {
+		t.Fatalf("DELETEs = %d, want %d; diagnostics:\n%s", deletes, wantDeletes, text)
+	}
+	lost := strings.Contains(text, "The platform didn't say whether it took the delete")
+	if lost != wantLost {
+		t.Errorf("lost-delete diagnostic = %t, want %t:\n%s", lost, wantLost, text)
+	}
 }
 
 // consumersInState is the refs `consumers` holds in a destroy's response.

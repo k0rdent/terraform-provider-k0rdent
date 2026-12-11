@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"regexp"
 	"strings"
@@ -18,6 +19,7 @@ import (
 	"github.com/hashicorp/terraform-plugin-testing/plancheck"
 	"github.com/hashicorp/terraform-plugin-testing/terraform"
 
+	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent"
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/provider"
 
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/testwait"
@@ -327,23 +329,113 @@ func setVPCGroupsOutOfBand(t *testing.T, project, vpc string, groups []string) e
 	return awaitVPCSettled(project, vpc)
 }
 
+func TestAwaitVPCSettledChecksResponses(t *testing.T) {
+	t.Parallel()
+	type answer struct {
+		status int
+		body   string
+	}
+	for _, tc := range []struct {
+		name      string
+		answers   []answer
+		wantErr   string
+		wantReads int
+	}{
+		{"persistent HTTP 503", []answer{{http.StatusServiceUnavailable, `{"error":{"message":"unavailable"}}`}}, "503", 20},
+		{"HTTP 503 then active", []answer{{http.StatusServiceUnavailable, `{"error":{"message":"unavailable"}}`}, {http.StatusOK, `{"state":"active"}`}}, "", 2},
+		{"unrecognized state", []answer{{http.StatusOK, `{"state":"mystery"}`}}, `unrecognized state "mystery"`, 1},
+		{"updating then active", []answer{{http.StatusOK, `{"state":"updating"}`}, {http.StatusOK, `{"state":"active"}`}}, "", 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			reads := 0
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method == http.MethodPost {
+					if _, writeErr := w.Write([]byte(`{"access_token":"token"}`)); writeErr != nil {
+						t.Errorf("writing test response: %v", writeErr)
+					}
+					return
+				}
+				a := tc.answers[min(reads, len(tc.answers)-1)]
+				reads++
+				w.WriteHeader(a.status)
+				if _, writeErr := w.Write([]byte(a.body)); writeErr != nil {
+					t.Errorf("writing test response: %v", writeErr)
+				}
+			}))
+			defer server.Close()
+			err := awaitVPCSettledWith(isolatedAcceptanceAPI(server.URL, server.Client()), "project", "vpc")
+			if tc.wantErr == "" && err != nil {
+				t.Errorf("settlement returned %v", err)
+			}
+			if tc.wantErr != "" && (err == nil || !strings.Contains(err.Error(), tc.wantErr)) {
+				t.Errorf("settlement error = %v, want one containing %q", err, tc.wantErr)
+			}
+			if reads != tc.wantReads {
+				t.Errorf("VPC reads = %d, want %d", reads, tc.wantReads)
+			}
+		})
+	}
+}
+
+func TestAwaitVPCSettledPropagatesBodyReadErrors(t *testing.T) {
+	t.Parallel()
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPost {
+			if _, writeErr := w.Write([]byte(`{"access_token":"token"}`)); writeErr != nil {
+				t.Errorf("writing test response: %v", writeErr)
+			}
+			return
+		}
+		hijacker, ok := w.(http.Hijacker)
+		if !ok {
+			t.Error("the test server can't hijack a connection")
+			return
+		}
+		conn, response, err := hijacker.Hijack()
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		defer conn.Close()
+		_, _ = fmt.Fprint(response, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 100\r\n\r\n{\"state\":\"active\"}")
+		_ = response.Flush()
+	}))
+	defer server.Close()
+	if err := awaitVPCSettledWith(isolatedAcceptanceAPI(server.URL, server.Client()), "project", "vpc"); err == nil || !strings.Contains(err.Error(), "unexpected EOF") {
+		t.Fatalf("settlement error = %v, want body read error", err)
+	}
+}
+
 // awaitVPCSettled reads the VPC until its binding change has rendered, the
 // way a change made in the console has long since rendered by the time
 // anyone runs Terraform. The fake refuses a second change while one renders,
 // as the contract does, and it settles a VPC by being read, so a test that
 // went straight on would race its own out-of-band write.
 func awaitVPCSettled(project, vpc string) error {
+	return awaitVPCSettledWith(currentAcceptanceAPI(), project, vpc)
+}
+
+func awaitVPCSettledWith(api acceptanceAPI, project, vpc string) error {
 	// A real VPC renders in its own time, so a real-API run waits for it,
 	// five minutes at most.
 	tries, delay := 20, time.Duration(0)
-	if realAPI {
+	if api.real {
 		tries, delay = 100, 3*time.Second
 	}
 	var readErr error
-	if testwait.Retry(context.Background(), tries, delay, func(_ int) (bool, time.Duration) {
-		status, body, err := readFake(vpcAPIPath(project, vpc))
+	settled := testwait.Retry(context.Background(), tries, delay, func(_ int) (bool, time.Duration) {
+		readErr = nil
+		status, body, err := api.read(vpcAPIPath(project, vpc))
 		if err != nil {
 			readErr = err
+			return true, 0
+		}
+		if status != http.StatusOK {
+			readErr = fmt.Errorf("reading %s answered %d: %s", vpc, status, body)
+			if status == http.StatusTooManyRequests || status >= http.StatusInternalServerError {
+				return false, delay
+			}
 			return true, 0
 		}
 		var read struct {
@@ -353,9 +445,24 @@ func awaitVPCSettled(project, vpc string) error {
 			readErr = fmt.Errorf("reading %s answered %d: %w", vpc, status, err)
 			return true, 0
 		}
-		return read.State != "updating", delay
-	}) {
+		switch k0rdent.VPCState(read.State) {
+		case k0rdent.VPCStateActive:
+			return true, 0
+		case k0rdent.VPCStateCreating, k0rdent.VPCStateUpdating, k0rdent.VPCStateDeleting:
+			return false, delay
+		case k0rdent.VPCStateFailed:
+			readErr = fmt.Errorf("%s is failed after the out-of-band write", vpc)
+			return true, 0
+		default:
+			readErr = fmt.Errorf("reading %s returned unrecognized state %q", vpc, read.State)
+			return true, 0
+		}
+	})
+	if readErr != nil {
 		return readErr
+	}
+	if settled {
+		return nil
 	}
 	return fmt.Errorf("%s never settled after the out-of-band write", vpc)
 }
@@ -363,14 +470,17 @@ func awaitVPCSettled(project, vpc string) error {
 // mintFakeToken mints a bearer with the provider's credential. In a real-API
 // run it's the harness's kept token, see mintRealToken.
 func mintFakeToken() (string, error) {
-	if realAPI {
+	return mintFakeTokenWith(currentAcceptanceAPI(), os.Getenv(provider.EnvVar("CLIENT_ID")), os.Getenv(provider.EnvVar("CLIENT_SECRET")))
+}
+
+func mintFakeTokenWith(api acceptanceAPI, clientID, clientSecret string) (string, error) {
+	if api.real {
 		return mintRealToken()
 	}
 	payload := []byte(fmt.Sprintf(
-		`{"grant_type":"client_credentials","client_id":%q,"client_secret":%q}`,
-		os.Getenv(provider.EnvVar("CLIENT_ID")), os.Getenv(provider.EnvVar("CLIENT_SECRET"))))
+		`{"grant_type":"client_credentials","client_id":%q,"client_secret":%q}`, clientID, clientSecret))
 
-	resp, err := harnessHTTP.Post(endpoint+"/v1/regions/global/auth/token",
+	resp, err := api.client.Post(api.endpoint+"/v1/regions/global/auth/token",
 		"application/json", bytes.NewReader(payload))
 	if err != nil {
 		return "", err

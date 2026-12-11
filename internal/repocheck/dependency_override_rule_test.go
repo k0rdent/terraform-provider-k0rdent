@@ -244,16 +244,16 @@ func TestExplicitOverrideRejectsDowngradeFromTarget(t *testing.T) {
 			manifest := func(v string) string { return "module example.com/app\nrequire example.com/fix " + v + "\n" }
 			commit := func(message string) {
 				t.Helper()
-				gitIn(t, dir, "add", ".")
-				gitIn(t, dir, "-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "--no-gpg-sign", "-qm", message)
+				gitInScratch(t, dir, "add", ".")
+				gitInScratch(t, dir, "-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "--no-gpg-sign", "-qm", message)
 			}
-			gitIn(t, dir, "init", "-q")
+			gitInScratch(t, dir, "init", "-q")
 			write("go.mod", manifest("v1.3.0"))
 			commit("target pin")
-			base := strings.TrimSpace(gitIn(t, dir, "rev-parse", "HEAD"))
-			gitIn(t, dir, "update-ref", "refs/remotes/origin/main", base)
+			base := strings.TrimSpace(gitInScratch(t, dir, "rev-parse", "HEAD"))
+			gitInScratch(t, dir, "update-ref", "refs/remotes/origin/main", base)
 			if target := os.Getenv("GITHUB_BASE_REF"); target != "" {
-				gitIn(t, dir, "update-ref", "refs/remotes/origin/"+target, base)
+				gitInScratch(t, dir, "update-ref", "refs/remotes/origin/"+target, base)
 			}
 			if steps.intermediate {
 				write("go.mod", manifest("v1.1.0"))
@@ -265,7 +265,7 @@ func TestExplicitOverrideRejectsDowngradeFromTarget(t *testing.T) {
 			}
 			write(overrideFile, entry)
 			commit("young pin plus override")
-			head := strings.TrimSpace(gitIn(t, dir, "rev-parse", "HEAD"))
+			head := strings.TrimSpace(gitInScratch(t, dir, "rev-parse", "HEAD"))
 			pins, problems := dependencyPins(map[string]string{"go.mod": manifest("v1.2.0")})
 			release := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
 			now := release.Add(4 * 24 * time.Hour)

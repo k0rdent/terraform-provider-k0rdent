@@ -55,10 +55,9 @@ resource %q "test" {
 `, subnetType, name, networkType)
 }
 
-// The VLAN is the point of this test. `vlan_id = "auto"` is answered with a
-// concrete id, so a provider that wrote the response back into the configured
-// attribute would propose replacing the network on the second plan. The
-// PlanOnly step is what catches that.
+// The default fake echoes `auto`, so this fixture expects it in both VLAN
+// attributes. The PlanOnly step checks that the echoed value leaves the next
+// plan empty. A concrete VLAN readback is covered by the provider's test.
 func TestAccNetworking_NetworkEVPN(t *testing.T) {
 	t.Parallel()
 	const name = "acc-fabric"
@@ -297,9 +296,9 @@ import {
 }
 
 // An import has no configured value to keep, so the read records what the
-// platform reports. `vlan_id = "auto"` comes back as the allocated id, which
-// satisfies it, so the import plans no change at all, not a replacement or an
-// update.
+// platform reports. The default fake echoes `auto`, which satisfies the
+// configured value, so this import plans no change at all, not a replacement or
+// an update.
 func TestAccNetworking_NetworkImportDoesNotReplace(t *testing.T) {
 	t.Parallel()
 	const name = "acc-adopt-evpn"

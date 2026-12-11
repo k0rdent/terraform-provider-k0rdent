@@ -12,6 +12,8 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+
+	"go.yaml.in/yaml/v3"
 )
 
 // workflowActionProblems refuses six things in .github/ under root:
@@ -158,7 +160,6 @@ func checkoutCredentialProblems(w workflowFiles, f string, report reportFunc) {
 }
 
 var (
-	alwaysRuns       = regexp.MustCompile(`if:\s*always\(\)`)
 	killsGPGAgent    = regexp.MustCompile(`gpgconf --homedir "\$RUNNER_TEMP/gnupg" --kill`)
 	removesKeyring   = regexp.MustCompile(`rm -rf "\$RUNNER_TEMP/gnupg"`)
 	removesPassFile  = regexp.MustCompile(`rm -f "\$RUNNER_TEMP/gpg-passphrase"`)
@@ -167,8 +168,22 @@ var (
 
 // cleansUpKeyring is a step that always stops gpg-agent and removes the
 // keyring, however the job ends.
+func stepAlwaysRuns(s workflowStep) bool {
+	var steps []struct {
+		If yaml.Node `yaml:"if"`
+	}
+	if err := yaml.Unmarshal([]byte(s.text), &steps); err != nil || len(steps) != 1 {
+		return false
+	}
+	condition := strings.TrimSpace(steps[0].If.Value)
+	if strings.HasPrefix(condition, "${{") && strings.HasSuffix(condition, "}}") {
+		condition = strings.TrimSpace(condition[3 : len(condition)-2])
+	}
+	return condition == "always()"
+}
+
 func cleansUpKeyring(s workflowStep) bool {
-	return alwaysRuns.MatchString(s.text) && killsGPGAgent.MatchString(s.text) && removesKeyring.MatchString(s.text)
+	return stepAlwaysRuns(s) && killsGPGAgent.MatchString(s.text) && removesKeyring.MatchString(s.text)
 }
 
 // firstStep is the line of the first step in job that cond accepts, or 0.
@@ -191,7 +206,7 @@ func signingCleanupProblems(w workflowFiles, report reportFunc) {
 			report("release-signing-check.yml check-signing-key has no 'if: always()' step that stops gpg-agent and removes $RUNNER_TEMP/gnupg")
 		}
 		if firstStep(steps, "check-signing-key", func(s workflowStep) bool {
-			return alwaysRuns.MatchString(s.text) && removesPassFile.MatchString(s.text)
+			return stepAlwaysRuns(s) && removesPassFile.MatchString(s.text)
 		}) == 0 {
 			report("release-signing-check.yml check-signing-key has no 'if: always()' step that removes $RUNNER_TEMP/gpg-passphrase")
 		}
@@ -347,7 +362,42 @@ func vulncheckProblems(w workflowFiles, report reportFunc) {
 }
 
 func vulncheckRecipe(makefile string) string {
-	return sectionAfter(makefile, regexp.MustCompile(`^vulncheck:`), regexp.MustCompile(`^[^\t]`))
+	recipe := sectionAfter(makefile, regexp.MustCompile(`^vulncheck:`), regexp.MustCompile(`^[^\t]`))
+	lines := strings.Split(recipe, "\n")
+	executable := lines[:0]
+	for _, line := range lines {
+		command := strings.TrimSpace(strings.TrimLeft(strings.TrimSpace(line), "@+-"))
+		command = shellCommandBeforeComment(command)
+		indent := line[:len(line)-len(strings.TrimLeft(line, " \t"))]
+		executable = append(executable, indent+command)
+	}
+	return strings.Join(executable, "\n")
+}
+
+func shellCommandBeforeComment(line string) string {
+	var single, double, escaped bool
+	for i, r := range line {
+		if escaped {
+			escaped = false
+			continue
+		}
+		if r == '\\' && !single {
+			escaped = true
+			continue
+		}
+		if r == '\'' && !double {
+			single = !single
+			continue
+		}
+		if r == '"' && !single {
+			double = !double
+			continue
+		}
+		if r == '#' && !single && !double && (i == 0 || line[i-1] == ' ' || line[i-1] == '\t') {
+			return line[:i]
+		}
+	}
+	return line
 }
 
 // directCLIDownload is a step that fetches a CLI from its release site
@@ -450,9 +500,19 @@ func matrixVersions(w workflowFiles, f, name, key string, report reportFunc) []s
 // adjacent current releases, plus one pinned Terraform line, and every job
 // outside the matrix on the newer one.
 func judgeCLIVersions(name string, pinned, listed []string, report reportFunc) {
+	if name == "tofu" && len(listed) < 2 {
+		if len(pinned) == 0 && len(listed) == 0 {
+			report("the workflows have no OpenTofu acceptance matrix versions, want two adjacent minor lines")
+		} else {
+			report("the OpenTofu acceptance matrix must include the previous supported minor line")
+		}
+	}
 	versions := slices.Compact(slices.SortedFunc(slices.Values(slices.Concat(pinned, listed)), compareVersions))
 	versions = slices.DeleteFunc(versions, func(v string) bool { return v == "" })
 	if len(versions) <= 1 {
+		if name == "tofu" && len(versions) == 1 {
+			report("the workflows keep only OpenTofu %s, and the acceptance matrix must include the previous supported minor line", versions[0])
+		}
 		return
 	}
 	allowed := 2
@@ -677,6 +737,57 @@ func majorMinor(v string) (int, int) {
 	return major, minor
 }
 
+func TestCleanupConditionRequiresExactAlways(t *testing.T) {
+	for _, tc := range []struct {
+		text string
+		want bool
+	}{
+		{"\n- if: always()", true},
+		{"\n- if: ${{ always() }}", true},
+		{"\n- if: '${{ always() }}'", true},
+		{"\n- if: always() && success()", false},
+		{"\n- run: |\n    if: always()", false},
+	} {
+		if got := stepAlwaysRuns(workflowStep{text: tc.text}); got != tc.want {
+			t.Errorf("condition %q = %t, want %t", tc.text, got, tc.want)
+		}
+	}
+}
+
+func TestVulncheckRecipeMatchesOnlyExecutableScans(t *testing.T) {
+	const scan = `GOTOOLCHAIN=go$(RELEASE_GO_VERSION) go run -exec "$scan" golang.org/x/vuln/cmd/govulncheck@$(GOVULNCHECK_VERSION)`
+	for _, tc := range []struct {
+		name, recipe string
+		want         bool
+	}{
+		{"executed", "vulncheck:\n\t" + scan, true},
+		{"Make at prefix comment", "vulncheck:\n\t@# " + scan, false},
+		{"Make combined prefixes comment", "vulncheck:\n\t+@-# " + scan, false},
+		{"executed before an inline comment", "vulncheck:\n\t" + scan + " # release scan", true},
+		{"scan only after an inline comment", "vulncheck:\n\ttrue # " + scan, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := strings.Contains(vulncheckRecipe(tc.recipe), scan); got != tc.want {
+				t.Errorf("scan present = %t, want %t", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestMissingTofuMatrixIsRefused(t *testing.T) {
+	var problems []string
+	report := func(format string, args ...any) { problems = append(problems, fmt.Sprintf(format, args...)) }
+	judgeCLIVersions("tofu", nil, nil, report)
+	if len(problems) == 0 {
+		t.Fatal("zero OpenTofu versions produced no diagnostic")
+	}
+	problems = nil
+	judgeCLIVersions("tofu", []string{"1.12.12", "1.13.0"}, nil, report)
+	if len(problems) == 0 {
+		t.Fatal("outside-matrix pins substituted for a two-version acceptance matrix")
+	}
+}
+
 func TestWorkflowActionsPassThisRepository(t *testing.T) {
 	t.Parallel()
 	if problems := workflowActionProblems(repoRoot(t)); len(problems) > 0 {
@@ -726,6 +837,7 @@ func TestWorkflowActionsRefuse(t *testing.T) {
 		// The cleanup only when the check passed, which is when it matters
 		// least.
 		{"a signing check whose cleanup can be skipped", []workflowEdit{{"workflows/release-signing-check.yml", `(- name: Remove the signing keyring\n\s+)if: always\(\)`, "${1}if: success()"}}, "check-signing-key has no 'if: always()' step that stops gpg-agent"},
+		{"a signing check whose cleanup also requires success", []workflowEdit{{"workflows/release-signing-check.yml", `(- name: Remove the signing keyring\n\s+)if: always\(\)`, "${1}if: always() && success()"}}, "check-signing-key has no 'if: always()' step that stops gpg-agent"},
 		{"a signing check that keeps the passphrase file", []workflowEdit{{"workflows/release-signing-check.yml", `rm -f "\$RUNNER_TEMP/gpg-passphrase"`, "true"}}, "removes $RUNNER_TEMP/gpg-passphrase"},
 		// The signing job restoring a module and build cache another job
 		// wrote, both by saying so and by leaving setup-go's default on.
@@ -741,6 +853,10 @@ func TestWorkflowActionsRefuse(t *testing.T) {
 		{"a release version file without a version", []workflowEdit{{"../.go-release-version", `(?s).*`, "stable\n"}}, ".go-release-version is missing"},
 		// The bug this check exists for: vulncheck under the CI Go alone.
 		{"a vulncheck that skips the release toolchain", []workflowEdit{{"../Makefile", `GOTOOLCHAIN=go\$\(RELEASE_GO_VERSION\) (go run -exec )`, "${1}"}}, "doesn't scan under the release toolchain"},
+		{"a release scan only in a recipe comment", []workflowEdit{
+			{"../Makefile", `(?m)^\t\t(GOTOOLCHAIN=go\$\(RELEASE_GO_VERSION\) go run -exec .*)$`, "\t\t# ${1}"},
+			{"../Makefile", `(?m)^\t\t# (GOTOOLCHAIN=go\$\(RELEASE_GO_VERSION\))`, "\t\ttrue\n\t\t# ${1}"},
+		}, "doesn't scan under the release toolchain"},
 		{"a release Go version not read from its file", []workflowEdit{{"../Makefile", `(?m)^RELEASE_GO_VERSION \?= .*$`, "RELEASE_GO_VERSION ?= 1.27.2"}}, "doesn't read RELEASE_GO_VERSION from .go-release-version"},
 		{"a vulncheck job that doesn't run make vulncheck", []workflowEdit{{"workflows/ci.yml", `run: make vulncheck`, "run: go vet ./..."}}, "vulncheck job doesn't run make vulncheck"},
 		// An unpinned CLI. A run measured against whatever shipped that day
@@ -770,6 +886,7 @@ func TestWorkflowActionsRefuse(t *testing.T) {
 		// OpenTofu follows the same rule, with its own matrix.
 		{"a tofu matrix range", []workflowEdit{{"workflows/ci.yml", `tofu: \["1\.12\.\d+"`, `tofu: ["1.12.*"`}}, `lists tofu "1.12.*"`},
 		{"a tofu matrix check name without its version", []workflowEdit{{"workflows/ci.yml", `(?m)^(    name: [^\n]*acceptance under OpenTofu) \$\{\{ matrix\.tofu \}\}("?)$`, "${1}${2}"}}, "doesn't show ${{ matrix.tofu }}"},
+		{"an older tofu line dropped", []workflowEdit{{"workflows/ci.yml", `tofu: \["1\.12\.\d+", `, `tofu: [`}}, "acceptance matrix must include the previous supported minor line"},
 		{"three tofu versions", []workflowEdit{{"workflows/ci.yml", `tofu: \["1\.12\.\d+",`, `tofu: ["1.11.6", "1.12.12",`}}, "pin 3 tofu versions"},
 		{"tofu versions two minors apart", []workflowEdit{{"workflows/ci.yml", `tofu: \["1\.12\.\d+"`, `tofu: ["1.11.6"`}}, "pin tofu 1.11.6 and "},
 		{"a tofu job outside the matrix on the older release", []workflowEdit{{"workflows/nightly.yml", `tofu_version: "[^"]*"`, `tofu_version: "1.12.12"`}}, "pins tofu 1.12.12, not the newer release"},

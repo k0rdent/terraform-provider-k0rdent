@@ -397,17 +397,5 @@
   "side": "fake",
   "landscape": "hardware",
   "reason": "Hardware only: the landscape's project predates regions and never answers one, while API v1.3.0 does and so does a kind stack, so only their recordings differ from the fake. The fake must keep answering it: the region-mismatch acceptance coverage and the kind record read it. Read at datasource_projects.go:40, which answers null for a project made before regions were required."
-},
-  {
-    "operation": "GET /v1/regions/{region}/projects/{project}/compute/clusters 200",
-    "field": "response $.clusters",
-    "side": "real",
-    "reason": "The fake leaves an empty list's key out on purpose: the contract's 200 wrapper requires nothing, and an omitted list is what a Go client decodes as nil, the harsher reading of nil versus empty. The real API sends [], and the provider reads both the same way."
-  },
-  {
-    "operation": "GET /v1/regions/{region}/projects/{project}/compute/instance-groups 200",
-    "field": "response $.instanceGroups",
-    "side": "real",
-    "reason": "The fake leaves an empty list's key out on purpose: the contract's 200 wrapper requires nothing, and an omitted list is what a Go client decodes as nil, the harsher reading of nil versus empty. The real API sends [], and the provider reads both the same way."
-  }
+}
 ]

@@ -1,11 +1,14 @@
 package acceptance
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"net/http/httptest"
 	"os"
+	"os/exec"
 	"runtime"
 	"strings"
 	"testing"
@@ -61,9 +64,12 @@ func ownProject(t *testing.T, id string) string {
 }
 
 // projectCollections are the lists a test can leave an object in.
-var projectCollections = []string{
-	"compute/instance-groups", "compute/clusters", "networking/vpcs",
-	"networking/networks", "networking/security-groups", "storage/file-stores",
+var projectCollections = []struct {
+	path, field string
+}{
+	{"compute/instance-groups", "instanceGroups"}, {"compute/clusters", "clusters"},
+	{"networking/vpcs", "vpcs"}, {"networking/networks", "networks"},
+	{"networking/security-groups", "securityGroups"}, {"storage/file-stores", "fileStores"},
 }
 
 // emptyProject deletes what a test left in its own project, fails the test
@@ -75,33 +81,57 @@ var projectCollections = []string{
 func emptyProject(t *testing.T, id string) bool {
 	t.Helper()
 	base := "/v1/regions/" + accRegion + "/projects/" + id + "/"
-	left := func() []string {
+	left := func() ([]string, error) {
 		var paths []string
-		for _, c := range projectCollections {
+		for _, collection := range projectCollections {
+			c := collection.path
 			status, body, err := readFake(base + c)
-			if err != nil || status != http.StatusOK {
-				continue
+			if err != nil {
+				return nil, fmt.Errorf("reading inventory %s: %w", c, err)
+			}
+			if status != http.StatusOK {
+				return nil, fmt.Errorf("reading inventory %s answered %d: %s", c, status, body)
 			}
 			var lists map[string]json.RawMessage
-			if json.Unmarshal(body, &lists) != nil {
+			if err := json.Unmarshal(body, &lists); err != nil {
+				return nil, fmt.Errorf("decoding inventory %s: %w", c, err)
+			}
+			raw, ok := lists[collection.field]
+			if !ok && collection.field == "fileStores" {
+				var count struct {
+					TotalCount int `json:"totalCount"`
+				}
+				if err := json.Unmarshal(body, &count); err != nil {
+					return nil, fmt.Errorf("decoding inventory %s totalCount: %w", c, err)
+				}
+				if count.TotalCount > 0 {
+					return nil, fmt.Errorf("decoding inventory %s: missing fileStores with totalCount %d", c, count.TotalCount)
+				}
 				continue
 			}
-			for _, raw := range lists {
-				var items []struct {
-					ID string `json:"id"`
+			if !ok || bytes.Equal(raw, []byte("null")) {
+				return nil, fmt.Errorf("decoding inventory %s: missing or null %s", c, collection.field)
+			}
+			var items []struct {
+				ID string `json:"id"`
+			}
+			if err := json.Unmarshal(raw, &items); err != nil {
+				return nil, fmt.Errorf("decoding inventory %s %s: %w", c, collection.field, err)
+			}
+			for _, it := range items {
+				if it.ID == "" {
+					return nil, fmt.Errorf("decoding inventory %s: %s contains a row without an id", c, collection.field)
 				}
-				if json.Unmarshal(raw, &items) == nil {
-					for _, it := range items {
-						if it.ID != "" {
-							paths = append(paths, base+c+"/"+it.ID)
-						}
-					}
-				}
+				paths = append(paths, base+c+"/"+it.ID)
 			}
 		}
-		return paths
+		return paths, nil
 	}
-	found := left()
+	found, inventoryErr := left()
+	if inventoryErr != nil {
+		t.Errorf("the project %s is kept: %v", id, inventoryErr)
+		return false
+	}
 	if len(found) == 0 {
 		return true
 	}
@@ -117,19 +147,192 @@ func emptyProject(t *testing.T, id string) bool {
 		}
 	}
 	deleteListed()
-	if testwait.Retry(context.WithoutCancel(t.Context()), 120, 5*time.Second, func(attempt int) (bool, time.Duration) {
-		if found = left(); len(found) == 0 {
+	settled := testwait.Retry(context.WithoutCancel(t.Context()), 120, 5*time.Second, func(attempt int) (bool, time.Duration) {
+		found, inventoryErr = left()
+		if inventoryErr != nil || len(found) == 0 {
 			return true, 0
 		}
 		if attempt < 120 {
 			deleteListed()
 		}
 		return false, 5 * time.Second
-	}) {
+	})
+	if inventoryErr != nil {
+		t.Errorf("the project %s is kept: %v", id, inventoryErr)
+		return false
+	}
+	if settled {
 		return true
 	}
 	t.Errorf("the project %s is kept: it still holds %s%s", id, strings.Join(found, ", "), last)
 	return false
+}
+
+func TestUnreadInventoryKeepsProject(t *testing.T) {
+	t.Parallel()
+	for _, scenario := range []string{"initial", "after child delete", "malformed", "missing", "null", "unusable row"} {
+		t.Run(scenario, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestUnreadInventoryCleanupScenario$", "-test.v")
+			cmd.Env = append(environWithout("TF_ACC", realConfirm, "K0RDENT_TEST_UNREAD_INVENTORY"),
+				"TF_ACC=", realConfirm+"=", "K0RDENT_TEST_UNREAD_INVENTORY="+scenario)
+			out, commandErr := cmd.CombinedOutput()
+			if commandErr != nil {
+				t.Logf("cleanup scenario returned: %v", commandErr)
+			}
+			status := "200"
+			if scenario == "initial" || scenario == "after child delete" {
+				status = "503"
+			}
+			if !bytes.Contains(out, []byte("CLUSTER INVENTORY "+status)) {
+				t.Fatalf("the cleanup did not reach the unread cluster inventory\n%s", out)
+			}
+			if scenario == "after child delete" && !bytes.Contains(out, []byte("CHILD DELETE")) {
+				t.Fatalf("the cleanup did not attempt the child delete\n%s", out)
+			}
+			if bytes.Contains(out, []byte("PROJECT DELETE")) {
+				t.Errorf("cleanup deleted the project after an unread inventory\n%s", out)
+			}
+			if !bytes.Contains(out, []byte("inventory")) || !bytes.Contains(out, []byte("clusters")) {
+				t.Errorf("cleanup did not report the unread inventory\n%s", out)
+			}
+		})
+	}
+}
+
+func TestFileStoreInventoryCleanup(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name, scenario string
+		wantDelete     bool
+	}{
+		{name: "absent", scenario: "fileStores absent", wantDelete: true},
+		{name: "absent with zero total", scenario: "fileStores absent with total", wantDelete: true},
+		{name: "absent with positive total", scenario: "fileStores absent with positive total"},
+		{name: "empty", scenario: "fileStores empty", wantDelete: true},
+		{name: "malformed", scenario: "fileStores malformed"},
+		{name: "null", scenario: "fileStores null"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cmd := exec.Command(os.Args[0], "-test.run=^TestUnreadInventoryCleanupScenario$", "-test.v")
+			cmd.Env = append(environWithout("TF_ACC", realConfirm, "K0RDENT_TEST_UNREAD_INVENTORY"),
+				"TF_ACC=", realConfirm+"=", "K0RDENT_TEST_UNREAD_INVENTORY="+tc.scenario)
+			out, commandErr := cmd.CombinedOutput()
+			if commandErr != nil {
+				t.Logf("cleanup scenario returned: %v", commandErr)
+			}
+			if got := bytes.Contains(out, []byte("PROJECT DELETE")); got != tc.wantDelete {
+				t.Errorf("project delete = %t, want %t\n%s", got, tc.wantDelete, out)
+			}
+			if !tc.wantDelete && !bytes.Contains(out, []byte("fileStores")) {
+				t.Errorf("cleanup did not report the malformed file-store inventory\n%s", out)
+			}
+		})
+	}
+}
+
+func TestUnreadInventoryCleanupScenario(t *testing.T) {
+	scenario := os.Getenv("K0RDENT_TEST_UNREAD_INVENTORY")
+	if scenario == "" {
+		return
+	}
+	var childDeleted bool
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodPost && strings.Contains(r.URL.Path, "/organizations/"):
+			w.WriteHeader(http.StatusCreated)
+		case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/compute/clusters") && (scenario == "after child delete" && !childDeleted || strings.HasPrefix(scenario, "fileStores ")):
+			if _, writeErr := w.Write([]byte(`{"clusters":[]}`)); writeErr != nil {
+				t.Errorf("writing test response: %v", writeErr)
+			}
+		case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/compute/clusters") && scenario == "malformed":
+			fmt.Println("CLUSTER INVENTORY 200")
+			if _, writeErr := w.Write([]byte(`{"clusters":{}}`)); writeErr != nil {
+				t.Errorf("writing test response: %v", writeErr)
+			}
+		case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/compute/clusters") && scenario == "missing":
+			fmt.Println("CLUSTER INVENTORY 200")
+			if _, writeErr := w.Write([]byte(`{}`)); writeErr != nil {
+				t.Errorf("writing test response: %v", writeErr)
+			}
+		case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/compute/clusters") && scenario == "null":
+			fmt.Println("CLUSTER INVENTORY 200")
+			if _, writeErr := w.Write([]byte(`{"clusters":null}`)); writeErr != nil {
+				t.Errorf("writing test response: %v", writeErr)
+			}
+		case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/compute/clusters") && scenario == "unusable row":
+			fmt.Println("CLUSTER INVENTORY 200")
+			if _, writeErr := w.Write([]byte(`{"clusters":[{}]}`)); writeErr != nil {
+				t.Errorf("writing test response: %v", writeErr)
+			}
+		case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/compute/clusters"):
+			fmt.Println("CLUSTER INVENTORY 503")
+			w.WriteHeader(http.StatusServiceUnavailable)
+		case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/compute/instance-groups") && scenario == "after child delete" && !childDeleted:
+			if _, writeErr := w.Write([]byte(`{"instanceGroups":[{"id":"child"}]}`)); writeErr != nil {
+				t.Errorf("writing test response: %v", writeErr)
+			}
+		case r.Method == http.MethodDelete && strings.HasSuffix(r.URL.Path, "/compute/instance-groups/child"):
+			childDeleted = true
+			fmt.Println("CHILD DELETE")
+			w.WriteHeader(http.StatusNoContent)
+		case r.Method == http.MethodDelete && strings.Contains(r.URL.Path, "/organizations/"):
+			fmt.Println("PROJECT DELETE")
+			w.WriteHeader(http.StatusNoContent)
+		case r.Method == http.MethodGet && strings.Contains(r.URL.Path, "/organizations/"):
+			w.WriteHeader(http.StatusNotFound)
+		case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/compute/instance-groups"):
+			if _, writeErr := w.Write([]byte(`{"instanceGroups":[]}`)); writeErr != nil {
+				t.Errorf("writing test response: %v", writeErr)
+			}
+		case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/networking/vpcs"):
+			if _, writeErr := w.Write([]byte(`{"vpcs":[]}`)); writeErr != nil {
+				t.Errorf("writing test response: %v", writeErr)
+			}
+		case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/networking/networks"):
+			if _, writeErr := w.Write([]byte(`{"networks":[]}`)); writeErr != nil {
+				t.Errorf("writing test response: %v", writeErr)
+			}
+		case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/networking/security-groups"):
+			if _, writeErr := w.Write([]byte(`{"securityGroups":[]}`)); writeErr != nil {
+				t.Errorf("writing test response: %v", writeErr)
+			}
+		case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/storage/file-stores") && scenario == "fileStores absent":
+			if _, writeErr := w.Write([]byte(`{}`)); writeErr != nil {
+				t.Errorf("writing test response: %v", writeErr)
+			}
+		case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/storage/file-stores") && scenario == "fileStores absent with total":
+			if _, writeErr := w.Write([]byte(`{"totalCount":0}`)); writeErr != nil {
+				t.Errorf("writing test response: %v", writeErr)
+			}
+		case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/storage/file-stores") && scenario == "fileStores absent with positive total":
+			if _, writeErr := w.Write([]byte(`{"totalCount":3}`)); writeErr != nil {
+				t.Errorf("writing test response: %v", writeErr)
+			}
+		case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/storage/file-stores") && scenario == "fileStores malformed":
+			if _, writeErr := w.Write([]byte(`{"fileStores":{}}`)); writeErr != nil {
+				t.Errorf("writing test response: %v", writeErr)
+			}
+		case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/storage/file-stores") && scenario == "fileStores null":
+			if _, writeErr := w.Write([]byte(`{"fileStores":null}`)); writeErr != nil {
+				t.Errorf("writing test response: %v", writeErr)
+			}
+		case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/storage/file-stores"):
+			if _, writeErr := w.Write([]byte(`{"fileStores":[]}`)); writeErr != nil {
+				t.Errorf("writing test response: %v", writeErr)
+			}
+		default:
+			w.WriteHeader(http.StatusNoContent)
+		}
+	}))
+	defer server.Close()
+	oldEndpoint, oldRealAPI, oldToken := endpoint, realAPI, realToken
+	defer func() { endpoint, realAPI, realToken = oldEndpoint, oldRealAPI, oldToken }()
+	endpoint, realAPI = server.URL, true
+	realToken.value, realToken.expires = "token", time.Now().Add(time.Hour)
+	t.Setenv("TF_ACC", "1")
+	t.Run("project owner", func(t *testing.T) { ownProject(t, "owner") })
 }
 
 // inProject is config with a provider block that puts it in project.

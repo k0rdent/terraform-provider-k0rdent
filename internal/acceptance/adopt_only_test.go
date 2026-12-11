@@ -1,10 +1,14 @@
 package acceptance
 
 import (
+	"encoding/json"
 	"fmt"
 	"net/http"
+	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -165,19 +169,272 @@ func countRequests(t *testing.T, method, path string) func(int) {
 
 func seedCluster(t *testing.T, collection, name, display, token, state string) string {
 	t.Helper()
+	return seedClusterWith(t, currentAcceptanceAPI(), collection, name, display, token, state)
+}
+
+func seedClusterWith(t *testing.T, api acceptanceAPI, collection, name, display, token, state string) string {
+	t.Helper()
+	uid, err := seedClusterResultWith(t, api, collection, name, display, token, state)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return uid
+}
+
+func seedClusterResultWith(t *testing.T, api acceptanceAPI, collection, name, display, token, state string) (string, error) {
+	t.Helper()
 	path := collection + "/" + name
-	t.Cleanup(func() { cancelAndRemoveClusterFromFake(t, path) })
 	tags := ""
 	if token != "" {
 		tags = fmt.Sprintf(`,"tags":{%q:%q}`, createTokenKey, token)
 	}
-	if err := postFake(collection, fmt.Sprintf(
+	body := fmt.Sprintf(
 		`{"id":%q,"clusterType":%q,"displayName":%q,"nodePools":[{"id":"`+accWorkerPool+`","nodeCount":2}]%s}`,
-		name, clusterTypeRef, display, tags)); err != nil {
-		t.Fatal(err)
+		name, api.clusterType, display, tags)
+	skipOnFakeMarker(t, api.real, "cluster seed", body)
+	resp, err := api.post(collection, body)
+	if err != nil {
+		return "", err
 	}
-	awaitFakeState(t, path, state)
-	return fakeUID(t, path)
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode != http.StatusCreated {
+		return "", fmt.Errorf("seed cluster %s answered %d, want 201", path, resp.StatusCode)
+	}
+	var created platformAnswer
+	if err := json.NewDecoder(resp.Body).Decode(&created); err != nil {
+		return "", fmt.Errorf("read the create response for %s: %w", path, err)
+	}
+	if created.UID == "" {
+		return "", fmt.Errorf("create response for %s has no UID", path)
+	}
+	t.Cleanup(func() { cancelAndRemoveClusterFromFakeWith(t, api, path, created.UID) })
+	awaitFakeStateWith(t, api, path, state)
+	return created.UID, nil
+}
+
+func TestRejectedSeedDoesNotDeleteExistingCluster(t *testing.T) {
+	t.Parallel()
+	var requests []string
+	api := stubClusterSeedAPI(t, func(w http.ResponseWriter, r *http.Request) {
+		requests = append(requests, r.Method+" "+r.URL.Path)
+		if r.Method == http.MethodPost && r.URL.Path == clusterCollection {
+			w.WriteHeader(http.StatusConflict)
+			return
+		}
+		w.WriteHeader(http.StatusNotFound)
+	})
+
+	t.Run("rejected create", func(t *testing.T) {
+		if _, err := seedClusterResultWith(t, api, clusterCollection, "existing", "acceptance", "", "active"); err == nil {
+			t.Fatal("a rejected seed unexpectedly succeeded")
+		}
+	})
+	if !slices.Equal(requests, []string{"POST " + clusterCollection}) {
+		t.Errorf("rejected seed sent unexpected requests: %v", requests)
+	}
+}
+
+func TestSeedCleanupUsesCreateUIDForEveryWrite(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name, replacementAt, state string
+		writes                     []string
+	}{
+		{"before first read", "create", "active", nil},
+		{"before cleanup", "settled", "active", nil},
+		{"after cancellation", "cancel", "creating", []string{"cancel"}},
+		{"during delete retries", "delete", "active", []string{"delete"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			const original = "original-uid"
+			uid := original
+			var writes []string
+			api := stubClusterSeedAPI(t, func(w http.ResponseWriter, r *http.Request) {
+				var write string
+				switch r.Method + " " + r.URL.Path {
+				case "POST " + clusterCollection:
+					w.WriteHeader(http.StatusCreated)
+					_, _ = fmt.Fprintf(w, `{"uid":%q}`, original)
+					if tc.replacementAt == "create" {
+						uid = "replacement-uid"
+					}
+					return
+				case "GET " + clusterAPIPath("seeded"):
+					_, _ = fmt.Fprintf(w, `{"uid":%q,"state":%q,"operation":{"executionId":"seed-execution"}}`, uid, tc.state)
+					return
+				case "POST " + clusterAPIPath("seeded") + "/cancel":
+					write = "cancel"
+				case "DELETE " + clusterAPIPath("seeded"):
+					write = "delete"
+				default:
+					t.Errorf("unexpected seed request: %s %s", r.Method, r.URL.Path)
+					w.WriteHeader(http.StatusNotFound)
+					return
+				}
+				if uid != original {
+					t.Errorf("cleanup attempted %s without the seed UID", write)
+					w.WriteHeader(http.StatusNotFound)
+					return
+				}
+				writes = append(writes, write)
+				if tc.replacementAt == write {
+					uid = "replacement-uid"
+				}
+				if write == "delete" {
+					w.WriteHeader(http.StatusConflict)
+				} else {
+					w.WriteHeader(http.StatusAccepted)
+				}
+			})
+
+			t.Cleanup(func() {
+				if !slices.Equal(writes, tc.writes) {
+					t.Errorf("cleanup writes = %v, want %v", writes, tc.writes)
+				}
+			})
+			if got := seedClusterWith(t, api, clusterCollection, "seeded", "acceptance", "", tc.state); got != original {
+				t.Errorf("seed returned UID %q, want the UID from creation", got)
+			}
+			if tc.replacementAt == "settled" {
+				uid = "replacement-uid"
+			}
+		})
+	}
+}
+
+func TestSeedCleanupRetriesRead(t *testing.T) {
+	t.Parallel()
+	const uid = "seed-uid"
+	path := clusterAPIPath("seeded")
+	var reads, deletes int
+	api := stubClusterSeedAPI(t, func(w http.ResponseWriter, r *http.Request) {
+		switch r.Method {
+		case http.MethodGet:
+			reads++
+			switch {
+			case reads == 2:
+				w.WriteHeader(http.StatusServiceUnavailable)
+			case deletes == 2:
+				w.WriteHeader(http.StatusNotFound)
+			default:
+				_, _ = fmt.Fprintf(w, `{"uid":%q,"state":"active"}`, uid)
+			}
+		case http.MethodDelete:
+			deletes++
+			if reads == 2 {
+				t.Error("cleanup sent a DELETE after an unsuccessful identity read")
+			}
+			if deletes == 1 {
+				w.WriteHeader(http.StatusConflict)
+			} else {
+				w.WriteHeader(http.StatusNoContent)
+			}
+		default:
+			t.Errorf("unexpected request: %s %s", r.Method, r.URL.Path)
+		}
+	})
+	cancelAndRemoveClusterFromFakeWith(t, api, path, uid)
+	if reads != 4 || deletes != 2 {
+		t.Fatalf("cleanup sent %d reads and %d deletes, want 4 and 2", reads, deletes)
+	}
+}
+
+func TestSeedClusterRunsInRealAPIMode(t *testing.T) {
+	t.Parallel()
+	const child = "K0RDENT_SEED_REAL_MODE_TEST"
+	if os.Getenv(child) == "" {
+		cmd := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^TestSeedClusterRunsInRealAPIMode$", "-test.v")
+		cmd.Env = append(os.Environ(), child+"=1", "TF_ACC=")
+		out, err := cmd.CombinedOutput()
+		if err != nil || strings.Contains(string(out), "--- SKIP:") {
+			t.Fatalf("real-mode seed didn't run to completion: %v\n%s", err, out)
+		}
+		return
+	}
+
+	api := stubClusterSeedAPI(t, func(w http.ResponseWriter, r *http.Request) {
+		switch r.Method + " " + r.URL.Path {
+		case "POST " + clusterCollection:
+			w.WriteHeader(http.StatusCreated)
+			if _, writeErr := w.Write([]byte(`{"uid":"real-seed-uid"}`)); writeErr != nil {
+				t.Errorf("writing test response: %v", writeErr)
+			}
+		case "GET " + clusterAPIPath("seeded"):
+			if _, writeErr := w.Write([]byte(`{"uid":"real-seed-uid","state":"active"}`)); writeErr != nil {
+				t.Errorf("writing test response: %v", writeErr)
+			}
+		case "DELETE " + clusterAPIPath("seeded"):
+			w.WriteHeader(http.StatusNotFound)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	})
+	api.real = true
+	api.clusterType = "/v1/regions/us-east-1/compute/cluster-types/ct-real"
+	api.token = func() (string, error) { return "token", nil }
+	if got := seedClusterWith(t, api, clusterCollection, "seeded", "acceptance", "", "active"); got != "real-seed-uid" {
+		t.Fatalf("real-mode seed returned UID %q", got)
+	}
+}
+
+func TestSeedCleanupSurvivesFailedFirstRead(t *testing.T) {
+	t.Parallel()
+	const child = "K0RDENT_SEED_READ_FAILURE_TEST"
+	const cleaned = "cleanup reached the created UID after its first read failed"
+	if os.Getenv(child) == "" {
+		cmd := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^TestSeedCleanupSurvivesFailedFirstRead$", "-test.v")
+		cmd.Env = append(os.Environ(), child+"=1", "TF_ACC=")
+		out, err := cmd.CombinedOutput()
+		if err == nil || !strings.Contains(string(out), "503") || !strings.Contains(string(out), cleaned) {
+			t.Fatalf("expected the first read to fail and cleanup to run: %v\n%s", err, out)
+		}
+		t.Log(cleaned)
+		return
+	}
+
+	var reads int
+	api := stubClusterSeedAPI(t, func(w http.ResponseWriter, r *http.Request) {
+		switch r.Method + " " + r.URL.Path {
+		case "POST " + clusterCollection:
+			w.WriteHeader(http.StatusCreated)
+			if _, writeErr := w.Write([]byte(`{"uid":"original-uid"}`)); writeErr != nil {
+				t.Errorf("writing test response: %v", writeErr)
+			}
+		case "GET " + clusterAPIPath("seeded"):
+			reads++
+			if reads == 1 {
+				w.WriteHeader(http.StatusServiceUnavailable)
+				return
+			}
+			if _, writeErr := w.Write([]byte(`{"uid":"original-uid","state":"active"}`)); writeErr != nil {
+				t.Errorf("writing test response: %v", writeErr)
+			}
+		case "DELETE " + clusterAPIPath("seeded"):
+			t.Log(cleaned)
+			w.WriteHeader(http.StatusNotFound)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	})
+	seedClusterWith(t, api, clusterCollection, "seeded", "acceptance", "", "active")
+}
+
+func stubClusterSeedAPI(t *testing.T, handle http.HandlerFunc) acceptanceAPI {
+	t.Helper()
+	client := &http.Client{Transport: capacityRoundTrip(func(r *http.Request) (*http.Response, error) {
+		w := httptest.NewRecorder()
+		w.Header().Set("Content-Type", "application/json")
+		if r.Method == http.MethodPost && r.URL.Path == "/v1/regions/global/auth/token" {
+			if _, writeErr := w.Write([]byte(`{"access_token":"stand-in"}`)); writeErr != nil {
+				t.Errorf("writing test response: %v", writeErr)
+			}
+		} else {
+			handle(w, r)
+		}
+		return w.Result(), nil
+	})}
+	return isolatedAcceptanceAPI("http://seed.invalid", client)
 }
 
 func requireAdopteeCount(t *testing.T, c *cliRun, want string) {
@@ -206,6 +463,7 @@ func TestAccCluster_AdoptOnlyAbsentIsNoop(t *testing.T) { //nolint:paralleltest 
 }
 
 func TestAccCluster_AdoptOnlyMatchAndFlipBack(t *testing.T) { //nolint:paralleltest // Counts creates on the shared fake.
+	fakeOnly(t, countsServed)
 	const name, token = "acc-adopt-only-match", "adopt-match-token"
 	c := adoptWorkspace(t, name, token)
 	path := clusterAPIPath(name)
@@ -229,6 +487,7 @@ func TestAccCluster_AdoptOnlyMatchAndFlipBack(t *testing.T) { //nolint:parallelt
 }
 
 func TestAccCluster_AdoptOnlyRefusesWrongProvenance(t *testing.T) { //nolint:paralleltest // Counts creates on the shared fake.
+	fakeOnly(t, countsServed)
 	for _, tc := range []struct {
 		name, candidate, want string
 		posts                 int
@@ -286,6 +545,7 @@ func replaceSeededCluster(t *testing.T, name, token string) string {
 }
 
 func TestAccCluster_AdoptOnlyRefusesChangedAfterPlan(t *testing.T) { //nolint:paralleltest // Counts creates on the shared fake.
+	fakeOnly(t, countsServed)
 	for _, change := range []string{"provenance", "replacement"} {
 		t.Run(change, func(t *testing.T) {
 			name, token := "acc-adopt-only-changed-"+change, "token-before-plan"
@@ -358,6 +618,7 @@ func TestAccCluster_AdoptOnlyKeepsAnEarlierPinOutOfTheDeleteFlow(t *testing.T) {
 }
 
 func TestAccCluster_AdoptOnlyRecordsACreatingClusterBeforeDestroy(t *testing.T) { //nolint:paralleltest // Counts creates on the shared fake.
+	fakeOnly(t, countsServed)
 	const name = "acc-adopt-only-still-creating"
 	path := clusterAPIPath(name)
 	c := newCLIRun(t)

@@ -65,7 +65,7 @@ func checkLostStateCreate(t *testing.T, lc lostStateCreate) {
 	uid := fakeUID(t, lc.api)
 	t.Cleanup(func() {
 		if strings.HasPrefix(lc.api, clusterCollection) {
-			cancelAndRemoveClusterFromFake(t, lc.api)
+			cancelAndRemoveClusterFromFake(t, lc.api, uid)
 		} else if status, body := sendFake(t, http.MethodDelete, lc.api, ""); status >= 300 && status != http.StatusNotFound {
 			t.Logf("removing %s: HTTP %d %s", lc.api, status, body)
 		}

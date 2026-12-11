@@ -45,6 +45,13 @@ func newWebhookSubscriptionResource() resource.Resource { return &webhookSubscri
 
 type webhookSubscriptionResource struct{ meta *Meta }
 
+const webhookVisibilityWindow = time.Minute
+
+var (
+	webhookPendingCreateKey = privateKey[string]{"webhook_pending_create", "the pending webhook create"}
+	webhookPendingUntilKey  = privateKey[time.Time]{"webhook_pending_until", "the webhook visibility deadline"}
+)
+
 type webhookSubscriptionModel struct {
 	webhookSubscriptionFields
 
@@ -235,6 +242,7 @@ func (r *webhookSubscriptionResource) Create(ctx context.Context, req resource.C
 		id = created.Value.Id.String()
 		plan.CreatedAt = timeOrNull(&created.Value.CreatedAt)
 	case answer.HTTP != nil && answer.HTTP.StatusCode/100 == 2:
+		// An accepted response can carry a decode error and still give a recovery ID.
 		var found bool
 		if id, found = createdSubscriptionID(ctx, r.meta, created.RecoveryID, before, plan.URL.ValueString()); !found {
 			addWebhookWriteError(&resp.Diagnostics, secret.ValueString(), action, answer, err)
@@ -257,9 +265,20 @@ func (r *webhookSubscriptionResource) Create(ctx context.Context, req resource.C
 		webhookSubscriptionFields: webhookSubscriptionFields{URL: plan.URL, EventTypes: plan.EventTypes, CreatedAt: plan.CreatedAt},
 	}
 	resp.Diagnostics.Append(resp.State.Set(ctx, &plan)...)
-	r.settle(ctx, plan, resp.State.Set, &resp.Diagnostics, "The new webhook subscription isn't listed",
-		fmt.Sprintf("createWebhookSubscription answered %s, and the list of subscriptions read straight "+
-			"after doesn't have it. It's kept in state so the next refresh looks again.", id))
+	resp.Diagnostics.Append(webhookPendingCreateKey.set(ctx, resp.Private, id)...)
+	resp.Diagnostics.Append(webhookPendingUntilKey.set(ctx, resp.Private, r.webhookDeadline())...)
+	if r.settleAcceptedCreate(ctx, plan, resp.State.Set, &resp.Diagnostics, id) {
+		clearPendingWebhook(ctx, resp.Private, &resp.Diagnostics)
+	}
+}
+
+func (r *webhookSubscriptionResource) webhookDeadline() time.Time {
+	return webhookListOf(r.meta).clock().Add(webhookVisibilityWindow)
+}
+
+func clearPendingWebhook(ctx context.Context, private privateWriter, diags *diag.Diagnostics) {
+	diags.Append(webhookPendingCreateKey.clear(ctx, private)...)
+	diags.Append(webhookPendingUntilKey.clear(ctx, private)...)
 }
 
 func addLostCreateAdvice(diags *diag.Diagnostics) {
@@ -279,14 +298,29 @@ func (r *webhookSubscriptionResource) Read(ctx context.Context, req resource.Rea
 	if resp.Diagnostics.HasError() {
 		return
 	}
+	memo := webhookListOf(r.meta)
+	pending, marked := webhookPendingCreateKey.get(ctx, req.Private)
+	until, timed := webhookPendingUntilKey.get(ctx, req.Private)
+	pendingMatch := marked && pending == prior.ID.ValueString()
+	expired := pendingMatch && timed && !memo.clock().Before(until)
+	if expired {
+		memo.forget()
+	}
 	out, found := r.read(ctx, prior, &resp.Diagnostics)
 	if resp.Diagnostics.HasError() {
 		return
 	}
 	if !found {
-		resp.State.RemoveResource(ctx)
+		switch {
+		case pendingMatch && !timed:
+			resp.Diagnostics.Append(webhookPendingUntilKey.set(ctx, resp.Private, r.webhookDeadline())...)
+		case !pendingMatch || expired:
+			clearPendingWebhook(ctx, resp.Private, &resp.Diagnostics)
+			resp.State.RemoveResource(ctx)
+		}
 		return
 	}
+	clearPendingWebhook(ctx, resp.Private, &resp.Diagnostics)
 	if rotatedElsewhere(prior.SecretVersion, out.SecretVersion) && !out.SecretWOVersion.IsNull() {
 		out.SecretWOVersion = types.Int64Null()
 		resp.Diagnostics.AddWarning("The signing secret was rotated outside Terraform",
@@ -462,12 +496,21 @@ func (r *webhookSubscriptionResource) Delete(ctx context.Context, req resource.D
 			fmt.Sprintf("State holds %q, and the platform names a subscription by UUID.", state.ID.ValueString()))
 		return
 	}
+	path, err := deleteRequestPath(k0rdent.NewDeleteWebhookSubscriptionRequest(deleteRequestOrigin(r.meta.Endpoint), subscription))
+	if err != nil {
+		addAPIError(&resp.Diagnostics, "delete the webhook subscription", nil, nil, err)
+		return
+	}
+	ctx = watchDeleteAnswers(ctx, path)
 	answer, err := r.meta.webhookScope().Client.DeleteWebhookSubscription(ctx, subscription)
 	webhookListOf(r.meta).forget()
 	if answer.HTTP != nil && (answer.HTTP.StatusCode == http.StatusNoContent || isNotFound(answer.HTTP, answer.Body)) {
 		return
 	}
-	addWebhookWriteError(&resp.Diagnostics, "", "delete the webhook subscription", answer, err)
+	httpResp, body, deleteErr := sdkHTTPResult(answer, err)
+	reportDeleteAnswer(ctx, &resp.Diagnostics, "webhook subscription", plainDeleteAnswer(httpResp, body, deleteErr), func() {
+		addWebhookWriteError(&resp.Diagnostics, "", "delete the webhook subscription", answer, err)
+	})
 }
 
 func addWebhookWriteError(diags *diag.Diagnostics, secret string, action apiCall, answer behavior.Response, err error) {
@@ -510,6 +553,29 @@ func (r *webhookSubscriptionResource) read(ctx context.Context, held webhookSubs
 	out, d := observedWebhookSubscriptionState(ctx, row, held)
 	diags.Append(d...)
 	return out, true
+}
+
+// settleAcceptedCreate keeps an accepted subscription untainted while its readback is inconclusive.
+func (r *webhookSubscriptionResource) settleAcceptedCreate(ctx context.Context, written webhookSubscriptionModel,
+	set func(context.Context, any) diag.Diagnostics, diags *diag.Diagnostics, id string) bool {
+	var readDiags diag.Diagnostics
+	out, found := r.read(ctx, written, &readDiags)
+	if readDiags.HasError() {
+		for _, d := range readDiags.Errors() {
+			diags.AddWarning("The new webhook subscription could not be read back",
+				redactDiagnosticText(d.Summary()+": "+d.Detail())+
+					" The accepted id is kept in pending state so the next refresh looks again.")
+		}
+		return false
+	}
+	if !found {
+		diags.AddWarning("The new webhook subscription isn't listed",
+			fmt.Sprintf("createWebhookSubscription answered %s, and the list of subscriptions read straight "+
+				"after doesn't have it. It's kept in pending state so the next refresh looks again.", id))
+		return false
+	}
+	diags.Append(set(ctx, &out)...)
+	return !diags.HasError()
 }
 
 // settle stores what the list holds after a write. missing and detail are the error when it isn't listed.

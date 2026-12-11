@@ -174,6 +174,35 @@ func TestPublicTextScansTextAfterNUL(t *testing.T) {
 	s.printed("the post-NUL hit", "^"+name+":1:docs."+"google.com$")
 }
 
+func TestPublicTextScansEveryNewlineConvention(t *testing.T) {
+	t.Parallel()
+	const pattern = "^Forbidden example$"
+	for name, newline := range map[string]string{
+		"LF":                "\n",
+		"CRLF":              "\r\n",
+		"CR":                "\r",
+		"vertical tab":      "\v",
+		"form feed":         "\f",
+		"file separator":    "\x1c",
+		"group separator":   "\x1d",
+		"record separator":  "\x1e",
+		"next line":         "\u0085",
+		"line separator":    "\u2028",
+		"paragraph divider": "\u2029",
+	} {
+		t.Run(name, func(t *testing.T) {
+			rep := &report{hits: map[string][]hit{}, rule: map[string][2]string{}}
+			r := rules{}
+			rules := []rule{{name: "forbidden", pattern: pattern, rx: regexp.MustCompile(pattern)}}
+			rep.scan(r, "planted.md", []byte("Forbidden example"+newline+"Forbidden example\nExample ŅForbidden example"), rules, false)
+			hits := rep.hits["forbidden\x00"+pattern]
+			if len(hits) != 2 || hits[0].line != 1 || hits[1].line != 2 {
+				t.Fatalf("hits = %+v, want the anchored text on lines one and two", hits)
+			}
+		})
+	}
+}
+
 func TestPublicText(t *testing.T) {
 	s := newScratch(t)
 	ticket := fmt.Sprintf("%s-%s", "ABC", "123")

@@ -498,7 +498,7 @@ func (n notReplaced) CheckPlan(_ context.Context, req plancheck.CheckPlanRequest
 // to read want.
 func clusterOutside(t *testing.T, name, display, want string) {
 	t.Helper()
-	skipOnFakeMarker(t, "the cluster it makes out of band", display)
+	skipOnFakeMarker(t, realAPI, "the cluster it makes out of band", display)
 	if err := postFake("/v1/regions/"+accRegion+"/projects/"+accProject+"/compute/clusters", fmt.Sprintf(
 		`{"id":%q,"clusterType":%q,"displayName":%q,"nodePools":[{"id":"`+accWorkerPool+`","nodeCount":2}]}`,
 		name, clusterTypeV2, display)); err != nil {

@@ -7,6 +7,8 @@ import (
 	"sort"
 )
 
+const deleteWaiterProbeReads = settleAfter + 1
+
 var (
 	projectKind = &kind[*fakeProject]{
 		name:     "project",
@@ -27,8 +29,7 @@ var (
 		rows:    func(o *objects) table[*cluster] { return o.clusters },
 		advance: (*objects).advance,
 		gone: func(o *objects, c *cluster) {
-			o.dropOwnerNetwork("vpc-" + c.id)
-			o.dropVPC("vpc-" + c.id)
+			o.dropOwner("cluster", c.id)
 		},
 		duplicate: alreadyExists("cluster", ""),
 	}
@@ -43,8 +44,7 @@ var (
 		rows:          func(o *objects) table[*instanceGroup] { return o.groups },
 		advance:       advanceGroup,
 		gone: func(o *objects, g *instanceGroup) {
-			o.dropOwnerNetwork("vpc-" + g.id)
-			o.dropVPC("vpc-" + g.id)
+			o.dropOwner("instance_group", g.id)
 			o.release(g)
 		},
 		duplicate: alreadyExists("instance group", ""),
@@ -107,8 +107,8 @@ var (
 			recordedConflict(w, fmt.Sprintf("conflict: project %q is being deleted and cannot accept new file stores", project),
 				"CONFLICT_IN_USE")
 		},
-		// Outlives its DELETE by one read, so a provider without a delete waiter fails.
-		teardown: settleAfter + 1,
+		// A file store stays visible after DELETE so the provider has to wait for it.
+		teardown: deleteWaiterProbeReads,
 		rows:     func(o *objects) table[*fakeFileStore] { return o.fileStores },
 		advance:  advanceFileStore,
 		observe:  observeFileStore,
