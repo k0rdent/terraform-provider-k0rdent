@@ -103,7 +103,7 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           RANGE: ${{ steps.range.outputs.range }}
-        run: ./scripts/verify-signatures.sh "$RANGE"
+        run: go run ./internal/tools/release signatures "$RANGE"
       - name: the golden-commits gate can still fail
         run: make golden-commits-test
       # A lifecycle golden records what the provider does, so a pull request
@@ -187,7 +187,7 @@ jobs:
 
   # gitleaks over the tracked tree, and over every commit this event adds, so
   # a secret added then removed inside one pull request is still caught. The
-  # CLI, pinned and checksum-checked by scripts/check-secrets.sh, not
+  # CLI, pinned and checksum-checked by repoaudit, not
   # gitleaks-action, which needs a license on an organization's repositories.
   secrets:
     name: secrets
@@ -198,6 +198,10 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e  # v7.0.0
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          cache: false
       - name: the secrets gate can still fail
         run: make secrets-test
       - name: no secrets in the tracked files
@@ -214,7 +218,7 @@ jobs:
             echo "No range for this event. The tree scan covers it."
             exit 0
           fi
-          ./scripts/check-secrets.sh --range "${BASE}..${HEAD}"
+          go run ./internal/tools/repoaudit secrets --range "${BASE}..${HEAD}"
 
   build:
     name: build

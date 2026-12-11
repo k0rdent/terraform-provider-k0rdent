@@ -1,0 +1,77 @@
+package main
+
+import (
+	"bytes"
+	"errors"
+	"fmt"
+	"slices"
+	"strings"
+	"testing"
+
+	"github.com/k0rdent/terraform-provider-k0rdent/internal/cliout"
+)
+
+func TestVerifySignatures(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	testGit(t, dir, "init", "-q")
+	commit := func(subject string) string {
+		t.Helper()
+		testGit(t, dir, "commit", "--allow-empty", "-qm", subject)
+		return testGit(t, dir, "rev-parse", "HEAD")
+	}
+	base := commit("base is outside the range")
+	good := commit("verified")
+	bad := commit("unverified")
+	missing := commit("not published")
+	const repo = "test/fixture"
+	for _, c := range []struct {
+		name, rev, stdout, stderr string
+		want                      int
+		calls                     []string
+	}{
+		{name: "verified", rev: base + ".." + good, want: 0, calls: []string{good}, stdout: "signatures: 1 of 1 verified\nsignatures: PASS\n"},
+		{name: "mixed", rev: base + ".." + missing, want: 1, calls: []string{missing, bad, good},
+			stdout: fmt.Sprintf("::error title=Unsigned commit::%s (unknown_key) by t: unverified\nsignatures: 1 of 3 verified\n", bad),
+			stderr: fmt.Sprintf("  %s  not-on-remote  t  not published\n  %s  unknown_key  t  unverified\nsignatures: FAIL - 2 commit(s) are not verified by GitHub against a key their author registered\n", missing, bad)},
+		{name: "empty", rev: good + ".." + good, want: 0, stdout: "signatures: nothing to check in " + good + ".." + good + "\n"},
+		{name: "invalid range", rev: "--all", want: 128, stderr: "fatal:"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			t.Parallel()
+			var stdout, stderr bytes.Buffer
+			var calls []string
+			query := func(args ...string) ([]byte, error) {
+				t.Helper()
+				if len(args) != 4 || args[0] != "api" || !strings.HasPrefix(args[1], "repos/"+repo+"/commits/") ||
+					args[2] != "--jq" || !strings.Contains(args[3], ".commit.verification.verified") {
+					t.Fatalf("unexpected verification request: %v", args)
+				}
+				id := strings.TrimPrefix(args[1], "repos/"+repo+"/commits/")
+				calls = append(calls, id)
+				switch id {
+				case good:
+					return []byte("true valid\n"), nil
+				case bad:
+					return []byte("false unknown_key\n"), nil
+				case missing:
+					return nil, errors.New("commit is absent on the remote")
+				default:
+					t.Fatalf("unexpected commit: %s", id)
+					return nil, nil
+				}
+			}
+			got := verifySignatures(dir, c.rev, repo, query, cliout.New(&stdout), cliout.New(&stderr))
+			if got != c.want || !slices.Equal(calls, c.calls) || stdout.String() != c.stdout {
+				t.Fatalf("exit %d, calls %v, stdout %q, stderr %q", got, calls, stdout.String(), stderr.String())
+			}
+			if c.name == "invalid range" {
+				if !strings.HasPrefix(stderr.String(), c.stderr) {
+					t.Fatalf("invalid range stderr %q", stderr.String())
+				}
+			} else if stderr.String() != c.stderr {
+				t.Fatalf("stderr %q, want %q", stderr.String(), c.stderr)
+			}
+		})
+	}
+}

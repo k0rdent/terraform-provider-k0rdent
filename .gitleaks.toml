@@ -1,4 +1,4 @@
-# gitleaks configuration, read by scripts/check-secrets.sh: the default rules,
+# gitleaks configuration, read by repoaudit secrets: the default rules,
 # plus an allowlist for each test value this repository means to hold. Keep
 # each one as narrow as its reason: a path and the exact value where there is
 # one, never a whole directory or a whole rule.
@@ -12,7 +12,7 @@ useDefault = true
 # one behind a k0r_fake_ prefix, and only the fake accepts them. Today the
 # default generic-api-key rule already skips them, because "fake" is one of
 # its stopwords. This keeps them passing if an upgrade drops that stopword,
-# and scripts/tests/test-secrets.sh checks they pass either way.
+# and TestReleaseSecretScan checks they pass either way.
 [[allowlists]]
 description = "the fake API's k0r_fake_ credentials"
 regexTarget = "secret"

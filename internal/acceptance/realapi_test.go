@@ -2,6 +2,7 @@ package acceptance
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -10,7 +11,6 @@ import (
 	"os"
 	"strconv"
 	"strings"
-	"sync"
 	"testing"
 	"time"
 
@@ -387,6 +387,7 @@ func runReal(m *testing.M) (int, error) {
 	if !keep {
 		defer func() { _ = os.RemoveAll(scratch) }()
 	}
+	pipelineScratch = scratch
 	// Two rows a page, as against the fake, so a handful of objects is more
 	// than one page of the real API's lists too.
 	provider.OffsetPageLimit = 2
@@ -417,46 +418,85 @@ func runReal(m *testing.M) (int, error) {
 // one per Terraform command, so the harness mints once and keeps the token
 // until shortly before it expires.
 var realToken struct {
-	sync.Mutex
 	value   string
 	expires time.Time
 }
 
+var realTokenGate = make(chan struct{}, 1)
+
 // mintRealToken returns the harness's token, minting one when there's none
 // or it's about to expire.
-func mintRealToken() (string, error) {
-	realToken.Lock()
-	defer realToken.Unlock()
+func mintRealToken() (string, error) { return mintRealTokenContext(context.Background()) }
+
+func mintRealTokenContext(ctx context.Context) (string, error) {
+	select {
+	case <-ctx.Done():
+		return "", ctx.Err()
+	case realTokenGate <- struct{}{}:
+		defer func() { <-realTokenGate }()
+	}
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
 	if realToken.value != "" && time.Now().Before(realToken.expires) {
 		return realToken.value, nil
 	}
-	payload, err := json.Marshal(map[string]string{
-		"grant_type":    "client_credentials",
-		"client_id":     os.Getenv(provider.EnvVar("CLIENT_ID")),
-		"client_secret": os.Getenv(provider.EnvVar("CLIENT_SECRET")),
-	})
+	grant, err := realHarnessGrant()
 	if err != nil {
 		return "", err
 	}
+	payload, err := json.Marshal(grant)
+	if err != nil {
+		return "", err
+	}
+	return requestRealToken(ctx, payload)
+}
+
+func realHarnessGrant() (map[string]string, error) {
+	id, secret := os.Getenv(provider.EnvVar("CLIENT_ID")), os.Getenv(provider.EnvVar("CLIENT_SECRET"))
+	if key := os.Getenv(provider.EnvVar("API_KEY")); key != "" {
+		if id != "" || secret != "" {
+			return nil, errors.New("the harness refuses both an API key and a service account")
+		}
+		return map[string]string{"grant_type": "api_key", "api_key": key}, nil
+	}
+	if id == "" || secret == "" {
+		return nil, errors.New("the harness needs both service account fields")
+	}
+	return map[string]string{"grant_type": "client_credentials", "client_id": id, "client_secret": secret}, nil
+}
+
+func requestRealToken(ctx context.Context, payload []byte) (string, error) {
 	// The provider's own mints share the credential's ten a minute, so a
 	// 429 here is the suite's load, not a fault: wait it out, as the
 	// provider does.
-	var resp *http.Response
 	for attempt := 0; ; attempt++ {
-		resp, err = harnessHTTP.Post(endpoint+"/v1/regions/global/auth/token", "application/json", bytes.NewReader(payload))
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint+"/v1/regions/global/auth/token", bytes.NewReader(payload))
+		if err != nil {
+			return "", err
+		}
+		req.Header.Set("Content-Type", "application/json")
+		resp, err := harnessHTTP.Do(req)
 		if err != nil {
 			return "", err
 		}
 		if resp.StatusCode != http.StatusTooManyRequests || attempt == 10 {
-			break
+			return cacheRealToken(resp)
 		}
 		_ = resp.Body.Close()
 		wait := 10 * time.Second
 		if s, perr := strconv.Atoi(resp.Header.Get("Retry-After")); perr == nil && s > 0 {
 			wait = time.Duration(s) * time.Second
 		}
-		time.Sleep(wait)
+		select {
+		case <-ctx.Done():
+			return "", ctx.Err()
+		case <-time.After(wait):
+		}
 	}
+}
+
+func cacheRealToken(resp *http.Response) (string, error) {
 	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode != http.StatusOK {
 		return "", fmt.Errorf("the token request answered %d", resp.StatusCode)

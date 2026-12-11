@@ -5,6 +5,8 @@
 //	    release-dispatch.yml's tag validation, from its environment
 //	go run ./internal/tools/release artifacts [DIR]
 //	    the layout, checksums and signature of a built release
+//	go run ./internal/tools/release signatures BASE..HEAD
+//	    verify each commit signature with GitHub
 //	go run ./internal/tools/release signing-key public|secret KEYFILE
 //	    the release signing key's dates, algorithm and secret
 //	go run ./internal/tools/release signing-reminder DUE_FILE
@@ -58,7 +60,7 @@ func run(args []string, e env, stdout, stderr io.Writer) int {
 // subcommand runs the one args names and returns its exit code.
 func subcommand(args []string, e env, stdout, stderr *cliout.Writer) int {
 	if len(args) == 0 {
-		stderr.Println("usage: release tag|artifacts|signing-key|signing-reminder ...")
+		stderr.Println("usage: release tag|artifacts|signatures|signing-key|signing-reminder ...")
 		return 2
 	}
 	switch args[0] {
@@ -74,6 +76,12 @@ func subcommand(args []string, e env, stdout, stderr *cliout.Writer) int {
 			return 1
 		}
 		return 0
+	case "signatures":
+		if len(args) != 2 || args[1] == "" {
+			stderr.Println("usage: release signatures <base>..<head>")
+			return 2
+		}
+		return verifySignatures("", args[1], signatureRepo(e), execGHWithStderr(e, io.Discard), stdout, stderr)
 	case "signing-key":
 		if len(args) != 3 || (args[1] != "public" && args[1] != signingKeySecretMode) {
 			stderr.Println("usage: release signing-key public|secret KEYFILE")
@@ -99,10 +107,14 @@ func subcommand(args []string, e env, stdout, stderr *cliout.Writer) int {
 type gh func(args ...string) ([]byte, error)
 
 func execGH(e env) gh {
+	return execGHWithStderr(e, os.Stderr)
+}
+
+func execGHWithStderr(e env, stderr io.Writer) gh {
 	return func(args ...string) ([]byte, error) {
 		cmd := exec.Command("gh", args...)
 		cmd.Env = e.list()
-		cmd.Stderr = os.Stderr
+		cmd.Stderr = stderr
 		out, err := cmd.Output()
 		if err != nil {
 			return nil, fmt.Errorf("gh %s: %w", strings.Join(args, " "), err)
