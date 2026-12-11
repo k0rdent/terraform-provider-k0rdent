@@ -3,7 +3,6 @@
 package acceptance
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -100,7 +99,7 @@ func (p *pipelineRun) applyKilled(label, method, path string) {
 
 	var providerPIDs []int
 	killed := false
-	out, err := p.runWith(p.signalAfter(gate.accepted, func(cmd *exec.Cmd) {
+	out, err := p.runWithCoreFirstInterruption(p.signalAfterCoreFirst(gate.accepted, func(cmd *exec.Cmd, coreExited <-chan struct{}) {
 		var listErr error
 		providerPIDs, listErr = pipelineProviderChildren(cmd.Process.Pid)
 		if listErr != nil {
@@ -108,12 +107,8 @@ func (p *pipelineRun) applyKilled(label, method, path string) {
 		} else if len(providerPIDs) != 1 {
 			p.t.Errorf("provider processes before runner kill = %d, want one", len(providerPIDs))
 		}
-		if killErr := syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL); killErr != nil {
-			p.t.Errorf("killing the runner process group: %v", killErr)
-			release()
-		} else {
-			killed = true
-		}
+		killInterruptedReplacementCoreFirst(p.t, cmd, coreExited, nil)
+		killed = true
 	}), "apply", "-input=false", label+".tfplan", "-no-color")
 	if !killed {
 		p.t.Fatalf("the runner wasn't killed after an accepted %s %s response", method, path)
@@ -142,30 +137,15 @@ func cmdPID(exit *exec.ExitError) int {
 	return exit.Pid()
 }
 
-func (c *cliRun) runWith(started func(*exec.Cmd), args ...string) (string, error) {
-	c.t.Helper()
-	cmd := c.command(args...)
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-	var stdout bytes.Buffer
-	cmd.Stdout, cmd.Stderr = &stdout, &stdout
-	if err := cmd.Start(); err != nil {
-		c.t.Fatal(err)
-	}
-	if started != nil {
-		started(cmd)
-	}
-	err := cmd.Wait()
-	return stdout.String(), err
-}
-
-func (c *cliRun) signalAfter(accepted <-chan struct{}, signal func(*exec.Cmd)) func(*exec.Cmd) {
-	return func(cmd *exec.Cmd) {
+func (c *cliRun) signalAfterCoreFirst(accepted <-chan struct{}, signal func(*exec.Cmd, <-chan struct{})) func(*exec.Cmd, <-chan struct{}) {
+	return func(cmd *exec.Cmd, coreExited <-chan struct{}) {
 		select {
 		case <-accepted:
-			signal(cmd)
+			c.t.Logf("apply event=gate.held time=%s pid=%d process_group=%d", interruptedReplacementLogTime(), cmd.Process.Pid, cmd.Process.Pid)
+			signal(cmd, coreExited)
 		case <-time.After(time.Minute):
 			c.t.Error("never reached the expected request or response")
-			if err := syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL); err != nil {
+			if err := killInterruptedReplacementProcessGroup(cmd.Process.Pid); err != nil {
 				c.t.Error(err)
 			}
 		}
@@ -207,7 +187,7 @@ func requireProcessGone(t *testing.T, pid int, role string) {
 		}
 		return !running
 	}) {
-		t.Errorf("%s process %d is still running after the process-group kill", role, pid)
+		t.Errorf("%s process %d is still running after the core-first kill", role, pid)
 	}
 }
 

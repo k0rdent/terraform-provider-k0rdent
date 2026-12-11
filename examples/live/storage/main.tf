@@ -22,7 +22,7 @@ terraform {
     }
     kubernetes = {
       source  = "hashicorp/kubernetes"
-      version = ">= 2.36"
+      version = "2.38.0"
     }
   }
 }
@@ -189,12 +189,12 @@ check "claim_bound" {
   }
 
   assert {
-    condition     = alltrue([for s in data.kubernetes_persistent_volume_claim_v1.probe.spec : s.volume_name != ""])
+    condition     = length(data.kubernetes_persistent_volume_claim_v1.probe.spec) == 1 && alltrue([for s in data.kubernetes_persistent_volume_claim_v1.probe.spec : s.volume_name != ""])
     error_message = "The claim ${local.claim_name} isn't bound to a volume. The cluster's storage class didn't provision one."
   }
 
   assert {
-    condition     = alltrue([for s in data.kubernetes_persistent_volume_claim_v1.probe.spec : s.storage_class_name != ""])
+    condition     = length(data.kubernetes_persistent_volume_claim_v1.probe.spec) == 1 && alltrue([for s in data.kubernetes_persistent_volume_claim_v1.probe.spec : s.storage_class_name != ""])
     error_message = "The claim ${local.claim_name} names no storage class, so the cluster has no default class and none was given."
   }
 }

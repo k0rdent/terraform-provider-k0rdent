@@ -120,7 +120,7 @@ func scaleMayRetry(refusal *k0rdent.APIError, state func() (k0rdent.ClusterState
 		return false
 	}
 	now, ok := state()
-	return ok && now == k0rdent.ClusterStateActive
+	return ok && (now == k0rdent.ClusterStateActive || now == k0rdent.ClusterStateCreating || now == k0rdent.ClusterStateUpdating)
 }
 
 func cancellable(state k0rdent.ClusterState) bool {

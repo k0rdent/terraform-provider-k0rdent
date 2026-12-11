@@ -4,9 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"io"
 	"net/http"
-	"syscall"
 	"time"
 
 	"github.com/hashicorp/terraform-plugin-framework/diag"
@@ -250,13 +248,6 @@ func (d *clusterDelete) afterConflict(ctx context.Context) deleteNext {
 		return deleteNextStop
 	}
 	return deleteNextAsk
-}
-
-func gatewayOrDrop(resp *http.Response, err error) bool {
-	if err != nil {
-		return errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, syscall.ECONNRESET)
-	}
-	return resp != nil && (resp.StatusCode == http.StatusBadGateway || resp.StatusCode == http.StatusGatewayTimeout)
 }
 
 func deleteAnswer(resp *http.Response, deleted *k0rdent.DeleteClusterResponse, err error) error {

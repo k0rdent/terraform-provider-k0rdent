@@ -13,8 +13,8 @@ permissions:
   contents: read
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   # The minimum go.mod declares, and not a preference: 1.26.12 is the first
@@ -36,6 +36,14 @@ jobs:
         with:
           go-version: ${{ env.GO_VERSION }}
           cache: false
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830  # v4.3.0
+        with:
+          path: |
+            ~/.cache/go-build
+            ~/go/pkg/mod
+          key: ${{ runner.os }}-go-${{ env.GO_VERSION }}-tracked-ignored-${{ hashFiles('go.sum', '.go-release-version') }}
+          restore-keys: |
+            ${{ runner.os }}-go-${{ env.GO_VERSION }}-tracked-ignored-
       - name: check that no tracked file matches .gitignore
         run: make tracked-ignored
 
@@ -47,9 +55,10 @@ jobs:
   #
   # Like tracked-ignored, it needs no client checkout and no App token, so it
   # cannot be taken down by the thing that took every other job in this
-  # repository's history down.
-  hygiene:
-    name: "health: repo hygiene and signatures"
+  # repository's history down. Workflow lint and the slower zizmor audit run
+  # in their own job below.
+  records:
+    name: "health: repo records and signatures"
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
@@ -62,8 +71,25 @@ jobs:
         with:
           go-version: ${{ env.GO_VERSION }}
           cache: false
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830  # v4.3.0
+        with:
+          path: |
+            ~/.cache/go-build
+            ~/go/pkg/mod
+          key: ${{ runner.os }}-go-${{ env.GO_VERSION }}-records-${{ hashFiles('go.sum', '.go-release-version') }}
+          restore-keys: |
+            ${{ runner.os }}-go-${{ env.GO_VERSION }}-records-
       - name: repository hygiene
         run: make hygiene
+      # git blame needs the whole history, which this job fetches.
+      - name: every pinned download was a week old when it was pinned
+        run: make pin-age-check
+      # Release times come from the module proxy and GitHub when this runs,
+      # so a Dependabot bump needs no release-file update.
+      - name: every Go module, action and pinned tool was a week old when it was pinned
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: make dependency-age-check
       - name: the hygiene gates can still fail
         run: make hygiene-test
       - name: shell blocks in the docs paste into zsh
@@ -75,19 +101,6 @@ jobs:
       # shellcheck comes with the ubuntu-latest image.
       - name: shellcheck the scripts
         run: make shellcheck
-      - name: lint the workflows
-        run: make actionlint
-      - name: the zizmor gate can still fail
-        env:
-          CARGO_TARGET_DIR: ${{ runner.temp }}/zizmor-target
-        run: make zizmor-test
-      # The token turns on zizmor's online audits, such as a pin to a commit
-      # that isn't in the action's repository.
-      - name: audit the workflows for security problems
-        env:
-          CARGO_TARGET_DIR: ${{ runner.temp }}/zizmor-target
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: make zizmor
       - name: work out what this event added
         id: range
         env:
@@ -119,6 +132,39 @@ jobs:
           GOLDEN_RANGE: ${{ steps.range.outputs.range }}
         run: make golden-commits-check
 
+  workflow-audit:
+    name: "health: workflow audit"
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e  # v7.0.0
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          cache: false
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830  # v4.3.0
+        with:
+          path: |
+            ~/.cache/go-build
+            ~/go/pkg/mod
+          key: ${{ runner.os }}-go-${{ env.GO_VERSION }}-workflow-audit-${{ hashFiles('go.sum', '.go-release-version') }}
+          restore-keys: |
+            ${{ runner.os }}-go-${{ env.GO_VERSION }}-workflow-audit-
+      - name: lint the workflows
+        run: make actionlint
+      - name: the zizmor gate can still fail
+        env:
+          CARGO_TARGET_DIR: ${{ runner.temp }}/zizmor-target
+        run: make zizmor-test
+      # The token turns on zizmor's online audits, such as a pin to a commit
+      # that isn't in the action's repository.
+      - name: audit the workflows for security problems
+        env:
+          CARGO_TARGET_DIR: ${{ runner.temp }}/zizmor-target
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: make zizmor
+
   # The deny-list in .github/public-text/: ticket keys, internal links and
   # hosts, people, home paths, deal names and AI trailers. GitHub's secret
   # scanning can't hold custom patterns on a public repository, so this is
@@ -137,6 +183,14 @@ jobs:
         with:
           go-version: ${{ env.GO_VERSION }}
           cache: false
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830  # v4.3.0
+        with:
+          path: |
+            ~/.cache/go-build
+            ~/go/pkg/mod
+          key: ${{ runner.os }}-go-${{ env.GO_VERSION }}-public-text-${{ hashFiles('go.sum', '.go-release-version') }}
+          restore-keys: |
+            ${{ runner.os }}-go-${{ env.GO_VERSION }}-public-text-
       - name: no text that isn't for a public repository
         env:
           DOCS_STYLE_BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
@@ -158,6 +212,9 @@ jobs:
         with:
           go-version: ${{ env.GO_VERSION }}
           cache: true
+      - uses: ./.github/actions/install-cli
+        with:
+          terraform_version: "1.17.2"
       - name: the fake was last checked against the real API at this tree and API version
         run: make real-api-record-check
       # The record, the stack, hardware mode, make live and make live-storage
@@ -184,12 +241,11 @@ jobs:
         with:
           go-version: ${{ env.GO_VERSION }}
           cache: true
-      - uses: hashicorp/setup-terraform@dfe3c3f87815947d99a8997f908cb6525fc44e9e  # v4.0.1
+      - uses: ./.github/actions/install-cli
         with:
           # Hardware mode refuses 1.16.0 to 1.16.4, which can empty the state
           # file on an interrupt (hashicorp/terraform#39287).
           terraform_version: "1.17.2"
-          terraform_wrapper: false
       - name: hardware mode records, cleans up after a kill, and lists what it left
         run: make real-api-check-hardware-test
 
@@ -210,6 +266,14 @@ jobs:
         with:
           go-version: ${{ env.GO_VERSION }}
           cache: false
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830  # v4.3.0
+        with:
+          path: |
+            ~/.cache/go-build
+            ~/go/pkg/mod
+          key: ${{ runner.os }}-go-${{ env.GO_VERSION }}-secrets-${{ hashFiles('go.sum', 'ci/gitleaks/go.sum', '.go-release-version') }}
+          restore-keys: |
+            ${{ runner.os }}-go-${{ env.GO_VERSION }}-secrets-
       - name: the secrets gate can still fail
         run: make secrets-test
       - name: no secrets in the tracked files
@@ -219,7 +283,7 @@ jobs:
           BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
           HEAD: ${{ github.sha }}
         run: |
-          # The same range as the signature check in the hygiene job. No base,
+          # The same range as the signature check in the records job. No base,
           # or an all-zero one, means a first push or a dispatch: the tree
           # scan above is the whole check then.
           if [ -z "$BASE" ] || [ "$BASE" = "0000000000000000000000000000000000000000" ]; then
@@ -273,6 +337,9 @@ jobs:
         with:
           go-version: ${{ env.GO_VERSION }}
           cache: true
+      - uses: ./.github/actions/install-cli
+        with:
+          terraform_version: "1.17.2"
       - name: go test
         run: make test-unit
       - name: provider quality scorecard
@@ -304,10 +371,9 @@ jobs:
         with:
           go-version: ${{ env.GO_VERSION }}
           cache: true
-      - uses: hashicorp/setup-terraform@dfe3c3f87815947d99a8997f908cb6525fc44e9e  # v4.0.1
+      - uses: ./.github/actions/install-cli
         with:
           terraform_version: ${{ matrix.terraform }}
-          terraform_wrapper: false
       - name: acceptance and testing matrix, with rendered HCL on the first leg
         run: make test-fake-lifecycle
         env:
@@ -357,10 +423,9 @@ jobs:
         with:
           go-version: ${{ env.GO_VERSION }}
           cache: true
-      - uses: opentofu/setup-opentofu@a1320f892987e89d278cc92dc5adc984fb93aca4  # v2.0.2
+      - uses: ./.github/actions/install-cli
         with:
           tofu_version: ${{ matrix.tofu }}
-          tofu_wrapper: false
       - name: acceptance under OpenTofu
         run: make test-fake-lifecycle TF_BIN=tofu
 
@@ -387,14 +452,22 @@ jobs:
         with:
           go-version: ${{ env.GO_VERSION }}
           cache: false
-      - name: compare the whole-source measures
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830  # v4.3.0
+        with:
+          path: |
+            ~/.cache/go-build
+            ~/go/pkg/mod
+          key: ${{ runner.os }}-go-${{ env.GO_VERSION }}-sonar-quality-${{ hashFiles('go.sum', '.go-release-version') }}
+          restore-keys: |
+            ${{ runner.os }}-go-${{ env.GO_VERSION }}-sonar-quality-
+      - name: check SonarQube findings and duplication
         env:
           SONAR_CI_RUN: "1"
           SONAR_CI_PORT: "9000"
           SONAR_CI_NETWORK: ${{ job.services.sonarqube.network }}
           SONAR_RESULT_OUT: ${{ runner.temp }}/sonar-result.json
         run: go test ./internal/repocheck -count=1 -v -run '^TestSonarCI$'
-      - name: show measured quality and limits
+      - name: show SonarQube measures in the scorecard
         env:
           SONAR_RESULT: ${{ runner.temp }}/sonar-result.json
         shell: bash
@@ -413,6 +486,9 @@ jobs:
         with:
           go-version: ${{ env.GO_VERSION }}
           cache: true
+          cache-dependency-path: |
+            go.sum
+            Makefile
       - uses: golangci/golangci-lint-action@ba0d7d2ec06a0ea1cb5fa41b2e4a3ab91d21278a  # v9.3.0
         with:
           version: v2.13.2
@@ -437,6 +513,8 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
+          # Blame and the replaced requirement need the pinning commit's parent.
+          fetch-depth: 0
           persist-credentials: false
       - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e  # v7.0.0
         with:
@@ -448,6 +526,27 @@ jobs:
       # library advisories belong to the Go govulncheck runs under.
       - name: reachable known vulnerabilities
         run: make vulncheck
+      # This check validates each listed module and Go toolchain exception in
+      # ci/security-exceptions.txt. govulncheck has to report a vulnerability
+      # this code calls that the version fixes.
+      - name: each security exception is for a called vulnerability its version fixes
+        run: make security-exceptions-check
+
+  vulncheck-binary:
+    name: "security: govulncheck binaries"
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e  # v7.0.0
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          cache: true
+      # Scan the symbols and modules linked by the release build.
+      - name: known vulnerabilities linked into release binaries
+        run: make vulncheck-binary
 
   gosec-budget:
     name: "security: gosec"
@@ -462,6 +561,10 @@ jobs:
         with:
           go-version: ${{ env.GO_VERSION }}
           cache: true
+          cache-dependency-path: |
+            go.sum
+            ci/gosec/go.sum
+            .go-release-version
       - name: Go lint reasons and gosec exception budget
         run: make nolint-check
       - name: extract the comparison revision
@@ -491,6 +594,10 @@ jobs:
         with:
           go-version: ${{ env.GO_VERSION }}
           cache: true
+          cache-dependency-path: |
+            go.sum
+            ci/osv-scanner/go.sum
+            .go-release-version
       - name: the dependency gate can still fail
         run: make osv-test
       - name: check dependencies and pinned GitHub Actions
@@ -512,7 +619,7 @@ jobs:
         with:
           go-version-file: .go-release-version
           cache: true
-      - uses: hashicorp/setup-terraform@dfe3c3f87815947d99a8997f908cb6525fc44e9e  # v4.0.1
+      - uses: ./.github/actions/install-cli
         with:
           terraform_version: "1.17.2"
       - name: verify generated provider documentation
@@ -532,10 +639,9 @@ jobs:
         with:
           go-version: ${{ env.GO_VERSION }}
           cache: true
-      - uses: hashicorp/setup-terraform@dfe3c3f87815947d99a8997f908cb6525fc44e9e  # v4.0.1
+      - uses: ./.github/actions/install-cli
         with:
           terraform_version: "1.17.2"
-          terraform_wrapper: false
       - name: plan the examples against the fake, over both tiers
         run: make test-fake-configuration
 
@@ -547,11 +653,16 @@ jobs:
 
   # The formal pilot's gate: TLC on the lifecycle models, then their
   # replays through the provider against the fake. Cases failing on an open
-  # finding are listed in formal/known-failures.txt and must still fail.
+  # finding are listed in formal/known-failures.txt and must still fail. Each
+  # seed draws other traces, so three run side by side.
   formal:
-    name: "verify: formal models and replays"
+    name: "verify: formal models and replays at seed ${{ matrix.seed }}"
     runs-on: ubuntu-latest
     timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        seed: [55, 7, 13]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
@@ -563,15 +674,16 @@ jobs:
       - name: model check and replay the lifecycle models
         env:
           TLA_TOOLS: https://github.com/tlaplus/tlaplus/releases/download/v1.7.4/tla2tools.jar
+          SEED: ${{ matrix.seed }}
         run: |
           curl -fLsS -o "$RUNNER_TEMP/tla2tools.jar" "$TLA_TOOLS"
-          FORMAL_TLA_JAR="$RUNNER_TEMP/tla2tools.jar" JAVA_BIN="$JAVA_HOME_21_X64/bin/java" \
+          FORMAL_SEED="$SEED" FORMAL_TLA_JAR="$RUNNER_TEMP/tla2tools.jar" JAVA_BIN="$JAVA_HOME_21_X64/bin/java" \
             FORMAL_OUT="$RUNNER_TEMP/formal" go test ./formal/... -count=1 -v -timeout 15m
       - name: keep the replay logs and traces
         if: failure()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
         with:
-          name: formal-replays
+          name: formal-replays-seed-${{ matrix.seed }}
           path: |
             ${{ runner.temp }}/formal/*.log
             ${{ runner.temp }}/formal/*.json
@@ -595,16 +707,14 @@ jobs:
         with:
           go-version: ${{ env.GO_VERSION }}
           cache: true
-      - uses: hashicorp/setup-terraform@dfe3c3f87815947d99a8997f908cb6525fc44e9e  # v4.0.1
+      - uses: ./.github/actions/install-cli
         if: matrix.command == 'terraform'
         with:
           terraform_version: "1.17.2"
-          terraform_wrapper: false
-      - uses: opentofu/setup-opentofu@a1320f892987e89d278cc92dc5adc984fb93aca4  # v2.0.2
+      - uses: ./.github/actions/install-cli
         if: matrix.command == 'tofu'
         with:
           tofu_version: "1.13.11"
-          tofu_wrapper: false
       - name: refresh-only plans find nothing, and plans stay within the unknown budget
         env:
           TF_BIN: ${{ matrix.command }}
@@ -631,10 +741,9 @@ jobs:
         with:
           go-version: ${{ env.GO_VERSION }}
           cache: true
-      - uses: hashicorp/setup-terraform@dfe3c3f87815947d99a8997f908cb6525fc44e9e  # v4.0.1
+      - uses: ./.github/actions/install-cli
         with:
           terraform_version: ${{ matrix.terraform }}
-          terraform_wrapper: false
       - name: state from the previous release plans empty under this build
         run: make test-fake-upgrade UPGRADE_CLIS=terraform
 
@@ -651,10 +760,9 @@ jobs:
         with:
           go-version: ${{ env.GO_VERSION }}
           cache: true
-      - uses: opentofu/setup-opentofu@a1320f892987e89d278cc92dc5adc984fb93aca4  # v2.0.2
+      - uses: ./.github/actions/install-cli
         with:
           tofu_version: "1.13.11"
-          tofu_wrapper: false
       - name: state from the previous release plans empty under this build
         run: make test-fake-upgrade UPGRADE_CLIS=tofu
 
@@ -690,32 +798,8 @@ jobs:
         run: make doctor-script-test
       - name: verify the signing key check
         run: make signing-key-check-test
-      # The rehearsal takes most of this workflow's time, and a pull request
-      # that touches no release input cannot change its result. The build job
-      # still compiles every platform. Pushes and tags always rehearse.
-      - name: did this change a release input
-        id: inputs
-        env:
-          BASE: ${{ github.event.pull_request.base.sha }}
-        run: |
-          # The diff is taken first, so a git failure fails the step instead
-          # of reading as "nothing changed" and skipping the rehearsal.
-          rehearse=true
-          if [ -n "$BASE" ]; then
-            changed="$(git diff --name-only "$BASE" HEAD)"
-            if ! echo "$changed" |
-              grep -E '^(\.goreleaser\.yaml|\.go-release-version|terraform-registry-manifest\.json|main\.go|go\.(mod|sum|work)|\.syft\.ya?ml|Makefile|scripts/.*(release|manifest|syft).*|internal/tools/release/|\.github/)' >/dev/null; then
-              rehearse=false
-            fi
-          fi
-          if [ "$rehearse" = false ]; then
-            echo "No release input changed, so the release rehearsal is skipped."
-            echo "rehearse=false" >> "$GITHUB_OUTPUT"
-          else
-            echo "rehearse=true" >> "$GITHUB_OUTPUT"
-          fi
+      # Every pull request rehearses the release and proves both build paths.
       - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e  # v7.0.0
-        if: steps.inputs.outputs.rehearse == 'true'
         with:
           go-version-file: .go-release-version
           cache: true
@@ -723,8 +807,21 @@ jobs:
       # fetches the same pinned, checksummed syft that make release does in
       # the signing job, with scripts/install-syft.sh.
       - name: build and verify unsigned release artifacts
-        if: steps.inputs.outputs.rehearse == 'true'
         run: make release-validate
+      # Build through the release scan's Make path too. The snapshot supplies
+      # the version so both builds stamp identical bytes. PR CI proves the
+      # equality that the release's two checkouts rely on, without scanning twice.
+      - name: compare goreleaser and Make release binaries
+        shell: bash
+        run: |
+          set -euo pipefail
+          version="$(jq -er '.version' dist/metadata.json)"
+          make VERSION="$version" \
+            DIST="$RUNNER_TEMP/make-release-binaries" \
+            BINARY_SHA256_MANIFEST="$RUNNER_TEMP/release-binaries.sha256" \
+            build-release-binaries
+          EXPECTED_VERSION="$version" \
+            scripts/check-release-binaries.sh dist "$RUNNER_TEMP/release-binaries.sha256"
 
   # Branch protection requires a context named CI, and GitHub publishes one per
   # job, not per workflow. A skipped required check satisfies protection, so a
@@ -788,7 +885,8 @@ jobs:
     if: always()
     needs:
       - tracked-ignored
-      - hygiene
+      - records
+      - workflow-audit
       - public-text
       - real-api-record
       - real-api-hardware
@@ -800,6 +898,7 @@ jobs:
       - sonar-quality
       - lint
       - vulncheck
+      - vulncheck-binary
       - gosec-budget
       - osv
       - docs

@@ -105,7 +105,13 @@ func field(row map[string]any, k string) string {
 	return ""
 }
 
+const defaultPreflightTokenTimeout = 30 * time.Second
+
 func livePreflight(ctx context.Context, o *output, repo string) error {
+	return livePreflightWithTimeout(ctx, o, repo, defaultPreflightTokenTimeout)
+}
+
+func livePreflightWithTimeout(ctx context.Context, o *output, repo string, tokenTimeout time.Duration) error {
 	bin, err := terraformBin()
 	if err != nil {
 		return err
@@ -122,7 +128,7 @@ func livePreflight(ctx context.Context, o *output, repo string) error {
 	o.note("read-only: this creates nothing")
 
 	o.step("1/5  Mint an access token")
-	anon, err := k0rdent.New(c.endpoint)
+	anon, err := k0rdent.New(c.endpoint, k0rdent.WithTimeout(tokenTimeout))
 	if err != nil {
 		return err
 	}

@@ -1,7 +1,6 @@
 package provider
 
 import (
-	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -313,6 +312,17 @@ func (r *projectResource) Update(ctx context.Context, req resource.UpdateRequest
 	if resp.Diagnostics.HasError() {
 		return
 	}
+	id := state.ID.ValueString()
+	if !confirmUpdateIdentity(ctx, req.Private, nameProject, id, &resp.Diagnostics,
+		func(ctx context.Context) (string, bool, diag.Diagnostics) {
+			got, readDiags := readObject(ctx, nameProject, r.reader(state.OrganizationID.ValueString(), id))
+			if got == nil {
+				return "", false, readDiags
+			}
+			return uidOf(got.Uid), true, readDiags
+		}) {
+		return
+	}
 
 	md, changed, diags := plan.metadata().patch(ctx, state.metadata())
 	resp.Diagnostics.Append(diags...)
@@ -345,13 +355,30 @@ func (r *projectResource) Delete(ctx context.Context, req resource.DeleteRequest
 		return
 	}
 	org, id := state.OrganizationID.ValueString(), state.ID.ValueString()
-	region := cmp.Or(state.Region.ValueString(), r.meta.Region)
+	region := state.Region.ValueString()
+	identity := deleteIdentity{id: id, uid: heldUID(ctx, req.Private)}
+	owned := projectStates.deleteTarget(identity, r.reader(org, id))
 	projectStates.destroy(ctx, r.meta.Wait, func(ctx context.Context) (*http.Response, []byte, error) {
-		if err := checkProjectDelete(ctx, r.meta, region, id, &resp.Diagnostics); err != nil {
+		if err := checkOwnProjectDelete(ctx, r.meta, region, owned, &resp.Diagnostics); err != nil {
 			return nil, nil, err
 		}
 		return rawWriteResult(r.meta.Client.DeleteProjectInOrgWithResponse(ctx, org, id))
-	}, r.reader(org, id), &resp.Diagnostics)
+	}, owned.read, identity, &resp.Diagnostics)
+}
+
+func checkOwnProjectDelete(ctx context.Context, meta *Meta, region string, owned deleteTarget[k0rdent.Project], diags *diag.Diagnostics) error {
+	var checked diag.Diagnostics
+	refused := checkProjectDelete(ctx, meta, region, owned.identity.id, &checked)
+	moved := owned.verify(ctx)
+	var another anotherObject
+	if errors.Is(moved, errDeleteTargetGone) || errors.As(moved, &another) {
+		return moved
+	}
+	diags.Append(checked...)
+	if refused != nil {
+		return refused
+	}
+	return moved
 }
 
 func (r *projectResource) reader(org, id string) stateRead[k0rdent.Project] {
@@ -376,6 +403,7 @@ func (r *projectResource) refuseExisting(ctx context.Context, plan tfsdk.Plan, _
 var projectStates = stateKind[k0rdent.Project]{
 	name:     nameProject,
 	resource: projectResourceSuffix,
+	uid:      func(p k0rdent.Project) string { return uidOf(p.Uid) },
 	deleting: string(k0rdent.ProjectStatusDeleting),
 	state: func(p k0rdent.Project) (string, bool) {
 		return stateString(p.Status), stateString(p.Status) != ""

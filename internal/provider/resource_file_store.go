@@ -879,10 +879,11 @@ func (r *fileStoreResource) Delete(ctx context.Context, req resource.DeleteReque
 	}
 	defer cancel()
 	id := state.ID.ValueString()
+	owned := r.deleteTarget(target, deleteIdentity{id: id, uid: heldUID(ctx, req.Private)})
 
-	live, err := r.awaitDeletable(ctx, target, id)
+	live, err := r.awaitDeletable(ctx, owned)
 	if err != nil {
-		addWaitError(&resp.Diagnostics, "The file store could not be deleted", err)
+		addDeleteError(&resp.Diagnostics, "The file store could not be deleted", err)
 		return
 	}
 	if live == nil {
@@ -898,17 +899,18 @@ func (r *fileStoreResource) Delete(ctx context.Context, req resource.DeleteReque
 
 	detached := consumersBlockDelete(*live)
 	if detached {
-		warnOnUnlistedConsumers(ctx, state, *live, &resp.Diagnostics)
-		record := func(fs k0rdent.FileStore) { recordDetach(ctx, fs, state, &resp.State, &resp.Diagnostics) }
-		if !r.detachConsumers(ctx, target, id, live.CapacityGiB, record, &resp.Diagnostics) {
+		hooks := detachHooks{
+			sending: func() { warnOnUnlistedConsumers(ctx, state, *live, &resp.Diagnostics) },
+			record:  func(fs k0rdent.FileStore) { recordDetach(ctx, fs, state, &resp.State, &resp.Diagnostics) },
+		}
+		if !r.detachConsumers(ctx, target, owned, live.CapacityGiB, hooks, &resp.Diagnostics) {
 			return
 		}
 	}
 
-	gone, err := r.deleteOnceIdle(ctx, target, id)
+	gone, err := r.deleteOnceIdle(ctx, target, owned)
 	if err != nil {
-		addWaitError(&resp.Diagnostics, "Could not delete the file store", err)
-		if detached {
+		if !reportFileStoreDelete(&resp.Diagnostics, err) && detached {
 			addDetachedNote(id, &resp.Diagnostics)
 		}
 		return
@@ -970,6 +972,15 @@ func recordDetach(ctx context.Context, fs k0rdent.FileStore, prior fileStoreMode
 			"The destroy carries on.\n\n%s", fs.Id, strings.Join(reasons, "\n"))))
 }
 
+func reportFileStoreDelete(diags *diag.Diagnostics, err error) (dropped bool) {
+	var another anotherObject
+	if !errors.As(err, &another) && deleteLeftUnanswered(err) {
+		addUnansweredDelete(diags, fileStoreStates.name, err)
+		return false
+	}
+	return addDeleteError(diags, "Could not delete the file store", err)
+}
+
 func addDetachedNote(id string, diags *diag.Diagnostics) {
 	diags.AddWarning("The file store's consumers were detached", redactDiagnosticText(fmt.Sprintf(
 		"The destroy detached every consumer from %s before the step that failed, so they have "+
@@ -977,14 +988,19 @@ func addDetachedNote(id string, diags *diag.Diagnostics) {
 			"here. Running `terraform apply` instead grants the configured consumers again.", id)))
 }
 
-func (r *fileStoreResource) deleteOnceIdle(ctx context.Context, target clusterTarget, id string) (bool, error) {
+func (r *fileStoreResource) deleteTarget(target clusterTarget, identity deleteIdentity) deleteTarget[k0rdent.FileStore] {
+	return fileStoreStates.deleteTarget(identity, r.reader(target, identity.id))
+}
+
+func (r *fileStoreResource) deleteOnceIdle(ctx context.Context, target clusterTarget, owned deleteTarget[k0rdent.FileStore]) (bool, error) {
 	var gone bool
 	// Never `force=true`: it drops the record and leaves the backing data orphaned.
-	read := r.reader(target, id)
 	err := awaitAdmitted(ctx, r.meta.Wait, "the file store to accept the delete",
 		func(ctx context.Context) (*http.Response, []byte, error) {
-			return rawWriteResult(r.meta.Client.DeleteFileStoreWithResponse(ctx, target.region, target.project, id,
-				&k0rdent.DeleteFileStoreParams{}))
+			return owned.checkThenDelete(ctx, func(ctx context.Context) (*http.Response, []byte, error) {
+				return rawWriteResult(r.meta.Client.DeleteFileStoreWithResponse(ctx, target.region, target.project, owned.identity.id,
+					&k0rdent.DeleteFileStoreParams{}))
+			})
 		},
 		func(ctx context.Context, resp *http.Response, body []byte) (bool, *k0rdent.APIError, error) {
 			switch {
@@ -995,16 +1011,21 @@ func (r *fileStoreResource) deleteOnceIdle(ctx context.Context, target clusterTa
 				return true, nil, nil
 			}
 			checked := k0rdent.CheckResponse(resp, body)
+			if gatewayOrDrop(resp, nil) {
+				return false, nil, unansweredDelete{checked}
+			}
 			var refusal *k0rdent.APIError
 			if !errors.As(checked, &refusal) || !refusal.HasReason("CONFLICT_IN_USE") {
 				return false, nil, checked
 			}
-			live, vanished, readErr := readWhileDeleting(ctx, read)
+			live, vanished, readErr := owned.current(ctx)
 			switch {
 			case vanished:
 				gone = true
 				return true, nil, nil
-			case readErr != nil, live == nil:
+			case readErr != nil && owned.identity.uid != "":
+				return false, nil, readErr
+			case live == nil:
 				return false, nil, checked
 			case stateString(live.State) == fileStoreStates.deleting:
 				return true, nil, nil
@@ -1013,16 +1034,21 @@ func (r *fileStoreResource) deleteOnceIdle(ctx context.Context, target clusterTa
 			}
 			return false, nil, checked
 		})
+	switch {
+	case errors.Is(err, errDeleteTargetGone):
+		return true, nil
+	case errors.Is(err, errDeleteUnderWay):
+		return false, nil
+	}
 	return gone, err
 }
 
-func (r *fileStoreResource) awaitDeletable(ctx context.Context, target clusterTarget, id string) (*k0rdent.FileStore, error) {
+func (r *fileStoreResource) awaitDeletable(ctx context.Context, owned deleteTarget[k0rdent.FileStore]) (*k0rdent.FileStore, error) {
 	var live *k0rdent.FileStore
-	read := r.reader(target, id)
 	err := waitFor(ctx, r.meta.Wait, "the file store to finish provisioning before it is deleted", func(ctx context.Context) (bool, error) {
 		var gone bool
 		var err error
-		live, gone, err = readWhileDeleting(ctx, read)
+		live, gone, err = owned.current(ctx)
 		if live == nil {
 			return gone, err
 		}
@@ -1031,23 +1057,41 @@ func (r *fileStoreResource) awaitDeletable(ctx context.Context, target clusterTa
 	return live, err
 }
 
-func (r *fileStoreResource) detachConsumers(ctx context.Context, target clusterTarget, id string, capacity int64, record func(k0rdent.FileStore), diags *diag.Diagnostics) bool {
+type detachHooks struct {
+	sending func()
+	record  func(k0rdent.FileStore)
+}
+
+func (r *fileStoreResource) detachConsumers(ctx context.Context, target clusterTarget, owned deleteTarget[k0rdent.FileStore], capacity int64, hooks detachHooks, diags *diag.Diagnostics) bool {
 	const action = "detach the file store's consumers before deleting it"
 	// The contract wants an updatable field, so capacity goes unchanged. No etag: a stale one would refuse an approved destroy.
-	read := r.reader(target, id)
+	id := owned.identity.id
 	busy := newBusyRetry("updateFileStore", r.meta.Wait, dependsOn(fmt.Sprintf("the file store %q", id),
-		read, fileStoreStates.state, string(k0rdent.FileStoreStateCreating)))
+		owned.read, fileStoreStates.state, string(k0rdent.FileStoreStateCreating)))
 	var detached *k0rdent.UpdateFileStoreResponse
 	var err error
 	waitErr := busy.sendUntilSettled(ctx, func(ctx context.Context) (*http.Response, []byte, error) {
-		detached, err = r.meta.Client.UpdateFileStoreWithResponse(ctx, target.region, target.project, id,
+		if err = owned.verify(ctx); err != nil {
+			return nil, nil, err
+		}
+		if hooks.sending != nil {
+			hooks.sending()
+			hooks.sending = nil
+		}
+		detached, err = r.meta.Client.UpdateFileStoreWithResponse(owned.withConfirmation(ctx), target.region, target.project, id,
 			k0rdent.FileStoreUpdateRequest{
 				CapacityGiB: &capacity,
 				Consumers:   &[]k0rdent.Consumer{},
 			})
 		return rawWriteResult(detached, err)
 	})
+	var another anotherObject
 	switch {
+	case errors.Is(err, errDeleteTargetGone):
+		return true
+	case errors.As(err, &another):
+		another.report(diags)
+		return false
 	case waitErr != nil:
 		busy.report(diags, action, detached.HTTPResponse, detached.Body, waitErr)
 		return false
@@ -1062,23 +1106,24 @@ func (r *fileStoreResource) detachConsumers(ctx context.Context, target clusterT
 		addConcurrentEditHint(detached.HTTPResponse, detached.Body, diags)
 		return false
 	}
-	if record != nil {
-		record(*detached.JSON200)
+	if hooks.record != nil {
+		hooks.record(*detached.JSON200)
 	}
 
 	err = waitFor(ctx, r.meta.Wait, "the file store's consumers to be detached", func(ctx context.Context) (bool, error) {
-		got, gone, readErr := readWhileDeleting(ctx, read)
+		got, gone, readErr := owned.current(ctx)
 		if got == nil {
 			return gone, readErr
 		}
-		if record != nil {
-			record(*got)
+		if hooks.record != nil {
+			hooks.record(*got)
 		}
 		return detachSettled(*got), nil
 	})
 	if err != nil {
-		addWaitError(diags, "The file store's consumers did not finish detaching before the delete", err)
-		addDetachedNote(id, diags)
+		if !addDeleteError(diags, "The file store's consumers did not finish detaching before the delete", err) {
+			addDetachedNote(id, diags)
+		}
 		return false
 	}
 	return true
@@ -1149,6 +1194,7 @@ func (r *fileStoreResource) refuseExisting(ctx context.Context, plan tfsdk.Plan,
 var fileStoreStates = stateKind[k0rdent.FileStore]{
 	name:     fileStoreKind,
 	resource: fileStoreResourceSuffix,
+	uid:      func(fs k0rdent.FileStore) string { return uidOf(fs.Uid) },
 	deleting: string(k0rdent.FileStoreStateDeleting),
 	state: func(fs k0rdent.FileStore) (string, bool) {
 		return stateString(fs.State), stateString(fs.State) != ""

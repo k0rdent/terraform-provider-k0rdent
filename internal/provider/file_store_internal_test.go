@@ -534,8 +534,8 @@ func TestDetachConsumersProceedsWhenThePatchIs404(t *testing.T) {
 
 	r := &fileStoreResource{meta: testClusterMeta(t, api.URL, 2*time.Second)}
 	var diags diag.Diagnostics
-	proceed := r.detachConsumers(context.Background(),
-		clusterTarget{region: "test", project: "test"}, "fs-1", 100, nil, &diags)
+	target := clusterTarget{region: "test", project: "test"}
+	proceed := r.detachConsumers(context.Background(), target, r.deleteTarget(target, deleteIdentity{id: "fs-1"}), 100, detachHooks{}, &diags)
 	if !patched {
 		t.Fatal("detachConsumers never sent the PATCH")
 	}
@@ -1112,7 +1112,8 @@ func TestDetachConsumersSendsAnEmptyList(t *testing.T) {
 	}}
 	r := &fileStoreResource{meta: testClusterMeta(t, api.serve(t).URL, 2*time.Second)}
 	var diags diag.Diagnostics
-	r.detachConsumers(context.Background(), clusterTarget{region: "test", project: "test"}, "fs-1", 100, nil, &diags)
+	target := clusterTarget{region: "test", project: "test"}
+	r.detachConsumers(context.Background(), target, r.deleteTarget(target, deleteIdentity{id: "fs-1"}), 100, detachHooks{}, &diags)
 	if len(api.patches) != 1 {
 		t.Fatalf("%d PATCHes, want the detach", len(api.patches))
 	}

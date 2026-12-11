@@ -415,7 +415,7 @@ var busyConflictDecisions = map[string]busyConflictDecision{
 	"scaleCluster": {
 		says: "Scale is admitted only from the settled `active` state",
 		elsewhere: "the cluster resource sends its scale inside a wait that resends a 409 with no " +
-			"reason, CONFLICT_STATE or CONFLICT_VERSION while the cluster reads `active` (scaleMayRetry)",
+			"reason, CONFLICT_STATE or CONFLICT_VERSION while the cluster reads `active`, `creating` or `updating` (scaleMayRetry)",
 	},
 	"scaleInstanceGroup": {
 		says: "scale is admitted only from the settled `active` state",

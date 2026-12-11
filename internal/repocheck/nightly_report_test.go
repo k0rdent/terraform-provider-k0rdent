@@ -129,7 +129,7 @@ func runNightlyReport(t *testing.T, script string, c nightlyReportCase) string {
 	cmd.Env = append(os.Environ(),
 		"PATH="+bin+string(os.PathListSeparator)+os.Getenv("PATH"),
 		"GH_LOG="+log, "ISSUES="+c.issues, "GH_REPO=o/r", "RUN_ID=1", "RUN_URL=https://example.invalid/run/1",
-		"DEMO="+c.result, "SIGNING_KEY="+c.result, "CLI_RELEASES="+c.result)
+		"DEMO="+c.result, "SIGNING_KEY="+c.result, "CLI_RELEASES="+c.result, "HOLDS="+c.result)
 	if out, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("the report step failed: %v\n%s", err, out)
 	}

@@ -559,20 +559,21 @@ var webhookURL = stringCheck{
 	described: "must be an absolute http or https URL with a host",
 	check: func(raw string) (string, string) {
 		u, err := url.Parse(raw)
-		switch {
-		case err != nil:
-			return "Not a URL", fmt.Sprintf("%q doesn't parse as a URL: %v.", raw, err)
-		case !u.IsAbs() || u.Host == "":
-			return "Not an absolute URL",
-				fmt.Sprintf("%q has to be an absolute URL, scheme and host included, such as "+
-					"https://hooks.example.com/k0rdent. The platform POSTs to it from outside this configuration.", raw)
-		case u.Scheme != "http" && u.Scheme != schemeHTTPS:
-			return "Not an http or https URL",
-				fmt.Sprintf("%q uses %q, and the platform only delivers over http or https.", raw, u.Scheme)
-		case u.User != nil:
+		if u != nil && u.User != nil {
 			return "A URL with credentials in it",
 				"The URL carries a user name or password, and it's stored in state as written. Take them " +
 					"out: a receiver knows a delivery is genuine from its signature, under `secret_wo`."
+		}
+		switch {
+		case err != nil:
+			return "Not a URL", "The URL doesn't parse. Use an absolute http or https URL with a host."
+		case !u.IsAbs() || u.Host == "":
+			return "Not an absolute URL",
+				"The URL has to be absolute, scheme and host included, such as " +
+					"https://hooks.example.com/k0rdent. The platform POSTs to it from outside this configuration."
+		case u.Scheme != "http" && u.Scheme != schemeHTTPS:
+			return "Not an http or https URL",
+				fmt.Sprintf("The URL uses %q, and the platform only delivers over http or https.", u.Scheme)
 		}
 		return "", ""
 	},

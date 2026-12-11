@@ -71,6 +71,13 @@ const vpcsSegment = "/networking/vpcs/"
 
 func networkPath(id string) string { return "/v1/networking/networks/" + id }
 
+func (o *objects) instanceGroupVPC(version fakeVersion, id, uid string) {
+	if version.vpcs != nil && len(version.vpcs) == 0 {
+		return
+	}
+	o.vpcForOwner("instance_group", id, uid)
+}
+
 func (o *objects) vpcForOwner(ownerKind, ownerID, ownerUID string) {
 	vpc := "vpc-" + ownerID
 	backend := "nico"
@@ -78,7 +85,7 @@ func (o *objects) vpcForOwner(ownerKind, ownerID, ownerUID string) {
 		backend = "ufo"
 	}
 	v := &fakeVPC{
-		id: vpc, uid: uidFor(o.scope, "vpc", vpc), backend: backend,
+		id: vpc, uid: o.newUID("vpc", vpc), backend: backend,
 		owner: ownerID, ownerKind: ownerKind, ownerUID: ownerUID,
 		securityGroups: []string{}, state: "active",
 	}
@@ -445,6 +452,18 @@ func (s *state) listVPCs(w http.ResponseWriter, r *http.Request) {
 	// The owner filters match the owner's uid, not its id.
 	cluster := r.URL.Query().Get("clusterId")
 	group := r.URL.Query().Get("instanceGroupId")
+	if cluster != "" || group != "" {
+		s.mu.Lock()
+		empty := s.emptyOwnedVPCLists > 0
+		if empty {
+			s.emptyOwnedVPCLists--
+		}
+		s.mu.Unlock()
+		if empty {
+			vpcList.serve(w, r, []any{})
+			return
+		}
+	}
 	serveObjects(s, w, r, vpcKind, vpcList, vpcJSON, func(v *fakeVPC) bool {
 		return (cluster == "" || (v.ownerKind == "cluster" && v.ownerUID == cluster)) &&
 			(group == "" || (v.ownerKind == "instance_group" && v.ownerUID == group))

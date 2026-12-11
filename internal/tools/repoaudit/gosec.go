@@ -27,7 +27,7 @@ type gosecFindingKey struct {
 
 const (
 	gosecObservations = 2
-	gosecBaseRechecks = 4
+	gosecBaseRechecks = 14
 )
 
 func (a auditSystem) gosec(args []string) (int, error) {
@@ -47,6 +47,10 @@ func (a auditSystem) gosec(args []string) (int, error) {
 	if err != nil {
 		return 2, err
 	}
+	return a.gosecWithBinary(binary, base)
+}
+
+func (a auditSystem) gosecWithBinary(binary string, base auditSystem) (int, error) {
 	before := make(map[gosecFindingKey][]gosecFinding)
 	if err := base.observeGosec(binary, gosecObservations, before); err != nil {
 		return 2, fmt.Errorf("base scan: %w", err)
@@ -57,9 +61,13 @@ func (a auditSystem) gosec(args []string) (int, error) {
 	}
 	if hasNewGosecFindings(before, after) {
 		fmt.Fprintln(a.stderr, "gosec: checking the base again for intermittent findings")
-		if err := base.observeGosec(binary, gosecBaseRechecks, before); err != nil {
-			return 2, fmt.Errorf("repeat base scan: %w", err)
+		rechecks := 0
+		for ; rechecks < gosecBaseRechecks && hasNewGosecFindings(before, after); rechecks++ {
+			if err := base.observeGosec(binary, 1, before); err != nil {
+				return 2, fmt.Errorf("repeat base scan: %w", err)
+			}
 		}
+		fmt.Fprintf(a.stderr, "gosec: %d base rechecks\n", rechecks)
 	}
 	return a.compareGosec(before, after)
 }

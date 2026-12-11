@@ -10,7 +10,8 @@ stores, projects and webhooks.
   and the
   [OpenTofu Registry](https://search.opentofu.org/provider/k0rdent/k0rdent/latest)
 - Tested with Terraform 1.15.5 and the two newest minor versions of Terraform
-  and OpenTofu, listed in the [support matrix](docs/support-matrix.md)
+  and OpenTofu once a release is a week old, listed in the
+  [support matrix](docs/support-matrix.md)
 - Not Terraform 1.16.0 to 1.16.4 ([why](docs/known-limitations.md#terraform-1160-to-1164))
 - Reference docs: [`docs/`](docs/index.md), the same pages both registries show
 

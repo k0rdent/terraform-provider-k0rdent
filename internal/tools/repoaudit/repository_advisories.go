@@ -24,6 +24,7 @@ import (
 
 const repoAdvisoryAudit = "repo-advisories"
 const advisoryHost = "api.github.com"
+const advisoryScheme = "https"
 
 type goDependency struct {
 	Path, Version string
@@ -83,7 +84,7 @@ func (a auditSystem) scanRepositoryAdvisories(ctx context.Context, root string) 
 		if err != nil {
 			return 1, fmt.Errorf("read public advisories for %s: %w", repo, err)
 		}
-		matches, err := matchRepositoryAdvisories(pages, repos[repo])
+		matches, err := matchRepositoryAdvisories(pages, repos[repo], reviewedFixFrom(ctx, client, token))
 		if err != nil {
 			return 1, fmt.Errorf("evaluate advisories for %s: %w", repo, err)
 		}
@@ -122,12 +123,12 @@ func checkAdvisoryRedirect(req *http.Request, via []*http.Request) error {
 }
 
 func isAdvisoryURL(target *url.URL) bool {
-	return target.Scheme == "https" && target.Host == advisoryHost && target.User == nil &&
+	return target.Scheme == advisoryScheme && target.Host == advisoryHost && target.User == nil &&
 		strings.HasSuffix(target.Path, "/security-advisories")
 }
 
 func fetchAdvisoryPages(ctx context.Context, client *http.Client, repo, token string) ([][]repositoryAdvisory, error) {
-	endpoint := &url.URL{Scheme: "https", Host: advisoryHost, Path: "/repos/" + repo + "/security-advisories",
+	endpoint := &url.URL{Scheme: advisoryScheme, Host: advisoryHost, Path: "/repos/" + repo + "/security-advisories",
 		RawQuery: "state=published&per_page=100"}
 	var pages [][]repositoryAdvisory
 	for endpoint != nil {
@@ -141,17 +142,64 @@ func fetchAdvisoryPages(ctx context.Context, client *http.Client, repo, token st
 	return pages, nil
 }
 
-func fetchAdvisoryPage(ctx context.Context, client *http.Client, endpoint *url.URL, token string) ([]repositoryAdvisory, *url.URL, error) {
+func getAdvisoryJSON(ctx context.Context, client *http.Client, endpoint *url.URL, token string) (*http.Response, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint.String(), nil)
 	if err != nil {
-		return nil, nil, err
+		return nil, err
 	}
 	req.Header.Set("Accept", "application/vnd.github+json")
 	req.Header.Set("X-GitHub-Api-Version", "2026-03-10")
 	if token != "" {
 		req.Header.Set("Authorization", "Bearer "+token)
 	}
-	resp, err := client.Do(req)
+	return client.Do(req)
+}
+
+type reviewedFix func(id, module string) (string, error)
+
+func reviewedFixFrom(ctx context.Context, client *http.Client, token string) reviewedFix {
+	return func(id, module string) (string, error) {
+		resp, err := getAdvisoryJSON(ctx, client, &url.URL{Scheme: advisoryScheme, Host: advisoryHost, Path: "/advisories/" + id}, token)
+		if err != nil {
+			return "", err
+		}
+		defer resp.Body.Close()
+		if resp.StatusCode == http.StatusNotFound {
+			return "", nil
+		}
+		if resp.StatusCode != http.StatusOK {
+			return "", fmt.Errorf("GitHub answered HTTP %d for the reviewed advisory", resp.StatusCode)
+		}
+		return reviewedFixFor(resp.Body, module)
+	}
+}
+
+type reviewedAdvisory struct {
+	Vulnerabilities []struct {
+		Package      advisoryPackage
+		FirstPatched string `json:"first_patched_version"`
+	}
+}
+
+func reviewedFixFor(body io.Reader, module string) (string, error) {
+	var reviewed reviewedAdvisory
+	if err := json.NewDecoder(body).Decode(&reviewed); err != nil {
+		return "", fmt.Errorf("decode the reviewed advisory: %w", err)
+	}
+	var fixes []string
+	for _, vulnerable := range reviewed.Vulnerabilities {
+		if vulnerable.Package.Name != "" && vulnerable.Package.inModule(module) {
+			fixes = append(fixes, vulnerable.FirstPatched)
+		}
+	}
+	if len(fixes) != 1 {
+		return "", nil
+	}
+	return fixes[0], nil
+}
+
+func fetchAdvisoryPage(ctx context.Context, client *http.Client, endpoint *url.URL, token string) ([]repositoryAdvisory, *url.URL, error) {
+	resp, err := getAdvisoryJSON(ctx, client, endpoint, token)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -332,17 +380,18 @@ type repositoryAdvisory struct {
 	Vulnerabilities []struct {
 		Package advisoryPackage
 		Range   string `json:"vulnerable_version_range"`
+		Patched string `json:"patched_versions"`
 	}
 }
 
-func matchRepositoryAdvisories(pages [][]repositoryAdvisory, selected []goDependency) ([]string, error) {
+func matchRepositoryAdvisories(pages [][]repositoryAdvisory, selected []goDependency, reviewed reviewedFix) ([]string, error) {
 	if len(pages) == 0 || slices.ContainsFunc(pages, func(page []repositoryAdvisory) bool { return page == nil }) {
 		return nil, errors.New("the advisory endpoint did not return a collection")
 	}
 	var findings []string
 	for _, page := range pages {
 		for _, advisory := range page {
-			matches, err := advisory.matchModules(selected)
+			matches, err := advisory.matchModules(selected, reviewed)
 			if err != nil {
 				return nil, err
 			}
@@ -352,7 +401,7 @@ func matchRepositoryAdvisories(pages [][]repositoryAdvisory, selected []goDepend
 	return findings, nil
 }
 
-func (a repositoryAdvisory) matchModules(selected []goDependency) ([]string, error) {
+func (a repositoryAdvisory) matchModules(selected []goDependency, reviewed reviewedFix) ([]string, error) {
 	if a.ID == "" || a.State == "" {
 		return nil, errors.New("an advisory is missing its identifier or state")
 	}
@@ -369,12 +418,24 @@ func (a repositoryAdvisory) matchModules(selected []goDependency) ([]string, err
 			if err != nil {
 				return nil, fmt.Errorf("%s for %s: %w", a.ID, dep.Path, err)
 			}
+			if match && atOrAfterOnlyPatch(dep.Version, vulnerable.Patched) {
+				fixed, err := reviewed(a.ID, dep.Path)
+				if err != nil {
+					return nil, fmt.Errorf("%s for %s: %w", a.ID, dep.Path, err)
+				}
+				match = !atOrAfterOnlyPatch(dep.Version, fixed)
+			}
 			if match {
 				findings = append(findings, fmt.Sprintf("%s %s is affected by %s (%s)", dep.Path, dep.Version, a.ID, vulnerable.Range))
 			}
 		}
 	}
 	return findings, nil
+}
+
+func atOrAfterOnlyPatch(version, patched string) bool {
+	reference := "v" + strings.TrimPrefix(strings.TrimSpace(patched), "v")
+	return semver.IsValid(reference) && semver.Compare(version, reference) >= 0
 }
 
 var goMajorDir = regexp.MustCompile(`^v(?:[2-9]|[1-9][0-9]+)$`)
@@ -393,9 +454,23 @@ func (p advisoryPackage) inModule(module string) bool {
 
 var advisoryTerm = regexp.MustCompile(`^\s*(<=|>=|<|>|=)?\s*(v?[0-9][^\s,]*)\s*$`)
 
+var advisoryThroughTerm = regexp.MustCompile(`^\s*(?:>=\s*)?(v?[0-9][^\s,]*)\s+through\s+(v?[0-9][^\s,]*)\s*$`)
+
+func advisoryTerms(sequence string) []string {
+	var terms []string
+	for _, term := range strings.Split(sequence, ",") {
+		if bounds := advisoryThroughTerm.FindStringSubmatch(term); bounds != nil {
+			terms = append(terms, ">= "+bounds[1], "<= "+bounds[2])
+			continue
+		}
+		terms = append(terms, term)
+	}
+	return terms
+}
+
 func inAdvisoryRange(version, sequence string) (bool, error) {
 	match := true
-	for _, term := range strings.Split(sequence, ",") {
+	for _, term := range advisoryTerms(sequence) {
 		parts := advisoryTerm.FindStringSubmatch(term)
 		if parts == nil {
 			return false, fmt.Errorf("unsupported Go version range %q", sequence)

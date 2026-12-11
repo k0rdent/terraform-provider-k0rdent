@@ -26,13 +26,23 @@ const formalGroupCollection = "/v1/regions/" + formalRegion + "/projects/" + for
 
 func startLifecycleFake(t *testing.T) *fakeserver.Fake {
 	t.Helper()
+	return startLifecycleFakeWithCatalog(t, false)
+}
+
+func startLifecycleFakeWithVPCWaitTypes(t *testing.T) *fakeserver.Fake {
+	t.Helper()
+	return startLifecycleFakeWithCatalog(t, true)
+}
+
+func startLifecycleFakeWithCatalog(t *testing.T, vpcWaitTestTypes bool) *fakeserver.Fake {
+	t.Helper()
 	dir := t.TempDir()
 	bin, err := fakeserver.Build(dir, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 	fake, err := fakeserver.Start(fakeserver.Options{Bin: bin, SecretsFile: filepath.Join(dir, "creds"),
-		URLFile: filepath.Join(dir, "url"), Log: io.Discard, Owned: true})
+		URLFile: filepath.Join(dir, "url"), Log: io.Discard, Owned: true, VPCWaitTestTypes: vpcWaitTestTypes})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -445,7 +455,11 @@ func replaceUnderTheID(req *http.Request, sender *formalProxy, get, post formalR
 		}
 		return fmt.Errorf("the group never settled")
 	}
-	if err := settle(func(r formalReply) bool { return bytes.Contains(r.body, []byte(`"state":"active"`)) }); err != nil {
+	// A project reports status where other kinds report state.
+	active := func(r formalReply) bool {
+		return bytes.Contains(r.body, []byte(`"state":"active"`)) || bytes.Contains(r.body, []byte(`"status":"active"`))
+	}
+	if err := settle(active); err != nil {
 		return "", err
 	}
 	deleted, err := sender.send(ctx, formalRequest{http.MethodDelete, get.path, get.header, nil})
@@ -462,4 +476,44 @@ func replaceUnderTheID(req *http.Request, sender *formalProxy, get, post formalR
 	var row formalRow
 	err = json.Unmarshal(made.body, &row)
 	return row.UID, err
+}
+
+// A destroy reads its plan's refresh, then sends DELETE by ID. If another tool
+// replaces the group in between, the destroy must not delete the other tool's
+// group. The cluster's delete reads and checks the UID first. This checks the
+// instance group's.
+func TestAnInstanceGroupDestroyLeavesAGroupMadeSinceThePlan(t *testing.T) {
+	if os.Getenv("FORMAL_REPLACEMENT_REPLAY") == "" {
+		t.Skip("set FORMAL_REPLACEMENT_REPLAY=1 to run the instance group destroy identity check")
+	}
+	fake := startLifecycleFake(t)
+	id := "formal-group-destroy-swap"
+	p := &swapProxy{t: t, sender: &formalProxy{fake: fake, path: formalGroupCollection + "/" + id}}
+	proxy := httptest.NewServer(p)
+	defer proxy.Close()
+	run := lifecycleGroupRun(t, proxy.URL, id, fake, 1, 1)
+	null := tftypes.NewValue(run.obj, nil)
+	created := run.apply(t.Context(), null, run.plan(null, nil))
+	if errs := diagnosticErrors(created.diags); len(errs) != 0 || created.state.IsNull() {
+		t.Fatalf("create: %v", errs)
+	}
+	refreshed, private := run.read(created.state, created.private)
+	p.mu.Lock()
+	post := p.post
+	p.mu.Unlock()
+	req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, proxy.URL, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	get := formalRequest{http.MethodGet, p.sender.path, post.header, nil}
+	theirs, err := replaceUnderTheID(req, p.sender, get, post)
+	if err != nil {
+		t.Fatalf("another tool replacing the group: %v", err)
+	}
+	destroyed := run.destroy(refreshed, private)
+	left, err := p.sender.inspect(t.Context())
+	if err != nil || left.UID != theirs {
+		t.Fatalf("the destroy planned for our group left %q, want the other tool's %s untouched (errors %v, read error %v)",
+			left.UID, theirs, diagnosticErrors(destroyed.diags), err)
+	}
 }

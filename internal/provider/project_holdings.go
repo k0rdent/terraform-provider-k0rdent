@@ -9,7 +9,6 @@ import (
 
 	"github.com/hashicorp/terraform-plugin-framework/diag"
 	"github.com/hashicorp/terraform-plugin-log/tflog"
-	openapi_types "github.com/oapi-codegen/runtime/types"
 
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent"
 )
@@ -36,26 +35,19 @@ func collection[T any](kind string, list func(context.Context, *Meta, clusterTar
 	}}
 }
 
-func uidString(u *openapi_types.UUID) string {
-	if u == nil {
-		return ""
-	}
-	return u.String()
-}
-
 var projectCollections = []projectCollection{
 	collection(nameCluster, listClusters, func(c k0rdent.Cluster) projectRow {
-		return projectRow{id: c.Id, state: stateString(c.State), uid: uidString(c.Uid)}
+		return projectRow{id: c.Id, state: stateString(c.State), uid: uidOf(c.Uid)}
 	}),
 	collection("instance group", listInstanceGroups, func(g k0rdent.InstanceGroup) projectRow {
-		return projectRow{id: g.Id, state: stateString(g.State), uid: uidString(g.Uid)}
+		return projectRow{id: g.Id, state: stateString(g.State), uid: uidOf(g.Uid)}
 	}),
 	collection("VPC", func(ctx context.Context, meta *Meta, target clusterTarget, diags *diag.Diagnostics) ([]k0rdent.VPC, bool) {
 		return listVPCs(ctx, meta, target, k0rdent.ListVPCsParams{}, diags)
 	}, func(v k0rdent.VPC) projectRow {
 		// The contract: "there is no tenant create/PATCH/DELETE for a VPC".
-		return projectRow{id: v.Id, state: stateString(v.State), uid: uidString(v.Uid), owned: true,
-			owner: uidString(v.OwnerId), ownerKind: strings.ReplaceAll(stateString(v.OwnerKind), "_", " ")}
+		return projectRow{id: v.Id, state: stateString(v.State), uid: uidOf(v.Uid), owned: true,
+			owner: uidOf(v.OwnerId), ownerKind: strings.ReplaceAll(stateString(v.OwnerKind), "_", " ")}
 	}),
 	collection(nameNetwork, listNetworks, func(n k0rdent.Network) projectRow {
 		v, err := networkViewOf(n)
@@ -70,7 +62,7 @@ var projectCollections = []projectCollection{
 	}, func(g k0rdent.SecurityGroup) projectRow {
 		kind := stateString(g.OwnerKind)
 		return projectRow{id: g.Id, state: stateString(g.State), owned: kind != "",
-			owner: uidString(g.OwnerId), ownerKind: strings.ToUpper(kind)}
+			owner: uidOf(g.OwnerId), ownerKind: strings.ToUpper(kind)}
 	}),
 	collection("file store", listFileStores, func(f k0rdent.FileStore) projectRow {
 		return projectRow{id: f.Id, state: stateString(f.State)}
@@ -78,12 +70,49 @@ var projectCollections = []projectCollection{
 }
 
 type projectHoldings struct {
-	held, unread []string
-	leftover     []projectLeftover
+	held, unread     []string
+	leftover         []projectLeftover
+	regionMismatches []string
+}
+
+func regionMismatchDetail(diags diag.Diagnostics) string {
+	for _, d := range diags.Errors() {
+		for _, line := range strings.Split(d.Detail(), "\n") {
+			if line == "Reason: "+regionMismatch {
+				return d.Detail()
+			}
+			reasons, ok := strings.CutPrefix(line, "Detail reasons: ")
+			if ok && slices.Contains(strings.Split(reasons, ", "), regionMismatch) {
+				return d.Detail()
+			}
+		}
+	}
+	return ""
 }
 
 type projectLeftover struct {
 	kind, id, line string
+}
+
+type projectCollectionRead struct {
+	rows           []projectRow
+	problem        string
+	regionMismatch string
+}
+
+func readProjectCollection(ctx context.Context, meta *Meta, target clusterTarget, c projectCollection) projectCollectionRead {
+	var d diag.Diagnostics
+	rows, ok := c.list(ctx, meta, target, &d)
+	if ok && !d.HasError() && d.WarningsCount() == 0 {
+		return projectCollectionRead{rows: rows}
+	}
+	problem := "listing them failed"
+	if errs := d.Errors(); len(errs) > 0 {
+		problem = errs[0].Summary()
+	} else if d.WarningsCount() > 0 {
+		problem = "the list changed while it was read"
+	}
+	return projectCollectionRead{problem: problem, regionMismatch: regionMismatchDetail(d)}
 }
 
 func projectHolds(ctx context.Context, meta *Meta, region, project string) projectHoldings {
@@ -100,18 +129,16 @@ func projectHolds(ctx context.Context, meta *Meta, region, project string) proje
 	var all []listed
 	owners, unread := map[string]bool{}, map[string]bool{}
 	for _, c := range projectCollections {
-		var d diag.Diagnostics
-		rows, ok := c.list(ctx, meta, target, &d)
-		if !ok {
-			why := "listing them failed"
-			if errs := d.Errors(); len(errs) > 0 {
-				why = errs[0].Summary()
+		read := readProjectCollection(ctx, meta, target, c)
+		if read.problem != "" {
+			h.unread = append(h.unread, fmt.Sprintf("%ss: %s", c.kind, read.problem))
+			if read.regionMismatch != "" {
+				h.regionMismatches = append(h.regionMismatches, fmt.Sprintf("%ss in region %s:\n%s", c.kind, region, read.regionMismatch))
 			}
-			h.unread = append(h.unread, fmt.Sprintf("%ss: %s", c.kind, why))
 			unread[c.kind] = true
 			continue
 		}
-		for _, r := range rows {
+		for _, r := range read.rows {
 			// The contract's clusterId carries the cluster's uid, and the fake's carries its id.
 			owners[r.id], owners[r.uid] = true, true
 			all = append(all, listed{c.kind, r})
@@ -139,15 +166,45 @@ func projectKeeps(id string) string {
 		"count against the organization's quota until they're deleted themselves.", id)
 }
 
+func projectDeleteRegions(ctx context.Context, meta *Meta, region string) ([]string, []string) {
+	if region != "" {
+		return []string{region}, nil
+	}
+	rows, err := meta.regions(ctx)
+	if err != nil {
+		return nil, []string{fmt.Sprintf("regions: %v", err)}
+	}
+	regions := projectRegionIDs(rows)
+	if len(regions) == 0 {
+		return regions, []string{"regions: none of the listed regions can hold projects"}
+	}
+	return regions, nil
+}
+
 func checkProjectDelete(ctx context.Context, meta *Meta, region, id string, diags *diag.Diagnostics) error {
-	h := projectHolds(ctx, meta, region, id)
-	if meta.DeleteNonemptyProjects || len(h.held)+len(h.unread) == 0 {
-		h.leftover = awaitLeftovers(ctx, meta, clusterTarget{region: region, project: id}, h.leftover)
+	regions, unread := projectDeleteRegions(ctx, meta, region)
+	h := projectHoldings{unread: unread}
+	for _, region := range regions {
+		found := projectHolds(ctx, meta, region, id)
+		if meta.DeleteNonemptyProjects || len(found.held)+len(found.unread) == 0 {
+			found.leftover = awaitLeftovers(ctx, meta, clusterTarget{region: region, project: id}, found.leftover)
+		}
+		h.held = append(h.held, found.held...)
+		h.unread = append(h.unread, found.unread...)
+		h.leftover = append(h.leftover, found.leftover...)
+		h.regionMismatches = append(h.regionMismatches, found.regionMismatches...)
 	}
 	warnPlatformLeftovers(id, h.leftover, diags)
 	if meta.DeleteNonemptyProjects {
 		warnProjectLeaves(id, h.held, h.unread, diags)
 		return nil
+	}
+	if region == "" && len(h.regionMismatches) > 0 {
+		diags.AddError(fmt.Sprintf("Project %q has a region missing from state, so it wasn't deleted", id),
+			redactDiagnosticText(fmt.Sprintf("The platform refused a holdings list because the project is in another region:\n\n%s\n\n"+
+				"Run `terraform apply -refresh-only` to record the project's region in state, then run the destroy again.",
+				strings.Join(h.regionMismatches, "\n\n"))))
+		return errDeleteRefused
 	}
 	if len(h.held) == 0 && len(h.unread) == 0 {
 		return nil
@@ -252,7 +309,7 @@ func stillLeft(ctx context.Context, meta *Meta, target clusterTarget, left []pro
 		}
 		var d diag.Diagnostics
 		rows, ok := c.list(ctx, meta, target, &d)
-		if !ok {
+		if !ok || d.HasError() || d.WarningsCount() > 0 {
 			continue
 		}
 		live[c.kind] = map[string]bool{}

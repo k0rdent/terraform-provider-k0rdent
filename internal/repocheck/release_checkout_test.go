@@ -2,8 +2,10 @@ package repocheck
 
 import (
 	"fmt"
+	"os"
 	"path/filepath"
 	"reflect"
+	"sort"
 	"strings"
 	"testing"
 
@@ -86,6 +88,244 @@ func releaseCheckoutWorkflows(t *testing.T) map[string]string {
 
 func TestTheReleaseCheckoutIsProvenOnPullRequests(t *testing.T) {
 	if err := validateReleaseCheckout(releaseCheckoutWorkflows(t)); err != nil {
+		t.Fatal(err)
+	}
+}
+
+type releaseShellCommand struct {
+	line  int
+	words []string
+}
+
+func releaseShellWords(line string) []string {
+	var words []string
+	var word strings.Builder
+	inWord := false
+	var quote byte
+	for i := 0; i < len(line); i++ {
+		c := line[i]
+		if quote != 0 {
+			quote, i = releaseShellQuotedByte(line, i, quote, &word)
+			continue
+		}
+		switch {
+		case strings.ContainsRune("'\"", rune(c)):
+			quote = c
+			inWord = true
+		case c == '\\':
+			inWord = true
+			if i+1 < len(line) {
+				i++
+				word.WriteByte(line[i])
+			}
+		case c == '#' && !inWord:
+			return words
+		case strings.ContainsRune(" \t\r", rune(c)):
+			if inWord {
+				words = append(words, word.String())
+				word.Reset()
+				inWord = false
+			}
+		default:
+			word.WriteByte(c)
+			inWord = true
+		}
+	}
+	return append(words, releaseShellCurrentWord(&word, inWord)...)
+}
+
+func releaseShellCurrentWord(word *strings.Builder, inWord bool) []string {
+	if !inWord {
+		return nil
+	}
+	return []string{word.String()}
+}
+
+func releaseShellQuotedByte(line string, i int, quote byte, word *strings.Builder) (byte, int) {
+	if line[i] == quote {
+		return 0, i
+	}
+	if line[i] == '\\' && quote == '"' && i+1 < len(line) {
+		i++
+	}
+	word.WriteByte(line[i])
+	return quote, i
+}
+
+func releaseShellCommands(markdown string) []releaseShellCommand {
+	lines := strings.Split(markdown, "\n")
+	var commands []releaseShellCommand
+	inFence := false
+	for i := 0; i < len(lines); i++ {
+		lineNumber := i + 1
+		if strings.HasPrefix(strings.TrimSpace(lines[i]), "```") {
+			inFence = !inFence
+			continue
+		}
+		if !inFence {
+			continue
+		}
+		line := lines[i]
+		for strings.HasSuffix(line, `\`) && i+1 < len(lines) {
+			line = strings.TrimSuffix(line, `\`) + lines[i+1]
+			i++
+		}
+		words := releaseShellWords(line)
+		start := 0
+		appendCommand := func(end int) {
+			if start < end {
+				commands = append(commands, releaseShellCommand{line: lineNumber, words: words[start:end]})
+			}
+		}
+		for j, word := range words {
+			switch word {
+			case "&&", "||", ";", "|":
+				appendCommand(j)
+				start = j + 1
+			}
+		}
+		appendCommand(len(words))
+	}
+	return commands
+}
+
+func isReleaseDispatch(words []string) bool {
+	return len(words) >= 4 && words[0] == "gh" && words[1] == "workflow" && words[2] == "run" &&
+		filepath.Base(words[3]) == releaseCheckoutDispatch
+}
+
+func releaseDispatchInputs(words []string) map[string]bool {
+	passed := make(map[string]bool)
+	for i := 4; i < len(words); i++ {
+		var argument string
+		switch {
+		case words[i] == "-f" || words[i] == "-F" || words[i] == "--field" || words[i] == "--raw-field":
+			if i+1 == len(words) {
+				continue
+			}
+			i++
+			argument = words[i]
+		case strings.HasPrefix(words[i], "--field="):
+			argument = strings.TrimPrefix(words[i], "--field=")
+		default:
+			continue
+		}
+		name, _, ok := strings.Cut(argument, "=")
+		if ok && name != "" {
+			passed[name] = true
+		}
+	}
+	return passed
+}
+
+func validateReleaseDispatchDocumentation(markdown string, required []string) error {
+	found := false
+	for _, command := range releaseShellCommands(markdown) {
+		if !isReleaseDispatch(command.words) {
+			continue
+		}
+		found = true
+		passed := releaseDispatchInputs(command.words)
+		for _, name := range required {
+			if !passed[name] {
+				return fmt.Errorf("RELEASE.md:%d: dispatch %q doesn't pass required input %q", command.line, strings.Join(command.words, " "), name)
+			}
+		}
+	}
+	if !found {
+		return fmt.Errorf("RELEASE.md has no gh workflow run %s command in a fenced code block", releaseCheckoutDispatch)
+	}
+	return nil
+}
+
+func TestReleaseShellWords(t *testing.T) {
+	cases := []struct {
+		name, line string
+		want       []string
+	}{
+		{"double quotes", `gh workflow run "release-dispatch.yml"`, []string{"gh", "workflow", "run", "release-dispatch.yml"}},
+		{"single quotes and empty words", `'gh' workflow '' ""`, []string{"gh", "workflow", "", ""}},
+		{"backslash escapes", `gh\ workflow run release-dispatch.yml proof\#commit`, []string{"gh workflow", "run", "release-dispatch.yml", "proof#commit"}},
+		{"double quoted backslashes", `"proof\"commit" "signed\\commit"`, []string{`proof"commit`, `signed\commit`}},
+		{"comment starts a word", `gh workflow run release-dispatch.yml # -f proof_commit=ignored`, []string{"gh", "workflow", "run", "release-dispatch.yml"}},
+		{"hash inside a word", `-f tag=v1#rc`, []string{"-f", "tag=v1#rc"}},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			if got := releaseShellWords(c.line); !reflect.DeepEqual(got, c.want) {
+				t.Fatalf("releaseShellWords(%q) = %#v, want %#v", c.line, got, c.want)
+			}
+		})
+	}
+}
+
+func TestReleaseDispatchMatcher(t *testing.T) {
+	const validDispatch = "```sh\ngh workflow run release-dispatch.yml -f tag=v1 -f proof_commit=abc\n```\n"
+	cases := []struct {
+		name, markdown string
+		wantErr        bool
+	}{
+		{"short fields", validDispatch, false},
+		{"short raw fields and a quoted workflow", "```sh\ngh workflow run \"release-dispatch.yml\" -F tag=v1 -F proof_commit=abc\n```\n", false},
+		{"long fields in a bash fence", "```bash\ngh workflow run release-dispatch.yml --field tag=v1 --field proof_commit=abc\n```\n", false},
+		{"long raw fields in a shell fence", "```shell\ngh workflow run release-dispatch.yml --raw-field tag=v1 --raw-field proof_commit=abc\n```\n", false},
+		{"equals fields in a console fence", "```console\ngh workflow run release-dispatch.yml --field=tag=v1 --field=proof_commit=abc\n```\n", false},
+		{"continued path in an unlabeled fence", "```\ngh workflow run .github/workflows/release-dispatch.yml \\\n  --ref main -f tag=v1 -f proof_commit=abc\n```\n", false},
+		{"no dispatch", "```sh\ngit status\n```\n", true},
+		{"dispatch outside a fence", "gh workflow run release-dispatch.yml -f tag=v1 -f proof_commit=abc\n", true},
+		{"bash fence missing an input", validDispatch + "```bash\ngh workflow run release-dispatch.yml -f tag=v1\n```\n", true},
+		{"shell fence missing an input", validDispatch + "```shell\ngh workflow run release-dispatch.yml -f tag=v1\n```\n", true},
+		{"console fence missing an input", validDispatch + "```console\ngh workflow run release-dispatch.yml -f tag=v1\n```\n", true},
+		{"unlabeled fence missing an input", validDispatch + "```\ngh workflow run release-dispatch.yml -f tag=v1\n```\n", true},
+		{"quoted workflow missing an input", validDispatch + "```sh\ngh workflow run \"release-dispatch.yml\" -f tag=v1\n```\n", true},
+		{"commented field", "```sh\ngh workflow run release-dispatch.yml -f tag=v1 # -f proof_commit=abc\n```\n", true},
+		{"continued dispatch missing an input", "```sh\ngh workflow run release-dispatch.yml --ref main \\\n  -f tag=v1\n```\n", true},
+		{"and separator", "```sh\ngh workflow run release-dispatch.yml -f tag=v1 -f proof_commit=abc && gh workflow run release-dispatch.yml -f tag=v1\n```\n", true},
+		{"or separator", "```sh\ngh workflow run release-dispatch.yml -f tag=v1 -f proof_commit=abc || gh workflow run release-dispatch.yml -f tag=v1\n```\n", true},
+		{"semicolon separator", "```sh\ngh workflow run release-dispatch.yml -f tag=v1 -f proof_commit=abc ; gh workflow run release-dispatch.yml -f tag=v1\n```\n", true},
+		{"pipe separator", "```sh\ngh workflow run release-dispatch.yml -f tag=v1 -f proof_commit=abc | gh workflow run release-dispatch.yml -f tag=v1\n```\n", true},
+		{"line separator", "```sh\ngh workflow run release-dispatch.yml -f tag=v1 -f proof_commit=abc\ngh workflow run release-dispatch.yml -f tag=v1\n```\n", true},
+	}
+	required := []string{"tag", "proof_commit"}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			err := validateReleaseDispatchDocumentation(c.markdown, required)
+			if (err != nil) != c.wantErr {
+				t.Fatalf("validateReleaseDispatchDocumentation() error = %v, want error %t", err, c.wantErr)
+			}
+		})
+	}
+}
+
+// The documented dispatch has to track the workflow's required inputs. A new
+// input otherwise fails only after a maintainer starts a release.
+func TestReleaseDispatchDocumentsEveryRequiredInput(t *testing.T) {
+	workflow := releaseCheckoutWorkflows(t)[releaseCheckoutDispatch]
+	var doc struct {
+		On struct {
+			WorkflowDispatch struct {
+				Inputs map[string]struct {
+					Required bool `yaml:"required"`
+				} `yaml:"inputs"`
+			} `yaml:"workflow_dispatch"`
+		} `yaml:"on"`
+	}
+	if err := yaml.Unmarshal([]byte(workflow), &doc); err != nil {
+		t.Fatalf("parse %s: %v", releaseCheckoutDispatch, err)
+	}
+	required := make([]string, 0, len(doc.On.WorkflowDispatch.Inputs))
+	for name, input := range doc.On.WorkflowDispatch.Inputs {
+		if input.Required {
+			required = append(required, name)
+		}
+	}
+	sort.Strings(required)
+
+	raw, err := os.ReadFile(filepath.Join(repoRoot(t), "RELEASE.md"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := validateReleaseDispatchDocumentation(string(raw), required); err != nil {
 		t.Fatal(err)
 	}
 }

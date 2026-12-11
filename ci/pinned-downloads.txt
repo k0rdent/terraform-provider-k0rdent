@@ -1,0 +1,116 @@
+# Third-party downloads CI runs, each pinned to the SHA-256 of what it
+# fetches. One line per archive: tool, version, platform (GOOS_GOARCH, or
+# what kind of download it is) and SHA-256. The comment above each release
+# says where its checksums came from.
+#
+# Each release also has a line "tool version released TIME", from the
+# vendor's own release record. make pin-age-check fails when a release was
+# pinned less than a week after that. internal/repocheck/pin_age_test.go
+# names the age and says why.
+#
+# A release's own signature isn't enough. HashiCorp's release-signing keys
+# were reported leaked on 2026-12-05, so a signature can't tell a replaced
+# Terraform archive from the real one. Each checksum here matches a second
+# source. While the hold in internal/repocheck/holds_test.go covers
+# Terraform, a Terraform checksum's second source has to be dated before the
+# hold began by a server that isn't HashiCorp's: GitHub's record of the push
+# to HashiCorp's Homebrew tap, or an Internet Archive capture. make cli-pin
+# reads both sources and writes a release's lines here. TESTING.md has the
+# steps.
+
+# releases.hashicorp.com's terraform_1.15.5_SHA256SUMS, read 2026-12-07.
+# GitHub's activity log doesn't show the tap's commit for 1.15.5 pushed
+# before 2026-12-05, so it matches the Internet Archive's copy of each
+# archive (web.archive.org captures 20260601104711 and 20260605165958 and
+# 20260605165959).
+terraform 1.15.5 darwin_amd64 3687d07c034b3e7deed5b072cd8ae2b34835bcb139baec3fc4f5fd534dabf5ed
+terraform 1.15.5 darwin_arm64 01137660510005b918bba82154866fbeac4393163d8277c2abe861dfb5842c3c
+terraform 1.15.5 linux_amd64 702b2136af6728c8ff037f843dd2dbce2b7ad88786b7381d1d72aefa250f601c
+terraform 1.15.5 linux_arm64 06e7b48de826146c6d9331ba35b13da12332d8392be30d1dd6b789ba4713fff0
+terraform 1.15.5 released 2026-05-27T14:53:40.804Z
+
+# releases.hashicorp.com's terraform_1.16.7_SHA256SUMS, read 2026-12-07. The
+# tap never carried 1.16.7, so it matches the Internet Archive's copy of
+# each archive (web.archive.org captures 20261113031307 and 20261113031309).
+terraform 1.16.7 darwin_amd64 d17d1053bcbde650a8a919b7218ef2886eac76c474306e9ecd8bd64427408741
+terraform 1.16.7 darwin_arm64 81e98d9186e0cd1bc88caeb2403453fdd4bdeedd574ca4dbe8fb6a2880c9c51a
+terraform 1.16.7 linux_amd64 5454efcf7fc87f0c2113111b9a5c7182f0ca1c6f0f23a1e110a50770a8fe473b
+terraform 1.16.7 linux_arm64 2d6a3f1098de94f1672aaa4e6873ef91ade9eac38851d3a403e2009193208de4
+terraform 1.16.7 released 2026-10-22T09:31:21.176Z
+
+# releases.hashicorp.com's terraform_1.17.2_SHA256SUMS, read 2026-12-07,
+# matches Formula/terraform.rb in github.com/hashicorp/homebrew-tap at
+# 12acb275db932e1e08c71a8b9103560eb07e985a, pushed 2026-11-11T12:14:40Z by
+# GitHub's activity log.
+terraform 1.17.2 darwin_amd64 66b472dcc36cf770d83757ed4d002c476174842c05c68637b40a7e99519cf3e1
+terraform 1.17.2 darwin_arm64 da0c7ef278a911347862758e7573a5907365e66485c2637cf5c217c5e227992e
+terraform 1.17.2 linux_amd64 e6f16b2f0b137ee5729caa8c4e79a3bae4ee261acd198a1fcfa8584a6296605b
+terraform 1.17.2 linux_arm64 858e08c181a76b6b223e8c767a8e983922eebe2d062db949a2de66ce040c368c
+terraform 1.17.2 released 2026-11-11T11:57:56.765Z
+
+# tofu_1.12.13_SHA256SUMS on the GitHub release, read 2026-12-07, whose
+# .gpgsig verifies against OpenTofu's key
+# E3E6E43D84CB852EADB0051D0C0AF313E5FD9F80, matches the SHA-256 GitHub
+# computed for each asset at upload.
+tofu 1.12.13 darwin_amd64 e29e189e0a6665c6ee6557de821706b9d726478b20ea836378816dbfde1be850
+tofu 1.12.13 darwin_arm64 3a939a802f4fab7be5daae2f58f258781df03fbce550a1484b83139aeb87e5f9
+tofu 1.12.13 linux_amd64 4414965d848085690a5fde0a22a5d5d66eb02023054ac70f8d4bbf4c65f1ef69
+tofu 1.12.13 linux_arm64 ac8c3ebbd13d9ccdeaa76b10a1116d709b7e393c54d90f06b3e753b5fb7098c4
+tofu 1.12.13 released 2026-11-30T14:57:26Z
+
+# tofu_1.13.11_SHA256SUMS on the GitHub release, read 2026-12-07, whose
+# .gpgsig verifies against OpenTofu's key
+# E3E6E43D84CB852EADB0051D0C0AF313E5FD9F80, matches the SHA-256 GitHub
+# computed for each asset at upload.
+tofu 1.13.11 darwin_amd64 52cb9745f7d2c0c60429afa2f775c5462345baed6888168c1df42b8ac32d873e
+tofu 1.13.11 darwin_arm64 4566b9368d342ea4761705f2b617a05af78fac37970aa9e7b572bd5027c50449
+tofu 1.13.11 linux_amd64 3bbd03884e96daa05e11c94ae3d785ba4506d945993c636868eb9b847e3298ba
+tofu 1.13.11 linux_arm64 9ac9aba534832edfa9d667a818841374ec04c3355dd22d746fc3ca66a50f4c6a
+tofu 1.13.11 released 2026-11-30T15:11:05Z
+
+# syft_1.42.3_checksums.txt on the GitHub release. The release's date is its
+# GitHub publish time. scripts/install-syft.sh holds the same checksums.
+syft 1.42.3 darwin_amd64 c00d01b7c43504708c8922d643d1cbaefa62ca8876baa4d2c2cf4c3be43707a9
+syft 1.42.3 darwin_arm64 d71ee7db2be0fe2e96f679fd9d69ef04274cc86c8604707797080a21070b3f32
+syft 1.42.3 linux_amd64 0d6be741479eddd2c8644a288990c04f3df0d609bbc1599a005532a9dff63509
+syft 1.42.3 linux_arm64 dc630590c953347789d08f8ebf57c7d8094db89100785fcd94b1cddeac791804
+syft 1.42.3 released 2026-03-19T17:08:34Z
+
+# The zizmor crate on crates.io, built from source by repoaudit. The date is
+# the crate version's crates.io publish time. internal/tools/repoaudit/install.go
+# holds the same checksum.
+zizmor 1.33.1 crate 82f8a58633fbe8fb57b45c54ff2e1a00b055c825716dab2230c7ee86f5d2c61e
+zizmor 1.33.1 released 2026-11-22T22:18:39.033769Z
+
+# The sonarqube:26.10.0.133078-community image index on Docker Hub, which
+# the SonarQube job in .github/workflows/ci.yml runs by digest. The date is
+# when Docker Hub says the tag was last pushed.
+sonarqube 26.10.0.133078-community image f95aaa9016dd4e92c7d70691167a6d96dbb5d8acffd61eba1cb4335d364a7840
+sonarqube 26.10.0.133078-community released 2026-10-29T22:53:29.449966Z
+
+# hashicorp/kubernetes 2.38.0, the provider the walkthrough's nodes/ and
+# examples/live/storage lock in their .terraform.lock.hcl as zh checksums.
+# releases.hashicorp.com's terraform-provider-kubernetes_2.38.0_SHA256SUMS,
+# read 2026-12-07, from the registry by terraform providers lock. The
+# linux_amd64 and darwin_arm64 checksums are also in lock files that
+# unrelated public repositories committed, found by GitHub code search.
+terraform-provider-kubernetes 2.38.0 darwin_amd64 5136e51765d6a0b9e4dbcc3b38821e9736bd2136cf15e9aac11668f22db117d2
+terraform-provider-kubernetes 2.38.0 darwin_arm64 1be998e67206f7cfc4ffe77c01a09ac91ce725de0abaec9030b22c0a832af44f
+terraform-provider-kubernetes 2.38.0 freebsd_386 924fb0257e2d03e03e2bfe9c7b99aa73c195b1f19412ca09960001bee3c50d15
+terraform-provider-kubernetes 2.38.0 freebsd_amd64 4a99ec8d91193af961de1abb1f824be73df07489301d62e6141a656b3ebfff12
+terraform-provider-kubernetes 2.38.0 freebsd_arm 326803fe5946023687d603f6f1bab24de7af3d426b01d20e51d4e6fbe4e7ec1b
+terraform-provider-kubernetes 2.38.0 linux_386 de0805e10ebe4c83ce3b728a67f6b0f9d18be32b25146aa89116634df5145ad4
+terraform-provider-kubernetes 2.38.0 linux_amd64 d39861aa21077f1bc899bc53e7233262e530ba8a3a2d737449b100daeb303e4d
+terraform-provider-kubernetes 2.38.0 linux_arm 0af928d776eb269b192dc0ea0f8a3f0f5ec117224cd644bdacdc682300f84ba0
+terraform-provider-kubernetes 2.38.0 linux_arm64 63fab47349852d7802fb032e4f2b6a101ee1ce34b62557a9ad0f0f0f5b6ecfdc
+terraform-provider-kubernetes 2.38.0 manifest f569b65999264a9416862bca5cd2a6177d94ccb0424f3a4ef424428912b9cb3c
+terraform-provider-kubernetes 2.38.0 windows_386 b63a0be5e233f8f6727c56bed3b61eb9456ca7a8bb29539fba0837f1badf1396
+terraform-provider-kubernetes 2.38.0 windows_amd64 faf23e45f0090eef8ba28a8aac7ec5d4fdf11a36c40a8d286304567d71c1e7db
+terraform-provider-kubernetes 2.38.0 released 2025-07-21T18:14:17.939Z
+
+# The TLA+ tools jar the formal model checks in formal/ run, from the
+# tlaplus/tlaplus v1.7.4 GitHub release, hashed here on 2026-12-07. The date
+# is the release's GitHub publish time. formal/models_test.go holds the same
+# checksum.
+tla2tools 1.7.4 jar 936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88
+tla2tools 1.7.4 released 2024-08-05T20:16:41Z

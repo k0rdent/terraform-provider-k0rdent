@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"net/http"
 	"slices"
@@ -322,23 +323,35 @@ func warnBindingReplacement(diags *diag.Diagnostics, vpc string, oldDefault defa
 func (r *vpcSecurityGroupsResource) Create(ctx context.Context, req resource.CreateRequest, resp *resource.CreateResponse) {
 	defer syncIdentity(ctx, r.meta, resp.Identity, &resp.Diagnostics, &resp.State)
 	r.apply(ctx, req.Plan.Get, timeouts.Value.Create, &resp.State, resp.Private, &resp.Diagnostics,
-		func(ctx context.Context, state vpcSecurityGroupsModel) {
+		vpcSecurityGroupsApplyOptions{created: func(ctx context.Context, state vpcSecurityGroupsModel) {
 			resp.Diagnostics.Append(recordUID(ctx, resp.Private, state.uid)...)
 			// The plan can't warn about a VPC it didn't know yet.
 			if r.scopedDefaultGroup(ctx, state.VPC, state.Region, state.Project) == defaultGroupMissing {
 				warnNoDefaultOnCreate(&resp.Diagnostics, state.VPC.ValueString())
 			}
-		})
+		}})
 }
 
 func (r *vpcSecurityGroupsResource) Update(ctx context.Context, req resource.UpdateRequest, resp *resource.UpdateResponse) {
 	defer syncIdentity(ctx, r.meta, resp.Identity, &resp.Diagnostics, &resp.State)
-	r.apply(ctx, req.Plan.Get, timeouts.Value.Update, &resp.State, resp.Private, &resp.Diagnostics, nil)
+	var prior vpcSecurityGroupsModel
+	resp.Diagnostics.Append(req.State.Get(ctx, &prior)...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+	r.apply(ctx, req.Plan.Get, timeouts.Value.Update, &resp.State, resp.Private, &resp.Diagnostics,
+		vpcSecurityGroupsApplyOptions{prior: &prior, held: req.Private})
+}
+
+type vpcSecurityGroupsApplyOptions struct {
+	prior   *vpcSecurityGroupsModel
+	held    privateState
+	created func(context.Context, vpcSecurityGroupsModel)
 }
 
 func (r *vpcSecurityGroupsResource) apply(ctx context.Context, get func(context.Context, any) diag.Diagnostics,
 	limit func(timeouts.Value, context.Context, time.Duration) (time.Duration, diag.Diagnostics),
-	dst *tfsdk.State, private privateWriter, diags *diag.Diagnostics, created func(context.Context, vpcSecurityGroupsModel)) {
+	dst *tfsdk.State, private privateWriter, diags *diag.Diagnostics, opts vpcSecurityGroupsApplyOptions) {
 	const action = "attach the security groups to the VPC"
 	var plan vpcSecurityGroupsModel
 	ctx, cancel, target, ok := beginScoped(ctx, get, limit, diags, r.meta, vpcStates, &plan)
@@ -346,6 +359,9 @@ func (r *vpcSecurityGroupsResource) apply(ctx context.Context, get func(context.
 		return
 	}
 	defer cancel()
+	if !r.confirmBindingUpdate(ctx, target, opts.prior, opts.held, diags) {
+		return
+	}
 
 	// Never nil: an omitted securityGroups is a 422, not "change nothing".
 	groups := []string{}
@@ -357,7 +373,7 @@ func (r *vpcSecurityGroupsResource) apply(ctx context.Context, get func(context.
 	vpc := plan.VPC.ValueString()
 	// Held from the write to its record, so an older instance's destroy sees both or neither.
 	release := vpcBindingsOf(r.meta).hold(target, vpc)
-	set, busy, waitErr, err := r.sendBinding(ctx, target, vpc, groups)
+	set, busy, waitErr, err := r.sendBinding(ctx, target, vpc, groups, nil)
 	token := newBindingToken()
 	if set.JSON202 != nil {
 		vpcBindingsOf(r.meta).wrote(target, vpc, set.JSON202.SecurityGroups, token)
@@ -403,9 +419,19 @@ func (r *vpcSecurityGroupsResource) apply(ctx context.Context, get func(context.
 		return
 	}
 	diags.Append(dst.Set(ctx, &out)...)
-	if created != nil {
-		created(ctx, out)
+	if opts.created != nil {
+		opts.created(ctx, out)
 	}
+}
+
+func (r *vpcSecurityGroupsResource) confirmBindingUpdate(ctx context.Context, target clusterTarget,
+	prior *vpcSecurityGroupsModel, held privateState, diags *diag.Diagnostics) bool {
+	if prior == nil {
+		return true
+	}
+	o := scopedOps[vpcSecurityGroupsModel, k0rdent.VPC]{states: vpcStates, read: r.read}
+	_, ok := o.confirmUpdate(ctx, target, *prior, held, diags)
+	return ok
 }
 
 func (r *vpcSecurityGroupsResource) readBack(ctx context.Context, target clusterTarget, plan vpcSecurityGroupsModel, diags *diag.Diagnostics) (vpcSecurityGroupsModel, bool) {
@@ -443,17 +469,22 @@ func (r *vpcSecurityGroupsResource) Delete(ctx context.Context, req resource.Del
 	}
 	defer cancel()
 	vpc := state.VPC.ValueString()
+	owned := vpcStates.deleteTarget(deleteIdentity{id: vpc, uid: heldUID(ctx, req.Private), binding: true}, vpcReader(r.meta, target, vpc))
 
 	// Held from the read to the write, busy wait included, or a write let in between would be wiped.
 	release := vpcBindingsOf(r.meta).hold(target, vpc)
 	defer release()
 
-	got, httpResp, raw, err := vpcReader(r.meta, target, vpc)(ctx)
+	got, httpResp, raw, err := owned.read(ctx)
 	switch {
 	case isNotFound(httpResp, raw):
 		return
 	case got == nil:
 		addAPIError(&resp.Diagnostics, "read the VPC before returning it to its default security group", httpResp, raw, err)
+		return
+	}
+	if moved := owned.identity.check(owned.kind, uidOf(got.Uid)); moved != nil {
+		addDeleteError(&resp.Diagnostics, "Could not read the VPC before returning it to its default security group", moved)
 		return
 	}
 	live := got.SecurityGroups
@@ -502,8 +533,14 @@ func (r *vpcSecurityGroupsResource) Delete(ctx context.Context, req resource.Del
 	if r.beforeClear != nil {
 		r.beforeClear()
 	}
-	set, busy, waitErr, err := r.sendBinding(ctx, target, vpc, []string{})
+	set, busy, waitErr, err := r.sendBinding(ctx, target, vpc, []string{}, &owned)
+	var another anotherObject
 	switch {
+	case errors.Is(err, errDeleteTargetGone):
+		return
+	case errors.As(err, &another):
+		another.report(&resp.Diagnostics)
+		return
 	case refusedForNoDefault(set.HTTPResponse, set.Body):
 		r.leaveBound(target, vpc, live, &resp.Diagnostics)
 		return
@@ -524,14 +561,23 @@ func (r *vpcSecurityGroupsResource) Delete(ctx context.Context, req resource.Del
 }
 
 func (r *vpcSecurityGroupsResource) sendBinding(ctx context.Context, target clusterTarget, vpc string,
-	groups []string) (*k0rdent.SetVPCSecurityGroupsResponse, *busyRetry, error, error) {
+	groups []string, owned *deleteTarget[k0rdent.VPC]) (*k0rdent.SetVPCSecurityGroupsResponse, *busyRetry, error, error) {
 	busy := newBusyRetry("setVPCSecurityGroups", r.meta.Wait, vpcDependency(r.meta, target, vpc))
 	var set *k0rdent.SetVPCSecurityGroupsResponse
 	var err error
-	waitErr := busy.sendUntilSettled(ctx, func(ctx context.Context) (*http.Response, []byte, error) {
+	write := func(ctx context.Context) (*http.Response, []byte, error) {
 		set, err = r.meta.Client.SetVPCSecurityGroupsWithResponse(ctx, target.region, target.project, vpc,
 			k0rdent.VPCSecurityGroupsRequest{SecurityGroups: groups})
 		return rawWriteResult(set, err)
+	}
+	waitErr := busy.sendUntilSettled(ctx, func(ctx context.Context) (*http.Response, []byte, error) {
+		if owned == nil {
+			return write(ctx)
+		}
+		var resp *http.Response
+		var body []byte
+		resp, body, err = owned.checkThenSend(ctx, write)
+		return resp, body, err
 	})
 	if set == nil {
 		set = &k0rdent.SetVPCSecurityGroupsResponse{}
@@ -727,6 +773,7 @@ func vpcDependency(meta *Meta, target clusterTarget, vpc string) dependency {
 
 var vpcStates = stateKind[k0rdent.VPC]{
 	name: "VPC",
+	uid:  func(v k0rdent.VPC) string { return uidOf(v.Uid) },
 	state: func(v k0rdent.VPC) (string, bool) {
 		return stateString(v.State), stateString(v.State) != ""
 	},

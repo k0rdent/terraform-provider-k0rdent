@@ -1,6 +1,7 @@
 package provider
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -201,5 +202,79 @@ func TestAClusterWriteAnsweredWithoutAClusterSaysSo(t *testing.T) {
 				t.Errorf("%d requests, diagnostics:\n%s", requests.Load(), text)
 			}
 		})
+	}
+}
+
+const refusedClusterScaleUID = "00000000-0000-4000-8000-0000000000c1"
+
+type refusedClusterScaleCase struct {
+	name, state, pools, request, held string
+	settled                           string
+	succeeded                         bool
+}
+
+func TestClusterScaleConfirmsARefusedSize(t *testing.T) {
+	const workersAtTarget = `{"id":"workers","nodeCount":3}`
+	const twoPools = `{"nodePools":[{"id":"workers","nodeCount":3},{"id":"services","nodeCount":1}]}`
+	for _, tc := range []refusedClusterScaleCase{
+		{name: "settled size matches", state: "active", pools: workersAtTarget, succeeded: true},
+		{name: "settled size differs", state: "active", pools: `{"id":"workers","nodeCount":2}`},
+		{name: "requested pool absent", state: "active", pools: `{"id":"other","nodeCount":3}`},
+		{name: "scale still moving the pool", state: "updating",
+			pools: `{"id":"workers","nodeCount":3,"progress":{"servers":{"acquiring":0,"deprovisioning":0,"failed":0,"provisioned":2,"provisioning":0,"releasing":1,"total":2}}}`},
+		{name: "size already held while updating", state: "updating", succeeded: true,
+			pools: `{"id":"workers","nodeCount":3,"progress":{"servers":{"acquiring":0,"deprovisioning":0,"failed":0,"provisioned":3,"provisioning":0,"releasing":0,"total":3}}}`},
+		{name: "another write moving the pool elsewhere", state: "updating",
+			pools: `{"id":"workers","nodeCount":3,"targetNodeCount":5}`, settled: `{"id":"workers","nodeCount":5}`},
+		{name: "cluster has failed", state: "failed", pools: workersAtTarget},
+		{name: "UID differs", state: "active", pools: workersAtTarget, held: "00000000-0000-4000-8000-0000000000c2"},
+		{name: "both pools match", state: "active", request: twoPools, held: refusedClusterScaleUID, succeeded: true,
+			pools: workersAtTarget + `,{"id":"services","nodeCount":1}`},
+		{name: "second pool differs", state: "active", request: twoPools, held: refusedClusterScaleUID,
+			pools: workersAtTarget + `,{"id":"services","nodeCount":2}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) { checkRefusedClusterScale(t, tc) })
+	}
+}
+
+func checkRefusedClusterScale(t *testing.T, tc refusedClusterScaleCase) {
+	t.Helper()
+	const refusal = `{"error":{"code":422,"message":"pool workers is already at 3; there is nothing to scale","requestId":"req-scale"}}`
+	var posts, reads atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		body := refusal
+		if req.Method == http.MethodPost {
+			posts.Add(1)
+			w.WriteHeader(http.StatusUnprocessableEntity)
+		} else {
+			state, pools := tc.state, tc.pools
+			if reads.Add(1) > 1 && state == "updating" {
+				state, pools = "active", cmp.Or(tc.settled, tc.pools)
+			}
+			body = `{"id":"c1","clusterType":"/v1/regions/test/compute/cluster-types/t","uid":"` + refusedClusterScaleUID +
+				`","state":"` + state + `","nodePools":[` + pools + `]}`
+		}
+		if _, err := w.Write([]byte(body)); err != nil {
+			t.Errorf("write scale fixture: %v", err)
+		}
+	}))
+	t.Cleanup(server.Close)
+	request := cmp.Or(tc.request, `{"nodePools":[{"id":"workers","nodeCount":3}]}`)
+	var body k0rdent.ClusterScaleRequest
+	if err := json.Unmarshal([]byte(request), &body); err != nil {
+		t.Fatal(err)
+	}
+	r := &clusterResource{meta: testClusterMeta(t, server.URL, time.Minute)}
+	ctx := trackSent(t.Context())
+	diags := r.scaleOnce(ctx, heldTestCluster(r, tc.held), body)
+	if posts.Load() != 1 || diags.HasError() == tc.succeeded {
+		t.Fatalf("posts=%d reads=%d, want one scale, success=%t: %s", posts.Load(), reads.Load(), tc.succeeded, diagText(diags))
+	}
+	if written := writtenSoFar(ctx); written != "Nothing was written." {
+		t.Errorf("a refused scale counts as written: %s", written)
+	}
+	if !tc.succeeded && !strings.Contains(diagText(diags), "Request id: req-scale") {
+		t.Errorf("the refusal lost its request ID: %s", diagText(diags))
 	}
 }

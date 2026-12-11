@@ -8,6 +8,9 @@ builds:
     binary: terraform-provider-k0rdent_v{{ .Version }}
     env:
       - CGO_ENABLED=0
+    flags:
+      - -trimpath
+      - -buildvcs=true
     ldflags:
       - -s -w -X main.version={{ .Version }}
     goos:

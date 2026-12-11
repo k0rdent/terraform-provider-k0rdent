@@ -9,7 +9,14 @@ import (
 	"slices"
 	"strings"
 	"testing"
+
+	"github.com/k0rdent/terraform-provider-k0rdent/internal/testutil"
 )
+
+func TestMain(m *testing.M) {
+	testutil.IsolateGitEnv()
+	os.Exit(m.Run())
+}
 
 // treeFiles is a throwaway tree shaped like this repository, for what the
 // record's hashes cover.
@@ -86,7 +93,9 @@ func appendTo(t *testing.T, path, s string) {
 
 func gitIn(t *testing.T, dir string, args ...string) {
 	t.Helper()
-	if out, err := exec.Command("git", append([]string{"-C", dir}, args...)...).CombinedOutput(); err != nil { //nolint:gosec // a test's own repository
+	cmd := exec.Command("git", append([]string{"-C", dir}, args...)...) //nolint:gosec // a test's own repository
+	cmd.Env = testutil.GitEnv()
+	if out, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("git %s: %v: %s", strings.Join(args, " "), err, out)
 	}
 }

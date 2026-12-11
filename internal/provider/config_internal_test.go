@@ -571,6 +571,9 @@ func TestCleartextIsRejectedExceptToLoopback(t *testing.T) {
 		{"https://api.k0rdent.example", false},
 		{"http://127.0.0.1:8080", false},
 		{"http://localhost:8080", false},
+		{"http://LocalHost:8080", false},
+		{"http://localhost.:8080", false},
+		{"http://LocalHost.:8080", false},
 		{"http://[::1]:8080", false},
 		{"http://api.k0rdent.example", true},
 		{"http://10.0.0.5", true},
@@ -625,7 +628,7 @@ func TestPollIntervalHasAFloorOnlyAgainstARemoteEndpoint(t *testing.T) {
 		t.Error("a 1ns poll interval was accepted against the default remote endpoint")
 	}
 
-	for _, local := range []string{"http://127.0.0.1:8080", "http://localhost:8080", "http://[::1]:8080"} {
+	for _, local := range []string{"http://127.0.0.1:8080", "http://localhost:8080", "http://LocalHost:8080", "http://localhost.:8080", "http://LocalHost.:8080", "http://[::1]:8080"} {
 		if refused(resolveSettings(
 			blockValues{Endpoint: local, PollInterval: "200ms"},
 			func(string) string { return "" },

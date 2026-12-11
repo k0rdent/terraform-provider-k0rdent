@@ -1,0 +1,21 @@
+# rule	file	function	status	reason
+go:S3776	internal/provider/credential_gate.go	walkSchemaAttributes	existing	present on main when the gate began
+go:S3776	internal/provider/instance_group_ssh_access.go	checkConfiguredKeys	existing	present on main when the gate began
+go:S3776	internal/provider/ssh_key_fingerprints.go	holdPlatformFingerprints	existing	present on main when the gate began
+go:S3776	internal/realapi/check.go	checkRun	existing	present on main when the gate began
+go:S3776	internal/realapi/hardware.go	hwRun.preflight	existing	present on main when the gate began
+go:S3776	internal/realapi/hardware.go	hwRun.summary	existing	present on main when the gate began
+go:S3776	internal/realapi/hardware.go	newHardwareRun	existing	present on main when the gate began
+go:S3776	internal/realapi/inventory.go	inventoryList.rows	existing	present on main when the gate began
+go:S3776	internal/realapi/live.go	live.lifecycle	existing	present on main when the gate began
+go:S3776	internal/realapi/record.go	readPathLists	existing	present on main when the gate began
+go:S3776	internal/realapi/storage.go	storageRun	existing	present on main when the gate began
+go:S3776	internal/tools/fakeapi/churn.go	churnObject	existing	present on main when the gate began
+go:S3776	internal/tools/fakeapi/main.go	objects.advance	existing	present on main when the gate began
+go:S3776	internal/tools/fakeapi/main.go	state.createCluster	existing	present on main when the gate began
+go:S3776	internal/tools/fakeapi/main.go	state.groupBody	existing	present on main when the gate began
+go:S3776	internal/tools/fakeapi/main.go	state.scaleInstanceGroup	existing	present on main when the gate began
+go:S3776	internal/tools/fakeapi/main.go	state.updateCluster	existing	present on main when the gate began
+go:S3776	internal/tools/fakeapi/security.go	state.listSecurityGroupsEffective	existing	present on main when the gate began
+go:S3776	internal/tools/fakeapi/serviceaccounts.go	state.createServiceAccount	existing	present on main when the gate began
+go:S3776	internal/tools/repoaudit/repository_advisories.go	repositoryAdvisory.matchModules	accepted	The reviewed-fix check sits inside the advisory and dependency loops. The score comes from loop nesting.

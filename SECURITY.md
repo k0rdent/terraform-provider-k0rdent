@@ -45,6 +45,48 @@ the one above. The subkey changes every year, and the primary key doesn't.
 A signature that doesn't verify, or a release signed by any other key, is a
 vulnerability. Report it as above.
 
+## Secrets in CI
+
+A compromised dependency or Action in a pull request, push or scheduled job
+mustn't be able to read a secret. So stored secrets stay out of those jobs.
+
+Today:
+
+- The only stored secrets the workflows use are the release signing key's
+  three: `TERRAFORM_PROVIDER_GPG_PRIVATE_KEY`,
+  `TERRAFORM_PROVIDER_GPG_PASSPHRASE` and
+  `TERRAFORM_PROVIDER_GPG_KEY_FINGERPRINT`. They're secrets of the
+  `release-signing` environment, not of the repository.
+- Every run that uses `release-signing` waits for one approval from the
+  environment's required reviewers. Self-review is blocked, so the approver
+  is never the person who started the run. Administrators can't skip the
+  approval, and only `main` can deploy to it.
+- Two jobs read them: `build-signed-artifacts` in `release-dispatch.yml` and
+  `check-signing-key` in `release-signing-check.yml`. Both workflows are
+  dispatch only (started by hand or through the API).
+- Every other job uses only the run's own `GITHUB_TOKEN`.
+
+A new secret:
+
+- lives in its own environment, which needs one approval from its required
+  reviewers, blocks self-review and lets only `main` deploy
+- is read by the one job that needs it, never by a pull request, push or
+  scheduled job
+- is a short-lived OIDC token instead, when the service accepts one
+- sits in a job with checksum-pinned downloads. The
+  [release age](TESTING.md#release-age) check requires each download to be at
+  least a week old when pinned. Its Actions follow Dependabot's 7-day cooldown
+- has its job added to [`ci/secret-jobs.tsv`](ci/secret-jobs.tsv) in the same
+  pull request, with the exact names of the secrets that job reads
+
+`make check` enforces the list. It fails when a job the list doesn't name
+reads a secret other than `GITHUB_TOKEN`, when a listed job reads a secret
+its line doesn't name, when a listed job has no environment or another one
+than its line says, and when a listed job's workflow runs on anything but
+`workflow_dispatch`. It also fails on `secrets: inherit`, on reading every
+secret at once, as `toJSON(secrets)` does, and on a line or a secret name
+that a job no longer reads.
+
 ## Supported versions
 
 Fixes go into the latest release. There's no long-term support branch while

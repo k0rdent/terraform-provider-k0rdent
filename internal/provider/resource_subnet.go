@@ -10,6 +10,7 @@ import (
 
 	"github.com/hashicorp/terraform-plugin-framework-timeouts/resource/timeouts"
 	"github.com/hashicorp/terraform-plugin-framework-validators/int64validator"
+	"github.com/hashicorp/terraform-plugin-framework-validators/listvalidator"
 	"github.com/hashicorp/terraform-plugin-framework/diag"
 	"github.com/hashicorp/terraform-plugin-framework/path"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
@@ -137,10 +138,13 @@ func (r *subnetResource) Schema(ctx context.Context, _ resource.SchemaRequest, r
 				Computed:    true,
 				ElementType: types.StringType,
 				MarkdownDescription: "Addresses inside the allocated CIDR to keep out of host " +
-					"allocation. A single IP (`10.0.0.4`), a CIDR (`10.0.0.0/29`) or a range " +
+					"allocation. A single IPv4 address (`10.0.0.4`), a CIDR (`10.0.0.0/29`) or a range " +
 					"(`10.0.0.10-10.0.0.20`). Left out, it reports what the platform applied, and " +
 					"removing it from configuration keeps those addresses excluded. Set it to `[]` " +
 					"to clear them, which replaces the subnet.",
+				Validators: []validator.List{
+					describedList{listvalidator.ValueStringsAre(excludeRange), "each exclude range must be " + excludeRangeForms},
+				},
 				PlanModifiers: []planmodifier.List{listplanmodifier.UseStateForUnknown(), listplanmodifier.RequiresReplaceIf(replaceExcludeRanges,
 					"Replaces the subnet when the excluded addresses change.",
 					"Replaces the subnet when the excluded addresses change.")},
@@ -442,6 +446,7 @@ func (r *subnetResource) reader(target clusterTarget, network, id string) stateR
 var subnetStates = stateKind[k0rdent.Subnet]{
 	name:     nameSubnet,
 	resource: subnetResourceSuffix,
+	uid:      func(n k0rdent.Subnet) string { return uidOf(n.Uid) },
 	deleting: string(k0rdent.SubnetStateDeleting),
 	busy:     []string{string(k0rdent.SubnetStateCreating)},
 	state: func(n k0rdent.Subnet) (string, bool) {
@@ -533,4 +538,33 @@ func (r *subnetResource) dependencies(pool string) []dependency {
 	}
 	return []dependency{dependsOn(fmt.Sprintf("the AddressPool %q", id), read, state,
 		string(k0rdent.AddressPoolStateCreating), string(k0rdent.AddressPoolStateUpdating))}
+}
+
+const excludeRangeForms = "a single IPv4 address (`10.0.0.4`), a CIDR (`10.0.0.0/29`) or an " +
+	"inclusive range (`10.0.0.10-10.0.0.20`)"
+
+var excludeRange = stringCheck{
+	described: "must be " + excludeRangeForms,
+	check: func(raw string) (string, string) {
+		r, ok := parseAddrRange(raw)
+		if !ok {
+			return "Not an exclude range",
+				fmt.Sprintf("%q is not an exclude range. Write %s.", raw, excludeRangeForms)
+		}
+		if r.lo.Is4() != r.hi.Is4() {
+			return "Exclude range mixes IP families",
+				fmt.Sprintf("%q mixes IPv4 and IPv6. Write an inclusive IPv4 range such as "+
+					"`10.0.0.10-10.0.0.20`.", raw)
+		}
+		if !r.lo.Is4() {
+			return "Exclude range is not IPv4",
+				fmt.Sprintf("%q uses IPv6, but the platform accepts only IPv4. Write %s.", raw, excludeRangeForms)
+		}
+		if r.hi.Compare(r.lo) < 0 {
+			return "Exclude range runs backwards",
+				fmt.Sprintf("%q ends below where it starts, so it excludes no address. Write %q.",
+					raw, fmt.Sprintf("%s-%s", r.hi, r.lo))
+		}
+		return "", ""
+	},
 }

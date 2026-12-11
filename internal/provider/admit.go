@@ -18,7 +18,8 @@ func awaitAdmitted(ctx context.Context, cfg waitConfig, what string,
 	inFlight := false
 	err := waitFor(ctx, cfg, what, func(ctx context.Context) (bool, error) {
 		resp, body, err := send(ctx)
-		inFlight = err != nil && ctx.Err() != nil
+		var refused sendRefused
+		inFlight = err != nil && ctx.Err() != nil && !errors.As(err, &refused)
 		if err != nil {
 			return false, err
 		}
@@ -47,6 +48,11 @@ type writeInFlight struct{ err error }
 
 func (e writeInFlight) Error() string { return e.err.Error() }
 func (e writeInFlight) Unwrap() error { return e.err }
+
+type sendRefused struct{ err error }
+
+func (e sendRefused) Error() string { return e.err.Error() }
+func (e sendRefused) Unwrap() error { return e.err }
 
 func isRefusedUntilTimeout(err error) bool {
 	var refused refusedUntilTimeout

@@ -13,7 +13,8 @@
 set -euo pipefail
 
 SYFT_VERSION=1.42.3
-# From syft_1.42.3_checksums.txt on the release.
+# From syft_1.42.3_checksums.txt on the release. ci/pinned-downloads.txt holds
+# the same checksums with the release's date, and a test holds the two equal.
 syft_sha256() {
   case "$1" in
     linux_amd64) echo 0d6be741479eddd2c8644a288990c04f3df0d609bbc1599a005532a9dff63509 ;;
