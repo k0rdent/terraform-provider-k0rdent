@@ -12,21 +12,23 @@ How to run each test, and what a pass does and doesn't prove. Run every
 
 The target name identifies the test environment and the operation. The existing
 `make testacc` and `make sweep` commands still work.
+See [CI path selection](#ci-path-selection) for how PRs select jobs.
 
 | Target or check | Where | What it proves | Minutes | Credentials | When |
 | --- | --- | --- | --- | --- | --- |
-| `make check` | Local and CI | Formatting, lint, provider checks and repository gates pass | Varies by local caches | No platform credential | Every PR |
-| `make vulncheck-binary` | Local, CI and release | Release binaries contain no reachable known vulnerabilities | Varies by local caches | No platform credential | Every PR and before release signing |
+| `make check` | Local and CI | Formatting, lint, provider checks and repository gates pass | Varies by local caches | No platform credential | PRs that select it, and every push and nightly run |
+| `make vulncheck-binary` | Local, CI and release | Release binaries contain no reachable known vulnerabilities | Varies by local caches | No platform credential | PRs that select it, and every push and nightly run, plus before release signing |
 | `make test-unit` | Local and CI | Unit tests pass with the race detector | 4.1 in CI | No platform credential | Every PR |
-| `make test-fake-lifecycle` | Loopback fake API | Resource lifecycles and the testing matrix agree | 10.9 to 16.2 per CLI in CI | No platform credential | Every PR on all five CLIs |
-| `make test-fake-plan-quality` | Loopback fake API | No refresh-only changes and unknown values stay inside the budget | 1.4 to 1.6 per CLI in CI | No platform credential | Every PR |
-| `make test-fake-walkthrough`, `make test-fake-walkthrough-api`, `make test-fake-configuration` | Loopback fake API | Terraform and API examples, authentication and error paths work | 1.7 for the combined CI job | No platform credential | Every PR |
-| `make public-text-check`, `make comment-ratchet` | Local and CI | Checks public text and SDK Godoc coverage. Reports provider and SDK comment counts as information. | 0.6 for public text in CI | No platform credential | Every PR |
-| [SonarQube](#sonarqube) | CI | Open findings match the reviewed list and duplicated lines stay at or below 0.1% | 4.1 in CI | No platform credential | Every PR |
-| CodeQL | Standalone GitHub workflow on the public repository | CodeQL analyzes the Go source and reports code scanning findings | Varies | No platform credential | Every PR and main push, and weekly |
+| `make test-fake-lifecycle` | Loopback fake API | Resource lifecycles and the testing matrix agree | 10.9 to 16.2 per CLI in CI | No platform credential | PRs that select it, and every push and nightly run |
+| `make test-fake-plan-quality` | Loopback fake API | No refresh-only changes and unknown values stay inside the budget | 1.4 to 1.6 per CLI in CI | No platform credential | PRs that select it, and every push and nightly run |
+| `make test-fake-walkthrough`, `make test-fake-walkthrough-api`, `make test-fake-configuration` | Loopback fake API | Terraform and API examples, authentication and error paths work | 1.7 for the combined CI job | No platform credential | PRs that select it, and every push and nightly run |
+| `make public-text-check` | Local and CI | Checks public text | 0.6 in CI | No platform credential | Every PR |
+| `make comment-ratchet` | Local and CI | Checks SDK Godoc coverage and reports provider and SDK comment counts | Included in build | No platform credential | PRs that select it, and every push and nightly run |
+| [SonarQube](#sonarqube) | CI | Open findings match the reviewed list and duplicated lines stay at or below 0.1% | 4.1 in CI | No platform credential | PRs that select it, and every push and nightly run |
+| CodeQL | Standalone GitHub workflow on the public repository | CodeQL analyzes the Go source and reports code scanning findings | Varies | No platform credential | PRs targeting `main`, pushes to `main`, and weekly |
 | `make demo`, `make test-fake-drift` | Loopback fake API | The examples work and applied resources stay drift-free | Varies by CLI | No platform credential | Nightly |
-| `make test-fake-pipeline` | Loopback fake API | Retries, interruption and recovery work, including injected failures | Included in fake acceptance | No platform credential | Every PR |
-| `make test-fake-upgrade` | Loopback fake API | Prior published state plans without unexpected actions | 1.1 to 1.6 per CLI in CI | No platform credential | Every PR |
+| `make test-fake-pipeline` | Loopback fake API | Retries, interruption and recovery work, including injected failures | Included in fake acceptance | No platform credential | PRs that select it, and every push and nightly run |
+| `make test-fake-upgrade` | Loopback fake API | Prior published state plans without unexpected actions | 1.1 to 1.6 per CLI in CI | No platform credential | PRs that select it, and every push and nightly run |
 | `make test-kind-stack` | Local kind | The pinned API is available in mock mode | 6 on a cold stack, 1 on a warm stack | Package-read credentials to pull private images | Release candidate setup |
 | `make test-kind-release` | Local kind | API parity, empty upgrade plans and pipeline recovery | Whole-run time pending. One prior-state upgrade took 2.2 on Terraform 1.15.5 | Local stack credentials | Release candidate |
 | `make test-hardware-release` | Confirmed landscape | Pipeline, upgrades and lifecycle across the ordered hardware tiers | Historical minimum 3,168 total | Service-account credentials and explicit host confirmation | Before release |
@@ -159,6 +161,29 @@ None of these prove the real API behaves like the fake.
   the signing job compares its own binaries with those hashes before publishing.
   Findings fail both modes. Security exceptions permit early adoption of a
   fixed version and don't suppress current findings.
+
+### CI path selection
+
+On a pull request, CI compares the target base with GitHub's merge commit.
+Each changed path can select several jobs. Ordinary docs run the docs and
+whole-tree checks. Examples and pages used by runtime tests also select the
+jobs that consume them. SDK changes run provider acceptance under all five
+CLI versions. Go files at the repository root select the provider checks and
+both unsigned release builds. Changes to formal Go files run the formal and
+Go checks.
+
+Changes to CI, scripts, shared checks or Go module files run every job.
+Paths that match no rule and `.go` files under `internal/` outside
+`internal/tools/` that match only the generic Go rule run every job and
+enable both unsigned release builds. Elsewhere, files that match only the
+generic Go rule select the Go checks and the jobs that run on every PR.
+Pushes, manual runs and the nightly schedule also run every job, including
+both unsigned release builds. The final CI check requires every selected
+job to pass.
+
+To add an input, update the rule in `internal/tools/cipaths/main.go` and add
+a case to `TestPathGroups`. For a new job, update the classifier's job list,
+the job condition and the final CI job's dependencies in the workflow.
 
 ### SonarQube
 
@@ -514,11 +539,13 @@ running those commands.
 [docs/testing-matrix.md](docs/testing-matrix.md) names, for every attribute
 of every resource, the acceptance tests that import it and change it. No
 test declares what it covers. `make testacc` runs the suite with a recorder
-around the provider, which writes down what each test made the provider do,
-then checks the page against that record. The page is terraform's run: under
-OpenTofu, the tests it can't run skip, so `make testacc TF_BIN=tofu` doesn't
-check it. The page and the check depend only on the commit, so a release tag
-changes neither.
+around the provider, which writes down what each test made the provider do.
+It compares the cells from that run with `ci/testing-matrix-record.jsonl`.
+`make docs-check` checks the page against the canonical record without
+running the suite. The page is terraform's
+run: under OpenTofu, the tests it can't run skip, so `make testacc TF_BIN=tofu`
+doesn't check it. The page and the check depend only on the commit, so a
+release tag changes neither.
 
 - A gap is a cell no test covers yet. The page shows it as gap, and each one
   is a line in `internal/repocheck/testdata/testing-matrix-gaps.txt`. A cell
@@ -533,14 +560,15 @@ changes neither.
 Upgrades aren't on the page and the check doesn't gate them.
 [`make upgrade-test`](#make-upgrade-test) is what gates upgrades.
 
-When the check says the page isn't current, regenerate it and commit it:
+When the check says the canonical record or page isn't current, regenerate
+both and commit them:
 
 ```sh
 make testing-matrix
 ```
 
 After a change to the gap list alone, `make testing-matrix-page` rewrites
-the page from the last run's record in `.testing-matrix/`, without the suite.
+the page from `ci/testing-matrix-record.jsonl`, without the suite.
 Both refuse a record from a run that failed, ran only some tests or stopped
 early, or one where a test skipped, which the check names. A test here skips
 only through `skipTest`, which notes the skip in the record.
@@ -649,10 +677,11 @@ without `untaint`, `import`, `force-unlock` or `-replace`. The tests check
 that a cluster keeps its UID across runs and that retries don't duplicate a
 platform change.
 
-`make testacc` runs the ordinary pipeline cases with the rest of the suite,
-so every pull request checks them on all Terraform and OpenTofu versions in
-the CI matrix. `make testacc-pipeline` selects those cases. The default API
-is local, and the HTTP backend runs in process on loopback with basic auth.
+`make testacc` runs the ordinary pipeline cases with the rest of the suite.
+When CI selects acceptance, it checks those cases on all Terraform and
+OpenTofu versions in the matrix. `make testacc-pipeline` runs those cases
+on their own. The default API is local, and the HTTP backend runs in
+process on loopback with basic auth.
 
 | Workflow step | Acceptance test |
 | --- | --- |
@@ -934,7 +963,7 @@ The record holds two hashes.
 
 | Hash | Covers | CI checks it |
 | --- | --- | --- |
-| `fake` | The fake, the API client and its spec, `fakedrift`, the accepted list, the lifecycle and the check itself in `internal/realapi` | On every pull request, with the API version in `ci/real-api/api-version` |
+| `fake` | The fake, the API client and its spec, `fakedrift`, the accepted list, the lifecycle and the check itself in `internal/realapi` | When CI selects the real-API record job, with the API version in `ci/real-api/api-version` |
 | `code` | Everything in `fake`, plus the provider, `make live` and the walkthroughs | Before a release, with `go run ./internal/tools/realapi verify-release` |
 
 So a pull request needs a new run when it changes the fake or the API client,

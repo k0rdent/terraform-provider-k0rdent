@@ -43,7 +43,7 @@ func (ci workflow) goQualityFailures(tree fs.FS, run runChecker) []string {
 
 func (ci workflow) hasLintAction() bool {
 	lint := ci.Jobs["lint"]
-	return lint.If == "" && slices.ContainsFunc(lint.Steps, func(step workflowStep) bool {
+	return lint.runsWhenSelected("lint") && slices.ContainsFunc(lint.Steps, func(step workflowStep) bool {
 		return step.required() && strings.HasPrefix(step.Uses, "golangci/golangci-lint-action@") &&
 			strings.HasPrefix(step.With.Version, "v2.")
 	})

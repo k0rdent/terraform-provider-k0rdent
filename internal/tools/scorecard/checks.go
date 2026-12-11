@@ -26,12 +26,29 @@ const (
 )
 
 type workflow struct {
-	Jobs map[string]struct {
-		Name  string         `yaml:"name"`
-		If    string         `yaml:"if"`
-		Needs []string       `yaml:"needs"`
-		Steps []workflowStep `yaml:"steps"`
-	} `yaml:"jobs"`
+	Jobs map[string]workflowJob `yaml:"jobs"`
+}
+
+type workflowJob struct {
+	Name  string         `yaml:"name"`
+	If    string         `yaml:"if"`
+	Needs workflowNeeds  `yaml:"needs"`
+	Steps []workflowStep `yaml:"steps"`
+}
+
+type workflowNeeds []string
+
+func (n *workflowNeeds) UnmarshalYAML(node *yaml.Node) error {
+	if node.Kind == yaml.ScalarNode && node.ShortTag() == "!!str" {
+		*n = []string{node.Value}
+		return nil
+	}
+	return node.Decode((*[]string)(n))
+}
+
+func (j workflowJob) runsWhenSelected(id string) bool {
+	return j.If == "" || slices.Equal(j.Needs, []string{"changes"}) &&
+		j.If == "needs.changes.result == 'success' && fromJSON(needs.changes.outputs.jobs)['"+id+"']"
 }
 
 type workflowStep struct {
@@ -112,17 +129,18 @@ func (ci workflow) missingCommands(requirements ...string) []string {
 	for i := 0; i < len(requirements); i += 2 {
 		job, command := requirements[i], requirements[i+1]
 		if !ci.hasCommand(job, command) {
-			failures = append(failures, fmt.Sprintf("CI job %s does not unconditionally run %q", job, command))
+			failures = append(failures, fmt.Sprintf("CI job %s does not always run %q when selected", job, command))
 		}
 	}
 	return failures
 }
 
 func (ci workflow) hasCommand(job, command string) bool {
-	if ci.Jobs[job].If != "" {
+	configured := ci.Jobs[job]
+	if !configured.runsWhenSelected(job) {
 		return false
 	}
-	for _, step := range ci.Jobs[job].Steps {
+	for _, step := range configured.Steps {
 		if step.required() && strings.TrimSpace(step.Run) == command {
 			return true
 		}
@@ -156,8 +174,10 @@ func (ci workflow) aggregateFailures() []string {
 		}
 	}
 	for _, step := range aggregate.Steps {
-		if aggregate.Name == "CI" && aggregate.If == "always()" && step.If == "" && step.ContinueOnError == "" &&
-			step.Env["JOB_RESULTS"] == "${{ toJSON(needs) }}" && scriptHasCode(step.Run, `.value.result != "success"`, "exit 1") {
+		if aggregate.Name == "CI" && aggregate.If == "always()" && step.required() &&
+			step.Env["JOB_RESULTS"] == "${{ toJSON(needs) }}" && step.Env["EXPECTED"] == "${{ needs.changes.outputs.jobs }}" &&
+			scriptHasCode(step.Run, `.value.result as $result`, `$expected[$job] as $required`,
+				`$required and $result != "success"`, `if [[ -n "$not_ok" ]]`, "exit 1") {
 			return failures
 		}
 	}
