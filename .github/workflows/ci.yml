@@ -6,8 +6,11 @@ on:
   push:
     branches: [main, "release-v*"]
   pull_request:
-    types: [opened, synchronize, reopened, ready_for_review]
+    types: [opened, synchronize, reopened, ready_for_review, edited]
   workflow_dispatch:
+  schedule:
+    # Run the full matrix nightly alongside the date-sensitive workflow.
+    - cron: "45 2 * * *"
 
 permissions:
   contents: read
@@ -23,10 +26,40 @@ env:
   GO_VERSION: "1.26.12"
 
 jobs:
+  changes:
+    name: "changes: select jobs"
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      jobs: ${{ steps.select.outputs.jobs }}
+      release: ${{ steps.select.outputs.release }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e  # v7.0.0
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          cache: true
+      - name: test the path classifier and aggregate result rules
+        run: go test ./internal/tools/cipaths -count=1
+      - name: select the jobs this event needs
+        id: select
+        env:
+          EVENT: ${{ github.event_name }}
+          BASE: ${{ github.event.pull_request.base.sha }}
+          HEAD: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          go run ./internal/tools/cipaths -event "$EVENT" -base "$BASE" -head "$HEAD" -github-output "$GITHUB_OUTPUT"
+
   # Keeps build and module caches from being committed.
   tracked-ignored:
     name: "health: no tracked ignored files"
     runs-on: ubuntu-latest
+    needs: changes
+    if: needs.changes.result == 'success' && fromJSON(needs.changes.outputs.jobs)['tracked-ignored']
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
@@ -60,6 +93,8 @@ jobs:
   records:
     name: "health: repo records and signatures"
     runs-on: ubuntu-latest
+    needs: changes
+    if: needs.changes.result == 'success' && fromJSON(needs.changes.outputs.jobs)['records']
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
@@ -137,6 +172,8 @@ jobs:
   workflow-audit:
     name: "health: workflow audit"
     runs-on: ubuntu-latest
+    needs: changes
+    if: needs.changes.result == 'success' && fromJSON(needs.changes.outputs.jobs)['workflow-audit']
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
@@ -175,6 +212,8 @@ jobs:
   public-text:
     name: "quality: public text"
     runs-on: ubuntu-latest
+    needs: changes
+    if: needs.changes.result == 'success' && fromJSON(needs.changes.outputs.jobs)['public-text']
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
@@ -199,12 +238,14 @@ jobs:
         run: make public-text-check
 
   # make real-api-check runs on a local kind stack with the real API, which
-  # public CI can't reach, and commits ci/real-api/record.json. This holds
-  # every pull request to that record: the fake it vouches for and the API
-  # version it ran against have to be this tree's. TESTING.md has how to run it.
+  # public CI can't reach, and commits ci/real-api/record.json. When path
+  # selection runs this job, the recorded fake and API version must match
+  # this tree. TESTING.md has how to run the real check.
   real-api-record:
     name: "verify: real API record"
     runs-on: ubuntu-latest
+    needs: changes
+    if: needs.changes.result == 'success' && fromJSON(needs.changes.outputs.jobs)['real-api-record']
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
@@ -233,6 +274,8 @@ jobs:
   real-api-hardware:
     name: "verify: real API check on hardware, against a stand-in"
     runs-on: ubuntu-latest
+    needs: changes
+    if: needs.changes.result == 'success' && fromJSON(needs.changes.outputs.jobs)['real-api-hardware']
     # Four runs of the walkthrough at once, about three minutes on a laptop.
     timeout-minutes: 15
     steps:
@@ -258,6 +301,8 @@ jobs:
   secrets:
     name: "security: secrets"
     runs-on: ubuntu-latest
+    needs: changes
+    if: needs.changes.result == 'success' && fromJSON(needs.changes.outputs.jobs)['secrets']
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
@@ -297,6 +342,8 @@ jobs:
   build:
     name: "verify: build"
     runs-on: ubuntu-latest
+    needs: changes
+    if: needs.changes.result == 'success' && fromJSON(needs.changes.outputs.jobs)['build']
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
@@ -326,6 +373,8 @@ jobs:
   test:
     name: "verify: unit tests"
     runs-on: ubuntu-latest
+    needs: changes
+    if: needs.changes.result == 'success' && fromJSON(needs.changes.outputs.jobs)['test']
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
@@ -351,12 +400,13 @@ jobs:
 
   # The acceptance suite under the two Terraform releases HashiCorp still
   # fixes: the newest patch of the newest minor and of the minor before it.
-  # TESTING.md says when and how to move them. Each run is the same command
-  # as a local one: it records what each test did and checks
-  # docs/testing-matrix.md against it.
+  # TESTING.md says when and how to move them. Each run records what the tests
+  # did and compares coverage with ci/testing-matrix-record.jsonl.
   testacc:
     name: "verify: acceptance under Terraform ${{ matrix.terraform }}"
     runs-on: ubuntu-latest
+    needs: changes
+    if: needs.changes.result == 'success' && fromJSON(needs.changes.outputs.jobs)['testacc']
     timeout-minutes: 20
     strategy:
       fail-fast: false
@@ -410,6 +460,8 @@ jobs:
   testacc-opentofu:
     name: "verify: acceptance under OpenTofu ${{ matrix.tofu }}"
     runs-on: ubuntu-latest
+    needs: changes
+    if: needs.changes.result == 'success' && fromJSON(needs.changes.outputs.jobs)['testacc-opentofu']
     timeout-minutes: 20
     strategy:
       fail-fast: false
@@ -432,6 +484,8 @@ jobs:
   sonar-quality:
     name: "quality: SonarQube quality"
     runs-on: ubuntu-latest
+    needs: changes
+    if: needs.changes.result == 'success' && fromJSON(needs.changes.outputs.jobs)['sonar-quality']
     timeout-minutes: 14
     services:
       sonarqube:
@@ -476,6 +530,8 @@ jobs:
   lint:
     name: "quality: lint"
     runs-on: ubuntu-latest
+    needs: changes
+    if: needs.changes.result == 'success' && fromJSON(needs.changes.outputs.jobs)['lint']
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
@@ -495,8 +551,6 @@ jobs:
           args: --timeout=5m
       - name: check Terraform provider Go code
         run: make provider-lint
-      - name: lint Terraform examples
-        run: make examples-lint
       - name: account for Go lines moved outside CRUD
         if: github.event_name == 'pull_request'
         env:
@@ -509,6 +563,8 @@ jobs:
   vulncheck:
     name: "security: govulncheck"
     runs-on: ubuntu-latest
+    needs: changes
+    if: needs.changes.result == 'success' && fromJSON(needs.changes.outputs.jobs)['vulncheck']
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
@@ -535,6 +591,8 @@ jobs:
   vulncheck-binary:
     name: "security: govulncheck binaries"
     runs-on: ubuntu-latest
+    needs: changes
+    if: needs.changes.result == 'success' && fromJSON(needs.changes.outputs.jobs)['vulncheck-binary']
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
@@ -551,6 +609,8 @@ jobs:
   gosec-budget:
     name: "security: gosec"
     runs-on: ubuntu-latest
+    needs: changes
+    if: needs.changes.result == 'success' && fromJSON(needs.changes.outputs.jobs)['gosec-budget']
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
@@ -585,6 +645,8 @@ jobs:
   osv:
     name: "security: OSV-Scanner"
     runs-on: ubuntu-latest
+    needs: changes
+    if: needs.changes.result == 'success' && fromJSON(needs.changes.outputs.jobs)['osv']
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
@@ -610,6 +672,8 @@ jobs:
   docs:
     name: "quality: generated docs"
     runs-on: ubuntu-latest
+    needs: changes
+    if: needs.changes.result == 'success' && fromJSON(needs.changes.outputs.jobs)['docs']
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
@@ -626,10 +690,14 @@ jobs:
         run: make docs-check
       - name: check Terraform in Markdown
         run: make docs-hcl-check
+      - name: lint Terraform examples
+        run: make examples-lint
 
   against-fake:
     name: "verify: against the fake"
     runs-on: ubuntu-latest
+    needs: changes
+    if: needs.changes.result == 'success' && fromJSON(needs.changes.outputs.jobs)['against-fake']
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
@@ -658,6 +726,8 @@ jobs:
   formal:
     name: "verify: formal models and replays at seed ${{ matrix.seed }}"
     runs-on: ubuntu-latest
+    needs: changes
+    if: needs.changes.result == 'success' && fromJSON(needs.changes.outputs.jobs)['formal']
     timeout-minutes: 20
     strategy:
       fail-fast: false
@@ -694,6 +764,8 @@ jobs:
   plan-quality:
     name: "verify: plan quality under ${{ matrix.command }}"
     runs-on: ubuntu-latest
+    needs: changes
+    if: needs.changes.result == 'success' && fromJSON(needs.changes.outputs.jobs)['plan-quality']
     timeout-minutes: 20
     strategy:
       fail-fast: false
@@ -726,6 +798,8 @@ jobs:
   upgrade:
     name: "verify: upgrade from the previous release under Terraform ${{ matrix.terraform }}"
     runs-on: ubuntu-latest
+    needs: changes
+    if: needs.changes.result == 'success' && fromJSON(needs.changes.outputs.jobs)['upgrade']
     timeout-minutes: 20
     strategy:
       fail-fast: false
@@ -750,6 +824,8 @@ jobs:
   upgrade-tofu:
     name: "verify: upgrade from the previous release under OpenTofu"
     runs-on: ubuntu-latest
+    needs: changes
+    if: needs.changes.result == 'success' && fromJSON(needs.changes.outputs.jobs)['upgrade-tofu']
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
@@ -769,6 +845,8 @@ jobs:
   release-validation:
     name: "health: release artifact validation"
     runs-on: ubuntu-latest
+    needs: changes
+    if: needs.changes.result == 'success' && fromJSON(needs.changes.outputs.jobs)['release-validation']
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
@@ -798,8 +876,9 @@ jobs:
         run: make doctor-script-test
       - name: verify the signing key check
         run: make signing-key-check-test
-      # Every pull request rehearses the release and proves both build paths.
+      # Only release artifact inputs need to rehearse both builds.
       - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e  # v7.0.0
+        if: needs.changes.outputs.release == 'true'
         with:
           go-version-file: .go-release-version
           cache: true
@@ -807,11 +886,13 @@ jobs:
       # fetches the same pinned, checksummed syft that make release does in
       # the signing job, with scripts/install-syft.sh.
       - name: build and verify unsigned release artifacts
+        if: needs.changes.outputs.release == 'true'
         run: make release-validate
       # Build through the release scan's Make path too. The snapshot supplies
       # the version so both builds stamp identical bytes. PR CI proves the
       # equality that the release's two checkouts rely on, without scanning twice.
       - name: compare goreleaser and Make release binaries
+        if: needs.changes.outputs.release == 'true'
         shell: bash
         run: |
           set -euo pipefail
@@ -826,13 +907,15 @@ jobs:
   # Branch protection requires a context named CI, and GitHub publishes one per
   # job, not per workflow. A skipped required check satisfies protection, so a
   # bare needs would pass here.
-  # The release tag check's checkout, run on every pull request. The release
+  # The release tag check's checkout, run for workflow changes and full runs. The release
   # dispatch can't run before a release, so this is where its checkout is
   # proven: it has to hold every branch and tag the step reads, and no token.
   # internal/repocheck holds the two checkouts' settings equal.
   release-checkout:
     name: "health: release checkout"
     runs-on: ubuntu-latest
+    needs: changes
+    if: needs.changes.result == 'success' && fromJSON(needs.changes.outputs.jobs)['release-checkout']
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
@@ -884,6 +967,7 @@ jobs:
     timeout-minutes: 20
     if: always()
     needs:
+      - changes
       - tracked-ignored
       - records
       - workflow-audit
@@ -910,15 +994,37 @@ jobs:
       - release-checkout
       - formal
     steps:
-      - name: require every job to have succeeded
+      - name: require every selected job to succeed
         env:
           JOB_RESULTS: ${{ toJSON(needs) }}
+          EXPECTED: ${{ needs.changes.outputs.jobs }}
+        shell: bash
         run: |
-          echo "$JOB_RESULTS"
-          not_ok=$(printf '%s' "$JOB_RESULTS" |
-            jq -r 'to_entries[] | select(.value.result != "success") | "\(.key)=\(.value.result)"')
-          if [ -n "$not_ok" ]; then
-            echo "::error title=CI did not pass::$(printf '%s' "$not_ok" | tr '\n' ' ')"
+          set -euo pipefail
+          if [[ -z "$EXPECTED" ]]; then
+            echo "::error title=CI did not pass::changes did not emit a job map (result $(jq -r '.changes.result' <<<"$JOB_RESULTS"))"
             exit 1
           fi
-          echo "all jobs succeeded"
+          not_ok=$(jq -r --argjson expected "$EXPECTED" '
+            if (.changes.result != "success") then
+              "changes=\(.changes.result)"
+            elif (($expected | keys | sort) != (keys | map(select(. != "changes")) | sort)) then
+              "job map mismatch"
+            elif ($expected | any(.[]; type != "boolean")) then
+              "job map values must be booleans"
+            else
+              to_entries[]
+              | select(.key != "changes")
+              | .key as $job
+              | .value.result as $result
+              | $expected[$job] as $required
+              | select(($required and $result != "success") or
+                  (($required | not) and ($result != "success" and $result != "skipped")))
+              | "\($job)=\($result), required=\($required)"
+            end
+          ' <<<"$JOB_RESULTS")
+          if [[ -n "$not_ok" ]]; then
+            printf '::error title=CI did not pass::%s\n' "$not_ok"
+            exit 1
+          fi
+          echo "every selected job succeeded"
