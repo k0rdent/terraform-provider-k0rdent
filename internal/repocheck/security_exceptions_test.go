@@ -463,7 +463,7 @@ func youngModuleRefusal(file string, line int, path, version string, released, p
 	msg := fmt.Sprintf("%s:%d takes up %s, which came out %s and was pinned %s, %s later. A version has to be %d days old before it's pinned. Commit it again after %s, or keep the older version",
 		file, line, what, released.UTC().Format(time.RFC3339), pinned.UTC().Format(time.RFC3339), age.Round(time.Minute), days, released.Add(minReleaseAge).UTC().Format(time.RFC3339))
 	if !canExcept {
-		return msg + ". The modules under ci/ build CI's tools, and CI's inputs get no security exception"
+		return msg + ". The modules under ci/ build CI's tools, and CI's inputs get no manual security exception."
 	}
 	return msg + fmt.Sprintf(". If %s fixes a vulnerability this provider's code calls, add a line for it to %s, in the same commit, as that file's comment says: '%s %s ADVISORY APPROVER YYYY-MM-DD reason'",
 		version, exceptionFile, path, version)
@@ -611,7 +611,7 @@ func TestSecurityExceptionRule(t *testing.T) {
 	})
 	t.Run("a young version under ci/ with a line", func(t *testing.T) {
 		r := youngModuleRefusal("ci/gosec/go.mod", 9, "golang.org/x/text", "v0.3.8", released, pinned, now, entries(t, line), nil)
-		if !strings.Contains(r, "CI's inputs get no security exception") {
+		if !strings.Contains(r, "CI's inputs get no manual security exception") {
 			t.Fatalf("not refused as a CI input: %q", r)
 		}
 	})
@@ -676,7 +676,7 @@ func TestGoToolchainSecurityExceptionRule(t *testing.T) {
 	records := []releaseRecord{{kind: "module", name: toolchainModule, version: version, released: released}}
 	committed := func(string, int) (lineCommit, error) { return lineCommit{at: pinned, commit: "go-bump"}, nil }
 	none := func(string) ([]securityException, error) { return nil, nil }
-	problems = append(problems, dependencyAgeProblems(pins, records, committed, now, entries, none)...)
+	problems = append(problems, dependencyAgeProblems(pins, records, committed, now, entries, none, nil)...)
 	problems = append(problems, exceptionAgeProblems(entries, func(string, string) (time.Time, error) { return released, nil }, now)...)
 	versions := []string{
 		"v0.0.1-go1.26.9.linux-amd64",
@@ -899,6 +899,25 @@ func TestSecurityExceptionsAreEarned(t *testing.T) {
 	problems = append(problems, exceptionEntryProblems(entries, files, holds)...)
 	now := time.Now()
 	committed := blameCommits(root, now)
+	if raw := files[overrideFile]; raw != "" {
+		pins, _ := dependencyPins(files)
+		released := proxyReleaseTime(getURL)
+		cache := map[module.Version]time.Time{}
+		overrideReleases := func(name, version string) (time.Time, error) {
+			key := module.Version{Path: name, Version: version}
+			if at, ok := cache[key]; ok {
+				return at, nil
+			}
+			at, err := released(name, version)
+			if err == nil {
+				cache[key] = at
+			}
+			return at, err
+		}
+		rule := newOverrideRule(root, now, overrideReleases, committed, t.Logf)
+		_, more := rule.check(raw, pins)
+		problems = append(problems, more...)
+	}
 	goModAt := func(commit string) (string, error) {
 		revision := commit + "^"
 		if commit == "" {
