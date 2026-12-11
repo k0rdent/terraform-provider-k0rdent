@@ -9,6 +9,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/hashicorp/hcl/v2/hclwrite"
 	"github.com/hashicorp/terraform-plugin-testing/helper/resource"
 	"github.com/hashicorp/terraform-plugin-testing/terraform"
 
@@ -50,7 +51,7 @@ func fakeServed(method, path string) (int, error) {
 // wait timed out, is destroyed after its create finishes when the
 // configuration says `on_destroy_busy = "wait"`. CheckDestroy shows the
 // cluster is gone and that no cancel was sent for it.
-func TestAccDestroyWaitsForABusyClusterWhenAsked(t *testing.T) {
+func TestAccBusyOperation_ClusterDestroyWaitsForABusyClusterWhenAsked(t *testing.T) {
 	fakeOnly(t, countsServed)
 	t.Parallel()
 	const name = "acc-destroy-waits"
@@ -103,13 +104,14 @@ resource %q "test" {
 // `on_destroy_busy` is the provider's alone, so changing it on a settled
 // cluster is an update that sends the platform nothing, and the plan after it
 // is empty.
-func TestAccOnDestroyBusyChangesInPlace(t *testing.T) {
+func TestAccBusyOperation_ClusterOnDestroyBusyChangesInPlace(t *testing.T) {
 	fakeOnly(t, countsServed)
 	t.Parallel()
 	const name = "acc-on-destroy-busy"
 	config := func(onBusy string) string {
-		return strings.Replace(clusterConfig(name, 2), `display_name = "acceptance"`,
+		config := strings.Replace(clusterConfig(name, 2), `display_name = "acceptance"`,
 			`display_name = "acceptance"`+"\n  on_destroy_busy = "+onBusy, 1)
+		return string(hclwrite.Format([]byte(config)))
 	}
 	patches := func() (int, error) {
 		return fakeServed("PATCH", "/v1/regions/"+accRegion+"/projects/"+accProject+"/compute/clusters/"+name)
@@ -133,8 +135,8 @@ func TestAccOnDestroyBusyChangesInPlace(t *testing.T) {
 			{
 				Config: config(`"wait"`),
 				Check: resource.ComposeAggregateTestCheckFunc(
-					resource.TestCheckResourceAttr(clusterAddr, "on_destroy_busy", "wait"),
-					resource.TestCheckResourceAttr(clusterAddr, "state", "active"),
+					recordTestCheckResourceAttr(clusterAddr, "on_destroy_busy", "wait"),
+					recordTestCheckResourceAttr(clusterAddr, "state", "active"),
 					func(*terraform.State) error {
 						after, err := patches()
 						if err != nil {
@@ -154,14 +156,14 @@ func TestAccOnDestroyBusyChangesInPlace(t *testing.T) {
 // A value outside the two is refused at plan, before anything is made. A test
 // of its own, so the destroy that ends every test has a configuration that
 // plans.
-func TestAccOnDestroyBusyRefusesAnotherValue(t *testing.T) {
+func TestAccBusyOperation_ClusterOnDestroyBusyRefusesAnotherValue(t *testing.T) {
 	t.Parallel()
 	config := strings.Replace(clusterConfig("acc-on-destroy-busy-bad", 2), `display_name = "acceptance"`,
 		`display_name = "acceptance"`+"\n  on_destroy_busy = \"sometimes\"", 1)
 	accTest(t, resource.TestCase{
 		ProtoV6ProviderFactories: protoV6,
 		Steps: []resource.TestStep{{
-			Config:      config,
+			Config:      string(hclwrite.Format([]byte(config))),
 			PlanOnly:    true,
 			ExpectError: regexp.MustCompile(`(?s)on_destroy_busy.*cancel.*wait`),
 		}},
@@ -172,7 +174,7 @@ func TestAccOnDestroyBusyRefusesAnotherValue(t *testing.T) {
 // on the cluster in the moment after this one settled it. The upgrade waits
 // for that operation and takes the step: two upgrade requests, the refused
 // one and the one taken, and the cluster lands on the version asked for.
-func TestAccUpgradeWaitsOutAnotherRunsOperation(t *testing.T) {
+func TestAccBusyOperation_ClusterUpgradeWaitsOutAnotherRunsOperation(t *testing.T) {
 	fakeOnly(t, countsServed)
 	t.Parallel()
 	const name = "acc-upgrade-busy"
@@ -194,14 +196,14 @@ resource %q "test" {
 		Steps: []resource.TestStep{
 			{
 				Config: config(1),
-				Check:  resource.TestCheckResourceAttr(clusterAddr, "cluster_type_resolved", inferenceVersion(1)),
+				Check:  recordTestCheckResourceAttr(clusterAddr, "cluster_type_resolved", inferenceVersion(1)),
 			},
 			{
 				Config:           config(2),
 				ConfigPlanChecks: inPlace(),
 				Check: resource.ComposeAggregateTestCheckFunc(
-					resource.TestCheckResourceAttr(clusterAddr, "cluster_type_resolved", inferenceVersion(2)),
-					resource.TestCheckResourceAttr(clusterAddr, "state", "active"),
+					recordTestCheckResourceAttr(clusterAddr, "cluster_type_resolved", inferenceVersion(2)),
+					recordTestCheckResourceAttr(clusterAddr, "state", "active"),
 					func(*terraform.State) error {
 						sent, err := fakeServed("POST", "/v1/regions/"+accRegion+"/projects/"+accProject+"/compute/clusters/"+name+"/upgrade")
 						if err != nil {
@@ -231,7 +233,7 @@ resource %q "test" {
 // suite until `go test` kills it. `operation_timeout` bounds every wait,
 // the destroy's included, so that fails here by name. The update this test
 // expects settles in a few polls.
-func TestAccFileStoreUpdateWaitsForACreatingStore(t *testing.T) {
+func TestAccBusyOperation_FileStoreUpdateWaitsForACreatingStore(t *testing.T) {
 	fakeOnly(t, countsServed)
 	t.Parallel()
 	const name = "acc-busy-store"
@@ -266,8 +268,8 @@ resource %[1]q "test" {
 			},
 			Config: config,
 			Check: resource.ComposeAggregateTestCheckFunc(
-				resource.TestCheckResourceAttr(fileStoreAddr, "description", "changed while it was creating"),
-				resource.TestCheckResourceAttr(fileStoreAddr, "state", "active"),
+				recordTestCheckResourceAttr(fileStoreAddr, "description", "changed while it was creating"),
+				recordTestCheckResourceAttr(fileStoreAddr, "state", "active"),
 				func(*terraform.State) error {
 					sent, err := fakeServed("PATCH", "/v1/regions/"+accRegion+"/projects/"+accProject+"/storage/file-stores/"+name)
 					if err != nil {

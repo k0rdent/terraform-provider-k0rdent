@@ -26,7 +26,7 @@ resource %q "test" {
 // and only `terraform state rm` got past it. The destroy leaves the groups on
 // the VPC instead, and the group's delete waits for the VPC to go with its
 // cluster, so one `terraform destroy` ends with nothing left.
-func TestAccABindingOnAVPCWithNoDefaultGroupDestroysInOneRun(t *testing.T) {
+func TestAccVPCSecurityGroups_BindingOnAVPCWithNoDefaultGroupDestroysInOneRun(t *testing.T) {
 	fakeOnly(t, countsServed)
 	t.Parallel()
 	if runtime.GOOS == "windows" {
@@ -92,7 +92,7 @@ func TestAccABindingOnAVPCWithNoDefaultGroupDestroysInOneRun(t *testing.T) {
 // The wait is only for a VPC this run's binding destroy left holding the
 // group. A group bound to a VPC some other way still fails its delete at
 // once, naming the VPC, as before.
-func TestAccAGroupHeldByAVPCThisRunDidntLeaveFailsFast(t *testing.T) {
+func TestAccVPCSecurityGroups_GroupHeldByAVPCThisRunDidntLeaveFailsFast(t *testing.T) {
 	t.Parallel()
 	if runtime.GOOS == "windows" {
 		skipTest(t, "the CLI sequence runs on unix")
@@ -144,7 +144,7 @@ resource %q "test" {
 
 // A plan to bind a VPC that's already known, and has no default group, warns
 // before anything is written. A VPC with a default group doesn't.
-func TestAccAPlanWarnsBeforeBindingAVPCWithNoDefaultGroup(t *testing.T) {
+func TestAccVPCSecurityGroups_PlanWarnsBeforeBindingAVPCWithNoDefaultGroup(t *testing.T) {
 	t.Parallel()
 	if runtime.GOOS == "windows" {
 		skipTest(t, "the CLI sequence runs on unix")
@@ -186,7 +186,7 @@ resource %q "test" {
 // A VPC with no default group refuses `[]`, so a binding that sends it fails
 // at plan, whether it's created that way or changed to it, and the plan
 // writes nothing. A VPC with a default group takes `[]` as before.
-func TestAccAnEmptyBindingOnAVPCWithNoDefaultGroupFailsAtPlan(t *testing.T) {
+func TestAccVPCSecurityGroups_EmptyBindingOnAVPCWithNoDefaultGroupFailsAtPlan(t *testing.T) {
 	fakeOnly(t, countsServed)
 	t.Parallel()
 	if runtime.GOOS == "windows" {

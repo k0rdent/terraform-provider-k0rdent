@@ -21,7 +21,7 @@ import (
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/testwait"
 )
 
-func TestAccPipelineRecoverAfterRunnerLoss(t *testing.T) {
+func TestAccPipeline_RecoverAfterRunnerLoss(t *testing.T) {
 	t.Parallel()
 	p := newPipelineRun(t, "runner-loss", false)
 	defer p.verifyBackend()
@@ -94,7 +94,7 @@ func (p *pipelineRun) reclaimBackendLock() {
 // dead, so neither the CLI nor its provider can consume that response.
 func (p *pipelineRun) applyKilled(label, method, path string) {
 	p.t.Helper()
-	gate := p.recorder.holdAcceptedWrite(method, path)
+	gate := p.recorder.holdAcceptedWrite(p.t, method, path)
 	var releaseOnce sync.Once
 	release := func() { releaseOnce.Do(func() { close(gate.release) }) }
 	defer release()

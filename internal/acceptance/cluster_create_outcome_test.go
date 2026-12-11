@@ -99,7 +99,7 @@ func assertCreateOutcome(t *testing.T, c *cliRun, name, state string, tainted bo
 	return uid
 }
 
-func TestAccKeptCreateCannotConfirmReadiness(t *testing.T) {
+func TestAccCluster_KeptCreateCannotConfirmReadiness(t *testing.T) {
 	t.Parallel()
 	for _, tc := range []struct {
 		name, fault string
@@ -226,11 +226,12 @@ func injectReadFault(row map[string]any, fault string) int {
 	return http.StatusOK
 }
 
-func TestAccKeptCreateRefusesBeforeAcceptance(t *testing.T) {
+func TestAccCluster_KeptCreateRefusesBeforeAcceptance(t *testing.T) {
 	t.Parallel()
 	const name = "acc-keep-before-acceptance"
 	c := newCLIRun(t)
-	c.write(strings.Replace(createOutcomeConfig(name, name, keepCreate), `"`+accWorkerPool+`"`, `"nonexistent-pool"`, 1))
+	pools := strings.NewReplacer(`"control-plane" =`, `"control-plane"    =`, `"`+accWorkerPool+`"   =`, `"nonexistent-pool" =`)
+	c.write(pools.Replace(createOutcomeConfig(name, name, keepCreate)))
 	out, code := c.runCode("apply", "-auto-approve")
 	if code != 1 {
 		t.Fatalf("unaccepted create exited %d:\n%s", code, out)

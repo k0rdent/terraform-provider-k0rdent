@@ -31,6 +31,7 @@ type kubeconfigPlatform struct {
 	bodyHangs    bool   // the kubeconfig body stalls until the caller gives up
 	secondPage   bool   // the list's first page is empty and points at a second
 
+	contentType   string
 	body          string // the kubeconfig served, when not testKubeconfig
 	failureReason string // the `failed` issuance's reason, when not the default
 	stateMessage  string // the cluster read's `stateMessage`, when set
@@ -74,7 +75,11 @@ func (p *kubeconfigPlatform) serve(t *testing.T) *httptest.Server {
 			case n <= p.withheld:
 				writeTestError(t, w, http.StatusNotFound, `cluster "c1" has no kubeconfig`)
 			default:
-				w.Header().Set("Content-Type", "application/yaml")
+				contentType := p.contentType
+				if contentType == "" {
+					contentType = "application/yaml"
+				}
+				w.Header().Set("Content-Type", contentType)
 				body := testKubeconfig
 				if p.body != "" {
 					body = p.body
@@ -183,6 +188,18 @@ func detailOf(diags diag.Diagnostics) string {
 		b.WriteString(d.Summary() + "\n" + d.Detail() + "\n")
 	}
 	return b.String()
+}
+
+func TestKubeconfigOpenPreservesAnOpaqueDownload(t *testing.T) {
+	t.Parallel()
+	platform := &kubeconfigPlatform{contentType: "application/octet-stream"}
+	got, diags := openTestKubeconfig(t, platform, time.Minute)
+	if diags.HasError() {
+		t.Fatalf("could not open the downloaded kubeconfig: %s", detailOf(diags))
+	}
+	if got != testKubeconfig {
+		t.Fatal("the kubeconfig changed on download")
+	}
 }
 
 // The contract calls the 404 transient: the platform creates a kubeconfig

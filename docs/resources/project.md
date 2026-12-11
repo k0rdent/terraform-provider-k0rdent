@@ -56,7 +56,8 @@ resource "k0rdent_project" "production" {
 
 # The value for another configuration's provider block.
 output "project_id" {
-  value = k0rdent_project.production.id
+  description = "ID of the project created by the example."
+  value       = k0rdent_project.production.id
 }
 
 # Warn if an administrator has suspended or disabled the project. Nothing can

@@ -185,6 +185,12 @@ const (
 	ClusterTypeK8sControlPlaneReplicasMinimum = 1
 )
 
+// ClusterTypeK8s.networkOperatorProfile
+const (
+	ClusterTypeK8sNetworkOperatorProfileMinLength = 1
+	ClusterTypeK8sNetworkOperatorProfileMaxLength = 253
+)
+
 // ClusterTypeK8sNodeNetwork.interface
 const (
 	ClusterTypeK8sNodeNetworkInterfacePattern = `^[A-Za-z0-9_.-]{1,15}$`

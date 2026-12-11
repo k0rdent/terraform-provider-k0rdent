@@ -40,11 +40,14 @@ var (
 )
 
 func newNetworkResource() resource.Resource {
-	return &networkResource{}
+	r := &networkResource{}
+	r.kind = r.ops
+	return r
 }
 
 type networkResource struct {
 	meta *Meta
+	scopedResource[networkModel, networkView]
 }
 
 type networkModel struct {
@@ -98,14 +101,6 @@ type networkIBModel struct {
 
 type networkNVLinkModel struct {
 	Partition types.String `tfsdk:"partition"`
-}
-
-func (r *networkResource) Metadata(_ context.Context, _ resource.MetadataRequest, resp *resource.MetadataResponse) {
-	resp.TypeName = ResourceName(networkResourceSuffix)
-}
-
-func (r *networkResource) UpgradeState(context.Context) map[int64]resource.StateUpgrader {
-	return stateHistories[networkResourceSuffix].upgraders()
 }
 
 func (r *networkResource) Schema(ctx context.Context, _ resource.SchemaRequest, resp *resource.SchemaResponse) {
@@ -516,8 +511,7 @@ func (r *networkResource) Create(ctx context.Context, req resource.CreateRequest
 	if resp.Diagnostics.HasError() {
 		return
 	}
-	body, diags := networkCreateRequest(ctx, plan, key)
-	resp.Diagnostics.Append(diags...)
+	body := networkCreateRequest(ctx, plan, key, &resp.Diagnostics)
 	if resp.Diagnostics.HasError() {
 		return
 	}
@@ -535,10 +529,7 @@ func (r *networkResource) Create(ctx context.Context, req resource.CreateRequest
 			})
 		},
 		lookup: func(ctx context.Context, id string) createLookup {
-			read := func(ctx context.Context) (*k0rdent.Network, *http.Response, []byte, error) {
-				return r.getNetwork(ctx, target, id)
-			}
-			return lookupCreate(ctx, read, func(found *k0rdent.Network) (string, string) {
+			return lookupCreate(ctx, r.getNetwork(target, id), func(found *k0rdent.Network) (string, string) {
 				view := networkIdentity(found)
 				return view.createProof(key, id), view.uid
 			})
@@ -576,9 +567,6 @@ func networkCreateKey(ctx context.Context, config tfsdk.Config, id types.String,
 }
 
 func networkIdentity(network *k0rdent.Network) networkView {
-	if network == nil {
-		return networkView{}
-	}
 	view, err := networkViewOf(*network)
 	if err != nil {
 		return networkView{}
@@ -611,16 +599,14 @@ func (r *networkResource) Update(ctx context.Context, req resource.UpdateRequest
 	}
 	defer update.cancel()
 	ctx, plan, state, target := update.ctx, update.plan, update.prior, update.target
-	id := state.ID.ValueString()
-	md, changed := update.metadata, update.changed
 
-	if changed {
-		if !r.patchNetworkMetadata(ctx, target, state, req.Private, md, &resp.Diagnostics) {
+	if update.changed {
+		if !r.patchNetworkMetadata(ctx, target, state, req.Private, update.metadata, &resp.Diagnostics) {
 			return
 		}
 	} else if state.State.ValueString() == creatingState {
 		// Imported mid-create with only a fabric value to record: nothing is sent, but the create is waited for.
-		if err := r.waitForSettled(ctx, target, id, networkProvisioning); err != nil {
+		if err := o.wait(ctx, target, state, networkProvisioning); err != nil {
 			addWaitError(&resp.Diagnostics, "The network did not finish provisioning", err)
 			return
 		}
@@ -635,15 +621,14 @@ func (r *networkResource) patchNetworkMetadata(ctx context.Context, target clust
 	if !r.keepNetworkCreateToken(ctx, target, id, private, &md, diags) {
 		return false
 	}
-	updated, err := r.meta.Client.UpdateNetworkWithResponse(ctx, target.region, target.project, id,
-		k0rdent.NetworkUpdateRequest{DisplayName: md.DisplayName, Description: md.Description, Tags: md.Tags})
-	if err != nil || updated.JSON200 == nil {
-		httpResp, respBody := updated.HTTPResult()
+	updated, httpResp, respBody, err := readJSON200(r.meta.Client.UpdateNetworkWithResponse(ctx, target.region, target.project, id,
+		k0rdent.NetworkUpdateRequest{DisplayName: md.DisplayName, Description: md.Description, Tags: md.Tags}))
+	if updated == nil {
 		addAPIError(diags, "update the network", httpResp, respBody, err)
 		return false
 	}
 	// The PATCH leaves a failed network failed, so only a new failure is waited on.
-	answer, err := networkViewOf(*updated.JSON200)
+	answer, err := networkViewOf(*updated)
 	if err == nil && answer.state == string(k0rdent.NetworkEVPNStateFailed) &&
 		prior.State.ValueString() == string(k0rdent.NetworkEVPNStateFailed) {
 		return true
@@ -702,21 +687,8 @@ func (m networkModel) scoped() scopedFields {
 	return scopedFields{m.Region, m.Project, m.ID.ValueString(), m.uid, m.State, m.Timeouts}
 }
 
-func (r *networkResource) ImportState(ctx context.Context, req resource.ImportStateRequest, resp *resource.ImportStateResponse) {
-	importScoped(ctx, r.meta, importForm{
-		resource: ResourceName(networkResourceSuffix),
-		key:      "id",
-	}, req, resp)
-}
-
-func (r *networkResource) IdentitySchema(_ context.Context, _ resource.IdentitySchemaRequest, resp *resource.IdentitySchemaResponse) {
-	resp.IdentitySchema = scopedIdentitySchema("id", "")
-}
-
 func (r *networkResource) read(ctx context.Context, target clusterTarget, id string, prior networkModel) (networkModel, bool, diag.Diagnostics) {
-	got, diags := readObject(ctx, nameNetwork, func(ctx context.Context) (*k0rdent.Network, *http.Response, []byte, error) {
-		return r.getNetwork(ctx, target, id)
-	})
+	got, diags := readObject(ctx, nameNetwork, r.getNetwork(target, id))
 	if got == nil {
 		return networkModel{}, false, diags
 	}
@@ -731,7 +703,7 @@ func (r *networkResource) waitForSettled(ctx context.Context, target clusterTarg
 
 func (r *networkResource) reader(target clusterTarget, id string) stateRead[networkView] {
 	return func(ctx context.Context) (*networkView, *http.Response, []byte, error) {
-		got, response, body, err := r.getNetwork(ctx, target, id)
+		got, response, body, err := r.getNetwork(target, id)(ctx)
 		if got == nil {
 			return nil, response, body, err
 		}
@@ -743,8 +715,10 @@ func (r *networkResource) reader(target clusterTarget, id string) stateRead[netw
 	}
 }
 
-func (r *networkResource) getNetwork(ctx context.Context, target clusterTarget, id string) (*k0rdent.Network, *http.Response, []byte, error) {
-	return readJSON200(r.meta.Client.GetNetworkWithResponse(ctx, target.region, target.project, id))
+func (r *networkResource) getNetwork(target clusterTarget, id string) stateRead[k0rdent.Network] {
+	return func(ctx context.Context) (*k0rdent.Network, *http.Response, []byte, error) {
+		return readJSON200(r.meta.Client.GetNetworkWithResponse(ctx, target.region, target.project, id))
+	}
 }
 
 var networkStates = stateKind[networkView]{
@@ -843,16 +817,12 @@ func networkViewOf(n k0rdent.Network) (networkView, error) {
 	return view, nil
 }
 
-func networkCreateRequest(ctx context.Context, plan networkModel, key createKey) (k0rdent.NetworkCreateRequest, diag.Diagnostics) {
-	var (
-		body  k0rdent.NetworkCreateRequest
-		diags diag.Diagnostics
-	)
-
+func networkCreateRequest(ctx context.Context, plan networkModel, key createKey, diags *diag.Diagnostics) k0rdent.NetworkCreateRequest {
+	var body k0rdent.NetworkCreateRequest
 	md, d := plan.metadata().create(ctx)
 	diags.Append(d...)
 	if diags.HasError() {
-		return body, diags
+		return body
 	}
 	tags := key.tagged(md.Tags)
 
@@ -875,7 +845,7 @@ func networkCreateRequest(ctx context.Context, plan networkModel, key createKey)
 		servers, dnsDiags := optionalStringList(ctx, plan.EVPN.DNSServers)
 		if dnsDiags.HasError() {
 			diags.Append(dnsDiags...)
-			return body, diags
+			return body
 		}
 		req.DnsServers = servers
 		if vlan := optionalString(plan.EVPN.VlanID); vlan != nil {
@@ -923,7 +893,7 @@ func networkCreateRequest(ctx context.Context, plan networkModel, key createKey)
 		diags.AddError("The "+fabric+" network request could not be encoded", err.Error())
 	}
 
-	return body, diags
+	return body
 }
 
 func networkStateFrom(ctx context.Context, n k0rdent.Network, prior networkModel, defaults defaultTags) (networkModel, diag.Diagnostics) {

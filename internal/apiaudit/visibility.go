@@ -3,6 +3,7 @@ package apiaudit
 import (
 	_ "embed"
 	"encoding/json"
+	"fmt"
 	"strings"
 )
 
@@ -20,13 +21,15 @@ type VisibilitySpec struct {
 	SHA256     string `json:"sha256"`
 }
 
-var visibility = func() visibilityFile {
+var visibility, visibilityErr = readVisibility(visibilityJSON)
+
+func readVisibility(raw []byte) (visibilityFile, error) {
 	var f visibilityFile
-	if err := json.Unmarshal(visibilityJSON, &f); err != nil {
-		panic("apiaudit: data/visibility.json is unreadable: " + err.Error())
+	if err := json.Unmarshal(raw, &f); err != nil {
+		return visibilityFile{}, fmt.Errorf("read embedded API visibility: %w", err)
 	}
-	return f
-}()
+	return f, nil
+}
 
 var APIVisibility = visibility.Operations
 

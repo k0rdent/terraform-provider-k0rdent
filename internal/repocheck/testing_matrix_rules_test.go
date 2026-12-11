@@ -17,8 +17,8 @@ func rulesAttrs() map[string][]matrixAttr {
 
 func rulesCoverage() coverage {
 	cov := coverage{}
-	cov.add(cellKey{"example_thing", "name", cellImport}, "TestAccImport", "")
-	cov.add(cellKey{"example_thing", "id", cellImport}, "TestAccImport", "")
+	cov.add(cellKey{"example_thing", "name", cellImport}, "TestAccImport_TenManagedResources", "")
+	cov.add(cellKey{"example_thing", "id", cellImport}, "TestAccImport_TenManagedResources", "")
 	return cov
 }
 
@@ -43,7 +43,7 @@ func TestTheMatrixFailsOnAGapATestCovers(t *testing.T) {
 		{"example_thing", "id", cellImport}:   true,
 	}
 	p := matrixProblems(rulesAttrs(), rulesCoverage(), gaps, nil)
-	if len(p) != 1 || !strings.Contains(p[0], "example_thing id import: listed as a gap, but TestAccImport covers it: drop its line") {
+	if len(p) != 1 || !strings.Contains(p[0], "example_thing id import: listed as a gap, but TestAccImport_TenManagedResources covers it: drop its line") {
 		t.Fatalf("want the covered gap named, got %q", p)
 	}
 }
@@ -116,7 +116,7 @@ func TestTheMatrixSaysWhichChangeASometimesReplacingAttributeSaw(t *testing.T) {
 func TestThePageShowsImportAndUpdateOnly(t *testing.T) {
 	page := renderMatrix([]string{"example_thing"}, rulesAttrs(), rulesCoverage(), nil)
 	if !strings.Contains(page, "| Attribute | Kind | Changes | Import | Update |\n") ||
-		!strings.Contains(page, "| `name` | optional | in place | `TestAccImport` | **missing** |\n") ||
+		!strings.Contains(page, "| `name` | optional | in place | `TestAccImport_TenManagedResources` | **missing** |\n") ||
 		strings.Contains(page, "| Upgrade |") {
 		t.Fatalf("want import and update columns only:\n%s", page)
 	}

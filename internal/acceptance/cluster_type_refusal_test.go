@@ -25,7 +25,7 @@ import (
 //
 // Not parallel: it counts every create on the collection, and Go runs a
 // sequential test while no parallel one does, so the count is this test's.
-func TestAccARefusedClusterTypeNeverReachesTheCreate(t *testing.T) { //nolint:paralleltest // it counts every create on the collection
+func TestAccCluster_RefusedClusterTypeNeverReachesTheCreate(t *testing.T) { //nolint:paralleltest // it counts every create on the collection
 	fakeOnly(t, countsServed)
 	if runtime.GOOS == "windows" {
 		skipTest(t, "the CLI sequence runs on unix")
@@ -183,11 +183,11 @@ resource %[2]q "test" {
 `, provider.ResourceName("cluster_type"), instanceGroupType, name)
 }
 
-// TestAccAnAbsoluteClusterTypeCreates: a `cluster_type` given as an absolute
+// TestAccCluster_AbsoluteClusterTypeCreates: a `cluster_type` given as an absolute
 // URL creates a cluster and an instance group, and plans empty after. The
 // platform's create parses only the path, and so does the fake's, so this
 // passes only while the create sends the URL's path.
-func TestAccAnAbsoluteClusterTypeCreates(t *testing.T) {
+func TestAccCluster_AbsoluteClusterTypeCreates(t *testing.T) {
 	t.Parallel()
 	if runtime.GOOS == "windows" {
 		skipTest(t, "the CLI sequence runs on unix")

@@ -1,0 +1,413 @@
+package main
+
+import (
+	"bytes"
+	"cmp"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"math"
+	"net"
+	"net/http"
+	"net/url"
+	"os/exec"
+	"regexp"
+	"slices"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent"
+)
+
+const hardwareNodeCount = 3
+const hardwareRequestTimeout = 15 * time.Second
+
+// The pinned infrastructure service uses the OTel default of one minute.
+const hardwareMaxCapacityAge = 2 * time.Minute
+
+var (
+	errHardwareCapacityInsufficient = errors.New("insufficient hardware capacity")
+	errHardwareStorageUnavailable   = errors.New("no active storage share type")
+	hardwareQuotaID                 = regexp.MustCompile(`^[a-z]([-a-z0-9]*[a-z0-9])?$`)
+	hardwarePoolLabel               = regexp.MustCompile(`^[A-Za-z0-9_.-]+$`)
+)
+
+type hardwareCapacity struct {
+	QuotaHeadroom int64
+	Pools         []hardwarePoolCapacity
+}
+
+type hardwarePoolCapacity struct {
+	Provider    string
+	Region      string
+	MachineType string
+	Required    int64
+	Free        int64
+}
+
+func checkHardwareCapacity(ctx context.Context, e env) (hardwareCapacity, error) {
+	var capacity hardwareCapacity
+	org, project := e["REAL_API_ORGANIZATION_ID"], e["K0RDENT_PROJECT"]
+	if !hardwareQuotaID.MatchString(org) || !hardwareQuotaID.MatchString(project) {
+		return capacity, errors.New("REAL_API_ORGANIZATION_ID and K0RDENT_PROJECT must be organization and project IDs")
+	}
+	if e["K0RDENT_CLIENT_ID"] == "" || e["K0RDENT_CLIENT_SECRET"] == "" {
+		return capacity, errors.New("hardware quota requires the k0rdent service account credentials")
+	}
+	pools, err := hardwarePools(e["K0RDENT_REGION"], e["REAL_API_CAPACITY_POOLS"])
+	if err != nil {
+		return capacity, err
+	}
+	endpoint, err := hardwarePrometheusEndpoint(e["REAL_API_PROMETHEUS_URL"])
+	if err != nil {
+		return capacity, err
+	}
+	token := e["REAL_API_PROMETHEUS_TOKEN"]
+	if strings.ContainsAny(token, "\r\n\x00") {
+		return capacity, errors.New("REAL_API_PROMETHEUS_TOKEN is not a valid bearer header value")
+	}
+	api, err := hardwareCapacityAPI(e)
+	if err != nil {
+		return capacity, errors.New("hardware quota requires a valid K0RDENT_ENDPOINT")
+	}
+	capacity.QuotaHeadroom, err = hardwareQuotaHeadroom(ctx, api, org, project)
+	if err != nil {
+		return capacity, err
+	}
+
+	prom := hardwarePrometheus{endpoint: endpoint, token: token}
+	var shortages []error
+	if capacity.QuotaHeadroom < hardwareNodeCount {
+		shortages = append(shortages, fmt.Errorf("%w: project node_count headroom is %d, need %d",
+			errHardwareCapacityInsufficient, capacity.QuotaHeadroom, hardwareNodeCount))
+	}
+	for _, pool := range pools {
+		pool.Free, err = prom.free(ctx, pool, time.Now().Unix())
+		if err != nil {
+			return capacity, fmt.Errorf("free capacity in %s/%s/%s: %w", pool.Provider, pool.Region, pool.MachineType, err)
+		}
+		capacity.Pools = append(capacity.Pools, pool)
+		if pool.Free < pool.Required {
+			shortages = append(shortages, fmt.Errorf("%w: %s/%s/%s has %d free, need %d",
+				errHardwareCapacityInsufficient, pool.Provider, pool.Region, pool.MachineType, pool.Free, pool.Required))
+		}
+	}
+	return capacity, errors.Join(shortages...)
+}
+
+func hardwareCapacityAPI(e env) (*k0rdent.ClientWithResponses, error) {
+	return k0rdent.New(e["K0RDENT_ENDPOINT"],
+		k0rdent.WithCredential(k0rdent.NewServiceAccountCredential(e["K0RDENT_CLIENT_ID"], e["K0RDENT_CLIENT_SECRET"], nil)),
+		k0rdent.WithTimeout(hardwareRequestTimeout))
+}
+
+func checkHardwareWalkthroughSize(ctx context.Context, e env) error {
+	id := e["REAL_API_CLUSTER_TYPE"]
+	if !hardwareQuotaID.MatchString(id) {
+		return errors.New("set REAL_API_CLUSTER_TYPE to the hardware walkthrough's cluster type ID")
+	}
+	api, err := hardwareCapacityAPI(e)
+	if err != nil {
+		return errors.New("the hardware walkthrough needs a valid API endpoint")
+	}
+	result, err := api.GetClusterTypeWithResponse(ctx, e["K0RDENT_REGION"], id)
+	if err != nil || result.JSON200 == nil || result.JSON200.Status != k0rdent.ClusterTypeVersionStatusAvailable {
+		return errors.New("could not read an available hardware walkthrough cluster type")
+	}
+	nodes, err := hardwareWalkthroughNodes(result.JSON200.NodePools)
+	if err != nil {
+		return err
+	}
+	if nodes > hardwareNodeCount {
+		return fmt.Errorf("%w: the cluster and instance group in the walkthrough need %d nodes together, above the %d-node release budget",
+			errHardwareCapacityInsufficient, nodes, hardwareNodeCount)
+	}
+	return nil
+}
+
+func checkHardwareStorage(ctx context.Context, e env) error {
+	api, err := hardwareCapacityAPI(e)
+	if err != nil {
+		return errors.New("the hardware storage check needs a valid API endpoint")
+	}
+	limit := k0rdent.Limit(500)
+	result, err := api.ListShareTypesWithResponse(ctx, e["K0RDENT_REGION"], &k0rdent.ListShareTypesParams{Limit: &limit})
+	if err != nil || result.JSON200 == nil {
+		return errors.New("could not read the hardware storage catalog")
+	}
+	page := result.JSON200
+	if page.ShareTypes == nil || page.TotalCount == nil || int64(len(*page.ShareTypes)) != *page.TotalCount {
+		return nil
+	}
+	if !slices.ContainsFunc(*page.ShareTypes, func(share k0rdent.ShareType) bool {
+		return share.State == nil || *share.State == k0rdent.ShareTypeStateActive
+	}) {
+		return errHardwareStorageUnavailable
+	}
+	return nil
+}
+
+// The walkthrough uses the first cluster worker pool and any with a positive minimum.
+// The group needs a host in its first pool and uses catalog defaults for the rest.
+func hardwareWalkthroughNodes(pools []k0rdent.ClusterTypeNodePool) (int64, error) {
+	var total int64
+	firstWorker := true
+	for _, pool := range pools {
+		minimum := *cmp.Or(pool.NodeCountMin, new(int32))
+		defaultNodes := *cmp.Or(pool.NodeCountDefault, new(int32))
+		cluster, group := defaultNodes, defaultNodes
+		switch {
+		case pool.Role == k0rdent.NodePoolRoleWorker && firstWorker:
+			cluster, group = minimum, max(minimum, 1)
+			firstWorker = false
+		case pool.NodeCountDefault == nil:
+			return 0, fmt.Errorf("the hardware walkthrough needs a default size for pool %s", pool.Id)
+		case pool.Role == k0rdent.NodePoolRoleWorker && minimum > 0:
+			cluster = minimum
+		}
+		total += int64(cluster) + int64(group)
+	}
+	if firstWorker {
+		return 0, errors.New("the hardware walkthrough cluster type needs a worker pool")
+	}
+	return total, nil
+}
+
+func hardwarePools(region, spec string) ([]hardwarePoolCapacity, error) {
+	if !hardwarePoolLabel.MatchString(region) {
+		return nil, errors.New("K0RDENT_REGION must name the region being tested")
+	}
+
+	var required int64
+	var pools []hardwarePoolCapacity
+	seen := make(map[string]bool)
+	for _, entry := range strings.Fields(spec) {
+		key, count, _ := strings.Cut(entry, "=")
+		provider, machineType, _ := strings.Cut(key, "/")
+		n, err := strconv.ParseInt(count, 10, 64)
+		if err != nil || n < 1 || n > hardwareNodeCount ||
+			!hardwarePoolLabel.MatchString(provider) || !hardwarePoolLabel.MatchString(machineType) {
+			return nil, errors.New("REAL_API_CAPACITY_POOLS entries must use provider/machine_type=node_count")
+		}
+		if seen[key] {
+			return nil, errors.New("REAL_API_CAPACITY_POOLS contains a duplicate pool")
+		}
+		seen[key] = true
+		required += n
+		pools = append(pools, hardwarePoolCapacity{Provider: provider, Region: region, MachineType: machineType, Required: n})
+	}
+	if required != hardwareNodeCount {
+		return nil, fmt.Errorf("REAL_API_CAPACITY_POOLS must require exactly %d nodes across its pools", hardwareNodeCount)
+	}
+	return pools, nil
+}
+
+func hardwarePrometheusEndpoint(raw string) (*url.URL, error) {
+	u, err := url.Parse(raw)
+	if err == nil && u.Hostname() != "" && u.User == nil && u.RawQuery == "" && !u.ForceQuery && u.Fragment == "" &&
+		strings.HasSuffix(u.Path, "/api/v1/query") {
+		host := u.Hostname()
+		local := host == loopbackHostname || net.ParseIP(host).IsLoopback()
+		if u.Scheme == httpsScheme || (u.Scheme == "http" && local) {
+			return u, nil
+		}
+	}
+	return nil, errors.New("REAL_API_PROMETHEUS_URL must be the scoped Prometheus /api/v1/query URL over HTTPS")
+}
+
+func hardwareQuotaHeadroom(ctx context.Context, api *k0rdent.ClientWithResponses, org, project string) (int64, error) {
+	res, err := api.GetProjectQuotaWithResponse(ctx, org, project)
+	if err != nil {
+		if ctx.Err() != nil {
+			return 0, ctx.Err()
+		}
+		return 0, errors.New("read project quota failed")
+	}
+	if res.StatusCode() != http.StatusOK {
+		return 0, fmt.Errorf("read project quota: HTTP %d", res.StatusCode())
+	}
+	if res.JSON200 == nil {
+		return 0, errors.New("project quota response is not JSON")
+	}
+
+	var headroom *int64
+	for _, dimension := range res.JSON200.Dimensions {
+		if dimension.Dimension != "node_count" {
+			continue
+		}
+		if headroom != nil || !dimension.Enforced || dimension.Headroom == nil ||
+			*dimension.Headroom < 0 || (dimension.OverLimit && *dimension.Headroom != 0) {
+			return 0, errors.New("project quota has no unambiguous measured node_count headroom")
+		}
+		headroom = dimension.Headroom
+	}
+	if headroom == nil {
+		return 0, errors.New("project quota is missing node_count headroom")
+	}
+	return *headroom, nil
+}
+
+type hardwarePrometheus struct {
+	endpoint *url.URL
+	token    string
+}
+
+func (p hardwarePrometheus) free(ctx context.Context, pool hardwarePoolCapacity, now int64) (int64, error) {
+	selector := fmt.Sprintf(`bmaas_pool_servers{kind="free",provider=%q,region=%q,machine_type=%q}`,
+		pool.Provider, pool.Region, pool.MachineType)
+	counts, err := p.query(ctx, pool, selector, now)
+	if err != nil {
+		return 0, err
+	}
+	// timestamp() returns sample times and respects the same stale markers as the count.
+	sources, err := p.query(ctx, pool, "timestamp("+selector+")", now)
+	if err != nil {
+		return 0, err
+	}
+	if len(counts) != len(sources) {
+		return 0, errors.New("free capacity and source timestamp queries disagree on series")
+	}
+
+	free := int64(-1)
+	for key, count := range counts {
+		source, ok := sources[key]
+		if !ok {
+			return 0, errors.New("free capacity series is missing its source timestamp")
+		}
+		if source <= float64(now)-hardwareMaxCapacityAge.Seconds() || source > float64(now) {
+			return 0, errors.New("free capacity has a stale or future source timestamp")
+		}
+		if count < 0 || count > math.MaxInt32 || math.Trunc(count) != count {
+			return 0, errors.New("free capacity is not a nonnegative node count")
+		}
+		if free >= 0 && free != int64(count) {
+			return 0, errors.New("free capacity disagrees between matching series")
+		}
+		free = int64(count)
+	}
+	return free, nil
+}
+
+type hardwarePrometheusResponse struct {
+	Status   string
+	Warnings []string
+	Data     struct {
+		ResultType string
+		Result     []struct {
+			Metric map[string]string
+			Value  []json.RawMessage
+		}
+	}
+}
+
+func (p hardwarePrometheus) query(ctx context.Context, pool hardwarePoolCapacity, query string, now int64) (map[string]float64, error) {
+	endpoint := *p.endpoint
+	endpoint.RawQuery = url.Values{"query": {query}, "time": {strconv.FormatInt(now, 10)}}.Encode()
+	body, err := p.readQuery(ctx, endpoint)
+	if err != nil {
+		return nil, err
+	}
+	var response hardwarePrometheusResponse
+	if err := json.Unmarshal(body, &response); err != nil {
+		return nil, errors.New("decode Prometheus free capacity failed")
+	}
+	if response.Status != "success" || response.Data.ResultType != "vector" || len(response.Warnings) != 0 {
+		return nil, errors.New("expected a complete free capacity vector from Prometheus")
+	}
+	if len(response.Data.Result) == 0 {
+		return nil, errors.New("no free capacity series for the requested pool")
+	}
+
+	samples := make(map[string]float64, len(response.Data.Result))
+	for _, row := range response.Data.Result {
+		if row.Metric["kind"] != "free" || row.Metric["provider"] != pool.Provider ||
+			row.Metric["region"] != pool.Region || row.Metric["machine_type"] != pool.MachineType {
+			return nil, errors.New("a series is outside the requested free capacity pool")
+		}
+		value, err := hardwarePrometheusSample(row.Value, now)
+		if err != nil {
+			return nil, err
+		}
+		delete(row.Metric, "__name__")
+		key, err := json.Marshal(row.Metric)
+		if err != nil {
+			return nil, errors.New("encode Prometheus series labels failed")
+		}
+		if _, ok := samples[string(key)]; ok {
+			return nil, errors.New("duplicate series in the Prometheus response")
+		}
+		samples[string(key)] = value
+	}
+	return samples, nil
+}
+
+func (p hardwarePrometheus) readQuery(ctx context.Context, endpoint url.URL) ([]byte, error) {
+	queryCtx, cancel := context.WithTimeout(ctx, hardwareRequestTimeout)
+	defer cancel()
+
+	// Pass the credential on stdin and disable curl config and redirects to pin the endpoint.
+	args := []string{"--disable", "--silent", "--globoff", "--no-location", "--proto", "=" + endpoint.Scheme, "--write-out", "\n%{http_code}"}
+	if p.token != "" {
+		args = append(args, "--header", "@-")
+	}
+	cmd := exec.CommandContext(queryCtx, "curl", append(args, "--url", endpoint.String())...)
+	cmd.Env = []string{"LC_ALL=C"}
+	if p.token != "" {
+		cmd.Stdin = strings.NewReader("Authorization: Bearer " + p.token + "\n")
+	}
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		return nil, errors.New("open the curl response for Prometheus failed")
+	}
+	if startErr := cmd.Start(); startErr != nil {
+		if queryCtx.Err() != nil {
+			return nil, queryCtx.Err()
+		}
+		return nil, errors.New("start curl for the Prometheus query failed")
+	}
+	const maxOutput = (1 << 20) + len("\n200")
+	output, err := io.ReadAll(io.LimitReader(stdout, int64(maxOutput+1)))
+	oversized := len(output) > maxOutput
+	if oversized {
+		cancel()
+	}
+	waitErr := cmd.Wait()
+	if oversized {
+		return nil, errors.New("oversized Prometheus response exceeds the 1 MiB limit")
+	}
+	if queryCtx.Err() != nil {
+		return nil, queryCtx.Err()
+	}
+	if err != nil || waitErr != nil {
+		return nil, errors.New("read Prometheus free capacity failed")
+	}
+	cut := bytes.LastIndexByte(output, '\n')
+	if cut < 0 {
+		return nil, errors.New("read Prometheus response status failed")
+	}
+	status, err := strconv.Atoi(string(output[cut+1:]))
+	if err != nil || status < 100 || status > 599 {
+		return nil, errors.New("invalid Prometheus response status")
+	}
+	if status != http.StatusOK {
+		return nil, fmt.Errorf("read Prometheus free capacity: HTTP %d", status)
+	}
+	return output[:cut], nil
+}
+
+func hardwarePrometheusSample(pair []json.RawMessage, now int64) (float64, error) {
+	var evalTime float64
+	var rawValue string
+	if len(pair) != 2 || json.Unmarshal(pair[0], &evalTime) != nil || evalTime != float64(now) ||
+		json.Unmarshal(pair[1], &rawValue) != nil {
+		return 0, errors.New("malformed or misaligned Prometheus free capacity sample")
+	}
+	value, err := strconv.ParseFloat(rawValue, 64)
+	if err != nil || math.IsNaN(value) || math.IsInf(value, 0) {
+		return 0, errors.New("invalid Prometheus free capacity value")
+	}
+	return value, nil
+}

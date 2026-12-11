@@ -23,7 +23,8 @@ data "k0rdent_instance" "head" {
 
 # Its InfiniBand GUIDs, for a file store grant's `guid`.
 output "infiniband_guids" {
-  value = [for nic in data.k0rdent_instance.head.network_interfaces : nic.guid if nic.type == "infiniband"]
+  description = "GUIDs reported by the host's InfiniBand interfaces."
+  value       = [for nic in data.k0rdent_instance.head.network_interfaces : nic.guid if nic.type == "infiniband"]
 }
 ```
 

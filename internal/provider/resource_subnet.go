@@ -36,11 +36,14 @@ var (
 )
 
 func newSubnetResource() resource.Resource {
-	return &subnetResource{}
+	r := &subnetResource{}
+	r.kind = r.ops
+	return r
 }
 
 type subnetResource struct {
 	meta *Meta
+	scopedResource[subnetModel, k0rdent.Subnet]
 }
 
 type subnetModel struct {
@@ -71,14 +74,6 @@ func (m subnetModel) metadata() tenantMetadata {
 		DisplayName: m.DisplayName,
 		Description: m.Description,
 	}
-}
-
-func (r *subnetResource) Metadata(_ context.Context, _ resource.MetadataRequest, resp *resource.MetadataResponse) {
-	resp.TypeName = ResourceName(subnetResourceSuffix)
-}
-
-func (r *subnetResource) UpgradeState(context.Context) map[int64]resource.StateUpgrader {
-	return stateHistories[subnetResourceSuffix].upgraders()
 }
 
 func (r *subnetResource) Schema(ctx context.Context, _ resource.SchemaRequest, resp *resource.SchemaResponse) {
@@ -258,10 +253,9 @@ func (r *subnetResource) Create(ctx context.Context, req resource.CreateRequest,
 		PrefixLength:    int(plan.PrefixLength.ValueInt64()),
 		AllocateGateway: optionalBool(plan.AllocateGateway),
 		ExcludeRanges:   excludes,
+		DisplayName:     optionalString(plan.DisplayName),
+		Description:     optionalString(plan.Description),
 	}
-	md, diags := plan.metadata().create(ctx)
-	resp.Diagnostics.Append(diags...)
-	body.DisplayName, body.Description = md.DisplayName, md.Description
 
 	create := convergingCreate{
 		key: key, kind: nameSubnet, what: "create the subnet",
@@ -399,6 +393,7 @@ func (r *subnetResource) Delete(ctx context.Context, req resource.DeleteRequest,
 func (r *subnetResource) ops() scopedOps[subnetModel, k0rdent.Subnet] {
 	return scopedOps[subnetModel, k0rdent.Subnet]{
 		meta: r.meta, states: subnetStates, ownedBy: nameClusterID,
+		parent: nameNetwork, example: "training-fabric/pods",
 		reader: func(t clusterTarget, at subnetModel) stateRead[k0rdent.Subnet] {
 			return r.reader(t, at.Network.ValueString(), at.ID.ValueString())
 		},
@@ -410,19 +405,6 @@ func (r *subnetResource) ops() scopedOps[subnetModel, k0rdent.Subnet] {
 
 func (m subnetModel) scoped() scopedFields {
 	return scopedFields{m.Region, m.Project, m.ID.ValueString(), m.uid, m.State, m.Timeouts}
-}
-
-func (r *subnetResource) ImportState(ctx context.Context, req resource.ImportStateRequest, resp *resource.ImportStateResponse) {
-	importScoped(ctx, r.meta, importForm{
-		resource: ResourceName(subnetResourceSuffix),
-		key:      "id",
-		parent:   nameNetwork,
-		example:  "training-fabric/pods",
-	}, req, resp)
-}
-
-func (r *subnetResource) IdentitySchema(_ context.Context, _ resource.IdentitySchemaRequest, resp *resource.IdentitySchemaResponse) {
-	resp.IdentitySchema = scopedIdentitySchema("id", nameNetwork)
 }
 
 func (r *subnetResource) read(ctx context.Context, target clusterTarget, network, id string, prior subnetModel) (subnetModel, bool, diag.Diagnostics) {

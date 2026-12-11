@@ -77,10 +77,11 @@ func registeredResources(t *testing.T) []registeredResource {
 // nothing else: descriptions, validators and plan modifiers can change freely
 // because no stored state depends on them. It's the JSON type notation
 // Terraform itself uses, indented so that a change reads as a diff.
-func renderStateType(ctx context.Context, s schema.Schema) []byte {
+func renderStateType(ctx context.Context, t *testing.T, s schema.Schema) []byte {
+	t.Helper()
 	out, err := json.MarshalIndent(stateTypeNotation(s.Type().TerraformType(ctx)), "", "  ")
 	if err != nil {
-		panic(err) // only strings, slices and maps of them
+		t.Fatalf("encoding the stored-state type: %v", err)
 	}
 	return append(out, '\n')
 }
@@ -222,7 +223,7 @@ func TestStateSchemaSnapshots(t *testing.T) {
 
 	for _, rr := range registeredResources(t) {
 		problems := snapshotProblems(stateSchemaDir, rr.typeName, rr.suffix, stateHistories[rr.suffix],
-			renderStateType(ctx, rr.schema), *updateStateSchemas, t.Logf)
+			renderStateType(ctx, t, rr.schema), *updateStateSchemas, t.Logf)
 		for _, p := range problems {
 			t.Error(p)
 		}

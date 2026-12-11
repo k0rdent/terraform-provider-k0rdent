@@ -14,5 +14,6 @@ data "k0rdent_service_account" "deployer" {
 }
 
 output "deployer_client_id" {
-  value = data.k0rdent_service_account.deployer.client_id
+  description = "Client ID of the deployer service account."
+  value       = data.k0rdent_service_account.deployer.client_id
 }

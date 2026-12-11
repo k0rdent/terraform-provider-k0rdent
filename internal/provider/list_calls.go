@@ -122,8 +122,7 @@ func listFileStores(ctx context.Context, meta *Meta, target clusterTarget, diags
 	})
 }
 
-func listServiceAccounts(ctx context.Context, meta *Meta, org string, scope k0rdent.ListServiceAccountsParamsScope, scopeID string, diags *diag.Diagnostics) ([]k0rdent.ServiceAccount, bool) {
-	params := k0rdent.ListServiceAccountsParams{Scope: scope, ScopeId: scopeID}
+func listServiceAccounts(ctx context.Context, meta *Meta, org string, params k0rdent.ListServiceAccountsParams, diags *diag.Diagnostics) ([]k0rdent.ServiceAccount, bool) {
 	return listByOffset(diags, "service accounts", func(sa k0rdent.ServiceAccount) string { return sa.Id },
 		func(offset, limit int32) (page[k0rdent.ServiceAccount], error) {
 			params.Offset, params.Limit = &offset, &limit
@@ -133,7 +132,7 @@ func listServiceAccounts(ctx context.Context, meta *Meta, org string, scope k0rd
 			}
 			if isNotFound(got.HTTPResponse, got.Body) {
 				return page[k0rdent.ServiceAccount]{}, refusePage(noSuchScope,
-					fmt.Sprintf("No %s %q in organization %q to list service accounts at.", scope, scopeID, org))
+					fmt.Sprintf("No %s %q in organization %q to list service accounts at.", params.Scope, params.ScopeId, org))
 			}
 			if got.JSON200 == nil {
 				return page[k0rdent.ServiceAccount]{}, unreadPage(got.HTTPResponse, got.Body)

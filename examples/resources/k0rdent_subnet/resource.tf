@@ -13,5 +13,6 @@ resource "k0rdent_subnet" "pods" {
 
 # The platform picks the CIDR.
 output "pod_cidr" {
-  value = k0rdent_subnet.pods.cidr
+  description = "CIDR assigned to the pod subnet."
+  value       = k0rdent_subnet.pods.cidr
 }

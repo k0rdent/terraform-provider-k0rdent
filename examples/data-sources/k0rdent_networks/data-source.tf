@@ -6,7 +6,8 @@ data "k0rdent_networks" "all" {
 }
 
 output "cluster_networks" {
-  value = [for n in data.k0rdent_networks.all.networks : n.id if n.cluster_id != null]
+  description = "IDs of networks associated with clusters."
+  value       = [for n in data.k0rdent_networks.all.networks : n.id if n.cluster_id != null]
 }
 
 # Only the ones a k0rdent_network could manage.
@@ -30,5 +31,6 @@ data "k0rdent_networks" "prod" {
 }
 
 output "prod_network" {
-  value = one(data.k0rdent_networks.prod.ids)
+  description = "The network found by its exact production name."
+  value       = one(data.k0rdent_networks.prod.ids)
 }

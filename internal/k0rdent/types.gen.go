@@ -3663,6 +3663,39 @@ func VPCOwnerKindFilterValues() []VPCOwnerKindFilter {
 	}
 }
 
+// Defines values for MintTokenFormdataBodyGrantType.
+const (
+	MintTokenFormdataBodyGrantTypeAuthorizationCode MintTokenFormdataBodyGrantType = "authorization_code"
+	MintTokenFormdataBodyGrantTypeClientCredentials MintTokenFormdataBodyGrantType = "client_credentials"
+	MintTokenFormdataBodyGrantTypeRefreshToken      MintTokenFormdataBodyGrantType = "refresh_token"
+)
+
+// Valid indicates whether the value is a known member of the MintTokenFormdataBodyGrantType enum.
+func (e MintTokenFormdataBodyGrantType) Valid() bool {
+	switch e {
+	case MintTokenFormdataBodyGrantTypeAuthorizationCode:
+		return true
+	case MintTokenFormdataBodyGrantTypeClientCredentials:
+		return true
+	case MintTokenFormdataBodyGrantTypeRefreshToken:
+		return true
+	default:
+		return false
+	}
+}
+
+// MintTokenFormdataBodyGrantTypeValues returns every member of the enum, in the contract's
+// order. A null member is left out: the generator turns it into a "<nil>"
+// constant that Valid accepts, and no client ever sends that string. The slice
+// is new on each call, so a caller may keep or change it.
+func MintTokenFormdataBodyGrantTypeValues() []MintTokenFormdataBodyGrantType {
+	return []MintTokenFormdataBodyGrantType{
+		MintTokenFormdataBodyGrantTypeAuthorizationCode,
+		MintTokenFormdataBodyGrantTypeRefreshToken,
+		MintTokenFormdataBodyGrantTypeClientCredentials,
+	}
+}
+
 // Defines values for ListOrganizationsParamsStatus.
 const (
 	ListOrganizationsParamsStatusActive       ListOrganizationsParamsStatus = "active"
@@ -4752,12 +4785,14 @@ type Cluster struct {
 	// other actions refused (409) meanwhile. If that roll fails, the cluster
 	// turns `failed` and can be deleted; the platform's retry returns it to
 	// `active`. **Not yet applied:** declared ahead of its implementation.
+	//
+	// A scale-up whose new nodes had not all joined when it timed out or was cancelled returns the cluster to `active` at the size that joined, with `stateMessage` set and, after a timeout, `stateReason` `TIMEOUT`; so does one whose new nodes all joined but whose cluster did not report ready in time, at the requested size.
 	State *ClusterState `json:"state,omitempty"`
 
 	// StateMessage Caller-safe detail for the current `state`; omitted when there is none and not stable across releases.
 	StateMessage *string `json:"stateMessage,omitempty"`
 
-	// StateReason Stable machine-readable form of the failure that put the cluster in `failed`; carried by failures recorded from this release onward, omitted otherwise.
+	// StateReason Stable machine-readable form of the failure that put the cluster in `failed`, also set to `TIMEOUT` on a cluster that settled back to `active` after a scale-up timed out with some new nodes not joined or with the cluster not ready (omitted when such a scale-up was cancelled, whose reason is on its operation); carried by failures recorded from this release onward, omitted otherwise.
 	StateReason *StateReason `json:"stateReason,omitempty"`
 
 	// Storage Storage the cluster declares; charged against the storage_gib quota and not enforced on the storage array.
@@ -4799,6 +4834,8 @@ type Cluster struct {
 // other actions refused (409) meanwhile. If that roll fails, the cluster
 // turns `failed` and can be deleted; the platform's retry returns it to
 // `active`. **Not yet applied:** declared ahead of its implementation.
+//
+// A scale-up whose new nodes had not all joined when it timed out or was cancelled returns the cluster to `active` at the size that joined, with `stateMessage` set and, after a timeout, `stateReason` `TIMEOUT`; so does one whose new nodes all joined but whose cluster did not report ready in time, at the requested size.
 type ClusterState string
 
 // ClusterControlPlane Control-plane details for the cluster. Read-only; populated as the control
@@ -5326,6 +5363,16 @@ type ClusterTypeK8s struct {
 
 	// K0sVersion k0s version, as `vX.Y.Z` or `vX.Y.Z+k0s.N`. Structurally invariant after creation. Must be at least `v1.34.0`: every Kubernetes-flavor cluster is provisioned with a CEL-based OIDC ClusterAuthentication whose groups expression needs kube-apiserver's CEL `ext.Lists` library, gated to Kubernetes 1.34+. A lower version is rejected with 422 at ClusterType creation, when adding a version (including a below-floor value inherited from the current version), and again at cluster creation. The format is validated strictly: a missing `v` prefix, a non-`+k0s.N` build suffix, or extra components are all rejected.
 	K0sVersion string `json:"k0sVersion"`
+
+	// NetworkOperatorProfile Name of the network operator profile that clusters of this type run:
+	// the configuration of the NVIDIA Network Operator for the cluster's
+	// east-west network. A cluster created from this version gets a network
+	// operator configuration that names the profile, and a cluster upgraded
+	// to a version that names a profile has its configuration set to it once
+	// the upgrade's configuration change is applied (a version that clears it
+	// removes the configuration). Absent when clusters of this type run none.
+	// A new version may change or clear it.
+	NetworkOperatorProfile *string `json:"networkOperatorProfile,omitempty"`
 
 	// NodeNetwork Cluster-wide node addressing, applied to every node (worker pools
 	// and the standalone control plane). A node pool's own
@@ -9868,11 +9915,18 @@ type Operation struct {
 	// failed. A cluster scale cancelled before it changed the cluster is the
 	// exception: the cluster normally returns to `active`, keeping its node
 	// counts, and the operation reads `cancelled` with `reason` `CANCELLED`.
+	// Likewise a cluster scale-up whose new nodes had not all joined when it
+	// timed out or was cancelled: the nodes that did not join are removed and
+	// the cluster returns to `active` at the size that joined, while the
+	// operation reads `failed` with `reason` `TIMEOUT` (or `cancelled` with
+	// `CANCELLED`). The same holds, with nothing removed, when every new node
+	// joined but the cluster did not report ready in time.
 	//
 	// `cancelling` is a still-running operation for which a cancel has been
 	// requested: the resource stays in its transitional `state` until the
 	// operation settles, at which point this becomes `cancelled`, or
-	// `succeeded` if the run completed before the cancel took effect.
+	// `succeeded` if the run completed before the cancel took effect (`failed`
+	// with `reason` `TIMEOUT` for a cluster scale-up that timed out first).
 	//
 	// Not a stop condition for a poller: a resource force-failed by the
 	// watchdog can still converge afterwards, moving this back to
@@ -9885,11 +9939,18 @@ type Operation struct {
 // failed. A cluster scale cancelled before it changed the cluster is the
 // exception: the cluster normally returns to `active`, keeping its node
 // counts, and the operation reads `cancelled` with `reason` `CANCELLED`.
+// Likewise a cluster scale-up whose new nodes had not all joined when it
+// timed out or was cancelled: the nodes that did not join are removed and
+// the cluster returns to `active` at the size that joined, while the
+// operation reads `failed` with `reason` `TIMEOUT` (or `cancelled` with
+// `CANCELLED`). The same holds, with nothing removed, when every new node
+// joined but the cluster did not report ready in time.
 //
 // `cancelling` is a still-running operation for which a cancel has been
 // requested: the resource stays in its transitional `state` until the
 // operation settles, at which point this becomes `cancelled`, or
-// `succeeded` if the run completed before the cancel took effect.
+// `succeeded` if the run completed before the cancel took effect (`failed`
+// with `reason` `TIMEOUT` for a cluster scale-up that timed out first).
 //
 // Not a stop condition for a poller: a resource force-failed by the
 // watchdog can still converge afterwards, moving this back to
@@ -11904,6 +11965,15 @@ type TokenResponse struct {
 	// ExpiresIn Token lifetime in seconds.
 	ExpiresIn int `json:"expires_in"`
 
+	// IdToken OpenID Connect ID token, a signed JWT asserting who signed in.
+	// Returned only for the `authorization_code` grant; absent from the
+	// response for every other grant, which do not request it.
+	//
+	// It carries NO `nonce` claim, because the authorization endpoint refuses
+	// that parameter — see `nonce` there for why. A client must therefore not
+	// require one.
+	IdToken *string `json:"id_token,omitempty"`
+
 	// RefreshToken Refresh token for obtaining new access tokens without
 	// re-authentication. Returned (rotated) on the `refresh_token` grant;
 	// not issued for `api_key` or `client_credentials`. For a
@@ -12528,10 +12598,41 @@ type Unauthorized = Error
 // UnprocessableEntity Standard error response. A machine-readable failure class may appear in one of two places depending on the operation: at the top level as `error.reason` (used where the status alone is ambiguous, e.g. iam 403s), or per-entry inside `error.details[].reason` (used where structured recovery data accompanies the class, e.g. compute/infrastructure). Clients that branch on the failure class should check both locations.
 type UnprocessableEntity = Error
 
+// UnsupportedMediaType Standard error response. A machine-readable failure class may appear in one of two places depending on the operation: at the top level as `error.reason` (used where the status alone is ambiguous, e.g. iam 403s), or per-entry inside `error.details[].reason` (used where structured recovery data accompanies the class, e.g. compute/infrastructure). Clients that branch on the failure class should check both locations.
+type UnsupportedMediaType = Error
+
 // MintTokenJSONBody defines parameters for MintToken.
 type MintTokenJSONBody struct {
 	union json.RawMessage
 }
+
+// MintTokenFormdataBody defines parameters for MintToken.
+type MintTokenFormdataBody struct {
+	// ClientId The client redeeming the code. May instead be supplied as the username of HTTP Basic authentication. Sending it in both places is allowed only while both name the same client.
+	ClientId *string `form:"client_id,omitempty" json:"client_id,omitempty"`
+
+	// ClientSecret The client's registered secret. May instead be supplied as the password of HTTP Basic authentication, which RFC 6749 section 2.3.1 prefers. Sending it in both places is refused.
+	ClientSecret *string `form:"client_secret,omitempty" json:"client_secret,omitempty"`
+
+	// Code The authorization code delivered to the client's redirect URI. Required for the `authorization_code` grant.
+	Code *string `form:"code,omitempty" json:"code,omitempty"`
+
+	// CodeVerifier The secret behind the `code_challenge` the authorization request carried. Required when that request carried one, and refused when it did not. A mismatch is rejected and leaves the code redeemable by its rightful holder.
+	CodeVerifier *string                        `form:"code_verifier,omitempty" json:"code_verifier,omitempty"`
+	GrantType    MintTokenFormdataBodyGrantType `form:"grant_type" json:"grant_type"`
+
+	// RedirectUri Required for the `authorization_code` grant. Must match the value the authorization request used, per RFC 6749 section 4.1.3. A mismatch is refused and leaves the code redeemable by its rightful holder.
+	RedirectUri *string `form:"redirect_uri,omitempty" json:"redirect_uri,omitempty"`
+
+	// RefreshToken Required for the `refresh_token` grant, and required in the BODY — this encoding does not read the `k0r_refresh_token` cookie.
+	RefreshToken *string `form:"refresh_token,omitempty" json:"refresh_token,omitempty"`
+
+	// Scope kubelogin's `client_credentials` grant only: `k0r.org:<organization slug> k0r.project:<project slug>`.
+	Scope *string `form:"scope,omitempty" json:"scope,omitempty"`
+}
+
+// MintTokenFormdataBodyGrantType defines parameters for MintToken.
+type MintTokenFormdataBodyGrantType string
 
 // CreateWebhookSubscriptionJSONBody defines parameters for CreateWebhookSubscription.
 type CreateWebhookSubscriptionJSONBody struct {
@@ -13820,6 +13921,9 @@ type DeliverWebhookEventParams struct {
 
 // MintTokenJSONRequestBody defines body for MintToken for application/json ContentType.
 type MintTokenJSONRequestBody = MintTokenJSONBody
+
+// MintTokenFormdataRequestBody defines body for MintToken for application/x-www-form-urlencoded ContentType.
+type MintTokenFormdataRequestBody MintTokenFormdataBody
 
 // CreateWebhookSubscriptionJSONRequestBody defines body for CreateWebhookSubscription for application/json ContentType.
 type CreateWebhookSubscriptionJSONRequestBody CreateWebhookSubscriptionJSONBody

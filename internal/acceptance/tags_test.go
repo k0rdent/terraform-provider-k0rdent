@@ -110,14 +110,14 @@ func patchFake(path, body string) error {
 	return nil
 }
 
-// TestAccDefaultTags is default_tags through a network's whole life: the
+// TestAccDefaultTags_Basic is default_tags through a network's whole life: the
 // merge known at plan, a resource tag overriding a default, a changed default
 // as an in-place update, a removed one removed from the platform, a tag set
 // some other way removed as drift, import, and a resource tag equal to a
 // default planning nothing afterwards (AWS's perpetual-diff pitfall). The
 // testing framework plans again after every apply and fails on any change, so
 // each step also proves its own result is stable.
-func TestAccDefaultTags(t *testing.T) {
+func TestAccDefaultTags_Basic(t *testing.T) {
 	t.Parallel()
 	const name = "acc-default-tags"
 	path := "/v1/regions/" + accRegion + "/projects/" + accProject + "/networking/networks/" + name
@@ -132,9 +132,9 @@ func TestAccDefaultTags(t *testing.T) {
 					tagsAllIs(networkAddr, map[string]string{"owner": "pipeline", "env": "dev", "team": "ml"}),
 				}},
 				Check: resource.ComposeAggregateTestCheckFunc(
-					resource.TestCheckResourceAttr(networkAddr, "tags.%", "2"),
-					resource.TestCheckResourceAttr(networkAddr, "tags_all.%", "3"),
-					resource.TestCheckResourceAttr(networkAddr, "tags_all.env", "dev"),
+					recordTestCheckResourceAttr(networkAddr, "tags.%", "2"),
+					recordTestCheckResourceAttr(networkAddr, "tags_all.%", "3"),
+					recordTestCheckResourceAttr(networkAddr, "tags_all.env", "dev"),
 					resource.TestCheckNoResourceAttr(networkAddr, "tags_all."+createTokenKey),
 					checkPlatformTags(networkAddr, networkPath, map[string]string{"owner": "pipeline", "env": "dev", "team": "ml"}),
 				),
@@ -184,9 +184,9 @@ func TestAccDefaultTags(t *testing.T) {
 				// forever. The empty plan after this apply is the check.
 				Config: taggedNetworkConfig(name, `{ env = "prod", owner = "pipeline" }`, `{ env = "prod", team = "ml" }`),
 				Check: resource.ComposeAggregateTestCheckFunc(
-					resource.TestCheckResourceAttr(networkAddr, "tags.%", "2"),
-					resource.TestCheckResourceAttr(networkAddr, "tags.env", "prod"),
-					resource.TestCheckResourceAttr(networkAddr, "tags_all.%", "3"),
+					recordTestCheckResourceAttr(networkAddr, "tags.%", "2"),
+					recordTestCheckResourceAttr(networkAddr, "tags.env", "prod"),
+					recordTestCheckResourceAttr(networkAddr, "tags_all.%", "3"),
 				),
 			},
 			{
@@ -215,10 +215,10 @@ func TestAccDefaultTags(t *testing.T) {
 	})
 }
 
-// TestAccDefaultTagsKnownOnlyAtApply is a default that waits on another
+// TestAccDefaultTags_KnownOnlyAtApply is a default that waits on another
 // resource. The plan can't know the merge, so tags_all is unknown rather than
 // a guess the apply would contradict, and the apply fills it.
-func TestAccDefaultTagsKnownOnlyAtApply(t *testing.T) {
+func TestAccDefaultTags_KnownOnlyAtApply(t *testing.T) {
 	t.Parallel()
 	const name = "acc-default-tags-later"
 	config := `
@@ -246,22 +246,22 @@ resource %q "test" {
 					plancheck.ExpectUnknownValue(networkAddr, tfjsonpath.New("tags_all")),
 				}},
 				Check: resource.ComposeAggregateTestCheckFunc(
-					resource.TestCheckResourceAttrPair(networkAddr, "tags_all.run", "terraform_data.run", "id"),
-					resource.TestCheckResourceAttr(networkAddr, "tags_all.team", "ml"),
-					resource.TestCheckResourceAttr(networkAddr, "tags.%", "1"),
+					recordTestCheckResourceAttrPair(networkAddr, "tags_all.run", "terraform_data.run", "id"),
+					recordTestCheckResourceAttr(networkAddr, "tags_all.team", "ml"),
+					recordTestCheckResourceAttr(networkAddr, "tags.%", "1"),
 				),
 			},
 		},
 	})
 }
 
-// TestAccDefaultTagsReachEveryTaggedKind is every resource that carries tags
+// TestAccDefaultTags_ReachEveryTaggedKind is every resource that carries tags
 // under one provider block: the cluster, the network, the security group and
 // the VPC peering. A changed default updates the first three in place. The
 // API sets a peering's tags only at creation, so it keeps the ones it has
 // and plans nothing, rather than being replaced, and writing a default out
 // in its own tags doesn't replace it either.
-func TestAccDefaultTagsReachEveryTaggedKind(t *testing.T) {
+func TestAccDefaultTags_ReachEveryTaggedKind(t *testing.T) {
 	t.Parallel()
 	const cluster, network, sg, peer = "acc-dt-owner", "acc-dt-net", "acc-dt-sg", "acc-dt-peer"
 	remote := "/v1/regions/" + accRegion + "/projects/other/networking/vpcs/vpc-inference"
@@ -271,7 +271,7 @@ func TestAccDefaultTagsReachEveryTaggedKind(t *testing.T) {
 			securityGroupConfig(sg, false) +
 			fmt.Sprintf(`
 resource %q "test" {
-  id   = %q
+  id = %q
   evpn = {
     service_type = "l3vpn"
     vlan_id      = "4001"
@@ -340,7 +340,7 @@ resource %q "test" {
 					plancheck.ExpectResourceAction(peeringAddr, plancheck.ResourceActionUpdate),
 					tagsAllIs(peeringAddr, map[string]string{"owner": "pipeline"}),
 				}},
-				Check: resource.TestCheckResourceAttr(peeringAddr, "tags.owner", "pipeline"),
+				Check: recordTestCheckResourceAttr(peeringAddr, "tags.owner", "pipeline"),
 			},
 		},
 	})
@@ -358,12 +358,12 @@ func noTokenIn(addrs ...string) resource.TestCheckFunc {
 	return resource.ComposeAggregateTestCheckFunc(checks...)
 }
 
-// TestAccDefaultTagsTakeOverAPeeringsTag is the migration a configuration
+// TestAccDefaultTags_TakeOverAPeeringsTag is the migration a configuration
 // makes when it adopts default_tags: a tag the peering wrote itself moves to
 // the provider block with the same value. The platform's tags don't change,
 // so the peering is updated in state and not replaced. Peerings have no
 // allow_replace guard, so a replacement here would have gone ahead.
-func TestAccDefaultTagsTakeOverAPeeringsTag(t *testing.T) {
+func TestAccDefaultTags_TakeOverAPeeringsTag(t *testing.T) {
 	t.Parallel()
 	const cluster, peer = "acc-dt-move-owner", "acc-dt-move"
 	remote := "/v1/regions/" + accRegion + "/projects/other/networking/vpcs/vpc-inference"
@@ -398,7 +398,7 @@ resource %q "test" {
 				}},
 				Check: resource.ComposeAggregateTestCheckFunc(
 					resource.TestCheckNoResourceAttr(peeringAddr, "tags.team"),
-					resource.TestCheckResourceAttr(peeringAddr, "tags_all.team", "ml"),
+					recordTestCheckResourceAttr(peeringAddr, "tags_all.team", "ml"),
 					checkPlatformTags(peeringAddr, peeringPath, map[string]string{"team": "ml"}),
 				),
 			},

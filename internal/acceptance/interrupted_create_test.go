@@ -27,7 +27,7 @@ import (
 //  1. the apply stops without a crash
 //  2. state holds every cluster the platform accepted, each tainted
 //  3. `terraform destroy` removes them all
-func TestAccOneInterruptKeepsEveryCreateInState(t *testing.T) {
+func TestAccLifecycle_OneInterruptKeepsEveryCreateInState(t *testing.T) {
 	t.Parallel()
 	if runtime.GOOS == "windows" {
 		skipTest(t, "the CLI sequence runs on unix")
@@ -151,7 +151,7 @@ resource %q "test" {
 //  4. `terraform apply` fails with "already exists", names the interrupted
 //     apply, and gives the import
 //  5. that import takes the cluster back, and `terraform destroy` removes it
-func TestAccAKilledCreateIsTakenBackByTheImportItsErrorGives(t *testing.T) {
+func TestAccLifecycle_KilledCreateIsTakenBackByTheImportItsErrorGives(t *testing.T) {
 	t.Parallel()
 	if runtime.GOOS == "windows" {
 		skipTest(t, "the CLI sequence runs on unix")
@@ -213,7 +213,7 @@ func TestAccAKilledCreateIsTakenBackByTheImportItsErrorGives(t *testing.T) {
 // destroy's refresh plan plans its replacement and is refused, since it
 // carries no create token. The refusal says to untaint first, and doing that
 // lets the destroy remove it.
-func TestAccATaintedImportIsDestroyedTheWayItsRefusalSays(t *testing.T) {
+func TestAccLifecycle_TaintedImportIsDestroyedTheWayItsRefusalSays(t *testing.T) {
 	fakeOnly(t, "it makes a cluster out of band at a version only the fake seeds")
 	t.Parallel()
 	if runtime.GOOS == "windows" {

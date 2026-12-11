@@ -55,7 +55,7 @@ func fromFake(addr, attr string, pathOf func(map[string]string) string, want fun
 		if want(got) == "" {
 			return fmt.Errorf("the fake answers no %s for %s", attr, addr)
 		}
-		return resource.TestCheckResourceAttr(addr, attr, want(got))(s)
+		return recordTestCheckResourceAttr(addr, attr, want(got))(s)
 	}
 }
 
@@ -82,7 +82,7 @@ func importFromFake(attr string, pathOf func(map[string]string) string, want fun
 // A create, an import and the data sources all record the uid the platform
 // gave the cluster and the instance group, and the cluster's API server URL,
 // and nothing plans after either.
-func TestAccUIDAndAPIEndpointComeFromThePlatform(t *testing.T) {
+func TestAccCluster_UIDAndAPIEndpointComeFromThePlatform(t *testing.T) {
 	t.Parallel()
 	const cluster, group = "acc-uid-cluster", "acc-uid-hosts"
 	// Every pool named, so the import reads back what the create wrote.
@@ -153,14 +153,14 @@ data %q "read" {
 			// An import block plans a no-op, the uid and the endpoint
 			// included.
 			{
-				Config:          config,
+				Config:          beforeSDKImport(config),
 				ResourceName:    clusterAddr,
 				ImportState:     true,
 				ImportStateKind: resource.ImportBlockWithID,
 				ImportStateId:   accRegion + "/" + accProject + "/" + cluster,
 			},
 			{
-				Config:          config,
+				Config:          beforeSDKImport(config),
 				ResourceName:    instanceGroupAddr,
 				ImportState:     true,
 				ImportStateKind: resource.ImportBlockWithID,
@@ -196,7 +196,7 @@ func moveEndpoint(t *testing.T, cluster, action string) {
 // empty. An update plans the endpoint state holds, or leaves it to the apply
 // while state has none, so an endpoint published during the update lands
 // without an inconsistent result.
-func TestAccAPIEndpointArrivesAfterTheCreate(t *testing.T) {
+func TestAccCluster_PIEndpointArrivesAfterTheCreate(t *testing.T) {
 	fakeOnly(t, "it moves a cluster's API endpoint through the fake's harness")
 	t.Parallel()
 	const name = "acc-endpoint-late"
@@ -222,7 +222,7 @@ resource %q "test" {
 			{
 				Config: config("first"),
 				Check: resource.ComposeAggregateTestCheckFunc(
-					resource.TestCheckResourceAttr(clusterAddr, "state", "active"),
+					recordTestCheckResourceAttr(clusterAddr, "state", "active"),
 					resource.TestCheckNoResourceAttr(clusterAddr, "api_endpoint"),
 					fromFake(clusterAddr, "uid", clusterPath, fakeUIDOf),
 				),
@@ -244,7 +244,7 @@ resource %q "test" {
 			},
 			{
 				RefreshState: true,
-				Check:        resource.TestCheckResourceAttr(clusterAddr, "api_endpoint", url(6443)),
+				Check:        recordTestCheckResourceAttr(clusterAddr, "api_endpoint", url(6443)),
 			},
 			{
 				PreConfig: func() { moveEndpoint(t, name, "move") },
@@ -253,7 +253,7 @@ resource %q "test" {
 			},
 			{
 				RefreshState: true,
-				Check:        resource.TestCheckResourceAttr(clusterAddr, "api_endpoint", url(6444)),
+				Check:        recordTestCheckResourceAttr(clusterAddr, "api_endpoint", url(6444)),
 			},
 			// With one in state, an update plans it as it is.
 			{
@@ -262,7 +262,7 @@ resource %q "test" {
 					plancheck.ExpectResourceAction(clusterAddr, plancheck.ResourceActionUpdate),
 					plancheck.ExpectKnownValue(clusterAddr, tfjsonpath.New("api_endpoint"), knownvalue.StringExact(url(6444))),
 				}},
-				Check: resource.TestCheckResourceAttr(clusterAddr, "api_endpoint", url(6444)),
+				Check: recordTestCheckResourceAttr(clusterAddr, "api_endpoint", url(6444)),
 			},
 		},
 	})
@@ -271,7 +271,7 @@ resource %q "test" {
 // A state the last release wrote holds no uid and no endpoint. An update
 // planned without a refresh leaves both to the apply, which reads them back,
 // rather than planning the nulls and failing on what the read returns.
-func TestAccAnUpdateWithoutARefreshFillsTheUID(t *testing.T) {
+func TestAccCluster_UpdateWithoutARefreshFillsTheUID(t *testing.T) {
 	t.Parallel()
 	if runtime.GOOS == "windows" {
 		skipTest(t, "the CLI sequence runs on unix")

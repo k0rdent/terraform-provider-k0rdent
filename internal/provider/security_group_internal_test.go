@@ -20,6 +20,7 @@ func TestKeepPortSpelling(t *testing.T) {
 		{s("80-81"), s("80-81"), "80-81"},
 		{s("80-80"), s("443"), "443"},
 		{types.StringNull(), s("80"), "80"},
+		{s("-"), types.StringNull(), ""},
 	}
 	for _, tt := range tests {
 		if got := keepPortSpelling(tt.prior, tt.got); got.ValueString() != tt.want {

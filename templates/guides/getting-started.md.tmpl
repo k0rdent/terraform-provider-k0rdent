@@ -147,11 +147,11 @@ provider "helm" {
 Change the count and apply.
 
 ```hcl
-  node_pool = {
-    gpu-workers = {
-      node_count = 16
-    }
+node_pool = {
+  gpu-workers = {
+    node_count = 16
   }
+}
 ```
 
 A plan right after an apply shows no changes. If it does, please report it as

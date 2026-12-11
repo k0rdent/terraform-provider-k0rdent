@@ -53,7 +53,7 @@ func failedRetryWorkspace(t *testing.T, name string, change func(map[string]any)
 	return c
 }
 
-func TestAccFailedRetryRechecksSavedDelete(t *testing.T) { //nolint:paralleltest // Counts creates on the shared fake.
+func TestAccCluster_FailedRetryRechecksSavedDelete(t *testing.T) { //nolint:paralleltest // Counts creates on the shared fake.
 	for _, change := range []string{"active", "cancelled", "later-operation", "later-completion", "different-uid"} {
 		t.Run(change, func(t *testing.T) {
 			name := "acc-retry-changed-" + change
@@ -87,7 +87,7 @@ func TestAccFailedRetryRechecksSavedDelete(t *testing.T) { //nolint:paralleltest
 	}
 }
 
-func TestAccFailedRetryDoesNotNeedAppliedRefresh(t *testing.T) {
+func TestAccCluster_FailedRetryDoesNotNeedAppliedRefresh(t *testing.T) {
 	t.Parallel()
 	const name = "acc-failed-after-recovery"
 	var stage atomic.Int32
@@ -109,7 +109,7 @@ func TestAccFailedRetryDoesNotNeedAppliedRefresh(t *testing.T) {
 	}
 }
 
-func TestAccFailedCreateSavedExplicitDestroy(t *testing.T) {
+func TestAccCluster_FailedCreateSavedExplicitDestroy(t *testing.T) {
 	t.Parallel()
 	for _, beforePlan := range []bool{true, false} {
 		order := "recover-after-plan"

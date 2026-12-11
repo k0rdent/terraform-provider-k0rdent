@@ -67,32 +67,7 @@ func rotationRecordedWhenReadFails(t *testing.T, answer string, secretVersion in
 	defer server.Close()
 
 	r := &webhookSubscriptionResource{meta: testClusterMeta(t, server.URL, time.Minute)}
-	prior, s := testValue(t, r, map[string]tftypes.Value{
-		"id": str(testSubscriptionID), "url": str("https://hooks.example.test/x"),
-		"secret_wo_version": num(1), "rotation_overlap": tftypes.NewValue(tftypes.Bool, true),
-		"secret_version": num(1), "is_active": tftypes.NewValue(tftypes.Bool, true),
-		"created_at": str("2026-10-10T00:00:00Z"),
-	})
-	planned, _ := testValue(t, r, map[string]tftypes.Value{
-		"id": str(testSubscriptionID), "url": str("https://hooks.example.test/x"),
-		"secret_wo_version": num(2), "rotation_overlap": tftypes.NewValue(tftypes.Bool, true),
-		"secret_version":             tftypes.NewValue(tftypes.Number, tftypes.UnknownValue),
-		"is_active":                  tftypes.NewValue(tftypes.Bool, tftypes.UnknownValue),
-		"rotated_at":                 tftypes.NewValue(tftypes.String, tftypes.UnknownValue),
-		"previous_secret_expires_at": tftypes.NewValue(tftypes.String, tftypes.UnknownValue),
-		"created_at":                 str("2026-10-10T00:00:00Z"),
-	})
-	config, _ := testValue(t, r, map[string]tftypes.Value{
-		"url": str("https://hooks.example.test/x"), "secret_wo_version": num(2),
-		"secret_wo": str(strings.Repeat("n", 32)),
-	})
-
-	resp := resource.UpdateResponse{State: tfsdk.State{Raw: prior, Schema: s.Schema}}
-	r.Update(context.Background(), resource.UpdateRequest{
-		State:  tfsdk.State{Raw: prior, Schema: s.Schema},
-		Plan:   tfsdk.Plan{Raw: planned, Schema: s.Schema},
-		Config: tfsdk.Config{Raw: config, Schema: s.Schema},
-	}, &resp)
+	resp := rotateSubscription(t, r)
 
 	checkRecordedRotation(t, rotations, resp, secretVersion)
 
@@ -112,6 +87,38 @@ func rotationRecordedWhenReadFails(t *testing.T, answer string, secretVersion in
 		t.Errorf("state after the refresh has secret_wo_version %v and secret_version %v, want 2 and 2",
 			after.SecretWOVersion, after.SecretVersion)
 	}
+}
+
+// rotateSubscription runs the Update that moves the test subscription from
+// secret_wo_version 1 to 2, which is a rotation.
+func rotateSubscription(t *testing.T, r *webhookSubscriptionResource) resource.UpdateResponse {
+	t.Helper()
+	prior, s := testValue(t, r, map[string]tftypes.Value{
+		"id": str(testSubscriptionID), "url": str("https://hooks.example.test/x"),
+		"secret_wo_version": num(1), "rotation_overlap": tftypes.NewValue(tftypes.Bool, true),
+		"secret_version": num(1), "is_active": tftypes.NewValue(tftypes.Bool, true),
+		"created_at": str("2026-10-10T00:00:00Z"),
+	})
+	planned, _ := testValue(t, r, map[string]tftypes.Value{
+		"id": str(testSubscriptionID), "url": str("https://hooks.example.test/x"),
+		"secret_wo_version": num(2), "rotation_overlap": tftypes.NewValue(tftypes.Bool, true),
+		"secret_version":             tftypes.NewValue(tftypes.Number, tftypes.UnknownValue),
+		"is_active":                  tftypes.NewValue(tftypes.Bool, tftypes.UnknownValue),
+		"rotated_at":                 tftypes.NewValue(tftypes.String, tftypes.UnknownValue),
+		"previous_secret_expires_at": tftypes.NewValue(tftypes.String, tftypes.UnknownValue),
+		"created_at":                 str("2026-10-10T00:00:00Z"),
+	})
+	config, _ := testValue(t, r, map[string]tftypes.Value{
+		"url": str("https://hooks.example.test/x"), "secret_wo_version": num(2),
+		"secret_wo": str(strings.Repeat("n", 32)),
+	})
+	resp := resource.UpdateResponse{State: tfsdk.State{Raw: prior, Schema: s.Schema}}
+	r.Update(context.Background(), resource.UpdateRequest{
+		State:  tfsdk.State{Raw: prior, Schema: s.Schema},
+		Plan:   tfsdk.Plan{Raw: planned, Schema: s.Schema},
+		Config: tfsdk.Config{Raw: config, Schema: s.Schema},
+	}, &resp)
+	return resp
 }
 
 func writeRotatedSubscriptionList(t *testing.T, w http.ResponseWriter, up bool) {
@@ -421,4 +428,108 @@ func checkRecordedRotation(t *testing.T, rotations int, resp resource.UpdateResp
 		t.Error("state after the rotation holds an unknown value")
 	}
 
+}
+
+// createSubscription runs a Create of a subscription to hooks.example.test.
+func createSubscription(t *testing.T, r *webhookSubscriptionResource) resource.CreateResponse {
+	t.Helper()
+	unknown := func(typ tftypes.Type) tftypes.Value { return tftypes.NewValue(typ, tftypes.UnknownValue) }
+	planned, s := testValue(t, r, map[string]tftypes.Value{
+		"id": unknown(tftypes.String), "url": str("https://hooks.example.test/x"),
+		"secret_wo_version": num(1), "rotation_overlap": tftypes.NewValue(tftypes.Bool, true),
+		"secret_version": unknown(tftypes.Number), "is_active": unknown(tftypes.Bool),
+		"created_at": unknown(tftypes.String), "rotated_at": unknown(tftypes.String),
+		"previous_secret_expires_at": unknown(tftypes.String),
+	})
+	config, _ := testValue(t, r, map[string]tftypes.Value{
+		"url": str("https://hooks.example.test/x"), "secret_wo_version": num(1),
+		"secret_wo": str(strings.Repeat("n", 32)),
+	})
+	empty, _ := testValue(t, r, nil)
+	resp := resource.CreateResponse{State: tfsdk.State{Raw: empty, Schema: s.Schema}}
+	r.Create(context.Background(), resource.CreateRequest{
+		Plan:   tfsdk.Plan{Raw: planned, Schema: s.Schema},
+		Config: tfsdk.Config{Raw: config, Schema: s.Schema},
+	}, &resp)
+	return resp
+}
+
+// A create the platform accepted is in state before the list is read back.
+// When that read fails, the next apply still knows the subscription, and
+// doesn't make a second one that would get every event delivered twice.
+func TestACreateIsRecordedWhenTheReadAfterItFails(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.Method != http.MethodPost {
+			writeRotatedSubscriptionList(t, w, false)
+			return
+		}
+		w.WriteHeader(http.StatusCreated)
+		if _, err := w.Write([]byte(`{"id":"` + testSubscriptionID + `","signing_secret":"s","created_at":"2026-10-11T00:00:00Z"}`)); err != nil {
+			t.Error(err)
+		}
+	}))
+	defer server.Close()
+	resp := createSubscription(t, &webhookSubscriptionResource{meta: testClusterMeta(t, server.URL, time.Minute)})
+	if !resp.Diagnostics.HasError() {
+		t.Fatal("a create whose read back failed reported success")
+	}
+	var got webhookSubscriptionModel
+	if d := resp.State.Get(context.Background(), &got); d.HasError() {
+		t.Fatal(d)
+	}
+	if got.ID.ValueString() != testSubscriptionID {
+		t.Errorf("state holds id %v after a create the platform accepted, want %s", got.ID, testSubscriptionID)
+	}
+}
+
+// A create that ends in a server error or in no answer may have landed all the
+// same, and there's no id to find it by. The error comes with advice to look
+// for the subscription by its url before applying again.
+func TestACreateThatMayHaveLandedSaysHowToFindIt(t *testing.T) {
+	for name, answer := range map[string]func(*httptest.Server){
+		"a 500":     func(*httptest.Server) {},
+		"no answer": func(s *httptest.Server) { s.Close() },
+	} {
+		t.Run(name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				writeRotatedSubscriptionList(t, w, false)
+			}))
+			defer server.Close()
+			r := &webhookSubscriptionResource{meta: testClusterMeta(t, server.URL, time.Minute)}
+			answer(server)
+			resp := createSubscription(t, r)
+			for _, w := range resp.Diagnostics.Warnings() {
+				if w.Summary() == "The subscription may have been created anyway" {
+					return
+				}
+			}
+			t.Errorf("no advice to look for the subscription before applying again: %v", resp.Diagnostics)
+		})
+	}
+}
+
+// The list taken before a create is what an undecodable answer is matched
+// against, and it can fail. The id in the answer's own body is then the only
+// way to know what was made, so it's read first and the create still lands.
+func TestAnUnreadableAnswerNamesItsIDWhenTheListBeforeFailed(t *testing.T) {
+	created := false
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.Method != http.MethodPost {
+			writeRotatedSubscriptionList(t, w, created)
+			return
+		}
+		created = true
+		w.WriteHeader(http.StatusCreated)
+		if _, err := w.Write([]byte(`{"id":"` + testSubscriptionID + `","signing_secret":"s","created_at":"not a time"}`)); err != nil {
+			t.Error(err)
+		}
+	}))
+	defer server.Close()
+	resp := createSubscription(t, &webhookSubscriptionResource{meta: testClusterMeta(t, server.URL, time.Minute)})
+	if resp.Diagnostics.HasError() {
+		t.Fatalf("the create failed with its id in the answer: %v", resp.Diagnostics)
+	}
 }

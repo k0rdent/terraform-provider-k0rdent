@@ -385,6 +385,10 @@
    "internal",
    "public"
   ],
+  "getClusterExecKubeconfig": [
+   "internal",
+   "public"
+  ],
   "getClusterKubeconfig": [
    "internal",
    "public"
@@ -918,6 +922,10 @@
    "public"
   ],
   "mintToken": [
+   "internal",
+   "public"
+  ],
+  "oidcAuthorize": [
    "internal",
    "public"
   ],
@@ -1713,6 +1721,10 @@
    "method": "GET",
    "path": "/v1/regions/{region}/projects/{project}/compute/clusters/{id}"
   },
+  "getClusterExecKubeconfig": {
+   "method": "GET",
+   "path": "/v1/regions/{region}/projects/{project}/compute/clusters/{clusterId}/kubeconfig/exec"
+  },
   "getClusterKubeconfig": {
    "method": "GET",
    "path": "/v1/regions/{region}/projects/{project}/compute/clusters/{clusterId}/kubeconfig"
@@ -2325,6 +2337,10 @@
    "method": "POST",
    "path": "/v1/regions/global/auth/token"
   },
+  "oidcAuthorize": {
+   "method": "GET",
+   "path": "/v1/regions/global/auth/authorize"
+  },
   "patchReservationProviderSpecificData": {
    "method": "PATCH",
    "path": "/v1/regions/{region}/infrastructure/reservations/{reservationId}/providerSpecificData"
@@ -2739,7 +2755,7 @@
   }
  },
  "source": {
-  "releaseTag": "v1.3.1-rc.2",
-  "sha256": "008a6525172710601aaa128a2b4def2ac1e50c9d9911b67194bb496f43e9d367"
+  "releaseTag": "v1.3.1-rc.4",
+  "sha256": "73ee8880a901305c096b5d0c35584afea279540126b48cdaa2056f4c98abdaa0"
  }
 }

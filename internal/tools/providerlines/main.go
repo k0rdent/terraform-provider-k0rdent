@@ -37,17 +37,27 @@ type sourceFile struct {
 	support          bool
 	seed             int
 	crudDeclarations []int
+	crudFunctions    map[string]bool
 	names, receivers []string
 }
 
 func main() {
 	check := flag.Bool("check", false, "report and enforce weighted CRUD ceilings")
+	compare := flag.String("compare-from", "", "report source lines and check for CRUD code moved outside the census")
 	flag.Parse()
-	if flag.NArg() != 1 {
-		fmt.Fprintln(os.Stderr, "usage: providerlines [-check] repository-directory")
+	if flag.NArg() != 1 || (*check && *compare != "") {
+		fmt.Fprintln(os.Stderr, "usage: providerlines [-check | -compare-from baseline-directory] repository-directory")
 		os.Exit(2)
 	}
-	result, err := measure(os.DirFS(flag.Arg(0)))
+	tree := os.DirFS(flag.Arg(0))
+	if *compare != "" {
+		if err := checkRewrite(os.Stdout, os.DirFS(*compare), tree); err != nil {
+			fmt.Fprintln(os.Stderr, "providerlines:", err)
+			os.Exit(1)
+		}
+		return
+	}
+	result, err := measure(tree)
 	if err == nil {
 		if *check {
 			err = checkCRUD(os.Stdout, result)
@@ -137,9 +147,13 @@ func classifyFile(name string, raw []byte) (sourceFile, error) {
 	if !file.support {
 		base := path.Base(name)
 		file.seed = ownerSeed(base)
-		file.crudDeclarations = crudByDeclaration(decls, firstBucket(fileRules, base))
-		for _, lines := range file.crudDeclarations {
-			file.RawCRUD += lines
+		file.crudFunctions = make(map[string]bool)
+		for _, decl := range crudByDeclaration(decls, firstBucket(fileRules, base)) {
+			file.crudDeclarations = append(file.crudDeclarations, decl.lines)
+			file.RawCRUD += decl.lines
+			if decl.kind == "func" {
+				file.crudFunctions[decl.receiver+"."+decl.name] = true
+			}
 		}
 	}
 	var text strings.Builder
@@ -155,7 +169,7 @@ func classifyFile(name string, raw []byte) (sourceFile, error) {
 	return file, nil
 }
 
-func crudByDeclaration(decls []*declaration, fallback byte) []int {
+func crudByDeclaration(decls []*declaration, fallback byte) []*declaration {
 	buckets := make([]byte, len(decls))
 	var placed [9]int
 	for i, d := range decls {
@@ -171,13 +185,13 @@ func crudByDeclaration(decls []*declaration, fallback byte) []int {
 			major, count = 'a'+byte(i), lines
 		}
 	}
-	var lines []int
+	var measured []*declaration
 	for i, bucket := range buckets {
 		if bucket == crud || bucket == 0 && major == crud {
-			lines = append(lines, decls[i].lines)
+			measured = append(measured, decls[i])
 		}
 	}
-	return lines
+	return measured
 }
 
 func managedResources(tree fs.FS) (int, error) {

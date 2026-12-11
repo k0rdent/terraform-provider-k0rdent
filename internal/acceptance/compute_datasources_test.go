@@ -75,7 +75,7 @@ data %q "read" {
 
 // The second step is the point: an upgrade started outside Terraform has to
 // show its target, its phase and when it began.
-func TestAccClusterDataSourceSeesAnUpgradeInFlight(t *testing.T) {
+func TestAccComputeDataSources_ClusterDataSourceSeesAnUpgradeInFlight(t *testing.T) {
 	t.Parallel()
 	const name = "acc-cluster-read"
 	accTest(t, resource.TestCase{
@@ -85,19 +85,19 @@ func TestAccClusterDataSourceSeesAnUpgradeInFlight(t *testing.T) {
 			{
 				Config: clusterReadConfig(name),
 				Check: resource.ComposeAggregateTestCheckFunc(
-					resource.TestCheckResourceAttr(clusterDataAddr, "state", "active"),
-					resource.TestCheckResourceAttr(clusterDataAddr, "cluster_type", clusterTypeV2),
-					resource.TestCheckResourceAttr(clusterDataAddr, "control_plane_state", "ready"),
-					resource.TestCheckResourceAttr(clusterDataAddr, "control_plane_desired_replicas", "3"),
-					resource.TestCheckResourceAttr(clusterDataAddr, "control_plane_ready_replicas", "3"),
-					resource.TestCheckResourceAttr(clusterDataAddr, "control_plane_version", "v1.35.1+k0s.0"),
-					resource.TestCheckResourceAttr(clusterDataAddr, "operation.status", "succeeded"),
-					resource.TestCheckResourceAttr(clusterDataAddr, "operation.percent_complete", "100"),
+					recordTestCheckResourceAttr(clusterDataAddr, "state", "active"),
+					recordTestCheckResourceAttr(clusterDataAddr, "cluster_type", clusterTypeV2),
+					recordTestCheckResourceAttr(clusterDataAddr, "control_plane_state", "ready"),
+					recordTestCheckResourceAttr(clusterDataAddr, "control_plane_desired_replicas", "3"),
+					recordTestCheckResourceAttr(clusterDataAddr, "control_plane_ready_replicas", "3"),
+					recordTestCheckResourceAttr(clusterDataAddr, "control_plane_version", "v1.35.1+k0s.0"),
+					recordTestCheckResourceAttr(clusterDataAddr, "operation.status", "succeeded"),
+					recordTestCheckResourceAttr(clusterDataAddr, "operation.percent_complete", "100"),
 					operationFollowsItsStart(clusterDataAddr),
 					resource.TestCheckNoResourceAttr(clusterDataAddr, "operation.current_stage"),
 					resource.TestCheckNoResourceAttr(clusterDataAddr, "upgrade_target_version_id"),
 					resource.TestCheckNoResourceAttr(clusterDataAddr, "state_reason"),
-					resource.TestCheckResourceAttr(clusterDataAddr, "security_groups.#", "0"),
+					recordTestCheckResourceAttr(clusterDataAddr, "security_groups.#", "0"),
 				),
 			},
 			{
@@ -108,18 +108,18 @@ func TestAccClusterDataSourceSeesAnUpgradeInFlight(t *testing.T) {
 				},
 				Config: clusterReadConfig(name),
 				Check: resource.ComposeAggregateTestCheckFunc(
-					resource.TestCheckResourceAttr(clusterDataAddr, "state", "updating"),
-					resource.TestCheckResourceAttr(clusterDataAddr, "upgrade_target_version_id", clusterTypeV3),
+					recordTestCheckResourceAttr(clusterDataAddr, "state", "updating"),
+					recordTestCheckResourceAttr(clusterDataAddr, "upgrade_target_version_id", clusterTypeV3),
 					// The bound version moves only when the upgrade succeeds.
-					resource.TestCheckResourceAttr(clusterDataAddr, "cluster_type", clusterTypeV2),
-					resource.TestCheckResourceAttr(clusterDataAddr, "control_plane_state", "progressing"),
-					resource.TestCheckResourceAttr(clusterDataAddr, "operation.status", "running"),
-					resource.TestCheckResourceAttrWith(clusterDataAddr, "operation.started_at", func(value string) error {
+					recordTestCheckResourceAttr(clusterDataAddr, "cluster_type", clusterTypeV2),
+					recordTestCheckResourceAttr(clusterDataAddr, "control_plane_state", "progressing"),
+					recordTestCheckResourceAttr(clusterDataAddr, "operation.status", "running"),
+					recordTestCheckResourceAttrWith(clusterDataAddr, "operation.started_at", func(value string) error {
 						_, err := time.Parse(time.RFC3339, value)
 						return err
 					}),
-					resource.TestCheckResourceAttr(clusterDataAddr, "operation.current_stage", "applying-config"),
-					resource.TestCheckResourceAttr(clusterDataAddr, "operation.percent_complete", "25"),
+					recordTestCheckResourceAttr(clusterDataAddr, "operation.current_stage", "applying-config"),
+					recordTestCheckResourceAttr(clusterDataAddr, "operation.percent_complete", "25"),
 					resource.TestCheckNoResourceAttr(clusterDataAddr, "operation.completed_at"),
 				),
 			},
@@ -148,15 +148,15 @@ func TestAccClusterDataSourceSeesAnUpgradeInFlight(t *testing.T) {
 				},
 				Config: clusterReadConfig(name),
 				Check: resource.ComposeAggregateTestCheckFunc(
-					resource.TestCheckResourceAttr(clusterDataAddr, "state", "failed"),
-					resource.TestCheckResourceAttr(clusterDataAddr, "operation.status", "cancelled"),
+					recordTestCheckResourceAttr(clusterDataAddr, "state", "failed"),
+					recordTestCheckResourceAttr(clusterDataAddr, "operation.status", "cancelled"),
 				),
 			},
 		},
 	})
 }
 
-func TestAccInstanceGroupDataSource(t *testing.T) {
+func TestAccComputeDataSources_InstanceGroupDataSource(t *testing.T) {
 	t.Parallel()
 	const name = "acc-hosts-read"
 	accTest(t, resource.TestCase{
@@ -170,20 +170,20 @@ data %q "read" {
 }
 `, instanceGroupType, name, instanceGroupType),
 			Check: resource.ComposeAggregateTestCheckFunc(
-				resource.TestCheckResourceAttr(instanceGroupDataAddr, "state", "active"),
-				resource.TestCheckResourceAttr(instanceGroupDataAddr, "node_pools."+accWorkerPool+".desired_count", "2"),
-				resource.TestCheckResourceAttr(instanceGroupDataAddr, "node_pools."+accWorkerPool+".ready_count", "2"),
+				recordTestCheckResourceAttr(instanceGroupDataAddr, "state", "active"),
+				recordTestCheckResourceAttr(instanceGroupDataAddr, "node_pools."+accWorkerPool+".desired_count", "2"),
+				recordTestCheckResourceAttr(instanceGroupDataAddr, "node_pools."+accWorkerPool+".ready_count", "2"),
 				// Cleared when the group settles: the API answers it only
 				// while an operation is in flight.
 				resource.TestCheckNoResourceAttr(instanceGroupDataAddr, "progress_updated_at"),
 				resource.TestCheckNoResourceAttr(instanceGroupDataAddr, "state_reason"),
-				resource.TestCheckResourceAttr(instanceGroupDataAddr, "security_groups.#", "0"),
+				recordTestCheckResourceAttr(instanceGroupDataAddr, "security_groups.#", "0"),
 			),
 		}},
 	})
 }
 
-func TestAccFileStoreDataSource(t *testing.T) {
+func TestAccComputeDataSources_FileStoreDataSource(t *testing.T) {
 	t.Parallel()
 	const name = "acc-datasets-read"
 	accTest(t, resource.TestCase{
@@ -197,11 +197,11 @@ data %q "read" {
 }
 `, fileStoreType, name, fileStoreType),
 			Check: resource.ComposeAggregateTestCheckFunc(
-				resource.TestCheckResourceAttr(fileStoreDataAddr, "state", "active"),
-				resource.TestCheckResourceAttr(fileStoreDataAddr, "capacity_gib", "1024"),
-				resource.TestCheckResourceAttr(fileStoreDataAddr, "consumer_status.%", "1"),
-				resource.TestCheckResourceAttr(fileStoreDataAddr, "consumer_status.10.0.0.31.state", "active"),
-				resource.TestCheckResourceAttrSet(fileStoreDataAddr, "preferred_export_location.server"),
+				recordTestCheckResourceAttr(fileStoreDataAddr, "state", "active"),
+				recordTestCheckResourceAttr(fileStoreDataAddr, "capacity_gib", "1024"),
+				recordTestCheckResourceAttr(fileStoreDataAddr, "consumer_status.%", "1"),
+				recordTestCheckResourceAttr(fileStoreDataAddr, "consumer_status.10.0.0.31.state", "active"),
+				recordTestCheckResourceAttrSet(fileStoreDataAddr, "preferred_export_location.server"),
 				resource.TestCheckNoResourceAttr(fileStoreDataAddr, "state_reason"),
 			),
 		}},
@@ -210,7 +210,7 @@ data %q "read" {
 
 // A data source read deferred to apply still knows its scope at plan, so a
 // resource that takes the region from it doesn't see null become a value.
-func TestAccClusterDataSourceScopeIsKnownWhenTheReadIsDeferred(t *testing.T) {
+func TestAccComputeDataSources_ClusterDataSourceScopeIsKnownWhenTheReadIsDeferred(t *testing.T) {
 	t.Parallel()
 	const name = "acc-ds-deferred-scope"
 	accTest(t, resource.TestCase{
@@ -218,12 +218,12 @@ func TestAccClusterDataSourceScopeIsKnownWhenTheReadIsDeferred(t *testing.T) {
 		CheckDestroy:             checkGone(clusterType, clusterPath),
 		Steps: []resource.TestStep{{
 			Config: fmt.Sprintf(`
-resource %q "test" {
+resource "%s" "test" {
   id           = %q
   cluster_type = %q
 }
 
-data %q "read" {
+data "%s" "read" {
   id = %s.test.id
 }
 
@@ -231,7 +231,7 @@ resource "terraform_data" "scope" {
   input = data.%s.read.region
 }
 `, clusterType, name, clusterTypeRef, clusterType, clusterType, clusterType),
-			Check: resource.TestCheckResourceAttr("terraform_data.scope", "output", accRegion),
+			Check: recordTestCheckResourceAttr("terraform_data.scope", "output", accRegion),
 		}},
 	})
 }
@@ -240,7 +240,7 @@ resource "terraform_data" "scope" {
 // lists by default are five pages. The fake answers a request without `offset` with its first two
 // and no token, as the real list answers with its first page, so a provider
 // that read that page would report two.
-func TestAccClusterTypesDataSourceReadsEveryPage(t *testing.T) {
+func TestAccComputeDataSources_ClusterTypesDataSourceReadsEveryPage(t *testing.T) {
 	fakeOnly(t, "it counts the cluster types the fake seeds")
 	t.Parallel()
 	clusterTypesType := provider.ResourceName("cluster_types")
@@ -250,10 +250,10 @@ func TestAccClusterTypesDataSourceReadsEveryPage(t *testing.T) {
 		Steps: []resource.TestStep{{
 			Config: fmt.Sprintf("data %q \"all\" {}\n", clusterTypesType),
 			Check: resource.ComposeAggregateTestCheckFunc(
-				resource.TestCheckResourceAttr(clusterTypesAddr, "cluster_types.#", "9"),
-				resource.TestCheckResourceAttr(clusterTypesAddr, "cluster_types.0.id", "cpu-general"),
-				resource.TestCheckResourceAttr(clusterTypesAddr, "cluster_types.7.id", accClusterType),
-				resource.TestCheckResourceAttr(clusterTypesAddr, "cluster_types.8.id", "mixed-cpu-gpu"),
+				recordTestCheckResourceAttr(clusterTypesAddr, "cluster_types.#", "9"),
+				recordTestCheckResourceAttr(clusterTypesAddr, "cluster_types.0.id", "cpu-general"),
+				recordTestCheckResourceAttr(clusterTypesAddr, "cluster_types.7.id", accClusterType),
+				recordTestCheckResourceAttr(clusterTypesAddr, "cluster_types.8.id", "mixed-cpu-gpu"),
 			),
 		}},
 	})
@@ -261,7 +261,7 @@ func TestAccClusterTypesDataSourceReadsEveryPage(t *testing.T) {
 
 // The fake leaves out a type with no `available` version unless asked, so a
 // `draft` filter finds gpu-preview only if the read asks for it.
-func TestAccClusterTypesDataSourceFindsADraftType(t *testing.T) {
+func TestAccComputeDataSources_ClusterTypesDataSourceFindsADraftType(t *testing.T) {
 	fakeOnly(t, "it reads the draft cluster type the fake seeds")
 	t.Parallel()
 	clusterTypesType := provider.ResourceName("cluster_types")
@@ -271,9 +271,9 @@ func TestAccClusterTypesDataSourceFindsADraftType(t *testing.T) {
 		Steps: []resource.TestStep{{
 			Config: fmt.Sprintf("data %q \"draft\" {\n  status = \"draft\"\n}\n", clusterTypesType),
 			Check: resource.ComposeAggregateTestCheckFunc(
-				resource.TestCheckResourceAttr(clusterTypesAddr, "cluster_types.#", "1"),
-				resource.TestCheckResourceAttr(clusterTypesAddr, "cluster_types.0.id", "gpu-preview"),
-				resource.TestCheckResourceAttr(clusterTypesAddr, "cluster_types.0.status", "draft"),
+				recordTestCheckResourceAttr(clusterTypesAddr, "cluster_types.#", "1"),
+				recordTestCheckResourceAttr(clusterTypesAddr, "cluster_types.0.id", "gpu-preview"),
+				recordTestCheckResourceAttr(clusterTypesAddr, "cluster_types.0.status", "draft"),
 			),
 		}},
 	})
@@ -285,7 +285,7 @@ func TestAccClusterTypesDataSourceFindsADraftType(t *testing.T) {
 // refresh included. A type with an available version reads at the version an
 // unversioned create binds, v3 for gpu-training, not its newest row, the v4
 // draft.
-func TestAccClusterTypeDataSourceReadsATypeWithNoAvailableVersion(t *testing.T) {
+func TestAccComputeDataSources_ClusterTypeDataSourceReadsATypeWithNoAvailableVersion(t *testing.T) {
 	t.Parallel()
 	clusterTypeDS := provider.ResourceName("cluster_type")
 	previewAddr := "data." + clusterTypeDS + ".preview"
@@ -304,14 +304,14 @@ data %q "training" {
 			{
 				Config: config,
 				Check: resource.ComposeAggregateTestCheckFunc(
-					resource.TestCheckResourceAttr(previewAddr, "status", "draft"),
-					resource.TestCheckResourceAttr(previewAddr, "version", "1"),
-					resource.TestCheckResourceAttr(previewAddr, "kubernetes_version", "v1.36.0+k0s.0"),
-					resource.TestCheckResourceAttr(previewAddr, "node_pools.#", "1"),
-					resource.TestCheckResourceAttr(trainingAddr, "status", "available"),
-					resource.TestCheckResourceAttr(trainingAddr, "version", "3"),
-					resource.TestCheckResourceAttr(trainingAddr, "kubernetes_version", "v1.35.1+k0s.0"),
-					resource.TestCheckResourceAttr(trainingAddr, "self_link", clusterTypeRef),
+					recordTestCheckResourceAttr(previewAddr, "status", "draft"),
+					recordTestCheckResourceAttr(previewAddr, "version", "1"),
+					recordTestCheckResourceAttr(previewAddr, "kubernetes_version", "v1.36.0+k0s.0"),
+					recordTestCheckResourceAttr(previewAddr, "node_pools.#", "1"),
+					recordTestCheckResourceAttr(trainingAddr, "status", "available"),
+					recordTestCheckResourceAttr(trainingAddr, "version", "3"),
+					recordTestCheckResourceAttr(trainingAddr, "kubernetes_version", "v1.35.1+k0s.0"),
+					recordTestCheckResourceAttr(trainingAddr, "self_link", clusterTypeRef),
 				),
 			},
 			{Config: config, Destroy: true},
@@ -323,12 +323,12 @@ data %q "training" {
 // and still finds the draft type: Read asks for the hidden types anyway. A
 // refusal at plan would also block `terraform destroy`, whose refresh plan
 // reads the data source, so the test applies the pair and destroys it.
-func TestAccClusterTypesDataSourceDraftBesideIncludeDeprecatedFalse(t *testing.T) {
+func TestAccComputeDataSources_ClusterTypesDataSourceDraftBesideIncludeDeprecatedFalse(t *testing.T) {
 	fakeOnly(t, "it reads the draft cluster type the fake seeds")
 	t.Parallel()
 	clusterTypesType := provider.ResourceName("cluster_types")
 	clusterTypesAddr := "data." + clusterTypesType + ".draft"
-	config := fmt.Sprintf(`data %q "draft" {
+	config := fmt.Sprintf(`data "%s" "draft" {
   status             = "draft"
   include_deprecated = false
 }
@@ -343,10 +343,10 @@ resource "terraform_data" "pick" {
 			{
 				Config: config,
 				Check: resource.ComposeAggregateTestCheckFunc(
-					resource.TestCheckResourceAttr(clusterTypesAddr, "cluster_types.#", "1"),
-					resource.TestCheckResourceAttr(clusterTypesAddr, "cluster_types.0.id", "gpu-preview"),
-					resource.TestCheckResourceAttr(clusterTypesAddr, "cluster_types.0.status", "draft"),
-					resource.TestCheckResourceAttr("terraform_data.pick", "input", "1"),
+					recordTestCheckResourceAttr(clusterTypesAddr, "cluster_types.#", "1"),
+					recordTestCheckResourceAttr(clusterTypesAddr, "cluster_types.0.id", "gpu-preview"),
+					recordTestCheckResourceAttr(clusterTypesAddr, "cluster_types.0.status", "draft"),
+					recordTestCheckResourceAttr("terraform_data.pick", "input", "1"),
 				),
 			},
 			{Config: config, Destroy: true},

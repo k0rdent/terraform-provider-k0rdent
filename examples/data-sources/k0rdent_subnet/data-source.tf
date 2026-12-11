@@ -7,11 +7,13 @@ data "k0rdent_subnet" "pods" {
 }
 
 output "pod_cidr" {
-  value = data.k0rdent_subnet.pods.cidr
+  description = "CIDR assigned to the pod subnet."
+  value       = data.k0rdent_subnet.pods.cidr
 }
 
 # For a firewall or route configured elsewhere.
 output "route_target" {
+  description = "Route target applied to the subnet."
   value = {
     cidr    = data.k0rdent_subnet.pods.cidr
     gateway = data.k0rdent_subnet.pods.gateway

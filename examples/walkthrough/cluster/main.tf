@@ -133,6 +133,7 @@ resource "k0rdent_kubernetes_cluster" "walkthrough" {
 }
 
 output "cluster" {
+  description = "Cluster identity, Kubernetes version and reported state."
   value = {
     id                 = k0rdent_kubernetes_cluster.walkthrough.id
     state              = k0rdent_kubernetes_cluster.walkthrough.state

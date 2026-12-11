@@ -14,6 +14,7 @@ import (
 	"reflect"
 	"regexp"
 	"regexp/syntax"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -46,9 +47,16 @@ func TestConformance_EveryOperationHasAClientMethod(t *testing.T) {
 
 	want := map[string]bool{}
 	for _, op := range spec.operations() {
-		want[op.method()] = true
-		if _, ok := client.MethodByName(op.method()); !ok {
-			t.Errorf("%s %s: no ClientWithResponses.%s", op.verb, op.path, op.method())
+		methods := []string{op.method()}
+		content := op.body.sub("content")
+		if content.sub("application/json") != nil && content.sub("application/x-www-form-urlencoded") != nil {
+			methods = append(methods, strings.TrimSuffix(op.method(), "WithResponse")+"WithFormdataBodyWithResponse")
+		}
+		for _, method := range methods {
+			want[method] = true
+			if _, ok := client.MethodByName(method); !ok {
+				t.Errorf("%s %s: no ClientWithResponses.%s", op.verb, op.path, method)
+			}
 		}
 	}
 	for i := range client.NumMethod() {
@@ -134,7 +142,7 @@ func checkRequestJSON(t testing.TB, send any, sentBytes []byte, ct string, takes
 			t.Fatalf("body is not JSON: %v: %s", err, sentBytes)
 		}
 		for _, loss := range lost(send, sent, "") {
-			t.Errorf("request body lost %s\nmeant: %s\nsent:  %s", loss, mustJSON(send), sentBytes)
+			t.Errorf("request body lost %s\nmeant: %s\nsent:  %s", loss, mustJSON(t, send), sentBytes)
 		}
 	} else if takesBody {
 		t.Errorf("the method takes a body the spec does not declare as JSON")
@@ -173,7 +181,7 @@ func checkConformanceResponse(t testing.TB, spec specDoc, srv *recorder, op oper
 	if err != nil {
 		t.Fatalf("status %q is not a number, so teach this test the generator's name for it", status)
 	}
-	raw := mustJSON(value)
+	raw := mustJSON(t, value)
 	srv.reply(code, raw)
 	args, _, _, _ := op.args(t, spec, op.requestBodies(spec)[0].value)
 	resp, err := op.call(t, srv.client, args)
@@ -210,14 +218,13 @@ func check(t *testing.T, name string, fn func(t testing.TB)) {
 			return
 		}
 		probe := &probeTB{TB: t}
-		func() {
-			defer func() {
-				if r := recover(); r != nil && r != errProbeStop {
-					panic(r)
-				}
-			}()
+		// A fatal probe exits its worker so this subtest can inspect its result.
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
 			fn(probe)
 		}()
+		<-done
 		if !probe.failed {
 			t.Fatalf("passes now; remove it from knownFailures (%s)", reason)
 		}
@@ -232,15 +239,13 @@ type probeTB struct {
 	failed bool
 }
 
-var errProbeStop = new(int)
-
 func (p *probeTB) Errorf(string, ...any) { p.failed = true }
 func (p *probeTB) Error(...any)          { p.failed = true }
 func (p *probeTB) Fail()                 { p.failed = true }
 func (p *probeTB) Failed() bool          { return p.failed }
 func (p *probeTB) FailNow() {
 	p.failed = true
-	panic(errProbeStop)
+	runtime.Goexit()
 }
 func (p *probeTB) Fatal(...any)          { p.FailNow() }
 func (p *probeTB) Fatalf(string, ...any) { p.FailNow() }
@@ -683,7 +688,7 @@ func (op operation) args(t testing.TB, s specDoc, body any) (args []reflect.Valu
 		switch {
 		case i-2 < len(pathValues):
 			value := pathValues[i-2]
-			if err := json.Unmarshal(mustJSON(value), v.Addr().Interface()); err != nil {
+			if err := json.Unmarshal(mustJSON(t, value), v.Addr().Interface()); err != nil {
 				t.Fatalf("path value %v does not decode into %s: %v", value, typ, err)
 			}
 			open := strings.Index(wantPath, "{")
@@ -709,7 +714,7 @@ func decodeRequestBodyArg(t testing.TB, body any, v reflect.Value) {
 	if body == nil {
 		return
 	}
-	if err := json.Unmarshal(mustJSON(body), v.Addr().Interface()); err != nil {
+	if err := json.Unmarshal(mustJSON(t, body), v.Addr().Interface()); err != nil {
 		t.Fatalf("request body does not decode into %s: %v", v.Type(), err)
 	}
 }
@@ -853,10 +858,11 @@ func (r *recorder) last() (*http.Request, []byte) {
 	return r.req, r.body
 }
 
-func mustJSON(v any) []byte {
+func mustJSON(t testing.TB, v any) []byte {
+	t.Helper()
 	raw, err := json.Marshal(v)
 	if err != nil {
-		panic(err)
+		t.Fatalf("marshal conformance example: %v", err)
 	}
 	return raw
 }

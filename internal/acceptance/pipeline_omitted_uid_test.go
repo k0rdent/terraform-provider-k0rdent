@@ -70,7 +70,7 @@ func (p *pipelineRun) seedDirectAdoption() string {
 	// block. Keep the same keyed address as the other pipeline cases.
 	resource := fmt.Sprintf("resource %q \"test\" {\n", clusterType)
 	config := strings.Replace(pipelineModuleConfig(true), resource,
-		resource+"  for_each = toset([var.cluster_id])\n", 1)
+		resource+"  for_each          = toset([var.cluster_id])\n", 1)
 	config += fmt.Sprintf("\nprovider %q {\n  endpoint = %q\n}\n", provider.ProviderTypeName, p.recorder.endpoint)
 	writeFile(p.t, filepath.Join(p.dir, "main.tf"), config)
 	uid := p.seed(p.token)

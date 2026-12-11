@@ -32,7 +32,8 @@ check "still_available" {
 }
 
 output "pool_ids" {
-  value = [for p in data.k0rdent_cluster_type_version.known_good.node_pools : p.id]
+  description = "Node pool IDs in this cluster type version."
+  value       = [for p in data.k0rdent_cluster_type_version.known_good.node_pools : p.id]
 }
 ```
 

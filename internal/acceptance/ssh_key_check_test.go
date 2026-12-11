@@ -7,6 +7,7 @@ import (
 	"regexp"
 	"testing"
 
+	"github.com/hashicorp/hcl/v2/hclwrite"
 	"github.com/hashicorp/terraform-plugin-testing/helper/resource"
 	"github.com/hashicorp/terraform-plugin-testing/plancheck"
 	"github.com/hashicorp/terraform-plugin-testing/terraform"
@@ -82,13 +83,14 @@ func (k keyKind) resource(name, address, key, extra string) string {
 	if key != "" {
 		keys = fmt.Sprintf("\n  ssh_public_keys_wo = { ops = [%s] }", key)
 	}
-	return fmt.Sprintf(`
+	config := fmt.Sprintf(`
 resource %q %q {%s
   id           = %q
   cluster_type = %q%s
   ssh_access   = [{ username = "ops" }]%s
 }
 `, k.typ, address, extra, name, clusterTypeRef, k.pool, keys)
+	return string(hclwrite.Format([]byte(config)))
 }
 
 // config is the made resource, or the adopted one beside the removed block and
@@ -161,7 +163,7 @@ func (k keyKind) harness(s *terraform.State, action string) error {
 // replacement the guard refuses until the configuration permits it, and the
 // replacement carries the new key. It never plans "No changes" over a key the
 // nodes don't have.
-func TestAccAKeyChangedAfterAnImportReplaces(t *testing.T) {
+func TestAccSSHKey_KeyChangedAfterAnImportReplaces(t *testing.T) {
 	t.Parallel()
 	needsKeyReads(t)
 	eachKeyKind(t, func(t *testing.T, k keyKind) {
@@ -212,7 +214,7 @@ resource %q "test" {
 // Keys made in ssh_public_keys and moved to ssh_public_keys_wo plan no change
 // when they're the same keys, checked against the fingerprints the platform
 // holds, and a replacement the guard refuses when they aren't.
-func TestAccKeysMovedToWriteOnlyPlanNoChange(t *testing.T) {
+func TestAccSSHKey_KeysMovedToWriteOnlyPlanNoChange(t *testing.T) {
 	t.Parallel()
 	eachKeyKind(t, func(t *testing.T, k keyKind) {
 		name := k.prefix + "-moved"
@@ -239,7 +241,7 @@ func TestAccKeysMovedToWriteOnlyPlanNoChange(t *testing.T) {
 // leaves its keys out with no change. With keys set, the plan warns and shows
 // an update, never no change, and the apply stops naming the role, every
 // time. A destroy with those keys still set runs: it plans first.
-func TestAccKeysThatCantBeCheckedStopTheApply(t *testing.T) {
+func TestAccSSHKey_KeysThatCantBeCheckedStopTheApply(t *testing.T) {
 	fakeOnly(t, "it revokes and restores an SSH key through the fake's harness")
 	t.Parallel()
 	stops := regexp.MustCompile(`(?s)The SSH keys can't be checked.*HTTP 403.*project.*credentials-admin`)
@@ -274,7 +276,7 @@ func TestAccKeysThatCantBeCheckedStopTheApply(t *testing.T) {
 
 // A key whose credential an operator revoked warns on every plan and plans
 // nothing: the nodes still take it, and a replacement would put it back.
-func TestAccARevokedKeyWarnsAndPlansNothing(t *testing.T) {
+func TestAccSSHKey_RevokedKeyWarnsAndPlansNothing(t *testing.T) {
 	fakeOnly(t, "it revokes and restores an SSH key through the fake's harness")
 	t.Parallel()
 	eachKeyKind(t, func(t *testing.T, k keyKind) {
@@ -298,7 +300,7 @@ func TestAccARevokedKeyWarnsAndPlansNothing(t *testing.T) {
 
 // A revoked key keeps its fingerprint, so after an import the same key plans
 // no change, with the revocation's warning, and a destroy with it set runs.
-func TestAccARevokedKeyIsStillCheckedAfterAnImport(t *testing.T) {
+func TestAccSSHKey_RevokedKeyIsStillCheckedAfterAnImport(t *testing.T) {
 	fakeOnly(t, "it revokes and restores an SSH key through the fake's harness")
 	t.Parallel()
 	eachKeyKind(t, func(t *testing.T, k keyKind) {
@@ -327,7 +329,7 @@ func TestAccARevokedKeyIsStillCheckedAfterAnImport(t *testing.T) {
 // A key not known until the apply, on an imported resource whose keys can't
 // be read, can't be checked at plan either, in either attribute: the plan
 // shows the update that stops, never no change and never a replacement.
-func TestAccAKeyUnknownAtPlanThatCantBeCheckedStopsTheApply(t *testing.T) {
+func TestAccSSHKey_KeyUnknownAtPlanThatCantBeCheckedStopsTheApply(t *testing.T) {
 	fakeOnly(t, "it revokes and restores an SSH key through the fake's harness")
 	t.Parallel()
 	eachKeyKind(t, func(t *testing.T, k keyKind) {

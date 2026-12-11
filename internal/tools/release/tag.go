@@ -71,8 +71,7 @@ func (v tagValidation) onOwnHistory(commit, ref string) bool {
 	return err == nil && slices.Contains(strings.Split(history, "\n"), commit)
 }
 
-// api is the JSON of a gh api call under repos/repo/, every page of it when
-// paginate is set: gh prints each page as its own value.
+// With pagination, gh prints a separate JSON value for each repos/repo/ result page.
 func (v tagValidation) api(repo, path string, paginate bool, into any) error {
 	path = "repos/" + repo + "/" + path
 	args := []string{"api", path}

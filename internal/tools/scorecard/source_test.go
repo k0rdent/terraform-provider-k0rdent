@@ -2,6 +2,7 @@ package main
 
 import (
 	"reflect"
+	"strings"
 	"testing"
 	"testing/fstest"
 )
@@ -157,5 +158,52 @@ func exercise(t, other *testing.T, reason string) {
 	want := []string{"skip_test.go:6", "skip_test.go:7", "skip_test.go:8", "skip_test.go:14", "skip_test.go:16"}
 	if evidence.skipSites != 9 || !reflect.DeepEqual(evidence.skips, want) {
 		t.Errorf("reasonless skips = %v out of %d, want %v out of 9", evidence.skips, evidence.skipSites, want)
+	}
+}
+
+func TestNativeGosecBudgetFollowsTheApprovedStatement(t *testing.T) {
+	t.Parallel()
+	const name = "fixture.go"
+	const directive = "// #nosec G204 G702 -- the fixture uses a controlled command"
+	const statement = "approved := fixture()"
+	const content = "package fixture\nfunc (operator) run() {\n" + directive + "\n" + statement + "\n_ = approved\n}\n"
+	budget := map[gosecSite]string{{name, "(operator).run", statement}: "G204 G702"}
+	for _, tc := range []struct {
+		name, src, failure string
+	}{
+		{"exact", content, ""},
+		{"line shift", strings.Replace(content, "func (operator) run() {", "\n\nfunc (operator) run() {\n", 1), ""},
+		{"line wrapping", strings.Replace(content, "fixture()", "fixture(\n)", 1), ""},
+		{"rule order", strings.Replace(content, "G204 G702", "G702 G204", 1), ""},
+		{"bare", strings.Replace(content, directive, "// #nosec", 1), "use // #nosec G<rule> -- <reason>"},
+		{"unreasoned", strings.Replace(content, directive, "// #nosec G204 G702 -- ", 1), "use // #nosec G<rule> -- <reason>"},
+		{"wildcard", strings.Replace(content, "G204 G702", "*", 1), "use // #nosec G<rule> -- <reason>"},
+		{"block", strings.Replace(content, directive, "/* #nosec block */", 1), "use // #nosec G<rule> -- <reason>"},
+		{"alias", strings.Replace(content, "// #nosec", "//gosec:disable", 1), "use // #nosec G<rule> -- <reason>"},
+		{"widened", strings.Replace(content, "G204 G702", "G115 G204 G702", 1), "differ from the approved"},
+		{"same count changed rule", strings.Replace(content, "G204", "G115", 1), "differ from the approved"},
+		{"different statement", strings.Replace(content, statement, "approved := anotherFixture()", 1), "has no approved statement"},
+		{"different method", strings.Replace(content, " run()", " another()", 1), "has no approved statement"},
+		{"different receiver", strings.Replace(content, "(operator)", "(other)", 1), "has no approved statement"},
+		{"ambiguous", strings.Replace(content, statement, statement+"\n"+statement, 1), "has no approved statement"},
+		{"duplicate comment", strings.Replace(content, directive, directive+"\n"+directive, 1), "duplicates an approved"},
+		{"removed", strings.Replace(content, directive, "", 1), "is missing its approved"},
+		{"new site", content + "func (other) run() {\n" + directive + "\n" + statement + "\n_ = approved\n}\n", "has no approved statement"},
+		{"mention in string", content + "const documentation = \"// #nosec\"\n", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			evidence, err := inspectSource(fstest.MapFS{name: {Data: []byte(tc.src)}}, []string{name})
+			if err != nil {
+				t.Fatal(err)
+			}
+			rules, failures := checkGosecBudget(evidence.gosec, budget)
+			if tc.failure == "" {
+				if rules != 2 || len(failures) != 0 {
+					t.Fatalf("checked %d rules with failures %v, want two rules with no failures", rules, failures)
+				}
+			} else if !strings.Contains(strings.Join(failures, "\n"), tc.failure) {
+				t.Fatalf("failures = %v, want %q", failures, tc.failure)
+			}
+		})
 	}
 }

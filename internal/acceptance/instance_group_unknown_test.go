@@ -25,7 +25,7 @@ resource %q "test" {
 `, size, instanceGroupType, name, clusterTypeRef, pool)
 }
 
-func TestAccInstanceGroupGrowsToASizeKnownOnlyAtApply(t *testing.T) {
+func TestAccInstanceGroup_GrowsToASizeKnownOnlyAtApply(t *testing.T) {
 	t.Parallel()
 	const name = "acc-ig-unknown-size"
 	pool := "{ size = terraform_data.size.output }"
@@ -39,7 +39,7 @@ func TestAccInstanceGroupGrowsToASizeKnownOnlyAtApply(t *testing.T) {
 				ConfigPlanChecks: resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{
 					plancheck.ExpectResourceAction(instanceGroupAddr, plancheck.ResourceActionUpdate),
 				}},
-				Check: resource.TestCheckResourceAttr(instanceGroupAddr, "node_pool."+accWorkerPool+".size", "3"),
+				Check: recordTestCheckResourceAttr(instanceGroupAddr, "node_pool."+accWorkerPool+".size", "3"),
 			},
 			{
 				Config:           unknownSizeConfig(name, pool, 3),
@@ -52,7 +52,7 @@ func TestAccInstanceGroupGrowsToASizeKnownOnlyAtApply(t *testing.T) {
 // The shrink is only visible once the size is known. The plan made at apply
 // time is then a replacement the configuration does not permit, so the apply
 // fails there rather than replacing a group the plan said it would update.
-func TestAccInstanceGroupShrinkKnownOnlyAtApplyDeletesNothing(t *testing.T) {
+func TestAccInstanceGroup_ShrinkKnownOnlyAtApplyDeletesNothing(t *testing.T) {
 	t.Parallel()
 	const name = "acc-ig-unknown-shrink"
 	pool := "{ size = terraform_data.size.output }"
@@ -71,7 +71,7 @@ func TestAccInstanceGroupShrinkKnownOnlyAtApplyDeletesNothing(t *testing.T) {
 				ConfigPlanChecks: resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{
 					plancheck.ExpectResourceAction(instanceGroupAddr, plancheck.ResourceActionUpdate),
 				}},
-				Check: resource.TestCheckResourceAttr(instanceGroupAddr, "node_pool."+accWorkerPool+".size", "2"),
+				Check: recordTestCheckResourceAttr(instanceGroupAddr, "node_pool."+accWorkerPool+".size", "2"),
 			},
 		},
 	})

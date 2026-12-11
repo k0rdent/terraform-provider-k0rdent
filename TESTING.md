@@ -1,12 +1,102 @@
 # Testing
 
+The CI job names show what each check measures. `quality:` covers code and
+documentation, `verify:` covers behavior against the specification, and
+`health:` covers how the repository and release are maintained. The required
+`CI` check reports the combined result.
+
 How to run each test, and what a pass does and doesn't prove. Run every
 `make` from the repository root.
 
-| Kind | Runs against | Needs |
-| --- | --- | --- |
-| Local | A fake API on `127.0.0.1` (`internal/tools/fakeapi`) | No credential |
-| Live | A real k0rdent API | An endpoint, and service-account credentials for a project you can create in |
+## Test commands
+
+The target name identifies the test environment and the operation. The existing
+`make testacc` and `make sweep` commands still work.
+
+| Target or check | Where | What it proves | Minutes | Credentials | When |
+| --- | --- | --- | --- | --- | --- |
+| `make check` | Local and CI | Formatting, lint, provider checks and repository gates pass | Varies by local caches | No platform credential | Every PR |
+| `make test-unit` | Local and CI | Unit tests pass with the race detector | 4.1 in CI | No platform credential | Every PR |
+| `make test-fake-lifecycle` | Loopback fake API | Resource lifecycles and the testing matrix agree | 10.9 to 16.2 per CLI in CI | No platform credential | Every PR on all five CLIs |
+| `make test-fake-plan-quality` | Loopback fake API | No refresh-only changes and unknown values stay inside the budget | 1.4 to 1.6 per CLI in CI | No platform credential | Every PR |
+| `make test-fake-walkthrough`, `make test-fake-walkthrough-api`, `make test-fake-configuration` | Loopback fake API | Terraform and API examples, authentication and error paths work | 1.7 for the combined CI job | No platform credential | Every PR |
+| `make public-text-check`, `make comment-ratchet`, SonarQube | Local and CI | User-facing text and code quality stay within their limits | 0.6 for public text and 4.1 for SonarQube in CI | No platform credential | Every PR |
+| `make demo`, `make test-fake-drift` | Loopback fake API | The examples work and applied resources stay drift-free | Varies by CLI | No platform credential | Nightly |
+| `make test-fake-pipeline` | Loopback fake API | Retries, interruption and recovery work, including injected failures | Included in fake acceptance | No platform credential | Every PR |
+| `make test-fake-upgrade` | Loopback fake API | Prior published state plans without unexpected actions | 1.1 to 1.6 per CLI in CI | No platform credential | Every PR |
+| `make test-kind-stack` | Local kind | The pinned API is available in mock mode | 6 on a cold stack, 1 on a warm stack | Package-read credentials to pull private images | Release candidate setup |
+| `make test-kind-release` | Local kind | API parity, empty upgrade plans and pipeline recovery | Whole-run time pending. One prior-state upgrade took 2.2 on Terraform 1.15.5 | Local stack credentials | Release candidate |
+| `make test-hardware-release` | Confirmed landscape | Pipeline, upgrades and lifecycle across the ordered hardware tiers | Historical minimum 3,168 total | Service-account credentials and explicit host confirmation | Before release |
+
+CI timings are wall time for one passing run. Local times vary with caches,
+image availability and landscape capacity.
+
+Runs on a previous release measured about 10.6 hours of Tier 1, 7.7 hours
+of Tier 2, and 34.5 hours of Tier 3. The estimates cover the previously
+timed pipeline, upgrade and smoke cases. Add storage, the remaining cases,
+capacity waits and the sweep.
+
+## Release checks
+
+Set `RELEASE_CLI_DIR` to a directory with each pinned binary installed below
+`terraform_<version>/terraform` or `tofu_<version>/tofu`. Use the versions
+in the CI workflow. Set `RELEASE_PROOF_DIR` to a private directory for the
+results and receipts.
+
+For both kind and hardware, set `ACC_REAL_TOKEN_SCOPE_PROJECT` to a second
+project in the same region that the test credential can read. The create-token
+scope test checks that a matching token cannot claim a resource in that project.
+
+- After setting up kind, source its environment file. Set
+  `ACC_REAL_CLUSTER_TYPE` and `ACC_REAL_WORKER_POOL` for the local pipeline.
+  Set `REAL_API_OTHER_PROJECT` to the same second project as
+  `ACC_REAL_TOKEN_SCOPE_PROJECT` so the inventory check accepts that fixture.
+  Keep the project credentials from the kind environment. The kind pipeline
+  uses the local organization credential for the cross-project check so that
+  it can read the second project's inventory.
+  `make test-kind-release` checks the API, prior-release state and the pipeline
+  on each pinned CLI. The pipeline must exercise every workflow in the index.
+  The release runner seeds an isolated catalog of synthetic hosts in the
+  same local mock stack for failed-create recovery and scaling a pool back
+  to zero. The run writes the catalog's manifest and log under
+  `RELEASE_PROOF_DIR`. If the stack still holds fixture objects, retry their
+  cleanup with `go run ./internal/tools/release kind-pipeline-fixture cleanup MANIFEST`.
+- Configure the hardware API credential and confirm the endpoint using
+  `REAL_API_CONFIRM`. Set the read-only Prometheus query endpoint, project
+  organization and capacity pools with `REAL_API_PROMETHEUS_URL`,
+  `REAL_API_ORGANIZATION_ID` and `REAL_API_CAPACITY_POOLS`. Use values such
+  as `provider/machine_type=3` for the pools and set
+  `REAL_API_KUBE_CONTEXT` to the corresponding platform's observation context.
+  The preflight needs `curl` for the read-only capacity query.
+  Set `ACC_REAL_PIPELINE_NODE_POOL` to the requested worker counts for the
+  pipeline's cluster type, for example `{"workers":{"node_count":1}}` for a
+  one-node minimum. The tests run serially. The release defaults are two
+  hours to create and two hours to wait for a cluster to settle.
+  `make test-hardware-release` checks quota and
+  free capacity, then runs the pinned Terraform upgrade and pipeline, smokes
+  the other CLIs, and exercises their pipelines, storage and the remaining
+  landscape checks. It sweeps on success and after a failed step. The
+  full walkthrough needs room for its cluster and instance group together.
+  Under a three-node budget, a type with one control-plane node and an
+  empty worker pool for the cluster can leave two nodes for the group.
+- The hardware results journal records the outcome and tier for each step.
+  Set `FROM` to the failed step to resume on the same commit and landscape.
+  For a step on another CLI, qualify it as `smoke:tofu/1.13.11` or
+  `pipeline:terraform/1.17.2`. The journal names measured Tier 3 hardware
+  failures and the checks waiting to be rerun. Tiers 1 and 2 and the final
+  sweep must pass on hardware. A provider failure blocks release.
+
+To supply the release dispatcher with proof, add the two generated receipts
+under `ci/real-api/release-proof/` in a signed commit whose only parent is
+the tested release commit. Keep that proof commit on a separate branch. Pass
+its hash as `proof_commit` to **Dispatch signed provider release**. The
+dispatcher verifies the signature, source commit, required CLI versions and
+all required steps before building release artifacts.
+
+When a Tier 3 check is waiting for hardware, rerun it after capacity returns.
+If the release needs to go ahead first, the release operator can set
+`accept_tier_3_hardware_wait` in the dispatch. The dispatcher still requires
+passing kind proof for all five CLIs on the same commit.
 
 ## Set up
 
@@ -33,22 +123,8 @@ make doctor
 
 ## Local tests
 
-Fastest first:
-
-| Command | A pass means |
-| --- | --- |
-| `make check` | Format, vet, lint, unit tests and the name audit pass |
-| `make demo` | The whole lifecycle works against the fake: apply, re-plan, scale, import, destroy |
-| `make plan-fake` | Credential handling and configuration errors work |
-| `make drift` | No resource plans a change after an apply or a refresh |
-| `make walkthrough-api-test` | The API walkthrough's commands work as the page shows them |
-| `make testacc` | Each resource's lifecycle works through real Terraform, and `docs/testing-matrix.md` is what those tests do |
-| `make plan-quality` | Refresh-only plans find nothing, and plans stay within the unknown budget |
-| `make walkthrough-test` | The hardware walkthrough's directories work as the page says |
-| `make upgrade-test` | State from the previous release plans empty under this build |
-| `make upgrade-test-real` | The same, against the kind stack or a confirmed landscape with hardware |
-
-CI also runs `make docs-check`, `make doc-commands`, `make client-check`,
+CI also runs `make docs-check`, `make docs-hcl-check`, `make doc-commands`,
+`make client-check`,
 `make changelog-check`, `make shellcheck` and each script's own test.
 [`.github/workflows/ci.yml`](.github/workflows/ci.yml) lists them all.
 `make help` says what each target does.
@@ -64,11 +140,60 @@ None of these prove the real API behaves like the fake.
 - With `terraform` on `PATH`, it also has the real CLI upgrade an old state
   and plan a `moved` block.
 
+### Terraform provider lint
+
+`make provider-lint` runs the pinned tfproviderlint analyzer over the Go
+module. CI uses the same command. It reports the native total and fails on
+findings beyond these reviewed locations.
+
+- AT004 matches seven diagnostic or schema strings in `apierr.go`,
+  `cluster_create_timeout.go`, `cluster_upgrade.go`, `provider.go`,
+  `resource_instance_group.go`, and twice in `resource_project.go`. Their
+  prose mentions a provider and contains no HCL provider block.
+- AT004 in `plan_fake_test.go` sees the provider block in the standalone CLI
+  fixture. That fixture intentionally tests explicit provider settings.
+- R009 in `busy_conflict.go` and `transport.go` guards code-owned operation
+  names and generated API routes. The calls use static identifiers.
+- R009 in the fake API guards one illegal cluster transition in `main.go`,
+  random fixture generation in `projects.go`, `serviceaccounts.go` and twice
+  in `webhooks.go`, and fixture failures in `churn_test.go` and
+  `run_guard_test.go`.
+
+The check requires an exact match for the rule, source location and line.
+When an exception moves or changes, check the finding before updating it.
+
+### Terraform example lint
+
+`make examples-lint` runs pinned TFLint over every directory in
+`examples/`. CI uses the same command and prints the native finding count.
+
+- Registry documentation snippets are inputs to the documentation generator.
+  They inherit the CLI and provider version choices of the configuration
+  that uses them. The standalone walkthrough and demo roots declare the
+  CLI version needed by their language features.
+- The examples use the provider built from this checkout when run by the
+  corresponding Make target or walkthrough. The registry examples refer
+  to the configuration's chosen provider versions.
+- The standard module file layout is for distributed, reusable modules.
+  These directories are standalone demonstrations or generator inputs.
+- The read-only walkthrough asks readers to inspect data sources in state.
+  The full walkthrough has reads whose lifecycle postconditions verify
+  that the example ran correctly. Specific standalone query and provider
+  alias demonstrations are also reviewed exceptions.
+
+The unused-declaration rule still applies to new declarations. The gate
+matches each reviewed unused declaration by file and diagnostic.
+
 ### `make testacc`
 
 Real Terraform against the fake, one lifecycle per resource. Each case checks
-its resources are gone after the destroy. CI runs the same command, so a
-local run sees what CI sees.
+its resources are gone after the destroy. CI runs the same acceptance suite.
+
+`make testacc-hcl` also checks the HCL the tests write for Terraform. The first
+Terraform entry in the CI matrix uses this target. It checks authored fixtures
+after the suite runs, including configurations assembled dynamically in Go.
+Terraform Plugin Testing appends its own import blocks, which the target
+identifies separately.
 
 - Tests run side by side against one fake, `TESTACC_PARALLEL` at a time, 8
   by default. The serial ones run first, one at a time. Lint fails a new test
@@ -77,7 +202,7 @@ local run sees what CI sees.
 - Runs under `terraform`, then checks the [testing matrix](#the-testing-matrix).
   `make testacc TF_BIN=tofu` runs it under OpenTofu, without the matrix
   check, and CI runs both.
-- `make testacc RUN=TestAccImport` runs only the tests the regexp matches.
+- `make testacc RUN=TestAccImport_TenManagedResources` runs only the tests the regexp matches.
   It doesn't record or check the matrix, so the last whole run's record
   stays.
 - Under OpenTofu, a test that needs something only Terraform has skips and
@@ -87,11 +212,11 @@ local run sees what CI sees.
 | Skipped under OpenTofu | Why |
 | --- | --- |
 | The cancel and power action tests, and the three that cancel a cluster with the action | OpenTofu has no actions or `apply -invoke` |
-| `TestAccQueryGeneratesConfigThatPlansClean` | OpenTofu has no `query` command or list resources |
-| `TestAccEphemeralKubeconfigInTheSameRun` | OpenTofu checks an ephemeral resource's postconditions at plan, before it opens |
-| `TestAccEphemeralKubeconfigDependsOnDoesNotDeferTheOpen` | It records a Terraform behaviour that OpenTofu doesn't share |
+| `TestAccQuery_GeneratesConfigThatPlansClean` | OpenTofu has no `query` command or list resources |
+| `TestAccKubeconfig_EphemeralKubeconfigInTheSameRun` | OpenTofu checks an ephemeral resource's postconditions at plan, before it opens |
+| `TestAccKubeconfig_EphemeralKubeconfigDependsOnDoesNotDeferTheOpen` | It records a Terraform behaviour that OpenTofu doesn't share |
 
-- `TestAccImport` for `k0rdent_file_store` expects OpenTofu's error at the
+- `TestAccImport_TenManagedResources` for `k0rdent_file_store` expects OpenTofu's error at the
   generated-configuration step. OpenTofu 1.12 and 1.13 write a map key like
   `10.0.0.31` without quotes, then can't read it back. The step fails once
   OpenTofu fixes that.
@@ -105,6 +230,14 @@ minors. The Terraform matrix also pins 1.15.5 for a large deployment. The
 `testacc` job's matrix in `.github/workflows/ci.yml` holds the two current
 Terraform releases and that pinned line, and the `testacc-opentofu` job's
 matrix holds the OpenTofu pair. Every other job runs the newest release.
+
+The Terraform 1.15.5 job also reports changes to the documented managed fields
+exercised by passing SDK attribute assertions. The record contains resource
+types and top-level field names. To reproduce it locally, run
+`make testacc TESTACC_ATTRIBUTE_RECORD=1` with Terraform 1.15.5, then run
+`go run ./internal/tools/attributeproof`. The check compares observed fields
+with `ci/tested-resource-attributes.tsv`. Review and update that file when an
+intentional schema or test change changes the set.
 
 - When either project ships a new patch or minor, the nightly's
   `make cli-releases-check` fails, and the nightly-failing issue says so.
@@ -177,7 +310,7 @@ Set a different `DEMO_RUN_DIR` for each demo you run at the same time.
 
 ### `make plan-fake`
 
-`TestAccPlanFake` reads a build's schema through the CLI and holds it to the
+`TestAccProviderConfig_ConfiguredScopeAndCredentials` reads a build's schema through the CLI and holds it to the
 provider's promises: every provider attribute optional and not sensitive, no
 credential or organization, and every name derived from the one name
 constant. Then it checks the error for a missing credential and a bad secret,
@@ -199,7 +332,7 @@ planned change fails the run.
 
 ### `make plan-quality` and the unknown budget
 
-`TestAccPlanQuality` applies every directory in `examples/walkthrough`
+`TestAccPlan_Quality` applies every directory in `examples/walkthrough`
 against the fake, except `nodes/`, which needs real hardware. As with
 `make walkthrough-test`, `make testacc` leaves it out.
 
@@ -230,7 +363,7 @@ Follow [docs/walkthrough-hardware.md](docs/walkthrough-hardware.md) and
 [docs/walkthrough-api.md](docs/walkthrough-api.md) against the fake. A page
 that no longer matches its directories or commands fails here.
 
-- `TestAccWalkthrough` sources `setup.sh` as a reader does and applies
+- `TestAccWalkthrough_ApplyAndDestroy` sources `setup.sh` as a reader does and applies
   `look/`. Then it copies each other directory, fills in only its
   `terraform.tfvars`, applies, plans again and destroys. `nodes/` is only
   validated. `network/` runs again through `walkthrough.sh`, and `full/` runs
@@ -245,7 +378,7 @@ that no longer matches its directories or commands fails here.
   switches leaves unnamed switches off. A directory without that file needs
   no input file. The cluster's own API server is required by `nodes/`, so
   it stays out of the directory loop that applies against the fake.
-- `TestAccWalkthroughAPI` runs the page's `sh` blocks in bash and zsh, in
+- `TestAccWalkthrough_PublicAPIRequests` runs the page's `sh` blocks in bash and zsh, in
   the page's order and with a cancel in place of step 5. curl is wrapped, and
   no run may hand it the client secret or the token as an argument.
 - Each make target sets `AGAINST_FAKE=1`, which `make testacc` leaves unset,
@@ -253,41 +386,58 @@ that no longer matches its directories or commands fails here.
 
 ### `make testacc-pipeline`
 
-The pipeline tests run Terraform the way an unattended pipeline does. Every
-apply comes from a saved plan, state lives in an http backend with locking,
-and each run starts in a fresh working directory. A failed or interrupted
-run recovers by planning and applying again, without `untaint`, `import`,
-`force-unlock` or `-replace`. The tests check that a cluster keeps its UID
-across runs and that retries don't duplicate a platform change.
+The pipeline group exercises unattended Terraform workflows. The HTTP state
+scenarios start in fresh working directories, lock state and apply saved
+plans. A failed or interrupted run recovers by planning and applying again,
+without `untaint`, `import`, `force-unlock` or `-replace`. The tests check
+that a cluster keeps its UID across runs and that retries don't duplicate a
+platform change.
 
-`make testacc` runs them with the rest of the suite, so CI runs them on
-every pull request under every Terraform and OpenTofu version in its matrix.
-`make testacc-pipeline` runs only them. The http backend is an in-process
-server in `internal/acceptance`, on loopback with basic auth, so the tests
-need no cloud account.
+`make testacc` runs the ordinary pipeline cases with the rest of the suite,
+so every pull request checks them on all Terraform and OpenTofu versions in
+the CI matrix. `make testacc-pipeline` selects those cases. The default API
+is local, and the HTTP backend runs in process on loopback with basic auth.
 
-| Test | What it checks |
+| Workflow step | Acceptance test |
 | --- | --- |
-| `TestAccPipelineRetryWhileCreating` | A create that times out while the cluster is still creating. The next run waits for the same cluster |
-| `TestAccPipelineRetryAfterCreationSettles` | The same retry after the cluster has become active |
-| `TestAccPipelineRecoverAfterRunnerLoss` | A runner killed during apply. Its lock is released once it's gone, and the next run finds the same cluster |
-| `TestAccPipelineDeleteWithARefusedVersion` | A destroy plan deletes the recorded cluster when the configured version would be refused |
-| `TestAccPipelineLeaveAReusedNameAlone` | Destroy leaves alone a cluster that reused the recorded name |
-| `TestAccPipelineAdoptBeforeDestroy` | An adopt-only apply into a fresh state, then a saved destroy |
-| `TestAccPipelineSkipDestroyWhenNoClusterExists` | Destroy when no cluster has the recorded name |
-| `TestAccPipelineRefuseAMissingOrWrongToken` | Adoption refused without the create token, or with another one |
-| `TestAccPipelineMoveToTheKeyedAddress` | A `moved` block from a single cluster to a keyed one plans no replacement |
-| `TestAccPipelineDeleteWhileCreating` | Destroy of a cluster that's still creating |
-| `TestAccPipelineCreateFails` | Separate runs adopt and delete the failed UID, or replace it with identical inputs before adopting and deleting the new UID. Fake-only subtests cover identity, readiness, destroy after confirmed absence, and create execution evidence |
-| `TestAccPipelineUnansweredWrite` | The same saved apply resends an unforwarded DELETE after a 504 or a connection drop, or a PATCH after a 503. Fake only |
-| `TestAccPipelineTokenToAnOlderCluster` | An update writes the configured create token to a cluster made before it was set |
-| `TestAccPipelineTakenIDSecondState` | A second HTTP state plans a create, then fails on the taken ID without changing the first state or cluster. Fake only |
-| `TestAccPipelineKilledUpdate` | A dead runner leaves its last saved state and a live lock. A fresh runner finishes the scale without resending the accepted rename, then destroys the original UID. Fake only |
+| Run init, create from a saved plan, adopt without a platform write, then apply a saved destroy plan | `TestAccPipeline_AdoptBeforeDestroy` |
+| Pull the same HTTP state in a fresh working directory after reclaiming the dead runner's lock | `TestAccPipeline_RecoverAfterRunnerLoss` |
+| Set the token before the initial apply, reuse it on recovery, and keep it out of the saved plan and state | `TestAccPipeline_RecoverAfterRunnerLoss` |
+| Keep the untainted cluster in state when the active-state postcondition fails after a create timeout | `TestAccPipeline_RetryWhileCreating` |
+| Retry while the cluster is still creating. The plan waits on an update and the apply keeps the UID | `TestAccPipeline_RetryWhileCreating` |
+| Retry after the cluster is active and get an empty plan for the same UID | `TestAccPipeline_RetryAfterCreationSettles` |
+| Lose the runner after the create is accepted. Recover with the original token and record the same UID without a second accepted create | `TestAccPipeline_RecoverAfterRunnerLoss` |
+| Refuse adoption with a missing or different token and tell the operator how to proceed | `TestAccPipeline_RefuseAMissingOrWrongToken` |
+| Keep token recovery scoped to the configured cluster ID, project and region | `TestAccPipeline_CreateTokenChecksProjectAndRegion` |
+| Leave a cluster that reused the old name alone | `TestAccPipeline_LeaveAReusedNameAlone` |
+| Apply a saved destroy after the name is reused, clear state and leave the replacement alone | `TestAccPipeline_SavedDestroyLeavesAReusedName` |
+| Destroy the recorded cluster when its configured version would be refused on upgrade | `TestAccPipeline_DeleteWithARefusedVersion` |
+| Skip destroy when adopt-only finds no cluster | `TestAccPipeline_SkipDestroyWhenNoClusterExists` |
+| Adopt and destroy a cluster that is still creating | `TestAccPipeline_DeleteWhileCreating` |
+| Adopt and destroy a failed cluster, or retry with identical inputs before adopting and destroying the replacement | `TestAccPipeline_CreateFails` |
+| Move a singleton cluster to a keyed address without replacement or a platform write | `TestAccPipeline_MoveToTheKeyedAddress` |
+| Refuse a second HTTP state's create on an occupied ID and leave the first state and cluster unchanged | `TestAccPipeline_TakenIDSecondState` |
+| Set and clear ordinary tags through saved plans, preserve the create token and UID, and get an empty re-plan after each change | `TestAccPipeline_TagChangesKeepTheCreateToken` |
+| Scale an empty GPU pool through saved plans without changing the CPU pool or cluster UID. On affected API versions, require the plan warning and pre-write apply refusal. The disposable kind fixture records the separate platform probe under platform ask 22. | `TestAccPipeline_ScalesAnEmptyPoolUpAndBackToZero` |
+| Finish a saved rename and scale update after runner loss without resending the accepted rename | `TestAccPipeline_KilledUpdate` |
+| Replay the same saved apply when a DELETE or PATCH did not reach the platform | `TestAccPipeline_UnansweredWrite` |
+| Set the configured token on an existing cluster, then adopt the same UID from fresh state | `TestAccPipeline_TokenToAnOlderCluster` |
+| Upgrade state written by the previous release, scale and set its create token, then adopt and destroy the same UID from a fresh HTTP backend | `TestAccPipeline_UpgradeFromPreviousRelease` |
 
-- A repo check fails when a `TestAccPipeline` test is missing from this
-  table, or a test in the table is missing from the package.
-- Against a real API, `make testacc-pipeline-real` skips the fake-only cases. See
-  [`make testacc-real`](#make-testacc-real) for what it needs.
+- The repository check requires a named pipeline acceptance test for each
+  step and a row for every pipeline acceptance test.
+- The previous-release workflow runs in the separate upgrade stage under
+  [`make upgrade-test`](#make-upgrade-test) or
+  [`make upgrade-test-real`](#make-upgrade-test-real).
+- The second-state create, killed update, unanswered write and saved destroy
+  over a reused name depend on the fake. Against a real API,
+  `make testacc-pipeline-real` skips those cases and the failed-create subtests
+  that also depend on the fake. The scale case uses the configured worker pool
+  on a real API and scales down when the landscape provides reservations.
+  See [`make testacc-real`](#make-testacc-real) for what it needs.
+- The real token scope case checks that a different ID or project cannot adopt
+  the cluster and that a regional cluster type mismatch fails at plan. Its
+  project check needs a second authorized project in the same region.
 - The two real failed-create cases use a separate capacity blocker with the
   same cluster type and node pools. `ACC_REAL_PIPELINE_NODE_POOL` can override
   the catalog pool minima. `ACC_REAL_PIPELINE_FAILED_CREATE_POOL` takes a pool
@@ -298,7 +448,7 @@ need no cloud account.
 
 ### `make upgrade-test`
 
-`TestAccUpgradeFromPreviousRelease` applies each case with the previous
+`TestAccPipeline_UpgradeFromPreviousRelease` applies each case with the previous
 release, then plans it with this build. Only `make upgrade-test` runs it,
 under each CLI in `UPGRADE_CLIS`, `terraform tofu` by default. It needs the
 network and the release tags, so `make testacc` stays offline and leaves it
@@ -539,7 +689,7 @@ You need:
   access to it.
 - Docker, kind, kubectl and helm, as well as what [Set up](#set-up)
   installs. The API source's `go.work` names the Go it builds with, 1.27.4 at
-  v1.3.1-rc.2. An older Go downloads that version the first time, as Go does
+  v1.3.1-rc.4. An older Go downloads that version the first time, as Go does
   by default.
 
 1. Check out the API's source at the version `ci/real-api/api-version` names,
@@ -742,6 +892,7 @@ ACC_REAL_CONFIRM=api.example.com ACC_REAL_CLUSTER_TYPE=<cluster type id> \
 | `ACC_REAL_ADDRESS_POOL` | An address pool in the region, for subnets. Optional, as above |
 | `ACC_REAL_GAPS` | What the landscape can't do, from `no-file-store`, `no-hosts` and `subnet-cidr`, as `REAL_API_WALKTHROUGH_GAPS` names them. The tests that need it skip |
 | `ACC_REAL_OTHER_REGION`, `ACC_REAL_OTHER_PROJECT` | A second region the landscape lists and a project locked to it, as `REAL_API_OTHER_REGION` and `REAL_API_OTHER_PROJECT` name them on a kind stack built with `REAL_API_SECOND_REGION=1`. Optional: the region mismatch tests read them |
+| `ACC_REAL_TOKEN_SCOPE_PROJECT` | A second project in the same region that the credential may read. The create-token scope test's project case skips without it |
 | `ACC_REAL_KEEP_LOG` | Set, it keeps the run's TRACE log and prints where |
 
 - A test that needs the fake skips and says why: one that sends a marker
@@ -817,7 +968,7 @@ Five rules keep the suite fast to run and easy to trust:
   Terraform: the wire shape, state across a refresh, import, and the plan
   the CLI shows.
 - Name the resource in the test's name, or in the subtest's when one test
-  covers several, such as `TestAccInstanceGroupSSHAccess`. A resource missing
+  covers several, such as `TestAccInstanceGroup_SSHAccess`. A resource missing
   a case then shows up in `go test -list`.
 - Start an acceptance test with `t.Parallel()`, and give everything it
   creates a name no other test uses. The fake is shared, so a change to a

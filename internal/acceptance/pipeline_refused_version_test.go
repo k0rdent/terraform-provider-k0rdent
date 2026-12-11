@@ -11,7 +11,7 @@ import (
 	"time"
 )
 
-func TestAccPipelineDeleteWithARefusedVersion(t *testing.T) {
+func TestAccPipeline_DeleteWithARefusedVersion(t *testing.T) {
 	t.Parallel()
 	p := newPipelineRun(t, "refused-version", false)
 	defer p.verifyBackend()

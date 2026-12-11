@@ -64,7 +64,7 @@ const (
 // The access is sent on create, read back without drift although the platform
 // reorders it, and, being immutable, a change to it is a replacement the guard
 // refuses until the configuration permits it.
-func TestAccInstanceGroupSSHAccess(t *testing.T) {
+func TestAccInstanceGroup_SSHAccess(t *testing.T) {
 	t.Parallel()
 	const name = "acc-ig-ssh"
 	both := sshAccessConfig(name, sshZoe+sshAdam)
@@ -87,8 +87,8 @@ func TestAccInstanceGroupSSHAccess(t *testing.T) {
 			{
 				Config: both,
 				Check: resource.ComposeAggregateTestCheckFunc(
-					resource.TestCheckResourceAttr(instanceGroupAddr, "state", "active"),
-					resource.TestCheckResourceAttr(instanceGroupAddr, "ssh_access.#", "2"),
+					recordTestCheckResourceAttr(instanceGroupAddr, "state", "active"),
+					recordTestCheckResourceAttr(instanceGroupAddr, "ssh_access.#", "2"),
 					resource.TestCheckTypeSetElemNestedAttrs(instanceGroupAddr, "ssh_access.*", map[string]string{
 						"username":          "zoe",
 						"ssh_public_keys.#": "2",
@@ -112,9 +112,9 @@ func TestAccInstanceGroupSSHAccess(t *testing.T) {
 				ExpectError: refusal("ssh_access", "instance group"),
 			},
 			{
-				Config:           permitReplace(zoeOnly, instanceGroupType),
+				Config:           permitReplace(t, zoeOnly, instanceGroupType),
 				ConfigPlanChecks: expect(instanceGroupAddr, plancheck.ResourceActionReplace),
-				Check:            resource.TestCheckResourceAttr(instanceGroupAddr, "ssh_access.#", "1"),
+				Check:            recordTestCheckResourceAttr(instanceGroupAddr, "ssh_access.#", "1"),
 			},
 		},
 	})
@@ -127,7 +127,7 @@ func TestAccInstanceGroupSSHAccess(t *testing.T) {
 // the way an interrupted destroy leaves it, then the configuration plans clean
 // while the delete runs, and the test's own destroy, which refreshes first,
 // waits it out.
-func TestAccInstanceGroupBeingDeletedPlansAndDestroysClean(t *testing.T) {
+func TestAccInstanceGroup_BeingDeletedPlansAndDestroysClean(t *testing.T) {
 	t.Parallel()
 	const name = "acc-ig-ssh-deleting"
 	config := fmt.Sprintf(`
@@ -167,7 +167,7 @@ resource %q "test" {
 // The configuration that made it still plans clean, so a second destroy gets
 // past its refresh, and so does a configuration that drops `ssh_access`, which
 // leaves the users as state holds them rather than replacing the group.
-func TestAccInstanceGroupWhoseTeardownFailedPlansWithoutReplacing(t *testing.T) {
+func TestAccInstanceGroup_WhoseTeardownFailedPlansWithoutReplacing(t *testing.T) {
 	t.Parallel()
 	const name = "acc-ig-ssh-teardown-failed"
 	group := func(access string) string {

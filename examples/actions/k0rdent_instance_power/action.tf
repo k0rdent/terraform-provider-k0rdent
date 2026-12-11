@@ -16,7 +16,8 @@ action "k0rdent_instance_power" "cycle" {
 # The platform accepts the action and doesn't report when the machine gets
 # there. A failure it learns of later shows on the instance.
 output "last_power_action_error" {
-  value = data.k0rdent_instances.training.instances[0].last_power_action_error
+  description = "The latest error reported by the instance power action."
+  value       = data.k0rdent_instances.training.instances[0].last_power_action_error
 }
 
 # An instance outside the provider's scope needs its scope named here too.

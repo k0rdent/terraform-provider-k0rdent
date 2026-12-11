@@ -8,9 +8,61 @@ import (
 	"strings"
 
 	"github.com/hashicorp/terraform-plugin-framework/diag"
+	"github.com/hashicorp/terraform-plugin-framework/path"
+	"github.com/hashicorp/terraform-plugin-framework/resource"
+	"github.com/hashicorp/terraform-plugin-framework/types"
 
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent"
 )
+
+const emptyPoolScaleSummary = "Cannot scale a cluster pool up from zero"
+
+func EmptyPoolScaleAffected(version string) bool {
+	switch strings.TrimPrefix(version, "v") {
+	case "1.3.1-rc.2", "1.3.1-rc.3", "1.3.1-rc.4":
+		return true
+	}
+	return false
+}
+
+func (r *clusterResource) guardsEmptyPoolScale() bool {
+	return r.meta != nil && EmptyPoolScaleAffected(r.meta.apiVersion)
+}
+
+func (r *clusterResource) warnEmptyPoolScale(ctx context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse) {
+	if !r.guardsEmptyPoolScale() || resp.Diagnostics.HasError() || len(resp.RequiresReplace) != 0 {
+		return
+	}
+	var prior, planned types.Map
+	root := path.Root(nameNodePool)
+	resp.Diagnostics.Append(req.State.GetAttribute(ctx, root, &prior)...)
+	resp.Diagnostics.Append(resp.Plan.GetAttribute(ctx, root, &planned)...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+	want, wantDiags := clusterPoolsFromModel(ctx, planned)
+	have, haveDiags := clusterPoolsFromModel(ctx, prior)
+	resp.Diagnostics.Append(wantDiags...)
+	resp.Diagnostics.Append(haveDiags...)
+	for _, pool := range emptyPoolsGrowing(want, have) {
+		resp.Diagnostics.AddAttributeWarning(root.AtMapKey(pool), emptyPoolScaleSummary,
+			emptyPoolScaleAdvice(pool)+" Apply will refuse before changing the cluster.")
+	}
+}
+
+func emptyPoolsGrowing(want, have map[string]int) []string {
+	var blocked []string
+	for _, pool := range sortedKeys(want) {
+		if count, known := have[pool]; known && count == 0 && want[pool] > 0 {
+			blocked = append(blocked, pool)
+		}
+	}
+	return blocked
+}
+
+func emptyPoolScaleAdvice(pool string) string {
+	return fmt.Sprintf("The platform can't scale pool %q up from zero yet. Set a positive node count at create, or recreate the pool with a positive count.", pool)
+}
 
 // The API refuses a request that mixes increases with decreases.
 func poolChanges(want, have map[string]int) (up, down k0rdent.ClusterScaleRequest) {
@@ -78,7 +130,7 @@ func (r *clusterResource) scaleOnce(ctx context.Context, h heldCluster, body k0r
 		execution = snapshotOfCluster(*scaled.JSON200).execution
 	}
 	if a := h.get(ctx); a.accepted() && a.cluster != nil {
-		addScaleCancelledError(&diags, execution, body, *a.cluster)
+		addScaleOutcomeError(&diags, execution, body, *a.cluster)
 	}
 	return diags
 }
@@ -98,9 +150,19 @@ func judgeClusterWrite(taken bool, resp *http.Response, raw []byte, mayRetry fun
 	return false, nil, checked
 }
 
-func addScaleCancelledError(diags *diag.Diagnostics, execution string, body k0rdent.ClusterScaleRequest, after k0rdent.Cluster) {
+func addScaleOutcomeError(diags *diag.Diagnostics, execution string, body k0rdent.ClusterScaleRequest, after k0rdent.Cluster) {
 	now := snapshotOfCluster(after)
-	if now.status != k0rdent.OperationStatusCancelled || (execution != "" && now.execution != execution) {
+	if execution != "" && now.execution != execution {
+		return
+	}
+	var summary string
+	switch {
+	case now.status == k0rdent.OperationStatusCancelled:
+		summary = "The scale was cancelled"
+	case execution != "" && now.state == k0rdent.ClusterStateActive &&
+		now.status == k0rdent.OperationStatusFailed && reasonString(after.Operation.Reason) == string(k0rdent.StateReasonTIMEOUT):
+		summary = "The scale timed out"
+	default:
 		return
 	}
 	counts := map[string]int{}
@@ -109,13 +171,10 @@ func addScaleCancelledError(diags *diag.Diagnostics, execution string, body k0rd
 	}
 	var pools []string
 	for _, want := range body.NodePools {
-		pools = append(pools, fmt.Sprintf("%d node(s) in `%s`, not %d", counts[want.Id], want.Id, want.NodeCount))
+		pools = append(pools, fmt.Sprintf("%d node(s) in `%s` (requested %d)", counts[want.Id], want.Id, want.NodeCount))
 	}
-	diags.AddError("The scale was cancelled",
-		redactDiagnosticText(fmt.Sprintf("The platform stopped the scale (`%s`) before it changed the cluster: its "+
-			"operation reads `cancelled`, and cluster `%s` is `%s` and still has %s. Someone else cancelled it, "+
-			"with the `%s` action, the console or the API, since the provider never cancels a scale it waits "+
-			"for. Nothing else was undone. State keeps the counts the cluster has. The next plan asks for the "+
-			"scale again, and applying it scales the cluster.", now.execution, after.Id, now.state,
-			strings.Join(pools, ", "), ResourceName(clusterCancelOperationActionSuffix))))
+	diags.AddError(summary, redactDiagnosticText(fmt.Sprintf(
+		"The platform reports cluster `%s` as `%s` after scale `%s`, with %s. "+
+			"Run a new plan to refresh the counts before retrying the scale.",
+		after.Id, now.state, now.execution, strings.Join(pools, ", "))))
 }

@@ -29,6 +29,7 @@ data "k0rdent_effective_security_groups" "training" {
 # For each VPC id, the groups that apply and where each was bound. An empty
 # list means nothing filters that VPC, which is normal on some fabrics.
 output "what_actually_filters_it" {
+  description = "Security groups that apply to the VPC and how they are attached."
   value = {
     for v in data.k0rdent_effective_security_groups.training.vpcs :
     v.id => [for g in v.security_groups : "${g.id} (bound by ${g.source} ${g.source_id})"]

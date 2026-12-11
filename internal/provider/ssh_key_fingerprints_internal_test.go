@@ -258,7 +258,7 @@ func seedImportedKeyChecks(ctx context.Context, t *testing.T, req *resource.Modi
 		}
 	}
 	if tt.why != nil {
-		if d := setUnchecked(ctx, privateIn(t, req.Private), tt.why); d.HasError() {
+		if d := setUnchecked(ctx, t, privateIn(t, req.Private), tt.why); d.HasError() {
 			t.Fatal(d)
 		}
 	}
@@ -328,10 +328,11 @@ func refsValue(ids ...string) tftypes.Value {
 	})})
 }
 
-func setUnchecked(ctx context.Context, private privateWriter, why map[string]string) diag.Diagnostics {
+func setUnchecked(ctx context.Context, t *testing.T, private privateWriter, why map[string]string) diag.Diagnostics {
+	t.Helper()
 	b, err := json.Marshal(why)
 	if err != nil {
-		panic(err)
+		t.Fatalf("encoding the unchecked-key fixture: %v", err)
 	}
 	return private.SetKey(ctx, sshKeysUncheckedKey.name, b)
 }
