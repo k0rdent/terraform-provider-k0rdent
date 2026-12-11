@@ -202,7 +202,7 @@ func TestAnImportedResourcesKeysAreCheckedAgainstThePlatform(t *testing.T) {
 		"no keys configured, none read":         {why: map[string]string{"ops": "HTTP 403 reading x"}},
 	} {
 		t.Run(name, func(t *testing.T) {
-			checkImportedKeys(t, ctx, tt)
+			checkImportedKeys(ctx, t, tt)
 		})
 	}
 }
@@ -214,7 +214,7 @@ type importedKeysCase struct {
 	replace, blocked bool
 }
 
-func checkImportedKeys(t *testing.T, ctx context.Context, tt importedKeysCase) {
+func checkImportedKeys(ctx context.Context, t *testing.T, tt importedKeysCase) {
 	t.Helper()
 	r := &clusterResource{}
 	stateRaw, s := testValue(t, r, existingCluster(map[string]tftypes.Value{"ssh_access": refsValue(credA)}))
@@ -230,7 +230,7 @@ func checkImportedKeys(t *testing.T, ctx context.Context, tt importedKeysCase) {
 	plan := tfsdk.Plan{Raw: stateRaw, Schema: s.Schema}
 	req := resource.ModifyPlanRequest{Config: tfsdk.Config{Raw: configRaw, Schema: s.Schema}, Plan: plan,
 		State: tfsdk.State{Raw: stateRaw, Schema: s.Schema}}
-	seedImportedKeyChecks(t, ctx, &req, tt)
+	seedImportedKeyChecks(ctx, t, &req, tt)
 	resp := resource.ModifyPlanResponse{Plan: plan, Private: req.Private}
 	replaceOnChangedKeys(ctx, req, &resp)
 	if got := len(resp.RequiresReplace) == 1; got != tt.replace {
@@ -246,10 +246,10 @@ func checkImportedKeys(t *testing.T, ctx context.Context, tt importedKeysCase) {
 	if got := !resp.Plan.Raw.Equal(plan.Raw); got != (tt.blocked || tt.replace) {
 		t.Errorf("planned a change = %v, want %v", got, tt.blocked || tt.replace)
 	}
-	checkUncheckedKeysApply(t, ctx, resp, warns, tt.blocked)
+	checkUncheckedKeysApply(ctx, t, resp, warns, tt.blocked)
 }
 
-func seedImportedKeyChecks(t *testing.T, ctx context.Context, req *resource.ModifyPlanRequest, tt importedKeysCase) {
+func seedImportedKeyChecks(ctx context.Context, t *testing.T, req *resource.ModifyPlanRequest, tt importedKeysCase) {
 	t.Helper()
 	freshPrivate(t, &req.Private, nil)
 	if tt.held != nil {
@@ -264,7 +264,7 @@ func seedImportedKeyChecks(t *testing.T, ctx context.Context, req *resource.Modi
 	}
 }
 
-func checkUncheckedKeysApply(t *testing.T, ctx context.Context, resp resource.ModifyPlanResponse, warns diag.Diagnostics, blocked bool) {
+func checkUncheckedKeysApply(ctx context.Context, t *testing.T, resp resource.ModifyPlanResponse, warns diag.Diagnostics, blocked bool) {
 	t.Helper()
 	var applied diag.Diagnostics
 	if got := refuseUncheckedKeys(ctx, privateIn(t, resp.Private), &applied); got != blocked {

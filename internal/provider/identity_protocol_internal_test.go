@@ -77,6 +77,153 @@ func TestAPreIdentityRowWithNoScopeStillRefreshes(t *testing.T) {
 	}
 }
 
+// Terraform 1.15 sends a null identity for the destroy half of a replacement.
+// A failed delete must rebuild it from the prior state the framework returns.
+func TestAFailedDeleteWithNullIdentityKeepsThePriorIdentity(t *testing.T) {
+	mux := http.NewServeMux()
+	mux.HandleFunc("POST /v1/regions/global/auth/token", func(w http.ResponseWriter, _ *http.Request) {
+		writeJSON(w, map[string]any{"access_token": "t", "token_type": "Bearer", "expires_in": 900})
+	})
+	mux.HandleFunc("/", func(w http.ResponseWriter, _ *http.Request) {
+		writeTestError(t, w, http.StatusBadRequest, "delete refused")
+	})
+	api := httptest.NewServer(mux)
+	t.Cleanup(api.Close)
+	server, schemas := listServer(t, api.URL)
+
+	tests := []struct {
+		name     string
+		suffix   string
+		identity map[string]string
+	}{
+		{
+			name:   "kubernetes cluster",
+			suffix: clusterResourceSuffix,
+			identity: map[string]string{
+				"id": "cluster-1", "region": "us-texas-1", "project": "demo",
+			},
+		},
+		{
+			name:   "file store",
+			suffix: fileStoreResourceSuffix,
+			identity: map[string]string{
+				"id": "store-1", "region": "us-texas-1", "project": "demo",
+			},
+		},
+		{
+			name:   "network",
+			suffix: networkResourceSuffix,
+			identity: map[string]string{
+				"id": "network-1", "region": "us-texas-1", "project": "demo",
+			},
+		},
+		{
+			name:   "project",
+			suffix: projectResourceSuffix,
+			identity: map[string]string{
+				"id": "project-1", "organization_id": "org-1",
+			},
+		},
+		{
+			name:   "subnet",
+			suffix: subnetResourceSuffix,
+			identity: map[string]string{
+				"id": "subnet-1", "network": "network-1", "region": "us-texas-1", "project": "demo",
+			},
+		},
+		{
+			name:   "VPC peering",
+			suffix: vpcPeeringResourceSuffix,
+			identity: map[string]string{
+				"id": "peering-1", "vpc": "vpc-1", "region": "us-texas-1", "project": "demo",
+			},
+		},
+		{
+			name:   "instance group",
+			suffix: instanceGroupResourceSuffix,
+			identity: map[string]string{
+				"id": "group-1", "region": "us-texas-1", "project": "demo",
+			},
+		},
+		{
+			name:   "VPC security groups",
+			suffix: vpcSecurityGroupsResourceSuffix,
+			identity: map[string]string{
+				"vpc": "vpc-1", "region": "us-texas-1", "project": "demo",
+			},
+		},
+		{
+			name:   "webhook subscription",
+			suffix: webhookSubscriptionResourceSuffix,
+			identity: map[string]string{
+				"id": testSubscriptionID,
+			},
+		},
+		{
+			name:   "security group",
+			suffix: securityGroupResourceSuffix,
+			identity: map[string]string{
+				"id": "security-1", "region": "us-texas-1", "project": "demo",
+			},
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			typeName := ResourceName(tc.suffix)
+			deleted, typ := applyFailedDelete(t, server, schemas, typeName, tc.identity)
+			checkFailedDeleteIdentity(t, deleted, typ, tc.identity)
+		})
+	}
+}
+
+func applyFailedDelete(t *testing.T, server tfprotov6.ProviderServer,
+	schemas *tfprotov6.GetProviderSchemaResponse, typeName string, identity map[string]string,
+) (*tfprotov6.ApplyResourceChangeResponse, tftypes.Type) {
+	t.Helper()
+	prior := nullObjectWith(t, schemas.ResourceSchemas[typeName].ValueType(), identity)
+	typ := identityType(t, server, typeName)
+	nullIdentity, err := tfprotov6.NewDynamicValue(typ, tftypes.NewValue(typ, nil))
+	if err != nil {
+		t.Fatal(err)
+	}
+	stateType := schemas.ResourceSchemas[typeName].ValueType()
+	planned, err := tfprotov6.NewDynamicValue(stateType, tftypes.NewValue(stateType, nil))
+	if err != nil {
+		t.Fatal(err)
+	}
+	deleted, err := server.ApplyResourceChange(context.Background(), &tfprotov6.ApplyResourceChangeRequest{
+		TypeName: typeName, PriorState: prior, PlannedState: &planned, Config: &planned,
+		PlannedIdentity: &tfprotov6.ResourceIdentityData{IdentityData: &nullIdentity},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return deleted, typ
+}
+
+func checkFailedDeleteIdentity(t *testing.T, deleted *tfprotov6.ApplyResourceChangeResponse,
+	typ tftypes.Type, identity map[string]string,
+) {
+	t.Helper()
+	if len(diagnosticErrors(deleted.Diagnostics)) == 0 {
+		t.Fatal("the platform refusal didn't fail the delete")
+	}
+	if deleted.NewIdentity == nil || deleted.NewIdentity.IdentityData == nil {
+		t.Fatal("the failed delete returned no identity")
+	}
+	got, err := deleted.NewIdentity.IdentityData.Unmarshal(typ)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want, err := nullObjectWith(t, typ, identity).Unmarshal(typ)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !got.Equal(want) {
+		t.Errorf("new identity = %s, want prior identity %s", got, want)
+	}
+}
+
 func identityType(t *testing.T, server tfprotov6.ProviderServer, typeName string) tftypes.Type {
 	t.Helper()
 	resp, err := server.GetResourceIdentitySchemas(context.Background(), &tfprotov6.GetResourceIdentitySchemasRequest{})

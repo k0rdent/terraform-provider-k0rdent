@@ -48,7 +48,7 @@ help: ## List targets
 		| awk 'BEGIN {FS = ":.*?## "}; {printf "  \033[36m%-16s\033[0m %s\n", $$1, $$2}'
 
 .PHONY: check
-check: hygiene public-text-check secrets-check doc-commands fmt-check comment-ratchet vet lint test client-check docs-check vulncheck changelog-check actionlint zizmor ## Everything CI runs
+check: hygiene public-text-check secrets-check doc-commands golden-commits-test golden-commits-check fmt-check comment-ratchet vet lint deadcode cognitive-ratchet test client-check docs-check vulncheck changelog-check actionlint zizmor ## Everything CI runs
 
 .PHONY: vulncheck
 vulncheck: ## Gate S6: reachable known vulnerabilities, under the CI Go and the release Go
@@ -344,6 +344,14 @@ comment-ratchet: ## Fail when a listed Go file's comment lines grow past ci/comm
 lint: ## golangci-lint
 	golangci-lint run ./...
 
+.PHONY: deadcode
+deadcode: ## Fail on a function the provider binary never reaches that ci/deadcode-kept.tsv doesn't list, or a listed one it reaches
+	go test ./internal/repocheck/ -count=1 -run '^TestNoUnlistedDeadCode$$'
+
+.PHONY: cognitive-ratchet
+cognitive-ratchet: ## Fail when more functions in internal/provider and internal/k0rdent score over 15 for cognitive complexity than ci/cognitive-complexity.tsv holds, or fewer
+	go test ./internal/repocheck/ -count=1 -run '^TestCognitiveComplexityHasNotGrown$$'
+
 .PHONY: lint-install
 lint-install: ## Install the pinned golangci-lint, built with this module's Go version
 	GOTOOLCHAIN=$(GOLANGCI_LINT_GOTOOLCHAIN) go install github.com/golangci/golangci-lint/v2/cmd/golangci-lint@$(GOLANGCI_LINT_VERSION)
@@ -409,6 +417,21 @@ hooks: ## Opt in to the pre-commit and commit-msg hooks in scripts/hooks for thi
 .PHONY: doc-commands
 doc-commands: ## Refuse a # comment in a Markdown shell block, which breaks when pasted into zsh. FILES="a.md b.md" for some
 	go test ./internal/repocheck/ -count=1 -run '^TestDocShellBlocksPasteIntoZsh$$' $(if $(FILES),-args -doc-files='$(FILES)')
+
+# A lifecycle golden under internal/acceptance/testdata/lifecycle/ changes in a
+# commit of its own, never with a Go file that isn't a test. CI checks a pull
+# request's commits. Locally it checks the commits since origin/main.
+GOLDEN_BASE ?= origin/main
+
+.PHONY: golden-commits-check
+golden-commits-check: ## Refuse a commit that changes a lifecycle golden with a non-test Go file. GOLDEN_RANGE=<base>..<head>, or the commits since GOLDEN_BASE
+	@range="$(GOLDEN_RANGE)"; \
+	if [ -z "$$range" ]; then base="$$(git merge-base HEAD $(GOLDEN_BASE))" || exit 1; range="$$base..HEAD"; fi; \
+	./scripts/check-golden-commits.sh "$$range"
+
+.PHONY: golden-commits-test
+golden-commits-test: ## Prove golden-commits-check refuses a golden committed with provider code and passes one on its own
+	./scripts/tests/test-golden-commits.sh
 
 .PHONY: doc-commands-test
 doc-commands-test: ## Prove doc-commands fails on each kind of comment and passes clean blocks

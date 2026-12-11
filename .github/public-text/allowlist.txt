@@ -57,3 +57,6 @@ _test\.go$:^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$
 
 # machine-type: the API's GPU platform enum, copied unchanged from its spec
 ^internal/k0rdent/(spec/openapi\.yaml|[a-z]+\.gen\.go)$:^GB300$
+
+# private-ip: the stand-in API's fixed NFS mount addresses (internal/tools/fakeapi/storage.go), recorded in the lifecycle parity traces
+^internal/acceptance/testdata/lifecycle/[a-z-]+\.golden$:^10\.9[67]\.0\.20$

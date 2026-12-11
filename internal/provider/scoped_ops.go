@@ -99,6 +99,7 @@ func (o scopedOps[M, B]) refresh(ctx context.Context, req resource.ReadRequest, 
 // reach a DELETE (destroy_rule_internal_test.go).
 func (o scopedOps[M, B]) Delete(ctx context.Context, req resource.DeleteRequest, resp *resource.DeleteResponse,
 	send func(t clusterTarget, at M) func(context.Context) (*http.Response, []byte, error)) {
+	defer syncIdentity(ctx, o.meta, resp.Identity, &resp.Diagnostics, &resp.State)
 	var state M
 	resp.Diagnostics.Append(req.State.Get(ctx, &state)...)
 	if resp.Diagnostics.HasError() {

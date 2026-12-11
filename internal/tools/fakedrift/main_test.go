@@ -108,7 +108,7 @@ paths:
 
 // compareFiles writes the spec, both recordings and the accepted list, and
 // runs compare on them.
-func compareFiles(t *testing.T, fake, real []exchange, accepted []acceptedDiff, flags ...string) (bool, string, error) {
+func compareFiles(t *testing.T, fake, api []exchange, accepted []acceptedDiff, flags ...string) (bool, string, error) {
 	t.Helper()
 	dir := t.TempDir()
 	write := func(name string, data []byte) string {
@@ -132,7 +132,7 @@ func compareFiles(t *testing.T, fake, real []exchange, accepted []acceptedDiff, 
 	args := []string{
 		"-spec", write("spec.yaml", []byte(testSpec)),
 		"-fake", write("fake.ndjson", recording(fake)),
-		"-real", write("real.ndjson", recording(real)),
+		"-real", write("real.ndjson", recording(api)),
 	}
 	if accepted != nil {
 		raw, err := json.Marshal(accepted)
@@ -156,7 +156,7 @@ const getCluster = "GET /v1/clusters/{id} 200"
 // An answer the recorder can't write fails the request, so the step that
 // sent it fails, and no run compares a recording with holes in it.
 func TestAnAnswerTheRecorderCannotWriteFailsTheRequest(t *testing.T) {
-	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(http.StatusOK)
 	}))
 	defer upstream.Close()
@@ -178,8 +178,8 @@ func TestAnAnswerTheRecorderCannotWriteFailsTheRequest(t *testing.T) {
 
 func TestCompareNamesEachDifferenceAndItsSide(t *testing.T) {
 	fake := []exchange{get("/v1/clusters/a", "$ object", "$.id string", "$.message string", "$.count string")}
-	real := []exchange{get("/v1/clusters/b", "$ object", "$.id string", "$.uid string", "$.count number")}
-	clean, out, err := compareFiles(t, fake, real, nil)
+	api := []exchange{get("/v1/clusters/b", "$ object", "$.id string", "$.uid string", "$.count number")}
+	clean, out, err := compareFiles(t, fake, api, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -200,12 +200,12 @@ func TestCompareNamesEachDifferenceAndItsSide(t *testing.T) {
 
 func TestAnAcceptedLineExcusesItsDifferenceAndASubtree(t *testing.T) {
 	fake := []exchange{get("/v1/clusters/a", "$ object", "$.id string")}
-	real := []exchange{get("/v1/clusters/a", "$ object", "$.id string", "$.uid string", "$.health object", "$.health.reason string")}
+	api := []exchange{get("/v1/clusters/a", "$ object", "$.id string", "$.uid string", "$.health object", "$.health.reason string")}
 	accepted := []acceptedDiff{
 		{Operation: getCluster, Field: "response $.uid", Side: "real", Reason: "not read"},
 		{Operation: getCluster, Field: "response $.health*", Side: "real", Reason: "landscape data"},
 	}
-	clean, out, err := compareFiles(t, fake, real, accepted)
+	clean, out, err := compareFiles(t, fake, api, accepted)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -215,7 +215,7 @@ func TestAnAcceptedLineExcusesItsDifferenceAndASubtree(t *testing.T) {
 
 	// The same line on the wrong side excuses nothing, and goes stale.
 	accepted[0].Side = "fake"
-	clean, out, err = compareFiles(t, fake, real, accepted)
+	clean, out, err = compareFiles(t, fake, api, accepted)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -273,10 +273,10 @@ func TestAnAcceptedLineNeedsAReason(t *testing.T) {
 // nor fails as stale: the other landscape's run keeps it current.
 func TestAnEntryForAnotherLandscapeIsNeitherMatchedNorStale(t *testing.T) {
 	fake := []exchange{get("/v1/clusters/a", "$ object", "$.id string", "$.region string")}
-	real := []exchange{get("/v1/clusters/a", "$ object", "$.id string")}
+	api := []exchange{get("/v1/clusters/a", "$ object", "$.id string")}
 	accepted := []acceptedDiff{{Operation: getCluster, Field: "response $.region", Side: "fake", Landscape: "hardware", Reason: "the landscape's project predates regions"}}
 
-	clean, out, err := compareFiles(t, fake, real, accepted, "-landscape", "kind")
+	clean, out, err := compareFiles(t, fake, api, accepted, "-landscape", "kind")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -287,7 +287,7 @@ func TestAnEntryForAnotherLandscapeIsNeitherMatchedNorStale(t *testing.T) {
 		t.Errorf("the kind run counted the hardware entry as stale:\n%s", out)
 	}
 
-	clean, out, err = compareFiles(t, fake, real, accepted, "-landscape", "hardware")
+	clean, out, err = compareFiles(t, fake, api, accepted, "-landscape", "hardware")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -325,10 +325,10 @@ func TestAnEntryForItsLandscapeThatMatchesNothingIsStale(t *testing.T) {
 // An entry without a landscape applies to every landscape.
 func TestAnEntryWithoutALandscapeAppliesToEveryLandscape(t *testing.T) {
 	fake := []exchange{get("/v1/clusters/a", "$ object", "$.id string", "$.region string")}
-	real := []exchange{get("/v1/clusters/a", "$ object", "$.id string")}
+	api := []exchange{get("/v1/clusters/a", "$ object", "$.id string")}
 	accepted := []acceptedDiff{{Operation: getCluster, Field: "response $.region", Side: "fake", Reason: "landscape data"}}
 	for _, landscape := range []string{"kind", "hardware"} {
-		clean, out, err := compareFiles(t, fake, real, accepted, "-landscape", landscape)
+		clean, out, err := compareFiles(t, fake, api, accepted, "-landscape", landscape)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -353,16 +353,16 @@ func TestAnEntryWithoutALandscapeAppliesToEveryLandscape(t *testing.T) {
 // entry that names one needs the flag.
 func TestTheLandscapeIsKindOrHardwareAndNamedEntriesNeedTheFlag(t *testing.T) {
 	fake := []exchange{get("/v1/clusters/a", "$ object")}
-	real := []exchange{get("/v1/clusters/a", "$ object")}
-	_, _, err := compareFiles(t, fake, real, nil, "-landscape", "elsewhere")
+	api := []exchange{get("/v1/clusters/a", "$ object")}
+	_, _, err := compareFiles(t, fake, api, nil, "-landscape", "elsewhere")
 	if err == nil || !strings.Contains(err.Error(), "-landscape is \"elsewhere\", want kind or hardware") {
 		t.Errorf("err = %v, want one naming the bad landscape", err)
 	}
-	_, _, err = compareFiles(t, fake, real, []acceptedDiff{{Operation: getCluster, Field: "response $.uid", Side: "real", Landscape: "fake", Reason: "not a real-side landscape"}})
+	_, _, err = compareFiles(t, fake, api, []acceptedDiff{{Operation: getCluster, Field: "response $.uid", Side: "real", Landscape: "fake", Reason: "not a real-side landscape"}})
 	if err == nil || !strings.Contains(err.Error(), "names landscape \"fake\", and the landscapes are kind and hardware") {
 		t.Errorf("err = %v, want one naming the bad entry landscape", err)
 	}
-	_, _, err = compareFiles(t, fake, real, []acceptedDiff{{Operation: getCluster, Field: "response $.uid", Side: "real", Landscape: "hardware", Reason: "the hardware run's alone"}})
+	_, _, err = compareFiles(t, fake, api, []acceptedDiff{{Operation: getCluster, Field: "response $.uid", Side: "real", Landscape: "hardware", Reason: "the hardware run's alone"}})
 	if err == nil || !strings.Contains(err.Error(), "is for the hardware landscape, so compare needs -landscape") {
 		t.Errorf("err = %v, want one asking for the landscape", err)
 	}

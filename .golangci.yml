@@ -14,6 +14,7 @@ linters:
     - nilerr
     - nolintlint
     - paralleltest
+    - revive
     - staticcheck
     - unconvert
     - unused
@@ -85,7 +86,7 @@ linters:
         text: RoundTrip
       # The client's tests are copied from k0rdent-clients, which lints them
       # under its own configuration.
-      - linters: [durationcheck, errcheck, govet, unconvert]
+      - linters: [durationcheck, errcheck, govet, revive, unconvert]
         path: ^internal/k0rdent/.*_test\.go$
       - linters: [forbidigo]
         path-except: ^internal/

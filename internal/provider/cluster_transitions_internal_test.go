@@ -40,7 +40,7 @@ func (s *scriptedCluster) serve(t *testing.T) *httptest.Server {
 	t.Helper()
 	const clusterPath = "/v1/regions/{r}/projects/{p}/compute/clusters/{id}"
 	mux := http.NewServeMux()
-	mux.HandleFunc("GET "+clusterPath, func(w http.ResponseWriter, r *http.Request) {
+	mux.HandleFunc("GET "+clusterPath, func(w http.ResponseWriter, _ *http.Request) {
 		s.mu.Lock()
 		defer s.mu.Unlock()
 		if len(s.reads) == 0 {

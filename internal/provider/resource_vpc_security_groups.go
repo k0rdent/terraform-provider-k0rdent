@@ -587,6 +587,7 @@ func (m vpcSecurityGroupsModel) scoped() scopedFields {
 // first so the refused write isn't sent, and the refusal is handled too, for
 // a read that couldn't tell.
 func (r *vpcSecurityGroupsResource) Delete(ctx context.Context, req resource.DeleteRequest, resp *resource.DeleteResponse) {
+	defer syncIdentity(ctx, r.meta, resp.Identity, &resp.Diagnostics, &resp.State)
 	const action = "return the VPC to its default security group"
 	var state vpcSecurityGroupsModel
 	resp.Diagnostics.Append(req.State.Get(ctx, &state)...)
