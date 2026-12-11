@@ -431,11 +431,37 @@ and fails on one the inventory neither classified nor refused.
   Two versions taken up early, before this check, are listed in
   `earlyDependencyAdoptions` with why. An entry nothing pins any more fails
   the check, so the bump that moves past it deletes the entry too.
-- A Go module in `go.mod` or a pinned Go toolchain may be younger only with a
-  security exception, below. While the version is under a week old at the
+- A Go module in `go.mod` or a pinned Go toolchain may use a security
+  exception, below. While the version is under a week old at the
   run, the current `ci/security-exceptions.txt` must hold its line. Once the
   version is a week old, the copy in the commit that pinned it can show it
   was excepted then, after the current line is deleted.
+
+#### Explicit dependency-age overrides
+
+The pull request that adds an entry to `ci/dependency-age-overrides.txt`
+approves the override. Put the entry in the commit that pins the version.
+Each row has the pin's file, module, version, UTC expiry, advisory IDs or
+`-`, required pins or `-`, and the reason. Write `go` for a Go toolchain.
+Requirements in the root and CI Go manifests, workflow Go pins, and the
+release Go pin all use this format.
+
+A module can cover a requirement only when the entry names its exact
+module, version, and expiry and its own `go.mod` requires that version.
+Each expiry ends no later than seven days after that target was released.
+Remove targets at expiry, and keep any remaining targets in the row. A row
+with an expired target fails while any of its targets is under seven days
+old. Once every target in the row reaches its normal seven-day date, the
+expired row stops causing a failure and only warns. The warning names the
+row and says "expired, safe to delete". The row then approves nothing, but
+the pinning-commit checks still apply, so a pin committed after the expiry
+still fails. The
+check uses the pinning commit once the normal wait has passed. If a later
+commit deletes the row after the wait, reviewers can still find the entry
+in the pinning commit even when the final diff has no row. The check
+compares the version with the pin in the target branch's merge base and
+the pinning commit's parent. Vendor holds and vulnerability scans still
+apply.
 
 #### Security exceptions
 
@@ -472,8 +498,8 @@ to the rule:
 - No hold may cover a module. A hold wins, and
   `internal/repocheck/holds_test.go` says how to take up a held vendor's
   fix by hand.
-- CI's other inputs get no exception: the modules under `ci/`, the actions,
-  the version-pinned tools and the downloads in `ci/pinned-downloads.txt`.
+- CI's other inputs get no manual security exception: the modules under
+  `ci/`, the actions, the version-pinned tools and the pinned downloads.
 
 `go test ./internal/repocheck` checks each line's form, the pins and the
 holds without the network. It checks the rule itself against module and

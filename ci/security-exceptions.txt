@@ -8,8 +8,9 @@
 # govulncheck reports a vulnerability that this provider's code calls under
 # the previous version, and the version here fixes it. A vulnerability the
 # code doesn't call fails no check, so its fix waits the week like any update.
-# CI's other inputs get no exception: the modules under ci/, the actions, the
-# version-pinned tools and the CLI downloads.
+# CI's other inputs get no manual security exception: the modules under ci/,
+# the actions, the version-pinned tools and the CLI downloads. Explicit age
+# overrides for Go pins use ci/dependency-age-overrides.txt.
 #
 # One line per exception:
 #

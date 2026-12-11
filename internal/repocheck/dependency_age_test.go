@@ -43,12 +43,15 @@ type dependencyPin struct {
 	tag  string
 	pkg  bool
 	what string
+	// slot identifies the same Go pin in the preceding revision. A
+	// replacement or a pin outside the override policy has no slot.
+	slot string
 }
 
 // goToolchainPin is Go at version v, which the proxy has as the
 // golang.org/toolchain module that GOTOOLCHAIN downloads.
-func goToolchainPin(file string, line int, v string) dependencyPin {
-	return dependencyPin{file: file, line: line, kind: "module", name: toolchainModule, version: "v0.0.1-go" + v + ".linux-amd64", what: "Go " + v}
+func goToolchainPin(file string, line int, v, slot string) dependencyPin {
+	return dependencyPin{file: file, line: line, kind: "module", name: toolchainModule, version: "v0.0.1-go" + v + ".linux-amd64", what: "Go " + v, slot: slot}
 }
 
 var (
@@ -97,8 +100,12 @@ func dependencyPins(files map[string]string) ([]dependencyPin, []string) {
 				continue
 			}
 			for _, r := range f.Require {
+				slot := "require"
+				if replacesModule(f, r.Mod.Path) {
+					slot = ""
+				}
 				pins = append(pins, dependencyPin{file: name, line: r.Syntax.Start.Line, kind: "module", name: r.Mod.Path, version: r.Mod.Version,
-					what: fmt.Sprintf("Go module %s %s", r.Mod.Path, r.Mod.Version)})
+					what: fmt.Sprintf("Go module %s %s", r.Mod.Path, r.Mod.Version), slot: slot})
 			}
 			for _, r := range f.Replace {
 				if r.New.Version == "" {
@@ -108,13 +115,13 @@ func dependencyPins(files map[string]string) ([]dependencyPin, []string) {
 					what: fmt.Sprintf("Go replacement %s %s", r.New.Path, r.New.Version)})
 			}
 			if f.Go != nil && goPatchVersion.MatchString(f.Go.Version) {
-				pins = append(pins, goToolchainPin(name, f.Go.Syntax.Start.Line, f.Go.Version))
+				pins = append(pins, goToolchainPin(name, f.Go.Syntax.Start.Line, f.Go.Version, "go"))
 			}
 			if f.Toolchain != nil {
-				pins = append(pins, goToolchainPin(name, f.Toolchain.Syntax.Start.Line, strings.TrimPrefix(f.Toolchain.Name, "go")))
+				pins = append(pins, goToolchainPin(name, f.Toolchain.Syntax.Start.Line, strings.TrimPrefix(f.Toolchain.Name, "go"), "toolchain"))
 			}
 		case name == ".go-release-version":
-			pins = append(pins, goToolchainPin(name, 1, strings.TrimSpace(text)))
+			pins = append(pins, goToolchainPin(name, 1, strings.TrimSpace(text), "release"))
 		case name == "Makefile":
 			usage := map[string]string{}
 			for _, m := range makeToolUsage.FindAllStringSubmatch(text, -1) {
@@ -193,7 +200,7 @@ func workflowPins(name, text string, pins []dependencyPin, problems []string) ([
 						what: fmt.Sprintf("action %s%s@%s %s", m[1], m[2], m[3][:12], tag)})
 				}
 			case key.Value == "GO_VERSION" && goVersionEnv.MatchString(value.Value):
-				pins = append(pins, goToolchainPin(name, value.Line, value.Value))
+				pins = append(pins, goToolchainPin(name, value.Line, value.Value, "GO_VERSION"))
 			case key.Value == "version" && withVersion.MatchString(value.Value):
 				if !golangciWith {
 					problems = append(problems, fmt.Sprintf("%s:%d pins a tool at %s, and only golangci-lint's version: is known, so its release can't be dated", name, value.Line, value.Value))
@@ -279,9 +286,11 @@ type lineCommit struct {
 // its version came out, and each committed after now. A version's earliest
 // pin is the one judged. A Go module in go.mod may be younger when
 // youngModuleRefusal admits it, by an exception now or one in the commit
-// that pinned it, which exceptionsAt reads. CI's inputs never are.
+// that pinned it, which exceptionsAt reads. An explicit override can also
+// cover a Go pin in the root, a workflow, or a CI module.
 func dependencyAgeProblems(pins []dependencyPin, records []releaseRecord, committed func(file string, line int) (lineCommit, error), now time.Time,
 	exceptions []securityException, exceptionsAt func(commit string) ([]securityException, error),
+	override func(dependencyPin, lineCommit, time.Time) (bool, error),
 ) []string {
 	var problems []string
 	type group struct {
@@ -325,6 +334,14 @@ func dependencyAgeProblems(pins []dependencyPin, records []releaseRecord, commit
 		if _, early := earlyDependencyAdoptions[p.earlyAdoptionKey()]; early {
 			continue
 		}
+		if override != nil && p.slot != "" && !g.first.at.Before(r.released) && !g.first.at.After(now.Add(clockSkew)) {
+			allowed, err := override(p, g.first, r.released.Add(minReleaseAge))
+			if err != nil {
+				problems = append(problems, err.Error())
+			} else if allowed {
+				continue
+			}
+		}
 		moduleException := p.name != toolchainModule && filepath.Base(p.file) == "go.mod"
 		if p.kind == "module" && !p.pkg && (moduleException || p.name == toolchainModule) {
 			atPin, err := exceptionsAt(g.first.commit)
@@ -333,6 +350,9 @@ func dependencyAgeProblems(pins []dependencyPin, records []releaseRecord, commit
 				continue
 			}
 			if refusal := youngModuleRefusal(p.file, p.line, p.name, p.version, r.released, g.first.at, now, exceptions, atPin); refusal != "" {
+				if p.slot != "" {
+					refusal = strings.TrimSuffix(refusal, ".") + ". For an explicit override, see " + overrideFile + " for the format: file module version expiry advisory required reason."
+				}
 				problems = append(problems, refusal)
 			}
 			continue
@@ -563,7 +583,7 @@ func TestDependencyPinBumpPastEarlyAdoption(t *testing.T) {
 	exceptionsAt := func(string) ([]securityException, error) {
 		return nil, errors.New("a week-old bump must not need an exception lookup")
 	}
-	if problems := dependencyAgeProblems(pins, records, committed, pinned, nil, exceptionsAt); len(problems) > 0 {
+	if problems := dependencyAgeProblems(pins, records, committed, pinned, nil, exceptionsAt, nil); len(problems) > 0 {
 		t.Fatalf("a bump past its early-adoption entry was refused: %q", problems)
 	}
 }
@@ -651,7 +671,7 @@ func TestDependencyAgeRefuses(t *testing.T) {
 	check := func(what string, pins []dependencyPin, at, now time.Time, exceptions []securityException, wants ...string) {
 		t.Helper()
 		committed := func(string, int) (lineCommit, error) { return lineCommit{at: at, commit: "c1"}, nil }
-		problems := dependencyAgeProblems(pins, records, committed, now, exceptions, none)
+		problems := dependencyAgeProblems(pins, records, committed, now, exceptions, none, nil)
 		if len(wants) == 0 && len(problems) > 0 {
 			t.Fatalf("%s: refused: %q", what, problems)
 		}
@@ -680,7 +700,8 @@ func TestDependencyAgeRefuses(t *testing.T) {
 		"go.mod:5, Go module golang.org/x/text v0.3.8, was committed 2026-12-09T00:00:00Z, after this run's time, 2026-12-05T00:00:00Z")
 	check("a young go.mod module with an exception", young("go.mod"), four, four, entry)
 	ciEntry, _ := readSecurityExceptions([]byte("golang.org/x/crypto v0.60.0 GO-2022-1059 example-approver 2026-12-02 A crafted header stalls the parser.\n"))
-	check("a young CI module with an exception line", young("ci/gosec/go.mod"), four, four, ciEntry, "CI's inputs get no security exception")
+	check("a young CI module with an exception line", young("ci/gosec/go.mod"), four, four, ciEntry,
+		"CI's inputs get no manual security exception. For an explicit override, see ci/dependency-age-overrides.txt for the format: file module version expiry advisory required reason")
 
 	// A deleted line in the pinning commit counts only once the version is a
 	// week old at this run. Before then, only the current, validated file counts.
@@ -700,13 +721,13 @@ func TestDependencyAgeRefuses(t *testing.T) {
 		{"a week old at the run", release.Add(minReleaseAge), false},
 	} {
 		t.Run(c.name, func(t *testing.T) {
-			problems := dependencyAgeProblems(young("go.mod"), records, committed, c.now, nil, atC1)
+			problems := dependencyAgeProblems(young("go.mod"), records, committed, c.now, nil, atC1, nil)
 			if refused := slices.ContainsFunc(problems, func(s string) bool { return strings.Contains(s, "add a line for it to ci/security-exceptions.txt") }); refused != c.want {
 				t.Fatalf("refused %t, want %t: %q", refused, c.want, problems)
 			}
 		})
 	}
-	if p := dependencyAgeProblems(young("go.mod"), records, committed, release.Add(30*24*time.Hour), nil, none); len(p) == 0 {
+	if p := dependencyAgeProblems(young("go.mod"), records, committed, release.Add(30*24*time.Hour), nil, none, nil); len(p) == 0 {
 		t.Fatal("a version pinned young with no exception then passed")
 	}
 
@@ -720,7 +741,7 @@ func TestDependencyAgeRefuses(t *testing.T) {
 		}
 		return lineCommit{at: release.Add(20 * 24 * time.Hour)}, nil
 	}
-	if p := dependencyAgeProblems(twice, records, byLine, release.Add(30*24*time.Hour), nil, none); !slices.ContainsFunc(p, func(s string) bool {
+	if p := dependencyAgeProblems(twice, records, byLine, release.Add(30*24*time.Hour), nil, none, nil); !slices.ContainsFunc(p, func(s string) bool {
 		return strings.Contains(s, ".github/workflows/ci.yml:9 takes up the same action")
 	}) {
 		t.Fatalf("the earlier pin of an action wasn't judged: %q", p)
@@ -773,7 +794,7 @@ func TestDependabotModuleBumpUsesLiveReleaseTime(t *testing.T) {
 					return nil, errors.New("a module pinned exactly a week after release must not need an exception lookup")
 				}
 			}
-			problems := dependencyAgeProblems(pins, records, committed, pinned, nil, exceptionsAt)
+			problems := dependencyAgeProblems(pins, records, committed, pinned, nil, exceptionsAt, nil)
 			switch {
 			case c.want == "" && len(problems) > 0:
 				t.Fatalf("a week-old module was refused: %q", problems)
@@ -834,13 +855,25 @@ func TestDependenciesWereAWeekOldWhenPinned(t *testing.T) {
 		entries, _ := readSecurityExceptions(raw)
 		return entries, nil
 	}
-	problems = append(problems, dependencyAgeProblems(pins, records, blameCommits(root, now), now, exceptions, exceptionsAt)...)
+	committed := blameCommits(root, now)
+	recorded := fetchedReleaseTime(records)
+	historical := proxyReleaseTime(getURL)
+	released := func(name, version string) (time.Time, error) {
+		if at, err := recorded(name, version); err == nil {
+			return at, nil
+		}
+		return historical(name, version)
+	}
+	overrides := newOverrideRule(root, now, released, committed, t.Logf)
+	apply, more := overrides.check(files[overrideFile], pins)
+	problems = append(problems, more...)
+	problems = append(problems, dependencyAgeProblems(pins, records, committed, now, exceptions, exceptionsAt, apply)...)
 	problems = append(problems, exceptionAgeProblems(exceptions, fetchedReleaseTime(records), now)...)
 	for _, p := range problems {
 		t.Error(p)
 	}
 	if len(problems) == 0 {
-		t.Logf("%d pins of %d versions, each at least %d days old when pinned, or listed in earlyDependencyAdoptions or %s", len(pins), len(records), int(minReleaseAge.Hours()/24), exceptionFile)
+		t.Logf("%d pins of %d versions passed the %d-day age rule, including exceptions and explicit overrides", len(pins), len(records), int(minReleaseAge.Hours()/24))
 	}
 }
 
@@ -1111,7 +1144,7 @@ func TestGoToolUsesLaterGitHubRelease(t *testing.T) {
 		t.Run(c.name, func(t *testing.T) {
 			committed := func(string, int) (lineCommit, error) { return lineCommit{at: c.pinned, commit: "c1"}, nil }
 			none := func(string) ([]securityException, error) { return nil, nil }
-			problems := dependencyAgeProblems([]dependencyPin{pin}, []releaseRecord{record}, committed, c.pinned, nil, none)
+			problems := dependencyAgeProblems([]dependencyPin{pin}, []releaseRecord{record}, committed, c.pinned, nil, none, nil)
 			if (len(problems) > 0) != c.refused {
 				t.Fatalf("refused %t, want %t: %q", len(problems) > 0, c.refused, problems)
 			}

@@ -12,8 +12,8 @@ updates:
     # A release is a week old before it's proposed, so one that's pulled
     # for being compromised is gone by then. Security updates don't wait,
     # but make dependency-age-check refuses one less than a week old unless
-    # ci/security-exceptions.txt has a line for it, which only a fix for a
-    # vulnerability this code calls earns. Under ci/ none does.
+    # it has an entry in ci/dependency-age-overrides.txt or qualifies for a
+    # manual security exception under ci/security-exceptions.txt.
     cooldown:
       default-days: 7
     labels: [dependencies, no-changelog-needed]
