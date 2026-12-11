@@ -104,6 +104,18 @@ func (r *projectResource) Schema(ctx context.Context, _ resource.SchemaRequest, 
 			"The provider block cannot take a value that is unknown at plan time. When one " +
 			"configuration both creates a project and points the provider block at it, set `id` " +
 			"here so the value is known; a resource's own `project` argument has no such limit.\n\n" +
+			"Deleting a project doesn't delete what it holds. The platform refuses while it holds " +
+			"clusters, and keeps its networks, subnets, VPCs, security groups, file stores and the " +
+			"like under the project's id. A project created again with the same id gets them " +
+			"back, and they still count against the organization's quota, since deleting a " +
+			"project doesn't free quota. So a destroy fails while the project still holds objects, " +
+			"naming each one, unless the provider block's `" + deleteNonemptyAttribute + "` is `true`, " +
+			"and then it names them in a warning and deletes the project. A create names what a new " +
+			"project already holds. Delete those objects themselves to remove them. The platform's " +
+			"own objects never stop a destroy: a VPC, its default security group and a cluster's " +
+			"own network go with their cluster or instance group. One whose owner is gone is given " +
+			"up to 3 minutes to go, as the platform may still be removing it, and is named in a " +
+			"warning if it's still there, since the tenant API can't delete it.\n\n" +
 			"**This provider cannot create an organization.** That is an operator-plane operation " +
 			"and is not reachable by a tenant credential, so `organization_id` is an input. The `" +
 			ResourceName(projectsDataSourceSuffix) + "` data source reports it per project.",
@@ -131,7 +143,7 @@ func (r *projectResource) Schema(ctx context.Context, _ resource.SchemaRequest, 
 				MarkdownDescription: "The organization to create the project in. A project cannot be " +
 					"moved between organizations, so changing this replaces it. The platform refuses " +
 					"to delete a project that still holds clusters, so a replacement fails until they " +
-					"are gone. It does not remove the project's networks, subnets or VPCs, and it does " +
+					"are gone. It does not remove what else the project holds, and it does " +
 					"not disable project-scoped API keys: revoke those yourself. The `" +
 					ResourceName(organizationsDataSourceSuffix) + "` data source lists the " +
 					"organizations the credential can see." +
@@ -333,6 +345,7 @@ func (r *projectResource) Create(ctx context.Context, req resource.CreateRequest
 	out := projectStateFrom(*got, plan)
 	resp.Diagnostics.Append(resp.State.Set(ctx, &out)...)
 	resp.Diagnostics.Append(recordUID(ctx, resp.Private, out.uid)...)
+	warnProjectInherits(ctx, r.meta, out.Region.ValueString(), out.ID.ValueString(), org, &resp.Diagnostics)
 }
 
 func (r *projectResource) Read(ctx context.Context, req resource.ReadRequest, resp *resource.ReadResponse) {
@@ -408,6 +421,9 @@ func (r *projectResource) Update(ctx context.Context, req resource.UpdateRequest
 	resp.Diagnostics.Append(resp.State.Set(ctx, &out)...)
 }
 
+// Delete checks what the project still holds where the DELETE would first be
+// sent, after the read that finds a delete already running or the project
+// gone. That one is waited out unchecked: refusing it would hold nothing back.
 func (r *projectResource) Delete(ctx context.Context, req resource.DeleteRequest, resp *resource.DeleteResponse) {
 	var state projectModel
 	resp.Diagnostics.Append(req.State.Get(ctx, &state)...)
@@ -420,8 +436,18 @@ func (r *projectResource) Delete(ctx context.Context, req resource.DeleteRequest
 		return
 	}
 	org, id := state.OrganizationID.ValueString(), state.ID.ValueString()
-
+	region := state.Region.ValueString()
+	if region == "" {
+		region = r.meta.Region
+	}
+	checked := false
 	send := func(ctx context.Context) (*http.Response, []byte, error) {
+		if !checked {
+			checked = true
+			if err := checkProjectDelete(ctx, r.meta, region, id, &resp.Diagnostics); err != nil {
+				return nil, nil, err
+			}
+		}
 		deleted, err := r.meta.Client.DeleteProjectInOrgWithResponse(ctx, org, id)
 		if err != nil {
 			return nil, nil, err
@@ -551,7 +577,6 @@ func splitProjectImportID(raw string) (org, id string, ok bool) {
 	return "", parts[0], true
 }
 
-// findProjectOrganization looks up the organization that holds a live project.
 func findProjectOrganization(ctx context.Context, meta *Meta, id string, diags *diag.Diagnostics) (string, bool) {
 	p, ok := findProject(ctx, meta, id, diags)
 	if !ok {

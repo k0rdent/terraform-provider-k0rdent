@@ -39,7 +39,6 @@ func pairOf(t *testing.T, r resource.Resource, prior, planned map[string]tftypes
 	}
 }
 
-// get reads one top-level attribute from a plan or a state.
 func get[T attr.Value](t *testing.T, from interface {
 	GetAttribute(context.Context, path.Path, any) diag.Diagnostics
 }, name string) T {
@@ -54,8 +53,6 @@ func get[T attr.Value](t *testing.T, from interface {
 var unknownNumber = tftypes.NewValue(tftypes.Number, tftypes.UnknownValue)
 var unknownString = tftypes.NewValue(tftypes.String, tftypes.UnknownValue)
 
-// keepString runs a String modifier on a computed attribute the
-// configuration leaves out.
 func keepString(t *testing.T, m planmodifier.String, p planPair, name string) types.String {
 	t.Helper()
 	req := planmodifier.StringRequest{
@@ -218,7 +215,6 @@ func TestOnceSettledWaitsForTheResourceToSettle(t *testing.T) {
 	}
 }
 
-// ruleList builds an `ingress` or `egress` list of n rules.
 func ruleList(t *testing.T, r resource.Resource, list string, n int) tftypes.Value {
 	t.Helper()
 	var s resource.SchemaResponse
@@ -346,8 +342,6 @@ func TestAttachedFollowsAListWithGroups(t *testing.T) {
 	}
 }
 
-// grantsValue builds a consumer_status map, one entry per ref, each in the
-// given state with no reason.
 func grantsValue(t *testing.T, r resource.Resource, state string, refs ...string) tftypes.Value {
 	t.Helper()
 	var s resource.SchemaResponse
@@ -424,7 +418,6 @@ func TestGrantStatusKeepsOnlyActiveAddressGrants(t *testing.T) {
 	}
 }
 
-// networkValues is a network in prior state, or planned with the given state.
 func networkValues(name string, state tftypes.Value) map[string]tftypes.Value {
 	return map[string]tftypes.Value{
 		"id": str("n1"), "region": str("r"), "project": str("p"), "display_name": str(name),

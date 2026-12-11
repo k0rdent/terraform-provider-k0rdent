@@ -38,7 +38,6 @@ var wantRequestRuleExemptions = []string{
 	`linters=[forbidigo] path-except=^internal/`,
 }
 
-// The patterns the rule refuses, in order.
 var wantRequestRulePatterns = []string{
 	`^http\.(NewRequest|NewRequestWithContext|Get|Head|Post|PostForm|DefaultClient)$`,
 	`^http\.Client\.(Do|Get|Head|Post|PostForm)$`,
@@ -46,7 +45,6 @@ var wantRequestRulePatterns = []string{
 	`^k0rdent\.HttpRequestDoer\.Do$`,
 }
 
-// golangciConfig is the part of .golangci.yml the rule depends on.
 type golangciConfig struct {
 	Run struct {
 		RelativePathMode string `yaml:"relative-path-mode"`
@@ -237,8 +235,6 @@ func TestTheNolintGuardReadsTheListAsGolangciLintDoes(t *testing.T) {
 	}
 }
 
-// silencesRequestRule says why a line's nolint directive would silence
-// forbidigo, or "" when it wouldn't.
 func silencesRequestRule(line string) string {
 	m := nolintDirective.FindStringSubmatch(line)
 	if m == nil {

@@ -132,7 +132,6 @@ func TestARegionMismatchWithAnUnseenProjectSaysWhereToLook(t *testing.T) {
 	}
 }
 
-// planNetworkCreate runs modifyScopePlan for a network created in region.
 func planNetworkCreate(t *testing.T, meta *Meta, region string) resource.ModifyPlanResponse {
 	t.Helper()
 	r := &networkResource{meta: meta}

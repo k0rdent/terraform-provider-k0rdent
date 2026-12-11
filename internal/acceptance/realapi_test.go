@@ -33,10 +33,10 @@ import (
 //	  ACC_REAL_GAPS="<gap> ..." \
 //	  go test ./internal/acceptance/
 //
-// The organization and the address pool are optional: the tests that name
-// one skip without it. ACC_REAL_GAPS names what the landscape can't do, in
-// the words REAL_API_WALKTHROUGH_GAPS uses for make real-api-check, and the
-// tests that need it skip.
+// The organization, the address pool and the four kind-stack names below are
+// optional: the tests that need one skip without it. ACC_REAL_GAPS names what
+// the landscape can't do, in the words REAL_API_WALKTHROUGH_GAPS uses for make
+// real-api-check, and the tests that need it skip.
 //
 // ACC_REAL_CONFIRM has to name the endpoint's host, as SWEEP_CONFIRM does for
 // `make sweep`, so a shell left holding another landscape's credential fails
@@ -68,6 +68,23 @@ const realWorkerPool = "ACC_REAL_WORKER_POOL"
 // realGaps names what the landscape can't do.
 const realGaps = "ACC_REAL_GAPS"
 
+// realOtherRegion and realOtherProject name a project locked to another
+// region than the run's. Optional: the region mismatch tests use the fake's
+// names without them.
+const (
+	realOtherRegion  = "ACC_REAL_OTHER_REGION"
+	realOtherProject = "ACC_REAL_OTHER_PROJECT"
+)
+
+// realControlPlanePool names the cluster type's control-plane pool, the
+// fake's control-plane. Optional: the tests that name the pool skip unless
+// it's that name.
+const realControlPlanePool = "ACC_REAL_CONTROL_PLANE_POOL"
+
+// realClusterTypeV2 is the id of the cluster type's version 2, the fake's
+// 22222222-2222-2222-2222-222222222222.
+const realClusterTypeV2 = "ACC_REAL_CLUSTER_TYPE_VERSION_2"
+
 // landscapeGaps are the gaps ACC_REAL_GAPS can name, and the resource and
 // data source types each leaves the landscape unable to serve. subnet-cidr
 // isn't one: a subnet still builds there, with a CIDR not from its pool.
@@ -93,7 +110,24 @@ var (
 	accClusterType = realOr(realClusterType, "gpu-training")
 	accAddressPool = realOr(realAddressPool, "tenant")
 	accWorkerPool  = realOr(realWorkerPool, "gpu-workers")
+	// The id of accClusterType's version 2.
+	accClusterTypeV2ID = realOr(realClusterTypeV2, "22222222-2222-2222-2222-222222222222")
 )
+
+// controlPlaneMarker is the fake marker for the pool only the fake's cluster
+// types have, which a real-API run's type has too when it names the pool.
+const controlPlaneMarker = `"control-plane" =`
+
+// regionMismatch is a project, the region it's locked to and another region
+// to ask for it in: the run's project and the fake's eu-west-1, or on a
+// landscape that names a project in another region, that one and the run's
+// region.
+func regionMismatch() (asked, project, home string) {
+	if p, r := realOr(realOtherProject, ""), realOr(realOtherRegion, ""); p != "" && r != "" {
+		return accRegion, p, r
+	}
+	return "eu-west-1", accProject, accRegion
+}
 
 // realOr is the variable name's value in a real-API run that sets it, and
 // fake otherwise.
@@ -165,19 +199,6 @@ func configureRealAPI() error {
 // countsServed is why a test that counts what the fake served skips in a
 // real-API run.
 const countsServed = "it counts the requests the fake served, which only the fake's harness reports"
-
-// resolvedVLAN is what the landscape answers for a network's vlan.id
-// "auto" once it's active. The fake resolves it to a concrete id, the
-// reading of the contract that breaks a provider that writes the answer
-// back into the configured attribute. The API at v1.3.1-rc.2 echoes "auto":
-// its network-create workflow reports only the network's id and status, so
-// nothing writes an allocated VLAN back to the network.
-func resolvedVLAN() string {
-	if realAPI {
-		return "auto"
-	}
-	return "4001"
-}
 
 // poolStart is how many nodes a pool a test scales starts with: fake on the
 // fake, and none on a real API. A real API grows a pool that has nodes only
@@ -265,14 +286,6 @@ func needsKeyReads(t *testing.T) {
 	}
 }
 
-// allocatesPKey is why a test that needs a PKey the platform allocated skips
-// in a real-API run. The fake allocates one on an InfiniBand network, as the
-// contract says UFO does. The API at v1.3.1-rc.2 never reports one it didn't
-// get, on either backend: like a VLAN, nothing writes an allocated PKey back
-// to the network, and the contract says NICo, the backend a cluster's VPC is
-// on, ignores a PKey.
-const allocatesPKey = "it needs a PKey the platform allocated, and the API at v1.3.1-rc.2 reports none it wasn't sent"
-
 // fakeOnly skips the test in a real-API run, with the reason it needs the
 // fake.
 func fakeOnly(t *testing.T, reason string) {
@@ -308,7 +321,7 @@ var fakeMarkers = []struct{ marker, means string }{
 	{"55555555-5555-5555-5555-555555555555", "a cluster type version the fake seeds"},
 	{"66666666-6666-6666-6666-666666666666", "a cluster type version the fake seeds"},
 	{"vpc-inference", "a VPC the fake seeds"},
-	{`"control-plane" =`, "a node pool only the fake's cluster types have"},
+	{controlPlaneMarker, "a node pool only the fake's cluster types have; set " + realControlPlanePool},
 	{"fake.invalid", "the host the fake gives a cluster's API server"},
 	{"/projects/other", "a project the fake seeds"},
 	{"org-demo", "the fake's seeded organization; set " + realOrganization},
@@ -322,6 +335,9 @@ var fakeMarkers = []struct{ marker, means string }{
 // fake, or "" when there's none.
 func fakeMarkerIn(s string) (string, string) {
 	for _, m := range fakeMarkers {
+		if m.marker == controlPlaneMarker && realOr(realControlPlanePool, "") == "control-plane" {
+			continue
+		}
 		if strings.Contains(s, m.marker) {
 			return m.marker, m.means
 		}

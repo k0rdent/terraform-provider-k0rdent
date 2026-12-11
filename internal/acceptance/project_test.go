@@ -6,6 +6,7 @@ import (
 	"io"
 	"net/http"
 	"regexp"
+	"slices"
 	"strings"
 	"testing"
 
@@ -502,27 +503,55 @@ removed {
 func TestAccRegionsSayWhichHostProjects(t *testing.T) {
 	t.Parallel()
 	regions := provider.ResourceName("regions")
+	addr := "data." + regions + ".all"
+	hosts := []resource.TestCheckFunc{
+		fakeOnlyCheck(resource.TestCheckResourceAttr(addr, "project_region_ids.#", "1")),
+	}
+	for _, r := range landscapeRegions() {
+		hosts = append(hosts, checkRegionHostsProjects(addr, r))
+	}
+	hosts = slices.Clip(hosts)
 	accTest(t, resource.TestCase{
 		ProtoV6ProviderFactories: protoV6,
 		Steps: []resource.TestStep{
 			{
 				Config: fmt.Sprintf(`data %q "all" {}`, regions),
-				Check: resource.ComposeAggregateTestCheckFunc(
-					resource.TestCheckResourceAttr("data."+regions+".all", "ids.#", "1"),
-					resource.TestCheckResourceAttr("data."+regions+".all", "regions.0.id", accRegion),
-					resource.TestCheckResourceAttr("data."+regions+".all", "regions.0.hosts_projects", "true"),
-					resource.TestCheckResourceAttr("data."+regions+".all", "project_region_ids.#", "1"),
-					resource.TestCheckResourceAttr("data."+regions+".all", "project_region_ids.0", accRegion),
-				),
+				Check: resource.ComposeAggregateTestCheckFunc(append(hosts,
+					fakeOnlyCheck(resource.TestCheckResourceAttr(addr, "ids.#", "1")),
+					fakeOnlyCheck(resource.TestCheckResourceAttr(addr, "regions.0.id", accRegion)),
+				)...),
 			},
 			{
 				Config: fmt.Sprintf(`data %q "all" { include_global = true }`, regions),
-				Check: resource.ComposeAggregateTestCheckFunc(
-					resource.TestCheckResourceAttr("data."+regions+".all", "regions.0.id", "global"),
-					resource.TestCheckResourceAttr("data."+regions+".all", "regions.0.hosts_projects", "false"),
-					resource.TestCheckResourceAttr("data."+regions+".all", "project_region_ids.#", "1"),
-				),
+				Check: resource.ComposeAggregateTestCheckFunc(append(hosts,
+					resource.TestCheckResourceAttr(addr, "regions.0.id", "global"),
+					resource.TestCheckResourceAttr(addr, "regions.0.hosts_projects", "false"),
+				)...),
 			},
 		},
 	})
+}
+
+// landscapeRegions are the regions the run knows host projects, sorted: the
+// run's region, and ACC_REAL_OTHER_REGION when a real-API run names it. A
+// real landscape can host projects in more regions than these.
+func landscapeRegions() []string {
+	rs := []string{accRegion}
+	if other := realOr(realOtherRegion, ""); other != "" && other != accRegion {
+		rs = append(rs, other)
+	}
+	slices.Sort(rs)
+	return rs
+}
+
+// checkRegionHostsProjects checks that the regions data source at addr lists
+// region in ids and project_region_ids, with hosts_projects true.
+func checkRegionHostsProjects(addr, region string) resource.TestCheckFunc {
+	return resource.ComposeAggregateTestCheckFunc(
+		resource.TestCheckTypeSetElemAttr(addr, "ids.*", region),
+		resource.TestCheckTypeSetElemAttr(addr, "project_region_ids.*", region),
+		resource.TestCheckTypeSetElemNestedAttrs(addr, "regions.*", map[string]string{
+			"id": region, "hosts_projects": "true",
+		}),
+	)
 }

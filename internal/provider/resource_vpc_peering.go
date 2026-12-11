@@ -592,7 +592,6 @@ func (r *vpcPeeringResource) waitForSettled(ctx context.Context, target clusterT
 	return vpcPeeringStates.awaitSettled(ctx, r.meta.Wait, "this side of the peering to be applied", r.reader(target, vpc, id))
 }
 
-// reader reads this side of the peering for a wait.
 func (r *vpcPeeringResource) reader(target clusterTarget, vpc, id string) stateRead[k0rdent.VPCPeering] {
 	return func(ctx context.Context) (*k0rdent.VPCPeering, *http.Response, []byte, error) {
 		got, err := r.meta.Client.GetVPCPeeringWithResponse(ctx, target.region, target.project, vpc, id)

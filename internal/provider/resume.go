@@ -55,7 +55,6 @@ const creatingState = "creating"
 // the users the nodes are made with, which a resume doesn't change.
 var keptThroughResume = map[string]bool{"id": true, "region": true, "project": true, "ssh_access": true}
 
-// priorState is prior state's `state`, or "" when it holds none.
 func priorState(ctx context.Context, state tfsdk.State) string {
 	var prior types.String
 	if state.Raw.IsNull() || state.GetAttribute(ctx, path.Root("state"), &prior).HasError() {
@@ -360,8 +359,6 @@ func removedBlockAdvice(kind, resourceName string) string {
 		"shows that before anything happens. This needs Terraform 1.7 or later.", kind, addressHint(resourceName), kind)
 }
 
-// deleteRefusedAdvice opens the advice on a delete the platform ended without
-// deleting the object.
 const deleteRefusedAdvice = "The platform ended this delete without deleting it"
 
 // addDeleteWaitError reports a delete whose wait failed. When it stopped with

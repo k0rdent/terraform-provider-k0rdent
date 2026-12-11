@@ -124,12 +124,13 @@ var (
 // surface overrides it.
 var inputClasses = map[attrRef]inputClass{
 	// The provider block.
-	{"provider", "", "default_tags"}:      free,
-	{"provider", "", "endpoint"}:          free,
-	{"provider", "", "operation_timeout"}: free,
-	{"provider", "", "poll_interval"}:     free,
-	{"provider", "", "project"}:           read("projects"),
-	{"provider", "", "region"}:            read("regions"),
+	{"provider", "", "default_tags"}:             free,
+	{"provider", "", "endpoint"}:                 free,
+	{"provider", "", "operation_timeout"}:        free,
+	{"provider", "", "poll_interval"}:            free,
+	{"provider", "", "delete_nonempty_projects"}: free,
+	{"provider", "", "project"}:                  read("projects"),
+	{"provider", "", "region"}:                   read("regions"),
 
 	// Every surface that takes a scope override.
 	{"resource", "", "project"}:           read("projects"),

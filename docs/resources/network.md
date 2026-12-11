@@ -40,13 +40,14 @@ resource "k0rdent_network" "training" {
     mtu          = 9000
     dns_servers  = ["10.0.0.2", "10.0.0.3"]
 
-    # "auto" lets the platform pick. The chosen id is in `vlan_id_resolved`.
+    # "auto" lets the platform pick. The API doesn't report the id it picks,
+    # so `vlan_id_resolved` reads "auto" too.
     vlan_id = "auto"
   }
 }
 
-# An InfiniBand fabric. Without `pkey`, the platform picks one and reports it
-# in `pkey_allocated`.
+# An InfiniBand fabric. Without `pkey`, the platform may pick one, but it
+# doesn't report it, so `pkey_allocated` stays null.
 resource "k0rdent_network" "gpu_interconnect" {
   id = "gpu-interconnect"
 
@@ -101,11 +102,11 @@ Optional:
 - `dhcp_enabled` (Boolean) Whether DHCP serves addresses on this network. When the platform reports no value, as for a network created without one, state holds `false`, the fabric's default. Defaults to `false`.
 - `dns_servers` (List of String) Resolver addresses, in order. A List rather than a Set because resolver order is significant.
 - `mtu` (Number) Maximum transmission unit. The platform applies its own when unset. **Constraints:** Value must be between 68 and 65535.
-- `vlan_id` (String) VLAN id as a string, e.g. `"100"`, or `"auto"` to let the platform allocate one. See `vlan_id_resolved` for what it chose. **Constraints:** Must be "auto" or a VLAN number from 1 to 9999 with no leading zero.
+- `vlan_id` (String) VLAN id as a string, e.g. `"100"`, or `"auto"` to let the platform allocate one. The API doesn't report the id it allocates. **Constraints:** Must be "auto" or a VLAN number from 1 to 9999 with no leading zero.
 
 Read-Only:
 
-- `vlan_id_resolved` (String) The VLAN id the platform actually assigned. Equal to `vlan_id` unless that was `"auto"`.
+- `vlan_id_resolved` (String) The VLAN id the platform reports. It reads `"auto"` when `vlan_id` is `"auto"`, because the API reports the id as configured.
 
 
 <a id="nestedatt--infiniband"></a>
@@ -116,11 +117,11 @@ Optional:
 - `index0` (Boolean) Store the PKey at index 0. Unset, the provider sends no value. When the platform reports no value, state holds `false`, the fabric's default.
 - `ip_over_ib` (Boolean) Whether the partition takes part in IP-over-InfiniBand multicast. Unset, the provider sends no value and the fabric applies its own default, which is on for a UFM fabric. When the platform reports no value, state holds null.
 - `partition` (String) Name of an operator-defined InfiniBand Partition in the region. Required on the `nico` backend. The contract does not gate by backend, so the server decides and this attribute cannot. **Known gap.** No operation in the contract lists partitions, so the name comes from the operator. The [hardcoded values](../guides/hardcoded-values.md) guide names the side that has to change. **Constraints:** String length must be at least 1.
-- `pkey` (String) Partition key in hex, e.g. `0x1234`. Omitted, the platform may allocate one. The `nico` backend ignores it and uses the partition name. See `pkey_allocated`. An import cannot recover the requested value, so the first apply after one records the configured value without replacing the network. **Constraints:** Must be 0x and hex digits, such as 0x1234.
+- `pkey` (String) Partition key in hex, e.g. `0x1234`. The `nico` backend ignores it and uses the partition name. See `pkey_allocated`. An import cannot recover the requested value, so when the platform reports a PKey, the first apply after one records the configured value without replacing the network. **Constraints:** Must be 0x and hex digits, such as 0x1234.
 
 Read-Only:
 
-- `pkey_allocated` (String) The PKey the platform reports, whether it was asked for or allocated.
+- `pkey_allocated` (String) The PKey the platform reports. Null when `pkey` isn't set, because the API doesn't report a PKey it allocates.
 
 
 <a id="nestedatt--nvlink"></a>

@@ -17,10 +17,6 @@ import (
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent"
 )
 
-// v1.3.0-dev.4 lets a cluster declare a storage ceiling, charged against the
-// storage_gib quota. It can be raised and never lowered: a lower value is a
-// 422. These pin how the cluster resource plans, sends and reads it.
-
 func withCeiling(v map[string]tftypes.Value, gib int) map[string]tftypes.Value {
 	v[nameStorageCeilingGiB] = tftypes.NewValue(tftypes.Number, gib)
 	return v

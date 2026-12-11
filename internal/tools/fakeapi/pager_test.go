@@ -146,13 +146,13 @@ func TestTheOneRowOffsetRoutes(t *testing.T) {
 	}
 }
 
-// The instance list refuses an offset and a page over 200 with a 422, and
-// reads a token it didn't issue as a 400. The VPC list reads either kind of
+// The instance list takes an offset, refuses a page over 200 on either style
+// with a 422, and reads a token it didn't issue as a 400. The VPC list reads either kind of
 // junk as the start.
 func TestTheRefusingAndTheLenientCursors(t *testing.T) {
 	rows := []any{map[string]any{"id": "a"}, map[string]any{"id": "b"}}
 	for query, want := range map[string]int{
-		"offset=0": 422, "limit=1": 422, "pageSize=201": 422, "pageSize=-1": 422,
+		"offset=0": 200, "limit=1": 200, "limit=201": 422, "pageSize=201": 422, "pageSize=-1": 422,
 		"pageSize=200": 200, "pageSize=0": 200, "pageToken=x": 400, "pageToken=9": 400,
 	} {
 		if code, out := servePage(t, instanceList, rows, query); code != want {

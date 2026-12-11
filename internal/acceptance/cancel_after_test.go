@@ -38,7 +38,7 @@ resource %q "test" {
 `, clusterType, name, clusterTypeRef, version, markers, workers)
 }
 
-const clusterTypeV2ID = "22222222-2222-2222-2222-222222222222"
+var clusterTypeV2ID = accClusterTypeV2ID
 
 // cancelAfterTimeout applies config, which has to time out, then cancels what
 // it left running with the action, and the cluster settles settled. Every

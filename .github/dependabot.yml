@@ -9,6 +9,10 @@ updates:
     directory: /
     schedule:
       interval: weekly
+    # A release is a week old before it's proposed, so one that's pulled
+    # for being compromised is gone by then. Security updates don't wait.
+    cooldown:
+      default-days: 7
     labels: [dependencies, no-changelog-needed]
     groups:
       # HashiCorp's terraform-plugin-* modules in one pull request rather
@@ -20,4 +24,8 @@ updates:
     directory: /
     schedule:
       interval: weekly
+    # A release is a week old before it's proposed, so one that's pulled
+    # for being compromised is gone by then. Security updates don't wait.
+    cooldown:
+      default-days: 7
     labels: [dependencies, no-changelog-needed]

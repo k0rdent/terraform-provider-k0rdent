@@ -40,7 +40,6 @@ import (
 // with no change, and this goes through exactly the code they test, rather
 // than a second mapping from a list row that could drift from Read.
 
-// listedObject is one object a list found.
 type listedObject struct {
 	// identity is the managed resource's identity, every attribute set.
 	identity map[string]string
@@ -178,11 +177,9 @@ func limitReached(limit int64, left int) diag.Diagnostics {
 	return diags
 }
 
-// resultOutcome is what became of one object found.
 type resultOutcome int
 
 const (
-	// resultFound is a result to show.
 	resultFound resultOutcome = iota
 	// resultGone is an object deleted between the list and its read. An
 	// import of it would fail, so it's left out without a word.
@@ -192,7 +189,6 @@ const (
 	resultUnread
 )
 
-// result builds one object's result.
 func (l *listResource) result(ctx context.Context, req list.ListRequest, obj listedObject) (list.ListResult, resultOutcome) {
 	result := req.NewListResult(ctx)
 	result.DisplayName = obj.display

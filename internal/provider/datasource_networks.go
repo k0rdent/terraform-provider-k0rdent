@@ -103,9 +103,7 @@ func (d *networksDataSource) Schema(_ context.Context, _ datasource.SchemaReques
 			"tags":               tagsFilterAttribute("networks"),
 			"display_name_regex": displayNameRegexAttribute("networks"),
 			"state":              stateFilterAttribute("networks", "state", networkStatesFilter, false),
-			// A List because a catalog has to be indexable and a Set is not.
-			// The contract promises no order for any list operation, so Read sorts
-			// before writing to state.
+			// See ADR 0006.
 			"networks": schema.ListNestedAttribute{
 				Computed: true,
 				MarkdownDescription: "The networks, sorted by `id`, which is the network's name. " +
@@ -201,8 +199,7 @@ func (d *networksDataSource) Read(ctx context.Context, req datasource.ReadReques
 		data.Networks = append(data.Networks, entry)
 	}
 
-	// A fixed order, so that a dependent resource reading `networks[i]` gets the
-	// same network on every read: the list operation defines no order of its own.
+	// See ADR 0006.
 	sort.SliceStable(data.Networks, func(i, j int) bool {
 		return data.Networks[i].ID.ValueString() < data.Networks[j].ID.ValueString()
 	})
@@ -243,7 +240,7 @@ func (d *subnetsDataSource) Schema(_ context.Context, _ datasource.SchemaRequest
 			"tags":               tagsFilterAttribute("subnets"),
 			"display_name_regex": displayNameRegexAttribute("subnets"),
 			"state":              stateFilterAttribute("subnets", "state", subnetStatesFilter, false),
-			// A List for the same reason as every other catalog here.
+			// See ADR 0006.
 			"subnets": schema.ListNestedAttribute{
 				Computed: true,
 				MarkdownDescription: "The subnets, sorted by `id`, which is the subnet's name. " +

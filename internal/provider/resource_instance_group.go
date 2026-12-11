@@ -797,7 +797,6 @@ func logScaleRetry(ctx context.Context, id string, attempt int, refusal *k0rdent
 	})
 }
 
-// scaleOutcome is what scaleOnce learned on the way to failing.
 type scaleOutcome struct {
 	blocked     string // the state of a group whose conflict waiting cannot clear
 	timedOut    bool   // the timeout ran out while the platform kept refusing
@@ -1024,7 +1023,6 @@ func (r *instanceGroupResource) read(ctx context.Context, target clusterTarget, 
 		out.VPC = holdVPCThroughTeardown(r.meta, target, instanceGroupStates.releasedInputs(*got), out.VPC, prior.VPC)
 	}
 	if !diags.HasError() && prior.ClusterType.IsNull() {
-		// An import: see importedClusterTypeRef.
 		out.ClusterType = importedClusterTypeRef(ctx, r.meta, target.region, out.ClusterType)
 	}
 	out.uid = uidOf(got.Uid)

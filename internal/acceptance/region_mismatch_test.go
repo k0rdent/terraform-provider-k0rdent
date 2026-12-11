@@ -10,21 +10,22 @@ import (
 
 // v1.3.0-dev.4 locks a project to one region, and refuses every
 // project-scoped request in another with a 409 PROJECT_REGION_MISMATCH that
-// doesn't name the project's region. The seeded project `demo` is in
-// us-texas-1.
+// doesn't name the project's region. The tests ask for `demo`, in us-texas-1,
+// or for a landscape's project in another region, in the run's own.
 
 // A create the provider can tell is in the wrong region stops at plan, naming
 // the project's region.
 func TestAccACreateInAnotherRegionThanItsProjectStopsAtPlan(t *testing.T) {
 	t.Parallel()
+	asked, project, home := regionMismatch()
 	accTest(t, resource.TestCase{
 		ProtoV6ProviderFactories: protoV6,
 		Steps: []resource.TestStep{{
 			Config: fmt.Sprintf(`
 resource %q "test" {
   id      = "acc-wrong-region"
-  region  = "eu-west-1"
-  project = "`+accProject+`"
+  region  = "`+asked+`"
+  project = "`+project+`"
   evpn = {
     service_type = "l3vpn"
     vlan_id      = "auto"
@@ -32,7 +33,7 @@ resource %q "test" {
 }
 `, networkType),
 			PlanOnly:    true,
-			ExpectError: regexp.MustCompile(`(?s)isn't its project's.*"` + accProject + `" is in region "` + accRegion + `"`),
+			ExpectError: regexp.MustCompile(`(?s)isn't its project's.*"` + project + `" is in region "` + home + `"`),
 		}},
 	})
 }
@@ -41,16 +42,17 @@ resource %q "test" {
 // project is in and what to set.
 func TestAccARegionMismatchNamesTheProjectsRegion(t *testing.T) {
 	t.Parallel()
+	asked, project, home := regionMismatch()
 	accTest(t, resource.TestCase{
 		ProtoV6ProviderFactories: protoV6,
 		Steps: []resource.TestStep{{
 			Config: fmt.Sprintf(`
 data %q "elsewhere" {
-  region  = "eu-west-1"
-  project = "`+accProject+`"
+  region  = "`+asked+`"
+  project = "`+project+`"
 }
 `, networksType),
-			ExpectError: regexp.MustCompile(`(?s)PROJECT_REGION_MISMATCH.*"` + accProject + `" is in region "` + accRegion + `".*set\s+` + "`region`"),
+			ExpectError: regexp.MustCompile(`(?s)PROJECT_REGION_MISMATCH.*"` + project + `" is in region "` + home + `".*set\s+` + "`region`"),
 		}},
 	})
 }

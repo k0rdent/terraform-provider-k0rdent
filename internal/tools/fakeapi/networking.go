@@ -31,7 +31,7 @@ type fakeNetwork struct {
 	mtu         *int
 	dhcpEnabled *bool
 	dnsServers  *[]string
-	vlanID      string // as resolved, never "auto"
+	vlanID      string // as written, "auto" included
 
 	// InfiniBand
 	partition string
@@ -328,14 +328,12 @@ func (s *state) createNetwork(w http.ResponseWriter, r *http.Request) {
 	switch body.Type {
 	case "evpn":
 		n.serviceType = body.Evpn.Type
-		// ASSUMPTION: `vlan.id = "auto"` is **resolved to a concrete id** on
-		// write and never echoed back as "auto". The contract says `auto` lets
-		// the platform pick and says nothing about what a later read returns,
-		// and of the two readings this is the one that breaks a provider: a
-		// provider that writes the response into the same attribute the user
-		// configured proposes replacing the network on every subsequent plan.
-		n.vlanID = "4001"
-		if body.Vlan != nil && body.Vlan.ID != nil && *body.Vlan.ID != "auto" {
+		// vlan.id reads back as it was written, "auto" included. The API's
+		// network-create workflow reports only the network's id and status,
+		// so nothing writes an allocated VLAN back to the network, and a
+		// real-API run reads "auto" once the network is active.
+		n.vlanID = "auto"
+		if body.Vlan != nil && body.Vlan.ID != nil {
 			n.vlanID = *body.Vlan.ID
 		}
 	case "infiniband":
@@ -345,11 +343,13 @@ func (s *state) createNetwork(w http.ResponseWriter, r *http.Request) {
 			}
 			n.index0, n.ipOverIB = body.Infiniband.Index0, body.Infiniband.IPOverIB
 		}
-		// ASSUMPTION: an omitted PKey is allocated by the platform, and a
-		// supplied one is ignored in favour of the partition's own. The
-		// contract states both behaviours, UFO allocating and NICo ignoring, so
-		// a fake that echoed the request would model neither backend.
-		n.pkey = "0x8001"
+		// The PKey reads back as it was written, and an omitted one stays
+		// omitted. The contract says the platform "may" allocate one, but the
+		// network-create workflow reports only the id and status, so nothing
+		// writes an allocated PKey back to the network.
+		if body.Infiniband != nil && body.Infiniband.Pkey != nil {
+			n.pkey = *body.Infiniband.Pkey
+		}
 	case "nvlink":
 		if body.Nvlink != nil && body.Nvlink.Partition != nil {
 			n.partition = *body.Nvlink.Partition

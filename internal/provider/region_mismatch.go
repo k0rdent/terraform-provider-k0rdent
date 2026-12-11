@@ -87,13 +87,10 @@ func (t *regionMismatchTransport) annotate(req *http.Request, resp *http.Respons
 	return resp
 }
 
-// failingReader answers every read with err.
 type failingReader struct{ err error }
 
 func (r failingReader) Read([]byte) (int, error) { return 0, r.err }
 
-// regionMismatchAdvice is the paragraph apiErrorDetail adds to a refusal
-// with that reason, or "" for any other.
 func regionMismatchAdvice(apiErr *k0rdent.APIError) string {
 	if apiErr.Header == nil || apiErr.Header.Get(mismatchProjectHeader) == "" {
 		return ""

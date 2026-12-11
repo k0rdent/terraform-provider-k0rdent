@@ -481,8 +481,6 @@ func (r *webhookSubscriptionResource) Update(ctx context.Context, req resource.U
 	resp.Diagnostics.Append(resp.State.Set(ctx, &out)...)
 }
 
-// rotatedElsewhere is whether the platform's secret_version moved past the
-// one state last held.
 func rotatedElsewhere(prior, now types.Int64) bool {
 	return !prior.IsNull() && !prior.IsUnknown() && !now.IsNull() && now.ValueInt64() > prior.ValueInt64()
 }

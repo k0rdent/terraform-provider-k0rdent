@@ -29,15 +29,15 @@ func testClusterPriorState() clusterModel {
 	}
 }
 
-// Six of Cluster's nine required properties arrive as Go pointers because they
-// are also `readOnly`, so the contract's presence guarantee is not expressible
-// in the generated client and a nil is a contract violation the client accepts
-// silently. The obligation that creates is one nil branch per
-// field, and the failure mode if it is missed is a panic inside somebody's
+// Seven of Cluster's eleven required properties arrive as Go pointers because
+// they're also `readOnly`, so the contract's presence guarantee isn't
+// expressible in the generated client and a nil is a contract violation the
+// client accepts silently. The obligation that creates is one nil branch per
+// field, and the failure mode if it's missed is a panic inside somebody's
 // `terraform apply`.
 //
-// This maps the emptiest Cluster the generated type permits: every pointer nil,
-// every slice nil, only the three required non-readOnly fields present.
+// This maps the emptiest Cluster the generated type permits: every pointer,
+// slice and map nil, and only the required `id` set.
 func TestClusterStateFromSurvivesAnAllNilCluster(t *testing.T) {
 	t.Parallel()
 
@@ -194,7 +194,6 @@ func TestClusterStateFromKeepsAnEmptyTagMapThatThePlatformOmitted(t *testing.T) 
 		t.Errorf("tags has %d entries, want 0", n)
 	}
 
-	// The other direction: nothing configured, nothing returned, stays null.
 	got, _ = clusterStateFrom(context.Background(), k0rdent.Cluster{Id: "tf-demo"}, testClusterPriorState(), defaultTags{})
 	if !got.Tags.IsNull() {
 		t.Errorf("tags = %v, want null when neither side has any", got.Tags)

@@ -27,10 +27,10 @@ var (
 	webhookDeliveriesDataType = provider.ResourceName("webhook_deliveries")
 )
 
-// webhookSecretPrefix starts every signing secret this suite configures. Gate
-// S4 searches the trace log and the fake's log for it, and every test here
-// searches the state for the whole secret, so a secret that reached either is
-// a failure rather than something nobody looked for.
+// webhookSecretPrefix starts each signing secret passed as a variable. The
+// sha256 secrets webhookConfigFixedSecret derives have no prefix. Gate S4
+// searches the trace log and the fake's log for the prefix, and the tests that
+// call checkNoSecretInState search state for the whole secret.
 const webhookSecretPrefix = "acc-whsec-"
 
 // webhookSecret is a signing secret of the length the contract asks for, at
