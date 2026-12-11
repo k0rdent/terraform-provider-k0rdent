@@ -10,6 +10,7 @@ import (
 	"regexp"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/hashicorp/terraform-plugin-testing/helper/resource"
 	"github.com/hashicorp/terraform-plugin-testing/plancheck"
@@ -162,12 +163,12 @@ func vpcBindingConfig(cluster, group string, attach bool) string {
 	}
 	return vpcOwnerConfig(cluster) + securityGroupConfig(group, false) + fmt.Sprintf(`
 resource %q "test" {
-  vpc             = "vpc-%s"
+  vpc             = %s.test.vpc
   security_groups = %s
 
   depends_on = [%s.test]
 }
-`, vpcBindingType, cluster, groups, clusterType)
+`, vpcBindingType, clusterType, groups, clusterType)
 }
 
 // The empty list is the case worth testing. It does not clear the binding, it
@@ -188,7 +189,7 @@ func TestAccVPCSecurityGroupsEmptyMeansDefault(t *testing.T) {
 			{
 				Config: vpcBindingConfig(cluster, group, true),
 				Check: resource.ComposeAggregateTestCheckFunc(
-					resource.TestCheckResourceAttr(vpcBindingAddr, "vpc", "vpc-"+cluster),
+					resource.TestCheckResourceAttrPair(vpcBindingAddr, "vpc", clusterAddr, "vpc"),
 					resource.TestCheckResourceAttr(vpcBindingAddr, "security_groups.0", group),
 					resource.TestCheckResourceAttr(vpcBindingAddr, "attached.0", group),
 					resource.TestCheckResourceAttr(vpcBindingAddr, "state", "active"),
@@ -203,7 +204,7 @@ func TestAccVPCSecurityGroupsEmptyMeansDefault(t *testing.T) {
 				Check: resource.ComposeAggregateTestCheckFunc(
 					resource.TestCheckResourceAttr(vpcBindingAddr, "security_groups.#", "0"),
 					// Not empty. The default came back, explicitly.
-					resource.TestCheckResourceAttrWith(vpcBindingAddr, "attached.0", isDefaultGroupOf(project, "vpc-"+cluster)),
+					resource.TestCheckResourceAttrWith(vpcBindingAddr, "attached.0", isDefaultGroupOfCluster(project, cluster)),
 				),
 			},
 			{
@@ -211,10 +212,13 @@ func TestAccVPCSecurityGroupsEmptyMeansDefault(t *testing.T) {
 				PlanOnly: true,
 			},
 			{
-				Config:            vpcBindingConfig(cluster, group, false),
-				ResourceName:      vpcBindingAddr,
-				ImportState:       true,
-				ImportStateId:     accRegion + "/" + project + "/vpc-" + cluster,
+				Config:       vpcBindingConfig(cluster, group, false),
+				ResourceName: vpcBindingAddr,
+				ImportState:  true,
+				ImportStateIdFunc: func(*terraform.State) (string, error) {
+					vpc, err := clusterVPC(project, cluster)
+					return accRegion + "/" + project + "/" + vpc, err
+				},
 				ImportStateVerify: true,
 				// The binding has no id attribute. It is named by its VPC.
 				// Nothing is ignored: a binding holding only the VPC's default
@@ -228,7 +232,13 @@ func TestAccVPCSecurityGroupsEmptyMeansDefault(t *testing.T) {
 				// CheckDestroy runs after the cluster has gone too, and the VPC
 				// goes with it.
 				Config: clusterConfig(cluster, 1),
-				Check:  checkVPCCarriesOnlyDefault(project, "vpc-"+cluster),
+				Check: func(s *terraform.State) error {
+					vpc, err := clusterVPC(project, cluster)
+					if err != nil {
+						return err
+					}
+					return checkVPCCarriesOnlyDefault(project, vpc)(s)
+				},
 			},
 		}),
 	})
@@ -258,7 +268,7 @@ func TestAccVPCSecurityGroupsDetectsOutOfBandChange(t *testing.T) {
 			},
 			{
 				PreConfig: func() {
-					if err := setVPCGroupsOutOfBand(t, project, "vpc-"+cluster, []string{}); err != nil {
+					if err := setClusterVPCGroupsOutOfBand(t, project, cluster, []string{}); err != nil {
 						t.Fatalf("could not change the binding out of band: %v", err)
 					}
 				},
@@ -319,7 +329,16 @@ func setVPCGroupsOutOfBand(t *testing.T, project, vpc string, groups []string) e
 // as the contract does, and it settles a VPC by being read, so a test that
 // went straight on would race its own out-of-band write.
 func awaitVPCSettled(project, vpc string) error {
-	for range 20 {
+	// A real VPC renders in its own time, so a real-API run waits for it,
+	// five minutes at most.
+	tries := 20
+	if realAPI {
+		tries = 100
+	}
+	for range tries {
+		if realAPI {
+			time.Sleep(3 * time.Second)
+		}
 		status, body, err := readFake(vpcAPIPath(project, vpc))
 		if err != nil {
 			return err
@@ -373,7 +392,7 @@ func TestAccVPCSecurityGroupsEmptyStillReportsDrift(t *testing.T) {
 	const cluster, group = "acc-bind-quiet", "acc-bind-quiet-filter"
 	project := ownProject(t, "acc-bind-quiet-drift")
 	attach := func() {
-		if err := setVPCGroupsOutOfBand(t, project, "vpc-"+cluster, []string{group}); err != nil {
+		if err := setClusterVPCGroupsOutOfBand(t, project, cluster, []string{group}); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -390,7 +409,7 @@ func TestAccVPCSecurityGroupsEmptyStillReportsDrift(t *testing.T) {
 			{Config: vpcBindingConfig(cluster, group, false), PlanOnly: true, ExpectNonEmptyPlan: true},
 			{
 				Config: vpcBindingConfig(cluster, group, false),
-				Check:  resource.TestCheckResourceAttrWith(vpcBindingAddr, "attached.0", isDefaultGroupOf(project, "vpc-"+cluster)),
+				Check:  resource.TestCheckResourceAttrWith(vpcBindingAddr, "attached.0", isDefaultGroupOfCluster(project, cluster)),
 			},
 			{Config: vpcBindingConfig(cluster, group, false), PlanOnly: true},
 		}),
@@ -502,7 +521,7 @@ resource "terraform_data" "rev" {
 }
 
 resource %q "test" {
-  vpc             = "vpc-%s"
+  vpc             = %s.test.vpc
   security_groups = [%q]
 
   depends_on = [%s.test, %s.test, %s.second]
@@ -512,7 +531,7 @@ resource %q "test" {
     replace_triggered_by  = [terraform_data.rev]
   }
 }
-`, rev, vpcBindingType, cluster, attach, clusterType, securityGroupType, securityGroupType)
+`, rev, vpcBindingType, clusterType, attach, clusterType, securityGroupType, securityGroupType)
 }
 
 // A replacement with create_before_destroy on the same VPC writes the new
@@ -524,7 +543,6 @@ resource %q "test" {
 func TestAccVPCSecurityGroupsReplacedBeforeDestroyKeepsTheNewBinding(t *testing.T) {
 	t.Parallel()
 	const cluster, first, second = "acc-cbd-owner", "acc-cbd-first", "acc-cbd-second"
-	vpc := "vpc-" + cluster
 	project := ownProject(t, "acc-bind-cbd")
 	replaced := resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{
 		plancheck.ExpectResourceAction(vpcBindingAddr, plancheck.ResourceActionCreateBeforeDestroy),
@@ -536,14 +554,14 @@ func TestAccVPCSecurityGroupsReplacedBeforeDestroyKeepsTheNewBinding(t *testing.
 		Steps: stepsInProject(project, []resource.TestStep{
 			{
 				Config: vpcBindingReplacedConfig(cluster, first, second, first, "1"),
-				Check:  checkVPCHolds(project, vpc, first),
+				Check:  checkClusterVPCHolds(project, cluster, first),
 			},
 			{
 				// Other groups.
 				Config:           vpcBindingReplacedConfig(cluster, first, second, second, "2"),
 				ConfigPlanChecks: replaced,
 				Check: resource.ComposeAggregateTestCheckFunc(
-					checkVPCHolds(project, vpc, second),
+					checkClusterVPCHolds(project, cluster, second),
 					resource.TestCheckResourceAttr(vpcBindingAddr, "attached.0", second),
 				),
 			},
@@ -552,16 +570,90 @@ func TestAccVPCSecurityGroupsReplacedBeforeDestroyKeepsTheNewBinding(t *testing.
 				// The same groups, written again by the new instance.
 				Config:           vpcBindingReplacedConfig(cluster, first, second, second, "3"),
 				ConfigPlanChecks: replaced,
-				Check:            checkVPCHolds(project, vpc, second),
+				Check:            checkClusterVPCHolds(project, cluster, second),
 			},
 			{Config: vpcBindingReplacedConfig(cluster, first, second, second, "3"), PlanOnly: true},
 			{
 				// And a plain destroy still hands the VPC back to DEFAULT.
 				Config: clusterConfig(cluster, 1),
-				Check:  checkVPCCarriesOnlyDefault(project, vpc),
+				Check: func(s *terraform.State) error {
+					vpc, err := clusterVPC(project, cluster)
+					if err != nil {
+						return err
+					}
+					return checkVPCCarriesOnlyDefault(project, vpc)(s)
+				},
 			},
 		}),
 	})
+}
+
+// clusterVPC is the id of the VPC a cluster in project owns, found as the
+// provider finds it, by the cluster's uid. The fake names it vpc-<cluster>,
+// and a real API generates one.
+func clusterVPC(project, cluster string) (string, error) {
+	status, body, err := readFake("/v1/regions/" + accRegion + "/projects/" + project + "/compute/clusters/" + cluster)
+	var c struct{ UID string }
+	if err == nil && (status != http.StatusOK || json.Unmarshal(body, &c) != nil || c.UID == "") {
+		err = fmt.Errorf("reading cluster %s answered %d: %s", cluster, status, body)
+	}
+	if err != nil {
+		return "", err
+	}
+	status, body, err = readFake("/v1/regions/" + accRegion + "/projects/" + project + "/networking/vpcs?clusterId=" + c.UID)
+	var page struct{ VPCs []struct{ ID string } }
+	if err == nil && (status != http.StatusOK || json.Unmarshal(body, &page) != nil || len(page.VPCs) == 0) {
+		err = fmt.Errorf("listing cluster %s's VPC answered %d: %s", cluster, status, body)
+	}
+	if err != nil {
+		return "", err
+	}
+	return page.VPCs[0].ID, nil
+}
+
+// isDefaultGroupOfCluster checks an attribute names the default group of the
+// VPC a cluster owns.
+func isDefaultGroupOfCluster(project, cluster string) func(string) error {
+	return func(value string) error {
+		vpc, err := clusterVPC(project, cluster)
+		if err != nil {
+			return err
+		}
+		return isDefaultGroupOf(project, vpc)(value)
+	}
+}
+
+// isUIDOfCluster checks an attribute holds the uid of the VPC a cluster owns.
+func isUIDOfCluster(project, cluster string) func(string) error {
+	return func(value string) error {
+		vpc, err := clusterVPC(project, cluster)
+		if err != nil {
+			return err
+		}
+		return isUIDOf(project, vpc)(value)
+	}
+}
+
+// setClusterVPCGroupsOutOfBand sets the groups of the VPC a cluster owns,
+// through the API.
+func setClusterVPCGroupsOutOfBand(t *testing.T, project, cluster string, groups []string) error {
+	t.Helper()
+	vpc, err := clusterVPC(project, cluster)
+	if err != nil {
+		return err
+	}
+	return setVPCGroupsOutOfBand(t, project, vpc, groups)
+}
+
+// checkClusterVPCHolds is checkVPCHolds on the VPC a cluster owns.
+func checkClusterVPCHolds(project, cluster string, want ...string) resource.TestCheckFunc {
+	return func(s *terraform.State) error {
+		vpc, err := clusterVPC(project, cluster)
+		if err != nil {
+			return err
+		}
+		return checkVPCHolds(project, vpc, want...)(s)
+	}
 }
 
 // checkVPCHolds asks the fake, not Terraform, what the VPC's binding is, in

@@ -2,6 +2,7 @@ package acceptance
 
 import (
 	"fmt"
+	"strconv"
 	"testing"
 
 	"github.com/hashicorp/terraform-plugin-testing/helper/resource"
@@ -63,12 +64,13 @@ resource %q "test" {
 func TestAccCluster(t *testing.T) {
 	t.Parallel()
 	const name = "acc-cluster"
+	start := poolStart(2)
 	accTest(t, resource.TestCase{
 		ProtoV6ProviderFactories: protoV6,
 		CheckDestroy:             checkGone(clusterType, clusterPath),
 		Steps: []resource.TestStep{
 			{
-				Config: clusterConfig(name, 2),
+				Config: clusterConfig(name, start),
 				Check: resource.ComposeAggregateTestCheckFunc(
 					resource.TestCheckResourceAttr(clusterAddr, "id", name),
 					resource.TestCheckResourceAttr(clusterAddr, "state", "active"),
@@ -79,16 +81,16 @@ func TestAccCluster(t *testing.T) {
 				),
 			},
 			{
-				Config:   clusterConfig(name, 2),
+				Config:   clusterConfig(name, start),
 				PlanOnly: true, // the second plan is empty
 			},
 			{
-				Config: clusterConfig(name, 3), // scale in place
+				Config: clusterConfig(name, start+1), // scale in place
 				Check: resource.TestCheckResourceAttr(
-					clusterAddr, "node_pool."+accWorkerPool+".node_count", "3"),
+					clusterAddr, "node_pool."+accWorkerPool+".node_count", strconv.Itoa(start+1)),
 			},
 			{
-				Config:            clusterConfig(name, 3),
+				Config:            clusterConfig(name, start+1),
 				ResourceName:      clusterAddr,
 				ImportState:       true,
 				ImportStateId:     name,
@@ -99,7 +101,7 @@ func TestAccCluster(t *testing.T) {
 				ImportStateVerifyIgnore: []string{"node_pool.%", "node_pool.control-plane"},
 			},
 			{
-				Config:            clusterConfig(name, 3),
+				Config:            clusterConfig(name, start+1),
 				ResourceName:      clusterAddr,
 				ImportState:       true,
 				ImportStateId:     accRegion + "/" + accProject + "/" + name,

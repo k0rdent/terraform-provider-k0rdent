@@ -151,17 +151,12 @@ const (
 	signingCheckJob = "check-signing-key"
 )
 
-var (
-	actionUse      = regexp.MustCompile(`(?m)^[[:space:]]*-?[[:space:]]*uses:[[:space:]]*(\S+)(.*)$`)
-	commitPin      = regexp.MustCompile(`^[^@\s]+@[0-9a-f]{40}$`)
-	versionComment = regexp.MustCompile(`^\s+#\s*v[0-9]+\.[0-9]+\.[0-9]+`)
-)
-
 // validateSigningCheck holds release-signing-check.yml, the one other
 // workflow that gets the signing key, to the release's own rules: dispatched
-// by hand from main, gated by the release-signing environment, its actions
-// pinned, and the key gone from the runner however the check ends. It returns
-// the job that holds the key.
+// by hand from main and gated by the release-signing environment. It returns
+// the job that holds the key. Its action pins, and the key leaving the runner
+// however the check ends, are workflowActionProblems' rules, which cover this
+// file with every other workflow.
 func validateSigningCheck(workflows map[string]string) (string, error) {
 	check, ok := workflows[signingCheck]
 	if !ok {
@@ -200,24 +195,6 @@ func validateSigningCheck(workflows map[string]string) (string, error) {
 	}
 	if !strings.Contains(job, "go run ./internal/tools/release signing-key secret docs/signing-key.asc") {
 		return "", fmt.Errorf("%s doesn't check the key against docs/signing-key.asc", signingCheckJob)
-	}
-	for _, use := range actionUse.FindAllStringSubmatch(check, -1) {
-		if strings.HasPrefix(use[1], "./") {
-			continue
-		}
-		if !commitPin.MatchString(use[1]) || !versionComment.MatchString(use[2]) {
-			return "", fmt.Errorf("%s uses %s, which is not a commit pin with a '# vX.Y.Z' comment", signingCheck, use[1])
-		}
-	}
-	cleanups := []struct{ text, what string }{
-		{`gpgconf --homedir "$RUNNER_TEMP/gnupg" --kill all`, "stop gpg-agent"},
-		{`rm -rf "$RUNNER_TEMP/gnupg"`, "remove the keyring"},
-		{`rm -f "$RUNNER_TEMP/gpg-passphrase"`, "remove the passphrase file"},
-	}
-	for _, cleanup := range cleanups {
-		if !alwaysStepRuns(job, cleanup.text) {
-			return "", fmt.Errorf("%s doesn't %s in an if: always() step", signingCheckJob, cleanup.what)
-		}
 	}
 	return job, nil
 }
@@ -264,17 +241,6 @@ func workflowTriggers(workflow string) ([]string, error) {
 		return nil, fmt.Errorf("workflow on: is not an event, a list or a mapping")
 	}
 	return triggers, nil
-}
-
-// alwaysStepRuns reports whether job has a step marked if: always() that
-// runs text.
-func alwaysStepRuns(job, text string) bool {
-	for _, step := range strings.Split(job, "\n      - ")[1:] {
-		if strings.Contains(step, "if: always()") && strings.Contains(step, text) {
-			return true
-		}
-	}
-	return false
 }
 
 func workflowSecretReferences(workflow string) []workflowSecretReference {
@@ -483,38 +449,6 @@ func TestProtectedReleaseSigningRejectsSecurityRegressions(t *testing.T) {
 					workflows["release-signing-check.yml"], "  workflow_dispatch:\n", "  workflow_dispatch:\n  pull_request:\n", 1)
 			},
 			want: "must only be dispatched",
-		},
-		{
-			name: "signing check action on a tag",
-			mutate: func(workflows map[string]string) {
-				workflows["release-signing-check.yml"] = regexp.MustCompile(`actions/checkout@[0-9a-f]{40}\s+# v[0-9.]+`).
-					ReplaceAllString(workflows["release-signing-check.yml"], "actions/checkout@v7")
-			},
-			want: "uses actions/checkout@v7, which is not a commit pin",
-		},
-		{
-			name: "signing check keeps its keyring",
-			mutate: func(workflows map[string]string) {
-				workflows["release-signing-check.yml"] = strings.Replace(
-					workflows["release-signing-check.yml"], `rm -rf "$RUNNER_TEMP/gnupg"`, "true", 1)
-			},
-			want: "doesn't remove the keyring in an if: always() step",
-		},
-		{
-			name: "signing check cleans up only on success",
-			mutate: func(workflows map[string]string) {
-				workflows["release-signing-check.yml"] = strings.Replace(
-					workflows["release-signing-check.yml"], "- name: Remove the signing keyring\n        if: always()", "- name: Remove the signing keyring\n        if: success()", 1)
-			},
-			want: "doesn't stop gpg-agent in an if: always() step",
-		},
-		{
-			name: "signing check keeps the passphrase file",
-			mutate: func(workflows map[string]string) {
-				workflows["release-signing-check.yml"] = strings.Replace(
-					workflows["release-signing-check.yml"], `rm -f "$RUNNER_TEMP/gpg-passphrase"`, "true", 1)
-			},
-			want: "doesn't remove the passphrase file in an if: always() step",
 		},
 		{
 			name: "signing check against no committed key",

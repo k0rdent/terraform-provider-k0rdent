@@ -44,9 +44,11 @@ const (
 // repository holds. A build cache added by mistake is tens of thousands of
 // small files, which no per-file size cap catches, so this counts files and
 // total bytes. Sizes come from the object store rather than from disk, so it
-// measures what is committed and not what's lying in the working tree. Large
-// single files, archives and build output are refused at push by the
-// repository ruleset, and trackedIgnored owns the .gitignore rule.
+// measures what is committed and not what's lying in the working tree.
+// trackedIgnored refuses the build output and caches .gitignore names. Nothing
+// here refuses a single large file or an archive under the total-bytes limit.
+// The repository's push ruleset for them is disabled, so only GitHub's own
+// 100 MB file limit applies at push.
 func hygieneProblems(t *testing.T, dir string, maxFiles, maxBytes int64) []string {
 	t.Helper()
 	var files, total int64

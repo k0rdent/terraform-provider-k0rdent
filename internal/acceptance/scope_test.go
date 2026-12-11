@@ -32,6 +32,9 @@ func ownProject(t *testing.T, id string) string {
 		t.Fatalf("making the project %s: %v", id, err)
 	}
 	t.Cleanup(func() {
+		if realAPI && !emptyProject(t, id) {
+			return
+		}
 		path := projectPath(map[string]string{"organization_id": accOrg, "id": id})
 		if status, body, err := callFake(http.MethodDelete, path); err != nil || status/100 != 2 {
 			t.Errorf("deleting the project %s answered %d: %v %s", id, status, err, body)
@@ -51,6 +54,70 @@ func ownProject(t *testing.T, id string) string {
 		t.Errorf("the project %s is still there after its delete", id)
 	})
 	return id
+}
+
+// projectCollections are the lists a test can leave an object in.
+var projectCollections = []string{
+	"compute/instance-groups", "compute/clusters", "networking/vpcs",
+	"networking/networks", "networking/security-groups", "storage/file-stores",
+}
+
+// emptyProject deletes what a test left in its own project, fails the test
+// naming it, and says whether the project is empty. A real API keeps a deleted
+// project's objects under its id, so the project made again by the next run
+// gets them back, and the stack check, which lists projects that exist, cannot
+// see them. So a project that still holds something is kept, where the stack
+// check names it.
+func emptyProject(t *testing.T, id string) bool {
+	t.Helper()
+	base := "/v1/regions/" + accRegion + "/projects/" + id + "/"
+	left := func() []string {
+		var paths []string
+		for _, c := range projectCollections {
+			status, body, err := readFake(base + c)
+			if err != nil || status != http.StatusOK {
+				continue
+			}
+			var lists map[string]json.RawMessage
+			if json.Unmarshal(body, &lists) != nil {
+				continue
+			}
+			for _, raw := range lists {
+				var items []struct {
+					ID string `json:"id"`
+				}
+				if json.Unmarshal(raw, &items) == nil {
+					for _, it := range items {
+						if it.ID != "" {
+							paths = append(paths, base+c+"/"+it.ID)
+						}
+					}
+				}
+			}
+		}
+		return paths
+	}
+	found := left()
+	if len(found) == 0 {
+		return true
+	}
+	t.Errorf("the project %s still held %s when the test ended; deleting them", id, strings.Join(found, ", "))
+	// An object still being made refuses its delete with 409 until it
+	// settles, so each round deletes what is still listed.
+	var last string
+	for range 120 {
+		for _, p := range found {
+			if status, body, err := callFake(http.MethodDelete, p); err != nil || status/100 != 2 {
+				last = fmt.Sprintf("; deleting %s last answered %d: %v %s", p, status, err, body)
+			}
+		}
+		time.Sleep(5 * time.Second)
+		if found = left(); len(found) == 0 {
+			return true
+		}
+	}
+	t.Errorf("the project %s is kept: it still holds %s%s", id, strings.Join(found, ", "), last)
+	return false
 }
 
 // inProject is config with a provider block that puts it in project.

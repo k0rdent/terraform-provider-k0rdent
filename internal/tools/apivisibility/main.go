@@ -28,17 +28,16 @@
 // operations and after it in others. A forward window then reads the next
 // operation's prose and reports seventeen contradictions that do not exist.
 //
-// So both keys are located as siblings of operationId in the same mapping, by
-// indentation. The prose is then a real cross-check: every operation states
-// its visibility twice, and a genuine disagreement is a contract defect worth
-// reporting rather than silently resolving.
+// So the contract is decoded as YAML, and both keys are read from the
+// mapping that holds operationId. The prose is then a real cross-check: every
+// operation states its visibility twice, and a genuine disagreement is a
+// contract defect worth reporting rather than silently resolving.
 //
 // Each operation's method and path template are recorded too, under
-// "routes". They are found the same way, by indentation: the key one level
-// out from operationId is the method, and the one out from that is the path.
-// The acceptance suite uses them to match every request the provider sent
-// against the operation it called, so a request to an operator-only
-// operation fails the run instead of passing unnoticed.
+// "routes": the method key that holds the operation, under a path key of the
+// top-level paths. The acceptance suite uses them to match every request the
+// provider sent against the operation it called, so a request to an
+// operator-only operation fails the run instead of passing unnoticed.
 //
 // The spec's sha256 and release tag are recorded beside the map, and a test
 // in internal/apiaudit fails when they no longer match the pinned spec.
@@ -64,6 +63,8 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+
+	"go.yaml.in/yaml/v3"
 )
 
 func main() {
@@ -145,93 +146,81 @@ func run(spec, out string, stdout io.Writer) error {
 }
 
 var (
-	operationID = regexp.MustCompile(`^(\s+)operationId:\s*(\w+)\s*$`)
-	statedIn    = regexp.MustCompile(`\*\*Visibility:\*\*\s*([^\n]*?)\(x-visibility\)`)
-	backticked  = regexp.MustCompile("`(\\w+)`")
-	methods     = []string{"get", "put", "post", "delete", "patch", "head", "options", "trace"}
+	statedIn   = regexp.MustCompile(`\*\*Visibility:\*\*\s*([^\n]*?)\(x-visibility\)`)
+	backticked = regexp.MustCompile("`(\\w+)`")
+	methods    = []string{"get", "put", "post", "delete", "patch", "head", "options", "trace"}
 )
-
-func indent(s string) int { return len(s) - len(strings.TrimLeft(s, " ")) }
 
 func parse(raw []byte) (*visibility, error) {
 	sum := sha256.Sum256(raw)
-	lines := strings.Split(string(raw), "\n")
 	v := &visibility{Operations: map[string][]string{}, Routes: map[string]route{}}
 	v.Source.SHA256 = hex.EncodeToString(sum[:])
 
-	pathsAt := slices.Index(lines, "paths:")
-	if pathsAt < 0 {
-		return nil, errors.New("the contract has no paths: line")
+	var doc yaml.Node
+	if err := yaml.Unmarshal(raw, &doc); err != nil {
+		return nil, err
 	}
-	opener := func(j int, ind int) bool { return strings.TrimSpace(lines[j]) != "" && indent(lines[j]) < ind }
-	// siblings is the lines of the mapping the key at line i belongs to.
-	siblings := func(i int) (int, int) {
-		ind := indent(lines[i])
-		lo, hi := i, i
-		for lo > 0 && !opener(lo-1, ind) {
-			lo--
-		}
-		for hi+1 < len(lines) && !opener(hi+1, ind) {
-			hi++
-		}
-		return lo, hi
+	if doc.Kind != yaml.DocumentNode || len(doc.Content) != 1 {
+		return nil, errors.New("the contract isn't one YAML document")
 	}
-	sibling := func(lo, hi, ind int, key string) int {
-		rx := regexp.MustCompile(fmt.Sprintf(`^\s{%d}%s:`, ind, regexp.QuoteMeta(key)))
-		for j := lo; j <= hi; j++ {
-			if rx.MatchString(lines[j]) {
-				return j
-			}
-		}
-		return -1
+	root := doc.Content[0]
+	paths := get(root, "paths")
+	if paths == nil {
+		return nil, errors.New("the contract has no paths")
 	}
-	// enclosing is the key of the mapping the line at i sits inside.
-	enclosing := func(i int) (int, string) {
-		ind := indent(lines[i])
-		for j := i - 1; j >= 0; j-- {
-			if opener(j, ind) {
-				return j, strings.TrimRight(strings.TrimSpace(lines[j]), ":")
-			}
-		}
-		return -1, ""
-	}
-
-	for i, line := range lines {
-		m := operationID.FindStringSubmatch(line)
-		if m == nil {
+	// The operation mappings under paths, with the path and method that
+	// hold each.
+	routes := map[*yaml.Node]route{}
+	for i := 0; i+1 < len(paths.Content); i += 2 {
+		path, item := paths.Content[i].Value, paths.Content[i+1]
+		if !strings.HasPrefix(path, "/") {
 			continue
 		}
-		name, ind := m[2], indent(line)
-		lo, hi := siblings(i)
-
-		mj, method := enclosing(i)
-		pj, path := -1, ""
-		if mj >= 0 {
-			pj, path = enclosing(mj)
+		for j := 0; j+1 < len(item.Content); j += 2 {
+			if method := item.Content[j].Value; slices.Contains(methods, method) {
+				routes[item.Content[j+1]] = route{Method: strings.ToUpper(method), Path: path}
+			}
 		}
-		if slices.Contains(methods, method) && strings.HasPrefix(path, "/") && pj > pathsAt && indent(lines[pj]) == 2 {
-			v.Routes[name] = route{Method: strings.ToUpper(method), Path: path}
+	}
+
+	// Every mapping with an operationId, in the contract's order: the
+	// operations under paths, and the ones under webhooks, which have no path.
+	// A schema property named operationId holds a mapping, not a name, and
+	// isn't one.
+	var operations []*yaml.Node
+	var walk func(n *yaml.Node)
+	walk = func(n *yaml.Node) {
+		if n.Kind == yaml.MappingNode && scalar(get(n, "operationId")) != "" {
+			operations = append(operations, n)
+		}
+		for _, c := range n.Content {
+			walk(c)
+		}
+	}
+	walk(root)
+
+	for _, op := range operations {
+		name := scalar(get(op, "operationId"))
+		if r, ok := routes[op]; ok {
+			v.Routes[name] = r
 		} else {
 			v.unrouted = append(v.unrouted, name)
 		}
 
 		var declared []string
-		if j := sibling(lo, hi, ind, "x-visibility"); j >= 0 {
-			if rest := strings.TrimSpace(strings.SplitN(lines[j], ":", 2)[1]); rest != "" {
-				declared = []string{rest}
-			} else {
-				for k := j + 1; k <= hi && strings.HasPrefix(strings.TrimSpace(lines[k]), "- "); k++ {
-					declared = append(declared, strings.TrimSpace(strings.TrimSpace(lines[k])[2:]))
-				}
+		switch x := get(op, "x-visibility"); {
+		case x == nil:
+		case x.Kind == yaml.ScalarNode:
+			declared = []string{x.Value}
+		case x.Kind == yaml.SequenceNode:
+			for _, c := range x.Content {
+				declared = append(declared, scalar(c))
 			}
 		}
 		var stated []string
-		if j := sibling(lo, hi, ind, "description"); j >= 0 {
-			block := strings.Join(lines[j:min(j+12, hi+1)], "\n")
-			if d := statedIn.FindStringSubmatch(block); d != nil {
-				for _, b := range backticked.FindAllStringSubmatch(d[1], -1) {
-					stated = append(stated, b[1])
-				}
+		if d := statedIn.FindStringSubmatch(scalar(get(op, "description"))); d != nil {
+			for _, b := range backticked.FindAllStringSubmatch(d[1], -1) {
+				stated = append(stated, b[1])
 			}
 		}
 
@@ -250,6 +239,26 @@ func parse(raw []byte) (*visibility, error) {
 		}
 	}
 	return v, nil
+}
+
+// get is the value of key in mapping m, or nil.
+func get(m *yaml.Node, key string) *yaml.Node {
+	if m == nil || m.Kind != yaml.MappingNode {
+		return nil
+	}
+	for i := 0; i+1 < len(m.Content); i += 2 {
+		if m.Content[i].Value == key {
+			return m.Content[i+1]
+		}
+	}
+	return nil
+}
+
+func scalar(n *yaml.Node) string {
+	if n == nil || n.Kind != yaml.ScalarNode {
+		return ""
+	}
+	return n.Value
 }
 
 func set(s []string) []string {
