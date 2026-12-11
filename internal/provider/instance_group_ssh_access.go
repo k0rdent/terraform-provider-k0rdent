@@ -320,14 +320,14 @@ func sshAccessState(ctx context.Context, echo *[]k0rdent.SshUser, prior types.Se
 func sshUserNestedObject() schema.NestedAttributeObject {
 	return schema.NestedAttributeObject{
 		Attributes: map[string]schema.Attribute{
-			"username": schema.StringAttribute{
+			nameUsername: schema.StringAttribute{
 				Required:            true,
 				MarkdownDescription: sshUsernameDescription,
 				Validators: []validator.String{stringvalidator.RegexMatches(sshUsernamePattern,
 					"must start with a lowercase letter or an underscore, then up to 31 lowercase "+
 						"letters, digits, underscores or hyphens")},
 			},
-			"ssh_public_keys": schema.ListAttribute{
+			nameSSHPublicKeys: schema.ListAttribute{
 				Optional:            true,
 				Computed:            true,
 				ElementType:         types.StringType,
@@ -346,7 +346,7 @@ func sshUserNestedObject() schema.NestedAttributeObject {
 						k0rdent.SshUserSshPublicKeysItemMaxLength)},
 				},
 			},
-			"ssh_public_key_refs": schema.ListAttribute{
+			nameSSHPublicKeyRefs: schema.ListAttribute{
 				Optional:            true,
 				Computed:            true,
 				ElementType:         types.StringType,
@@ -367,7 +367,7 @@ func sshUserNestedObject() schema.NestedAttributeObject {
 				MarkdownDescription: sshSudoDescription,
 				Validators:          []validator.String{stringvalidator.LengthAtMost(k0rdent.SshUserSudoMaxLength)},
 			},
-			"display_name": schema.StringAttribute{
+			nameDisplayName: schema.StringAttribute{
 				Optional:            true,
 				MarkdownDescription: sshDisplayNameDescription,
 				Validators:          []validator.String{stringvalidator.LengthAtMost(k0rdent.SshUserDisplayNameMaxLength)},
@@ -468,7 +468,7 @@ func configuredWriteOnlyKeys(ctx context.Context, config tfsdk.Config) (map[stri
 		return nil, false, nil
 	}
 	var v types.Map
-	if diags := config.GetAttribute(ctx, path.Root("ssh_public_keys_wo"), &v); diags.HasError() {
+	if diags := config.GetAttribute(ctx, path.Root(nameSSHPublicKeysWO), &v); diags.HasError() {
 		return nil, false, diags
 	}
 	return writeOnlyKeys(ctx, v)
@@ -613,7 +613,7 @@ func replaceOnChangedKeys(ctx context.Context, req resource.ModifyPlanRequest, r
 		return
 	}
 	var configured types.Map
-	if req.Config.GetAttribute(ctx, path.Root("ssh_public_keys_wo"), &configured).HasError() {
+	if req.Config.GetAttribute(ctx, path.Root(nameSSHPublicKeysWO), &configured).HasError() {
 		return
 	}
 	keys, unknown, diags := writeOnlyKeys(ctx, configured)
@@ -674,7 +674,7 @@ func replaceOnChangedKeys(ctx context.Context, req resource.ModifyPlanRequest, r
 	}
 	var planned types.Set
 	var users []sshUserModel
-	resp.Diagnostics.Append(resp.Plan.GetAttribute(ctx, path.Root("ssh_access"), &planned)...)
+	resp.Diagnostics.Append(resp.Plan.GetAttribute(ctx, path.Root(nameSSHAccess), &planned)...)
 	if resp.Diagnostics.HasError() || planned.IsNull() || planned.IsUnknown() {
 		return
 	}
@@ -689,8 +689,8 @@ func replaceOnChangedKeys(ctx context.Context, req resource.ModifyPlanRequest, r
 	if resp.Diagnostics.HasError() {
 		return
 	}
-	resp.Diagnostics.Append(resp.Plan.SetAttribute(ctx, path.Root("ssh_access"), marked)...)
-	resp.RequiresReplace = append(resp.RequiresReplace, path.Root("ssh_access"))
+	resp.Diagnostics.Append(resp.Plan.SetAttribute(ctx, path.Root(nameSSHAccess), marked)...)
+	resp.RequiresReplace = append(resp.RequiresReplace, path.Root(nameSSHAccess))
 }
 
 // usersWithConfiguredKeys is the keys `ssh_access` sets as text in a
@@ -701,7 +701,7 @@ func usersWithConfiguredKeys(ctx context.Context, config interface {
 }) map[string][]string {
 	var access types.Set
 	var users []sshUserModel
-	if config.GetAttribute(ctx, path.Root("ssh_access"), &access).HasError() || access.IsNull() ||
+	if config.GetAttribute(ctx, path.Root(nameSSHAccess), &access).HasError() || access.IsNull() ||
 		access.IsUnknown() || access.ElementsAs(ctx, &users, false).HasError() {
 		return nil
 	}
@@ -723,7 +723,7 @@ func usersWithConfiguredKeys(ctx context.Context, config interface {
 func usersWithReferences(ctx context.Context, state tfsdk.State) map[string]bool {
 	var access types.Set
 	var users []sshUserModel
-	if state.GetAttribute(ctx, path.Root("ssh_access"), &access).HasError() || access.IsNull() ||
+	if state.GetAttribute(ctx, path.Root(nameSSHAccess), &access).HasError() || access.IsNull() ||
 		access.IsUnknown() || access.ElementsAs(ctx, &users, false).HasError() {
 		return nil
 	}
@@ -758,8 +758,8 @@ func checkConfiguredKeys(ctx context.Context, req resource.ModifyPlanRequest, di
 	}
 	var access types.Set
 	var configured types.Map
-	if req.Config.GetAttribute(ctx, path.Root("ssh_access"), &access).HasError() ||
-		req.Config.GetAttribute(ctx, path.Root("ssh_public_keys_wo"), &configured).HasError() ||
+	if req.Config.GetAttribute(ctx, path.Root(nameSSHAccess), &access).HasError() ||
+		req.Config.GetAttribute(ctx, path.Root(nameSSHPublicKeysWO), &configured).HasError() ||
 		access.IsUnknown() || configured.IsUnknown() {
 		return
 	}
@@ -781,7 +781,7 @@ func checkConfiguredKeys(ctx context.Context, req resource.ModifyPlanRequest, di
 		}
 		name := u.Username.ValueString()
 		if named[name] {
-			report(path.Root("ssh_access"), "An SSH user is written twice",
+			report(path.Root(nameSSHAccess), "An SSH user is written twice",
 				fmt.Sprintf("`ssh_access` names %q more than once. Write each user once.", name))
 		}
 		named[name] = true
@@ -791,16 +791,16 @@ func checkConfiguredKeys(ctx context.Context, req resource.ModifyPlanRequest, di
 		refs := u.Credentials.IsUnknown() || len(u.Credentials.Elements()) > 0
 		switch {
 		case creating && !inline && !refs && (!written || (wo != nil && len(wo) == 0)):
-			report(path.Root("ssh_access"), "An SSH user has no keys",
+			report(path.Root(nameSSHAccess), "An SSH user has no keys",
 				fmt.Sprintf("`ssh_access` names %q with no keys, and the platform refuses a user without one. "+
 					"Write the user's keys in `ssh_public_keys_wo`, as `%s = [...]`, or in the user's "+
 					"`ssh_public_keys`, or give `ssh_public_key_refs`.", name, name))
 		case inline && written:
-			report(path.Root("ssh_public_keys_wo"), "An SSH user's keys are written twice",
+			report(path.Root(nameSSHPublicKeysWO), "An SSH user's keys are written twice",
 				fmt.Sprintf("%q has keys in both its `ssh_public_keys` and `ssh_public_keys_wo`. A create "+
 					"sends only the write-only ones. Keep one of the two.", name))
 		case (inline || written) && refs:
-			report(path.Root("ssh_access"), "An SSH user has both keys and references",
+			report(path.Root(nameSSHAccess), "An SSH user has both keys and references",
 				fmt.Sprintf("%q has keys and `ssh_public_key_refs`. A create sends one or the other, and "+
 					"the platform makes new references from keys. Keep the keys, or the references.", name))
 		}
@@ -810,7 +810,7 @@ func checkConfiguredKeys(ctx context.Context, req resource.ModifyPlanRequest, di
 	}
 	for _, user := range slices.Sorted(maps.Keys(keys)) {
 		if !named[user] {
-			report(path.Root("ssh_public_keys_wo"), "Keys for a user `ssh_access` doesn't name",
+			report(path.Root(nameSSHPublicKeysWO), "Keys for a user `ssh_access` doesn't name",
 				fmt.Sprintf("`ssh_public_keys_wo` has keys for %q, but `ssh_access` has no user of that name, so "+
 					"the keys would go nowhere. Add the user to `ssh_access`, or correct the name.", user))
 		}
@@ -824,8 +824,8 @@ func planNoUsersWhenLeftOut(ctx context.Context, req resource.ModifyPlanRequest,
 		return
 	}
 	var configured types.Set
-	if req.Config.GetAttribute(ctx, path.Root("ssh_access"), &configured).HasError() || !configured.IsNull() {
+	if req.Config.GetAttribute(ctx, path.Root(nameSSHAccess), &configured).HasError() || !configured.IsNull() {
 		return
 	}
-	resp.Diagnostics.Append(resp.Plan.SetAttribute(ctx, path.Root("ssh_access"), types.SetNull(sshUserObjectType()))...)
+	resp.Diagnostics.Append(resp.Plan.SetAttribute(ctx, path.Root(nameSSHAccess), types.SetNull(sshUserObjectType()))...)
 }

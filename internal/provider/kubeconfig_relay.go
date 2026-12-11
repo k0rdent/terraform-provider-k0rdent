@@ -151,9 +151,10 @@ func startKubeconfigRelayAt(ctx context.Context, first kubeconfigConnection, fet
 	r.ctx, r.cancel = context.WithCancel(context.WithoutCancel(ctx))
 
 	proxy := &httputil.ReverseProxy{
-		// Rewrite, not Director, so no X-Forwarded headers. send sets the URL
-		// and token per attempt.
-		Rewrite:       func(*httputil.ProxyRequest) {},
+		// Rewrite prevents automatic X-Forwarded headers.
+		Rewrite: func(*httputil.ProxyRequest) {
+			// The transport sets each attempt's URL and token, so there's nothing to rewrite.
+		},
 		Transport:     relayTransport{r},
 		FlushInterval: -1,
 		ErrorHandler:  r.proxyError,
@@ -168,7 +169,7 @@ func startKubeconfigRelayAt(ctx context.Context, first kubeconfigConnection, fet
 	}
 	go func() {
 		if err := r.srv.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
-			tflog.Warn(r.ctx, "kubeconfig relay stopped serving", map[string]any{"error": redactDiagnosticText(err.Error())})
+			tflog.Warn(r.ctx, "kubeconfig relay stopped serving", map[string]any{nameError: redactDiagnosticText(err.Error())})
 		}
 	}()
 	tflog.Debug(r.ctx, "kubeconfig relay started", map[string]any{"address": ln.Addr().String()})
@@ -455,8 +456,8 @@ func (r *kubeconfigRelay) refresh(prev *relayUpstream, afterRejection bool, done
 		r.fetchErr = fmt.Errorf("the kubeconfig relay could not fetch a new kubeconfig, which it "+
 			"needed because %s: %w", why, err)
 		tflog.Warn(r.ctx, "kubeconfig relay could not fetch a new kubeconfig", map[string]any{
-			"reason": why,
-			"error":  redactDiagnosticText(err.Error()),
+			nameReason: why,
+			nameError:  redactDiagnosticText(err.Error()),
 		})
 		return
 	}
@@ -465,7 +466,7 @@ func (r *kubeconfigRelay) refresh(prev *relayUpstream, afterRejection bool, done
 	}
 	r.up, r.fetchErr = next, nil
 	tflog.Debug(r.ctx, "kubeconfig relay fetched a new kubeconfig", map[string]any{
-		"reason":     why,
+		nameReason:   why,
 		"expires_in": durationOrUnknown(next.expires, next.fetched),
 	})
 }
@@ -483,7 +484,7 @@ func (r *kubeconfigRelay) newUpstream(conn kubeconfigConnection, prev *relayUpst
 		return nil, errors.New("the kubeconfig carries no token")
 	}
 	u, err := url.Parse(conn.Host)
-	if err != nil || u.Scheme != "https" || u.Host == "" {
+	if err != nil || u.Scheme != schemeHTTPS || u.Host == "" {
 		return nil, errors.New("the kubeconfig's server is not an https URL")
 	}
 	up := &relayUpstream{conn: conn, url: u, fetched: r.now(), afterRejection: afterRejection}
@@ -532,7 +533,7 @@ func relayUpstreamTransport(conn kubeconfigConnection) (*http.Transport, error) 
 	if conn.ProxyURL != "" {
 		// Never quoted: it can carry a password.
 		u, err := url.Parse(conn.ProxyURL)
-		if err != nil || u.Host == "" || !slices.Contains([]string{"http", "https", "socks5", "socks5h"}, u.Scheme) {
+		if err != nil || u.Host == "" || !slices.Contains([]string{"http", schemeHTTPS, "socks5", "socks5h"}, u.Scheme) {
 			return nil, errors.New("the kubeconfig's proxy-url is not an http, https or socks5 URL")
 		}
 		proxy = http.ProxyURL(u)
@@ -578,9 +579,9 @@ func (r *kubeconfigRelay) proxyError(w http.ResponseWriter, req *http.Request, e
 		return
 	}
 	tflog.Warn(r.ctx, "kubeconfig relay could not complete a request", map[string]any{
-		"method": req.Method,
-		"path":   req.URL.Path,
-		"error":  redactDiagnosticText(err.Error()),
+		nameMethod: req.Method,
+		"path":     req.URL.Path,
+		nameError:  redactDiagnosticText(err.Error()),
 	})
 	writeRelayStatus(w, http.StatusBadGateway, "BadGateway", redactDiagnosticText(err.Error()))
 }
@@ -593,9 +594,9 @@ func writeRelayStatus(w http.ResponseWriter, code int, reason, message string) {
 		"kind":       "Status",
 		"apiVersion": "v1",
 		"metadata":   map[string]any{},
-		"status":     "Failure",
+		nameStatus:   "Failure",
 		"message":    message,
-		"reason":     reason,
+		nameReason:   reason,
 		"code":       code,
 	}); err != nil {
 		return

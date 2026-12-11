@@ -26,6 +26,8 @@ import (
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/cliout"
 )
 
+const signingKeySecretMode = "secret"
+
 func main() {
 	os.Exit(run(os.Args[1:], environ(os.Environ()), os.Stdout, os.Stderr))
 }
@@ -73,7 +75,7 @@ func subcommand(args []string, e env, stdout, stderr *cliout.Writer) int {
 		}
 		return 0
 	case "signing-key":
-		if len(args) != 3 || (args[1] != "public" && args[1] != "secret") {
+		if len(args) != 3 || (args[1] != "public" && args[1] != signingKeySecretMode) {
 			stderr.Println("usage: release signing-key public|secret KEYFILE")
 			return 2
 		}

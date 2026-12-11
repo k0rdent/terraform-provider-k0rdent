@@ -18,6 +18,11 @@ import (
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent"
 )
 
+const (
+	msgCancelOperationFailed = "Could not cancel the cluster's operation"
+	msgClusterState          = "Cluster %s is %s."
+)
+
 // The cancel action, Terraform 1.14 and later.
 //
 // Before it, a cluster's operation was cancelled only as part of a destroy,
@@ -99,7 +104,7 @@ func (a *clusterCancelOperationAction) Schema(ctx context.Context, _ action.Sche
 			"cancel. It never cancels an operation it didn't read or wasn't asked about. Run it again " +
 			"to cancel that one.",
 		Attributes: map[string]schema.Attribute{
-			"cluster_id": schema.StringAttribute{
+			nameClusterID: schema.StringAttribute{
 				Required: true,
 				MarkdownDescription: "The cluster whose operation to cancel, such as a `" +
 					ResourceName(clusterResourceSuffix) + "` resource's `id`.",
@@ -107,17 +112,17 @@ func (a *clusterCancelOperationAction) Schema(ctx context.Context, _ action.Sche
 			},
 			// A cluster can be created outside the provider's scope, so the
 			// cancel has to reach it there too, as the kubeconfig does.
-			"region": schema.StringAttribute{
+			nameRegion: schema.StringAttribute{
 				Optional:            true,
-				MarkdownDescription: "Region the cluster is in. Defaults to the provider's `region`.",
+				MarkdownDescription: descClusterRegion,
 				Validators:          []validator.String{urlSafeIdentifier},
 			},
-			"project": schema.StringAttribute{
+			nameProject: schema.StringAttribute{
 				Optional:            true,
-				MarkdownDescription: "Project the cluster is in. Defaults to the provider's `project`.",
+				MarkdownDescription: descClusterProject,
 				Validators:          []validator.String{urlSafeIdentifier},
 			},
-			"execution_id": schema.StringAttribute{
+			nameExecutionID: schema.StringAttribute{
 				Optional: true,
 				MarkdownDescription: "The operation to cancel, as the cluster's `operation.executionId` " +
 					"names it. When set, the action cancels this operation only, and refuses when the " +
@@ -129,7 +134,7 @@ func (a *clusterCancelOperationAction) Schema(ctx context.Context, _ action.Sche
 			},
 		},
 		Blocks: map[string]schema.Block{
-			"timeouts": timeouts.Block(ctx),
+			nameTimeouts: timeouts.Block(ctx),
 		},
 	}
 	documentActionSchema(&resp.Schema)
@@ -233,7 +238,7 @@ type cancelRun struct {
 // and logs it too.
 func (c cancelRun) say(ctx context.Context, format string, args ...any) {
 	msg := redactDiagnosticText(fmt.Sprintf(format, args...))
-	tflog.Info(ctx, msg, map[string]any{"cluster": c.id})
+	tflog.Info(ctx, msg, map[string]any{nameCluster: c.id})
 	if c.send != nil {
 		c.send(action.InvokeProgressEvent{Message: msg})
 	}
@@ -248,7 +253,7 @@ func (c cancelRun) nothingToCancel(ctx context.Context, detail string) {
 }
 
 func (c cancelRun) fail(detail string) {
-	c.diags.AddError("Could not cancel the cluster's operation", redactDiagnosticText(detail))
+	c.diags.AddError(msgCancelOperationFailed, redactDiagnosticText(detail))
 }
 
 func (c cancelRun) cancel(ctx context.Context) {
@@ -266,7 +271,7 @@ func (c cancelRun) cancel(ctx context.Context) {
 	if now.execution != "" {
 		c.say(ctx, "Cluster %s is %s, and its operation %s reads %s.", c.id, now.state, now.execution, now.status)
 	} else {
-		c.say(ctx, "Cluster %s is %s.", c.id, now.state)
+		c.say(ctx, msgClusterState, c.id, now.state)
 	}
 	if !c.decide(ctx, now, c.want) {
 		return
@@ -279,7 +284,7 @@ func (c cancelRun) cancel(ctx context.Context) {
 	case err != nil:
 		// No answer: the request was cut off, by Ctrl-C, the invoke timeout
 		// or the connection, and may have reached the platform before it was.
-		addAdvisedError(c.diags, "Could not cancel the cluster's operation", c.mayHaveLanded(now), err)
+		addAdvisedError(c.diags, msgCancelOperationFailed, c.mayHaveLanded(now), err)
 		return
 	case got.JSON200 != nil, got.JSON202 != nil:
 		// 202 is the stop requested and the run still winding down, 200 a
@@ -294,7 +299,7 @@ func (c cancelRun) cancel(ctx context.Context) {
 
 	refusal := k0rdent.CheckResponse(got.HTTPResponse, got.Body)
 	if refusal == nil {
-		refusal = answeredWithout(got.HTTPResponse, "cluster")
+		refusal = answeredWithout(got.HTTPResponse, nameCluster)
 	}
 	advice := c.refusalAdvice(now, got.HTTPResponse)
 	if got.HTTPResponse != nil && got.HTTPResponse.StatusCode == http.StatusConflict {
@@ -324,7 +329,7 @@ func (c cancelRun) cancel(ctx context.Context) {
 				"invoke the action again.", now.execution, c.id, again.execution, again.execution, again.execution)
 		}
 	}
-	addAdvisedError(c.diags, "Could not cancel the cluster's operation", advice, refusal)
+	addAdvisedError(c.diags, msgCancelOperationFailed, advice, refusal)
 }
 
 // refusalAdvice says what a refused cancel means, by who refused it and why.
@@ -389,7 +394,7 @@ func (c cancelRun) decide(ctx context.Context, now clusterNow, want string) bool
 		c.fail(fmt.Sprintf("Cluster `%s` is `%s`. A delete has no cancel on the platform, so nothing was "+
 			"cancelled.", c.id, now.state))
 	default:
-		addWaitError(c.diags, "Could not cancel the cluster's operation", unknownStateError("cluster", string(now.state)))
+		addWaitError(c.diags, msgCancelOperationFailed, unknownStateError(nameCluster, string(now.state)))
 	}
 	return false
 }
@@ -414,7 +419,7 @@ func (c cancelRun) settle(ctx context.Context, was clusterNow) {
 			return true, nil
 		}
 		if after.state != last || time.Since(lastSaid) >= cancelProgressEvery {
-			c.say(ctx, "Cluster %s is %s.", c.id, after.state)
+			c.say(ctx, msgClusterState, c.id, after.state)
 			last, lastSaid = after.state, time.Now()
 		}
 		return probeVerdict(settledAfterCancel(after.state))
@@ -476,7 +481,7 @@ func (c cancelRun) ended(ctx context.Context, was, after clusterNow) {
 				"`failed` and cluster `%s` is `%s`: it failed on its own first. Nothing was cancelled. The "+
 				"cluster's `stateReason` on the platform says why.", was.execution, c.id, after.state)))
 	default:
-		c.say(ctx, "Cluster %s is %s.", c.id, after.state)
+		c.say(ctx, msgClusterState, c.id, after.state)
 		c.diags.AddWarning(redactDiagnosticText("Can't tell whether the cancel of "+was.execution+" stopped it"),
 			redactDiagnosticText("The platform accepted the cancel of `"+was.execution+"`. "+unknownCancelEnd(after)))
 	}

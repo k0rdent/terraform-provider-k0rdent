@@ -53,11 +53,11 @@ const creatingState = "creating"
 // unknown: they name the object, and a dependent that forces replacement on one
 // would plan to replace itself over a value that can't change. `ssh_access` is
 // the users the nodes are made with, which a resume doesn't change.
-var keptThroughResume = map[string]bool{"id": true, "region": true, "project": true, "ssh_access": true}
+var keptThroughResume = map[string]bool{"id": true, nameRegion: true, nameProject: true, nameSSHAccess: true}
 
 func priorState(ctx context.Context, state tfsdk.State) string {
 	var prior types.String
-	if state.Raw.IsNull() || state.GetAttribute(ctx, path.Root("state"), &prior).HasError() {
+	if state.Raw.IsNull() || state.GetAttribute(ctx, path.Root(nameState), &prior).HasError() {
 		return ""
 	}
 	return prior.ValueString()
@@ -99,7 +99,7 @@ func planWaitOn(ctx context.Context, req resource.ModifyPlanRequest, resp *resou
 		if c, set := config[name]; set && !c.IsNull() {
 			continue
 		}
-		if name == "state" || v.IsNull() {
+		if name == nameState || v.IsNull() {
 			planned[name] = tftypes.NewValue(v.Type(), tftypes.UnknownValue)
 		}
 	}
@@ -118,7 +118,7 @@ const (
 // stop waiting (cluster_destroy_busy.go). `on_failed` is: setting it back to
 // `wait` on a `failed` cluster asks the apply to wait for it
 // (cluster_failed.go).
-var providerOnly = map[string]bool{"timeouts": true, allowReplaceAttribute: true, onFailedAttribute: true,
+var providerOnly = map[string]bool{nameTimeouts: true, allowReplaceAttribute: true, onFailedAttribute: true,
 	onCreateTimeoutAttribute: true}
 
 // onlyResume reports whether an update's plan changes nothing the platform
@@ -234,29 +234,11 @@ func (p resumable[M]) finish(ctx context.Context, req resource.UpdateRequest, re
 		return true
 	case err != nil && p.reportWait != nil && p.reportWait(err):
 		return true
+	case err != nil:
+		p.reportStopped(ctx, err, failed, &resp.Diagnostics)
+		return true
 	}
-	got, ok := finishCreateWait(err, p.kind, p.resourceName, false, func(err error) {
-		advice := p.replace
-		if advice == "" {
-			advice = fmt.Sprintf("To create it again, run `terraform apply -replace=<address>`, with this "+
-				"resource's address, such as %s.example.", p.resourceName)
-		}
-		switch {
-		case !refusedByPlatform(err) && !failedWhenStopped(err):
-			// Only the platform's lifecycle answer says the create failed.
-			addAdvisedError(&resp.Diagnostics, fmt.Sprintf("Could not finish waiting for the %s's create", p.kind),
-				fmt.Sprintf("%s The %s stays in state as it was. Plan again with the same configuration to "+
-					"wait for it again.", writtenSoFar(ctx), p.kind), err)
-		case failed:
-			addAdvisedError(&resp.Diagnostics, fmt.Sprintf("The %s is still failed", p.kind),
-				fmt.Sprintf("The platform reported this %s `failed`, and it didn't return to `active` while "+
-					"the apply waited. Nothing was deleted. %s", p.kind, advice), err)
-		default:
-			addAdvisedError(&resp.Diagnostics, fmt.Sprintf("The %s's create failed", p.kind),
-				fmt.Sprintf("An earlier apply stopped waiting for this %s's create, and the platform has since "+
-					"reported it failed. Nothing was deleted. %s", p.kind, advice), err)
-		}
-	}, func() (M, bool, diag.Diagnostics) { return p.read(ctx) },
+	got, ok := readSettled(func() (M, bool, diag.Diagnostics) { return p.read(ctx) },
 		fmt.Sprintf("The %s disappeared while its create finished", p.kind),
 		fmt.Sprintf("The %s settled, and reading it back answered 404.", p.kind), &resp.Diagnostics)
 	if !ok {
@@ -282,6 +264,36 @@ func (p resumable[M]) finish(ctx context.Context, req resource.UpdateRequest, re
 	return true
 }
 
+// reportStopped is the resumed create's own switch over a wait that stopped.
+// It shares the waiter's predicates and the still-running text with a create's
+// first wait (finishCreateWait), never the choice between them, so a change to
+// how a resume reads a stopped wait can't change what a Create says. failed
+// says the object was last read `failed` and waited out.
+func (p resumable[M]) reportStopped(ctx context.Context, err error, failed bool, diags *diag.Diagnostics) {
+	advice := p.replace
+	if advice == "" {
+		advice = fmt.Sprintf("To create it again, run `terraform apply -replace=<address>`, with this "+
+			"resource's address, such as %s.example.", p.resourceName)
+	}
+	switch {
+	case stillRunning(err) && !failedWhenStopped(err):
+		addCreateStillRunning(diags, p.kind, p.resourceName, err, false)
+	case !refusedByPlatform(err) && !failedWhenStopped(err):
+		// Only the platform's lifecycle answer says the create failed.
+		addAdvisedError(diags, fmt.Sprintf("Could not finish waiting for the %s's create", p.kind),
+			fmt.Sprintf("%s The %s stays in state as it was. Plan again with the same configuration to "+
+				"wait for it again.", writtenSoFar(ctx), p.kind), err)
+	case failed:
+		addAdvisedError(diags, fmt.Sprintf("The %s is still failed", p.kind),
+			fmt.Sprintf("The platform reported this %s `failed`, and it didn't return to `active` while "+
+				"the apply waited. Nothing was deleted. %s", p.kind, advice), err)
+	default:
+		addAdvisedError(diags, fmt.Sprintf("The %s's create failed", p.kind),
+			fmt.Sprintf("An earlier apply stopped waiting for this %s's create, and the platform has since "+
+				"reported it failed. Nothing was deleted. %s", p.kind, advice), err)
+	}
+}
+
 // addressHint is how advice that shows a command asks for the resource's
 // address in place of <address>.
 func addressHint(resourceName string) string {
@@ -298,24 +310,37 @@ func untaintAdvice(kind, resourceName string) string {
 		"platform has built so far, and create it again.", kind, addressHint(resourceName), kind)
 }
 
-// finishCreateWait ends a create's wait, in Create or in the Update that
-// resumes it, and returns the object read back. A wait that stopped while the
-// platform was still building is addCreateStillRunning's. A wait that stopped
-// while the object read `failed` is reported as the failure, not as a create
-// still running, and so is any other failed wait: by failed, which knows the
-// caller's advice. A settled object that reads back 404 is an error with
-// goneSummary and goneDetail.
-func finishCreateWait[M any](err error, kind, resourceName string, tainted bool, failed func(error),
-	read func() (M, bool, diag.Diagnostics), goneSummary, goneDetail string, diags *diag.Diagnostics) (M, bool) {
-	var none M
+// createWaitReadback reads an object after its create wait and reports a 404.
+type createWaitReadback[M any] struct {
+	read                    func() (M, bool, diag.Diagnostics)
+	goneSummary, goneDetail string
+}
+
+// finishCreateWait ends a create's first wait, in Create, and returns the
+// object read back. A wait that stopped while the platform was still building
+// is addCreateStillRunning's, with the untaint advice, since Terraform taints
+// the object. A wait that stopped while the object read `failed` is reported as
+// the failure, not as a create still running, and so is any other failed wait:
+// by failed, which knows the caller's advice. The Update that resumes a create
+// has its own switch, resumable.reportStopped.
+func finishCreateWait[M any](err error, kind, resourceName string, failed func(error),
+	readback createWaitReadback[M], diags *diag.Diagnostics) (M, bool) {
 	if err != nil {
 		if stillRunning(err) && !failedWhenStopped(err) {
-			addCreateStillRunning(diags, kind, resourceName, err, tainted)
+			addCreateStillRunning(diags, kind, resourceName, err, true)
 		} else {
 			failed(err)
 		}
+		var none M
 		return none, false
 	}
+	return readSettled(readback.read, readback.goneSummary, readback.goneDetail, diags)
+}
+
+// readSettled reads back an object whose wait settled. One that answers 404 is
+// an error with goneSummary and goneDetail.
+func readSettled[M any](read func() (M, bool, diag.Diagnostics), goneSummary, goneDetail string, diags *diag.Diagnostics) (M, bool) {
+	var none M
 	got, found, readDiags := read()
 	diags.Append(readDiags...)
 	if diags.HasError() {

@@ -138,13 +138,13 @@ func (r *vpcSecurityGroupsResource) Schema(ctx context.Context, _ resource.Schem
 		Blocks: map[string]schema.Block{
 			// Create and update are the same call, and delete makes it again
 			// with the default. All three wait.
-			"timeouts": timeouts.Block(ctx, timeouts.Opts{
+			nameTimeouts: timeouts.Block(ctx, timeouts.Opts{
 				Create: true, Update: true, Delete: true,
 			}),
 		},
 		Attributes: map[string]schema.Attribute{
-			"region":  regionAttribute(),
-			"project": projectAttribute(),
+			nameRegion:  regionAttribute(),
+			nameProject: projectAttribute(),
 			"vpc": schema.StringAttribute{
 				Required: true,
 				MarkdownDescription: "Id of the VPC to bind. This is also the id this resource is " +
@@ -156,7 +156,7 @@ func (r *vpcSecurityGroupsResource) Schema(ctx context.Context, _ resource.Schem
 			// where order is enforcement rather than presentation: the contract
 			// says the list "reaches the fabric as sent", and rules are matched
 			// first-match, so reordering two groups changes what is permitted.
-			"security_groups": schema.ListAttribute{
+			nameSecurityGroups: schema.ListAttribute{
 				Required:    true,
 				ElementType: types.StringType,
 				MarkdownDescription: "Ids of the groups to attach, in the order the fabric should " +
@@ -181,7 +181,7 @@ func (r *vpcSecurityGroupsResource) Schema(ctx context.Context, _ resource.Schem
 					"default group is then reported here explicitly.",
 				PlanModifiers: []planmodifier.List{attachedGroups{"Planned as `security_groups` when that names any group."}},
 			},
-			"state": schema.StringAttribute{
+			nameState: schema.StringAttribute{
 				Computed: true,
 				MarkdownDescription: "The VPC's lifecycle state as last read. `updating` means the " +
 					"binding has been accepted and is still being rendered onto the owner's " +
@@ -225,7 +225,7 @@ func warnNoDefaultOnCreate(diags *diag.Diagnostics, vpc string) {
 // refuseEmptyBinding fails the plan of an empty list for a VPC with no
 // default group, which the platform refuses with 409.
 func refuseEmptyBinding(diags *diag.Diagnostics, vpc string) {
-	diags.AddAttributeError(path.Root("security_groups"),
+	diags.AddAttributeError(path.Root(nameSecurityGroups),
 		"This VPC can't take an empty list",
 		fmt.Sprintf("%q has no default security group to fall back to. %s An empty `security_groups` "+
 			"asks for the default group back, so the platform would refuse this write. List at least one "+
@@ -509,9 +509,9 @@ func (r *vpcSecurityGroupsResource) apply(ctx context.Context, plan vpcSecurityG
 	// token that marks the write as this instance's.
 	diags.Append(setBindingToken(ctx, private, token)...)
 	diags.Append(dst.SetAttribute(ctx, path.Root("vpc"), vpc)...)
-	diags.Append(dst.SetAttribute(ctx, path.Root("region"), target.region)...)
-	diags.Append(dst.SetAttribute(ctx, path.Root("project"), target.project)...)
-	diags.Append(dst.SetAttribute(ctx, path.Root("security_groups"), plan.SecurityGroups)...)
+	diags.Append(dst.SetAttribute(ctx, path.Root(nameRegion), target.region)...)
+	diags.Append(dst.SetAttribute(ctx, path.Root(nameProject), target.project)...)
+	diags.Append(dst.SetAttribute(ctx, path.Root(nameSecurityGroups), plan.SecurityGroups)...)
 	if diags.HasError() {
 		return vpcSecurityGroupsModel{}, diags
 	}

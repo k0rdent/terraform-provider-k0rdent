@@ -143,7 +143,7 @@ func (a clusterAnswer) readError() error {
 	if err := k0rdent.CheckResponse(a.response, a.raw); err != nil {
 		return err
 	}
-	return answeredWithout(a.response, "cluster")
+	return answeredWithout(a.response, nameCluster)
 }
 
 func (a clusterAnswer) snapshot() clusterNow {

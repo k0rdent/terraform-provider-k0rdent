@@ -22,7 +22,7 @@ var (
 )
 
 const (
-	addressPoolDataSourceSuffix = "address_pool"
+	addressPoolDataSourceSuffix = nameAddressPool
 )
 
 func newAddressPoolsDataSource() datasource.DataSource { return &addressPoolsDataSource{} }
@@ -77,9 +77,9 @@ func addressPoolEntryAttributes() map[string]schema.Attribute {
 			Computed:            true,
 			MarkdownDescription: "The pool's name.",
 		},
-		"display_name": readDisplayNameAttribute(),
-		"description":  readDescriptionAttribute(),
-		"ip_version": schema.StringAttribute{
+		nameDisplayName: readDisplayNameAttribute(),
+		nameDescription: readDescriptionAttribute(),
+		nameIPVersion: schema.StringAttribute{
 			Computed:            true,
 			MarkdownDescription: "IP family of every prefix in the pool. IPv4 only, today.",
 		},
@@ -92,7 +92,7 @@ func addressPoolEntryAttributes() map[string]schema.Attribute {
 			MarkdownDescription: "The blocks subnets are allocated from. Sorted lexically by prefix.",
 		},
 		// Same reasoning as `prefixes`.
-		"exclude_ranges": schema.ListAttribute{
+		nameExcludeRanges: schema.ListAttribute{
 			Computed:    true,
 			ElementType: types.StringType,
 			MarkdownDescription: "Addresses inside `prefixes` the operator has reserved. A subnet " +
@@ -114,11 +114,11 @@ func addressPoolEntryAttributes() map[string]schema.Attribute {
 			MarkdownDescription: "Whether subnets from this pool are reachable from outside the " +
 				"tenant VPC. A subnet's `allocate_gateway` only takes effect on a routable pool.",
 		},
-		"state": schema.StringAttribute{
+		nameState: schema.StringAttribute{
 			Computed:            true,
 			MarkdownDescription: "Lifecycle state. A pool that is not `active` cannot be allocated from.",
 		},
-		"self_link": schema.StringAttribute{
+		nameSelfLink: schema.StringAttribute{
 			Computed: true,
 			MarkdownDescription: "Platform-defined reference to this pool. **This is the value a `" +
 				ResourceName(subnetResourceSuffix) + "` takes as its `address_pool`.**",
@@ -137,15 +137,15 @@ func (d *addressPoolsDataSource) Schema(_ context.Context, _ datasource.SchemaRe
 			"way to fill in a subnet's `address_pool` is to be told the URI.\n\n" +
 			"Region-scoped, not project-scoped: a pool serves every project in its region.",
 		Attributes: map[string]schema.Attribute{
-			"region": dataSourceRegionAttribute(),
+			nameRegion: dataSourceRegionAttribute(),
 			"only_routable": schema.BoolAttribute{
 				Optional: true,
 				MarkdownDescription: "Return only pools whose subnets are reachable from outside the " +
 					"tenant VPC. Filtered in the provider, because the list operation takes no " +
 					"filter, so every pool is fetched either way.",
 			},
-			"display_name_regex": displayNameRegexAttribute("pools"),
-			"state":              stateFilterAttribute("pools", "state", addressPoolStatesFilter, false),
+			nameDisplayNameRegex: displayNameRegexAttribute("pools"),
+			nameState:            stateFilterAttribute("pools", nameState, addressPoolStatesFilter, false),
 			// See ADR 0006.
 			"address_pools": schema.ListNestedAttribute{
 				Computed: true,
@@ -239,7 +239,7 @@ func (d *addressPoolDataSource) Schema(_ context.Context, _ datasource.SchemaReq
 		MarkdownDescription: "The pool's name.",
 		Validators:          []validator.String{urlSafeIdentifier},
 	}
-	attrs["region"] = dataSourceRegionAttribute()
+	attrs[nameRegion] = dataSourceRegionAttribute()
 
 	resp.Schema = schema.Schema{
 		MarkdownDescription: "One AddressPool, by name.\n\n" +

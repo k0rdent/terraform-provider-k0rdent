@@ -68,7 +68,7 @@ func dataSourceRegionAttribute() schema.StringAttribute {
 	return schema.StringAttribute{
 		Optional:            true,
 		Computed:            true,
-		MarkdownDescription: "Region to read. Defaults to the provider's `region`.",
+		MarkdownDescription: descRegionRead,
 		Validators:          []validator.String{urlSafeIdentifier},
 	}
 }
@@ -89,7 +89,7 @@ func readDisplayNameAttribute() schema.StringAttribute {
 }
 
 func readDescriptionAttribute() schema.StringAttribute {
-	return schema.StringAttribute{Computed: true, MarkdownDescription: "Free-form text describing it, for people to read."}
+	return schema.StringAttribute{Computed: true, MarkdownDescription: descFreeForm}
 }
 
 func readTagsAttribute() schema.MapAttribute {
@@ -101,7 +101,7 @@ func readTagsAttribute() schema.MapAttribute {
 }
 
 func readStateAttribute() schema.StringAttribute {
-	return schema.StringAttribute{Computed: true, MarkdownDescription: "Lifecycle state as last read from the platform."}
+	return schema.StringAttribute{Computed: true, MarkdownDescription: descLifecycleState}
 }
 
 func readSelfLinkAttribute() schema.StringAttribute {
@@ -114,14 +114,14 @@ func vpcEntryAttributes() map[string]schema.Attribute {
 			Computed:            true,
 			MarkdownDescription: "The VPC's name.",
 		},
-		"display_name": readDisplayNameAttribute(),
+		nameDisplayName: readDisplayNameAttribute(),
 		"backend": schema.StringAttribute{
 			Computed: true,
 			MarkdownDescription: "Fabric backend serving the VPC. Only a `nico` VPC can carry " +
 				"security groups; on any other backend `security_groups` is always empty and " +
 				"attaching one is refused.",
 		},
-		"owner_kind": schema.StringAttribute{
+		nameOwnerKind: schema.StringAttribute{
 			Computed: true,
 			MarkdownDescription: "What created this VPC: a cluster or an instance group. " +
 				"Deleting that owner deletes the VPC.",
@@ -133,20 +133,20 @@ func vpcEntryAttributes() map[string]schema.Attribute {
 		// A List, and ordered. The contract is explicit that order is
 		// significant and round-trips what was written, so a Set would discard
 		// information the fabric acts on.
-		"security_groups": schema.ListAttribute{
+		nameSecurityGroups: schema.ListAttribute{
 			Computed:    true,
 			ElementType: types.StringType,
 			MarkdownDescription: "Ids of the attached security groups, in the order they were last " +
 				"set. Never empty on a live `nico` VPC: clearing the binding reinstates the platform's " +
 				"DEFAULT group rather than leaving none.",
 		},
-		"state": schema.StringAttribute{
+		nameState: schema.StringAttribute{
 			Computed: true,
 			MarkdownDescription: "Lifecycle state. `updating` means a security-group change has " +
 				"been accepted and `security_groups` is what the API will converge on, not " +
 				"necessarily what the fabric enforces yet.",
 		},
-		"self_link": schema.StringAttribute{
+		nameSelfLink: schema.StringAttribute{
 			Computed:            true,
 			MarkdownDescription: "Platform-defined reference to this VPC.",
 		},
@@ -171,10 +171,10 @@ func (d *vpcsDataSource) Schema(_ context.Context, _ datasource.SchemaRequest, r
 			"whenever the cluster has a pending change, which makes the VPC id unknown and " +
 			"replaces everything that names it.",
 		Attributes: map[string]schema.Attribute{
-			"region":             dataSourceRegionAttribute(),
-			"project":            dataSourceProjectAttribute(),
-			"display_name_regex": displayNameRegexAttribute("VPCs"),
-			"state":              stateFilterAttribute("VPCs", "state", vpcStatesFilter, false),
+			nameRegion:           dataSourceRegionAttribute(),
+			nameProject:          dataSourceProjectAttribute(),
+			nameDisplayNameRegex: displayNameRegexAttribute("VPCs"),
+			nameState:            stateFilterAttribute("VPCs", nameState, vpcStatesFilter, false),
 			// See ADR 0006.
 			"vpcs": schema.ListNestedAttribute{
 				Computed: true,
@@ -272,8 +272,8 @@ func (d *vpcDataSource) Schema(_ context.Context, _ datasource.SchemaRequest, re
 		MarkdownDescription: "The VPC's name.",
 		Validators:          []validator.String{urlSafeIdentifier},
 	}
-	attrs["region"] = dataSourceRegionAttribute()
-	attrs["project"] = dataSourceProjectAttribute()
+	attrs[nameRegion] = dataSourceRegionAttribute()
+	attrs[nameProject] = dataSourceProjectAttribute()
 
 	resp.Schema = schema.Schema{
 		MarkdownDescription: "One VPC, by name.\n\n" +

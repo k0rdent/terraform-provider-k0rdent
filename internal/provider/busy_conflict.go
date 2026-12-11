@@ -67,11 +67,11 @@ import (
 // decision stands on, are busyConflictDecisions in the test, which checks
 // this against them.
 var busyReasons = map[string][]string{
-	"createVPCPeering":     {conflictInUse},
-	"setVPCSecurityGroups": {conflictInUse},
-	"createSubnet":         {conflictInUse},
-	"updateSecurityGroup":  {conflictInUse},
-	"createSecurityGroup":  {"CONFLICT_DUPLICATE"},
+	operationCreateVPCPeering: {conflictInUse},
+	"setVPCSecurityGroups":    {conflictInUse},
+	"createSubnet":            {conflictInUse},
+	"updateSecurityGroup":     {conflictInUse},
+	"createSecurityGroup":     {"CONFLICT_DUPLICATE"},
 	// From API v1.4 the quota causes answer CONFLICT_STATE, except quota
 	// accounting that moved during the update, which answers
 	// CONFLICT_VERSION like a concurrent edit and so isn't sent again.
@@ -177,10 +177,10 @@ func (b *busyRetry) afterConflict(ctx context.Context, resp *http.Response, body
 
 	tflog.Info(ctx, "the platform refused the write while something it depends on is mid-change, "+
 		"so it's sent again once that settles", withRequestID(map[string]any{
-		"operation": b.operation,
-		"waiting":   dep.name,
-		"state":     state,
-		"refusals":  b.refusals,
+		nameOperation: b.operation,
+		"waiting":     dep.name,
+		nameState:     state,
+		"refusals":    b.refusals,
 	}, resp, body))
 	if err := b.awaitLeaving(ctx, dep); err != nil {
 		return false, fmt.Errorf("%s read %q, so this apply waited for it to settle before sending "+
@@ -207,8 +207,8 @@ func (b *busyRetry) resendOnceSettled(ctx context.Context, dep *dependency, resp
 	}
 	tflog.Info(ctx, "the platform refused the write, and what it depends on already reads settled, "+
 		"so it's sent once more", withRequestID(map[string]any{
-		"operation":  b.operation,
-		"dependency": dep.name,
+		nameOperation: b.operation,
+		"dependency":  dep.name,
 	}, resp, body))
 	return true, nil
 }
@@ -235,7 +235,7 @@ func (b *busyRetry) busyDependency(ctx context.Context) (dep dependency, state s
 		state, ok, err := dep.state(ctx)
 		if err != nil {
 			tflog.Debug(ctx, "could not read what a refused write depends on, so the refusal stands",
-				map[string]any{"operation": b.operation, "dependency": dep.name, "error": redactDiagnosticText(err.Error())})
+				map[string]any{nameOperation: b.operation, "dependency": dep.name, nameError: redactDiagnosticText(err.Error())})
 			continue
 		}
 		if ok && slices.Contains(dep.busy, state) {

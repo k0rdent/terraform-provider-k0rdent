@@ -285,121 +285,191 @@ type convergingCreate struct {
 //
 // A resource found by reading it back is done with the uid that read named.
 func (c convergingCreate) run(ctx context.Context) (createOutcome, createdAs, diag.Diagnostics) {
-	var diags diag.Diagnostics
-	lost, raced := 0, 0
+	s := &createSubmission{c: c}
 	for {
-		a := c.send(ctx)
-		if a.err == nil && statusOf(a.resp)/100 == 2 {
-			// The platform names the resource by the id it was sent, so an
-			// answer that leaves it out still says which one it made, and
-			// one that names another is refused rather than believed.
-			if a.id != "" && a.id != c.key.id {
-				c.addNamedAnother(&diags, statusOf(a.resp), a.id)
-				return createFailed, createdAs{}, diags
-			}
-			return createDone, createdAs{id: c.key.id, uid: a.uid}, diags
-		}
-
-		switch status := statusOf(a.resp); {
-		case a.err != nil:
-			if ctx.Err() != nil {
-				c.addUnconfirmed(&diags, a.err, nil)
-				return c.unconfirmed(diags)
-			}
-			l := c.lookup(ctx, c.key.id)
-			if l.failed() {
-				c.addUnconfirmed(&diags, a.err, &l)
-				return c.unconfirmed(diags)
-			}
-			if l.found {
-				return c.claim(&diags, c.key.id, l, "lost its answer", a)
-			}
-			lost++
-			if lost >= createAttempts {
-				addAPIError(&diags, c.what, nil, nil, a.err)
-				return createFailed, createdAs{}, diags
-			}
-			tflog.Info(ctx, "the create's answer was lost and the id reads as absent, so sending it again",
-				map[string]any{"id": c.key.id, "attempt": lost + 1, "error": redactDiagnosticText(a.err.Error())})
-
-		case status == http.StatusConflict:
-			l := c.lookup(ctx, c.key.id)
-			if l.found && c.proof(c.key.id, l) != "" {
-				return c.claim(&diags, c.key.id, l, "answered 409", a)
-			}
-			if !l.found && !l.failed() && c.lostRace(a) && raced+1 < createAttempts {
-				raced++
-				if err := c.pause(ctx, raced-1); err != nil {
-					// Nothing was made, so the refusal is the answer.
-					addAPIError(&diags, c.what, a.resp, a.body, nil)
-					return createFailed, createdAs{}, diags
-				}
-				tflog.Info(ctx, "the create lost a race and made nothing, so it's sent again",
-					withRequestID(map[string]any{"id": c.key.id, "attempt": raced + 1}, a.resp, a.body))
-				continue
-			}
-			// Something under the id that this call didn't make may be on its
-			// way out, like a security group still tearing down, so busy reads
-			// it before the 409 is reported as a name in use.
-			if !l.failed() {
-				again, waitErr := c.busy.afterConflict(ctx, a.resp, a.body)
-				if again {
-					continue
-				}
-				if waitErr != nil {
-					c.busy.report(&diags, c.what, a.resp, a.body, waitErr)
-					return createFailed, createdAs{}, diags
-				}
-			}
-			if l.found {
-				return c.claim(&diags, c.key.id, l, "answered 409", a)
-			}
-			addAPIError(&diags, c.what, a.resp, a.body, nil)
-			if l.failed() {
-				addLookupError(&diags, c.kind, c.key.id, l)
-			}
-			return createFailed, createdAs{}, diags
-
-		case status == http.StatusBadGateway || status == http.StatusGatewayTimeout:
-			if named := c.namedOnTimeout(a); named != "" {
-				if named != c.key.id {
-					c.addNamedAnother(&diags, status, named)
-					return createFailed, createdAs{}, diags
-				}
-				// The service's own answer to this request: it persisted the
-				// resource and timed out starting its workflow. That is proof
-				// enough, so the resource is waited out like a 201.
-				diags.AddWarning(
-					fmt.Sprintf("The %s was created, and its workflow was slow to start", c.kind),
-					fmt.Sprintf("The platform answered %d and named %s %q as created, so this apply "+
-						"waits for it to settle rather than sending the create again.", status, c.kind, named),
-				)
-				// A 504 carries no uid, so it's read back now rather than on
-				// the first read after the wait, which may come too late.
-				made := createdAs{id: named}
-				if l := c.lookup(ctx, named); l.found {
-					made.uid = l.uid
-				}
-				return createDone, made, diags
-			}
-			l := c.lookup(ctx, c.key.id)
-			if l.found {
-				return c.claim(&diags, c.key.id, l, fmt.Sprintf("answered %d", status), a)
-			}
-			addAPIError(&diags, c.what, a.resp, a.body, nil)
-			if l.failed() {
-				addLookupError(&diags, c.kind, c.key.id, l)
-				return c.unconfirmed(diags)
-			}
-			return createFailed, createdAs{}, diags
-
-		default:
-			if c.refused == nil || !c.refused(&diags, a.resp, a.body) {
-				addAPIError(&diags, c.what, a.resp, a.body, nil)
-			}
-			return createFailed, createdAs{}, diags
+		if end, ok := s.answer(ctx, c.send(ctx)); ok {
+			return end.outcome, end.made, s.diags
 		}
 	}
+}
+
+// createSubmission is one run of a converging create. It owns the
+// diagnostics and the two resend counts, which end with the run: lost counts
+// answers lost with the id reading as absent, raced counts 409s that lost a
+// race and made nothing.
+type createSubmission struct {
+	c           convergingCreate
+	diags       diag.Diagnostics
+	lost, raced int
+}
+
+// createEnd is how a run ends: its outcome and the object it ended on.
+type createEnd struct {
+	outcome createOutcome
+	made    createdAs
+}
+
+// ended turns the convergingCreate helpers' result into a run's end. Their
+// diagnostics are the run's own, already appended through the pointer.
+func ended(outcome createOutcome, made createdAs, _ diag.Diagnostics) (createEnd, bool) {
+	return createEnd{outcome: outcome, made: made}, true
+}
+
+// answer acts on one create answer. It returns false when the create is to be
+// sent again.
+func (s *createSubmission) answer(ctx context.Context, a createAnswer) (createEnd, bool) {
+	switch status := statusOf(a.resp); {
+	case a.err == nil && status/100 == 2:
+		return s.accepted(a)
+	case a.err != nil:
+		return s.lostAnswer(ctx, a)
+	case status == http.StatusConflict:
+		return s.conflict(ctx, a)
+	case status == http.StatusBadGateway || status == http.StatusGatewayTimeout:
+		return s.gateway(ctx, a, status)
+	default:
+		if s.c.refused == nil || !s.c.refused(&s.diags, a.resp, a.body) {
+			addAPIError(&s.diags, s.c.what, a.resp, a.body, nil)
+		}
+		return s.failed()
+	}
+}
+
+// failed ends the run with nothing to record.
+func (s *createSubmission) failed() (createEnd, bool) {
+	return createEnd{outcome: createFailed}, true
+}
+
+// accepted ends on a 2xx. The platform names the resource by the id it was
+// sent, so an answer that leaves it out still says which one it made, and one
+// that names another is refused rather than believed.
+func (s *createSubmission) accepted(a createAnswer) (createEnd, bool) {
+	c := s.c
+	if a.id != "" && a.id != c.key.id {
+		c.addNamedAnother(&s.diags, statusOf(a.resp), a.id)
+		return s.failed()
+	}
+	return createEnd{outcome: createDone, made: createdAs{id: c.key.id, uid: a.uid}}, true
+}
+
+// lostAnswer reads the id back after a create that got no answer, and sends
+// again while it reads as absent, up to createAttempts.
+func (s *createSubmission) lostAnswer(ctx context.Context, a createAnswer) (createEnd, bool) {
+	c := s.c
+	if ctx.Err() != nil {
+		c.addUnconfirmed(&s.diags, a.err, nil)
+		return ended(c.unconfirmed(s.diags))
+	}
+	l := c.lookup(ctx, c.key.id)
+	if l.failed() {
+		c.addUnconfirmed(&s.diags, a.err, &l)
+		return ended(c.unconfirmed(s.diags))
+	}
+	if l.found {
+		return ended(c.claim(&s.diags, c.key.id, l, "lost its answer", a))
+	}
+	s.lost++
+	if s.lost >= createAttempts {
+		addAPIError(&s.diags, c.what, nil, nil, a.err)
+		return s.failed()
+	}
+	tflog.Info(ctx, "the create's answer was lost and the id reads as absent, so sending it again",
+		map[string]any{"id": c.key.id, nameAttempt: s.lost + 1, nameError: redactDiagnosticText(a.err.Error())})
+	return createEnd{}, false
+}
+
+// conflict reads the id back after a 409. Provably this call's: done. A lost
+// race that made nothing, or a dependency busy says has settled: send again.
+// Otherwise the 409 is reported, or what was found under the id refused.
+func (s *createSubmission) conflict(ctx context.Context, a createAnswer) (createEnd, bool) {
+	c := s.c
+	l := c.lookup(ctx, c.key.id)
+	if l.found && c.proof(c.key.id, l) != "" {
+		return ended(c.claim(&s.diags, c.key.id, l, "answered 409", a))
+	}
+	if !l.found && !l.failed() && c.lostRace(a) && s.raced+1 < createAttempts {
+		return s.resendAfterRace(ctx, a)
+	}
+	// Something under the id that this call didn't make may be on its way out,
+	// like a security group still tearing down, so busy reads it before the
+	// 409 is reported as a name in use.
+	if !l.failed() {
+		again, waitErr := c.busy.afterConflict(ctx, a.resp, a.body)
+		if again {
+			return createEnd{}, false
+		}
+		if waitErr != nil {
+			c.busy.report(&s.diags, c.what, a.resp, a.body, waitErr)
+			return s.failed()
+		}
+	}
+	if l.found {
+		return ended(c.claim(&s.diags, c.key.id, l, "answered 409", a))
+	}
+	addAPIError(&s.diags, c.what, a.resp, a.body, nil)
+	if l.failed() {
+		addLookupError(&s.diags, c.kind, c.key.id, l)
+	}
+	return s.failed()
+}
+
+// resendAfterRace pauses before sending again a create that lost a race and
+// made nothing.
+func (s *createSubmission) resendAfterRace(ctx context.Context, a createAnswer) (createEnd, bool) {
+	c := s.c
+	s.raced++
+	if err := c.pause(ctx, s.raced-1); err != nil {
+		// Nothing was made, so the refusal is the answer.
+		addAPIError(&s.diags, c.what, a.resp, a.body, nil)
+		return s.failed()
+	}
+	tflog.Info(ctx, "the create lost a race and made nothing, so it's sent again",
+		withRequestID(map[string]any{"id": c.key.id, nameAttempt: s.raced + 1}, a.resp, a.body))
+	return createEnd{}, false
+}
+
+// gateway acts on a 502 or 504. A 504 naming an id in its metadata is the
+// service's own answer. Any other may have been carried out behind the
+// gateway, so the id is read back.
+func (s *createSubmission) gateway(ctx context.Context, a createAnswer, status int) (createEnd, bool) {
+	c := s.c
+	if named := c.namedOnTimeout(a); named != "" {
+		return s.namedTimeout(ctx, status, named)
+	}
+	l := c.lookup(ctx, c.key.id)
+	if l.found {
+		return ended(c.claim(&s.diags, c.key.id, l, fmt.Sprintf("answered %d", status), a))
+	}
+	addAPIError(&s.diags, c.what, a.resp, a.body, nil)
+	if l.failed() {
+		addLookupError(&s.diags, c.kind, c.key.id, l)
+		return ended(c.unconfirmed(s.diags))
+	}
+	return s.failed()
+}
+
+// namedTimeout ends on a 504 that names named as created.
+func (s *createSubmission) namedTimeout(ctx context.Context, status int, named string) (createEnd, bool) {
+	c := s.c
+	if named != c.key.id {
+		c.addNamedAnother(&s.diags, status, named)
+		return s.failed()
+	}
+	// The service's own answer to this request: it persisted the resource and
+	// timed out starting its workflow. That is proof enough, so the resource
+	// is waited out like a 201.
+	s.diags.AddWarning(
+		fmt.Sprintf("The %s was created, and its workflow was slow to start", c.kind),
+		fmt.Sprintf("The platform answered %d and named %s %q as created, so this apply "+
+			"waits for it to settle rather than sending the create again.", status, c.kind, named),
+	)
+	// A 504 carries no uid, so it's read back now rather than on the first
+	// read after the wait, which may come too late.
+	made := createdAs{id: named}
+	if l := c.lookup(ctx, named); l.found {
+		made.uid = l.uid
+	}
+	return createEnd{outcome: createDone, made: made}, true
 }
 
 // unconfirmed ends a create that a read could not settle. A generated id is
@@ -692,7 +762,7 @@ func (f createFinish[M]) run(ctx context.Context, create convergingCreate, plan 
 		return none, false
 	}
 
-	got, ok := finishCreateWait(f.wait(ctx, id), create.kind, create.resourceName, true, func(err error) {
+	got, ok := finishCreateWait(f.wait(ctx, id), create.kind, create.resourceName, func(err error) {
 		summary := f.waitSummary
 		if summary == "" {
 			summary = fmt.Sprintf("The %s did not become active", create.kind)
@@ -706,9 +776,11 @@ func (f createFinish[M]) run(ctx context.Context, create convergingCreate, plan 
 		default:
 			addWaitError(diags, summary, err)
 		}
-	}, func() (M, bool, diag.Diagnostics) { return f.read(ctx, id) },
-		fmt.Sprintf("The new %s could not be read back", create.kind),
-		fmt.Sprintf("`%s` reported %q as created but reading it answered 404.", f.operation, id), diags)
+	}, createWaitReadback[M]{
+		read:        func() (M, bool, diag.Diagnostics) { return f.read(ctx, id) },
+		goneSummary: fmt.Sprintf("The new %s could not be read back", create.kind),
+		goneDetail:  fmt.Sprintf("`%s` reported %q as created but reading it answered 404.", f.operation, id),
+	}, diags)
 	if ok {
 		diags.Append(state.Set(ctx, &got)...)
 	}

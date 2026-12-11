@@ -55,14 +55,14 @@ func (d *clusterCandidatesDataSource) Schema(_ context.Context, _ datasource.Sch
 				MarkdownDescription: "The cluster's exact id.",
 				Validators:          []validator.String{urlSafeIdentifier},
 			},
-			"state": schema.StringAttribute{
+			nameState: schema.StringAttribute{
 				Optional: true,
 				MarkdownDescription: "Return the cluster only when its `state` is this value. Filtered in the " +
 					"provider, on the one read of `id`. When the state differs, the list is empty.",
 				Validators: []validator.String{stringvalidator.OneOf(enumStrings(k0rdent.ClusterStateValues()...)...)},
 			},
-			"region":  dataSourceRegionAttribute(),
-			"project": dataSourceProjectAttribute(),
+			nameRegion:  dataSourceRegionAttribute(),
+			nameProject: dataSourceProjectAttribute(),
 			"clusters": schema.ListNestedAttribute{
 				Computed:            true,
 				MarkdownDescription: "The matching cluster, or an empty list when nothing exists under this id.",
@@ -72,13 +72,13 @@ func (d *clusterCandidatesDataSource) Schema(_ context.Context, _ datasource.Sch
 							Computed:            true,
 							MarkdownDescription: "The cluster's exact id.",
 						},
-						"uid":   uidDataSourceAttribute("cluster"),
-						"state": readStateAttribute(),
-						"region": schema.StringAttribute{
+						"uid":     uidDataSourceAttribute(nameCluster),
+						nameState: readStateAttribute(),
+						nameRegion: schema.StringAttribute{
 							Computed:            true,
 							MarkdownDescription: "The region the cluster was read in.",
 						},
-						"project": schema.StringAttribute{
+						nameProject: schema.StringAttribute{
 							Computed:            true,
 							MarkdownDescription: "The project the cluster was read in.",
 						},

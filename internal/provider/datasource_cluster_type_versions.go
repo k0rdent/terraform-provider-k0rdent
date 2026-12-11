@@ -79,17 +79,17 @@ func (d *clusterTypeVersionsDataSource) Schema(_ context.Context, _ datasource.S
 			"Each entry's `self_link` is version-scoped, which is what pins a cluster to an " +
 			"immutable version instead of to whatever the latest one becomes.",
 		Attributes: map[string]schema.Attribute{
-			"cluster_type": schema.StringAttribute{
+			nameClusterType: schema.StringAttribute{
 				Required:            true,
 				MarkdownDescription: "ClusterType slug whose history to read.",
 				Validators:          []validator.String{urlSafeIdentifier},
 			},
-			"region": schema.StringAttribute{
+			nameRegion: schema.StringAttribute{
 				Optional:            true,
-				MarkdownDescription: "Region to read. Defaults to the provider's `region`.",
+				MarkdownDescription: descRegionRead,
 				Validators:          []validator.String{urlSafeIdentifier},
 			},
-			"status": schema.StringAttribute{
+			nameStatus: schema.StringAttribute{
 				Optional: true,
 				MarkdownDescription: "Return only versions with this lifecycle status: " +
 					enumProse(k0rdent.ClusterTypeVersionStatusValues()) + ". Omit it for all of them. " +
@@ -99,7 +99,7 @@ func (d *clusterTypeVersionsDataSource) Schema(_ context.Context, _ datasource.S
 				// the plan.
 				Validators: []validator.String{oneOfEnum(k0rdent.ClusterTypeVersionStatusValues())},
 			},
-			"display_name_regex": func() schema.StringAttribute {
+			nameDisplayNameRegex: func() schema.StringAttribute {
 				a := displayNameRegexAttribute("versions")
 				a.MarkdownDescription += " It runs before each kept version is read for its " +
 					"`kubernetes_version`, so a narrow pattern also saves those reads."
@@ -120,31 +120,31 @@ func (d *clusterTypeVersionsDataSource) Schema(_ context.Context, _ datasource.S
 							Computed:            true,
 							MarkdownDescription: "UUID of this version. Stable, and what pins a reference.",
 						},
-						"version": schema.Int64Attribute{
+						nameVersion: schema.Int64Attribute{
 							Computed:            true,
-							MarkdownDescription: "Sequential version number, for display.",
+							MarkdownDescription: descSequentialVersion,
 						},
-						"display_name": schema.StringAttribute{Computed: true, MarkdownDescription: "Human-readable name, for display only."},
-						"description":  schema.StringAttribute{Computed: true, MarkdownDescription: "Free-form text describing it, for people to read, when one was set."},
-						"status": schema.StringAttribute{
+						nameDisplayName: schema.StringAttribute{Computed: true, MarkdownDescription: descDisplayName},
+						nameDescription: schema.StringAttribute{Computed: true, MarkdownDescription: descOptionalFreeForm},
+						nameStatus: schema.StringAttribute{
 							Computed: true,
 							MarkdownDescription: "`available`, `draft` or `deprecated`. The progression is " +
 								"forward-only and only `available` can back a new cluster.",
 						},
-						"created_at": schema.StringAttribute{
+						nameCreatedAt: schema.StringAttribute{
 							Computed: true,
 							MarkdownDescription: "When this version was created, as RFC 3339. This is a row " +
 								"timestamp, not a support commitment: the platform publishes no " +
 								"end-of-support date for a version.",
 						},
-						"kubernetes_version": schema.StringAttribute{
+						nameKubernetesVersion: schema.StringAttribute{
 							Computed: true,
 							MarkdownDescription: "The k0s version this version of the type provisions, as " +
 								"`vX.Y.Z`. Null for a ClusterType that is not Kubernetes-flavoured. Two " +
 								"entries can carry the same one: a new ClusterType version may change " +
 								"node pools or CIDRs and leave Kubernetes where it was.",
 						},
-						"self_link": schema.StringAttribute{
+						nameSelfLink: schema.StringAttribute{
 							Computed: true,
 							MarkdownDescription: "Version-scoped reference, suitable for a cluster's " +
 								"`cluster_type`. Binds this exact version, so a new one being published " +
@@ -326,9 +326,9 @@ func (d *clusterTypeVersionDataSource) Schema(_ context.Context, _ datasource.Sc
 			"A cluster created against that link stays on this version when a newer one is " +
 			"published; one created against the head link does not.",
 		Attributes: map[string]schema.Attribute{
-			"cluster_type": schema.StringAttribute{
+			nameClusterType: schema.StringAttribute{
 				Required:            true,
-				MarkdownDescription: "The ClusterType's id, its slug in the region's catalog.",
+				MarkdownDescription: descClusterTypeID,
 				Validators:          []validator.String{urlSafeIdentifier},
 			},
 			"version_id": schema.StringAttribute{
@@ -337,29 +337,29 @@ func (d *clusterTypeVersionDataSource) Schema(_ context.Context, _ datasource.Sc
 					ResourceName(clusterTypeVersionsDataSourceSuffix) + "`.",
 				Validators: []validator.String{versionIDCheck},
 			},
-			"region": schema.StringAttribute{
+			nameRegion: schema.StringAttribute{
 				Optional:            true,
-				MarkdownDescription: "Region to read. Defaults to the provider's `region`.",
+				MarkdownDescription: descRegionRead,
 				Validators:          []validator.String{urlSafeIdentifier},
 			},
-			"display_name": schema.StringAttribute{Computed: true, MarkdownDescription: "Human-readable name, for display only."},
-			"description":  schema.StringAttribute{Computed: true, MarkdownDescription: "Free-form text describing it, for people to read, when one was set."},
-			"status": schema.StringAttribute{
+			nameDisplayName: schema.StringAttribute{Computed: true, MarkdownDescription: descDisplayName},
+			nameDescription: schema.StringAttribute{Computed: true, MarkdownDescription: descOptionalFreeForm},
+			nameStatus: schema.StringAttribute{
 				Computed: true,
 				MarkdownDescription: "Lifecycle status of this version. A `deprecated` or `draft` " +
 					"version cannot back a new cluster, and this is the attribute to assert on " +
 					"before pinning to one.",
 			},
-			"version": schema.Int64Attribute{
+			nameVersion: schema.Int64Attribute{
 				Computed:            true,
-				MarkdownDescription: "Sequential version number, for display.",
+				MarkdownDescription: descSequentialVersion,
 			},
-			"self_link": schema.StringAttribute{
+			nameSelfLink: schema.StringAttribute{
 				Computed: true,
 				MarkdownDescription: "Version-scoped reference, for a cluster's `cluster_type`. This is " +
 					"the pinned form.",
 			},
-			"kubernetes_version": schema.StringAttribute{
+			nameKubernetesVersion: schema.StringAttribute{
 				Computed: true,
 				MarkdownDescription: "The k0s version this version provisions, as `vX.Y.Z`. Null for a " +
 					"ClusterType that is not Kubernetes-flavoured.",
@@ -367,7 +367,7 @@ func (d *clusterTypeVersionDataSource) Schema(_ context.Context, _ datasource.Sc
 			// A List, and position is not arbitrary: pools are keyed by `id`
 			// and a module selects on `role`, never on index. Same reasoning as
 			// the head-version data source.
-			"node_pools": schema.ListNestedAttribute{
+			nameNodePools: schema.ListNestedAttribute{
 				Computed:            true,
 				MarkdownDescription: "Node pools as they were defined at this version. Sorted by `id`.",
 				NestedObject:        schema.NestedAttributeObject{Attributes: clusterTypePoolAttributes()},

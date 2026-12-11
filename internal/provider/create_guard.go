@@ -42,8 +42,8 @@ func hardwareIDAttribute(name string) schema.StringAttribute {
 func plannedTarget(ctx context.Context, meta *Meta, plan tfsdk.Plan) (clusterTarget, string, bool) {
 	var id, region, project types.String
 	if plan.GetAttribute(ctx, path.Root("id"), &id).HasError() ||
-		plan.GetAttribute(ctx, path.Root("region"), &region).HasError() ||
-		plan.GetAttribute(ctx, path.Root("project"), &project).HasError() {
+		plan.GetAttribute(ctx, path.Root(nameRegion), &region).HasError() ||
+		plan.GetAttribute(ctx, path.Root(nameProject), &project).HasError() {
 		return clusterTarget{}, "", false
 	}
 	if id.IsNull() || id.IsUnknown() || id.ValueString() == "" {
@@ -223,9 +223,9 @@ func readPlanned(ctx context.Context, meta *Meta, plan tfsdk.Plan, kind, suffix 
 	}
 	state, ok, err := read(target, id)
 	if err != nil {
-		tflog.Debug(ctx, "the plan-time read of the "+kind+" failed", map[string]any{"error": redactDiagnosticText(err.Error())})
+		tflog.Debug(ctx, "the plan-time read of the "+kind+" failed", map[string]any{nameError: redactDiagnosticText(err.Error())})
 	}
-	if !ok || state == "deleting" || state == "deleted" {
+	if !ok || state == stateDeleting || state == "deleted" {
 		return existing{}, false
 	}
 	return existing{kind: kind, resourceName: ResourceName(suffix), target: target, id: id, state: state}, true

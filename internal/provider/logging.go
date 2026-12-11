@@ -22,8 +22,8 @@ func (t loggingTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	ctx := req.Context()
 	started := time.Now()
 	tflog.Trace(ctx, "platform request", map[string]any{
-		"method": req.Method,
-		"path":   req.URL.Path,
+		nameMethod: req.Method,
+		"path":     req.URL.Path,
 	})
 
 	resp, err := t.base.RoundTrip(req)
@@ -31,18 +31,18 @@ func (t loggingTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	if err != nil {
 		// Transport errors can wrap an upstream answer, so redaction applies.
 		tflog.Trace(ctx, "platform request failed before a response", map[string]any{
-			"method":   req.Method,
+			nameMethod: req.Method,
 			"path":     req.URL.Path,
 			"duration": elapsed.String(),
-			"error":    redactDiagnosticText(err.Error()),
+			nameError:  redactDiagnosticText(err.Error()),
 		})
 		return nil, err
 	}
 
 	fields := map[string]any{
-		"method":   req.Method,
+		nameMethod: req.Method,
 		"path":     req.URL.Path,
-		"status":   resp.StatusCode,
+		nameStatus: resp.StatusCode,
 		"duration": elapsed.String(),
 	}
 	// On a failure the id also reaches the operator through the diagnostic; on a

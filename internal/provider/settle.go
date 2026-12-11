@@ -316,7 +316,7 @@ func (k stateKind[T]) startDelete(ctx context.Context, cfg waitConfig, what apiC
 			switch {
 			case ok && state == k.deleting:
 				tflog.Info(ctx, "the "+k.name+" is already being deleted, so that delete is waited out rather than sent again",
-					map[string]any{"state": state})
+					map[string]any{nameState: state})
 				return deleteAccepted
 			case ok && slices.Contains(k.busy, state):
 				if next, done := k.awaitDeletable(ctx, cfg, state, waits, read, diags); done {
@@ -355,7 +355,7 @@ func (k stateKind[T]) startDelete(ctx context.Context, cfg waitConfig, what apiC
 				switch {
 				case ok && state == k.deleting:
 					tflog.Info(ctx, "the delete was refused because the "+k.name+" is already being deleted, so it's waited out",
-						withRequestID(map[string]any{"state": state}, resp, raw))
+						withRequestID(map[string]any{nameState: state}, resp, raw))
 					return deleteAccepted
 				case ok && slices.Contains(k.busy, state) && refusedInUse(resp, raw):
 					if next, done := k.awaitDeletable(ctx, cfg, state, waits, read, diags); done {
@@ -381,7 +381,7 @@ func (k stateKind[T]) startDelete(ctx context.Context, cfg waitConfig, what apiC
 // and was reported. Otherwise the resource can be deleted now.
 func (k stateKind[T]) awaitDeletable(ctx context.Context, cfg waitConfig, state string, waited int, read stateRead[T], diags *diag.Diagnostics) (next deleteStart, done bool) {
 	tflog.Info(ctx, "the platform deletes the "+k.name+" only once its operation finishes, so the destroy waits for it",
-		map[string]any{"state": state, "waited": waited})
+		map[string]any{nameState: state, "waited": waited})
 	paused := waited == 0
 	last := state
 	gone, deleting := false, false
@@ -548,5 +548,5 @@ func reasonString(r *k0rdent.StateReason) string {
 // It's left out of a list: adopting it plans against an object about to be
 // gone, and the apply after that would create it again.
 func goingAway(state string) bool {
-	return state == "deleting" || state == "deleted"
+	return state == stateDeleting || state == "deleted"
 }

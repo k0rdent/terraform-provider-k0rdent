@@ -100,7 +100,7 @@ internal/provider/clear_metadata_internal_test.go	0
 internal/provider/client_operations_internal_test.go	0
 internal/provider/cluster_adopt.go	2
 internal/provider/cluster_adopt_internal_test.go	0
-internal/provider/cluster_cancel.go	19
+internal/provider/cluster_cancel.go	12
 internal/provider/cluster_cancel_internal_test.go	17
 internal/provider/cluster_create_failed.go	1
 internal/provider/cluster_create_failed_internal_test.go	0
@@ -137,7 +137,7 @@ internal/provider/config_internal_test.go	23
 internal/provider/configure_internal_test.go	19
 internal/provider/conflict_reasons_internal_test.go	7
 internal/provider/contract_limits.go	16
-internal/provider/create_converge.go	53
+internal/provider/create_converge.go	50
 internal/provider/create_converge_internal_test.go	3
 internal/provider/create_finish_internal_test.go	11
 internal/provider/create_guard.go	2
@@ -270,7 +270,7 @@ internal/provider/request_rule_internal_test.go	14
 internal/provider/required_collections_internal_test.go	9
 internal/provider/resource_file_store.go	150
 internal/provider/resource_instance_group.go	64
-internal/provider/resource_kubernetes_cluster.go	132
+internal/provider/resource_kubernetes_cluster.go	127
 internal/provider/resource_network.go	74
 internal/provider/resource_project.go	35
 internal/provider/resource_security_group.go	47

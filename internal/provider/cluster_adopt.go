@@ -94,7 +94,7 @@ func (r *clusterResource) checkAdoptOnly(ctx context.Context, plan tfsdk.Plan, s
 	token := createTokenOf(presentMap(a.cluster.Tags))
 	if !configuredToken.IsUnknown() && !matchesCreateToken(configuredToken.ValueString(), token) {
 		found := existing{
-			kind: "cluster", resourceName: ResourceName(clusterResourceSuffix), target: target, id: id,
+			kind: nameCluster, resourceName: ResourceName(clusterResourceSuffix), target: target, id: id,
 			state: stateString(a.cluster.State), tagged: true,
 		}
 		found.refuseAdopt(diags, token, held)
@@ -187,8 +187,8 @@ func (r *clusterResource) ValidateConfig(ctx context.Context, req resource.Valid
 // everything else comes from the refresh or import.
 func adoptInputs() []string {
 	return []string{
-		"cluster_type", "description", "display_name", "node_pool", "security_groups",
-		"ssh_access", nameStorageCeilingGiB, "tags",
+		nameClusterType, nameDescription, nameDisplayName, nameNodePool, nameSecurityGroups,
+		nameSSHAccess, nameStorageCeilingGiB, "tags",
 	}
 }
 
@@ -214,8 +214,8 @@ func planAdoptedCluster(req resource.ModifyPlanRequest, resp *resource.ModifyPla
 		}
 		planned[name] = observed
 	}
-	if value := configured["ssh_public_keys_wo"]; !value.IsNull() {
-		resp.Diagnostics.AddAttributeWarning(path.Root("ssh_public_keys_wo"), "Adopt-only ignores configured SSH keys",
+	if value := configured[nameSSHPublicKeysWO]; !value.IsNull() {
+		resp.Diagnostics.AddAttributeWarning(path.Root(nameSSHPublicKeysWO), "Adopt-only ignores configured SSH keys",
 			"This run doesn't change or compare `ssh_public_keys_wo`. Set `adopt_only = false` to apply a change to the cluster.")
 	}
 	resp.RequiresReplace = slices.DeleteFunc(resp.RequiresReplace, func(p path.Path) bool {
@@ -241,9 +241,9 @@ func planUnconfiguredClusterMetadata(ctx context.Context, req resource.ModifyPla
 		return
 	}
 	for name, zero := range map[string]any{
-		"display_name": types.StringNull(),
-		"description":  types.StringNull(),
-		"tags":         types.MapNull(types.StringType),
+		nameDisplayName: types.StringNull(),
+		nameDescription: types.StringNull(),
+		"tags":          types.MapNull(types.StringType),
 	} {
 		p := path.Root(name)
 		var value attr.Value

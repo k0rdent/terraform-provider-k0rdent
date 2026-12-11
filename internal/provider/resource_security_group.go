@@ -109,13 +109,13 @@ const (
 // are ordered independently and merging them makes that order unrepresentable.
 func ruleAttributes() map[string]schema.Attribute {
 	return map[string]schema.Attribute{
-		"action": schema.StringAttribute{
+		nameAction: schema.StringAttribute{
 			Required: true,
 			MarkdownDescription: enumProse(k0rdent.SecurityGroupRuleActionValues()) +
 				". Lowercase: an uppercase spelling is rejected, not normalised.",
 			Validators: []validator.String{oneOfEnum(k0rdent.SecurityGroupRuleActionValues())},
 		},
-		"protocol": schema.StringAttribute{
+		nameProtocol: schema.StringAttribute{
 			Required: true,
 			MarkdownDescription: enumProse(k0rdent.SecurityGroupRuleProtocolValues()) + ". `icmp6` is distinct from " +
 				"`icmp`: a rule written for one does not match the other. Only `tcp` and `udp` " +
@@ -189,27 +189,27 @@ func (r *securityGroupResource) Schema(ctx context.Context, _ resource.SchemaReq
 			"address isn't filtered at all.\n\n" +
 			"Requires `region` and `project` on the provider.",
 		Blocks: map[string]schema.Block{
-			"timeouts": timeouts.Block(ctx, timeouts.Opts{
+			nameTimeouts: timeouts.Block(ctx, timeouts.Opts{
 				Create: true, Update: true, Delete: true,
 			}),
 			// Blocks, not attributes, and ordered. `ingress { ... }` repeated is
 			// how every provider in the field writes a rule list, and the order
 			// the configuration is written in is the order traffic is matched
 			// in, so a Set would silently reorder the filter.
-			"ingress": schema.ListNestedBlock{
+			nameIngress: schema.ListNestedBlock{
 				MarkdownDescription: ingressRulesDescription,
 				NestedObject:        schema.NestedBlockObject{Attributes: ruleAttributes()},
 			},
 			// Ordered for the same reason as ingress, and independently of it:
 			// the two lists are evaluated separately.
-			"egress": schema.ListNestedBlock{
+			nameEgress: schema.ListNestedBlock{
 				MarkdownDescription: egressRulesDescription,
 				NestedObject:        schema.NestedBlockObject{Attributes: ruleAttributes()},
 			},
 		},
 		Attributes: map[string]schema.Attribute{
-			"region":  regionAttribute(),
-			"project": projectAttribute(),
+			nameRegion:  regionAttribute(),
+			nameProject: projectAttribute(),
 			// Optional+Computed: the provider generates a name when one is
 			// omitted, and the name is immutable. Naming the create is what
 			// makes a retried one safe: a repeat is a 409 rather than a second
@@ -228,13 +228,13 @@ func (r *securityGroupResource) Schema(ctx context.Context, _ resource.SchemaReq
 				},
 				Validators: idValidators(),
 			},
-			"display_name": schema.StringAttribute{
+			nameDisplayName: schema.StringAttribute{
 				Optional:            true,
 				MarkdownDescription: "Human-friendly name. Free text, not unique.",
 			},
-			"description": schema.StringAttribute{
+			nameDescription: schema.StringAttribute{
 				Optional:            true,
-				MarkdownDescription: "Free-form text describing it, for people to read.",
+				MarkdownDescription: descFreeForm,
 			},
 			"tags": schema.MapAttribute{
 				Optional:    true,
@@ -245,25 +245,25 @@ func (r *securityGroupResource) Schema(ctx context.Context, _ resource.SchemaReq
 				Validators: []validator.Map{reservedTags},
 			},
 			tagsAllAttribute: tagsAllSchemaAttribute(""),
-			"rule_count": schema.Int64Attribute{
+			nameRuleCount: schema.Int64Attribute{
 				Computed: true,
 				MarkdownDescription: "Rules in the group, ingress plus egress, as the platform counts " +
 					"them. A write is refused when it would push this above 256.",
 				PlanModifiers: []planmodifier.Int64{ruleCount{"Planned as the number of `ingress` and `egress` rules."}},
 			},
 			// Who owns a group is settled when it's made.
-			"owner_kind": schema.StringAttribute{
+			nameOwnerKind: schema.StringAttribute{
 				Computed: true,
 				MarkdownDescription: "Set to `vpc` when the platform owns this group rather than the " +
 					"tenant: a VPC's DEFAULT group. Such a group cannot be modified or deleted, " +
 					"so a value here means this resource cannot manage what it is pointed at.",
 				PlanModifiers: []planmodifier.String{stringplanmodifier.UseStateForUnknown()},
 			},
-			"state": schema.StringAttribute{
+			nameState: schema.StringAttribute{
 				Computed:            true,
-				MarkdownDescription: "Lifecycle state as last read from the platform.",
+				MarkdownDescription: descLifecycleState,
 			},
-			"self_link": schema.StringAttribute{
+			nameSelfLink: schema.StringAttribute{
 				Computed:            true,
 				MarkdownDescription: "Platform-defined reference to this group.",
 				PlanModifiers:       []planmodifier.String{stringplanmodifier.UseStateForUnknown()},
@@ -275,7 +275,7 @@ func (r *securityGroupResource) Schema(ctx context.Context, _ resource.SchemaReq
 
 // ValidateConfig rejects a port range on a protocol that cannot carry one.
 func (r *securityGroupResource) ValidateConfig(ctx context.Context, req resource.ValidateConfigRequest, resp *resource.ValidateConfigResponse) {
-	for _, direction := range []string{"ingress", "egress"} {
+	for _, direction := range []string{nameIngress, nameEgress} {
 		// A `dynamic` block over a variable is unknown under `terraform validate`.
 		var list types.List
 		resp.Diagnostics.Append(req.Config.GetAttribute(ctx, path.Root(direction), &list)...)
@@ -330,10 +330,10 @@ func (r *securityGroupResource) ModifyPlan(ctx context.Context, req resource.Mod
 	// "vpc" specifically: the attribute is populated for every group the
 	// platform owns, and `vpc` is the only owner kind the contract declares.
 	owned := string(k0rdent.SecurityGroupOwnerKindVpc)
-	planTagsAllOwned(ctx, r.meta, securityGroupKind, "owner_kind", owned, req, resp)
-	refusePlatformOwned(ctx, "owner_kind", owned,
-		[]string{"display_name", "description", "tags", "ingress", "egress"}, req, resp)
-	refuseOwnedCreate(ctx, r.meta, ownedKind{securityGroupKind, ResourceName(securityGroupResourceSuffix), "owner_kind"},
+	planTagsAllOwned(ctx, r.meta, securityGroupKind, nameOwnerKind, owned, req, resp)
+	refusePlatformOwned(ctx, nameOwnerKind, owned,
+		[]string{nameDisplayName, nameDescription, "tags", nameIngress, nameEgress}, req, resp)
+	refuseOwnedCreate(ctx, r.meta, ownedKind{securityGroupKind, ResourceName(securityGroupResourceSuffix), nameOwnerKind},
 		func(ctx context.Context, target clusterTarget, id string) (string, string, bool) {
 			got, err := r.meta.Client.GetSecurityGroupWithResponse(ctx, target.region, target.project, id)
 			if err != nil || got.JSON200 == nil || got.JSON200.OwnerKind == nil || string(*got.JSON200.OwnerKind) != owned {
@@ -548,7 +548,7 @@ func (r *securityGroupResource) Delete(ctx context.Context, req resource.DeleteR
 func (r *securityGroupResource) ops() scopedOps[securityGroupModel, k0rdent.SecurityGroup] {
 	return scopedOps[securityGroupModel, k0rdent.SecurityGroup]{
 		meta: r.meta, states: securityGroupStates,
-		ownedBy: "owner_kind", ownedValue: string(k0rdent.SecurityGroupOwnerKindVpc),
+		ownedBy: nameOwnerKind, ownedValue: string(k0rdent.SecurityGroupOwnerKindVpc),
 		reader: func(t clusterTarget, at securityGroupModel) stateRead[k0rdent.SecurityGroup] {
 			return r.reader(t, at.ID.ValueString())
 		},

@@ -216,10 +216,10 @@ func (g callGraph) reachedOnlyFrom(obj types.Object, entries ...string) bool {
 	return walk(obj)
 }
 
-// destroyRule walks the package once and answers how many of each kind of
-// site it found, and every site outside what's allowed to reach it.
-func destroyRule(c checkedPackage) (map[string]int, []string) {
-	scan := destroyRuleScan{
+// scanPackage walks every declaration in c once. Every reachability rule
+// builds its graph here, so each one follows interface calls the same way.
+func scanPackage(c checkedPackage) *destroyRuleScan {
+	scan := &destroyRuleScan{
 		source: c, graph: callGraph{},
 		receivers: concreteReceivers(c), dispatch: map[interfaceMethod][]*types.Func{},
 	}
@@ -228,6 +228,13 @@ func destroyRule(c checkedPackage) (map[string]int, []string) {
 			scan.visitDeclaration(decl)
 		}
 	}
+	return scan
+}
+
+// destroyRule walks the package once and answers how many of each kind of
+// site it found, and every site outside what's allowed to reach it.
+func destroyRule(c checkedPackage) (map[string]int, []string) {
+	scan := scanPackage(c)
 
 	found := map[string]int{}
 	var offenders []string

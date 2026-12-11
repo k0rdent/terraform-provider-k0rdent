@@ -87,7 +87,7 @@ func readObjectFilter(ctx context.Context, tags types.Map, displayNameRegex, sta
 		re, err := regexp.Compile(displayNameRegex.ValueString())
 		if err != nil {
 			// Local: configuration validation, no request made.
-			diags.AddAttributeError(path.Root("display_name_regex"), "Not a regular expression", err.Error())
+			diags.AddAttributeError(path.Root(nameDisplayNameRegex), "Not a regular expression", err.Error())
 		}
 		f.displayName = re
 	}
@@ -151,14 +151,17 @@ func listedTagsAttribute() schema.MapAttribute {
 	}
 }
 
-const filteredInProvider = "Filtered in the provider, after the whole list is read: the list operation takes no such filter."
+const (
+	filteredInProvider   = "Filtered in the provider, after the whole list is read: the list operation takes no such filter."
+	descListFilterPrefix = "Return only the "
+)
 
 // tagsFilterAttribute is the `tags` filter for a list of `noun`.
 func tagsFilterAttribute(noun string) schema.MapAttribute {
 	return schema.MapAttribute{
 		Optional:    true,
 		ElementType: types.StringType,
-		MarkdownDescription: "Return only the " + noun + " carrying every one of these tags with " +
+		MarkdownDescription: descListFilterPrefix + noun + " carrying every one of these tags with " +
 			"exactly this value. Tags beyond these don't matter. " + filteredInProvider,
 		Validators: []validator.Map{noNullTagValue{"every tag value must be set: a null value matches nothing"}},
 	}
@@ -169,7 +172,7 @@ func tagsFilterAttribute(noun string) schema.MapAttribute {
 func displayNameRegexAttribute(noun string) schema.StringAttribute {
 	return schema.StringAttribute{
 		Optional: true,
-		MarkdownDescription: "Return only the " + noun + " whose `display_name` matches this " +
+		MarkdownDescription: descListFilterPrefix + noun + " whose `display_name` matches this " +
 			"regular expression, in the RE2 syntax Terraform's own `regex` function takes. The " +
 			"match isn't anchored, so `prod` finds `preprod-a`: write `^prod-` for a prefix. One " +
 			"with no `display_name` never matches. " + filteredInProvider,
@@ -188,7 +191,7 @@ func stateFilterAttribute(noun, attr string, values []string, sentToPlatform boo
 	}
 	return schema.StringAttribute{
 		Optional:            true,
-		MarkdownDescription: "Return only the " + noun + " whose `" + attr + "` is this value. " + where,
+		MarkdownDescription: descListFilterPrefix + noun + " whose `" + attr + "` is this value. " + where,
 		Validators:          []validator.String{stringvalidator.OneOf(values...)},
 	}
 }

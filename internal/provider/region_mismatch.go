@@ -58,7 +58,7 @@ func (t *regionMismatchTransport) annotate(req *http.Request, resp *http.Respons
 		return resp
 	}
 	p, ok := routeOf(id).params(req.URL.EscapedPath())
-	if !ok || p["region"] == "" || p["project"] == "" {
+	if !ok || p[nameRegion] == "" || p[nameProject] == "" {
 		return resp
 	}
 	// The body is read here and handed back unread, so the caller decodes
@@ -74,7 +74,7 @@ func (t *regionMismatchTransport) annotate(req *http.Request, resp *http.Respons
 	if !k0rdent.NewAPIError(resp, body).HasReason(regionMismatch) {
 		return resp
 	}
-	asked, project := p["region"], p["project"]
+	asked, project := p[nameRegion], p[nameProject]
 	resp.Header.Set(mismatchProjectHeader, project)
 	resp.Header.Set(mismatchAskedHeader, asked)
 	if region, ok := t.lookup(req.Context(), project); ok {

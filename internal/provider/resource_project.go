@@ -120,7 +120,7 @@ func (r *projectResource) Schema(ctx context.Context, _ resource.SchemaRequest, 
 		Blocks: map[string]schema.Block{
 			// Only delete waits. See the type comment: the contract declares no
 			// in-progress state for a create, so there is nothing to wait out.
-			"timeouts": timeouts.Block(ctx, timeouts.Opts{Delete: true}),
+			nameTimeouts: timeouts.Block(ctx, timeouts.Opts{Delete: true}),
 		},
 		Attributes: map[string]schema.Attribute{
 			"id": schema.StringAttribute{
@@ -136,7 +136,7 @@ func (r *projectResource) Schema(ctx context.Context, _ resource.SchemaRequest, 
 				},
 				Validators: idValidators(),
 			},
-			"organization_id": schema.StringAttribute{
+			nameOrganizationID: schema.StringAttribute{
 				Required: true,
 				MarkdownDescription: "The organization to create the project in. A project cannot be " +
 					"moved between organizations, so changing this replaces it. The platform refuses " +
@@ -152,7 +152,7 @@ func (r *projectResource) Schema(ctx context.Context, _ resource.SchemaRequest, 
 				PlanModifiers: []planmodifier.String{stringplanmodifier.RequiresReplace()},
 				Validators:    []validator.String{urlSafeIdentifier},
 			},
-			"region": schema.StringAttribute{
+			nameRegion: schema.StringAttribute{
 				Optional: true,
 				Computed: true,
 				MarkdownDescription: "The region the project is created in and locked to. Every regional " +
@@ -164,15 +164,15 @@ func (r *projectResource) Schema(ctx context.Context, _ resource.SchemaRequest, 
 					"required reads back with none and can't be given one: leave `region` out for it.",
 				Validators: regionIDValidators(),
 			},
-			"display_name": schema.StringAttribute{
+			nameDisplayName: schema.StringAttribute{
 				Optional:            true,
 				MarkdownDescription: "Human-friendly name. Mutable. Removing it clears it.",
 			},
-			"description": schema.StringAttribute{
+			nameDescription: schema.StringAttribute{
 				Optional:            true,
 				MarkdownDescription: "Free-form description. Mutable. Removing it clears it.",
 			},
-			"status": schema.StringAttribute{
+			nameStatus: schema.StringAttribute{
 				Computed: true,
 				MarkdownDescription: "Lifecycle status as last read. `active` is usable. `suspended` and " +
 					"`disabled` are steady states the platform can hold a project in, and are " +
@@ -181,7 +181,7 @@ func (r *projectResource) Schema(ctx context.Context, _ resource.SchemaRequest, 
 				// two text fields and nothing else.
 				PlanModifiers: []planmodifier.String{stringplanmodifier.UseStateForUnknown()},
 			},
-			"self_link": schema.StringAttribute{
+			nameSelfLink: schema.StringAttribute{
 				Computed:            true,
 				MarkdownDescription: "Platform-defined reference to this project.",
 				PlanModifiers:       []planmodifier.String{stringplanmodifier.UseStateForUnknown()},
@@ -211,7 +211,7 @@ func (r *projectResource) planRegion(ctx context.Context, req resource.ModifyPla
 	if req.Plan.Raw.IsNull() {
 		return // a destroy
 	}
-	at := path.Root("region")
+	at := path.Root(nameRegion)
 	var config, state types.String
 	resp.Diagnostics.Append(req.Config.GetAttribute(ctx, at, &config)...)
 	creating := req.State.Raw.IsNull()
@@ -280,7 +280,7 @@ func (r *projectResource) Create(ctx context.Context, req resource.CreateRequest
 	// id proves a project found after a lost answer is this one.
 	key, err := newCreateKey(plan.ID, false)
 	if err != nil {
-		addCreateKeyError(&resp.Diagnostics, "project", err)
+		addCreateKeyError(&resp.Diagnostics, nameProject, err)
 		return
 	}
 	org := plan.OrganizationID.ValueString()
@@ -298,7 +298,7 @@ func (r *projectResource) Create(ctx context.Context, req resource.CreateRequest
 	// is lost the read that proves the project is this one supplies it.
 	var got *k0rdent.Project
 	outcome, made, diags := convergingCreate{
-		key: key, kind: "project", what: "create the project",
+		key: key, kind: nameProject, what: "create the project",
 		resourceName: ResourceName(projectResourceSuffix),
 		importID:     func(id string) string { return org + "/" + id },
 		send: func(ctx context.Context) createAnswer {
@@ -355,7 +355,7 @@ func (r *projectResource) Read(ctx context.Context, req resource.ReadRequest, re
 		return
 	}
 
-	got, diags := readObject(ctx, "project", r.reader(state.OrganizationID.ValueString(), state.ID.ValueString()))
+	got, diags := readObject(ctx, nameProject, r.reader(state.OrganizationID.ValueString(), state.ID.ValueString()))
 	resp.Diagnostics.Append(diags...)
 	if resp.Diagnostics.HasError() {
 		return
@@ -368,7 +368,7 @@ func (r *projectResource) Read(ctx context.Context, req resource.ReadRequest, re
 	}
 
 	out := projectStateFrom(*got, state)
-	if !refreshedOwnObject(ctx, req.Private, resp, "project", state.ID.ValueString(), out.uid) {
+	if !refreshedOwnObject(ctx, req.Private, resp, nameProject, state.ID.ValueString(), out.uid) {
 		return
 	}
 	resp.Diagnostics.Append(resp.State.Set(ctx, &out)...)
@@ -470,7 +470,7 @@ func (r *projectResource) reader(org, id string) stateRead[k0rdent.Project] {
 // project is only waited on while it is deleted, and reports `status` where
 // everything else reports `state`.
 var projectStates = stateKind[k0rdent.Project]{
-	name:     "project",
+	name:     nameProject,
 	resource: projectResourceSuffix,
 	// deleteProjectInOrg answers 409 for two causes: the project is already
 	// `deleting`, which a timed-out earlier destroy or a resent DELETE leaves
@@ -517,7 +517,7 @@ func (r *projectResource) ImportState(ctx context.Context, req resource.ImportSt
 			return
 		}
 	}
-	resp.Diagnostics.Append(resp.State.SetAttribute(ctx, path.Root("organization_id"), org)...)
+	resp.Diagnostics.Append(resp.State.SetAttribute(ctx, path.Root(nameOrganizationID), org)...)
 	resp.Diagnostics.Append(resp.State.SetAttribute(ctx, path.Root("id"), id)...)
 }
 
@@ -526,9 +526,9 @@ func (r *projectResource) ImportState(ctx context.Context, req resource.ImportSt
 // so it's refused here, naming the attribute it was in.
 func projectIdentityImportID(ctx context.Context, identity *tfsdk.ResourceIdentity, diags *diag.Diagnostics) string {
 	var org, id types.String
-	diags.Append(identity.GetAttribute(ctx, path.Root("organization_id"), &org)...)
+	diags.Append(identity.GetAttribute(ctx, path.Root(nameOrganizationID), &org)...)
 	diags.Append(identity.GetAttribute(ctx, path.Root("id"), &id)...)
-	for name, v := range map[string]string{"organization_id": org.ValueString(), "id": id.ValueString()} {
+	for name, v := range map[string]string{nameOrganizationID: org.ValueString(), "id": id.ValueString()} {
 		if strings.Contains(v, "/") {
 			diags.AddAttributeError(path.Root(name), "The import identity is not in the expected form",
 				fmt.Sprintf("`%s` is %q, and it's a single id, with no slash: lower-case letters, digits "+
@@ -550,7 +550,7 @@ func projectIdentityImportID(ctx context.Context, identity *tfsdk.ResourceIdenti
 // bare id is looked up.
 func (r *projectResource) IdentitySchema(_ context.Context, _ resource.IdentitySchemaRequest, resp *resource.IdentitySchemaResponse) {
 	resp.IdentitySchema = identityschema.Schema{Attributes: map[string]identityschema.Attribute{
-		"organization_id": identityschema.StringAttribute{
+		nameOrganizationID: identityschema.StringAttribute{
 			OptionalForImport: true,
 			Description: "Id of the organization that holds the project. Left out on import, it is " +
 				"looked up, and an id more than one organization holds is refused.",

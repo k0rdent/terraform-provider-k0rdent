@@ -119,7 +119,7 @@ func recomputed(plan tfsdk.Plan, state tfsdk.State, config, planned attr.Value) 
 
 func settledBefore(ctx context.Context, table stateTable, state tfsdk.State, diags *diag.Diagnostics) bool {
 	var prior types.String
-	diags.Append(state.GetAttribute(ctx, path.Root("state"), &prior)...)
+	diags.Append(state.GetAttribute(ctx, path.Root(nameState), &prior)...)
 	return !diags.HasError() && !prior.IsNull() && !prior.IsUnknown() && table.settles(prior.ValueString())
 }
 
@@ -178,7 +178,7 @@ func planSettledState(ctx context.Context, table stateTable, req resource.Modify
 		return
 	}
 	var prior types.String
-	resp.Diagnostics.Append(req.State.GetAttribute(ctx, path.Root("state"), &prior)...)
+	resp.Diagnostics.Append(req.State.GetAttribute(ctx, path.Root(nameState), &prior)...)
 	if resp.Diagnostics.HasError() {
 		return
 	}
@@ -186,7 +186,7 @@ func planSettledState(ctx context.Context, table stateTable, req resource.Modify
 	if !prior.IsNull() && !prior.IsUnknown() && table.settles(prior.ValueString()) {
 		planned = prior
 	}
-	resp.Diagnostics.Append(resp.Plan.SetAttribute(ctx, path.Root("state"), planned)...)
+	resp.Diagnostics.Append(resp.Plan.SetAttribute(ctx, path.Root(nameState), planned)...)
 }
 
 // settledRead is the read an update ends with. A plan from planSettledState
@@ -223,7 +223,7 @@ func (ruleCount) PlanModifyInt64(ctx context.Context, req planmodifier.Int64Requ
 	if !recomputed(req.Plan, req.State, req.ConfigValue, req.PlanValue) {
 		return
 	}
-	lists := []string{"ingress", "egress"}
+	lists := []string{nameIngress, nameEgress}
 	if !inputsChanged(ctx, req.Plan, req.State, lists, &resp.Diagnostics) {
 		resp.PlanValue = req.StateValue
 		return
@@ -254,12 +254,12 @@ func (attachedGroups) PlanModifyList(ctx context.Context, req planmodifier.ListR
 	if !recomputed(req.Plan, req.State, req.ConfigValue, req.PlanValue) {
 		return
 	}
-	if !inputsChanged(ctx, req.Plan, req.State, []string{"security_groups"}, &resp.Diagnostics) {
+	if !inputsChanged(ctx, req.Plan, req.State, []string{nameSecurityGroups}, &resp.Diagnostics) {
 		resp.PlanValue = req.StateValue
 		return
 	}
 	var groups types.List
-	resp.Diagnostics.Append(req.Plan.GetAttribute(ctx, path.Root("security_groups"), &groups)...)
+	resp.Diagnostics.Append(req.Plan.GetAttribute(ctx, path.Root(nameSecurityGroups), &groups)...)
 	if resp.Diagnostics.HasError() || groups.IsNull() || groups.IsUnknown() || len(groups.Elements()) == 0 {
 		return
 	}
@@ -287,7 +287,7 @@ func (g keptGrantStatus) PlanModifyMap(ctx context.Context, req planmodifier.Map
 		return
 	}
 	if !settledBefore(ctx, g.settledBy, req.State, &resp.Diagnostics) ||
-		inputsChanged(ctx, req.Plan, req.State, []string{"consumers", "capacity_gib"}, &resp.Diagnostics) {
+		inputsChanged(ctx, req.Plan, req.State, []string{"consumers", nameCapacityGiB}, &resp.Diagnostics) {
 		return
 	}
 	var consumers types.Map
@@ -316,8 +316,8 @@ func activeAddressGrant(status, consumer attr.Value) bool {
 	if !ok || c.IsNull() || c.IsUnknown() {
 		return false
 	}
-	state, okState := s.Attributes()["state"].(types.String)
-	reason, okReason := s.Attributes()["state_reason"].(types.String)
+	state, okState := s.Attributes()[nameState].(types.String)
+	reason, okReason := s.Attributes()[nameStateReason].(types.String)
 	kind, okKind := c.Attributes()["type"].(types.String)
 	return okState && okReason && okKind &&
 		state.ValueString() == string(k0rdent.FileStoreConsumerStatusStateActive) && reason.IsNull() &&

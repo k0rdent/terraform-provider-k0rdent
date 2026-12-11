@@ -136,8 +136,8 @@ func warnHeldVPCWrite(ctx context.Context, meta *Meta, req resource.ModifyPlanRe
 		return
 	}
 	var region, project types.String
-	if resp.Plan.GetAttribute(ctx, path.Root("region"), &region).HasError() ||
-		resp.Plan.GetAttribute(ctx, path.Root("project"), &project).HasError() {
+	if resp.Plan.GetAttribute(ctx, path.Root(nameRegion), &region).HasError() ||
+		resp.Plan.GetAttribute(ctx, path.Root(nameProject), &project).HasError() {
 		return
 	}
 	target, ok := knownTarget(meta, region, project)
@@ -154,7 +154,7 @@ func warnHeldVPCWrite(ctx context.Context, meta *Meta, req resource.ModifyPlanRe
 			continue
 		}
 		at := target
-		if attribute == "remote_vpc" {
+		if attribute == nameRemoteVPC {
 			if at, id, ok = remoteVPCTarget(target, id); !ok {
 				continue
 			}
@@ -186,7 +186,7 @@ func missingVPCIn(resp *http.Response, body []byte, local, remote string) (id, a
 	}
 	if remote != "" && apiErr != nil && apiErr.StatusCode == http.StatusUnprocessableEntity &&
 		strings.Contains(apiErr.Message, fmt.Sprintf("remoteVpc %q not found", remote)) {
-		return remote, "remote_vpc"
+		return remote, nameRemoteVPC
 	}
 	return "", ""
 }
@@ -208,7 +208,7 @@ func addMissingVPCError(diags *diag.Diagnostics, what apiCall, target clusterTar
 		return false
 	}
 	at := target
-	if attribute == "remote_vpc" {
+	if attribute == nameRemoteVPC {
 		at = remoteAt
 	}
 	diags.AddError(fmt.Sprintf("Could not %s because VPC %q doesn't exist", what, id),
