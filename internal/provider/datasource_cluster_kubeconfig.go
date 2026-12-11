@@ -44,20 +44,20 @@ func (d *clusterKubeconfigDataSource) Schema(_ context.Context, _ datasource.Sch
 		DeprecationMessage: "This data source stops working when the platform moves to API 1.4, which removes kubeconfig records. " +
 			"It's removed in v1.0.0. Move to the `" + ResourceName(kubeconfigDataSourceSuffix) + "` ephemeral resource's `raw` attribute " +
 			"for the kubeconfig now. For readiness, use `state` on the `" + ResourceName(clusterResourceSuffix) + "` resource or data source.",
-		MarkdownDescription: "**Deprecated:** This data source stops working when the platform moves to API 1.4, which removes " +
-			"kubeconfig records. It's removed in v1.0.0. Move to the `" + ResourceName(kubeconfigDataSourceSuffix) + "` ephemeral resource's " +
-			"`raw` attribute for the kubeconfig now. For readiness, use `state` on the `" + ResourceName(clusterResourceSuffix) + "` " +
-			"resource or data source.\n\n" +
-			"Facts about a cluster's kubeconfig: which one, and whether it is " +
-			"usable. For the kubeconfig itself use the ephemeral resource of the same name.\n\n" +
-			"The platform issues a cluster's kubeconfig shortly after the cluster becomes active. " +
-			"On an active cluster this waits up to two minutes for that, within the provider's " +
-			"`operation_timeout`. On a cluster still creating or updating, or `failed`, it fails at " +
-			"once rather than hold a plan for the length of a provisioning.\n\n" +
-			"For a cluster created in the same apply, `cluster_id = <cluster>.id` is enough: the " +
-			"reference makes this depend on the cluster, and Terraform holds the read until the " +
-			"cluster's create has applied. A `depends_on` on the cluster does the same for a cluster " +
-			"named some other way.",
+		MarkdownDescription: "**Deprecated:** This data source stops working when the platform moves to API 1.4, which " +
+			"removes kubeconfig records. It's removed in v1.0.0. Move to the `" +
+			ResourceName(kubeconfigDataSourceSuffix) +
+			"` ephemeral resource's `raw` attribute for the kubeconfig now. For readiness, use `state` on " +
+			"the `" +
+			ResourceName(clusterResourceSuffix) +
+			"` resource or data source.\n\nFacts about a cluster's kubeconfig: which one, and whether it is " +
+			"usable. For the kubeconfig itself use the ephemeral resource of the same name.\n\nThe platform " +
+			"issues a cluster's kubeconfig shortly after the cluster becomes active. On an active cluster " +
+			"this waits up to two minutes for that, within the provider's `operation_timeout`. On a cluster " +
+			"still creating or updating, or `failed`, it fails at once rather than hold a plan for the " +
+			"length of a provisioning.\n\nSet `cluster_id = <cluster>.id` for a cluster created in the same " +
+			"apply. That reference makes Terraform wait for the create before reading. A `depends_on` on " +
+			"the cluster does the same for a cluster named some other way.",
 		Attributes: map[string]schema.Attribute{
 			nameClusterID: schema.StringAttribute{
 				Required:            true,

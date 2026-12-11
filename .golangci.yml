@@ -89,6 +89,10 @@ linters:
       - linters: [forbidigo]
         path: ^internal/provider/kubeconfig_relay\.go$
         text: RoundTrip
+      # The release check reads published notices from api.github.com.
+      - linters: [forbidigo]
+        path: ^internal/tools/repoaudit/repository_advisories\.go$
+        text: '^use of `(http\.NewRequestWithContext|client\.Do)` forbidden'
       # These test and live-check harnesses aren't shipped provider code.
       # Their repeated API field names are fixture data, kept at point of use.
       - linters: [goconst]

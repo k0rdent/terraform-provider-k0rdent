@@ -53,7 +53,7 @@ help: ## List targets
 		| awk 'BEGIN {FS = ":.*?## "}; {printf "  \033[36m%-16s\033[0m %s\n", $$1, $$2}'
 
 .PHONY: check
-check: hygiene public-text-check secrets-check doc-commands golden-commits-test golden-commits-check fmt-check comment-ratchet vet lint nolint-check deadcode cognitive-ratchet test client-check docs-check docs-hcl-check provider-lint examples-lint vulncheck changelog-check actionlint zizmor weighted-crud-check ## Everything CI runs
+check: hygiene public-text-check secrets-check doc-commands golden-commits-test golden-commits-check fmt-check comment-ratchet vet lint nolint-check deadcode cognitive-ratchet test client-check docs-check docs-hcl-check provider-lint examples-lint vulncheck osv-check changelog-check actionlint zizmor weighted-crud-check ## Everything CI runs
 
 .PHONY: vulncheck
 vulncheck: ## Gate S6: reachable known vulnerabilities, under the CI Go and the release Go
@@ -77,7 +77,7 @@ actionlint: ## Lint the GitHub workflows: expression injection, types, and shell
 	go run github.com/rhysd/actionlint/cmd/actionlint@$(ACTIONLINT_VERSION)
 
 .PHONY: zizmor
-zizmor: ## Audit the workflows and dependabot.yml for security problems with the pinned zizmor
+zizmor: ## Audit the workflows and dependabot.yml with the locked zizmor build (requires Rustup or the pinned Rust toolchain)
 	# actionlint covers syntax, expressions and shell, and zizmor the security
 	# patterns. The findings it's told to ignore, and why, are in
 	# .github/zizmor.yml.
@@ -85,7 +85,7 @@ zizmor: ## Audit the workflows and dependabot.yml for security problems with the
 
 .PHONY: zizmor-test
 zizmor-test: ## Prove zizmor fails on a planted expression, tag pin and kept token, and on an unparseable workflow
-	REPOCHECK_RELEASE_TOOLS=1 go test ./internal/repocheck -count=1 -run '^TestReleaseWorkflowAudit$$'
+	REPOCHECK_RELEASE_TOOLS=1 go test ./internal/repocheck -count=1 -timeout 30m -run '^TestReleaseWorkflowAudit$$'
 
 .PHONY: build
 build: ## Compile the provider binary
@@ -431,6 +431,10 @@ lint: ## golangci-lint
 nolint-check: ## Check Go lint reasons and the native gosec exception budget
 	go run ./internal/tools/scorecard -nolint-only
 
+.PHONY: gosec-check
+gosec-check: ## Reject new native gosec findings compared with GOSEC_BASE
+	go run ./internal/tools/repoaudit gosec "$${GOSEC_BASE}"
+
 .PHONY: scorecard
 scorecard: ## Print the provider quality score and the evidence for each check
 	@go run ./internal/tools/scorecard
@@ -507,6 +511,11 @@ tracked-ignored: ## Refuse a tracked file that a .gitignore rule matches
 .PHONY: public-text-check
 public-text-check: ## Refuse ticket keys, internal links, people and other text that isn't for a public repo
 	go run ./internal/tools/publictext
+	go run ./internal/tools/publictext --docs-style $(if $(DOCS_STYLE_BASE),--base "$(DOCS_STYLE_BASE)")
+
+.PHONY: docs-style-baseline
+docs-style-baseline: ## Record the current public docs style counts after fixing a finding
+	@go run ./internal/tools/publictext --docs-style --counts > .github/public-text/docs-style.tsv.new && mv .github/public-text/docs-style.tsv.new .github/public-text/docs-style.tsv
 
 .PHONY: public-text-test
 public-text-test: ## Prove public-text-check fails on a planted hit, passes an allowlisted one and exits non-zero when it can't run
@@ -519,6 +528,18 @@ secrets-check: ## Scan the tracked files for secrets with the pinned gitleaks
 .PHONY: secrets-test
 secrets-test: ## Prove secrets-check fails on a planted token and passes the fake's credentials
 	REPOCHECK_RELEASE_TOOLS=1 go test ./internal/repocheck -count=1 -run '^TestReleaseSecretScan$$'
+
+.PHONY: osv-check
+osv-check: ## Check dependencies and GitHub Actions with the pinned OSV-Scanner
+	go run ./internal/tools/repoaudit osv-scanner
+
+.PHONY: osv-test
+osv-test: ## Prove OSV-Scanner rejects the old module and passes the fixed module
+	go run ./internal/tools/repoaudit osv-scanner --test
+
+.PHONY: repo-advisories
+repo-advisories: ## Check upstream GitHub advisories for direct and tool modules
+	go run ./internal/tools/repoaudit repo-advisories
 
 .PHONY: hooks
 hooks: ## Opt in to the pre-commit and commit-msg hooks in scripts/hooks for this clone

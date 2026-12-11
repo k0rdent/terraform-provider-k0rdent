@@ -4,14 +4,14 @@ page_title: "k0rdent_vpcs Data Source - k0rdent"
 subcategory: ""
 description: |-
   Every VPC in a project.
-  A VPC comes with a cluster or an instance group and is never created directly. To name a cluster's VPC in a resource, use the cluster's vpc attribute rather than this data source: a data source that depends on the cluster is read at apply whenever the cluster has a pending change, which makes the VPC id unknown and replaces everything that names it.
+  A VPC comes with a cluster or an instance group and is never created directly. Use the cluster's vpc attribute to name its VPC in a resource. A pending cluster change defers a dependent data source to apply. An unknown VPC ID can replace resources that use it.
 ---
 
 # k0rdent_vpcs (Data Source)
 
 Every VPC in a project.
 
-A VPC comes with a cluster or an instance group and is never created directly. To name a cluster's VPC in a resource, use the cluster's `vpc` attribute rather than this data source: a data source that depends on the cluster is read at apply whenever the cluster has a pending change, which makes the VPC id unknown and replaces everything that names it.
+A VPC comes with a cluster or an instance group and is never created directly. Use the cluster's `vpc` attribute to name its VPC in a resource. A pending cluster change defers a dependent data source to apply. An unknown VPC ID can replace resources that use it.
 
 ## Example Usage
 
@@ -37,21 +37,21 @@ data "k0rdent_vpcs" "settling" {
 ### Optional
 
 - `display_name_regex` (String) Return only the VPCs whose `display_name` matches this regular expression, in the RE2 syntax Terraform's own `regex` function takes. The match isn't anchored, so `prod` finds `preprod-a`: write `^prod-` for a prefix. One with no `display_name` never matches. Filtered in the provider, after the whole list is read: the list operation takes no such filter. **Constraints:** Must be a regular expression in RE2 syntax.
-- `project` (String) Project to read. Defaults to the provider's `project`. **Constraints:** Must be lower-case letters, digits and hyphens, starting with a letter and not ending with a hyphen (`[a-z]([-a-z0-9]*[a-z0-9])?`), because it becomes a segment of a request URL.
-- `region` (String) Region to read. Defaults to the provider's `region`. **Constraints:** Must be lower-case letters, digits and hyphens, starting with a letter and not ending with a hyphen (`[a-z]([-a-z0-9]*[a-z0-9])?`), because it becomes a segment of a request URL.
+- `project` (String) Project to read. Defaults to the provider's `project`. **Constraints:** Must match `[a-z]([-a-z0-9]*[a-z0-9])?` for use in a request URL. Use lowercase letters, digits and hyphens. Start with a letter and end with a letter or digit.
+- `region` (String) Region to read. Defaults to the provider's `region`. **Constraints:** Must match `[a-z]([-a-z0-9]*[a-z0-9])?` for use in a request URL. Use lowercase letters, digits and hyphens. Start with a letter and end with a letter or digit.
 - `state` (String) Return only the VPCs whose `state` is this value. Filtered in the provider, after the whole list is read: the list operation takes no such filter. **Constraints:** Value must be one of: ["creating" "active" "updating" "deleting" "failed"].
 
 ### Read-Only
 
 - `ids` (List of String) Just the ids, at the same positions as `vpcs`. Sorted by `id`.
-- `vpcs` (Attributes List) The VPCs. Sorted by `id`. That order is stable when the platform reorders its response but not when a VPC is added, since a new `id` sorting first shifts every index: prefer `for_each` over `ids` to `vpcs[0]`. (see [below for nested schema](#nestedatt--vpcs))
+- `vpcs` (Attributes List) The VPCs. Sorted by `id`. The order survives an upstream reorder. A new `id` can shift later indexes. Use `for_each` over `ids` for stable keys. An index such as `vpcs[0]` can refer to a different entry later. (see [below for nested schema](#nestedatt--vpcs))
 
 <a id="nestedatt--vpcs"></a>
 ### Nested Schema for `vpcs`
 
 Read-Only:
 
-- `backend` (String) Fabric backend serving the VPC. Only a `nico` VPC can carry security groups; on any other backend `security_groups` is always empty and attaching one is refused.
+- `backend` (String) Fabric backend serving the VPC. Only a `nico` VPC can carry security groups. For other backends, `security_groups` is empty and the platform refuses attachments.
 - `display_name` (String) Human-friendly name, for display only.
 - `id` (String) The VPC's name.
 - `owner_id` (String) UID of the owning cluster or instance group.

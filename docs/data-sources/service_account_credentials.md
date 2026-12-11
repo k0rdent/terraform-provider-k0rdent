@@ -40,13 +40,13 @@ check "deployer_credential_lasts" {
 
 ### Required
 
-- `organization_id` (String) Organization to search. The service account operations are all inside one. **Constraints:** Must be lower-case letters, digits and hyphens, starting with a letter and not ending with a hyphen (`[a-z]([-a-z0-9]*[a-z0-9])?`), because it becomes a segment of a request URL. String length must be at most 63.
+- `organization_id` (String) Organization to search. The service account operations are all inside one. **Constraints:** Must match `[a-z]([-a-z0-9]*[a-z0-9])?` for use in a request URL. Use lowercase letters, digits and hyphens. Start with a letter and end with a letter or digit. String length must be at most 63.
 
 ### Optional
 
 - `scope` (String) Search only the accounts at this level: `organization`, `folder` or `project`. Left out, the organization's own accounts and those of every project in it are searched. A folder's accounts are found only by naming the folder, since the contract has no operation that lists folders. **Constraints:** Value must be one of: ["organization" "folder" "project"].
-- `scope_id` (String) What `scope` names: a folder id for `folder`, a project id for `project`. For `organization` it's the organization's id, and that's the default. **Known gap.** The contract declares no folder operation, so a folder's id can't be read. The [hardcoded values](../guides/hardcoded-values.md) guide names the side that has to change. **Constraints:** Must be lower-case letters, digits and hyphens, starting with a letter and not ending with a hyphen (`[a-z]([-a-z0-9]*[a-z0-9])?`), because it becomes a segment of a request URL. String length must be at most 63.
-- `service_account_id` (String) Service account whose credentials to find. Left out, the credentials of every account `scope` and `scope_id` find are. **Constraints:** Must be lower-case letters, digits and hyphens, starting with a letter and not ending with a hyphen (`[a-z]([-a-z0-9]*[a-z0-9])?`), because it becomes a segment of a request URL. String length must be at most 63.
+- `scope_id` (String) What `scope` names: a folder id for `folder`, a project id for `project`. For `organization` it's the organization's id, and that's the default. **Known gap.** The contract declares no folder operation, so a folder's id can't be read. The [hardcoded values](../guides/hardcoded-values.md) guide names the side that has to change. **Constraints:** Must match `[a-z]([-a-z0-9]*[a-z0-9])?` for use in a request URL. Use lowercase letters, digits and hyphens. Start with a letter and end with a letter or digit. String length must be at most 63.
+- `service_account_id` (String) Service account whose credentials to find. Left out, the credentials of every account `scope` and `scope_id` find are. **Constraints:** Must match `[a-z]([-a-z0-9]*[a-z0-9])?` for use in a request URL. Use lowercase letters, digits and hyphens. Start with a letter and end with a letter or digit. String length must be at most 63.
 - `status` (String) Return only the credentials whose `status` is this value. Left out, every credential but the `expired` ones: expiry is final, and they authenticate nothing. Filtered in the provider, after the whole list is read: the list operation takes no such filter. **Constraints:** Value must be one of: ["active" "expired"].
 
 ### Read-Only

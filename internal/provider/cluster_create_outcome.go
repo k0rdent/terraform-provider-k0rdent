@@ -181,7 +181,7 @@ func (r *clusterResource) clusterCreateReadback(ctx context.Context, h heldClust
 	event := confirmedCreateReadback{now: answer.snapshot(), tokenMatched: true}
 	advanced := advance(prior, event)
 	intent.state = cmp.Or(m.State.ValueString(), intent.state)
-	return m, readbackVerdict(h.id, intent, m.failed, ds, event, advanced)
+	return m, readbackVerdict(h.id, intent, m.failed, answer.response, ds, event, advanced)
 }
 
 func reportClusterIdentityError(ctx context.Context, err error, diags *diag.Diagnostics) bool {
@@ -194,18 +194,14 @@ func reportClusterIdentityError(ctx context.Context, err error, diags *diag.Diag
 }
 
 func (u *clusterUpdate) finishPending(ctx context.Context) (resumed resumable[clusterModel], done bool) {
-	r, h, plan, resp := u.r, u.h, u.plan, u.resp
+	r, plan, resp := u.r, u.plan, u.resp
 	failureWatch := u.failureWatch()
 	classified := false
 	resumed = resumable[clusterModel]{
 		kind: nameCluster, resourceName: ResourceName(clusterResourceSuffix),
 		timeout: plan.Timeouts.Create, fallback: clusterStates.timeout(r.meta.Wait),
 		wait: func(ctx context.Context) error {
-			what := "the cluster to finish creating"
-			if u.state.State.ValueString() == failedState {
-				what = "the cluster to come back from `failed`"
-			}
-			return r.waitForCluster(ctx, h, what, failureWatch.read(h))
+			return u.waitForCreateRecovery(ctx, failureWatch)
 		},
 		read:           u.resumeRead,
 		errorState:     u.resumeErrorState,
@@ -238,6 +234,23 @@ func (u *clusterUpdate) finishPending(ctx context.Context) (resumed resumable[cl
 		}
 	}
 	return resumed, resumed.resume(ctx, *u.req, resp)
+}
+
+func (u *clusterUpdate) waitForCreateRecovery(ctx context.Context, watch *clusterCreateObservation) error {
+	what := "the cluster to finish creating"
+	if u.state.State.ValueString() == failedState {
+		what = "the cluster to come back from `failed`"
+	}
+	err := u.r.waitForCluster(ctx, u.h, what, watch.read(u.h))
+	var failed failedClusterWait
+	if u.plan.OnCreateTimeout.ValueString() == createTimeoutKeeps && u.h.uid != "" &&
+		errors.As(err, &failed) && failed.reason == string(k0rdent.StateReasonCANCELLED) &&
+		onlyResume(u.req.Plan.Raw, u.req.State.Raw) {
+		u.resp.Diagnostics.AddWarning("The cluster create was cancelled", waitErrorDetail(err)+
+			"\n\nThe cluster stays in state. The next plan keeps it as cancelled."+createFailurePostcondition)
+		return nil
+	}
+	return err
 }
 
 func (u *clusterUpdate) failureWatch() *clusterCreateObservation {

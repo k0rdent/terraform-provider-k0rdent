@@ -81,17 +81,15 @@ func (d *clusterDataSource) Metadata(_ context.Context, _ datasource.MetadataReq
 
 func (d *clusterDataSource) Schema(_ context.Context, _ datasource.SchemaRequest, resp *datasource.SchemaResponse) {
 	resp.Schema = schema.Schema{
-		MarkdownDescription: "One Kubernetes cluster, read rather than managed.\n\n" +
-			"Use it to reference a cluster another configuration owns, without taking ownership of " +
-			"it. It carries more than the `" + ResourceName(clusterResourceSuffix) + "` resource " +
-			"does: health, the control plane's state, the platform's state message and the " +
-			"current operation all change without the configuration changing, so the resource " +
-			"cannot carry them without reporting drift on every refresh, and a read-only form " +
-			"can.\n\n" +
-			"An upgrade in progress shows as `upgrade_target_version_id`, with its phase and " +
-			"start time under `operation`.\n\n" +
-			"It does not return the control plane's CA certificate yet. The " +
-			"`" + ResourceName("cluster_kubeconfig") + "` ephemeral resource carries it.",
+		MarkdownDescription: "One Kubernetes cluster, read rather than managed.\n\nUse it to reference a cluster another " +
+			"configuration owns, without taking ownership of it. The data source reports health, control " +
+			"plane state, the platform's state message and the current operation. The `" +
+			ResourceName(clusterResourceSuffix) +
+			"` resource omits these observations so changes don't appear as drift.\n\nAn upgrade in progress " +
+			"shows as `upgrade_target_version_id`, with its phase and start time under `operation`.\n\nIt " +
+			"does not return the control plane's CA certificate yet. The `" +
+			ResourceName("cluster_kubeconfig") +
+			"` ephemeral resource carries it.",
 		Attributes: map[string]schema.Attribute{
 			"id": schema.StringAttribute{
 				Required:            true,
@@ -159,7 +157,7 @@ func (d *clusterDataSource) Schema(_ context.Context, _ datasource.SchemaRequest
 				MarkdownDescription: "The platform's judgement of a hosted control plane: `ready`, " +
 					"`provisioning`, `progressing`, `degraded`, `unavailable`, `deleting` or `unknown`. " +
 					"`ready` means the tenant API server answers. `progressing` covers both a scale and " +
-					"a version rollout; compare `control_plane_version` with the bound ClusterType " +
+					"a version rollout. Compare `control_plane_version` with the bound ClusterType " +
 					"version to tell them apart. Null until a hosted control plane has been observed, " +
 					"and always null on a standalone one.",
 			},
@@ -193,8 +191,8 @@ func (d *clusterDataSource) Schema(_ context.Context, _ datasource.SchemaRequest
 			"upgrade_target_version_id": schema.StringAttribute{
 				Computed: true,
 				MarkdownDescription: "Id of the ClusterType version an upgrade in flight is moving to. " +
-					"Null when no upgrade is in flight. On success `cluster_type` moves to it; on " +
-					"failure this is cleared and `cluster_type` stays where it was.",
+					"Null when no upgrade is in flight. On success, `cluster_type` moves to this version. " +
+					"On failure, the target clears and `cluster_type` stays at the prior version.",
 			},
 			nameOperation: schema.SingleNestedAttribute{
 				Computed: true,

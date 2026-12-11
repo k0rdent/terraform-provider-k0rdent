@@ -41,26 +41,25 @@ func createTokenSchemaAttribute() schema.StringAttribute {
 		Optional:   true,
 		WriteOnly:  true,
 		Validators: []validator.String{createTokenNonBlankValidator()},
-		MarkdownDescription: "An optional durable token that proves a cluster create belongs to this " +
-			"configuration. Generate it before the first apply and pass the same value on every retry. " +
-			"The provider sends it in its own `terraform-provider-k0rdent/create-token` tag instead of " +
-			"making a per-call random token. If a runner dies after the platform accepts a create and " +
-			"before Terraform saves state, the next apply reads the configured `id` in the configured " +
-			"`region` and `project` and adopts the cluster only when this token exactly matches. It " +
-			"records the platform UID, and a missing or different token is refused. A supplied empty or " +
-			"whitespace-only string is refused rather than silently reverting to a per-call token.\n\n" +
-			"A run interrupted while the create waits, such as by a CI cancel or a job timeout, records the " +
-			"cluster untainted with the last state it read, as `on_create_timeout = \"keep\"` does for a " +
-			"timeout. So the next apply waits for the same cluster rather than replacing it. A failed create " +
-			"still errors and leaves the UID in tainted state unless `on_create_timeout = \"keep\"`. An " +
-			"adopt-only apply can record a matching `failed` cluster after a runner dies before saving state.\n\n" +
-			"This is proof of provenance, not a secret credential. The platform returns the tag on reads. " +
-			"Terraform passes the value to Create on each run but never writes it to plan or state. Use " +
-			"an ephemeral input variable so a saved plan's apply also receives it without persisting the " +
-			"plan file. Adding it to a cluster already in state, such as one created before the token was " +
-			"configured, plans an update that writes the token to that tag in place, on the cluster with the " +
-			"UID state holds. The cluster's other tags stay as they are. Removing this attribute affects only " +
-			"future creates. An existing cluster keeps its tag. Never sent except in that tag.",
+		MarkdownDescription: "An optional durable token that proves a cluster create belongs to this configuration. Generate " +
+			"it before the first apply and pass the same value on every retry. The provider sends it in its " +
+			"own `terraform-provider-k0rdent/create-token` tag instead of making a per-call random token. " +
+			"If a runner dies after the create is accepted, Terraform can lose the state. The next apply " +
+			"looks up the configured `id` in its `region` and `project`. It adopts the cluster only if the " +
+			"token matches exactly. It records the platform UID, and a missing or different token is " +
+			"refused. A supplied empty or whitespace-only string is refused rather than silently reverting " +
+			"to a per-call token.\n\nA run interrupted while waiting for create records the last known " +
+			"cluster state without tainting it. This includes CI cancellation and job timeouts. " +
+			"`on_create_timeout = \"keep\"` does the same for a create timeout. So the next apply waits for " +
+			"the same cluster rather than replacing it. A failed create still errors and leaves the UID in " +
+			"tainted state unless `on_create_timeout = \"keep\"`. An adopt-only apply can record a matching " +
+			"`failed` cluster after a runner dies before saving state.\n\nThis is proof of provenance, not a " +
+			"secret credential. The platform returns the tag on reads. Terraform passes the value to Create " +
+			"on each run but never writes it to plan or state. Use an ephemeral input variable so a saved " +
+			"plan's apply also receives it without persisting the plan file. Adding a token to a cluster " +
+			"already in state plans an update. Apply writes the tag in place on the cluster with the UID " +
+			"recorded in state. The cluster's other tags stay as they are. Removing this attribute affects " +
+			"only future creates. An existing cluster keeps its tag. Never sent except in that tag.",
 	}
 }
 

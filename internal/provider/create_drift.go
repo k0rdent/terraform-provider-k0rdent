@@ -34,9 +34,6 @@ type createDrift struct {
 	// planWarning warns at plan instead of refusing. The plan can't tell a
 	// lost-state retry from a tainted row's replacement.
 	planWarning bool
-	// importID is set when the configuration derives the create token from
-	// its values, so changing them can't make the create adopt the object.
-	importID string
 	// settable reports whether the configuration can set an attribute.
 	settable func(name string) bool
 }
@@ -54,7 +51,7 @@ const adoptCreateAdvice = "Without prior state this plan creates the row. Terraf
 	"to `false`: that plan's apply adopts the cluster too, and refuses it the same way. Nothing was sent: the plan " +
 	"was refused."
 
-const adoptedDriftAdvice = "This apply found the %[1]s already there, and its create token matches %[2]s. Recording " +
+const adoptedDriftAdvice = "This apply found the %[1]s already there, and its create token matches this configuration. Recording " +
 	"it would taint the row, since its values differ from the plan, and the next plan would replace the %[1]s. So " +
 	"nothing was recorded, and the %[1]s wasn't changed."
 
@@ -62,12 +59,7 @@ const (
 	planDriftIfCreate = "If this plan lists a create for the %[1]s, applying refuses to adopt it unless the " +
 		"configuration matches."
 	planDriftIfReplace = "If it lists a replace, applying deletes the %[1]s first, then creates it from this configuration."
-	planDriftDerived   = "If this plan lists a create for the %[1]s, applying refuses to adopt it, though it carries " +
-		"the create token this configuration derives."
 )
-
-const derivedDriftAdvice = " Changing the configuration changes that token, so the next create would fail instead. " +
-	"Import the %[1]s with `terraform import <address> %[2]s`, then set the configuration to the platform's values."
 
 // compare refuses each named attribute whose planned value got, the value
 // the create would record, doesn't admit.
@@ -137,31 +129,22 @@ func (d createDrift) attribute(diags *diag.Diagnostics, name string, planned, go
 const setThat = "Set that in the configuration and plan again."
 
 // refuse adds one attribute's refusal: what the platform has, how to change
-// the configuration to match, and why. A derived token can't be matched by a
-// configuration change alone, so its advice is an import instead. A plan
+// the configuration to match, and why. A plan
 // warning says what each plan it can't tell apart does. Both CLIs fold
 // warnings that share a summary, so its summary names the attribute.
 func (d createDrift) refuse(diags *diag.Diagnostics, at path.Path, label, has, fix string) {
 	summary, advice := "Configuration differs from the platform's "+d.kind,
-		fmt.Sprintf(adoptedDriftAdvice, d.kind, "this configuration")
+		fmt.Sprintf(adoptedDriftAdvice, d.kind)
 	if d.planWarning {
 		ifCreate := fmt.Sprintf(planDriftIfCreate, d.kind)
-		if d.importID != "" {
-			ifCreate, fix = fmt.Sprintf(planDriftDerived, d.kind), strings.TrimSpace(fmt.Sprintf(derivedDriftAdvice, d.kind, d.importID))
-		}
 		diags.AddAttributeWarning(at, fmt.Sprintf("%s differs from the platform's %s", label, d.kind),
 			redactDiagnosticText(strings.Join(slices.DeleteFunc([]string{
 				has, ifCreate, fix, fmt.Sprintf(planDriftIfReplace, d.kind),
 			}, func(s string) bool { return s == "" }), " ")))
 		return
 	}
-	switch {
-	case d.adoptOnly:
+	if d.adoptOnly {
 		summary, advice = "Adopt-only configuration differs from the platform", adoptCreateAdvice
-	case d.importID != "":
-		advice = fmt.Sprintf(adoptedDriftAdvice, d.kind, "the one this configuration derives") +
-			fmt.Sprintf(derivedDriftAdvice, d.kind, d.importID)
-		fix = ""
 	}
 	diags.AddAttributeError(at, summary, redactDiagnosticText(strings.Join(slices.DeleteFunc([]string{has, fix, advice},
 		func(s string) bool { return s == "" }), " ")))

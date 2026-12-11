@@ -4,14 +4,14 @@ page_title: "k0rdent_instance_group Data Source - k0rdent"
 subcategory: ""
 description: |-
   One instance group, read rather than managed.
-  Use it to reference a group another configuration owns. It carries the per-pool ready counts and the reservation phase, which is how far provisioning has actually got: the k0rdent_instance_group resource cannot carry those without reporting drift every time hardware moves underneath it.
+  Use it to reference a group another configuration owns. The data source reports each pool's ready count and reservation phase. The k0rdent_instance_group resource leaves out those changing values so provisioning progress doesn't appear as drift.
 ---
 
 # k0rdent_instance_group (Data Source)
 
 One instance group, read rather than managed.
 
-Use it to reference a group another configuration owns. It carries the per-pool ready counts and the reservation phase, which is how far provisioning has actually got: the `k0rdent_instance_group` resource cannot carry those without reporting drift every time hardware moves underneath it.
+Use it to reference a group another configuration owns. The data source reports each pool's ready count and reservation phase. The `k0rdent_instance_group` resource leaves out those changing values so provisioning progress doesn't appear as drift.
 
 ## Example Usage
 
@@ -44,12 +44,12 @@ output "execution_id" {
 
 ### Required
 
-- `id` (String) Instance group name. **Constraints:** Must be lower-case letters, digits and hyphens, starting with a letter and not ending with a hyphen (`[a-z]([-a-z0-9]*[a-z0-9])?`), because it becomes a segment of a request URL.
+- `id` (String) Instance group name. **Constraints:** Must match `[a-z]([-a-z0-9]*[a-z0-9])?` for use in a request URL. Use lowercase letters, digits and hyphens. Start with a letter and end with a letter or digit.
 
 ### Optional
 
-- `project` (String) Project to read. Defaults to the provider's `project`. **Constraints:** Must be lower-case letters, digits and hyphens, starting with a letter and not ending with a hyphen (`[a-z]([-a-z0-9]*[a-z0-9])?`), because it becomes a segment of a request URL.
-- `region` (String) Region to read. Defaults to the provider's `region`. **Constraints:** Must be lower-case letters, digits and hyphens, starting with a letter and not ending with a hyphen (`[a-z]([-a-z0-9]*[a-z0-9])?`), because it becomes a segment of a request URL.
+- `project` (String) Project to read. Defaults to the provider's `project`. **Constraints:** Must match `[a-z]([-a-z0-9]*[a-z0-9])?` for use in a request URL. Use lowercase letters, digits and hyphens. Start with a letter and end with a letter or digit.
+- `region` (String) Region to read. Defaults to the provider's `region`. **Constraints:** Must match `[a-z]([-a-z0-9]*[a-z0-9])?` for use in a request URL. Use lowercase letters, digits and hyphens. Start with a letter and end with a letter or digit.
 
 ### Read-Only
 
@@ -85,8 +85,8 @@ Read-Only:
 Read-Only:
 
 - `display_name` (String) Human-friendly name for this entry.
-- `ssh_public_key_refs` (List of String) References to the `ssh_public_key` credentials holding this user's keys, as the platform reports them. Keys given as text are registered as credentials when the cluster or group is created, and read back here. Give references instead of keys to use credentials that already exist; an import fills them in.
-- `ssh_public_keys` (List of String) Public keys, each one `authorized_keys` line, allowed to log in as this user. From 1 to 32. The platform accepts `ssh-ed25519`, `ecdsa-sha2-nistp256/384/521`, `ssh-rsa` of at least 2048 bits, and the `sk-` security-key variants. Kept in the order written. A key must not start or end with whitespace, since the platform trims it: read one from a file with `trimspace(file(...))`, because `file()` keeps the trailing newline.
+- `ssh_public_key_refs` (List of String) References to the `ssh_public_key` credentials holding this user's keys, as the platform reports them. Keys given as text are registered as credentials when the cluster or group is created, and read back here. Give references instead of keys to use credentials that already exist. Import fills in the references.
+- `ssh_public_keys` (List of String) Public keys, each one `authorized_keys` line, allowed to log in as this user. From 1 to 32. The platform accepts `ssh-ed25519`, `ecdsa-sha2-nistp256/384/521`, `ssh-rsa` of at least 2048 bits, and the `sk-` security-key variants. Kept in the order written. The platform trims leading and trailing whitespace from keys. Use `trimspace(file(...))` to read a key from disk. `file()` keeps the trailing newline.
 - `sudo` (String) A sudo fragment granting this user privileges, such as `ALL=(ALL) NOPASSWD:ALL`.
 - `username` (String) Linux username to provision on every host. Must match `^[a-z_][a-z0-9_-]{0,31}$`.
 

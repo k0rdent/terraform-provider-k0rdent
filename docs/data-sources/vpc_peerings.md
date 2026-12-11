@@ -4,14 +4,14 @@ page_title: "k0rdent_vpc_peerings Data Source - k0rdent"
 subcategory: ""
 description: |-
   Every peering declared under one VPC.
-  Only the ones this project created. A counterpart's peering naming your VPC as its remote is that project's own resource and never appears here, so this cannot tell you whether a peering is half-open.
+  Only the ones this project created. The remote project's peering does not appear in this list, even when it points to your VPC. The list can't confirm whether both sides exist.
 ---
 
 # k0rdent_vpc_peerings (Data Source)
 
 Every peering declared under one VPC.
 
-**Only the ones this project created.** A counterpart's peering naming your VPC as its remote is that project's own resource and never appears here, so this cannot tell you whether a peering is half-open.
+**Only the ones this project created.** The remote project's peering does not appear in this list, even when it points to your VPC. The list can't confirm whether both sides exist.
 
 ## Example Usage
 
@@ -27,13 +27,13 @@ data "k0rdent_vpc_peerings" "training" {
 
 ### Required
 
-- `vpc` (String) Id of the local VPC whose peerings to read. **Constraints:** Must be lower-case letters, digits and hyphens, starting with a letter and not ending with a hyphen (`[a-z]([-a-z0-9]*[a-z0-9])?`), because it becomes a segment of a request URL.
+- `vpc` (String) Id of the local VPC whose peerings to read. **Constraints:** Must match `[a-z]([-a-z0-9]*[a-z0-9])?` for use in a request URL. Use lowercase letters, digits and hyphens. Start with a letter and end with a letter or digit.
 
 ### Optional
 
 - `display_name_regex` (String) Return only the peerings whose `display_name` matches this regular expression, in the RE2 syntax Terraform's own `regex` function takes. The match isn't anchored, so `prod` finds `preprod-a`: write `^prod-` for a prefix. One with no `display_name` never matches. Filtered in the provider, after the whole list is read: the list operation takes no such filter. **Constraints:** Must be a regular expression in RE2 syntax.
-- `project` (String) Project to read. Defaults to the provider's `project`. **Constraints:** Must be lower-case letters, digits and hyphens, starting with a letter and not ending with a hyphen (`[a-z]([-a-z0-9]*[a-z0-9])?`), because it becomes a segment of a request URL.
-- `region` (String) Region to read. Defaults to the provider's `region`. **Constraints:** Must be lower-case letters, digits and hyphens, starting with a letter and not ending with a hyphen (`[a-z]([-a-z0-9]*[a-z0-9])?`), because it becomes a segment of a request URL.
+- `project` (String) Project to read. Defaults to the provider's `project`. **Constraints:** Must match `[a-z]([-a-z0-9]*[a-z0-9])?` for use in a request URL. Use lowercase letters, digits and hyphens. Start with a letter and end with a letter or digit.
+- `region` (String) Region to read. Defaults to the provider's `region`. **Constraints:** Must match `[a-z]([-a-z0-9]*[a-z0-9])?` for use in a request URL. Use lowercase letters, digits and hyphens. Start with a letter and end with a letter or digit.
 - `state` (String) Return only the peerings whose `state` is this value. Filtered in the provider, after the whole list is read: the list operation takes no such filter. **Constraints:** Value must be one of: ["creating" "active" "deleting" "failed"].
 - `tags` (Map of String) Return only the peerings carrying every one of these tags with exactly this value. Tags beyond these don't matter. Filtered in the provider, after the whole list is read: the list operation takes no such filter. **Constraints:** Every tag value must be set: a null value matches nothing.
 

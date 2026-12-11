@@ -9,14 +9,14 @@ Anything the provider retires (a resource, data source, ephemeral resource,
 list resource, action or attribute) is deprecated first, and keeps working
 until the next major version.
 
-- **It warns** on every validate and plan that uses it. The warning names
+- It warns on every validate and plan that uses it. The warning names
   what replaces it and the version that removes it, for example "Use
   `network_id` instead. `vpc_id` is removed in v1.0.0." The registry page
   marks it Deprecated.
-- **It's announced** under NOTES in [`CHANGELOG.md`](../CHANGELOG.md).
-- **It keeps working until the next major version.** Below 1.0, that's
+- It's announced under NOTES in [`CHANGELOG.md`](../CHANGELOG.md).
+- It keeps working until the next major version. Below 1.0, that's
   1.0.0.
-- **Its removal is a breaking change**, listed under BREAKING CHANGES, with
+- Its removal is a breaking change, listed under BREAKING CHANGES, with
   the migration on this page.
 
 When the platform removes an operation or field, the provider can't keep it
@@ -113,19 +113,19 @@ resource "k0rdent_project" "production" {
 }
 ```
 
-- **A new project needs a region**, on the resource or the provider. It has
+- A new project needs a region, on the resource or the provider. It has
   to be one listed in `project_region_ids` of the `k0rdent_regions` data
   source.
-- **Changing the region replaces the project.** The provider asks for
+- Changing the region replaces the project. The provider asks for
   `allow_replace = true` first, and the platform refuses to delete a project
   that still has clusters.
-- **An existing project needs no change** if its configuration leaves
+- An existing project needs no change if its configuration leaves
   `region` out. The first refresh reads its region. A project made before
   regions existed has none, and setting `region` on it fails the plan.
-- **Regional resources must be in their project's region.** The platform
+- Regional resources must be in their project's region. The platform
   refuses anything else with `409 PROJECT_REGION_MISMATCH`, and the provider
   catches it at plan where it can.
-- **`global` works as a region** where the platform hosts projects in it.
+- `global` works as a region where the platform hosts projects in it.
 
 ### Destroying a project that still holds objects
 
@@ -136,17 +136,17 @@ Deleting a project doesn't delete what it holds: the API keeps the objects
 under the project's id, a project made again with that id gets them back, and
 their quota isn't freed.
 
-- **A configuration that destroys only what it made needs no change.**
+- A configuration that destroys only what it made needs no change.
   Terraform deletes the project's objects before the project, and objects
   already being deleted aren't counted.
-- **The platform's own objects** never stop the destroy. A VPC, its default
+- The platform's own objects never stop the destroy. A VPC, its default
   security group and a cluster's own network go with their cluster or
   instance group. One whose owner is gone is given up to 3 minutes to go, as
   the platform may still be removing it, and is named in a warning if it's
   still there, since the tenant API can't delete it.
-- **Objects made elsewhere** stop the destroy. Delete them, or import them
+- Objects made elsewhere stop the destroy. Delete them, or import them
   into a configuration and destroy them there, then destroy again.
-- **To delete the project anyway**, as v0.1.0 did, set it in the provider
+- To delete the project anyway, as v0.1.0 did, set it in the provider
   block. It's read when the destroy runs, so no apply is needed first:
 
 ```hcl

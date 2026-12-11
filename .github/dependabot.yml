@@ -6,7 +6,7 @@
 version: 2
 updates:
   - package-ecosystem: gomod
-    directory: /
+    directories: [/, /ci/gosec, /ci/gitleaks, /ci/osv-scanner]
     schedule:
       interval: weekly
     # A release is a week old before it's proposed, so one that's pulled

@@ -33,12 +33,12 @@ output "infiniband_guids" {
 
 ### Required
 
-- `id` (String) Instance id, as `k0rdent_instances` reports it. **Constraints:** Must be lower-case letters, digits and hyphens, starting with a letter and not ending with a hyphen (`[a-z]([-a-z0-9]*[a-z0-9])?`), because it becomes a segment of a request URL. Must be inst- and 32 lower-case hex digits, as the instances data source reports it.
+- `id` (String) Instance id, as `k0rdent_instances` reports it. **Constraints:** Must match `[a-z]([-a-z0-9]*[a-z0-9])?` for use in a request URL. Use lowercase letters, digits and hyphens. Start with a letter and end with a letter or digit. Must be inst- and 32 lower-case hex digits, as the instances data source reports it.
 
 ### Optional
 
-- `project` (String) Project to read. Defaults to the provider's `project`. **Constraints:** Must be lower-case letters, digits and hyphens, starting with a letter and not ending with a hyphen (`[a-z]([-a-z0-9]*[a-z0-9])?`), because it becomes a segment of a request URL.
-- `region` (String) Region to read. Defaults to the provider's `region`. **Constraints:** Must be lower-case letters, digits and hyphens, starting with a letter and not ending with a hyphen (`[a-z]([-a-z0-9]*[a-z0-9])?`), because it becomes a segment of a request URL.
+- `project` (String) Project to read. Defaults to the provider's `project`. **Constraints:** Must match `[a-z]([-a-z0-9]*[a-z0-9])?` for use in a request URL. Use lowercase letters, digits and hyphens. Start with a letter and end with a letter or digit.
+- `region` (String) Region to read. Defaults to the provider's `region`. **Constraints:** Must match `[a-z]([-a-z0-9]*[a-z0-9])?` for use in a request URL. Use lowercase letters, digits and hyphens. Start with a letter and end with a letter or digit.
 
 ### Read-Only
 
@@ -46,7 +46,7 @@ output "infiniband_guids" {
 - `health` (String) Host health as the infrastructure service observes it: `healthy`, `degraded`, `unhealthy` or `unknown`. Separate from `state`: a `running` host can be `unhealthy`.
 - `hostname` (String) The host's effective hostname right now. Usually `server_slug`.
 - `instance_group` (String) Id of the instance group that holds this host, the value a file store grant's `ref` takes.
-- `last_power_action_error` (String) Why the most recent power operation on the host's machine is known to have failed: a power action sent by `k0rdent_instance_power` or by an operator on the machine directly, or a reset of the machine's BMC that an operator ran. So a failure here can be one this configuration never asked for. Null when no failure is known, which is also how an operation that succeeded reads: the platform doesn't report success. Separate from `state`.
+- `last_power_action_error` (String) The reported reason the most recent machine power operation failed, when a failure is known. It can cover an action from `k0rdent_instance_power`, a direct operator action or an operator reset of the BMC. So a failure here can be one this configuration never asked for. Null when the outcome is unknown or the operation succeeded. The platform doesn't report success. Separate from `state`.
 - `network_interfaces` (Attributes List) The host's runtime network interfaces, as the infrastructure service reports them now. Empty until the host is provisioned. An Ethernet interface carries `mac_address` and an InfiniBand one carries `guid`, the two values a `k0rdent_file_store` grant's `consumers.network` takes to narrow it to one interface. (see [below for nested schema](#nestedatt--network_interfaces))
 - `node_pool` (String) The group's node pool this host was provisioned into.
 - `self_link` (String) Platform-defined reference to this instance.

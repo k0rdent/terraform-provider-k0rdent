@@ -5,7 +5,7 @@ subcategory: ""
 description: |-
   One VPC, by name.
   Use k0rdent_vpcs when the name is not known ahead of time.
-  After an interrupted destroy has released a VPC, a read in the same run warns instead of failing when id comes from its owner's vpc, or this data source has depends_on for that owner. The held read returns id, region, project, the VPC path in self_link, and an empty security_groups list. Its other attributes are null. A live VPC always has state, so state == null marks a held read. Use it to let preconditions pass while the owner destroys. A literal id without that dependency can be read before the owner and still fails with "No such VPC". In that case, or when a later expression in the plan fails on the held values, such as one(security_groups) feeding a security group's required id, terraform destroy -refresh=false finishes the teardown.
+  An interrupted destroy can release a VPC. In the same run, the read can succeed with a warning. This applies if id refers to the owner's vpc or the data source has depends_on for the owner. The held read returns id, region, project, the VPC path in self_link, and an empty security_groups list. Its other attributes are null. A live VPC always has state, so state == null marks a held read. Use it to let preconditions pass while the owner destroys. A literal id without that dependency can be read before the owner and still fails with "No such VPC". Use terraform destroy -refresh=false to finish teardown in that case. It also works when a later expression cannot use held values, such as one(security_groups) feeding a required id.
 ---
 
 # k0rdent_vpc (Data Source)
@@ -14,7 +14,7 @@ One VPC, by name.
 
 Use `k0rdent_vpcs` when the name is not known ahead of time.
 
-After an interrupted destroy has released a VPC, a read in the same run warns instead of failing when `id` comes from its owner's `vpc`, or this data source has `depends_on` for that owner. The held read returns `id`, `region`, `project`, the VPC path in `self_link`, and an empty `security_groups` list. Its other attributes are null. A live VPC always has `state`, so `state == null` marks a held read. Use it to let preconditions pass while the owner destroys. A literal `id` without that dependency can be read before the owner and still fails with "No such VPC". In that case, or when a later expression in the plan fails on the held values, such as `one(security_groups)` feeding a security group's required `id`, `terraform destroy -refresh=false` finishes the teardown.
+An interrupted destroy can release a VPC. In the same run, the read can succeed with a warning. This applies if `id` refers to the owner's `vpc` or the data source has `depends_on` for the owner. The held read returns `id`, `region`, `project`, the VPC path in `self_link`, and an empty `security_groups` list. Its other attributes are null. A live VPC always has `state`, so `state == null` marks a held read. Use it to let preconditions pass while the owner destroys. A literal `id` without that dependency can be read before the owner and still fails with "No such VPC". Use `terraform destroy -refresh=false` to finish teardown in that case. It also works when a later expression cannot use held values, such as `one(security_groups)` feeding a required `id`.
 
 ## Example Usage
 
@@ -35,16 +35,16 @@ output "attached_groups" {
 
 ### Required
 
-- `id` (String) The VPC's name. **Constraints:** Must be lower-case letters, digits and hyphens, starting with a letter and not ending with a hyphen (`[a-z]([-a-z0-9]*[a-z0-9])?`), because it becomes a segment of a request URL.
+- `id` (String) The VPC's name. **Constraints:** Must match `[a-z]([-a-z0-9]*[a-z0-9])?` for use in a request URL. Use lowercase letters, digits and hyphens. Start with a letter and end with a letter or digit.
 
 ### Optional
 
-- `project` (String) Project to read. Defaults to the provider's `project`. **Constraints:** Must be lower-case letters, digits and hyphens, starting with a letter and not ending with a hyphen (`[a-z]([-a-z0-9]*[a-z0-9])?`), because it becomes a segment of a request URL.
-- `region` (String) Region to read. Defaults to the provider's `region`. **Constraints:** Must be lower-case letters, digits and hyphens, starting with a letter and not ending with a hyphen (`[a-z]([-a-z0-9]*[a-z0-9])?`), because it becomes a segment of a request URL.
+- `project` (String) Project to read. Defaults to the provider's `project`. **Constraints:** Must match `[a-z]([-a-z0-9]*[a-z0-9])?` for use in a request URL. Use lowercase letters, digits and hyphens. Start with a letter and end with a letter or digit.
+- `region` (String) Region to read. Defaults to the provider's `region`. **Constraints:** Must match `[a-z]([-a-z0-9]*[a-z0-9])?` for use in a request URL. Use lowercase letters, digits and hyphens. Start with a letter and end with a letter or digit.
 
 ### Read-Only
 
-- `backend` (String) Fabric backend serving the VPC. Only a `nico` VPC can carry security groups; on any other backend `security_groups` is always empty and attaching one is refused.
+- `backend` (String) Fabric backend serving the VPC. Only a `nico` VPC can carry security groups. For other backends, `security_groups` is empty and the platform refuses attachments.
 - `display_name` (String) Human-friendly name, for display only.
 - `owner_id` (String) UID of the owning cluster or instance group.
 - `owner_kind` (String) What created this VPC: a cluster or an instance group. Deleting that owner deletes the VPC.

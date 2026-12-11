@@ -62,11 +62,27 @@ func pipelineTestNames(t *testing.T, dir string) []string {
 				t.Errorf("%s must take one *testing.T and return nothing", fn.Name.Name)
 				continue
 			}
+			if fn.Body != nil && slices.ContainsFunc(fn.Body.List, callsFakeOnly) {
+				t.Errorf("%s calls fakeOnly, but release pipeline tests must run against the real API", fn.Name.Name)
+			}
 			names = append(names, fn.Name.Name)
 		}
 	}
 	slices.Sort(names)
 	return names
+}
+
+func callsFakeOnly(stmt ast.Stmt) bool {
+	expr, ok := stmt.(*ast.ExprStmt)
+	if !ok {
+		return false
+	}
+	call, ok := expr.X.(*ast.CallExpr)
+	if !ok {
+		return false
+	}
+	name, ok := call.Fun.(*ast.Ident)
+	return ok && name.Name == "fakeOnly"
 }
 
 func pipelineTestSignature(fn *ast.FuncType, imports []*ast.ImportSpec) bool {

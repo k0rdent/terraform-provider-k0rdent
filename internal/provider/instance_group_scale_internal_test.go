@@ -68,7 +68,7 @@ func scaleGroupWithMeta(meta *Meta) diag.Diagnostics {
 	entry.NodePool, entry.Size = "workers", 3
 	pools = append(pools, entry)
 	body.NodePools = &pools
-	return r.scaleOnce(context.Background(), clusterTarget{region: "test", project: "test"}, "g1", body)
+	return r.scaleOnce(context.Background(), clusterTarget{region: "test", project: "test"}, "g1", "", body)
 }
 
 func diagText(diags diag.Diagnostics) string {
@@ -125,6 +125,72 @@ func TestInstanceGroupScaleRetriesAnUnconfirmedPoolSize(t *testing.T) {
 	}
 }
 
+type refusedGroupScaleCase struct {
+	name, state, pools, request, expectedUID string
+	succeeded                                bool
+}
+
+const refusedScaleFixtureUID = "00000000-0000-4000-8000-0000000000a1"
+
+func TestInstanceGroupScaleConfirmsARefusedSize(t *testing.T) {
+	const workersAtTarget = `{"nodePool":"workers","desiredCount":3,"readyCount":2,"notReadyCount":1}`
+	const twoPools = `{"nodePools":[{"nodePool":"workers","size":3},{"nodePool":"services","size":1}]}`
+	for _, tc := range []refusedGroupScaleCase{
+		{name: "settled size matches", state: "active", pools: workersAtTarget, succeeded: true},
+		{name: "held size differs", state: "active", pools: `{"nodePool":"workers","desiredCount":3,"readyCount":2,"notReadyCount":0}`},
+		{name: "desired size differs", state: "active", pools: `{"nodePool":"workers","desiredCount":2,"readyCount":3,"notReadyCount":0}`},
+		{name: "held size omitted", state: "active", pools: `{"nodePool":"workers","desiredCount":3,"readyCount":3}`},
+		{name: "requested pool absent", state: "active", pools: `{"nodePool":"other","desiredCount":3,"readyCount":3,"notReadyCount":0}`},
+		{name: "scale still in progress", state: "updating", pools: `{"nodePool":"workers","desiredCount":3,"readyCount":2,"notReadyCount":0}`},
+		{name: "requested pool size already confirmed while updating", state: "updating", pools: workersAtTarget, succeeded: true},
+		{name: "group has failed", state: "failed", pools: workersAtTarget},
+		{name: "UID differs", state: "active", pools: workersAtTarget, expectedUID: "00000000-0000-4000-8000-0000000000a2"},
+		{name: "both pools match", state: "active", request: twoPools, expectedUID: refusedScaleFixtureUID, succeeded: true,
+			pools: workersAtTarget + `,{"nodePool":"services","desiredCount":1,"readyCount":1,"notReadyCount":0}`},
+		{name: "second pool differs", state: "active", request: twoPools, expectedUID: refusedScaleFixtureUID,
+			pools: workersAtTarget + `,{"nodePool":"services","desiredCount":1,"readyCount":0,"notReadyCount":0}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) { checkRefusedGroupScale(t, tc) })
+	}
+}
+
+func checkRefusedGroupScale(t *testing.T, tc refusedGroupScaleCase) {
+	t.Helper()
+	const refusal = `{"error":{"code":422,"message":"the requested scale is invalid","requestId":"req-scale"}}`
+	var posts, reads int
+	meta := testClusterMeta(t, "http://localhost", time.Minute)
+	meta.Client = testHandlerClient(t, http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		body := `{"id":"g1","clusterType":"/v1/regions/test/compute/cluster-types/t","uid":"` + refusedScaleFixtureUID + `","state":"` + tc.state + `","nodePools":[` + tc.pools + `]}`
+		if req.Method == http.MethodPost {
+			posts++
+			w.WriteHeader(http.StatusUnprocessableEntity)
+			body = refusal
+		} else {
+			reads++
+		}
+		if _, err := io.WriteString(w, body); err != nil {
+			t.Errorf("write scale fixture: %v", err)
+		}
+	}))
+	request := tc.request
+	if request == "" {
+		request = `{"nodePools":[{"nodePool":"workers","size":3}]}`
+	}
+	var body k0rdent.InstanceGroupScaleRequest
+	if err := json.Unmarshal([]byte(request), &body); err != nil {
+		t.Fatal(err)
+	}
+	r := &instanceGroupResource{meta: meta}
+	diags := r.scaleOnce(t.Context(), clusterTarget{region: "test", project: "test"}, "g1", tc.expectedUID, body)
+	if posts != 1 || reads != 1 || diags.HasError() == tc.succeeded {
+		t.Fatalf("posts=%d reads=%d, want one of each, success=%t: %s", posts, reads, tc.succeeded, diagText(diags))
+	}
+	if !tc.succeeded && !strings.Contains(diagText(diags), "Request id: req-scale") {
+		t.Errorf("the refusal lost its request ID: %s", diagText(diags))
+	}
+}
+
 // A failed group never becomes scalable by waiting, so the conflict is the
 // answer, and the diagnostic has to say why.
 func TestInstanceGroupScaleReportsAFailedGroupAtOnce(t *testing.T) {
@@ -177,7 +243,7 @@ func TestInstanceGroupScaleTimeoutReportsTheRefusal(t *testing.T) {
 	meta.Wait.Interval = time.Hour
 	r := &instanceGroupResource{meta: meta}
 	var body k0rdent.InstanceGroupScaleRequest
-	text := diagText(r.scaleOnce(context.Background(), clusterTarget{region: "test", project: "test"}, "g1", body))
+	text := diagText(r.scaleOnce(context.Background(), clusterTarget{region: "test", project: "test"}, "g1", "", body))
 	for _, want := range []string{"409", "still settling", "Request id: req-1", "update` timeout"} {
 		if !strings.Contains(text, want) {
 			t.Errorf("diagnostic lacks %q:\n%s", want, text)

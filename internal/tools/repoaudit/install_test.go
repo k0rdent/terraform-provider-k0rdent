@@ -12,19 +12,6 @@ import (
 	"testing"
 )
 
-func TestZizmorDownloadUsesPublishedAssetName(t *testing.T) {
-	pin, err := pinnedArchive(workflowAuditTool)
-	if err != nil {
-		t.Fatal(err)
-	}
-	const release = "https://github.com/zizmorcore/zizmor/releases/download/v1.33.1/"
-	asset := "zizmor-" + strings.TrimPrefix(pin.filename, "zizmor-1.33.1-")
-	want := release + asset
-	if pin.url != want {
-		t.Fatalf("zizmor download URL = %q, want %q", pin.url, want)
-	}
-}
-
 func TestCacheAcceptsOnlyThePinnedDownload(t *testing.T) {
 	const content = "pinned archive fixture"
 	pin := auditArchive{

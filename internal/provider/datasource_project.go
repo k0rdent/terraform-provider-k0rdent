@@ -42,20 +42,17 @@ func (d *projectDataSource) Metadata(_ context.Context, _ datasource.MetadataReq
 
 func (d *projectDataSource) Schema(_ context.Context, _ datasource.SchemaRequest, resp *datasource.SchemaResponse) {
 	resp.Schema = schema.Schema{
-		MarkdownDescription: "One project, read rather than managed.\n\n" +
-			"Use it to name a project another configuration owns, from the state boundary that " +
-			"holds the clusters and networks inside it. `status` is what to read on that side: " +
-			"a project at `deleting` still answers reads and still holds its name, and a cluster " +
-			"created in one is refused.\n\n" +
-			"Unlike every other data source here it takes no `region` and no `project`. A project " +
-			"lives on the global control-plane tier and is addressed inside an organization. A " +
-			"project's `id` is normally held by one organization, so `organization_id` can be left " +
-			"out and is then looked up. If more than one organization holds the id, the read is " +
-			"refused and `organization_id` has to be set.\n\n" +
-			"A credential scoped to a project can read that project, with or without " +
-			"`organization_id`. The platform refuses such a credential a project's read by id, " +
-			"because it checks that read against the organization, so the provider reads the " +
-			"project from the project list instead, which shows the credential its own projects.",
+		MarkdownDescription: "One project, read rather than managed.\n\nUse it to name a project another configuration owns, " +
+			"from the state boundary that holds the clusters and networks inside it. Read `status` before " +
+			"creating a cluster in the project. A `deleting` project still answers reads and holds its " +
+			"name, but the platform refuses cluster creation.\n\nUnlike every other data source here it takes " +
+			"no `region` and no `project`. A project lives on the global control-plane tier and is " +
+			"addressed inside an organization. A project's `id` is normally held by one organization, so " +
+			"`organization_id` can be left out and is then looked up. If more than one organization holds " +
+			"the id, the read is refused and `organization_id` has to be set.\n\nA credential scoped to a " +
+			"project can read that project, with or without `organization_id`. The API checks a project " +
+			"read by ID against the organization and refuses a project-scoped credential. " +
+			"The provider reads the project list, which includes projects visible to that credential.",
 		Attributes: map[string]schema.Attribute{
 			"id": schema.StringAttribute{
 				Required:            true,
@@ -85,11 +82,9 @@ func (d *projectDataSource) Schema(_ context.Context, _ datasource.SchemaRequest
 			},
 			nameStatus: schema.StringAttribute{
 				Computed: true,
-				MarkdownDescription: "Lifecycle status. `active` is usable. `suspended` and `disabled` " +
-					"are steady states the platform can hold a project in. `deleting` means a " +
-					"teardown has been accepted and the project takes no new work, so a " +
-					"configuration that is about to build inside it should check for it rather " +
-					"than discover it as a 409 part way through an apply.",
+				MarkdownDescription: "Lifecycle status. `active` is usable. `suspended` and `disabled` are steady states the " +
+					"platform can hold a project in. `deleting` means the platform accepted teardown and the " +
+					"project takes no new work. Check before deploying there to avoid a 409 during apply.",
 			},
 			nameCreatedAt: schema.StringAttribute{
 				Computed: true,

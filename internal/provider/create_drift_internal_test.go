@@ -182,8 +182,7 @@ func TestCreateDriftNamesTagsOnce(t *testing.T) {
 }
 
 // The plain create's refusal is the apply's, names the kind and gives no
-// adopt_only advice. A derived token's gives the import instead of a
-// configuration change.
+// adopt_only advice.
 func TestCreateDriftAdviceByPath(t *testing.T) {
 	t.Parallel()
 	for _, tc := range []struct {
@@ -195,10 +194,6 @@ func TestCreateDriftAdviceByPath(t *testing.T) {
 			"Set that in the configuration and plan again. This apply found the network already there, and its create " +
 				"token matches this configuration. Recording it would taint the row",
 			[]string{"adopt_only", "import", "the plan was refused"}},
-		{createDrift{kind: "security group", importID: "r/p/g"}, "Configuration differs from the platform's security group",
-			"The platform has `display_name = \"b\"`. This apply found the security group already there, and its create " +
-				"token matches the one this configuration derives. Recording it would taint the row",
-			[]string{"adopt_only", "Set that in the configuration", "the plan was refused"}},
 		{createDrift{kind: "cluster", adoptOnly: true}, "Adopt-only configuration differs from the platform",
 			"Don't remove `adopt_only` or set it to `false`", []string{"terraform import", "and import"}},
 	} {
@@ -221,10 +216,8 @@ func TestCreateDriftAdviceByPath(t *testing.T) {
 func TestCreateDriftSentencesAreShort(t *testing.T) {
 	t.Parallel()
 	texts := []string{adoptCreateAdvice, unverifiedAdoptCreateAdvice,
-		fmt.Sprintf(adoptedDriftAdvice, "security group", "the one this configuration derives"),
-		fmt.Sprintf(derivedDriftAdvice, "security group", "us-texas-1/demo/acc-lost-state-group"),
-		fmt.Sprintf(planDriftIfCreate, "security group"), fmt.Sprintf(planDriftIfReplace, "security group"),
-		fmt.Sprintf(planDriftDerived, "security group"),
+		fmt.Sprintf(adoptedDriftAdvice, "network"),
+		fmt.Sprintf(planDriftIfCreate, "cluster"), fmt.Sprintf(planDriftIfReplace, "cluster"),
 		"The platform has no `description`. Remove `description` from the configuration and plan again.",
 		"The platform has `x = 1`. Set that in the configuration and plan again.",
 		"The platform has `tags_all = {}`. Set `tags`, or the provider's `default_tags`, so they add up to that, and plan again.",
@@ -261,23 +254,6 @@ func TestPlainCreatePlanWarnsOfPlatformValues(t *testing.T) {
 		"lists a replace, applying deletes the cluster first, then creates it from this configuration."
 	if w := diags.Warnings()[0]; w.Summary() != "display_name differs from the platform's cluster" || w.Detail() != want {
 		t.Fatalf("warning = %q: %q, want %q", w.Summary(), w.Detail(), want)
-	}
-
-	// A derived token changes with the configuration, so the warning gives the
-	// apply's import advice and no configuration change.
-	drift.importID = "test/p/c1"
-	diags = nil
-	drift.compare(&diags, planned.Raw, got.Raw, []string{"display_name", "description"})
-	want = "The platform has `display_name = \"platform name\"`. If this plan lists a create for the cluster, applying " +
-		"refuses to adopt it, though it carries the create token this configuration derives. Changing the " +
-		"configuration changes that token, so the next create would fail instead. Import the cluster with " +
-		"`terraform import <address> test/p/c1`, then set the configuration to the platform's values. If it lists a " +
-		"replace, applying deletes the cluster first, then creates it from this configuration."
-	if diags.HasError() || diags.WarningsCount() != 1 {
-		t.Fatalf("derived: diagnostics = %v, want one warning", diags)
-	}
-	if w := diags.Warnings()[0]; w.Summary() != "display_name differs from the platform's cluster" || w.Detail() != want {
-		t.Fatalf("derived: warning = %q: %q, want %q", w.Summary(), w.Detail(), want)
 	}
 }
 

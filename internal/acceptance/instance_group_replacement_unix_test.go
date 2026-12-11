@@ -1,0 +1,176 @@
+//go:build unix
+
+package acceptance
+
+import (
+	"bytes"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"net/http/httputil"
+	"net/url"
+	"os/exec"
+	"sync"
+	"sync/atomic"
+	"syscall"
+	"testing"
+	"time"
+)
+
+func TestAccInstanceGroup_RecoversAnInterruptedReplacement(t *testing.T) {
+	t.Parallel()
+	fakeOnly(t, "the replacement POST must be held against the local fake")
+	if underOpenTofu(t) {
+		skipTest(t, "OpenTofu retains the old binding in local state when the runner is killed at this point")
+	}
+	const id = "acc-interrupted-replacement"
+	address := instanceGroupType + ".test"
+	collection := "/v1/regions/" + accRegion + "/projects/" + accProject + "/compute/instance-groups"
+	importID := accRegion + "/" + accProject + "/" + id
+
+	c := newCLIRunWithConfig(t, func() string { return pipelineFastMirror.rc(t) })
+	gate := newReplacementAdmissionGate(t, collection)
+	c.addEnv("K0RDENT_ENDPOINT", gate.URL)
+	write := func(cpu, gpu int, allowReplace bool) {
+		c.write(fmt.Sprintf(`
+resource %q "test" {
+  id            = %q
+  allow_replace = %t
+  cluster_type  = %q
+  node_pool = {
+    cpu-workers = { size = %d }
+    gpu-workers = { size = %d }
+  }
+}
+`, instanceGroupType, id, allowReplace, "/v1/regions/"+accRegion+"/compute/cluster-types/mixed-cpu-gpu", cpu, gpu))
+	}
+	write(1, 1, true)
+	c.must("init", "-input=false")
+	c.must("apply", "-auto-approve")
+	old := replacementStoredUID(t, collection+"/"+id, http.StatusOK)
+	write(2, 0, true)
+	mustSay(t, "replacement plan", c.must("plan", "-out=replacement.tfplan"), "1 to add, 0 to change, 1 to destroy")
+	gate.armed.Store(true)
+	out, applyErr := c.runWith(c.signalAfter(gate.held, func(cmd *exec.Cmd) {
+		if err := syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL); err != nil {
+			t.Errorf("kill the apply process group: %v", err)
+			gate.release()
+		}
+	}), "apply", "-input=false", "-no-color", "replacement.tfplan")
+	var exited *exec.ExitError
+	if !errors.As(applyErr, &exited) {
+		t.Fatalf("expected the killed apply to exit with an error, got %v:\n%s", applyErr, out)
+	}
+	status, ok := exited.Sys().(syscall.WaitStatus)
+	if !ok || !status.Signaled() || status.Signal() != syscall.SIGKILL {
+		t.Fatalf("apply exit status = %v, want SIGKILL", status)
+	}
+	requireNoManagedState(t, c)
+	replacementStoredUID(t, collection+"/"+id, http.StatusNotFound)
+	gate.release()
+	select {
+	case code := <-gate.result:
+		if code != http.StatusCreated {
+			t.Fatalf("late create answered HTTP %d, want 201", code)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("the fake didn't answer the released create")
+	}
+	uid := replacementStoredUID(t, collection+"/"+id, http.StatusOK)
+	if uid == old {
+		t.Fatalf("late create reused the original UID %q", uid)
+	}
+
+	c.must("init", "-input=false")
+	for _, allowReplace := range []bool{true, false} {
+		write(2, 0, allowReplace)
+		plan := c.must("plan")
+		mustSay(t, fmt.Sprintf("retry plan with allow_replace=%t", allowReplace), plan,
+			"1 to add, 0 to change, 0 to destroy", "terraform import <address> "+importID)
+	}
+	write(2, 0, true)
+	out, code := c.runCode("apply", "-auto-approve")
+	if code != 1 {
+		t.Fatalf("retry apply exited %d, want 1:\n%s", code, out)
+	}
+	mustSay(t, "retry apply", out, "409 Conflict", "terraform import <address> "+importID)
+	requireNoManagedState(t, c)
+	if got := replacementStoredUID(t, collection+"/"+id, http.StatusOK); got != uid {
+		t.Fatalf("retry changed the replacement UID from %q to %q", uid, got)
+	}
+	c.must("import", address, importID)
+	c.destroyOnCleanup()
+	mustSay(t, "imported state", c.must("state", "show", address), uid)
+	c.must("apply", "-auto-approve")
+	mustSay(t, "settled plan", c.must("plan", "-detailed-exitcode"), "No changes.")
+}
+
+type replacementAdmissionGate struct {
+	URL     string
+	armed   atomic.Bool
+	posts   atomic.Int32
+	held    chan struct{}
+	release func()
+	result  chan int
+}
+
+func newReplacementAdmissionGate(t *testing.T, collection string) *replacementAdmissionGate {
+	t.Helper()
+	upstream, err := url.Parse(endpoint)
+	if err != nil {
+		t.Fatal(err)
+	}
+	admit := make(chan struct{})
+	g := &replacementAdmissionGate{
+		held: make(chan struct{}), release: sync.OnceFunc(func() { close(admit) }), result: make(chan int, 1),
+	}
+	proxy := &httputil.ReverseProxy{Rewrite: func(r *httputil.ProxyRequest) { r.SetURL(upstream) }}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost || r.URL.Path != collection {
+			proxy.ServeHTTP(w, r)
+			return
+		}
+		g.posts.Add(1)
+		if !g.armed.CompareAndSwap(true, false) {
+			proxy.ServeHTTP(w, r)
+			return
+		}
+		body, err := io.ReadAll(r.Body)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		r = r.Clone(t.Context())
+		r.Body = io.NopCloser(bytes.NewReader(body))
+		close(g.held)
+		<-admit
+		reply := httptest.NewRecorder()
+		proxy.ServeHTTP(reply, r)
+		g.result <- reply.Code
+	}))
+	g.URL = server.URL
+	t.Cleanup(server.Close)
+	t.Cleanup(g.release)
+	return g
+}
+
+func replacementStoredUID(t *testing.T, path string, want int) string {
+	t.Helper()
+	status, body, err := readFakeStore(path)
+	if err != nil || status != want {
+		t.Fatalf("read replacement at %s: HTTP %d, want %d (%v)", path, status, want, err)
+	}
+	if want == http.StatusNotFound {
+		return ""
+	}
+	var object struct {
+		UID string `json:"uid"`
+	}
+	if err := json.Unmarshal(body, &object); err != nil || object.UID == "" {
+		t.Fatalf("missing replacement UID at %s: %v", path, err)
+	}
+	return object.UID
+}

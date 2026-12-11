@@ -84,12 +84,11 @@ type ruleModel struct {
 
 const (
 	ingressRulesDescription = "Rules filtering traffic arriving at the instance, in evaluation order."
-	egressRulesDescription  = "Rules filtering traffic leaving the instance, in evaluation " +
-		"order.\n\nRules are stateless, with one exception the platform applies on the " +
-		"`nico` fabric: an egress `tcp` or `udp` rule with a `destination_port_range` " +
-		"and no `source_port_range` is made stateful, so return traffic does not need " +
-		"a matching ingress rule. It is a property of the enforcement and is not " +
-		"reported back, so nothing in this schema can show it."
+	egressRulesDescription  = "Rules filtering traffic leaving the instance, in evaluation order.\n\nRules are stateless by " +
+		"default. On the `nico` fabric, an egress `tcp` or `udp` rule with a `destination_port_range` and no " +
+		"`source_port_range` is stateful. Return traffic for that rule needs no matching ingress rule. " +
+		"It is a property of the enforcement and is not reported back, so nothing in this schema can " +
+		"show it."
 )
 
 func ruleAttributes() map[string]schema.Attribute {
@@ -109,9 +108,8 @@ func ruleAttributes() map[string]schema.Attribute {
 		},
 		"source_prefix": schema.StringAttribute{
 			Required: true,
-			MarkdownDescription: "Source range in CIDR notation, with host bits zero. Both prefixes " +
-				"are required: a rule that constrains one side is written with `0.0.0.0/0` or " +
-				"`::/0` on the other, so the intent is in the rule rather than in an omission.",
+			MarkdownDescription: "Source range in CIDR notation, with host bits zero. Both prefixes are required. Use " +
+				"`0.0.0.0/0` or `::/0` on a side the rule leaves unrestricted.",
 			Validators: []validator.String{cidrHostBitsZero},
 		},
 		"destination_prefix": schema.StringAttribute{
@@ -173,11 +171,10 @@ func (r *securityGroupResource) Schema(ctx context.Context, _ resource.SchemaReq
 		Attributes: map[string]schema.Attribute{
 			nameRegion:  regionAttribute(),
 			nameProject: projectAttribute(),
-			"id": generatedIDAttribute("Group name, unique in the project among live groups. Omit it " +
-				"and the provider generates one, `tf-` and 16 hex digits, so that a create whose " +
-				"answer is lost can be read back rather than sent twice.\n\n" +
-				"A group mid-teardown keeps its name: recreating one with the same `id` is " +
-				"refused with `409` until the old one has finished deleting."),
+			"id": generatedIDAttribute("Group name, unique in the project among live groups. Omit it to generate an ID from `tf-` and " +
+				"16 hex digits. The provider can use that ID to look up a create whose reply was lost.\n\nA group " +
+				"mid-teardown keeps its name: recreating one with the same `id` is refused with `409` until the " +
+				"old one has finished deleting."),
 			nameDisplayName: schema.StringAttribute{
 				Optional:            true,
 				MarkdownDescription: "Human-friendly name. Free text, not unique.",
@@ -189,9 +186,8 @@ func (r *securityGroupResource) Schema(ctx context.Context, _ resource.SchemaReq
 			"tags": schema.MapAttribute{
 				Optional:    true,
 				ElementType: types.StringType,
-				MarkdownDescription: "User-defined labels. The contract types tag values as freeform " +
-					"JSON; this schema accepts strings, because a Terraform map has one element " +
-					"type and a string is the only one every value round-trips through.",
+				MarkdownDescription: "User-defined labels. The API accepts freeform JSON tag values. A Terraform map has one element " +
+					"type. This schema uses strings because every API value can round-trip through a string.",
 				Validators: []validator.Map{reservedTags},
 			},
 			tagsAllAttribute: tagsAllSchemaAttribute(""),
@@ -320,7 +316,7 @@ func (r *securityGroupResource) Create(ctx context.Context, req resource.CreateR
 		Rules:       &rules,
 	}
 	create := convergingCreate{
-		key: key, kind: securityGroupKind, what: "create the security group",
+		key: key, kind: securityGroupKind, what: "create the security group", claims: r.meta.claims,
 		resourceName: ResourceName(securityGroupResourceSuffix),
 		importID:     scopedImportID(target),
 		send: func(ctx context.Context) createAnswer {

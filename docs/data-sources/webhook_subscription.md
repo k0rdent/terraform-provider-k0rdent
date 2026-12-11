@@ -46,10 +46,10 @@ data "k0rdent_webhook_subscription" "cluster_events" {
 
 - `consecutive_failures` (Number) Deliveries dead-lettered since `last_success_at`, not counting one still being retried. Zero for a healthy endpoint.
 - `created_at` (String) When the subscription was created, as RFC 3339.
-- `disabled_at` (String) When the platform turned the subscription off because deliveries to its `url` kept failing, as RFC 3339. `is_active` then reads `false`. Null while it hasn't been. A subscription turned off is never delivered to again and can't be turned back on: fix the endpoint, then delete the subscription and create it again.
+- `disabled_at` (String) When the platform turned the subscription off because deliveries to its `url` kept failing, as RFC 3339. `is_active` then reads `false`. Null while it hasn't been. You can't reenable a subscription once the platform turns it off. Fix the endpoint, then delete and recreate the subscription to resume delivery.
 - `event_types` (Set of String) The event types delivered. Null means every event.
 - `failing_since` (String) When the current run of failures began. Null when `consecutive_failures` is 0. Read the two together to tell a blip from an endpoint that's been down for days.
-- `is_active` (Boolean) Whether the platform delivers events to the subscription's `url`. It reads `false` once the platform has turned the subscription off because deliveries there kept failing, which can't be undone: only deleting it and creating it again gets deliveries going.
+- `is_active` (Boolean) Whether the platform delivers events to the subscription's `url`. `false` means the platform turned the subscription off after repeated delivery failures. Delete and recreate it to resume delivery.
 - `last_success_at` (String) When the endpoint last accepted a delivery with a 2xx. Null if it never has.
 - `previous_secret_expires_at` (String) When the previous secret stops being accepted. Only set while a rotation's overlap is open.
 - `rotated_at` (String) When the secret was last rotated. Null if it never has been.

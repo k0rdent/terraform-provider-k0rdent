@@ -105,8 +105,8 @@ func platformOwner(ctx context.Context, attribute, owned string, state tfsdk.Sta
 }
 
 var urlSafeIdentifier = stringCheck{
-	described: "must be lower-case letters, digits and hyphens, starting with a letter and not " +
-		"ending with a hyphen (`[a-z]([-a-z0-9]*[a-z0-9])?`), because it becomes a segment of a request URL",
+	described: "must match `[a-z]([-a-z0-9]*[a-z0-9])?` for use in a request URL. " +
+		"Use lowercase letters, digits and hyphens. Start with a letter and end with a letter or digit",
 	check: func(raw string) (string, string) {
 		if pathSegment.MatchString(raw) {
 			return "", ""
