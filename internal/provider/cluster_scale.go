@@ -102,6 +102,7 @@ func (r *clusterResource) scaleOnce(ctx context.Context, h heldCluster, body k0r
 	var diags diag.Diagnostics
 
 	var scaled *k0rdent.ScaleClusterResponse
+	var alreadyMet bool
 	err := awaitAdmitted(ctx, r.meta.Wait, "the cluster to admit the scale",
 		func(ctx context.Context) (*http.Response, []byte, error) {
 			var err error
@@ -109,6 +110,10 @@ func (r *clusterResource) scaleOnce(ctx context.Context, h heldCluster, body k0r
 			return rawWriteResult(scaled, err)
 		},
 		func(ctx context.Context, resp *http.Response, raw []byte) (bool, *k0rdent.APIError, error) {
+			if resp != nil && resp.StatusCode == http.StatusUnprocessableEntity && confirmedClusterScale(h.get(ctx), body) {
+				alreadyMet = true
+				return true, nil, nil
+			}
 			return judgeClusterWrite(scaled.JSON200 != nil, resp, raw, func(refusal *k0rdent.APIError) bool {
 				return scaleMayRetry(refusal, func() (k0rdent.ClusterState, bool) {
 					a := h.get(ctx)
@@ -120,7 +125,9 @@ func (r *clusterResource) scaleOnce(ctx context.Context, h heldCluster, body k0r
 		addWaitError(&diags, "Could not scale the cluster", err)
 		return diags
 	}
-	noteSent(ctx, "scale request")
+	if !alreadyMet {
+		noteSent(ctx, "scale request")
+	}
 	if err := r.waitForCluster(ctx, h, "the cluster to finish scaling", h.reader("scale poll")); err != nil {
 		addClusterWaitError(&diags, "The cluster did not settle after scaling", changeKeepsRunning, err)
 		return diags
@@ -129,10 +136,39 @@ func (r *clusterResource) scaleOnce(ctx context.Context, h heldCluster, body k0r
 	if scaled.JSON200 != nil {
 		execution = snapshotOfCluster(*scaled.JSON200).execution
 	}
-	if a := h.get(ctx); a.accepted() && a.cluster != nil {
+	if a := h.get(ctx); !alreadyMet && a.accepted() && a.cluster != nil {
 		addScaleOutcomeError(&diags, execution, body, *a.cluster)
 	}
 	return diags
+}
+
+func confirmedClusterScale(a clusterAnswer, body k0rdent.ClusterScaleRequest) bool {
+	if len(body.NodePools) == 0 || !a.accepted() || a.cluster == nil || a.cluster.State == nil {
+		return false
+	}
+	switch *a.cluster.State {
+	case k0rdent.ClusterStateActive, k0rdent.ClusterStateUpdating:
+	default:
+		return false
+	}
+	pools := make(map[string]k0rdent.ClusterNodePool, len(a.cluster.NodePools))
+	for _, pool := range a.cluster.NodePools {
+		pools[pool.Id] = pool
+	}
+	for _, want := range body.NodePools {
+		if !poolHolds(pools, want.Id, want.NodeCount) {
+			return false
+		}
+	}
+	return true
+}
+
+func poolHolds(pools map[string]k0rdent.ClusterNodePool, id string, size int) bool {
+	pool, ok := pools[id]
+	if !ok || pool.NodeCount != size || (pool.TargetNodeCount != nil && *pool.TargetNodeCount != size) {
+		return false
+	}
+	return pool.Progress == nil || pool.Progress.Servers == nil || pool.Progress.Servers.Total == size
 }
 
 func judgeClusterWrite(taken bool, resp *http.Response, raw []byte, mayRetry func(*k0rdent.APIError) bool) (bool, *k0rdent.APIError, error) {

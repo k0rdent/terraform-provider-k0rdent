@@ -7,6 +7,28 @@ import (
 	"testing/fstest"
 )
 
+func TestCIAggregateRejectsCommentOnlyFailureScript(t *testing.T) {
+	const config = `jobs:
+  ci:
+    name: CI
+    if: always()
+    steps:
+      - env:
+          JOB_RESULTS: ${{ toJSON(needs) }}
+        run: |
+          # .value.result != "success"
+          # exit 1
+`
+	var ci workflow
+	if err := readYAML(fstest.MapFS{ciPath: {Data: []byte(config)}}, ciPath, &ci); err != nil {
+		t.Fatal(err)
+	}
+	want := []string{"CI does not always fail when a required job fails or is skipped"}
+	if got := ci.aggregateFailures(); !reflect.DeepEqual(got, want) {
+		t.Fatalf("comment-only aggregate returned %v, want %v", got, want)
+	}
+}
+
 func TestDependabotSchedulesTheProviderAndScannerModules(t *testing.T) {
 	const config = `updates:
   - package-ecosystem: gomod

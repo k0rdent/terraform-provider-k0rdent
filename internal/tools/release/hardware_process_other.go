@@ -10,6 +10,8 @@ import (
 	"time"
 )
 
+const hardwareJournalNoFollow = 0
+
 var errHardwarePlatform = errors.New("release hardware checks require a Unix host")
 
 func lockHardwareDirectory(string) (*os.File, error)                     { return nil, errHardwarePlatform }

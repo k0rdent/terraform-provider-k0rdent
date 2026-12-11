@@ -1,0 +1,56 @@
+# Terraform or OpenTofu from an archive whose SHA-256 is pinned in
+# ci/pinned-downloads.txt, in place of hashicorp/setup-terraform and
+# opentofu/setup-opentofu, which take the archive on the release's own
+# signature. HashiCorp's signing keys were reported leaked on 2026-12-05, so
+# that signature no longer tells a replaced archive from the real one.
+# repoaudit install-cli downloads and checks the archive, and this step fails
+# unless the CLI later steps find on PATH is the one it unpacked. Needs Go.
+name: Install a pinned Terraform or OpenTofu
+description: Installs Terraform or OpenTofu from an archive whose checksum is pinned in this repository.
+inputs:
+  terraform_version:
+    description: The Terraform release to install, such as 1.17.2. Set this or tofu_version.
+    required: false
+    default: ""
+  tofu_version:
+    description: The OpenTofu release to install, such as 1.13.11. Set this or terraform_version.
+    required: false
+    default: ""
+runs:
+  using: composite
+  steps:
+    - name: install the pinned CLI
+      id: install
+      shell: bash
+      env:
+        TERRAFORM_VERSION: ${{ inputs.terraform_version }}
+        TOFU_VERSION: ${{ inputs.tofu_version }}
+      run: |
+        set -euo pipefail
+        if [[ -n "$TERRAFORM_VERSION" && -z "$TOFU_VERSION" ]]; then
+          cli=terraform version="$TERRAFORM_VERSION"
+        elif [[ -n "$TOFU_VERSION" && -z "$TERRAFORM_VERSION" ]]; then
+          cli=tofu version="$TOFU_VERSION"
+        else
+          echo "::error title=install-cli::set exactly one of terraform_version and tofu_version"
+          exit 1
+        fi
+        dir="$(go run ./internal/tools/repoaudit install-cli "$cli" "$version")"
+        echo "$dir" >> "$GITHUB_PATH"
+        {
+          echo "cli=$cli"
+          echo "path=$dir/$cli"
+        } >> "$GITHUB_OUTPUT"
+    - name: the CLI on PATH is the checked one
+      shell: bash
+      env:
+        CLI: ${{ steps.install.outputs.cli }}
+        CHECKED: ${{ steps.install.outputs.path }}
+      run: |
+        set -euo pipefail
+        found="$(command -v "$CLI")"
+        if [[ "$found" != "$CHECKED" ]]; then
+          echo "::error title=install-cli::$CLI on PATH is $found, not the checked $CHECKED"
+          exit 1
+        fi
+        "$found" version

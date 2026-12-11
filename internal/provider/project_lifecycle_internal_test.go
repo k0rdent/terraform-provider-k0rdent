@@ -38,7 +38,19 @@ type projectAPI struct {
 	listed  int // rows the list has answered since the last offset 0
 	// holds answers a list of what the project holds, by its last path
 	// segment. Left nil, every one is empty.
-	holds func(collection string) (int, map[string]any)
+	holds   func(collection string) (int, map[string]any)
+	holdsIn func(region, collection string) (int, map[string]any)
+	regions []map[string]any // nil answers listRegions with a 500
+}
+
+func withProjectHostingRegion(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v1/regions" {
+			next.ServeHTTP(w, r)
+			return
+		}
+		writeJSON(w, map[string]any{"regions": []map[string]any{region("test", true)}})
+	})
 }
 
 func (a *projectAPI) serve(t *testing.T) *httptest.Server {
@@ -60,12 +72,24 @@ func (a *projectAPI) serve(t *testing.T) *httptest.Server {
 			}
 		}
 		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/regions":
+			if a.regions == nil {
+				reply(http.StatusInternalServerError, projectError(http.StatusInternalServerError, "UNAVAILABLE", "regions are unavailable"))
+				return
+			}
+			reply(http.StatusOK, map[string]any{"regions": a.regions})
 		case r.Method == http.MethodGet && r.URL.Path == "/v1/regions/global/projects":
 			body := a.list(r)
 			a.checkPage(t, r, body)
 			reply(http.StatusOK, body)
-		case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/v1/regions/test/projects/"):
+		case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/v1/regions/") &&
+			strings.Contains(r.URL.Path, "/projects/") && !strings.Contains(r.URL.Path, "/organizations/"):
+			region, _, _ := strings.Cut(strings.TrimPrefix(r.URL.Path, "/v1/regions/"), "/")
 			collection := r.URL.Path[strings.LastIndex(r.URL.Path, "/")+1:]
+			if a.holdsIn != nil {
+				reply(a.holdsIn(region, collection))
+				return
+			}
 			if a.holds != nil {
 				reply(a.holds(collection))
 				return
@@ -152,9 +176,19 @@ func deleteProjectWith(t *testing.T, api *projectAPI, allow bool) resource.Delet
 // first.
 func deleteProjectTuned(t *testing.T, api *projectAPI, tune func(*Meta)) resource.DeleteResponse {
 	t.Helper()
+	return deleteProjectStateTuned(t, api, map[string]tftypes.Value{"region": str("test")}, tune)
+}
+
+func deleteRegionlessProjectTuned(t *testing.T, api *projectAPI, tune func(*Meta)) resource.DeleteResponse {
+	t.Helper()
+	return deleteProjectStateTuned(t, api, nil, tune)
+}
+
+func deleteProjectStateTuned(t *testing.T, api *projectAPI, values map[string]tftypes.Value, tune func(*Meta)) resource.DeleteResponse {
+	t.Helper()
 	server := api.serve(t)
 	defer server.Close()
-	state := projectState(t, nil)
+	state := projectState(t, values)
 	resp := resource.DeleteResponse{State: state}
 	r := &projectResource{meta: testClusterMeta(t, server.URL, time.Minute)}
 	tune(r.meta)
@@ -256,8 +290,7 @@ func TestProjectDeleteReportsWhyItWasRefused(t *testing.T) {
 			t.Errorf("detail does not carry %q: %q", want, detail)
 		}
 	}
-	// One before the DELETE, looking for a delete already running, and one
-	// to tell the two 409s apart.
+	// One read precedes DELETE, and one distinguishes the two 409 responses.
 	if api.reads != 2 {
 		t.Errorf("%d reads, want one before the delete, one to tell the two 409s apart and no wait", api.reads)
 	}
@@ -294,6 +327,131 @@ func leftovers(unread bool) *projectAPI {
 }
 
 const projectDeletePath = "DELETE /v1/regions/global/organizations/org-ml/projects/cp-production"
+
+func regionlessProjectAPI() *projectAPI {
+	return &projectAPI{
+		regions: []map[string]any{region("east", true), region("west", true)},
+		get: func(reads int) (int, map[string]any) {
+			if reads > 1 {
+				return http.StatusNotFound, projectError(http.StatusNotFound, "NOT_FOUND", "not found")
+			}
+			return http.StatusOK, projectBody("active", "", "")
+		},
+		remove: func() (int, map[string]any) { return http.StatusNoContent, nil },
+	}
+}
+
+func withoutProviderRegion(meta *Meta) { meta.Region = "" }
+
+func regionlessProjectWithWesternGroup() *projectAPI {
+	api := regionlessProjectAPI()
+	api.holdsIn = func(region, collection string) (int, map[string]any) {
+		if region == "west" && collection == "security-groups" {
+			return http.StatusOK, map[string]any{"securityGroups": []any{
+				map[string]any{"id": "sg-west", "state": "active"},
+			}, "totalCount": 1}
+		}
+		return http.StatusOK, map[string]any{collection: []any{}, "totalCount": 0}
+	}
+	return api
+}
+
+func requireWesternGroupRefusal(t *testing.T, api *projectAPI, tune func(*Meta)) {
+	t.Helper()
+	resp := deleteRegionlessProjectTuned(t, api, tune)
+	if !resp.Diagnostics.HasError() {
+		t.Fatal("a regionless project holding an object in its second region was deleted")
+	}
+	if errs := diagText(resp.Diagnostics.Errors()); !strings.Contains(errs, "security group `sg-west`") {
+		t.Fatalf("the refusal doesn't name the second region's object:\n%s", errs)
+	}
+	if slices.Contains(api.calls, projectDeletePath) {
+		t.Errorf("a DELETE was sent: %v", api.calls)
+	}
+}
+
+func TestRegionlessProjectDeleteRefusesObjectInSecondRegion(t *testing.T) {
+	requireWesternGroupRefusal(t, regionlessProjectWithWesternGroup(), withoutProviderRegion)
+}
+
+func TestRegionlessProjectDeleteIgnoresProviderRegion(t *testing.T) {
+	requireWesternGroupRefusal(t, regionlessProjectWithWesternGroup(), func(meta *Meta) { meta.Region = "east" })
+}
+
+func TestRegionlessProjectDeleteAllowsEmptyProject(t *testing.T) {
+	api := regionlessProjectAPI()
+	resp := deleteRegionlessProjectTuned(t, api, withoutProviderRegion)
+	if resp.Diagnostics.HasError() {
+		t.Fatalf("delete: %v", resp.Diagnostics.Errors())
+	}
+	if !slices.Contains(api.calls, projectDeletePath) {
+		t.Errorf("no DELETE was sent: %v", api.calls)
+	}
+}
+
+func TestRegionlessProjectDeleteRefusesRegionMismatchWithRefreshAdvice(t *testing.T) {
+	api := regionlessProjectAPI()
+	api.holdsIn = func(region, collection string) (int, map[string]any) {
+		if region == "west" && collection == "clusters" {
+			return http.StatusConflict, projectError(http.StatusConflict, regionMismatch,
+				`project "cp-production" is not in region "west"`)
+		}
+		return http.StatusOK, map[string]any{collection: []any{}, "totalCount": 0}
+	}
+	resp := deleteRegionlessProjectTuned(t, api, withoutProviderRegion)
+	if !resp.Diagnostics.HasError() {
+		t.Fatal("a project whose state has no region was deleted after a region mismatch")
+	}
+	errs := diagText(resp.Diagnostics.Errors())
+	for _, want := range []string{regionMismatch, `project "cp-production" is not in region "west"`,
+		"`terraform apply -refresh-only`", "destroy again"} {
+		if !strings.Contains(errs, want) {
+			t.Errorf("the refusal doesn't say %q:\n%s", want, errs)
+		}
+	}
+	if slices.Contains(api.calls, projectDeletePath) {
+		t.Errorf("a DELETE was sent: %v", api.calls)
+	}
+}
+
+func TestRegionlessProjectDeleteRefusesWithoutHostingRegions(t *testing.T) {
+	api := regionlessProjectAPI()
+	api.regions = []map[string]any{region("global", false)}
+	resp := deleteRegionlessProjectTuned(t, api, withoutProviderRegion)
+	if !resp.Diagnostics.HasError() {
+		t.Fatal("a project with no hosting region to check was deleted")
+	}
+	errs := diagText(resp.Diagnostics.Errors())
+	for _, want := range []string{"none of the listed regions can hold projects", "`delete_nonempty_projects = true`"} {
+		if !strings.Contains(errs, want) {
+			t.Errorf("the refusal doesn't say %q:\n%s", want, errs)
+		}
+	}
+	if slices.Contains(api.calls, projectDeletePath) {
+		t.Errorf("a DELETE was sent: %v", api.calls)
+	}
+}
+
+func TestRegionlessProjectDeleteKeepsRefusalWhenRegionListUnreadable(t *testing.T) {
+	api := regionlessProjectAPI()
+	api.regions = nil
+	resp := deleteRegionlessProjectTuned(t, api, withoutProviderRegion)
+	if !resp.Diagnostics.HasError() {
+		t.Fatal("a project whose regions couldn't be listed was deleted")
+	}
+	errs := diagText(resp.Diagnostics.Errors())
+	for _, want := range []string{"regions:", "regions are unavailable", "`delete_nonempty_projects = true`"} {
+		if !strings.Contains(errs, want) {
+			t.Errorf("the refusal doesn't say %q:\n%s", want, errs)
+		}
+	}
+	if strings.Contains(errs, "the project has no region to list in") {
+		t.Errorf("the refusal doesn't name the failed region list:\n%s", errs)
+	}
+	if slices.Contains(api.calls, projectDeletePath) {
+		t.Errorf("a DELETE was sent: %v", api.calls)
+	}
+}
 
 // A destroy refuses a project that still holds objects, and sends no
 // DELETE. It names each one and its kind, says why they're most likely
@@ -350,6 +508,27 @@ func TestProjectDeleteRefusesAProjectItCouldntCheck(t *testing.T) {
 	}
 	if strings.Contains(errs, "still holds objects") {
 		t.Errorf("a project holding nothing readable is said to hold objects:\n%s", errs)
+	}
+}
+
+func TestProjectDeleteRefusesUnsettledList(t *testing.T) {
+	api := leftovers(false)
+	api.holds = func(collection string) (int, map[string]any) {
+		if collection == "security-groups" {
+			return http.StatusOK, map[string]any{"securityGroups": []any{}, "totalCount": 1}
+		}
+		return http.StatusOK, map[string]any{collection: []any{}, "totalCount": 0}
+	}
+	resp := deleteProject(t, api)
+	if !resp.Diagnostics.HasError() {
+		t.Fatal("a project whose security group list never settled was deleted")
+	}
+	if slices.Contains(api.calls, projectDeletePath) {
+		t.Errorf("a DELETE was sent: %v", api.calls)
+	}
+	errs := diagText(resp.Diagnostics.Errors())
+	if !strings.Contains(errs, "security groups: the list changed while it was read") {
+		t.Errorf("the refusal doesn't name the unsettled list:\n%s", errs)
 	}
 }
 
@@ -626,6 +805,22 @@ func TestProjectDeleteStillWarnsWhenTheVPCsCantBeListedAgain(t *testing.T) {
 	}
 	if w := diagText(resp.Diagnostics.Warnings()); !strings.Contains(w, "VPC `train-vpc`") {
 		t.Errorf("the warning doesn't name a VPC that couldn't be listed again:\n%s", w)
+	}
+}
+
+func TestProjectDeleteStillWarnsWhenTheVPCListNeverSettles(t *testing.T) {
+	api := orphanedVPC(1, func(map[string]any) (int, map[string]any) {
+		return http.StatusOK, map[string]any{"vpcs": []any{}, "totalCount": 1}
+	})
+	resp := deleteProjectTuned(t, api, leftoverWait(50*time.Millisecond, 10*time.Millisecond))
+	if resp.Diagnostics.HasError() {
+		t.Fatalf("delete: %v", resp.Diagnostics.Errors())
+	}
+	if !slices.Contains(api.calls, projectDeletePath) {
+		t.Errorf("no DELETE was sent: %v", api.calls)
+	}
+	if w := diagText(resp.Diagnostics.Warnings()); !strings.Contains(w, "VPC `train-vpc`") {
+		t.Errorf("the warning doesn't name a VPC whose list never settled:\n%s", w)
 	}
 }
 

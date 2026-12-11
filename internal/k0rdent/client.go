@@ -261,7 +261,19 @@ func isLoopback(host string) bool {
 // is used as it is.
 func ownPool() http.RoundTripper {
 	if t, ok := http.DefaultTransport.(*http.Transport); ok {
-		return t.Clone()
+		pool := t.Clone()
+		// ProxyFromEnvironment bypasses localhost but not its fully qualified form, so use the endpoint's loopback check for both.
+		proxy := pool.Proxy
+		pool.Proxy = func(req *http.Request) (*url.URL, error) {
+			if isLoopback(req.URL.Hostname()) {
+				return nil, nil
+			}
+			if proxy == nil {
+				return nil, nil
+			}
+			return proxy(req)
+		}
+		return pool
 	}
 	return http.DefaultTransport
 }

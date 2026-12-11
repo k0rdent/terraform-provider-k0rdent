@@ -36,7 +36,7 @@ func (u *clusterUpdate) recordObserved(ctx context.Context) {
 
 func (u *clusterUpdate) readConfirmed(ctx context.Context, initial bool) bool {
 	resp := u.resp
-	got, found, ds := u.r.projectAnswer(ctx, u.h.target, u.h.get(ctx), u.state, "update preflight", "read the cluster before updating it")
+	got, found, ds := u.r.projectAnswer(ctx, u.h.target, u.h.get(ctx), u.state, "update preflight", "read the cluster before updating it", false)
 	if resp.Diagnostics.Append(ds...); resp.Diagnostics.HasError() {
 		if initial {
 			resp.Diagnostics.Append(resp.State.Set(ctx, clusterUpdateResult(u.plan, u.state))...)

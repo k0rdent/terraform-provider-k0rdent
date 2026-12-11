@@ -13,7 +13,13 @@ import (
 	"testing"
 
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/cliout"
+	"github.com/k0rdent/terraform-provider-k0rdent/internal/testutil"
 )
+
+func TestMain(m *testing.M) {
+	testutil.IsolateGitEnv()
+	os.Exit(m.Run())
+}
 
 // testGit runs git in dir with nothing from the user's config and nothing in
 // the background: the long history below would start gc or maintenance after
@@ -23,7 +29,7 @@ func testGit(t *testing.T, dir string, args ...string) string {
 	cmd := exec.Command("git", append([]string{"-c", "user.name=t", "-c", "user.email=t@example.invalid",
 		"-c", "commit.gpgsign=false", "-c", "tag.gpgsign=false", "-c", "gc.auto=0", "-c", "maintenance.auto=false"}, args...)...)
 	cmd.Dir = dir
-	cmd.Env = append(os.Environ(), "GIT_CONFIG_GLOBAL=/dev/null", "GIT_CONFIG_NOSYSTEM=1")
+	cmd.Env = testutil.GitEnv()
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		t.Fatalf("git %s: %v\n%s", strings.Join(args, " "), err, out)
@@ -34,14 +40,19 @@ func testGit(t *testing.T, dir string, args ...string) string {
 // fakeGitHub answers gh api from what a case put in it, or fails like an
 // API error.
 type fakeGitHub struct {
-	rules    string
-	releases string
-	pulls    map[string]string // by commit
-	reviews  map[string]string // by pull request number
-	commits  map[string]string // by pull request number
+	rules                 string
+	releases              string
+	pulls                 map[string]string // by commit
+	reviews               map[string]string // by pull request number
+	commits               map[string]string // by pull request number
+	permissions           map[string]string
+	permissionErrors      map[string]error
+	emptyPermissionBodies map[string]bool
+	permissionCalls       map[string]int
 	// commitsDown fails only the pull request commits call.
-	commitsDown bool
-	down        bool
+	commitsDown     bool
+	permissionsDown bool
+	down            bool
 }
 
 func (f *fakeGitHub) gh(args ...string) ([]byte, error) {
@@ -70,6 +81,19 @@ func (f *fakeGitHub) gh(args ...string) ([]byte, error) {
 		// Two pages, the way gh --paginate prints them.
 		n := filepath.Base(strings.TrimSuffix(path, "/reviews"))
 		return []byte(cmpOr(f.reviews[n], "[]") + "\n[]"), nil
+	case strings.HasSuffix(path, "/permission") && strings.Contains(path, "/collaborators/"):
+		if f.permissionsDown {
+			return nil, errors.New("gh: HTTP 403")
+		}
+		login := filepath.Base(strings.TrimSuffix(path, "/permission"))
+		f.permissionCalls[login]++
+		if err := f.permissionErrors[login]; err != nil {
+			return nil, err
+		}
+		if f.emptyPermissionBodies[login] {
+			return []byte{}, nil
+		}
+		return []byte(cmpOr(f.permissions[login], `{"permission":"none","role_name":"none"}`)), nil
 	}
 	return nil, fmt.Errorf("unexpected path %s", path)
 }
@@ -153,6 +177,7 @@ func TestTagValidation(t *testing.T) {
 	pick1 := g("rev-parse", "HEAD")
 	g("commit", "-q", "--allow-empty", "-m", "pick 2")
 	pick2 := g("rev-parse", "HEAD")
+	g("tag", "v0.4.0", pick1)
 	g("tag", "v0.4.1")
 	g("commit", "-q", "--allow-empty", "-m", "pushed straight to the branch")
 	straight := g("rev-parse", "HEAD")
@@ -194,7 +219,11 @@ func TestTagValidation(t *testing.T) {
 		f.reviews["9"] = fmt.Sprintf(`[{"state":"APPROVED","user":{"login":%q},"commit_id":%q}]`, approver, approvedHead)
 	}
 	reset := func() *fakeGitHub {
-		f := &fakeGitHub{rules: fullRules, pulls: map[string]string{}, reviews: map[string]string{}, commits: map[string]string{}}
+		f := &fakeGitHub{rules: fullRules, pulls: map[string]string{}, reviews: map[string]string{}, commits: map[string]string{},
+			permissions: map[string]string{
+				"reviewer": `{"permission":"write","role_name":"write"}`,
+				"other":    `{"permission":"write","role_name":"write"}`,
+			}, permissionErrors: map[string]error{}, emptyPermissionBodies: map[string]bool{}, permissionCalls: map[string]int{}}
 		prMerge(f, "release-v0.1.x", merged, "reviewer", "h2")
 		prMerge(f, "release-v0.3.x", offMain, "reviewer", "h2")
 		prFastForward(f, pick2, "reviewer", pick2, true, pick1, pick2)
@@ -226,6 +255,14 @@ func TestTagValidation(t *testing.T) {
 	type edit func(*fakeGitHub)
 	rules := func(r string) edit { return func(f *fakeGitHub) { f.rules = r } }
 	reviews := func(r string) edit { return func(f *fakeGitHub) { f.reviews["7"] = r } }
+	reviewerRole := func(permission, role string) edit {
+		return func(f *fakeGitHub) {
+			f.permissions["reviewer"] = fmt.Sprintf(`{"permission":%q,"role_name":%q}`, permission, role)
+		}
+	}
+	permissionError := func(login, message string) edit {
+		return func(f *fakeGitHub) { f.permissionErrors[login] = errors.New(message) }
+	}
 	merge := func(branch, approver, head string) edit {
 		return func(f *fakeGitHub) { prMerge(f, branch, merged, approver, head) }
 	}
@@ -235,6 +272,7 @@ func TestTagValidation(t *testing.T) {
 		}
 	}
 	down := func(f *fakeGitHub) { f.down = true }
+	permissionsDown := func(f *fakeGitHub) { f.permissionsDown = true }
 	const unreviewed, v1 = "nobody but its author approved", "raises the major version from 0 to 1"
 	cases := []struct {
 		tag, why, want string
@@ -245,6 +283,19 @@ func TestTagValidation(t *testing.T) {
 		{"v0.1", "a tag that isn't SemVer", "Invalid release tag", nil},
 		{"v0.1.0+build", "build metadata", "Invalid release tag", nil},
 		{"v0.1.1", "a pull request's merge on a protected release branch", "", nil},
+		{"v0.1.1", "an approval from a reviewer with write permission", "", reviewerRole("write", "write")},
+		{"v0.1.1", "an approval from a reviewer with only a maintain role name", "", reviewerRole("", "maintain")},
+		{"v0.1.1", "an approval from a reviewer with only a triage role name", `reviewer "reviewer" has triage permission`, reviewerRole("", "triage")},
+		{"v0.1.1", "an approval from a reviewer with read permission", `reviewer "reviewer" has read permission`, reviewerRole("read", "read")},
+		{"v0.1.1", "an approver whose permission lookup returns 404", `Couldn't confirm approver "reviewer"'s approval of the head. GitHub returned 404 for the reviewer's repository permission. The reviewer account may have lost access to the repository, may have been deleted, or the token may not be able to read that information. A reviewer with write access must approve the head.`, permissionError("reviewer", "gh: HTTP 404")},
+		{"v0.1.1", "an empty reviewer permission answer", `Couldn't read repository permission for reviewer "reviewer": reading GitHub's answer: unexpected end of JSON input`,
+			func(f *fakeGitHub) { f.emptyPermissionBodies["reviewer"] = true }},
+		{"v0.1.1", "an approval whose reviewer permission can't be read", `Couldn't read repository permission for reviewer "reviewer": gh: HTTP 403`, permissionsDown},
+		{"v0.1.1", "a write approver beside another approver whose permission lookup fails", "",
+			func(f *fakeGitHub) {
+				f.reviews["7"] = `[{"state":"APPROVED","user":{"login":"reviewer"},"commit_id":"h2"},{"state":"APPROVED","user":{"login":"other"},"commit_id":"h2"}]`
+				f.permissionErrors["other"] = errors.New("gh: HTTP 403")
+			}},
 		{"v0.1.2", "a commit pushed straight to the release branch", "is not the merge of a pull request", nil},
 		{"v0.2.0", "a v0.2 tag on release-v0.1.x", "neither origin/main nor origin/release-v0.2.x", nil},
 		{"v0.3.1", "a release branch that doesn't start from main's own history", "doesn't start from main", nil},
@@ -261,7 +312,8 @@ func TestTagValidation(t *testing.T) {
 		{"v0.1.1", "an approval after changes requested, beside another reviewer's changes requested", "",
 			reviews(`[{"state":"CHANGES_REQUESTED","user":{"login":"reviewer"},"commit_id":"h2"},{"state":"APPROVED","user":{"login":"reviewer"},"commit_id":"h2"},{"state":"CHANGES_REQUESTED","user":{"login":"other"},"commit_id":"h2"}]`)},
 		{"v0.1.1", "GitHub's API failing", "HTTP 502", down},
-		{"v0.4.1", "a backport pull request of two commits landed by fast-forward", "", nil},
+		{"v0.4.0", "a tag on an intermediate commit of a fast-forward backport", "is not the merge of a pull request", nil},
+		{"v0.4.1", "a tag on the approved head of a fast-forward backport", "", nil},
 		{"v0.4.2", "a commit pushed straight to the branch after a fast-forward backport", "is not the merge of a pull request", nil},
 		{"v0.4.1", "a fast-forwarded commit its pull request doesn't hold", "is not the merge of a pull request",
 			func(f *fakeGitHub) { prFastForward(f, pick2, "reviewer", pick2, true, pick2) }},
@@ -308,6 +360,13 @@ func TestTagValidation(t *testing.T) {
 		}
 		code, out := validate(f, c.tag)
 		checkTagValidationResult(t, c.tag, c.why, c.want, code, out)
+	}
+
+	f := reset()
+	code, out := validate(f, "v0.4.1")
+	checkTagValidationResult(t, "v0.4.1", "an approved fast-forward head and its lower commit", "", code, out)
+	if got := f.permissionCalls["reviewer"]; got != 1 {
+		t.Errorf("reviewer permission lookups = %d, want one per validation run", got)
 	}
 
 	checkDispatchFromMain(t, reset().gh)
@@ -398,6 +457,7 @@ func seedTagValidationHistory(t *testing.T, origin string) {
 	}
 	imp := exec.Command("git", "fast-import", "--quiet")
 	imp.Dir, imp.Stdin = origin, &history
+	imp.Env = testutil.GitEnv()
 	if out, err := imp.CombinedOutput(); err != nil {
 		t.Fatalf("fast-import: %v\n%s", err, out)
 	}

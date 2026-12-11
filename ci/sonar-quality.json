@@ -1,8 +1,3 @@
 {
-  "code_lines": 54591,
-  "cognitive_points": 8595,
-  "main_smells": 19,
-  "functions_over_15": 19,
-  "points_above_15": 115,
   "duplicated_lines_percent": "0.1"
 }

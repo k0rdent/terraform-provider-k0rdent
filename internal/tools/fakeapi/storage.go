@@ -129,13 +129,14 @@ func (c fakeConsumer) kind() string {
 }
 
 type fakeConsumerStatus struct {
-	ref       string
-	addresses []string
-	state     string
-	target    string // where this entry settles once it has been read enough times
-	reason    string // FileStoreConsumerStateReason token, on a settled failure
-	reads     int
-	narrowed  bool
+	ref         string
+	addresses   []string
+	state       string
+	target      string // where this entry settles once it has been read enough times
+	reason      string // FileStoreConsumerStateReason token, on a settled failure
+	reads       int
+	narrowed    bool
+	networkType string
 }
 
 type fakeFileStore struct {
@@ -328,7 +329,7 @@ func (s *state) createFileStore(w http.ResponseWriter, r *http.Request) {
 	s.seq++
 	now := time.Now().UTC()
 	fs := &fakeFileStore{
-		id: id, uid: uidFor(o.scope, "file_store", id), shareType: body.ShareType, capacityGiB: body.CapacityGiB,
+		id: id, uid: o.newUID("file_store", id), shareType: body.ShareType, capacityGiB: body.CapacityGiB,
 		displayName: body.DisplayName, description: body.Description,
 		consumers: consumers, statuses: statuses,
 		operation: &fakeOperation{executionID: newUUID(), status: "running", startedAt: now.Format(time.RFC3339Nano)},
@@ -606,6 +607,7 @@ func (o *objects) resolveGroupConsumer(entry fakeConsumer, status *fakeConsumerS
 		return "instance group " + entry.Ref + " has no members to grant"
 	}
 
+	status.networkType = entry.Network.Type
 	if entry.Network.MacAddress != nil || entry.Network.GUID != nil {
 		narrowed, ok := narrowedAddresses(instances, *entry.Network)
 		if !ok {
@@ -615,7 +617,7 @@ func (o *objects) resolveGroupConsumer(entry fakeConsumer, status *fakeConsumerS
 		return ""
 	}
 
-	observation := observeGroupMembers(instances)
+	observation := observeGroupMembers(instances, entry.Network.Type)
 	if len(observation.addresses) == 0 {
 		return "no member of instance group " + entry.Ref + " carries a grantable IPv4 address yet; " +
 			"attach it once its machines are addressed (group_no_ready_hosts)"
@@ -650,7 +652,7 @@ func (o *objects) sweepGroupGrants(fs *fakeFileStore) {
 		if !ok || cs.state != "active" || cs.narrowed {
 			continue
 		}
-		observation := observeGroupMembers(o.instancesOf(group))
+		observation := observeGroupMembers(o.instancesOf(group), cs.networkType)
 		cs.updateMembership(observation)
 	}
 }
@@ -684,14 +686,18 @@ type groupMembers struct {
 	hasDegraded bool
 }
 
-func observeGroupMembers(instances []fakeInstance) groupMembers {
+func observeGroupMembers(instances []fakeInstance, networkType string) groupMembers {
 	var out groupMembers
 	for _, in := range instances {
 		if in.degraded {
 			out.hasDegraded = true
 			continue
 		}
-		out.addresses = append(out.addresses, in.ethernet)
+		address := in.ethernet
+		if networkType == "infiniband" {
+			address = in.ibA
+		}
+		out.addresses = append(out.addresses, address)
 	}
 	return out
 }

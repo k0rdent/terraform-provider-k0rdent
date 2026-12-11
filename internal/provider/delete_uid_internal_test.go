@@ -1,0 +1,570 @@
+package provider
+
+import (
+	"cmp"
+	"encoding/json"
+	"maps"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync"
+	"testing"
+
+	"github.com/hashicorp/terraform-plugin-framework/providerserver"
+	"github.com/hashicorp/terraform-plugin-go/tfprotov6"
+)
+
+const (
+	noUID          = "none"
+	heldDeleteUID  = "11111111-1111-4111-8111-111111111111"
+	otherDeleteUID = "22222222-2222-4222-8222-222222222222"
+)
+
+type deleteUIDCase struct {
+	name, suffix, path, write string
+	lists                     string
+	holds                     bool
+	identity                  map[string]string
+	busy, timeout             string
+	staysAfterWrite           bool
+}
+
+func deleteUIDCases() []deleteUIDCase {
+	const project = "/v1/regions/us-texas-1/projects/demo/"
+	object := map[string]string{"id": "object"}
+	return []deleteUIDCase{
+		{name: "instance group", suffix: instanceGroupResourceSuffix, path: project + "compute/instance-groups/object",
+			write: http.MethodDelete, identity: object, busy: "updating"},
+		{name: "security group", suffix: securityGroupResourceSuffix, path: project + "networking/security-groups/object",
+			write: http.MethodDelete, identity: object, busy: "creating"},
+		{name: "network", suffix: networkResourceSuffix, path: project + "networking/networks/object",
+			write: http.MethodDelete, identity: object, busy: "creating"},
+		{name: "subnet", suffix: subnetResourceSuffix, path: project + "networking/networks/parent/subnets/object",
+			write: http.MethodDelete, identity: map[string]string{"id": "object", "network": "parent"}, busy: "creating"},
+		{name: "VPC peering", suffix: vpcPeeringResourceSuffix, path: project + "networking/vpcs/parent/peerings/object",
+			write: http.MethodDelete, identity: map[string]string{"id": "object", "vpc": "parent"}, busy: "creating"},
+		{name: "file store", suffix: fileStoreResourceSuffix, path: project + "storage/file-stores/object",
+			write: http.MethodDelete, identity: object, busy: "creating"},
+		{name: "VPC security groups", suffix: vpcSecurityGroupsResourceSuffix, path: project + "networking/vpcs/object",
+			write: http.MethodPost, identity: map[string]string{"vpc": "object"}, staysAfterWrite: true},
+		{name: "project", suffix: projectResourceSuffix, path: "/v1/regions/global/organizations/org-1/projects/object",
+			write: http.MethodDelete, identity: map[string]string{"id": "object", "organization_id": "org-1"},
+			lists: "/v1/regions/us-texas-1/projects/object/"},
+	}
+}
+
+type deleteView struct {
+	uid, state string
+	fails      bool
+	consumers  bool
+}
+
+var goneView = deleteView{}
+
+type deleteUIDAPI struct {
+	t      *testing.T
+	c      deleteUIDCase
+	read   func(writes, reads int) deleteView
+	answer func(write int) int
+
+	mu                    sync.Mutex
+	writes, reads, others int
+}
+
+func (a *deleteUIDAPI) serve() *httptest.Server {
+	mux := http.NewServeMux()
+	mux.HandleFunc("POST /v1/regions/global/auth/token", func(w http.ResponseWriter, _ *http.Request) {
+		writeJSON(w, map[string]any{"access_token": "t", "token_type": "Bearer", "expires_in": 900})
+	})
+	mux.HandleFunc("GET "+a.c.path, a.serveRead)
+	mux.HandleFunc(a.c.write+" "+a.c.path, a.serveWrite)
+	if a.c.lists != "" {
+		mux.HandleFunc("GET "+a.c.lists, a.serveList)
+	}
+	mux.HandleFunc("/", func(w http.ResponseWriter, req *http.Request) {
+		if req.Method != http.MethodGet {
+			a.mu.Lock()
+			a.others++
+			a.mu.Unlock()
+		}
+		writeTestError(a.t, w, http.StatusBadRequest, "this test serves only the object")
+	})
+	api := httptest.NewServer(mux)
+	a.t.Cleanup(api.Close)
+	return api
+}
+
+func (a *deleteUIDAPI) serveRead(w http.ResponseWriter, _ *http.Request) {
+	a.mu.Lock()
+	a.reads++
+	view := a.read(a.writes, a.reads)
+	a.mu.Unlock()
+	if view.fails {
+		writeTestError(a.t, w, http.StatusInternalServerError, "the read failed")
+		return
+	}
+	if view.uid == "" {
+		writeTestError(a.t, w, http.StatusNotFound, "not found")
+		return
+	}
+	writeJSON(w, deleteObjectBody(view))
+}
+
+func (a *deleteUIDAPI) serveWrite(w http.ResponseWriter, _ *http.Request) {
+	a.mu.Lock()
+	a.writes++
+	status := a.answer(a.writes)
+	a.mu.Unlock()
+	switch {
+	case status == 0:
+		dropDeleteResponse(a.t, w)
+	case status == http.StatusConflict:
+		writeTestJSON(a.t, w, status, map[string]any{"error": map[string]any{
+			"code": 409, "status": "CONFLICT", "message": "not in a state that accepts this change",
+			"details": []any{map[string]any{"reason": "CONFLICT_IN_USE"}},
+		}})
+	case status >= 300:
+		writeTestError(a.t, w, status, "no answer")
+	default:
+		writeTestJSON(a.t, w, status, deleteObjectBody(deleteView{uid: heldDeleteUID, state: "deleting"}))
+	}
+}
+
+func (a *deleteUIDAPI) serveList(w http.ResponseWriter, _ *http.Request) {
+	items := []any{}
+	if a.c.holds {
+		items = append(items, map[string]any{"id": "theirs", "uid": otherDeleteUID, "state": "active"})
+	}
+	body := map[string]any{}
+	for _, key := range []string{"clusters", "instanceGroups", "vpcs", "networks", "securityGroups", "fileStores"} {
+		body[key] = items
+	}
+	writeJSON(w, body)
+}
+
+func deleteObjectBody(view deleteView) map[string]any {
+	body := map[string]any{"id": "object", "uid": view.uid, "state": view.state, "status": view.state, "type": "evpn",
+		"evpn": map[string]any{"type": "l3vpn"}, "securityGroups": []any{}, "capacityGiB": 100}
+	if view.consumers {
+		body["consumers"] = []any{map[string]any{"ref": "group-1", "type": "instanceGroup"}}
+	}
+	if view.uid == noUID {
+		delete(body, "uid")
+	}
+	return body
+}
+
+func dropDeleteResponse(t *testing.T, w http.ResponseWriter) {
+	conn, _, err := http.NewResponseController(w).Hijack()
+	if err != nil {
+		t.Errorf("hijack the write to drop it: %v", err)
+		return
+	}
+	_ = conn.Close()
+}
+
+func (a *deleteUIDAPI) counts() (writes, others int) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.writes, a.others
+}
+
+type deleteRun struct {
+	resp *tfprotov6.ApplyResourceChangeResponse
+	api  *deleteUIDAPI
+	kept bool
+}
+
+func (c deleteUIDCase) destroy(t *testing.T, read func(writes, reads int) deleteView, answer func(int) int) deleteRun {
+	t.Helper()
+	api := &deleteUIDAPI{t: t, c: c, read: read, answer: answer}
+	server, schemas := deleteUIDServer(t, api.serve().URL, cmp.Or(c.timeout, "3s"))
+	private, err := json.Marshal(map[string][]byte{"uid": []byte(`"` + heldDeleteUID + `"`)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	identity := map[string]string{"region": "us-texas-1", "project": "demo"}
+	maps.Copy(identity, c.identity)
+	typeName := ResourceName(c.suffix)
+	deleted, _ := applyProtocolDelete(t, server, schemas, typeName, identity, private)
+	run := deleteRun{resp: deleted, api: api}
+	if deleted.NewState != nil {
+		state, err := deleted.NewState.Unmarshal(schemas.ResourceSchemas[typeName].ValueType())
+		if err != nil {
+			t.Fatal(err)
+		}
+		run.kept = !state.IsNull()
+	}
+	return run
+}
+
+func deleteUIDServer(t *testing.T, api, timeout string) (tfprotov6.ProviderServer, *tfprotov6.GetProviderSchemaResponse) {
+	t.Helper()
+	server, err := providerserver.NewProtocol6WithError(&aiProvider{version: "test", lookupEnv: envMap(saEnv(nil))})()
+	if err != nil {
+		t.Fatal(err)
+	}
+	schemas, err := server.GetProviderSchema(t.Context(), &tfprotov6.GetProviderSchemaRequest{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	config := nullObjectWith(t, schemas.Provider.ValueType(), map[string]string{
+		"endpoint": api, "region": "us-texas-1", "project": "demo", "poll_interval": "5ms", "operation_timeout": timeout,
+	})
+	configured, err := server.ConfigureProvider(t.Context(), &tfprotov6.ConfigureProviderRequest{Config: config})
+	if err != nil || len(diagnosticErrors(configured.Diagnostics)) > 0 {
+		t.Fatalf("configure: %v %v", err, diagnosticErrors(configured.Diagnostics))
+	}
+	return server, schemas
+}
+
+func (r deleteRun) checkLeftForAnother(t *testing.T, wantWrites int) {
+	t.Helper()
+	if errs := diagnosticErrors(r.resp.Diagnostics); len(errs) != 0 {
+		t.Errorf("the destroy must finish with a warning, got errors %v", errs)
+	}
+	var warnings []string
+	for _, d := range r.resp.Diagnostics {
+		if d.Severity == tfprotov6.DiagnosticSeverityWarning {
+			warnings = append(warnings, d.Summary+": "+d.Detail)
+		}
+	}
+	if len(warnings) != 1 || !strings.Contains(warnings[0], "is another") || !strings.Contains(warnings[0], otherDeleteUID) {
+		t.Errorf("the destroy must warn once that another object holds the id, got %q", warnings)
+	}
+	if writes, others := r.api.counts(); writes != wantWrites || others != 0 {
+		t.Errorf("%d writes to the object and %d other writes, want %d and none", writes, others, wantWrites)
+	}
+	if r.kept {
+		t.Error("the destroy kept the resource in state")
+	}
+}
+
+func (r deleteRun) checkKeptSaying(t *testing.T, wantWrites int, wants ...string) {
+	t.Helper()
+	errs := strings.Join(diagnosticErrors(r.resp.Diagnostics), "\n")
+	for _, want := range wants {
+		if !strings.Contains(errs, want) {
+			t.Errorf("the error must say %q, got %q", want, errs)
+		}
+	}
+	if writes, _ := r.api.counts(); writes != wantWrites || !r.kept {
+		t.Errorf("%d writes, kept %v: want %d and the resource kept", writes, r.kept, wantWrites)
+	}
+}
+
+func (r deleteRun) checkDestroyed(t *testing.T, wantWrites int) {
+	t.Helper()
+	if errs := diagnosticErrors(r.resp.Diagnostics); len(errs) != 0 {
+		t.Fatalf("the destroy of the object state holds failed: %v", errs)
+	}
+	if writes, others := r.api.counts(); writes != wantWrites || others != 0 {
+		t.Errorf("%d writes to the object and %d other writes, want %d and none", writes, others, wantWrites)
+	}
+	if r.kept {
+		t.Error("the destroy kept the resource in state")
+	}
+}
+
+func always(status int) func(int) int { return func(int) int { return status } }
+
+func firstThen(first, rest int) func(int) int {
+	return func(n int) int {
+		if n == 1 {
+			return first
+		}
+		return rest
+	}
+}
+
+func heldUntilWritten(after deleteView) func(writes, reads int) deleteView {
+	return func(writes, _ int) deleteView {
+		if writes == 0 {
+			return deleteView{uid: heldDeleteUID, state: "active"}
+		}
+		return after
+	}
+}
+
+func TestADestroySendsNothingToAnotherObjectUnderTheID(t *testing.T) {
+	for _, c := range deleteUIDCases() {
+		t.Run(c.name, func(t *testing.T) {
+			other := func(int, int) deleteView { return deleteView{uid: otherDeleteUID, state: "active"} }
+			c.destroy(t, other, always(http.StatusAccepted)).checkLeftForAnother(t, 0)
+		})
+	}
+}
+
+func TestADestroyDeletesTheObjectStateHolds(t *testing.T) {
+	for _, c := range deleteUIDCases() {
+		t.Run(c.name, func(t *testing.T) {
+			after := goneView
+			if c.staysAfterWrite {
+				after = deleteView{uid: heldDeleteUID, state: "active"}
+			}
+			c.destroy(t, heldUntilWritten(after), always(http.StatusAccepted)).checkDestroyed(t, 1)
+		})
+	}
+}
+
+func TestADestroyChecksTheUIDBeforeEachResend(t *testing.T) {
+	another := deleteView{uid: otherDeleteUID, state: "active"}
+	resends := []struct {
+		name  string
+		first int
+	}{
+		{"after a 503", http.StatusServiceUnavailable},
+		{"after a gateway timeout", http.StatusGatewayTimeout},
+		{"after a dropped connection", 0},
+		{"after a refusal while in use", http.StatusConflict},
+	}
+	for _, c := range deleteUIDCases() {
+		for _, r := range resends {
+			if c.write != http.MethodDelete && r.first != http.StatusConflict {
+				continue
+			}
+			t.Run(c.name+" "+r.name, func(t *testing.T) {
+				c.destroy(t, heldUntilWritten(another), firstThen(r.first, http.StatusAccepted)).checkLeftForAnother(t, 1)
+			})
+		}
+	}
+}
+
+func TestADestroyChecksTheUIDWhileItWaitsToDelete(t *testing.T) {
+	for _, c := range deleteUIDCases() {
+		if c.busy == "" {
+			continue
+		}
+		t.Run(c.name, func(t *testing.T) {
+			read := func(_, reads int) deleteView {
+				if reads == 1 {
+					return deleteView{uid: heldDeleteUID, state: c.busy}
+				}
+				return deleteView{uid: otherDeleteUID, state: "active"}
+			}
+			c.destroy(t, read, always(http.StatusAccepted)).checkLeftForAnother(t, 0)
+		})
+	}
+}
+
+func TestADestroyAsksAgainAfterAnUnansweredDelete(t *testing.T) {
+	afters := []struct {
+		name       string
+		after      deleteView
+		wantWrites int
+	}{
+		{"which the platform took", deleteView{uid: heldDeleteUID, state: "deleting"}, 1},
+		{"which the platform lost", deleteView{uid: heldDeleteUID, state: "active"}, 2},
+	}
+	for _, c := range deleteUIDCases() {
+		if c.write != http.MethodDelete {
+			continue
+		}
+		for _, a := range afters {
+			t.Run(c.name+" "+a.name, func(t *testing.T) {
+				read := func(writes, _ int) deleteView {
+					switch {
+					case writes == 0:
+						return deleteView{uid: heldDeleteUID, state: "active"}
+					case writes == a.wantWrites && a.wantWrites > 1:
+						return goneView
+					}
+					return a.after
+				}
+				c.destroy(t, settlesAfterAWhile(read), firstThen(http.StatusGatewayTimeout, http.StatusAccepted)).checkDestroyed(t, a.wantWrites)
+			})
+		}
+	}
+}
+
+func settlesAfterAWhile(read func(writes, reads int) deleteView) func(writes, reads int) deleteView {
+	var sinceWrite, lastWrites int
+	return func(writes, reads int) deleteView {
+		if writes != lastWrites {
+			lastWrites, sinceWrite = writes, 0
+		}
+		sinceWrite++
+		view := read(writes, reads)
+		if view.state == "deleting" && sinceWrite > 1 {
+			return goneView
+		}
+		return view
+	}
+}
+
+func TestAFileStoreDestroyDetachesNothingFromAnotherStore(t *testing.T) {
+	var c deleteUIDCase
+	for _, each := range deleteUIDCases() {
+		if each.suffix == fileStoreResourceSuffix {
+			c = each
+		}
+	}
+	read := func(_, reads int) deleteView {
+		if reads == 1 {
+			return deleteView{uid: heldDeleteUID, state: "active", consumers: true}
+		}
+		return deleteView{uid: otherDeleteUID, state: "active", consumers: true}
+	}
+	c.destroy(t, read, always(http.StatusAccepted)).checkLeftForAnother(t, 0)
+}
+
+func TestAFileStoreDestroyWarnsOfUnlistedConsumersWhenItDetachesThem(t *testing.T) {
+	var c deleteUIDCase
+	for _, each := range deleteUIDCases() {
+		if each.suffix == fileStoreResourceSuffix {
+			c = each
+		}
+	}
+	c.write = http.MethodPatch
+	read := func(writes, _ int) deleteView {
+		return deleteView{uid: heldDeleteUID, state: "active", consumers: writes == 0}
+	}
+	run := c.destroy(t, read, always(http.StatusOK))
+	var warned bool
+	for _, d := range run.resp.Diagnostics {
+		warned = warned || strings.Contains(d.Summary, "Detaching consumers this configuration did not list")
+	}
+	if writes, _ := run.api.counts(); writes != 1 || !warned {
+		t.Errorf("%d detach writes, warned %v: want the detach sent once and its warning", writes, warned)
+	}
+}
+
+func TestADestroySurvivesARunOfLostAnswers(t *testing.T) {
+	lost := []int{http.StatusBadGateway, http.StatusGatewayTimeout, 0, http.StatusBadGateway}
+	answer := func(n int) int {
+		if n <= len(lost) {
+			return lost[n-1]
+		}
+		return http.StatusAccepted
+	}
+	for _, c := range deleteUIDCases() {
+		if c.write != http.MethodDelete {
+			continue
+		}
+		t.Run(c.name, func(t *testing.T) {
+			t.Parallel()
+			c.timeout = "120s"
+			read := func(writes, _ int) deleteView {
+				if writes <= len(lost) {
+					return deleteView{uid: heldDeleteUID, state: "active"}
+				}
+				return goneView
+			}
+			c.destroy(t, read, answer).checkDestroyed(t, len(lost)+1)
+		})
+	}
+}
+
+func TestADestroyThatNeverHearsBackSaysToRunItAgain(t *testing.T) {
+	for _, c := range deleteUIDCases() {
+		if c.write != http.MethodDelete {
+			continue
+		}
+		t.Run(c.name, func(t *testing.T) {
+			run := c.destroy(t, heldUntilWritten(deleteView{uid: heldDeleteUID, state: "active"}), always(http.StatusBadGateway))
+			errs := strings.Join(diagnosticErrors(run.resp.Diagnostics), "\n")
+			if !strings.Contains(errs, "didn't say whether it took the delete") || !strings.Contains(errs, "502") || !run.kept {
+				t.Errorf("want the did-it-take advice with the 502 and the resource kept, got kept %v, %q", run.kept, errs)
+			}
+		})
+	}
+}
+
+func TestADestroyWhoseReadFailsAfterALostAnswerSaysBoth(t *testing.T) {
+	for _, c := range deleteUIDCases() {
+		if c.write != http.MethodDelete {
+			continue
+		}
+		t.Run(c.name, func(t *testing.T) {
+			read := heldUntilWritten(deleteView{fails: true})
+			run := c.destroy(t, read, firstThen(http.StatusBadGateway, http.StatusAccepted))
+			errs := strings.Join(diagnosticErrors(run.resp.Diagnostics), "\n")
+			for _, want := range []string{"502 Bad Gateway", "the read failed", "didn't say whether it took the delete"} {
+				if !strings.Contains(errs, want) {
+					t.Errorf("the error must say %q, got %q", want, errs)
+				}
+			}
+			if writes, _ := run.api.counts(); writes != 1 || !run.kept {
+				t.Errorf("%d writes, kept %v: want one write and the resource kept", writes, run.kept)
+			}
+		})
+	}
+}
+
+func TestADestroyStoppedAfterA429SaysNothingWasDeleted(t *testing.T) {
+	for _, c := range deleteUIDCases() {
+		if c.write != http.MethodDelete {
+			continue
+		}
+		t.Run(c.name, func(t *testing.T) {
+			run := c.destroy(t, heldUntilWritten(deleteView{fails: true}), firstThen(http.StatusTooManyRequests, http.StatusAccepted))
+			run.checkKeptSaying(t, 1, "before running it", "so nothing was deleted", "429", "the read failed", "terraform destroy` again")
+			if strings.Contains(strings.Join(diagnosticErrors(run.resp.Diagnostics), "\n"), "didn't say whether it took the delete") {
+				t.Error("a 429 means the delete never ran, but the error says it may have")
+			}
+		})
+	}
+}
+
+func TestADestroyOfAnObjectWithoutAUIDSaysHowToGoOn(t *testing.T) {
+	for _, c := range deleteUIDCases() {
+		t.Run(c.name, func(t *testing.T) {
+			noneRead := func(int, int) deleteView { return deleteView{uid: noUID, state: "active"} }
+			run := c.destroy(t, noneRead, always(http.StatusAccepted))
+			errs := strings.Join(diagnosticErrors(run.resp.Diagnostics), "\n")
+			want := []string{"came back without a uid", "terraform state rm"}
+			if c.write != http.MethodDelete {
+				want = append(want, "before returning it to its default security group")
+			}
+			for _, w := range want {
+				if !strings.Contains(errs, w) {
+					t.Errorf("the error must say %q, got %q", w, errs)
+				}
+			}
+			if writes, others := run.api.counts(); writes != 0 || others != 0 || !run.kept {
+				t.Errorf("%d writes, %d others, kept %v: want nothing sent and the resource kept", writes, others, run.kept)
+			}
+		})
+	}
+}
+
+func TestAVPCBindingDestroyNamesWhatItDropped(t *testing.T) {
+	for _, c := range deleteUIDCases() {
+		if c.write == http.MethodDelete {
+			continue
+		}
+		other := func(int, int) deleteView { return deleteView{uid: otherDeleteUID, state: "active"} }
+		run := c.destroy(t, other, always(http.StatusAccepted))
+		if len(run.resp.Diagnostics) != 1 || !strings.Contains(run.resp.Diagnostics[0].Detail, "dropped this binding from state") {
+			t.Errorf("want one warning saying the binding was dropped, not the VPC, got %v", run.resp.Diagnostics)
+		}
+	}
+}
+
+func projectDeleteCase(t *testing.T) deleteUIDCase {
+	t.Helper()
+	for _, c := range deleteUIDCases() {
+		if c.suffix == projectResourceSuffix {
+			return c
+		}
+	}
+	t.Fatal("no project case")
+	return deleteUIDCase{}
+}
+
+func swappedAfterFirstRead(_, reads int) deleteView {
+	if reads == 1 {
+		return deleteView{uid: heldDeleteUID, state: "active"}
+	}
+	return deleteView{uid: otherDeleteUID, state: "active"}
+}
+
+func TestAProjectDestroyChecksTheUIDAfterItsHoldingsCheck(t *testing.T) {
+	projectDeleteCase(t).destroy(t, swappedAfterFirstRead, always(http.StatusAccepted)).checkLeftForAnother(t, 0)
+}
+
+func TestAProjectDestroyGivesNoAdviceAboutAnotherProjectsObjects(t *testing.T) {
+	c := projectDeleteCase(t)
+	c.holds = true
+	c.destroy(t, swappedAfterFirstRead, always(http.StatusAccepted)).checkLeftForAnother(t, 0)
+}

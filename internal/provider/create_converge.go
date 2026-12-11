@@ -402,10 +402,10 @@ func (c convergingCreate) claim(diags *diag.Diagnostics, id string, l createLook
 		return createFailed, createdAs{}, *diags
 	}
 	c.claims.remember(l.uid)
+	carries := ", so this apply carries on with it rather than creating another."
 	diags.AddWarning(
 		fmt.Sprintf("The %s was created, though the create did not say so", c.kind),
-		fmt.Sprintf("The create for %s %q %s. Reading it back found it, and %s, so this apply "+
-			"carries on with it rather than creating another.", c.kind, id, why, proof),
+		fmt.Sprintf("The create for %s %q %s. Reading it back found it, and %s%s", c.kind, id, why, proof, carries),
 	)
 	return createDone, createdAs{id: id, uid: l.uid, adopted: c.key.durableToken}, *diags
 }

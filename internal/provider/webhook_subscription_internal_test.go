@@ -320,6 +320,31 @@ func TestAnUnknownSecretVersionPlans(t *testing.T) {
 	}
 }
 
+func TestWebhookURLValidationNeverEchoesUserinfo(t *testing.T) {
+	for _, tc := range []struct {
+		raw, wantSummary string
+	}{
+		{raw: "ftp://alice:s3cr3t@example.com/hooks", wantSummary: "A URL with credentials in it"},
+		{raw: "https://alice:s3cr3t@example.com/hooks%zz", wantSummary: "Not a URL"},
+	} {
+		req := validator.StringRequest{Path: path.Root("url"), ConfigValue: types.StringValue(tc.raw)}
+		var resp validator.StringResponse
+		webhookURL.ValidateString(context.Background(), req, &resp)
+		if !resp.Diagnostics.HasError() {
+			t.Fatalf("%q passed validation", tc.raw)
+		}
+		text := diagText(resp.Diagnostics)
+		if !strings.Contains(text, tc.wantSummary) {
+			t.Errorf("diagnostics = %q, want summary %q", text, tc.wantSummary)
+		}
+		for _, leaked := range []string{tc.raw, "alice", "s3cr3t"} {
+			if strings.Contains(text, leaked) {
+				t.Errorf("diagnostics quote %q: %s", leaked, text)
+			}
+		}
+	}
+}
+
 // An event type outside the catalog's form is warned about, not refused: the
 // subscription's filter declares no pattern of its own.
 func TestAnEventTypeOutsideTheCatalogFormWarns(t *testing.T) {

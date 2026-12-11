@@ -1,33 +1,110 @@
-# Replay cases at seed 55 that fail on an open finding in FINDINGS.md.
+# Replay cases and identity tests that fail on an open finding in FINDINGS.md.
+# A replay case's name depends on the seed's draw, so each seed CI replays has
+# its own [seed N] section. Identity tests don't depend on it: [every seed].
+# Each entry is a name, then after ": " the text its failure must log. A
+# listed case must still fail, the same way, so the list drops it once its
+# fix lands and changes it if it starts to fail differently.
+
+[every seed]
+# A replacement whose create answer was lost needs import, at any timing:
+TestInstanceGroupReplacementTimingReplay/late-admission: next apply could not recover the replacement UID
+TestInstanceGroupReplacementTimingReplay/admitted-reply-dropped: next apply could not recover the replacement UID
+
+[seed 55]
 # An instance-group replacement admitted after interruption needs import. The model
 # assumes durable ownership of the replacement, which the provider lacks:
-group-add-replacement-baseline
-group-add-replacement-interrupt-commit-none-active
-group-add-replacement-interrupt-observe-none-active
-group-add-replacement-interrupt-observe-none-creating
-group-add-replacement-interrupt-observe-none-creating-read-first
-group-add-replacement-interrupt-plan-create-active
-group-add-replacement-interrupt-plan-create-creating
-group-add-replacement-interrupt-plan-create-creating-read-first
-group-add-replacement-interrupt-plan-none-active
-group-add-replacement-interrupt-wire-create-absent
-group-add-replacement-interrupt-wire-create-absent-read-first
-group-add-replacement-interrupt-wire-create-absent-read-then-late
-group-add-replacement-interrupt-wire-create-absent-late-admitted
-group-add-replacement-client-first-0
-group-add-replacement-client-first-5
-group-mixed-replacement-baseline
-group-mixed-replacement-interrupt-commit-none-active
-group-mixed-replacement-interrupt-observe-none-active
-group-mixed-replacement-interrupt-observe-none-creating
-group-mixed-replacement-interrupt-observe-none-creating-read-first
-group-mixed-replacement-interrupt-plan-create-creating
-group-mixed-replacement-interrupt-plan-create-creating-read-first
-group-mixed-replacement-interrupt-plan-none-active
-group-mixed-replacement-interrupt-wire-create-absent
-group-mixed-replacement-interrupt-wire-create-absent-read-first
-group-mixed-replacement-interrupt-wire-create-absent-read-then-late
-group-mixed-replacement-interrupt-wire-create-absent-late-admitted
-group-mixed-replacement-client-first-3
-group-mixed-replacement-client-first-4
-group-mixed-replacement-client-first-5
+TestGroupScaleModelReplay/group-add-replacement-baseline: apply 2: provider sent write 1 (POST), the model sends 0
+TestGroupScaleModelReplay/group-add-replacement-interrupt-commit-none-active: apply 2: provider sent write 1 (POST), the model sends 0
+TestGroupScaleModelReplay/group-add-replacement-interrupt-observe-none-active: apply 2: provider sent write 1 (POST), the model sends 0
+TestGroupScaleModelReplay/group-add-replacement-interrupt-observe-none-creating: apply 2: provider sent write 1 (POST), the model sends 0
+TestGroupScaleModelReplay/group-add-replacement-interrupt-observe-none-creating-read-first: apply 2: provider sent write 1 (POST), the model sends 0
+TestGroupScaleModelReplay/group-add-replacement-interrupt-plan-create-active: apply 3: provider sent write 1 (POST), the model sends 0
+TestGroupScaleModelReplay/group-add-replacement-interrupt-plan-create-creating: apply 3: provider sent write 1 (POST), the model sends 0
+TestGroupScaleModelReplay/group-add-replacement-interrupt-plan-create-creating-read-first: apply 3: provider sent write 1 (POST), the model sends 0
+TestGroupScaleModelReplay/group-add-replacement-interrupt-plan-none-active: apply 3: provider sent write 1 (POST), the model sends 0
+TestGroupScaleModelReplay/group-add-replacement-interrupt-wire-create-absent: apply 2: provider sent write 1 (POST), the model sends 0
+TestGroupScaleModelReplay/group-add-replacement-interrupt-wire-create-absent-read-first: apply 2: provider never reached the model's FinishOperation in observe
+TestGroupScaleModelReplay/group-add-replacement-interrupt-wire-create-absent-read-then-late: apply 2: the model ends done, and the provider failed: [An instance group named
+TestGroupScaleModelReplay/group-add-replacement-interrupt-wire-create-absent-late-admitted: apply 2: provider sent write 1 (POST), the model sends 0
+TestGroupScaleModelReplay/group-add-replacement-client-first-0: apply 2: provider sent write 1 (POST), the model sends 0
+TestGroupScaleModelReplay/group-add-replacement-client-first-5: apply 2: provider sent write 1 (POST), the model sends 0
+TestGroupScaleModelReplay/group-mixed-replacement-baseline: apply 2: provider sent write 1 (POST), the model sends 0
+TestGroupScaleModelReplay/group-mixed-replacement-interrupt-commit-none-active: apply 2: provider sent write 1 (POST), the model sends 0
+TestGroupScaleModelReplay/group-mixed-replacement-interrupt-observe-none-active: apply 2: provider sent write 1 (POST), the model sends 0
+TestGroupScaleModelReplay/group-mixed-replacement-interrupt-observe-none-creating: apply 2: provider sent write 1 (POST), the model sends 0
+TestGroupScaleModelReplay/group-mixed-replacement-interrupt-observe-none-creating-read-first: apply 2: provider sent write 1 (POST), the model sends 0
+TestGroupScaleModelReplay/group-mixed-replacement-interrupt-plan-create-creating: apply 3: provider sent write 1 (POST), the model sends 0
+TestGroupScaleModelReplay/group-mixed-replacement-interrupt-plan-create-creating-read-first: apply 3: provider sent write 1 (POST), the model sends 0
+TestGroupScaleModelReplay/group-mixed-replacement-interrupt-plan-none-active: apply 3: provider sent write 1 (POST), the model sends 0
+TestGroupScaleModelReplay/group-mixed-replacement-interrupt-wire-create-absent: apply 2: provider sent write 1 (POST), the model sends 0
+TestGroupScaleModelReplay/group-mixed-replacement-interrupt-wire-create-absent-read-first: apply 2: provider never reached the model's FinishOperation in observe
+TestGroupScaleModelReplay/group-mixed-replacement-interrupt-wire-create-absent-read-then-late: apply 2: the model ends done, and the provider failed: [An instance group named
+TestGroupScaleModelReplay/group-mixed-replacement-interrupt-wire-create-absent-late-admitted: apply 2: provider sent write 1 (POST), the model sends 0
+TestGroupScaleModelReplay/group-mixed-replacement-client-first-3: apply 2: provider sent write 1 (POST), the model sends 0
+TestGroupScaleModelReplay/group-mixed-replacement-client-first-4: apply 4: provider sent write 1 (POST), the model sends 0
+TestGroupScaleModelReplay/group-mixed-replacement-client-first-5: apply 5: provider sent write 1 (POST), the model sends 0
+
+[seed 7]
+# An instance-group replacement admitted after interruption needs import:
+TestGroupScaleModelReplay/group-add-replacement-baseline: apply 2: provider sent write 1 (POST), the model sends 0
+TestGroupScaleModelReplay/group-add-replacement-client-first-0: apply 3: provider sent write 1 (POST), the model sends 0
+TestGroupScaleModelReplay/group-add-replacement-client-first-1: apply 2: provider sent write 1 (POST), the model sends 0
+TestGroupScaleModelReplay/group-add-replacement-client-first-4: apply 4: provider sent write 1 (POST), the model sends 0
+TestGroupScaleModelReplay/group-add-replacement-client-first-5: apply 2: provider sent write 1 (POST), the model sends 0
+TestGroupScaleModelReplay/group-add-replacement-interrupt-commit-none-active: apply 2: provider sent write 1 (POST), the model sends 0
+TestGroupScaleModelReplay/group-add-replacement-interrupt-observe-none-active: apply 2: provider sent write 1 (POST), the model sends 0
+TestGroupScaleModelReplay/group-add-replacement-interrupt-observe-none-creating: apply 2: provider sent write 1 (POST), the model sends 0
+TestGroupScaleModelReplay/group-add-replacement-interrupt-observe-none-creating-read-first: apply 2: provider sent write 1 (POST), the model sends 0
+TestGroupScaleModelReplay/group-add-replacement-interrupt-plan-create-active: apply 3: provider sent write 1 (POST), the model sends 0
+TestGroupScaleModelReplay/group-add-replacement-interrupt-plan-create-creating: apply 3: provider sent write 1 (POST), the model sends 0
+TestGroupScaleModelReplay/group-add-replacement-interrupt-plan-create-creating-read-first: apply 3: provider sent write 1 (POST), the model sends 0
+TestGroupScaleModelReplay/group-add-replacement-interrupt-wire-create-absent: apply 2: provider sent write 1 (POST), the model sends 0
+TestGroupScaleModelReplay/group-add-replacement-interrupt-wire-create-absent-late-admitted: apply 2: provider sent write 1 (POST), the model sends 0
+TestGroupScaleModelReplay/group-add-replacement-interrupt-wire-create-absent-read-first: apply 2: the model ends done, and the provider failed: [An instance group named
+TestGroupScaleModelReplay/group-add-replacement-interrupt-wire-create-absent-read-then-late: apply 2: the model ends done, and the provider failed: [An instance group named
+TestGroupScaleModelReplay/group-mixed-replacement-baseline: apply 2: provider sent write 1 (POST), the model sends 0
+TestGroupScaleModelReplay/group-mixed-replacement-client-first-2: apply 2: provider sent write 1 (POST), the model sends 0
+TestGroupScaleModelReplay/group-mixed-replacement-client-first-3: apply 2: provider sent write 1 (POST), the model sends 0
+TestGroupScaleModelReplay/group-mixed-replacement-interrupt-commit-none-active: apply 2: provider sent write 1 (POST), the model sends 0
+TestGroupScaleModelReplay/group-mixed-replacement-interrupt-observe-none-active: apply 2: provider sent write 1 (POST), the model sends 0
+TestGroupScaleModelReplay/group-mixed-replacement-interrupt-observe-none-creating: apply 2: provider sent write 1 (POST), the model sends 0
+TestGroupScaleModelReplay/group-mixed-replacement-interrupt-observe-none-creating-read-first: apply 2: provider sent write 1 (POST), the model sends 0
+TestGroupScaleModelReplay/group-mixed-replacement-interrupt-plan-create-active: apply 3: provider sent write 1 (POST), the model sends 0
+TestGroupScaleModelReplay/group-mixed-replacement-interrupt-plan-create-creating: apply 3: provider sent write 1 (POST), the model sends 0
+TestGroupScaleModelReplay/group-mixed-replacement-interrupt-plan-create-creating-read-first: apply 3: provider sent write 1 (POST), the model sends 0
+TestGroupScaleModelReplay/group-mixed-replacement-interrupt-plan-none-active: apply 3: provider sent write 1 (POST), the model sends 0
+TestGroupScaleModelReplay/group-mixed-replacement-interrupt-wire-create-absent: apply 3: provider sent write 1 (POST), the model sends 0
+TestGroupScaleModelReplay/group-mixed-replacement-interrupt-wire-create-absent-late-admitted: apply 3: provider sent write 1 (POST), the model sends 0
+TestGroupScaleModelReplay/group-mixed-replacement-interrupt-wire-create-absent-read-then-late: apply 3: the model ends done, and the provider failed: [An instance group named
+
+[seed 13]
+# An instance-group replacement admitted after interruption needs import:
+TestGroupScaleModelReplay/group-add-replacement-baseline: apply 2: provider sent write 1 (POST), the model sends 0
+TestGroupScaleModelReplay/group-add-replacement-client-first-0: apply 2: provider sent write 1 (POST), the model sends 0
+TestGroupScaleModelReplay/group-add-replacement-client-first-1: apply 2: provider sent write 1 (POST), the model sends 0
+TestGroupScaleModelReplay/group-add-replacement-client-first-2: apply 3: provider sent write 1 (POST), the model sends 0
+TestGroupScaleModelReplay/group-add-replacement-client-first-3: apply 3: provider sent write 1 (POST), the model sends 0
+TestGroupScaleModelReplay/group-add-replacement-interrupt-commit-none-active: apply 2: provider sent write 1 (POST), the model sends 0
+TestGroupScaleModelReplay/group-add-replacement-interrupt-observe-none-active: apply 2: provider sent write 1 (POST), the model sends 0
+TestGroupScaleModelReplay/group-add-replacement-interrupt-observe-none-creating: apply 2: provider sent write 1 (POST), the model sends 0
+TestGroupScaleModelReplay/group-add-replacement-interrupt-observe-none-creating-read-first: apply 2: provider sent write 1 (POST), the model sends 0
+TestGroupScaleModelReplay/group-add-replacement-interrupt-plan-create-active: apply 3: provider sent write 1 (POST), the model sends 0
+TestGroupScaleModelReplay/group-add-replacement-interrupt-plan-create-creating: apply 3: provider sent write 1 (POST), the model sends 0
+TestGroupScaleModelReplay/group-add-replacement-interrupt-plan-create-creating-read-first: apply 3: provider sent write 1 (POST), the model sends 0
+TestGroupScaleModelReplay/group-add-replacement-interrupt-plan-none-active: apply 3: provider sent write 1 (POST), the model sends 0
+TestGroupScaleModelReplay/group-add-replacement-interrupt-wire-create-absent: apply 3: provider sent write 1 (POST), the model sends 0
+TestGroupScaleModelReplay/group-add-replacement-interrupt-wire-create-absent-late-admitted: apply 3: provider sent write 1 (POST), the model sends 0
+TestGroupScaleModelReplay/group-add-replacement-interrupt-wire-create-absent-read-first: apply 3: provider never reached the model's FinishOperation in observe
+TestGroupScaleModelReplay/group-add-replacement-interrupt-wire-create-absent-read-then-late: apply 3: the model ends done, and the provider failed: [An instance group named
+TestGroupScaleModelReplay/group-mixed-replacement-baseline: apply 2: provider sent write 1 (POST), the model sends 0
+TestGroupScaleModelReplay/group-mixed-replacement-client-first-2: apply 2: provider sent write 1 (POST), the model sends 0
+TestGroupScaleModelReplay/group-mixed-replacement-client-first-4: apply 2: provider sent write 1 (POST), the model sends 0
+TestGroupScaleModelReplay/group-mixed-replacement-interrupt-commit-none-active: apply 2: provider sent write 1 (POST), the model sends 0
+TestGroupScaleModelReplay/group-mixed-replacement-interrupt-observe-none-active: apply 2: provider sent write 1 (POST), the model sends 0
+TestGroupScaleModelReplay/group-mixed-replacement-interrupt-observe-none-creating: apply 2: provider sent write 1 (POST), the model sends 0
+TestGroupScaleModelReplay/group-mixed-replacement-interrupt-observe-none-creating-read-first: apply 2: provider sent write 1 (POST), the model sends 0
+TestGroupScaleModelReplay/group-mixed-replacement-interrupt-plan-create-creating: apply 3: provider sent write 1 (POST), the model sends 0
+TestGroupScaleModelReplay/group-mixed-replacement-interrupt-plan-create-creating-read-first: apply 3: provider sent write 1 (POST), the model sends 0
+TestGroupScaleModelReplay/group-mixed-replacement-interrupt-wire-create-absent: apply 2: provider sent write 1 (POST), the model sends 0
+TestGroupScaleModelReplay/group-mixed-replacement-interrupt-wire-create-absent-late-admitted: apply 2: provider sent write 1 (POST), the model sends 0
+TestGroupScaleModelReplay/group-mixed-replacement-interrupt-wire-create-absent-read-then-late: apply 2: the model ends done, and the provider failed: [An instance group named

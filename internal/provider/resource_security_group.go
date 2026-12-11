@@ -484,6 +484,7 @@ func (r *securityGroupResource) reader(target clusterTarget, id string) stateRea
 var securityGroupStates = stateKind[k0rdent.SecurityGroup]{
 	name:     securityGroupKind,
 	resource: securityGroupResourceSuffix,
+	uid:      func(g k0rdent.SecurityGroup) string { return uidOf(g.Uid) },
 	// The contract answers 204 here, but a 409 is read too.
 	deleting: string(k0rdent.SecurityGroupStateDeleting),
 	busy:     []string{string(k0rdent.SecurityGroupStateCreating), string(k0rdent.SecurityGroupStateUpdating)},

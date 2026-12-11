@@ -201,7 +201,7 @@ func overHTTP(
 		// which turned a case that should end at once into "waits".
 		ctx := newTestDeadline(t)
 		var polled atomic.Int32
-		server := resettingServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		server := resettingServer(t, withProjectHostingRegion(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			// A cluster's wait follows its event log, which isn't a poll. This
 			// fake has none.
 			if strings.HasSuffix(r.URL.Path, "/runtime/events") {
@@ -223,7 +223,7 @@ func overHTTP(
 			if err := json.NewEncoder(w).Encode(served); err != nil {
 				t.Errorf("write: %v", err)
 			}
-		}))
+		})))
 		defer server.Close()
 
 		meta := testClusterMeta(t, server.URL, time.Hour)

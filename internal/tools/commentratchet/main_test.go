@@ -7,7 +7,14 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/k0rdent/terraform-provider-k0rdent/internal/testutil"
 )
+
+func TestMain(m *testing.M) {
+	testutil.IsolateGitEnv()
+	os.Exit(m.Run())
+}
 
 // A scratch repository with one file of two comment lines in a function body
 // and a baseline that records them, committed on main and checked out on a
@@ -45,6 +52,7 @@ func git(t *testing.T, dir string, args ...string) {
 	t.Helper()
 	cmd := exec.Command("git", args...)
 	cmd.Dir = dir
+	cmd.Env = testutil.GitEnv()
 	if out, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("git %v: %v\n%s", args, err, out)
 	}
@@ -250,6 +258,7 @@ func TestCIFailsWhenALowerCeilingIsNotCommitted(t *testing.T) {
 	}
 	diff := exec.Command("git", "diff", "--exit-code", "--", "ci/comment-lines.tsv")
 	diff.Dir = dir
+	diff.Env = testutil.GitEnv()
 	if err := diff.Run(); err == nil {
 		t.Fatal("git diff --exit-code passed with the lower ceiling uncommitted")
 	}

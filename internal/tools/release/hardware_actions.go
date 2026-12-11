@@ -98,7 +98,7 @@ func (d *hardwareReleaseDriver) runMake(ctx context.Context, step releaseStep, a
 	for _, name := range []string{"MAKEFLAGS", "MFLAGS", "GNUMAKEFLAGS"} {
 		delete(makeEnv, name)
 	}
-	cmd.Env = makeEnv.list()
+	cmd.Env = makeEnv.List()
 	cmd.Stdout, cmd.Stderr = file, file
 	if err := runHardwareProcess(ctx, cmd, hardwareInterruptGrace); err != nil {
 		return err
@@ -138,7 +138,7 @@ func (d *hardwareReleaseDriver) recordEvents(step releaseStep) string {
 	}
 	cmd := exec.CommandContext(ctx, "kubectl", "--context", d.do["REAL_API_KUBE_CONTEXT"],
 		"get", "events", "--all-namespaces", "-o", "json") //nolint:gosec // the operator's read-only events context
-	cmd.Env = d.do.list()
+	cmd.Env = d.do.List()
 	raw, err := cmd.Output()
 	if err == nil {
 		events.Events, err = recentHardwareEvents(raw, events.Since, now)

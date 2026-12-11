@@ -355,6 +355,8 @@ func newMeta(s Settings, userAgent string) (*Meta, error) {
 			Interval:                 s.PollInterval,
 			ProvisionalFailureWindow: ProvisionalFailureWindow,
 			LeftoverWindow:           DefaultLeftoverWindow,
+			OwnedVPCWindow:           DefaultOwnedVPCWindow,
+			OwnedVPCInterval:         DefaultOwnedVPCInterval,
 		},
 	}
 	mismatch.lookup = meta.projectRegion

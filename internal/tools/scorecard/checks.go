@@ -89,7 +89,7 @@ func assess(tree fs.FS, paths []string, source sourceEvidence, tests repoTests) 
 		{"Supply chain / dependency updates and vulnerability scanning", 8, dependabot + " schedules the provider, Go scanner modules and GitHub Actions, with govulncheck and OSV-Scanner in CI.",
 			append(ci.missingCommands("vulncheck", "make vulncheck", "osv", "make osv-check", "osv", "make osv-test"), dependencyFailures...)},
 		{"Supply chain / secret and workflow scanners with negative controls", 5, ciPath + " runs gitleaks and zizmor with their negative-control targets.",
-			ci.missingCommands("secrets", "make secrets-check", "secrets", "make secrets-test", "hygiene", "make zizmor", "hygiene", "make zizmor-test")},
+			ci.missingCommands("secrets", "make secrets-check", "secrets", "make secrets-test", "workflow-audit", "make zizmor", "workflow-audit", "make zizmor-test")},
 		{"Supply chain / release evidence and signing", 4, "Runs repository tests for publishing settings, signed checksums, SBOMs and the protected signing workflow.",
 			tests.failures(releaseConfig, releaseSign)},
 		{"Naming / Terraform types use k0rdent snake case", 10, fmt.Sprintf("%d generated public type pages checked for matching k0rdent-prefixed headings and snake-case filenames.", publicCount), invalidNames},
@@ -130,6 +130,23 @@ func (ci workflow) hasCommand(job, command string) bool {
 	return false
 }
 
+func scriptHasCode(script string, fragments ...string) bool {
+	for _, fragment := range fragments {
+		found := false
+		for _, line := range strings.Split(script, "\n") {
+			line = strings.TrimSpace(line)
+			if !strings.HasPrefix(line, "#") && strings.Contains(line, fragment) {
+				found = true
+				break
+			}
+		}
+		if !found {
+			return false
+		}
+	}
+	return true
+}
+
 func (ci workflow) aggregateFailures() []string {
 	var failures []string
 	aggregate := ci.Jobs["ci"]
@@ -140,7 +157,7 @@ func (ci workflow) aggregateFailures() []string {
 	}
 	for _, step := range aggregate.Steps {
 		if aggregate.Name == "CI" && aggregate.If == "always()" && step.If == "" && step.ContinueOnError == "" &&
-			step.Env["JOB_RESULTS"] == "${{ toJSON(needs) }}" && strings.Contains(step.Run, `.value.result != "success"`) && strings.Contains(step.Run, "exit 1") {
+			step.Env["JOB_RESULTS"] == "${{ toJSON(needs) }}" && scriptHasCode(step.Run, `.value.result != "success"`, "exit 1") {
 			return failures
 		}
 	}

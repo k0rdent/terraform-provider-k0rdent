@@ -76,7 +76,7 @@ func segmentsMatch(template, segs []string) bool {
 const HarnessUserAgent = "k0rdent-test-harness"
 
 var fakeLogRequest = regexp.MustCompile(
-	`^\d{4}/\d{2}/\d{2} \d{2}:\d{2}:\d{2} ([A-Z]+) (/\S*) ua=("(?:[^"\\]|\\.)*")(?: auth=present)?$`)
+	`^\d{4}/\d{2}/\d{2} \d{2}:\d{2}:\d{2} ([A-Z]+) (/\S*) ua=("(?:[^"\\]|\\.)*")(?: auth=present)?(?: seq=\d+)?$`)
 
 func isRequestLine(line string) bool { return strings.Contains(line, " ua=") }
 

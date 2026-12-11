@@ -72,7 +72,7 @@ func (s *storage) toFile(name string, args ...string) (int, string) {
 }
 
 func (s *storage) init() error {
-	if code, log := s.toFile("init.txt", "init", "-backend=false", flagNoInput, flagNoColor); code != 0 {
+	if code, log := s.toFile("init.txt", "init", "-backend=false", "-lockfile=readonly", flagNoInput, flagNoColor); code != 0 {
 		raw := []byte(readText(log))
 		return fail("terraform init failed, see %s:\n%s", log, raw)
 	}
@@ -95,7 +95,6 @@ func storageValidate(ctx context.Context, o *output, repo string) error {
 	if s.tf(o.out, "validate", flagNoColor) != 0 {
 		return fail("terraform validate failed")
 	}
-	_ = os.Remove(filepath.Join(s.dir, ".terraform.lock.hcl"))
 	o.good("examples/live/storage validates")
 	return nil
 }
@@ -208,7 +207,7 @@ func storageRun(ctx context.Context, o *output, repo string) (err error) {
 			}
 		}
 		if destroyed && !keep {
-			removeState(s.dir, ".terraform.lock.hcl", filepath.Join(s.run, "tfdata"))
+			removeState(s.dir, filepath.Join(s.run, "tfdata"))
 		}
 		o.say("\n%sResults: %s%s", o.dim, results, o.rset)
 		if err == nil {

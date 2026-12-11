@@ -4,7 +4,7 @@ name: Check release signing
 # it against the committed docs/signing-key.asc. Run it after any change to
 # the key or its secrets, and before the first release on a new subkey. A
 # release finds out the same things, but only once its tag exists, and a tag
-# can't be deleted. internal/tools/release/signingkey.go lists what it
+# can't be deleted. internal/tools/release/signingkey/signingkey.go lists what it
 # checks.
 on:
   workflow_dispatch:
@@ -60,7 +60,7 @@ jobs:
           # world-readable for the moment in between.
           ( umask 077; printf '%s' "$GPG_PASSPHRASE" > "$RUNNER_TEMP/gpg-passphrase" )
           GNUPGHOME="$RUNNER_TEMP/gnupg" GPG_PASSPHRASE_FILE="$RUNNER_TEMP/gpg-passphrase" \
-            go run ./internal/tools/release signing-key secret docs/signing-key.asc
+            go run ./internal/tools/release/signingkey secret docs/signing-key.asc
       - name: Remove the passphrase file
         if: always()
         run: rm -f "$RUNNER_TEMP/gpg-passphrase"

@@ -51,3 +51,5 @@ A pull request:
   [.changelog/README.md](.changelog/README.md)
 - runs `make docs` and commits the result when it changes a schema, an
   example or a template
+- gives a new CI secret its own environment and job, as
+  [SECURITY.md](SECURITY.md#secrets-in-ci) says

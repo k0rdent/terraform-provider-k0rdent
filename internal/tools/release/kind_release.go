@@ -229,14 +229,14 @@ func runKindPipelineFixtureCommand(ctx context.Context, args []string, e env, ou
 	defer func() { err = errors.Join(err, os.RemoveAll(dir)) }()
 	binary := filepath.Join(dir, "kind-fixture.test")
 	build := exec.CommandContext(ctx, "go", "test", "-c", "-o", binary, "./internal/tools/release")
-	build.Env = e.list()
+	build.Env = e.List()
 	build.Stdout, build.Stderr = out, out
 	if err := build.Run(); err != nil {
 		return fmt.Errorf("build the local kind fixture: %w", err)
 	}
 	testArgs := []string{"-test.run", "^TestRunLocalKindFixture$", "-test.v", "-test.timeout=60m", "-local-kind-fixture", "--"}
 	run := exec.Command(binary, append(testArgs, args...)...)
-	run.Env = e.list()
+	run.Env = e.List()
 	run.Stdout, run.Stderr = out, out
 	return runHardwareProcess(ctx, run, hardwareInterruptGrace+kindFixtureCleanupTimeout)
 }

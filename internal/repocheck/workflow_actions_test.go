@@ -2,14 +2,9 @@ package repocheck
 
 import (
 	"cmp"
-	"encoding/json"
 	"errors"
-	"flag"
 	"fmt"
-	"io"
 	"io/fs"
-	"maps"
-	"net/http"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -17,10 +12,9 @@ import (
 	"strconv"
 	"strings"
 	"testing"
-	"time"
 )
 
-// workflowActionProblems refuses five things in .github/ under root:
+// workflowActionProblems refuses six things in .github/ under root:
 //
 //  1. A `uses:` that names a tag or a branch. A tag moves, and the job may
 //     hold the App key or the signing key. Pin a full commit with a
@@ -32,11 +26,14 @@ import (
 //  4. A release toolchain named anywhere but .go-release-version, or a `make
 //     vulncheck` that doesn't scan under it. govulncheck only reports
 //     standard library advisories for the Go it runs under.
-//  5. A setup-terraform or setup-opentofu without an exact version.
-//     Terraform or OpenTofu versions other than TESTING.md's two current
-//     releases and one pinned Terraform compatibility line, a matrix check
-//     name that doesn't show the version, or a job outside the matrix on an
-//     older one.
+//  5. A Terraform or OpenTofu not from ./.github/actions/install-cli, which
+//     checks it against ci/pinned-downloads.txt, or not at an exact version.
+//     Versions other than TESTING.md's two current releases and one pinned
+//     Terraform line, a matrix check name that doesn't show the version, or
+//     a job outside the matrix on an older one.
+//  6. Third-party Go validation or another action running while the release
+//     job holds its secret key. Signature validation uses a public keyring
+//     after the secret keyring and its agent are gone.
 func workflowActionProblems(root string) []string {
 	w, err := readWorkflows(root)
 	if err != nil {
@@ -49,17 +46,19 @@ func workflowActionProblems(root string) []string {
 		checkoutCredentialProblems(w, f, report)
 	}
 	signingCleanupProblems(w, report)
+	releaseSigningToolProblems(w, report)
 	releaseToolchainProblems(w, report)
-	cliVersionProblems(w, "terraform", "hashicorp/setup-terraform", report)
-	cliVersionProblems(w, "tofu", "opentofu/setup-opentofu", report)
+	cliInstallProblems(w, report)
+	cliVersionProblems(w, "terraform", report)
+	cliVersionProblems(w, "tofu", report)
 	return problems
 }
 
 // reportFunc adds one problem to a check's list.
 type reportFunc func(format string, args ...any)
 
-// workflowFiles is every workflow and action file under root's .github, in
-// path order, with its text.
+// workflowFiles is every workflow and action metadata file under root's
+// .github, in path order, with its text.
 type workflowFiles struct {
 	root  string
 	files []string
@@ -73,8 +72,12 @@ func readWorkflows(root string) (workflowFiles, error) {
 			if errors.Is(err, fs.ErrNotExist) {
 				return filepath.SkipDir
 			}
-			if err == nil && !d.IsDir() && (strings.HasSuffix(path, ".yml") || strings.HasSuffix(path, ".yaml")) {
-				w.files = append(w.files, path)
+			if err == nil && !d.IsDir() {
+				workflow := dir == "workflows" && (strings.HasSuffix(path, ".yml") || strings.HasSuffix(path, ".yaml"))
+				actionMetadata := dir == "actions" && (d.Name() == "action.yml" || d.Name() == "action.yaml")
+				if workflow || actionMetadata {
+					w.files = append(w.files, path)
+				}
 			}
 			return err
 		})
@@ -220,6 +223,57 @@ func signingCleanupProblems(w workflowFiles, report reportFunc) {
 	}
 }
 
+var (
+	goToolBesideKey      = regexp.MustCompile(`(?m)(?:^|[[:space:];|&(])go[[:space:]]+(?:run|build|install|tool)[[:space:]]+[^[:space:]\\]+`)
+	releaseToolBesideKey = regexp.MustCompile(`(?m)(?:^|[[:space:];|&(])(?:goreleaser|syft)(?:[[:space:]]|$)`)
+)
+
+func releaseSigningToolProblems(w workflowFiles, report reportFunc) {
+	dispatch, ok := w.workflow("release-dispatch.yml")
+	if !ok {
+		return
+	}
+	const signing = "build-signed-artifacts"
+	steps := workflowSteps(dispatch)
+	imported := firstStep(steps, signing, func(s workflowStep) bool {
+		return strings.Contains(s.text, "name: Import the organization signing key")
+	})
+	cleanup := firstStep(steps, signing, cleansUpKeyring)
+	if imported == 0 || cleanup == 0 {
+		return
+	}
+	for _, s := range steps {
+		if s.job != signing || s.line <= imported || s.line >= cleanup {
+			continue
+		}
+		for _, command := range goToolBesideKey.FindAllString(s.text, -1) {
+			fields := strings.Fields(command)
+			if len(fields) < 3 || fields[2] != "./internal/tools/release/signingkey" ||
+				(fields[1] != "run" && fields[1] != "build") {
+				report("release-dispatch.yml:%d runs a Go tool beside the secret signing key: %s", s.line, strings.TrimSpace(command))
+			}
+		}
+		if releaseToolBesideKey.MatchString(s.text) {
+			report("release-dispatch.yml:%d runs goreleaser or syft directly beside the secret signing key", s.line)
+		}
+		if usesAnywhere.MatchString(" " + s.text) {
+			report("release-dispatch.yml:%d runs an action beside the secret signing key", s.line)
+		}
+	}
+	validated := firstStep(steps, signing, func(s workflowStep) bool {
+		return strings.Contains(s.text, "go run ./internal/tools/release artifacts dist")
+	})
+	if validated == 0 {
+		report("release-dispatch.yml doesn't validate release artifacts")
+		return
+	}
+	for _, s := range steps {
+		if s.line == validated && (validated < cleanup || !strings.Contains(s.text, "gnupg-public") || !strings.Contains(s.text, "--import docs/signing-key.asc")) {
+			report("release-dispatch.yml:%d must validate signatures with the committed public key after secret keyring cleanup", s.line)
+		}
+	}
+}
+
 // releaseToolchainProblems is rule 4: one release toolchain, and the
 // vulnerability gate scans it. A missing file holds no version, which is the
 // problem reported.
@@ -281,8 +335,8 @@ func vulncheckProblems(w workflowFiles, report reportFunc) {
 	if !regexp.MustCompile(`(?m)^RELEASE_GO_VERSION\s*[:?]?=.*\.go-release-version`).Match(makefile) {
 		report("Makefile doesn't read RELEASE_GO_VERSION from .go-release-version")
 	}
-	if !strings.Contains(sectionAfter(string(makefile), regexp.MustCompile(`^vulncheck:`), regexp.MustCompile(`^[^\t]`)),
-		"GOTOOLCHAIN=go$(RELEASE_GO_VERSION) go run golang.org/x/vuln/cmd/govulncheck@$(GOVULNCHECK_VERSION)") {
+	if !strings.Contains(vulncheckRecipe(string(makefile)),
+		`GOTOOLCHAIN=go$(RELEASE_GO_VERSION) go run -exec "$$scan" golang.org/x/vuln/cmd/govulncheck@$(GOVULNCHECK_VERSION)`) {
 		report("make vulncheck doesn't scan under the release toolchain (GOTOOLCHAIN=go$(RELEASE_GO_VERSION))")
 	}
 	ci, _ := w.workflow("ci.yml")
@@ -292,19 +346,55 @@ func vulncheckProblems(w workflowFiles, report reportFunc) {
 	}
 }
 
+func vulncheckRecipe(makefile string) string {
+	return sectionAfter(makefile, regexp.MustCompile(`^vulncheck:`), regexp.MustCompile(`^[^\t]`))
+}
+
+// directCLIDownload is a step that fetches a CLI from its release site
+// itself, around install-cli.
+var directCLIDownload = regexp.MustCompile(`releases\.hashicorp\.com|get\.opentofu\.org|github\.com/opentofu/opentofu/releases/download`)
+
+// installCLI is the one step that installs Terraform or OpenTofu.
+const installCLI = "./.github/actions/install-cli"
+
+// cliInstallProblems is rule 5's first half. setup-terraform and
+// setup-opentofu take an archive on the release's own signature, which a
+// leaked signing key can make for a replaced one. install-cli checks it
+// against the SHA-256 in ci/pinned-downloads.txt, and refuses a version that
+// isn't pinned there.
+func cliInstallProblems(w workflowFiles, report reportFunc) {
+	keys := regexp.MustCompile(`(terraform|tofu)_version["']?\s*:`)
+	for _, f := range w.files {
+		for _, s := range workflowSteps(w.text[f]) {
+			for _, action := range []string{"hashicorp/setup-terraform", "opentofu/setup-opentofu"} {
+				if usesAction(action).MatchString(s.text) {
+					report("%s:%d uses %s. Install the CLI with %s, which checks its archive against the pinned SHA-256", w.rel(f), s.line, action, installCLI)
+				}
+			}
+			if m := directCLIDownload.FindString(s.text); m != "" {
+				report("%s:%d downloads from %s. Install the CLI with %s, which checks its archive against the pinned SHA-256", w.rel(f), s.line, m, installCLI)
+			}
+			if usesLocal(installCLI).MatchString(s.text) && len(keys.FindAllString(s.text, -1)) != 1 {
+				report("%s:%d uses %s but doesn't set exactly one of terraform_version and tofu_version", w.rel(f), s.line, installCLI)
+			}
+		}
+	}
+}
+
 // cliVersionProblems is rule 5 for one CLI: Terraform or OpenTofu pinned to
 // exact versions. Each runs the two releases TESTING.md names: an acceptance
 // matrix of both, its check names showing which, and every other job on the
 // newer one. Which releases are newest needs the network, so the nightly's
 // make cli-releases-check holds that, not this.
-func cliVersionProblems(w workflowFiles, name, action string, report reportFunc) {
+func cliVersionProblems(w workflowFiles, name string, report reportFunc) {
 	key := name + "_version"
 	pinnedKey := regexp.MustCompile(key + `["']?\s*:\s*(["']?[0-9]+\.[0-9]+\.[0-9]+["']?(\s|$)|\$\{\{\s*matrix\.` + name + `\s*\}\})`)
+	anyKey := regexp.MustCompile(key + `["']?\s*:`)
 	var pinned, listed []string
 	for _, f := range w.files {
 		for _, s := range workflowSteps(w.text[f]) {
-			if usesAction(action).MatchString(s.text) && !pinnedKey.MatchString(s.text) {
-				report("%s:%d uses %s but doesn't pin %s to an exact version such as 1.2.3", w.rel(f), s.line, action, key)
+			if usesLocal(installCLI).MatchString(s.text) && anyKey.MatchString(s.text) && !pinnedKey.MatchString(s.text) {
+				report("%s:%d uses %s but doesn't pin %s to an exact version such as 1.2.3", w.rel(f), s.line, installCLI, key)
 			}
 		}
 		pinned = append(pinned, pinnedVersions(w.text[f], key)...)
@@ -327,7 +417,7 @@ func pinnedVersions(text, key string) []string {
 		if m == nil {
 			continue
 		}
-		if v := strings.Map(dropQuotesAndSpace, s[m[1]:]); !strings.HasPrefix(v, "${{") {
+		if v := strings.Map(dropQuotesAndSpace, s[m[1]:]); v != "" && !strings.HasPrefix(v, "${{") {
 			pinned = append(pinned, v)
 		}
 	}
@@ -404,6 +494,11 @@ var (
 
 func usesAction(action string) *regexp.Regexp {
 	return regexp.MustCompile(`uses["']?\s*:\s*["']?` + regexp.QuoteMeta(action) + `@`)
+}
+
+// usesLocal matches a step that uses the action at path in this repository.
+func usesLocal(path string) *regexp.Regexp {
+	return regexp.MustCompile(`(?m)uses["']?\s*:\s*["']?` + regexp.QuoteMeta(path) + `["']?\s*$`)
 }
 
 func keyFalse(key string) *regexp.Regexp {
@@ -609,7 +704,7 @@ func TestWorkflowActionsRefuse(t *testing.T) {
 		{"a tag pin in a flow mapping", []workflowEdit{{"workflows/ci.yml", `- uses: actions/setup-go@[0-9a-f]{40}\s+# v[0-9.]+`, "- { uses: actions/setup-go@v5 }"}}, "uses actions/setup-go@v5"},
 		{"a tag pin behind a quoted key", []workflowEdit{{"workflows/nightly.yml", `- uses: actions/setup-go@[0-9a-f]{40}\s+# v[0-9.]+`, `- "uses": evil/action@main`}}, "uses evil/action@main"},
 		{"a uses key the parser can't read", []workflowEdit{{"workflows/nightly.yml", `- uses: actions/setup-go@[0-9a-f]{40}\s+# v[0-9.]+`, "- { name: Go, uses: evil/action@main }"}}, "has a uses key this check can't read"},
-		{"a commit pin with no version comment", []workflowEdit{{"workflows/ci.yml", `(uses: hashicorp/setup-terraform@[0-9a-f]{40})\s+# v[0-9.]+`, "${1}"}}, "hashicorp/setup-terraform@"},
+		{"a commit pin with no version comment", []workflowEdit{{"workflows/ci.yml", `(uses: golangci/golangci-lint-action@[0-9a-f]{40})\s+# v[0-9.]+`, "${1}"}}, "golangci/golangci-lint-action@"},
 		{"a checkout that keeps its token", []workflowEdit{{"workflows/nightly.yml", `\n\s+persist-credentials: false\n`, "\n"}}, "keeps its credentials"},
 		// The release tag validation was the one job allowed to keep its
 		// token. It no longer is: its checkout fetches the history it needs
@@ -618,6 +713,7 @@ func TestWorkflowActionsRefuse(t *testing.T) {
 		// The setting only in a comment, which YAML ignores.
 		{"persist-credentials: false only in a comment", []workflowEdit{{"workflows/nightly.yml", `\n(\s+)persist-credentials: false\n`, "\n${1}fetch-depth: 0  # persist-credentials: false\n"}}, "keeps its credentials"},
 		{"a signing job that keeps its keyring", []workflowEdit{{"workflows/release-dispatch.yml", `rm -rf "\$RUNNER_TEMP/gnupg"`, "true"}}, "removes $RUNNER_TEMP/gnupg"},
+		{"artifact validation beside the secret key", []workflowEdit{{"workflows/release-dispatch.yml", `(?s)(      - name: Remove the passphrase file\n)(.*?)(      - name: Validate release artifact layout\n.*?go run ./internal/tools/release artifacts dist\n)`, "${3}${1}${2}"}}, "runs a Go tool beside the secret signing key"},
 		// The directory removed, with gpg-agent left running and holding the key.
 		{"a signing job that leaves gpg-agent running", []workflowEdit{{"workflows/release-dispatch.yml", `\n[^\n]*gpgconf --homedir "\$RUNNER_TEMP/gnupg" --kill[^\n]*`, ""}}, "stops gpg-agent"},
 		// The cleanup step moved below the upload, which runs with the key
@@ -644,15 +740,20 @@ func TestWorkflowActionsRefuse(t *testing.T) {
 		{"a release build that doesn't read .go-release-version", []workflowEdit{{"workflows/release-dispatch.yml", `(go-version-file: \.go-release-version)(\n\s+cache: false\n\s+# goreleaser)`, "go-version: $${{ env.GO_VERSION }}${2}"}}, "without reading go-version-file"},
 		{"a release version file without a version", []workflowEdit{{"../.go-release-version", `(?s).*`, "stable\n"}}, ".go-release-version is missing"},
 		// The bug this check exists for: vulncheck under the CI Go alone.
-		{"a vulncheck that skips the release toolchain", []workflowEdit{{"../Makefile", `(?m)^\tGOTOOLCHAIN=go\$\(RELEASE_GO_VERSION\) go run golang.org/x/vuln[^\n]*\n`, ""}}, "doesn't scan under the release toolchain"},
+		{"a vulncheck that skips the release toolchain", []workflowEdit{{"../Makefile", `GOTOOLCHAIN=go\$\(RELEASE_GO_VERSION\) (go run -exec )`, "${1}"}}, "doesn't scan under the release toolchain"},
 		{"a release Go version not read from its file", []workflowEdit{{"../Makefile", `(?m)^RELEASE_GO_VERSION \?= .*$`, "RELEASE_GO_VERSION ?= 1.27.2"}}, "doesn't read RELEASE_GO_VERSION from .go-release-version"},
 		{"a vulncheck job that doesn't run make vulncheck", []workflowEdit{{"workflows/ci.yml", `run: make vulncheck`, "run: go vet ./..."}}, "vulncheck job doesn't run make vulncheck"},
-		// An unpinned CLI. setup-terraform and setup-opentofu install the
-		// latest release when no version is named, so a run is measured
-		// against whatever shipped that day, and a red nightly can't be told
-		// from a new CLI.
-		{"a setup-terraform with no version", []workflowEdit{{"workflows/nightly.yml", `\n\s+terraform_version: "[^"]*"`, ""}}, "doesn't pin terraform_version"},
-		{"a setup-opentofu with no version", []workflowEdit{{"workflows/nightly.yml", `\n\s+tofu_version: "[^"]*"`, ""}}, "doesn't pin tofu_version"},
+		// An unpinned CLI. A run measured against whatever shipped that day
+		// can't tell a red nightly from a new CLI.
+		{"an install with no version", []workflowEdit{{"workflows/nightly.yml", `\n\s+terraform_version: "[^"]*"`, ""}}, "doesn't set exactly one of terraform_version and tofu_version"},
+		{"an OpenTofu install with no version", []workflowEdit{{"workflows/nightly.yml", `\n\s+tofu_version: "[^"]*"`, ""}}, "doesn't set exactly one of terraform_version and tofu_version"},
+		{"an install that names both CLIs", []workflowEdit{{"workflows/nightly.yml", `(\n\s+)tofu_version: "([^"]*)"`, `${1}tofu_version: "${2}"${1}terraform_version: "1.17.2"`}}, "doesn't set exactly one of terraform_version and tofu_version"},
+		{"an install with an empty version", []workflowEdit{{"workflows/nightly.yml", `tofu_version: "[^"]*"`, `tofu_version: ""`}}, "doesn't pin tofu_version"},
+		// The setup actions download on the release's own signature, which a
+		// leaked key can make for a replaced archive.
+		{"setup-terraform", []workflowEdit{{"workflows/ci.yml", `uses: \./\.github/actions/install-cli`, "uses: hashicorp/setup-terraform@dfe3c3f87815947d99a8997f908cb6525fc44e9e  # v4.0.1"}}, "uses hashicorp/setup-terraform. Install the CLI with"},
+		{"a download around install-cli", []workflowEdit{{"workflows/nightly.yml", `run: make demo`, "run: curl -fsSLO https://releases.hashicorp.com/terraform/1.17.2/terraform_1.17.2_linux_amd64.zip && make demo"}}, "downloads from releases.hashicorp.com"},
+		{"setup-opentofu", []workflowEdit{{"workflows/nightly.yml", `(?s)(tofu.*?)uses: \./\.github/actions/install-cli`, "${1}uses: opentofu/setup-opentofu@a1320f892987e89d278cc92dc5adc984fb93aca4  # v2.0.2"}}, "uses opentofu/setup-opentofu. Install the CLI with"},
 		// A range is no pin either.
 		{"a terraform_version range", []workflowEdit{{"workflows/ci.yml", `terraform_version: "[0-9][^"]*"`, `terraform_version: "~1.16"`}}, "doesn't pin terraform_version"},
 		{"a terraform matrix range", []workflowEdit{{"workflows/ci.yml", `terraform: \["1\.16\.\d+"`, `terraform: ["1.16.*"`}}, `lists terraform "1.16.*"`},
@@ -672,7 +773,7 @@ func TestWorkflowActionsRefuse(t *testing.T) {
 		{"three tofu versions", []workflowEdit{{"workflows/ci.yml", `tofu: \["1\.12\.\d+",`, `tofu: ["1.11.6", "1.12.12",`}}, "pin 3 tofu versions"},
 		{"tofu versions two minors apart", []workflowEdit{{"workflows/ci.yml", `tofu: \["1\.12\.\d+"`, `tofu: ["1.11.6"`}}, "pin tofu 1.11.6 and "},
 		{"a tofu job outside the matrix on the older release", []workflowEdit{{"workflows/nightly.yml", `tofu_version: "[^"]*"`, `tofu_version: "1.12.12"`}}, "pins tofu 1.12.12, not the newer release"},
-		{"no workflows at all", []workflowEdit{{"workflows", "", ""}}, "no workflow files under"},
+		{"no workflows at all", []workflowEdit{{"workflows", "", ""}, {"actions", "", ""}}, "no workflow files under"},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			t.Parallel()
@@ -731,195 +832,4 @@ func editFirst(t *testing.T, path, pattern, replace string) {
 	if err := os.WriteFile(path, out, 0o600); err != nil {
 		t.Fatal(err)
 	}
-}
-
-var cliReleaseIndexes = flag.String("cli-releases", "",
-	`make cli-releases-check: "fetch" reads both release sites, or "TERRAFORM_INDEX,TOFU_INDEX" names the indexes as files`)
-
-// cliIndexes are where each CLI's releases are listed, and how to read the
-// version names out of each project's own format.
-var cliIndexes = []struct {
-	name, key, url string
-	versions       func([]byte) ([]string, error)
-}{
-	{"Terraform", "terraform", "https://releases.hashicorp.com/terraform/index.json", func(raw []byte) ([]string, error) {
-		var index struct{ Versions map[string]json.RawMessage }
-		err := json.Unmarshal(raw, &index)
-		return slices.Collect(maps.Keys(index.Versions)), err
-	}},
-	{"OpenTofu", "tofu", "https://get.opentofu.org/tofu/api.json", func(raw []byte) ([]string, error) {
-		var index struct{ Versions []struct{ ID string } }
-		err := json.Unmarshal(raw, &index)
-		var ids []string
-		for _, v := range index.Versions {
-			ids = append(ids, v.ID)
-		}
-		return ids, err
-	}},
-}
-
-// cliReleaseProblems holds the two newest entries of each `terraform: [...]`
-// and `tofu: [...]` matrix in the workflow ci to the two newest releases in
-// that CLI's index: the newest patch of the newest minor and of the minor
-// before it. TESTING.md has the rule and how to move the pins.
-// workflowActionProblems bounds any older pinned line.
-func cliReleaseProblems(ci string, indexes [2][]byte) (problems, passes []string) {
-	workflow, err := os.ReadFile(ci) //nolint:gosec // the workflow holding the matrices
-	if err != nil {
-		return []string{err.Error()}, nil
-	}
-	for i, c := range cliIndexes {
-		names, err := c.versions(indexes[i])
-		if err != nil {
-			problems = append(problems, fmt.Sprintf("%s's release index doesn't parse: %v", c.name, err))
-			continue
-		}
-		want := newestStableReleases(names)
-		if want == "" {
-			problems = append(problems, fmt.Sprintf("no stable releases in %s's release index", c.name))
-			continue
-		}
-		m := regexp.MustCompile(`(?m)^\s*` + c.key + `:\s*\[(.*)\].*$`).FindSubmatch(workflow)
-		if m == nil {
-			problems = append(problems, fmt.Sprintf("no %s: [...] matrix in %s", c.key, ci))
-			continue
-		}
-		listed := strings.Split(strings.NewReplacer(`"`, "", "'", "", " ", "").Replace(string(m[1])), ",")
-		slices.SortFunc(listed, compareVersions)
-		if have := strings.Join(listed[max(0, len(listed)-2):], " "); have != want {
-			problems = append(problems, fmt.Sprintf("%s's two newest releases are %s, and ci.yml's acceptance matrix tests %s. "+
-				"Move the pins as TESTING.md says: the matrix to both, every other %s_version to the newer one.", c.name, want, have, c.key))
-		} else {
-			passes = append(passes, fmt.Sprintf("ci.yml tests %s, %s's two newest releases", have, c.name))
-		}
-	}
-	return problems, passes
-}
-
-func newestStableReleases(names []string) string {
-	names = slices.DeleteFunc(names, func(v string) bool { return !exactVersion.MatchString(v) })
-	slices.SortFunc(names, compareVersions)
-	var newest []string
-	for j, v := range names {
-		if j+1 == len(names) || strings.Join(strings.Split(names[j+1], ".")[:2], ".") != strings.Join(strings.Split(v, ".")[:2], ".") {
-			newest = append(newest, v)
-		}
-	}
-	return strings.Join(newest[max(0, len(newest)-2):], " ")
-}
-
-// The nightly's check. It reads releases.hashicorp.com and get.opentofu.org,
-// so only make cli-releases-check runs it. CI_WORKFLOW names another
-// workflow than ci.yml.
-func TestCLIReleasesAreTheNewestTwo(t *testing.T) {
-	if *cliReleaseIndexes == "" {
-		t.Skip("not run: make cli-releases-check runs it with -cli-releases")
-	}
-	var indexes [2][]byte
-	files := strings.Split(*cliReleaseIndexes, ",")
-	for i, c := range cliIndexes {
-		var err error
-		switch {
-		case *cliReleaseIndexes == "fetch":
-			// A pool of its own, not http.DefaultTransport, which another
-			// caller's CloseIdleConnections can break a request on.
-			client := &http.Client{Transport: &http.Transport{Proxy: http.ProxyFromEnvironment}, Timeout: time.Minute}
-			var resp *http.Response
-			if resp, err = client.Get(c.url); err == nil { //nolint:noctx // one fetch, with the client's timeout
-				indexes[i], err = io.ReadAll(resp.Body)
-				_ = resp.Body.Close()
-			}
-		case len(files) == 2:
-			indexes[i], err = os.ReadFile(files[i])
-		default:
-			t.Fatalf("-cli-releases is %q, not fetch or two index files", *cliReleaseIndexes)
-		}
-		if err != nil {
-			t.Fatalf("couldn't read %s's release index: %v", c.name, err)
-		}
-	}
-	problems, passes := cliReleaseProblems(cmp.Or(os.Getenv("CI_WORKFLOW"), filepath.Join(repoRoot(t), ".github", "workflows", "ci.yml")), indexes)
-	for _, p := range passes {
-		t.Log(p)
-	}
-	for _, p := range problems {
-		t.Error(p)
-	}
-}
-
-// The check passes matrices of the two newest Terraform and OpenTofu releases
-// and refuses one that's behind, after a new patch or a new minor.
-func TestCLIReleasesRefuse(t *testing.T) {
-	t.Parallel()
-	ci := filepath.Join(t.TempDir(), "ci.yml")
-	matrix := func(terraform, tofu string) {
-		if err := os.WriteFile(ci, fmt.Appendf(nil, "        terraform: [%s]\n        tofu: [%s]\n", terraform, tofu), 0o600); err != nil {
-			t.Fatal(err)
-		}
-	}
-	var indexes [2][]byte
-	// HashiCorp's index keys versions by name. OpenTofu's lists {id, files}.
-	terraform := func(versions ...string) {
-		indexes[0] = fmt.Appendf(nil, `{"name": "terraform", "versions": {%s}}`, strings.Join(slices.Collect(func(yield func(string) bool) {
-			for _, v := range versions {
-				yield(strconv.Quote(v) + ": {}")
-			}
-		}), ", "))
-	}
-	tofu := func(versions ...string) {
-		var entries []string
-		for _, v := range versions {
-			entries = append(entries, fmt.Sprintf(`{"id": %q, "files": []}`, v))
-		}
-		indexes[1] = []byte(`{"versions": [` + strings.Join(entries, ", ") + `]}`)
-	}
-	check := func(what string, wants ...string) {
-		t.Helper()
-		problems, _ := cliReleaseProblems(ci, indexes)
-		if (len(wants) == 0) != (len(problems) == 0) {
-			t.Fatalf("%s: problems %q", what, problems)
-		}
-		for _, want := range wants {
-			if !slices.ContainsFunc(problems, func(p string) bool { return strings.Contains(p, want) }) {
-				t.Fatalf("%s: no problem says %q: %q", what, want, problems)
-			}
-		}
-	}
-
-	matrix(`"1.16.7", "1.17.1"`, `"1.12.12", "1.13.9"`)
-	// Older minors and pre-releases of the next one don't count.
-	terraform("1.15.9", "1.16.6", "1.16.7", "1.17.0", "1.17.1", "1.18.0-alpha20261104", "1.18.0-rc1")
-	tofu("1.11.6", "1.12.11", "1.12.12", "1.13.9", "1.14.0-beta1")
-	check("the two newest releases")
-	// Version order, not text order: 1.16.10 is newer than 1.16.9.
-	matrix(`"1.16.10", "1.17.1"`, `"1.12.12", "1.13.9"`)
-	terraform("1.16.9", "1.16.10", "1.17.1")
-	check("1.16.10 after 1.16.9")
-	// An older compatibility line stays pinned while the current pair moves.
-	matrix(`"1.15.5", "1.16.10", "1.17.1"`, `"1.12.12", "1.13.9"`)
-	check("a pinned Terraform compatibility line")
-
-	matrix(`"1.16.7", "1.17.1"`, `"1.12.12", "1.13.9"`)
-	terraform("1.16.7", "1.17.0", "1.17.1", "1.17.2")
-	check("a terraform matrix behind a new patch", "Terraform's two newest releases are 1.16.7 1.17.2")
-	terraform("1.16.7", "1.17.1", "1.18.0")
-	check("a terraform matrix behind a new minor", "Terraform's two newest releases are 1.17.1 1.18.0")
-	terraform("1.18.0-rc1")
-	check("a terraform index with no stable release", "no stable releases in Terraform's")
-	terraform("1.16.7", "1.17.1")
-	tofu("1.12.12", "1.13.9", "1.13.10")
-	check("a tofu matrix behind a new patch", "OpenTofu's two newest releases are 1.12.12 1.13.10")
-	tofu("1.12.12", "1.13.9", "1.14.0")
-	check("a tofu matrix behind a new minor", "OpenTofu's two newest releases are 1.13.9 1.14.0")
-	// Both behind: each is reported, so the first doesn't hide the second.
-	terraform("1.16.7", "1.17.1", "1.18.0")
-	check("both behind", "OpenTofu's two newest releases are 1.13.9 1.14.0", "Terraform's two newest releases are 1.17.1 1.18.0")
-	terraform("1.16.7", "1.17.1")
-	tofu("1.12.12", "1.13.9")
-	if err := os.WriteFile(ci, []byte("jobs: {}\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	check("a workflow with no matrices", "no terraform: [...] matrix", "no tofu: [...] matrix")
-	indexes[0] = []byte("not json")
-	check("an index that isn't JSON", "Terraform's release index doesn't parse")
 }
