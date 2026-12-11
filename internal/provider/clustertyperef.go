@@ -15,6 +15,8 @@ import (
 	"github.com/hashicorp/terraform-plugin-log/tflog"
 
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent"
+	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent/cluster"
+	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent/cluster/template"
 )
 
 type clusterTypeRefMatch int
@@ -183,7 +185,7 @@ func importedClusterTypeRef(ctx context.Context, meta *Meta, region string, retu
 		return returned
 	}
 	var ignored diag.Diagnostics
-	versions, ok := listVersions(ctx, meta, region, typeID, &ignored)
+	versions, ok := listVersions(ctx, meta, region, typeID, nil, &ignored)
 	if !ok {
 		tflog.Debug(ctx, "kept the pinned cluster type on import: its versions weren't readable",
 			map[string]any{nameClusterType: ref})
@@ -197,24 +199,20 @@ func importedClusterTypeRef(ctx context.Context, meta *Meta, region string, retu
 }
 
 func newestAvailable(versions []k0rdent.ClusterTypeVersion) string {
-	best, id := int32(-1), ""
-	for _, v := range versions {
-		if v.Status != k0rdent.ClusterTypeVersionStatusAvailable || v.Version == nil || v.VersionId == nil {
-			continue
-		}
-		if *v.Version > best {
-			best, id = *v.Version, v.VersionId.String()
-		}
-	}
-	return id
+	return cluster.VersionHistory(versions).LatestAvailableID()
 }
 
-func listVersions(ctx context.Context, m *Meta, region, typeID string, diags *diag.Diagnostics) ([]k0rdent.ClusterTypeVersion, bool) {
-	got, err := m.Client.ListClusterTypeVersionsWithResponse(ctx, region, typeID, nil)
-	if err != nil || got.JSON200 == nil {
-		httpResp, body := got.HTTPResult()
-		addAPIError(diags, "list the cluster type's versions", httpResp, body, err)
+type clusterTypeScope struct{ Client template.Reader }
+
+func (m *Meta) clusterTypeScope() clusterTypeScope {
+	return clusterTypeScope{Client: template.Reader{Wire: m.Client.ClientInterface}}
+}
+
+func listVersions(ctx context.Context, m *Meta, region, typeID string, params *k0rdent.ListClusterTypeVersionsParams, diags *diag.Diagnostics) ([]k0rdent.ClusterTypeVersion, bool) {
+	page, err := m.clusterTypeScope().Client.ListClusterTypeVersions(ctx, region, typeID, params)
+	if err != nil {
+		addWaitError(diags, "Could not list the cluster type's versions", err)
 		return nil, false
 	}
-	return got.JSON200.Versions, true
+	return page.Versions, true
 }

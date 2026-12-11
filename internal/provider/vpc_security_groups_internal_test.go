@@ -47,6 +47,41 @@ func TestBindingConflictNamesTheBackendOnlyWhenItIsTheCause(t *testing.T) {
 	}
 }
 
+func TestBindingUpdateReportsARefusedConfirm(t *testing.T) {
+	const uid = "00000000-0000-4000-8000-0000000000aa"
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet || !strings.HasSuffix(r.URL.Path, "/networking/vpcs/v1") {
+			t.Errorf("unexpected request: %s %s", r.Method, r.URL.Path)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusNotFound)
+		if _, err := w.Write([]byte(`{"error":{"code":404,"message":"VPC is gone","requestId":"confirm-404","status":"NOT_FOUND","details":[{"reason":"NOT_FOUND"}]}}`)); err != nil {
+			t.Errorf("write: %v", err)
+		}
+	}))
+	defer server.Close()
+
+	r := &vpcSecurityGroupsResource{meta: testClusterMeta(t, server.URL, time.Minute)}
+	planRaw, s := testValue(t, r, bindingValues("v1", "g1"))
+	resp := resource.UpdateResponse{State: tfsdk.State{Raw: planRaw, Schema: s.Schema}}
+	freshPrivate(t, &resp.Private, nil)
+	if diags := recordUID(context.Background(), resp.Private, uid); diags.HasError() {
+		t.Fatal(diags)
+	}
+	r.Update(context.Background(), resource.UpdateRequest{
+		Plan:  tfsdk.Plan{Raw: planRaw, Schema: s.Schema},
+		State: tfsdk.State{Raw: planRaw, Schema: s.Schema},
+	}, &resp)
+
+	got := diagText(resp.Diagnostics)
+	if !strings.Contains(got, "404") || !strings.Contains(got, "VPC is gone") {
+		t.Errorf("the refusal is missing from the diagnostic:\n%s", got)
+	}
+	if strings.Contains(got, "did not complete") {
+		t.Errorf("the platform refusal was reported as a transport failure:\n%s", got)
+	}
+}
+
 // Taking a binding off puts the VPC's platform-managed DEFAULT group back on,
 // which filters differently from the groups it replaces. A replacement takes
 // the old binding off just as a destroy does, and the old VPC keeps DEFAULT

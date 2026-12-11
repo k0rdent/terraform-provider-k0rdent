@@ -17,6 +17,7 @@ import (
 
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/fakeserver"
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent"
+	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent/cluster"
 )
 
 type ownedVPCWaitProvider struct {
@@ -277,11 +278,12 @@ func TestClusterReadbackWithNonActiveStateDoesNotWaitForItsOwnedVPC(t *testing.T
 	r := &clusterResource{meta: meta}
 	uid := uuid.MustParse(identityHeld)
 	target := clusterTarget{region: "test", project: "test"}
+	observed := cluster.FromWire(k0rdent.Cluster{
+		Id: "c1", Uid: &uid, State: ptr(k0rdent.ClusterStateFailed),
+	})
 	got, found, diags := r.projectAnswer(t.Context(), target, clusterAnswer{
-		kind: clusterSame,
-		cluster: &k0rdent.Cluster{
-			Id: "c1", Uid: &uid, State: ptr(k0rdent.ClusterStateFailed),
-		},
+		kind:    clusterSame,
+		cluster: &observed,
 	}, clusterModel{}, "readback", "read the cluster", true)
 
 	if !found {

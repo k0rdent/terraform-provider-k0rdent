@@ -4,7 +4,7 @@ Status: Accepted
 
 ## Context
 
-A fake built from the provider's assumptions agrees with the provider's mistakes. The acceptance tests run against the fake in `internal/tools/fakeapi`, so a field the real API answers and the fake doesn't is a field no test ever reads.
+A fake built from the provider's assumptions agrees with the provider's mistakes. The acceptance tests run against the fake in `internal/k0rdent/fake`, so a field the real API answers and the fake doesn't is a field no test ever reads.
 
 ## Decision
 
@@ -18,4 +18,4 @@ Echoing the request as truth, sharing provider mapping code with the fake and ac
 
 The fake needs its own tests and fixtures, and each accepted difference needs a reason. Acceptance runs cover refusals and transitions a request-echoing fake would miss. A response status counts as established behavior only once a real-API run has recorded it.
 
-Governed code: [fakeapi](../../internal/tools/fakeapi/), [fakedrift](../../internal/tools/fakedrift/), [realapi](../../internal/realapi/), [acceptance](../../internal/acceptance/) and [TESTING.md](../../TESTING.md).
+Governed code: [fake API](../../internal/k0rdent/fake/), [fakedrift](../../internal/tools/fakedrift/), [realapi](../../internal/realapi/), [acceptance](../../internal/acceptance/) and [TESTING.md](../../TESTING.md).

@@ -465,6 +465,39 @@ func TestTheRelayDoesNotFetchForAFreshTokenTheClusterRefuses(t *testing.T) {
 	}
 }
 
+func TestTheRelayKeepsThePlatformRefusalFromAKubeconfigDownload(t *testing.T) {
+	platform := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		writeTestError(t, w, http.StatusForbidden, "the caller may no longer read the kubeconfig")
+	}))
+	t.Cleanup(platform.Close)
+	meta := testClusterMeta(t, platform.URL, time.Minute)
+	fetch := func(ctx context.Context) (kubeconfigConnection, error) {
+		_, diags := downloadKubeconfig(ctx, meta, clusterTarget{region: "test", project: "test"}, "c1")
+		if !diags.HasError() {
+			t.Fatal("the refused kubeconfig download produced no error")
+		}
+		d := diags.Errors()[0]
+		return kubeconfigConnection{}, fmt.Errorf("%s: %s", d.Summary(), d.Detail())
+	}
+
+	cluster := newRelayCluster(t)
+	relay, err := startKubeconfigRelay(context.Background(), cluster.conn("opaque-1"), fetch, time.Minute)
+	if err != nil {
+		t.Fatalf("start the relay: %v", err)
+	}
+	t.Cleanup(relay.close)
+	code, body := relayDo(t, relayClient(t, relay), http.MethodGet, relay.host+"/api", "Bearer "+relay.secret, "")
+	if code != http.StatusBadGateway {
+		t.Fatalf("got %d %s, want a 502", code, body)
+	}
+	for _, want := range []string{"could not fetch a new kubeconfig", "The platform answered 403 Forbidden.",
+		"The provider's credential may no longer read the kubeconfig."} {
+		if !strings.Contains(body, want) {
+			t.Errorf("the relay's error %q does not contain %q", body, want)
+		}
+	}
+}
+
 // The error carries the platform's reason, and the relay doesn't refetch on
 // every request.
 func TestTheRelayReportsAFetchThePlatformRefuses(t *testing.T) {

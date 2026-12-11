@@ -2,8 +2,8 @@ package provider
 
 import (
 	"context"
+	"errors"
 	"fmt"
-	"slices"
 
 	"github.com/google/uuid"
 	"github.com/hashicorp/terraform-plugin-framework-validators/int64validator"
@@ -13,9 +13,9 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/path"
 	"github.com/hashicorp/terraform-plugin-framework/schema/validator"
 	"github.com/hashicorp/terraform-plugin-framework/types"
-	openapi_types "github.com/oapi-codegen/runtime/types"
 
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent"
+	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent/webhook/history"
 )
 
 var (
@@ -24,10 +24,8 @@ var (
 )
 
 const (
-	webhookDeliveriesDefault          = 50
-	webhookDeliveriesMax              = 1000
-	webhookDeliveryPageSize           = 200
-	webhookDeliveriesNoProgressBudget = 3
+	webhookDeliveriesDefault = 50
+	webhookDeliveriesMax     = 1000
 )
 
 func newWebhookDeliveriesDataSource() datasource.DataSource {
@@ -55,7 +53,7 @@ type webhookDeliveryModel struct {
 	RetryScheduled types.Bool   `tfsdk:"retry_scheduled"`
 }
 
-func webhookDeliveryModelFrom(row k0rdent.WebhookDelivery) webhookDeliveryModel {
+func webhookDeliveryModelFrom(row history.WebhookDelivery) webhookDeliveryModel {
 	next := types.StringNull()
 	if row.RetryScheduled {
 		next = timeOrNull(row.NextAttemptAt)
@@ -63,7 +61,7 @@ func webhookDeliveryModelFrom(row k0rdent.WebhookDelivery) webhookDeliveryModel 
 	return webhookDeliveryModel{
 		ID:             types.StringValue(row.Id.String()),
 		Status:         types.StringValue(string(row.Status)),
-		Attempts:       types.Int64Value(int64(row.Attempts)),
+		Attempts:       types.Int64Value(row.Attempts),
 		ResponseCode:   int64OrNull(row.ResponseCode),
 		LastError:      stringOrNull(row.LastError),
 		CreatedAt:      timeOrNull(&row.CreatedAt),
@@ -206,58 +204,27 @@ func (d *webhookDeliveriesDataSource) Read(ctx context.Context, req datasource.R
 	resp.Diagnostics.Append(resp.State.Set(ctx, &data)...)
 }
 
-func (d *webhookDeliveriesDataSource) newest(ctx context.Context, id openapi_types.UUID, want int, diags *diag.Diagnostics) ([]k0rdent.WebhookDelivery, bool) {
-	const noun = "webhook deliveries"
-	var (
-		all            []k0rdent.WebhookDelivery
-		cursor         *string
-		seenCursors    = map[string]bool{}
-		seenDeliveries = map[openapi_types.UUID]bool{}
-		noProgress     int
-	)
-	for len(all) < want {
-		size := min(webhookDeliveryPageSize, want-len(all))
-		got, err := d.meta.Client.ListWebhookDeliveriesWithResponse(ctx, id,
-			&k0rdent.ListWebhookDeliveriesParams{Limit: &size, Cursor: cursor})
-		page, err := listPageFromResponse(got, err, func(payload *k0rdent.WebhookDeliveryPage) page[k0rdent.WebhookDelivery] {
-			return page[k0rdent.WebhookDelivery]{items: payload.Deliveries, next: payload.NextCursor}
-		})
+func (d *webhookDeliveriesDataSource) newest(ctx context.Context, subscription uuid.UUID, want int, diags *diag.Diagnostics) ([]history.WebhookDelivery, bool) {
+	client := d.meta.webhookScope()
+	rows, err := history.NewestDeliveries(ctx, want, func(ctx context.Context, params k0rdent.ListWebhookDeliveriesParams) (history.WebhookDeliveryPage, error) {
+		got, httpResp, body, err := sdkResult(client.Client.ListWebhookDeliveries(ctx, subscription, &params))
 		if err != nil {
-			addListError(diags, noun, err)
+			return history.WebhookDeliveryPage{}, err
+		}
+		if got == nil {
+			return history.WebhookDeliveryPage{}, unreadPage(httpResp, body)
+		}
+		return *got, nil
+	})
+	if err != nil {
+		var incomplete *history.Incomplete
+		if !errors.As(err, &incomplete) {
+			addListError(diags, "webhook deliveries", err)
 			return nil, false
 		}
-		before := len(all)
-		fresh := slices.DeleteFunc(page.items, func(row k0rdent.WebhookDelivery) bool {
-			duplicate := seenDeliveries[row.Id]
-			seenDeliveries[row.Id] = true
-			return duplicate
-		})
-		all = append(all, fresh...)
-		if len(all) >= want {
-			return all[:want], true
-		}
-		if len(all) == before {
-			noProgress++
-		} else {
-			noProgress = 0
-		}
-		next := page.next
-		if next == nil || *next == "" {
-			break
-		}
-		if noProgress >= webhookDeliveriesNoProgressBudget {
-			warnIncompleteWebhookHistory(diags, len(all), want, fmt.Sprintf(
-				"The platform returned %d consecutive pages with no new deliveries", webhookDeliveriesNoProgressBudget))
-			break
-		}
-		if seenCursors[*next] {
-			warnIncompleteWebhookHistory(diags, len(all), want, "The platform repeated a cursor")
-			break
-		}
-		seenCursors[*next] = true
-		cursor = next
+		warnIncompleteWebhookHistory(diags, len(rows), want, incomplete.Error())
 	}
-	return all, true
+	return rows, true
 }
 
 func warnIncompleteWebhookHistory(diags *diag.Diagnostics, read, want int, reason string) {

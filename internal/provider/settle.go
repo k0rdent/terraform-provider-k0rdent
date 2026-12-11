@@ -269,13 +269,6 @@ func (d deleteTarget[T]) withDeleteConfirmation(ctx context.Context) context.Con
 	return confirmBeforeAnyResend(ctx, d.confirmDelete)
 }
 
-func (d deleteTarget[T]) checkThenSend(ctx context.Context, send func(context.Context) (*http.Response, []byte, error)) (*http.Response, []byte, error) {
-	if err := d.verify(ctx); err != nil {
-		return nil, nil, err
-	}
-	return send(d.withConfirmation(ctx))
-}
-
 func (d deleteTarget[T]) checkThenDelete(ctx context.Context, send func(context.Context) (*http.Response, []byte, error)) (*http.Response, []byte, error) {
 	if err := d.verify(ctx); err != nil {
 		return nil, nil, err

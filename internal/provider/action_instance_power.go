@@ -2,6 +2,7 @@ package provider
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"strconv"
@@ -130,15 +131,15 @@ func (a *instancePowerAction) ModifyPlan(ctx context.Context, req action.ModifyP
 		return // the invoke reports it
 	}
 	id := data.InstanceID.ValueString()
-	got, err := a.meta.Client.GetInstanceWithResponse(ctx, target.region, target.project, id, nil)
-	if err != nil || got.JSON200 == nil {
+	got, err := a.meta.instanceScope().Client.GetInstance(ctx, target.region, target.project, id, nil)
+	if err != nil {
 		return
 	}
 	resp.Diagnostics.AddWarning(
 		redactDiagnosticText(fmt.Sprintf("Invoking this sends %s to instance %s", data.Action.ValueString(), id)),
 		redactDiagnosticText(fmt.Sprintf("Instance `%s` is `%s` on host `%s` as of this plan. The invoke "+
 			"sends `%s` to the machine and doesn't wait for it to get there: the platform doesn't report "+
-			"when it has.", id, enumOrNull(got.JSON200.State).ValueString(), deref(got.JSON200.Hostname),
+			"when it has.", id, stateString(got.State), deref(got.Hostname),
 			data.Action.ValueString())))
 }
 
@@ -186,59 +187,49 @@ const powerFailed = "Could not send the power action"
 
 func (p powerRun) power(ctx context.Context) {
 	p.say(ctx, "Sending %s to instance %s.", p.action, p.id)
-	got, err := p.meta.Client.ExecuteInstancePowerActionWithResponse(ctx, p.target.region, p.target.project, p.id, p.action)
-	switch {
-	case err != nil:
-		addAdvisedError(p.diags, powerFailed, p.mayHaveLanded(), err)
-		return
-	case got.JSON202 != nil:
-		state := "an unreported state"
-		if got.JSON202.State != nil {
-			state = "`" + string(*got.JSON202.State) + "`"
-		}
-		p.say(ctx, "The platform accepted %s for instance %s, which was %s when it was submitted. "+
-			"The platform doesn't report when the machine gets there.", p.action, p.id, state)
+	got, err := p.meta.instanceScope().Client.ExecuteInstancePowerAction(ctx, p.target.region, p.target.project, p.id, p.action)
+	if err != nil {
+		addAdvisedError(p.diags, powerFailed, p.refusalAdvice(err), err)
 		return
 	}
-
-	refusal := k0rdent.CheckResponse(got.HTTPResponse, got.Body)
-	if refusal == nil {
-		refusal = answeredWithout(got.HTTPResponse, "instance")
+	state := "an unreported state"
+	if got.State != nil {
+		state = "`" + string(*got.State) + "`"
 	}
-	addAdvisedError(p.diags, powerFailed, p.refusalAdvice(got.HTTPResponse, got.Body), refusal)
+	p.say(ctx, "The platform accepted %s for instance %s, which was %s when it was submitted. "+
+		"The platform doesn't report when the machine gets there.", p.action, p.id, state)
 }
 
-func (p powerRun) refusalAdvice(resp *http.Response, body []byte) string {
-	apiErr := apiErrorOf(resp, body)
-	status := 0
-	if resp != nil {
-		status = resp.StatusCode
-	}
-	has := func(reason string) bool { return apiErr != nil && apiErr.HasReason(reason) }
-	switch {
-	case status >= 500:
+func (p powerRun) refusalAdvice(err error) string {
+	apiErr, ok := errors.AsType[*k0rdent.APIError](err)
+	if !ok || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 		return p.mayHaveLanded()
-	case has(powerActionInFlight):
+	}
+	status := apiErr.StatusCode
+	switch {
+	case status == 0 || status/100 == 2 || status >= 500:
+		return p.mayHaveLanded()
+	case apiErr.HasReason(powerActionInFlight):
 		wait := "the platform's guard interval"
-		if s, ok := retryAfterSeconds(resp, apiErr); ok {
+		if s, ok := retryAfterSeconds(apiErr); ok {
 			wait = fmt.Sprintf("about %d seconds", s)
 		}
 		return fmt.Sprintf("Another power action on this instance's machine was accepted a short while ago, "+
 			"and the platform takes no other until its guard interval passes. `%s` wasn't sent. Invoke the "+
 			"action again in %s if it's still wanted: the provider doesn't send it again on its own, since a "+
 			"power action sent twice isn't the same as once.", p.action, wait)
-	case has(reservationDrifted):
+	case apiErr.HasReason(reservationDrifted):
 		return fmt.Sprintf("The platform can't confirm that the machine instance `%s` records is still its "+
 			"own, so it refused rather than act on a machine that might not be. Nothing was sent. Read the "+
 			"instance's `state` and `state_message`. If they don't explain it, it's for whoever runs the "+
 			"platform.", p.id)
-	case has(powerTargetUnidentified):
+	case apiErr.HasReason(powerTargetUnidentified):
 		return "The platform doesn't know this machine's hardware identity yet, so it has nothing to send " +
 			"the action to. Nothing was sent. Invoke the action again later."
-	case has(powerActionUnsupported):
+	case apiErr.HasReason(powerActionUnsupported):
 		return "The machine this instance occupies has no power control, and that won't change for this " +
 			"machine. Nothing was sent, and invoking again won't help."
-	case has(powerTargetUnreachable):
+	case apiErr.HasReason(powerTargetUnreachable):
 		return fmt.Sprintf("Instance `%s` exists, but the platform no longer knows the machine it records. "+
 			"Nothing was sent. Read the instance's `state` and `state_message`.", p.id)
 	case status == http.StatusGone:
@@ -261,14 +252,9 @@ func (p powerRun) mayHaveLanded() string {
 		"`last_power_action_error` and check the host itself.", p.action)
 }
 
-func retryAfterSeconds(resp *http.Response, apiErr *k0rdent.APIError) (int, bool) {
-	if resp != nil {
-		if n, err := strconv.Atoi(resp.Header.Get("Retry-After")); err == nil && n >= 0 {
-			return n, true
-		}
-	}
-	if apiErr == nil {
-		return 0, false
+func retryAfterSeconds(apiErr *k0rdent.APIError) (int, bool) {
+	if n, err := strconv.Atoi(apiErr.Header.Get("Retry-After")); err == nil && n >= 0 {
+		return n, true
 	}
 	for _, d := range apiErr.Details {
 		meta, ok := d["metadata"].(map[string]any)

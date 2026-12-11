@@ -1,10 +1,17 @@
 package k0rdent
 
 import (
+	"encoding/json"
 	"errors"
+	"fmt"
+	"math/rand"
 	"net/http"
+	"os"
+	"runtime"
+	"strconv"
 	"strings"
 	"testing"
+	"time"
 )
 
 func response(status int, body string, header http.Header) *http.Response {
@@ -167,6 +174,20 @@ func TestAPIError_GatewayEnvelope(t *testing.T) {
 	}
 }
 
+func TestStructuredDetailsIsSafeWithoutAServiceError(t *testing.T) {
+	var noError *APIError
+	if got := noError.StructuredDetails(); got != nil {
+		t.Fatalf("nil API error reported structured details: %+v", got)
+	}
+	gateway := &APIError{
+		Envelope: EnvelopeGateway,
+		Body:     []byte(`{"message":"gateway refusal","error":{"details":[{"reason":"INTERNAL_DETAIL"}]}}`),
+	}
+	if got := gateway.StructuredDetails(); got != nil {
+		t.Fatalf("gateway reported service details: %+v", got)
+	}
+}
+
 func checkGatewayError(t *testing.T, status int) {
 	t.Helper()
 	const body = `{"message":"You cannot consume this service"}`
@@ -250,11 +271,13 @@ func TestAPIError_UndecodableBodies(t *testing.T) {
 		{"empty", ``},
 		{"html error page", `<html><body>502 Bad Gateway</body></html>`},
 		{"json without either envelope", `{"detail":"something else"}`},
+		{"oauth code outside the token endpoint", `{"error":"invalid_grant"}`},
 		{"truncated json", `{"error":{"code":500,`},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			e := NewAPIError(response(http.StatusInternalServerError, tc.body, nil), []byte(tc.body))
+			header := http.Header{"Content-Type": {"application/json"}}
+			e := NewAPIErrorForOperation(response(http.StatusInternalServerError, tc.body, header), []byte(tc.body), "getCluster")
 			if e.Envelope != EnvelopeNone {
 				t.Errorf("Envelope = %q, want %q", e.Envelope, EnvelopeNone)
 			}
@@ -394,5 +417,626 @@ func TestAPIError_ErrorWithoutRequestID(t *testing.T) {
 				t.Errorf("Error() = %q, want it to keep the request id", e.Error())
 			}
 		})
+	}
+}
+
+func freshDiagnosticSecrets(t *testing.T) {
+	t.Helper()
+	ResetDiagnosticSecrets()
+	t.Cleanup(ResetDiagnosticSecrets)
+}
+
+func TestRedactDiagnosticTextCanonicalForms(t *testing.T) {
+	innerBody := "inner-0123456789abcdef"
+	inner := innerBody[:8] + "\u200b" + innerBody[8:] + "\r"
+	headerBody := "header-abcdefghijklmnop"
+	quoted := "quote-\"double-0123456789abcdef"
+	bomBody := "bom-0123456789abcdefghij"
+	combinedBody := "combined-0123456789abcdef"
+	combined := "\ufeff" + combinedBody[:8] + "\u200b" + combinedBody[8:] + "\r"
+	repeated := "repeat-0123456789abcdefgh"
+	left := "overlap-0123456789SHARED"
+	right := "SHARED-abcdefghijklmnopqrst"
+	for _, tc := range []struct {
+		name, secret, text, want string
+		other                    string
+	}{
+		{name: "inner format and trailing carriage return", secret: inner,
+			text: EscapeDiagnosticControl(strings.TrimSpace(inner)), want: "[REDACTED]"},
+		{name: "header carriage return became a space", secret: headerBody + "\r",
+			text: EscapeDiagnosticControl(strings.ReplaceAll(headerBody+"\r", "\r", " ")), want: "[REDACTED] "},
+		{name: "interior tab became a space", secret: "abcdefgh\tijklmnop",
+			text: "auth abcdefgh ijklmnop failed", want: "auth [REDACTED] failed"},
+		{name: "interior carriage return became a space", secret: "abcdefgh\rijklmnop",
+			text: "header: abcdefgh ijklmnop", want: "header: [REDACTED]"},
+		{name: "interior newline became a space", secret: "abcdefgh\nijklmnop",
+			text: "x abcdefgh ijklmnop y", want: "x [REDACTED] y"},
+		{name: "percent q with a double quote", secret: quoted, text: fmt.Sprintf("%q", quoted), want: `"[REDACTED]"`},
+		{name: "whitespace run", secret: "whitespace  run-0123456789",
+			text: "whitespace\u2003 \u2002run-0123456789", want: "[REDACTED]"},
+		{name: "byte order mark", secret: "\ufeff" + bomBody, text: "\ufeff" + bomBody, want: "\ufeff[REDACTED]"},
+		{name: "all transforms combined", secret: combined,
+			text: fmt.Sprintf("%q", strings.ReplaceAll(combined, "\r", " ")), want: `"\ufeff[REDACTED] "`},
+		{name: "start repeated and end", secret: repeated,
+			text: repeated + " / " + repeated + " / tail " + repeated,
+			want: "[REDACTED] / [REDACTED] / tail [REDACTED]"},
+		{name: "overlapping secrets", secret: left, other: right,
+			text: left + "-abcdefghijklmnopqrst", want: "[REDACTED]"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			freshDiagnosticSecrets(t)
+			RegisterDiagnosticSecret(tc.secret)
+			if tc.other != "" {
+				RegisterDiagnosticSecret(tc.other)
+			}
+			if got := RedactDiagnosticText(tc.text); got != tc.want {
+				t.Fatalf("RedactDiagnosticText(%q) = %q, want %q", tc.text, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestRedactDiagnosticTextPreservesLiteralSecretEscapes(t *testing.T) {
+	for _, secret := range []string{`pass\word-0123`, `pass\nword-0123`, `pass\u200bword-0123`, `pass"word-0123`} {
+		t.Run(strconv.Quote(secret), func(t *testing.T) {
+			freshDiagnosticSecrets(t)
+			RegisterDiagnosticSecret(secret)
+			encoded, err := json.Marshal(secret)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, tc := range []struct{ name, text, want string }{
+				{name: "raw", text: "raw " + secret + " tail", want: "raw [REDACTED] tail"},
+				{name: "percent q", text: "q " + strconv.Quote(secret) + " tail", want: "q \"[REDACTED]\" tail"},
+				{name: "JSON", text: "json " + string(encoded) + " tail", want: "json \"[REDACTED]\" tail"},
+			} {
+				t.Run(tc.name, func(t *testing.T) {
+					if got := RedactDiagnosticText(tc.text); got != tc.want {
+						t.Fatalf("RedactDiagnosticText(%q) = %q, want %q", tc.text, got, tc.want)
+					}
+				})
+			}
+		})
+	}
+}
+
+func TestRedactDiagnosticTextTrimsSecretWhitespace(t *testing.T) {
+	for _, tc := range []struct{ name, secret string }{
+		{name: "ASCII space", secret: "abcdefghijkl "},
+		{name: "non-breaking space", secret: "abcdefghijkl\u00a0"},
+		{name: "leading and trailing Unicode whitespace", secret: "\u2003abcdefghijkl\u00a0"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			freshDiagnosticSecrets(t)
+			RegisterDiagnosticSecret(tc.secret)
+			const text = "secret abcdefghijkl rejected"
+			if got, want := RedactDiagnosticText(text), "secret [REDACTED] rejected"; got != want {
+				t.Fatalf("RedactDiagnosticText(%q) = %q, want %q", text, got, want)
+			}
+		})
+	}
+}
+
+func TestRedactDiagnosticTextPreservesLayoutAroundMatch(t *testing.T) {
+	freshDiagnosticSecrets(t)
+	const secret = "supersecret-0123456789"
+	RegisterDiagnosticSecret(secret)
+	for _, tc := range []struct{ name, text, want string }{
+		{name: "newlines and tab", text: "line one:\n" + secret + "\n\tline three",
+			want: "line one:\n[REDACTED]\n\tline three"},
+		{name: "adjacent removed characters", text: "\u200b" + secret + "\u200b",
+			want: "\u200b[REDACTED]\u200b"},
+		{name: "removed characters in mid-text", text: "a\u200b" + secret + "\u200bb",
+			want: "a\u200b[REDACTED]\u200bb"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := RedactDiagnosticText(tc.text); got != tc.want {
+				t.Fatalf("RedactDiagnosticText(%q) = %q, want %q", tc.text, got, tc.want)
+			}
+		})
+	}
+	for _, control := range []struct{ name, value string }{
+		{name: "NUL", value: "\x00"},
+		{name: "zero width space", value: "\u200b"},
+		{name: "byte order mark", value: "\ufeff"},
+		{name: "soft hyphen", value: "\u00ad"},
+	} {
+		for _, quoted := range []bool{false, true} {
+			name := control.name + "/raw"
+			text := "x" + control.value + secret
+			want := "x" + control.value + "[REDACTED]"
+			if quoted {
+				name = control.name + "/percent q"
+				text = strconv.Quote(text)
+				want = strconv.Quote(want)
+			}
+			t.Run(name, func(t *testing.T) {
+				if got := RedactDiagnosticText(text); got != want {
+					t.Fatalf("RedactDiagnosticText(%q) = %q, want %q", text, got, want)
+				}
+			})
+		}
+	}
+}
+
+func TestRedactDiagnosticTextUnescapesJSONAndNestedForms(t *testing.T) {
+	jsonString := func(value string) string {
+		t.Helper()
+		encoded, err := json.Marshal(value)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(encoded)
+	}
+	for _, tc := range []struct{ name, secret, text, want string }{
+		{name: "JSON escaped slash", secret: "path/to/file.txt",
+			text: `{"secret":"path\/to\/file.txt"}`, want: `{"secret":"[REDACTED]"}`},
+		{name: "JSON surrogate pair", secret: "abcdefgh😀",
+			text: `{"secret":"abcdefgh\ud83d\ude00"}`, want: `{"secret":"[REDACTED]"}`},
+		{name: "invalid UTF-8 in percent q", secret: "abcdefgh\xff",
+			text: "q " + strconv.Quote("abcdefgh\xff"), want: `q "[REDACTED]"`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			freshDiagnosticSecrets(t)
+			RegisterDiagnosticSecret(tc.secret)
+			if got := RedactDiagnosticText(tc.text); got != tc.want {
+				t.Fatalf("RedactDiagnosticText(%q) = %q, want %q", tc.text, got, tc.want)
+			}
+		})
+	}
+	for _, secret := range []string{`abc"defgh123`, `abc\defgh123`, "abcdefgh\nijkl"} {
+		t.Run("percent q of JSON/"+strconv.Quote(secret), func(t *testing.T) {
+			freshDiagnosticSecrets(t)
+			RegisterDiagnosticSecret(secret)
+			text := "body " + strconv.Quote(jsonString(secret))
+			want := "body " + strconv.Quote(jsonString("[REDACTED]"))
+			if got := RedactDiagnosticText(text); got != want {
+				t.Fatalf("RedactDiagnosticText(%q) = %q, want %q", text, got, want)
+			}
+		})
+	}
+	t.Run("three encoding layers", func(t *testing.T) {
+		freshDiagnosticSecrets(t)
+		const secret = `abc"defgh123`
+		RegisterDiagnosticSecret(secret)
+		text := strconv.Quote(strconv.Quote(jsonString(secret)))
+		want := strconv.Quote(strconv.Quote(jsonString("[REDACTED]")))
+		if got := RedactDiagnosticText(text); got != want {
+			t.Fatalf("RedactDiagnosticText(%q) = %q, want %q", text, got, want)
+		}
+	})
+}
+
+func TestDiagnosticEscapeByteBoundaries(t *testing.T) {
+	for _, tc := range []struct {
+		text string
+		want []byte
+	}{
+		{text: `\x00`, want: []byte{0x00}},
+		{text: `\x7f`, want: []byte{0x7f}},
+		{text: `\x80`, want: []byte{0x80}},
+		{text: `\xff`, want: []byte{0xff}},
+	} {
+		t.Run(tc.text, func(t *testing.T) {
+			got, size, ok := diagnosticEscape(tc.text)
+			if !ok || size != len(tc.text) || got != string(tc.want) {
+				t.Fatalf("diagnosticEscape(%q) = %q, %d, %t; want %q, %d, true", tc.text, got, size, ok, string(tc.want), len(tc.text))
+			}
+		})
+	}
+	for _, text := range []string{`\x0`, `\xgg`} {
+		if got, size, ok := diagnosticEscape(text); ok || got != "" || size != 0 {
+			t.Errorf("diagnosticEscape(%q) = %q, %d, %t; want no escape", text, got, size, ok)
+		}
+	}
+}
+
+func TestDiagnosticCodeUnitBoundaries(t *testing.T) {
+	for _, tc := range []struct {
+		text       string
+		low, high  uint64
+		want       uint64
+		wantDecode bool
+	}{
+		{text: "d7ff", low: 0xd800, high: 0xdbff},
+		{text: "d800", low: 0xd800, high: 0xdbff, want: 0xd800, wantDecode: true},
+		{text: "dbff", low: 0xd800, high: 0xdbff, want: 0xdbff, wantDecode: true},
+		{text: "dc00", low: 0xd800, high: 0xdbff},
+		{text: "dbff", low: 0xdc00, high: 0xdfff},
+		{text: "dc00", low: 0xdc00, high: 0xdfff, want: 0xdc00, wantDecode: true},
+		{text: "dfff", low: 0xdc00, high: 0xdfff, want: 0xdfff, wantDecode: true},
+		{text: "e000", low: 0xdc00, high: 0xdfff},
+		{text: "10000", low: 0, high: 0xffff},
+	} {
+		t.Run(tc.text, func(t *testing.T) {
+			got, ok := diagnosticCodeUnit(tc.text, tc.low, tc.high)
+			if ok != tc.wantDecode || uint64(got) != tc.want {
+				t.Fatalf("diagnosticCodeUnit(%q, %#x, %#x) = %#x, %t; want %#x, %t", tc.text, tc.low, tc.high, uint64(got), ok, tc.want, tc.wantDecode)
+			}
+		})
+	}
+	for _, tc := range []struct{ text, want string }{
+		{text: `\ud800\udc00`, want: "\U00010000"},
+		{text: `\udbff\udfff`, want: "\U0010ffff"},
+	} {
+		if got, ok := diagnosticSurrogatePair(tc.text); !ok || got != tc.want {
+			t.Errorf("diagnosticSurrogatePair(%q) = %q, %t; want %q, true", tc.text, got, ok, tc.want)
+		}
+	}
+}
+
+func TestRedactDiagnosticTextRedactsSecretsSplitByWhitespaceControls(t *testing.T) {
+	freshDiagnosticSecrets(t)
+	const secret = "abcdefghijklmnop"
+	RegisterDiagnosticSecret(secret)
+	for _, control := range []string{"\n", "\r\n", "\t", "\u0085"} {
+		t.Run(strconv.Quote(control), func(t *testing.T) {
+			text := "abcdefgh" + control + "ijklmnop"
+			if got := RedactDiagnosticText(text); got != "[REDACTED]" {
+				t.Errorf("RedactDiagnosticText(%q) = %q, want the secret redacted", text, got)
+			}
+		})
+	}
+	t.Run("secret CRLF removed from text", func(t *testing.T) {
+		RegisterDiagnosticSecret("UVWXYZabcd\r\nEFGHijkl")
+		const text = "token UVWXYZabcdEFGHijkl rejected"
+		if got, want := RedactDiagnosticText(text), "token [REDACTED] rejected"; got != want {
+			t.Errorf("RedactDiagnosticText(%q) = %q, want %q", text, got, want)
+		}
+	})
+}
+
+func TestRedactDiagnosticTextSecondFormRemovesOnlyWhitespaceControls(t *testing.T) {
+	freshDiagnosticSecrets(t)
+	const secret = "alpha beta-0123456789"
+	RegisterDiagnosticSecret(secret)
+	for _, tc := range []struct{ name, text, want string }{
+		{name: "ordinary spaces without secret", text: "ordinary spaces stay unchanged", want: "ordinary spaces stay unchanged"},
+		{name: "secret with a space", text: "before " + secret + " after", want: "before [REDACTED] after"},
+		{name: "secret only as itself", text: "before alphabeta-0123456789 after", want: "before alphabeta-0123456789 after"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := RedactDiagnosticText(tc.text); got != tc.want {
+				t.Errorf("RedactDiagnosticText(%q) = %q, want %q", tc.text, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestRedactDiagnosticTextRejectsInvalidSurrogatePair(t *testing.T) {
+	freshDiagnosticSecrets(t)
+	RegisterDiagnosticSecret("abcdefgh�")
+	for _, tc := range []struct{ name, text string }{
+		{name: "two low surrogates", text: `json "abcdefgh\udc00\ude00" tail`},
+		{name: "high surrogate followed by non-low", text: `json "abcdefgh\ud800\u0041" tail`},
+		{name: "high surrogate followed by non-surrogate", text: `json "abcdefgh\ud800\ue000" tail`},
+		{name: "non-high surrogate followed by low", text: `json "abcdefgh\u0041\udc00" tail`},
+		{name: "U+D7FF followed by low surrogate", text: `json "abcdefgh\ud7ff\udc00" tail`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := RedactDiagnosticText(tc.text); got != tc.text {
+				t.Errorf("RedactDiagnosticText(%q) = %q, want an invalid surrogate pair left unchanged", tc.text, got)
+			}
+		})
+	}
+}
+
+func TestRedactDiagnosticTextLinearRemovedPrefix(t *testing.T) {
+	if os.Getenv("K0RDENT_LINEAR_TIMING") == "" {
+		t.Skip("K0RDENT_LINEAR_TIMING is not set; run timing checks via make test-linear")
+	}
+	freshDiagnosticSecrets(t)
+	const secret = "supersecret-0123456789"
+	RegisterDiagnosticSecret(secret)
+	input := func(size int) string {
+		return strings.Repeat("\x00", size/8) + secret + strings.Repeat("x", size-size/8-len(secret))
+	}
+	for _, measured := range measureDiagnosticLinearGrowth(t, input) {
+		wantLen := measured.size - len(secret) + len("[REDACTED]")
+		if len(measured.output) != wantLen || strings.Contains(measured.output, secret) || !strings.Contains(measured.output, "[REDACTED]") {
+			t.Errorf("redacted output has length %d, want %d with one marker and no secret", len(measured.output), wantLen)
+		}
+	}
+}
+
+func TestRedactDiagnosticTextNestedEscapesLinear(t *testing.T) {
+	if os.Getenv("K0RDENT_LINEAR_TIMING") == "" {
+		t.Skip("K0RDENT_LINEAR_TIMING is not set; run timing checks via make test-linear")
+	}
+	freshDiagnosticSecrets(t)
+	const secret = "supersecret-0123456789"
+	RegisterDiagnosticSecret(secret)
+	input := func(size int) string {
+		const unit = `\\\\\\\"supersecret-0123456789\\\\\\\" `
+		return strings.Repeat(unit, size/len(unit)+1)[:size]
+	}
+	measurements := measureDiagnosticLinearGrowth(t, input)
+	if allocated := measurements[0].allocated; allocated > 128<<20 {
+		t.Errorf("redaction allocated %d bytes, want at most %d", allocated, 128<<20)
+	}
+	for _, measured := range measurements {
+		if strings.Contains(measured.output, secret) || !strings.Contains(measured.output, "[REDACTED]") {
+			t.Errorf("nested escape output still contains the secret or has no redaction marker")
+		}
+	}
+}
+
+type diagnosticRedactionMeasurement struct {
+	output    string
+	size      int
+	elapsed   time.Duration
+	allocated uint64
+}
+
+func measureDiagnosticLinearGrowth(t *testing.T, input func(int) string) [2]diagnosticRedactionMeasurement {
+	t.Helper()
+	sizes := [2]int{256 << 10, 4 << 20}
+	texts := [2]string{input(sizes[0]), input(sizes[1])}
+	var measurements [2]diagnosticRedactionMeasurement
+	for run := range 3 {
+		for i, size := range sizes {
+			var before, after runtime.MemStats
+			runtime.GC()
+			runtime.ReadMemStats(&before)
+			start := time.Now()
+			got := RedactDiagnosticText(texts[i])
+			elapsed := time.Since(start)
+			runtime.ReadMemStats(&after)
+			if run == 0 || elapsed < measurements[i].elapsed {
+				measurements[i] = diagnosticRedactionMeasurement{
+					output: got, size: size, elapsed: elapsed, allocated: after.TotalAlloc - before.TotalAlloc,
+				}
+			}
+		}
+	}
+	for i, size := range sizes {
+		t.Logf("best redaction of %d bytes took %s with %d bytes allocated",
+			size, measurements[i].elapsed, measurements[i].allocated)
+	}
+	ratio := float64(measurements[1].elapsed) / float64(measurements[0].elapsed)
+	t.Logf("4 MiB / 256 KiB redaction time ratio = %.2f", ratio)
+	if ratio >= 48 {
+		t.Errorf("redaction time grew by %.2fx from 256 KiB to 4 MiB, want under 48x", ratio)
+	}
+	return measurements
+}
+
+func TestRedactDiagnosticTextProperty(t *testing.T) {
+	r := rand.New(rand.NewSource(1))
+	t.Cleanup(ResetDiagnosticSecrets)
+	for i := range 2000 {
+		ResetDiagnosticSecrets()
+		secret := diagnosticPropertySecret(r)
+		RegisterDiagnosticSecret(secret)
+		planted := diagnosticPropertyPlant(t, r, secret)
+		out := RedactDiagnosticText(planted.text)
+		assertDiagnosticPropertyNoLeak(t, i, secret, planted, out)
+	}
+}
+
+type diagnosticPropertyCase struct {
+	text, prefix, suffix string
+	opener, closer       string
+	trailing             string
+	encode               func(string) string
+	raw                  bool
+}
+
+func assertDiagnosticPropertyNoLeak(t *testing.T, i int, secret string, planted diagnosticPropertyCase, out string) {
+	t.Helper()
+	assertDiagnosticPropertyEdgesAbsent(t, i, secret, planted, out)
+	outputForms := diagnosticPropertyEncodedForms(out)
+	secretRunes := []rune(secret)
+	for start := 0; start+8 <= len(secretRunes); start++ {
+		assertDiagnosticPropertyWindowAbsent(t, i, secret, planted.text, planted.prefix+planted.opener+planted.closer+planted.suffix, out, outputForms, string(secretRunes[start:start+8]))
+	}
+	if planted.raw {
+		for start := max(0, len(secret)-4); start < len(secret); start++ {
+			window := secret[start:] + planted.suffix[:1]
+			assertDiagnosticPropertyWindowAbsent(t, i, secret, planted.text, planted.prefix+planted.opener+planted.closer+planted.suffix, out, outputForms, window)
+		}
+	}
+}
+
+func assertDiagnosticPropertyEdgesAbsent(t *testing.T, i int, secret string, planted diagnosticPropertyCase, out string) {
+	t.Helper()
+	surrounding := planted.prefix + planted.opener + planted.closer + planted.suffix
+	edgesOut := strings.ReplaceAll(out, "[REDACTED]", "")
+	secretRunes := []rune(secret)
+	for width := 1; width <= 4 && width <= len(secretRunes); width++ {
+		head := string(secretRunes[:width])
+		encodedHead := planted.encode(head)
+		headProbe := planted.opener + diagnosticPropertyContent(encodedHead, planted)
+		if strings.Contains(edgesOut, headProbe) && !strings.Contains(surrounding, headProbe) {
+			t.Fatalf("case %d leaves head %q from the secret visible: secret=%q text=%q out=%q",
+				i, head, secret, planted.text, out)
+		}
+		tail := string(secretRunes[len(secretRunes)-width:]) + planted.trailing
+		encodedTail := planted.encode(tail)
+		tailProbe := diagnosticPropertyContent(encodedTail, planted) + planted.closer
+		if strings.Contains(edgesOut, tailProbe) && !strings.Contains(surrounding, tailProbe) {
+			t.Fatalf("case %d leaves tail %q from the secret visible: secret=%q text=%q out=%q",
+				i, tail, secret, planted.text, out)
+		}
+	}
+}
+
+func TestRedactDiagnosticTextRegisteredSecretAgainstProse(t *testing.T) {
+	freshDiagnosticSecrets(t)
+	const secret = "abcdefgh ijklmnop"
+	RegisterDiagnosticSecret(secret)
+	for _, tc := range []struct{ name, text, want string }{
+		{name: "Bearer", text: "Bearer " + secret + " rejected", want: "Bearer [REDACTED] rejected"},
+		{name: "backslash", text: `\` + secret + " rejected", want: `\[REDACTED] rejected`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := RedactDiagnosticText(tc.text); got != tc.want {
+				t.Errorf("RedactDiagnosticText(%q) = %q, want %q", tc.text, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestRedactDiagnosticTextBearerShapedSecretAgainstProse(t *testing.T) {
+	freshDiagnosticSecrets(t)
+	secret := strings.Join([]string{"abcdefghijklmnop", "0123456789"}, "-")
+	RegisterDiagnosticSecret(secret)
+	for _, form := range diagnosticPropertyForms(t) {
+		t.Run(form.name, func(t *testing.T) {
+			opener, closer := diagnosticPropertyDelimiters(form.encode)
+			planted := diagnosticPropertyCase{
+				text:   "Bearer " + form.encode(secret) + " rejected",
+				prefix: "Bearer ", suffix: " rejected", opener: opener, closer: closer,
+				encode: form.encode, raw: form.raw,
+			}
+			out := RedactDiagnosticText(planted.text)
+			assertDiagnosticPropertyNoLeak(t, 0, secret, planted, out)
+		})
+	}
+}
+
+func assertDiagnosticPropertyWindowAbsent(t *testing.T, i int, secret, text, surrounding, out string,
+	outputForms map[string]string, window string,
+) {
+	t.Helper()
+	surroundingForms := diagnosticPropertyEncodedForms(surrounding)
+	for outputName, form := range outputForms {
+		if strings.Contains(form, window) && !strings.Contains(surroundingForms[outputName], window) {
+			t.Fatalf("case %d leaves %q from the secret visible in %s: secret=%q text=%q out=%q",
+				i, window, outputName, secret, text, out)
+		}
+	}
+	for probeName, probe := range diagnosticPropertyEncodedForms(window) {
+		if strings.Contains(out, probe) && !strings.Contains(surrounding, probe) {
+			t.Fatalf("case %d leaves %q from the secret visible through %s: secret=%q text=%q out=%q",
+				i, window, probeName, secret, text, out)
+		}
+	}
+}
+
+func diagnosticPropertyContent(encoded string, planted diagnosticPropertyCase) string {
+	return encoded[len(planted.opener) : len(encoded)-len(planted.closer)]
+}
+
+func diagnosticPropertyEncodedForms(value string) map[string]string {
+	quoted := strconv.Quote(value)
+	encoded, _ := json.Marshal(value)
+	return map[string]string{
+		"raw":           value,
+		"strconv.Quote": quoted[1 : len(quoted)-1],
+		"json.Marshal":  string(encoded[1 : len(encoded)-1]),
+	}
+}
+
+func diagnosticPropertySecret(r *rand.Rand) string {
+	const alphabet = `abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_./+=é日\"`
+	runes := []rune(alphabet)
+	var b strings.Builder
+	for range 8 + r.Intn(30) {
+		b.WriteRune(runes[r.Intn(len(runes))])
+	}
+	return b.String()
+}
+
+func diagnosticPropertyPlant(t *testing.T, r *rand.Rand, secret string) diagnosticPropertyCase {
+	t.Helper()
+	noise := []string{"\x00", "\u200b", "\ufeff", "\u00ad", "\t", "\n", "\r\n", "\x1b"}
+	prose := []string{"error: ", "the request failed ", "é", "日本", "\\", "\\\\", "\"", "Bearer ", `\"`, "x", " ", "\u2028"}
+	var b strings.Builder
+	trailing := ""
+	for _, char := range secret {
+		b.WriteRune(char)
+		trailing = ""
+		if r.Intn(4) == 0 {
+			trailing = noise[r.Intn(len(noise))]
+			b.WriteString(trailing)
+		}
+	}
+	planted := b.String()
+	encode, raw := diagnosticPropertyEncoding(t, r)
+	text := encode(planted)
+	opener, closer := diagnosticPropertyDelimiters(encode)
+	prefix := diagnosticPropertyProse(r, prose)
+	suffix := diagnosticPropertyProse(r, prose)
+	return diagnosticPropertyCase{
+		text: prefix + text + suffix, prefix: prefix, suffix: suffix,
+		opener: opener, closer: closer, trailing: trailing, encode: encode, raw: raw,
+	}
+}
+
+func diagnosticPropertyEncoding(t *testing.T, r *rand.Rand) (func(string) string, bool) {
+	t.Helper()
+	forms := diagnosticPropertyForms(t)
+	form := forms[r.Intn(len(forms))]
+	return form.encode, form.raw
+}
+
+func diagnosticPropertyDelimiters(encode func(string) string) (string, string) {
+	empty, sample := encode(""), encode("x")
+	openerLength := 0
+	for openerLength < len(empty) && openerLength < len(sample) && empty[openerLength] == sample[openerLength] {
+		openerLength++
+	}
+	return empty[:openerLength], empty[openerLength:]
+}
+
+type diagnosticPropertyForm struct {
+	name   string
+	encode func(string) string
+	raw    bool
+}
+
+func diagnosticPropertyForms(t *testing.T) []diagnosticPropertyForm {
+	t.Helper()
+	jsonEncode := func(value string) string {
+		encoded, err := json.Marshal(value)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(encoded)
+	}
+	return []diagnosticPropertyForm{
+		{name: "raw", encode: func(value string) string { return value }, raw: true},
+		{name: "quoted", encode: strconv.Quote},
+		{name: "quoted ASCII", encode: func(value string) string { return fmt.Sprintf("%+q", value) }},
+		{name: "JSON", encode: jsonEncode},
+		{name: "nested JSON", encode: func(value string) string { return strconv.Quote(jsonEncode(value)) }},
+		{name: "JSON escaped slash", encode: func(value string) string {
+			return strings.ReplaceAll(jsonEncode(value), "/", `\/`)
+		}},
+	}
+}
+
+func diagnosticPropertyProse(r *rand.Rand, prose []string) string {
+	var b strings.Builder
+	for range 1 + r.Intn(5) {
+		b.WriteString(prose[r.Intn(len(prose))])
+	}
+	return b.String()
+}
+
+func TestRedactDiagnosticTextRejectsUnsafeShortcuts(t *testing.T) {
+	freshDiagnosticSecrets(t)
+	RegisterDiagnosticSecret("        a")
+	if got, want := RedactDiagnosticText("        a / alpha / a"), "[REDACTED] / alpha / a"; got != want {
+		t.Errorf("spaces plus one letter redacted to %q, want %q", got, want)
+	}
+	RegisterDiagnosticSecret("short7")
+	if got := RedactDiagnosticText("short7"); got != "short7" {
+		t.Errorf("short secret was redacted: %q", got)
+	}
+	RegisterDiagnosticSecret("       \n")
+	if got := RedactDiagnosticText("line one\nline two"); got != "line one\nline two" {
+		t.Errorf("whitespace-only secret changed layout: %q", got)
+	}
+}
+
+func TestRedactDiagnosticBearerRequiresAToken(t *testing.T) {
+	const text = "the bearer token must survive; The bearer of this request; " +
+		"Bearer abcdefghijklmno; Bearer abcdefghijklmnop"
+	const want = "the bearer token must survive; The bearer of this request; " +
+		"Bearer abcdefghijklmno; Bearer [REDACTED]"
+	if got := RedactDiagnosticBearer(text); got != want {
+		t.Fatalf("RedactDiagnosticBearer() = %q, want %q", got, want)
 	}
 }

@@ -459,26 +459,16 @@ func (a auditSystem) acceptProviderFinding(rule, position string) bool {
 	return lineNumber <= len(lines) && strings.TrimSpace(lines[lineNumber-1]) == expected
 }
 
-const panicOnError = "panic(err)"
-
 var providerLintExceptions = map[string]string{
 	"AT004 internal/acceptance/plan_fake_test.go:36:58":        "writeFile(t, filepath.Join(dir, \"main.tf\"), fmt.Sprintf(`terraform {",
 	"AT004 internal/provider/apierr.go:83:37":                  "redactDiagnosticText(fmt.Sprintf(\"The platform answered %s, content type %s, which this provider \"+",
 	"AT004 internal/provider/cluster_create_timeout.go:30:4":   "\"`keep`, the create returns an error and Terraform taints the cluster. With `keep`, the provider \" +",
-	"AT004 internal/provider/cluster_upgrade.go:723:5":         "\"cluster stays `updating` until the platform's reconciler settles it, so this provider \"+",
+	"AT004 internal/provider/cluster_upgrade.go:708:5":         "\"cluster stays `updating` until the platform's reconciler settles it, so this provider \"+",
 	"AT004 internal/provider/provider.go:93:45":                "\"project lives in. `\" + globalRegion + \"` is the control-plane tier, which the provider \" +",
-	"AT004 internal/provider/resource_instance_group.go:105:4": "\"Kubernetes control plane.\\n\\nRequires `region` and `project`, on the provider \" +",
+	"AT004 internal/provider/resource_instance_group.go:106:4": "\"Kubernetes control plane.\\n\\nRequires `region` and `project`, on the provider \" +",
 	"AT004 internal/provider/resource_project.go:105:5":        "\"Unique inside its organization. Omit it and the provider \" +",
 	"AT004 internal/provider/resource_project.go:131:6":        "\"`hosts_projects`. A project's region can't change, so changing this, or the provider \" +",
-	"R009 internal/provider/busy_conflict.go:68:3":             "panic(fmt.Sprintf(\"%s is not decided as waiting out an unsettled 409\", operation))",
-	"R009 internal/provider/transport.go:50:3":                 "panic(\"the client has no operation \" + id)",
-	"R009 internal/tools/fakeapi/churn_test.go:17:4":           panicOnError,
-	"R009 internal/tools/fakeapi/main.go:1514:3":               "panic(\"the fake refuses to settle a cluster failed from active under the same execution\")",
-	"R009 internal/tools/fakeapi/projects.go:185:3":            panicOnError,
-	"R009 internal/tools/fakeapi/run_guard_test.go:61:3":       panicOnError,
-	"R009 internal/tools/fakeapi/serviceaccounts.go:525:3":     panicOnError,
-	"R009 internal/tools/fakeapi/webhooks.go:330:3":            panicOnError,
-	"R009 internal/tools/fakeapi/webhooks.go:338:3":            panicOnError,
+	"R009 internal/provider/busy_conflict.go:66:3":             "panic(fmt.Sprintf(\"%s is not decided as waiting out an unsettled 409\", operation))",
 }
 
 func (a auditSystem) examplesLint(args []string) (int, error) {

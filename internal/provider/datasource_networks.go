@@ -8,6 +8,8 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/datasource/schema"
 	"github.com/hashicorp/terraform-plugin-framework/schema/validator"
 	"github.com/hashicorp/terraform-plugin-framework/types"
+
+	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent/network"
 )
 
 var (
@@ -61,6 +63,20 @@ type subnetSummaryModel struct {
 	State        types.String `tfsdk:"state"`
 	ClusterID    types.String `tfsdk:"cluster_id"`
 	SelfLink     types.String `tfsdk:"self_link"`
+}
+
+func subnetSummary(s network.Subnet) subnetSummaryModel {
+	return subnetSummaryModel{
+		ID:           types.StringValue(deref(s.Id)),
+		DisplayName:  stringOrNull(s.DisplayName),
+		CIDR:         stringOrNull(s.Cidr),
+		Gateway:      stringOrNull(s.Gateway),
+		PrefixLength: types.Int64Value(s.PrefixLength),
+		AddressPool:  stringOrNull(s.AddressPool),
+		State:        enumOrNull(s.State),
+		ClusterID:    stringOrNull(s.ClusterId),
+		SelfLink:     stringOrNull(s.SelfLink),
+	}
 }
 
 type subnetsModel struct {
@@ -148,44 +164,36 @@ func (d *networksDataSource) Read(ctx context.Context, req datasource.ReadReques
 		return
 	}
 
-	onlyTenant := data.OnlyTenantOwned.ValueBool()
 	filter, diags := readObjectFilter(ctx, data.Tags, data.DisplayNameRegex, data.State)
 	resp.Diagnostics.Append(diags...)
 	if resp.Diagnostics.HasError() {
+		return
+	}
+	networks, err := network.SelectCatalogByID(networks, data.OnlyTenantOwned.ValueBool())
+	if err != nil {
+		resp.Diagnostics.AddError("A network in this project could not be read", redactDiagnosticText(networkCatalogError(err).Error()))
 		return
 	}
 
 	data.Region = types.StringValue(target.region)
 	data.Project = types.StringValue(target.project)
 	data.Networks = []networkSummaryModel{}
-	for _, n := range networks {
-		view, err := networkViewOf(n)
-		if err != nil {
-			resp.Diagnostics.AddError("A network in this project could not be read", redactDiagnosticText(err.Error()))
-			return
-		}
-		if onlyTenant && view.clusterID != nil {
-			continue
-		}
-		tags := tagAnswerOf(view.tags)
-		if !filter.keeps(filterSubject{tags: tags.tags, displayName: view.displayName, state: view.state}) {
+	for _, view := range networks {
+		tags := tagAnswerOf(view.Tags)
+		if !filter.keeps(filterSubject{tags: tags.tags, displayName: view.DisplayName, state: view.State}) {
 			continue
 		}
 		data.Networks = append(data.Networks, networkSummaryModel{
-			ID:          types.StringValue(view.id),
-			Type:        types.StringValue(view.kind),
-			DisplayName: stringOrNull(view.displayName),
+			ID:          types.StringValue(view.ID),
+			Type:        types.StringValue(view.Type),
+			DisplayName: stringOrNull(view.DisplayName),
 			Tags:        tags.forList(),
-			State:       textOrNull(&view.state),
-			VPC:         stringOrNull(view.vpc),
-			ClusterID:   stringOrNull(view.clusterID),
-			SelfLink:    stringOrNull(view.selfLink),
+			State:       textOrNull(&view.State),
+			VPC:         stringOrNull(view.VPC),
+			ClusterID:   stringOrNull(view.ClusterID),
+			SelfLink:    stringOrNull(view.SelfLink),
 		})
 	}
-
-	sort.SliceStable(data.Networks, func(i, j int) bool {
-		return data.Networks[i].ID.ValueString() < data.Networks[j].ID.ValueString()
-	})
 
 	list, diags := listedIDs(ctx, data.Networks, func(n networkSummaryModel) types.String { return n.ID })
 	resp.Diagnostics.Append(diags...)
@@ -286,18 +294,9 @@ func (d *subnetsDataSource) Read(ctx context.Context, req datasource.ReadRequest
 		if !filter.keeps(filterSubject{tags: tags.tags, displayName: s.DisplayName, state: stateString(s.State)}) {
 			continue
 		}
-		data.Subnets = append(data.Subnets, subnetSummaryModel{
-			ID:           types.StringValue(deref(s.Id)),
-			DisplayName:  stringOrNull(s.DisplayName),
-			Tags:         tags.forList(),
-			CIDR:         stringOrNull(s.Cidr),
-			Gateway:      stringOrNull(s.Gateway),
-			PrefixLength: types.Int64Value(int64(s.PrefixLength)),
-			AddressPool:  stringOrNull(s.AddressPool),
-			State:        enumOrNull(s.State),
-			ClusterID:    stringOrNull(s.ClusterId),
-			SelfLink:     stringOrNull(s.SelfLink),
-		})
+		entry := subnetSummary(s)
+		entry.Tags = tags.forList()
+		data.Subnets = append(data.Subnets, entry)
 	}
 
 	sort.SliceStable(data.Subnets, func(i, j int) bool {

@@ -11,6 +11,10 @@ import (
 	"github.com/hashicorp/terraform-plugin-log/tflog"
 
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent"
+	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent/cluster"
+	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent/filestore"
+	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent/instancegroup"
+	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent/securitygroup"
 )
 
 type projectRow struct {
@@ -36,35 +40,32 @@ func collection[T any](kind string, list func(context.Context, *Meta, clusterTar
 }
 
 var projectCollections = []projectCollection{
-	collection(nameCluster, listClusters, func(c k0rdent.Cluster) projectRow {
+	collection(nameCluster, listClusters, func(c cluster.Observation) projectRow {
 		return projectRow{id: c.Id, state: stateString(c.State), uid: uidOf(c.Uid)}
 	}),
-	collection("instance group", listInstanceGroups, func(g k0rdent.InstanceGroup) projectRow {
+	collection("instance group", listInstanceGroups, func(g instancegroup.Group) projectRow {
 		return projectRow{id: g.Id, state: stateString(g.State), uid: uidOf(g.Uid)}
 	}),
-	collection("VPC", func(ctx context.Context, meta *Meta, target clusterTarget, diags *diag.Diagnostics) ([]k0rdent.VPC, bool) {
-		return listVPCs(ctx, meta, target, k0rdent.ListVPCsParams{}, diags)
-	}, func(v k0rdent.VPC) projectRow {
+	collection("VPC", listVPCs, func(v k0rdent.VPC) projectRow {
 		// The contract: "there is no tenant create/PATCH/DELETE for a VPC".
 		return projectRow{id: v.Id, state: stateString(v.State), uid: uidOf(v.Uid), owned: true,
 			owner: uidOf(v.OwnerId), ownerKind: strings.ReplaceAll(stateString(v.OwnerKind), "_", " ")}
 	}),
-	collection(nameNetwork, listNetworks, func(n k0rdent.Network) projectRow {
-		v, err := networkViewOf(n)
-		if err != nil {
+	collection(nameNetwork, listNetworks, func(v catalogNetwork) projectRow {
+		if v.Err != nil {
 			return projectRow{id: "(unreadable)"}
 		}
-		owner := deref(v.clusterID)
-		return projectRow{id: v.id, state: v.state, uid: v.uid, owned: owner != "", owner: owner, ownerKind: nameCluster}
+		owner := deref(v.ClusterID)
+		return projectRow{id: v.ID, state: v.State, uid: uidOf(v.UID), owned: owner != "", owner: owner, ownerKind: nameCluster}
 	}),
-	collection("security group", func(ctx context.Context, meta *Meta, target clusterTarget, diags *diag.Diagnostics) ([]k0rdent.SecurityGroup, bool) {
+	collection("security group", func(ctx context.Context, meta *Meta, target clusterTarget, diags *diag.Diagnostics) ([]securitygroup.Group, bool) {
 		return listSecurityGroups(ctx, meta, target, k0rdent.ListSecurityGroupsParams{}, diags)
-	}, func(g k0rdent.SecurityGroup) projectRow {
+	}, func(g securitygroup.Group) projectRow {
 		kind := stateString(g.OwnerKind)
 		return projectRow{id: g.Id, state: stateString(g.State), owned: kind != "",
 			owner: uidOf(g.OwnerId), ownerKind: strings.ToUpper(kind)}
 	}),
-	collection("file store", listFileStores, func(f k0rdent.FileStore) projectRow {
+	collection("file store", listFileStores, func(f filestore.FileStore) projectRow {
 		return projectRow{id: f.Id, state: stateString(f.State)}
 	}),
 }
@@ -174,7 +175,7 @@ func projectDeleteRegions(ctx context.Context, meta *Meta, region string) ([]str
 	if err != nil {
 		return nil, []string{fmt.Sprintf("regions: %v", err)}
 	}
-	regions := projectRegionIDs(rows)
+	regions := rows.ProjectRegionIDs()
 	if len(regions) == 0 {
 		return regions, []string{"regions: none of the listed regions can hold projects"}
 	}

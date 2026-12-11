@@ -13,6 +13,7 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/types"
 
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent"
+	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent/filestore"
 )
 
 type grantStatus struct {
@@ -87,18 +88,18 @@ func judgeGrants(report grantReport, configured []string, refused refusedResends
 	var v grantVerdicts
 	for _, ref := range report.sortedRefs() {
 		cs := report[ref]
-		if !wanted[ref] || cs.state != string(k0rdent.FileStoreConsumerStatusStateFailed) {
+		if !wanted[ref] {
 			continue
 		}
-		switch cs.reason {
-		case string(k0rdent.FileStoreConsumerStateReasonGROUPMEMBERSHIPDRIFTED):
+		switch filestore.GrantFailureOf(cs.state, cs.reason) {
+		case filestore.GrantNoLongerGrantable:
+			v.ungrantable = append(v.ungrantable, ref)
+		case filestore.GrantMembershipDrifted:
 			if seen, ok := refused[ref]; ok && seen == cs.addressKey() {
 				v.held = append(v.held, ref)
 				continue
 			}
 			v.resend = append(v.resend, ref)
-		case string(k0rdent.FileStoreConsumerStateReasonGROUPNOLONGERGRANTABLE):
-			v.ungrantable = append(v.ungrantable, ref)
 		}
 	}
 	return v
@@ -139,8 +140,12 @@ func (v grantVerdicts) planDiagnostics(replacing bool) diag.Diagnostics {
 }
 
 func (v grantVerdicts) ungrantableErrors() diag.Diagnostics {
+	return ungrantableGroupErrors(v.ungrantable)
+}
+
+func ungrantableGroupErrors(refs []string) diag.Diagnostics {
 	var diags diag.Diagnostics
-	for _, ref := range v.ungrantable {
+	for _, ref := range refs {
 		diags.AddAttributeError(path.Root("consumers").AtMapKey(ref), ungrantableSummary,
 			ungrantableReason(ref)+" Sending the entry again would resolve whatever group the id names "+
 				"now, so nothing is sent. Remove the entry, or point it at the group that should hold the access.")
@@ -221,15 +226,13 @@ func warnOnConsumerFailures(ctx context.Context, m fileStoreModel, diags *diag.D
 }
 
 func (r grantReport) failureWarnings() diag.Diagnostics {
-	const drifted = string(k0rdent.FileStoreConsumerStateReasonGROUPMEMBERSHIPDRIFTED)
-
 	var diags diag.Diagnostics
 	for _, ref := range r.sortedRefs() {
 		cs := r[ref]
-		if cs.state != string(k0rdent.FileStoreConsumerStatusStateFailed) {
+		switch filestore.GrantFailureOf(cs.state, cs.reason) {
+		case filestore.GrantHasNotFailed:
 			continue
-		}
-		if cs.reason == drifted {
+		case filestore.GrantMembershipDrifted:
 			diags.AddWarning(
 				"A consumer's instance group no longer matches its grant",
 				fmt.Sprintf("The grant for %q still covers the machines it was written against and "+
@@ -237,45 +240,39 @@ func (r grantReport) failureWarnings() diag.Diagnostics {
 					"The next plan proposes sending the entry again, which asks the platform to "+
 					"resolve and grant the group again.", ref),
 			)
-			continue
+		default:
+			diags.AddWarning(
+				"A consumer's grant did not settle",
+				redactDiagnosticText(fmt.Sprintf("The grant for %q is `failed`%s. The store itself is usable; this consumer "+
+					"cannot mount it.", ref,
+					stateDetail(nil, cs.reason))),
+			)
 		}
-		diags.AddWarning(
-			"A consumer's grant did not settle",
-			redactDiagnosticText(fmt.Sprintf("The grant for %q is `failed`%s. The store itself is usable; this consumer "+
-				"cannot mount it.", ref,
-				stateDetail(nil, cs.reason))),
-		)
 	}
 	return diags
 }
 
-func consumersRequest(in []keyedConsumer) *[]k0rdent.Consumer {
-	if in == nil {
+func plannedConsumers(consumers []keyedConsumer) filestore.ConsumerRequests {
+	if consumers == nil {
 		return nil
 	}
-	out := make([]k0rdent.Consumer, 0, len(in))
-	for _, c := range in {
-		entry := k0rdent.Consumer{
-			Ref:       c.ref,
-			MountPath: optionalString(c.MountPath),
-		}
-		if t := optionalString(c.Type); t != nil {
-			kind := k0rdent.ConsumerType(*t)
-			entry.Type = &kind
-		}
-		if lvl := optionalString(c.AccessLevel); lvl != nil {
-			level := k0rdent.ConsumerAccessLevel(*lvl)
-			entry.AccessLevel = &level
+	requests := make(filestore.ConsumerRequests, len(consumers))
+	for i, c := range consumers {
+		requests[i] = filestore.ConsumerRequest{
+			Ref:         c.ref,
+			Type:        (*k0rdent.ConsumerType)(optionalString(c.Type)),
+			AccessLevel: (*k0rdent.ConsumerAccessLevel)(optionalString(c.AccessLevel)),
+			MountPath:   optionalString(c.MountPath),
 		}
 		if c.Network != nil {
-			entry.Network = zeroPtr(entry.Network)
-			entry.Network.Type = k0rdent.ConsumerNetworkType(c.Network.Type.ValueString())
-			entry.Network.MacAddress = optionalString(c.Network.MacAddress)
-			entry.Network.Guid = optionalString(c.Network.GUID)
+			requests[i].Network = &filestore.ConsumerNetwork{
+				Type:       k0rdent.ConsumerNetworkType(c.Network.Type.ValueString()),
+				MACAddress: optionalString(c.Network.MacAddress),
+				GUID:       optionalString(c.Network.GUID),
+			}
 		}
-		out = append(out, entry)
 	}
-	return &out
+	return requests
 }
 
 func warnOnDestroyingABoundStore(ctx context.Context, state fileStoreModel, diags *diag.Diagnostics) {
@@ -290,10 +287,10 @@ func (r grantReport) destroyWarning(storeID string) diag.Diagnostics {
 		if len(cs.addresses) > 0 {
 			line = fmt.Sprintf("%s (%s)", ref, strings.Join(cs.addresses, ", "))
 		}
-		switch grantEnforced(cs) {
-		case grantIsEnforced:
+		switch filestore.GrantEnforcementOf(cs.state, cs.reason, len(cs.addresses) > 0) {
+		case filestore.GrantEnforced:
 			held = append(held, line)
-		case grantMayBeEnforced:
+		case filestore.GrantMayBeEnforced:
 			maybe = append(maybe, line)
 		}
 	}
@@ -322,37 +319,4 @@ func (r grantReport) destroyWarning(storeID string) diag.Diagnostics {
 	var diags diag.Diagnostics
 	diags.AddWarning(redactDiagnosticText(summary), redactDiagnosticText(b.String()))
 	return diags
-}
-
-type grantEnforcement int
-
-const (
-	grantNotEnforced grantEnforcement = iota
-	grantIsEnforced
-	grantMayBeEnforced
-)
-
-func grantEnforced(cs grantStatus) grantEnforcement {
-	hasAddresses := len(cs.addresses) > 0
-	switch cs.state {
-	case string(k0rdent.FileStoreConsumerStatusStateActive):
-		return grantIsEnforced
-	case string(k0rdent.FileStoreConsumerStatusStateCreating):
-		if hasAddresses {
-			return grantMayBeEnforced
-		}
-	// A drift report never changes a grant, so `failed` with addresses is still enforced.
-	case string(k0rdent.FileStoreConsumerStatusStateFailed):
-		switch cs.reason {
-		case string(k0rdent.FileStoreConsumerStateReasonGROUPMEMBERSHIPDRIFTED),
-			string(k0rdent.FileStoreConsumerStateReasonGROUPNOLONGERGRANTABLE),
-			string(k0rdent.FileStoreConsumerStateReasonGROUPMEMBERSETEMPTY),
-			string(k0rdent.FileStoreConsumerStateReasonGROUPNOREADYHOSTS),
-			string(k0rdent.FileStoreConsumerStateReasonNETWORKMATCHEDNOINTERFACE):
-			if hasAddresses {
-				return grantIsEnforced
-			}
-		}
-	}
-	return grantNotEnforced
 }

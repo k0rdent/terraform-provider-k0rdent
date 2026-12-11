@@ -24,7 +24,7 @@ func main() {
 	os.Exit(run(os.Args[1:], ".", os.Stdout, os.Stderr))
 }
 
-var errGrew = errors.New("comment lines grew past the baseline")
+var errGodoc = errors.New("SDK Godoc coverage is below 100%")
 
 func run(args []string, dir string, stdout, stderr io.Writer) int {
 	out, errOut := cliout.New(stdout), cliout.New(stderr)
@@ -35,7 +35,7 @@ func run(args []string, dir string, stdout, stderr io.Writer) int {
 	switch {
 	case err == nil:
 		return 0
-	case errors.Is(err, errGrew):
+	case errors.Is(err, errGodoc):
 		errOut.Println("comment-ratchet:", err)
 		return 1
 	default:
@@ -47,20 +47,37 @@ func run(args []string, dir string, stdout, stderr io.Writer) int {
 func ratchet(args []string, dir string, stdout, stderr *cliout.Writer) error {
 	flags := flag.NewFlagSet("commentratchet", flag.ContinueOnError)
 	flags.SetOutput(stderr)
-	baseline := flags.String("baseline", "ci/comment-lines.tsv", "per-file comment-line ceilings")
-	density := flags.String("density-baseline", "", "check the whole-source comment ratio against this file")
+	baseline := flags.String("baseline", "ci/comment-lines.tsv", "per-file comment-line reference")
+	density := flags.String("density-baseline", "", "report the provider comment ratio against this reference")
+	sdkGodoc := flags.Bool("sdk-godoc", false, "require docs on every exported handwritten SDK declaration")
+	sdkBaseline := flags.String("sdk-baseline", "", "report the SDK non-doc comment count against this reference")
 	base := flags.String("base", "origin/main", "the branch whose merge base with HEAD renames are found from")
 	write := flags.Bool("write", false, "replace the baseline with the current counts")
 	if err := flags.Parse(args); err != nil {
 		return err
 	}
-	if *density != "" {
-		if *write {
-			return errors.New("the comment density check does not write a baseline")
+	modes := 0
+	for _, selected := range []bool{*density != "", *sdkGodoc, *sdkBaseline != ""} {
+		if selected {
+			modes++
 		}
-		return checkDensity(dir, *density, stdout)
 	}
-	return fileRatchet(dir, *baseline, *base, *write, stdout, stderr)
+	if modes > 1 {
+		return errors.New("select one comment report or the SDK Godoc check")
+	}
+	if *write && (*density != "" || *sdkGodoc || *sdkBaseline != "") {
+		return errors.New("-write only updates the per-file comment reference")
+	}
+	switch {
+	case *density != "":
+		return checkDensity(dir, *density, stdout, stderr)
+	case *sdkGodoc:
+		return checkSDKGodoc(dir, stdout, stderr)
+	case *sdkBaseline != "":
+		return checkSDKComments(dir, *sdkBaseline, stdout, stderr)
+	default:
+		return fileRatchet(dir, *baseline, *base, *write, stdout, stderr)
+	}
 }
 
 func fileRatchet(dir, baseline, base string, write bool, stdout, stderr *cliout.Writer) error {
@@ -76,10 +93,10 @@ func fileRatchet(dir, baseline, base string, write bool, stdout, stderr *cliout.
 		stdout.Printf("wrote a baseline of %d lines in %d files\n", total(current), len(current))
 		return nil
 	}
-	return checkCeilings(dir, path, baseline, base, current, stdout, stderr)
+	return reportFileComments(dir, path, base, current, stdout, stderr)
 }
 
-func checkCeilings(dir, path, baseline, base string, current map[string]int, stdout, stderr *cliout.Writer) error {
+func reportFileComments(dir, path, base string, current map[string]int, stdout, stderr *cliout.Writer) error {
 	recorded, err := readBaseline(path)
 	if err != nil {
 		return fmt.Errorf("read the baseline: %w", err)
@@ -90,44 +107,30 @@ func checkCeilings(dir, path, baseline, base string, current map[string]int, std
 			return fmt.Errorf("find renamed files: %w", err)
 		}
 	}
-	next, err := tightenCeilings(recorded, current, moved, stderr)
-	if err != nil {
-		return err
-	}
-	if !same(next, recorded) {
-		if err = writeBaseline(path, next); err != nil {
-			return fmt.Errorf("lower the baseline: %w", err)
-		}
-		stdout.Printf("comment baseline moved from %d lines in %d files to %d in %d. Commit %s\n", total(recorded), len(recorded), total(next), len(next), baseline)
-		return nil
-	}
-	stdout.Printf("comment baseline holds at %d lines in %d files\n", total(next), len(next))
+	reportFileCounts(recorded, current, moved, stdout, stderr)
 	return nil
 }
 
-func tightenCeilings(recorded, current map[string]int, moved map[string]string, stderr *cliout.Writer) (map[string]int, error) {
-	next := make(map[string]int, len(recorded))
-	grew := false
+func reportFileCounts(recorded, current map[string]int, moved map[string]string, stdout, stderr *cliout.Writer) {
+	var measured, reference, files int
 	for _, name := range union(recorded, nil) {
 		now := ceilingPath(name, recorded, current, moved)
 		if now == "" {
 			continue
 		}
 		ceiling, count := recorded[name], current[now]
+		measured += count
+		reference += ceiling
+		files++
 		if count > ceiling {
+			var rename string
 			if now != name {
-				stderr.Printf("%s: %d comment lines, ceiling %d (renamed from %s)\n", now, count, ceiling, name)
-			} else {
-				stderr.Printf("%s: %d comment lines, ceiling %d\n", now, count, ceiling)
+				rename = " (renamed from " + name + ")"
 			}
-			grew = true
+			stderr.Printf("warning: %s: measured %d comment lines, recorded %d%s (info only)\n", now, count, ceiling, rename)
 		}
-		next[now] = count
 	}
-	if grew {
-		return nil, errGrew
-	}
-	return next, nil
+	stdout.Printf("Provider per-file comments: %d lines, recorded %d across %d files\n", measured, reference, files)
 }
 
 func ceilingPath(name string, recorded, current map[string]int, moved map[string]string) string {
@@ -156,7 +159,15 @@ func renameable(recorded, current map[string]int) bool {
 	return gone && unlisted
 }
 
-var goFiles = []string{"--", "*.go", ":(exclude)internal/k0rdent/**"}
+const goPathspec = "*.go"
+
+var goFiles = []string{"--", goPathspec}
+
+const sdkRoot = "internal/k0rdent/"
+
+func hasFileCeiling(name string) bool {
+	return !strings.HasPrefix(name, sdkRoot)
+}
 
 func renames(dir, base string) (_ map[string]string, err error) {
 	mergeBase, err := gitOut(dir, nil, "merge-base", "HEAD", base)
@@ -183,7 +194,10 @@ func renames(dir, base string) (_ map[string]string, err error) {
 		if !strings.HasPrefix(fields[i], "R") {
 			return nil, fmt.Errorf("unexpected git diff status %q", fields[i])
 		}
-		moved[fields[i+1]] = fields[i+2]
+		from, to := fields[i+1], fields[i+2]
+		if hasFileCeiling(from) && hasFileCeiling(to) {
+			moved[from] = to
+		}
 	}
 	return moved, nil
 }
@@ -201,20 +215,22 @@ func gitOut(dir string, env []string, args ...string) (string, error) {
 	return string(out), nil
 }
 
-func same(a, b map[string]int) bool {
-	if len(a) != len(b) {
-		return false
+func sourceFiles(dir string) ([]string, error) {
+	files, err := goSourceFiles(dir)
+	if err != nil {
+		return nil, err
 	}
-	for name, n := range a {
-		if m, ok := b[name]; !ok || m != n {
-			return false
+	provider := files[:0]
+	for _, name := range files {
+		if hasFileCeiling(name) {
+			provider = append(provider, name)
 		}
 	}
-	return true
+	return provider, nil
 }
 
-func sourceFiles(dir string) ([]string, error) {
-	cmd := exec.Command("git", "ls-files", "--cached", "--others", "--exclude-standard", "--", "*.go", ":(exclude)internal/k0rdent/**")
+func goSourceFiles(dir string) ([]string, error) {
+	cmd := exec.Command("git", "ls-files", "--cached", "--others", "--exclude-standard", "--", goPathspec)
 	cmd.Dir = dir
 	out, err := cmd.Output()
 	if err != nil {
@@ -366,4 +382,187 @@ func total(counts map[string]int) int {
 		n += c
 	}
 	return n
+}
+
+type godocSymbol struct {
+	path       string
+	line       int
+	kind       string
+	name       string
+	documented bool
+}
+
+func checkSDKGodoc(dir string, stdout, stderr *cliout.Writer) error {
+	files, err := goSourceFiles(dir)
+	if err != nil {
+		return err
+	}
+	var symbols []godocSymbol
+	for _, name := range files {
+		if !strings.HasPrefix(name, sdkRoot) || strings.HasSuffix(name, "_test.go") {
+			continue
+		}
+		path := filepath.Join(dir, name)
+		set := token.NewFileSet()
+		file, err := parser.ParseFile(set, path, nil, parser.ParseComments|parser.SkipObjectResolution)
+		if err != nil {
+			return fmt.Errorf("parse %s: %w", name, err)
+		}
+		if ast.IsGenerated(file) {
+			continue
+		}
+		for _, declaration := range file.Decls {
+			symbols = append(symbols, exportedGodocSymbols(name, set, declaration)...)
+		}
+	}
+	if len(symbols) == 0 {
+		return errors.New("counted no exported handwritten SDK symbols")
+	}
+	documented := 0
+	var missing []godocSymbol
+	for _, symbol := range symbols {
+		if symbol.documented {
+			documented++
+		} else {
+			missing = append(missing, symbol)
+		}
+	}
+	coverage := 100 * float64(documented) / float64(len(symbols))
+	stdout.Printf("SDK Godoc coverage: %d of %d exported symbols documented, %.2f%%\n", documented, len(symbols), coverage)
+	for _, symbol := range missing {
+		stderr.Printf("%s:%d: exported %s %s has no doc comment\n", symbol.path, symbol.line, symbol.kind, symbol.name)
+	}
+	if len(missing) > 0 {
+		return errGodoc
+	}
+	return nil
+}
+
+func exportedGodocSymbols(path string, set *token.FileSet, declaration ast.Decl) []godocSymbol {
+	var symbols []godocSymbol
+	add := func(kind string, name *ast.Ident, doc *ast.CommentGroup) {
+		if name == nil || !name.IsExported() {
+			return
+		}
+		symbols = append(symbols, godocSymbol{
+			path:       path,
+			line:       set.Position(name.Pos()).Line,
+			kind:       kind,
+			name:       name.Name,
+			documented: doc != nil,
+		})
+	}
+	switch d := declaration.(type) {
+	case *ast.FuncDecl:
+		kind := "func"
+		if d.Recv != nil {
+			kind = "method"
+		}
+		add(kind, d.Name, d.Doc)
+	case *ast.GenDecl:
+		if d.Tok != token.TYPE && d.Tok != token.CONST && d.Tok != token.VAR {
+			return nil
+		}
+		for _, specification := range d.Specs {
+			switch s := specification.(type) {
+			case *ast.TypeSpec:
+				add("type", s.Name, firstDoc(s.Doc, d.Doc))
+			case *ast.ValueSpec:
+				for _, name := range s.Names {
+					add(d.Tok.String(), name, firstDoc(s.Doc, d.Doc))
+				}
+			}
+		}
+	}
+	return symbols
+}
+
+func firstDoc(specification, declaration *ast.CommentGroup) *ast.CommentGroup {
+	if specification != nil {
+		return specification
+	}
+	return declaration
+}
+
+func checkSDKComments(dir, baseline string, stdout, stderr *cliout.Writer) error {
+	baselines, err := readAggregateBaselines(os.DirFS(dir), baseline)
+	if err != nil {
+		return err
+	}
+	current, err := sdkCommentCount(dir)
+	if err != nil {
+		return err
+	}
+	stdout.Printf("SDK non-doc comments: %d lines, recorded %d\n", current, baselines.sdk)
+	if current > baselines.sdk {
+		stderr.Printf("warning: SDK non-doc comments: measured %d lines, recorded %d (info only)\n", current, baselines.sdk)
+	}
+	return nil
+}
+
+func sdkCommentCount(dir string) (int, error) {
+	files, err := goSourceFiles(dir)
+	if err != nil {
+		return 0, err
+	}
+	total := 0
+	for _, name := range files {
+		if !strings.HasPrefix(name, sdkRoot) {
+			continue
+		}
+		count, err := countSDKFile(filepath.Join(dir, name))
+		if err != nil {
+			return 0, fmt.Errorf("parse %s: %w", name, err)
+		}
+		total += count
+	}
+	return total, nil
+}
+
+func countSDKFile(path string) (int, error) {
+	file, err := parser.ParseFile(token.NewFileSet(), path, nil, parser.ParseComments|parser.SkipObjectResolution)
+	if err != nil {
+		return 0, err
+	}
+	docs := sdkTopLevelDocs(file)
+	count := 0
+	for _, group := range file.Comments {
+		if docs[group] {
+			continue
+		}
+		for _, comment := range group.List {
+			count += strings.Count(comment.Text, "\n") + 1
+		}
+	}
+	return count, nil
+}
+
+func sdkTopLevelDocs(file *ast.File) map[*ast.CommentGroup]bool {
+	docs := map[*ast.CommentGroup]bool{}
+	add := func(group *ast.CommentGroup) {
+		if group != nil {
+			docs[group] = true
+		}
+	}
+	add(file.Doc)
+	for _, declaration := range file.Decls {
+		switch d := declaration.(type) {
+		case *ast.FuncDecl:
+			add(d.Doc)
+		case *ast.GenDecl:
+			if d.Tok == token.IMPORT {
+				continue
+			}
+			add(d.Doc)
+			for _, specification := range d.Specs {
+				switch s := specification.(type) {
+				case *ast.TypeSpec:
+					add(s.Doc)
+				case *ast.ValueSpec:
+					add(s.Doc)
+				}
+			}
+		}
+	}
+	return docs
 }

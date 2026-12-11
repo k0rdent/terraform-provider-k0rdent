@@ -31,10 +31,11 @@ type kubeconfigPlatform struct {
 	bodyHangs    bool   // the kubeconfig body stalls until the caller gives up
 	secondPage   bool   // the list's first page is empty and points at a second
 
-	contentType   string
-	body          string // the kubeconfig served, when not testKubeconfig
-	failureReason string // the `failed` issuance's reason, when not the default
-	stateMessage  string // the cluster read's `stateMessage`, when set
+	contentType      string
+	body             string // the kubeconfig served, when not testKubeconfig
+	kubeErrorMessage string
+	failureReason    string // the `failed` issuance's reason, when not the default
+	stateMessage     string // the cluster read's `stateMessage`, when set
 
 	// window is the provisional failure window, a minute when zero.
 	window time.Duration
@@ -55,7 +56,11 @@ func (p *kubeconfigPlatform) serve(t *testing.T) *httptest.Server {
 			n := int(p.kubeReads.Add(1))
 			switch {
 			case p.kubeStatus != 0:
-				writeTestError(t, w, p.kubeStatus, "service unavailable")
+				message := p.kubeErrorMessage
+				if message == "" {
+					message = "service unavailable"
+				}
+				writeTestError(t, w, p.kubeStatus, message)
 			case p.gateway404:
 				writeTestJSON(t, w, http.StatusNotFound, map[string]any{
 					"message": "no Route matched with those values", "requestId": "req-gw",
@@ -281,13 +286,35 @@ func TestAnUnavailableKubeconfigIsNotRetried(t *testing.T) {
 		t.Fatal("a 503 opened a kubeconfig")
 	}
 	got := detailOf(diags)
-	for _, want := range []string{"503", "service unavailable", "req-123"} {
+	for _, want := range []string{"503", "req-123"} {
 		if !strings.Contains(got, want) {
 			t.Errorf("diagnostic lacks %q:\n%s", want, got)
 		}
 	}
+	if strings.Contains(got, "service unavailable") {
+		t.Errorf("diagnostic retained the response message:\n%s", got)
+	}
 	if n := p.kubeReads.Load(); n != 1 {
 		t.Errorf("kubeconfig read %d times, want 1", n)
+	}
+}
+
+func TestKubeconfigFailureDiagnosticOmitsResponseBody(t *testing.T) {
+	t.Parallel()
+	const credential = "Bearer synthetic-credential-value"
+	p := &kubeconfigPlatform{kubeStatus: http.StatusBadRequest, kubeErrorMessage: credential}
+	_, diags := openTestKubeconfig(t, p, time.Minute)
+	if !diags.HasError() {
+		t.Fatal("a 400 opened a kubeconfig")
+	}
+	got := detailOf(diags)
+	for _, want := range []string{"400", "req-123"} {
+		if !strings.Contains(got, want) {
+			t.Errorf("diagnostic lacks %q:\n%s", want, got)
+		}
+	}
+	if strings.Contains(got, credential) {
+		t.Errorf("diagnostic retained the response message:\n%s", got)
 	}
 }
 
@@ -456,8 +483,12 @@ func TestAGatewayNotFoundIsNotWaitedOn(t *testing.T) {
 	t.Parallel()
 	p := &kubeconfigPlatform{gateway404: true, clusterState: "active"}
 	_, diags := openTestKubeconfig(t, p, time.Hour)
-	if got := detailOf(diags); !strings.Contains(got, "no Route matched") {
-		t.Fatalf("diagnostic does not carry the gateway's answer:\n%s", got)
+	got := detailOf(diags)
+	if !strings.Contains(got, "The platform has no route for the kubeconfig read") {
+		t.Fatalf("diagnostic does not identify the missing route:\n%s", got)
+	}
+	if strings.Contains(got, "no Route matched") || strings.Contains(got, "req-gw") {
+		t.Fatalf("diagnostic retained response body data:\n%s", got)
 	}
 	if n := p.clusterReads.Load(); n != 0 {
 		t.Errorf("cluster read %d times, want 0", n)

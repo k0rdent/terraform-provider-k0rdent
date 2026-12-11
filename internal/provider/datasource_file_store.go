@@ -11,6 +11,7 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/types"
 
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent"
+	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent/filestore"
 )
 
 var (
@@ -190,17 +191,13 @@ func (d *fileStoreDataSource) Read(ctx context.Context, req datasource.ReadReque
 		return
 	}
 
-	got, err := d.meta.Client.GetFileStoreWithResponse(ctx, target.region, target.project, data.ID.ValueString())
-	if err != nil || got.JSON200 == nil {
-		httpResp, body := got.HTTPResult()
-		addAPIError(&resp.Diagnostics, "read the file store", httpResp, body, err)
+	f, _, err := d.meta.fileStoreScope().Client.GetFileStore(ctx, target.region, target.project, data.ID.ValueString())
+	if err != nil {
+		addTypedAPIError(&resp.Diagnostics, "read the file store", err)
 		return
 	}
-	f := *got.JSON200
 
-	shared, diags := fileStoreStateFrom(ctx, f, fileStoreModel{Consumers: types.MapNull(fileStoreConsumerType())})
-	resp.Diagnostics.Append(diags...)
-
+	shared := fileStoreSummaryFrom(ctx, f, &resp.Diagnostics)
 	data.Region = types.StringValue(target.region)
 	data.Project = types.StringValue(target.project)
 	data.ShareType = shared.ShareType
@@ -211,14 +208,10 @@ func (d *fileStoreDataSource) Read(ctx context.Context, req datasource.ReadReque
 	data.State = shared.State
 	data.StateMessage = stringOrNull(f.StateMessage)
 	data.Reconciling = boolOrNull(f.Reconciling)
-	data.StateReason = types.StringNull()
-	if f.StateReason != nil {
-		data.StateReason = types.StringValue(string(*f.StateReason))
-	}
-	data.ExportLocations = shared.ExportLocations
-	data.PreferredExport = shared.PreferredExport
+	data.StateReason = enumOrNull(f.StateReason)
+	data.ExportLocations, data.PreferredExport = shared.ExportLocations, shared.PreferredExport
 
-	m, ds := fileStoreDataConsumers(ctx, f)
+	m, ds := fileStoreConsumerObservations(ctx, f.ConsumerStatus)
 	resp.Diagnostics.Append(ds...)
 	data.ConsumerStatus = m
 
@@ -226,28 +219,19 @@ func (d *fileStoreDataSource) Read(ctx context.Context, req datasource.ReadReque
 }
 
 func fileStoreDataConsumers(ctx context.Context, f k0rdent.FileStore) (types.Map, diag.Diagnostics) {
+	return fileStoreConsumerObservations(ctx, filestore.FromWire(f).ConsumerStatus)
+}
+
+func fileStoreConsumerObservations(ctx context.Context, observed filestore.ConsumerStatuses) (types.Map, diag.Diagnostics) {
 	var diags diag.Diagnostics
 	statuses := map[string]fileStoreDataConsumerModel{}
-	if f.ConsumerStatus != nil {
-		for _, c := range *f.ConsumerStatus {
-			if deref(c.Ref) == "" {
-				continue
-			}
-			addresses, ds := stringSetOrNull(ctx, c.ResolvedAddresses)
-			diags.Append(ds...)
-			entry := fileStoreDataConsumerModel{
-				State:             types.StringNull(),
-				StateReason:       types.StringNull(),
-				StateMessage:      stringOrNull(c.StateMessage),
-				ResolvedAddresses: addresses,
-			}
-			if c.State != nil {
-				entry.State = types.StringValue(string(*c.State))
-			}
-			if c.StateReason != nil {
-				entry.StateReason = types.StringValue(string(*c.StateReason))
-			}
-			statuses[*c.Ref] = entry
+	for ref, c := range observed.ByRef() {
+		shared := fileStoreConsumerStateFrom(ctx, c, &diags)
+		statuses[ref] = fileStoreDataConsumerModel{
+			State:             shared.State,
+			StateReason:       shared.StateReason,
+			StateMessage:      stringOrNull(c.StateMessage),
+			ResolvedAddresses: shared.ResolvedAddresses,
 		}
 	}
 	m, ds := types.MapValueFrom(ctx, fileStoreDataConsumerType(), statuses)

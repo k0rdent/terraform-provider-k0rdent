@@ -2,8 +2,10 @@ package provider
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"maps"
+	"net/http"
 	"slices"
 	"strings"
 
@@ -75,41 +77,27 @@ func holdPlatformFingerprints(ctx context.Context, meta *Meta, private interface
 
 func readFingerprints(ctx context.Context, meta *Meta, refs []string) (fps []string, revoked bool, why string) {
 	out := make([]string, 0, len(refs))
+	scope := meta.iamScope()
 	for _, ref := range refs {
-		p, ok := routeOf("getProjectCredential").params(ref)
+		p, ok := k0rdent.Operations["getProjectCredential"].Route().Params(ref)
 		if !ok {
 			return nil, false, fmt.Sprintf("the reference %q isn't one the provider can read", ref)
 		}
-		got, err := meta.Client.GetProjectCredentialWithResponse(ctx, p[nameRegion], p[nameProject], p["id"])
-		switch {
-		case err != nil:
+		credential, err := scope.Client.GetProjectCredential(ctx, p[nameRegion], p[nameProject], p["id"])
+		if err != nil {
+			if failure, ok := errors.AsType[*k0rdent.APIError](err); ok && failure.StatusCode != 0 && failure.StatusCode != http.StatusOK {
+				return nil, false, fmt.Sprintf("HTTP %d reading %s", failure.StatusCode, ref)
+			}
 			return nil, false, redactDiagnosticText(fmt.Sprintf("reading %s failed: %v", ref, err))
-		case got.JSON200 == nil:
-			return nil, false, fmt.Sprintf("HTTP %d reading %s", got.StatusCode(), ref)
 		}
-		if credentialRevoked(got.JSON200) {
-			revoked = true
-		}
-		fp := ""
-		if a := got.JSON200.MaterialAttributes; a != nil && a.Fingerprint != nil {
-			fp = *a.Fingerprint
-		}
+		revoked = revoked || credential.Revoked()
+		fp := credential.Fingerprint()
 		if fp == "" {
 			return nil, revoked, fmt.Sprintf("%s has no fingerprint", ref)
 		}
 		out = append(out, fp)
 	}
 	return out, revoked, ""
-}
-
-func credentialRevoked(c *k0rdent.CredentialRecord) bool {
-	if c.State != k0rdent.CredentialRecordStateACTIVE && c.State != k0rdent.CredentialRecordStatePENDING {
-		return true
-	}
-	op := c.Operation
-	return op != nil && op.Type != nil && op.Status != nil &&
-		(*op.Type == k0rdent.CredentialOperationTypeRevocation || *op.Type == k0rdent.CredentialOperationTypeResourcerevocation) &&
-		*op.Status != k0rdent.CredentialOperationStatusFailed
 }
 
 func warnRevokedKeys(diags *diag.Diagnostics, users []string) {
