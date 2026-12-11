@@ -83,7 +83,7 @@ output:
     |
     | The platform's execution id for this operation is <execution-1>. Quote it to whoever runs the landscape.
     |
-    | The cluster stays in state while the platform carries on deleting it. Next: run `terraform destroy` again. It reads the cluster first and waits for this same delete rather than sending another. If a delete routinely takes this long, raise `delete` in the resource's `timeouts` block and apply before destroying, since a destroy reads its timeout from state. That doesn't work for a tainted cluster: apply replaces it, and the destroy half of that replacement still reads the old timeout. Run `terraform destroy` again instead, which waits once more.
+    | The cluster stays in state while the platform carries on deleting it. Next: run `terraform destroy` again. It reads the cluster first and waits for this same delete rather than sending another. If a delete routinely takes this long, raise `delete` in the resource's `timeouts` block and apply before destroying, since a destroy reads its timeout from state. That doesn't work for a tainted cluster: apply replaces it, and the destroy half of that replacement still reads the old timeout. For a tainted cluster, run the same command again, using a fresh plan if you applied a saved plan.
 state:
   k0rdent_kubernetes_cluster.test status=""
     adopt_only = null

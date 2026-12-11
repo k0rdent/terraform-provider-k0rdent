@@ -131,6 +131,8 @@ output:
   planned_change k0rdent_kubernetes_cluster.test replace cannot_update
   error [] Could not delete the cluster
     | The request did not complete: Delete "<endpoint>/v1/regions/us-texas-1/projects/demo/compute/clusters/lc-stale-delete-resend": EOF
+    |
+    | The platform didn't say whether it took the delete, so the cluster may or may not be deleting, and the cluster stays in state. Next: run the command that asked for this delete again: `terraform apply` if it came from removing or replacing the resource, otherwise `terraform destroy`. If that command applied a saved plan, make a new plan and apply it.
 state:
   k0rdent_kubernetes_cluster.test status=""
     adopt_only = null
