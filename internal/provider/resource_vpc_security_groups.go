@@ -327,6 +327,7 @@ func (r *vpcSecurityGroupsResource) Create(ctx context.Context, req resource.Cre
 	r.apply(ctx, req.Plan.Get, timeouts.Value.Create, &resp.State, resp.Private, &resp.Diagnostics,
 		vpcSecurityGroupsApplyOptions{created: func(ctx context.Context, state vpcSecurityGroupsModel) {
 			resp.Diagnostics.Append(recordUID(ctx, resp.Private, state.uid)...)
+			// The plan can't warn about a VPC it didn't know yet.
 			if r.scopedDefaultGroup(ctx, state.VPC, state.Region, state.Project) == defaultGroupMissing {
 				warnNoDefaultOnCreate(&resp.Diagnostics, state.VPC.ValueString())
 			}
@@ -367,6 +368,7 @@ func (r *vpcSecurityGroupsResource) apply(ctx context.Context, get func(context.
 		return
 	}
 
+	// Never nil: an omitted securityGroups is a 422, not "change nothing".
 	groups := []string{}
 	diags.Append(plan.SecurityGroups.ElementsAs(ctx, &groups, false)...)
 	if diags.HasError() {
@@ -374,31 +376,26 @@ func (r *vpcSecurityGroupsResource) apply(ctx context.Context, get func(context.
 	}
 
 	vpc := plan.VPC.ValueString()
-	// Held from the write to its record, so an older instance's destroy sees both or neither.
-	release := vpcBindingsOf(r.meta).hold(target, vpc)
-	watch := r.bindingWatchForWrite(ctx, target, vpc, private, opts.created == nil, diags)
+	held := heldUID(ctx, opts.held)
+	if held == "" {
+		held = heldUID(ctx, private)
+	}
+	watch := r.bindingWatchForWrite(ctx, target, vpc, held, opts.created == nil, diags)
 	if watch == nil {
-		release()
 		return
 	}
-	sent := r.sendBinding(ctx, target, vpc, groups, watch, nil)
-	token := sent.remember(vpcBindingsOf(r.meta), target, vpc)
-	release()
-	if !sent.admitted(diags, action, func(answer sdkHTTPAnswer) {
-		reportBindingWriteRefusal(diags, action, target, vpc, answer)
-	}) {
+	sent, token := r.submitBinding(ctx, target, vpc, groups, watch)
+	if !checkBindingWrite(diags, action, target, vpc, sent, uidOf(watch.UID())) {
 		return
 	}
 
 	// The 202 committed the binding, so state records it before the wait.
+	diags.Append(recordUID(ctx, private, uidOf(watch.UID()))...)
 	diags.Append(bindingWriteKey.set(ctx, private, token)...)
-	if opts.created != nil {
+	if opts.created != nil && !watch.HasUID() {
 		defer func() { diags.Append(recordUID(ctx, private, uidOf(watch.UID()))...) }()
 	}
-	diags.Append(dst.SetAttribute(ctx, path.Root("vpc"), vpc)...)
-	diags.Append(dst.SetAttribute(ctx, path.Root(nameRegion), target.region)...)
-	diags.Append(dst.SetAttribute(ctx, path.Root(nameProject), target.project)...)
-	diags.Append(dst.SetAttribute(ctx, path.Root(nameSecurityGroups), plan.SecurityGroups)...)
+	setPendingBinding(ctx, dst, plan, target, sent.groups, diags)
 	if diags.HasError() {
 		return
 	}
@@ -408,13 +405,71 @@ func (r *vpcSecurityGroupsResource) apply(ctx context.Context, get func(context.
 		return
 	}
 
-	out, found := r.readBack(ctx, plan, watch, diags)
+	r.finishBindingApply(ctx, target, plan, dst, watch, opts.created, diags)
+}
+
+func (r *vpcSecurityGroupsResource) submitBinding(ctx context.Context, target clusterTarget, vpc string,
+	groups []string, watch *vpcapi.BindingWatch) (bindingSubmission, string) {
+	var verify func(context.Context) error
+	if watch.HasUID() {
+		identity := deleteIdentity{id: vpc, uid: uidOf(watch.UID())}
+		verify = vpcStates.deleteTarget(identity, r.bindingReader(target, vpc)).verify
+	}
+	// Held from the write to its record, so an older instance's destroy sees both or neither.
+	ledger := vpcBindingsOf(r.meta)
+	release := ledger.hold(target, vpc)
+	defer release()
+	sent := r.sendBinding(ctx, target, vpc, groups, watch, verify)
+	return sent, sent.remember(ledger, target, vpc)
+}
+
+func checkBindingWrite(diags *diag.Diagnostics, action apiCall, target clusterTarget, vpc string,
+	sent bindingSubmission, expectedUID string) bool {
+	err := sent.answer.err
+	if sent.accepted && (sent.receiptUID != nil || sent.groups != nil) {
+		err = (deleteIdentity{id: vpc, uid: expectedUID}).check("VPC", uidOf(sent.receiptUID))
+	}
+	var changed anotherObject
+	if errors.As(err, &changed) || errors.Is(err, errDeleteTargetGone) {
+		addAdvisedError(diags, "Could not confirm the VPC for the binding update",
+			"The binding state still holds the original VPC. Run a fresh plan to reconcile it.", err)
+		return false
+	}
+	return sent.admitted(diags, action, func(answer sdkHTTPAnswer) {
+		reportBindingWriteRefusal(diags, action, target, vpc, answer)
+	})
+}
+
+func setPendingBinding(ctx context.Context, dst *tfsdk.State, plan vpcSecurityGroupsModel, target clusterTarget,
+	groups []string, diags *diag.Diagnostics) {
+	diags.Append(dst.SetAttribute(ctx, path.Root("vpc"), plan.VPC.ValueString())...)
+	diags.Append(dst.SetAttribute(ctx, path.Root(nameRegion), target.region)...)
+	diags.Append(dst.SetAttribute(ctx, path.Root(nameProject), target.project)...)
+	diags.Append(dst.SetAttribute(ctx, path.Root(nameSecurityGroups), plan.SecurityGroups)...)
+	if groups != nil {
+		accepted, d := types.ListValueFrom(ctx, types.StringType, groups)
+		diags.Append(d...)
+		diags.Append(dst.SetAttribute(ctx, path.Root("attached"), accepted)...)
+	}
+}
+
+func (r *vpcSecurityGroupsResource) finishBindingApply(ctx context.Context, target clusterTarget, plan vpcSecurityGroupsModel,
+	dst *tfsdk.State, watch *vpcapi.BindingWatch, created func(context.Context, vpcSecurityGroupsModel), diags *diag.Diagnostics) {
+	vpc := plan.VPC.ValueString()
+	out, found := r.readBack(ctx, plan, r.bindingWatch(target, vpc, nil), diags)
 	if !found {
 		return
 	}
+	acceptedUID := uidOf(watch.UID())
+	if moved := (deleteIdentity{id: vpc, uid: acceptedUID, binding: true}).check("VPC", out.uid); moved != nil {
+		diags.AddError("The VPC changed while its security groups were being attached",
+			redactDiagnosticText(moved.Error()+". The accepted VPC's uid remains in private state, and the "+
+				"read-back did not replace the partial state."))
+		return
+	}
 	diags.Append(dst.Set(ctx, &out)...)
-	if opts.created != nil {
-		opts.created(ctx, out)
+	if created != nil {
+		created(ctx, out)
 	}
 }
 
@@ -444,8 +499,7 @@ func reportBindingWriteRefusal(diags *diag.Diagnostics, what apiCall, target clu
 }
 
 func (r *vpcSecurityGroupsResource) bindingWatchForWrite(ctx context.Context, target clusterTarget, vpc string,
-	private privateState, updating bool, diags *diag.Diagnostics) *vpcapi.BindingWatch {
-	held := heldUID(ctx, private)
+	held string, updating bool, diags *diag.Diagnostics) *vpcapi.BindingWatch {
 	if !updating || held == "" {
 		return r.bindingWatch(target, vpc, nil)
 	}
@@ -538,7 +592,7 @@ func (r *vpcSecurityGroupsResource) Delete(ctx context.Context, req resource.Del
 		resp.Diagnostics.AddWarning(
 			"Left the VPC binding after a newer write",
 			redactDiagnosticText(fmt.Sprintf("The platform accepted a newer binding on %q earlier in this apply "+
-				"and returned an unreadable binding receipt. This destroy left the live binding in place.", vpc)),
+				"and returned a binding receipt it could not confirm. This destroy left the live binding in place.", vpc)),
 		)
 		return
 	case bindingNewer:
@@ -552,23 +606,15 @@ func (r *vpcSecurityGroupsResource) Delete(ctx context.Context, req resource.Del
 		)
 		return
 	case bindingChanged:
-		resp.Diagnostics.AddWarning(
-			"Left a binding this resource no longer holds",
-			redactDiagnosticText(fmt.Sprintf("%q holds %s, and this resource last read %s there. Something else has set it "+
-				"since, such as another configuration or the console. Clearing it would have taken "+
-				"those groups off and put the VPC's DEFAULT group back on, so the VPC was left as it is "+
-				"and this resource was only dropped from state. To put the VPC back on DEFAULT, set "+
-				"its groups to [] from whatever manages it now.", vpc, groupList(live), groupList(lastRead))),
-		)
+		warnChangedBinding(&resp.Diagnostics, vpc, live, lastRead)
 		return
 	}
 
 	if identity.uid == "" {
 		identity.uid = uidOf(got.UID)
 	}
-	owned := vpcStates.deleteTarget(identity, func(ctx context.Context) (*vpcapi.BindingObservation, *http.Response, []byte, error) {
-		return sdkHTTPReader(r.bindingWatch(target, vpc, nil).Reader(true))(ctx)
-	})
+	owned := vpcStates.deleteTarget(identity, r.bindingReader(target, vpc))
+	owned.same = sameBinding(lastRead)
 	if r.restoreDefaultBinding(ctx, target, vpc, live, watch, owned.verify, &resp.Diagnostics) {
 		release()
 		if err := r.waitForBinding(ctx, watch); err != nil {
@@ -591,12 +637,10 @@ func (r *vpcSecurityGroupsResource) restoreDefaultBinding(ctx context.Context, t
 		r.beforeClear()
 	}
 	sent := r.sendBinding(ctx, target, vpc, nil, watch, verify)
-	var another anotherObject
 	switch {
 	case errors.Is(sent.answer.err, errDeleteTargetGone):
 		return false
-	case errors.As(sent.answer.err, &another):
-		another.report(diags)
+	case reportBindingWriteError(diags, sent.answer.err, vpc):
 		return false
 	case refusedForNoDefault(sent.answer.response, sent.answer.body):
 		r.leaveBound(target, vpc, live, diags)
@@ -618,12 +662,14 @@ type bindingSubmission struct {
 	accepted        bool
 	groups          []string
 	receiptConflict error
+	receiptUID      *uuid.UUID
 }
 
 func (s bindingSubmission) remember(ledger *bindingLedger, target clusterTarget, vpc string) string {
 	if !s.accepted {
 		return ""
 	}
+	// A conflicting receipt still records acceptance so a later destroy leaves the binding in place.
 	token := newBindingToken()
 	ledger.wrote(target, vpc, s.groups, token)
 	return token
@@ -664,7 +710,7 @@ func (r *vpcSecurityGroupsResource) sendBinding(ctx context.Context, target clus
 	})
 	return bindingSubmission{
 		answer: answer, busy: busy, waitErr: waitErr,
-		accepted: write.Accepted, groups: write.Groups(), receiptConflict: write.ReceiptConflict,
+		accepted: write.Accepted, groups: write.Groups(), receiptConflict: write.ReceiptConflict, receiptUID: write.ReceiptUID,
 	}
 }
 
@@ -683,6 +729,7 @@ const (
 )
 
 // A matching newer write wins, even if it set the same groups.
+// Without a binding to compare, a failed create still counts as this binding's owner.
 func destroyVerdict(live, lastRead, newer []string) bindingVerdict {
 	switch {
 	case newer != nil && slices.Equal(live, newer):
@@ -694,6 +741,51 @@ func destroyVerdict(live, lastRead, newer []string) bindingVerdict {
 	}
 }
 
+func sameBinding(lastRead []string) func(vpcapi.BindingObservation) error {
+	if lastRead == nil {
+		return nil
+	}
+	return func(current vpcapi.BindingObservation) error {
+		if !slices.Equal(current.Groups, lastRead) {
+			return changedBindingError{live: current.Groups, held: lastRead}
+		}
+		return nil
+	}
+}
+
+func reportBindingWriteError(diags *diag.Diagnostics, err error, vpc string) bool {
+	var another anotherObject
+	if errors.As(err, &another) {
+		another.report(diags)
+		return true
+	}
+	var changed changedBindingError
+	if errors.As(err, &changed) {
+		warnChangedBinding(diags, vpc, changed.live, changed.held)
+		return true
+	}
+	return false
+}
+
+type changedBindingError struct {
+	live, held []string
+}
+
+func (e changedBindingError) Error() string {
+	return fmt.Sprintf("the VPC holds %s, not the binding %s this resource last read", groupList(e.live), groupList(e.held))
+}
+
+func warnChangedBinding(diags *diag.Diagnostics, vpc string, live, lastRead []string) {
+	diags.AddWarning(
+		"Left a binding this resource no longer holds",
+		redactDiagnosticText(fmt.Sprintf("%q holds %s, and this resource last read %s there. Something else has set it "+
+			"since, such as another configuration or the console. Clearing it would have taken "+
+			"those groups off and put the VPC's DEFAULT group back on, so the VPC was left as it is "+
+			"and this resource was only dropped from state. To put the VPC back on DEFAULT, set "+
+			"its groups to [] from whatever manages it now.", vpc, groupList(live), groupList(lastRead))),
+	)
+}
+
 func lastReadBinding(ctx context.Context, state vpcSecurityGroupsModel) ([]string, diag.Diagnostics) {
 	from := state.Attached
 	if from.IsNull() || from.IsUnknown() {
@@ -703,7 +795,10 @@ func lastReadBinding(ctx context.Context, state vpcSecurityGroupsModel) ([]strin
 			return nil, nil
 		}
 	}
-	var out []string
+	if from.IsNull() || from.IsUnknown() {
+		return nil, nil
+	}
+	out := []string{}
 	diags := from.ElementsAs(ctx, &out, false)
 	return out, diags
 }
@@ -744,7 +839,8 @@ func (l *bindingLedger) wrote(target clusterTarget, vpc string, groups []string,
 	if l.byVPC == nil {
 		l.byVPC = map[string]bindingWrite{}
 	}
-	// A nil group list records an accepted write with an unreadable receipt.
+	// A nil group list records an accepted write whose receipt couldn't be confirmed.
+	// An empty array records a readable binding with no groups.
 	l.byVPC[bindingKey(target, vpc)] = bindingWrite{groups: slices.Clone(groups), token: token}
 }
 
@@ -782,6 +878,7 @@ func readVPCBinding(ctx context.Context, at, prior vpcSecurityGroupsModel, watch
 	mode := vpcapi.BindingExplicit
 	switch {
 	case prior.SecurityGroups.IsNull() || prior.SecurityGroups.IsUnknown():
+		// Importing the VPC's own default group records an empty configured list.
 		mode = vpcapi.BindingInfer
 	case len(prior.SecurityGroups.Elements()) == 0:
 		mode = vpcapi.BindingDefault
@@ -812,6 +909,12 @@ func (r *vpcSecurityGroupsResource) waitForSettled(ctx context.Context, target c
 
 func (r *vpcSecurityGroupsResource) bindingWatch(target clusterTarget, vpc string, uid *uuid.UUID) *vpcapi.BindingWatch {
 	return r.meta.vpcScope().Client.WatchBinding(target.region, target.project, vpc, uid)
+}
+
+func (r *vpcSecurityGroupsResource) bindingReader(target clusterTarget, vpc string) stateRead[vpcapi.BindingObservation] {
+	return func(ctx context.Context) (*vpcapi.BindingObservation, *http.Response, []byte, error) {
+		return sdkHTTPReader(r.bindingWatch(target, vpc, nil).Reader(true))(ctx)
+	}
 }
 
 func (r *vpcSecurityGroupsResource) waitForBinding(ctx context.Context, watch *vpcapi.BindingWatch) error {

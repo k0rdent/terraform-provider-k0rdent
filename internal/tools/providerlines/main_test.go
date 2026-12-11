@@ -1,6 +1,7 @@
 package main
 
 import (
+	"io/fs"
 	"testing"
 	"testing/fstest"
 )
@@ -44,6 +45,20 @@ func Read() {
 		}
 	}
 	t.Fatal("shared.go was skipped")
+}
+
+func TestManagedResourcesCountOnlyRegularPages(t *testing.T) {
+	t.Parallel()
+	tree := fstest.MapFS{
+		"docs/resources/widgets.md":     {Data: []byte("widgets")},
+		"docs/resources/guide.md":       {Mode: fs.ModeDir},
+		"docs/resources/notes.txt":      {Data: []byte("notes")},
+		"docs/resources/other.markdown": {Data: []byte("other")},
+	}
+	managed, err := managedResources(tree)
+	if err != nil || managed != 2 {
+		t.Fatalf("managed resources = %d, error %v, want two regular pages", managed, err)
+	}
 }
 
 func TestUsesGroupedTextNamesAndPhysicalDeclarations(t *testing.T) {

@@ -141,6 +141,10 @@ func realOr(name, fake string) string {
 // realAPIRequested is whether the environment asks for a real-API run.
 func realAPIRequested() bool { return os.Getenv(realConfirm) != "" }
 
+func realStandInEnv() []string {
+	return environWithout("AGAINST_FAKE", "WALKTHROUGH_API_ONLY", "REAL_API_KUBE_CONTEXT", "KIND_NAMESPACE")
+}
+
 // configureRealAPI checks the environment a real-API run needs and points the
 // suite at it. The provider reads its endpoint, credential, region and project
 // from the same variables a user sets.
@@ -348,9 +352,9 @@ func fakeMarkerIn(s string) (string, string) {
 // skipOnFakeMarker skips the test in a real-API run when s, the thing it's
 // about to send, carries a fake marker or a type the landscape can't serve.
 // what says which thing it is, for the reason.
-func skipOnFakeMarker(t *testing.T, what, s string) {
+func skipOnFakeMarker(t *testing.T, realMode bool, what, s string) {
 	t.Helper()
-	if !realAPI {
+	if !realMode {
 		return
 	}
 	if m, means := fakeMarkerIn(s); m != "" {
@@ -369,8 +373,8 @@ func accTest(t *testing.T, tc resource.TestCase) {
 	t.Helper()
 	for i, step := range tc.Steps {
 		what := fmt.Sprintf("step %d", i+1)
-		skipOnFakeMarker(t, what, step.Config)
-		skipOnFakeMarker(t, what+"'s import id", step.ImportStateId+" "+step.ImportStateIdPrefix)
+		skipOnFakeMarker(t, realAPI, what, step.Config)
+		skipOnFakeMarker(t, realAPI, what+"'s import id", step.ImportStateId+" "+step.ImportStateIdPrefix)
 	}
 	resource.Test(t, tc)
 }

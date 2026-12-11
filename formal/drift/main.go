@@ -255,6 +255,7 @@ func fingerprints(anchors map[string]bool) (map[string]string, error) {
 func fileHashes() (map[string]string, error) {
 	files := []string{mappingFile, "formal/known-failures.txt", "formal/models_test.go", "formal/generate_test.go",
 		"formal/drift/main.go", "formal/drift/main_test.go", "internal/provider/cluster_model_replay_internal_test.go",
+		"internal/provider/cluster_destroy_replay_internal_test.go", "internal/provider/group_scale_replay_internal_test.go",
 		"internal/provider/pool_replacement_model_internal_test.go"}
 	for _, model := range models {
 		files = append(files, modelFile(model))

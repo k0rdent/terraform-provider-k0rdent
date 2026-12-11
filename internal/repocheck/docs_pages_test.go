@@ -246,8 +246,8 @@ func TestDoctorGuideDoesNotAssignMakeExitStatuses(t *testing.T) {
 }
 
 func TestPerformanceFiguresNameTheirHistoricalRevision(t *testing.T) {
-	requirePageText(t, repoRoot(t), "docs/performance.md", "removed `make bench` harness", "da0afb34", "current regression check",
-		"historical `da0afb34` measurements", "Local fake (3ms a request)", "same historical baseline")
+	requirePageText(t, repoRoot(t), "docs/performance.md", "restored target and nightly run", "da0afb34", "current regression check",
+		"historical `da0afb34` measurements", "Local fake (3ms a request)", "same historical baseline", "not a measurement of the current build")
 }
 
 func TestReleaseGuidesDocumentDispatchAndCommandExitStatuses(t *testing.T) {

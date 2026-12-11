@@ -48,8 +48,21 @@ type visibility struct {
 	unresolved, disagreed, unrouted []string
 }
 
+func readVisibilityInput(path string) ([]byte, error) {
+	resolved, err := filepath.EvalSymlinks(path)
+	if err != nil {
+		return nil, err
+	}
+	root, err := os.OpenRoot(filepath.Dir(resolved))
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = root.Close() }()
+	return root.ReadFile(filepath.Base(resolved))
+}
+
 func run(spec, out string, stdout io.Writer) error {
-	raw, err := os.ReadFile(spec) //nolint:gosec // the contract the caller names
+	raw, err := readVisibilityInput(spec)
 	if err != nil {
 		return err
 	}
@@ -57,14 +70,18 @@ func run(spec, out string, stdout io.Writer) error {
 	if err != nil {
 		return err
 	}
-	if source, err := os.ReadFile(filepath.Join(filepath.Dir(spec), "SOURCE.json")); err == nil { //nolint:gosec // beside the contract
+	source, err := readVisibilityInput(filepath.Join(filepath.Dir(spec), "SOURCE.json"))
+	switch {
+	case err == nil:
 		var s struct {
 			ReleaseTag string `json:"releaseTag"`
 		}
-		if err := json.Unmarshal(source, &s); err != nil {
-			return fmt.Errorf("SOURCE.json: %w", err)
+		if sourceErr := json.Unmarshal(source, &s); sourceErr != nil {
+			return fmt.Errorf("SOURCE.json: %w", sourceErr)
 		}
 		v.Source.ReleaseTag = s.ReleaseTag
+	case !errors.Is(err, os.ErrNotExist):
+		return fmt.Errorf("SOURCE.json: %w", err)
 	}
 	var b bytes.Buffer
 	enc := json.NewEncoder(&b)

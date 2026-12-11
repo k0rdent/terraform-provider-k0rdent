@@ -602,23 +602,78 @@ func TestEachFakeStartsFromItsOwnSeeds(t *testing.T) {
 func TestAReCreatedProjectListsWhatItsPredecessorHeld(t *testing.T) {
 	s := newState()
 	org := map[string]string{"orgId": "org-demo", "project": "p"}
+	region := projectRegion
 	kept := map[string]bool{"instance group": true, "network": true, "subnet": true, "security group": true, "file store": true}
 	lists := map[string]func() (http.HandlerFunc, map[string]string, string){}
 	for _, k := range scopedKinds {
 		if !kept[k.name] {
 			continue
 		}
-		if k.parent != nil {
+		if k.name == "subnet" {
+			if code, out := in(t, s.createNetwork, http.MethodPost, region, "p", nil,
+				`{"id":"n","type":"evpn","evpn":{"type":"l2vpn"}}`); code != http.StatusCreated {
+				t.Fatalf("network: %d %v", code, out)
+			}
+		} else if k.parent != nil {
 			k.parent(t, s)
 		}
 		routes := k.routes(s)
-		if code, out := in(t, routes.create, http.MethodPost, "r", "p", k.path, k.body); code/100 != 2 {
+		body := strings.ReplaceAll(k.body, "/v1/regions/r/", "/v1/regions/"+region+"/")
+		if code, out := in(t, routes.create, http.MethodPost, region, "p", k.path, body); code/100 != 2 {
 			t.Fatalf("%s: %d %v", k.name, code, out)
 		}
 		lists[k.name] = func() (http.HandlerFunc, map[string]string, string) { return routes.list, k.path, k.listKey }
 	}
 	// The instance group's VPC.
 	lists["VPC"] = func() (http.HandlerFunc, map[string]string, string) { return s.listVPCs, nil, "vpcs" }
+	readList := func(h http.HandlerFunc, path map[string]string, key string) (int, map[string]any) {
+		t.Helper()
+		query := "limit=500"
+		if key == "instanceGroups" || key == "fileStores" {
+			query = "pageSize=500"
+		}
+		req := httptest.NewRequest(http.MethodGet, "/?"+query, nil)
+		req.SetPathValue("region", region)
+		req.SetPathValue("project", "p")
+		for name, value := range path {
+			req.SetPathValue(name, value)
+		}
+		rec := httptest.NewRecorder()
+		h(rec, req)
+		var out map[string]any
+		if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil {
+			t.Fatalf("decode list: %v", err)
+		}
+		return rec.Code, out
+	}
+	findRetained := func(out map[string]any, key, id string) map[string]any {
+		t.Helper()
+		for _, row := range listOf(t, out[key]) {
+			if object := object(t, row); object["id"] == id {
+				return object
+			}
+		}
+		return nil
+	}
+	uids := map[string]string{}
+	requiredUID := map[string]bool{"VPC": true, "instance group": true, "security group": true, "file store": true}
+	for name, list := range lists {
+		h, path, key := list()
+		id := "x"
+		if name == "VPC" {
+			id = "vpc-x"
+		}
+		code, out := readList(h, path, key)
+		row := findRetained(out, key, id)
+		if code != http.StatusOK || row == nil {
+			t.Fatalf("%s before project deletion: %d %v, want %s", name, code, out, id)
+		}
+		uid, hasUID := row["uid"].(string)
+		if requiredUID[name] && (!hasUID || uid == "") {
+			t.Fatalf("%s before project deletion lacks its required UID: %v", name, row)
+		}
+		uids[name] = uid
+	}
 
 	if code, out := in(t, s.deleteProjectInOrg, http.MethodDelete, "", "", org, ""); code != http.StatusNoContent {
 		t.Fatalf("delete: %d %v", code, out)
@@ -631,8 +686,18 @@ func TestAReCreatedProjectListsWhatItsPredecessorHeld(t *testing.T) {
 	}
 	for name, list := range lists {
 		h, path, key := list()
-		if code, out := in(t, h, http.MethodGet, "r", "p", path, ""); code != http.StatusOK || listed(out, key) == 0 {
-			t.Errorf("%s under the project made again: %d %v, want the earlier one's", name, code, out)
+		id := "x"
+		if name == "VPC" {
+			id = "vpc-x"
+		}
+		code, out := readList(h, path, key)
+		row := findRetained(out, key, id)
+		if code != http.StatusOK || row == nil {
+			t.Errorf("%s under the project made again: %d %v, want %s", name, code, out, id)
+			continue
+		}
+		if uid, hasUID := row["uid"].(string); uids[name] != "" && (!hasUID || uid != uids[name]) {
+			t.Errorf("%s under the project made again has UID %v, want %s", name, row["uid"], uids[name])
 		}
 	}
 }

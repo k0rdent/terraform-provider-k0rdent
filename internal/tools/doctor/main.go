@@ -5,12 +5,16 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"regexp"
 	"runtime"
 	"slices"
 	"strconv"
 	"strings"
+
+	"github.com/hashicorp/hcl/v2"
+	"github.com/hashicorp/hcl/v2/hclsyntax"
 
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/cliout"
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/quiet"
@@ -149,7 +153,6 @@ var hints = map[string][3]string{
 	"make":      {"install: xcode-select --install   or: brew install make", "install: sudo apt-get install -y make", "install GNU make"},
 	"go":        {"install: brew install go", "install: https://go.dev/doc/install  (need GOMIN+; apt's golang-go is often too old)", "install Go GOMIN+ from https://go.dev/doc/install"},
 	"terraform": {"install: brew install hashicorp/tap/terraform   or: brew install opentofu", "install: HashiCorp apt, https://developer.hashicorp.com/terraform/install  or OpenTofu", "install Terraform from https://developer.hashicorp.com/terraform/install"},
-	"python3":   {"install: brew install python", "install: sudo apt-get install -y python3", "install Python 3"},
 	toolDocker:  {"install Docker Desktop or OrbStack", "install Docker Engine: https://docs.docker.com/engine/install/", "install Docker"},
 	"kind":      {"install: brew install kind", "install kind: https://kind.sigs.k8s.io/docs/user/quick-start/#installation", "install kind: https://kind.sigs.k8s.io/docs/user/quick-start/#installation"},
 	"helm":      {"install: brew install helm", "install helm: https://helm.sh/docs/intro/install/", "install helm: https://helm.sh/docs/intro/install/"},
@@ -277,7 +280,7 @@ func (d *doctor) checkLinter() {
 
 var devOverrideOpen = regexp.MustCompile(`dev_overrides[ \t\f\r]*\{`)
 
-var devOverridePair = regexp.MustCompile(`"([^"]*)"\s*=\s*"([^"]*)"`)
+var devOverridePair = regexp.MustCompile(`"([^"]*)"\s*=\s*"([^"]*)"|\}`)
 
 func (d *doctor) devOverride() {
 	rc := d.getenv("TF_CLI_CONFIG_FILE")
@@ -295,29 +298,32 @@ func (d *doctor) devOverride() {
 		d.tier1++
 		return
 	}
+	raw, diags := withoutHCLComments(raw, rc)
+	if diags.HasErrors() {
+		first := diags[0]
+		d.bad("TF_CLI_CONFIG_FILE isn't valid HCL")
+		d.note(fmt.Sprintf("    %s %s", first.Subject, first.Summary))
+		d.note("Fix the syntax in this file and run make doctor again.")
+		d.tier1++
+		return
+	}
 	var addr, dir string
 	if opening := devOverrideOpen.FindIndex(raw); opening != nil {
-		for line := range strings.SplitSeq(string(raw[opening[1]:]), "\n") {
-			if m := devOverridePair.FindStringSubmatch(line); m != nil {
-				addr, dir = m[1], m[2]
-				break
-			}
-			if strings.Contains(line, "}") {
-				break
-			}
+		if m := devOverridePair.FindStringSubmatch(string(raw[opening[1]:])); m != nil {
+			addr, dir = m[1], m[2]
 		}
 	}
 	typ := cmp.Or(addr[strings.LastIndex(addr, "/")+1:], "k0rdent")
-	switch info, err := os.Stat(filepath.Join(dir, "terraform-provider-"+typ)); {
+	switch {
 	case addr == "" && dir == "":
 		d.bad("TF_CLI_CONFIG_FILE has no dev override in it")
 		d.note("    " + rc)
 		d.note("")
-		d.note("Terraform will resolve the provider from a registry it was never published")
-		d.note("to, and fail with a lock-file error. Re-run step 1 of docs/walkthrough.md, or")
-		d.note("a make live-preflight for docs/walkthrough-hardware.md.")
+		d.note("Terraform will use the normal registry path. For a local development build,")
+		d.note("re-run step 1 of docs/walkthrough.md, or a make live-preflight for")
+		d.note("docs/walkthrough-hardware.md.")
 		d.tier1++
-	case err != nil || info.Mode().Perm()&0o111 == 0:
+	case !hasOverrideBinary(dir, typ):
 		d.bad("the dev override names a directory with no provider binary in it")
 		d.note("    " + dir)
 		d.note("")
@@ -327,6 +333,34 @@ func (d *doctor) devOverride() {
 	default:
 		d.good("dev override resolves to a provider binary in " + dir)
 	}
+}
+
+func hasOverrideBinary(dir, typ string) bool {
+	binary, err := filepath.Abs(filepath.Join(dir, "terraform-provider-"+typ))
+	if err != nil {
+		return false
+	}
+	_, err = exec.LookPath(binary)
+	return err == nil
+}
+
+func withoutHCLComments(raw []byte, filename string) ([]byte, hcl.Diagnostics) {
+	tokens, diags := hclsyntax.LexConfig(raw, filename, hcl.Pos{Line: 1, Column: 1})
+	if diags.HasErrors() {
+		return nil, diags
+	}
+	clean := slices.Clone(raw)
+	for _, token := range tokens {
+		if token.Type != hclsyntax.TokenComment {
+			continue
+		}
+		for i := token.Range.Start.Byte; i < token.Range.End.Byte; i++ {
+			if clean[i] != '\n' && clean[i] != '\r' {
+				clean[i] = ' '
+			}
+		}
+	}
+	return clean, diags
 }
 
 func (d *doctor) tierTwo() {

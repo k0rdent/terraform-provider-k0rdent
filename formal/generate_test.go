@@ -808,35 +808,134 @@ func replay(t *testing.T, out string, seed uint64) {
 		goTest(t, out, "create", providerTests, []string{scripts}, true, "-run", "^TestClusterCreateModelReplay$")
 	})
 	t.Run("lifecycle", func(t *testing.T) {
-		goTest(t, out, "lifecycle", providerTests, []string{lifecycle}, true, passing(lifecycleTests, known)...)
+		for _, test := range lifecycleTests {
+			if args := passing(test, known); len(args) > 0 {
+				goTest(t, out, "lifecycle-"+test, providerTests, []string{lifecycle}, true, args...)
+			}
+		}
 	})
 	t.Run("identity", func(t *testing.T) {
-		goTest(t, out, "identity", providerTests, []string{identity}, true, passing(identityTests, known)...)
+		for _, test := range identityTests {
+			if args := passing(test, known); len(args) > 0 {
+				goTest(t, out, "identity-"+test, providerTests, []string{identity}, true, args...)
+			}
+		}
 	})
 	t.Run("known failures", func(t *testing.T) {
 		stillFailing(t, out, providerTests, []string{lifecycle, identity}, known, says)
 	})
 }
 
-// passing gives the go test flags that run these tests without the known
-// failures: a whole test listed is left out, and a listed case is skipped.
-func passing(tests, known []string) []string {
-	var run, skip []string
-	for _, test := range tests {
-		if !slices.Contains(known, test) {
-			run = append(run, test)
-		}
+// passing gives the go test flags for one top-level replay without its known
+// failures. A whole test listed is left out, and only its own cases are skipped.
+func passing(test string, known []string) []string {
+	if slices.Contains(known, test) {
+		return nil
 	}
+	var skip []string
 	for _, name := range known {
-		if top, sub, ok := strings.Cut(name, "/"); ok && slices.Contains(tests, top) {
+		if sub, ok := strings.CutPrefix(name, test+"/"); ok {
 			skip = append(skip, sub)
 		}
 	}
-	args := []string{"-run", "^(" + strings.Join(run, "|") + ")$"}
+	args := []string{"-run", replaySelector(test, nil)}
 	if len(skip) > 0 {
-		args = append(args, "-skip", "/^("+strings.Join(skip, "|")+")$")
+		args = append(args, "-skip", replaySelector(test, skip))
 	}
 	return args
+}
+
+func replaySelector(test string, subs []string) string {
+	root := "^" + regexp.QuoteMeta(test) + "$"
+	if len(subs) == 0 {
+		return root
+	}
+	var paths []string
+	// Go uses the first matching alternative, even for a partial match.
+	// Sorting puts a listed parent before any listed descendants.
+	for _, sub := range slices.Sorted(slices.Values(subs)) {
+		parts := strings.Split(sub, "/")
+		for i, part := range parts {
+			parts[i] = "^" + regexp.QuoteMeta(part) + "$"
+		}
+		paths = append(paths, root+"/"+strings.Join(parts, "/"))
+	}
+	return strings.Join(paths, "|")
+}
+
+func TestKnownFailureSkipIsScopedToItsTopLevelTest(t *testing.T) {
+	out := t.TempDir()
+	var output strings.Builder
+	for _, test := range []string{"TestKnownFailureCollisionListed", "TestKnownFailureCollisionUnlisted"} {
+		output.WriteString(goTest(t, out, "known-failure-collision-"+test, "./formal",
+			[]string{"FORMAL_KNOWN_COLLISION=1"}, test == "TestKnownFailureCollisionListed",
+			passing(test, []string{"TestKnownFailureCollisionListed/late"})...))
+	}
+	if !strings.Contains(output.String(), "--- FAIL: TestKnownFailureCollisionUnlisted/late ") {
+		t.Errorf("the passing replay hid TestKnownFailureCollisionUnlisted/late:\n%s", output.String())
+	}
+}
+
+func TestKnownFailureCollisionListed(t *testing.T)   { knownFailureCollision(t) }
+func TestKnownFailureCollisionUnlisted(t *testing.T) { knownFailureCollision(t) }
+func knownFailureCollision(t *testing.T) {
+	t.Helper()
+	if os.Getenv("FORMAL_KNOWN_COLLISION") == "" {
+		t.Skip("run by TestKnownFailureSkipIsScopedToItsTopLevelTest")
+	}
+	t.Run("late", func(t *testing.T) { t.Error("regression in " + t.Name()) })
+}
+
+func TestKnownFailureSelectorsKeepNestedPaths(t *testing.T) {
+	const test = "TestKnownFailureFixtureWithNestedCases"
+	const finding = "a nested open finding"
+	known := []string{test + "/pool.v1/late", test + "/parent/child", test + "/flat", test + "/parent"}
+	env := []string{"FORMAL_KNOWN_NESTED=1"}
+	controls := []string{test + "/pool.v1/early", test + "/poolXv1/late"}
+	t.Run("passing replays", func(t *testing.T) {
+		out := goTest(t, t.TempDir(), "nested-passing", "./formal", env, true, passing(test, known)...)
+		for _, control := range controls {
+			if !strings.Contains(out, "=== RUN   "+control+"\n") {
+				t.Errorf("passing replays omitted %s", control)
+			}
+		}
+		for _, name := range known {
+			if strings.Contains(out, "=== RUN   "+name+"\n") {
+				t.Errorf("listed case %s ran in passing replays", name)
+			}
+		}
+	})
+	t.Run("expected failures", func(t *testing.T) {
+		dir := t.TempDir()
+		says := make(map[string]string, len(known))
+		for _, name := range known {
+			says[name] = finding
+		}
+		stillFailing(t, dir, "./formal", env, known, says)
+		out, err := os.ReadFile(filepath.Join(dir, "known-failures-"+test+".log"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, control := range controls {
+			if strings.Contains(string(out), "=== RUN   "+control+"\n") {
+				t.Errorf("expected failures ran unlisted case %s", control)
+			}
+		}
+	})
+}
+
+func TestKnownFailureFixtureWithNestedCases(t *testing.T) {
+	if os.Getenv("FORMAL_KNOWN_NESTED") == "" {
+		t.Skip("run by TestKnownFailureSelectorsKeepNestedPaths")
+	}
+	fails := func(t *testing.T) { t.Error("a nested open finding") }
+	t.Run("pool.v1", func(t *testing.T) {
+		t.Run("late", fails)
+		t.Run("early", func(*testing.T) {})
+	})
+	t.Run("poolXv1", func(t *testing.T) { t.Run("late", func(*testing.T) {}) })
+	t.Run("parent", func(t *testing.T) { t.Run("child", fails) })
+	t.Run("flat", fails)
 }
 
 // stillFailing runs each test with known failures on its own, all of it when
@@ -850,11 +949,7 @@ func stillFailing(t *testing.T, out, pkg string, env, known []string, says map[s
 	cases := knownCases(known)
 	var output strings.Builder
 	for _, test := range slices.Sorted(maps.Keys(cases)) {
-		pattern := "^" + test + "$"
-		if subs := cases[test]; subs != nil {
-			pattern += "/^(" + strings.Join(subs, "|") + ")$"
-		}
-		output.WriteString(goTest(t, out, "known-failures-"+test, pkg, env, false, "-run", pattern))
+		output.WriteString(goTest(t, out, "known-failures-"+test, pkg, env, false, "-run", replaySelector(test, cases[test])))
 	}
 	for _, e := range stillFailingErrors(output.String(), known, says) {
 		t.Error(e)
@@ -1003,8 +1098,10 @@ func TestAnEmptyKnownFailuresListPasses(t *testing.T) {
 	if len(known) != 0 {
 		t.Fatalf("a list with every section empty names %q", known)
 	}
-	if args := slices.Concat(passing(lifecycleTests, known), passing(identityTests, known)); slices.Contains(args, "-skip") {
-		t.Errorf("the replay steps skip cases from an empty list: %q", args)
+	for _, test := range slices.Concat(lifecycleTests, identityTests) {
+		if args := passing(test, known); slices.Contains(args, "-skip") {
+			t.Errorf("the replay steps skip cases from an empty list: %q", args)
+		}
 	}
 	// With no traces the replays skip and go test passes, which a step that
 	// still ran would take as a known failure that no longer fails.

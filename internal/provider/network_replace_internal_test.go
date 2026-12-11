@@ -2,6 +2,7 @@ package provider
 
 import (
 	"context"
+	"encoding/json"
 	"testing"
 
 	"github.com/hashicorp/terraform-plugin-framework/attr"
@@ -26,6 +27,31 @@ func evpnObject(t *testing.T, vlan, resolved, mtu attr.Value) types.Object {
 		t.Fatal(d)
 	}
 	return o
+}
+
+func TestEVPNAutoKeepsConfiguredVLANOnConcreteReadback(t *testing.T) {
+	n := evpnNetwork(t, nil)
+	v, err := n.AsNetworkEVPN()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal([]byte(`{"vlan":{"id":"4001"}}`), &v); err != nil {
+		t.Fatal(err)
+	}
+	if err := n.FromNetworkEVPN(v); err != nil {
+		t.Fatal(err)
+	}
+	prior := networkModel{
+		Tags: types.MapNull(types.StringType),
+		EVPN: &networkEVPNModel{VlanID: types.StringValue("auto")},
+	}
+	got, diags := networkStateFrom(context.Background(), n, prior, defaultTags{})
+	if diags.HasError() {
+		t.Fatal(diags)
+	}
+	if got.EVPN == nil || got.EVPN.VlanID.ValueString() != "auto" || got.EVPN.VlanIDResolved.ValueString() != "4001" {
+		t.Errorf("EVPN readback = %+v, want configured auto and resolved 4001", got.EVPN)
+	}
 }
 
 func TestEVPNReplace(t *testing.T) {

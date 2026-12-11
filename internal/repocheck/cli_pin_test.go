@@ -341,6 +341,16 @@ func archivedSums(pin cliPinned, get fetcher, before time.Time) (map[string]stri
 			return nil, "", fmt.Errorf("terraform %s: no Internet Archive capture of %s to check it against. Find another source and write it in the comment above the release's lines", pin.version, pin.filename(p))
 		}
 		stamp := rows[len(rows)-1][1]
+		captured, err := time.Parse("20060102150405", stamp)
+		if err != nil {
+			return nil, "", fmt.Errorf("terraform %s: Internet Archive capture timestamp %q is malformed: %w", pin.version, stamp, err)
+		}
+		if captured.Format("20060102150405") != stamp {
+			return nil, "", fmt.Errorf("terraform %s: Internet Archive capture timestamp %q is not a 14-digit timestamp", pin.version, stamp)
+		}
+		if !before.IsZero() && !captured.Before(before) {
+			return nil, "", fmt.Errorf("terraform %s: Internet Archive capture %s is not strictly before %s", pin.version, stamp, before.UTC().Format("20060102150405"))
+		}
 		archive, err := get("https://web.archive.org/web/" + stamp + "id_/" + pin.url(p))
 		if err != nil {
 			return nil, "", err
@@ -505,6 +515,7 @@ func TestCLIPinNeedsTwoSourcesThatAgree(t *testing.T) {
 	// The tap's commit for 1.17.3, its committer date claiming November, and
 	// GitHub's record of when it was really pushed.
 	heldFrom := time.Date(2026, 12, 5, 0, 0, 0, 0, time.UTC)
+	archiveStamp := "20261201000000"
 	site := func(pushed string, archived bool, formulaText string) fetcher {
 		return func(u string) ([]byte, error) {
 			switch {
@@ -517,10 +528,14 @@ func TestCLIPinNeedsTwoSourcesThatAgree(t *testing.T) {
 			case strings.Contains(u, "Formula/terraform.rb"):
 				return []byte(formulaText), nil
 			case strings.Contains(u, "cdx/search"):
+				parsed, parseErr := url.Parse(u)
+				if parseErr != nil || parsed.Query().Get("to") != "20261204235959" {
+					return nil, fmt.Errorf("archive query has the wrong cutoff: %s", u)
+				}
 				if !archived {
 					return []byte(`[]`), nil
 				}
-				return []byte(`[["urlkey","timestamp"],["k","20261201000000"]]`), nil
+				return fmt.Appendf(nil, `[["urlkey","timestamp"],["k",%q]]`, archiveStamp), nil
 			case strings.Contains(u, "web.archive.org/web/"):
 				for _, p := range cliPlatforms {
 					if strings.HasSuffix(u, pin.filename(p)) {
@@ -540,6 +555,12 @@ func TestCLIPinNeedsTwoSourcesThatAgree(t *testing.T) {
 	}
 	if _, source, sumsErr := terraformSums(pin, site("2026-12-06T00:00:00Z", true, good), heldFrom); sumsErr != nil || !strings.Contains(source, "Internet Archive's copy") {
 		t.Fatalf("an Archive capture from before the hold wasn't taken in the tap's place: %q, %v", source, sumsErr)
+	}
+	for _, stamp := range []string{"20261205165958", "20261205000000", "20261201000000.5", "not-a-timestamp"} {
+		archiveStamp = stamp
+		if _, _, sumsErr := terraformSums(pin, site("2026-12-06T00:00:00Z", true, good), heldFrom); sumsErr == nil {
+			t.Errorf("accepted archive capture %q at or after cutoff %v, or malformed", stamp, heldFrom)
+		}
 	}
 	if _, source, sumsErr := terraformSums(pin, site("2026-12-06T00:00:00Z", false, good), time.Time{}); sumsErr != nil || !strings.Contains(source, "pushed 2026-12-06") {
 		t.Fatalf("with no hold, a tap commit pushed after 2026-12-05 was refused: %q, %v", source, sumsErr)

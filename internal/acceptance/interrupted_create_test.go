@@ -259,33 +259,55 @@ func TestAccLifecycle_TaintedImportIsDestroyedTheWayItsRefusalSays(t *testing.T)
 // it.
 func cancelAndRemoveFromFake(t *testing.T, name string) {
 	t.Helper()
-	cancelAndRemoveClusterFromFake(t, clusterAPIPath(name))
+	cancelAndRemoveClusterFromFake(t, clusterAPIPath(name), "")
 }
 
-func cancelAndRemoveClusterFromFake(t *testing.T, path string) {
+func cancelAndRemoveClusterFromFake(t *testing.T, path, expectedUID string) {
 	t.Helper()
-	status, body, err := readFake(path)
+	cancelAndRemoveClusterFromFakeWith(t, currentAcceptanceAPI(), path, expectedUID)
+}
+
+func cancelAndRemoveClusterFromFakeWith(t *testing.T, api acceptanceAPI, path, expectedUID string) {
+	t.Helper()
+	status, body, err := api.read(path)
 	if err != nil || status != http.StatusOK {
 		return
 	}
 	var c struct {
+		UID       string `json:"uid"`
 		State     string `json:"state"`
 		Operation struct {
 			ExecutionID string `json:"executionId"`
 		} `json:"operation"`
 	}
-	if json.Unmarshal(body, &c) == nil && c.State == "creating" && c.Operation.ExecutionID != "" {
-		if err := postFake(path+"/cancel", fmt.Sprintf(`{"executionId":%q}`, c.Operation.ExecutionID)); err != nil {
+	decodeErr := json.Unmarshal(body, &c)
+	if expectedUID != "" && (decodeErr != nil || c.UID != expectedUID) {
+		return
+	}
+	cancelled := decodeErr == nil && c.State == "creating" && c.Operation.ExecutionID != ""
+	if cancelled {
+		if err := postFakeWith(api, path+"/cancel", fmt.Sprintf(`{"executionId":%q}`, c.Operation.ExecutionID)); err != nil {
 			t.Logf("cleanup of %s: %v", path, err)
 		}
 	}
-	if !testwait.Retry(context.WithoutCancel(t.Context()), 200, 0, func(_ int) (bool, time.Duration) {
-		status, body, err := callFake(http.MethodDelete, path)
+	if !testwait.Retry(context.WithoutCancel(t.Context()), 200, 0, func(attempt int) (bool, time.Duration) {
+		firstReadCoversImmediateDelete := !cancelled && attempt == 1
+		checkUID := expectedUID != "" && !firstReadCoversImmediateDelete
+		if checkUID {
+			held, confirmed := seedUIDStillHeld(api, path, expectedUID)
+			if !confirmed {
+				return false, 20 * time.Millisecond
+			}
+			if !held {
+				return true, 0
+			}
+		}
+		status, body, err := api.call(http.MethodDelete, path)
 		if status == http.StatusNotFound {
 			return true, 0
 		}
 		if status >= 200 && status < 300 {
-			awaitFakeGone(t, path)
+			awaitFakeGoneWith(t, api, path)
 			return true, 0
 		}
 		if err != nil || status != http.StatusConflict {
@@ -293,14 +315,28 @@ func cancelAndRemoveClusterFromFake(t *testing.T, path string) {
 			return true, 0
 		}
 		// The fake advances cancellation on reads. DELETE alone can't settle it.
-		if _, _, err := readFake(path); err != nil {
-			t.Errorf("reading %s during cleanup: %v", path, err)
-			return true, 0
+		if expectedUID == "" {
+			if _, _, err := api.read(path); err != nil {
+				t.Errorf("reading %s during cleanup: %v", path, err)
+				return true, 0
+			}
 		}
 		return false, 20 * time.Millisecond
 	}) {
 		t.Errorf("timed out deleting %s", path)
 	}
+}
+
+func seedUIDStillHeld(api acceptanceAPI, path, uid string) (held, confirmed bool) {
+	status, body, err := api.read(path)
+	if err == nil && status == http.StatusNotFound {
+		return false, true
+	}
+	var object platformAnswer
+	if err != nil || status != http.StatusOK || json.Unmarshal(body, &object) != nil || object.UID == "" {
+		return false, false
+	}
+	return object.UID == uid, true
 }
 
 // removeFromFake deletes a cluster a test left on the fake, if it's there.

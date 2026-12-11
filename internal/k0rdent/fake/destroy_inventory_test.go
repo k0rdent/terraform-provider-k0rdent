@@ -70,13 +70,20 @@ func TestDestroyInventoryNamesTheFailedList(t *testing.T) {
 
 func TestDestroyInventoryReadsLaterPages(t *testing.T) {
 	t.Parallel()
+	cursorReads := 0
 	c := inventoryFake(t, func(h http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			if strings.HasSuffix(r.URL.Path, "/networking/networks") {
-				q := r.URL.Query()
+			q := r.URL.Query()
+			switch {
+			case strings.HasSuffix(r.URL.Path, "/networking/networks"):
 				q.Set("limit", "1")
-				r.URL.RawQuery = q.Encode()
+			case strings.HasSuffix(r.URL.Path, "/storage/file-stores"):
+				q.Set("pageSize", "1")
+				if q.Get("pageToken") != "" {
+					cursorReads++
+				}
 			}
+			r.URL.RawQuery = q.Encode()
 			h.ServeHTTP(w, r)
 		})
 	})
@@ -91,10 +98,26 @@ func TestDestroyInventoryReadsLaterPages(t *testing.T) {
 			t.Fatalf("create network: %s", resp.Status)
 		}
 	}
+	for i := range 3 {
+		body := strings.NewReader(fmt.Sprintf(`{"id":"extra-%d","shareType":"general","capacityGiB":10}`, i))
+		resp, err := c.CreateFileStoreWithBody(t.Context(), projectRegion, inventoryProject, "application/json", body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusCreated {
+			t.Fatalf("create file store: %s", resp.Status)
+		}
+	}
 	err := realapi.CheckDestroyedProject(t.Context(), c, projectRegion, inventoryProject)
 	for i := range 3 {
-		if want := fmt.Sprintf("networks extra-%d", i); err == nil || !strings.Contains(err.Error(), want) {
-			t.Fatalf("want %s across three pages, got %v", want, err)
+		for _, kind := range []string{"networks", "file-stores"} {
+			if want := fmt.Sprintf("%s extra-%d", kind, i); err == nil || !strings.Contains(err.Error(), want) {
+				t.Fatalf("want %s across three pages, got %v", want, err)
+			}
 		}
+	}
+	if cursorReads != 2 {
+		t.Fatalf("file-store cursor reads = %d, want two", cursorReads)
 	}
 }

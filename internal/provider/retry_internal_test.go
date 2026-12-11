@@ -968,6 +968,38 @@ func TestAHeldWriteIsResentOnlyAfterADeferralAndARead(t *testing.T) {
 				tc.method, tc.operation, tc.first.status, srv.calls(), *confirms, tc.calls, tc.confirms, err)
 		}
 	}
+
+}
+
+func TestAHeldDeleteHonorsRetryAfterBeforeConfirmation(t *testing.T) {
+	srv := newScriptedServer(t, reply{status: http.StatusServiceUnavailable, retryAfter: "1"}, reply{status: http.StatusOK})
+	var order []string
+	ctx := confirmBeforeResend(context.Background(), func(context.Context) error {
+		order = append(order, "confirm")
+		return nil
+	})
+	rt := noWaitRetry(orderedTransport{base: testTransport(t), order: &order})
+	rt.sleep = func(ctx context.Context, d time.Duration) error {
+		order = append(order, "sleep "+d.String())
+		return ctx.Err()
+	}
+	if _, err := send(ctx, t, rt, http.MethodDelete, srv.URL, ""); err != nil {
+		t.Fatalf("held DELETE after Retry-After: %v", err)
+	}
+	want := []string{"send", "sleep 1s", "confirm", "send"}
+	if !slices.Equal(order, want) {
+		t.Errorf("held DELETE sequence = %v, want %v", order, want)
+	}
+}
+
+type orderedTransport struct {
+	base  http.RoundTripper
+	order *[]string
+}
+
+func (t orderedTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	*t.order = append(*t.order, "send")
+	return t.base.RoundTrip(req)
 }
 
 // droppingTransport drops the first connection before any answer.

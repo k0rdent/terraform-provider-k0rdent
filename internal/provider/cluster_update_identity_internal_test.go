@@ -545,7 +545,7 @@ func TestHeldDeleteResend(t *testing.T) {
 		{502, 2, "active", false, true, ""},
 		{504, 2, "failed", false, true, ""},
 		{0, 2, "active", false, true, ""},
-		{504, maxDeleteAsks, "active", true, false, "Run `terraform destroy` again"},
+		{504, maxDeleteAsks, "active", true, false, ""},
 		{503, 0, "active", true, false, "503"},
 	} {
 		t.Run(fmt.Sprintf("%d then %s, repeated %t", tc.status, tc.after, tc.always), func(t *testing.T) {
@@ -601,9 +601,16 @@ func TestHeldDeleteResend(t *testing.T) {
 			if tc.status == 503 {
 				want = rt.retries + 1
 			}
+			text := diagText(diags)
 			if deletes != want || waits != tc.waits || diags.HasError() != tc.always ||
-				(len(diags.Warnings()) > 0) != (tc.after == "another UID") || !strings.Contains(diagText(diags), tc.diagnostic) {
-				t.Errorf("sent %d deletes, want %d, waits %t, diagnostics:\n%s", deletes, want, waits, diagText(diags))
+				(len(diags.Warnings()) > 0) != (tc.after == "another UID") || !strings.Contains(text, tc.diagnostic) {
+				t.Errorf("sent %d deletes, want %d, waits %t, diagnostics:\n%s", deletes, want, waits, text)
+			}
+			if tc.status == http.StatusGatewayTimeout && tc.always {
+				wantAdvice := repeatedClusterDeleteAdvice(tc.after)
+				if got := lastDiagnosticParagraph(text); got != wantAdvice {
+					t.Errorf("lost-delete advice = %q, want %q", got, wantAdvice)
+				}
 			}
 		})
 	}

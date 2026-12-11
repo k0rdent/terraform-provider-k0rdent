@@ -56,6 +56,12 @@ func ratchet(args []string, dir string, stdout, stderr *cliout.Writer) error {
 	if err := flags.Parse(args); err != nil {
 		return err
 	}
+	baseRequired := false
+	flags.Visit(func(f *flag.Flag) {
+		if f.Name == "base" {
+			baseRequired = true
+		}
+	})
 	modes := 0
 	for _, selected := range []bool{*density != "", *sdkGodoc, *sdkBaseline != ""} {
 		if selected {
@@ -70,45 +76,143 @@ func ratchet(args []string, dir string, stdout, stderr *cliout.Writer) error {
 	}
 	switch {
 	case *density != "":
-		return checkDensity(dir, *density, stdout, stderr)
+		return checkDensity(dir, *density, *base, baseRequired, stdout, stderr)
 	case *sdkGodoc:
 		return checkSDKGodoc(dir, stdout, stderr)
 	case *sdkBaseline != "":
 		return checkSDKComments(dir, *sdkBaseline, stdout, stderr)
 	default:
-		return fileRatchet(dir, *baseline, *base, *write, stdout, stderr)
+		return fileRatchet(dir, *baseline, *base, baseRequired, *write, stdout, stderr)
 	}
 }
 
-func fileRatchet(dir, baseline, base string, write bool, stdout, stderr *cliout.Writer) error {
-	path := filepath.Join(dir, baseline)
-	current, err := currentCounts(dir)
-	if err != nil {
-		return err
+func baselinePath(dir, name string) string {
+	if filepath.IsAbs(name) {
+		return name
 	}
+	return filepath.Join(dir, name)
+}
+
+func fileRatchet(dir, baseline, base string, baseRequired, write bool, stdout, stderr *cliout.Writer) error {
+	path := baselinePath(dir, baseline)
 	if write {
+		current, err := currentCounts(dir)
+		if err != nil {
+			return err
+		}
 		if err := writeBaseline(path, current); err != nil {
 			return err
 		}
 		stdout.Printf("wrote a baseline of %d lines in %d files\n", total(current), len(current))
 		return nil
 	}
-	return reportFileComments(dir, path, base, current, stdout, stderr)
+	return reportFileComments(dir, path, base, baseRequired, stdout, stderr)
 }
 
-func reportFileComments(dir, path, base string, current map[string]int, stdout, stderr *cliout.Writer) error {
+func reportFileComments(dir, path, base string, baseRequired bool, stdout, stderr *cliout.Writer) error {
 	recorded, err := readBaseline(path)
 	if err != nil {
 		return fmt.Errorf("read the baseline: %w", err)
 	}
+	baseRecorded := map[string]int(nil)
+	raw, ok, err := baseRevisionFile(dir, base, path, baseRequired)
+	if err != nil {
+		return err
+	}
+	if ok {
+		baseRecorded, err = parseBaseline(path+" at "+base, raw)
+		if err != nil {
+			return fmt.Errorf("read the base baseline: %w", err)
+		}
+	}
+	files, err := sourceFiles(dir)
+	if err != nil {
+		return err
+	}
+	current := make(map[string]int, len(files))
+	for _, name := range files {
+		current[name] = 0
+	}
 	moved := map[string]string{}
-	if renameable(recorded, current) {
+	if renameable(recorded, current) || renameable(baseRecorded, current) {
 		if moved, err = renames(dir, base); err != nil {
 			return fmt.Errorf("find renamed files: %w", err)
 		}
 	}
+	warnFileReferences(recorded, baseRecorded, current, moved, stderr)
+	for _, name := range union(recorded, nil) {
+		now := ceilingPath(name, recorded, current, moved)
+		if now == "" {
+			continue
+		}
+		current[now], err = countFile(filepath.Join(dir, now))
+		if err != nil {
+			return fmt.Errorf("parse %s: %w", now, err)
+		}
+	}
 	reportFileCounts(recorded, current, moved, stdout, stderr)
 	return nil
+}
+
+func noBaseRevision() ([]byte, bool, error) { return nil, false, nil }
+
+func baseRevisionFile(dir, base, path string, required bool) ([]byte, bool, error) {
+	if base == "" {
+		return noBaseRevision()
+	}
+	dir, err := filepath.Abs(dir)
+	if err != nil {
+		return nil, false, err
+	}
+	path, err = filepath.Abs(path)
+	if err != nil {
+		return nil, false, err
+	}
+	rel, err := filepath.Rel(dir, path)
+	if err != nil {
+		return noBaseRevision()
+	}
+	if rel == ".." || strings.HasPrefix(rel, "../") {
+		return noBaseRevision()
+	}
+	mergeBase, err := gitOut(dir, nil, "merge-base", "HEAD", base)
+	if err != nil {
+		if !required {
+			return noBaseRevision()
+		}
+		if _, headErr := gitOut(dir, nil, "rev-parse", "--verify", "HEAD"); headErr != nil {
+			return noBaseRevision()
+		}
+		return nil, false, fmt.Errorf("find the merge base with %s: %w", base, err)
+	}
+	raw, err := gitOut(dir, nil, "show", strings.TrimSpace(mergeBase)+":"+filepath.ToSlash(rel))
+	if err != nil {
+		return noBaseRevision()
+	}
+	return []byte(raw), true, nil
+}
+
+func warnFileReferences(recorded, base, current map[string]int, moved map[string]string, stderr *cliout.Writer) {
+	for _, old := range union(base, nil) {
+		name := old
+		if _, ok := recorded[name]; !ok {
+			if renamed := moved[old]; renamed != "" {
+				name = renamed
+			}
+		}
+		previous, proposed := base[old], recorded[name]
+		var rename string
+		if name != old {
+			rename = " (renamed from " + old + ")"
+		}
+		if _, ok := recorded[name]; !ok {
+			if _, exists := current[name]; exists {
+				stderr.Printf("warning: %s has no ceiling, base had %d%s (info only)\n", name, previous, rename)
+			}
+		} else if proposed > previous {
+			stderr.Printf("warning: %s ceiling rose from %d to %d%s (info only)\n", name, previous, proposed, rename)
+		}
+	}
 }
 
 func reportFileCounts(recorded, current map[string]int, moved map[string]string, stdout, stderr *cliout.Writer) {
@@ -202,10 +306,21 @@ func renames(dir, base string) (_ map[string]string, err error) {
 	return moved, nil
 }
 
+func gitEnvironment(extra []string) []string {
+	var env []string
+	for _, entry := range os.Environ() {
+		name, _, _ := strings.Cut(entry, "=")
+		if name != "GIT_DIR" && name != "GIT_WORK_TREE" && name != "GIT_INDEX_FILE" {
+			env = append(env, entry)
+		}
+	}
+	return append(env, extra...)
+}
+
 func gitOut(dir string, env []string, args ...string) (string, error) {
 	cmd := exec.Command("git", args...)
 	cmd.Dir = dir
-	cmd.Env = append(os.Environ(), env...)
+	cmd.Env = gitEnvironment(env)
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
 	out, err := cmd.Output()
@@ -230,14 +345,15 @@ func sourceFiles(dir string) ([]string, error) {
 }
 
 func goSourceFiles(dir string) ([]string, error) {
-	cmd := exec.Command("git", "ls-files", "--cached", "--others", "--exclude-standard", "--", goPathspec)
+	cmd := exec.Command("git", "ls-files", "--cached", "--others", "--exclude-standard", "-z", "--", goPathspec)
 	cmd.Dir = dir
+	cmd.Env = gitEnvironment(nil)
 	out, err := cmd.Output()
 	if err != nil {
 		return nil, fmt.Errorf("list the Go files: %w", err)
 	}
 	var files []string
-	for _, name := range strings.Split(strings.TrimSpace(string(out)), "\n") {
+	for _, name := range strings.Split(string(out), "\x00") {
 		if name == "" {
 			continue
 		}
@@ -333,6 +449,10 @@ func readBaseline(path string) (map[string]int, error) {
 	if err != nil {
 		return nil, err
 	}
+	return parseBaseline(path, body)
+}
+
+func parseBaseline(path string, body []byte) (map[string]int, error) {
 	counts := map[string]int{}
 	scanner := bufio.NewScanner(bytes.NewReader(body))
 	for line := 1; scanner.Scan(); line++ {
@@ -355,6 +475,9 @@ func readBaseline(path string) (map[string]int, error) {
 func writeBaseline(path string, counts map[string]int) error {
 	var out strings.Builder
 	for _, name := range union(counts, nil) {
+		if strings.ContainsAny(name, "\t\n") {
+			return fmt.Errorf("the baseline cannot represent path %q: tabs and newlines are reserved", name)
+		}
 		fmt.Fprintf(&out, "%s\t%d\n", name, counts[name])
 	}
 	return os.WriteFile(path, []byte(out.String()), 0o644) //nolint:gosec // a tracked text file

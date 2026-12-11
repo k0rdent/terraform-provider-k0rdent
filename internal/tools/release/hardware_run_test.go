@@ -4,6 +4,10 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"slices"
@@ -78,6 +82,108 @@ func TestHardwareResumeScopeIncludesEndpointPath(t *testing.T) {
 	b := driverFor("https://h/b/")
 	if a.progress.Scope == b.progress.Scope {
 		t.Errorf("endpoint paths produced the same resume scope %q", a.progress.Scope)
+	}
+}
+
+func TestReleaseProofDirectoryMustBeIgnoredInsideTheCheckout(t *testing.T) {
+	repo := t.TempDir()
+	cliDir := t.TempDir()
+	t.Chdir(repo)
+	clearScratchGitEnvironment(t)
+	testGit(t, repo, "init", "-q")
+	testGit(t, repo, "commit", "--allow-empty", "-qm", "Provider source")
+	inputs := func(directory string) env {
+		return env{"RELEASE_PROOF_DIR": directory, "RELEASE_CLI_DIR": cliDir}
+	}
+
+	unignored := filepath.Join(repo, "local-proof")
+	if _, _, _, err := releaseRunInputs(inputs(unignored), proofHardware); err == nil ||
+		!strings.Contains(err.Error(), "Git-ignored") {
+		t.Fatalf("unignored in-checkout proof directory returned %v", err)
+	}
+	if _, err := os.Stat(unignored); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("validation created the rejected proof directory: %v", err)
+	}
+
+	if err := os.WriteFile(filepath.Join(repo, ".gitignore"), []byte("ignored-proof/\ntracked-proof/\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	testGit(t, repo, "add", ".gitignore")
+	testGit(t, repo, "commit", "-qm", "Ignore local proof directories")
+	ignored := filepath.Join(repo, "ignored-proof")
+	if _, _, _, err := releaseRunInputs(inputs(ignored), proofHardware); err != nil {
+		t.Fatalf("ignored empty proof directory was rejected: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(ignored, hardwareProgressFile), []byte("progress"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, _, err := releaseRunInputs(inputs(ignored), proofHardware); err != nil {
+		t.Fatalf("ignored proof directory could not resume: %v", err)
+	}
+
+	tracked := filepath.Join(repo, "tracked-proof")
+	if err := os.Mkdir(tracked, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(tracked, "proof.json"), []byte("tracked"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	testGit(t, repo, "add", "-f", "tracked-proof/proof.json")
+	testGit(t, repo, "commit", "-qm", "Track a proof fixture")
+	if _, _, _, err := releaseRunInputs(inputs(tracked), proofHardware); err == nil ||
+		!strings.Contains(err.Error(), "tracked files") {
+		t.Fatalf("ignored proof directory with tracked files returned %v", err)
+	}
+}
+
+func TestReleaseProofDirectoryRejectsCaseAliasOfCheckout(t *testing.T) {
+	parent := t.TempDir()
+	repo := filepath.Join(parent, "Checkout")
+	if err := os.Mkdir(repo, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	alias := filepath.Join(parent, "checkout")
+	if _, err := os.Stat(alias); errors.Is(err, os.ErrNotExist) {
+		t.Skip("fixture requires a case-insensitive filesystem")
+	} else if err != nil {
+		t.Fatal(err)
+	}
+	t.Chdir(repo)
+	clearScratchGitEnvironment(t)
+	testGit(t, repo, "init", "-q")
+	testGit(t, repo, "commit", "--allow-empty", "-qm", "Provider source")
+	proof := filepath.Join(alias, "local-proof")
+	_, _, _, inputErr := releaseRunInputs(env{"RELEASE_PROOF_DIR": proof, "RELEASE_CLI_DIR": t.TempDir()}, proofHardware)
+	if inputErr == nil || !strings.Contains(inputErr.Error(), "Git-ignored") {
+		t.Errorf("unignored proof under the checkout case alias returned %v, want early refusal", inputErr)
+	}
+	if _, err := os.Stat(proof); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("validation created the rejected proof directory: stat returned %v", err)
+	}
+	if err := os.WriteFile(".gitignore", []byte("Proof/\nproof/\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir("Proof", 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join("Proof", "journal.jsonl"), []byte("{}\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	testGit(t, repo, "add", "-f", "Proof/journal.jsonl")
+	testGit(t, repo, "add", ".gitignore")
+	testGit(t, repo, "commit", "-qm", "Track a path in the proof directory")
+	if err := validateReleaseProofDirectory(filepath.Join(repo, "proof")); err == nil || !strings.Contains(err.Error(), "tracked files") {
+		t.Errorf("validation accepted the case alias of a directory with a tracked journal: %v", err)
+	}
+}
+
+func clearScratchGitEnvironment(t *testing.T) {
+	t.Helper()
+	for _, name := range []string{"GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE"} {
+		t.Setenv(name, "")
+		if err := os.Unsetenv(name); err != nil {
+			t.Fatal(err)
+		}
 	}
 }
 
@@ -236,6 +342,142 @@ func TestHardwareCapacityIsCheckedAgainBeforeDeferredPipelines(t *testing.T) {
 	}
 }
 
+func TestDeferredPipelineChecksCapacityThroughDriver(t *testing.T) {
+	makeDir := t.TempDir()
+	marker := filepath.Join(t.TempDir(), "make-called")
+	script := "#!/bin/sh\n: > \"$MAKE_MARKER\"\n"
+	if err := os.WriteFile(filepath.Join(makeDir, "make"), []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	path := makeDir + string(os.PathListSeparator) + os.Getenv("PATH")
+	t.Setenv("PATH", path)
+	t.Setenv("MAKE_MARKER", marker)
+	t.Setenv("REAL_API_VERSION", "v1.3.0")
+	settings := env{"PATH": path, "MAKE_MARKER": marker}
+	var report bytes.Buffer
+	driver := hardwareReleaseDriver{do: settings, directory: t.TempDir(), cliDir: t.TempDir(), report: &report}
+	err := driver.run(t.Context(), releaseStep{CLI: "terraform/1.17.2", Step: stepPipeline})
+	if err == nil || !strings.Contains(err.Error(), "REAL_API_ORGANIZATION_ID and K0RDENT_PROJECT must be organization and project IDs") {
+		t.Fatalf("deferred pipeline returned %v, want the quota configuration error", err)
+	}
+	if _, err := os.Stat(marker); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("deferred pipeline invoked make despite the quota error: %v", err)
+	}
+}
+
+func TestKindReleaseAndFixtureUseTheSameGatewayValidation(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name, endpoint string
+		valid          bool
+	}{
+		{"valid origin", "http://localhost:14000", true},
+		{"valid IPv4 origin", "http://127.0.0.1:14000", true},
+		{"valid IPv6 origin", "http://[::1]:14000", true},
+		{"HTTPS origin", "https://localhost:14000", false},
+		{"other loopback address", "http://127.0.0.2:14000", false},
+		{"uppercase localhost", "http://LOCALHOST:14000", false},
+		{"trailing slash", "http://localhost:14000/", false},
+		{"missing port", "http://localhost", false},
+		{"invalid port", "http://localhost:7999", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			releaseErr := startKindRelease(t.Context(), env{"K0RDENT_ENDPOINT": tc.endpoint}, io.Discard)
+			wantReleaseError := "require a loopback API endpoint"
+			if tc.valid {
+				wantReleaseError = "set REAL_API_KUBE_CONTEXT"
+			}
+			_, fixtureErr := readKindFixtureTarget(env{
+				"K0RDENT_ENDPOINT": tc.endpoint, "REAL_API_KUBE_CONTEXT": "kind-release",
+				"K0RDENT_REGION": "local", "K0RDENT_PROJECT": "fixture-project",
+			})
+			if releaseErr == nil || !strings.Contains(releaseErr.Error(), wantReleaseError) || (fixtureErr == nil) != tc.valid {
+				t.Fatalf("release error = %v, fixture error = %v, want release error containing %q and valid = %t", releaseErr, fixtureErr, wantReleaseError, tc.valid)
+			}
+		})
+	}
+}
+
+func TestHardwareReleaseRejectsLoopbackIndependentOfKindGatewayRules(t *testing.T) {
+	t.Parallel()
+	for _, target := range []string{
+		"https://localhost", "https://127.0.0.2:7999", "https://[::1]:14000/", "https://LOCALHOST:14000",
+	} {
+		t.Run(target, func(t *testing.T) {
+			endpoint, err := url.Parse(target)
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, err = newHardwareReleaseDriver(env{
+				"K0RDENT_ENDPOINT": target, "REAL_API_CONFIRM": endpoint.Host,
+			}, io.Discard)
+			if err == nil || !strings.Contains(err.Error(), "HTTPS hardware API origin") {
+				t.Fatalf("hardware endpoint validation returned %v, want loopback refusal", err)
+			}
+		})
+	}
+}
+
+func TestHardwareRestWaitsForUnavailableStorage(t *testing.T) {
+	makeDir := t.TempDir()
+	script := "#!/bin/sh\n: > \"$MAKE_MARKER\"\n"
+	if err := os.WriteFile(filepath.Join(makeDir, "make"), []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	path := makeDir + string(os.PathListSeparator) + os.Getenv("PATH")
+	t.Setenv("PATH", path)
+	for _, stepName := range []string{stepStorage, stepRest} {
+		t.Run(stepName, func(t *testing.T) {
+			makeMarker := filepath.Join(t.TempDir(), "make-called")
+			quota := hardwareQuotaHTTP(t, "8")
+			api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.Method + " " + r.URL.Path {
+				case "GET /v1/regions/region-a/compute/cluster-types/fixture-type":
+					w.Header().Set("Content-Type", "application/json")
+					if _, writeErr := w.Write([]byte(`{"status":"available","nodePools":[{"role":"worker"}]}`)); writeErr != nil {
+						t.Errorf("writing test response: %v", writeErr)
+					}
+				case "GET /v1/regions/region-a/storage/share-types":
+					var entries string
+					const inactive = `{"state":"creating"}`
+					switch r.URL.Query().Get("offset") {
+					case "", "0":
+						entries = strings.Repeat(inactive+",", 499) + inactive
+					case "500":
+						entries = inactive
+					default:
+						w.WriteHeader(http.StatusBadRequest)
+						return
+					}
+					w.Header().Set("Content-Type", "application/json")
+					if _, writeErr := w.Write([]byte(`{"shareTypes":[` + entries + `],"totalCount":501}`)); writeErr != nil {
+						t.Errorf("writing test response: %v", writeErr)
+					}
+				default:
+					quota.ServeHTTP(w, r)
+				}
+			}))
+			t.Cleanup(api.Close)
+			prom := httptest.NewServer(hardwareCapacityHTTP(t, []int{8}, 0, ""))
+			t.Cleanup(prom.Close)
+			settings := hardwarePreflightEnv(api.URL, prom.URL)
+			settings["REAL_API_CLUSTER_TYPE"] = "fixture-type"
+			settings["PATH"] = path
+			settings["MAKE_MARKER"] = makeMarker
+			var report bytes.Buffer
+			driver := hardwareReleaseDriver{do: settings, directory: t.TempDir(), cliDir: t.TempDir(), report: &report}
+			err := driver.run(t.Context(), releaseStep{CLI: hardwareTerraform, Step: stepName})
+			if !errors.Is(err, errHardwareStorageUnavailable) {
+				_, markerErr := os.Stat(makeMarker)
+				t.Fatalf("%s returned %v and invoked make = %t, want the typed storage wait before make", stepName, err, markerErr == nil)
+			}
+			if _, err := os.Stat(makeMarker); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("%s invoked make despite unavailable storage", stepName)
+			}
+		})
+	}
+}
+
 func TestHardwareReleaseSweepsAfterFailureAndCancellation(t *testing.T) {
 	t.Parallel()
 	steps := fixtureHardwareSteps()
@@ -316,6 +558,49 @@ func TestHardwareReleaseResumesOnlyAfterPassedPrerequisites(t *testing.T) {
 	}
 }
 
+func TestReleaseUpgradeRunsTheFullSuiteWithAReleaseDeadline(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		run  func(context.Context, *hardwareReleaseDriver) error
+	}{
+		{"hardware", func(ctx context.Context, driver *hardwareReleaseDriver) error {
+			return driver.run(ctx, releaseStep{CLI: hardwareTerraform, Step: stepUpgrade})
+		}},
+		{"kind", func(ctx context.Context, driver *hardwareReleaseDriver) error {
+			_, err := runKindReleaseStep(ctx, driver, "localhost", releaseStep{CLI: hardwareTerraform, Step: stepUpgrade})
+			return err
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			directory := t.TempDir()
+			record := filepath.Join(directory, "make-args")
+			makeScript := "#!/bin/sh\n" +
+				"printf '%s\\n' \"$@\" > \"$RECORD_ARGS\"\n" +
+				"printf '%s\\n' '    --- PASS: TestAccPipeline_UpgradeFromPreviousRelease/walkthrough/cluster (1.2s)'\n"
+			if err := os.WriteFile(filepath.Join(directory, "make"), []byte(makeScript), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			t.Setenv("PATH", directory)
+			var report bytes.Buffer
+			driver := &hardwareReleaseDriver{
+				do:        env{"PATH": directory, "RECORD_ARGS": record, "REAL_API_CONFIRM": "hardware.invalid", "DIRS": "cluster"},
+				directory: directory, cliDir: directory, report: &report,
+			}
+			if err := tc.run(t.Context(), driver); err != nil {
+				t.Fatal(err)
+			}
+			args := strings.Fields(strings.ReplaceAll(string(readFile(t, record)), "\n", " "))
+			raw := string(readFile(t, record))
+			if !strings.Contains(raw, "TESTACC_FLAGS=-count=1 -timeout 24h -parallel 8 -v\n") {
+				t.Errorf("make arguments lack the release timeout and verbose flags: %q", args)
+			}
+			if !strings.Contains(raw, "DIRS=\n") || strings.Contains(raw, "DIRS=cluster\n") {
+				t.Errorf("make arguments did not explicitly clear DIRS: %q", args)
+			}
+		})
+	}
+}
+
 func TestReleaseDoesNotCreditSkippedOrMissingCases(t *testing.T) {
 	t.Parallel()
 	cases := []struct {
@@ -328,9 +613,11 @@ func TestReleaseDoesNotCreditSkippedOrMissingCases(t *testing.T) {
 		{"pipeline", "--- PASS: TestAccPipeline_RetryWhileCreating (1.2s)\n", false},
 		{"pipeline", "--- PASS: TestAccPipeline_RetryWhileCreating (1.2s)\n--- PASS: TestAccPipeline_RecoverAfterRunnerLoss (0.1s)\nlandscape gap no-hosts: the scale back to zero is left out\n", false},
 		{"pipeline", "ok ./internal/acceptance\n", false},
-		{"smoke", "    --- PASS: TestAccAnAbsoluteClusterTypeCreates/cluster (1.2s)\n", true},
-		{"smoke", "--- PASS: TestAccAnAbsoluteClusterTypeCreates/instance_group (1.2s)\n", false},
+		{"smoke", "    --- PASS: TestAccCluster_AbsoluteClusterTypeCreates/cluster (1.2s)\n", true},
+		{"smoke", "    --- PASS: TestAccAnAbsoluteClusterTypeCreates/cluster (1.2s)\n", false},
+		{"smoke", "--- PASS: TestAccCluster_AbsoluteClusterTypeCreates/instance_group (1.2s)\n", false},
 		{"upgrade", "    --- PASS: TestAccPipeline_UpgradeFromPreviousRelease/walkthrough/cluster (1.2s)\n", true},
+		{"upgrade", "coverage not checked: DIRS runs only some directories\n    --- PASS: TestAccPipeline_UpgradeFromPreviousRelease/walkthrough/cluster (1.2s)\n", false},
 	}
 	index := []string{"TestAccPipeline_RetryWhileCreating", "TestAccPipeline_RecoverAfterRunnerLoss"}
 	for _, c := range cases {
@@ -430,6 +717,7 @@ func TestReservedKindRequiresBothEmptyPoolChecksOnAffectedAPI(t *testing.T) {
 		{"missing guard", affected + probe, false, true},
 		{"missing probe", affected + guard, false, true},
 		{"ordinary fixed API success", fixed, false, false},
+		{"fixed API with a long diagnostic", strings.Repeat("x", 70<<10) + "\n" + fixed, false, false},
 		{"fixed API cannot claim platform wait", fixed + guard + probe, false, true},
 		{"no API version", guard + probe, false, true},
 	} {

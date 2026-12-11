@@ -17,6 +17,7 @@ var (
 
 type declaration struct {
 	kind, name, receiver string
+	identity             string
 	text                 strings.Builder
 	model                bool
 	names                []string
@@ -30,8 +31,57 @@ func parseSource(name string, raw []byte) ([]*declaration, int, error) {
 		return nil, 0, err
 	}
 	code, text := sourceMasks(set, file, raw)
-	decls, comments := splitDeclarations(raw, code, text)
+	identities := make(map[int]string, len(file.Decls))
+	for _, decl := range file.Decls {
+		identities[set.PositionFor(decl.Pos(), false).Offset] = rewriteDeclarationIdentity(decl)
+	}
+	decls, comments := splitDeclarations(raw, code, text, identities)
 	return decls, comments, nil
+}
+
+func rewriteDeclarationIdentity(decl ast.Decl) string {
+	switch decl := decl.(type) {
+	case *ast.FuncDecl:
+		if decl.Recv != nil && len(decl.Recv.List) > 0 {
+			if receiver := receiverTypeName(decl.Recv.List[0].Type); receiver != "" {
+				return receiver + "." + decl.Name.Name
+			}
+		}
+		return decl.Name.Name
+	case *ast.GenDecl:
+		if decl.Tok != token.VAR && decl.Tok != token.CONST && decl.Tok != token.TYPE {
+			return ""
+		}
+		var names []string
+		for _, spec := range decl.Specs {
+			switch spec := spec.(type) {
+			case *ast.ValueSpec:
+				for _, name := range spec.Names {
+					names = append(names, name.Name)
+				}
+			case *ast.TypeSpec:
+				names = append(names, spec.Name.Name)
+			}
+		}
+		return decl.Tok.String() + "." + strings.Join(names, ",")
+	default:
+		return ""
+	}
+}
+
+func receiverTypeName(expr ast.Expr) string {
+	switch expr := ast.Unparen(expr).(type) {
+	case *ast.Ident:
+		return expr.Name
+	case *ast.StarExpr:
+		return receiverTypeName(expr.X)
+	case *ast.IndexExpr:
+		return receiverTypeName(expr.X)
+	case *ast.IndexListExpr:
+		return receiverTypeName(expr.X)
+	default:
+		return ""
+	}
 }
 
 // The classifier sees punctuation at the opening quote and blanks the rest.
@@ -79,16 +129,16 @@ func blank(source []byte) {
 	}
 }
 
-func splitDeclarations(raw, code, text []byte) ([]*declaration, int) {
+func splitDeclarations(raw, code, text []byte, identities map[int]string) ([]*declaration, int) {
 	var decls []*declaration
 	var current *declaration
-	comments := 0
+	comments, offset := 0, 0
 	for line := range strings.SplitSeq(string(code), "\n") {
 		n := len(line)
 		if strings.TrimSpace(line) != "" {
 			lexical := string(text[:n])
 			if kind := newDeclaration(current, lexical); kind != "" {
-				current = &declaration{kind: kind}
+				current = &declaration{kind: kind, identity: identities[offset]}
 				decls = append(decls, current)
 			}
 			current.addLine(line, lexical)
@@ -97,6 +147,7 @@ func splitDeclarations(raw, code, text []byte) ([]*declaration, int) {
 		}
 		step := min(n+1, len(text))
 		text, raw = text[step:], raw[step:]
+		offset += step
 	}
 	for _, decl := range decls {
 		decl.findNames()

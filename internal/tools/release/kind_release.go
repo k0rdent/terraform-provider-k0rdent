@@ -6,12 +6,12 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"net"
 	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -25,7 +25,7 @@ const (
 
 func startKindRelease(ctx context.Context, e env, report io.Writer) error {
 	endpoint, err := url.Parse(e["K0RDENT_ENDPOINT"])
-	if err != nil || endpoint == nil || !kindReleaseEndpoint(endpoint) {
+	if err != nil || !kindGatewayEndpoint(endpoint) {
 		return errors.New("release-candidate kind checks require a loopback API endpoint")
 	}
 	if !strings.HasPrefix(e["REAL_API_KUBE_CONTEXT"], "kind-") {
@@ -81,13 +81,21 @@ func startKindRelease(ctx context.Context, e env, report io.Writer) error {
 	return writeHardwareJSON(filepath.Join(directory, "kind.json"), receipt)
 }
 
-func kindReleaseEndpoint(endpoint *url.URL) bool {
-	if endpoint.User != nil || endpoint.RawQuery != "" || endpoint.ForceQuery || endpoint.Fragment != "" ||
-		(endpoint.Scheme != "http" && endpoint.Scheme != httpsScheme) {
+func kindGatewayEndpoint(endpoint *url.URL) bool {
+	if !kindFixtureLoopback(endpoint) || endpoint.User != nil || endpoint.Path != "" || endpoint.RawQuery != "" ||
+		endpoint.ForceQuery || endpoint.Fragment != "" {
 		return false
 	}
-	host := endpoint.Hostname()
-	return strings.EqualFold(host, loopbackHostname) || net.ParseIP(host).IsLoopback()
+	port, err := strconv.Atoi(endpoint.Port())
+	return err == nil && port >= 8000 && port <= 65345
+}
+
+func kindFixtureLoopback(u *url.URL) bool {
+	return u != nil && u.Scheme == "http" && kindFixtureLocalHost(u.Hostname())
+}
+
+func kindFixtureLocalHost(host string) bool {
+	return host == loopbackHostname || host == "127.0.0.1" || host == "::1"
 }
 
 func runKindReleaseStep(ctx context.Context, driver *hardwareReleaseDriver, host string, step releaseStep) (bool, error) {
@@ -97,7 +105,7 @@ func runKindReleaseStep(ctx context.Context, driver *hardwareReleaseDriver, host
 	case "verify":
 		args = []string{"test-kind-verify", "real-api-record-release-check"}
 	case stepUpgrade:
-		args = []string{"test-kind-upgrade", "UPGRADE_CLIS=" + binary, "UPGRADE_KEEP=1"}
+		args = []string{"test-kind-upgrade", "UPGRADE_CLIS=" + binary, "UPGRADE_KEEP=1", "DIRS=", releaseUpgradeTestFlags}
 	case stepPipeline:
 		return runKindPipeline(ctx, driver, host, step, binary)
 	default:
@@ -152,6 +160,7 @@ func kindEmptyPoolEvidence(log io.Reader) (bool, error) {
 	var version string
 	var guardPassed, probeFailed bool
 	scan := bufio.NewScanner(log)
+	scan.Buffer(make([]byte, 64<<10), 4<<20)
 	for scan.Scan() {
 		line := scan.Text()
 		if _, value, ok := strings.Cut(line, versionLine); ok {
@@ -200,6 +209,9 @@ func releaseRunInputs(e env, environment string) (dir, cliDir, tree string, err 
 	if err != nil {
 		return "", "", "", err
 	}
+	if validationErr := validateReleaseProofDirectory(dir); validationErr != nil {
+		return "", "", "", validationErr
+	}
 	if directoryErr := os.MkdirAll(dir, 0o700); directoryErr != nil {
 		return "", "", "", directoryErr
 	}
@@ -219,6 +231,120 @@ func releaseRunInputs(e env, environment string) (dir, cliDir, tree string, err 
 		return "", "", "", errors.New("release checks need a clean source checkout")
 	}
 	return dir, cliDir, tree, nil
+}
+
+func validateReleaseProofDirectory(dir string) error {
+	root, err := hardwareGit("rev-parse", "--show-toplevel")
+	if err != nil {
+		return err
+	}
+	root, err = releaseCanonicalPath(root)
+	if err != nil {
+		return err
+	}
+	dir, err = releaseCanonicalPath(dir)
+	if err != nil {
+		return err
+	}
+	relative, err := releaseProofRelativePath(root, dir)
+	if err != nil || relative == "" {
+		return err
+	}
+	relative, err = proofPathSpelling(root, relative)
+	if err != nil {
+		return err
+	}
+	invalid := errors.New("RELEASE_PROOF_DIR inside the source checkout must be Git-ignored and contain no tracked files. Use a Git-ignored proof directory or a path outside the checkout")
+	tracked, err := hardwareGit("ls-files", "--", ":(literal)"+filepath.ToSlash(relative))
+	if err != nil {
+		return err
+	}
+	if tracked != "" {
+		return invalid
+	}
+	ignorePath := relative
+	if ignorePath != "." {
+		ignorePath += string(filepath.Separator)
+	}
+	ignored, ignoreErr := hardwareGit("check-ignore", "--", ignorePath)
+	if ignoreErr != nil || ignored == "" {
+		return invalid
+	}
+	return nil
+}
+
+func proofPathSpelling(root, relative string) (string, error) {
+	if relative == "." {
+		return relative, nil
+	}
+	parts := strings.Split(relative, string(filepath.Separator))
+	parent := root
+	for i, part := range parts {
+		info, err := os.Stat(filepath.Join(parent, part))
+		if errors.Is(err, os.ErrNotExist) {
+			break
+		}
+		if err != nil {
+			return "", err
+		}
+		entries, err := os.ReadDir(parent)
+		if err != nil {
+			return "", err
+		}
+		for _, entry := range entries {
+			if strings.EqualFold(entry.Name(), part) {
+				onDisk, infoErr := entry.Info()
+				if infoErr == nil && os.SameFile(onDisk, info) {
+					parts[i] = entry.Name()
+					break
+				}
+			}
+		}
+		parent = filepath.Join(parent, parts[i])
+	}
+	return filepath.Join(parts...), nil
+}
+
+func releaseProofRelativePath(root, dir string) (string, error) {
+	rootInfo, err := os.Stat(root)
+	if err != nil {
+		return "", err
+	}
+	relative := "."
+	for {
+		info, err := os.Stat(dir)
+		if err == nil && os.SameFile(rootInfo, info) {
+			return relative, nil
+		}
+		if err != nil && !errors.Is(err, os.ErrNotExist) {
+			return "", err
+		}
+		parent := filepath.Dir(dir)
+		if parent == dir {
+			return "", nil
+		}
+		relative = filepath.Join(filepath.Base(dir), relative)
+		dir = parent
+	}
+}
+
+func releaseCanonicalPath(path string) (string, error) {
+	var suffix string
+	for {
+		resolved, err := filepath.EvalSymlinks(path)
+		if err == nil {
+			return filepath.Join(resolved, suffix), nil
+		}
+		if !errors.Is(err, os.ErrNotExist) {
+			return "", err
+		}
+		parent := filepath.Dir(path)
+		if parent == path {
+			return "", err
+		}
+		suffix = filepath.Join(filepath.Base(path), suffix)
+		path = parent
+	}
 }
 
 func runKindPipelineFixtureCommand(ctx context.Context, args []string, e env, out io.Writer) (err error) {
