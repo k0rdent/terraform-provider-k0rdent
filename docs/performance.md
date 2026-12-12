@@ -7,16 +7,18 @@ How large a configuration can be, and how long its commands take.
 **1,000 managed resources in one configuration** (one root module, one
 state).
 
-At that size, with Terraform's default `-parallelism=10`:
+At that size, these historical `da0afb34` measurements used Terraform's
+default `-parallelism=10`:
 
-| Command | Local platform (3ms a request) | Remote platform (50ms a request) |
+| Command | Local fake (3ms a request) | Remote platform (50ms a request) |
 | --- | ---: | ---: |
 | `terraform plan` | 2s | 7s |
 | `terraform plan -refresh-only` | 1s | 6s |
 | `terraform apply`, creating all 1,000 | 29s | 54s |
 
 Apply times leave out how long the platform takes to build each object. The
-50ms column is a model, not a measurement of a real deployment.
+50ms column is a model against the same historical baseline, not a measurement
+of a real deployment.
 
 - Plan and refresh read each resource about once, so their time grows in
   step with the resource count.
@@ -45,7 +47,9 @@ or through `terraform_remote_state`.
 
 ## Figures at `-parallelism=10`
 
-Measured against the local fake, 3ms a request:
+These are historical measurements from the removed `make bench` harness at
+revision `da0afb34`, against the local fake at 3ms a request. The harness no
+longer provides a current regression check for these figures:
 
 | Resources | plan (s) | refresh (s) | apply (s) | destroy (s) |
 | ---: | ---: | ---: | ---: | ---: |

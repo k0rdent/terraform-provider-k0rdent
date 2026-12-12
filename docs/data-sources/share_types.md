@@ -23,7 +23,7 @@ data "k0rdent_share_types" "available" {}
 
 # Capability keys vary, so lookup() gives a default when one is missing.
 output "classes_by_protocol" {
-  description = "File store classes grouped by storage protocol."
+  description = "Storage protocol by share-type ID."
   value = {
     for s in data.k0rdent_share_types.available.share_types :
     s.id => lookup(s.capabilities, "protocol", "unknown")

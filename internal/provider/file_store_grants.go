@@ -23,6 +23,10 @@ type grantStatus struct {
 	addresses []string
 }
 
+func (g grantStatus) enforcement() filestore.GrantEnforcement {
+	return filestore.GrantEnforcementOf(g.state, g.reason, len(g.addresses) > 0)
+}
+
 type grantReport map[string]grantStatus
 
 func (g grantStatus) addressKey() string {
@@ -210,18 +214,7 @@ func writeRefused(ctx context.Context, private privateWriter, marker refusedRese
 }
 
 func warnOnConsumerFailures(ctx context.Context, m fileStoreModel, diags *diag.Diagnostics) {
-	// Not grantReportOf: no address is named, so one that fails to decode drops no warning.
-	if m.ConsumerStatus.IsNull() || m.ConsumerStatus.IsUnknown() {
-		return
-	}
-	var statuses map[string]fileStoreConsumerStatusModel
-	if diags.Append(m.ConsumerStatus.ElementsAs(ctx, &statuses, false)...); diags.HasError() {
-		return
-	}
-	report := make(grantReport, len(statuses))
-	for ref, cs := range statuses {
-		report[ref] = grantStatus{state: cs.State.ValueString(), reason: cs.StateReason.ValueString()}
-	}
+	report := grantReportOf(ctx, m.ConsumerStatus, diags)
 	diags.Append(report.failureWarnings()...)
 }
 
@@ -236,16 +229,17 @@ func (r grantReport) failureWarnings() diag.Diagnostics {
 			diags.AddWarning(
 				"A consumer's instance group no longer matches its grant",
 				fmt.Sprintf("The grant for %q still covers the machines it was written against and "+
-					"is still enforced, but the group no longer matches what the entry resolved to. "+
-					"The next plan proposes sending the entry again, which asks the platform to "+
-					"resolve and grant the group again.", ref),
+					"is still enforced, but the group no longer matches what the entry resolved to.", ref),
 			)
 		default:
+			access := " The store itself is usable; this consumer cannot mount it."
+			if cs.enforcement() == filestore.GrantEnforced {
+				access = " The store itself is usable. The resolved addresses show that this consumer's grant is still enforced."
+			}
 			diags.AddWarning(
 				"A consumer's grant did not settle",
-				redactDiagnosticText(fmt.Sprintf("The grant for %q is `failed`%s. The store itself is usable; this consumer "+
-					"cannot mount it.", ref,
-					stateDetail(nil, cs.reason))),
+				redactDiagnosticText(fmt.Sprintf("The grant for %q is `failed`%s.%s", ref,
+					stateDetail(nil, cs.reason), access)),
 			)
 		}
 	}
@@ -287,7 +281,7 @@ func (r grantReport) destroyWarning(storeID string) diag.Diagnostics {
 		if len(cs.addresses) > 0 {
 			line = fmt.Sprintf("%s (%s)", ref, strings.Join(cs.addresses, ", "))
 		}
-		switch filestore.GrantEnforcementOf(cs.state, cs.reason, len(cs.addresses) > 0) {
+		switch cs.enforcement() {
 		case filestore.GrantEnforced:
 			held = append(held, line)
 		case filestore.GrantMayBeEnforced:

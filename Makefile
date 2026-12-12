@@ -432,7 +432,7 @@ unknown-budget-update: ## Rewrite ci/unknown-budget.json from the walkthrough pl
 
 .PHONY: walkthrough-api-test
 walkthrough-api-test: ## Follow docs/walkthrough-api.md against the fake, from the commands the page shows
-	$(AGAINST_FAKE)'^TestAccWalkthrough_PublicAPIRequests$$$$'
+	TF_ACC=1 AGAINST_FAKE=1 WALKTHROUGH_API_ONLY=1 go test ./internal/acceptance/ $(TESTACC_FLAGS) -v -run '^TestAccWalkthrough_PublicAPIRequests$$'
 
 # State the previous release wrote has to plan empty under this build, under
 # each CLI in UPGRADE_CLIS. It downloads the previous release, which is why
@@ -442,8 +442,9 @@ walkthrough-api-test: ## Follow docs/walkthrough-api.md against the fake, from t
 UPGRADE_CLIS ?= terraform tofu
 .PHONY: upgrade-test
 upgrade-test: ## State from the previous release plans empty under this build, under terraform and tofu
+	@if [ -z "$(strip $(UPGRADE_CLIS))" ]; then echo "upgrade-test: UPGRADE_CLIS is empty" >&2; exit 1; fi
 	@for cli in $(UPGRADE_CLIS); do \
-	  UPGRADE_TEST=1 PREVIOUS='$(PREVIOUS)' DIRS='$(DIRS)' UPGRADE_KEEP='$(UPGRADE_KEEP)' $(MAKE) --no-print-directory testacc \
+	  UPGRADE_TEST=1 PREVIOUS='$(PREVIOUS)' DIRS='$(DIRS)' UPGRADE_KEEP='$(UPGRADE_KEEP)' $(MAKE) --no-print-directory testacc TESTACC_HCL=0 \
 	    RUN='^TestAccPipeline_UpgradeFromPreviousRelease$$' TF_BIN=$$cli $(if $(UPGRADE_KEEP),TESTACC_FLAGS='$(TESTACC_FLAGS) -v') || exit 1; \
 	done
 
@@ -459,6 +460,7 @@ upgrade-test-real: ## The same, against the kind stack's env file or a confirmed
 .PHONY: doctor
 doctor: ## Check this machine can run the tests, before anything long fails halfway
 	@command -v go >/dev/null 2>&1 || { echo "   MISS go is not on PATH. Install Go $(MODULE_GO_VERSION) or newer: https://go.dev/doc/install"; exit 1; }
+	@go list -m >/dev/null || { echo "   MISS go cannot load this module. Install Go $(MODULE_GO_VERSION) or newer: https://go.dev/doc/install"; exit 1; }
 	@go run ./internal/tools/doctor
 
 # The runs that need a real k0rdent API, in internal/realapi, configured

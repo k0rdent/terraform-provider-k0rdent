@@ -62,9 +62,20 @@ func TestReleasedMajorReadsBothHeadingStyles(t *testing.T) {
 }
 
 func TestReleasesListsEachDatedReleaseOnceNewestFirst(t *testing.T) {
-	body := "## 1.1.0 (Unreleased)\n\n## 1.0.0-rc.1 (November 3, 2026)\n\n## [0.3.0] - 2026-10-20\n\n## [0.3.0] - 2026-10-20, again\n"
+	body := "## [0.4.0] - 2026-11-06 (planned)\n\n## [0.4.0] - planned for 2027-01-05\n\n## 1.1.0 (Unreleased)\n\n## 1.0.0-rc.1 (November 3, 2026)\n\n## [0.3.0] - 2026-10-20\n\n## [0.3.0] - 2026-10-20, again\n"
 	if got, want := Releases([]byte(body)), []string{"1.0.0-rc.1", "0.3.0"}; !slices.Equal(got, want) {
 		t.Errorf("Releases = %q, want %q", got, want)
+	}
+}
+
+func TestReleasesRequiresCompleteISODate(t *testing.T) {
+	body := "## [0.4.0] - 2027-01-051\n" +
+		"## [0.3.0] - 2026-10-20, recorded later\n" +
+		"## 0.2.0 (September 20, 2026)\n" +
+		"## [0.1.0] - 2026-08-20\r\n"
+	want := []string{"0.3.0", "0.2.0", "0.1.0"}
+	if got := Releases([]byte(body)); !slices.Equal(got, want) {
+		t.Errorf("release candidates = %q, want %q", got, want)
 	}
 }
 

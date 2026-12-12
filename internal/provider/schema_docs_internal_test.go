@@ -114,6 +114,15 @@ func proseProblem(doc, replacement string) string {
 	return ""
 }
 
+func TestVPCSecurityGroupsDescriptionCoversAnInitiallyEmptyBinding(t *testing.T) {
+	doc := vpcEntryAttributes()[nameSecurityGroups].GetMarkdownDescription()
+	for _, want := range []string{"no subnet prefixes", "more than 16", "no default group", "starts with an empty binding"} {
+		if !strings.Contains(doc, want) {
+			t.Errorf("security_groups description lacks %q: %s", want, doc)
+		}
+	}
+}
+
 func TestMisleadingOrBareDescriptionsFail(t *testing.T) {
 	for _, tc := range []struct{ doc, fact, want string }{
 		{"The pool to draw from. Changing it never forces replacement.", forcesReplacementMarker, "its prose says it doesn't"},

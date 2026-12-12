@@ -3,6 +3,7 @@ package provider
 import (
 	"context"
 	"fmt"
+	"maps"
 	"slices"
 	"strings"
 	"time"
@@ -91,29 +92,81 @@ func regionMismatchDetail(diags diag.Diagnostics) string {
 	return ""
 }
 
+type projectListed struct {
+	kind string
+	projectRow
+}
+
+type projectCollectionInventory struct {
+	rows           []projectListed
+	owners         map[string]bool
+	unread         []string
+	readable       bool
+	regionMismatch string
+}
+
 type projectLeftover struct {
 	kind, id, line string
 }
 
-type projectCollectionRead struct {
-	rows           []projectRow
-	problem        string
-	regionMismatch string
+func projectListWhy(diags diag.Diagnostics) string {
+	if errs := diags.Errors(); len(errs) > 0 {
+		if strings.Contains(errs[0].Summary(), "could not be verified") {
+			return "the list changed while it was read"
+		}
+		return errs[0].Summary()
+	}
+	if diags.WarningsCount() > 0 {
+		return "the list changed while it was read"
+	}
+	return "listing them failed"
 }
 
-func readProjectCollection(ctx context.Context, meta *Meta, target clusterTarget, c projectCollection) projectCollectionRead {
+func listProjectCollection(ctx context.Context, meta *Meta, target clusterTarget, c projectCollection) projectCollectionInventory {
+	out := projectCollectionInventory{owners: map[string]bool{}, readable: true}
 	var d diag.Diagnostics
 	rows, ok := c.list(ctx, meta, target, &d)
-	if ok && !d.HasError() && d.WarningsCount() == 0 {
-		return projectCollectionRead{rows: rows}
+	if !ok || d.HasError() || d.WarningsCount() > 0 {
+		out.readable = false
+		out.unread = []string{fmt.Sprintf("%ss: %s", c.kind, projectListWhy(d))}
+		out.regionMismatch = regionMismatchDetail(d)
+		return out
 	}
-	problem := "listing them failed"
-	if errs := d.Errors(); len(errs) > 0 {
-		problem = errs[0].Summary()
-	} else if d.WarningsCount() > 0 {
-		problem = "the list changed while it was read"
+	for _, r := range rows {
+		// The contract's clusterId carries the cluster's uid, and the fake's carries its id.
+		contractClusterID, fakeClusterID := r.uid, r.id
+		out.owners[fakeClusterID], out.owners[contractClusterID] = true, true
+		out.rows = append(out.rows, projectListed{c.kind, r})
+		if c.kind != "VPC" {
+			continue
+		}
+		var pd diag.Diagnostics
+		peerings, ok := listProjectPeerings(ctx, meta, target, r.id, &pd)
+		if !ok {
+			out.unread = append(out.unread, fmt.Sprintf("VPC peerings for %s: %s", r.id, projectListWhy(pd)))
+			continue
+		}
+		for _, p := range peerings {
+			row := projectRow{id: deref(p.Id), state: stateString(p.State), uid: uidOf(p.Uid)}
+			out.rows = append(out.rows, projectListed{"VPC peering", row})
+		}
 	}
-	return projectCollectionRead{problem: problem, regionMismatch: regionMismatchDetail(d)}
+	return out
+}
+
+func listProjectPeerings(ctx context.Context, meta *Meta, target clusterTarget, vpc string, diags *diag.Diagnostics) ([]k0rdent.VPCPeering, bool) {
+	rows, err := readVPCPeerings(ctx, meta, target, vpc)
+	if err == nil {
+		return rows, true
+	}
+	if peeringParentMissing(err) {
+		_, response, body, readErr := vpcReader(meta, target, vpc)(ctx)
+		if readErr == nil && isNotFound(response, body) {
+			return nil, true
+		}
+	}
+	addPeeringListError(diags, target, vpc, err)
+	return nil, false
 }
 
 func projectHolds(ctx context.Context, meta *Meta, region, project string) projectHoldings {
@@ -123,27 +176,20 @@ func projectHolds(ctx context.Context, meta *Meta, region, project string) proje
 		return h
 	}
 	target := clusterTarget{region: region, project: project}
-	type listed struct {
-		kind string
-		projectRow
-	}
-	var all []listed
+	var all []projectListed
 	owners, unread := map[string]bool{}, map[string]bool{}
 	for _, c := range projectCollections {
-		read := readProjectCollection(ctx, meta, target, c)
-		if read.problem != "" {
-			h.unread = append(h.unread, fmt.Sprintf("%ss: %s", c.kind, read.problem))
-			if read.regionMismatch != "" {
-				h.regionMismatches = append(h.regionMismatches, fmt.Sprintf("%ss in region %s:\n%s", c.kind, region, read.regionMismatch))
-			}
+		inventory := listProjectCollection(ctx, meta, target, c)
+		h.unread = append(h.unread, inventory.unread...)
+		if inventory.regionMismatch != "" {
+			h.regionMismatches = append(h.regionMismatches, fmt.Sprintf("%ss in region %s:\n%s", c.kind, region, inventory.regionMismatch))
+		}
+		if !inventory.readable {
 			unread[c.kind] = true
 			continue
 		}
-		for _, r := range read.rows {
-			// The contract's clusterId carries the cluster's uid, and the fake's carries its id.
-			owners[r.id], owners[r.uid] = true, true
-			all = append(all, listed{c.kind, r})
-		}
+		maps.Copy(owners, inventory.owners)
+		all = append(all, inventory.rows...)
 	}
 	delete(owners, "")
 	for _, r := range all {
@@ -218,8 +264,10 @@ func checkProjectDelete(ctx context.Context, meta *Meta, region, id string, diag
 	if len(h.held) > 0 {
 		diags.AddError(fmt.Sprintf("Project %q still holds objects, so it wasn't deleted", id),
 			redactDiagnosticText(fmt.Sprintf("Project %q still holds these:\n\n  %s\n\n"+
-				"Terraform deletes what a configuration manages before the project, so most likely they "+
-				"were made outside this configuration: in another workspace, the console or the CLI.\n\n%s\n\n"+
+				"Terraform deletes what a configuration manages before the project only when resource references or `depends_on` create that graph edge. "+
+				"Missing graph dependencies can also leave objects for "+
+				"this refusal to name. Otherwise, they were most likely made outside this configuration: in "+
+				"another workspace, the console or the CLI.\n\n%s\n\n"+
 				"To go on, do one of these:\n\n"+
 				"  - Delete each of them, in the console or the CLI, or import it into a configuration and "+
 				"destroy it there. Then run the destroy again.\n"+
@@ -230,8 +278,8 @@ func checkProjectDelete(ctx context.Context, meta *Meta, region, id string, diag
 		diags.AddError(fmt.Sprintf("Couldn't check what project %q still holds, so it wasn't deleted", id),
 			redactDiagnosticText(fmt.Sprintf("These lists couldn't be read:\n\n  %s\n\n"+
 				"A project is only deleted once the check shows it holds nothing. %s\n\n"+
-				"Run the destroy again once the lists can be read. To skip the check and delete the "+
-				"project anyway, %s.", strings.Join(h.unread, "\n  "), projectKeeps(id), skip)))
+				"Run the destroy again once the lists can be read. To delete the project anyway when this "+
+				"check fails, %s.", strings.Join(h.unread, "\n  "), projectKeeps(id), skip)))
 	}
 	return errDeleteRefused
 }

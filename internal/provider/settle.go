@@ -178,9 +178,16 @@ func failedAtLocally(completed time.Time, resp *http.Response) time.Time {
 }
 
 func (k stateKind[T]) awaitDeleted(ctx context.Context, cfg waitConfig, what string, read stateRead[T]) error {
+	return k.awaitDeleteCurrent(ctx, cfg, what, func(ctx context.Context) (*T, bool, error) {
+		return readWhileDeleting(ctx, read)
+	})
+}
+
+func (k stateKind[T]) awaitDeleteCurrent(ctx context.Context, cfg waitConfig, what string,
+	read func(context.Context) (*T, bool, error)) error {
 	var last string
 	err := waitFor(ctx, cfg, what, func(ctx context.Context) (bool, error) {
-		body, gone, err := readWhileDeleting(ctx, read)
+		body, gone, err := read(ctx)
 		if body == nil {
 			return gone, err
 		}
@@ -280,17 +287,66 @@ type unansweredDelete struct{ err error }
 
 func (e unansweredDelete) Error() string { return e.err.Error() }
 
+type requestIncompleteError struct{ err error }
+
+func (e requestIncompleteError) Error() string {
+	return "The request did not complete: " + e.err.Error()
+}
+func (e requestIncompleteError) Unwrap() error { return e.err }
+
 func deleteLeftUnanswered(err error) bool {
 	var stopped resendStopped
 	var unanswered unansweredDelete
 	return gatewayOrDrop(nil, err) || errors.As(err, &stopped) || errors.As(err, &unanswered)
 }
 
-func deleteAnswerError(resp *http.Response, raw []byte, err error) error {
+func reportDeleteOutcome(ctx context.Context, diags *diag.Diagnostics, kind string, outcome error, report func()) bool {
+	return reportLostDelete(ctx, diags, kind, outcome, false, report)
+}
+
+func reportDeleteAnswer(ctx context.Context, diags *diag.Diagnostics, kind string, answer error, report func()) bool {
+	return reportLostDelete(ctx, diags, kind, answer, true, report)
+}
+
+func reportLostDelete(ctx context.Context, diags *diag.Diagnostics, kind string, outcome error, isAnswer bool, report func()) bool {
+	earlier, lost := lostDeleteAnswers(ctx, isAnswer)
+	if !lost {
+		report()
+		return false
+	}
+	var stopped resendStopped
+	switch {
+	case errors.As(outcome, &stopped):
+		stopped.earlier = strings.Join(earlier, ", ")
+		outcome = stopped
+	case len(earlier) > 0:
+		requestID := requestIDIn(outcome)
+		if gatewayOrDrop(nil, outcome) {
+			outcome = requestIncompleteError{outcome}
+		}
+		outcome = unansweredDelete{fmt.Errorf("%v; earlier attempts had unknown outcomes: %s%s",
+			withoutInlineRequestID(outcome), strings.Join(earlier, ", "), requestIDLine(requestID))}
+	}
+	addUnansweredDelete(diags, kind, outcome)
+	return true
+}
+
+func plainDeleteAnswer(resp *http.Response, raw []byte, err error) error {
 	if err != nil {
 		return err
 	}
 	return k0rdent.CheckResponse(resp, raw)
+}
+
+func deleteAnswerError(resp *http.Response, raw []byte, err error) error {
+	if err != nil {
+		return err
+	}
+	answer := k0rdent.CheckResponse(resp, raw)
+	if earlier := earlierAttemptsFrom(resp); earlier != "" {
+		return unansweredDelete{fmt.Errorf("%v; earlier attempts had unknown outcomes: %s", answer, earlier)}
+	}
+	return answer
 }
 
 func addUnansweredDelete(diags *diag.Diagnostics, kind string, answer error) {
@@ -320,73 +376,122 @@ const (
 // The check that refused has already reported why.
 var errDeleteRefused = errors.New("the delete was refused before it was sent")
 
-func (k stateKind[T]) startDelete(ctx context.Context, cfg waitConfig, what apiCall, send func(context.Context) (*http.Response, []byte, error), target deleteTarget[T], diags *diag.Diagnostics) deleteStart {
+func (k stateKind[T]) startDelete(ctx context.Context, cfg waitConfig, targetPath string, what apiCall, send func(context.Context) (*http.Response, []byte, error), target deleteTarget[T], diags *diag.Diagnostics) deleteStart {
+	ctx = watchDeleteAnswers(ctx, targetPath)
 	waits := 0
 	started := time.Now()
 	var conflict *http.Response
 	var conflictBody []byte
 	for {
-		state, known, next := k.readBeforeDelete(ctx, target, diags)
+		state, known, next, readErr := k.readBeforeDelete(ctx, target)
 		switch {
+		case next == deleteFailed:
+			return k.reportFailedRead(ctx, diags, what, readErr, conflict, conflictBody)
 		case next != deleteReady:
 			return next
 		case known && state == k.deleting:
 			k.logExistingDelete(ctx, state, conflict, conflictBody)
 			return deleteAccepted
 		case known && slices.Contains(k.busy, state) && (conflict == nil || refusedInUse(conflict, conflictBody)):
-			if next, done := k.awaitDeletable(ctx, cfg, state, waits, target, diags); done {
-				return next
+			refusal := retainedDeleteRefusal{action: what, response: conflict, body: conflictBody}
+			if awaited, done := k.awaitDeletable(ctx, cfg, state, waits, target, diags, refusal); done {
+				return awaited
 			}
 			waits++
 		case conflict != nil:
-			addAPIError(diags, what, conflict, conflictBody, nil)
-			return deleteRefused
+			return k.reportConflict(ctx, diags, conflict, conflictBody, func() deleteStart {
+				addAPIError(diags, what, conflict, conflictBody, nil)
+				return deleteRefused
+			})
 		}
 
 		resp, raw, err := send(target.withDeleteConfirmation(ctx))
-		var another anotherObject
-		switch {
-		case errors.Is(err, errDeleteRefused):
-			return deleteFailed
-		case errors.Is(err, errDeleteTargetGone), isNotFound(resp, raw):
-			return deleteGone
-		case errors.Is(err, errDeleteUnderWay):
-			k.logExistingDelete(ctx, k.deleting, nil, nil)
-			return deleteAccepted
-		case errors.As(err, &another):
-			another.report(diags)
-			return deleteFailed
-		case err != nil && ctx.Err() != nil && !carriesAnswer(err):
+		next, refused, body, done := k.resolveDeleteAnswer(ctx, what, resp, raw, err, diags, func() {
 			k.reportStoppedBeforeWait(ctx, cfg, started, diags)
-			return deleteFailed
-		case gatewayOrDrop(resp, err), deleteLeftUnanswered(err):
-			addUnansweredDelete(diags, k.name, deleteAnswerError(resp, raw, err))
-			return deleteFailed
-		case err != nil:
-			addAPIError(diags, what, nil, nil, err)
-			return deleteFailed
-		case resp != nil && resp.StatusCode < 300:
-			return deleteAccepted
-		case resp != nil && resp.StatusCode == http.StatusConflict:
-			conflict, conflictBody = resp, raw
-		default:
-			addAPIError(diags, what, resp, raw, nil)
-			return deleteFailed
+		})
+		if done {
+			return next
 		}
+		conflict, conflictBody = refused, body
 	}
 }
 
-func (k stateKind[T]) readBeforeDelete(ctx context.Context, target deleteTarget[T], diags *diag.Diagnostics) (state string, known bool, next deleteStart) {
+// After a 409 the refusal is what the destroy reports, unless the read found another object.
+func (k stateKind[T]) reportFailedRead(ctx context.Context, diags *diag.Diagnostics, what apiCall, readErr error,
+	conflict *http.Response, conflictBody []byte,
+) deleteStart {
+	var another anotherObject
+	switch {
+	case errors.As(readErr, &another):
+		addDeleteError(diags, "Could not read the "+k.name+" before deleting it", readErr)
+	case conflict != nil:
+		return k.reportConflict(ctx, diags, conflict, conflictBody, func() deleteStart {
+			answer := deleteAnswerError(conflict, conflictBody, nil)
+			if deleteLeftUnanswered(answer) {
+				addUnansweredDelete(diags, k.name, answer)
+				return deleteFailed
+			}
+			addAPIError(diags, what, conflict, conflictBody, nil)
+			return deleteRefused
+		})
+	default:
+		reportDeleteOutcome(ctx, diags, k.name, readErr, func() {
+			addDeleteError(diags, "Could not read the "+k.name+" before deleting it", readErr)
+		})
+	}
+	return deleteFailed
+}
+
+func (k stateKind[T]) resolveDeleteAnswer(ctx context.Context, what apiCall,
+	resp *http.Response, raw []byte, err error, diags *diag.Diagnostics, stoppedBeforeWait func(),
+) (next deleteStart, conflict *http.Response, conflictBody []byte, done bool) {
+	var another anotherObject
+	switch {
+	case errors.Is(err, errDeleteRefused):
+		return deleteFailed, nil, nil, true
+	case errors.Is(err, errDeleteTargetGone), isNotFound(resp, raw):
+		return deleteGone, nil, nil, true
+	case errors.Is(err, errDeleteUnderWay):
+		k.logExistingDelete(ctx, k.deleting, nil, nil)
+		return deleteAccepted, nil, nil, true
+	case errors.As(err, &another):
+		another.report(diags)
+		return deleteFailed, nil, nil, true
+	case gatewayOrDrop(resp, err), deleteLeftUnanswered(err):
+		reportDeleteAnswer(ctx, diags, k.name, plainDeleteAnswer(resp, raw, err), func() {
+			addUnansweredDelete(diags, k.name, deleteAnswerError(resp, raw, err))
+		})
+		return deleteFailed, nil, nil, true
+	case err != nil && ctx.Err() != nil && !carriesAnswer(err):
+		reportDeleteAnswer(ctx, diags, k.name, err, stoppedBeforeWait)
+		return deleteFailed, nil, nil, true
+	case err != nil:
+		reportDeleteAnswer(ctx, diags, k.name, err, func() {
+			addAPIError(diags, what, nil, nil, err)
+		})
+		return deleteFailed, nil, nil, true
+	case resp != nil && resp.StatusCode < 300:
+		return deleteAccepted, nil, nil, true
+	case resp != nil && resp.StatusCode == http.StatusConflict:
+		return deleteReady, resp, raw, false
+	default:
+		reportDeleteAnswer(ctx, diags, k.name, plainDeleteAnswer(resp, raw, nil), func() {
+			addAPIError(diags, what, resp, raw, nil)
+		})
+		return deleteFailed, nil, nil, true
+	}
+}
+
+func (k stateKind[T]) readBeforeDelete(ctx context.Context, target deleteTarget[T]) (state string, known bool, next deleteStart, readErr error) {
 	body, gone, err := target.current(ctx)
 	switch {
 	case gone:
-		return "", false, deleteGone
+		return "", false, deleteGone, nil
 	case err != nil && target.identity.uid != "":
-		addDeleteError(diags, "Could not read the "+k.name+" before deleting it", err)
-		return "", false, deleteFailed
+		return "", false, deleteFailed, err
 	}
 	state, known = k.stateOf(body)
-	return state, known, deleteReady
+	return state, known, deleteReady, nil
 }
 
 func (k stateKind[T]) logExistingDelete(ctx context.Context, state string, conflict *http.Response, raw []byte) {
@@ -399,7 +504,15 @@ func (k stateKind[T]) logExistingDelete(ctx context.Context, state string, confl
 		withRequestID(map[string]any{nameState: state}, conflict, raw))
 }
 
-func (k stateKind[T]) awaitDeletable(ctx context.Context, cfg waitConfig, state string, waited int, target deleteTarget[T], diags *diag.Diagnostics) (next deleteStart, done bool) {
+type retainedDeleteRefusal struct {
+	action   apiCall
+	response *http.Response
+	body     []byte
+}
+
+func (k stateKind[T]) awaitDeletable(ctx context.Context, cfg waitConfig, state string, waited int, target deleteTarget[T],
+	diags *diag.Diagnostics, refusal retainedDeleteRefusal,
+) (next deleteStart, done bool) {
 	tflog.Info(ctx, "the platform deletes the "+k.name+" only once its operation finishes, so the destroy waits for it",
 		map[string]any{nameState: state, "waited": waited})
 	paused := waited == 0
@@ -427,8 +540,15 @@ func (k stateKind[T]) awaitDeletable(ctx context.Context, cfg waitConfig, state 
 	case errors.As(err, &another):
 		another.report(diags)
 		return deleteFailed, true
+	case err != nil && refusal.response != nil && !stillRunning(err):
+		return k.reportConflict(ctx, diags, refusal.response, refusal.body, func() deleteStart {
+			addAPIError(diags, refusal.action, refusal.response, refusal.body, nil)
+			return deleteRefused
+		}), true
 	case err != nil:
-		k.reportBusyWait(diags, withLastState(err, last))
+		reportDeleteOutcome(ctx, diags, k.name, withLastState(err, last), func() {
+			k.reportBusyWait(diags, withLastState(err, last))
+		})
 		return deleteFailed, true
 	case gone:
 		return deleteGone, true
@@ -489,12 +609,32 @@ func refusedInUse(resp *http.Response, body []byte) bool {
 	return errors.As(k0rdent.CheckResponse(resp, body), &refusal) && refusal.HasReason(conflictInUse)
 }
 
-func (k stateKind[T]) destroy(ctx context.Context, cfg waitConfig, send func(context.Context) (*http.Response, []byte, error), read stateRead[T], identity deleteIdentity, diags *diag.Diagnostics) deleteStart {
-	started := k.startDelete(ctx, cfg, apiCall("delete the "+k.name), send, k.deleteTarget(identity, read), diags)
-	if started == deleteAccepted {
-		k.reportDeleteWait(diags, k.awaitDeleted(ctx, cfg, "the "+k.name+" to finish deleting", read))
+func (k stateKind[T]) destroy(ctx context.Context, cfg waitConfig, targetPath string, send func(context.Context) (*http.Response, []byte, error), read stateRead[T], identity deleteIdentity, diags *diag.Diagnostics) deleteStart {
+	ctx = watchDeleteAnswers(ctx, targetPath)
+	target := k.deleteTarget(identity, read)
+	started := k.startDelete(ctx, cfg, targetPath, apiCall("delete the "+k.name), send, target, diags)
+	if started != deleteAccepted {
+		return started
 	}
+	err := k.awaitDeleteCurrent(ctx, cfg, "the "+k.name+" to finish deleting", target.current)
+	var another anotherObject
+	if err == nil || errors.As(err, &another) {
+		k.reportDeleteWait(diags, err)
+		return started
+	}
+	reportDeleteOutcome(ctx, diags, k.name, err, func() { k.reportDeleteWait(diags, err) })
 	return started
+}
+
+// After a lost answer, a 409 refusal isn't a plain refusal.
+func (k stateKind[T]) reportConflict(ctx context.Context, diags *diag.Diagnostics, conflict *http.Response,
+	body []byte, report func() deleteStart,
+) deleteStart {
+	next := deleteFailed
+	if !reportDeleteOutcome(ctx, diags, k.name, k0rdent.CheckResponse(conflict, body), func() { next = report() }) {
+		return next
+	}
+	return deleteFailed
 }
 
 func (k stateKind[T]) deleteTarget(identity deleteIdentity, read stateRead[T]) deleteTarget[T] {
@@ -506,9 +646,17 @@ func (k stateKind[T]) deleteTarget(identity deleteIdentity, read stateRead[T]) d
 }
 
 func (k stateKind[T]) reportDeleteWait(diags *diag.Diagnostics, err error) {
-	if err != nil {
-		addDeleteWaitError(diags, k.name, ResourceName(k.resource), "The "+k.name+" did not finish deleting", err)
+	if err == nil {
+		return
 	}
+	summary := "The " + k.name + " did not finish deleting"
+	var another anotherObject
+	if errors.As(err, &another) {
+		another.afterDelete = true
+		another.report(diags)
+		return
+	}
+	addDeleteWaitError(diags, k.name, ResourceName(k.resource), summary, err)
 }
 
 func (k stateKind[T]) stateOf(body *T) (string, bool) {

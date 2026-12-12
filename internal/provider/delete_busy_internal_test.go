@@ -266,7 +266,7 @@ func TestADestroyTimedOutBeforeItsWaitSaysToRunItAgain(t *testing.T) {
 			return map[string]any{"id": "x1", "clusterType": "/v1/regions/test/compute/cluster-types/t", "state": s}
 		}, build: func(m *Meta) resource.Resource { return &instanceGroupResource{meta: m} }},
 		busyKind{name: "project", body: stateBody("status"),
-			set:   map[string]tftypes.Value{"organization_id": str("org-1")},
+			set:   map[string]tftypes.Value{"organization_id": str("org-1"), "region": str("test")},
 			build: func(m *Meta) resource.Resource { return &projectResource{meta: m} }},
 	)
 	seen := map[string]bool{}

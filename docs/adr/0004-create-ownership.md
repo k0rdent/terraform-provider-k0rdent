@@ -8,7 +8,7 @@ A transport failure can leave a create's outcome unknown. Another create sent wi
 
 ## Decision
 
-Every create names an id, generated in Create when the configuration sets none. Resolve a lost or refused answer by reading the object back and comparing ownership evidence before adopting it. Bind each row to the object's uid as soon as the platform names it, and drop a row whose id now holds another object rather than adopting it. Report an outcome that can't be resolved safely, with the id recorded so the next run can settle it.
+For a resource that accepts an `id`, every create names it, generated in Create when the configuration sets none. Resolve a lost or refused answer by reading the object back and comparing ownership evidence before adopting it. Bind each row to the object's uid as soon as the platform names it, and drop a row whose id now holds another object rather than adopting it. Record the id for generated IDs and confirmed ownership paths so the next run can settle it. An unresolved create with a configured ID records nothing and refuses adoption. A webhook has a server-assigned UUID that an unanswered create can't recover, so its recovery lists subscriptions and uses list-and-import guidance.
 
 A Kubernetes cluster or network with an explicit `id` can supply a write-only `create_token` before its first apply. A retry with that token records the existing object only when the token matches and the API returns a UID. This lets a retry recover the object when the runner lost its state before Terraform could save it. Without a `create_token`, every create sends a random token, so no later create can match it. That retry fails with "already exists" and gives the import command. So does a replacement whose create finds the object it replaces.
 

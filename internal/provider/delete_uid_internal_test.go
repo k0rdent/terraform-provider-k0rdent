@@ -10,6 +10,7 @@ import (
 	"sync"
 	"testing"
 
+	"github.com/hashicorp/terraform-plugin-framework/diag"
 	"github.com/hashicorp/terraform-plugin-framework/providerserver"
 	"github.com/hashicorp/terraform-plugin-go/tfprotov6"
 )
@@ -51,6 +52,17 @@ func deleteUIDCases() []deleteUIDCase {
 			write: http.MethodDelete, identity: map[string]string{"id": "object", "organization_id": "org-1"},
 			lists: "/v1/regions/us-texas-1/projects/object/"},
 	}
+}
+
+func deleteUIDCaseNamed(t *testing.T, name string) deleteUIDCase {
+	t.Helper()
+	for _, c := range deleteUIDCases() {
+		if c.name == name {
+			return c
+		}
+	}
+	t.Fatalf("the %s delete fixture is missing", name)
+	return deleteUIDCase{}
 }
 
 type deleteView struct {
@@ -307,6 +319,57 @@ func TestADestroyDeletesTheObjectStateHolds(t *testing.T) {
 	}
 }
 
+func TestADestroyTreatsAReplacementAfterAcceptedDeleteAsGone(t *testing.T) {
+	for _, c := range deleteUIDCases() {
+		if c.write != http.MethodDelete {
+			continue
+		}
+		t.Run(c.name, func(t *testing.T) {
+			after := deleteView{uid: otherDeleteUID, state: "active"}
+			c.destroy(t, heldUntilWritten(after), always(http.StatusAccepted)).checkDestroyed(t, 1)
+		})
+	}
+}
+
+func TestADestroyAfterAcceptedDeleteStillChecksReads(t *testing.T) {
+	tests := []struct {
+		name string
+		read deleteView
+		want string
+	}{
+		{name: "missing UID", read: deleteView{uid: noUID, state: "active"}, want: "waiting for deletion"},
+		{name: "failed read", read: deleteView{fails: true}, want: "the read failed"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			c := deleteUIDCaseNamed(t, "project")
+			run := c.destroy(t, heldUntilWritten(tt.read), always(http.StatusAccepted))
+			run.checkKeptSaying(t, 1, tt.want)
+			if tt.name == "missing UID" {
+				run.checkKeptSaying(t, 1, "came back without a uid")
+				if strings.Contains(strings.Join(diagnosticErrors(run.resp.Diagnostics), "\n"), "before deleting") {
+					t.Errorf("the error reports a pre-delete phase after acceptance: %v", diagnosticErrors(run.resp.Diagnostics))
+				}
+			}
+		})
+	}
+}
+
+func TestADestroyAlreadyUnderWayUsesPhaseNeutralDiagnostics(t *testing.T) {
+	c := deleteUIDCases()[0]
+	read := func(_, reads int) deleteView {
+		if reads == 1 {
+			return deleteView{uid: heldDeleteUID, state: "deleting"}
+		}
+		return deleteView{uid: noUID, state: "deleting"}
+	}
+	run := c.destroy(t, read, always(http.StatusAccepted))
+	run.checkKeptSaying(t, 0, "waiting for deletion")
+	if text := strings.Join(diagnosticErrors(run.resp.Diagnostics), "\n"); strings.Contains(text, "delete was accepted") || strings.Contains(text, "before deleting") {
+		t.Errorf("a zero-write wait claims a delete phase from this run: %s", text)
+	}
+}
+
 func TestADestroyChecksTheUIDBeforeEachResend(t *testing.T) {
 	another := deleteView{uid: otherDeleteUID, state: "active"}
 	resends := []struct {
@@ -525,6 +588,15 @@ func TestADestroyOfAnObjectWithoutAUIDSaysHowToGoOn(t *testing.T) {
 				t.Errorf("%d writes, %d others, kept %v: want nothing sent and the resource kept", writes, others, run.kept)
 			}
 		})
+	}
+}
+
+func TestLostUIDNamesRetryCommand(t *testing.T) {
+	var diags diag.Diagnostics
+	anotherObject{kind: "widget", id: "w", held: heldDeleteUID, afterDelete: true}.report(&diags)
+	if text := diagText(diags); !strings.Contains(text, "apply` if it came from removing or replacing") ||
+		!strings.Contains(text, "make a new plan and apply it") {
+		t.Fatalf("missing command guidance for a delete requested by apply:\n%s", text)
 	}
 }
 

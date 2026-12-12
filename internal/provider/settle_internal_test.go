@@ -190,12 +190,20 @@ func answers(status int, sends *int) func(context.Context) (*http.Response, []by
 func TestDestroyWaitsForTheDeleteItStarted(t *testing.T) {
 	t.Parallel()
 	active, deleting := widgetIn("active"), widgetIn("deleting")
-	sends := 0
+	sends, calls := 0, 0
+	read := reads(&active, &deleting, nil)
+	counting := func(ctx context.Context) (*widget, *http.Response, []byte, error) {
+		calls++
+		return read(ctx)
+	}
 	var diags diag.Diagnostics
-	got := deletingWidgets().destroy(context.Background(), quickWait, answers(http.StatusAccepted, &sends),
-		reads(&active, &deleting, nil), deleteIdentity{}, &diags)
+	got := deletingWidgets().destroy(context.Background(), quickWait, "", answers(http.StatusAccepted, &sends),
+		counting, deleteIdentity{}, &diags)
 	if got != deleteAccepted || sends != 1 || diags.HasError() {
 		t.Fatalf("destroy = %d, sends %d, diags %v", got, sends, diags)
+	}
+	if calls != 3 {
+		t.Errorf("destroy made %d reads, want active, deleting and the 404", calls)
 	}
 }
 
@@ -205,7 +213,7 @@ func TestDestroyReportsARefusalWithoutWaiting(t *testing.T) {
 	active := widgetIn("active")
 	sends := 0
 	var diags diag.Diagnostics
-	got := deletingWidgets().destroy(context.Background(), quickWait, answers(http.StatusConflict, &sends),
+	got := deletingWidgets().destroy(context.Background(), quickWait, "", answers(http.StatusConflict, &sends),
 		reads(&active), deleteIdentity{}, &diags)
 	if got != deleteRefused || sends != 1 || len(diags.Errors()) != 1 {
 		t.Fatalf("destroy = %d, sends %d, diags %v", got, sends, diags)
@@ -222,7 +230,7 @@ func TestDestroyReportsAFailedDeleteInTheKindsWords(t *testing.T) {
 	active, failed := widgetIn("active"), widgetIn("failed")
 	sends := 0
 	var diags diag.Diagnostics
-	deletingWidgets().destroy(context.Background(), quickWait, answers(http.StatusAccepted, &sends),
+	deletingWidgets().destroy(context.Background(), quickWait, "", answers(http.StatusAccepted, &sends),
 		reads(&active, &failed), deleteIdentity{}, &diags)
 	text := diagText(diags)
 	for _, want := range []string{"The widget did not finish deleting", deleteRefusedAdvice, ResourceName("widget")} {
