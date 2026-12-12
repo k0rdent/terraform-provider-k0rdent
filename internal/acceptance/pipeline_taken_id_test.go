@@ -1,0 +1,56 @@
+package acceptance
+
+import (
+	"fmt"
+	"net/http"
+	"path/filepath"
+	"testing"
+)
+
+func TestAccPipelineTakenIDSecondState(t *testing.T) {
+	t.Parallel()
+	fakeOnly(t, "the second state deliberately sends a create for an occupied ID")
+	owner := newPipelineRun(t, "taken-id", false)
+	defer owner.verifyBackend()
+	uid := owner.create(true)
+	before := owner.savedBackendState()
+
+	other := owner.newDirectory()
+	other.backend = newPipelineStateBackend(t)
+	other.backend.attach(other.cliRun, "/"+other.name)
+	// Omit the durable token. This is a second configuration, not an attempt
+	// to recover the first one's interrupted create.
+	writeFile(t, filepath.Join(other.dir, "without_token_override.tf"),
+		fmt.Sprintf("resource %q %q { create_token = null }\n", clusterType, "test"))
+	other.init()
+	defer other.verifyBackend()
+	other.requireNoManagedState()
+
+	start := other.recorder.mark()
+	// This legacy warning includes import advice for an unmanaged cluster.
+	// The normal pipeline plan helper rejects that advice on recovery paths.
+	out := other.expect(0, "plan", "-input=false", "-out=taken.tfplan")
+	other.requireActions("second state", other.readSavedPlan("taken"), "create")
+	mustSay(t, "second state's plan", out, "1 to add, 0 to change, 0 to destroy",
+		"applying this plan replaces it if this state holds it", "If this state doesn't hold it",
+		`the create fails with "already exists" and nothing is deleted`)
+	other.requireNoWrites(start, "second state's plan")
+
+	out = other.expect(1, "apply", "-input=false", "taken.tfplan")
+	mustSay(t, "second state's apply", out, "already exists", "answered 409", "it is not taken over")
+	other.requireWrites(start, "second state's write sequence",
+		pipelineRequest{method: http.MethodPost, path: clusterCollection, status: http.StatusConflict})
+	other.requireNoManagedState()
+
+	if owner.savedBackendState() != before {
+		t.Fatal("the second state's apply changed the original HTTP state")
+	}
+	if owner.checkDisplay(uid, owner.name).Tags[createTokenKey] != owner.token {
+		t.Fatal("the second state's apply changed the platform's create token")
+	}
+	out, plan := owner.plan("still-held", 0, "-detailed-exitcode")
+	owner.requireActions("original state's replan", plan)
+	mustSay(t, "original state's replan", out, "No changes.")
+	owner.requireCreates(2)
+	owner.destroy(1, uid)
+}

@@ -53,6 +53,23 @@ func (o *clusterCreateObservation) seeCreate(c k0rdent.Cluster) {
 	}
 }
 
+func clusterCreateLookup(h heldCluster, observed *clusterCreateObservation) func(context.Context, string) createLookup {
+	return func(ctx context.Context, id string) createLookup {
+		lookup := h
+		lookup.id = id
+		a := lookup.get(ctx)
+		switch a.kind {
+		case clusterGone:
+			return createLookup{}
+		case clusterUnbound:
+			observed.see(*a.cluster)
+			return createLookup{found: true, token: createTokenOf(presentMap(a.cluster.Tags)), uid: a.uid}
+		default:
+			return createLookup{resp: a.response, body: a.raw, err: a.transport}
+		}
+	}
+}
+
 func (r *clusterResource) finishClusterCreate(ctx context.Context, create convergingCreate, target clusterTarget, plan tfsdk.Plan, model clusterModel, observed *clusterCreateObservation, resp *resource.CreateResponse) {
 	ctx = trackSent(ctx)
 	run := create.run

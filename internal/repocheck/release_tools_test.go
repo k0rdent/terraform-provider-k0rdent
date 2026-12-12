@@ -1,0 +1,255 @@
+package repocheck
+
+import (
+	"errors"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"regexp"
+	"slices"
+	"strings"
+	"testing"
+)
+
+func startReleaseToolTest(t *testing.T) string {
+	t.Helper()
+	if os.Getenv("REPOCHECK_RELEASE_TOOLS") != "1" {
+		t.Skip("run via the named release test target in Makefile")
+	}
+	root := repoRoot(t)
+	if os.Getenv("TOOLS_BIN") == "" {
+		t.Setenv("TOOLS_BIN", filepath.Join(root, ".tools", "bin"))
+	}
+	return root
+}
+
+func runReleaseTool(t *testing.T, dir, tool string, args ...string) (int, string) {
+	t.Helper()
+	cmd := exec.CommandContext(t.Context(), tool, args...)
+	cmd.Dir = dir
+	out, err := cmd.CombinedOutput()
+	if err == nil {
+		return 0, string(out)
+	}
+	var exited *exec.ExitError
+	if errors.As(err, &exited) {
+		return exited.ExitCode(), string(out)
+	}
+	t.Fatalf("could not start %s: %v", tool, err)
+	return 0, ""
+}
+
+func expectReleaseTool(t *testing.T, exits []int, dir, tool string, args ...string) string {
+	t.Helper()
+	code, output := runReleaseTool(t, dir, tool, args...)
+	if !slices.Contains(exits, code) {
+		t.Fatalf("%s %v exited %d, want %v\n%s", tool, args, code, exits, output)
+	}
+	return output
+}
+
+func writeReleaseFixture(t *testing.T, dir, name, content string, mode os.FileMode) {
+	t.Helper()
+	target := filepath.Join(dir, name)
+	if err := os.MkdirAll(filepath.Dir(target), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(target, []byte(content), mode); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func readReleaseFixture(t *testing.T, dir, name string) string {
+	t.Helper()
+	content, err := os.ReadFile(filepath.Join(dir, name))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(content)
+}
+
+func initReleaseFixture(t *testing.T) string {
+	t.Helper()
+	dir := t.TempDir()
+	gitIn(t, dir, "init", "-q")
+	return dir
+}
+
+func replaceReleaseFixture(t *testing.T, dir, name, pattern, replacement string) {
+	t.Helper()
+	content := readReleaseFixture(t, dir, name)
+	at := regexp.MustCompile(pattern).FindStringIndex(content)
+	if at == nil {
+		t.Fatalf("fixture %s has no match for %q", name, pattern)
+	}
+	writeReleaseFixture(t, dir, name, content[:at[0]]+replacement+content[at[1]:], 0o600)
+}
+
+func buildRepoAuditFixture(t *testing.T, root string) string {
+	t.Helper()
+	gate := filepath.Join(t.TempDir(), "repoaudit")
+	expectReleaseTool(t, []int{0}, root, "go", "build", "-o", gate, "./internal/tools/repoaudit")
+	return gate
+}
+
+func TestReleaseWorkflowAudit(t *testing.T) {
+	root := startReleaseToolTest(t)
+	gate := buildRepoAuditFixture(t, root)
+	for _, variable := range []string{"GH_TOKEN", "GITHUB_TOKEN", "ZIZMOR_GITHUB_TOKEN"} {
+		t.Setenv(variable, "")
+		if err := os.Unsetenv(variable); err != nil {
+			t.Fatal(err)
+		}
+	}
+	const ci = ".github/workflows/ci.yml"
+	const nightly = ".github/workflows/nightly.yml"
+	const pin = `uses: actions/setup-go@[0-9a-f]{40}[ \t]+# v[0-9.]+`
+	tests := []struct {
+		name, file, pattern, replacement, message string
+		exits                                     []int
+	}{
+		{name: "repository", exits: []int{0}},
+		{name: "expression in shell", file: ci, pattern: "run: make actionlint",
+			replacement: `run: echo "` + "$" + `{{ github.event.pull_request.title }}"`, exits: []int{11, 12, 13, 14}},
+		{name: "tag pin", file: ci, pattern: pin, replacement: "uses: actions/setup-go@v5", exits: []int{11, 12, 13, 14}},
+		{name: "kept checkout token", file: nightly, pattern: `(?m)^[ \t]+with:\n[ \t]+persist-credentials: false\n`, exits: []int{11, 12, 13, 14}},
+		{name: "unparseable workflow", file: ci, pattern: "- " + pin,
+			replacement: "- { uses: actions/setup-go@v5 }", exits: []int{1}, message: "invalid YAML"},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			dir := initReleaseFixture(t)
+			if err := os.CopyFS(filepath.Join(dir, ".github"), os.DirFS(filepath.Join(root, ".github"))); err != nil {
+				t.Fatal(err)
+			}
+			if test.file != "" {
+				replaceReleaseFixture(t, dir, test.file, test.pattern, test.replacement)
+			}
+			out := expectReleaseTool(t, test.exits, dir, gate, "workflows")
+			if test.message != "" && !strings.Contains(out, test.message) {
+				t.Fatalf("expected %q in output\n%s", test.message, out)
+			}
+		})
+	}
+	t.Run("changed cached archive", func(t *testing.T) {
+		refuseChangedReleaseArchive(t, initReleaseFixture(t), gate, "workflows", "zizmor-*.tar.gz", 1, "want")
+	})
+}
+
+func refuseChangedReleaseArchive(t *testing.T, dir, gate, mode, pattern string, code int, message string) {
+	t.Helper()
+	archives, err := filepath.Glob(filepath.Join(os.Getenv("TOOLS_BIN"), pattern))
+	if err != nil || len(archives) == 0 {
+		t.Fatalf("no matching cached archive for %s: %v", pattern, err)
+	}
+	cache := t.TempDir()
+	for _, path := range archives {
+		writeReleaseFixture(t, cache, filepath.Base(path), "#!/bin/sh\nexit 0\n", 0o700)
+	}
+	t.Setenv("TOOLS_BIN", cache)
+	out := expectReleaseTool(t, []int{code}, dir, gate, mode)
+	if !strings.Contains(out, message) {
+		t.Fatalf("cached archive refusal should mention %q\n%s", message, out)
+	}
+}
+
+func TestReleaseSecretScan(t *testing.T) {
+	root := startReleaseToolTest(t)
+	dir := initReleaseFixture(t)
+	gate := buildRepoAuditFixture(t, root)
+	canBeClean := []int{0}
+	expectFinding := []int{1}
+	for _, name := range []string{".gitleaks.toml", ".github/public-text/denylist.txt", ".github/public-text/allowlist.txt", ".github/public-text/hashed.txt"} {
+		writeReleaseFixture(t, dir, name, readReleaseFixture(t, root, name), 0o600)
+	}
+	writeReleaseFixture(t, dir, "clean.go", "package x\n", 0o600)
+	gitIn(t, dir, "add", "-A")
+	expectReleaseTool(t, canBeClean, dir, gate, "secrets")
+
+	// The fixed synthetic values are split so the test source can be scanned.
+	hex := "b6cc8e3a" + "c7f89b1a" + "0ba8a772" + "e333b53d" + "c857f8b1" + "5d1df6c0" + "ab41b22a" + "4da72d39"
+	token := "494ec599" + "b65d74d5" + "06e06de1" + "93b34ac5" + "ee6b"
+	plant := func(content string) {
+		t.Helper()
+		writeReleaseFixture(t, dir, "planted.go", content, 0o600)
+		gitIn(t, dir, "add", "planted.go")
+	}
+
+	tokenSource := fmt.Sprintf("token := %q\n", "ghp_"+token)
+	plant(tokenSource)
+	expectReleaseTool(t, expectFinding, dir, gate, "secrets")
+	expectReleaseTool(t, expectFinding, dir, gate, "secrets", "--staged")
+	plant(fmt.Sprintf("client_secret = %q\n", "k0r_fake_secret_"+hex))
+	expectReleaseTool(t, canBeClean, dir, gate, "secrets")
+	plant(fmt.Sprintf("client_secret = %q\n", "k0r_live_secret_"+hex))
+	expectReleaseTool(t, expectFinding, dir, gate, "secrets")
+
+	writeReleaseFixture(t, dir, "planted.go", "package x\n", 0o600)
+	expectReleaseTool(t, expectFinding, dir, gate, "secrets", "--staged")
+	gitIn(t, dir, "add", "planted.go")
+	writeReleaseFixture(t, dir, "planted.go", tokenSource, 0o600)
+	expectReleaseTool(t, canBeClean, dir, gate, "secrets", "--staged")
+
+	gitIn(t, dir, "add", "planted.go")
+	expectReleaseTool(t, expectFinding, dir, filepath.Join(root, "scripts", "hooks", "pre-commit"))
+	expectReleaseTool(t, []int{2}, dir, gate, "secrets", "--bogus")
+	refuseChangedReleaseArchive(t, dir, gate, "secrets", "gitleaks*.tar.gz", 2, "has checksum")
+}
+
+func TestReleaseTools(t *testing.T) {
+	root := startReleaseToolTest(t)
+	dir := t.TempDir()
+	tmp := t.TempDir()
+	bin := filepath.Join(dir, "bin")
+	writeReleaseFixture(t, dir, "bin/curl", `#!/bin/sh
+while [ "$#" -gt 0 ]; do
+  if [ "$1" = -o ]; then printf 'not syft\n' > "$2"; shift; fi
+  shift
+done
+`, 0o700)
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	t.Setenv("TMPDIR", tmp)
+	t.Setenv("RELEASE_TOOLS_WORK", dir)
+	out := expectReleaseTool(t, []int{1}, root, filepath.Join(root, "scripts", "install-syft.sh"))
+	if !regexp.MustCompile(`has checksum .*, want `).MatchString(out) {
+		t.Fatalf("checksum refusal should identify the expected checksum\n%s", out)
+	}
+	entries, err := os.ReadDir(tmp)
+	if err != nil || len(entries) != 0 {
+		t.Fatalf("failed download left artifacts in %s: %v, %v", tmp, entries, err)
+	}
+	writeReleaseFixture(t, dir, "bin/go", `#!/bin/sh
+[ "$1" = install ] || exit 0
+touch "$RELEASE_TOOLS_WORK/go-ran"
+cat > "$GOBIN/goreleaser" <<'TOOL'
+#!/bin/sh
+echo "$@" > "$RELEASE_TOOLS_WORK/fresh-ran"
+TOOL
+chmod +x "$GOBIN/goreleaser"
+`, 0o700)
+	writeReleaseFixture(t, dir, "bin/goreleaser", "#!/bin/sh\ntouch \"$RELEASE_TOOLS_WORK/stale-ran\"\n", 0o700)
+	for _, target := range []string{"release-snapshot", "release"} {
+		expectReleaseTool(t, []int{2}, root, "make", "-s", target)
+		requireReleaseFixtureAbsent(t, dir, "go-ran")
+		requireReleaseFixtureAbsent(t, dir, "stale-ran")
+	}
+	writeReleaseFixture(t, dir, "fake-syft-installer", `#!/bin/sh
+mkdir -p "$RELEASE_TOOLS_WORK/tools" && echo "$RELEASE_TOOLS_WORK/tools"
+`, 0o700)
+	t.Setenv("SYFT_INSTALLER", filepath.Join(dir, "fake-syft-installer"))
+	t.Setenv("GORELEASER_VERSION", "v0.0.0")
+	expectReleaseTool(t, []int{0}, root, filepath.Join(root, "scripts", "run-goreleaser.sh"), "release", "--clean")
+	if got := readReleaseFixture(t, dir, "fresh-ran"); got != "release --clean\n" {
+		t.Fatalf("fresh goreleaser got %q, want release --clean", got)
+	}
+	requireReleaseFixtureAbsent(t, dir, "stale-ran")
+	requireReleaseFixtureAbsent(t, dir, "tools")
+}
+
+func requireReleaseFixtureAbsent(t *testing.T, dir, name string) {
+	t.Helper()
+	if _, err := os.Stat(filepath.Join(dir, name)); !os.IsNotExist(err) {
+		t.Fatalf("%s should be absent: %v", name, err)
+	}
+}

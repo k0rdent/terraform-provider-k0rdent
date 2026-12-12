@@ -105,7 +105,7 @@ func storageRaised(plan, state clusterModel) bool {
 // shortly". Alone in the request, that 409 can only be about the raise, so it
 // waits for the cluster to settle and is sent again, at most maxStorageRaises
 // times. Every other refusal, a quota one included, is the answer.
-func (r *clusterResource) raiseStorage(ctx context.Context, h heldCluster, ceiling types.Int64) diag.Diagnostics {
+func (r *clusterResource) raiseStorage(ctx context.Context, h heldCluster, ceiling types.Int64, wait func(context.Context) error) diag.Diagnostics {
 	var diags diag.Diagnostics
 	body := k0rdent.ClusterUpdateRequest{Storage: storageRequest(ceiling)}
 	for attempt := 1; ; attempt++ {
@@ -118,28 +118,30 @@ func (r *clusterResource) raiseStorage(ctx context.Context, h heldCluster, ceili
 			noteSent(ctx, "storage raise")
 			return diags
 		}
-		if !unsettledRaise(got.HTTPResponse, got.Body) || attempt == maxStorageRaises {
-			advice := ""
-			if unsettledRaise(got.HTTPResponse, got.Body) {
-				advice = fmt.Sprintf("The platform refused the storage ceiling raise %d times while the cluster "+
-					"or its quota accounting was settling, waiting for the cluster to settle before each one. "+
-					"Nothing was changed. Run the apply again once the cluster reads `active`.", attempt)
+		retryable := unsettledRaise(got.HTTPResponse, got.Body)
+		if retryable && attempt < maxStorageRaises {
+			tflog.Info(ctx, "the platform refused the storage ceiling raise while the cluster was settling, so "+
+				"it's sent again once the cluster settles", withRequestID(map[string]any{
+				nameCluster: h.id, nameAttempt: attempt,
+			}, got.HTTPResponse, got.Body))
+			if err := wait(ctx); err != nil {
+				addClusterWaitError(&diags, "The cluster did not settle for its storage ceiling raise", changeKeepsRunning, err)
+				return diags
 			}
-			refusal := k0rdent.CheckResponse(got.HTTPResponse, got.Body)
-			if refusal == nil {
-				refusal = answeredWithout(got.HTTPResponse, nameCluster)
-			}
-			addAdvisedError(&diags, "Could not raise the cluster's storage ceiling", advice, refusal)
-			return diags
+			continue
 		}
-		tflog.Info(ctx, "the platform refused the storage ceiling raise while the cluster was settling, so "+
-			"it's sent again once the cluster settles", withRequestID(map[string]any{
-			nameCluster: h.id, nameAttempt: attempt,
-		}, got.HTTPResponse, got.Body))
-		if err := r.waitForCluster(ctx, h, "the cluster to settle before raising its storage ceiling", h.reader("storage poll")); err != nil {
-			addClusterWaitError(&diags, "The cluster did not settle for its storage ceiling raise", changeKeepsRunning, err)
-			return diags
+		advice := ""
+		if retryable {
+			advice = fmt.Sprintf("The platform refused the storage ceiling raise %d times while the cluster "+
+				"or its quota accounting was settling, waiting for the cluster to settle before each one. "+
+				"Nothing was changed. Run the apply again once the cluster reads `active`.", attempt)
 		}
+		refusal := k0rdent.CheckResponse(got.HTTPResponse, got.Body)
+		if refusal == nil {
+			refusal = answeredWithout(got.HTTPResponse, nameCluster)
+		}
+		addAdvisedError(&diags, "Could not raise the cluster's storage ceiling", advice, refusal)
+		return diags
 	}
 }
 

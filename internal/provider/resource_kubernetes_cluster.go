@@ -1038,7 +1038,10 @@ func (u *clusterUpdate) writeStorage(ctx context.Context) bool {
 		return false
 	}
 	u.queued = true
-	u.resp.Diagnostics.Append(u.r.raiseStorage(ctx, u.h, u.plan.StorageCeilingGiB)...)
+	wait := func(ctx context.Context) error {
+		return u.r.waitForCluster(ctx, u.h, "the cluster to settle before raising its storage ceiling", u.h.reader("storage poll"))
+	}
+	u.resp.Diagnostics.Append(u.r.raiseStorage(ctx, u.h, u.plan.StorageCeilingGiB, wait)...)
 	return !u.resp.Diagnostics.HasError()
 }
 
@@ -1299,6 +1302,22 @@ func (r *clusterResource) ImportState(ctx context.Context, req resource.ImportSt
 // IdentitySchema is what an import block's `identity` takes.
 func (r *clusterResource) IdentitySchema(_ context.Context, _ resource.IdentitySchemaRequest, resp *resource.IdentitySchemaResponse) {
 	resp.IdentitySchema = scopedIdentitySchema("id", "")
+}
+
+func (r *clusterResource) projectAnswer(ctx context.Context, target clusterTarget, a clusterAnswer, prior clusterModel, phase string, action apiCall) (clusterModel, bool, diag.Diagnostics) {
+	var diags diag.Diagnostics
+	switch a.kind {
+	case clusterGone:
+		return clusterModel{}, false, nil
+	case clusterUnreadable:
+		addAPIError(&diags, action, a.response, a.raw, a.transport)
+		return clusterModel{}, false, diags
+	case clusterAnother, clusterNoUID:
+		diags.AddError("Could not confirm the cluster's identity", a.identityError(ctx, phase).Error())
+		return clusterModel{}, true, diags
+	}
+	got, diags := r.model(ctx, target, *a.cluster, prior)
+	return got, true, diags
 }
 
 func (r *clusterResource) model(ctx context.Context, target clusterTarget, c k0rdent.Cluster, prior clusterModel) (clusterModel, diag.Diagnostics) {
