@@ -103,16 +103,11 @@ func Serve(address string, newProvider func() fwprovider.Provider, file, test st
 	if debug {
 		opts = append(opts, tf6server.WithManagedDebug())
 	}
-	if _, err := wrap(providerserver.NewProtocol6(newProvider())(), file, test, true); err != nil {
+	s, err := wrap(providerserver.NewProtocol6(newProvider())(), file, test, true)
+	if err != nil {
 		return err
 	}
-	return tf6server.Serve(address, func() tfprotov6.ProviderServer {
-		s, err := wrap(providerserver.NewProtocol6(newProvider())(), file, test, true)
-		if err != nil {
-			panic(err)
-		}
-		return s
-	}, opts...)
+	return tf6server.Serve(address, func() tfprotov6.ProviderServer { return s }, opts...)
 }
 
 type recorder struct {
@@ -161,7 +156,8 @@ func (r *recorder) note(ctx context.Context, typ string, st map[string]string, f
 	}
 	f.Instance, f.Started, f.Dir, f.Test, f.Resource, f.Object = r.instance, r.started, r.dir, r.test, typ, object
 	if r.toFile {
-		return appendJSON(filepath.Join(factsDir(r.file), r.instance+".jsonl"), []any{f})
+		name := filepath.Join(filepath.Base(factsDir(r.file)), r.instance+".jsonl")
+		return appendJSON(filepath.Dir(r.file), name, []any{f})
 	}
 	keptMu.Lock()
 	defer keptMu.Unlock()
@@ -175,7 +171,7 @@ var (
 	skips  = map[string][]Line{}
 )
 
-func appendJSON(file string, values []any) error {
+func appendJSON(directory, name string, values []any) error {
 	if len(values) == 0 {
 		return nil
 	}
@@ -188,10 +184,18 @@ func appendJSON(file string, values []any) error {
 	}
 	recordMu.Lock()
 	defer recordMu.Unlock()
-	if err := os.MkdirAll(filepath.Dir(file), 0o700); err != nil {
+	if err := os.MkdirAll(directory, 0o700); err != nil {
 		return err
 	}
-	f, err := os.OpenFile(file, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600)
+	root, err := os.OpenRoot(directory)
+	if err != nil {
+		return err
+	}
+	defer root.Close()
+	if mkdirErr := root.MkdirAll(filepath.Dir(name), 0o700); mkdirErr != nil {
+		return mkdirErr
+	}
+	f, err := root.OpenFile(name, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600)
 	if err != nil {
 		return err
 	}
@@ -201,6 +205,15 @@ func appendJSON(file string, values []any) error {
 		return err
 	}
 	return f.Close()
+}
+
+func openFacts(file string) (*os.Root, error) {
+	root, err := os.OpenRoot(filepath.Dir(file))
+	if err != nil {
+		return nil, err
+	}
+	defer root.Close()
+	return root.OpenRoot(filepath.Base(factsDir(file)))
 }
 
 func failed[T any](resp T, err, recordErr error) (T, error) {

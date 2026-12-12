@@ -24,7 +24,7 @@ resource %q "test" {
 
 // v1.3.0-dev.4's storage ceiling: sent on the create, raised in place, kept
 // when it's left out, and refused at plan when it would go down.
-func TestAccClusterStorageCeiling(t *testing.T) {
+func TestAccCluster_StorageCeiling(t *testing.T) {
 	t.Parallel()
 	const name = "acc-storage"
 	addr := clusterType + ".test"
@@ -34,12 +34,12 @@ func TestAccClusterStorageCeiling(t *testing.T) {
 		Steps: []resource.TestStep{
 			{
 				Config: ceilingConfig(name, 100),
-				Check:  resource.TestCheckResourceAttr(addr, "storage_ceiling_gib", "100"),
+				Check:  recordTestCheckResourceAttr(addr, "storage_ceiling_gib", "100"),
 			},
 			{Config: ceilingConfig(name, 100), PlanOnly: true},
 			{
 				Config: ceilingConfig(name, 250),
-				Check:  resource.TestCheckResourceAttr(addr, "storage_ceiling_gib", "250"),
+				Check:  recordTestCheckResourceAttr(addr, "storage_ceiling_gib", "250"),
 			},
 			{Config: ceilingConfig(name, 250), PlanOnly: true},
 			{

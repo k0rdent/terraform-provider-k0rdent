@@ -27,7 +27,9 @@ internal/testmatrix.credits	the testing matrix recorder, run by the acceptance s
 internal/testmatrix.touch.planCredits	the testing matrix recorder, run by the acceptance suite
 internal/testmatrix.directoryHistory.followedBy	the testing matrix recorder, run by the acceptance suite
 internal/testmatrix.readFacts	the testing matrix recorder, run by the acceptance suite
+internal/testmatrix.openFacts	opens the acceptance recorder's fact directory under its recorded root
 internal/testmatrix.keptByAll	the testing matrix recorder, run by the acceptance suite
 internal/testmatrix.touch.credits	the testing matrix recorder, run by the acceptance suite
 internal/testmatrix.Skipped	the testing matrix recorder, run by the acceptance suite
 internal/testmatrix.Wrap	the testing matrix recorder, run by the acceptance suite
+internal/testmatrix.PipelineTests	reads the workflow coverage table for the release verifier and the repository pipeline index test

@@ -39,11 +39,8 @@ func releaseDist(t *testing.T, version string) string {
 		sums = append(sums, hex.EncodeToString(sum[:])+"  "+name)
 	}
 	for _, platform := range releasePlatforms {
-		binary := providerName + "_v" + version
-		if strings.HasPrefix(platform, "windows_") {
-			binary += ".exe"
-		}
-		name := fmt.Sprintf("%s_%s_%s.zip", providerName, version, platform)
+		binary := providerName + "_v" + version + platform.binarySuffix
+		name := fmt.Sprintf("%s_%s_%s.zip", providerName, version, platform.name)
 		add(name, zipOf(t, binary, "README.md"))
 		add(name+".sbom.json", []byte("{}"))
 	}
@@ -185,5 +182,70 @@ func TestReleaseArtifacts(t *testing.T) {
 				t.Fatalf("error %v, want one saying %q", err, c.want)
 			}
 		})
+	}
+}
+
+func TestReleaseArtifactsRejectLinksOutsideTheRelease(t *testing.T) {
+	t.Parallel()
+	const prefix = providerName + "_1.2.3"
+	for _, tc := range []struct {
+		name string
+		file string
+	}{
+		{"archive", prefix + "_linux_amd64.zip"},
+		{"SBOM", prefix + "_linux_amd64.zip.sbom.json"},
+		{"registry manifest", prefix + "_manifest.json"},
+		{"checksums", prefix + "_SHA256SUMS"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dist := releaseDist(t, "1.2.3")
+			original := filepath.Join(dist, tc.file)
+			outside := filepath.Join(filepath.Dir(dist), "outside")
+			must(t, os.Rename(original, outside))
+			must(t, os.Symlink("../outside", original))
+
+			if err := validateArtifactsIn(t, dist, env{"REQUIRE_SIGNATURE": "false"}); err == nil {
+				t.Fatal("validation accepted the release file outside the artifact directory")
+			}
+		})
+	}
+}
+
+func TestReleaseArtifactsCheckCoverageBeforeOpeningListedFiles(t *testing.T) {
+	t.Parallel()
+	dist := releaseDist(t, "1.2.3")
+	checksums := filepath.Join(dist, providerName+"_1.2.3_SHA256SUMS")
+	payload := string(readFile(t, checksums)) + strings.Repeat("0", 64) + "  ../extra\n"
+	must(t, os.WriteFile(checksums, []byte(payload), 0o600))
+
+	err := validateArtifactsIn(t, dist, env{"REQUIRE_SIGNATURE": "false"})
+	if err == nil || !strings.Contains(err.Error(), "must cover exactly the five release archives") {
+		t.Fatalf("got %v, want the coverage error before reading the extra path", err)
+	}
+}
+
+func TestReleaseArtifactsAllowAnInternalRelativeLink(t *testing.T) {
+	t.Parallel()
+	dist := releaseDist(t, "1.2.3")
+	archive := filepath.Join(dist, providerName+"_1.2.3_linux_amd64.zip")
+	must(t, os.Rename(archive, filepath.Join(dist, "same-release-copy")))
+	must(t, os.Symlink("same-release-copy", archive))
+
+	if err := validateArtifactsIn(t, dist, env{"REQUIRE_SIGNATURE": "false"}); err != nil {
+		t.Fatalf("a relative archive link within the release directory was refused: %v", err)
+	}
+}
+
+func TestReleaseArtifactsRejectADetachedSignatureOutsideTheRelease(t *testing.T) {
+	t.Parallel()
+	dist := releaseDist(t, "1.2.3")
+	outside := filepath.Join(filepath.Dir(dist), "outside-signature")
+	must(t, os.WriteFile(outside, []byte("detached signature fixture"), 0o600))
+	signature := filepath.Join(dist, providerName+"_1.2.3_SHA256SUMS.sig")
+	must(t, os.Symlink("../outside-signature", signature))
+
+	err := validateArtifactsIn(t, dist, env{})
+	if err == nil || !strings.Contains(err.Error(), "missing detached signature") {
+		t.Fatalf("got %v, want a missing detached signature error before using a keyring", err)
 	}
 }

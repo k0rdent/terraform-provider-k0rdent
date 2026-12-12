@@ -3,6 +3,7 @@ package provider
 import (
 	"errors"
 	"fmt"
+	"math"
 	"net/http"
 
 	"github.com/hashicorp/terraform-plugin-framework/diag"
@@ -32,18 +33,13 @@ var catalog = pager{size: catalogPageSize, maxPages: maxCatalogPages}
 
 var OffsetPageLimit = catalogPageSize
 
-func offsetPager() pager {
-	rows := catalogPageSize * maxCatalogPages
-	return pager{size: OffsetPageLimit, maxPages: (rows + OffsetPageLimit - 1) / OffsetPageLimit}
-}
-
 func listByToken[T any](diags *diag.Diagnostics, noun string, fetch func(token *string, size *int) (page[T], error)) ([]T, bool) {
 	return listByTokenAt(diags, catalog, noun, fetch)
 }
 
 func cappedPager(size int) pager {
 	rows := catalogPageSize * maxCatalogPages
-	return pager{size: size, maxPages: (rows + size - 1) / size}
+	return pager{size: size, maxPages: 1 + (rows-1)/max(1, size)}
 }
 
 func listByTokenAt[T any](diags *diag.Diagnostics, p pager, noun string, fetch func(token *string, size *int) (page[T], error)) ([]T, bool) {
@@ -84,7 +80,7 @@ func settledByOffset[T any](noun string, key func(T) string, fetch func(offset, 
 			total *int64
 			moved bool
 		)
-		items, err := byOffset(offsetPager(), noun, func(offset, limit int32) (page[T], error) {
+		items, err := byOffset(cappedPager(OffsetPageLimit), noun, func(offset, limit int32) (page[T], error) {
 			got, err := fetch(offset, limit)
 			if got.total != nil {
 				moved = moved || (total != nil && *total != *got.total)
@@ -139,9 +135,17 @@ func byToken[T any](p pager, noun string, fetch func(token *string, size *int) (
 }
 
 func byOffset[T any](p pager, noun string, fetch func(offset, limit int32) (page[T], error)) ([]T, error) {
+	limit, err := offsetPageNumber(int64(p.size))
+	if err != nil || limit == 0 {
+		return nil, fmt.Errorf("page size %d is outside the supported range", p.size)
+	}
 	var all []T
 	for range p.maxPages {
-		got, err := fetch(int32(len(all)), int32(p.size))
+		offset, err := offsetPageNumber(int64(len(all)))
+		if err != nil {
+			return nil, err
+		}
+		got, err := fetch(offset, limit)
 		if err != nil {
 			return nil, err
 		}
@@ -157,6 +161,13 @@ func byOffset[T any](p pager, noun string, fetch func(offset, limit int32) (page
 		}
 	}
 	return nil, errListDidNotEnd{noun: noun, maxPages: p.maxPages}
+}
+
+func offsetPageNumber(n int64) (int32, error) {
+	if n < 0 || n > math.MaxInt32 {
+		return 0, fmt.Errorf("page value %d is outside the supported range", n)
+	}
+	return int32(n), nil
 }
 
 type errListDidNotEnd struct {

@@ -48,12 +48,14 @@ resource "k0rdent_file_store" "checkpoints" {
 
 # Where a tenant host mounts from.
 output "checkpoint_mount" {
-  value = "${k0rdent_file_store.checkpoints.preferred_export_location.server}:${k0rdent_file_store.checkpoints.preferred_export_location.path}"
+  description = "Server and export path used to mount the checkpoint store."
+  value       = "${k0rdent_file_store.checkpoints.preferred_export_location.server}:${k0rdent_file_store.checkpoints.preferred_export_location.path}"
 }
 
 # The addresses each entry was granted, keyed by entry. If the group scales and
 # the grant falls behind, the entry shows `failed` and the next plan resends it.
 output "checkpoint_grants" {
+  description = "Current consumer grants for the checkpoint store."
   value = {
     for ref, c in k0rdent_file_store.checkpoints.consumer_status :
     ref => c.resolved_addresses

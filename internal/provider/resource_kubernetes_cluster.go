@@ -40,15 +40,11 @@ var (
 )
 
 func newClusterResource() resource.Resource {
-	return &clusterResource{}
-}
-
-func (r *clusterResource) Metadata(_ context.Context, _ resource.MetadataRequest, resp *resource.MetadataResponse) {
-	resp.TypeName = ResourceName(clusterResourceSuffix)
-}
-
-func (r *clusterResource) UpgradeState(context.Context) map[int64]resource.StateUpgrader {
-	return stateHistories[clusterResourceSuffix].upgraders()
+	r := &clusterResource{}
+	r.kind = func() scopedOps[clusterModel, k0rdent.Cluster] {
+		return scopedOps[clusterModel, k0rdent.Cluster]{meta: r.meta, states: clusterStates}
+	}
+	return r
 }
 
 func (r *clusterResource) MoveState(context.Context) []resource.StateMover {
@@ -376,6 +372,7 @@ func (r *clusterResource) ModifyPlan(ctx context.Context, req resource.ModifyPla
 		resp.Diagnostics.Append(resp.Plan.SetAttribute(ctx, path.Root(nameNodeCount), types.Int64Unknown())...)
 	}
 	r.planVersionChange(ctx, req, resp)
+	r.warnEmptyPoolScale(ctx, req, resp)
 }
 
 func (r *clusterResource) planAdoptOnly(ctx context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse) bool {
@@ -502,15 +499,11 @@ func (r *clusterResource) Create(ctx context.Context, req resource.CreateRequest
 		retryWait: r.meta.Wait,
 	}
 	r.finishClusterCreate(ctx, create, target, req.Plan, plan, &observed, resp)
-	if resp.Diagnostics.HasError() {
-		keepDestroySettings(ctx, plan, &resp.State, &resp.Diagnostics)
-	}
+	keepDestroySettings(ctx, plan, &resp.State, &resp.Diagnostics)
 	// An adopt-only plan was compared at plan time. A plain create can only tell at apply that it adopted.
 	if !plan.AdoptOnly.ValueBool() && !observed.createdHere && key.durableToken {
 		refuseAdoptedDrift(create, req.Plan, &resp.State, &resp.Diagnostics)
 	}
-	// Recorded whenever the cluster is in state, tainted included, since the
-	// create carried the users either way.
 	if !resp.State.Raw.IsNull() {
 		resp.Diagnostics.Append(recordSSHAccess(ctx, resp.Private)...)
 		resp.Diagnostics.Append(saveFingerprints(ctx, resp.Private, fingerprintsOf(sentKeys(body.SshAccess)))...)
@@ -665,7 +658,21 @@ func (u *clusterUpdate) admitChange(ctx context.Context) bool {
 		addLoweredCeilingError(&resp.Diagnostics, from, to)
 		return false
 	}
-	return !u.r.refuseVersionChange(refusalCtx, u.h.target, u.h.id, u.plan, u.state, u.req.Private, &resp.Diagnostics)
+	return !u.refuseEmptyPoolScale(refusalCtx, &resp.Diagnostics) &&
+		!u.r.refuseVersionChange(refusalCtx, u.h.target, u.h.id, u.plan, u.state, u.req.Private, &resp.Diagnostics)
+}
+
+func (u *clusterUpdate) refuseEmptyPoolScale(ctx context.Context, diags *diag.Diagnostics) bool {
+	if !u.r.guardsEmptyPoolScale() {
+		return false
+	}
+	want, have, poolDiags := u.r.poolCounts(ctx, u.h, u.plan, u.observed)
+	diags.Append(poolDiags...)
+	for _, pool := range emptyPoolsGrowing(want, have) {
+		diags.AddAttributeError(path.Root(nameNodePool).AtMapKey(pool), emptyPoolScaleSummary,
+			emptyPoolScaleAdvice(pool)+" Apply refused before changing the cluster.")
+	}
+	return diags.HasError()
 }
 
 func (r *clusterResource) Update(ctx context.Context, req resource.UpdateRequest, resp *resource.UpdateResponse) {
@@ -713,11 +720,6 @@ func (u *clusterUpdate) write(ctx, outer context.Context, resumed resumable[clus
 	}
 	u.metadataChanged = metadataChanged || u.retag
 
-	if !u.metadataChanged && onlyProviderSettingsChanged(u.plan, u.state) {
-		u.sendNothing(ctx, outer, resumed)
-		return false
-	}
-
 	if !u.writeMetadata(ctx, md) || !u.writeSecurityGroups(ctx) || !u.writeStorage(ctx) || !u.upgradeOrScale(ctx) {
 		return false
 	}
@@ -759,24 +761,15 @@ func (u *clusterUpdate) writeMetadata(ctx context.Context, md metadataFields) bo
 	case md.Tags != nil:
 		md.Tags = keepCreateToken(md.Tags, u.remoteToken)
 	}
-	body := k0rdent.ClusterUpdateRequest{
+	updated, sent := u.patch(ctx, "update the cluster", "metadata update", k0rdent.ClusterUpdateRequest{
 		DisplayName: md.DisplayName,
 		Description: md.Description,
 		Tags:        md.Tags,
-	}
-
-	updated, err := u.r.meta.Client.UpdateClusterWithResponse(ctx, u.h.target.region, u.h.target.project, u.h.id, body)
-	// 202 is a queued workflow, not a malformed body.
-	if err != nil || (updated.JSON200 == nil && updated.JSON202 == nil) {
-		httpResp, respBody := updated.HTTPResult()
-		addAPIError(&resp.Diagnostics, "update the cluster", httpResp, respBody, err)
-		return false
-	}
-	noteSent(ctx, "metadata update")
+	})
 	u.leftFailed = u.state.State.ValueString() == string(k0rdent.ClusterStateFailed) &&
-		updated.JSON200 != nil && updated.JSON200.State != nil &&
-		*updated.JSON200.State == k0rdent.ClusterStateFailed
-	return true
+		updated != nil && updated.State != nil &&
+		*updated.State == k0rdent.ClusterStateFailed
+	return sent
 }
 
 func (u *clusterUpdate) writeSecurityGroups(ctx context.Context) bool {
@@ -788,8 +781,31 @@ func (u *clusterUpdate) writeSecurityGroups(ctx context.Context) bool {
 		return false
 	}
 	u.queued = true
-	u.resp.Diagnostics.Append(u.r.setSecurityGroups(ctx, u.h, u.plan.SecurityGroups)...)
+	groups, diags := optionalStringList(ctx, u.plan.SecurityGroups)
+	if u.resp.Diagnostics.Append(diags...); u.resp.Diagnostics.HasError() {
+		return false
+	}
+	if _, sent := u.patch(ctx, "change the cluster's security groups", "security group update",
+		k0rdent.ClusterUpdateRequest{SecurityGroups: groups}); !sent {
+		return false
+	}
+	if err := u.r.waitForCluster(ctx, u.h, "the cluster to apply its security groups", u.h.reader("security group poll")); err != nil {
+		addClusterWaitError(&u.resp.Diagnostics, "The cluster did not settle after its security groups changed",
+			changeKeepsRunning, err)
+	}
 	return !u.resp.Diagnostics.HasError()
+}
+
+// patch sends one cluster PATCH. The answer is a decoded 200 cluster or a decoded 202 queued workflow.
+func (u *clusterUpdate) patch(ctx context.Context, what apiCall, sent string, body k0rdent.ClusterUpdateRequest) (*k0rdent.Cluster, bool) {
+	updated, err := u.r.meta.Client.UpdateClusterWithResponse(ctx, u.h.target.region, u.h.target.project, u.h.id, body)
+	if err != nil || (updated.JSON200 == nil && updated.JSON202 == nil) {
+		httpResp, respBody := updated.HTTPResult()
+		addAPIError(&u.resp.Diagnostics, what, httpResp, respBody, err)
+		return nil, false
+	}
+	noteSent(ctx, sent)
+	return updated.JSON200, true
 }
 
 func (u *clusterUpdate) writeStorage(ctx context.Context) bool {
@@ -913,45 +929,11 @@ func (r *clusterResource) Delete(ctx context.Context, req resource.DeleteRequest
 	}
 }
 
-func (r *clusterResource) ImportState(ctx context.Context, req resource.ImportStateRequest, resp *resource.ImportStateResponse) {
-	importScoped(ctx, r.meta, importForm{
-		resource: ResourceName(clusterResourceSuffix),
-		key:      "id",
-	}, req, resp)
-}
-
-func (r *clusterResource) IdentitySchema(_ context.Context, _ resource.IdentitySchemaRequest, resp *resource.IdentitySchemaResponse) {
-	resp.IdentitySchema = scopedIdentitySchema("id", "")
-}
-
 func securityGroupsChanged(plan, state clusterModel) bool {
 	if plan.SecurityGroups.IsNull() || plan.SecurityGroups.IsUnknown() {
 		return false
 	}
 	return !plan.SecurityGroups.Equal(state.SecurityGroups)
-}
-
-func (r *clusterResource) setSecurityGroups(ctx context.Context, h heldCluster, list types.List) diag.Diagnostics {
-	var diags diag.Diagnostics
-	groups, d := optionalStringList(ctx, list)
-	diags.Append(d...)
-	if diags.HasError() || groups == nil {
-		return diags
-	}
-
-	updated, err := r.meta.Client.UpdateClusterWithResponse(ctx, h.target.region, h.target.project, h.id,
-		k0rdent.ClusterUpdateRequest{SecurityGroups: groups})
-	if err != nil || (updated.JSON200 == nil && updated.JSON202 == nil) {
-		httpResp, respBody := updated.HTTPResult()
-		addAPIError(&diags, "change the cluster's security groups", httpResp, respBody, err)
-		return diags
-	}
-	noteSent(ctx, "security group update")
-	if err := r.waitForCluster(ctx, h, "the cluster to apply its security groups", h.reader("security group poll")); err != nil {
-		addClusterWaitError(&diags, "The cluster did not settle after its security groups changed",
-			changeKeepsRunning, err)
-	}
-	return diags
 }
 
 func (r *clusterResource) refuseExisting(ctx context.Context, plan tfsdk.Plan, config tfsdk.Config, diags *diag.Diagnostics) {

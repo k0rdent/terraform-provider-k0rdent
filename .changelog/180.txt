@@ -1,0 +1,31 @@
+```release-note:bug
+resource/k0rdent_network: Explain when to check ownership and retry after a temporary API failure while creating a network
+```
+
+```release-note:bug
+provider: Escape control characters in provider startup errors and reject out-of-range API pagination parameters
+```
+
+```release-note:bug
+resource/k0rdent_instance_group: Reject `node_count` values outside the API's size range before creating or scaling a group
+```
+
+```release-note:bug
+ephemeral-resource/k0rdent_cluster_kubeconfig: Reject out-of-range status codes in the relay while preserving valid signed Kubernetes status codes
+```
+
+```release-note:note
+provider: Built against API contract v1.3.1-rc.4.
+```
+
+```release-note:bug
+resource/k0rdent_kubernetes_cluster: Report a cancelled or timed-out scale as a failed apply when the cluster settles active. The diagnostic gives the observed and requested node counts.
+```
+
+```release-note:bug
+provider: Explain both token limits that can return the same error with Retry-After, and when to check credentials before retrying.
+```
+
+```release-note:bug
+resource/k0rdent_kubernetes_cluster: Warn at plan and refuse at apply before growing a zero-count worker pool when `K0RDENT_API_VERSION` identifies an affected API build
+```

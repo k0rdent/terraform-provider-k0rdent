@@ -27,7 +27,7 @@ import (
 // terraform-plugin-testing runs an action only from `action_trigger`, which
 // HashiCorp's own guide calls the way to test one, so the trigger tests go
 // through it. `terraform apply -invoke`, the way a person runs this action,
-// has no step mode there, so TestAccCancelActionByInvoke runs the CLI itself.
+// has no step mode there, so TestAccCancelAction_ByInvoke runs the CLI itself.
 
 var cancelAction = provider.ResourceName("cluster_cancel_operation")
 
@@ -114,7 +114,7 @@ func checkFakeOperation(name, want string) resource.TestCheckFunc {
 // kept: the fake reads it `failed` with its operation `cancelled`, the
 // configuration then plans clean, and the destroy at the end deletes the
 // `failed` cluster without cancelling anything.
-func TestAccCancelActionStopsAnUpgradeAndKeepsTheCluster(t *testing.T) {
+func TestAccCancelAction_StopsAnUpgradeAndKeepsTheCluster(t *testing.T) {
 	t.Parallel()
 	skipUnderOpenTofu(t, openTofuHasNoActions)
 	const name = "acc-cancel-action"
@@ -133,14 +133,14 @@ func TestAccCancelActionStopsAnUpgradeAndKeepsTheCluster(t *testing.T) {
 				Check: resource.ComposeAggregateTestCheckFunc(
 					checkFakeState(name, "failed"),
 					checkFakeOperation(name, "cancelled"),
-					resource.TestCheckResourceAttr(clusterAddr, "id", name),
+					recordTestCheckResourceAttr(clusterAddr, "id", name),
 				),
 			},
 			{
 				// The refresh reads the cluster the cancel left.
 				Config: heldUpgradeCluster(name, cancelTrigger("")),
 				Check: resource.ComposeAggregateTestCheckFunc(
-					resource.TestCheckResourceAttr(clusterAddr, "state", "failed"),
+					recordTestCheckResourceAttr(clusterAddr, "state", "failed"),
 					checkFakeState(name, "failed"),
 				),
 			},
@@ -154,7 +154,7 @@ func TestAccCancelActionStopsAnUpgradeAndKeepsTheCluster(t *testing.T) {
 // block first: every provider read of it in that step is then the action's,
 // and the step wants at least one and no cancel. The last step adopts it
 // again, so the destroy deletes it.
-func TestAccCancelActionWithNothingToCancelSucceeds(t *testing.T) {
+func TestAccCancelAction_WithNothingToCancelSucceeds(t *testing.T) {
 	fakeOnly(t, "it reads the fake's request log")
 	t.Parallel()
 	skipUnderOpenTofu(t, openTofuHasNoActions)
@@ -254,7 +254,7 @@ func providerRequestsSince(t *testing.T, offset int64, path string) (reads, canc
 // Pinned to an operation the cluster isn't running, the action refuses and
 // cancels nothing. The held upgrade is still running afterwards, and the
 // destroy at the end is what cancels it.
-func TestAccCancelActionPinnedToAnotherOperationCancelsNothing(t *testing.T) {
+func TestAccCancelAction_PinnedToAnotherOperationCancelsNothing(t *testing.T) {
 	t.Parallel()
 	skipUnderOpenTofu(t, openTofuHasNoActions)
 	const name = "acc-cancel-pinned"
@@ -268,7 +268,7 @@ func TestAccCancelActionPinnedToAnotherOperationCancelsNothing(t *testing.T) {
 			},
 			{
 				PreConfig:   holdAnUpgrade(t, name),
-				Config:      heldUpgradeCluster(name, cancelTrigger("    execution_id = \"not-the-one-running\"\n")),
+				Config:      heldUpgradeCluster(name, cancelTrigger("\n    execution_id = \"not-the-one-running\"\n")),
 				ExpectError: regexp.MustCompile(`(?s)not-the-one-running.*Nothing\s+was\s+cancelled`),
 			},
 			{
@@ -288,7 +288,7 @@ func TestAccCancelActionPinnedToAnotherOperationCancelsNothing(t *testing.T) {
 // test's other configuration holds mid-upgrade. The plan names the operation
 // before the apply cancels it, the apply streams its progress, and the fake
 // reads the cluster `failed` and `cancelled` afterwards.
-func TestAccCancelActionByInvoke(t *testing.T) {
+func TestAccCancelAction_ByInvoke(t *testing.T) {
 	t.Parallel()
 	skipUnderOpenTofu(t, openTofuHasNoActions)
 	const name = "acc-cancel-invoke"

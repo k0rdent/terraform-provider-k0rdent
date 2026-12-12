@@ -88,9 +88,9 @@ var lifecycleScenarios = []lifecycleScenario{
 	{"network-create-and-resume", rowShared, traceNetwork},
 }
 
-// TestAccLifecycleTrace replays every scenario and compares its trace with
+// TestAccLifecycle_Trace replays every scenario and compares its trace with
 // testdata/lifecycle/<name>.golden.
-func TestAccLifecycleTrace(t *testing.T) {
+func TestAccLifecycle_Trace(t *testing.T) {
 	t.Parallel()
 	if runtime.GOOS == "windows" {
 		skipTest(t, "the CLI sequences run on unix")

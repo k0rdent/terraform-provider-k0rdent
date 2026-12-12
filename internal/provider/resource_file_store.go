@@ -43,11 +43,14 @@ var (
 )
 
 func newFileStoreResource() resource.Resource {
-	return &fileStoreResource{}
+	r := &fileStoreResource{}
+	r.kind = r.ops
+	return r
 }
 
 type fileStoreResource struct {
 	meta *Meta
+	scopedResource[fileStoreModel, k0rdent.FileStore]
 }
 
 func (m fileStoreModel) metadata() tenantMetadata {
@@ -119,14 +122,6 @@ func fileStoreExportLocationType() attr.Type {
 		namePreferred: types.BoolType,
 		nameAdminOnly: types.BoolType,
 	}}
-}
-
-func (r *fileStoreResource) Metadata(_ context.Context, _ resource.MetadataRequest, resp *resource.MetadataResponse) {
-	resp.TypeName = ResourceName(fileStoreResourceSuffix)
-}
-
-func (r *fileStoreResource) UpgradeState(context.Context) map[int64]resource.StateUpgrader {
-	return stateHistories[fileStoreResourceSuffix].upgraders()
 }
 
 func (r *fileStoreResource) Schema(ctx context.Context, _ resource.SchemaRequest, resp *resource.SchemaResponse) {
@@ -1135,17 +1130,6 @@ func revoking(fs k0rdent.FileStore) bool {
 		}
 	}
 	return false
-}
-
-func (r *fileStoreResource) ImportState(ctx context.Context, req resource.ImportStateRequest, resp *resource.ImportStateResponse) {
-	importScoped(ctx, r.meta, importForm{
-		resource: ResourceName(fileStoreResourceSuffix),
-		key:      "id",
-	}, req, resp)
-}
-
-func (r *fileStoreResource) IdentitySchema(_ context.Context, _ resource.IdentitySchemaRequest, resp *resource.IdentitySchemaResponse) {
-	resp.IdentitySchema = scopedIdentitySchema("id", "")
 }
 
 func (r *fileStoreResource) read(ctx context.Context, target clusterTarget, id string, prior fileStoreModel) (fileStoreModel, bool, diag.Diagnostics) {

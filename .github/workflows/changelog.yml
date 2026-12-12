@@ -25,7 +25,7 @@ env:
 
 jobs:
   changelog:
-    name: changelog entry
+    name: "health: changelog entry"
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:

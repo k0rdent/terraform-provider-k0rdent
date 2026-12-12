@@ -6,6 +6,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/hashicorp/hcl/v2/hclwrite"
 	"github.com/hashicorp/terraform-plugin-testing/helper/resource"
 
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/provider"
@@ -65,7 +66,7 @@ resource %q "test" {
 
 // The rule set is replaced wholesale on update, so the test that matters is
 // adding a rule and checking the other two survived.
-func TestAccSecurityGroup(t *testing.T) {
+func TestAccSecurity_Group(t *testing.T) {
 	t.Parallel()
 	const name = "acc-filter"
 	accTest(t, resource.TestCase{
@@ -75,11 +76,11 @@ func TestAccSecurityGroup(t *testing.T) {
 			{
 				Config: securityGroupConfig(name, false),
 				Check: resource.ComposeAggregateTestCheckFunc(
-					resource.TestCheckResourceAttr(securityGroupAddr, "id", name),
-					resource.TestCheckResourceAttr(securityGroupAddr, "state", "active"),
-					resource.TestCheckResourceAttr(securityGroupAddr, "rule_count", "2"),
-					resource.TestCheckResourceAttr(securityGroupAddr, "ingress.0.name", "allow-ssh-from-office"),
-					resource.TestCheckResourceAttr(securityGroupAddr, "egress.0.protocol", "any"),
+					recordTestCheckResourceAttr(securityGroupAddr, "id", name),
+					recordTestCheckResourceAttr(securityGroupAddr, "state", "active"),
+					recordTestCheckResourceAttr(securityGroupAddr, "rule_count", "2"),
+					recordTestCheckResourceAttr(securityGroupAddr, "ingress.0.name", "allow-ssh-from-office"),
+					recordTestCheckResourceAttr(securityGroupAddr, "egress.0.protocol", "any"),
 				),
 			},
 			{
@@ -89,11 +90,11 @@ func TestAccSecurityGroup(t *testing.T) {
 			{
 				Config: securityGroupConfig(name, true),
 				Check: resource.ComposeAggregateTestCheckFunc(
-					resource.TestCheckResourceAttr(securityGroupAddr, "rule_count", "3"),
+					recordTestCheckResourceAttr(securityGroupAddr, "rule_count", "3"),
 					// Order is the filter, so position is asserted, not membership.
-					resource.TestCheckResourceAttr(securityGroupAddr, "ingress.0.name", "allow-ssh-from-office"),
-					resource.TestCheckResourceAttr(securityGroupAddr, "ingress.1.name", "allow-metrics"),
-					resource.TestCheckResourceAttr(securityGroupAddr, "egress.0.protocol", "any"),
+					recordTestCheckResourceAttr(securityGroupAddr, "ingress.0.name", "allow-ssh-from-office"),
+					recordTestCheckResourceAttr(securityGroupAddr, "ingress.1.name", "allow-metrics"),
+					recordTestCheckResourceAttr(securityGroupAddr, "egress.0.protocol", "any"),
 				),
 			},
 			{
@@ -108,7 +109,7 @@ func TestAccSecurityGroup(t *testing.T) {
 }
 
 // A port range on icmp is a 422 upstream. It should never get that far.
-func TestAccSecurityGroupRejectsPortsOnICMP(t *testing.T) {
+func TestAccSecurity_GroupRejectsPortsOnICMP(t *testing.T) {
 	t.Parallel()
 	config := fmt.Sprintf(`
 resource %q "test" {
@@ -137,7 +138,7 @@ resource %q "test" {
 // Each of these is a 422 the server would raise partway through an approved
 // apply. `PlanOnly` is what proves the diagnostic arrives before the approval,
 // not after it: without the validator the plan succeeds and the step passes.
-func TestAccSecurityGroupRejectsBadRuleValuesInThePlan(t *testing.T) {
+func TestAccSecurity_GroupRejectsBadRuleValuesInThePlan(t *testing.T) {
 	t.Parallel()
 	// One well-formed rule, one field replaced per case.
 	rule := map[string]string{
@@ -204,7 +205,7 @@ resource %q "test" {
 			accTest(t, resource.TestCase{
 				ProtoV6ProviderFactories: protoV6,
 				Steps: []resource.TestStep{{
-					Config:      config,
+					Config:      string(hclwrite.Format([]byte(config))),
 					PlanOnly:    true,
 					ExpectError: tt.expect,
 				}},
@@ -213,7 +214,7 @@ resource %q "test" {
 	}
 }
 
-func TestAccTenantQuota(t *testing.T) {
+func TestAccSecurity_TenantQuota(t *testing.T) {
 	t.Parallel()
 	config := fmt.Sprintf(`
 data %q "org" {
@@ -227,29 +228,29 @@ data %q "team" {
 `, quotaType, accOrg, projectQuotaType, accOrg, accProject)
 
 	check := resource.ComposeAggregateTestCheckFunc(
-		resource.TestCheckResourceAttr(quotaAddr, "profile", "Standard"),
-		resource.TestCheckResourceAttr(quotaAddr, "dimensions.node_count.headroom", "26"),
-		resource.TestCheckResourceAttr(quotaAddr, "dimensions.node_count.binding_scope", "tenant"),
+		recordTestCheckResourceAttr(quotaAddr, "profile", "Standard"),
+		recordTestCheckResourceAttr(quotaAddr, "dimensions.node_count.headroom", "26"),
+		recordTestCheckResourceAttr(quotaAddr, "dimensions.node_count.binding_scope", "tenant"),
 		// Limited nowhere: usage, and no headroom rather than a zero one.
-		resource.TestCheckResourceAttr(quotaAddr, "dimensions.gpu_count.scopes.0.used", "8"),
+		recordTestCheckResourceAttr(quotaAddr, "dimensions.gpu_count.scopes.0.used", "8"),
 		resource.TestCheckNoResourceAttr(quotaAddr, "dimensions.gpu_count.headroom"),
 		// Not enforced: unmeasured usage is null, never 0.
-		resource.TestCheckResourceAttr(quotaAddr, "dimensions.cpu_cores.enforced", "false"),
+		recordTestCheckResourceAttr(quotaAddr, "dimensions.cpu_cores.enforced", "false"),
 		resource.TestCheckNoResourceAttr(quotaAddr, "dimensions.cpu_cores.scopes.0.used"),
-		resource.TestCheckResourceAttr(quotaAddr, "dimensions.cpu_cores.scopes.0.limit", "512"),
+		recordTestCheckResourceAttr(quotaAddr, "dimensions.cpu_cores.scopes.0.limit", "512"),
 		// A project's own smaller headroom binds.
-		resource.TestCheckResourceAttr(projectQuotaAddr, "dimensions.node_count.headroom", "2"),
-		resource.TestCheckResourceAttr(projectQuotaAddr, "dimensions.node_count.binding_scope", "project"),
-		resource.TestCheckResourceAttr(projectQuotaAddr, "dimensions.node_count.scopes.#", "2"),
-		resource.TestCheckResourceAttr(projectQuotaAddr, "dimensions.node_count.scopes.0.scope", "tenant"),
+		recordTestCheckResourceAttr(projectQuotaAddr, "dimensions.node_count.headroom", "2"),
+		recordTestCheckResourceAttr(projectQuotaAddr, "dimensions.node_count.binding_scope", "project"),
+		recordTestCheckResourceAttr(projectQuotaAddr, "dimensions.node_count.scopes.#", "2"),
+		recordTestCheckResourceAttr(projectQuotaAddr, "dimensions.node_count.scopes.0.scope", "tenant"),
 	)
 	if realAPI {
 		// The values are the fake's seeded profile. A landscape answers its
 		// own, or none, as a kind stack with no quota profile assigned does:
 		// {"dimensions":[]}. The reads still have to work.
 		check = resource.ComposeAggregateTestCheckFunc(
-			resource.TestCheckResourceAttr(quotaAddr, "organization_id", accOrg),
-			resource.TestCheckResourceAttr(projectQuotaAddr, "project_id", accProject),
+			recordTestCheckResourceAttr(quotaAddr, "organization_id", accOrg),
+			recordTestCheckResourceAttr(projectQuotaAddr, "project_id", accProject),
 		)
 	}
 	accTest(t, resource.TestCase{
@@ -258,7 +259,7 @@ data %q "team" {
 	})
 }
 
-func TestAccSecurityGroupClearsMetadata(t *testing.T) {
+func TestAccSecurity_GroupClearsMetadata(t *testing.T) {
 	t.Parallel()
 	const name = "acc-sg-clear"
 	full := strings.Replace(securityGroupConfig(name, false), `display_name = "acceptance"`,
@@ -266,6 +267,7 @@ func TestAccSecurityGroupClearsMetadata(t *testing.T) {
   description  = "temporary"`, 1)
 	bare := strings.Replace(strings.Replace(securityGroupConfig(name, false),
 		`  display_name = "acceptance"`+"\n", "", 1), `  tags         = { team = "ml" }`+"\n", "", 1)
+	bare = strings.Replace(bare, "  id           = ", "  id = ", 1)
 	accTest(t, resource.TestCase{
 		ProtoV6ProviderFactories: protoV6,
 		CheckDestroy:             checkGone(securityGroupType, securityGroupPath),
@@ -285,7 +287,7 @@ func TestAccSecurityGroupClearsMetadata(t *testing.T) {
 }
 
 // The platform stores "22-22" as "22" and reports that.
-func TestAccSecurityGroupKeepsPortSpelling(t *testing.T) {
+func TestAccSecurity_GroupKeepsPortSpelling(t *testing.T) {
 	t.Parallel()
 	config := strings.Replace(securityGroupConfig("acc-sg-ports", false),
 		`destination_port_range = "22"`, `destination_port_range = "22-22"`, 1)
@@ -295,7 +297,7 @@ func TestAccSecurityGroupKeepsPortSpelling(t *testing.T) {
 		Steps: []resource.TestStep{
 			{
 				Config: config,
-				Check: resource.TestCheckResourceAttr(securityGroupAddr,
+				Check: recordTestCheckResourceAttr(securityGroupAddr,
 					"ingress.0.destination_port_range", "22-22"),
 			},
 			{Config: config, PlanOnly: true},
@@ -309,7 +311,7 @@ func TestAccSecurityGroupKeepsPortSpelling(t *testing.T) {
 func dynamicIngressConfig(id, protocol, ports string) string {
 	return fmt.Sprintf(`
 variable "ingress" {
-  type = list(object({ protocol = string, ports = string }))
+  type    = list(object({ protocol = string, ports = string }))
   default = [{ protocol = %q, ports = %q }]
 }
 
@@ -329,7 +331,7 @@ resource %q "test" {
 `, protocol, ports, securityGroupType, id)
 }
 
-func TestAccSecurityGroupDynamicRulesFromAVariable(t *testing.T) {
+func TestAccSecurity_GroupDynamicRulesFromAVariable(t *testing.T) {
 	t.Parallel()
 	accTest(t, resource.TestCase{
 		ProtoV6ProviderFactories: protoV6,
@@ -337,14 +339,14 @@ func TestAccSecurityGroupDynamicRulesFromAVariable(t *testing.T) {
 		Steps: []resource.TestStep{
 			{
 				Config: dynamicIngressConfig("acc-dynamic", "tcp", "443"),
-				Check:  resource.TestCheckResourceAttr(securityGroupAddr, "ingress.0.destination_port_range", "443"),
+				Check:  recordTestCheckResourceAttr(securityGroupAddr, "ingress.0.destination_port_range", "443"),
 			},
 			{Config: dynamicIngressConfig("acc-dynamic", "tcp", "443"), PlanOnly: true},
 		},
 	})
 }
 
-func TestAccSecurityGroupDynamicRulesStillRejectPortsOnICMP(t *testing.T) {
+func TestAccSecurity_GroupDynamicRulesStillRejectPortsOnICMP(t *testing.T) {
 	t.Parallel()
 	accTest(t, resource.TestCase{
 		ProtoV6ProviderFactories: protoV6,

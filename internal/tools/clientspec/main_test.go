@@ -1,7 +1,9 @@
 package main
 
 import (
+	"crypto/sha256"
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
@@ -232,7 +234,7 @@ func TestReadOpsSkipsCommentsAndRefusesARepeat(t *testing.T) {
 	}
 }
 
-// sync writes the cut spec and a source record whose counts and hash match it.
+// sync writes the filtered spec and records the prepared input and cut counts.
 func TestSyncWritesTheCutAndItsSource(t *testing.T) {
 	t.Parallel()
 	from, dir := t.TempDir(), t.TempDir()
@@ -262,14 +264,37 @@ func TestSyncWritesTheCutAndItsSource(t *testing.T) {
 	if err = json.Unmarshal(raw, &rec); err != nil {
 		t.Fatal(err)
 	}
-	if rec.ClientsCommit != "0123abc" || rec.Contract.ReleaseTag != "v1.2.3" || rec.Operations != 2 || rec.Paths != 1 || rec.Components != 6 {
-		t.Errorf("source = %+v, want commit 0123abc, tag v1.2.3, 2 operations on 1 path, 6 components", rec)
+	want := source{
+		ClientsRepo:    "k0rdent/k0rdent-clients",
+		ClientsCommit:  "0123abc",
+		PreparedSpec:   "go/spec/prepared/openapi.yaml",
+		PreparedSHA256: fmt.Sprintf("%x", sha256.Sum256([]byte(prepared))),
+		Contract:       contract{ReleaseTag: "v1.2.3", SourceCommit: "abc", SHA256: "def"},
+		Operations:     2,
+		Paths:          1,
+		Components:     6,
+	}
+	if rec != want {
+		t.Errorf("source = %+v, want %+v", rec, want)
 	}
 	spec, err := os.ReadFile(out)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if strings.Contains(string(spec), "listHosts") || !strings.Contains(string(spec), "createPool") {
-		t.Errorf("the written spec kept the wrong operations:\n%s", spec)
+	var filtered map[string]any
+	if err := yaml.Unmarshal(spec, &filtered); err != nil {
+		t.Fatal(err)
+	}
+	if got := keys(at(filtered, "paths")); !slices.Equal(got, []string{"/v1/pools"}) {
+		t.Errorf("written paths = %v, want only /v1/pools", got)
+	}
+	pool := at(filtered, "paths", "/v1/pools")
+	if got := keys(pool); !slices.Equal(got, []string{"get", "parameters", "post"}) {
+		t.Errorf("written /v1/pools entries = %v, want get, parameters, and post", got)
+	}
+	for _, op := range []struct{ method, id string }{{"get", "listPools"}, {"post", "createPool"}} {
+		if got := at(pool, op.method, "operationId"); got != op.id {
+			t.Errorf("%s operationId = %v, want %s", op.method, got, op.id)
+		}
 	}
 }

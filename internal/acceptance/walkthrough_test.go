@@ -15,12 +15,12 @@ import (
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/provider"
 )
 
-// TestAccWalkthrough follows docs/walkthrough-hardware.md against the fake,
+// TestAccWalkthrough_ApplyAndDestroy follows docs/walkthrough-hardware.md against the fake,
 // as make walkthrough-test does: source setup.sh, apply look/, then copy each
 // directory, fill in its terraform.tfvars, apply, plan again and destroy.
 // network/ runs again through walkthrough.sh, and full/ runs twice, as
 // shipped and with every switch on. It stops at the first step that fails.
-func TestAccWalkthrough(t *testing.T) { //nolint:paralleltest // look/ lists everything the shared fake holds
+func TestAccWalkthrough_ApplyAndDestroy(t *testing.T) { //nolint:paralleltest // look/ lists everything the shared fake holds
 	if !againstFake(t) {
 		return
 	}

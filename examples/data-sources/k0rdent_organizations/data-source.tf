@@ -5,5 +5,6 @@ data "k0rdent_organizations" "active" {
 }
 
 output "organization_ids" {
-  value = data.k0rdent_organizations.active.ids
+  description = "Organization IDs visible to the credential."
+  value       = data.k0rdent_organizations.active.ids
 }

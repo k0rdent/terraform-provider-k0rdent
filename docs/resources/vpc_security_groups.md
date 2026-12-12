@@ -69,7 +69,8 @@ resource "k0rdent_vpc_security_groups" "training" {
 # allows traffic inside the VPC and nothing else. `attached` shows what's
 # bound.
 output "actually_attached" {
-  value = k0rdent_vpc_security_groups.training.attached
+  description = "Security groups reported by the VPC after the binding."
+  value       = k0rdent_vpc_security_groups.training.attached
 }
 ```
 

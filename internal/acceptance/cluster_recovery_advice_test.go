@@ -8,7 +8,7 @@ import (
 	"testing"
 )
 
-func TestAccBusyClusterDestroyAdvice(t *testing.T) {
+func TestAccCluster_BusyClusterDestroyAdvice(t *testing.T) {
 	t.Parallel()
 	// The default, neither `keep` nor a create token, still advises untaint.
 	for _, mode := range []string{"keep", "token", "default"} {
@@ -68,7 +68,7 @@ func TestAccBusyClusterDestroyAdvice(t *testing.T) {
 	}
 }
 
-func TestAccDestroyOfGoneClusterSucceeds(t *testing.T) {
+func TestAccCluster_DestroyOfGoneClusterSucceeds(t *testing.T) {
 	t.Parallel()
 	for _, mode := range []string{"gone-before-delete", "cancel-404"} {
 		t.Run(mode, func(t *testing.T) {

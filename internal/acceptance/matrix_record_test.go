@@ -185,7 +185,7 @@ func callingTest() string {
 // test's directory after it, with no read in between, follows no import: a
 // PlanOnly step's first plan doesn't refresh. The test records to a file of
 // its own, through the same factory the suite's record uses.
-func TestAccAPlanAfterAnImportStepFollowsNoImport(t *testing.T) {
+func TestAccTestingMatrix_PlanAfterAnImportStepFollowsNoImport(t *testing.T) {
 	t.Parallel()
 	const id = "acc-matrix-import-step"
 	file := filepath.Join(t.TempDir(), "record.jsonl")

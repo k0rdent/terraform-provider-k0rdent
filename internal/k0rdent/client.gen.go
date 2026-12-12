@@ -16,8 +16,6 @@ import (
 	"strings"
 	"unicode/utf8"
 
-	"go.yaml.in/yaml/v3"
-
 	"github.com/oapi-codegen/runtime"
 	openapi_types "github.com/oapi-codegen/runtime/types"
 )
@@ -127,7 +125,10 @@ type ClientInterface interface {
 	// and the creating user's current roles within the key's scope. An
 	// organization- or project-scoped key's token carries only that
 	// organization or project and no platform roles; a project-scoped
-	// key's token also carries no organization-level roles.
+	// key's token also carries no organization-level roles, but carries on
+	// its project the user's organization roles that apply to every project
+	// (roles that grant only compute permissions, apart from the
+	// self-service permissions every role carries).
 	//
 	// **client_credentials** — Service account authentication. The
 	// caller presents a client_id and client_secret pair. Effective
@@ -147,6 +148,49 @@ type ClientInterface interface {
 	// access token limited to one organization or project, to a subset of
 	// roles, or both (see `ScopeNarrowing`). Asking for an organization,
 	// project or role the credential does not hold returns `403`.
+	//
+	// While kubelogin support is on, failed `api_key` and `client_credentials`
+	// verifications from one address are limited: after 30 a minute (by
+	// default, per auth replica) those grants answer `429` with `Retry-After`
+	// until the minute passes. Successful requests are not counted.
+	//
+	// **kubelogin** (`alpha`). While kubelogin support is on, this endpoint
+	// also serves the `kubelogin` credential plugin over the form encoding:
+	// the `authorization_code` and `refresh_token` grants with
+	// `client_id=k0rdent-kubelogin`, and every form-encoded
+	// `client_credentials` grant. Each access token it returns is a
+	// workload-cluster token, audience `k8s-oidc`, narrowed to one
+	// organization and project and valid for 900 seconds by default (the
+	// identity provider's token lifetime); it is meant for
+	// workload clusters, not the platform API, and no `id_token` is returned.
+	//
+	// - `authorization_code` redeems a code from the authorization endpoint
+	//   with the PKCE verifier. A code works once; presenting an already
+	//   redeemed code with a valid verifier ends the session it produced.
+	//   Returns a refresh token of the form `<session id>.<secret>`.
+	// - `refresh_token` rotates that refresh token. The previous one is
+	//   accepted once more for 60 seconds after a rotation, for a response
+	//   lost on the way; after that, presenting it ends the session. By
+	//   default a session ends after 60 minutes without a refresh, or 10 hours
+	//   after the browser login, and kubelogin then opens the browser again.
+	// - `client_credentials` is for machines. A service account presents its
+	//   client id and secret; an API key presents
+	//   `client_id=k0r-api-key:<keyId>` and the key as the secret. `scope`
+	//   names the organization and project as `k0r.org:<slug>
+	//   k0r.project:<slug>`. No refresh token is returned.
+	//
+	// Every kubelogin grant re-checks that the principal is active, that its
+	// organization is not suspended, and that it still holds the permission
+	// the kubeconfig download requires on the project, so withdrawn access
+	// stops within one access-token lifetime. Errors are RFC 6749 section 5.2
+	// objects with generic descriptions, as for the rest of the form encoding,
+	// plus `invalid_scope`. A transient failure answers `503`
+	// `temporarily_unavailable` with `Retry-After`, an unexpected one `500`
+	// `server_error`, and repeated failed refreshes of one session, or failed
+	// `client_credentials` verifications, answer `429` with `Retry-After`.
+	// While kubelogin support is off, a form-encoded `client_credentials`
+	// grant answers `unsupported_grant_type`, and kubelogin's other requests
+	// are answered as from an unknown client.
 	//
 	// Takes any type of body and a specified content type.
 	//
@@ -171,7 +215,10 @@ type ClientInterface interface {
 	// and the creating user's current roles within the key's scope. An
 	// organization- or project-scoped key's token carries only that
 	// organization or project and no platform roles; a project-scoped
-	// key's token also carries no organization-level roles.
+	// key's token also carries no organization-level roles, but carries on
+	// its project the user's organization roles that apply to every project
+	// (roles that grant only compute permissions, apart from the
+	// self-service permissions every role carries).
 	//
 	// **client_credentials** — Service account authentication. The
 	// caller presents a client_id and client_secret pair. Effective
@@ -192,10 +239,143 @@ type ClientInterface interface {
 	// roles, or both (see `ScopeNarrowing`). Asking for an organization,
 	// project or role the credential does not hold returns `403`.
 	//
+	// While kubelogin support is on, failed `api_key` and `client_credentials`
+	// verifications from one address are limited: after 30 a minute (by
+	// default, per auth replica) those grants answer `429` with `Retry-After`
+	// until the minute passes. Successful requests are not counted.
+	//
+	// **kubelogin** (`alpha`). While kubelogin support is on, this endpoint
+	// also serves the `kubelogin` credential plugin over the form encoding:
+	// the `authorization_code` and `refresh_token` grants with
+	// `client_id=k0rdent-kubelogin`, and every form-encoded
+	// `client_credentials` grant. Each access token it returns is a
+	// workload-cluster token, audience `k8s-oidc`, narrowed to one
+	// organization and project and valid for 900 seconds by default (the
+	// identity provider's token lifetime); it is meant for
+	// workload clusters, not the platform API, and no `id_token` is returned.
+	//
+	// - `authorization_code` redeems a code from the authorization endpoint
+	//   with the PKCE verifier. A code works once; presenting an already
+	//   redeemed code with a valid verifier ends the session it produced.
+	//   Returns a refresh token of the form `<session id>.<secret>`.
+	// - `refresh_token` rotates that refresh token. The previous one is
+	//   accepted once more for 60 seconds after a rotation, for a response
+	//   lost on the way; after that, presenting it ends the session. By
+	//   default a session ends after 60 minutes without a refresh, or 10 hours
+	//   after the browser login, and kubelogin then opens the browser again.
+	// - `client_credentials` is for machines. A service account presents its
+	//   client id and secret; an API key presents
+	//   `client_id=k0r-api-key:<keyId>` and the key as the secret. `scope`
+	//   names the organization and project as `k0r.org:<slug>
+	//   k0r.project:<slug>`. No refresh token is returned.
+	//
+	// Every kubelogin grant re-checks that the principal is active, that its
+	// organization is not suspended, and that it still holds the permission
+	// the kubeconfig download requires on the project, so withdrawn access
+	// stops within one access-token lifetime. Errors are RFC 6749 section 5.2
+	// objects with generic descriptions, as for the rest of the form encoding,
+	// plus `invalid_scope`. A transient failure answers `503`
+	// `temporarily_unavailable` with `Retry-After`, an unexpected one `500`
+	// `server_error`, and repeated failed refreshes of one session, or failed
+	// `client_credentials` verifications, answer `429` with `Retry-After`.
+	// While kubelogin support is off, a form-encoded `client_credentials`
+	// grant answers `unsupported_grant_type`, and kubelogin's other requests
+	// are answered as from an unknown client.
+	//
 	// Takes a body of the `application/json` content type.
 	//
 	// Corresponds with POST /v1/regions/global/auth/token (the `MintToken` operationId).
 	MintToken(ctx context.Context, body MintTokenJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error)
+
+	// MintTokenWithFormdataBody Mint access token
+	//
+	// **Visibility:** `public` · `internal` (x-visibility)
+	//
+	// Exchange a credential for a self-contained JWT access token.
+	// This endpoint proxies to the underlying identity provider
+	// for token issuance.
+	//
+	// Three grant types are supported. Interactive sign-in does not use this
+	// endpoint: it goes through `login/initiate` and the login callback, which
+	// record a session and set the `k0r_refresh_token` cookie.
+	//
+	// **api_key** — Programmatic access via an API key. The caller
+	// presents the opaque, prefixed API key token. Effective privileges
+	// are evaluated as the intersection of the key's role list (if set)
+	// and the creating user's current roles within the key's scope. An
+	// organization- or project-scoped key's token carries only that
+	// organization or project and no platform roles; a project-scoped
+	// key's token also carries no organization-level roles, but carries on
+	// its project the user's organization roles that apply to every project
+	// (roles that grant only compute permissions, apart from the
+	// self-service permissions every role carries).
+	//
+	// **client_credentials** — Service account authentication. The
+	// caller presents a client_id and client_secret pair. Effective
+	// privileges are the service account's directly assigned roles
+	// within its scope.
+	//
+	// **refresh_token** — Renew an access token without re-authenticating.
+	// The caller presents a previously issued refresh token to obtain a new
+	// access token. Browser clients present it via the httpOnly
+	// `k0r_refresh_token` cookie (set by the login callback and rotated on each
+	// refresh) rather than the request body; non-browser callers send it in the
+	// body. On success the rotated refresh token is delivered via `Set-Cookie`
+	// for cookie-based callers (and omitted from the response body for them) and
+	// in the response body for body-based callers.
+	//
+	// All grant types accept optional `scope_narrowing`, which mints an
+	// access token limited to one organization or project, to a subset of
+	// roles, or both (see `ScopeNarrowing`). Asking for an organization,
+	// project or role the credential does not hold returns `403`.
+	//
+	// While kubelogin support is on, failed `api_key` and `client_credentials`
+	// verifications from one address are limited: after 30 a minute (by
+	// default, per auth replica) those grants answer `429` with `Retry-After`
+	// until the minute passes. Successful requests are not counted.
+	//
+	// **kubelogin** (`alpha`). While kubelogin support is on, this endpoint
+	// also serves the `kubelogin` credential plugin over the form encoding:
+	// the `authorization_code` and `refresh_token` grants with
+	// `client_id=k0rdent-kubelogin`, and every form-encoded
+	// `client_credentials` grant. Each access token it returns is a
+	// workload-cluster token, audience `k8s-oidc`, narrowed to one
+	// organization and project and valid for 900 seconds by default (the
+	// identity provider's token lifetime); it is meant for
+	// workload clusters, not the platform API, and no `id_token` is returned.
+	//
+	// - `authorization_code` redeems a code from the authorization endpoint
+	//   with the PKCE verifier. A code works once; presenting an already
+	//   redeemed code with a valid verifier ends the session it produced.
+	//   Returns a refresh token of the form `<session id>.<secret>`.
+	// - `refresh_token` rotates that refresh token. The previous one is
+	//   accepted once more for 60 seconds after a rotation, for a response
+	//   lost on the way; after that, presenting it ends the session. By
+	//   default a session ends after 60 minutes without a refresh, or 10 hours
+	//   after the browser login, and kubelogin then opens the browser again.
+	// - `client_credentials` is for machines. A service account presents its
+	//   client id and secret; an API key presents
+	//   `client_id=k0r-api-key:<keyId>` and the key as the secret. `scope`
+	//   names the organization and project as `k0r.org:<slug>
+	//   k0r.project:<slug>`. No refresh token is returned.
+	//
+	// Every kubelogin grant re-checks that the principal is active, that its
+	// organization is not suspended, and that it still holds the permission
+	// the kubeconfig download requires on the project, so withdrawn access
+	// stops within one access-token lifetime. Errors are RFC 6749 section 5.2
+	// objects with generic descriptions, as for the rest of the form encoding,
+	// plus `invalid_scope`. A transient failure answers `503`
+	// `temporarily_unavailable` with `Retry-After`, an unexpected one `500`
+	// `server_error`, and repeated failed refreshes of one session, or failed
+	// `client_credentials` verifications, answer `429` with `Retry-After`.
+	// While kubelogin support is off, a form-encoded `client_credentials`
+	// grant answers `unsupported_grant_type`, and kubelogin's other requests
+	// are answered as from an unknown client.
+	//
+	// Takes a body of the `application/x-www-form-urlencoded` content type.
+	//
+	// Corresponds with POST /v1/regions/global/auth/token (the `MintToken` operationId).
+	MintTokenWithFormdataBody(ctx context.Context, body MintTokenFormdataRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error)
 
 	// ListWebhookSubscriptions List webhook subscriptions
 	//
@@ -1349,10 +1529,11 @@ type ClientInterface interface {
 	// treated as a secret.
 	//
 	// The token is short-lived (the identity provider's access-token lifetime,
-	// typically ~15 minutes) and does not refresh: the returned file is a static
-	// kubeconfig, not one wired to an exec credential plugin. Call this endpoint
-	// again to get a working one. Because the body is a bearer credential it is
-	// returned with `Cache-Control: no-store`; do not cache or share it.
+	// typically ~15 minutes) and does not refresh. Call this endpoint again to
+	// get a working one, or use `GET .../clusters/{clusterId}/kubeconfig/exec`
+	// for a kubeconfig that renews its own access. Because the body is a bearer
+	// credential it is returned with `Cache-Control: no-store`; do not cache or
+	// share it.
 	//
 	// Returns `404` when the cluster has no kubeconfig yet — one is created
 	// automatically when a cluster becomes active, so this is a transient state
@@ -1364,7 +1545,9 @@ type ClientInterface interface {
 	//
 	// A caller whose access comes from platform-scope roles and who holds no role
 	// in the cluster's organization or project gets `403`: provider-side roles
-	// alone do not grant access to a tenant cluster.
+	// alone do not grant access to a tenant cluster. A suspended user, or a
+	// cluster whose organization is suspended, being deleted or disabled, also
+	// gets `403`.
 	//
 	// `503` means the platform could not check membership or mint a token, not
 	// that access was refused. That includes a request for which the platform
@@ -1471,8 +1654,16 @@ type ClientInterface interface {
 	// normally settles `active` with its node counts unchanged, `operation.status`
 	// `cancelled`, `operation.reason` `CANCELLED` and no `stateReason`; when that
 	// outcome cannot be confirmed, it settles `failed` with `stateReason`
-	// `CANCELLED` instead. A run that completes before the stop takes effect
-	// settles `active` with `operation.status` `succeeded`. Wait for a settled
+	// `CANCELLED` instead. A scale-up stopped after it resized the cluster, while
+	// it waits for its new nodes to join and the cluster to report ready,
+	// removes the new nodes that had not joined and settles `active` at the size
+	// that joined, with `operation.status` `cancelled`, `operation.reason`
+	// `CANCELLED` and no `stateReason`; it is left `failed` when that cleanup
+	// cannot complete. One stopped after its new nodes joined and the cluster
+	// reported ready, while it finishes its last steps, settles the usual way. A run that completes before the stop takes effect
+	// settles `active` with `operation.status` `succeeded`, or, for a scale-up
+	// that timed out first, `active` at the size that joined with
+	// `operation.status` `failed` and `reason` `TIMEOUT`. Wait for a settled
 	// state before deleting; a `DELETE` issued while the cluster is still
 	// cancelling is refused with `409`.
 	//
@@ -1521,8 +1712,16 @@ type ClientInterface interface {
 	// normally settles `active` with its node counts unchanged, `operation.status`
 	// `cancelled`, `operation.reason` `CANCELLED` and no `stateReason`; when that
 	// outcome cannot be confirmed, it settles `failed` with `stateReason`
-	// `CANCELLED` instead. A run that completes before the stop takes effect
-	// settles `active` with `operation.status` `succeeded`. Wait for a settled
+	// `CANCELLED` instead. A scale-up stopped after it resized the cluster, while
+	// it waits for its new nodes to join and the cluster to report ready,
+	// removes the new nodes that had not joined and settles `active` at the size
+	// that joined, with `operation.status` `cancelled`, `operation.reason`
+	// `CANCELLED` and no `stateReason`; it is left `failed` when that cleanup
+	// cannot complete. One stopped after its new nodes joined and the cluster
+	// reported ready, while it finishes its last steps, settles the usual way. A run that completes before the stop takes effect
+	// settles `active` with `operation.status` `succeeded`, or, for a scale-up
+	// that timed out first, `active` at the size that joined with
+	// `operation.status` `failed` and `reason` `TIMEOUT`. Wait for a settled
 	// state before deleting; a `DELETE` issued while the cluster is still
 	// cancelling is refused with `409`.
 	//
@@ -1599,6 +1798,24 @@ type ClientInterface interface {
 	// `nodePools[].targetNodeCount`. Poll `GET .../clusters/{id}` or the
 	// status stream until `targetNodeCount` is cleared.
 	//
+	// A scale-up succeeds only once every new node has joined the cluster and
+	// the cluster reports ready; one that could not list the pools' nodes before
+	// it resized them succeeds once the cluster reports ready.
+	// A scale-up whose new nodes have not all joined when it times out or is
+	// cancelled removes the ones that did not join, returns their servers to the
+	// available pool, and leaves the cluster `active`
+	// with each pool's `nodeCount` at the nodes it kept. Its `operation.status`
+	// reads `failed` with `reason` `TIMEOUT` (or `cancelled` with `CANCELLED`);
+	// the cluster's `stateReason` is `TIMEOUT` after a timeout and omitted after
+	// a cancel, and `stateMessage` gives the joined and requested counts. A
+	// scale-up whose new nodes all joined but whose cluster did not report ready
+	// in time ends the same way with nothing removed. Scale up again
+	// to retry. The cluster is left `failed` when that cleanup cannot complete,
+	// on a timeout or cancel of a scale-up that could not list the pools'
+	// nodes before it resized them, and on a cancel that arrives after every new
+	// node joined and the cluster reported ready, while the scale finishes its
+	// last steps (`stateReason` `CANCELLED`, as for any other cancelled run).
+	//
 	// Takes any type of body and a specified content type.
 	//
 	// Corresponds with POST /v1/regions/{region}/projects/{project}/compute/clusters/{id}/scale (the `ScaleCluster` operationId).
@@ -1636,6 +1853,24 @@ type ClientInterface interface {
 	// Returns the current cluster snapshot with in-flight targets in
 	// `nodePools[].targetNodeCount`. Poll `GET .../clusters/{id}` or the
 	// status stream until `targetNodeCount` is cleared.
+	//
+	// A scale-up succeeds only once every new node has joined the cluster and
+	// the cluster reports ready; one that could not list the pools' nodes before
+	// it resized them succeeds once the cluster reports ready.
+	// A scale-up whose new nodes have not all joined when it times out or is
+	// cancelled removes the ones that did not join, returns their servers to the
+	// available pool, and leaves the cluster `active`
+	// with each pool's `nodeCount` at the nodes it kept. Its `operation.status`
+	// reads `failed` with `reason` `TIMEOUT` (or `cancelled` with `CANCELLED`);
+	// the cluster's `stateReason` is `TIMEOUT` after a timeout and omitted after
+	// a cancel, and `stateMessage` gives the joined and requested counts. A
+	// scale-up whose new nodes all joined but whose cluster did not report ready
+	// in time ends the same way with nothing removed. Scale up again
+	// to retry. The cluster is left `failed` when that cleanup cannot complete,
+	// on a timeout or cancel of a scale-up that could not list the pools'
+	// nodes before it resized them, and on a cancel that arrives after every new
+	// node joined and the cluster reported ready, while the scale finishes its
+	// last steps (`stateReason` `CANCELLED`, as for any other cancelled run).
 	//
 	// Takes a body of the `application/json` content type.
 	//
@@ -2699,7 +2934,10 @@ func (c *Client) ListRegions(ctx context.Context, reqEditors ...RequestEditorFn)
 // and the creating user's current roles within the key's scope. An
 // organization- or project-scoped key's token carries only that
 // organization or project and no platform roles; a project-scoped
-// key's token also carries no organization-level roles.
+// key's token also carries no organization-level roles, but carries on
+// its project the user's organization roles that apply to every project
+// (roles that grant only compute permissions, apart from the
+// self-service permissions every role carries).
 //
 // **client_credentials** — Service account authentication. The
 // caller presents a client_id and client_secret pair. Effective
@@ -2719,6 +2957,49 @@ func (c *Client) ListRegions(ctx context.Context, reqEditors ...RequestEditorFn)
 // access token limited to one organization or project, to a subset of
 // roles, or both (see `ScopeNarrowing`). Asking for an organization,
 // project or role the credential does not hold returns `403`.
+//
+// While kubelogin support is on, failed `api_key` and `client_credentials`
+// verifications from one address are limited: after 30 a minute (by
+// default, per auth replica) those grants answer `429` with `Retry-After`
+// until the minute passes. Successful requests are not counted.
+//
+// **kubelogin** (`alpha`). While kubelogin support is on, this endpoint
+// also serves the `kubelogin` credential plugin over the form encoding:
+// the `authorization_code` and `refresh_token` grants with
+// `client_id=k0rdent-kubelogin`, and every form-encoded
+// `client_credentials` grant. Each access token it returns is a
+// workload-cluster token, audience `k8s-oidc`, narrowed to one
+// organization and project and valid for 900 seconds by default (the
+// identity provider's token lifetime); it is meant for
+// workload clusters, not the platform API, and no `id_token` is returned.
+//
+//   - `authorization_code` redeems a code from the authorization endpoint
+//     with the PKCE verifier. A code works once; presenting an already
+//     redeemed code with a valid verifier ends the session it produced.
+//     Returns a refresh token of the form `<session id>.<secret>`.
+//   - `refresh_token` rotates that refresh token. The previous one is
+//     accepted once more for 60 seconds after a rotation, for a response
+//     lost on the way; after that, presenting it ends the session. By
+//     default a session ends after 60 minutes without a refresh, or 10 hours
+//     after the browser login, and kubelogin then opens the browser again.
+//   - `client_credentials` is for machines. A service account presents its
+//     client id and secret; an API key presents
+//     `client_id=k0r-api-key:<keyId>` and the key as the secret. `scope`
+//     names the organization and project as `k0r.org:<slug>
+//     k0r.project:<slug>`. No refresh token is returned.
+//
+// Every kubelogin grant re-checks that the principal is active, that its
+// organization is not suspended, and that it still holds the permission
+// the kubeconfig download requires on the project, so withdrawn access
+// stops within one access-token lifetime. Errors are RFC 6749 section 5.2
+// objects with generic descriptions, as for the rest of the form encoding,
+// plus `invalid_scope`. A transient failure answers `503`
+// `temporarily_unavailable` with `Retry-After`, an unexpected one `500`
+// `server_error`, and repeated failed refreshes of one session, or failed
+// `client_credentials` verifications, answer `429` with `Retry-After`.
+// While kubelogin support is off, a form-encoded `client_credentials`
+// grant answers `unsupported_grant_type`, and kubelogin's other requests
+// are answered as from an unknown client.
 //
 // Takes any type of body and a specified content type.
 //
@@ -2754,7 +3035,10 @@ func (c *Client) MintTokenWithBody(ctx context.Context, contentType string, body
 // and the creating user's current roles within the key's scope. An
 // organization- or project-scoped key's token carries only that
 // organization or project and no platform roles; a project-scoped
-// key's token also carries no organization-level roles.
+// key's token also carries no organization-level roles, but carries on
+// its project the user's organization roles that apply to every project
+// (roles that grant only compute permissions, apart from the
+// self-service permissions every role carries).
 //
 // **client_credentials** — Service account authentication. The
 // caller presents a client_id and client_secret pair. Effective
@@ -2775,11 +3059,155 @@ func (c *Client) MintTokenWithBody(ctx context.Context, contentType string, body
 // roles, or both (see `ScopeNarrowing`). Asking for an organization,
 // project or role the credential does not hold returns `403`.
 //
+// While kubelogin support is on, failed `api_key` and `client_credentials`
+// verifications from one address are limited: after 30 a minute (by
+// default, per auth replica) those grants answer `429` with `Retry-After`
+// until the minute passes. Successful requests are not counted.
+//
+// **kubelogin** (`alpha`). While kubelogin support is on, this endpoint
+// also serves the `kubelogin` credential plugin over the form encoding:
+// the `authorization_code` and `refresh_token` grants with
+// `client_id=k0rdent-kubelogin`, and every form-encoded
+// `client_credentials` grant. Each access token it returns is a
+// workload-cluster token, audience `k8s-oidc`, narrowed to one
+// organization and project and valid for 900 seconds by default (the
+// identity provider's token lifetime); it is meant for
+// workload clusters, not the platform API, and no `id_token` is returned.
+//
+//   - `authorization_code` redeems a code from the authorization endpoint
+//     with the PKCE verifier. A code works once; presenting an already
+//     redeemed code with a valid verifier ends the session it produced.
+//     Returns a refresh token of the form `<session id>.<secret>`.
+//   - `refresh_token` rotates that refresh token. The previous one is
+//     accepted once more for 60 seconds after a rotation, for a response
+//     lost on the way; after that, presenting it ends the session. By
+//     default a session ends after 60 minutes without a refresh, or 10 hours
+//     after the browser login, and kubelogin then opens the browser again.
+//   - `client_credentials` is for machines. A service account presents its
+//     client id and secret; an API key presents
+//     `client_id=k0r-api-key:<keyId>` and the key as the secret. `scope`
+//     names the organization and project as `k0r.org:<slug>
+//     k0r.project:<slug>`. No refresh token is returned.
+//
+// Every kubelogin grant re-checks that the principal is active, that its
+// organization is not suspended, and that it still holds the permission
+// the kubeconfig download requires on the project, so withdrawn access
+// stops within one access-token lifetime. Errors are RFC 6749 section 5.2
+// objects with generic descriptions, as for the rest of the form encoding,
+// plus `invalid_scope`. A transient failure answers `503`
+// `temporarily_unavailable` with `Retry-After`, an unexpected one `500`
+// `server_error`, and repeated failed refreshes of one session, or failed
+// `client_credentials` verifications, answer `429` with `Retry-After`.
+// While kubelogin support is off, a form-encoded `client_credentials`
+// grant answers `unsupported_grant_type`, and kubelogin's other requests
+// are answered as from an unknown client.
+//
 // Takes a body of the `application/json` content type.
 //
 // Corresponds with POST /v1/regions/global/auth/token (the `MintToken` operationId).
 func (c *Client) MintToken(ctx context.Context, body MintTokenJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error) {
 	req, err := NewMintTokenRequest(c.Server, body)
+	if err != nil {
+		return nil, err
+	}
+	ctx = withOperation(ctx, "mintToken")
+	req = req.WithContext(ctx)
+	if err := c.applyEditors(ctx, req, reqEditors); err != nil {
+		return nil, err
+	}
+	return c.Client.Do(req)
+}
+
+// MintTokenWithFormdataBody Mint access token
+//
+// **Visibility:** `public` · `internal` (x-visibility)
+//
+// Exchange a credential for a self-contained JWT access token.
+// This endpoint proxies to the underlying identity provider
+// for token issuance.
+//
+// Three grant types are supported. Interactive sign-in does not use this
+// endpoint: it goes through `login/initiate` and the login callback, which
+// record a session and set the `k0r_refresh_token` cookie.
+//
+// **api_key** — Programmatic access via an API key. The caller
+// presents the opaque, prefixed API key token. Effective privileges
+// are evaluated as the intersection of the key's role list (if set)
+// and the creating user's current roles within the key's scope. An
+// organization- or project-scoped key's token carries only that
+// organization or project and no platform roles; a project-scoped
+// key's token also carries no organization-level roles, but carries on
+// its project the user's organization roles that apply to every project
+// (roles that grant only compute permissions, apart from the
+// self-service permissions every role carries).
+//
+// **client_credentials** — Service account authentication. The
+// caller presents a client_id and client_secret pair. Effective
+// privileges are the service account's directly assigned roles
+// within its scope.
+//
+// **refresh_token** — Renew an access token without re-authenticating.
+// The caller presents a previously issued refresh token to obtain a new
+// access token. Browser clients present it via the httpOnly
+// `k0r_refresh_token` cookie (set by the login callback and rotated on each
+// refresh) rather than the request body; non-browser callers send it in the
+// body. On success the rotated refresh token is delivered via `Set-Cookie`
+// for cookie-based callers (and omitted from the response body for them) and
+// in the response body for body-based callers.
+//
+// All grant types accept optional `scope_narrowing`, which mints an
+// access token limited to one organization or project, to a subset of
+// roles, or both (see `ScopeNarrowing`). Asking for an organization,
+// project or role the credential does not hold returns `403`.
+//
+// While kubelogin support is on, failed `api_key` and `client_credentials`
+// verifications from one address are limited: after 30 a minute (by
+// default, per auth replica) those grants answer `429` with `Retry-After`
+// until the minute passes. Successful requests are not counted.
+//
+// **kubelogin** (`alpha`). While kubelogin support is on, this endpoint
+// also serves the `kubelogin` credential plugin over the form encoding:
+// the `authorization_code` and `refresh_token` grants with
+// `client_id=k0rdent-kubelogin`, and every form-encoded
+// `client_credentials` grant. Each access token it returns is a
+// workload-cluster token, audience `k8s-oidc`, narrowed to one
+// organization and project and valid for 900 seconds by default (the
+// identity provider's token lifetime); it is meant for
+// workload clusters, not the platform API, and no `id_token` is returned.
+//
+//   - `authorization_code` redeems a code from the authorization endpoint
+//     with the PKCE verifier. A code works once; presenting an already
+//     redeemed code with a valid verifier ends the session it produced.
+//     Returns a refresh token of the form `<session id>.<secret>`.
+//   - `refresh_token` rotates that refresh token. The previous one is
+//     accepted once more for 60 seconds after a rotation, for a response
+//     lost on the way; after that, presenting it ends the session. By
+//     default a session ends after 60 minutes without a refresh, or 10 hours
+//     after the browser login, and kubelogin then opens the browser again.
+//   - `client_credentials` is for machines. A service account presents its
+//     client id and secret; an API key presents
+//     `client_id=k0r-api-key:<keyId>` and the key as the secret. `scope`
+//     names the organization and project as `k0r.org:<slug>
+//     k0r.project:<slug>`. No refresh token is returned.
+//
+// Every kubelogin grant re-checks that the principal is active, that its
+// organization is not suspended, and that it still holds the permission
+// the kubeconfig download requires on the project, so withdrawn access
+// stops within one access-token lifetime. Errors are RFC 6749 section 5.2
+// objects with generic descriptions, as for the rest of the form encoding,
+// plus `invalid_scope`. A transient failure answers `503`
+// `temporarily_unavailable` with `Retry-After`, an unexpected one `500`
+// `server_error`, and repeated failed refreshes of one session, or failed
+// `client_credentials` verifications, answer `429` with `Retry-After`.
+// While kubelogin support is off, a form-encoded `client_credentials`
+// grant answers `unsupported_grant_type`, and kubelogin's other requests
+// are answered as from an unknown client.
+//
+// Takes a body of the `application/x-www-form-urlencoded` content type.
+//
+// Corresponds with POST /v1/regions/global/auth/token (the `MintToken` operationId).
+func (c *Client) MintTokenWithFormdataBody(ctx context.Context, body MintTokenFormdataRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	req, err := NewMintTokenRequestWithFormdataBody(c.Server, body)
 	if err != nil {
 		return nil, err
 	}
@@ -4288,10 +4716,11 @@ func (c *Client) CreateCluster(ctx context.Context, region RegionPathParam, proj
 // treated as a secret.
 //
 // The token is short-lived (the identity provider's access-token lifetime,
-// typically ~15 minutes) and does not refresh: the returned file is a static
-// kubeconfig, not one wired to an exec credential plugin. Call this endpoint
-// again to get a working one. Because the body is a bearer credential it is
-// returned with `Cache-Control: no-store`; do not cache or share it.
+// typically ~15 minutes) and does not refresh. Call this endpoint again to
+// get a working one, or use `GET .../clusters/{clusterId}/kubeconfig/exec`
+// for a kubeconfig that renews its own access. Because the body is a bearer
+// credential it is returned with `Cache-Control: no-store`; do not cache or
+// share it.
 //
 // Returns `404` when the cluster has no kubeconfig yet — one is created
 // automatically when a cluster becomes active, so this is a transient state
@@ -4303,7 +4732,9 @@ func (c *Client) CreateCluster(ctx context.Context, region RegionPathParam, proj
 //
 // A caller whose access comes from platform-scope roles and who holds no role
 // in the cluster's organization or project gets `403`: provider-side roles
-// alone do not grant access to a tenant cluster.
+// alone do not grant access to a tenant cluster. A suspended user, or a
+// cluster whose organization is suspended, being deleted or disabled, also
+// gets `403`.
 //
 // `503` means the platform could not check membership or mint a token, not
 // that access was refused. That includes a request for which the platform
@@ -4485,8 +4916,16 @@ func (c *Client) UpdateCluster(ctx context.Context, region RegionPathParam, proj
 // normally settles `active` with its node counts unchanged, `operation.status`
 // `cancelled`, `operation.reason` `CANCELLED` and no `stateReason`; when that
 // outcome cannot be confirmed, it settles `failed` with `stateReason`
-// `CANCELLED` instead. A run that completes before the stop takes effect
-// settles `active` with `operation.status` `succeeded`. Wait for a settled
+// `CANCELLED` instead. A scale-up stopped after it resized the cluster, while
+// it waits for its new nodes to join and the cluster to report ready,
+// removes the new nodes that had not joined and settles `active` at the size
+// that joined, with `operation.status` `cancelled`, `operation.reason`
+// `CANCELLED` and no `stateReason`; it is left `failed` when that cleanup
+// cannot complete. One stopped after its new nodes joined and the cluster
+// reported ready, while it finishes its last steps, settles the usual way. A run that completes before the stop takes effect
+// settles `active` with `operation.status` `succeeded`, or, for a scale-up
+// that timed out first, `active` at the size that joined with
+// `operation.status` `failed` and `reason` `TIMEOUT`. Wait for a settled
 // state before deleting; a `DELETE` issued while the cluster is still
 // cancelling is refused with `409`.
 //
@@ -4546,8 +4985,16 @@ func (c *Client) CancelClusterWithBody(ctx context.Context, region RegionPathPar
 // normally settles `active` with its node counts unchanged, `operation.status`
 // `cancelled`, `operation.reason` `CANCELLED` and no `stateReason`; when that
 // outcome cannot be confirmed, it settles `failed` with `stateReason`
-// `CANCELLED` instead. A run that completes before the stop takes effect
-// settles `active` with `operation.status` `succeeded`. Wait for a settled
+// `CANCELLED` instead. A scale-up stopped after it resized the cluster, while
+// it waits for its new nodes to join and the cluster to report ready,
+// removes the new nodes that had not joined and settles `active` at the size
+// that joined, with `operation.status` `cancelled`, `operation.reason`
+// `CANCELLED` and no `stateReason`; it is left `failed` when that cleanup
+// cannot complete. One stopped after its new nodes joined and the cluster
+// reported ready, while it finishes its last steps, settles the usual way. A run that completes before the stop takes effect
+// settles `active` with `operation.status` `succeeded`, or, for a scale-up
+// that timed out first, `active` at the size that joined with
+// `operation.status` `failed` and `reason` `TIMEOUT`. Wait for a settled
 // state before deleting; a `DELETE` issued while the cluster is still
 // cancelling is refused with `409`.
 //
@@ -4646,6 +5093,24 @@ func (c *Client) ListClusterRuntimeEvents(ctx context.Context, region RegionPath
 // `nodePools[].targetNodeCount`. Poll `GET .../clusters/{id}` or the
 // status stream until `targetNodeCount` is cleared.
 //
+// A scale-up succeeds only once every new node has joined the cluster and
+// the cluster reports ready; one that could not list the pools' nodes before
+// it resized them succeeds once the cluster reports ready.
+// A scale-up whose new nodes have not all joined when it times out or is
+// cancelled removes the ones that did not join, returns their servers to the
+// available pool, and leaves the cluster `active`
+// with each pool's `nodeCount` at the nodes it kept. Its `operation.status`
+// reads `failed` with `reason` `TIMEOUT` (or `cancelled` with `CANCELLED`);
+// the cluster's `stateReason` is `TIMEOUT` after a timeout and omitted after
+// a cancel, and `stateMessage` gives the joined and requested counts. A
+// scale-up whose new nodes all joined but whose cluster did not report ready
+// in time ends the same way with nothing removed. Scale up again
+// to retry. The cluster is left `failed` when that cleanup cannot complete,
+// on a timeout or cancel of a scale-up that could not list the pools'
+// nodes before it resized them, and on a cancel that arrives after every new
+// node joined and the cluster reported ready, while the scale finishes its
+// last steps (`stateReason` `CANCELLED`, as for any other cancelled run).
+//
 // Takes any type of body and a specified content type.
 //
 // Corresponds with POST /v1/regions/{region}/projects/{project}/compute/clusters/{id}/scale (the `ScaleCluster` operationId).
@@ -4694,6 +5159,24 @@ func (c *Client) ScaleClusterWithBody(ctx context.Context, region RegionPathPara
 // Returns the current cluster snapshot with in-flight targets in
 // `nodePools[].targetNodeCount`. Poll `GET .../clusters/{id}` or the
 // status stream until `targetNodeCount` is cleared.
+//
+// A scale-up succeeds only once every new node has joined the cluster and
+// the cluster reports ready; one that could not list the pools' nodes before
+// it resized them succeeds once the cluster reports ready.
+// A scale-up whose new nodes have not all joined when it times out or is
+// cancelled removes the ones that did not join, returns their servers to the
+// available pool, and leaves the cluster `active`
+// with each pool's `nodeCount` at the nodes it kept. Its `operation.status`
+// reads `failed` with `reason` `TIMEOUT` (or `cancelled` with `CANCELLED`);
+// the cluster's `stateReason` is `TIMEOUT` after a timeout and omitted after
+// a cancel, and `stateMessage` gives the joined and requested counts. A
+// scale-up whose new nodes all joined but whose cluster did not report ready
+// in time ends the same way with nothing removed. Scale up again
+// to retry. The cluster is left `failed` when that cleanup cannot complete,
+// on a timeout or cancel of a scale-up that could not list the pools'
+// nodes before it resized them, and on a cancel that arrives after every new
+// node joined and the cluster reported ready, while the scale finishes its
+// last steps (`stateReason` `CANCELLED`, as for any other cancelled run).
 //
 // Takes a body of the `application/json` content type.
 //
@@ -6379,6 +6862,17 @@ func NewMintTokenRequest(server string, body MintTokenJSONRequestBody) (*http.Re
 	}
 	bodyReader = bytes.NewReader(buf)
 	return NewMintTokenRequestWithBody(server, "application/json", bodyReader)
+}
+
+// NewMintTokenRequestWithFormdataBody calls the generic MintToken builder with application/x-www-form-urlencoded body
+func NewMintTokenRequestWithFormdataBody(server string, body MintTokenFormdataRequestBody) (*http.Request, error) {
+	var bodyReader io.Reader
+	bodyStr, err := runtime.MarshalForm(body, nil)
+	if err != nil {
+		return nil, err
+	}
+	bodyReader = strings.NewReader(bodyStr.Encode())
+	return NewMintTokenRequestWithBody(server, "application/x-www-form-urlencoded", bodyReader)
 }
 
 // NewMintTokenRequestWithBody constructs an http.Request for the MintToken method, with any body, and a specified content type
@@ -12917,6 +13411,7 @@ var Operations = map[string]OperationInfo{
 			401: {Description: "Unauthorized", Ref: "#/components/responses/Unauthorized"},
 			403: {Description: "Forbidden", Ref: "#/components/responses/Forbidden"},
 			413: {Description: "Request body exceeds the 1 MB per-handler cap enforced by\n`http.MaxBytesReader` inside the service's `readJSON` helper. The\nresponse carries the standard error envelope; no further body parsing\noccurs once the limit is hit.\n\nFIRST FAULT WINS. The cap raises only once a read crosses it, so a body\nthat is oversized AND invalid in some other way may be reported as that\nother fault — a body opening with an unrecognised field, for instance,\nis refused for the field before enough of it has been read to trip the\nlimit. Every such answer is still a 4xx naming the more specific\nproblem; the cap exists to bound the work a request can cause, not to\ntake precedence over faults found earlier. Do not treat the absence of\na 413 as evidence that a body was within the limit.\n", Ref: "#/components/responses/PayloadTooLarge"},
+			415: {Description: "The request Content-Type is not `application/json`. Every POST, PUT, and\nPATCH on this service is gated by the `RequireJSON` middleware, which rejects\na missing or non-JSON Content-Type before the handler runs. The response\ncarries the standard error envelope.\n", Ref: "#/components/responses/UnsupportedMediaType"},
 			429: {Description: "Too many requests. The caller exceeded a per-account rate limit enforced by\nthe auth service: a fixed number of requests per window, counted\nper account rather than per client address.\n\nThe limit is counted against the identifier in the request body — the email\naddress for `login/initiate`, the `client_id` for a `client_credentials`\ngrant, the API key for an `api_key` grant — so it constrains an attacker\nspreading attempts for one account across many addresses, which a per-address\nlimit cannot see. A separate per-address limit is applied independently at the\ngateway and can also produce a `429` on these paths.\n\nThis response deliberately carries no information about the identifier used.\nThe limit is applied before any account lookup, so the status, body, and\nheaders are identical whether or not the account, client, or key exists — a\n`429` is not a signal that an account is real.\n\nRetry after the interval given in the `Retry-After` header when one is\npresent. Requests sent before then still count against the window, so\nretrying early delays recovery rather than hastening it. A client that finds\nno `Retry-After` should back off on its own schedule.\n", Ref: "#/components/responses/TooManyRequests"},
 			500: {Description: "Internal server error", Ref: "#/components/responses/InternalServerError"},
 			503: {Description: "Service unavailable. The server is temporarily unable to handle the\nrequest because a required dependency is not configured (e.g., an upstream\ndependency is not wired up) or cannot be reached. Distinct from 504\nGateway Timeout, which signals a transient upstream stall.\n", Ref: "#/components/responses/ServiceUnavailable"},
@@ -14051,7 +14546,10 @@ type ClientWithResponsesInterface interface {
 	// and the creating user's current roles within the key's scope. An
 	// organization- or project-scoped key's token carries only that
 	// organization or project and no platform roles; a project-scoped
-	// key's token also carries no organization-level roles.
+	// key's token also carries no organization-level roles, but carries on
+	// its project the user's organization roles that apply to every project
+	// (roles that grant only compute permissions, apart from the
+	// self-service permissions every role carries).
 	//
 	// **client_credentials** — Service account authentication. The
 	// caller presents a client_id and client_secret pair. Effective
@@ -14071,6 +14569,49 @@ type ClientWithResponsesInterface interface {
 	// access token limited to one organization or project, to a subset of
 	// roles, or both (see `ScopeNarrowing`). Asking for an organization,
 	// project or role the credential does not hold returns `403`.
+	//
+	// While kubelogin support is on, failed `api_key` and `client_credentials`
+	// verifications from one address are limited: after 30 a minute (by
+	// default, per auth replica) those grants answer `429` with `Retry-After`
+	// until the minute passes. Successful requests are not counted.
+	//
+	// **kubelogin** (`alpha`). While kubelogin support is on, this endpoint
+	// also serves the `kubelogin` credential plugin over the form encoding:
+	// the `authorization_code` and `refresh_token` grants with
+	// `client_id=k0rdent-kubelogin`, and every form-encoded
+	// `client_credentials` grant. Each access token it returns is a
+	// workload-cluster token, audience `k8s-oidc`, narrowed to one
+	// organization and project and valid for 900 seconds by default (the
+	// identity provider's token lifetime); it is meant for
+	// workload clusters, not the platform API, and no `id_token` is returned.
+	//
+	// - `authorization_code` redeems a code from the authorization endpoint
+	//   with the PKCE verifier. A code works once; presenting an already
+	//   redeemed code with a valid verifier ends the session it produced.
+	//   Returns a refresh token of the form `<session id>.<secret>`.
+	// - `refresh_token` rotates that refresh token. The previous one is
+	//   accepted once more for 60 seconds after a rotation, for a response
+	//   lost on the way; after that, presenting it ends the session. By
+	//   default a session ends after 60 minutes without a refresh, or 10 hours
+	//   after the browser login, and kubelogin then opens the browser again.
+	// - `client_credentials` is for machines. A service account presents its
+	//   client id and secret; an API key presents
+	//   `client_id=k0r-api-key:<keyId>` and the key as the secret. `scope`
+	//   names the organization and project as `k0r.org:<slug>
+	//   k0r.project:<slug>`. No refresh token is returned.
+	//
+	// Every kubelogin grant re-checks that the principal is active, that its
+	// organization is not suspended, and that it still holds the permission
+	// the kubeconfig download requires on the project, so withdrawn access
+	// stops within one access-token lifetime. Errors are RFC 6749 section 5.2
+	// objects with generic descriptions, as for the rest of the form encoding,
+	// plus `invalid_scope`. A transient failure answers `503`
+	// `temporarily_unavailable` with `Retry-After`, an unexpected one `500`
+	// `server_error`, and repeated failed refreshes of one session, or failed
+	// `client_credentials` verifications, answer `429` with `Retry-After`.
+	// While kubelogin support is off, a form-encoded `client_credentials`
+	// grant answers `unsupported_grant_type`, and kubelogin's other requests
+	// are answered as from an unknown client.
 	//
 	// Takes any type of body and a specified content type, and returns a wrapper object for the known response body format(s).
 	//
@@ -14095,7 +14636,10 @@ type ClientWithResponsesInterface interface {
 	// and the creating user's current roles within the key's scope. An
 	// organization- or project-scoped key's token carries only that
 	// organization or project and no platform roles; a project-scoped
-	// key's token also carries no organization-level roles.
+	// key's token also carries no organization-level roles, but carries on
+	// its project the user's organization roles that apply to every project
+	// (roles that grant only compute permissions, apart from the
+	// self-service permissions every role carries).
 	//
 	// **client_credentials** — Service account authentication. The
 	// caller presents a client_id and client_secret pair. Effective
@@ -14116,10 +14660,143 @@ type ClientWithResponsesInterface interface {
 	// roles, or both (see `ScopeNarrowing`). Asking for an organization,
 	// project or role the credential does not hold returns `403`.
 	//
+	// While kubelogin support is on, failed `api_key` and `client_credentials`
+	// verifications from one address are limited: after 30 a minute (by
+	// default, per auth replica) those grants answer `429` with `Retry-After`
+	// until the minute passes. Successful requests are not counted.
+	//
+	// **kubelogin** (`alpha`). While kubelogin support is on, this endpoint
+	// also serves the `kubelogin` credential plugin over the form encoding:
+	// the `authorization_code` and `refresh_token` grants with
+	// `client_id=k0rdent-kubelogin`, and every form-encoded
+	// `client_credentials` grant. Each access token it returns is a
+	// workload-cluster token, audience `k8s-oidc`, narrowed to one
+	// organization and project and valid for 900 seconds by default (the
+	// identity provider's token lifetime); it is meant for
+	// workload clusters, not the platform API, and no `id_token` is returned.
+	//
+	// - `authorization_code` redeems a code from the authorization endpoint
+	//   with the PKCE verifier. A code works once; presenting an already
+	//   redeemed code with a valid verifier ends the session it produced.
+	//   Returns a refresh token of the form `<session id>.<secret>`.
+	// - `refresh_token` rotates that refresh token. The previous one is
+	//   accepted once more for 60 seconds after a rotation, for a response
+	//   lost on the way; after that, presenting it ends the session. By
+	//   default a session ends after 60 minutes without a refresh, or 10 hours
+	//   after the browser login, and kubelogin then opens the browser again.
+	// - `client_credentials` is for machines. A service account presents its
+	//   client id and secret; an API key presents
+	//   `client_id=k0r-api-key:<keyId>` and the key as the secret. `scope`
+	//   names the organization and project as `k0r.org:<slug>
+	//   k0r.project:<slug>`. No refresh token is returned.
+	//
+	// Every kubelogin grant re-checks that the principal is active, that its
+	// organization is not suspended, and that it still holds the permission
+	// the kubeconfig download requires on the project, so withdrawn access
+	// stops within one access-token lifetime. Errors are RFC 6749 section 5.2
+	// objects with generic descriptions, as for the rest of the form encoding,
+	// plus `invalid_scope`. A transient failure answers `503`
+	// `temporarily_unavailable` with `Retry-After`, an unexpected one `500`
+	// `server_error`, and repeated failed refreshes of one session, or failed
+	// `client_credentials` verifications, answer `429` with `Retry-After`.
+	// While kubelogin support is off, a form-encoded `client_credentials`
+	// grant answers `unsupported_grant_type`, and kubelogin's other requests
+	// are answered as from an unknown client.
+	//
 	// Takes a body of the `application/json` content type, and returns a wrapper object for the known response body format(s).
 	//
 	// Corresponds with POST /v1/regions/global/auth/token (the `MintToken` operationId).
 	MintTokenWithResponse(ctx context.Context, body MintTokenJSONRequestBody, reqEditors ...RequestEditorFn) (*MintTokenResponse, error)
+
+	// MintTokenWithFormdataBodyWithResponse Mint access token
+	//
+	// **Visibility:** `public` · `internal` (x-visibility)
+	//
+	// Exchange a credential for a self-contained JWT access token.
+	// This endpoint proxies to the underlying identity provider
+	// for token issuance.
+	//
+	// Three grant types are supported. Interactive sign-in does not use this
+	// endpoint: it goes through `login/initiate` and the login callback, which
+	// record a session and set the `k0r_refresh_token` cookie.
+	//
+	// **api_key** — Programmatic access via an API key. The caller
+	// presents the opaque, prefixed API key token. Effective privileges
+	// are evaluated as the intersection of the key's role list (if set)
+	// and the creating user's current roles within the key's scope. An
+	// organization- or project-scoped key's token carries only that
+	// organization or project and no platform roles; a project-scoped
+	// key's token also carries no organization-level roles, but carries on
+	// its project the user's organization roles that apply to every project
+	// (roles that grant only compute permissions, apart from the
+	// self-service permissions every role carries).
+	//
+	// **client_credentials** — Service account authentication. The
+	// caller presents a client_id and client_secret pair. Effective
+	// privileges are the service account's directly assigned roles
+	// within its scope.
+	//
+	// **refresh_token** — Renew an access token without re-authenticating.
+	// The caller presents a previously issued refresh token to obtain a new
+	// access token. Browser clients present it via the httpOnly
+	// `k0r_refresh_token` cookie (set by the login callback and rotated on each
+	// refresh) rather than the request body; non-browser callers send it in the
+	// body. On success the rotated refresh token is delivered via `Set-Cookie`
+	// for cookie-based callers (and omitted from the response body for them) and
+	// in the response body for body-based callers.
+	//
+	// All grant types accept optional `scope_narrowing`, which mints an
+	// access token limited to one organization or project, to a subset of
+	// roles, or both (see `ScopeNarrowing`). Asking for an organization,
+	// project or role the credential does not hold returns `403`.
+	//
+	// While kubelogin support is on, failed `api_key` and `client_credentials`
+	// verifications from one address are limited: after 30 a minute (by
+	// default, per auth replica) those grants answer `429` with `Retry-After`
+	// until the minute passes. Successful requests are not counted.
+	//
+	// **kubelogin** (`alpha`). While kubelogin support is on, this endpoint
+	// also serves the `kubelogin` credential plugin over the form encoding:
+	// the `authorization_code` and `refresh_token` grants with
+	// `client_id=k0rdent-kubelogin`, and every form-encoded
+	// `client_credentials` grant. Each access token it returns is a
+	// workload-cluster token, audience `k8s-oidc`, narrowed to one
+	// organization and project and valid for 900 seconds by default (the
+	// identity provider's token lifetime); it is meant for
+	// workload clusters, not the platform API, and no `id_token` is returned.
+	//
+	// - `authorization_code` redeems a code from the authorization endpoint
+	//   with the PKCE verifier. A code works once; presenting an already
+	//   redeemed code with a valid verifier ends the session it produced.
+	//   Returns a refresh token of the form `<session id>.<secret>`.
+	// - `refresh_token` rotates that refresh token. The previous one is
+	//   accepted once more for 60 seconds after a rotation, for a response
+	//   lost on the way; after that, presenting it ends the session. By
+	//   default a session ends after 60 minutes without a refresh, or 10 hours
+	//   after the browser login, and kubelogin then opens the browser again.
+	// - `client_credentials` is for machines. A service account presents its
+	//   client id and secret; an API key presents
+	//   `client_id=k0r-api-key:<keyId>` and the key as the secret. `scope`
+	//   names the organization and project as `k0r.org:<slug>
+	//   k0r.project:<slug>`. No refresh token is returned.
+	//
+	// Every kubelogin grant re-checks that the principal is active, that its
+	// organization is not suspended, and that it still holds the permission
+	// the kubeconfig download requires on the project, so withdrawn access
+	// stops within one access-token lifetime. Errors are RFC 6749 section 5.2
+	// objects with generic descriptions, as for the rest of the form encoding,
+	// plus `invalid_scope`. A transient failure answers `503`
+	// `temporarily_unavailable` with `Retry-After`, an unexpected one `500`
+	// `server_error`, and repeated failed refreshes of one session, or failed
+	// `client_credentials` verifications, answer `429` with `Retry-After`.
+	// While kubelogin support is off, a form-encoded `client_credentials`
+	// grant answers `unsupported_grant_type`, and kubelogin's other requests
+	// are answered as from an unknown client.
+	//
+	// Takes a body of the `application/x-www-form-urlencoded` content type, and returns a wrapper object for the known response body format(s).
+	//
+	// Corresponds with POST /v1/regions/global/auth/token (the `MintToken` operationId).
+	MintTokenWithFormdataBodyWithResponse(ctx context.Context, body MintTokenFormdataRequestBody, reqEditors ...RequestEditorFn) (*MintTokenResponse, error)
 
 	// ListWebhookSubscriptionsWithResponse List webhook subscriptions
 	//
@@ -15315,10 +15992,11 @@ type ClientWithResponsesInterface interface {
 	// treated as a secret.
 	//
 	// The token is short-lived (the identity provider's access-token lifetime,
-	// typically ~15 minutes) and does not refresh: the returned file is a static
-	// kubeconfig, not one wired to an exec credential plugin. Call this endpoint
-	// again to get a working one. Because the body is a bearer credential it is
-	// returned with `Cache-Control: no-store`; do not cache or share it.
+	// typically ~15 minutes) and does not refresh. Call this endpoint again to
+	// get a working one, or use `GET .../clusters/{clusterId}/kubeconfig/exec`
+	// for a kubeconfig that renews its own access. Because the body is a bearer
+	// credential it is returned with `Cache-Control: no-store`; do not cache or
+	// share it.
 	//
 	// Returns `404` when the cluster has no kubeconfig yet — one is created
 	// automatically when a cluster becomes active, so this is a transient state
@@ -15330,7 +16008,9 @@ type ClientWithResponsesInterface interface {
 	//
 	// A caller whose access comes from platform-scope roles and who holds no role
 	// in the cluster's organization or project gets `403`: provider-side roles
-	// alone do not grant access to a tenant cluster.
+	// alone do not grant access to a tenant cluster. A suspended user, or a
+	// cluster whose organization is suspended, being deleted or disabled, also
+	// gets `403`.
 	//
 	// `503` means the platform could not check membership or mint a token, not
 	// that access was refused. That includes a request for which the platform
@@ -15447,8 +16127,16 @@ type ClientWithResponsesInterface interface {
 	// normally settles `active` with its node counts unchanged, `operation.status`
 	// `cancelled`, `operation.reason` `CANCELLED` and no `stateReason`; when that
 	// outcome cannot be confirmed, it settles `failed` with `stateReason`
-	// `CANCELLED` instead. A run that completes before the stop takes effect
-	// settles `active` with `operation.status` `succeeded`. Wait for a settled
+	// `CANCELLED` instead. A scale-up stopped after it resized the cluster, while
+	// it waits for its new nodes to join and the cluster to report ready,
+	// removes the new nodes that had not joined and settles `active` at the size
+	// that joined, with `operation.status` `cancelled`, `operation.reason`
+	// `CANCELLED` and no `stateReason`; it is left `failed` when that cleanup
+	// cannot complete. One stopped after its new nodes joined and the cluster
+	// reported ready, while it finishes its last steps, settles the usual way. A run that completes before the stop takes effect
+	// settles `active` with `operation.status` `succeeded`, or, for a scale-up
+	// that timed out first, `active` at the size that joined with
+	// `operation.status` `failed` and `reason` `TIMEOUT`. Wait for a settled
 	// state before deleting; a `DELETE` issued while the cluster is still
 	// cancelling is refused with `409`.
 	//
@@ -15497,8 +16185,16 @@ type ClientWithResponsesInterface interface {
 	// normally settles `active` with its node counts unchanged, `operation.status`
 	// `cancelled`, `operation.reason` `CANCELLED` and no `stateReason`; when that
 	// outcome cannot be confirmed, it settles `failed` with `stateReason`
-	// `CANCELLED` instead. A run that completes before the stop takes effect
-	// settles `active` with `operation.status` `succeeded`. Wait for a settled
+	// `CANCELLED` instead. A scale-up stopped after it resized the cluster, while
+	// it waits for its new nodes to join and the cluster to report ready,
+	// removes the new nodes that had not joined and settles `active` at the size
+	// that joined, with `operation.status` `cancelled`, `operation.reason`
+	// `CANCELLED` and no `stateReason`; it is left `failed` when that cleanup
+	// cannot complete. One stopped after its new nodes joined and the cluster
+	// reported ready, while it finishes its last steps, settles the usual way. A run that completes before the stop takes effect
+	// settles `active` with `operation.status` `succeeded`, or, for a scale-up
+	// that timed out first, `active` at the size that joined with
+	// `operation.status` `failed` and `reason` `TIMEOUT`. Wait for a settled
 	// state before deleting; a `DELETE` issued while the cluster is still
 	// cancelling is refused with `409`.
 	//
@@ -15577,6 +16273,24 @@ type ClientWithResponsesInterface interface {
 	// `nodePools[].targetNodeCount`. Poll `GET .../clusters/{id}` or the
 	// status stream until `targetNodeCount` is cleared.
 	//
+	// A scale-up succeeds only once every new node has joined the cluster and
+	// the cluster reports ready; one that could not list the pools' nodes before
+	// it resized them succeeds once the cluster reports ready.
+	// A scale-up whose new nodes have not all joined when it times out or is
+	// cancelled removes the ones that did not join, returns their servers to the
+	// available pool, and leaves the cluster `active`
+	// with each pool's `nodeCount` at the nodes it kept. Its `operation.status`
+	// reads `failed` with `reason` `TIMEOUT` (or `cancelled` with `CANCELLED`);
+	// the cluster's `stateReason` is `TIMEOUT` after a timeout and omitted after
+	// a cancel, and `stateMessage` gives the joined and requested counts. A
+	// scale-up whose new nodes all joined but whose cluster did not report ready
+	// in time ends the same way with nothing removed. Scale up again
+	// to retry. The cluster is left `failed` when that cleanup cannot complete,
+	// on a timeout or cancel of a scale-up that could not list the pools'
+	// nodes before it resized them, and on a cancel that arrives after every new
+	// node joined and the cluster reported ready, while the scale finishes its
+	// last steps (`stateReason` `CANCELLED`, as for any other cancelled run).
+	//
 	// Takes any type of body and a specified content type, and returns a wrapper object for the known response body format(s).
 	//
 	// Corresponds with POST /v1/regions/{region}/projects/{project}/compute/clusters/{id}/scale (the `ScaleCluster` operationId).
@@ -15614,6 +16328,24 @@ type ClientWithResponsesInterface interface {
 	// Returns the current cluster snapshot with in-flight targets in
 	// `nodePools[].targetNodeCount`. Poll `GET .../clusters/{id}` or the
 	// status stream until `targetNodeCount` is cleared.
+	//
+	// A scale-up succeeds only once every new node has joined the cluster and
+	// the cluster reports ready; one that could not list the pools' nodes before
+	// it resized them succeeds once the cluster reports ready.
+	// A scale-up whose new nodes have not all joined when it times out or is
+	// cancelled removes the ones that did not join, returns their servers to the
+	// available pool, and leaves the cluster `active`
+	// with each pool's `nodeCount` at the nodes it kept. Its `operation.status`
+	// reads `failed` with `reason` `TIMEOUT` (or `cancelled` with `CANCELLED`);
+	// the cluster's `stateReason` is `TIMEOUT` after a timeout and omitted after
+	// a cancel, and `stateMessage` gives the joined and requested counts. A
+	// scale-up whose new nodes all joined but whose cluster did not report ready
+	// in time ends the same way with nothing removed. Scale up again
+	// to retry. The cluster is left `failed` when that cleanup cannot complete,
+	// on a timeout or cancel of a scale-up that could not list the pools'
+	// nodes before it resized them, and on a cancel that arrives after every new
+	// node joined and the cluster reported ready, while the scale finishes its
+	// last steps (`stateReason` `CANCELLED`, as for any other cancelled run).
 	//
 	// Takes a body of the `application/json` content type, and returns a wrapper object for the known response body format(s).
 	//
@@ -16778,6 +17510,8 @@ type MintTokenResponse struct {
 	JSON403 *Forbidden
 	// JSON413 the response for an HTTP 413 `application/json` response
 	JSON413 *PayloadTooLarge
+	// JSON415 the response for an HTTP 415 `application/json` response
+	JSON415 *UnsupportedMediaType
 	// JSON429 the response for an HTTP 429 `application/json` response
 	JSON429 *TooManyRequests
 	// JSON500 the response for an HTTP 500 `application/json` response
@@ -16813,6 +17547,11 @@ func (r MintTokenResponse) GetJSON403() *Forbidden {
 // GetJSON413 returns the response for an HTTP 413 `application/json` response
 func (r MintTokenResponse) GetJSON413() *PayloadTooLarge {
 	return r.JSON413
+}
+
+// GetJSON415 returns the response for an HTTP 415 `application/json` response
+func (r MintTokenResponse) GetJSON415() *UnsupportedMediaType {
+	return r.JSON415
 }
 
 // GetJSON429 returns the response for an HTTP 429 `application/json` response
@@ -19050,11 +19789,14 @@ func (r CreateClusterResponse) ContentType() string {
 	return ""
 }
 
+// GetClusterKubeconfigResponse200Headers the declared response headers of an HTTP 200 response for GetClusterKubeconfig
+type GetClusterKubeconfigResponse200Headers struct {
+	ContentDisposition *string
+}
+
 type GetClusterKubeconfigResponse struct {
 	Body         []byte
 	HTTPResponse *http.Response
-	// YAML200 the response for an HTTP 200 `application/yaml` response
-	YAML200 *string
 	// JSON401 the response for an HTTP 401 `application/json` response
 	JSON401 *Unauthorized
 	// JSON403 the response for an HTTP 403 `application/json` response
@@ -19067,11 +19809,8 @@ type GetClusterKubeconfigResponse struct {
 	JSON500 *InternalServerError
 	// JSON503 the response for an HTTP 503 `application/json` response
 	JSON503 *ServiceUnavailable
-}
-
-// GetYAML200 returns the response for an HTTP 200 `application/yaml` response
-func (r GetClusterKubeconfigResponse) GetYAML200() *string {
-	return r.YAML200
+	// Headers200 the parsed response headers for an HTTP 200 response
+	Headers200 *GetClusterKubeconfigResponse200Headers
 }
 
 // GetJSON401 returns the response for an HTTP 401 `application/json` response
@@ -23885,7 +24624,10 @@ func (c *ClientWithResponses) ListRegionsWithResponse(ctx context.Context, reqEd
 // and the creating user's current roles within the key's scope. An
 // organization- or project-scoped key's token carries only that
 // organization or project and no platform roles; a project-scoped
-// key's token also carries no organization-level roles.
+// key's token also carries no organization-level roles, but carries on
+// its project the user's organization roles that apply to every project
+// (roles that grant only compute permissions, apart from the
+// self-service permissions every role carries).
 //
 // **client_credentials** — Service account authentication. The
 // caller presents a client_id and client_secret pair. Effective
@@ -23905,6 +24647,49 @@ func (c *ClientWithResponses) ListRegionsWithResponse(ctx context.Context, reqEd
 // access token limited to one organization or project, to a subset of
 // roles, or both (see `ScopeNarrowing`). Asking for an organization,
 // project or role the credential does not hold returns `403`.
+//
+// While kubelogin support is on, failed `api_key` and `client_credentials`
+// verifications from one address are limited: after 30 a minute (by
+// default, per auth replica) those grants answer `429` with `Retry-After`
+// until the minute passes. Successful requests are not counted.
+//
+// **kubelogin** (`alpha`). While kubelogin support is on, this endpoint
+// also serves the `kubelogin` credential plugin over the form encoding:
+// the `authorization_code` and `refresh_token` grants with
+// `client_id=k0rdent-kubelogin`, and every form-encoded
+// `client_credentials` grant. Each access token it returns is a
+// workload-cluster token, audience `k8s-oidc`, narrowed to one
+// organization and project and valid for 900 seconds by default (the
+// identity provider's token lifetime); it is meant for
+// workload clusters, not the platform API, and no `id_token` is returned.
+//
+//   - `authorization_code` redeems a code from the authorization endpoint
+//     with the PKCE verifier. A code works once; presenting an already
+//     redeemed code with a valid verifier ends the session it produced.
+//     Returns a refresh token of the form `<session id>.<secret>`.
+//   - `refresh_token` rotates that refresh token. The previous one is
+//     accepted once more for 60 seconds after a rotation, for a response
+//     lost on the way; after that, presenting it ends the session. By
+//     default a session ends after 60 minutes without a refresh, or 10 hours
+//     after the browser login, and kubelogin then opens the browser again.
+//   - `client_credentials` is for machines. A service account presents its
+//     client id and secret; an API key presents
+//     `client_id=k0r-api-key:<keyId>` and the key as the secret. `scope`
+//     names the organization and project as `k0r.org:<slug>
+//     k0r.project:<slug>`. No refresh token is returned.
+//
+// Every kubelogin grant re-checks that the principal is active, that its
+// organization is not suspended, and that it still holds the permission
+// the kubeconfig download requires on the project, so withdrawn access
+// stops within one access-token lifetime. Errors are RFC 6749 section 5.2
+// objects with generic descriptions, as for the rest of the form encoding,
+// plus `invalid_scope`. A transient failure answers `503`
+// `temporarily_unavailable` with `Retry-After`, an unexpected one `500`
+// `server_error`, and repeated failed refreshes of one session, or failed
+// `client_credentials` verifications, answer `429` with `Retry-After`.
+// While kubelogin support is off, a form-encoded `client_credentials`
+// grant answers `unsupported_grant_type`, and kubelogin's other requests
+// are answered as from an unknown client.
 //
 // Takes any type of body and a specified content type, and returns a wrapper object for the known response body format(s).
 //
@@ -23935,7 +24720,10 @@ func (c *ClientWithResponses) MintTokenWithBodyWithResponse(ctx context.Context,
 // and the creating user's current roles within the key's scope. An
 // organization- or project-scoped key's token carries only that
 // organization or project and no platform roles; a project-scoped
-// key's token also carries no organization-level roles.
+// key's token also carries no organization-level roles, but carries on
+// its project the user's organization roles that apply to every project
+// (roles that grant only compute permissions, apart from the
+// self-service permissions every role carries).
 //
 // **client_credentials** — Service account authentication. The
 // caller presents a client_id and client_secret pair. Effective
@@ -23956,11 +24744,150 @@ func (c *ClientWithResponses) MintTokenWithBodyWithResponse(ctx context.Context,
 // roles, or both (see `ScopeNarrowing`). Asking for an organization,
 // project or role the credential does not hold returns `403`.
 //
+// While kubelogin support is on, failed `api_key` and `client_credentials`
+// verifications from one address are limited: after 30 a minute (by
+// default, per auth replica) those grants answer `429` with `Retry-After`
+// until the minute passes. Successful requests are not counted.
+//
+// **kubelogin** (`alpha`). While kubelogin support is on, this endpoint
+// also serves the `kubelogin` credential plugin over the form encoding:
+// the `authorization_code` and `refresh_token` grants with
+// `client_id=k0rdent-kubelogin`, and every form-encoded
+// `client_credentials` grant. Each access token it returns is a
+// workload-cluster token, audience `k8s-oidc`, narrowed to one
+// organization and project and valid for 900 seconds by default (the
+// identity provider's token lifetime); it is meant for
+// workload clusters, not the platform API, and no `id_token` is returned.
+//
+//   - `authorization_code` redeems a code from the authorization endpoint
+//     with the PKCE verifier. A code works once; presenting an already
+//     redeemed code with a valid verifier ends the session it produced.
+//     Returns a refresh token of the form `<session id>.<secret>`.
+//   - `refresh_token` rotates that refresh token. The previous one is
+//     accepted once more for 60 seconds after a rotation, for a response
+//     lost on the way; after that, presenting it ends the session. By
+//     default a session ends after 60 minutes without a refresh, or 10 hours
+//     after the browser login, and kubelogin then opens the browser again.
+//   - `client_credentials` is for machines. A service account presents its
+//     client id and secret; an API key presents
+//     `client_id=k0r-api-key:<keyId>` and the key as the secret. `scope`
+//     names the organization and project as `k0r.org:<slug>
+//     k0r.project:<slug>`. No refresh token is returned.
+//
+// Every kubelogin grant re-checks that the principal is active, that its
+// organization is not suspended, and that it still holds the permission
+// the kubeconfig download requires on the project, so withdrawn access
+// stops within one access-token lifetime. Errors are RFC 6749 section 5.2
+// objects with generic descriptions, as for the rest of the form encoding,
+// plus `invalid_scope`. A transient failure answers `503`
+// `temporarily_unavailable` with `Retry-After`, an unexpected one `500`
+// `server_error`, and repeated failed refreshes of one session, or failed
+// `client_credentials` verifications, answer `429` with `Retry-After`.
+// While kubelogin support is off, a form-encoded `client_credentials`
+// grant answers `unsupported_grant_type`, and kubelogin's other requests
+// are answered as from an unknown client.
+//
 // Takes a body of the `application/json` content type, and returns a wrapper object for the known response body format(s).
 //
 // Corresponds with POST /v1/regions/global/auth/token (the `MintToken` operationId).
 func (c *ClientWithResponses) MintTokenWithResponse(ctx context.Context, body MintTokenJSONRequestBody, reqEditors ...RequestEditorFn) (*MintTokenResponse, error) {
 	rsp, err := c.MintToken(ctx, body, reqEditors...)
+	if err != nil {
+		return nil, err
+	}
+	return ParseMintTokenResponse(rsp)
+}
+
+// MintTokenWithFormdataBodyWithResponse Mint access token
+//
+// **Visibility:** `public` · `internal` (x-visibility)
+//
+// Exchange a credential for a self-contained JWT access token.
+// This endpoint proxies to the underlying identity provider
+// for token issuance.
+//
+// Three grant types are supported. Interactive sign-in does not use this
+// endpoint: it goes through `login/initiate` and the login callback, which
+// record a session and set the `k0r_refresh_token` cookie.
+//
+// **api_key** — Programmatic access via an API key. The caller
+// presents the opaque, prefixed API key token. Effective privileges
+// are evaluated as the intersection of the key's role list (if set)
+// and the creating user's current roles within the key's scope. An
+// organization- or project-scoped key's token carries only that
+// organization or project and no platform roles; a project-scoped
+// key's token also carries no organization-level roles, but carries on
+// its project the user's organization roles that apply to every project
+// (roles that grant only compute permissions, apart from the
+// self-service permissions every role carries).
+//
+// **client_credentials** — Service account authentication. The
+// caller presents a client_id and client_secret pair. Effective
+// privileges are the service account's directly assigned roles
+// within its scope.
+//
+// **refresh_token** — Renew an access token without re-authenticating.
+// The caller presents a previously issued refresh token to obtain a new
+// access token. Browser clients present it via the httpOnly
+// `k0r_refresh_token` cookie (set by the login callback and rotated on each
+// refresh) rather than the request body; non-browser callers send it in the
+// body. On success the rotated refresh token is delivered via `Set-Cookie`
+// for cookie-based callers (and omitted from the response body for them) and
+// in the response body for body-based callers.
+//
+// All grant types accept optional `scope_narrowing`, which mints an
+// access token limited to one organization or project, to a subset of
+// roles, or both (see `ScopeNarrowing`). Asking for an organization,
+// project or role the credential does not hold returns `403`.
+//
+// While kubelogin support is on, failed `api_key` and `client_credentials`
+// verifications from one address are limited: after 30 a minute (by
+// default, per auth replica) those grants answer `429` with `Retry-After`
+// until the minute passes. Successful requests are not counted.
+//
+// **kubelogin** (`alpha`). While kubelogin support is on, this endpoint
+// also serves the `kubelogin` credential plugin over the form encoding:
+// the `authorization_code` and `refresh_token` grants with
+// `client_id=k0rdent-kubelogin`, and every form-encoded
+// `client_credentials` grant. Each access token it returns is a
+// workload-cluster token, audience `k8s-oidc`, narrowed to one
+// organization and project and valid for 900 seconds by default (the
+// identity provider's token lifetime); it is meant for
+// workload clusters, not the platform API, and no `id_token` is returned.
+//
+//   - `authorization_code` redeems a code from the authorization endpoint
+//     with the PKCE verifier. A code works once; presenting an already
+//     redeemed code with a valid verifier ends the session it produced.
+//     Returns a refresh token of the form `<session id>.<secret>`.
+//   - `refresh_token` rotates that refresh token. The previous one is
+//     accepted once more for 60 seconds after a rotation, for a response
+//     lost on the way; after that, presenting it ends the session. By
+//     default a session ends after 60 minutes without a refresh, or 10 hours
+//     after the browser login, and kubelogin then opens the browser again.
+//   - `client_credentials` is for machines. A service account presents its
+//     client id and secret; an API key presents
+//     `client_id=k0r-api-key:<keyId>` and the key as the secret. `scope`
+//     names the organization and project as `k0r.org:<slug>
+//     k0r.project:<slug>`. No refresh token is returned.
+//
+// Every kubelogin grant re-checks that the principal is active, that its
+// organization is not suspended, and that it still holds the permission
+// the kubeconfig download requires on the project, so withdrawn access
+// stops within one access-token lifetime. Errors are RFC 6749 section 5.2
+// objects with generic descriptions, as for the rest of the form encoding,
+// plus `invalid_scope`. A transient failure answers `503`
+// `temporarily_unavailable` with `Retry-After`, an unexpected one `500`
+// `server_error`, and repeated failed refreshes of one session, or failed
+// `client_credentials` verifications, answer `429` with `Retry-After`.
+// While kubelogin support is off, a form-encoded `client_credentials`
+// grant answers `unsupported_grant_type`, and kubelogin's other requests
+// are answered as from an unknown client.
+//
+// Takes a body of the `application/x-www-form-urlencoded` content type, and returns a wrapper object for the known response body format(s).
+//
+// Corresponds with POST /v1/regions/global/auth/token (the `MintToken` operationId).
+func (c *ClientWithResponses) MintTokenWithFormdataBodyWithResponse(ctx context.Context, body MintTokenFormdataRequestBody, reqEditors ...RequestEditorFn) (*MintTokenResponse, error) {
+	rsp, err := c.MintTokenWithFormdataBody(ctx, body, reqEditors...)
 	if err != nil {
 		return nil, err
 	}
@@ -25351,10 +26278,11 @@ func (c *ClientWithResponses) CreateClusterWithResponse(ctx context.Context, reg
 // treated as a secret.
 //
 // The token is short-lived (the identity provider's access-token lifetime,
-// typically ~15 minutes) and does not refresh: the returned file is a static
-// kubeconfig, not one wired to an exec credential plugin. Call this endpoint
-// again to get a working one. Because the body is a bearer credential it is
-// returned with `Cache-Control: no-store`; do not cache or share it.
+// typically ~15 minutes) and does not refresh. Call this endpoint again to
+// get a working one, or use `GET .../clusters/{clusterId}/kubeconfig/exec`
+// for a kubeconfig that renews its own access. Because the body is a bearer
+// credential it is returned with `Cache-Control: no-store`; do not cache or
+// share it.
 //
 // Returns `404` when the cluster has no kubeconfig yet — one is created
 // automatically when a cluster becomes active, so this is a transient state
@@ -25366,7 +26294,9 @@ func (c *ClientWithResponses) CreateClusterWithResponse(ctx context.Context, reg
 //
 // A caller whose access comes from platform-scope roles and who holds no role
 // in the cluster's organization or project gets `403`: provider-side roles
-// alone do not grant access to a tenant cluster.
+// alone do not grant access to a tenant cluster. A suspended user, or a
+// cluster whose organization is suspended, being deleted or disabled, also
+// gets `403`.
 //
 // `503` means the platform could not check membership or mint a token, not
 // that access was refused. That includes a request for which the platform
@@ -25524,8 +26454,16 @@ func (c *ClientWithResponses) UpdateClusterWithResponse(ctx context.Context, reg
 // normally settles `active` with its node counts unchanged, `operation.status`
 // `cancelled`, `operation.reason` `CANCELLED` and no `stateReason`; when that
 // outcome cannot be confirmed, it settles `failed` with `stateReason`
-// `CANCELLED` instead. A run that completes before the stop takes effect
-// settles `active` with `operation.status` `succeeded`. Wait for a settled
+// `CANCELLED` instead. A scale-up stopped after it resized the cluster, while
+// it waits for its new nodes to join and the cluster to report ready,
+// removes the new nodes that had not joined and settles `active` at the size
+// that joined, with `operation.status` `cancelled`, `operation.reason`
+// `CANCELLED` and no `stateReason`; it is left `failed` when that cleanup
+// cannot complete. One stopped after its new nodes joined and the cluster
+// reported ready, while it finishes its last steps, settles the usual way. A run that completes before the stop takes effect
+// settles `active` with `operation.status` `succeeded`, or, for a scale-up
+// that timed out first, `active` at the size that joined with
+// `operation.status` `failed` and `reason` `TIMEOUT`. Wait for a settled
 // state before deleting; a `DELETE` issued while the cluster is still
 // cancelling is refused with `409`.
 //
@@ -25580,8 +26518,16 @@ func (c *ClientWithResponses) CancelClusterWithBodyWithResponse(ctx context.Cont
 // normally settles `active` with its node counts unchanged, `operation.status`
 // `cancelled`, `operation.reason` `CANCELLED` and no `stateReason`; when that
 // outcome cannot be confirmed, it settles `failed` with `stateReason`
-// `CANCELLED` instead. A run that completes before the stop takes effect
-// settles `active` with `operation.status` `succeeded`. Wait for a settled
+// `CANCELLED` instead. A scale-up stopped after it resized the cluster, while
+// it waits for its new nodes to join and the cluster to report ready,
+// removes the new nodes that had not joined and settles `active` at the size
+// that joined, with `operation.status` `cancelled`, `operation.reason`
+// `CANCELLED` and no `stateReason`; it is left `failed` when that cleanup
+// cannot complete. One stopped after its new nodes joined and the cluster
+// reported ready, while it finishes its last steps, settles the usual way. A run that completes before the stop takes effect
+// settles `active` with `operation.status` `succeeded`, or, for a scale-up
+// that timed out first, `active` at the size that joined with
+// `operation.status` `failed` and `reason` `TIMEOUT`. Wait for a settled
 // state before deleting; a `DELETE` issued while the cluster is still
 // cancelling is refused with `409`.
 //
@@ -25672,6 +26618,24 @@ func (c *ClientWithResponses) ListClusterRuntimeEventsWithResponse(ctx context.C
 // `nodePools[].targetNodeCount`. Poll `GET .../clusters/{id}` or the
 // status stream until `targetNodeCount` is cleared.
 //
+// A scale-up succeeds only once every new node has joined the cluster and
+// the cluster reports ready; one that could not list the pools' nodes before
+// it resized them succeeds once the cluster reports ready.
+// A scale-up whose new nodes have not all joined when it times out or is
+// cancelled removes the ones that did not join, returns their servers to the
+// available pool, and leaves the cluster `active`
+// with each pool's `nodeCount` at the nodes it kept. Its `operation.status`
+// reads `failed` with `reason` `TIMEOUT` (or `cancelled` with `CANCELLED`);
+// the cluster's `stateReason` is `TIMEOUT` after a timeout and omitted after
+// a cancel, and `stateMessage` gives the joined and requested counts. A
+// scale-up whose new nodes all joined but whose cluster did not report ready
+// in time ends the same way with nothing removed. Scale up again
+// to retry. The cluster is left `failed` when that cleanup cannot complete,
+// on a timeout or cancel of a scale-up that could not list the pools'
+// nodes before it resized them, and on a cancel that arrives after every new
+// node joined and the cluster reported ready, while the scale finishes its
+// last steps (`stateReason` `CANCELLED`, as for any other cancelled run).
+//
 // Takes any type of body and a specified content type, and returns a wrapper object for the known response body format(s).
 //
 // Corresponds with POST /v1/regions/{region}/projects/{project}/compute/clusters/{id}/scale (the `ScaleCluster` operationId).
@@ -25715,6 +26679,24 @@ func (c *ClientWithResponses) ScaleClusterWithBodyWithResponse(ctx context.Conte
 // Returns the current cluster snapshot with in-flight targets in
 // `nodePools[].targetNodeCount`. Poll `GET .../clusters/{id}` or the
 // status stream until `targetNodeCount` is cleared.
+//
+// A scale-up succeeds only once every new node has joined the cluster and
+// the cluster reports ready; one that could not list the pools' nodes before
+// it resized them succeeds once the cluster reports ready.
+// A scale-up whose new nodes have not all joined when it times out or is
+// cancelled removes the ones that did not join, returns their servers to the
+// available pool, and leaves the cluster `active`
+// with each pool's `nodeCount` at the nodes it kept. Its `operation.status`
+// reads `failed` with `reason` `TIMEOUT` (or `cancelled` with `CANCELLED`);
+// the cluster's `stateReason` is `TIMEOUT` after a timeout and omitted after
+// a cancel, and `stateMessage` gives the joined and requested counts. A
+// scale-up whose new nodes all joined but whose cluster did not report ready
+// in time ends the same way with nothing removed. Scale up again
+// to retry. The cluster is left `failed` when that cleanup cannot complete,
+// on a timeout or cancel of a scale-up that could not list the pools'
+// nodes before it resized them, and on a cancel that arrives after every new
+// node joined and the cluster reported ready, while the scale finishes its
+// last steps (`stateReason` `CANCELLED`, as for any other cancelled run).
 //
 // Takes a body of the `application/json` content type, and returns a wrapper object for the known response body format(s).
 //
@@ -27198,6 +28180,13 @@ func decodeMintTokenResponse(response *MintTokenResponse, rsp *http.Response, bo
 			return nil, err
 		}
 		response.JSON413 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 415:
+		var dest UnsupportedMediaType
+		if err := json.Unmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON415 = &dest
 
 	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 429:
 		var dest TooManyRequests
@@ -29017,6 +30006,18 @@ func ParseGetClusterKubeconfigResponse(rsp *http.Response) (*GetClusterKubeconfi
 	if _, err := decodeGetClusterKubeconfigResponse(response, rsp, bodyBytes); err != nil {
 		return response, err
 	}
+	switch {
+	case rsp.StatusCode == 200:
+		var headers GetClusterKubeconfigResponse200Headers
+		if values := rsp.Header.Values("Content-Disposition"); len(values) > 0 {
+			var value string
+			if err := runtime.BindStyledParameterWithOptions("simple", "Content-Disposition", values[0], &value, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationHeader, Explode: false, Required: false, Type: "string", Format: ""}); err != nil {
+				return response, err
+			}
+			headers.ContentDisposition = &value
+		}
+		response.Headers200 = &headers
+	}
 
 	return response, nil
 }
@@ -29024,13 +30025,6 @@ func ParseGetClusterKubeconfigResponse(rsp *http.Response) (*GetClusterKubeconfi
 // decodeGetClusterKubeconfigResponse fills response from the body. A decode error leaves Body set.
 func decodeGetClusterKubeconfigResponse(response *GetClusterKubeconfigResponse, rsp *http.Response, bodyBytes []byte) (*GetClusterKubeconfigResponse, error) {
 	switch {
-	case strings.Contains(rsp.Header.Get("Content-Type"), "yaml") && rsp.StatusCode == 200:
-		var dest string
-		if err := yaml.Unmarshal(bodyBytes, &dest); err != nil {
-			return nil, err
-		}
-		response.YAML200 = &dest
-
 	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 401:
 		var dest Unauthorized
 		if err := json.Unmarshal(bodyBytes, &dest); err != nil {

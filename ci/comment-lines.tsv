@@ -195,7 +195,7 @@ internal/provider/diagnostic_escape_internal_test.go	2
 internal/provider/environment_meta.go	0
 internal/provider/environment_meta_internal_test.go	0
 internal/provider/ephemeral_cluster_kubeconfig.go	1
-internal/provider/error_guidance.go	18
+internal/provider/error_guidance.go	11
 internal/provider/error_guidance_internal_test.go	5
 internal/provider/examples_internal_test.go	10
 internal/provider/failed_wait_internal_test.go	13
@@ -210,7 +210,6 @@ internal/provider/identifier_attributes_internal_test.go	1
 internal/provider/identity.go	0
 internal/provider/identity_internal_test.go	0
 internal/provider/identity_protocol_internal_test.go	0
-internal/provider/instance_group_create_failure_internal_test.go	2
 internal/provider/instance_group_replace_internal_test.go	2
 internal/provider/instance_group_scale_internal_test.go	2
 internal/provider/instance_group_ssh_access.go	4
@@ -248,7 +247,6 @@ internal/provider/pages_internal_test.go	1
 internal/provider/path_param_internal_test.go	0
 internal/provider/plan_known.go	0
 internal/provider/plan_known_internal_test.go	2
-internal/provider/platform_text_escape_internal_test.go	0
 internal/provider/private_key.go	1
 internal/provider/private_key_internal_test.go	0
 internal/provider/project_holdings.go	3
@@ -269,8 +267,8 @@ internal/provider/replace_guard_source_internal_test.go	4
 internal/provider/request_rule_internal_test.go	14
 internal/provider/required_collections_internal_test.go	9
 internal/provider/resource_file_store.go	11
-internal/provider/resource_instance_group.go	14
-internal/provider/resource_kubernetes_cluster.go	9
+internal/provider/resource_instance_group.go	11
+internal/provider/resource_kubernetes_cluster.go	6
 internal/provider/resource_network.go	7
 internal/provider/resource_project.go	1
 internal/provider/resource_security_group.go	2
@@ -278,7 +276,7 @@ internal/provider/resource_state_internal_test.go	8
 internal/provider/resource_subnet.go	1
 internal/provider/resource_vpc_peering.go	0
 internal/provider/resource_vpc_security_groups.go	11
-internal/provider/resource_webhook_subscription.go	10
+internal/provider/resource_webhook_subscription.go	9
 internal/provider/resume.go	1
 internal/provider/resume_internal_test.go	26
 internal/provider/retry.go	2
@@ -303,7 +301,7 @@ internal/provider/ssh_key_fingerprints.go	0
 internal/provider/ssh_key_fingerprints_internal_test.go	1
 internal/provider/ssh_keys_wo_internal_test.go	4
 internal/provider/state_history.go	2
-internal/provider/state_history_internal_test.go	23
+internal/provider/state_history_internal_test.go	22
 internal/provider/subnet_import_gateway_internal_test.go	2
 internal/provider/subnet_pool_check.go	1
 internal/provider/subnet_pool_check_internal_test.go	5
@@ -438,11 +436,11 @@ internal/tools/fakedrift/main_test.go	8
 internal/tools/publictext/main.go	2
 internal/tools/publictext/main_test.go	36
 internal/tools/realapi/main.go	0
-internal/tools/release/artifacts.go	3
+internal/tools/release/artifacts.go	1
 internal/tools/release/artifacts_test.go	0
 internal/tools/release/main.go	0
-internal/tools/release/signingkey.go	18
-internal/tools/release/signingkey_test.go	53
+internal/tools/release/signingkey.go	13
+internal/tools/release/signingkey_test.go	42
 internal/tools/release/tag.go	0
 internal/tools/release/tag_test.go	44
 internal/walkthrough/walkthrough.go	1

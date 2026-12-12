@@ -8,7 +8,7 @@ permissions:
 
 jobs:
   retired:
-    name: Refuse retired workflow dispatch
+    name: "health: Refuse retired workflow dispatch"
     runs-on: ubuntu-latest
     steps:
       - run: |

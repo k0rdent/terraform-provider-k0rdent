@@ -85,9 +85,12 @@ another. By default the platform gives a
 credential 10 tokens a minute, and a refused request counts too, so runs that
 use one credential and start in the same minute share those 10. Start them
 further apart, or give pipelines that run at the same time credentials of
-their own. A 429 on the token request says which limit it met, the
-credential's or the gateway's for one client address, and how long the
-platform asked to wait if it named a wait.
+their own. A token request's 429 with `Retry-After` gives the wait for the
+token service's per-credential limit or, where enabled, its limit on failed
+credential checks from one client address. The response is the same for both.
+If runs from that address are getting credential refusals, fix the credentials
+before retrying. A token 429 without that header is the gateway's own
+per-address limit.
 
 A 503 is retried the same way on a GET, PUT or DELETE, and on the few creates
 and updates where the platform says a 503 changed nothing. The one you'll

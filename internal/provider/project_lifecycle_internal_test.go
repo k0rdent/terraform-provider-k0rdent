@@ -981,3 +981,31 @@ func TestProjectOrganizationLookupSaysWhenNothingMatches(t *testing.T) {
 		t.Errorf("the error does not name the id: %q", d)
 	}
 }
+
+// The platform answers 409 to a create under an id a project already holds.
+// The create reads that id back, finds the project, and says how to import
+// it, organization included, rather than report a bare conflict.
+func TestProjectCreateOn409NamesTheImportOfTheOneThatExists(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		status, body := http.StatusOK, projectBody("active", "", "")
+		if r.Method == http.MethodPost {
+			status, body = http.StatusConflict, projectError(http.StatusConflict, "CONFLICT", "conflict: the id is taken")
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(status)
+		if err := json.NewEncoder(w).Encode(body); err != nil {
+			t.Errorf("write: %v", err)
+		}
+	}))
+	defer server.Close()
+	r := &projectResource{meta: testClusterMeta(t, server.URL, time.Minute)}
+	plan := projectState(t, map[string]tftypes.Value{"region": str("local")})
+	resp := resource.CreateResponse{State: plan}
+	r.Create(context.Background(), resource.CreateRequest{Plan: tfsdk.Plan(plan)}, &resp)
+	if !resp.Diagnostics.HasError() {
+		t.Fatal("a create the platform refused reported success")
+	}
+	if detail := resp.Diagnostics.Errors()[0].Detail(); !strings.Contains(detail, "terraform import <address> org-ml/cp-production") {
+		t.Errorf("the refusal doesn't give the import of the project that exists:\n%s", detail)
+	}
+}

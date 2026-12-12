@@ -50,7 +50,11 @@ func (bindingServer) GetResourceIdentitySchemas(context.Context, *tfprotov6.GetR
 }
 
 func (bindingServer) ImportResourceState(_ context.Context, req *tfprotov6.ImportResourceStateRequest) (*tfprotov6.ImportResourceStateResponse, error) {
-	return &tfprotov6.ImportResourceStateResponse{ImportedResources: []*tfprotov6.ImportedResource{{TypeName: req.TypeName, State: binding(req.ID, "", "default")}}}, nil
+	state, err := bindingValue(req.ID, "", "default", "")
+	if err != nil {
+		return nil, err
+	}
+	return &tfprotov6.ImportResourceStateResponse{ImportedResources: []*tfprotov6.ImportedResource{{TypeName: req.TypeName, State: &state}}}, nil
 }
 
 func (bindingServer) ReadResource(_ context.Context, req *tfprotov6.ReadResourceRequest) (*tfprotov6.ReadResourceResponse, error) {
@@ -58,11 +62,15 @@ func (bindingServer) ReadResource(_ context.Context, req *tfprotov6.ReadResource
 }
 
 func (b bindingServer) PlanResourceChange(_ context.Context, req *tfprotov6.PlanResourceChangeRequest) (*tfprotov6.PlanResourceChangeResponse, error) {
+	bad, err := bindingValue("vpc-a", "", "bad", "")
+	if err != nil {
+		return nil, err
+	}
 	resp := &tfprotov6.PlanResourceChangeResponse{PlannedState: req.ProposedNewState}
 	if b.replace {
 		resp.RequiresReplace = []*tftypes.AttributePath{tftypes.NewAttributePath().WithAttributeName("security_groups")}
 	}
-	if bytes.Equal(req.ProposedNewState.MsgPack, binding("vpc-a", "", "bad").MsgPack) {
+	if bytes.Equal(req.ProposedNewState.MsgPack, bad.MsgPack) {
 		resp.Diagnostics = []*tfprotov6.Diagnostic{{Severity: tfprotov6.DiagnosticSeverityError, Summary: "bad"}}
 	}
 	return resp, nil
@@ -74,12 +82,22 @@ func (bindingServer) ApplyResourceChange(_ context.Context, req *tfprotov6.Apply
 
 // binding is the binding on vpc with group attached, and secret as its
 // write-only value when it's a configuration.
-func binding(vpc, secret, group string) *tfprotov6.DynamicValue {
-	return labelled(vpc, secret, group, "")
+func binding(t *testing.T, vpc, secret, group string) *tfprotov6.DynamicValue {
+	t.Helper()
+	return labelled(t, vpc, secret, group, "")
 }
 
 // labelled is binding with label set, when it isn't empty.
-func labelled(vpc, secret, group, label string) *tfprotov6.DynamicValue {
+func labelled(t *testing.T, vpc, secret, group, label string) *tfprotov6.DynamicValue {
+	t.Helper()
+	dv, err := bindingValue(vpc, secret, group, label)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return &dv
+}
+
+func bindingValue(vpc, secret, group, label string) (tfprotov6.DynamicValue, error) {
 	typ := bindingSchema.ValueType()
 	str := func(s string) tftypes.Value {
 		if s == "" {
@@ -87,7 +105,7 @@ func labelled(vpc, secret, group, label string) *tfprotov6.DynamicValue {
 		}
 		return tftypes.NewValue(tftypes.String, s)
 	}
-	dv, err := tfprotov6.NewDynamicValue(typ, tftypes.NewValue(typ, map[string]tftypes.Value{
+	return tfprotov6.NewDynamicValue(typ, tftypes.NewValue(typ, map[string]tftypes.Value{
 		"vpc":     tftypes.NewValue(tftypes.String, vpc),
 		"project": tftypes.NewValue(tftypes.String, "p"),
 		"region":  tftypes.NewValue(tftypes.String, "r"),
@@ -97,10 +115,6 @@ func labelled(vpc, secret, group, label string) *tfprotov6.DynamicValue {
 		"secret_wo": str(secret),
 		"label":     str(label),
 	}))
-	if err != nil {
-		panic(err)
-	}
-	return &dv
 }
 
 // command is one recorder around bindingServer: one Terraform command.
@@ -132,7 +146,7 @@ func (c command) importBinding(vpc string) {
 
 func (c command) read(vpc string) {
 	c.t.Helper()
-	if _, err := c.s.ReadResource(context.Background(), &tfprotov6.ReadResourceRequest{TypeName: bindingType, CurrentState: binding(vpc, "", "default")}); err != nil {
+	if _, err := c.s.ReadResource(context.Background(), &tfprotov6.ReadResourceRequest{TypeName: bindingType, CurrentState: binding(c.t, vpc, "", "default")}); err != nil {
 		c.t.Fatal(err)
 	}
 }
@@ -149,9 +163,9 @@ func (c command) planGroup(vpc, secret, group, planned string) {
 	c.t.Helper()
 	if _, err := c.s.PlanResourceChange(context.Background(), &tfprotov6.PlanResourceChangeRequest{
 		TypeName:         bindingType,
-		PriorState:       binding(vpc, "", "default"),
-		ProposedNewState: binding(vpc, "", planned),
-		Config:           binding(vpc, secret, group),
+		PriorState:       binding(c.t, vpc, "", "default"),
+		ProposedNewState: binding(c.t, vpc, "", planned),
+		Config:           binding(c.t, vpc, secret, group),
 	}); err != nil {
 		c.t.Fatal(err)
 	}
@@ -176,8 +190,8 @@ func (c command) apply(vpc, secret, group string) {
 	c.t.Helper()
 	if _, err := c.s.ApplyResourceChange(context.Background(), &tfprotov6.ApplyResourceChangeRequest{
 		TypeName:     bindingType,
-		PlannedState: binding(vpc, "", group),
-		Config:       binding(vpc, secret, group),
+		PlannedState: binding(c.t, vpc, "", group),
+		Config:       binding(c.t, vpc, secret, group),
 	}); err != nil {
 		c.t.Fatal(err)
 	}
@@ -411,6 +425,54 @@ func TestChangingAValueBackIsAnUpdate(t *testing.T) {
 }
 
 // Only a whole run that passed ends the record with the line the check needs.
+func TestRecorderWritesStayInItsRecordDirectory(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	outside := filepath.Join(t.TempDir(), "outside.jsonl")
+	if err := os.WriteFile(outside, []byte("unrelated content"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	name := "record.jsonl"
+	if err := os.Symlink(outside, filepath.Join(dir, name)); err != nil {
+		t.Fatal(err)
+	}
+	if err := appendJSON(dir, name, []any{Line{Cell: CellFinished}}); err == nil {
+		t.Fatal("recorder followed a link outside its directory")
+	}
+	contents, err := os.ReadFile(outside)
+	if err != nil || string(contents) != "unrelated content" {
+		t.Fatalf("outside file changed: %q, %v", contents, err)
+	}
+}
+
+func TestRecorderReadsStayInItsFactsDirectory(t *testing.T) {
+	t.Parallel()
+	for _, escape := range []string{"facts directory", "fact file"} {
+		t.Run(escape, func(t *testing.T) {
+			t.Parallel()
+			file := filepath.Join(t.TempDir(), "record.jsonl")
+			outside := t.TempDir()
+			record := filepath.Join(outside, "fact.jsonl")
+			if err := os.WriteFile(record, []byte("{}\n"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			link, target := factsDir(file), outside
+			if escape == "fact file" {
+				if err := os.Mkdir(factsDir(file), 0o700); err != nil {
+					t.Fatal(err)
+				}
+				link, target = filepath.Join(factsDir(file), filepath.Base(record)), record
+			}
+			if err := os.Symlink(target, link); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := readFacts(file); err == nil {
+				t.Fatal("recorder read a fact outside its directory")
+			}
+		})
+	}
+}
+
 func TestOnlyACompleteRunIsFinished(t *testing.T) {
 	file := filepath.Join(t.TempDir(), "record.jsonl")
 	start(t, file).apply("vpc-a", "", "default")
@@ -481,8 +543,8 @@ func TestAWriteOnlyValueChangedAloneIsNoUpdate(t *testing.T) {
 	file = filepath.Join(t.TempDir(), "record.jsonl")
 	start(t, file).apply("vpc-a", "one", "default")
 	c = start(t, file)
-	c.planValues(binding("vpc-a", "", "default"), labelled("vpc-a", "", "default", "web"), labelled("vpc-a", "two", "default", "web"))
-	c.planValues(binding("vpc-a", "", "default"), labelled("vpc-a", "", "default", "web"), labelled("vpc-a", "two", "default", "web"))
+	c.planValues(binding(t, "vpc-a", "", "default"), labelled(t, "vpc-a", "", "default", "web"), labelled(t, "vpc-a", "two", "default", "web"))
+	c.planValues(binding(t, "vpc-a", "", "default"), labelled(t, "vpc-a", "", "default", "web"), labelled(t, "vpc-a", "two", "default", "web"))
 	expect(t, "beside an update", recorded(t, file), "update label", "update secret_wo")
 }
 
@@ -492,7 +554,7 @@ func TestAReplacingPlanUpdatesNothingInPlace(t *testing.T) {
 	file := filepath.Join(t.TempDir(), "record.jsonl")
 	start(t, file).apply("vpc-a", "one", "default")
 	startWith(t, file, bindingServer{replace: true}).planValues(
-		binding("vpc-a", "", "default"), labelled("vpc-a", "", "web", "new"), labelled("vpc-a", "two", "web", "new"))
+		binding(t, "vpc-a", "", "default"), labelled(t, "vpc-a", "", "web", "new"), labelled(t, "vpc-a", "two", "web", "new"))
 	expect(t, "replace", recorded(t, file), "replace security_groups")
 }
 
@@ -537,8 +599,8 @@ func TestAResourceWithNoIdentityFailsTheRecord(t *testing.T) {
 		t.Fatal(err)
 	}
 	_, err = s.ImportResourceState(context.Background(), &tfprotov6.ImportResourceStateRequest{TypeName: bindingType, ID: "vpc-a"})
-	if err == nil {
-		t.Fatal("an import of a resource with no identity schema recorded without an error")
+	if err == nil || !strings.Contains(err.Error(), "has no identity schema") {
+		t.Fatalf("import error = %v, want a missing identity schema error", err)
 	}
 }
 

@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/hashicorp/hcl/v2/hclwrite"
 	"github.com/hashicorp/terraform-plugin-testing/helper/resource"
 	"github.com/hashicorp/terraform-plugin-testing/plancheck"
 	"github.com/hashicorp/terraform-plugin-testing/terraform"
@@ -52,7 +53,7 @@ resource %q "test" {
 // fake settles this peering with no counterpart anywhere, which is the point:
 // a provider that waited for reachability would hang here and on a real
 // landscape.
-func TestAccVPCPeeringIsOneSided(t *testing.T) {
+func TestAccVPC_PeeringIsOneSided(t *testing.T) {
 	t.Parallel()
 	const cluster, name = "acc-peer-owner", "acc-to-inference"
 	var remote = "/v1/regions/" + accRegion + "/projects/other/networking/vpcs/vpc-inference"
@@ -67,11 +68,11 @@ func TestAccVPCPeeringIsOneSided(t *testing.T) {
 			{
 				Config: peeringConfig(cluster, name, remote),
 				Check: resource.ComposeAggregateTestCheckFunc(
-					resource.TestCheckResourceAttr(peeringAddr, "id", name),
-					resource.TestCheckResourceAttr(peeringAddr, "vpc", "vpc-"+cluster),
-					resource.TestCheckResourceAttr(peeringAddr, "remote_vpc", remote),
+					recordTestCheckResourceAttr(peeringAddr, "id", name),
+					recordTestCheckResourceAttr(peeringAddr, "vpc", "vpc-"+cluster),
+					recordTestCheckResourceAttr(peeringAddr, "remote_vpc", remote),
 					// Active with no counterpart declared anywhere.
-					resource.TestCheckResourceAttr(peeringAddr, "state", "active"),
+					recordTestCheckResourceAttr(peeringAddr, "state", "active"),
 					// Read back as "" and {}, and still null to a configuration
 					// that set neither.
 					resource.TestCheckNoResourceAttr(peeringAddr, "description"),
@@ -99,7 +100,7 @@ func TestAccVPCPeeringIsOneSided(t *testing.T) {
 // that to the first create, so the apply passes only if the provider waits
 // it out and sends the create again, and it must end with one peering, not
 // two.
-func TestAccVPCPeeringWaitsOutALostVPCLock(t *testing.T) {
+func TestAccVPC_PeeringWaitsOutALostVPCLock(t *testing.T) {
 	t.Parallel()
 	const cluster, name = "acc-peer-lock", "acc-to-inference-fake-vpc-lock-lost"
 	var remote = "/v1/regions/" + accRegion + "/projects/other/networking/vpcs/vpc-inference"
@@ -114,8 +115,8 @@ func TestAccVPCPeeringWaitsOutALostVPCLock(t *testing.T) {
 			{
 				Config: peeringConfig(cluster, name, remote),
 				Check: resource.ComposeAggregateTestCheckFunc(
-					resource.TestCheckResourceAttr(peeringAddr, "id", name),
-					resource.TestCheckResourceAttr(peeringAddr, "state", "active"),
+					recordTestCheckResourceAttr(peeringAddr, "id", name),
+					recordTestCheckResourceAttr(peeringAddr, "state", "active"),
 					checkPeeringCount("vpc-"+cluster, 1),
 				),
 			},
@@ -178,7 +179,7 @@ resource %q "test" {
 // reinstates the platform's default group, and `attached` has to report that
 // while `security_groups` keeps what was configured or every plan proposes
 // changing it back.
-func TestAccVPCSecurityGroupsEmptyMeansDefault(t *testing.T) {
+func TestAccVPC_SecurityGroupsEmptyMeansDefault(t *testing.T) {
 	t.Parallel()
 	const cluster, group = "acc-bind-owner", "acc-bind-filter"
 	project := ownProject(t, "acc-bind-default")
@@ -192,10 +193,10 @@ func TestAccVPCSecurityGroupsEmptyMeansDefault(t *testing.T) {
 			{
 				Config: vpcBindingConfig(cluster, group, true),
 				Check: resource.ComposeAggregateTestCheckFunc(
-					resource.TestCheckResourceAttrPair(vpcBindingAddr, "vpc", clusterAddr, "vpc"),
-					resource.TestCheckResourceAttr(vpcBindingAddr, "security_groups.0", group),
-					resource.TestCheckResourceAttr(vpcBindingAddr, "attached.0", group),
-					resource.TestCheckResourceAttr(vpcBindingAddr, "state", "active"),
+					recordTestCheckResourceAttrPair(vpcBindingAddr, "vpc", clusterAddr, "vpc"),
+					recordTestCheckResourceAttr(vpcBindingAddr, "security_groups.0", group),
+					recordTestCheckResourceAttr(vpcBindingAddr, "attached.0", group),
+					recordTestCheckResourceAttr(vpcBindingAddr, "state", "active"),
 				),
 			},
 			{
@@ -205,9 +206,9 @@ func TestAccVPCSecurityGroupsEmptyMeansDefault(t *testing.T) {
 			{
 				Config: vpcBindingConfig(cluster, group, false),
 				Check: resource.ComposeAggregateTestCheckFunc(
-					resource.TestCheckResourceAttr(vpcBindingAddr, "security_groups.#", "0"),
+					recordTestCheckResourceAttr(vpcBindingAddr, "security_groups.#", "0"),
 					// Not empty. The default came back, explicitly.
-					resource.TestCheckResourceAttrWith(vpcBindingAddr, "attached.0", isDefaultGroupOfCluster(project, cluster)),
+					recordTestCheckResourceAttrWith(vpcBindingAddr, "attached.0", isDefaultGroupOfCluster(project, cluster)),
 				),
 			},
 			{
@@ -252,7 +253,7 @@ func TestAccVPCSecurityGroupsEmptyMeansDefault(t *testing.T) {
 // Someone swaps a VPC's security groups in the console and the plan has to
 // show it, on a security boundary. `ExpectNonEmptyPlan` is what proves it:
 // with the read keeping prior state, that step fails.
-func TestAccVPCSecurityGroupsDetectsOutOfBandChange(t *testing.T) {
+func TestAccVPC_SecurityGroupsDetectsOutOfBandChange(t *testing.T) {
 	t.Parallel()
 	const cluster, group = "acc-drift-owner", "acc-drift-filter"
 	project := ownProject(t, "acc-bind-drift")
@@ -267,7 +268,7 @@ func TestAccVPCSecurityGroupsDetectsOutOfBandChange(t *testing.T) {
 		Steps: stepsInProject(project, []resource.TestStep{
 			{
 				Config: config,
-				Check:  resource.TestCheckResourceAttr(vpcBindingAddr, "attached.0", group),
+				Check:  recordTestCheckResourceAttr(vpcBindingAddr, "attached.0", group),
 			},
 			{
 				PreConfig: func() {
@@ -282,7 +283,7 @@ func TestAccVPCSecurityGroupsDetectsOutOfBandChange(t *testing.T) {
 			{
 				// And reconciling puts it back.
 				Config: config,
-				Check:  resource.TestCheckResourceAttr(vpcBindingAddr, "attached.0", group),
+				Check:  recordTestCheckResourceAttr(vpcBindingAddr, "attached.0", group),
 			},
 		}),
 	})
@@ -390,7 +391,7 @@ func mintFakeToken() (string, error) {
 
 // With an empty list, a group attached in the console has to plan, and keep
 // planning until it is applied away. Not a warning that fires once.
-func TestAccVPCSecurityGroupsEmptyStillReportsDrift(t *testing.T) {
+func TestAccVPC_SecurityGroupsEmptyStillReportsDrift(t *testing.T) {
 	t.Parallel()
 	const cluster, group = "acc-bind-quiet", "acc-bind-quiet-filter"
 	project := ownProject(t, "acc-bind-quiet-drift")
@@ -412,7 +413,7 @@ func TestAccVPCSecurityGroupsEmptyStillReportsDrift(t *testing.T) {
 			{Config: vpcBindingConfig(cluster, group, false), PlanOnly: true, ExpectNonEmptyPlan: true},
 			{
 				Config: vpcBindingConfig(cluster, group, false),
-				Check:  resource.TestCheckResourceAttrWith(vpcBindingAddr, "attached.0", isDefaultGroupOfCluster(project, cluster)),
+				Check:  recordTestCheckResourceAttrWith(vpcBindingAddr, "attached.0", isDefaultGroupOfCluster(project, cluster)),
 			},
 			{Config: vpcBindingConfig(cluster, group, false), PlanOnly: true},
 		}),
@@ -422,7 +423,7 @@ func TestAccVPCSecurityGroupsEmptyStillReportsDrift(t *testing.T) {
 // A `timeouts` block is the one change a peering takes without an operation.
 // A VPC peering imported while it's still `creating` plans an update that
 // waits for it. Once that apply has seen it settle, the next plan is empty.
-func TestAccVPCPeeringImportedWhileCreatingPlansCleanAfterApply(t *testing.T) {
+func TestAccVPC_PeeringImportedWhileCreatingPlansCleanAfterApply(t *testing.T) {
 	t.Parallel()
 	const cluster, name = "acc-import-creating-peer-owner", "acc-import-creating-peer"
 	remotePath := "/v1/regions/" + accRegion + "/projects/other/networking/vpcs/vpc-inference"
@@ -452,19 +453,20 @@ import {
 				ConfigPlanChecks: resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{
 					plancheck.ExpectResourceAction(peeringAddr, plancheck.ResourceActionUpdate),
 				}},
-				Check: resource.TestCheckResourceAttr(peeringAddr, "state", "active"),
+				Check: recordTestCheckResourceAttr(peeringAddr, "state", "active"),
 			},
 			{Config: config, PlanOnly: true},
 		},
 	})
 }
 
-func TestAccVPCPeeringTimeoutsChangeInPlace(t *testing.T) {
+func TestAccVPC_PeeringTimeoutsChangeInPlace(t *testing.T) {
 	t.Parallel()
 	const cluster, name = "acc-peer-timeouts-owner", "acc-peer-timeouts"
 	remote := "/v1/regions/" + accRegion + "/projects/inference/networking/vpcs/vpc-far"
 	base := peeringConfig(cluster, name, remote)
 	withTimeouts := strings.Replace(base, "remote_vpc", "timeouts {\n    create = \"30m\"\n  }\n  remote_vpc", 1)
+	withTimeouts = string(hclwrite.Format([]byte(withTimeouts)))
 	accTest(t, resource.TestCase{
 		ProtoV6ProviderFactories: protoV6,
 		CheckDestroy: resource.ComposeAggregateTestCheckFunc(
@@ -488,11 +490,12 @@ func TestAccVPCPeeringTimeoutsChangeInPlace(t *testing.T) {
 // another peering under the same id: the first deleted, a second created.
 // The step applies it, because the plan reads the same whether or not the
 // delete and the create behind it work.
-func TestAccVPCPeeringDescriptionChangeReplaces(t *testing.T) {
+func TestAccVPC_PeeringDescriptionChangeReplaces(t *testing.T) {
 	t.Parallel()
 	const cluster, name = "acc-peer-replace-owner", "acc-peer-replace"
 	remote := "/v1/regions/" + accRegion + "/projects/other/networking/vpcs/vpc-inference"
 	base := peeringConfig(cluster, name, remote)
+	withDescription := strings.Replace(base, "remote_vpc", "description = \"replaced\"\n  remote_vpc", 1)
 	accTest(t, resource.TestCase{
 		ProtoV6ProviderFactories: protoV6,
 		CheckDestroy: resource.ComposeAggregateTestCheckFunc(
@@ -502,7 +505,7 @@ func TestAccVPCPeeringDescriptionChangeReplaces(t *testing.T) {
 		Steps: []resource.TestStep{
 			{Config: base},
 			{
-				Config:           strings.Replace(base, "remote_vpc", "description = \"replaced\"\n  remote_vpc", 1),
+				Config:           string(hclwrite.Format([]byte(withDescription))),
 				ConfigPlanChecks: expect(peeringAddr, plancheck.ResourceActionReplace),
 			},
 		},
@@ -518,7 +521,7 @@ func TestAccVPCPeeringDescriptionChangeReplaces(t *testing.T) {
 // It doesn't prove the warning that names the backend. A test step can't see
 // warnings, and this passes with the warning removed.
 // TestBindingConflictNamesTheBackendOnlyWhenItIsTheCause is what covers it.
-func TestAccVPCSecurityGroupsRefusedOnTheWrongBackend(t *testing.T) {
+func TestAccVPC_SecurityGroupsRefusedOnTheWrongBackend(t *testing.T) {
 	t.Parallel()
 	const cluster, group = "acc-on-ufo-owner", "acc-ufo-filter"
 	project := ownProject(t, "acc-bind-ufo")
@@ -568,7 +571,7 @@ resource %q "test" {
 // off the binding the same apply had just written. The VPC has to end the
 // apply holding the new binding, both when the replacement changes the groups
 // and when it writes the same ones again, which is what -replace does.
-func TestAccVPCSecurityGroupsReplacedBeforeDestroyKeepsTheNewBinding(t *testing.T) {
+func TestAccVPC_SecurityGroupsReplacedBeforeDestroyKeepsTheNewBinding(t *testing.T) {
 	t.Parallel()
 	const cluster, first, second = "acc-cbd-owner", "acc-cbd-first", "acc-cbd-second"
 	project := ownProject(t, "acc-bind-cbd")
@@ -590,7 +593,7 @@ func TestAccVPCSecurityGroupsReplacedBeforeDestroyKeepsTheNewBinding(t *testing.
 				ConfigPlanChecks: replaced,
 				Check: resource.ComposeAggregateTestCheckFunc(
 					checkClusterVPCHolds(project, cluster, second),
-					resource.TestCheckResourceAttr(vpcBindingAddr, "attached.0", second),
+					recordTestCheckResourceAttr(vpcBindingAddr, "attached.0", second),
 				),
 			},
 			{Config: vpcBindingReplacedConfig(cluster, first, second, second, "2"), PlanOnly: true},
@@ -633,7 +636,7 @@ resource %q "test" {
 // pointing `vpc` at another VPC is another binding, never a change to the
 // first. Destroying the first is a write, not a delete, so the replacement has
 // to leave the VPC it moved off back on its default group alone.
-func TestAccVPCSecurityGroupsMovedToAnotherVPCReplacesTheBinding(t *testing.T) {
+func TestAccVPC_SecurityGroupsMovedToAnotherVPCReplacesTheBinding(t *testing.T) {
 	t.Parallel()
 	const first, second, group = "acc-move-first", "acc-move-second", "acc-move-filter"
 	project := ownProject(t, "acc-bind-move")

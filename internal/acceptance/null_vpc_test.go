@@ -151,7 +151,7 @@ func dropFakeVPC(t *testing.T, name string) {
 // An interrupted destroy can leave an owner deleting after the platform has
 // removed its VPC. A plain retry must still evaluate the configuration's data
 // source and peerings, finish the owner's delete, and leave nothing.
-func TestAccADestroyRetryAfterTheOwnedVPCIsGone(t *testing.T) { //nolint:paralleltest // it interrupts a destroy through the real CLI
+func TestAccCluster_DestroyRetryAfterTheOwnedVPCIsGone(t *testing.T) { //nolint:paralleltest // it interrupts a destroy through the real CLI
 	fakeOnly(t, countsServed)
 	if runtime.GOOS == "windows" {
 		skipTest(t, "the CLI sequence runs on unix")
@@ -408,7 +408,7 @@ func assertHeldVPCPlan(t *testing.T, c *cliRun, owner nullVPCOwner, planError st
 
 // A default security group read whose id comes from its owner applies with
 // the owner, then applies again when the owner changes.
-func TestAccADefaultSecurityGroupReadAppliesWithOwnerChanges(t *testing.T) {
+func TestAccCluster_DefaultSecurityGroupReadAppliesWithOwnerChanges(t *testing.T) {
 	t.Parallel()
 	name := "acc-nullvpc-one-fresh-apply"
 	c := newCLIRun(t)
@@ -447,7 +447,7 @@ output "default_ingress" {
 
 // The documented reads of a held VPC must also finish a destroy. Each case
 // applies the owner and documented read together before the interrupt.
-func TestAccADestroyRetryAfterTheOwnedVPCIsGoneDocumentedReads(t *testing.T) { //nolint:paralleltest // it interrupts a destroy through the real CLI
+func TestAccCluster_DestroyRetryAfterTheOwnedVPCIsGoneDocumentedReads(t *testing.T) { //nolint:paralleltest // it interrupts a destroy through the real CLI
 	fakeOnly(t, "it removes a VPC behind the provider's back through the fake's harness")
 	if runtime.GOOS == "windows" {
 		skipTest(t, "the CLI sequence runs on unix")
@@ -538,7 +538,7 @@ resource %q "b" {
 
 // A literal VPC id can be read before or after its owner during a destroy
 // retry. The direct error and the owner-first held read must both name recovery.
-func TestAccADestroyRetryAfterLiteralVPCReadNamesRecovery(t *testing.T) { //nolint:paralleltest // it interrupts a destroy through the real CLI
+func TestAccCluster_DestroyRetryAfterLiteralVPCReadNamesRecovery(t *testing.T) { //nolint:paralleltest // it interrupts a destroy through the real CLI
 	fakeOnly(t, "it removes a VPC behind the provider's back through the fake's harness")
 	if runtime.GOOS == "windows" {
 		skipTest(t, "the CLI sequence runs on unix")
@@ -629,7 +629,7 @@ resource %q "shared" {
 
 // A failed first teardown releases the same networking values as a delete in
 // flight and finishes.
-func TestAccAFailedDestroyRetryAfterTheOwnedVPCIsGone(t *testing.T) {
+func TestAccCluster_FailedDestroyRetryAfterTheOwnedVPCIsGone(t *testing.T) {
 	fakeOnly(t, "it removes a VPC behind the provider's back through the fake's harness")
 	t.Parallel()
 	for _, tc := range nullVPCOwners {
@@ -687,7 +687,7 @@ func TestAccAFailedDestroyRetryAfterTheOwnedVPCIsGone(t *testing.T) {
 
 // The destroy exception doesn't turn a data source for a missing VPC into an
 // empty result on an ordinary plan.
-func TestAccAMissingVPCStillFailsAPlan(t *testing.T) {
+func TestAccCluster_MissingVPCStillFailsAPlan(t *testing.T) {
 	t.Parallel()
 	accTest(t, resource.TestCase{
 		ProtoV6ProviderFactories: protoV6,
@@ -743,7 +743,7 @@ func interruptOwnerDestroy(t *testing.T, c *cliRun, ownerPath string) {
 
 // The full walkthrough's destroy retry exercises its default-group lookup,
 // preconditions and outputs, not a reduced copy of their expressions.
-func TestAccAWalkthroughFullDestroyRetryAfterTheOwnedVPCIsGone(t *testing.T) {
+func TestAccCluster_WalkthroughFullDestroyRetryAfterTheOwnedVPCIsGone(t *testing.T) {
 	fakeOnly(t, "it removes a VPC behind the provider's back through the fake's harness")
 	if runtime.GOOS == "windows" {
 		skipTest(t, "the CLI sequence runs on unix")
@@ -901,7 +901,7 @@ func mustJSON(t *testing.T, v any) json.RawMessage {
 
 // This is a regression test for destroy without refresh, not proof of the
 // owner-side hold. It also covers state from before the hold, with vpc null.
-func TestAccADestroyReleasedVPCWithoutRefresh(t *testing.T) { //nolint:paralleltest // this drives and interrupts the CLI
+func TestAccCluster_DestroyReleasedVPCWithoutRefresh(t *testing.T) { //nolint:paralleltest // this drives and interrupts the CLI
 	fakeOnly(t, "it removes a VPC behind the provider's back through the fake's harness")
 	for i, owner := range nullVPCOwners {
 		t.Run(owner.ownerType, func(t *testing.T) {

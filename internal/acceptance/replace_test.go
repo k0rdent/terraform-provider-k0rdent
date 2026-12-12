@@ -18,12 +18,13 @@ import (
 
 // permitReplace adds `allow_replace = true` to the resource block named
 // `<resourceType>.test`.
-func permitReplace(config, resourceType string) string {
+func permitReplace(t *testing.T, config, resourceType string) string {
+	t.Helper()
 	open := fmt.Sprintf("resource %q \"test\" {\n", resourceType)
 	if !strings.Contains(config, open) {
-		panic("no " + resourceType + ".test block in the configuration")
+		t.Fatalf("no %s.test block in the configuration", resourceType)
 	}
-	return strings.Replace(config, open, open+"  allow_replace = true\n", 1)
+	return strings.Replace(config, open, open+"  allow_replace = true\n\n", 1)
 }
 
 // refusal matches the guard's message for one attribute of one resource: the
@@ -41,7 +42,7 @@ func expect(addr string, action plancheck.ResourceActionType) resource.ConfigPla
 // has no update for one, so every attribute replaces it and a replacement can
 // be allocated a different CIDR. A changed description is the mildest edit that
 // does that.
-func TestAccSubnetReplacementNeedsThePermission(t *testing.T) {
+func TestAccReplacement_SubnetReplacementNeedsThePermission(t *testing.T) {
 	t.Parallel()
 	const network, name = "acc-guard-net", "acc-guard-sub"
 	before := subnetConfig(network, name)
@@ -60,9 +61,9 @@ func TestAccSubnetReplacementNeedsThePermission(t *testing.T) {
 				ExpectError: refusal("description", "subnet"),
 			},
 			{
-				Config:           permitReplace(after, subnetType),
+				Config:           permitReplace(t, after, subnetType),
 				ConfigPlanChecks: expect(subnetAddr, plancheck.ResourceActionReplace),
-				Check:            resource.TestCheckResourceAttr(subnetAddr, "description", "renamed"),
+				Check:            recordTestCheckResourceAttr(subnetAddr, "description", "renamed"),
 			},
 			{
 				// Removing the permission is an update with no request behind
@@ -78,7 +79,7 @@ func TestAccSubnetReplacementNeedsThePermission(t *testing.T) {
 
 // The address allocation is what a replaced subnet can lose, so the refusal
 // has to hold for the attribute that sizes it as well.
-func TestAccSubnetPrefixChangeIsRefused(t *testing.T) {
+func TestAccReplacement_SubnetPrefixChangeIsRefused(t *testing.T) {
 	t.Parallel()
 	const network, name = "acc-guard-prefix-net", "acc-guard-prefix"
 	before := subnetConfig(network, name)
@@ -99,7 +100,7 @@ func TestAccSubnetPrefixChangeIsRefused(t *testing.T) {
 	})
 }
 
-func TestAccClusterReplacementNeedsThePermission(t *testing.T) {
+func TestAccReplacement_ClusterReplacementNeedsThePermission(t *testing.T) {
 	t.Parallel()
 	const name, renamed = "acc-guard-cluster", "acc-guard-cluster-2"
 	start := poolStart(1)
@@ -117,12 +118,12 @@ func TestAccClusterReplacementNeedsThePermission(t *testing.T) {
 				// A change the platform makes in place is not refused.
 				Config:           strings.Replace(clusterConfig(name, start+1), `"acceptance"`, `"renamed"`, 1),
 				ConfigPlanChecks: expect(clusterAddr, plancheck.ResourceActionUpdate),
-				Check:            resource.TestCheckResourceAttr(clusterAddr, "display_name", "renamed"),
+				Check:            recordTestCheckResourceAttr(clusterAddr, "display_name", "renamed"),
 			},
 			{
-				Config:           permitReplace(clusterConfig(renamed, 1), clusterType),
+				Config:           permitReplace(t, clusterConfig(renamed, 1), clusterType),
 				ConfigPlanChecks: expect(clusterAddr, plancheck.ResourceActionReplace),
-				Check:            resource.TestCheckResourceAttr(clusterAddr, "id", renamed),
+				Check:            recordTestCheckResourceAttr(clusterAddr, "id", renamed),
 			},
 		},
 	})
@@ -133,7 +134,7 @@ func TestAccClusterReplacementNeedsThePermission(t *testing.T) {
 // The id's RequiresReplace sees that unknown first, so a guard that trusted it
 // would refuse every in-place change to such a network. A cluster and an
 // instance group take their id from configuration, so a network stands in.
-func TestAccNetworkWithAGeneratedIDChangesInPlace(t *testing.T) {
+func TestAccReplacement_NetworkWithAGeneratedIDChangesInPlace(t *testing.T) {
 	t.Parallel()
 	config := func(displayName string) string {
 		return fmt.Sprintf(`
@@ -154,7 +155,7 @@ resource %q "test" {
 			{
 				Config:           config("second"),
 				ConfigPlanChecks: expect(networkAddr, plancheck.ResourceActionUpdate),
-				Check:            resource.TestCheckResourceAttr(networkAddr, "display_name", "second"),
+				Check:            recordTestCheckResourceAttr(networkAddr, "display_name", "second"),
 			},
 		},
 	})
@@ -162,7 +163,7 @@ resource %q "test" {
 
 // Growing a pool scales in place. Shrinking one is a replacement, because the
 // API scales an instance group up only.
-func TestAccInstanceGroupShrinkNeedsThePermission(t *testing.T) {
+func TestAccReplacement_InstanceGroupShrinkNeedsThePermission(t *testing.T) {
 	t.Parallel()
 	const name = "acc-guard-hosts"
 	accTest(t, resource.TestCase{
@@ -180,15 +181,15 @@ func TestAccInstanceGroupShrinkNeedsThePermission(t *testing.T) {
 				ExpectError: refusal("node_pool", "instance group"),
 			},
 			{
-				Config:           permitReplace(instanceGroupConfig(name, 1), instanceGroupType),
+				Config:           permitReplace(t, instanceGroupConfig(name, 1), instanceGroupType),
 				ConfigPlanChecks: expect(instanceGroupAddr, plancheck.ResourceActionReplace),
-				Check:            resource.TestCheckResourceAttr(instanceGroupAddr, "node_pool."+accWorkerPool+".size", "1"),
+				Check:            recordTestCheckResourceAttr(instanceGroupAddr, "node_pool."+accWorkerPool+".size", "1"),
 			},
 		},
 	})
 }
 
-func TestAccNetworkReplacementNeedsThePermission(t *testing.T) {
+func TestAccReplacement_NetworkReplacementNeedsThePermission(t *testing.T) {
 	t.Parallel()
 	const name = "acc-guard-fabric"
 	ib := fmt.Sprintf(`
@@ -217,7 +218,7 @@ resource %q "test" {
 	})
 }
 
-func TestAccProjectReplacementNeedsThePermission(t *testing.T) {
+func TestAccReplacement_ProjectReplacementNeedsThePermission(t *testing.T) {
 	t.Parallel()
 	const id, renamed = "acc-guard-project", "acc-guard-project-2"
 	accTest(t, resource.TestCase{
@@ -235,9 +236,9 @@ func TestAccProjectReplacementNeedsThePermission(t *testing.T) {
 				ConfigPlanChecks: expect(projectAddr, plancheck.ResourceActionUpdate),
 			},
 			{
-				Config:           permitReplace(projectConfig(renamed, "Renamed", "guarded"), projectType),
+				Config:           permitReplace(t, projectConfig(renamed, "Renamed", "guarded"), projectType),
 				ConfigPlanChecks: expect(projectAddr, plancheck.ResourceActionReplace),
-				Check:            resource.TestCheckResourceAttr(projectAddr, "id", renamed),
+				Check:            recordTestCheckResourceAttr(projectAddr, "id", renamed),
 			},
 		},
 	})
@@ -245,7 +246,7 @@ func TestAccProjectReplacementNeedsThePermission(t *testing.T) {
 
 // A resource that holds no tenant state is replaced without asking, as
 // before: the guard is not a blanket refusal.
-func TestAccSecurityGroupReplacesWithoutAsking(t *testing.T) {
+func TestAccReplacement_SecurityGroupReplacesWithoutAsking(t *testing.T) {
 	t.Parallel()
 	config := func(id string) string {
 		return fmt.Sprintf(`

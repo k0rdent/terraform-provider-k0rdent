@@ -28,7 +28,7 @@ resource %q "test" {
 
 // The platform answers a scale it will admit shortly with a 409 or a 503. The
 // apply waits those out instead of failing.
-func TestAccInstanceGroupScaleWaitsOutTransientRefusals(t *testing.T) {
+func TestAccInstanceGroup_ScaleWaitsOutTransientRefusals(t *testing.T) {
 	t.Parallel()
 	for name, marker := range map[string]string{
 		"acc-settling":     "fake-scale-settling",
@@ -43,7 +43,7 @@ func TestAccInstanceGroupScaleWaitsOutTransientRefusals(t *testing.T) {
 					{Config: markedInstanceGroupConfig(name, marker, 1)},
 					{
 						Config: markedInstanceGroupConfig(name, marker, 2),
-						Check: resource.TestCheckResourceAttr(
+						Check: recordTestCheckResourceAttr(
 							instanceGroupAddr, "node_pool."+accWorkerPool+".size", "2"),
 					},
 				},
@@ -54,7 +54,7 @@ func TestAccInstanceGroupScaleWaitsOutTransientRefusals(t *testing.T) {
 
 // A refusal that retrying cannot clear fails the apply at once, and the
 // diagnostic says what to change.
-func TestAccInstanceGroupScaleRefusalsSayWhatToDo(t *testing.T) {
+func TestAccInstanceGroup_ScaleRefusalsSayWhatToDo(t *testing.T) {
 	t.Parallel()
 	for marker, expect := range map[string]*regexp.Regexp{
 		"fake-scale-over-quota": regexp.MustCompile(
@@ -77,7 +77,7 @@ func TestAccInstanceGroupScaleRefusalsSayWhatToDo(t *testing.T) {
 
 // A group deleted while it is still creating reads creating, then failed, then
 // is gone. Destroying one whose create timed out has to wait through that.
-func TestAccInstanceGroupDestroyAfterACreateTimeout(t *testing.T) {
+func TestAccInstanceGroup_DestroyAfterACreateTimeout(t *testing.T) {
 	t.Parallel()
 	config := fmt.Sprintf(`
 resource %q "test" {
@@ -108,7 +108,7 @@ resource %q "test" {
 // would send it, so each destroy skips its refresh, as the plan's refusal of
 // the changed `node_pool` says to. That also leaves the read before the DELETE
 // the first of the two the fake takes to finish a scale.
-func TestAccInstanceGroupDestroyWaitsOutAScale(t *testing.T) {
+func TestAccInstanceGroup_DestroyWaitsOutAScale(t *testing.T) {
 	t.Parallel()
 	if runtime.GOOS == "windows" {
 		skipTest(t, "the CLI sequence runs on unix")
@@ -165,7 +165,7 @@ data %q "read" {
 // with nothing sent, and larger it is scaled, in place either way. Smaller
 // would need a shrink, which is a replacement, and an id the group doesn't
 // have is refused at plan.
-func TestAccInstanceGroupNamesAPoolItAlreadyHas(t *testing.T) {
+func TestAccInstanceGroup_NamesAPoolItAlreadyHas(t *testing.T) {
 	t.Parallel()
 	update := resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{
 		plancheck.ExpectResourceAction(instanceGroupAddr, plancheck.ResourceActionUpdate),
@@ -188,9 +188,9 @@ func TestAccInstanceGroupNamesAPoolItAlreadyHas(t *testing.T) {
 						Config:           pooledInstanceGroupConfig(name, `"control-plane" = { size = 1 }, `+tc.added),
 						ConfigPlanChecks: update,
 						Check: resource.ComposeAggregateTestCheckFunc(
-							resource.TestCheckResourceAttr(instanceGroupAddr, "node_pool."+accWorkerPool+".size", tc.want),
-							resource.TestCheckResourceAttr(instanceGroupDataAddr, "node_pools."+accWorkerPool+".desired_count", tc.want),
-							resource.TestCheckResourceAttr(instanceGroupDataAddr, "node_pools.control-plane.desired_count", "1"),
+							recordTestCheckResourceAttr(instanceGroupAddr, "node_pool."+accWorkerPool+".size", tc.want),
+							recordTestCheckResourceAttr(instanceGroupDataAddr, "node_pools."+accWorkerPool+".desired_count", tc.want),
+							recordTestCheckResourceAttr(instanceGroupDataAddr, "node_pools.control-plane.desired_count", "1"),
 						),
 					},
 				},
@@ -199,7 +199,7 @@ func TestAccInstanceGroupNamesAPoolItAlreadyHas(t *testing.T) {
 	}
 }
 
-func TestAccInstanceGroupNamesAPoolItCantAdopt(t *testing.T) {
+func TestAccInstanceGroup_NamesAPoolItCantAdopt(t *testing.T) {
 	t.Parallel()
 	for name, tc := range map[string]struct {
 		added string
@@ -227,7 +227,7 @@ func TestAccInstanceGroupNamesAPoolItCantAdopt(t *testing.T) {
 
 // A pool a later ClusterType version brings isn't created on a group bound to
 // an earlier one. gpu-poolgrow's version 2 adds a `system` pool.
-func TestAccInstanceGroupGetsOnlyItsVersionsPools(t *testing.T) {
+func TestAccInstanceGroup_GetsOnlyItsVersionsPools(t *testing.T) {
 	t.Parallel()
 	const name = "acc-version-pools"
 	config := fmt.Sprintf(`
@@ -248,8 +248,8 @@ data %q "read" {
 		Steps: []resource.TestStep{{
 			Config: config,
 			Check: resource.ComposeAggregateTestCheckFunc(
-				resource.TestCheckResourceAttr(instanceGroupDataAddr, "node_pools.%", "2"),
-				resource.TestCheckResourceAttr(instanceGroupDataAddr, "node_pools.control-plane.desired_count", "1"),
+				recordTestCheckResourceAttr(instanceGroupDataAddr, "node_pools.%", "2"),
+				recordTestCheckResourceAttr(instanceGroupDataAddr, "node_pools.control-plane.desired_count", "1"),
 				resource.TestCheckNoResourceAttr(instanceGroupDataAddr, "node_pools.system.desired_count"),
 			),
 		}},

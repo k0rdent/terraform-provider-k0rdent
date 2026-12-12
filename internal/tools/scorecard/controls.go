@@ -58,7 +58,7 @@ func (ci workflow) hasFormatCheck(run runChecker) bool {
 }
 
 func raceTestFailures(run runChecker) []string {
-	recipe, err := run("make", "--no-print-directory", "-n", "test")
+	recipe, err := run("make", "--no-print-directory", "-n", "test-unit")
 	if err == nil {
 		for line := range strings.SplitSeq(recipe, "\n") {
 			args := strings.Fields(line)
@@ -69,5 +69,5 @@ func raceTestFailures(run runChecker) []string {
 			}
 		}
 	}
-	return []string{"make test must run go test with the race detector across ./..."}
+	return []string{"make test-unit must run go test with the race detector across ./..."}
 }

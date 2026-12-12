@@ -229,21 +229,13 @@ func (r *webhookSubscriptionResource) Create(ctx context.Context, req resource.C
 	// A write-only value is null in the plan. Only the configuration has it.
 	var secret types.String
 	resp.Diagnostics.Append(req.Config.GetAttribute(ctx, path.Root("secret_wo"), &secret)...)
+	body := k0rdent.CreateWebhookSubscriptionJSONRequestBody{Url: plan.URL.ValueString(), Secret: optionalString(secret)}
+	if !plan.EventTypes.IsNull() {
+		body.EventTypes = &[]string{}
+		resp.Diagnostics.Append(plan.EventTypes.ElementsAs(ctx, body.EventTypes, false)...)
+	}
 	if resp.Diagnostics.HasError() {
 		return
-	}
-
-	body := k0rdent.CreateWebhookSubscriptionJSONRequestBody{
-		Url:    plan.URL.ValueString(),
-		Secret: optionalString(secret),
-	}
-	if !plan.EventTypes.IsNull() {
-		var events []string
-		resp.Diagnostics.Append(plan.EventTypes.ElementsAs(ctx, &events, false)...)
-		if resp.Diagnostics.HasError() {
-			return
-		}
-		body.EventTypes = &events
 	}
 
 	// Listed first so an unreadable answer can still be matched. A failed list costs only that.
@@ -278,25 +270,12 @@ func (r *webhookSubscriptionResource) Create(ctx context.Context, req resource.C
 		return
 	}
 	// Recorded before the read, so a failed read doesn't lead to a second create.
-	plan.ID = types.StringValue(id)
-	plan.SecretWO = types.StringNull()
-	plan.SecretVersion, plan.IsActive = types.Int64Null(), types.BoolNull()
-	plan.RotatedAt, plan.PreviousSecretExpiresAt = types.StringNull(), types.StringNull()
-	plan.DisabledAt = types.StringNull()
+	plan = webhookSubscriptionModel{ID: types.StringValue(id), URL: plan.URL, EventTypes: plan.EventTypes,
+		SecretWOVersion: plan.SecretWOVersion, RotationOverlap: plan.RotationOverlap, CreatedAt: plan.CreatedAt}
 	resp.Diagnostics.Append(resp.State.Set(ctx, &plan)...)
-
-	out, found, diags := r.read(ctx, id, plan)
-	resp.Diagnostics.Append(diags...)
-	if resp.Diagnostics.HasError() {
-		return
-	}
-	if !found {
-		resp.Diagnostics.AddError("The new webhook subscription isn't listed",
-			fmt.Sprintf("createWebhookSubscription answered %s, and the list of subscriptions read straight "+
-				"after doesn't have it. It's kept in state so the next refresh looks again.", id))
-		return
-	}
-	resp.Diagnostics.Append(resp.State.Set(ctx, &out)...)
+	r.settle(ctx, plan, resp.State.Set, &resp.Diagnostics, "The new webhook subscription isn't listed",
+		fmt.Sprintf("createWebhookSubscription answered %s, and the list of subscriptions read straight "+
+			"after doesn't have it. It's kept in state so the next refresh looks again.", id))
 }
 
 func addLostCreateAdvice(diags *diag.Diagnostics) {
@@ -314,8 +293,7 @@ func (r *webhookSubscriptionResource) Read(ctx context.Context, req resource.Rea
 	if resp.Diagnostics.HasError() {
 		return
 	}
-	out, found, diags := r.read(ctx, prior.ID.ValueString(), prior)
-	resp.Diagnostics.Append(diags...)
+	out, found := r.read(ctx, prior, &resp.Diagnostics)
 	if resp.Diagnostics.HasError() {
 		return
 	}
@@ -344,23 +322,20 @@ func (r *webhookSubscriptionResource) Update(ctx context.Context, req resource.U
 		return
 	}
 	id := state.ID.ValueString()
-	plan.ID, plan.CreatedAt, plan.SecretWO = state.ID, state.CreatedAt, types.StringNull()
-	plan.SecretVersion, plan.IsActive = state.SecretVersion, state.IsActive
-	plan.RotatedAt, plan.PreviousSecretExpiresAt = state.RotatedAt, state.PreviousSecretExpiresAt
-	plan.DisabledAt = state.DisabledAt
+	rotate := rotates(state.SecretWOVersion, plan.SecretWOVersion)
+	state.SecretWOVersion, state.RotationOverlap = plan.SecretWOVersion, plan.RotationOverlap
 
-	if rotates(state.SecretWOVersion, plan.SecretWOVersion) {
+	if rotate {
 		subscription, err := uuid.Parse(id)
 		if err != nil {
 			resp.Diagnostics.AddError("The subscription's id isn't a UUID",
 				fmt.Sprintf("State holds %q, and the platform names a subscription by UUID.", id))
 			return
 		}
-		overlap := plan.RotationOverlap.ValueBool()
+		overlap := state.RotationOverlap.ValueBool()
 		rotated, err := r.meta.Client.RotateWebhookSubscriptionSecretWithResponse(ctx, subscription,
 			k0rdent.RotateWebhookSubscriptionSecretJSONRequestBody{Secret: optionalString(secret), Overlap: &overlap})
 		webhookListOf(r.meta).forget()
-		// As in Create, a 2xx that doesn't decode is still a rotation.
 		if rotated == nil {
 			addAPIErrorHiding(&resp.Diagnostics, secret.ValueString(), "rotate the webhook subscription's secret", nil, nil, err)
 			return
@@ -373,30 +348,20 @@ func (r *webhookSubscriptionResource) Update(ctx context.Context, req resource.U
 		// Recorded before the read: a second rotation would push the receivers' secret out of the overlap.
 		// An undecoded answer leaves secret_version null, or the next refresh reads a rotation made elsewhere.
 		if rotated.JSON200 != nil {
-			plan.SecretVersion = types.Int64Value(int64(rotated.JSON200.SecretVersion))
-			plan.RotatedAt = timeOrNull(&rotated.JSON200.RotatedAt)
-			plan.PreviousSecretExpiresAt = timeOrNull(rotated.JSON200.PreviousSecretExpiresAt)
+			state.SecretVersion = types.Int64Value(int64(rotated.JSON200.SecretVersion))
+			state.RotatedAt = timeOrNull(&rotated.JSON200.RotatedAt)
+			state.PreviousSecretExpiresAt = timeOrNull(rotated.JSON200.PreviousSecretExpiresAt)
 		} else {
-			plan.SecretVersion, plan.RotatedAt, plan.PreviousSecretExpiresAt =
+			state.SecretVersion, state.RotatedAt, state.PreviousSecretExpiresAt =
 				types.Int64Null(), types.StringNull(), types.StringNull()
 			resp.Diagnostics.AddWarning("The rotation's answer couldn't be read",
 				fmt.Sprintf("The platform accepted the rotation with %d, and its body didn't decode, so the "+
 					"new secret_version is read back from the subscription list instead.", status))
 		}
-		resp.Diagnostics.Append(resp.State.Set(ctx, &plan)...)
+		resp.Diagnostics.Append(resp.State.Set(ctx, &state)...)
 	}
-
-	out, found, diags := r.read(ctx, id, plan)
-	resp.Diagnostics.Append(diags...)
-	if resp.Diagnostics.HasError() {
-		return
-	}
-	if !found {
-		resp.Diagnostics.AddError("The webhook subscription disappeared during the update",
-			fmt.Sprintf("The list of subscriptions read after the change doesn't have %q.", id))
-		return
-	}
-	resp.Diagnostics.Append(resp.State.Set(ctx, &out)...)
+	r.settle(ctx, state, resp.State.Set, &resp.Diagnostics, "The webhook subscription disappeared during the update",
+		fmt.Sprintf("The list of subscriptions read after the change doesn't have %q.", id))
 }
 
 func rotatedElsewhere(prior, now types.Int64) bool {
@@ -507,16 +472,11 @@ func (r *webhookSubscriptionResource) Delete(ctx context.Context, req resource.D
 			fmt.Sprintf("State holds %q, and the platform names a subscription by UUID.", state.ID.ValueString()))
 		return
 	}
-	deleted, err := r.meta.Client.DeleteWebhookSubscriptionWithResponse(ctx, subscription)
+	httpResp, body, err := rawWriteResult(r.meta.Client.DeleteWebhookSubscriptionWithResponse(ctx, subscription))
 	webhookListOf(r.meta).forget()
-	if err != nil {
-		addAPIError(&resp.Diagnostics, "delete the webhook subscription", nil, nil, err)
-		return
+	if err != nil || httpResp.StatusCode != http.StatusNoContent && !isNotFound(httpResp, body) {
+		addAPIError(&resp.Diagnostics, "delete the webhook subscription", httpResp, body, err)
 	}
-	if deleted.StatusCode() == http.StatusNoContent || isNotFound(deleted.HTTPResponse, deleted.Body) {
-		return
-	}
-	addAPIError(&resp.Diagnostics, "delete the webhook subscription", deleted.HTTPResponse, deleted.Body, nil)
 }
 
 func (r *webhookSubscriptionResource) ImportState(ctx context.Context, req resource.ImportStateRequest, resp *resource.ImportStateResponse) {
@@ -526,7 +486,7 @@ func (r *webhookSubscriptionResource) ImportState(ctx context.Context, req resou
 		resp.Diagnostics.Append(req.Identity.GetAttribute(ctx, path.Root("id"), &id)...)
 		raw = id.ValueString()
 	}
-	if _, err := uuid.Parse(raw); err != nil || !canonicalUUID.MatchString(raw) {
+	if !canonicalUUID.MatchString(raw) {
 		resp.Diagnostics.AddError("The import id is not in the expected form",
 			fmt.Sprintf("Importing a %s needs the subscription's id, a lower-case UUID, and %q isn't one. "+
 				"The `%s` data source lists the subscriptions and their ids.",
@@ -545,14 +505,28 @@ func (r *webhookSubscriptionResource) IdentitySchema(_ context.Context, _ resour
 	}}
 }
 
-func (r *webhookSubscriptionResource) read(ctx context.Context, id string, prior webhookSubscriptionModel) (webhookSubscriptionModel, bool, diag.Diagnostics) {
-	row, found, diags := findWebhookSubscription(ctx, r.meta, id)
-	if diags.HasError() || !found {
-		return webhookSubscriptionModel{}, false, diags
-	}
-	out, d := webhookSubscriptionStateFrom(ctx, row, prior)
+func (r *webhookSubscriptionResource) read(ctx context.Context, held webhookSubscriptionModel, diags *diag.Diagnostics) (webhookSubscriptionModel, bool) {
+	row, found, d := findWebhookSubscription(ctx, r.meta, held.ID.ValueString())
 	diags.Append(d...)
-	return out, true, diags
+	if d.HasError() || !found {
+		return webhookSubscriptionModel{}, false
+	}
+	out, d := webhookSubscriptionStateFrom(ctx, row, held)
+	diags.Append(d...)
+	return out, true
+}
+
+// settle stores what the list holds after a write. missing and detail are the error when it isn't listed.
+func (r *webhookSubscriptionResource) settle(ctx context.Context, written webhookSubscriptionModel, set func(context.Context, any) diag.Diagnostics, diags *diag.Diagnostics, missing, detail string) {
+	out, found := r.read(ctx, written, diags)
+	if diags.HasError() {
+		return
+	}
+	if !found {
+		diags.AddError(missing, detail)
+		return
+	}
+	diags.Append(set(ctx, &out)...)
 }
 
 func webhookSubscriptionStateFrom(ctx context.Context, row k0rdent.WebhookSubscription, prior webhookSubscriptionModel) (webhookSubscriptionModel, diag.Diagnostics) {

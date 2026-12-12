@@ -16,6 +16,9 @@ LDFLAGS := -ldflags "-X main.version=$(VERSION)"
 GOLANGCI_LINT_VERSION ?= v2.13.2
 GORELEASER_VERSION    ?= v2.18.2
 TFPLUGINDOCS_VERSION  ?= v0.25.0
+TFPROVIDERLINT_VERSION ?= v0.31.0
+TFLINT_VERSION        ?= v0.66.0
+TERRAFMT_VERSION      ?= v1.0.1
 GOVULNCHECK_VERSION   ?= v1.8.0
 ACTIONLINT_VERSION    ?= v1.7.12
 
@@ -36,6 +39,8 @@ GOLANGCI_LINT_GOTOOLCHAIN ?= go$(MODULE_GO_VERSION)
 TOOLS_BIN      ?= $(CURDIR)/.tools/bin
 GORELEASER     ?= $(TOOLS_BIN)/goreleaser
 TFPLUGINDOCS   ?= $(TOOLS_BIN)/tfplugindocs
+TFPROVIDERLINT ?= $(TOOLS_BIN)/tfproviderlint
+TFLINT         ?= $(TOOLS_BIN)/tflint
 TF_BIN         ?= terraform
 TF_REGISTRY_HOST ?= registry.terraform.io
 TESTACC_PARALLEL ?= 8
@@ -48,7 +53,7 @@ help: ## List targets
 		| awk 'BEGIN {FS = ":.*?## "}; {printf "  \033[36m%-16s\033[0m %s\n", $$1, $$2}'
 
 .PHONY: check
-check: hygiene public-text-check secrets-check doc-commands golden-commits-test golden-commits-check fmt-check comment-ratchet vet lint nolint-check deadcode cognitive-ratchet test client-check docs-check vulncheck changelog-check actionlint zizmor weighted-crud-check ## Everything CI runs
+check: hygiene public-text-check secrets-check doc-commands golden-commits-test golden-commits-check fmt-check comment-ratchet vet lint nolint-check deadcode cognitive-ratchet test client-check docs-check docs-hcl-check provider-lint examples-lint vulncheck changelog-check actionlint zizmor weighted-crud-check ## Everything CI runs
 
 .PHONY: vulncheck
 vulncheck: ## Gate S6: reachable known vulnerabilities, under the CI Go and the release Go
@@ -107,6 +112,55 @@ install: build ## Install into the local plugin mirror for dev_overrides
 test: ## Unit tests
 	go test -race -count=1 ./...
 
+.PHONY: test-unit test-fake-lifecycle test-fake-pipeline test-fake-drift test-fake-configuration
+.PHONY: test-fake-walkthrough test-fake-walkthrough-api test-fake-plan-quality test-fake-upgrade
+.PHONY: test-kind-stack test-kind-verify test-kind-upgrade test-kind-pipeline test-kind-release test-hardware-release
+
+test-unit: ## Run Go unit tests with the race detector
+	@$(MAKE) --no-print-directory test TF_ACC= ACC_REAL_CONFIRM=
+
+test-fake-lifecycle: ## Exercise resource lifecycles against the local fake
+	@$(MAKE) --no-print-directory testacc ACC_REAL_CONFIRM=
+
+test-fake-pipeline: ## Exercise interrupted pipeline operations against the local fake
+	@$(MAKE) --no-print-directory testacc-pipeline ACC_REAL_CONFIRM=
+
+test-fake-drift: ## Check that applied resources plan and refresh without changes
+	@$(MAKE) --no-print-directory drift ACC_REAL_CONFIRM=
+
+test-fake-configuration: ## Test authentication and configuration with the local fake
+	@$(MAKE) --no-print-directory plan-fake ACC_REAL_CONFIRM=
+
+test-fake-walkthrough: ## Run the Terraform walkthrough against the local fake
+	@$(MAKE) --no-print-directory walkthrough-test ACC_REAL_CONFIRM=
+
+test-fake-walkthrough-api: ## Run the API walkthrough against the local fake
+	@$(MAKE) --no-print-directory walkthrough-api-test ACC_REAL_CONFIRM=
+
+test-fake-plan-quality: ## Check refresh-only plans and the unknown-value budget
+	@$(MAKE) --no-print-directory plan-quality ACC_REAL_CONFIRM=
+
+test-fake-upgrade: ## Replan prior-release state against the local fake
+	@$(MAKE) --no-print-directory upgrade-test ACC_REAL_CONFIRM= UPGRADE_REAL=
+
+test-kind-stack: real-api-stack ## Set up the local kind stack and its mock API
+
+test-kind-verify: real-api-check ## Compare the fake and local kind API, then exercise the walkthroughs
+
+test-kind-upgrade: ## Replan prior-release state against the local kind API
+	$(REALAPI) stack-check
+	@$(MAKE) --no-print-directory upgrade-test-real
+
+test-kind-pipeline: ## Exercise the pipeline suite against the local kind API
+	$(REALAPI) stack-check
+	@$(MAKE) --no-print-directory testacc-pipeline-real ACC_REAL_TOKEN_SCOPE_USE_ORG=1 "ACC_REAL_GAPS=$$REAL_API_WALKTHROUGH_GAPS"
+
+test-kind-release: ## Verify the release candidate against kind under every required CLI
+	go run ./internal/tools/release kind
+
+test-hardware-release: ## Run the ordered hardware tiers and write their release proof
+	go run ./internal/tools/release hardware
+
 # The acceptance suite, the same command locally and in CI. TESTACC_FLAGS is
 # every go test flag it takes, for make drift too. RUN=<regexp> runs only the
 # tests it matches.
@@ -126,16 +180,27 @@ test: ## Unit tests
 TESTACC_FLAGS := -count=1 -timeout 20m -parallel $(TESTACC_PARALLEL)
 RUN           :=
 MATRIX_RECORD := $(CURDIR)/.testing-matrix/record.jsonl
+ATTRIBUTE_RECORD := $(CURDIR)/.testing-matrix/attributes.tsv
+MATRIX_FLAGS = -args -matrix-record="$(MATRIX_RECORD)" $(if $(filter 1,$(TESTACC_ATTRIBUTE_RECORD)),-attribute-record="$(ATTRIBUTE_RECORD)")
 MATRIX_CHECK  := go test ./internal/repocheck/ -count=1 -run '^TestTheTestingMatrixIsCurrent$$' -args -matrix-record="$(MATRIX_RECORD)"
 MATRIX_OFF     = $(if $(filter tofu,$(notdir $(TF_BIN))),OpenTofu skips some tests,$(if $(RUN)$(filter -run -run=% -skip -skip=%,$(TESTACC_FLAGS)),only some tests ran))
 
 .PHONY: testacc
 testacc: ## Acceptance tests against the local fake, then the check that docs/testing-matrix.md is what they did. RUN=<regexp> for some, TF_BIN=tofu for OpenTofu, neither checked
+ifeq ($(TESTACC_HCL),1)
+	@$(MAKE) --no-print-directory testacc-hcl
+else
 	@tf="$$(command -v $(TF_BIN))" || { echo "testacc: $(TF_BIN) is not on PATH" >&2; exit 1; }; \
 	echo "testacc: $$("$$tf" version | head -1) at $$tf"; \
 	mkdir -p "$(dir $(MATRIX_RECORD))"; \
-	TF_ACC=1 TF_ACC_TERRAFORM_PATH="$$tf" go test ./internal/acceptance/ $(TESTACC_FLAGS) $(if $(RUN),-run '$(RUN)') $(if $(MATRIX_OFF),,-args -matrix-record="$(MATRIX_RECORD)")
+	TF_ACC=1 TF_ACC_TERRAFORM_PATH="$$tf" go test ./internal/acceptance/ $(TESTACC_FLAGS) $(if $(RUN),-run '$(RUN)') $(if $(MATRIX_OFF),,$(MATRIX_FLAGS))
 	$(if $(MATRIX_OFF),@echo "testacc: docs/testing-matrix.md not checked or recorded: $(MATRIX_OFF)",$(MATRIX_CHECK) $(MATRIX_UPDATE))
+endif
+
+.PHONY: testacc-hcl
+testacc-hcl: ## Check the HCL fixtures rendered by the Terraform fake acceptance suite
+	GOBIN="$(TOOLS_BIN)" go install github.com/katbyte/terrafmt@$(TERRAFMT_VERSION)
+	go run ./internal/tools/repoaudit test-hcl "$(TF_BIN)" "$(TOOLS_BIN)/terrafmt"
 
 # The acceptance suite against a real API instead of the fake. It creates and
 # deletes real objects, so ACC_REAL_CONFIRM has to name the endpoint's host.
@@ -144,12 +209,13 @@ testacc: ## Acceptance tests against the local fake, then the check that docs/te
 # The API allows a credential ten mints a minute and every Terraform command
 # spends one, so running more at once only queues them.
 TESTACC_REAL_PARALLEL ?= 4
+TESTACC_REAL_TIMEOUT ?= 6h
 
 .PHONY: testacc-real
 testacc-real: ## Acceptance tests against a real API. CREATES REAL RESOURCES. Needs ACC_REAL_CONFIRM=<endpoint host>, ACC_REAL_CLUSTER_TYPE and ACC_REAL_WORKER_POOL, RUN=<regexp> for some
 	@test -n "$(ACC_REAL_CONFIRM)" || { echo "testacc-real: set ACC_REAL_CONFIRM to the endpoint's host" >&2; exit 2; }
 	@tf="$$(command -v $(TF_BIN))" || { echo "testacc-real: $(TF_BIN) is not on PATH" >&2; exit 1; }; \
-	TF_ACC=1 TF_ACC_TERRAFORM_PATH="$$tf" go test ./internal/acceptance/ -count=1 -timeout 6h -parallel $(TESTACC_REAL_PARALLEL) -v $(if $(RUN),-run '$(RUN)')
+	TF_ACC=1 TF_ACC_TERRAFORM_PATH="$$tf" go test ./internal/acceptance/ -count=1 -timeout $(TESTACC_REAL_TIMEOUT) -parallel $(TESTACC_REAL_PARALLEL) -v $(if $(RUN),-run '$(RUN)')
 
 .PHONY: testacc-pipeline
 testacc-pipeline: ## Pipeline acceptance tests against the local fake. RUN=<regexp> narrows them, TF_BIN=tofu selects OpenTofu
@@ -174,7 +240,7 @@ testing-matrix-page: ## Rewrite docs/testing-matrix.md from the record the last 
 .PHONY: drift
 drift: ## The perpetual-diff check alone: every resource, plan and refresh against a fake that moves what the platform moves
 	TF_ACC=1 TF_ACC_TERRAFORM_PATH="$$(command -v $(TF_BIN))" go test ./internal/acceptance/ $(TESTACC_FLAGS) -v \
-		-run '^(TestAccPerpetualDiff|TestPerpetualDiffCoversEveryResource)$$'
+		-run '^(TestAccPlan_PerpetualDiff|TestPerpetualDiffCoversEveryResource)$$'
 
 # The sweepers delete what a killed acceptance run left on a real API: every
 # object whose id starts with `acc-`, and nothing else, children first. The
@@ -219,26 +285,26 @@ AGAINST_FAKE = AGAINST_FAKE=1 $(MAKE) --no-print-directory testacc TESTACC_FLAGS
 
 .PHONY: plan-fake
 plan-fake: ## The configuration-layer harness: authentication and error paths only
-	$(AGAINST_FAKE)'^TestAccPlanFake$$$$'
+	$(AGAINST_FAKE)'^TestAccProviderConfig_ConfiguredScopeAndCredentials$$$$'
 
 .PHONY: walkthrough-test
 walkthrough-test: ## Follow docs/walkthrough-hardware.md against the fake, with the directories in examples/walkthrough
-	$(AGAINST_FAKE)'^TestAccWalkthrough$$$$'
+	$(AGAINST_FAKE)'^TestAccWalkthrough_ApplyAndDestroy$$$$'
 
 # Each walkthrough directory against the fake: a refresh-only plan after the
 # apply finds nothing, and its plans' "known after apply" values stay within
 # ci/unknown-budget.json. TESTING.md has how to update the budget.
 .PHONY: plan-quality
 plan-quality: ## Refresh-only plans find nothing, and plans stay within ci/unknown-budget.json, for every walkthrough directory
-	$(AGAINST_FAKE)'^TestAccPlanQuality$$$$'
+	$(AGAINST_FAKE)'^TestAccPlan_Quality$$$$'
 
 .PHONY: unknown-budget-update
 unknown-budget-update: ## Rewrite ci/unknown-budget.json from the walkthrough plans, keeping its reasons
-	UNKNOWN_BUDGET_WRITE=1 $(AGAINST_FAKE)'^TestAccPlanQuality$$$$'
+	UNKNOWN_BUDGET_WRITE=1 $(AGAINST_FAKE)'^TestAccPlan_Quality$$$$'
 
 .PHONY: walkthrough-api-test
 walkthrough-api-test: ## Follow docs/walkthrough-api.md against the fake, from the commands the page shows
-	$(AGAINST_FAKE)'^TestAccWalkthroughAPI$$$$'
+	$(AGAINST_FAKE)'^TestAccWalkthrough_PublicAPIRequests$$$$'
 
 # State the previous release wrote has to plan empty under this build, under
 # each CLI in UPGRADE_CLIS. It downloads the previous release, which is why
@@ -250,7 +316,7 @@ UPGRADE_CLIS ?= terraform tofu
 upgrade-test: ## State from the previous release plans empty under this build, under terraform and tofu
 	@for cli in $(UPGRADE_CLIS); do \
 	  UPGRADE_TEST=1 PREVIOUS='$(PREVIOUS)' DIRS='$(DIRS)' UPGRADE_KEEP='$(UPGRADE_KEEP)' $(MAKE) --no-print-directory testacc \
-	    RUN='^TestAccUpgradeFromPreviousRelease$$' TF_BIN=$$cli $(if $(UPGRADE_KEEP),TESTACC_FLAGS='$(TESTACC_FLAGS) -v') || exit 1; \
+	    RUN='^TestAccPipeline_UpgradeFromPreviousRelease$$' TF_BIN=$$cli $(if $(UPGRADE_KEEP),TESTACC_FLAGS='$(TESTACC_FLAGS) -v') || exit 1; \
 	done
 
 # The same run against an endpoint that already exists: the kind stack make
@@ -298,6 +364,10 @@ real-api-check-hardware-test: ## Run hardware mode against a fake standing in fo
 .PHONY: real-api-record-check
 real-api-record-check: ## Fail unless ci/real-api/record.json covers this tree's fake and API version
 	$(REALAPI) verify
+
+.PHONY: real-api-record-release-check
+real-api-record-release-check: ## Verify all required kind evidence for the exact source tree
+	$(REALAPI) verify-release
 
 .PHONY: real-api-check-test
 real-api-check-test: ## Prove the real-API checks refuse what they should: the record, the stack, hardware mode, make live and make live-storage
@@ -358,7 +428,7 @@ lint: ## golangci-lint
 	golangci-lint run ./...
 
 .PHONY: nolint-check
-nolint-check: ## Fail when a Go lint suppression does not give a reason
+nolint-check: ## Check Go lint reasons and the native gosec exception budget
 	go run ./internal/tools/scorecard -nolint-only
 
 .PHONY: scorecard
@@ -376,6 +446,22 @@ deadcode: ## Fail on a function the provider binary never reaches that ci/deadco
 .PHONY: cognitive-ratchet
 cognitive-ratchet: ## Fail when more functions in internal/provider and internal/k0rdent score over 15 for cognitive complexity than ci/cognitive-complexity.tsv holds, or fewer
 	go test ./internal/repocheck/ -count=1 -run '^TestCognitiveComplexityHasNotGrown$$'
+
+$(TFPROVIDERLINT):
+	mkdir -p "$(TOOLS_BIN)"
+	GOTOOLCHAIN=go$(MODULE_GO_VERSION) GOBIN="$(TOOLS_BIN)" go install github.com/bflad/tfproviderlint/cmd/tfproviderlint@$(TFPROVIDERLINT_VERSION)
+
+.PHONY: provider-lint
+provider-lint: $(TFPROVIDERLINT) ## Run the pinned Terraform provider analyzer
+	GOTOOLCHAIN=go$(MODULE_GO_VERSION) go run ./internal/tools/repoaudit provider-lint "$(TFPROVIDERLINT)"
+
+$(TFLINT):
+	mkdir -p "$(TOOLS_BIN)"
+	GOTOOLCHAIN=go$(MODULE_GO_VERSION) GOBIN="$(TOOLS_BIN)" go install github.com/terraform-linters/tflint@$(TFLINT_VERSION)
+
+.PHONY: examples-lint
+examples-lint: $(TFLINT) ## Lint the complete examples tree with pinned TFLint
+	GOTOOLCHAIN=go$(MODULE_GO_VERSION) go run ./internal/tools/repoaudit examples-lint "$(TFLINT)"
 
 .PHONY: lint-install
 lint-install: ## Install the pinned golangci-lint, built with this module's Go version
@@ -498,6 +584,10 @@ docs-check: $(TFPLUGINDOCS) ## Fail when generated provider documentation is sta
 		git status --short -- docs templates; \
 		exit 1; \
 	fi
+
+.PHONY: docs-hcl-check
+docs-hcl-check: ## Check Terraform code blocks in Markdown documentation
+	go run github.com/katbyte/terrafmt@$(TERRAFMT_VERSION) diff --check --quiet --pattern '*.md' docs
 
 # Release notes are one .changelog/<pull request>.txt per pull request, in
 # go-changelog's block format, and .changelog/README.md is how to write one.

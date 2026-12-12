@@ -657,7 +657,7 @@ func TestWorkflowActionsRefuse(t *testing.T) {
 		{"a terraform_version range", []workflowEdit{{"workflows/ci.yml", `terraform_version: "[0-9][^"]*"`, `terraform_version: "~1.16"`}}, "doesn't pin terraform_version"},
 		{"a terraform matrix range", []workflowEdit{{"workflows/ci.yml", `terraform: \["1\.16\.\d+"`, `terraform: ["1.16.*"`}}, `lists terraform "1.16.*"`},
 		// Two versions under one check name measure two things and report one.
-		{"a matrix check name without its version", []workflowEdit{{"workflows/ci.yml", `name: acceptance under Terraform \$\{\{ matrix\.terraform \}\}`, "name: acceptance"}}, "doesn't show"},
+		{"a matrix check name without its version", []workflowEdit{{"workflows/ci.yml", `(?m)^(    name: [^\n]*acceptance under Terraform) \$\{\{ matrix\.terraform \}\}("?)$`, "${1}${2}"}}, "doesn't show"},
 		// The newest two stay adjacent. One older Terraform line can stay
 		// pinned, and this repository's own matrix proves that case passes.
 		{"four terraform versions", []workflowEdit{{"workflows/ci.yml", `terraform: \["1\.16\.\d+",`, `terraform: ["1.14.9", "1.16.7",`}}, "TESTING.md allows two current releases and one pinned Terraform release"},
@@ -668,7 +668,7 @@ func TestWorkflowActionsRefuse(t *testing.T) {
 		{"a job outside the matrix on the older release", []workflowEdit{{"workflows/nightly.yml", `terraform_version: "[^"]*"`, `terraform_version: "1.16.7"`}}, "not the newer release"},
 		// OpenTofu follows the same rule, with its own matrix.
 		{"a tofu matrix range", []workflowEdit{{"workflows/ci.yml", `tofu: \["1\.12\.\d+"`, `tofu: ["1.12.*"`}}, `lists tofu "1.12.*"`},
-		{"a tofu matrix check name without its version", []workflowEdit{{"workflows/ci.yml", `name: acceptance under OpenTofu \$\{\{ matrix\.tofu \}\}`, "name: acceptance under OpenTofu"}}, "doesn't show ${{ matrix.tofu }}"},
+		{"a tofu matrix check name without its version", []workflowEdit{{"workflows/ci.yml", `(?m)^(    name: [^\n]*acceptance under OpenTofu) \$\{\{ matrix\.tofu \}\}("?)$`, "${1}${2}"}}, "doesn't show ${{ matrix.tofu }}"},
 		{"three tofu versions", []workflowEdit{{"workflows/ci.yml", `tofu: \["1\.12\.\d+",`, `tofu: ["1.11.6", "1.12.12",`}}, "pin 3 tofu versions"},
 		{"tofu versions two minors apart", []workflowEdit{{"workflows/ci.yml", `tofu: \["1\.12\.\d+"`, `tofu: ["1.11.6"`}}, "pin tofu 1.11.6 and "},
 		{"a tofu job outside the matrix on the older release", []workflowEdit{{"workflows/nightly.yml", `tofu_version: "[^"]*"`, `tofu_version: "1.12.12"`}}, "pins tofu 1.12.12, not the newer release"},

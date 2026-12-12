@@ -16,6 +16,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"math/big"
 	"net"
 	"net/http"
@@ -805,7 +806,7 @@ func TestTheEphemeralResultPointsAtTheRelay(t *testing.T) {
 			t.Errorf("raw carries %q from the platform's kubeconfig", leaked)
 		}
 	}
-	conn, warnings := parseKubeconfigConnection(got.Raw.ValueString())
+	conn, warnings, _ := parseKubeconfigDetails(got.Raw.ValueString(), false)
 	if len(warnings) > 0 || conn != (kubeconfigConnection{Host: got.Host.ValueString(),
 		ClusterCACertificate: got.ClusterCACertificate.ValueString(), Token: got.Token.ValueString()}) {
 		t.Errorf("raw doesn't hand over what the attributes do: %v", warnings)
@@ -1019,7 +1020,34 @@ const relayProtobuf = "application/vnd.kubernetes.protobuf"
 
 // An API server's protobuf 401: "k8s\x00", then a runtime.Unknown. Kubernetes'
 // generated code writes every string field, even empty ones.
+func TestProtobufStatusCodeFitsTheSignedField(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name  string
+		wire  uint64
+		code  int64
+		valid bool
+	}{
+		{"maximum", math.MaxInt32, math.MaxInt32, true},
+		{"minimum sign-extended", math.MaxUint64 - math.MaxInt32, math.MinInt32, true},
+		{"minus one sign-extended", math.MaxUint64, -1, true},
+		{"above maximum", math.MaxInt32 + 1, 0, false},
+		{"below minimum sign-extended", math.MaxUint64 - math.MaxInt32 - 1, 0, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			status, valid := decodeAPIStatus(protobufStatusWithCode("Unauthorized", tc.wire))
+			if valid != tc.valid || status.Code != tc.code {
+				t.Fatalf("decoded code = %d, valid = %t, want %d and %t", status.Code, valid, tc.code, tc.valid)
+			}
+		})
+	}
+}
+
 func protobufStatus(message string) []byte {
+	return protobufStatusWithCode(message, http.StatusUnauthorized)
+}
+
+func protobufStatusWithCode(message string, code uint64) []byte {
 	field := func(b []byte, num protowire.Number, v []byte) []byte {
 		return protowire.AppendBytes(protowire.AppendTag(b, num, protowire.BytesType), v)
 	}
@@ -1027,7 +1055,7 @@ func protobufStatus(message string) []byte {
 	status = field(status, 2, []byte("Failure"))
 	status = field(status, 3, []byte(message))
 	status = field(status, 4, []byte("Unauthorized"))
-	status = protowire.AppendVarint(protowire.AppendTag(status, 6, protowire.VarintType), 401)
+	status = protowire.AppendVarint(protowire.AppendTag(status, 6, protowire.VarintType), code)
 	typeMeta := field(field(nil, 1, []byte("v1")), 2, []byte("Status"))
 	unknown := field(field(field(field(nil, 1, typeMeta), 2, status), 3, nil), 4, nil)
 	return append([]byte("k8s\x00"), unknown...)

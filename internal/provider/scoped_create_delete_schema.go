@@ -4,6 +4,7 @@ import (
 	"context"
 
 	"github.com/hashicorp/terraform-plugin-framework-timeouts/resource/timeouts"
+	"github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema"
 )
 
@@ -19,4 +20,23 @@ func scopedCreateDeleteSchema(ctx context.Context, version int64, description, i
 		},
 		Attributes: attributes,
 	}
+}
+
+type scopedResource[M scopedModel, B any] struct{ kind func() scopedOps[M, B] }
+
+func (s scopedResource[M, B]) Metadata(_ context.Context, _ resource.MetadataRequest, resp *resource.MetadataResponse) {
+	resp.TypeName = ResourceName(s.kind().states.resource)
+}
+
+func (s scopedResource[M, B]) UpgradeState(context.Context) map[int64]resource.StateUpgrader {
+	return stateHistories[s.kind().states.resource].upgraders()
+}
+
+func (s scopedResource[M, B]) IdentitySchema(_ context.Context, _ resource.IdentitySchemaRequest, resp *resource.IdentitySchemaResponse) {
+	resp.IdentitySchema = scopedIdentitySchema("id", s.kind().parent)
+}
+
+func (s scopedResource[M, B]) ImportState(ctx context.Context, req resource.ImportStateRequest, resp *resource.ImportStateResponse) {
+	o := s.kind()
+	importScoped(ctx, o.meta, importForm{ResourceName(o.states.resource), "id", o.parent, o.example}, req, resp)
 }

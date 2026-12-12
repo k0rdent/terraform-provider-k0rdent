@@ -21,11 +21,11 @@ import (
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/provider"
 )
 
-// TestAccPlanFake is the configuration layer, as make plan-fake runs it:
+// TestAccProviderConfig_ConfiguredScopeAndCredentials is the configuration layer, as make plan-fake runs it:
 // what the shipped binary exposes, and how it behaves when the credential is
 // missing or wrong. make demo runs the resource lifecycle, always with a good
 // credential, and this covers what it can't.
-func TestAccPlanFake(t *testing.T) { //nolint:paralleltest // it counts the mints in the shared fake's log
+func TestAccProviderConfig_ConfiguredScopeAndCredentials(t *testing.T) { //nolint:paralleltest // it counts the mints in the shared fake's log
 	if !againstFake(t) {
 		return
 	}
@@ -35,11 +35,11 @@ func TestAccPlanFake(t *testing.T) { //nolint:paralleltest // it counts the mint
 	writeFile(t, filepath.Join(dir, "terraform.rc"), devRC(filepath.Join(dir, "bin")))
 	writeFile(t, filepath.Join(dir, "main.tf"), fmt.Sprintf(`terraform {
   required_providers {
-    %[1]s = { source = %[2]q }
+    %[1]s = { source = "%[2]s" }
   }
 }
 
-provider %[1]q {
+provider "%[1]s" {
   endpoint = var.endpoint
   region   = "us-texas-1"
   project  = "demo"

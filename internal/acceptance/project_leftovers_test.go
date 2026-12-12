@@ -22,7 +22,7 @@ import (
 // delete_nonempty_projects set, the destroy names the group and deletes the
 // project. The create again names it, and a create of the same id in the new
 // project says the earlier project is a likely cause of its 409.
-func TestAccAProjectDestroyRefusesWhatItWouldLeaveAndTheNextCreateFindsIt(t *testing.T) {
+func TestAccProject_DestroyRefusesWhatItWouldLeaveAndTheNextCreateFindsIt(t *testing.T) {
 	t.Parallel()
 	if runtime.GOOS == "windows" {
 		skipTest(t, "the CLI sequence runs on unix")
@@ -109,7 +109,7 @@ resource %q "taken" {
 // warning or an error: the destroy removes the group before the project, and
 // a group still being deleted isn't counted, so the project holds nothing by
 // the time it's checked.
-func TestAccAProjectWithOnlyItsOwnObjectsWarnsAboutNothing(t *testing.T) {
+func TestAccProject_WithOnlyItsOwnObjectsWarnsAboutNothing(t *testing.T) {
 	t.Parallel()
 	if runtime.GOOS == "windows" {
 		skipTest(t, "the CLI sequence runs on unix")

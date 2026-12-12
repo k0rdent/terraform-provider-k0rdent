@@ -48,6 +48,9 @@ locals {
 }
 
 terraform {
+  # The network uses a lifecycle precondition.
+  required_version = ">= 1.2"
+
   required_providers {
     k0rdent = {
       source = "k0rdent/k0rdent"
@@ -208,6 +211,7 @@ locals {
 }
 
 output "network" {
+  description = "Network ID and the network settings this step provisioned."
   value = {
     id    = k0rdent_network.this.id
     type  = k0rdent_network.this.type
@@ -217,6 +221,7 @@ output "network" {
 }
 
 output "subnet" {
+  description = "Subnet identity and its allocated address range."
   value = {
     id        = k0rdent_subnet.this.id
     cidr      = k0rdent_subnet.this.cidr
@@ -227,6 +232,7 @@ output "subnet" {
 }
 
 output "security_group" {
+  description = "Security-group identity and the rules the platform reports."
   value = {
     id    = k0rdent_security_group.this.id
     state = k0rdent_security_group.this.state
@@ -239,5 +245,6 @@ output "security_group" {
 }
 
 output "next" {
-  value = "To filter a cluster with this group, set security_groups = [\"${k0rdent_security_group.this.id}\"] on it. The full/ directory does that."
+  description = "How to attach this security group to a cluster."
+  value       = "To filter a cluster with this group, set security_groups = [\"${k0rdent_security_group.this.id}\"] on it. The full/ directory does that."
 }

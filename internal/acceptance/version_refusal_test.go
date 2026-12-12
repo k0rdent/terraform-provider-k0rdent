@@ -117,7 +117,7 @@ func clusterWrites(t *testing.T, path string) func(step string) {
 //  3. `terraform plan -detailed-exitcode` exits 2 with the warning
 //  4. `terraform apply` exits 1 with the refusal and sends nothing
 //  5. the platform's cluster is as it was, and `terraform destroy` removes it
-func TestAccARefusedVersionChangeWarnsAtPlanAndFailsAtApply(t *testing.T) {
+func TestAccCluster_RefusedVersionChangeWarnsAtPlanAndFailsAtApply(t *testing.T) {
 	fakeOnly(t, countsServed)
 	t.Parallel()
 	if runtime.GOOS == "windows" {
@@ -218,7 +218,7 @@ func TestAccARefusedVersionChangeWarnsAtPlanAndFailsAtApply(t *testing.T) {
 //  2. the configuration pins a version it can't take
 //  3. `terraform plan -detailed-exitcode` exits 2 with the warning
 //  4. `terraform destroy` removes the cluster, and the platform no longer has it
-func TestAccARefusedVersionChangeDoesNotStopADestroy(t *testing.T) {
+func TestAccCluster_RefusedVersionChangeDoesNotStopADestroy(t *testing.T) {
 	t.Parallel()
 	if runtime.GOOS == "windows" {
 		skipTest(t, "the CLI sequence runs on unix")

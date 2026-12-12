@@ -49,7 +49,7 @@ resource %[1]q "c" {
   id           = %[2]q
   cluster_type = %[3]q
   display_name = %[4]q
-  node_pool = { "`+accWorkerPool+`" = { node_count = 1 } }
+  node_pool    = { "`+accWorkerPool+`" = { node_count = 1 } }
 }
 
 ephemeral %[5]q "c" {
@@ -107,7 +107,7 @@ func checkClusterAPI(t *testing.T, id string, want ...string) resource.TestCheck
 	}
 }
 
-func TestAccKubeconfigRelayOffFailsPastTheToken(t *testing.T) {
+func TestAccKubeconfigRelay_OffFailsPastTheToken(t *testing.T) {
 	fakeOnly(t, "it reads the fake's request log")
 	t.Parallel()
 	out := t.TempDir()
@@ -130,7 +130,7 @@ func TestAccKubeconfigRelayOffFailsPastTheToken(t *testing.T) {
 	}
 }
 
-func TestAccKubeconfigRelayRenewsBeforeTheTokenExpires(t *testing.T) {
+func TestAccKubeconfigRelay_RenewsBeforeTheTokenExpires(t *testing.T) {
 	fakeOnly(t, "it reads the fake's request log")
 	t.Parallel()
 	out := t.TempDir()
@@ -148,7 +148,7 @@ func TestAccKubeconfigRelayRenewsBeforeTheTokenExpires(t *testing.T) {
 	}
 }
 
-func TestAccKubeconfigRelayReplaysAfterAnOpaqueTokenExpires(t *testing.T) {
+func TestAccKubeconfigRelay_ReplaysAfterAnOpaqueTokenExpires(t *testing.T) {
 	fakeOnly(t, "it reads the fake's request log")
 	t.Parallel()
 	out := t.TempDir()
@@ -163,7 +163,7 @@ func TestAccKubeconfigRelayReplaysAfterAnOpaqueTokenExpires(t *testing.T) {
 	})
 }
 
-func TestAccKubeconfigRelayReportsAPlatformThatWontReissue(t *testing.T) {
+func TestAccKubeconfigRelay_ReportsAPlatformThatWontReissue(t *testing.T) {
 	fakeOnly(t, "it reads the fake's request log")
 	t.Parallel()
 	out := t.TempDir()

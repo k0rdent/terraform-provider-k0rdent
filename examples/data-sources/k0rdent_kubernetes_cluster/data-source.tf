@@ -12,12 +12,14 @@ data "k0rdent_kubernetes_cluster" "training" {
 # Health, control plane state and the current operation are only here, not on
 # the resource.
 output "is_degraded" {
-  value = data.k0rdent_kubernetes_cluster.training.health_state != "healthy"
+  description = "Whether the cluster reports a degraded state."
+  value       = data.k0rdent_kubernetes_cluster.training.health_state != "healthy"
 }
 
 # An upgrade's progress, or null when none is running. try() gives null when
 # there's no operation.
 output "upgrade" {
+  description = "Cluster upgrade state and its reported progress."
   value = data.k0rdent_kubernetes_cluster.training.upgrade_target_version_id == null ? null : {
     target        = data.k0rdent_kubernetes_cluster.training.upgrade_target_version_id
     stage         = try(data.k0rdent_kubernetes_cluster.training.operation.current_stage, null)
@@ -38,5 +40,6 @@ check "cluster_is_up" {
 
 # The API server URL. For the CA certificate, use the ephemeral kubeconfig.
 output "api_endpoint" {
-  value = data.k0rdent_kubernetes_cluster.training.api_endpoint
+  description = "Kubernetes API address reported by the cluster."
+  value       = data.k0rdent_kubernetes_cluster.training.api_endpoint
 }

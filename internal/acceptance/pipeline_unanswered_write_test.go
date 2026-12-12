@@ -5,9 +5,10 @@ import (
 	"testing"
 )
 
-func TestAccPipelineUnansweredWrite(t *testing.T) {
-	t.Parallel()
-	fakeOnly(t, "the recorder intercepts the first cluster write before it reaches the fake")
+func TestAccPipeline_UnansweredWrite(t *testing.T) { //nolint:paralleltest // real cases take turns holding capacity
+	if !realAPI {
+		t.Parallel()
+	}
 	for _, tc := range []struct {
 		name, method   string
 		answer, resent int
@@ -17,10 +18,20 @@ func TestAccPipelineUnansweredWrite(t *testing.T) {
 		{"patch-503", http.MethodPatch, http.StatusServiceUnavailable, http.StatusOK},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			t.Parallel()
+			if !realAPI {
+				t.Parallel()
+			}
 			p := newPipelineRun(t, tc.name, false)
 			defer p.verifyBackend()
-			uid := p.create(true)
+			workers := 2
+			if realAPI {
+				workers = 1
+				if noReservations() {
+					workers = 0
+				}
+				p.prepareInterruptedWritePools(workers, workers)
+			}
+			uid := p.createInterruptedWriteFixture(workers)
 			p.exerciseUnansweredWrite(uid, tc.method, tc.answer, tc.resent)
 			p.requireCreates(1)
 		})
@@ -54,7 +65,7 @@ func (p *pipelineRun) exerciseUnansweredWrite(uid, method string, answer, resent
 func (p *pipelineRun) withUnansweredWrite(want []pipelineRequest, apply func()) {
 	p.t.Helper()
 	start := p.recorder.mark()
-	disarm := p.recorder.interceptWrite(want[0].method, want[0].path, want[0].status)
+	disarm := p.recorder.interceptWrite(p.t, want[0].method, want[0].path, want[0].status)
 	defer disarm()
 	// Keep the ordered evidence even if the saved apply fails before convergence.
 	defer p.requireWrites(start, "unanswered write sequence", want...)

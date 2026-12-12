@@ -12,7 +12,7 @@ import (
 // plan after it replaces the cluster. A plan that also renames the cluster
 // still ends with a result that matches it, and one that stops naming a pool
 // waits out the failure window once.
-func TestAccKeptCreateLaterFailedConverges(t *testing.T) {
+func TestAccCluster_KeptCreateLaterFailedConverges(t *testing.T) {
 	t.Parallel()
 	for _, change := range []string{"same", "renamed", "narrowed"} {
 		t.Run(change, func(t *testing.T) {
@@ -44,6 +44,7 @@ func TestAccKeptCreateLaterFailedConverges(t *testing.T) {
 			config := createOutcomeConfig(name, display, keepCreate+activeClusterPostcondition)
 			if change == "narrowed" {
 				config = strings.Replace(config, "    \"control-plane\" = { node_count = 1 }\n", "", 1)
+				config = strings.Replace(config, `"`+accWorkerPool+`"   =`, `"`+accWorkerPool+`" =`, 1)
 			}
 			c.write(config)
 			out, code = c.runCode("plan", "-out=wait.tfplan")

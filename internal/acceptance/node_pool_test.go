@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"testing"
@@ -19,7 +20,7 @@ import (
 
 // Leaving `node_pool` out reads every pool the platform created into state,
 // and the next plan has to accept that rather than propose an update.
-func TestAccClusterWithoutNodePoolPlansEmpty(t *testing.T) {
+func TestAccCluster_WithoutNodePoolPlansEmpty(t *testing.T) {
 	fakeOnly(t, "it checks the pools and node count of the fake's cluster type")
 	t.Parallel()
 	const name = "acc-no-pool"
@@ -39,9 +40,9 @@ resource %q "test" {
 					plancheck.ExpectEmptyPlan(),
 				}},
 				Check: resource.ComposeAggregateTestCheckFunc(
-					resource.TestCheckResourceAttr(clusterAddr, "node_pool."+accWorkerPool+".node_count", "2"),
-					resource.TestCheckResourceAttr(clusterAddr, "node_pool.control-plane.node_count", "1"),
-					resource.TestCheckResourceAttr(clusterAddr, "node_count", "3"),
+					recordTestCheckResourceAttr(clusterAddr, "node_pool."+accWorkerPool+".node_count", "2"),
+					recordTestCheckResourceAttr(clusterAddr, "node_pool.control-plane.node_count", "1"),
+					recordTestCheckResourceAttr(clusterAddr, "node_count", "3"),
 				),
 			},
 			{Config: config, PlanOnly: true},
@@ -51,9 +52,39 @@ resource %q "test" {
 	})
 }
 
+func TestAccCluster_EmptyPoolScaleWarnsAndRefusesBeforeWrite(t *testing.T) {
+	fakeOnly(t, countsServed)
+	t.Parallel()
+	f := emptyPoolFixtureFor(t, "acc-scale-from-zero-guard")
+	f.cli.addEnv("K0RDENT_API_VERSION", "v1.3.1-rc.4")
+	f.write(0)
+	appliesSaved(t, f.cli, "create", []string{"create"})
+	uid := assertCreateOutcome(t, f.cli, f.name, "active", false)
+	f.display = "change while growing"
+	want := f.write(2)
+	want[f.grow] = 0
+	sentNothing := clusterWrites(t, f.path)
+	trace := filepath.Join(f.cli.dir, "empty-pool-platform.log")
+	f.cli.addEnv("TF_LOG_PROVIDER", "TRACE")
+	f.cli.addEnv("TF_LOG_PATH", trace)
+	assertEmptyPoolRefusal(t, f, func(step string) {
+		sentNothing(step)
+		if writes := tracedClusterWrites(t, trace, f.path); len(writes) != 0 {
+			t.Fatalf("%s sent cluster writes: %v", step, writes)
+		}
+	})
+	assertClusterInstance(t, f.cli, uid, "active", false)
+	platformPoolsAre(t, f.path, want)
+	f.others["cpu-workers"] = 2
+	want = f.write(0)
+	appliesSaved(t, f.cli, "grow the nonempty companion", []string{"update"})
+	platformPoolsAre(t, f.path, want)
+	destroyEmptyPoolFixture(t, f)
+}
+
 // A configured pool scaled behind Terraform's back is drift, and the plan has
 // to say so.
-func TestAccClusterConfiguredPoolDriftShows(t *testing.T) {
+func TestAccCluster_ConfiguredPoolDriftShows(t *testing.T) {
 	t.Parallel()
 	const name = "acc-pool-drift"
 	start := poolStart(2)
@@ -71,7 +102,7 @@ func TestAccClusterConfiguredPoolDriftShows(t *testing.T) {
 		},
 		{
 			Config: clusterConfig(name, start),
-			Check:  resource.TestCheckResourceAttr(clusterAddr, "node_pool."+accWorkerPool+".node_count", strconv.Itoa(start)),
+			Check:  recordTestCheckResourceAttr(clusterAddr, "node_pool."+accWorkerPool+".node_count", strconv.Itoa(start)),
 		},
 	}
 	if noReservations() {

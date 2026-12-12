@@ -37,7 +37,7 @@ Some features need a minimum Terraform version, from its changelog:
 | --- | --- | --- |
 | 0.x | Not decided | **Open** |
 
-- The provider is built against API contract **v1.3.1-rc.2**. The client is
+- The provider is built against API contract **v1.3.1-rc.4**. The client is
   generated from it into `internal/k0rdent` and committed, so every build uses
   the same client.
 - CI checks that the fake the tests run against was last compared with the

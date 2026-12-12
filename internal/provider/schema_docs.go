@@ -334,15 +334,18 @@ func describeTimeouts(blocks reflect.Value) {
 	if !block.IsValid() {
 		return
 	}
+	hardware, hasHardwareTimeouts := block.Interface().(hardwareTimeoutBlock)
+	if hasHardwareTimeouts {
+		block = reflect.ValueOf(hardware.Block)
+	}
 	attrs := block.FieldByName("Attributes")
-	long := false
 	for it := attrs.MapRange(); it.Next(); {
-		if describeTimeout(it.Key().String(), attrs, it.Key(), concrete(it.Value())) {
-			long = true
-		}
+		name := it.Key().String()
+		long := hasHardwareTimeouts && (name == nameCreate || name == nameDelete)
+		describeTimeout(name, attrs, it.Key(), concrete(it.Value()), long)
 	}
 	which := "Each operation left out defaults"
-	if long {
+	if hasHardwareTimeouts {
 		which = "Left out, `create` and `delete` default to `" + shortDuration(DefaultLongOperationTimeout) +
 			"` and every other operation"
 	}
@@ -354,11 +357,10 @@ func describeTimeouts(blocks reflect.Value) {
 	blocks.SetMapIndex(reflect.ValueOf(nameTimeouts), out)
 }
 
-func describeTimeout(name string, attrs, key, attr reflect.Value) bool {
+func describeTimeout(name string, attrs, key, attr reflect.Value, long bool) {
 	out := reflect.New(attr.Type()).Elem()
 	out.Set(attr)
 	field := out.FieldByName("MarkdownDescription")
-	long := field.String() == longTimeoutMarker
 	sentence := "Left out, it defaults to the provider's `operation_timeout`, which is `" +
 		shortDuration(DefaultOperationTimeout) + "` unless the provider block or `" +
 		EnvVar(envOperationTimeout) + descOperationTimeoutSetSuffix
@@ -369,7 +371,6 @@ func describeTimeout(name string, attrs, key, attr reflect.Value) bool {
 	// The library accepts negative durations, which withTimeout would treat as the default.
 	out.FieldByName("Validators").Set(reflect.ValueOf([]validator.String{positiveDuration}))
 	attrs.SetMapIndex(key, out)
-	return long
 }
 
 func longTimeoutDefaultSentence() string {
@@ -378,23 +379,11 @@ func longTimeoutDefaultSentence() string {
 		EnvVar(envOperationTimeout) + descOperationTimeoutSetSuffix
 }
 
-const longTimeoutMarker = "default: long"
+type hardwareTimeoutBlock struct{ schema.Block }
 
 // Building or freeing hardware can outlast the default operation timeout.
 func hardwareTimeouts(ctx context.Context) schema.Block {
-	block, ok := timeouts.Block(ctx, timeouts.Opts{Create: true, Update: true, Delete: true}).(schema.SingleNestedBlock)
-	if !ok {
-		panic("timeouts.Block is no longer a SingleNestedBlock")
-	}
-	for _, op := range []string{nameCreate, nameDelete} {
-		a, ok := block.Attributes[op].(schema.StringAttribute)
-		if !ok {
-			panic("the " + op + " timeout is no longer a StringAttribute")
-		}
-		a.MarkdownDescription = longTimeoutMarker
-		block.Attributes[op] = a
-	}
-	return block
+	return hardwareTimeoutBlock{timeouts.Block(ctx, timeouts.Opts{Create: true, Update: true, Delete: true})}
 }
 
 // Use 30m rather than Go's 30m0s.

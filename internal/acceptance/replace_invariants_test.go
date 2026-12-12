@@ -13,6 +13,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/hashicorp/hcl/v2/hclwrite"
 	"github.com/hashicorp/terraform-plugin-testing/helper/resource"
 	"github.com/hashicorp/terraform-plugin-testing/plancheck"
 	"github.com/hashicorp/terraform-plugin-testing/terraform"
@@ -94,7 +95,7 @@ func (b block) render(typ, address string) string {
 		fmt.Fprintf(&s, "  %s\n", b[k])
 	}
 	s.WriteString("}\n")
-	return s.String()
+	return string(hclwrite.Format([]byte(s.String())))
 }
 
 // set is a change that writes one line.
@@ -424,7 +425,7 @@ import {
 		steps := []resource.TestStep{k.importOutside(t, name, base, "failed")}
 		if start == failedKept {
 			// The import records on_failed as null, so an apply records
-			// keep, sending nothing (TestAccAFailedClusterKeptPlansNothing).
+			// keep, sending nothing (TestAccCluster_FailedClusterKeptPlansNothing).
 			base = base.with("on_failed", `on_failed = "keep"`)
 			steps = append(steps, resource.TestStep{Config: made(base)})
 		}

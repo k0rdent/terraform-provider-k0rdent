@@ -386,12 +386,16 @@ func relatedLinks(page string, registered map[string]docSurface) []relatedLink {
 	return out
 }
 
-// PageSections returns Timeouts and Related Markdown by page path, without the .md suffix.
+// PageSections returns supplemental Markdown by page path, without the .md suffix.
 func PageSections(ctx context.Context) map[string]string {
 	registered := registeredDocPages(ctx)
 	out := make(map[string]string, len(registered))
 	for page, s := range registered {
 		var b strings.Builder
+		if page == "resources/"+clusterResourceSuffix {
+			b.WriteString("## Known platform limitations\n\n")
+			b.WriteString("API v1.3.1-rc.2 through v1.3.1-rc.4 can omit a worker pool created with `node_count = 0`. Set `K0RDENT_API_VERSION` to the deployed API version supplied by your platform operator. With an affected version set, Terraform warns at plan and refuses the scale at apply before changing the cluster. Set a positive count when creating the cluster, or recreate the pool with a positive count.\n\n")
+		}
 		b.WriteString(timeoutsSection(s))
 		if links := relatedLinks(page, registered); len(links) > 0 {
 			if b.Len() > 0 {

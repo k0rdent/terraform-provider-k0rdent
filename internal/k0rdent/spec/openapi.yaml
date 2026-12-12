@@ -860,6 +860,24 @@ paths:
         Returns the current cluster snapshot with in-flight targets in
         `nodePools[].targetNodeCount`. Poll `GET .../clusters/{id}` or the
         status stream until `targetNodeCount` is cleared.
+
+        A scale-up succeeds only once every new node has joined the cluster and
+        the cluster reports ready; one that could not list the pools' nodes before
+        it resized them succeeds once the cluster reports ready.
+        A scale-up whose new nodes have not all joined when it times out or is
+        cancelled removes the ones that did not join, returns their servers to the
+        available pool, and leaves the cluster `active`
+        with each pool's `nodeCount` at the nodes it kept. Its `operation.status`
+        reads `failed` with `reason` `TIMEOUT` (or `cancelled` with `CANCELLED`);
+        the cluster's `stateReason` is `TIMEOUT` after a timeout and omitted after
+        a cancel, and `stateMessage` gives the joined and requested counts. A
+        scale-up whose new nodes all joined but whose cluster did not report ready
+        in time ends the same way with nothing removed. Scale up again
+        to retry. The cluster is left `failed` when that cleanup cannot complete,
+        on a timeout or cancel of a scale-up that could not list the pools'
+        nodes before it resized them, and on a cancel that arrives after every new
+        node joined and the cluster reported ready, while the scale finishes its
+        last steps (`stateReason` `CANCELLED`, as for any other cancelled run).
       tags:
         - clusters
       x-visibility:
@@ -993,10 +1011,11 @@ paths:
         treated as a secret.
 
         The token is short-lived (the identity provider's access-token lifetime,
-        typically ~15 minutes) and does not refresh: the returned file is a static
-        kubeconfig, not one wired to an exec credential plugin. Call this endpoint
-        again to get a working one. Because the body is a bearer credential it is
-        returned with `Cache-Control: no-store`; do not cache or share it.
+        typically ~15 minutes) and does not refresh. Call this endpoint again to
+        get a working one, or use `GET .../clusters/{clusterId}/kubeconfig/exec`
+        for a kubeconfig that renews its own access. Because the body is a bearer
+        credential it is returned with `Cache-Control: no-store`; do not cache or
+        share it.
 
         Returns `404` when the cluster has no kubeconfig yet — one is created
         automatically when a cluster becomes active, so this is a transient state
@@ -1008,7 +1027,9 @@ paths:
 
         A caller whose access comes from platform-scope roles and who holds no role
         in the cluster's organization or project gets `403`: provider-side roles
-        alone do not grant access to a tenant cluster.
+        alone do not grant access to a tenant cluster. A suspended user, or a
+        cluster whose organization is suspended, being deleted or disabled, also
+        gets `403`.
 
         `503` means the platform could not check membership or mint a token, not
         that access was refused. That includes a request for which the platform
@@ -1022,11 +1043,20 @@ paths:
         - public
       responses:
         '200':
-          description: Kubeconfig body
-          content:
-            application/yaml:
+          description: |
+            The kubeconfig file, in YAML. Save it or pass it to `kubectl` or a
+            Kubernetes client as it is; it is not meant to be read field by field.
+          headers:
+            Content-Disposition:
+              description: Always `attachment`, with a suggested file name.
               schema:
                 type: string
+              example: attachment; filename="my-cluster-kubeconfig.yaml"
+          content:
+            application/octet-stream:
+              schema:
+                type: string
+                format: binary
         '401':
           $ref: '#/components/responses/Unauthorized'
         '403':
@@ -1154,8 +1184,16 @@ paths:
         normally settles `active` with its node counts unchanged, `operation.status`
         `cancelled`, `operation.reason` `CANCELLED` and no `stateReason`; when that
         outcome cannot be confirmed, it settles `failed` with `stateReason`
-        `CANCELLED` instead. A run that completes before the stop takes effect
-        settles `active` with `operation.status` `succeeded`. Wait for a settled
+        `CANCELLED` instead. A scale-up stopped after it resized the cluster, while
+        it waits for its new nodes to join and the cluster to report ready,
+        removes the new nodes that had not joined and settles `active` at the size
+        that joined, with `operation.status` `cancelled`, `operation.reason`
+        `CANCELLED` and no `stateReason`; it is left `failed` when that cleanup
+        cannot complete. One stopped after its new nodes joined and the cluster
+        reported ready, while it finishes its last steps, settles the usual way. A run that completes before the stop takes effect
+        settles `active` with `operation.status` `succeeded`, or, for a scale-up
+        that timed out first, `active` at the size that joined with
+        `operation.status` `failed` and `reason` `TIMEOUT`. Wait for a settled
         state before deleting; a `DELETE` issued while the cluster is still
         cancelling is refused with `409`.
 
@@ -1203,9 +1241,11 @@ paths:
             (`creating` or `updating`) with `operation.status` `cancelling`. Poll
             the cluster until it settles: normally `failed` with `operation.status`
             `cancelled`; normally `active` with `operation.status` `cancelled` for
-            a scale stopped before it changed the cluster; or `active` with
+            a scale stopped before it changed the cluster, or for a scale-up whose
+            new nodes that had not joined were removed; or `active` with
             `operation.status` `succeeded` if the run completed before the stop took
-            effect.
+            effect (`failed` with `reason` `TIMEOUT` if it was a scale-up that timed
+            out first).
           content:
             application/json:
               schema:
@@ -1214,8 +1254,9 @@ paths:
           description: |
             Returned when retrying a cancel that already succeeded — the same
             `executionId` on a cluster that has since settled with
-            `operation.status` `cancelled`, whether `failed` or, after a scale
-            stopped before it changed the cluster, `active`. The settled cluster is
+            `operation.status` `cancelled`, whether `failed` or `active` (after a
+            scale stopped before it changed the cluster, or a scale-up whose new
+            nodes that had not joined were removed). The settled cluster is
             returned, so the operation is idempotent.
           content:
             application/json:
@@ -5787,7 +5828,10 @@ paths:
         and the creating user's current roles within the key's scope. An
         organization- or project-scoped key's token carries only that
         organization or project and no platform roles; a project-scoped
-        key's token also carries no organization-level roles.
+        key's token also carries no organization-level roles, but carries on
+        its project the user's organization roles that apply to every project
+        (roles that grant only compute permissions, apart from the
+        self-service permissions every role carries).
 
         **client_credentials** — Service account authentication. The
         caller presents a client_id and client_secret pair. Effective
@@ -5807,6 +5851,49 @@ paths:
         access token limited to one organization or project, to a subset of
         roles, or both (see `ScopeNarrowing`). Asking for an organization,
         project or role the credential does not hold returns `403`.
+
+        While kubelogin support is on, failed `api_key` and `client_credentials`
+        verifications from one address are limited: after 30 a minute (by
+        default, per auth replica) those grants answer `429` with `Retry-After`
+        until the minute passes. Successful requests are not counted.
+
+        **kubelogin** (`alpha`). While kubelogin support is on, this endpoint
+        also serves the `kubelogin` credential plugin over the form encoding:
+        the `authorization_code` and `refresh_token` grants with
+        `client_id=k0rdent-kubelogin`, and every form-encoded
+        `client_credentials` grant. Each access token it returns is a
+        workload-cluster token, audience `k8s-oidc`, narrowed to one
+        organization and project and valid for 900 seconds by default (the
+        identity provider's token lifetime); it is meant for
+        workload clusters, not the platform API, and no `id_token` is returned.
+
+        - `authorization_code` redeems a code from the authorization endpoint
+          with the PKCE verifier. A code works once; presenting an already
+          redeemed code with a valid verifier ends the session it produced.
+          Returns a refresh token of the form `<session id>.<secret>`.
+        - `refresh_token` rotates that refresh token. The previous one is
+          accepted once more for 60 seconds after a rotation, for a response
+          lost on the way; after that, presenting it ends the session. By
+          default a session ends after 60 minutes without a refresh, or 10 hours
+          after the browser login, and kubelogin then opens the browser again.
+        - `client_credentials` is for machines. A service account presents its
+          client id and secret; an API key presents
+          `client_id=k0r-api-key:<keyId>` and the key as the secret. `scope`
+          names the organization and project as `k0r.org:<slug>
+          k0r.project:<slug>`. No refresh token is returned.
+
+        Every kubelogin grant re-checks that the principal is active, that its
+        organization is not suspended, and that it still holds the permission
+        the kubeconfig download requires on the project, so withdrawn access
+        stops within one access-token lifetime. Errors are RFC 6749 section 5.2
+        objects with generic descriptions, as for the rest of the form encoding,
+        plus `invalid_scope`. A transient failure answers `503`
+        `temporarily_unavailable` with `Retry-After`, an unexpected one `500`
+        `server_error`, and repeated failed refreshes of one session, or failed
+        `client_credentials` verifications, answer `429` with `Retry-After`.
+        While kubelogin support is off, a form-encoded `client_credentials`
+        grant answers `unsupported_grant_type`, and kubelogin's other requests
+        are answered as from an unknown client.
       tags:
         - token
       x-visibility:
@@ -5831,6 +5918,48 @@ paths:
                 - $ref: '#/components/schemas/ApiKeyGrant'
                 - $ref: '#/components/schemas/ClientCredentialsGrant'
                 - $ref: '#/components/schemas/RefreshTokenGrant'
+          application/x-www-form-urlencoded:
+            schema:
+              type: object
+              required:
+                - grant_type
+              properties:
+                grant_type:
+                  type: string
+                  enum:
+                    - authorization_code
+                    - refresh_token
+                    - client_credentials
+                code:
+                  type: string
+                  description: >-
+                    The authorization code delivered to the client's redirect URI. Required for the `authorization_code` grant.
+                refresh_token:
+                  type: string
+                  description: >-
+                    Required for the `refresh_token` grant, and required in the BODY — this encoding does not read the `k0r_refresh_token` cookie.
+                redirect_uri:
+                  type: string
+                  format: uri
+                  description: >-
+                    Required for the `authorization_code` grant. Must match the value the authorization request used, per RFC 6749 section 4.1.3. A mismatch is refused and leaves the code redeemable by its rightful holder.
+                client_id:
+                  type: string
+                  description: >-
+                    The client redeeming the code. May instead be supplied as the username of HTTP Basic authentication. Sending it in both places is allowed only while both name the same client.
+                client_secret:
+                  type: string
+                  format: password
+                  description: >-
+                    The client's registered secret. May instead be supplied as the password of HTTP Basic authentication, which RFC 6749 section 2.3.1 prefers. Sending it in both places is refused.
+                code_verifier:
+                  type: string
+                  description: >-
+                    The secret behind the `code_challenge` the authorization request carried. Required when that request carried one, and refused when it did not. A mismatch is rejected and leaves the code redeemable by its rightful holder.
+                scope:
+                  type: string
+                  description: >-
+                    kubelogin's `client_credentials` grant only: `k0r.org:<organization slug> k0r.project:<project slug>`.
       responses:
         '200':
           description: Token successfully minted.
@@ -5840,10 +5969,11 @@ paths:
                 Sets the httpOnly, Secure, SameSite `k0r_refresh_token` cookie —
                 scoped to this endpoint's path — carrying the issued/rotated refresh
                 token, keeping it out of the URL. Set only on the `refresh_token`
-                grant; when that refresh was sourced from the cookie, the rotated
-                token is delivered via this header only and omitted from the
-                response body. Not set for machine grants (`client_credentials`,
-                `api_key`), which have no refresh token.
+                grant over the JSON encoding; when that refresh was sourced from
+                the cookie, the rotated token is delivered via this header only and
+                omitted from the response body. Not set for machine grants
+                (`client_credentials`, `api_key`), which have no refresh token, and
+                not set for any form-encoded request.
               schema:
                 type: string
           content:
@@ -5858,6 +5988,8 @@ paths:
           $ref: '#/components/responses/Forbidden'
         '413':
           $ref: '#/components/responses/PayloadTooLarge'
+        '415':
+          $ref: '#/components/responses/UnsupportedMediaType'
         '429':
           $ref: '#/components/responses/TooManyRequests'
         '500':
@@ -6881,6 +7013,8 @@ components:
             other actions refused (409) meanwhile. If that roll fails, the cluster
             turns `failed` and can be deleted; the platform's retry returns it to
             `active`. **Not yet applied:** declared ahead of its implementation.
+
+            A scale-up whose new nodes had not all joined when it timed out or was cancelled returns the cluster to `active` at the size that joined, with `stateMessage` set and, after a timeout, `stateReason` `TIMEOUT`; so does one whose new nodes all joined but whose cluster did not report ready in time, at the requested size.
         stateMessage:
           type: string
           readOnly: true
@@ -6889,7 +7023,7 @@ components:
           allOf:
             - $ref: '#/components/schemas/StateReason'
           readOnly: true
-          description: Stable machine-readable form of the failure that put the cluster in `failed`; carried by failures recorded from this release onward, omitted otherwise.
+          description: Stable machine-readable form of the failure that put the cluster in `failed`, also set to `TIMEOUT` on a cluster that settled back to `active` after a scale-up timed out with some new nodes not joined or with the cluster not ready (omitted when such a scale-up was cancelled, whose reason is on its operation); carried by failures recorded from this release onward, omitted otherwise.
         runtime:
           allOf:
             - $ref: '#/components/schemas/ClusterRuntime'
@@ -7790,6 +7924,20 @@ components:
             interface holding the IPv4 default route. `interface` is
             structurally invariant after creation; `legacyAddressDetection`
             may change in a new version.
+        networkOperatorProfile:
+          type: string
+          minLength: 1
+          maxLength: 253
+          description: |
+            Name of the network operator profile that clusters of this type run:
+            the configuration of the NVIDIA Network Operator for the cluster's
+            east-west network. A cluster created from this version gets a network
+            operator configuration that names the profile, and a cluster upgraded
+            to a version that names a profile has its configuration set to it once
+            the upgrade's configuration change is applied (a version that clears it
+            removes the configuration). Absent when clusters of this type run none.
+            A new version may change or clear it.
+          example: spectrumx-b300-1plane-nno-26-7-v1
         controlPlane:
           type: object
           description: Control-plane topology and configuration.
@@ -13853,11 +14001,18 @@ components:
             failed. A cluster scale cancelled before it changed the cluster is the
             exception: the cluster normally returns to `active`, keeping its node
             counts, and the operation reads `cancelled` with `reason` `CANCELLED`.
+            Likewise a cluster scale-up whose new nodes had not all joined when it
+            timed out or was cancelled: the nodes that did not join are removed and
+            the cluster returns to `active` at the size that joined, while the
+            operation reads `failed` with `reason` `TIMEOUT` (or `cancelled` with
+            `CANCELLED`). The same holds, with nothing removed, when every new node
+            joined but the cluster did not report ready in time.
 
             `cancelling` is a still-running operation for which a cancel has been
             requested: the resource stays in its transitional `state` until the
             operation settles, at which point this becomes `cancelled`, or
-            `succeeded` if the run completed before the cancel took effect.
+            `succeeded` if the run completed before the cancel took effect (`failed`
+            with `reason` `TIMEOUT` for a cluster scale-up that timed out first).
 
             Not a stop condition for a poller: a resource force-failed by the
             watchdog can still converge afterwards, moving this back to
@@ -16542,6 +16697,16 @@ components:
             browser/cookie-sourced refresh the rotated token is delivered via the
             k0r_refresh_token Set-Cookie header and omitted from this body;
             body-sourced (non-browser) callers receive it here.
+        id_token:
+          type: string
+          description: |
+            OpenID Connect ID token, a signed JWT asserting who signed in.
+            Returned only for the `authorization_code` grant; absent from the
+            response for every other grant, which do not request it.
+
+            It carries NO `nonce` claim, because the authorization endpoint refuses
+            that parameter — see `nonce` there for why. A client must therefore not
+            require one.
     UpgradeClusterRequest:
       type: object
       description: |
@@ -17426,6 +17591,16 @@ components:
             $ref: '#/components/schemas/Error'
     UnprocessableEntity:
       description: Unprocessable entity (validation or invalid state)
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+    UnsupportedMediaType:
+      description: |
+        The request Content-Type is not `application/json`. Every POST, PUT, and
+        PATCH on this service is gated by the `RequireJSON` middleware, which rejects
+        a missing or non-JSON Content-Type before the handler runs. The response
+        carries the standard error envelope.
       content:
         application/json:
           schema:

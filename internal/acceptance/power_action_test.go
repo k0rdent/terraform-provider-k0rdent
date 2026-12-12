@@ -89,7 +89,7 @@ func checkPowerSent(verb string, n int) resource.TestCheckFunc {
 // One power action is sent and accepted, and a second on the same machine
 // inside the platform's guard interval fails with the wait, sending nothing
 // more: the provider never sends a power action again on its own.
-func TestAccPowerActionIsSentOnceAndRefusedInFlight(t *testing.T) {
+func TestAccPowerAction_IsSentOnceAndRefusedInFlight(t *testing.T) {
 	fakeOnly(t, countsServed)
 	t.Parallel()
 	skipUnderOpenTofu(t, openTofuHasNoActions)
@@ -105,7 +105,7 @@ func TestAccPowerActionIsSentOnceAndRefusedInFlight(t *testing.T) {
 					checkPowerSent("powerCycle", 1),
 					// The 202 is all the action waits for: the host reads as
 					// it did, and no failure is known.
-					resource.TestCheckResourceAttr("data."+instancesType+".group", "instances.0.state", "running"),
+					recordTestCheckResourceAttr("data."+instancesType+".group", "instances.0.state", "running"),
 				),
 			},
 			{
@@ -130,7 +130,7 @@ func TestAccPowerActionIsSentOnceAndRefusedInFlight(t *testing.T) {
 // `last_power_action_error`, which the instance data sources read, while the
 // action itself succeeded. The data source reads the host before the action
 // is sent, so it's the next refresh that sees it.
-func TestAccPowerActionFailureShowsOnTheInstance(t *testing.T) {
+func TestAccPowerAction_FailureShowsOnTheInstance(t *testing.T) {
 	fakeOnly(t, countsServed)
 	t.Parallel()
 	skipUnderOpenTofu(t, openTofuHasNoActions)

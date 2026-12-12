@@ -1267,11 +1267,11 @@ func TestAScaleIsReportedCancelledOnlyWhenItsOperationWas(t *testing.T) {
 		{"another operation cancelled", settled("scale-2", k0rdent.OperationStatusCancelled), false},
 	} {
 		var diags diag.Diagnostics
-		addScaleCancelledError(&diags, "scale-1", body, tc.after)
+		addScaleOutcomeError(&diags, "scale-1", body, tc.after)
 		if diags.HasError() != tc.cancelled {
 			t.Errorf("%s: reported cancelled %v, want %v: %v", tc.name, diags.HasError(), tc.cancelled, diags)
 		}
-		if tc.cancelled && !strings.Contains(diags[0].Detail(), "still has 2 node(s) in `workers`, not 3") {
+		if tc.cancelled && !strings.Contains(diags[0].Detail(), "2 node(s) in `workers` (requested 3)") {
 			t.Errorf("%s: %s", tc.name, diags[0].Detail())
 		}
 	}

@@ -18,7 +18,7 @@ import (
 	"fmt"
 	"io"
 	"log"
-	"math/big"
+	"math"
 	"net"
 	"net/http"
 	"net/http/httputil"
@@ -272,7 +272,7 @@ func decodeAPIStatus(b []byte) (apiStatus, bool) {
 		}
 		return true
 	})
-	return s, ok && eachProtobufField(raw, func(num protowire.Number, v []byte, n uint64) bool {
+	ok = ok && eachProtobufField(raw, func(num protowire.Number, v []byte, n uint64) bool {
 		switch num {
 		case 2:
 			s.Status = string(v)
@@ -281,10 +281,24 @@ func decodeAPIStatus(b []byte) (apiStatus, bool) {
 		case 4:
 			s.Reason = string(v)
 		case 6:
-			s.Code = int64(int32(n))
+			var valid bool
+			s.Code, valid = protobufStatusCode(n)
+			return valid
 		}
 		return true
 	})
+	return s, ok
+}
+
+// Protobuf sign-extends negative int32 values before encoding them as varints.
+func protobufStatusCode(n uint64) (int64, bool) {
+	if n <= math.MaxInt32 {
+		return int64(n), true
+	}
+	if complement := ^n; complement <= math.MaxInt32 {
+		return -1 - int64(complement), true
+	}
+	return 0, false
 }
 
 func eachProtobufField(b []byte, f func(num protowire.Number, v []byte, n uint64) bool) bool {
@@ -539,7 +553,6 @@ func relayCertificates() (string, tls.Certificate, error) {
 		return "", tls.Certificate{}, err
 	}
 	ca := &x509.Certificate{
-		SerialNumber:          relaySerial(),
 		Subject:               pkix.Name{CommonName: "k0rdent kubeconfig relay CA"},
 		NotBefore:             now.Add(-time.Minute),
 		NotAfter:              now.Add(7 * 24 * time.Hour),
@@ -561,13 +574,12 @@ func relayCertificates() (string, tls.Certificate, error) {
 		return "", tls.Certificate{}, err
 	}
 	leaf := &x509.Certificate{
-		SerialNumber: relaySerial(),
-		Subject:      pkix.Name{CommonName: "127.0.0.1"},
-		NotBefore:    now.Add(-time.Minute),
-		NotAfter:     now.Add(7 * 24 * time.Hour),
-		IPAddresses:  []net.IP{net.IPv4(127, 0, 0, 1)},
-		KeyUsage:     x509.KeyUsageDigitalSignature,
-		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+		Subject:     pkix.Name{CommonName: "127.0.0.1"},
+		NotBefore:   now.Add(-time.Minute),
+		NotAfter:    now.Add(7 * 24 * time.Hour),
+		IPAddresses: []net.IP{net.IPv4(127, 0, 0, 1)},
+		KeyUsage:    x509.KeyUsageDigitalSignature,
+		ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
 	}
 	leafDER, err := x509.CreateCertificate(rand.Reader, leaf, caCert, &key.PublicKey, caKey)
 	if err != nil {
@@ -575,14 +587,6 @@ func relayCertificates() (string, tls.Certificate, error) {
 	}
 	caPEM := string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: caDER}))
 	return caPEM, tls.Certificate{Certificate: [][]byte{leafDER}, PrivateKey: key}, nil
-}
-
-func relaySerial() *big.Int {
-	n, err := rand.Int(rand.Reader, new(big.Int).Lsh(big.NewInt(1), 127))
-	if err != nil {
-		return big.NewInt(time.Now().UnixNano())
-	}
-	return n
 }
 
 type relayRegistry struct {

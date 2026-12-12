@@ -9,198 +9,235 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
+	"io/fs"
 	"os"
-	"path/filepath"
+	"os/exec"
 	"regexp"
 	"slices"
 	"strings"
 
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/cliout"
-	"github.com/k0rdent/terraform-provider-k0rdent/internal/quiet"
 )
 
 const providerName = "terraform-provider-k0rdent"
 
-var releasePlatforms = []string{"darwin_amd64", "darwin_arm64", "linux_amd64", "linux_arm64", "windows_amd64"}
+type releasePlatform struct {
+	name, binarySuffix string
+}
+
+var releasePlatforms = []releasePlatform{
+	{name: "darwin_amd64"},
+	{name: "darwin_arm64"},
+	{name: "linux_amd64"},
+	{name: "linux_arm64"},
+	{name: "windows_amd64", binarySuffix: ".exe"},
+}
 
 func validateArtifacts(root, dir string, e env, stdout *cliout.Writer) error {
-	if info, err := os.Stat(dir); err != nil || !info.IsDir() {
+	dist, err := os.OpenRoot(dir)
+	if err != nil {
 		return fmt.Errorf("%s does not exist", dir)
 	}
+	defer func() { _ = dist.Close() }()
 	requireSignature := cmp.Or(e["REQUIRE_SIGNATURE"], "true")
-	if requireSignature != "true" && requireSignature != "false" {
+	if !slices.Contains([]string{"true", "false"}, requireSignature) {
 		return errors.New("REQUIRE_SIGNATURE must be true or false")
 	}
 
-	version, expected, err := verifyArchives(dir)
+	version, expected, err := verifyArchives(dist)
 	if err != nil {
 		return err
 	}
 	if want := e["EXPECTED_VERSION"]; want != "" && version != want {
 		return fmt.Errorf("archives have version %s, expected %s", version, want)
 	}
-	checksums, err := verifyReleaseFiles(root, dir, version, expected, stdout)
+	checksums, data, err := verifyReleaseFiles(root, dist, version, expected, stdout)
 	if err != nil {
 		return err
 	}
 	if requireSignature == "true" {
-		if err := verifyReleaseSignature(dir, checksums, e); err != nil {
-			return err
-		}
+		err = verifyReleaseSignature(dist, checksums, data, e)
+	}
+	if err != nil {
+		return err
 	}
 	stdout.Printf("release artifact validation: verified %d archives, %s, and signature requirement=%s\n", len(releasePlatforms), checksums, requireSignature)
 	return nil
 }
 
-func verifyArchives(dir string) (string, []string, error) {
-	archives, err := filepath.Glob(filepath.Join(dir, providerName+"_*.zip"))
+func verifyArchives(dist *os.Root) (string, []string, error) {
+	archives, err := fs.Glob(dist.FS(), providerName+"_*.zip")
 	if err != nil {
 		return "", nil, err
 	}
 	if len(archives) != len(releasePlatforms) {
-		names := make([]string, len(archives))
-		for i, a := range archives {
-			names[i] = "  " + filepath.Base(a)
-		}
-		return "", nil, fmt.Errorf("expected %d provider archives, found %d\n%s", len(releasePlatforms), len(archives), strings.Join(names, "\n"))
+		return "", nil, fmt.Errorf("expected %d provider archives, found %d\n  %s", len(releasePlatforms), len(archives), strings.Join(archives, "\n  "))
 	}
 
 	var version string
 	var expected []string
 	for _, platform := range releasePlatforms {
-		archive, v, err := platformArchive(archives, platform)
+		name, resolved, err := verifyPlatformArchive(dist, archives, platform, version)
 		if err != nil {
 			return "", nil, err
 		}
-		name := filepath.Base(archive)
-		version = cmp.Or(version, v)
-		if version != v {
-			return "", nil, fmt.Errorf("%s has version %s, expected %s", name, v, version)
-		}
-		sbom := name + ".sbom.json"
-		if err := verifyPlatformFiles(dir, archive, sbom, platform, version); err != nil {
-			return "", nil, err
-		}
-		expected = append(expected, name, sbom)
+		version = resolved
+		expected = append(expected, name, name+".sbom.json")
 	}
 	return version, expected, nil
 }
 
-func platformArchive(archives []string, platform string) (path, version string, err error) {
-	for _, archive := range archives {
-		candidate := filepath.Base(archive)
-		v, matches := strings.CutSuffix(strings.TrimPrefix(candidate, providerName+"_"), "_"+platform+".zip")
-		if !matches {
-			continue
-		}
-		if path != "" {
-			return "", "", fmt.Errorf("expected one archive for %s", platform)
-		}
-		path, version = archive, v
-	}
-	switch {
-	case path == "":
+func platformArchive(archives []string, platform string) (name, version string, err error) {
+	suffix := "_" + platform + ".zip"
+	matches := slices.DeleteFunc(slices.Clone(archives), func(archive string) bool {
+		return !strings.HasSuffix(strings.TrimPrefix(archive, providerName+"_"), suffix)
+	})
+	if len(matches) != 1 {
 		return "", "", fmt.Errorf("expected one archive for %s", platform)
-	case version == "":
-		return "", "", fmt.Errorf("could not determine version from %s", filepath.Base(path))
-	default:
-		return path, version, nil
 	}
+	name = matches[0]
+	version = strings.TrimSuffix(strings.TrimPrefix(name, providerName+"_"), suffix)
+	if version == "" {
+		return "", "", fmt.Errorf("could not determine version from %s", name)
+	}
+	return name, version, nil
 }
 
-func verifyPlatformFiles(dir, archive, sbom, platform, version string) error {
-	if info, err := os.Stat(filepath.Join(dir, sbom)); err != nil || !info.Mode().IsRegular() {
-		return fmt.Errorf("missing %s", sbom)
+func verifyPlatformArchive(dist *os.Root, archives []string, platform releasePlatform, version string) (string, string, error) {
+	name, resolved, err := platformArchive(archives, platform.name)
+	if err != nil {
+		return "", "", err
 	}
-	return verifyArchive(archive, filepath.Base(archive), platform, version)
+	if expected := cmp.Or(version, resolved); resolved != expected {
+		return "", "", fmt.Errorf("%s has version %s, expected %s", name, resolved, expected)
+	}
+	sbom := name + ".sbom.json"
+	if info, err := dist.Stat(sbom); err != nil || !info.Mode().IsRegular() {
+		return "", "", fmt.Errorf("missing %s", sbom)
+	}
+	binary := providerName + "_v" + resolved + platform.binarySuffix
+	return name, resolved, verifyArchive(dist, name, binary)
 }
 
 var providerBinary = regexp.MustCompile(`^` + regexp.QuoteMeta(providerName) + `_v.+(\.exe)?$`)
 
-func verifyArchive(path, name, platform, version string) error {
-	binary := providerName + "_v" + version
-	if strings.HasPrefix(platform, "windows_") {
-		binary += ".exe"
+func verifyArchive(dist *os.Root, name, binary string) error {
+	archive, err := dist.Open(name)
+	if err != nil {
+		return err
 	}
-	zr, err := zip.OpenReader(path)
+	defer func() { _ = archive.Close() }()
+	info, err := archive.Stat()
+	if err != nil {
+		return err
+	}
+	zr, err := zip.NewReader(archive, info.Size())
 	if err != nil {
 		return fmt.Errorf("%s: %w", name, err)
 	}
-	defer func() { _ = zr.Close() }()
 	var binaries []string
 	for _, f := range zr.File {
 		if providerBinary.MatchString(f.Name) {
 			binaries = append(binaries, f.Name)
 		}
 	}
-	if len(binaries) != 1 || binaries[0] != binary {
+	if !slices.Equal(binaries, []string{binary}) {
 		return fmt.Errorf("%s does not contain %s", name, binary)
 	}
 	return nil
 }
 
-func verifyReleaseFiles(root, dir, version string, expected []string, stdout *cliout.Writer) (string, error) {
+func verifyReleaseFiles(root string, dist *os.Root, version string, expected []string, stdout *cliout.Writer) (string, []byte, error) {
 	manifest := providerName + "_" + version + "_manifest.json"
-	got, err := os.ReadFile(filepath.Join(dir, manifest))                                   //nolint:gosec // a file in the release directory
-	committed, cerr := os.ReadFile(filepath.Join(root, "terraform-registry-manifest.json")) //nolint:gosec // the repository's own file
-	if err != nil || cerr != nil || !bytes.Equal(got, committed) {
-		return "", fmt.Errorf("%s is missing or differs from terraform-registry-manifest.json", manifest)
+	if err := verifyRegistryManifest(root, dist, manifest); err != nil {
+		return "", nil, err
 	}
-	expected = append(expected, manifest)
 
 	checksums := providerName + "_" + version + "_SHA256SUMS"
-	sums, err := filepath.Glob(filepath.Join(dir, providerName+"_*_SHA256SUMS"))
+	sums, err := fs.Glob(dist.FS(), providerName+"_*_SHA256SUMS")
 	if err != nil {
-		return "", err
+		return "", nil, err
 	}
-	if len(sums) != 1 || filepath.Base(sums[0]) != checksums {
-		return "", fmt.Errorf("expected only %s", checksums)
+	if !slices.Equal(sums, []string{checksums}) {
+		return "", nil, fmt.Errorf("expected only %s", checksums)
 	}
-	listed, err := verifyChecksums(dir, checksums, stdout)
+	raw, err := dist.ReadFile(checksums)
 	if err != nil {
-		return "", err
+		return "", nil, err
 	}
-	slices.Sort(listed)
-	slices.Sort(expected)
-	if !slices.Equal(listed, expected) {
-		return "", fmt.Errorf("%s must cover exactly the five release archives, their five SBOMs and the registry manifest\nwant:\n  %s\nlisted:\n  %s",
-			checksums, strings.Join(expected, "\n  "), strings.Join(listed, "\n  "))
+	entries, err := releaseChecksumEntries(raw, checksums, append(expected, manifest))
+	if err != nil {
+		return "", nil, err
 	}
-	return checksums, nil
+	return checksums, raw, verifyChecksums(dist, checksums, entries, stdout)
 }
 
-func verifyReleaseSignature(dir, checksums string, e env) error {
-	signature := filepath.Join(dir, checksums+".sig")
-	if _, err := os.Stat(signature); err != nil {
-		return fmt.Errorf("missing detached signature %s", filepath.Base(signature))
+func verifyRegistryManifest(root string, dist *os.Root, manifest string) error {
+	repo, err := os.OpenRoot(root)
+	if err != nil {
+		return err
 	}
-	// A bare --verify passes for any key in the keyring, so the VALIDSIG
-	// status line is matched against the release key: its first field is
-	// the signing subkey, its last the primary key.
+	defer func() { _ = repo.Close() }()
+	got, err := dist.ReadFile(manifest)
+	committed, cerr := repo.ReadFile("terraform-registry-manifest.json")
+	if errors.Join(err, cerr) != nil || !bytes.Equal(got, committed) {
+		return fmt.Errorf("%s is missing or differs from terraform-registry-manifest.json", manifest)
+	}
+	return nil
+}
+
+func verifyReleaseSignature(dist *os.Root, checksums string, data []byte, e env) error {
+	signature := checksums + ".sig"
+	signed, err := dist.ReadFile(signature)
+	if err != nil {
+		return fmt.Errorf("missing detached signature %s: %w", signature, err)
+	}
 	if e["GPG_KEY_FINGERPRINT"] == "" {
 		return errors.New("GPG_KEY_FINGERPRINT is not set, so the signature cannot be bound to the release key")
 	}
+	// A bare --verify accepts any key, so match VALIDSIG to the release subkey or primary.
 	fingerprint := strings.ToUpper(strings.ReplaceAll(e["GPG_KEY_FINGERPRINT"], " ", ""))
-	status, _ := quiet.Run(e.list(), "", "gpg", "--batch", "--status-fd=1", "--verify", signature, filepath.Join(dir, checksums))
-	if !validSig([]byte(status), fingerprint) {
-		return fmt.Errorf("%s does not carry a valid signature from %s", filepath.Base(signature), fingerprint)
+	status, err := verifyDetachedSignature(signed, data, e)
+	if err != nil || !validSig(status, fingerprint) {
+		return fmt.Errorf("%s does not carry a valid signature from %s", signature, fingerprint)
 	}
 	return nil
+}
+
+func verifyDetachedSignature(signature, data []byte, e env) ([]byte, error) {
+	dir, err := os.MkdirTemp("", "k0rdent-release-signature-")
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = os.RemoveAll(dir) }()
+	stage, err := os.OpenRoot(dir)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = stage.Close() }()
+	if err := stage.WriteFile("signature", signature, 0o600); err != nil {
+		return nil, err
+	}
+
+	cmd := exec.Command("gpg", "--batch", "--status-fd=1", "--verify", "signature", "-")
+	cmd.Dir, cmd.Env = dir, e.list()
+	cmd.Stdin = bytes.NewReader(data)
+	return cmd.Output()
 }
 
 func validSig(status []byte, fingerprint string) bool {
 	return validSigFields(status, func(f []string) bool { return f[2] == fingerprint || f[len(f)-1] == fingerprint }) != nil
 }
 
-func verifyChecksums(dir, name string, stdout *cliout.Writer) ([]string, error) {
-	f, err := os.Open(filepath.Join(dir, name)) //nolint:gosec // a file in the release directory
-	if err != nil {
-		return nil, err
-	}
-	defer func() { _ = f.Close() }()
+type releaseChecksum struct {
+	name, digest string
+}
+
+func releaseChecksumEntries(raw []byte, name string, expected []string) ([]releaseChecksum, error) {
+	var entries []releaseChecksum
 	var listed []string
-	failed := 0
-	scanner := bufio.NewScanner(f)
+	scanner := bufio.NewScanner(bytes.NewReader(raw))
 	for scanner.Scan() {
 		fields := strings.Fields(scanner.Text())
 		if len(fields) != 2 {
@@ -208,20 +245,44 @@ func verifyChecksums(dir, name string, stdout *cliout.Writer) ([]string, error) 
 		}
 		file := strings.TrimPrefix(fields[1], "*")
 		listed = append(listed, file)
-		raw, err := os.ReadFile(filepath.Join(dir, file)) //nolint:gosec // a file the checksums name
-		sum := sha256.Sum256(raw)
-		if err != nil || hex.EncodeToString(sum[:]) != strings.ToLower(fields[0]) {
-			stdout.Printf("%s: FAILED\n", file)
-			failed++
-			continue
-		}
-		stdout.Printf("%s: OK\n", file)
+		entries = append(entries, releaseChecksum{name: file, digest: strings.ToLower(fields[0])})
 	}
 	if err := scanner.Err(); err != nil {
 		return nil, err
 	}
-	if failed > 0 {
-		return nil, fmt.Errorf("%d file(s) in %s don't match their checksum", failed, name)
+	slices.Sort(listed)
+	slices.Sort(expected)
+	if !slices.Equal(listed, expected) {
+		return nil, fmt.Errorf("%s must cover exactly the five release archives, their five SBOMs and the registry manifest\nwant:\n  %s\nlisted:\n  %s",
+			name, strings.Join(expected, "\n  "), strings.Join(listed, "\n  "))
 	}
-	return listed, nil
+	return entries, nil
+}
+
+func verifyChecksums(dist *os.Root, name string, entries []releaseChecksum, stdout *cliout.Writer) error {
+	failed := 0
+	for _, entry := range entries {
+		sum, err := releaseDigest(dist, entry.name)
+		if err != nil || sum != entry.digest {
+			stdout.Printf("%s: FAILED\n", entry.name)
+			failed++
+			continue
+		}
+		stdout.Printf("%s: OK\n", entry.name)
+	}
+	if failed > 0 {
+		return fmt.Errorf("%d file(s) in %s don't match their checksum", failed, name)
+	}
+	return nil
+}
+
+func releaseDigest(dist *os.Root, name string) (string, error) {
+	file, err := dist.Open(name)
+	if err != nil {
+		return "", err
+	}
+	defer func() { _ = file.Close() }()
+	digest := sha256.New()
+	_, err = io.Copy(digest, file)
+	return hex.EncodeToString(digest.Sum(nil)), err
 }

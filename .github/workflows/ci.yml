@@ -24,7 +24,7 @@ env:
 jobs:
   # Keeps build and module caches from being committed.
   tracked-ignored:
-    name: no tracked ignored files
+    name: "health: no tracked ignored files"
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
@@ -48,7 +48,7 @@ jobs:
   # cannot be taken down by the thing that took every other job in this
   # repository's history down.
   hygiene:
-    name: repo hygiene and signatures
+    name: "health: repo hygiene and signatures"
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
@@ -120,7 +120,7 @@ jobs:
   # the only gate for them.
   # pr-text.yml runs the same rules on commit messages and pull request text.
   public-text:
-    name: public text
+    name: "quality: public text"
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -139,7 +139,7 @@ jobs:
   # every pull request to that record: the fake it vouches for and the API
   # version it ran against have to be this tree's. TESTING.md has how to run it.
   real-api-record:
-    name: real API record
+    name: "verify: real API record"
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
@@ -164,7 +164,7 @@ jobs:
   # hours, so CI runs it against a fake standing in for one: a run that
   # passes, one killed while it creates, and one whose landscape goes away.
   real-api-hardware:
-    name: real API check on hardware, against a stand-in
+    name: "verify: real API check on hardware, against a stand-in"
     runs-on: ubuntu-latest
     # Four runs of the walkthrough at once, about three minutes on a laptop.
     timeout-minutes: 15
@@ -190,7 +190,7 @@ jobs:
   # CLI, pinned and checksum-checked by repoaudit, not
   # gitleaks-action, which needs a license on an organization's repositories.
   secrets:
-    name: secrets
+    name: "health: secrets"
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -221,7 +221,7 @@ jobs:
           go run ./internal/tools/repoaudit secrets --range "${BASE}..${HEAD}"
 
   build:
-    name: build
+    name: "verify: build"
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
@@ -254,7 +254,7 @@ jobs:
         run: make client-check
 
   test:
-    name: unit tests
+    name: "verify: unit tests"
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
@@ -266,11 +266,11 @@ jobs:
           go-version: ${{ env.GO_VERSION }}
           cache: true
       - name: go test
-        run: make test
+        run: make test-unit
       - name: provider quality scorecard
         shell: bash
         run: make scorecard-check | tee -a "$GITHUB_STEP_SUMMARY"
-      - name: Go lint suppressions give a reason
+      - name: Go lint reasons and gosec exception budget
         run: make nolint-check
       - name: weighted CRUD stays at or below both ceilings
         shell: bash
@@ -282,7 +282,7 @@ jobs:
   # as a local one: it records what each test did and checks
   # docs/testing-matrix.md against it.
   testacc:
-    name: acceptance under Terraform ${{ matrix.terraform }}
+    name: "verify: acceptance under Terraform ${{ matrix.terraform }}"
     runs-on: ubuntu-latest
     timeout-minutes: 20
     strategy:
@@ -302,8 +302,32 @@ jobs:
         with:
           terraform_version: ${{ matrix.terraform }}
           terraform_wrapper: false
-      - name: acceptance, and the testing matrix is current
-        run: make testacc
+      - name: acceptance and testing matrix, with rendered HCL on the first leg
+        run: make test-fake-lifecycle
+        env:
+          TESTACC_HCL: ${{ strategy.job-index == 0 && '1' || '0' }}
+          TESTACC_ATTRIBUTE_RECORD: ${{ matrix.terraform == '1.15.5' && '1' || '0' }}
+      - name: read the base attribute record
+        if: github.event_name == 'pull_request' && matrix.terraform == '1.15.5'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          path: .testing-matrix/base
+          sparse-checkout: /ci/tested-resource-attributes.tsv
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+      - name: verify and report tested resource attributes
+        if: matrix.terraform == '1.15.5'
+        shell: bash
+        run: |
+          flags=()
+          base=.testing-matrix/base/ci/tested-resource-attributes.tsv
+          if [[ -f "$base" ]]; then
+            flags=(-base "$base")
+          elif [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
+            printf '%s\n' 'The base revision predates the tested attribute record.' >> "$GITHUB_STEP_SUMMARY"
+          fi
+          go run ./internal/tools/attributeproof "${flags[@]}" | tee -a "$GITHUB_STEP_SUMMARY"
 
   # The same suite under OpenTofu's two newest releases, as for Terraform
   # above, in a job of its own so its time limit is its own. It's where
@@ -312,7 +336,7 @@ jobs:
   # lists, so this run doesn't check the testing matrix, which is
   # terraform's run.
   testacc-opentofu:
-    name: acceptance under OpenTofu ${{ matrix.tofu }}
+    name: "verify: acceptance under OpenTofu ${{ matrix.tofu }}"
     runs-on: ubuntu-latest
     timeout-minutes: 20
     strategy:
@@ -332,10 +356,10 @@ jobs:
           tofu_version: ${{ matrix.tofu }}
           tofu_wrapper: false
       - name: acceptance under OpenTofu
-        run: make testacc TF_BIN=tofu
+        run: make test-fake-lifecycle TF_BIN=tofu
 
   sonar-quality:
-    name: SonarQube quality
+    name: "quality: SonarQube quality"
     runs-on: ubuntu-latest
     timeout-minutes: 14
     services:
@@ -371,13 +395,14 @@ jobs:
         run: make scorecard | tee -a "$GITHUB_STEP_SUMMARY"
 
   lint:
-    name: lint
+    name: "quality: lint"
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
           persist-credentials: false
+          fetch-depth: 0
       - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e  # v7.0.0
         with:
           go-version: ${{ env.GO_VERSION }}
@@ -386,9 +411,21 @@ jobs:
         with:
           version: v2.13.2
           args: --timeout=5m
+      - name: check Terraform provider Go code
+        run: make provider-lint
+      - name: lint Terraform examples
+        run: make examples-lint
+      - name: account for Go lines moved outside CRUD
+        if: github.event_name == 'pull_request'
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          baseline=$(mktemp -d)
+          git archive "$BASE_SHA" | tar -xf - -C "$baseline"
+          go run ./internal/tools/providerlines -compare-from "$baseline" .
 
   vulncheck:
-    name: vulncheck
+    name: "health: vulncheck"
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
@@ -407,7 +444,7 @@ jobs:
         run: make vulncheck
 
   docs:
-    name: generated docs
+    name: "quality: generated docs"
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
@@ -423,9 +460,11 @@ jobs:
           terraform_version: "1.17.2"
       - name: verify generated provider documentation
         run: make docs-check
+      - name: check Terraform in Markdown
+        run: make docs-hcl-check
 
   against-fake:
-    name: against the fake
+    name: "verify: against the fake"
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
@@ -441,18 +480,18 @@ jobs:
           terraform_version: "1.17.2"
           terraform_wrapper: false
       - name: plan the examples against the fake, over both tiers
-        run: make plan-fake
+        run: make test-fake-configuration
 
       - name: the hardware walkthrough works as written
-        run: make walkthrough-test
+        run: make test-fake-walkthrough
 
       - name: the curl walkthrough works as written
-        run: make walkthrough-api-test
+        run: make test-fake-walkthrough-api
 
   # Its own job because the walkthrough already takes most of that job's
   # time, and this applies the same directories again.
   plan-quality:
-    name: plan quality under ${{ matrix.command }}
+    name: "verify: plan quality under ${{ matrix.command }}"
     runs-on: ubuntu-latest
     timeout-minutes: 20
     strategy:
@@ -480,13 +519,13 @@ jobs:
       - name: refresh-only plans find nothing, and plans stay within the unknown budget
         env:
           TF_BIN: ${{ matrix.command }}
-        run: make plan-quality
+        run: make test-fake-plan-quality
 
   # State the previous release wrote must plan empty under this build, under
   # the testacc job's Terraform versions, and under OpenTofu in the job after.
   # Each CLI installs the previous release from its own registry.
   upgrade:
-    name: upgrade from the previous release under Terraform ${{ matrix.terraform }}
+    name: "verify: upgrade from the previous release under Terraform ${{ matrix.terraform }}"
     runs-on: ubuntu-latest
     timeout-minutes: 20
     strategy:
@@ -508,10 +547,10 @@ jobs:
           terraform_version: ${{ matrix.terraform }}
           terraform_wrapper: false
       - name: state from the previous release plans empty under this build
-        run: make upgrade-test UPGRADE_CLIS=terraform
+        run: make test-fake-upgrade UPGRADE_CLIS=terraform
 
   upgrade-tofu:
-    name: upgrade from the previous release under OpenTofu
+    name: "verify: upgrade from the previous release under OpenTofu"
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
@@ -528,10 +567,10 @@ jobs:
           tofu_version: "1.13.11"
           tofu_wrapper: false
       - name: state from the previous release plans empty under this build
-        run: make upgrade-test UPGRADE_CLIS=tofu
+        run: make test-fake-upgrade UPGRADE_CLIS=tofu
 
   release-validation:
-    name: release artifact validation
+    name: "health: release artifact validation"
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
@@ -606,7 +645,7 @@ jobs:
   # proven: it has to hold every branch and tag the step reads, and no token.
   # internal/repocheck holds the two checkouts' settings equal.
   release-checkout:
-    name: release checkout
+    name: "health: release checkout"
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:

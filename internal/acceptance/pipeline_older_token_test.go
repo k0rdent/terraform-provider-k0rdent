@@ -8,7 +8,7 @@ import (
 	"time"
 )
 
-func TestAccPipelineTokenToAnOlderCluster(t *testing.T) {
+func TestAccPipeline_TokenToAnOlderCluster(t *testing.T) {
 	t.Parallel()
 	p := newPipelineRun(t, "older-token", false)
 	defer p.verifyBackend()

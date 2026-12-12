@@ -94,13 +94,17 @@ func serviceAccountsIn(ctx context.Context, meta *Meta, org string, scope, scope
 			return nil, false
 		}
 	}
-	out, ok := listServiceAccounts(ctx, meta, org, k0rdent.ListServiceAccountsParamsScope(scopeName), scopeParent, diags)
+	out, ok := listServiceAccounts(ctx, meta, org, k0rdent.ListServiceAccountsParams{
+		Scope: k0rdent.ListServiceAccountsParamsScope(scopeName), ScopeId: scopeParent,
+	}, diags)
 	if !ok {
 		return nil, false
 	}
 	projectScope := k0rdent.ListServiceAccountsParamsScopeProject
 	ok = underEach(projects, string(projectScope), true, diags, func(project string, d *diag.Diagnostics) bool {
-		rows, listed := listServiceAccounts(ctx, meta, org, projectScope, project, d)
+		rows, listed := listServiceAccounts(ctx, meta, org, k0rdent.ListServiceAccountsParams{
+			Scope: projectScope, ScopeId: project,
+		}, d)
 		out = append(out, rows...)
 		return listed
 	})

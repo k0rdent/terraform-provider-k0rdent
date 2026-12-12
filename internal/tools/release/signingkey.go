@@ -64,9 +64,8 @@ func seconds(field string) int64 {
 	return n
 }
 
-// acceptedAlgorithm is whether registry.terraform.io takes the algorithm: RSA
-// (1, 2, 3) and DSA (17). It rejects ECC, which gpg offers by default.
-// Algorithm ids are from gpg's DETAILS.
+// The Terraform Registry accepts RSA and DSA and refuses the ECC default.
+// Algorithm IDs are from GnuPG DETAILS.
 func acceptedAlgorithm(algo string) bool {
 	return slices.Contains([]string{"1", "2", "3", "17"}, algo)
 }
@@ -182,8 +181,7 @@ func (c *signingCheck) run() bool {
 	if current == nil {
 		c.error("No signing subkey", c.keyfile+" has no subkey that can still sign. Releases can't be signed until one is added.")
 	} else {
-		// The registry verifies with the subkey that signed, so its algorithm
-		// counts as much as the parent's.
+		// The registry verifies with the actual signing subkey, so check its algorithm too.
 		if !acceptedAlgorithm(current.algo) {
 			c.unsupportedAlgorithm(fmt.Sprintf("The signing subkey %s is algorithm %s.", current.fpr, current.algo))
 		}
@@ -284,9 +282,8 @@ func (c *signingCheck) secretsSet() bool {
 }
 
 func (c *signingCheck) fingerprintAsSet(parent gpgKey) (asSet, fpr string, ok bool) {
-	// The value is never printed, raw or cleaned up. GitHub masks a secret
-	// only in the exact form it was set, so a passphrase pasted here by
-	// mistake would show in the log uppercased or with its spaces gone.
+	// GitHub masks the exact secret value. Printing a normalized value could
+	// expose a passphrase pasted into this field.
 	asSet = c.env["GPG_KEY_FINGERPRINT"]
 	if !fingerprintChars.MatchString(asSet) {
 		var found []string
@@ -303,8 +300,7 @@ func (c *signingCheck) fingerprintAsSet(parent gpgKey) (asSet, fpr string, ok bo
 			len([]rune(asSet)), holds, parent.fpr))
 		return "", "", false
 	}
-	// Spaces and lowercase still sign, so they're dropped only for the
-	// comparison. gpg gets the value as set, as the release passes it.
+	// Normalize for comparison and pass the original value to GnuPG as the release does.
 	fpr = strings.ToUpper(strings.ReplaceAll(asSet, " ", ""))
 	if fpr != parent.fpr {
 		c.error("Fingerprint doesn't match", fmt.Sprintf("TERRAFORM_PROVIDER_GPG_KEY_FINGERPRINT (%d characters) doesn't name %s's key, %s. The value isn't shown, in case another secret was pasted there.",
@@ -362,9 +358,8 @@ func (c *signingCheck) signProbe(work, verifier, asSet, fpr string) (probe, sig 
 }
 
 func (c *signingCheck) verifyProbe(verifier, probe, sig, fpr string, keys []gpgKey, current *gpgKey) {
-	// Verified with the committed key alone, as someone installing a release
-	// would. VALIDSIG's first field is the key that signed, and its last the
-	// primary key.
+	// Verify with the committed key alone to match installation.
+	// The first and last VALIDSIG fields identify the signer and the primary key.
 	if _, err := c.gpg("", gpgHomeDirFlag, verifier, "--import", c.keyfile); err != nil {
 		c.error("Unreadable signing key", "gpg couldn't import "+c.keyfile+" to verify against it.")
 		return
@@ -454,8 +449,7 @@ func remind(dueFile string, e env, gh gh, stdout *cliout.Writer) error {
 const rotationLabel = "signing-key-rotation"
 
 func rotationIssues(repo string, gh gh) ([]labeledIssue, error) {
-	// Open labeled issues, oldest first. This endpoint also returns pull
-	// requests, so they're dropped.
+	// The issues endpoint also returns pull requests, which this scan omits.
 	out, err := gh("api", "repos/"+repo+"/issues?state=open&labels="+rotationLabel+"&sort=created&direction=asc&per_page=100")
 	if err != nil {
 		return nil, err

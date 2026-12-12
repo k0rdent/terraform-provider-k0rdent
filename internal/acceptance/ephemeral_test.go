@@ -16,7 +16,7 @@ import (
 // `state`, which is unknown until the create runs. `depends_on` would be the
 // idiom, and the data source needs nothing at all, but Terraform 1.16.3 opens
 // an ephemeral resource at plan when its arguments are known: see
-// TestAccEphemeralKubeconfigDependsOnDoesNotDeferTheOpen. That's the shape
+// TestAccKubeconfig_EphemeralKubeconfigDependsOnDoesNotDeferTheOpen. That's the shape
 // the flagship journey uses: create a cluster, hand its kubeconfig to a
 // Kubernetes provider, all in one apply.
 //
@@ -32,7 +32,7 @@ import (
 // The second postcondition is the hand-off a kubernetes provider takes: the
 // fake's server for this cluster and its token, and no CA, because the fake's
 // kubeconfig carries none.
-func TestAccEphemeralKubeconfigInTheSameRun(t *testing.T) {
+func TestAccKubeconfig_EphemeralKubeconfigInTheSameRun(t *testing.T) {
 	t.Parallel()
 	skipUnderOpenTofu(t, openTofuChecksAnUnopenedEphemeral)
 	kubeconfigType := provider.ResourceName("cluster_kubeconfig")
@@ -40,7 +40,7 @@ func TestAccEphemeralKubeconfigInTheSameRun(t *testing.T) {
 resource %q "eph" {
   id           = "acc-eph"
   cluster_type = %q
-  node_pool = { "`+accWorkerPool+`" = { node_count = 1 } }
+  node_pool    = { "`+accWorkerPool+`" = { node_count = 1 } }
 }
 
 ephemeral %q "eph" {
@@ -73,7 +73,7 @@ ephemeral %q "eph" {
 		CheckDestroy:             checkGone(clusterType, clusterPath),
 		Steps: []resource.TestStep{{
 			Config: cfg,
-			Check: resource.TestCheckResourceAttrSet(
+			Check: recordTestCheckResourceAttrSet(
 				clusterType+".eph", "id"),
 		}},
 	})
@@ -85,14 +85,14 @@ ephemeral %q "eph" {
 // It takes plain `.id`, with no `depends_on`: the reference alone makes the
 // data source depend on the cluster, and Terraform defers a data source's
 // read while a resource it depends on has changes to apply.
-func TestAccKubeconfigMetadataForANewCluster(t *testing.T) {
+func TestAccKubeconfig_MetadataWaitsForANewCluster(t *testing.T) {
 	t.Parallel()
 	kubeconfigType := provider.ResourceName("cluster_kubeconfig")
 	cfg := fmt.Sprintf(`
 resource %q "meta" {
   id           = "acc-eph-meta"
   cluster_type = %q
-  node_pool = { "`+accWorkerPool+`" = { node_count = 1 } }
+  node_pool    = { "`+accWorkerPool+`" = { node_count = 1 } }
 }
 
 data %q "meta" {
@@ -105,7 +105,7 @@ data %q "meta" {
 		CheckDestroy:             checkGone(clusterType, clusterPath),
 		Steps: []resource.TestStep{{
 			Config: cfg,
-			Check: resource.TestCheckResourceAttr(
+			Check: recordTestCheckResourceAttr(
 				"data."+kubeconfigType+".meta", "status", "active"),
 		}},
 	})
@@ -113,7 +113,7 @@ data %q "meta" {
 
 // A 404 because the cluster does not exist is not the transient one, and must
 // not cost the whole timeout.
-func TestAccEphemeralKubeconfigForAMissingClusterFailsAtOnce(t *testing.T) {
+func TestAccKubeconfig_EphemeralKubeconfigForAMissingClusterFailsAtOnce(t *testing.T) {
 	t.Parallel()
 	kubeconfigType := provider.ResourceName("cluster_kubeconfig")
 	cfg := fmt.Sprintf(`
@@ -137,7 +137,7 @@ ephemeral %q "missing" {
 // The platform issues a kubeconfig once, when the cluster settles, and drops a
 // failed issue. The fake's marker makes that issue fail. The open has to give
 // up after the provisional window rather than wait out `timeouts.open`.
-func TestAccEphemeralKubeconfigThatIsNeverIssuedGivesUp(t *testing.T) {
+func TestAccKubeconfig_EphemeralKubeconfigThatIsNeverIssuedGivesUp(t *testing.T) {
 	t.Parallel()
 	kubeconfigType := provider.ResourceName("cluster_kubeconfig")
 	cfg := fmt.Sprintf(`
@@ -145,7 +145,7 @@ resource %q "unissued" {
   id           = "acc-eph-unissued"
   cluster_type = %q
   display_name = "fake-kubeconfig-fails"
-  node_pool = { "`+accWorkerPool+`" = { node_count = 1 } }
+  node_pool    = { "`+accWorkerPool+`" = { node_count = 1 } }
 }
 
 ephemeral %q "unissued" {
@@ -172,7 +172,7 @@ ephemeral %q "unissued" {
 // arguments are known, depends_on or not, so the open meets a cluster that
 // doesn't exist yet. Recorded on Terraform 1.16.3. When a Terraform release
 // defers it, this fails, and the examples can move to depends_on.
-func TestAccEphemeralKubeconfigDependsOnDoesNotDeferTheOpen(t *testing.T) {
+func TestAccKubeconfig_EphemeralKubeconfigDependsOnDoesNotDeferTheOpen(t *testing.T) {
 	t.Parallel()
 	skipUnderOpenTofu(t, openTofuDefersTheOpen)
 	kubeconfigType := provider.ResourceName("cluster_kubeconfig")
@@ -180,7 +180,7 @@ func TestAccEphemeralKubeconfigDependsOnDoesNotDeferTheOpen(t *testing.T) {
 resource %q "deps" {
   id           = "acc-eph-deps"
   cluster_type = %q
-  node_pool = { "`+accWorkerPool+`" = { node_count = 1 } }
+  node_pool    = { "`+accWorkerPool+`" = { node_count = 1 } }
 }
 
 ephemeral %q "deps" {

@@ -32,7 +32,8 @@ locals {
 }
 
 output "kubernetes_versions" {
-  value = distinct([for v in data.k0rdent_cluster_type_versions.training.versions : v.kubernetes_version])
+  description = "Distinct Kubernetes versions available for the cluster type."
+  value       = distinct([for v in data.k0rdent_cluster_type_versions.training.versions : v.kubernetes_version])
 }
 
 # A version's `self_link` keeps the cluster on that version. The ClusterType's

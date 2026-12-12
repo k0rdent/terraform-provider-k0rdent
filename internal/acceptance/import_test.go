@@ -10,6 +10,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/hashicorp/hcl/v2/hclwrite"
 	fwresource "github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-testing/config"
 	"github.com/hashicorp/terraform-plugin-testing/helper/resource"
@@ -112,7 +113,7 @@ func (c importCase) identityHCL() string {
 }
 
 func (c importCase) adoption() string {
-	return c.adopted() + fmt.Sprintf(`
+	adoption := fmt.Sprintf(`
 removed {
   from = %s.test
   lifecycle { destroy = false }
@@ -123,6 +124,7 @@ import {
 %s  }
 }
 `, c.resourceType, c.resourceType, c.identityHCL())
+	return c.adopted() + string(hclwrite.Format([]byte(adoption)))
 }
 
 func (c importCase) run(t *testing.T) {
@@ -182,7 +184,7 @@ func (c importCase) run(t *testing.T) {
 	}
 
 	generate := resource.TestStep{
-		Config:            c.imported(),
+		Config:            beforeSDKImport(c.imported()),
 		ResourceName:      c.addr(),
 		ImportState:       true,
 		ImportStateIdFunc: importID,
@@ -205,14 +207,14 @@ func (c importCase) run(t *testing.T) {
 			ImportStateVerifyIdentifierAttribute: c.verifyBy,
 		},
 		{
-			Config:            c.imported(),
+			Config:            beforeSDKImport(c.imported()),
 			ResourceName:      c.addr(),
 			ImportState:       true,
 			ImportStateIdFunc: importID,
 			ImportStateKind:   resource.ImportBlockWithID,
 		},
 		{
-			Config:          c.imported(),
+			Config:          beforeSDKImport(c.imported()),
 			ResourceName:    c.addr(),
 			ImportState:     true,
 			ImportStateKind: resource.ImportBlockWithResourceIdentity,
@@ -246,7 +248,7 @@ func importCases() map[string]func() importCase {
 			return importCase{
 				// Every pool named, at the counts the platform holds. A
 				// configuration naming a subset is
-				// TestAccImportClusterSparsePools. The SSH users are read
+				// TestAccImport_ClusterSparsePools. The SSH users are read
 				// from the platform, so an import fills them in. The keys
 				// are write-only: the platform answers references to them,
 				// which an import reads the same as the create did.
@@ -275,7 +277,7 @@ resource %q "test" {
 			const name = "acc-import-hosts"
 			return importCase{
 				// Every pool named, as on the cluster. A configuration
-				// naming a subset is TestAccImportInstanceGroupSparsePools.
+				// naming a subset is TestAccImport_InstanceGroupSparsePools.
 				// The SSH users and their write-only keys, as on the
 				// cluster: the platform answers references to the keys,
 				// which an import reads the same as the create did.
@@ -384,7 +386,7 @@ resource %q "test" {
 			// Made with a secret, and adopted by a configuration that
 			// leaves it out. The platform never answers a secret back, so an
 			// import can't know it, and a configuration naming one plans a
-			// rotation to it: TestAccWebhookSubscriptionImportThenSecret.
+			// rotation to it: TestAccWebhook_SubscriptionImportThenSecret.
 			events := []string{"io.k0rdent.cluster.ready.v1"}
 			return importCase{
 				seed:         webhookConfigFixedSecret(webhookURL("import"), events, "import"),
@@ -411,9 +413,9 @@ resource %q "test" {
 	}
 }
 
-// TestAccImport runs every resource's case, one subtest each, so
-// `-run 'TestAccImport/<type name>'` picks out one.
-func TestAccImport(t *testing.T) {
+// TestAccImport_TenManagedResources runs every resource's case, one subtest each, so
+// `-run 'TestAccImport_TenManagedResources/<type name>'` picks out one.
+func TestAccImport_TenManagedResources(t *testing.T) {
 	t.Parallel()
 	cases := importCases()
 	names := make([]string, 0, len(cases))
@@ -435,7 +437,7 @@ func TestAccImport(t *testing.T) {
 // narrows the managed set to what the configuration names. This pins the
 // declared shape: an update, never a replacement, and once applied, nothing
 // left to plan.
-func TestAccImportClusterSparsePools(t *testing.T) {
+func TestAccImport_ClusterSparsePools(t *testing.T) {
 	fakeOnly(t, "it needs a cluster type with a pool beside the worker pool, as the fake's has")
 	t.Parallel()
 	const name = "acc-import-sparse"
@@ -452,10 +454,10 @@ func TestAccImportClusterSparsePools(t *testing.T) {
 					plancheck.ExpectResourceAction(clusterAddr, plancheck.ResourceActionUpdate),
 				}},
 				Check: resource.ComposeAggregateTestCheckFunc(
-					resource.TestCheckResourceAttr(clusterAddr, "node_pool.%", "1"),
-					resource.TestCheckResourceAttr(clusterAddr, "node_pool."+accWorkerPool+".node_count", "2"),
+					recordTestCheckResourceAttr(clusterAddr, "node_pool.%", "1"),
+					recordTestCheckResourceAttr(clusterAddr, "node_pool."+accWorkerPool+".node_count", "2"),
 					// The pool the configuration left out is still there.
-					resource.TestCheckResourceAttr(clusterAddr, "node_count", "3"),
+					recordTestCheckResourceAttr(clusterAddr, "node_count", "3"),
 				),
 			},
 			{Config: config, PlanOnly: true},
@@ -463,11 +465,11 @@ func TestAccImportClusterSparsePools(t *testing.T) {
 	})
 }
 
-// The instance group's twin of TestAccImportClusterSparsePools. The platform
+// The instance group's twin of TestAccImport_ClusterSparsePools. The platform
 // creates every pool on the ClusterType, and an import adopts them all, so a
 // configuration naming fewer plans an update that drops the rest from state,
 // never a replacement, and then nothing.
-func TestAccImportInstanceGroupSparsePools(t *testing.T) {
+func TestAccImport_InstanceGroupSparsePools(t *testing.T) {
 	t.Parallel()
 	const name = "acc-import-sparse-hosts"
 	config := instanceGroupConfig(name, 2)
@@ -483,8 +485,8 @@ func TestAccImportInstanceGroupSparsePools(t *testing.T) {
 					plancheck.ExpectResourceAction(instanceGroupAddr, plancheck.ResourceActionUpdate),
 				}},
 				Check: resource.ComposeAggregateTestCheckFunc(
-					resource.TestCheckResourceAttr(instanceGroupAddr, "node_pool.%", "1"),
-					resource.TestCheckResourceAttr(instanceGroupAddr, "node_pool."+accWorkerPool+".size", "2"),
+					recordTestCheckResourceAttr(instanceGroupAddr, "node_pool.%", "1"),
+					recordTestCheckResourceAttr(instanceGroupAddr, "node_pool."+accWorkerPool+".size", "2"),
 				),
 			},
 			{Config: config, PlanOnly: true},
@@ -495,7 +497,7 @@ func TestAccImportInstanceGroupSparsePools(t *testing.T) {
 // A cluster pinned to a version that isn't the ClusterType's current one keeps
 // its pin on import, because there the unversioned spelling would mean a
 // different version. The pinned configuration plans clean.
-func TestAccImportKeepsAnOlderClusterTypePin(t *testing.T) {
+func TestAccImport_KeepsAnOlderClusterTypePin(t *testing.T) {
 	t.Parallel()
 	const name = "acc-import-pinned"
 	importCase{
@@ -559,7 +561,7 @@ func TestEveryResourceHasAnImportCase(t *testing.T) {
 // The import guide's bulk adoption, as written there: one `import` block with
 // `for_each`, naming each cluster by an identity that leaves the scope to the
 // provider. Both clusters have to adopt with no change, and stay that way.
-func TestAccImportForEachByIdentity(t *testing.T) {
+func TestAccImport_ForEachByIdentity(t *testing.T) {
 	t.Parallel()
 	clusters := fmt.Sprintf(`
 locals {
@@ -632,7 +634,7 @@ import {
 // resource, and once applied nothing is left to plan. The binding doesn't
 // move, so that plan moves `cluster_type` and nothing else: a cluster's
 // `node_count` stays known.
-func TestAccImportAPinToTheCurrentVersion(t *testing.T) {
+func TestAccImport_APinToTheCurrentVersion(t *testing.T) {
 	t.Parallel()
 	pinned := clusterTypeRef + "/versions/33333333-3333-3333-3333-333333333333"
 	cases := map[string]string{
@@ -676,7 +678,7 @@ resource %q "test" {
 					{
 						Config:           adopt(config, typ, accRegion+"/"+accProject+"/"+id),
 						ConfigPlanChecks: updates(addr, expectOnly(addr, "cluster_type")),
-						Check:            resource.TestCheckResourceAttr(addr, "cluster_type", pinned),
+						Check:            recordTestCheckResourceAttr(addr, "cluster_type", pinned),
 					},
 					{Config: config, PlanOnly: true},
 				},
@@ -688,7 +690,7 @@ resource %q "test" {
 // A binding configured as `[]` holds the VPC's own default group, which is
 // what the contract says `[]` means. The import can see that, from the group's
 // owner, so it records `[]` and that configuration plans clean.
-func TestAccImportABindingAtItsDefault(t *testing.T) {
+func TestAccImport_ABindingAtItsDefault(t *testing.T) {
 	t.Parallel()
 	const cluster, group, project = "acc-import-default-owner", "acc-import-default-filter", "acc-import-default"
 	importCase{
@@ -700,4 +702,13 @@ func TestAccImportABindingAtItsDefault(t *testing.T) {
 		verifyBy:     "vpc",
 		checkDestroy: checkGone(clusterType, clusterPath),
 	}.run(t)
+}
+
+// beforeSDKImport marks the end of the authored config for the rendered HCL check.
+// Terraform Plugin Testing appends its import block after that boundary.
+func beforeSDKImport(fixture string) string {
+	if run := os.Getenv("K0RDENT_TEST_HCL_RUN"); run != "" {
+		return fixture + "\n# k0rdent-sdk-import " + run + "\n"
+	}
+	return fixture
 }

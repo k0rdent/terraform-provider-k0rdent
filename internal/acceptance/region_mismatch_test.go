@@ -15,7 +15,7 @@ import (
 
 // A create the provider can tell is in the wrong region stops at plan, naming
 // the project's region.
-func TestAccACreateInAnotherRegionThanItsProjectStopsAtPlan(t *testing.T) {
+func TestAccScope_CreateInAnotherRegionThanItsProjectStopsAtPlan(t *testing.T) {
 	t.Parallel()
 	asked, project, home := regionMismatch()
 	accTest(t, resource.TestCase{
@@ -40,7 +40,7 @@ resource %q "test" {
 
 // A read the platform refuses as a region mismatch says which region the
 // project is in and what to set.
-func TestAccARegionMismatchNamesTheProjectsRegion(t *testing.T) {
+func TestAccScope_RegionMismatchNamesTheProjectsRegion(t *testing.T) {
 	t.Parallel()
 	asked, project, home := regionMismatch()
 	accTest(t, resource.TestCase{

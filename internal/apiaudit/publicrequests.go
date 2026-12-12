@@ -81,13 +81,17 @@ var fakeLogRequest = regexp.MustCompile(
 func isRequestLine(line string) bool { return strings.Contains(line, " ua=") }
 
 type RequestAudit struct {
-	Requests int
-	Harness  int
-	Public   []string
-	Refused  []string
+	Requests      int
+	Harness       int
+	Public        []string
+	Refused       []string
+	visibilityErr error
 }
 
 func AuditProviderRequests(log string) RequestAudit {
+	if visibilityErr != nil {
+		return RequestAudit{visibilityErr: visibilityErr}
+	}
 	var a RequestAudit
 	public := map[string]bool{}
 	for _, line := range strings.Split(log, "\n") {
@@ -126,6 +130,9 @@ func AuditProviderRequests(log string) RequestAudit {
 }
 
 func (a RequestAudit) Err() error {
+	if a.visibilityErr != nil {
+		return a.visibilityErr
+	}
 	if len(a.Refused) > 0 {
 		return fmt.Errorf("%d of %d requests were not a public operation:\n  %s",
 			len(a.Refused), a.Requests, strings.Join(a.Refused, "\n  "))
@@ -137,6 +144,9 @@ func (a RequestAudit) Err() error {
 }
 
 func (a RequestAudit) String() string {
+	if a.visibilityErr != nil {
+		return a.visibilityErr.Error()
+	}
 	return fmt.Sprintf("%d requests, all public, across %d operations (%d harness requests left out)",
 		a.Requests, len(a.Public), a.Harness)
 }

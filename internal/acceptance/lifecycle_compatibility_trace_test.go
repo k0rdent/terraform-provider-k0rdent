@@ -29,7 +29,8 @@ func traceLegacyToken(tr *lifecycleTrace) {
 	tr.writeState()
 
 	tr.c.addEnv("TF_VAR_create_token", token)
-	tokenConfig := strings.Replace(config, tags, "  create_token = var.create_token\n"+tags, 1) + `
+	withToken := "  create_token = var.create_token\n" + strings.Replace(tags, "tags =", "tags         =", 1)
+	tokenConfig := strings.Replace(config, tags, withToken, 1) + `
 variable "create_token" {
   type      = string
   ephemeral = true
