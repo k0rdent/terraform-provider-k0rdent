@@ -18,6 +18,11 @@ type proofCommitCase struct {
 
 func syntheticProofCommit(t *testing.T, edit func(*proofRecordFixture, *proofRecordFixture), extra bool) proofCommitCase {
 	t.Helper()
+	return syntheticProofCommitVersion(t, treeReceiptVersion, edit, extra)
+}
+
+func syntheticProofCommitVersion(t *testing.T, version int, edit func(*proofRecordFixture, *proofRecordFixture), extra bool) proofCommitCase {
+	t.Helper()
 	dir := t.TempDir()
 	testGit(t, dir, "init", "-q")
 	workflow := filepath.Join(dir, ".github/workflows/ci.yml")
@@ -32,6 +37,12 @@ func syntheticProofCommit(t *testing.T, edit func(*proofRecordFixture, *proofRec
 	base := testGit(t, dir, "rev-parse", "HEAD")
 	kind, hardware := proofFixtures()
 	kind.Commit, hardware.Commit = base, base
+	if version == treeReceiptVersion {
+		tree := testGit(t, dir, "rev-parse", "HEAD^{tree}")
+		kind.Version, hardware.Version = version, version
+		kind.Commit, hardware.Commit = "", ""
+		kind.Tree, hardware.Tree = tree, tree
+	}
 	if edit != nil {
 		edit(&kind, &hardware)
 	}
@@ -107,6 +118,52 @@ func TestReleaseProofCommitUsesTheTaggedAcceptanceMatrix(t *testing.T) {
 	}
 	if code, output := fixture.verify(t, true, "release-operator"); code != 0 {
 		t.Fatalf("signed proof matching the tagged acceptance matrix returned %d\n%s", code, output)
+	}
+}
+
+func TestReleaseProofCommitUsesTheTestedTree(t *testing.T) {
+	t.Parallel()
+	for _, testCase := range []struct {
+		name    string
+		version int
+		changed bool
+	}{
+		{"tree receipt on a replacement commit", treeReceiptVersion, false},
+		{"tree receipt on changed source", treeReceiptVersion, true},
+		{"legacy commit receipt on a replacement commit", 1, false},
+		{"legacy commit receipt on changed source", 1, true},
+	} {
+		t.Run(testCase.name, func(t *testing.T) {
+			fixture := syntheticProofCommitVersion(t, testCase.version, nil, false)
+			testedCommit := fixture.commit
+			testedTree := testGit(t, fixture.dir, "rev-parse", testedCommit+"^{tree}")
+			testGit(t, fixture.dir, "checkout", "--detach", testedCommit)
+			if testCase.changed {
+				if err := os.WriteFile(filepath.Join(fixture.dir, "source.txt"), []byte("changed\n"), 0o644); err != nil {
+					t.Fatal(err)
+				}
+				testGit(t, fixture.dir, "add", "source.txt")
+			}
+			testGit(t, fixture.dir, "commit", "--amend", "-qm", "Prepare provider source for landing")
+			fixture.commit = testGit(t, fixture.dir, "rev-parse", "HEAD")
+			taggedTree := testGit(t, fixture.dir, "rev-parse", "HEAD^{tree}")
+			if fixture.commit == testedCommit || (taggedTree != testedTree) != testCase.changed {
+				t.Fatalf("fixture did not produce the expected commit and tree: %s %s", fixture.commit, taggedTree)
+			}
+			testGit(t, fixture.dir, "cherry-pick", fixture.evidence)
+			fixture.evidence = testGit(t, fixture.dir, "rev-parse", "HEAD")
+			testGit(t, fixture.dir, "update-ref", "refs/remotes/origin/main", fixture.commit)
+			testGit(t, fixture.dir, "update-ref", "refs/remotes/origin/provider-receipts", fixture.evidence)
+
+			code, out := fixture.verify(t, true, "release-operator")
+			if testCase.changed {
+				if code != 1 || !strings.Contains(out, "kind receipt is for tree") {
+					t.Fatalf("proof for a changed tree returned %d\n%s", code, out)
+				}
+			} else if code != 0 {
+				t.Fatalf("proof for the same tree returned %d\n%s", code, out)
+			}
+		})
 	}
 }
 

@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"net/http"
 	"slices"
-	"strings"
 	"time"
 
 	"github.com/hashicorp/terraform-plugin-framework/diag"
@@ -173,7 +172,11 @@ type convergingCreate struct {
 	retryWait        waitConfig
 	sleep            func(context.Context, time.Duration) error
 	refused          func(diags *diag.Diagnostics, resp *http.Response, body []byte) bool
+	tokenSetting     bool
+	claims           *replacementClaims
 }
+
+const createTokenRetryAdvice = "A retry recovers an interrupted create without an import only when `create_token` was set before the first apply." // #nosec G101 -- This constant is advice text for the user, not a credential.
 
 func (c convergingCreate) run(ctx context.Context) (createOutcome, createdAs, diag.Diagnostics) {
 	s := &createSubmission{c: c}
@@ -206,6 +209,7 @@ func (s *createSubmission) recoverExisting(ctx context.Context) (createEnd, bool
 	case refuseAdoptionWithoutUID(&s.diags, c.kind, l.uid):
 		return s.failed()
 	default:
+		c.claims.remember(l.uid)
 		return createEnd{outcome: createDone, made: createdAs{id: id, uid: l.uid, adopted: true}}, true
 	}
 }
@@ -390,13 +394,14 @@ func (c convergingCreate) addNamedAnother(diags *diag.Diagnostics, status int, n
 
 func (c convergingCreate) claim(diags *diag.Diagnostics, id string, l createLookup, why string, a createAnswer) (createOutcome, createdAs, diag.Diagnostics) {
 	proof := c.proof(id, l)
-	if c.key.durableToken && refuseAdoptionWithoutUID(diags, c.kind, l.uid) {
-		return createFailed, createdAs{}, *diags
-	}
 	if proof == "" {
 		c.addNotOurs(diags, id, l, why, a)
 		return createFailed, createdAs{}, *diags
 	}
+	if c.key.durableToken && refuseAdoptionWithoutUID(diags, c.kind, l.uid) {
+		return createFailed, createdAs{}, *diags
+	}
+	c.claims.remember(l.uid)
 	diags.AddWarning(
 		fmt.Sprintf("The %s was created, though the create did not say so", c.kind),
 		fmt.Sprintf("The create for %s %q %s. Reading it back found it, and %s, so this apply "+
@@ -447,6 +452,9 @@ func (c convergingCreate) addNotOurs(diags *diag.Diagnostics, id string, l creat
 		detail += fmt.Sprintf("If it is the one this configuration describes, import it, %s:\n\n    terraform import <address> %s\n\n"+
 			"If another configuration or workspace manages it, choose another `id` for this one.",
 			addressHint(c.resourceName), c.importID(id))
+		if c.tokenSetting {
+			detail += " " + createTokenRetryAdvice
+		}
 	}
 	// Unguided: the platform's next step might bypass the ownership check.
 	var apiErr *k0rdent.APIError
@@ -497,6 +505,9 @@ func (c convergingCreate) addUnconfirmed(diags *diag.Diagnostics, sendErr error,
 		detail += fmt.Sprintf("\n\nNothing is recorded in state, because %q was set in configuration "+
 			"and may name a %s this state does not manage. If the create did land, the next run's "+
 			"create answers 409 and gives the import command.", c.key.id, c.kind)
+		if c.tokenSetting {
+			detail += " " + createTokenRetryAdvice
+		}
 	}
 	diags.AddError(fmt.Sprintf("Could not confirm the %s was created", c.kind), redactDiagnosticText(detail))
 }
@@ -643,14 +654,21 @@ func (f createFinish[M]) run(ctx context.Context, create convergingCreate, plan 
 		goneSummary: fmt.Sprintf("The new %s could not be read back", create.kind),
 		goneDetail:  fmt.Sprintf("`%s` reported %q as created but reading it answered 404.", f.operation, id),
 	}, diags)
-	if ok {
-		diags.Append(state.Set(ctx, &got)...)
-		if made.adopted && refuseAdoptedDrift(create, plan, state, diags) {
-			return none, false
-		}
-		diags.Append(recordUID(ctx, private, got.scoped().uid)...)
+	if !ok {
+		return got, false
 	}
-	return got, ok
+	uid := got.scoped().uid
+	if made.uid != "" && uid != "" && made.uid != uid {
+		diags.AddError(fmt.Sprintf("The new %s changed identity during create", create.kind),
+			fmt.Sprintf("Reading %q found another object under that ID. Terraform kept the created object's UID in state. Run `terraform plan` to refresh state before applying again.", id))
+		return none, false
+	}
+	diags.Append(state.Set(ctx, &got)...)
+	if made.adopted && refuseAdoptedDrift(create, plan, state, diags) {
+		return none, false
+	}
+	diags.Append(recordUID(ctx, private, uid)...)
+	return got, true
 }
 
 func (c convergingCreate) pause(ctx context.Context, n int) error {
@@ -683,18 +701,6 @@ func replaceAdvice(kind, resourceName string) string {
 	return fmt.Sprintf("To create the %s again, set `allow_replace = true` on this resource, run "+
 		"`terraform apply -replace=<address>` with this resource's address, such as %s.example, then "+
 		"remove `allow_replace`. To delete it, run `terraform destroy`.", kind, resourceName)
-}
-
-func aKind(kind string) string {
-	if kind != "" && strings.ContainsRune("aeiou", rune(kind[0])) {
-		return "An " + kind
-	}
-	return "A " + kind
-}
-
-func aKindMidSentence(kind string) string {
-	s := aKind(kind)
-	return strings.ToLower(s[:1]) + s[1:]
 }
 
 // refuseAdoptedDrift refuses to record an object this create adopted by its

@@ -1,0 +1,376 @@
+{
+  "seed": 55,
+  "cases": [
+    {
+      "model": "scale",
+      "family": "group-add-and-grow",
+      "name": "group-add-and-grow-interrupt-wire-scale-active-read-first",
+      "trace": [
+        {
+          "action": "Init",
+          "remote": {
+            "cpu": 1,
+            "gpu": 1,
+            "state": "active",
+            "uid": 1,
+            "admissions": 0,
+            "deletes": 0
+          },
+          "recovery": false,
+          "late": "none",
+          "scenario": {
+            "kind": "group",
+            "cpu": 1,
+            "gpu": 1,
+            "wantCPU": 1,
+            "wantGPU": 2,
+            "managed": false,
+            "exists": true,
+            "affected": false
+          },
+          "phase": "plan",
+          "managed": false,
+          "lostOwnership": false,
+          "written": false,
+          "intent": "none"
+        },
+        {
+          "action": "Plan",
+          "remote": {
+            "cpu": 1,
+            "gpu": 1,
+            "state": "active",
+            "uid": 1,
+            "admissions": 0,
+            "deletes": 0
+          },
+          "recovery": false,
+          "late": "none",
+          "scenario": {
+            "kind": "group",
+            "cpu": 1,
+            "gpu": 1,
+            "wantCPU": 1,
+            "wantGPU": 2,
+            "managed": false,
+            "exists": true,
+            "affected": false
+          },
+          "phase": "send",
+          "managed": false,
+          "lostOwnership": false,
+          "written": false,
+          "intent": "scale"
+        },
+        {
+          "action": "Dispatch",
+          "remote": {
+            "cpu": 1,
+            "gpu": 1,
+            "state": "active",
+            "uid": 1,
+            "admissions": 0,
+            "deletes": 0
+          },
+          "recovery": false,
+          "late": "none",
+          "scenario": {
+            "kind": "group",
+            "cpu": 1,
+            "gpu": 1,
+            "wantCPU": 1,
+            "wantGPU": 2,
+            "managed": false,
+            "exists": true,
+            "affected": false
+          },
+          "phase": "wire",
+          "managed": false,
+          "lostOwnership": false,
+          "written": true,
+          "intent": "scale"
+        },
+        {
+          "action": "Interrupt",
+          "remote": {
+            "cpu": 1,
+            "gpu": 1,
+            "state": "active",
+            "uid": 1,
+            "admissions": 0,
+            "deletes": 0
+          },
+          "recovery": false,
+          "late": "scale",
+          "scenario": {
+            "kind": "group",
+            "cpu": 1,
+            "gpu": 1,
+            "wantCPU": 1,
+            "wantGPU": 2,
+            "managed": false,
+            "exists": true,
+            "affected": false
+          },
+          "phase": "stopped",
+          "managed": false,
+          "lostOwnership": false,
+          "written": true,
+          "intent": "scale"
+        },
+        {
+          "action": "Reapply",
+          "remote": {
+            "cpu": 1,
+            "gpu": 1,
+            "state": "active",
+            "uid": 1,
+            "admissions": 0,
+            "deletes": 0
+          },
+          "recovery": true,
+          "late": "scale",
+          "scenario": {
+            "kind": "group",
+            "cpu": 1,
+            "gpu": 1,
+            "wantCPU": 1,
+            "wantGPU": 2,
+            "managed": false,
+            "exists": true,
+            "affected": false
+          },
+          "phase": "plan",
+          "managed": false,
+          "lostOwnership": false,
+          "written": true,
+          "intent": "scale"
+        },
+        {
+          "action": "Plan",
+          "remote": {
+            "cpu": 1,
+            "gpu": 1,
+            "state": "active",
+            "uid": 1,
+            "admissions": 0,
+            "deletes": 0
+          },
+          "recovery": true,
+          "late": "scale",
+          "scenario": {
+            "kind": "group",
+            "cpu": 1,
+            "gpu": 1,
+            "wantCPU": 1,
+            "wantGPU": 2,
+            "managed": false,
+            "exists": true,
+            "affected": false
+          },
+          "phase": "send",
+          "managed": false,
+          "lostOwnership": false,
+          "written": true,
+          "intent": "scale"
+        },
+        {
+          "action": "DeliverLate",
+          "remote": {
+            "cpu": 1,
+            "gpu": 1,
+            "state": "scaling",
+            "uid": 1,
+            "admissions": 1,
+            "deletes": 0
+          },
+          "recovery": true,
+          "late": "none",
+          "scenario": {
+            "kind": "group",
+            "cpu": 1,
+            "gpu": 1,
+            "wantCPU": 1,
+            "wantGPU": 2,
+            "managed": false,
+            "exists": true,
+            "affected": false
+          },
+          "phase": "send",
+          "managed": false,
+          "lostOwnership": false,
+          "written": true,
+          "intent": "scale"
+        },
+        {
+          "action": "Dispatch",
+          "remote": {
+            "cpu": 1,
+            "gpu": 1,
+            "state": "scaling",
+            "uid": 1,
+            "admissions": 1,
+            "deletes": 0
+          },
+          "recovery": true,
+          "late": "none",
+          "scenario": {
+            "kind": "group",
+            "cpu": 1,
+            "gpu": 1,
+            "wantCPU": 1,
+            "wantGPU": 2,
+            "managed": false,
+            "exists": true,
+            "affected": false
+          },
+          "phase": "wire",
+          "managed": false,
+          "lostOwnership": false,
+          "written": true,
+          "intent": "scale"
+        },
+        {
+          "action": "FinishOperation",
+          "remote": {
+            "cpu": 1,
+            "gpu": 2,
+            "state": "active",
+            "uid": 1,
+            "admissions": 1,
+            "deletes": 0
+          },
+          "recovery": true,
+          "late": "none",
+          "scenario": {
+            "kind": "group",
+            "cpu": 1,
+            "gpu": 1,
+            "wantCPU": 1,
+            "wantGPU": 2,
+            "managed": false,
+            "exists": true,
+            "affected": false
+          },
+          "phase": "wire",
+          "managed": false,
+          "lostOwnership": false,
+          "written": true,
+          "intent": "scale"
+        },
+        {
+          "action": "Answer",
+          "remote": {
+            "cpu": 1,
+            "gpu": 2,
+            "state": "active",
+            "uid": 1,
+            "admissions": 1,
+            "deletes": 0
+          },
+          "recovery": true,
+          "late": "none",
+          "scenario": {
+            "kind": "group",
+            "cpu": 1,
+            "gpu": 1,
+            "wantCPU": 1,
+            "wantGPU": 2,
+            "managed": false,
+            "exists": true,
+            "affected": false
+          },
+          "phase": "observe",
+          "managed": false,
+          "lostOwnership": false,
+          "written": true,
+          "intent": "scale"
+        },
+        {
+          "action": "Observe",
+          "remote": {
+            "cpu": 1,
+            "gpu": 2,
+            "state": "active",
+            "uid": 1,
+            "admissions": 1,
+            "deletes": 0
+          },
+          "recovery": true,
+          "late": "none",
+          "scenario": {
+            "kind": "group",
+            "cpu": 1,
+            "gpu": 1,
+            "wantCPU": 1,
+            "wantGPU": 2,
+            "managed": false,
+            "exists": true,
+            "affected": false
+          },
+          "phase": "plan",
+          "managed": false,
+          "lostOwnership": false,
+          "written": true,
+          "intent": "scale"
+        },
+        {
+          "action": "Plan",
+          "remote": {
+            "cpu": 1,
+            "gpu": 2,
+            "state": "active",
+            "uid": 1,
+            "admissions": 1,
+            "deletes": 0
+          },
+          "recovery": true,
+          "late": "none",
+          "scenario": {
+            "kind": "group",
+            "cpu": 1,
+            "gpu": 1,
+            "wantCPU": 1,
+            "wantGPU": 2,
+            "managed": false,
+            "exists": true,
+            "affected": false
+          },
+          "phase": "commit",
+          "managed": false,
+          "lostOwnership": false,
+          "written": true,
+          "intent": "none"
+        },
+        {
+          "action": "Commit",
+          "remote": {
+            "cpu": 1,
+            "gpu": 2,
+            "state": "active",
+            "uid": 1,
+            "admissions": 1,
+            "deletes": 0
+          },
+          "recovery": true,
+          "late": "none",
+          "scenario": {
+            "kind": "group",
+            "cpu": 1,
+            "gpu": 1,
+            "wantCPU": 1,
+            "wantGPU": 2,
+            "managed": false,
+            "exists": true,
+            "affected": false
+          },
+          "phase": "done",
+          "managed": true,
+          "lostOwnership": false,
+          "written": true,
+          "intent": "none"
+        }
+      ]
+    }
+  ]
+}

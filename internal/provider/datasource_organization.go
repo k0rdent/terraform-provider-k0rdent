@@ -35,12 +35,15 @@ func (d *organizationDataSource) Metadata(_ context.Context, _ datasource.Metada
 
 func (d *organizationDataSource) Schema(_ context.Context, _ datasource.SchemaRequest, resp *datasource.SchemaResponse) {
 	resp.Schema = schema.Schema{
-		MarkdownDescription: "One organization, read by id.\n\n" +
-			"Use it to check that the `organization_id` a `" + ResourceName(projectResourceSuffix) +
-			"` names is a real organization, and that it is `active`, before a project is created " +
-			"in it. `" + ResourceName(organizationsDataSourceSuffix) + "` is where to find the id.\n\n" +
-			"Like `" + ResourceName(projectDataSourceSuffix) + "` it takes no `region` and no " +
-			"`project`: an organization lives on the global control-plane tier.",
+		MarkdownDescription: "One organization, read by id.\n\nBefore creating a `" +
+			ResourceName(projectResourceSuffix) +
+			"`, use this data source to verify that its `organization_id` exists. Check that it reports " +
+			"`active`. `" +
+			ResourceName(organizationsDataSourceSuffix) +
+			"` is where to find the id.\n\nLike `" +
+			ResourceName(projectDataSourceSuffix) +
+			"` it takes no `region` and no `project`: an organization lives on the global control-plane " +
+			"tier.",
 		Attributes: map[string]schema.Attribute{
 			"id": schema.StringAttribute{
 				Required:            true,
@@ -58,9 +61,9 @@ func (d *organizationDataSource) Schema(_ context.Context, _ datasource.SchemaRe
 			},
 			nameStatus: schema.StringAttribute{
 				Computed: true,
-				MarkdownDescription: "Lifecycle status. `active` is usable. `suspended` and `disabled` " +
-					"are states the platform holds an organization in, `provisioning` and `failed` " +
-					"belong to its creation, and `deleting` means a teardown has been accepted.",
+				MarkdownDescription: "Lifecycle status. `active` is usable. The platform can hold an organization in `suspended` or " +
+					"`disabled`. Creation reports `provisioning` or `failed`. `deleting` means the platform " +
+					"accepted a teardown.",
 			},
 			nameCreatedAt: schema.StringAttribute{
 				Computed:            true,

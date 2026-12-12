@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/http"
 	"slices"
 	"time"
 
@@ -363,7 +364,7 @@ func initialCreateVerdict(event stoppedCreateWait, advanced evidenceResult, keep
 		last, warning := stoppedCreateWarning(event.err)
 		return createVerdict{state: last, diagnostics: diag.Diagnostics{warning}}
 	case stopped == initialCreateStoppedTainted:
-		v.diagnostics.AddError("The cluster is still being created", createErrorText(event.err)+
+		v.diagnostics.AddError("The cluster is still being created", waitErrorDetail(event.err)+
 			"\n\nNothing was cancelled or deleted. Terraform taints the cluster, so the next apply replaces it. `on_destroy_busy` controls whether that destroy cancels the operation or waits for it. "+
 			"Set `on_create_timeout = \"keep\"` to keep a timed-out create untainted and wait for the same cluster on the next apply. Raise `timeouts.create` if this happens often.")
 	case stopped == initialCreateStoppedRunning:
@@ -381,7 +382,7 @@ type createReadbackIntent struct {
 	keep, adopt, created bool
 }
 
-func readbackVerdict(id string, intent createReadbackIntent, failure failedRead, diagnostics diag.Diagnostics, event confirmedCreateReadback, advanced evidenceResult) createVerdict {
+func readbackVerdict(id string, intent createReadbackIntent, failure failedRead, resp *http.Response, diagnostics diag.Diagnostics, event confirmedCreateReadback, advanced evidenceResult) createVerdict {
 	uid := advanced.record.UID
 	if diagnostics.HasError() {
 		return uncertainCreate(uid, intent.state, intent.keep, diagnostics)
@@ -393,7 +394,9 @@ func readbackVerdict(id string, intent createReadbackIntent, failure failedRead,
 	case intent.adopt || event.now.state == k0rdent.ClusterStateActive:
 		return createVerdict{project: true, diagnostics: diagnostics}
 	case event.now.state == k0rdent.ClusterStateFailed:
-		failed := failedClusterWait{error: fmt.Errorf("the cluster reads `failed`%s", failure.Detail), reason: failure.Reason}
+		err := fmt.Errorf("the cluster reads `failed`%s", failure.Detail)
+		err = withCapacityRecovery(err, clusterResourceSuffix, failure.Reason, resp)
+		failed := failedClusterWait{error: err, reason: failure.Reason}
 		stopped := stoppedCreateWait{err: failed, latest: event.now}
 		return failedCreateVerdict(stopped, advanced, intent.keep, intent.created, false)
 	default:
@@ -420,10 +423,6 @@ func uncertainCreate(uid, state string, keep bool, diagnostics diag.Diagnostics)
 	}
 	v.diagnostics.Append(diagnostics.Warnings()...)
 	return v
-}
-
-func createErrorText(err error) string {
-	return redactDiagnosticText(err.Error() + requestIDLine(requestIDIn(err)))
 }
 
 func ownCreateFailure(record createRecord, latest clusterNow, sawActive bool) bool {
@@ -457,7 +456,7 @@ func failedCreateVerdict(event stoppedCreateWait, advanced evidenceResult, keep,
 	if !created {
 		summary = "The adopted cluster is failed"
 	}
-	v.diagnostics.AddWarning(summary, createErrorText(event.err)+"\n\nState records the cluster untainted. Nothing was deleted. "+next+createFailurePostcondition)
+	v.diagnostics.AddWarning(summary, waitErrorDetail(event.err)+"\n\nState records the cluster untainted. Nothing was deleted. "+next+createFailurePostcondition)
 	return v
 }
 
@@ -474,13 +473,13 @@ func resumedFailureVerdict(event stoppedCreateWait, advanced evidenceResult, new
 		if waitInterrupted(event.err) {
 			stopped = "this run was interrupted first"
 		}
-		v.diagnostics.AddError(failedCreateSummary, redactDiagnosticText(failed.Error())+"\n\n"+
+		v.diagnostics.AddError(failedCreateSummary, waitErrorDetail(failed)+"\n\n"+
 			fmt.Sprintf("The provider hasn't recorded a failed create: %s. The cluster must stay `failed` for %s after the operation completed. Nothing was deleted. "+
 				"Plan again with the same configuration. After that window, apply records the failure without waiting, and the plan after it replaces the cluster.", stopped, shortDuration(window)))
 	case advanced.finding == createProvenFailed:
 		_ = errors.As(event.err, &failed)
 		v.failedAt = advanced.record.CompletedAt
-		v.diagnostics.AddWarning(failedCreateSummary, redactDiagnosticText(failed.Error())+"\n\nState records the cluster untainted with its UID and failed create operation. "+
+		v.diagnostics.AddWarning(failedCreateSummary, waitErrorDetail(failed)+"\n\nState records the cluster untainted with its UID and failed create operation. "+
 			"Nothing was deleted. The next same-configuration plan replaces it."+createFailurePostcondition)
 	}
 	return v

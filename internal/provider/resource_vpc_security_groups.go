@@ -67,60 +67,48 @@ func (r *vpcSecurityGroupsResource) UpgradeState(context.Context) map[int64]reso
 func (r *vpcSecurityGroupsResource) Schema(ctx context.Context, _ resource.SchemaRequest, resp *resource.SchemaResponse) {
 	resp.Schema = schema.Schema{
 		Version: stateHistories[vpcSecurityGroupsResourceSuffix].version(),
-		MarkdownDescription: "The security groups attached to a VPC, in the order the fabric applies " +
-			"them.\n\n" +
-			"A VPC is created with a cluster or instance group and has no lifecycle of its own, " +
-			"so this binding is the only part of one that Terraform can write. It is a whole-list " +
-			"replace: the groups named here are attached, and any attached before and absent now " +
-			"are detached. A list without the VPC's default group replaces it, and with it the " +
-			"default's rules for traffic between the VPC's subnets. To keep them, list the default " +
-			"group's id too.\n\n" +
-			"**Destroying this resource does not leave the VPC unfiltered.** It reinstates the " +
-			"VPC's platform-managed DEFAULT group. From the k0rdent API v1.3.0-rc.3, a new VPC's " +
-			"default group permits traffic between the VPC's own subnet prefixes and nothing " +
-			"else. Traffic leaving the VPC needs a group of your own. A default group from an " +
-			"earlier release also carries an allow-all egress rule, which never took effect on " +
-			"the `nico` fabric.\n\n" +
-			"From the API v1.3.0-rc.4, a VPC with no subnet prefixes, or more than 16, has no " +
-			"default group, and its binding starts empty. The platform won't take the groups off " +
-			"such a VPC once any are bound. A destroy leaves them on, warns and drops the resource " +
-			"from state, and they stay until the VPC is deleted with its cluster or instance " +
-			"group. A delete of one of those groups in the same run waits for that. The plan warns " +
-			"when a binding is created on such a VPC, if the VPC is known by then, and the apply " +
-			"warns again. A plan that sends such a VPC an empty list is refused, if the VPC is " +
-			"known by then.\n\n" +
-			"A replacement destroys the old binding, so it does either of these to the old VPC. The " +
-			"plan warns about a destroy, and about a replacement that a change to `vpc`, `region` " +
-			"or `project` causes. It can't warn about one forced by `-replace` or " +
-			"`replace_triggered_by`, because Terraform decides those without asking the " +
-			"provider.\n\n" +
-			"A destroy only clears the binding this resource holds. It reads the VPC first, and " +
-			"if the VPC holds anything but the list this resource last read, in the same order, " +
-			"or holds a list another instance of this resource wrote earlier in the same apply, " +
-			"it leaves the VPC as it is, drops the resource from state and warns. That's what " +
-			"makes `create_before_destroy` safe on the same VPC: the new binding is written first, " +
-			"and the old one's destroy finds it and leaves it, even when it names the same groups, " +
-			"as `-replace` does. It also means a destroy doesn't undo a binding that another " +
-			"configuration or the console set since the last refresh. Writes to the same VPC from " +
-			"this apply wait for the destroy's read and write to finish. A change from anywhere " +
-			"else that lands between them is still overwritten, because the platform has no " +
-			"conditional write for a binding.\n\n" +
-			"If a destroy stops after the cluster or instance group that owns the VPC has taken it " +
-			"with it, a later plan that reads the owner as deleting, or failed after a teardown, " +
-			"warns on a binding it would create or change on that VPC. If the VPC is still gone when " +
-			"the apply runs, the apply fails with an error naming the VPC. Running `terraform " +
-			"destroy` finishes the teardown.\n\n" +
-			"These groups are applied *after* the owning cluster or instance group's own groups, " +
-			"so an interface inside this VPC filters on the owner's groups first. A group " +
-			"attached to both is applied once, at the owner's position. Writing here re-renders " +
-			"the owner's network bundles, which is why the owner goes transitional for a moment.\n\n" +
-			"Only a VPC on the `nico` fabric backend can carry security groups. Read `backend` " +
-			"from the `" + ResourceName(vpcDataSourceSuffix) + "` data source first. A live VPC always " +
-			"has `state`, so `state == null` marks a held read after an interrupted destroy. A " +
-			"precondition on `backend` needs `state == null ||` to let that read pass. If another " +
-			"expression can't use the held values, `terraform destroy -refresh=false` finishes the " +
-			"teardown.\n\n" +
-			"Requires `region` and `project` on the provider.",
+		MarkdownDescription: "The security groups attached to a VPC, in the order the fabric applies them.\n\nThe platform " +
+			"creates a VPC with its cluster or instance group. Terraform can write only the binding because " +
+			"the VPC has no lifecycle of its own. It is a whole-list replace: the groups named here are " +
+			"attached, and any attached before and absent now are detached. A list without the VPC's " +
+			"default group replaces it, and with it the default's rules for traffic between the VPC's " +
+			"subnets. To keep them, list the default group's id too.\n\n**Destroying this resource does not " +
+			"leave the VPC unfiltered.** It reinstates the VPC's platform-managed DEFAULT group. From the " +
+			"k0rdent API v1.3.0-rc.3, a new VPC's default group permits traffic between the VPC's own " +
+			"subnet prefixes and nothing else. Traffic leaving the VPC needs a group of your own. A default " +
+			"group from an earlier release also carries an allow-all egress rule, which never took effect " +
+			"on the `nico` fabric.\n\nFrom the API v1.3.0-rc.4, a VPC with no subnet prefixes, or more than " +
+			"16, has no default group, and its binding starts empty. The platform won't take the groups off " +
+			"such a VPC once any are bound. Destroy warns and removes the binding from state. The groups " +
+			"remain attached until the platform deletes the VPC with its cluster or instance group. A " +
+			"delete of one of those groups in the same run waits for that. The plan warns when a binding is " +
+			"created on such a VPC, if the VPC is known by then, and the apply warns again. A plan that " +
+			"sends such a VPC an empty list is refused, if the VPC is known by then.\n\nA replacement " +
+			"destroys the old binding, so it does either of these to the old VPC. The plan warns about a " +
+			"destroy, and about a replacement that a change to `vpc`, `region` or `project` causes. It " +
+			"can't warn about one forced by `-replace` or `replace_triggered_by`, because Terraform decides " +
+			"those without asking the provider.\n\nA destroy only clears the binding this resource holds. " +
+			"Destroy first reads the VPC. It compares the groups and their order with the last read. If the " +
+			"list differs or another binding wrote it in this apply, destroy leaves the VPC alone. It warns " +
+			"and removes the old binding from state. `create_before_destroy` works on the same VPC because " +
+			"the new binding writes first. Destroy leaves that binding in place even when the group list is " +
+			"identical, as with `-replace`. It also means a destroy doesn't undo a binding that another " +
+			"configuration or the console set since the last refresh. Writes to the same VPC from this " +
+			"apply wait for the destroy's read and write to finish. A change from anywhere else that lands " +
+			"between them is still overwritten, because the platform has no conditional write for a " +
+			"binding.\n\nA cluster or instance group can take the VPC with it during destroy. A later plan " +
+			"warns for a binding it would write if the owner is deleting or failed after teardown. If the " +
+			"VPC is still gone when the apply runs, the apply fails with an error naming the VPC. Running " +
+			"`terraform destroy` finishes the teardown.\n\nThese groups are applied *after* the owning " +
+			"cluster or instance group's own groups, so an interface inside this VPC filters on the owner's " +
+			"groups first. A group attached to both is applied once, at the owner's position. Writing here " +
+			"re-renders the owner's network bundles, which is why the owner goes transitional for a moment.\n" +
+			"\nOnly a VPC on the `nico` fabric backend can carry security groups. Read `backend` from the `" +
+			ResourceName(vpcDataSourceSuffix) +
+			"` data source first. A live VPC always has `state`, so `state == null` marks a held read after " +
+			"an interrupted destroy. A precondition on `backend` needs `state == null ||` to let that read " +
+			"pass. If another expression can't use the held values, `terraform destroy -refresh=false` " +
+			"finishes the teardown.\n\nRequires `region` and `project` on the provider.",
 		Blocks: map[string]schema.Block{
 			nameTimeouts: timeouts.Block(ctx, timeouts.Opts{
 				Create: true, Update: true, Delete: true,
@@ -160,10 +148,9 @@ func (r *vpcSecurityGroupsResource) Schema(ctx context.Context, _ resource.Schem
 			},
 			nameState: schema.StringAttribute{
 				Computed: true,
-				MarkdownDescription: "The VPC's lifecycle state as last read. `updating` means the " +
-					"binding has been accepted and is still being rendered onto the owner's " +
-					"network bundles, so `attached` is what the platform will converge on rather " +
-					"than necessarily what the fabric enforces yet.",
+				MarkdownDescription: "The VPC's lifecycle state as last read. `updating` means the platform accepted the binding and " +
+					"is rendering it onto the owner's network bundles. `attached` shows the target list. The fabric " +
+					"may still enforce the previous list.",
 			},
 		},
 	}

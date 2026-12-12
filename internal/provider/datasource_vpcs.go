@@ -106,8 +106,8 @@ func vpcEntryAttributes() map[string]schema.Attribute {
 		"backend": schema.StringAttribute{
 			Computed: true,
 			MarkdownDescription: "Fabric backend serving the VPC. Only a `nico` VPC can carry " +
-				"security groups; on any other backend `security_groups` is always empty and " +
-				"attaching one is refused.",
+				"security groups. For other backends, `security_groups` is empty and the platform " +
+				"refuses attachments.",
 		},
 		nameOwnerKind: schema.StringAttribute{
 			Computed: true,
@@ -149,12 +149,10 @@ func (d *vpcsDataSource) Metadata(_ context.Context, _ datasource.MetadataReques
 
 func (d *vpcsDataSource) Schema(_ context.Context, _ datasource.SchemaRequest, resp *datasource.SchemaResponse) {
 	resp.Schema = schema.Schema{
-		MarkdownDescription: "Every VPC in a project.\n\n" +
-			"A VPC comes with a cluster or an instance group and is never created directly. To " +
-			"name a cluster's VPC in a resource, use the cluster's `vpc` attribute rather than " +
-			"this data source: a data source that depends on the cluster is read at apply " +
-			"whenever the cluster has a pending change, which makes the VPC id unknown and " +
-			"replaces everything that names it.",
+		MarkdownDescription: "Every VPC in a project.\n\nA VPC comes with a cluster or an instance group and is never created " +
+			"directly. Use the cluster's `vpc` attribute to name its VPC in a resource. A pending cluster " +
+			"change defers a dependent data source to apply. An unknown VPC ID can replace resources that " +
+			"use it.",
 		Attributes: map[string]schema.Attribute{
 			nameRegion:           dataSourceRegionAttribute(),
 			nameProject:          dataSourceProjectAttribute(),
@@ -162,10 +160,9 @@ func (d *vpcsDataSource) Schema(_ context.Context, _ datasource.SchemaRequest, r
 			nameState:            stateFilterAttribute("VPCs", nameState, vpcStatesFilter, false),
 			"vpcs": schema.ListNestedAttribute{
 				Computed: true,
-				MarkdownDescription: "The VPCs. Sorted by `id`. That order is stable when the " +
-					"platform reorders its response but not when a VPC is added, since a new " +
-					"`id` sorting first shifts every index: prefer `for_each` over `ids` to " +
-					"`vpcs[0]`.",
+				MarkdownDescription: "The VPCs. Sorted by `id`. The order survives an upstream reorder. A new `id` can shift later " +
+					"indexes. Use `for_each` over `ids` for stable keys. An index such as `vpcs[0]` can refer " +
+					"to a different entry later.",
 				NestedObject: schema.NestedAttributeObject{Attributes: vpcEntryAttributes()},
 			},
 			"ids": schema.ListAttribute{
@@ -256,17 +253,18 @@ func (d *vpcDataSource) Schema(_ context.Context, _ datasource.SchemaRequest, re
 	attrs[nameProject] = dataSourceProjectAttribute()
 
 	resp.Schema = schema.Schema{
-		MarkdownDescription: "One VPC, by name.\n\n" +
-			"Use `" + ResourceName(vpcsDataSourceSuffix) + "` when the name is not known ahead of time.\n\n" +
-			"After an interrupted destroy has released a VPC, a read in the same run warns instead " +
-			"of failing when `id` comes from its owner's `vpc`, or this data source has `depends_on` " +
-			"for that owner. The held read returns `id`, `region`, `project`, the VPC path in " +
-			"`self_link`, and an empty `security_groups` list. Its other attributes are null. A live " +
-			"VPC always has `state`, so `state == null` marks a held read. Use it to let preconditions " +
-			"pass while the owner destroys. A literal `id` without that dependency can be read before " +
-			"the owner and still fails with \"No such VPC\". In that case, or when a later expression " +
-			"in the plan fails on the held values, such as `one(security_groups)` feeding a security " +
-			"group's required `id`, `terraform destroy -refresh=false` finishes the teardown.",
+		MarkdownDescription: "One VPC, by name.\n\nUse `" +
+			ResourceName(vpcsDataSourceSuffix) +
+			"` when the name is not known ahead of time.\n\nAn interrupted destroy can release a VPC. In the " +
+			"same run, the read can succeed with a warning. This applies if `id` refers to the owner's `vpc` " +
+			"or the data source has `depends_on` for the owner. The held read returns `id`, `region`, " +
+			"`project`, the VPC path in `self_link`, and an empty `security_groups` list. Its other attributes " +
+			"are null. A live VPC always has `state`, so " +
+			"`state == null` marks a held read. Use it to let preconditions pass while the owner destroys. " +
+			"A literal `id` without that dependency can be read before the owner and still fails with \"No " +
+			"such VPC\". Use `terraform destroy -refresh=false` to finish teardown in that case. It also " +
+			"works when a later expression cannot use held values, such as `one(security_groups)` feeding a " +
+			"required `id`.",
 		Attributes: attrs,
 	}
 	documentDataSourceSchema(&resp.Schema)

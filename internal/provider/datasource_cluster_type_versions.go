@@ -65,12 +65,11 @@ func (d *clusterTypeVersionsDataSource) Metadata(_ context.Context, _ datasource
 
 func (d *clusterTypeVersionsDataSource) Schema(_ context.Context, _ datasource.SchemaRequest, resp *datasource.SchemaResponse) {
 	resp.Schema = schema.Schema{
-		MarkdownDescription: "Every version of one ClusterType, oldest first.\n\n" +
-			"This is the nearest thing the platform has to a catalogue of supported Kubernetes " +
-			"versions. A tenant does not choose a Kubernetes version directly: it comes with the " +
-			"ClusterType version a cluster is bound to, so the list to read is this one.\n\n" +
-			"Each entry's `self_link` is version-scoped, which is what pins a cluster to an " +
-			"immutable version instead of to whatever the latest one becomes.",
+		MarkdownDescription: "Every version of one ClusterType, oldest first.\n\nThis is the nearest thing the platform has to " +
+			"a catalogue of supported Kubernetes versions. The ClusterType version determines the " +
+			"Kubernetes version. Use this data source to list ClusterType versions before choosing a " +
+			"version to pin.\n\nEach entry's `self_link` is version-scoped, which is what pins a cluster to " +
+			"an immutable version instead of to whatever the latest one becomes.",
 		Attributes: map[string]schema.Attribute{
 			nameClusterType: schema.StringAttribute{
 				Required:            true,
@@ -291,7 +290,7 @@ func (d *clusterTypeVersionDataSource) Schema(_ context.Context, _ datasource.Sc
 			"The difference from `" + ResourceName(clusterTypeDataSourceSuffix) + "` is that this " +
 			"reads a named version rather than the latest, and its `self_link` is version-scoped. " +
 			"A cluster created against that link stays on this version when a newer one is " +
-			"published; one created against the head link does not.",
+			"published. The head link can resolve to a later version.",
 		Attributes: map[string]schema.Attribute{
 			nameClusterType: schema.StringAttribute{
 				Required:            true,

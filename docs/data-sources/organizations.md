@@ -39,14 +39,14 @@ output "organization_ids" {
 ### Read-Only
 
 - `ids` (List of String) Just the ids, for `for_each` and `contains`. Same order as `organizations`: sorted by `id`.
-- `organizations` (Attributes List) The organizations. Sorted by `id`. That order is stable across reads but not across insertions, so a new organization can shift every index after it: address them with `for_each` rather than `organizations[0]`. (see [below for nested schema](#nestedatt--organizations))
+- `organizations` (Attributes List) The organizations. Sorted by `id`. The order is stable across reads. Inserting an organization shifts the indexes after it. Use `for_each` for stable keys. An index such as `organizations[0]` can refer to a different entry later. (see [below for nested schema](#nestedatt--organizations))
 
 <a id="nestedatt--organizations"></a>
 ### Nested Schema for `organizations`
 
 Read-Only:
 
-- `description` (String) Free-form text describing it, for people to read. Null when the credential holds no role on the organization that reads its settings, such as `organizations-viewer`: a project-scoped credential, or `compute-admin` alone on the organization, gets only the id, name, status and link. Also null for an organization created before the platform required a description.
+- `description` (String) Free-form text describing it, for people to read. The value is null when the credential lacks a role that reads organization settings, such as `organizations-viewer`. Project credentials or `compute-admin` alone can read only ID, name, status and link. Also null for an organization created before the platform required a description.
 - `display_name` (String) Human-readable name. Null for an organization created before the platform required one.
 - `id` (String) The id that goes in `k0rdent_project`'s `organization_id`.
 - `self_link` (String) Server-defined URL for this organization.

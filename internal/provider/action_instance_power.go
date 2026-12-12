@@ -54,28 +54,28 @@ func (a *instancePowerAction) Metadata(_ context.Context, _ action.MetadataReque
 
 func (a *instancePowerAction) Schema(ctx context.Context, _ action.SchemaRequest, resp *action.SchemaResponse) {
 	resp.Schema = schema.Schema{
-		MarkdownDescription: "Powers the machine an instance occupies on, off, or through a restart. Invoke " +
-			"it by name with `terraform apply -invoke=action." + ResourceName(instancePowerActionSuffix) +
-			".<name>`, or bind it to a resource with `action_trigger`. Actions need Terraform 1.14 or later.\n\n" +
-			"The platform accepts the action and dispatches it to the machine, and the action ends there. " +
-			"It doesn't wait for the machine to get there, because nothing reports when it has: the " +
-			"platform's answer is the instance as it was when the action was submitted, and that's the last " +
-			"word it gives on an action that succeeds. A failure the platform learns of afterwards, such as " +
-			"the machine's controller refusing it, shows on the `" + ResourceName(instanceDataSourceSuffix) +
-			"` data source as `last_power_action_error`.\n\n" +
-			"A plan that invokes it reads the instance and warns what it will do. The platform refuses a " +
-			"second power action on the same machine for a while after one is accepted, and the action " +
-			"then fails, says how long to wait, and sends nothing. It's never sent again on its own: a " +
-			"power action twice isn't the same as once. It also fails, having done nothing, when the " +
-			"instance doesn't exist or was deleted, when the platform can't confirm the machine is still " +
-			"this instance's, and when the machine has no power control at all.\n\n" +
-			"Bound to a resource with `action_trigger`, it runs each time one of the trigger's `events` " +
-			"happens to that resource, not once. With `after_update` it runs on every apply that changes " +
-			"the resource in place, so a power cycle bound to an instance group cycles the machine on each " +
-			"such change to the group. With `after_create` it runs on a create and on every replacement. " +
-			"It doesn't run on an apply that leaves the resource unchanged. Before Terraform 1.16 no event " +
-			"fires on a destroy. From 1.16, `before_destroy` and `after_destroy` run it on a destroy and on " +
-			"every replacement. A `condition` on the trigger narrows any of these.",
+		MarkdownDescription: "Powers the machine an instance occupies on, off, or through a restart. Invoke it by name with " +
+			"`terraform apply -invoke=action." +
+			ResourceName(instancePowerActionSuffix) +
+			".<name>`, or bind it to a resource with `action_trigger`. Actions need Terraform 1.14 or " +
+			"later.\n\nThe platform accepts the action and dispatches it to the machine, and the action ends " +
+			"there. The platform returns the instance as it was when the action was submitted. It doesn't " +
+			"report when the machine reaches its target state, so the action doesn't wait. A failure the " +
+			"platform learns of afterwards, such as the machine's controller refusing it, shows on the `" +
+			ResourceName(instanceDataSourceSuffix) +
+			"` data source as `last_power_action_error`.\n\nA plan that invokes it reads the instance and " +
+			"warns what it will do. After accepting a power action, the platform temporarily refuses " +
+			"another for the same machine. The action fails, reports the wait time and sends nothing " +
+			"further. It's never sent again on its own: a power action twice isn't the same as once. The " +
+			"action fails without changing anything if the instance is missing or deleted. It also fails if " +
+			"the platform can't confirm ownership of the machine or the machine lacks power control.\n\nBound " +
+			"to a resource with `action_trigger`, it runs each time one of the trigger's `events` happens " +
+			"to that resource, not once. `after_update` runs the action on each in-place resource update. A " +
+			"power cycle bound to an instance group cycles the machine each time apply updates the group in " +
+			"place. With `after_create` it runs on a create and on every replacement. It doesn't run on an " +
+			"apply that leaves the resource unchanged. Before Terraform 1.16 no event fires on a destroy. " +
+			"From 1.16, `before_destroy` and `after_destroy` run it on a destroy and on every replacement. " +
+			"A `condition` on the trigger narrows any of these.",
 		Attributes: map[string]schema.Attribute{
 			"instance_id": schema.StringAttribute{
 				Required: true,

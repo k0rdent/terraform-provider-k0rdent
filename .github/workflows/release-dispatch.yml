@@ -84,6 +84,10 @@ jobs:
           set -euo pipefail
           git worktree add --detach "$RUNNER_TEMP/tagged" "$TAG_COMMIT"
           go run ./internal/tools/realapi verify-release "$RUNNER_TEMP/tagged"
+      - name: Check tagged Go dependencies for published repository advisories
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: go run ./internal/tools/repoaudit repo-advisories "$RUNNER_TEMP/tagged"
       # The checkout already fetched the branch holding the receipt commit.
       # Read its two receipts and the tagged CLI matrix as blobs.
       - name: Check signed kind and hardware receipts for the tag

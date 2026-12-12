@@ -30,6 +30,7 @@ const (
 const (
 	reportsAs   = "the platform reports %s as %s"
 	afterDelete = "the platform reports %s as %q after the delete was accepted"
+	failedState = "failed"
 )
 
 type stateRule struct {
@@ -48,6 +49,7 @@ type stateKind[T any] struct {
 	subject     string
 	state       func(T) (string, bool)
 	detail      func(T) string
+	reason      func(T) string
 	ready       func(T) (bool, error)
 	final       func(T) bool
 	failedSince func(T) time.Time
@@ -139,7 +141,11 @@ func (k stateKind[T]) awaitSettled(ctx context.Context, cfg waitConfig, what str
 				k0rdent.CheckResponse(resp, raw))
 		}
 		last, _ = k.state(*body)
-		done, err := probeVerdict(k.decide(k.settle, *body))
+		result, failure := k.decide(k.settle, *body)
+		if failure != nil && last == failedState && k.reason != nil {
+			failure = withCapacityRecovery(failure, k.resource, k.reason(*body), resp)
+		}
+		done, err := probeVerdict(result, failure)
 		failing, err = k.provisionalEvidence(*body, resp, err)
 		return done, err
 	})

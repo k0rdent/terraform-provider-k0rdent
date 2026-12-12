@@ -4,14 +4,14 @@ page_title: "k0rdent_subnets Data Source - k0rdent"
 subcategory: ""
 description: |-
   Every subnet inside one network, including the ones a cluster created.
-  This is how a configuration learns the CIDR a cluster was given, which is the value a firewall rule or a peering has to be written against.
+  Read this data source for the CIDR the platform gave a cluster. Use that CIDR in a firewall rule or peering.
 ---
 
 # k0rdent_subnets (Data Source)
 
 Every subnet inside one network, including the ones a cluster created.
 
-This is how a configuration learns the CIDR a cluster was given, which is the value a firewall rule or a peering has to be written against.
+Read this data source for the CIDR the platform gave a cluster. Use that CIDR in a firewall rule or peering.
 
 ## Example Usage
 
@@ -46,13 +46,13 @@ resource "k0rdent_security_group" "from_pods" {
 
 ### Required
 
-- `network` (String) Id of the network to read. **Constraints:** Must be lower-case letters, digits and hyphens, starting with a letter and not ending with a hyphen (`[a-z]([-a-z0-9]*[a-z0-9])?`), because it becomes a segment of a request URL.
+- `network` (String) Id of the network to read. **Constraints:** Must match `[a-z]([-a-z0-9]*[a-z0-9])?` for use in a request URL. Use lowercase letters, digits and hyphens. Start with a letter and end with a letter or digit.
 
 ### Optional
 
 - `display_name_regex` (String) Return only the subnets whose `display_name` matches this regular expression, in the RE2 syntax Terraform's own `regex` function takes. The match isn't anchored, so `prod` finds `preprod-a`: write `^prod-` for a prefix. One with no `display_name` never matches. Filtered in the provider, after the whole list is read: the list operation takes no such filter. **Constraints:** Must be a regular expression in RE2 syntax.
-- `project` (String) Project to read. Defaults to the provider's `project`. **Constraints:** Must be lower-case letters, digits and hyphens, starting with a letter and not ending with a hyphen (`[a-z]([-a-z0-9]*[a-z0-9])?`), because it becomes a segment of a request URL.
-- `region` (String) Region to read. Defaults to the provider's `region`. **Constraints:** Must be lower-case letters, digits and hyphens, starting with a letter and not ending with a hyphen (`[a-z]([-a-z0-9]*[a-z0-9])?`), because it becomes a segment of a request URL.
+- `project` (String) Project to read. Defaults to the provider's `project`. **Constraints:** Must match `[a-z]([-a-z0-9]*[a-z0-9])?` for use in a request URL. Use lowercase letters, digits and hyphens. Start with a letter and end with a letter or digit.
+- `region` (String) Region to read. Defaults to the provider's `region`. **Constraints:** Must match `[a-z]([-a-z0-9]*[a-z0-9])?` for use in a request URL. Use lowercase letters, digits and hyphens. Start with a letter and end with a letter or digit.
 - `state` (String) Return only the subnets whose `state` is this value. Filtered in the provider, after the whole list is read: the list operation takes no such filter. **Constraints:** Value must be one of: ["creating" "active" "deleting" "failed"].
 - `tags` (Map of String) Return only the subnets carrying every one of these tags with exactly this value. Tags beyond these don't matter. Filtered in the provider, after the whole list is read: the list operation takes no such filter. **Constraints:** Every tag value must be set: a null value matches nothing.
 

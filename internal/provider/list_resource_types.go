@@ -403,12 +403,11 @@ func webhookSubscriptionListSpec() listSpec {
 	return listSpec{
 		suffix:      webhookSubscriptionResourceSuffix,
 		newResource: newWebhookSubscriptionResource,
-		description: "Every webhook subscription the provider's credential can see. Each is shown by " +
-			"its id, never its URL, since a receiver's URL can carry a token: `url` is in the object " +
-			"`include_resource` returns, and in state once adopted, as it always was. An adopted " +
-			"subscription has no signing secret in state, since the platform " +
-			"answers it only when it's set: the import guide says what a configuration that sets one " +
-			"plans.",
+		description: "Every webhook subscription the provider's credential can see. Each is shown by its id, never " +
+			"its URL, since a receiver's URL can carry a token: `url` is in the object `include_resource` " +
+			"returns, and in state once adopted, as it always was. An imported subscription has no signing " +
+			"secret in state. The platform returns the secret only when it's set. See the import guide for " +
+			"what a plan does when you set one.",
 		attributes: map[string]listschema.Attribute{},
 		find: func(ctx context.Context, meta *Meta, _ listConfig, diags *diag.Diagnostics) []listedObject {
 			rows, d := listWebhookSubscriptions(ctx, meta)

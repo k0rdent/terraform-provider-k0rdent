@@ -104,8 +104,8 @@ type describedMap struct {
 func (d describedMap) Description(context.Context) string         { return d.text }
 func (d describedMap) MarkdownDescription(context.Context) string { return d.text }
 
-var idRule = fmt.Sprintf("must be lower-case letters, digits and hyphens, starting with a letter, "+
-	"not ending with a hyphen, and at most %d characters long", idMaxLength)
+var idRule = fmt.Sprintf("must use lowercase letters, digits and hyphens. Start with a letter. "+
+	"End with a letter or digit. Use at most %d characters", idMaxLength)
 
 func poolKeys() validator.Map {
 	return describedMap{mapvalidator.KeysAre(idValidators()...), "each pool id " + idRule}

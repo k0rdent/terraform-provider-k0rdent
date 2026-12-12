@@ -199,3 +199,15 @@ const (
 const deleteNonemptyAttribute = "delete_nonempty_projects"
 
 const tagsAllAttribute = "tags_all"
+
+func aKind(kind string) string {
+	if kind != "" && strings.ContainsRune("aeiou", rune(kind[0])) {
+		return "An " + kind
+	}
+	return "A " + kind
+}
+
+func aKindMidSentence(kind string) string {
+	s := aKind(kind)
+	return strings.ToLower(s[:1]) + s[1:]
+}

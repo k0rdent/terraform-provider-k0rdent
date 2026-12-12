@@ -1,0 +1,204 @@
+----------------------------- MODULE ClusterDestroy ----------------------------
+EXTENDS Naturals, FiniteSets
+
+CONSTANT Plant
+ASSUME Plant \in {"none", "orphan", "double-delete", "convergence", "skip-uid-check",
+                  "id-reuse-in-flight"}
+
+Pools == {"cpu", "gpu"}
+BusyStates == {"busy", "cancelling"}
+Deletable == {"active", "failed"}
+
+\* remote.fails counts teardowns that settled failed. The fake fails a cluster's
+\* first teardown once when its name asks for it (fakeapi/main.go#clusterFailsTeardown).
+\* asks counts this run's DELETEs that didn't follow a wait for a busy operation
+\* under on_destroy_busy = "wait", and waited marks the next DELETE as one that
+\* does. A cancel counts as an ask. The provider stops asking
+\* after MaxAsks (cluster_cancel.go#maxDeleteAsks, clusterDelete.ask and
+\* clusterDelete.confirmUnanswered): waiting out an operation doesn't count.
+VARIABLES phase, remote, tracked, recovery, late, policy, interrupted, asks, waited
+vars == <<phase, remote, tracked, recovery, late, policy, interrupted, asks, waited>>
+
+MaxAsks == 3
+
+\* The provider's UID check (cluster_cancel.go#clusterDelete.observe, clusterAnother).
+\* Plant "skip-uid-check" removes it.
+Another == remote.uid # 1 /\ Plant # "skip-uid-check"
+
+Init ==
+    /\ phase = "preread"
+    /\ remote \in {[state |-> "active", uid |-> 1, pools |-> Pools, admissions |-> 0, fails |-> 0],
+                   [state |-> "busy", uid |-> 1, pools |-> Pools, admissions |-> 0, fails |-> 0],
+                   [state |-> "active", uid |-> 2, pools |-> Pools, admissions |-> 0, fails |-> 0]}
+    /\ tracked = TRUE
+    /\ recovery = FALSE
+    /\ late = FALSE
+    /\ policy \in {"wait", "cancel"}
+    /\ interrupted = FALSE
+    /\ asks = 0 /\ waited = FALSE
+
+ReadBeforeDelete ==
+    /\ phase = "preread"
+    /\ phase' = CASE remote.state = "absent" \/ Another -> "commit"
+                     [] remote.state = "deleting" -> "wait-delete"
+                     [] OTHER -> "send"
+    /\ UNCHANGED <<remote, tracked, recovery, late, policy, interrupted, asks, waited>>
+
+DispatchDelete ==
+    /\ phase = "send"
+    /\ phase' = "wire"
+    /\ asks' = IF waited THEN asks ELSE asks + 1
+    /\ waited' = FALSE
+    /\ UNCHANGED <<remote, tracked, recovery, late, policy, interrupted>>
+
+\* DELETE names the ID only, and the fake admits it for whatever cluster holds the
+\* ID (fakeapi/main.go#state.deleteCluster). There is no UID check at the server.
+CanAdmit == remote.state \in Deletable \/
+    (Plant = "double-delete" /\ remote.state = "deleting" /\ remote.admissions = 1)
+
+Admitted == [remote EXCEPT !.state = "deleting", !.admissions = @ + 1]
+
+\* A 404 ends the delete with nothing to read (clusterDelete.send, isNotFound).
+AnswerDelete ==
+    /\ phase = "wire"
+    /\ remote' = IF CanAdmit THEN Admitted ELSE remote
+    /\ phase' = CASE CanAdmit -> "wait-delete"
+                     [] remote.state = "absent" -> "commit"
+                     [] OTHER -> "confirm"
+    /\ UNCHANGED <<tracked, recovery, late, policy, interrupted, asks, waited>>
+
+LoseDeleteAnswer ==
+    /\ phase = "wire" /\ ~recovery
+    /\ remote' \in IF CanAdmit THEN {remote, Admitted} ELSE {remote}
+    /\ phase' = "confirm-lost"
+    /\ UNCHANGED <<tracked, recovery, late, policy, interrupted, asks, waited>>
+
+\* After a lost answer the provider resends only to a cluster that reads active
+\* or failed. One still busy ends the run with the lost answer's error
+\* (cluster_cancel.go#clusterDelete.confirmUnanswered, then clusterDelete.send).
+ConfirmDelete ==
+    /\ phase \in {"confirm", "confirm-lost"}
+    /\ LET next == CASE remote.state = "absent" \/ Another -> "commit"
+                       [] remote.state = "deleting" -> "wait-delete"
+                       [] remote.state \in BusyStates /\ phase = "confirm-lost" -> "stopped"
+                       [] remote.state = "busy" /\ policy = "cancel" -> "cancel"
+                       [] remote.state \in BusyStates -> "wait-busy"
+                       [] OTHER -> "send"
+       IN phase' = IF next = "send" /\ asks >= MaxAsks THEN "stopped" ELSE next
+    /\ UNCHANGED <<remote, tracked, recovery, late, policy, interrupted, asks, waited>>
+
+\* The cancel goes out whatever the budget, and counts as an ask. Once that
+\* spends the budget the run stops without the DELETE (clusterDelete.afterConflict,
+\* deleteCancelsFirst, then the loop in clusterDelete.ask). It leaves the cluster
+\* cancelled, failed or settled, which the next run deletes.
+RequestCancel ==
+    /\ phase = "cancel"
+    /\ remote' = IF remote.state = "busy" THEN [remote EXCEPT !.state = "cancelling"] ELSE remote
+    /\ phase' = IF asks >= MaxAsks THEN "stopped" ELSE "wait-busy"
+    /\ UNCHANGED <<tracked, recovery, late, policy, interrupted, asks, waited>>
+
+WaitBusy ==
+    /\ phase = "wait-busy"
+    /\ remote.state \notin BusyStates
+    /\ phase' = "preread"
+    /\ waited' = (policy = "wait")
+    /\ UNCHANGED <<remote, tracked, recovery, late, policy, interrupted, asks>>
+
+\* A different UID during the wait means the held cluster is gone
+\* (cluster_wait.go#clusterResource.waitForDeleted, errHeldClusterGone).
+WaitDelete ==
+    /\ phase = "wait-delete"
+    /\ remote.state = "absent" \/ Another
+    /\ Plant # "convergence"
+    /\ phase' = "commit"
+    /\ UNCHANGED <<remote, tracked, recovery, late, policy, interrupted, asks, waited>>
+
+CommitAbsent ==
+    /\ phase = "commit"
+    /\ phase' = "done"
+    /\ tracked' = FALSE
+    /\ UNCHANGED <<remote, recovery, late, policy, interrupted, asks, waited>>
+
+\* `failed` while waiting ends the run with a diagnostic and nothing committed
+\* (cluster_lifecycle.go delete table, failsTerminally). The next run deletes again.
+TeardownFailedStop ==
+    /\ phase = "wait-delete"
+    /\ remote.state = "failed" /\ ~Another
+    /\ phase' = "stopped"
+    /\ UNCHANGED <<remote, tracked, recovery, late, policy, interrupted, asks, waited>>
+
+Interrupt ==
+    /\ ~interrupted /\ phase \notin {"stopped", "done"}
+    /\ phase' = "stopped"
+    /\ late' = (phase = "wire")
+    /\ interrupted' = TRUE
+    /\ UNCHANGED <<remote, tracked, recovery, policy, asks, waited>>
+
+Reapply ==
+    /\ phase = "stopped"
+    /\ phase' = "preread"
+    /\ recovery' = TRUE
+    /\ asks' = 0 /\ waited' = FALSE
+    /\ UNCHANGED <<remote, tracked, late, policy, interrupted>>
+
+DeliverLate ==
+    /\ late
+    /\ late' = FALSE
+    /\ remote' \in IF CanAdmit THEN {remote, Admitted} ELSE {remote}
+    /\ UNCHANGED <<phase, tracked, recovery, policy, interrupted, asks, waited>>
+
+FinishPriorOperation ==
+    /\ remote.state \in BusyStates
+    /\ remote' = [remote EXCEPT !.state = IF @ = "busy" THEN "active" ELSE "failed"]
+    /\ UNCHANGED <<phase, tracked, recovery, late, policy, interrupted, asks, waited>>
+
+FinishTeardown ==
+    /\ remote.state = "deleting"
+    /\ remote' = [remote EXCEPT !.state = "absent", !.uid = 0,
+                     !.pools = IF Plant = "orphan" THEN {"gpu"} ELSE {}]
+    /\ UNCHANGED <<phase, tracked, recovery, late, policy, interrupted, asks, waited>>
+
+\* The fake's one-shot failure: the cluster settles failed with its pools kept, and
+\* a later DELETE on the same UID is admitted (fakeapi/kinds.go#kind[T].read).
+FailTeardown ==
+    /\ remote.state = "deleting" /\ remote.fails = 0
+    /\ remote' = [remote EXCEPT !.state = "failed", !.fails = 1]
+    /\ UNCHANGED <<phase, tracked, recovery, late, policy, interrupted, asks, waited>>
+
+\* Someone else creates a cluster under the freed ID. Assumption: not while a DELETE
+\* sent for the old UID is still on its way, because DELETE names only the ID and
+\* has no precondition the provider could set. Plant "id-reuse-in-flight" drops it.
+ForeignCreate ==
+    /\ remote.state = "absent"
+    /\ Plant = "id-reuse-in-flight" \/ (~late /\ phase \notin {"send", "wire"})
+    /\ remote' = [state |-> "active", uid |-> 2, pools |-> Pools, admissions |-> 0, fails |-> 0]
+    /\ UNCHANGED <<phase, tracked, recovery, late, policy, interrupted, asks, waited>>
+
+ClientStep == ReadBeforeDelete \/ DispatchDelete \/ AnswerDelete \/ LoseDeleteAnswer
+    \/ ConfirmDelete \/ RequestCancel \/ WaitBusy \/ WaitDelete \/ CommitAbsent
+    \/ TeardownFailedStop
+
+Next == ClientStep \/ Interrupt \/ Reapply \/ DeliverLate \/ FinishPriorOperation
+    \/ FinishTeardown \/ FailTeardown \/ ForeignCreate
+
+Spec == Init /\ [][Next]_vars /\ WF_vars(ClientStep) /\ WF_vars(Reapply)
+    /\ WF_vars(FinishPriorOperation) /\ WF_vars(FinishTeardown)
+\* Reapply is fair: after a stop, the user runs the next apply the diagnostic asks for.
+
+TypeOK ==
+    /\ phase \in {"preread", "send", "wire", "confirm", "confirm-lost", "cancel", "wait-busy",
+                  "wait-delete", "commit", "stopped", "done"}
+    /\ remote \in [state : {"active", "busy", "cancelling", "failed", "deleting", "absent"},
+                   uid : 0..2, pools : SUBSET Pools, admissions : 0..3, fails : 0..1]
+    /\ tracked \in BOOLEAN /\ recovery \in BOOLEAN /\ late \in BOOLEAN
+    /\ interrupted \in BOOLEAN /\ asks \in 0..MaxAsks /\ waited \in BOOLEAN
+    /\ policy \in {"wait", "cancel"}
+
+NoOrphan == /\ remote.state = "absent" => remote.pools = {}
+            /\ remote.uid = 1 => tracked
+\* Each admitted DELETE after the first needs a failed teardown before it.
+NoDoubleDelete == remote.admissions <= remote.fails + 1
+NoForeignDelete == remote.uid = 2 => remote.admissions = 0
+NextApplyConverges == recovery ~> (phase = "done" /\ ~tracked /\ remote.uid # 1)
+
+===============================================================================

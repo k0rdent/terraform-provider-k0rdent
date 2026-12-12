@@ -18,6 +18,7 @@ const hardwareTerraform = "terraform/1.15.5"
 const proofPassed = "passed"
 const proofFailed = "failed"
 const mixedPoolPlatformAsk = 22
+const treeReceiptVersion = 2
 
 const (
 	stepPreflight = "preflight"
@@ -34,7 +35,8 @@ const (
 type releaseReceipt struct {
 	Version     int               `json:"version"`
 	Environment string            `json:"environment"`
-	Commit      string            `json:"commit"`
+	Commit      string            `json:"commit,omitempty"`
+	Tree        string            `json:"tree,omitempty"`
 	Steps       []releaseProofRow `json:"steps"`
 }
 
@@ -64,7 +66,7 @@ func verifyProofCommand(args []string, e env, stdout, stderr *cliout.Writer) int
 	}
 	clis, err := requiredReleaseCLIs(args[1])
 	if err == nil {
-		err = verifyReleaseProof(args[0], clis, read, e[acceptWaitingHardware] == "1")
+		err = verifyReleaseProof(args[0], "", clis, read, e[acceptWaitingHardware] == "1")
 	}
 	if err != nil {
 		stderr.Printf("release proof: %v\n", err)
@@ -79,14 +81,14 @@ var cliPatchVersion = regexp.MustCompile(`^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|
 
 type proofReceiptReader func(environment string) ([]byte, error)
 
-func verifyReleaseProof(commit string, clis []string, read proofReceiptReader, acceptWait bool) error {
+func verifyReleaseProof(commit, dir string, clis []string, read proofReceiptReader, acceptWait bool) error {
 	if !proofCommit.MatchString(commit) {
 		return errors.New("expected the full tag commit SHA")
 	}
-	if err := verifyReleaseReceipt(read, "kind", commit, kindReleaseSteps(clis), false); err != nil {
+	if err := verifyReleaseReceipt(read, dir, "kind", commit, kindReleaseSteps(clis), false); err != nil {
 		return err
 	}
-	return verifyReleaseReceipt(read, proofHardware, commit, hardwareReleaseSteps(clis), acceptWait)
+	return verifyReleaseReceipt(read, dir, proofHardware, commit, hardwareReleaseSteps(clis), acceptWait)
 }
 
 var workflowHeaders = regexp.MustCompile(`(?m)^([a-zA-Z0-9_-]+):[^\r\n]*`)
@@ -216,7 +218,7 @@ func hardwareReleaseSteps(clis []string) []releaseStep {
 	return steps
 }
 
-func verifyReleaseReceipt(read proofReceiptReader, environment, commit string, required []releaseStep, acceptWait bool) error {
+func verifyReleaseReceipt(read proofReceiptReader, dir, environment, commit string, required []releaseStep, acceptWait bool) error {
 	raw, err := read(environment)
 	if err != nil {
 		return fmt.Errorf("read %s receipt: %w", environment, err)
@@ -225,14 +227,11 @@ func verifyReleaseReceipt(read proofReceiptReader, environment, commit string, r
 	if err != nil {
 		return fmt.Errorf("decode %s receipt: %w", environment, err)
 	}
-	if record.Version != 1 {
-		return fmt.Errorf("%s receipt has unsupported version %d", environment, record.Version)
-	}
 	if record.Environment != environment {
 		return fmt.Errorf("%s receipt describes environment %q", environment, record.Environment)
 	}
-	if record.Commit != commit {
-		return fmt.Errorf("%s receipt is for commit %q, want %s", environment, record.Commit, commit)
+	if err := record.verifySource(dir, commit); err != nil {
+		return fmt.Errorf("%s receipt %w", environment, err)
 	}
 	if err := verifyReceiptSteps(environment, record.Steps, required, acceptWait); err != nil {
 		return err
@@ -241,6 +240,45 @@ func verifyReleaseReceipt(read proofReceiptReader, environment, commit string, r
 		return verifyHardwareReceiptOrder(record.Steps, required)
 	}
 	return nil
+}
+
+func (r releaseReceipt) verifySource(dir, commit string) error {
+	if r.Version == 1 && r.Tree == "" && r.Commit == commit {
+		return nil
+	}
+	actual, err := r.testedTree(dir)
+	if err != nil {
+		return err
+	}
+	expected, err := releaseTree(dir, commit)
+	if err != nil {
+		return fmt.Errorf("cannot compare with the tagged tree: %w", err)
+	}
+	if actual != expected {
+		return fmt.Errorf("is for tree %s, want %s", actual, expected)
+	}
+	return nil
+}
+
+func (r releaseReceipt) testedTree(dir string) (string, error) {
+	switch r.Version {
+	case 1:
+		if r.Tree != "" || !proofCommit.MatchString(r.Commit) {
+			return "", errors.New("needs a full tested commit SHA in version 1")
+		}
+		tested, err := releaseTree(dir, r.Commit)
+		if err != nil {
+			return "", fmt.Errorf("is for commit %s, whose tree could not be read: %w", r.Commit, err)
+		}
+		return tested, nil
+	case treeReceiptVersion:
+		if r.Commit != "" || !proofCommit.MatchString(r.Tree) {
+			return "", errors.New("needs a full tested tree SHA in version 2")
+		}
+		return r.Tree, nil
+	default:
+		return "", fmt.Errorf("has unsupported version %d", r.Version)
+	}
 }
 
 func verifyHardwareReceiptOrder(rows []releaseProofRow, required []releaseStep) error {

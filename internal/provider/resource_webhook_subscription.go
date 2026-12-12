@@ -71,37 +71,32 @@ func (r *webhookSubscriptionResource) UpgradeState(context.Context) map[int64]re
 func (r *webhookSubscriptionResource) Schema(_ context.Context, _ resource.SchemaRequest, resp *resource.SchemaResponse) {
 	resp.Schema = schema.Schema{
 		Version: stateHistories[webhookSubscriptionResourceSuffix].version(),
-		MarkdownDescription: "A subscription that has the platform POST notification events to your own " +
-			"server, at `url`, each one signed with HMAC-SHA256 under a secret your server verifies it with.\n\n" +
-			"It takes no `region` and no `project`. A subscription lives on the global tier and " +
-			"belongs to the organization the provider's credential is in, so it receives the " +
-			"events of every project in that organization. Only `event_types` narrows them: " +
-			"there's no filter by project or cluster, so a receiver that serves one project " +
-			"should check each event's `project` and drop those for other projects. An event with " +
-			"no `project` may still concern yours: it concerns no single project, or was recorded " +
-			"before events carried one. On API v1.3.0 and v1.3.1, any member of the organization can create, " +
-			"rotate and delete its subscriptions, with no admin role, and so can a service account " +
-			"with roles on one of its projects.\n\n" +
-			"**The signing secret never reaches state.** The platform shows a secret once and never " +
-			"again, and this provider keeps no secret in state or in a plan, so the secret is the " +
-			"configuration's to hold: set `secret_wo`, ideally from an ephemeral source such as a " +
-			"secrets manager's ephemeral resource, and bump `secret_wo_version` whenever it " +
-			"changes. Creating or replacing a subscription needs `secret_wo`, and so Terraform 1.11 or " +
-			"later: without it the platform would generate a secret nobody can read back, every " +
-			"receiver that verifies would refuse every delivery, and the platform dead-letters a " +
-			"refused delivery at once. A subscription already made can be imported and managed " +
-			"without it.\n\n" +
-			"**A new secret rotates the same subscription.** Bumping `secret_wo_version` calls the " +
-			"platform's rotation, which keeps the id and every delivery still queued for your `url`. By " +
-			"default the previous secret is still accepted for 24 hours, and every delivery carries " +
-			"a signature under each, so receivers can move to the new one at their own pace.\n\n" +
-			"**A subscription the platform turned off is replaced.** When deliveries to your `url` keep " +
-			"failing, the platform turns the subscription off for good, and `is_active` reads `false`. " +
-			"The next plan replaces it, under a new id. Fix the server that receives the events first, " +
-			"or the new subscription gets turned off too.\n\n" +
-			"Delivery health (last success, consecutive failures) is on the `" +
-			ResourceName(webhookSubscriptionDataSourceSuffix) + "` data source rather than here, " +
-			"because it moves with every delivery and isn't anything a configuration sets.",
+		MarkdownDescription: "The platform sends notification events to the server at `url` with HTTP POST. It signs each " +
+			"event with HMAC-SHA256. Your server verifies the signature with the same secret.\n\nIt takes no " +
+			"`region` and no `project`. A subscription belongs to the provider credential's organization on " +
+			"the global tier. It receives events from every project in that organization. `event_types` " +
+			"filters by event type. A receiver that serves one project should check each event's `project` " +
+			"and drop events for other projects. The API has no project or cluster filter. An event with no " +
+			"`project` may still concern yours: it concerns no single project, or was recorded before " +
+			"events carried one. On API v1.3.0 and v1.3.1, any organization member can create, rotate and " +
+			"delete subscriptions without an admin role. A service account with project roles can too.\n\n" +
+			"**The signing secret never reaches state.** The platform shows the signing secret once. The " +
+			"provider keeps it out of plans and state. Supply `secret_wo`, ideally from a secrets manager's " +
+			"ephemeral resource. Bump `secret_wo_version` when the secret changes. Creating or replacing a " +
+			"subscription requires `secret_wo` and Terraform 1.11 or later. Without it, the platform would " +
+			"create a secret you can't read back. Receivers that verify signatures would refuse each " +
+			"delivery. The platform dead-letters a refused delivery immediately. A subscription already " +
+			"made can be imported and managed without it.\n\n**A new secret rotates the same subscription.** " +
+			"Bumping `secret_wo_version` calls the platform's rotation, which keeps the id and every " +
+			"delivery still queued for your `url`. By default, the previous secret remains valid for 24 " +
+			"hours. Each delivery carries signatures for both secrets so receivers can switch during that " +
+			"window.\n\n**A subscription the platform turned off is replaced.** When deliveries to your `url` " +
+			"keep failing, the platform turns the subscription off for good, and `is_active` reads `false`. " +
+			"The next plan replaces it, under a new id. Fix the server that receives the events first, or " +
+			"the new subscription gets turned off too.\n\nThe `" +
+			ResourceName(webhookSubscriptionDataSourceSuffix) +
+			"` data source reports the last successful delivery and consecutive failures. These values " +
+			"change as deliveries run.",
 		Attributes: map[string]schema.Attribute{
 			"id": schema.StringAttribute{
 				Computed:            true,
@@ -143,29 +138,26 @@ func (r *webhookSubscriptionResource) Schema(_ context.Context, _ resource.Schem
 			},
 			"secret_wo_version": schema.Int64Attribute{
 				Optional: true,
-				MarkdownDescription: "Any number that changes when `secret_wo` does. A change rotates " +
-					"the secret in place: the id, the endpoint and everything queued for it stay. " +
-					"With a value only the apply works out, such as another resource's id, the secret " +
-					"rotates only if the value differs from the one in state. " +
-					"Removing it, with `secret_wo`, sends nothing and leaves the platform's secret as " +
-					"it is. After an import the provider can't know which secret the platform holds, " +
-					"so the first apply that sets this rotates to `secret_wo`. A rotation made outside " +
-					"Terraform clears it on the next refresh, so the plan after it rotates back.\n\n" +
-					"Rotate once per overlap. Only the most recent previous secret is kept, so a second " +
-					"rotation while `previous_secret_expires_at` is still in the future drops the secret " +
-					"the first one parked, and receivers still on it start refusing deliveries. The plan " +
-					"warns when that's about to happen.",
+				MarkdownDescription: "Any number that changes when `secret_wo` does. A change rotates the secret in place: the id, " +
+					"the endpoint and everything queued for it stay. If the version becomes known at apply, " +
+					"rotation runs only when it differs from state. This includes a version taken from another " +
+					"resource's ID. Removing it, with `secret_wo`, sends nothing and leaves the platform's secret " +
+					"as it is. After an import the provider can't know which secret the platform holds, so the " +
+					"first apply that sets this rotates to `secret_wo`. A rotation made outside Terraform clears it " +
+					"on the next refresh, so the plan after it rotates back.\n\nRotate once per overlap. The platform " +
+					"keeps only the most recent previous secret. A second rotation before " +
+					"`previous_secret_expires_at` drops the first old secret. Receivers still using it begin " +
+					"refusing deliveries. The plan warns when that's about to happen.",
 				Validators: []validator.Int64{int64validator.AtLeast(1)},
 			},
 			"rotation_overlap": schema.BoolAttribute{
 				Optional: true,
 				Computed: true,
 				Default:  booldefault.StaticBool(true),
-				MarkdownDescription: "Whether a rotation keeps the previous secret valid for the 24 " +
-					"hours that follow. Defaults to `true`. Set `false` to cut over at once, for a " +
-					"leaked secret: any receiver not yet on the new secret starts refusing deliveries, " +
-					"and the platform reads that refusal as permanent. It applies to the next rotation " +
-					"and changing it on its own sends nothing.",
+				MarkdownDescription: "Whether a rotation keeps the previous secret valid for the 24 hours that follow. Defaults to " +
+					"`true`. Set `false` to cut over immediately after a leak. Receivers still using the old secret " +
+					"refuse deliveries. The platform treats those refusals as permanent. It applies to the next " +
+					"rotation and changing it on its own sends nothing.",
 			},
 			"secret_version": schema.Int64Attribute{
 				Computed: true,
@@ -176,12 +168,10 @@ func (r *webhookSubscriptionResource) Schema(_ context.Context, _ resource.Schem
 			},
 			nameIsActive: schema.BoolAttribute{
 				Computed: true,
-				MarkdownDescription: "Whether the platform delivers events to your `url`. It reads `false` once " +
-					"the platform has turned the subscription off because deliveries to your `url` kept failing, and that " +
-					"can't be undone: a subscription turned off is never delivered to again, and the only way " +
-					"back is to delete it and create it again. So when a refresh reads `false`, the plan " +
-					"does that, the new one gets a new id, and the plan warns why. That needs `secret_wo`: " +
-					"without it the plan only warns.",
+				MarkdownDescription: "Whether the platform delivers events to your `url`. `false` means deliveries to `url` kept " +
+					"failing and the platform turned the subscription off. To resume delivery, delete and recreate " +
+					"the subscription. So when a refresh reads `false`, the plan does that, the new one gets a new " +
+					"id, and the plan warns why. That needs `secret_wo`: without it the plan only warns.",
 				PlanModifiers: []planmodifier.Bool{keepUnlessChanged("secret_wo_version")},
 			},
 			nameCreatedAt: schema.StringAttribute{

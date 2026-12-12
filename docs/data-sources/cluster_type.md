@@ -4,17 +4,17 @@ page_title: "k0rdent_cluster_type Data Source - k0rdent"
 subcategory: ""
 description: |-
   One ClusterType, including its node pools.
-  The catalog list does not carry node pools, and pool ids are what a cluster's node_pool map is keyed by, so this is the data source that tells you which pools exist, what they are for, and what node counts they accept.
-  It reads the ClusterType at its latest available version, the one a cluster created from self_link binds. A ClusterType with no available version is read at its latest version, status shows that version's draft or deprecated, and a cluster can't be created from its self_link. Platform API 1.3 reads every ClusterType at its latest version, whatever its status.
+  The catalog list omits node pools. This data source gives the pool IDs, purposes and allowed node counts. Use the IDs as keys in the cluster's node_pool map.
+  It reads the ClusterType at its latest available version, the one a cluster created from self_link binds. Without an available version, the provider reads the latest version. status shows whether it's draft or deprecated. You can't create a cluster from that version's self_link. Platform API 1.3 reads every ClusterType at its latest version, whatever its status.
 ---
 
 # k0rdent_cluster_type (Data Source)
 
 One ClusterType, including its node pools.
 
-The catalog list does not carry node pools, and pool ids are what a cluster's `node_pool` map is keyed by, so this is the data source that tells you which pools exist, what they are for, and what node counts they accept.
+The catalog list omits node pools. This data source gives the pool IDs, purposes and allowed node counts. Use the IDs as keys in the cluster's `node_pool` map.
 
-It reads the ClusterType at its latest `available` version, the one a cluster created from `self_link` binds. A ClusterType with no `available` version is read at its latest version, `status` shows that version's `draft` or `deprecated`, and a cluster can't be created from its `self_link`. Platform API 1.3 reads every ClusterType at its latest version, whatever its status.
+It reads the ClusterType at its latest `available` version, the one a cluster created from `self_link` binds. Without an `available` version, the provider reads the latest version. `status` shows whether it's `draft` or `deprecated`. You can't create a cluster from that version's `self_link`. Platform API 1.3 reads every ClusterType at its latest version, whatever its status.
 
 ## Example Usage
 
@@ -35,11 +35,11 @@ output "kubernetes_version" {
 
 ### Required
 
-- `id` (String) The ClusterType's id, its slug in the region's catalog. **Constraints:** Must be lower-case letters, digits and hyphens, starting with a letter and not ending with a hyphen (`[a-z]([-a-z0-9]*[a-z0-9])?`), because it becomes a segment of a request URL.
+- `id` (String) The ClusterType's id, its slug in the region's catalog. **Constraints:** Must match `[a-z]([-a-z0-9]*[a-z0-9])?` for use in a request URL. Use lowercase letters, digits and hyphens. Start with a letter and end with a letter or digit.
 
 ### Optional
 
-- `region` (String) Region to read. Defaults to the provider's `region`. **Constraints:** Must be lower-case letters, digits and hyphens, starting with a letter and not ending with a hyphen (`[a-z]([-a-z0-9]*[a-z0-9])?`), because it becomes a segment of a request URL.
+- `region` (String) Region to read. Defaults to the provider's `region`. **Constraints:** Must match `[a-z]([-a-z0-9]*[a-z0-9])?` for use in a request URL. Use lowercase letters, digits and hyphens. Start with a letter and end with a letter or digit.
 
 ### Read-Only
 
