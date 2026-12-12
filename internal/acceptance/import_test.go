@@ -518,10 +518,9 @@ resource %q "test" {
 	}.run(t)
 }
 
-// notImportable names, by type, a managed resource that has no import, and
-// where the import guide says why. It's empty: every resource imports. A
-// resource added to it has to be named in the guide, so the gap is written
-// down where a tenant looks before anyone finds it in a failed import.
+// notImportable names, by type, a managed resource that has no import. It's
+// empty: every resource imports. The docs checks require the guide to explain
+// any resource that genuinely can't be imported.
 var notImportable = map[string]string{}
 
 // This needs no fake, so it runs under `make test` as well as `make testacc`:
@@ -530,10 +529,6 @@ var notImportable = map[string]string{}
 func TestEveryResourceHasAnImportCase(t *testing.T) {
 	t.Parallel()
 	cases := importCases()
-	guide, err := os.ReadFile(filepath.Join("..", "..", "docs", "guides", "import.md"))
-	if err != nil {
-		t.Fatal(err)
-	}
 	registered := map[string]bool{}
 	for _, newResource := range provider.New("test")().Resources(context.Background()) {
 		var md fwresource.MetadataResponse
@@ -547,13 +542,28 @@ func TestEveryResourceHasAnImportCase(t *testing.T) {
 			t.Errorf("%s has an import case and is named as not importable: drop one", md.TypeName)
 		case !tested && !named:
 			t.Errorf("%s has no import case in importCases, and isn't named in notImportable", md.TypeName)
-		case named && !strings.Contains(string(guide), md.TypeName):
-			t.Errorf("%s has no import, and docs/guides/import.md doesn't name it", md.TypeName)
 		}
 	}
 	for name := range cases {
 		if !registered[name] {
 			t.Errorf("importCases has %s, which the provider doesn't register", name)
+		}
+	}
+}
+
+func TestEveryUnimportableSurfaceIsNamed(t *testing.T) {
+	t.Parallel()
+	if os.Getenv("TF_ACC") != "" {
+		t.Log("docs-check verifies the import guide")
+		return
+	}
+	guide, err := os.ReadFile(filepath.Join("..", "..", "docs", "guides", "import.md"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name := range notImportable {
+		if !strings.Contains(string(guide), name) {
+			t.Errorf("%s has no import, and docs/guides/import.md doesn't name it", name)
 		}
 	}
 }

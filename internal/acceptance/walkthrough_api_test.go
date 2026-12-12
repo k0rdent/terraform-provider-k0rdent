@@ -7,13 +7,13 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"regexp"
 	"slices"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/provider"
+	"github.com/k0rdent/terraform-provider-k0rdent/internal/walkthrough"
 )
 
 var apiWalkthroughLifecycleSays = []string{"token ok", `"status": "available"`, "HTTP 201", "active", "HTTP 200", "kubectl --kubeconfig", "HTTP 204", "gone"}
@@ -50,7 +50,7 @@ func TestAPIWalkthroughStopsAfterCreateConflict(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	paths, err := apiWalkthroughPaths(string(page), "http://api.invalid")
+	paths, err := walkthrough.APIPaths(string(page), "http://api.invalid")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -118,7 +118,7 @@ func TestAccWalkthrough_PublicAPIRequests(t *testing.T) { //nolint:paralleltest 
 	if err != nil {
 		t.Fatal(err)
 	}
-	paths, err := apiWalkthroughPaths(string(page), endpoint)
+	paths, err := walkthrough.APIPaths(string(page), endpoint)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -180,56 +180,6 @@ func TestAccWalkthrough_PublicAPIRequests(t *testing.T) { //nolint:paralleltest 
 	}
 }
 
-// apiWalkthroughPaths is the page's sh blocks as one script per path, with
-// only the values a reader fills in at step 1 replaced. The page's order is
-// setup, check, create, wait, kubeconfig, delete, gone, clean up, then the
-// cancel.
-func apiWalkthroughPaths(page, url string) (map[string]string, error) {
-	var blocks []string
-	for _, m := range regexp.MustCompile("(?ms)^```sh\n(.*?)^```").FindAllStringSubmatch(page, -1) {
-		blocks = append(blocks, m[1])
-	}
-	if len(blocks) != 9 {
-		return nil, fmt.Errorf("the page's sh blocks changed shape: %d of them. Update this test with it", len(blocks))
-	}
-	setup := blocks[0]
-	for _, r := range [][2]string{
-		{"export " + provider.EnvVar("ENDPOINT") + "=https://<the gateway's host>", "export " + provider.EnvVar("ENDPOINT") + "=" + url},
-		{"export " + provider.EnvVar("CLIENT_ID") + "=<the service account's client id>", "export " + provider.EnvVar("CLIENT_ID") + `="$FAKE_CLIENT_ID"`},
-		{"<region id>", "us-texas-1"}, {"<a project id>", "demo"}, {"<a cluster type id>", "gpu-training"},
-	} {
-		if !strings.Contains(setup, r[0]) {
-			return nil, fmt.Errorf("step 1 no longer says %q. Update this test with it", r[0])
-		}
-		setup = strings.ReplaceAll(setup, r[0], r[1])
-	}
-	read := regexp.MustCompile(`printf 'client secret: ' >&2\nread -rs ` + provider.EnvVar("CLIENT_SECRET") + `[^\n]*\n`)
-	if !read.MatchString(setup) {
-		return nil, fmt.Errorf("step 1 no longer reads the secret in with read -rs")
-	}
-	setup = read.ReplaceAllLiteralString(setup, "export "+provider.EnvVar("CLIENT_SECRET")+`="$FAKE_CLIENT_SECRET"`+"\n")
-	b := blocks
-	const callNodes = "[ \"$code\" = 200 ] && kubectl --kubeconfig \"$KC\" get nodes -o wide\nrm -f \"$KC\""
-	kubeconfig := b[4]
-	if !strings.Contains(kubeconfig, callNodes) {
-		return nil, fmt.Errorf("step 5 no longer calls the node client on HTTP 200")
-	}
-	kubeconfig = strings.Replace(kubeconfig, callNodes, `if [ "$code" = 200 ]; then
-  kubectl --kubeconfig "$KC" get nodes -o wide
-  rm -f "$KC"
-  break
-fi
-rm -f "$KC"
-sleep 30`, 1)
-	kubeconfig = "for attempt in 1 2 3 4 5; do\n" + kubeconfig + "\ndone"
-	paths := map[string][]string{"lifecycle": append([]string{setup, b[1], b[2], b[3], kubeconfig}, b[5:8]...), "cancel": {setup, b[1], b[2], b[8], b[3], b[5], b[6], b[7]}}
-	out := map[string]string{}
-	for name, parts := range paths {
-		out[name] = strings.ReplaceAll(strings.Join(parts, "\n"), "sleep 30", "sleep 1")
-	}
-	return out, nil
-}
-
 // saysInOrder fails unless each of says is on a line after the one before it.
 func saysInOrder(out string, says []string) error {
 	lines, at := strings.Split(out, "\n"), 0
@@ -251,7 +201,7 @@ func TestAPIWalkthroughPaths(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	paths, err := apiWalkthroughPaths(string(page), "http://127.0.0.1:1")
+	paths, err := walkthrough.APIPaths(string(page), "http://127.0.0.1:1")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -272,7 +222,7 @@ func TestAPIWalkthroughPaths(t *testing.T) {
 			return strings.Replace(s, "read -rs "+provider.EnvVar("CLIENT_SECRET"), "read -r "+provider.EnvVar("CLIENT_SECRET"), 1)
 		},
 	} {
-		_, err := apiWalkthroughPaths(edit(string(page)), "u")
+		_, err := walkthrough.APIPaths(edit(string(page)), "u")
 		if (refusal == "9 of them") != (err == nil) || (err != nil && !strings.Contains(err.Error(), refusal)) {
 			t.Errorf("%s: %v", refusal, err)
 		}

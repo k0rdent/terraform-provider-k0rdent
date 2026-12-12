@@ -9,6 +9,8 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+
+	"github.com/k0rdent/terraform-provider-k0rdent/internal/provider"
 )
 
 type Tfvars struct {
@@ -194,4 +196,52 @@ func Dirs(root string) ([]string, error) {
 		}
 	}
 	return dirs, nil
+}
+
+// APIPaths turns the walkthrough into lifecycle and cancellation scripts for the local fake.
+func APIPaths(page, url string) (map[string]string, error) {
+	var blocks []string
+	for _, m := range regexp.MustCompile("(?ms)^```sh\n(.*?)^```").FindAllStringSubmatch(page, -1) {
+		blocks = append(blocks, m[1])
+	}
+	if len(blocks) != 9 {
+		return nil, fmt.Errorf("the page's sh blocks changed shape: %d of them. Update this test with it", len(blocks))
+	}
+	const exportPrefix = "export "
+	setup := blocks[0]
+	for _, r := range [][2]string{
+		{exportPrefix + provider.EnvVar("ENDPOINT") + "=https://<the gateway's host>", exportPrefix + provider.EnvVar("ENDPOINT") + "=" + url},
+		{exportPrefix + provider.EnvVar("CLIENT_ID") + "=<the service account's client id>", exportPrefix + provider.EnvVar("CLIENT_ID") + `="$FAKE_CLIENT_ID"`},
+		{"<region id>", "us-texas-1"}, {"<a project id>", "demo"}, {"<a cluster type id>", "gpu-training"},
+	} {
+		if !strings.Contains(setup, r[0]) {
+			return nil, fmt.Errorf("step 1 no longer says %q. Update this test with it", r[0])
+		}
+		setup = strings.ReplaceAll(setup, r[0], r[1])
+	}
+	read := regexp.MustCompile(`printf 'client secret: ' >&2\nread -rs ` + provider.EnvVar("CLIENT_SECRET") + `[^\n]*\n`)
+	if !read.MatchString(setup) {
+		return nil, fmt.Errorf("step 1 no longer reads the secret in with read -rs")
+	}
+	setup = read.ReplaceAllLiteralString(setup, exportPrefix+provider.EnvVar("CLIENT_SECRET")+`="$FAKE_CLIENT_SECRET"`+"\n")
+	b := blocks
+	const callNodes = "[ \"$code\" = 200 ] && kubectl --kubeconfig \"$KC\" get nodes -o wide\nrm -f \"$KC\""
+	kubeconfig := b[4]
+	if !strings.Contains(kubeconfig, callNodes) {
+		return nil, fmt.Errorf("step 5 no longer calls the node client on HTTP 200")
+	}
+	kubeconfig = strings.Replace(kubeconfig, callNodes, `if [ "$code" = 200 ]; then
+  kubectl --kubeconfig "$KC" get nodes -o wide
+  rm -f "$KC"
+  break
+fi
+rm -f "$KC"
+sleep 30`, 1)
+	kubeconfig = "for attempt in 1 2 3 4 5; do\n" + kubeconfig + "\ndone"
+	paths := map[string][]string{"lifecycle": append([]string{setup, b[1], b[2], b[3], kubeconfig}, b[5:8]...), "cancel": {setup, b[1], b[2], b[8], b[3], b[5], b[6], b[7]}}
+	out := map[string]string{}
+	for name, parts := range paths {
+		out[name] = strings.ReplaceAll(strings.Join(parts, "\n"), "sleep 30", "sleep 1")
+	}
+	return out, nil
 }

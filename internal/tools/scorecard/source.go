@@ -166,6 +166,7 @@ const (
 
 // Pin the native gosec rules to statements so moving a line needs no budget change.
 var gosecBudget = map[gosecSite]string{
+	{"internal/tools/cipaths/main.go", "changedPaths", `cmd := exec.CommandContext(ctx, "git", "diff", "--name-only", "--no-renames", "-z", "--end-of-options", base, head, "--")`}:                                                                                                       "G204",
 	{"internal/fakeserver/fakeserver.go", "owner", `cmd := exec.Command("curl", "--disable", "--noproxy", "*", "-sS", "-X", method, "-A", apiaudit.HarnessUserAgent, "-o", "/dev/null", "-w", "%{http_code}", "--connect-timeout", "1", "--max-time", "2", "-H", "@-", "--url", rawURL)`}: "G204",
 	{"internal/tools/release/signingkey/signingkey.go", "(*signingCheck).gpg", `cmd := exec.Command("gpg", append([]string{"--batch"}, args...)...)`}:                                                                                                                                     "G204",
 	{repoAuditInstallPath, "(auditSystem).buildGoTool", `build := exec.Command("go", "-C", filepath.Join("ci", tool), "build", "-mod=readonly", "-trimpath", "-o", binary, pkg)`}:                                                                                                         checkedCommandRules,
