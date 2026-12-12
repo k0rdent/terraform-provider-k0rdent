@@ -1,5 +1,5 @@
-# What each hash in ci/real-api/record.json covers. scripts/real-api-check.sh
-# reads this file from the tree it hashes, so a release branch's tag is hashed
+# What each hash in ci/real-api/record.json covers. internal/realapi reads
+# this file from the tree it hashes, so a release branch's tag is hashed
 # by the release branch's own lists, never main's.
 #
 # One entry a line, as git ls-files takes it:
@@ -17,14 +17,18 @@ fake internal/k0rdent
 fake ci/fake-drift-accepted.json
 fake ci/real-api/lifecycle
 fake ci/real-api/paths
-fake scripts/real-api-check.sh
+fake internal/realapi/check.go
+fake internal/realapi/cli.go
+fake internal/realapi/hardware.go
+fake internal/realapi/record.go
+fake internal/realapi/stack.go
+fake internal/realapi/tf.go
+fake internal/tools/realapi
 
 code go.mod
 code go.sum
 code main.go
 code internal
-code scripts/live.sh
-code scripts/lib
 code examples/live
 code examples/walkthrough
 

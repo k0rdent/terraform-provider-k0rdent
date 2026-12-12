@@ -396,6 +396,25 @@ type ClientInterface interface {
 	// and is stable across retries. A duplicate is also possible after a `2xx`: if the
 	// server fails to record the acknowledgement, the delivery is re-sent.
 	//
+	// ## When an endpoint keeps failing
+	//
+	// After 3 deliveries in a row are dead-lettered, the subscription's creator and
+	// the administrators of its organization (platform administrators, for a
+	// subscription in the provider partition) receive one in-app notice that the
+	// endpoint is failing.
+	//
+	// Once at least 10 deliveries in a row have been dead-lettered, in a run of
+	// failures that began at least 72 hours ago, the subscription is turned off:
+	// `is_active` becomes `false`, `disabled_at` records when, every delivery still
+	// queued or waiting on a retry is dead-lettered, and no further events are sent.
+	// Both conditions must hold, so neither a burst of failures in one bad hour nor
+	// an occasional failure turns an endpoint off. A successful (`2xx`) delivery ends
+	// the run. The same people receive one in-app notice that it was turned off.
+	//
+	// These are the defaults; a deployment may set other numbers. A disabled
+	// subscription cannot be turned back on: fix the endpoint, delete the
+	// subscription, and create it again, which issues a new id and signing secret.
+	//
 	// ## Payload contract and versioning
 	//
 	// The webhook body (`NotificationEvent`) is a public contract, and it evolves
@@ -629,6 +648,25 @@ type ClientInterface interface {
 	// and is stable across retries. A duplicate is also possible after a `2xx`: if the
 	// server fails to record the acknowledgement, the delivery is re-sent.
 	//
+	// ## When an endpoint keeps failing
+	//
+	// After 3 deliveries in a row are dead-lettered, the subscription's creator and
+	// the administrators of its organization (platform administrators, for a
+	// subscription in the provider partition) receive one in-app notice that the
+	// endpoint is failing.
+	//
+	// Once at least 10 deliveries in a row have been dead-lettered, in a run of
+	// failures that began at least 72 hours ago, the subscription is turned off:
+	// `is_active` becomes `false`, `disabled_at` records when, every delivery still
+	// queued or waiting on a retry is dead-lettered, and no further events are sent.
+	// Both conditions must hold, so neither a burst of failures in one bad hour nor
+	// an occasional failure turns an endpoint off. A successful (`2xx`) delivery ends
+	// the run. The same people receive one in-app notice that it was turned off.
+	//
+	// These are the defaults; a deployment may set other numbers. A disabled
+	// subscription cannot be turned back on: fix the endpoint, delete the
+	// subscription, and create it again, which issues a new id and signing secret.
+	//
 	// ## Payload contract and versioning
 	//
 	// The webhook body (`NotificationEvent`) is a public contract, and it evolves
@@ -847,6 +885,17 @@ type ClientInterface interface {
 	// **Visibility:** `internal` · `public` (x-visibility)
 	//
 	// List all organizations accessible to authenticated user.
+	//
+	// For an organization the caller is listed because of their own role in it,
+	// the row carries no more than `GET /organizations/{id}` returns to the same
+	// caller. When that role does not grant `org.settings.read` (for example a
+	// compute-only role, or a role in a single project of the organization), the
+	// organization is still listed, so its projects can be reached, but its row
+	// is reduced to identity: `id`, `uid`, `selfLink`, `displayName`, `status`,
+	// `version`, `createdAt` and `updatedAt`. `contactEmail`, `executionId`,
+	// `memberCount` and `pendingInviteCount` are omitted, `description` is an
+	// empty string, and `labels` is an empty object. A platform administrator
+	// who can list every organization receives every row in full.
 	//
 	// Corresponds with GET /v1/regions/global/organizations (the `ListOrganizations` operationId).
 	ListOrganizations(ctx context.Context, params *ListOrganizationsParams, reqEditors ...RequestEditorFn) (*http.Response, error)
@@ -1418,10 +1467,14 @@ type ClientInterface interface {
 	// transitional `state` while the run winds down. When the run ends the cluster
 	// settles the usual way: normally `failed` with `stateReason` `CANCELLED`
 	// (`operation.status` `cancelled`), also when the run ignores the stop and the
-	// watchdog force-fails it; but a run that completes before the stop takes
-	// effect settles `active` instead (`operation.status` `succeeded`). Wait for
-	// either settled state before deleting; a `DELETE` issued while the cluster is
-	// still cancelling is refused with `409`.
+	// watchdog force-fails it. A scale stopped before it changed the cluster
+	// normally settles `active` with its node counts unchanged, `operation.status`
+	// `cancelled`, `operation.reason` `CANCELLED` and no `stateReason`; when that
+	// outcome cannot be confirmed, it settles `failed` with `stateReason`
+	// `CANCELLED` instead. A run that completes before the stop takes effect
+	// settles `active` with `operation.status` `succeeded`. Wait for a settled
+	// state before deleting; a `DELETE` issued while the cluster is still
+	// cancelling is refused with `409`.
 	//
 	// Admitted only while an operation is in flight: the cluster must be
 	// `creating` or `updating`. The engine execution is asked to stop first; if
@@ -1437,12 +1490,13 @@ type ClientInterface interface {
 	// the cancel is refused rather than stopping the newer operation.
 	//
 	// Retrying the cancel — the same `executionId` on a cluster that has since
-	// settled `failed` with `operation.status` `cancelled` — returns `200` with
-	// that settled cluster, so the operation is idempotent; a cancel that lost to
-	// completion leaves nothing to cancel, so its retry is refused with `409` like
-	// any other settled cluster. Cancelling is rejected
-	// with `409` when the cluster is otherwise settled with nothing in flight
-	// (`active`, or `failed` from a different cause or operation), or is `deleting`,
+	// settled with `operation.status` `cancelled` (`failed`, or `active` after a
+	// scale stopped before it changed the cluster) — returns `200` with that
+	// settled cluster, so the operation is idempotent; a cancel that lost to
+	// completion leaves nothing to cancel, so its retry is refused with `409`
+	// like any other settled cluster. Cancelling is rejected with `409` when the
+	// cluster is otherwise settled with nothing in flight
+	// (`active` or `failed` from a different cause or operation), or is `deleting`,
 	// which has no cancel, or when `executionId` does not match the operation now
 	// in flight; the message names the blocking state. A missing or empty body is
 	// rejected with `400`. A cluster that has already been deleted is not found and
@@ -1463,10 +1517,14 @@ type ClientInterface interface {
 	// transitional `state` while the run winds down. When the run ends the cluster
 	// settles the usual way: normally `failed` with `stateReason` `CANCELLED`
 	// (`operation.status` `cancelled`), also when the run ignores the stop and the
-	// watchdog force-fails it; but a run that completes before the stop takes
-	// effect settles `active` instead (`operation.status` `succeeded`). Wait for
-	// either settled state before deleting; a `DELETE` issued while the cluster is
-	// still cancelling is refused with `409`.
+	// watchdog force-fails it. A scale stopped before it changed the cluster
+	// normally settles `active` with its node counts unchanged, `operation.status`
+	// `cancelled`, `operation.reason` `CANCELLED` and no `stateReason`; when that
+	// outcome cannot be confirmed, it settles `failed` with `stateReason`
+	// `CANCELLED` instead. A run that completes before the stop takes effect
+	// settles `active` with `operation.status` `succeeded`. Wait for a settled
+	// state before deleting; a `DELETE` issued while the cluster is still
+	// cancelling is refused with `409`.
 	//
 	// Admitted only while an operation is in flight: the cluster must be
 	// `creating` or `updating`. The engine execution is asked to stop first; if
@@ -1482,12 +1540,13 @@ type ClientInterface interface {
 	// the cancel is refused rather than stopping the newer operation.
 	//
 	// Retrying the cancel — the same `executionId` on a cluster that has since
-	// settled `failed` with `operation.status` `cancelled` — returns `200` with
-	// that settled cluster, so the operation is idempotent; a cancel that lost to
-	// completion leaves nothing to cancel, so its retry is refused with `409` like
-	// any other settled cluster. Cancelling is rejected
-	// with `409` when the cluster is otherwise settled with nothing in flight
-	// (`active`, or `failed` from a different cause or operation), or is `deleting`,
+	// settled with `operation.status` `cancelled` (`failed`, or `active` after a
+	// scale stopped before it changed the cluster) — returns `200` with that
+	// settled cluster, so the operation is idempotent; a cancel that lost to
+	// completion leaves nothing to cancel, so its retry is refused with `409`
+	// like any other settled cluster. Cancelling is rejected with `409` when the
+	// cluster is otherwise settled with nothing in flight
+	// (`active` or `failed` from a different cause or operation), or is `deleting`,
 	// which has no cancel, or when `executionId` does not match the operation now
 	// in flight; the message names the blocking state. A missing or empty body is
 	// rejected with `400`. A cluster that has already been deleted is not found and
@@ -2353,8 +2412,9 @@ type ClientInterface interface {
 	// set-the-binding action with replace semantics, not a partial merge of VPC
 	// fields: the body carries exactly one field and the list sent becomes the
 	// entire binding. An empty list reinstates the VPC's platform-managed default
-	// group rather than clearing the binding — a VPC always carries at least one
-	// group — and the response echoes that group explicitly.
+	// group rather than clearing the binding — a VPC that has a default group
+	// always carries at least one group — and the response echoes that group
+	// explicitly. A VPC with no default group refuses an empty list with `409`.
 	//
 	// `202` with the VPC in `updating`, not `200`: the binding is written and
 	// echoed in the body, but it is not yet enforced. The groups are rendered onto
@@ -2388,8 +2448,9 @@ type ClientInterface interface {
 	// set-the-binding action with replace semantics, not a partial merge of VPC
 	// fields: the body carries exactly one field and the list sent becomes the
 	// entire binding. An empty list reinstates the VPC's platform-managed default
-	// group rather than clearing the binding — a VPC always carries at least one
-	// group — and the response echoes that group explicitly.
+	// group rather than clearing the binding — a VPC that has a default group
+	// always carries at least one group — and the response echoes that group
+	// explicitly. A VPC with no default group refuses an empty list with `409`.
 	//
 	// `202` with the VPC in `updating`, not `200`: the binding is written and
 	// echoed in the body, but it is not yet enforced. The groups are rendered onto
@@ -2942,6 +3003,25 @@ func (c *Client) ListWebhookSubscriptions(ctx context.Context, reqEditors ...Req
 // and is stable across retries. A duplicate is also possible after a `2xx`: if the
 // server fails to record the acknowledgement, the delivery is re-sent.
 //
+// ## When an endpoint keeps failing
+//
+// After 3 deliveries in a row are dead-lettered, the subscription's creator and
+// the administrators of its organization (platform administrators, for a
+// subscription in the provider partition) receive one in-app notice that the
+// endpoint is failing.
+//
+// Once at least 10 deliveries in a row have been dead-lettered, in a run of
+// failures that began at least 72 hours ago, the subscription is turned off:
+// `is_active` becomes `false`, `disabled_at` records when, every delivery still
+// queued or waiting on a retry is dead-lettered, and no further events are sent.
+// Both conditions must hold, so neither a burst of failures in one bad hour nor
+// an occasional failure turns an endpoint off. A successful (`2xx`) delivery ends
+// the run. The same people receive one in-app notice that it was turned off.
+//
+// These are the defaults; a deployment may set other numbers. A disabled
+// subscription cannot be turned back on: fix the endpoint, delete the
+// subscription, and create it again, which issues a new id and signing secret.
+//
 // ## Payload contract and versioning
 //
 // The webhook body (`NotificationEvent`) is a public contract, and it evolves
@@ -3187,6 +3267,25 @@ func (c *Client) CreateWebhookSubscriptionWithBody(ctx context.Context, contentT
 // `X-K0r-Event-Id`) pair, which is the server's own uniqueness key for a delivery
 // and is stable across retries. A duplicate is also possible after a `2xx`: if the
 // server fails to record the acknowledgement, the delivery is re-sent.
+//
+// ## When an endpoint keeps failing
+//
+// After 3 deliveries in a row are dead-lettered, the subscription's creator and
+// the administrators of its organization (platform administrators, for a
+// subscription in the provider partition) receive one in-app notice that the
+// endpoint is failing.
+//
+// Once at least 10 deliveries in a row have been dead-lettered, in a run of
+// failures that began at least 72 hours ago, the subscription is turned off:
+// `is_active` becomes `false`, `disabled_at` records when, every delivery still
+// queued or waiting on a retry is dead-lettered, and no further events are sent.
+// Both conditions must hold, so neither a burst of failures in one bad hour nor
+// an occasional failure turns an endpoint off. A successful (`2xx`) delivery ends
+// the run. The same people receive one in-app notice that it was turned off.
+//
+// These are the defaults; a deployment may set other numbers. A disabled
+// subscription cannot be turned back on: fix the endpoint, delete the
+// subscription, and create it again, which issues a new id and signing secret.
 //
 // ## Payload contract and versioning
 //
@@ -3461,6 +3560,17 @@ func (c *Client) RotateWebhookSubscriptionSecret(ctx context.Context, id openapi
 // **Visibility:** `internal` · `public` (x-visibility)
 //
 // List all organizations accessible to authenticated user.
+//
+// For an organization the caller is listed because of their own role in it,
+// the row carries no more than `GET /organizations/{id}` returns to the same
+// caller. When that role does not grant `org.settings.read` (for example a
+// compute-only role, or a role in a single project of the organization), the
+// organization is still listed, so its projects can be reached, but its row
+// is reduced to identity: `id`, `uid`, `selfLink`, `displayName`, `status`,
+// `version`, `createdAt` and `updatedAt`. `contactEmail`, `executionId`,
+// `memberCount` and `pendingInviteCount` are omitted, `description` is an
+// empty string, and `labels` is an empty object. A platform administrator
+// who can list every organization receives every row in full.
 //
 // Corresponds with GET /v1/regions/global/organizations (the `ListOrganizations` operationId).
 func (c *Client) ListOrganizations(ctx context.Context, params *ListOrganizationsParams, reqEditors ...RequestEditorFn) (*http.Response, error) {
@@ -4371,10 +4481,14 @@ func (c *Client) UpdateCluster(ctx context.Context, region RegionPathParam, proj
 // transitional `state` while the run winds down. When the run ends the cluster
 // settles the usual way: normally `failed` with `stateReason` `CANCELLED`
 // (`operation.status` `cancelled`), also when the run ignores the stop and the
-// watchdog force-fails it; but a run that completes before the stop takes
-// effect settles `active` instead (`operation.status` `succeeded`). Wait for
-// either settled state before deleting; a `DELETE` issued while the cluster is
-// still cancelling is refused with `409`.
+// watchdog force-fails it. A scale stopped before it changed the cluster
+// normally settles `active` with its node counts unchanged, `operation.status`
+// `cancelled`, `operation.reason` `CANCELLED` and no `stateReason`; when that
+// outcome cannot be confirmed, it settles `failed` with `stateReason`
+// `CANCELLED` instead. A run that completes before the stop takes effect
+// settles `active` with `operation.status` `succeeded`. Wait for a settled
+// state before deleting; a `DELETE` issued while the cluster is still
+// cancelling is refused with `409`.
 //
 // Admitted only while an operation is in flight: the cluster must be
 // `creating` or `updating`. The engine execution is asked to stop first; if
@@ -4390,12 +4504,13 @@ func (c *Client) UpdateCluster(ctx context.Context, region RegionPathParam, proj
 // the cancel is refused rather than stopping the newer operation.
 //
 // Retrying the cancel — the same `executionId` on a cluster that has since
-// settled `failed` with `operation.status` `cancelled` — returns `200` with
-// that settled cluster, so the operation is idempotent; a cancel that lost to
-// completion leaves nothing to cancel, so its retry is refused with `409` like
-// any other settled cluster. Cancelling is rejected
-// with `409` when the cluster is otherwise settled with nothing in flight
-// (`active`, or `failed` from a different cause or operation), or is `deleting`,
+// settled with `operation.status` `cancelled` (`failed`, or `active` after a
+// scale stopped before it changed the cluster) — returns `200` with that
+// settled cluster, so the operation is idempotent; a cancel that lost to
+// completion leaves nothing to cancel, so its retry is refused with `409`
+// like any other settled cluster. Cancelling is rejected with `409` when the
+// cluster is otherwise settled with nothing in flight
+// (`active` or `failed` from a different cause or operation), or is `deleting`,
 // which has no cancel, or when `executionId` does not match the operation now
 // in flight; the message names the blocking state. A missing or empty body is
 // rejected with `400`. A cluster that has already been deleted is not found and
@@ -4427,10 +4542,14 @@ func (c *Client) CancelClusterWithBody(ctx context.Context, region RegionPathPar
 // transitional `state` while the run winds down. When the run ends the cluster
 // settles the usual way: normally `failed` with `stateReason` `CANCELLED`
 // (`operation.status` `cancelled`), also when the run ignores the stop and the
-// watchdog force-fails it; but a run that completes before the stop takes
-// effect settles `active` instead (`operation.status` `succeeded`). Wait for
-// either settled state before deleting; a `DELETE` issued while the cluster is
-// still cancelling is refused with `409`.
+// watchdog force-fails it. A scale stopped before it changed the cluster
+// normally settles `active` with its node counts unchanged, `operation.status`
+// `cancelled`, `operation.reason` `CANCELLED` and no `stateReason`; when that
+// outcome cannot be confirmed, it settles `failed` with `stateReason`
+// `CANCELLED` instead. A run that completes before the stop takes effect
+// settles `active` with `operation.status` `succeeded`. Wait for a settled
+// state before deleting; a `DELETE` issued while the cluster is still
+// cancelling is refused with `409`.
 //
 // Admitted only while an operation is in flight: the cluster must be
 // `creating` or `updating`. The engine execution is asked to stop first; if
@@ -4446,12 +4565,13 @@ func (c *Client) CancelClusterWithBody(ctx context.Context, region RegionPathPar
 // the cancel is refused rather than stopping the newer operation.
 //
 // Retrying the cancel — the same `executionId` on a cluster that has since
-// settled `failed` with `operation.status` `cancelled` — returns `200` with
-// that settled cluster, so the operation is idempotent; a cancel that lost to
-// completion leaves nothing to cancel, so its retry is refused with `409` like
-// any other settled cluster. Cancelling is rejected
-// with `409` when the cluster is otherwise settled with nothing in flight
-// (`active`, or `failed` from a different cause or operation), or is `deleting`,
+// settled with `operation.status` `cancelled` (`failed`, or `active` after a
+// scale stopped before it changed the cluster) — returns `200` with that
+// settled cluster, so the operation is idempotent; a cancel that lost to
+// completion leaves nothing to cancel, so its retry is refused with `409`
+// like any other settled cluster. Cancelling is rejected with `409` when the
+// cluster is otherwise settled with nothing in flight
+// (`active` or `failed` from a different cause or operation), or is `deleting`,
 // which has no cancel, or when `executionId` does not match the operation now
 // in flight; the message names the blocking state. A missing or empty body is
 // rejected with `400`. A cluster that has already been deleted is not found and
@@ -5744,8 +5864,9 @@ func (c *Client) GetVPC(ctx context.Context, region RegionPathParam, project Pro
 // set-the-binding action with replace semantics, not a partial merge of VPC
 // fields: the body carries exactly one field and the list sent becomes the
 // entire binding. An empty list reinstates the VPC's platform-managed default
-// group rather than clearing the binding — a VPC always carries at least one
-// group — and the response echoes that group explicitly.
+// group rather than clearing the binding — a VPC that has a default group
+// always carries at least one group — and the response echoes that group
+// explicitly. A VPC with no default group refuses an empty list with `409`.
 //
 // `202` with the VPC in `updating`, not `200`: the binding is written and
 // echoed in the body, but it is not yet enforced. The groups are rendered onto
@@ -5789,8 +5910,9 @@ func (c *Client) SetVPCSecurityGroupsWithBody(ctx context.Context, region Region
 // set-the-binding action with replace semantics, not a partial merge of VPC
 // fields: the body carries exactly one field and the list sent becomes the
 // entire binding. An empty list reinstates the VPC's platform-managed default
-// group rather than clearing the binding — a VPC always carries at least one
-// group — and the response echoes that group explicitly.
+// group rather than clearing the binding — a VPC that has a default group
+// always carries at least one group — and the response echoes that group
+// explicitly. A VPC with no default group refuses an empty list with `409`.
 //
 // `202` with the VPC in `updating`, not `200`: the binding is written and
 // echoed in the body, but it is not yet enforced. The groups are rendered onto
@@ -13234,7 +13356,7 @@ var Operations = map[string]OperationInfo{
 			401: {Description: "Unauthorized", Ref: "#/components/responses/Unauthorized"},
 			403: {Description: "Forbidden", Ref: "#/components/responses/Forbidden"},
 			404: {Description: "No such cluster in this project — either it never existed or it has\nalready been deleted (a deleted cluster is not readable, so cancel\nreports it as not found rather than a conflict).\n", Ref: ""},
-			409: {Description: "The cancel could not be applied to the requested operation:\n\n- the cluster is settled with nothing in flight — `active`, or `failed`\n  from a different cause or operation than the requested `executionId`\n  (a `cancelled` cluster retried with the matching `executionId` returns\n  `200`, not `409`) — or it is `deleting`, which has no cancel; or\n- `executionId` does not match the operation now in flight — the cluster\n  has settled and begun a different operation, or a wrong id was supplied\n  (`details[].reason` is `CONFLICT_VERSION`). Re-read the cluster and\n  retry against its current operation.\n\nThe message names the blocking state and what is required.\n\nAlso returned, with top-level `reason: PROJECT_REGION_MISMATCH`, when the project is locked to a different region than the one in the URL. A project's region is immutable once set, so address the project's own region instead of retrying.\n", Ref: ""},
+			409: {Description: "The cancel could not be applied to the requested operation:\n\n- the cluster is settled with nothing in flight — `active`, or `failed`\n  from a different cause or operation than the requested `executionId`\n  (a cluster settled with `operation.status` `cancelled`, `failed` or\n  `active`, retried with the matching `executionId` returns `200`, not\n  `409`) — or it is `deleting`, which has no cancel; or\n- `executionId` does not match the operation now in flight — the cluster\n  has settled and begun a different operation, or a wrong id was supplied\n  (`details[].reason` is `CONFLICT_VERSION`). Re-read the cluster and\n  retry against its current operation.\n\nThe message names the blocking state and what is required.\n\nAlso returned, with top-level `reason: PROJECT_REGION_MISMATCH`, when the project is locked to a different region than the one in the URL. A project's region is immutable once set, so address the project's own region instead of retrying.\n", Ref: ""},
 			500: {Description: "Internal server error", Ref: "#/components/responses/InternalServerError"},
 			503: {Description: "Service unavailable. The server is temporarily unable to handle the\nrequest because a required dependency is not configured (e.g., an upstream\ndependency is not wired up) or cannot be reached. Distinct from 504\nGateway Timeout, which signals a transient upstream stall.\n", Ref: "#/components/responses/ServiceUnavailable"},
 			504: {Description: "The stop could not be requested from the orchestration backend (e.g.\nit was unreachable). Nothing was changed — the cluster is\nleft in its transitional state — so the request is safe to retry.\n", Ref: ""},
@@ -13700,7 +13822,7 @@ var Operations = map[string]OperationInfo{
 			401: {Description: "Unauthorized", Ref: "#/components/responses/Unauthorized"},
 			403: {Description: "Forbidden", Ref: "#/components/responses/Forbidden"},
 			404: {Description: "Not found", Ref: "#/components/responses/NotFound"},
-			409: {Description: "Conflict, with a distinct `details[].reason` per cause:\n\n- `CONFLICT_IMMUTABLE` — the VPC is on a fabric backend other than\n  `nico`. Only that backend has a security-group construct, so a\n  binding here would be recorded and never enforced; it is refused\n  rather than accepted as a posture the fabric cannot deliver.\n- `CONFLICT_IN_USE` — one of:\n  - the VPC is being deleted, so it cannot accept a new binding;\n  - it already has a binding change in flight (`state: updating`) — a\n    second change is refused rather than layered on a render that is\n    running, so wait for the VPC to settle and retry;\n  - `[]` was sent but the VPC has no platform-managed default group to\n    fall back to, so clearing tenant groups would leave it unfiltered;\n  - the VPC was modified concurrently, or a security group in the\n    request began deleting between resolve and write — re-read and retry.\n\nAlso returned, with top-level `reason: PROJECT_REGION_MISMATCH`, when the project is locked to a different region than the one in the URL. A project's region is immutable once set, so address the project's own region instead of retrying.\n", Ref: ""},
+			409: {Description: "Conflict, with a distinct `details[].reason` per cause:\n\n- `CONFLICT_IMMUTABLE` — the VPC is on a fabric backend other than\n  `nico`. Only that backend has a security-group construct, so a\n  binding here would be recorded and never enforced; it is refused\n  rather than accepted as a posture the fabric cannot deliver.\n- `CONFLICT_IN_USE` — one of:\n  - the VPC is being deleted, so it cannot accept a new binding;\n  - it already has a binding change in flight (`state: updating`) — a\n    second change is refused rather than layered on a render that is\n    running, so wait for the VPC to settle and retry;\n  - `[]` was sent but the VPC has no platform-managed default group to\n    fall back to (a VPC with no subnets has none), so clearing tenant\n    groups would leave it unfiltered;\n  - the VPC was modified concurrently, or a security group in the\n    request began deleting between resolve and write — re-read and retry.\n\nAlso returned, with top-level `reason: PROJECT_REGION_MISMATCH`, when the project is locked to a different region than the one in the URL. A project's region is immutable once set, so address the project's own region instead of retrying.\n", Ref: ""},
 			422: {Description: "Semantic validation failure, with `details[].reason:\nINVALID_ARGUMENT`. For example: `securityGroups` omitted, an id that\ndoes not name a security group in this project (every unknown id is\nnamed in the message), a duplicate id, a malformed id, or more than\n16 entries. No partial binding is written.\n", Ref: ""},
 			500: {Description: "Internal server error", Ref: "#/components/responses/InternalServerError"},
 			503: {Description: "Service unavailable. The server is temporarily unable to handle the\nrequest because a required dependency is not configured (e.g., an upstream\ndependency is not wired up) or cannot be reached. Distinct from 504\nGateway Timeout, which signals a transient upstream stall.\n", Ref: "#/components/responses/ServiceUnavailable"},
@@ -13789,7 +13911,7 @@ var Operations = map[string]OperationInfo{
 			403: {Description: "Forbidden", Ref: "#/components/responses/Forbidden"},
 			404: {Description: "Not found", Ref: "#/components/responses/NotFound"},
 			409: {Description: "Conflict. `details[].reason` is `CONFLICT_DUPLICATE` when a store with\nthe supplied `id` already exists in the project — the expected\noutcome of a retried create.\n\nThe same status is returned while the target project is being deleted, and carries `CONFLICT_BACKEND_CAPACITY_EXCEEDED` when the requested class's storage system has no sellable capacity left for `capacityGiB`, and `QUOTA_EXCEEDED` when `capacityGiB` would exceed the organization's or the project's `storage_gib` limit; returned only while `storage_gib` enforcement is on, which it is not by default; nothing is written and each `error.details[]` entry's `metadata` carries `dimension`, `requested`, `admissible`, `bindingScope` and `scopes`, see `Error`.\n\n`CONFLICT_SHARE_TYPE_MISMATCH`: the project already holds a store of another `shareType` in this region that is live or whose removal is not yet confirmed; all such stores of a project in a region share one `shareType`.\n\n`QUOTA_UNASSIGNED`: the organization holds no quota limits while the platform requires them (a default profile is designated), so the create is refused before any limit is measured; `error.reason` is `QUOTA_UNASSIGNED` with no `details[]`, and retrying returns the same result until an operator gives the organization limits, by applying a profile or setting them directly.\n\nAlso returned, with top-level `reason: PROJECT_REGION_MISMATCH`, when the project is locked to a different region than the one in the URL. A project's region is immutable once set, so address the project's own region instead of retrying.\n", Ref: ""},
-			422: {Description: "Any semantic validation failure, with `details[].reason:\nINVALID_ARGUMENT`. For example: `shareType` does not name a class\noffered in this region; an `ipAddress` `consumers[].ref` is not a\nroutable literal IPv4 host address (a prefix, `0.0.0.0`,\n`255.255.255.255`, a loopback, multicast or link-local address are all\nrefused); an `instanceGroup` `consumers[].ref` does not name a group in\nthis project, names one that has been deleted or is being deleted, or\nis a URI rather than a bare `id`; the group has no members yet, or no\nmember carries a grantable IPv4 address yet; an `instanceGroup` entry\nomits `network`, or an `ipAddress` entry carries one; a `network`\nsupplies the hardware identifier that does not go with its `type`, uses\na spelling outside that field's `pattern`, names a fabric that a\nresolved member has no interface on, or carries a hardware identifier\nmatching no interface anywhere in the group; two entries normalize\nto the same `ref`; an `accessLevel` of `ro`, which cannot be granted, or\none outside the enum; a `mountPath` that is not a clean absolute POSIX\npath; more than 64 `consumers`; a consumer list whose resolved\naddresses coalesce into more than 256 access rules; or a `capacityGiB`\nabove the `maxCapacityGiB` the requested class sets on one allocation.\n\nA group that cannot be resolved is a `422` and never a `404`: the\naddressed resource is the store, and the store was found.\n\nThe same status carries `details[0].reason` `STORAGE_BACKEND_MISSING` (the class names no live storage backend), `STORAGE_BACKEND_OUT_OF_SERVICE` (its backend is out of service) or `STORAGE_PLACEMENT_NOT_APPLIED` (the class is not active or its placement was never applied).\n\nThe same status, with the same `reason`, is returned when the region\nhas no storage configured at all. The message names storage as\nunconfigured for the region and no store is persisted. This is a\nproperty of the deployment, not of the request: retrying with a\ndifferent body does not help, and the condition clears only when the\nregion is configured for storage.\n", Ref: ""},
+			422: {Description: "Any semantic validation failure, with `details[].reason:\nINVALID_ARGUMENT`. For example: `shareType` does not name a class\noffered in this region; an `ipAddress` `consumers[].ref` is not a\nroutable literal IPv4 host address (a prefix, `0.0.0.0`,\n`255.255.255.255`, a loopback, multicast or link-local address are all\nrefused); an `instanceGroup` `consumers[].ref` does not name a group in\nthis project, names one that has been deleted or is being deleted, or\nis a URI rather than a bare `id`; the group has no members yet, or no\nmember carries a grantable IPv4 address yet; an `instanceGroup` entry\nomits `network`, or an `ipAddress` entry carries one; a `network`\nsupplies the hardware identifier that does not go with its `type`, uses\na spelling outside that field's `pattern`, names a fabric that a\nmember not being provisioned or wiped, not yet provisioned, `degraded`\nor being released has no interface on, or carries a hardware identifier\nmatching no interface anywhere in the group; two entries normalize\nto the same `ref`; an `accessLevel` of `ro`, which cannot be granted, or\none outside the enum; a `mountPath` that is not a clean absolute POSIX\npath; more than 64 `consumers`; a consumer list whose resolved\naddresses coalesce into more than 256 access rules; or a `capacityGiB`\nabove the `maxCapacityGiB` the requested class sets on one allocation.\n\nA group that cannot be resolved is a `422` and never a `404`: the\naddressed resource is the store, and the store was found.\n\nThe same status carries `details[0].reason` `STORAGE_BACKEND_MISSING` (the class names no live storage backend), `STORAGE_BACKEND_OUT_OF_SERVICE` (its backend is out of service) or `STORAGE_PLACEMENT_NOT_APPLIED` (the class is not active or its placement was never applied).\n\nThe same status, with the same `reason`, is returned when the region\nhas no storage configured at all. The message names storage as\nunconfigured for the region and no store is persisted. This is a\nproperty of the deployment, not of the request: retrying with a\ndifferent body does not help, and the condition clears only when the\nregion is configured for storage.\n", Ref: ""},
 			500: {Description: "Internal server error", Ref: "#/components/responses/InternalServerError"},
 			503: {Description: "The project check or the storage quota check could not be made (organizations unreachable); nothing was written, retry.", Ref: ""},
 			504: {Description: "Gateway timeout. The server, while acting as a gateway, did not receive a\ntimely response from an upstream dependency. Retries with backoff are\nappropriate.\n", Ref: "#/components/responses/GatewayTimeout"},
@@ -13805,7 +13927,7 @@ var Operations = map[string]OperationInfo{
 			401: {Description: "Unauthorized", Ref: "#/components/responses/Unauthorized"},
 			403: {Description: "Forbidden", Ref: "#/components/responses/Forbidden"},
 			404: {Description: "Not found", Ref: "#/components/responses/NotFound"},
-			409: {Description: "Conflict, with `details[].reason: CONFLICT_IN_USE` — the store cannot\nbe deleted right now. Only `active` and `failed` are deletable.\n\n- The store is still `creating`. Deleting it would race the in-flight\n  provisioning and leave the backing object behind with nothing owning\n  it. Poll until the store reaches `active` or `failed`, then delete.\n  This applies to `force=true` as well: a purge must not race an\n  in-flight create.\n- A concurrent write moved the store out of a deletable state between\n  the existence check and the delete.\n- The store is `failed` for a reason that teardown cannot clear —\n  storage is unconfigured or unreachable for the region — and that\n  failure is less than 15 minutes old. Retrying inside that cooldown\n  would restart a pass that cannot converge. Fix the region's storage\n  configuration and retry once the cooldown has elapsed, or remove the\n  record with `force=true`, accepting that any backing object is left\n  behind. The cooldown runs from the moment the store last changed, so\n  the `Retry-After` header carries what remains of it at the time of the\n  refusal. The store's `etag` is unchanged by a refused delete.\n- The store is `failed` after a create whose rollback could not remove\n  the object it had already applied, and no namespace was recorded for\n  it, so teardown has nothing to address. Deleting the record would\n  report a store that never reached the backend when the opposite is\n  true. Locate the object from the worker log for the store's execution\n  and remove it by hand, then purge the record with `force=true`.\n- The store is `active` but carries no recorded namespace, so its\n  backing object provably exists and teardown cannot address it.\n  Deleting the record would leave that object unreferenced. Remove it\n  by hand, then purge the record with `force=true`.\n- The store is `active` and still lists `consumers`, whose access\n  teardown would revoke. Clear them with `PATCH {\"consumers\": []}`,\n  then delete, or purge with `force=true`.\n- The store is `active` and a change to it is still being applied\n  (`reconciling: true`), or its empty `exportLocations` are being re-read\n  (for a few minutes, with `reconciling: false`). Wait for\n  `reconciling: false` after a change, back off and retry during a\n  re-check, or purge with `force=true`.\n\nA store already `deleting` is NOT a conflict: the repeated DELETE is an\nidempotent `204`. Re-read the store and retry once it settles.\n\nAlso returned, with top-level `reason: PROJECT_REGION_MISMATCH`, when the project is locked to a different region than the one in the URL. A project's region is immutable once set, so address the project's own region instead of retrying.\n", Ref: ""},
+			409: {Description: "Conflict, with `details[].reason: CONFLICT_IN_USE` — the store cannot\nbe deleted right now. Only `active` and `failed` are deletable.\n\n- The store is still `creating`. Deleting it would race the in-flight\n  provisioning and leave the backing object behind with nothing owning\n  it. Poll until the store reaches `active` or `failed`, then delete.\n  This applies to `force=true` as well: a purge must not race an\n  in-flight create.\n- A concurrent write moved the store out of a deletable state between\n  the existence check and the delete.\n- The store is `failed` for a reason that teardown cannot clear —\n  storage is unconfigured or unreachable for the region — and that\n  failure is less than 15 minutes old. Retrying inside that cooldown\n  would restart a pass that cannot converge. Fix the region's storage\n  configuration and retry once the cooldown has elapsed, or have an\n  operator remove the record with `force=true`, accepting that any backing object is left\n  behind. The cooldown runs from the moment the store last changed, so\n  the `Retry-After` header carries what remains of it at the time of the\n  refusal. The store's `etag` is unchanged by a refused delete.\n- The store is `failed` after a create whose rollback could not remove\n  the object it had already applied, and no namespace was recorded for\n  it, so teardown has nothing to address. Deleting the record would\n  report a store that never reached the backend when the opposite is\n  true. Locate the object from the worker log for the store's execution\n  and remove it by hand, then have an operator purge the record with\n  `force=true`.\n- The store is `active` but carries no recorded namespace, so its\n  backing object provably exists and teardown cannot address it.\n  Deleting the record would leave that object unreferenced. Remove it\n  by hand, then have an operator purge the record with `force=true`.\n- The store is `active` and still lists `consumers`, whose access\n  teardown would revoke. Clear them with `PATCH {\"consumers\": []}`,\n  then delete, or have an operator purge with `force=true`.\n- The store is `active` and a change to it is still being applied\n  (`reconciling: true`), or its empty `exportLocations` are being re-read\n  (for a few minutes, with `reconciling: false`). Wait for\n  `reconciling: false` after a change, back off and retry during a\n  re-check, or have an operator purge with `force=true`.\n\nA store already `deleting` is NOT a conflict: the repeated DELETE is an\nidempotent `204`. Re-read the store and retry once it settles.\n\nAlso returned, with top-level `reason: PROJECT_REGION_MISMATCH`, when the project is locked to a different region than the one in the URL. A project's region is immutable once set, so address the project's own region instead of retrying.\n", Ref: ""},
 			500: {Description: "Internal server error", Ref: "#/components/responses/InternalServerError"},
 			504: {Description: "Gateway timeout. The server, while acting as a gateway, did not receive a\ntimely response from an upstream dependency. Retries with backoff are\nappropriate.\n", Ref: "#/components/responses/GatewayTimeout"},
 		},
@@ -13834,7 +13956,7 @@ var Operations = map[string]OperationInfo{
 			403: {Description: "Forbidden", Ref: "#/components/responses/Forbidden"},
 			404: {Description: "Not found", Ref: "#/components/responses/NotFound"},
 			409: {Description: "Conflict, with a distinct `details[].reason` per cause:\n\n- `CONFLICT_IMMUTABLE` — the body carried `shareType`, which is fixed\n  for the life of the store.\n- `CONFLICT_CAPACITY_BELOW_USAGE` — `capacityGiB` is below the usage last measured on the store; refused only when the store has a measured usage, otherwise the size change goes to the backend.\n- `CONFLICT_VERSION` — the supplied `etag` does not match the\n  store's current revision, so the store changed since it was read;\n  re-read and retry.\n- `CONFLICT_IN_USE` — the store is not in a state that accepts\n  updates, because it is `creating`, `deleting` or `failed`, a previous\n  capacity change is still settling its quota accounting, or the\n  reconcile sweep is charging the store's quota; retry shortly.\n- `QUOTA_EXCEEDED` — the growth over the capacity the store's quota hold already covers would exceed a `storage_gib` limit; `requested` and `admissible` are increases in GiB, see `Error`. Returned only while `storage_gib` enforcement is on, which it is not by default, and only for a store that holds quota: a store created before its organization had a `storage_gib` limit is not refused on growth until the sweep charges it, within one sweep period.\n- `QUOTA_UNASSIGNED` — the organization holds no quota limits while the platform requires them (a default profile is designated), so the resize is refused before any limit is measured; no `details[]`, and retrying returns the same result until an operator gives the organization limits, by applying a profile or setting them directly.\n- `CONFLICT_BACKEND_CAPACITY_EXCEEDED` — the class's storage system has no sellable capacity left for the increment.\n\nAlso returned, with top-level `reason: PROJECT_REGION_MISMATCH`, when the project is locked to a different region than the one in the URL. A project's region is immutable once set, so address the project's own region instead of retrying.\n", Ref: ""},
-			422: {Description: "Any semantic validation failure, with `details[].reason:\nINVALID_ARGUMENT`. For example: an `ipAddress` `consumers[].ref` is not\na routable literal IPv4 host address (a prefix, `0.0.0.0`,\n`255.255.255.255`, a loopback, multicast or link-local address are all\nrefused); an `instanceGroup` `consumers[].ref` does not name a group in\nthis project, names one that has been deleted or is being deleted, or\nis a URI rather than a bare `id`; the group has no members yet, or no\nmember carries a grantable IPv4 address yet; an `instanceGroup` entry\nomits `network`, or an `ipAddress` entry carries one; a `network`\nsupplies the hardware identifier that does not go with its `type`, uses\na spelling outside that field's `pattern`, names a fabric that a\nresolved member has no interface on, or carries a hardware identifier\nmatching no interface anywhere in the group; two entries normalize\nto the same `ref`; an `accessLevel` of `ro`, which cannot be granted, or\none outside the enum; a `mountPath` that is not a clean absolute POSIX\npath; more than 64 `consumers`; a consumer list whose resolved\naddresses coalesce into more than 256 access rules; or a `capacityGiB`\nabove the `maxCapacityGiB` the class sets on one allocation — the\nceiling binds the resulting size, not the increment.\n\nA group that cannot be resolved is a `422` and never a `404`: the\naddressed resource is the store, and the store was found.\n\nAn expand carries the same storage `details[0].reason` as a create when the store's class cannot place the increment.\n", Ref: ""},
+			422: {Description: "Any semantic validation failure, with `details[].reason:\nINVALID_ARGUMENT`. For example: an `ipAddress` `consumers[].ref` is not\na routable literal IPv4 host address (a prefix, `0.0.0.0`,\n`255.255.255.255`, a loopback, multicast or link-local address are all\nrefused); an `instanceGroup` `consumers[].ref` does not name a group in\nthis project, names one that has been deleted or is being deleted, or\nis a URI rather than a bare `id`; the group has no members yet, or no\nmember carries a grantable IPv4 address yet; an `instanceGroup` entry\nomits `network`, or an `ipAddress` entry carries one; a `network`\nsupplies the hardware identifier that does not go with its `type`, uses\na spelling outside that field's `pattern`, names a fabric that a\nmember not being provisioned or wiped, not yet provisioned, `degraded`\nor being released has no interface on, or carries a hardware identifier\nmatching no interface anywhere in the group; two entries normalize\nto the same `ref`; an `accessLevel` of `ro`, which cannot be granted, or\none outside the enum; a `mountPath` that is not a clean absolute POSIX\npath; more than 64 `consumers`; a consumer list whose resolved\naddresses coalesce into more than 256 access rules; or a `capacityGiB`\nabove the `maxCapacityGiB` the class sets on one allocation — the\nceiling binds the resulting size, not the increment.\n\nA group that cannot be resolved is a `422` and never a `404`: the\naddressed resource is the store, and the store was found.\n\nAn expand carries the same storage `details[0].reason` as a create when the store's class cannot place the increment.\n", Ref: ""},
 			500: {Description: "Internal server error", Ref: "#/components/responses/InternalServerError"},
 			503: {Description: "The capacity change could not be checked against the quota; nothing was changed, retry.", Ref: ""},
 			504: {Description: "Gateway timeout. The server, while acting as a gateway, did not receive a\ntimely response from an upstream dependency. Retries with backoff are\nappropriate.\n", Ref: "#/components/responses/GatewayTimeout"},
@@ -14200,6 +14322,25 @@ type ClientWithResponsesInterface interface {
 	// and is stable across retries. A duplicate is also possible after a `2xx`: if the
 	// server fails to record the acknowledgement, the delivery is re-sent.
 	//
+	// ## When an endpoint keeps failing
+	//
+	// After 3 deliveries in a row are dead-lettered, the subscription's creator and
+	// the administrators of its organization (platform administrators, for a
+	// subscription in the provider partition) receive one in-app notice that the
+	// endpoint is failing.
+	//
+	// Once at least 10 deliveries in a row have been dead-lettered, in a run of
+	// failures that began at least 72 hours ago, the subscription is turned off:
+	// `is_active` becomes `false`, `disabled_at` records when, every delivery still
+	// queued or waiting on a retry is dead-lettered, and no further events are sent.
+	// Both conditions must hold, so neither a burst of failures in one bad hour nor
+	// an occasional failure turns an endpoint off. A successful (`2xx`) delivery ends
+	// the run. The same people receive one in-app notice that it was turned off.
+	//
+	// These are the defaults; a deployment may set other numbers. A disabled
+	// subscription cannot be turned back on: fix the endpoint, delete the
+	// subscription, and create it again, which issues a new id and signing secret.
+	//
 	// ## Payload contract and versioning
 	//
 	// The webhook body (`NotificationEvent`) is a public contract, and it evolves
@@ -14433,6 +14574,25 @@ type ClientWithResponsesInterface interface {
 	// and is stable across retries. A duplicate is also possible after a `2xx`: if the
 	// server fails to record the acknowledgement, the delivery is re-sent.
 	//
+	// ## When an endpoint keeps failing
+	//
+	// After 3 deliveries in a row are dead-lettered, the subscription's creator and
+	// the administrators of its organization (platform administrators, for a
+	// subscription in the provider partition) receive one in-app notice that the
+	// endpoint is failing.
+	//
+	// Once at least 10 deliveries in a row have been dead-lettered, in a run of
+	// failures that began at least 72 hours ago, the subscription is turned off:
+	// `is_active` becomes `false`, `disabled_at` records when, every delivery still
+	// queued or waiting on a retry is dead-lettered, and no further events are sent.
+	// Both conditions must hold, so neither a burst of failures in one bad hour nor
+	// an occasional failure turns an endpoint off. A successful (`2xx`) delivery ends
+	// the run. The same people receive one in-app notice that it was turned off.
+	//
+	// These are the defaults; a deployment may set other numbers. A disabled
+	// subscription cannot be turned back on: fix the endpoint, delete the
+	// subscription, and create it again, which issues a new id and signing secret.
+	//
 	// ## Payload contract and versioning
 	//
 	// The webhook body (`NotificationEvent`) is a public contract, and it evolves
@@ -14655,6 +14815,17 @@ type ClientWithResponsesInterface interface {
 	// **Visibility:** `internal` · `public` (x-visibility)
 	//
 	// List all organizations accessible to authenticated user.
+	//
+	// For an organization the caller is listed because of their own role in it,
+	// the row carries no more than `GET /organizations/{id}` returns to the same
+	// caller. When that role does not grant `org.settings.read` (for example a
+	// compute-only role, or a role in a single project of the organization), the
+	// organization is still listed, so its projects can be reached, but its row
+	// is reduced to identity: `id`, `uid`, `selfLink`, `displayName`, `status`,
+	// `version`, `createdAt` and `updatedAt`. `contactEmail`, `executionId`,
+	// `memberCount` and `pendingInviteCount` are omitted, `description` is an
+	// empty string, and `labels` is an empty object. A platform administrator
+	// who can list every organization receives every row in full.
 	//
 	// Returns a wrapper object for the known response body format(s).
 	//
@@ -15272,10 +15443,14 @@ type ClientWithResponsesInterface interface {
 	// transitional `state` while the run winds down. When the run ends the cluster
 	// settles the usual way: normally `failed` with `stateReason` `CANCELLED`
 	// (`operation.status` `cancelled`), also when the run ignores the stop and the
-	// watchdog force-fails it; but a run that completes before the stop takes
-	// effect settles `active` instead (`operation.status` `succeeded`). Wait for
-	// either settled state before deleting; a `DELETE` issued while the cluster is
-	// still cancelling is refused with `409`.
+	// watchdog force-fails it. A scale stopped before it changed the cluster
+	// normally settles `active` with its node counts unchanged, `operation.status`
+	// `cancelled`, `operation.reason` `CANCELLED` and no `stateReason`; when that
+	// outcome cannot be confirmed, it settles `failed` with `stateReason`
+	// `CANCELLED` instead. A run that completes before the stop takes effect
+	// settles `active` with `operation.status` `succeeded`. Wait for a settled
+	// state before deleting; a `DELETE` issued while the cluster is still
+	// cancelling is refused with `409`.
 	//
 	// Admitted only while an operation is in flight: the cluster must be
 	// `creating` or `updating`. The engine execution is asked to stop first; if
@@ -15291,12 +15466,13 @@ type ClientWithResponsesInterface interface {
 	// the cancel is refused rather than stopping the newer operation.
 	//
 	// Retrying the cancel — the same `executionId` on a cluster that has since
-	// settled `failed` with `operation.status` `cancelled` — returns `200` with
-	// that settled cluster, so the operation is idempotent; a cancel that lost to
-	// completion leaves nothing to cancel, so its retry is refused with `409` like
-	// any other settled cluster. Cancelling is rejected
-	// with `409` when the cluster is otherwise settled with nothing in flight
-	// (`active`, or `failed` from a different cause or operation), or is `deleting`,
+	// settled with `operation.status` `cancelled` (`failed`, or `active` after a
+	// scale stopped before it changed the cluster) — returns `200` with that
+	// settled cluster, so the operation is idempotent; a cancel that lost to
+	// completion leaves nothing to cancel, so its retry is refused with `409`
+	// like any other settled cluster. Cancelling is rejected with `409` when the
+	// cluster is otherwise settled with nothing in flight
+	// (`active` or `failed` from a different cause or operation), or is `deleting`,
 	// which has no cancel, or when `executionId` does not match the operation now
 	// in flight; the message names the blocking state. A missing or empty body is
 	// rejected with `400`. A cluster that has already been deleted is not found and
@@ -15317,10 +15493,14 @@ type ClientWithResponsesInterface interface {
 	// transitional `state` while the run winds down. When the run ends the cluster
 	// settles the usual way: normally `failed` with `stateReason` `CANCELLED`
 	// (`operation.status` `cancelled`), also when the run ignores the stop and the
-	// watchdog force-fails it; but a run that completes before the stop takes
-	// effect settles `active` instead (`operation.status` `succeeded`). Wait for
-	// either settled state before deleting; a `DELETE` issued while the cluster is
-	// still cancelling is refused with `409`.
+	// watchdog force-fails it. A scale stopped before it changed the cluster
+	// normally settles `active` with its node counts unchanged, `operation.status`
+	// `cancelled`, `operation.reason` `CANCELLED` and no `stateReason`; when that
+	// outcome cannot be confirmed, it settles `failed` with `stateReason`
+	// `CANCELLED` instead. A run that completes before the stop takes effect
+	// settles `active` with `operation.status` `succeeded`. Wait for a settled
+	// state before deleting; a `DELETE` issued while the cluster is still
+	// cancelling is refused with `409`.
 	//
 	// Admitted only while an operation is in flight: the cluster must be
 	// `creating` or `updating`. The engine execution is asked to stop first; if
@@ -15336,12 +15516,13 @@ type ClientWithResponsesInterface interface {
 	// the cancel is refused rather than stopping the newer operation.
 	//
 	// Retrying the cancel — the same `executionId` on a cluster that has since
-	// settled `failed` with `operation.status` `cancelled` — returns `200` with
-	// that settled cluster, so the operation is idempotent; a cancel that lost to
-	// completion leaves nothing to cancel, so its retry is refused with `409` like
-	// any other settled cluster. Cancelling is rejected
-	// with `409` when the cluster is otherwise settled with nothing in flight
-	// (`active`, or `failed` from a different cause or operation), or is `deleting`,
+	// settled with `operation.status` `cancelled` (`failed`, or `active` after a
+	// scale stopped before it changed the cluster) — returns `200` with that
+	// settled cluster, so the operation is idempotent; a cancel that lost to
+	// completion leaves nothing to cancel, so its retry is refused with `409`
+	// like any other settled cluster. Cancelling is rejected with `409` when the
+	// cluster is otherwise settled with nothing in flight
+	// (`active` or `failed` from a different cause or operation), or is `deleting`,
 	// which has no cancel, or when `executionId` does not match the operation now
 	// in flight; the message names the blocking state. A missing or empty body is
 	// rejected with `400`. A cluster that has already been deleted is not found and
@@ -16249,8 +16430,9 @@ type ClientWithResponsesInterface interface {
 	// set-the-binding action with replace semantics, not a partial merge of VPC
 	// fields: the body carries exactly one field and the list sent becomes the
 	// entire binding. An empty list reinstates the VPC's platform-managed default
-	// group rather than clearing the binding — a VPC always carries at least one
-	// group — and the response echoes that group explicitly.
+	// group rather than clearing the binding — a VPC that has a default group
+	// always carries at least one group — and the response echoes that group
+	// explicitly. A VPC with no default group refuses an empty list with `409`.
 	//
 	// `202` with the VPC in `updating`, not `200`: the binding is written and
 	// echoed in the body, but it is not yet enforced. The groups are rendered onto
@@ -16284,8 +16466,9 @@ type ClientWithResponsesInterface interface {
 	// set-the-binding action with replace semantics, not a partial merge of VPC
 	// fields: the body carries exactly one field and the list sent becomes the
 	// entire binding. An empty list reinstates the VPC's platform-managed default
-	// group rather than clearing the binding — a VPC always carries at least one
-	// group — and the response echoes that group explicitly.
+	// group rather than clearing the binding — a VPC that has a default group
+	// always carries at least one group — and the response echoes that group
+	// explicitly. A VPC with no default group refuses an empty list with `409`.
 	//
 	// `202` with the VPC in `updating`, not `200`: the binding is written and
 	// echoed in the body, but it is not yet enforced. The groups are rendered onto
@@ -23993,6 +24176,25 @@ func (c *ClientWithResponses) ListWebhookSubscriptionsWithResponse(ctx context.C
 // and is stable across retries. A duplicate is also possible after a `2xx`: if the
 // server fails to record the acknowledgement, the delivery is re-sent.
 //
+// ## When an endpoint keeps failing
+//
+// After 3 deliveries in a row are dead-lettered, the subscription's creator and
+// the administrators of its organization (platform administrators, for a
+// subscription in the provider partition) receive one in-app notice that the
+// endpoint is failing.
+//
+// Once at least 10 deliveries in a row have been dead-lettered, in a run of
+// failures that began at least 72 hours ago, the subscription is turned off:
+// `is_active` becomes `false`, `disabled_at` records when, every delivery still
+// queued or waiting on a retry is dead-lettered, and no further events are sent.
+// Both conditions must hold, so neither a burst of failures in one bad hour nor
+// an occasional failure turns an endpoint off. A successful (`2xx`) delivery ends
+// the run. The same people receive one in-app notice that it was turned off.
+//
+// These are the defaults; a deployment may set other numbers. A disabled
+// subscription cannot be turned back on: fix the endpoint, delete the
+// subscription, and create it again, which issues a new id and signing secret.
+//
 // ## Payload contract and versioning
 //
 // The webhook body (`NotificationEvent`) is a public contract, and it evolves
@@ -24233,6 +24435,25 @@ func (c *ClientWithResponses) CreateWebhookSubscriptionWithBodyWithResponse(ctx 
 // `X-K0r-Event-Id`) pair, which is the server's own uniqueness key for a delivery
 // and is stable across retries. A duplicate is also possible after a `2xx`: if the
 // server fails to record the acknowledgement, the delivery is re-sent.
+//
+// ## When an endpoint keeps failing
+//
+// After 3 deliveries in a row are dead-lettered, the subscription's creator and
+// the administrators of its organization (platform administrators, for a
+// subscription in the provider partition) receive one in-app notice that the
+// endpoint is failing.
+//
+// Once at least 10 deliveries in a row have been dead-lettered, in a run of
+// failures that began at least 72 hours ago, the subscription is turned off:
+// `is_active` becomes `false`, `disabled_at` records when, every delivery still
+// queued or waiting on a retry is dead-lettered, and no further events are sent.
+// Both conditions must hold, so neither a burst of failures in one bad hour nor
+// an occasional failure turns an endpoint off. A successful (`2xx`) delivery ends
+// the run. The same people receive one in-app notice that it was turned off.
+//
+// These are the defaults; a deployment may set other numbers. A disabled
+// subscription cannot be turned back on: fix the endpoint, delete the
+// subscription, and create it again, which issues a new id and signing secret.
 //
 // ## Payload contract and versioning
 //
@@ -24486,6 +24707,17 @@ func (c *ClientWithResponses) RotateWebhookSubscriptionSecretWithResponse(ctx co
 // **Visibility:** `internal` · `public` (x-visibility)
 //
 // List all organizations accessible to authenticated user.
+//
+// For an organization the caller is listed because of their own role in it,
+// the row carries no more than `GET /organizations/{id}` returns to the same
+// caller. When that role does not grant `org.settings.read` (for example a
+// compute-only role, or a role in a single project of the organization), the
+// organization is still listed, so its projects can be reached, but its row
+// is reduced to identity: `id`, `uid`, `selfLink`, `displayName`, `status`,
+// `version`, `createdAt` and `updatedAt`. `contactEmail`, `executionId`,
+// `memberCount` and `pendingInviteCount` are omitted, `description` is an
+// empty string, and `labels` is an empty object. A platform administrator
+// who can list every organization receives every row in full.
 //
 // Returns a wrapper object for the known response body format(s).
 //
@@ -25288,10 +25520,14 @@ func (c *ClientWithResponses) UpdateClusterWithResponse(ctx context.Context, reg
 // transitional `state` while the run winds down. When the run ends the cluster
 // settles the usual way: normally `failed` with `stateReason` `CANCELLED`
 // (`operation.status` `cancelled`), also when the run ignores the stop and the
-// watchdog force-fails it; but a run that completes before the stop takes
-// effect settles `active` instead (`operation.status` `succeeded`). Wait for
-// either settled state before deleting; a `DELETE` issued while the cluster is
-// still cancelling is refused with `409`.
+// watchdog force-fails it. A scale stopped before it changed the cluster
+// normally settles `active` with its node counts unchanged, `operation.status`
+// `cancelled`, `operation.reason` `CANCELLED` and no `stateReason`; when that
+// outcome cannot be confirmed, it settles `failed` with `stateReason`
+// `CANCELLED` instead. A run that completes before the stop takes effect
+// settles `active` with `operation.status` `succeeded`. Wait for a settled
+// state before deleting; a `DELETE` issued while the cluster is still
+// cancelling is refused with `409`.
 //
 // Admitted only while an operation is in flight: the cluster must be
 // `creating` or `updating`. The engine execution is asked to stop first; if
@@ -25307,12 +25543,13 @@ func (c *ClientWithResponses) UpdateClusterWithResponse(ctx context.Context, reg
 // the cancel is refused rather than stopping the newer operation.
 //
 // Retrying the cancel — the same `executionId` on a cluster that has since
-// settled `failed` with `operation.status` `cancelled` — returns `200` with
-// that settled cluster, so the operation is idempotent; a cancel that lost to
-// completion leaves nothing to cancel, so its retry is refused with `409` like
-// any other settled cluster. Cancelling is rejected
-// with `409` when the cluster is otherwise settled with nothing in flight
-// (`active`, or `failed` from a different cause or operation), or is `deleting`,
+// settled with `operation.status` `cancelled` (`failed`, or `active` after a
+// scale stopped before it changed the cluster) — returns `200` with that
+// settled cluster, so the operation is idempotent; a cancel that lost to
+// completion leaves nothing to cancel, so its retry is refused with `409`
+// like any other settled cluster. Cancelling is rejected with `409` when the
+// cluster is otherwise settled with nothing in flight
+// (`active` or `failed` from a different cause or operation), or is `deleting`,
 // which has no cancel, or when `executionId` does not match the operation now
 // in flight; the message names the blocking state. A missing or empty body is
 // rejected with `400`. A cluster that has already been deleted is not found and
@@ -25339,10 +25576,14 @@ func (c *ClientWithResponses) CancelClusterWithBodyWithResponse(ctx context.Cont
 // transitional `state` while the run winds down. When the run ends the cluster
 // settles the usual way: normally `failed` with `stateReason` `CANCELLED`
 // (`operation.status` `cancelled`), also when the run ignores the stop and the
-// watchdog force-fails it; but a run that completes before the stop takes
-// effect settles `active` instead (`operation.status` `succeeded`). Wait for
-// either settled state before deleting; a `DELETE` issued while the cluster is
-// still cancelling is refused with `409`.
+// watchdog force-fails it. A scale stopped before it changed the cluster
+// normally settles `active` with its node counts unchanged, `operation.status`
+// `cancelled`, `operation.reason` `CANCELLED` and no `stateReason`; when that
+// outcome cannot be confirmed, it settles `failed` with `stateReason`
+// `CANCELLED` instead. A run that completes before the stop takes effect
+// settles `active` with `operation.status` `succeeded`. Wait for a settled
+// state before deleting; a `DELETE` issued while the cluster is still
+// cancelling is refused with `409`.
 //
 // Admitted only while an operation is in flight: the cluster must be
 // `creating` or `updating`. The engine execution is asked to stop first; if
@@ -25358,12 +25599,13 @@ func (c *ClientWithResponses) CancelClusterWithBodyWithResponse(ctx context.Cont
 // the cancel is refused rather than stopping the newer operation.
 //
 // Retrying the cancel — the same `executionId` on a cluster that has since
-// settled `failed` with `operation.status` `cancelled` — returns `200` with
-// that settled cluster, so the operation is idempotent; a cancel that lost to
-// completion leaves nothing to cancel, so its retry is refused with `409` like
-// any other settled cluster. Cancelling is rejected
-// with `409` when the cluster is otherwise settled with nothing in flight
-// (`active`, or `failed` from a different cause or operation), or is `deleting`,
+// settled with `operation.status` `cancelled` (`failed`, or `active` after a
+// scale stopped before it changed the cluster) — returns `200` with that
+// settled cluster, so the operation is idempotent; a cancel that lost to
+// completion leaves nothing to cancel, so its retry is refused with `409`
+// like any other settled cluster. Cancelling is rejected with `409` when the
+// cluster is otherwise settled with nothing in flight
+// (`active` or `failed` from a different cause or operation), or is `deleting`,
 // which has no cancel, or when `executionId` does not match the operation now
 // in flight; the message names the blocking state. A missing or empty body is
 // rejected with `400`. A cluster that has already been deleted is not found and
@@ -26488,8 +26730,9 @@ func (c *ClientWithResponses) GetVPCWithResponse(ctx context.Context, region Reg
 // set-the-binding action with replace semantics, not a partial merge of VPC
 // fields: the body carries exactly one field and the list sent becomes the
 // entire binding. An empty list reinstates the VPC's platform-managed default
-// group rather than clearing the binding — a VPC always carries at least one
-// group — and the response echoes that group explicitly.
+// group rather than clearing the binding — a VPC that has a default group
+// always carries at least one group — and the response echoes that group
+// explicitly. A VPC with no default group refuses an empty list with `409`.
 //
 // `202` with the VPC in `updating`, not `200`: the binding is written and
 // echoed in the body, but it is not yet enforced. The groups are rendered onto
@@ -26528,8 +26771,9 @@ func (c *ClientWithResponses) SetVPCSecurityGroupsWithBodyWithResponse(ctx conte
 // set-the-binding action with replace semantics, not a partial merge of VPC
 // fields: the body carries exactly one field and the list sent becomes the
 // entire binding. An empty list reinstates the VPC's platform-managed default
-// group rather than clearing the binding — a VPC always carries at least one
-// group — and the response echoes that group explicitly.
+// group rather than clearing the binding — a VPC that has a default group
+// always carries at least one group — and the response echoes that group
+// explicitly. A VPC with no default group refuses an empty list with `409`.
 //
 // `202` with the VPC in `updating`, not `200`: the binding is written and
 // echoed in the body, but it is not yet enforced. The groups are rendered onto

@@ -149,12 +149,6 @@ func TestThereIsNoOrganizationAttribute(t *testing.T) {
 
 // Every registered name is non-empty, starts with the provider's prefix, and
 // is registered once per kind.
-//
-// It asks the provider for its real registrations and instantiates each one,
-// which is the only way to see the name a resource reports. Metadata is a
-// method, not a field. Whether a name is built from the constant or spelled
-// out can't be seen from the value, and `make name-audit` is what fails on Go
-// that writes the name down.
 func TestEveryRegisteredNameIsPrefixedAndUnique(t *testing.T) {
 	t.Parallel()
 

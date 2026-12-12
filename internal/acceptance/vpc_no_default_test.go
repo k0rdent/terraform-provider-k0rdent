@@ -27,6 +27,7 @@ resource %q "test" {
 // the VPC instead, and the group's delete waits for the VPC to go with its
 // cluster, so one `terraform destroy` ends with nothing left.
 func TestAccABindingOnAVPCWithNoDefaultGroupDestroysInOneRun(t *testing.T) {
+	fakeOnly(t, countsServed)
 	t.Parallel()
 	if runtime.GOOS == "windows" {
 		skipTest(t, "the CLI sequence runs on unix")
@@ -78,9 +79,9 @@ func TestAccABindingOnAVPCWithNoDefaultGroupDestroysInOneRun(t *testing.T) {
 		t.Errorf("state isn't empty after the destroy:\n%s", listed)
 	}
 	for _, path := range []string{
-		clusterPath(map[string]string{"region": "us-texas-1", "project": project, "id": cluster}),
+		clusterPath(map[string]string{"region": accRegion, "project": project, "id": cluster}),
 		vpcPath,
-		securityGroupPath(map[string]string{"region": "us-texas-1", "project": project, "id": group}),
+		securityGroupPath(map[string]string{"region": accRegion, "project": project, "id": group}),
 	} {
 		if status, _, err := readFake(path); err != nil || status != http.StatusNotFound {
 			t.Errorf("%s is still there after the destroy: %d %v", path, status, err)
@@ -124,11 +125,11 @@ resource %q "test" {
 		t.Fatalf("the apply failed:\n%s", out)
 	}
 	vpc := "vpc-" + cluster
-	if err := postFake("/v1/regions/us-texas-1/projects/demo/networking/vpcs/"+vpc,
+	if err := postFake("/v1/regions/"+accRegion+"/projects/"+accProject+"/networking/vpcs/"+vpc,
 		`{"securityGroups":["`+group+`"]}`); err != nil {
 		t.Fatal(err)
 	}
-	awaitFakeState(t, "/v1/regions/us-texas-1/projects/demo/networking/vpcs/"+vpc, "active")
+	awaitFakeState(t, "/v1/regions/"+accRegion+"/projects/"+accProject+"/networking/vpcs/"+vpc, "active")
 
 	started := time.Now()
 	out, ok := c.run("destroy", "-auto-approve", "-target", securityGroupType+".test")
@@ -186,6 +187,7 @@ resource %q "test" {
 // at plan, whether it's created that way or changed to it, and the plan
 // writes nothing. A VPC with a default group takes `[]` as before.
 func TestAccAnEmptyBindingOnAVPCWithNoDefaultGroupFailsAtPlan(t *testing.T) {
+	fakeOnly(t, countsServed)
 	t.Parallel()
 	if runtime.GOOS == "windows" {
 		skipTest(t, "the CLI sequence runs on unix")

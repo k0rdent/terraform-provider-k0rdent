@@ -15,6 +15,7 @@ import (
 // Leaving `node_pool` out reads every pool the platform created into state,
 // and the next plan has to accept that rather than propose an update.
 func TestAccClusterWithoutNodePoolPlansEmpty(t *testing.T) {
+	fakeOnly(t, "it checks the pools and node count of the fake's cluster type")
 	t.Parallel()
 	const name = "acc-no-pool"
 	config := fmt.Sprintf(`
@@ -23,7 +24,7 @@ resource %q "test" {
   cluster_type = %q
 }
 `, clusterType, name, clusterTypeRef)
-	resource.Test(t, resource.TestCase{
+	accTest(t, resource.TestCase{
 		ProtoV6ProviderFactories: protoV6,
 		CheckDestroy:             checkGone(clusterType, clusterPath),
 		Steps: []resource.TestStep{
@@ -33,7 +34,7 @@ resource %q "test" {
 					plancheck.ExpectEmptyPlan(),
 				}},
 				Check: resource.ComposeAggregateTestCheckFunc(
-					resource.TestCheckResourceAttr(clusterAddr, "node_pool.gpu-workers.node_count", "2"),
+					resource.TestCheckResourceAttr(clusterAddr, "node_pool."+accWorkerPool+".node_count", "2"),
 					resource.TestCheckResourceAttr(clusterAddr, "node_pool.control-plane.node_count", "1"),
 					resource.TestCheckResourceAttr(clusterAddr, "node_count", "3"),
 				),
@@ -50,14 +51,14 @@ resource %q "test" {
 func TestAccClusterConfiguredPoolDriftShows(t *testing.T) {
 	t.Parallel()
 	const name = "acc-pool-drift"
-	resource.Test(t, resource.TestCase{
+	accTest(t, resource.TestCase{
 		ProtoV6ProviderFactories: protoV6,
 		CheckDestroy:             checkGone(clusterType, clusterPath),
 		Steps: []resource.TestStep{
 			{Config: clusterConfig(name, 2)},
 			{
 				PreConfig: func() {
-					if err := scaleClusterOutOfBand(name, "gpu-workers", 5); err != nil {
+					if err := scaleClusterOutOfBand(name, accWorkerPool, 5); err != nil {
 						t.Fatal(err)
 					}
 				},
@@ -67,7 +68,7 @@ func TestAccClusterConfiguredPoolDriftShows(t *testing.T) {
 			},
 			{
 				Config: clusterConfig(name, 2),
-				Check:  resource.TestCheckResourceAttr(clusterAddr, "node_pool.gpu-workers.node_count", "2"),
+				Check:  resource.TestCheckResourceAttr(clusterAddr, "node_pool."+accWorkerPool+".node_count", "2"),
 			},
 		},
 	})
@@ -86,7 +87,7 @@ func scaleClusterOutOfBand(id, pool string, count int) error {
 	if err != nil {
 		return err
 	}
-	path := "/v1/regions/us-texas-1/projects/demo/compute/clusters/" + id
+	path := "/v1/regions/" + accRegion + "/projects/" + accProject + "/compute/clusters/" + id
 	req, err := http.NewRequest(http.MethodPost, endpoint+path+"/scale", bytes.NewReader(payload))
 	if err != nil {
 		return err

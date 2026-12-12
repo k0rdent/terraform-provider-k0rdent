@@ -2002,6 +2002,8 @@ func NodeMacAddressFromAnnotationObjectValues() []NodeMacAddressFromAnnotationOb
 // Defines values for NodePoolReservationPhase.
 const (
 	NodePoolReservationPhaseAcquiring NodePoolReservationPhase = "acquiring"
+	NodePoolReservationPhaseReleased  NodePoolReservationPhase = "released"
+	NodePoolReservationPhaseReleasing NodePoolReservationPhase = "releasing"
 	NodePoolReservationPhaseReserved  NodePoolReservationPhase = "reserved"
 )
 
@@ -2009,6 +2011,10 @@ const (
 func (e NodePoolReservationPhase) Valid() bool {
 	switch e {
 	case NodePoolReservationPhaseAcquiring:
+		return true
+	case NodePoolReservationPhaseReleased:
+		return true
+	case NodePoolReservationPhaseReleasing:
 		return true
 	case NodePoolReservationPhaseReserved:
 		return true
@@ -2025,6 +2031,8 @@ func NodePoolReservationPhaseValues() []NodePoolReservationPhase {
 	return []NodePoolReservationPhase{
 		NodePoolReservationPhaseAcquiring,
 		NodePoolReservationPhaseReserved,
+		NodePoolReservationPhaseReleasing,
+		NodePoolReservationPhaseReleased,
 	}
 }
 
@@ -4408,7 +4416,7 @@ type AddressPool struct {
 	// MinPrefixLength Minimum allocation prefix length. Defaults to `8` for IPv4.
 	MinPrefixLength *int32 `json:"minPrefixLength,omitempty"`
 
-	// Prefixes One or more IP prefixes available for allocation. Prefixes within a single pool must not overlap each other; cross-pool overlap is intentionally not enforced in MVP.
+	// Prefixes One or more IP prefixes available for allocation. Prefixes within a single pool must not overlap each other; a routable pool's prefixes must also not overlap another routable pool's in the region.
 	Prefixes []string `json:"prefixes"`
 
 	// Routable When `true`, subnets allocated from this pool are reachable from outside the tenant VPC (shared regional VPC + per-tenant peering). When `false`, the pool's subnets are cluster-local. Immutable.
@@ -4475,7 +4483,7 @@ type AddressPoolPage struct {
 
 // ApiKeyGrant defines model for ApiKeyGrant.
 type ApiKeyGrant struct {
-	// ApiKey The opaque, prefixed API key token (e.g., plt_sk_...).
+	// ApiKey The opaque, prefixed API key token (e.g., k0r_...).
 	ApiKey    string               `json:"api_key"`
 	GrantType ApiKeyGrantGrantType `json:"grant_type"`
 
@@ -5704,13 +5712,18 @@ type Consumer struct {
 	// different questions.
 	//
 	// **`type` on its own is checked per member.** A fabric is something every
-	// machine in a group is expected to be on, so when `type` is the only term
-	// supplied, every member the group resolved to must have at least one
-	// interface on it, and one with none is rejected with a `422` naming that
-	// member. It is never quietly treated as a narrower grant that leaves that
-	// member out: an export policy missing a host is a broken mount that nobody
-	// asked for, and the request that caused it would otherwise have looked
-	// successful.
+	// running machine in a group is expected to be on, so when `type` is the
+	// only term supplied, every member the group resolved to that is not being
+	// provisioned or wiped, not yet provisioned, `degraded` or being released
+	// must have at least one interface on it, and one with none is rejected
+	// with a `422` naming that member. It is never quietly treated as a
+	// narrower grant that leaves that member out: an export policy missing a
+	// host is a broken mount that nobody asked for, and the request that
+	// caused it would otherwise have looked successful. A member being
+	// provisioned or wiped, not yet provisioned or `degraded` is not checked
+	// and contributes any IPv4 address it already has; a member whose host is
+	// being released contributes none unless its release failed, which counts
+	// as `degraded`.
 	//
 	// **Adding a hardware identifier moves the check group-wide.** A
 	// `macAddress` or a `guid` names one interface on one machine, so on a group
@@ -6783,7 +6796,7 @@ type Error struct {
 		// Message Error message
 		Message string `json:"message"`
 
-		// Reason Optional top-level machine-readable failure class, present when the HTTP status alone does not distinguish it (e.g. NON_INTERACTIVE_PRINCIPAL on 403s denied by the non-interactive principal policy). Clients can branch on this without parsing the human-readable message. When the class instead rides with structured recovery data it appears in `details[].reason` rather than here. Well-known top-level classes: `NON_INTERACTIVE_PRINCIPAL` (403); `IDENTITY_MISMATCH` (401 on the sign-in callback — the identity provider authenticated a different account than the email address sent to initiateLogin; no token is issued and the other account is not named); `CONFLICT_BACKEND_CAPACITY_EXCEEDED` (409 on compute createFileStore/updateFileStore — the storage system serving the requested class has no sellable capacity left; it also rides in `details[].reason`); `DOMAIN_NOT_OWNED` (422 on organizations createOrganizationInvitation — the invitee's email domain is not registered to any of the target organization's enabled identity providers. Applies to ANY organization that has at least one such provider, and to the platform-tier organizations `vendor`/`provider` unconditionally. An ORDINARY organization with no enabled provider is not subject to it and accepts any valid domain; a platform-tier one with no registered domain is the opposite and refuses every invitation); `PRINCIPAL_TYPE_COLLISION` (409 on the same operation — a platform account already exists for that address with a principal type the organization cannot accept; terminal, retrying does not clear it); `INVALID_DISCOVERY_URL` (422 on iam createProvider/updateProvider — `oidcConfig.discoveryUrl` is not an allowed outbound destination; the server fetches it during login, so by default it must be an `https` URL naming a publicly reachable host, and a deployment may relax the private-address and/or `https` requirement through operator configuration — see the field's own description); `QUOTA_EXCEEDED` (409 on quota-gated compute operations — today createCluster, scaleCluster, updateCluster, createInstanceGroup, scaleInstanceGroup, createFileStore and updateFileStore — the request was well-formed and the resource is in a valid state, but admitting it would exceed a quota limit at the organization or project scope. Distinct from the lifecycle conflicts on the same operations, which carry no reason, and from `INSUFFICIENT_CAPACITY`, which means no matching hardware, or no host for a hosted control plane. The same class is repeated on one `details[]` entry per refused dimension, whose `metadata` is a `QuotaRefusal`. `requested` and `admissible` are amounts in the refused dimension, not target sizes: for createCluster they are the new cluster's node count or storage ceiling, so requesting at most `admissible` is admitted; for updateCluster they are the ceiling increase in GiB; for scaleCluster they are the aggregate node-count INCREASE across the request's pools, so the client must reduce that increase to at most `admissible` (the pool targets stay absolute — with 4 nodes today, requested 3 and admissible 1, the admitted target is 5, not 1); for createFileStore they are the new store's GiB, and for updateFileStore the GiB increase over the capacity the store's quota hold already covers. Retrying without freeing usage, without reducing the request accordingly, or without raising the binding limit returns the same result); `QUOTA_UNASSIGNED` (409 on the same seven quota-gated compute operations — the organization holds no quota limits while the platform requires them, because a default profile is designated. No limit was measured, so there are no `details[]`, and retrying returns the same result until an operator gives the organization limits, by applying a profile or setting them directly); `QUOTA_ENFORCEMENT_ACKNOWLEDGEMENT_REQUIRED` (409 on organizations updateQuotaDimensionEnforcement: switching a dimension's enforcement on must acknowledge the live number of scopes at or over their limit on it, which the switch would start refusing; the same class is repeated on one `details[]` entry whose `metadata` is a `QuotaEnforcementAcknowledgement`, carrying the near/over-limit report listing those scopes. Review it and repeat the request with `acknowledgedBlockedScopes` = `blockedScopes`); `QUOTA_DIMENSION_NOT_CHARGED` (409 on the same operation: nothing charges the dimension yet, so its usage is always zero and its enforcement cannot be switched on; terminal until the platform charges it); `PROJECT_REGION_MISMATCH` (409 on every compute, networking and storage operation under `/v1/regions/{region}/projects/{project}`: the project is locked to a different region than the one in the URL. A project's region is set once and is immutable thereafter, so retrying the same URL returns the same result; address the project's own region, which the project read returns. The message does not name that region. Also 409 on compute createControlPlatform with `source: managed`, and on updateControlPlatform when `allowedOrganizations` changes while a backing Cluster's control plane is placed on the platform, when the region's operator project is locked to another region. Organizations' internal bootstrap project create also returns it, naming both regions, when the slug already exists in another region); `CONFLICT_IMMUTABLE` (409 on organizations updateProjectInOrg: the request names `region`, which cannot be changed after the project is created; the same reason also rides in `details[].reason`, where compute's immutable-field 409s carry it); `INSUFFICIENT_CAPACITY` (422 on compute createCluster when the hosted control plane of a cluster whose ClusterType references an HCPConfig cannot be placed on any host, and on createControlPlatform when a backing Cluster's own control plane cannot be placed; the request was refused before anything was created. The same class rides in `details[].reason`; see there); `INVALID_EMAIL_TEMPLATE` (422 on organizations putInvitationEmailTemplate and previewInvitationEmailTemplate: the submitted invitation email template breaks one or more syntax or variable rules; every violation is listed as its own `details[]` entry, see the details description. A missing, empty or control-character `html` is a plain 422 without this reason); `CONFIRMATION_REQUIRED` (409 on credential revoke and rotate: a target is unrecoverable and the request did not send `confirm: true`; nothing was changed).
+		// Reason Optional top-level machine-readable failure class, present when the HTTP status alone does not distinguish it (e.g. NON_INTERACTIVE_PRINCIPAL on 403s denied by the non-interactive principal policy). Clients can branch on this without parsing the human-readable message. When the class instead rides with structured recovery data it appears in `details[].reason` rather than here. Well-known top-level classes: `NON_INTERACTIVE_PRINCIPAL` (403); `IDENTITY_MISMATCH` (401 on the sign-in callback — the identity provider authenticated a different account than the email address sent to initiateLogin; no token is issued and the other account is not named); `CONFLICT_BACKEND_CAPACITY_EXCEEDED` (409 on compute createFileStore/updateFileStore — the storage system serving the requested class has no sellable capacity left; it also rides in `details[].reason`); `DOMAIN_NOT_OWNED` (422 on organizations createOrganizationInvitation — the invitee's email domain is not registered to any of the target organization's enabled identity providers. Applies to ANY organization that has at least one such provider, and to the platform-tier organizations `vendor`/`provider` unconditionally. An ORDINARY organization with no enabled provider is not subject to it and accepts any valid domain; a platform-tier one with no registered domain is the opposite and refuses every invitation); `PRINCIPAL_TYPE_COLLISION` (409 on the same operation — a platform account already exists for that address with a principal type the organization cannot accept; terminal, retrying does not clear it); `INVALID_DISCOVERY_URL` (422 on iam createProvider/updateProvider — `oidcConfig.discoveryUrl` is not an allowed outbound destination; the server fetches it during login, so by default it must be an `https` URL naming a publicly reachable host, and a deployment may relax the private-address and/or `https` requirement through operator configuration — see the field's own description); `QUOTA_EXCEEDED` (409 on quota-gated compute operations — today createCluster, scaleCluster, updateCluster, createInstanceGroup, scaleInstanceGroup, createFileStore and updateFileStore — the request was well-formed and the resource is in a valid state, but admitting it would exceed a quota limit at the organization or project scope. Distinct from the lifecycle conflicts on the same operations, which carry no reason, and from `INSUFFICIENT_CAPACITY`, which means no matching hardware, or no host for a hosted control plane. The same class is repeated on one `details[]` entry per refused dimension, whose `metadata` is a `QuotaRefusal`. `requested` and `admissible` are amounts in the refused dimension, not target sizes: for createCluster they are the new cluster's node count or storage ceiling, so requesting at most `admissible` is admitted; for updateCluster they are the ceiling increase in GiB; for scaleCluster they are the aggregate node-count INCREASE across the request's pools, so the client must reduce that increase to at most `admissible` (the pool targets stay absolute — with 4 nodes today, requested 3 and admissible 1, the admitted target is 5, not 1); for createFileStore they are the new store's GiB, and for updateFileStore the GiB increase over the capacity the store's quota hold already covers. Retrying without freeing usage, without reducing the request accordingly, or without raising the binding limit returns the same result); `QUOTA_UNASSIGNED` (409 on the same seven quota-gated compute operations — the organization holds no quota limits while the platform requires them, because a default profile is designated. No limit was measured, so there are no `details[]`, and retrying returns the same result until an operator gives the organization limits, by applying a profile or setting them directly); `QUOTA_ENFORCEMENT_ACKNOWLEDGEMENT_REQUIRED` (409 on organizations updateQuotaDimensionEnforcement: switching a dimension's enforcement on must acknowledge the live number of scopes at or over their limit on it, which the switch would start refusing; the same class is repeated on one `details[]` entry whose `metadata` is a `QuotaEnforcementAcknowledgement`, carrying the near/over-limit report listing those scopes. Review it and repeat the request with `acknowledgedBlockedScopes` = `blockedScopes`); `QUOTA_DIMENSION_NOT_CHARGED` (409 on the same operation: nothing charges the dimension yet, so its usage is always zero and its enforcement cannot be switched on; terminal until the platform charges it); `PROJECT_REGION_MISMATCH` (409 on every compute, networking and storage operation under `/v1/regions/{region}/projects/{project}`: the project is locked to a different region than the one in the URL. A project's region is set once and is immutable thereafter, so retrying the same URL returns the same result; address the project's own region, which the project read returns. The message does not name that region. Also 409 on compute createControlPlatform with `source: managed`, and on updateControlPlatform when `allowedOrganizations` changes while a backing Cluster's control plane is placed on the platform, when the region's operator project is locked to another region. Organizations' internal bootstrap project create also returns it, naming both regions, when the slug already exists in another region); `CONFLICT_IMMUTABLE` (409 on organizations updateProjectInOrg: the request names `region`, which cannot be changed after the project is created; the same reason also rides in `details[].reason`, where compute's immutable-field 409s carry it); `INSUFFICIENT_CAPACITY` (422 on compute createCluster when the hosted control plane of a cluster whose ClusterType references an HCPConfig cannot be placed on any host, and on createControlPlatform when a backing Cluster's own control plane cannot be placed; the request was refused before anything was created. The same class rides in `details[].reason`; see there); `INVALID_EMAIL_TEMPLATE` (422 on organizations putInvitationEmailTemplate, previewInvitationEmailTemplate, putPlatformInvitationEmailTemplate and previewPlatformInvitationEmailTemplate: the submitted invitation email template breaks one or more syntax or variable rules; every violation is listed as its own `details[]` entry, see the details description. A missing, empty or control-character `html` is a plain 422 without this reason); `CONFIRMATION_REQUIRED` (409 on credential revoke and rotate: a target is unrecoverable and the request did not send `confirm: true`; nothing was changed).
 		Reason *string `json:"reason,omitempty"`
 
 		// RequestId Optional opaque correlation id for this request, mirrored from the gateway's `X-Kong-Request-Id` response header (and the services' `X-Request-Id`). It is non-sensitive — a random per-request token, not derived from any client or resource identifier — so it is safe to surface in the body without reintroducing the generic-body hardening the envelope otherwise preserves. Quote it to support: the same id appears in the gateway audit stream and, for backend-origin failures, the upstream service log. Present whenever an id is available for the request.
@@ -6919,12 +6932,14 @@ type FileStore struct {
 		// they are enforced yet: an entry that has not settled reports what
 		// it resolved to, not what the backend has authored. For an
 		// `ipAddress` entry this is the one address in `ref`; for an
-		// `instanceGroup` entry it is one address per member machine on the
-		// interface selected by the entry's `network`, and it is the record
-		// of which machines the grant was derived from. IPv4-only — the
-		// export policy admits no other family, and IPv6 addresses on a
-		// dual-stack interface are skipped rather than rejected — and
-		// normalized to the spelling used for duplicate detection.
+		// `instanceGroup` entry it is the addresses each member machine has
+		// on the interface selected by the entry's `network`, excluding
+		// machines whose host is being released (while no member contributes
+		// one, the stored set is kept instead), and it is the record of which
+		// machines the grant was derived from. IPv4-only — the export policy
+		// admits no other family, and IPv6 addresses on a dual-stack
+		// interface are skipped rather than rejected — and normalized to the
+		// spelling used for duplicate detection.
 		//
 		// Two entries that resolve to the same address produce one policy
 		// entry on the backend, and that address is reported here under both
@@ -6956,17 +6971,19 @@ type FileStore struct {
 		// field. Only the tokens below are stable enough to branch on.
 		//
 		// - `group_no_ready_hosts` — the group resolved, but none of its
-		//   members is ready to be granted. The group exists and is coming
-		//   up; wait, then re-send the entry.
+		//   members is ready to be granted. Wait until a member is running
+		//   and addressed on the selected fabric, then re-send the entry.
 		// - `group_member_set_empty` — the group's recorded member set is
 		//   empty. Distinct from the above on purpose: nothing has ever been
 		//   written here, which is a different problem with a different fix.
 		// - `network_matched_no_interface` — the entry's `network` selector
-		//   matched no interface: either it names a fabric that a resolved
+		//   matched no interface: either it names a fabric that a checked
 		//   member has no interface on, or its hardware identifier matches
-		//   nothing anywhere in the group. Normally a `422` at write time; it
-		//   appears here when a member drifts out from under a grant that was
-		//   already established.
+		//   nothing anywhere in a group whose members are all checked. A
+		//   member is checked unless it is being provisioned or wiped, not
+		//   yet provisioned, `degraded` or its host is being released.
+		//   Normally a `422` at write time; it appears here when a member
+		//   drifts out from under a grant that was already established.
 		// - `group_membership_drifted` — the group's membership no longer
 		//   matches what this entry resolved to. The platform re-resolves and
 		//   re-authors the grant on its own within one freshness interval, and
@@ -7003,16 +7020,18 @@ type FileStore struct {
 		// `state == failed AND statusReason != group_membership_drifted` —
 		// excluded because drift is transient, so alert instead on drift that
 		// PERSISTS across several drift intervals, which means the repair
-		// failed or is switched off. `group_no_longer_grantable` is
-		// deliberately NOT in that exclusion — it is the one comparison
-		// verdict that pages on first sight.
+		// failed or is switched off, or no member can contribute an address
+		// because each is being provisioned or wiped, not yet provisioned,
+		// or released. `group_no_longer_grantable` is deliberately NOT in
+		// that exclusion — it is the one comparison verdict that pages on
+		// first sight.
 		StatusReason *string `json:"statusReason,omitempty"`
 	} `json:"consumerStatus,omitempty"`
 
 	// Consumers The desired set of consumers attached to this store — the declarative
 	// replacement for a separate binding or access-rule resource. Each entry
 	// grants the stated mount level to one address (`type: ipAddress`) or to
-	// every member of an instance group (`type: instanceGroup`); a machine
+	// the members of an instance group (`type: instanceGroup`); a machine
 	// that no entry covers cannot mount the store. Edit the attachment set by
 	// sending the desired list on update: entries added are attached, entries
 	// removed are detached, and the platform reconciles the backend's export
@@ -7030,8 +7049,8 @@ type FileStore struct {
 	// object.
 	//
 	// **`maxItems` counts entries, not resolved addresses.** A single
-	// `instanceGroup` entry can fan out to as many addresses as the group has
-	// members. That fan-out is bounded by a second, independent ceiling: the
+	// `instanceGroup` entry can fan out to one or more addresses per contributing
+	// member. That fan-out is bounded by a second, independent ceiling: the
 	// addresses are coalesced into contiguous ranges and the resulting rule
 	// count may not exceed 256, the limit the backing storage enforces on one
 	// store's rule set. A request past it is refused with `422` and
@@ -8037,8 +8056,10 @@ type Instance struct {
 	// on `state` or on `deletedAt` rather than on whether a key is present.
 	//
 	// `degraded` means THE HOST REPORTED A PROBLEM — its last transition
-	// failed, or it is paused or awaiting operator input. It is derived from the
-	// host's lifecycle alone and never from `health`: a host reporting
+	// failed, or it is paused or awaiting operator input — or the host still
+	// holds resources left by a provisioning that broke part-way or a release
+	// that was refused, and their cleanup has not started or did not complete.
+	// It is derived from the host's lifecycle alone and never from `health`: a host reporting
 	// `health.state: unhealthy` while provisioned is `running` here and says so
 	// in `health`. The two are deliberately separate judgements.
 	//
@@ -8063,7 +8084,7 @@ type Instance struct {
 
 	// StateMessage Why the instance is in the `state` it reports. Present for every state except `running`, which needs none.
 	//
-	// This is also where the host's finer-grained step is reported. Where one `state` covers more than one underlying step — `provisioning` covers being provisioned and being recovered after a failure, `degraded` covers failed, paused and awaiting-operator — this sentence is what tells them apart.
+	// This is also where the host's finer-grained step is reported. Where one `state` covers more than one underlying step — `provisioning` covers being provisioned and being recovered after a failure, `degraded` covers failed, paused, awaiting-operator, and a host still holding resources after a failed provisioning or release — this sentence is what tells them apart.
 	//
 	// A STABLE, self-contained sentence, never a passthrough of the underlying failure: the infrastructure service builds its own error text from raw internal errors, which can carry service endpoints, driver output and workflow identifiers. That text is recorded against the host there and logged by this service against the instance; an operator has both. Do not parse this field — branch on `state` instead.
 	StateMessage *string `json:"stateMessage,omitempty"`
@@ -8143,8 +8164,10 @@ type InstanceExecutionType string
 // on `state` or on `deletedAt` rather than on whether a key is present.
 //
 // `degraded` means THE HOST REPORTED A PROBLEM — its last transition
-// failed, or it is paused or awaiting operator input. It is derived from the
-// host's lifecycle alone and never from `health`: a host reporting
+// failed, or it is paused or awaiting operator input — or the host still
+// holds resources left by a provisioning that broke part-way or a release
+// that was refused, and their cleanup has not started or did not complete.
+// It is derived from the host's lifecycle alone and never from `health`: a host reporting
 // `health.state: unhealthy` while provisioned is `running` here and says so
 // in `health`. The two are deliberately separate judgements.
 //
@@ -9704,11 +9727,11 @@ type NodePool struct {
 	// ReservationId Infrastructure reservation most recently held for this pool. Absent until the pool is first reserved; it stays after the reservation is released, and a later scale-up may reserve under the same id.
 	ReservationId *openapi_types.UUID `json:"reservationId,omitempty"`
 
-	// ReservationPhase Current reservation phase while the owning InstanceGroup is in flight.
+	// ReservationPhase Current reservation phase while the owning InstanceGroup is in flight. `acquiring` and `reserved` while hosts are claimed; `releasing` and `released` while a failed create gives back a node pool whose hosts never started provisioning, before the group reports `failed`. A pool whose hosts started provisioning is kept until the group is deleted.
 	ReservationPhase *NodePoolReservationPhase `json:"reservationPhase,omitempty"`
 }
 
-// NodePoolReservationPhase Current reservation phase while the owning InstanceGroup is in flight.
+// NodePoolReservationPhase Current reservation phase while the owning InstanceGroup is in flight. `acquiring` and `reserved` while hosts are claimed; `releasing` and `released` while a failed create gives back a node pool whose hosts never started provisioning, before the group reports `failed`. A pool whose hosts started provisioning is kept until the group is deleted.
 type NodePoolReservationPhase string
 
 // NodePoolRole Role of a node pool. `control-plane` pools host the cluster's control
@@ -9717,8 +9740,9 @@ type NodePoolReservationPhase string
 type NodePoolRole string
 
 // NotificationEvent The CloudEvents envelope POSTed to a webhook subscriber's URL. Mirrors the
-// server's cloudevents.Event: `id`, `source`, `specversion`, `type`, `tenant` and
-// `region` are always present; the rest appear only when set on the event.
+// server's cloudevents.Event: `id`, `source`, `specversion`, `type`, `tenant`,
+// `region`, `time` and `severity` are always present; the rest appear only when
+// set on the event.
 //
 // The signature in `X-K0r-Signature` does NOT cover these bytes alone: it is
 // computed over the send timestamp, a literal `.`, and then the raw bytes of this
@@ -9753,7 +9777,7 @@ type NotificationEvent struct {
 	// Id CloudEvents event id. With `source` this is the delivery identity pair, and it is stable across retries of the same event — dedupe on the pair.
 	Id string `json:"id"`
 
-	// Priority Resolved delivery priority (CloudEvents extension attribute), the finer-grained partner of `severity`. Present only on delivered webhook bodies; absent for a delivery enqueued before this field existed.
+	// Priority Resolved delivery priority (CloudEvents extension attribute): how urgently the platform delivers the event, which the catalog sets separately from `severity`. Present only on delivered webhook bodies; absent for a delivery enqueued before this field existed.
 	Priority *NotificationEventPriority `json:"priority,omitempty"`
 
 	// Project Slug of the project the event concerns (CloudEvents extension attribute). Absent when no project was recorded: the event concerns no single project, or it was recorded before events carried their project, in which case it may concern one. An organization's webhook subscriptions receive the organization's events whichever project they name, so a receiver that serves one project filters on this field.
@@ -9765,8 +9789,8 @@ type NotificationEvent struct {
 	// Scope Whose event this is (CloudEvents extension attribute), taken from the event type's notification catalog entry when the delivery is sent. `platform` events are about provider-owned infrastructure and are only ever delivered to the provider's own subscriptions. Absent only on a provider delivery whose event type is no longer in the catalog.
 	Scope *NotificationEventScope `json:"scope,omitempty"`
 
-	// Severity Severity of the notification the event produced (CloudEvents extension attribute). Resolved by the platform from the event type's catalog rating, not supplied by the caller (only a KOF firing alert's own severity is read; see NotificationSeverity). Present only on delivered webhook bodies; the finer `priority` carries the same level in four steps. Maps as low/normal → `informational`, high → `warning`, critical → `critical`.
-	Severity *NotificationEventSeverity `json:"severity,omitempty"`
+	// Severity Severity of the event (CloudEvents extension attribute): the event type's rating in the notification catalog, not supplied by the caller. It is the rating even when the catalog delivers the type at a different `priority`, so do not derive one from the other. A KOF firing alert is the exception: every alert arrives as one event type, so its severity is the alert's own (see NotificationSeverity). For a type the catalog has not rated, it follows the delivery priority: low and normal → `informational`, high → `warning`, critical → `critical`. A delivery the platform cannot rate at all carries `informational`.
+	Severity NotificationEventSeverity `json:"severity"`
 
 	// Source CloudEvents source that emitted the event.
 	Source string `json:"source"`
@@ -9780,8 +9804,8 @@ type NotificationEvent struct {
 	// Tenant Organization the event belongs to (CloudEvents extension attribute). Partitions every event.
 	Tenant string `json:"tenant"`
 
-	// Time Optional CloudEvents timestamp for when the event occurred.
-	Time *time.Time `json:"time,omitempty"`
+	// Time CloudEvents timestamp for when the event occurred, as its producer stated it. When the producer stated none, the instant the platform received the event.
+	Time time.Time `json:"time"`
 
 	// Type Event type, used to match a subscription's `event_types` filter.
 	Type string `json:"type"`
@@ -9790,13 +9814,13 @@ type NotificationEvent struct {
 // NotificationEventActortype Classification of `actor` (CloudEvents extension attribute). Spelled without a separator because CloudEvents extension names are restricted to lowercase alphanumerics — the REST representations of this field use `actor_type`. Supplied by the producer rather than inferred by the reader. `system` means no identifiable principal, and implies `actor` is absent; the converse does not hold.
 type NotificationEventActortype string
 
-// NotificationEventPriority Resolved delivery priority (CloudEvents extension attribute), the finer-grained partner of `severity`. Present only on delivered webhook bodies; absent for a delivery enqueued before this field existed.
+// NotificationEventPriority Resolved delivery priority (CloudEvents extension attribute): how urgently the platform delivers the event, which the catalog sets separately from `severity`. Present only on delivered webhook bodies; absent for a delivery enqueued before this field existed.
 type NotificationEventPriority string
 
 // NotificationEventScope Whose event this is (CloudEvents extension attribute), taken from the event type's notification catalog entry when the delivery is sent. `platform` events are about provider-owned infrastructure and are only ever delivered to the provider's own subscriptions. Absent only on a provider delivery whose event type is no longer in the catalog.
 type NotificationEventScope string
 
-// NotificationEventSeverity Severity of the notification the event produced (CloudEvents extension attribute). Resolved by the platform from the event type's catalog rating, not supplied by the caller (only a KOF firing alert's own severity is read; see NotificationSeverity). Present only on delivered webhook bodies; the finer `priority` carries the same level in four steps. Maps as low/normal → `informational`, high → `warning`, critical → `critical`.
+// NotificationEventSeverity Severity of the event (CloudEvents extension attribute): the event type's rating in the notification catalog, not supplied by the caller. It is the rating even when the catalog delivers the type at a different `priority`, so do not derive one from the other. A KOF firing alert is the exception: every alert arrives as one event type, so its severity is the alert's own (see NotificationSeverity). For a type the catalog has not rated, it follows the delivery priority: low and normal → `informational`, high → `warning`, critical → `critical`. A delivery the platform cannot rate at all carries `informational`.
 type NotificationEventSeverity string
 
 // Operation Reference to the resource's current or last lifecycle operation, so a
@@ -9806,7 +9830,9 @@ type NotificationEventSeverity string
 // Distinct from `state`, which describes the resource itself. `reason` and
 // `message` mirror the resource's own failure code and diagnostic
 // (`stateReason`/`stateMessage` on a cluster) so the operation can be read
-// from one object.
+// from one object. One exception: a cluster whose scale was cancelled before
+// it changed the cluster is normally `active`, so it has no `stateReason`,
+// while its operation carries `reason` `CANCELLED`.
 //
 // Absent on a resource that has never run an operation.
 type Operation struct {
@@ -9838,7 +9864,10 @@ type Operation struct {
 	StartedAt *time.Time `json:"startedAt,omitempty"`
 
 	// Status Outcome of the operation. `cancelled` is reported separately from
-	// `failed`, since either leaves the resource's own `state` failed.
+	// `failed`, since either usually leaves the resource's own `state`
+	// failed. A cluster scale cancelled before it changed the cluster is the
+	// exception: the cluster normally returns to `active`, keeping its node
+	// counts, and the operation reads `cancelled` with `reason` `CANCELLED`.
 	//
 	// `cancelling` is a still-running operation for which a cancel has been
 	// requested: the resource stays in its transitional `state` until the
@@ -9852,7 +9881,10 @@ type Operation struct {
 }
 
 // OperationStatus Outcome of the operation. `cancelled` is reported separately from
-// `failed`, since either leaves the resource's own `state` failed.
+// `failed`, since either usually leaves the resource's own `state`
+// failed. A cluster scale cancelled before it changed the cluster is the
+// exception: the cluster normally returns to `active`, keeping its node
+// counts, and the operation reads `cancelled` with `reason` `CANCELLED`.
 //
 // `cancelling` is a still-running operation for which a cancel has been
 // requested: the resource stays in its transitional `state` until the
@@ -9923,13 +9955,13 @@ type OperationStageStatus string
 
 // Organization Customer organization (tenant)
 type Organization struct {
-	// ContactEmail Optional primary contact email for the organization. Omitted when unset — the key is absent rather than null, so a consumer must treat "no contactEmail key" as "not set".
+	// ContactEmail Optional primary contact email for the organization. Omitted when unset — the key is absent rather than null, so a consumer must treat "no contactEmail key" as "not set". Also omitted from a LIST row reduced to identity because the caller's role does not grant `org.settings.read`.
 	ContactEmail *openapi_types.Email `json:"contactEmail,omitempty"`
 
 	// CreatedAt Server-set creation timestamp.
 	CreatedAt *time.Time `json:"createdAt,omitempty"`
 
-	// Description An optional description of this resource.
+	// Description An optional description of this resource. An empty string on a LIST row reduced to identity because the caller's role does not grant `org.settings.read`.
 	Description *string `json:"description,omitempty"`
 
 	// DisplayName Optional human-friendly display name for the organization.
@@ -9939,19 +9971,21 @@ type Organization struct {
 	// provisioning attempt. Populated when status is `provisioning`. Absent
 	// when status transitions to `active`. Preserved when status is `failed`
 	// so operators can query the workflow service for failure details, and
-	// overwritten when a retry kicks off a new workflow.
+	// overwritten when a retry kicks off a new workflow. Omitted from a LIST
+	// row reduced to identity because the caller's role does not grant
+	// `org.settings.read`.
 	ExecutionId *string `json:"executionId,omitempty"`
 
 	// Id Name of the resource. Provided by the client when the resource is created, or generated by the server if not specified. Must be 1-63 characters long and match the pattern [a-z]([\-a-z0-9]*[a-z0-9])? — the first character must be a lowercase letter, and all following characters must be lowercase letters, digits, or hyphens, with the last character being a letter or digit. Cannot be changed after the resource is created.
 	Id *string `json:"id,omitempty"`
 
-	// Labels Free-form key/value labels attached to the organization. Always present on read responses; may be an empty object.
+	// Labels Free-form key/value labels attached to the organization. Always present on read responses; may be an empty object. Always an empty object on a LIST row reduced to identity because the caller's role does not grant `org.settings.read`.
 	Labels *map[string]string `json:"labels,omitempty"`
 
-	// MemberCount Number of members associated with the organization. Present only on the GET-detail and LIST responses; omitted from create/update/transition responses, which do not compute it.
+	// MemberCount Number of members associated with the organization. Present only on the GET-detail and LIST responses; omitted from create/update/transition responses, which do not compute it, and from a LIST row reduced to identity because the caller's role does not grant `org.settings.read`.
 	MemberCount *int32 `json:"memberCount,omitempty"`
 
-	// PendingInviteCount Number of outstanding (pending, non-expired) invitations for the organization. Present only on the GET-detail and LIST responses; omitted from create/update/transition responses, which do not compute it.
+	// PendingInviteCount Number of outstanding (pending, non-expired) invitations for the organization. Present only on the GET-detail and LIST responses; omitted from create/update/transition responses, which do not compute it, and from a LIST row reduced to identity because the caller's role does not grant `org.settings.read`.
 	PendingInviteCount *int32 `json:"pendingInviteCount,omitempty"`
 
 	// SelfLink Server-defined URL for this resource.
@@ -10006,13 +10040,13 @@ type OrganizationStatus string
 // generated example — including the ones on the LIST response — advertised a
 // field those responses can never return.
 type OrganizationDetail struct {
-	// ContactEmail Optional primary contact email for the organization. Omitted when unset — the key is absent rather than null, so a consumer must treat "no contactEmail key" as "not set".
+	// ContactEmail Optional primary contact email for the organization. Omitted when unset — the key is absent rather than null, so a consumer must treat "no contactEmail key" as "not set". Also omitted from a LIST row reduced to identity because the caller's role does not grant `org.settings.read`.
 	ContactEmail *openapi_types.Email `json:"contactEmail,omitempty"`
 
 	// CreatedAt Server-set creation timestamp.
 	CreatedAt *time.Time `json:"createdAt,omitempty"`
 
-	// Description An optional description of this resource.
+	// Description An optional description of this resource. An empty string on a LIST row reduced to identity because the caller's role does not grant `org.settings.read`.
 	Description *string `json:"description,omitempty"`
 
 	// DisplayName Optional human-friendly display name for the organization.
@@ -10022,19 +10056,21 @@ type OrganizationDetail struct {
 	// provisioning attempt. Populated when status is `provisioning`. Absent
 	// when status transitions to `active`. Preserved when status is `failed`
 	// so operators can query the workflow service for failure details, and
-	// overwritten when a retry kicks off a new workflow.
+	// overwritten when a retry kicks off a new workflow. Omitted from a LIST
+	// row reduced to identity because the caller's role does not grant
+	// `org.settings.read`.
 	ExecutionId *string `json:"executionId,omitempty"`
 
 	// Id Name of the resource. Provided by the client when the resource is created, or generated by the server if not specified. Must be 1-63 characters long and match the pattern [a-z]([\-a-z0-9]*[a-z0-9])? — the first character must be a lowercase letter, and all following characters must be lowercase letters, digits, or hyphens, with the last character being a letter or digit. Cannot be changed after the resource is created.
 	Id *string `json:"id,omitempty"`
 
-	// Labels Free-form key/value labels attached to the organization. Always present on read responses; may be an empty object.
+	// Labels Free-form key/value labels attached to the organization. Always present on read responses; may be an empty object. Always an empty object on a LIST row reduced to identity because the caller's role does not grant `org.settings.read`.
 	Labels *map[string]string `json:"labels,omitempty"`
 
-	// MemberCount Number of members associated with the organization. Present only on the GET-detail and LIST responses; omitted from create/update/transition responses, which do not compute it.
+	// MemberCount Number of members associated with the organization. Present only on the GET-detail and LIST responses; omitted from create/update/transition responses, which do not compute it, and from a LIST row reduced to identity because the caller's role does not grant `org.settings.read`.
 	MemberCount *int32 `json:"memberCount,omitempty"`
 
-	// PendingInviteCount Number of outstanding (pending, non-expired) invitations for the organization. Present only on the GET-detail and LIST responses; omitted from create/update/transition responses, which do not compute it.
+	// PendingInviteCount Number of outstanding (pending, non-expired) invitations for the organization. Present only on the GET-detail and LIST responses; omitted from create/update/transition responses, which do not compute it, and from a LIST row reduced to identity because the caller's role does not grant `org.settings.read`.
 	PendingInviteCount *int32 `json:"pendingInviteCount,omitempty"`
 
 	// ProjectSummary Aggregate project counts and a lightweight project list for an organization.
@@ -11355,10 +11391,13 @@ type ServiceAccountCredential struct {
 	Id *string `json:"id,omitempty"`
 
 	// LastUsedAt Timestamp of the last successful token mint using this
-	// credential. Null if never used.
+	// credential. Absent if the credential has never been used.
 	LastUsedAt *time.Time `json:"lastUsedAt,omitempty"`
 
-	// LastUsedIp IP address from which this credential was last used.
+	// LastUsedIp IP address from which this credential was last used, as reported to
+	// the API gateway. It is the caller's address as forwarded to the API,
+	// not proof of where the request originated. Absent if the credential
+	// has never been used, or if the address of its last use was not known.
 	LastUsedIp *string `json:"lastUsedIp,omitempty"`
 
 	// SelfLink Server-defined URL for this resource.
@@ -11934,16 +11973,35 @@ type VPC struct {
 	// last set by `POST .../networking/vpcs/{id}`. Always present.
 	//
 	// A new VPC starts with its DEFAULT group attached (`ownerKind: vpc` on the
-	// group), which permits traffic between the VPC's own subnet prefixes and
-	// permits all egress. That is what makes intra-VPC communication work and
-	// inter-VPC communication not work without any tenant action.
+	// group), which permits traffic between the VPC's own subnet prefixes in
+	// both directions and nothing else. That is what makes intra-VPC
+	// communication work and inter-VPC communication not work without any
+	// tenant action. The exception is a VPC whose default group cannot be
+	// built: one with no subnets, which leaves no prefix to admit, or one with
+	// more than 16 distinct subnet prefixes, whose intra-VPC rules would exceed
+	// what one group can hold. Such a VPC gets no default group, and this list
+	// starts empty.
+	//
+	// Traffic leaving the VPC is not permitted by the default group. Grant it
+	// with egress rules in a group of your own, attached to the cluster or
+	// instance group, or listed next to the default here (`[sg-mine, <default
+	// id>]`): a list without the default replaces it, as below. Connections a
+	// node opens need `tcp` or `udp` rules with a `destinationPortRange` and no
+	// `sourcePortRange`, the shape whose replies are let back in. Replies to
+	// connections admitted from outside the VPC are egress too, and ingress
+	// rules are stateless, so permit them with an egress rule whose
+	// `sourcePortRange` is the service port. A default group seeded by an
+	// earlier release may also carry `allow-all-egress`; on the `nico` fabric
+	// that rule never took effect.
 	//
 	// The default group can be REPLACED like any other entry: attach your own
 	// group and the default drops out of the binding. What cannot happen is a VPC
-	// with NO group — sending an empty list reinstates the default rather than
-	// clearing the binding, and the default then appears here explicitly. The
-	// group itself survives being replaced, is not deletable, and is not
-	// modifiable: its rules are platform-managed, so `PATCH` on it is refused.
+	// that has a default group being left with NO group — sending an empty list
+	// reinstates the default rather than clearing the binding, and the default
+	// then appears here explicitly. A VPC with no default group refuses an empty
+	// list with `409` instead. The default group itself survives being
+	// replaced, is not deletable, and is not modifiable: its rules are
+	// platform-managed, so `PATCH` on it is refused.
 	//
 	// These groups are rendered onto the NetworkBundles of the cluster or
 	// instance group that owns this VPC, AFTER that owner's own groups — so an
@@ -12139,12 +12197,13 @@ type VPCPeeringPage struct {
 // present are attached, ids previously attached and now absent are detached.
 // Re-sending the same body converges on the same state, so a retry is safe.
 //
-// **A VPC always carries at least one group.** Sending `[]` does NOT leave the
-// VPC unfiltered — it reinstates the VPC's platform-managed default group, and
-// the response echoes that group like any other binding. So a tenant who clears
-// their own groups can see what they are now filtered by, instead of reading an
-// empty list and assuming nothing applies. A VPC with no default group to fall
-// back to refuses `[]` with `409`.
+// **A VPC with a default group always carries at least one group.** Sending `[]`
+// does NOT leave the VPC unfiltered — it reinstates the VPC's platform-managed
+// default group, and the response echoes that group like any other binding. So
+// a tenant who clears their own groups can see what they are now filtered by,
+// instead of reading an empty list and assuming nothing applies. A VPC with no
+// default group to fall back to refuses `[]` with `409`; a VPC with no subnets
+// has none, since there is no prefix for one to admit.
 //
 // To move off the default, attach your own group: the default is replaced like
 // any other entry. It survives being replaced and is still not deletable.
@@ -12231,12 +12290,17 @@ type WebhookSubscription struct {
 	// ConsecutiveFailures Number of terminal (dead-lettered) delivery failures since `last_success_at` — a delivery still being retried is not counted. Zero for a healthy endpoint; a later success resets it.
 	ConsecutiveFailures *int       `json:"consecutive_failures,omitempty"`
 	CreatedAt           *time.Time `json:"created_at,omitempty"`
-	EventTypes          *[]string  `json:"event_types,omitempty"`
+
+	// DisabledAt When the subscription was turned off after sustained delivery failure; `is_active` is then false. Null while it has not been. A disabled subscription is never delivered to again: fix the endpoint, then delete the subscription and create it again.
+	DisabledAt *time.Time `json:"disabled_at,omitempty"`
+	EventTypes *[]string  `json:"event_types,omitempty"`
 
 	// FailingSince When the current run of failures began (the oldest terminal failure since the last success). Null when `consecutive_failures` is 0. Pair with it to tell a brief blip from an endpoint that has been down for days.
 	FailingSince *time.Time          `json:"failing_since,omitempty"`
 	Id           *openapi_types.UUID `json:"id,omitempty"`
-	IsActive     *bool               `json:"is_active,omitempty"`
+
+	// IsActive False once the subscription has been turned off after sustained delivery failure (see `disabled_at`). An inactive subscription receives no events.
+	IsActive *bool `json:"is_active,omitempty"`
 
 	// LastSuccessAt When this endpoint last accepted a delivery (2xx). Null if it never has. A health roll-up so an operator can scan the list without opening each endpoint's delivery history.
 	LastSuccessAt *time.Time `json:"last_success_at,omitempty"`

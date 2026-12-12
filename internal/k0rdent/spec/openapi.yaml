@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: K0rdent AI API
-  version: 1.3.0
+  version: 1.3.1
   description: |
     OpenAPI specification for the K0rdent AI GPU-as-a-Service platform.
     **Custom Extensions:**
@@ -1150,10 +1150,14 @@ paths:
         transitional `state` while the run winds down. When the run ends the cluster
         settles the usual way: normally `failed` with `stateReason` `CANCELLED`
         (`operation.status` `cancelled`), also when the run ignores the stop and the
-        watchdog force-fails it; but a run that completes before the stop takes
-        effect settles `active` instead (`operation.status` `succeeded`). Wait for
-        either settled state before deleting; a `DELETE` issued while the cluster is
-        still cancelling is refused with `409`.
+        watchdog force-fails it. A scale stopped before it changed the cluster
+        normally settles `active` with its node counts unchanged, `operation.status`
+        `cancelled`, `operation.reason` `CANCELLED` and no `stateReason`; when that
+        outcome cannot be confirmed, it settles `failed` with `stateReason`
+        `CANCELLED` instead. A run that completes before the stop takes effect
+        settles `active` with `operation.status` `succeeded`. Wait for a settled
+        state before deleting; a `DELETE` issued while the cluster is still
+        cancelling is refused with `409`.
 
         Admitted only while an operation is in flight: the cluster must be
         `creating` or `updating`. The engine execution is asked to stop first; if
@@ -1169,12 +1173,13 @@ paths:
         the cancel is refused rather than stopping the newer operation.
 
         Retrying the cancel — the same `executionId` on a cluster that has since
-        settled `failed` with `operation.status` `cancelled` — returns `200` with
-        that settled cluster, so the operation is idempotent; a cancel that lost to
-        completion leaves nothing to cancel, so its retry is refused with `409` like
-        any other settled cluster. Cancelling is rejected
-        with `409` when the cluster is otherwise settled with nothing in flight
-        (`active`, or `failed` from a different cause or operation), or is `deleting`,
+        settled with `operation.status` `cancelled` (`failed`, or `active` after a
+        scale stopped before it changed the cluster) — returns `200` with that
+        settled cluster, so the operation is idempotent; a cancel that lost to
+        completion leaves nothing to cancel, so its retry is refused with `409`
+        like any other settled cluster. Cancelling is rejected with `409` when the
+        cluster is otherwise settled with nothing in flight
+        (`active` or `failed` from a different cause or operation), or is `deleting`,
         which has no cancel, or when `executionId` does not match the operation now
         in flight; the message names the blocking state. A missing or empty body is
         rejected with `400`. A cluster that has already been deleted is not found and
@@ -1197,8 +1202,10 @@ paths:
             cancelling. The cluster is returned in its transitional `state`
             (`creating` or `updating`) with `operation.status` `cancelling`. Poll
             the cluster until it settles: normally `failed` with `operation.status`
-            `cancelled`, or `active` with `operation.status` `succeeded` if the run
-            completed before the stop took effect.
+            `cancelled`; normally `active` with `operation.status` `cancelled` for
+            a scale stopped before it changed the cluster; or `active` with
+            `operation.status` `succeeded` if the run completed before the stop took
+            effect.
           content:
             application/json:
               schema:
@@ -1206,9 +1213,10 @@ paths:
         '200':
           description: |
             Returned when retrying a cancel that already succeeded — the same
-            `executionId` on a cluster that has since settled to `failed` with
-            `operation.status` `cancelled`. The settled cluster is returned, so the
-            operation is idempotent.
+            `executionId` on a cluster that has since settled with
+            `operation.status` `cancelled`, whether `failed` or, after a scale
+            stopped before it changed the cluster, `active`. The settled cluster is
+            returned, so the operation is idempotent.
           content:
             application/json:
               schema:
@@ -1234,8 +1242,9 @@ paths:
 
             - the cluster is settled with nothing in flight — `active`, or `failed`
               from a different cause or operation than the requested `executionId`
-              (a `cancelled` cluster retried with the matching `executionId` returns
-              `200`, not `409`) — or it is `deleting`, which has no cancel; or
+              (a cluster settled with `operation.status` `cancelled`, `failed` or
+              `active`, retried with the matching `executionId` returns `200`, not
+              `409`) — or it is `deleting`, which has no cancel; or
             - `executionId` does not match the operation now in flight — the cluster
               has settled and begun a different operation, or a wrong id was supplied
               (`details[].reason` is `CONFLICT_VERSION`). Re-read the cluster and
@@ -3124,8 +3133,9 @@ paths:
         set-the-binding action with replace semantics, not a partial merge of VPC
         fields: the body carries exactly one field and the list sent becomes the
         entire binding. An empty list reinstates the VPC's platform-managed default
-        group rather than clearing the binding — a VPC always carries at least one
-        group — and the response echoes that group explicitly.
+        group rather than clearing the binding — a VPC that has a default group
+        always carries at least one group — and the response echoes that group
+        explicitly. A VPC with no default group refuses an empty list with `409`.
 
         `202` with the VPC in `updating`, not `200`: the binding is written and
         echoed in the body, but it is not yet enforced. The groups are rendered onto
@@ -3192,7 +3202,8 @@ paths:
                 second change is refused rather than layered on a render that is
                 running, so wait for the VPC to settle and retry;
               - `[]` was sent but the VPC has no platform-managed default group to
-                fall back to, so clearing tenant groups would leave it unfiltered;
+                fall back to (a VPC with no subnets has none), so clearing tenant
+                groups would leave it unfiltered;
               - the VPC was modified concurrently, or a security group in the
                 request began deleting between resolve and write — re-read and retry.
 
@@ -4178,7 +4189,8 @@ paths:
             omits `network`, or an `ipAddress` entry carries one; a `network`
             supplies the hardware identifier that does not go with its `type`, uses
             a spelling outside that field's `pattern`, names a fabric that a
-            resolved member has no interface on, or carries a hardware identifier
+            member not being provisioned or wiped, not yet provisioned, `degraded`
+            or being released has no interface on, or carries a hardware identifier
             matching no interface anywhere in the group; two entries normalize
             to the same `ref`; an `accessLevel` of `ro`, which cannot be granted, or
             one outside the enum; a `mountPath` that is not a clean absolute POSIX
@@ -4325,7 +4337,8 @@ paths:
             omits `network`, or an `ipAddress` entry carries one; a `network`
             supplies the hardware identifier that does not go with its `type`, uses
             a spelling outside that field's `pattern`, names a fabric that a
-            resolved member has no interface on, or carries a hardware identifier
+            member not being provisioned or wiped, not yet provisioned, `degraded`
+            or being released has no interface on, or carries a hardware identifier
             matching no interface anywhere in the group; two entries normalize
             to the same `ref`; an `accessLevel` of `ro`, which cannot be granted, or
             one outside the enum; a `mountPath` that is not a clean absolute POSIX
@@ -4420,8 +4433,8 @@ paths:
               storage is unconfigured or unreachable for the region — and that
               failure is less than 15 minutes old. Retrying inside that cooldown
               would restart a pass that cannot converge. Fix the region's storage
-              configuration and retry once the cooldown has elapsed, or remove the
-              record with `force=true`, accepting that any backing object is left
+              configuration and retry once the cooldown has elapsed, or have an
+              operator remove the record with `force=true`, accepting that any backing object is left
               behind. The cooldown runs from the moment the store last changed, so
               the `Retry-After` header carries what remains of it at the time of the
               refusal. The store's `etag` is unchanged by a refused delete.
@@ -4430,19 +4443,20 @@ paths:
               it, so teardown has nothing to address. Deleting the record would
               report a store that never reached the backend when the opposite is
               true. Locate the object from the worker log for the store's execution
-              and remove it by hand, then purge the record with `force=true`.
+              and remove it by hand, then have an operator purge the record with
+              `force=true`.
             - The store is `active` but carries no recorded namespace, so its
               backing object provably exists and teardown cannot address it.
               Deleting the record would leave that object unreferenced. Remove it
-              by hand, then purge the record with `force=true`.
+              by hand, then have an operator purge the record with `force=true`.
             - The store is `active` and still lists `consumers`, whose access
               teardown would revoke. Clear them with `PATCH {"consumers": []}`,
-              then delete, or purge with `force=true`.
+              then delete, or have an operator purge with `force=true`.
             - The store is `active` and a change to it is still being applied
               (`reconciling: true`), or its empty `exportLocations` are being re-read
               (for a few minutes, with `reconciling: false`). Wait for
               `reconciling: false` after a change, back off and retry during a
-              re-check, or purge with `force=true`.
+              re-check, or have an operator purge with `force=true`.
 
             A store already `deleting` is NOT a conflict: the repeated DELETE is an
             idempotent `204`. Re-read the store and retry once it settles.
@@ -4792,6 +4806,25 @@ paths:
         `X-K0r-Event-Id`) pair, which is the server's own uniqueness key for a delivery
         and is stable across retries. A duplicate is also possible after a `2xx`: if the
         server fails to record the acknowledgement, the delivery is re-sent.
+
+        ## When an endpoint keeps failing
+
+        After 3 deliveries in a row are dead-lettered, the subscription's creator and
+        the administrators of its organization (platform administrators, for a
+        subscription in the provider partition) receive one in-app notice that the
+        endpoint is failing.
+
+        Once at least 10 deliveries in a row have been dead-lettered, in a run of
+        failures that began at least 72 hours ago, the subscription is turned off:
+        `is_active` becomes `false`, `disabled_at` records when, every delivery still
+        queued or waiting on a retry is dead-lettered, and no further events are sent.
+        Both conditions must hold, so neither a burst of failures in one bad hour nor
+        an occasional failure turns an endpoint off. A successful (`2xx`) delivery ends
+        the run. The same people receive one in-app notice that it was turned off.
+
+        These are the defaults; a deployment may set other numbers. A disabled
+        subscription cannot be turned back on: fix the endpoint, delete the
+        subscription, and create it again, which issues a new id and signing secret.
 
         ## Payload contract and versioning
 
@@ -5151,6 +5184,17 @@ paths:
         **Visibility:** `internal` · `public` (x-visibility)
 
         List all organizations accessible to authenticated user.
+
+        For an organization the caller is listed because of their own role in it,
+        the row carries no more than `GET /organizations/{id}` returns to the same
+        caller. When that role does not grant `org.settings.read` (for example a
+        compute-only role, or a role in a single project of the organization), the
+        organization is still listed, so its projects can be reached, but its row
+        is reduced to identity: `id`, `uid`, `selfLink`, `displayName`, `status`,
+        `version`, `createdAt` and `updatedAt`. `contactEmail`, `executionId`,
+        `memberCount` and `pendingInviteCount` are omitted, `description` is an
+        empty string, and `labels` is an empty object. A platform administrator
+        who can list every organization receives every row in full.
       operationId: listOrganizations
       x-status: mvp
       x-visibility:
@@ -6520,7 +6564,7 @@ components:
           example: IPV4
         prefixes:
           type: array
-          description: 'One or more IP prefixes available for allocation. Prefixes within a single pool must not overlap each other; cross-pool overlap is intentionally not enforced in MVP.'
+          description: 'One or more IP prefixes available for allocation. Prefixes within a single pool must not overlap each other; a routable pool''s prefixes must also not overlap another routable pool''s in the region.'
           minItems: 1
           items:
             type: string
@@ -6627,7 +6671,7 @@ components:
         api_key:
           type: string
           description: |
-            The opaque, prefixed API key token (e.g., plt_sk_...).
+            The opaque, prefixed API key token (e.g., k0r_...).
         scope_narrowing:
           $ref: '#/components/schemas/ScopeNarrowing'
     CancelClusterRequest:
@@ -8348,13 +8392,18 @@ components:
             different questions.
 
             **`type` on its own is checked per member.** A fabric is something every
-            machine in a group is expected to be on, so when `type` is the only term
-            supplied, every member the group resolved to must have at least one
-            interface on it, and one with none is rejected with a `422` naming that
-            member. It is never quietly treated as a narrower grant that leaves that
-            member out: an export policy missing a host is a broken mount that nobody
-            asked for, and the request that caused it would otherwise have looked
-            successful.
+            running machine in a group is expected to be on, so when `type` is the
+            only term supplied, every member the group resolved to that is not being
+            provisioned or wiped, not yet provisioned, `degraded` or being released
+            must have at least one interface on it, and one with none is rejected
+            with a `422` naming that member. It is never quietly treated as a
+            narrower grant that leaves that member out: an export policy missing a
+            host is a broken mount that nobody asked for, and the request that
+            caused it would otherwise have looked successful. A member being
+            provisioned or wiped, not yet provisioned or `degraded` is not checked
+            and contributes any IPv4 address it already has; a member whose host is
+            being released contributes none unless its release failed, which counts
+            as `degraded`.
 
             **Adding a hardware identifier moves the check group-wide.** A
             `macAddress` or a `guid` names one interface on one machine, so on a group
@@ -9639,7 +9688,7 @@ components:
             reason:
               type: string
               description: >-
-                Optional top-level machine-readable failure class, present when the HTTP status alone does not distinguish it (e.g. NON_INTERACTIVE_PRINCIPAL on 403s denied by the non-interactive principal policy). Clients can branch on this without parsing the human-readable message. When the class instead rides with structured recovery data it appears in `details[].reason` rather than here. Well-known top-level classes: `NON_INTERACTIVE_PRINCIPAL` (403); `IDENTITY_MISMATCH` (401 on the sign-in callback — the identity provider authenticated a different account than the email address sent to initiateLogin; no token is issued and the other account is not named); `CONFLICT_BACKEND_CAPACITY_EXCEEDED` (409 on compute createFileStore/updateFileStore — the storage system serving the requested class has no sellable capacity left; it also rides in `details[].reason`); `DOMAIN_NOT_OWNED` (422 on organizations createOrganizationInvitation — the invitee's email domain is not registered to any of the target organization's enabled identity providers. Applies to ANY organization that has at least one such provider, and to the platform-tier organizations `vendor`/`provider` unconditionally. An ORDINARY organization with no enabled provider is not subject to it and accepts any valid domain; a platform-tier one with no registered domain is the opposite and refuses every invitation); `PRINCIPAL_TYPE_COLLISION` (409 on the same operation — a platform account already exists for that address with a principal type the organization cannot accept; terminal, retrying does not clear it); `INVALID_DISCOVERY_URL` (422 on iam createProvider/updateProvider — `oidcConfig.discoveryUrl` is not an allowed outbound destination; the server fetches it during login, so by default it must be an `https` URL naming a publicly reachable host, and a deployment may relax the private-address and/or `https` requirement through operator configuration — see the field's own description); `QUOTA_EXCEEDED` (409 on quota-gated compute operations — today createCluster, scaleCluster, updateCluster, createInstanceGroup, scaleInstanceGroup, createFileStore and updateFileStore — the request was well-formed and the resource is in a valid state, but admitting it would exceed a quota limit at the organization or project scope. Distinct from the lifecycle conflicts on the same operations, which carry no reason, and from `INSUFFICIENT_CAPACITY`, which means no matching hardware, or no host for a hosted control plane. The same class is repeated on one `details[]` entry per refused dimension, whose `metadata` is a `QuotaRefusal`. `requested` and `admissible` are amounts in the refused dimension, not target sizes: for createCluster they are the new cluster's node count or storage ceiling, so requesting at most `admissible` is admitted; for updateCluster they are the ceiling increase in GiB; for scaleCluster they are the aggregate node-count INCREASE across the request's pools, so the client must reduce that increase to at most `admissible` (the pool targets stay absolute — with 4 nodes today, requested 3 and admissible 1, the admitted target is 5, not 1); for createFileStore they are the new store's GiB, and for updateFileStore the GiB increase over the capacity the store's quota hold already covers. Retrying without freeing usage, without reducing the request accordingly, or without raising the binding limit returns the same result); `QUOTA_UNASSIGNED` (409 on the same seven quota-gated compute operations — the organization holds no quota limits while the platform requires them, because a default profile is designated. No limit was measured, so there are no `details[]`, and retrying returns the same result until an operator gives the organization limits, by applying a profile or setting them directly); `QUOTA_ENFORCEMENT_ACKNOWLEDGEMENT_REQUIRED` (409 on organizations updateQuotaDimensionEnforcement: switching a dimension's enforcement on must acknowledge the live number of scopes at or over their limit on it, which the switch would start refusing; the same class is repeated on one `details[]` entry whose `metadata` is a `QuotaEnforcementAcknowledgement`, carrying the near/over-limit report listing those scopes. Review it and repeat the request with `acknowledgedBlockedScopes` = `blockedScopes`); `QUOTA_DIMENSION_NOT_CHARGED` (409 on the same operation: nothing charges the dimension yet, so its usage is always zero and its enforcement cannot be switched on; terminal until the platform charges it); `PROJECT_REGION_MISMATCH` (409 on every compute, networking and storage operation under `/v1/regions/{region}/projects/{project}`: the project is locked to a different region than the one in the URL. A project's region is set once and is immutable thereafter, so retrying the same URL returns the same result; address the project's own region, which the project read returns. The message does not name that region. Also 409 on compute createControlPlatform with `source: managed`, and on updateControlPlatform when `allowedOrganizations` changes while a backing Cluster's control plane is placed on the platform, when the region's operator project is locked to another region. Organizations' internal bootstrap project create also returns it, naming both regions, when the slug already exists in another region); `CONFLICT_IMMUTABLE` (409 on organizations updateProjectInOrg: the request names `region`, which cannot be changed after the project is created; the same reason also rides in `details[].reason`, where compute's immutable-field 409s carry it); `INSUFFICIENT_CAPACITY` (422 on compute createCluster when the hosted control plane of a cluster whose ClusterType references an HCPConfig cannot be placed on any host, and on createControlPlatform when a backing Cluster's own control plane cannot be placed; the request was refused before anything was created. The same class rides in `details[].reason`; see there); `INVALID_EMAIL_TEMPLATE` (422 on organizations putInvitationEmailTemplate and previewInvitationEmailTemplate: the submitted invitation email template breaks one or more syntax or variable rules; every violation is listed as its own `details[]` entry, see the details description. A missing, empty or control-character `html` is a plain 422 without this reason); `CONFIRMATION_REQUIRED` (409 on credential revoke and rotate: a target is unrecoverable and the request did not send `confirm: true`; nothing was changed).
+                Optional top-level machine-readable failure class, present when the HTTP status alone does not distinguish it (e.g. NON_INTERACTIVE_PRINCIPAL on 403s denied by the non-interactive principal policy). Clients can branch on this without parsing the human-readable message. When the class instead rides with structured recovery data it appears in `details[].reason` rather than here. Well-known top-level classes: `NON_INTERACTIVE_PRINCIPAL` (403); `IDENTITY_MISMATCH` (401 on the sign-in callback — the identity provider authenticated a different account than the email address sent to initiateLogin; no token is issued and the other account is not named); `CONFLICT_BACKEND_CAPACITY_EXCEEDED` (409 on compute createFileStore/updateFileStore — the storage system serving the requested class has no sellable capacity left; it also rides in `details[].reason`); `DOMAIN_NOT_OWNED` (422 on organizations createOrganizationInvitation — the invitee's email domain is not registered to any of the target organization's enabled identity providers. Applies to ANY organization that has at least one such provider, and to the platform-tier organizations `vendor`/`provider` unconditionally. An ORDINARY organization with no enabled provider is not subject to it and accepts any valid domain; a platform-tier one with no registered domain is the opposite and refuses every invitation); `PRINCIPAL_TYPE_COLLISION` (409 on the same operation — a platform account already exists for that address with a principal type the organization cannot accept; terminal, retrying does not clear it); `INVALID_DISCOVERY_URL` (422 on iam createProvider/updateProvider — `oidcConfig.discoveryUrl` is not an allowed outbound destination; the server fetches it during login, so by default it must be an `https` URL naming a publicly reachable host, and a deployment may relax the private-address and/or `https` requirement through operator configuration — see the field's own description); `QUOTA_EXCEEDED` (409 on quota-gated compute operations — today createCluster, scaleCluster, updateCluster, createInstanceGroup, scaleInstanceGroup, createFileStore and updateFileStore — the request was well-formed and the resource is in a valid state, but admitting it would exceed a quota limit at the organization or project scope. Distinct from the lifecycle conflicts on the same operations, which carry no reason, and from `INSUFFICIENT_CAPACITY`, which means no matching hardware, or no host for a hosted control plane. The same class is repeated on one `details[]` entry per refused dimension, whose `metadata` is a `QuotaRefusal`. `requested` and `admissible` are amounts in the refused dimension, not target sizes: for createCluster they are the new cluster's node count or storage ceiling, so requesting at most `admissible` is admitted; for updateCluster they are the ceiling increase in GiB; for scaleCluster they are the aggregate node-count INCREASE across the request's pools, so the client must reduce that increase to at most `admissible` (the pool targets stay absolute — with 4 nodes today, requested 3 and admissible 1, the admitted target is 5, not 1); for createFileStore they are the new store's GiB, and for updateFileStore the GiB increase over the capacity the store's quota hold already covers. Retrying without freeing usage, without reducing the request accordingly, or without raising the binding limit returns the same result); `QUOTA_UNASSIGNED` (409 on the same seven quota-gated compute operations — the organization holds no quota limits while the platform requires them, because a default profile is designated. No limit was measured, so there are no `details[]`, and retrying returns the same result until an operator gives the organization limits, by applying a profile or setting them directly); `QUOTA_ENFORCEMENT_ACKNOWLEDGEMENT_REQUIRED` (409 on organizations updateQuotaDimensionEnforcement: switching a dimension's enforcement on must acknowledge the live number of scopes at or over their limit on it, which the switch would start refusing; the same class is repeated on one `details[]` entry whose `metadata` is a `QuotaEnforcementAcknowledgement`, carrying the near/over-limit report listing those scopes. Review it and repeat the request with `acknowledgedBlockedScopes` = `blockedScopes`); `QUOTA_DIMENSION_NOT_CHARGED` (409 on the same operation: nothing charges the dimension yet, so its usage is always zero and its enforcement cannot be switched on; terminal until the platform charges it); `PROJECT_REGION_MISMATCH` (409 on every compute, networking and storage operation under `/v1/regions/{region}/projects/{project}`: the project is locked to a different region than the one in the URL. A project's region is set once and is immutable thereafter, so retrying the same URL returns the same result; address the project's own region, which the project read returns. The message does not name that region. Also 409 on compute createControlPlatform with `source: managed`, and on updateControlPlatform when `allowedOrganizations` changes while a backing Cluster's control plane is placed on the platform, when the region's operator project is locked to another region. Organizations' internal bootstrap project create also returns it, naming both regions, when the slug already exists in another region); `CONFLICT_IMMUTABLE` (409 on organizations updateProjectInOrg: the request names `region`, which cannot be changed after the project is created; the same reason also rides in `details[].reason`, where compute's immutable-field 409s carry it); `INSUFFICIENT_CAPACITY` (422 on compute createCluster when the hosted control plane of a cluster whose ClusterType references an HCPConfig cannot be placed on any host, and on createControlPlatform when a backing Cluster's own control plane cannot be placed; the request was refused before anything was created. The same class rides in `details[].reason`; see there); `INVALID_EMAIL_TEMPLATE` (422 on organizations putInvitationEmailTemplate, previewInvitationEmailTemplate, putPlatformInvitationEmailTemplate and previewPlatformInvitationEmailTemplate: the submitted invitation email template breaks one or more syntax or variable rules; every violation is listed as its own `details[]` entry, see the details description. A missing, empty or control-character `html` is a plain 422 without this reason); `CONFIRMATION_REQUIRED` (409 on credential revoke and rotate: a target is unrecoverable and the request did not send `confirm: true`; nothing was changed).
             details:
               type: array
               items:
@@ -9861,7 +9910,7 @@ components:
             The desired set of consumers attached to this store — the declarative
             replacement for a separate binding or access-rule resource. Each entry
             grants the stated mount level to one address (`type: ipAddress`) or to
-            every member of an instance group (`type: instanceGroup`); a machine
+            the members of an instance group (`type: instanceGroup`); a machine
             that no entry covers cannot mount the store. Edit the attachment set by
             sending the desired list on update: entries added are attached, entries
             removed are detached, and the platform reconciles the backend's export
@@ -9879,8 +9928,8 @@ components:
             object.
 
             **`maxItems` counts entries, not resolved addresses.** A single
-            `instanceGroup` entry can fan out to as many addresses as the group has
-            members. That fan-out is bounded by a second, independent ceiling: the
+            `instanceGroup` entry can fan out to one or more addresses per contributing
+            member. That fan-out is bounded by a second, independent ceiling: the
             addresses are coalesced into contiguous ranges and the resulting rule
             count may not exceed 256, the limit the backing storage enforces on one
             store's rule set. A request past it is refused with `422` and
@@ -10021,12 +10070,14 @@ components:
                   they are enforced yet: an entry that has not settled reports what
                   it resolved to, not what the backend has authored. For an
                   `ipAddress` entry this is the one address in `ref`; for an
-                  `instanceGroup` entry it is one address per member machine on the
-                  interface selected by the entry's `network`, and it is the record
-                  of which machines the grant was derived from. IPv4-only — the
-                  export policy admits no other family, and IPv6 addresses on a
-                  dual-stack interface are skipped rather than rejected — and
-                  normalized to the spelling used for duplicate detection.
+                  `instanceGroup` entry it is the addresses each member machine has
+                  on the interface selected by the entry's `network`, excluding
+                  machines whose host is being released (while no member contributes
+                  one, the stored set is kept instead), and it is the record of which
+                  machines the grant was derived from. IPv4-only — the export policy
+                  admits no other family, and IPv6 addresses on a dual-stack
+                  interface are skipped rather than rejected — and normalized to the
+                  spelling used for duplicate detection.
 
                   Two entries that resolve to the same address produce one policy
                   entry on the backend, and that address is reported here under both
@@ -10049,17 +10100,19 @@ components:
                   field. Only the tokens below are stable enough to branch on.
 
                   - `group_no_ready_hosts` — the group resolved, but none of its
-                    members is ready to be granted. The group exists and is coming
-                    up; wait, then re-send the entry.
+                    members is ready to be granted. Wait until a member is running
+                    and addressed on the selected fabric, then re-send the entry.
                   - `group_member_set_empty` — the group's recorded member set is
                     empty. Distinct from the above on purpose: nothing has ever been
                     written here, which is a different problem with a different fix.
                   - `network_matched_no_interface` — the entry's `network` selector
-                    matched no interface: either it names a fabric that a resolved
+                    matched no interface: either it names a fabric that a checked
                     member has no interface on, or its hardware identifier matches
-                    nothing anywhere in the group. Normally a `422` at write time; it
-                    appears here when a member drifts out from under a grant that was
-                    already established.
+                    nothing anywhere in a group whose members are all checked. A
+                    member is checked unless it is being provisioned or wiped, not
+                    yet provisioned, `degraded` or its host is being released.
+                    Normally a `422` at write time; it appears here when a member
+                    drifts out from under a grant that was already established.
                   - `group_membership_drifted` — the group's membership no longer
                     matches what this entry resolved to. The platform re-resolves and
                     re-authors the grant on its own within one freshness interval, and
@@ -10096,9 +10149,11 @@ components:
                   `state == failed AND statusReason != group_membership_drifted` —
                   excluded because drift is transient, so alert instead on drift that
                   PERSISTS across several drift intervals, which means the repair
-                  failed or is switched off. `group_no_longer_grantable` is
-                  deliberately NOT in that exclusion — it is the one comparison
-                  verdict that pages on first sight.
+                  failed or is switched off, or no member can contribute an address
+                  because each is being provisioned or wiped, not yet provisioned,
+                  or released. `group_no_longer_grantable` is deliberately NOT in
+                  that exclusion — it is the one comparison verdict that pages on
+                  first sight.
               stateReason:
                 allOf:
                   - $ref: '#/components/schemas/FileStoreConsumerStateReason'
@@ -11141,8 +11196,10 @@ components:
             on `state` or on `deletedAt` rather than on whether a key is present.
 
             `degraded` means THE HOST REPORTED A PROBLEM — its last transition
-            failed, or it is paused or awaiting operator input. It is derived from the
-            host's lifecycle alone and never from `health`: a host reporting
+            failed, or it is paused or awaiting operator input — or the host still
+            holds resources left by a provisioning that broke part-way or a release
+            that was refused, and their cleanup has not started or did not complete.
+            It is derived from the host's lifecycle alone and never from `health`: a host reporting
             `health.state: unhealthy` while provisioned is `running` here and says so
             in `health`. The two are deliberately separate judgements.
 
@@ -11181,7 +11238,7 @@ components:
           description: |-
             Why the instance is in the `state` it reports. Present for every state except `running`, which needs none.
 
-            This is also where the host's finer-grained step is reported. Where one `state` covers more than one underlying step — `provisioning` covers being provisioned and being recovered after a failure, `degraded` covers failed, paused and awaiting-operator — this sentence is what tells them apart.
+            This is also where the host's finer-grained step is reported. Where one `state` covers more than one underlying step — `provisioning` covers being provisioned and being recovered after a failure, `degraded` covers failed, paused, awaiting-operator, and a host still holding resources after a failed provisioning or release — this sentence is what tells them apart.
 
             A STABLE, self-contained sentence, never a passthrough of the underlying failure: the infrastructure service builds its own error text from raw internal errors, which can carry service endpoints, driver output and workflow identifiers. That text is recorded against the host there and logged by this service against the instance; an operator has both. Do not parse this field — branch on `state` instead.
           readOnly: true
@@ -13605,7 +13662,9 @@ components:
           enum:
             - acquiring
             - reserved
-          description: Current reservation phase while the owning InstanceGroup is in flight.
+            - releasing
+            - released
+          description: Current reservation phase while the owning InstanceGroup is in flight. `acquiring` and `reserved` while hosts are claimed; `releasing` and `released` while a failed create gives back a node pool whose hosts never started provisioning, before the group reports `failed`. A pool whose hosts started provisioning is kept until the group is deleted.
         hostsFired:
           type: integer
           format: int32
@@ -13630,8 +13689,9 @@ components:
       type: object
       description: |-
         The CloudEvents envelope POSTed to a webhook subscriber's URL. Mirrors the
-        server's cloudevents.Event: `id`, `source`, `specversion`, `type`, `tenant` and
-        `region` are always present; the rest appear only when set on the event.
+        server's cloudevents.Event: `id`, `source`, `specversion`, `type`, `tenant`,
+        `region`, `time` and `severity` are always present; the rest appear only when
+        set on the event.
 
         The signature in `X-K0r-Signature` does NOT cover these bytes alone: it is
         computed over the send timestamp, a literal `.`, and then the raw bytes of this
@@ -13651,6 +13711,8 @@ components:
         - type
         - tenant
         - region
+        - time
+        - severity
       properties:
         id:
           type: string
@@ -13685,7 +13747,9 @@ components:
         time:
           type: string
           format: date-time
-          description: Optional CloudEvents timestamp for when the event occurred.
+          description: >-
+            CloudEvents timestamp for when the event occurred, as its producer stated it. When the producer stated none, the instant the platform received the event.
+          example: '2026-10-21T09:30:00Z'
         datacontenttype:
           type: string
           description: Media type of `data`.
@@ -13719,7 +13783,7 @@ components:
             - warning
             - critical
           description: >-
-            Severity of the notification the event produced (CloudEvents extension attribute). Resolved by the platform from the event type's catalog rating, not supplied by the caller (only a KOF firing alert's own severity is read; see NotificationSeverity). Present only on delivered webhook bodies; the finer `priority` carries the same level in four steps. Maps as low/normal → `informational`, high → `warning`, critical → `critical`.
+            Severity of the event (CloudEvents extension attribute): the event type's rating in the notification catalog, not supplied by the caller. It is the rating even when the catalog delivers the type at a different `priority`, so do not derive one from the other. A KOF firing alert is the exception: every alert arrives as one event type, so its severity is the alert's own (see NotificationSeverity). For a type the catalog has not rated, it follows the delivery priority: low and normal → `informational`, high → `warning`, critical → `critical`. A delivery the platform cannot rate at all carries `informational`.
           example: warning
         priority:
           type: string
@@ -13729,7 +13793,7 @@ components:
             - high
             - critical
           description: >-
-            Resolved delivery priority (CloudEvents extension attribute), the finer-grained partner of `severity`. Present only on delivered webhook bodies; absent for a delivery enqueued before this field existed.
+            Resolved delivery priority (CloudEvents extension attribute): how urgently the platform delivers the event, which the catalog sets separately from `severity`. Present only on delivered webhook bodies; absent for a delivery enqueued before this field existed.
           example: high
         scope:
           type: string
@@ -13759,7 +13823,9 @@ components:
         Distinct from `state`, which describes the resource itself. `reason` and
         `message` mirror the resource's own failure code and diagnostic
         (`stateReason`/`stateMessage` on a cluster) so the operation can be read
-        from one object.
+        from one object. One exception: a cluster whose scale was cancelled before
+        it changed the cluster is normally `active`, so it has no `stateReason`,
+        while its operation carries `reason` `CANCELLED`.
 
         Absent on a resource that has never run an operation.
       additionalProperties: false
@@ -13783,7 +13849,10 @@ components:
             - succeeded
           description: |
             Outcome of the operation. `cancelled` is reported separately from
-            `failed`, since either leaves the resource's own `state` failed.
+            `failed`, since either usually leaves the resource's own `state`
+            failed. A cluster scale cancelled before it changed the cluster is the
+            exception: the cluster normally returns to `active`, keeping its node
+            counts, and the operation reads `cancelled` with `reason` `CANCELLED`.
 
             `cancelling` is a still-running operation for which a cancel has been
             requested: the resource stays in its transitional `state` until the
@@ -13966,12 +14035,13 @@ components:
           description: Optional human-friendly display name for the organization.
         description:
           type: string
-          description: An optional description of this resource.
+          description: >-
+            An optional description of this resource. An empty string on a LIST row reduced to identity because the caller's role does not grant `org.settings.read`.
         contactEmail:
           type: string
           format: email
           description: >-
-            Optional primary contact email for the organization. Omitted when unset — the key is absent rather than null, so a consumer must treat "no contactEmail key" as "not set".
+            Optional primary contact email for the organization. Omitted when unset — the key is absent rather than null, so a consumer must treat "no contactEmail key" as "not set". Also omitted from a LIST row reduced to identity because the caller's role does not grant `org.settings.read`.
           example: ops@vendor.example.com
         status:
           type: string
@@ -14010,7 +14080,7 @@ components:
           additionalProperties:
             type: string
           description: >-
-            Free-form key/value labels attached to the organization. Always present on read responses; may be an empty object.
+            Free-form key/value labels attached to the organization. Always present on read responses; may be an empty object. Always an empty object on a LIST row reduced to identity because the caller's role does not grant `org.settings.read`.
         executionId:
           type: string
           readOnly: true
@@ -14019,7 +14089,9 @@ components:
             provisioning attempt. Populated when status is `provisioning`. Absent
             when status transitions to `active`. Preserved when status is `failed`
             so operators can query the workflow service for failure details, and
-            overwritten when a retry kicks off a new workflow.
+            overwritten when a retry kicks off a new workflow. Omitted from a LIST
+            row reduced to identity because the caller's role does not grant
+            `org.settings.read`.
           example: wf_exec_01HZX
         createdAt:
           type: string
@@ -14037,14 +14109,14 @@ components:
           minimum: 0
           readOnly: true
           description: >-
-            Number of members associated with the organization. Present only on the GET-detail and LIST responses; omitted from create/update/transition responses, which do not compute it.
+            Number of members associated with the organization. Present only on the GET-detail and LIST responses; omitted from create/update/transition responses, which do not compute it, and from a LIST row reduced to identity because the caller's role does not grant `org.settings.read`.
         pendingInviteCount:
           type: integer
           format: int32
           minimum: 0
           readOnly: true
           description: >-
-            Number of outstanding (pending, non-expired) invitations for the organization. Present only on the GET-detail and LIST responses; omitted from create/update/transition responses, which do not compute it.
+            Number of outstanding (pending, non-expired) invitations for the organization. Present only on the GET-detail and LIST responses; omitted from create/update/transition responses, which do not compute it, and from a LIST row reduced to identity because the caller's role does not grant `org.settings.read`.
     OrganizationDetail:
       type: object
       description: |-
@@ -15705,11 +15777,15 @@ components:
           format: date-time
           description: |
             Timestamp of the last successful token mint using this
-            credential. Null if never used.
+            credential. Absent if the credential has never been used.
           readOnly: true
         lastUsedIp:
           type: string
-          description: IP address from which this credential was last used.
+          description: |
+            IP address from which this credential was last used, as reported to
+            the API gateway. It is the caller's address as forwarded to the API,
+            not proof of where the request originated. Absent if the credential
+            has never been used, or if the address of its last use was not known.
           readOnly: true
           example: 203.0.113.42
     ServiceAccountCredentialPage:
@@ -16601,16 +16677,35 @@ components:
             last set by `POST .../networking/vpcs/{id}`. Always present.
 
             A new VPC starts with its DEFAULT group attached (`ownerKind: vpc` on the
-            group), which permits traffic between the VPC's own subnet prefixes and
-            permits all egress. That is what makes intra-VPC communication work and
-            inter-VPC communication not work without any tenant action.
+            group), which permits traffic between the VPC's own subnet prefixes in
+            both directions and nothing else. That is what makes intra-VPC
+            communication work and inter-VPC communication not work without any
+            tenant action. The exception is a VPC whose default group cannot be
+            built: one with no subnets, which leaves no prefix to admit, or one with
+            more than 16 distinct subnet prefixes, whose intra-VPC rules would exceed
+            what one group can hold. Such a VPC gets no default group, and this list
+            starts empty.
+
+            Traffic leaving the VPC is not permitted by the default group. Grant it
+            with egress rules in a group of your own, attached to the cluster or
+            instance group, or listed next to the default here (`[sg-mine, <default
+            id>]`): a list without the default replaces it, as below. Connections a
+            node opens need `tcp` or `udp` rules with a `destinationPortRange` and no
+            `sourcePortRange`, the shape whose replies are let back in. Replies to
+            connections admitted from outside the VPC are egress too, and ingress
+            rules are stateless, so permit them with an egress rule whose
+            `sourcePortRange` is the service port. A default group seeded by an
+            earlier release may also carry `allow-all-egress`; on the `nico` fabric
+            that rule never took effect.
 
             The default group can be REPLACED like any other entry: attach your own
             group and the default drops out of the binding. What cannot happen is a VPC
-            with NO group — sending an empty list reinstates the default rather than
-            clearing the binding, and the default then appears here explicitly. The
-            group itself survives being replaced, is not deletable, and is not
-            modifiable: its rules are platform-managed, so `PATCH` on it is refused.
+            that has a default group being left with NO group — sending an empty list
+            reinstates the default rather than clearing the binding, and the default
+            then appears here explicitly. A VPC with no default group refuses an empty
+            list with `409` instead. The default group itself survives being
+            replaced, is not deletable, and is not modifiable: its rules are
+            platform-managed, so `PATCH` on it is refused.
 
             These groups are rendered onto the NetworkBundles of the cluster or
             instance group that owns this VPC, AFTER that owner's own groups — so an
@@ -16840,12 +16935,13 @@ components:
         present are attached, ids previously attached and now absent are detached.
         Re-sending the same body converges on the same state, so a retry is safe.
 
-        **A VPC always carries at least one group.** Sending `[]` does NOT leave the
-        VPC unfiltered — it reinstates the VPC's platform-managed default group, and
-        the response echoes that group like any other binding. So a tenant who clears
-        their own groups can see what they are now filtered by, instead of reading an
-        empty list and assuming nothing applies. A VPC with no default group to fall
-        back to refuses `[]` with `409`.
+        **A VPC with a default group always carries at least one group.** Sending `[]`
+        does NOT leave the VPC unfiltered — it reinstates the VPC's platform-managed
+        default group, and the response echoes that group like any other binding. So
+        a tenant who clears their own groups can see what they are now filtered by,
+        instead of reading an empty list and assuming nothing applies. A VPC with no
+        default group to fall back to refuses `[]` with `409`; a VPC with no subnets
+        has none, since there is no prefix for one to admit.
 
         To move off the default, attach your own group: the default is replaced like
         any other entry. It survives being replaced and is still not deletable.
@@ -16979,6 +17075,8 @@ components:
           type: integer
         is_active:
           type: boolean
+          description: >-
+            False once the subscription has been turned off after sustained delivery failure (see `disabled_at`). An inactive subscription receives no events.
         created_at:
           type: string
           format: date-time
@@ -17014,6 +17112,13 @@ components:
           format: date-time
           description: >-
             When the current run of failures began (the oldest terminal failure since the last success). Null when `consecutive_failures` is 0. Pair with it to tell a brief blip from an endpoint that has been down for days.
+        disabled_at:
+          type:
+            - string
+            - 'null'
+          format: date-time
+          description: >-
+            When the subscription was turned off after sustained delivery failure; `is_active` is then false. Null while it has not been. A disabled subscription is never delivered to again: fix the endpoint, then delete the subscription and create it again.
     WebhookSubscriptionPage:
       type: object
       required:

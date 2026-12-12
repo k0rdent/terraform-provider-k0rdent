@@ -179,7 +179,7 @@ resource "kubernetes_pod_v1" "probe" {
 }
 
 # Warns if the claim has no volume or no storage class. A check only warns,
-# so scripts/live-storage.sh fails the run on it.
+# so make live-storage fails the run on it.
 check "claim_bound" {
   data "kubernetes_persistent_volume_claim_v1" "probe" {
     metadata {
@@ -189,12 +189,12 @@ check "claim_bound" {
   }
 
   assert {
-    condition     = data.kubernetes_persistent_volume_claim_v1.probe.spec[0].volume_name != ""
+    condition     = alltrue([for s in data.kubernetes_persistent_volume_claim_v1.probe.spec : s.volume_name != ""])
     error_message = "The claim ${local.claim_name} isn't bound to a volume. The cluster's storage class didn't provision one."
   }
 
   assert {
-    condition     = data.kubernetes_persistent_volume_claim_v1.probe.spec[0].storage_class_name != ""
+    condition     = alltrue([for s in data.kubernetes_persistent_volume_claim_v1.probe.spec : s.storage_class_name != ""])
     error_message = "The claim ${local.claim_name} names no storage class, so the cluster has no default class and none was given."
   }
 }
@@ -221,7 +221,7 @@ check "pod_running" {
 
 variable "cluster_name" {
   type        = string
-  description = "Cluster id, which also names the claim and the pod. scripts/live-storage.sh generates a unique one per run."
+  description = "Cluster id, which also names the claim and the pod. make live-storage generates a unique one per run."
   default     = "tf-live-storage"
 }
 

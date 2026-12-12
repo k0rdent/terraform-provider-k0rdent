@@ -255,6 +255,9 @@
   "deletePlatformCredential": [
    "public"
   ],
+  "deletePlatformInvitationEmailTemplate": [
+   "internal"
+  ],
   "deletePlatformPolicy": [
    "internal"
   ],
@@ -499,6 +502,9 @@
   ],
   "getPlatformCredential": [
    "public"
+  ],
+  "getPlatformInvitationEmailTemplate": [
+   "internal"
   ],
   "getPlatformPolicy": [
    "internal"
@@ -931,6 +937,9 @@
   "previewPlatformCredentialRotation": [
    "public"
   ],
+  "previewPlatformInvitationEmailTemplate": [
+   "internal"
+  ],
   "previewProjectCredentialRevocation": [
    "public"
   ],
@@ -949,6 +958,9 @@
   "putInvitationEmailTemplate": [
    "internal",
    "public"
+  ],
+  "putPlatformInvitationEmailTemplate": [
+   "internal"
   ],
   "putQuotaAssignmentInOrg": [
    "internal"
@@ -1553,6 +1565,10 @@
    "method": "DELETE",
    "path": "/v1/regions/{region}/credentials/{id}"
   },
+  "deletePlatformInvitationEmailTemplate": {
+   "method": "DELETE",
+   "path": "/v1/regions/global/invitations/settings/email-template"
+  },
   "deletePlatformPolicy": {
    "method": "DELETE",
    "path": "/v1/regions/global/iam/platform/policies/{policyId}"
@@ -1828,6 +1844,10 @@
   "getPlatformCredential": {
    "method": "GET",
    "path": "/v1/regions/{region}/credentials/{id}"
+  },
+  "getPlatformInvitationEmailTemplate": {
+   "method": "GET",
+   "path": "/v1/regions/global/invitations/settings/email-template"
   },
   "getPlatformPolicy": {
    "method": "GET",
@@ -2325,6 +2345,10 @@
    "method": "POST",
    "path": "/v1/regions/{region}/credentials/{id}/preview-rotation"
   },
+  "previewPlatformInvitationEmailTemplate": {
+   "method": "POST",
+   "path": "/v1/regions/global/invitations/settings/email-template/preview"
+  },
   "previewProjectCredentialRevocation": {
    "method": "POST",
    "path": "/v1/regions/{region}/projects/{project}/credentials/{id}/preview-revocation"
@@ -2348,6 +2372,10 @@
   "putInvitationEmailTemplate": {
    "method": "PUT",
    "path": "/v1/regions/global/organizations/{id}/invitations/settings/email-template"
+  },
+  "putPlatformInvitationEmailTemplate": {
+   "method": "PUT",
+   "path": "/v1/regions/global/invitations/settings/email-template"
   },
   "putQuotaAssignmentInOrg": {
    "method": "PUT",
@@ -2711,7 +2739,7 @@
   }
  },
  "source": {
-  "releaseTag": "v1.3.0-rc.2",
-  "sha256": "81f76b9055ffeb2ed06950389f0638e7488a6a4f8fc1855d7d3f45ee25cb51d2"
+  "releaseTag": "v1.3.1-rc.2",
+  "sha256": "008a6525172710601aaa128a2b4def2ac1e50c9d9911b67194bb496f43e9d367"
  }
 }

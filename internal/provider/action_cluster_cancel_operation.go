@@ -70,18 +70,22 @@ func (a *clusterCancelOperationAction) Schema(ctx context.Context, _ action.Sche
 			"one included, unless `on_destroy_busy` is `wait`.\n\n" +
 			"It reads the cluster and cancels the operation running then, by the `operation.executionId` " +
 			"the platform reports, or only the one `execution_id` names. The platform settles a cancelled " +
-			"cluster `failed`, with `operation.status` `cancelled`, and the action waits for that and " +
-			"reports each state it reads as progress. Whatever the operation was doing doesn't finish. " +
+			"create or upgrade `failed`, with `operation.status` `cancelled`. From API v1.3.1, a scale it " +
+			"stopped before it changed the cluster settles `active` instead, with the old node counts and " +
+			"`operation.status` `cancelled`, and one it can't confirm that for settles `failed`. The action " +
+			"waits for the cluster to settle and reports each state it reads as progress. Whatever the " +
+			"operation was doing doesn't finish. " +
 			"An accepted cancel can still lose the race: when the operation finishes or fails first, the " +
 			"action says so, with a warning that nothing was cancelled.\n\n" +
 			"The platform has no call to retry or resume a cancelled operation, and it neither scales nor " +
 			"upgrades a `failed` cluster. Its `tags`, `display_name` and `description` can still change. " +
 			"After a cancelled create, the platform tears down what it built, " +
 			"unless the cancel came after the cluster was ready. Terraform has the cluster tainted, so the " +
-			"next apply replaces it. After a cancelled scale, the platform records the old node count, " +
-			"though some new nodes may already be in the cluster. The next plan asks for the scale again, " +
-			"and its apply fails. To plan clean, set `node_count` to the count the plan shows the cluster " +
-			"has. After a cancelled upgrade, the platform records the old version, though the cluster may " +
+			"next apply replaces it. After a cancelled scale that settles `active`, the cluster has its old " +
+			"node counts: the next plan asks for the scale again, and its apply runs it. After one that " +
+			"settles `failed`, the platform records the old node count, though some new nodes may already " +
+			"be in the cluster. The next plan asks for the scale again, and its apply fails. To plan " +
+			"clean, set `node_count` to the count the plan shows the cluster has. After a cancelled upgrade, the platform records the old version, though the cluster may " +
 			"already run the new one. A plan whose `cluster_type` names the new version fails, and so does " +
 			"`terraform destroy`, which plans first. To plan clean, set `cluster_type` to the version the " +
 			"error names.\n\n" +
@@ -163,7 +167,8 @@ func (a *clusterCancelOperationAction) ModifyPlan(ctx context.Context, req actio
 	}
 	// Local: decided from the read, no cancel sent. The ids are the
 	// platform's words, so they're escaped.
-	after := "An operation that finishes before the invoke runs leaves nothing to cancel, and the invoke says so."
+	after := cancelledSettles + " An operation that finishes before the invoke runs leaves nothing to cancel, " +
+		"and the invoke says so."
 	if data.ExecutionID.IsNull() {
 		// Unpinned, the invoke reads the cluster again and cancels whatever
 		// runs then, which may be an operation that started after this plan.
@@ -172,8 +177,7 @@ func (a *clusterCancelOperationAction) ModifyPlan(ctx context.Context, req actio
 			redactDiagnosticText(fmt.Sprintf("The cluster is `%s` as of this plan, running `%s`. With no "+
 				"`execution_id`, the invoke cancels whatever the cluster is running when it runs, which "+
 				"may be an operation that started after this plan rather than `%s`. To cancel only that one, "+
-				"set `execution_id = %q`. Whatever the cancelled operation was doing won't finish, and the "+
-				"platform settles a cancelled cluster `failed`, which it neither scales nor upgrades. %s",
+				"set `execution_id = %q`. Whatever the cancelled operation was doing won't finish. %s",
 				now.state, now.execution, now.execution, now.execution, after)))
 		return
 	}
@@ -181,9 +185,14 @@ func (a *clusterCancelOperationAction) ModifyPlan(ctx context.Context, req actio
 		redactDiagnosticText(fmt.Sprintf("Invoking this cancels operation %s on cluster %s", now.execution, id)),
 		redactDiagnosticText(fmt.Sprintf("The cluster is `%s` as of this plan, running `%s`. The invoke cancels "+
 			"that operation and no other, and waits for the cluster to settle. Whatever the operation was "+
-			"doing won't finish, and the platform settles a cancelled cluster `failed`, which it neither "+
-			"scales nor upgrades. %s", now.state, now.execution, after)))
+			"doing won't finish. %s", now.state, now.execution, after)))
 }
+
+// cancelledSettles is where the platform leaves a cancelled cluster, which a
+// plan that invokes the action says before anything is cancelled.
+const cancelledSettles = "A cancelled create or upgrade leaves the cluster `failed`, which the platform neither " +
+	"scales nor upgrades, and so does a scale it can't confirm it stopped before it changed the cluster. From " +
+	"API v1.3.1, a scale it stopped in time leaves the cluster `active` with its old node counts."
 
 func (a *clusterCancelOperationAction) Invoke(ctx context.Context, req action.InvokeRequest, resp *action.InvokeResponse) {
 	var data clusterCancelOperationModel
@@ -348,8 +357,8 @@ func (c cancelRun) refusalAdvice(now clusterNow, resp *http.Response) string {
 // may have reached the platform, so the cluster says what happened.
 func (c cancelRun) mayHaveLanded(now clusterNow) string {
 	return fmt.Sprintf("The cluster was `%s`, running `%s`. The cancel may have landed before the request "+
-		"failed. Read the cluster before invoking the action again: `failed` with `operation.status` "+
-		"`cancelled` means it did. Invoking again is safe either way, since an operation already cancelled "+
+		"failed. Read the cluster before invoking the action again: `operation.status` `cancelled` means it "+
+		"did, whether the cluster reads `failed` or, after a scale, `active`. Invoking again is safe either way, since an operation already cancelled "+
 		"ends in a warning, not another cancel.", now.state, now.execution)
 }
 

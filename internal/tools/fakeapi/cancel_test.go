@@ -394,7 +394,10 @@ func TestACancelKeepsTheTargetsUntilItSettles(t *testing.T) {
 			}
 
 			out := settleNow(t, s)
-			if out["state"] != "failed" {
+			// API v1.3.1 settles a scale stopped before it changed the cluster
+			// `active`, and a cancelled upgrade still `failed`.
+			want := map[string]string{"scale": "active", "upgrade": "failed"}[tc.name]
+			if out["state"] != want {
 				t.Fatalf("settled: %v", out)
 			}
 			if pool := workers(out); pool["nodeCount"] != float64(2) || pool["targetNodeCount"] != nil {
@@ -402,6 +405,50 @@ func TestACancelKeepsTheTargetsUntilItSettles(t *testing.T) {
 			}
 			if out["targetClusterTypeVersionId"] != nil || !strings.HasSuffix(fmt.Sprint(out["clusterType"]), inferenceV2) {
 				t.Errorf("settled bound to %v, target %v", out["clusterType"], out["targetClusterTypeVersionId"])
+			}
+		})
+	}
+}
+
+// API v1.3.1: a scale stopped before it changed the cluster settles `active`
+// with its counts unchanged, no stateReason and the platform's message, and
+// its operation reads `cancelled` with reason CANCELLED. The same cancel sent
+// again is answered 200 with that cluster. When the platform can't confirm the
+// scale left the cluster unchanged, it settles `failed` with reason CANCELLED.
+func TestACancelledScaleSettlesActiveUnlessUnconfirmed(t *testing.T) {
+	for _, tc := range []struct {
+		marker, state, reason, message string
+	}{
+		{"", "active", "", scaleCancelledUnchanged},
+		{scaleCancelUnconfirmed, "failed", "CANCELLED", "the in-flight operation was cancelled"},
+	} {
+		t.Run(tc.state, func(t *testing.T) {
+			s := newState()
+			createAt(t, s, inferenceV2, 2)
+			call(t, s.updateCluster, http.MethodPatch, "c", `{"displayName":"`+neverSettles+` `+tc.marker+`"}`)
+			if code, out := call(t, s.scaleCluster, http.MethodPost, "c", `{"nodePools":[{"id":"workers","nodeCount":3}]}`); code != http.StatusOK {
+				t.Fatalf("scale: %d %v", code, out)
+			}
+			code, accepted := cancelNow(t, s)
+			if code != http.StatusAccepted {
+				t.Fatalf("cancel: %d %v", code, accepted)
+			}
+			out := settleNow(t, s)
+			op := object(t, out["operation"])
+			var reason any
+			if tc.reason != "" {
+				reason = tc.reason
+			}
+			if out["state"] != tc.state || out["stateReason"] != reason || out["stateMessage"] != tc.message ||
+				op["status"] != "cancelled" || op["reason"] != "CANCELLED" || op["message"] != tc.message {
+				t.Fatalf("settled: state %v reason %v message %v, operation %v", out["state"], out["stateReason"], out["stateMessage"], op)
+			}
+			if out["nodeCount"] != float64(3) {
+				t.Errorf("the cancelled scale changed the node count: %v", out["nodeCount"])
+			}
+			same := fmt.Sprintf(`{"executionId":%q}`, object(t, accepted["operation"])["executionId"])
+			if code, again := call(t, s.cancelCluster, http.MethodPost, "c", same); code != http.StatusOK || again["state"] != tc.state {
+				t.Errorf("the same cancel once settled: %d %v", code, again)
 			}
 		})
 	}

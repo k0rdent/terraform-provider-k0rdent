@@ -7,8 +7,8 @@ package repocheck
 // make testacc writes this summary to a file, and in GitHub Actions to the
 // job summary, as information.
 //
-// The previous release is the one make upgrade-test upgrades from, as
-// ci/upgrade-against-fake.sh --previous prints it, so there's one rule.
+// The previous release is the one make upgrade-test upgrades from: the
+// newest release CHANGELOG.md dates.
 //
 // The upgrade job applies the previous release's examples/walkthrough with
 // that release and plans it with this build. The recorder can't see into it,
@@ -24,7 +24,6 @@ package repocheck
 // to a version's shape without a snapshot of its own.
 
 import (
-	"bytes"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -35,7 +34,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"regexp"
 	"strconv"
 	"strings"
 	"testing"
@@ -51,8 +49,8 @@ var upgradeSummary = flag.String("upgrade-summary", "",
 
 const (
 	stateSchemaDir = "internal/provider/testdata/state-schemas"
-	// previousRule prints the release make upgrade-test upgrades from.
-	previousRule = "ci/upgrade-against-fake.sh"
+	// previousRule names the release make upgrade-test upgrades from.
+	previousRule = "CHANGELOG.md"
 )
 
 // walkthroughSource prefixes a walkthrough directory among a cell's tests.
@@ -82,46 +80,22 @@ func git(root string, args ...string) (string, error) {
 	return string(out), nil
 }
 
-var releaseTag = regexp.MustCompile(`^v\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$`)
-
-// upgradeFrom runs the rule make upgrade-test uses, and returns the tag it
-// picks and the releases it skipped as not yet published.
+// upgradeFrom is the release the last make upgrade-test upgraded from, as it
+// recorded it, or else the newest release CHANGELOG.md dates, which it
+// upgrades from unless the registries don't serve it yet.
 func upgradeFrom(root string) (tag string, skipped []string, err error) {
-	return upgradeFromEnv(root, nil)
-}
-
-// upgradeFromEnv is upgradeFrom with env as the script's environment, or
-// this process's when it's nil.
-func upgradeFromEnv(root string, env []string) (tag string, skipped []string, err error) {
-	var stdout, stderr bytes.Buffer
-	cmd := exec.Command("bash", filepath.Join(root, previousRule), "--previous")
-	cmd.Env = env
-	cmd.Stdout, cmd.Stderr = &stdout, &stderr
-	runErr := cmd.Run()
-	var last string
-	for _, l := range strings.Split(stderr.String(), "\n") {
-		l = strings.TrimSpace(l)
-		switch {
-		case strings.HasPrefix(l, "::"):
-		case strings.Contains(l, " is tagged but "):
-			skipped = append(skipped, strings.TrimSpace(strings.TrimPrefix(l, "!")))
-		case strings.HasPrefix(l, "upgrade: FAIL - "):
-			last = strings.TrimPrefix(l, "upgrade: FAIL - ")
-		case l != "" && last == "":
-			last = strings.TrimSpace(strings.TrimPrefix(l, "✗"))
-		}
+	if recorded, readErr := os.ReadFile(filepath.Join(root, ".testing-matrix", "upgrade-release")); readErr == nil { //nolint:gosec // the repository's own record
+		return strings.TrimSpace(string(recorded)), nil, nil
 	}
-	if runErr != nil {
-		if last == "" {
-			last = runErr.Error()
-		}
-		return "", skipped, errors.New(last)
+	changelog, err := os.ReadFile(filepath.Join(root, "CHANGELOG.md")) //nolint:gosec // the repository's own file
+	if err != nil {
+		return "", nil, err
 	}
-	tag = "v" + strings.TrimSpace(stdout.String())
-	if !releaseTag.MatchString(tag) {
-		return "", skipped, fmt.Errorf("%s --previous printed %q, not a version", previousRule, stdout.String())
+	releases := provider.Releases(changelog)
+	if len(releases) == 0 {
+		return "", nil, errors.New("it dates no release")
 	}
-	return tag, skipped, nil
+	return "v" + releases[0], nil, nil
 }
 
 // readPreviousRelease reads tag's walkthrough, state schema snapshots and
@@ -479,6 +453,7 @@ func TestTheUpgradeCoverageSummary(t *testing.T) {
 	} else {
 		text, headline = upgradeSummaryText(root, upgradeFrom, types, attrs, cov)
 	}
+	text += upgradeAPILine(root)
 	if err := os.WriteFile(*upgradeSummary, []byte(text), 0o600); err != nil {
 		t.Logf("writing %s: %v", *upgradeSummary, err)
 	}
@@ -488,6 +463,17 @@ func TestTheUpgradeCoverageSummary(t *testing.T) {
 		}
 	}
 	fmt.Printf("testacc: %s. All of it: %s\n", headline, *upgradeSummary)
+}
+
+// upgradeAPILine names the API the last make upgrade-test-real ran against,
+// as it recorded it, so a result from a landscape never reads as proof for
+// another API version. It's empty when no real run recorded one.
+func upgradeAPILine(root string) string {
+	recorded, err := os.ReadFile(filepath.Join(root, ".testing-matrix", "upgrade-api")) //nolint:gosec // the repository's own record
+	if err != nil || strings.TrimSpace(string(recorded)) == "" {
+		return ""
+	}
+	return "\nThe last make upgrade-test-real ran against " + strings.TrimSpace(string(recorded)) + ".\n"
 }
 
 func appendFile(file, text string) error {
@@ -500,4 +486,17 @@ func appendFile(file, text string) error {
 		return err
 	}
 	return f.Close()
+}
+
+// The summary names the API the last make upgrade-test-real ran against, as
+// it recorded it, and says nothing when no real run recorded one.
+func TestTheUpgradeSummaryNamesTheAPIARealRunMet(t *testing.T) {
+	t.Parallel()
+	if got := upgradeAPILine(writeTree(t, nil)); got != "" {
+		t.Errorf("with no real run, the summary says %q", got)
+	}
+	root := writeTree(t, map[string]string{".testing-matrix/upgrade-api": "API v1.3.0, read from the API's images, on hardware\n"})
+	if got, want := upgradeAPILine(root), "ran against API v1.3.0, read from the API's images, on hardware.\n"; !strings.HasSuffix(got, want) {
+		t.Errorf("the summary says %q, want it to end %q", got, want)
+	}
 }

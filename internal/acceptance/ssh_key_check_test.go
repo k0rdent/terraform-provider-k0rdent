@@ -49,7 +49,7 @@ var keyKinds = []keyKind{
 		typ:  instanceGroupType,
 		noun: "instance group",
 		// Every pool named, so an import plans nothing.
-		pool:            "\n  node_pool    = { \"control-plane\" = { size = 1 }, \"gpu-workers\" = { size = 1 } }",
+		pool:            "\n  node_pool    = { \"control-plane\" = { size = 1 }, \"" + accWorkerPool + "\" = { size = 1 } }",
 		pathOf:          instanceGroupPath,
 		prefix:          "acc-group-key",
 		kept:            "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIL39HZl6dANYUmy+iinqWFw2HCPdtRIWZYbdliCrzguw group-kept",
@@ -105,7 +105,7 @@ removed {
 }
 import {
   to = %s.adopted
-  id = "us-texas-1/demo/%s"
+  id = "`+accRegion+`/`+accProject+`/%s"
 }
 `, k.typ, k.typ, name)
 }
@@ -140,7 +140,7 @@ func (k keyKind) harness(s *terraform.State, action string) error {
 	if ref == "" {
 		return fmt.Errorf("the %s holds no key reference: %v", k.noun, rs.Primary.Attributes)
 	}
-	req, err := http.NewRequest(http.MethodPost, endpoint+"/_harness/regions/us-texas-1/projects/demo/credentials/"+path.Base(ref)+"/"+action, nil)
+	req, err := http.NewRequest(http.MethodPost, endpoint+"/_harness/regions/"+accRegion+"/projects/"+accProject+"/credentials/"+path.Base(ref)+"/"+action, nil)
 	if err != nil {
 		return err
 	}
@@ -165,7 +165,7 @@ func TestAccAKeyChangedAfterAnImportReplaces(t *testing.T) {
 	t.Parallel()
 	eachKeyKind(t, func(t *testing.T, k keyKind) {
 		name := k.prefix + "-import"
-		resource.Test(t, resource.TestCase{
+		accTest(t, resource.TestCase{
 			ProtoV6ProviderFactories: protoV6,
 			CheckDestroy:             checkGone(k.typ, k.pathOf),
 			Steps: []resource.TestStep{
@@ -215,7 +215,7 @@ func TestAccKeysMovedToWriteOnlyPlanNoChange(t *testing.T) {
 	t.Parallel()
 	eachKeyKind(t, func(t *testing.T, k keyKind) {
 		name := k.prefix + "-moved"
-		resource.Test(t, resource.TestCase{
+		accTest(t, resource.TestCase{
 			ProtoV6ProviderFactories: protoV6,
 			CheckDestroy:             checkGone(k.typ, k.pathOf),
 			Steps: []resource.TestStep{
@@ -239,12 +239,13 @@ func TestAccKeysMovedToWriteOnlyPlanNoChange(t *testing.T) {
 // an update, never no change, and the apply stops naming the role, every
 // time. A destroy with those keys still set runs: it plans first.
 func TestAccKeysThatCantBeCheckedStopTheApply(t *testing.T) {
+	fakeOnly(t, "it revokes and restores an SSH key through the fake's harness")
 	t.Parallel()
 	stops := regexp.MustCompile(`(?s)The SSH keys can't be checked.*HTTP 403.*project.*credentials-admin`)
 	eachKeyKind(t, func(t *testing.T, k keyKind) {
 		name := k.prefix + "-refused"
 		kept := k.ownKey(name)
-		resource.Test(t, resource.TestCase{
+		accTest(t, resource.TestCase{
 			ProtoV6ProviderFactories: protoV6,
 			CheckDestroy:             checkGone(k.typ, k.pathOf),
 			Steps: []resource.TestStep{
@@ -273,10 +274,11 @@ func TestAccKeysThatCantBeCheckedStopTheApply(t *testing.T) {
 // A key whose credential an operator revoked warns on every plan and plans
 // nothing: the nodes still take it, and a replacement would put it back.
 func TestAccARevokedKeyWarnsAndPlansNothing(t *testing.T) {
+	fakeOnly(t, "it revokes and restores an SSH key through the fake's harness")
 	t.Parallel()
 	eachKeyKind(t, func(t *testing.T, k keyKind) {
 		name := k.prefix + "-revoked"
-		resource.Test(t, resource.TestCase{
+		accTest(t, resource.TestCase{
 			ProtoV6ProviderFactories: protoV6,
 			CheckDestroy:             checkGone(k.typ, k.pathOf),
 			Steps: []resource.TestStep{
@@ -296,10 +298,11 @@ func TestAccARevokedKeyWarnsAndPlansNothing(t *testing.T) {
 // A revoked key keeps its fingerprint, so after an import the same key plans
 // no change, with the revocation's warning, and a destroy with it set runs.
 func TestAccARevokedKeyIsStillCheckedAfterAnImport(t *testing.T) {
+	fakeOnly(t, "it revokes and restores an SSH key through the fake's harness")
 	t.Parallel()
 	eachKeyKind(t, func(t *testing.T, k keyKind) {
 		name := k.prefix + "-revoked-import"
-		resource.Test(t, resource.TestCase{
+		accTest(t, resource.TestCase{
 			ProtoV6ProviderFactories: protoV6,
 			CheckDestroy:             checkGone(k.typ, k.pathOf),
 			Steps: []resource.TestStep{
@@ -324,6 +327,7 @@ func TestAccARevokedKeyIsStillCheckedAfterAnImport(t *testing.T) {
 // be read, can't be checked at plan either, in either attribute: the plan
 // shows the update that stops, never no change and never a replacement.
 func TestAccAKeyUnknownAtPlanThatCantBeCheckedStopsTheApply(t *testing.T) {
+	fakeOnly(t, "it revokes and restores an SSH key through the fake's harness")
 	t.Parallel()
 	eachKeyKind(t, func(t *testing.T, k keyKind) {
 		for _, layout := range []string{"write-only", "text"} {
@@ -334,7 +338,7 @@ func TestAccAKeyUnknownAtPlanThatCantBeCheckedStopsTheApply(t *testing.T) {
 					kept = k.keptText
 				}
 				cfg := k.invariantConfig("adopted", name, [2]string{"", k.laterKey}, keyConfig{layout, "unknown"}, false, true)
-				resource.Test(t, resource.TestCase{
+				accTest(t, resource.TestCase{
 					ProtoV6ProviderFactories: protoV6,
 					CheckDestroy:             checkGone(k.typ, k.pathOf),
 					Steps: []resource.TestStep{

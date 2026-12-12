@@ -228,10 +228,6 @@ var inFlight = map[string]string{creatingState: "created", "updating": "updated"
 // the durable-token mismatch refusal when configuration supplies a token, or the
 // ownership refusal otherwise.
 func (r *clusterResource) refuseExisting(ctx context.Context, plan tfsdk.Plan, config tfsdk.Config, diags *diag.Diagnostics) {
-	target, id, ok := plannedTarget(ctx, r.meta, plan)
-	if !ok || r.meta == nil || r.meta.Client == nil {
-		return
-	}
 	configuredToken := configuredCreateToken(ctx, config, diags)
 	if diags.HasError() {
 		return
@@ -243,23 +239,20 @@ func (r *clusterResource) refuseExisting(ctx context.Context, plan tfsdk.Plan, c
 	if diags.HasError() {
 		return
 	}
-	a := readPlannedCluster(ctx, heldCluster{client: r.meta.Client, target: target, id: id})
-	if !a.accepted() {
-		if a.transport != nil {
-			tflog.Debug(ctx, "the plan-time read of the cluster failed", map[string]any{"error": redactDiagnosticText(a.transport.Error())})
+	var a clusterAnswer
+	found, ok := readPlanned(ctx, r.meta, plan, "cluster", clusterResourceSuffix, func(target clusterTarget, id string) (string, bool, error) {
+		a = readPlannedCluster(ctx, heldCluster{client: r.meta.Client, target: target, id: id})
+		if !a.accepted() {
+			return "", false, a.transport
 		}
+		return stateString(a.cluster.State), true, nil
+	})
+	if !ok {
 		return
 	}
-	state := stateString(a.cluster.State)
-	if state == "deleting" || state == "deleted" {
-		return
-	}
-	found := existing{
-		kind: "cluster", resourceName: ResourceName(clusterResourceSuffix), target: target, id: id, state: state,
-		tagged: true, keeps: onCreate.ValueString() == createTimeoutKeeps,
-		busyNote: " With `on_destroy_busy = \"wait\"`, it waits for the operation to finish instead of " +
-			"cancelling it.",
-	}
+	found.tagged, found.keeps = true, onCreate.ValueString() == createTimeoutKeeps
+	found.busyNote = " With `on_destroy_busy = \"wait\"`, it waits for the operation to finish instead of " +
+		"cancelling it."
 	r.reportExistingCreate(ctx, plan, diags, found, a, configuredToken, adoptOnly)
 }
 
@@ -311,25 +304,37 @@ func (e existing) reportConfiguredTokenMismatch(diags *diag.Diagnostics, token s
 // the destroy of a tainted group. A group this state doesn't hold fails at apply
 // instead, by the create's 409, and nothing is deleted first.
 func (r *instanceGroupResource) refuseExisting(ctx context.Context, plan tfsdk.Plan, _ tfsdk.Config, diags *diag.Diagnostics) {
-	target, id, ok := plannedTarget(ctx, r.meta, plan)
-	if !ok || r.meta == nil || r.meta.Client == nil {
-		return
-	}
-	got, err := r.meta.Client.GetInstanceGroupWithResponse(ctx, target.region, target.project, id, nil)
-	if err != nil || got.JSON200 == nil {
-		if err != nil {
-			tflog.Debug(ctx, "the plan-time read of the instance group failed", map[string]any{"error": redactDiagnosticText(err.Error())})
+	found, ok := readPlanned(ctx, r.meta, plan, "instance group", instanceGroupResourceSuffix, func(target clusterTarget, id string) (string, bool, error) {
+		got, err := r.meta.Client.GetInstanceGroupWithResponse(ctx, target.region, target.project, id, nil)
+		if err != nil || got.JSON200 == nil {
+			return "", false, err
 		}
-		return
+		return stateString(got.JSON200.State), true, nil
+	})
+	if ok {
+		found.warnReplacing(diags)
 	}
-	state := stateString(got.JSON200.State)
-	if state == "deleting" || state == "deleted" {
-		return
+}
+
+// readPlanned is a create guard's plan-time read under the configured id: what
+// read found there, as an existing of kind with the state read gave. It's false
+// when there's nothing to read yet, when read found nothing or failed, which
+// leaves it to the create, or when the object is going away. A failed read is
+// only logged.
+func readPlanned(ctx context.Context, meta *Meta, plan tfsdk.Plan, kind, suffix string,
+	read func(target clusterTarget, id string) (state string, ok bool, err error)) (existing, bool) {
+	target, id, ok := plannedTarget(ctx, meta, plan)
+	if !ok || meta == nil || meta.Client == nil {
+		return existing{}, false
 	}
-	existing{
-		kind: "instance group", resourceName: ResourceName(instanceGroupResourceSuffix), target: target, id: id,
-		state: state,
-	}.warnReplacing(diags)
+	state, ok, err := read(target, id)
+	if err != nil {
+		tflog.Debug(ctx, "the plan-time read of the "+kind+" failed", map[string]any{"error": redactDiagnosticText(err.Error())})
+	}
+	if !ok || state == "deleting" || state == "deleted" {
+		return existing{}, false
+	}
+	return existing{kind: kind, resourceName: ResourceName(suffix), target: target, id: id, state: state}, true
 }
 
 // ownedBy is what a plan-time read found the platform holds under an id: the

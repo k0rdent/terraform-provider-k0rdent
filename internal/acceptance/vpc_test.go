@@ -51,9 +51,9 @@ resource %q "test" {
 func TestAccVPCPeeringIsOneSided(t *testing.T) {
 	t.Parallel()
 	const cluster, name = "acc-peer-owner", "acc-to-inference"
-	const remote = "/v1/regions/us-texas-1/projects/other/networking/vpcs/vpc-inference"
+	var remote = "/v1/regions/" + accRegion + "/projects/other/networking/vpcs/vpc-inference"
 
-	resource.Test(t, resource.TestCase{
+	accTest(t, resource.TestCase{
 		ProtoV6ProviderFactories: protoV6,
 		CheckDestroy: resource.ComposeAggregateTestCheckFunc(
 			checkGone(peeringType, peeringPath),
@@ -82,7 +82,7 @@ func TestAccVPCPeeringIsOneSided(t *testing.T) {
 				Config:            peeringConfig(cluster, name, remote),
 				ResourceName:      peeringAddr,
 				ImportState:       true,
-				ImportStateId:     "us-texas-1/demo/vpc-" + cluster + "/" + name,
+				ImportStateId:     accRegion + "/" + accProject + "/vpc-" + cluster + "/" + name,
 				ImportStateVerify: true,
 			},
 		},
@@ -98,9 +98,9 @@ func TestAccVPCPeeringIsOneSided(t *testing.T) {
 func TestAccVPCPeeringWaitsOutALostVPCLock(t *testing.T) {
 	t.Parallel()
 	const cluster, name = "acc-peer-lock", "acc-to-inference-fake-vpc-lock-lost"
-	const remote = "/v1/regions/us-texas-1/projects/other/networking/vpcs/vpc-inference"
+	var remote = "/v1/regions/" + accRegion + "/projects/other/networking/vpcs/vpc-inference"
 
-	resource.Test(t, resource.TestCase{
+	accTest(t, resource.TestCase{
 		ProtoV6ProviderFactories: protoV6,
 		CheckDestroy: resource.ComposeAggregateTestCheckFunc(
 			checkGone(peeringType, peeringPath),
@@ -132,7 +132,7 @@ func checkPeeringCount(vpc string, want int) resource.TestCheckFunc {
 			return err
 		}
 		req, err := http.NewRequest(http.MethodGet,
-			fmt.Sprintf("%s/v1/regions/us-texas-1/projects/demo/networking/vpcs/%s/peerings", endpoint, vpc), nil)
+			fmt.Sprintf("%s/v1/regions/"+accRegion+"/projects/"+accProject+"/networking/vpcs/%s/peerings", endpoint, vpc), nil)
 		if err != nil {
 			return err
 		}
@@ -179,7 +179,7 @@ func TestAccVPCSecurityGroupsEmptyMeansDefault(t *testing.T) {
 	const cluster, group = "acc-bind-owner", "acc-bind-filter"
 	project := ownProject(t, "acc-bind-default")
 
-	resource.Test(t, resource.TestCase{
+	accTest(t, resource.TestCase{
 		ProtoV6ProviderFactories: protoV6,
 		// Only the cluster is left for the final destroy. The last step drops
 		// the binding and the group, and checks the VPC's filter instead.
@@ -214,7 +214,7 @@ func TestAccVPCSecurityGroupsEmptyMeansDefault(t *testing.T) {
 				Config:            vpcBindingConfig(cluster, group, false),
 				ResourceName:      vpcBindingAddr,
 				ImportState:       true,
-				ImportStateId:     "us-texas-1/" + project + "/vpc-" + cluster,
+				ImportStateId:     accRegion + "/" + project + "/vpc-" + cluster,
 				ImportStateVerify: true,
 				// The binding has no id attribute. It is named by its VPC.
 				// Nothing is ignored: a binding holding only the VPC's default
@@ -245,7 +245,7 @@ func TestAccVPCSecurityGroupsDetectsOutOfBandChange(t *testing.T) {
 	project := ownProject(t, "acc-bind-drift")
 	config := vpcBindingConfig(cluster, group, true)
 
-	resource.Test(t, resource.TestCase{
+	accTest(t, resource.TestCase{
 		ProtoV6ProviderFactories: protoV6,
 		CheckDestroy: resource.ComposeAggregateTestCheckFunc(
 			checkGone(securityGroupType, securityGroupPath),
@@ -337,7 +337,12 @@ func awaitVPCSettled(project, vpc string) error {
 	return fmt.Errorf("%s never settled after the out-of-band write", vpc)
 }
 
+// mintFakeToken mints a bearer with the provider's credential. In a real-API
+// run it's the harness's kept token, see mintRealToken.
 func mintFakeToken() (string, error) {
+	if realAPI {
+		return mintRealToken()
+	}
 	payload := []byte(fmt.Sprintf(
 		`{"grant_type":"client_credentials","client_id":%q,"client_secret":%q}`,
 		os.Getenv(provider.EnvVar("CLIENT_ID")), os.Getenv(provider.EnvVar("CLIENT_SECRET"))))
@@ -372,7 +377,7 @@ func TestAccVPCSecurityGroupsEmptyStillReportsDrift(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	resource.Test(t, resource.TestCase{
+	accTest(t, resource.TestCase{
 		ProtoV6ProviderFactories: protoV6,
 		CheckDestroy: resource.ComposeAggregateTestCheckFunc(
 			checkGone(securityGroupType, securityGroupPath),
@@ -398,10 +403,10 @@ func TestAccVPCSecurityGroupsEmptyStillReportsDrift(t *testing.T) {
 func TestAccVPCPeeringImportedWhileCreatingPlansCleanAfterApply(t *testing.T) {
 	t.Parallel()
 	const cluster, name = "acc-import-creating-peer-owner", "acc-import-creating-peer"
-	remotePath := "/v1/regions/us-texas-1/projects/other/networking/vpcs/vpc-inference"
+	remotePath := "/v1/regions/" + accRegion + "/projects/other/networking/vpcs/vpc-inference"
 	config := strings.Replace(peeringConfig(cluster, name, "https://api.example.invalid"+remotePath),
 		"display_name = \"acceptance\"\n  depends_on", "display_name = \""+createsSlowly+"\"\n  depends_on", 1)
-	resource.Test(t, resource.TestCase{
+	accTest(t, resource.TestCase{
 		ProtoV6ProviderFactories: protoV6,
 		CheckDestroy: resource.ComposeAggregateTestCheckFunc(
 			checkGone(peeringType, peeringPath),
@@ -411,7 +416,7 @@ func TestAccVPCPeeringImportedWhileCreatingPlansCleanAfterApply(t *testing.T) {
 			{Config: vpcOwnerConfig(cluster)},
 			{
 				PreConfig: func() {
-					if err := postFake("/v1/regions/us-texas-1/projects/demo/networking/vpcs/vpc-"+cluster+"/peerings",
+					if err := postFake("/v1/regions/"+accRegion+"/projects/"+accProject+"/networking/vpcs/vpc-"+cluster+"/peerings",
 						fmt.Sprintf(`{"id":%q,"remoteVpc":%q,"displayName":%q}`, name, remotePath, createsSlowly)); err != nil {
 						t.Fatal(err)
 					}
@@ -419,7 +424,7 @@ func TestAccVPCPeeringImportedWhileCreatingPlansCleanAfterApply(t *testing.T) {
 				Config: config + fmt.Sprintf(`
 import {
   to = %s
-  id = "us-texas-1/demo/vpc-%s/%s"
+  id = "`+accRegion+`/`+accProject+`/vpc-%s/%s"
 }
 `, peeringAddr, cluster, name),
 				ConfigPlanChecks: resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{
@@ -435,10 +440,10 @@ import {
 func TestAccVPCPeeringTimeoutsChangeInPlace(t *testing.T) {
 	t.Parallel()
 	const cluster, name = "acc-peer-timeouts-owner", "acc-peer-timeouts"
-	remote := "/v1/regions/us-texas-1/projects/inference/networking/vpcs/vpc-far"
+	remote := "/v1/regions/" + accRegion + "/projects/inference/networking/vpcs/vpc-far"
 	base := peeringConfig(cluster, name, remote)
 	withTimeouts := strings.Replace(base, "remote_vpc", "timeouts {\n    create = \"30m\"\n  }\n  remote_vpc", 1)
-	resource.Test(t, resource.TestCase{
+	accTest(t, resource.TestCase{
 		ProtoV6ProviderFactories: protoV6,
 		CheckDestroy: resource.ComposeAggregateTestCheckFunc(
 			checkGone(peeringType, peeringPath),
@@ -471,7 +476,7 @@ func TestAccVPCSecurityGroupsRefusedOnTheWrongBackend(t *testing.T) {
 	const cluster, group = "acc-on-ufo-owner", "acc-ufo-filter"
 	project := ownProject(t, "acc-bind-ufo")
 
-	resource.Test(t, resource.TestCase{
+	accTest(t, resource.TestCase{
 		ProtoV6ProviderFactories: protoV6,
 		CheckDestroy: resource.ComposeAggregateTestCheckFunc(
 			checkGone(securityGroupType, securityGroupPath),
@@ -525,7 +530,7 @@ func TestAccVPCSecurityGroupsReplacedBeforeDestroyKeepsTheNewBinding(t *testing.
 		plancheck.ExpectResourceAction(vpcBindingAddr, plancheck.ResourceActionCreateBeforeDestroy),
 	}}
 
-	resource.Test(t, resource.TestCase{
+	accTest(t, resource.TestCase{
 		ProtoV6ProviderFactories: protoV6,
 		CheckDestroy:             checkGone(clusterType, clusterPath),
 		Steps: stepsInProject(project, []resource.TestStep{

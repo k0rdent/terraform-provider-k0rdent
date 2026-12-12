@@ -26,8 +26,8 @@ The secrets:
 
 ## Workflow controls
 
-`scripts/check-workflow-actions.sh` refuses a change that undoes any of these,
-and `make workflow-actions-test` proves it still does. CI runs it.
+`make workflow-actions-test` refuses a change that undoes any of these, and
+proves each refusal still fires. CI runs it.
 
 - **Actions are pinned to a full commit**, with the release in a `# vX.Y.Z`
   comment. A tag like `@v4` can be moved by its owner.
@@ -82,7 +82,7 @@ the secrets, checks the signature against `signing-key.asc`, and fails if:
 - GitHub signs with a subkey that isn't the newest one committed, or isn't
   committed at all
 
-`scripts/check-signing-key.sh` does the checking, and
+`go run ./internal/tools/release signing-key` does the checking, and
 `make signing-key-check-test` proves each refusal against throwaway keys.
 
 The nightly reads `signing-key.asc` with no secret. It warns once the signing

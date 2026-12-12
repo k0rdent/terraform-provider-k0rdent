@@ -27,7 +27,7 @@ func TestClusterDataReadsEmptyTagsAsNone(t *testing.T) {
 
 func TestSubnetDataReadsEmptyTagsAsNone(t *testing.T) {
 	var data subnetDataSourceModel
-	if diags := data.fill(context.Background(), decodeInto[k0rdent.Subnet](t, `{"id":"s",
+	if diags := data.fill(decodeInto[k0rdent.Subnet](t, `{"id":"s",
 		"uid":"00000000-0000-4000-8000-000000000002","selfLink":"/s","network":"/n","addressPool":"/p",
 		"prefixLength":24,"tags":{},"systemTags":{},"excludeRanges":[]}`)); diags.HasError() {
 		t.Fatal(diags)
@@ -98,7 +98,7 @@ func TestClusterAndSecurityGroupReadEmptyTagsAsNone(t *testing.T) {
 		t.Errorf("cluster tags = %s, want null", cluster.Tags)
 	}
 
-	group, diags := securityGroupStateFrom(ctx, decodeInto[k0rdent.SecurityGroup](t,
+	group, diags := securityGroupStateFrom(decodeInto[k0rdent.SecurityGroup](t,
 		`{"id":"g","ruleCount":0,"tags":{}}`), securityGroupModel{Tags: types.MapNull(types.StringType)}, defaultTags{})
 	if diags.HasError() {
 		t.Fatal(diags)

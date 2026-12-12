@@ -94,6 +94,7 @@ type webhookSubscriptionModel struct {
 	CreatedAt               types.String `tfsdk:"created_at"`
 	RotatedAt               types.String `tfsdk:"rotated_at"`
 	PreviousSecretExpiresAt types.String `tfsdk:"previous_secret_expires_at"`
+	DisabledAt              types.String `tfsdk:"disabled_at"`
 }
 
 func (r *webhookSubscriptionResource) Metadata(_ context.Context, _ resource.MetadataRequest, resp *resource.MetadataResponse) {
@@ -117,7 +118,7 @@ func (r *webhookSubscriptionResource) Schema(_ context.Context, _ resource.Schem
 			"there's no filter by project or cluster, so a receiver that serves one project " +
 			"should check each event's `project` and drop those for other projects. An event with " +
 			"no `project` may still concern yours: it concerns no single project, or was recorded " +
-			"before events carried one. On API v1.3.0, any member of the organization can create, " +
+			"before events carried one. On API v1.3.0 and v1.3.1, any member of the organization can create, " +
 			"rotate and delete its subscriptions, with no admin role, and so can a service account " +
 			"with roles on one of its projects.\n\n" +
 			"**The signing secret never reaches state.** The platform shows a secret once and never " +
@@ -229,6 +230,12 @@ func (r *webhookSubscriptionResource) Schema(_ context.Context, _ resource.Schem
 				MarkdownDescription: "When the subscription was created, as RFC 3339.",
 				PlanModifiers:       []planmodifier.String{stringplanmodifier.UseStateForUnknown()},
 			},
+			// Only the platform moves it, and only a refresh reads it moving.
+			"disabled_at": schema.StringAttribute{
+				Computed:            true,
+				MarkdownDescription: webhookDisabledAtDescription,
+				PlanModifiers:       []planmodifier.String{stringplanmodifier.UseStateForUnknown()},
+			},
 			"rotated_at": schema.StringAttribute{
 				Computed:            true,
 				MarkdownDescription: "When the secret was last rotated, as RFC 3339. Null if it never has been.",
@@ -330,6 +337,7 @@ func (r *webhookSubscriptionResource) Create(ctx context.Context, req resource.C
 	// fills them, and a refresh does if the read fails.
 	plan.SecretVersion, plan.IsActive = types.Int64Null(), types.BoolNull()
 	plan.RotatedAt, plan.PreviousSecretExpiresAt = types.StringNull(), types.StringNull()
+	plan.DisabledAt = types.StringNull()
 	resp.Diagnostics.Append(resp.State.Set(ctx, &plan)...)
 
 	out, found, diags := r.read(ctx, id, plan)
@@ -410,6 +418,7 @@ func (r *webhookSubscriptionResource) Update(ctx context.Context, req resource.U
 	// rotation overwrites the parts it moves.
 	plan.SecretVersion, plan.IsActive = state.SecretVersion, state.IsActive
 	plan.RotatedAt, plan.PreviousSecretExpiresAt = state.RotatedAt, state.PreviousSecretExpiresAt
+	plan.DisabledAt = state.DisabledAt
 
 	if rotates(state.SecretWOVersion, plan.SecretWOVersion) {
 		subscription, err := uuid.Parse(id)
@@ -683,6 +692,7 @@ func webhookSubscriptionStateFrom(ctx context.Context, row k0rdent.WebhookSubscr
 		CreatedAt:               timeOrNull(row.CreatedAt),
 		RotatedAt:               timeOrNull(row.RotatedAt),
 		PreviousSecretExpiresAt: timeOrNull(row.PreviousSecretExpiresAt),
+		DisabledAt:              timeOrNull(row.DisabledAt),
 	}
 	if out.RotationOverlap.IsNull() {
 		// An import, which has no configuration to take it from yet. The

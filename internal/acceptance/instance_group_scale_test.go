@@ -20,7 +20,7 @@ resource %q "test" {
   cluster_type = %q
   display_name = "acceptance %s"
   node_pool = {
-    "gpu-workers" = { size = %d }
+    "`+accWorkerPool+`" = { size = %d }
   }
 }
 `, instanceGroupType, name, clusterTypeRef, marker, size)
@@ -36,7 +36,7 @@ func TestAccInstanceGroupScaleWaitsOutTransientRefusals(t *testing.T) {
 		"acc-unconfirmed":  "fake-scale-unconfirmed",
 	} {
 		t.Run(marker, func(t *testing.T) {
-			resource.Test(t, resource.TestCase{
+			accTest(t, resource.TestCase{
 				ProtoV6ProviderFactories: protoV6,
 				CheckDestroy:             checkGone(instanceGroupType, instanceGroupPath),
 				Steps: []resource.TestStep{
@@ -44,7 +44,7 @@ func TestAccInstanceGroupScaleWaitsOutTransientRefusals(t *testing.T) {
 					{
 						Config: markedInstanceGroupConfig(name, marker, 2),
 						Check: resource.TestCheckResourceAttr(
-							instanceGroupAddr, "node_pool.gpu-workers.size", "2"),
+							instanceGroupAddr, "node_pool."+accWorkerPool+".size", "2"),
 					},
 				},
 			})
@@ -63,7 +63,7 @@ func TestAccInstanceGroupScaleRefusalsSayWhatToDo(t *testing.T) {
 		"fake-scale-refuses-RESERVATION_DRIFTED": regexp.MustCompile(`(?s)RESERVATION_DRIFTED.*administrator`),
 	} {
 		t.Run(marker, func(t *testing.T) {
-			resource.Test(t, resource.TestCase{
+			accTest(t, resource.TestCase{
 				ProtoV6ProviderFactories: protoV6,
 				CheckDestroy:             checkGone(instanceGroupType, instanceGroupPath),
 				Steps: []resource.TestStep{
@@ -85,14 +85,14 @@ resource %q "test" {
   cluster_type = %q
   display_name = "acceptance fake-creates-forever"
   node_pool = {
-    "gpu-workers" = { size = 1 }
+    "`+accWorkerPool+`" = { size = 1 }
   }
   timeouts {
     create = "1s"
   }
 }
 `, instanceGroupType, clusterTypeRef)
-	resource.Test(t, resource.TestCase{
+	accTest(t, resource.TestCase{
 		ProtoV6ProviderFactories: protoV6,
 		CheckDestroy:             checkGone(instanceGroupType, instanceGroupPath),
 		Steps: []resource.TestStep{
@@ -114,7 +114,7 @@ func TestAccInstanceGroupDestroyWaitsOutAScale(t *testing.T) {
 		skipTest(t, "the CLI sequence runs on unix")
 	}
 	const name = "acc-destroy-mid-scale"
-	path := "/v1/regions/us-texas-1/projects/demo/compute/instance-groups/" + name
+	path := "/v1/regions/" + accRegion + "/projects/" + accProject + "/compute/instance-groups/" + name
 	c := newCLIRun(t)
 	c.write(instanceGroupConfig(name, 1))
 	if out, ok := c.run("apply", "-auto-approve"); !ok {
@@ -130,7 +130,7 @@ func TestAccInstanceGroupDestroyWaitsOutAScale(t *testing.T) {
 		}
 	})
 
-	if err := postFake(path+"/scale", `{"nodePools":[{"nodePool":"gpu-workers","size":2}]}`); err != nil {
+	if err := postFake(path+"/scale", `{"nodePools":[{"nodePool":"`+accWorkerPool+`","size":2}]}`); err != nil {
 		t.Fatalf("scale: %v", err)
 	}
 	out, ok := c.run("destroy", "-auto-approve", "-refresh=false")
@@ -175,11 +175,11 @@ func TestAccInstanceGroupNamesAPoolItAlreadyHas(t *testing.T) {
 		want  string
 	}{
 		// gpu-training's control-plane is 1 and gpu-workers 2 by default.
-		"acc-adopt-same":  {`"gpu-workers" = { size = 2 }`, "2"},
-		"acc-adopt-grown": {`"gpu-workers" = { size = 3 }`, "3"},
+		"acc-adopt-same":  {`"` + accWorkerPool + `" = { size = 2 }`, "2"},
+		"acc-adopt-grown": {`"` + accWorkerPool + `" = { size = 3 }`, "3"},
 	} {
 		t.Run(name, func(t *testing.T) {
-			resource.Test(t, resource.TestCase{
+			accTest(t, resource.TestCase{
 				ProtoV6ProviderFactories: protoV6,
 				CheckDestroy:             checkGone(instanceGroupType, instanceGroupPath),
 				Steps: []resource.TestStep{
@@ -188,8 +188,8 @@ func TestAccInstanceGroupNamesAPoolItAlreadyHas(t *testing.T) {
 						Config:           pooledInstanceGroupConfig(name, `"control-plane" = { size = 1 }, `+tc.added),
 						ConfigPlanChecks: update,
 						Check: resource.ComposeAggregateTestCheckFunc(
-							resource.TestCheckResourceAttr(instanceGroupAddr, "node_pool.gpu-workers.size", tc.want),
-							resource.TestCheckResourceAttr(instanceGroupDataAddr, "node_pools.gpu-workers.desired_count", tc.want),
+							resource.TestCheckResourceAttr(instanceGroupAddr, "node_pool."+accWorkerPool+".size", tc.want),
+							resource.TestCheckResourceAttr(instanceGroupDataAddr, "node_pools."+accWorkerPool+".desired_count", tc.want),
 							resource.TestCheckResourceAttr(instanceGroupDataAddr, "node_pools.control-plane.desired_count", "1"),
 						),
 					},
@@ -205,11 +205,11 @@ func TestAccInstanceGroupNamesAPoolItCantAdopt(t *testing.T) {
 		added string
 		want  *regexp.Regexp
 	}{
-		"acc-adopt-smaller": {`"gpu-workers" = { size = 1 }`, regexp.MustCompile("Changing `node_pool` would replace")},
+		"acc-adopt-smaller": {`"` + accWorkerPool + `" = { size = 1 }`, regexp.MustCompile("Changing `node_pool` would replace")},
 		"acc-adopt-unknown": {`"cpu-workers" = { size = 1 }`, regexp.MustCompile(`has no pool "cpu-workers"`)},
 	} {
 		t.Run(name, func(t *testing.T) {
-			resource.Test(t, resource.TestCase{
+			accTest(t, resource.TestCase{
 				ProtoV6ProviderFactories: protoV6,
 				CheckDestroy:             checkGone(instanceGroupType, instanceGroupPath),
 				Steps: []resource.TestStep{
@@ -233,7 +233,7 @@ func TestAccInstanceGroupGetsOnlyItsVersionsPools(t *testing.T) {
 	config := fmt.Sprintf(`
 resource %q "test" {
   id           = %q
-  cluster_type = "/v1/regions/us-texas-1/compute/cluster-types/gpu-poolgrow/versions/eeeeeeee-0000-4000-8000-000000000001"
+  cluster_type = "/v1/regions/`+accRegion+`/compute/cluster-types/gpu-poolgrow/versions/eeeeeeee-0000-4000-8000-000000000001"
   node_pool    = { "workers" = { size = 2 } }
 }
 
@@ -242,7 +242,7 @@ data %q "read" {
   depends_on = [%s.test]
 }
 `, instanceGroupType, name, instanceGroupType, name, instanceGroupType)
-	resource.Test(t, resource.TestCase{
+	accTest(t, resource.TestCase{
 		ProtoV6ProviderFactories: protoV6,
 		CheckDestroy:             checkGone(instanceGroupType, instanceGroupPath),
 		Steps: []resource.TestStep{{

@@ -1,0 +1,392 @@
+package acceptance
+
+import (
+	"bytes"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/http"
+	"net/url"
+	"os"
+	"strconv"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/hashicorp/terraform-plugin-testing/helper/resource"
+
+	"github.com/k0rdent/terraform-provider-k0rdent/internal/provider"
+)
+
+// Real-API mode runs this suite against a running k0rdent API instead of the
+// fake, as Linode, Hetzner, Vultr and CoreWeave run theirs against their own
+// clouds. It's off unless asked for, because it creates and deletes real
+// objects. It reads the provider's own ENDPOINT, REGION, PROJECT, CLIENT_ID
+// and CLIENT_SECRET variables (see provider.EnvVar), and three of its own:
+//
+//	TF_ACC=1 ACC_REAL_CONFIRM=<endpoint host> \
+//	  ACC_REAL_CLUSTER_TYPE=<cluster type id> \
+//	  ACC_REAL_ORGANIZATION=<organization id> \
+//	  ACC_REAL_WORKER_POOL=<the cluster type's worker pool> \
+//	  ACC_REAL_ADDRESS_POOL=<address pool id> \
+//	  ACC_REAL_GAPS="<gap> ..." \
+//	  go test ./internal/acceptance/
+//
+// The organization and the address pool are optional: the tests that name
+// one skip without it. ACC_REAL_GAPS names what the landscape can't do, in
+// the words REAL_API_WALKTHROUGH_GAPS uses for make real-api-check, and the
+// tests that need it skip.
+//
+// ACC_REAL_CONFIRM has to name the endpoint's host, as SWEEP_CONFIRM does for
+// `make sweep`, so a shell left holding another landscape's credential fails
+// instead of building there. Everything a test makes has an `acc-` id, so
+// `make sweep` removes what an interrupted run leaves.
+//
+// A test that needs what only the fake does, a fault it injects on a marker,
+// an object it seeds or its harness endpoints, skips in this mode and says
+// which.
+
+// realConfirm names the endpoint host a real-API run is confirmed against.
+const realConfirm = "ACC_REAL_CONFIRM"
+
+// realClusterType is the cluster type a real-API run builds clusters from,
+// the stack's counterpart of the fake's gpu-training.
+const realClusterType = "ACC_REAL_CLUSTER_TYPE"
+
+// realOrganization names the organization the project is in. Optional: the
+// tests that name the organization skip without it.
+const realOrganization = "ACC_REAL_ORGANIZATION"
+
+// realAddressPool names an address pool in the region, for subnets.
+const realAddressPool = "ACC_REAL_ADDRESS_POOL"
+
+// realWorkerPool names the cluster type's worker pool, the fake's
+// gpu-workers.
+const realWorkerPool = "ACC_REAL_WORKER_POOL"
+
+// realGaps names what the landscape can't do.
+const realGaps = "ACC_REAL_GAPS"
+
+// landscapeGaps are the gaps ACC_REAL_GAPS can name, and the resource and
+// data source types each leaves the landscape unable to serve. subnet-cidr
+// isn't one: a subnet still builds there, with a CIDR not from its pool.
+var landscapeGaps = map[string][]string{
+	"no-file-store": {"file_store", "file_stores", "share_type", "share_types"},
+	"no-hosts":      {"instance_group", "instance_groups", "instance", "instances", "instance_power", "vpc_peering", "vpc_peerings"},
+	"subnet-cidr":   nil,
+}
+
+// gapTypes maps each type this run's landscape can't serve to its gap.
+var gapTypes = map[string]string{}
+
+// realAPI is whether this run targets a real API rather than the fake.
+var realAPI bool
+
+// The region, project, cluster type and address pool the suite builds in.
+// The fake's seeded ones unless a real-API run names others. They're read
+// when the package initializes, not in TestMain, so every package-level name
+// built from them, such as clusterTypeRef, is the real one too.
+var (
+	accRegion      = realOr(provider.EnvVar("REGION"), "us-texas-1")
+	accProject     = realOr(provider.EnvVar("PROJECT"), "demo")
+	accClusterType = realOr(realClusterType, "gpu-training")
+	accAddressPool = realOr(realAddressPool, "tenant")
+	accWorkerPool  = realOr(realWorkerPool, "gpu-workers")
+)
+
+// realOr is the variable name's value in a real-API run that sets it, and
+// fake otherwise.
+func realOr(name, fake string) string {
+	if v := os.Getenv(name); realAPIRequested() && v != "" {
+		return v
+	}
+	return fake
+}
+
+// realAPIRequested is whether the environment asks for a real-API run.
+func realAPIRequested() bool { return os.Getenv(realConfirm) != "" }
+
+// configureRealAPI checks the environment a real-API run needs and points the
+// suite at it. The provider reads its endpoint, credential, region and project
+// from the same variables a user sets.
+func configureRealAPI() error {
+	ep := os.Getenv(provider.EnvVar("ENDPOINT"))
+	if ep == "" {
+		return fmt.Errorf("%s is set but %s is not: a real-API run needs the API's endpoint",
+			realConfirm, provider.EnvVar("ENDPOINT"))
+	}
+	u, err := url.Parse(ep)
+	if err != nil || u.Host == "" {
+		return fmt.Errorf("%s is %q, which is not a URL", provider.EnvVar("ENDPOINT"), ep)
+	}
+	if got := os.Getenv(realConfirm); got != u.Host {
+		return fmt.Errorf("%s is %q and the endpoint's host is %q. Set %s=%s to run against it",
+			realConfirm, got, u.Host, realConfirm, u.Host)
+	}
+	for _, name := range []string{"REGION", "PROJECT"} {
+		if os.Getenv(provider.EnvVar(name)) == "" {
+			return fmt.Errorf("%s is not set: a real-API run builds in one region and project", provider.EnvVar(name))
+		}
+	}
+	if os.Getenv(provider.EnvVar("CLIENT_ID")) == "" && os.Getenv(provider.EnvVar("API_KEY")) == "" {
+		return fmt.Errorf("no credential: set %s and %s, or %s",
+			provider.EnvVar("CLIENT_ID"), provider.EnvVar("CLIENT_SECRET"), provider.EnvVar("API_KEY"))
+	}
+	if os.Getenv(realClusterType) == "" {
+		return fmt.Errorf("%s is not set: it names a cluster type in %s with a worker pool",
+			realClusterType, os.Getenv(provider.EnvVar("REGION")))
+	}
+	if os.Getenv(realWorkerPool) == "" {
+		return fmt.Errorf("%s is not set: it names %s's worker pool", realWorkerPool, os.Getenv(realClusterType))
+	}
+	realAPI = true
+	endpoint = ep
+	for _, gap := range strings.Fields(os.Getenv(realGaps)) {
+		types, known := landscapeGaps[gap]
+		if !known {
+			return fmt.Errorf("%s names %q, and the gaps are no-file-store, no-hosts and subnet-cidr", realGaps, gap)
+		}
+		for _, t := range types {
+			gapTypes[provider.ResourceName(t)] = gap
+		}
+	}
+	// A real cluster settles in its own time. Polling once a second keeps
+	// the reads well under any per-minute limit, where the provider's 10s
+	// default would make every wait slower than the platform.
+	if os.Getenv(provider.EnvVar("POLL_INTERVAL")) == "" {
+		if err := os.Setenv(provider.EnvVar("POLL_INTERVAL"), "1s"); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// countsServed is why a test that counts what the fake served skips in a
+// real-API run.
+const countsServed = "it counts the requests the fake served, which only the fake's harness reports"
+
+// fakeOnly skips the test in a real-API run, with the reason it needs the
+// fake.
+func fakeOnly(t *testing.T, reason string) {
+	t.Helper()
+	if realAPI {
+		skipTest(t, "fake only: "+reason)
+	}
+}
+
+// fakeMarkers are the strings a configuration or import id carries only to
+// steer the fake, and what each asks of it. A real API ignores them, so a
+// test that sends one asserts something a real API won't do.
+var fakeMarkers = []struct{ marker, means string }{
+	{"fake-", "a display name or id that makes the fake inject a fault or delay"},
+	{"churns", "an id that makes the fake change a value on every read"},
+	{"no-subnets", "an id that makes the fake build a VPC with no subnets"},
+	{"on-ufo", "an id that puts the fake's VPC on the ufo fabric backend"},
+	{"us-texas-1", "the fake's seeded region"},
+	{"us-elsewhere-1", "a region only the fake's tests name"},
+	{"eu-west-1", "a region only the fake's tests name"},
+	{"gpu-inference", "a cluster type the fake seeds"},
+	{"cpu-general", "a cluster type the fake seeds"},
+	{"gpu-chain", "a cluster type the fake seeds"},
+	{"gpu-minlower", "a cluster type the fake seeds"},
+	{"gpu-minraise", "a cluster type the fake seeds"},
+	{"gpu-poolgrow", "a cluster type the fake seeds"},
+	{"gpu-preview", "a cluster type the fake seeds"},
+	{"gpu-single", "a cluster type the fake seeds"},
+	{"11111111-1111-1111-1111-111111111111", "a cluster type version the fake seeds"},
+	{"22222222-2222-2222-2222-222222222222", "a cluster type version the fake seeds"},
+	{"33333333-3333-3333-3333-333333333333", "a cluster type version the fake seeds"},
+	{"44444444-4444-4444-4444-444444444444", "a cluster type version the fake seeds"},
+	{"55555555-5555-5555-5555-555555555555", "a cluster type version the fake seeds"},
+	{"66666666-6666-6666-6666-666666666666", "a cluster type version the fake seeds"},
+	{"vpc-inference", "a VPC the fake seeds"},
+	{`"control-plane" =`, "a node pool only the fake's cluster types have"},
+	{"fake.invalid", "the host the fake gives a cluster's API server"},
+	{"/projects/other", "a project the fake seeds"},
+	{"org-demo", "the fake's seeded organization; set " + realOrganization},
+	{"address-pools/tenant", "the fake's seeded address pool; set " + realAddressPool},
+	{"address-pools/cluster-local", "an address pool the fake seeds"},
+	{"/projects/example", "a project the fake seeds"},
+	{"vpc-acc-", "a VPC named after its cluster, as the fake names one and a real API doesn't"},
+}
+
+// fakeMarkerIn returns the first fake marker in s, and what it asks of the
+// fake, or "" when there's none.
+func fakeMarkerIn(s string) (string, string) {
+	for _, m := range fakeMarkers {
+		if strings.Contains(s, m.marker) {
+			return m.marker, m.means
+		}
+	}
+	return "", ""
+}
+
+// skipOnFakeMarker skips the test in a real-API run when s, the thing it's
+// about to send, carries a fake marker or a type the landscape can't serve.
+// what says which thing it is, for the reason.
+func skipOnFakeMarker(t *testing.T, what, s string) {
+	t.Helper()
+	if !realAPI {
+		return
+	}
+	if m, means := fakeMarkerIn(s); m != "" {
+		skipTest(t, fmt.Sprintf("fake only: %s sends %q, %s", what, m, means))
+	}
+	for typ, gap := range gapTypes {
+		if strings.Contains(s, `"`+typ+`"`) {
+			skipTest(t, fmt.Sprintf("landscape gap %s: %s uses %s", gap, what, typ))
+		}
+	}
+}
+
+// accTest is resource.Test, skipped in a real-API run when a step sends a
+// fake marker or needs what the landscape can't do.
+func accTest(t *testing.T, tc resource.TestCase) {
+	t.Helper()
+	for i, step := range tc.Steps {
+		what := fmt.Sprintf("step %d", i+1)
+		skipOnFakeMarker(t, what, step.Config)
+		skipOnFakeMarker(t, what+"'s import id", step.ImportStateId+" "+step.ImportStateIdPrefix)
+	}
+	resource.Test(t, tc)
+}
+
+// runReal runs the suite against the real API the environment names. Gate S4
+// still searches the TRACE log, for the real client secret. The request
+// visibility audit doesn't run: it reads the fake's request log.
+func runReal(m *testing.M) (int, error) {
+	scratch, err := os.MkdirTemp("", "k0rdent-acc-")
+	if err != nil {
+		return 0, fmt.Errorf("making a scratch directory: %w", err)
+	}
+	keep := os.Getenv("ACC_REAL_KEEP_LOG") != ""
+	if !keep {
+		defer func() { _ = os.RemoveAll(scratch) }()
+	}
+	// Two rows a page, as against the fake, so a handful of objects is more
+	// than one page of the real API's lists too.
+	provider.OffsetPageLimit = 2
+	logPath, err := setUpTerraform(scratch)
+	if err != nil {
+		return 0, err
+	}
+	fmt.Fprintf(os.Stderr, "acceptance: real API at %s, region %s, project %s, cluster type %s\n",
+		endpoint, accRegion, accProject, accClusterType)
+	code := m.Run()
+	if keep {
+		fmt.Fprintln(os.Stderr, "acceptance: the TRACE log is kept at", logPath)
+	}
+	switch gateErr := assertNoSecretInLog(logPath); {
+	case gateErr == nil:
+	case errors.Is(gateErr, errNothingSearched):
+		fmt.Fprintln(os.Stderr, "acceptance: gate S4 had nothing to search, no acceptance test ran")
+	default:
+		fmt.Fprintln(os.Stderr, "acceptance:", gateErr)
+		return 1, nil
+	}
+	fmt.Fprintln(os.Stderr, "acceptance: the request visibility audit reads the fake's log, so it did not run")
+	return code, nil
+}
+
+// realToken is the bearer the harness reads and changes the real API with.
+// The API allows a credential ten mints a minute, and the provider spends
+// one per Terraform command, so the harness mints once and keeps the token
+// until shortly before it expires.
+var realToken struct {
+	sync.Mutex
+	value   string
+	expires time.Time
+}
+
+// mintRealToken returns the harness's token, minting one when there's none
+// or it's about to expire.
+func mintRealToken() (string, error) {
+	realToken.Lock()
+	defer realToken.Unlock()
+	if realToken.value != "" && time.Now().Before(realToken.expires) {
+		return realToken.value, nil
+	}
+	payload, err := json.Marshal(map[string]string{
+		"grant_type":    "client_credentials",
+		"client_id":     os.Getenv(provider.EnvVar("CLIENT_ID")),
+		"client_secret": os.Getenv(provider.EnvVar("CLIENT_SECRET")),
+	})
+	if err != nil {
+		return "", err
+	}
+	// The provider's own mints share the credential's ten a minute, so a
+	// 429 here is the suite's load, not a fault: wait it out, as the
+	// provider does.
+	var resp *http.Response
+	for attempt := 0; ; attempt++ {
+		resp, err = harnessHTTP.Post(endpoint+"/v1/regions/global/auth/token", "application/json", bytes.NewReader(payload))
+		if err != nil {
+			return "", err
+		}
+		if resp.StatusCode != http.StatusTooManyRequests || attempt == 10 {
+			break
+		}
+		_ = resp.Body.Close()
+		wait := 10 * time.Second
+		if s, perr := strconv.Atoi(resp.Header.Get("Retry-After")); perr == nil && s > 0 {
+			wait = time.Duration(s) * time.Second
+		}
+		time.Sleep(wait)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode != http.StatusOK {
+		return "", fmt.Errorf("the token request answered %d", resp.StatusCode)
+	}
+	var minted struct {
+		AccessToken string `json:"access_token"`
+		ExpiresIn   int    `json:"expires_in"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&minted); err != nil {
+		return "", err
+	}
+	if minted.AccessToken == "" || minted.ExpiresIn <= 0 {
+		return "", errors.New("the token request answered no token or no lifetime")
+	}
+	// A minute's margin, so a token isn't sent just as it lapses.
+	realToken.value = minted.AccessToken
+	realToken.expires = time.Now().Add(time.Duration(minted.ExpiresIn)*time.Second - time.Minute)
+	return realToken.value, nil
+}
+
+// webhooksPath is the collection a real API serves subscriptions from. It
+// serves no subscription by id, so readReal finds one in the list.
+const webhooksPath = "/v1/regions/global/notifications/webhooks"
+
+// readReal is readFakeStore in a real-API run: a GET of path with the
+// harness's token, or for a webhook subscription, which the API serves no
+// GET for, its entry in the list, and a 404 when the list has none.
+func readReal(path string) (int, []byte, error) {
+	id, isWebhook := strings.CutPrefix(path, webhooksPath+"/")
+	if !isWebhook || strings.Contains(id, "/") {
+		return readFake(path)
+	}
+	status, body, err := readFake(webhooksPath)
+	if err != nil || status != http.StatusOK {
+		return status, body, err
+	}
+	var list map[string]json.RawMessage
+	if err := json.Unmarshal(body, &list); err != nil {
+		return 0, nil, fmt.Errorf("listing webhook subscriptions: %w", err)
+	}
+	for _, raw := range list {
+		var items []json.RawMessage
+		if json.Unmarshal(raw, &items) != nil {
+			continue
+		}
+		for _, item := range items {
+			var got struct {
+				ID string `json:"id"`
+			}
+			if json.Unmarshal(item, &got) == nil && got.ID == id {
+				return http.StatusOK, item, nil
+			}
+		}
+	}
+	return http.StatusNotFound, nil, nil
+}

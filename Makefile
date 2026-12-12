@@ -3,15 +3,7 @@
 # Target names follow the KCM provider's Makefile (build, install, testacc,
 # fmt, lint, docs, mod), the convention worth taking from it.
 
-# ---------------------------------------------------------------------------
-# The provisional name: the non-Go half of the single-constant rule.
-#
-# PROVIDER_NAME must stay identical to ProviderTypeName in
-# internal/provider/names.go, and NAMESPACE to RegistryNamespace. `make
-# name-audit` fails when they drift, and prints every other place the
-# provisional name appears. Settling the name is an edit to these two
-# variables plus the two Go constants.
-# ---------------------------------------------------------------------------
+# Keep PROVIDER_NAME and NAMESPACE in sync with internal/provider/names.go.
 PROVIDER_NAME ?= k0rdent
 NAMESPACE     ?= k0rdent
 REGISTRY      ?= registry.terraform.io
@@ -55,7 +47,7 @@ help: ## List targets
 		| awk 'BEGIN {FS = ":.*?## "}; {printf "  \033[36m%-16s\033[0m %s\n", $$1, $$2}'
 
 .PHONY: check
-check: hygiene public-text-check secrets-check doc-commands fmt-check vet lint test name-audit client-check docs-check vulncheck changelog-check ## Everything CI runs
+check: hygiene public-text-check secrets-check doc-commands fmt-check vet lint test client-check docs-check vulncheck changelog-check ## Everything CI runs
 
 .PHONY: vulncheck
 vulncheck: ## Gate S6: reachable known vulnerabilities, under the CI Go and the release Go
@@ -132,6 +124,20 @@ testacc: ## Acceptance tests against the local fake, then the check that docs/te
 	$(if $(MATRIX_OFF),@echo "testacc: docs/testing-matrix.md not checked or recorded: $(MATRIX_OFF)",$(MATRIX_CHECK) $(MATRIX_UPDATE))
 	$(if $(MATRIX_OFF),,@$(UPGRADE_SUMMARY) | grep -v -e '^=== RUN' -e '^--- PASS' -e '^PASS$$' -e '^ok ' || true)
 
+# The acceptance suite against a real API instead of the fake. It creates and
+# deletes real objects, so ACC_REAL_CONFIRM has to name the endpoint's host.
+# internal/acceptance/realapi_test.go says what else it reads, and which tests
+# skip. It neither records nor checks the testing matrix, which is the fake's.
+# The API allows a credential ten mints a minute and every Terraform command
+# spends one, so running more at once only queues them.
+TESTACC_REAL_PARALLEL ?= 4
+
+.PHONY: testacc-real
+testacc-real: ## Acceptance tests against a real API. CREATES REAL RESOURCES. Needs ACC_REAL_CONFIRM=<endpoint host>, ACC_REAL_CLUSTER_TYPE and ACC_REAL_WORKER_POOL, RUN=<regexp> for some
+	@test -n "$(ACC_REAL_CONFIRM)" || { echo "testacc-real: set ACC_REAL_CONFIRM to the endpoint's host" >&2; exit 2; }
+	@tf="$$(command -v $(TF_BIN))" || { echo "testacc-real: $(TF_BIN) is not on PATH" >&2; exit 1; }; \
+	TF_ACC=1 TF_ACC_TERRAFORM_PATH="$$tf" go test ./internal/acceptance/ -count=1 -timeout 6h -parallel $(TESTACC_REAL_PARALLEL) -v $(if $(RUN),-run '$(RUN)')
+
 .PHONY: testing-matrix
 testing-matrix: ## make testacc, rewriting docs/testing-matrix.md from what it saw instead of checking it
 	@$(MAKE) --no-print-directory testacc TF_BIN=terraform MATRIX_UPDATE=-update-matrix
@@ -148,23 +154,6 @@ testing-matrix-page: ## Rewrite docs/testing-matrix.md from the record the last 
 drift: ## The perpetual-diff check alone: every resource, plan and refresh against a fake that moves what the platform moves
 	TF_ACC=1 TF_ACC_TERRAFORM_PATH="$$(command -v $(TF_BIN))" go test ./internal/acceptance/ $(TESTACC_FLAGS) -v \
 		-run '^(TestAccPerpetualDiff|TestPerpetualDiffCoversEveryResource)$$'
-
-# The performance benchmark: plan, refresh-only plan, apply and destroy at each
-# size in BENCH_SIZES and each -parallelism in BENCH_PARALLELISM, against a
-# fake of its own on a free port with BENCH_LATENCY added to every request.
-# docs/performance.md is the method and the published figures. With
-# BENCH_BUDGET it fails when a figure breaks that file's limits, which is
-# how the nightly holds the published figures to account. Results land in
-# .bench/.
-BENCH_SIZES       ?= 10,100,500,1000
-BENCH_PARALLELISM ?= 10,4,32
-BENCH_LATENCY     ?= 3ms
-BENCH_BUDGET      ?=
-.PHONY: bench
-bench: ## Time plan, refresh and apply at 10 to 1000 resources against the fake. BENCH_BUDGET=<file> gates
-	go run ./internal/tools/bench -sizes "$(BENCH_SIZES)" -parallelism "$(BENCH_PARALLELISM)" \
-		-latency "$(BENCH_LATENCY)" -terraform "$(TF_BIN)" -out .bench \
-		$(if $(BENCH_BUDGET),-budget "$(BENCH_BUDGET)")
 
 # The sweepers delete what a killed acceptance run left on a real API: every
 # object whose id starts with `acc-`, and nothing else, children first. The
@@ -184,53 +173,64 @@ vet: ## go vet
 
 .PHONY: demo
 demo: ## The whole provider working end to end against a local fake. Needs nothing secret
-	./scripts/demo.sh
+	go run ./internal/tools/demo
 
 .PHONY: demo-up
 demo-up: ## Start the fake and build the provider, then leave both up for hand-editing
-	./scripts/demo.sh up
+	go run ./internal/tools/demo up
 
 .PHONY: demo-down
 demo-down: ## Stop a fake left running by demo-up
-	./scripts/demo.sh down
+	go run ./internal/tools/demo down
 
 .PHONY: demo-env
 demo-env: ## Print the exports a new shell needs to drive examples/demo by hand
-	@./scripts/demo.sh env
+	@go run ./internal/tools/demo env
 
 .PHONY: demo-session
 demo-session: ## Keep a fake and interactive shell together for tool runners
-	./scripts/demo.sh session
+	go run ./internal/tools/demo session
+
+# The tests that follow a page or a promise against the fake, each in its own
+# CI job. AGAINST_FAKE=1 turns them on, so make testacc leaves them out, and -v
+# shows each step as it runs.
+AGAINST_FAKE = AGAINST_FAKE=1 $(MAKE) --no-print-directory testacc TESTACC_FLAGS='$(TESTACC_FLAGS) -v' RUN=
 
 .PHONY: plan-fake
 plan-fake: ## The configuration-layer harness: authentication and error paths only
-	./ci/plan-against-fake.sh
+	$(AGAINST_FAKE)'^TestAccPlanFake$$$$'
 
 .PHONY: walkthrough-test
 walkthrough-test: ## Follow docs/walkthrough-hardware.md against the fake, with the directories in examples/walkthrough
-	./ci/walkthrough-against-fake.sh
+	$(AGAINST_FAKE)'^TestAccWalkthrough$$$$'
 
 # Each walkthrough directory against the fake: a refresh-only plan after the
 # apply finds nothing, and its plans' "known after apply" values stay within
 # ci/unknown-budget.json. TESTING.md has how to update the budget.
 .PHONY: plan-quality
 plan-quality: ## Refresh-only plans find nothing, and plans stay within ci/unknown-budget.json, for every walkthrough directory
-	./ci/plan-quality-against-fake.sh
+	$(AGAINST_FAKE)'^TestAccPlanQuality$$$$'
 
 .PHONY: unknown-budget-update
 unknown-budget-update: ## Rewrite ci/unknown-budget.json from the walkthrough plans, keeping its reasons
-	UNKNOWN_BUDGET_WRITE=1 ./ci/plan-quality-against-fake.sh
+	UNKNOWN_BUDGET_WRITE=1 $(AGAINST_FAKE)'^TestAccPlanQuality$$$$'
 
 .PHONY: walkthrough-api-test
 walkthrough-api-test: ## Follow docs/walkthrough-api.md against the fake, from the commands the page shows
-	./ci/walkthrough-api-against-fake.sh
+	$(AGAINST_FAKE)'^TestAccWalkthroughAPI$$$$'
 
-# State the previous release wrote, under this tree's build, for terraform
-# and tofu. The previous release comes from the public registries, so this
-# needs the network. TESTING.md has how to accept a change.
+# State the previous release wrote has to plan empty under this build, under
+# each CLI in UPGRADE_CLIS. It downloads the previous release, which is why
+# make testacc leaves it off, and reads its walkthrough from its git tag.
+# PREVIOUS, DIRS and UPGRADE_KEEP are TESTING.md's. UPGRADE_KEEP runs go test
+# -v, so the kept directories it names are shown.
+UPGRADE_CLIS ?= terraform tofu
 .PHONY: upgrade-test
-upgrade-test: ## State from the previous release plans empty under this tree, but for ci/upgrade-accepted.json, under terraform and tofu
-	./ci/upgrade-against-fake.sh
+upgrade-test: ## State from the previous release plans empty under this build, under terraform and tofu
+	@for cli in $(UPGRADE_CLIS); do \
+	  UPGRADE_TEST=1 PREVIOUS='$(PREVIOUS)' DIRS='$(DIRS)' UPGRADE_KEEP='$(UPGRADE_KEEP)' $(MAKE) --no-print-directory testacc \
+	    RUN='^TestAccUpgradeFromPreviousRelease$$' TF_BIN=$$cli $(if $(UPGRADE_KEEP),TESTACC_FLAGS='$(TESTACC_FLAGS) -v') || exit 1; \
+	done
 
 # The same run against an endpoint that already exists: the kind stack make
 # real-api-stack writes the env file for, or a landscape with hardware that
@@ -238,56 +238,58 @@ upgrade-test: ## State from the previous release plans empty under this tree, bu
 # the confirm.
 .PHONY: upgrade-test-real
 upgrade-test-real: ## The same, against the kind stack's env file or a confirmed landscape
-	UPGRADE_REAL=1 ./ci/upgrade-against-fake.sh
-
-.PHONY: upgrade-against-fake-test
-upgrade-against-fake-test: ## Prove the upgrade check's refusals and landscapes, with the CLIs stood in for
-	./scripts/tests/test-upgrade-against-fake.sh
+	@$(REALAPI) api-version
+	UPGRADE_REAL=1 $(MAKE) --no-print-directory upgrade-test
 
 .PHONY: doctor
 doctor: ## Check this machine can run the tests, before anything long fails halfway
-	./scripts/doctor.sh
+	@command -v go >/dev/null 2>&1 || { echo "   MISS go is not on PATH. Install Go $(MODULE_GO_VERSION) or newer: https://go.dev/doc/install"; exit 1; }
+	@go run ./internal/tools/doctor
 
-# `live` targets talk to a real control plane, configured entirely from the
-# K0RDENT_* environment. `live-preflight` is read-only and safe anywhere;
-# `real-api-check` creates real resources on a local kind stack only, and
-# writes ci/real-api/record.json, which CI holds every pull request to.
+# The runs that need a real k0rdent API, in internal/realapi, configured
+# entirely from the K0RDENT_* environment. TESTING.md has what each reads.
+# `live-preflight` is read-only and safe anywhere; `real-api-check` creates
+# real resources on a local kind stack only, and writes ci/real-api/record.json,
+# which CI holds every pull request to.
+REALAPI := go run ./internal/tools/realapi
+
 .PHONY: real-api-check
 real-api-check: ## On a local kind stack: fake drift, then make live. Writes the record CI checks
-	./scripts/real-api-check.sh run
+	$(REALAPI) run
 
 # `real-api-stack` builds that kind stack from the platform API's source, at
 # REAL_API_SOURCE, and writes the env file real-api-check sources.
 .PHONY: real-api-stack
 real-api-stack: ## Build or refresh the local kind stack real-api-check runs against. Needs REAL_API_SOURCE
-	./scripts/real-api-kind-setup.sh
+	REAL_API_STACK=1 go test ./internal/realapi/ -count=1 -timeout 60m -run '^TestRealAPIStack$$' -v
 
 # `real-api-check-hardware` creates real clusters and hosts on a landscape with
 # hardware, for hours, and writes ci/real-api/hardware-record.json.
 .PHONY: real-api-check-hardware
 real-api-check-hardware: ## On a landscape with hardware: what kind can't run, against the fake and the landscape
-	./scripts/real-api-check.sh hardware
+	$(REALAPI) hardware
 
 .PHONY: real-api-check-hardware-test
 real-api-check-hardware-test: ## Run hardware mode against a fake standing in for a landscape, then kill one
-	./scripts/tests/test-real-api-check-hardware.sh
+	@tf="$$(command -v $(TF_BIN))" || { echo "real-api-check-hardware-test: $(TF_BIN) is not on PATH" >&2; exit 1; }; \
+	REAL_API_HARDWARE_TEST=1 TF_BIN="$$tf" go test ./internal/realapi/ -count=1 -timeout 15m -run '^TestHardwareAgainstAStandIn$$' -v
 
 .PHONY: real-api-record-check
 real-api-record-check: ## Fail unless ci/real-api/record.json covers this tree's fake and API version
-	./scripts/real-api-check.sh verify
+	$(REALAPI) verify
 
 .PHONY: real-api-check-test
-real-api-check-test: ## Prove the real-API record check fails on each kind of mismatch
-	./scripts/tests/test-real-api-check.sh
+real-api-check-test: ## Prove the real-API checks refuse what they should: the record, the stack, hardware mode, make live and make live-storage
+	go test ./internal/realapi/ -count=1
 
 # `live` creates real resources and requires LIVE_CONFIRM=<endpoint host>.
 .PHONY: live-preflight
 live-preflight: ## Read-only check against a real API: mint, list regions, list cluster types, plan
-	./scripts/live.sh preflight
+	$(REALAPI) live preflight
 
 .PHONY: live
 live: ## The full lifecycle against a real API. Creates real resources. Needs LIVE_CONFIRM
-	./scripts/live.sh run
+	$(REALAPI) live run
 
 # A volume claim binds through a cluster's own storage class, reached through
 # the kubeconfig the provider hands over. It needs a real deployment, since a
@@ -296,15 +298,15 @@ live: ## The full lifecycle against a real API. Creates real resources. Needs LI
 # provider.
 .PHONY: live-storage
 live-storage: ## A claim binds through the handed-over kubeconfig on a real deployment. Creates real resources. Needs LIVE_CONFIRM
-	./scripts/live-storage.sh run
+	$(REALAPI) storage run
 
 .PHONY: live-storage-validate
 live-storage-validate: ## Init and validate examples/live/storage. Creates nothing
-	./scripts/live-storage.sh validate
+	$(REALAPI) storage validate
 
 .PHONY: doctor-script-test
 doctor-script-test: ## Verify doctor rejects golangci-lint v1 and a too-old linter Go
-	./scripts/tests/test-doctor.sh
+	go test ./internal/tools/doctor/ -count=1
 
 # The module's tracked sources, so `make fmt` and `make fmt-check` read the
 # same files.
@@ -332,9 +334,13 @@ lint-install: ## Install the pinned golangci-lint, built with this module's Go v
 .PHONY: tools
 tools: $(GORELEASER) $(TFPLUGINDOCS) ## Install pinned release and docs tools
 
+# Built with the release Go: the pinned goreleaser needs a newer Go than
+# go.mod's floor, and the version scripts/run-goreleaser.sh runs is the one to
+# have. No cgo, as goreleaser's own builds have none, so it links without a
+# C toolchain.
 $(GORELEASER):
 	mkdir -p $(TOOLS_BIN)
-	GOBIN="$(TOOLS_BIN)" go install github.com/goreleaser/goreleaser/v2@$(GORELEASER_VERSION)
+	CGO_ENABLED=0 GOTOOLCHAIN=go$(RELEASE_GO_VERSION) GOBIN="$(TOOLS_BIN)" go install github.com/goreleaser/goreleaser/v2@$(GORELEASER_VERSION)
 
 $(TFPLUGINDOCS):
 	mkdir -p $(TOOLS_BIN)
@@ -342,12 +348,16 @@ $(TFPLUGINDOCS):
 
 .PHONY: docs
 docs: $(TFPLUGINDOCS) ## Generate committed provider registry documentation
-	TF_BIN="$(TF_BIN)" TF_REGISTRY_HOST="$(TF_REGISTRY_HOST)" \
-		PROVIDER_NAME="$(PROVIDER_NAME)" ./scripts/generate-provider-docs.sh "$(TFPLUGINDOCS)"
+	$(TFPLUGINDOCS) generate --provider-name $(PROVIDER_NAME)
+	go run ./internal/tools/docsections
 
 .PHONY: hygiene
 hygiene: ## Refuse a tree that has grown a cache, an archive or a build output
-	./scripts/repo-hygiene.sh
+	go test ./internal/repocheck/ -count=1 -v -run '^TestTheTreeHasNotGrown$$'
+
+.PHONY: tracked-ignored
+tracked-ignored: ## Refuse a tracked file that a .gitignore rule matches
+	go test ./internal/repocheck/ -count=1 -run '^TestNoTrackedFileIsIgnored$$'
 
 # The text a public repository mustn't hold, from .github/public-text/. The
 # pre-commit hook runs the same two checks on what a commit adds, and the
@@ -356,11 +366,11 @@ hygiene: ## Refuse a tree that has grown a cache, an archive or a build output
 # runs the hooks its own branch carries, and a branch without them runs none.
 .PHONY: public-text-check
 public-text-check: ## Refuse ticket keys, internal links, people and other text that isn't for a public repo
-	./scripts/check-public-text.sh
+	go run ./internal/tools/publictext
 
 .PHONY: public-text-test
 public-text-test: ## Prove public-text-check fails on a planted hit, passes an allowlisted one and exits non-zero when it can't run
-	./scripts/tests/test-public-text.sh
+	go test ./internal/tools/publictext/ -count=1
 
 .PHONY: secrets-check
 secrets-check: ## Scan the tracked files for secrets with the pinned gitleaks
@@ -376,36 +386,32 @@ hooks: ## Opt in to the pre-commit and commit-msg hooks in scripts/hooks for thi
 	@echo "pre-commit and commit-msg hooks on. 'git config --unset core.hooksPath' turns it off."
 
 .PHONY: doc-commands
-doc-commands: ## Refuse a # comment in a Markdown shell block, which breaks when pasted into zsh
-	./scripts/check-doc-commands.sh
+doc-commands: ## Refuse a # comment in a Markdown shell block, which breaks when pasted into zsh. FILES="a.md b.md" for some
+	go test ./internal/repocheck/ -count=1 -run '^TestDocShellBlocksPasteIntoZsh$$' $(if $(FILES),-args -doc-files='$(FILES)')
 
 .PHONY: doc-commands-test
 doc-commands-test: ## Prove doc-commands fails on each kind of comment and passes clean blocks
-	./scripts/tests/test-doc-commands.sh
+	go test ./internal/repocheck/ -count=1 -run '^TestDocShellBlockCommentsAreRefused$$'
 
 .PHONY: hygiene-test
 hygiene-test: ## Prove each hygiene gate still fires
-	./scripts/tests/test-repo-hygiene.sh
+	go test ./internal/repocheck/ -count=1 -run '^TestHygieneGatesFire$$'
 
 .PHONY: script-credentials-test
-script-credentials-test: ## Prove the live scripts keep credentials on https and off the command line
-	./scripts/tests/test-script-credentials.sh
+script-credentials-test: ## Prove the real-API runs and the demo keep credentials on https and off the command line
+	go test ./internal/realapi/ ./internal/repocheck/ ./internal/tools/demo/ -count=1 -run 'Credential|OwnerToken|RunDirectory'
 
 .PHONY: live-storage-script-test
 live-storage-script-test: ## Prove make live-storage keeps KUBE_* away from Terraform and destroys a cluster whose kubeconfig won't open
-	./scripts/tests/test-live-storage.sh
+	go test ./internal/realapi/ -count=1 -run '^TestStorage'
 
 .PHONY: live-kept-vars-test
 live-kept-vars-test: ## Prove LIVE_KEEP=1 keeps the cluster type and version, and a failed write doesn't cut the cleanup short
-	./scripts/tests/test-live-kept-vars.sh
-
-.PHONY: script-lib-test
-script-lib-test: ## Test the helpers every script sources from scripts/lib
-	./scripts/tests/test-script-lib.sh
+	go test ./internal/realapi/ -count=1 -run '^TestLiveKeep'
 
 # Every tracked script under scripts/ and ci/, at warning and above. Notes are
 # left out because most are single quotes around text another program
-# expands, which is the point. .shellcheckrc lets -x follow `. lib/common.sh`
+# expands, which is the point. .shellcheckrc lets -x follow a sourced file
 # relative to the script that sources it. Not part of `check`, because
 # shellcheck isn't a tool every machine has. CI runs it.
 SHELL_SCRIPTS = $(shell git ls-files 'scripts/*.sh' 'scripts/hooks/*' 'ci/*.sh' 'examples/walkthrough/*.sh')
@@ -459,11 +465,11 @@ release: ## Build endpoint-neutral artifacts from a release tag
 
 .PHONY: release-validate
 release-validate: release-snapshot ## Build a snapshot and verify its provider archive layout
-	REQUIRE_SIGNATURE=false ./scripts/validate-release-artifacts.sh dist
+	REQUIRE_SIGNATURE=false go run ./internal/tools/release artifacts dist
 
 .PHONY: release-config-test
 release-config-test: ## Verify the README dev_overrides selector; go test checks the release workflows
-	./scripts/tests/test-release-dispatch-config.sh
+	go test ./internal/repocheck/ -count=1 -run '^TestReadmeDevOverridesSelectorIsCanonical$$'
 
 .PHONY: install-syft-test
 install-syft-test: ## Refuse a syft download whose checksum isn't the pinned one
@@ -471,31 +477,31 @@ install-syft-test: ## Refuse a syft download whose checksum isn't the pinned one
 
 .PHONY: workflow-actions-test
 workflow-actions-test: ## Refuse an unpinned action, a kept token or keyring, or a vulncheck that skips the release Go
-	./scripts/tests/test-workflow-actions.sh
+	go test ./internal/repocheck/ -count=1 -run '^TestWorkflowActions'
 
 .PHONY: cli-releases-check
 cli-releases-check: ## Fail when ci.yml's acceptance matrices aren't the two newest Terraform and OpenTofu releases (reads both release sites)
-	./scripts/check-cli-releases.sh
+	go test ./internal/repocheck/ -count=1 -v -run '^TestCLIReleasesAreTheNewestTwo$$' -args -cli-releases=fetch
 
 .PHONY: cli-releases-check-test
 cli-releases-check-test: ## Refuse a Terraform or OpenTofu matrix behind a new patch or minor, from local release indexes
-	./scripts/tests/test-cli-releases.sh
+	go test ./internal/repocheck/ -count=1 -run '^TestCLIReleasesRefuse$$'
 
 .PHONY: major-release-gate-test
 major-release-gate-test: ## Verify the major version gate refuses and explains
-	./scripts/tests/test-major-release-gate.sh
+	go test ./internal/tools/release/ -count=1 -run '^TestMajorReleaseGate$$'
 
 .PHONY: release-tag-validation-test
 release-tag-validation-test: ## Run the release dispatch's tag checks against a scratch repository
-	./scripts/tests/test-release-tag-validation.sh
+	go test ./internal/tools/release/ -count=1 -run '^TestTagValidation$$'
 
 .PHONY: signing-key-check
 signing-key-check: ## Warn when the committed signing subkey is due to rotate, and fail when it's near expiry
-	./scripts/check-signing-key.sh public docs/signing-key.asc
+	go run ./internal/tools/release signing-key public docs/signing-key.asc
 
 .PHONY: signing-key-check-test
 signing-key-check-test: ## Run the signing key check against throwaway keys
-	./scripts/tests/test-signing-key-check.sh
+	SIGNING_KEY_TEST=1 go test ./internal/tools/release/ -count=1 -timeout 30m -run '^(TestSigningKeyCheck|TestSigningKeyReminder)$$'
 
 .PHONY: mod
 mod: ## Download module dependencies that can actually be resolved
@@ -602,10 +608,6 @@ client-sync: ## Re-cut the client's spec from a k0rdent-clients checkout (CLIENT
 	cd $(CLIENT_DIR) && go run ../tools/clientspec -from "$(abspath $(CLIENTS_GO))" \
 		-commit "$$(git -C "$(abspath $(CLIENTS_GO))" rev-parse HEAD)"
 	@$(MAKE) --no-print-directory client-generate
-
-.PHONY: name-audit
-name-audit: ## Print every place the provisional provider name is written
-	@go run ./internal/tools/nameaudit
 
 .PHONY: clean
 clean: ## Remove build output

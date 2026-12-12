@@ -26,10 +26,11 @@ import (
 // Not parallel: it counts every create on the collection, and Go runs a
 // sequential test while no parallel one does, so the count is this test's.
 func TestAccARefusedClusterTypeNeverReachesTheCreate(t *testing.T) { //nolint:paralleltest // it counts every create on the collection
+	fakeOnly(t, countsServed)
 	if runtime.GOOS == "windows" {
 		skipTest(t, "the CLI sequence runs on unix")
 	}
-	otherRegion := "/v1/regions/us-east-1/compute/cluster-types/gpu-training"
+	otherRegion := "/v1/regions/us-east-1/compute/cluster-types/" + accClusterType
 	for i, tc := range []struct {
 		name       string
 		config     func(name, clusterType string) string
@@ -43,31 +44,31 @@ func TestAccARefusedClusterTypeNeverReachesTheCreate(t *testing.T) { //nolint:pa
 			"the reported bare name on a cluster", clusterAtRef,
 			"terraform-small-gb300", "Not a ClusterType reference",
 			[]string{"is not a ClusterType reference", "/v1/regions/{region}/compute/cluster-types/{id}", "self_link"},
-			clusterAtDataSource, "/v1/regions/us-texas-1/projects/demo/compute/clusters",
+			clusterAtDataSource, "/v1/regions/" + accRegion + "/projects/" + accProject + "/compute/clusters",
 		},
 		{
 			"a versions segment with nothing after it on a cluster", clusterAtRef,
 			clusterTypeRef + "/versions/", "Not a ClusterType reference",
 			[]string{"is not a ClusterType reference", "self_link"},
-			clusterAtDataSource, "/v1/regions/us-texas-1/projects/demo/compute/clusters",
+			clusterAtDataSource, "/v1/regions/" + accRegion + "/projects/" + accProject + "/compute/clusters",
 		},
 		{
 			"a cluster type from another region on a cluster", clusterAtRef,
 			otherRegion, "The cluster type is in another region",
-			[]string{"names the region \"us-east-1\"", "region is \"us-texas-1\"", "self_link"},
-			clusterAtDataSource, "/v1/regions/us-texas-1/projects/demo/compute/clusters",
+			[]string{"names the region \"us-east-1\"", "region is \"" + accRegion + "\"", "self_link"},
+			clusterAtDataSource, "/v1/regions/" + accRegion + "/projects/" + accProject + "/compute/clusters",
 		},
 		{
 			"a bare ClusterType name on an instance group", instanceGroupAtRef,
-			"gpu-training", "Not a ClusterType reference",
+			accClusterType, "Not a ClusterType reference",
 			[]string{"is not a ClusterType reference", "self_link"},
-			instanceGroupAtDataSource, "/v1/regions/us-texas-1/projects/demo/compute/instance-groups",
+			instanceGroupAtDataSource, "/v1/regions/" + accRegion + "/projects/" + accProject + "/compute/instance-groups",
 		},
 		{
 			"a cluster type from another region on an instance group", instanceGroupAtRef,
 			otherRegion, "The cluster type is in another region",
-			[]string{"names the region \"us-east-1\"", "region is \"us-texas-1\"", "self_link"},
-			instanceGroupAtDataSource, "/v1/regions/us-texas-1/projects/demo/compute/instance-groups",
+			[]string{"names the region \"us-east-1\"", "region is \"" + accRegion + "\"", "self_link"},
+			instanceGroupAtDataSource, "/v1/regions/" + accRegion + "/projects/" + accProject + "/compute/instance-groups",
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -124,7 +125,7 @@ resource %q "test" {
   cluster_type = %q
   display_name = "acceptance"
   node_pool = {
-    "gpu-workers" = { node_count = 1 }
+    "`+accWorkerPool+`" = { node_count = 1 }
   }
 }
 `, clusterType, name, ref)
@@ -139,7 +140,7 @@ resource %q "test" {
   cluster_type = %q
   display_name = "acceptance"
   node_pool = {
-    "gpu-workers" = { size = 1 }
+    "`+accWorkerPool+`" = { size = 1 }
   }
 }
 `, instanceGroupType, name, ref)
@@ -150,7 +151,7 @@ resource %q "test" {
 func clusterAtDataSource(name string) string {
 	return fmt.Sprintf(`
 data %[1]q "gpu" {
-  id = "gpu-training"
+  id = "`+accClusterType+`"
 }
 
 resource %[2]q "test" {
@@ -158,7 +159,7 @@ resource %[2]q "test" {
   cluster_type = data.%[1]s.gpu.self_link
   display_name = "acceptance"
   node_pool = {
-    "gpu-workers" = { node_count = 1 }
+    "`+accWorkerPool+`" = { node_count = 1 }
   }
 }
 `, provider.ResourceName("cluster_type"), clusterType, name)
@@ -168,7 +169,7 @@ resource %[2]q "test" {
 func instanceGroupAtDataSource(name string) string {
 	return fmt.Sprintf(`
 data %[1]q "gpu" {
-  id = "gpu-training"
+  id = "`+accClusterType+`"
 }
 
 resource %[2]q "test" {
@@ -176,7 +177,7 @@ resource %[2]q "test" {
   cluster_type = data.%[1]s.gpu.self_link
   display_name = "acceptance"
   node_pool = {
-    "gpu-workers" = { size = 1 }
+    "`+accWorkerPool+`" = { size = 1 }
   }
 }
 `, provider.ResourceName("cluster_type"), instanceGroupType, name)
@@ -191,7 +192,7 @@ func TestAccAnAbsoluteClusterTypeCreates(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		skipTest(t, "the CLI sequence runs on unix")
 	}
-	const ref = "/v1/regions/us-texas-1/compute/cluster-types/gpu-training"
+	var ref = "/v1/regions/" + accRegion + "/compute/cluster-types/" + accClusterType
 	for _, tc := range []struct {
 		name   string
 		config func(name, clusterType string) string

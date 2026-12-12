@@ -15,7 +15,7 @@ import (
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/provider"
 )
 
-const (
+var (
 	// Pinned one version behind the head, so there is an upgrade to make.
 	clusterTypeV2 = clusterTypeRef + "/versions/22222222-2222-2222-2222-222222222222"
 	clusterTypeV3 = "33333333-3333-3333-3333-333333333333"
@@ -62,7 +62,7 @@ resource %q "test" {
   cluster_type = %q
   display_name = "acceptance fake-holds-upgrade"
   node_pool = {
-    "gpu-workers" = { node_count = 1 }
+    "`+accWorkerPool+`" = { node_count = 1 }
   }
 }
 
@@ -78,7 +78,7 @@ data %q "read" {
 func TestAccClusterDataSourceSeesAnUpgradeInFlight(t *testing.T) {
 	t.Parallel()
 	const name = "acc-cluster-read"
-	resource.Test(t, resource.TestCase{
+	accTest(t, resource.TestCase{
 		ProtoV6ProviderFactories: protoV6,
 		CheckDestroy:             checkGone(clusterType, clusterPath),
 		Steps: []resource.TestStep{
@@ -102,7 +102,7 @@ func TestAccClusterDataSourceSeesAnUpgradeInFlight(t *testing.T) {
 			},
 			{
 				PreConfig: func() {
-					if err := postFake("/v1/regions/us-texas-1/projects/demo/compute/clusters/"+name+"/upgrade", `{}`); err != nil {
+					if err := postFake("/v1/regions/"+accRegion+"/projects/"+accProject+"/compute/clusters/"+name+"/upgrade", `{}`); err != nil {
 						t.Fatal(err)
 					}
 				},
@@ -128,7 +128,7 @@ func TestAccClusterDataSourceSeesAnUpgradeInFlight(t *testing.T) {
 				// held upgrade is cancelled before the destroy, by the
 				// execution id the cluster reports, as v1.3.0-dev.4 requires.
 				PreConfig: func() {
-					clusterPath := "/v1/regions/us-texas-1/projects/demo/compute/clusters/" + name
+					clusterPath := "/v1/regions/" + accRegion + "/projects/" + accProject + "/compute/clusters/" + name
 					status, body, err := readFake(clusterPath)
 					if err != nil || status != http.StatusOK {
 						t.Fatalf("read the cluster to cancel: %d %v", status, err)
@@ -159,7 +159,7 @@ func TestAccClusterDataSourceSeesAnUpgradeInFlight(t *testing.T) {
 func TestAccInstanceGroupDataSource(t *testing.T) {
 	t.Parallel()
 	const name = "acc-hosts-read"
-	resource.Test(t, resource.TestCase{
+	accTest(t, resource.TestCase{
 		ProtoV6ProviderFactories: protoV6,
 		CheckDestroy:             checkGone(instanceGroupType, instanceGroupPath),
 		Steps: []resource.TestStep{{
@@ -171,8 +171,8 @@ data %q "read" {
 `, instanceGroupType, name, instanceGroupType),
 			Check: resource.ComposeAggregateTestCheckFunc(
 				resource.TestCheckResourceAttr(instanceGroupDataAddr, "state", "active"),
-				resource.TestCheckResourceAttr(instanceGroupDataAddr, "node_pools.gpu-workers.desired_count", "2"),
-				resource.TestCheckResourceAttr(instanceGroupDataAddr, "node_pools.gpu-workers.ready_count", "2"),
+				resource.TestCheckResourceAttr(instanceGroupDataAddr, "node_pools."+accWorkerPool+".desired_count", "2"),
+				resource.TestCheckResourceAttr(instanceGroupDataAddr, "node_pools."+accWorkerPool+".ready_count", "2"),
 				// Cleared when the group settles: the API answers it only
 				// while an operation is in flight.
 				resource.TestCheckNoResourceAttr(instanceGroupDataAddr, "progress_updated_at"),
@@ -186,7 +186,7 @@ data %q "read" {
 func TestAccFileStoreDataSource(t *testing.T) {
 	t.Parallel()
 	const name = "acc-datasets-read"
-	resource.Test(t, resource.TestCase{
+	accTest(t, resource.TestCase{
 		ProtoV6ProviderFactories: protoV6,
 		CheckDestroy:             checkGone(fileStoreType, fileStorePath),
 		Steps: []resource.TestStep{{
@@ -213,7 +213,7 @@ data %q "read" {
 func TestAccClusterDataSourceScopeIsKnownWhenTheReadIsDeferred(t *testing.T) {
 	t.Parallel()
 	const name = "acc-ds-deferred-scope"
-	resource.Test(t, resource.TestCase{
+	accTest(t, resource.TestCase{
 		ProtoV6ProviderFactories: protoV6,
 		CheckDestroy:             checkGone(clusterType, clusterPath),
 		Steps: []resource.TestStep{{
@@ -231,7 +231,7 @@ resource "terraform_data" "scope" {
   input = data.%s.read.region
 }
 `, clusterType, name, clusterTypeRef, clusterType, clusterType, clusterType),
-			Check: resource.TestCheckResourceAttr("terraform_data.scope", "output", "us-texas-1"),
+			Check: resource.TestCheckResourceAttr("terraform_data.scope", "output", accRegion),
 		}},
 	})
 }
@@ -241,17 +241,18 @@ resource "terraform_data" "scope" {
 // and no token, as the real list answers with its first page, so a provider
 // that read that page would report two.
 func TestAccClusterTypesDataSourceReadsEveryPage(t *testing.T) {
+	fakeOnly(t, "it counts the cluster types the fake seeds")
 	t.Parallel()
 	clusterTypesType := provider.ResourceName("cluster_types")
 	clusterTypesAddr := "data." + clusterTypesType + ".all"
-	resource.Test(t, resource.TestCase{
+	accTest(t, resource.TestCase{
 		ProtoV6ProviderFactories: protoV6,
 		Steps: []resource.TestStep{{
 			Config: fmt.Sprintf("data %q \"all\" {}\n", clusterTypesType),
 			Check: resource.ComposeAggregateTestCheckFunc(
 				resource.TestCheckResourceAttr(clusterTypesAddr, "cluster_types.#", "8"),
 				resource.TestCheckResourceAttr(clusterTypesAddr, "cluster_types.0.id", "cpu-general"),
-				resource.TestCheckResourceAttr(clusterTypesAddr, "cluster_types.7.id", "gpu-training"),
+				resource.TestCheckResourceAttr(clusterTypesAddr, "cluster_types.7.id", accClusterType),
 			),
 		}},
 	})
@@ -260,10 +261,11 @@ func TestAccClusterTypesDataSourceReadsEveryPage(t *testing.T) {
 // The fake leaves out a type with no `available` version unless asked, so a
 // `draft` filter finds gpu-preview only if the read asks for it.
 func TestAccClusterTypesDataSourceFindsADraftType(t *testing.T) {
+	fakeOnly(t, "it reads the draft cluster type the fake seeds")
 	t.Parallel()
 	clusterTypesType := provider.ResourceName("cluster_types")
 	clusterTypesAddr := "data." + clusterTypesType + ".draft"
-	resource.Test(t, resource.TestCase{
+	accTest(t, resource.TestCase{
 		ProtoV6ProviderFactories: protoV6,
 		Steps: []resource.TestStep{{
 			Config: fmt.Sprintf("data %q \"draft\" {\n  status = \"draft\"\n}\n", clusterTypesType),
@@ -292,10 +294,10 @@ func TestAccClusterTypeDataSourceReadsATypeWithNoAvailableVersion(t *testing.T) 
 }
 
 data %q "training" {
-  id = "gpu-training"
+  id = "`+accClusterType+`"
 }
 `, clusterTypeDS, clusterTypeDS)
-	resource.Test(t, resource.TestCase{
+	accTest(t, resource.TestCase{
 		ProtoV6ProviderFactories: protoV6,
 		Steps: []resource.TestStep{
 			{
@@ -321,6 +323,7 @@ data %q "training" {
 // refusal at plan would also block `terraform destroy`, whose refresh plan
 // reads the data source, so the test applies the pair and destroys it.
 func TestAccClusterTypesDataSourceDraftBesideIncludeDeprecatedFalse(t *testing.T) {
+	fakeOnly(t, "it reads the draft cluster type the fake seeds")
 	t.Parallel()
 	clusterTypesType := provider.ResourceName("cluster_types")
 	clusterTypesAddr := "data." + clusterTypesType + ".draft"
@@ -333,7 +336,7 @@ resource "terraform_data" "pick" {
   input = length(%s.cluster_types)
 }
 `, clusterTypesType, clusterTypesAddr)
-	resource.Test(t, resource.TestCase{
+	accTest(t, resource.TestCase{
 		ProtoV6ProviderFactories: protoV6,
 		Steps: []resource.TestStep{
 			{

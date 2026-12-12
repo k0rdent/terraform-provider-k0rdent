@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"os"
 	"regexp"
 	"runtime"
 	"strings"
@@ -128,9 +129,15 @@ func readWebhookRow(id string) (webhookRow, error) {
 }
 
 // checkWebhookRow reads the subscription the state names from the fake's
-// store and hands it to check.
+// store and hands it to check. A real API reads back no signing secret and
+// serves no subscription by id, so in a real-API run it checks nothing and
+// says so.
 func checkWebhookRow(check func(webhookRow) error) resource.TestCheckFunc {
 	return func(s *terraform.State) error {
+		if realAPI {
+			fmt.Fprintln(os.Stderr, "acceptance: a webhook subscription's signing secret is only in the fake's store, so it wasn't checked")
+			return nil
+		}
 		rs, ok := s.RootModule().Resources[webhookAddr]
 		if !ok {
 			return fmt.Errorf("%s is not in state", webhookAddr)
@@ -196,7 +203,7 @@ func TestAccWebhookSubscription(t *testing.T) {
 	first, second, third := webhookSecret("first"), webhookSecret("second"), webhookSecret("third")
 	var id string
 
-	resource.Test(t, resource.TestCase{
+	accTest(t, resource.TestCase{
 		ProtoV6ProviderFactories: protoV6,
 		CheckDestroy:             checkWebhookGone,
 		Steps: []resource.TestStep{
@@ -213,6 +220,7 @@ func TestAccWebhookSubscription(t *testing.T) {
 					resource.TestCheckNoResourceAttr(webhookAddr, "secret_wo"),
 					resource.TestCheckResourceAttr(webhookAddr, "secret_version", "1"),
 					resource.TestCheckResourceAttr(webhookAddr, "is_active", "true"),
+					resource.TestCheckNoResourceAttr(webhookAddr, "disabled_at"),
 					resource.TestCheckResourceAttr(webhookAddr, "rotation_overlap", "true"),
 					resource.TestCheckResourceAttrSet(webhookAddr, "created_at"),
 					resource.TestCheckNoResourceAttr(webhookAddr, "rotated_at"),
@@ -306,7 +314,7 @@ func TestAccWebhookSubscriptionLetsGoOfItsSecret(t *testing.T) {
 	first, second := webhookSecret("held"), webhookSecret("later")
 	var id string
 
-	resource.Test(t, resource.TestCase{
+	accTest(t, resource.TestCase{
 		ProtoV6ProviderFactories: protoV6,
 		CheckDestroy:             checkWebhookGone,
 		Steps: []resource.TestStep{
@@ -363,6 +371,7 @@ func TestAccWebhookSubscriptionLetsGoOfItsSecret(t *testing.T) {
 // subscription and the same apply rotates it to the configured secret. The
 // subscription and its id are kept, and the plan after it is empty.
 func TestAccWebhookSubscriptionImportThenSecret(t *testing.T) {
+	fakeOnly(t, "it reads a webhook subscription's signing secret, which only the fake's store holds")
 	t.Parallel()
 	url := webhookURL("import-then-secret")
 	secret := webhookSecret("adopted")
@@ -396,7 +405,7 @@ import {
 }
 `, webhookType)
 
-	resource.Test(t, resource.TestCase{
+	accTest(t, resource.TestCase{
 		ProtoV6ProviderFactories: protoV6,
 		CheckDestroy:             checkWebhookGone,
 		Steps: []resource.TestStep{
@@ -474,7 +483,7 @@ func TestAccWebhookSubscriptionRefusesAtPlan(t *testing.T) {
 		},
 	} {
 		t.Run(name, func(t *testing.T) {
-			resource.Test(t, resource.TestCase{
+			accTest(t, resource.TestCase{
 				ProtoV6ProviderFactories: protoV6,
 				Steps: []resource.TestStep{{
 					Config:          c.config,
@@ -503,7 +512,7 @@ func TestAccWebhookSubscriptionVersionFromVariable(t *testing.T) {
 	}
 	var id string
 
-	resource.Test(t, resource.TestCase{
+	accTest(t, resource.TestCase{
 		ProtoV6ProviderFactories: protoV6,
 		CheckDestroy:             checkWebhookGone,
 		Steps: []resource.TestStep{
@@ -555,7 +564,7 @@ func TestAccWebhookSubscriptionVersionUnknownAtPlan(t *testing.T) {
 	}
 	var id string
 
-	resource.Test(t, resource.TestCase{
+	accTest(t, resource.TestCase{
 		ProtoV6ProviderFactories: protoV6,
 		CheckDestroy:             checkWebhookGone,
 		Steps: []resource.TestStep{
@@ -626,7 +635,7 @@ data %[2]q "all" {
 `, webhookDataType, webhooksDataType, webhookType)
 	one, byURL, all := "data."+webhookDataType+".one", "data."+webhooksDataType+".endpoint", "data."+webhooksDataType+".all"
 
-	resource.Test(t, resource.TestCase{
+	accTest(t, resource.TestCase{
 		ProtoV6ProviderFactories: protoV6,
 		CheckDestroy:             checkWebhookGone,
 		Steps: []resource.TestStep{{
@@ -638,6 +647,7 @@ data %[2]q "all" {
 				resource.TestCheckResourceAttr(one, "event_types.#", "1"),
 				resource.TestCheckResourceAttr(one, "secret_version", "1"),
 				resource.TestCheckResourceAttr(one, "is_active", "true"),
+				resource.TestCheckNoResourceAttr(one, "disabled_at"),
 				resource.TestCheckResourceAttr(one, "consecutive_failures", "0"),
 				resource.TestCheckNoResourceAttr(one, "failing_since"),
 				resource.TestCheckResourceAttr(byURL, "subscriptions.#", "1"),
@@ -682,7 +692,7 @@ data %[1]q "delivered" {
 	newest, failed := "data."+webhookDeliveriesDataType+".newest", "data."+webhookDeliveriesDataType+".failed"
 	delivered := "data." + webhookDeliveriesDataType + ".delivered"
 
-	resource.Test(t, resource.TestCase{
+	accTest(t, resource.TestCase{
 		ProtoV6ProviderFactories: protoV6,
 		CheckDestroy:             checkWebhookGone,
 		Steps: []resource.TestStep{
@@ -736,7 +746,7 @@ func TestAccWebhookSubscriptionDeletedOutsideTerraform(t *testing.T) {
 	t.Parallel()
 	config := webhookConfig(webhookURL("deleted-outside"), nil, 1, "")
 	vars := webhookVars(webhookSecret("outside"))
-	resource.Test(t, resource.TestCase{
+	accTest(t, resource.TestCase{
 		ProtoV6ProviderFactories: protoV6,
 		CheckDestroy:             checkWebhookGone,
 		Steps: []resource.TestStep{
@@ -820,12 +830,13 @@ func disableWebhookOutOfBand(id string) error {
 // refresh that reads it off replaces it, and the plan before, while it's on,
 // is empty. The apply leaves a new subscription, on, and nothing to plan.
 func TestAccWebhookSubscriptionTurnedOffIsReplaced(t *testing.T) {
+	fakeOnly(t, "it turns a webhook subscription off through the fake's harness")
 	t.Parallel()
 	config := webhookConfig(webhookURL("turned-off"), nil, 1, "")
 	vars := webhookVars(webhookSecret("turned-off"))
 	var id string
 
-	resource.Test(t, resource.TestCase{
+	accTest(t, resource.TestCase{
 		ProtoV6ProviderFactories: protoV6,
 		CheckDestroy:             checkWebhookGone,
 		Steps: []resource.TestStep{
@@ -866,6 +877,7 @@ func TestAccWebhookSubscriptionTurnedOffIsReplaced(t *testing.T) {
 // it, and the plan after is empty. A subscription whose configuration has no
 // secret can't be replaced into a working one, so its plan only warns.
 func TestAccWebhookSubscriptionTurnedOffPlanWarns(t *testing.T) {
+	fakeOnly(t, "it turns a webhook subscription off through the fake's harness")
 	t.Parallel()
 	if runtime.GOOS == "windows" {
 		skipTest(t, "the CLI sequence runs on unix")
@@ -941,6 +953,25 @@ func TestAccWebhookSubscriptionTurnedOffPlanWarns(t *testing.T) {
 	out, _ = c.run("plan", "-detailed-exitcode")
 	mustSay(t, "the plan with no secret", out, "No changes.", "Warning: The platform turned this subscription off",
 		"deliveries to your `url` kept failing", "this configuration sets no `secret_wo`, so nothing is planned")
+	// A refresh records when the platform turned it off, and so does an
+	// import of the subscription turned off.
+	if out, ok = c.run("apply", "-refresh-only", "-auto-approve"); !ok {
+		t.Fatalf("the refresh failed:\n%s", out)
+	}
+	disabledAt := regexp.MustCompile(`disabled_at\s+=\s+"20\d\d-`)
+	if shown, _ := c.run("state", "show", addr); !disabledAt.MatchString(shown) {
+		t.Errorf("state doesn't say when the subscription was turned off:\n%s", shown)
+	}
+	c.must("state", "rm", addr)
+	if out, ok = c.run("import", addr, second); !ok {
+		t.Fatalf("the import of the subscription turned off failed:\n%s", out)
+	}
+	if shown, _ := c.run("state", "show", addr); !disabledAt.MatchString(shown) {
+		t.Errorf("the import doesn't say when the subscription was turned off:\n%s", shown)
+	}
+	// The plan from what the import read keeps it.
+	out, _ = c.run("plan", "-refresh=false", "-detailed-exitcode")
+	mustSay(t, "the plan after the import", out, "No changes.")
 }
 
 var uuidPattern = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)

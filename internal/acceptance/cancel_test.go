@@ -39,7 +39,7 @@ func checkFakeStateNow(t *testing.T, name, want string) {
 // checkFakeState reads the cluster from the fake, bypassing the provider.
 func checkFakeState(name, want string) resource.TestCheckFunc {
 	return func(*terraform.State) error {
-		status, body, err := readFake("/v1/regions/us-texas-1/projects/demo/compute/clusters/" + name)
+		status, body, err := readFake("/v1/regions/" + accRegion + "/projects/" + accProject + "/compute/clusters/" + name)
 		if err != nil {
 			return err
 		}
@@ -67,7 +67,7 @@ func checkFakeState(name, want string) resource.TestCheckFunc {
 func TestAccDestroyCancelsACreateThatNeverSettled(t *testing.T) {
 	t.Parallel()
 	const name = "acc-cancel"
-	resource.Test(t, resource.TestCase{
+	accTest(t, resource.TestCase{
 		ProtoV6ProviderFactories: protoV6,
 		CheckDestroy:             checkGone(clusterType, clusterPath),
 		Steps: []resource.TestStep{

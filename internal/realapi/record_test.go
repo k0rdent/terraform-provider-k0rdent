@@ -1,0 +1,349 @@
+package realapi
+
+import (
+	"bytes"
+	"encoding/json"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"slices"
+	"strings"
+	"testing"
+)
+
+// treeFiles is a throwaway tree shaped like this repository, for what the
+// record's hashes cover.
+var treeFiles = map[string]string{
+	"ci/real-api/api-version":               "v1.3.0-rc.5\n",
+	"ci/fake-drift-accepted.json":           "[]\n",
+	"ci/real-api/lifecycle/main.tf":         "# lifecycle\n",
+	"internal/tools/fakeapi/main.go":        "package main\n",
+	"internal/tools/fakedrift/main.go":      "package main\n",
+	"internal/tools/realapi/main.go":        "package main\n",
+	"internal/realapi/check.go":             "package realapi\n",
+	"internal/realapi/cli.go":               "package realapi\n",
+	"internal/realapi/hardware.go":          "package realapi\n",
+	"internal/realapi/record.go":            "package realapi\n",
+	"internal/realapi/stack.go":             "package realapi\n",
+	"internal/realapi/tf.go":                "package realapi\n",
+	"internal/realapi/live.go":              "package realapi\n",
+	"internal/repocheck/check.go":           "package repocheck\n",
+	"internal/walkthrough/walkthrough.go":   "package walkthrough\n",
+	"examples/live/main.tf":                 "# live\n",
+	"examples/walkthrough/look/main.tf":     "# look\n",
+	"main.go":                               "package main\n",
+	"go.mod":                                "module example.com/p\n",
+	"go.sum":                                "",
+	"internal/k0rdent/client.go":            "package k0rdent\n",
+	"internal/provider/resource.go":         "package provider\n",
+	"internal/provider/resource_test.go":    "package provider\n",
+	"internal/acceptance/lifecycle_test.go": "package acceptance\n",
+}
+
+func newTree(t *testing.T) string {
+	t.Helper()
+	repo := t.TempDir()
+	paths, err := os.ReadFile("../../" + pathsFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	files := map[string]string{pathsFile: string(paths)}
+	for k, v := range treeFiles {
+		files[k] = v
+	}
+	for name, body := range files {
+		write(t, filepath.Join(repo, name), body)
+	}
+	gitIn(t, repo, "init", "-q")
+	gitIn(t, repo, "add", "-A")
+	return repo
+}
+
+func write(t *testing.T, path, body string) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func appendTo(t *testing.T, path, s string) {
+	t.Helper()
+	b, err := os.ReadFile(path) //nolint:gosec // a test's own tree
+	if err != nil {
+		t.Fatal(err)
+	}
+	write(t, path, string(b)+s)
+}
+
+func gitIn(t *testing.T, dir string, args ...string) {
+	t.Helper()
+	if out, err := exec.Command("git", append([]string{"-C", dir}, args...)...).CombinedOutput(); err != nil { //nolint:gosec // a test's own repository
+		t.Fatalf("git %s: %v: %s", strings.Join(args, " "), err, out)
+	}
+}
+
+// record writes tree's record as a run that ended with step would, against
+// api, with the gaps and the hashing named.
+func record(t *testing.T, tree, api, step string, hashing int, gaps ...string) {
+	t.Helper()
+	r := Record{Hashing: hashing, Lists: map[string]string{}, APIVersion: api, Ran: "2026-11-03T00:00:00Z",
+		Steps: orderedSteps{{"fake drift", step}, {"live", "PASS"}}, LandscapeGaps: append([]string{}, gaps...)}
+	h, err := treeHashes(tree, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.Fake, r.Code, r.Lists["fake"], r.Lists["code"] = h.fake, h.code, h.fakeList, h.codeList
+	if err := writeJSON(filepath.Join(tree, recordFile), r); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// verify runs the pull request's or the release's check of tree, and returns
+// what it printed and its error.
+func verify(tree string, release bool) (string, error) {
+	var out bytes.Buffer
+	err := CheckRecord(tree, release, &out)
+	if err != nil {
+		out.WriteString(err.Error())
+	}
+	return out.String(), err
+}
+
+func passes(t *testing.T, what, tree string, release bool, says ...string) {
+	t.Helper()
+	out, err := verify(tree, release)
+	if err != nil {
+		t.Fatalf("%s: %v", what, err)
+	}
+	for _, s := range says {
+		if !strings.Contains(out, s) {
+			t.Errorf("%s: no %q in\n%s", what, s, out)
+		}
+	}
+}
+
+func failsWith(t *testing.T, what, tree string, release bool, want string, not ...string) {
+	t.Helper()
+	out, err := verify(tree, release)
+	if err == nil || !strings.Contains(out, want) {
+		t.Errorf("%s: want a failure saying %q, got %v:\n%s", what, want, err, out)
+	}
+	for _, n := range not {
+		if strings.Contains(out, n) {
+			t.Errorf("%s: blamed on %q:\n%s", what, n, out)
+		}
+	}
+}
+
+func hwRecord(t *testing.T, tree string, r HardwareRecord) {
+	t.Helper()
+	if err := writeJSON(filepath.Join(tree, hwRecordFile), r); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// The record check passes a record that names the tree's fake hash and API
+// version, and a change to the provider or to tests alone, and fails on a
+// change to the fake, a new API version, a step that didn't pass and a
+// missing record. A release is held to the code hash too.
+func TestCheckRecord(t *testing.T) {
+	t.Parallel()
+	repo := newTree(t)
+	record(t, repo, "v1.3.0-rc.5", "PASS", Hashing)
+	passes(t, "a matching record", repo, false)
+	passes(t, "a matching record, for a release", repo, true)
+
+	record(t, repo, "v1.3.0-rc.5", "PASS", Hashing, "subnet-cidr", "no-file-store")
+	passes(t, "a record with landscape gaps", repo, false, "without: subnet-cidr, no-file-store")
+	passes(t, "a release with kind gaps and no hardware record", repo, true,
+		"hardware record: none", "kind only, no hardware for: k0rdent_file_store, k0rdent_subnet\n")
+
+	code, err := TreeHash("code", repo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hw := HardwareRecord{Landscape: "lab-a", APIVersion: "v1.3.0-rc.5", APIVersionSource: "stated by the runner", Code: code,
+		Covered: []string{"k0rdent_kubernetes_cluster", "k0rdent_file_store"}, Ran: "2026-11-03T00:00:00Z"}
+	hwRecord(t, repo, hw)
+	passes(t, "a release with a hardware record", repo, true,
+		"hardware record: API v1.3.0-rc.5 (stated by the runner) on lab-a, run 2026-11-03T00:00:00Z, covers this release",
+		"kind only, no hardware for: k0rdent_subnet\n")
+	hw.Code, hw.Covered = "other-code", []string{"k0rdent_kubernetes_cluster", "k0rdent_file_store", "k0rdent_subnet"}
+	hwRecord(t, repo, hw)
+	passes(t, "a release with a hardware record for other code", repo, true,
+		"ran other code than this release", "kind only, no hardware for: k0rdent_file_store, k0rdent_subnet\n")
+	hw.Code, hw.Covered, hw.Ran = code, []string{"k0rdent_file_store", "k0rdent_instance_group"}, "2026-11-04T00:00:00Z"
+	hw.Runs = []HardwareRun{{ID: "rapi-hw-1", Ran: "2026-11-03T00:00:00Z", Covered: []string{"k0rdent_file_store"}},
+		{ID: "rapi-hw-2", Ran: "2026-11-04T00:00:00Z", Covered: []string{"k0rdent_instance_group"}}}
+	hwRecord(t, repo, hw)
+	passes(t, "a release with a merged hardware record", repo, true,
+		"runs rapi-hw-1, rapi-hw-2, covers this release: k0rdent_file_store, k0rdent_instance_group")
+	// A record with runs but no covered list still names what they cover together.
+	hw.Covered = nil
+	hwRecord(t, repo, hw)
+	passes(t, "a release whose merged record has no covered list", repo, true, "covers this release: k0rdent_file_store, k0rdent_instance_group")
+	if err := os.Remove(filepath.Join(repo, hwRecordFile)); err != nil {
+		t.Fatal(err)
+	}
+
+	record(t, repo, "v1.3.0-rc.5", "PASS", Hashing)
+	appendTo(t, filepath.Join(repo, "internal/provider/resource_test.go"), "// more\n")
+	appendTo(t, filepath.Join(repo, "internal/acceptance/lifecycle_test.go"), "// more\n")
+	passes(t, "a change to tests alone", repo, false)
+	passes(t, "a change to tests alone, for a release", repo, true)
+
+	appendTo(t, filepath.Join(repo, "internal/provider/resource.go"), "// more\n")
+	passes(t, "a change to the provider alone", repo, false)
+	failsWith(t, "a change to the provider, for a release", repo, true, "this release has code the last run did not")
+	appendTo(t, filepath.Join(repo, "internal/walkthrough/walkthrough.go"), "// more\n")
+	passes(t, "a change to the walkthrough fill alone", repo, false)
+	record(t, repo, "v1.3.0-rc.5", "PASS", Hashing)
+
+	for _, f := range []string{"internal/tools/fakeapi/main.go", "internal/k0rdent/client.go", "ci/fake-drift-accepted.json", "internal/realapi/check.go", "internal/tools/realapi/main.go"} {
+		saved, err := os.ReadFile(filepath.Join(repo, f)) //nolint:gosec // a test's own tree
+		if err != nil {
+			t.Fatal(err)
+		}
+		appendTo(t, filepath.Join(repo, f), " \n")
+		failsWith(t, "a change to "+f, repo, false, "the fake, the API client or the real-API check changed")
+		write(t, filepath.Join(repo, f), string(saved))
+	}
+	passes(t, "the record again, once the fake is back", repo, false)
+
+	write(t, filepath.Join(repo, apiVersionFile), "v1.3.0-rc.6\n")
+	failsWith(t, "a new API version", repo, false, "the last run was against API v1.3.0-rc.5")
+	write(t, filepath.Join(repo, apiVersionFile), "v1.3.0-rc.5\n")
+	record(t, repo, "v1.3.0-rc.5", "FAIL", Hashing)
+	failsWith(t, "a failed step", repo, false, "steps that did not pass: fake drift")
+	if err := os.Remove(filepath.Join(repo, recordFile)); err != nil {
+		t.Fatal(err)
+	}
+	failsWith(t, "no record", repo, false, "no ci/real-api/record.json")
+}
+
+// A release tree is hashed by its own ci/real-api/paths, and a change to the
+// lists or to the hashing says so plainly rather than blaming the code. An
+// entry has to be one path that matches a file.
+func TestCheckRecordReadsTheTreesOwnLists(t *testing.T) {
+	t.Parallel()
+	tagged := newTree(t)
+	appendTo(t, filepath.Join(tagged, pathsFile), "code scripts/extra.sh\n")
+	write(t, filepath.Join(tagged, "scripts/extra.sh"), "echo extra\n")
+	record(t, tagged, "v1.3.0-rc.5", "PASS", Hashing)
+	passes(t, "a release tree with lists of its own", tagged, true)
+	appendTo(t, filepath.Join(tagged, "scripts/extra.sh"), "echo more\n")
+	failsWith(t, "a change to a file only the release tree's list covers", tagged, true, "this release has code the last run did not")
+	record(t, tagged, "v1.3.0-rc.5", "PASS", Hashing)
+	appendTo(t, filepath.Join(tagged, pathsFile), "code examples\n")
+	failsWith(t, "a release tree whose code list changed", tagged, true, "the paths the code hash covers, in ci/real-api/paths, changed", "has code the last run did not")
+	appendTo(t, filepath.Join(tagged, pathsFile), "fake examples\n")
+	failsWith(t, "a release tree whose fake list changed", tagged, true, "the paths the fake hash covers, in ci/real-api/paths, changed")
+	record(t, tagged, "v1.3.0-rc.5", "PASS", 0)
+	failsWith(t, "a record hashed another way", tagged, true, "version 0 of the hashing", "has code the last run did not")
+	if err := os.Remove(filepath.Join(tagged, pathsFile)); err != nil {
+		t.Fatal(err)
+	}
+	failsWith(t, "a release tree with no ci/real-api/paths", tagged, true, "has no ci/real-api/paths")
+
+	repo := newTree(t)
+	saved, err := os.ReadFile(filepath.Join(repo, pathsFile)) //nolint:gosec // a test's own tree
+	if err != nil {
+		t.Fatal(err)
+	}
+	record(t, repo, "v1.3.0-rc.5", "PASS", Hashing)
+	for entry, want := range map[string]string{
+		"code examples/live # make live":   "has a # or a space in its path",
+		"code examples/live examples/walk": "has a # or a space in its path",
+		"code examples/livee":              "matches no file",
+		"skip internal/acceptanc":          "matches no file",
+		"fake":                             "the fake line names no path",
+		"fakes internal":                   "a line starts with fakes, want fake, code or skip",
+	} {
+		write(t, filepath.Join(repo, pathsFile), string(saved)+entry+"\n")
+		failsWith(t, "the paths entry "+entry, repo, true, want)
+		failsWith(t, "the paths entry "+entry+", for a pull request", repo, false, want)
+	}
+	write(t, filepath.Join(repo, pathsFile), string(saved))
+	passes(t, "the paths file again, once each entry matches", repo, true)
+}
+
+// A fixed tree's hashes stay what they were for this Hashing, so a change to
+// how a hash is made can't land without a bump. They're the hashes the shell
+// check made for the same tree.
+func TestTheHashingIsPinned(t *testing.T) {
+	t.Parallel()
+	tree := t.TempDir()
+	write(t, filepath.Join(tree, pathsFile), "fake a.txt\nfake ci/real-api/paths\ncode b\nskip b/x_test.go\n")
+	write(t, filepath.Join(tree, "a.txt"), "a\n")
+	write(t, filepath.Join(tree, "b/c.go"), "c\n")
+	write(t, filepath.Join(tree, "b/x_test.go"), "t\n")
+	gitIn(t, tree, "init", "-q")
+	var got []string
+	for _, h := range []string{"fake", "code"} {
+		hash, err := TreeHash(h, tree)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got = append(got, hash)
+	}
+	for _, h := range []string{"fake", "code"} {
+		list, err := ListHash(h, tree)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got = append(got, list)
+	}
+	pinned := map[int]string{1: "c7f8c54ceb695a3b9641b9aece3ab668d48da527 3e0ea2d0ead96d125178acf6538783c0141da67d 7a788afd4940282591e6e7f0234ab7151234835b f99afcc51ffee5e2dc206960c5e8867943ae6261"}
+	want, ok := pinned[Hashing]
+	if !ok {
+		t.Fatalf("Hashing is %d, and this test has no hashes pinned for it. Add: %d: %q", Hashing, Hashing, strings.Join(got, " "))
+	}
+	if strings.Join(got, " ") != want {
+		t.Fatalf("the hashes of a fixed tree changed, and Hashing is still %d: got %s, want %s. Every committed record on every branch would stop matching, blamed on the code. Bump Hashing, and pin the new hashes here under it", Hashing, strings.Join(got, " "), want)
+	}
+}
+
+// A record round-trips with its steps in order, so a failure names them in
+// the order the run wrote them.
+func TestRecordKeepsItsStepOrder(t *testing.T) {
+	t.Parallel()
+	var r Record
+	if err := json.Unmarshal([]byte(`{"steps": {"live": "FAIL", "fake drift": "FAIL"}}`), &r); err != nil {
+		t.Fatal(err)
+	}
+	if got := r.Steps; len(got) != 2 || got[0][0] != "live" || got[1][0] != "fake drift" {
+		t.Errorf("steps %q, want live then fake drift", got)
+	}
+}
+
+// codeOnly are the files of this package the fake hash leaves to the code
+// hash: make live and make live-storage, which a pull request isn't held to,
+// only a release. Every other file is the check itself.
+var codeOnly = []string{"live.go", "storage.go"}
+
+// Every file of the check is in the fake hash, so a new one can't land in
+// the code hash alone by default.
+func TestEveryFileOfTheCheckIsHashed(t *testing.T) {
+	t.Parallel()
+	l, err := readPathLists("../..")
+	if err != nil {
+		t.Fatal(err)
+	}
+	files, err := filepath.Glob("*.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, f := range files {
+		listed := slices.Contains(l.fake, "internal/realapi/"+f)
+		switch {
+		case strings.HasSuffix(f, "_test.go"):
+		case slices.Contains(codeOnly, f) && listed:
+			t.Errorf("%s is make live's or make live-storage's, and %s puts it in the fake hash", f, pathsFile)
+		case !slices.Contains(codeOnly, f) && !listed:
+			t.Errorf("%s is part of the check, and %s doesn't put it in the fake hash. Add \"fake internal/realapi/%s\"", f, pathsFile, f)
+		}
+	}
+}

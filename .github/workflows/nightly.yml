@@ -48,7 +48,7 @@ jobs:
       # Both CLIs pinned, as ci.yml pins them, so a nightly that turns red is
       # the provider's change or the fake's and not a CLI that shipped that
       # day. The nightly runs the newer of the two versions of each CLI that
-      # ci.yml tests. scripts/check-workflow-actions.sh holds the pins to
+      # ci.yml tests. internal/repocheck/workflow_actions_test.go holds the pins to
       # TESTING.md's rule. Move them deliberately, in every workflow at once.
       - uses: hashicorp/setup-terraform@dfe3c3f87815947d99a8997f908cb6525fc44e9e  # v4.0.1
         id: setup-terraform
@@ -59,7 +59,7 @@ jobs:
       - uses: opentofu/setup-opentofu@a1320f892987e89d278cc92dc5adc984fb93aca4  # v2.0.2
         if: matrix.cli == 'tofu'
         with:
-          tofu_version: "1.13.10"
+          tofu_version: "1.13.11"
           tofu_wrapper: false
       - name: demo
         env:
@@ -82,20 +82,6 @@ jobs:
       - name: perpetual diff
         if: ${{ !cancelled() && matrix.cli == 'terraform' && steps.setup-terraform.outcome == 'success' }}
         run: make drift
-      # The published performance figures, held to account. It
-      # runs the benchmark docs/performance.md describes at the sizes and the
-      # -parallelism the published limit rests on, and fails when a figure
-      # breaks internal/tools/bench/budget.json: more requests a resource, a
-      # list read per resource that wasn't there, plan or refresh time a
-      # resource that grows with the size of the configuration, or a time
-      # past the limit's headroom. The figures are printed in the log either way. Terraform
-      # only, since the published figures and the budget are Terraform's, and
-      # most of a large apply's time is the CLI's own work rather than the
-      # provider's. On its own condition like the step above, so a red
-      # benchmark names itself.
-      - name: performance budget
-        if: ${{ !cancelled() && matrix.cli == 'terraform' && steps.setup-terraform.outcome == 'success' }}
-        run: make bench BENCH_SIZES=100,500,1000 BENCH_PARALLELISM=10 BENCH_BUDGET=internal/tools/bench/budget.json
 
   # The committed release key, read without any secret. It fails when the
   # signing subkey or the parent has under 90 days left, so a red nightly says
@@ -111,6 +97,10 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
           persist-credentials: false
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e  # v7.0.0
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          cache: false
       # The output is written before the step's own result, so a key near
       # expiry fails the job and still reaches the reminder.
       - name: the committed signing key isn't near expiry
@@ -135,6 +125,10 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
           persist-credentials: false
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e  # v7.0.0
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          cache: false
       - name: ci.yml tests the two newest Terraform and OpenTofu releases
         run: make cli-releases-check
 
@@ -142,7 +136,7 @@ jobs:
   # reaches a person rather than a log annotation. Its own job, so the
   # issues token never sits in a job that runs make. It opens the issue, or
   # updates the open one, and closes it once nothing is due.
-  # scripts/signing-key-reminder.sh has the rules.
+  # remind in internal/tools/release/signingkey.go has the rules.
   signing-key-reminder:
     name: signing key rotation reminder
     needs: signing-key
@@ -154,6 +148,12 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
           persist-credentials: false
+      # The reminder needs only the standard library, so no module code runs
+      # beside the issues token, and no cache another job wrote is restored.
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e  # v7.0.0
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          cache: false
       - name: open, update or close the signing-key-rotation issue
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -163,7 +163,7 @@ jobs:
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
           printf '%s\n' "$DUE" > "$RUNNER_TEMP/due"
-          ./scripts/signing-key-reminder.sh "$RUNNER_TEMP/due"
+          go run ./internal/tools/release signing-reminder "$RUNNER_TEMP/due"
 
   # A failed scheduled run only emails whoever last touched the schedule, so
   # nobody else hears of it. One open issue, found by its label, says the

@@ -16,6 +16,9 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
+env:
+  GO_VERSION: "1.26.12"
+
 jobs:
   pr-text:
     name: pull request text
@@ -28,11 +31,15 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e  # v7.0.0
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          cache: false
       # Anyone can open a pull request here and choose its title, so the text
       # comes from the event file and is never pasted into the script.
       - name: no text that isn't for a public repository
         run: |
           jq -r '.pull_request.title' "$GITHUB_EVENT_PATH" > "$RUNNER_TEMP/title"
           jq -r '.pull_request.body // ""' "$GITHUB_EVENT_PATH" > "$RUNNER_TEMP/body"
-          ./scripts/check-public-text.sh --commits HEAD^1..HEAD^2 \
+          go run ./internal/tools/publictext --commits HEAD^1..HEAD^2 \
             --text title "$RUNNER_TEMP/title" --text body "$RUNNER_TEMP/body"

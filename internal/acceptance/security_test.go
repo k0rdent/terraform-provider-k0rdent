@@ -68,7 +68,7 @@ resource %q "test" {
 func TestAccSecurityGroup(t *testing.T) {
 	t.Parallel()
 	const name = "acc-filter"
-	resource.Test(t, resource.TestCase{
+	accTest(t, resource.TestCase{
 		ProtoV6ProviderFactories: protoV6,
 		CheckDestroy:             checkGone(securityGroupType, securityGroupPath),
 		Steps: []resource.TestStep{
@@ -100,7 +100,7 @@ func TestAccSecurityGroup(t *testing.T) {
 				Config:            securityGroupConfig(name, true),
 				ResourceName:      securityGroupAddr,
 				ImportState:       true,
-				ImportStateId:     "us-texas-1/demo/" + name,
+				ImportStateId:     accRegion + "/" + accProject + "/" + name,
 				ImportStateVerify: true,
 			},
 		},
@@ -124,7 +124,7 @@ resource %q "test" {
 }
 `, securityGroupType)
 
-	resource.Test(t, resource.TestCase{
+	accTest(t, resource.TestCase{
 		ProtoV6ProviderFactories: protoV6,
 		Steps: []resource.TestStep{{
 			Config:      config,
@@ -201,7 +201,7 @@ resource %q "test" {
 }
 `, securityGroupType, body)
 
-			resource.Test(t, resource.TestCase{
+			accTest(t, resource.TestCase{
 				ProtoV6ProviderFactories: protoV6,
 				Steps: []resource.TestStep{{
 					Config:      config,
@@ -217,16 +217,16 @@ func TestAccTenantQuota(t *testing.T) {
 	t.Parallel()
 	config := fmt.Sprintf(`
 data %q "org" {
-  organization_id = "org-demo"
+  organization_id = %q
 }
 
 data %q "team" {
-  organization_id = "org-demo"
-  project_id      = "demo"
+  organization_id = %q
+  project_id      = %q
 }
-`, quotaType, projectQuotaType)
+`, quotaType, accOrg, projectQuotaType, accOrg, accProject)
 
-	resource.Test(t, resource.TestCase{
+	accTest(t, resource.TestCase{
 		ProtoV6ProviderFactories: protoV6,
 		Steps: []resource.TestStep{{
 			Config: config,
@@ -259,7 +259,7 @@ func TestAccSecurityGroupClearsMetadata(t *testing.T) {
   description  = "temporary"`, 1)
 	bare := strings.Replace(strings.Replace(securityGroupConfig(name, false),
 		`  display_name = "acceptance"`+"\n", "", 1), `  tags         = { team = "ml" }`+"\n", "", 1)
-	resource.Test(t, resource.TestCase{
+	accTest(t, resource.TestCase{
 		ProtoV6ProviderFactories: protoV6,
 		CheckDestroy:             checkGone(securityGroupType, securityGroupPath),
 		Steps: []resource.TestStep{
@@ -282,7 +282,7 @@ func TestAccSecurityGroupKeepsPortSpelling(t *testing.T) {
 	t.Parallel()
 	config := strings.Replace(securityGroupConfig("acc-sg-ports", false),
 		`destination_port_range = "22"`, `destination_port_range = "22-22"`, 1)
-	resource.Test(t, resource.TestCase{
+	accTest(t, resource.TestCase{
 		ProtoV6ProviderFactories: protoV6,
 		CheckDestroy:             checkGone(securityGroupType, securityGroupPath),
 		Steps: []resource.TestStep{
@@ -324,7 +324,7 @@ resource %q "test" {
 
 func TestAccSecurityGroupDynamicRulesFromAVariable(t *testing.T) {
 	t.Parallel()
-	resource.Test(t, resource.TestCase{
+	accTest(t, resource.TestCase{
 		ProtoV6ProviderFactories: protoV6,
 		CheckDestroy:             checkGone(securityGroupType, securityGroupPath),
 		Steps: []resource.TestStep{
@@ -339,7 +339,7 @@ func TestAccSecurityGroupDynamicRulesFromAVariable(t *testing.T) {
 
 func TestAccSecurityGroupDynamicRulesStillRejectPortsOnICMP(t *testing.T) {
 	t.Parallel()
-	resource.Test(t, resource.TestCase{
+	accTest(t, resource.TestCase{
 		ProtoV6ProviderFactories: protoV6,
 		Steps: []resource.TestStep{{
 			Config:      dynamicIngressConfig("acc-dynamic-icmp", "icmp", "22"),
