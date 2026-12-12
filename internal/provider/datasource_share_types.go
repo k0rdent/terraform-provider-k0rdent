@@ -31,10 +31,6 @@ func newShareTypeDataSource() datasource.DataSource  { return &shareTypeDataSour
 type shareTypesDataSource struct{ meta *Meta }
 type shareTypeDataSource struct{ meta *Meta }
 
-// Read-only: the classes are the operator's, and the contract exposes no
-// create, update or delete for them at any visibility. `capabilities` is an
-// open map because the key set is not fixed and a client must ignore what it
-// does not recognise, so named attributes would go stale on the next class.
 type shareTypeEntryModel struct {
 	ID             types.String `tfsdk:"id"`
 	DisplayName    types.String `tfsdk:"display_name"`
@@ -112,7 +108,6 @@ func (d *shareTypesDataSource) Schema(_ context.Context, _ datasource.SchemaRequ
 			nameRegion:           dataSourceRegionAttribute(),
 			nameDisplayNameRegex: displayNameRegexAttribute("classes"),
 			nameState:            stateFilterAttribute("classes", nameState, shareTypeStatesFilter, false),
-			// A List because a catalog has to be indexable and a Set is not.
 			"share_types": schema.ListNestedAttribute{
 				Computed: true,
 				MarkdownDescription: "The classes. Sorted by `id`.\n\n" +
@@ -153,7 +148,6 @@ func (d *shareTypesDataSource) Read(ctx context.Context, req datasource.ReadRequ
 		return
 	}
 
-	// See ADR 0006.
 	sort.SliceStable(shareTypes, func(i, j int) bool {
 		return deref(shareTypes[i].Id) < deref(shareTypes[j].Id)
 	})
@@ -189,27 +183,13 @@ func (d *shareTypesDataSource) Read(ctx context.Context, req datasource.ReadRequ
 	resp.Diagnostics.Append(resp.State.Set(ctx, &data)...)
 }
 
-// listShareTypes walks every page.
-//
-// It keeps the deprecated cursor, though `listShareTypes` documents `offset`,
-// `limit` and `includeTotal` too and still answers the cursor. On the offset
-// style a page can hold fewer than `limit` classes before the end, since a
-// class whose stored record can't be read is left out of its page while still
-// counted. So the contract says to step `offset` by `limit` and stop at
-// `totalCount`. The shared offset pager steps by the rows it got, which would
-// read rows twice after a short page, and its count check would never settle
-// on a class that's counted but never served. The cursor has neither problem.
 func listShareTypes(ctx context.Context, meta *Meta, region string) ([]k0rdent.ShareType, diag.Diagnostics) {
 	var diags diag.Diagnostics
 	shareTypes, _ := listByToken(&diags, "storage share types", func(token *string, size *int) (page[k0rdent.ShareType], error) {
 		got, err := meta.Client.ListShareTypesWithResponse(ctx, region, &k0rdent.ListShareTypesParams{PageToken: token, PageSize: size})
-		if err != nil {
-			return page[k0rdent.ShareType]{}, err
-		}
-		if got.JSON200 == nil {
-			return page[k0rdent.ShareType]{}, unreadPage(got.HTTPResponse, got.Body)
-		}
-		return page[k0rdent.ShareType]{items: rowsOf(got.JSON200.ShareTypes), next: got.JSON200.NextPageToken}, nil
+		return listPageFromResponse(got, err, func(payload *k0rdent.ShareTypePage) page[k0rdent.ShareType] {
+			return page[k0rdent.ShareType]{items: rowsOf(payload.ShareTypes), next: payload.NextPageToken}
+		})
 	})
 	return shareTypes, diags
 }
@@ -261,9 +241,6 @@ func (d *shareTypeDataSource) Read(ctx context.Context, req datasource.ReadReque
 		return
 	}
 	if isNotFound(got.HTTPResponse, got.Body) {
-		// Local: an error, not an empty result. The store about to be planned
-		// against it has no class to provision from, and the platform refuses
-		// an unknown class rather than substituting one.
 		resp.Diagnostics.AddError(
 			"No such storage share type",
 			fmt.Sprintf("No share type %q in region %q. Classes are operator-authored and differ "+
@@ -288,14 +265,6 @@ func (d *shareTypeDataSource) Read(ctx context.Context, req datasource.ReadReque
 	resp.Diagnostics.Append(resp.State.Set(ctx, &data)...)
 }
 
-// shareTypeEntryFrom maps one share type onto the model.
-//
-// `capabilities` is copied whole, so a key added upstream appears in state on
-// the next refresh with no change here. The contract keeps vendor names, model
-// numbers and array identifiers out of it and tells clients to ignore keys they
-// do not recognise, so dropping unknown keys would discard what the map is for.
-//
-// If that guarantee is ever relaxed upstream, this is the line to revisit.
 func shareTypeEntryFrom(ctx context.Context, st k0rdent.ShareType) (shareTypeEntryModel, diag.Diagnostics) {
 	capabilities, diags := stringMapOrNull(ctx, st.Capabilities)
 

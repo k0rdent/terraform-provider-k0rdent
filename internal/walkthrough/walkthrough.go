@@ -1,7 +1,3 @@
-// Package walkthrough is what a reader fills into examples/walkthrough, shared
-// by the acceptance tests that run it against the fake and by the real-API
-// check, which runs it against a landscape: the values a reader picks from
-// look/'s output, and each directory's terraform.tfvars filled in with them.
 package walkthrough
 
 import (
@@ -15,11 +11,6 @@ import (
 	"strings"
 )
 
-// Tfvars is what a reader fills into a walkthrough directory's
-// terraform.tfvars: each value where the file names it, the switches in its
-// build block, all on for Everything and then as Build says, and each
-// optional setting uncommented. OnlyBuild turns every switch Build doesn't
-// name off.
 type Tfvars struct {
 	Values, Settings      map[string]any
 	Everything, OnlyBuild bool
@@ -31,9 +22,6 @@ var (
 	tfvarsSwitch = regexp.MustCompile(`^(\s+)([a-z_]+)(\s*=\s*)(true|false)\b *`)
 )
 
-// Into fills in shipped, the terraform.tfvars of directory name. A value it
-// leaves empty that f doesn't fill fails, naming it, so a new variable can't
-// go unfilled, and so does a switch Build names that the file doesn't have.
 func (f Tfvars) Into(name, shipped string) (string, error) {
 	var out, missing, empty []string
 	build, inBuild := maps.Clone(f.Build), false
@@ -51,18 +39,7 @@ func (f Tfvars) Into(name, shipped string) (string, error) {
 		case m != nil && slices.Contains([]string{`""`, "[]", "{}"}, m[2]):
 			missing = append(missing, m[1])
 		}
-		switch s := tfvarsSwitch.FindStringSubmatch(line); {
-		case strings.HasPrefix(line, "build = {"):
-			inBuild = true
-		case strings.HasPrefix(line, "}"):
-			inBuild = false
-		case inBuild && s != nil:
-			on, named := build[s[2]]
-			delete(build, s[2])
-			if named || f.Everything || f.OnlyBuild {
-				line = fmt.Sprintf("%s%s%s%-5t %s", s[1], s[2], s[3], on || (!named && !f.OnlyBuild), line[len(s[0]):])
-			}
-		}
+		line, inBuild = f.buildLine(line, build, inBuild)
 		out = append(out, line)
 	}
 	for _, k := range slices.Sorted(maps.Keys(f.Settings)) {
@@ -83,8 +60,27 @@ func (f Tfvars) Into(name, shipped string) (string, error) {
 	return strings.Join(out, "\n") + "\n", nil
 }
 
-// Fill writes dir's terraform.tfvars as the reader fills it in. A directory
-// without one takes nothing.
+func (f Tfvars) buildLine(line string, build map[string]bool, inBuild bool) (string, bool) {
+	switch {
+	case strings.HasPrefix(line, "build = {"):
+		return line, true
+	case strings.HasPrefix(line, "}"):
+		return line, false
+	case !inBuild:
+		return line, false
+	}
+	match := tfvarsSwitch.FindStringSubmatch(line)
+	if match == nil {
+		return line, true
+	}
+	on, named := build[match[2]]
+	delete(build, match[2])
+	if named || f.Everything || f.OnlyBuild {
+		line = fmt.Sprintf("%s%s%s%-5t %s", match[1], match[2], match[3], on || (!named && !f.OnlyBuild), line[len(match[0]):])
+	}
+	return line, true
+}
+
 func (f Tfvars) Fill(name, dir string) error {
 	path := filepath.Join(dir, "terraform.tfvars")
 	shipped, err := os.ReadFile(path)
@@ -108,11 +104,8 @@ func m1(m []string) string {
 	return m[1]
 }
 
-// Picks is what a reader picks from look/'s output.
 type Picks struct{ Region, ClusterType, Filtered, Organization, Project string }
 
-// Pick picks from look/'s `output -json` as a reader would: the first region
-// with a cluster type, a project in it, and the first organization.
 func Pick(raw []byte) (Picks, error) {
 	var out struct {
 		ClusterTypes  struct{ Value map[string][]string } `json:"cluster_types"`
@@ -147,8 +140,6 @@ func Pick(raw []byte) (Picks, error) {
 	return p, nil
 }
 
-// Reader is what a reader fills into directory name, with every switch on in
-// full-everything.
 func Reader(name, prefix, sshKey string, p Picks) Tfvars {
 	typ := p.ClusterType
 	if strings.HasPrefix(name, "full") {
@@ -162,10 +153,6 @@ func Reader(name, prefix, sshKey string, p Picks) Tfvars {
 	}}
 }
 
-// Dirs is every directory under root with a main.tf that runs without a
-// cluster's own API server, look first, then the rest in order, with
-// full-everything, full/ with every switch on, after full. nodes/ needs that
-// API server.
 func Dirs(root string) ([]string, error) {
 	mains, err := filepath.Glob(filepath.Join(root, "*", "main.tf"))
 	if err != nil {

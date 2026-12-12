@@ -68,6 +68,11 @@ func TestAPIError_ContractEnvelope(t *testing.T) {
 			wantDetail: []string{"INSUFFICIENT_CAPACITY", "INVALID_CONFIGURATION"}, wantReqID: "req-422",
 		},
 		{
+			name:   "empty contract details win over a gateway message",
+			status: http.StatusForbidden,
+			body:   `{"error":{"details":[]},"message":"gateway message"}`,
+		},
+		{
 			name:     "500 internal",
 			status:   http.StatusInternalServerError,
 			body:     `{"error":{"code":500,"message":"internal error","requestId":"req-500"}}`,
@@ -213,6 +218,12 @@ func TestAPIError_RequestIDFromHeader(t *testing.T) {
 			body:   `{"message":"denied at the gateway"}`,
 			header: http.Header{"X-Request-Id": {"from-service"}},
 			want:   "from-service",
+		},
+		{
+			name:   "gateway body wins over headers",
+			body:   `{"message":"denied at the gateway","requestId":"gateway-body"}`,
+			header: http.Header{"X-Kong-Request-Id": {"from-kong"}},
+			want:   "gateway-body",
 		},
 		{
 			name:   "kong header preferred over the service header",

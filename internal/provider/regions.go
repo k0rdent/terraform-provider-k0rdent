@@ -16,19 +16,8 @@ import (
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent"
 )
 
-// A project's region, which v1.3.0-dev.4 makes part of every project. The
-// project is created in one region and locked to it, and
-// every compute, networking and storage route under the project has to name
-// that region.
-
-// regionIDPattern is the contract's pattern for ProjectCreateRequest.region.
-// It's the id of a region, which, unlike a resource id, may start with a
-// digit.
 var regionIDPattern = regexp.MustCompile(k0rdent.ProjectCreateRequestRegionPattern)
 
-// regionIDValidators checks a project's region against the contract at plan
-// time. Whether the region exists, and can hold a project, is the region
-// list's to say, which checkProjectRegion asks.
 func regionIDValidators() []validator.String {
 	return []validator.String{
 		stringvalidator.LengthBetween(k0rdent.ProjectCreateRequestRegionMinLength, k0rdent.ProjectCreateRequestRegionMaxLength),
@@ -37,8 +26,6 @@ func regionIDValidators() []validator.String {
 	}
 }
 
-// regions reads the region list once per process. Regions are operator-declared
-// topology that doesn't move inside one plan.
 func (m *Meta) regions(ctx context.Context) ([]k0rdent.Region, error) {
 	var err error
 	rows, _ := m.regionList.get(struct{}{}, func() ([]k0rdent.Region, bool) {
@@ -68,8 +55,6 @@ func projectRegionIDs(rows []k0rdent.Region) []string {
 	return out
 }
 
-// whereProjectsGo is the sentence naming the regions a project can go in, as
-// far as the region list says.
 func whereProjectsGo(ctx context.Context, meta *Meta) string {
 	lister := "The `" + ResourceName(regionsDataSourceSuffix) + "` data source lists every region: one " +
 		"whose `hosts_projects` is true can hold a project."
@@ -90,9 +75,7 @@ func whereProjectsGo(ctx context.Context, meta *Meta) string {
 	return fmt.Sprintf("Regions that can hold a project: %s. %s", strings.Join(ids, ", "), lister)
 }
 
-// checkProjectRegion refuses at plan time a project region the region list
-// says can't hold one. It's a better error than the platform's 422, and no
-// more than that: a list it can't read leaves the decision to the create.
+// A failed catalog read leaves validation to the create API. See ADR 6.
 func checkProjectRegion(ctx context.Context, meta *Meta, region string, diags *diag.Diagnostics) {
 	if meta == nil {
 		return
@@ -118,7 +101,6 @@ func checkProjectRegion(ctx context.Context, meta *Meta, region string, diags *d
 			}
 		}
 	}
-	// Local: decided from the region list, which the platform answered.
 	diags.AddAttributeError(path.Root(nameRegion), "This region can't hold a project",
 		redactDiagnosticText(fmt.Sprintf("The platform creates a project only in a region whose `hostsProjects` "+
 			"is true, and %q %s. %s", region, why, whereProjectsGo(ctx, meta))))

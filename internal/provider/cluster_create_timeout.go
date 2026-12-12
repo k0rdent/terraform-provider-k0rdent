@@ -10,14 +10,11 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/schema/validator"
 )
 
-// The two values `on_create_timeout` takes.
 const (
 	createTimeoutTaints = "taint"
 	createTimeoutKeeps  = "keep"
 )
 
-// Optional and not Computed, with no default, so leaving it out keeps the
-// taint behavior.
 func onCreateTimeoutSchemaAttribute() schema.StringAttribute {
 	return schema.StringAttribute{
 		Optional:   true,

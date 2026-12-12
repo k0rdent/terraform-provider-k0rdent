@@ -1,6 +1,7 @@
 package acceptance
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -8,6 +9,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/k0rdent/terraform-provider-k0rdent/internal/testwait"
 )
 
 // The fake holds an upgrade posted to a cluster carrying holdsUpgrade until
@@ -197,7 +200,7 @@ resource %q "test" {
 func awaitFakeState(t *testing.T, path, want string) {
 	t.Helper()
 	last := ""
-	for range 200 {
+	if !testwait.Retry(context.WithoutCancel(t.Context()), 200, 0, func(_ int) (bool, time.Duration) {
 		status, body, err := readFake(path)
 		if err != nil {
 			t.Fatal(err)
@@ -211,10 +214,9 @@ func awaitFakeState(t *testing.T, path, want string) {
 		if err := json.Unmarshal(body, &got); err != nil {
 			t.Fatal(err)
 		}
-		if last = got.State; last == want {
-			return
-		}
-		time.Sleep(20 * time.Millisecond)
+		last = got.State
+		return last == want, 20 * time.Millisecond
+	}) {
+		t.Fatalf("%s never read %q, last %q", path, want, last)
 	}
-	t.Fatalf("%s never read %q, last %q", path, want, last)
 }

@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 
@@ -53,16 +54,65 @@ func terraformForMigration(t *testing.T) string {
 	return bin
 }
 
-// builtProvider builds the provider into a directory of its own, for a
-// dev_overrides block to point at. The build cache makes the second one cheap.
+var acceptanceProviderBuild cliProviderBuild
+
+type cliProviderBuild struct {
+	once sync.Once
+	dir  string
+	err  error
+}
+
+func (b *cliProviderBuild) get(build func(string) error) (string, error) {
+	b.once.Do(func() {
+		b.dir, b.err = os.MkdirTemp("", "k0rdent-acc-provider-")
+		if b.err == nil {
+			b.err = build(filepath.Join(b.dir, "terraform-provider-"+provider.ProviderTypeName))
+		}
+	})
+	return b.dir, b.err
+}
+
+func (b *cliProviderBuild) cleanup() {
+	if b.dir != "" {
+		_ = os.RemoveAll(b.dir)
+	}
+}
+
+// builtProvider shares the executable across the suite. Every caller writes
+// its own CLI configuration and state in a separate working directory.
 func builtProvider(t *testing.T) string {
 	t.Helper()
-	dir := t.TempDir()
-	bin := filepath.Join(dir, "terraform-provider-"+provider.ProviderTypeName)
-	if err := buildProviderBinary(bin); err != nil {
+	dir, err := acceptanceProviderBuild.get(buildProviderBinary)
+	if err != nil {
 		t.Fatal(err)
 	}
 	return dir
+}
+
+func TestCLIProviderBuildReusesAnArtifactAcrossWorkspaces(t *testing.T) {
+	t.Setenv("TMPDIR", t.TempDir())
+	var artifact cliProviderBuild
+	t.Cleanup(artifact.cleanup)
+	var builds atomic.Int32
+	build := func(bin string) error {
+		builds.Add(1)
+		return os.WriteFile(bin, []byte("test provider"), 0o700)
+	}
+	dirs := make([]string, 8)
+	errs := make([]error, len(dirs))
+	var workers sync.WaitGroup
+	for i := range dirs {
+		workers.Go(func() { dirs[i], errs[i] = artifact.get(build) })
+	}
+	workers.Wait()
+	if n := builds.Load(); n != 1 {
+		t.Errorf("built the provider %d times, want one build for the suite", n)
+	}
+	for i, dir := range dirs {
+		if errs[i] != nil || dir == "" || dir != dirs[0] {
+			t.Fatalf("workspace %d got artifact %q and error %v, want %q and no error", i, dir, errs[i], dirs[0])
+		}
+	}
 }
 
 // buildProviderBinary builds a binary that waits the same provisional window

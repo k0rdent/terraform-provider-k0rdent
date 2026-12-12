@@ -14,25 +14,13 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/types"
 )
 
-// The platform deletes a cluster only from `active` or `failed`, and its 409
-// names cancelCluster as the way through. `on_destroy_busy` picks between
-// cancelling the running operation, which always ends, and waiting for it, which
-// lets it land but can outlast the delete timeout. The default cancels, since a
-// destroy that waits would never end on a cluster wedged mid-operation. Unset is
-// `cancel`, which is what every destroy did before the attribute, so an older
-// state reads the same. The value is never sent, and a destroy reads it from
-// state like `timeouts`, so it takes effect once an apply records it.
-
 const onDestroyBusyAttribute = "on_destroy_busy"
 
-// The two values `on_destroy_busy` takes.
 const (
 	destroyCancels = "cancel"
 	destroyWaits   = "wait"
 )
 
-// Optional and not Computed, with no default, so a configuration that never
-// mentions it plans no change after an upgrade. Null reads as `cancel`.
 func onDestroyBusySchemaAttribute() schema.StringAttribute {
 	return schema.StringAttribute{
 		Optional:   true,
@@ -53,7 +41,6 @@ func onDestroyBusySchemaAttribute() schema.StringAttribute {
 	}
 }
 
-// Anything but `wait` cancels.
 func destroyBusyOf(v types.String) string {
 	if v.ValueString() == destroyWaits {
 		return destroyWaits
@@ -61,9 +48,6 @@ func destroyBusyOf(v types.String) string {
 	return destroyCancels
 }
 
-// A create that got as far as an id and no further still needs the attributes a
-// destroy reads from state, or they'd be null, which means `cancel` and the
-// provider's default timeout.
 func keepDestroySettings(ctx context.Context, plan clusterModel, st *tfsdk.State, diags *diag.Diagnostics) {
 	if st.Raw.IsNull() {
 		return
@@ -73,10 +57,6 @@ func keepDestroySettings(ctx context.Context, plan clusterModel, st *tfsdk.State
 	diags.Append(st.SetAttribute(ctx, path.Root(nameTimeouts), plan.Timeouts)...)
 }
 
-// planOverPrior is the state an update that sends nothing writes: the plan,
-// with prior state for each attribute the plan left unknown. Terraform requires
-// the result to match every value the plan knew, so prior state can't stand in
-// for those, even where the platform reads the two as the same.
 func planOverPrior(plan, prior clusterModel) clusterModel {
 	out := plan
 	o, p := reflect.ValueOf(&out).Elem(), reflect.ValueOf(prior)

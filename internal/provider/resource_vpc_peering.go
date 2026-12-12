@@ -30,8 +30,6 @@ var (
 	_ resource.ResourceWithUpgradeState = (*vpcPeeringResource)(nil)
 )
 
-// vpcPeeringResourceWith is the peering as the provider registers it, sharing
-// the provider's default_tags with its tags plan modifier.
 func vpcPeeringResourceWith(defaults *providerDefaults) func() resource.Resource {
 	return func() resource.Resource { return &vpcPeeringResource{defaults: defaults} }
 }
@@ -39,9 +37,6 @@ func vpcPeeringResourceWith(defaults *providerDefaults) func() resource.Resource
 type vpcPeeringResource struct {
 	meta *Meta
 
-	// defaults is the provider's default_tags for the tags plan modifier,
-	// which can't reach meta. Nil outside a provider, which reads as not
-	// known.
 	defaults *providerDefaults
 }
 
@@ -60,8 +55,6 @@ type vpcPeeringModel struct {
 	SelfLink    types.String   `tfsdk:"self_link"`
 	Timeouts    timeouts.Value `tfsdk:"timeouts"`
 
-	// uid is the platform's uid for the VPC peering read, which own_object.go
-	// keeps in private state. Not an attribute.
 	uid string
 }
 
@@ -78,81 +71,37 @@ func (r *vpcPeeringResource) Metadata(_ context.Context, _ resource.MetadataRequ
 	resp.TypeName = ResourceName(vpcPeeringResourceSuffix)
 }
 
-// UpgradeState migrates a state written at an earlier schema version. See
-// state_history.go.
 func (r *vpcPeeringResource) UpgradeState(context.Context) map[int64]resource.StateUpgrader {
 	return stateHistories[vpcPeeringResourceSuffix].upgraders()
 }
 
-// Schema declares the resource.
-//
-// # This resource is one side of a peering, and saying so is the whole job
-//
-// A peering is symmetric in effect and asymmetric in declaration: each project
-// creates its own object pointing at the other, and traffic flows only once
-// both exist. `state: active` means this side's declaration is applied. It does
-// not mean the counterpart exists, and it does not mean anything is reachable.
-//
-// That gap is the hazard. A Terraform user reads a green apply as "the thing I
-// asked for is now true", and here it is not: a half-open peering is a normal,
-// indefinite, non-error state that this side's own object can't distinguish
-// from a finished one. The counterpart is listed under the remote VPC, which
-// may sit in another project, outside what the provider reads. So the schema
-// says it in the resource description and in `state`, and Create reads the far
-// side when it's in this peering's scope and warns whenever there's no active
-// mirror to show.
-//
-// # Nothing here can be updated
-//
-// The API offers create, read and delete. There is no updateVPCPeering, so
-// every attribute replaces. Unlike a subnet's, a replacement here isn't
-// guarded, because it's cheap: it tears down one side's declaration and puts
-// it back, and the counterpart is untouched throughout.
 func (r *vpcPeeringResource) Schema(ctx context.Context, _ resource.SchemaRequest, resp *resource.SchemaResponse) {
 	replaceString := []planmodifier.String{stringplanmodifier.RequiresReplace()}
 
-	resp.Schema = schema.Schema{
-		Version: stateHistories[vpcPeeringResourceSuffix].version(),
-		MarkdownDescription: "One side of a peering between two VPCs in the same region.\n\n" +
-			"**Creating this does not connect anything on its own.** The project that owns " +
-			"`remote_vpc` has to declare its own mirrored peering pointing back, and until it " +
-			"does the peering is half-open. That is a normal state, not an error, and this side's " +
-			"`state` can't show it. The mirror is listed under `remote_vpc`, so after a create the " +
-			"provider lists that VPC's peerings: when it finds an `active` one pointing back it says " +
-			"nothing, and otherwise it warns, saying what it found. It reads only a `remote_vpc` in " +
-			"this peering's own region and project. For one anywhere else, or one whose read is " +
-			"refused, the warning says so and the far side has to be confirmed out of band.\n\n" +
-			"**A peering outlives the VPC it points at.** If the remote VPC's owning cluster is " +
-			"deleted, this object survives, still `active`, naming a VPC that is gone, carrying " +
-			"no traffic. The platform will not remove it on the strength of another project's " +
-			"delete. Destroying it, or destroying the owner of the local VPC, is what clears it.\n\n" +
-			"If a destroy stops after the cluster or instance group that owns `vpc` or `remote_vpc` " +
-			"has taken that VPC with it, a later plan that reads the owner as deleting, or failed " +
-			"after a teardown, warns on each peering it would create against that VPC. If the VPC is " +
-			"still gone when the apply runs, the apply fails with an error naming the VPC. Running " +
-			"`terraform destroy` finishes the teardown.\n\n" +
+	resp.Schema = scopedCreateDeleteSchema(ctx, stateHistories[vpcPeeringResourceSuffix].version(),
+		"One side of a peering between two VPCs in the same region.\n\n"+
+			"**Creating this does not connect anything on its own.** The project that owns "+
+			"`remote_vpc` has to declare its own mirrored peering pointing back, and until it "+
+			"does the peering is half-open. That is a normal state, not an error, and this side's "+
+			"`state` can't show it. The mirror is listed under `remote_vpc`, so after a create the "+
+			"provider lists that VPC's peerings: when it finds an `active` one pointing back it says "+
+			"nothing, and otherwise it warns, saying what it found. It reads only a `remote_vpc` in "+
+			"this peering's own region and project. For one anywhere else, or one whose read is "+
+			"refused, the warning says so and the far side has to be confirmed out of band.\n\n"+
+			"**A peering outlives the VPC it points at.** If the remote VPC's owning cluster is "+
+			"deleted, this object survives, still `active`, naming a VPC that is gone, carrying "+
+			"no traffic. The platform will not remove it on the strength of another project's "+
+			"delete. Destroying it, or destroying the owner of the local VPC, is what clears it.\n\n"+
+			"If a destroy stops after the cluster or instance group that owns `vpc` or `remote_vpc` "+
+			"has taken that VPC with it, a later plan that reads the owner as deleting, or failed "+
+			"after a teardown, warns on each peering it would create against that VPC. If the VPC is "+
+			"still gone when the apply runs, the apply fails with an error naming the VPC. Running "+
+			"`terraform destroy` finishes the teardown.\n\n"+
 			"Requires `region` and `project` on the provider.",
-		Blocks: map[string]schema.Block{
-			// No Update: the API has no operation for one.
-			nameTimeouts: timeouts.Block(ctx, timeouts.Opts{Create: true, Delete: true}),
-		},
-		Attributes: map[string]schema.Attribute{
-			nameRegion:  regionAttribute(),
-			nameProject: projectAttribute(),
-			// Optional+Computed: the provider generates a name when one is
-			// omitted, and the name is immutable.
-			"id": schema.StringAttribute{
-				Optional: true,
-				Computed: true,
-				MarkdownDescription: "Peering name, unique within the project. Omit it and the " +
-					"provider generates one, `tf-` and 16 hex digits, so that a create whose answer " +
-					"is lost can be read back rather than sent twice.",
-				PlanModifiers: []planmodifier.String{
-					stringplanmodifier.RequiresReplace(),
-					stringplanmodifier.UseStateForUnknown(),
-				},
-				Validators: idValidators(),
-			},
+		"Peering name, unique within the project. Omit it and the "+
+			"provider generates one, `tf-` and 16 hex digits, so that a create whose answer "+
+			"is lost can be read back rather than sent twice.",
+		map[string]schema.Attribute{
 			"vpc": schema.StringAttribute{
 				Required: true,
 				MarkdownDescription: "Id of the local VPC this peering is declared under. Find it " +
@@ -221,8 +170,7 @@ func (r *vpcPeeringResource) Schema(ctx context.Context, _ resource.SchemaReques
 				MarkdownDescription: "Platform-defined reference to this peering.",
 				PlanModifiers:       []planmodifier.String{stringplanmodifier.UseStateForUnknown()},
 			},
-		},
-	}
+		})
 	describeReplacement(&resp.Schema, "peering")
 }
 
@@ -232,7 +180,7 @@ func (r *vpcPeeringResource) Configure(_ context.Context, req resource.Configure
 
 func (r *vpcPeeringResource) ModifyPlan(ctx context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse) {
 	modifyScopePlan(ctx, r.meta, req, resp)
-	warnHeldVPCWrite(ctx, r.meta, req, resp, "vpc", nameRemoteVPC)
+	warnHeldVPCWrite(ctx, r.meta, req, resp, localVPC, remoteVPC)
 	planTagsAllAtCreation(ctx, r.meta, vpcPeeringKind, req, resp)
 	if resp.Diagnostics.HasError() {
 		return
@@ -244,19 +192,11 @@ func (r *vpcPeeringResource) ModifyPlan(ctx context.Context, req resource.Modify
 func (r *vpcPeeringResource) Create(ctx context.Context, req resource.CreateRequest, resp *resource.CreateResponse) {
 	defer syncIdentity(ctx, r.meta, resp.Identity, &resp.Diagnostics, &resp.State)
 	var plan vpcPeeringModel
-	resp.Diagnostics.Append(req.Plan.Get(ctx, &plan)...)
-	if resp.Diagnostics.HasError() {
-		return
-	}
-	target, ok := resolveScope(r.meta, plan.Region, plan.Project, &resp.Diagnostics)
+	ctx, cancel, target, ok := beginScoped(ctx, req.Plan.Get, timeouts.Value.Create, &resp.Diagnostics, r.meta, vpcPeeringStates, &plan)
 	if !ok {
 		return
 	}
-	ctx, cancel := withTimeout(ctx, plan.Timeouts.Create, vpcPeeringStates.timeout(r.meta.Wait), &resp.Diagnostics)
 	defer cancel()
-	if resp.Diagnostics.HasError() {
-		return
-	}
 
 	md, diags := plan.metadata().create(ctx)
 	resp.Diagnostics.Append(diags...)
@@ -264,17 +204,13 @@ func (r *vpcPeeringResource) Create(ctx context.Context, req resource.CreateRequ
 		return
 	}
 
-	key, err := newCreateKey(plan.ID, true)
-	if err != nil {
-		addCreateKeyError(&resp.Diagnostics, vpcPeeringKind, err)
+	key, ok := checkedCreateKey(plan.ID, true, vpcPeeringKind, &resp.Diagnostics)
+	if !ok {
 		return
 	}
 
 	vpc := plan.VPC.ValueString()
 	remote := remoteVPCURI(target, plan.RemoteVPC.ValueString())
-	// Only the fields the create schema lists. `additionalProperties: false`
-	// means a server-owned field is rejected rather than ignored, so a peering
-	// read from a GET cannot be posted back, and nothing here is built from one.
 	body := k0rdent.VPCPeeringCreateRequest{
 		Id:          &key.id,
 		RemoteVpc:   remote,
@@ -282,33 +218,19 @@ func (r *vpcPeeringResource) Create(ctx context.Context, req resource.CreateRequ
 		Description: md.Description,
 		Tags:        key.tagged(md.Tags),
 	}
-	// A 504 means the peering was committed and its workflow was not
-	// dispatched: it exists in `creating` and settles on its own. The create
-	// always names it, so it is read back, and once its token matches it is
-	// recorded and waited out like a 201. A 409 for the same direction under
-	// another id finds nothing under this one, and is reported as it came.
 	create := convergingCreate{
 		key: key, kind: vpcPeeringKind, what: "create the VPC peering",
 		resourceName: ResourceName(vpcPeeringResourceSuffix),
 		importID:     nestedScopedImportID(target, vpc),
 		send: func(ctx context.Context) createAnswer {
-			created, err := r.meta.Client.CreateVPCPeeringWithResponse(ctx, target.region, target.project, vpc, body)
-			if err != nil {
-				return createAnswer{err: err}
-			}
-			a := createAnswer{resp: created.HTTPResponse, body: created.Body}
-			if created.JSON201 != nil {
-				a.id, a.uid = deref(created.JSON201.Id), uidOf(created.JSON201.Uid)
-			}
-			return a
+			response, err := r.meta.Client.CreateVPCPeeringWithResponse(ctx, target.region, target.project, vpc, body)
+			return createAnswerFrom(response, err, func(created *k0rdent.VPCPeering) (string, string) {
+				return deref(created.Id), uidOf(created.Uid)
+			})
 		},
 		lookup: func(ctx context.Context, id string) createLookup {
-			got, err := r.meta.Client.GetVPCPeeringWithResponse(ctx, target.region, target.project, vpc, id)
-			if err != nil {
-				return createLookup{err: err}
-			}
-			return lookupFrom(got.HTTPResponse, got.Body, got.JSON200 != nil, func() (string, string) {
-				return createTokenOf(got.JSON200.Tags), uidOf(got.JSON200.Uid)
+			return lookupCreate(ctx, r.reader(target, vpc, id), func(found *k0rdent.VPCPeering) (string, string) {
+				return createTokenOf(found.Tags), uidOf(found.Uid)
 			})
 		},
 		busy: newBusyRetry(operationCreateVPCPeering, r.meta.Wait, r.dependencies(target, vpc, remote)...),
@@ -327,9 +249,6 @@ func (r *vpcPeeringResource) Create(ctx context.Context, req resource.CreateRequ
 			return r.read(ctx, target, vpc, id, plan)
 		},
 	}.run(ctx, create, req.Plan, &resp.State, resp.Private, &resp.Diagnostics)
-	if ok {
-		resp.Diagnostics.Append(recordUID(ctx, resp.Private, created.uid)...)
-	}
 	if !ok {
 		return
 	}
@@ -337,24 +256,6 @@ func (r *vpcPeeringResource) Create(ctx context.Context, req resource.CreateRequ
 	resp.Diagnostics.Append(r.counterpart(ctx, target, vpc, created.ID.ValueString(), remote)...)
 }
 
-// counterpart says, after every create, what the far side of the peering
-// looks like. A green apply here means one side is declared, and the next
-// thing the user does is assume the link is up, so it's said on the create
-// and not once in the docs.
-//
-// The far side's peerings are listed under the remote VPC. When both VPCs are in
-// one project, the remote VPC lists the mirror. So when the remote VPC is in the
-// region and project this peering is in, it's read, and reported as a fact
-// when the answer comes, or with what the platform answered when the read
-// fails. A remote VPC anywhere else isn't read at all. The provider addresses
-// only the scope it's configured for, and no cross-project peering has
-// been run live, so the warning there keeps the condition and says the far
-// side wasn't checked. A failed read is never an error: this side was
-// created, and the far side isn't this resource's to manage.
-//
-// Every warning here quotes platform text, a refusal or a mirror's id and
-// state, so each goes through redactDiagnosticText like any other
-// diagnostic.
 func (r *vpcPeeringResource) counterpart(ctx context.Context, target clusterTarget, vpc, id, remote string) diag.Diagnostics {
 	var diags diag.Diagnostics
 	const halfOpen = "This peering carries traffic only once the other side is declared"
@@ -383,9 +284,6 @@ func (r *vpcPeeringResource) counterpart(ctx context.Context, target clusterTarg
 		return diags
 	}
 
-	// More than one can point back, such as a mirror being deleted beside its
-	// replacement. Any active one carries the traffic, so it wins over the
-	// list's order.
 	var pending *k0rdent.VPCPeering
 	for i, peer := range listed {
 		back, ok := vpcRoute.params(deref(peer.RemoteVpc))
@@ -415,43 +313,16 @@ func (r *vpcPeeringResource) Read(ctx context.Context, req resource.ReadRequest,
 	r.ops().Read(ctx, req, resp)
 }
 
-// Update makes no request: the API has none. A new `timeouts` block reaches
-// here, and only needs writing to state, and so does a create an earlier
-// apply stopped waiting for, which this waits for.
 func (r *vpcPeeringResource) Update(ctx context.Context, req resource.UpdateRequest, resp *resource.UpdateResponse) {
 	defer syncIdentity(ctx, r.meta, resp.Identity, &resp.Diagnostics, &resp.State)
-	var plan, state vpcPeeringModel
-	resp.Diagnostics.Append(req.Plan.Get(ctx, &plan)...)
-	resp.Diagnostics.Append(req.State.Get(ctx, &state)...)
-	if resp.Diagnostics.HasError() {
-		return
-	}
-	target, ok := resolveScope(r.meta, state.Region, state.Project, &resp.Diagnostics)
-	if !ok {
-		return
-	}
-	o, what := r.ops(), "this side of the peering to be applied"
-	if o.resume(ctx, target, plan, state, what, req, resp) {
-		return
-	}
-	if state.State.ValueString() == creatingState {
-		// Imported mid-create with a value to record: wait as a resume would.
-		if err := o.wait(ctx, target, state, what); err != nil {
-			addWaitError(&resp.Diagnostics, "The VPC peering did not finish provisioning", err)
-			return
-		}
-	}
-	o.readBack(ctx, target, plan, state, what, "The VPC peering did not settle", resp)
+	r.ops().updateWithoutWrite(ctx, req, resp, "this side of the peering to be applied",
+		"The VPC peering did not finish provisioning", "The VPC peering did not settle")
 }
 
 func (r *vpcPeeringResource) Delete(ctx context.Context, req resource.DeleteRequest, resp *resource.DeleteResponse) {
 	r.ops().Delete(ctx, req, resp, func(t clusterTarget, at vpcPeeringModel) func(context.Context) (*http.Response, []byte, error) {
 		return func(ctx context.Context) (*http.Response, []byte, error) {
-			deleted, err := r.meta.Client.DeleteVPCPeeringWithResponse(ctx, t.region, t.project, at.VPC.ValueString(), at.ID.ValueString())
-			if err != nil {
-				return nil, nil, err
-			}
-			return deleted.HTTPResponse, deleted.Body, nil
+			return rawWriteResult(r.meta.Client.DeleteVPCPeeringWithResponse(ctx, t.region, t.project, at.VPC.ValueString(), at.ID.ValueString()))
 		}
 	})
 }
@@ -472,8 +343,6 @@ func (m vpcPeeringModel) scoped() scopedFields {
 	return scopedFields{m.Region, m.Project, m.ID.ValueString(), m.uid, m.State, m.Timeouts}
 }
 
-// ImportState takes the VPC too: a peering's id is unique within the project
-// but every operation on one is addressed under its local VPC.
 func (r *vpcPeeringResource) ImportState(ctx context.Context, req resource.ImportStateRequest, resp *resource.ImportStateResponse) {
 	importScoped(ctx, r.meta, importForm{
 		resource: ResourceName(vpcPeeringResourceSuffix),
@@ -483,7 +352,6 @@ func (r *vpcPeeringResource) ImportState(ctx context.Context, req resource.Impor
 	}, req, resp)
 }
 
-// IdentitySchema is what an import block's `identity` takes.
 func (r *vpcPeeringResource) IdentitySchema(_ context.Context, _ resource.IdentitySchemaRequest, resp *resource.IdentitySchemaResponse) {
 	resp.IdentitySchema = scopedIdentitySchema("id", "vpc")
 }
@@ -495,9 +363,6 @@ func (r *vpcPeeringResource) read(ctx context.Context, target clusterTarget, vpc
 	}
 	out, d := vpcPeeringStateFrom(*got, vpc, prior, r.meta.defaultTags())
 	diags.Append(d...)
-	// The platform answers with a URI. State keeps the configuration's
-	// spelling while it names the same VPC, so an id written there plans no
-	// change after the create.
 	if !prior.RemoteVPC.IsNull() && !prior.RemoteVPC.IsUnknown() && !out.RemoteVPC.IsNull() &&
 		sameRemoteVPC(target, prior.RemoteVPC.ValueString(), out.RemoteVPC.ValueString()) {
 		out.RemoteVPC = prior.RemoteVPC
@@ -506,10 +371,6 @@ func (r *vpcPeeringResource) read(ctx context.Context, target clusterTarget, vpc
 	return out, true, diags
 }
 
-// dependencies are the VPCs whose changes the platform refuses a peering
-// create against: the local VPC, and the remote one when it's in this same
-// project. A remote VPC in another project is never refused with a 409, so
-// it isn't read, and this token may not be able to read it anyway.
 func (r *vpcPeeringResource) dependencies(target clusterTarget, vpc, remote string) []dependency {
 	deps := []dependency{vpcDependency(r.meta, target, vpc)}
 	if p, ok := vpcRoute.params(remote); ok && p[nameRegion] == target.region && p[nameProject] == target.project && p["id"] != vpc {
@@ -518,8 +379,6 @@ func (r *vpcPeeringResource) dependencies(target clusterTarget, vpc, remote stri
 	return deps
 }
 
-// sameRemoteVPC reports whether two spellings of `remote_vpc` name one VPC,
-// such as an id and that VPC's self_link.
 func sameRemoteVPC(target clusterTarget, a, b string) bool {
 	if a == b {
 		return true
@@ -529,11 +388,6 @@ func sameRemoteVPC(target clusterTarget, a, b string) bool {
 	return okA && okB && ta == tb && ia == ib
 }
 
-// remoteVPCRequiresReplace replaces the peering when `remote_vpc` names
-// another VPC, and not when it only spells the same one another way. The
-// API has no update, and none is needed: the request it sent named the same
-// VPC. A value not known yet replaces, since it may name another. The scope
-// is prior state's, since a change to either replaces on its own.
 func remoteVPCRequiresReplace(ctx context.Context, req planmodifier.StringRequest, resp *stringplanmodifier.RequiresReplaceIfFuncResponse) {
 	if req.PlanValue.IsUnknown() || req.PlanValue.IsNull() || req.StateValue.IsNull() {
 		resp.RequiresReplace = true
@@ -549,8 +403,6 @@ func remoteVPCRequiresReplace(ctx context.Context, req planmodifier.StringReques
 	resp.RequiresReplace = !sameRemoteVPC(target, req.StateValue.ValueString(), req.PlanValue.ValueString())
 }
 
-// remoteVPCReference checks a `remote_vpc` that is an id, since that becomes
-// a path segment. A URI is the platform's to check.
 var remoteVPCReference = stringCheck{
 	described: "an id must be lower-case letters, digits and hyphens, starting with a letter and not " +
 		"ending with a hyphen. A self_link is sent as written",
@@ -568,26 +420,14 @@ func (r *vpcPeeringResource) waitForSettled(ctx context.Context, target clusterT
 
 func (r *vpcPeeringResource) reader(target clusterTarget, vpc, id string) stateRead[k0rdent.VPCPeering] {
 	return func(ctx context.Context) (*k0rdent.VPCPeering, *http.Response, []byte, error) {
-		got, err := r.meta.Client.GetVPCPeeringWithResponse(ctx, target.region, target.project, vpc, id)
-		if err != nil {
-			return nil, nil, nil, err
-		}
-		return got.JSON200, got.HTTPResponse, got.Body, nil
+		return readJSON200(r.meta.Client.GetVPCPeeringWithResponse(ctx, target.region, target.project, vpc, id))
 	}
 }
 
-// vpcPeeringStates is what a peering's waits make of each state this side of
-// it reports.
-//
-// A peering declares no `updating`, so that value arriving here is a newer API
-// and stops the wait rather than being assumed transient. There is no state for
-// "the other side is missing", which is exactly why Create warns instead of
-// waiting for one.
 var vpcPeeringStates = stateKind[k0rdent.VPCPeering]{
 	name:     vpcPeeringKind,
 	resource: vpcPeeringResourceSuffix,
 	subject:  "this side of the peering",
-	// "an operation is already in flight (`creating` or `deleting`)."
 	deleting: string(k0rdent.VPCPeeringStateDeleting),
 	busy:     []string{string(k0rdent.VPCPeeringStateCreating)},
 	state: func(p k0rdent.VPCPeering) (string, bool) {
@@ -615,9 +455,6 @@ var vpcPeeringStates = stateKind[k0rdent.VPCPeering]{
 }
 
 func vpcPeeringStateFrom(p k0rdent.VPCPeering, vpc string, prior vpcPeeringModel, defaults defaultTags) (vpcPeeringModel, diag.Diagnostics) {
-	// Only the tenant's own tags. `systemTags` is a separate field and is not
-	// folded in, or every plan would propose removing what the platform wrote.
-	// The create token is the provider's, so it is taken out too.
 	tags, diags := tagAnswerOf(p.Tags).forResource(prior.Tags)
 	md := prior.metadata().read(metadataAnswer{DisplayName: p.DisplayName, Description: p.Description, Tags: tags, Defaults: defaults})
 

@@ -10,7 +10,6 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/diag"
 )
 
-// long is the default for a create or delete that builds or frees hardware.
 func (c waitConfig) long() time.Duration {
 	if c.Long > 0 {
 		return c.Long
@@ -18,52 +17,26 @@ func (c waitConfig) long() time.Duration {
 	return c.Timeout
 }
 
-// provisionalFailure marks a failure the API says a poller must not stop on.
-// waitFor tolerates it for ProvisionalFailureWindow and then reports it.
-//
-// The contract's ClusterState: `failed` "is not a stop condition for a poller:
-// a watchdog-force-failed cluster may still return to `active` with no user
-// action". Failing on sight taints a cluster that was about to come good, and
-// treating it as pending burns the whole timeout. Clusters, and a network
-// straight after its delete is accepted, read it. KubeconfigStatus calls
-// `failed` terminal outright.
+// The contract says a failed cluster may still return to active. See docs/design/shared-lifecycle.md.
 type provisionalFailure struct {
-	err error
-	// since is when the platform says the failure happened, on the runner's
-	// clock, zero when it doesn't. The window counts from it, so a later run
-	// reading the same failure past the window reports it at once.
+	err   error
 	since time.Time
 }
 
 func (p provisionalFailure) Error() string { return p.err.Error() }
 func (p provisionalFailure) Unwrap() error { return p.err }
 
-// errWaitTimeout is returned when a wait stops before the operation settles,
-// because its timeout ran out or the run was interrupted. It is a sentinel so
-// callers can say "still in progress" rather than "failed".
 var errWaitTimeout = errors.New("timed out waiting for the operation to settle")
 
-// errWaitInterrupted is the part of errWaitTimeout an interrupt caused rather
-// than a timeout. Terraform cancels the provider's context on Ctrl-C.
 var errWaitInterrupted = errors.New("interrupted while waiting for the operation to settle")
 
-// stoppedWaiting is the error a wait returns when it stops before the
-// operation settles: errWaitTimeout, and errWaitInterrupted too when the run
-// was interrupted. It says how far the object had got, so the user knows what
-// is still running.
 type stoppedWaiting struct {
-	// what follows "for", as in "the cluster to finish creating".
-	what   string
-	waited time.Duration
-	// interrupted is true when the context was cancelled rather than timed out.
+	what        string
+	waited      time.Duration
 	interrupted bool
-	// last is the state the last read reported, empty when none was read.
-	last string
-	// raise names the settings that lengthen the wait.
-	raise string
-	// failing is the failure the last read reported when the platform can
-	// still take it back. Nil otherwise.
-	failing error
+	last        string
+	raise       string
+	failing     error
 }
 
 func (e stoppedWaiting) Error() string {
@@ -95,15 +68,10 @@ func (e stoppedWaiting) Is(target error) bool {
 	return target == errWaitTimeout || (e.interrupted && target == errWaitInterrupted)
 }
 
-// stillRunning reports a wait that stopped while the operation was still
-// going, rather than one that failed.
 func stillRunning(err error) bool { return errors.Is(err, errWaitTimeout) }
 
-// waitInterrupted reports a wait the run's interrupt stopped.
 func waitInterrupted(err error) bool { return errors.Is(err, errWaitInterrupted) }
 
-// withLastState puts the state a wait last read on a stoppedWaiting error, and
-// returns any other error as it is.
 func withLastState(err error, last string) error {
 	var stopped stoppedWaiting
 	if last == "" || !errors.As(err, &stopped) || stopped.last != "" {
@@ -113,8 +81,6 @@ func withLastState(err error, last string) error {
 	return stopped
 }
 
-// withFailure puts the last read's failure on a stoppedWaiting error, and
-// returns any other error, or a nil failing, as it is.
 func withFailure(err, failing error) error {
 	var stopped stoppedWaiting
 	if failing == nil || !errors.As(err, &stopped) {
@@ -124,47 +90,21 @@ func withFailure(err, failing error) error {
 	return stopped
 }
 
-// failedWhenStopped reports a wait that stopped while the object read as
-// failed: still errWaitTimeout, but the platform named the failure, so a
-// caller reports it as the failure rather than as still running.
 func failedWhenStopped(err error) bool {
 	var stopped stoppedWaiting
 	return errors.As(err, &stopped) && stopped.failing != nil
 }
 
-// waitFor polls probe until it reports done, the context is cancelled, or the
-// timeout expires.
-//
-// The API is asynchronous: `createCluster` answers `201` with `state: creating`
-// and `scaleCluster` answers `200` while the node count is still the old one,
-// while Terraform's contract is that a resource is usable once `apply` returns.
-// Waiting lives here rather than in the client because the layer that knows
-// which lifecycle transition it is in is the one that knows what settled
-// means, and because a client waiter would collapse a `404` to a nil result,
-// which in Terraform is the difference between no change and destroy and
-// recreate.
-//
-// A probe that returns an error ends the wait, so nothing is retried here. A
-// rejected mint spends one of ten per minute, a revoked credential answers the
-// same `401` as an expired one, and a `409` during a lifecycle change means
-// something real. Telling those apart is not a loop's job.
-//
-// A wait that stops early returns stoppedWaiting, a provisionalFailure still
-// inside its window included: the contract says the platform may yet recover
-// from one.
 func waitFor(ctx context.Context, cfg waitConfig, what string, probe func(context.Context) (bool, error)) error {
 	interval := cfg.Interval
 	if interval <= 0 {
 		interval = DefaultPollInterval
 	}
-	// The caller may already have bounded the context from the resource's own
-	// `timeouts` block. Bounding it again with the provider default would cap
-	// that, so raising a per-resource timeout above `operation_timeout` would
-	// do nothing.
 	timeout := cfg.Timeout
 	if timeout <= 0 {
 		timeout = DefaultOperationTimeout
 	}
+	// The resource's own timeouts may exceed operation_timeout, so don't cap them.
 	if _, bounded := ctx.Deadline(); !bounded {
 		var cancel context.CancelFunc
 		ctx, cancel = context.WithTimeout(ctx, timeout)
@@ -185,25 +125,16 @@ func waitFor(ctx context.Context, cfg waitConfig, what string, probe func(contex
 		}
 	}
 	for {
-		// Probe before sleeping, so a fast operation doesn't pay a poll
-		// interval to notice it already finished.
 		done, err := probe(ctx)
 		var provisional provisionalFailure
 		switch {
 		case errors.As(err, &provisional):
-			if failingSince.IsZero() {
-				failingSince = time.Now()
+			since, expired := ageProvisionalFailure(failingSince, provisional, cfg.ProvisionalFailureWindow)
+			if expired != nil {
+				return expired
 			}
-			if !provisional.since.IsZero() && provisional.since.Before(failingSince) {
-				failingSince = provisional.since
-			}
-			if held := time.Since(failingSince); held >= cfg.ProvisionalFailureWindow {
-				return fmt.Errorf("%w, and stayed that way for %s",
-					provisional.err, held.Round(time.Second))
-			}
+			failingSince = since
 		case err != nil && ctx.Err() != nil:
-			// The deadline or an interrupt landed during a read, which stops
-			// the wait. It isn't a failed read.
 			return stopped()
 		case err != nil:
 			return err
@@ -224,9 +155,19 @@ func waitFor(ctx context.Context, cfg waitConfig, what string, probe func(contex
 	}
 }
 
-// unknownStateError reports a state the contract does not define. The provider
-// cannot tell progress from a dead end, so it stops now and names the value
-// rather than burning the full timeout on a draft API.
+func ageProvisionalFailure(since time.Time, failure provisionalFailure, window time.Duration) (time.Time, error) {
+	if since.IsZero() {
+		since = time.Now()
+	}
+	if !failure.since.IsZero() && failure.since.Before(since) {
+		since = failure.since
+	}
+	if held := time.Since(since); held >= window {
+		return since, fmt.Errorf("%w, and stayed that way for %s", failure.err, held.Round(time.Second))
+	}
+	return since, nil
+}
+
 func unknownStateError(what, state string) error {
 	return fmt.Errorf(
 		"the platform reports the %s as %q, which this provider does not recognise. "+
@@ -235,10 +176,6 @@ func unknownStateError(what, state string) error {
 		what, state)
 }
 
-// withTimeout applies the resource's own timeout for one operation, falling back
-// to the provider's operation_timeout. A per-resource default is the difference
-// between one slow cluster and every cluster in the configuration inheriting its
-// wait.
 func withTimeout(ctx context.Context, get func(context.Context, time.Duration) (time.Duration, diag.Diagnostics), fallback time.Duration, diags *diag.Diagnostics) (context.Context, context.CancelFunc) {
 	d, ds := get(ctx, fallback)
 	diags.Append(ds...)
@@ -246,4 +183,15 @@ func withTimeout(ctx context.Context, get func(context.Context, time.Duration) (
 		d = fallback
 	}
 	return context.WithTimeout(ctx, d)
+}
+
+func backoffCeiling(cfg waitConfig, n int, most time.Duration) time.Duration {
+	d := cfg.Interval
+	if d <= 0 {
+		d = DefaultPollInterval
+	}
+	for i := 0; i < n && d < most; i++ {
+		d *= 2
+	}
+	return min(d, most)
 }

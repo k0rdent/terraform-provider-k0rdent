@@ -9,6 +9,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/k0rdent/terraform-provider-k0rdent/internal/testwait"
 )
 
 // What a user sees after the cancel action stops a scale or an upgrade that
@@ -373,17 +375,16 @@ func TestAccAScaleCancelledFromOutsideTheApply(t *testing.T) {
 	if err := apply.Start(); err != nil {
 		t.Fatal(err)
 	}
-	cancelled := false
-	for range 600 {
-		if execution := scaleExecution(t, name); execution != "" {
-			if err := postFake(clusterAPIPath(name)+"/cancel", fmt.Sprintf(`{"executionId":%q}`, execution)); err != nil {
-				t.Fatal(err)
-			}
-			cancelled = true
-			break
+	cancelled := testwait.Retry(t.Context(), 600, 0, func(_ int) (bool, time.Duration) {
+		execution := scaleExecution(t, name)
+		if execution == "" {
+			return false, 50 * time.Millisecond
 		}
-		time.Sleep(50 * time.Millisecond)
-	}
+		if err := postFake(clusterAPIPath(name)+"/cancel", fmt.Sprintf(`{"executionId":%q}`, execution)); err != nil {
+			t.Fatal(err)
+		}
+		return true, 0
+	})
 	err := apply.Wait()
 	out := printed.String()
 	if !cancelled {

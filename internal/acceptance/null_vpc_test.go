@@ -16,6 +16,8 @@ import (
 	"time"
 
 	"github.com/hashicorp/terraform-plugin-testing/helper/resource"
+
+	"github.com/k0rdent/terraform-provider-k0rdent/internal/testwait"
 )
 
 type nullVPCOwner struct {
@@ -194,23 +196,20 @@ func TestAccADestroyRetryAfterTheOwnedVPCIsGone(t *testing.T) { //nolint:paralle
 			if err := destroy.Start(); err != nil {
 				t.Fatal(err)
 			}
-			for deadline := time.Now().Add(2 * time.Minute); ; time.Sleep(20 * time.Millisecond) {
+			if !testwait.Within(t.Context(), 2*time.Minute, 20*time.Millisecond, func() bool {
 				n, err := fakeServed(http.MethodDelete, ownerPath)
 				if err != nil {
 					t.Fatal(err)
 				}
-				if n > deletes.before {
-					break
+				return n > deletes.before
+			}) {
+				if err := destroy.Process.Kill(); err != nil {
+					t.Errorf("stopping the destroy: %v", err)
 				}
-				if time.Now().After(deadline) {
-					if err := destroy.Process.Kill(); err != nil {
-						t.Errorf("stopping the destroy: %v", err)
-					}
-					if err := destroy.Wait(); err == nil {
-						t.Error("the destroy without an owner delete unexpectedly passed")
-					}
-					t.Fatalf("the first destroy never started the owner delete:\n%s", interrupted.String())
+				if err := destroy.Wait(); err == nil {
+					t.Error("the destroy without an owner delete unexpectedly passed")
 				}
+				t.Fatalf("the first destroy never started the owner delete:\n%s", interrupted.String())
 			}
 			if err := destroy.Process.Signal(os.Interrupt); err != nil {
 				t.Fatalf("interrupt: %v", err)
@@ -657,14 +656,12 @@ func TestAccAFailedDestroyRetryAfterTheOwnedVPCIsGone(t *testing.T) {
 			if code, _, err := callFake(http.MethodDelete, ownerPath); err != nil || code != http.StatusNoContent {
 				t.Fatalf("starting the teardown answered %d: %v", code, err)
 			}
-			for deadline := time.Now().Add(2 * time.Minute); ; time.Sleep(20 * time.Millisecond) {
-				state := fakeObject(t, ownerPath)["state"]
-				if state == "failed" {
-					break
-				}
-				if time.Now().After(deadline) {
-					t.Fatalf("owner state = %v, want failed", state)
-				}
+			var state any
+			if !testwait.Within(t.Context(), 2*time.Minute, 20*time.Millisecond, func() bool {
+				state = fakeObject(t, ownerPath)["state"]
+				return state == "failed"
+			}) {
+				t.Fatalf("owner state = %v, want failed", state)
 			}
 			dropFakeVPC(t, name)
 
@@ -716,23 +713,20 @@ func interruptOwnerDestroy(t *testing.T, c *cliRun, ownerPath string) {
 	if err := destroy.Start(); err != nil {
 		t.Fatal(err)
 	}
-	for deadline := time.Now().Add(2 * time.Minute); ; time.Sleep(20 * time.Millisecond) {
+	if !testwait.Within(t.Context(), 2*time.Minute, 20*time.Millisecond, func() bool {
 		n, err := fakeServed(http.MethodDelete, ownerPath)
 		if err != nil {
 			t.Fatal(err)
 		}
-		if n > deletes.before {
-			break
+		return n > deletes.before
+	}) {
+		if err := destroy.Process.Kill(); err != nil {
+			t.Errorf("stopping the destroy: %v", err)
 		}
-		if time.Now().After(deadline) {
-			if err := destroy.Process.Kill(); err != nil {
-				t.Errorf("stopping the destroy: %v", err)
-			}
-			if err := destroy.Wait(); err == nil {
-				t.Error("the destroy without an owner delete unexpectedly passed")
-			}
-			t.Fatalf("destroy never started the owner delete:\n%s", interrupted.String())
+		if err := destroy.Wait(); err == nil {
+			t.Error("the destroy without an owner delete unexpectedly passed")
 		}
+		t.Fatalf("destroy never started the owner delete:\n%s", interrupted.String())
 	}
 	if err := destroy.Process.Signal(os.Interrupt); err != nil {
 		t.Fatalf("interrupt: %v", err)

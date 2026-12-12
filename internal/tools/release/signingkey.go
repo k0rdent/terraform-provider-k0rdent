@@ -23,38 +23,6 @@ const (
 	ghBodyFlag     = "--body"
 )
 
-// The signing key check finds a rotation that's due, a key about to expire,
-// or a secret that doesn't match the published key before a release needs
-// it. A release finds out the same things, but only once its tag exists, and
-// a tag can't be deleted.
-//
-// public KEYFILE reads the committed public key only, so it needs no secret.
-// The nightly runs it. It warns once the current signing subkey is past its
-// rotation date, or the parent past its own, and fails when either has under
-// 90 days left.
-//
-// secret KEYFILE is what release-signing-check.yml runs, in the
-// release-signing environment. It imports GPG_PRIVATE_KEY into GNUPGHOME and
-// fails unless:
-//   - the parent is GPG_KEY_FINGERPRINT and KEYFILE's key
-//   - the secret holds no usable parent. GitHub gets the signing subkey only
-//   - the registry accepts the key's algorithm
-//   - a test file signs with GPG_PASSPHRASE_FILE and verifies against KEYFILE
-//     alone, bound to the fingerprint the way the artifacts check binds it
-//   - the subkey that signed is KEYFILE's current signing subkey, so a
-//     rotation reached both GitHub and the committed key
-//
-// Then it runs the public checks.
-//
-// The current signing subkey is the newest one that can sign and isn't
-// revoked or expired. It's the one gpg signs with.
-//
-// Rotation is at 1 year for a subkey and 5 years for the parent, well before
-// their 2 and 10 year expiries. SIGNING_KEY_NOW, in seconds since the epoch,
-// stands in for the clock in tests. With SIGNING_KEY_DUE_FILE set, each key
-// that's due to rotate is appended to that file as one tab-separated line:
-// which key, its fingerprint, its rotation date and its expiry date. The
-// signing-reminder subcommand reads it.
 const (
 	day               = 86400
 	subkeyRotateDays  = 365
@@ -63,7 +31,6 @@ const (
 	githubActionsUser = "github-actions[bot]"
 )
 
-// gpgKey is one key in a listing: pub or sub.
 type gpgKey struct {
 	kind, fpr, algo  string
 	created, expires int64
@@ -89,8 +56,6 @@ func listKeys(listing string) []gpgKey {
 	return keys
 }
 
-// seconds is a listing's date field, or 0 for one that's empty, as an expiry
-// that never comes is.
 func seconds(field string) int64 {
 	n, err := strconv.ParseInt(field, 10, 64)
 	if err != nil {
@@ -126,13 +91,10 @@ func (c *signingCheck) warning(title, msg string) {
 	c.stdout.Printf("::warning title=%s::%s\n", title, msg)
 }
 
-// unsupportedAlgorithm reports a key the registry can't verify with. what
-// names the key and its algorithm, or is empty where they aren't known.
 func (c *signingCheck) unsupportedAlgorithm(what string) {
 	c.error("Unsupported signing key algorithm", strings.TrimSpace(what+" The registry accepts RSA (1, 2, 3) and DSA (17)."))
 }
 
-// gpg runs gpg in batch mode with stdin, and returns what it printed.
 func (c *signingCheck) gpg(stdin string, args ...string) ([]byte, error) {
 	cmd := exec.Command("gpg", append([]string{"--batch"}, args...)...)
 	cmd.Env = c.env.list()
@@ -146,8 +108,6 @@ func (c *signingCheck) gpg(stdin string, args ...string) ([]byte, error) {
 	return out, err
 }
 
-// status is what a gpg --status-fd=1 run printed. gpg exits non-zero for a
-// signature that doesn't verify, and the status lines say why.
 func (c *signingCheck) status(args ...string) []byte {
 	out, _ := quiet.Run(c.env.list(), "", "gpg", append([]string{"--batch"}, args...)...)
 	return []byte(out)
@@ -175,8 +135,6 @@ func checkSigningKey(mode, keyfile string, e env, stdout, stderr *cliout.Writer)
 	return 0
 }
 
-// currentSubkey is the newest subkey that can sign and is neither revoked
-// nor expired at now, or nil.
 func currentSubkey(keys []gpgKey, now int64) *gpgKey {
 	var current *gpgKey
 	for i, k := range keys {
@@ -188,7 +146,6 @@ func currentSubkey(keys []gpgKey, now int64) *gpgKey {
 	return current
 }
 
-// run returns false when a check stopped it before the end.
 func (c *signingCheck) run() bool {
 	if _, err := os.Stat(c.keyfile); err != nil {
 		c.error("No signing key file", c.keyfile+" doesn't exist.")
@@ -218,7 +175,6 @@ func (c *signingCheck) run() bool {
 		return false
 	}
 
-	// The public checks, in both modes.
 	if !acceptedAlgorithm(parent.algo) {
 		c.unsupportedAlgorithm(fmt.Sprintf("%s is algorithm %s.", parent.fpr, parent.algo))
 	}
@@ -284,8 +240,6 @@ func (c *signingCheck) dates(what string, k gpgKey, rotateDays int64) {
 
 var fingerprintChars = regexp.MustCompile(`^[0-9A-Fa-f ]+$`)
 
-// secret runs the secret mode's checks. It returns false when one of them
-// stops the run.
 func (c *signingCheck) secret(parent gpgKey, keys []gpgKey, current *gpgKey) bool {
 	if !c.secretsSet() {
 		return false
@@ -313,7 +267,6 @@ func (c *signingCheck) secret(parent gpgKey, keys []gpgKey, current *gpgKey) boo
 	return true
 }
 
-// secretsSet reports whether every secret the signing needs is there.
 func (c *signingCheck) secretsSet() bool {
 	for _, name := range []string{"GNUPGHOME", "GPG_PRIVATE_KEY", "GPG_KEY_FINGERPRINT", "GPG_PASSPHRASE_FILE"} {
 		if c.env[name] == "" {
@@ -330,8 +283,6 @@ func (c *signingCheck) secretsSet() bool {
 	return true
 }
 
-// fingerprintAsSet checks GPG_KEY_FINGERPRINT names the parent key. It
-// returns the value as set and the fingerprint it names.
 func (c *signingCheck) fingerprintAsSet(parent gpgKey) (asSet, fpr string, ok bool) {
 	// The value is never printed, raw or cleaned up. GitHub masks a secret
 	// only in the exact form it was set, so a passphrase pasted here by
@@ -363,8 +314,6 @@ func (c *signingCheck) fingerprintAsSet(parent gpgKey) (asSet, fpr string, ok bo
 	return asSet, fpr, true
 }
 
-// importSecret imports GPG_PRIVATE_KEY and checks it holds the key, without
-// the parent's secret part. It returns false when the run stops.
 func (c *signingCheck) importSecret(asSet, fpr string) bool {
 	if _, err := c.gpg(c.env["GPG_PRIVATE_KEY"], "--import"); err != nil {
 		c.error("Signing key didn't import", "gpg couldn't import TERRAFORM_PROVIDER_GPG_PRIVATE_KEY.")
@@ -397,8 +346,6 @@ func (c *signingCheck) importSecret(asSet, fpr string) bool {
 	return true
 }
 
-// signProbe signs a probe file with the secret, with verifier made ready to
-// verify it. It returns the probe and its signature.
 func (c *signingCheck) signProbe(work, verifier, asSet, fpr string) (probe, sig string, err error) {
 	if err := os.Mkdir(verifier, 0o700); err != nil {
 		return "", "", err
@@ -414,8 +361,6 @@ func (c *signingCheck) signProbe(work, verifier, asSet, fpr string) (probe, sig 
 	return probe, sig, nil
 }
 
-// verifyProbe checks the probe's signature against the committed key, and
-// that GitHub signs with the current subkey.
 func (c *signingCheck) verifyProbe(verifier, probe, sig, fpr string, keys []gpgKey, current *gpgKey) {
 	// Verified with the committed key alone, as someone installing a release
 	// would. VALIDSIG's first field is the key that signed, and its last the
@@ -453,8 +398,6 @@ func (c *signingCheck) verifyProbe(verifier, probe, sig, fpr string, keys []gpgK
 	}
 }
 
-// validSigFields is the fields of the first VALIDSIG line in a gpg status that ok
-// accepts, or nil.
 func validSigFields(status []byte, ok func(f []string) bool) []string {
 	for _, line := range strings.Split(string(status), "\n") {
 		f := strings.Fields(line)
@@ -484,92 +427,90 @@ type issueComment struct {
 	} `json:"user"`
 }
 
-// remind keeps one open issue while the release signing key is due to
-// rotate, so the reminder reaches a person and not just a nightly log. The
-// nightly's signing-key job runs the signing key check with
-// SIGNING_KEY_DUE_FILE, and this reads that file.
-//
-//   - Something due, none of the workflow's own issues open: opens one.
-//   - Something due, an issue open: edits its title and body to the latest,
-//     and comments only when the title changed, so a due key is one
-//     notification, not one a night.
-//   - Nothing due and the check passed (RESULT=success): closes the open
-//     issue. Any other result says nothing, since a check that broke proves
-//     nothing about the key.
-//
-// The issue is found by its label, never by its title, so there's never a
-// second one. Only an issue this workflow opened is managed: anyone who can
-// label can put the label on an issue, and that issue is never edited or
-// closed. If several carry the label, the oldest of the workflow's own is
-// managed, and each other one gets a single comment pointing to it.
-//
-// gh needs GH_TOKEN with issues: write, and GH_REPO.
 func remind(dueFile string, e env, gh gh, stdout *cliout.Writer) error {
-	const (
-		label   = "signing-key-rotation"
-		pointer = "<!-- signing-key-rotation pointer -->"
-	)
-	repo := e["GH_REPO"]
-	// Open labeled issues, oldest first. This endpoint also returns pull
-	// requests, so they're dropped.
-	out, err := gh("api", "repos/"+repo+"/issues?state=open&labels="+label+"&sort=created&direction=asc&per_page=100")
+	issues, err := rotationIssues(e["GH_REPO"], gh)
 	if err != nil {
 		return err
 	}
-	var issues []labeledIssue
-	if err := json.Unmarshal(out, &issues); err != nil {
-		return fmt.Errorf("reading the labeled issues: %w", err)
-	}
-	issues = slices.DeleteFunc(issues, func(i labeledIssue) bool {
-		return len(i.PullRequest) > 0 && string(i.PullRequest) != "null"
-	})
-	number := ""
-	for _, i := range issues {
-		if i.User.Login == githubActionsUser {
-			number = strconv.Itoa(i.Number)
-			break
-		}
-	}
-
+	number := managedRotationIssue(issues)
 	due := readDue(dueFile)
 	if len(due) == 0 {
 		if e["RESULT"] == "success" && number != "" {
-			_, err := gh("issue", "close", number, "--comment", "Rotated: the signing key check finds nothing due. "+e["RUN_URL"])
-			return err
+			_, closeErr := gh("issue", "close", number, "--comment", "Rotated: the signing key check finds nothing due. "+e["RUN_URL"])
+			return closeErr
 		}
 		return nil
 	}
 
 	title, body := rotationIssue(due, e["RUN_URL"])
 
-	if number == "" {
-		// It exists after the first time, which gh refuses.
-		if _, err := gh("label", "create", label, "--color", "FBCA04", "--description", "The release signing key is due to rotate"); err != nil {
-			stdout.Printf("label %s not created, as it exists already or: %v\n", label, err)
+	number, err = updateRotationIssue(gh, e["RUN_URL"], number, title, body, stdout)
+	if err != nil {
+		return err
+	}
+	return pointToRotationIssue(gh, e["GH_REPO"], issues, number)
+}
+
+const rotationLabel = "signing-key-rotation"
+
+func rotationIssues(repo string, gh gh) ([]labeledIssue, error) {
+	// Open labeled issues, oldest first. This endpoint also returns pull
+	// requests, so they're dropped.
+	out, err := gh("api", "repos/"+repo+"/issues?state=open&labels="+rotationLabel+"&sort=created&direction=asc&per_page=100")
+	if err != nil {
+		return nil, err
+	}
+	var issues []labeledIssue
+	if err := json.Unmarshal(out, &issues); err != nil {
+		return nil, fmt.Errorf("reading the labeled issues: %w", err)
+	}
+	issues = slices.DeleteFunc(issues, func(i labeledIssue) bool {
+		return len(i.PullRequest) > 0 && string(i.PullRequest) != "null"
+	})
+
+	return issues, nil
+}
+
+func managedRotationIssue(issues []labeledIssue) string {
+	for _, issue := range issues {
+		if issue.User.Login == githubActionsUser {
+			return strconv.Itoa(issue.Number)
 		}
-		url, err := gh("issue", "create", "--title", title, "--label", label, ghBodyFlag, body)
+	}
+	return ""
+}
+
+func updateRotationIssue(gh gh, runURL, number, title, body string, stdout *cliout.Writer) (string, error) {
+	if number == "" {
+		if _, err := gh("label", "create", rotationLabel, "--color", "FBCA04", "--description", "The release signing key is due to rotate"); err != nil {
+			stdout.Printf("label %s not created, as it exists already or: %v\n", rotationLabel, err)
+		}
+		url, err := gh("issue", "create", "--title", title, "--label", rotationLabel, ghBodyFlag, body)
 		if err != nil {
-			return err
+			return "", err
 		}
 		stdout.Println(strings.TrimSpace(string(url)))
 		number = filepath.Base(strings.TrimSpace(string(url)))
 	} else {
 		before, err := gh("issue", "view", number, "--json", "title", "--jq", ".title")
 		if err != nil {
-			return err
+			return "", err
 		}
 		if _, err := gh("issue", "edit", number, "--title", title, ghBodyFlag, body); err != nil {
-			return err
+			return "", err
 		}
 		if strings.TrimSpace(string(before)) != title {
-			if _, err := gh("issue", "comment", number, ghBodyFlag, "Now due: "+title+". "+e["RUN_URL"]); err != nil {
-				return err
+			if _, err := gh("issue", "comment", number, ghBodyFlag, "Now due: "+title+". "+runURL); err != nil {
+				return "", err
 			}
 		}
 	}
 
-	// One comment on every other labeled issue, naming the managed one.
-	// Never twice, and never an edit or a close.
+	return number, nil
+}
+
+func pointToRotationIssue(gh gh, repo string, issues []labeledIssue, number string) error {
+	const pointer = "<!-- signing-key-rotation pointer -->"
 	for _, i := range issues {
 		other := strconv.Itoa(i.Number)
 		if other == number {
@@ -595,7 +536,6 @@ func remind(dueFile string, e env, gh gh, stdout *cliout.Writer) error {
 	return nil
 }
 
-// readDue is the lines of the check's due file, or none when it has none.
 func readDue(dueFile string) []string {
 	var due []string
 	if raw, err := os.ReadFile(dueFile); err == nil { //nolint:gosec // the file the caller names
@@ -608,8 +548,6 @@ func readDue(dueFile string) []string {
 	return due
 }
 
-// rotationIssue is the issue's title, naming what's due and the earliest
-// date, and its body, naming every key.
 func rotationIssue(due []string, runURL string) (title, body string) {
 	var b strings.Builder
 	var kinds, dates []string

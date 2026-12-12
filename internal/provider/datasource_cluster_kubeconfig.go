@@ -39,15 +39,6 @@ func (d *clusterKubeconfigDataSource) Metadata(_ context.Context, _ datasource.M
 	resp.TypeName = ResourceName(kubeconfigDataSourceSuffix)
 }
 
-// Schema declares the data source.
-//
-// It is not a managed resource because no operation creates a kubeconfig: the
-// contract has only `listKubeconfigs` and `downloadKubeconfig`, and zero creates
-// across all 264 operations in the bundle.
-//
-// It has no body because a kubeconfig is a credential and everything a data source
-// returns is written to state in plain text. The credential comes from the ephemeral
-// resource of the same name.
 func (d *clusterKubeconfigDataSource) Schema(_ context.Context, _ datasource.SchemaRequest, resp *datasource.SchemaResponse) {
 	resp.Schema = schema.Schema{
 		DeprecationMessage: "This data source stops working when the platform moves to API 1.4, which removes kubeconfig records. " +
@@ -83,8 +74,6 @@ func (d *clusterKubeconfigDataSource) Schema(_ context.Context, _ datasource.Sch
 				MarkdownDescription: descClusterProject,
 				Validators:          []validator.String{urlSafeIdentifier},
 			},
-			// Optional+Computed with no drift to lose: a data source is read every plan
-			// and manages nothing. Omitted, it names whichever kubeconfig was chosen.
 			"id": schema.StringAttribute{
 				Optional: true,
 				Computed: true,
@@ -151,12 +140,6 @@ func (d *clusterKubeconfigDataSource) Read(ctx context.Context, req datasource.R
 	resp.Diagnostics.Append(resp.State.Set(ctx, &data)...)
 }
 
-// listKubeconfigs reads the cluster's kubeconfig records, waiting while an
-// active cluster's kubeconfig is still being issued.
-//
-// It does not wait for a cluster that is still provisioning: blocking a plan for the
-// length of a provisioning is worse than saying so, and in one apply the read comes
-// after the cluster resource has waited for `active`.
 func listKubeconfigs(ctx context.Context, meta *Meta, target clusterTarget, clusterID string) ([]k0rdent.Kubeconfig, diag.Diagnostics) {
 	var diags diag.Diagnostics
 	var items []k0rdent.Kubeconfig
@@ -167,8 +150,7 @@ func listKubeconfigs(ctx context.Context, meta *Meta, target clusterTarget, clus
 		if err != nil {
 			return false, unlessDeadline(ctx, err)
 		}
-		// The list leaves out a `pending` issuance, so empty is the same
-		// transient state the canonical read answers 404 for.
+		// The metadata list omits pending issuance, so an empty list can still mean pending.
 		if len(listed) > 0 {
 			items = listed
 			return true, nil
@@ -182,10 +164,6 @@ func listKubeconfigs(ctx context.Context, meta *Meta, target clusterTarget, clus
 	return items, diags
 }
 
-// downloadKubeconfig fetches the kubeconfig body, waiting out the 404 the contract
-// calls transient while the platform creates a kubeconfig for a newly active cluster.
-// A cluster still creating is waited on too: a caller that needs the credential needs
-// it, not an error.
 func downloadKubeconfig(ctx context.Context, meta *Meta, target clusterTarget, clusterID string) (string, diag.Diagnostics) {
 	var diags diag.Diagnostics
 	var raw string
@@ -206,12 +184,8 @@ func downloadKubeconfig(ctx context.Context, meta *Meta, target clusterTarget, c
 	return raw, diags
 }
 
-// fetchKubeconfig makes one read. issued is false on the 404 that means the
-// cluster has none yet, or no longer exists; the caller tells those apart.
 func fetchKubeconfig(ctx context.Context, meta *Meta, target clusterTarget, clusterID string) (string, bool, error) {
-	// The unparsed operation on purpose: `getClusterKubeconfig` is declared as a string
-	// returning `application/yaml`, and the generated parser rejects every real response
-	// before a caller sees it.
+	// The raw operation avoids the generated parser rejecting the YAML credential.
 	rsp, err := meta.Client.GetClusterKubeconfig(ctx, target.region, target.project, clusterID)
 	if err != nil {
 		return "", false, unlessDeadline(ctx, fmt.Errorf("the request did not complete: %w", err))
@@ -232,8 +206,7 @@ func fetchKubeconfig(ctx context.Context, meta *Meta, target clusterTarget, clus
 		}
 		return string(body), true, nil
 	case rsp.StatusCode/100 == 2:
-		// Not quoted: on this operation the body is the credential, and
-		// redactDiagnosticText knows the provider's own secrets, not this one.
+		// This body can carry a credential the diagnostic redactor does not know.
 		return "", false, kubeconfigFailure{
 			summary: "Could not download the kubeconfig",
 			detail: fmt.Sprintf("The platform answered %s for the kubeconfig of cluster %q. The body of "+
@@ -249,9 +222,7 @@ func fetchKubeconfig(ctx context.Context, meta *Meta, target clusterTarget, clus
 			api: apiErrorOf(rsp, body),
 		}
 	case rsp.StatusCode == http.StatusServiceUnavailable:
-		// The platform answers 503 while its identity service is down, and also,
-		// permanently, for a caller it will not mint for, so it is reported rather than
-		// waited on past the transport's bounded retry of a GET's 503.
+		// A 503 can be permanent for this caller, so it does not extend the issuance wait.
 		return "", false, kubeconfigFailure{
 			summary: "The platform could not mint a token for the kubeconfig",
 			detail: "The platform answers this while it cannot mint tokens, and also for a caller it " +
@@ -264,9 +235,6 @@ func fetchKubeconfig(ctx context.Context, meta *Meta, target clusterTarget, clus
 	}
 }
 
-// kubeconfigIsComing reads the cluster after a read found no kubeconfig, and
-// returns nil when one is still to be issued. A missing or deleting cluster will
-// never have one, so those end the wait at once rather than at the timeout.
 func kubeconfigIsComing(ctx context.Context, meta *Meta, target clusterTarget, clusterID string, waitForProvisioning bool) error {
 	got, err := meta.Client.GetClusterWithResponse(ctx, target.region, target.project, clusterID, nil)
 	if err != nil {
@@ -295,7 +263,6 @@ func kubeconfigIsComing(ctx context.Context, meta *Meta, target clusterTarget, c
 	}
 	switch kubeconfigOutlookFor(state) {
 	case kubeconfigIssuing:
-		// The provisional window bounds a wait that is not issuance.
 		return provisionalFailure{err: notIssued(ctx, meta, target, clusterID, waitForProvisioning)}
 	case kubeconfigAfterProvisioning:
 		if waitForProvisioning {
@@ -319,10 +286,7 @@ func kubeconfigIsComing(ctx context.Context, meta *Meta, target clusterTarget, c
 	}
 }
 
-// notIssued says an active cluster has no kubeconfig. When asked, it reads the
-// list for a `failed` issue and quotes its reason, without ending the wait on one:
-// the list keeps earlier failed attempts and hides a `pending` one, so a failed
-// entry can sit beside an issue that is about to succeed.
+// An older failed issue can coexist with a pending issue the list cannot show.
 func notIssued(ctx context.Context, meta *Meta, target clusterTarget, clusterID string, readReason bool) error {
 	failure := kubeconfigFailure{
 		summary: "The platform has not issued the cluster a kubeconfig",
@@ -335,7 +299,6 @@ func notIssued(ctx context.Context, meta *Meta, target clusterTarget, clusterID 
 	}
 	listed, err := readKubeconfigList(ctx, meta, target, clusterID)
 	if err != nil {
-		// Only the reason is lost, so the list's own failure is not reported.
 		return failure
 	}
 	for _, k := range listed {
@@ -347,14 +310,9 @@ func notIssued(ctx context.Context, meta *Meta, target clusterTarget, clusterID 
 	return failure
 }
 
-// Reads every page of the cluster's kubeconfig records. An error rather than a
-// diagnostic, because both callers read it inside a wait, which decides what a
-// failure means.
 func readKubeconfigList(ctx context.Context, meta *Meta, target clusterTarget, clusterID string) ([]k0rdent.Kubeconfig, error) {
 	return byToken(catalog, "kubeconfigs", func(token *string, size *int) (page[k0rdent.Kubeconfig], error) {
-		// Deprecated upstream with no replacement: the canonical read returns the body
-		// alone, and this is the only operation that reports the metadata.
-		listed, err := meta.Client.ListKubeconfigsWithResponse(ctx, target.region, target.project, clusterID, //nolint:staticcheck
+		listed, err := meta.Client.ListKubeconfigsWithResponse(ctx, target.region, target.project, clusterID, //nolint:staticcheck // The canonical read returns only the body. This operation also reports metadata.
 			&k0rdent.ListKubeconfigsParams{PageToken: token, PageSize: size})
 		if err != nil {
 			return page[k0rdent.Kubeconfig]{}, fmt.Errorf("the request did not complete: %w", err)
@@ -366,8 +324,7 @@ func readKubeconfigList(ctx context.Context, meta *Meta, target clusterTarget, c
 	})
 }
 
-// Returns err, except for a failure caused by the wait's own deadline, which it drops
-// so the wait reports its timeout rather than an I/O error that hides it.
+// The wait owns the deadline diagnostic, so it discards a request error from that deadline.
 func unlessDeadline(ctx context.Context, err error) error {
 	if ctx.Err() != nil {
 		return nil //nolint:nilerr // waitFor sees the same deadline and reports it
@@ -375,8 +332,6 @@ func unlessDeadline(ctx context.Context, err error) error {
 	return err
 }
 
-// An error that says what it means in its own words, with the platform's answer
-// attached when there was one.
 type kubeconfigFailure struct {
 	summary, detail string
 	api             *k0rdent.APIError
@@ -397,7 +352,6 @@ func addKubeconfigError(diags *diag.Diagnostics, summary string, err error) {
 	diags.AddError(f.summary, redactDiagnosticText(detail))
 }
 
-// pickKubeconfig chooses which listed kubeconfig to report.
 func pickKubeconfig(items []k0rdent.Kubeconfig, want types.String, clusterID string) (k0rdent.Kubeconfig, diag.Diagnostics) {
 	var diags diag.Diagnostics
 
@@ -430,8 +384,6 @@ func pickKubeconfig(items []k0rdent.Kubeconfig, want types.String, clusterID str
 		}
 	}
 
-	// Nothing active. Report the first anyway rather than failing: the status is in
-	// state, so a configuration can see `failed` and act.
 	diags.AddWarning(
 		"No active kubeconfig on the cluster",
 		fmt.Sprintf("Cluster %q lists %d kubeconfig(s) and none is `active`. Reporting the first. "+

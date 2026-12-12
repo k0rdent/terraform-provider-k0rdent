@@ -14,11 +14,8 @@ import (
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent"
 )
 
-// apiImage is a k0rdent API image, with its tag.
 var apiImage = regexp.MustCompile(`/k0r-[a-z-]*:(.*)$`)
 
-// stackAPIVersion is the one version every k0rdent API image in kube context
-// ctx is tagged with. It fails when they differ.
 func stackAPIVersion(kubeContext string) (string, error) {
 	out, err := exec.Command("kubectl", "--context", kubeContext, "get", "deploy", "--all-namespaces", "-o", //nolint:gosec // the stack's own context
 		`jsonpath={range .items[*]}{range .spec.template.spec.containers[*]}{.image}{"\n"}{end}{end}`).Output()
@@ -43,9 +40,6 @@ func stackAPIVersion(kubeContext string) (string, error) {
 
 func kubeContext() string { return cmpOr(os.Getenv("REAL_API_KUBE_CONTEXT"), "kind-k0rdent-rc5") }
 
-// stackEnv is what a run against the kind stack reads, checked: an endpoint
-// on this machine, and the region, project and organization's credential the
-// env file make real-api-stack writes sets.
 type stackEnv struct{ endpoint, region, project, orgID, orgSecret string }
 
 func readStackEnv(owner string) (stackEnv, error) {
@@ -67,10 +61,6 @@ func readStackEnv(owner string) (stackEnv, error) {
 	return s, nil
 }
 
-// StackCheck is what any run against the kind stack owes it first, such as
-// the upgrade test's against it: refuse a stack at another API version, and
-// one holding an earlier run's objects. It creates nothing, says what it
-// checked to out, and returns the stack's API version.
 func StackCheck(ctx context.Context, out io.Writer, repo string) (string, error) {
 	return stackCheck(ctx, newOutput(out, out), repo)
 }
@@ -86,8 +76,6 @@ func stackCheck(ctx context.Context, o *output, repo string) (string, error) {
 	return s.vet(ctx, o, repo, "whatever reads the stack next would count it")
 }
 
-// vet checks the stack's API version and that it holds nothing from an
-// earlier run, and returns the version.
 func (s stackEnv) vet(ctx context.Context, o *output, repo, why string) (string, error) {
 	want, err := WantAPIVersion(repo)
 	if err != nil {
@@ -122,7 +110,6 @@ func (s stackEnv) leftovers(ctx context.Context) ([]string, error) {
 	return append(regional, global...), errors.Join(regionalErr, globalErr)
 }
 
-// notOK says what a refused read answered.
 func notOK(err error) string {
 	var api *k0rdent.APIError
 	if errors.As(err, &api) {

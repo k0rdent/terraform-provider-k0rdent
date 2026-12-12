@@ -59,6 +59,8 @@ var conflictStateGuidance = map[string]string{
 		"so apply again once it's `active`.",
 }
 
+const operationCreateNetwork = "createNetwork"
+
 // forbiddenGuidance names the roles to check when the gateway only says "forbidden".
 // A role on a project can't authorize calls the gateway checks against its organization.
 var forbiddenGuidance = func() map[string]string {
@@ -98,7 +100,7 @@ var forbiddenGuidance = func() map[string]string {
 	)
 	return map[string]string{
 		operationCreateCluster:          createComputeResource,
-		"createNetwork":                 createComputeResource,
+		operationCreateNetwork:          createComputeResource,
 		"getOrganization":               fmt.Sprintf(organization, ResourceName(organizationsDataSourceSuffix)),
 		"getProjectInOrg":               fmt.Sprintf(project, ResourceName(projectDataSourceSuffix)),
 		"getProjectQuota":               quota,
@@ -132,26 +134,23 @@ func guidanceFor(apiErr *k0rdent.APIError) string {
 			return g
 		}
 	}
-	if apiErr.StatusCode == http.StatusConflict && apiErr.HasReason(conflictState) {
-		if g, ok := conflictStateGuidance[apiErr.Operation]; ok {
-			return g
-		}
-	}
 	// A 403 with a reason is a refusal of its own kind, guided above or not
 	// at all. Without one, it's the missing role.
-	if apiErr.StatusCode == http.StatusForbidden && apiErr.Reason == "" {
-		if g, ok := forbiddenGuidance[apiErr.Operation]; ok {
-			return g
-		}
-	}
-	// The transport's lookup, when it ran, has said this already and named
-	// the region. See region_mismatch.go.
-	if apiErr.HasReason(regionMismatch) {
+	switch operation := apiErr.Operation; {
+	case apiErr.StatusCode == http.StatusConflict && apiErr.HasReason(conflictState) && conflictStateGuidance[operation] != "":
+		return conflictStateGuidance[operation]
+	case apiErr.StatusCode == http.StatusForbidden && apiErr.Reason == "" && forbiddenGuidance[operation] != "":
+		return forbiddenGuidance[operation]
+	case apiErr.HasReason(regionMismatch):
+		// The transport's lookup, when it ran, already named the region.
 		if regionMismatchAdvice(apiErr) != "" {
 			return ""
 		}
 		return fmt.Sprintf("Set `region` to the project's region. The `%s` data source reports it.",
 			ResourceName(projectDataSourceSuffix))
+	case operation == operationCreateSubnet && apiErr.IsServiceNotFound() && strings.HasPrefix(apiErr.Message, `not found: network "`):
+		return "Check that `network` names a tenant network in the configured `region` and `project`. Use the `" +
+			ResourceName(networkResourceSuffix) + "` data source for an existing network, or reference the network resource's `id` if Terraform creates it."
 	}
 	for _, kind := range platformBuiltKinds {
 		if strings.Contains(apiErr.Message, kind) {
@@ -159,11 +158,21 @@ func guidanceFor(apiErr *k0rdent.APIError) string {
 				"configuration sets it, so the platform has to fix it. %s", kind, reportIt)
 		}
 	}
-	if apiErr.StatusCode >= http.StatusInternalServerError {
+	switch {
+	case apiErr.Operation == operationCreateNetwork && apiErr.StatusCode == http.StatusBadRequest && apiErr.Envelope == k0rdent.EnvelopeContract:
+		return "Check the network settings named in the platform's message. " +
+			"Correct them in the Terraform configuration, then run a new plan. " +
+			"If the message names no setting you control, report it to the platform team with the request id."
+	case apiErr.Operation == operationCreateNetwork && apiErr.StatusCode >= http.StatusInternalServerError:
+		return "Check the network list for the configured region and project before applying again. " +
+			"Import an existing network only if you can confirm it belongs to this configuration. " +
+			"If the create outcome is unclear, report it to the platform team with the request id."
+	case apiErr.StatusCode >= http.StatusInternalServerError:
 		return "The platform failed, not the configuration. Apply again later. If it keeps failing, " +
 			"report it to the platform team with the request id."
+	default:
+		return ""
 	}
-	return ""
 }
 
 // conflictInUse is the refusal a dependency mid-change answers with on every

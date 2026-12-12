@@ -10,6 +10,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/hashicorp/terraform-plugin-framework/diag"
@@ -47,8 +48,6 @@ type cancelAPI struct {
 
 	// onBusy is the cluster's `on_destroy_busy` in state, or "" for unset.
 	onBusy string
-	// timeout bounds the destroy. Zero is a minute.
-	timeout time.Duration
 	// settlesAfter is how many reads a `creating` or `updating` cluster takes
 	// to settle `active` on its own. Zero never does, short of a cancel.
 	settlesAfter int
@@ -113,7 +112,7 @@ func (a *cancelAPI) refuse(w http.ResponseWriter, status int, msg string) {
 	_, _ = fmt.Fprintf(w, `{"error":{"code":%d,"message":%q,"requestId":"req-cancel-1"}}`, status, msg)
 }
 
-func (a *cancelAPI) serve(t *testing.T) *httptest.Server {
+func (a *cancelAPI) handler(t *testing.T) http.Handler {
 	t.Helper()
 	const clusterPath = "/v1/regions/{r}/projects/{p}/compute/clusters/{id}"
 	mux := http.NewServeMux()
@@ -247,7 +246,12 @@ func (a *cancelAPI) serve(t *testing.T) *httptest.Server {
 		}
 		a.refuse(w, http.StatusConflict, "the cluster is busy")
 	})
-	server := httptest.NewServer(mux)
+	return mux
+}
+
+func (a *cancelAPI) serve(t *testing.T) *httptest.Server {
+	t.Helper()
+	server := httptest.NewServer(a.handler(t))
 	t.Cleanup(server.Close)
 	return server
 }
@@ -255,11 +259,12 @@ func (a *cancelAPI) serve(t *testing.T) *httptest.Server {
 func (a *cancelAPI) destroy(t *testing.T) resource.DeleteResponse {
 	t.Helper()
 	server := a.serve(t)
-	timeout := a.timeout
-	if timeout == 0 {
-		timeout = time.Minute
-	}
-	r := &clusterResource{meta: testClusterMeta(t, server.URL, timeout)}
+	return a.destroyWithMeta(t, testClusterMeta(t, server.URL, time.Minute))
+}
+
+func (a *cancelAPI) destroyWithMeta(t *testing.T, meta *Meta) resource.DeleteResponse {
+	t.Helper()
+	r := &clusterResource{meta: meta}
 	values := clusterValues(verRef(1), verRef(1), 2, "creating")
 	if a.onBusy != "" {
 		values[onDestroyBusyAttribute] = str(a.onBusy)
@@ -681,27 +686,40 @@ func TestDestroyThatWaitsWaitsOutEachNewOperation(t *testing.T) {
 // An operation that outlasts the delete timeout is reported, with what the
 // destroy didn't do and the ways on. The cluster stays in state, untouched.
 func TestDestroyThatWaitsReportsAnOperationThatOutlastsIt(t *testing.T) {
-	api := &cancelAPI{state: "updating", onBusy: destroyWaits, timeout: 50 * time.Millisecond}
-	resp := api.destroy(t)
-	if !resp.Diagnostics.HasError() {
-		t.Fatal("a destroy whose wait ran out reported success")
-	}
-	if got := api.callList(); got != "delete" {
-		t.Errorf("calls = %q, want the refused delete and no cancel", got)
-	}
-	e := resp.Diagnostics.Errors()[0]
-	text := e.Summary() + "\n" + e.Detail()
-	for _, want := range []string{"on_destroy_busy", "updating", "Nothing was deleted", "timeouts.delete"} {
-		if !strings.Contains(text, want) {
-			t.Errorf("diagnostic does not say %q:\n%s", want, text)
+	synctest.Test(t, func(t *testing.T) {
+		api := &cancelAPI{state: "updating", onBusy: destroyWaits}
+		handler := api.handler(t)
+		client, err := k0rdent.NewClientWithResponses("http://test.invalid", k0rdent.WithHTTPClient(doerFunc(func(req *http.Request) (*http.Response, error) {
+			recorder := httptest.NewRecorder()
+			handler.ServeHTTP(recorder, req)
+			return recorder.Result(), nil
+		})))
+		if err != nil {
+			t.Fatal(err)
 		}
-	}
-	if api.state != "updating" {
-		t.Errorf("the cluster is %s, want it still updating", api.state)
-	}
-	if resp.State.Raw.IsNull() {
-		t.Error("the cluster was dropped from state")
-	}
+		meta := &Meta{Client: client, Region: "test", Project: "test",
+			Wait: waitConfig{Timeout: 50 * time.Millisecond, Interval: 10 * time.Millisecond}}
+		resp := api.destroyWithMeta(t, meta)
+		if !resp.Diagnostics.HasError() {
+			t.Fatal("a destroy whose wait ran out reported success")
+		}
+		if got := api.callList(); got != "delete" {
+			t.Errorf("calls = %q, want the refused delete and no cancel", got)
+		}
+		e := resp.Diagnostics.Errors()[0]
+		text := e.Summary() + "\n" + e.Detail()
+		for _, want := range []string{"on_destroy_busy", "updating", "Nothing was deleted", "timeouts.delete"} {
+			if !strings.Contains(text, want) {
+				t.Errorf("diagnostic does not say %q:\n%s", want, text)
+			}
+		}
+		if api.state != "updating" {
+			t.Errorf("the cluster is %s, want it still updating", api.state)
+		}
+		if resp.State.Raw.IsNull() {
+			t.Error("the cluster was dropped from state")
+		}
+	})
 }
 
 // The plan warns before an approval that the destroy will cancel, and only

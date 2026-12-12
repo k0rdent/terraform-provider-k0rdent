@@ -105,7 +105,7 @@ Optional:
 - `dhcp_enabled` (Boolean) Whether DHCP serves addresses on this network. When the platform reports no value, as for a network created without one, state holds `false`, the fabric's default. Defaults to `false`.
 - `dns_servers` (List of String) Resolver addresses, in order. A List rather than a Set because resolver order is significant.
 - `mtu` (Number) Maximum transmission unit. The platform applies its own when unset. **Constraints:** Value must be between 68 and 65535.
-- `vlan_id` (String) VLAN id as a string, e.g. `"100"`, or `"auto"` to let the platform allocate one. The API doesn't report the id it allocates. **Constraints:** Must be "auto" or a VLAN number from 1 to 9999 with no leading zero.
+- `vlan_id` (String) VLAN id as a string, e.g. `"100"`, or `"auto"` to let the platform allocate one. The API doesn't report the id it allocates. **Constraints:** Use "auto" or a VLAN number from 1 to 4094 with no leading zero.
 
 Read-Only:
 

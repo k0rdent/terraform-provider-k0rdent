@@ -86,15 +86,24 @@ func TestScaleReportsAConflictOnAFailedClusterAtOnce(t *testing.T) {
 func TestScaleInterruptedWhileRefusedSaysSo(t *testing.T) {
 	server, posts := scaleServer(t, `{"error":{"code":409,"message":"settling"}}`, 1000)
 	r := &clusterResource{meta: testClusterMeta(t, server.URL, time.Minute)}
-	ctx, cancel := context.WithCancel(context.Background())
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
 	go func() {
+		tick := time.NewTicker(time.Millisecond)
+		defer tick.Stop()
 		for posts.Load() < 2 {
-			time.Sleep(time.Millisecond)
+			select {
+			case <-tick.C:
+			case <-ctx.Done():
+				return
+			}
 		}
 		cancel()
 	}()
 	text := diagText(r.scaleOnce(ctx, heldTestCluster(r, ""), k0rdent.ClusterScaleRequest{}))
+	if got := posts.Load(); got < 2 {
+		t.Fatalf("scale sent %d requests, want a retry before the interrupt", got)
+	}
 	if !strings.Contains(text, "interrupted") {
 		t.Errorf("an interrupted scale reads as a refusal:\n%s", text)
 	}

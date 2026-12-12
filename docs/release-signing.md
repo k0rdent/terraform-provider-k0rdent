@@ -90,7 +90,10 @@ subkey is a year old or the parent five, which is when they rotate. It fails
 when either has under 90 days left, which turns the nightly red. Run it with
 `make signing-key-check`. While either is due, the nightly keeps one
 `signing-key-rotation` issue open with the dates and where the how-to is, and
-closes it once nothing is due.
+closes it after a successful check finds nothing due. It updates the oldest
+open issue that the workflow opened with that label. If the title changes,
+it adds one notification. Other labeled issues receive one pointer to the
+managed issue and keep their own titles and state.
 
 To rotate: add a new signing subkey, put it in
 `TERRAFORM_PROVIDER_GPG_PRIVATE_KEY`, commit the new public key here, upload
@@ -101,6 +104,22 @@ it leaked: releases it signed stop verifying.
 
 `vMAJOR.MINOR.PATCH`, or a candidate such as `v0.1.0-rc.1`. Build metadata
 (`+...`) is refused, so each tag names one build.
+
+## Release check commands
+
+Run the commands below from the repository root.
+
+| Command | Check |
+| --- | --- |
+| `go run ./internal/tools/release tag` | Validate the tag from the dispatch environment. |
+| `go run ./internal/tools/release artifacts [DIR]` | Check the build output, checksums and signature. |
+| `go run ./internal/tools/release signatures BASE..HEAD` | Check commit signatures with GitHub. |
+| `go run ./internal/tools/release signing-key public\|secret KEYFILE` | Check the public key or test the configured signing secret. |
+| `go run ./internal/tools/release signing-reminder DUE_FILE` | Update the key rotation issue from the latest check. |
+
+Exit status 0 means the check passed, 1 means it refused and 2 means the
+command was used incorrectly. The release checks use the Go standard
+library and local packages so jobs holding a token can run without third-party Go modules.
 
 ## The API client
 

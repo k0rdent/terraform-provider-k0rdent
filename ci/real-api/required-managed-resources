@@ -1,0 +1,10 @@
+k0rdent_file_store
+k0rdent_instance_group
+k0rdent_kubernetes_cluster
+k0rdent_network
+k0rdent_project
+k0rdent_security_group
+k0rdent_subnet
+k0rdent_vpc_peering
+k0rdent_vpc_security_groups
+k0rdent_webhook_subscription

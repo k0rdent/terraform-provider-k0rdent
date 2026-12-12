@@ -10,6 +10,10 @@ The provider needs request and response models that track the k0rdent API contra
 
 Use the client generated in `internal/k0rdent/` from its spec and `spec/operations.txt` as the canonical API surface. Transform values at the Terraform model boundary instead of redeclaring API models. Change the generated client through its spec, templates and generator configuration, never by editing a `.gen.go` file.
 
+## Terraform values at the client boundary
+
+A nil request pointer preserves an omitted Terraform value. A non-nil pointer preserves an explicit empty string, map or list through JSON serialization. Allocate anonymous generated fields and slice elements from their generated types so custom JSON tags and field names stay in sync. Convert generated integer widths to Terraform's integer representation at this boundary.
+
 ## Rejected alternatives
 
 Hand-written duplicates of API request and response types, direct edits to generated files and undocumented mirror structs. Each creates a second source of API truth.

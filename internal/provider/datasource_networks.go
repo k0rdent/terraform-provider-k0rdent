@@ -28,13 +28,6 @@ func newSubnetsDataSource() datasource.DataSource  { return &subnetsDataSource{}
 type networksDataSource struct{ meta *Meta }
 type subnetsDataSource struct{ meta *Meta }
 
-// These exist for the half of a project's networking that Terraform does not
-// own: the networks and subnets a cluster created from its ClusterType's
-// schema. Those carry a `cluster_id`, cannot be written through the tenant API,
-// and are invisible to a configuration that only knows about the resources it
-// created. A module that has to place a workload next to a cluster's own pod
-// subnet has no other way to find it.
-
 type networkSummaryModel struct {
 	ID          types.String `tfsdk:"id"`
 	Type        types.String `tfsdk:"type"`
@@ -103,7 +96,6 @@ func (d *networksDataSource) Schema(_ context.Context, _ datasource.SchemaReques
 			"tags":               tagsFilterAttribute("networks"),
 			nameDisplayNameRegex: displayNameRegexAttribute("networks"),
 			nameState:            stateFilterAttribute("networks", nameState, networkStatesFilter, false),
-			// See ADR 0006.
 			"networks": schema.ListNestedAttribute{
 				Computed: true,
 				MarkdownDescription: "The networks, sorted by `id`, which is the network's name. " +
@@ -126,7 +118,6 @@ func (d *networksDataSource) Schema(_ context.Context, _ datasource.SchemaReques
 					},
 				},
 			},
-			// Same positions as `networks`: both are built from one sorted slice.
 			"ids": schema.ListAttribute{
 				Computed:            true,
 				ElementType:         types.StringType,
@@ -157,7 +148,7 @@ func (d *networksDataSource) Read(ctx context.Context, req datasource.ReadReques
 		return
 	}
 
-	onlyTenant := !data.OnlyTenantOwned.IsNull() && data.OnlyTenantOwned.ValueBool()
+	onlyTenant := data.OnlyTenantOwned.ValueBool()
 	filter, diags := readObjectFilter(ctx, data.Tags, data.DisplayNameRegex, data.State)
 	resp.Diagnostics.Append(diags...)
 	if resp.Diagnostics.HasError() {
@@ -170,9 +161,6 @@ func (d *networksDataSource) Read(ctx context.Context, req datasource.ReadReques
 	for _, n := range networks {
 		view, err := networkViewOf(n)
 		if err != nil {
-			// A type this provider does not recognise is reported rather than
-			// skipped: a silently shorter list is a wrong answer, not a partial
-			// one. Same reasoning as networkViewOf's own default branch.
 			resp.Diagnostics.AddError("A network in this project could not be read", redactDiagnosticText(err.Error()))
 			return
 		}
@@ -183,33 +171,23 @@ func (d *networksDataSource) Read(ctx context.Context, req datasource.ReadReques
 		if !filter.keeps(filterSubject{tags: tags.tags, displayName: view.displayName, state: view.state}) {
 			continue
 		}
-		entry := networkSummaryModel{
+		data.Networks = append(data.Networks, networkSummaryModel{
 			ID:          types.StringValue(view.id),
 			Type:        types.StringValue(view.kind),
 			DisplayName: stringOrNull(view.displayName),
 			Tags:        tags.forList(),
-			State:       types.StringNull(),
+			State:       textOrNull(&view.state),
 			VPC:         stringOrNull(view.vpc),
 			ClusterID:   stringOrNull(view.clusterID),
 			SelfLink:    stringOrNull(view.selfLink),
-		}
-		if view.state != "" {
-			entry.State = types.StringValue(view.state)
-		}
-		data.Networks = append(data.Networks, entry)
+		})
 	}
 
-	// See ADR 0006.
 	sort.SliceStable(data.Networks, func(i, j int) bool {
 		return data.Networks[i].ID.ValueString() < data.Networks[j].ID.ValueString()
 	})
 
-	ids := make([]string, 0, len(data.Networks))
-	for _, n := range data.Networks {
-		ids = append(ids, n.ID.ValueString())
-	}
-
-	list, diags := types.ListValueFrom(ctx, types.StringType, ids)
+	list, diags := listedIDs(ctx, data.Networks, func(n networkSummaryModel) types.String { return n.ID })
 	resp.Diagnostics.Append(diags...)
 	if resp.Diagnostics.HasError() {
 		return
@@ -240,7 +218,6 @@ func (d *subnetsDataSource) Schema(_ context.Context, _ datasource.SchemaRequest
 			"tags":               tagsFilterAttribute("subnets"),
 			nameDisplayNameRegex: displayNameRegexAttribute("subnets"),
 			nameState:            stateFilterAttribute("subnets", nameState, subnetStatesFilter, false),
-			// See ADR 0006.
 			"subnets": schema.ListNestedAttribute{
 				Computed: true,
 				MarkdownDescription: "The subnets, sorted by `id`, which is the subnet's name. " +
@@ -266,8 +243,6 @@ func (d *subnetsDataSource) Schema(_ context.Context, _ datasource.SchemaRequest
 					},
 				},
 			},
-			// Same positions as `subnets`. The one value a caller almost always
-			// wants, lifted so a firewall rule can be written without a `for`.
 			"cidrs": schema.ListAttribute{
 				Computed:            true,
 				ElementType:         types.StringType,
@@ -313,7 +288,7 @@ func (d *subnetsDataSource) Read(ctx context.Context, req datasource.ReadRequest
 		if !filter.keeps(filterSubject{tags: tags.tags, displayName: s.DisplayName, state: stateString(s.State)}) {
 			continue
 		}
-		entry := subnetSummaryModel{
+		data.Subnets = append(data.Subnets, subnetSummaryModel{
 			ID:           types.StringValue(deref(s.Id)),
 			DisplayName:  stringOrNull(s.DisplayName),
 			Tags:         tags.forList(),
@@ -321,18 +296,12 @@ func (d *subnetsDataSource) Read(ctx context.Context, req datasource.ReadRequest
 			Gateway:      stringOrNull(s.Gateway),
 			PrefixLength: types.Int64Value(int64(s.PrefixLength)),
 			AddressPool:  stringOrNull(s.AddressPool),
-			State:        types.StringNull(),
+			State:        enumOrNull(s.State),
 			ClusterID:    stringOrNull(s.ClusterId),
 			SelfLink:     stringOrNull(s.SelfLink),
-		}
-		if s.State != nil {
-			entry.State = types.StringValue(string(*s.State))
-		}
-		data.Subnets = append(data.Subnets, entry)
+		})
 	}
 
-	// A fixed order, so that `subnets[i]` and `cidrs[i]` keep naming the same
-	// subnet on every read: the list operation defines no order of its own.
 	sort.SliceStable(data.Subnets, func(i, j int) bool {
 		return data.Subnets[i].ID.ValueString() < data.Subnets[j].ID.ValueString()
 	})

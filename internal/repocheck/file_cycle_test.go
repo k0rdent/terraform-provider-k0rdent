@@ -17,7 +17,7 @@ import (
 // something another file declares depends on it, and files that all reach
 // each other can only be read, changed and tested together. Lower it when the
 // cycle shrinks. Raise it only for a reason a reviewer agrees to.
-const maxProviderFileCycle = 3
+const maxProviderFileCycle = 1
 
 // TestProviderFileCycleHasNotGrown fails when the largest group of
 // internal/provider files that all reach each other grows past

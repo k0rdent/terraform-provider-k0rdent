@@ -1,6 +1,7 @@
 package acceptance
 
 import (
+	"context"
 	"fmt"
 	"net/http"
 	"runtime"
@@ -9,6 +10,8 @@ import (
 	"time"
 
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/provider"
+
+	"github.com/k0rdent/terraform-provider-k0rdent/internal/testwait"
 )
 
 // Deleting a project keeps what it holds under its id, as the platform does,
@@ -40,23 +43,24 @@ resource %q "test" {
 		// itself, or a later run of it would find it in its new project.
 		// A real API answers 409 while the group is still being made, and
 		// takes its time to remove it after.
-		for i := 0; ; i++ {
+		var delay time.Duration
+		if realAPI {
+			delay = time.Second
+		}
+		testwait.Retry(context.WithoutCancel(t.Context()), 301, 0, func(attempt int) (bool, time.Duration) {
 			status, body, err := callFake(http.MethodDelete, groups+"/"+group)
 			if err == nil && status == http.StatusNotFound {
-				break
+				return true, 0
 			}
 			// A read is what settles the fake's delete.
 			if read, _, rerr := readFake(groups + "/" + group); rerr == nil && read == http.StatusNotFound {
-				break
+				return true, 0
 			}
-			if i == 300 {
+			if attempt == 301 {
 				t.Errorf("the group %s is still there after its delete, which last answered %d: %v %s", group, status, err, body)
-				break
 			}
-			if realAPI {
-				time.Sleep(time.Second)
-			}
-		}
+			return false, delay
+		})
 		c.write(project)
 		c.must("destroy", "-auto-approve")
 	})

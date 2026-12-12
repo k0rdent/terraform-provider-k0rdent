@@ -1,8 +1,3 @@
-// Terraform provider for k0rdent AI.
-//
-// The registry address this binary serves is derived from the provider type
-// name, which is not settled — see internal/provider/names.go. Nothing is
-// published until it is.
 package main
 
 import (
@@ -26,14 +21,10 @@ func main() {
 	flag.Parse()
 
 	opts := providerserver.ServeOpts{
-		// RegistryAddress is the only other place the provider type name
-		// appears in Go, and it is derived rather than written out.
 		Address: provider.RegistryAddress(),
 		Debug:   debug,
 	}
 
-	// The acceptance tests that run this binary set the record file, so the
-	// testing matrix sees what they do. See internal/testmatrix.
 	if file := os.Getenv(testmatrix.RecordEnv); file != "" {
 		if err := testmatrix.Serve(opts.Address, provider.New(version), file, os.Getenv(testmatrix.TestEnv), debug); err != nil {
 			log.Fatal(err.Error())

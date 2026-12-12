@@ -13,6 +13,8 @@ import (
 	"github.com/hashicorp/terraform-plugin-testing/terraform"
 
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/provider"
+
+	"github.com/k0rdent/terraform-provider-k0rdent/internal/testwait"
 )
 
 var (
@@ -632,18 +634,17 @@ func TestAccNetworkInfiniBandImportWithoutIPOverIB(t *testing.T) {
 					var n struct {
 						State string `json:"state"`
 					}
-					for range 20 {
-						if realAPI {
-							// A real network settles in its own time, not
-							// by being read.
-							time.Sleep(3 * time.Second)
-						}
+					var delay time.Duration
+					if realAPI {
+						delay = 3 * time.Second
+					}
+					if testwait.Retry(t.Context(), 20, delay, func(_ int) (bool, time.Duration) {
 						if _, body, err := readFake(path); err != nil || json.Unmarshal(body, &n) != nil {
 							t.Fatalf("reading %s: %v %s", path, err, body)
 						}
-						if n.State == "active" {
-							return
-						}
+						return n.State == "active", delay
+					}) {
+						return
 					}
 					t.Fatalf("%s is still %q after 20 reads", name, n.State)
 				},
@@ -844,6 +845,25 @@ resource %q "test" {
   %s
 }
 `, subnetType, name, networkType, extra)
+}
+
+func TestAccSubnetMissingParentNamesTheScopedLookup(t *testing.T) {
+	fakeOnly(t, "it checks the fake's request id as well as the platform diagnostic")
+	t.Parallel()
+	accTest(t, resource.TestCase{
+		ProtoV6ProviderFactories: protoV6,
+		Steps: []resource.TestStep{{
+			Config: fmt.Sprintf(`
+resource %q "test" {
+  id            = "acc-subnet-missing-parent"
+  network       = "acc-missing-subnet-network"
+  address_pool  = "/v1/regions/`+accRegion+`/networking/address-pools/`+accAddressPool+`"
+  prefix_length = 24
+}
+`, subnetType),
+			ExpectError: regexp.MustCompile(`(?s)not found: network "acc-missing-subnet-network".*Check that .network. names a tenant network.*k0rdent_network.*data source.*Request id: fake-request-id`),
+		}},
+	})
 }
 
 // With `exclude_ranges` left out it is computed, and a change to anything else

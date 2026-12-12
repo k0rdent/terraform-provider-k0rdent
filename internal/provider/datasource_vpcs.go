@@ -27,9 +27,6 @@ func newVPCDataSource() datasource.DataSource  { return &vpcDataSource{} }
 type vpcsDataSource struct{ meta *Meta }
 type vpcDataSource struct{ meta *Meta }
 
-// Read-only: there is no createVPC, updateVPC or deleteVPC. A VPC is
-// created by the cluster or instance-group workflow and goes with its
-// owner. The security-group binding is the one tenant-writable part.
 type vpcEntryModel struct {
 	ID             types.String `tfsdk:"id"`
 	DisplayName    types.String `tfsdk:"display_name"`
@@ -57,13 +54,6 @@ type vpcModel struct {
 	vpcEntryModel
 }
 
-// The scope attributes a project-scoped data source declares.
-//
-// Optional+Computed: the value falls back to the provider block and is written
-// back, so a configuration can read the scope it actually got rather than
-// having to know what the provider was set to. Nothing is lost by the pair
-// here: a data source has no prior state for drift detection to compare
-// against.
 func dataSourceRegionAttribute() schema.StringAttribute {
 	return schema.StringAttribute{
 		Optional:            true,
@@ -73,7 +63,6 @@ func dataSourceRegionAttribute() schema.StringAttribute {
 	}
 }
 
-// See dataSourceRegionAttribute: Optional+Computed for the same reason.
 func dataSourceProjectAttribute() schema.StringAttribute {
 	return schema.StringAttribute{
 		Optional:            true,
@@ -83,7 +72,6 @@ func dataSourceProjectAttribute() schema.StringAttribute {
 	}
 }
 
-// The read-only attributes most data sources carry, with one wording.
 func readDisplayNameAttribute() schema.StringAttribute {
 	return schema.StringAttribute{Computed: true, MarkdownDescription: "Human-friendly name, for display only."}
 }
@@ -130,9 +118,6 @@ func vpcEntryAttributes() map[string]schema.Attribute {
 			Computed:            true,
 			MarkdownDescription: "UID of the owning cluster or instance group.",
 		},
-		// A List, and ordered. The contract is explicit that order is
-		// significant and round-trips what was written, so a Set would discard
-		// information the fabric acts on.
 		nameSecurityGroups: schema.ListAttribute{
 			Computed:    true,
 			ElementType: types.StringType,
@@ -175,7 +160,6 @@ func (d *vpcsDataSource) Schema(_ context.Context, _ datasource.SchemaRequest, r
 			nameProject:          dataSourceProjectAttribute(),
 			nameDisplayNameRegex: displayNameRegexAttribute("VPCs"),
 			nameState:            stateFilterAttribute("VPCs", nameState, vpcStatesFilter, false),
-			// See ADR 0006.
 			"vpcs": schema.ListNestedAttribute{
 				Computed: true,
 				MarkdownDescription: "The VPCs. Sorted by `id`. That order is stable when the " +
@@ -223,8 +207,6 @@ func (d *vpcsDataSource) Read(ctx context.Context, req datasource.ReadRequest, r
 	data.Project = types.StringValue(target.project)
 	data.VPCs = []vpcEntryModel{}
 	ids := []string{}
-	// An unordered response would read to a dependent resource as every element
-	// having changed. `ids` is built from the same slice, so positions agree.
 	sort.SliceStable(vpcs, func(i, j int) bool { return vpcs[i].Id < vpcs[j].Id })
 	for _, v := range vpcs {
 		if !filter.keeps(filterSubject{displayName: v.DisplayName, state: stateString(v.State)}) {
@@ -249,8 +231,6 @@ func (d *vpcsDataSource) Read(ctx context.Context, req datasource.ReadRequest, r
 	resp.Diagnostics.Append(resp.State.Set(ctx, &data)...)
 }
 
-// ownedVPC is the id of the VPC an owner brought with it, found by the owner's
-// uid, or null before the workflow has made one.
 func ownedVPC(ctx context.Context, meta *Meta, target clusterTarget, params k0rdent.ListVPCsParams) (types.String, diag.Diagnostics) {
 	var diags diag.Diagnostics
 	vpcs, ok := listVPCs(ctx, meta, target, params, &diags)
@@ -335,9 +315,6 @@ func (d *vpcDataSource) Read(ctx context.Context, req datasource.ReadRequest, re
 			resp.Diagnostics.Append(resp.State.Set(ctx, &data)...)
 			return
 		}
-		// A data source that cannot find what it was asked for is an error, not
-		// an empty result: the configuration named this VPC and everything
-		// downstream of it is about to be planned against nothing.
 		resp.Diagnostics.AddError(
 			"No such VPC",
 			fmt.Sprintf("No VPC named %q in project %q of region %q. A VPC comes with a "+

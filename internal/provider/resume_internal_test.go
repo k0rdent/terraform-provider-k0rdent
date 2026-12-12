@@ -9,10 +9,13 @@ import (
 	"net/http/httptest"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/hashicorp/terraform-plugin-framework/diag"
+	"github.com/hashicorp/terraform-plugin-framework/provider"
 	"github.com/hashicorp/terraform-plugin-framework/providerserver"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/tfsdk"
@@ -68,7 +71,13 @@ func (p *slowPlatform) refuseRead(status ...int) {
 }
 
 func (p *slowPlatform) serve() *httptest.Server {
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	server := httptest.NewServer(p.handler())
+	p.t.Cleanup(server.Close)
+	return server
+}
+
+func (p *slowPlatform) handler() http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if strings.HasSuffix(r.URL.Path, "/auth/token") {
 			writeJSON(w, map[string]any{"access_token": "t", "token_type": "Bearer", "expires_in": 900})
 			return
@@ -142,9 +151,7 @@ func (p *slowPlatform) serve() *httptest.Server {
 			// cluster's VPCs or its runtime events: empty.
 			writeJSON(w, map[string]any{"items": []any{}})
 		}
-	}))
-	p.t.Cleanup(server.Close)
-	return server
+	})
 }
 
 func (p *slowPlatform) sent(method, suffix string) int {
@@ -171,8 +178,13 @@ type protocolRun struct {
 
 func newProtocolRun(t *testing.T, endpoint, suffix string, set map[string]tftypes.Value, timeouts map[string]string) *protocolRun {
 	t.Helper()
-	ctx := context.Background()
 	p := &aiProvider{version: "test", lookupEnv: envMap(saEnv(nil))}
+	return newProtocolRunWithProvider(t, endpoint, suffix, set, timeouts, p)
+}
+
+func newProtocolRunWithProvider(t *testing.T, endpoint, suffix string, set map[string]tftypes.Value, timeouts map[string]string, p provider.Provider) *protocolRun {
+	t.Helper()
+	ctx := context.Background()
 	ps, err := providerserver.NewProtocol6WithError(p)()
 	if err != nil {
 		t.Fatal(err)
@@ -916,52 +928,76 @@ func TestAResumedClusterWaitSaysWhatItWaitedFor(t *testing.T) {
 func TestADeleteThatStopsWaitingResumesOnTheNextDestroy(t *testing.T) {
 	for kind, hw := range hardwareKinds {
 		t.Run(kind, func(t *testing.T) {
-			k := pendingKinds()[kind]
-			platform := hardwarePlatform(t, kind)
-			run := newProtocolRun(t, platform.serve().URL, hw.suffix, k.plan(t, k.build(&Meta{})),
-				map[string]string{"delete": "100ms"})
-			null := tftypes.NewValue(run.obj, nil)
-			go func() {
-				// Settles the create once it's been sent, so the first apply
-				// finishes.
-				for platform.sent(http.MethodPost, "") == 0 {
-					time.Sleep(time.Millisecond)
+			synctest.Test(t, func(t *testing.T) {
+				k := pendingKinds()[kind]
+				platform := hardwarePlatform(t, kind)
+				var reapAt atomic.Int64
+				path := "/" + hw.id
+				platform.answer = func(r *http.Request, _ map[string]any) {
+					if r.Method == http.MethodPost {
+						platform.settle()
+						return
+					}
+					if threshold := reapAt.Load(); threshold > 0 && r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, path) &&
+						int64(platform.sent(http.MethodGet, path)) >= threshold {
+						platform.reap()
+					}
 				}
-				platform.settle()
-			}()
-			created := run.apply(context.Background(), null, run.plan(null, nil))
-			if errs := diagnosticErrors(created.diags); len(errs) > 0 {
-				t.Fatalf("create: %v", errs)
-			}
+				configured := &protocolHandlerProvider{
+					aiProvider: &aiProvider{version: "test", lookupEnv: envMap(saEnv(nil))},
+					handler:    platform.handler(),
+					t:          t,
+				}
+				run := newProtocolRunWithProvider(t, "http://127.0.0.1", hw.suffix, k.plan(t, k.build(&Meta{})),
+					map[string]string{"delete": "100ms"}, configured)
+				null := tftypes.NewValue(run.obj, nil)
+				created := run.apply(context.Background(), null, run.plan(null, nil))
+				if errs := diagnosticErrors(created.diags); len(errs) > 0 {
+					t.Fatalf("create: %v", errs)
+				}
 
-			first := run.destroy(created.state, created.private)
-			errs := strings.Join(diagnosticErrors(first.diags), "\n")
-			for _, want := range []string{"did not finish deleting", "still `deleting`", "still be running",
-				"`terraform destroy` again", "sending another", "`timeouts`"} {
-				if !strings.Contains(errs, want) {
-					t.Errorf("the error does not say %q:\n%s", want, errs)
+				first := run.destroy(created.state, created.private)
+				errs := strings.Join(diagnosticErrors(first.diags), "\n")
+				for _, want := range []string{"did not finish deleting", "still `deleting`", "still be running",
+					"`terraform destroy` again", "sending another", "`timeouts`"} {
+					if !strings.Contains(errs, want) {
+						t.Errorf("the error does not say %q:\n%s", want, errs)
+					}
 				}
-			}
 
-			// The platform reaps it while the second destroy waits.
-			reads := platform.sent(http.MethodGet, "/"+hw.id)
-			go func() {
-				for platform.sent(http.MethodGet, "/"+hw.id) < reads+2 {
-					time.Sleep(time.Millisecond)
+				// The platform reaps it while the second destroy waits.
+				reapAt.Store(int64(platform.sent(http.MethodGet, path) + 2))
+				second := run.destroy(created.state, created.private)
+				if errs := diagnosticErrors(second.diags); len(errs) > 0 {
+					t.Fatalf("the second destroy failed: %v", errs)
 				}
-				platform.reap()
-			}()
-			second := run.destroy(created.state, created.private)
-			if errs := diagnosticErrors(second.diags); len(errs) > 0 {
-				t.Fatalf("the second destroy failed: %v", errs)
-			}
-			if !second.state.IsNull() {
-				t.Error("the object is still in state after the second destroy")
-			}
-			if n := platform.sent(http.MethodDelete, ""); n != 1 {
-				t.Errorf("%d deletes sent, want one", n)
-			}
+				if !second.state.IsNull() {
+					t.Error("the object is still in state after the second destroy")
+				}
+				if n := platform.sent(http.MethodDelete, ""); n != 1 {
+					t.Errorf("%d deletes sent, want one", n)
+				}
+			})
 		})
+	}
+}
+
+// protocolHandlerProvider keeps provider configuration and the protocol path
+// in the test while serving its HTTP requests inside the virtual clock.
+type protocolHandlerProvider struct {
+	*aiProvider
+	handler http.Handler
+	t       *testing.T
+}
+
+func (p *protocolHandlerProvider) Configure(ctx context.Context, req provider.ConfigureRequest, resp *provider.ConfigureResponse) {
+	p.aiProvider.Configure(ctx, req, resp)
+	if !resp.Diagnostics.HasError() {
+		meta, ok := resp.ResourceData.(*Meta)
+		if !ok || meta == nil {
+			p.t.Fatalf("provider configuration returned %T, want *Meta", resp.ResourceData)
+		}
+		meta.Client = testHandlerClient(p.t, p.handler)
 	}
 }
 

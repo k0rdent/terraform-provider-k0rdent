@@ -7,8 +7,6 @@ import (
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent"
 )
 
-// An entry with no ref has no key to sit under. Keyed by "" it would collide
-// with any other such entry and the map would keep whichever came last.
 func TestFileStoreDataSkipsAConsumerStatusWithNoRef(t *testing.T) {
 	f := decodeInto[k0rdent.FileStore](t, `{"id":"fs","consumerStatus":[
 		{"state":"failed"},

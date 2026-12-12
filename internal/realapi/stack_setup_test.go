@@ -20,6 +20,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/k0rdent/terraform-provider-k0rdent/internal/testwait"
 )
 
 // TestRealAPIStack is make real-api-stack: it builds the local kind stack make
@@ -62,10 +64,6 @@ const (
 	// make live upgrades across this type's versions, so it gets three.
 	kindClusterType = "seed-ct-local"
 	kindVersions    = 3
-	// Subnets on a VPC and an interface on the worker pool, for full/'s
-	// subnets and security group. The walkthroughs take the newest type, and
-	// the API lists the newest first, so it's published after the other.
-	kindSubnetType = "kind-ct-subnets"
 	// A cluster type shaped like the fake's gpu-training: kind-ct-subnets'
 	// networks and worker pool, a control-plane pool beside it and three
 	// versions, for the tests that name a control-plane pool or a second
@@ -85,7 +83,7 @@ const (
 	kindProjectSA    = "sa-terraform-real-api-project"
 	kindOrgSA        = "sa-terraform-real-api-org"
 	// What a kind stack can't do that a walkthrough asks for. TESTING.md says why.
-	kindGapsNamed = "subnet-cidr no-file-store no-hosts"
+	kindGapsNamed = "subnet-cidr no-hosts"
 )
 
 // kindStack is one run of make real-api-stack.
@@ -107,7 +105,7 @@ func buildStack(ctx context.Context, o *output, repo string) error {
 		return err
 	}
 	started := time.Now()
-	for _, step := range []func(context.Context) error{s.install, s.forward, s.seed, s.credentials} {
+	for _, step := range []func(context.Context) error{s.install, s.forward, s.seed, s.seedStorage, s.credentials} {
 		if err := step(ctx); err != nil {
 			return err
 		}
@@ -277,6 +275,8 @@ func (s *kindStack) claim(ctx context.Context) error {
 // for, and the sign-in callback on this stack's forwarded auth port. Without
 // the second region the kind values' own list applies, and the install drops
 // a second region an earlier run added.
+//
+// Multi-region provisioning uses the API checkout's Go version from go.work.
 func (s *kindStack) install(ctx context.Context) error {
 	s.o.step("The cluster and the API")
 	regions := ""
@@ -314,7 +314,7 @@ func (s *kindStack) install(ctx context.Context) error {
 			return s.make(w, "kind-multi-install-extras", "KIND_GLOBAL_CLUSTER="+s.cluster)
 		}},
 		{"provision", "Read the log, then run this again. It's safe to repeat.", func(w io.Writer) error {
-			return cmd(w, []string{"MANIFEST=" + manifest}, "make", "-C", s.src, "kind-multi-provision-mock", "KIND_GLOBAL_CLUSTER="+s.cluster)
+			return cmd(w, []string{"MANIFEST=" + manifest, "GOTOOLCHAIN=auto"}, "make", "-C", s.src, "kind-multi-provision-mock", "KIND_GLOBAL_CLUSTER="+s.cluster)
 		}},
 	} {
 		if err := s.logged(ctx, st.name, st.next, st.f); err != nil {
@@ -325,9 +325,8 @@ func (s *kindStack) install(ctx context.Context) error {
 }
 
 // stackManifest writes the kind manifest with more roles for the
-// administrator: compute-admin on the organization, to issue the
-// organization's service account the walkthroughs use, and the three platform
-// roles that publish the region's catalog.
+// administrator to issue the organization's walkthrough service account and
+// publish the region's catalog.
 func (s *kindStack) stackManifest() (string, error) {
 	raw, err := os.ReadFile(s.manifest)
 	if err != nil {
@@ -339,7 +338,7 @@ func (s *kindStack) stackManifest() (string, error) {
 	}
 	var b strings.Builder
 	b.WriteString(before + "\npolicies:\n")
-	for _, r := range []string{"compute-admin:org", "cluster-admin:platform", "compute-admin:platform", "infrastructure-admin:platform"} {
+	for _, r := range []string{"compute-admin:org", "cluster-admin:platform", "compute-admin:platform", "infrastructure-admin:platform", "storage-admin:platform"} {
 		role, scope, _ := strings.Cut(r, ":")
 		fmt.Fprintf(&b, "  - role: %s\n    principal: {type: user, id: %s}\n", role, kindAdminID)
 		if scope == "org" {
@@ -699,12 +698,12 @@ func (s *kindStack) dropOtherProject() error {
 		fmt.Fprintln(s.o.err, string(out[:min(len(out), 600)]))
 		return fail("deleting project %s, which an earlier run made for the second region, answered %d (%v). To start clean: REAL_API_FRESH=1 make real-api-stack", kindOtherProject, code, err)
 	}
-	for range 60 {
-		if code, _, err = call(s.admin, http.MethodGet, s.gw+project, nil); err == nil && code == 404 {
-			s.o.good("deleted project %s, which an earlier run made for the second region", kindOtherProject)
-			return nil
-		}
-		time.Sleep(2 * time.Second)
+	if testwait.Retry(context.Background(), 60, 0, func(_ int) (bool, time.Duration) {
+		code, _, err = call(s.admin, http.MethodGet, s.gw+project, nil)
+		return err == nil && code == 404, 2 * time.Second
+	}) {
+		s.o.good("deleted project %s, which an earlier run made for the second region", kindOtherProject)
+		return nil
 	}
 	return fail("project %s, which an earlier run made for the second region, is still there 2 minutes after its delete (HTTP %d). To start clean: REAL_API_FRESH=1 make real-api-stack", kindOtherProject, code)
 }
@@ -832,22 +831,24 @@ func signinClient(v any, kind string) string {
 // credential gets ten mints a minute, so a 429 is waited out as Retry-After
 // asks, twice at most, rather than taken as a broken credential.
 func (s *kindStack) mint(id, secret string) string {
-	for try := 1; try <= 3; try++ {
+	var token string
+	testwait.Retry(context.Background(), 3, 0, func(attempt int) (bool, time.Duration) {
 		code, out, err := call("", http.MethodPost, s.gw+"/v1/regions/global/auth/token",
 			map[string]string{"grant_type": "client_credentials", "client_id": id, "client_secret": secret})
 		var minted struct {
 			AccessToken string `json:"access_token"`
 		}
 		if err == nil && code == 200 && json.Unmarshal(out, &minted) == nil {
-			return minted.AccessToken
+			token = minted.AccessToken
+			return true, 0
 		}
-		if code != 429 || try == 3 {
+		if code != 429 || attempt == 3 {
 			s.o.note("the token request to %s answered %d", s.gw, code)
-			return ""
+			return true, 0
 		}
-		time.Sleep(61 * time.Second)
-	}
-	return ""
+		return false, 61 * time.Second
+	})
+	return token
 }
 
 // credentialsWork is whether both credentials mint, and the project's can
@@ -1002,7 +1003,7 @@ func TestRealAPIStackInputs(t *testing.T) {
 	gitIn(t, src, "init", "-q")
 	gitIn(t, src, "add", "-A")
 	commit("commit", "-q", "-m", "tagged")
-	gitIn(t, src, "tag", "v1.3.0-rc.5")
+	commit("tag", "v1.3.0-rc.5")
 	// Another tag on the same commit, which git describe prefers.
 	commit("tag", "-a", "-m", "other", "aa-other")
 	bin, deleted := t.TempDir(), filepath.Join(t.TempDir(), "deleted")

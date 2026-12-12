@@ -14,50 +14,21 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/types"
 )
 
-// A cluster's `sshAccess`: the Linux users written onto every node when it is
-// provisioned, each with the public keys allowed to log in as that user. It's
-// the same shape as an instance group's. `Cluster` doesn't carry it: the
-// platform reports it at its own path, `listClusterSshAccess`, which a read
-// asks after the cluster itself.
-//
-// Not every landscape serves that path. Where it's missing, state keeps what
-// it held, which is what a create sent. The contract makes the users
-// immutable after create ("cannot be changed or removed from a running
-// cluster"), so a change is a replacement. That holds only while state's value
-// is known to be what the nodes carry: sent by a create, or read from the
-// platform. A cluster imported where the path is missing, or created by an
-// older version, has no such value. There a changed value is recorded in
-// place, sends nothing, and the plan says the nodes keep the users they have.
-
-// sshAccessRecordedKey is set once the cluster's `ssh_access` in state is what
-// its nodes carry: on a create, and on every read that got the users from the
-// platform.
 var sshAccessRecordedKey = privateKey[bool]{"ssh_access_recorded", "the recorded SSH access"}
 
 func recordSSHAccess(ctx context.Context, private privateWriter) diag.Diagnostics {
 	return sshAccessRecordedKey.set(ctx, private, true)
 }
 
-// sshAccessRecorded reports whether state's `ssh_access` is what the nodes
-// carry.
 func sshAccessRecorded(ctx context.Context, private privateState) bool {
 	recorded, _ := sshAccessRecordedKey.get(ctx, private)
 	return recorded
 }
 
-// noSSHUsers is a set with no users in it: null or empty.
 func noSSHUsers(v types.Set) bool {
 	return v.IsNull() || (!v.IsUnknown() && len(v.Elements()) == 0)
 }
 
-// clusterSSHAccessRequiresReplace replaces a cluster whose recorded
-// `ssh_access` has changed, since the platform can't change it on a running
-// cluster. Null and `[]` both ask for no users, so moving between them
-// replaces nothing. Without a record there's nothing to compare against, so
-// the change is recorded in place: see warnUnrecordedSSHAccess. Nor does a
-// configuration with no users, against a cluster whose last read held users
-// the platform had released (teardown_read.go): both say there are none. Nor
-// do keys that only moved, as keysOnlyMoved says.
 func clusterSSHAccessRequiresReplace(ctx context.Context, req planmodifier.SetRequest, resp *setplanmodifier.RequiresReplaceIfFuncResponse) {
 	if noSSHUsers(req.PlanValue) && wasReleased(ctx, req.Private) {
 		return
@@ -69,8 +40,6 @@ func clusterSSHAccessRequiresReplace(ctx context.Context, req planmodifier.SetRe
 		(!noSSHUsers(req.PlanValue) || !noSSHUsers(req.StateValue))
 }
 
-// warnUnrecordedSSHAccess says what an in-place `ssh_access` change on an
-// unrecorded cluster does, which is nothing to its nodes.
 func warnUnrecordedSSHAccess(ctx context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse) {
 	if req.State.Raw.IsNull() || req.Plan.Raw.IsNull() || sshAccessRecorded(ctx, req.Private) {
 		return
@@ -78,8 +47,6 @@ func warnUnrecordedSSHAccess(ctx context.Context, req resource.ModifyPlanRequest
 	unrecordedSSHAccessWarning(ctx, req.State, req.Plan, &resp.Diagnostics)
 }
 
-// unrecordedSSHAccessWarning is warnUnrecordedSSHAccess once it's known
-// that state has no record: a warning when the plan changes `ssh_access`.
 func unrecordedSSHAccessWarning(ctx context.Context, state tfsdk.State, plan tfsdk.Plan, diags *diag.Diagnostics) {
 	var planned, prior types.Set
 	if plan.GetAttribute(ctx, path.Root(nameSSHAccess), &planned).HasError() ||
@@ -99,9 +66,6 @@ func unrecordedSSHAccessWarning(ctx context.Context, state tfsdk.State, plan tfs
 			"-replace` with its address, then remove `allow_replace`. That deletes it and creates it again.")
 }
 
-// clusterSSHAccessState is prior state's `ssh_access`, kept when the platform
-// says nothing about it. A prior with no type, from a model built by hand, is
-// null.
 func clusterSSHAccessState(prior types.Set) types.Set {
 	if prior.ElementType(context.Background()) == nil {
 		return types.SetNull(sshUserObjectType())
@@ -109,30 +73,18 @@ func clusterSSHAccessState(prior types.Set) types.Set {
 	return prior
 }
 
-// sshAccessRouteMissing reports whether a status says the landscape doesn't
-// serve `listClusterSshAccess`. A 404 is that whoever answered it: without the
-// service's envelope a router or region guard had no route for the path, and
-// with it, moments after the cluster read 200, the read raced a delete that
-// the next refresh will see. Neither says anything about the users. A 405 or a
-// 501 is a server that knows the path and not the read.
 func sshAccessRouteMissing(status int) bool {
 	return status == http.StatusNotFound || status == http.StatusMethodNotAllowed ||
 		status == http.StatusNotImplemented
 }
 
-// readSSHAccess is the cluster's `ssh_access` after a read, and whether it
-// came from the platform. Where the landscape doesn't serve the read, prior
-// state is kept without a word. Any other failure keeps it too, with a
-// warning, since a refresh shouldn't stop over a field the platform never
-// changes.
 func (r *clusterResource) readSSHAccess(ctx context.Context, target clusterTarget, id string, prior types.Set) (types.Set, bool, diag.Diagnostics) {
 	got, err := r.meta.Client.ListClusterSshAccessWithResponse(ctx, target.region, target.project, id)
 	if err == nil && got.JSON200 != nil {
 		v, diags := sshAccessState(ctx, got.JSON200, clusterSSHAccessState(prior))
 		return v, !diags.HasError(), diags
 	}
-	// Checked whatever err says: the client reports a body it can't decode
-	// as an error, and a router's 404 needn't be the contract's shape.
+	// Checked before err: the client reports a router's undecodable 404 body as an error.
 	if got != nil && sshAccessRouteMissing(got.StatusCode()) {
 		return clusterSSHAccessState(prior), false, nil
 	}

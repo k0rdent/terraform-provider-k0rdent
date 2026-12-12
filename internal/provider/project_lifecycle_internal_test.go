@@ -153,7 +153,7 @@ func deleteProjectWith(t *testing.T, api *projectAPI, allow bool) resource.Delet
 func deleteProjectTuned(t *testing.T, api *projectAPI, tune func(*Meta)) resource.DeleteResponse {
 	t.Helper()
 	server := api.serve(t)
-	t.Cleanup(server.Close)
+	defer server.Close()
 	state := projectState(t, nil)
 	resp := resource.DeleteResponse{State: state}
 	r := &projectResource{meta: testClusterMeta(t, server.URL, time.Minute)}

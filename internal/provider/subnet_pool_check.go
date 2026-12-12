@@ -15,20 +15,6 @@ import (
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent"
 )
 
-// A subnet that can't come out of its pool is refused at plan.
-//
-// The platform checks a subnet's prefix_length against the pool's
-// minPrefixLength and maxPrefixLength at create, which is hours into an apply
-// that creates a cluster first. The pool's read answers both bounds, and its
-// prefixes say the largest block it could ever give, so a size outside either
-// is refused here with the numbers.
-//
-// The pool doesn't report its free space, so a pool too full for the size
-// still fails at create, with INSUFFICIENT_CAPACITY and the guidance in
-// error_guidance.go. Nothing here guesses at it.
-
-// addressPool reads a pool, once per process, for the plan-time check and for
-// a subnet's read. It's false when the read failed or answered no pool.
 func addressPool(ctx context.Context, m *Meta, region, id string) (k0rdent.AddressPool, bool) {
 	return m.addressPools.get(region+"/"+id, func() (k0rdent.AddressPool, bool) {
 		got, err := m.Client.GetAddressPoolWithResponse(ctx, region, id)
@@ -44,11 +30,6 @@ func addressPool(ctx context.Context, m *Meta, region, id string) (k0rdent.Addre
 	})
 }
 
-// checkSubnetFitsPool refuses a subnet create whose prefix_length its pool
-// can't give. A subnet that exists keeps its size whatever the pool says now,
-// so only a new one, or one being replaced onto another pool or size, asks.
-// Any value unknown at plan, or a pool that can't be read, is left to the
-// platform.
 func checkSubnetFitsPool(ctx context.Context, meta *Meta, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse) {
 	if meta == nil || meta.Client == nil || req.Plan.Raw.IsNull() {
 		return
@@ -82,15 +63,12 @@ func checkSubnetFitsPool(ctx context.Context, meta *Meta, req resource.ModifyPla
 	if !ok {
 		return
 	}
-	// Local: decided from the pool's read, which the platform answered.
 	resp.Diagnostics.Append(subnetPoolProblems(id, got, length.ValueInt64())...)
 }
 
-// addressPoolRef is the region and id a subnet's address_pool names: a URI
-// the platform gave, or a bare id in the subnet's own region. Either form must
-// be one plain path segment, since a URI's segments arrive unescaped.
 func addressPoolRef(ref string, region types.String) (string, string, bool) {
 	if p, ok := addressPoolRoute.params(ref); ok {
+		// A URI's segments arrive unescaped, and both go into a request path.
 		if !pathSegment.MatchString(p[nameRegion]) || !pathSegment.MatchString(p["id"]) {
 			return "", "", false
 		}
@@ -102,9 +80,6 @@ func addressPoolRef(ref string, region types.String) (string, string, bool) {
 	return "", "", false
 }
 
-// subnetPoolProblems is what's wrong with asking pool id for a /length,
-// against the bounds and prefixes its read reports. A bound the read leaves
-// out isn't checked.
 func subnetPoolProblems(id string, pool k0rdent.AddressPool, length int64) diag.Diagnostics {
 	var diags diag.Diagnostics
 	at := path.Root(namePrefixLength)
@@ -126,8 +101,6 @@ func subnetPoolProblems(id string, pool k0rdent.AddressPool, length int64) diag.
 	return diags
 }
 
-// largestBlock is the shortest prefix length among a pool's prefixes, the
-// largest block it could give. It's false when none parses.
 func largestBlock(prefixes []string) (int, bool) {
 	best, found := 0, false
 	for _, s := range prefixes {
@@ -163,3 +136,5 @@ func poolRangeAdvice(minLen, maxLen *int32) string {
 		return fmt.Sprintf("to %d or less", *maxLen)
 	}
 }
+
+var addressPoolRoute = routeOf("getAddressPool")

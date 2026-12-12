@@ -11,9 +11,6 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/diag"
 )
 
-// A read by id refused with a 403 falls back to the project list. When that
-// list can't be read either, the diagnostic says so, rather than that the
-// list doesn't show the project.
 func TestAFallbackListThatFailsIsReportedAsAFailure(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")

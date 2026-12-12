@@ -26,31 +26,11 @@ import (
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent"
 )
 
-// An instance group's `sshAccess`: the Linux users written into every host's
-// cloud-init at provisioning time, each with the public keys allowed to log
-// in as that user.
-//
-// A group created without it can fail with INVALID_CONFIGURATION. The contract
-// calls the field optional, so the provider does too, and
-// missingSSHAccessAdvice names the likely cause beside the platform's answer.
-//
-// The platform returns entries sorted by username, each user's keys in the
-// order they were sent.
-// So the entries are a set, and the keys inside one are a list.
-
 var sshUsernamePattern = regexp.MustCompile(k0rdent.SshUserUsernamePattern)
 
-// sshKeyPattern is one line with no whitespace at either end. The platform
-// trims each key when it stores it and again when it reads it back
-// (on a k0rdent API build from main), so a key sent
-// with the trailing newline that `file()` keeps from a .pub file reads back
-// different. The create would fail as an inconsistent result after the hosts
-// were provisioned, and the next plan would replace the group. Refusing it at
-// plan time costs a `trimspace()`.
+// The platform trims stored keys, so a padded key would read back changed.
 var sshKeyPattern = regexp.MustCompile(`^\S(.*\S)?$`)
 
-// Descriptions shared by the resource and the data source. The pattern and
-// the bounds are the client's, the ones the validators check.
 var (
 	sshUsernameDescription = "Linux username to provision on every host. Must match " +
 		"`" + k0rdent.SshUserUsernamePattern + "`."
@@ -71,12 +51,6 @@ const (
 	sshDisplayNameDescription = "Human-friendly name for this entry."
 )
 
-// missingSSHAccessAdvice names the likely cause when a group created with no
-// `ssh_access` users, left out or `[]`, settles `failed` with reason
-// INVALID_CONFIGURATION, since the platform's answer doesn't name it. last is
-// the final body the wait read, and the reason is taken from it, not from any
-// message.
-// Any other failure, or a group that had users, gets no advice.
 func missingSSHAccessAdvice(access types.Set, last *k0rdent.InstanceGroup) string {
 	if last == nil || last.State == nil || *last.State != k0rdent.InstanceGroupStateFailed ||
 		last.StateReason == nil || *last.StateReason != k0rdent.StateReasonINVALIDCONFIGURATION {
@@ -89,13 +63,6 @@ func missingSSHAccessAdvice(access types.Set, last *k0rdent.InstanceGroup) strin
 		"then apply again, which replaces the group."
 }
 
-// sshAccessRequiresReplace makes every change to `ssh_access` a replacement
-// but two, which record the change in place and send nothing. One is a
-// configuration with no users, planned against a group whose last read held
-// users the platform had released (teardown_read.go): the platform and the
-// configuration agree there are none. The other is keys written for users an
-// import read with none, or keys moved to or from `ssh_public_keys_wo`: see
-// keysOnlyMoved.
 func sshAccessRequiresReplace(ctx context.Context, req planmodifier.SetRequest, resp *setplanmodifier.RequiresReplaceIfFuncResponse) {
 	if keysOnlyMoved(ctx, req, &resp.Diagnostics) {
 		return
@@ -104,9 +71,6 @@ func sshAccessRequiresReplace(ctx context.Context, req planmodifier.SetRequest, 
 	resp.RequiresReplace = !none || !wasReleased(ctx, req.Private)
 }
 
-// keysUnknown reports whether a user's keys aren't all known at plan: the
-// list, or any key in it, such as a key another resource makes in the same
-// apply. Either way there's nothing to compare yet.
 func keysUnknown(keys types.List) bool {
 	if keys.IsUnknown() {
 		return true
@@ -119,10 +83,6 @@ func keysUnknown(keys types.List) bool {
 	return false
 }
 
-// keysOnlyMoved reports whether only where the keys are written changed: keys
-// written over none after an import, moved between `ssh_public_keys` and
-// `ssh_public_keys_wo`, or left out. Keys are compared by fingerprint, and
-// ones with nothing to compare against are recorded with a warning.
 func keysOnlyMoved(ctx context.Context, req planmodifier.SetRequest, diags *diag.Diagnostics) bool {
 	writeOnly, unknown, d := configuredWriteOnlyKeys(ctx, req.Config)
 	if d.HasError() || unknown {
@@ -131,12 +91,6 @@ func keysOnlyMoved(ctx context.Context, req planmodifier.SetRequest, diags *diag
 	return keysMoved(ctx, req.StateValue, req.PlanValue, writeOnly, loadFingerprints(ctx, req.Private), diags)
 }
 
-// keysMoved is keysOnlyMoved given the write-only keys configured and the
-// fingerprints of the keys the nodes were made with. Keys with none to check
-// against are recorded in place here, and so are the references of a user
-// with none, which only planUncheckedKeys plans unknown: the update it plans
-// stops at the apply, so nothing is ever recorded unchecked, and it's no
-// replacement.
 func keysMoved(ctx context.Context, state, plan types.Set, writeOnly, madeWith map[string][]string, diags *diag.Diagnostics) bool {
 	if state.IsNull() || state.IsUnknown() || plan.IsNull() || plan.IsUnknown() || state.Equal(plan) {
 		return false
@@ -146,10 +100,7 @@ func keysMoved(ctx context.Context, state, plan types.Set, writeOnly, madeWith m
 		len(held) != len(planned) {
 		return false
 	}
-	byName := make(map[string]sshUserModel, len(held))
-	for _, u := range held {
-		byName[u.Username.ValueString()] = u
-	}
+	byName := sshUsersByName(held)
 	for _, p := range planned {
 		name := p.Username.ValueString()
 		h, ok := byName[name]
@@ -159,44 +110,48 @@ func keysMoved(ctx context.Context, state, plan types.Set, writeOnly, madeWith m
 			(!blocked && (p.Credentials.IsUnknown() || !h.Credentials.Equal(p.Credentials))) {
 			return false
 		}
-		// Each held user once, so a username written twice can't stand in
-		// for a user the plan drops.
+		// Each held user once, so a duplicate username can't replace a dropped one.
 		delete(byName, name)
 		if h.SSHPublicKeys.Equal(p.SSHPublicKeys) {
 			continue
 		}
-		// What the nodes were made with: the fingerprints held from the create
-		// or the import, or the keys state holds. With neither, nothing can be
-		// compared, and planUncheckedKeys plans the update the apply stops,
-		// whether the configured key is known yet or not.
-		have, known := madeWith[name]
-		if !known && !keysUnknown(h.SSHPublicKeys) && len(h.SSHPublicKeys.Elements()) > 0 {
-			var keys []string
-			diags.Append(h.SSHPublicKeys.ElementsAs(ctx, &keys, false)...)
-			have, known = fingerprintList(keys), true
-		}
-		if keysUnknown(p.SSHPublicKeys) || keysUnknown(h.SSHPublicKeys) {
-			if !known {
-				continue
-			}
-			return false // not known until the apply, so it can't be the key held
-		}
-		want, ok := writeOnly[name]
-		if ok && want == nil {
-			return false // not known until the apply
-		}
-		if !ok {
-			diags.Append(p.SSHPublicKeys.ElementsAs(ctx, &want, false)...)
-		}
-		if len(want) > 0 && known && !sameFingerprints(fingerprintList(want), have) {
+		if !sshKeysMatchMove(ctx, h, p, writeOnly, madeWith, diags) {
 			return false
 		}
 	}
 	return true
 }
 
-// sshAccessRequest turns the configured set into the create body's list. Nil
-// when the configuration has none, so the field is left out of the request.
+func sshKeysMatchMove(ctx context.Context, held, planned sshUserModel, writeOnly, madeWith map[string][]string, diags *diag.Diagnostics) bool {
+	name := planned.Username.ValueString()
+	have, known := madeWith[name]
+	heldUnknown := keysUnknown(held.SSHPublicKeys)
+	if !known && !heldUnknown && len(held.SSHPublicKeys.Elements()) > 0 {
+		var keys []string
+		diags.Append(held.SSHPublicKeys.ElementsAs(ctx, &keys, false)...)
+		have, known = fingerprintList(keys), true
+	}
+	if keysUnknown(planned.SSHPublicKeys) || heldUnknown {
+		return !known
+	}
+	want, supplied := writeOnly[name]
+	if supplied && want == nil {
+		return false
+	}
+	if !supplied {
+		diags.Append(planned.SSHPublicKeys.ElementsAs(ctx, &want, false)...)
+	}
+	return len(want) == 0 || !known || sameFingerprints(fingerprintList(want), have)
+}
+
+func sshUsersByName(users []sshUserModel) map[string]sshUserModel {
+	byName := make(map[string]sshUserModel, len(users))
+	for _, user := range users {
+		byName[user.Username.ValueString()] = user
+	}
+	return byName
+}
+
 func sshAccessRequest(ctx context.Context, v types.Set, writeOnly map[string][]string) (*[]k0rdent.SshUser, diag.Diagnostics) {
 	var diags diag.Diagnostics
 	if v.IsNull() || v.IsUnknown() {
@@ -231,18 +186,10 @@ func sshAccessRequest(ctx context.Context, v types.Set, writeOnly map[string][]s
 	return &out, diags
 }
 
-// sshAccessValue maps the platform's echo to a set. An absent or empty echo
-// is null.
 func sshAccessValue(ctx context.Context, echo *[]k0rdent.SshUser) (types.Set, diag.Diagnostics) {
 	return sshAccessValueOver(ctx, echo, nil)
 }
 
-// sshAccessValueOver is sshAccessValue with each user's prior keys, by
-// username, for a user echoed without keys. A user always has at least one
-// key, so an echo with none says nothing about them: an API that registers
-// the keys as SSH key credentials answers with references to those instead
-// (the k0rdent API v1.3.0-rc.1 on clusters). Taking that as "no keys" would plan a
-// replacement on every refresh.
 func sshAccessValueOver(ctx context.Context, echo *[]k0rdent.SshUser, priorKeys map[string]types.List) (types.Set, diag.Diagnostics) {
 	var diags diag.Diagnostics
 	if echo == nil || len(*echo) == 0 {
@@ -259,6 +206,7 @@ func sshAccessValueOver(ctx context.Context, echo *[]k0rdent.SshUser, priorKeys 
 		if len(echoed) == 0 {
 			keys = types.ListNull(types.StringType)
 		}
+		// An echo of references without keys says nothing about the keys.
 		if prior, ok := priorKeys[u.Username]; ok && len(echoed) == 0 {
 			keys = prior
 		}
@@ -280,21 +228,10 @@ func sshAccessValueOver(ctx context.Context, echo *[]k0rdent.SshUser, priorKeys 
 	return set, diags
 }
 
-// sshAccessState is the resource's reading of the echo against what state
-// held before.
-//
-//   - An echo with entries is the value. A set compares without order, so the
-//     platform sorting the entries is no change.
-//   - No echo at all, with a known value in state, keeps that value. An API
-//     that does not echo the field says nothing about it, and treating that as
-//     "removed" would plan a replacement of every group on each refresh.
-//   - An empty echo, or none, with nothing in state, is null. An empty echo
-//     keeps a state that was itself an empty set, so `ssh_access = []` plans
-//     clean.
-//   - A user echoed without keys keeps the keys state held for that username.
 func sshAccessState(ctx context.Context, echo *[]k0rdent.SshUser, prior types.Set) (types.Set, diag.Diagnostics) {
 	priorKnown := !prior.IsNull() && !prior.IsUnknown()
 	switch {
+	// An API that doesn't echo the field says nothing about it.
 	case echo == nil && priorKnown:
 		return prior, nil
 	case echo != nil && len(*echo) == 0 && priorKnown && len(prior.Elements()) == 0:
@@ -315,8 +252,6 @@ func sshAccessState(ctx context.Context, echo *[]k0rdent.SshUser, prior types.Se
 	return sshAccessValueOver(ctx, echo, priorKeys)
 }
 
-// sshUserNestedObject is one `ssh_access` entry, the same on an instance
-// group and a cluster: a Linux user and the public keys allowed to log in as it.
 func sshUserNestedObject() schema.NestedAttributeObject {
 	return schema.NestedAttributeObject{
 		Attributes: map[string]schema.Attribute{
@@ -376,8 +311,6 @@ func sshUserNestedObject() schema.NestedAttributeObject {
 	}
 }
 
-// sshFingerprint is a key's SHA-256 fingerprint as `ssh-keygen -l` prints it,
-// or "" for a line that isn't a key.
 func sshFingerprint(line string) string {
 	f := strings.Fields(line)
 	if len(f) < 2 {
@@ -390,10 +323,6 @@ func sshFingerprint(line string) string {
 	sum := sha256.Sum256(blob)
 	return "SHA256:" + base64.RawStdEncoding.EncodeToString(sum[:])
 }
-
-// sshKeyFingerprintsKey holds, by username, the fingerprints of the keys the
-// nodes were made with.
-var sshKeyFingerprintsKey = privateKey[map[string][]string]{"ssh_key_fingerprints", "the SSH key fingerprints"}
 
 func fingerprintsOf(keys map[string][]string) map[string][]string {
 	out := make(map[string][]string, len(keys))
@@ -413,17 +342,6 @@ func fingerprintList(keys []string) []string {
 	return out
 }
 
-func saveFingerprints(ctx context.Context, private privateWriter, fps map[string][]string) diag.Diagnostics {
-	return sshKeyFingerprintsKey.set(ctx, private, fps)
-}
-
-func loadFingerprints(ctx context.Context, private privateState) map[string][]string {
-	fps, _ := sshKeyFingerprintsKey.get(ctx, private)
-	return fps
-}
-
-// writeOnlyKeys reads `ssh_public_keys_wo`. A user whose keys aren't known yet
-// maps to nil, and unknown says the whole map isn't.
 func writeOnlyKeys(ctx context.Context, v types.Map) (keys map[string][]string, unknown bool, diags diag.Diagnostics) {
 	if v.IsNull() || v.IsUnknown() {
 		return nil, v.IsUnknown(), nil
@@ -444,8 +362,6 @@ func writeOnlyKeys(ctx context.Context, v types.Map) (keys map[string][]string, 
 	return keys, false, diags
 }
 
-// sshAccessWithoutUnknownCredentials makes any reference list still unknown
-// after an apply null, for a landscape that doesn't report them.
 func sshAccessWithoutUnknownCredentials(ctx context.Context, v types.Set, diags *diag.Diagnostics) types.Set {
 	if v.IsNull() || v.IsUnknown() {
 		return v
@@ -462,7 +378,6 @@ func sshAccessWithoutUnknownCredentials(ctx context.Context, v types.Set, diags 
 	return out
 }
 
-// configuredWriteOnlyKeys is writeOnlyKeys from a configuration, if there is one.
 func configuredWriteOnlyKeys(ctx context.Context, config tfsdk.Config) (map[string][]string, bool, diag.Diagnostics) {
 	if config.Raw.IsNull() || !config.Raw.IsKnown() {
 		return nil, false, nil
@@ -474,10 +389,7 @@ func configuredWriteOnlyKeys(ctx context.Context, config tfsdk.Config) (map[stri
 	return writeOnlyKeys(ctx, v)
 }
 
-// refsByUsername keeps each user's keys and references from state, by
-// username, where the configuration leaves them out. So moving keys to
-// `ssh_public_keys_wo` plans no change. UseStateForUnknown matches set
-// elements by position, which swaps them. On a create there's nothing to keep.
+// UseStateForUnknown matches set elements by position, which swaps users.
 type refsByUsername struct{ described }
 
 var keepRefsByUsername = refsByUsername{"keys and references kept from state, by username"}
@@ -492,42 +404,24 @@ func (refsByUsername) PlanModifySet(ctx context.Context, req planmodifier.SetReq
 		(!state.IsNull() && state.ElementsAs(ctx, &held, false).HasError()) {
 		return
 	}
-	byName := make(map[string]sshUserModel, len(held))
-	for _, u := range held {
-		byName[u.Username.ValueString()] = u
-	}
-	// Only what the configuration leaves out: a value configured but unknown
-	// at plan stays unknown.
+	byName := sshUsersByName(held)
 	var configured []sshUserModel
 	if req.ConfigValue.IsNull() || req.ConfigValue.IsUnknown() ||
 		req.ConfigValue.ElementsAs(ctx, &configured, false).HasError() {
 		return
 	}
-	leftOut := make(map[string]sshUserModel, len(configured))
-	for _, u := range configured {
-		if !u.Username.IsUnknown() {
-			leftOut[u.Username.ValueString()] = u
-		}
-	}
+	leftOut := sshUsersByName(slices.DeleteFunc(configured, func(u sshUserModel) bool { return u.Username.IsUnknown() }))
 	for i, u := range planned {
 		if u.Username.IsUnknown() {
 			continue
 		}
 		name := u.Username.ValueString()
-		h, ok := byName[name]
 		c, inConfig := leftOut[name]
 		if !inConfig {
 			continue
 		}
-		if u.Credentials.IsUnknown() && c.Credentials.IsNull() && ok {
-			planned[i].Credentials = h.Credentials
-		}
-		if u.SSHPublicKeys.IsUnknown() && c.SSHPublicKeys.IsNull() {
-			planned[i].SSHPublicKeys = types.ListNull(types.StringType)
-			if ok {
-				planned[i].SSHPublicKeys = h.SSHPublicKeys
-			}
-		}
+		h, held := byName[name]
+		planned[i] = retainOmittedUserFields(u, c, h, held)
 	}
 	out, d := types.SetValueFrom(ctx, sshUserObjectType(), planned)
 	resp.Diagnostics.Append(d...)
@@ -536,8 +430,23 @@ func (refsByUsername) PlanModifySet(ctx context.Context, req planmodifier.SetReq
 	}
 }
 
-// holdKeysInState holds fingerprints of keys state has as text, for users with
-// none held, so a later move to `ssh_public_keys_wo` can still be checked.
+func retainOmittedUserFields(planned, configured, held sshUserModel, hasHeld bool) sshUserModel {
+	if !hasHeld {
+		held.Credentials = planned.Credentials
+		held.SSHPublicKeys = types.ListNull(types.StringType)
+	}
+	planned.Credentials = inheritOmittedSSHList(planned.Credentials, configured.Credentials, held.Credentials)
+	planned.SSHPublicKeys = inheritOmittedSSHList(planned.SSHPublicKeys, configured.SSHPublicKeys, held.SSHPublicKeys)
+	return planned
+}
+
+func inheritOmittedSSHList(planned, configured, held types.List) types.List {
+	if planned.IsUnknown() && configured.IsNull() {
+		return held
+	}
+	return planned
+}
+
 func holdKeysInState(ctx context.Context, private interface {
 	privateState
 	privateWriter
@@ -570,8 +479,6 @@ func holdKeysInState(ctx context.Context, private interface {
 	return saveFingerprints(ctx, private, held)
 }
 
-// sshPublicKeysWOAttribute is the users' keys by username, sent on the create
-// and never stored, so an import plans no change for them.
 func sshPublicKeysWOAttribute() schema.MapAttribute {
 	return schema.MapAttribute{
 		Optional:    true,
@@ -590,7 +497,6 @@ func sshPublicKeysWOAttribute() schema.MapAttribute {
 	}
 }
 
-// sentKeys is the keys a create body carried, by username.
 func sentKeys(users *[]k0rdent.SshUser) map[string][]string {
 	out := map[string][]string{}
 	if users == nil {
@@ -604,10 +510,6 @@ func sentKeys(users *[]k0rdent.SshUser) map[string][]string {
 	return out
 }
 
-// replaceOnChangedKeys replaces the resource when a configured key differs, by
-// fingerprint, from the keys the nodes were made with, in either layout. The
-// changed users' references are planned unknown, since Terraform drops a
-// replacement whose path planned no change.
 func replaceOnChangedKeys(ctx context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse) {
 	if req.State.Raw.IsNull() || req.Plan.Raw.IsNull() {
 		return
@@ -620,91 +522,45 @@ func replaceOnChangedKeys(ctx context.Context, req resource.ModifyPlanRequest, r
 	if diags.HasError() {
 		return
 	}
-	// The marker is a plan's, for its own apply: none carries over.
 	if _, held := sshKeysBlockedKey.get(ctx, req.Private); held {
 		resp.Diagnostics.Append(sshKeysBlockedKey.clear(ctx, resp.Private)...)
 	}
 	held := loadFingerprints(ctx, req.Private)
-	text := usersWithConfiguredKeys(ctx, req.Config)
-	// Keys state holds as text came from a create, this version's or an
-	// earlier one's, and are what the nodes were made with.
-	inState := usersWithConfiguredKeys(ctx, req.State)
-	// Only users the platform holds keys for, by reference, can be checked;
-	// any other is an added user, which replaces.
-	referenced := usersWithReferences(ctx, req.State)
-	var unchecked []string
-	// Keys not known until the apply can't be checked at plan either.
-	for user := range referenced {
-		if _, ok := held[user]; ok {
-			continue
-		}
-		if ks, set := keys[user]; (set && (ks == nil || len(ks) > 0)) || (unknown && !set) {
-			unchecked = append(unchecked, user)
-		}
-	}
-	for user, ks := range text {
-		if _, ok := held[user]; !ok && (ks == nil || len(ks) > 0) && len(inState[user]) == 0 && referenced[user] &&
-			!slices.Contains(unchecked, user) {
-			unchecked = append(unchecked, user)
-		}
-	}
+	text := usersWithConfiguredKeys(ctx, sshAccessUsers(ctx, req.Config))
+	stateUsers := sshAccessUsers(ctx, req.State)
+	inState := usersWithConfiguredKeys(ctx, stateUsers)
+	referenced := usersWithReferences(stateUsers)
+	unchecked := uncheckedSSHUsers(referenced, held, keys, text, inState, unknown)
 	if len(unchecked) > 0 {
 		planUncheckedKeys(ctx, resp, unchecked, loadUnchecked(ctx, req.Private))
 		return
 	}
-	changed := keysChanged(held, fingerprintsOf(keys))
-	// Keys unknown at plan may differ.
-	for user := range held {
-		if ks, ok := keys[user]; unknown || (ok && ks == nil) {
-			changed = append(changed, user)
-		}
-	}
-	// Keys written as text are checked the same way, against the platform's
-	// fingerprints where a refresh read them.
-	for user, ks := range text {
-		if have, ok := held[user]; ok && ks != nil && !sameFingerprints(fingerprintList(ks), have) {
-			changed = append(changed, user)
-		}
-	}
+	changed := changedSSHUsers(held, keys, text, unknown)
 	warnRevokedKeys(&resp.Diagnostics, loadRevoked(ctx, req.Private))
-	slices.Sort(changed)
-	changed = slices.Compact(changed)
 	if len(changed) == 0 {
 		return
 	}
-	var planned types.Set
-	var users []sshUserModel
-	resp.Diagnostics.Append(resp.Plan.GetAttribute(ctx, path.Root(nameSSHAccess), &planned)...)
-	if resp.Diagnostics.HasError() || planned.IsNull() || planned.IsUnknown() {
-		return
+	// Terraform drops a replacement whose path planned no change.
+	if markSSHReferencesUnknown(ctx, resp, changed) {
+		resp.RequiresReplace = append(resp.RequiresReplace, path.Root(nameSSHAccess))
 	}
-	resp.Diagnostics.Append(planned.ElementsAs(ctx, &users, false)...)
-	for i := range users {
-		if slices.Contains(changed, users[i].Username.ValueString()) {
-			users[i].Credentials = types.ListUnknown(types.StringType)
-		}
-	}
-	marked, d := types.SetValueFrom(ctx, sshUserObjectType(), users)
-	resp.Diagnostics.Append(d...)
-	if resp.Diagnostics.HasError() {
-		return
-	}
-	resp.Diagnostics.Append(resp.Plan.SetAttribute(ctx, path.Root(nameSSHAccess), marked)...)
-	resp.RequiresReplace = append(resp.RequiresReplace, path.Root(nameSSHAccess))
 }
 
-// usersWithConfiguredKeys is the keys `ssh_access` sets as text in a
-// configuration or a state, by username, nil for keys not known until the
-// apply.
-func usersWithConfiguredKeys(ctx context.Context, config interface {
+type sshAccessReader interface {
 	GetAttribute(context.Context, path.Path, any) diag.Diagnostics
-}) map[string][]string {
+}
+
+func sshAccessUsers(ctx context.Context, value sshAccessReader) []sshUserModel {
 	var access types.Set
 	var users []sshUserModel
-	if config.GetAttribute(ctx, path.Root(nameSSHAccess), &access).HasError() || access.IsNull() ||
+	if value.GetAttribute(ctx, path.Root(nameSSHAccess), &access).HasError() || access.IsNull() ||
 		access.IsUnknown() || access.ElementsAs(ctx, &users, false).HasError() {
 		return nil
 	}
+	return users
+}
+
+func usersWithConfiguredKeys(ctx context.Context, users []sshUserModel) map[string][]string {
 	out := map[string][]string{}
 	for _, u := range users {
 		if u.Username.IsUnknown() || u.SSHPublicKeys.IsNull() {
@@ -719,14 +575,7 @@ func usersWithConfiguredKeys(ctx context.Context, config interface {
 	return out
 }
 
-// usersWithReferences is the users state holds key references for.
-func usersWithReferences(ctx context.Context, state tfsdk.State) map[string]bool {
-	var access types.Set
-	var users []sshUserModel
-	if state.GetAttribute(ctx, path.Root(nameSSHAccess), &access).HasError() || access.IsNull() ||
-		access.IsUnknown() || access.ElementsAs(ctx, &users, false).HasError() {
-		return nil
-	}
+func usersWithReferences(users []sshUserModel) map[string]bool {
 	out := map[string]bool{}
 	for _, u := range users {
 		if !u.Credentials.IsNull() && !u.Credentials.IsUnknown() && len(u.Credentials.Elements()) > 0 {
@@ -736,12 +585,28 @@ func usersWithReferences(ctx context.Context, state tfsdk.State) map[string]bool
 	return out
 }
 
-// keysChanged is the users whose keys differ from the ones held for them. A
-// user with none held is replaceOnChangedKeys' error, not a change.
-func keysChanged(held, want map[string][]string) []string {
+func uncheckedSSHUsers(referenced map[string]bool, held, writeOnly, inline, priorInline map[string][]string, allUnknown bool) []string {
+	var unchecked []string
+	for user := range referenced {
+		if _, checked := held[user]; checked {
+			continue
+		}
+		keys, configured := writeOnly[user]
+		wantsWriteOnly := (configured && (keys == nil || len(keys) > 0)) || (allUnknown && !configured)
+		_, wantsInline := inline[user]
+		if wantsWriteOnly || (wantsInline && len(priorInline[user]) == 0) {
+			unchecked = append(unchecked, user)
+		}
+	}
+	return unchecked
+}
+
+func changedSSHUsers(held, writeOnly, inline map[string][]string, allUnknown bool) []string {
 	var changed []string
-	for user, fps := range want {
-		if have, ok := held[user]; ok && !sameFingerprints(fps, have) {
+	for user, have := range held {
+		wo, configured := writeOnly[user]
+		if allUnknown || (configured && (wo == nil || !sameFingerprints(fingerprintList(wo), have))) ||
+			(inline[user] != nil && !sameFingerprints(fingerprintList(inline[user]), have)) {
 			changed = append(changed, user)
 		}
 	}
@@ -749,9 +614,6 @@ func keysChanged(held, want map[string][]string) []string {
 	return changed
 }
 
-// checkConfiguredKeys fails a create's plan on a user with no keys, keys
-// written both ways, or write-only keys for a user `ssh_access` lacks. On an
-// existing resource they warn, so a plan before a destroy still runs.
 func checkConfiguredKeys(ctx context.Context, req resource.ModifyPlanRequest, diags *diag.Diagnostics) {
 	if req.Plan.Raw.IsNull() {
 		return
@@ -786,24 +648,7 @@ func checkConfiguredKeys(ctx context.Context, req resource.ModifyPlanRequest, di
 		}
 		named[name] = true
 		wo, written := keys[name]
-		// Unknown at plan counts as given.
-		inline := u.SSHPublicKeys.IsUnknown() || len(u.SSHPublicKeys.Elements()) > 0
-		refs := u.Credentials.IsUnknown() || len(u.Credentials.Elements()) > 0
-		switch {
-		case creating && !inline && !refs && (!written || (wo != nil && len(wo) == 0)):
-			report(path.Root(nameSSHAccess), "An SSH user has no keys",
-				fmt.Sprintf("`ssh_access` names %q with no keys, and the platform refuses a user without one. "+
-					"Write the user's keys in `ssh_public_keys_wo`, as `%s = [...]`, or in the user's "+
-					"`ssh_public_keys`, or give `ssh_public_key_refs`.", name, name))
-		case inline && written:
-			report(path.Root(nameSSHPublicKeysWO), "An SSH user's keys are written twice",
-				fmt.Sprintf("%q has keys in both its `ssh_public_keys` and `ssh_public_keys_wo`. A create "+
-					"sends only the write-only ones. Keep one of the two.", name))
-		case (inline || written) && refs:
-			report(path.Root(nameSSHAccess), "An SSH user has both keys and references",
-				fmt.Sprintf("%q has keys and `ssh_public_key_refs`. A create sends one or the other, and "+
-					"the platform makes new references from keys. Keep the keys, or the references.", name))
-		}
+		checkSSHUserKeyInputs(name, u, wo, written, creating, report)
 	}
 	if !allKnown {
 		return
@@ -817,8 +662,32 @@ func checkConfiguredKeys(ctx context.Context, req resource.ModifyPlanRequest, di
 	}
 }
 
-// planNoUsersWhenLeftOut plans `ssh_access` null on a create that leaves it
-// out, which is what the platform reports back.
+func checkSSHUserKeyInputs(name string, u sshUserModel, wo []string, written, creating bool,
+	report func(path.Path, string, string),
+) {
+	inline := suppliedSSHList(u.SSHPublicKeys)
+	refs := suppliedSSHList(u.Credentials)
+	switch {
+	case creating && !inline && !refs && (!written || (wo != nil && len(wo) == 0)):
+		report(path.Root(nameSSHAccess), "An SSH user has no keys",
+			fmt.Sprintf("`ssh_access` names %q with no keys, and the platform refuses a user without one. "+
+				"Write the user's keys in `ssh_public_keys_wo`, as `%s = [...]`, or in the user's "+
+				"`ssh_public_keys`, or give `ssh_public_key_refs`.", name, name))
+	case inline && written:
+		report(path.Root(nameSSHPublicKeysWO), "An SSH user's keys are written twice",
+			fmt.Sprintf("%q has keys in both its `ssh_public_keys` and `ssh_public_keys_wo`. A create "+
+				"sends only the write-only ones. Keep one of the two.", name))
+	case (inline || written) && refs:
+		report(path.Root(nameSSHAccess), "An SSH user has both keys and references",
+			fmt.Sprintf("%q has keys and `ssh_public_key_refs`. A create sends one or the other, and "+
+				"the platform makes new references from keys. Keep the keys, or the references.", name))
+	}
+}
+
+func suppliedSSHList(value types.List) bool {
+	return value.IsUnknown() || len(value.Elements()) > 0
+}
+
 func planNoUsersWhenLeftOut(ctx context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse) {
 	if !req.State.Raw.IsNull() || req.Plan.Raw.IsNull() {
 		return

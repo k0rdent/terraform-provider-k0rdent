@@ -1,19 +1,3 @@
-// Command doctor checks this machine can run the tests, before anything long
-// fails halfway.
-//
-//	go run ./internal/tools/doctor    or make doctor
-//
-// Tier 1 is the local fake: `make check`, `make demo`, `make plan-fake`. A
-// missing tool is an error.
-//
-// Tier 2 is a local kind stack serving the real API on http://localhost:8000.
-// A missing tool is a warning, since most people never need it.
-//
-// Exits 0 when tier 1 can run, 1 when it can't, and 2 when the report can't
-// be written. Tier 2 never fails it.
-// Go itself is checked before this runs: make doctor says so when go isn't
-// on PATH, and go run refuses a toolchain older than go.mod, naming both
-// versions.
 package main
 
 import (
@@ -24,6 +8,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -40,7 +25,6 @@ func main() {
 	os.Exit(run(os.Environ(), osKind(runtime.GOOS), ".", os.Stdout))
 }
 
-// osKind is darwin, linux or other, which decides the install hints.
 func osKind(goos string) string {
 	switch goos {
 	case "darwin", "linux":
@@ -74,7 +58,6 @@ func (d *doctor) getenv(k string) string {
 	return ""
 }
 
-// lookPath finds name on the PATH this doctor was given.
 func (d *doctor) lookPath(name string) string {
 	for _, dir := range filepath.SplitList(d.getenv("PATH")) {
 		p := filepath.Join(cmp.Or(dir, "."), name)
@@ -85,49 +68,31 @@ func (d *doctor) lookPath(name string) string {
 	return ""
 }
 
-// output is what name printed with args, found on the doctor's PATH: ""
-// when it isn't there, and whatever it printed when it failed.
-func (d *doctor) output(name string, args ...string) string {
-	out, _ := d.run(name, args...)
-	return out
-}
-
-// succeeds is whether name ran with args and exited 0.
-func (d *doctor) succeeds(name string, args ...string) bool {
-	_, ok := d.run(name, args...)
-	return ok
-}
-
-func (d *doctor) run(name string, args ...string) (string, bool) {
-	if p := d.lookPath(name); p != "" {
-		return quiet.Run(d.env, d.repo, p, args...)
+func (d *doctor) output(executable string, args ...string) string {
+	if executable == "" {
+		return ""
 	}
-	return "", false
+	out, _ := quiet.Run(d.env, d.repo, executable, args...)
+	return out
 }
 
 func firstLine(s string) string { return strings.SplitN(s, "\n", 2)[0] }
 
-// versionAtLeast is whether a >= b, comparing major.minor.patch. A missing
-// part counts as 0, a leading "v" or "go" is dropped, and anything after a
-// part's digits is ignored.
+var versionDigits = regexp.MustCompile(`^[0-9]*`)
+
 func versionAtLeast(a, b string) bool {
 	parts := func(v string) [3]int {
 		v = strings.TrimPrefix(strings.TrimPrefix(v, "v"), "go")
 		var n [3]int
 		for i, p := range strings.SplitN(v, ".", 3) {
-			if num, err := strconv.Atoi(regexp.MustCompile(`^[0-9]*`).FindString(p)); err == nil {
+			if num, err := strconv.Atoi(versionDigits.FindString(p)); err == nil {
 				n[i] = num
 			}
 		}
 		return n
 	}
 	x, y := parts(a), parts(b)
-	for i := range 3 {
-		if x[i] != y[i] {
-			return x[i] > y[i]
-		}
-	}
-	return true
+	return slices.Compare(x[:], y[:]) >= 0
 }
 
 func run(env []string, osName, repo string, out io.Writer) int {
@@ -141,8 +106,6 @@ func run(env []string, osName, repo string, out io.Writer) int {
 			d.bold, d.dim, d.green, d.yellow, d.red, d.reset = "\033[1m", "\033[2m", "\033[32m", "\033[33m", "\033[31m", "\033[0m"
 		}
 	}
-	// The floor is the full version go.mod declares, since Go refuses to
-	// build a module that declares a newer one than the toolchain.
 	d.goMin = "1.26.12"
 	if mod, err := os.ReadFile(filepath.Join(abs, "go.mod")); err == nil {
 		if m := regexp.MustCompile(`(?m)^go (\S+)`).FindSubmatch(mod); m != nil {
@@ -174,7 +137,6 @@ func run(env []string, osName, repo string, out io.Writer) int {
 	return d.exit(0)
 }
 
-// exit is code, or 2 when the report didn't all reach out.
 func (d *doctor) exit(code int) int {
 	if err := d.out.Err(); err != nil {
 		fmt.Fprintln(os.Stderr, "doctor: write the report:", err)
@@ -183,8 +145,6 @@ func (d *doctor) exit(code int) int {
 	return code
 }
 
-// hints are how to install or fix each thing the doctor checks, on macOS,
-// on Linux, and elsewhere. GOMIN is go.mod's Go version.
 var hints = map[string][3]string{
 	"make":      {"install: xcode-select --install   or: brew install make", "install: sudo apt-get install -y make", "install GNU make"},
 	"go":        {"install: brew install go", "install: https://go.dev/doc/install  (need GOMIN+; apt's golang-go is often too old)", "install Go GOMIN+ from https://go.dev/doc/install"},
@@ -201,7 +161,6 @@ var hints = map[string][3]string{
 		"give the Docker Engine VM or host at least 6 CPUs", "raise the Docker CPU allocation to about 6"},
 }
 
-// hint notes each line of the hint for this OS.
 func (d *doctor) hint(h [3]string) {
 	i := 2
 	switch d.os {
@@ -227,10 +186,8 @@ var (
 )
 
 func (d *doctor) tierOne() {
-	// Run directly, this still needs make: every command it suggests is a
-	// target.
-	if d.lookPath("make") != "" {
-		v := d.output("make", "--version")
+	if executable := d.lookPath("make"); executable != "" {
+		v := d.output(executable, "--version")
 		d.good(firstLine(v))
 	} else {
 		d.bad("make is not on PATH")
@@ -239,24 +196,22 @@ func (d *doctor) tierOne() {
 		d.tier1++
 	}
 
-	if d.lookPath("go") == "" {
+	executable := d.lookPath("go")
+	v := strings.TrimPrefix(strings.TrimSpace(d.output(executable, "env", "GOVERSION")), "go")
+	switch {
+	case executable == "":
 		d.bad("go is not on PATH")
 		d.hint(hints["go"])
 		d.tier1++
-	} else {
-		v := d.output("go", "env", "GOVERSION")
-		v = strings.TrimPrefix(strings.TrimSpace(v), "go")
-		if versionAtLeast(cmp.Or(v, "0"), d.goMin) {
-			d.good("go " + v)
-		} else {
-			d.bad(fmt.Sprintf("go %s is too old; need %s or newer", v, d.goMin))
-			d.note("go.mod declares go " + d.goMin + ", and a lower toolchain cannot build it")
-			d.hint(hints["go"])
-			d.tier1++
-		}
+	case !versionAtLeast(cmp.Or(v, "0"), d.goMin):
+		d.bad(fmt.Sprintf("go %s is too old; need %s or newer", v, d.goMin))
+		d.note("go.mod declares go " + d.goMin + ", and a lower toolchain cannot build it")
+		d.hint(hints["go"])
+		d.tier1++
+	default:
+		d.good("go " + v)
 	}
 
-	// Either works, and the scripts prefer terraform.
 	cliVersion := func(name string) string {
 		v := d.output(name, "version")
 		if f := strings.Fields(firstLine(v)); len(f) > 1 {
@@ -264,59 +219,20 @@ func (d *doctor) tierOne() {
 		}
 		return ""
 	}
-	switch {
-	case d.lookPath("terraform") != "":
-		d.good("terraform " + cliVersion("terraform"))
-	case d.lookPath("tofu") != "":
-		d.good("tofu " + cliVersion("tofu") + " (terraform not found; scripts fall back to this)")
-	default:
+	if terraform := d.lookPath("terraform"); terraform != "" {
+		d.good("terraform " + cliVersion(terraform))
+	} else if tofu := d.lookPath("tofu"); tofu != "" {
+		d.good("tofu " + cliVersion(tofu) + " (terraform not found; scripts fall back to this)")
+	} else {
 		d.bad("neither terraform nor tofu is on PATH")
 		d.hint(hints["terraform"])
 		d.tier1++
 	}
 
-	// v1 can't load .golangci.yml, and a v2 built with a Go older than go.mod
-	// refuses to lint the module.
-	if d.lookPath("golangci-lint") == "" {
-		d.bad("golangci-lint is not on PATH")
-		d.note("make check runs it")
-		d.golangciHint()
-		d.tier1++
-	} else {
-		out := d.output("golangci-lint", "version")
-		ver, goVer := "", ""
-		if m := lintVersion.FindStringSubmatch(out); m != nil {
-			ver = m[1]
-		}
-		if m := lintGo.FindStringSubmatch(out); m != nil {
-			goVer = m[1]
-		}
-		switch {
-		case ver == "":
-			d.bad("golangci-lint is on PATH but its version could not be parsed")
-			d.note("output was: " + cmp.Or(strings.TrimSpace(out), "<empty>"))
-			d.golangciHint()
-			d.tier1++
-		case !versionAtLeast(ver, "2"):
-			d.bad("golangci-lint " + ver + " is too old; need v2 (this repo's .golangci.yml is version 2)")
-			d.golangciHint()
-			d.tier1++
-		case goVer != "" && !versionAtLeast(goVer, d.goMin):
-			d.bad(fmt.Sprintf("golangci-lint %s was built with go%s; need go%s+ to lint this module", ver, goVer, d.goMin))
-			d.note("make check fails: the Go language version used to build golangci-lint is lower than the targeted Go version")
-			d.golangciHint()
-			d.tier1++
-		case goVer != "":
-			d.good(fmt.Sprintf("golangci-lint %s (built with go%s)", ver, goVer))
-		default:
-			d.good("golangci-lint " + ver)
-			d.warn("could not read the Go version golangci-lint was built with")
-			d.note("if make check fails on the linter, run: make lint-install")
-		}
-	}
+	d.checkLinter()
 
-	if d.lookPath("python3") != "" {
-		v := d.output("python3", "--version")
+	if executable := d.lookPath("python3"); executable != "" {
+		v := d.output(executable, "--version")
 		if f := strings.Fields(v); len(f) > 1 {
 			v = f[1]
 		}
@@ -331,13 +247,51 @@ func (d *doctor) tierOne() {
 	d.devOverride()
 }
 
-// devOverridePair is the first "<source address>" = "<directory>" pair inside
-// dev_overrides, whether the block is written on one line or across several.
+func (d *doctor) checkLinter() {
+	executable := d.lookPath("golangci-lint")
+	if executable == "" {
+		d.bad("golangci-lint is not on PATH")
+		d.note("make check runs it")
+		d.golangciHint()
+		d.tier1++
+		return
+	}
+	out := d.output(executable, "version")
+	ver, goVer := "", ""
+	if m := lintVersion.FindStringSubmatch(out); m != nil {
+		ver = m[1]
+	}
+	if m := lintGo.FindStringSubmatch(out); m != nil {
+		goVer = m[1]
+	}
+	switch {
+	case ver == "":
+		d.bad("golangci-lint is on PATH but its version could not be parsed")
+		d.note("output was: " + cmp.Or(strings.TrimSpace(out), "<empty>"))
+		d.golangciHint()
+		d.tier1++
+	case !versionAtLeast(ver, "2"):
+		d.bad("golangci-lint " + ver + " is too old; need v2 (this repo's .golangci.yml is version 2)")
+		d.golangciHint()
+		d.tier1++
+	case goVer != "" && !versionAtLeast(goVer, d.goMin):
+		d.bad(fmt.Sprintf("golangci-lint %s was built with go%s; need go%s+ to lint this module", ver, goVer, d.goMin))
+		d.note("make check fails: the Go language version used to build golangci-lint is lower than the targeted Go version")
+		d.golangciHint()
+		d.tier1++
+	case goVer != "":
+		d.good(fmt.Sprintf("golangci-lint %s (built with go%s)", ver, goVer))
+	default:
+		d.good("golangci-lint " + ver)
+		d.warn("could not read the Go version golangci-lint was built with")
+		d.note("if make check fails on the linter, run: make lint-install")
+	}
+}
+
+var devOverrideOpen = regexp.MustCompile(`dev_overrides[ \t\f\r]*\{`)
+
 var devOverridePair = regexp.MustCompile(`"([^"]*)"\s*=\s*"([^"]*)"`)
 
-// devOverride checks TF_CLI_CONFIG_FILE. A missing CLI config file is only a
-// warning to Terraform. It drops the dev override and fails later with a
-// lock-file error that doesn't name the cause.
 func (d *doctor) devOverride() {
 	rc := d.getenv("TF_CLI_CONFIG_FILE")
 	if rc == "" {
@@ -355,23 +309,17 @@ func (d *doctor) devOverride() {
 		return
 	}
 	var addr, dir string
-	inBlock := false
-	for _, line := range strings.Split(string(raw), "\n") {
-		if i := regexp.MustCompile(`dev_overrides\s*\{`).FindStringIndex(line); i != nil && !inBlock {
-			inBlock, line = true, line[i[1]:]
-		}
-		if !inBlock {
-			continue
-		}
-		if m := devOverridePair.FindStringSubmatch(line); m != nil {
-			addr, dir = m[1], m[2]
-			break
-		}
-		if strings.Contains(line, "}") {
-			break
+	if opening := devOverrideOpen.FindIndex(raw); opening != nil {
+		for line := range strings.SplitSeq(string(raw[opening[1]:]), "\n") {
+			if m := devOverridePair.FindStringSubmatch(line); m != nil {
+				addr, dir = m[1], m[2]
+				break
+			}
+			if strings.Contains(line, "}") {
+				break
+			}
 		}
 	}
-	// The binary is terraform-provider-<type>, the address's last segment.
 	typ := cmp.Or(addr[strings.LastIndex(addr, "/")+1:], "k0rdent")
 	switch info, err := os.Stat(filepath.Join(dir, "terraform-provider-"+typ)); {
 	case addr == "" && dir == "":
@@ -406,23 +354,20 @@ func (d *doctor) tierTwo() {
 		d.warn(tool[1] + " is not on PATH")
 		d.hint(hints[tool[0]])
 		d.tier2++
-		// Docker isn't a brew formula, so it stays out of the brew install
-		// line.
 		if tool[0] != "docker" {
 			d.tier2Cmds = append(d.tier2Cmds, tool[0])
 		}
 	}
 
-	// OrbStack's default of 2 CPUs leaves the kind stack's pods Pending.
 	const kindMinCPU = 6
-	if d.lookPath("docker") != "" {
-		if !d.succeeds("docker", "version", "--format", "{{.Server.Version}}") {
+	if executable := d.lookPath(toolDocker); executable != "" {
+		if _, running := quiet.Run(d.env, d.repo, executable, "version", "--format", "{{.Server.Version}}"); !running {
 			d.warn("docker is installed but the daemon is not running")
 			d.hint(hints["daemon"])
 			d.tier2++
 		} else {
 			d.good("docker daemon is running")
-			out := d.output("docker", "info", "--format", "{{.NCPU}}")
+			out := d.output(d.lookPath(toolDocker), "info", "--format", "{{.NCPU}}")
 			cpus, err := strconv.Atoi(strings.TrimSpace(out))
 			switch {
 			case err != nil:

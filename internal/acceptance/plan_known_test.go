@@ -128,7 +128,13 @@ func TestAccNetworkRenamePlansOnlyTheName(t *testing.T) {
 		ProtoV6ProviderFactories: protoV6,
 		CheckDestroy:             checkGone(networkType, networkPath),
 		Steps: []resource.TestStep{
-			{Config: evpnConfig(name, "acceptance")},
+			{
+				Config: evpnConfig(name, "acceptance"),
+				ConfigPlanChecks: resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{
+					known(networkAddr, "cluster_id", knownvalue.Null()),
+					known(networkAddr, "vpc", knownvalue.Null()),
+				}},
+			},
 			{
 				Config: evpnConfig(name, "renamed"),
 				ConfigPlanChecks: updates(networkAddr,

@@ -1,10 +1,10 @@
 {
-  "fake": "fb8874f537279abcc1994027240e8804583f1783",
-  "code": "0a63feabedeaafc0704dece19d761b68bec945b2",
+  "fake": "5a5bc05040cf60bfcb81f0392f57d4be085d18a2",
+  "code": "6c0c25b7927a0d22fb54bdbd9f3e91c7b0632366",
   "hashing": 2,
   "lists": {
-    "code": "119f80cc2fbd2841b26186494fbf09f43c196e83",
-    "fake": "e447bd5249173791f0b94bf0356edcedf7c595e2"
+    "code": "9d0509b28d2b1c1e5435c0cd80da66b0c868c947",
+    "fake": "23c2e763e88de006b91ba4efa90df1e178ef716d"
   },
   "api_version": "v1.3.1-rc.2",
   "terraform": "Terraform v1.17.1",
@@ -12,6 +12,7 @@
     "fake drift": "PASS",
     "live": "PASS",
     "real/destroy inventory": "PASS",
+    "real/peering-destroy inventory": "PASS",
     "real-walkthrough/cluster-destroy inventory": "PASS",
     "real-walkthrough/cluster-own-project-destroy-resources inventory": "PASS",
     "real-walkthrough/cluster-own-project-destroy inventory": "PASS",
@@ -21,10 +22,21 @@
     "real-walkthrough/network-destroy inventory": "PASS",
     "real-walkthrough/look-destroy inventory": "PASS"
   },
+  "managed_resources": [
+    "k0rdent_file_store",
+    "k0rdent_instance_group",
+    "k0rdent_kubernetes_cluster",
+    "k0rdent_network",
+    "k0rdent_project",
+    "k0rdent_security_group",
+    "k0rdent_subnet",
+    "k0rdent_vpc_peering",
+    "k0rdent_vpc_security_groups",
+    "k0rdent_webhook_subscription"
+  ],
   "landscape_gaps": [
     "subnet-cidr",
-    "no-file-store",
     "no-hosts"
   ],
-  "ran": "2026-12-03T10:17:18Z"
+  "ran": "2026-12-05T06:23:19Z"
 }

@@ -1,20 +1,3 @@
-// Command release holds the release gates the workflows and make targets
-// call:
-//
-//	go run ./internal/tools/release tag
-//	    release-dispatch.yml's tag validation, from its environment
-//	go run ./internal/tools/release artifacts [DIR]
-//	    the layout, checksums and signature of a built release
-//	go run ./internal/tools/release signatures BASE..HEAD
-//	    verify each commit signature with GitHub
-//	go run ./internal/tools/release signing-key public|secret KEYFILE
-//	    the release signing key's dates, algorithm and secret
-//	go run ./internal/tools/release signing-reminder DUE_FILE
-//	    the one open issue while the signing key is due to rotate
-//
-// It needs only the standard library, so the jobs that hold a token run no
-// module code but this. Each subcommand exits 0 when its check passes, 1
-// when it refuses, and 2 on a usage error.
 package main
 
 import (
@@ -34,7 +17,6 @@ func main() {
 	os.Exit(run(os.Args[1:], environ(os.Environ()), os.Stdout, os.Stderr))
 }
 
-// env is the environment a subcommand reads, so a test can hand it one.
 type env map[string]string
 
 func environ(kvs []string) env {
@@ -57,7 +39,6 @@ func run(args []string, e env, stdout, stderr io.Writer) int {
 	return code
 }
 
-// subcommand runs the one args names and returns its exit code.
 func subcommand(args []string, e env, stdout, stderr *cliout.Writer) int {
 	if len(args) == 0 {
 		stderr.Println("usage: release tag|artifacts|signatures|signing-key|signing-reminder ...")
@@ -103,7 +84,6 @@ func subcommand(args []string, e env, stdout, stderr *cliout.Writer) int {
 	return 2
 }
 
-// gh runs the GitHub CLI with args and returns what it printed.
 type gh func(args ...string) ([]byte, error)
 
 func execGH(e env) gh {

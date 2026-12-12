@@ -15,13 +15,13 @@ import (
 
 // fakeAPI stands in for the gateway: it mints tokens and serves one read.
 type fakeAPI struct {
-	mints     atomic.Int64
-	reads     atomic.Int64
-	mintBody  atomic.Value // last mint body, as map[string]any
-	authSeen  atomic.Value // last Authorization header on a read
-	lifetime  int          // expires_in to report
-	mintDelay time.Duration
-	readSays  int // status for the read; 0 means 200
+	mints       atomic.Int64
+	reads       atomic.Int64
+	mintBody    atomic.Value // last mint body, as map[string]any
+	authSeen    atomic.Value // last Authorization header on a read
+	lifetime    int          // expires_in to report
+	mintRelease <-chan struct{}
+	readSays    int // status for the read; 0 means 200
 }
 
 func (f *fakeAPI) server(t *testing.T) *httptest.Server {
@@ -37,8 +37,12 @@ func (f *fakeAPI) server(t *testing.T) *httptest.Server {
 		body["_contentType"] = r.Header.Get("Content-Type")
 		body["_authorization"] = r.Header.Get("Authorization")
 		f.mintBody.Store(body)
-		if f.mintDelay > 0 {
-			time.Sleep(f.mintDelay)
+		if f.mintRelease != nil {
+			select {
+			case <-f.mintRelease:
+			case <-r.Context().Done():
+				return
+			}
 		}
 		lifetime := f.lifetime
 		if lifetime == 0 {
@@ -174,22 +178,39 @@ func TestMint_APIKeyGrantShape(t *testing.T) {
 // credential and Terraform's default parallelism is 10, so ten concurrent
 // operations must cost one mint, not ten.
 func TestTokenCache_ConcurrentCallersMintOnce(t *testing.T) {
-	f := &fakeAPI{mintDelay: 20 * time.Millisecond}
-	srv := f.server(t)
-	c := testClient(t, srv)
-
 	const parallelism = 10 // Terraform's default
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	mintRelease := make(chan struct{})
+	ready := make(chan struct{}, parallelism)
+	f := &fakeAPI{mintRelease: mintRelease}
+	srv := f.server(t)
+	c := testClient(t, srv, WithClientOption(WithRequestEditorFn(func(_ context.Context, req *http.Request) error {
+		if req.Method == http.MethodGet {
+			ready <- struct{}{}
+		}
+		return nil
+	})))
+
 	var wg sync.WaitGroup
 	errs := make(chan error, parallelism)
 	for range parallelism {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			if _, err := c.ListClusterTypesWithResponse(context.Background(), "us-texas-1", nil); err != nil {
+			if _, err := c.ListClusterTypesWithResponse(ctx, "us-texas-1", nil); err != nil {
 				errs <- err
 			}
 		}()
 	}
+	for range parallelism {
+		select {
+		case <-ready:
+		case <-ctx.Done():
+			t.Fatal("the concurrent reads did not all reach the client")
+		}
+	}
+	close(mintRelease)
 	wg.Wait()
 	close(errs)
 	for err := range errs {
@@ -489,27 +510,35 @@ func checkMintFailure(t *testing.T, tc mintFailureCase) {
 }
 
 func TestAuthTransport_HonoursContextWhileWaitingForAMint(t *testing.T) {
+	holding := make(chan struct{})
+	var firstMint sync.Once
 	cache := newTokenCache(
 		NewServiceAccountCredential("id", "secret", nil),
 		DefaultRefreshSkew,
 		func(ctx context.Context, _ MintTokenJSONBody) (*TokenResponse, error) {
+			firstMint.Do(func() { close(holding) })
 			<-ctx.Done() // hold the gate until the first caller gives up
 			return nil, ctx.Err()
 		})
 
-	holding := make(chan struct{})
-	holdCtx, releaseHold := context.WithCancel(context.Background())
+	holdCtx, releaseHold := context.WithTimeout(t.Context(), 5*time.Second)
+	defer releaseHold()
+	done := make(chan struct{})
 	go func() {
-		close(holding)
+		defer close(done)
 		_, _ = cache.get(holdCtx)
 	}()
-	<-holding
-	time.Sleep(10 * time.Millisecond) // let the goroutine take the gate
+	select {
+	case <-holding:
+	case <-holdCtx.Done():
+		t.Fatal("the first caller did not reach the mint")
+	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Millisecond)
 	defer cancel()
 	_, err := cache.get(ctx)
 	releaseHold()
+	<-done
 
 	if !errors.Is(err, context.DeadlineExceeded) {
 		t.Errorf("get = %v, want context.DeadlineExceeded -- a waiter must not block past its context", err)

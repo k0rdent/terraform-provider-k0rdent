@@ -3,19 +3,13 @@ package provider
 import (
 	"encoding/base64"
 	"fmt"
+	"slices"
 	"strings"
 
 	"github.com/hashicorp/terraform-plugin-framework/types"
 	"go.yaml.in/yaml/v3"
 )
 
-// kubeconfigConnection is what the kubernetes and helm providers take in their
-// own configuration, under their own names. An empty field is one the
-// kubeconfig doesn't carry, or one this provider couldn't read out of it.
-//
-// The certificates are PEM, decoded from the kubeconfig's base64, because PEM
-// is what those providers' `cluster_ca_certificate`, `client_certificate` and
-// `client_key` take. A configuration hands them over as they are.
 type kubeconfigConnection struct {
 	Host                 string
 	ClusterCACertificate string
@@ -23,33 +17,12 @@ type kubeconfigConnection struct {
 	ClientCertificate    string
 	ClientKey            string
 
-	// No attribute carries these. The relay connects with them.
 	TLSServerName string
 	ProxyURL      string
 }
 
 type kubeconfigNames struct{ context, cluster, user, namespace string }
 
-// currentKubeconfigNames picks the context as parseKubeconfigConnection does.
-func currentKubeconfigNames(raw string) kubeconfigNames {
-	var file kubeconfigFile
-	if yaml.Unmarshal([]byte(raw), &file) != nil {
-		return kubeconfigNames{}
-	}
-	name := file.CurrentContext
-	if name == "" && len(file.Contexts) == 1 {
-		name = file.Contexts[0].Name
-	}
-	for _, c := range file.Contexts {
-		if c.Name == name {
-			return kubeconfigNames{context: name, cluster: c.Context.Cluster, user: c.Context.User, namespace: c.Context.Namespace}
-		}
-	}
-	return kubeconfigNames{}
-}
-
-// relayKubeconfig builds `raw` for the relay. It keeps the platform's names, so
-// `current-context` checks still match, and drops its credentials.
 func relayKubeconfig(names kubeconfigNames, host, caPEM, secret string) (string, error) {
 	type namedCluster struct {
 		Name    string `yaml:"name"`
@@ -93,139 +66,119 @@ func relayKubeconfig(names kubeconfigNames, host, caPEM, secret string) (string,
 	return string(out), err
 }
 
-// The fields of a kubeconfig this reads. Everything else is left in `raw`.
 type kubeconfigFile struct {
-	CurrentContext string `yaml:"current-context"`
-	Clusters       []struct {
-		Name    string `yaml:"name"`
-		Cluster struct {
-			Server string `yaml:"server"`
-			CAData string `yaml:"certificate-authority-data"`
-			CAFile string `yaml:"certificate-authority"`
-			// Not handed over. parseKubeconfigConnection warns when one is set.
-			InsecureSkipTLSVerify bool   `yaml:"insecure-skip-tls-verify"`
-			TLSServerName         string `yaml:"tls-server-name"`
-			ProxyURL              string `yaml:"proxy-url"`
-		} `yaml:"cluster"`
-	} `yaml:"clusters"`
-	Contexts []struct {
-		Name    string `yaml:"name"`
-		Context struct {
-			Cluster   string `yaml:"cluster"`
-			User      string `yaml:"user"`
-			Namespace string `yaml:"namespace"`
-		} `yaml:"context"`
-	} `yaml:"contexts"`
-	Users []struct {
-		Name string         `yaml:"name"`
-		User kubeconfigUser `yaml:"user"`
-	} `yaml:"users"`
+	CurrentContext string             `yaml:"current-context"`
+	Clusters       []namedKubeCluster `yaml:"clusters"`
+	Contexts       []namedKubeContext `yaml:"contexts"`
+	Users          []namedKubeUser    `yaml:"users"`
+}
+
+type namedKubeCluster struct {
+	Name    string      `yaml:"name"`
+	Cluster kubeCluster `yaml:"cluster"`
+}
+
+type kubeCluster struct {
+	Server                string `yaml:"server"`
+	CAData                string `yaml:"certificate-authority-data"`
+	CAFile                string `yaml:"certificate-authority"`
+	InsecureSkipTLSVerify bool   `yaml:"insecure-skip-tls-verify"`
+	TLSServerName         string `yaml:"tls-server-name"`
+	ProxyURL              string `yaml:"proxy-url"`
+}
+
+type namedKubeContext struct {
+	Name    string `yaml:"name"`
+	Context struct {
+		Cluster   string `yaml:"cluster"`
+		User      string `yaml:"user"`
+		Namespace string `yaml:"namespace"`
+	} `yaml:"context"`
+}
+
+type namedKubeUser struct {
+	Name string         `yaml:"name"`
+	User kubeconfigUser `yaml:"user"`
 }
 
 type kubeconfigUser struct {
-	Token          string `yaml:"token"`
-	TokenFile      string `yaml:"tokenFile"`
-	ClientCertData string `yaml:"client-certificate-data"`
-	ClientCertFile string `yaml:"client-certificate"`
-	ClientKeyData  string `yaml:"client-key-data"`
-	ClientKeyFile  string `yaml:"client-key"`
-	Username       string `yaml:"username"`
-	// Only whether there is one. Its command line is never read, so it can't
-	// end up in a warning.
-	Exec         *struct{} `yaml:"exec"`
-	AuthProvider *struct {
+	Token          string    `yaml:"token"`
+	TokenFile      string    `yaml:"tokenFile"`
+	ClientCertData string    `yaml:"client-certificate-data"`
+	ClientCertFile string    `yaml:"client-certificate"`
+	ClientKeyData  string    `yaml:"client-key-data"`
+	ClientKeyFile  string    `yaml:"client-key"`
+	Username       string    `yaml:"username"`
+	Exec           *struct{} `yaml:"exec"`
+	AuthProvider   *struct {
 		Name string `yaml:"name"`
 	} `yaml:"auth-provider"`
 }
 
-// parseKubeconfigConnection reads the connection a kubeconfig's current context
-// names. With no `current-context`, a file with exactly one context uses that
-// one. That's a deliberate leniency: kubectl refuses such a file, but with one
-// context there's only one cluster it could mean.
-//
-// It never fails the open. `raw` is the contract this resource had first, and a
-// configuration that reads it has to keep working whatever the parsed half
-// makes of the body. So a problem comes back as a warning.
-//
-// It fails closed. Whenever there's no context to choose or no credential to
-// hand over, every field stays empty, `host` included. The kubernetes and helm
-// providers fill an argument left null from KUBE_TOKEN, KUBE_CONFIG_PATH and
-// the like, so a `host` handed over without a credential would send a local
-// credential to the platform's cluster. With nothing set, no local credential
-// reaches the platform's cluster, but a provider wired from these still isn't
-// stopped: it fills `host` from KUBE_HOST, KUBE_CONFIG_PATH(S) and KUBE_CTX
-// too, and reaches whatever cluster those name. A configuration stops that
-// with a postcondition on the ephemeral block, which the example shows.
-//
-// No warning quotes a value from the user entry, an exec plugin's command line
-// included. A warning is printed to the console and the trace log, where
-// `Sensitive` doesn't reach.
 func parseKubeconfigConnection(raw string) (kubeconfigConnection, []string) {
 	return parseKubeconfigConnectionFor(raw, false)
 }
 
-// parseKubeconfigConnectionFor: with relay set and a token present, the
-// warnings describe the relay's connection.
 func parseKubeconfigConnectionFor(raw string, relay bool) (kubeconfigConnection, []string) {
-	var file kubeconfigFile
-	// The parser's own error isn't quoted: it can carry a fragment of the
-	// value it choked on, and here that can be the token.
-	if err := yaml.Unmarshal([]byte(raw), &file); err != nil {
-		return unusableKubeconfig("The kubeconfig is not YAML in a kubeconfig's shape.")
-	}
+	conn, warnings, _ := parseKubeconfigDetails(raw, relay)
+	return conn, warnings
+}
 
+func parseKubeconfigDetails(raw string, relay bool) (kubeconfigConnection, []string, kubeconfigNames) {
+	var file kubeconfigFile
+	// YAML decoder errors can contain credentials.
+	if err := yaml.Unmarshal([]byte(raw), &file); err != nil {
+		conn, warnings := unusableKubeconfig("The kubeconfig is not YAML in a kubeconfig's shape.")
+		return conn, warnings, kubeconfigNames{}
+	}
+	names, why := file.currentNames()
+	if why != "" {
+		conn, warnings := unusableKubeconfig(why)
+		return conn, warnings, names
+	}
+	conn, warnings := file.connection(names, relay)
+	return conn, warnings, names
+}
+
+func (file kubeconfigFile) currentNames() (kubeconfigNames, string) {
 	contextName := file.CurrentContext
 	if contextName == "" {
 		switch len(file.Contexts) {
 		case 0:
-			return unusableKubeconfig("The kubeconfig has no contexts.")
+			return kubeconfigNames{}, "The kubeconfig has no contexts."
 		case 1:
 			contextName = file.Contexts[0].Name
 		default:
-			return unusableKubeconfig(fmt.Sprintf("The kubeconfig names no current-context and has %d "+
-				"contexts, so which cluster to connect to is not this provider's choice.", len(file.Contexts)))
+			return kubeconfigNames{}, fmt.Sprintf("The kubeconfig names no current-context and has %d "+
+				"contexts, so which cluster to connect to is not this provider's choice.", len(file.Contexts))
 		}
 	}
 
-	ctxIndex := -1
-	for i, c := range file.Contexts {
-		if c.Name == contextName {
-			ctxIndex = i
-			break
-		}
+	i := slices.IndexFunc(file.Contexts, func(entry namedKubeContext) bool { return entry.Name == contextName })
+	if i < 0 {
+		return kubeconfigNames{}, fmt.Sprintf("The kubeconfig's current-context %q is not among its contexts.", contextName)
 	}
-	if ctxIndex < 0 {
-		return unusableKubeconfig(fmt.Sprintf("The kubeconfig's current-context %q is not among its contexts.", contextName))
-	}
-	ctx := file.Contexts[ctxIndex].Context
+	selected := file.Contexts[i].Context
+	return kubeconfigNames{context: contextName, cluster: selected.Cluster, user: selected.User, namespace: selected.Namespace}, ""
+}
 
-	clusterIndex, userIndex := -1, -1
-	for i, c := range file.Clusters {
-		if c.Name == ctx.Cluster {
-			clusterIndex = i
-			break
-		}
-	}
-	for i, u := range file.Users {
-		if u.Name == ctx.User {
-			userIndex = i
-			break
-		}
-	}
-	switch {
-	case clusterIndex < 0:
+func (file kubeconfigFile) connection(names kubeconfigNames, relay bool) (kubeconfigConnection, []string) {
+	clusterIndex := slices.IndexFunc(file.Clusters, func(entry namedKubeCluster) bool { return entry.Name == names.cluster })
+	if clusterIndex < 0 {
 		return unusableKubeconfig(fmt.Sprintf("The kubeconfig's context %q names cluster %q, which is not in the file.",
-			contextName, ctx.Cluster))
-	case userIndex < 0:
+			names.context, names.cluster))
+	}
+	userIndex := slices.IndexFunc(file.Users, func(entry namedKubeUser) bool { return entry.Name == names.user })
+	if userIndex < 0 {
 		return unusableKubeconfig(fmt.Sprintf("The kubeconfig's context %q names user %q, which is not in the file.",
-			contextName, ctx.User))
+			names.context, names.user))
 	}
 	cluster := file.Clusters[clusterIndex].Cluster
 	if cluster.Server == "" {
-		return unusableKubeconfig(fmt.Sprintf("The kubeconfig's cluster %q has no server.", ctx.Cluster))
+		return unusableKubeconfig(fmt.Sprintf("The kubeconfig's cluster %q has no server.", names.cluster))
 	}
 
-	// The credential comes first, because without one nothing is handed over.
+	// Returning a host alone could pair it with a caller's environment credential. See ADR 7.
 	user := file.Users[userIndex].User
 	conn := kubeconfigConnection{Host: cluster.Server, Token: user.Token}
 	if user.ClientCertData != "" && user.ClientKeyData != "" {
@@ -236,18 +189,18 @@ func parseKubeconfigConnectionFor(raw string, relay bool) (kubeconfigConnection,
 			conn.ClientCertificate, conn.ClientKey = string(cert), string(key)
 		case conn.Token == "":
 			return unusableKubeconfig(fmt.Sprintf("The kubeconfig's user %q has a client certificate or key "+
-				"that is not base64.", ctx.User))
+				"that is not base64.", names.user))
 		}
 	}
 	if conn.Token == "" && conn.ClientCertificate == "" {
-		return unusableKubeconfig(describeUnusableUser(ctx.User, user))
+		return unusableKubeconfig(describeUnusableUser(names.user, user))
 	}
-	conn.TLSServerName, conn.ProxyURL = cluster.TLSServerName, cluster.ProxyURL
-	relayed := relay && conn.Token != ""
+	return cluster.addTLS(conn, names.cluster, relay && conn.Token != "")
+}
 
-	// A CA the provider can't hand over leaves `cluster_ca_certificate` null,
-	// and then the kubernetes provider checks the server against the system
-	// roots. That fails closed too, on the TLS handshake, so the rest stays.
+func (cluster kubeCluster) addTLS(conn kubeconfigConnection, name string, relayed bool) (kubeconfigConnection, []string) {
+	conn.TLSServerName, conn.ProxyURL = cluster.TLSServerName, cluster.ProxyURL
+
 	var warnings []string
 	noCA := "`cluster_ca_certificate` is null"
 	if relayed {
@@ -258,21 +211,19 @@ func parseKubeconfigConnectionFor(raw string, relay bool) (kubeconfigConnection,
 		ca, err := base64.StdEncoding.DecodeString(cluster.CAData)
 		if err != nil {
 			warnings = append(warnings, fmt.Sprintf("In the kubeconfig's cluster %q, "+
-				"certificate-authority-data is not base64, so %s.", ctx.Cluster, noCA))
+				"certificate-authority-data is not base64, so %s.", name, noCA))
 		} else {
 			conn.ClusterCACertificate = string(ca)
 		}
 	case cluster.CAFile != "":
-		// A path names a file on whatever machine wrote the kubeconfig.
 		warnings = append(warnings, fmt.Sprintf("The kubeconfig's cluster %q names a CA file (%q) "+
-			"rather than carrying the certificate, so %s.", ctx.Cluster, cluster.CAFile, noCA))
+			"rather than carrying the certificate, so %s.", name, cluster.CAFile, noCA))
 	}
 	if relayed {
-		// The relay uses tls-server-name and proxy-url, and always verifies.
 		if cluster.InsecureSkipTLSVerify {
 			warnings = append(warnings, fmt.Sprintf("The kubeconfig's cluster %q sets insecure-skip-tls-verify, "+
 				"which the relay doesn't honor: it checks the cluster's certificate against the kubeconfig's "+
-				"CA, or the system roots without one.", ctx.Cluster))
+				"CA, or the system roots without one.", name))
 		}
 		return conn, warnings
 	}
@@ -284,21 +235,16 @@ func parseKubeconfigConnectionFor(raw string, relay bool) (kubeconfigConnection,
 		{cluster.TLSServerName != "", "tls-server-name", "tls_server_name"},
 		{cluster.ProxyURL != "", "proxy-url", "proxy_url"},
 	} {
-		// Named, never quoted: a proxy URL can carry a password.
 		if d.set {
 			warnings = append(warnings, fmt.Sprintf("The kubeconfig's cluster %q sets %s, which no parsed "+
 				"attribute carries. A kubernetes or helm provider configured from them connects without it "+
 				"unless its `%s` argument is set, from `raw` through `yamldecode` or by hand.",
-				ctx.Cluster, d.setting, d.argument))
+				name, d.setting, d.argument))
 		}
 	}
 	return conn, warnings
 }
 
-// describeUnusableUser says what a user entry carries when it carries nothing
-// this provider hands over, because that decides what to do instead. It names
-// each mechanism and quotes none of its values: an exec plugin's command line
-// can hold a secret of its own.
 func describeUnusableUser(name string, user kubeconfigUser) string {
 	var carries []string
 	if user.Exec != nil {
@@ -326,8 +272,6 @@ func describeUnusableUser(name string, user kubeconfigUser) string {
 		"run or read.", name, strings.Join(carries, " and "))
 }
 
-// unusableKubeconfig is the fail-closed answer: nothing handed over, and a
-// warning that says why and what to use instead.
 func unusableKubeconfig(why string) (kubeconfigConnection, []string) {
 	return kubeconfigConnection{}, []string{why + " Every parsed attribute, `host` included, is null. A " +
 		"kubernetes or helm provider configured from them falls back to `KUBE_HOST`, `KUBE_TOKEN`, " +
@@ -337,9 +281,6 @@ func unusableKubeconfig(why string) (kubeconfigConnection, []string) {
 		"into the kubernetes and helm providers' own `exec` block."}
 }
 
-// emptyAsNull is a parsed field as Terraform should see it. A field the
-// kubeconfig doesn't carry is null rather than "", so a provider configured
-// from it falls back to its own default instead of taking an empty value.
 func emptyAsNull(s string) types.String {
 	if s == "" {
 		return types.StringNull()
