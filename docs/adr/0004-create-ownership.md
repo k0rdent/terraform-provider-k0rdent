@@ -1,0 +1,21 @@
+# ADR 4: Resolve uncertain creates through ownership evidence
+
+Status: Accepted
+
+## Context
+
+A transport failure can leave a create's outcome unknown. Another create sent without an ownership check can duplicate an object or adopt one made elsewhere. The platform makes a create safe to repeat only when it names its id: a second create with the same id answers 409 and makes nothing. An id can also be reused after its object is deleted.
+
+## Decision
+
+Every create names an id, generated in Create when the configuration sets none. Resolve a lost or refused answer by reading the object back and comparing ownership evidence before adopting it. Bind each row to the object's uid as soon as the platform names it, and drop a row whose id now holds another object rather than adopting it. Report an outcome that can't be resolved safely, with the id recorded so the next run can settle it.
+
+## Rejected alternatives
+
+Blind create retries, adoption by display name and immediate failure after a lost response. They can duplicate, capture or strand resources.
+
+## Consequences
+
+Each row keeps its object's uid in private state. Tests simulate a lost response before, during and after the object is made.
+
+Governed code: [create_converge.go](../../internal/provider/create_converge.go), [create_guard.go](../../internal/provider/create_guard.go), [own_object.go](../../internal/provider/own_object.go) and [create_finish_internal_test.go](../../internal/provider/create_finish_internal_test.go).

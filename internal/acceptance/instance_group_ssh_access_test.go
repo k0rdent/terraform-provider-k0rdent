@@ -121,7 +121,7 @@ func TestAccInstanceGroupSSHAccess(t *testing.T) {
 }
 
 // A group being deleted reads back with no SSH users, because the platform
-// releases them as the delete starts (live-shapes-dev4.txt, section E). Live
+// releases them as the delete starts (a capture not in this repo). Live
 // on dev.4 that stopped both a plan and a destroy with "Changing `ssh_access`
 // would replace this instance group". Here the delete is started out of band,
 // the way an interrupted destroy leaves it, then the configuration plans clean

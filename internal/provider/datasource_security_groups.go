@@ -119,9 +119,7 @@ func (d *securityGroupsDataSource) Schema(_ context.Context, _ datasource.Schema
 			"tags":               tagsFilterAttribute("groups"),
 			"display_name_regex": displayNameRegexAttribute("groups"),
 			"state":              stateFilterAttribute("groups", "state", securityGroupStatesFilter, true),
-			// A List because a catalog has to be indexable and a Set is not.
-			// The contract promises no order for a list operation, so the
-			// provider imposes one.
+			// See ADR 0006.
 			"security_groups": schema.ListNestedAttribute{
 				Computed: true,
 				MarkdownDescription: "The groups, sorted by `id`, which is the group's name and " +

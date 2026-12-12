@@ -40,33 +40,121 @@ const (
 	maxTrackedBytes = 25 << 20
 )
 
+// The per-file rules GitHub would enforce at push as a ruleset. GitHub
+// doesn't offer push rules on public repositories, so hygieneProblems holds
+// the same rules on every PR, and secret-scanning push protection is on for
+// credentials. .gitignore names most of these paths and extensions too, but
+// a PR can drop an ignore rule and add the file in the same change, which
+// make tracked-ignored then passes. These hold whatever .gitignore says.
+const maxTrackedFileBytes = 2 << 20
+
+var (
+	// The generated client is 1.5 MB and grows with the API.
+	maxFileSizeExempt = []string{"internal/k0rdent/client.gen.go"}
+	restrictedPaths   = []string{
+		"**/go-cache/**",
+		"**/build-cache/**",
+		"**/lint-cache/**",
+		"**/gocache/**",
+		"**/gomodcache/**",
+		"**/.gocache/**",
+		"**/.gomodcache/**",
+		"**/.golangci-cache/**",
+		"**/.cache/**",
+		"dist/**",
+		".tools/**",
+		"**/.terraform/**",
+		".demo/**",
+		".conformance/**",
+		".live/**",
+		"campaign/**/k0rdent-clients/**",
+	}
+	restrictedExtensions = []string{"zip", "tar", "gz", "tgz", "exe", "dll", "so", "dylib", "test", "tfstate", "tfplan"}
+	restrictedPathRes    = globsToRegexps(restrictedPaths)
+)
+
+// globsToRegexps compiles push-rule globs. "**/" is zero or more
+// directories, "**" is anything, and "*" and "?" stay within one path
+// component.
+func globsToRegexps(globs []string) []*regexp.Regexp {
+	res := make([]*regexp.Regexp, 0, len(globs))
+	for _, g := range globs {
+		var b strings.Builder
+		b.WriteString("^")
+		for i := 0; i < len(g); i++ {
+			switch {
+			case strings.HasPrefix(g[i:], "**/"):
+				b.WriteString("(?:.*/)?")
+				i += 2
+			case strings.HasPrefix(g[i:], "**"):
+				b.WriteString(".*")
+				i++
+			case g[i] == '*':
+				b.WriteString("[^/]*")
+			case g[i] == '?':
+				b.WriteString("[^/]")
+			default:
+				b.WriteString(regexp.QuoteMeta(g[i : i+1]))
+			}
+		}
+		b.WriteString("$")
+		res = append(res, regexp.MustCompile(b.String()))
+	}
+	return res
+}
+
+// fileRuleProblems is each rule one committed file breaks, naming the file
+// and the rule.
+func fileRuleProblems(path string, size int64) []string {
+	var problems []string
+	if size > maxTrackedFileBytes && !slices.Contains(maxFileSizeExempt, path) {
+		problems = append(problems, fmt.Sprintf("%s is %d bytes, over the %d-byte (2 MB) file size limit", path, size, maxTrackedFileBytes))
+	}
+	for i, re := range restrictedPathRes {
+		if re.MatchString(path) {
+			problems = append(problems, fmt.Sprintf("%s is under the restricted path %s", path, restrictedPaths[i]))
+			break
+		}
+	}
+	base := strings.ToLower(filepath.Base(path))
+	for _, ext := range restrictedExtensions {
+		if strings.HasSuffix(base, "."+ext) {
+			problems = append(problems, fmt.Sprintf("%s has the restricted extension .%s", path, ext))
+			break
+		}
+	}
+	return problems
+}
+
 // hygieneProblems fails a committed tree that has grown far past what this
-// repository holds. A build cache added by mistake is tens of thousands of
-// small files, which no per-file size cap catches, so this counts files and
-// total bytes. Sizes come from the object store rather than from disk, so it
-// measures what is committed and not what's lying in the working tree.
-// trackedIgnored refuses the build output and caches .gitignore names. Nothing
-// here refuses a single large file or an archive under the total-bytes limit.
-// The repository's push ruleset for them is disabled, so only GitHub's own
-// 100 MB file limit applies at push.
+// repository holds, or that holds a file the per-file rules above refuse. A
+// build cache added by mistake is tens of thousands of small files, which no
+// per-file size cap catches, so this also counts files and total bytes.
+// Sizes come from the object store rather than from disk, so it measures
+// what's committed and not what's lying in the working tree. It checks the
+// tree at HEAD only, not each commit in a range: a PR's tree is what merges.
 func hygieneProblems(t *testing.T, dir string, maxFiles, maxBytes int64) []string {
 	t.Helper()
 	var files, total int64
-	for _, line := range strings.Split(strings.TrimSpace(gitIn(t, dir, "ls-tree", "-r", "-l", "--full-tree", "HEAD")), "\n") {
-		if line == "" {
+	var problems []string
+	for _, entry := range strings.Split(gitIn(t, dir, "ls-tree", "-r", "-l", "-z", "--full-tree", "HEAD"), "\x00") {
+		meta, path, ok := strings.Cut(entry, "\t")
+		if !ok {
 			continue
 		}
 		files++
-		if fields := strings.Fields(line); len(fields) > 3 {
-			// A submodule's size is "-".
-			if size, err := strconv.ParseInt(fields[3], 10, 64); err == nil {
-				total += size
+		// A submodule's size is "-".
+		var size int64
+		if fields := strings.Fields(meta); len(fields) > 3 {
+			if n, err := strconv.ParseInt(fields[3], 10, 64); err == nil {
+				size = n
 			}
 		}
+		total += size
+		problems = append(problems, fileRuleProblems(path, size)...)
 	}
 	t.Logf("tracked files %8d  (limit %d)", files, maxFiles)
 	t.Logf("tracked bytes %8d  (limit %d)", total, maxBytes)
-	var problems []string
 	if files > maxFiles {
 		problems = append(problems, fmt.Sprintf("%d tracked files exceeds %d. A jump of this size is a directory nobody meant to add, not a feature", files, maxFiles))
 	}
@@ -92,6 +180,31 @@ func limitFromEnv(t *testing.T, name string, def int64) int64 {
 func TestTheTreeHasNotGrown(t *testing.T) {
 	for _, p := range hygieneProblems(t, repoRoot(t), limitFromEnv(t, "MAX_FILES", maxTrackedFiles), limitFromEnv(t, "MAX_TOTAL_BYTES", maxTrackedBytes)) {
 		t.Errorf("::error title=Repository hygiene::%s", p)
+	}
+}
+
+var staged = flag.String("staged", "", "make hygiene-staged checks the files staged for the next commit in this repository")
+
+// TestStagedFilesKeepTheFileRules holds what a commit is about to add to the
+// per-file rules, so the opt-in pre-commit hook refuses a state file or an
+// archive before it's committed. On a public repository a pushed branch is
+// public at once, and CI only keeps it out of main.
+func TestStagedFilesKeepTheFileRules(t *testing.T) {
+	if *staged == "" {
+		t.Skip("make hygiene-staged runs it with -staged")
+	}
+	dir := *staged
+	for _, path := range strings.Split(gitIn(t, dir, "diff", "--cached", "--name-only", "-z", "--diff-filter=ACMR"), "\x00") {
+		if path == "" {
+			continue
+		}
+		size, err := strconv.ParseInt(strings.TrimSpace(gitIn(t, dir, "cat-file", "-s", ":"+path)), 10, 64)
+		if err != nil {
+			t.Fatalf("the staged size of %s: %v", path, err)
+		}
+		for _, p := range fileRuleProblems(path, size) {
+			t.Errorf("::error title=Repository hygiene::%s", p)
+		}
 	}
 }
 
@@ -179,6 +292,39 @@ func TestHygieneGatesFire(t *testing.T) {
 		t.Parallel()
 		if p := hygieneProblems(t, repo(t, many(10, 20000)), maxTrackedFiles, 50000); !contains(p, "tracked content is") {
 			t.Fatalf("an oversized tree was accepted: %v", p)
+		}
+	})
+	// Each per-file rule names the file and the rule. The limits are the
+	// real ones, so a tree must break only the rule under test.
+	for _, c := range []struct {
+		name, path, body, want string
+	}{
+		{"a file over 2 MB", "big.bin", strings.Repeat("x", 3<<20), "big.bin is 3145728 bytes, over the 2097152-byte (2 MB) file size limit"},
+		{"a restricted extension", "x.tfstate", "{}\n", "x.tfstate has the restricted extension .tfstate"},
+		{"a restricted extension, upper case", "dl/tool.ZIP", "x", "dl/tool.ZIP has the restricted extension .zip"},
+		{"a restricted top-level path", "dist/terraform-provider", "x", "dist/terraform-provider is under the restricted path dist/**"},
+		{"a restricted path at any depth", "a/b/.terraform/providers/p", "x", "a/b/.terraform/providers/p is under the restricted path **/.terraform/**"},
+		{"a restricted path a directory deep", "campaign/run1/k0rdent-clients/go.mod", "x", "is under the restricted path campaign/**/k0rdent-clients/**"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			t.Parallel()
+			if p := hygieneProblems(t, repo(t, map[string]string{c.path: c.body}), maxTrackedFiles, maxTrackedBytes); !contains(p, c.want) {
+				t.Fatalf("%s was accepted, want %q in %v", c.path, c.want, p)
+			}
+		})
+	}
+	t.Run("the generated client past 2 MB", func(t *testing.T) {
+		t.Parallel()
+		big := repo(t, map[string]string{"internal/k0rdent/client.gen.go": strings.Repeat("x", 3<<20)})
+		if p := hygieneProblems(t, big, maxTrackedFiles, maxTrackedBytes); len(p) > 0 {
+			t.Fatalf("the exempt generated client was rejected: %v", p)
+		}
+	})
+	t.Run("names like the rules that the rules don't cover", func(t *testing.T) {
+		t.Parallel()
+		near := map[string]string{"docs/dist/page.md": "x", "campaign/k0rdent-clients.md": "x", "tools/zip.go": "x", "x.tfstate.md": "x"}
+		if p := hygieneProblems(t, repo(t, near), maxTrackedFiles, maxTrackedBytes); len(p) > 0 {
+			t.Fatalf("a file no rule covers was rejected: %v", p)
 		}
 	})
 	t.Run("a clean tree", func(t *testing.T) {

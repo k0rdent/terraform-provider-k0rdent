@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -14,6 +15,7 @@ import (
 	"time"
 
 	"github.com/hashicorp/terraform-plugin-framework/datasource"
+	"github.com/hashicorp/terraform-plugin-framework/diag"
 	"github.com/hashicorp/terraform-plugin-framework/path"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/tfsdk"
@@ -34,6 +36,9 @@ type projectAPI struct {
 	remove  func() (int, map[string]any)
 	list    func(r *http.Request) map[string]any
 	listed  int // rows the list has answered since the last offset 0
+	// holds answers a list of what the project holds, by its last path
+	// segment. Left nil, every one is empty.
+	holds func(collection string) (int, map[string]any)
 }
 
 func (a *projectAPI) serve(t *testing.T) *httptest.Server {
@@ -59,6 +64,13 @@ func (a *projectAPI) serve(t *testing.T) *httptest.Server {
 			body := a.list(r)
 			a.checkPage(t, r, body)
 			reply(http.StatusOK, body)
+		case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/v1/regions/test/projects/"):
+			collection := r.URL.Path[strings.LastIndex(r.URL.Path, "/")+1:]
+			if a.holds != nil {
+				reply(a.holds(collection))
+				return
+			}
+			reply(http.StatusOK, map[string]any{collection: []any{}, "totalCount": 0})
 		case r.Method == http.MethodGet:
 			a.reads++
 			reply(a.get(a.reads))
@@ -126,11 +138,26 @@ func projectState(t *testing.T, set map[string]tftypes.Value) tfsdk.State {
 
 func deleteProject(t *testing.T, api *projectAPI) resource.DeleteResponse {
 	t.Helper()
+	return deleteProjectWith(t, api, false)
+}
+
+// deleteProjectWith runs the destroy with the provider block's
+// delete_nonempty_projects set to allow.
+func deleteProjectWith(t *testing.T, api *projectAPI, allow bool) resource.DeleteResponse {
+	t.Helper()
+	return deleteProjectTuned(t, api, func(meta *Meta) { meta.DeleteNonemptyProjects = allow })
+}
+
+// deleteProjectTuned runs the destroy with a test meta that tune changes
+// first.
+func deleteProjectTuned(t *testing.T, api *projectAPI, tune func(*Meta)) resource.DeleteResponse {
+	t.Helper()
 	server := api.serve(t)
 	t.Cleanup(server.Close)
 	state := projectState(t, nil)
 	resp := resource.DeleteResponse{State: state}
 	r := &projectResource{meta: testClusterMeta(t, server.URL, time.Minute)}
+	tune(r.meta)
 	r.Delete(context.Background(), resource.DeleteRequest{State: state}, &resp)
 	return resp
 }
@@ -183,7 +210,8 @@ func TestProjectUpdateClearsWhatConfigurationRemoved(t *testing.T) {
 
 // A destroy that finds the project already being deleted, by an earlier
 // destroy that timed out or by somebody else, has nothing to start. It waits
-// out the teardown that is already running.
+// out the teardown that is already running. A delete already running isn't
+// checked, so lists that fail don't stop the wait.
 func TestProjectDeleteResumesATeardownAlreadyRunning(t *testing.T) {
 	api := &projectAPI{
 		remove: func() (int, map[string]any) {
@@ -195,6 +223,9 @@ func TestProjectDeleteResumesATeardownAlreadyRunning(t *testing.T) {
 				return http.StatusNotFound, projectError(http.StatusNotFound, "NOT_FOUND", "not found")
 			}
 			return http.StatusOK, projectBody("deleting", "", "")
+		},
+		holds: func(string) (int, map[string]any) {
+			return http.StatusForbidden, projectError(http.StatusForbidden, "FORBIDDEN", "forbidden")
 		},
 	}
 	if resp := deleteProject(t, api); resp.Diagnostics.HasError() {
@@ -229,6 +260,504 @@ func TestProjectDeleteReportsWhyItWasRefused(t *testing.T) {
 	// to tell the two 409s apart.
 	if api.reads != 2 {
 		t.Errorf("%d reads, want one before the delete, one to tell the two 409s apart and no wait", api.reads)
+	}
+}
+
+// leftovers is a project holding a security group someone else made, one
+// already being deleted, the platform's own default group of a VPC and a
+// cluster's own network, with the file stores unreadable when unread is set.
+func leftovers(unread bool) *projectAPI {
+	return &projectAPI{
+		remove: func() (int, map[string]any) { return http.StatusNoContent, nil },
+		get: func(reads int) (int, map[string]any) {
+			if reads > 1 {
+				return http.StatusNotFound, projectError(http.StatusNotFound, "NOT_FOUND", "not found")
+			}
+			return http.StatusOK, projectBody("active", "", "")
+		},
+		holds: func(collection string) (int, map[string]any) {
+			switch collection {
+			case "security-groups":
+				return http.StatusOK, map[string]any{"securityGroups": []any{
+					map[string]any{"id": "sg-left", "state": "active"},
+					map[string]any{"id": "sg-going", "state": "deleting"},
+					map[string]any{"id": "sg-vpc-default", "state": "active", "ownerKind": "vpc"},
+				}, "totalCount": 3}
+			case "file-stores":
+				if unread {
+					return http.StatusForbidden, projectError(http.StatusForbidden, "FORBIDDEN", "forbidden")
+				}
+			}
+			return http.StatusOK, map[string]any{collection: []any{}, "totalCount": 0}
+		},
+	}
+}
+
+const projectDeletePath = "DELETE /v1/regions/global/organizations/org-ml/projects/cp-production"
+
+// A destroy refuses a project that still holds objects, and sends no
+// DELETE. It names each one and its kind, says why they're most likely
+// someone else's, and gives both ways on: remove them, or set the provider
+// setting. A group already being deleted isn't named.
+func TestProjectDeleteRefusesAProjectThatStillHoldsObjects(t *testing.T) {
+	api := leftovers(false)
+	resp := deleteProject(t, api)
+	if !resp.Diagnostics.HasError() {
+		t.Fatal("a project that still holds a security group was deleted")
+	}
+	if slices.Contains(api.calls, projectDeletePath) {
+		t.Errorf("a DELETE was sent: %v", api.calls)
+	}
+	errs := diagText(resp.Diagnostics.Errors())
+	for _, want := range []string{`Project "cp-production" still holds objects, so it wasn't deleted`,
+		"security group `sg-left`", "made outside this configuration", "gets those objects back", "quota",
+		"import it into a configuration and destroy it", "`delete_nonempty_projects = true`",
+		"K0RDENT_DELETE_NONEMPTY_PROJECTS=true"} {
+		if !strings.Contains(errs, want) {
+			t.Errorf("the error doesn't say %q:\n%s", want, errs)
+		}
+	}
+	for _, unwanted := range []string{"sg-going", "sg-vpc-default"} {
+		if strings.Contains(errs, unwanted) {
+			t.Errorf("the error names %s, which the tenant can't or needn't delete:\n%s", unwanted, errs)
+		}
+	}
+}
+
+// A list that can't be read refuses the delete too, naming the list and the
+// setting that skips the check. A project that wasn't checked isn't deleted.
+func TestProjectDeleteRefusesAProjectItCouldntCheck(t *testing.T) {
+	api := leftovers(true)
+	api.holds = func(collection string) (int, map[string]any) {
+		if collection == "file-stores" {
+			return http.StatusForbidden, projectError(http.StatusForbidden, "FORBIDDEN", "forbidden")
+		}
+		return http.StatusOK, map[string]any{collection: []any{}, "totalCount": 0}
+	}
+	resp := deleteProject(t, api)
+	if !resp.Diagnostics.HasError() {
+		t.Fatal("a project whose file stores couldn't be listed was deleted")
+	}
+	if slices.Contains(api.calls, projectDeletePath) {
+		t.Errorf("a DELETE was sent: %v", api.calls)
+	}
+	errs := diagText(resp.Diagnostics.Errors())
+	for _, want := range []string{`Couldn't check what project "cp-production" still holds, so it wasn't deleted`,
+		"file stores: ", "`delete_nonempty_projects = true`"} {
+		if !strings.Contains(errs, want) {
+			t.Errorf("the error doesn't say %q:\n%s", want, errs)
+		}
+	}
+	if strings.Contains(errs, "still holds objects") {
+		t.Errorf("a project holding nothing readable is said to hold objects:\n%s", errs)
+	}
+}
+
+// Only the platform's own objects left, which go with their owner and which
+// the tenant API won't delete, don't refuse the delete. They're named.
+func TestProjectDeleteCarriesOnPastThePlatformsOwnObjects(t *testing.T) {
+	api := leftovers(false)
+	api.holds = func(collection string) (int, map[string]any) {
+		if collection == "security-groups" {
+			return http.StatusOK, map[string]any{"securityGroups": []any{
+				map[string]any{"id": "sg-vpc-default", "state": "active", "ownerKind": "vpc"},
+			}, "totalCount": 1}
+		}
+		return http.StatusOK, map[string]any{collection: []any{}, "totalCount": 0}
+	}
+	resp := deleteProject(t, api)
+	if resp.Diagnostics.HasError() {
+		t.Fatalf("delete: %v", resp.Diagnostics.Errors())
+	}
+	if !slices.Contains(api.calls, projectDeletePath) {
+		t.Errorf("no DELETE was sent: %v", api.calls)
+	}
+	if w := diagText(resp.Diagnostics.Warnings()); !strings.Contains(w, "security group `sg-vpc-default`") {
+		t.Errorf("the warning doesn't name the default group:\n%s", w)
+	}
+}
+
+const (
+	clusterUID = "4f1c7a52-0000-4000-8000-000000000001"
+	vpcUID     = "4f1c7a52-0000-4000-8000-000000000002"
+)
+
+// holdsBody is a list of what a project holds, by its last path segment,
+// under the key the platform answers it with.
+func holdsBody(collection string, rows []any) map[string]any {
+	key := map[string]string{"instance-groups": "instanceGroups", "security-groups": "securityGroups",
+		"file-stores": "fileStores"}[collection]
+	if key == "" {
+		key = collection
+	}
+	return map[string]any{key: rows, "totalCount": len(rows)}
+}
+
+// clusterVPC is what the cluster-create workflow makes for a cluster `train`:
+// a VPC owned by its uid, the VPC's default group and the cluster's own
+// network, whose clusterId carries the cluster's id as the fake's does.
+func clusterVPC(collection string) []any {
+	switch collection {
+	case "vpcs":
+		return []any{map[string]any{"id": "train-vpc", "uid": vpcUID, "state": "active",
+			"ownerKind": "cluster", "ownerId": clusterUID}}
+	case "security-groups":
+		return []any{map[string]any{"id": "sg-train-vpc", "state": "active", "ownerKind": "vpc", "ownerId": vpcUID}}
+	case "networks":
+		return []any{map[string]any{"type": "evpn", "id": "train-net", "uid": "4f1c7a52-0000-4000-8000-000000000003",
+			"state": "active", "clusterId": "train"}}
+	}
+	return []any{}
+}
+
+// A cluster deleted right after its create can leave its VPC behind, with the
+// VPC's default group and nothing else. The tenant API has no VPC delete, so
+// the destroy goes on, and the warning names the VPC alone, says the platform
+// made it and says only the platform's operator can remove it. A VPC with no
+// owner, uid or ownerKind is the platform's all the same.
+func TestProjectDeleteCarriesOnPastAVPCWhoseClusterIsGone(t *testing.T) {
+	api := leftovers(false)
+	api.holds = func(collection string) (int, map[string]any) {
+		rows := clusterVPC(collection)
+		switch collection {
+		case "networks":
+			rows = []any{}
+		case "vpcs":
+			rows = append(rows, map[string]any{"id": "bare-vpc", "state": "active"})
+		}
+		return http.StatusOK, holdsBody(collection, rows)
+	}
+	resp := deleteProject(t, api)
+	if resp.Diagnostics.HasError() {
+		t.Fatalf("a project holding only the platform's VPC wasn't deleted: %v", resp.Diagnostics.Errors())
+	}
+	if !slices.Contains(api.calls, projectDeletePath) {
+		t.Errorf("no DELETE was sent: %v", api.calls)
+	}
+	w := diagText(resp.Diagnostics.Warnings())
+	for _, want := range []string{`Project "cp-production" still holds objects the platform made`,
+		"VPC `train-vpc`, made for a cluster", "VPC `bare-vpc`\n", "can't delete or import them", "platform's operator"} {
+		if !strings.Contains(w, want) {
+			t.Errorf("the warning doesn't say %q:\n%s", want, w)
+		}
+	}
+	for _, unwanted := range []string{"sg-train-vpc", "console or the CLI", "outside this configuration"} {
+		if strings.Contains(w, unwanted) {
+			t.Errorf("the warning says %q:\n%s", unwanted, w)
+		}
+	}
+}
+
+// A new project that gets an earlier project's VPC back names it as the
+// platform's, not among what the tenant can import or delete.
+func TestProjectCreateNamesAnInheritedVPCAsThePlatforms(t *testing.T) {
+	api := leftovers(false)
+	api.holds = func(collection string) (int, map[string]any) {
+		rows := clusterVPC(collection)
+		if collection == "networks" {
+			rows = []any{}
+		}
+		return http.StatusOK, holdsBody(collection, rows)
+	}
+	server := api.serve(t)
+	t.Cleanup(server.Close)
+	var diags diag.Diagnostics
+	warnProjectInherits(context.Background(), testClusterMeta(t, server.URL, time.Minute), "test", "cp-production", "org-ml", &diags)
+	w := diagText(diags.Warnings())
+	for _, want := range []string{`Project "cp-production" still holds objects the platform made`,
+		"VPC `train-vpc`, made for a cluster", "platform's operator"} {
+		if !strings.Contains(w, want) {
+			t.Errorf("the warning doesn't say %q:\n%s", want, w)
+		}
+	}
+	for _, unwanted := range []string{"sg-train-vpc", "Import the ones you want"} {
+		if strings.Contains(w, unwanted) {
+			t.Errorf("the warning says %q:\n%s", unwanted, w)
+		}
+	}
+}
+
+// The platform's objects whose owner is still listed, even while it's being
+// deleted, go with it, so a destroy that reaches the project then says
+// nothing about them.
+func TestProjectDeleteSaysNothingOfObjectsThatGoWithTheirOwner(t *testing.T) {
+	api := leftovers(false)
+	api.holds = func(collection string) (int, map[string]any) {
+		rows := clusterVPC(collection)
+		if collection == "clusters" {
+			rows = []any{map[string]any{"id": "train", "uid": clusterUID, "state": "deleting"}}
+		}
+		return http.StatusOK, holdsBody(collection, rows)
+	}
+	resp := deleteProject(t, api)
+	if resp.Diagnostics.HasError() {
+		t.Fatalf("delete: %v", resp.Diagnostics.Errors())
+	}
+	if !slices.Contains(api.calls, projectDeletePath) {
+		t.Errorf("no DELETE was sent: %v", api.calls)
+	}
+	if len(resp.Diagnostics.Warnings()) > 0 {
+		t.Errorf("objects going with their cluster were warned about:\n%s", diagText(resp.Diagnostics.Warnings()))
+	}
+}
+
+// A VPC whose cluster can't be listed isn't called a leftover: the cluster
+// may be there. The unread list is what the destroy reports.
+func TestProjectDeleteDoesntCallAVPCALeftoverWhenItsOwnersListFailed(t *testing.T) {
+	api := leftovers(false)
+	api.holds = func(collection string) (int, map[string]any) {
+		if collection == "clusters" {
+			return http.StatusForbidden, projectError(http.StatusForbidden, "FORBIDDEN", "forbidden")
+		}
+		rows := clusterVPC(collection)
+		return http.StatusOK, holdsBody(collection, rows)
+	}
+	resp := deleteProjectWith(t, api, true)
+	if resp.Diagnostics.HasError() {
+		t.Fatalf("delete: %v", resp.Diagnostics.Errors())
+	}
+	w := diagText(resp.Diagnostics.Warnings())
+	if !strings.Contains(w, "clusters: ") {
+		t.Errorf("the warnings don't name the unread cluster list:\n%s", w)
+	}
+	for _, unwanted := range []string{"train-vpc", "train-net", "objects the platform made"} {
+		if strings.Contains(w, unwanted) {
+			t.Errorf("the warnings say %q:\n%s", unwanted, w)
+		}
+	}
+}
+
+// lists counts the lists of one collection the project holds that api
+// answered.
+func (a *projectAPI) lists(collection string) int {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	n := 0
+	for _, c := range a.calls {
+		if strings.HasPrefix(c, "GET /v1/regions/test/projects/") && strings.HasSuffix(c, "/"+collection) {
+			n++
+		}
+	}
+	return n
+}
+
+// orphanedVPC is a project holding a cluster's VPC whose cluster is gone and
+// the VPC's default group. The VPC is listed active for the first shown
+// lists of VPCs, or for every one when shown is negative, and later answers
+// what after does with the VPC's own row.
+func orphanedVPC(shown int, after func(vpc map[string]any) (int, map[string]any)) *projectAPI {
+	api := leftovers(false)
+	vpcs := 0
+	api.holds = func(collection string) (int, map[string]any) {
+		rows := clusterVPC(collection)
+		switch collection {
+		case "networks":
+			rows = []any{}
+		case "vpcs":
+			if vpc, ok := rows[0].(map[string]any); ok && shown >= 0 && vpcs >= shown {
+				return after(vpc)
+			}
+			vpcs++
+		}
+		return http.StatusOK, holdsBody(collection, rows)
+	}
+	return api
+}
+
+// vpcGone answers a list of VPCs without the VPC.
+func vpcGone(map[string]any) (int, map[string]any) {
+	return http.StatusOK, holdsBody("vpcs", []any{})
+}
+
+// leftoverWait sets the wait for the platform's leftovers to window, listing
+// every interval.
+func leftoverWait(window, interval time.Duration) func(*Meta) {
+	return func(meta *Meta) {
+		meta.Wait.LeftoverWindow, meta.Wait.Interval = window, interval
+	}
+}
+
+// A cluster's VPC still listed for a while after the cluster went, as on
+// hardware, is waited on and not warned about once it goes or turns
+// `deleting`. Only the VPCs are listed again: the group goes with the VPC,
+// so it isn't waited on.
+func TestProjectDeleteWaitsForAVPCThePlatformIsStillRemoving(t *testing.T) {
+	for name, after := range map[string]func(map[string]any) (int, map[string]any){
+		"gone": vpcGone,
+		"deleting": func(vpc map[string]any) (int, map[string]any) {
+			vpc["state"] = "deleting"
+			return http.StatusOK, holdsBody("vpcs", []any{vpc})
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			api := orphanedVPC(2, after)
+			resp := deleteProjectTuned(t, api, leftoverWait(time.Minute, time.Millisecond))
+			if resp.Diagnostics.HasError() {
+				t.Fatalf("delete: %v", resp.Diagnostics.Errors())
+			}
+			if !slices.Contains(api.calls, projectDeletePath) {
+				t.Errorf("no DELETE was sent: %v", api.calls)
+			}
+			if w := diagText(resp.Diagnostics.Warnings()); w != "" {
+				t.Errorf("a VPC the platform removed during the wait was warned about:\n%s", w)
+			}
+			if got := api.lists("vpcs"); got != 3 {
+				t.Errorf("VPCs listed %d times, want 3: twice with the VPC, once without", got)
+			}
+			if got := api.lists("security-groups"); got != 1 {
+				t.Errorf("security groups listed %d times, want 1: no leftover is a group", got)
+			}
+		})
+	}
+}
+
+// A VPC list that fails during the wait doesn't count the VPC as gone, so the
+// warning still names it.
+func TestProjectDeleteStillWarnsWhenTheVPCsCantBeListedAgain(t *testing.T) {
+	api := orphanedVPC(1, func(map[string]any) (int, map[string]any) {
+		return http.StatusForbidden, projectError(http.StatusForbidden, "FORBIDDEN", "forbidden")
+	})
+	resp := deleteProjectTuned(t, api, leftoverWait(50*time.Millisecond, 10*time.Millisecond))
+	if resp.Diagnostics.HasError() {
+		t.Fatalf("delete: %v", resp.Diagnostics.Errors())
+	}
+	if !slices.Contains(api.calls, projectDeletePath) {
+		t.Errorf("no DELETE was sent: %v", api.calls)
+	}
+	if w := diagText(resp.Diagnostics.Warnings()); !strings.Contains(w, "VPC `train-vpc`") {
+		t.Errorf("the warning doesn't name a VPC that couldn't be listed again:\n%s", w)
+	}
+}
+
+// A VPC the platform never removes is warned about once the wait's window
+// passes, and the project's DELETE is still sent.
+func TestProjectDeleteWarnsAboutAVPCStillThereAfterTheWait(t *testing.T) {
+	api := orphanedVPC(-1, vpcGone)
+	window := 100 * time.Millisecond
+	started := time.Now()
+	resp := deleteProjectTuned(t, api, leftoverWait(window, 10*time.Millisecond))
+	took := time.Since(started)
+	if resp.Diagnostics.HasError() {
+		t.Fatalf("delete: %v", resp.Diagnostics.Errors())
+	}
+	if !slices.Contains(api.calls, projectDeletePath) {
+		t.Errorf("no DELETE was sent: %v", api.calls)
+	}
+	if w := diagText(resp.Diagnostics.Warnings()); !strings.Contains(w, "VPC `train-vpc`, made for a cluster") {
+		t.Errorf("the warning doesn't name the VPC still there:\n%s", w)
+	}
+	if got := api.lists("vpcs"); got < 3 {
+		t.Errorf("VPCs listed %d times: the destroy didn't wait for the platform", got)
+	}
+	if took < window || took > 10*window {
+		t.Errorf("the destroy took %s with a window of %s", took, window)
+	}
+}
+
+// The wait takes at most half of what's left of the destroy's deadline, so a
+// short timeouts.delete still sends the DELETE, and warns.
+func TestProjectDeleteWaitLeavesTheDestroyTimeToDelete(t *testing.T) {
+	api := orphanedVPC(-1, vpcGone)
+	timeout := 400 * time.Millisecond
+	started := time.Now()
+	resp := deleteProjectTuned(t, api, func(meta *Meta) {
+		leftoverWait(time.Hour, 10*time.Millisecond)(meta)
+		meta.Wait.Timeout = timeout
+	})
+	took := time.Since(started)
+	if resp.Diagnostics.HasError() {
+		t.Fatalf("the wait took the destroy's deadline: %v", resp.Diagnostics.Errors())
+	}
+	if !slices.Contains(api.calls, projectDeletePath) {
+		t.Errorf("no DELETE was sent: %v", api.calls)
+	}
+	if w := diagText(resp.Diagnostics.Warnings()); !strings.Contains(w, "VPC `train-vpc`") {
+		t.Errorf("the warning doesn't name the VPC still there:\n%s", w)
+	}
+	if took >= timeout {
+		t.Errorf("the destroy took %s against a deadline of %s", took, timeout)
+	}
+}
+
+// A project holding none of the platform's leftovers lists each kind once
+// and doesn't wait, so a clean destroy costs nothing more.
+func TestProjectDeleteDoesntWaitWithNoLeftovers(t *testing.T) {
+	api := leftovers(false)
+	api.holds = func(collection string) (int, map[string]any) {
+		rows := clusterVPC(collection)
+		if collection == "clusters" {
+			rows = []any{map[string]any{"id": "train", "uid": clusterUID, "state": "deleting"}}
+		}
+		return http.StatusOK, holdsBody(collection, rows)
+	}
+	started := time.Now()
+	resp := deleteProjectTuned(t, api, leftoverWait(time.Hour, time.Hour))
+	if took := time.Since(started); took > 5*time.Second {
+		t.Errorf("the destroy took %s with nothing to wait for", took)
+	}
+	if resp.Diagnostics.HasError() {
+		t.Fatalf("delete: %v", resp.Diagnostics.Errors())
+	}
+	if !slices.Contains(api.calls, projectDeletePath) {
+		t.Errorf("no DELETE was sent: %v", api.calls)
+	}
+	for _, c := range []string{"clusters", "instance-groups", "vpcs", "networks", "security-groups", "file-stores"} {
+		if got := api.lists(c); got != 1 {
+			t.Errorf("%s listed %d times, want 1", c, got)
+		}
+	}
+}
+
+// A project holding a tenant's object is refused at once, without waiting
+// for the platform's leftovers beside it.
+func TestProjectDeleteRefusesAHeldObjectWithoutWaiting(t *testing.T) {
+	api := leftovers(false)
+	api.holds = func(collection string) (int, map[string]any) {
+		rows := clusterVPC(collection)
+		switch collection {
+		case "networks":
+			rows = []any{}
+		case "file-stores":
+			rows = []any{map[string]any{"id": "fs-left", "state": "available"}}
+		}
+		return http.StatusOK, holdsBody(collection, rows)
+	}
+	resp := deleteProjectTuned(t, api, leftoverWait(time.Hour, 10*time.Millisecond))
+	if !resp.Diagnostics.HasError() {
+		t.Fatal("a project holding a file store was deleted")
+	}
+	if slices.Contains(api.calls, projectDeletePath) {
+		t.Errorf("a DELETE was sent: %v", api.calls)
+	}
+	if errs := diagText(resp.Diagnostics.Errors()); !strings.Contains(errs, "file store `fs-left`") {
+		t.Errorf("the refusal doesn't name the file store:\n%s", errs)
+	}
+	if got := api.lists("vpcs"); got != 1 {
+		t.Errorf("VPCs listed %d times, want 1: a refusal doesn't wait", got)
+	}
+}
+
+// With delete_nonempty_projects set, the destroy names what the project
+// still holds, which the platform keeps under its id, and a list it can't
+// read says so. Neither stops the DELETE.
+func TestProjectDeleteWithTheSettingNamesWhatItLeavesAndCarriesOn(t *testing.T) {
+	api := leftovers(true)
+	resp := deleteProjectWith(t, api, true)
+	if resp.Diagnostics.HasError() {
+		t.Fatalf("delete: %v", resp.Diagnostics.Errors())
+	}
+	if !slices.Contains(api.calls, projectDeletePath) {
+		t.Errorf("no DELETE was sent: %v", api.calls)
+	}
+	warnings := diagText(resp.Diagnostics.Warnings())
+	for _, want := range []string{"security group `sg-left`", "security group `sg-vpc-default`",
+		"gets those objects back", "quota", "Couldn't check what project", "file stores: "} {
+		if !strings.Contains(warnings, want) {
+			t.Errorf("the warnings don't say %q:\n%s", want, warnings)
+		}
+	}
+	if strings.Contains(warnings, "sg-going") {
+		t.Errorf("a group already being deleted is named as left:\n%s", warnings)
 	}
 }
 

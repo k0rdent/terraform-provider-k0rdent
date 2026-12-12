@@ -48,7 +48,7 @@ help: ## List targets
 		| awk 'BEGIN {FS = ":.*?## "}; {printf "  \033[36m%-16s\033[0m %s\n", $$1, $$2}'
 
 .PHONY: check
-check: hygiene public-text-check secrets-check doc-commands fmt-check vet lint test client-check docs-check vulncheck changelog-check actionlint ## Everything CI runs
+check: hygiene public-text-check secrets-check doc-commands fmt-check comment-ratchet vet lint test client-check docs-check vulncheck changelog-check actionlint zizmor ## Everything CI runs
 
 .PHONY: vulncheck
 vulncheck: ## Gate S6: reachable known vulnerabilities, under the CI Go and the release Go
@@ -70,6 +70,17 @@ actionlint: ## Lint the GitHub workflows: expression injection, types, and shell
 	# is on the CI image. Without it, the workflow checks still run and the
 	# shell ones are skipped.
 	go run github.com/rhysd/actionlint/cmd/actionlint@$(ACTIONLINT_VERSION)
+
+.PHONY: zizmor
+zizmor: ## Audit the workflows and dependabot.yml for security problems with the pinned zizmor
+	# actionlint covers syntax, expressions and shell, and zizmor the security
+	# patterns. The findings it's told to ignore, and why, are in
+	# .github/zizmor.yml.
+	./scripts/check-workflows.sh
+
+.PHONY: zizmor-test
+zizmor-test: ## Prove zizmor fails on a planted expression, tag pin and kept token, and on an unparseable workflow
+	./scripts/tests/test-workflows.sh
 
 .PHONY: build
 build: ## Compile the provider binary
@@ -108,11 +119,6 @@ test: ## Unit tests
 # instead of checking it, and testing-matrix-page rewrites it from the record
 # in .testing-matrix/ without the suite, after a change to the gap list.
 #
-# After the check, a whole run also writes upgrade coverage against the
-# release make upgrade-test upgrades from, to .testing-matrix/ and in GitHub
-# Actions to the job summary. It's information: it never fails the run, and
-# says in one line what it couldn't work out.
-#
 # A TF_BIN that isn't on PATH fails here, because an empty
 # TF_ACC_TERRAFORM_PATH would quietly run terraform instead.
 # TESTACC_PARALLEL is how many tests run at once. Most of a test's time is
@@ -121,7 +127,6 @@ TESTACC_FLAGS := -count=1 -timeout 20m -parallel $(TESTACC_PARALLEL)
 RUN           :=
 MATRIX_RECORD := $(CURDIR)/.testing-matrix/record.jsonl
 MATRIX_CHECK  := go test ./internal/repocheck/ -count=1 -run '^TestTheTestingMatrixIsCurrent$$' -args -matrix-record="$(MATRIX_RECORD)"
-UPGRADE_SUMMARY := go test ./internal/repocheck/ -count=1 -v -run '^TestTheUpgradeCoverageSummary$$' -args -matrix-record="$(MATRIX_RECORD)" -upgrade-summary="$(dir $(MATRIX_RECORD))upgrade-coverage.md"
 MATRIX_OFF     = $(if $(filter tofu,$(notdir $(TF_BIN))),OpenTofu skips some tests,$(if $(RUN)$(filter -run -run=% -skip -skip=%,$(TESTACC_FLAGS)),only some tests ran))
 
 .PHONY: testacc
@@ -131,7 +136,6 @@ testacc: ## Acceptance tests against the local fake, then the check that docs/te
 	mkdir -p "$(dir $(MATRIX_RECORD))"; \
 	TF_ACC=1 TF_ACC_TERRAFORM_PATH="$$tf" go test ./internal/acceptance/ $(TESTACC_FLAGS) $(if $(RUN),-run '$(RUN)') $(if $(MATRIX_OFF),,-args -matrix-record="$(MATRIX_RECORD)")
 	$(if $(MATRIX_OFF),@echo "testacc: docs/testing-matrix.md not checked or recorded: $(MATRIX_OFF)",$(MATRIX_CHECK) $(MATRIX_UPDATE))
-	$(if $(MATRIX_OFF),,@$(UPGRADE_SUMMARY) | grep -v -e '^=== RUN' -e '^--- PASS' -e '^PASS$$' -e '^ok ' || true)
 
 # The acceptance suite against a real API instead of the fake. It creates and
 # deletes real objects, so ACC_REAL_CONFIRM has to name the endpoint's host.
@@ -332,6 +336,10 @@ fmt-check: ## Fail when sources are unformatted
 		echo "gofmt needed:"; echo "$$unformatted"; exit 1; \
 	fi
 
+.PHONY: comment-ratchet
+comment-ratchet: ## Fail when a listed Go file's comment lines grow past ci/comment-lines.tsv, and lower, move or drop its ceilings
+	go run ./internal/tools/commentratchet -baseline ci/comment-lines.tsv
+
 .PHONY: lint
 lint: ## golangci-lint
 	golangci-lint run ./...
@@ -363,6 +371,10 @@ docs: $(TFPLUGINDOCS) ## Generate committed provider registry documentation
 .PHONY: hygiene
 hygiene: ## Refuse a tree that has grown a cache, an archive or a build output
 	go test ./internal/repocheck/ -count=1 -v -run '^TestTheTreeHasNotGrown$$'
+
+.PHONY: hygiene-staged
+hygiene-staged: ## Refuse a staged file the per-file rules refuse, before it's committed
+	go test ./internal/repocheck/ -count=1 -run '^TestStagedFilesKeepTheFileRules$$' -args -staged="$(or $(STAGED_REPO),$(CURDIR))"
 
 .PHONY: tracked-ignored
 tracked-ignored: ## Refuse a tracked file that a .gitignore rule matches

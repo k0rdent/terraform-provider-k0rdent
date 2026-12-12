@@ -18,9 +18,6 @@ import (
 // the same distinction: null is not "". So these helpers are a straight
 // mapping, and the one thing they must never do is turn a null into a zero.
 
-// optionalString maps a Terraform string to a request pointer. Null and unknown
-// both become nil, so the field is omitted from the request body rather than
-// sent as "".
 func optionalString(v types.String) *string {
 	if v.IsNull() || v.IsUnknown() {
 		return nil
@@ -29,8 +26,6 @@ func optionalString(v types.String) *string {
 	return &s
 }
 
-// stringOrNull maps a response pointer back to a Terraform string. An absent
-// value is null, never "".
 func stringOrNull(p *string) types.String {
 	if p == nil {
 		return types.StringNull()
@@ -168,8 +163,6 @@ func keepConfigured(prior types.String, returned *string) types.String {
 	return stringOrNull(returned)
 }
 
-// optionalBool and optionalInt are optionalString for the other two scalar
-// kinds. Same rule: a null stays out of the request body.
 func optionalBool(v types.Bool) *bool {
 	if v.IsNull() || v.IsUnknown() {
 		return nil
@@ -266,7 +259,6 @@ func stateString[T ~string](p *T) string {
 	return string(*p)
 }
 
-// joinWithAnd renders a list of names the way a sentence needs them.
 func joinWithAnd(names []string) string {
 	switch len(names) {
 	case 0:
@@ -376,7 +368,6 @@ func presentMap[V any](m map[string]V) *map[string]V {
 	return &m
 }
 
-// presentList is presentMap for a list, such as `excludeRanges`.
 func presentList(s []string) *[]string {
 	if len(s) == 0 {
 		return nil

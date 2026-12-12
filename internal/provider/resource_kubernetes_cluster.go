@@ -1205,7 +1205,6 @@ func (r *clusterResource) scaleEach(ctx context.Context, h heldCluster, requests
 func (r *clusterResource) scaleOnce(ctx context.Context, h heldCluster, body k0rdent.ClusterScaleRequest) diag.Diagnostics {
 	var diags diag.Diagnostics
 
-	// A refusal that scaleMayRetry admits is waited out.
 	var scaled *k0rdent.ScaleClusterResponse
 	err := awaitAdmitted(ctx, r.meta.Wait, "the cluster to admit the scale",
 		func(ctx context.Context) (*http.Response, []byte, error) {
@@ -1514,8 +1513,6 @@ func (r *clusterResource) waitForCluster(ctx context.Context, h heldCluster, wha
 	return err
 }
 
-// waitForDeleted blocks until the cluster is gone, following the runtime
-// event log and explaining a failure or a timeout the way waitForCluster does.
 var errHeldClusterGone = errors.New("the held cluster is gone")
 
 func (r *clusterResource) waitForDeleted(ctx context.Context, h heldCluster) error {
@@ -1667,8 +1664,6 @@ func reasonString(r *k0rdent.StateReason) string {
 // field names matched but the tags did not.
 func zeroElem[S ~[]E, E any](_ S) (zero E) { return }
 
-// derefOrNil is the slice behind an optional generated list, nil when absent.
-// With zeroElem it builds a list whose element type is an unnamed struct.
 func derefOrNil[S ~[]E, E any](p *S) S {
 	if p == nil {
 		return nil

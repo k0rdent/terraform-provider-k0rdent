@@ -252,7 +252,6 @@ func underEach(parents []string, noun string, walked bool, diags *diag.Diagnosti
 	return true
 }
 
-// Whether every error says the parent a list's path named wasn't there.
 func parentGone(d diag.Diagnostics) bool {
 	errs := d.Errors()
 	if len(errs) == 0 {
@@ -268,7 +267,6 @@ func parentGone(d diag.Diagnostics) bool {
 	return true
 }
 
-// Every VPC in a project not being deleted.
 func vpcsIn(ctx context.Context, meta *Meta, target clusterTarget, diags *diag.Diagnostics) ([]k0rdent.VPC, bool) {
 	rows, ok := listVPCs(ctx, meta, target, k0rdent.ListVPCsParams{}, diags)
 	if !ok {
@@ -387,7 +385,6 @@ func fileStoreListSpec() listSpec {
 	}
 }
 
-// Required where the operation needs an organization in its path.
 func listOrganizationAttribute(required bool, what string) listschema.StringAttribute {
 	return listschema.StringAttribute{
 		Required:            required,

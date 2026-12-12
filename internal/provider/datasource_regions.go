@@ -49,8 +49,7 @@ func (d *regionsDataSource) Schema(_ context.Context, _ datasource.SchemaRequest
 					"compute. Left out, `global` is listed only where it hosts projects, which is the " +
 					"all-in-one install that runs compute under it.",
 			},
-			// A List, not a Set, because a catalog has to be indexable. A Set orders
-			// by a hash of the element, which is no order a configuration can use.
+			// See ADR 0006.
 			"regions": schema.ListNestedAttribute{
 				Computed: true,
 				MarkdownDescription: "The regions. Sorted by `id`.\n\n" +

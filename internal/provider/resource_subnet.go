@@ -441,7 +441,6 @@ func sameAddresses(a, b []string) bool {
 
 type addrRange struct{ lo, hi netip.Addr }
 
-// addressSet turns an exclude list into sorted, merged ranges.
 func addressSet(items []string) ([]addrRange, bool) {
 	var out []addrRange
 	for _, item := range items {
@@ -565,7 +564,6 @@ func (r *subnetResource) waitForSettled(ctx context.Context, target clusterTarge
 	return subnetStates.awaitSettled(ctx, r.meta.Wait, "the subnet's CIDR to be allocated", r.reader(target, network, id))
 }
 
-// reader reads the subnet for a wait.
 func (r *subnetResource) reader(target clusterTarget, network, id string) stateRead[k0rdent.Subnet] {
 	return func(ctx context.Context) (*k0rdent.Subnet, *http.Response, []byte, error) {
 		got, err := r.meta.Client.GetSubnetWithResponse(ctx, target.region, target.project, network, id)
@@ -615,7 +613,6 @@ var subnetStates = stateKind[k0rdent.Subnet]{
 	},
 }
 
-// subnetStateFrom maps a Subnet onto the Terraform model.
 func subnetStateFrom(ctx context.Context, s k0rdent.Subnet, network string, prior subnetModel) (subnetModel, diag.Diagnostics) {
 	var diags diag.Diagnostics
 

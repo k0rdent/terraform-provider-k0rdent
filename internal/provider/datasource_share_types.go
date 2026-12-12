@@ -154,8 +154,7 @@ func (d *shareTypesDataSource) Read(ctx context.Context, req datasource.ReadRequ
 		return
 	}
 
-	// Sorted before anything is built from it, so a class appearing in a
-	// different order upstream does not move the index a dependent resource reads.
+	// See ADR 0006.
 	sort.SliceStable(shareTypes, func(i, j int) bool {
 		return deref(shareTypes[i].Id) < deref(shareTypes[j].Id)
 	})
@@ -193,12 +192,14 @@ func (d *shareTypesDataSource) Read(ctx context.Context, req datasource.ReadRequ
 
 // listShareTypes walks every page.
 //
-// The cursor is the deprecated pagination style. `listShareTypes` documents
-// `pageToken` and `pageSize` and does not document `offset` and `limit`, and
-// the shared parameter's own note says operations migrate individually and that
-// an operation which has not migrated accepts only the cursor. So this is not a
-// choice: a data source is born on a deprecated parameter, and offset paging
-// would be rejected with a 422.
+// It keeps the deprecated cursor, though `listShareTypes` documents `offset`,
+// `limit` and `includeTotal` too and still answers the cursor. On the offset
+// style a page can hold fewer than `limit` classes before the end, since a
+// class whose stored record can't be read is left out of its page while still
+// counted. So the contract says to step `offset` by `limit` and stop at
+// `totalCount`. The shared offset pager steps by the rows it got, which would
+// read rows twice after a short page, and its count check would never settle
+// on a class that's counted but never served. The cursor has neither problem.
 func listShareTypes(ctx context.Context, meta *Meta, region string) ([]k0rdent.ShareType, diag.Diagnostics) {
 	var diags diag.Diagnostics
 	shareTypes, _ := listByToken(&diags, "storage share types", func(token *string, size *int) (page[k0rdent.ShareType], error) {

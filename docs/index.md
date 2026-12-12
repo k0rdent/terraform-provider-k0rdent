@@ -64,6 +64,13 @@ provider "k0rdent" {
 ### Optional
 
 - `default_tags` (Map of String) Tags for every resource this provider manages that carries `tags`. Each of those resources shows the result in its computed `tags_all`: these with the resource's own `tags` on top, a resource tag winning over a default with the same key. Changing one here updates each resource in place, and removing one removes it, except on a VPC peering, whose tags the API sets only at creation, and on a network or security group the platform owns, which keeps its tags, with a warning. A value that isn't known until apply is allowed. It leaves `tags_all` unknown in the plan, so every cluster, and every network and security group the platform doesn't own, plans an in-place update, and at apply one whose tags come out the same as before sends nothing. A VPC peering plans nothing. The key `terraform-provider-k0rdent/create-token` is the provider's own and is refused.
+- `delete_nonempty_projects` (Boolean) Let a destroy delete a `k0rdent_project` that still holds clusters, instance groups, networks, security groups or file stores. Falls back to the `K0RDENT_DELETE_NONEMPTY_PROJECTS` environment variable, then to `false`.
+
+Left `false`, a project's destroy first lists what the project holds and fails, naming each object, when anything is left. A VPC's default security group and a cluster's own network go with their owner and don't count. It also fails when a list can't be read. Terraform deletes what a configuration manages before the project, so whatever is left was most likely made outside it.
+
+It exists because deleting a project doesn't delete what it holds. The API keeps a deleted project's objects under its id, a project made again with that id gets them back, and deleting the project doesn't free the quota they use. Set it to `true` to delete the project anyway. The destroy then names what's left in a warning and carries on.
+
+It's read when the destroy runs, so it can be set in the same run as the destroy, without an apply first.
 - `endpoint` (String) Base URL of the k0rdent AI API, for example `https://api.k0rdent.ai`. Falls back to the `K0RDENT_ENDPOINT` environment variable, then to `https://api.k0rdent.ai`, which is the contract's declared server and has not been verified against any landscape.
 - `operation_timeout` (String) How long to wait for an asynchronous change — a cluster create, a scale, a destroy — to settle before giving up. A Go duration string such as `45m`. Falls back to the `K0RDENT_OPERATION_TIMEOUT` environment variable, then to `2h0m0s`.
 

@@ -305,9 +305,9 @@ func (d *instancesDataSource) Read(ctx context.Context, req datasource.ReadReque
 		params.InStates = &[]k0rdent.ListInstancesParamsInStates{k0rdent.ListInstancesParamsInStates(filter.state)}
 	}
 
-	// This operation documents only the cursor. A page can be shorter than the
-	// size asked for while a token is still set, which byToken already
-	// follows: only the token says the list is over.
+	// This reads the deprecated cursor, though the operation also documents
+	// `offset` and `limit`. A cursor page can run short while a token is still
+	// set, which listByTokenAt follows: only the token says the list is over.
 	instances, ok := listByTokenAt(&resp.Diagnostics, cappedPager(instancePageSize), "instances",
 		func(token *string, size *int) (page[k0rdent.Instance], error) {
 			params.PageToken, params.PageSize = token, size
@@ -334,8 +334,8 @@ func (d *instancesDataSource) Read(ctx context.Context, req datasource.ReadReque
 		data.Instances = append(data.Instances, instanceEntryOf(in))
 	}
 
-	// The operation promises no order, so a dependent resource reading
-	// `instances[i]` would otherwise see a different host on a reread.
+	// The operation orders by `uid`, and the schema promises `id` order, so a
+	// dependent resource reading `instances[i]` sees the order it was told.
 	sort.SliceStable(data.Instances, func(i, j int) bool {
 		return data.Instances[i].ID.ValueString() < data.Instances[j].ID.ValueString()
 	})

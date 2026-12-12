@@ -85,6 +85,7 @@ func TestSchemaExposesExactlyTheTargetingAttributes(t *testing.T) {
 	want := map[string]bool{
 		"endpoint": true, "region": true, "project": true,
 		"operation_timeout": true, "poll_interval": true, "default_tags": true,
+		"delete_nonempty_projects": true,
 	}
 	for name := range resp.Schema.Attributes {
 		if !want[name] {

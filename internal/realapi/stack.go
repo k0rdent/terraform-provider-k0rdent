@@ -117,9 +117,9 @@ func (s stackEnv) vet(ctx context.Context, o *output, repo, why string) (string,
 
 // leftovers are the objects in the project and the organization that look/
 // or the walkthroughs would read: clusters, groups, VPCs, networks, security
-// groups, file stores, webhook subscriptions and other projects, as "<kind>
-// <id>". A passing run removes its own, so on a stack only this check uses,
-// each came from an interrupted run. It reads with the organization's service
+// groups, file stores, webhook subscriptions and other projects but the one
+// REAL_API_OTHER_PROJECT names, as "<kind> <id>". A passing run removes its
+// own, so on a stack only this check uses, each came from an interrupted run. It reads with the organization's service
 // account, and fails on any answer but a 200 with JSON, so a list it can't
 // read never passes as an empty one.
 func (s stackEnv) leftovers(ctx context.Context) ([]string, error) {
@@ -193,8 +193,9 @@ func (s stackEnv) leftovers(ctx context.Context) ([]string, error) {
 	if err != nil {
 		return nil, err
 	}
+	other := os.Getenv("REAL_API_OTHER_PROJECT")
 	for _, id := range projects {
-		if id != s.project {
+		if id != s.project && id != other {
 			left = append(left, "project "+id)
 		}
 	}

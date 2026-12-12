@@ -182,8 +182,7 @@ func (d *organizationsDataSource) Read(ctx context.Context, req datasource.ReadR
 		})
 	}
 
-	// Sorted on the id so a reorder upstream cannot move `ids[i]` onto a
-	// different organization.
+	// See ADR 0006.
 	sort.SliceStable(data.Organizations, func(i, j int) bool {
 		return data.Organizations[i].ID.ValueString() < data.Organizations[j].ID.ValueString()
 	})

@@ -20,7 +20,6 @@ import (
 // the end-of-list rules or how a failure is reported, and it keeps its own
 // sorting, because the order a list is shown in belongs to the data source.
 
-// page is one page as a fetch closure read it.
 type page[T any] struct {
 	items []T
 	// next is the cursor for token paging. Absent or "" means the list is over.
@@ -38,7 +37,6 @@ func rowsOf[T any](p *[]T) []T {
 	return *p
 }
 
-// pager is how much to ask for and how long to keep asking.
 type pager struct{ size, maxPages int }
 
 // Every list asks for the contract's largest page. maxCatalogPages of them is
@@ -51,8 +49,8 @@ const (
 
 var catalog = pager{size: catalogPageSize, maxPages: maxCatalogPages}
 
-// OffsetPageLimit is the `limit` every offset list sends. Only the acceptance
-// suite lowers it. On the offset contract the page applied is the page
+// OffsetPageLimit is the `limit` every offset list sends. Only tests lower
+// it. On the offset contract the page applied is the page
 // requested, so a fake that answers honestly can't shrink a page the way it
 // shrinks a cursor page, and a test with a handful of objects would otherwise
 // never see a second one.
@@ -104,29 +102,75 @@ func listByTokenAt[T any](diags *diag.Diagnostics, p pager, noun string, fetch f
 // newest first, so that's the common case there. Their cursor was a keyset, and
 // address pools' was the last id read, so neither did this before. A list with
 // one id in it twice breaks a configuration that keys a map on it.
-// The other half, a row deleted ahead of the reader pulling an unread one back
-// onto a page already read, can't be seen from here. An empty key is never
-// dropped, so a row the caller can't name still reaches it.
+// The other half, a row deleted behind the reader pulling an unread one back
+// onto a page already read, is caught by the count: see settledByOffset. An
+// empty key is never dropped, so a row the caller can't name still reaches it.
+//
+// A list that never settles comes back as last read, with a warning. It's
+// churn, not a failure, and a data source that failed on every busy project
+// would be worse than one that says its list may be a row out.
 func listByOffset[T any](diags *diag.Diagnostics, noun string, key func(T) string, fetch func(offset, limit int32) (page[T], error)) ([]T, bool) {
-	items, err := readByOffset(noun, key, fetch)
+	items, settled, err := settledByOffset(noun, key, fetch)
 	if err != nil {
 		addListError(diags, noun, err)
 		return nil, false
+	}
+	if !settled {
+		diags.AddWarning(fmt.Sprintf("The list of %s changed while it was read", noun),
+			fmt.Sprintf("The platform's count of %s moved between pages on each of %d reads, so a row "+
+				"created or deleted meanwhile may be missing from this list or still in it. This is "+
+				"the list as last read. Reading it again once the changes stop gives the whole list.",
+				noun, 1+offsetRereads))
 	}
 	return items, true
 }
 
 // readByOffset is listByOffset returning the fetch's own error, for a caller
-// that reports failures its own way.
+// that reports failures its own way. It re-reads as listByOffset does, and a
+// list that never settles comes back as last read without saying so.
 func readByOffset[T any](noun string, key func(T) string, fetch func(offset, limit int32) (page[T], error)) ([]T, error) {
-	items, err := byOffset(offsetPager(), noun, fetch)
-	if err != nil {
-		return nil, err
-	}
-	return firstOfEach(items, key), nil
+	items, _, err := settledByOffset(noun, key, fetch)
+	return items, err
 }
 
-// firstOfEach keeps the first row with each key, in order.
+// offsetRereads is how many times settledByOffset starts a list over.
+const offsetRereads = 3
+
+// settledByOffset reads an offset list from 0 until one walk adds up: every
+// page gave the same `totalCount`, and the distinct rows are at least that
+// many. A row created behind the reader pushes one already read onto the next
+// page, so the walk ends a distinct row short. A row deleted behind it pulls an
+// unread one back onto a page already read, and the walk ends with the deleted
+// row in place of the skipped one, so the count matches and only its change
+// between pages shows it. Each re-read starts from nothing, so a row deleted
+// meanwhile doesn't survive into the answer. settled is false when the last
+// of 1+offsetRereads walks still didn't add up, and true for a list with no
+// count, which has nothing to check against.
+func settledByOffset[T any](noun string, key func(T) string, fetch func(offset, limit int32) (page[T], error)) (rows []T, settled bool, err error) {
+	for range 1 + offsetRereads {
+		var (
+			total *int64
+			moved bool
+		)
+		items, err := byOffset(offsetPager(), noun, func(offset, limit int32) (page[T], error) {
+			got, err := fetch(offset, limit)
+			if got.total != nil {
+				moved = moved || (total != nil && *total != *got.total)
+				total = got.total
+			}
+			return got, err
+		})
+		if err != nil {
+			return nil, false, err
+		}
+		rows = firstOfEach(items, key)
+		if total == nil || (!moved && int64(len(rows)) >= *total) {
+			return rows, true, nil
+		}
+	}
+	return rows, false, nil
+}
+
 func firstOfEach[T any](items []T, key func(T) string) []T {
 	seen := make(map[string]bool, len(items))
 	out := items[:0:0]
@@ -164,7 +208,6 @@ func byToken[T any](p pager, noun string, fetch func(token *string, size *int) (
 	return nil, errListDidNotEnd{noun: noun, maxPages: p.maxPages}
 }
 
-// byOffset is byToken for offset paging.
 func byOffset[T any](p pager, noun string, fetch func(offset, limit int32) (page[T], error)) ([]T, error) {
 	var all []T
 	for range p.maxPages {
@@ -222,7 +265,6 @@ type pageRefusal struct{ summary, detail string }
 
 func (r pageRefusal) Error() string { return r.detail }
 
-// addListError turns a paging failure into the diagnostic for it.
 func addListError(diags *diag.Diagnostics, noun string, err error) {
 	var (
 		refusal pageRefusal

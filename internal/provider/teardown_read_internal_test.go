@@ -59,7 +59,7 @@ func opsGroup(state string) map[string]tftypes.Value {
 }
 
 // deletingGroupBody is the body dev.4 answered for an instance group straight
-// after its DELETE (live-shapes-dev4.txt, section E), less the uid, so the
+// after its DELETE (a capture not in this repo), less the uid, so the
 // read doesn't go on to list the group's VPC.
 func deletingGroupBody(state string) map[string]any {
 	return map[string]any{

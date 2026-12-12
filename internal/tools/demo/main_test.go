@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -51,6 +52,7 @@ func TestStopFakeUsesTheOwnerToken(t *testing.T) {
 	var mu sync.Mutex
 	var calls []string
 	var self atomic.Pointer[httptest.Server]
+	stopped := make(chan error, 1)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		mu.Lock()
 		calls = append(calls, r.Method+" "+r.URL.Path)
@@ -64,8 +66,8 @@ func TestStopFakeUsesTheOwnerToken(t *testing.T) {
 			w.WriteHeader(http.StatusNoContent)
 		case "/_harness/shutdown":
 			w.WriteHeader(http.StatusAccepted)
-			// Stopped after this answer, as the fake stops.
-			go func() { s := self.Load(); s.CloseClientConnections(); s.Close() }()
+			// Stopped after this answer, as the fake's Shutdown stops it.
+			go func() { stopped <- self.Load().Config.Shutdown(context.Background()) }()
 		}
 	}))
 	self.Store(srv)
@@ -86,6 +88,9 @@ func TestStopFakeUsesTheOwnerToken(t *testing.T) {
 	}
 	if err := d.stopFake(); err != nil {
 		t.Fatalf("stopFake: %v\n%s", err, d.stdout)
+	}
+	if err := <-stopped; err != nil {
+		t.Fatalf("the stand-in fake's shutdown: %v", err)
 	}
 	mu.Lock()
 	defer mu.Unlock()

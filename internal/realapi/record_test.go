@@ -91,7 +91,7 @@ func record(t *testing.T, tree, api, step string, hashing int, gaps ...string) {
 	t.Helper()
 	r := Record{Hashing: hashing, Lists: map[string]string{}, APIVersion: api, Ran: "2026-11-03T00:00:00Z",
 		Steps: orderedSteps{{"fake drift", step}, {"live", "PASS"}}, LandscapeGaps: append([]string{}, gaps...)}
-	h, err := treeHashes(tree, true)
+	h, err := treeHashes(tree, true, Hashing)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -196,6 +196,8 @@ func TestCheckRecord(t *testing.T) {
 	passes(t, "a change to tests alone, for a release", repo, true)
 
 	appendTo(t, filepath.Join(repo, "internal/provider/resource.go"), "// more\n")
+	passes(t, "a comment added to the provider, for a release", repo, true)
+	appendTo(t, filepath.Join(repo, "internal/provider/resource.go"), "var _ = 1\n")
 	passes(t, "a change to the provider alone", repo, false)
 	failsWith(t, "a change to the provider, for a release", repo, true, "this release has code the last run did not")
 	appendTo(t, filepath.Join(repo, "internal/walkthrough/walkthrough.go"), "// more\n")
@@ -207,7 +209,14 @@ func TestCheckRecord(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		appendTo(t, filepath.Join(repo, f), " \n")
+		if strings.HasSuffix(f, ".go") {
+			// A comment is no change to what the code does.
+			appendTo(t, filepath.Join(repo, f), "\n// more\n")
+			passes(t, "a comment added to "+f, repo, false)
+			appendTo(t, filepath.Join(repo, f), "\nvar _ = 1\n")
+		} else {
+			appendTo(t, filepath.Join(repo, f), " \n")
+		}
 		failsWith(t, "a change to "+f, repo, false, "the fake, the API client or the real-API check changed")
 		write(t, filepath.Join(repo, f), string(saved))
 	}
@@ -296,7 +305,19 @@ func TestTheHashingIsPinned(t *testing.T) {
 		}
 		got = append(got, list)
 	}
-	pinned := map[int]string{1: "c7f8c54ceb695a3b9641b9aece3ab668d48da527 3e0ea2d0ead96d125178acf6538783c0141da67d 7a788afd4940282591e6e7f0234ab7151234835b f99afcc51ffee5e2dc206960c5e8867943ae6261"}
+	pinned := map[int]string{
+		1: "c7f8c54ceb695a3b9641b9aece3ab668d48da527 3e0ea2d0ead96d125178acf6538783c0141da67d 7a788afd4940282591e6e7f0234ab7151234835b f99afcc51ffee5e2dc206960c5e8867943ae6261",
+		2: "c7f8c54ceb695a3b9641b9aece3ab668d48da527 f00f8fe0ec76fa52e2886a490245a67d4aa3dfc7 7a788afd4940282591e6e7f0234ab7151234835b f99afcc51ffee5e2dc206960c5e8867943ae6261",
+	}
+	// A release branch's record names version 1, and main's code checks it,
+	// so version 1 has to keep making the hashes it made.
+	l, err := readPathLists(tree)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if code, err := l.treeHash("code", tree, 1); err != nil || code != strings.Fields(pinned[1])[1] {
+		t.Fatalf("version 1's code hash of a fixed tree changed: got %s (%v), want %s", code, err, strings.Fields(pinned[1])[1])
+	}
 	want, ok := pinned[Hashing]
 	if !ok {
 		t.Fatalf("Hashing is %d, and this test has no hashes pinned for it. Add: %d: %q", Hashing, Hashing, strings.Join(got, " "))
@@ -345,5 +366,31 @@ func TestEveryFileOfTheCheckIsHashed(t *testing.T) {
 		case !slices.Contains(codeOnly, f) && !listed:
 			t.Errorf("%s is part of the check, and %s doesn't put it in the fake hash. Add \"fake internal/realapi/%s\"", f, pathsFile, f)
 		}
+	}
+}
+
+// A comment change leaves a Go file's version 2 hash alone, and a code or
+// directive change moves it.
+func TestGoTokensIgnoreCommentsNotCodeOrDirectives(t *testing.T) {
+	t.Parallel()
+	const base = "package p\n\n// F does a thing.\nfunc F() int { return 1 }\n"
+	hash := func(src string) string { return gitBlobHash(goTokens("p.go", []byte(src))) }
+	for _, c := range []struct {
+		name, src string
+		same      bool
+	}{
+		{"a comment changed", "package p\n\n// F does another thing.\nfunc F() int { return 1 }\n", true},
+		{"a comment removed", "package p\n\nfunc F() int { return 1 }\n", true},
+		{"comments added around and inside", "package p\n\n// F does a thing.\n// It returns one.\nfunc F() int { return 1 /* still one */ } // done\n", true},
+		{"a value changed", "package p\n\n// F does a thing.\nfunc F() int { return 2 }\n", false},
+		{"a build constraint added", "//go:build linux\n\npackage p\n\n// F does a thing.\nfunc F() int { return 1 }\n", false},
+		{"a string changed", "package p\n\n// F does a thing.\nfunc F() string { return `a\n\nb` }\n", false},
+	} {
+		if got := hash(c.src) == hash(base); got != c.same {
+			t.Errorf("%s: same hash %t, want %t", c.name, got, c.same)
+		}
+	}
+	if got := string(goTokens("bad.go", []byte("package p\nvar s = \"open"))); got != "package p\nvar s = \"open" {
+		t.Errorf("a file that doesn't scan should be taken as it is, got %q", got)
 	}
 }

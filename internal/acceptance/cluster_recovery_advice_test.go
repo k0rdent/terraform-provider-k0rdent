@@ -57,7 +57,7 @@ func TestAccBusyClusterDestroyAdvice(t *testing.T) {
 				}
 				mustSay(t, "busy destroy plan", out, "will wait for the operation it is running")
 				assertManualAdvice(t, out, false)
-				out, code := c.runCode("apply", "destroy.tfplan")
+				out, code := c.runUnthrottled(func() { c.must("plan", "-destroy", "-out=destroy.tfplan") }, "apply", "destroy.tfplan")
 				if code != 1 {
 					t.Fatalf("busy destroy apply exited %d:\n%s", code, out)
 				}

@@ -66,16 +66,6 @@ func setUpUpgrade(t *testing.T) (upgradeRun, bool) {
 	}
 	up.previous, up.chosen = previousRelease(t)
 	up.keep = os.Getenv("UPGRADE_KEEP") == "1"
-	if !up.chosen {
-		// For make testacc's upgrade coverage summary, which has no registry to ask.
-		err := os.MkdirAll("../../.testing-matrix", 0o700)
-		if err == nil {
-			err = os.WriteFile("../../"+upgradeReleaseFile, []byte("v"+up.previous+"\n"), 0o600)
-		}
-		if err != nil {
-			t.Logf("the upgrade coverage summary won't see the release: %v", err)
-		}
-	}
 	t.Setenv(resource.EnvTfAccProviderNamespace, provider.RegistryNamespace)
 	t.Setenv("TF_CLI_CONFIG_FILE", mirrorRelease(t, up.previous))
 	if up.keep {
@@ -178,7 +168,7 @@ func useRealEndpoint(t *testing.T) string {
 		if err != nil {
 			t.Fatal(err)
 		}
-		recordUpgradeAPI(t, landscape, api, source)
+		logUpgradeAPI(t, landscape, api, source)
 	}
 	if landscape == landscapeKind {
 		var out bytes.Buffer
@@ -187,7 +177,7 @@ func useRealEndpoint(t *testing.T) string {
 			t.Fatalf("the kind stack isn't ready to upgrade from. REAL_API_FRESH=1 make real-api-stack rebuilds it clean, "+
 				"and the env file it writes goes in this run's environment: %v\n%s", err, out.String())
 		}
-		recordUpgradeAPI(t, landscape, api, "read from the API's images")
+		logUpgradeAPI(t, landscape, api, "read from the API's images")
 		// cluster-own-project's project needs organizations-admin, so the walkthroughs run as the organization's account.
 		t.Setenv(provider.EnvVar("CLIENT_ID"), os.Getenv("REAL_API_ORG_CLIENT_ID"))
 		t.Setenv(provider.EnvVar("CLIENT_SECRET"), os.Getenv("REAL_API_ORG_CLIENT_SECRET"))
@@ -380,28 +370,11 @@ func mirrorRelease(t *testing.T, previous string) string {
 	return rc
 }
 
-// upgradeAPIFile is where a run against a real API records the API version
-// it ran against, and where that came from, for make testacc's upgrade
-// coverage summary.
-const upgradeAPIFile = ".testing-matrix/upgrade-api"
-
-// recordUpgradeAPI says which API this run upgrades against, and records it
-// for the upgrade coverage summary.
-func recordUpgradeAPI(t *testing.T, landscape, api, source string) {
+// logUpgradeAPI says which API this run upgrades against.
+func logUpgradeAPI(t *testing.T, landscape, api, source string) {
 	t.Helper()
-	line := fmt.Sprintf("API %s, %s, on %s", api, source, landscape)
-	t.Log("upgrading against " + line)
-	err := os.MkdirAll("../../.testing-matrix", 0o700)
-	if err == nil {
-		err = os.WriteFile("../../"+upgradeAPIFile, []byte(line+"\n"), 0o600)
-	}
-	if err != nil {
-		t.Fatalf("recording the API version for the upgrade coverage summary: %v", err)
-	}
+	t.Logf("upgrading against API %s, %s, on %s", api, source, landscape)
 }
-
-// upgradeReleaseFile is where the upgrade test records the release it chose.
-const upgradeReleaseFile = ".testing-matrix/upgrade-release"
 
 // previousRelease is the release PREVIOUS names, which a registry has to
 // serve, and chosen is true. Without it, it's the newest release CHANGELOG.md

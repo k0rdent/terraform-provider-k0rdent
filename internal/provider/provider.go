@@ -19,7 +19,6 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/types"
 )
 
-// Ensure the implementation satisfies the framework interface at compile time.
 var (
 	_ provider.Provider                       = (*aiProvider)(nil)
 	_ provider.ProviderWithEphemeralResources = (*aiProvider)(nil)
@@ -148,6 +147,23 @@ func (p *aiProvider) Schema(_ context.Context, _ provider.SchemaRequest, resp *p
 					createTokenTag() + "` is the provider's own and is refused.",
 				Validators: []validator.Map{reservedTags},
 			},
+			deleteNonemptyAttribute: schema.BoolAttribute{
+				Optional: true,
+				MarkdownDescription: "Let a destroy delete a `" + ResourceName(projectResourceSuffix) + "` that still " +
+					"holds clusters, instance groups, networks, security groups or file stores. Falls back " +
+					"to the `" + EnvVar(envDeleteNonempty) + "` environment variable, then to `false`.\n\n" +
+					"Left `false`, a project's destroy first lists what the project holds and fails, naming each " +
+					"object, when anything is left. A VPC's default security group and a cluster's own network go " +
+					"with their owner and don't count. It also fails when a list can't be read. Terraform deletes " +
+					"what a configuration manages before the project, so whatever is left was most likely made " +
+					"outside it.\n\n" +
+					"It exists because deleting a project doesn't delete what it holds. The API keeps a deleted " +
+					"project's objects under its id, a project made again with that id gets them back, and " +
+					"deleting the project doesn't free the quota they use. Set it to `true` to delete the " +
+					"project anyway. The destroy then names what's left in a warning and carries on.\n\n" +
+					"It's read when the destroy runs, so it can be set in the same run as the destroy, without " +
+					"an apply first.",
+			},
 			"poll_interval": schema.StringAttribute{
 				Optional: true,
 				MarkdownDescription: "How often to re-read a resource while waiting for it to settle. A Go " +
@@ -224,7 +240,13 @@ type providerBlock struct {
 	OperationTimeout types.String `tfsdk:"operation_timeout"`
 	PollInterval     types.String `tfsdk:"poll_interval"`
 	DefaultTags      types.Map    `tfsdk:"default_tags"`
+
+	DeleteNonemptyProjects types.Bool `tfsdk:"delete_nonempty_projects"`
 }
+
+// deleteNonemptyAttribute is the provider block's setting that lets a destroy
+// delete a project still holding objects. See project_holdings.go.
+const deleteNonemptyAttribute = "delete_nonempty_projects"
 
 // values flattens the block to plain strings, reporting any attribute whose value
 // is not known yet.
@@ -234,7 +256,7 @@ type providerBlock struct {
 // variable that sidesteps it is the difference between a one-minute fix and a
 // bisect.
 func (b providerBlock) values(diags *diag.Diagnostics) (blockValues, bool) {
-	unknown := func(name, envSuffix string, v types.String) bool {
+	unknown := func(name, envSuffix string, v interface{ IsUnknown() bool }) bool {
 		if !v.IsUnknown() {
 			return false
 		}
@@ -256,6 +278,7 @@ func (b providerBlock) values(diags *diag.Diagnostics) (blockValues, bool) {
 	bad = unknown("project", envProject, b.Project) || bad
 	bad = unknown("operation_timeout", envOperationTimeout, b.OperationTimeout) || bad
 	bad = unknown("poll_interval", envPollInterval, b.PollInterval) || bad
+	bad = unknown(deleteNonemptyAttribute, envDeleteNonempty, b.DeleteNonemptyProjects) || bad
 	if bad {
 		return blockValues{}, false
 	}
@@ -266,6 +289,8 @@ func (b providerBlock) values(diags *diag.Diagnostics) (blockValues, bool) {
 		Project:          b.Project.ValueString(),
 		OperationTimeout: b.OperationTimeout.ValueString(),
 		PollInterval:     b.PollInterval.ValueString(),
+
+		DeleteNonemptyProjects: b.DeleteNonemptyProjects.ValueBoolPointer(),
 	}, true
 }
 

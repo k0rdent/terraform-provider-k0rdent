@@ -465,3 +465,54 @@ func TestAGroupGrantTakesOnlyTheAddressesMembersHave(t *testing.T) {
 		t.Errorf("with no member addressed, the grant reads %v, want its stored three kept", got)
 	}
 }
+
+// The instance list pages by offset as the contract documents it: the page
+// asked for, the filtered `totalCount`, and a 422 for a `limit` past 200, for
+// a value out of range, or for a request that mixes in the cursor.
+func TestInstancesPageByOffset(t *testing.T) {
+	s := newState()
+	groupHolding(s, "trainers", map[string]int32{"gpu": 2, "cpu": 1})
+	groupHolding(s, "loaders", map[string]int32{"cpu": 1})
+
+	type answer struct {
+		Instances  []struct{ ID string } `json:"instances"`
+		TotalCount *int                  `json:"totalCount"`
+		Offset     *int                  `json:"offset"`
+		Limit      *int                  `json:"limit"`
+		Next       string                `json:"nextPageToken"`
+	}
+	get := func(query string) (int, answer) {
+		rec := httptest.NewRecorder()
+		s.listInstances(rec, httptest.NewRequest(http.MethodGet, "/?"+query, nil))
+		var out answer
+		if rec.Code == http.StatusOK {
+			if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil {
+				t.Fatalf("%s: %v", rec.Body, err)
+			}
+		}
+		return rec.Code, out
+	}
+
+	seen := map[string]bool{}
+	for offset := 0; offset < 4; offset += 3 {
+		code, out := get(fmt.Sprintf("offset=%d&limit=3", offset))
+		if code != http.StatusOK || out.TotalCount == nil || *out.TotalCount != 4 ||
+			*out.Offset != offset || *out.Limit != 3 || out.Next != "" {
+			t.Fatalf("offset %d: %d %+v, want a page at %d of limit 3, totalCount 4 and no token", offset, code, out, offset)
+		}
+		for _, in := range out.Instances {
+			seen[in.ID] = true
+		}
+	}
+	if len(seen) != 4 {
+		t.Errorf("two offset pages of 3 held %d distinct instances, want all 4", len(seen))
+	}
+	if _, out := get("offset=0&limit=200&instanceGroupId=trainers"); len(out.Instances) != 3 || *out.TotalCount != 3 {
+		t.Errorf("a filtered page: %d rows, totalCount %v, want 3 and 3", len(out.Instances), out.TotalCount)
+	}
+	for _, query := range []string{"limit=201", "limit=0", "offset=-1", "includeTotal=maybe", "offset=0&pageSize=2", "limit=2&pageToken=x"} {
+		if code, _ := get(query); code != http.StatusUnprocessableEntity {
+			t.Errorf("?%s answered %d, want the contract's 422", query, code)
+		}
+	}
+}

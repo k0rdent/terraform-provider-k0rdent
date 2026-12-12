@@ -15,8 +15,6 @@ import (
 	"github.com/hashicorp/terraform-plugin-go/tftypes"
 )
 
-// clusterUnderID answers a GET of cluster c1 as the cluster with uid, or with
-// no uid when it's "".
 func clusterUnderID(t *testing.T, uid string) *httptest.Server {
 	t.Helper()
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -224,7 +222,6 @@ func TestACreateRecordsTheUIDOfWhatItMade(t *testing.T) {
 	})
 }
 
-// stateUID is the `uid` attribute a resource wrote.
 func stateUID(t *testing.T, st tfsdk.State) string {
 	t.Helper()
 	var uid types.String

@@ -415,7 +415,6 @@ func sendAs(t *testing.T, ctx context.Context, rt http.RoundTripper, server stri
 	return resp, err
 }
 
-// peeringCreate sends createVPCPeering with body to peeringsPath.
 func peeringCreate(body string) func(context.Context, *k0rdent.Client) (*http.Response, error) {
 	return func(ctx context.Context, c *k0rdent.Client) (*http.Response, error) {
 		return c.CreateVPCPeeringWithBody(ctx, "us-texas-1", "demo", "vpc-a", "application/json", strings.NewReader(body))
