@@ -31,11 +31,20 @@ func run(dir string, args []string, stdout, stderr io.Writer) int {
 }
 
 func inspect(dir, revisions string, out, errOut *cliout.Writer) (int, error) {
-	list, err := git(dir, "rev-list", "--no-merges", "--end-of-options", revisions)
+	list, err := git(dir, "rev-list", "--end-of-options", revisions)
 	if err != nil {
 		return 2, err
 	}
 	commits := strings.Fields(list)
+	if len(commits) > 0 {
+		checkout, err := isPullRequestCheckoutMerge(dir, commits[0])
+		if err != nil {
+			return 2, err
+		}
+		if checkout {
+			commits = commits[1:]
+		}
+	}
 	bad := 0
 	for _, commit := range commits {
 		mixed, err := reportCommit(dir, commit, errOut)
@@ -55,8 +64,19 @@ func inspect(dir, revisions string, out, errOut *cliout.Writer) (int, error) {
 	return 0, out.Err()
 }
 
+func isPullRequestCheckoutMerge(dir, commit string) (bool, error) {
+	if os.Getenv("GITHUB_EVENT_NAME") != "pull_request" || os.Getenv("GITHUB_SHA") != commit {
+		return false, nil
+	}
+	parents, err := git(dir, "rev-list", "--parents", "-n", "1", commit)
+	if err != nil {
+		return false, err
+	}
+	return len(strings.Fields(parents)) > 2, nil
+}
+
 func reportCommit(dir, commit string, out *cliout.Writer) (bool, error) {
-	files, err := git(dir, "diff-tree", "--no-commit-id", "--name-only", "-r", "-z", commit)
+	files, err := git(dir, "diff-tree", "--no-commit-id", "--name-only", "-r", "-z", "--first-parent", "-m", commit)
 	if err != nil {
 		return false, err
 	}

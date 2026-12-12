@@ -4,6 +4,9 @@ import (
 	"context"
 	"errors"
 	"net/http"
+	"os"
+	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 	"testing"
@@ -190,7 +193,7 @@ func TestDestroyWaitsForTheDeleteItStarted(t *testing.T) {
 	sends := 0
 	var diags diag.Diagnostics
 	got := deletingWidgets().destroy(context.Background(), quickWait, answers(http.StatusAccepted, &sends),
-		reads(&active, &deleting, nil), &diags)
+		reads(&active, &deleting, nil), deleteIdentity{}, &diags)
 	if got != deleteAccepted || sends != 1 || diags.HasError() {
 		t.Fatalf("destroy = %d, sends %d, diags %v", got, sends, diags)
 	}
@@ -203,7 +206,7 @@ func TestDestroyReportsARefusalWithoutWaiting(t *testing.T) {
 	sends := 0
 	var diags diag.Diagnostics
 	got := deletingWidgets().destroy(context.Background(), quickWait, answers(http.StatusConflict, &sends),
-		reads(&active), &diags)
+		reads(&active), deleteIdentity{}, &diags)
 	if got != deleteRefused || sends != 1 || len(diags.Errors()) != 1 {
 		t.Fatalf("destroy = %d, sends %d, diags %v", got, sends, diags)
 	}
@@ -220,7 +223,7 @@ func TestDestroyReportsAFailedDeleteInTheKindsWords(t *testing.T) {
 	sends := 0
 	var diags diag.Diagnostics
 	deletingWidgets().destroy(context.Background(), quickWait, answers(http.StatusAccepted, &sends),
-		reads(&active, &failed), &diags)
+		reads(&active, &failed), deleteIdentity{}, &diags)
 	text := diagText(diags)
 	for _, want := range []string{"The widget did not finish deleting", deleteRefusedAdvice, ResourceName("widget")} {
 		if !strings.Contains(text, want) {
@@ -251,4 +254,84 @@ func TestEveryKindADestroyReportsNamesItsResource(t *testing.T) {
 			t.Errorf("the %s kind names %q, want %q", k.kind, got, md.TypeName)
 		}
 	}
+}
+
+func TestADeleteTargetWithoutAUIDFunctionSkipsTheCompare(t *testing.T) {
+	body := widget{}
+	target := deleteTarget[widget]{kind: "widget", identity: deleteIdentity{id: "w", uid: heldDeleteUID},
+		read: func(context.Context) (*widget, *http.Response, []byte, error) {
+			return &body, &http.Response{StatusCode: http.StatusOK}, nil, nil
+		}}
+	got, gone, err := target.current(t.Context())
+	if got == nil || gone || err != nil {
+		t.Fatalf("current = %v, %v, %v: want the body read", got, gone, err)
+	}
+}
+
+func uidKinds() map[string]bool {
+	return map[string]bool{
+		"instanceGroupStates": instanceGroupStates.uid != nil,
+		"securityGroupStates": securityGroupStates.uid != nil,
+		"networkStates":       networkStates.uid != nil,
+		"subnetStates":        subnetStates.uid != nil,
+		"vpcPeeringStates":    vpcPeeringStates.uid != nil,
+		"fileStoreStates":     fileStoreStates.uid != nil,
+		"vpcStates":           vpcStates.uid != nil,
+		"projectStates":       projectStates.uid != nil,
+	}
+}
+
+var deletesWithoutUID = map[string]bool{}
+
+func TestEveryKindTheSharedDeleteUsesReadsAUID(t *testing.T) {
+	found := sharedDeleteKinds(t)
+	if len(found) == 0 {
+		t.Fatal("the scan found no kind using the shared delete")
+	}
+	kinds := uidKinds()
+	for name, file := range found {
+		if readsUID, listed := kinds[name]; !deletesWithoutUID[name] && (!listed || !readsUID) {
+			t.Errorf("%s (%s) uses the shared delete but has no uid function, so its UID check would be skipped", name, file)
+		}
+	}
+}
+
+func sharedDeleteKinds(t *testing.T) map[string]string {
+	t.Helper()
+	files, err := filepath.Glob("*.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	found := map[string]string{}
+	for _, f := range files {
+		if strings.HasSuffix(f, "_test.go") {
+			continue
+		}
+		raw, err := os.ReadFile(f)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, name := range kindsUsingDelete(string(raw)) {
+			found[name] = f
+		}
+	}
+	return found
+}
+
+var (
+	deleteCalled = regexp.MustCompile(`(\w+States)\.(?:destroy|deleteTarget)\(`)
+	scopedStates = regexp.MustCompile(`states: (\w+States),`)
+)
+
+func kindsUsingDelete(src string) []string {
+	var names []string
+	for _, m := range deleteCalled.FindAllStringSubmatch(src, -1) {
+		names = append(names, m[1])
+	}
+	if strings.Contains(src, ".ops().Delete(") {
+		for _, m := range scopedStates.FindAllStringSubmatch(src, -1) {
+			names = append(names, m[1])
+		}
+	}
+	return names
 }

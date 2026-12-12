@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"testing"
@@ -29,6 +31,67 @@ func TestHardwareWalkthroughCountsConcurrentNodes(t *testing.T) {
 	controlPlane.NodeCountDefault = nil
 	if _, err := hardwareWalkthroughNodes([]k0rdent.ClusterTypeNodePool{controlPlane, worker}); err == nil {
 		t.Fatal("unknown control-plane size was accepted")
+	}
+}
+
+func hardwareWalkthroughSizeFailure(t *testing.T) (releaseProofRow, error) {
+	t.Helper()
+	token := hardwareQuotaHTTP(t, "3")
+	api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v1/regions/region-a/compute/cluster-types/too-large" {
+			token.ServeHTTP(w, r)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = fmt.Fprint(w, `{"status":"available","nodePools":[
+			{"id":"control-plane","role":"control-plane","nodeCountDefault":1},
+			{"id":"worker","role":"worker","nodeCountMin":1,"nodeCountDefault":1}]}`)
+	}))
+	t.Cleanup(api.Close)
+	e := hardwarePreflightEnv(api.URL, api.URL)
+	e["REAL_API_CLUSTER_TYPE"] = "too-large"
+
+	return performHardwareStep(t.Context(), releaseStep{hardwareTerraform, stepRest}, func(ctx context.Context, _ releaseStep) error {
+		return checkHardwareWalkthroughSize(ctx, e)
+	})
+}
+
+func TestHardwareWalkthroughSizeIsNotAHardwareWait(t *testing.T) {
+	t.Parallel()
+	row, err := hardwareWalkthroughSizeFailure(t)
+	if err == nil || !strings.Contains(err.Error(), "above the 3-node release budget") {
+		t.Fatalf("walkthrough size error = %v", err)
+	}
+	if !errors.Is(err, errHardwareWalkthroughSize) || errors.Is(err, errHardwareCapacityInsufficient) {
+		t.Fatalf("walkthrough size error has the wrong classification: %v", err)
+	}
+	if row.WaitingForHardware || qualifiesForHardwareWait(row) {
+		t.Fatalf("walkthrough configuration was accepted as a hardware wait: %+v", row)
+	}
+}
+
+func TestHardwareWalkthroughSizeJournalNamesConfiguration(t *testing.T) {
+	row, failure := hardwareWalkthroughSizeFailure(t)
+	bin := t.TempDir()
+	kubectl := filepath.Join(bin, "kubectl")
+	if err := os.WriteFile(kubectl, []byte("#!/bin/sh\nprintf '{\"items\":[]}'\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", bin)
+	driver := hardwareReleaseDriver{directory: t.TempDir()}
+	if err := driver.record(row, failure); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := os.ReadFile(filepath.Join(driver.directory, "hardware-results.jsonl")) //nolint:gosec // the test's journal
+	if err != nil {
+		t.Fatal(err)
+	}
+	var entry hardwareJournalEntry
+	if err := json.Unmarshal(raw, &entry); err != nil {
+		t.Fatal(err)
+	}
+	if entry.Failure != "walkthrough configuration" {
+		t.Fatalf("journal failure source = %q, want walkthrough configuration", entry.Failure)
 	}
 }
 

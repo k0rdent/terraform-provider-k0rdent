@@ -13,6 +13,7 @@ import (
 	"testing"
 
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/provider"
+	"github.com/k0rdent/terraform-provider-k0rdent/internal/testutil"
 )
 
 // TestAccWalkthrough_ApplyAndDestroy follows docs/walkthrough-hardware.md against the fake,
@@ -75,7 +76,7 @@ func TestAccWalkthrough_ApplyAndDestroy(t *testing.T) { //nolint:paralleltest //
 	// kubeconfig's attributes, that breaks it.
 	step(t, "nodes", func(t *testing.T) {
 		w := copyWalkthrough(t, root, "nodes", work, env)
-		w.run("init", "-input=false", "-backend=false")
+		w.run("init", "-input=false", "-backend=false", "-lockfile=readonly")
 		w.run("validate")
 	})
 	step(t, "network", func(t *testing.T) {
@@ -251,7 +252,7 @@ func (w walkthroughDir) plansOneUpdate(args ...string) {
 func quickPath(t *testing.T, root, work string, env []string, answers, sshKey string, pick lookPicks) {
 	git := func(args ...string) string {
 		cmd := exec.Command("git", append([]string{"-C", root}, args...)...)
-		cmd.Env = append(os.Environ(), "GIT_AUTHOR_NAME=ci", "GIT_AUTHOR_EMAIL=ci@localhost", "GIT_COMMITTER_NAME=ci", "GIT_COMMITTER_EMAIL=ci@localhost")
+		cmd.Env = testutil.GitEnv("GIT_AUTHOR_NAME=ci", "GIT_AUTHOR_EMAIL=ci@localhost", "GIT_COMMITTER_NAME=ci", "GIT_COMMITTER_EMAIL=ci@localhost")
 		out, err := cmd.Output()
 		if err != nil {
 			t.Fatalf("git %s: %v", strings.Join(args, " "), err)

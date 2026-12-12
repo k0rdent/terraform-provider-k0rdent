@@ -16,17 +16,22 @@ The target name identifies the test environment and the operation. The existing
 | Target or check | Where | What it proves | Minutes | Credentials | When |
 | --- | --- | --- | --- | --- | --- |
 | `make check` | Local and CI | Formatting, lint, provider checks and repository gates pass | Varies by local caches | No platform credential | Every PR |
+| `make vulncheck-binary` | Local, CI and release | Release binaries contain no reachable known vulnerabilities | Varies by local caches | No platform credential | Every PR and before release signing |
 | `make test-unit` | Local and CI | Unit tests pass with the race detector | 4.1 in CI | No platform credential | Every PR |
 | `make test-fake-lifecycle` | Loopback fake API | Resource lifecycles and the testing matrix agree | 10.9 to 16.2 per CLI in CI | No platform credential | Every PR on all five CLIs |
 | `make test-fake-plan-quality` | Loopback fake API | No refresh-only changes and unknown values stay inside the budget | 1.4 to 1.6 per CLI in CI | No platform credential | Every PR |
 | `make test-fake-walkthrough`, `make test-fake-walkthrough-api`, `make test-fake-configuration` | Loopback fake API | Terraform and API examples, authentication and error paths work | 1.7 for the combined CI job | No platform credential | Every PR |
-| `make public-text-check`, `make comment-ratchet`, SonarQube | Local and CI | User-facing text and code quality stay within their limits | 0.6 for public text and 4.1 for SonarQube in CI | No platform credential | Every PR |
+| `make public-text-check`, `make comment-ratchet` | Local and CI | Public text and comment counts meet the repository's rules | 0.6 for public text in CI | No platform credential | Every PR |
+| [SonarQube](#sonarqube) | CI | Open findings match the reviewed list and duplicated lines stay at or below 0.1% | 4.1 in CI | No platform credential | Every PR |
+| CodeQL | Standalone GitHub workflow on the public repository | CodeQL analyzes the Go source and reports code scanning findings | Varies | No platform credential | Every PR and main push, and weekly |
 | `make demo`, `make test-fake-drift` | Loopback fake API | The examples work and applied resources stay drift-free | Varies by CLI | No platform credential | Nightly |
 | `make test-fake-pipeline` | Loopback fake API | Retries, interruption and recovery work, including injected failures | Included in fake acceptance | No platform credential | Every PR |
 | `make test-fake-upgrade` | Loopback fake API | Prior published state plans without unexpected actions | 1.1 to 1.6 per CLI in CI | No platform credential | Every PR |
 | `make test-kind-stack` | Local kind | The pinned API is available in mock mode | 6 on a cold stack, 1 on a warm stack | Package-read credentials to pull private images | Release candidate setup |
 | `make test-kind-release` | Local kind | API parity, empty upgrade plans and pipeline recovery | Whole-run time pending. One prior-state upgrade took 2.2 on Terraform 1.15.5 | Local stack credentials | Release candidate |
 | `make test-hardware-release` | Confirmed landscape | Pipeline, upgrades and lifecycle across the ordered hardware tiers | Historical minimum 3,168 total | Service-account credentials and explicit host confirmation | Before release |
+
+CodeQL runs independently of the aggregate `CI` check.
 
 CI timings are wall time for one passing run. Local times vary with caches,
 image availability and landscape capacity.
@@ -140,6 +145,43 @@ None of these prove the real API behaves like the fake.
   add. The shapes are in `internal/provider/testdata/state-schemas`.
 - With `terraform` on `PATH`, it also has the real CLI upgrade an old state
   and plan a `moved` block.
+- `make vulncheck` scans each release platform for reachable vulnerabilities
+  under both the CI Go version and the release Go version. On Linux it scans
+  every package. On darwin and windows it scans the root main package, the
+  release's sole build target, and its imports.
+- `make vulncheck-binary` builds each release platform with the release Go,
+  `CGO_ENABLED=0`, `-trimpath`, explicit VCS stamping and the release linker
+  flags, then scans the linked binary with govulncheck in binary mode. `make
+  vulncheck-binary DIST=<dir>` skips the builds and scans every provider binary
+  under `dir`. `BINARY_SHA256_MANIFEST=<file>` also records a fresh build's
+  hashes by platform. The secret-free release validation job uses that form;
+  the signing job compares its own binaries with those hashes before publishing.
+  Findings fail both modes. Security exceptions permit early adoption of a
+  fixed version and don't suppress current findings.
+
+### SonarQube
+
+CI runs the pinned scanner against a fresh private SonarQube service with
+the Sonar way comprehensive profile for Go. The check looks at open code
+smells, bugs and vulnerabilities in Go source. It skips tests, generated
+files and vendored code. Security hotspots awaiting review need a row too.
+
+Each finding needs a tab-separated row in `ci/sonar-issues.tsv` with its rule
+key, file path from the repository root, enclosing function or `Type.Method`,
+status and reason. Use `<file>` in the function column for a finding outside
+a named function. The first list records findings already on main as
+`existing` with the reason `present on main when the gate began`. If a
+reviewer agrees to keep a finding, use `accepted` and say why. Use
+`false-positive` and explain why if the finding's wrong. The CI log shows
+the finding, its line number and a row to fill in. Moving it within a
+function doesn't change the match. If SonarQube reports the same rule twice
+in a function, it needs two rows. Delete a row when it no longer matches a
+finding.
+
+The scorecard shows cognitive complexity, functions over 15, code smells and
+their rates for reference. Duplicated lines must stay at or below 0.1% across
+the Go source the scan covers. `TestSonarCI` skips unless `SONAR_CI_RUN=1` is
+set. The tests for matching issues run without a SonarQube service.
 
 ### Terraform provider lint
 
@@ -224,13 +266,27 @@ identifies separately.
 
 #### Terraform and OpenTofu versions in CI
 
-CI runs the acceptance suite under the two newest releases of Terraform and
-of OpenTofu: for each, the newest patch of the newest minor, and the newest
-patch of the minor before it. HashiCorp fixes only those two Terraform
-minors. The Terraform matrix also pins 1.15.5 for a large deployment. The
-`testacc` job's matrix in `.github/workflows/ci.yml` holds the two current
-Terraform releases and that pinned line, and the `testacc-opentofu` job's
-matrix holds the OpenTofu pair. Every other job runs the newest release.
+CI tests the Terraform and OpenTofu versions one policy names, in
+`internal/repocheck/cli_policy_test.go`. For each CLI, that's:
+
+- Its oldest supported release. For Terraform that's 1.15.5, pinned for a
+  large deployment. OpenTofu has none.
+- The newest patch of each of its two newest minors, counting only stable
+  releases at least a week old, none on a hold, and for Terraform none of
+  1.16.0 to 1.16.4, which can empty the state file on an interrupt.
+  HashiCorp fixes only its two newest minors.
+
+A week is the release age `make pin-age-check` uses, and holds are in
+`internal/repocheck/holds_test.go`. The HashiCorp hold's rule is one:
+nothing HashiCorp released on or after 2026-12-05 until HashiCorp confirms
+its leaked credentials are rotated. Dependabot can't filter by date, so it
+holds every HashiCorp update. This policy can, so it tests no Terraform
+release from 2026-12-05 on, and still moves to an older one, such as
+1.17.3. Lifting the hold lets both this policy and `make cli-pin` take
+later releases. The
+`testacc` job's matrix in `.github/workflows/ci.yml` holds the Terraform
+versions, and the `testacc-opentofu` job's matrix the OpenTofu ones. Every
+other job runs the newest.
 
 The Terraform 1.15.5 job also reports changes to the documented managed fields
 exercised by passing SDK attribute assertions. The record contains resource
@@ -240,18 +296,217 @@ types and top-level field names. To reproduce it locally, run
 with `ci/tested-resource-attributes.tsv`. Review and update that file when an
 intentional schema or test change changes the set.
 
-- When either project ships a new patch or minor, the nightly's
+- When a release qualifies under the policy, the nightly's
   `make cli-releases-check` fails, and the nightly-failing issue says so.
-  Move that CLI's pins in `.github/workflows/` in one pull request: the
-  matrix to the two releases the check names, every other job to the newer
-  one. For example, Terraform 1.18.0 moves the matrix from 1.16 and 1.17 to
-  1.17's newest patch and 1.18.0.
+  It reads both projects' release records, and its log says when each newer
+  release qualifies or which hold keeps it out. Pin each new version with
+  `make cli-pin`, then move that CLI's versions in `.github/workflows/` in one
+  pull request: the matrix to the versions the check names, every other job
+  to the newest. For example, Terraform 1.17.3, released 2026-12-02,
+  qualifies on 2026-12-09 and moves the matrix from 1.17.2 to 1.17.3.
+- `make cli-releases-check-test` runs the policy offline against release
+  records written in the test: the week's edge, a hold, the refused releases
+  and the oldest supported Terraform.
 - A new minor also changes the versions in `docs/support-matrix.md` and
   `templates/guides/getting-started.md.tmpl`.
 - `make workflow-actions-test` holds the newest two entries to adjacent
   minors, permits one older pinned Terraform line, and refuses any additional
   version. It also requires a matrix check name that shows its version and a
   job outside the matrix to use the newest release.
+
+Every job installs its CLI with `.github/actions/install-cli`, never with
+`hashicorp/setup-terraform` or `opentofu/setup-opentofu`. Those take the
+archive on the release's own signature, and HashiCorp's signing keys were
+reported leaked on 2026-12-05, so a replaced archive could carry a valid one.
+`install-cli` checks the archive against the SHA-256 pinned in
+`ci/pinned-downloads.txt` before unpacking it, and fails unless the CLI later
+steps find on `PATH` is the one it unpacked.
+
+Moving a pin starts with its checksums. This writes the release's lines into
+`ci/pinned-downloads.txt`, with where they came from and when the release
+came out, and fails unless two sources agree on every platform:
+
+```sh
+make cli-pin CLI=terraform VERSION=1.17.3
+```
+
+- For Terraform, the sources are the release's `SHA256SUMS` and HashiCorp's
+  Homebrew formula at the commit that moved it to that version. While the
+  hold in `internal/repocheck/holds_test.go` covers Terraform, that commit
+  has to have reached GitHub before the hold began, by GitHub's own record
+  of the push, since a commit's date is whatever its author set. Without
+  that, the second source is the Internet Archive's copy of each archive,
+  captured before the hold began. When neither has the version, find
+  another source from before then and write it in the comment above the
+  release's lines. Once the hold is lifted, the formula counts whenever it
+  was pushed.
+- For OpenTofu, the sources are the release's `SHA256SUMS`, whose signature
+  has to verify against OpenTofu's published key, and the SHA-256 GitHub
+  computed for each asset at upload. It needs `gpg`.
+- Set `GH_TOKEN` if GitHub's API refuses an unauthenticated request.
+- `go test ./internal/tools/repoaudit` fails while a workflow installs a
+  version with no lines, or lines are left that no workflow installs.
+- `make docs` fails when `terraform` isn't on `PATH`, since `tfplugindocs`
+  would otherwise download one it can't check.
+
+Every configuration that installs a provider from a registry, other than
+this one, pins it to one version and commits its `.terraform.lock.hcl`:
+the walkthrough's `nodes/` and `examples/live/storage`, both with
+`hashicorp/kubernetes` 2.38.0. The tests run `init -lockfile=readonly`, so
+init installs only a package whose checksum is in the lock, whatever
+signature it carries. `go test ./internal/repocheck` fails on a configuration
+like that without a tracked lock for the version it pins, and on Go code
+that writes one. To move the version, change it in `main.tf` and run
+`terraform providers lock -platform=linux_amd64 -platform=linux_arm64
+-platform=darwin_amd64 -platform=darwin_arm64` in that directory.
+
+#### Release age
+
+Every third-party download CI runs by checksum is in
+`ci/pinned-downloads.txt`: Terraform, OpenTofu, syft, the zizmor crate, the
+SonarQube image and the `hashicorp/kubernetes` provider the example lock
+files hold. Each release there has a line with the vendor's release time.
+`make pin-age-check` reads `git blame` for when each release's lines were
+committed, and fails when that was less than a week after the release. A
+compromised release is usually found and pulled within days, and a
+signature doesn't help when the signing key is the thing that leaked.
+`internal/repocheck/pin_age_test.go` sets the week, once, and Dependabot's
+cooldown has to match it.
+
+- The check needs the whole history. It fails in a shallow clone, and CI
+  runs it in the records job, which fetches everything.
+- A line not committed yet counts as committed now, so a local run refuses a
+  too-new pin before it's committed. A line whose commit is dated after the
+  run's time, beyond ten minutes of clock skew, is refused, since a future
+  date would make a too-new pin look old enough.
+- For Terraform and OpenTofu, a release counts as taken up when a workflow
+  first named it, if that was before its pin. Three releases CI took up
+  early, before this check, are listed in `earlyAdoptions` with why.
+- The nightly's `make pin-dates-check` holds each release time to the
+  vendor's own record: HashiCorp's releases API, GitHub releases, crates.io
+  and Docker Hub. A time written by hand can't make a pin look older.
+- `go test ./internal/repocheck` fails when a release has no time, when a
+  file that uses a pin holds another version or checksum, or when any other
+  tracked file holds a SHA-256 that isn't in the pin file. The few files
+  that hold other kinds of SHA-256 are listed there with why.
+
+The same week holds for every other third-party version the repository
+pins: each requirement and versioned replacement in `go.mod` and in the CI
+tools' `go.mod` files under `ci/`, each action a workflow or local action
+pins by commit, each Go tool the Makefile pins by a `*_VERSION` variable or a
+literal `@version`, golangci-lint's version in `ci.yml`, the Rust channel in
+`ci/zizmor/rust-toolchain.toml`, and Go itself. `make dependency-age-check`,
+in the records job, reads `git blame` for when each was pinned and refuses
+one pinned less than a week after it came out. The inventory refuses a
+Dockerfile or Containerfile `FROM` line, an `action.yml` or `action.yaml`
+outside the local actions and workflows it reads, and a Makefile `*_VERSION`
+assignment with `:=` or `=` instead of `?=`. Each refusal names its file and
+line. The offline inventory test walks the tracked tree for these shapes
+and fails on one the inventory neither classified nor refused.
+
+- The check reads release times from their sources when it runs. Go modules
+  and the Go toolchain use the module proxy's `.info` time. A Go tool uses
+  the later of that time and its GitHub release's publish time when the
+  repository has that release. An action uses the later of its commit's date
+  and its release's publish time, after checking that the tag in each pin's
+  comment is the pinned commit. The commit date is the fallback only when
+  GitHub says the release doesn't exist. Any other release lookup error
+  fails the check. Rust uses the `date` field in its official channel
+  manifest.
+- GitHub requests use `GITHUB_TOKEN` when it's set, so a runner doesn't need
+  unauthenticated API capacity. A Dependabot pull request changes `go.mod`
+  alone. It needs no release-file update or follow-up commit.
+- A Dependabot pull request can still fail when its bump also raises an
+  indirect requirement that's under a week old. Dependabot's cooldown covers
+  only the module it updates. The error gives the time the version turns a
+  week old. The pin's date is its commit's, so rerunning the job fails the
+  same way. After that time, comment `@dependabot recreate` for a new commit.
+- `go test ./internal/repocheck` stays offline. Source fixtures cover every
+  kind of lookup, failed action release lookups, the gap between a Go tool's
+  two release times, and a `go.mod`-only bump on both sides of the week's
+  edge. A module requirement and a Makefile tool with the same path and
+  version have separate lookup keys and release records, so only the tool
+  takes a later GitHub release time.
+- A version on several lines of one file is judged by the earliest pin.
+  Two versions taken up early, before this check, are listed in
+  `earlyDependencyAdoptions` with why. An entry nothing pins any more fails
+  the check, so the bump that moves past it deletes the entry too.
+- A Go module in `go.mod` or a pinned Go toolchain may use a security
+  exception, below. While the version is under a week old at the
+  run, the current `ci/security-exceptions.txt` must hold its line. Once the
+  version is a week old, the copy in the commit that pinned it can show it
+  was excepted then, after the current line is deleted.
+
+#### Explicit dependency-age overrides
+
+The pull request that adds an entry to `ci/dependency-age-overrides.txt`
+approves the override. Put the entry in the commit that pins the version.
+Each row has the pin's file, module, version, UTC expiry, advisory IDs or
+`-`, required pins or `-`, and the reason. Write `go` for a Go toolchain.
+Requirements in the root and CI Go manifests, workflow Go pins, and the
+release Go pin all use this format.
+
+A module can cover a requirement only when the entry names its exact
+module, version, and expiry and its own `go.mod` requires that version.
+Each expiry ends no later than seven days after that target was released.
+Remove targets at expiry, and keep any remaining targets in the row. A row
+with an expired target fails while any of its targets is under seven days
+old. Once every target in the row reaches its normal seven-day date, the
+expired row stops causing a failure and only warns. The warning names the
+row and says "expired, safe to delete". The row then approves nothing, but
+the pinning-commit checks still apply, so a pin committed after the expiry
+still fails. The
+check uses the pinning commit once the normal wait has passed. If a later
+commit deletes the row after the wait, reviewers can still find the entry
+in the pinning commit even when the final diff has no row. The check
+compares the version with the pin in the target branch's merge base and
+the pinning commit's parent. Vendor holds and vulnerability scans still
+apply.
+
+#### Security exceptions
+
+A Go module version in `go.mod` or a Go toolchain version can be taken up
+before it's a week old for one reason: it fixes a vulnerability this
+provider's code calls. Each such version has a line in
+`ci/security-exceptions.txt` with the module, the version, the advisory, who
+approved it, when, and why. Go uses the `golang.org/toolchain` module and the
+exact toolchain module version the age check reads.
+`make security-exceptions-check`, in the govulncheck job, holds every line
+to the rule:
+
+- For a module, `go.mod` in the pinning commit's parent has to require a
+  version the advisory affects, and govulncheck has to report the advisory as
+  called at that exact version. An update from an already-fixed version, or a
+  module the parent didn't require, can't take an exception, and neither can
+  a module either go.mod replaces. For a Go
+  toolchain, the scan uses the newest earlier version the advisory affects.
+  Each scan installs the pinned govulncheck into a temporary GOBIN and scans a
+  temporary copy of the tracked tree, including go.sum. The copy's go.mod
+  changes to select the module or Go version, then `go mod tidy` adds that
+  version's sums to the copy's go.sum. A Go scan also installs and runs
+  govulncheck under that Go. The real tree doesn't change. An earlier version
+  this code can't build with can't be scanned, so its line fails. A vulnerability the
+  code doesn't call fails no check, so its fix waits the week like any update.
+- The advisory can't affect the version on the line. `go.mod` has to require
+  a module version, or a Go pin has to name the exact toolchain version. For
+  Go, the current scan can't report the advisory as called either. The job
+  fetches the whole history for blame and the parent requirement. The history
+  reader is injected in the offline rule tests.
+- A line fails once its version is a week old, by the module proxy's release
+  time, so it gets deleted and the list stays short.
+  `make dependency-age-check` fails on it too.
+- No hold may cover a module. A hold wins, and
+  `internal/repocheck/holds_test.go` says how to take up a held vendor's
+  fix by hand.
+- CI's other inputs get no manual security exception: the modules under
+  `ci/`, the actions, the version-pinned tools and the pinned downloads.
+
+`go test ./internal/repocheck` checks each line's form, the pins and the
+holds without the network. It checks the rule itself against module and
+standard-library govulncheck output recorded in
+`internal/repocheck/testdata/govulncheck`. It also checks the installation and
+scan commands and the temporary tree's module and toolchain edits without
+running those commands.
 
 ### The testing matrix
 
@@ -461,8 +716,10 @@ off.
 - The previous release is the newest one `CHANGELOG.md` dates that both
   registries serve. Only the newest may be missing from them, since the
   release pull request dates it before it's published.
-- It's downloaded once, with three tries, into a filesystem mirror every
-  case installs from, with this tree's build beside it.
+- The mirror command selects the locked version and downloads the archive,
+  with three tries. Read-only `init` checks the archive hashes before any case
+  runs. Every case installs from that mirror, with this tree's build beside
+  the checked release.
 - The cases are each resource's acceptance configuration and every
   directory of the previous release's `examples/walkthrough` from its tag,
   but `nodes/`, plus `full-everything`, `full/` with every build switch on.
@@ -488,6 +745,14 @@ off.
   `UPGRADE_KEEP=1` keeps each case's working directory and says where.
 - In `make upgrade-test-real`, each command that signs in waits
   `UPGRADE_PACE` seconds first.
+
+To pin a new previous release, verify its GitHub release's `SHA256SUMS`
+signature as described in [SECURITY.md](SECURITY.md#release-signatures). Add
+`internal/acceptance/testdata/upgrade-locks/vVERSION.lock.hcl` using the
+existing locks as a template. Copy each provider ZIP's SHA-256 digest into
+the `hashes` list as `zh:<digest>`. Both CLIs use the same archive hashes.
+The suite requires hashes because read-only `init` also accepts locks that
+specify only a version.
 
 **Accepting a change**, when it's meant and the upgrade notes say so:
 drift goes in the case's `drift`, by address. A planned change, a
@@ -774,6 +1039,7 @@ For a stack built another way, set the variables yourself:
 | `REAL_API_CLUSTER_TYPE` | A cluster type in the region with a worker pool and two or more `available` versions. `make live` uses it too, and a skipped step fails the check |
 | `REAL_API_WALKTHROUGH_GAPS` | What the stack can't do that a walkthrough asks for. `subnet-cidr`: the stack answers a subnet's CIDR without allocating it from the pool, so `full/` doesn't check it. `no-file-store`: no storage service, so `full-everything` leaves `file_store` off. `no-hosts`: no server for an instance group's host, so `full-everything` leaves `instance_group` and `vpc_peering` off. A separate check uses two zero-host clusters to create one side of a peering, verify both re-plans and audit inventory after destroy. The built-in kind stack uses `subnet-cidr no-hosts`. A storage-free stack can skip file stores with `no-file-store`, which leaves the run short of the release record's managed-resource coverage floor. The record lists each gap. Default none |
 | `REAL_API_KUBE_CONTEXT` | The stack's kube context. The API version is read from its images. Default `kind-k0rdent-rc5` |
+| `KIND_NAMESPACE` | The API source Makefile's `KIND_NAMESPACE`, used for workflow-worker kubectl operations |
 
 ### `make real-api-check-hardware`
 

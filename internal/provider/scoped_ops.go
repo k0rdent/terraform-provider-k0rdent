@@ -19,6 +19,7 @@ type scopedOps[M scopedModel, B any] struct {
 	parent, example     string
 	reader              func(t clusterTarget, at M) stateRead[B]
 	read                func(ctx context.Context, t clusterTarget, at, prior M) (M, bool, diag.Diagnostics)
+	resumeRead          func(ctx context.Context, t clusterTarget, at, prior M) (M, bool, diag.Diagnostics)
 	ownedBy, ownedValue string
 	refused             func(ctx context.Context, t clusterTarget, at M, diags *diag.Diagnostics)
 }
@@ -67,6 +68,50 @@ func (o scopedOps[M, B]) prepareUpdate(ctx context.Context, req resource.UpdateR
 	prior := state.scoped()
 	target, ok = resolveScope(o.meta, prior.region, prior.project, &resp.Diagnostics)
 	return plan, state, target, ok && !o.resume(ctx, target, plan, state, provisioning, req, resp)
+}
+
+func (o scopedOps[M, B]) confirmUpdate(ctx context.Context, target clusterTarget, state M,
+	private privateState, diags *diag.Diagnostics) (M, bool) {
+	var current M
+	prior := state.scoped()
+	ok := confirmUpdateIdentity(ctx, private, o.states.name, prior.id, diags, func(ctx context.Context) (string, bool, diag.Diagnostics) {
+		read, found, readDiags := o.read(ctx, target, state, state)
+		current = read
+		return current.scoped().uid, found, readDiags
+	})
+	return current, ok
+}
+
+func confirmUpdateIdentity(ctx context.Context, private privateState, kind, id string, diags *diag.Diagnostics,
+	read func(context.Context) (string, bool, diag.Diagnostics)) bool {
+	held := heldUID(ctx, private)
+	if held == "" {
+		return true
+	}
+	observed, found, readDiags := read(ctx)
+	diags.Append(readDiags...)
+	if diags.HasError() {
+		return false
+	}
+	if !found {
+		diags.AddError(fmt.Sprintf("The %s disappeared before the update", kind), fmt.Sprintf(
+			"Reading %q before updating it answered 404. No update was sent. Run a fresh plan to reconcile state.", id))
+		return false
+	}
+	if observed == "" {
+		diags.AddError(fmt.Sprintf("The platform returned no uid for the %s", kind), fmt.Sprintf(
+			"Reading %q before updating it returned no uid, so the provider can't confirm it's the same object. "+
+				"No update was sent. Run `terraform apply -refresh-only`, then retry the update.", id))
+		return false
+	}
+	identity := deleteIdentity{id: id, uid: held}
+	if moved := identity.check(kind, observed); moved != nil {
+		diags.AddError(fmt.Sprintf("The %s changed identity before the update", kind), fmt.Sprintf(
+			"Reading %q before updating it found another object under that ID. No update was sent. "+
+				"Run a fresh plan to reconcile state. The error: %s", id, moved))
+		return false
+	}
+	return true
 }
 
 func (o scopedOps[M, B]) updateWithoutWrite(ctx context.Context, req resource.UpdateRequest, resp *resource.UpdateResponse,
@@ -157,7 +202,8 @@ func (o scopedOps[M, B]) Delete(ctx context.Context, req resource.DeleteRequest,
 	}) {
 		return
 	}
-	if o.states.destroy(ctx, o.meta.Wait, send(target, state), o.reader(target, state), &resp.Diagnostics) == deleteRefused &&
+	identity := deleteIdentity{id: s.id, uid: cmp.Or(heldUID(ctx, req.Private), s.uid)}
+	if o.states.destroy(ctx, o.meta.Wait, send(target, state), o.reader(target, state), identity, &resp.Diagnostics) == deleteRefused &&
 		o.refused != nil {
 		o.refused(ctx, target, state, &resp.Diagnostics)
 	}
@@ -180,11 +226,15 @@ func (o scopedOps[M, B]) replacementDeleteUID(ctx context.Context, target cluste
 
 func (o scopedOps[M, B]) resume(ctx context.Context, t clusterTarget, plan, state M, what string,
 	req resource.UpdateRequest, resp *resource.UpdateResponse) bool {
+	read := o.read
+	if o.resumeRead != nil {
+		read = o.resumeRead
+	}
 	return resumable[M]{
 		kind: o.states.name, resourceName: ResourceName(o.states.resource),
 		timeout: plan.scoped().timeouts.Create, fallback: o.states.timeout(o.meta.Wait),
 		wait: func(ctx context.Context) error { return o.wait(ctx, t, state, what) },
-		read: func(ctx context.Context) (M, bool, diag.Diagnostics) { return o.read(ctx, t, state, plan) },
+		read: func(ctx context.Context) (M, bool, diag.Diagnostics) { return read(ctx, t, state, plan) },
 	}.resume(ctx, req, resp)
 }
 

@@ -2,6 +2,7 @@ package provider
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sync"
 
@@ -16,6 +17,9 @@ import (
 )
 
 var uidKey = privateKey[string]{"uid", "the object's uid"}
+
+const replacedObjectDetail = "This state's %s %q has uid %s. The platform's %s under that id has uid %s, so the one " +
+	"this state was for was deleted, and another was created under the same id. "
 
 func recordUID(ctx context.Context, private privateWriter, uid string) diag.Diagnostics {
 	if uid == "" {
@@ -37,9 +41,71 @@ func heldUID(ctx context.Context, private privateState) string {
 	return held
 }
 
+type deleteIdentity struct {
+	id, uid string
+	binding bool
+}
+
+func (d deleteIdentity) check(kind, observed string) error {
+	if d.uid == "" || observed == d.uid {
+		return nil
+	}
+	return anotherObject{kind: kind, id: d.id, held: d.uid, now: observed, binding: d.binding}
+}
+
+type anotherObject struct {
+	kind, id, held, now string
+	binding             bool
+}
+
+func (e anotherObject) Error() string {
+	if e.now == "" {
+		return fmt.Sprintf("the platform's %s %q came back without a uid, so it can't be confirmed as the one "+
+			"this state holds, uid %s", e.kind, e.id, e.held)
+	}
+	return fmt.Sprintf("the platform's %s %q has uid %s, not the uid %s this state holds", e.kind, e.id, e.now, e.held)
+}
+
+func (e anotherObject) report(diags *diag.Diagnostics) {
+	switch {
+	case e.now == "":
+		e.reportNoUID(diags)
+	case e.binding:
+		diags.AddWarning(fmt.Sprintf("The %s %q is another %s now", e.kind, e.id, e.kind),
+			fmt.Sprintf(replacedObjectDetail+"The destroy left "+
+				"the other %s's security groups as they are and dropped this binding from state.",
+				e.kind, e.id, e.held, e.kind, e.now, e.kind))
+	default:
+		addAnotherObjectAtDestroy(diags, e.kind, e.id, e.held, e.now)
+	}
+}
+
+func (e anotherObject) reportNoUID(diags *diag.Diagnostics) {
+	action, undo := "deleting it", "delete it there"
+	if e.binding {
+		action, undo = "returning it to its default security group", "set its security groups to [] there"
+	}
+	diags.AddError(fmt.Sprintf("Could not confirm the %s %q before %s", e.kind, e.id, action),
+		fmt.Sprintf("The platform's %s under %q came back without a uid, so the destroy could not confirm "+
+			"it's the one this state holds, uid %s. The destroy stopped there, and the resource stays in state.\n\n"+
+			"Next: run `terraform destroy` again, in case the platform left the uid out only this once. If it "+
+			"keeps happening, check in the console or the CLI whether the %s under %q is the one this "+
+			"configuration made. If it is, %s. Either way, then run `terraform state rm` on this resource, "+
+			"which removes it from state and sends nothing.", e.kind, e.id, e.held, e.kind, e.id, undo))
+}
+
+func addDeleteError(diags *diag.Diagnostics, summary string, err error) (dropped bool) {
+	var another anotherObject
+	if errors.As(err, &another) {
+		another.report(diags)
+		return another.now != ""
+	}
+	addWaitError(diags, summary, err)
+	return false
+}
+
 func addAnotherObject(diags *diag.Diagnostics, kind, id, was, now string, importAdvice bool) {
-	detail := fmt.Sprintf("This state's %s %q has uid %s. The platform's %s under that id has uid %s, so the one "+
-		"this state was for was deleted, and another was created under the same id. It was dropped from "+
+	detail := fmt.Sprintf(replacedObjectDetail+"It was dropped from "+
 		"state rather than adopted, so Terraform won't change or delete it.", kind, id, was, kind, now)
 	if importAdvice {
 		detail += " To manage it from this configuration, import it."
@@ -50,8 +116,7 @@ func addAnotherObject(diags *diag.Diagnostics, kind, id, was, now string, import
 func addAnotherObjectAtDestroy(diags *diag.Diagnostics, kind, id, was, now string) {
 	diags.AddWarning(
 		fmt.Sprintf("The %s %q is another %s now", kind, id, kind),
-		fmt.Sprintf("This state's %s %q has uid %s. The platform's %s under that id has uid %s, so the one "+
-			"this state was for was deleted, and another was created under the same id. The destroy sent "+
+		fmt.Sprintf(replacedObjectDetail+"The destroy sent "+
 			"nothing to it and dropped this state's %s, so the other one is still there.",
 			kind, id, was, kind, now, kind),
 	)

@@ -2,6 +2,7 @@ package acceptance
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -17,6 +18,7 @@ import (
 
 	"github.com/hashicorp/terraform-plugin-testing/helper/resource"
 
+	"github.com/k0rdent/terraform-provider-k0rdent/internal/provider"
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/testwait"
 )
 
@@ -188,40 +190,7 @@ func TestAccCluster_DestroyRetryAfterTheOwnedVPCIsGone(t *testing.T) { //nolint:
 				mustSay(t, "the healthy plan", out, "No changes.")
 			}
 
-			deletes := &requestCounter{method: http.MethodDelete, path: ownerPath}
-			deletes.start(t)()
-			var interrupted bytes.Buffer
-			destroy := c.command("destroy", "-auto-approve", "-no-color")
-			destroy.Stdout, destroy.Stderr = &interrupted, &interrupted
-			if err := destroy.Start(); err != nil {
-				t.Fatal(err)
-			}
-			if !testwait.Within(t.Context(), 2*time.Minute, 20*time.Millisecond, func() bool {
-				n, err := fakeServed(http.MethodDelete, ownerPath)
-				if err != nil {
-					t.Fatal(err)
-				}
-				return n > deletes.before
-			}) {
-				if err := destroy.Process.Kill(); err != nil {
-					t.Errorf("stopping the destroy: %v", err)
-				}
-				if err := destroy.Wait(); err == nil {
-					t.Error("the destroy without an owner delete unexpectedly passed")
-				}
-				t.Fatalf("the first destroy never started the owner delete:\n%s", interrupted.String())
-			}
-			if err := destroy.Process.Signal(os.Interrupt); err != nil {
-				t.Fatalf("interrupt: %v", err)
-			}
-			var exited *exec.ExitError
-			if err := destroy.Wait(); !errors.As(err, &exited) {
-				t.Fatalf("the interrupted destroy ended with %v, not a failure:\n%s", err, interrupted.String())
-			}
-			if got := fakeObject(t, ownerPath)["state"]; got != "deleting" {
-				t.Fatalf("owner state = %v, want deleting", got)
-			}
-
+			interruptOwnerDestroy(t, c, ownerPath)
 			dropFakeVPC(t, name)
 
 			gone := fmt.Sprintf(`VPC %q in project "`+accProject+`" of region "`+accRegion+`" is gone because its `+
@@ -705,35 +674,47 @@ func TestAccCluster_MissingVPCStillFailsAPlan(t *testing.T) {
 // delete, while its state still says deleting.
 func interruptOwnerDestroy(t *testing.T, c *cliRun, ownerPath string) {
 	t.Helper()
-	deletes := &requestCounter{method: http.MethodDelete, path: ownerPath}
-	deletes.start(t)()
+	recorder := newPipelineRecorder(t, endpoint)
+	gate := recorder.holdAcceptedWrite(t, http.MethodDelete, ownerPath)
+	defer close(gate.release)
+
 	var interrupted bytes.Buffer
 	destroy := c.command("destroy", "-auto-approve", "-no-color")
+	destroy.Env = append(destroy.Env, provider.EnvVar("ENDPOINT")+"="+recorder.endpoint)
 	destroy.Stdout, destroy.Stderr = &interrupted, &interrupted
 	if err := destroy.Start(); err != nil {
 		t.Fatal(err)
 	}
-	if !testwait.Within(t.Context(), 2*time.Minute, 20*time.Millisecond, func() bool {
-		n, err := fakeServed(http.MethodDelete, ownerPath)
-		if err != nil {
-			t.Fatal(err)
+	done := make(chan error, 1)
+	go func() { done <- destroy.Wait() }()
+	stopAndWait := func() error {
+		if err := destroy.Process.Kill(); err != nil && !errors.Is(err, os.ErrProcessDone) {
+			t.Errorf("stopping the interrupted destroy: %v", err)
 		}
-		return n > deletes.before
-	}) {
-		if err := destroy.Process.Kill(); err != nil {
-			t.Errorf("stopping the destroy: %v", err)
-		}
-		if err := destroy.Wait(); err == nil {
-			t.Error("the destroy without an owner delete unexpectedly passed")
-		}
-		t.Fatalf("destroy never started the owner delete:\n%s", interrupted.String())
+		return <-done
 	}
+	deadline, cancel := context.WithTimeout(t.Context(), 2*time.Minute)
+	defer cancel()
+
+	select {
+	case <-gate.accepted:
+	case err := <-done:
+		t.Fatalf("destroy ended before its owner delete was accepted: %v:\n%s", err, interrupted.String())
+	case <-deadline.Done():
+		t.Fatalf("destroy never reached the owner delete: %v (wait: %v):\n%s", deadline.Err(), stopAndWait(), interrupted.String())
+	}
+
 	if err := destroy.Process.Signal(os.Interrupt); err != nil {
-		t.Fatalf("interrupt: %v", err)
+		t.Fatalf("interrupt: %v (wait: %v)", err, stopAndWait())
 	}
-	var exited *exec.ExitError
-	if err := destroy.Wait(); !errors.As(err, &exited) {
-		t.Fatalf("interrupted destroy ended with %v:\n%s", err, interrupted.String())
+	select {
+	case err := <-done:
+		var exited *exec.ExitError
+		if !errors.As(err, &exited) {
+			t.Fatalf("interrupted destroy ended with %v:\n%s", err, interrupted.String())
+		}
+	case <-deadline.Done():
+		t.Fatalf("interrupted destroy did not exit: %v (wait: %v):\n%s", deadline.Err(), stopAndWait(), interrupted.String())
 	}
 	if got := fakeObject(t, ownerPath)["state"]; got != "deleting" {
 		t.Fatalf("owner state = %v, want deleting", got)

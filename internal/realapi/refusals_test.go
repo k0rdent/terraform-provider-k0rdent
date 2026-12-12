@@ -2,7 +2,9 @@ package realapi
 
 import (
 	"bytes"
+	"context"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -10,6 +12,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/provider"
 )
@@ -300,6 +303,59 @@ esac`)
 		if !strings.Contains(string(results), want) {
 			t.Errorf("targeted %s: no %q in the results:\n%s", targeted, want, results)
 		}
+	}
+}
+
+func TestGetLimitsResponseBodies(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		size      int
+		wantError bool
+	}{
+		{name: "exactly the limit", size: maxResponseBytes},
+		{name: "one byte over", size: maxResponseBytes + 1, wantError: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			content := bytes.Repeat([]byte("x"), tc.size)
+			body, err := get(context.Background(), func(context.Context) (*http.Response, error) {
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     make(http.Header),
+					Body:       io.NopCloser(bytes.NewReader(content)),
+				}, nil
+			})
+			if (err != nil) != tc.wantError {
+				t.Fatalf("get returned %v for %d bytes, want error %t", err, tc.size, tc.wantError)
+			}
+			if !tc.wantError && len(body) != maxResponseBytes {
+				t.Errorf("get returned %d bytes, want %d", len(body), maxResponseBytes)
+			}
+		})
+	}
+}
+
+func TestLivePreflightTokenMintHasTimeout(t *testing.T) {
+	release := make(chan struct{})
+	api := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+		if !strings.HasSuffix(r.URL.Path, "/auth/token") {
+			t.Errorf("unexpected request before the token mint: %s %s", r.Method, r.URL.Path)
+		}
+		<-release
+	}))
+	t.Cleanup(func() {
+		close(release)
+		api.Close()
+	})
+	clean(t, "TF_BIN", "tf", provider.EnvVar("ENDPOINT"), api.URL,
+		provider.EnvVar("CLIENT_ID"), "dummy-id", provider.EnvVar("CLIENT_SECRET"), "dummy-secret")
+	var out bytes.Buffer
+	start := time.Now()
+	err := livePreflightWithTimeout(context.Background(), newOutput(&out, &out), t.TempDir(), 25*time.Millisecond)
+	if err == nil || !strings.Contains(err.Error(), "could not mint a token") {
+		t.Fatalf("hanging token mint returned %v, want a mint error\n%s", err, out.String())
+	}
+	if elapsed := time.Since(start); elapsed > time.Second {
+		t.Fatalf("hanging token mint returned after %s, want the injected timeout", elapsed)
 	}
 }
 

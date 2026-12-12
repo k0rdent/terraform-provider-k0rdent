@@ -65,7 +65,7 @@ func TestScaleMayRetry(t *testing.T) {
 		})
 	}
 	for _, state := range everyClusterState {
-		if got := scaleMayRetry(bare, func() (k0rdent.ClusterState, bool) { return state, true }); got != (state == "active") {
+		if got := scaleMayRetry(bare, func() (k0rdent.ClusterState, bool) { return state, true }); got != (state == "active" || state == "creating" || state == "updating") {
 			t.Errorf("a bare 409 on a %s cluster: retry = %v", state, got)
 		}
 	}

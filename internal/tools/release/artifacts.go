@@ -221,13 +221,23 @@ func verifyDetachedSignature(signature, data []byte, e env) ([]byte, error) {
 	}
 
 	cmd := exec.Command("gpg", "--batch", "--status-fd=1", "--verify", "signature", "-")
-	cmd.Dir, cmd.Env = dir, e.list()
+	cmd.Dir, cmd.Env = dir, e.List()
 	cmd.Stdin = bytes.NewReader(data)
 	return cmd.Output()
 }
 
 func validSig(status []byte, fingerprint string) bool {
 	return validSigFields(status, func(f []string) bool { return f[2] == fingerprint || f[len(f)-1] == fingerprint }) != nil
+}
+
+func validSigFields(status []byte, ok func(f []string) bool) []string {
+	for _, line := range strings.Split(string(status), "\n") {
+		f := strings.Fields(line)
+		if len(f) > 2 && f[0] == "[GNUPG:]" && f[1] == "VALIDSIG" && ok(f) {
+			return f
+		}
+	}
+	return nil
 }
 
 type releaseChecksum struct {

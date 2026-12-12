@@ -80,30 +80,55 @@ func (t rateLimitTransport) RoundTrip(req *http.Request) (*http.Response, error)
 }
 
 func (t rateLimitTransport) waitToResend(ctx context.Context, req *http.Request, resp *http.Response, sendErr error, operation string, confirm func(context.Context) error, attempt int) (bool, error) {
+	_, anyAnswer := ctx.Value(resendUnansweredKey{}).(bool)
+	held := confirm != nil && !anyAnswer
 	if sendErr != nil {
-		if confirm != nil || !t.mayResend(req, attempt) || !droppedConnection(ctx, req, sendErr) {
+		if held || !t.mayResend(req, attempt) || !droppedConnection(ctx, req, sendErr) {
 			return false, nil
 		}
-		return true, t.waitAfterDrop(ctx, req, sendErr, attempt)
+		if err := t.waitAfterDrop(ctx, req, sendErr, attempt); err != nil {
+			return true, err
+		}
+		return true, confirmResend(ctx, req, confirm, 0, fmt.Sprintf("the connection dropped (%v) before the platform answered", sendErr))
 	}
 
 	what, retry := retryable(req.Method, operation, resp.StatusCode)
 	// A held write can be retried here only after a deferral. See ADR 3.
 	if !retry || !t.mayResend(req, attempt) ||
-		(confirm != nil && resp.StatusCode != http.StatusTooManyRequests && resp.StatusCode != http.StatusServiceUnavailable) {
+		(held && resp.StatusCode != http.StatusTooManyRequests && resp.StatusCode != http.StatusServiceUnavailable) {
 		return false, nil
 	}
 	giveBack, err := t.waitAfterAnswer(ctx, req, resp, what, attempt)
 	if err != nil || giveBack {
 		return false, err
 	}
-	if confirm != nil {
-		if err := confirm(ctx); err != nil {
-			return false, fmt.Errorf("the platform deferred %s %s, and the read before sending it again "+
-				"stopped it: %w", req.Method, req.URL.EscapedPath(), err)
-		}
+	answered := "the platform deferred"
+	if resp.StatusCode != http.StatusTooManyRequests && resp.StatusCode != http.StatusServiceUnavailable {
+		answered = "the platform answered " + resp.Status + " to"
 	}
-	return true, nil
+	return true, confirmResend(ctx, req, confirm, resp.StatusCode, answered)
+}
+
+type resendStopped struct {
+	answered, method, path string
+	status                 int
+	err                    error
+}
+
+func (e resendStopped) Error() string {
+	return fmt.Sprintf("%s %s %s, and the read before sending it again stopped it: %v", e.answered, e.method, e.path, e.err)
+}
+
+func (e resendStopped) Unwrap() error { return e.err }
+
+func confirmResend(ctx context.Context, req *http.Request, confirm func(context.Context) error, status int, answered string) error {
+	if confirm == nil {
+		return nil
+	}
+	if err := confirm(ctx); err != nil {
+		return resendStopped{answered: answered, method: req.Method, path: req.URL.EscapedPath(), status: status, err: err}
+	}
+	return nil
 }
 
 func (t rateLimitTransport) requestForResend(req *http.Request) (*http.Request, error) {
@@ -170,6 +195,19 @@ const mintTokenOperation = "mintToken"
 
 func confirmBeforeResend(ctx context.Context, confirm func(context.Context) error) context.Context {
 	return context.WithValue(ctx, confirmKey{}, confirm)
+}
+
+type resendUnansweredKey struct{}
+
+func confirmBeforeAnyResend(ctx context.Context, confirm func(context.Context) error) context.Context {
+	return context.WithValue(confirmBeforeResend(ctx, confirm), resendUnansweredKey{}, true)
+}
+
+func confirmHeldWrite(ctx context.Context) error {
+	if confirm, ok := ctx.Value(confirmKey{}).(func(context.Context) error); ok {
+		return confirm(ctx)
+	}
+	return nil
 }
 
 func unanswered(resp *http.Response, err error) bool {
@@ -255,6 +293,13 @@ func logWait(ctx context.Context, msg string, wait time.Duration, fields map[str
 func (t rateLimitTransport) pastDeadline(ctx context.Context, wait time.Duration) bool {
 	deadline, ok := ctx.Deadline()
 	return ok && wait > deadline.Sub(t.now())
+}
+
+func gatewayOrDrop(resp *http.Response, err error) bool {
+	if err != nil {
+		return errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, syscall.ECONNRESET)
+	}
+	return resp != nil && (resp.StatusCode == http.StatusBadGateway || resp.StatusCode == http.StatusGatewayTimeout)
 }
 
 func droppedConnection(ctx context.Context, req *http.Request, err error) bool {

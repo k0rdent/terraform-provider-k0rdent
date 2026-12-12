@@ -11,6 +11,8 @@ import (
 	"regexp"
 	"strings"
 	"testing"
+
+	"github.com/k0rdent/terraform-provider-k0rdent/internal/testutil"
 )
 
 // The check has to fail on a planted hit, pass an allowlisted one, read the
@@ -29,9 +31,10 @@ type scratch struct {
 	out      string // what the last run printed
 }
 
-// gitEnv keeps the user's own git config, such as hooks or a comment
-// character, out.
-var gitEnv = []string{"GIT_CONFIG_GLOBAL=/dev/null", "GIT_CONFIG_NOSYSTEM=1"}
+func TestMain(m *testing.M) {
+	testutil.IsolateGitEnv()
+	os.Exit(m.Run())
+}
 
 func newScratch(t *testing.T) *scratch {
 	t.Helper()
@@ -92,7 +95,7 @@ func (s *scratch) read(name string) string {
 func (s *scratch) git(args ...string) string {
 	s.t.Helper()
 	cmd := exec.Command("git", append([]string{"-c", "user.name=t", "-c", "user.email=t@example.invalid", "-c", "commit.gpgsign=false"}, args...)...)
-	cmd.Dir, cmd.Env = s.dir, append(os.Environ(), gitEnv...)
+	cmd.Dir, cmd.Env = s.dir, testutil.GitEnv()
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		s.t.Fatalf("git %s: %v\n%s", strings.Join(args, " "), err, out)
@@ -110,7 +113,7 @@ func (s *scratch) track(paths ...string) {
 func (s *scratch) exec(dir string, env []string, name string, args ...string) int {
 	s.t.Helper()
 	cmd := exec.Command(name, args...)
-	cmd.Dir, cmd.Env = dir, append(append(os.Environ(), gitEnv...), env...)
+	cmd.Dir, cmd.Env = dir, testutil.GitEnv(env...)
 	out, err := cmd.CombinedOutput()
 	s.out = string(out)
 	if exit, ok := err.(*exec.ExitError); ok { //nolint:errorlint // only the exit code is wanted
@@ -147,6 +150,28 @@ func (s *scratch) printed(label, pattern string) {
 	if !regexp.MustCompile(`(?m)` + pattern).MatchString(s.out) {
 		s.t.Fatalf("%s: the report doesn't match %s\n%s", label, pattern, s.out)
 	}
+}
+
+func TestPublicTextScansDanglingSymlinkTarget(t *testing.T) {
+	s := newScratch(t)
+	const name = "dangling"
+	deniedURL := "https://docs." + "google.com/private"
+	if err := os.Symlink(deniedURL, filepath.Join(s.dir, name)); err != nil {
+		t.Fatal(err)
+	}
+	s.track(name)
+	s.expect(1, "a denylisted URL in a dangling symlink target")
+	s.printed("the symlink target hit", "^"+name+":1:docs."+"google.com$")
+}
+
+func TestPublicTextScansTextAfterNUL(t *testing.T) {
+	s := newScratch(t)
+	const name = "nul.md"
+	deniedURL := "https://docs." + "google.com/private"
+	s.write(name, "0123456789\x00"+deniedURL+"\n")
+	s.track(name)
+	s.expect(1, "a denylisted URL after a NUL byte")
+	s.printed("the post-NUL hit", "^"+name+":1:docs."+"google.com$")
 }
 
 func TestPublicText(t *testing.T) {
@@ -300,7 +325,7 @@ func TestPublicText(t *testing.T) {
 	committer := exec.Command("git", "-c", "user.name=t", "-c", "user.email=t@example.invalid", "-c", "commit.gpgsign=false",
 		"commit", "-q", "--allow-empty", "-m", "Fix the docs")
 	committer.Dir = s.dir
-	committer.Env = append(append(os.Environ(), gitEnv...), "GIT_COMMITTER_NAME="+aiName, "GIT_COMMITTER_EMAIL="+aiMail)
+	committer.Env = testutil.GitEnv("GIT_COMMITTER_NAME="+aiName, "GIT_COMMITTER_EMAIL="+aiMail)
 	if out, err := committer.CombinedOutput(); err != nil {
 		t.Fatalf("%v\n%s", err, out)
 	}

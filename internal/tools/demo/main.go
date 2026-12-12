@@ -526,6 +526,9 @@ func (d *demo) runAll() (result error) {
 	if err := d.findTerraform(); err != nil {
 		return err
 	}
+	if err := privateDir(d.runDir); err != nil {
+		return err
+	}
 	d.keep = os.Getenv("DEMO_KEEP") == "1"
 	defer func() {
 		if d.keep {

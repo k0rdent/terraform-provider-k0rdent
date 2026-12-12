@@ -10,7 +10,14 @@ import (
 	"slices"
 	"strings"
 	"testing"
+
+	"github.com/k0rdent/terraform-provider-k0rdent/internal/testutil"
 )
+
+func TestMain(m *testing.M) {
+	testutil.IsolateGitEnv()
+	os.Exit(m.Run())
+}
 
 func TestCacheAcceptsOnlyThePinnedDownload(t *testing.T) {
 	const content = "pinned archive fixture"
@@ -128,6 +135,174 @@ func fixtureToolCache(t *testing.T, sys auditSystem, directory string) *os.Root 
 	return root
 }
 
+func TestZizmorBuildUsesPrivateCacheAndSharedCargoHome(t *testing.T) {
+	cacheDir := privateCargoCache(t)
+	parent, buildDir, cargoHome, err := createZizmorBuildDir(cacheDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(parent) })
+	if filepath.Dir(buildDir) != parent || filepath.Dir(parent) != cacheDir || filepath.Dir(cargoHome) != cacheDir {
+		t.Fatalf("unexpected Cargo paths: parent=%q build=%q home=%q cache=%q", parent, buildDir, cargoHome, cacheDir)
+	}
+	for name, dir := range map[string]string{"parent": parent, "build": buildDir, "Cargo home": cargoHome} {
+		info, statErr := os.Stat(dir)
+		if statErr != nil {
+			t.Fatal(statErr)
+		}
+		if got := info.Mode().Perm(); got != 0o700 {
+			t.Errorf("%s directory mode is %04o, want 0700", name, got)
+		}
+	}
+	marker := filepath.Join(cargoHome, "registry-cache")
+	if writeErr := os.WriteFile(marker, []byte("reuse me"), 0o600); writeErr != nil {
+		t.Fatal(writeErr)
+	}
+	secondParent, _, secondHome, err := createZizmorBuildDir(cacheDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(secondParent) })
+	if secondHome != cargoHome || secondParent == parent {
+		t.Fatalf("second build has parent=%q home=%q, want a new parent and the original home %q", secondParent, secondHome, cargoHome)
+	}
+	if _, err := os.Stat(marker); err != nil {
+		t.Fatalf("reused Cargo home lost its cache: %v", err)
+	}
+
+	userCargoHome := t.TempDir()
+	cmd := zizmorCargoCommand(buildDir, cargoHome, []string{
+		"CARGO_HOME=" + userCargoHome,
+		"GH_TOKEN=secret",
+		"GITHUB_TOKEN=secret",
+		"ZIZMOR_GITHUB_TOKEN=secret",
+		"RUSTUP_TOOLCHAIN=other",
+		"RUSTUP_HOME=/private/rustup",
+	})
+	if cmd.Dir != buildDir {
+		t.Fatalf("Cargo directory is %q, want %q", cmd.Dir, buildDir)
+	}
+	environment := map[string]string{}
+	for _, entry := range cmd.Env {
+		key, value, _ := strings.Cut(entry, "=")
+		environment[key] = value
+	}
+	if got := environment["CARGO_HOME"]; got != cargoHome || got == userCargoHome {
+		t.Errorf("CARGO_HOME is %q, want shared private directory %q", got, cargoHome)
+	}
+	for _, key := range []string{"GH_TOKEN", "GITHUB_TOKEN", "ZIZMOR_GITHUB_TOKEN", "RUSTUP_TOOLCHAIN"} {
+		if _, ok := environment[key]; ok {
+			t.Errorf("Cargo environment still contains %s", key)
+		}
+	}
+	if got := environment["RUSTUP_HOME"]; got != "/private/rustup" {
+		t.Errorf("RUSTUP_HOME is %q, want the pinned toolchain location preserved", got)
+	}
+}
+
+func TestZizmorBuildRefusesOtherUserWritableCargoPaths(t *testing.T) {
+	t.Run("group-writable ancestor", func(t *testing.T) {
+		ancestor := filepath.Join(t.TempDir(), "ancestor")
+		cacheDir := filepath.Join(ancestor, "cache")
+		if err := os.MkdirAll(cacheDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(ancestor, 0o770); err != nil {
+			t.Fatal(err)
+		}
+		assertZizmorBuildRefusal(t, cacheDir, ancestor)
+	})
+	for _, name := range []string{"config.toml", "config"} {
+		t.Run("group-writable "+name, func(t *testing.T) {
+			cacheDir := privateCargoCache(t)
+			config := plantCargoConfig(t, cacheDir, name, 0o660)
+			assertZizmorBuildRefusal(t, cacheDir, config)
+		})
+	}
+	t.Run("foreign-owned config", func(t *testing.T) {
+		if os.Getuid() != 0 {
+			t.Skip("changing fixture ownership requires root")
+		}
+		cacheDir := privateCargoCache(t)
+		config := plantCargoConfig(t, cacheDir, "config.toml", 0o600)
+		if err := os.Chown(config, 1, -1); err != nil {
+			t.Fatal(err)
+		}
+		assertZizmorBuildRefusal(t, cacheDir, config)
+	})
+}
+
+func TestZizmorCacheAllowsOthersToRead(t *testing.T) {
+	cacheDir := t.TempDir()
+	if err := os.Chmod(cacheDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	parent, _, _, err := createZizmorBuildDir(cacheDir)
+	if err != nil {
+		t.Fatalf("a current-user cache that others can only read was refused: %v", err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(parent) })
+}
+
+func TestZizmorCacheRefusesWorldWritableDirectory(t *testing.T) {
+	cacheDir := t.TempDir()
+	if err := os.Chmod(cacheDir, 0o777); err != nil {
+		t.Fatal(err)
+	}
+	assertZizmorBuildRefusal(t, cacheDir, cacheDir)
+}
+
+func TestZizmorCacheMustBeOwnedByCurrentUser(t *testing.T) {
+	if os.Getuid() != 0 {
+		t.Skip("changing fixture ownership requires root")
+	}
+	cacheDir := privateCargoCache(t)
+	if err := os.Chown(cacheDir, 1, -1); err != nil {
+		t.Fatal(err)
+	}
+	assertZizmorBuildRefusal(t, cacheDir, cacheDir)
+}
+
+func TestCargoConfigurationOwnedByCurrentUserIsAccepted(t *testing.T) {
+	config := plantCargoConfig(t, t.TempDir(), "config.toml", 0o644)
+	if err := refuseOtherUserWritable(config); err != nil {
+		t.Fatalf("the current user's own Cargo configuration was refused: %v", err)
+	}
+}
+
+func privateCargoCache(t *testing.T) string {
+	t.Helper()
+	path := t.TempDir()
+	if err := os.Chmod(path, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
+func plantCargoConfig(t *testing.T, ancestor, name string, mode os.FileMode) string {
+	t.Helper()
+	dir := filepath.Join(ancestor, ".cargo")
+	if err := os.Mkdir(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(dir, name)
+	if err := os.WriteFile(path, []byte("[build]\n"), mode); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(path, mode); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
+func assertZizmorBuildRefusal(t *testing.T, cacheDir, wantPath string) {
+	t.Helper()
+	_, _, _, err := newZizmorBuildDir(cacheDir)
+	if err == nil || !strings.Contains(err.Error(), wantPath) {
+		t.Fatalf("build refusal = %v, want an error naming %q", err, wantPath)
+	}
+}
+
 func TestSecretRangeResolvesGitCommitRefs(t *testing.T) {
 	root := t.TempDir()
 	auditFixtureGit(t, root, "init", "-q", "-b", "main")
@@ -185,7 +360,7 @@ func auditFixtureGit(t *testing.T, root string, args ...string) string {
 	config := []string{"-c", "user.name=Fixture", "-c", "user.email=fixture@localhost", "-c", "commit.gpgsign=false", "-c", "tag.gpgsign=false"}
 	cmd := exec.CommandContext(t.Context(), "git", append(config, args...)...)
 	cmd.Dir = root
-	cmd.Env = append(os.Environ(), "GIT_CONFIG_GLOBAL=/dev/null", "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_COUNT=0")
+	cmd.Env = testutil.GitEnv("GIT_CONFIG_COUNT=0")
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		t.Fatalf("git %v: %v\n%s", args, err, out)

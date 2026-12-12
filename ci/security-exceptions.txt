@@ -1,0 +1,46 @@
+# Go module versions in go.mod and Go toolchain versions taken up before
+# they're a week old, each because it fixes a vulnerability this provider's
+# code calls.
+#
+# Every pinned third-party version has to be a week old when it's pinned:
+# internal/repocheck/pin_age_test.go sets the age and says why. A Go module
+# in go.mod or the Go toolchain may skip the wait for one reason only:
+# govulncheck reports a vulnerability that this provider's code calls under
+# the previous version, and the version here fixes it. A vulnerability the
+# code doesn't call fails no check, so its fix waits the week like any update.
+# CI's other inputs get no manual security exception: the modules under ci/,
+# the actions, the version-pinned tools and the CLI downloads. Explicit age
+# overrides for Go pins use ci/dependency-age-overrides.txt.
+#
+# One line per exception:
+#
+#   module version advisory approver YYYY-MM-DD reason
+#
+# For Go, the module is golang.org/toolchain and the version is the toolchain
+# module version the age check reads, such as v0.0.1-go1.26.11.linux-amd64.
+# It has to match a Go pin exactly. The advisory is the Go vulnerability
+# database's ID (GO-YYYY-NNNN) or GitHub's (GHSA-xxxx-xxxx-xxxx). The approver
+# is the GitHub login of who approved it, and the date is when. The reason is
+# a plain sentence on what the vulnerability lets someone do to a user of the
+# provider. For example:
+#
+#   golang.org/x/text v0.3.8 GO-2022-1059 octocat 2022-10-12 A crafted Accept-Language header stalls the parser.
+#
+# make security-exceptions-check holds each line to the rule:
+#
+#   - go.mod requires that version of the module, or a Go pin names that exact
+#     toolchain version.
+#   - For a module, neither the current go.mod nor the one in the pinning
+#     commit's parent has a replace directive for that module path, at any
+#     version. A replaced module can't take an exception.
+#   - For a module, the version it replaced is one the advisory affects, and
+#     govulncheck reports the advisory as called at that version. For Go,
+#     the newest earlier toolchain the advisory affects is scanned instead,
+#     and the current scan doesn't report it as called. The advisory doesn't
+#     affect the version here.
+#   - The version is less than a week old. Once it's a week old the line
+#     fails the check: delete it then, so the list stays short.
+#   - No hold in internal/repocheck/holds_test.go covers a module. A hold
+#     wins: holds_test.go says how to take up a held vendor's fix by hand.
+#
+# The list is empty when no exception is in force.

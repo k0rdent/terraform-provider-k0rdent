@@ -83,7 +83,11 @@ func main() {
 	latency := flag.Duration("latency", 0, "hold every API request this long before answering it, as a real stack's round trip would")
 	withCaller := flag.Bool("exit-with-stdin", false, "exit when stdin closes, which it does when the process that started this one ends however it ends")
 	kindStorageExports := flag.Bool("kind-storage-exports", false, "publish the single preferred mount target of the kind mock storage backend")
+	vpcWaitTestTypes := flag.Bool("test-vpc-wait-types", false, "add the instance-group VPC-wait test cluster types")
 	flag.Parse()
+	if *vpcWaitTestTypes {
+		catalog = append(catalog, vpcWaitTestCatalog...)
+	}
 	if *withCaller {
 		go func() {
 			if _, err := io.Copy(io.Discard, os.Stdin); err != nil {
@@ -161,6 +165,7 @@ func newHandler(s *state, secrets runSecrets, port string, shutdown func()) http
 	mux.HandleFunc("POST /_harness/regions/{region}/projects/{project}/credentials/{id}/{action}", secrets.owner(s.sshKeyHarness))
 	mux.HandleFunc("POST /_harness/regions/{region}/projects/{project}/clusters/{id}/endpoint/{action}", secrets.owner(s.clusterEndpointHarness))
 	mux.HandleFunc("POST /_harness/regions/{region}/projects/{project}/vpcs/{id}/drop", secrets.owner(s.dropVPCHarness))
+	mux.HandleFunc("POST /_harness/owned-vpc-list-empty/{count}", secrets.owner(s.emptyOwnedVPCListHarness))
 	counts := newRequestCounts()
 	mux.HandleFunc("GET /_harness/requests", secrets.owner(counts.serve))
 	s.routes(mux, secrets.auth)
@@ -272,17 +277,48 @@ func (s *state) routesWith(mux *http.ServeMux, authorized func(http.HandlerFunc)
 
 // logging records whether a bearer was sent, never its value: the log is an ordinary file.
 func logging(counts *requestCounts, next http.Handler) http.Handler {
+	var sequences atomic.Uint64
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		seq := sequences.Add(1)
 		counts.add(r.Method, r.URL.EscapedPath())
 		auth := ""
 		if r.Header.Get("Authorization") != "" {
 			auth = " auth=present"
 		}
+		auth += fmt.Sprintf(" seq=%d", seq)
 		// The escaped path: a decoded %0A would split the line the request audit parses.
 		log.Printf("%s %s ua=%q%s", r.Method, r.URL.EscapedPath(), r.Header.Get("User-Agent"), auth)
-		next.ServeHTTP(w, r)
+		logged := &statusLoggingWriter{ResponseWriter: w}
+		next.ServeHTTP(logged, r)
+		status := logged.status
+		if status == 0 {
+			status = http.StatusOK
+		}
+		log.Printf("seq=%d status=%d", seq, status)
 	})
 }
+
+type statusLoggingWriter struct {
+	http.ResponseWriter
+	status int
+}
+
+func (w *statusLoggingWriter) WriteHeader(status int) {
+	if w.status != 0 {
+		return
+	}
+	w.status = status
+	w.ResponseWriter.WriteHeader(status)
+}
+
+func (w *statusLoggingWriter) Write(body []byte) (int, error) {
+	if w.status == 0 {
+		w.WriteHeader(http.StatusOK)
+	}
+	return w.ResponseWriter.Write(body)
+}
+
+func (w *statusLoggingWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
 
 type cluster struct {
 	id             string
@@ -397,6 +433,7 @@ type state struct {
 	clusterAPI *clusterAPI
 
 	kindStorageExports bool
+	emptyOwnedVPCLists int
 }
 
 type scope struct{ region, project string }
@@ -520,6 +557,7 @@ type fakeClusterType struct {
 	pools            []fakePool
 	versions         []fakeVersion
 	noGroupInterface bool
+	versionReadFails bool
 }
 
 type fakeVersion struct {
@@ -533,6 +571,7 @@ type fakeVersion struct {
 	poolMin, poolMax map[string]int32
 	upgradeFails     bool
 	bmaasOnly        bool
+	vpcs             []string
 }
 
 func i32(v int32) *int32 { return &v }
@@ -688,6 +727,45 @@ var catalog = []fakeClusterType{
 				versionID: "abababab-0000-4000-8000-000000000001", version: 1,
 				displayName: "Mixed CPU and GPU v1", status: "available",
 				createdAt: "2026-11-01T09:00:00Z", k0sVersion: k0s136,
+				vpcs: []string{"fabric"},
+			},
+		},
+	},
+}
+
+var vpcWaitTestCatalog = []fakeClusterType{
+	{
+		id:          "bare-metal-no-vpc",
+		displayName: "Bare metal without a VPC",
+		description: "A single worker pool and an empty network schema.",
+		status:      "available",
+		version:     1,
+		pools: []fakePool{
+			{id: "workers", role: "worker", displayName: "Workers", def: i32(1), min: i32(1), max: i32(8)},
+		},
+		versions: []fakeVersion{
+			{
+				versionID: "acacacac-0000-4000-8000-000000000001", version: 1,
+				displayName: "Bare metal without a VPC v1", status: "available",
+				createdAt: "2026-11-02T09:00:00Z", bmaasOnly: true, vpcs: []string{},
+			},
+		},
+	},
+	{
+		id:               "bare-metal-unreadable-vpc",
+		displayName:      "Bare metal with an unreadable type version",
+		description:      "A type whose version read fails after create.",
+		status:           "available",
+		version:          1,
+		versionReadFails: true,
+		pools: []fakePool{
+			{id: "workers", role: "worker", displayName: "Workers", def: i32(1), min: i32(1), max: i32(8)},
+		},
+		versions: []fakeVersion{
+			{
+				versionID: "adadadad-0000-4000-8000-000000000001", version: 1,
+				displayName: "Bare metal with an unreadable type version v1", status: "available",
+				createdAt: "2026-11-03T09:00:00Z", bmaasOnly: true, vpcs: []string{"fabric"},
 			},
 		},
 	},
@@ -964,6 +1042,10 @@ func (s *state) getClusterTypeVersion(w http.ResponseWriter, r *http.Request) {
 		noSuchClusterType(w)
 		return
 	}
+	if ct.versionReadFails {
+		apiError(w, http.StatusInternalServerError, "INTERNAL", "injected cluster type version read failure")
+		return
+	}
 
 	id := r.PathValue("versionId")
 	if !looksLikeUUID(id) {
@@ -1024,6 +1106,16 @@ func clusterTypeJSON(region string, ct fakeClusterType, version fakeVersion) map
 		pools = append(pools, pool)
 	}
 
+	networkSchema := map[string]any{}
+	if version.vpcs != nil {
+		vpcs := make([]any, 0, len(version.vpcs))
+		for _, id := range version.vpcs {
+			vpcs = append(vpcs, map[string]any{"id": id, "backend": "nico"})
+		}
+		networkSchema["vpcs"] = vpcs
+		networkSchema["networks"] = []any{}
+	}
+
 	out := map[string]any{
 		"id":          ct.id,
 		"displayName": ct.displayName,
@@ -1038,7 +1130,7 @@ func clusterTypeJSON(region string, ct fakeClusterType, version fakeVersion) map
 			"clusterTemplateVersion": "v1-34-0",
 			"k0sVersion":             version.k0sVersion,
 		},
-		"networkSchema": map[string]any{},
+		"networkSchema": networkSchema,
 	}
 	if version.bmaasOnly {
 		delete(out, "k8s")
@@ -1353,7 +1445,7 @@ func (s *state) scaleCluster(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if c.state != "active" {
-		apiError(w, http.StatusConflict, "CONFLICT", "the cluster is "+c.state)
+		errorEnvelope(w, http.StatusConflict, "", fmt.Sprintf("cluster %q is not ACTIVE", c.id), nil)
 		return
 	}
 	if len(body.NodePools) == 0 {
@@ -1732,6 +1824,18 @@ func (s *state) dropVPCHarness(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusNoContent)
 }
 
+func (s *state) emptyOwnedVPCListHarness(w http.ResponseWriter, r *http.Request) {
+	n, err := strconv.Atoi(r.PathValue("count"))
+	if err != nil || n < 0 {
+		http.Error(w, "count must be a non-negative integer", http.StatusBadRequest)
+		return
+	}
+	s.mu.Lock()
+	s.emptyOwnedVPCLists = n
+	s.mu.Unlock()
+	w.WriteHeader(http.StatusNoContent)
+}
+
 func (s *state) listKubeconfigs(w http.ResponseWriter, r *http.Request) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -1927,7 +2031,7 @@ func (s *state) createInstanceGroup(w http.ResponseWriter, r *http.Request) {
 	}
 	g.run()
 	instanceGroupKind.put(o, "", id, g)
-	o.vpcForOwner("instance_group", id, g.uid)
+	o.instanceGroupVPC(version, id, g.uid)
 	writeJSON(w, http.StatusCreated, s.groupBody(region, g))
 }
 

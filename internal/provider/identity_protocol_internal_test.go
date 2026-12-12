@@ -170,14 +170,14 @@ func TestAFailedDeleteWithNullIdentityKeepsThePriorIdentity(t *testing.T) {
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			typeName := ResourceName(tc.suffix)
-			deleted, typ := applyFailedDelete(t, server, schemas, typeName, tc.identity)
+			deleted, typ := applyProtocolDelete(t, server, schemas, typeName, tc.identity, nil)
 			checkFailedDeleteIdentity(t, deleted, typ, tc.identity)
 		})
 	}
 }
 
-func applyFailedDelete(t *testing.T, server tfprotov6.ProviderServer,
-	schemas *tfprotov6.GetProviderSchemaResponse, typeName string, identity map[string]string,
+func applyProtocolDelete(t *testing.T, server tfprotov6.ProviderServer,
+	schemas *tfprotov6.GetProviderSchemaResponse, typeName string, identity map[string]string, private []byte,
 ) (*tfprotov6.ApplyResourceChangeResponse, tftypes.Type) {
 	t.Helper()
 	prior := nullObjectWith(t, schemas.ResourceSchemas[typeName].ValueType(), identity)
@@ -193,6 +193,7 @@ func applyFailedDelete(t *testing.T, server tfprotov6.ProviderServer,
 	}
 	deleted, err := server.ApplyResourceChange(context.Background(), &tfprotov6.ApplyResourceChangeRequest{
 		TypeName: typeName, PriorState: prior, PlannedState: &planned, Config: &planned,
+		PlannedPrivate:  private,
 		PlannedIdentity: &tfprotov6.ResourceIdentityData{IdentityData: &nullIdentity},
 	})
 	if err != nil {

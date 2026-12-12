@@ -166,14 +166,16 @@ const (
 
 // Pin the native gosec rules to statements so moving a line needs no budget change.
 var gosecBudget = map[gosecSite]string{
-	{repoAuditInstallPath, "(auditSystem).buildGoTool", `build := exec.Command("go", "-C", filepath.Join("ci", tool), "build", "-mod=readonly", "-trimpath", "-o", binary, pkg)`}:  checkedCommandRules,
-	{repoAuditInstallPath, "(auditSystem).buildZizmor", `unpack := exec.Command("tar", "-xzf", "-", "-C", a.temp, "--strip-components=1")`}:                                        "G204",
-	{repoAuditInstallPath, "(auditSystem).buildZizmor", `build := exec.Command("cargo", "install", "--locked", "--no-track", "--bin", "zizmor", "--path", ".", "--root", a.temp)`}: checkedCommandRules,
-	{repoAuditInstallPath, "(auditSystem).openCache", "if err := os.MkdirAll(override, 0o750); err != nil {\n\treturn nil, err\n}"}:                                                "G703",
-	{repoAuditInstallPath, "(auditSystem).verifiedArchive", `download := exec.Command("curl", "-fsSL", "--retry", "3", "-o", dst, "--", pin.url)`}:                                 "G204",
-	{repoAuditMainPath, "(auditSystem).secretArgs", `copyIndex := exec.Command("git", "checkout-index", "--all", "--prefix="+tree+string(os.PathSeparator))`}:                      "G204",
-	{repoAuditMainPath, "(auditSystem).resolveCommit", `cmd := exec.Command("git", "rev-parse", "--verify", "--end-of-options", revision+"^{commit}")`}:                            checkedCommandRules,
-	{repoAuditMainPath, "(auditSystem).runAudit", `return a.command(exec.Command(binary, args...))`}:                                                                               checkedCommandRules,
+	{"internal/fakeserver/fakeserver.go", "owner", `cmd := exec.Command("curl", "--disable", "-sS", "-X", method, "-A", apiaudit.HarnessUserAgent, "-o", "/dev/null", "-w", "%{http_code}", "--connect-timeout", "1", "--max-time", "2", "-H", "@-", "--url", rawURL)`}: "G204",
+	{"internal/tools/release/signingkey/signingkey.go", "(*signingCheck).gpg", `cmd := exec.Command("gpg", append([]string{"--batch"}, args...)...)`}:                                                                                                                   "G204",
+	{repoAuditInstallPath, "(auditSystem).buildGoTool", `build := exec.Command("go", "-C", filepath.Join("ci", tool), "build", "-mod=readonly", "-trimpath", "-o", binary, pkg)`}:                                                                                       checkedCommandRules,
+	{repoAuditInstallPath, "(auditSystem).buildZizmor", `unpack := exec.Command("tar", "-xzf", "-", "-C", a.temp, "--strip-components=1")`}:                                                                                                                             "G204",
+	{repoAuditInstallPath, "zizmorCargoCommand", `build := exec.Command("cargo", "install", "--locked", "--no-track", "--bin", "zizmor", "--path", ".", "--root", buildDir)`}:                                                                                           checkedCommandRules,
+	{repoAuditInstallPath, "(auditSystem).openCache", "if err := os.MkdirAll(override, 0o750); err != nil {\n\treturn nil, err\n}"}:                                                                                                                                     "G703",
+	{repoAuditInstallPath, "(auditSystem).verifiedArchive", `download := exec.Command("curl", "-fsSL", "--retry", "3", "-o", dst, "--", pin.url)`}:                                                                                                                      "G204",
+	{repoAuditMainPath, "(auditSystem).secretArgs", `copyIndex := exec.Command("git", "checkout-index", "--all", "--prefix="+tree+string(os.PathSeparator))`}:                                                                                                           "G204",
+	{repoAuditMainPath, "(auditSystem).resolveCommit", `cmd := exec.Command("git", "rev-parse", "--verify", "--end-of-options", revision+"^{commit}")`}:                                                                                                                 checkedCommandRules,
+	{repoAuditMainPath, "(auditSystem).runAudit", `return a.command(exec.Command(binary, args...))`}:                                                                                                                                                                    checkedCommandRules,
 	{
 		file:      "internal/provider/create_converge.go",
 		statement: "const createTokenRetryAdvice = \"A retry recovers an interrupted create without an import only when `create_token` was set before the first apply.\"",

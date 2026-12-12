@@ -178,7 +178,7 @@ type protocolRun struct {
 
 func newProtocolRun(t *testing.T, endpoint, suffix string, set map[string]tftypes.Value, timeouts map[string]string) *protocolRun {
 	t.Helper()
-	p := &aiProvider{version: "test", lookupEnv: envMap(saEnv(nil))}
+	p := &ownedVPCWaitProvider{t: t, aiProvider: &aiProvider{version: "test", lookupEnv: envMap(saEnv(nil))}}
 	return newProtocolRunWithProvider(t, endpoint, suffix, set, timeouts, p)
 }
 
@@ -998,6 +998,7 @@ func (p *protocolHandlerProvider) Configure(ctx context.Context, req provider.Co
 			p.t.Fatalf("provider configuration returned %T, want *Meta", resp.ResourceData)
 		}
 		meta.Client = testHandlerClient(p.t, p.handler)
+		meta.Wait.OwnedVPCWindow = 0
 	}
 }
 
