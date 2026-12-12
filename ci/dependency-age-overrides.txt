@@ -1,0 +1,22 @@
+# Explicit overrides for Go pins that need to move before the week's wait.
+# Approval belongs to the pull request that adds the entry. Record the reason
+# in the entry and keep personal names and logins out of this file.
+#
+# One row per primary pin, separated by spaces:
+#   file module version expiry advisory required reason
+#
+# File is the exact go.mod, workflow or .go-release-version containing the pin.
+# For Go itself, write go and the patch version without a v prefix. Expiry is
+# UTC with seconds, in YYYY-MM-DDTHH:MM:SSZ format. The advisory field is a
+# comma-separated list of IDs, or - when there is no advisory. Required is -
+# or a comma-separated list of module@version@expiry values from the primary
+# module's go.mod. Each required version must be pinned in the same file.
+# The rest of the row is the reason for the explicit override.
+#
+# Each expiry must be no later than the pin's normal seven-day eligibility.
+# Add the entry in the commit that pins the version. Delete each target at
+# expiry. If a required target expires first, remove just that target and
+# leave the remaining approvals in the row. Git history records the original
+# override after the normal age rule would clear the pin.
+
+go.mod golang.org/x/net v0.64.0 2026-12-15T21:49:24Z GO-2026-7051,GO-2026-7052 - Explicit override to apply the HTTP security fixes and the crypto version x/net requires.
