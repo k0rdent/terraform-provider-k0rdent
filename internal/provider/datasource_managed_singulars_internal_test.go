@@ -114,31 +114,36 @@ func TestSecurityGroupDataRulesMatchTheResource(t *testing.T) {
 	(&securityGroupResource{}).Schema(ctx, resource.SchemaRequest{}, &rs)
 
 	for _, direction := range []string{"ingress", "egress"} {
-		list, ok := ds.Schema.Attributes[direction].(dsschema.ListNestedAttribute)
-		if !ok || !list.Computed {
-			t.Fatalf("%s: %T, want a computed list", direction, ds.Schema.Attributes[direction])
-		}
-		block, ok := rs.Schema.Blocks[direction].(rschema.ListNestedBlock)
+		checkSecurityGroupRuleSchema(t, direction, ds.Schema, rs.Schema)
+	}
+}
+
+func checkSecurityGroupRuleSchema(t *testing.T, direction string, ds dsschema.Schema, rs rschema.Schema) {
+	t.Helper()
+	list, ok := ds.Attributes[direction].(dsschema.ListNestedAttribute)
+	if !ok || !list.Computed {
+		t.Fatalf("%s: %T, want a computed list", direction, ds.Attributes[direction])
+	}
+	block, ok := rs.Blocks[direction].(rschema.ListNestedBlock)
+	if !ok {
+		t.Fatalf("resource %s: %T, want a list block", direction, rs.Blocks[direction])
+	}
+	if list.MarkdownDescription != block.MarkdownDescription {
+		t.Errorf("%s: description %q, the resource's is %q", direction, list.MarkdownDescription, block.MarkdownDescription)
+	}
+	got, want := list.NestedObject.Attributes, block.NestedObject.Attributes
+	if len(got) != len(want) {
+		t.Errorf("%s: %d attributes, the resource has %d", direction, len(got), len(want))
+	}
+	for name, w := range want {
+		g, ok := got[name].(dsschema.StringAttribute)
 		if !ok {
-			t.Fatalf("resource %s: %T, want a list block", direction, rs.Schema.Blocks[direction])
+			t.Errorf("%s.%s: %T, want a string", direction, name, got[name])
+			continue
 		}
-		if list.MarkdownDescription != block.MarkdownDescription {
-			t.Errorf("%s: description %q, the resource's is %q", direction, list.MarkdownDescription, block.MarkdownDescription)
-		}
-		got, want := list.NestedObject.Attributes, block.NestedObject.Attributes
-		if len(got) != len(want) {
-			t.Errorf("%s: %d attributes, the resource has %d", direction, len(got), len(want))
-		}
-		for name, w := range want {
-			g, ok := got[name].(dsschema.StringAttribute)
-			if !ok {
-				t.Errorf("%s.%s: %T, want a string", direction, name, got[name])
-				continue
-			}
-			if !g.Computed || !strings.HasPrefix(w.GetMarkdownDescription(), g.MarkdownDescription+" **Constraints:**") {
-				t.Errorf("%s.%s: computed %v, description %q, want %q", direction, name, g.Computed,
-					g.MarkdownDescription, w.GetMarkdownDescription())
-			}
+		if !g.Computed || !strings.HasPrefix(w.GetMarkdownDescription(), g.MarkdownDescription+" **Constraints:**") {
+			t.Errorf("%s.%s: computed %v, description %q, want %q", direction, name, g.Computed,
+				g.MarkdownDescription, w.GetMarkdownDescription())
 		}
 	}
 }

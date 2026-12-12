@@ -24,7 +24,6 @@ var (
 
 const (
 	clusterTypesDataSourceSuffix = "cluster_types"
-	clusterTypeDataSourceSuffix  = "cluster_type"
 )
 
 func newClusterTypesDataSource() datasource.DataSource { return &clusterTypesDataSource{} }

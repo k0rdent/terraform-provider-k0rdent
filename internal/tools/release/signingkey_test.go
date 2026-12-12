@@ -15,6 +15,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/k0rdent/terraform-provider-k0rdent/internal/cliout"
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/quiet"
 )
 
@@ -102,7 +103,7 @@ func TestSigningKeyCheck(t *testing.T) {
 	check := func(e env, mode, keyfile string) bool {
 		t.Helper()
 		var stdout, stderr bytes.Buffer
-		code := checkSigningKey(mode, keyfile, e, &stdout, &stderr)
+		code := checkSigningKey(mode, keyfile, e, cliout.New(&stdout), cliout.New(&stderr))
 		out = stdout.String() + stderr.String()
 		return code == 0
 	}
@@ -334,26 +335,7 @@ func (f *fakeIssues) gh(args ...string) ([]byte, error) {
 		return nil, nil
 	}
 	if args[0] == "api" {
-		if strings.Contains(args[1], "/comments") {
-			n, err := strconv.Atoi(strings.Split(strings.Split(args[1], "/issues/")[1], "/")[0])
-			if err != nil {
-				return nil, err
-			}
-			var comments []map[string]any
-			for range f.issues[n].pointers {
-				comments = append(comments, map[string]any{"body": "<!-- signing-key-rotation pointer -->", "user": map[string]string{"login": githubActionsUser}})
-			}
-			return json.Marshal(append(comments, map[string]any{"body": "a person's comment", "user": map[string]string{"login": "someone"}}))
-		}
-		var open []map[string]any
-		for _, n := range slices.Sorted(maps.Keys(f.issues)) {
-			if f.issues[n].open {
-				open = append(open, map[string]any{"number": n, "user": map[string]string{"login": f.issues[n].author}})
-			}
-		}
-		// A pull request carrying the label, which the endpoint returns too.
-		open = append(open, map[string]any{"number": 99, "pull_request": map[string]string{"url": "x"}, "user": map[string]string{"login": githubActionsUser}})
-		return json.Marshal(open)
+		return f.listIssuesOrComments(args[1])
 	}
 	n, err := strconv.Atoi(args[2])
 	if err != nil && args[1] != "create" {
@@ -410,15 +392,46 @@ func TestSigningKeyReminder(t *testing.T) {
 	remindWith := func(f *fakeIssues, result, dueFile string) {
 		t.Helper()
 		var out bytes.Buffer
-		if err := remind(dueFile, env{"GH_REPO": "k0rdent/terraform-provider-k0rdent", "RESULT": result, "RUN_URL": "https://example.invalid/run"}, f.gh, &out); err != nil {
+		if err := remind(dueFile, env{"GH_REPO": "k0rdent/terraform-provider-k0rdent", "RESULT": result, "RUN_URL": "https://example.invalid/run"}, f.gh, cliout.New(&out)); err != nil {
 			t.Fatalf("the reminder failed: %v\n%s", err, out.String())
 		}
 	}
 	fresh := func() *fakeIssues { return &fakeIssues{issues: map[int]*fakeIssue{}} }
 
+	checkSigningReminderLifecycle(t, fresh(), remindWith, due1, due2, none)
+
+	checkSigningReminderLeavesOtherAuthors(t, fresh(), remindWith, due1, none)
+
+	checkDuplicateSigningReminders(t, fresh(), remindWith, due1, none)
+}
+
+func (f *fakeIssues) listIssuesOrComments(path string) ([]byte, error) {
+	if strings.Contains(path, "/comments") {
+		n, err := strconv.Atoi(strings.Split(strings.Split(path, "/issues/")[1], "/")[0])
+		if err != nil {
+			return nil, err
+		}
+		var comments []map[string]any
+		for range f.issues[n].pointers {
+			comments = append(comments, map[string]any{"body": "<!-- signing-key-rotation pointer -->", "user": map[string]string{"login": githubActionsUser}})
+		}
+		return json.Marshal(append(comments, map[string]any{"body": "a person's comment", "user": map[string]string{"login": "someone"}}))
+	}
+	var open []map[string]any
+	for _, n := range slices.Sorted(maps.Keys(f.issues)) {
+		if f.issues[n].open {
+			open = append(open, map[string]any{"number": n, "user": map[string]string{"login": f.issues[n].author}})
+		}
+	}
+	// A pull request carrying the label, which the endpoint returns too.
+	open = append(open, map[string]any{"number": 99, "pull_request": map[string]string{"url": "x"}, "user": map[string]string{"login": githubActionsUser}})
+	return json.Marshal(open)
+}
+
+func checkSigningReminderLifecycle(t *testing.T, f *fakeIssues, remindWith func(*fakeIssues, string, string), due1, due2, none string) {
+	t.Helper()
 	// Due, nothing open: one issue, titled with the date, saying where the
 	// how-to is.
-	f := fresh()
 	remindWith(f, "failure", due1)
 	if f.count("issue create") != 1 {
 		t.Fatal("a due key didn't open an issue")
@@ -465,9 +478,12 @@ func TestSigningKeyReminder(t *testing.T) {
 		t.Fatal("a clean check with nothing open closed something")
 	}
 
+}
+
+func checkSigningReminderLeavesOtherAuthors(t *testing.T, f *fakeIssues, remindWith func(*fakeIssues, string, string), due1, none string) {
+	t.Helper()
 	// Someone else put the label on an issue. It's never adopted, edited or
 	// closed. The workflow opens its own and points there once.
-	f = fresh()
 	f.issues[3] = &fakeIssue{author: "someone", open: true, title: "theirs"}
 	remindWith(f, "failure", due1)
 	if f.count("issue create") != 1 {
@@ -488,9 +504,12 @@ func TestSigningKeyReminder(t *testing.T) {
 		t.Fatal("the reminder closed someone else's issue, or not its own")
 	}
 
+}
+
+func checkDuplicateSigningReminders(t *testing.T, f *fakeIssues, remindWith func(*fakeIssues, string, string), due1, none string) {
+	t.Helper()
 	// Two of the workflow's own: the oldest is managed, the other pointed to
 	// it once and otherwise left alone.
-	f = fresh()
 	f.issues[10] = &fakeIssue{author: githubActionsUser, open: true, title: "theirs"}
 	f.issues[11] = &fakeIssue{author: githubActionsUser, open: true, title: "theirs"}
 	remindWith(f, "success", due1)

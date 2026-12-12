@@ -5,8 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
-	"os"
-	"regexp"
 	"strconv"
 	"strings"
 	"unicode"
@@ -132,30 +130,32 @@ func addMintError(diags *diag.Diagnostics, summary string, err error) bool {
 	if !errors.Is(err, k0rdent.ErrTokenMint) {
 		return false
 	}
+	noToken := summary + " because the provider couldn't get an access token"
+	refused := summary + " because the platform refused the provider's credential"
 	var apiErr *k0rdent.APIError
 	if !errors.As(err, &apiErr) {
-		diags.AddError(summary+" because the provider couldn't get an access token",
+		diags.AddError(noToken,
 			redactDiagnosticText(withoutInlineRequestID(err)+requestIDLine(requestIDIn(err))))
 		return true
 	}
 	switch apiErr.StatusCode {
 	case http.StatusUnauthorized:
-		diags.AddError(summary+" because the platform refused the provider's credential",
+		diags.AddError(refused,
 			apiErrorDetail(apiErr)+"\n\n"+redactDiagnosticText(fmt.Sprintf(
 				"The token endpoint doesn't accept the credential in %s and %s, or %s. Check that it's "+
 					"the one issued for this endpoint, and that its service account is still enabled and "+
 					"the credential hasn't been deleted. Running again won't help until it's fixed.",
 				EnvVar(envClientID), EnvVar(envClientSecret), EnvVar(envAPIKey))))
 	case http.StatusForbidden:
-		diags.AddError(summary+" because the platform refused the provider's credential",
+		diags.AddError(refused,
 			apiErrorDetail(apiErr)+"\n\n"+redactDiagnosticText(
 				"The token endpoint accepted the credential and won't issue it a token. "+
 					"The platform's answer above says why."))
 	case http.StatusTooManyRequests:
-		diags.AddError(summary+" because the provider couldn't get an access token",
+		diags.AddError(noToken,
 			apiErrorDetailNext(apiErr, mintThrottledAdvice(err, apiErr)))
 	default:
-		diags.AddError(summary+" because the provider couldn't get an access token", apiErrorDetail(apiErr))
+		diags.AddError(noToken, apiErrorDetail(apiErr))
 	}
 	return true
 }
@@ -313,58 +313,6 @@ func apiErrorOf(resp *http.Response, body []byte) *k0rdent.APIError {
 	return nil
 }
 
-var bearerValue = regexp.MustCompile(`(?i)bearer\s+[A-Za-z0-9._~+/-]+`)
-
-// The final boundary before an API failure reaches Terraform output, TF_LOG
-// included, so the platform's control characters are escaped here too.
-//
-// Both the raw and the trimmed form are replaced: resolveSettings trims every
-// variable, so a secret exported with a trailing newline travels trimmed.
-func redactDiagnosticText(text string) string {
-	for _, name := range []string{EnvVar(envClientID), EnvVar(envClientSecret), EnvVar(envAPIKey)} {
-		value := os.Getenv(name)
-		if value == "" {
-			continue
-		}
-		text = strings.ReplaceAll(text, value, "[REDACTED]")
-		if trimmed := strings.TrimSpace(value); trimmed != "" && trimmed != value {
-			text = strings.ReplaceAll(text, trimmed, "[REDACTED]")
-		}
-	}
-	return escapeControl(bearerValue.ReplaceAllString(text, "Bearer [REDACTED]"))
-}
-
-// Shows each control character the way %q would, `\x1b` for an ESC, so a terminal
-// prints it instead of acting on it: an escape sequence could recolour the console,
-// rewrite the window title or erase the lines above. Newline and tab lay a
-// diagnostic out, and stay.
-//
-// It runs after redaction so a secret is matched as it was sent. Text with no
-// control character keeps its invalid UTF-8 bytes, which terraform-plugin-go
-// replaces before sending a diagnostic either way.
-func escapeControl(text string) string {
-	if strings.IndexFunc(text, isEscapedControl) < 0 {
-		return text
-	}
-	var b strings.Builder
-	for _, r := range text {
-		if isEscapedControl(r) {
-			q := strconv.QuoteRune(r)
-			b.WriteString(q[1 : len(q)-1])
-			continue
-		}
-		b.WriteRune(r)
-	}
-	return b.String()
-}
-
-// A control character other than newline and tab, or a line separator, paragraph
-// separator or format character such as a bidi override: those aren't control
-// characters and still reorder what's shown.
-func isEscapedControl(r rune) bool {
-	return (unicode.IsControl(r) && r != '\n' && r != '\t') || unicode.In(r, unicode.Zl, unicode.Zp, unicode.Cf)
-}
-
 // A response that isn't a failure and carries nothing the caller can use. Not an
 // *k0rdent.APIError, since a caller branching on one mustn't see it, but it keeps
 // the request id so the diagnostic can name the answer.
@@ -418,4 +366,31 @@ func requestIDLine(id string) string {
 		return ""
 	}
 	return "\n\nRequest id: " + id
+}
+
+// oneLine is escapeControl without its exception for newline and tab.
+func oneLine(text string) string {
+	escaped := func(r rune) bool { return unicode.IsControl(r) || isEscapedControl(r) }
+	if strings.IndexFunc(text, escaped) < 0 {
+		return text
+	}
+	var b strings.Builder
+	for _, r := range text {
+		if escaped(r) {
+			q := strconv.QuoteRune(r)
+			b.WriteString(q[1 : len(q)-1])
+			continue
+		}
+		b.WriteRune(r)
+	}
+	return b.String()
+}
+
+// A response the caller cannot use, as an error that keeps the platform's code,
+// message and request id.
+func responseError(resp *http.Response, body []byte) error {
+	if err := k0rdent.CheckResponse(resp, body); err != nil {
+		return err
+	}
+	return newAnswerError(resp, ", which this provider does not know how to read")
 }

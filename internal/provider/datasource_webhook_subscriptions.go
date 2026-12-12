@@ -36,11 +36,6 @@ var (
 	_ datasource.DataSourceWithConfigure = (*webhookSubscriptionsDataSource)(nil)
 )
 
-const (
-	webhookSubscriptionDataSourceSuffix  = "webhook_subscription"
-	webhookSubscriptionsDataSourceSuffix = "webhook_subscriptions"
-)
-
 func newWebhookSubscriptionDataSource() datasource.DataSource {
 	return &webhookSubscriptionDataSource{}
 }
@@ -83,7 +78,7 @@ func listWebhookSubscriptions(ctx context.Context, meta *Meta) ([]k0rdent.Webhoo
 // subscription in a configuration reads it at most once every
 // webhookListFresh rather than once each.
 func findWebhookSubscription(ctx context.Context, meta *Meta, id string) (k0rdent.WebhookSubscription, bool, diag.Diagnostics) {
-	rows, diags := meta.webhookList.list(ctx, meta)
+	rows, diags := webhookListOf(meta).list(ctx, meta)
 	if diags.HasError() {
 		return k0rdent.WebhookSubscription{}, false, diags
 	}

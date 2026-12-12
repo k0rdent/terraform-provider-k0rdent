@@ -13,6 +13,7 @@ import (
 	"testing"
 
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/apiaudit"
+	"github.com/k0rdent/terraform-provider-k0rdent/internal/cliout"
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/quiet"
 )
 
@@ -72,7 +73,9 @@ func TestStopFakeUsesTheOwnerToken(t *testing.T) {
 	}))
 	self.Store(srv)
 	dir := t.TempDir()
-	d := &demo{runDir: dir, portFile: filepath.Join(dir, "endpoint"), secretsFile: filepath.Join(dir, "fake-secrets.env"), stdout: &strings.Builder{}, stderr: &strings.Builder{}}
+	d := &demo{runDir: dir, portFile: filepath.Join(dir, "endpoint"), secretsFile: filepath.Join(dir, "fake-secrets.env")}
+	stdout, stderr := &strings.Builder{}, &strings.Builder{}
+	d.stdout, d.stderr, d.out, d.errOut = stdout, stderr, cliout.New(stdout), cliout.New(stderr)
 	if err := os.WriteFile(d.portFile, []byte(srv.URL+"\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -109,25 +112,7 @@ func TestRunDirectoryGuards(t *testing.T) {
 	t.Parallel()
 	bin := demoBinary(t)
 	work := t.TempDir()
-	target := filepath.Join(work, "planted-target")
-	if err := os.MkdirAll(target, 0o700); err != nil {
-		t.Fatal(err)
-	}
-	for name, body := range map[string]string{"endpoint": "http://127.0.0.1:1\n", "fake-secrets.env": "FAKE_OWNER_TOKEN=x\n"} {
-		if err := os.WriteFile(filepath.Join(target, name), []byte(body), 0o600); err != nil {
-			t.Fatal(err)
-		}
-	}
-	planted := filepath.Join(work, "planted")
-	if err := os.Symlink(target, planted); err != nil {
-		t.Fatal(err)
-	}
-	for _, mode := range []string{"cleanup", "env", "up", "session"} {
-		out, ok := runDemo(t, bin, planted, "", mode)
-		if ok || !strings.Contains(out, "is a symlink") {
-			t.Errorf("%s used a planted run directory: %v\n%s", mode, ok, out)
-		}
-	}
+	checkSymlinkRunDirectory(t, bin, work)
 	file := filepath.Join(work, "a-file")
 	if err := os.WriteFile(file, nil, 0o600); err != nil {
 		t.Fatal(err)
@@ -170,16 +155,7 @@ func TestDemoModes(t *testing.T) {
 			t.Fatalf("up left no %s: %v", f, err)
 		}
 	}
-	out, ok = runDemo(t, bin, dir, "", "env")
-	// Pasted whole into interactive zsh, which runs a # line as a command.
-	if strings.Contains(out, "\n#") || strings.HasPrefix(out, "#") {
-		t.Fatalf("env prints a comment line\n%s", out)
-	}
-	for _, want := range []string{"export DEMO_RUN_DIR=", "export K0RDENT_CLIENT_ID='", "export K0RDENT_CLIENT_SECRET='k0r_fake_secret_", "export TF_VAR_endpoint='http://127.0.0.1:", "terraform plan -var endpoint="} {
-		if !ok || !strings.Contains(out, want) {
-			t.Fatalf("env doesn't print %q: %v\n%s", want, ok, out)
-		}
-	}
+	checkDemoEnvironment(t, bin, dir)
 	if out, ok = runDemo(t, bin, dir, "", "up"); !ok || !strings.Contains(out, "reusing the fake already listening") {
 		t.Fatalf("a second up didn't reuse the fake: %v\n%s", ok, out)
 	}
@@ -190,17 +166,61 @@ func TestDemoModes(t *testing.T) {
 		t.Fatalf("env after down: %v\n%s", ok, out)
 	}
 
+	checkFailedDemoCleanup(t, bin, dir)
+
+	checkManagedDemoSession(t, bin, dir)
+}
+
+func checkSymlinkRunDirectory(t *testing.T, bin, work string) {
+	t.Helper()
+	target := filepath.Join(work, "planted-target")
+	if err := os.MkdirAll(target, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	for name, body := range map[string]string{"endpoint": "http://127.0.0.1:1\n", "fake-secrets.env": "FAKE_OWNER_TOKEN=x\n"} {
+		if err := os.WriteFile(filepath.Join(target, name), []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	planted := filepath.Join(work, "planted")
+	if err := os.Symlink(target, planted); err != nil {
+		t.Fatal(err)
+	}
+	for _, mode := range []string{"cleanup", "env", "up", "session"} {
+		out, ok := runDemo(t, bin, planted, "", mode)
+		if ok || !strings.Contains(out, "is a symlink") {
+			t.Errorf("%s used a planted run directory: %v\n%s", mode, ok, out)
+		}
+	}
+}
+
+func checkDemoEnvironment(t *testing.T, bin, dir string) {
+	t.Helper()
+	out, ok := runDemo(t, bin, dir, "", "env")
+	// Pasted whole into interactive zsh, which runs a # line as a command.
+	if strings.Contains(out, "\n#") || strings.HasPrefix(out, "#") {
+		t.Fatalf("env prints a comment line\n%s", out)
+	}
+	for _, want := range []string{"export DEMO_RUN_DIR=", "export K0RDENT_CLIENT_ID='", "export K0RDENT_CLIENT_SECRET='k0r_fake_secret_", "export TF_VAR_endpoint='http://127.0.0.1:", "terraform plan -var endpoint="} {
+		if !ok || !strings.Contains(out, want) {
+			t.Fatalf("env doesn't print %q: %v\n%s", want, ok, out)
+		}
+	}
+}
+
+func checkFailedDemoCleanup(t *testing.T, bin, dir string) {
+	t.Helper()
 	// A run that fails stops the fake it started: an up whose Terraform
 	// directory can't be made, and a full run whose CLI fails.
 	blocked := filepath.Join(t.TempDir(), "a-file")
-	if err = os.WriteFile(blocked, nil, 0o600); err != nil {
+	if err := os.WriteFile(blocked, nil, 0o600); err != nil {
 		t.Fatal(err)
 	}
 	for _, c := range []struct {
 		mode string
 		env  []string
 	}{{"up", []string{"DEMO_TF_DIR=" + filepath.Join(blocked, "terraform")}}, {"run", []string{"TF_BIN=false"}}} {
-		if out, ok = runDemoEnv(t, bin, dir, "", c.env, c.mode); ok || !strings.Contains(out, "stopped the owned fake control plane") {
+		if out, ok := runDemoEnv(t, bin, dir, "", c.env, c.mode); ok || !strings.Contains(out, "stopped the owned fake control plane") {
 			t.Fatalf("a failed %s didn't stop its fake: %v\n%s", c.mode, ok, out)
 		}
 		if ps, _ := quiet.Run(nil, "", "ps", "-eo", "command"); strings.Contains(ps, filepath.Join(dir, "fakeapi")) {
@@ -208,6 +228,10 @@ func TestDemoModes(t *testing.T) {
 		}
 	}
 
+}
+
+func checkManagedDemoSession(t *testing.T, bin, dir string) {
+	t.Helper()
 	// The module cache is this machine's, so the session downloads nothing
 	// and leaves nothing read-only behind. GOCACHE is left to the session,
 	// which keeps its own under the run directory.
@@ -217,7 +241,7 @@ func TestDemoModes(t *testing.T) {
 	}
 	t.Setenv("GOMODCACHE", strings.TrimSpace(string(modcache)))
 	t.Setenv("GOCACHE", "")
-	out, ok = runDemo(t, bin, dir, "echo \"in-session $GOCACHE${TF_CLI_CONFIG_FILE:+ rc}${K0RDENT_CLIENT_SECRET:+ secret}\"\nexit\n", "session")
+	out, ok := runDemo(t, bin, dir, "echo \"in-session $GOCACHE${TF_CLI_CONFIG_FILE:+ rc}${K0RDENT_CLIENT_SECRET:+ secret}\"\nexit\n", "session")
 	if !ok || !strings.Contains(out, "Managed demo session ready at http://127.0.0.1:") ||
 		!strings.Contains(out, "in-session "+filepath.Join(dir, "go-build")+" rc secret") || !strings.Contains(out, "stopped the owned fake control plane") {
 		t.Fatalf("session: %v\n%s", ok, out)

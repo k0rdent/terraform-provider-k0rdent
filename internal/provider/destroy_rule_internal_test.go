@@ -206,124 +206,152 @@ func (g callGraph) reachedOnlyFrom(obj types.Object, entries ...string) bool {
 // destroyRule walks the package once and answers how many of each kind of
 // site it found, and every site outside what's allowed to reach it.
 func destroyRule(c checkedPackage) (map[string]int, []string) {
-	type site struct {
-		kind    string
-		owner   types.Object
-		at      token.Pos
-		allowed []string // nil means nowhere
-	}
-	graph := callGraph{}
-	var sites []site
-
-	visit := func(owner types.Object, root ast.Node) {
-		// A DELETE named in a switch's case only classifies a request.
-		inCase := map[*ast.Ident]bool{}
-		ast.Inspect(root, func(n ast.Node) bool {
-			if cc, ok := n.(*ast.CaseClause); ok {
-				for _, e := range cc.List {
-					ast.Inspect(e, func(n ast.Node) bool {
-						if id, ok := n.(*ast.Ident); ok {
-							inCase[id] = true
-						}
-						return true
-					})
-				}
-			}
-			return true
-		})
-		ast.Inspect(root, func(n ast.Node) bool {
-			switch n := n.(type) {
-			case *ast.Ident:
-				// Every mention counts, not only a call: a method value
-				// handed to a wait would otherwise escape the rule.
-				obj := c.info.Uses[n]
-				if fn, ok := obj.(*types.Func); ok {
-					obj = fn.Origin()
-				}
-				if obj == nil || obj.Pkg() == nil {
-					return true
-				}
-				switch {
-				case obj.Pkg() == c.pkg && (isFunc(obj) || obj.Parent() == c.pkg.Scope()):
-					if graph[obj] == nil {
-						graph[obj] = map[types.Object]bool{}
-					}
-					graph[obj][owner] = true
-				case obj.Pkg().Path() == clientPackage && isFunc(obj) && destructiveClientCall.MatchString(obj.Name()):
-					allowed := []string{"Delete"}
-					if cancelClientCall.MatchString(obj.Name()) {
-						allowed = append(allowed, "Invoke")
-					}
-					sites = append(sites, site{"a delete or cancel", owner, n.Pos(), allowed})
-				case obj.Pkg().Path() == "net/http" && obj.Name() == "MethodDelete" && !inCase[n]:
-					sites = append(sites, site{"a delete or cancel", owner, n.Pos(), []string{"Delete"}})
-				case obj.Pkg().Path() == frameworkState && obj.Name() == "RemoveResource":
-					sites = append(sites, site{"a removal from state", owner, n.Pos(), []string{"Read"}})
-				}
-				if entryPoint(obj) == "Delete" {
-					// Only another Delete may call one: the replacement
-					// guard's hands the destroy to the resource it wraps.
-					sites = append(sites, site{"a call to a resource's Delete", owner, n.Pos(), []string{"Delete"}})
-				}
-			case *ast.AssignStmt:
-				if n.Tok != token.ASSIGN {
-					return true
-				}
-				for _, lhs := range n.Lhs {
-					if writesState(c.info, lhs) {
-						// A state upgrade and a moved block write the state
-						// they translate. Neither can drop a live resource,
-						// because the framework hands them one to carry over.
-						sites = append(sites, site{"an assignment of state", owner, lhs.Pos(), []string{"Read", "Create", "Delete", "UpgradeState", "MoveState"}})
-					}
-				}
-			case *ast.CompositeLit:
-				if !isClientStruct(c.info.TypeOf(n)) {
-					return true
-				}
-				for _, elt := range n.Elts {
-					if kv, ok := elt.(*ast.KeyValueExpr); ok && isEmptyListLiteral(c.info, kv.Value) {
-						sites = append(sites, site{"a literal empty list", owner, kv.Pos(), []string{"Delete"}})
-					}
-				}
-			}
-			return true
-		})
-	}
-
-	for _, f := range c.files {
-		for _, decl := range f.Decls {
-			switch decl := decl.(type) {
-			case *ast.FuncDecl:
-				if decl.Body != nil {
-					visit(c.info.Defs[decl.Name], decl.Body)
-				}
-			case *ast.GenDecl:
-				for _, spec := range decl.Specs {
-					vs, ok := spec.(*ast.ValueSpec)
-					if !ok {
-						continue
-					}
-					for i, value := range vs.Values {
-						name := vs.Names[min(i, len(vs.Names)-1)]
-						visit(c.info.Defs[name], value)
-					}
-				}
-			}
+	scan := destroyRuleScan{source: c, graph: callGraph{}}
+	for _, file := range c.files {
+		for _, decl := range file.Decls {
+			scan.visitDeclaration(decl)
 		}
 	}
 
 	found := map[string]int{}
 	var offenders []string
-	for _, s := range sites {
+	for _, s := range scan.sites {
 		found[s.kind]++
-		if s.allowed != nil && graph.reachedOnlyFrom(s.owner, s.allowed...) {
+		if s.allowed != nil && scan.graph.reachedOnlyFrom(s.owner, s.allowed...) {
 			continue
 		}
 		offenders = append(offenders, fmt.Sprintf("%s: %s in %s", c.fset.Position(s.at), s.kind, describe(s.owner)))
 	}
 	sort.Strings(offenders)
 	return found, offenders
+}
+
+type destroySite struct {
+	kind    string
+	owner   types.Object
+	at      token.Pos
+	allowed []string // nil means nowhere
+}
+
+type destroyRuleScan struct {
+	source checkedPackage
+	graph  callGraph
+	sites  []destroySite
+}
+
+func (scan *destroyRuleScan) visitDeclaration(decl ast.Decl) {
+	switch decl := decl.(type) {
+	case *ast.FuncDecl:
+		if decl.Body != nil {
+			scan.visit(scan.source.info.Defs[decl.Name], decl.Body)
+		}
+	case *ast.GenDecl:
+		for _, spec := range decl.Specs {
+			vs, ok := spec.(*ast.ValueSpec)
+			if !ok {
+				continue
+			}
+			for i, value := range vs.Values {
+				name := vs.Names[min(i, len(vs.Names)-1)]
+				scan.visit(scan.source.info.Defs[name], value)
+			}
+		}
+	}
+}
+
+// A DELETE named in a switch's case only classifies a request.
+func caseIdentifiers(root ast.Node) map[*ast.Ident]bool {
+	found := map[*ast.Ident]bool{}
+	ast.Inspect(root, func(n ast.Node) bool {
+		cc, ok := n.(*ast.CaseClause)
+		if !ok {
+			return true
+		}
+		for _, expr := range cc.List {
+			ast.Inspect(expr, func(n ast.Node) bool {
+				if id, ok := n.(*ast.Ident); ok {
+					found[id] = true
+				}
+				return true
+			})
+		}
+		return true
+	})
+	return found
+}
+
+func (scan *destroyRuleScan) visit(owner types.Object, root ast.Node) {
+	inCase := caseIdentifiers(root)
+	ast.Inspect(root, func(n ast.Node) bool {
+		switch n := n.(type) {
+		case *ast.Ident:
+			scan.visitIdentifier(owner, n, inCase[n])
+		case *ast.AssignStmt:
+			scan.visitAssignment(owner, n)
+		case *ast.CompositeLit:
+			scan.visitLiteral(owner, n)
+		}
+		return true
+	})
+}
+
+func (scan *destroyRuleScan) visitIdentifier(owner types.Object, n *ast.Ident, inCase bool) {
+	// Every mention counts, not only a call: a method value
+	// handed to a wait would otherwise escape the rule.
+	obj := scan.source.info.Uses[n]
+	if fn, ok := obj.(*types.Func); ok {
+		obj = fn.Origin()
+	}
+	if obj == nil || obj.Pkg() == nil {
+		return
+	}
+	switch {
+	case obj.Pkg() == scan.source.pkg && (isFunc(obj) || obj.Parent() == scan.source.pkg.Scope()):
+		if scan.graph[obj] == nil {
+			scan.graph[obj] = map[types.Object]bool{}
+		}
+		scan.graph[obj][owner] = true
+	case obj.Pkg().Path() == clientPackage && isFunc(obj) && destructiveClientCall.MatchString(obj.Name()):
+		allowed := []string{"Delete"}
+		if cancelClientCall.MatchString(obj.Name()) {
+			allowed = append(allowed, "Invoke")
+		}
+		scan.sites = append(scan.sites, destroySite{"a delete or cancel", owner, n.Pos(), allowed})
+	case obj.Pkg().Path() == "net/http" && obj.Name() == "MethodDelete" && !inCase:
+		scan.sites = append(scan.sites, destroySite{"a delete or cancel", owner, n.Pos(), []string{"Delete"}})
+	case obj.Pkg().Path() == frameworkState && obj.Name() == "RemoveResource":
+		scan.sites = append(scan.sites, destroySite{"a removal from state", owner, n.Pos(), []string{"Read"}})
+	}
+	if entryPoint(obj) == "Delete" {
+		// Only another Delete may call one: the replacement
+		// guard's hands the destroy to the resource it wraps.
+		scan.sites = append(scan.sites, destroySite{"a call to a resource's Delete", owner, n.Pos(), []string{"Delete"}})
+	}
+}
+
+func (scan *destroyRuleScan) visitAssignment(owner types.Object, n *ast.AssignStmt) {
+	if n.Tok != token.ASSIGN {
+		return
+	}
+	for _, lhs := range n.Lhs {
+		if writesState(scan.source.info, lhs) {
+			// A state upgrade and a moved block write the state
+			// they translate. Neither can drop a live resource,
+			// because the framework hands them one to carry over.
+			scan.sites = append(scan.sites, destroySite{"an assignment of state", owner, lhs.Pos(), []string{"Read", "Create", "Delete", "UpgradeState", "MoveState"}})
+		}
+	}
+}
+
+func (scan *destroyRuleScan) visitLiteral(owner types.Object, n *ast.CompositeLit) {
+	if !isClientStruct(scan.source.info.TypeOf(n)) {
+		return
+	}
+	for _, elt := range n.Elts {
+		if kv, ok := elt.(*ast.KeyValueExpr); ok && isEmptyListLiteral(scan.source.info, kv.Value) {
+			scan.sites = append(scan.sites, destroySite{"a literal empty list", owner, kv.Pos(), []string{"Delete"}})
+		}
+	}
 }
 
 func isFunc(obj types.Object) bool {

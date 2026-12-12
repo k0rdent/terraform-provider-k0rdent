@@ -24,10 +24,10 @@ func TestHoldVPCThroughTeardown(t *testing.T) {
 	t.Run("released owner holds and scopes the exception", func(t *testing.T) {
 		meta := &Meta{}
 		got := holdVPCThroughTeardown(meta, target, true, types.StringNull(), prior)
-		if !got.Equal(prior) || !meta.vpcTeardown.held(target, prior.ValueString()) {
+		if !got.Equal(prior) || !vpcTeardownOf(meta).held(target, prior.ValueString()) {
 			t.Fatal("the prior VPC wasn't held for the released owner")
 		}
-		if meta.vpcTeardown.held(otherScope, prior.ValueString()) {
+		if vpcTeardownOf(meta).held(otherScope, prior.ValueString()) {
 			t.Fatal("the exception crosses a region boundary")
 		}
 	})
@@ -39,7 +39,7 @@ func TestHoldVPCThroughTeardown(t *testing.T) {
 		if !got.IsNull() {
 			t.Fatalf("active read kept %q, want null", got.ValueString())
 		}
-		if meta.vpcTeardown.held(target, prior.ValueString()) {
+		if vpcTeardownOf(meta).held(target, prior.ValueString()) {
 			t.Fatal("the active read left the 404 exception held")
 		}
 	})
@@ -48,7 +48,7 @@ func TestHoldVPCThroughTeardown(t *testing.T) {
 		meta := &Meta{}
 		fresh := types.StringValue("vpc-new")
 		got := holdVPCThroughTeardown(meta, target, true, fresh, prior)
-		if !got.Equal(fresh) || meta.vpcTeardown.held(target, prior.ValueString()) {
+		if !got.Equal(fresh) || vpcTeardownOf(meta).held(target, prior.ValueString()) {
 			t.Fatal("a current VPC answer didn't replace the held ID")
 		}
 	})
@@ -56,7 +56,7 @@ func TestHoldVPCThroughTeardown(t *testing.T) {
 	t.Run("there is nothing to hold without a prior ID", func(t *testing.T) {
 		meta := &Meta{}
 		got := holdVPCThroughTeardown(meta, target, true, types.StringNull(), types.StringNull())
-		if !got.IsNull() || len(meta.vpcTeardown.ids) != 0 {
+		if !got.IsNull() || len(vpcTeardownOf(meta).ids) != 0 {
 			t.Fatal("a missing prior ID produced a 404 exception")
 		}
 	})
@@ -115,10 +115,10 @@ func TestWarnHeldVPCWrite(t *testing.T) {
 	t.Parallel()
 	target := clusterTarget{region: "us-texas-1", project: "demo"}
 	meta := &Meta{}
-	meta.vpcTeardown.record(target, "vpc-gone", true)
-	meta.vpcTeardown.record(clusterTarget{region: "us-texas-1", project: "other"}, "vpc-elsewhere", true)
+	vpcTeardownOf(meta).record(target, "vpc-gone", true)
+	vpcTeardownOf(meta).record(clusterTarget{region: "us-texas-1", project: "other"}, "vpc-elsewhere", true)
 	defaulted := &Meta{Region: target.region, Project: target.project}
-	defaulted.vpcTeardown.record(target, "vpc-gone", true)
+	vpcTeardownOf(defaulted).record(target, "vpc-gone", true)
 	peering := func(vpc, remote string) map[string]tftypes.Value {
 		return map[string]tftypes.Value{"region": str(target.region), "project": str(target.project),
 			"id": str("p"), "vpc": str(vpc), "remote_vpc": str(remote)}
@@ -174,15 +174,7 @@ func TestAddMissingVPCError(t *testing.T) {
 	}
 	const advice = "If its owner's teardown started, run `terraform destroy` to finish it. " +
 		"Otherwise check the VPC id in "
-	cases := []struct {
-		name          string
-		status        int
-		body          string
-		remote        string
-		wantSummary   string
-		wantInDetail  []string
-		wantUnhandled bool
-	}{
+	cases := []missingVPCErrorCase{
 		{name: "the service's 404 for the local VPC", status: 404,
 			body: envelope(`not found: vpc "vpc-gone"`, "NOT_FOUND"), remote: "vpc-live",
 			wantSummary: `Could not create the VPC peering because VPC "vpc-gone" doesn't exist`,
@@ -228,26 +220,41 @@ func TestAddMissingVPCError(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			var diags diag.Diagnostics
-			handled := addMissingVPCError(&diags, "create the VPC peering", target,
-				answer(tc.status, "", tc.body), []byte(tc.body), "vpc-gone", tc.remote)
-			if handled == tc.wantUnhandled {
-				t.Fatalf("handled = %v, diagnostics %v", handled, diags)
-			}
-			if tc.wantUnhandled {
-				if len(diags) != 0 {
-					t.Fatalf("an unhandled answer added %v", diags)
-				}
-				return
-			}
-			if len(diags) != 1 || diags[0].Severity() != diag.SeverityError || diags[0].Summary() != tc.wantSummary {
-				t.Fatalf("got %v, want one error %q", diags, tc.wantSummary)
-			}
-			for _, want := range tc.wantInDetail {
-				if !strings.Contains(diags[0].Detail(), want) {
-					t.Errorf("the detail doesn't say %q:\n%s", want, diags[0].Detail())
-				}
-			}
+			checkMissingVPCError(t, target, tc)
 		})
+	}
+}
+
+type missingVPCErrorCase struct {
+	name          string
+	status        int
+	body          string
+	remote        string
+	wantSummary   string
+	wantInDetail  []string
+	wantUnhandled bool
+}
+
+func checkMissingVPCError(t *testing.T, target clusterTarget, tc missingVPCErrorCase) {
+	t.Helper()
+	var diags diag.Diagnostics
+	handled := addMissingVPCError(&diags, "create the VPC peering", target,
+		answer(tc.status, "", tc.body), []byte(tc.body), "vpc-gone", tc.remote)
+	if handled == tc.wantUnhandled {
+		t.Fatalf("handled = %v, diagnostics %v", handled, diags)
+	}
+	if tc.wantUnhandled {
+		if len(diags) != 0 {
+			t.Fatalf("an unhandled answer added %v", diags)
+		}
+		return
+	}
+	if len(diags) != 1 || diags[0].Severity() != diag.SeverityError || diags[0].Summary() != tc.wantSummary {
+		t.Fatalf("got %v, want one error %q", diags, tc.wantSummary)
+	}
+	for _, want := range tc.wantInDetail {
+		if !strings.Contains(diags[0].Detail(), want) {
+			t.Errorf("the detail doesn't say %q:\n%s", want, diags[0].Detail())
+		}
 	}
 }

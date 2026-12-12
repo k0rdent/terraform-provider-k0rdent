@@ -66,6 +66,11 @@ paths:
 	if err != nil {
 		t.Fatal(err)
 	}
+	checkExactResponseStatuses(t, gen)
+}
+
+func checkExactResponseStatuses(t *testing.T, gen []byte) {
+	t.Helper()
 	_, entry, ok := strings.Cut(string(gen), `"listThings": {`)
 	entry, _, ok2 := strings.Cut(entry, "\n\t},\n")
 	if !ok || !ok2 {

@@ -6,26 +6,9 @@ import (
 	"fmt"
 	"strings"
 	"time"
-)
 
-// waitConfig bounds one lifecycle wait.
-type waitConfig struct {
-	Timeout time.Duration
-	// Long is the default for a cluster's and an instance group's create and
-	// delete, which take hours on hardware. Zero means Timeout.
-	Long     time.Duration
-	Interval time.Duration
-	// ProvisionalFailureWindow is how long a provisionalFailure is tolerated.
-	// Zero means terminal on sight.
-	ProvisionalFailureWindow time.Duration
-	// LeftoverWindow is how long a project's destroy waits for the platform
-	// to remove its own objects whose owner is gone before it warns about
-	// them. Zero means warn on sight. See awaitLeftovers.
-	LeftoverWindow time.Duration
-	// Raise names the settings that lengthen this wait, for the timeout message.
-	// Empty means the resource's `timeouts` block and `operation_timeout`.
-	Raise string
-}
+	"github.com/hashicorp/terraform-plugin-framework/diag"
+)
 
 // long is the default for a create or delete that builds or frees hardware.
 func (c waitConfig) long() time.Duration {
@@ -250,4 +233,17 @@ func unknownStateError(what, state string) error {
 			"Either the landscape is running a newer API than this provider was built "+
 			"against, or the value is a typo upstream. Check the resource in the console",
 		what, state)
+}
+
+// withTimeout applies the resource's own timeout for one operation, falling back
+// to the provider's operation_timeout. A per-resource default is the difference
+// between one slow cluster and every cluster in the configuration inheriting its
+// wait.
+func withTimeout(ctx context.Context, get func(context.Context, time.Duration) (time.Duration, diag.Diagnostics), fallback time.Duration, diags *diag.Diagnostics) (context.Context, context.CancelFunc) {
+	d, ds := get(ctx, fallback)
+	diags.Append(ds...)
+	if d <= 0 {
+		d = fallback
+	}
+	return context.WithTimeout(ctx, d)
 }

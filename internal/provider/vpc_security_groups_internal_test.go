@@ -82,17 +82,7 @@ func TestTheWideningWarningFiresOnEveryPlanThatTakesTheBindingOff(t *testing.T) 
 		{"nothing", nil, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			resp := planOf(t, r, prior, with(prior, tc.change))
-			if resp.Diagnostics.HasError() {
-				t.Fatalf("plan failed: %v", resp.Diagnostics)
-			}
-			got := wideningWarning(resp.Diagnostics)
-			if tc.warns && (got == "" || !strings.Contains(got, `"v1"`)) {
-				t.Errorf("no widening warning naming the old VPC in %v", resp.Diagnostics)
-			}
-			if !tc.warns && got != "" {
-				t.Errorf("an in-place plan warned: %s", got)
-			}
+			checkVPCBindingPlanWarning(t, r, prior, tc.change, tc.warns)
 		})
 	}
 
@@ -233,49 +223,7 @@ func TestADestroyLeavesABindingSetElsewhere(t *testing.T) {
 		{"as last read", `["mine"]`, 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			posts := 0
-			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				w.Header().Set("Content-Type", "application/json")
-				live := tc.live
-				if r.Method == http.MethodPost {
-					posts++
-					live = `["default"]`
-					w.WriteHeader(http.StatusAccepted)
-				}
-				if _, err := w.Write([]byte(`{"id":"v1","state":"active","securityGroups":` + live + `}`)); err != nil {
-					t.Errorf("write: %v", err)
-				}
-			}))
-			defer server.Close()
-
-			r := &vpcSecurityGroupsResource{meta: testClusterMeta(t, server.URL, time.Minute)}
-			list := func(ids ...string) tftypes.Value {
-				vals := make([]tftypes.Value, len(ids))
-				for i, id := range ids {
-					vals[i] = str(id)
-				}
-				return tftypes.NewValue(tftypes.List{ElementType: tftypes.String}, vals)
-			}
-			stateRaw, s := testValue(t, r, map[string]tftypes.Value{
-				"vpc": str("v1"), "region": str("test"), "project": str("test"),
-				"security_groups": list("mine"), "attached": list("mine"),
-			})
-			var resp resource.DeleteResponse
-			r.Delete(context.Background(), resource.DeleteRequest{State: tfsdk.State{Raw: stateRaw, Schema: s.Schema}}, &resp)
-
-			if resp.Diagnostics.HasError() {
-				t.Fatalf("delete failed: %v", resp.Diagnostics)
-			}
-			if posts != tc.wantPosts {
-				t.Errorf("sent %d writes, want %d", posts, tc.wantPosts)
-			}
-			left := false
-			for _, d := range resp.Diagnostics.Warnings() {
-				left = left || strings.Contains(d.Detail(), "[theirs]")
-			}
-			if left != (tc.wantPosts == 0) {
-				t.Errorf("warning naming what was left = %v, want %v: %v", left, tc.wantPosts == 0, resp.Diagnostics)
-			}
+			checkVPCBindingDestroy(t, tc.live, tc.wantPosts)
 		})
 	}
 }
@@ -403,7 +351,7 @@ func TestADestroyThatFindsOnlyTheDefaultSaysNothing(t *testing.T) {
 	ts := httptest.NewServer(server)
 	defer ts.Close()
 	r := &vpcSecurityGroupsResource{meta: testClusterMeta(t, ts.URL, time.Minute)}
-	r.meta.vpcBindings.wrote(clusterTarget{region: "test", project: "test"}, "v1", []string{"default"}, "newer")
+	vpcBindingsOf(r.meta).wrote(clusterTarget{region: "test", project: "test"}, "v1", []string{"default"}, "newer")
 	server.posted = make(chan []string, 1)
 
 	stateRaw, s := testValue(t, r, bindingValues("v1", "g"))
@@ -550,4 +498,66 @@ func (l *bindingLedger) lookup(target clusterTarget, vpc string) []string {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	return l.byVPC[bindingKey(target, vpc)].groups
+}
+
+func checkVPCBindingPlanWarning(t *testing.T, r *vpcSecurityGroupsResource, prior, change map[string]tftypes.Value, warns bool) {
+	t.Helper()
+	resp := planOf(t, r, prior, with(prior, change))
+	if resp.Diagnostics.HasError() {
+		t.Fatalf("plan failed: %v", resp.Diagnostics)
+	}
+	got := wideningWarning(resp.Diagnostics)
+	if warns && (got == "" || !strings.Contains(got, `"v1"`)) {
+		t.Errorf("no widening warning naming the old VPC in %v", resp.Diagnostics)
+	}
+	if !warns && got != "" {
+		t.Errorf("an in-place plan warned: %s", got)
+	}
+}
+
+func checkVPCBindingDestroy(t *testing.T, held string, wantPosts int) {
+	t.Helper()
+	posts := 0
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		live := held
+		if r.Method == http.MethodPost {
+			posts++
+			live = `["default"]`
+			w.WriteHeader(http.StatusAccepted)
+		}
+		if _, err := w.Write([]byte(`{"id":"v1","state":"active","securityGroups":` + live + `}`)); err != nil {
+			t.Errorf("write: %v", err)
+		}
+	}))
+	defer server.Close()
+
+	r := &vpcSecurityGroupsResource{meta: testClusterMeta(t, server.URL, time.Minute)}
+	list := func(ids ...string) tftypes.Value {
+		vals := make([]tftypes.Value, len(ids))
+		for i, id := range ids {
+			vals[i] = str(id)
+		}
+		return tftypes.NewValue(tftypes.List{ElementType: tftypes.String}, vals)
+	}
+	stateRaw, s := testValue(t, r, map[string]tftypes.Value{
+		"vpc": str("v1"), "region": str("test"), "project": str("test"),
+		"security_groups": list("mine"), "attached": list("mine"),
+	})
+	var resp resource.DeleteResponse
+	r.Delete(context.Background(), resource.DeleteRequest{State: tfsdk.State{Raw: stateRaw, Schema: s.Schema}}, &resp)
+
+	if resp.Diagnostics.HasError() {
+		t.Fatalf("delete failed: %v", resp.Diagnostics)
+	}
+	if posts != wantPosts {
+		t.Errorf("sent %d writes, want %d", posts, wantPosts)
+	}
+	left := false
+	for _, d := range resp.Diagnostics.Warnings() {
+		left = left || strings.Contains(d.Detail(), "[theirs]")
+	}
+	if left != (wantPosts == 0) {
+		t.Errorf("warning naming what was left = %v, want %v: %v", left, wantPosts == 0, resp.Diagnostics)
+	}
 }

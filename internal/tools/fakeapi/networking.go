@@ -80,6 +80,12 @@ type fakeVPC struct {
 	reads        int
 }
 
+// vpcsSegment is the part of a VPC's path after its project.
+const vpcsSegment = "/networking/vpcs/"
+
+// networkPath is the API path of a network.
+func networkPath(id string) string { return "/v1/networking/networks/" + id }
+
 // vpcForOwner is how a VPC comes into being. There is no create operation: the
 // cluster and instance-group workflows make one, which is exactly why
 // the provider exposes VPCs as a data source and not a resource.
@@ -105,14 +111,15 @@ func (o *objects) vpcForOwner(ownerKind, ownerID, ownerUID string) {
 	// the tenant API answers 409 to any write.
 	var prefixes []string
 	if !strings.Contains(ownerID, noSubnetsMarker) {
-		o.networks[at{id: vpc + "-net"}] = &fakeNetwork{
-			id: vpc + "-net", uid: o.newUID("network", vpc+"-net"),
+		network, subnet := vpc+"-net", vpc+"-net-sub"
+		o.networks[at{id: network}] = &fakeNetwork{
+			id: network, uid: o.newUID("network", network),
 			kind: "evpn", serviceType: "l2vpn", vlanID: "4002",
 			clusterID: ownerID, vpc: ufoCRName(vpc), schemaEntryID: "cluster-net",
 			state: "active", displayName: ptr("cluster network"),
 		}
-		o.subnets[at{vpc + "-net", vpc + "-net-sub"}] = &fakeSubnet{
-			id: vpc + "-net-sub", uid: o.newUID("subnet", vpc+"-net/"+vpc+"-net-sub"), network: vpc + "-net",
+		o.subnets[at{network, subnet}] = &fakeSubnet{
+			id: subnet, uid: o.newUID("subnet", network+"/"+subnet), network: network,
 			addressPool: "pool-routable", prefixLength: 24,
 			cidr: "10.90.0.0/24", clusterID: ownerID, schemaEntryID: "cluster-subnet", state: "active",
 			displayName: ptr("cluster subnet"),
@@ -613,7 +620,7 @@ func networkJSON(o *objects, n *fakeNetwork) map[string]any {
 		"uid":       n.uid,
 		"type":      n.kind,
 		"state":     n.state,
-		"selfLink":  "/v1/networking/networks/" + n.id,
+		"selfLink":  networkPath(n.id),
 		"subnets":   subnets,
 		"createdAt": fixedTime,
 		"updatedAt": fixedTime,
@@ -691,8 +698,8 @@ func subnetJSON(sub *fakeSubnet) map[string]any {
 		"addressPool":  sub.addressPool,
 		"prefixLength": sub.prefixLength,
 		"state":        sub.state,
-		"network":      "/v1/networking/networks/" + sub.network,
-		"selfLink":     "/v1/networking/networks/" + sub.network + "/subnets/" + sub.id,
+		"network":      networkPath(sub.network),
+		"selfLink":     networkPath(sub.network) + "/subnets/" + sub.id,
 		"createdAt":    fixedTime,
 		"updatedAt":    fixedTime,
 	}
@@ -771,7 +778,7 @@ func vpcJSON(sc scope, v *fakeVPC) map[string]any {
 		"securityGroups": v.securityGroups,
 		"state":          v.state,
 		// getVPC's path, which is the contract's example and remoteVpc's shape.
-		"selfLink":  "/v1/regions/" + sc.region + "/projects/" + sc.project + "/networking/vpcs/" + v.id,
+		"selfLink":  projectPath(sc.region, sc.project) + vpcsSegment + v.id,
 		"ufoCrName": ufoCRName(v.id),
 	}
 }
@@ -966,15 +973,15 @@ func (s *state) createVPCPeering(w http.ResponseWriter, r *http.Request) {
 	}
 	// The contract's shape, in the local VPC's region. A bare id isn't a
 	// URI the platform can resolve.
-	if !strings.HasPrefix(vpcPath(body.RemoteVpc), "/v1/regions/"+o.scope.region+"/projects/") ||
-		!strings.Contains(vpcPath(body.RemoteVpc), "/networking/vpcs/") {
+	if !strings.HasPrefix(vpcPath(body.RemoteVpc), regionPath(o.scope.region)+"/projects/") ||
+		!strings.Contains(vpcPath(body.RemoteVpc), vpcsSegment) {
 		apiError(w, http.StatusUnprocessableEntity, "INVALID_ARGUMENT",
 			"remoteVpc must be /v1/regions/{region}/projects/{project}/networking/vpcs/{id}, in this VPC's region")
 		return
 	}
 	// The whole project-scoped path, not the id: VPC ids repeat across
 	// projects, and the remote may be in another one.
-	if vpcPath(body.RemoteVpc) == "/v1/regions/"+o.scope.region+"/projects/"+o.scope.project+"/networking/vpcs/"+vpc {
+	if vpcPath(body.RemoteVpc) == projectPath(o.scope.region, o.scope.project)+vpcsSegment+vpc {
 		apiError(w, http.StatusUnprocessableEntity, "INVALID_ARGUMENT",
 			"remoteVpc must not be the local VPC")
 		return
@@ -982,7 +989,7 @@ func (s *state) createVPCPeering(w http.ResponseWriter, r *http.Request) {
 	// A remote in this project is looked up, and one that isn't there is
 	// this 422, as v1.3.0 answers on kind. One in another project isn't
 	// modelled.
-	ownPrefix := "/v1/regions/" + o.scope.region + "/projects/" + o.scope.project + "/networking/vpcs/"
+	ownPrefix := projectPath(o.scope.region, o.scope.project) + vpcsSegment
 	if remote, own := strings.CutPrefix(vpcPath(body.RemoteVpc), ownPrefix); own {
 		if _, found := vpcKind.stateIn(o, remote); !found {
 			message := fmt.Sprintf("validation: remoteVpc %q not found in project %q", remote, o.scope.project)

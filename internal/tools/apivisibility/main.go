@@ -65,6 +65,8 @@ import (
 	"strings"
 
 	"go.yaml.in/yaml/v3"
+
+	"github.com/k0rdent/terraform-provider-k0rdent/internal/cliout"
 )
 
 func main() {
@@ -122,27 +124,28 @@ func run(spec, out string, stdout io.Writer) error {
 		return err
 	}
 
-	fmt.Fprintf(stdout, "operations: %d, routed: %d\n", len(v.Operations), len(v.Routes))
+	w := cliout.New(stdout)
+	w.Printf("operations: %d, routed: %d\n", len(v.Operations), len(v.Routes))
 	counts := map[string]int{}
 	for _, planes := range v.Operations {
 		counts[strings.Join(planes, " + ")]++
 	}
 	for _, k := range slices.Sorted(maps.Keys(counts)) {
-		fmt.Fprintf(stdout, "  %-20s %d\n", k, counts[k])
+		w.Printf("  %-20s %d\n", k, counts[k])
 	}
 	if len(v.unrouted) > 0 {
-		fmt.Fprintf(stdout, "no method and path found: %s\n", strings.Join(v.unrouted, ", "))
+		w.Printf("no method and path found: %s\n", strings.Join(v.unrouted, ", "))
 	}
 	if len(v.unresolved) > 0 {
-		fmt.Fprintf(stdout, "no visibility declared: %s\n", strings.Join(v.unresolved, ", "))
+		w.Printf("no visibility declared: %s\n", strings.Join(v.unresolved, ", "))
 	}
 	if len(v.disagreed) > 0 {
-		fmt.Fprintln(stdout, "\nthe key and the description disagree, report upstream:")
+		w.Println("\nthe key and the description disagree, report upstream:")
 		for _, d := range v.disagreed {
-			fmt.Fprintln(stdout, "  "+d)
+			w.Println("  " + d)
 		}
 	}
-	return nil
+	return w.Err()
 }
 
 var (

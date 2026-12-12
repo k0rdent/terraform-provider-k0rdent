@@ -335,14 +335,6 @@ func (c listConfig) flag(name string, diags *diag.Diagnostics) bool {
 	return v.ValueBool()
 }
 
-// known is a string filter's value when it's set and known.
-func known(v types.String) (string, bool) {
-	if v.IsNull() || v.IsUnknown() {
-		return "", false
-	}
-	return v.ValueString(), true
-}
-
 // Filter attributes. A list block's `config` is written by hand, so each one
 // says what leaving it out means.
 
@@ -401,11 +393,4 @@ func scopedIdentity(target clusterTarget, key, id string, parents ...string) map
 		out[parents[i]] = parents[i+1]
 	}
 	return out
-}
-
-// goingAway is a state that says the object is being deleted or already is.
-// It's left out of a list: adopting it plans against an object about to be
-// gone, and the apply after that would create it again.
-func goingAway(state string) bool {
-	return state == "deleting" || state == "deleted"
 }

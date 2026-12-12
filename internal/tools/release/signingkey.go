@@ -5,7 +5,6 @@ import (
 	"cmp"
 	"encoding/json"
 	"fmt"
-	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -15,6 +14,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/k0rdent/terraform-provider-k0rdent/internal/cliout"
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/quiet"
 )
 
@@ -107,22 +107,29 @@ type signingCheck struct {
 	mode, keyfile string
 	env           env
 	now           int64
-	stdout        io.Writer
-	stderr        io.Writer
+	stdout        *cliout.Writer
+	stderr        *cliout.Writer
 	problems      int
 }
 
 func (c *signingCheck) error(title, msg string) {
-	fmt.Fprintf(c.stderr, "::error title=%s::%s\n", title, msg)
+	c.stderr.Printf("::error title=%s::%s\n", title, msg)
 	c.problems++
 }
 
 func (c *signingCheck) warning(title, msg string) {
-	fmt.Fprintf(c.stdout, "::warning title=%s::%s\n", title, msg)
+	c.stdout.Printf("::warning title=%s::%s\n", title, msg)
 }
 
+// unsupportedAlgorithm reports a key the registry can't verify with. what
+// names the key and its algorithm, or is empty where they aren't known.
+func (c *signingCheck) unsupportedAlgorithm(what string) {
+	c.error("Unsupported signing key algorithm", strings.TrimSpace(what+" The registry accepts RSA (1, 2, 3) and DSA (17)."))
+}
+
+// gpg runs gpg in batch mode with stdin, and returns what it printed.
 func (c *signingCheck) gpg(stdin string, args ...string) ([]byte, error) {
-	cmd := exec.Command("gpg", args...)
+	cmd := exec.Command("gpg", append([]string{"--batch"}, args...)...)
 	cmd.Env = c.env.list()
 	cmd.Stdin = strings.NewReader(stdin)
 	var stderr bytes.Buffer
@@ -137,7 +144,7 @@ func (c *signingCheck) gpg(stdin string, args ...string) ([]byte, error) {
 // status is what a gpg --status-fd=1 run printed. gpg exits non-zero for a
 // signature that doesn't verify, and the status lines say why.
 func (c *signingCheck) status(args ...string) []byte {
-	out, _ := quiet.Run(c.env.list(), "", "gpg", args...)
+	out, _ := quiet.Run(c.env.list(), "", "gpg", append([]string{"--batch"}, args...)...)
 	return []byte(out)
 }
 
@@ -146,21 +153,34 @@ func lastLine(s string) string {
 	return lines[len(lines)-1]
 }
 
-func checkSigningKey(mode, keyfile string, e env, stdout, stderr io.Writer) int {
+func checkSigningKey(mode, keyfile string, e env, stdout, stderr *cliout.Writer) int {
 	c := &signingCheck{mode: mode, keyfile: keyfile, env: e, stdout: stdout, stderr: stderr, now: time.Now().Unix()}
 	if v := e["SIGNING_KEY_NOW"]; v != "" {
 		n, err := strconv.ParseInt(v, 10, 64)
 		if err != nil {
-			fmt.Fprintf(stderr, "SIGNING_KEY_NOW=%q is not seconds since the epoch\n", v)
+			stderr.Printf("SIGNING_KEY_NOW=%q is not seconds since the epoch\n", v)
 			return 2
 		}
 		c.now = n
 	}
 	if !c.run() || c.problems > 0 {
-		fmt.Fprintf(stderr, "signing key: %d problem(s)\n", max(1, c.problems))
+		stderr.Printf("signing key: %d problem(s)\n", max(1, c.problems))
 		return 1
 	}
 	return 0
+}
+
+// currentSubkey is the newest subkey that can sign and is neither revoked
+// nor expired at now, or nil.
+func currentSubkey(keys []gpgKey, now int64) *gpgKey {
+	var current *gpgKey
+	for i, k := range keys {
+		if k.kind == "sub" && strings.Contains(k.caps, "s") && !strings.ContainsAny(k.validity, "re") &&
+			(k.expiresNever || k.expires > now) && (current == nil || k.created > current.created) {
+			current = &keys[i]
+		}
+	}
+	return current
 }
 
 // run returns false when a check stopped it before the end.
@@ -170,7 +190,7 @@ func (c *signingCheck) run() bool {
 		return false
 	}
 	// --show-keys reads the file without importing it.
-	listing, err := c.gpg("", "--batch", "--with-colons", "--fixed-list-mode", "--show-keys", c.keyfile)
+	listing, err := c.gpg("", "--with-colons", "--fixed-list-mode", "--show-keys", c.keyfile)
 	if err != nil {
 		c.error("Unreadable signing key", "gpg couldn't read "+c.keyfile+".")
 		return false
@@ -188,22 +208,14 @@ func (c *signingCheck) run() bool {
 	}
 	parent := parents[0]
 
-	// The newest subkey that can sign and is neither revoked nor expired.
-	var current *gpgKey
-	for i, k := range keys {
-		if k.kind == "sub" && strings.Contains(k.caps, "s") && !strings.ContainsAny(k.validity, "re") &&
-			(k.expiresNever || k.expires > c.now) && (current == nil || k.created > current.created) {
-			current = &keys[i]
-		}
-	}
-
+	current := currentSubkey(keys, c.now)
 	if c.mode == "secret" && !c.secret(parent, keys, current) {
 		return false
 	}
 
 	// The public checks, in both modes.
 	if !acceptedAlgorithm(parent.algo) {
-		c.error("Unsupported signing key algorithm", fmt.Sprintf("%s is algorithm %s. The registry accepts RSA (1, 2, 3) and DSA (17).", parent.fpr, parent.algo))
+		c.unsupportedAlgorithm(fmt.Sprintf("%s is algorithm %s.", parent.fpr, parent.algo))
 	}
 	c.dates("parent", parent, parentRotateDays)
 	if current == nil {
@@ -212,7 +224,7 @@ func (c *signingCheck) run() bool {
 		// The registry verifies with the subkey that signed, so its algorithm
 		// counts as much as the parent's.
 		if !acceptedAlgorithm(current.algo) {
-			c.error("Unsupported signing key algorithm", fmt.Sprintf("The signing subkey %s is algorithm %s. The registry accepts RSA (1, 2, 3) and DSA (17).", current.fpr, current.algo))
+			c.unsupportedAlgorithm(fmt.Sprintf("The signing subkey %s is algorithm %s.", current.fpr, current.algo))
 		}
 		c.dates("signing subkey", *current, subkeyRotateDays)
 	}
@@ -232,7 +244,7 @@ func (c *signingCheck) run() bool {
 	if c.mode == "secret" {
 		summary += ". The secret signs, holds no parent, and matches " + c.keyfile
 	}
-	fmt.Fprintln(c.stdout, summary)
+	c.stdout.Println(summary)
 	return true
 }
 
@@ -270,6 +282,34 @@ var fingerprintChars = regexp.MustCompile(`^[0-9A-Fa-f ]+$`)
 // secret runs the secret mode's checks. It returns false when one of them
 // stops the run.
 func (c *signingCheck) secret(parent gpgKey, keys []gpgKey, current *gpgKey) bool {
+	if !c.secretsSet() {
+		return false
+	}
+	asSet, fpr, ok := c.fingerprintAsSet(parent)
+	if !ok || !c.importSecret(asSet, fpr) {
+		return false
+	}
+	work, err := os.MkdirTemp("", "signing-check-")
+	if err != nil {
+		c.error("Signing failed", err.Error())
+		return false
+	}
+	verifier := filepath.Join(work, "public")
+	defer func() {
+		quiet.Run(nil, "", "gpgconf", "--homedir", verifier, "--kill", "all")
+		_ = os.RemoveAll(work)
+	}()
+	probe, sig, err := c.signProbe(work, verifier, asSet, fpr)
+	if err != nil {
+		c.error("Signing failed", err.Error())
+		return false
+	}
+	c.verifyProbe(verifier, probe, sig, fpr, keys, current)
+	return true
+}
+
+// secretsSet reports whether every secret the signing needs is there.
+func (c *signingCheck) secretsSet() bool {
 	for _, name := range []string{"GNUPGHOME", "GPG_PRIVATE_KEY", "GPG_KEY_FINGERPRINT", "GPG_PASSPHRASE_FILE"} {
 		if c.env[name] == "" {
 			c.error("Signing secret missing", name+" is not set.")
@@ -282,11 +322,16 @@ func (c *signingCheck) secret(parent gpgKey, keys []gpgKey, current *gpgKey) boo
 		c.error("Signing secret missing", "GPG_PASSPHRASE_FILE names no file.")
 		return false
 	}
+	return true
+}
 
+// fingerprintAsSet checks GPG_KEY_FINGERPRINT names the parent key. It
+// returns the value as set and the fingerprint it names.
+func (c *signingCheck) fingerprintAsSet(parent gpgKey) (asSet, fpr string, ok bool) {
 	// The value is never printed, raw or cleaned up. GitHub masks a secret
 	// only in the exact form it was set, so a passphrase pasted here by
 	// mistake would show in the log uppercased or with its spaces gone.
-	asSet := c.env["GPG_KEY_FINGERPRINT"]
+	asSet = c.env["GPG_KEY_FINGERPRINT"]
 	if !fingerprintChars.MatchString(asSet) {
 		var found []string
 		for _, ch := range []struct{ c, name string }{{"\n", "a newline"}, {"\r", "a carriage return"}, {"\t", "a tab"}} {
@@ -300,22 +345,27 @@ func (c *signingCheck) secret(parent gpgKey, keys []gpgKey, current *gpgKey) boo
 		}
 		c.error("Fingerprint isn't a fingerprint", fmt.Sprintf("TERRAFORM_PROVIDER_GPG_KEY_FINGERPRINT is %d characters, not only hex digits and spaces%s. Set it to %s with nothing around it. The value isn't shown, in case another secret was pasted there.",
 			len([]rune(asSet)), holds, parent.fpr))
-		return false
+		return "", "", false
 	}
 	// Spaces and lowercase still sign, so they're dropped only for the
 	// comparison. gpg gets the value as set, as the release passes it.
-	fpr := strings.ToUpper(strings.ReplaceAll(asSet, " ", ""))
+	fpr = strings.ToUpper(strings.ReplaceAll(asSet, " ", ""))
 	if fpr != parent.fpr {
 		c.error("Fingerprint doesn't match", fmt.Sprintf("TERRAFORM_PROVIDER_GPG_KEY_FINGERPRINT (%d characters) doesn't name %s's key, %s. The value isn't shown, in case another secret was pasted there.",
 			len([]rune(asSet)), c.keyfile, parent.fpr))
-		return false
+		return "", "", false
 	}
+	return asSet, fpr, true
+}
 
-	if _, err := c.gpg(c.env["GPG_PRIVATE_KEY"], "--batch", "--import"); err != nil {
+// importSecret imports GPG_PRIVATE_KEY and checks it holds the key, without
+// the parent's secret part. It returns false when the run stops.
+func (c *signingCheck) importSecret(asSet, fpr string) bool {
+	if _, err := c.gpg(c.env["GPG_PRIVATE_KEY"], "--import"); err != nil {
 		c.error("Signing key didn't import", "gpg couldn't import TERRAFORM_PROVIDER_GPG_PRIVATE_KEY.")
 		return false
 	}
-	secretListing, err := c.gpg("", "--batch", "--with-colons", "--fixed-list-mode", "--list-secret-keys", asSet)
+	secretListing, err := c.gpg("", "--with-colons", "--fixed-list-mode", "--list-secret-keys", asSet)
 	if err != nil {
 		c.error("Signing key not in the secret", "TERRAFORM_PROVIDER_GPG_PRIVATE_KEY holds no key "+fpr+".")
 		return false
@@ -337,82 +387,81 @@ func (c *signingCheck) secret(parent gpgKey, keys []gpgKey, current *gpgKey) boo
 		}
 	}
 	if !acceptedAlgorithm(secAlgo) {
-		c.error("Unsupported signing key algorithm", "The registry accepts RSA (1, 2, 3) and DSA (17).")
+		c.unsupportedAlgorithm("")
 	}
+	return true
+}
 
-	work, err := os.MkdirTemp("", "signing-check-")
-	if err != nil {
-		c.error("Signing failed", err.Error())
-		return false
-	}
-	verifier := filepath.Join(work, "public")
-	defer func() {
-		quiet.Run(nil, "", "gpgconf", "--homedir", verifier, "--kill", "all")
-		_ = os.RemoveAll(work)
-	}()
+// signProbe signs a probe file with the secret, with verifier made ready to
+// verify it. It returns the probe and its signature.
+func (c *signingCheck) signProbe(work, verifier, asSet, fpr string) (probe, sig string, err error) {
 	if err := os.Mkdir(verifier, 0o700); err != nil {
-		c.error("Signing failed", err.Error())
-		return false
+		return "", "", err
 	}
-	probe, sig := filepath.Join(work, "probe"), filepath.Join(work, "probe.sig")
+	probe, sig = filepath.Join(work, "probe"), filepath.Join(work, "probe.sig")
 	if err := os.WriteFile(probe, fmt.Appendf(nil, "release signing check %d\n", c.now), 0o600); err != nil {
-		c.error("Signing failed", err.Error())
-		return false
+		return "", "", err
 	}
-	if _, err := c.gpg("", "--batch", "--yes", "--pinentry-mode", "loopback", "--passphrase-file", c.env["GPG_PASSPHRASE_FILE"],
+	if _, err := c.gpg("", "--yes", "--pinentry-mode", "loopback", "--passphrase-file", c.env["GPG_PASSPHRASE_FILE"],
 		"--local-user", asSet, "--output", sig, "--detach-sign", probe); err != nil {
-		c.error("Signing failed", fmt.Sprintf("gpg couldn't sign with %s: %v", fpr, err))
-		return false
+		return "", "", fmt.Errorf("gpg couldn't sign with %s: %w", fpr, err)
 	}
+	return probe, sig, nil
+}
 
+// verifyProbe checks the probe's signature against the committed key, and
+// that GitHub signs with the current subkey.
+func (c *signingCheck) verifyProbe(verifier, probe, sig, fpr string, keys []gpgKey, current *gpgKey) {
 	// Verified with the committed key alone, as someone installing a release
 	// would. VALIDSIG's first field is the key that signed, and its last the
 	// primary key.
-	if _, err := c.gpg("", "--batch", "--homedir", verifier, "--import", c.keyfile); err != nil {
+	if _, err := c.gpg("", "--homedir", verifier, "--import", c.keyfile); err != nil {
 		c.error("Unreadable signing key", "gpg couldn't import "+c.keyfile+" to verify against it.")
-		return true
-	}
-	status := c.status("--batch", "--homedir", verifier, "--status-fd=1", "--verify", sig, probe)
-	signer, signerAlgo := "", ""
-	for _, line := range strings.Split(string(status), "\n") {
-		f := strings.Fields(line)
-		if len(f) > 9 && f[0] == "[GNUPG:]" && f[1] == "VALIDSIG" && (f[2] == fpr || f[len(f)-1] == fpr) {
-			signer, signerAlgo = f[2], f[8]
-			break
-		}
+		return
 	}
 	holds := func(fp string, kind string) bool {
 		return slices.ContainsFunc(keys, func(k gpgKey) bool { return k.fpr == fp && (kind == "" || k.kind == kind) })
 	}
-	if signer == "" {
+	status := c.status("--homedir", verifier, "--status-fd=1", "--verify", sig, probe)
+	f := validSigFields(status, func(f []string) bool { return len(f) > 9 && (f[2] == fpr || f[len(f)-1] == fpr) })
+	if f == nil {
 		// The secret's own keyring names the subkey that signed, which says
 		// whether the committed key is just missing a new subkey.
-		own := c.status("--batch", "--status-fd=1", "--verify", sig, probe)
-		for _, line := range strings.Split(string(own), "\n") {
-			f := strings.Fields(line)
-			if len(f) > 2 && f[0] == "[GNUPG:]" && f[1] == "VALIDSIG" && f[len(f)-1] == fpr {
-				signer = f[2]
-				break
-			}
-		}
-		if signer != "" && !holds(signer, "") {
-			c.error("Subkey not committed", fmt.Sprintf("GitHub signs with subkey %s, which %s doesn't hold. Commit the public key from the vault.", signer, c.keyfile))
+		own := validSigFields(c.status("--status-fd=1", "--verify", sig, probe), func(f []string) bool { return f[len(f)-1] == fpr })
+		if own != nil && !holds(own[2], "") {
+			c.subkeyNotCommitted(own[2])
 		} else {
 			c.error("Signature doesn't verify", fmt.Sprintf("A signature made with the secret doesn't verify against %s as a signature from %s.", c.keyfile, fpr))
 		}
-		return true
+		return
 	}
+	signer, signerAlgo := f[2], f[8]
 	if !acceptedAlgorithm(signerAlgo) {
-		c.error("Unsupported signing key algorithm", fmt.Sprintf("GitHub signs with subkey %s, algorithm %s. The registry accepts RSA (1, 2, 3) and DSA (17).", signer, signerAlgo))
+		c.unsupportedAlgorithm(fmt.Sprintf("GitHub signs with subkey %s, algorithm %s.", signer, signerAlgo))
 	}
-	if current != nil && signer != current.fpr {
-		if holds(signer, "sub") {
-			c.error("GitHub has an old subkey", fmt.Sprintf("GitHub signs with subkey %s, and %s's current signing subkey is %s. Put the current subkey in TERRAFORM_PROVIDER_GPG_PRIVATE_KEY.", signer, c.keyfile, current.fpr))
-		} else {
-			c.error("Subkey not committed", fmt.Sprintf("GitHub signs with subkey %s, which %s doesn't hold. Commit the public key from the vault.", signer, c.keyfile))
+	switch {
+	case current == nil || signer == current.fpr:
+	case holds(signer, "sub"):
+		c.error("GitHub has an old subkey", fmt.Sprintf("GitHub signs with subkey %s, and %s's current signing subkey is %s. Put the current subkey in TERRAFORM_PROVIDER_GPG_PRIVATE_KEY.", signer, c.keyfile, current.fpr))
+	default:
+		c.subkeyNotCommitted(signer)
+	}
+}
+
+// validSigFields is the fields of the first VALIDSIG line in a gpg status that ok
+// accepts, or nil.
+func validSigFields(status []byte, ok func(f []string) bool) []string {
+	for _, line := range strings.Split(string(status), "\n") {
+		f := strings.Fields(line)
+		if len(f) > 2 && f[0] == "[GNUPG:]" && f[1] == "VALIDSIG" && ok(f) {
+			return f
 		}
 	}
-	return true
+	return nil
+}
+
+func (c *signingCheck) subkeyNotCommitted(signer string) {
+	c.error("Subkey not committed", fmt.Sprintf("GitHub signs with subkey %s, which %s doesn't hold. Commit the public key from the vault.", signer, c.keyfile))
 }
 
 type labeledIssue struct {
@@ -450,7 +499,7 @@ type issueComment struct {
 // managed, and each other one gets a single comment pointing to it.
 //
 // gh needs GH_TOKEN with issues: write, and GH_REPO.
-func remind(dueFile string, e env, gh gh, stdout io.Writer) error {
+func remind(dueFile string, e env, gh gh, stdout *cliout.Writer) error {
 	const (
 		label   = "signing-key-rotation"
 		pointer = "<!-- signing-key-rotation pointer -->"
@@ -477,15 +526,7 @@ func remind(dueFile string, e env, gh gh, stdout io.Writer) error {
 		}
 	}
 
-	var due []string
-	if raw, err := os.ReadFile(dueFile); err == nil { //nolint:gosec // the file the caller names
-		for _, line := range strings.Split(string(raw), "\n") {
-			if strings.TrimSpace(line) != "" {
-				due = append(due, line)
-			}
-		}
-	}
-
+	due := readDue(dueFile)
 	if len(due) == 0 {
 		if e["RESULT"] == "success" && number != "" {
 			_, err := gh("issue", "close", number, "--comment", "Rotated: the signing key check finds nothing due. "+e["RUN_URL"])
@@ -494,46 +535,25 @@ func remind(dueFile string, e env, gh gh, stdout io.Writer) error {
 		return nil
 	}
 
-	// The title names what's due and the earliest date, the body every key.
-	var kinds, dates []string
-	var body strings.Builder
-	body.WriteString("The release signing key is due to rotate.\n\n")
-	for _, line := range due {
-		f := append(strings.Split(line, "\t"), "", "", "", "")
-		kind := f[0]
-		if kind == "signing subkey" {
-			kind = "subkey"
-		}
-		kinds = append(kinds, kind)
-		dates = append(dates, f[2])
-		fmt.Fprintf(&body, "- **%s** `%s`: rotate by %s, expires %s\n", f[0], f[1], f[2], f[3])
-	}
-	slices.Sort(kinds)
-	slices.Sort(dates)
-	title := fmt.Sprintf("Rotate the release signing %s (due %s)", strings.Join(slices.Compact(kinds), " and "), dates[0])
-	body.WriteString("\nHow to rotate: the maintainers' runbook, kept with the key. After rotating, commit the new public key to `docs/signing-key.asc` and run **Check release signing**, as [docs/release-signing.md](docs/release-signing.md) says.\n")
-	body.WriteString("\nThis issue closes itself once the nightly's signing key check finds nothing due.")
-	if e["RUN_URL"] != "" {
-		body.WriteString(" Latest run: " + e["RUN_URL"])
-	}
+	title, body := rotationIssue(due, e["RUN_URL"])
 
 	if number == "" {
 		// It exists after the first time, which gh refuses.
 		if _, err := gh("label", "create", label, "--color", "FBCA04", "--description", "The release signing key is due to rotate"); err != nil {
-			fmt.Fprintf(stdout, "label %s not created, as it exists already or: %v\n", label, err)
+			stdout.Printf("label %s not created, as it exists already or: %v\n", label, err)
 		}
-		url, err := gh("issue", "create", "--title", title, "--label", label, "--body", body.String())
+		url, err := gh("issue", "create", "--title", title, "--label", label, "--body", body)
 		if err != nil {
 			return err
 		}
-		fmt.Fprintln(stdout, strings.TrimSpace(string(url)))
+		stdout.Println(strings.TrimSpace(string(url)))
 		number = filepath.Base(strings.TrimSpace(string(url)))
 	} else {
 		before, err := gh("issue", "view", number, "--json", "title", "--jq", ".title")
 		if err != nil {
 			return err
 		}
-		if _, err := gh("issue", "edit", number, "--title", title, "--body", body.String()); err != nil {
+		if _, err := gh("issue", "edit", number, "--title", title, "--body", body); err != nil {
 			return err
 		}
 		if strings.TrimSpace(string(before)) != title {
@@ -568,4 +588,44 @@ func remind(dueFile string, e env, gh gh, stdout io.Writer) error {
 		}
 	}
 	return nil
+}
+
+// readDue is the lines of the check's due file, or none when it has none.
+func readDue(dueFile string) []string {
+	var due []string
+	if raw, err := os.ReadFile(dueFile); err == nil { //nolint:gosec // the file the caller names
+		for _, line := range strings.Split(string(raw), "\n") {
+			if strings.TrimSpace(line) != "" {
+				due = append(due, line)
+			}
+		}
+	}
+	return due
+}
+
+// rotationIssue is the issue's title, naming what's due and the earliest
+// date, and its body, naming every key.
+func rotationIssue(due []string, runURL string) (title, body string) {
+	var b strings.Builder
+	var kinds, dates []string
+	b.WriteString("The release signing key is due to rotate.\n\n")
+	for _, line := range due {
+		f := append(strings.Split(line, "\t"), "", "", "", "")
+		kind := f[0]
+		if kind == "signing subkey" {
+			kind = "subkey"
+		}
+		kinds = append(kinds, kind)
+		dates = append(dates, f[2])
+		fmt.Fprintf(&b, "- **%s** `%s`: rotate by %s, expires %s\n", f[0], f[1], f[2], f[3])
+	}
+	slices.Sort(kinds)
+	slices.Sort(dates)
+	title = fmt.Sprintf("Rotate the release signing %s (due %s)", strings.Join(slices.Compact(kinds), " and "), dates[0])
+	b.WriteString("\nHow to rotate: the maintainers' runbook, kept with the key. After rotating, commit the new public key to `docs/signing-key.asc` and run **Check release signing**, as [docs/release-signing.md](docs/release-signing.md) says.\n")
+	b.WriteString("\nThis issue closes itself once the nightly's signing key check finds nothing due.")
+	if runURL != "" {
+		b.WriteString(" Latest run: " + runURL)
+	}
+	return title, b.String()
 }

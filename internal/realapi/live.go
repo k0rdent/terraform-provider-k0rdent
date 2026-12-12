@@ -61,7 +61,7 @@ func readLiveConfig(preflight bool) (liveConfig, error) {
 	case c.project != "":
 		c.projectSays = c.project
 	case preflight:
-		c.projectSays = "not chosen yet"
+		c.projectSays = notChosenYet
 	default:
 		return c, fail("no project. Pick one of:\n\n   %s=<id>              build in an existing project\n   TF_VAR_organization_id=<org id>   let the run make its own project and delete it\n\n   'make live-preflight' lists the organizations and projects this credential can see", envVar("PROJECT"))
 	}
@@ -130,7 +130,7 @@ func livePreflight(ctx context.Context, o *output, repo string) error {
 	}
 	o.say("%s", o.bold("k0rdent AI Terraform provider, live preflight"))
 	o.note("endpoint: %s", c.endpoint)
-	o.note("region:   %s", cmp.Or(c.region, "not chosen yet"))
+	o.note("region:   %s", cmp.Or(c.region, notChosenYet))
 	o.note("project:  %s", c.projectSays)
 	o.note("credential: %s", c.credKind)
 	o.note("read-only: this creates nothing")
@@ -217,7 +217,7 @@ func livePreflight(ctx context.Context, o *output, repo string) error {
 	if len(cts) == 0 {
 		o.say("\n   An empty catalog is a PASS for this preflight: the call succeeded and\n   the credential was accepted. It does mean make live has nothing to\n   build a cluster from. See TESTING.md, \"Seed a cluster type\".")
 	}
-	if c.projectSays == "not chosen yet" {
+	if c.projectSays == notChosenYet {
 		o.say("\n%s. Nothing was created. The plan needs a project, so pick\none from the lists above and run it again:\n\n   %s   the run makes its own project\n   %s    or builds in one you have\n", o.bold("PREFLIGHT PASS so far"),
 			o.bold("export TF_VAR_organization_id=<org id>"), o.bold("export TF_VAR_project_id=<project id>"))
 		return nil
@@ -229,7 +229,7 @@ func livePreflight(ctx context.Context, o *output, repo string) error {
 	if err != nil {
 		return err
 	}
-	switch code := l.tf(ctx, l.out(), "plan", "-detailed-exitcode", "-var", "cluster_name="+cmp.Or(os.Getenv("LIVE_CLUSTER"), "tf-live-preflight")); code {
+	switch code := l.tf(ctx, l.out(), "plan", flagDetailedExitcode, "-var", varClusterName+cmp.Or(os.Getenv("LIVE_CLUSTER"), "tf-live-preflight")); code {
 	case 0:
 		o.good("plan succeeded and proposes nothing")
 	case 2:
@@ -301,19 +301,19 @@ func (l *live) tf(ctx context.Context, w io.Writer, args ...string) int {
 
 // cluster runs a command on this run's cluster at its worker count.
 func (l *live) clusterTF(ctx context.Context, w io.Writer, workers string, args ...string) int {
-	return l.tf(ctx, w, append([]string{args[0], "-var", "cluster_name=" + l.cluster, "-var", "worker_nodes=" + workers}, args[1:]...)...)
+	return l.tf(ctx, w, append([]string{args[0], "-var", varClusterName + l.cluster, "-var", varWorkerNodes + workers}, args[1:]...)...)
 }
 
 // withFlags puts -no-color, and -input=false where the command takes it,
 // right after the command's own words: Terraform reads flags only before its
 // arguments, such as an import's address and id.
 func withFlags(args []string) []string {
-	n, flags := 1, []string{"-input=false", "-no-color"}
+	n, flags := 1, []string{flagNoInput, flagNoColor}
 	switch args[0] {
 	case "state":
-		n, flags = 2, []string{"-no-color"}
+		n, flags = 2, []string{flagNoColor}
 	case "output":
-		flags = []string{"-no-color"}
+		flags = []string{flagNoColor}
 	}
 	n = min(n, len(args))
 	return append(append(append([]string{}, args[:n]...), flags...), args[n:]...)
@@ -359,8 +359,18 @@ func (l *live) writeKeptVars() error {
 			fmt.Fprintf(&b, "%s = %q\n", k, v)
 		}
 	}
-	return os.WriteFile(filepath.Join(l.runDir, "kept.tfvars"), []byte(b.String()), 0o600)
+	return os.WriteFile(filepath.Join(l.runDir, keptVarsFile), []byte(b.String()), 0o600)
 }
+
+const (
+	// keptVarsFile holds a kept cluster's variables, under the run directory.
+	keptVarsFile = "kept.tfvars"
+	// notChosenYet is what preflight says for a project not picked yet.
+	notChosenYet = "not chosen yet"
+
+	varClusterName = "cluster_name="
+	varWorkerNodes = "worker_nodes="
+)
 
 var (
 	replaces  = regexp.MustCompile(`must be replaced|forces replacement|destroy and then create`)
@@ -430,9 +440,9 @@ func liveRun(ctx context.Context, o *output, repo string) (err error) {
 		case keep:
 			if l.writeKeptVars() == nil {
 				o.warn("LIVE_KEEP=1, leaving %s in place. Destroy it with:", l.cluster)
-				o.warn("  cd %s && %s destroy -var-file=%s", l.dir, filepath.Base(bin), filepath.Join(runDir, "kept.tfvars"))
+				o.warn("  cd %s && %s destroy -var-file=%s", l.dir, filepath.Base(bin), filepath.Join(runDir, keptVarsFile))
 			} else {
-				o.warn("LIVE_KEEP=1, leaving %s in place, but %s could not be written.", l.cluster, filepath.Join(runDir, "kept.tfvars"))
+				o.warn("LIVE_KEEP=1, leaving %s in place, but %s could not be written.", l.cluster, filepath.Join(runDir, keptVarsFile))
 				o.warn("destroy it with: cd %s && %s destroy -var cluster_name=%s", l.dir, filepath.Base(bin), l.cluster)
 			}
 			l.record("SKIP", "destroy", "LIVE_KEEP=1")
@@ -445,9 +455,9 @@ func liveRun(ctx context.Context, o *output, repo string) (err error) {
 				provider.ResourceName("kubernetes_cluster")+".live", l.outOfState) != 0 {
 				o.warn("could not import %s back into state for the destroy", l.cluster)
 			}
-			args := []string{"destroy", "-auto-approve", "-var", "cluster_name=" + l.cluster}
+			args := []string{"destroy", flagAutoApprove, "-var", varClusterName + l.cluster}
 			if l.workers != "" {
-				args = append(args, "-var", "worker_nodes="+l.workers)
+				args = append(args, "-var", varWorkerNodes+l.workers)
 			}
 			if l.tf(context.WithoutCancel(ctx), io.Discard, args...) == 0 {
 				o.good("destroyed %s", l.cluster)
@@ -483,7 +493,7 @@ func (l *live) lifecycle(ctx context.Context, c liveConfig, bin string, keep boo
 	for _, f := range []string{"terraform.tfstate", "terraform.tfstate.backup"} {
 		_ = os.Remove(filepath.Join(l.dir, f))
 	}
-	_ = os.Remove(filepath.Join(l.runDir, "kept.tfvars"))
+	_ = os.Remove(filepath.Join(l.runDir, keptVarsFile))
 	built, err := newLive(ctx, o, filepath.Dir(filepath.Dir(l.dir)), bin)
 	if err != nil {
 		return err
@@ -507,9 +517,9 @@ func (l *live) lifecycle(ctx context.Context, c liveConfig, bin string, keep boo
 	// the count is read back after the apply. Growing a pool from zero needs
 	// no node reservation, so the scale step can run on a landscape with no
 	// inventory. LIVE_WORKERS=1 or more tests the reservation path instead.
-	args := []string{"apply", "-auto-approve", "-var", "cluster_name=" + l.cluster}
+	args := []string{"apply", flagAutoApprove, "-var", varClusterName + l.cluster}
 	if w := os.Getenv("LIVE_WORKERS"); w != "" {
-		args = append(args, "-var", "worker_nodes="+w)
+		args = append(args, "-var", varWorkerNodes+w)
 	}
 	if l.tf(ctx, o.out, args...) != 0 {
 		return l.failed("apply", "terraform apply failed", "terraform apply failed")
@@ -522,7 +532,7 @@ func (l *live) lifecycle(ctx context.Context, c liveConfig, bin string, keep boo
 
 	o.step("3/8  terraform plan, THE MEASUREMENT")
 	o.say("%s   Everything else is setup. This is the claim: a plan straight after an\n   apply, with the configuration untouched, must report no changes. Exit 0\n   means no changes, 2 means changes, 1 means error.%s", o.dim, o.rset)
-	switch code := l.clusterTF(ctx, o.out, l.workers, "plan", "-detailed-exitcode"); code {
+	switch code := l.clusterTF(ctx, o.out, l.workers, "plan", flagDetailedExitcode); code {
 	case 0:
 		o.good("exit 0, no changes. The round trip held against a real server.")
 		l.record("PASS", "replan", "exit 0, no changes")
@@ -545,11 +555,11 @@ func (l *live) lifecycle(ctx context.Context, c liveConfig, bin string, keep boo
 	}
 	scaled := strconv.Itoa(n + 1)
 	o.note("worker pool %s to %s nodes", l.workers, scaled)
-	code, scaleLog := l.toFile(ctx, "scale.txt", scaled, "apply", "-auto-approve")
+	code, scaleLog := l.toFile(ctx, "scale.txt", scaled, "apply", flagAutoApprove)
 	raw := []byte(readText(scaleLog))
 	switch {
 	case code == 0:
-		if replan := l.clusterTF(ctx, io.Discard, scaled, "plan", "-detailed-exitcode"); replan != 0 {
+		if replan := l.clusterTF(ctx, io.Discard, scaled, "plan", flagDetailedExitcode); replan != 0 {
 			return l.failed("scale", fmt.Sprintf("re-plan after scale exit %d", replan), "the plan after scaling proposes changes (exit %d)", replan)
 		}
 		o.good("scaled, and the plan is still clean")
@@ -598,7 +608,7 @@ func (l *live) lifecycle(ctx context.Context, c liveConfig, bin string, keep boo
 	}
 	l.outOfState = ""
 	o.good("imported, state rebuilt from the platform alone")
-	switch code, plan := l.toFile(ctx, "import-plan.txt", l.workers, "plan", "-detailed-exitcode"); code {
+	switch code, plan := l.toFile(ctx, "import-plan.txt", l.workers, "plan", flagDetailedExitcode); code {
 	case 0:
 		o.good("the plan after import is already clean")
 		l.record("PASS", "import", "re-plan exit 0")
@@ -610,10 +620,10 @@ func (l *live) lifecycle(ctx context.Context, c liveConfig, bin string, keep boo
 		o.note("the plan proposes an in-place update, which is expected: cluster_type moves from")
 		o.note("the platform's resolved reference to the head form the configuration uses. It is an")
 		o.note("in-place update, NOT a replacement. Getting that wrong destroys a running cluster. Full output: %s", plan)
-		if l.clusterTF(ctx, io.Discard, l.workers, "apply", "-auto-approve") != 0 {
+		if l.clusterTF(ctx, io.Discard, l.workers, "apply", flagAutoApprove) != 0 {
 			return l.failed("import", "reconciling apply failed", "the reconciling apply failed")
 		}
-		if replan := l.clusterTF(ctx, io.Discard, l.workers, "plan", "-detailed-exitcode"); replan != 0 {
+		if replan := l.clusterTF(ctx, io.Discard, l.workers, "plan", flagDetailedExitcode); replan != 0 {
 			return l.failed("import", fmt.Sprintf("plan after reconciling exit %d", replan), "the plan after reconciling still proposes changes (exit %d)", replan)
 		}
 		o.good("reconciled, and the plan is clean")
@@ -625,14 +635,14 @@ func (l *live) lifecycle(ctx context.Context, c liveConfig, bin string, keep boo
 	o.step("8/8  terraform destroy")
 	if keep {
 		if l.writeKeptVars() == nil {
-			o.warn("LIVE_KEEP=1, not destroying %s. Its variables are in %s", l.cluster, filepath.Join(l.runDir, "kept.tfvars"))
+			o.warn("LIVE_KEEP=1, not destroying %s. Its variables are in %s", l.cluster, filepath.Join(l.runDir, keptVarsFile))
 		} else {
-			o.warn("LIVE_KEEP=1, not destroying %s, but %s could not be written", l.cluster, filepath.Join(l.runDir, "kept.tfvars"))
+			o.warn("LIVE_KEEP=1, not destroying %s, but %s could not be written", l.cluster, filepath.Join(l.runDir, keptVarsFile))
 		}
 		l.record("SKIP", "destroy", "LIVE_KEEP=1")
 		*destroyed = true
 	} else {
-		if l.clusterTF(ctx, o.out, l.workers, "destroy", "-auto-approve") != 0 {
+		if l.clusterTF(ctx, o.out, l.workers, "destroy", flagAutoApprove) != 0 {
 			return l.failed("destroy", "terraform destroy failed", "terraform destroy failed. %s may still exist on %s", l.cluster, c.host)
 		}
 		o.good("destroyed")
@@ -756,7 +766,7 @@ func (l *live) upgrade(ctx context.Context, up upgradePick) error {
 	if said != "" {
 		o.note("%s", said)
 	}
-	if applied, log := l.toFile(ctx, "upgrade.txt", l.workers, "apply", "-auto-approve"); applied != 0 {
+	if applied, log := l.toFile(ctx, "upgrade.txt", l.workers, "apply", flagAutoApprove); applied != 0 {
 		return l.failed("upgrade", "the upgrade apply failed, see "+log, "the upgrade apply failed. Full output: %s", log)
 	}
 	var trip struct{ Returned string }
@@ -768,7 +778,7 @@ func (l *live) upgrade(ctx context.Context, up upgradePick) error {
 			"the upgrade applied but the platform reports %s, not .../versions/%s", trip.Returned, up.to)
 	}
 	o.good("the platform now reports %s", trip.Returned)
-	if replan := l.clusterTF(ctx, io.Discard, l.workers, "plan", "-detailed-exitcode"); replan != 0 {
+	if replan := l.clusterTF(ctx, io.Discard, l.workers, "plan", flagDetailedExitcode); replan != 0 {
 		return l.failed("upgrade", fmt.Sprintf("re-plan after upgrade exit %d", replan), "the plan after upgrading proposes changes (exit %d)", replan)
 	}
 	o.good("upgraded, and the plan is still clean")
@@ -780,23 +790,24 @@ func (l *live) upgrade(ctx context.Context, up upgradePick) error {
 
 	// With the version pinned, step 3 didn't test the unversioned reference.
 	// Moving to it must plan an in-place update, and plan clean once applied.
+	const headRef = "head-ref"
 	l.vars["cluster_type_version"] = ""
 	code, plan = l.toFile(ctx, "head-plan.txt", l.workers, "plan")
 	switch {
 	case code != 0:
-		return l.failed("head-ref", "plan with the unversioned reference failed, see "+plan, "the plan with the unversioned reference failed. Full output: %s", plan)
+		return l.failed(headRef, "plan with the unversioned reference failed, see "+plan, "the plan with the unversioned reference failed. Full output: %s", plan)
 	case plansReplacement(plan):
-		return l.failed("head-ref", "the unversioned reference plans a REPLACEMENT", "moving to the unversioned reference plans REPLACING the cluster. Full output: %s", plan)
+		return l.failed(headRef, "the unversioned reference plans a REPLACEMENT", "moving to the unversioned reference plans REPLACING the cluster. Full output: %s", plan)
 	}
-	if l.clusterTF(ctx, io.Discard, l.workers, "apply", "-auto-approve") != 0 {
-		return l.failed("head-ref", "apply with the unversioned reference failed", "the apply with the unversioned reference failed")
+	if l.clusterTF(ctx, io.Discard, l.workers, "apply", flagAutoApprove) != 0 {
+		return l.failed(headRef, "apply with the unversioned reference failed", "the apply with the unversioned reference failed")
 	}
-	if replan := l.clusterTF(ctx, io.Discard, l.workers, "plan", "-detailed-exitcode"); replan != 0 {
-		return l.failed("head-ref", fmt.Sprintf("re-plan with the unversioned reference exit %d", replan), "the unversioned reference does not plan clean after its apply (exit %d)", replan)
+	if replan := l.clusterTF(ctx, io.Discard, l.workers, "plan", flagDetailedExitcode); replan != 0 {
+		return l.failed(headRef, fmt.Sprintf("re-plan with the unversioned reference exit %d", replan), "the unversioned reference does not plan clean after its apply (exit %d)", replan)
 	}
 	l.tf(ctx, o.out, "output", "cluster_type_round_trip")
 	o.good("the unversioned reference holds against the platform's pinned answer")
-	l.record("PASS", "head-ref", "in-place to the unversioned reference, re-plan exit 0")
+	l.record("PASS", headRef, "in-place to the unversioned reference, re-plan exit 0")
 	// Import below runs with the version pinned, which is worth covering too.
 	l.vars["cluster_type_version"] = up.to
 	return nil

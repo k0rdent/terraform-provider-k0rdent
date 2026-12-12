@@ -45,30 +45,7 @@ func emptyState(s schema.Schema) tfsdk.State {
 func TestEveryResourceHasAnIdentityItsStateCanFill(t *testing.T) {
 	t.Parallel()
 	for _, rr := range registeredResources(t) {
-		r := rr.resource
-		identity := identitySchemaOf(t, r).IdentitySchema
-		attrs := schemaOf(t, r).Attributes
-		required := 0
-		for name, a := range identity.Attributes {
-			sa, ok := attrs[name]
-			if !ok {
-				t.Errorf("%s: identity attribute %q isn't in the resource's schema", typeName(r), name)
-				continue
-			}
-			if _, ok := sa.(schema.StringAttribute); !ok {
-				t.Errorf("%s: identity attribute %q is a %T in state, and identities here are strings",
-					typeName(r), name, sa)
-			}
-			if a.IsRequiredForImport() {
-				required++
-			}
-			if a.GetDescription() == "" {
-				t.Errorf("%s: identity attribute %q has no description for its page", typeName(r), name)
-			}
-		}
-		if required == 0 {
-			t.Errorf("%s: an identity with nothing required names nothing", typeName(r))
-		}
+		checkIdentityAttributes(t, rr.resource)
 	}
 }
 
@@ -229,5 +206,32 @@ func TestAProjectIdentityWithASlashNamesTheAttribute(t *testing.T) {
 	got := resp.Diagnostics.Errors()[0]
 	if !strings.Contains(got.Detail(), "organization_id") || strings.Contains(got.Detail(), `"/"`) {
 		t.Errorf("the refusal doesn't name organization_id: %s: %s", got.Summary(), got.Detail())
+	}
+}
+
+func checkIdentityAttributes(t *testing.T, r resource.Resource) {
+	t.Helper()
+	identity := identitySchemaOf(t, r).IdentitySchema
+	attrs := schemaOf(t, r).Attributes
+	required := 0
+	for name, a := range identity.Attributes {
+		sa, ok := attrs[name]
+		if !ok {
+			t.Errorf("%s: identity attribute %q isn't in the resource's schema", typeName(r), name)
+			continue
+		}
+		if _, ok := sa.(schema.StringAttribute); !ok {
+			t.Errorf("%s: identity attribute %q is a %T in state, and identities here are strings",
+				typeName(r), name, sa)
+		}
+		if a.IsRequiredForImport() {
+			required++
+		}
+		if a.GetDescription() == "" {
+			t.Errorf("%s: identity attribute %q has no description for its page", typeName(r), name)
+		}
+	}
+	if required == 0 {
+		t.Errorf("%s: an identity with nothing required names nothing", typeName(r))
 	}
 }

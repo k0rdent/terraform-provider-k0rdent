@@ -71,56 +71,73 @@ func TestConformance_Requests(t *testing.T) {
 	for _, op := range spec.operations() {
 		for _, body := range op.requestBodies(spec) {
 			check(t, op.id+" request "+body.name, func(t testing.TB) {
-				srv.reply(http.StatusNoContent, nil)
-				send := body.value
-				args, wantPath, takesBody, params := op.args(t, spec, send)
-				if _, err := op.call(t, srv.client, args); err != nil {
-					t.Fatalf("call: %v", err)
-				}
-				req, sentBytes := srv.last()
-
-				if req.Method != strings.ToUpper(op.verb) {
-					t.Errorf("method = %s, spec says %s", req.Method, strings.ToUpper(op.verb))
-				}
-				if req.URL.EscapedPath() != wantPath {
-					t.Errorf("path = %s, want %s from %s", req.URL.EscapedPath(), wantPath, op.path)
-				}
-				query := req.URL.Query()
-				var gotQuery []string
-				for k := range query {
-					gotQuery = append(gotQuery, k)
-				}
-				if wantQuery := op.paramNames(spec, "query"); !sameSet(gotQuery, wantQuery) {
-					t.Errorf("query names = %v, spec declares %v", sorted(gotQuery), sorted(wantQuery))
-				}
-				for _, q := range op.paramNames(spec, "query") {
-					if want := wireValues(t, params, "form", q); !slices.Equal(query[q], want) {
-						t.Errorf("query %s = %q, want %q, the value set for it", q, query[q], want)
-					}
-				}
-				for _, h := range op.paramNames(spec, "header") {
-					want := strings.Join(wireValues(t, params, "json", h), ",")
-					if got := req.Header.Values(h); !slices.Equal(got, []string{want}) {
-						t.Errorf("header %s = %q, want %q, the value set for it", h, got, want)
-					}
-				}
-
-				if send != nil {
-					if ct := req.Header.Get("Content-Type"); ct != "application/json" {
-						t.Errorf("Content-Type = %q, want application/json", ct)
-					}
-					var sent any
-					if err := decodeJSON(sentBytes, &sent); err != nil {
-						t.Fatalf("body is not JSON: %v: %s", err, sentBytes)
-					}
-					for _, loss := range lost(send, sent, "") {
-						t.Errorf("request body lost %s\nmeant: %s\nsent:  %s", loss, mustJSON(send), sentBytes)
-					}
-				} else if takesBody {
-					t.Errorf("the method takes a body the spec does not declare as JSON")
-				}
+				checkConformanceRequest(t, spec, srv, op, body.value)
 			})
 		}
+	}
+}
+
+func checkConformanceRequest(t testing.TB, spec specDoc, srv *recorder, op operation, send any) {
+	t.Helper()
+	srv.reply(http.StatusNoContent, nil)
+	args, wantPath, takesBody, params := op.args(t, spec, send)
+	if _, err := op.call(t, srv.client, args); err != nil {
+		t.Fatalf("call: %v", err)
+	}
+	req, sentBytes := srv.last()
+
+	if req.Method != strings.ToUpper(op.verb) {
+		t.Errorf("method = %s, spec says %s", req.Method, strings.ToUpper(op.verb))
+	}
+	if req.URL.EscapedPath() != wantPath {
+		t.Errorf("path = %s, want %s from %s", req.URL.EscapedPath(), wantPath, op.path)
+	}
+	checkRequestQuery(t, op.paramNames(spec, "query"), req.URL.Query(), params)
+	checkRequestHeaders(t, op.paramNames(spec, "header"), req.Header, params)
+	checkRequestJSON(t, send, sentBytes, req.Header.Get("Content-Type"), takesBody)
+}
+
+func checkRequestQuery(t testing.TB, names []string, query url.Values, params reflect.Value) {
+	t.Helper()
+	var gotQuery []string
+	for k := range query {
+		gotQuery = append(gotQuery, k)
+	}
+	if !sameSet(gotQuery, names) {
+		t.Errorf("query names = %v, spec declares %v", sorted(gotQuery), sorted(names))
+	}
+	for _, q := range names {
+		if want := wireValues(t, params, "form", q); !slices.Equal(query[q], want) {
+			t.Errorf("query %s = %q, want %q, the value set for it", q, query[q], want)
+		}
+	}
+}
+
+func checkRequestHeaders(t testing.TB, names []string, header http.Header, params reflect.Value) {
+	t.Helper()
+	for _, h := range names {
+		want := strings.Join(wireValues(t, params, "json", h), ",")
+		if got := header.Values(h); !slices.Equal(got, []string{want}) {
+			t.Errorf("header %s = %q, want %q, the value set for it", h, got, want)
+		}
+	}
+}
+
+func checkRequestJSON(t testing.TB, send any, sentBytes []byte, ct string, takesBody bool) {
+	t.Helper()
+	if send != nil {
+		if ct != "application/json" {
+			t.Errorf("Content-Type = %q, want application/json", ct)
+		}
+		var sent any
+		if err := decodeJSON(sentBytes, &sent); err != nil {
+			t.Fatalf("body is not JSON: %v: %s", err, sentBytes)
+		}
+		for _, loss := range lost(send, sent, "") {
+			t.Errorf("request body lost %s\nmeant: %s\nsent:  %s", loss, mustJSON(send), sentBytes)
+		}
+	} else if takesBody {
+		t.Errorf("the method takes a body the spec does not declare as JSON")
 	}
 }
 
@@ -142,40 +159,45 @@ func TestConformance_Responses(t *testing.T) {
 			for _, ex := range bodies(spec, media) {
 				served++
 				check(t, fmt.Sprintf("%s %s %s", op.id, status, ex.name), func(t testing.TB) {
-					code, err := strconv.Atoi(status)
-					if err != nil {
-						t.Fatalf("status %q is not a number, so teach this test the generator's name for it", status)
-					}
-					raw := mustJSON(ex.value)
-					srv.reply(code, raw)
-					args, _, _, _ := op.args(t, spec, op.requestBodies(spec)[0].value)
-					resp, err := op.call(t, srv.client, args)
-					if err != nil {
-						t.Fatalf("parse: %v\nexample: %s", err, raw)
-					}
-					field := resp.Elem().FieldByName("JSON" + status)
-					if !field.IsValid() {
-						t.Fatalf("%s has no JSON%s field", resp.Elem().Type().Name(), status)
-					}
-					if field.IsNil() {
-						t.Fatalf("JSON%s is nil after a %d with a JSON body", status, code)
-					}
-					again, err := json.Marshal(field.Interface())
-					if err != nil {
-						t.Fatalf("re-marshal %s: %v", field.Type(), err)
-					}
-					var got any
-					if err := decodeJSON(again, &got); err != nil {
-						t.Fatalf("re-marshal is not JSON: %v", err)
-					}
-					for _, loss := range lost(ex.value, got, "") {
-						t.Errorf("%s lost %s\nexample:    %s\nre-marshal: %s", field.Type(), loss, raw, again)
-					}
+					checkConformanceResponse(t, spec, srv, op, status, ex.value)
 				})
 			}
 		}
 	}
 	t.Logf("served %d response bodies", served)
+}
+
+func checkConformanceResponse(t testing.TB, spec specDoc, srv *recorder, op operation, status string, value any) {
+	t.Helper()
+	code, err := strconv.Atoi(status)
+	if err != nil {
+		t.Fatalf("status %q is not a number, so teach this test the generator's name for it", status)
+	}
+	raw := mustJSON(value)
+	srv.reply(code, raw)
+	args, _, _, _ := op.args(t, spec, op.requestBodies(spec)[0].value)
+	resp, err := op.call(t, srv.client, args)
+	if err != nil {
+		t.Fatalf("parse: %v\nexample: %s", err, raw)
+	}
+	field := resp.Elem().FieldByName("JSON" + status)
+	if !field.IsValid() {
+		t.Fatalf("%s has no JSON%s field", resp.Elem().Type().Name(), status)
+	}
+	if field.IsNil() {
+		t.Fatalf("JSON%s is nil after a %d with a JSON body", status, code)
+	}
+	again, err := json.Marshal(field.Interface())
+	if err != nil {
+		t.Fatalf("re-marshal %s: %v", field.Type(), err)
+	}
+	var got any
+	if err := decodeJSON(again, &got); err != nil {
+		t.Fatalf("re-marshal is not JSON: %v", err)
+	}
+	for _, loss := range lost(value, got, "") {
+		t.Errorf("%s lost %s\nexample:    %s\nre-marshal: %s", field.Type(), loss, raw, again)
+	}
 }
 
 // check runs fn as a subtest and holds it against knownFailures.
@@ -230,22 +252,7 @@ func (p *probeTB) Fatalf(string, ...any) { p.FailNow() }
 func lost(want, got any, at string) []string {
 	switch w := want.(type) {
 	case map[string]any:
-		g, ok := got.(map[string]any)
-		if !ok {
-			return []string{fmt.Sprintf("%s (object became %v)", orRoot(at), got)}
-		}
-		var out []string
-		for _, k := range sortedKeys(w) {
-			gv, present := g[k]
-			switch {
-			case !present && w[k] == nil:
-			case !present:
-				out = append(out, at+"."+k)
-			default:
-				out = append(out, lost(w[k], gv, at+"."+k)...)
-			}
-		}
-		return out
+		return lostObjectKeys(w, got, at)
 	case []any:
 		g, ok := got.([]any)
 		if !ok || len(g) != len(w) {
@@ -262,6 +269,25 @@ func lost(want, got any, at string) []string {
 		}
 		return nil
 	}
+}
+
+func lostObjectKeys(w map[string]any, got any, at string) []string {
+	g, ok := got.(map[string]any)
+	if !ok {
+		return []string{fmt.Sprintf("%s (object became %v)", orRoot(at), got)}
+	}
+	var out []string
+	for _, k := range sortedKeys(w) {
+		gv, present := g[k]
+		switch {
+		case !present && w[k] == nil:
+		case !present:
+			out = append(out, at+"."+k)
+		default:
+			out = append(out, lost(w[k], gv, at+"."+k)...)
+		}
+	}
+	return out
 }
 
 // sameScalar compares numbers by value and timestamps by instant, since a Go
@@ -501,17 +527,7 @@ func (y synth) instance(v any, depth int) any {
 		return enum[0]
 	}
 	if all, _ := sc["allOf"].([]any); len(all) > 0 {
-		merged := map[string]any{}
-		for _, part := range all {
-			switch v := y.instance(part, depth+1).(type) {
-			case nil: // a part that only adds constraints, like `required`
-			case map[string]any:
-				maps.Copy(merged, v)
-			default: // an allOf that wraps a scalar to annotate it
-				return v
-			}
-		}
-		return merged
+		return y.allOf(all, depth)
 	}
 	for _, key := range []string{"oneOf", "anyOf"} {
 		if branches, _ := sc[key].([]any); len(branches) > 0 {
@@ -522,18 +538,28 @@ func (y synth) instance(v any, depth int) any {
 	if nullable && y.zero {
 		return nil
 	}
+	return y.valueOfType(sc, typ, depth)
+}
+
+func (y synth) allOf(all []any, depth int) any {
+	merged := map[string]any{}
+	for _, part := range all {
+		switch v := y.instance(part, depth+1).(type) {
+		case nil: // a part that only adds constraints, like `required`
+		case map[string]any:
+			maps.Copy(merged, v)
+		default: // an allOf that wraps a scalar to annotate it
+			return v
+		}
+	}
+	return merged
+}
+
+func (y synth) valueOfType(sc node, typ string, depth int) any {
 	format, hasFormat := sampleFormats[fmt.Sprint(sc["format"])]
 	switch {
 	case typ == "object":
-		m := map[string]any{}
-		props := sc.sub("properties")
-		for _, k := range sortedKeys(props) {
-			m[k] = y.instance(props[k], depth+1)
-		}
-		if ap := sc.sub("additionalProperties"); len(props) == 0 && ap != nil && !y.zero {
-			m["key"] = y.instance(ap, depth+1)
-		}
-		return m
+		return y.object(sc, depth)
 	case typ == "array" && y.zero:
 		return []any{}
 	case typ == "array":
@@ -549,16 +575,32 @@ func (y synth) instance(v any, depth int) any {
 		return format
 	case typ == "string" && y.zero:
 		return ""
-	case typ == "string" && sc["pattern"] != nil:
+	case typ == "string":
+		return sampleString(sc)
+	}
+	return nil
+}
+
+func (y synth) object(sc node, depth int) map[string]any {
+	m := map[string]any{}
+	props := sc.sub("properties")
+	for _, k := range sortedKeys(props) {
+		m[k] = y.instance(props[k], depth+1)
+	}
+	if ap := sc.sub("additionalProperties"); len(props) == 0 && ap != nil && !y.zero {
+		m["key"] = y.instance(ap, depth+1)
+	}
+	return m
+}
+
+func sampleString(sc node) string {
+	if sc["pattern"] != nil {
 		if re, err := syntax.Parse(sc["pattern"].(string), syntax.Perl); err == nil {
 			return matching(re)
 		}
-		fallthrough
-	case typ == "string":
-		n, _ := strconv.Atoi(fmt.Sprint(sc["minLength"]))
-		return strings.Repeat("s", max(n, 1))
 	}
-	return nil
+	n, _ := strconv.Atoi(fmt.Sprint(sc["minLength"]))
+	return strings.Repeat("s", max(n, 1))
 }
 
 var sampleFormats = map[string]string{
@@ -652,11 +694,7 @@ func (op operation) args(t testing.TB, s specDoc, body any) (args []reflect.Valu
 			params = v.Elem()
 		default:
 			hasBody = true
-			if body != nil {
-				if err := json.Unmarshal(mustJSON(body), v.Addr().Interface()); err != nil {
-					t.Fatalf("request body does not decode into %s: %v", typ, err)
-				}
-			}
+			decodeRequestBodyArg(t, body, v)
 		}
 		args = append(args, v)
 	}
@@ -664,6 +702,16 @@ func (op operation) args(t testing.TB, s specDoc, body any) (args []reflect.Valu
 		t.Fatalf("%s takes fewer path arguments than %s has", op.method(), op.path)
 	}
 	return args, wantPath, hasBody, params
+}
+
+func decodeRequestBodyArg(t testing.TB, body any, v reflect.Value) {
+	t.Helper()
+	if body == nil {
+		return
+	}
+	if err := json.Unmarshal(mustJSON(body), v.Addr().Interface()); err != nil {
+		t.Fatalf("request body does not decode into %s: %v", v.Type(), err)
+	}
 }
 
 // wireValues is what the Params field the spec's parameter name maps to

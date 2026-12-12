@@ -21,6 +21,8 @@ import (
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent"
 )
 
+const securityGroupKind = "security group"
+
 var (
 	_ resource.Resource                   = (*securityGroupResource)(nil)
 	_ resource.ResourceWithConfigure      = (*securityGroupResource)(nil)
@@ -30,8 +32,6 @@ var (
 	_ resource.ResourceWithValidateConfig = (*securityGroupResource)(nil)
 	_ resource.ResourceWithUpgradeState   = (*securityGroupResource)(nil)
 )
-
-const securityGroupResourceSuffix = "security_group"
 
 func newSecurityGroupResource() resource.Resource { return &securityGroupResource{} }
 
@@ -270,7 +270,7 @@ func (r *securityGroupResource) Schema(ctx context.Context, _ resource.SchemaReq
 			},
 		},
 	}
-	describeReplacement(&resp.Schema, "security group")
+	describeReplacement(&resp.Schema, securityGroupKind)
 }
 
 // ValidateConfig rejects a port range on a protocol that cannot carry one.
@@ -330,10 +330,10 @@ func (r *securityGroupResource) ModifyPlan(ctx context.Context, req resource.Mod
 	// "vpc" specifically: the attribute is populated for every group the
 	// platform owns, and `vpc` is the only owner kind the contract declares.
 	owned := string(k0rdent.SecurityGroupOwnerKindVpc)
-	planTagsAllOwned(ctx, r.meta, "security group", "owner_kind", owned, req, resp)
+	planTagsAllOwned(ctx, r.meta, securityGroupKind, "owner_kind", owned, req, resp)
 	refusePlatformOwned(ctx, "owner_kind", owned,
 		[]string{"display_name", "description", "tags", "ingress", "egress"}, req, resp)
-	refuseOwnedCreate(ctx, r.meta, "security group", ResourceName(securityGroupResourceSuffix), "owner_kind",
+	refuseOwnedCreate(ctx, r.meta, ownedKind{securityGroupKind, ResourceName(securityGroupResourceSuffix), "owner_kind"},
 		func(ctx context.Context, target clusterTarget, id string) (string, string, bool) {
 			got, err := r.meta.Client.GetSecurityGroupWithResponse(ctx, target.region, target.project, id)
 			if err != nil || got.JSON200 == nil || got.JSON200.OwnerKind == nil || string(*got.JSON200.OwnerKind) != owned {
@@ -377,7 +377,7 @@ func (r *securityGroupResource) Create(ctx context.Context, req resource.CreateR
 	}
 	key, err := newCreateKey(plan.ID, true)
 	if err != nil {
-		addCreateKeyError(&resp.Diagnostics, "security group", err)
+		addCreateKeyError(&resp.Diagnostics, securityGroupKind, err)
 		return
 	}
 
@@ -390,7 +390,7 @@ func (r *securityGroupResource) Create(ctx context.Context, req resource.CreateR
 		Rules:       &rules,
 	}
 	create := convergingCreate{
-		key: key, kind: "security group", what: "create the security group",
+		key: key, kind: securityGroupKind, what: "create the security group",
 		resourceName: ResourceName(securityGroupResourceSuffix),
 		importID:     scopedImportID(target),
 		send: func(ctx context.Context) createAnswer {
@@ -538,7 +538,7 @@ func (r *securityGroupResource) Delete(ctx context.Context, req resource.DeleteR
 			}
 			return deleted.HTTPResponse, deleted.Body, nil
 		}
-		if len(r.meta.vpcBindings.leftHolding(t, id)) > 0 {
+		if len(vpcBindingsOf(r.meta).leftHolding(t, id)) > 0 {
 			send = releasedByLeftVPCs(r.meta, t, id, send)
 		}
 		return send
@@ -608,7 +608,7 @@ func (r *securityGroupResource) nameTheHolders(ctx context.Context, target clust
 		detail += "\n\nA `failed` holder is usually a delete the platform couldn't finish. Nothing can " +
 			"detach the group from it: the platform releases the group when it finishes deleting the " +
 			"holder, so report the holder to whoever runs the landscape. " +
-			removedBlockAdvice("security group", ResourceName(securityGroupResourceSuffix))
+			removedBlockAdvice(securityGroupKind, ResourceName(securityGroupResourceSuffix))
 	}
 	diags.AddWarning("What is holding this security group", redactDiagnosticText(detail))
 }
@@ -626,7 +626,7 @@ func (r *securityGroupResource) IdentitySchema(_ context.Context, _ resource.Ide
 }
 
 func (r *securityGroupResource) read(ctx context.Context, target clusterTarget, id string, prior securityGroupModel) (securityGroupModel, bool, diag.Diagnostics) {
-	got, diags := readObject(ctx, "security group", r.reader(target, id))
+	got, diags := readObject(ctx, securityGroupKind, r.reader(target, id))
 	if got == nil {
 		return securityGroupModel{}, false, diags
 	}
@@ -651,7 +651,7 @@ func (r *securityGroupResource) reader(target clusterTarget, id string) stateRea
 }
 
 var securityGroupStates = stateKind[k0rdent.SecurityGroup]{
-	name:     "security group",
+	name:     securityGroupKind,
 	resource: securityGroupResourceSuffix,
 	// The contract answers a repeated delete of a `deleting` group with 204,
 	// not 409. Read on a 409 all the same, so that a platform that refuses

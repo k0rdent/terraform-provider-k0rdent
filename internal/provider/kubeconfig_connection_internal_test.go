@@ -255,18 +255,7 @@ func TestAClusterSettingThatIsNotHandedOverIsNamed(t *testing.T) {
 	} {
 		t.Run(setting, func(t *testing.T) {
 			t.Parallel()
-			got, warnings := parseKubeconfigConnection(strings.Replace(twoContexts, ca, ca+"\n    "+c.line, 1))
-			if got.Host == "" || got.Token == "" || got.ClusterCACertificate == "" {
-				t.Errorf("got %+v, want the connection handed over", got)
-			}
-			if len(warnings) != 1 || !strings.Contains(warnings[0], setting) || !strings.Contains(warnings[0], c.argument) {
-				t.Fatalf("warnings %q, want one naming %s and %s", warnings, setting, c.argument)
-			}
-			for _, leak := range []string{"hunter2", "api.training.invalid"} {
-				if strings.Contains(warnings[0], leak) {
-					t.Errorf("warning quotes %q: %q", leak, warnings[0])
-				}
-			}
+			checkDirectConnectionWarning(t, strings.Replace(twoContexts, ca, ca+"\n    "+c.line, 1), setting, c.argument)
 		})
 	}
 	_, warnings := parseKubeconfigConnection(strings.Replace(twoContexts, ca, ca+"\n    insecure-skip-tls-verify: false", 1))
@@ -289,19 +278,7 @@ func TestARelayedConnectionsWarningsAreTheRelays(t *testing.T) {
 	} {
 		t.Run(setting, func(t *testing.T) {
 			t.Parallel()
-			body := strings.Replace(twoContexts, c.old, c.new, 1)
-			got, warnings := parseKubeconfigConnectionFor(body, true)
-			if got.Host == "" || got.Token == "" {
-				t.Errorf("got %+v, want the connection handed over", got)
-			}
-			if c.want == "" && len(warnings) != 0 || c.want != "" && (len(warnings) != 1 || !strings.Contains(warnings[0], c.want)) {
-				t.Fatalf("warnings %q, want %q", warnings, c.want)
-			}
-			for _, w := range warnings {
-				if strings.Contains(w, "`raw`") || strings.Contains(w, "is null") || strings.Contains(w, "hunter2") {
-					t.Errorf("warning %q points at `raw` or a null attribute, or quotes the proxy", w)
-				}
-			}
+			checkRelayConnectionWarning(t, strings.Replace(twoContexts, c.old, c.new, 1), c.want)
 		})
 	}
 	body := strings.Replace(twoContexts, ca, ca+"\n    tls-server-name: api.training.invalid", 1)
@@ -415,6 +392,38 @@ func TestTheSecretOutputsAreSensitive(t *testing.T) {
 		}
 		if !a.IsComputed() || a.IsOptional() || a.IsRequired() {
 			t.Errorf("%s should be computed only", name)
+		}
+	}
+}
+
+func checkDirectConnectionWarning(t *testing.T, body, setting, argument string) {
+	t.Helper()
+	got, warnings := parseKubeconfigConnection(body)
+	if got.Host == "" || got.Token == "" || got.ClusterCACertificate == "" {
+		t.Errorf("got %+v, want the connection handed over", got)
+	}
+	if len(warnings) != 1 || !strings.Contains(warnings[0], setting) || !strings.Contains(warnings[0], argument) {
+		t.Fatalf("warnings %q, want one naming %s and %s", warnings, setting, argument)
+	}
+	for _, leak := range []string{"hunter2", "api.training.invalid"} {
+		if strings.Contains(warnings[0], leak) {
+			t.Errorf("warning quotes %q: %q", leak, warnings[0])
+		}
+	}
+}
+
+func checkRelayConnectionWarning(t *testing.T, body, want string) {
+	t.Helper()
+	got, warnings := parseKubeconfigConnectionFor(body, true)
+	if got.Host == "" || got.Token == "" {
+		t.Errorf("got %+v, want the connection handed over", got)
+	}
+	if want == "" && len(warnings) != 0 || want != "" && (len(warnings) != 1 || !strings.Contains(warnings[0], want)) {
+		t.Fatalf("warnings %q, want %q", warnings, want)
+	}
+	for _, w := range warnings {
+		if strings.Contains(w, "`raw`") || strings.Contains(w, "is null") || strings.Contains(w, "hunter2") {
+			t.Errorf("warning %q points at `raw` or a null attribute, or quotes the proxy", w)
 		}
 	}
 }

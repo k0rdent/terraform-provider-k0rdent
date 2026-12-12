@@ -3,7 +3,7 @@ package provider
 import (
 	"cmp"
 	"context"
-	"fmt"
+	"errors"
 	"net/http"
 
 	"github.com/hashicorp/terraform-plugin-framework/diag"
@@ -58,7 +58,9 @@ func (r *clusterResource) finishClusterCreate(ctx context.Context, create conver
 	run := create.run
 	adoptOnly := model.AdoptOnly.ValueBool()
 	if adoptOnly {
-		run = create.adoptCluster
+		run = func(ctx context.Context) (createOutcome, createdAs, diag.Diagnostics) {
+			return adoptCluster(ctx, create)
+		}
 	}
 	outcome, made, ds := run(ctx)
 	resp.Diagnostics.Append(ds...)
@@ -141,32 +143,8 @@ func (o *clusterCreateObservation) read(h heldCluster) stateRead[k0rdent.Cluster
 	}
 }
 
-type clusterIdentityError struct {
-	phase, answered, held string
-	// written is what the apply had sent when the read refused, as writtenSoFar says it.
-	written string
-}
-
-func (e *clusterIdentityError) Error() string {
-	if e.held == "" && e.answered == "" {
-		return fmt.Sprintf("the cluster %s returned no UID, and the create's answer named none. %s Plan again", e.phase, e.written)
-	}
-	if e.held == "" {
-		return fmt.Sprintf("the cluster %s returned UID %q without this configuration's create token, and the create's answer named no UID. %s Plan again", e.phase, e.answered, e.written)
-	}
-	if e.answered == "" {
-		return fmt.Sprintf("the cluster %s returned no UID, but state holds %q. %s Plan again", e.phase, e.held, e.written)
-	}
-	return fmt.Sprintf("the cluster %s returned UID %q, but state holds %q. %s Plan again", e.phase, e.answered, e.held, e.written)
-}
-
 func addClusterIdentityError(ctx context.Context, diags *diag.Diagnostics) {
 	diags.AddError("Could not confirm the cluster's identity", writtenSoFar(ctx)+" Plan again.")
-}
-
-func unconfirmedClusterCreate(state clusterModel, uid string) bool {
-	return state.OnCreateTimeout.ValueString() == createTimeoutKeeps && uid != "" &&
-		(state.State.IsNull() || state.State.ValueString() == creatingState)
 }
 
 func (r *clusterResource) clusterCreateReadback(ctx context.Context, h heldCluster, plan clusterModel, f createFacts) (clusterModel, createVerdict) {
@@ -183,4 +161,14 @@ func (r *clusterResource) clusterCreateReadback(ctx context.Context, h heldClust
 	f.found, f.readbackState, f.failure, f.diagnostics = found, m.State.ValueString(), m.failed, ds
 	f.state = cmp.Or(f.readbackState, f.state)
 	return m, decideCreate(f)
+}
+
+// reportClusterIdentityError is resumable's identityError for a cluster.
+func reportClusterIdentityError(ctx context.Context, err error, diags *diag.Diagnostics) bool {
+	var identity *clusterIdentityError
+	if !errors.As(err, &identity) {
+		return false
+	}
+	addClusterIdentityError(ctx, diags)
+	return true
 }

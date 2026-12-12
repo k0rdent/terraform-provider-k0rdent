@@ -125,6 +125,14 @@ var selfServicePermissions = []string{
 	"iam.apikeys.rotate", "iam.profile.read", "iam.profile.update",
 }
 
+// orgPath is the API path of an organization.
+func orgPath(org string) string { return "/v1/regions/global/organizations/" + org }
+
+// invalidStatus answers a status that isn't one of allowed.
+func invalidStatus(w http.ResponseWriter, status, allowed string) {
+	apiError(w, http.StatusUnprocessableEntity, "INVALID_ARGUMENT", "status "+status+" is not one of "+allowed)
+}
+
 func roleExists(id string) bool {
 	return slices.ContainsFunc(fakeRoles, func(r fakeRole) bool { return r.id == id })
 }
@@ -148,7 +156,7 @@ func (s *state) listRoles(w http.ResponseWriter, r *http.Request) {
 			"createdAt":   fixedTime,
 			"updatedAt":   fixedTime,
 			"version":     1,
-			"selfLink":    "/v1/regions/global/organizations/" + org + "/iam/roles/" + role.id,
+			"selfLink":    orgPath(org) + "/iam/roles/" + role.id,
 		})
 	}
 	roleList.serve(w, r, items)
@@ -210,7 +218,7 @@ func (sa *fakeServiceAccount) body(o *objects) map[string]any {
 		"createdAt":             sa.createdAt.Format(time.RFC3339),
 		"updatedAt":             sa.updatedAt.Format(time.RFC3339),
 		"activeCredentialCount": sa.activeCredentials(o, time.Now()),
-		"selfLink":              "/v1/regions/global/organizations/" + sa.org + "/iam/service-accounts/" + sa.id,
+		"selfLink":              orgPath(sa.org) + "/iam/service-accounts/" + sa.id,
 	}
 }
 
@@ -237,7 +245,7 @@ func (c *fakeCredential) body(org string, now time.Time) map[string]any {
 		"expiresAt":        c.expiresAt.Format(time.RFC3339),
 		"createdBy":        "usr-fake-admin",
 		"createdAt":        c.createdAt.Format(time.RFC3339),
-		"selfLink": "/v1/regions/global/organizations/" + org + "/iam/service-accounts/" + c.account +
+		"selfLink": orgPath(org) + "/iam/service-accounts/" + c.account +
 			"/credentials/" + c.id,
 	}
 }
@@ -396,7 +404,7 @@ func (s *state) updateServiceAccount(w http.ResponseWriter, r *http.Request) {
 		apiError(w, http.StatusBadRequest, "INVALID_ARGUMENT", "at least one field must be provided")
 		return
 	case body.Status != nil && *body.Status != "active" && *body.Status != "disabled":
-		apiError(w, http.StatusUnprocessableEntity, "INVALID_ARGUMENT", "status "+*body.Status+" is not one of active, disabled")
+		invalidStatus(w, *body.Status, "active, disabled")
 		return
 	case !accountFields(w, body.DisplayName, body.Description, body.Roles):
 		return
@@ -449,7 +457,7 @@ func (s *state) listServiceAccounts(w http.ResponseWriter, r *http.Request) {
 		apiError(w, http.StatusUnprocessableEntity, "INVALID_ARGUMENT", "scope and scopeId are required")
 		return
 	case status != "" && status != "active" && status != "disabled":
-		apiError(w, http.StatusUnprocessableEntity, "INVALID_ARGUMENT", "status "+status+" is not one of active, disabled")
+		invalidStatus(w, status, "active, disabled")
 		return
 	}
 
@@ -543,7 +551,7 @@ func (s *state) listServiceAccountCredentials(w http.ResponseWriter, r *http.Req
 	}
 	status := q.Get("status")
 	if status != "" && status != "active" && status != "expired" {
-		apiError(w, http.StatusUnprocessableEntity, "INVALID_ARGUMENT", "status "+status+" is not one of active, expired")
+		invalidStatus(w, status, "active, expired")
 		return
 	}
 

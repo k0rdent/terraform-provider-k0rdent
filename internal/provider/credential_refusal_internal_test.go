@@ -78,31 +78,32 @@ func TestAMintFailureSaysItIsAboutTheCredential(t *testing.T) {
 			if err == nil {
 				t.Fatal("the read succeeded despite the mint failing")
 			}
-			for _, raise := range []func(*diag.Diagnostics){
-				func(d *diag.Diagnostics) { addAPIError(d, "create the cluster", nil, nil, err) },
-				func(d *diag.Diagnostics) { addWaitError(d, "Could not create the cluster", err) },
-				func(d *diag.Diagnostics) { addAdvisedError(d, "Could not create the cluster", "Run it again.", err) },
-			} {
+			for _, raise := range mintErrorReporters(err) {
 				var diags diag.Diagnostics
 				raise(&diags)
-				if len(diags) != 1 {
-					t.Fatalf("%d diagnostics, want 1", len(diags))
-				}
-				if got := diags[0].Summary(); got != c.wantSummary {
-					t.Errorf("summary %q, want %q", got, c.wantSummary)
-				}
-				detail := diags[0].Detail()
-				if !strings.Contains(detail, c.wantInDet) {
-					t.Errorf("detail doesn't carry the platform's answer %q:\n%s", c.wantInDet, detail)
-				}
-				if n := strings.Count(detail, "Request id: rid-mint"); n != 1 {
-					t.Errorf("detail names the mint's request id %d times, want once:\n%s", n, detail)
-				}
-				if c.wantNotInDet != "" && strings.Contains(detail, c.wantNotInDet) {
-					t.Errorf("detail blames the credential for a mint that wasn't refused:\n%s", detail)
-				}
+				checkMintRefusal(t, c.wantSummary, c.wantInDet, c.wantNotInDet, diags)
 			}
 		})
+	}
+}
+
+func checkMintRefusal(t *testing.T, wantSummary, wantInDet, wantNotInDet string, diags diag.Diagnostics) {
+	t.Helper()
+	if len(diags) != 1 {
+		t.Fatalf("%d diagnostics, want 1", len(diags))
+	}
+	if got := diags[0].Summary(); got != wantSummary {
+		t.Errorf("summary %q, want %q", got, wantSummary)
+	}
+	detail := diags[0].Detail()
+	if !strings.Contains(detail, wantInDet) {
+		t.Errorf("detail doesn't carry the platform's answer %q:\n%s", wantInDet, detail)
+	}
+	if n := strings.Count(detail, "Request id: rid-mint"); n != 1 {
+		t.Errorf("detail names the mint's request id %d times, want once:\n%s", n, detail)
+	}
+	if wantNotInDet != "" && strings.Contains(detail, wantNotInDet) {
+		t.Errorf("detail blames the credential for a mint that wasn't refused:\n%s", detail)
 	}
 }
 
@@ -206,35 +207,44 @@ func TestA429OnTheTokenRequestNamesTheWaitAndTheNextStep(t *testing.T) {
 			if got := mints.Load(); got != c.wantMints {
 				t.Errorf("%d token requests, want %d", got, c.wantMints)
 			}
-			for _, raise := range []func(*diag.Diagnostics){
-				func(d *diag.Diagnostics) { addAPIError(d, "create the cluster", nil, nil, err) },
-				func(d *diag.Diagnostics) { addWaitError(d, "Could not create the cluster", err) },
-				func(d *diag.Diagnostics) { addAdvisedError(d, "Could not create the cluster", "Run it again.", err) },
-			} {
+			for _, raise := range mintErrorReporters(err) {
 				var diags diag.Diagnostics
 				raise(&diags)
-				if len(diags) != 1 {
-					t.Fatalf("%d diagnostics, want 1", len(diags))
-				}
-				const summary = "Could not create the cluster because the provider couldn't get an access token"
-				if got := diags[0].Summary(); got != summary {
-					t.Errorf("summary %q, want %q", got, summary)
-				}
-				detail := diags[0].Detail()
-				for _, w := range append([]string{"429 Too Many Requests", "rate_limit_exceeded"}, c.want...) {
-					if !strings.Contains(detail, w) {
-						t.Errorf("detail doesn't say %q:\n%s", w, detail)
-					}
-				}
-				for _, w := range c.wantNot {
-					if strings.Contains(detail, w) {
-						t.Errorf("detail says %q:\n%s", w, detail)
-					}
-				}
-				if n := strings.Count(detail, "Request id: rid-mint"); n != 1 || !strings.HasSuffix(detail, "Request id: rid-mint") {
-					t.Errorf("detail names the request id %d times, want once and last:\n%s", n, detail)
-				}
+				checkMintThrottle(t, c.want, c.wantNot, diags)
 			}
 		})
+	}
+}
+
+func checkMintThrottle(t *testing.T, want, wantNot []string, diags diag.Diagnostics) {
+	t.Helper()
+	if len(diags) != 1 {
+		t.Fatalf("%d diagnostics, want 1", len(diags))
+	}
+	const summary = "Could not create the cluster because the provider couldn't get an access token"
+	if got := diags[0].Summary(); got != summary {
+		t.Errorf("summary %q, want %q", got, summary)
+	}
+	detail := diags[0].Detail()
+	for _, w := range append([]string{"429 Too Many Requests", "rate_limit_exceeded"}, want...) {
+		if !strings.Contains(detail, w) {
+			t.Errorf("detail doesn't say %q:\n%s", w, detail)
+		}
+	}
+	for _, w := range wantNot {
+		if strings.Contains(detail, w) {
+			t.Errorf("detail says %q:\n%s", w, detail)
+		}
+	}
+	if n := strings.Count(detail, "Request id: rid-mint"); n != 1 || !strings.HasSuffix(detail, "Request id: rid-mint") {
+		t.Errorf("detail names the request id %d times, want once and last:\n%s", n, detail)
+	}
+}
+
+func mintErrorReporters(err error) []func(*diag.Diagnostics) {
+	return []func(*diag.Diagnostics){
+		func(d *diag.Diagnostics) { addAPIError(d, "create the cluster", nil, nil, err) },
+		func(d *diag.Diagnostics) { addWaitError(d, "Could not create the cluster", err) },
+		func(d *diag.Diagnostics) { addAdvisedError(d, "Could not create the cluster", "Run it again.", err) },
 	}
 }

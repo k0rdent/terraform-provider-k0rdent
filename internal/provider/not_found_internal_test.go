@@ -179,34 +179,39 @@ func TestNetworkReadCountsOnlyTheServicesNotFound(t *testing.T) {
 func TestAwaitDeletedCountsOnlyTheServicesNotFound(t *testing.T) {
 	for _, a := range notFoundAnswers {
 		t.Run(a.name, func(t *testing.T) {
-			read := func(context.Context) (*widget, *http.Response, []byte, error) {
-				h := http.Header{}
-				if a.contentType != "" {
-					h.Set("Content-Type", a.contentType)
-				}
-				return nil, &http.Response{StatusCode: http.StatusNotFound, Status: "404 Not Found", Header: h},
-					[]byte(a.body), nil
-			}
-			err := widgets.awaitDeleted(context.Background(), quickWait, "the widget", read)
-			if a.gone {
-				if err != nil {
-					t.Fatalf("awaitDeleted: %v", err)
-				}
-				return
-			}
-			if err == nil {
-				t.Fatal("a 404 that never reached the service ended the delete wait as done")
-			}
-			if errors.Is(err, errWaitTimeout) {
-				t.Fatalf("the wait ran to its timeout instead of stopping on the first 404: %v", err)
-			}
-			var apiErr *k0rdent.APIError
-			if !errors.As(err, &apiErr) {
-				t.Fatalf("err = %T %v, want a *k0rdent.APIError", err, err)
-			}
-			if got := apiErrorDetail(apiErr); !strings.Contains(got, a.answeredBy) {
-				t.Errorf("the error does not say what answered (want %q): %s", a.answeredBy, got)
-			}
+			checkDeleteWaitOnNotFound(t, a)
 		})
+	}
+}
+
+func checkDeleteWaitOnNotFound(t *testing.T, a notFoundAnswer) {
+	t.Helper()
+	read := func(context.Context) (*widget, *http.Response, []byte, error) {
+		h := http.Header{}
+		if a.contentType != "" {
+			h.Set("Content-Type", a.contentType)
+		}
+		return nil, &http.Response{StatusCode: http.StatusNotFound, Status: "404 Not Found", Header: h},
+			[]byte(a.body), nil
+	}
+	err := widgets.awaitDeleted(context.Background(), quickWait, "the widget", read)
+	if a.gone {
+		if err != nil {
+			t.Fatalf("awaitDeleted: %v", err)
+		}
+		return
+	}
+	if err == nil {
+		t.Fatal("a 404 that never reached the service ended the delete wait as done")
+	}
+	if errors.Is(err, errWaitTimeout) {
+		t.Fatalf("the wait ran to its timeout instead of stopping on the first 404: %v", err)
+	}
+	var apiErr *k0rdent.APIError
+	if !errors.As(err, &apiErr) {
+		t.Fatalf("err = %T %v, want a *k0rdent.APIError", err, err)
+	}
+	if got := apiErrorDetail(apiErr); !strings.Contains(got, a.answeredBy) {
+		t.Errorf("the error does not say what answered (want %q): %s", a.answeredBy, got)
 	}
 }

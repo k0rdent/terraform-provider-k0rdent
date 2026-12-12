@@ -22,11 +22,14 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/setplanmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/stringplanmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/schema/validator"
+	"github.com/hashicorp/terraform-plugin-framework/tfsdk"
 	"github.com/hashicorp/terraform-plugin-framework/types"
 	"github.com/hashicorp/terraform-plugin-log/tflog"
 
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent"
 )
+
+const instanceGroupKind = "instance group"
 
 var (
 	_ resource.Resource                 = (*instanceGroupResource)(nil)
@@ -37,8 +40,6 @@ var (
 	_ resource.ResourceWithUpgradeState = (*instanceGroupResource)(nil)
 	_ resource.ResourceWithMoveState    = (*instanceGroupResource)(nil)
 )
-
-const instanceGroupResourceSuffix = "instance_group"
 
 func newInstanceGroupResource() resource.Resource {
 	return &instanceGroupResource{}
@@ -137,7 +138,7 @@ func (r *instanceGroupResource) Schema(ctx context.Context, _ resource.SchemaReq
 			"region":  regionAttribute(),
 			"project": projectAttribute(),
 			"id":      hardwareIDAttribute("Instance group"),
-			"uid":     uidAttribute("instance group"),
+			"uid":     uidAttribute(instanceGroupKind),
 			"cluster_type": schema.StringAttribute{
 				Required: true,
 				MarkdownDescription: "Reference to the ClusterType version whose node pools describe the hardware " +
@@ -319,7 +320,7 @@ func (r *instanceGroupResource) ModifyPlan(ctx context.Context, req resource.Mod
 	}
 	// After the scope resolves the region, so a cluster type from another
 	// region is refused here rather than by the create.
-	refuseClusterTypeRegionMove(ctx, resp.Plan, &resp.Diagnostics, "instance group")
+	refuseClusterTypeRegionMove(ctx, resp.Plan, &resp.Diagnostics, instanceGroupKind)
 	checkConfiguredKeys(ctx, req, &resp.Diagnostics)
 	planNoUsersWhenLeftOut(ctx, req, resp)
 
@@ -470,7 +471,7 @@ func (r *instanceGroupResource) Create(ctx context.Context, req resource.CreateR
 	// shown to be this one: that's reported with the import command.
 	key, err := newCreateKey(plan.ID, false)
 	if err != nil {
-		addCreateKeyError(&resp.Diagnostics, "instance group", err)
+		addCreateKeyError(&resp.Diagnostics, instanceGroupKind, err)
 		return
 	}
 	writeOnly, _, diags := configuredWriteOnlyKeys(ctx, req.Config)
@@ -501,7 +502,7 @@ func (r *instanceGroupResource) Create(ctx context.Context, req resource.CreateR
 	}
 
 	create := convergingCreate{
-		key: key, kind: "instance group", what: "create the instance group",
+		key: key, kind: instanceGroupKind, what: "create the instance group",
 		resourceName: ResourceName(instanceGroupResourceSuffix),
 		importID:     scopedImportID(target),
 		send: func(ctx context.Context) createAnswer {
@@ -747,7 +748,7 @@ func (r *instanceGroupResource) scaleOnce(ctx context.Context, target clusterTar
 			}
 			var refusal *k0rdent.APIError
 			if !errors.As(k0rdent.CheckResponse(resp, raw), &refusal) {
-				return false, nil, answeredWithout(resp, "instance group")
+				return false, nil, answeredWithout(resp, instanceGroupKind)
 			}
 			switch {
 			case refusal.StatusCode == http.StatusServiceUnavailable:
@@ -769,7 +770,7 @@ func (r *instanceGroupResource) scaleOnce(ctx context.Context, target clusterTar
 					outcome.blocked = string(state)
 					return false, nil, refusal
 				default:
-					return false, nil, unknownStateError("instance group", string(state))
+					return false, nil, unknownStateError(instanceGroupKind, string(state))
 				}
 			default:
 				return false, nil, refusal
@@ -1007,7 +1008,7 @@ func (r *instanceGroupResource) IdentitySchema(_ context.Context, _ resource.Ide
 }
 
 func (r *instanceGroupResource) read(ctx context.Context, target clusterTarget, id string, prior instanceGroupModel) (instanceGroupModel, bool, diag.Diagnostics) {
-	got, diags := readObject(ctx, "instance group", r.reader(target, id))
+	got, diags := readObject(ctx, instanceGroupKind, r.reader(target, id))
 	if got == nil {
 		return instanceGroupModel{}, false, diags
 	}
@@ -1020,7 +1021,7 @@ func (r *instanceGroupResource) read(ctx context.Context, target clusterTarget, 
 		diags.Append(d...)
 	}
 	if !diags.HasError() {
-		out.VPC = holdVPCThroughTeardown(r.meta, target, instanceGroupStates.releasedInputs(*got), out.VPC, prior.VPC)
+		out.VPC = holdVPCThroughTeardown(r.meta, target, releasedInputs(instanceGroupStates, *got), out.VPC, prior.VPC)
 	}
 	if !diags.HasError() && prior.ClusterType.IsNull() {
 		out.ClusterType = importedClusterTypeRef(ctx, r.meta, target.region, out.ClusterType)
@@ -1053,7 +1054,7 @@ func instanceGroupStateFrom(ctx context.Context, g k0rdent.InstanceGroup, prior 
 	}
 	sshAccess, d := sshAccessState(ctx, g.SshAccess, prior.SSHAccess)
 	diags.Append(d...)
-	out.SSHAccess, out.SSHAccessHeld = heldThroughTeardown(instanceGroupStates.releasedInputs(g),
+	out.SSHAccess, out.SSHAccessHeld = heldThroughTeardown(releasedInputs(instanceGroupStates, g),
 		g.SshAccess == nil || len(*g.SshAccess) == 0, sshAccess, prior.SSHAccess)
 	if out.SSHAccessHeld && g.State != nil && *g.State == k0rdent.InstanceGroupStateFailed {
 		diags.AddWarning(
@@ -1127,7 +1128,7 @@ func (r *instanceGroupResource) reader(target clusterTarget, id string) stateRea
 }
 
 var instanceGroupStates = stateKind[k0rdent.InstanceGroup]{
-	name:     "instance group",
+	name:     instanceGroupKind,
 	resource: instanceGroupResourceSuffix,
 	long:     true,
 	// "the group is in `updating` or `deleting` and cannot be deleted yet."
@@ -1197,4 +1198,21 @@ func instanceGroupPoolsFrom(ctx context.Context, m types.Map) (map[string]int64,
 		out[id] = p.Size.ValueInt64()
 	}
 	return out, diags
+}
+
+// refuseExisting is createGuard for an instance group. It has no tags to carry a
+// create token, so it passes on its state alone, since refusing one would block
+// the destroy of a tainted group. A group this state doesn't hold fails at apply
+// instead, by the create's 409, and nothing is deleted first.
+func (r *instanceGroupResource) refuseExisting(ctx context.Context, plan tfsdk.Plan, _ tfsdk.Config, diags *diag.Diagnostics) {
+	found, ok := readPlanned(ctx, r.meta, plan, instanceGroupKind, instanceGroupResourceSuffix, func(target clusterTarget, id string) (string, bool, error) {
+		got, err := r.meta.Client.GetInstanceGroupWithResponse(ctx, target.region, target.project, id, nil)
+		if err != nil || got.JSON200 == nil {
+			return "", false, err
+		}
+		return stateString(got.JSON200.State), true, nil
+	})
+	if ok {
+		found.warnReplacing(diags)
+	}
 }

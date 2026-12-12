@@ -72,11 +72,8 @@ func (d *clusterCandidatesDataSource) Schema(_ context.Context, _ datasource.Sch
 							Computed:            true,
 							MarkdownDescription: "The cluster's exact id.",
 						},
-						"uid": uidDataSourceAttribute("cluster"),
-						"state": schema.StringAttribute{
-							Computed:            true,
-							MarkdownDescription: "Lifecycle state as last read from the platform.",
-						},
+						"uid":   uidDataSourceAttribute("cluster"),
+						"state": readStateAttribute(),
 						"region": schema.StringAttribute{
 							Computed:            true,
 							MarkdownDescription: "The region the cluster was read in.",

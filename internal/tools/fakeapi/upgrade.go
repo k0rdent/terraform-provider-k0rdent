@@ -174,16 +174,16 @@ func outOfBounds(ct fakeClusterType, v fakeVersion, counts map[string]int) strin
 		if !ok {
 			continue
 		}
-		min, max := p.min, p.max
+		lo, hi := p.min, p.max
 		if m, moved := v.poolMin[p.id]; moved {
-			min = &m
+			lo = &m
 		}
 		if m, moved := v.poolMax[p.id]; moved {
-			max = &m
+			hi = &m
 		}
-		if (min != nil && count < int(*min)) || (max != nil && count > int(*max)) {
+		if (lo != nil && count < int(*lo)) || (hi != nil && count > int(*hi)) {
 			return fmt.Sprintf("clusterType %q version %d: node pool %q count %d is outside [%s, %s]",
-				ct.id, v.version, p.id, count, bound(min), bound(max))
+				ct.id, v.version, p.id, count, bound(lo), bound(hi))
 		}
 	}
 	return ""

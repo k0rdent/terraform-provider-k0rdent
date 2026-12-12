@@ -26,6 +26,9 @@ import (
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent"
 )
 
+// networkProvisioning is what the waits for a new network say they wait for.
+const networkProvisioning = "the network to finish provisioning"
+
 var (
 	_ resource.Resource                   = (*networkResource)(nil)
 	_ resource.ResourceWithConfigure      = (*networkResource)(nil)
@@ -35,8 +38,6 @@ var (
 	_ resource.ResourceWithValidateConfig = (*networkResource)(nil)
 	_ resource.ResourceWithUpgradeState   = (*networkResource)(nil)
 )
-
-const networkResourceSuffix = "network"
 
 func newNetworkResource() resource.Resource {
 	return &networkResource{}
@@ -571,7 +572,7 @@ func (r *networkResource) ModifyPlan(ctx context.Context, req resource.ModifyPla
 	modifyScopePlan(ctx, r.meta, req, resp)
 	planTagsAllOwned(ctx, r.meta, "network", "cluster_id", "", req, resp)
 	refusePlatformOwned(ctx, "cluster_id", "", []string{"display_name", "description", "tags"}, req, resp)
-	refuseOwnedCreate(ctx, r.meta, "network", ResourceName(networkResourceSuffix), "cluster_id",
+	refuseOwnedCreate(ctx, r.meta, ownedKind{"network", ResourceName(networkResourceSuffix), "cluster_id"},
 		func(ctx context.Context, target clusterTarget, id string) (string, string, bool) {
 			got, err := r.meta.Client.GetNetworkWithResponse(ctx, target.region, target.project, id)
 			if err != nil || got.JSON200 == nil {
@@ -659,7 +660,7 @@ func (r *networkResource) Create(ctx context.Context, req resource.CreateRequest
 	created, found := createFinish[networkModel]{
 		operation: "createNetwork", target: target,
 		wait: func(ctx context.Context, id string) error {
-			return r.waitForSettled(ctx, target, id, "the network to finish provisioning")
+			return r.waitForSettled(ctx, target, id, networkProvisioning)
 		},
 		read: func(ctx context.Context, id string) (networkModel, bool, diag.Diagnostics) {
 			return r.read(ctx, target, id, plan)
@@ -695,7 +696,7 @@ func (r *networkResource) Update(ctx context.Context, req resource.UpdateRequest
 		return
 	}
 	id := state.ID.ValueString()
-	if r.ops().resume(ctx, target, plan, state, "the network to finish provisioning", req, resp) {
+	if r.ops().resume(ctx, target, plan, state, networkProvisioning, req, resp) {
 		return
 	}
 	ctx, cancel := withTimeout(ctx, plan.Timeouts.Update, r.meta.Wait.Timeout, &resp.Diagnostics)
@@ -742,7 +743,7 @@ func (r *networkResource) Update(ctx context.Context, req resource.UpdateRequest
 	} else if state.State.ValueString() == creatingState {
 		// Imported mid-create with a fabric value to record: nothing to send,
 		// but the create is waited for, as a resume would.
-		if err := r.waitForSettled(ctx, target, id, "the network to finish provisioning"); err != nil {
+		if err := r.waitForSettled(ctx, target, id, networkProvisioning); err != nil {
 			addWaitError(&resp.Diagnostics, "The network did not finish provisioning", err)
 			return
 		}
@@ -886,16 +887,6 @@ type networkView struct {
 	evpn *k0rdent.NetworkEVPN
 	ib   *k0rdent.NetworkInfiniBand
 	nv   *k0rdent.NetworkNVLink
-}
-
-// networkKey is a network's id for listByOffset, or "" for one whose type this
-// provider can't read, which the caller then reports.
-func networkKey(n k0rdent.Network) string {
-	view, err := networkViewOf(n)
-	if err != nil {
-		return ""
-	}
-	return view.id
 }
 
 func networkViewOf(n k0rdent.Network) (networkView, error) {
@@ -1125,4 +1116,28 @@ func networkStateFrom(ctx context.Context, n k0rdent.Network, prior networkModel
 	}
 
 	return out, diags
+}
+
+func listNetworks(ctx context.Context, meta *Meta, target clusterTarget, diags *diag.Diagnostics) ([]k0rdent.Network, bool) {
+	return listByOffset(diags, "networks", networkKey, func(offset, limit int32) (page[k0rdent.Network], error) {
+		got, err := meta.Client.ListNetworksWithResponse(ctx, target.region, target.project,
+			&k0rdent.ListNetworksParams{Offset: &offset, Limit: &limit})
+		if err != nil {
+			return page[k0rdent.Network]{}, err
+		}
+		if got.JSON200 == nil {
+			return page[k0rdent.Network]{}, unreadPage(got.HTTPResponse, got.Body)
+		}
+		return page[k0rdent.Network]{items: got.JSON200.Networks, total: got.JSON200.TotalCount}, nil
+	})
+}
+
+// networkKey is a network's id for listByOffset, or "" for one whose type this
+// provider can't read, which the caller then reports.
+func networkKey(n k0rdent.Network) string {
+	view, err := networkViewOf(n)
+	if err != nil {
+		return ""
+	}
+	return view.id
 }

@@ -7,10 +7,6 @@ import (
 	"io"
 	"net/http"
 
-	"github.com/hashicorp/terraform-plugin-framework/diag"
-	"github.com/hashicorp/terraform-plugin-framework/path"
-	"github.com/hashicorp/terraform-plugin-log/tflog"
-
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent"
 )
 
@@ -110,56 +106,4 @@ func regionMismatchAdvice(apiErr *k0rdent.APIError) string {
 		"nor the project list told the provider which. Read it as `region` from the `%s` data source with "+
 		"`organization_id` set. A project's region never changes, so set `region` to it on this resource, "+
 		"or in the provider block.", project, asked, ResourceName(projectDataSourceSuffix))
-}
-
-type projectRegionAnswer struct {
-	region string
-	known  bool
-}
-
-// projectRegion is the region project is locked to, when the project list
-// shows it in exactly one region. It's false for a project the list doesn't
-// show, one made before regions were required, and one whose id two
-// organizations hold in different regions: the platform decides those.
-func (m *Meta) projectRegion(ctx context.Context, project string) (string, bool) {
-	answer, _ := m.projectRegions.get(project, func() (projectRegionAnswer, bool) {
-		search := project
-		rows, err := readProjects(ctx, m, k0rdent.ListProjectsParams{Search: &search})
-		if err != nil {
-			tflog.Debug(ctx, "could not read the project list for the project's region",
-				map[string]any{"project": project, "error": redactDiagnosticText(err.Error())})
-			return projectRegionAnswer{}, false
-		}
-		answer := projectRegionAnswer{}
-		for _, p := range rows {
-			if deref(p.Id) != project || deref(p.Region) == "" {
-				continue
-			}
-			if answer.known && answer.region != deref(p.Region) {
-				return projectRegionAnswer{}, true
-			}
-			answer = projectRegionAnswer{region: deref(p.Region), known: true}
-		}
-		return answer, true
-	})
-	return answer.region, answer.known
-}
-
-// checkRegionMatchesProject refuses at plan time a create in a region its
-// project isn't in, when the project list says where the project is. Only a
-// create asks: a resource that exists is in its project's region already, or
-// every read of it would have been refused.
-func checkRegionMatchesProject(ctx context.Context, meta *Meta, region, project string, diags *diag.Diagnostics) {
-	if meta == nil || meta.Client == nil || region == "" || project == "" {
-		return
-	}
-	home, ok := meta.projectRegion(ctx, project)
-	if !ok || home == region {
-		return
-	}
-	// Local: decided from the project list, which the platform answered.
-	diags.AddAttributeError(path.Root("region"), "This resource's region isn't its project's",
-		redactDiagnosticText(fmt.Sprintf("Project %q is in region %q, and this resource would be created in "+
-			"%q. A project is locked to one region, and the platform refuses every request for it in another, "+
-			"so set `region` to %q here, or in the provider block.", project, home, region, home)))
 }

@@ -748,7 +748,7 @@ var catalog = []fakeClusterType{
 		status:      "available",
 		version:     3,
 		pools: []fakePool{
-			{id: "control-plane", role: "control-plane", displayName: "Control plane", def: i32(1), min: i32(1), max: i32(1)},
+			controlPlanePool(),
 			{id: "gpu-workers", role: "worker", displayName: "GPU workers", def: i32(2), min: i32(0), max: i32(16)},
 		},
 		// Oldest first, as the contract states, and covering all three
@@ -757,22 +757,22 @@ var catalog = []fakeClusterType{
 			{
 				versionID: "11111111-1111-1111-1111-111111111111", version: 1,
 				displayName: "GPU training v1", description: "First cut.",
-				status: "deprecated", createdAt: "2026-01-04T09:00:00Z", k0sVersion: "v1.34.0+k0s.0",
+				status: "deprecated", createdAt: "2026-01-04T09:00:00Z", k0sVersion: k0s134,
 			},
 			{
 				versionID: "22222222-2222-2222-2222-222222222222", version: 2,
 				displayName: "GPU training v2", description: "Adds the control-plane pool.",
-				status: "available", createdAt: "2026-04-18T09:00:00Z", k0sVersion: "v1.35.1+k0s.0",
+				status: "available", createdAt: "2026-04-18T09:00:00Z", k0sVersion: k0s135,
 			},
 			{
 				versionID: "33333333-3333-3333-3333-333333333333", version: 3,
 				displayName: "GPU training v3", description: "Wider GPU worker bounds, same Kubernetes.",
-				status: "available", createdAt: "2026-08-02T09:00:00Z", k0sVersion: "v1.35.1+k0s.0",
+				status: "available", createdAt: "2026-08-02T09:00:00Z", k0sVersion: k0s135,
 			},
 			{
 				versionID: "44444444-4444-4444-4444-444444444444", version: 4,
 				displayName: "GPU training v4", description: "Not published yet.",
-				status: "draft", createdAt: "2026-09-15T09:00:00Z", k0sVersion: "v1.36.0+k0s.0",
+				status: "draft", createdAt: "2026-09-15T09:00:00Z", k0sVersion: k0s136,
 			},
 		},
 	},
@@ -792,7 +792,7 @@ var catalog = []fakeClusterType{
 			{
 				versionID: "55555555-5555-5555-5555-555555555555", version: 1,
 				displayName: "CPU general v1", description: "The only version.",
-				status: "available", createdAt: "2026-02-11T09:00:00Z", k0sVersion: "v1.34.0+k0s.0",
+				status: "available", createdAt: "2026-02-11T09:00:00Z", k0sVersion: k0s134,
 			},
 		},
 	},
@@ -813,7 +813,7 @@ var catalog = []fakeClusterType{
 			{
 				versionID: "66666666-6666-6666-6666-666666666666", version: 1,
 				displayName: "GPU single pool v1", description: "The only version.",
-				status: "available", createdAt: "2026-02-11T09:00:00Z", k0sVersion: "v1.34.0+k0s.0",
+				status: "available", createdAt: "2026-02-11T09:00:00Z", k0sVersion: k0s134,
 			},
 		},
 	},
@@ -826,35 +826,35 @@ var catalog = []fakeClusterType{
 		status:      "available",
 		version:     5,
 		pools: []fakePool{
-			{id: "control-plane", role: "control-plane", displayName: "Control plane", def: i32(1), min: i32(1), max: i32(1)},
+			controlPlanePool(),
 			{id: "workers", role: "worker", displayName: "Workers", def: i32(2), min: i32(1), max: i32(8)},
 		},
 		versions: []fakeVersion{
 			{
 				versionID: "aaaaaaaa-0000-4000-8000-000000000001", version: 1,
 				displayName: "GPU inference v1", status: "available",
-				createdAt: "2026-03-01T09:00:00Z", k0sVersion: "v1.34.0+k0s.0",
+				createdAt: "2026-03-01T09:00:00Z", k0sVersion: k0s134,
 			},
 			{
 				versionID: "aaaaaaaa-0000-4000-8000-000000000002", version: 2,
 				displayName: "GPU inference v2", description: "At most four workers.", status: "available",
-				createdAt: "2026-04-01T09:00:00Z", k0sVersion: "v1.34.0+k0s.0",
+				createdAt: "2026-04-01T09:00:00Z", k0sVersion: k0s134,
 				poolMax: map[string]int32{"workers": 4},
 			},
 			{
 				versionID: "aaaaaaaa-0000-4000-8000-000000000003", version: 3,
 				displayName: "GPU inference v3", description: "Never published.", status: "draft",
-				createdAt: "2026-05-01T09:00:00Z", k0sVersion: "v1.35.1+k0s.0",
+				createdAt: "2026-05-01T09:00:00Z", k0sVersion: k0s135,
 			},
 			{
 				versionID: "aaaaaaaa-0000-4000-8000-000000000004", version: 4,
 				displayName: "GPU inference v4", status: "available",
-				createdAt: "2026-06-01T09:00:00Z", k0sVersion: "v1.35.1+k0s.0",
+				createdAt: "2026-06-01T09:00:00Z", k0sVersion: k0s135,
 			},
 			{
 				versionID: "aaaaaaaa-0000-4000-8000-000000000005", version: 5,
 				displayName: "GPU inference v5", description: "Its upgrade does not reconcile.", status: "available",
-				createdAt: "2026-07-01T09:00:00Z", k0sVersion: "v1.36.0+k0s.0",
+				createdAt: "2026-07-01T09:00:00Z", k0sVersion: k0s136,
 				upgradeFails: true,
 			},
 		},
@@ -882,7 +882,7 @@ var catalog = []fakeClusterType{
 			{
 				versionID: "ffffffff-0000-4000-8000-000000000001", version: 1,
 				displayName: "GPU preview v1", status: "draft",
-				createdAt: "2026-10-01T09:00:00Z", k0sVersion: "v1.36.0+k0s.0",
+				createdAt: "2026-10-01T09:00:00Z", k0sVersion: k0s136,
 			},
 		},
 	},
@@ -899,6 +899,18 @@ func poolGrowType() fakeClusterType {
 	return ct
 }
 
+// controlPlanePool is the one-node control plane every cluster type has.
+func controlPlanePool() fakePool {
+	return fakePool{id: "control-plane", role: "control-plane", displayName: "Control plane", def: i32(1), min: i32(1), max: i32(1)}
+}
+
+// The k0s versions the catalog's versions run.
+const (
+	k0s134 = "v1.34.0+k0s.0"
+	k0s135 = "v1.35.1+k0s.0"
+	k0s136 = "v1.36.0+k0s.0"
+)
+
 // boundsType builds a ClusterType whose versions differ only in pool bounds,
 // all available, numbered from 1 in the order given. Version n's id is
 // prefix-0000-4000-8000-00000000000n.
@@ -907,7 +919,7 @@ func boundsType(id, prefix, description string, versions ...fakeVersion) fakeClu
 		id: id, displayName: id, description: description, status: "available",
 		version: int32(len(versions)),
 		pools: []fakePool{
-			{id: "control-plane", role: "control-plane", displayName: "Control plane", def: i32(1), min: i32(1), max: i32(1)},
+			controlPlanePool(),
 			{id: "workers", role: "worker", displayName: "Workers", def: i32(2), min: i32(1), max: i32(8)},
 		},
 	}
@@ -916,7 +928,7 @@ func boundsType(id, prefix, description string, versions ...fakeVersion) fakeClu
 		v.versionID = fmt.Sprintf("%s-0000-4000-8000-%012d", prefix, n)
 		v.version, v.status = n, "available"
 		v.displayName = fmt.Sprintf("%s v%d", id, n)
-		v.createdAt, v.k0sVersion = "2026-08-01T09:00:00Z", "v1.35.1+k0s.0"
+		v.createdAt, v.k0sVersion = "2026-08-01T09:00:00Z", k0s135
 		ct.versions = append(ct.versions, v)
 	}
 	return ct
@@ -943,6 +955,14 @@ func findClusterType(id string) (fakeClusterType, bool) {
 	return fakeClusterType{}, false
 }
 
+// contentType is the header naming a body's media type.
+const contentType = "Content-Type"
+
+// noSuchClusterType answers a cluster type the catalog doesn't have.
+func noSuchClusterType(w http.ResponseWriter) {
+	apiError(w, http.StatusNotFound, "NOT_FOUND", "no such cluster type")
+}
+
 // clusterTypePath is the head-scoped reference for a ClusterType.
 //
 // ASSUMPTION: the live API returns a **relative
@@ -953,7 +973,24 @@ func findClusterType(id string) (fakeClusterType, bool) {
 // format "rejects real responses". So the fake never returns an absolute URL,
 // and nothing in the provider's path may validate strictly on `format: uri`.
 func clusterTypePath(region, id string) string {
-	return "/v1/regions/" + region + "/compute/cluster-types/" + id
+	return regionPath(region) + clusterTypesSegment + id
+}
+
+// The segments of a cluster type's path, and of a version's under it.
+const (
+	clusterTypesSegment = "/compute/cluster-types/"
+	versionsSegment     = "/versions/"
+)
+
+// regionPath is the API path of a region.
+func regionPath(region string) string { return "/v1/regions/" + region }
+
+// projectPath is the API path of a project in a region.
+func projectPath(region, project string) string { return regionPath(region) + "/projects/" + project }
+
+// clusterPath is the API path of a cluster.
+func clusterPath(region, project, id string) string {
+	return projectPath(region, project) + "/compute/clusters/" + id
 }
 
 // resolveClusterTypeRef models what the platform does to a `clusterType` on
@@ -983,13 +1020,13 @@ func resolveClusterTypeRef(region, ref string) (string, fakeClusterType, fakeVer
 	}
 	path = strings.TrimSuffix(path, "/")
 
-	prefix := "/v1/regions/" + region + "/compute/cluster-types/"
+	prefix := clusterTypePath(region, "")
 	rest, ok := strings.CutPrefix(path, prefix)
 	if !ok || rest == "" {
 		return "", fakeClusterType{}, fakeVersion{}, false
 	}
 
-	slug, pin, pinned := strings.Cut(rest, "/versions/")
+	slug, pin, pinned := strings.Cut(rest, versionsSegment)
 	ct, found := findClusterType(slug)
 	if !found {
 		return "", fakeClusterType{}, fakeVersion{}, false
@@ -1014,16 +1051,14 @@ func resolveClusterTypeRef(region, ref string) (string, fakeClusterType, fakeVer
 // same values at plan through the same rule (internal/provider's
 // clustertyperef.go), so a form error never reaches the fake either.
 func clusterTypeURIHasForm(path string) bool {
-	const middle = "/compute/cluster-types/"
-	const versions = "/versions/"
 	rest, ok := strings.CutPrefix(path, "/v1/regions/")
 	// The whole value, as sent: an absolute URL fails the prefix, as on the
 	// platform. A query or fragment would be part of an id no type has.
 	if !ok || strings.ContainsAny(rest, "?#") {
 		return false
 	}
-	region, tail, _ := strings.Cut(rest, middle)
-	slug, version, pinned := strings.Cut(tail, versions)
+	region, tail, _ := strings.Cut(rest, clusterTypesSegment)
+	slug, version, pinned := strings.Cut(tail, versionsSegment)
 	if pinned && (version == "" || strings.Contains(version, "/")) {
 		return false
 	}
@@ -1119,7 +1154,7 @@ func (s *state) getClusterType(w http.ResponseWriter, r *http.Request) {
 	}
 	ct, ok := findClusterType(r.PathValue("id"))
 	if !ok {
-		apiError(w, http.StatusNotFound, "NOT_FOUND", "no such cluster type")
+		noSuchClusterType(w)
 		return
 	}
 	v, ok := reportedVersion(ct, includeUnavailable)
@@ -1158,7 +1193,7 @@ func reportedVersion(ct fakeClusterType, includeUnavailable bool) (fakeVersion, 
 func (s *state) listClusterTypeVersions(w http.ResponseWriter, r *http.Request) {
 	ct, ok := findClusterType(r.PathValue("id"))
 	if !ok {
-		apiError(w, http.StatusNotFound, "NOT_FOUND", "no such cluster type")
+		noSuchClusterType(w)
 		return
 	}
 
@@ -1200,7 +1235,7 @@ func (s *state) getClusterTypeVersion(w http.ResponseWriter, r *http.Request) {
 	region := r.PathValue("region")
 	ct, ok := findClusterType(r.PathValue("id"))
 	if !ok {
-		apiError(w, http.StatusNotFound, "NOT_FOUND", "no such cluster type")
+		noSuchClusterType(w)
 		return
 	}
 
@@ -1251,7 +1286,7 @@ func clusterTypeJSON(region string, ct fakeClusterType, version fakeVersion) map
 			"id":          p.id,
 			"role":        p.role,
 			"displayName": p.displayName,
-			"machineType": "/v1/regions/" + region + "/compute/machine-types/fake-" + p.id,
+			"machineType": regionPath(region) + "/compute/machine-types/fake-" + p.id,
 			// networkAttachment and networkSchema are required by the contract
 			// and empty here: the provider reads neither, and inventing a shape
 			// for them would be inventing a contract.
@@ -1266,11 +1301,11 @@ func clusterTypeJSON(region string, ct fakeClusterType, version fakeVersion) map
 		if p.max != nil {
 			pool["nodeCountMax"] = *p.max
 		}
-		if min, ok := version.poolMin[p.id]; ok {
-			pool["nodeCountMin"] = min
+		if lo, ok := version.poolMin[p.id]; ok {
+			pool["nodeCountMin"] = lo
 		}
-		if max, ok := version.poolMax[p.id]; ok {
-			pool["nodeCountMax"] = max
+		if hi, ok := version.poolMax[p.id]; ok {
+			pool["nodeCountMax"] = hi
 		}
 		pools = append(pools, pool)
 	}
@@ -1282,7 +1317,7 @@ func clusterTypeJSON(region string, ct fakeClusterType, version fakeVersion) map
 		"status":      version.status,
 		"version":     version.version,
 		"versionId":   version.versionID,
-		"selfLink":    clusterTypePath(region, ct.id) + "/versions/" + version.versionID,
+		"selfLink":    clusterTypePath(region, ct.id) + versionsSegment + version.versionID,
 		"nodePools":   pools,
 		"k8s": map[string]any{
 			"clusterTemplateName":    "fake-template",
@@ -1301,7 +1336,7 @@ func clusterTypeJSON(region string, ct fakeClusterType, version fakeVersion) map
 // in either of the two pinned forms resolveClusterTypeRef produces.
 func boundVersion(ref string) (fakeClusterType, fakeVersion, bool) {
 	rest := ref[strings.Index(ref, "/cluster-types/")+len("/cluster-types/"):]
-	slug, pin, _ := strings.Cut(rest, "/versions/")
+	slug, pin, _ := strings.Cut(rest, versionsSegment)
 	ct, ok := findClusterType(slug)
 	if !ok {
 		return fakeClusterType{}, fakeVersion{}, false
@@ -1403,7 +1438,7 @@ func (s *state) createCluster(w http.ResponseWriter, r *http.Request) {
 		for _, override := range *body.NodePools {
 			if _, known := pools[override.ID]; !known {
 				apiError(w, http.StatusUnprocessableEntity, "INVALID_ARGUMENT",
-					"no node pool "+override.ID+" on the bound cluster type")
+					fmt.Sprintf("no node pool %s on the bound cluster type", override.ID))
 				return
 			}
 			if override.NodeCount != nil {
@@ -1560,9 +1595,9 @@ func (s *state) updateCluster(w http.ResponseWriter, r *http.Request) {
 	// `deleting`, and a storage raise only from `active`.
 	if body.SecurityGroups != nil {
 		if c.released {
-			msg := "cluster \"" + c.id + "\" has a delete that did not complete; retry the delete"
+			msg := fmt.Sprintf("cluster %q has a delete that did not complete; retry the delete", c.id)
 			if c.state == "deleting" {
-				msg = "cluster \"" + c.id + "\" is being deleted"
+				msg = fmt.Sprintf("cluster %q is being deleted", c.id)
 			}
 			apiError(w, http.StatusConflict, "CONFLICT", msg)
 			return
@@ -1574,7 +1609,7 @@ func (s *state) updateCluster(w http.ResponseWriter, r *http.Request) {
 		}
 		if c.state != "active" && c.state != "failed" {
 			apiError(w, http.StatusConflict, "CONFLICT",
-				"cluster \""+c.id+"\" cannot change its security groups in state \""+c.state+"\"")
+				fmt.Sprintf("cluster %q cannot change its security groups in state %q", c.id, c.state))
 			return
 		}
 		// Asynchronous: 202, and the cluster is `updating` while the
@@ -1587,7 +1622,7 @@ func (s *state) updateCluster(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if c.state == "deleting" {
-		apiError(w, http.StatusConflict, "CONFLICT", "cluster \""+c.id+"\" is being deleted")
+		apiError(w, http.StatusConflict, "CONFLICT", fmt.Sprintf("cluster %q is being deleted", c.id))
 		return
 	}
 	if body.Storage != nil {
@@ -1656,7 +1691,7 @@ func (s *state) scaleCluster(w http.ResponseWriter, r *http.Request) {
 	for _, want := range body.NodePools {
 		current, known := c.pools[want.ID]
 		if !known {
-			apiError(w, http.StatusUnprocessableEntity, "INVALID_ARGUMENT", "no node pool "+want.ID+" on this cluster")
+			apiError(w, http.StatusUnprocessableEntity, "INVALID_ARGUMENT", fmt.Sprintf("no node pool %s on this cluster", want.ID))
 			return
 		}
 		if want.NodeCount == current {
@@ -1959,7 +1994,7 @@ func (s *state) clusterBody(region string, c *cluster, read bool) map[string]any
 		// back with an empty list against a configuration that wrote nothing,
 		// never with the field missing.
 		"securityGroups": clusterGroups(c),
-		"selfLink":       "/v1/regions/" + region + "/projects/" + c.project + "/compute/clusters/" + c.id,
+		"selfLink":       clusterPath(region, c.project, c.id),
 		"uid":            c.uid,
 		"createdAt":      fixedTime,
 		"updatedAt":      fixedTime,
@@ -2146,7 +2181,7 @@ func (s *state) listKubeconfigs(w http.ResponseWriter, r *http.Request) {
 			"status":        "failed",
 			"failureReason": "the fake refused to issue this kubeconfig",
 			"createdAt":     fixedTime,
-			"selfLink":      "/v1/regions/" + r.PathValue("region") + "/projects/" + c.project + "/compute/clusters/" + c.id + "/kubeconfig",
+			"selfLink":      clusterPath(r.PathValue("region"), c.project, c.id) + "/kubeconfig",
 		}})
 	case !c.kubeconfigReady():
 		// The list excludes a `pending` issuance, so it is empty until then.
@@ -2157,7 +2192,7 @@ func (s *state) listKubeconfigs(w http.ResponseWriter, r *http.Request) {
 			"status":    "active",
 			"issuedFor": "cluster-admin",
 			"createdAt": fixedTime,
-			"selfLink":  "/v1/regions/" + r.PathValue("region") + "/projects/" + c.project + "/compute/clusters/" + c.id + "/kubeconfigs/kc-" + c.id,
+			"selfLink":  clusterPath(r.PathValue("region"), c.project, c.id) + "/kubeconfigs/kc-" + c.id,
 		}})
 	}
 }
@@ -2218,7 +2253,7 @@ func (s *state) serveKubeconfig(w http.ResponseWriter, r *http.Request, kid stri
 		return
 	}
 	if body, ok := s.expiringKubeconfig(c); ok {
-		w.Header().Set("Content-Type", "application/yaml")
+		w.Header().Set(contentType, "application/yaml")
 		w.WriteHeader(http.StatusOK)
 		if _, err := io.WriteString(w, body); err != nil {
 			log.Printf("fakeapi: write response: %v", err)
@@ -2229,9 +2264,9 @@ func (s *state) serveKubeconfig(w http.ResponseWriter, r *http.Request, kid stri
 	// Declared `application/yaml`. Served as such so the generated client's
 	// YAML200 field is the one that decodes; a different content type would be a
 	// finding, not something for the fake to paper over.
-	w.Header().Set("Content-Type", "application/yaml")
+	w.Header().Set(contentType, "application/yaml")
 	w.WriteHeader(http.StatusOK)
-	fmt.Fprintf(w, `apiVersion: v1
+	if _, err := fmt.Fprintf(w, `apiVersion: v1
 kind: Config
 # NOT A REAL CREDENTIAL. Served by internal/tools/fakeapi for local
 # verification. It authenticates against nothing.
@@ -2249,7 +2284,9 @@ users:
   - name: fake-admin
     user:
       token: not-a-real-token
-`, c.id, c.id, c.id, c.id, c.id)
+`, c.id, c.id, c.id, c.id, c.id); err != nil {
+		log.Printf("fakeapi: write response: %v", err)
+	}
 }
 
 // ---------------------------------------------------------------------------
@@ -2318,7 +2355,7 @@ func (s *state) createInstanceGroup(w http.ResponseWriter, r *http.Request) {
 		}
 		if !known {
 			apiError(w, http.StatusUnprocessableEntity, "INVALID_ARGUMENT",
-				"no node pool "+p.NodePool+" on the bound cluster type")
+				fmt.Sprintf("no node pool %s on the bound cluster type", p.NodePool))
 			return
 		}
 		sizes[p.NodePool] = p.Size
@@ -2689,7 +2726,7 @@ func (s *state) scaleInstanceGroup(w http.ResponseWriter, r *http.Request) {
 	for _, want := range body.NodePools {
 		desired, known := g.pools[want.NodePool]
 		if !known {
-			apiError(w, http.StatusUnprocessableEntity, "INVALID_ARGUMENT", "no node pool "+want.NodePool+" on this group")
+			apiError(w, http.StatusUnprocessableEntity, "INVALID_ARGUMENT", fmt.Sprintf("no node pool %s on this group", want.NodePool))
 			return
 		}
 		held := g.held[want.NodePool]
@@ -2824,7 +2861,7 @@ func (s *state) groupBody(region string, g *instanceGroup) map[string]any {
 			"nodePool": id, "desiredCount": size,
 			// The machine type the source ClusterType pool binds, the same
 			// URI the cluster type answers.
-			"machineType": "/v1/regions/" + region + "/compute/machine-types/fake-" + id,
+			"machineType": regionPath(region) + "/compute/machine-types/fake-" + id,
 		}
 		// Read live from the reservation, so present in flight too, beside a
 		// desiredCount that is already the new target.
@@ -2850,7 +2887,7 @@ func (s *state) groupBody(region string, g *instanceGroup) map[string]any {
 		"nodePools":      pools,
 		"state":          g.state,
 		"securityGroups": []any{},
-		"selfLink":       "/v1/regions/" + region + "/projects/" + g.project + "/compute/instance-groups/" + g.id,
+		"selfLink":       projectPath(region, g.project) + "/compute/instance-groups/" + g.id,
 		"uid":            g.uid,
 		"createdAt":      fixedTime,
 		"updatedAt":      fixedTime,
@@ -2901,15 +2938,11 @@ func (s *state) groupBody(region string, g *instanceGroup) map[string]any {
 	if g.description != nil {
 		body["description"] = *g.description
 	}
-	if g.released {
-		// The platform soft-deletes the users as it starts the delete, and
-		// dev.4 answered `"sshAccess":[]` from then on (live-shapes-dev4.txt,
-		// section E). Nothing puts them back if the teardown fails.
-		body["sshAccess"] = []any{}
-	} else {
-		// Required since v1.3.0-dev.4: `[]` when the group has none.
-		body["sshAccess"] = []any{}
-	}
+	// Required since v1.3.0-dev.4: `[]` when the group has none. The
+	// platform also soft-deletes the users as it starts the delete, and dev.4
+	// answered `"sshAccess":[]` from then on (live-shapes-dev4.txt, section
+	// E). Nothing puts them back if the teardown fails.
+	body["sshAccess"] = []any{}
 	if !g.released && len(g.sshAccess) > 0 {
 		// The platform answers the users sorted by username, on create, get
 		// and list alike, with each user's credential references in the
@@ -2959,7 +2992,7 @@ func credentialRef(sc scope, key string) string {
 	for i := range id {
 		id[i] = crockford[sum[i]%32]
 	}
-	return "/v1/regions/" + sc.region + "/projects/" + sc.project + "/credentials/mcred-" + string(id)
+	return projectPath(sc.region, sc.project) + "/credentials/mcred-" + string(id)
 }
 
 // sshUsernamePattern is the contract's pattern for `SshUser.username`.
@@ -3101,7 +3134,7 @@ func writeJSON(w http.ResponseWriter, status int, body map[string]any) {
 // writeBody is writeJSON for a body whose field order matters, which a map
 // can't keep.
 func writeBody(w http.ResponseWriter, status int, body any) {
-	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set(contentType, "application/json")
 	w.WriteHeader(status)
 	if err := json.NewEncoder(w).Encode(body); err != nil {
 		log.Printf("fakeapi: write response: %v", err)

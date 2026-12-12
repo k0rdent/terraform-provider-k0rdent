@@ -35,8 +35,6 @@ var (
 	_ resource.ResourceWithUpgradeState = (*subnetResource)(nil)
 )
 
-const subnetResourceSuffix = "subnet"
-
 func newSubnetResource() resource.Resource {
 	return &subnetResource{}
 }
@@ -262,7 +260,7 @@ func (r *subnetResource) ModifyPlan(ctx context.Context, req resource.ModifyPlan
 	defer guardPlan(ctx, r, subnetTenantState, req, resp)
 	modifyScopePlan(ctx, r.meta, req, resp)
 	refusePlatformOwned(ctx, "cluster_id", "", nil, req, resp) // its update sends nothing
-	refuseOwnedCreate(ctx, r.meta, "subnet", ResourceName(subnetResourceSuffix), "cluster_id",
+	refuseOwnedCreate(ctx, r.meta, ownedKind{"subnet", ResourceName(subnetResourceSuffix), "cluster_id"},
 		func(ctx context.Context, target clusterTarget, id string) (string, string, bool) {
 			var network types.String
 			if resp.Plan.GetAttribute(ctx, path.Root("network"), &network).HasError() || network.IsUnknown() {
@@ -556,7 +554,7 @@ func (r *subnetResource) poolIsRoutable(ctx context.Context, region string, ref 
 	if !ok {
 		return false
 	}
-	pool, ok := r.meta.addressPool(ctx, poolRegion, id)
+	pool, ok := addressPool(ctx, r.meta, poolRegion, id)
 	return ok && pool.Routable
 }
 

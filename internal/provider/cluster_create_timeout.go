@@ -10,8 +10,6 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/schema/validator"
 )
 
-const onCreateTimeoutAttribute = "on_create_timeout"
-
 // The two values `on_create_timeout` takes.
 const (
 	createTimeoutTaints = "taint"
@@ -71,4 +69,9 @@ func stoppedCreateWarning(err error) (string, diag.Diagnostic) {
 	}
 	return last, diag.NewWarningDiagnostic(summary, fmt.Sprintf("The create timeout expired with the cluster `%s`. %s If this run must produce a ready cluster, "+
 		"fail it with a `state == \"active\"` postcondition on `%s`.", last, next, ResourceName(clusterResourceSuffix)))
+}
+
+func unconfirmedClusterCreate(state clusterModel, uid string) bool {
+	return state.OnCreateTimeout.ValueString() == createTimeoutKeeps && uid != "" &&
+		(state.State.IsNull() || state.State.ValueString() == creatingState)
 }

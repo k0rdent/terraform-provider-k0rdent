@@ -1,8 +1,14 @@
 package provider
 
 import (
+	"context"
 	"net/http"
 	"time"
+
+	"github.com/hashicorp/terraform-plugin-framework/path"
+	"github.com/hashicorp/terraform-plugin-framework/resource/schema/planmodifier"
+	"github.com/hashicorp/terraform-plugin-framework/resource/schema/stringplanmodifier"
+	"github.com/hashicorp/terraform-plugin-framework/types"
 
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent"
 )
@@ -113,6 +119,33 @@ func classifyRefChange(configured, bound string, state k0rdent.ClusterState) (re
 	return refUpgrade, ""
 }
 
+// clusterTypeVersionGuard is clusterTypeRefReplacement for a cluster: another
+// version of the same ClusterType is never a replacement, since that would destroy
+// the cluster to change its version. Whether it is an upgrade or a refusal needs the
+// version list, so the resource's ModifyPlan decides.
+func clusterTypeVersionGuard() planmodifier.String {
+	const desc = "replaced only when the new reference names a different ClusterType, and " +
+		"another version of the same one is upgraded in place or refused"
+	return stringplanmodifier.RequiresReplaceIf(func(ctx context.Context, req planmodifier.StringRequest, resp *stringplanmodifier.RequiresReplaceIfFuncResponse) {
+		if isAdoptOnly(ctx, req.Config) {
+			return
+		}
+		clusterTypeRefRequiresReplace(ctx, req, resp)
+		if resp.RequiresReplace {
+			// The binding the platform reported, as planVersionChange and the apply
+			// compare with, so the three agree on another version.
+			bound := req.StateValue.ValueString()
+			var resolved types.String
+			req.State.GetAttribute(ctx, path.Root("cluster_type_resolved"), &resolved)
+			if r := resolved.ValueString(); r != "" {
+				bound = r
+			}
+			change, _ := classifyRefChange(req.ConfigValue.ValueString(), bound, "")
+			resp.RequiresReplace = change == refReplace
+		}
+	}, desc, desc)
+}
+
 // upgradeRefusal says why a cluster in state cannot start an upgrade, or "" when
 // it can. A busy cluster can: the upgrade waits for it to settle first.
 func upgradeRefusal(state k0rdent.ClusterState) string {
@@ -135,50 +168,6 @@ func scaleMayRetry(refusal *k0rdent.APIError, state func() (k0rdent.ClusterState
 	}
 	now, ok := state()
 	return ok && now == k0rdent.ClusterStateActive
-}
-
-// deleteStep is what a destroy does once the platform has refused the delete
-// with a 409 and the cluster has been read again.
-type deleteStep int
-
-const (
-	// deleteUnrecognised is a state the contract does not name.
-	deleteUnrecognised deleteStep = iota
-	// deleteWaits is a delete already running, which the destroy waits for.
-	deleteWaits
-	// deleteAsksAgain is a cluster that has settled since the refusal.
-	deleteAsksAgain
-	// deleteCancelsFirst is an operation in flight. The platform deletes a
-	// cluster only from `active` or `failed`, and its 409 names cancelCluster
-	// as the remedy.
-	deleteCancelsFirst
-	// deleteGivesUp is an operation in flight after one was already
-	// cancelled, so the refusal is the answer.
-	deleteGivesUp
-	// deleteAwaitsOperation is an operation in flight that the destroy was
-	// told to wait for, with `on_destroy_busy = "wait"`, rather than cancel.
-	deleteAwaitsOperation
-)
-
-// cancelled says whether this destroy has cancelled an operation already, and
-// onBusy is what `on_destroy_busy` asks of an operation in flight.
-func afterRefusedDelete(state k0rdent.ClusterState, cancelled bool, onBusy string) deleteStep {
-	switch state {
-	case k0rdent.ClusterStateDeleting, k0rdent.ClusterStateDeleted:
-		return deleteWaits
-	case k0rdent.ClusterStateActive, k0rdent.ClusterStateFailed:
-		return deleteAsksAgain
-	case k0rdent.ClusterStateCreating, k0rdent.ClusterStateUpdating:
-		switch {
-		case onBusy == destroyWaits:
-			return deleteAwaitsOperation
-		case cancelled:
-			return deleteGivesUp
-		}
-		return deleteCancelsFirst
-	default:
-		return deleteUnrecognised
-	}
 }
 
 // cancellable says whether a cluster in state is running an operation a cancel
