@@ -102,6 +102,7 @@ func assertCreateOutcome(t *testing.T, c *cliRun, name, state string, tainted bo
 }
 
 func TestAccCluster_KeptCreateCannotConfirmReadiness(t *testing.T) {
+	fakeOnly(t, "it edits the fake's post-create readbacks")
 	t.Parallel()
 	for _, tc := range []struct {
 		name, fault string

@@ -200,7 +200,7 @@ func quietEnviron() []string {
 func writeFile(t *testing.T, path, body string) {
 	t.Helper()
 	if strings.HasSuffix(path, ".tf") {
-		skipOnFakeMarker(t, "the configuration", body)
+		skipOnFakeMarker(t, realAPI, "the configuration", body)
 	}
 	if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
 		t.Fatal(err)

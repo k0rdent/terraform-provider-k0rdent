@@ -2,6 +2,8 @@ package main
 
 import (
 	"bytes"
+	"crypto/sha256"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -54,6 +56,10 @@ paths:
     post:
       operationId: addPoolPrefix
       x-visibility: internal
+    head:
+      operationId: describePoolPrefix
+      description: |
+        **Visibility:** ` + "`public`" + ` (x-visibility)
 webhooks:
   delivery:
     post:
@@ -103,6 +109,9 @@ func TestVisibilityFromStructure(t *testing.T) {
   "deliverWebhookEvent": [
    "internal"
   ],
+  "describePoolPrefix": [
+   "public"
+  ],
   "listAddressPools": [
    "public"
   ],
@@ -127,6 +136,10 @@ func TestVisibilityFromStructure(t *testing.T) {
    "method": "DELETE",
    "path": "/v1/pools/{id}"
   },
+  "describePoolPrefix": {
+   "method": "HEAD",
+   "path": "/v1/pools/{id}/prefixes"
+  },
   "listAddressPools": {
    "method": "GET",
    "path": "/v1/pools"
@@ -146,7 +159,7 @@ func TestVisibilityFromStructure(t *testing.T) {
  },
  "source": {
   "releaseTag": "v9.9.9",
-  "sha256": "` + sha(t, contract) + `"
+  "sha256": "` + fmt.Sprintf("%x", sha256.Sum256([]byte(contract))) + `"
  }
 }
 `
@@ -154,7 +167,7 @@ func TestVisibilityFromStructure(t *testing.T) {
 		t.Errorf("wrote\n%s\nwant\n%s", got, want)
 	}
 	for _, line := range []string{
-		"operations: 7, routed: 7",
+		"operations: 8, routed: 8",
 		"no method and path found: deliverWebhookEvent\n",
 		"no visibility declared: replaceAddressPool\n",
 		`updateAddressPool: x-visibility says ["internal"], its description says ["public"]`,
@@ -165,11 +178,58 @@ func TestVisibilityFromStructure(t *testing.T) {
 	}
 }
 
-func sha(t *testing.T, s string) string {
-	t.Helper()
-	v, err := parse([]byte(s))
+func TestVisibilityLinkedInputs(t *testing.T) {
+	t.Parallel()
+	dir, upstream := t.TempDir(), t.TempDir()
+	for name, content := range map[string]string{"openapi.yaml": contract, "SOURCE.json": `{"releaseTag":"v9.9.9"}`} {
+		target := filepath.Join(upstream, name)
+		if err := os.WriteFile(target, []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(target, filepath.Join(dir, name)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var report bytes.Buffer
+	if err := run(filepath.Join(dir, "openapi.yaml"), filepath.Join(dir, "visibility.json"), &report); err != nil {
+		t.Fatal(err)
+	}
+	root, err := os.OpenRoot(dir)
 	if err != nil {
 		t.Fatal(err)
 	}
-	return v.Source.SHA256
+	defer func() { _ = root.Close() }()
+	output, err := root.ReadFile("visibility.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Contains(output, []byte(`"releaseTag": "v9.9.9"`)) || !strings.Contains(report.String(), "operations: 8, routed: 8") {
+		t.Errorf("linked inputs produced %s\n%s", report.String(), output)
+	}
+}
+
+func TestVisibilityRefusesUnreadableSourceMetadata(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	spec := filepath.Join(dir, "openapi.yaml")
+	if err := os.WriteFile(spec, []byte(contract), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(filepath.Join(dir, "SOURCE.json"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	out := filepath.Join(dir, "visibility.json")
+	if err := os.WriteFile(out, []byte("keep\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := run(spec, out, &bytes.Buffer{}); err == nil {
+		t.Fatal("run accepted a directory named SOURCE.json")
+	}
+	got, err := os.ReadFile(out) //nolint:gosec // the test's own file
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(got) != "keep\n" {
+		t.Fatalf("unreadable source metadata changed the output to %q", got)
+	}
 }

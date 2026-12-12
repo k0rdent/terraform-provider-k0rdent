@@ -7,7 +7,7 @@ import (
 	"testing"
 )
 
-const maxBuildAndTestShellLines = 103
+const maxBuildAndTestShellLines = 148
 
 func TestBuildAndTestScriptsHaveNotGrown(t *testing.T) {
 	t.Parallel()

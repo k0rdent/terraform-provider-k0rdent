@@ -30,6 +30,16 @@ func TestUntilStopsOnCancellation(t *testing.T) {
 	}
 }
 
+func TestRetryStopsAfterSuccess(t *testing.T) {
+	var attempts []int
+	if !Retry(t.Context(), 3, 0, func(attempt int) (bool, time.Duration) {
+		attempts = append(attempts, attempt)
+		return attempt == 2, 0
+	}) || len(attempts) != 2 || attempts[0] != 1 || attempts[1] != 2 {
+		t.Fatalf("attempts = %v, want success after [1 2]", attempts)
+	}
+}
+
 func TestRetryKeepsTheAttemptLimit(t *testing.T) {
 	var attempts []int
 	if Retry(t.Context(), 3, 0, func(attempt int) (bool, time.Duration) {

@@ -68,15 +68,40 @@ func isPullRequestCheckoutMerge(dir, commit string) (bool, error) {
 	if os.Getenv("GITHUB_EVENT_NAME") != "pull_request" || os.Getenv("GITHUB_SHA") != commit {
 		return false, nil
 	}
-	parents, err := git(dir, "rev-list", "--parents", "-n", "1", commit)
+	parents, err := commitParents(dir, commit)
 	if err != nil {
 		return false, err
 	}
-	return len(strings.Fields(parents)) > 2, nil
+	return len(parents) > 1, nil
+}
+
+func commitParents(dir, commit string) ([]string, error) {
+	line, err := git(dir, "rev-list", "--parents", "-n", "1", commit)
+	_, parents, _ := strings.Cut(line, " ")
+	return strings.Fields(parents), err
 }
 
 func reportCommit(dir, commit string, out *cliout.Writer) (bool, error) {
-	files, err := git(dir, "diff-tree", "--no-commit-id", "--name-only", "-r", "-z", "--first-parent", "-m", commit)
+	parents, err := commitParents(dir, commit)
+	if err != nil {
+		return false, err
+	}
+	args := []string{"diff-tree", "--no-commit-id", "--name-only", "-r", "-z"}
+	switch len(parents) {
+	case 2:
+		merged, mergeErr := git(dir, "merge-tree", "--write-tree", "--no-messages", parents[0], parents[1])
+		if mergeErr != nil && strings.TrimSpace(merged) == "" {
+			return false, mergeErr
+		}
+		args = append(args, strings.Fields(merged)[0], commit)
+	case 1:
+		args = append(args, commit)
+	case 0:
+		args = append(args, "--root", commit)
+	default:
+		args = append(args, "--cc", commit)
+	}
+	files, err := git(dir, args...)
 	if err != nil {
 		return false, err
 	}
@@ -113,12 +138,18 @@ func splitFiles(files string) (goldens, code []string) {
 func git(dir string, args ...string) (string, error) {
 	cmd := exec.Command("git", args...) //nolint:gosec // arguments never go through a shell
 	cmd.Dir = dir
+	for _, entry := range os.Environ() {
+		name, _, _ := strings.Cut(entry, "=")
+		if name != "GIT_DIR" && name != "GIT_WORK_TREE" && name != "GIT_INDEX_FILE" {
+			cmd.Env = append(cmd.Env, entry)
+		}
+	}
 	data, err := cmd.Output()
 	if err != nil {
 		if exit, ok := err.(*exec.ExitError); ok {
-			return "", fmt.Errorf("git %s: %s", args[0], strings.TrimSpace(string(exit.Stderr)))
+			return string(data), fmt.Errorf("git %s: %s", args[0], strings.TrimSpace(string(exit.Stderr)))
 		}
-		return "", fmt.Errorf("git %s: %w", args[0], err)
+		return string(data), fmt.Errorf("git %s: %w", args[0], err)
 	}
 	return string(data), nil
 }

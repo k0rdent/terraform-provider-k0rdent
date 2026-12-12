@@ -226,6 +226,32 @@ func TestAccTestingMatrix_PlanAfterAnImportStepFollowsNoImport(t *testing.T) {
 	}
 }
 
+func TestInventoryHelperAllowsMatrixFinish(t *testing.T) {
+	t.Setenv("K0RDENT_TEST_UNREAD_INVENTORY", "")
+	file := filepath.Join(t.TempDir(), "record.jsonl")
+	old := matrixFile
+	matrixFile = file
+	defer func() { matrixFile = old }()
+	t.Run("inventory helper", func(t *testing.T) {
+		t.Cleanup(func() {
+			if t.Skipped() {
+				t.Error("the child-only inventory helper must return without skipping")
+			}
+		})
+		TestUnreadInventoryCleanupScenario(t)
+	})
+	if err := testmatrix.Finish(file, true); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := os.ReadFile(file)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(raw), `"cell":"finished"`) {
+		t.Fatalf("matrix has no finished marker after the child-only helper returned: %s", raw)
+	}
+}
+
 // A test here skips only through skipTest, or a version check through
 // recordedVersionCheck, so a run where one skipped never passes for the
 // whole suite in the testing matrix's record.

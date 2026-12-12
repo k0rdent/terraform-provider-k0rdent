@@ -20,7 +20,18 @@ type signatureCommit struct {
 }
 
 func verifySignatures(dir, revisions, repo string, query gh, out, errOut *cliout.Writer) int {
-	cmd := exec.Command("git", "log", "-z", "--format=%H%x00%an%x00%s", "--end-of-options", revisions)
+	from, to, ok := strings.Cut(revisions, "..")
+	if !ok || from == "" || to == "" || strings.HasPrefix(to, ".") || strings.Contains(to, "..") {
+		errOut.Printf("signatures: invalid revision range %q\n", revisions)
+		return 2
+	}
+	path, err := exec.LookPath("git")
+	if err != nil {
+		errOut.Printf("signatures: find git: %v\n", err)
+		return 2
+	}
+	commitRange := from + "^{commit}.." + to + "^{commit}"
+	cmd := &exec.Cmd{Path: path, Args: []string{"git", "log", "-z", "--format=%H%x00%an%x00%s", "--end-of-options", commitRange, "--"}}
 	cmd.Dir = dir
 	raw, err := cmd.Output()
 	if err != nil {

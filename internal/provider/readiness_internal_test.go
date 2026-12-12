@@ -218,7 +218,7 @@ func testClusterMeta(t *testing.T, endpoint string, timeout time.Duration) *Meta
 		t.Fatalf("new test client: %v", err)
 	}
 	return &Meta{
-		Client: client, Region: "test", Project: "test",
+		Client: client, Endpoint: endpoint, Region: "test", Project: "test",
 		Wait: waitConfig{Timeout: timeout, Interval: time.Microsecond},
 	}
 }

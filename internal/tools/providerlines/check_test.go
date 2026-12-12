@@ -108,6 +108,109 @@ func TestRewriteComparisonCatchesAFunctionMovedIntoSDK(t *testing.T) {
 	}
 }
 
+func TestRewriteComparisonUsesDeclarationIdentityForMoves(t *testing.T) {
+	t.Parallel()
+	baseline := fstest.MapFS{
+		"internal/provider/resource_widgets.go": {
+			Data: []byte("package provider\nfunc Read() int { return 1 }\n"),
+		},
+		"docs/resources/widgets.md": {Data: []byte("widgets")},
+	}
+	changed := fstest.MapFS{
+		"internal/provider/resource_widgets.go": {
+			Data: []byte("package provider\nfunc Read() int { return 2 }\n"),
+		},
+		"internal/provider/widget_helper_test.go": {
+			Data: []byte("package provider\nfunc expectedWidgetCount() int { return 1 }\n"),
+		},
+		"docs/resources/widgets.md": baseline["docs/resources/widgets.md"],
+	}
+	var out bytes.Buffer
+	if err := checkRewrite(&out, baseline, changed); err != nil {
+		t.Fatalf("an unrelated helper was confused with the changed Read method: %v\n%s", err, out.String())
+	}
+
+	moved := fstest.MapFS{
+		"internal/provider/resource_widgets.go": {Data: []byte("package provider\n")},
+		"internal/provider/widget_helper_test.go": {
+			Data: []byte("package provider\nfunc Read() int { return 1 }\n"),
+		},
+		"docs/resources/widgets.md": baseline["docs/resources/widgets.md"],
+	}
+	if err := checkRewrite(&out, baseline, moved); err == nil {
+		t.Fatal("an unchanged Read method moved into a test file was not reported")
+	}
+}
+
+func TestMovesAcrossBuildTargets(t *testing.T) {
+	t.Parallel()
+	const linux = "internal/provider/resource_widgets_linux.go"
+	const darwin = "internal/provider/resource_widgets_darwin.go"
+	const helper = "internal/provider/config.go"
+	const docs = "docs/resources/widgets.md"
+	base := fstest.MapFS{
+		linux:  {Data: []byte("package provider\nfunc Read() int { return 1 }\n")},
+		darwin: {Data: []byte("package provider\nfunc Read() int { return 2 }\n")},
+		docs:   {Data: []byte("widgets")},
+	}
+	candidate := fstest.MapFS{
+		helper: {Data: append([]byte("//go:build linux\n\n"), base[linux].Data...)},
+		darwin: base[darwin],
+		docs:   base[docs],
+	}
+	var out bytes.Buffer
+	if err := checkRewrite(&out, base, candidate); err == nil ||
+		!strings.Contains(out.String(), linux+":Read") || !strings.Contains(out.String(), helper+":Read") {
+		t.Fatalf("the Darwin declaration masked the Linux move: %v\n%s", err, &out)
+	}
+}
+
+func TestRewriteComparisonCatchesAMovedVariable(t *testing.T) {
+	t.Parallel()
+	baseline := fstest.MapFS{
+		"internal/provider/resource_widgets.go": {
+			Data: []byte("package provider\nfunc Create() {}\nvar widgetCache = map[string]string{\"cached\": \"widget\"}\n"),
+		},
+		"docs/resources/widgets.md": {Data: []byte("widgets")},
+	}
+	candidate := fstest.MapFS{
+		"internal/provider/resource_widgets.go": {Data: []byte("package provider\nfunc Create() {}\n")},
+		"internal/provider/config.go": {
+			Data: []byte("package provider\nvar widgetCache = map[string]string{\"cached\": \"widget\"}\n"),
+		},
+		"docs/resources/widgets.md": baseline["docs/resources/widgets.md"],
+	}
+	var out bytes.Buffer
+	if err := checkRewrite(&out, baseline, candidate); err == nil {
+		t.Fatalf("a counted variable moved into a support file was not reported:\n%s", out.String())
+	}
+}
+
+func TestRewriteComparisonCatchesMovedMultiNameVariable(t *testing.T) {
+	t.Parallel()
+	const resource = "internal/provider/resource_widgets.go"
+	const support = "internal/provider/config.go"
+	const actions = "package provider\nfunc Create() {}\n"
+	const cache = "var widgetKey, widgetValue = \"cached\", \"widget\"\n"
+	baseline := fstest.MapFS{
+		resource: {Data: []byte(actions + cache)},
+	}
+	candidate := fstest.MapFS{
+		resource: {Data: []byte(actions)},
+		support:  {Data: []byte("package provider\n" + cache)},
+	}
+	var out bytes.Buffer
+	err := checkRewrite(&out, baseline, candidate)
+	if err == nil || !strings.Contains(err.Error(), "moved to uncounted Go files") {
+		t.Fatalf("wanted a move failure, got %v\n%s", err, out.String())
+	}
+	for _, path := range []string{resource, support} {
+		if label := path + ":var.widgetKey,widgetValue"; !strings.Contains(out.String(), label) {
+			t.Errorf("move report omitted %q\n%s", label, out.String())
+		}
+	}
+}
+
 func TestRewriteComparisonReportsInPlaceReclassification(t *testing.T) {
 	t.Parallel()
 	const resource = "internal/provider/resource_widgets.go"

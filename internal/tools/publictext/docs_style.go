@@ -8,6 +8,8 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/yuin/goldmark"
 	"github.com/yuin/goldmark/ast"
@@ -203,10 +205,14 @@ func scanDocsParagraph(node ast.Node, source []byte, skippedLines int, found map
 	}
 	start := node.Lines().At(0).Start
 	line := skippedLines + bytes.Count(source[:start], []byte{'\n'}) + 1
-	prose := docsProse(node, source)
+	prose := mappedDocsProse(node, source, skippedLines)
 	for _, rule := range docsStyleRules {
-		for range rule.rx.FindAllStringIndex(prose, -1) {
-			found[rule.name] = append(found[rule.name], line)
+		for _, match := range rule.rx.FindAllStringIndex(prose.text, -1) {
+			matchLine := line
+			if match[0] < len(prose.lines) {
+				matchLine = prose.lines[match[0]]
+			}
+			found[rule.name] = append(found[rule.name], matchLine)
 		}
 	}
 	if node.Parent().Kind() == ast.KindListItem && docsBoldLabel(node.FirstChild(), source) {
@@ -227,33 +233,83 @@ func docsBody(page []byte) ([]byte, int) {
 	return normalized[start:], bytes.Count(normalized[:start], []byte{'\n'})
 }
 
-func docsProse(node ast.Node, source []byte) string {
-	var prose strings.Builder
-	appendDocsProse(&prose, node, source)
-	decoded := docsEntity.ReplaceAllStringFunc(prose.String(), func(entity string) string {
-		value := html.UnescapeString(entity)
-		if entity == value {
-			return entity
-		}
-		return strings.ReplaceAll(value, ";", " ")
-	})
-	return strings.Join(strings.Fields(decoded), " ")
+type docsProseText struct {
+	text  string
+	lines []int
 }
 
-func appendDocsProse(prose *strings.Builder, node ast.Node, source []byte) {
+func (p *docsProseText) write(text string, lines []int) {
+	p.text += text
+	p.lines = append(p.lines, lines...)
+}
+
+func (p *docsProseText) writeAtLine(text string, line int) {
+	p.text += text
+	for range len(text) {
+		p.lines = append(p.lines, line)
+	}
+}
+
+func docsProse(node ast.Node, source []byte) string {
+	return mappedDocsProse(node, source, 0).text
+}
+
+func mappedDocsProse(node ast.Node, source []byte, skippedLines int) docsProseText {
+	var raw docsProseText
+	line := skippedLines + 1
+	if node.Type() == ast.TypeBlock && node.Lines().Len() > 0 {
+		start := node.Lines().At(0).Start
+		line += bytes.Count(source[:start], []byte{'\n'})
+	}
+	appendDocsProse(&raw, node, source, skippedLines, line)
+
+	var decoded docsProseText
+	last := 0
+	for _, match := range docsEntity.FindAllStringIndex(raw.text, -1) {
+		decoded.write(raw.text[last:match[0]], raw.lines[last:match[0]])
+		decoded.writeAtLine(html.UnescapeString(raw.text[match[0]:match[1]]), raw.lines[match[0]])
+		last = match[1]
+	}
+	decoded.write(raw.text[last:], raw.lines[last:])
+
+	var prose docsProseText
+	for i := 0; i < len(decoded.text); {
+		r, size := utf8.DecodeRuneInString(decoded.text[i:])
+		if unicode.IsSpace(r) {
+			i += size
+			continue
+		}
+		start := i
+		for i < len(decoded.text) {
+			r, size = utf8.DecodeRuneInString(decoded.text[i:])
+			if unicode.IsSpace(r) {
+				break
+			}
+			i += size
+		}
+		if prose.text != "" {
+			prose.writeAtLine(" ", decoded.lines[start])
+		}
+		prose.write(decoded.text[start:i], decoded.lines[start:i])
+	}
+	return prose
+}
+
+func appendDocsProse(prose *docsProseText, node ast.Node, source []byte, skippedLines, line int) {
 	switch part := node.(type) {
 	case *ast.CodeSpan, *ast.AutoLink, *ast.Image:
-		prose.WriteByte(' ')
+		prose.writeAtLine(" ", line)
 	case *ast.Text:
-		prose.Write(part.Segment.Value(source))
+		line = skippedLines + bytes.Count(source[:part.Segment.Start], []byte{'\n'}) + 1
+		prose.writeAtLine(string(part.Segment.Value(source)), line)
 		if part.SoftLineBreak() || part.HardLineBreak() {
-			prose.WriteByte(' ')
+			prose.writeAtLine(" ", line)
 		}
 	case *ast.String:
-		prose.Write(part.Value)
+		prose.writeAtLine(string(part.Value), line)
 	default:
 		for child := node.FirstChild(); child != nil; child = child.NextSibling() {
-			appendDocsProse(prose, child, source)
+			appendDocsProse(prose, child, source, skippedLines, line)
 		}
 	}
 }

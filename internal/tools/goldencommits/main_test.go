@@ -113,6 +113,118 @@ func TestGoldenCommitsSkipsPullRequestCheckoutMerge(t *testing.T) {
 	}
 }
 
+func TestGoldenCommitsHandlesRootCommit(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name       string
+		files      []string
+		wantStatus int
+	}{
+		{name: "code only", files: []string{"main.go"}},
+		{name: "mixed", files: []string{goldenDir + "create.golden", "internal/provider/cluster.go"}, wantStatus: 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			repo := t.TempDir()
+			repoGit(t, repo, "init", "-q")
+			commitFiles(t, repo, "root", tc.files...)
+			var out, stderr bytes.Buffer
+			if status := run(repo, []string{"HEAD"}, &out, &stderr); status != tc.wantStatus {
+				t.Fatalf("exit = %d, want %d\nstdout: %s\nstderr: %s", status, tc.wantStatus, &out, &stderr)
+			}
+		})
+	}
+}
+
+func TestGoldenCommitsChecksOnlyMergeResolutions(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name       string
+		conflict   bool
+		wantStatus int
+	}{
+		{name: "clean merge of separate commits"},
+		{name: "merge resolution mixes code and golden", conflict: true, wantStatus: 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			repo := t.TempDir()
+			repoGit(t, repo, "init", "-q")
+			base := commitFiles(t, repo, "base", "main.go")
+			if !tc.conflict {
+				writeFixtureFile(t, repo, "internal/provider/cluster.go", "package p\n// side\n// middle\n// main\n")
+				commitFiles(t, repo, "code seed")
+				writeFixtureFile(t, repo, goldenDir+"create.golden", "side\nmiddle\nmain\n")
+				commitFiles(t, repo, "golden seed")
+			}
+			main := strings.TrimSpace(repoGit(t, repo, "branch", "--show-current"))
+			repoGit(t, repo, "checkout", "-qb", "side")
+			if tc.conflict {
+				commitFiles(t, repo, "side resolution", "main.go")
+			} else {
+				replaceFixtureFile(t, repo, "internal/provider/cluster.go", "// side", "// side one")
+				commitFiles(t, repo, "side code one")
+				replaceFixtureFile(t, repo, goldenDir+"create.golden", "side", "side one")
+				commitFiles(t, repo, "side golden one")
+			}
+			repoGit(t, repo, "checkout", "-q", main)
+			if tc.conflict {
+				commitFiles(t, repo, "main resolution", "main.go")
+			} else {
+				replaceFixtureFile(t, repo, "internal/provider/cluster.go", "// main", "// main one")
+				commitFiles(t, repo, "main code one")
+				replaceFixtureFile(t, repo, goldenDir+"create.golden", "main", "main one")
+				commitFiles(t, repo, "main golden one")
+			}
+			mergeOut, err := git(repo, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+				"-c", "core.hooksPath=/dev/null", "merge", "--no-ff", "--no-edit", "--no-gpg-sign", "side")
+			if err != nil && !tc.conflict {
+				t.Fatalf("clean merge failed: %v\n%s", err, mergeOut)
+			}
+			if tc.conflict {
+				if err == nil {
+					t.Fatal("conflicting branches merged cleanly")
+				}
+				commitFiles(t, repo, "mixed resolution", "main.go", goldenDir+"create.golden", "internal/provider/cluster.go")
+			} else if err != nil {
+				t.Fatal(err)
+			}
+			var out, stderr bytes.Buffer
+			if status := run(repo, []string{base + "..HEAD"}, &out, &stderr); status != tc.wantStatus {
+				t.Fatalf("exit = %d, want %d\nstdout: %s\nstderr: %s", status, tc.wantStatus, &out, &stderr)
+			}
+		})
+	}
+}
+
+func TestGoldenOctopus(t *testing.T) {
+	t.Parallel()
+	repo := t.TempDir()
+	repoGit(t, repo, "init", "-q", "-b", "main")
+	base := commitFiles(t, repo, "base", "main.go")
+	repoGit(t, repo, "checkout", "-qb", "golden", base)
+	commitFiles(t, repo, "golden alone", goldenDir+"create.golden")
+	repoGit(t, repo, "checkout", "-qb", "code", base)
+	commitFiles(t, repo, "provider change alone", "internal/provider/cluster.go")
+	repoGit(t, repo, "checkout", "-q", "main")
+	commitFiles(t, repo, "main change", "README.md")
+	repoGit(t, repo, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+		"-c", "core.hooksPath=/dev/null", "merge", "--no-gpg-sign", "--no-edit", "golden", "code")
+	if parents := strings.Fields(repoGit(t, repo, "rev-list", "--parents", "-n", "1", "HEAD")); len(parents) != 4 {
+		t.Fatalf("merge has parents %v, want three", parents[1:])
+	}
+	var out, stderr bytes.Buffer
+	if status := run(repo, []string{base + "..HEAD"}, &out, &stderr); status != 0 {
+		t.Fatalf("clean octopus merge exited %d\n%s%s", status, &out, &stderr)
+	}
+	writeFixtureFile(t, repo, goldenDir+"resolution.golden", "merge-only change\n")
+	writeFixtureFile(t, repo, "internal/provider/resolution.go", "package provider\n")
+	repoGit(t, repo, "add", ".")
+	repoGit(t, repo, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+		"-c", "core.hooksPath=/dev/null", "commit", "--no-gpg-sign", "--amend", "--no-edit")
+	if status := run(repo, []string{base + "..HEAD"}, &out, &stderr); status != 1 {
+		t.Fatalf("octopus merge with mixed edits exited %d, want 1\n%s%s", status, &out, &stderr)
+	}
+}
+
 func TestGoldenCommitsRecognizesQuotedPaths(t *testing.T) {
 	t.Parallel()
 	repo := t.TempDir()
@@ -126,6 +238,27 @@ func TestGoldenCommitsRecognizesQuotedPaths(t *testing.T) {
 	if result != 1 || !strings.Contains(stderr.String(), golden) || !strings.Contains(stderr.String(), code) {
 		t.Fatalf("mixed non-ASCII filenames must be refused, got exit %d\n%s\n%s", result, &out, &stderr)
 	}
+}
+
+func writeFixtureFile(t *testing.T, repo, name, body string) {
+	t.Helper()
+	path := filepath.Join(repo, name)
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func replaceFixtureFile(t *testing.T, repo, name, old, replacement string) {
+	t.Helper()
+	path := filepath.Join(repo, name)
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeFixtureFile(t, repo, name, strings.Replace(string(raw), old, replacement, 1))
 }
 
 func commitFiles(t *testing.T, repo, message string, files ...string) string {

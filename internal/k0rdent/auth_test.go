@@ -609,34 +609,48 @@ func TestRedactDiagnosticMintedTokenRegistration(t *testing.T) {
 
 func TestAuthTransport_HonoursContextWhileWaitingForAMint(t *testing.T) {
 	holding := make(chan struct{})
+	release := make(chan struct{})
 	var firstMint sync.Once
 	cache := newTokenCache(
 		NewServiceAccountCredential("id", "secret", nil),
 		DefaultRefreshSkew,
-		func(ctx context.Context, _ MintTokenJSONBody) (*MintTokenResult, error) {
+		func(context.Context, MintTokenJSONBody) (*MintTokenResult, error) {
 			firstMint.Do(func() { close(holding) })
-			<-ctx.Done() // hold the gate until the first caller gives up
-			return nil, ctx.Err()
+			<-release
+			return mintedTokenFixture(900), nil
 		})
 
-	holdCtx, releaseHold := context.WithTimeout(t.Context(), 5*time.Second)
-	defer releaseHold()
-	done := make(chan struct{})
+	firstDone := make(chan error, 1)
 	go func() {
-		defer close(done)
-		_, _ = cache.get(holdCtx)
+		_, err := cache.get(t.Context())
+		firstDone <- err
 	}()
 	select {
 	case <-holding:
-	case <-holdCtx.Done():
+	case <-time.After(time.Second):
+		close(release)
 		t.Fatal("the first caller did not reach the mint")
 	}
 
 	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Millisecond)
 	defer cancel()
-	_, err := cache.get(ctx)
-	releaseHold()
-	<-done
+	secondDone := make(chan error, 1)
+	go func() {
+		_, err := cache.get(ctx)
+		secondDone <- err
+	}()
+	var err error
+	select {
+	case err = <-secondDone:
+	case <-time.After(500 * time.Millisecond):
+		close(release)
+		<-firstDone
+		t.Fatal("the second caller stayed blocked after its context expired")
+	}
+	close(release)
+	if firstErr := <-firstDone; firstErr != nil {
+		t.Fatalf("the first caller failed: %v", firstErr)
+	}
 
 	if !errors.Is(err, context.DeadlineExceeded) {
 		t.Errorf("get = %v, want context.DeadlineExceeded -- a waiter must not block past its context", err)

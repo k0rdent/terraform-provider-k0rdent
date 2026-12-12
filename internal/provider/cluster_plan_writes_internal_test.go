@@ -4,6 +4,7 @@ import (
 	"context"
 	"go/ast"
 	"go/constant"
+	"go/parser"
 	"go/token"
 	"go/types"
 	"slices"
@@ -66,6 +67,50 @@ func TestTheClusterPlanCannotReplaceOnAnUpgradeRoute(t *testing.T) {
 	}
 	for _, problem := range clusterPlanReplacementWrites(t, checkedProvider(t), replacing) {
 		t.Error(problem)
+	}
+}
+
+func TestClusterPlanWriteGuardRejectsReassignedAttribute(t *testing.T) {
+	for name, reassignment := range map[string]string{
+		"plain assignment":        `name = "id"`,
+		"mixed short declaration": `name, other := "id", 1; _ = other`,
+		"compound assignment":     `name += "-suffix"`,
+		"existing range binding":  `for _, name = range []string{"id"} {}`,
+		"parenthesized target":    `(name) = "id"`,
+		"address alias":           `alias := &name; *alias = "id"`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			fset := token.NewFileSet()
+			file, err := parser.ParseFile(fset, "fixture.go", `package fixture
+func use(string) {}
+func f() {
+	name := "node_count"
+	`+reassignment+`
+	use(name)
+}`, 0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			info := destroyRuleTypeInfo()
+			pkg, err := new(types.Config).Check("fixture", fset, []*ast.File{file}, info)
+			if err != nil {
+				t.Fatal(err)
+			}
+			c := checkedPackage{fset: fset, files: []*ast.File{file}, info: info, pkg: pkg}
+			var call *ast.CallExpr
+			ast.Inspect(file, func(n ast.Node) bool {
+				if candidate, ok := n.(*ast.CallExpr); ok {
+					call = candidate
+				}
+				return true
+			})
+			if call == nil {
+				t.Fatal("the fixture has no attribute use")
+			}
+			if names, ok := attributeNames(info, localDefinitions(c), call.Args[0]); ok {
+				t.Fatalf("a reassigned attribute resolved to its initial value %v", names)
+			}
+		})
 	}
 }
 
@@ -661,7 +706,8 @@ func writesPlan(info *types.Info, lhs ast.Expr) bool {
 }
 
 // localDefinitions maps each variable to the expression it was defined from: a
-// `:=` or `var` right-hand side, or the range statement that binds it.
+// `:=` or `var` right-hand side, or the range statement that binds it. A later
+// plain assignment clears the definition so path resolution fails closed.
 func localDefinitions(c checkedPackage) map[types.Object]ast.Node {
 	defs := map[types.Object]ast.Node{}
 	for _, file := range c.files {
@@ -682,10 +728,25 @@ func recordDefinition(info *types.Info, defs map[types.Object]ast.Node, n ast.No
 		defineFromValues(info, defs, n)
 	case *ast.RangeStmt:
 		defineFromRange(info, defs, n)
+	case *ast.UnaryExpr:
+		if n.Op == token.AND {
+			forgetDefinition(info, defs, n.X)
+		}
+	}
+}
+
+func forgetDefinition(info *types.Info, defs map[types.Object]ast.Node, target ast.Expr) {
+	if id, ok := ast.Unparen(target).(*ast.Ident); ok {
+		if _, known := defs[info.Uses[id]]; known {
+			defs[info.Uses[id]] = nil
+		}
 	}
 }
 
 func defineFromAssignment(info *types.Info, defs map[types.Object]ast.Node, n *ast.AssignStmt) {
+	for _, lhs := range n.Lhs {
+		forgetDefinition(info, defs, lhs)
+	}
 	if n.Tok != token.DEFINE || len(n.Lhs) != len(n.Rhs) {
 		return
 	}
@@ -706,8 +767,14 @@ func defineFromValues(info *types.Info, defs map[types.Object]ast.Node, n *ast.V
 
 func defineFromRange(info *types.Info, defs map[types.Object]ast.Node, n *ast.RangeStmt) {
 	for _, e := range []ast.Expr{n.Key, n.Value} {
-		if id, ok := e.(*ast.Ident); ok && info.Defs[id] != nil {
+		id, ok := e.(*ast.Ident)
+		if !ok {
+			continue
+		}
+		if info.Defs[id] != nil {
 			defs[info.Defs[id]] = n
+		} else if _, known := defs[info.Uses[id]]; known {
+			defs[info.Uses[id]] = nil
 		}
 	}
 }

@@ -75,17 +75,14 @@ func checkPagerWalk(t *testing.T, p pager, rows []any) {
 	}
 }
 
-// An empty list is `[]`, never `null`, except where the route leaves the key
-// out altogether, and a count rides beside the rows only where declared.
-func TestAnEmptyListIsAnEmptyArrayOrNoKey(t *testing.T) {
+// An empty list is `[]`, never `null` or omitted, and a count rides beside
+// the rows only where declared.
+func TestAnEmptyListIsAnEmptyArray(t *testing.T) {
 	for name, p := range everyList {
 		t.Run(name, func(t *testing.T) {
 			_, out := servePage(t, p, nil, "")
-			raw, has := out[p.key]
-			switch {
-			case p.omitEmpty && has:
-				t.Errorf("%s = %s, want the key left out", p.key, raw)
-			case !p.omitEmpty && string(raw) != "[]":
+			raw := out[p.key]
+			if string(raw) != "[]" {
 				t.Errorf("%s = %s, want []", p.key, raw)
 			}
 			if _, has := out[p.count]; p.count != "" && !has {

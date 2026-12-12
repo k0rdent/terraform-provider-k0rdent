@@ -4,7 +4,7 @@ The acceptance suite and local demo share a fixture launcher. It binds the serve
 
 The launcher builds an executable before starting the server, so signals and process handles refer to the server itself. An owned child watches standard input for closure. The pipe closes even when the launching process is killed, times out, or panics. The detached mode uses its own process group and needs files for output that remain available when the launcher exits.
 
-Startup probes TCP because an HTTP request would appear in the request audit. The separate ownership check returns HTTP 204 once the expected fixture is ready. The shutdown endpoint returns HTTP 202 when it accepts the owner's request. The fixture client returns zero for an unreachable listener, including when it prints `000` and exits unsuccessfully. The owner token goes through standard input so it stays out of process arguments.
+Startup probes TCP because an HTTP request would appear in the request audit. The separate ownership check returns HTTP 204 once the expected fixture is ready. It returns zero with no error only after confirming a direct TCP refusal. The shutdown endpoint returns HTTP 202 when it accepts the owner's request. An empty shutdown reply is provisional, and cleanup waits for a confirmed refusal before removing the run files. Owner requests connect directly to loopback with proxy routing disabled. The owner token goes through standard input so it stays out of process arguments.
 
 ## Public operation audit
 

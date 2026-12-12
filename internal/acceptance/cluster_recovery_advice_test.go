@@ -69,6 +69,7 @@ func TestAccCluster_BusyClusterDestroyAdvice(t *testing.T) {
 }
 
 func TestAccCluster_DestroyOfGoneClusterSucceeds(t *testing.T) {
+	fakeOnly(t, "it edits the fake's cancel response and counts its requests")
 	t.Parallel()
 	for _, mode := range []string{"gone-before-delete", "cancel-404"} {
 		t.Run(mode, func(t *testing.T) {

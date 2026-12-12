@@ -6,6 +6,7 @@ go:S1186	internal/k0rdent/cluster/template/route.go	RouteSubnetCIDR.routeDestina
 go:S1186	internal/k0rdent/cluster/template/route.go	RouteSubnetGateway.routeNextHop	false-positive	Empty method marks the type as a member of a closed interface, standard Go.
 go:S1186	internal/k0rdent/cluster/template/route.go	UnknownRouteChoice.routeDestination	false-positive	Empty method marks the type as a member of a closed interface, standard Go.
 go:S1186	internal/k0rdent/cluster/template/route.go	UnknownRouteChoice.routeNextHop	false-positive	Empty method marks the type as a member of a closed interface, standard Go.
+go:S1192	internal/realapi/check.go	passed	accepted	Each failure branch names a different problem and ends with the same pointer to the logs. A constant for a format string adds indirection without making the output clearer.
 go:S3776	internal/k0rdent/fake/churn.go	churnObject	existing	present on main when the gate began
 go:S3776	internal/k0rdent/fake/guard.go	runSecrets.mintWith	accepted	the scope is now set where the credential matches; the remaining points are the grant_type switch with one case per grant, which reads plainly.
 go:S3776	internal/k0rdent/fake/main.go	objects.advance	existing	present on main when the gate began
@@ -15,7 +16,6 @@ go:S3776	internal/k0rdent/fake/main.go	state.updateCluster	existing	present on m
 go:S3776	internal/k0rdent/fake/serviceaccounts.go	state.createServiceAccount	existing	present on main when the gate began
 go:S3776	internal/k0rdent/spec/spectest/transport.go	CheckedTransport	accepted	The transport finds the route, validates the request, sends it and validates the response in order. The returned function accounts for most of the nesting. Every error path closes the body as RoundTripper requires.
 go:S3776	internal/provider/credential_gate.go	walkSchemaAttributes	existing	present on main when the gate began
-go:S3776	internal/provider/instance_group_ssh_access.go	checkConfiguredKeys	existing	present on main when the gate began
 go:S3776	internal/provider/ssh_key_fingerprints.go	holdPlatformFingerprints	existing	present on main when the gate began
 go:S3776	internal/realapi/check.go	checkRun	existing	present on main when the gate began
 go:S3776	internal/realapi/hardware.go	hwRun.preflight	existing	present on main when the gate began
@@ -25,7 +25,13 @@ go:S3776	internal/realapi/inventory.go	inventoryList.rows	existing	present on ma
 go:S3776	internal/realapi/live.go	live.lifecycle	existing	present on main when the gate began
 go:S3776	internal/realapi/record.go	readPathLists	existing	present on main when the gate began
 go:S3776	internal/realapi/storage.go	storageRun	existing	present on main when the gate began
-go:S3776	internal/tools/commentratchet/density.go	readAggregateBaselines	accepted	A flat switch reads the baseline and validates the fields for each case.
+go:S3776	internal/tools/bench/budget.go	results.checkCoverage	accepted	The completeness check walks every size, then every phase, and returns the first gap it finds. The points come from that nesting.
+go:S3776	internal/tools/bench/config.go	generate	accepted	The function writes the benchmark estate's HCL block by block. The points come from flat loops over fixed per-kind counts.
+go:S3776	internal/tools/bench/results.go	results.markdown	accepted	The function renders two report tables in order, with optional machine fields.
+go:S3776	internal/tools/commentratchet/density.go	parseAggregateBaselines	accepted	A flat switch reads the baseline and validates the fields for each case.
 go:S3776	internal/tools/commentratchet/main.go	checkSDKGodoc	accepted	One loop per step parses source, skips generated files, collects symbols and reports the counts.
 go:S3776	internal/tools/commentratchet/main.go	exportedGodocSymbols	accepted	The nested type switches follow the Go AST shape for declarations and their specifications.
+go:S3776	internal/tools/providerlines/source.go	rewriteDeclarationIdentity	accepted	The nested type switches follow the Go AST shape for declarations and their specifications.
+go:S3776	internal/tools/release/hardware_preflight.go	checkHardwareStorage	accepted	Each exit from the paging loop is a separate verdict. An unreadable catalog is an error, an active share type passes, a moved or truncated catalog is unknown, and a full read with none active is unavailable.
 go:S3776	internal/tools/repoaudit/repository_advisories.go	repositoryAdvisory.matchModules	accepted	The reviewed-fix check sits inside the advisory and dependency loops. The score comes from loop nesting.
+go:S3776	internal/walkthrough/walkthrough.go	Dirs	accepted	A flat sequence of skip rules for literal directory discovery: dangling or non-directory symlinks, a missing main.tf and a main.tf that isn't a regular file.

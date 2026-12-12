@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/url"
 	"os"
 	"os/exec"
@@ -116,7 +117,8 @@ func (d *hardwareReleaseDriver) preservePreviousHardwareProof(from string) error
 func newHardwareReleaseDriver(e env, report io.Writer) (*hardwareReleaseDriver, error) {
 	endpoint, err := url.Parse(e["K0RDENT_ENDPOINT"])
 	if err != nil || endpoint.Scheme != httpsScheme || endpoint.Hostname() == "" || endpoint.User != nil ||
-		endpoint.RawQuery != "" || endpoint.ForceQuery || endpoint.Fragment != "" || kindReleaseEndpoint(endpoint) {
+		endpoint.RawQuery != "" || endpoint.ForceQuery || endpoint.Fragment != "" ||
+		strings.EqualFold(endpoint.Hostname(), loopbackHostname) || net.ParseIP(endpoint.Hostname()).IsLoopback() {
 		return nil, errors.New("set K0RDENT_ENDPOINT to the HTTPS hardware API origin")
 	}
 	if e["REAL_API_CONFIRM"] != endpoint.Host {

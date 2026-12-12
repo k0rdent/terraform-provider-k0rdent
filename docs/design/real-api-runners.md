@@ -13,7 +13,7 @@ The record holds two hashes, because it vouches for two things.
 
 `Hashing` versions how `TreeHash` and `ListHash` hash. A record is checked by the version it names, since a release branch's tag is checked by main's code. Version 2 hashes Go files by tokens, so a comment-only change needs no new run, but directives such as `//go:build` still count. Changing the hashing needs a new version.
 
-`CheckRecord` for a release names the resources only kind ran and those a hardware record covers, but doesn't fail on them. The release decides. `mergeHardwareRecord` keeps the union of runs on the same code, because a deployment whose quota fits only part of the walkthrough runs it in pieces.
+`CheckRecord` for a release names the resources only kind ran and those a hardware record covers, but doesn't fail on them. The release decides. `mergeHardwareRecord` keeps the union of runs on the same code and API under an explicit deployment label, because a deployment whose quota fits only part of the walkthrough runs it in pieces. Records under the generic `hardware` label don't merge.
 
 ## Kind stack and deployment gaps
 
@@ -50,7 +50,7 @@ Hardware mode runs look/ and full-everything on a deployment with hardware to co
 - The pool starts as low as the cluster type allows, usually zero, since growing from zero needs no node reservation. `LIVE_WORKERS=1` or more tests the reservation path. A deployment that needs a reservation to resize a pool with nodes, or a kind stack with no inventory, makes the scale step a skip, not a failure.
 - Import resolves the project the way the provider block does, so the id names its region and project. While the import step has the cluster out of state, cleanup imports it back first or the destroy can't find it.
 - `writeKeptVars` saves a kept cluster's final variables so a later command doesn't plan it back to its starting size, type or version.
-- `removeState` deletes state files after a destroy, because leftover backups show up in the name audit.
+- `removeState` deletes state files after a destroy, so a later command can't read or destroy objects that no longer exist.
 - `CheckDestroyedProject` reads the regional lists before the project is removed from state, since the gateway stops serving them once the project is gone.
 
 ## make live-storage

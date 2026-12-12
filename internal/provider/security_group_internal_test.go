@@ -13,17 +13,17 @@ func TestKeepPortSpelling(t *testing.T) {
 	s := types.StringValue
 	tests := []struct {
 		prior, got types.String
-		want       string
+		want       types.String
 	}{
-		{s("80-80"), s("80"), "80-80"},
-		{s("80"), s("80"), "80"},
-		{s("80-81"), s("80-81"), "80-81"},
-		{s("80-80"), s("443"), "443"},
-		{types.StringNull(), s("80"), "80"},
-		{s("-"), types.StringNull(), ""},
+		{s("80-80"), s("80"), s("80-80")},
+		{s("80"), s("80"), s("80")},
+		{s("80-81"), s("80-81"), s("80-81")},
+		{s("80-80"), s("443"), s("443")},
+		{types.StringNull(), s("80"), s("80")},
+		{s("-"), types.StringNull(), types.StringNull()},
 	}
 	for _, tt := range tests {
-		if got := keepPortSpelling(tt.prior, tt.got); got.ValueString() != tt.want {
+		if got := keepPortSpelling(tt.prior, tt.got); !got.Equal(tt.want) {
 			t.Errorf("keepPortSpelling(%s, %s) = %s, want %s", tt.prior, tt.got, got, tt.want)
 		}
 	}

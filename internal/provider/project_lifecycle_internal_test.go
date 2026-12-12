@@ -481,6 +481,82 @@ func TestProjectDeleteRefusesAProjectThatStillHoldsObjects(t *testing.T) {
 	}
 }
 
+func TestProjectDeleteRefusesForPeerings(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		peering    func() (int, map[string]any)
+		wantDetail string
+	}{
+		{"active", func() (int, map[string]any) {
+			return http.StatusOK, holdsBody("peerings", []any{map[string]any{"id": "edge-to-other", "state": "active"}})
+		}, "VPC peering `edge-to-other`"},
+		{"unreadable", func() (int, map[string]any) {
+			return http.StatusForbidden, projectError(http.StatusForbidden, "FORBIDDEN", "forbidden")
+		}, "VPC peerings for edge"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			api := leftovers(false)
+			api.holds = func(collection string) (int, map[string]any) {
+				switch collection {
+				case "vpcs":
+					return http.StatusOK, holdsBody("vpcs", []any{map[string]any{"id": "edge", "state": "active"}})
+				case "peerings":
+					return tc.peering()
+				default:
+					return http.StatusOK, holdsBody(collection, []any{})
+				}
+			}
+			resp := deleteProject(t, api)
+			checkPeeringDeleteRefusal(t, resp, api, tc.name, tc.wantDetail)
+		})
+	}
+}
+
+func TestProjectDeleteAfterVPCGone(t *testing.T) {
+	for _, parentGone := range []bool{true, false} {
+		t.Run(fmt.Sprintf("parent gone %t", parentGone), func(t *testing.T) {
+			api := leftovers(false)
+			api.holds = func(collection string) (int, map[string]any) {
+				switch collection {
+				case "vpcs":
+					return http.StatusOK, holdsBody("vpcs", []any{map[string]any{"id": "edge", "state": "deleting"}})
+				case "peerings":
+					return http.StatusNotFound, projectError(http.StatusNotFound, "NOT_FOUND", "VPC unavailable")
+				case "edge":
+					if parentGone {
+						return http.StatusNotFound, projectError(http.StatusNotFound, "NOT_FOUND", "VPC unavailable")
+					}
+					return http.StatusOK, map[string]any{"id": "edge", "state": "deleting"}
+				default:
+					return http.StatusOK, holdsBody(collection, []any{})
+				}
+			}
+			resp := deleteProject(t, api)
+			sent := slices.Contains(api.calls, projectDeletePath)
+			if sent != parentGone || resp.Diagnostics.HasError() == parentGone {
+				t.Fatalf("project DELETE sent = %t, diagnostics = %s", sent, diagText(resp.Diagnostics))
+			}
+		})
+	}
+}
+
+func checkPeeringDeleteRefusal(t *testing.T, resp resource.DeleteResponse, api *projectAPI, name, wantDetail string) {
+	t.Helper()
+	if !resp.Diagnostics.HasError() {
+		t.Errorf("deleted project with %s peering inventory", name)
+	}
+	if slices.Contains(api.calls, projectDeletePath) {
+		t.Errorf("sent project DELETE: %v", api.calls)
+	}
+	nested := "GET /v1/regions/test/projects/cp-production/networking/vpcs/edge/peerings"
+	if !slices.Contains(api.calls, nested) {
+		t.Errorf("did not read the nested peering list: %v", api.calls)
+	}
+	if !strings.Contains(diagText(resp.Diagnostics.Errors()), wantDetail) {
+		t.Errorf("diagnostics do not contain %q: %v", wantDetail, resp.Diagnostics)
+	}
+}
+
 func TestLegacyProjectDeleteNeedsARegionOrExplicitOverride(t *testing.T) {
 	t.Run("no region", func(t *testing.T) {
 		api := leftovers(false)
@@ -796,22 +872,27 @@ func TestProjectDeleteWaitsForAVPCThePlatformIsStillRemoving(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			api := orphanedVPC(2, after)
 			resp := deleteProjectTuned(t, api, leftoverWait(time.Minute, time.Millisecond))
-			if resp.Diagnostics.HasError() {
-				t.Fatalf("delete: %v", resp.Diagnostics.Errors())
-			}
-			if !slices.Contains(api.calls, projectDeletePath) {
-				t.Errorf("no DELETE was sent: %v", api.calls)
-			}
-			if w := diagText(resp.Diagnostics.Warnings()); w != "" {
-				t.Errorf("a VPC the platform removed during the wait was warned about:\n%s", w)
-			}
-			if got := api.lists("vpcs"); got != 3 {
-				t.Errorf("VPCs listed %d times, want 3: twice with the VPC, once without", got)
-			}
-			if got := api.lists("security-groups"); got != 1 {
-				t.Errorf("security groups listed %d times, want 1: no leftover is a group", got)
-			}
+			checkRemovedVPCProjectDelete(t, resp, api)
 		})
+	}
+}
+
+func checkRemovedVPCProjectDelete(t *testing.T, resp resource.DeleteResponse, api *projectAPI) {
+	t.Helper()
+	if resp.Diagnostics.HasError() {
+		t.Fatalf("delete: %v", resp.Diagnostics.Errors())
+	}
+	if !slices.Contains(api.calls, projectDeletePath) {
+		t.Errorf("no DELETE was sent: %v", api.calls)
+	}
+	if w := diagText(resp.Diagnostics.Warnings()); w != "" {
+		t.Errorf("a VPC the platform removed during the wait was warned about:\n%s", w)
+	}
+	if got := api.lists("vpcs"); got != 3 {
+		t.Errorf("VPCs listed %d times, want 3: twice with the VPC, once without", got)
+	}
+	if got := api.lists("security-groups"); got != 1 {
+		t.Errorf("security groups listed %d times, want 1: no leftover is a group", got)
 	}
 }
 

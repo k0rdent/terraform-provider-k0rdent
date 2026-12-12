@@ -8,7 +8,7 @@
 set -euo pipefail
 
 repo="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
-bin="$(mktemp -d)"
+bin="$(mktemp -d "${TMPDIR:-/tmp}/pre-commit.XXXXXX")"
 trap 'rm -rf "$bin"' EXIT
 # Built from the clone that holds this hook, and run in the repository being
 # committed to, which is the same one unless a test points a scratch

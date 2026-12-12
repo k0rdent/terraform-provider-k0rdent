@@ -908,12 +908,27 @@ func (r *clusterResource) Delete(ctx context.Context, req resource.DeleteRequest
 		return
 	}
 	record := loadCreateRecord(ctx, req.Private, h.uid)
-	if !r.startDelete(ctx, h, destroyBusyOf(state.OnDestroyBusy), record.recoversUnattended(state.OnCreateTimeout), record, &resp.Diagnostics) {
+	r.destroy(ctx, h, destroyBusyOf(state.OnDestroyBusy), record.recoversUnattended(state.OnCreateTimeout), record, &resp.Diagnostics)
+}
+
+func (r *clusterResource) destroy(ctx context.Context, h heldCluster, onBusy string, keep bool, record createRecord, diags *diag.Diagnostics) {
+	path, err := deleteRequestPath(k0rdent.NewDeleteClusterRequest(deleteRequestOrigin(r.meta.Endpoint), h.target.region, h.target.project, h.id))
+	if err != nil {
+		addAPIError(diags, opDeleteCluster, nil, nil, err)
 		return
 	}
-
-	if err := r.waitForDeleted(ctx, h); !errors.Is(err, errHeldClusterGone) {
-		clusterStates.reportDeleteWait(&resp.Diagnostics, err)
+	ctx = watchDeleteAnswers(ctx, path)
+	if !r.startDelete(ctx, h, onBusy, keep, record, diags) {
+		return
+	}
+	err = r.waitForDeleted(ctx, h)
+	var another anotherObject
+	switch {
+	case errors.Is(err, errHeldClusterGone):
+	case err == nil, errors.As(err, &another):
+		clusterStates.reportDeleteWait(diags, err)
+	default:
+		reportDeleteOutcome(ctx, diags, nameCluster, err, func() { clusterStates.reportDeleteWait(diags, err) })
 	}
 }
 

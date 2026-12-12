@@ -52,27 +52,36 @@ func TestARulesPortsAreStoredNormalized(t *testing.T) {
 	}
 }
 
-// effectiveVPCs returns the status and the IDs of the VPCs in the answer.
-func effectiveVPCs(t *testing.T, s *state, kind, id string) (int, string) {
+func effectiveQuery(t *testing.T, s *state, kind, id string) (int, map[string]any) {
 	t.Helper()
 	req := httptest.NewRequest(http.MethodGet, "/?objectKind="+kind+"&objectId="+id, nil)
 	req.SetPathValue("region", "r")
 	req.SetPathValue("project", "p")
 	rec := httptest.NewRecorder()
 	s.listSecurityGroupsEffective(rec, req)
-	var out struct {
-		VPCs []struct {
-			ID string `json:"id"`
-		} `json:"vpcs"`
-	}
+	var out map[string]any
 	if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil {
 		t.Fatalf("%s %s: %d %s (%v)", kind, id, rec.Code, rec.Body, err)
 	}
-	ids := []string{}
-	for _, v := range out.VPCs {
-		ids = append(ids, v.ID)
+	return rec.Code, out
+}
+
+// effectiveVPCs returns the status and the IDs of the VPCs in the answer.
+func effectiveVPCs(t *testing.T, s *state, kind, id string) (int, string) {
+	t.Helper()
+	code, out := effectiveQuery(t, s, kind, id)
+	if code != http.StatusOK {
+		return code, ""
 	}
-	return rec.Code, strings.Join(ids, ",")
+	ids := []string{}
+	for _, row := range listOf(t, out["vpcs"]) {
+		id, ok := object(t, row)["id"].(string)
+		if !ok {
+			t.Fatalf("VPC id has type %T, want string", object(t, row)["id"])
+		}
+		ids = append(ids, id)
+	}
+	return code, strings.Join(ids, ",")
 }
 
 // An effective-groups query names a VPC by the VPC's own id when its kind is
@@ -81,6 +90,7 @@ func TestAnEffectiveQueryNamesAVPCByItsKind(t *testing.T) {
 	s := newState()
 	clusterNamed(t, s, "a")
 	clusterNamed(t, s, "b")
+	s.scopes[scope{"r", "p"}].groups[at{id: "empty"}] = &instanceGroup{id: "empty", uid: "00000000-0000-4000-8000-000000000001"}
 	for _, c := range []struct {
 		kind, id, want string
 		status         int
@@ -91,9 +101,72 @@ func TestAnEffectiveQueryNamesAVPCByItsKind(t *testing.T) {
 		{"vpc", "a", "", http.StatusNotFound},
 		{"cluster", "vpc-a", "", http.StatusNotFound},
 		{"vpc", "vpc-zz", "", http.StatusNotFound},
+		{"instance_group", "empty", "", http.StatusOK},
 	} {
 		if status, got := effectiveVPCs(t, s, c.kind, c.id); status != c.status || got != c.want {
 			t.Errorf("objectKind=%s objectId=%s answered %d with VPCs %q, want %d with %q", c.kind, c.id, status, got, c.status, c.want)
 		}
 	}
+}
+
+func TestAnEffectiveQueryRequiresTheNamedOwnerKind(t *testing.T) {
+	s := newState()
+	activeGroup(t, s, "group")
+	if code, out := effectiveQuery(t, s, "cluster", "x"); code != http.StatusNotFound {
+		t.Fatalf("cluster x has only an instance group with that ID: %d %v, want 404", code, out)
+	}
+	if code, got := effectiveVPCs(t, s, "instance_group", "x"); code != http.StatusOK || got != "vpc-x" {
+		t.Fatalf("instance group x answered VPCs %q, want vpc-x", got)
+	}
+
+	clusterNamed(t, s, "x")
+	if code, got := effectiveVPCs(t, s, "instance_group", "x"); code != http.StatusOK || got != "vpc-x" {
+		t.Fatalf("instance group x lost its VPC after the colliding cluster create: %q", got)
+	}
+	if code, got := effectiveVPCs(t, s, "cluster", "x"); code != http.StatusOK || got != "vpc-cluster-x" {
+		t.Fatalf("cluster x answered VPCs %q, want vpc-cluster-x", got)
+	}
+	var cluster map[string]any
+	for range settleAfter + 2 {
+		_, cluster = call(t, s.getCluster, http.MethodGet, "x", "")
+	}
+	if cluster["state"] != "active" {
+		t.Fatalf("cluster never became active: %v", cluster)
+	}
+	if code, out := call(t, s.deleteCluster, http.MethodDelete, "x", ""); code != http.StatusNoContent {
+		t.Fatalf("delete cluster: %d %v, want 204", code, out)
+	}
+	var code int
+	for range settleAfter + 2 {
+		code, _ = call(t, s.getCluster, http.MethodGet, "x", "")
+	}
+	if code != http.StatusNotFound {
+		t.Fatalf("cluster still answers %d after teardown, want 404", code)
+	}
+	if code, got := effectiveVPCs(t, s, "instance_group", "x"); code != http.StatusOK || got != "vpc-x" {
+		t.Fatalf("cluster teardown removed the instance group's VPC: %q", got)
+	}
+}
+
+func TestVPCNamesAvoidCollisions(t *testing.T) {
+	t.Run("fallback is taken", func(t *testing.T) {
+		s := newState()
+		clusterNamed(t, s, "cluster-x")
+		activeGroup(t, s, "group")
+		clusterNamed(t, s, "x")
+		if code, got := effectiveVPCs(t, s, "cluster", "cluster-x"); code != http.StatusOK || got != "vpc-cluster-x" {
+			t.Errorf("the first cluster lost its VPC: %q", got)
+		}
+		if code, got := effectiveVPCs(t, s, "cluster", "x"); code != http.StatusOK || got != "vpc-cluster-x-2" {
+			t.Errorf("the new cluster got VPC %q, want the free fallback", got)
+		}
+	})
+	t.Run("instance group fallback", func(t *testing.T) {
+		s := newState()
+		clusterNamed(t, s, "x")
+		activeGroup(t, s, "group")
+		if code, got := effectiveVPCs(t, s, "instance_group", "x"); code != http.StatusOK || got != "vpc-instance-group-x" {
+			t.Errorf("instance group fallback = %q, want a valid resource ID", got)
+		}
+	})
 }

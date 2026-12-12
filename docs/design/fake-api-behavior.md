@@ -42,7 +42,7 @@ This covers the platform behavior the fake API in `internal/k0rdent/fake` copies
 
 ## Cluster types
 
-- `clusterType` and `selfLink` are relative paths, although the contract declares both `format: uri`. The fake never answers an absolute URL.
+- The fake returns relative paths for `clusterType` and `selfLink`. The contract declares both `format: uri-reference`.
 - A cluster or instance group create parses the reference's form before it looks the type up. A malformed one, an absolute URL included, is the 422 `validation: clusterType is not a valid ClusterType URI`. The provider applies the same rule at plan (`clustertyperef.go`).
 - An unversioned reference is answered pinned to the type's head version. The contract calls the version segment optional and also says the response "Reflects the versioned URI supplied at creation time", so the fake takes the reading that fails a provider comparing strings. Either form must name an `available` version.
 - The list leaves out a type with no `available` version unless `includeDeprecated=true`, which the later contract reads as an alias of `includeUnavailable`. A get answers the type at its newest `available` version, and a 404 when it has none unless `includeUnavailable=true`. That parameter is parsed before the lookup, so a malformed value on an unknown id is a 422, not a 404.
@@ -73,7 +73,7 @@ The lists don't page alike, and that's deliberate. Each declaration in `pager.go
 - Wherever `pageSize` is checked (`sizeChecked`), zero asks for the default. An explicitly empty `pageSize` on the instance group list returns 422.
 - The instance list caps `pageSize` and `limit` at 200, and a larger one is a 422, not a clamp.
 - The kubeconfig list's `total` counts every page.
-- The cursor paths for clusters and instance groups leave the collection out when it's empty. A provider must read omitted, null and `[]` the same.
+- The cluster and instance group lists always include their collection key and answer `[]` when empty. The upstream API models at revision 393733a09 declare ``Clusters []Cluster `json:"clusters"` `` (`services/compute/internal/model/model.go:954`) and ``InstanceGroups []InstanceGroup `json:"instanceGroups"` `` (`services/compute/internal/model/instance_group.go:602`) without `omitempty`, so a nil slice encodes as `null`. A provider requires both keys and reads `null` and `[]` as empty.
 - Cluster type versions support optional offset paging and return the whole history on a bare request. Regions and attachments return the whole list. None of these routes issues a `nextPageToken`.
 - Webhook deliveries take `limit` from 1 to 200, 50 by default. A malformed query string, a repeated parameter, an invalid subscription UUID, an out-of-range limit or an undecodable cursor returns 400. An empty `cursor=` reads as absent.
 - Lists answer in id order unless noted, so plans stay quiet.

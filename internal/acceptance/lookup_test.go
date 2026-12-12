@@ -2,7 +2,12 @@ package acceptance
 
 import (
 	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"os/exec"
 	"regexp"
+	"strings"
 	"testing"
 
 	"github.com/hashicorp/terraform-plugin-testing/helper/resource"
@@ -60,7 +65,56 @@ resource %q "test" {
 }
 
 // A filter on status reaches the platform: nothing in the fake is suspended.
+func TestOrganizationStatusFilterSkipsBeforeRealQuery(t *testing.T) {
+	t.Setenv("WALKTHROUGH_API_ONLY", "1")
+	var requests int
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests++
+		w.Header().Set("Content-Type", "application/json")
+		if r.Method == http.MethodPost && r.URL.Path == "/v1/regions/global/auth/token" {
+			if _, writeErr := w.Write([]byte(`{"access_token":"stand-in","expires_in":3600}`)); writeErr != nil {
+				t.Errorf("writing test response: %v", writeErr)
+			}
+			return
+		}
+		w.WriteHeader(http.StatusInternalServerError)
+	}))
+	defer server.Close()
+	terraformBin := os.Getenv("TF_ACC_TERRAFORM_PATH")
+	if terraformBin == "" {
+		var err error
+		terraformBin, err = exec.LookPath("terraform")
+		if err != nil {
+			skipTest(t, "the real-mode harness needs Terraform")
+		}
+	}
+	cmd := exec.Command(os.Args[0], "-test.run=^TestAccLookup_OrganizationFilterOnStatus$", "-test.v") //nolint:gosec // this test's own binary
+	cmd.Env = append(realStandInEnv(),
+		"TF_ACC=1",
+		"TF_ACC_TERRAFORM_PATH="+terraformBin,
+		realConfirm+"="+strings.TrimPrefix(server.URL, "http://"),
+		provider.EnvVar("ENDPOINT")+"="+server.URL,
+		provider.EnvVar("REGION")+"=region",
+		provider.EnvVar("PROJECT")+"=project",
+		provider.EnvVar("CLIENT_ID")+"=stand-in",
+		provider.EnvVar("CLIENT_SECRET")+"=stand-in",
+		realClusterType+"=cluster-type",
+		realWorkerPool+"=workers",
+	)
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("real-mode organization filter run failed: %v\n%s", err, out)
+	}
+	if !strings.Contains(string(out), "fake only: the fake has no suspended organizations") {
+		t.Fatalf("real-mode run did not report the inventory skip:\n%s", out)
+	}
+	if requests != 0 {
+		t.Errorf("real-mode skip sent %d query request(s)", requests)
+	}
+}
+
 func TestAccLookup_OrganizationFilterOnStatus(t *testing.T) {
+	fakeOnly(t, "the fake has no suspended organizations")
 	t.Parallel()
 	accTest(t, resource.TestCase{
 		ProtoV6ProviderFactories: protoV6,

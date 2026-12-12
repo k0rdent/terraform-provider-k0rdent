@@ -148,7 +148,7 @@ func TestAccCluster_FailedClusterKeptPlansNothing(t *testing.T) {
 // fake reports it `failed`.
 func failedOutside(t *testing.T, name, markers string) {
 	t.Helper()
-	skipOnFakeMarker(t, "the cluster it makes out of band", markers)
+	skipOnFakeMarker(t, realAPI, "the cluster it makes out of band", markers)
 	if err := postFake("/v1/regions/"+accRegion+"/projects/"+accProject+"/compute/clusters", fmt.Sprintf(
 		`{"id":%q,"clusterType":%q,"displayName":%q,"nodePools":[{"id":"`+accWorkerPool+`","nodeCount":2}]}`,
 		name, clusterTypeRef, markers)); err != nil {
@@ -290,7 +290,7 @@ func TestAccCluster_FailedWhenItsWaitTimesOutIsReportedFailed(t *testing.T) {
 // settling. It fails the test if the cluster isn't still `creating`.
 func creatingOutside(t *testing.T, name, markers string, reads int) {
 	t.Helper()
-	skipOnFakeMarker(t, "the cluster it makes out of band", markers)
+	skipOnFakeMarker(t, realAPI, "the cluster it makes out of band", markers)
 	if err := postFake("/v1/regions/"+accRegion+"/projects/"+accProject+"/compute/clusters", fmt.Sprintf(
 		`{"id":%q,"clusterType":%q,"displayName":%q,"nodePools":[{"id":"`+accWorkerPool+`","nodeCount":2}]}`,
 		name, clusterTypeRef, markers)); err != nil {

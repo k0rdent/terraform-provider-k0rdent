@@ -117,10 +117,29 @@ func (r *clusterResource) scaleOnce(ctx context.Context, h heldCluster, body k0r
 		addClusterWaitError(&diags, "The cluster did not settle after scaling", changeKeepsRunning, err)
 		return diags
 	}
-	if a := h.get(ctx); !alreadyMet && a.accepted() && a.cluster != nil {
-		addObservedScaleOutcomeError(&diags, executionOf(scaled), body, *a.cluster)
+	if alreadyMet {
+		return diags
+	}
+	a := h.get(ctx)
+	execution := executionOf(scaled)
+	if execution == "" && len(body.NodePools) != 0 {
+		confirmUntrackedScale(&diags, a, body)
+	} else if a.accepted() && a.cluster != nil {
+		addObservedScaleOutcomeError(&diags, execution, body, *a.cluster)
 	}
 	return diags
+}
+
+func confirmUntrackedScale(diags *diag.Diagnostics, a clusterAnswer, body k0rdent.ClusterScaleRequest) {
+	if confirmedClusterScale(a, body) {
+		return
+	}
+	detail := "The scale response omitted its execution ID and the platform did not confirm the requested counts."
+	if a.accepted() && a.cluster != nil {
+		detail += " The cluster reports " + scalePoolCounts(body, *a.cluster) + "."
+	}
+	diags.AddError("The scale could not be confirmed", redactDiagnosticText(detail+
+		" Run a new plan to refresh the counts before retrying the scale."))
 }
 
 func confirmedClusterScale(a clusterAnswer, body k0rdent.ClusterScaleRequest) bool {
@@ -173,26 +192,30 @@ func addScaleOutcomeError(diags *diag.Diagnostics, execution string, body k0rden
 
 func addObservedScaleOutcomeError(diags *diag.Diagnostics, execution string, body k0rdent.ClusterScaleRequest, after cluster.Observation) {
 	now := snapshotOfCluster(after)
-	if execution != "" && now.execution != execution {
+	if execution == "" || now.execution != execution {
 		return
 	}
 	var summary string
 	switch {
 	case now.status == k0rdent.OperationStatusCancelled:
 		summary = "The scale was cancelled"
-	case execution != "" && now.state == k0rdent.ClusterStateActive &&
+	case now.state == k0rdent.ClusterStateActive &&
 		now.status == k0rdent.OperationStatusFailed && reasonString(after.Operation.Reason) == string(k0rdent.StateReasonTIMEOUT):
 		summary = "The scale timed out"
 	default:
 		return
 	}
+	diags.AddError(summary, redactDiagnosticText(fmt.Sprintf(
+		"The platform reports cluster `%s` as `%s` after scale `%s`, with %s. "+
+			"Run a new plan to refresh the counts before retrying the scale.",
+		after.Id, now.state, now.execution, scalePoolCounts(body, after))))
+}
+
+func scalePoolCounts(body k0rdent.ClusterScaleRequest, after cluster.Observation) string {
 	counts := after.SettledSizes().ByID
 	var pools []string
 	for _, want := range body.NodePools {
 		pools = append(pools, fmt.Sprintf("%d node(s) in `%s` (requested %d)", counts[want.Id], want.Id, want.NodeCount))
 	}
-	diags.AddError(summary, redactDiagnosticText(fmt.Sprintf(
-		"The platform reports cluster `%s` as `%s` after scale `%s`, with %s. "+
-			"Run a new plan to refresh the counts before retrying the scale.",
-		after.Id, now.state, now.execution, strings.Join(pools, ", "))))
+	return strings.Join(pools, ", ")
 }

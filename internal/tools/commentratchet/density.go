@@ -5,13 +5,13 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"go/ast"
 	"go/parser"
 	"go/token"
 	"io/fs"
 	"math/big"
 	"os"
 	"path/filepath"
-	"regexp"
 	"strconv"
 	"strings"
 
@@ -21,8 +21,6 @@ import (
 type sourceLines struct{ code, comments int64 }
 
 func (s sourceLines) density() *big.Rat { return new(big.Rat).SetFrac64(s.comments, s.code) }
-
-var generatedGo = regexp.MustCompile(`(?m)^// Code generated .* DO NOT EDIT\.?\s*$`)
 
 func densitySource(name string) bool {
 	if strings.HasPrefix(name, sdkRoot) || !strings.HasSuffix(name, ".go") || strings.HasSuffix(name, "_test.go") {
@@ -97,8 +95,12 @@ func sourceDensity(dir string) (sourceLines, error) {
 		if err != nil {
 			return total, err
 		}
-		if generatedGo.Match(body[:min(len(body), 4096)]) {
+		file, err := parser.ParseFile(token.NewFileSet(), name, body, parser.PackageClauseOnly|parser.ParseComments)
+		if file != nil && ast.IsGenerated(file) {
 			continue
+		}
+		if err != nil {
+			return total, err
 		}
 		lines, err := countSourceLines(name, body)
 		if err != nil {
@@ -124,6 +126,11 @@ func readAggregateBaselines(root fs.FS, path string) (aggregateBaselines, error)
 	if err != nil {
 		return baselines, err
 	}
+	return parseAggregateBaselines(path, body)
+}
+
+func parseAggregateBaselines(path string, body []byte) (aggregateBaselines, error) {
+	var baselines aggregateBaselines
 	seen := map[string]bool{}
 	scanner := bufio.NewScanner(bytes.NewReader(body))
 	for line := 1; scanner.Scan(); line++ {
@@ -169,14 +176,20 @@ func readAggregateBaselines(root fs.FS, path string) (aggregateBaselines, error)
 	return baselines, nil
 }
 
-func readDensityBaseline(root fs.FS, path string) (sourceLines, error) {
-	baselines, err := readAggregateBaselines(root, path)
+func readDensityBaseline(dir, path string) (sourceLines, error) {
+	if filepath.IsAbs(path) {
+		dir, path = filepath.Dir(path), filepath.Base(path)
+	}
+	baselines, err := readAggregateBaselines(os.DirFS(dir), path)
 	return baselines.provider, err
 }
 
-func checkDensity(dir, baseline string, stdout, stderr *cliout.Writer) error {
-	ceiling, err := readDensityBaseline(os.DirFS(dir), baseline)
+func checkDensity(dir, baseline, base string, baseRequired bool, stdout, stderr *cliout.Writer) error {
+	ceiling, err := readDensityBaseline(dir, baseline)
 	if err != nil {
+		return err
+	}
+	if err = warnDensityReference(dir, baseline, base, baseRequired, ceiling, stderr); err != nil {
 		return err
 	}
 	current, err := sourceDensity(dir)
@@ -194,4 +207,35 @@ func checkDensity(dir, baseline string, stdout, stderr *cliout.Writer) error {
 			current.comments, current.code, ceiling.comments, ceiling.code)
 	}
 	return nil
+}
+
+func warnDensityReference(dir, baseline, base string, baseRequired bool, current sourceLines, stderr *cliout.Writer) error {
+	path := baselinePath(dir, baseline)
+	raw, ok, err := baseRevisionFile(dir, base, path, baseRequired)
+	if err != nil || !ok {
+		return err
+	}
+	before, err := parseProviderReference(path+" at "+base, raw)
+	if err != nil {
+		return err
+	}
+	if current.comments > before.comments || current.density().Cmp(before.density()) > 0 {
+		stderr.Printf("warning: density ceiling rose from %d over %d code lines to %d over %d code lines (info only)\n",
+			before.comments, before.code, current.comments, current.code)
+	}
+	return nil
+}
+
+func parseProviderReference(path string, raw []byte) (sourceLines, error) {
+	fields := strings.Fields(string(raw))
+	if len(fields) != 2 {
+		baselines, err := parseAggregateBaselines(path, raw)
+		return baselines.provider, err
+	}
+	code, codeErr := strconv.ParseInt(fields[0], 10, 64)
+	comments, commentErr := strconv.ParseInt(fields[1], 10, 64)
+	if codeErr != nil || commentErr != nil || code <= 0 || comments < 0 {
+		return sourceLines{}, fmt.Errorf("%s must list positive code lines and nonnegative comment lines", path)
+	}
+	return sourceLines{code, comments}, nil
 }
