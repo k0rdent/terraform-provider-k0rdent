@@ -138,13 +138,13 @@ func (r *networkResource) Schema(ctx context.Context, _ resource.SchemaRequest, 
 			"and the tenant API answers `409` to any write against them.\n\n" +
 			"Requires `region` and `project` on the provider.",
 		Blocks: map[string]schema.Block{
-			"timeouts": timeouts.Block(ctx, timeouts.Opts{
+			nameTimeouts: timeouts.Block(ctx, timeouts.Opts{
 				Create: true, Update: true, Delete: true,
 			}),
 		},
 		Attributes: map[string]schema.Attribute{
-			"region":  regionAttribute(),
-			"project": projectAttribute(),
+			nameRegion:  regionAttribute(),
+			nameProject: projectAttribute(),
 			// Optional+Computed: the provider generates a name when one is
 			// omitted, and the name is immutable, so there is no drift to lose.
 			"id": schema.StringAttribute{
@@ -160,13 +160,13 @@ func (r *networkResource) Schema(ctx context.Context, _ resource.SchemaRequest, 
 				},
 				Validators: idValidators(),
 			},
-			"display_name": schema.StringAttribute{
+			nameDisplayName: schema.StringAttribute{
 				Optional:            true,
 				MarkdownDescription: "Human-friendly name. One of three mutable fields.",
 			},
-			"description": schema.StringAttribute{
+			nameDescription: schema.StringAttribute{
 				Optional:            true,
-				MarkdownDescription: "Free-form text describing it, for people to read.",
+				MarkdownDescription: descFreeForm,
 			},
 			"tags": schema.MapAttribute{
 				Optional:    true,
@@ -256,7 +256,7 @@ func (r *networkResource) Schema(ctx context.Context, _ resource.SchemaRequest, 
 					// Optional+Computed: required on `nico` only, and
 					// the contract does not gate by backend, so the server is
 					// the only thing that knows whether it had to be set.
-					"partition": schema.StringAttribute{
+					namePartition: schema.StringAttribute{
 						Optional: true,
 						Computed: true,
 						MarkdownDescription: "Name of an operator-defined InfiniBand Partition in the " +
@@ -317,7 +317,7 @@ func (r *networkResource) Schema(ctx context.Context, _ resource.SchemaRequest, 
 				Attributes: map[string]schema.Attribute{
 					// Optional+Computed: omitting it asks the fabric to bind a
 					// partition, and the one it bound is what a read returns.
-					"partition": schema.StringAttribute{
+					namePartition: schema.StringAttribute{
 						Optional: true,
 						Computed: true,
 						MarkdownDescription: "Name of an operator-defined NVLink Logical Partition in " +
@@ -335,11 +335,11 @@ func (r *networkResource) Schema(ctx context.Context, _ resource.SchemaRequest, 
 					"block is set, never written in configuration.",
 				PlanModifiers: []planmodifier.String{stringplanmodifier.UseStateForUnknown(), networkTypeFromFabric{"Planned from which of `evpn`, `infiniband` or `nvlink` is set."}},
 			},
-			"state": schema.StringAttribute{
+			nameState: schema.StringAttribute{
 				Computed:            true,
-				MarkdownDescription: "Lifecycle state as last read from the platform.",
+				MarkdownDescription: descLifecycleState,
 			},
-			"self_link": schema.StringAttribute{
+			nameSelfLink: schema.StringAttribute{
 				Computed:            true,
 				MarkdownDescription: "Platform-defined reference to this network.",
 				PlanModifiers:       []planmodifier.String{stringplanmodifier.UseStateForUnknown()},
@@ -352,7 +352,7 @@ func (r *networkResource) Schema(ctx context.Context, _ resource.SchemaRequest, 
 					"cluster-provisioned networks.",
 				PlanModifiers: []planmodifier.String{stringplanmodifier.UseStateForUnknown()},
 			},
-			"cluster_id": schema.StringAttribute{
+			nameClusterID: schema.StringAttribute{
 				Computed: true,
 				MarkdownDescription: "UID of the cluster that provisioned this network. Present only " +
 					"on networks the cluster lifecycle owns, which cannot be written through this " +
@@ -570,9 +570,9 @@ func (r *networkResource) Configure(_ context.Context, req resource.ConfigureReq
 func (r *networkResource) ModifyPlan(ctx context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse) {
 	defer guardPlan(ctx, r, networkTenantState, req, resp)
 	modifyScopePlan(ctx, r.meta, req, resp)
-	planTagsAllOwned(ctx, r.meta, "network", "cluster_id", "", req, resp)
-	refusePlatformOwned(ctx, "cluster_id", "", []string{"display_name", "description", "tags"}, req, resp)
-	refuseOwnedCreate(ctx, r.meta, ownedKind{"network", ResourceName(networkResourceSuffix), "cluster_id"},
+	planTagsAllOwned(ctx, r.meta, nameNetwork, nameClusterID, "", req, resp)
+	refusePlatformOwned(ctx, nameClusterID, "", []string{nameDisplayName, nameDescription, "tags"}, req, resp)
+	refuseOwnedCreate(ctx, r.meta, ownedKind{nameNetwork, ResourceName(networkResourceSuffix), nameClusterID},
 		func(ctx context.Context, target clusterTarget, id string) (string, string, bool) {
 			got, err := r.meta.Client.GetNetworkWithResponse(ctx, target.region, target.project, id)
 			if err != nil || got.JSON200 == nil {
@@ -615,7 +615,7 @@ func (r *networkResource) Create(ctx context.Context, req resource.CreateRequest
 
 	key, err := newCreateKey(plan.ID, true)
 	if err != nil {
-		addCreateKeyError(&resp.Diagnostics, "network", err)
+		addCreateKeyError(&resp.Diagnostics, nameNetwork, err)
 		return
 	}
 	body, diags := networkCreateRequest(ctx, plan, key)
@@ -625,7 +625,7 @@ func (r *networkResource) Create(ctx context.Context, req resource.CreateRequest
 	}
 
 	create := convergingCreate{
-		key: key, kind: "network", what: "create the network",
+		key: key, kind: nameNetwork, what: "create the network",
 		resourceName: ResourceName(networkResourceSuffix),
 		importID:     scopedImportID(target),
 		send: func(ctx context.Context) createAnswer {
@@ -766,7 +766,7 @@ func (r *networkResource) Delete(ctx context.Context, req resource.DeleteRequest
 
 func (r *networkResource) ops() scopedOps[networkModel, networkView] {
 	return scopedOps[networkModel, networkView]{
-		meta: r.meta, states: networkStates, ownedBy: "cluster_id",
+		meta: r.meta, states: networkStates, ownedBy: nameClusterID,
 		reader: func(t clusterTarget, at networkModel) stateRead[networkView] { return r.reader(t, at.ID.ValueString()) },
 		read: func(ctx context.Context, t clusterTarget, at, prior networkModel) (networkModel, bool, diag.Diagnostics) {
 			return r.read(ctx, t, at.ID.ValueString(), prior)
@@ -791,7 +791,7 @@ func (r *networkResource) IdentitySchema(_ context.Context, _ resource.IdentityS
 }
 
 func (r *networkResource) read(ctx context.Context, target clusterTarget, id string, prior networkModel) (networkModel, bool, diag.Diagnostics) {
-	got, diags := readObject(ctx, "network", func(ctx context.Context) (*k0rdent.Network, *http.Response, []byte, error) {
+	got, diags := readObject(ctx, nameNetwork, func(ctx context.Context) (*k0rdent.Network, *http.Response, []byte, error) {
 		got, err := r.meta.Client.GetNetworkWithResponse(ctx, target.region, target.project, id)
 		if err != nil {
 			return nil, nil, nil, err
@@ -828,7 +828,7 @@ func (r *networkResource) reader(target clusterTarget, id string) stateRead[netw
 }
 
 var networkStates = stateKind[networkView]{
-	name:     "network",
+	name:     nameNetwork,
 	resource: networkResourceSuffix,
 	// The contract's 409s on a network delete are a read-only network and
 	// one with subnets. Neither is a delete running, but the network reads

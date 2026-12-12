@@ -70,7 +70,7 @@ func keepDestroySettings(ctx context.Context, plan clusterModel, st *tfsdk.State
 	}
 	diags.Append(st.SetAttribute(ctx, path.Root(onDestroyBusyAttribute), plan.OnDestroyBusy)...)
 	diags.Append(st.SetAttribute(ctx, path.Root(onFailedAttribute), plan.OnFailed)...)
-	diags.Append(st.SetAttribute(ctx, path.Root("timeouts"), plan.Timeouts)...)
+	diags.Append(st.SetAttribute(ctx, path.Root(nameTimeouts), plan.Timeouts)...)
 }
 
 // planOverPrior is the state an update that sends nothing writes: the plan,

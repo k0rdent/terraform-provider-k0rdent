@@ -366,8 +366,8 @@ func listPlatformOwnedAttribute(what, marker string) listschema.BoolAttribute {
 // scopedAttributes are the filters every project-scoped list takes.
 func scopedAttributes(extra map[string]listschema.Attribute) map[string]listschema.Attribute {
 	attrs := map[string]listschema.Attribute{
-		"region":  listRegionAttribute(),
-		"project": listProjectAttribute(),
+		nameRegion:  listRegionAttribute(),
+		nameProject: listProjectAttribute(),
 	}
 	for name, a := range extra {
 		attrs[name] = a
@@ -378,7 +378,7 @@ func scopedAttributes(extra map[string]listschema.Attribute) map[string]listsche
 // listScope resolves a list's region and project the way a data source
 // does: the block's own, then the provider's.
 func listScope(meta *Meta, config listConfig, diags *diag.Diagnostics) (clusterTarget, bool) {
-	region, project := config.str("region", diags), config.str("project", diags)
+	region, project := config.str(nameRegion, diags), config.str(nameProject, diags)
 	if diags.HasError() {
 		return clusterTarget{}, false
 	}
@@ -388,7 +388,7 @@ func listScope(meta *Meta, config listConfig, diags *diag.Diagnostics) (clusterT
 // scopedIdentity is the identity of an object named by region, project and id,
 // plus any parent ids.
 func scopedIdentity(target clusterTarget, key, id string, parents ...string) map[string]string {
-	out := map[string]string{"region": target.region, "project": target.project, key: id}
+	out := map[string]string{nameRegion: target.region, nameProject: target.project, key: id}
 	for i := 0; i+1 < len(parents); i += 2 {
 		out[parents[i]] = parents[i+1]
 	}

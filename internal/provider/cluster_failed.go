@@ -3,6 +3,7 @@ package provider
 import (
 	"context"
 	"fmt"
+	"time"
 
 	"github.com/hashicorp/terraform-plugin-framework-validators/stringvalidator"
 	"github.com/hashicorp/terraform-plugin-framework/diag"
@@ -123,20 +124,14 @@ func (r *clusterResource) planClusterRecovery(ctx context.Context, req resource.
 	if resp.Diagnostics.HasError() {
 		return
 	}
-	f := createFacts{stage: createPlan, id: id.ValueString(), record: record,
-		onFailed: onFailed, failure: lastFailed(ctx, req.Private), window: window}
-	if r.meta != nil && r.meta.Client != nil && onFailed.ValueString() != failedKept &&
-		(record.failed() && !onFailed.IsUnknown() || record.pending() && f.failure.waits()) {
-		if target, id, ok := plannedTarget(ctx, r.meta, tfsdk.Plan(req.State)); ok {
-			h := heldCluster{r.meta.Client, target, id, record.UID}
-			if a := readPlannedCluster(ctx, h); a.kind == clusterSame {
-				f.latest = a.snapshot()
-				f.remoteDetail = clusterStates.detail(*a.cluster)
-			}
-		}
-	}
-	resp.Diagnostics.Append(resp.Plan.GetAttribute(ctx, path.Root(onCreateTimeoutAttribute), &f.onCreateTimeout)...)
-	v := decideCreate(f)
+	failure := lastFailed(ctx, req.Private)
+	event, remoteDetail := r.plannedCreatePoll(ctx, req, record, onFailed, failure)
+	var onCreateTimeout types.String
+	resp.Diagnostics.Append(resp.Plan.GetAttribute(ctx, path.Root(onCreateTimeoutAttribute), &onCreateTimeout)...)
+	advanced := advance(createEvidence(record), event)
+	createFailed := waitsOnFailed(onFailed, failure) && ownCreateFailure(record, event.now, false)
+	policy := failedCreatePlanPolicy{onFailed: onFailed, onCreateTimeout: onCreateTimeout, window: window}
+	v := planCreateVerdict(id.ValueString(), remoteDetail, failure, policy, event, advanced, createFailed)
 	resp.Diagnostics.Append(v.diagnostics...)
 	if v.replace {
 		resp.Diagnostics.Append(resp.Plan.SetAttribute(ctx, failedCreateReplacementPath, types.StringUnknown())...)
@@ -146,35 +141,57 @@ func (r *clusterResource) planClusterRecovery(ctx context.Context, req resource.
 	}
 }
 
-func planCreateVerdict(f createFacts) (v createVerdict) {
-	kept := f.onFailed.ValueString() == failedKept
-	if !kept && !f.onFailed.IsUnknown() && f.record.matches(f.latest) {
+func (r *clusterResource) plannedCreatePoll(ctx context.Context, req resource.ModifyPlanRequest, record createRecord, onFailed types.String, failure failedRead) (heldCreatePoll, string) {
+	event := heldCreatePoll{tokenMatched: true}
+	if r.meta == nil || r.meta.Client == nil || onFailed.ValueString() == failedKept ||
+		(!record.failed() || onFailed.IsUnknown()) && (!record.pending() || !failure.waits()) {
+		return event, ""
+	}
+	target, id, ok := plannedTarget(ctx, r.meta, tfsdk.Plan(req.State))
+	if !ok {
+		return event, ""
+	}
+	a := readPlannedCluster(ctx, heldCluster{r.meta.Client, target, id, record.UID})
+	if a.kind != clusterSame {
+		return event, ""
+	}
+	event.now = a.snapshot()
+	return event, clusterStates.detail(*a.cluster)
+}
+
+type failedCreatePlanPolicy struct {
+	onFailed, onCreateTimeout types.String
+	window                    time.Duration
+}
+
+func planCreateVerdict(id, remoteDetail string, failure failedRead, policy failedCreatePlanPolicy, event heldCreatePoll, advanced evidenceResult, createFailed bool) (v createVerdict) {
+	kept := policy.onFailed.ValueString() == failedKept
+	if !kept && !policy.onFailed.IsUnknown() && advanced.record.matches(event.now) {
 		v.replace = true
-		v.diagnostics.AddWarning(fmt.Sprintf("The plan replaces cluster %q after its create failed", f.id),
-			redactDiagnosticText(fmt.Sprintf("The platform still reports the cluster `failed`%s. Applying this plan deletes UID %s and creates the cluster again.", f.remoteDetail, f.record.UID)))
+		v.diagnostics.AddWarning(fmt.Sprintf("The plan replaces cluster %q after its create failed", id),
+			redactDiagnosticText(fmt.Sprintf("The platform still reports the cluster `failed`%s. Applying this plan deletes UID %s and creates the cluster again.", remoteDetail, advanced.record.UID)))
 		return v
 	}
-	v.resume = !kept && f.failure.waits()
-	createFailed := v.resume && f.ownFailure()
-	summary := fmt.Sprintf("Cluster %q is failed", f.id)
+	v.resume = waitsOnFailed(policy.onFailed, failure)
+	summary := fmt.Sprintf("Cluster %q is failed", id)
 	limits := "The platform doesn't scale or upgrade a `failed` cluster, though its `tags`, " +
 		"`display_name` and `description` can still change."
 	var what string
 	switch {
-	case !f.failure.waits():
+	case !failure.waits():
 		summary += " after a cancel"
 		what = "That's what cancelling its operation leaves, so the plan doesn't change it. " + limits
 	case kept:
 		what = "`on_failed` is `keep`, so the plan doesn't change it. " + limits
 	case createFailed:
 		what = fmt.Sprintf("Its create didn't finish. The platform can still bring it back to `active`. The plan updates it. `terraform apply` waits until it recovers or stays `failed` for %s after its operation completed. "+
-			"If it stays `failed` that long, the apply records that its create failed without deleting it, and the next plan replaces the cluster. If the create timeout ends first, nothing is deleted and the next plan tries again.", shortDuration(f.window))
+			"If it stays `failed` that long, the apply records that its create failed without deleting it, and the next plan replaces the cluster. If the create timeout ends first, nothing is deleted and the next plan tries again.", shortDuration(policy.window))
 	default:
-		what = fmt.Sprintf("Its last change didn't finish. The platform can still bring it back to `active`. The plan updates it. `terraform apply` waits up to %s for it to recover. If it doesn't, the apply fails and nothing is deleted.", shortDuration(f.window))
+		what = fmt.Sprintf("Its last change didn't finish. The platform can still bring it back to `active`. The plan updates it. `terraform apply` waits up to %s for it to recover. If it doesn't, the apply fails and nothing is deleted.", shortDuration(policy.window))
 	}
-	detail := fmt.Sprintf("The platform reports the cluster `failed`%s. %s", f.failure.Detail, what)
+	detail := fmt.Sprintf("The platform reports the cluster `failed`%s. %s", failure.Detail, what)
 	if !createFailed {
-		detail += " " + failedAdvice(f.record.recoversUnattended(f.onCreateTimeout))
+		detail += " " + failedAdvice(advanced.record.recoversUnattended(policy.onCreateTimeout))
 	}
 	if v.resume {
 		detail += " To keep the cluster as it is, and plan no change for it, set `on_failed = \"keep\"`."
@@ -190,7 +207,7 @@ func failedAdvice(keepsCreates bool) string {
 	if keepsCreates {
 		return "The provider plans no replacement without proof that this cluster's own create failed. Plan and apply the same configuration to wait again, or run `terraform destroy`."
 	}
-	return replaceAdvice("cluster", ResourceName(clusterResourceSuffix))
+	return replaceAdvice(nameCluster, ResourceName(clusterResourceSuffix))
 }
 
 // clusterWaitsOutFailed is resumable's waitsOutFailed for a cluster, nil when

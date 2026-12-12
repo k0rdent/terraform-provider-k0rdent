@@ -110,11 +110,11 @@ func networkListSpec() listSpec {
 		newResource: newNetworkResource,
 		description: "Every network in a project that a tenant made. " + goingAwayNote,
 		attributes: scopedAttributes(map[string]listschema.Attribute{
-			"include_platform_owned": listPlatformOwnedAttribute("networks", "cluster_id"),
+			nameIncludePlatformOwned: listPlatformOwnedAttribute("networks", nameClusterID),
 		}),
 		find: func(ctx context.Context, meta *Meta, config listConfig, diags *diag.Diagnostics) []listedObject {
 			target, ok := listScope(meta, config, diags)
-			owned := config.flag("include_platform_owned", diags)
+			owned := config.flag(nameIncludePlatformOwned, diags)
 			if !ok || diags.HasError() {
 				return nil
 			}
@@ -148,17 +148,17 @@ func subnetListSpec() listSpec {
 		description: "Every subnet a tenant made, on one network or on every network in a project. " +
 			goingAwayNote,
 		attributes: scopedAttributes(map[string]listschema.Attribute{
-			"network": listschema.StringAttribute{
+			nameNetwork: listschema.StringAttribute{
 				Optional:            true,
 				MarkdownDescription: "Network to search. Left out, every network in the project is searched.",
 				Validators:          idValidators(),
 			},
-			"include_platform_owned": listPlatformOwnedAttribute("subnets", "cluster_id"),
+			nameIncludePlatformOwned: listPlatformOwnedAttribute("subnets", nameClusterID),
 		}),
 		find: func(ctx context.Context, meta *Meta, config listConfig, diags *diag.Diagnostics) []listedObject {
 			target, scoped := listScope(meta, config, diags)
-			owned := config.flag("include_platform_owned", diags)
-			network, named := known(config.str("network", diags))
+			owned := config.flag(nameIncludePlatformOwned, diags)
+			network, named := known(config.str(nameNetwork, diags))
 			if !scoped || diags.HasError() {
 				return nil
 			}
@@ -178,14 +178,14 @@ func subnetListSpec() listSpec {
 				}
 			}
 			var out []listedObject
-			found := underEach(networks, "network", !named, diags, func(net string, d *diag.Diagnostics) bool {
+			found := underEach(networks, nameNetwork, !named, diags, func(net string, d *diag.Diagnostics) bool {
 				rows, ok := listSubnets(ctx, meta, target, net, d)
 				for _, s := range rows {
 					id := deref(s.Id)
 					if id == "" || goingAway(stateString(s.State)) || (s.ClusterId != nil && !owned) {
 						continue
 					}
-					out = append(out, listedObject{scopedIdentity(target, "id", id, "network", net),
+					out = append(out, listedObject{scopedIdentity(target, "id", id, nameNetwork, net),
 						displayName(s.DisplayName, id)})
 				}
 				return ok
@@ -204,11 +204,11 @@ func securityGroupListSpec() listSpec {
 		newResource: newSecurityGroupResource,
 		description: "Every security group in a project that a tenant made. " + goingAwayNote,
 		attributes: scopedAttributes(map[string]listschema.Attribute{
-			"include_platform_owned": listPlatformOwnedAttribute("security groups, each VPC's default,", "owner_kind"),
+			nameIncludePlatformOwned: listPlatformOwnedAttribute("security groups, each VPC's default,", nameOwnerKind),
 		}),
 		find: func(ctx context.Context, meta *Meta, config listConfig, diags *diag.Diagnostics) []listedObject {
 			target, ok := listScope(meta, config, diags)
-			owned := config.flag("include_platform_owned", diags)
+			owned := config.flag(nameIncludePlatformOwned, diags)
 			if !ok || diags.HasError() {
 				return nil
 			}
@@ -362,12 +362,12 @@ func projectListSpec() listSpec {
 		description: "Every project the provider's credential can see, in one organization or in all " +
 			"of them. " + goingAwayNote,
 		attributes: map[string]listschema.Attribute{
-			"organization_id": listOrganizationAttribute(false,
+			nameOrganizationID: listOrganizationAttribute(false,
 				"Left out, every organization the credential can see is searched."),
 		},
 		find: func(ctx context.Context, meta *Meta, config listConfig, diags *diag.Diagnostics) []listedObject {
 			var params k0rdent.ListProjectsParams
-			if org, ok := known(config.str("organization_id", diags)); ok {
+			if org, ok := known(config.str(nameOrganizationID, diags)); ok {
 				params.OrganizationId = &org
 			}
 			if diags.HasError() {
@@ -383,7 +383,7 @@ func projectListSpec() listSpec {
 				if id == "" || org == "" || goingAway(stateString(p.Status)) {
 					continue
 				}
-				out = append(out, listedObject{map[string]string{"organization_id": org, "id": id},
+				out = append(out, listedObject{map[string]string{nameOrganizationID: org, "id": id},
 					displayName(p.DisplayName, id)})
 			}
 			return out

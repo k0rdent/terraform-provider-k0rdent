@@ -213,7 +213,7 @@ func (r *webhookSubscriptionResource) Schema(_ context.Context, _ resource.Schem
 					"receivers can tell whether they've caught up. It isn't `secret_wo_version`.",
 				PlanModifiers: []planmodifier.Int64{keepUnlessChanged("secret_wo_version")},
 			},
-			"is_active": schema.BoolAttribute{
+			nameIsActive: schema.BoolAttribute{
 				Computed: true,
 				MarkdownDescription: "Whether the platform delivers events to your `url`. It reads `false` once " +
 					"the platform has turned the subscription off because deliveries to your `url` kept failing, and that " +
@@ -223,13 +223,13 @@ func (r *webhookSubscriptionResource) Schema(_ context.Context, _ resource.Schem
 					"without it the plan only warns.",
 				PlanModifiers: []planmodifier.Bool{keepUnlessChanged("secret_wo_version")},
 			},
-			"created_at": schema.StringAttribute{
+			nameCreatedAt: schema.StringAttribute{
 				Computed:            true,
 				MarkdownDescription: "When the subscription was created, as RFC 3339.",
 				PlanModifiers:       []planmodifier.String{stringplanmodifier.UseStateForUnknown()},
 			},
 			// Only the platform moves it, and only a refresh reads it moving.
-			"disabled_at": schema.StringAttribute{
+			nameDisabledAt: schema.StringAttribute{
 				Computed:            true,
 				MarkdownDescription: webhookDisabledAtDescription,
 				PlanModifiers:       []planmodifier.String{stringplanmodifier.UseStateForUnknown()},
@@ -554,7 +554,7 @@ func (r *webhookSubscriptionResource) replaceDisabled(ctx context.Context, state
 	history := fmt.Sprintf("Its delivery history goes with it, so read the `%s` data source first to keep "+
 		"the failures that turned it off.", ResourceName(webhookDeliveriesDataSourceSuffix))
 	if secret.IsNull() {
-		resp.Diagnostics.AddAttributeWarning(path.Root("is_active"), "The platform turned this subscription off",
+		resp.Diagnostics.AddAttributeWarning(path.Root(nameIsActive), "The platform turned this subscription off",
 			fmt.Sprintf("Subscription %s gets no more events. The platform turned it off because "+
 				"deliveries to your `url` kept failing, and it can't be turned back on. Replacing it needs a "+
 				"signing secret, and this configuration sets no `secret_wo`, so nothing is planned. Set "+
@@ -562,9 +562,9 @@ func (r *webhookSubscriptionResource) replaceDisabled(ctx context.Context, state
 				id, history))
 		return true
 	}
-	resp.Diagnostics.Append(resp.Plan.SetAttribute(ctx, path.Root("is_active"), types.BoolUnknown())...)
-	resp.RequiresReplace = append(resp.RequiresReplace, path.Root("is_active"))
-	resp.Diagnostics.AddAttributeWarning(path.Root("is_active"), "The platform turned this subscription off, so it's replaced",
+	resp.Diagnostics.Append(resp.Plan.SetAttribute(ctx, path.Root(nameIsActive), types.BoolUnknown())...)
+	resp.RequiresReplace = append(resp.RequiresReplace, path.Root(nameIsActive))
+	resp.Diagnostics.AddAttributeWarning(path.Root(nameIsActive), "The platform turned this subscription off, so it's replaced",
 		fmt.Sprintf("Subscription %s gets no more events. The platform turned it off because deliveries "+
 			"to your `url` kept failing, and a subscription it turned off can only be deleted and created "+
 			"again. Applying this plan does that, so the subscription gets a new id. Fix the server that "+
@@ -734,7 +734,7 @@ var webhookURL = stringCheck{
 			return "Not an absolute URL",
 				fmt.Sprintf("%q has to be an absolute URL, scheme and host included, such as "+
 					"https://hooks.example.com/k0rdent. The platform POSTs to it from outside this configuration.", raw)
-		case u.Scheme != "http" && u.Scheme != "https":
+		case u.Scheme != "http" && u.Scheme != schemeHTTPS:
 			return "Not an http or https URL",
 				fmt.Sprintf("%q uses %q, and the platform only delivers over http or https.", raw, u.Scheme)
 		case u.User != nil:

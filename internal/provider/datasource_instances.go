@@ -86,12 +86,12 @@ func instanceAttributes() map[string]schema.Attribute {
 			Computed:            true,
 			MarkdownDescription: "The same identity as `id`, in UUID form.",
 		},
-		"instance_group": schema.StringAttribute{
+		nameInstanceGroup: schema.StringAttribute{
 			Computed: true,
 			MarkdownDescription: "Id of the instance group that holds this host, the value a " +
 				"file store grant's `ref` takes.",
 		},
-		"node_pool": schema.StringAttribute{
+		nameNodePool: schema.StringAttribute{
 			Computed:            true,
 			MarkdownDescription: "The group's node pool this host was provisioned into.",
 		},
@@ -103,13 +103,13 @@ func instanceAttributes() map[string]schema.Attribute {
 			Computed:            true,
 			MarkdownDescription: "The host's effective hostname right now. Usually `server_slug`.",
 		},
-		"state": schema.StringAttribute{
+		nameState: schema.StringAttribute{
 			Computed: true,
 			MarkdownDescription: "Lifecycle state, read from the host on every request: " +
 				"`not_provisioned`, `provisioning`, `running`, `deprovisioning`, `deleting`, " +
 				"`degraded` or `unknown`.",
 		},
-		"state_message": schema.StringAttribute{
+		nameStateMessage: schema.StringAttribute{
 			Computed:            true,
 			MarkdownDescription: "Why the instance is in `state`. Null while `running`.",
 		},
@@ -128,11 +128,11 @@ func instanceAttributes() map[string]schema.Attribute {
 				"which is also how an operation that succeeded reads: the platform doesn't report success. " +
 				"Separate from `state`.",
 		},
-		"created_at": schema.StringAttribute{
+		nameCreatedAt: schema.StringAttribute{
 			Computed:            true,
 			MarkdownDescription: "When the instance was created, as RFC 3339.",
 		},
-		"self_link": schema.StringAttribute{
+		nameSelfLink: schema.StringAttribute{
 			Computed:            true,
 			MarkdownDescription: "Platform-defined reference to this instance.",
 		},
@@ -151,7 +151,7 @@ func instanceAttributes() map[string]schema.Attribute {
 						Computed:            true,
 						MarkdownDescription: "`ethernet` or `infiniband`.",
 					},
-					"mac_address": schema.StringAttribute{
+					nameMACAddress: schema.StringAttribute{
 						Computed: true,
 						MarkdownDescription: "Hardware address of an Ethernet interface, in the " +
 							"colon-separated form a file store grant's `mac_address` takes. Null " +
@@ -228,22 +228,22 @@ func (d *instancesDataSource) Schema(_ context.Context, _ datasource.SchemaReque
 			"`mac_address` or `guid` narrows a `" + ResourceName(fileStoreResourceSuffix) + "` " +
 			"grant to one interface.",
 		Attributes: map[string]schema.Attribute{
-			"region":  dataSourceRegionAttribute(),
-			"project": dataSourceProjectAttribute(),
-			"instance_group": schema.StringAttribute{
+			nameRegion:  dataSourceRegionAttribute(),
+			nameProject: dataSourceProjectAttribute(),
+			nameInstanceGroup: schema.StringAttribute{
 				Optional:            true,
 				MarkdownDescription: "Only return the hosts of the instance group with this id. Filtered by the platform.",
 				Validators:          []validator.String{urlSafeIdentifier},
 			},
-			"node_pool": schema.StringAttribute{
+			nameNodePool: schema.StringAttribute{
 				Optional: true,
 				MarkdownDescription: "Only return the hosts provisioned into a node pool with this name. " +
 					"Pool names come from the ClusterType, so on its own this matches that pool in " +
 					"every group: set `instance_group` too for one group's pool. Filtered by the platform.",
 				Validators: []validator.String{urlSafeIdentifier},
 			},
-			"state": func() schema.StringAttribute {
-				a := stateFilterAttribute("hosts", "state", instanceStatesFilter, true)
+			nameState: func() schema.StringAttribute {
+				a := stateFilterAttribute("hosts", nameState, instanceStatesFilter, true)
 				a.MarkdownDescription += " `deleted` returns the instances the platform keeps a record " +
 					"of after they're gone, which an ordinary read leaves out: the platform turns its " +
 					"`showDeleted` on for that state. Those records are never reaped, so a long-lived " +

@@ -73,7 +73,7 @@ func (r *clusterResource) explainFailure(ctx context.Context, target clusterTarg
 	quoted, readErr := r.runtimeEvents(readCtx, target, id)
 	if readErr != nil {
 		tflog.Debug(ctx, "the runtime event log could not be read, so the failure is reported without it",
-			map[string]any{"cluster": id, "error": redactDiagnosticText(readErr.Error())})
+			map[string]any{nameCluster: id, nameError: redactDiagnosticText(readErr.Error())})
 		return err
 	}
 	return withRuntimeEvents{err: err, quoted: quoted}
@@ -87,7 +87,7 @@ func (r *clusterResource) runtimeEvents(ctx context.Context, target clusterTarge
 		Limit: &limit,
 		// Left out, the operation is the current or last one, which is the
 		// one that failed.
-		Level: &k0rdent.ClusterRuntimeEventLevelFilter{"warn", "error"},
+		Level: &k0rdent.ClusterRuntimeEventLevelFilter{"warn", nameError},
 	}
 	var last []k0rdent.ClusterRuntimeEvent
 	total := 0
@@ -108,7 +108,7 @@ func (r *clusterResource) runtimeEvents(ctx context.Context, target clusterTarge
 		for _, e := range got.JSON200.Events {
 			// The filter is the platform's, and checked again here so a line
 			// it let through can't stand in for a warning.
-			if e.Level == nil || (*e.Level != "warn" && *e.Level != "error") {
+			if e.Level == nil || (*e.Level != "warn" && *e.Level != nameError) {
 				continue
 			}
 			total++
@@ -204,12 +204,12 @@ func (f *eventFollower) poll(ctx context.Context) {
 	if err != nil {
 		f.off = true
 		tflog.Debug(ctx, "the runtime event log could not be read, so the wait goes on without it",
-			map[string]any{"cluster": f.id, "error": redactDiagnosticText(err.Error())})
+			map[string]any{nameCluster: f.id, nameError: redactDiagnosticText(err.Error())})
 		return
 	}
 	for i := range got.JSON200.Events {
 		e := got.JSON200.Events[i]
-		tflog.Info(ctx, "k0rdent: "+redactDiagnosticText(runtimeEventLine(e)), map[string]any{"cluster": f.id})
+		tflog.Info(ctx, "k0rdent: "+redactDiagnosticText(runtimeEventLine(e)), map[string]any{nameCluster: f.id})
 		f.last = &e
 	}
 	// An empty page carries no cursor, and the next poll keeps the old one.

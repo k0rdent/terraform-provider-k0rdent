@@ -226,18 +226,18 @@ func (t rateLimitTransport) waitAfterAnswer(ctx context.Context, req *http.Reque
 		_, err = io.Copy(io.Discard, resp.Body)
 	}
 	if err != nil {
-		tflog.Trace(ctx, "could not drain a retried response", map[string]any{"error": redactDiagnosticText(err.Error())})
+		tflog.Trace(ctx, "could not drain a retried response", map[string]any{nameError: redactDiagnosticText(err.Error())})
 	}
 	_ = resp.Body.Close()
 	answer := k0rdent.CheckResponse(resp, body)
 
 	logWait(ctx, what+", waiting before retrying", wait, withRequestID(map[string]any{
-		"status":         resp.StatusCode,
-		"method":         req.Method,
+		nameStatus:       resp.StatusCode,
+		nameMethod:       req.Method,
 		"path":           req.URL.EscapedPath(),
 		"wait":           wait.String(),
 		"platform_asked": asked,
-		"attempt":        attempt + 1,
+		nameAttempt:      attempt + 1,
 	}, resp, body))
 	if err := t.sleep(ctx, wait); err != nil {
 		return false, fmt.Errorf("stopped waiting to retry %s %s, which the platform had answered %w: %w",
@@ -255,11 +255,11 @@ func (t rateLimitTransport) waitAfterDrop(ctx context.Context, req *http.Request
 		return dropped
 	}
 	logWait(ctx, whyDropped+", waiting before retrying", wait, map[string]any{
-		"method":  req.Method,
-		"path":    req.URL.EscapedPath(),
-		"wait":    wait.String(),
-		"attempt": attempt + 1,
-		"error":   redactDiagnosticText(dropped.Error()),
+		nameMethod:  req.Method,
+		"path":      req.URL.EscapedPath(),
+		"wait":      wait.String(),
+		nameAttempt: attempt + 1,
+		nameError:   redactDiagnosticText(dropped.Error()),
 	})
 	if err := t.sleep(ctx, wait); err != nil {
 		return fmt.Errorf("stopped waiting to retry %s %s after %w: %w", req.Method, req.URL.EscapedPath(), dropped, err)
@@ -337,7 +337,7 @@ func idempotentMethod(method string) bool {
 var post503Decisions = map[string]post503Decision{
 	// The bounded wait on the VPC's row lock ran out, or a serialization
 	// failure or deadlock.
-	"createVPCPeering": {
+	operationCreateVPCPeering: {
 		says:    "NOTHING was written: no peering was created, so unlike the `504` below this is safe to retry as-is.",
 		resends: true,
 	},

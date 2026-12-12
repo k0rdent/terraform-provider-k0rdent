@@ -38,11 +38,11 @@ func TestAFailedClusterWarningAdvisesKeepOnlyWhereThePlanWaits(t *testing.T) {
 		{"after a cancel, kept", string(k0rdent.StateReasonCANCELLED), true, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			f := createFacts{stage: createPlan, id: "c1", state: failedState, failure: failedRead{Reason: tc.reason}, window: time.Minute}
+			f := createVerdictFixture{id: "c1", state: failedState, failure: failedRead{Reason: tc.reason}, window: time.Minute}
 			if tc.kept {
 				f.onFailed = types.StringValue(failedKept)
 			}
-			diags := decideCreate(f).diagnostics
+			diags := plannedCreateReport(&f).diagnostics
 			warnings := diags.Warnings()
 			if len(warnings) != 1 || diags.HasError() {
 				t.Fatalf("want one warning and no error, got %v", diags)
@@ -62,7 +62,7 @@ func TestAFailedClusterWarningAdvisesKeepOnlyWhereThePlanWaits(t *testing.T) {
 // never told to run `-replace` or set `allow_replace` on a failed cluster.
 func TestAFailedKeptCreateIsNeverAdvisedToReplace(t *testing.T) {
 	t.Parallel()
-	diags := decideCreate(createFacts{stage: createPlan, id: "c1", state: failedState, onCreateTimeout: types.StringValue(createTimeoutKeeps),
+	diags := plannedCreateReport(&createVerdictFixture{id: "c1", state: failedState, onCreateTimeout: types.StringValue(createTimeoutKeeps),
 		failure: failedRead{Reason: "RESERVATION_FAILED"}, window: time.Minute}).diagnostics
 	if text := diagText(diags); strings.Contains(text, "-replace") || strings.Contains(text, "allow_replace") ||
 		strings.Contains(text, "then `terraform apply`") || !strings.Contains(text, "plans no replacement without proof") {
@@ -134,7 +134,7 @@ func TestATokenCreateThatTimesOutAdvisesNoUntaint(t *testing.T) {
 	platform := hardwarePlatform(t, "cluster")
 	run := hardwareRun(t, "cluster", platform, map[string]tftypes.Value{
 		createTokenAttribute: tftypes.NewValue(tftypes.String, "durable-token"),
-	}, map[string]string{"create": "1s"})
+	}, map[string]string{"create": "1s", "update": "1s"})
 	null := tftypes.NewValue(run.obj, nil)
 	got := run.apply(context.Background(), null, run.plan(null, nil))
 	text := strings.Join(diagnosticErrors(got.diags), "\n")
@@ -154,7 +154,7 @@ func TestATokenCreatedClusterGetsNoManualAdviceAtEachStep(t *testing.T) {
 	platform.createState = "active"
 	run := hardwareRun(t, "cluster", platform, map[string]tftypes.Value{
 		createTokenAttribute: tftypes.NewValue(tftypes.String, "durable-token"),
-	}, map[string]string{"create": "5s"})
+	}, map[string]string{"create": "5s", "update": "5s"})
 	null := tftypes.NewValue(run.obj, nil)
 	created := run.apply(context.Background(), null, run.plan(null, nil))
 	if errs := diagnosticErrors(created.diags); len(errs) != 0 {

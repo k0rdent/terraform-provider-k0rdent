@@ -7,6 +7,7 @@ linters:
     - durationcheck
     - errcheck
     - forbidigo
+    - goconst
     - govet
     - ineffassign
     - makezero
@@ -46,6 +47,10 @@ linters:
     errcheck:
       check-type-assertions: true
       check-blank: true
+    goconst:
+      min-len: 5
+      min-occurrences: 3
+      ignore-tests: true
     govet:
       enable-all: true
       disable:
@@ -84,6 +89,10 @@ linters:
       - linters: [forbidigo]
         path: ^internal/provider/kubeconfig_relay\.go$
         text: RoundTrip
+      # These test and live-check harnesses aren't shipped provider code.
+      # Their repeated API field names are fixture data, kept at point of use.
+      - linters: [goconst]
+        path: ^internal/(realapi|tools/fakeapi)/
       # The client's tests are copied from k0rdent-clients, which lints them
       # under its own configuration.
       - linters: [durationcheck, errcheck, govet, revive, unconvert]

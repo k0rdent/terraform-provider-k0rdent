@@ -31,6 +31,11 @@ import (
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/quiet"
 )
 
+const (
+	toolDocker  = "docker"
+	toolKubectl = "kubectl"
+)
+
 func main() {
 	os.Exit(run(os.Environ(), osKind(runtime.GOOS), ".", os.Stdout))
 }
@@ -185,10 +190,10 @@ var hints = map[string][3]string{
 	"go":        {"install: brew install go", "install: https://go.dev/doc/install  (need GOMIN+; apt's golang-go is often too old)", "install Go GOMIN+ from https://go.dev/doc/install"},
 	"terraform": {"install: brew install hashicorp/tap/terraform   or: brew install opentofu", "install: HashiCorp apt, https://developer.hashicorp.com/terraform/install  or OpenTofu", "install Terraform from https://developer.hashicorp.com/terraform/install"},
 	"python3":   {"install: brew install python", "install: sudo apt-get install -y python3", "install Python 3"},
-	"docker":    {"install Docker Desktop or OrbStack", "install Docker Engine: https://docs.docker.com/engine/install/", "install Docker"},
+	toolDocker:  {"install Docker Desktop or OrbStack", "install Docker Engine: https://docs.docker.com/engine/install/", "install Docker"},
 	"kind":      {"install: brew install kind", "install kind: https://kind.sigs.k8s.io/docs/user/quick-start/#installation", "install kind: https://kind.sigs.k8s.io/docs/user/quick-start/#installation"},
 	"helm":      {"install: brew install helm", "install helm: https://helm.sh/docs/intro/install/", "install helm: https://helm.sh/docs/intro/install/"},
-	"kubectl":   {"install: brew install kubectl", "install kubectl: https://kubernetes.io/docs/tasks/tools/", "install kubectl: https://kubernetes.io/docs/tasks/tools/"},
+	toolKubectl: {"install: brew install kubectl", "install kubectl: https://kubernetes.io/docs/tasks/tools/", "install kubectl: https://kubernetes.io/docs/tasks/tools/"},
 	"jq":        {"install: brew install jq", "install: sudo apt-get install -y jq", "install jq"},
 	"uv":        {"install: brew install uv", "install uv: curl -LsSf https://astral.sh/uv/install.sh | sh", "install uv: https://docs.astral.sh/uv/getting-started/installation/"},
 	"daemon":    {"start OrbStack or Docker Desktop, then re-run this", "start the daemon: sudo systemctl start docker   (or equivalent), then re-run this", "start the Docker daemon, then re-run this"},

@@ -18,6 +18,11 @@ import (
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/quiet"
 )
 
+const (
+	gpgHomeDirFlag = "--homedir"
+	ghBodyFlag     = "--body"
+)
+
 // The signing key check finds a rotation that's due, a key about to expire,
 // or a secret that doesn't match the published key before a release needs
 // it. A release finds out the same things, but only once its tag exists, and
@@ -209,7 +214,7 @@ func (c *signingCheck) run() bool {
 	parent := parents[0]
 
 	current := currentSubkey(keys, c.now)
-	if c.mode == "secret" && !c.secret(parent, keys, current) {
+	if c.mode == signingKeySecretMode && !c.secret(parent, keys, current) {
 		return false
 	}
 
@@ -241,7 +246,7 @@ func (c *signingCheck) run() bool {
 		summary += " expires " + isoDate(current.expires)
 	}
 	summary += ", rotate by " + isoDate(current.created+subkeyRotateDays*day)
-	if c.mode == "secret" {
+	if c.mode == signingKeySecretMode {
 		summary += ". The secret signs, holds no parent, and matches " + c.keyfile
 	}
 	c.stdout.Println(summary)
@@ -296,7 +301,7 @@ func (c *signingCheck) secret(parent gpgKey, keys []gpgKey, current *gpgKey) boo
 	}
 	verifier := filepath.Join(work, "public")
 	defer func() {
-		quiet.Run(nil, "", "gpgconf", "--homedir", verifier, "--kill", "all")
+		quiet.Run(nil, "", "gpgconf", gpgHomeDirFlag, verifier, "--kill", "all")
 		_ = os.RemoveAll(work)
 	}()
 	probe, sig, err := c.signProbe(work, verifier, asSet, fpr)
@@ -415,14 +420,14 @@ func (c *signingCheck) verifyProbe(verifier, probe, sig, fpr string, keys []gpgK
 	// Verified with the committed key alone, as someone installing a release
 	// would. VALIDSIG's first field is the key that signed, and its last the
 	// primary key.
-	if _, err := c.gpg("", "--homedir", verifier, "--import", c.keyfile); err != nil {
+	if _, err := c.gpg("", gpgHomeDirFlag, verifier, "--import", c.keyfile); err != nil {
 		c.error("Unreadable signing key", "gpg couldn't import "+c.keyfile+" to verify against it.")
 		return
 	}
 	holds := func(fp string, kind string) bool {
 		return slices.ContainsFunc(keys, func(k gpgKey) bool { return k.fpr == fp && (kind == "" || k.kind == kind) })
 	}
-	status := c.status("--homedir", verifier, "--status-fd=1", "--verify", sig, probe)
+	status := c.status(gpgHomeDirFlag, verifier, "--status-fd=1", "--verify", sig, probe)
 	f := validSigFields(status, func(f []string) bool { return len(f) > 9 && (f[2] == fpr || f[len(f)-1] == fpr) })
 	if f == nil {
 		// The secret's own keyring names the subkey that signed, which says
@@ -542,7 +547,7 @@ func remind(dueFile string, e env, gh gh, stdout *cliout.Writer) error {
 		if _, err := gh("label", "create", label, "--color", "FBCA04", "--description", "The release signing key is due to rotate"); err != nil {
 			stdout.Printf("label %s not created, as it exists already or: %v\n", label, err)
 		}
-		url, err := gh("issue", "create", "--title", title, "--label", label, "--body", body)
+		url, err := gh("issue", "create", "--title", title, "--label", label, ghBodyFlag, body)
 		if err != nil {
 			return err
 		}
@@ -553,11 +558,11 @@ func remind(dueFile string, e env, gh gh, stdout *cliout.Writer) error {
 		if err != nil {
 			return err
 		}
-		if _, err := gh("issue", "edit", number, "--title", title, "--body", body); err != nil {
+		if _, err := gh("issue", "edit", number, "--title", title, ghBodyFlag, body); err != nil {
 			return err
 		}
 		if strings.TrimSpace(string(before)) != title {
-			if _, err := gh("issue", "comment", number, "--body", "Now due: "+title+". "+e["RUN_URL"]); err != nil {
+			if _, err := gh("issue", "comment", number, ghBodyFlag, "Now due: "+title+". "+e["RUN_URL"]); err != nil {
 				return err
 			}
 		}
@@ -583,7 +588,7 @@ func remind(dueFile string, e env, gh gh, stdout *cliout.Writer) error {
 		}) {
 			continue
 		}
-		if _, err := gh("issue", "comment", other, "--body", "The signing key rotation is tracked in #"+number+", which the nightly keeps up to date. This issue isn't changed by it. "+pointer); err != nil {
+		if _, err := gh("issue", "comment", other, ghBodyFlag, "The signing key rotation is tracked in #"+number+", which the nightly keeps up to date. This issue isn't changed by it. "+pointer); err != nil {
 			return err
 		}
 	}

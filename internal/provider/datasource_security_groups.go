@@ -22,7 +22,7 @@ var (
 )
 
 const (
-	securityGroupsDataSourceSuffix          = "security_groups"
+	securityGroupsDataSourceSuffix          = nameSecurityGroups
 	effectiveSecurityGroupsDataSourceSuffix = "effective_security_groups"
 	vpcPeeringsDataSourceSuffix             = "vpc_peerings"
 )
@@ -108,8 +108,8 @@ func (d *securityGroupsDataSource) Schema(_ context.Context, _ datasource.Schema
 			"A group with `owner_kind` set is the platform's. It cannot be modified or deleted, " +
 			"and attaching it anywhere but its own VPC is refused.",
 		Attributes: map[string]schema.Attribute{
-			"region":  dataSourceRegionAttribute(),
-			"project": dataSourceProjectAttribute(),
+			nameRegion:  dataSourceRegionAttribute(),
+			nameProject: dataSourceProjectAttribute(),
 			"only_tenant_owned": schema.BoolAttribute{
 				Optional: true,
 				MarkdownDescription: "Return only the groups with no `owner_kind`, which are the " +
@@ -117,10 +117,10 @@ func (d *securityGroupsDataSource) Schema(_ context.Context, _ datasource.Schema
 					"Filtered in the provider: the list operation takes no filter for it.",
 			},
 			"tags":               tagsFilterAttribute("groups"),
-			"display_name_regex": displayNameRegexAttribute("groups"),
-			"state":              stateFilterAttribute("groups", "state", securityGroupStatesFilter, true),
+			nameDisplayNameRegex: displayNameRegexAttribute("groups"),
+			nameState:            stateFilterAttribute("groups", nameState, securityGroupStatesFilter, true),
 			// See ADR 0006.
-			"security_groups": schema.ListNestedAttribute{
+			nameSecurityGroups: schema.ListNestedAttribute{
 				Computed: true,
 				MarkdownDescription: "The groups, sorted by `id`, which is the group's name and " +
 					"never changes. That order is stable under a reorder upstream but not under " +
@@ -129,13 +129,13 @@ func (d *securityGroupsDataSource) Schema(_ context.Context, _ datasource.Schema
 					"`security_groups[0]`.",
 				NestedObject: schema.NestedAttributeObject{
 					Attributes: map[string]schema.Attribute{
-						"id":           schema.StringAttribute{Computed: true, MarkdownDescription: "The group's name."},
-						"display_name": readDisplayNameAttribute(),
-						"tags":         listedTagsAttribute(),
-						"rule_count":   schema.Int64Attribute{Computed: true, MarkdownDescription: "Rules in the group, ingress plus egress."},
-						"owner_kind":   schema.StringAttribute{Computed: true, MarkdownDescription: "`vpc` on a platform-owned default group, null on a tenant's own."},
-						"state":        readStateAttribute(),
-						"self_link":    readSelfLinkAttribute(),
+						"id":            schema.StringAttribute{Computed: true, MarkdownDescription: "The group's name."},
+						nameDisplayName: readDisplayNameAttribute(),
+						"tags":          listedTagsAttribute(),
+						nameRuleCount:   schema.Int64Attribute{Computed: true, MarkdownDescription: "Rules in the group, ingress plus egress."},
+						nameOwnerKind:   schema.StringAttribute{Computed: true, MarkdownDescription: "`vpc` on a platform-owned default group, null on a tenant's own."},
+						nameState:       readStateAttribute(),
+						nameSelfLink:    readSelfLinkAttribute(),
 					},
 				},
 			},
@@ -254,8 +254,8 @@ func (d *effectiveSecurityGroupsDataSource) Schema(_ context.Context, _ datasour
 			"error, and it is always the case on a fabric backend with no security-group " +
 			"construct behind it, where neither binding can be enforced.",
 		Attributes: map[string]schema.Attribute{
-			"region":  dataSourceRegionAttribute(),
-			"project": dataSourceProjectAttribute(),
+			nameRegion:  dataSourceRegionAttribute(),
+			nameProject: dataSourceProjectAttribute(),
 			"object_kind": schema.StringAttribute{
 				Required: true,
 				MarkdownDescription: enumProse(k0rdent.ListSecurityGroupsEffectiveParamsObjectKindValues()) +
@@ -275,7 +275,7 @@ func (d *effectiveSecurityGroupsDataSource) Schema(_ context.Context, _ datasour
 				NestedObject: schema.NestedAttributeObject{
 					Attributes: map[string]schema.Attribute{
 						"id": schema.StringAttribute{Computed: true, MarkdownDescription: "The VPC's id."},
-						"security_groups": schema.ListNestedAttribute{
+						nameSecurityGroups: schema.ListNestedAttribute{
 							Computed: true,
 							MarkdownDescription: "The groups reaching interfaces in this VPC, " +
 								"owner-bound first and then the VPC's own, deduplicated. Order is " +
@@ -289,8 +289,8 @@ func (d *effectiveSecurityGroupsDataSource) Schema(_ context.Context, _ datasour
 										MarkdownDescription: "What bound it: `cluster`, `instance_group` or `vpc`. " +
 											"This is how you tell a group you attached to the VPC from one the owner carries.",
 									},
-									"source_id":  schema.StringAttribute{Computed: true, MarkdownDescription: "Id of the object that bound it."},
-									"rule_count": schema.Int64Attribute{Computed: true, MarkdownDescription: "Rules in the group."},
+									"source_id":   schema.StringAttribute{Computed: true, MarkdownDescription: "Id of the object that bound it."},
+									nameRuleCount: schema.Int64Attribute{Computed: true, MarkdownDescription: "Rules in the group."},
 								},
 							},
 						},
@@ -366,16 +366,16 @@ func (d *vpcPeeringsDataSource) Schema(_ context.Context, _ datasource.SchemaReq
 			"its remote is that project's own resource and never appears here, so this cannot " +
 			"tell you whether a peering is half-open.",
 		Attributes: map[string]schema.Attribute{
-			"region":  dataSourceRegionAttribute(),
-			"project": dataSourceProjectAttribute(),
+			nameRegion:  dataSourceRegionAttribute(),
+			nameProject: dataSourceProjectAttribute(),
 			"vpc": schema.StringAttribute{
 				Required:            true,
 				MarkdownDescription: "Id of the local VPC whose peerings to read.",
 				Validators:          []validator.String{urlSafeIdentifier},
 			},
 			"tags":               tagsFilterAttribute("peerings"),
-			"display_name_regex": displayNameRegexAttribute("peerings"),
-			"state":              stateFilterAttribute("peerings", "state", peeringStatesFilter, false),
+			nameDisplayNameRegex: displayNameRegexAttribute("peerings"),
+			nameState:            stateFilterAttribute("peerings", nameState, peeringStatesFilter, false),
 			// A List for the same reason as every other catalog here.
 			"peerings": schema.ListNestedAttribute{
 				Computed: true,
@@ -384,15 +384,15 @@ func (d *vpcPeeringsDataSource) Schema(_ context.Context, _ datasource.SchemaReq
 					"with `for_each` rather than `peerings[0]`.",
 				NestedObject: schema.NestedAttributeObject{
 					Attributes: map[string]schema.Attribute{
-						"id":           schema.StringAttribute{Computed: true, MarkdownDescription: "The peering's name."},
-						"display_name": readDisplayNameAttribute(),
-						"tags":         listedTagsAttribute(),
-						"remote_vpc":   schema.StringAttribute{Computed: true, MarkdownDescription: "Reference to the counterpart VPC."},
-						"state": schema.StringAttribute{
+						"id":            schema.StringAttribute{Computed: true, MarkdownDescription: "The peering's name."},
+						nameDisplayName: readDisplayNameAttribute(),
+						"tags":          listedTagsAttribute(),
+						nameRemoteVPC:   schema.StringAttribute{Computed: true, MarkdownDescription: "Reference to the counterpart VPC."},
+						nameState: schema.StringAttribute{
 							Computed:            true,
 							MarkdownDescription: "State of this side only. `active` does not mean traffic flows.",
 						},
-						"self_link": readSelfLinkAttribute(),
+						nameSelfLink: readSelfLinkAttribute(),
 					},
 				},
 			},

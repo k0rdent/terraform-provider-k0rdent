@@ -41,8 +41,8 @@ func (d *instanceDataSource) Schema(_ context.Context, _ datasource.SchemaReques
 		Validators: []validator.String{urlSafeIdentifier, stringvalidator.RegexMatches(instanceIDPattern,
 			"must be inst- and 32 lower-case hex digits, as the instances data source reports it")},
 	}
-	attrs["region"] = dataSourceRegionAttribute()
-	attrs["project"] = dataSourceProjectAttribute()
+	attrs[nameRegion] = dataSourceRegionAttribute()
+	attrs[nameProject] = dataSourceProjectAttribute()
 	resp.Schema = schema.Schema{
 		MarkdownDescription: "One instance, a host an instance group holds, read by id.\n\n" +
 			"A deleted instance is an error here, as the platform answers 410 for it. Its " +

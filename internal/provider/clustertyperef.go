@@ -107,25 +107,33 @@ func clusterTypeRefRequiresReplace(ctx context.Context, req planmodifier.StringR
 	if req.State.Raw.IsNull() || req.Plan.Raw.IsNull() {
 		return // create or destroy
 	}
-	if req.ConfigValue.IsNull() || req.ConfigValue.IsUnknown() || req.StateValue.IsNull() {
-		return
+	resp.RequiresReplace = refNamesAnotherBinding(req.ConfigValue, req.StateValue, storedResolvedRef(ctx, req.State))
+}
+
+// refNamesAnotherBinding says whether configured names another binding than the one
+// stored, and than the one the platform resolved it to. An unknown or null
+// value is no change: nothing known differs yet.
+func refNamesAnotherBinding(configured, stored, resolved types.String) bool {
+	if configured.IsNull() || configured.IsUnknown() || stored.IsNull() {
+		return false
 	}
-	configured, stored := req.ConfigValue.ValueString(), req.StateValue.ValueString()
-	if configured == stored {
-		return
-	}
-	if clusterTypeRefEquivalent(configured, stored) != refMismatch {
-		return
+	c, s := configured.ValueString(), stored.ValueString()
+	if c == s || clusterTypeRefEquivalent(c, s) != refMismatch {
+		return false
 	}
 	// The stored value may be the unversioned spelling an import chose while the
 	// configuration pins the very version it resolved to, and the same binding
 	// spelled differently is never a replacement.
+	r := resolved.ValueString()
+	return r == "" || clusterTypeRefEquivalent(c, r) == refMismatch
+}
+
+// storedResolvedRef is the `cluster_type_resolved` in state, null for a kind
+// without one.
+func storedResolvedRef(ctx context.Context, state tfsdk.State) types.String {
 	var resolved types.String
-	req.State.GetAttribute(ctx, path.Root("cluster_type_resolved"), &resolved)
-	if r := resolved.ValueString(); r != "" && clusterTypeRefEquivalent(configured, r) != refMismatch {
-		return
-	}
-	resp.RequiresReplace = true
+	state.GetAttribute(ctx, path.Root("cluster_type_resolved"), &resolved)
+	return resolved
 }
 
 // Reduces a reference to its path and its origin, the origin being empty for a
@@ -152,7 +160,7 @@ func refPath(ref string) (path, origin string) {
 	scheme := strings.ToLower(u.Scheme)
 	host := strings.ToLower(u.Host)
 	switch scheme {
-	case "https":
+	case schemeHTTPS:
 		host = strings.TrimSuffix(host, ":443")
 	case "http":
 		host = strings.TrimSuffix(host, ":80")
@@ -197,8 +205,8 @@ var clusterTypeRefForm = stringCheck{
 // `cluster_type` a data source fills during the apply can't be checked yet.
 func refuseClusterTypeRegionMove(ctx context.Context, plan tfsdk.Plan, diags *diag.Diagnostics, kind string) {
 	var clusterType, region types.String
-	if plan.GetAttribute(ctx, path.Root("cluster_type"), &clusterType).HasError() ||
-		plan.GetAttribute(ctx, path.Root("region"), &region).HasError() {
+	if plan.GetAttribute(ctx, path.Root(nameClusterType), &clusterType).HasError() ||
+		plan.GetAttribute(ctx, path.Root(nameRegion), &region).HasError() {
 		return
 	}
 	if clusterType.IsNull() || clusterType.IsUnknown() || region.IsNull() || region.IsUnknown() {
@@ -209,7 +217,7 @@ func refuseClusterTypeRegionMove(ctx context.Context, plan tfsdk.Plan, diags *di
 	if !ok || uriRegion == region.ValueString() {
 		return
 	}
-	diags.AddAttributeError(path.Root("cluster_type"), "The cluster type is in another region",
+	diags.AddAttributeError(path.Root(nameClusterType), "The cluster type is in another region",
 		fmt.Sprintf("`cluster_type` %q names the region %q, but this %s's region is %q. "+
 			"The platform refuses a cluster type from another region, so the create would fail "+
 			"after the plan approved it. Set `region` to %q, or use the `self_link` of the "+
@@ -247,7 +255,7 @@ func importedClusterTypeRef(ctx context.Context, meta *Meta, region string, retu
 	versions, ok := listVersions(ctx, meta, region, typeID, &ignored)
 	if !ok {
 		tflog.Debug(ctx, "kept the pinned cluster type on import: its versions weren't readable",
-			map[string]any{"cluster_type": ref})
+			map[string]any{nameClusterType: ref})
 		return returned
 	}
 	if newestAvailable(versions) != versionID {

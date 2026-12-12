@@ -40,6 +40,8 @@ import (
 	"go.yaml.in/yaml/v3"
 )
 
+const specKeywordPattern = "pattern"
+
 func main() {
 	var in, out string
 	flag.StringVar(&in, "in", "spec/openapi.yaml", "the contract the client is generated from")
@@ -78,7 +80,7 @@ func run(in, out string) error {
 
 // keywords are the limits written out, in the order they're declared.
 var keywords = []struct{ spec, suffix string }{
-	{"pattern", "Pattern"},
+	{specKeywordPattern, "Pattern"},
 	{"minLength", "MinLength"},
 	{"maxLength", "MaxLength"},
 	{"minimum", "Minimum"},

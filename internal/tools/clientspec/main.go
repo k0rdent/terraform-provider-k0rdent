@@ -35,6 +35,8 @@ import (
 	"go.yaml.in/yaml/v3"
 )
 
+const componentRefPrefix = "#/components/"
+
 // source is spec/SOURCE.json: where the filtered spec came from.
 type source struct {
 	ClientsRepo    string   `json:"clientsRepo"`
@@ -277,7 +279,7 @@ func pruneComponents(components, paths *yaml.Node, security map[string]bool) int
 		var kept []*yaml.Node
 		for j := 0; j+1 < len(entries.Content); j += 2 {
 			name := entries.Content[j].Value
-			keep := reached["#/components/"+section+"/"+name]
+			keep := reached[componentRefPrefix+section+"/"+name]
 			if section == "securitySchemes" {
 				keep = security[name]
 			}
@@ -309,7 +311,7 @@ func refs(node *yaml.Node, out []string) []string {
 			}
 			if key.Value == "mapping" && val.Kind == yaml.MappingNode {
 				for j := 1; j < len(val.Content); j += 2 {
-					if strings.HasPrefix(val.Content[j].Value, "#/components/") {
+					if strings.HasPrefix(val.Content[j].Value, componentRefPrefix) {
 						out = append(out, val.Content[j].Value)
 					}
 				}
@@ -326,7 +328,7 @@ func refs(node *yaml.Node, out []string) []string {
 }
 
 func splitRef(ref string) (section, name string, ok bool) {
-	rest, ok := strings.CutPrefix(ref, "#/components/")
+	rest, ok := strings.CutPrefix(ref, componentRefPrefix)
 	if !ok {
 		return "", "", false
 	}

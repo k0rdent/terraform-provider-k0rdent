@@ -111,7 +111,7 @@ func (p *aiProvider) Schema(_ context.Context, _ provider.SchemaRequest, resp *p
 					fallsBack(envEndpoint, DefaultEndpoint) + ", which is the contract's declared server and has not been " +
 					"verified against any landscape.",
 			},
-			"region": schema.StringAttribute{
+			nameRegion: schema.StringAttribute{
 				Optional: true,
 				MarkdownDescription: "Region id for regional resources, used as the `{region}` URL segment. " +
 					fallsBack(envRegion, "") + ". " +
@@ -123,7 +123,7 @@ func (p *aiProvider) Schema(_ context.Context, _ provider.SchemaRequest, resp *p
 					"that runs compute under it, where the regions list reports it with `hosts_projects`. " +
 					"Optional, because discovering a valid id requires a configured provider.",
 			},
-			"project": schema.StringAttribute{
+			nameProject: schema.StringAttribute{
 				Optional: true,
 				MarkdownDescription: "Project slug for project-scoped resources, used as the `{project}` URL segment. " +
 					fallsBack(envProject, "") + ". " +
@@ -279,8 +279,8 @@ func (b providerBlock) values(diags *diag.Diagnostics) (blockValues, bool) {
 	}
 
 	bad := unknown("endpoint", envEndpoint, b.Endpoint)
-	bad = unknown("region", envRegion, b.Region) || bad
-	bad = unknown("project", envProject, b.Project) || bad
+	bad = unknown(nameRegion, envRegion, b.Region) || bad
+	bad = unknown(nameProject, envProject, b.Project) || bad
 	bad = unknown("operation_timeout", envOperationTimeout, b.OperationTimeout) || bad
 	bad = unknown("poll_interval", envPollInterval, b.PollInterval) || bad
 	bad = unknown(deleteNonemptyAttribute, envDeleteNonempty, b.DeleteNonemptyProjects) || bad

@@ -106,4 +106,4 @@ func snapshotOfCluster(c k0rdent.Cluster) clusterNow {
 	return out
 }
 
-var clusterResumeMetadata = []string{"display_name", "description", "tags"}
+var clusterResumeMetadata = []string{nameDisplayName, nameDescription, "tags"}

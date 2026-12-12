@@ -82,8 +82,8 @@ func warnUnrecordedSSHAccess(ctx context.Context, req resource.ModifyPlanRequest
 // that state has no record: a warning when the plan changes `ssh_access`.
 func unrecordedSSHAccessWarning(ctx context.Context, state tfsdk.State, plan tfsdk.Plan, diags *diag.Diagnostics) {
 	var planned, prior types.Set
-	if plan.GetAttribute(ctx, path.Root("ssh_access"), &planned).HasError() ||
-		state.GetAttribute(ctx, path.Root("ssh_access"), &prior).HasError() || planned.Equal(prior) ||
+	if plan.GetAttribute(ctx, path.Root(nameSSHAccess), &planned).HasError() ||
+		state.GetAttribute(ctx, path.Root(nameSSHAccess), &prior).HasError() || planned.Equal(prior) ||
 		(noSSHUsers(planned) && noSSHUsers(prior)) {
 		return
 	}
