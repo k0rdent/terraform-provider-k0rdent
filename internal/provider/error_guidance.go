@@ -47,7 +47,7 @@ var reasonGuidance = map[string]string{
 // with CONFLICT_STATE (API v1.4): something the create needs isn't in a state
 // that allows it, which sending the create again doesn't change.
 var conflictStateGuidance = map[string]string{
-	"createCluster": "Nothing was created. The message above names what the platform found: a project " +
+	operationCreateCluster: "Nothing was created. The message above names what the platform found: a project " +
 		"being deleted, an address pool the cluster type's network uses that isn't `active`, or a security " +
 		"group in `security_groups` that started deleting. A project being deleted won't come back, so " +
 		"create the cluster in another project. An address pool is for whoever runs the platform: `" +
@@ -59,12 +59,8 @@ var conflictStateGuidance = map[string]string{
 		"so apply again once it's `active`.",
 }
 
-// forbiddenGuidance is the next step for a 403 on each read, and each project
-// create, update or delete, that only a role bound to an organization, or to
-// the whole platform, can make. The platform checks these routes against the
-// organization, and a role bound to a project never counts there, so a
-// credential scoped to a project is refused all of them. Its 403 says only
-// "forbidden". The roles are the platform's built-in ones at v1.3.0-rc.4.
+// forbiddenGuidance names the roles to check when the gateway only says "forbidden".
+// A role on a project can't authorize calls the gateway checks against its organization.
 var forbiddenGuidance = func() map[string]string {
 	// The gateway answers the same bare 403 for an organization that doesn't
 	// exist, so each message names that too.
@@ -97,8 +93,12 @@ var forbiddenGuidance = func() map[string]string {
 		deleteProject = "Deleting a project needs organizations-admin on the organization, not " +
 			"organizations-member, " + noSuchOrg + " A credential scoped to a project can't have it, so " +
 			"delete the project with one scoped to the organization."
+		createComputeResource = "Ask a project administrator to check the credential's compute role on the project or its organization. " +
+			"The `compute-admin` role covers both create and destroy."
 	)
 	return map[string]string{
+		operationCreateCluster:          createComputeResource,
+		"createNetwork":                 createComputeResource,
 		"getOrganization":               fmt.Sprintf(organization, ResourceName(organizationsDataSourceSuffix)),
 		"getProjectInOrg":               fmt.Sprintf(project, ResourceName(projectDataSourceSuffix)),
 		"getProjectQuota":               quota,

@@ -154,6 +154,7 @@ const (
 	nameUsername              = "username"
 	nameVersion               = "version"
 	nameAction                = "action"
+	operationCreateCluster    = "createCluster"
 	operationCreateVPCPeering = "createVPCPeering"
 	schemeHTTPS               = "https"
 	stateDeleting             = "deleting"
