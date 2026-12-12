@@ -6,13 +6,14 @@ import (
 	"net/http"
 
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent"
+	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent/cluster"
 )
 
-func (r *clusterResource) waitForCluster(ctx context.Context, h heldCluster, what string, read stateRead[k0rdent.Cluster]) error {
+func (r *clusterResource) waitForCluster(ctx context.Context, h heldCluster, what string, read stateRead[cluster.Observation]) error {
 	events := &eventFollower{r: r, target: h.target, id: h.id}
 	var failed bool
 	var execution, reason string
-	err := clusterStates.awaitSettled(ctx, r.meta.Wait, what, func(ctx context.Context) (*k0rdent.Cluster, *http.Response, []byte, error) {
+	err := clusterReadStates.awaitSettled(ctx, r.meta.Wait, what, func(ctx context.Context) (*cluster.Observation, *http.Response, []byte, error) {
 		body, resp, raw, err := read(ctx)
 		if body != nil {
 			failed = body.State != nil && *body.State == k0rdent.ClusterStateFailed
@@ -32,7 +33,7 @@ func (r *clusterResource) waitForDeleted(ctx context.Context, h heldCluster) err
 	events := &eventFollower{r: r, target: h.target, id: h.id}
 	var failed bool
 	var execution string
-	err := clusterStates.awaitDeleted(ctx, r.meta.Wait, "the cluster to finish deleting", func(ctx context.Context) (*k0rdent.Cluster, *http.Response, []byte, error) {
+	err := clusterReadStates.awaitDeleted(ctx, r.meta.Wait, "the cluster to finish deleting", func(ctx context.Context) (*cluster.Observation, *http.Response, []byte, error) {
 		a := h.get(ctx)
 		switch a.kind {
 		case clusterAnother:

@@ -1,0 +1,251 @@
+```release-note:bug
+provider: Reject malformed access tokens and unsupported `token_type` values before sending resource requests
+```
+
+```release-note:bug
+provider: Include the request ID and the reason in the error when the token endpoint's reply can't be read
+```
+
+```release-note:bug
+provider: Redact credentials and escape control characters in every error, warning and action progress message the provider returns
+```
+
+```release-note:bug
+resource/k0rdent_network: Reject create, refresh and update replies that identify a different network, region or project, or carry settings for another fabric
+```
+
+```release-note:bug
+data-source/k0rdent_network: Reject replies that identify a different network, region or project, or carry settings for another fabric
+```
+
+```release-note:bug
+data-source/k0rdent_networks: Reject list replies with networks from a different region or project or with settings for another fabric
+```
+
+```release-note:bug
+list-resource/k0rdent_network: Reject list replies with networks from a different region or project. A network with settings for another fabric is now left out with a warning
+```
+
+```release-note:bug
+resource/k0rdent_subnet: Reject subnet replies that identify a different subnet, parent network, region or project, and address pool replies from a different region
+```
+
+```release-note:bug
+data-source/k0rdent_subnet: Reject replies that identify a different subnet, parent network, region or project
+```
+
+```release-note:bug
+data-source/k0rdent_subnets: Reject list replies that omit the subnet list, return it as `null` or hold subnets from a different parent network, region or project
+```
+
+```release-note:bug
+list-resource/k0rdent_subnet: Reject list replies that omit the subnet list, return it as `null` or hold subnets from a different parent network, region or project
+```
+
+```release-note:bug
+resource/k0rdent_project: Reject create, refresh and update replies that identify a different project or organization
+```
+
+```release-note:bug
+resource/k0rdent_project: Stop sending a second create request when the platform answers a create with a success status and a body the provider can't read
+```
+
+```release-note:bug
+data-source/k0rdent_project: Reject replies that identify a different project or organization
+```
+
+```release-note:bug
+resource/k0rdent_vpc_security_groups: Check the VPC's UID in binding replies and readbacks, and read back the bindings when the platform accepts them with an unreadable HTTP 202 reply
+```
+
+```release-note:bug
+list-resource/k0rdent_vpc_security_groups: Reject list replies with VPCs from a different region or project
+```
+
+```release-note:bug
+data-source/k0rdent_vpc: Reject replies that identify a different VPC, region or project, or omit the security group list
+```
+
+```release-note:bug
+data-source/k0rdent_vpcs: Reject list replies with VPCs from a different region or project
+```
+
+```release-note:bug
+resource/k0rdent_vpc_peering: Reject replies that identify a different peering or local VPC, and warn when the create reply names a different remote VPC
+```
+
+```release-note:bug
+data-source/k0rdent_vpc_peering: Reject replies that identify a different peering or local VPC
+```
+
+```release-note:bug
+data-source/k0rdent_vpc_peerings: Reject list replies with peerings of a different local VPC, and fail at the first repeated page cursor instead of at the page limit
+```
+
+```release-note:bug
+list-resource/k0rdent_vpc_peering: Reject list replies with peerings of a different local VPC, and fail at the first repeated page cursor instead of at the page limit
+```
+
+```release-note:bug
+resource/k0rdent_security_group: Reject replies that identify a different security group, region or project
+```
+
+```release-note:bug
+data-source/k0rdent_security_group: Reject replies that identify a different security group, region or project
+```
+
+```release-note:bug
+data-source/k0rdent_security_groups: Reject list pages that omit the security group list when groups are expected, or that answer an offset request with a page cursor
+```
+
+```release-note:bug
+list-resource/k0rdent_security_group: Reject list pages that omit the security group list when groups are expected, or that answer an offset request with a page cursor
+```
+
+```release-note:bug
+data-source/k0rdent_effective_security_groups: Reject incomplete rule reports and reports for a different object
+```
+
+```release-note:bug
+resource/k0rdent_file_store: Reject replies that identify a different file store, region or project
+```
+
+```release-note:bug
+data-source/k0rdent_file_store: Reject replies that identify a different file store, region or project
+```
+
+```release-note:bug
+list-resource/k0rdent_file_store: Reject list replies with file stores from a different region or project, and fail at the first repeated page cursor instead of at the page limit
+```
+
+```release-note:bug
+data-source/k0rdent_address_pool: Reject replies that identify a different address pool or region
+```
+
+```release-note:bug
+data-source/k0rdent_address_pools: Reject list replies that omit the address pool list or hold pools from a different region
+```
+
+```release-note:bug
+data-source/k0rdent_share_type: Reject replies that identify a different share type or region
+```
+
+```release-note:bug
+data-source/k0rdent_share_types: Reject list replies with share types from a different region
+```
+
+```release-note:bug
+data-source/k0rdent_organization: Reject replies that identify a different organization
+```
+
+```release-note:bug
+data-source/k0rdent_organizations: Reject list entries whose `self_link` identifies a different organization
+```
+
+```release-note:bug
+data-source/k0rdent_service_account: Reject replies that identify a different service account or organization
+```
+
+```release-note:bug
+data-source/k0rdent_service_accounts: Reject list entries outside the requested organization or scope
+```
+
+```release-note:bug
+data-source/k0rdent_service_account_credentials: Reject list replies that omit the credential list or hold credentials of a different service account
+```
+
+```release-note:bug
+data-source/k0rdent_roles: Reject role list entries whose `self_link` identifies a different organization
+```
+
+```release-note:bug
+data-source/k0rdent_regions: Reject a region list that omits a region's `id`, `type` or `hosts_projects` instead of reading `hosts_projects` as `false`
+```
+
+```release-note:bug
+data-source/k0rdent_tenant_quota: Reject incomplete quota reports and reports for a different tenant
+```
+
+```release-note:bug
+data-source/k0rdent_project_quota: Reject incomplete quota reports and reports for a different project
+```
+
+```release-note:bug
+data-source/k0rdent_cluster_type: Reject replies that identify a different cluster type or region
+```
+
+```release-note:bug
+data-source/k0rdent_cluster_types: Reject list entries from a different region
+```
+
+```release-note:bug
+data-source/k0rdent_cluster_type_version: Reject replies that identify a different cluster type version
+```
+
+```release-note:bug
+data-source/k0rdent_cluster_type_versions: Reject version history for a different cluster type or region
+```
+
+```release-note:bug
+data-source/k0rdent_instance: Reject replies that identify a different instance, region or project
+```
+
+```release-note:bug
+data-source/k0rdent_instances: Reject list replies that omit the instance list or hold instances from a different region or project, and fail at the first repeated page cursor instead of at the page limit
+```
+
+```release-note:bug
+action/k0rdent_instance_power: Reject power action replies that identify a different instance, region or project
+```
+
+```release-note:bug
+resource/k0rdent_instance_group: Read node pool counts above 2147483647, and reject VPC list replies from a different region or project when reading `vpc`
+```
+
+```release-note:bug
+resource/k0rdent_instance_group: Include the platform's refusal and request ID, with control characters escaped, in the error when the node pool read before a scale fails
+```
+
+```release-note:bug
+data-source/k0rdent_instance_group: Read `desired_count`, `ready_count` and `not_ready_count` above 2147483647
+```
+
+```release-note:bug
+list-resource/k0rdent_instance_group: Reject a list page that omits the instance group list but reports a next page or a nonzero total
+```
+
+```release-note:bug
+resource/k0rdent_kubernetes_cluster: Reject VPC list replies from a different region or project when reading `vpc`
+```
+
+```release-note:bug
+list-resource/k0rdent_kubernetes_cluster: Reject a list page that omits the cluster list but reports a next page or a nonzero total
+```
+
+```release-note:bug
+resource/k0rdent_webhook_subscription: Reject a secret rotation reply for a different subscription, and redact and escape the error
+```
+
+```release-note:bug
+data-source/k0rdent_cluster_kubeconfig: Reject incomplete kubeconfig lists and entries whose `self_link` identifies a different cluster, region or project
+```
+
+```release-note:bug
+ephemeral-resource/k0rdent_cluster_kubeconfig: Reject a download answered with HTML, JSON or plain text that isn't a kubeconfig
+```
+
+```release-note:bug
+ephemeral-resource/k0rdent_cluster_kubeconfig: Limit kubeconfig downloads to 1 MiB and fail when the response is larger
+```
+
+```release-note:bug
+ephemeral-resource/k0rdent_cluster_kubeconfig: Stop resending a kubeconfig download automatically after a dropped connection or a transient error status
+```
+
+```release-note:bug
+ephemeral-resource/k0rdent_cluster_kubeconfig: Omit the response text from failed download errors. The HTTP status and request ID stay
+```
+
+```release-note:bug
+ephemeral-resource/k0rdent_cluster_kubeconfig: Include the compute role the credential needs in the HTTP 403 error from a download
+```

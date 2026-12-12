@@ -2,6 +2,7 @@ package provider
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 
@@ -25,9 +26,20 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/types/basetypes"
 
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent"
+	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent/behavior"
+	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent/fabric"
+	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent/network"
 )
 
 const networkProvisioning = "the network to finish provisioning"
+
+type networkScope struct {
+	Client network.Client
+}
+
+func (m *Meta) networkScope() networkScope {
+	return networkScope{Client: network.FromClient(m.Client.ClientInterface, behavior.RetryPolicy{})}
+}
 
 var (
 	_ resource.Resource                   = (*networkResource)(nil)
@@ -475,10 +487,10 @@ func (r *networkResource) ModifyPlan(ctx context.Context, req resource.ModifyPla
 	refuseOwnedCreate(ctx, r.meta, ownedKind{nameNetwork, ResourceName(networkResourceSuffix), nameClusterID},
 		func(ctx context.Context, target clusterTarget, id string) (string, string, bool) {
 			view, _, _, err := r.reader(target, id)(ctx)
-			if err != nil || view == nil || stateString(view.clusterID) == "" {
+			if err != nil || view == nil || stateString(view.ClusterID) == "" {
 				return "", "", false
 			}
-			return *view.clusterID, scopedImportID(target)(id), true
+			return *view.ClusterID, scopedImportID(target)(id), true
 		}, req, resp)
 	if resp.Diagnostics.HasError() {
 		return
@@ -519,16 +531,21 @@ func (r *networkResource) Create(ctx context.Context, req resource.CreateRequest
 		lookupBeforeSend: key.durableToken,
 		tokenSetting:     true,
 		send: func(ctx context.Context) createAnswer {
-			response, err := r.meta.Client.CreateNetworkWithResponse(ctx, target.region, target.project, body)
-			return createAnswerFrom(response, err, func(created *k0rdent.Network) (string, string) {
+			created, resp, raw, err := sdkResult(r.meta.networkScope().Client.CreateNetwork(ctx, target.region, target.project, body))
+			if fabric.IsNetworkScopeMismatch(err) {
+				return createAnswer{rejected: err}
+			}
+			answer := createAnswer{resp: resp, body: raw, err: err}
+			if created != nil {
 				view := networkIdentity(created)
-				return view.id, view.uid
-			})
+				answer.id, answer.uid = view.ID, uidOf(view.UID)
+			}
+			return answer
 		},
 		lookup: func(ctx context.Context, id string) createLookup {
-			return lookupCreate(ctx, r.getNetwork(target, id), func(found *k0rdent.Network) (string, string) {
+			return lookupCreate(ctx, r.getNetwork(target, id), func(found *network.Network) (string, string) {
 				view := networkIdentity(found)
-				return view.createProof(key, id), view.uid
+				return view.createProof(key, id), uidOf(view.UID)
 			})
 		},
 	}
@@ -563,8 +580,8 @@ func networkCreateKey(ctx context.Context, config tfsdk.Config, id types.String,
 	}
 }
 
-func networkIdentity(network *k0rdent.Network) networkView {
-	view, err := networkViewOf(*network)
+func networkIdentity(observed *network.Network) networkView {
+	view, err := knownNetwork(*observed)
 	if err != nil {
 		return networkView{}
 	}
@@ -572,10 +589,10 @@ func networkIdentity(network *k0rdent.Network) networkView {
 }
 
 func (v networkView) createProof(key createKey, id string) string {
-	if key.durableToken && (v.id != id || stateString(v.clusterID) != "") {
+	if key.durableToken && (v.ID != id || stateString(v.ClusterID) != "") {
 		return ""
 	}
-	return createTokenOf(v.tags)
+	return createTokenOf(v.Tags)
 }
 
 func (r *networkResource) Read(ctx context.Context, req resource.ReadRequest, resp *resource.ReadResponse) {
@@ -618,15 +635,15 @@ func (r *networkResource) patchNetworkMetadata(ctx context.Context, target clust
 	if !r.keepNetworkCreateToken(ctx, target, id, private, observedToken, &md, diags) {
 		return false
 	}
-	updated, httpResp, respBody, err := readJSON200(r.meta.Client.UpdateNetworkWithResponse(ctx, target.region, target.project, id,
+	updated, httpResp, respBody, err := sdkResult(r.meta.networkScope().Client.UpdateNetwork(ctx, target.region, target.project, id,
 		k0rdent.NetworkUpdateRequest{DisplayName: md.DisplayName, Description: md.Description, Tags: md.Tags}))
 	if updated == nil {
 		addAPIError(diags, "update the network", httpResp, respBody, err)
 		return false
 	}
 	// The PATCH leaves a failed network failed, so only a new failure is waited on.
-	answer, err := networkViewOf(*updated)
-	if err == nil && answer.state == string(k0rdent.NetworkEVPNStateFailed) &&
+	answer, err := knownNetwork(*updated)
+	if err == nil && answer.State == string(k0rdent.NetworkEVPNStateFailed) &&
 		prior.State.ValueString() == string(k0rdent.NetworkEVPNStateFailed) {
 		return true
 	}
@@ -657,14 +674,14 @@ func (r *networkResource) keepNetworkCreateToken(ctx context.Context, target clu
 			"Reading %q before updating its tags answered 404. No update was sent. Run a fresh plan to reconcile state.", id))
 		return false
 	}
-	md.Tags = keepCreateToken(md.Tags, createTokenOf(view.tags))
+	md.Tags = keepCreateToken(md.Tags, createTokenOf(view.Tags))
 	return true
 }
 
 func (r *networkResource) Delete(ctx context.Context, req resource.DeleteRequest, resp *resource.DeleteResponse) {
 	r.ops().Delete(ctx, req, resp, func(t clusterTarget, at networkModel) func(context.Context) (*http.Response, []byte, error) {
 		return func(ctx context.Context) (*http.Response, []byte, error) {
-			return rawWriteResult(r.meta.Client.DeleteNetworkWithResponse(ctx, t.region, t.project, at.ID.ValueString()))
+			return sdkHTTPResult(r.meta.networkScope().Client.DeleteNetwork(ctx, t.region, t.project, at.ID.ValueString()))
 		}
 	})
 }
@@ -703,7 +720,7 @@ func (r *networkResource) reader(target clusterTarget, id string) stateRead[netw
 		if got == nil {
 			return nil, response, body, err
 		}
-		view, err := networkViewOf(*got)
+		view, err := knownNetwork(*got)
 		if err != nil {
 			return nil, nil, nil, err
 		}
@@ -711,24 +728,24 @@ func (r *networkResource) reader(target clusterTarget, id string) stateRead[netw
 	}
 }
 
-func (r *networkResource) getNetwork(target clusterTarget, id string) stateRead[k0rdent.Network] {
-	return func(ctx context.Context) (*k0rdent.Network, *http.Response, []byte, error) {
-		return readJSON200(r.meta.Client.GetNetworkWithResponse(ctx, target.region, target.project, id))
+func (r *networkResource) getNetwork(target clusterTarget, id string) stateRead[network.Network] {
+	return func(ctx context.Context) (*network.Network, *http.Response, []byte, error) {
+		return sdkResult(r.meta.networkScope().Client.GetNetwork(ctx, target.region, target.project, id))
 	}
 }
 
 var networkStates = stateKind[networkView]{
 	name:     nameNetwork,
 	resource: networkResourceSuffix,
-	uid:      func(v networkView) string { return v.uid },
+	uid:      func(v networkView) string { return uidOf(v.UID) },
 	deleting: string(k0rdent.NetworkEVPNStateDeleting),
 	// The platform starts a delete only from active or failed, though the contract doesn't say so.
 	busy:  []string{string(k0rdent.NetworkEVPNStateCreating), string(k0rdent.NetworkEVPNStateUpdating)},
-	state: func(v networkView) (string, bool) { return v.state, v.state != "" },
+	state: func(v networkView) (string, bool) { return v.State, v.State != "" },
 	detail: func(v networkView) string {
-		return stateDetail(v.stateMessage, reasonString(v.stateReason))
+		return stateDetail(v.StateMessage, reasonString(v.StateReason))
 	},
-	reason: func(v networkView) string { return reasonString(v.stateReason) },
+	reason: func(v networkView) string { return reasonString(v.StateReason) },
 	settle: stateTable{
 		missing: stateRule{verdict: settled},
 		states: map[string]stateRule{
@@ -752,163 +769,105 @@ var networkStates = stateKind[networkView]{
 	},
 }
 
-type networkView struct {
-	kind         string
-	id           string
-	displayName  *string
-	description  *string
-	tags         *map[string]string
-	selfLink     *string
-	uid          string
-	vpc          *string
-	clusterID    *string
-	state        string
-	stateMessage *string
-	stateReason  *k0rdent.StateReason
-
-	evpn *k0rdent.NetworkEVPN
-	ib   *k0rdent.NetworkInfiniBand
-	nv   *k0rdent.NetworkNVLink
-}
+type networkView struct{ network.Network }
 
 func networkViewOf(n k0rdent.Network) (networkView, error) {
-	kind, err := n.Discriminator()
-	if err != nil {
-		return networkView{}, fmt.Errorf("the network's `type` could not be read: %w", err)
-	}
-
-	var view networkView
-	switch kind {
-	case string(k0rdent.NetworkEVPNTypeEvpn):
-		v, asErr := n.AsNetworkEVPN()
-		view, err = networkView{
-			kind: kind, id: deref(v.Id), displayName: v.DisplayName, description: v.Description,
-			tags: v.Tags, selfLink: v.SelfLink, uid: uidOf(v.Uid), vpc: v.Vpc, clusterID: v.ClusterId,
-			state: stateString(v.State), stateMessage: v.StateMessage, stateReason: v.StateReason,
-			evpn: &v,
-		}, asErr
-	case string(k0rdent.NetworkInfiniBandTypeInfiniband):
-		v, asErr := n.AsNetworkInfiniBand()
-		view, err = networkView{
-			kind: kind, id: deref(v.Id), displayName: v.DisplayName, description: v.Description,
-			tags: v.Tags, selfLink: v.SelfLink, uid: uidOf(v.Uid), vpc: v.Vpc, clusterID: v.ClusterId,
-			state: stateString(v.State), stateMessage: v.StateMessage, stateReason: v.StateReason,
-			ib: &v,
-		}, asErr
-	case string(k0rdent.NetworkNVLinkTypeNvlink):
-		v, asErr := n.AsNetworkNVLink()
-		view, err = networkView{
-			kind: kind, id: deref(v.Id), displayName: v.DisplayName, description: v.Description,
-			tags: v.Tags, selfLink: v.SelfLink, uid: uidOf(v.Uid), vpc: v.Vpc, clusterID: v.ClusterId,
-			state: stateString(v.State), stateMessage: v.StateMessage, stateReason: v.StateReason,
-			nv: &v,
-		}, asErr
-	default:
-		err = fmt.Errorf(
-			"the platform reports a network of type %q, which this provider does not recognise. "+
-				"Either the landscape is running a newer API than this provider was built against, "+
-				"or the value is a typo upstream", kind)
-	}
+	observed, err := network.FromWire(n)
 	if err != nil {
 		return networkView{}, err
 	}
-	return view, nil
+	return knownNetwork(observed)
+}
+
+func knownNetwork(observed network.Network) (networkView, error) {
+	if !observed.Known() {
+		return networkView{}, networkCatalogError(network.UnknownFabricError(observed.Type))
+	}
+	return networkView{Network: observed}, nil
+}
+
+func networkCatalogError(err error) error {
+	if kind, ok := errors.AsType[network.UnknownFabricError](err); ok {
+		return fmt.Errorf("the platform reports a network of type %q, which this provider does not recognise. "+
+			"Either the landscape is running a newer API than this provider was built against, "+
+			"or the value is a typo upstream", string(kind))
+	}
+	return err
 }
 
 func networkCreateRequest(ctx context.Context, plan networkModel, key createKey, diags *diag.Diagnostics) k0rdent.NetworkCreateRequest {
-	var body k0rdent.NetworkCreateRequest
 	md, d := plan.metadata().create(ctx)
 	diags.Append(d...)
 	if diags.HasError() {
-		return body
+		return k0rdent.NetworkCreateRequest{}
 	}
-	tags := key.tagged(md.Tags)
-
-	var (
-		fabric string
-		err    error
-	)
+	options := network.CreateOptions{ID: &key.id, DisplayName: md.DisplayName, Description: md.Description, Tags: key.tagged(md.Tags)}
+	var build func() (k0rdent.NetworkCreateRequest, error)
+	var kind string
 	switch {
 	case plan.EVPN != nil:
-		req := k0rdent.NetworkCreateRequestEVPN{
-			Id:          &key.id,
-			DisplayName: md.DisplayName,
-			Description: md.Description,
-			Tags:        tags,
-			Type:        k0rdent.NetworkCreateRequestEVPNTypeEvpn,
-			DhcpEnabled: optionalBool(plan.EVPN.DHCPEnabled),
+		servers, d := optionalStringList(ctx, plan.EVPN.DNSServers)
+		diags.Append(d...)
+		if diags.HasError() {
+			return k0rdent.NetworkCreateRequest{}
 		}
-		req.Evpn.Type = k0rdent.NetworkCreateRequestEVPNEvpnType(plan.EVPN.ServiceType.ValueString())
-		req.Mtu = optionalInt(plan.EVPN.MTU)
-		servers, dnsDiags := optionalStringList(ctx, plan.EVPN.DNSServers)
-		if dnsDiags.HasError() {
-			diags.Append(dnsDiags...)
-			return body
+		kind = "EVPN"
+		settings := network.EVPNOptions{
+			ServiceType: plan.EVPN.ServiceType.ValueString(), DHCPEnabled: optionalBool(plan.EVPN.DHCPEnabled),
+			MTU: optionalInt64(plan.EVPN.MTU), DNSServers: servers, VLANID: optionalString(plan.EVPN.VlanID),
 		}
-		req.DnsServers = servers
-		if vlan := optionalString(plan.EVPN.VlanID); vlan != nil {
-			req.Vlan = zeroPtr(req.Vlan)
-			req.Vlan.Id = vlan
-		}
-		fabric, err = "EVPN", body.FromNetworkCreateRequestEVPN(req)
-
+		build = func() (k0rdent.NetworkCreateRequest, error) { return network.NewEVPNCreate(options, settings) }
 	case plan.InfiniBand != nil:
-		req := k0rdent.NetworkCreateRequestInfiniBand{
-			Id:          &key.id,
-			DisplayName: md.DisplayName,
-			Description: md.Description,
-			Tags:        tags,
-			Type:        k0rdent.NetworkCreateRequestInfiniBandTypeInfiniband,
+		kind = "InfiniBand"
+		settings := network.InfiniBandOptions{
+			Partition: optionalString(plan.InfiniBand.Partition), PKey: optionalString(plan.InfiniBand.Pkey),
+			Index0: optionalBool(plan.InfiniBand.Index0), IPOverIB: optionalBool(plan.InfiniBand.IPOverIB),
 		}
-		req.Infiniband.Partition = optionalString(plan.InfiniBand.Partition)
-		req.Infiniband.Pkey = optionalString(plan.InfiniBand.Pkey)
-		req.Infiniband.Index0 = optionalBool(plan.InfiniBand.Index0)
-		req.Infiniband.IpOverIb = optionalBool(plan.InfiniBand.IPOverIB)
-		fabric, err = "InfiniBand", body.FromNetworkCreateRequestInfiniBand(req)
-
+		build = func() (k0rdent.NetworkCreateRequest, error) { return network.NewInfiniBandCreate(options, settings) }
 	case plan.NVLink != nil:
-		req := k0rdent.NetworkCreateRequestNVLink{
-			Id:          &key.id,
-			DisplayName: md.DisplayName,
-			Description: md.Description,
-			Tags:        tags,
-			Type:        k0rdent.NetworkCreateRequestNVLinkTypeNvlink,
-		}
-		// With no partition the block is omitted, which is how the contract asks the fabric to bind one.
-		if partition := optionalString(plan.NVLink.Partition); partition != nil {
-			req.Nvlink = zeroPtr(req.Nvlink)
-			req.Nvlink.Partition = partition
-		}
-		fabric, err = "NVLink", body.FromNetworkCreateRequestNVLink(req)
-
+		kind = "NVLink"
+		partition := optionalString(plan.NVLink.Partition)
+		build = func() (k0rdent.NetworkCreateRequest, error) { return network.NewNVLinkCreate(options, partition) }
 	default:
 		diags.AddError(
 			"A network reached create with no fabric",
 			"This is always a bug in the provider: ValidateConfig should have rejected it.",
 		)
-	}
-	if err != nil {
-		diags.AddError("The "+fabric+" network request could not be encoded", err.Error())
+		return k0rdent.NetworkCreateRequest{}
 	}
 
+	body, err := build()
+	if err != nil {
+		diags.AddError("The "+kind+" network request could not be encoded", err.Error())
+	}
 	return body
 }
 
-func networkStateFrom(ctx context.Context, n k0rdent.Network, prior networkModel, defaults defaultTags) (networkModel, diag.Diagnostics) {
-	var diags diag.Diagnostics
+type networkStateInput interface {
+	k0rdent.Network | network.Network
+}
 
-	view, err := networkViewOf(n)
+func networkStateFrom[T networkStateInput](ctx context.Context, n T, prior networkModel, defaults defaultTags) (networkModel, diag.Diagnostics) {
+	var diags diag.Diagnostics
+	var view networkView
+	var err error
+	switch value := any(n).(type) {
+	case k0rdent.Network:
+		view, err = networkViewOf(value)
+	case network.Network:
+		view, err = knownNetwork(value)
+	}
 	if err != nil {
 		diags.AddError("The network could not be read", redactDiagnosticText(err.Error()))
 		return networkModel{}, diags
 	}
-	tags, d := tagAnswerOf(view.tags).forResource(prior.Tags)
+	tags, d := tagAnswerOf(view.Tags).forResource(prior.Tags)
 	diags.Append(d...)
-	md := prior.metadata().read(metadataAnswer{DisplayName: view.displayName, Description: view.description, Tags: tags, Defaults: defaults})
+	md := prior.metadata().read(metadataAnswer{DisplayName: view.DisplayName, Description: view.Description, Tags: tags, Defaults: defaults})
 
 	out := networkModel{
 
-		ID:          types.StringValue(view.id),
+		ID:          types.StringValue(view.ID),
 		CreateToken: types.StringNull(),
 		Region:      prior.Region,
 		Project:     prior.Project,
@@ -917,45 +876,48 @@ func networkStateFrom(ctx context.Context, n k0rdent.Network, prior networkModel
 		Description: md.Description,
 		Tags:        md.Tags,
 		TagsAll:     md.TagsAll,
-		SelfLink:    stringOrNull(view.selfLink),
-		uid:         view.uid,
-		createToken: createTokenOf(view.tags),
-		VPC:         stringOrNull(view.vpc),
-		ClusterID:   stringOrNull(view.clusterID),
-		Type:        types.StringValue(view.kind),
+		SelfLink:    stringOrNull(view.SelfLink),
+		uid:         uidOf(view.UID),
+		createToken: createTokenOf(view.Tags),
+		VPC:         stringOrNull(view.VPC),
+		ClusterID:   stringOrNull(view.ClusterID),
+		Type:        types.StringValue(view.Type),
 		State:       types.StringNull(),
 	}
-	if view.state != "" {
-		out.State = types.StringValue(view.state)
+	if view.State != "" {
+		out.State = types.StringValue(view.State)
 	}
 
+	evpn, isEVPN := view.AsEVPN()
+	ib, isInfiniBand := view.AsInfiniBand()
+	nvlink, isNVLink := view.AsNVLink()
 	switch {
-	case view.evpn != nil:
+	case isEVPN:
 		e := &networkEVPNModel{
-			ServiceType:    types.StringValue(string(view.evpn.Evpn.Type)),
-			MTU:            int64OrNull(view.evpn.Mtu),
-			DHCPEnabled:    boolOrFalse(view.evpn.DhcpEnabled),
+			ServiceType:    types.StringValue(string(evpn.Evpn.Type)),
+			MTU:            int64OrNull(evpn.Mtu),
+			DHCPEnabled:    boolOrFalse(evpn.DhcpEnabled),
 			VlanIDResolved: types.StringNull(),
 		}
-		if view.evpn.Vlan != nil {
-			e.VlanIDResolved = stringOrNull(view.evpn.Vlan.Id)
+		if evpn.Vlan != nil {
+			e.VlanIDResolved = stringOrNull(evpn.Vlan.Id)
 		}
 		e.VlanID = e.VlanIDResolved
 		if prior.EVPN != nil {
 			e.VlanID = keepConfigured(prior.EVPN.VlanID, e.VlanIDResolved.ValueStringPointer())
 		}
-		servers, d := stringListOrNull(ctx, view.evpn.DnsServers)
+		servers, d := stringListOrNull(ctx, evpn.DnsServers)
 		diags.Append(d...)
 		e.DNSServers = servers
 		out.EVPN = e
 
-	case view.ib != nil:
+	case isInfiniBand:
 		i := &networkIBModel{
-			Partition:     stringOrNull(view.ib.Infiniband.Partition),
-			PkeyAllocated: stringOrNull(view.ib.Infiniband.Pkey),
-			Index0:        boolOrFalse(view.ib.Infiniband.Index0),
+			Partition:     stringOrNull(ib.Infiniband.Partition),
+			PkeyAllocated: stringOrNull(ib.Infiniband.Pkey),
+			Index0:        boolOrFalse(ib.Infiniband.Index0),
 			// Null when absent: the fabric's default for an unset value is on.
-			IPOverIB: boolOrNull(view.ib.Infiniband.IpOverIb),
+			IPOverIB: boolOrNull(ib.Infiniband.IpOverIb),
 		}
 		// The nico backend answers the partition's own PKey whatever was asked, so the configured one is kept.
 		i.Pkey = types.StringNull()
@@ -967,10 +929,10 @@ func networkStateFrom(ctx context.Context, n k0rdent.Network, prior networkModel
 		}
 		out.InfiniBand = i
 
-	case view.nv != nil:
+	case isNVLink:
 		nv := &networkNVLinkModel{Partition: types.StringNull()}
-		if view.nv.Nvlink != nil {
-			nv.Partition = stringOrNull(view.nv.Nvlink.Partition)
+		if nvlink.Nvlink != nil {
+			nv.Partition = stringOrNull(nvlink.Nvlink.Partition)
 		}
 		out.NVLink = nv
 	}
@@ -978,20 +940,18 @@ func networkStateFrom(ctx context.Context, n k0rdent.Network, prior networkModel
 	return out, diags
 }
 
-func listNetworks(ctx context.Context, meta *Meta, target clusterTarget, diags *diag.Diagnostics) ([]k0rdent.Network, bool) {
-	return listByOffset(diags, "networks", networkKey, func(offset, limit int32) (page[k0rdent.Network], error) {
-		got, err := meta.Client.ListNetworksWithResponse(ctx, target.region, target.project,
-			&k0rdent.ListNetworksParams{Offset: &offset, Limit: &limit})
-		return listPageFromResponse(got, err, func(payload *k0rdent.NetworkPage) page[k0rdent.Network] {
-			return page[k0rdent.Network]{items: payload.Networks, total: payload.TotalCount}
-		})
-	})
+type catalogNetwork = network.CatalogEntry
+
+type networkCatalogScope struct {
+	Client network.Catalog
 }
 
-func networkKey(n k0rdent.Network) string {
-	view, err := networkViewOf(n)
-	if err != nil {
-		return ""
-	}
-	return view.id
+func listNetworks(ctx context.Context, meta *Meta, target clusterTarget, diags *diag.Diagnostics) ([]catalogNetwork, bool) {
+	scope := networkCatalogScope{Client: network.Catalog{Client: meta.networkScope().Client}}
+	read := network.CatalogReader(func(ctx context.Context, params *k0rdent.ListNetworksParams) (fabric.InventoryPage[network.CatalogEntry], error) {
+		return scope.Client.ListNetworks(ctx, target.region, target.project, params)
+	})
+	p := cappedPager(OffsetPageLimit)
+	rows, stable, err := read.All(ctx, p.size, p.maxPages, 1+offsetRereads)
+	return reportOffsetCatalog(diags, "networks", rows, stable, err)
 }

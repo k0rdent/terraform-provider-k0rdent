@@ -13,6 +13,7 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/types"
 
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent"
+	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent/cluster/template"
 )
 
 var (
@@ -141,31 +142,21 @@ func (d *clusterTypesDataSource) Read(ctx context.Context, req datasource.ReadRe
 	if resp.Diagnostics.HasError() {
 		return
 	}
-	var params k0rdent.ListClusterTypesParams
-	switch {
-	case filter.state != "" && filter.state != string(k0rdent.ClusterTypeVersionStatusAvailable):
-		v := true
-		params.IncludeDeprecated = &v
-	case !data.IncludeDeprecated.IsNull() && !data.IncludeDeprecated.IsUnknown():
-		v := data.IncludeDeprecated.ValueBool()
-		params.IncludeDeprecated = &v
+	catalog := d.meta.clusterTypeScope()
+	read := template.CatalogReader(func(ctx context.Context, params *k0rdent.ListClusterTypesParams) (k0rdent.ClusterTypePage, error) {
+		return catalog.Client.ListClusterTypes(ctx, region, params)
+	})
+	selection := template.CatalogSelection{
+		DisplayName:       filter.displayName,
+		Status:            k0rdent.ClusterTypeVersionStatus(filter.state),
+		IncludeDeprecated: optionalBool(data.IncludeDeprecated),
 	}
-
-	listed, ok := listByOffset(&resp.Diagnostics, "cluster types",
-		func(ct k0rdent.ClusterTypeSummary) string { return deref(ct.Id) },
-		func(offset, limit int32) (page[k0rdent.ClusterTypeSummary], error) {
-			params.Offset, params.Limit = &offset, &limit
-			got, err := d.meta.Client.ListClusterTypesWithResponse(ctx, region, &params)
-			return listPageFromResponse(got, err, func(payload *k0rdent.ClusterTypePage) page[k0rdent.ClusterTypeSummary] {
-				return page[k0rdent.ClusterTypeSummary]{items: payload.ClusterTypes, total: payload.TotalCount}
-			})
-		})
+	p := cappedPager(OffsetPageLimit)
+	listed, stable, err := read.Select(ctx, selection, p.size, p.maxPages, 1+offsetRereads)
+	listed, ok = reportOffsetCatalog(&resp.Diagnostics, "cluster types", listed, stable, err)
 	if !ok {
 		return
 	}
-	listed = slices.DeleteFunc(listed, func(ct k0rdent.ClusterTypeSummary) bool {
-		return !filter.keeps(filterSubject{displayName: &ct.DisplayName, state: string(ct.Status)})
-	})
 	data.ClusterTypes = make([]clusterTypeEntryModel, 0, len(listed))
 	for _, ct := range listed {
 		data.ClusterTypes = append(data.ClusterTypes, clusterTypeEntryModel{
@@ -178,11 +169,6 @@ func (d *clusterTypesDataSource) Read(ctx context.Context, req datasource.ReadRe
 		})
 	}
 
-	slices.SortStableFunc(data.ClusterTypes, func(a, b clusterTypeEntryModel) int {
-		return cmp.Or(cmp.Compare(a.ID.ValueString(), b.ID.ValueString()),
-			cmp.Compare(a.SelfLink.ValueString(), b.SelfLink.ValueString()))
-	})
-
 	data.Region = types.StringValue(region)
 	resp.Diagnostics.Append(resp.State.Set(ctx, &data)...)
 }
@@ -190,8 +176,12 @@ func (d *clusterTypesDataSource) Read(ctx context.Context, req datasource.ReadRe
 type clusterTypeDataSource struct{ meta *Meta }
 
 type clusterTypeModel struct {
-	ID          types.String                `tfsdk:"id"`
-	Region      types.String                `tfsdk:"region"`
+	ID     types.String `tfsdk:"id"`
+	Region types.String `tfsdk:"region"`
+	clusterTypeDetails
+}
+
+type clusterTypeDetails struct {
 	DisplayName types.String                `tfsdk:"display_name"`
 	Description types.String                `tfsdk:"description"`
 	Status      types.String                `tfsdk:"status"`
@@ -322,28 +312,25 @@ func (d *clusterTypeDataSource) Read(ctx context.Context, req datasource.ReadReq
 		return
 	}
 
-	got, err := d.meta.Client.GetClusterTypeWithResponse(ctx, region, data.ID.ValueString(), includeUnavailable)
-	if err != nil || got.JSON200 == nil {
-		httpResp, body := got.HTTPResult()
+	got, answer, err := d.meta.clusterTypeScope().Client.GetClusterType(ctx, region, data.ID.ValueString(), includeUnavailable)
+	httpResp, body, err := sdkHTTPResult(answer, err)
+	if err != nil || got == nil {
 		addAPIError(&resp.Diagnostics, "read the cluster type", httpResp, body, err)
 		return
 	}
-	data = clusterTypeState(data.ID, region, *got.JSON200)
+	data.Region = types.StringValue(region)
+	data.clusterTypeDetails = clusterTypeDetailsFrom(*got)
 	resp.Diagnostics.Append(resp.State.Set(ctx, &data)...)
 }
 
-func clusterTypeState(id types.String, region string, ct k0rdent.ClusterType) clusterTypeModel {
-	data := clusterTypeModel{ID: id}
-	data.Region = types.StringValue(region)
+func clusterTypeDetailsFrom(ct template.ClusterType) clusterTypeDetails {
+	var data clusterTypeDetails
 	data.DisplayName = types.StringValue(ct.DisplayName)
 	data.Description = stringOrNull(ct.Description)
 	data.Status = types.StringValue(string(ct.Status))
 	data.SelfLink = stringOrNull(ct.SelfLink)
 	data.Version = int64OrNull(ct.Version)
-	data.K8sVersion = types.StringNull()
-	if ct.K8s != nil {
-		data.K8sVersion = types.StringValue(ct.K8s.K0sVersion)
-	}
+	data.K8sVersion = stringOrNull(ct.K0sVersion())
 
 	data.NodePools = make([]clusterTypePoolEntryModel, 0, len(ct.NodePools))
 	for _, p := range ct.NodePools {

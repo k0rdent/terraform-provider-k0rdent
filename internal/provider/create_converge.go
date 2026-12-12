@@ -123,11 +123,12 @@ func createTokenOfFreeform(tags *map[string]any) string {
 }
 
 type createAnswer struct {
-	id   string
-	uid  string
-	resp *http.Response
-	body []byte
-	err  error
+	rejected error
+	id       string
+	uid      string
+	resp     *http.Response
+	body     []byte
+	err      error
 }
 
 type createLookup struct {
@@ -231,6 +232,9 @@ func ended(outcome createOutcome, made createdAs, _ diag.Diagnostics) (createEnd
 
 func (s *createSubmission) answer(ctx context.Context, a createAnswer) (createEnd, bool) {
 	switch status := statusOf(a.resp); {
+	case a.rejected != nil:
+		addWaitError(&s.diags, fmt.Sprintf("Could not %s", s.c.what), a.rejected)
+		return s.failed()
 	case a.err == nil && status/100 == 2:
 		return s.accepted(a)
 	case a.err != nil:

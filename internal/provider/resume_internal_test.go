@@ -45,6 +45,7 @@ type slowPlatform struct {
 	requests         []string
 	interrupt        func()
 	createState      string
+	accessToken      string
 	conflictOnCreate bool
 	// answer, when set, rewrites each answer's body before it's sent.
 	answer func(r *http.Request, body map[string]any)
@@ -79,7 +80,11 @@ func (p *slowPlatform) serve() *httptest.Server {
 func (p *slowPlatform) handler() http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if strings.HasSuffix(r.URL.Path, "/auth/token") {
-			writeJSON(w, map[string]any{"access_token": "t", "token_type": "Bearer", "expires_in": 900})
+			token := p.accessToken
+			if token == "" {
+				token = "t"
+			}
+			writeJSON(w, map[string]any{"access_token": token, "token_type": "Bearer", "expires_in": 900})
 			return
 		}
 		p.mu.Lock()
@@ -184,10 +189,20 @@ func newProtocolRun(t *testing.T, endpoint, suffix string, set map[string]tftype
 
 func newProtocolRunWithProvider(t *testing.T, endpoint, suffix string, set map[string]tftypes.Value, timeouts map[string]string, p provider.Provider) *protocolRun {
 	t.Helper()
+	return newProtocolRunWithProviderWrapper(t, endpoint, suffix, set, timeouts, p, nil)
+}
+
+func newProtocolRunWithProviderWrapper(t *testing.T, endpoint, suffix string, set map[string]tftypes.Value,
+	timeouts map[string]string, p provider.Provider, wrap func(tfprotov6.ProviderServer) tfprotov6.ProviderServer,
+) *protocolRun {
+	t.Helper()
 	ctx := context.Background()
 	ps, err := providerserver.NewProtocol6WithError(p)()
 	if err != nil {
 		t.Fatal(err)
+	}
+	if wrap != nil {
+		ps = wrap(ps)
 	}
 	schemas, err := ps.GetProviderSchema(ctx, &tfprotov6.GetProviderSchemaRequest{})
 	if err != nil {
@@ -214,7 +229,10 @@ func newProtocolRunWithProvider(t *testing.T, endpoint, suffix string, set map[s
 	}
 	timeoutsType, ok := obj.AttributeTypes["timeouts"].(tftypes.Object)
 	if !ok {
-		t.Fatalf("%s has no timeouts block", typeName)
+		if len(timeouts) > 0 {
+			t.Fatalf("%s has no timeouts block", typeName)
+		}
+		return &protocolRun{t: t, ps: ps, typeName: typeName, obj: obj, config: tftypes.NewValue(obj, values)}
 	}
 	limits := map[string]tftypes.Value{}
 	for name, at := range timeoutsType.AttributeTypes {

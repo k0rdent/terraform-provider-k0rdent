@@ -106,8 +106,6 @@ func importID(raw, resourceName string) (id, region, project string, diags diag.
 	return "", "", "", diags
 }
 
-func zeroPtr[T any](_ *T) *T { return new(T) }
-
 func keepConfigured(prior types.String, returned *string) types.String {
 	if !prior.IsNull() && !prior.IsUnknown() {
 		return prior
@@ -123,12 +121,11 @@ func optionalBool(v types.Bool) *bool {
 	return &b
 }
 
-func optionalInt(v types.Int64) *int {
+func optionalInt64(v types.Int64) *int64 {
 	if v.IsNull() || v.IsUnknown() {
 		return nil
 	}
-	n := int(v.ValueInt64())
-	return &n
+	return v.ValueInt64Pointer()
 }
 
 func optionalStringList(ctx context.Context, v types.List) (*[]string, diag.Diagnostics) {

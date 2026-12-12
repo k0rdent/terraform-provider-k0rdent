@@ -13,6 +13,7 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/diag"
 
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent"
+	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent/webhook"
 )
 
 const DefaultEndpoint = "https://api.k0rdent.ai"
@@ -112,7 +113,13 @@ type blockValues struct {
 func resolveSettings(block blockValues, getenv func(string) string) (Settings, diag.Diagnostics) {
 	var diags diag.Diagnostics
 
-	env := func(suffix string) string { return strings.TrimSpace(getenv(EnvVar(suffix))) }
+	env := func(suffix string) string {
+		value := getenv(EnvVar(suffix))
+		if suffix == envClientSecret || suffix == envAPIKey {
+			k0rdent.RegisterDiagnosticSecret(value)
+		}
+		return strings.TrimSpace(value)
+	}
 
 	s := Settings{
 		Endpoint:   firstNonEmpty(strings.TrimSpace(block.Endpoint), env(envEndpoint), DefaultEndpoint),
@@ -254,7 +261,6 @@ func validateEndpoint(endpoint string) diag.Diagnostics {
 		invalid("The endpoint has no host.")
 		return diags
 	}
-	// The token request sends the credential in its body.
 	if u.Scheme == "http" && !isLoopbackHost(u.Hostname()) {
 		diags.AddError(
 			"The API endpoint is not encrypted",
@@ -443,7 +449,7 @@ type Meta struct {
 
 	Wait waitConfig
 
-	regionList memo[struct{}, []k0rdent.Region]
+	regionList memo[struct{}, k0rdent.RegionPage]
 
 	projectRegions memo[string, projectRegionAnswer]
 
@@ -504,7 +510,7 @@ type familyCaches struct {
 // Writes detach the active lookup and prevent it from refreshing the memo.
 type webhookListMemo struct {
 	mu     sync.Mutex
-	rows   []k0rdent.WebhookSubscription
+	rows   webhook.Subscriptions
 	at     time.Time
 	held   bool
 	flight *webhookListFlight
@@ -516,7 +522,7 @@ type webhookListMemo struct {
 
 type webhookListFlight struct {
 	done  chan struct{}
-	rows  []k0rdent.WebhookSubscription
+	rows  webhook.Subscriptions
 	diags diag.Diagnostics
 }
 

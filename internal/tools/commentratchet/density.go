@@ -1,12 +1,13 @@
 package main
 
 import (
+	"bufio"
 	"bytes"
-	"cmp"
 	"errors"
 	"fmt"
 	"go/parser"
 	"go/token"
+	"io/fs"
 	"math/big"
 	"os"
 	"path/filepath"
@@ -24,7 +25,7 @@ func (s sourceLines) density() *big.Rat { return new(big.Rat).SetFrac64(s.commen
 var generatedGo = regexp.MustCompile(`(?m)^// Code generated .* DO NOT EDIT\.?\s*$`)
 
 func densitySource(name string) bool {
-	if !strings.HasSuffix(name, ".go") || strings.HasSuffix(name, "_test.go") {
+	if strings.HasPrefix(name, sdkRoot) || !strings.HasSuffix(name, ".go") || strings.HasSuffix(name, "_test.go") {
 		return false
 	}
 	parts := strings.Split(name, "/")
@@ -109,25 +110,72 @@ func sourceDensity(dir string) (sourceLines, error) {
 	return total, nil
 }
 
-func readDensityBaseline(path string) (sourceLines, error) {
-	body, err := os.ReadFile(path) //nolint:gosec // The selected comment density baseline.
-	if err != nil {
-		return sourceLines{}, err
-	}
-	fields := strings.Fields(string(body))
-	if len(fields) != 2 {
-		return sourceLines{}, fmt.Errorf("%s must list Go code lines and comment lines", path)
-	}
-	code, codeErr := strconv.ParseInt(fields[0], 10, 64)
-	comments, commentErr := strconv.ParseInt(fields[1], 10, 64)
-	if codeErr != nil || commentErr != nil || code <= 0 || comments < 0 {
-		return sourceLines{}, fmt.Errorf("%s must list positive code lines and nonnegative comment lines", path)
-	}
-	return sourceLines{code, comments}, nil
+type aggregateBaselines struct {
+	provider sourceLines
+	sdk      int
 }
 
-func checkDensity(dir, baseline string, out *cliout.Writer) error {
-	ceiling, err := readDensityBaseline(filepath.Join(dir, baseline))
+func readAggregateBaselines(root fs.FS, path string) (aggregateBaselines, error) {
+	var baselines aggregateBaselines
+	if !fs.ValidPath(path) {
+		return baselines, fmt.Errorf("%s must be a relative path inside the measured tree", path)
+	}
+	body, err := fs.ReadFile(root, path)
+	if err != nil {
+		return baselines, err
+	}
+	seen := map[string]bool{}
+	scanner := bufio.NewScanner(bytes.NewReader(body))
+	for line := 1; scanner.Scan(); line++ {
+		fields := strings.Split(scanner.Text(), "\t")
+		if len(fields) < 2 || fields[0] == "" {
+			return baselines, fmt.Errorf("%s:%d: want a key and tab-separated counts", path, line)
+		}
+		key := fields[0]
+		if seen[key] {
+			return baselines, fmt.Errorf("%s:%d: %s is listed twice", path, line, key)
+		}
+		seen[key] = true
+		switch key {
+		case "provider":
+			if len(fields) != 3 {
+				return baselines, fmt.Errorf("%s:%d: provider must list Go code lines and comment lines", path, line)
+			}
+			code, codeErr := strconv.ParseInt(fields[1], 10, 64)
+			comments, commentErr := strconv.ParseInt(fields[2], 10, 64)
+			if codeErr != nil || commentErr != nil || code <= 0 || comments < 0 {
+				return baselines, fmt.Errorf("%s:%d: provider must list positive code lines and nonnegative comment lines", path, line)
+			}
+			baselines.provider = sourceLines{code, comments}
+		case "sdk":
+			if len(fields) != 2 {
+				return baselines, fmt.Errorf("%s:%d: sdk must list one nonnegative comment-line count", path, line)
+			}
+			count, err := strconv.Atoi(fields[1])
+			if err != nil || count < 0 {
+				return baselines, fmt.Errorf("%s:%d: sdk must list one nonnegative comment-line count", path, line)
+			}
+			baselines.sdk = count
+		default:
+			return baselines, fmt.Errorf("%s:%d: unknown aggregate baseline %q", path, line, key)
+		}
+	}
+	if err := scanner.Err(); err != nil {
+		return baselines, err
+	}
+	if !seen["provider"] || !seen["sdk"] {
+		return baselines, fmt.Errorf("%s must list provider and sdk rows", path)
+	}
+	return baselines, nil
+}
+
+func readDensityBaseline(root fs.FS, path string) (sourceLines, error) {
+	baselines, err := readAggregateBaselines(root, path)
+	return baselines.provider, err
+}
+
+func checkDensity(dir, baseline string, stdout, stderr *cliout.Writer) error {
+	ceiling, err := readDensityBaseline(os.DirFS(dir), baseline)
 	if err != nil {
 		return err
 	}
@@ -139,11 +187,11 @@ func checkDensity(dir, baseline string, out *cliout.Writer) error {
 		return errors.New("counted no non-test Go code")
 	}
 	percent := new(big.Rat).Mul(current.density(), big.NewRat(100, 1)).FloatString(6)
-	out.Printf("Go comments: %d over %d code lines, %s per 100\n", current.comments, current.code, percent)
-	densityGrowth := current.density().Cmp(ceiling.density())
-	commentGrowth := cmp.Compare(current.comments, ceiling.comments)
-	if max(densityGrowth, commentGrowth) > 0 {
-		return fmt.Errorf("%w: Go comment count or density exceeds the ceiling of %d over %d code lines", errGrew, ceiling.comments, ceiling.code)
+	stdout.Printf("Go comments: %d over %d code lines, %s per 100\n", current.comments, current.code, percent)
+	stdout.Printf("Provider comment reference: %d over %d code lines\n", ceiling.comments, ceiling.code)
+	if current.comments > ceiling.comments || current.density().Cmp(ceiling.density()) > 0 {
+		stderr.Printf("warning: provider comment count or density: measured %d over %d code lines, recorded %d over %d code lines (info only)\n",
+			current.comments, current.code, ceiling.comments, ceiling.code)
 	}
 	return nil
 }

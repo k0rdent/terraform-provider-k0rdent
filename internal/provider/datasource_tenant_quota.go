@@ -11,6 +11,7 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/types"
 
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent"
+	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent/quota"
 )
 
 var (
@@ -38,10 +39,8 @@ type tenantQuotaModel struct {
 }
 
 type projectQuotaModel struct {
-	OrganizationID types.String `tfsdk:"organization_id"`
-	ProjectID      types.String `tfsdk:"project_id"`
-	Profile        types.String `tfsdk:"profile"`
-	Dimensions     types.Map    `tfsdk:"dimensions"`
+	tenantQuotaModel
+	ProjectID types.String `tfsdk:"project_id"`
 }
 
 type quotaDimensionModel struct {
@@ -211,19 +210,24 @@ func (d *projectQuotaDataSource) Configure(_ context.Context, req datasource.Con
 	d.meta = configureMeta(req.ProviderData, &resp.Diagnostics)
 }
 
+type quotaScope struct{ Client quota.Catalog }
+
+func (m *Meta) quotaScope() quotaScope {
+	return quotaScope{Client: quota.Catalog{Wire: m.Client.ClientInterface}}
+}
+
 func (d *tenantQuotaDataSource) Read(ctx context.Context, req datasource.ReadRequest, resp *datasource.ReadResponse) {
 	var data tenantQuotaModel
 	resp.Diagnostics.Append(req.Config.Get(ctx, &data)...)
 	if resp.Diagnostics.HasError() || !providerConfigured(d.meta, &resp.Diagnostics) {
 		return
 	}
-	got, err := d.meta.Client.GetTenantQuotaWithResponse(ctx, data.OrganizationID.ValueString())
-	if err != nil || got.JSON200 == nil {
-		httpResp, body := got.HTTPResult()
-		addAPIError(&resp.Diagnostics, "read the tenant quota", httpResp, body, err)
+	view, err := d.meta.quotaScope().Client.GetTenantQuota(ctx, data.OrganizationID.ValueString())
+	if err != nil {
+		addWaitError(&resp.Diagnostics, "Could not read the tenant quota", err)
 		return
 	}
-	data.Profile, data.Dimensions = quotaViewFrom(ctx, *got.JSON200, &resp.Diagnostics)
+	data.Profile, data.Dimensions = quotaViewFrom(ctx, view, &resp.Diagnostics)
 	resp.Diagnostics.Append(resp.State.Set(ctx, &data)...)
 }
 
@@ -233,23 +237,16 @@ func (d *projectQuotaDataSource) Read(ctx context.Context, req datasource.ReadRe
 	if resp.Diagnostics.HasError() || !providerConfigured(d.meta, &resp.Diagnostics) {
 		return
 	}
-	got, err := d.meta.Client.GetProjectQuotaWithResponse(ctx, data.OrganizationID.ValueString(),
-		data.ProjectID.ValueString())
-	if err != nil || got.JSON200 == nil {
-		httpResp, body := got.HTTPResult()
-		addAPIError(&resp.Diagnostics, "read the project quota", httpResp, body, err)
+	view, err := d.meta.quotaScope().Client.GetProjectQuota(ctx, data.OrganizationID.ValueString(), data.ProjectID.ValueString())
+	if err != nil {
+		addWaitError(&resp.Diagnostics, "Could not read the project quota", err)
 		return
 	}
-	data.Profile, data.Dimensions = quotaViewFrom(ctx, *got.JSON200, &resp.Diagnostics)
+	data.Profile, data.Dimensions = quotaViewFrom(ctx, view, &resp.Diagnostics)
 	resp.Diagnostics.Append(resp.State.Set(ctx, &data)...)
 }
 
 func quotaViewFrom(ctx context.Context, view k0rdent.TenantQuotaView, diags *diag.Diagnostics) (types.String, types.Map) {
-	profile := types.StringNull()
-	if view.Profile != nil {
-		profile = types.StringValue(view.Profile.DisplayName)
-	}
-
 	dimensions := map[string]quotaDimensionModel{}
 	for _, row := range view.Dimensions {
 		scopes := make([]quotaScopeModel, 0, len(row.Scopes))
@@ -266,20 +263,16 @@ func quotaViewFrom(ctx context.Context, view k0rdent.TenantQuotaView, diags *dia
 		list, d := types.ListValueFrom(ctx, quotaScopeType(), scopes)
 		diags.Append(d...)
 
-		binding := types.StringNull()
-		if row.BindingScope != nil {
-			binding = types.StringValue(string(*row.BindingScope))
-		}
 		dimensions[row.Dimension] = quotaDimensionModel{
 			Unit:         types.StringValue(row.Unit),
 			Enforced:     types.BoolValue(row.Enforced),
 			OverLimit:    types.BoolValue(row.OverLimit),
 			Headroom:     int64OrNull(row.Headroom),
-			BindingScope: binding,
+			BindingScope: enumOrNull(row.BindingScope),
 			Scopes:       list,
 		}
 	}
 	m, d := types.MapValueFrom(ctx, quotaDimensionType(), dimensions)
 	diags.Append(d...)
-	return profile, m
+	return stringOrNull(quota.ProfileDisplayName(view)), m
 }

@@ -11,6 +11,7 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/types"
 
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent"
+	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent/organization"
 )
 
 var (
@@ -21,6 +22,12 @@ var (
 func newOrganizationsDataSource() datasource.DataSource { return &organizationsDataSource{} }
 
 type organizationsDataSource struct{ meta *Meta }
+
+type organizationScope struct{ Client organization.Catalog }
+
+func (m *Meta) organizationScope() organizationScope {
+	return organizationScope{Client: organization.Catalog{Wire: m.Client.ClientInterface}}
+}
 
 type organizationsModel struct {
 	Status           types.String             `tfsdk:"status"`
@@ -35,6 +42,16 @@ type organizationEntryModel struct {
 	Description types.String `tfsdk:"description"`
 	Status      types.String `tfsdk:"status"`
 	SelfLink    types.String `tfsdk:"self_link"`
+}
+
+func organizationEntryFrom[S ~string](id, name, description, link *string, status *S) organizationEntryModel {
+	return organizationEntryModel{
+		ID:          stringOrNull(id),
+		DisplayName: textOrNull(name),
+		Description: textOrNull(description),
+		Status:      enumOrNull(status),
+		SelfLink:    stringOrNull(link),
+	}
 }
 
 func (d *organizationsDataSource) Metadata(_ context.Context, _ datasource.MetadataRequest, resp *datasource.MetadataResponse) {
@@ -124,14 +141,13 @@ func (d *organizationsDataSource) Read(ctx context.Context, req datasource.ReadR
 		params.Status = &value
 	}
 
+	scope := d.meta.organizationScope()
 	organizations, ok := listByOffset(&resp.Diagnostics, "organizations",
 		func(o k0rdent.Organization) string { return deref(o.Id) },
 		func(offset, limit int32) (page[k0rdent.Organization], error) {
 			params.Offset, params.Limit = &offset, &limit
-			got, err := d.meta.Client.ListOrganizationsWithResponse(ctx, &params)
-			return listPageFromResponse(got, err, func(payload *k0rdent.OrganizationPage) page[k0rdent.Organization] {
-				return page[k0rdent.Organization]{items: rowsOf(payload.Organizations), total: payload.TotalCount}
-			})
+			got, err := scope.Client.ListOrganizations(ctx, &params)
+			return page[k0rdent.Organization]{items: rowsOf(got.Organizations), total: got.TotalCount}, err
 		})
 	if !ok {
 		return
@@ -142,13 +158,8 @@ func (d *organizationsDataSource) Read(ctx context.Context, req datasource.ReadR
 	})
 	data.Organizations = make([]organizationEntryModel, 0, len(organizations))
 	for _, o := range organizations {
-		data.Organizations = append(data.Organizations, organizationEntryModel{
-			ID:          stringOrNull(o.Id),
-			DisplayName: textOrNull(o.DisplayName),
-			Description: textOrNull(o.Description),
-			Status:      enumOrNull(o.Status),
-			SelfLink:    stringOrNull(o.SelfLink),
-		})
+		entry := organizationEntryFrom(o.Id, o.DisplayName, o.Description, o.SelfLink, o.Status)
+		data.Organizations = append(data.Organizations, entry)
 	}
 
 	slices.SortStableFunc(data.Organizations, func(a, b organizationEntryModel) int {

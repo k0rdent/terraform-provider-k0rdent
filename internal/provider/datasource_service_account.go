@@ -18,21 +18,9 @@ func newServiceAccountDataSource() datasource.DataSource { return &serviceAccoun
 type serviceAccountDataSource struct{ meta *Meta }
 
 type serviceAccountDataSourceModel struct {
-	ID             types.String `tfsdk:"id"`
-	OrganizationID types.String `tfsdk:"organization_id"`
+	serviceAccountView
 
-	DisplayName           types.String `tfsdk:"display_name"`
-	Description           types.String `tfsdk:"description"`
-	Scope                 types.String `tfsdk:"scope"`
-	ScopeID               types.String `tfsdk:"scope_id"`
-	Roles                 types.Set    `tfsdk:"roles"`
-	Status                types.String `tfsdk:"status"`
-	ClientID              types.String `tfsdk:"client_id"`
-	ActiveCredentialCount types.Int64  `tfsdk:"active_credential_count"`
-	CreatedBy             types.String `tfsdk:"created_by"`
-	CreatedAt             types.String `tfsdk:"created_at"`
-	UpdatedAt             types.String `tfsdk:"updated_at"`
-	SelfLink              types.String `tfsdk:"self_link"`
+	OrganizationID types.String `tfsdk:"organization_id"`
 }
 
 func (d *serviceAccountDataSource) Metadata(_ context.Context, _ datasource.MetadataRequest, resp *datasource.MetadataResponse) {
@@ -124,28 +112,18 @@ func (d *serviceAccountDataSource) Read(ctx context.Context, req datasource.Read
 		return
 	}
 
-	got, err := d.meta.Client.GetServiceAccountWithResponse(ctx, data.OrganizationID.ValueString(), data.ID.ValueString())
-	if err != nil || got.JSON200 == nil {
-		httpResp, body := got.HTTPResult()
-		addAPIError(&resp.Diagnostics, "read the service account", httpResp, body, err)
+	sa, err := d.meta.iamScope().Client.GetServiceAccount(ctx, data.OrganizationID.ValueString(), data.ID.ValueString())
+	if err != nil {
+		addTypedAPIError(&resp.Diagnostics, "read the service account", err)
 		return
 	}
-	sa := *got.JSON200
-
-	data.DisplayName = types.StringValue(sa.DisplayName)
-	data.Description = stringOrNull(sa.Description)
-	data.Scope = types.StringValue(string(sa.Scope))
-	data.ScopeID = types.StringValue(sa.ScopeId)
-	data.Status = enumOrNull(sa.Status)
-	data.ClientID = stringOrNull(sa.ClientId)
-	data.ActiveCredentialCount = int64OrNull(sa.ActiveCredentialCount)
-	data.CreatedBy = stringOrNull(sa.CreatedBy)
-	data.CreatedAt = timeOrNull(sa.CreatedAt)
-	data.UpdatedAt = timeOrNull(sa.UpdatedAt)
-	data.SelfLink = stringOrNull(sa.SelfLink)
-	roles, diags := types.SetValueFrom(ctx, types.StringType, rowsOf(sa.Roles))
+	view, diags := serviceAccountViewFrom(ctx, sa)
 	resp.Diagnostics.Append(diags...)
-	data.Roles = roles
+	if resp.Diagnostics.HasError() {
+		return
+	}
+	view.ID = data.ID
+	data.serviceAccountView = view
 
 	resp.Diagnostics.Append(resp.State.Set(ctx, &data)...)
 }

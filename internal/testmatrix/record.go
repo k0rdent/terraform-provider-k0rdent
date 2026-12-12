@@ -52,10 +52,11 @@ func Skipped(file, test, why string) {
 	skips[file] = append(skips[file], Line{Test: test, Cell: CellSkipped, Why: why})
 }
 
-// Keep both optional interfaces so recording preserves list resources and actions.
+// Keep every optional interface so recording preserves list resources, actions and state stores.
 type server interface {
 	tfprotov6.ProviderServerWithListResource //nolint:staticcheck // what tf6server asserts today
 	tfprotov6.ProviderServerWithActions      //nolint:staticcheck // what tf6server asserts today
+	tfprotov6.ProviderServerWithStateStores  //nolint:staticcheck // what tf6server asserts today
 }
 
 func Wrap(s tfprotov6.ProviderServer, file, test, workspace string) (tfprotov6.ProviderServer, error) {
@@ -70,9 +71,11 @@ func Wrap(s tfprotov6.ProviderServer, file, test, workspace string) (tfprotov6.P
 }
 
 func wrap(s tfprotov6.ProviderServer, file, test string, toFile bool) (*recorder, error) {
+	serverKey := fmt.Sprintf("%T", s)
+	s = provider.WrapProtocolServer(s)
 	full, ok := s.(server)
 	if !ok {
-		return nil, fmt.Errorf("the provider server %T doesn't serve list resources and actions, so the recorder can't wrap it", s)
+		return nil, fmt.Errorf("the provider server %T doesn't serve list resources, actions and state stores, so the recorder can't wrap it", s)
 	}
 	if !filepath.IsAbs(file) {
 		return nil, fmt.Errorf("the record file %q isn't an absolute path, so a binary run elsewhere would write somewhere else", file)
@@ -83,13 +86,14 @@ func wrap(s tfprotov6.ProviderServer, file, test string, toFile bool) (*recorder
 	}
 	started := time.Now().UnixNano()
 	return &recorder{
-		server:   full,
-		test:     test,
-		file:     file,
-		started:  started,
-		dir:      dir,
-		toFile:   toFile,
-		instance: fmt.Sprintf("%d-%d-%d", os.Getpid(), started, instances.Add(1)),
+		server:    full,
+		serverKey: serverKey,
+		test:      test,
+		file:      file,
+		started:   started,
+		dir:       dir,
+		toFile:    toFile,
+		instance:  fmt.Sprintf("%d-%d-%d", os.Getpid(), started, instances.Add(1)),
 	}, nil
 }
 
@@ -112,6 +116,7 @@ func Serve(address string, newProvider func() fwprovider.Provider, file, test st
 
 type recorder struct {
 	server
+	serverKey  string
 	test, file string
 	instance   string
 	started    int64
@@ -229,7 +234,7 @@ func (r *recorder) load(ctx context.Context) *shape {
 	if r.shape != nil {
 		return r.shape
 	}
-	key := fmt.Sprintf("%T", r.server)
+	key := r.serverKey
 	if s, ok := shapes.Load(key); ok {
 		if s, ok := s.(*shape); ok {
 			r.shape = s

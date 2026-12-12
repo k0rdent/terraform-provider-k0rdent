@@ -7,6 +7,7 @@ import (
 	"go/token"
 	"go/types"
 	"slices"
+	"strings"
 	"testing"
 )
 
@@ -204,6 +205,56 @@ func (resource) Update() {
 	}
 	if !slices.Equal(offenders, want) {
 		t.Fatalf("offenders = %q, want %q", offenders, want)
+	}
+}
+
+func TestDestroyRuleChecksTypedSDKDeleteAndCancel(t *testing.T) {
+	const methods = `package sdk
+type Client struct{}
+func (Client) DeleteNetwork() {}
+func (Client) CancelCluster() {}
+func (Client) GetNetwork() {}
+`
+	sdkPath := clientPackage + "/network"
+	unrelatedPath := clientPackage + "neighbor"
+	sdk := checkedDestroyFixture(t, sdkPath, methods, nil)
+	neighbor := checkedDestroyFixture(t, unrelatedPath, methods, nil)
+	action := checkedDestroyFixture(t, frameworkAction, "package action\ntype InvokeRequest struct{}", nil)
+	source := fmt.Sprintf(`package provider
+import (
+	typed %q
+	other %q
+	%q
+)
+type DeleteRequest struct{}
+type resource struct{}
+func (resource) Delete(_ any, _ DeleteRequest, _ any) {
+	typed.Client{}.DeleteNetwork()
+	typed.Client{}.CancelCluster()
+}
+func (resource) Invoke(_ any, _ action.InvokeRequest, _ any) {
+	typed.Client{}.CancelCluster()
+	typed.Client{}.DeleteNetwork()
+}
+func (resource) Update() {
+	_ = typed.Client{}.DeleteNetwork
+	typed.Client{}.CancelCluster()
+	typed.Client{}.GetNetwork()
+	other.Client{}.DeleteNetwork()
+}
+`, sdkPath, unrelatedPath, frameworkAction)
+	provider := checkedDestroyFixture(t, frameworkResource, source, destroyFixtureImports{
+		sdkPath: sdk.pkg, unrelatedPath: neighbor.pkg, frameworkAction: action.pkg,
+	})
+	sites, offenders := destroyRule(provider)
+	want := []string{"resource.Invoke", "resource.Update", "resource.Update"}
+	if sites["a delete or cancel"] != 6 || len(offenders) != len(want) {
+		t.Fatalf("sites = %v, offenders = %v, want six sites with three violations", sites, offenders)
+	}
+	for i, owner := range want {
+		if !strings.HasSuffix(offenders[i], "a delete or cancel in "+owner) {
+			t.Fatalf("violation %q should name %s", offenders[i], owner)
+		}
 	}
 }
 

@@ -2,8 +2,6 @@ package provider
 
 import (
 	"context"
-	"slices"
-	"sort"
 
 	"github.com/hashicorp/terraform-plugin-framework/datasource"
 	"github.com/hashicorp/terraform-plugin-framework/datasource/schema"
@@ -11,6 +9,7 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/types"
 
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent"
+	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent/iam"
 )
 
 var (
@@ -120,25 +119,20 @@ func (d *rolesDataSource) Read(ctx context.Context, req datasource.ReadRequest, 
 	if resp.Diagnostics.HasError() {
 		return
 	}
-	var params k0rdent.ListRolesParams
-	roles, ok := listByOffset(&resp.Diagnostics, nameRoles, func(r k0rdent.Role) string { return r.Id },
-		func(offset, limit int32) (page[k0rdent.Role], error) {
-			params.Offset, params.Limit = &offset, &limit
-			got, err := d.meta.Client.ListRolesWithResponse(ctx, org, &params)
-			return listPageFromResponse(got, err, func(payload *k0rdent.RolePage) page[k0rdent.Role] {
-				return page[k0rdent.Role]{items: rowsOf(payload.Roles), total: payload.TotalCount}
-			})
-		})
+	scope := d.meta.iamScope()
+	read := iam.RoleCatalogReader(func(ctx context.Context, params *k0rdent.ListRolesParams) (k0rdent.RolePage, error) {
+		return scope.Client.ListRoles(ctx, org, params)
+	})
+	selection := iam.RoleSelection{DisplayName: filter.displayName}
+	if !data.Scope.IsNull() {
+		selection.Scope = new(k0rdent.RoleScopes(data.Scope.ValueString()))
+	}
+	p := cappedPager(OffsetPageLimit)
+	roles, stable, err := read.Select(ctx, selection, p.size, p.maxPages, 1+offsetRereads)
+	roles, ok := reportOffsetCatalog(&resp.Diagnostics, nameRoles, roles, stable, err)
 	if !ok {
 		return
 	}
-	sort.Slice(roles, func(i, j int) bool { return roles[i].Id < roles[j].Id })
-
-	scope := k0rdent.RoleScopes(data.Scope.ValueString())
-	roles = slices.DeleteFunc(roles, func(r k0rdent.Role) bool {
-		return (!data.Scope.IsNull() && !slices.Contains(r.Scopes, scope)) ||
-			!filter.keeps(filterSubject{displayName: &r.DisplayName})
-	})
 	data.Roles = make([]roleEntryModel, 0, len(roles))
 	for _, r := range roles {
 		scopeList, diags := types.ListValueFrom(ctx, types.StringType, enumStrings(r.Scopes...))

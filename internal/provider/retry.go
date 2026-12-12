@@ -5,16 +5,15 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"math"
 	"math/rand/v2"
 	"net/http"
-	"strconv"
 	"syscall"
 	"time"
 
 	"github.com/hashicorp/terraform-plugin-log/tflog"
 
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent"
+	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent/behavior"
 )
 
 type rateLimitTransport struct {
@@ -83,7 +82,7 @@ func (t rateLimitTransport) waitToResend(ctx context.Context, req *http.Request,
 	_, anyAnswer := ctx.Value(resendUnansweredKey{}).(bool)
 	held := confirm != nil && !anyAnswer
 	if sendErr != nil {
-		if held || !t.mayResend(req, attempt) || !droppedConnection(ctx, req, sendErr) {
+		if operation == getClusterKubeconfigOperation || held || !t.mayResend(req, attempt) || !droppedConnection(ctx, req, sendErr) {
 			return false, nil
 		}
 		if err := t.waitAfterDrop(ctx, req, sendErr, attempt); err != nil {
@@ -317,6 +316,9 @@ const (
 )
 
 func retryable(method, operation string, status int) (string, bool) {
+	if operation == getClusterKubeconfigOperation {
+		return "", false
+	}
 	switch status {
 	case http.StatusTooManyRequests:
 		return whyRateLimited, true
@@ -416,27 +418,7 @@ func jitterUpTo(d time.Duration, draw func(time.Duration) time.Duration) time.Du
 }
 
 func retryAfter(h http.Header, now time.Time) (time.Duration, bool) {
-	raw := h.Get("Retry-After")
-	if raw == "" {
-		return 0, false
-	}
-	if secs, err := strconv.Atoi(raw); err == nil {
-		if secs < 0 {
-			return 0, false
-		}
-		if secs > int(math.MaxInt64/int64(time.Second)) {
-			return time.Duration(math.MaxInt64), true
-		}
-		return time.Duration(secs) * time.Second, true
-	}
-	when, err := http.ParseTime(raw)
-	if err != nil {
-		return 0, false
-	}
-	if d := when.Sub(now); d > 0 {
-		return d, true
-	}
-	return 0, true
+	return behavior.ParseRetryAfter(h.Get("Retry-After"), now)
 }
 
 func sleepOrCancel(ctx context.Context, d time.Duration) error {

@@ -96,7 +96,7 @@ linters:
       # These test and live-check harnesses aren't shipped provider code.
       # Their repeated API field names are fixture data, kept at point of use.
       - linters: [goconst]
-        path: ^internal/(realapi|tools/fakeapi)/
+        path: ^internal/(realapi|k0rdent/fake)/
       # The client's tests are copied from k0rdent-clients, which lints them
       # under its own configuration.
       - linters: [durationcheck, errcheck, govet, revive, unconvert]

@@ -239,15 +239,43 @@ func TestTokenCache_ReusesTokenAcrossSequentialCalls(t *testing.T) {
 	}
 }
 
+func TestMintTokenResult_CheckAccessTokenAcceptsBearerCaseInsensitively(t *testing.T) {
+	for _, tt := range []struct {
+		tokenType TokenResponseTokenType
+		wantErr   bool
+	}{
+		{tokenType: "Bearer"},
+		{tokenType: "bearer"},
+		{tokenType: "BEARER"},
+		{tokenType: "mac", wantErr: true},
+	} {
+		t.Run(string(tt.tokenType), func(t *testing.T) {
+			token := mintedTokenFixture(900)
+			token.TokenType = tt.tokenType
+			err := token.CheckAccessToken()
+			if (err != nil) != tt.wantErr {
+				t.Fatalf("CheckAccessToken() error = %v, wantErr %t", err, tt.wantErr)
+			}
+		})
+	}
+}
+
+func mintedTokenFixture(lifetime int64) *MintTokenResult {
+	return &MintTokenResult{
+		tokenResponseFields: tokenResponseFields{AccessToken: "tok", TokenType: TokenResponseTokenTypeBearer},
+		ExpiresIn:           lifetime,
+	}
+}
+
 // A cluster create outlives the 900-second token and there is no refresh token,
 // so the credential has to be re-presented mid-run.
 func TestTokenCache_RefreshesBeforeExpiry(t *testing.T) {
 	cred := NewServiceAccountCredential("id", "secret", nil)
 	var mints int
 	now := time.Now()
-	cache := newTokenCache(cred, DefaultRefreshSkew, func(context.Context, MintTokenJSONBody) (*TokenResponse, error) {
+	cache := newTokenCache(cred, DefaultRefreshSkew, func(context.Context, MintTokenJSONBody) (*MintTokenResult, error) {
 		mints++
-		return &TokenResponse{AccessToken: "tok", ExpiresIn: 900, TokenType: TokenResponseTokenTypeBearer}, nil
+		return mintedTokenFixture(900), nil
 	})
 	cache.clock = func() time.Time { return now }
 
@@ -292,9 +320,9 @@ func TestTokenCache_HonoursShortExpiresIn(t *testing.T) {
 	cache := newTokenCache(
 		NewServiceAccountCredential("id", "secret", nil),
 		10*time.Second,
-		func(context.Context, MintTokenJSONBody) (*TokenResponse, error) {
+		func(context.Context, MintTokenJSONBody) (*MintTokenResult, error) {
 			mints++
-			return &TokenResponse{AccessToken: "tok", ExpiresIn: 30, TokenType: TokenResponseTokenTypeBearer}, nil
+			return mintedTokenFixture(30), nil
 		})
 	cache.clock = func() time.Time { return now }
 
@@ -333,9 +361,9 @@ func TestTokenCache_ClampsSkewToHalfTheLifetime(t *testing.T) {
 	cache := newTokenCache(
 		NewServiceAccountCredential("id", "secret", nil),
 		DefaultRefreshSkew,
-		func(context.Context, MintTokenJSONBody) (*TokenResponse, error) {
+		func(context.Context, MintTokenJSONBody) (*MintTokenResult, error) {
 			mints++
-			return &TokenResponse{AccessToken: "tok", ExpiresIn: 30, TokenType: TokenResponseTokenTypeBearer}, nil
+			return mintedTokenFixture(30), nil
 		})
 	cache.clock = func() time.Time { return now }
 
@@ -362,17 +390,42 @@ func TestTokenCache_ClampsSkewToHalfTheLifetime(t *testing.T) {
 // means a token that is already dead, or a field the server left out and JSON
 // decoded to 0. Caching it would mint on every request, so say so instead.
 func TestTokenCache_RefusesANonPositiveExpiresIn(t *testing.T) {
-	for _, expiresIn := range []int{0, -1} {
+	for _, expiresIn := range []int64{0, -1} {
 		cache := newTokenCache(
 			NewServiceAccountCredential("id", "secret", nil),
 			DefaultRefreshSkew,
-			func(context.Context, MintTokenJSONBody) (*TokenResponse, error) {
-				return &TokenResponse{AccessToken: "tok", ExpiresIn: expiresIn, TokenType: TokenResponseTokenTypeBearer}, nil
+			func(context.Context, MintTokenJSONBody) (*MintTokenResult, error) {
+				return mintedTokenFixture(expiresIn), nil
 			})
 		tok, err := cache.get(context.Background())
 		if !errors.Is(err, ErrTokenMint) || !strings.Contains(err.Error(), "expires_in") {
 			t.Errorf("expires_in %d: get = %q, %v, want an ErrTokenMint naming expires_in", expiresIn, tok, err)
 		}
+	}
+}
+
+func TestTokenCache_DoesNotMintAfterGrantCancellation(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	credential := NewServiceAccountCredential("id", "secret", nil)
+	grant := credentialFunc(func() (MintTokenJSONBody, error) {
+		cancel()
+		return credential.Grant()
+	})
+	var mints int
+	cache := newTokenCache(grant, DefaultRefreshSkew,
+		func(context.Context, MintTokenJSONBody) (*MintTokenResult, error) {
+			mints++
+			return mintedTokenFixture(900), nil
+		})
+	token, err := cache.get(ctx)
+	if token != "" || err != context.Canceled || mints != 0 {
+		t.Fatalf("canceled get returned token present=%t, error=%v, mints=%d", token != "", err, mints)
+	}
+
+	token, err = cache.get(t.Context())
+	if token != "tok" || err != nil || mints != 1 {
+		t.Fatalf("next get returned error %v after %d mints", err, mints)
 	}
 }
 
@@ -478,6 +531,32 @@ func TestAuthTransport_MintFailureIsErrTokenMint(t *testing.T) {
 	}
 }
 
+func TestAuthTransportClosesTheUnsentBodyWhenTheMintFails(t *testing.T) {
+	body := &requestBody{Reader: strings.NewReader(`{"example":"value"}`)}
+	req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, "https://example.test/resource", body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	transport := &authTransport{
+		origin: req.URL,
+		token:  func(context.Context) (string, error) { return "", ErrTokenMint },
+	}
+	reply, err := transport.RoundTrip(req)
+	if reply != nil || !errors.Is(err, ErrTokenMint) || !body.closed {
+		t.Fatalf("failed mint left the body open: closed = %v, response = %v, error = %v", body.closed, reply, err)
+	}
+}
+
+type requestBody struct {
+	*strings.Reader
+	closed bool
+}
+
+func (b *requestBody) Close() error {
+	b.closed = true
+	return nil
+}
+
 type mintFailureCase struct {
 	name      string
 	srv       *httptest.Server
@@ -509,13 +588,32 @@ func checkMintFailure(t *testing.T, tc mintFailureCase) {
 	}
 }
 
+func TestRedactDiagnosticMintedTokenRegistration(t *testing.T) {
+	freshDiagnosticSecrets(t)
+	const token = "minted-sdk-token-abcdefghijklmnop"
+	cache := newTokenCache(credentialFunc(func() (MintTokenJSONBody, error) {
+		return MintTokenJSONBody{}, nil
+	}), DefaultRefreshSkew, func(context.Context, MintTokenJSONBody) (*MintTokenResult, error) {
+		return &MintTokenResult{
+			tokenResponseFields: tokenResponseFields{AccessToken: token, TokenType: TokenResponseTokenTypeBearer},
+			ExpiresIn:           900,
+		}, nil
+	})
+	if _, err := cache.get(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if got := RedactDiagnosticText("echo " + token); got != "echo [REDACTED]" {
+		t.Fatalf("minted token was not registered: %q", got)
+	}
+}
+
 func TestAuthTransport_HonoursContextWhileWaitingForAMint(t *testing.T) {
 	holding := make(chan struct{})
 	var firstMint sync.Once
 	cache := newTokenCache(
 		NewServiceAccountCredential("id", "secret", nil),
 		DefaultRefreshSkew,
-		func(ctx context.Context, _ MintTokenJSONBody) (*TokenResponse, error) {
+		func(ctx context.Context, _ MintTokenJSONBody) (*MintTokenResult, error) {
 			firstMint.Do(func() { close(holding) })
 			<-ctx.Done() // hold the gate until the first caller gives up
 			return nil, ctx.Err()

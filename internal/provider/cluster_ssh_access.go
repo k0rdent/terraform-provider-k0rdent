@@ -2,6 +2,7 @@ package provider
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 
@@ -12,6 +13,9 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/setplanmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/tfsdk"
 	"github.com/hashicorp/terraform-plugin-framework/types"
+
+	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent"
+	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent/cluster"
 )
 
 var sshAccessRecordedKey = privateKey[bool]{"ssh_access_recorded", "the recorded SSH access"}
@@ -73,27 +77,36 @@ func clusterSSHAccessState(prior types.Set) types.Set {
 	return prior
 }
 
-func sshAccessRouteMissing(status int) bool {
-	return status == http.StatusNotFound || status == http.StatusMethodNotAllowed ||
-		status == http.StatusNotImplemented
+type sshAccessScope struct{ Client cluster.SSHAccessReader }
+
+func (m *Meta) sshAccessScope() sshAccessScope {
+	return sshAccessScope{Client: cluster.SSHAccessReader{Wire: m.Client.ClientInterface}}
+}
+
+func sshAccessRouteMissing(err error) bool {
+	answer, ok := errors.AsType[*k0rdent.APIError](err)
+	if !ok || answer.Operation != "listClusterSshAccess" {
+		return false
+	}
+	status := answer.StatusCode
+	return status == http.StatusNotFound || status == http.StatusMethodNotAllowed || status == http.StatusNotImplemented
 }
 
 func (r *clusterResource) readSSHAccess(ctx context.Context, target clusterTarget, id string, prior types.Set) (types.Set, bool, diag.Diagnostics) {
-	got, err := r.meta.Client.ListClusterSshAccessWithResponse(ctx, target.region, target.project, id)
-	if err == nil && got.JSON200 != nil {
-		v, diags := sshAccessState(ctx, got.JSON200, clusterSSHAccessState(prior))
+	prior = clusterSSHAccessState(prior)
+	users, err := r.meta.sshAccessScope().Client.ListClusterSshAccess(ctx, target.region, target.project, id)
+	if err == nil {
+		v, diags := sshAccessState(ctx, &users, prior)
 		return v, !diags.HasError(), diags
 	}
-	// Checked before err: the client reports a router's undecodable 404 body as an error.
-	if got != nil && sshAccessRouteMissing(got.StatusCode()) {
-		return clusterSSHAccessState(prior), false, nil
+	if sshAccessRouteMissing(err) {
+		return prior, false, nil
 	}
 	var failed, diags diag.Diagnostics
-	httpResp, body := got.HTTPResult()
-	addAPIError(&failed, "read the cluster's SSH access", httpResp, body, err)
+	addTypedAPIError(&failed, "read the cluster's SSH access", err)
 	for _, d := range failed.Errors() {
 		diags.AddWarning(d.Summary(), d.Detail()+"\n\nState keeps the `ssh_access` it held. A read that "+
 			"succeeds replaces it with what the platform reports.")
 	}
-	return clusterSSHAccessState(prior), false, diags
+	return prior, false, diags
 }

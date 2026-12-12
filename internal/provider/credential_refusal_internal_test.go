@@ -87,6 +87,75 @@ func TestAMintFailureSaysItIsAboutTheCredential(t *testing.T) {
 	}
 }
 
+func TestUnreadableMintResponsesKeepTheCauseInDiagnostics(t *testing.T) {
+	const summary = "Could not create the cluster because the provider couldn't get an access token"
+	for _, c := range []struct {
+		name, body, cause string
+	}{
+		{name: "malformed JSON", body: `{`, cause: "unexpected end of JSON input"},
+		{name: "null body", body: `null`, cause: "token endpoint returned null"},
+		{name: "validation failure", body: `{"token_type":"Bearer","expires_in":900}`, cause: "no access_token"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			client := mintAnswering(t, http.StatusOK, c.body)
+			_, err := client.ListClusterTypesWithResponse(context.Background(), "us-texas-1", nil)
+			if err == nil {
+				t.Fatal("the read succeeded despite the unreadable mint response")
+			}
+			for _, raise := range mintErrorReporters(err) {
+				var diags diag.Diagnostics
+				raise(&diags)
+				checkMintRefusal(t, summary, c.cause, "", diags)
+			}
+		})
+	}
+}
+
+func TestUnreadableMintResponsesOmitDecodeValues(t *testing.T) {
+	for _, c := range []struct {
+		name, body, private string
+		want                []string
+	}{
+		{name: "numeric access token", body: `{"access_token":913579113,"token_type":"Bearer","expires_in":900}`,
+			private: "913579113", want: []string{"access_token", "string", "cannot unmarshal"}},
+		{name: "string lifetime", body: `{"access_token":"tok","token_type":"Bearer","expires_in":"synthetic-private-lifetime"}`,
+			private: "synthetic-private-lifetime", want: []string{"expires_in", "int64", "cannot unmarshal"}},
+		{name: "syntax error", body: `{"access_token":@}`, private: "@", want: []string{"byte offset"}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			checkUnreadableMintResponseOmitsDecodeValues(t, c.body, c.private, c.want)
+		})
+	}
+}
+
+func checkUnreadableMintResponseOmitsDecodeValues(t *testing.T, body, private string, want []string) {
+	t.Helper()
+	client := mintAnswering(t, http.StatusOK, body)
+	_, err := client.ListClusterTypesWithResponse(context.Background(), "us-texas-1", nil)
+	if err == nil {
+		t.Fatal("the read succeeded despite the unreadable mint response")
+	}
+	if strings.Contains(err.Error(), private) {
+		t.Errorf("error contains the decode value %q:\n%s", private, err)
+	}
+	for _, raise := range mintErrorReporters(err) {
+		var diags diag.Diagnostics
+		raise(&diags)
+		if len(diags) != 1 {
+			t.Fatalf("%d diagnostics, want 1", len(diags))
+		}
+		detail := diags[0].Detail()
+		for _, fragment := range want {
+			if !strings.Contains(detail, fragment) {
+				t.Errorf("detail doesn't name the decode problem %q:\n%s", fragment, detail)
+			}
+		}
+		if strings.Contains(detail, private) {
+			t.Errorf("detail contains the decode value %q:\n%s", private, detail)
+		}
+	}
+}
+
 func checkMintRefusal(t *testing.T, wantSummary, wantInDet, wantNotInDet string, diags diag.Diagnostics) {
 	t.Helper()
 	if len(diags) != 1 {

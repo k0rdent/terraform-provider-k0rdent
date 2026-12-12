@@ -1,10 +1,9 @@
 package provider
 
 import (
-	"cmp"
 	"context"
+	"errors"
 	"fmt"
-	"slices"
 	"time"
 
 	"github.com/google/uuid"
@@ -15,9 +14,8 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/schema/validator"
 	"github.com/hashicorp/terraform-plugin-framework/types"
 
-	openapi_types "github.com/oapi-codegen/runtime/types"
-
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent"
+	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent/cluster/template"
 )
 
 var (
@@ -171,35 +169,27 @@ func (d *clusterTypeVersionsDataSource) Read(ctx context.Context, req datasource
 		params.Status = &value
 	}
 
-	got, err := d.meta.Client.ListClusterTypeVersionsWithResponse(ctx, region, clusterType, &params)
-	if err != nil || got.JSON200 == nil {
-		httpResp, body := got.HTTPResult()
-		addAPIError(&resp.Diagnostics, "list the cluster type's versions", httpResp, body, err)
+	versions, complete := listVersions(ctx, d.meta, region, clusterType, &params, &resp.Diagnostics)
+	if !complete {
 		return
 	}
 
-	versions := slices.DeleteFunc(got.JSON200.Versions, func(v k0rdent.ClusterTypeVersion) bool {
-		return !filter.keeps(filterSubject{displayName: &v.DisplayName})
-	})
-	data.Versions = make([]clusterTypeVersionEntryModel, 0, len(versions))
-	for _, v := range versions {
-		entry, ok := d.versionEntry(ctx, region, clusterType, v, &resp.Diagnostics)
-		if !ok {
-			return
-		}
-		data.Versions = append(data.Versions, entry)
+	reader := d.meta.clusterTypeScope().Client
+	details, err := reader.DescribeVersions(ctx, region, clusterType, versions, filter.displayName)
+	if err != nil {
+		addWaitError(&resp.Diagnostics, versionReadMessage, err)
+		return
 	}
-
-	slices.SortStableFunc(data.Versions, func(a, b clusterTypeVersionEntryModel) int {
-		return cmp.Or(cmp.Compare(a.Version.ValueInt64(), b.Version.ValueInt64()),
-			cmp.Compare(a.VersionID.ValueString(), b.VersionID.ValueString()))
-	})
-
+	data.Versions = make([]clusterTypeVersionEntryModel, 0, len(details))
+	for _, detail := range details {
+		data.Versions = append(data.Versions, versionEntry(detail))
+	}
 	data.Region = types.StringValue(region)
 	resp.Diagnostics.Append(resp.State.Set(ctx, &data)...)
 }
 
-func (d *clusterTypeVersionsDataSource) versionEntry(ctx context.Context, region, clusterType string, version k0rdent.ClusterTypeVersion, diags *diag.Diagnostics) (clusterTypeVersionEntryModel, bool) {
+func versionEntry(detail template.VersionDetails) clusterTypeVersionEntryModel {
+	version := detail.History
 	entry := clusterTypeVersionEntryModel{
 		Version:     int64OrNull(version.Version),
 		VersionID:   uidValue(version.VersionId),
@@ -207,34 +197,35 @@ func (d *clusterTypeVersionsDataSource) versionEntry(ctx context.Context, region
 		Description: stringOrNull(version.Description),
 		Status:      types.StringValue(string(version.Status)),
 		CreatedAt:   types.StringNull(),
-		K8sVersion:  types.StringNull(),
-		SelfLink:    types.StringNull(),
+		K8sVersion:  stringOrNull(detail.K0sVersion),
+		SelfLink:    stringOrNull(detail.SelfLink),
 	}
 	if version.CreatedAt != nil {
 		entry.CreatedAt = types.StringValue(version.CreatedAt.Format(time.RFC3339))
 	}
-	if version.VersionId == nil {
-		return entry, true
-	}
-	snapshot, ok := readVersion(ctx, d.meta, region, clusterType, *version.VersionId, diags)
-	if !ok {
-		return clusterTypeVersionEntryModel{}, false
-	}
-	entry.SelfLink = stringOrNull(snapshot.SelfLink)
-	if snapshot.K8s != nil {
-		entry.K8sVersion = types.StringValue(snapshot.K8s.K0sVersion)
-	}
-	return entry, true
+	return entry
 }
 
-func readVersion(ctx context.Context, m *Meta, region, clusterType string, versionID openapi_types.UUID, diags *diag.Diagnostics) (k0rdent.ClusterType, bool) {
-	got, err := m.Client.GetClusterTypeVersionWithResponse(ctx, region, clusterType, versionID)
-	if err != nil || got.JSON200 == nil {
-		httpResp, body := got.HTTPResult()
-		addAPIError(diags, "read that version of the cluster type", httpResp, body, err)
-		return k0rdent.ClusterType{}, false
+func readHistoryVersion(ctx context.Context, m *Meta, region, clusterType string, version k0rdent.ClusterTypeVersion, diags *diag.Diagnostics) (template.ClusterType, bool) {
+	reader := m.clusterTypeScope().Client
+	got, err := reader.ReadHistorySnapshot(ctx, region, clusterType, version)
+	return reportVersionRead(got, err, diags)
+}
+
+func readVersion(ctx context.Context, m *Meta, region, clusterType string, ref template.SnapshotRef, diags *diag.Diagnostics) (template.ClusterType, bool) {
+	reader := m.clusterTypeScope().Client
+	got, err := reader.ReadVersionSnapshot(ctx, region, clusterType, ref)
+	return reportVersionRead(got, err, diags)
+}
+
+const versionReadMessage = "Could not read that version of the cluster type"
+
+func reportVersionRead(got template.ClusterType, err error, diags *diag.Diagnostics) (template.ClusterType, bool) {
+	if err != nil {
+		addWaitError(diags, versionReadMessage, err)
+		return template.ClusterType{}, false
 	}
-	return *got.JSON200, true
+	return got, true
 }
 
 func boundKubernetesVersion(ctx context.Context, m *Meta, region, ref string, diags *diag.Diagnostics) types.String {
@@ -243,20 +234,18 @@ func boundKubernetesVersion(ctx context.Context, m *Meta, region, ref string, di
 	if typeID == "" || err != nil {
 		return types.StringNull()
 	}
-	got, err := m.Client.GetClusterTypeVersionWithResponse(ctx, region, typeID, id)
-	var failed diag.Diagnostics
-	switch {
-	case err != nil:
-		addAPIError(&failed, "read the cluster's version of the cluster type", nil, nil, err)
-	case isNotFound(got.HTTPResponse, got.Body):
+	got, err := m.clusterTypeScope().Client.GetClusterTypeVersion(ctx, region, typeID, id)
+	if errors.Is(err, k0rdent.ErrNotFound) {
 		return types.StringNull()
-	case got.JSON200 == nil:
-		addAPIError(&failed, "read the cluster's version of the cluster type", got.HTTPResponse, got.Body, nil)
-	case got.JSON200.K8s == nil || got.JSON200.K8s.K0sVersion == "":
-		return types.StringNull()
-	default:
-		return types.StringValue(got.JSON200.K8s.K0sVersion)
 	}
+	if err == nil {
+		if version := deref(got.K0sVersion()); version != "" {
+			return types.StringValue(version)
+		}
+		return types.StringNull()
+	}
+	var failed diag.Diagnostics
+	addWaitError(&failed, "Could not read the cluster's version of the cluster type", err)
 	for _, e := range failed.Errors() {
 		diags.AddWarning("Could not read the cluster's Kubernetes version",
 			"Reading the ClusterType version the cluster is bound to failed, so `kubernetes_version` "+
@@ -268,16 +257,10 @@ func boundKubernetesVersion(ctx context.Context, m *Meta, region, ref string, di
 type clusterTypeVersionDataSource struct{ meta *Meta }
 
 type clusterTypeVersionModel struct {
-	ClusterType types.String                `tfsdk:"cluster_type"`
-	VersionID   types.String                `tfsdk:"version_id"`
-	Region      types.String                `tfsdk:"region"`
-	DisplayName types.String                `tfsdk:"display_name"`
-	Description types.String                `tfsdk:"description"`
-	Status      types.String                `tfsdk:"status"`
-	Version     types.Int64                 `tfsdk:"version"`
-	SelfLink    types.String                `tfsdk:"self_link"`
-	K8sVersion  types.String                `tfsdk:"kubernetes_version"`
-	NodePools   []clusterTypePoolEntryModel `tfsdk:"node_pools"`
+	ClusterType types.String `tfsdk:"cluster_type"`
+	VersionID   types.String `tfsdk:"version_id"`
+	Region      types.String `tfsdk:"region"`
+	clusterTypeDetails
 }
 
 func (d *clusterTypeVersionDataSource) Metadata(_ context.Context, _ datasource.MetadataRequest, resp *datasource.MetadataResponse) {
@@ -363,19 +346,12 @@ func (d *clusterTypeVersionDataSource) Read(ctx context.Context, req datasource.
 		return
 	}
 
-	ct, ok := readVersion(ctx, d.meta, region, data.ClusterType.ValueString(), versionID, &resp.Diagnostics)
+	ct, ok := readVersion(ctx, d.meta, region, data.ClusterType.ValueString(), template.SnapshotRef{ID: versionID}, &resp.Diagnostics)
 	if !ok {
 		return
 	}
 
-	state := clusterTypeState(data.ClusterType, region, ct)
-	data.Region = state.Region
-	data.DisplayName = state.DisplayName
-	data.Description = state.Description
-	data.Status = state.Status
-	data.Version = state.Version
-	data.SelfLink = state.SelfLink
-	data.K8sVersion = state.K8sVersion
-	data.NodePools = state.NodePools
+	data.Region = types.StringValue(region)
+	data.clusterTypeDetails = clusterTypeDetailsFrom(ct)
 	resp.Diagnostics.Append(resp.State.Set(ctx, &data)...)
 }

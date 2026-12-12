@@ -290,7 +290,6 @@ func TestProjectDeleteReportsWhyItWasRefused(t *testing.T) {
 			t.Errorf("detail does not carry %q: %q", want, detail)
 		}
 	}
-	// One read precedes DELETE, and one distinguishes the two 409 responses.
 	if api.reads != 2 {
 		t.Errorf("%d reads, want one before the delete, one to tell the two 409s apart and no wait", api.reads)
 	}
@@ -1174,6 +1173,40 @@ func TestProjectOrganizationLookupSaysWhenNothingMatches(t *testing.T) {
 	}
 	if d := diags.Errors()[0].Detail(); !strings.Contains(d, "cp-production") {
 		t.Errorf("the error does not name the id: %q", d)
+	}
+}
+
+// A successful create with an unreadable body is still an answer. The lookup
+// stays absent to catch a client that drops that answer and sends it again.
+func TestProjectCreateDoesNotResendAnUndecodableSuccess(t *testing.T) {
+	posts, reads := 0, 0
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.Method {
+		case http.MethodPost:
+			posts++
+			w.WriteHeader(http.StatusOK)
+			if _, err := io.WriteString(w, `{"id":`); err != nil {
+				t.Errorf("write: %v", err)
+			}
+		case http.MethodGet:
+			reads++
+			w.WriteHeader(http.StatusNotFound)
+			if err := json.NewEncoder(w).Encode(projectError(http.StatusNotFound, "NOT_FOUND", "not found")); err != nil {
+				t.Errorf("write: %v", err)
+			}
+		default:
+			t.Errorf("unexpected method %s", r.Method)
+		}
+	}))
+	defer server.Close()
+
+	r := &projectResource{meta: testClusterMeta(t, server.URL, time.Minute)}
+	plan := projectState(t, map[string]tftypes.Value{"region": str("local")})
+	resp := resource.CreateResponse{State: plan}
+	r.Create(context.Background(), resource.CreateRequest{Plan: tfsdk.Plan(plan)}, &resp)
+	if posts != 1 {
+		t.Errorf("POSTs = %d with %d lookups, want exactly one POST", posts, reads)
 	}
 }
 
