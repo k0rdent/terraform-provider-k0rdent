@@ -1,21 +1,30 @@
 {
-  "fake": "36ddc48b31564a457ea1efbd489f1bcf35893127",
-  "code": "c0396714dd51c7f8aa8fa39e2dc117af987baf59",
+  "fake": "fb8874f537279abcc1994027240e8804583f1783",
+  "code": "0a63feabedeaafc0704dece19d761b68bec945b2",
   "hashing": 2,
   "lists": {
-    "code": "2a43db7ce7cc1683dbeba0dcabecd1488e5e72e0",
-    "fake": "18caa6a8eaa907c3a6190b517fe39f9c92f1e68c"
+    "code": "119f80cc2fbd2841b26186494fbf09f43c196e83",
+    "fake": "e447bd5249173791f0b94bf0356edcedf7c595e2"
   },
   "api_version": "v1.3.1-rc.2",
   "terraform": "Terraform v1.17.1",
   "steps": {
     "fake drift": "PASS",
-    "live": "PASS"
+    "live": "PASS",
+    "real/destroy inventory": "PASS",
+    "real-walkthrough/cluster-destroy inventory": "PASS",
+    "real-walkthrough/cluster-own-project-destroy-resources inventory": "PASS",
+    "real-walkthrough/cluster-own-project-destroy inventory": "PASS",
+    "real-walkthrough/full-destroy inventory": "PASS",
+    "real-walkthrough/full-everything-destroy-resources inventory": "PASS",
+    "real-walkthrough/full-everything-destroy inventory": "PASS",
+    "real-walkthrough/network-destroy inventory": "PASS",
+    "real-walkthrough/look-destroy inventory": "PASS"
   },
   "landscape_gaps": [
     "subnet-cidr",
     "no-file-store",
     "no-hosts"
   ],
-  "ran": "2026-12-03T06:02:51Z"
+  "ran": "2026-12-03T10:17:18Z"
 }

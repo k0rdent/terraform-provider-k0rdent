@@ -1205,6 +1205,7 @@ func updateAccepted(updated *k0rdent.UpdateFileStoreResponse, err error, diags *
 // reached for it would turn `terraform destroy` into silent orphaning of
 // finite physical capacity, so it is not used here and is not exposed.
 func (r *fileStoreResource) Delete(ctx context.Context, req resource.DeleteRequest, resp *resource.DeleteResponse) {
+	defer syncIdentity(ctx, r.meta, resp.Identity, &resp.Diagnostics, &resp.State)
 	var state fileStoreModel
 	resp.Diagnostics.Append(req.State.Get(ctx, &state)...)
 	if resp.Diagnostics.HasError() {

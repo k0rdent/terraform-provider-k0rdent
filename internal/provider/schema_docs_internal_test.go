@@ -46,7 +46,7 @@ func TestEveryAttributeDescriptionStatesItsSchema(t *testing.T) {
 			walkSchema(m, "", func(path string, v reflect.Value) reflect.Value {
 				scope := scopeOf(m, path, s.kind == "resource" && i == 0)
 				key := prefix + "." + path
-				checkAttributeProse(t, ctx, key, v, scope, s.kind == "provider", samples[key])
+				checkAttributeProse(ctx, t, key, v, scope, s.kind == "provider", samples[key])
 				delete(samples, key)
 				return reflect.Value{}
 			})
@@ -59,7 +59,7 @@ func TestEveryAttributeDescriptionStatesItsSchema(t *testing.T) {
 
 var unreadableConstraint = regexp.MustCompile(`\b1 elements\b| \+ |satisfy all validations|-1\.5h`)
 
-func checkAttributeProse(t *testing.T, ctx context.Context, key string, v reflect.Value, scope scopeRole, providerConfig bool, want string) {
+func checkAttributeProse(ctx context.Context, t *testing.T, key string, v reflect.Value, scope scopeRole, providerConfig bool, want string) {
 	t.Helper()
 	d, ok := v.Interface().(interface {
 		GetMarkdownDescription() string

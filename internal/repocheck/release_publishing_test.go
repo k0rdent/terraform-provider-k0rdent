@@ -184,16 +184,16 @@ func TestReleasePublishingAcceptsCurrentConfig(t *testing.T) {
 }
 
 func TestReleasePublishingRejectsRegressions(t *testing.T) {
-	replace := func(file, old, new string) func(map[string]string, *string) {
+	replace := func(file, old, repl string) func(map[string]string, *string) {
 		return func(w map[string]string, g *string) {
 			if file == ".goreleaser.yaml" {
 				// Within the release section, since the checksum section
 				// names the manifest the same way.
 				head, tail, _ := strings.Cut(*g, "\nrelease:\n")
-				*g = head + "\nrelease:\n" + strings.Replace(tail, old, new, 1)
+				*g = head + "\nrelease:\n" + strings.Replace(tail, old, repl, 1)
 				return
 			}
-			w[file] = strings.Replace(w[file], old, new, 1)
+			w[file] = strings.Replace(w[file], old, repl, 1)
 		}
 	}
 	tests := []struct {

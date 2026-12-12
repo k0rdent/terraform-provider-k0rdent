@@ -109,7 +109,7 @@ func TestTheRetryLogCarriesTheRequestID(t *testing.T) {
 	srv := newScriptedServer(t, reply{status: 429}, reply{status: 200})
 	rt, _ := fastTransport(t)
 
-	if _, err := send(t, ctx, rt, http.MethodGet, srv.URL, ""); err != nil {
+	if _, err := send(ctx, t, rt, http.MethodGet, srv.URL, ""); err != nil {
 		t.Fatal(err)
 	}
 	entries, err := tflogtest.MultilineJSONDecode(&out)

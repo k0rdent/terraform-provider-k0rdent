@@ -19,7 +19,7 @@ import (
 // quietly skip the check.
 func TestTheClientRefusesAPathParameterThatIsNotOneSegment(t *testing.T) {
 	var sent atomic.Int64
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	server := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, _ *http.Request) {
 		sent.Add(1)
 	}))
 	t.Cleanup(server.Close)

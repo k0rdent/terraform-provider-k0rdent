@@ -1,0 +1,368 @@
+# row: guard and message parity
+
+== config import the existing cluster
+
+== terraform import k0rdent_kubernetes_cluster.test us-texas-1/demo/lc-guard-import-unknown-and-taint
+exit 0
+requests:
+  GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-guard-import-unknown-and-taint -> 200
+  GET /v1/regions/us-texas-1/compute/cluster-types/gpu-training/versions/<uid-1> -> 200
+  GET /v1/regions/us-texas-1/projects/demo/networking/vpcs?offset=0&limit=500&clusterId=<uid-2> -> 200
+  GET /v1/regions/us-texas-1/compute/cluster-types/gpu-training/versions -> 200
+  GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-guard-import-unknown-and-taint/ssh-access -> 200
+output:
+state:
+  k0rdent_kubernetes_cluster.test status=""
+    adopt_only = null
+    allow_replace = null
+    api_endpoint = "https://lc-guard-import-unknown-and-taint.us-texas-1.k8s.example.invalid:6443"
+    cluster_type = "/v1/regions/us-texas-1/compute/cluster-types/gpu-training"
+    cluster_type_resolved = "/v1/regions/us-texas-1/compute/cluster-types/gpu-training/versions/<uid-1>"
+    create_token = null
+    description = null
+    display_name = "observed"
+    id = "lc-guard-import-unknown-and-taint"
+    kubernetes_version = "v1.35.1+k0s.0"
+    node_count = 3
+    node_pool.control-plane.node_count = 1
+    node_pool.gpu-workers.node_count = 2
+    on_create_timeout = null
+    on_destroy_busy = null
+    on_failed = null
+    project = "demo"
+    region = "us-texas-1"
+    security_groups = []
+    self_link = "/v1/regions/us-texas-1/projects/demo/compute/clusters/lc-guard-import-unknown-and-taint"
+    ssh_access = null
+    ssh_public_keys_wo = null
+    state = "active"
+    storage_ceiling_gib = null
+    tags = null
+    tags_all = {}
+    timeouts = null
+    uid = "<uid-2>"
+    vpc = "vpc-lc-guard-import-unknown-and-taint"
+    private cluster_create = {"uid":"<uid-2>","tagDigest":"<digest-1>"}
+    private ssh_access_recorded = true
+    private uid = "<uid-2>"
+    identity {"id":"lc-guard-import-unknown-and-taint","project":"demo","region":"us-texas-1"}
+
+== terraform plan -out=imported.tfplan
+exit 0
+requests:
+  GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-guard-import-unknown-and-taint -> 200
+  GET /v1/regions/us-texas-1/projects/demo/networking/vpcs?offset=0&limit=500&clusterId=<uid-2> -> 200
+  GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-guard-import-unknown-and-taint/ssh-access -> 200
+output:
+  Plan: 0 to add, 0 to change, 0 to destroy.
+plan:
+  k0rdent_kubernetes_cluster.test [no-op]  replace=null
+    unknown:
+state:
+  k0rdent_kubernetes_cluster.test status=""
+    adopt_only = null
+    allow_replace = null
+    api_endpoint = "https://lc-guard-import-unknown-and-taint.us-texas-1.k8s.example.invalid:6443"
+    cluster_type = "/v1/regions/us-texas-1/compute/cluster-types/gpu-training"
+    cluster_type_resolved = "/v1/regions/us-texas-1/compute/cluster-types/gpu-training/versions/<uid-1>"
+    create_token = null
+    description = null
+    display_name = "observed"
+    id = "lc-guard-import-unknown-and-taint"
+    kubernetes_version = "v1.35.1+k0s.0"
+    node_count = 3
+    node_pool.control-plane.node_count = 1
+    node_pool.gpu-workers.node_count = 2
+    on_create_timeout = null
+    on_destroy_busy = null
+    on_failed = null
+    project = "demo"
+    region = "us-texas-1"
+    security_groups = []
+    self_link = "/v1/regions/us-texas-1/projects/demo/compute/clusters/lc-guard-import-unknown-and-taint"
+    ssh_access = null
+    ssh_public_keys_wo = null
+    state = "active"
+    storage_ceiling_gib = null
+    tags = null
+    tags_all = {}
+    timeouts = null
+    uid = "<uid-2>"
+    vpc = "vpc-lc-guard-import-unknown-and-taint"
+    private cluster_create = {"uid":"<uid-2>","tagDigest":"<digest-1>"}
+    private ssh_access_recorded = true
+    private uid = "<uid-2>"
+    identity {"id":"lc-guard-import-unknown-and-taint","project":"demo","region":"us-texas-1"}
+
+== config type and opt-in both unknown
+
+== terraform plan -out=unknown.tfplan
+exit 0
+requests:
+  GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-guard-import-unknown-and-taint -> 200
+  GET /v1/regions/us-texas-1/projects/demo/networking/vpcs?offset=0&limit=500&clusterId=<uid-2> -> 200
+  GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-guard-import-unknown-and-taint/ssh-access -> 200
+output:
+  planned_change terraform_data.pending create
+  planned_change k0rdent_kubernetes_cluster.test update
+  Plan: 1 to add, 1 to change, 0 to destroy.
+plan:
+  k0rdent_kubernetes_cluster.test [update]  replace=null
+    unknown: allow_replace cluster_type cluster_type_resolved kubernetes_version node_count
+  terraform_data.pending [create]  replace=null
+    unknown: id output
+state:
+  k0rdent_kubernetes_cluster.test status=""
+    adopt_only = null
+    allow_replace = null
+    api_endpoint = "https://lc-guard-import-unknown-and-taint.us-texas-1.k8s.example.invalid:6443"
+    cluster_type = "/v1/regions/us-texas-1/compute/cluster-types/gpu-training"
+    cluster_type_resolved = "/v1/regions/us-texas-1/compute/cluster-types/gpu-training/versions/<uid-1>"
+    create_token = null
+    description = null
+    display_name = "observed"
+    id = "lc-guard-import-unknown-and-taint"
+    kubernetes_version = "v1.35.1+k0s.0"
+    node_count = 3
+    node_pool.control-plane.node_count = 1
+    node_pool.gpu-workers.node_count = 2
+    on_create_timeout = null
+    on_destroy_busy = null
+    on_failed = null
+    project = "demo"
+    region = "us-texas-1"
+    security_groups = []
+    self_link = "/v1/regions/us-texas-1/projects/demo/compute/clusters/lc-guard-import-unknown-and-taint"
+    ssh_access = null
+    ssh_public_keys_wo = null
+    state = "active"
+    storage_ceiling_gib = null
+    tags = null
+    tags_all = {}
+    timeouts = null
+    uid = "<uid-2>"
+    vpc = "vpc-lc-guard-import-unknown-and-taint"
+    private cluster_create = {"uid":"<uid-2>","tagDigest":"<digest-1>"}
+    private ssh_access_recorded = true
+    private uid = "<uid-2>"
+    identity {"id":"lc-guard-import-unknown-and-taint","project":"demo","region":"us-texas-1"}
+
+== config known type change with unknown opt-in
+
+== terraform plan -out=refused.tfplan
+exit 1
+requests:
+  GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-guard-import-unknown-and-taint -> 200
+  GET /v1/regions/us-texas-1/projects/demo/networking/vpcs?offset=0&limit=500&clusterId=<uid-2> -> 200
+  GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-guard-import-unknown-and-taint/ssh-access -> 200
+output:
+  planned_change terraform_data.pending create
+  Plan: 1 to add, 0 to change, 0 to destroy.
+  error [k0rdent_kubernetes_cluster.test] Changing `cluster_type` would replace this cluster
+    | `cluster_type` goes from "/v1/regions/us-texas-1/compute/cluster-types/gpu-training" to "/v1/regions/us-texas-1/compute/cluster-types/cpu-general". That cannot be done in place, so Terraform would destroy this cluster and create another. A cluster runs tenant workloads, and a replacement deletes it, its nodes and everything scheduled on them before a new, empty cluster is created.
+    |
+    | The plan is refused rather than making the replacement silently. To replace the cluster on purpose, add `allow_replace = true` to this resource and plan again. To keep it, put `cluster_type` back to its current value.
+    |
+    | If you ran `terraform destroy`: Terraform plans a refresh before every destroy as if applying, and this refusal stops that plan. Run `terraform destroy -refresh=false` to destroy from state as it is.
+plan:
+  terraform_data.pending [create]  replace=null
+    unknown: id output
+state:
+  k0rdent_kubernetes_cluster.test status=""
+    adopt_only = null
+    allow_replace = null
+    api_endpoint = "https://lc-guard-import-unknown-and-taint.us-texas-1.k8s.example.invalid:6443"
+    cluster_type = "/v1/regions/us-texas-1/compute/cluster-types/gpu-training"
+    cluster_type_resolved = "/v1/regions/us-texas-1/compute/cluster-types/gpu-training/versions/<uid-1>"
+    create_token = null
+    description = null
+    display_name = "observed"
+    id = "lc-guard-import-unknown-and-taint"
+    kubernetes_version = "v1.35.1+k0s.0"
+    node_count = 3
+    node_pool.control-plane.node_count = 1
+    node_pool.gpu-workers.node_count = 2
+    on_create_timeout = null
+    on_destroy_busy = null
+    on_failed = null
+    project = "demo"
+    region = "us-texas-1"
+    security_groups = []
+    self_link = "/v1/regions/us-texas-1/projects/demo/compute/clusters/lc-guard-import-unknown-and-taint"
+    ssh_access = null
+    ssh_public_keys_wo = null
+    state = "active"
+    storage_ceiling_gib = null
+    tags = null
+    tags_all = {}
+    timeouts = null
+    uid = "<uid-2>"
+    vpc = "vpc-lc-guard-import-unknown-and-taint"
+    private cluster_create = {"uid":"<uid-2>","tagDigest":"<digest-1>"}
+    private ssh_access_recorded = true
+    private uid = "<uid-2>"
+    identity {"id":"lc-guard-import-unknown-and-taint","project":"demo","region":"us-texas-1"}
+
+== config same type, explicitly tainted
+
+== terraform taint k0rdent_kubernetes_cluster.test
+exit 0
+requests:
+output:
+state:
+  k0rdent_kubernetes_cluster.test status="tainted"
+    adopt_only = null
+    allow_replace = null
+    api_endpoint = "https://lc-guard-import-unknown-and-taint.us-texas-1.k8s.example.invalid:6443"
+    cluster_type = "/v1/regions/us-texas-1/compute/cluster-types/gpu-training"
+    cluster_type_resolved = "/v1/regions/us-texas-1/compute/cluster-types/gpu-training/versions/<uid-1>"
+    create_token = null
+    description = null
+    display_name = "observed"
+    id = "lc-guard-import-unknown-and-taint"
+    kubernetes_version = "v1.35.1+k0s.0"
+    node_count = 3
+    node_pool.control-plane.node_count = 1
+    node_pool.gpu-workers.node_count = 2
+    on_create_timeout = null
+    on_destroy_busy = null
+    on_failed = null
+    project = "demo"
+    region = "us-texas-1"
+    security_groups = []
+    self_link = "/v1/regions/us-texas-1/projects/demo/compute/clusters/lc-guard-import-unknown-and-taint"
+    ssh_access = null
+    ssh_public_keys_wo = null
+    state = "active"
+    storage_ceiling_gib = null
+    tags = null
+    tags_all = {}
+    timeouts = null
+    uid = "<uid-2>"
+    vpc = "vpc-lc-guard-import-unknown-and-taint"
+    private cluster_create = {"uid":"<uid-2>","tagDigest":"<digest-1>"}
+    private ssh_access_recorded = true
+    private uid = "<uid-2>"
+    identity {"id":"lc-guard-import-unknown-and-taint","project":"demo","region":"us-texas-1"}
+
+== terraform plan -out=tainted.tfplan
+exit 1
+requests:
+  GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-guard-import-unknown-and-taint -> 200
+  GET /v1/regions/us-texas-1/projects/demo/networking/vpcs?offset=0&limit=500&clusterId=<uid-2> -> 200
+  GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-guard-import-unknown-and-taint/ssh-access -> 200
+  GET /v1/regions/global/projects?offset=0&limit=500&search=demo -> 200
+  GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-guard-import-unknown-and-taint -> 200
+output:
+  Plan: 0 to add, 0 to change, 0 to destroy.
+  error [k0rdent_kubernetes_cluster.test] A cluster named "lc-guard-import-unknown-and-taint" already exists
+    | The platform reports cluster "lc-guard-import-unknown-and-taint" as `active`, and it carries no create token from this provider. This plan would create it, so the provider can't tell this state's tainted copy of it from a second cluster under an id that's taken.
+    |
+    | If this state holds it, as an import or a failed apply leaves it, keep it, replacing <address> with this resource's address, such as k0rdent_kubernetes_cluster.example:
+    |
+    |     terraform untaint <address>
+    |     terraform apply
+    |
+    | If this state should manage it and doesn't yet, import it with `terraform import <address> us-texas-1/demo/lc-guard-import-unknown-and-taint`. Otherwise choose another `id`. To replace it on purpose, set `allow_replace = true` on this resource. Nothing was sent: the plan was refused.
+    |
+    | `terraform destroy` runs this plan first to refresh state, so it's refused too while this state holds the cluster tainted. To destroy it, untaint it first:
+    |
+    |     terraform untaint <address>
+    |     terraform destroy
+    |
+    | If this state doesn't hold it, `terraform destroy -refresh=false` skips that plan and destroys the rest of the configuration, leaving the cluster alone.
+plan:
+state:
+  k0rdent_kubernetes_cluster.test status="tainted"
+    adopt_only = null
+    allow_replace = null
+    api_endpoint = "https://lc-guard-import-unknown-and-taint.us-texas-1.k8s.example.invalid:6443"
+    cluster_type = "/v1/regions/us-texas-1/compute/cluster-types/gpu-training"
+    cluster_type_resolved = "/v1/regions/us-texas-1/compute/cluster-types/gpu-training/versions/<uid-1>"
+    create_token = null
+    description = null
+    display_name = "observed"
+    id = "lc-guard-import-unknown-and-taint"
+    kubernetes_version = "v1.35.1+k0s.0"
+    node_count = 3
+    node_pool.control-plane.node_count = 1
+    node_pool.gpu-workers.node_count = 2
+    on_create_timeout = null
+    on_destroy_busy = null
+    on_failed = null
+    project = "demo"
+    region = "us-texas-1"
+    security_groups = []
+    self_link = "/v1/regions/us-texas-1/projects/demo/compute/clusters/lc-guard-import-unknown-and-taint"
+    ssh_access = null
+    ssh_public_keys_wo = null
+    state = "active"
+    storage_ceiling_gib = null
+    tags = null
+    tags_all = {}
+    timeouts = null
+    uid = "<uid-2>"
+    vpc = "vpc-lc-guard-import-unknown-and-taint"
+    private cluster_create = {"uid":"<uid-2>","tagDigest":"<digest-1>"}
+    private ssh_access_recorded = true
+    private uid = "<uid-2>"
+    identity {"id":"lc-guard-import-unknown-and-taint","project":"demo","region":"us-texas-1"}
+
+== terraform untaint k0rdent_kubernetes_cluster.test
+exit 0
+requests:
+output:
+state:
+  k0rdent_kubernetes_cluster.test status=""
+    adopt_only = null
+    allow_replace = null
+    api_endpoint = "https://lc-guard-import-unknown-and-taint.us-texas-1.k8s.example.invalid:6443"
+    cluster_type = "/v1/regions/us-texas-1/compute/cluster-types/gpu-training"
+    cluster_type_resolved = "/v1/regions/us-texas-1/compute/cluster-types/gpu-training/versions/<uid-1>"
+    create_token = null
+    description = null
+    display_name = "observed"
+    id = "lc-guard-import-unknown-and-taint"
+    kubernetes_version = "v1.35.1+k0s.0"
+    node_count = 3
+    node_pool.control-plane.node_count = 1
+    node_pool.gpu-workers.node_count = 2
+    on_create_timeout = null
+    on_destroy_busy = null
+    on_failed = null
+    project = "demo"
+    region = "us-texas-1"
+    security_groups = []
+    self_link = "/v1/regions/us-texas-1/projects/demo/compute/clusters/lc-guard-import-unknown-and-taint"
+    ssh_access = null
+    ssh_public_keys_wo = null
+    state = "active"
+    storage_ceiling_gib = null
+    tags = null
+    tags_all = {}
+    timeouts = null
+    uid = "<uid-2>"
+    vpc = "vpc-lc-guard-import-unknown-and-taint"
+    private cluster_create = {"uid":"<uid-2>","tagDigest":"<digest-1>"}
+    private ssh_access_recorded = true
+    private uid = "<uid-2>"
+    identity {"id":"lc-guard-import-unknown-and-taint","project":"demo","region":"us-texas-1"}
+
+== terraform destroy -auto-approve
+exit 0
+requests:
+  GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-guard-import-unknown-and-taint -> 200
+  GET /v1/regions/us-texas-1/projects/demo/networking/vpcs?offset=0&limit=500&clusterId=<uid-2> -> 200
+  GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-guard-import-unknown-and-taint/ssh-access -> 200
+  GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-guard-import-unknown-and-taint -> 200
+  DELETE /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-guard-import-unknown-and-taint -> 204
+  GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-guard-import-unknown-and-taint -> 200
+  GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-guard-import-unknown-and-taint/runtime/events?limit=500 -> 200
+  GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-guard-import-unknown-and-taint -> 404
+  GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-guard-import-unknown-and-taint/runtime/events?after=lc-guard-import-unknown-and-taint%3A3&limit=500 -> 404
+output:
+  planned_change k0rdent_kubernetes_cluster.test delete
+  Plan: 0 to add, 0 to change, 1 to destroy.
+  Destroy complete! Resources: 1 destroyed.
+state:
+  (no managed rows)

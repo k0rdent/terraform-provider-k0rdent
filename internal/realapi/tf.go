@@ -164,6 +164,7 @@ type tfRun struct {
 	pace      time.Duration
 	results   string
 	heartbeat time.Duration
+	inventory *destroyInventory
 	// ownGroup runs Terraform in a process group of its own, so a
 	// terminal's ctrl-C reaches only this run, which sends Terraform one
 	// interrupt. Two make it exit at once, which can lose the state of

@@ -423,6 +423,7 @@ func (r *projectResource) Update(ctx context.Context, req resource.UpdateRequest
 // sent, after the read that finds a delete already running or the project
 // gone. That one is waited out unchecked: refusing it would hold nothing back.
 func (r *projectResource) Delete(ctx context.Context, req resource.DeleteRequest, resp *resource.DeleteResponse) {
+	defer syncIdentity(ctx, r.meta, resp.Identity, &resp.Diagnostics, &resp.State)
 	var state projectModel
 	resp.Diagnostics.Append(req.State.Get(ctx, &state)...)
 	if resp.Diagnostics.HasError() {

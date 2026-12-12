@@ -113,7 +113,7 @@ func (s *stubResource) Update(ctx context.Context, req resource.UpdateRequest, r
 	resp.Diagnostics.Append(resp.State.SetAttribute(ctx, path.Root("state"), "updated")...)
 }
 
-func (s *stubResource) Delete(_ context.Context, req resource.DeleteRequest, resp *resource.DeleteResponse) {
+func (s *stubResource) Delete(_ context.Context, _ resource.DeleteRequest, _ *resource.DeleteResponse) {
 	s.calls = append(s.calls, "Delete")
 }
 

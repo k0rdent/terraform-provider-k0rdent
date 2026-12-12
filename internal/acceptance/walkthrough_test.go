@@ -261,12 +261,12 @@ func quickPath(t *testing.T, root, work string, env []string, answers, sshKey st
 	runs := filepath.Join(work, "runs")
 	t.Cleanup(func() {
 		// setup made a worktree of this clone under runs. Only that one goes.
-		real, linkErr := filepath.EvalSymlinks(work)
+		resolved, linkErr := filepath.EvalSymlinks(work)
 		if linkErr != nil {
 			t.Error(linkErr)
 		}
 		for _, line := range strings.Split(git("worktree", "list", "--porcelain"), "\n") {
-			if wt, ok := strings.CutPrefix(line, "worktree "); ok && (strings.HasPrefix(wt, runs+"/") || strings.HasPrefix(wt, real+"/")) {
+			if wt, ok := strings.CutPrefix(line, "worktree "); ok && (strings.HasPrefix(wt, runs+"/") || strings.HasPrefix(wt, resolved+"/")) {
 				git("worktree", "remove", "--force", wt)
 			}
 		}

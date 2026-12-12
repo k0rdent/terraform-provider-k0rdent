@@ -227,7 +227,7 @@ func testClusterState(t *testing.T, id, clusterType string) tfsdk.State {
 // here is long enough that returning nil would hang the test.
 func TestAnUnknownStateStopsTheWait(t *testing.T) {
 	t.Parallel()
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		if err := json.NewEncoder(w).Encode(map[string]any{
 			"id": "odd", "clusterType": "/v1/regions/test/compute/cluster-types/test",

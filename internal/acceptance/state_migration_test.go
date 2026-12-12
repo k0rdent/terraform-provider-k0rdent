@@ -85,7 +85,7 @@ func newMigrationWorkspace(t *testing.T, config, state string) *migrationWorkspa
 	dir := t.TempDir()
 
 	var requests atomic.Int32
-	api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		requests.Add(1)
 		http.Error(w, "a state migration has no business calling the API", http.StatusTeapot)
 	}))

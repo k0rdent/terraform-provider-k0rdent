@@ -1,0 +1,39 @@
+```release-note:bug
+resource/k0rdent_kubernetes_cluster: Keep the resource's identity in state on Terraform 1.15 after a failed delete during replacement
+```
+
+```release-note:bug
+resource/k0rdent_file_store: Keep the resource's identity in state on Terraform 1.15 after a failed delete during replacement
+```
+
+```release-note:bug
+resource/k0rdent_network: Keep the resource's identity in state on Terraform 1.15 after a failed delete during replacement
+```
+
+```release-note:bug
+resource/k0rdent_project: Keep the resource's identity in state on Terraform 1.15 after a failed delete during replacement
+```
+
+```release-note:bug
+resource/k0rdent_subnet: Keep the resource's identity in state on Terraform 1.15 after a failed delete during replacement
+```
+
+```release-note:bug
+resource/k0rdent_vpc_peering: Keep the resource's identity in state on Terraform 1.15 after a failed delete during replacement
+```
+
+```release-note:bug
+resource/k0rdent_instance_group: Keep the resource's identity in state on Terraform 1.15 after a failed delete during replacement
+```
+
+```release-note:bug
+resource/k0rdent_webhook_subscription: Keep the resource's identity in state on Terraform 1.15 after a failed delete during replacement
+```
+
+```release-note:bug
+resource/k0rdent_vpc_security_groups: Keep the resource's identity in state on Terraform 1.15 after a failed delete during replacement
+```
+
+```release-note:bug
+resource/k0rdent_security_group: Keep the resource's identity in state on Terraform 1.15 after a failed delete during replacement
+```

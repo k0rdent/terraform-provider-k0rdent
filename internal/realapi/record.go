@@ -22,6 +22,7 @@ import (
 
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/cliout"
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/provider"
+	"github.com/k0rdent/terraform-provider-k0rdent/internal/walkthrough"
 )
 
 // The record holds two hashes, because it vouches for two things.
@@ -62,6 +63,7 @@ func knownHashing(v string) (int, bool) {
 
 const (
 	pathsFile      = "ci/real-api/paths"
+	inventoryFile  = "internal/realapi/inventory.go"
 	apiVersionFile = "ci/real-api/api-version"
 	recordFile     = "ci/real-api/record.json"
 	hwRecordFile   = "ci/real-api/hardware-record.json"
@@ -236,7 +238,10 @@ func (l pathLists) listHash(kind string) (string, error) {
 
 // hashes are a tree's four: the fake and code hashes, and the digests of
 // their lists.
-type hashes struct{ fake, code, fakeList, codeList string }
+type hashes struct {
+	fake, code, fakeList, codeList string
+	destroyInventory               bool
+}
 
 // treeHashes reads tree's lists once and makes its hashes, the code hash and
 // its list only with code.
@@ -246,6 +251,7 @@ func treeHashes(tree string, code bool, version int) (hashes, error) {
 	if err != nil {
 		return h, err
 	}
+	h.destroyInventory = slices.Contains(l.fake, inventoryFile)
 	if h.fake, err = l.treeHash("fake", tree, version); err != nil {
 		return h, err
 	}
@@ -511,6 +517,15 @@ func CheckRecord(tree string, release bool, stdout io.Writer) (err error) {
 	if len(failed) > 0 || len(r.Steps) == 0 {
 		problems = append(problems, "the record has steps that did not pass: "+cmpOr(strings.Join(failed, ", "), "none recorded"))
 	}
+	if h.destroyInventory {
+		missing, err := missingDestroyChecks(tree, r.Steps)
+		if err != nil {
+			return err
+		}
+		if len(missing) > 0 {
+			problems = append(problems, "the record is missing destroy inventories: "+strings.Join(missing, ", "))
+		}
+	}
 	if len(problems) > 0 {
 		return fmt.Errorf("real-api record: %s\nRun make real-api-check against a kind stack running API %s, then commit %s",
 			strings.Join(problems, "\nreal-api record: "), want, recordFile)
@@ -582,6 +597,24 @@ func CheckRecord(tree string, release bool, stdout io.Writer) (err error) {
 	return nil
 }
 
+func missingDestroyChecks(tree string, steps orderedSteps) ([]string, error) {
+	dirs, err := walkthrough.Dirs(filepath.Join(tree, "examples", "walkthrough"))
+	if err != nil {
+		return nil, err
+	}
+	want := []string{"real/destroy inventory"}
+	for _, dir := range dirs {
+		step := "real-walkthrough/" + dir + "-destroy"
+		if walkthroughOwnProject(dir) {
+			want = append(want, step+"-resources inventory")
+		}
+		want = append(want, step+" inventory")
+	}
+	return slices.DeleteFunc(want, func(name string) bool {
+		return slices.ContainsFunc(steps, func(s [2]string) bool { return s[0] == name })
+	}), nil
+}
+
 func cmpOr(a, b string) string {
 	if a != "" {
 		return a
@@ -594,9 +627,10 @@ func now() string { return time.Now().UTC().Format("2006-01-02T15:04:05Z") }
 
 // WriteRecord writes tree's record of a run that passed, against API version
 // api, with the landscape's gaps and the CLI's version line.
-func WriteRecord(tree, api, cli string, landscapeGaps []string) error {
+func WriteRecord(tree, api, cli string, landscapeGaps []string, inventories orderedSteps) error {
 	r := Record{Hashing: Hashing, Lists: map[string]string{}, APIVersion: api, Terraform: cli,
 		Steps: orderedSteps{{"fake drift", "PASS"}, {"live", "PASS"}}, LandscapeGaps: append([]string{}, landscapeGaps...), Ran: now()}
+	r.Steps = append(r.Steps, inventories...)
 	h, err := treeHashes(tree, true, Hashing)
 	if err != nil {
 		return err

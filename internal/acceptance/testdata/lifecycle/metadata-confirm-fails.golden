@@ -1,0 +1,180 @@
+# row: mixed resume or partial change
+
+== config active cluster
+
+== terraform apply -auto-approve
+exit 0
+requests:
+  GET /v1/regions/global/projects?offset=0&limit=500&search=demo -> 200
+  GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-metadata-confirm-fails -> 404
+  (repeated)
+  POST /v1/regions/us-texas-1/projects/demo/compute/clusters -> 201 {"clusterType":"/v1/regions/us-texas-1/compute/cluster-types/gpu-training","displayName":"observed","id":"lc-metadata-confirm-fails","nodePools":[{"id":"control-plane","nodeCount":1},{"id":"gpu-workers","nodeCount":2}],"tags":{"terraform-provider-k0rdent/create-token":"<token-1>"}}
+  GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-metadata-confirm-fails -> 200
+  GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-metadata-confirm-fails/runtime/events?limit=500 -> 200
+  GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-metadata-confirm-fails -> 200
+  GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-metadata-confirm-fails/runtime/events?after=lc-metadata-confirm-fails%3A5&limit=500 -> 200
+  GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-metadata-confirm-fails -> 200
+  GET /v1/regions/us-texas-1/compute/cluster-types/gpu-training/versions/<uid-1> -> 200
+  GET /v1/regions/us-texas-1/projects/demo/networking/vpcs?offset=0&limit=500&clusterId=<uid-2> -> 200
+  GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-metadata-confirm-fails/ssh-access -> 200
+output:
+  planned_change k0rdent_kubernetes_cluster.test create
+  Plan: 1 to add, 0 to change, 0 to destroy.
+  Apply complete! Resources: 1 added, 0 changed, 0 destroyed.
+state:
+  k0rdent_kubernetes_cluster.test status=""
+    adopt_only = null
+    allow_replace = null
+    api_endpoint = "https://lc-metadata-confirm-fails.us-texas-1.k8s.example.invalid:6443"
+    cluster_type = "/v1/regions/us-texas-1/compute/cluster-types/gpu-training"
+    cluster_type_resolved = "/v1/regions/us-texas-1/compute/cluster-types/gpu-training/versions/<uid-1>"
+    create_token = null
+    description = null
+    display_name = "observed"
+    id = "lc-metadata-confirm-fails"
+    kubernetes_version = "v1.35.1+k0s.0"
+    node_count = 3
+    node_pool.control-plane.node_count = 1
+    node_pool.gpu-workers.node_count = 2
+    on_create_timeout = null
+    on_destroy_busy = null
+    on_failed = null
+    project = "demo"
+    region = "us-texas-1"
+    security_groups = []
+    self_link = "/v1/regions/us-texas-1/projects/demo/compute/clusters/lc-metadata-confirm-fails"
+    ssh_access = null
+    ssh_public_keys_wo = null
+    state = "active"
+    storage_ceiling_gib = null
+    tags = null
+    tags_all = {}
+    timeouts = null
+    uid = "<uid-2>"
+    vpc = "vpc-lc-metadata-confirm-fails"
+    private cluster_create = {"uid":"<uid-2>","tagDigest":"<digest-1>"}
+    private ssh_access_recorded = true
+    private ssh_key_fingerprints = {}
+    private uid = "<uid-2>"
+    identity {"id":"lc-metadata-confirm-fails","project":"demo","region":"us-texas-1"}
+
+== config new metadata
+
+== terraform plan -out=metadata.tfplan
+exit 0
+requests:
+  GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-metadata-confirm-fails -> 200
+  GET /v1/regions/us-texas-1/projects/demo/networking/vpcs?offset=0&limit=500&clusterId=<uid-2> -> 200
+  GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-metadata-confirm-fails/ssh-access -> 200
+output:
+  planned_change k0rdent_kubernetes_cluster.test update
+  Plan: 0 to add, 1 to change, 0 to destroy.
+plan:
+  k0rdent_kubernetes_cluster.test [update]  replace=null
+    unknown:
+state:
+  k0rdent_kubernetes_cluster.test status=""
+    adopt_only = null
+    allow_replace = null
+    api_endpoint = "https://lc-metadata-confirm-fails.us-texas-1.k8s.example.invalid:6443"
+    cluster_type = "/v1/regions/us-texas-1/compute/cluster-types/gpu-training"
+    cluster_type_resolved = "/v1/regions/us-texas-1/compute/cluster-types/gpu-training/versions/<uid-1>"
+    create_token = null
+    description = null
+    display_name = "observed"
+    id = "lc-metadata-confirm-fails"
+    kubernetes_version = "v1.35.1+k0s.0"
+    node_count = 3
+    node_pool.control-plane.node_count = 1
+    node_pool.gpu-workers.node_count = 2
+    on_create_timeout = null
+    on_destroy_busy = null
+    on_failed = null
+    project = "demo"
+    region = "us-texas-1"
+    security_groups = []
+    self_link = "/v1/regions/us-texas-1/projects/demo/compute/clusters/lc-metadata-confirm-fails"
+    ssh_access = null
+    ssh_public_keys_wo = null
+    state = "active"
+    storage_ceiling_gib = null
+    tags = null
+    tags_all = {}
+    timeouts = null
+    uid = "<uid-2>"
+    vpc = "vpc-lc-metadata-confirm-fails"
+    private cluster_create = {"uid":"<uid-2>","tagDigest":"<digest-1>"}
+    private ssh_access_recorded = true
+    private ssh_key_fingerprints = {}
+    private uid = "<uid-2>"
+    identity {"id":"lc-metadata-confirm-fails","project":"demo","region":"us-texas-1"}
+# after accepting the metadata PATCH, refuse the next confirming read
+
+== terraform apply metadata.tfplan
+exit 1
+requests:
+  GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-metadata-confirm-fails -> 200
+  GET /v1/regions/us-texas-1/projects/demo/networking/vpcs?offset=0&limit=500&clusterId=<uid-2> -> 200
+  PATCH /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-metadata-confirm-fails -> 200 {"displayName":"planned"}
+  GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-metadata-confirm-fails -> 403
+output:
+  planned_change k0rdent_kubernetes_cluster.test update
+  error [k0rdent_kubernetes_cluster.test] Could not read the cluster before updating it
+    | The platform answered 403 Forbidden.
+  warning [k0rdent_kubernetes_cluster.test] Part of the update was sent
+    | The metadata update was sent. Nothing more was written. Plan again.
+state:
+  k0rdent_kubernetes_cluster.test status=""
+    adopt_only = null
+    allow_replace = null
+    api_endpoint = "https://lc-metadata-confirm-fails.us-texas-1.k8s.example.invalid:6443"
+    cluster_type = "/v1/regions/us-texas-1/compute/cluster-types/gpu-training"
+    cluster_type_resolved = "/v1/regions/us-texas-1/compute/cluster-types/gpu-training/versions/<uid-1>"
+    create_token = null
+    description = null
+    display_name = "observed"
+    id = "lc-metadata-confirm-fails"
+    kubernetes_version = "v1.35.1+k0s.0"
+    node_count = 3
+    node_pool.control-plane.node_count = 1
+    node_pool.gpu-workers.node_count = 2
+    on_create_timeout = null
+    on_destroy_busy = null
+    on_failed = null
+    project = "demo"
+    region = "us-texas-1"
+    security_groups = []
+    self_link = "/v1/regions/us-texas-1/projects/demo/compute/clusters/lc-metadata-confirm-fails"
+    ssh_access = null
+    ssh_public_keys_wo = null
+    state = "active"
+    storage_ceiling_gib = null
+    tags = null
+    tags_all = {}
+    timeouts = null
+    uid = "<uid-2>"
+    vpc = "vpc-lc-metadata-confirm-fails"
+    private cluster_create = {"uid":"<uid-2>","tagDigest":"<digest-1>"}
+    private ssh_access_recorded = true
+    private ssh_key_fingerprints = {}
+    private uid = "<uid-2>"
+    identity {"id":"lc-metadata-confirm-fails","project":"demo","region":"us-texas-1"}
+
+== terraform destroy -auto-approve
+exit 0
+requests:
+  GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-metadata-confirm-fails -> 200
+  GET /v1/regions/us-texas-1/projects/demo/networking/vpcs?offset=0&limit=500&clusterId=<uid-2> -> 200
+  GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-metadata-confirm-fails/ssh-access -> 200
+  GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-metadata-confirm-fails -> 200
+  DELETE /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-metadata-confirm-fails -> 204
+  GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-metadata-confirm-fails -> 200
+  GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-metadata-confirm-fails/runtime/events?limit=500 -> 200
+  GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-metadata-confirm-fails -> 404
+  GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-metadata-confirm-fails/runtime/events?after=lc-metadata-confirm-fails%3A3&limit=500 -> 404
+output:
+  planned_change k0rdent_kubernetes_cluster.test delete
+  Plan: 0 to add, 0 to change, 1 to destroy.
+  Destroy complete! Resources: 1 destroyed.
+state:
+  (no managed rows)

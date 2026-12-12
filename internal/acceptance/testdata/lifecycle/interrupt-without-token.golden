@@ -1,0 +1,164 @@
+# row: keep timeout, interrupt with token, hard kill
+
+== config create held at the first event read
+
+== terraform apply -auto-approve
+exit 1
+requests:
+  GET /v1/regions/global/projects?offset=0&limit=500&search=demo -> 200
+  GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-interrupt-without-token -> 404
+  (repeated)
+  POST /v1/regions/us-texas-1/projects/demo/compute/clusters -> 201 {"clusterType":"/v1/regions/us-texas-1/compute/cluster-types/gpu-training","displayName":"fake-never-settles","id":"lc-interrupt-without-token","nodePools":[{"id":"control-plane","nodeCount":1},{"id":"gpu-workers","nodeCount":2}],"tags":{"terraform-provider-k0rdent/create-token":"<token-1>"}}
+  GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-interrupt-without-token -> 200
+  GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-interrupt-without-token/runtime/events?limit=500 -> held
+output:
+  planned_change k0rdent_kubernetes_cluster.test create
+  Plan: 1 to add, 0 to change, 0 to destroy.
+  error [k0rdent_kubernetes_cluster.test] The cluster is still being created
+    | interrupted while waiting for the operation to settle: the run was interrupted after 0s waiting for the cluster to finish creating. It was still `creating` at the last read. The operation may still be running on the platform: the provider never cancels one because it stopped waiting, so read the resource again before assuming it failed
+    |
+    | The platform's execution id for this operation is <execution-1>. Quote it to whoever runs the landscape.
+    |
+    | Nothing was cancelled or deleted. The cluster is in state, and Terraform marks it tainted because its create returned this error.
+    |
+    | Next, to wait for this same cluster, replacing <address> with this resource's address, such as k0rdent_kubernetes_cluster.example:
+    |
+    |     terraform untaint <address>
+    |     terraform apply
+    |
+    | Don't run `terraform apply` first: Terraform would plan to destroy the cluster, cancelling what the platform has built so far, and create it again.
+  error [] execution halted
+    |
+  error [] execution halted
+    |
+state:
+  k0rdent_kubernetes_cluster.test status="tainted"
+    adopt_only = null
+    allow_replace = null
+    api_endpoint = null
+    cluster_type = "/v1/regions/us-texas-1/compute/cluster-types/gpu-training"
+    cluster_type_resolved = null
+    create_token = null
+    description = null
+    display_name = "fake-never-settles"
+    id = "lc-interrupt-without-token"
+    kubernetes_version = null
+    node_count = null
+    node_pool.control-plane.node_count = 1
+    node_pool.gpu-workers.node_count = 2
+    on_create_timeout = null
+    on_destroy_busy = null
+    on_failed = null
+    project = "demo"
+    region = "us-texas-1"
+    security_groups = null
+    self_link = null
+    ssh_access = null
+    ssh_public_keys_wo = null
+    state = null
+    storage_ceiling_gib = null
+    tags = null
+    tags_all = {}
+    timeouts = null
+    uid = "<uid-1>"
+    vpc = null
+    private ssh_access_recorded = true
+    private ssh_key_fingerprints = {}
+    private uid = "<uid-1>"
+    identity {"id":"lc-interrupt-without-token","project":"demo","region":"us-texas-1"}
+
+== terraform plan -out=next.tfplan
+exit 0
+requests:
+  GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-interrupt-without-token -> 200
+  GET /v1/regions/us-texas-1/compute/cluster-types/gpu-training/versions/<uid-2> -> 200
+  GET /v1/regions/us-texas-1/projects/demo/networking/vpcs?offset=0&limit=500&clusterId=<uid-1> -> 200
+  GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-interrupt-without-token/ssh-access -> 200
+  GET /v1/regions/global/projects?offset=0&limit=500&search=demo -> 200
+  GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-interrupt-without-token -> 200
+output:
+  resource_drift k0rdent_kubernetes_cluster.test update
+  planned_change k0rdent_kubernetes_cluster.test replace tainted
+  Plan: 1 to add, 0 to change, 1 to destroy.
+  warning [k0rdent_kubernetes_cluster.test] The cluster "lc-interrupt-without-token" is still being created: applying this plan cancels it if this state holds it
+    | The platform reports cluster "lc-interrupt-without-token" as `creating`. It carries this provider's create token, so a Terraform apply made it. If this state holds it tainted, as a create that stopped waiting leaves it, applying this plan stops what the platform is still doing, deletes the cluster, and creates it again. With `on_destroy_busy = "wait"`, it waits for the operation to finish instead of cancelling it.
+    |
+    | To keep it and wait for it instead, replacing <address> with this resource's address, such as k0rdent_kubernetes_cluster.example:
+    |
+    |     terraform untaint <address>
+    |     terraform apply
+    |
+    | If this state doesn't hold it, applying replaces nothing: the create fails with "already exists" and nothing is deleted. If another configuration or workspace manages it, choose another `id` for this one. If none does, import it, replacing <address> with this resource's address, such as k0rdent_kubernetes_cluster.example:
+    |
+    |     terraform import <address> us-texas-1/demo/lc-interrupt-without-token
+plan:
+  k0rdent_kubernetes_cluster.test [delete create] replace_because_tainted replace=null
+    unknown: api_endpoint cluster_type_resolved kubernetes_version node_count security_groups self_link state storage_ceiling_gib uid vpc
+state:
+  k0rdent_kubernetes_cluster.test status="tainted"
+    adopt_only = null
+    allow_replace = null
+    api_endpoint = null
+    cluster_type = "/v1/regions/us-texas-1/compute/cluster-types/gpu-training"
+    cluster_type_resolved = null
+    create_token = null
+    description = null
+    display_name = "fake-never-settles"
+    id = "lc-interrupt-without-token"
+    kubernetes_version = null
+    node_count = null
+    node_pool.control-plane.node_count = 1
+    node_pool.gpu-workers.node_count = 2
+    on_create_timeout = null
+    on_destroy_busy = null
+    on_failed = null
+    project = "demo"
+    region = "us-texas-1"
+    security_groups = null
+    self_link = null
+    ssh_access = null
+    ssh_public_keys_wo = null
+    state = null
+    storage_ceiling_gib = null
+    tags = null
+    tags_all = {}
+    timeouts = null
+    uid = "<uid-1>"
+    vpc = null
+    private ssh_access_recorded = true
+    private ssh_key_fingerprints = {}
+    private uid = "<uid-1>"
+    identity {"id":"lc-interrupt-without-token","project":"demo","region":"us-texas-1"}
+
+== terraform destroy -auto-approve
+exit 0
+requests:
+  GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-interrupt-without-token -> 200
+  GET /v1/regions/us-texas-1/compute/cluster-types/gpu-training/versions/<uid-2> -> 200
+  GET /v1/regions/us-texas-1/projects/demo/networking/vpcs?offset=0&limit=500&clusterId=<uid-1> -> 200
+  GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-interrupt-without-token/ssh-access -> 200
+  GET /v1/regions/global/projects?offset=0&limit=500&search=demo -> 200
+  GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-interrupt-without-token -> 200
+  (repeated)
+  DELETE /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-interrupt-without-token -> 409
+  GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-interrupt-without-token -> 200
+  POST /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-interrupt-without-token/cancel -> 202 {"executionId":"<execution-1>"}
+  GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-interrupt-without-token -> 200
+  (repeated)
+  DELETE /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-interrupt-without-token -> 204
+  GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-interrupt-without-token -> 200
+  GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-interrupt-without-token/runtime/events?limit=500 -> 200
+  GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-interrupt-without-token -> 404
+  GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-interrupt-without-token/runtime/events?after=lc-interrupt-without-token%3A3&limit=500 -> 404
+output:
+  planned_change k0rdent_kubernetes_cluster.test delete
+  Plan: 0 to add, 0 to change, 1 to destroy.
+  warning [k0rdent_kubernetes_cluster.test] Destroying lc-interrupt-without-token will cancel the operation it is running
+    | The cluster was `creating` at the last refresh. The platform deletes a cluster only once it is `active` or `failed`, so the destroy cancels the running operation first and then deletes the cluster. Whatever that operation was doing will not finish, and a cancelled upgrade leaves the cluster `failed`, which the platform does not upgrade again. If the destroy then fails, running it again deletes the `failed` cluster.
+    |
+    | To let the operation finish, wait until the cluster reads `active` and plan again, or set `on_destroy_busy = "wait"` and apply it before destroying. That apply sends nothing and doesn't wait. If the cluster is tainted, run `terraform untaint` on it first, or the apply replaces it rather than recording the change.
+  warning [] Cancelled the cluster's in-flight operation to destroy it
+    | The cluster was `creating`, and the platform deletes a cluster only once nothing is running on it, so the provider asked it to cancel that operation (`<execution-1>`) before deleting the cluster. The operation reads `cancelled`: whatever it was doing did not finish.
+  Destroy complete! Resources: 1 destroyed.
+state:
+  (no managed rows)

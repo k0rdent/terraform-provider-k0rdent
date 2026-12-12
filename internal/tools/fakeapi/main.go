@@ -886,6 +886,25 @@ var catalog = []fakeClusterType{
 			},
 		},
 	},
+	{
+		id:          "mixed-cpu-gpu",
+		displayName: "Mixed CPU and GPU",
+		description: "A CPU pool that can't be empty, and a GPU pool that starts empty and grows later.",
+		status:      "available",
+		version:     1,
+		pools: []fakePool{
+			controlPlanePool(),
+			{id: "cpu-workers", role: "worker", displayName: "CPU workers", def: i32(1), min: i32(1), max: i32(4)},
+			{id: "gpu-workers", role: "worker", displayName: "GPU workers", def: i32(0), min: i32(0), max: i32(8)},
+		},
+		versions: []fakeVersion{
+			{
+				versionID: "abababab-0000-4000-8000-000000000001", version: 1,
+				displayName: "Mixed CPU and GPU v1", status: "available",
+				createdAt: "2026-11-01T09:00:00Z", k0sVersion: k0s136,
+			},
+		},
+	},
 }
 
 // poolGrowType is a ClusterType whose second version brings a pool the first

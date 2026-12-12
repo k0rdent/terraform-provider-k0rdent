@@ -129,16 +129,16 @@ func TestReleaseArtifacts(t *testing.T) {
 		breaks func(t *testing.T, dist string)
 		want   string
 	}{
-		{"no release directory", unsigned, func(t *testing.T, dist string) { _ = os.RemoveAll(dist) }, "does not exist"},
+		{"no release directory", unsigned, func(_ *testing.T, dist string) { _ = os.RemoveAll(dist) }, "does not exist"},
 		{"REQUIRE_SIGNATURE neither true nor false", env{"REQUIRE_SIGNATURE": "yes"}, nil, "REQUIRE_SIGNATURE must be true or false"},
-		{"an archive missing", unsigned, func(t *testing.T, dist string) { _ = os.Remove(filepath.Join(dist, zipName("linux_arm64"))) }, "expected 5 provider archives, found 4"},
+		{"an archive missing", unsigned, func(_ *testing.T, dist string) { _ = os.Remove(filepath.Join(dist, zipName("linux_arm64"))) }, "expected 5 provider archives, found 4"},
 		{"an archive for a platform the release doesn't ship", unsigned, func(t *testing.T, dist string) {
 			must(t, os.Rename(filepath.Join(dist, zipName("windows_amd64")), filepath.Join(dist, zipName("freebsd_amd64"))))
 		}, "expected one archive for windows_amd64"},
 		{"two versions in one release", unsigned, func(t *testing.T, dist string) {
 			must(t, os.Rename(filepath.Join(dist, zipName("linux_arm64")), filepath.Join(dist, providerName+"_1.2.4_linux_arm64.zip")))
 		}, "has version 1.2.4, expected 1.2.3"},
-		{"an SBOM missing", unsigned, func(t *testing.T, dist string) {
+		{"an SBOM missing", unsigned, func(_ *testing.T, dist string) {
 			_ = os.Remove(filepath.Join(dist, zipName("darwin_arm64")+".sbom.json"))
 		}, "missing " + zipName("darwin_arm64") + ".sbom.json"},
 		{"an archive without its binary", unsigned, func(t *testing.T, dist string) {
