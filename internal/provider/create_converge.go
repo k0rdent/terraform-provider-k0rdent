@@ -22,61 +22,44 @@ import (
 
 // A create that is safe to send twice.
 //
-// A repeated run after an interrupted one has to converge rather than
-// duplicate. The platform makes a create safe to repeat only when it
-// names its id: a second create with the same id answers 409 and makes
-// nothing, while a create with no id makes a new resource every time. No
-// Idempotency-Key support was found. So every create this provider sends names
-// an id, generating one when the configuration sets none.
+// The platform makes a create safe to repeat only when it names its id: a
+// second create with the same id answers 409 and makes nothing, while one with
+// no id makes a new resource every time. No Idempotency-Key support was found,
+// so every create here names an id, generating one when the configuration sets
+// none.
 //
-// # Why the id is generated in Create, not in the plan
+// The id is made in Create, not in the plan: Terraform plans a create a second
+// time during apply and refuses a known planned value that changed between the
+// two ("Provider produced inconsistent final plan"), and a plan-time id derived
+// from configuration would be shared by two resources with the same
+// configuration.
 //
-// A random id set in ModifyPlan would show in the plan, but Terraform plans a
-// create a second time during apply and refuses a known planned value that
-// changed between the two ("Provider produced inconsistent final plan"). The
-// provider is handed nothing that survives from one to the other, so a plan
-// time id would have to be derived from configuration, and two resources with
-// the same configuration would then share it. The id is therefore made in
-// Create, the way the random provider makes its values, and `id` stays
-// "known after apply".
+// Nothing reaches state until Create returns, so every way out of Create after
+// the request leaves carries the id, and a lost answer a read cannot settle
+// records the id and fails. Terraform keeps that row tainted, so the next run
+// refreshes it and either drops it or replaces it, and neither run makes a
+// second one. Only a generated id is recorded that way: a configured id may
+// already name something outside this state, and a tainted row pointing at it
+// would let the next run plan to destroy it, so an unsettled create fails with
+// nothing in state and the next run's 409 gives the import command. A process
+// that dies between sending the create and returning reaches no state at all.
+// A configured id's next 409 stops it with the import command, and a generated
+// id makes a second resource.
 //
-// Terraform takes no state from a provider mid-call, so "recorded before the
-// create is sent" comes down to this: from the moment the request leaves,
-// every way out of Create carries the id. When the answer is lost and a read
-// cannot settle whether the create happened, Create records the id and fails.
-// Terraform keeps that row as tainted, so the next run refreshes it and either
-// drops it (it was never made) or replaces it, unless `terraform untaint`
-// keeps it. Neither run makes a second one.
-//
-// Only a generated id is recorded that way. A configured id may already name
-// something outside this state, and a tainted row pointing at it would let the
-// next run refresh it and plan to destroy it. So with a configured id an
-// unsettled create fails with nothing in state, and if it did land, the next
-// run's create answers 409 and stops with the import command.
-//
-// What this cannot cover is a provider process that dies between sending the
-// create and returning, since nothing reaches state then. With a configured id
-// the next run's create answers 409, which carries no token from that run, so
-// it stops with the import command. With a generated id the next run
-// generates another, and a second resource is made.
-//
-// # Proof of ownership
-//
-// A 409 on a create says something with that id exists, not who made it. The
-// provider adopts it only when it can show this Create call made it:
-//
-//   - A kind with user tags carries a random create token under
-//     createTokenTag. A read whose token matches is this call's resource.
-//   - A kind without tags has only its id. A generated id is 16 random hex
-//     digits made in this call, so finding it is the same proof. A configured
-//     id proves nothing, and a 409 on one is reported with the import command.
-//
-// Nothing is adopted across runs: a token lives only as long as one Create.
+// A 409 says something with that id exists, not who made it, so the provider
+// adopts it only on proof. A kind with user tags carries a random create token
+// under createTokenTag, and a read whose token matches is this call's. A kind
+// without tags has only its id: a generated one is 16 random hex digits made in
+// this call, so finding it is the same proof, while a configured id proves
+// nothing and its 409 is reported with the import command. No configured token
+// is adopted across runs, since a random one lives only as long as one Create.
+// A cluster can opt into a durable token, whose 409 readback uses the same
+// proof to recover an interrupted run.
 
 // createTokenTagSuffix follows the provider's name in the token's tag key.
 const createTokenTagSuffix = "/create-token"
 
-// createTokenTag is the tag a create token travels in. It is built from
+// createTokenTag is the tag a create token travels in, built from
 // ProviderTypeName so a rename reaches it.
 func createTokenTag() string {
 	return "terraform-provider-" + ProviderTypeName + createTokenTagSuffix
@@ -87,10 +70,9 @@ func createTokenTag() string {
 // leading letter and the hex digits end on a letter or digit.
 const generatedIDPrefix = "tf-"
 
-// createAttempts bounds how many times one Create sends its request after a
-// lost answer that a read showed did not land. A resend after a refusal a
-// busy dependency explains is bounded by the create's timeout instead, since
-// each one waits for that dependency first.
+// createAttempts bounds the sends after a lost answer that a read showed did
+// not land. A resend after a refusal a busy dependency explains is bounded by
+// the create's timeout instead, since each one waits for it first.
 const createAttempts = 3
 
 // createKey is what one Create call sends to make its create safe to repeat.
@@ -99,10 +81,10 @@ type createKey struct {
 	generated bool
 	// token is empty for a kind that has no tags to carry one.
 	token string
+	// durableToken is a token configuration supplied for recovery across runs.
+	durableToken bool
 }
 
-// newCreateKey takes the configured id, or makes one, and a token when the
-// kind can carry it.
 func newCreateKey(configured types.String, carriesToken bool) (createKey, error) {
 	key := createKey{id: configured.ValueString()}
 	if configured.IsNull() || configured.IsUnknown() || key.id == "" {
@@ -122,7 +104,6 @@ func newCreateKey(configured types.String, carriesToken bool) (createKey, error)
 	return key, nil
 }
 
-// addCreateKeyError reports that no key could be made. Nothing has been sent.
 func addCreateKeyError(diags *diag.Diagnostics, kind string, err error) {
 	// Local: no request was made.
 	diags.AddError(
@@ -140,8 +121,7 @@ func randomHex(n int) (string, error) {
 	return hex.EncodeToString(b), nil
 }
 
-// tagged returns the user's tags with the token added, leaving theirs alone.
-// With no token it returns them unchanged.
+// tagged adds the token to the user's tags, leaving theirs alone.
 func (k createKey) tagged(tags *map[string]string) *map[string]string {
 	if k.token == "" {
 		return tags
@@ -169,7 +149,6 @@ func (k createKey) taggedFreeform(tags *map[string]any) *map[string]any {
 	return &out
 }
 
-// createTokenOf reads the create token out of a read's tags.
 func createTokenOf(tags *map[string]string) string {
 	if tags == nil {
 		return ""
@@ -177,11 +156,10 @@ func createTokenOf(tags *map[string]string) string {
 	return (*tags)[createTokenTag()]
 }
 
-// keepCreateToken is tags with the create token the platform holds put back.
-// A PATCH's tags replace the platform's, and the user's tags never carry the
-// token, so a tag change sent as it is drops it. A cluster without its token
-// reads as made outside Terraform, which refuses the plan that destroys it
-// once it's tainted. With no token held, tags come back unchanged.
+// keepCreateToken is tags with the platform's create token put back, since a
+// PATCH's tags replace the platform's and the user's never carry it. A cluster
+// without its token reads as made outside Terraform, which refuses the plan
+// that would destroy it.
 func keepCreateToken(tags *map[string]string, token string) *map[string]string {
 	if tags == nil || token == "" {
 		return tags
@@ -189,7 +167,6 @@ func keepCreateToken(tags *map[string]string, token string) *map[string]string {
 	return createKey{token: token}.tagged(tags)
 }
 
-// createTokenOfFreeform is createTokenOf for freeform tags.
 func createTokenOfFreeform(tags *map[string]any) string {
 	if tags == nil {
 		return ""
@@ -261,12 +238,11 @@ type convergingCreate struct {
 	resourceName string
 	// importID turns an id into the form `terraform import` takes for it.
 	importID func(id string) string
-	// send makes the create request.
-	send func(ctx context.Context) createAnswer
+	send     func(ctx context.Context) createAnswer
 	// lookup reads an id back.
 	lookup func(ctx context.Context, id string) createLookup
-	// timeoutID is the id a 504 names in its metadata, if it names one. Nil
-	// for a kind whose 504 names none.
+	// timeoutID is the id a 504 names in its metadata. Nil for a kind whose 504
+	// names none.
 	timeoutID func(resp *http.Response, body []byte) string
 	// busy waits out a 409 the platform answers while something the create
 	// depends on is mid-change. Nil for a kind whose create has no such 409.
@@ -275,9 +251,9 @@ type convergingCreate struct {
 	// the create again: one that lost a race and made nothing. It goes at most
 	// createAttempts times in all.
 	retryOn []string
-	// retryWait paces those resends as busyRetry paces its own: a jittered
-	// pause of up to one poll interval, doubling with each resend. A refused
-	// create can still hold quota for a moment, which the pause lets go.
+	// retryWait paces those resends as busyRetry paces its own, a jittered pause
+	// of up to one poll interval that doubles with each resend. A refused create
+	// can still hold quota for a moment, which the pause lets go.
 	retryWait waitConfig
 	// sleep is sleepOrCancel, or a test's stand-in.
 	sleep func(context.Context, time.Duration) error
@@ -288,19 +264,18 @@ type convergingCreate struct {
 
 // run sends the create until it has an answer it can act on.
 //
-//   - 2xx: done, with the id the create sent and the uid the answer named. An
-//     answer naming another id is refused.
-//   - No answer at all: read the id back. Found and provably this call's:
-//     done. Found and not provable: refused. Not found: send again, up to
-//     createAttempts. The read failing too: unconfirmed, for a generated id.
-//   - 409: read the id back. Found and provably this call's: done. Otherwise,
-//     when busy says something the create depends on was mid-change and has
-//     settled, send again, since nothing was made for this call under the
-//     id. Otherwise the 409 is reported, with the import command when the id
+//   - 2xx: done, with the id sent and the uid the answer named. An answer
+//     naming another id is refused.
+//   - No answer: read the id back. Found and provably this call's: done. Found
+//     and not provable: refused. Not found: send again, up to createAttempts.
+//     The read failing too: unconfirmed, for a generated id.
+//   - 409: read the id back. Provably this call's: done. Otherwise, when busy
+//     says something the create depends on was mid-change and has settled, send
+//     again. Otherwise the 409 is reported, with the import command when the id
 //     exists.
-//   - 504 naming an id in its metadata: the service persisted that resource
-//     for this request and timed out starting its workflow. Done, with that id
-//     when it is the one sent, and refused when it isn't. Its uid is read back.
+//   - 504 naming an id in its metadata: the service persisted that resource for
+//     this request and timed out starting its workflow. Done, with that id when
+//     it is the one sent. Its uid is read back.
 //   - Any other 502 or 504: the request may have been carried out behind the
 //     gateway. Read the id back. Found and provably this call's: done. Not
 //     found: the error is reported. The read failing: unconfirmed, for a
@@ -427,9 +402,8 @@ func (c convergingCreate) run(ctx context.Context) (createOutcome, createdAs, di
 }
 
 // unconfirmed ends a create that a read could not settle. A generated id is
-// returned to be recorded: it was made in this call, so whatever it names is
-// this call's. A configured id is not, since it may name something this state
-// has never managed.
+// returned to be recorded, since whatever it names is this call's. A configured
+// id is not, since it may name something this state never managed.
 func (c convergingCreate) unconfirmed(diags diag.Diagnostics) (createOutcome, createdAs, diag.Diagnostics) {
 	if !c.key.generated {
 		return createFailed, createdAs{}, diags
@@ -447,16 +421,17 @@ func (c convergingCreate) namedOnTimeout(a createAnswer) string {
 }
 
 // addNamedAnother refuses an answer that names a resource by an id this create
-// did not send.
-//
-// Every create names its id, and the platform makes the resource under the id
-// it was sent, so a 2xx or a 504 naming another one is not an answer to this
-// request in any way the provider can account for. Adopting it would put an id
-// in state that this apply never chose, and a later destroy would delete
-// whatever that id names. Nothing is recorded: the id this create sent may
-// still read back, and the one the answer named may not be this
-// configuration's at all, so both are left for the operator to look at.
+// did not send. The platform makes the resource under the id it is sent, so
+// adopting this one would put an id in state that this apply never chose, and a
+// later destroy would delete whatever it names. Nothing is recorded for either
+// id, and both are left for the operator to look at.
 func (c convergingCreate) addNamedAnother(diags *diag.Diagnostics, status int, named string) {
+	if c.key.durableToken {
+		diags.AddError("The platform named another cluster than the one this create sent",
+			redactDiagnosticText(fmt.Sprintf("The create sent cluster %q, and the platform answered %d naming %q. Nothing was recorded. Check which cluster exists, then plan again with the same `id`, scope and `create_token`.",
+				c.key.id, status, named)))
+		return
+	}
 	diags.AddError(
 		fmt.Sprintf("The platform named another %s than the one this create sent", c.kind),
 		redactDiagnosticText(fmt.Sprintf("The create sent %s %q, and the platform answered %d naming %q. "+
@@ -469,11 +444,13 @@ func (c convergingCreate) addNamedAnother(diags *diag.Diagnostics, status int, n
 	)
 }
 
-// claim decides whether a resource found under id is this call's. why says
-// what the create did, as in "the create %s", and a is its answer, quoted on a
-// refusal.
+// claim decides whether a resource found under id is this call's. why reads as
+// "the create ...", and a is the answer quoted on a refusal.
 func (c convergingCreate) claim(diags *diag.Diagnostics, id string, l createLookup, why string, a createAnswer) (createOutcome, createdAs, diag.Diagnostics) {
 	proof := c.proof(id, l)
+	if c.key.durableToken && refuseAdoptionWithoutUID(diags, l.uid) {
+		return createFailed, createdAs{}, *diags
+	}
 	if proof == "" {
 		c.addNotOurs(diags, id, l, why, a)
 		return createFailed, createdAs{}, *diags
@@ -486,12 +463,11 @@ func (c convergingCreate) claim(diags *diag.Diagnostics, id string, l createLook
 	return createDone, createdAs{id: id, uid: l.uid}, *diags
 }
 
-// proof says how a resource found under id is shown to be this call's, or ""
-// when it can't be.
+// proof says how a resource found under id is shown to be this call's, or "".
 func (c convergingCreate) proof(id string, l createLookup) string {
 	switch {
 	case c.key.token != "":
-		if l.token == c.key.token {
+		if matchesCreateToken(c.key.token, l.token) {
 			return "its create token matches the one this apply sent"
 		}
 	case c.key.generated && id == c.key.id:
@@ -500,10 +476,16 @@ func (c convergingCreate) proof(id string, l createLookup) string {
 	return ""
 }
 
-// addNotOurs refuses a resource this call cannot show it made, quoting what
-// the platform answered when it answered. l is the read that found it.
+// addNotOurs refuses a resource this call cannot show it made. l is the read
+// that found it.
 func (c convergingCreate) addNotOurs(diags *diag.Diagnostics, id string, l createLookup, why string, a createAnswer) {
 	cannot := "it carries no create token from this apply"
+	if c.key.durableToken {
+		cannot = "its create token does not exactly match the `create_token` this configuration supplied"
+		if l.token == "" {
+			cannot = "it carries no create token, so it cannot exactly match the `create_token` this configuration supplied"
+		}
+	}
 	if c.key.token == "" {
 		cannot = aKindMidSentence(c.kind) + " has no tags to carry a create token, and its id was set in configuration"
 	}
@@ -516,13 +498,17 @@ func (c convergingCreate) addNotOurs(diags *diag.Diagnostics, id string, l creat
 			"CI runner. Another configuration that uses the same `id` leaves one too."
 	}
 	detail := fmt.Sprintf("The create for %s %q %s. Reading it back found one this apply cannot "+
-		"show it created, since %s, so it is not taken over.%s\n\n"+
-		"If it is the one this configuration describes, import it, replacing <address> with this "+
-		"resource's address, such as %s.example:\n\n"+
-		"    terraform import <address> %s\n\n"+
-		"If another configuration or workspace manages it, choose another `id` for this one.",
-		c.kind, id, why, cannot, likely, c.resourceName, c.importID(id))
-	// The platform's own next step is left out: the import above is the one to take.
+		"show it created, since %s, so it is not taken over.%s\n\n", c.kind, id, why, cannot, likely)
+	if c.key.durableToken {
+		detail += "To recover a run interrupted while creating this cluster, pass the same `create_token` " +
+			"it used, with the same `id`, `region`, and `project`. Otherwise choose another `id`."
+	} else {
+		detail += fmt.Sprintf("If it is the one this configuration describes, import it, replacing <address> with this "+
+			"resource's address, such as %s.example:\n\n    terraform import <address> %s\n\n"+
+			"If another configuration or workspace manages it, choose another `id` for this one.",
+			c.resourceName, c.importID(id))
+	}
+	// The platform's next step might bypass the ownership check.
 	var apiErr *k0rdent.APIError
 	if a.resp != nil && errors.As(k0rdent.CheckResponse(a.resp, a.body), &apiErr) {
 		detail += "\n\n" + apiErrorDetailGuided(apiErr, false)
@@ -530,12 +516,11 @@ func (c convergingCreate) addNotOurs(diags *diag.Diagnostics, id string, l creat
 	diags.AddError(fmt.Sprintf("%s named %q already exists", aKind(c.kind), id), redactDiagnosticText(detail))
 }
 
-// recordUnconfirmed writes the plan to state under id, with every value the
-// plan left unknown as null, for a create whose answer was lost and whose read
-// failed. Terraform keeps the row tainted. Keeping what the configuration
-// asked for, rather than the id alone, means the refresh that follows reads
-// the resource back against it, the way the create's own read would have, so
-// a row that is untainted plans clean rather than as an import would.
+// recordUnconfirmed writes the plan to state under id, with every unknown value
+// as null, for a create whose answer was lost and whose read failed. Terraform
+// keeps the row tainted. Keeping what the configuration asked for, rather than
+// the id alone, means the next refresh reads the resource back against it, so
+// an untainted row plans clean rather than as an import would.
 func recordUnconfirmed(ctx context.Context, plan tfsdk.Plan, state *tfsdk.State, id string) diag.Diagnostics {
 	diags := recordPlan(plan, state)
 	if diags.HasError() {
@@ -545,10 +530,8 @@ func recordUnconfirmed(ctx context.Context, plan tfsdk.Plan, state *tfsdk.State,
 	return diags
 }
 
-// recordPlan writes the plan to state with every unknown value as null. Every
-// value the plan knew is kept, which is what Terraform holds a create that
-// succeeds to, so it also serves a create that returns while the platform is
-// still building.
+// recordPlan writes the plan to state with every unknown value as null, keeping
+// what it knew, which is what Terraform holds a create that succeeds to.
 func recordPlan(plan tfsdk.Plan, state *tfsdk.State) diag.Diagnostics {
 	var diags diag.Diagnostics
 	raw, err := tftypes.Transform(plan.Raw, func(_ *tftypes.AttributePath, v tftypes.Value) (tftypes.Value, error) {
@@ -566,14 +549,15 @@ func recordPlan(plan tfsdk.Plan, state *tfsdk.State) diag.Diagnostics {
 	return diags
 }
 
-// addUnconfirmed reports a lost answer that a read could not settle.
 func (c convergingCreate) addUnconfirmed(diags *diag.Diagnostics, sendErr error, l *createLookup) {
 	detail := fmt.Sprintf("The create for %s %q got no answer: %s", c.kind, c.key.id, sendErr)
 	if l != nil {
 		detail += fmt.Sprintf("\n\nReading %q back to see whether it landed failed too: %s",
 			c.key.id, lookupErrorText(*l))
 	}
-	if c.key.generated {
+	if c.key.durableToken {
+		detail += "\n\nNothing is recorded. Plan again with the same `id`, `region`, `project`, and `create_token` so the next apply can recover the cluster if the create landed."
+	} else if c.key.generated {
 		detail += fmt.Sprintf("\n\nState records %q so that the next run reads it back rather than "+
 			"creating another. Terraform marks it tainted: if the next plan finds it and proposes to "+
 			"replace it, `terraform untaint` keeps it as it is.", c.key.id)
@@ -585,7 +569,6 @@ func (c convergingCreate) addUnconfirmed(diags *diag.Diagnostics, sendErr error,
 	diags.AddError(fmt.Sprintf("Could not confirm the %s was created", c.kind), redactDiagnosticText(detail))
 }
 
-// addLookupError reports a read-back that failed.
 func addLookupError(diags *diag.Diagnostics, kind, id string, l createLookup) {
 	diags.AddError(
 		fmt.Sprintf("Could not read the %s back after its create", kind),
@@ -615,8 +598,7 @@ func statusOf(resp *http.Response) int {
 	return resp.StatusCode
 }
 
-// lookupFrom turns a generated GET that answered into a createLookup. ok says
-// the body decoded, and the token and the uid are read from it only then.
+// lookupFrom turns a generated GET that answered into a createLookup.
 func lookupFrom(resp *http.Response, body []byte, ok bool, found func() (token, uid string)) createLookup {
 	switch {
 	case isNotFound(resp, body):
@@ -629,7 +611,6 @@ func lookupFrom(resp *http.Response, body []byte, ok bool, found func() (token, 
 	}
 }
 
-// timeoutMetadataID reads the id a 504's error details name under key.
 func timeoutMetadataID(key string) func(*http.Response, []byte) string {
 	return func(resp *http.Response, body []byte) string {
 		var apiErr *k0rdent.APIError
@@ -651,31 +632,24 @@ func scopedImportID(target clusterTarget) func(string) string {
 	return func(id string) string { return target.region + "/" + target.project + "/" + id }
 }
 
-// nestedScopedImportID is the import form for a kind under a parent.
 func nestedScopedImportID(target clusterTarget, parent string) func(string) string {
 	return func(id string) string {
 		return target.region + "/" + target.project + "/" + parent + "/" + id
 	}
 }
 
-// createFinish is a Create from its converging create to its read back: run
-// the create, put the id it ended on in state, wait for the resource to
-// settle, and read it back.
+// createFinish is a Create from its converging create to its read back.
 //
-// The plan goes to state under the id before the wait, with the scope and any
-// parent it lives under, and so does the uid the create's answer or read
-// named, so the row stays bound to this object if the wait fails. If the wait
-// or the read back fails, the resource exists on the platform and that row is
-// what keeps it from being orphaned:
-// Terraform keeps it tainted, and a later apply can finish it or destroy it.
-// Nothing is ever deleted on a failed wait. The row holds the plan, not the id
-// alone, for the reason recordUnconfirmed gives: with node_pool null, the
-// refresh after `terraform untaint` adopted every pool, and the plan proposed
-// dropping the ones the configuration never named.
+// State gets the plan under the id before the wait, with the scope, any parent
+// and the uid the answer or read named, so the row stays bound to this object
+// if the wait fails. A failed wait or read back leaves a tainted row rather than
+// an orphan, which a later apply can finish or destroy, and nothing is ever
+// deleted on a failed wait. The row holds the plan rather than the id alone
+// because with node_pool null the refresh after `terraform untaint` adopted
+// every pool.
 //
-// A wait that stops while the platform is still building, on a timeout or an
-// interrupt, says so and gives the untaint that lets the next apply wait for
-// the same object. See resume.go.
+// A wait that stops while the platform is still building says so and gives the
+// untaint that lets the next apply wait for the same object. See resume.go.
 type createFinish[M any] struct {
 	// operation is the create's operationId, e.g. "createNetwork", which a
 	// read back that answers 404 names.
@@ -684,8 +658,7 @@ type createFinish[M any] struct {
 	// parentAttr and parentID name the resource a nested kind lives under,
 	// such as a subnet's network. Empty for a project-scoped kind.
 	parentAttr, parentID string
-	// wait waits for the resource to settle.
-	wait func(ctx context.Context, id string) error
+	wait                 func(ctx context.Context, id string) error
 	// waitSummary is the error's summary when the wait fails. Empty means
 	// "The <kind> did not become active", with the converging create's kind.
 	waitSummary string
@@ -695,9 +668,8 @@ type createFinish[M any] struct {
 	read func(ctx context.Context, id string) (state M, found bool, diags diag.Diagnostics)
 }
 
-// run runs create and finishes it, writing state and private as it goes. It
-// returns the read back state, already set, and true once the read back found
-// the resource, so a kind can add what it says about a new one. A failed
+// run runs create and finishes it, writing state and private as it goes, and
+// returns the read back state and whether the read back found it. A failed
 // create writes nothing. An unconfirmed one writes the plan under its id, as
 // recordUnconfirmed says, and stops there. So does one whose wait fails.
 func (f createFinish[M]) run(ctx context.Context, create convergingCreate, plan tfsdk.Plan, state *tfsdk.State, private privateWriter, diags *diag.Diagnostics) (M, bool) {
@@ -761,7 +733,6 @@ func (f createFinish[M]) run(ctx context.Context, create convergingCreate, plan 
 	return got, true
 }
 
-// pause waits before the nth resend of a create that lost a race.
 func (c convergingCreate) pause(ctx context.Context, n int) error {
 	sleep := c.sleep
 	if sleep == nil {
@@ -774,4 +745,23 @@ func (c convergingCreate) pause(ctx context.Context, n int) error {
 func (c convergingCreate) lostRace(a createAnswer) bool {
 	var refusal *k0rdent.APIError
 	return errors.As(k0rdent.CheckResponse(a.resp, a.body), &refusal) && slices.ContainsFunc(c.retryOn, refusal.HasReason)
+}
+
+// refuseAdoptedDrift refuses to record an object this create adopted by its
+// token when the state it would record differs from the plan. It clears the
+// state, so nothing is recorded, and reports true.
+func refuseAdoptedDrift(c convergingCreate, plan tfsdk.Plan, state *tfsdk.State, diags *diag.Diagnostics) bool {
+	if state.Raw.IsNull() || diags.HasError() {
+		return false
+	}
+	drift := newCreateDrift(c.kind, false, plan)
+	var refused diag.Diagnostics
+	// The create records allow_replace from the plan after this, and create_token is write-only.
+	drift.compareAll(&refused, plan.Raw, state.Raw, allowReplaceAttribute, createTokenAttribute)
+	if !refused.HasError() {
+		return false
+	}
+	diags.Append(refused...)
+	state.Raw = tftypes.NewValue(state.Raw.Type(), nil)
+	return true
 }

@@ -106,6 +106,7 @@ func runOperation(t *testing.T, r resource.Resource, values map[string]tftypes.V
 	switch op {
 	case "create":
 		resp := resource.CreateResponse{State: tfsdk.State{Raw: raw, Schema: s.Schema}}
+		freshPrivate(t, &resp.Private, nil)
 		r.Create(ctx, resource.CreateRequest{Plan: tfsdk.Plan{Raw: raw, Schema: s.Schema}}, &resp)
 		return resp.Diagnostics
 	case "resume":

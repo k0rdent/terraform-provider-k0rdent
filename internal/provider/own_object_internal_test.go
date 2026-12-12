@@ -15,13 +15,14 @@ import (
 	"github.com/hashicorp/terraform-plugin-go/tftypes"
 )
 
-// clusterUnderID answers a GET of cluster c1 as the cluster with uid.
+// clusterUnderID answers a GET of cluster c1 as the cluster with uid, or with
+// no uid when it's "".
 func clusterUnderID(t *testing.T, uid string) *httptest.Server {
 	t.Helper()
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {
 		case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/compute/clusters/c1"):
-			writeJSON(w, map[string]any{
+			body := map[string]any{
 				"id": "c1", "clusterType": "/v1/regions/test/compute/cluster-types/test",
 				"nodePools": []any{map[string]any{"id": "workers", "nodeCount": 1}},
 				"nodeCount": 1, "state": "active", "securityGroups": []any{},
@@ -29,7 +30,11 @@ func clusterUnderID(t *testing.T, uid string) *httptest.Server {
 				"selfLink":    "/v1/regions/test/projects/test/compute/clusters/c1",
 				"uid":         uid, "createdAt": "2026-10-23T00:00:00Z", "updatedAt": "2026-10-23T00:00:00Z",
 				"health": map[string]string{"state": "healthy"},
-			})
+			}
+			if uid == "" {
+				delete(body, "uid")
+			}
+			writeJSON(w, body)
 		case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/networking/vpcs"):
 			writeJSON(w, map[string]any{"vpcs": []any{}})
 		default:
@@ -52,6 +57,7 @@ func TestARefreshDropsAClusterRecreatedUnderItsID(t *testing.T) {
 		{"same cluster", ours, ours, true},
 		{"another cluster under the id", ours, theirs, false},
 		{"a row with none recorded takes the first", "", theirs, true},
+		{"a read without a UID keeps the row", ours, "", true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			r := &clusterResource{meta: testClusterMeta(t, clusterUnderID(t, tc.answered).URL, time.Minute)}
@@ -74,6 +80,14 @@ func TestARefreshDropsAClusterRecreatedUnderItsID(t *testing.T) {
 			if !tc.kept {
 				if len(resp.Diagnostics.Warnings()) == 0 || !strings.Contains(resp.Diagnostics.Warnings()[0].Detail(), theirs) {
 					t.Errorf("no warning naming the other cluster: %v", resp.Diagnostics)
+				}
+				return
+			}
+			if tc.answered == "" {
+				containsAll(t, "a refresh without a UID", diagText(resp.Diagnostics),
+					"didn't confirm which cluster answered", "State keeps the previously recorded UID")
+				if !resp.State.Raw.Equal(st.Raw) {
+					t.Errorf("the refresh changed the row: %v", resp.State.Raw)
 				}
 				return
 			}

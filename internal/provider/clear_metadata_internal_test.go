@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/hashicorp/terraform-plugin-framework/path"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/tfsdk"
 	"github.com/hashicorp/terraform-plugin-go/tftypes"
@@ -62,6 +63,38 @@ func (p *patchRecorder) server(t *testing.T, body map[string]any) *httptest.Serv
 	}))
 }
 
+func TestClusterResumeLeavesUnconfiguredMetadataNull(t *testing.T) {
+	r := &clusterResource{meta: &Meta{Region: "test", Project: "test"}}
+	for _, lifecycle := range []string{creatingState, failedState} {
+		t.Run(lifecycle, func(t *testing.T) {
+			ctx := context.Background()
+			raw, s := testValue(t, r, existingCluster(nil))
+			plan := tfsdk.Plan{Raw: raw, Schema: s.Schema}
+			prior := tfsdk.State(plan)
+			if ds := prior.SetAttribute(ctx, path.Root("state"), lifecycle); ds.HasError() {
+				t.Fatal(ds)
+			}
+			resp := resource.ModifyPlanResponse{Plan: plan}
+			r.ModifyPlan(ctx, resource.ModifyPlanRequest{Config: tfsdk.Config(plan), Plan: plan, State: prior}, &resp)
+			if resp.Diagnostics.HasError() {
+				t.Fatal(resp.Diagnostics)
+			}
+			attrs, err := attributesOf(resp.Plan.Raw)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if attrs["state"].IsKnown() {
+				t.Errorf("resume did not make lifecycle unknown: %s", attrs["state"])
+			}
+			for _, key := range []string{"display_name", "description", "tags"} {
+				if !attrs[key].IsNull() {
+					t.Errorf("resume made omitted %s %s, want null", key, attrs[key])
+				}
+			}
+		})
+	}
+}
+
 // Removing an attribute from configuration has to clear it upstream. Sending
 // nothing leaves the old value, the read returns it, and every apply fails.
 func TestClusterUpdateClearsRemovedMetadata(t *testing.T) {
@@ -69,6 +102,7 @@ func TestClusterUpdateClearsRemovedMetadata(t *testing.T) {
 	server := rec.server(t, map[string]any{
 		"id": "c1", "clusterType": "/v1/regions/test/compute/cluster-types/test",
 		"nodePools": []any{}, "nodeCount": 0, "state": "active", "securityGroups": []any{},
+		"displayName": "old", "description": "old", "tags": map[string]string{"team": "ml"},
 		"selfLink":  "/v1/regions/test/projects/test/compute/clusters/c1",
 		"uid":       "00000000-0000-4000-8000-000000000009",
 		"createdAt": "2026-09-22T00:00:00Z", "updatedAt": "2026-09-22T00:00:00Z",

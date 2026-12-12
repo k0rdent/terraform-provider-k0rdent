@@ -136,7 +136,7 @@ var specBindings = func() map[string]specBinding {
 	each([]string{"createCluster", "scaleCluster"}, "body.nodePools[].id", onResource(cluster, "node_pool", asKey))
 	each([]string{"createCluster", "scaleCluster"}, "body.nodePools[].nodeCount", onResource(cluster, "node_pool.node_count", asValue))
 	b["scaleCluster body.nodePools"] = notConfigurable("the provider scales only when a pool it manages changes, so the list it sends always has one")
-	each([]string{"createCluster", "updateCluster"}, "body.storage.ceilingGiB", onResource(cluster, "storage_ceiling_gib", asValue))
+	each([]string{"createCluster", "updateCluster"}, "body.storage.ceilingGiB", onResource(cluster, nameStorageCeilingGiB, asValue))
 	each([]string{"createCluster", "updateCluster"}, "body.securityGroups", onResource(cluster, "security_groups", asSize))
 	each([]string{"createCluster", "updateCluster"}, "body.securityGroups[]", onResource(cluster, "security_groups", asElement))
 	b["cancelCluster body.executionId"] = notConfigurable("the provider sends the execution id the cluster's " +

@@ -108,21 +108,19 @@ func (r *instanceGroupResource) MoveState(context.Context) []resource.StateMover
 
 // Schema declares the resource.
 //
-// The same omissions as `kubernetes_cluster` apply, for the same reasons, with
-// two asymmetries. An instance group cannot carry tags where a cluster can, and
-// tags have nowhere to go in the API. And an instance group echoes `sshAccess`
-// where a cluster does not, so here `ssh_access` is in the schema and
-// drift-checked. The platform returns the users sorted by username, with each
-// user's keys in the order sent. So the users are a set and each user's keys a list. The contract
-// makes the field immutable after create, so a change to it is a replacement,
-// and the replacement guard refuses it like any other.
+// An instance group cannot carry tags where a cluster can, and tags have nowhere
+// to go in the API. The platform echoes `sshAccess`, so `ssh_access` is in the
+// schema and drift-checked: the users come back sorted by username with each
+// user's keys in the order sent, so the users are a set and each user's keys a
+// list, and a change replaces the group since the contract makes the field
+// immutable.
 //
 // `node_pool` is where this resource differs most from its twin. The contract
 // calls `InstanceGroup.nodePools` immutable in the same document that defines
-// `scaleInstanceGroup`, which mutates exactly that field. Taking the wording
-// literally would mean marking it `RequiresReplace` and destroying a running
-// group to change a node count. The operations support scale up only, so this
-// resource scales up in place and replaces for anything else.
+// `scaleInstanceGroup`, which mutates exactly that field, so taking the wording
+// literally would destroy a running group to change a node count. The operations
+// support scale up only, so this resource scales up in place and replaces for
+// anything else.
 func (r *instanceGroupResource) Schema(ctx context.Context, _ resource.SchemaRequest, resp *resource.SchemaResponse) {
 	resp.Schema = schema.Schema{
 		Version: stateHistories[instanceGroupResourceSuffix].version(),
@@ -260,12 +258,12 @@ func (r *instanceGroupResource) Schema(ctx context.Context, _ resource.SchemaReq
 
 // instanceGroupPoolsRequireReplace decides between a scale and a replacement.
 //
-// Scale up is the only in-place change the API offers on this field, so a
-// smaller size has to be a replacement. Saying so in the plan is what stops an
-// apply failing halfway with a 409 or a 422 after the user has approved it. The
-// platform creates every pool on the ClusterType, so a pool left out stays on
-// the group and dropping one only stops managing it. A pool state doesn't hold
-// is decided against the platform's count, in planAddedPools.
+// Scale up is the only in-place change the API offers on this field, so a smaller
+// size has to be a replacement, and saying so in the plan is what stops an apply
+// failing halfway with a 409 or a 422 after the user approved it. The platform
+// creates every pool on the ClusterType, so a pool left out stays on the group
+// and dropping one only stops managing it. A pool state doesn't hold is decided
+// against the platform's count, in planAddedPools.
 func instanceGroupPoolsRequireReplace(ctx context.Context, req planmodifier.MapRequest, resp *mapplanmodifier.RequiresReplaceIfFuncResponse) {
 	if req.State.Raw.IsNull() || req.Plan.Raw.IsNull() {
 		return
@@ -339,11 +337,10 @@ func (r *instanceGroupResource) ModifyPlan(ctx context.Context, req resource.Mod
 }
 
 // planAddedPools decides each pool the configuration names and state doesn't
-// hold, such as one the platform created that was never named, against what
-// the platform reports. At its size nothing is sent, larger is a scale, and
-// smaller is a replacement, since there is no in-place shrink. A pool the
-// group doesn't have is refused here rather than by a 422 at apply. If the
-// group can't be read, the apply reads it again and decides there.
+// hold against what the platform reports. At its size nothing is sent, larger is
+// a scale, and smaller is a replacement, since there is no in-place shrink. A
+// pool the group doesn't have is refused here rather than by a 422 at apply. If
+// the group can't be read, the apply reads it again and decides there.
 func (r *instanceGroupResource) planAddedPools(ctx context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse) {
 	if r.meta == nil || r.meta.Client == nil {
 		return
@@ -407,17 +404,15 @@ func quoteEach(ids []string) string {
 	return strings.Join(q, ", ")
 }
 
-// replacedOtherwise reports whether something other than `node_pool` changes
-// in a way that can replace the group. Attribute-level replacements are not
-// visible in resp.RequiresReplace in ModifyPlan, so this compares directly.
+// replacedOtherwise reports whether something other than `node_pool` changes in a
+// way that can replace the group. Attribute-level replacements are not visible in
+// resp.RequiresReplace in ModifyPlan, so this compares directly.
 func replacedOtherwise(plan, state instanceGroupModel) bool {
 	return !plan.ClusterType.Equal(state.ClusterType) || !plan.ID.Equal(state.ID) ||
 		!plan.Region.Equal(state.Region) || !plan.Project.Equal(state.Project) ||
 		!plan.SSHAccess.Equal(state.SSHAccess)
 }
 
-// platformPools reads the desired size of every pool the platform reports on
-// the group.
 func (r *instanceGroupResource) platformPools(ctx context.Context, target clusterTarget, id string) (map[string]int64, error) {
 	got, err := r.meta.Client.GetInstanceGroupWithResponse(ctx, target.region, target.project, id, nil)
 	if err != nil {
@@ -466,9 +461,9 @@ func (r *instanceGroupResource) Create(ctx context.Context, req resource.CreateR
 		return
 	}
 
-	// An instance group has no tags, so it carries no create token, and its
-	// id comes from configuration, so a group found after a lost answer can't
-	// be shown to be this one: that's reported with the import command.
+	// An instance group has no tags, so it carries no create token, and its id
+	// comes from configuration, so a group found after a lost answer can't be
+	// shown to be this one: that's reported with the import command.
 	key, err := newCreateKey(plan.ID, false)
 	if err != nil {
 		addCreateKeyError(&resp.Diagnostics, "instance group", err)
@@ -666,10 +661,9 @@ func (r *instanceGroupResource) Update(ctx context.Context, req resource.UpdateR
 		return
 	}
 
-	// A change that sent nothing, such as dropping `ssh_access` a failed
-	// group no longer has, has nothing to wait for, and a failed group
-	// would never settle. Nor has a display name or description change to a
-	// group the platform left `failed`. A scale is always waited on.
+	// A change that sent nothing, such as dropping `ssh_access` a failed group
+	// no longer has, has nothing to wait for, and a failed group would never
+	// settle. A scale is always waited on.
 	if scaled || (changed && !leftFailed) {
 		if err := r.waitForSettled(ctx, target, id, "the instance group to settle"); err != nil {
 			addWaitError(&resp.Diagnostics, "The instance group did not settle after the change", err)
@@ -703,10 +697,10 @@ func (r *instanceGroupResource) Update(ctx context.Context, req resource.UpdateR
 	resp.Diagnostics.Append(resp.State.Set(ctx, &next)...)
 }
 
-// scaleUp grows the pools whose size increased. A shrink never reaches here,
-// because the plan turns it into a replacement, so anything that is not an
-// increase is skipped. A pool state doesn't hold is measured against the
-// platform's count. It reports whether it sent a scale.
+// scaleUp grows the pools whose size increased and reports whether it sent a
+// scale. A shrink never reaches here, since the plan turns it into a
+// replacement. A pool state doesn't hold is measured against the platform's
+// count.
 func (r *instanceGroupResource) scaleUp(ctx context.Context, target clusterTarget, id string, plan, state instanceGroupModel) (bool, diag.Diagnostics) {
 	var diags diag.Diagnostics
 
@@ -773,13 +767,13 @@ func (r *instanceGroupResource) scaleUp(ctx context.Context, target clusterTarge
 // scaleOnce sends one scale and waits until the platform admits it.
 //
 // Two answers are a wait rather than a refusal, and the platform writes nothing
-// on either, so resending is safe. A lifecycle 409 (isLifecycleConflict) on
-// an active group is its quota accounting settling, which the contract says
-// clears within seconds, and on a creating or updating group it is another
-// operation in flight, which clears when that finishes. A 503 is a pool size the platform could not
-// confirm, which it says clears on its own, but the service also answers 503
-// for causes that never clear, so a 503 is tolerated only for the provisional
-// window. Everything else is the answer.
+// on either, so resending is safe. A lifecycle 409 (isLifecycleConflict) on an
+// active group is its quota accounting settling, which the contract says clears
+// within seconds, and on a creating or updating group it is another operation in
+// flight, which clears when that finishes. A 503 is a pool size the platform
+// could not confirm, which it says clears on its own, but the service also
+// answers 503 for causes that never clear, so one is tolerated only for the
+// provisional window. Everything else is the answer.
 func (r *instanceGroupResource) scaleOnce(ctx context.Context, target clusterTarget, id string, body k0rdent.InstanceGroupScaleRequest) diag.Diagnostics {
 	var diags diag.Diagnostics
 
@@ -807,7 +801,7 @@ func (r *instanceGroupResource) scaleOnce(ctx context.Context, target clusterTar
 			switch {
 			case refusal.StatusCode == http.StatusServiceUnavailable:
 				logScaleRetry(ctx, id, attempt, refusal)
-				return false, refusal, provisionalFailure{refusal}
+				return false, refusal, provisionalFailure{err: refusal}
 			case isLifecycleConflict(refusal):
 				got, readErr := r.meta.Client.GetInstanceGroupWithResponse(ctx, target.region, target.project, id, nil)
 				if readErr != nil {
@@ -867,8 +861,8 @@ func isLifecycleConflict(e *k0rdent.APIError) bool {
 	return e.StatusCode == http.StatusConflict && onlyReasons(e, conflictInUse, conflictState)
 }
 
-// advice says what to do about a scale the platform refused, or about one
-// that may have landed. e is nil when no answer arrived.
+// advice says what to do about a scale the platform refused or one that may have
+// landed. e is nil when no answer arrived.
 func (o scaleOutcome) advice(e *k0rdent.APIError) string {
 	switch {
 	case o.interrupted:
@@ -943,10 +937,9 @@ func quotaAdvice(refusals []quotaRefusal) string {
 		unchanged
 }
 
-// warnDivergedPools warns when the plan grows a pool whose desired size and
-// held hosts disagree, because the platform refuses to scale it. It warns
-// rather than correcting: the correction lowers the desired size to what the
-// pool holds, and that is the user's number to change.
+// warnDivergedPools warns when the plan grows a pool whose desired size and held
+// hosts disagree, because the platform refuses to scale it. It warns rather than
+// correcting, since the correction lowers a number that is the user's to change.
 func (r *instanceGroupResource) warnDivergedPools(ctx context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse) {
 	if r.meta == nil || r.meta.Client == nil {
 		return
@@ -1093,7 +1086,6 @@ func (r *instanceGroupResource) read(ctx context.Context, target clusterTarget, 
 	return out, true, diags
 }
 
-// instanceGroupStateFrom maps an InstanceGroup onto the Terraform model.
 func instanceGroupStateFrom(ctx context.Context, g k0rdent.InstanceGroup, prior instanceGroupModel) (instanceGroupModel, diag.Diagnostics) {
 	var diags diag.Diagnostics
 
@@ -1143,11 +1135,9 @@ func instanceGroupStateFrom(ctx context.Context, g k0rdent.InstanceGroup, prior 
 		out.ClusterType = types.StringValue(g.ClusterType)
 	}
 
-	// Sizes. `desiredCount` is the response's name for the requested `size`,
-	// and it is required, so 0 is a real size. The live counts beside it move
-	// with hardware and stay out of a managed resource. A response with no
-	// `nodePools` at all keeps the known pools rather than planning to
-	// destroy every one of them.
+	// `desiredCount` is the response's name for the requested `size`, and it is
+	// required, so 0 is a real size. The live counts beside it move with
+	// hardware and stay out of a managed resource.
 	if g.NodePools == nil && !prior.NodePool.IsNull() && !prior.NodePool.IsUnknown() {
 		out.NodePool = prior.NodePool
 		diags.AddWarning(
@@ -1157,10 +1147,10 @@ func instanceGroupStateFrom(ctx context.Context, g k0rdent.InstanceGroup, prior 
 		)
 		return out, diags
 	}
-	// The platform creates every pool on the ClusterType, named or not. Keep
-	// to the pools state already holds, as the cluster does, so one nobody
-	// configured neither appears after a create nor plans a change. An import
-	// knows none, so it takes them all.
+	// The platform creates every pool on the ClusterType, named or not, so keep
+	// to the pools state already holds: one nobody configured then neither
+	// appears after a create nor plans a change. An import knows none, so it
+	// takes them all.
 	known := prior.NodePool.Elements()
 	narrow := !prior.NodePool.IsNull() && !prior.NodePool.IsUnknown()
 	pools := map[string]instanceGroupPoolModel{}
@@ -1183,7 +1173,6 @@ func (r *instanceGroupResource) waitForSettled(ctx context.Context, target clust
 	return instanceGroupStates.awaitSettled(ctx, r.meta.Wait, what, r.reader(target, id))
 }
 
-// reader reads the instance group for a wait.
 func (r *instanceGroupResource) reader(target clusterTarget, id string) stateRead[k0rdent.InstanceGroup] {
 	return func(ctx context.Context) (*k0rdent.InstanceGroup, *http.Response, []byte, error) {
 		got, err := r.meta.Client.GetInstanceGroupWithResponse(ctx, target.region, target.project, id, nil)
@@ -1194,8 +1183,6 @@ func (r *instanceGroupResource) reader(target clusterTarget, id string) stateRea
 	}
 }
 
-// instanceGroupStates is what an instance group's waits make of each state it
-// reports.
 var instanceGroupStates = stateKind[k0rdent.InstanceGroup]{
 	name:     "instance group",
 	resource: instanceGroupResourceSuffix,

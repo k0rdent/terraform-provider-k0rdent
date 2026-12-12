@@ -527,6 +527,25 @@ func TestIncludeResourceIsWhatAnImportReads(t *testing.T) {
 	}
 }
 
+func TestClusterListIncludesResourceWithoutPrivateState(t *testing.T) {
+	t.Parallel()
+	path := projectPath + "/compute/clusters"
+	row := map[string]any{"id": "c1", "uid": identityHeld, "state": "active"}
+	api := listAPI(t, map[string]http.HandlerFunc{
+		"GET " + path:                             paged(t, "clusters", false, row),
+		"GET " + path + "/c1":                     func(w http.ResponseWriter, _ *http.Request) { writeJSON(w, row) },
+		"GET " + path + "/c1/ssh-access":          func(w http.ResponseWriter, _ *http.Request) { writeTestJSON(t, w, http.StatusOK, []any{}) },
+		"GET " + projectPath + "/networking/vpcs": paged(t, "items", true),
+	})
+	got, diags := runList(t, api.URL, clusterResourceSuffix, nil, true, 100)
+	if len(got) != 1 || got[0].resource.IsNull() || len(diags) != 0 {
+		for _, d := range diags {
+			t.Logf("%s: %s", d.Summary, d.Detail)
+		}
+		t.Fatalf("list returned %d resources, want one without diagnostics", len(got))
+	}
+}
+
 // identityValue is an identity object with the named strings set.
 func identityValue(t *testing.T, server tfprotov6.ProviderServer, typeName string, set map[string]string) tftypes.Value {
 	t.Helper()

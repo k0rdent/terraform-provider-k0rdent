@@ -158,6 +158,17 @@ func TestAccADestroyLeavesAClusterMadeUnderAReusedID(t *testing.T) { //nolint:pa
 // none.
 func (c *cliRun) heldUID(addr string) string {
 	c.t.Helper()
+	var uid string
+	if held, ok := c.privateState(addr)["uid"]; ok {
+		if err := json.Unmarshal(held, &uid); err != nil {
+			c.t.Fatalf("reading %s's uid %s: %v", addr, held, err)
+		}
+	}
+	return uid
+}
+
+func (c *cliRun) privateState(addr string) map[string][]byte {
+	c.t.Helper()
 	cmd := c.command("state", "pull")
 	out, err := cmd.Output()
 	if err != nil {
@@ -188,16 +199,10 @@ func (c *cliRun) heldUID(addr string) string {
 		if err := json.Unmarshal(raw, &private); err != nil {
 			c.t.Fatalf("reading %s's private state %s: %v", addr, raw, err)
 		}
-		var uid string
-		if held, ok := private["uid"]; ok {
-			if err := json.Unmarshal(held, &uid); err != nil {
-				c.t.Fatalf("reading %s's uid %s: %v", addr, held, err)
-			}
-		}
-		return uid
+		return private
 	}
 	c.t.Fatalf("no %s in state:\n%s", addr, out)
-	return ""
+	return nil
 }
 
 // fakeUID reads an object's uid from the fake, past the provider.

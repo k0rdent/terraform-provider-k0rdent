@@ -20,15 +20,14 @@ import (
 )
 
 // A cluster's storage ceiling, which v1.3.0-dev.4 adds as `storage.ceilingGiB`
-// on the cluster, its create and its update. It's the storage the cluster
-// declares, charged against the storage_gib quota and not enforced on the
-// storage array. It can be raised and never lowered: a lower value is a 422.
+// on the cluster, its create and its update. It's charged against the
+// storage_gib quota and not enforced on the storage array, and it can be raised
+// and never lowered: a lower value is a 422.
 
-// maxStorageRaises is how many times one apply sends a raise the platform
-// refuses because the cluster isn't settled. The contract says that refusal
-// "can be retried shortly", and each resend follows a wait for the cluster to
-// settle, so a refusal that outlasts this many is something else moving the
-// cluster, which is reported rather than chased.
+// maxStorageRaises is how many times one apply sends a raise the platform refuses
+// because the cluster isn't settled. The contract says that refusal "can be
+// retried shortly", and each resend follows a wait for the cluster to settle, so
+// one that outlasts this many is something else moving the cluster.
 const maxStorageRaises = 3
 
 func storageCeilingAttribute() schema.Int64Attribute {
@@ -54,8 +53,7 @@ func storageCeilingAttribute() schema.Int64Attribute {
 }
 
 // neverLowered refuses a plan that lowers the ceiling. Replacing the cluster
-// instead would destroy its workloads over a quota number, so the plan stops
-// and says how to get there on purpose.
+// instead would destroy its workloads over a quota number, so the plan stops.
 type neverLowered struct{}
 
 func (neverLowered) Description(context.Context) string {
@@ -64,7 +62,10 @@ func (neverLowered) Description(context.Context) string {
 
 func (n neverLowered) MarkdownDescription(ctx context.Context) string { return n.Description(ctx) }
 
-func (neverLowered) PlanModifyInt64(_ context.Context, req planmodifier.Int64Request, resp *planmodifier.Int64Response) {
+func (neverLowered) PlanModifyInt64(ctx context.Context, req planmodifier.Int64Request, resp *planmodifier.Int64Response) {
+	if isAdoptOnly(ctx, req.Config) {
+		return
+	}
 	from, to := req.StateValue, resp.PlanValue
 	if from.IsNull() || from.IsUnknown() || to.IsNull() || to.IsUnknown() || to.ValueInt64() >= from.ValueInt64() {
 		return
@@ -72,18 +73,17 @@ func (neverLowered) PlanModifyInt64(_ context.Context, req planmodifier.Int64Req
 	addLoweredCeilingError(&resp.Diagnostics, from.ValueInt64(), to.ValueInt64())
 }
 
-// addLoweredCeilingError is the refusal of a lower ceiling, at plan or, for a
-// value the plan didn't know, at apply. Local: decided from state and the plan.
+// Local: decided from state and the plan, at plan time or, for a value the plan
+// didn't know, at apply.
 func addLoweredCeilingError(diags *diag.Diagnostics, from, to int64) {
-	diags.AddAttributeError(path.Root("storage_ceiling_gib"), "The storage ceiling can't be lowered",
+	diags.AddAttributeError(path.Root(nameStorageCeilingGiB), "The storage ceiling can't be lowered",
 		fmt.Sprintf("The cluster's storage ceiling is %d GiB and the configuration asks for %d. The platform "+
 			"raises a ceiling and never lowers one, and refuses a lower value. Keep %d or more, or replace "+
 			"the cluster, with `terraform apply -replace`, to start it at %d.", from, to, from, to))
 }
 
-// storageLowered reports whether the plan, as the apply resolved it, lowers
-// the ceiling state has. neverLowered catches a known value at plan time, and
-// this catches one that was unknown there.
+// neverLowered catches a known value at plan time, and this catches one that was
+// unknown there.
 func storageLowered(plan, state clusterModel) (from, to int64, lowered bool) {
 	p, s := plan.StorageCeilingGiB, state.StorageCeilingGiB
 	if p.IsNull() || p.IsUnknown() || s.IsNull() || s.IsUnknown() {
@@ -100,7 +100,6 @@ func storageRequest(v types.Int64) *k0rdent.ClusterStorage {
 	return &k0rdent.ClusterStorage{CeilingGiB: v.ValueInt64()}
 }
 
-// storageRaised reports whether the plan raises the ceiling state has.
 func storageRaised(plan, state clusterModel) bool {
 	to := plan.StorageCeilingGiB
 	if to.IsNull() || to.IsUnknown() {
@@ -110,26 +109,24 @@ func storageRaised(plan, state clusterModel) bool {
 	return from.IsNull() || from.IsUnknown() || to.ValueInt64() > from.ValueInt64()
 }
 
-// raiseStorage sends the new ceiling as a PATCH of its own.
-//
-// It's on its own because the platform answers a raise on a cluster that
-// isn't `active`, one whose quota accounting is still settling, and one that
-// lost a race to another writer, with a 409 that carries no reason, or from
-// API v1.4 CONFLICT_STATE or CONFLICT_VERSION, and the contract says it "can
-// be retried shortly". Alone in the request, that 409 can only be about the
-// raise, so it waits for the cluster to settle and is sent again, at most
-// maxStorageRaises times. Every other refusal, a quota one included, is the
-// answer. A 503 the quota check couldn't make is resent by the transport.
-func (r *clusterResource) raiseStorage(ctx context.Context, target clusterTarget, id string, ceiling types.Int64) diag.Diagnostics {
+// raiseStorage sends the new ceiling as a PATCH of its own. The platform answers
+// a raise on a cluster that isn't `active`, or whose quota accounting is still
+// settling, with a 409 that carries no reason, or CONFLICT_STATE or
+// CONFLICT_VERSION from API v1.4, which the contract says "can be retried
+// shortly". Alone in the request, that 409 can only be about the raise, so it
+// waits for the cluster to settle and is sent again, at most maxStorageRaises
+// times. Every other refusal, a quota one included, is the answer.
+func (r *clusterResource) raiseStorage(ctx context.Context, h heldCluster, ceiling types.Int64) diag.Diagnostics {
 	var diags diag.Diagnostics
 	body := k0rdent.ClusterUpdateRequest{Storage: storageRequest(ceiling)}
 	for attempt := 1; ; attempt++ {
-		got, err := r.meta.Client.UpdateClusterWithResponse(ctx, target.region, target.project, id, body)
+		got, err := r.meta.Client.UpdateClusterWithResponse(ctx, h.target.region, h.target.project, h.id, body)
 		if err != nil {
 			addAPIError(&diags, "raise the cluster's storage ceiling", nil, nil, err)
 			return diags
 		}
 		if got.JSON200 != nil || got.JSON202 != nil {
+			noteSent(ctx, "storage raise")
 			return diags
 		}
 		if !unsettledRaise(got.HTTPResponse, got.Body) || attempt == maxStorageRaises {
@@ -148,9 +145,9 @@ func (r *clusterResource) raiseStorage(ctx context.Context, target clusterTarget
 		}
 		tflog.Info(ctx, "the platform refused the storage ceiling raise while the cluster was settling, so "+
 			"it's sent again once the cluster settles", withRequestID(map[string]any{
-			"cluster": id, "attempt": attempt,
+			"cluster": h.id, "attempt": attempt,
 		}, got.HTTPResponse, got.Body))
-		if err := r.waitForSettled(ctx, target, id, "the cluster to settle before raising its storage ceiling"); err != nil {
+		if err := r.waitForCluster(ctx, h, "the cluster to settle before raising its storage ceiling", h.reader("storage poll")); err != nil {
 			addClusterWaitError(&diags, "The cluster did not settle for its storage ceiling raise", changeKeepsRunning, err)
 			return diags
 		}
@@ -168,8 +165,7 @@ func unsettledRaise(resp *http.Response, body []byte) bool {
 	return errors.As(k0rdent.CheckResponse(resp, body), &refusal) && onlyReasons(refusal, conflictState, conflictVersion)
 }
 
-// storageCeilingFrom is the ceiling a read reports, null when the cluster
-// declares none.
+// A cluster that declares no ceiling reports a null value.
 func storageCeilingFrom(c k0rdent.Cluster) types.Int64 {
 	if c.Storage == nil {
 		return types.Int64Null()
