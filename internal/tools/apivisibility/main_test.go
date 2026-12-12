@@ -11,8 +11,8 @@ import (
 // A contract with each shape that fooled a text search: the scalar and the
 // block sequence form of x-visibility, each also with no description to fall
 // back on, the description before operationId and after it, an operation
-// whose two statements disagree, one with neither, and a webhook, which has
-// no path.
+// whose two statements disagree, one with neither, a webhook, which has no
+// path, and a schema property named operationId, which isn't an operation.
 const contract = `openapi: 3.1.0
 paths:
   /v1/pools:
@@ -59,6 +59,12 @@ webhooks:
     post:
       operationId: deliverWebhookEvent
       x-visibility: internal
+components:
+  schemas:
+    Event:
+      properties:
+        operationId:
+          type: string
 `
 
 func TestVisibilityFromStructure(t *testing.T) {
@@ -149,8 +155,8 @@ func TestVisibilityFromStructure(t *testing.T) {
 	}
 	for _, line := range []string{
 		"operations: 7, routed: 7",
-		"no method and path found: deliverWebhookEvent",
-		"no visibility declared: replaceAddressPool",
+		"no method and path found: deliverWebhookEvent\n",
+		"no visibility declared: replaceAddressPool\n",
 		`updateAddressPool: x-visibility says ["internal"], its description says ["public"]`,
 	} {
 		if !strings.Contains(report.String(), line) {

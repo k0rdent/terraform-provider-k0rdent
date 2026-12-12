@@ -21,6 +21,8 @@ import (
 const providerName = "terraform-provider-k0rdent"
 
 // releasePlatforms are the archives .goreleaser.yaml builds, one each.
+// TestReleasePlatformsAgree in internal/repocheck holds it, the goreleaser
+// builds and the Makefile's RELEASE_PLATFORMS to one list.
 var releasePlatforms = []string{"darwin_amd64", "darwin_arm64", "linux_amd64", "linux_arm64", "windows_amd64"}
 
 // validateArtifacts checks a release in dir: one archive per platform, all of

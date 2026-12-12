@@ -5,8 +5,10 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/hashicorp/terraform-plugin-testing/helper/resource"
 	"github.com/hashicorp/terraform-plugin-testing/plancheck"
@@ -51,26 +53,32 @@ resource %q "test" {
 func TestAccClusterConfiguredPoolDriftShows(t *testing.T) {
 	t.Parallel()
 	const name = "acc-pool-drift"
+	start := poolStart(2)
+	steps := []resource.TestStep{
+		{Config: clusterConfig(name, start)},
+		{
+			PreConfig: func() {
+				if err := scaleClusterOutOfBand(name, accWorkerPool, start+3); err != nil {
+					t.Fatal(err)
+				}
+			},
+			Config:             clusterConfig(name, start),
+			PlanOnly:           true,
+			ExpectNonEmptyPlan: true,
+		},
+		{
+			Config: clusterConfig(name, start),
+			Check:  resource.TestCheckResourceAttr(clusterAddr, "node_pool."+accWorkerPool+".node_count", strconv.Itoa(start)),
+		},
+	}
+	if noReservations() {
+		t.Log(noReservationsStep3)
+		steps = steps[:2]
+	}
 	accTest(t, resource.TestCase{
 		ProtoV6ProviderFactories: protoV6,
 		CheckDestroy:             checkGone(clusterType, clusterPath),
-		Steps: []resource.TestStep{
-			{Config: clusterConfig(name, 2)},
-			{
-				PreConfig: func() {
-					if err := scaleClusterOutOfBand(name, accWorkerPool, 5); err != nil {
-						t.Fatal(err)
-					}
-				},
-				Config:             clusterConfig(name, 2),
-				PlanOnly:           true,
-				ExpectNonEmptyPlan: true,
-			},
-			{
-				Config: clusterConfig(name, 2),
-				Check:  resource.TestCheckResourceAttr(clusterAddr, "node_pool."+accWorkerPool+".node_count", "2"),
-			},
-		},
+		Steps:                    steps,
 	})
 }
 
@@ -102,13 +110,22 @@ func scaleClusterOutOfBand(id, pool string, count int) error {
 	if resp.StatusCode != http.StatusOK {
 		return fmt.Errorf("the fake refused the scale: %s", resp.Status)
 	}
-	for range 10 {
+	// The fake settles in a few reads. A real cluster settles in its own
+	// time, so a real-API run waits for it, five minutes at most.
+	tries := 10
+	if realAPI {
+		tries = 100
+	}
+	for range tries {
 		_, body, err := readFake(path)
 		if err != nil {
 			return err
 		}
 		if strings.Contains(string(body), `"state":"active"`) {
 			return nil
+		}
+		if realAPI {
+			time.Sleep(3 * time.Second)
 		}
 	}
 	return fmt.Errorf("%s did not settle after the scale", id)

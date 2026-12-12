@@ -33,6 +33,9 @@ import (
 //   - an applied adoption through the identity form, then a plan that has to be
 //     empty: the plan after the import
 type importCase struct {
+	// routablePool is a case that needs a gateway, which only a routable
+	// address pool gives.
+	routablePool bool
 	// config holds the resource at <resourceType>.test, plus whatever it
 	// needs to exist. It's written the way the platform reports the object,
 	// which is what "a resource that genuinely matches its configuration"
@@ -120,6 +123,9 @@ import {
 
 func (c importCase) run(t *testing.T) {
 	t.Helper()
+	if c.routablePool {
+		needsRoutablePool(t)
+	}
 	adoptedAddr := c.resourceType + ".adopted"
 
 	// An id the platform makes is known only once the first step has made
@@ -303,6 +309,7 @@ resource %q "test" {
 			identity := scoped(name)
 			identity["network"] = network
 			return importCase{
+				routablePool: true,
 				config:       subnetConfig(network, name),
 				resourceType: subnetType,
 				importID:     accRegion + "/" + accProject + "/" + network + "/" + name,

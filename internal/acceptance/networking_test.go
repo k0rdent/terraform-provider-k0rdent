@@ -72,7 +72,7 @@ func TestAccNetworkEVPN(t *testing.T) {
 					resource.TestCheckResourceAttr(networkAddr, "region", accRegion),
 					resource.TestCheckResourceAttr(networkAddr, "project", accProject),
 					resource.TestCheckResourceAttr(networkAddr, "evpn.vlan_id", "auto"),
-					resource.TestCheckResourceAttr(networkAddr, "evpn.vlan_id_resolved", "4001"),
+					resource.TestCheckResourceAttr(networkAddr, "evpn.vlan_id_resolved", resolvedVLAN()),
 				),
 			},
 			{
@@ -121,7 +121,8 @@ resource %q "test" {
 					resource.TestCheckResourceAttr(networkAddr, "type", "infiniband"),
 					// Allocated by the platform, not asked for. It has to land
 					// somewhere other than `pkey`, or the next plan replaces.
-					resource.TestCheckResourceAttr(networkAddr, "infiniband.pkey_allocated", "0x8001"),
+					// A platform that allocates none leaves it unset.
+					checkPKeyAllocated("0x8001"),
 				),
 			},
 			{
@@ -132,11 +133,32 @@ resource %q "test" {
 	})
 }
 
+// checkPKeyAllocated checks the network holds the PKey the fake allocates,
+// or none on a real API, which reports none it wasn't sent.
+func checkPKeyAllocated(fake string) resource.TestCheckFunc {
+	if realAPI {
+		return resource.TestCheckNoResourceAttr(networkAddr, "infiniband.pkey_allocated")
+	}
+	return resource.TestCheckResourceAttr(networkAddr, "infiniband.pkey_allocated", fake)
+}
+
+// isClusterVPC checks an attribute names the VPC a cluster owns.
+func isClusterVPC(project, cluster string) func(string) error {
+	return func(value string) error {
+		vpc, err := clusterVPC(project, cluster)
+		if err == nil && value != vpc {
+			err = fmt.Errorf("got %q, wanted cluster %s's VPC, %s", value, cluster, vpc)
+		}
+		return err
+	}
+}
+
 // A subnet is create-and-destroy only, so the lifecycle worth covering is the
 // CIDR arriving late and `exclude_ranges` never coming back.
 func TestAccSubnet(t *testing.T) {
 	t.Parallel()
 	const network, name = "acc-subnet-net", "acc-pods"
+	needsRoutablePool(t)
 	accTest(t, resource.TestCase{
 		ProtoV6ProviderFactories: protoV6,
 		CheckDestroy: resource.ComposeAggregateTestCheckFunc(
@@ -219,11 +241,11 @@ data %q "all" {
 			{
 				Config: config,
 				Check: resource.ComposeAggregateTestCheckFunc(
-					resource.TestCheckResourceAttr(vpcsAddr, "vpcs.0.id", "vpc-"+name),
+					resource.TestCheckResourceAttrPair(vpcsAddr, "vpcs.0.id", clusterAddr, "vpc"),
 					resource.TestCheckResourceAttr(vpcsAddr, "vpcs.0.owner_kind", "cluster"),
 					resource.TestCheckResourceAttr(vpcsAddr, "vpcs.0.backend", "nico"),
 					// The default binding is always reported, never an empty list.
-					resource.TestCheckResourceAttrWith(vpcsAddr, "vpcs.0.security_groups.0", isDefaultGroupOf(project, "vpc-"+name)),
+					resource.TestCheckResourceAttrWith(vpcsAddr, "vpcs.0.security_groups.0", isDefaultGroupOfCluster(project, name)),
 				),
 			},
 		}),
@@ -250,11 +272,11 @@ resource %q "test" {
 		CheckDestroy:             checkGone(clusterType, clusterPath),
 		Steps: stepsInProject(project, []resource.TestStep{
 			{
-				Config: config(1),
-				Check:  resource.TestCheckResourceAttr(clusterType+".test", "vpc", "vpc-"+name),
+				Config: config(poolStart(1)),
+				Check:  resource.TestCheckResourceAttrWith(clusterType+".test", "vpc", isClusterVPC(project, name)),
 			},
 			{
-				Config: config(2),
+				Config: config(poolStart(1) + 1),
 				ConfigPlanChecks: resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{
 					plancheck.ExpectResourceAction(vpcBindingAddr, plancheck.ResourceActionNoop),
 				}},
@@ -297,7 +319,7 @@ func TestAccNetworkImportDoesNotReplace(t *testing.T) {
 				ConfigPlanChecks: resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{
 					plancheck.ExpectResourceAction(networkAddr, plancheck.ResourceActionNoop),
 				}},
-				Check: resource.TestCheckResourceAttr(networkAddr, "evpn.vlan_id", "4001"),
+				Check: resource.TestCheckResourceAttr(networkAddr, "evpn.vlan_id", resolvedVLAN()),
 			},
 			{Config: evpnConfig(name, "a"), PlanOnly: true},
 			// A named id other than the allocated one is still a replacement.
@@ -313,6 +335,7 @@ func TestAccNetworkImportDoesNotReplace(t *testing.T) {
 // NICo ignores a requested PKey, so an imported InfiniBand network reports the
 // partition's own and the configured one never matches it.
 func TestAccNetworkInfiniBandImportDoesNotReplace(t *testing.T) {
+	fakeOnly(t, allocatesPKey)
 	t.Parallel()
 	const name = "acc-adopt-ib"
 	config := func(pkey string) string {
@@ -493,6 +516,7 @@ func TestAccSubnetTimeoutsChangeInPlace(t *testing.T) {
 // An import that plans no change must not leave anything behind that later
 // swallows a real change.
 func TestAccNetworkChangeAfterQuietImportReplaces(t *testing.T) {
+	fakeOnly(t, allocatesPKey)
 	t.Parallel()
 	const name = "acc-quiet-ib"
 	config := func(pkey string) string {
@@ -572,6 +596,7 @@ func TestAccNetworkInfiniBandSendsNoUnsetFlag(t *testing.T) {
 
 // A flag set at create comes back from the platform, and an import keeps it.
 func TestAccNetworkInfiniBandImportKeepsASetFlag(t *testing.T) {
+	fakeOnly(t, allocatesPKey)
 	t.Parallel()
 	const name = "acc-ib-set"
 	config := ibUnsetFlagsConfig(name, "")
@@ -598,6 +623,7 @@ func TestAccNetworkInfiniBandImportKeepsASetFlag(t *testing.T) {
 // A network made outside Terraform without `ipOverIb` reports none, and with
 // `ip_over_ib` unset the import used to plan a refused replacement, to `false`.
 func TestAccNetworkInfiniBandImportWithoutIPOverIB(t *testing.T) {
+	fakeOnly(t, allocatesPKey)
 	t.Parallel()
 	const name = "acc-ib-console"
 	config := func(extra string) string { return ibUnsetFlagsConfig(name, extra) }

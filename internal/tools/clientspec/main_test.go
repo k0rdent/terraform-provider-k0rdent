@@ -1,0 +1,275 @@
+package main
+
+import (
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"testing"
+
+	"go.yaml.in/yaml/v3"
+)
+
+// A prepared spec with two operations on one path, one on another, a
+// path-level parameter, schemas reached directly, through another schema and
+// through a discriminator mapping, one reached only by a dropped operation,
+// two security schemes, and tags and tag groups for both sides of the cut.
+const prepared = `openapi: 3.1.0
+security:
+  - bearer: []
+tags:
+  - name: pools
+  - name: hosts
+x-tagGroups:
+  - name: Network
+    tags: [pools]
+  - name: Compute
+    tags: [hosts]
+paths:
+  /v1/pools:
+    parameters:
+      - $ref: '#/components/parameters/Project'
+    get:
+      operationId: listPools
+      tags: [pools]
+      responses:
+        "200":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PoolList'
+    post:
+      operationId: createPool
+      tags: [pools]
+      responses:
+        "201":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CreatedPool'
+  /v1/hosts:
+    get:
+      operationId: listHosts
+      tags: [hosts]
+      security:
+        - apiKey: []
+      responses:
+        "200":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HostList'
+components:
+  parameters:
+    Project:
+      name: project
+      in: query
+  schemas:
+    PoolList:
+      type: array
+      items:
+        $ref: '#/components/schemas/Pool'
+    Pool:
+      oneOf:
+        - type: object
+      discriminator:
+        propertyName: kind
+        mapping:
+          static: '#/components/schemas/StaticPool'
+    StaticPool:
+      type: object
+    CreatedPool:
+      type: object
+    HostList:
+      type: array
+  securitySchemes:
+    bearer:
+      type: http
+    apiKey:
+      type: apiKey
+`
+
+// cut runs filter over the prepared spec with ops, and returns what it kept
+// as plain values.
+func cut(t *testing.T, ops ...string) (map[string]any, stats, error) {
+	t.Helper()
+	var doc yaml.Node
+	if err := yaml.Unmarshal([]byte(prepared), &doc); err != nil {
+		t.Fatal(err)
+	}
+	keep := map[string]bool{}
+	for _, op := range ops {
+		keep[op] = true
+	}
+	st, err := filter(&doc, keep)
+	if err != nil {
+		return nil, st, err
+	}
+	var out map[string]any
+	if err = doc.Decode(&out); err != nil {
+		t.Fatal(err)
+	}
+	return out, st, nil
+}
+
+func keys(v any) []string {
+	m, ok := v.(map[string]any)
+	if !ok {
+		return nil
+	}
+	var ks []string
+	for k := range m {
+		ks = append(ks, k)
+	}
+	slices.Sort(ks)
+	return ks
+}
+
+// list is v as a sequence, or nil.
+func list(v any) []any {
+	l, ok := v.([]any)
+	if !ok {
+		return nil
+	}
+	return l
+}
+
+func at(v any, path ...string) any {
+	for _, p := range path {
+		m, ok := v.(map[string]any)
+		if !ok {
+			return nil
+		}
+		v = m[p]
+	}
+	return v
+}
+
+func TestFilterKeepsTheNamedOperationsAndWhatTheyReach(t *testing.T) {
+	t.Parallel()
+	out, st, err := cut(t, "listPools")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st != (stats{operations: 1, paths: 1, components: 5}) {
+		t.Errorf("stats = %+v, want 1 operation, 1 path, 5 components", st)
+	}
+	for _, c := range []struct {
+		name string
+		got  []string
+		want []string
+	}{
+		// createPool's method goes, the path-level parameters stay.
+		{"paths", keys(at(out, "paths")), []string{"/v1/pools"}},
+		{"/v1/pools", keys(at(out, "paths", "/v1/pools")), []string{"get", "parameters"}},
+		// Pool through PoolList, StaticPool through Pool's mapping.
+		// CreatedPool and HostList are reached only by dropped operations.
+		{"schemas", keys(at(out, "components", "schemas")), []string{"Pool", "PoolList", "StaticPool"}},
+		{"parameters", keys(at(out, "components", "parameters")), []string{"Project"}},
+		// bearer from the top-level security, apiKey only by listHosts.
+		{"securitySchemes", keys(at(out, "components", "securitySchemes")), []string{"bearer"}},
+	} {
+		if !slices.Equal(c.got, c.want) {
+			t.Errorf("%s = %v, want %v", c.name, c.got, c.want)
+		}
+	}
+	if got := list(at(out, "tags")); len(got) != 1 || at(got[0], "name") != "pools" {
+		t.Errorf("tags = %v, want only pools", got)
+	}
+	if got := list(at(out, "x-tagGroups")); len(got) != 1 || at(got[0], "name") != "Network" {
+		t.Errorf("x-tagGroups = %v, want only Network", got)
+	}
+}
+
+func TestFilterDropsAPathWithNoKeptOperation(t *testing.T) {
+	t.Parallel()
+	out, st, err := cut(t, "listHosts")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := keys(at(out, "paths")); !slices.Equal(got, []string{"/v1/hosts"}) {
+		t.Errorf("paths = %v, want only /v1/hosts", got)
+	}
+	if got := keys(at(out, "components")); !slices.Equal(got, []string{"schemas", "securitySchemes"}) {
+		t.Errorf("components = %v, want the parameters section gone", got)
+	}
+	if got := keys(at(out, "components", "securitySchemes")); !slices.Equal(got, []string{"apiKey", "bearer"}) {
+		t.Errorf("securitySchemes = %v, want apiKey and bearer", got)
+	}
+	if st.operations != 1 || st.paths != 1 {
+		t.Errorf("stats = %+v, want 1 operation on 1 path", st)
+	}
+}
+
+func TestFilterRefusesOperationsTheSpecDoesNotHave(t *testing.T) {
+	t.Parallel()
+	_, _, err := cut(t, "listPools", "listWidgets", "deleteWidget")
+	if err == nil || err.Error() != "not in the prepared spec: deleteWidget, listWidgets" {
+		t.Fatalf("err = %v, want both unknown names, sorted", err)
+	}
+}
+
+func TestReadOpsSkipsCommentsAndRefusesARepeat(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	file := filepath.Join(dir, "operations.txt")
+	if err := os.WriteFile(file, []byte("# pools\nlistPools\n\n  createPool  \n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	ops, err := readOps(file)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(ops) != 2 || !ops["listPools"] || !ops["createPool"] {
+		t.Errorf("ops = %v, want listPools and createPool", ops)
+	}
+	if err = os.WriteFile(file, []byte("listPools\nlistPools\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = readOps(file); err == nil || !strings.Contains(err.Error(), "lists listPools twice") {
+		t.Errorf("err = %v, want a refusal of the repeat", err)
+	}
+}
+
+// sync writes the cut spec and a source record whose counts and hash match it.
+func TestSyncWritesTheCutAndItsSource(t *testing.T) {
+	t.Parallel()
+	from, dir := t.TempDir(), t.TempDir()
+	if err := os.MkdirAll(filepath.Join(from, "spec", "prepared"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	for name, body := range map[string]string{
+		preparedSpec: prepared,
+		preparedInfo: `{"source": {"releaseTag": "v1.2.3", "sourceCommit": "abc", "sha256": "def"}}`,
+	} {
+		if err := os.WriteFile(filepath.Join(from, name), []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	opsFile, out, sourceFile := filepath.Join(dir, "ops"), filepath.Join(dir, "openapi.yaml"), filepath.Join(dir, "SOURCE.json")
+	if err := os.WriteFile(opsFile, []byte("listPools\ncreatePool\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := sync(from, "0123abc", opsFile, out, sourceFile); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := os.ReadFile(sourceFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var rec source
+	if err = json.Unmarshal(raw, &rec); err != nil {
+		t.Fatal(err)
+	}
+	if rec.ClientsCommit != "0123abc" || rec.Contract.ReleaseTag != "v1.2.3" || rec.Operations != 2 || rec.Paths != 1 || rec.Components != 6 {
+		t.Errorf("source = %+v, want commit 0123abc, tag v1.2.3, 2 operations on 1 path, 6 components", rec)
+	}
+	spec, err := os.ReadFile(out)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(spec), "listHosts") || !strings.Contains(string(spec), "createPool") {
+		t.Errorf("the written spec kept the wrong operations:\n%s", spec)
+	}
+}
