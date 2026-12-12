@@ -21,19 +21,8 @@ import (
 	"github.com/hashicorp/terraform-plugin-go/tftypes"
 )
 
-// guardedModifier is inner behind the guard, as the plan-time interface the
-// tests call.
-func guardedModifier(t *testing.T, inner guardable, what tenantState) resource.ResourceWithModifyPlan {
-	t.Helper()
-	r, ok := guardReplacements(inner, what).(resource.ResourceWithModifyPlan)
-	if !ok {
-		t.Fatal("a guarded resource has no ModifyPlan")
-	}
-	return r
-}
-
-// stubResource is a resource the guard wraps in the tests below. It records
-// what it's handed and fails a test that hands it the opt-in.
+// stubResource is a tenant-state resource the tests below guard the way the
+// six real ones do, with the shared steps. It records the work it does.
 type stubResource struct {
 	t *testing.T
 	// calls names each method called, in order.
@@ -44,13 +33,9 @@ type stubResource struct {
 	// gone makes Read find the resource deleted.
 	gone bool
 	// updateFails makes Update fail after writing what it planned, the way
-	// a resource's Update fails partway. updateDrops makes it drop the
-	// resource from state, which the destroy rule keeps every real Update
-	// from doing.
-	updateFails, updateDrops bool
+	// a resource's Update fails partway.
+	updateFails bool
 }
-
-var _ guardable = (*stubResource)(nil)
 
 func (s *stubResource) Metadata(_ context.Context, _ resource.MetadataRequest, resp *resource.MetadataResponse) {
 	resp.TypeName = "stub"
@@ -67,6 +52,7 @@ func (s *stubResource) Schema(_ context.Context, _ resource.SchemaRequest, resp 
 			"size":  schema.Int64Attribute{Optional: true, MarkdownDescription: "A number."},
 		},
 	}
+	declareReplacementGuard(&resp.Schema, stubTenantState)
 }
 
 func (s *stubResource) IdentitySchema(_ context.Context, _ resource.IdentitySchemaRequest, resp *resource.IdentitySchemaResponse) {
@@ -81,20 +67,9 @@ func (s *stubResource) Configure(context.Context, resource.ConfigureRequest, *re
 
 func (s *stubResource) UpgradeState(context.Context) map[int64]resource.StateUpgrader { return nil }
 
-// sees fails the test if any value handed to the stub carries the opt-in.
-func (s *stubResource) sees(method string, values ...tftypes.Value) {
-	s.calls = append(s.calls, method)
-	for _, v := range values {
-		if obj, ok := v.Type().(tftypes.Object); ok {
-			if _, has := obj.AttributeTypes[allowReplaceAttribute]; has {
-				s.t.Errorf("%s was handed %s", method, allowReplaceAttribute)
-			}
-		}
-	}
-}
-
 func (s *stubResource) ModifyPlan(ctx context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse) {
-	s.sees("ModifyPlan", req.Config.Raw, req.Plan.Raw, req.State.Raw, resp.Plan.Raw)
+	defer guardPlan(ctx, s, stubTenantState, req, resp)
+	s.calls = append(s.calls, "ModifyPlan")
 	if s.replaceInPlan != nil && !req.State.Raw.IsNull() && !req.Plan.Raw.IsNull() {
 		resp.RequiresReplace = append(resp.RequiresReplace, *s.replaceInPlan)
 	}
@@ -104,7 +79,8 @@ func (s *stubResource) ModifyPlan(ctx context.Context, req resource.ModifyPlanRe
 }
 
 func (s *stubResource) Create(ctx context.Context, req resource.CreateRequest, resp *resource.CreateResponse) {
-	s.sees("Create", req.Config.Raw, req.Plan.Raw, resp.State.Raw)
+	defer recordOptIn(ctx, req.Plan, &resp.State, &resp.Diagnostics)
+	s.calls = append(s.calls, "Create")
 	var name types.String
 	resp.Diagnostics.Append(req.Plan.GetAttribute(ctx, path.Root("name"), &name)...)
 	resp.Diagnostics.Append(resp.State.SetAttribute(ctx, path.Root("id"), "s1")...)
@@ -113,7 +89,8 @@ func (s *stubResource) Create(ctx context.Context, req resource.CreateRequest, r
 }
 
 func (s *stubResource) Read(ctx context.Context, req resource.ReadRequest, resp *resource.ReadResponse) {
-	s.sees("Read", req.State.Raw, resp.State.Raw)
+	defer recordOptIn(ctx, req.State, &resp.State, &resp.Diagnostics)
+	s.calls = append(s.calls, "Read")
 	if s.gone {
 		resp.State.RemoveResource(ctx)
 		return
@@ -122,11 +99,11 @@ func (s *stubResource) Read(ctx context.Context, req resource.ReadRequest, resp 
 }
 
 func (s *stubResource) Update(ctx context.Context, req resource.UpdateRequest, resp *resource.UpdateResponse) {
-	s.sees("Update", req.Config.Raw, req.Plan.Raw, req.State.Raw, resp.State.Raw)
-	if s.updateDrops {
-		resp.State = tfsdk.State{Raw: tftypes.NewValue(resp.State.Raw.Type(), nil), Schema: resp.State.Schema}
+	defer recordUpdatedOptIn(ctx, req, resp)
+	if onlyOptIn(req) {
 		return
 	}
+	s.calls = append(s.calls, "Update")
 	if s.updateFails {
 		defer resp.Diagnostics.AddError("The stub failed", "on purpose")
 	}
@@ -137,22 +114,21 @@ func (s *stubResource) Update(ctx context.Context, req resource.UpdateRequest, r
 }
 
 func (s *stubResource) Delete(_ context.Context, req resource.DeleteRequest, resp *resource.DeleteResponse) {
-	s.sees("Delete", req.State.Raw, resp.State.Raw)
+	s.calls = append(s.calls, "Delete")
 }
 
 func (s *stubResource) ImportState(ctx context.Context, req resource.ImportStateRequest, resp *resource.ImportStateResponse) {
-	s.sees("ImportState", resp.State.Raw)
+	s.calls = append(s.calls, "ImportState")
 	resource.ImportStatePassthroughID(ctx, path.Root("id"), req, resp)
 }
 
 var stubTenantState = tenantState{noun: "stub", loses: "A stub holds what a test put in it."}
 
-// guardedStub is a stub behind the guard, with the guarded schema.
+// guardedStub is a stub and its guarded schema.
 func guardedStub(t *testing.T) (*stubResource, resource.Resource, schema.Schema) {
 	t.Helper()
 	stub := &stubResource{t: t}
-	r := guardReplacements(stub, stubTenantState)
-	return stub, r, schemaOf(t, r)
+	return stub, stub, schemaOf(t, stub)
 }
 
 func stubValue(t *testing.T, s schema.Schema, set map[string]tftypes.Value) tftypes.Value {
@@ -297,8 +273,7 @@ func planStub(t *testing.T, r resource.Resource, s schema.Schema, prior, planned
 
 // The refusal, through the guard: a replacing change fails the plan naming
 // the attribute, the opt-in lets it through, and an opt-in known only at
-// apply doesn't. The resource's own ModifyPlan runs first and never sees the
-// opt-in.
+// apply doesn't. The resource's own ModifyPlan runs first.
 func TestTheGuardRefusesAReplacementTheResourceDoesntKnowAbout(t *testing.T) {
 	stub, r, s := guardedStub(t)
 	prior := stubValue(t, s, stubBase)
@@ -426,8 +401,8 @@ func TestTheGuardKeepsTheOptInInState(t *testing.T) {
 	}
 }
 
-// Setting or removing the opt-in on its own is answered without calling the
-// resource: prior state, with the planned opt-in.
+// Setting or removing the opt-in on its own is answered before the resource's
+// own update work: prior state, with the planned opt-in.
 func TestAnUpdateOfTheOptInAloneNeverReachesTheResource(t *testing.T) {
 	ctx := context.Background()
 	stub, r, s := guardedStub(t)
@@ -451,7 +426,7 @@ func TestAnUpdateOfTheOptInAloneNeverReachesTheResource(t *testing.T) {
 // it's sent: a change to the opt-in alone, with nothing else planned unknown,
 // makes no request at all, not even a read. Where the plan leaves a computed
 // value unknown, such as a network's `state`, the resource's own Update runs
-// to fill it, as it did before the guard was one seam.
+// to fill it.
 func TestEveryGuardedResourceAnswersAnOptInOnlyUpdateWithoutARequest(t *testing.T) {
 	var requests atomic.Int32
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -502,9 +477,8 @@ func TestEveryGuardedResourceAnswersAnOptInOnlyUpdateWithoutARequest(t *testing.
 	}
 }
 
-// An update the resource fails keeps the opt-in prior state had, the way
-// each resource's own Update left it before the guard was one seam: the
-// change the opt-in came with didn't happen.
+// An update the resource fails keeps the opt-in prior state had: the change
+// the opt-in came with didn't happen.
 func TestAFailedUpdateKeepsThePriorOptIn(t *testing.T) {
 	ctx := context.Background()
 	stub, r, s := guardedStub(t)
@@ -519,26 +493,6 @@ func TestAFailedUpdateKeepsThePriorOptIn(t *testing.T) {
 	}
 	if got := optInOf(t, resp.State); !got.IsNull() {
 		t.Errorf("%s = %v after a failed update, want the prior null", allowReplaceAttribute, got)
-	}
-}
-
-// An Update that drops the resource from state is a bug the destroy rule
-// keeps out of every real resource. The guard doesn't pass it on: the
-// resource stays in state as it was, and the apply fails saying why.
-func TestAnUpdateThatDropsTheResourceKeepsItInState(t *testing.T) {
-	ctx := context.Background()
-	stub, r, s := guardedStub(t)
-	stub.updateDrops = true
-	prior := stubValue(t, s, stubBase)
-	planned := stubValue(t, s, with(stubBase, map[string]tftypes.Value{"name": str("b")}))
-	resp := resource.UpdateResponse{State: tfsdk.State{Raw: prior, Schema: s}}
-	r.Update(ctx, resource.UpdateRequest{Config: tfsdk.Config{Raw: planned, Schema: s},
-		Plan: tfsdk.Plan{Raw: planned, Schema: s}, State: tfsdk.State{Raw: prior, Schema: s}}, &resp)
-	if !resp.State.Raw.Equal(prior) {
-		t.Errorf("state = %v, want prior state", resp.State.Raw)
-	}
-	if got := errorSummaries(resp.Diagnostics); len(got) != 1 || !strings.Contains(got[0], "dropped") {
-		t.Errorf("errors = %q, want one saying the update dropped the resource", got)
 	}
 }
 
@@ -557,5 +511,59 @@ func TestTheGuardRefusesAReplacementOfANumber(t *testing.T) {
 	}
 	if d := resp.Diagnostics.Errors()[0].Detail(); !strings.Contains(d, "goes from 1 to 2") {
 		t.Errorf("the refusal doesn't say what changed: %q", d)
+	}
+}
+
+// A plan that changes the opt-in alone plans what the same configuration
+// without the change plans, settled or failed, and the opt-in: nothing else
+// goes unknown for it.
+func TestEveryGuardedResourcePlansAnOptInChangeAlone(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		t.Errorf("sent %s %s", r.Method, r.URL.Path)
+		w.WriteHeader(http.StatusInternalServerError)
+	}))
+	defer server.Close()
+	meta := testClusterMeta(t, server.URL, time.Second)
+	ctx := context.Background()
+	for suffix, newResource := range tenantStateResources {
+		for _, lifecycle := range []string{"active", "failed"} {
+			t.Run(suffix+" "+lifecycle, func(t *testing.T) {
+				r := newResource()
+				if c, ok := r.(resource.ResourceWithConfigure); ok {
+					c.Configure(ctx, resource.ConfigureRequest{ProviderData: meta}, &resource.ConfigureResponse{})
+				}
+				s := schemaOf(t, r)
+				values := map[string]tftypes.Value{"id": str("x1")}
+				if _, ok := s.Attributes["state"]; ok {
+					values["state"] = str(lifecycle)
+				}
+				if _, ok := s.Attributes[tagsAllAttribute]; ok {
+					values[tagsAllAttribute] = tfTags(map[string]string{})
+				}
+				for _, scope := range []string{"region", "project"} {
+					if _, ok := s.Attributes[scope]; ok {
+						values[scope] = str("test")
+					}
+				}
+				unchanged := planOf(t, r, values, values)
+				resp := planOf(t, r, values, with(values, map[string]tftypes.Value{allowReplaceAttribute: yes}))
+				if resp.Diagnostics.HasError() || unchanged.Diagnostics.HasError() {
+					t.Fatal(resp.Diagnostics, unchanged.Diagnostics)
+				}
+				var got, want map[string]tftypes.Value
+				if err := resp.Plan.Raw.As(&got); err != nil {
+					t.Fatal(err)
+				}
+				if err := unchanged.Plan.Raw.As(&want); err != nil {
+					t.Fatal(err)
+				}
+				want[allowReplaceAttribute] = yes
+				for name, v := range want {
+					if !got[name].Equal(v) {
+						t.Errorf("planned %s = %v, want %v: only the opt-in changes", name, got[name], v)
+					}
+				}
+			})
+		}
 	}
 }

@@ -2,7 +2,6 @@ package provider
 
 import (
 	"context"
-	"net/http"
 	"sort"
 
 	"github.com/hashicorp/terraform-plugin-framework/datasource"
@@ -112,11 +111,7 @@ func (d *regionsDataSource) Read(ctx context.Context, req datasource.ReadRequest
 
 	got, err := d.meta.Client.ListRegionsWithResponse(ctx)
 	if err != nil || got.JSON200 == nil {
-		var body []byte
-		var httpResp *http.Response
-		if got != nil {
-			body, httpResp = got.Body, got.HTTPResponse
-		}
+		httpResp, body := got.HTTPResult()
 		addAPIError(&resp.Diagnostics, "list the regions", httpResp, body, err)
 		return
 	}

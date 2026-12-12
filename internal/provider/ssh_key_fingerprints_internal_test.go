@@ -274,7 +274,7 @@ func TestARevokedKeyWarnsAndPlansNothing(t *testing.T) {
 	if d := saveFingerprints(ctx, private, map[string][]string{"ops": {keyAFP}}); d.HasError() {
 		t.Fatal(d)
 	}
-	if d := private.SetKey(ctx, sshKeysRevokedKey, []byte(`["ops"]`)); d.HasError() {
+	if d := private.SetKey(ctx, sshKeysRevokedKey.name, []byte(`["ops"]`)); d.HasError() {
 		t.Fatal(d)
 	}
 	resp := resource.ModifyPlanResponse{Plan: plan, Private: req.Private}
@@ -308,7 +308,7 @@ func setUnchecked(ctx context.Context, private privateWriter, why map[string]str
 	if err != nil {
 		panic(err)
 	}
-	return private.SetKey(ctx, sshKeysUncheckedKey, b)
+	return private.SetKey(ctx, sshKeysUncheckedKey.name, b)
 }
 
 // The error names the role only where a read was refused, or nothing says why:

@@ -36,7 +36,7 @@ func TestEveryReplacementPlannedInCodeIsGuarded(t *testing.T) {
 	}
 	if len(offenders) > 0 {
 		t.Errorf("a replacement planned in code outside the scope's has to come from a resource "+
-			"registered through guardReplacements:\n  %s", strings.Join(offenders, "\n  "))
+			"whose ModifyPlan ends with guardPlan:\n  %s", strings.Join(offenders, "\n  "))
 	}
 }
 
@@ -62,7 +62,7 @@ func exemptResourceTypes() map[string]bool {
 }
 
 func codedReplacements(c checkedPackage, exempt map[string]bool) (int, []string) {
-	// The types handed to guardReplacements as &T{...}.
+	// The types whose ModifyPlan calls guardPlan.
 	guarded := map[*types.TypeName]bool{}
 	// Who mentions each function in this package.
 	mentions := map[types.Object]map[types.Object]bool{}
@@ -87,11 +87,9 @@ func codedReplacements(c checkedPackage, exempt map[string]bool) (int, []string)
 					mentions[obj][owner] = true
 				}
 			case *ast.CallExpr:
-				if id, ok := n.Fun.(*ast.Ident); ok && id.Name == "guardReplacements" && len(n.Args) > 0 {
-					if u, ok := n.Args[0].(*ast.UnaryExpr); ok && u.Op == token.AND {
-						if named, ok := c.info.TypeOf(u.X).(*types.Named); ok {
-							guarded[named.Obj()] = true
-						}
+				if id, ok := n.Fun.(*ast.Ident); ok && id.Name == "guardPlan" && owner.Name() == "ModifyPlan" {
+					if recv := receiverOf(owner); recv != nil {
+						guarded[recv] = true
 					}
 				}
 			case *ast.AssignStmt:
@@ -117,8 +115,7 @@ func codedReplacements(c checkedPackage, exempt map[string]bool) (int, []string)
 	// ModifyPlan of a guarded type, or at the guard itself.
 	var reachedOnlyFromGuarded func(obj types.Object, seen map[types.Object]bool) bool
 	reachedOnlyFromGuarded = func(obj types.Object, seen map[types.Object]bool) bool {
-		if recv := receiverOf(obj); recv != nil && (recv.Name() == "guardedResource" ||
-			((guarded[recv] || exempt[recv.Name()]) && obj.Name() == "ModifyPlan")) {
+		if recv := receiverOf(obj); recv != nil && (guarded[recv] || exempt[recv.Name()]) && obj.Name() == "ModifyPlan" {
 			return true
 		}
 		if seen[obj] || len(mentions[obj]) == 0 {
@@ -187,4 +184,69 @@ func ownedBodies(c checkedPackage, decl ast.Decl) map[types.Object]ast.Node {
 		}
 	}
 	return out
+}
+
+// guardSteps are the shared steps a guarded resource's methods call, as
+// replace_guard_resource.go says, and what goes wrong without each.
+var guardSteps = map[string][]string{
+	"ModifyPlan": {"guardPlan"},
+	"Create":     {"recordOptIn"},
+	"Read":       {"recordOptIn"},
+	"Update":     {"recordUpdatedOptIn", "onlyOptIn"},
+}
+
+// A resource that declares `allow_replace` takes every guard step, and no code
+// reads a model's AllowReplace: the opt-in is configuration the platform never
+// sees, which the shared steps alone carry into state.
+func TestEveryGuardedResourceTakesEveryStep(t *testing.T) {
+	c := checkedProvider(t)
+	declares := map[string]bool{}
+	calls := map[string]map[string]bool{}
+	for _, f := range c.files {
+		for _, decl := range f.Decls {
+			fn, ok := decl.(*ast.FuncDecl)
+			if !ok || fn.Body == nil || fn.Recv == nil {
+				continue
+			}
+			recv := receiverOf(c.info.Defs[fn.Name])
+			if recv == nil {
+				continue
+			}
+			key := recv.Name() + "." + fn.Name.Name
+			ast.Inspect(fn.Body, func(n ast.Node) bool {
+				switch n := n.(type) {
+				case *ast.CallExpr:
+					if id, ok := n.Fun.(*ast.Ident); ok {
+						if id.Name == "declareReplacementGuard" && fn.Name.Name == "Schema" {
+							declares[recv.Name()] = true
+						}
+						if calls[key] == nil {
+							calls[key] = map[string]bool{}
+						}
+						calls[key][id.Name] = true
+					}
+				case *ast.SelectorExpr:
+					if n.Sel.Name == "AllowReplace" {
+						if v, isVar := c.info.Uses[n.Sel].(*types.Var); isVar && v.IsField() {
+							t.Errorf("%s reads AllowReplace", c.fset.Position(n.Pos()))
+						}
+					}
+				}
+				return true
+			})
+		}
+	}
+	if len(declares) != len(tenantStateResources) {
+		t.Errorf("%d resources declare %s, want the %d tenant-state ones", len(declares), allowReplaceAttribute,
+			len(tenantStateResources))
+	}
+	for typ := range declares {
+		for method, steps := range guardSteps {
+			for _, step := range steps {
+				if !calls[typ+"."+method][step] {
+					t.Errorf("%s.%s doesn't call %s", typ, method, step)
+				}
+			}
+		}
+	}
 }

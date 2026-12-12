@@ -3,7 +3,6 @@ package provider
 import (
 	"context"
 	"fmt"
-	"net/http"
 
 	"github.com/hashicorp/terraform-plugin-framework/datasource"
 	"github.com/hashicorp/terraform-plugin-framework/datasource/schema"
@@ -99,7 +98,7 @@ func (d *networkDataSource) Schema(_ context.Context, _ datasource.SchemaRequest
 			"is asking what this network resolved to rather than declaring which kind to build. " +
 			"`vlan_id` here is always what the platform allocated.",
 		Attributes: map[string]schema.Attribute{
-			"id":      schema.StringAttribute{Required: true, MarkdownDescription: "The network's name.", Validators: []validator.String{urlSafeIdentifier{}}},
+			"id":      schema.StringAttribute{Required: true, MarkdownDescription: "The network's name.", Validators: []validator.String{urlSafeIdentifier}},
 			"region":  dataSourceRegionAttribute(),
 			"project": dataSourceProjectAttribute(),
 			"type": schema.StringAttribute{
@@ -159,11 +158,7 @@ func (d *networkDataSource) Read(ctx context.Context, req datasource.ReadRequest
 
 	got, err := d.meta.Client.GetNetworkWithResponse(ctx, target.region, target.project, data.ID.ValueString())
 	if err != nil || got.JSON200 == nil {
-		var body []byte
-		var httpResp *http.Response
-		if got != nil {
-			body, httpResp = got.Body, got.HTTPResponse
-		}
+		httpResp, body := got.HTTPResult()
 		addAPIError(&resp.Diagnostics, "read the network", httpResp, body, err)
 		return
 	}
@@ -249,11 +244,11 @@ func (d *subnetDataSource) Schema(_ context.Context, _ datasource.SchemaRequest,
 			"an address pool, so a configuration that has to route to a subnet somebody else " +
 			"created cannot know it any other way.",
 		Attributes: map[string]schema.Attribute{
-			"id": schema.StringAttribute{Required: true, MarkdownDescription: "The subnet's name.", Validators: []validator.String{urlSafeIdentifier{}}},
+			"id": schema.StringAttribute{Required: true, MarkdownDescription: "The subnet's name.", Validators: []validator.String{urlSafeIdentifier}},
 			"network": schema.StringAttribute{
 				Required:            true,
 				MarkdownDescription: "The network the subnet belongs to. Subnet names are unique within a network, not within a project.",
-				Validators:          []validator.String{urlSafeIdentifier{}},
+				Validators:          []validator.String{urlSafeIdentifier},
 			},
 			"region":        dataSourceRegionAttribute(),
 			"project":       dataSourceProjectAttribute(),
@@ -309,11 +304,7 @@ func (d *subnetDataSource) Read(ctx context.Context, req datasource.ReadRequest,
 	got, err := d.meta.Client.GetSubnetWithResponse(ctx, target.region, target.project,
 		data.Network.ValueString(), data.ID.ValueString())
 	if err != nil || got.JSON200 == nil {
-		var body []byte
-		var httpResp *http.Response
-		if got != nil {
-			body, httpResp = got.Body, got.HTTPResponse
-		}
+		httpResp, body := got.HTTPResult()
 		addAPIError(&resp.Diagnostics, "read the subnet", httpResp, body, err)
 		return
 	}
@@ -395,7 +386,7 @@ func (d *securityGroupDataSource) Schema(_ context.Context, _ datasource.SchemaR
 			ResourceName("effective_security_groups") + "` data source says which groups reach " +
 			"one, and in what order.",
 		Attributes: map[string]schema.Attribute{
-			"id":           schema.StringAttribute{Required: true, MarkdownDescription: "The group's name.", Validators: []validator.String{urlSafeIdentifier{}}},
+			"id":           schema.StringAttribute{Required: true, MarkdownDescription: "The group's name.", Validators: []validator.String{urlSafeIdentifier}},
 			"region":       dataSourceRegionAttribute(),
 			"project":      dataSourceProjectAttribute(),
 			"display_name": schema.StringAttribute{Computed: true, MarkdownDescription: "Human-friendly name, for display only."},
@@ -462,11 +453,7 @@ func (d *securityGroupDataSource) Read(ctx context.Context, req datasource.ReadR
 
 	got, err := d.meta.Client.GetSecurityGroupWithResponse(ctx, target.region, target.project, data.ID.ValueString())
 	if err != nil || got.JSON200 == nil {
-		var body []byte
-		var httpResp *http.Response
-		if got != nil {
-			body, httpResp = got.Body, got.HTTPResponse
-		}
+		httpResp, body := got.HTTPResult()
 		addAPIError(&resp.Diagnostics, "read the security group", httpResp, body, err)
 		return
 	}
@@ -531,11 +518,11 @@ func (d *vpcPeeringDataSource) Schema(_ context.Context, _ datasource.SchemaRequ
 			"to different configurations. This is how the side that did not create it sees whether " +
 			"it is established.",
 		Attributes: map[string]schema.Attribute{
-			"id": schema.StringAttribute{Required: true, MarkdownDescription: "The peering's name.", Validators: []validator.String{urlSafeIdentifier{}}},
+			"id": schema.StringAttribute{Required: true, MarkdownDescription: "The peering's name.", Validators: []validator.String{urlSafeIdentifier}},
 			"vpc": schema.StringAttribute{
 				Required:            true,
 				MarkdownDescription: "The VPC the peering is read from. A peering is addressed under one of its two VPCs.",
-				Validators:          []validator.String{urlSafeIdentifier{}},
+				Validators:          []validator.String{urlSafeIdentifier},
 			},
 			"region":       dataSourceRegionAttribute(),
 			"project":      dataSourceProjectAttribute(),
@@ -574,11 +561,7 @@ func (d *vpcPeeringDataSource) Read(ctx context.Context, req datasource.ReadRequ
 	got, err := d.meta.Client.GetVPCPeeringWithResponse(ctx, target.region, target.project,
 		data.VPC.ValueString(), data.ID.ValueString())
 	if err != nil || got.JSON200 == nil {
-		var body []byte
-		var httpResp *http.Response
-		if got != nil {
-			body, httpResp = got.Body, got.HTTPResponse
-		}
+		httpResp, body := got.HTTPResult()
 		addAPIError(&resp.Diagnostics, "read the VPC peering", httpResp, body, err)
 		return
 	}

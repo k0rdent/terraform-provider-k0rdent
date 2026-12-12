@@ -235,14 +235,14 @@ func (d *instancesDataSource) Schema(_ context.Context, _ datasource.SchemaReque
 			"instance_group": schema.StringAttribute{
 				Optional:            true,
 				MarkdownDescription: "Only return the hosts of the instance group with this id. Filtered by the platform.",
-				Validators:          []validator.String{urlSafeIdentifier{}},
+				Validators:          []validator.String{urlSafeIdentifier},
 			},
 			"node_pool": schema.StringAttribute{
 				Optional: true,
 				MarkdownDescription: "Only return the hosts provisioned into a node pool with this name. " +
 					"Pool names come from the ClusterType, so on its own this matches that pool in " +
 					"every group: set `instance_group` too for one group's pool. Filtered by the platform.",
-				Validators: []validator.String{urlSafeIdentifier{}},
+				Validators: []validator.String{urlSafeIdentifier},
 			},
 			"state": func() schema.StringAttribute {
 				a := stateFilterAttribute("hosts", "state", instanceStatesFilter, true)

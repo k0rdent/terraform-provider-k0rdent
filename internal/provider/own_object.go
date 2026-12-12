@@ -2,9 +2,7 @@ package provider
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
-	"reflect"
 	"sync"
 
 	dsschema "github.com/hashicorp/terraform-plugin-framework/datasource/schema"
@@ -40,20 +38,15 @@ import (
 // rest. A kind that changed it would drop its rows with this warning and need an
 // import, and nothing would be deleted.
 
-// uidKey is the private state key the row's uid is kept under.
-const uidKey = "uid"
+// uidKey is the row's uid, as v0.1.0 wrote it.
+var uidKey = privateKey[string]{"uid", "the object's uid"}
 
-// recordUID keeps uid as the object this row is for. Terraform always hands a
-// create and a read their private state. A test that calls one directly may not.
+// recordUID keeps uid as the object this row is for.
 func recordUID(ctx context.Context, private privateWriter, uid string) diag.Diagnostics {
-	if v := reflect.ValueOf(private); uid == "" || !v.IsValid() || (v.Kind() == reflect.Pointer && v.IsNil()) {
+	if uid == "" {
 		return nil
 	}
-	raw, err := json.Marshal(uid)
-	if err != nil {
-		return nil
-	}
-	return private.SetKey(ctx, uidKey, raw)
+	return uidKey.set(ctx, private, uid)
 }
 
 // heldObject reports whether uid is the object this row is for. A row that
@@ -67,14 +60,7 @@ func heldObject(ctx context.Context, private privateState, uid string) (string, 
 }
 
 func heldUID(ctx context.Context, private privateState) string {
-	if v := reflect.ValueOf(private); !v.IsValid() || (v.Kind() == reflect.Pointer && v.IsNil()) {
-		return ""
-	}
-	raw, diags := private.GetKey(ctx, uidKey)
-	var held string
-	if diags.HasError() || len(raw) == 0 || json.Unmarshal(raw, &held) != nil {
-		return ""
-	}
+	held, _ := uidKey.get(ctx, private)
 	return held
 }
 

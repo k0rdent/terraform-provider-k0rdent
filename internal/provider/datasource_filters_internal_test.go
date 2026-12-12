@@ -109,7 +109,7 @@ func TestABadRegexIsRefusedAtPlan(t *testing.T) {
 		{types.StringUnknown(), false},
 	} {
 		var resp validator.StringResponse
-		validRegex{}.ValidateString(context.Background(), validator.StringRequest{
+		validRegex.ValidateString(context.Background(), validator.StringRequest{
 			Path: path.Root("display_name_regex"), ConfigValue: tc.value,
 		}, &resp)
 		if resp.Diagnostics.HasError() != tc.bad {

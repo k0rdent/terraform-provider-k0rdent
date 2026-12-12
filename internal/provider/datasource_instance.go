@@ -2,7 +2,6 @@ package provider
 
 import (
 	"context"
-	"net/http"
 
 	"github.com/hashicorp/terraform-plugin-framework-validators/stringvalidator"
 	"github.com/hashicorp/terraform-plugin-framework/datasource"
@@ -41,7 +40,7 @@ func (d *instanceDataSource) Schema(_ context.Context, _ datasource.SchemaReques
 		Required: true,
 		MarkdownDescription: "Instance id, as `" + ResourceName(instancesDataSourceSuffix) +
 			"` reports it.",
-		Validators: []validator.String{urlSafeIdentifier{}, stringvalidator.RegexMatches(instanceIDPattern,
+		Validators: []validator.String{urlSafeIdentifier, stringvalidator.RegexMatches(instanceIDPattern,
 			"must be inst- and 32 lower-case hex digits, as the instances data source reports it")},
 	}
 	attrs["region"] = dataSourceRegionAttribute()
@@ -73,11 +72,7 @@ func (d *instanceDataSource) Read(ctx context.Context, req datasource.ReadReques
 
 	got, err := d.meta.Client.GetInstanceWithResponse(ctx, target.region, target.project, data.ID.ValueString(), nil)
 	if err != nil || got.JSON200 == nil {
-		var body []byte
-		var httpResp *http.Response
-		if got != nil {
-			body, httpResp = got.Body, got.HTTPResponse
-		}
+		httpResp, body := got.HTTPResult()
 		addAPIError(&resp.Diagnostics, "read the instance", httpResp, body, err)
 		return
 	}

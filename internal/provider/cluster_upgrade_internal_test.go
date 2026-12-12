@@ -642,7 +642,7 @@ func planUpgrade(t *testing.T, meta *Meta, bound, target, state string) resource
 
 func planWith(t *testing.T, meta *Meta, prior, planned map[string]tftypes.Value) resource.ModifyPlanResponse {
 	t.Helper()
-	r := guardedModifier(t, &clusterResource{meta: meta}, clusterTenantState)
+	r := &clusterResource{meta: meta}
 	stateRaw, s := testValue(t, r, prior)
 	planRaw, _ := testValue(t, r, planned)
 	resp := resource.ModifyPlanResponse{Plan: tfsdk.Plan{Raw: planRaw, Schema: s.Schema}}
@@ -841,7 +841,7 @@ func TestACancelledFailedClusterIsNotAskedToKeepIt(t *testing.T) {
 	api := &upgradeAPI{bound: 2, state: "failed", workers: 2}
 	server := api.serve(t)
 	meta := testClusterMeta(t, server.URL, time.Minute)
-	r := guardedModifier(t, &clusterResource{meta: meta}, clusterTenantState)
+	r := &clusterResource{meta: meta}
 	stateRaw, s := testValue(t, r, clusterValues(verRef(2), verRef(2), 2, "failed"))
 	planRaw, _ := testValue(t, r, clusterValues(verRef(4), verRef(2), 2, "failed"))
 	req := resource.ModifyPlanRequest{
@@ -850,7 +850,7 @@ func TestACancelledFailedClusterIsNotAskedToKeepIt(t *testing.T) {
 		State:  tfsdk.State{Raw: stateRaw, Schema: s.Schema},
 	}
 	freshPrivate(t, &req.Private, nil)
-	if d := req.Private.SetKey(context.Background(), failedReadKey, []byte(`{"reason":"CANCELLED"}`)); d.HasError() {
+	if d := req.Private.SetKey(context.Background(), failedReadKey.name, []byte(`{"reason":"CANCELLED"}`)); d.HasError() {
 		t.Fatal(d)
 	}
 	resp := resource.ModifyPlanResponse{Plan: tfsdk.Plan{Raw: planRaw, Schema: s.Schema}, Private: req.Private}

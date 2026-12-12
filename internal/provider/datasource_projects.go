@@ -53,7 +53,7 @@ func (d *projectsDataSource) Schema(_ context.Context, _ datasource.SchemaReques
 			"organization_id": schema.StringAttribute{
 				Optional:            true,
 				MarkdownDescription: "Only return projects in this organization.",
-				Validators:          []validator.String{urlSafeIdentifier{}},
+				Validators:          []validator.String{urlSafeIdentifier},
 			},
 			"display_name_regex": displayNameRegexAttribute("projects"),
 			"status":             stateFilterAttribute("projects", "status", projectStatusesFilter, true),

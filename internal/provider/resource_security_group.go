@@ -127,23 +127,23 @@ func ruleAttributes() map[string]schema.Attribute {
 			MarkdownDescription: "Source range in CIDR notation, with host bits zero. Both prefixes " +
 				"are required: a rule that constrains one side is written with `0.0.0.0/0` or " +
 				"`::/0` on the other, so the intent is in the rule rather than in an omission.",
-			Validators: []validator.String{cidrHostBitsZero{}},
+			Validators: []validator.String{cidrHostBitsZero},
 		},
 		"destination_prefix": schema.StringAttribute{
 			Required:            true,
 			MarkdownDescription: "Destination range in CIDR notation. See `source_prefix`.",
-			Validators:          []validator.String{cidrHostBitsZero{}},
+			Validators:          []validator.String{cidrHostBitsZero},
 		},
 		"source_port_range": schema.StringAttribute{
 			Optional: true,
 			MarkdownDescription: "A single port (`\"80\"`) or an inclusive range (`\"80-81\"`), as a " +
 				"string. Omit it to match any source port. Valid only on `tcp` and `udp`.",
-			Validators: []validator.String{portRange{}},
+			Validators: []validator.String{portRange},
 		},
 		"destination_port_range": schema.StringAttribute{
 			Optional:            true,
 			MarkdownDescription: "As `source_port_range`, for the destination side.",
-			Validators:          []validator.String{portRange{}},
+			Validators:          []validator.String{portRange},
 		},
 		"name": schema.StringAttribute{
 			Optional: true,
@@ -242,14 +242,14 @@ func (r *securityGroupResource) Schema(ctx context.Context, _ resource.SchemaReq
 				MarkdownDescription: "User-defined labels. The contract types tag values as freeform " +
 					"JSON; this schema accepts strings, because a Terraform map has one element " +
 					"type and a string is the only one every value round-trips through.",
-				Validators: []validator.Map{reservedTagKey{}},
+				Validators: []validator.Map{reservedTags},
 			},
 			tagsAllAttribute: tagsAllSchemaAttribute(""),
 			"rule_count": schema.Int64Attribute{
 				Computed: true,
 				MarkdownDescription: "Rules in the group, ingress plus egress, as the platform counts " +
 					"them. A write is refused when it would push this above 256.",
-				PlanModifiers: []planmodifier.Int64{ruleCount{}},
+				PlanModifiers: []planmodifier.Int64{ruleCount{"Planned as the number of `ingress` and `egress` rules."}},
 			},
 			// Who owns a group is settled when it's made.
 			"owner_kind": schema.StringAttribute{
@@ -434,30 +434,7 @@ func (r *securityGroupResource) Create(ctx context.Context, req resource.CreateR
 }
 
 func (r *securityGroupResource) Read(ctx context.Context, req resource.ReadRequest, resp *resource.ReadResponse) {
-	defer syncIdentity(ctx, r.meta, resp.Identity, &resp.Diagnostics, &resp.State, &req.State)
-	var prior securityGroupModel
-	resp.Diagnostics.Append(req.State.Get(ctx, &prior)...)
-	if resp.Diagnostics.HasError() {
-		return
-	}
-	target, ok := resolveScope(r.meta, prior.Region, prior.Project, &resp.Diagnostics)
-	if !ok {
-		return
-	}
-
-	state, found, diags := r.read(ctx, target, prior.ID.ValueString(), prior)
-	resp.Diagnostics.Append(diags...)
-	if resp.Diagnostics.HasError() {
-		return
-	}
-	if !found {
-		resp.State.RemoveResource(ctx)
-		return
-	}
-	if !refreshedOwnObject(ctx, req.Private, resp, "security group", prior.ID.ValueString(), state.uid) {
-		return
-	}
-	resp.Diagnostics.Append(resp.State.Set(ctx, &state)...)
+	r.ops().Read(ctx, req, resp)
 }
 
 func (r *securityGroupResource) Update(ctx context.Context, req resource.UpdateRequest, resp *resource.UpdateResponse) {
@@ -473,16 +450,8 @@ func (r *securityGroupResource) Update(ctx context.Context, req resource.UpdateR
 		return
 	}
 	id := state.ID.ValueString()
-	if (resumable[securityGroupModel]{
-		kind: "security group", resourceName: ResourceName(securityGroupResourceSuffix),
-		timeout: plan.Timeouts.Create, fallback: securityGroupStates.timeout(r.meta.Wait),
-		wait: func(ctx context.Context) error {
-			return r.waitForSettled(ctx, target, id, "the security group to be applied")
-		},
-		read: func(ctx context.Context) (securityGroupModel, bool, diag.Diagnostics) {
-			return r.read(ctx, target, id, plan)
-		},
-	}).resume(ctx, req, resp) {
+	o := r.ops()
+	if o.resume(ctx, target, plan, state, "the security group to be applied", req, resp) {
 		return
 	}
 	ctx, cancel := withTimeout(ctx, plan.Timeouts.Update, r.meta.Wait.Timeout, &resp.Diagnostics)
@@ -510,30 +479,8 @@ func (r *securityGroupResource) Update(ctx context.Context, req resource.UpdateR
 		}
 	}
 
-	next, found, diags, err := settledRead(ctx, plan.State, securityGroupStates.settle,
-		func(ctx context.Context) (securityGroupModel, bool, diag.Diagnostics) {
-			return r.read(ctx, target, id, plan)
-		},
-		func(m securityGroupModel) types.String { return m.State },
-		func(ctx context.Context) error {
-			return r.waitForSettled(ctx, target, id, "the security group change to be applied")
-		})
-	resp.Diagnostics.Append(diags...)
-	if err != nil {
-		addWaitError(&resp.Diagnostics, "The security group did not settle after the change", err)
-	}
-	if resp.Diagnostics.HasError() {
-		return
-	}
-	if !found {
-		// Local: the provider's conclusion from two calls, as in createFinish.
-		resp.Diagnostics.AddError(
-			"The security group disappeared during the update",
-			fmt.Sprintf("Reading %q after the change answered 404.", id),
-		)
-		return
-	}
-	resp.Diagnostics.Append(resp.State.Set(ctx, &next)...)
+	o.readBack(ctx, target, plan, state, "the security group change to be applied",
+		"The security group did not settle after the change", resp)
 }
 
 // sendUpdate sends the security group's PATCH, the whole desired state, and
@@ -566,11 +513,7 @@ func (r *securityGroupResource) sendUpdate(ctx context.Context, target clusterTa
 		return false
 	}
 	if err != nil || updated.JSON200 == nil {
-		var respBody []byte
-		var httpResp *http.Response
-		if updated != nil {
-			respBody, httpResp = updated.Body, updated.HTTPResponse
-		}
+		httpResp, respBody := updated.HTTPResult()
 		addAPIError(diags, "update the security group", httpResp, respBody, err)
 		return false
 	}
@@ -582,43 +525,44 @@ func (r *securityGroupResource) sendUpdate(ctx context.Context, target clusterTa
 	return true
 }
 
+// Delete waits the delete out rather than assume it: a group at `deleting`
+// still holds its name, so returning early would let a replacement in the same
+// apply hit a 409 on a name Terraform believes is free.
 func (r *securityGroupResource) Delete(ctx context.Context, req resource.DeleteRequest, resp *resource.DeleteResponse) {
-	var state securityGroupModel
-	resp.Diagnostics.Append(req.State.Get(ctx, &state)...)
-	if resp.Diagnostics.HasError() {
-		return
-	}
-	if forgetPlatformOwned(ctx, "owner_kind", string(k0rdent.SecurityGroupOwnerKindVpc),
-		req.State, &resp.Diagnostics) {
-		return
-	}
-	target, ok := resolveScope(r.meta, state.Region, state.Project, &resp.Diagnostics)
-	if !ok {
-		return
-	}
-	ctx, cancel := withTimeout(ctx, state.Timeouts.Delete, securityGroupStates.timeout(r.meta.Wait), &resp.Diagnostics)
-	defer cancel()
-	if resp.Diagnostics.HasError() {
-		return
-	}
-	id := state.ID.ValueString()
-
-	send := func(ctx context.Context) (*http.Response, []byte, error) {
-		deleted, err := r.meta.Client.DeleteSecurityGroupWithResponse(ctx, target.region, target.project, id)
-		if err != nil {
-			return nil, nil, err
+	r.ops().Delete(ctx, req, resp, func(t clusterTarget, at securityGroupModel) func(context.Context) (*http.Response, []byte, error) {
+		id := at.ID.ValueString()
+		send := func(ctx context.Context) (*http.Response, []byte, error) {
+			deleted, err := r.meta.Client.DeleteSecurityGroupWithResponse(ctx, t.region, t.project, id)
+			if err != nil {
+				return nil, nil, err
+			}
+			return deleted.HTTPResponse, deleted.Body, nil
 		}
-		return deleted.HTTPResponse, deleted.Body, nil
+		if len(r.meta.vpcBindings.leftHolding(t, id)) > 0 {
+			send = releasedByLeftVPCs(r.meta, t, id, send)
+		}
+		return send
+	})
+}
+
+func (r *securityGroupResource) ops() scopedOps[securityGroupModel, k0rdent.SecurityGroup] {
+	return scopedOps[securityGroupModel, k0rdent.SecurityGroup]{
+		meta: r.meta, states: securityGroupStates,
+		ownedBy: "owner_kind", ownedValue: string(k0rdent.SecurityGroupOwnerKindVpc),
+		reader: func(t clusterTarget, at securityGroupModel) stateRead[k0rdent.SecurityGroup] {
+			return r.reader(t, at.ID.ValueString())
+		},
+		read: func(ctx context.Context, t clusterTarget, at, prior securityGroupModel) (securityGroupModel, bool, diag.Diagnostics) {
+			return r.read(ctx, t, at.ID.ValueString(), prior)
+		},
+		refused: func(ctx context.Context, t clusterTarget, at securityGroupModel, diags *diag.Diagnostics) {
+			r.nameTheHolders(ctx, t, at.ID.ValueString(), diags)
+		},
 	}
-	if len(r.meta.vpcBindings.leftHolding(target, id)) > 0 {
-		send = releasedByLeftVPCs(r.meta, target, id, send)
-	}
-	// The delete is waited out rather than assumed: a group at `deleting`
-	// still holds its name, so returning early would let a replacement in the
-	// same apply hit a 409 on a name Terraform believes is free.
-	if securityGroupStates.destroy(ctx, r.meta.Wait, send, r.reader(target, id), &resp.Diagnostics) == deleteRefused {
-		r.nameTheHolders(ctx, target, id, &resp.Diagnostics)
-	}
+}
+
+func (m securityGroupModel) scoped() scopedFields {
+	return scopedFields{m.Region, m.Project, m.ID.ValueString(), m.uid, m.State, m.Timeouts}
 }
 
 // nameTheHolders turns "in use" into a list of what is using it.
@@ -682,24 +626,13 @@ func (r *securityGroupResource) IdentitySchema(_ context.Context, _ resource.Ide
 }
 
 func (r *securityGroupResource) read(ctx context.Context, target clusterTarget, id string, prior securityGroupModel) (securityGroupModel, bool, diag.Diagnostics) {
-	var diags diag.Diagnostics
-
-	got, err := r.meta.Client.GetSecurityGroupWithResponse(ctx, target.region, target.project, id)
-	if err != nil {
-		addAPIError(&diags, "read the security group", nil, nil, err)
+	got, diags := readObject(ctx, "security group", r.reader(target, id))
+	if got == nil {
 		return securityGroupModel{}, false, diags
 	}
-	if isNotFound(got.HTTPResponse, got.Body) {
-		return securityGroupModel{}, false, diags
-	}
-	if got.JSON200 == nil {
-		addAPIError(&diags, "read the security group", got.HTTPResponse, got.Body, nil)
-		return securityGroupModel{}, false, diags
-	}
-
-	out, d := securityGroupStateFrom(ctx, *got.JSON200, prior, r.meta.defaultTags())
+	out, d := securityGroupStateFrom(ctx, *got, prior, r.meta.defaultTags())
 	diags.Append(d...)
-	out.uid = uidOf(got.JSON200.Uid)
+	out.uid = uidOf(got.Uid)
 	return out, true, diags
 }
 

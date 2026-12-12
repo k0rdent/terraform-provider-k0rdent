@@ -4,7 +4,6 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
@@ -153,7 +152,7 @@ func (r *vpcSecurityGroupsResource) Schema(ctx context.Context, _ resource.Schem
 				MarkdownDescription: "Id of the VPC to bind. This is also the id this resource is " +
 					"imported by, because a VPC has exactly one binding.",
 				PlanModifiers: []planmodifier.String{stringplanmodifier.RequiresReplace()},
-				Validators:    []validator.String{urlSafeIdentifier{}},
+				Validators:    []validator.String{urlSafeIdentifier},
 			},
 			// A List and not a Set, and this is the one place in the provider
 			// where order is enforcement rather than presentation: the contract
@@ -182,7 +181,7 @@ func (r *vpcSecurityGroupsResource) Schema(ctx context.Context, _ resource.Schem
 				MarkdownDescription: "What the platform reports as attached after the write. This " +
 					"differs from `security_groups` when the list sent was empty, because the " +
 					"default group is then reported here explicitly.",
-				PlanModifiers: []planmodifier.List{attachedGroups{}},
+				PlanModifiers: []planmodifier.List{attachedGroups{"Planned as `security_groups` when that names any group."}},
 			},
 			"state": schema.StringAttribute{
 				Computed: true,
@@ -233,20 +232,17 @@ func refuseEmptyBinding(diags *diag.Diagnostics, vpc string) {
 		fmt.Sprintf("%q has no default security group to fall back to. %s An empty `security_groups` "+
 			"asks for the default group back, so the platform would refuse this write. List at least one "+
 			"security group to attach. Nothing was sent: the plan was refused.\n\n"+
-			"If you ran `terraform destroy`: Terraform plans a refresh before every destroy as if "+
-			"applying, and this refusal stops that plan. Run `terraform destroy -refresh=false` to "+
-			"destroy from state as it is.", vpc, noDefaultGroupWhy),
+			"%s", vpc, noDefaultGroupWhy, destroyRefreshFalse),
 	)
 }
 
 // scopedDefaultGroup looks up the default group of the VPC an object of this
 // resource names, when its vpc, region and project are all known.
 func (r *vpcSecurityGroupsResource) scopedDefaultGroup(ctx context.Context, vpc, region, project types.String) defaultGroupState {
-	if _, ok := known(vpc); !ok || region.IsUnknown() || project.IsUnknown() {
+	if _, ok := known(vpc); !ok {
 		return defaultGroupUnknown
 	}
-	var diags diag.Diagnostics
-	target, ok := resolveScope(r.meta, region, project, &diags)
+	target, ok := knownTarget(r.meta, region, project)
 	if !ok {
 		return defaultGroupUnknown
 	}
@@ -394,13 +390,7 @@ func (r *vpcSecurityGroupsResource) Create(ctx context.Context, req resource.Cre
 		return
 	}
 
-	// The framework always hands a write its private state. Only a test
-	// calling this directly passes none, and then no token is kept.
-	var private privateSetter
-	if resp.Private != nil {
-		private = resp.Private
-	}
-	state, diags := r.apply(ctx, plan, &resp.State, private)
+	state, diags := r.apply(ctx, plan, &resp.State, resp.Private)
 	resp.Diagnostics.Append(diags...)
 	if resp.Diagnostics.HasError() {
 		return
@@ -426,13 +416,7 @@ func (r *vpcSecurityGroupsResource) Update(ctx context.Context, req resource.Upd
 		return
 	}
 
-	// The framework always hands a write its private state. Only a test
-	// calling this directly passes none, and then no token is kept.
-	var private privateSetter
-	if resp.Private != nil {
-		private = resp.Private
-	}
-	state, diags := r.apply(ctx, plan, &resp.State, private)
+	state, diags := r.apply(ctx, plan, &resp.State, resp.Private)
 	resp.Diagnostics.Append(diags...)
 	if resp.Diagnostics.HasError() {
 		return
@@ -452,7 +436,7 @@ func (r *vpcSecurityGroupsResource) Update(ctx context.Context, req resource.Upd
 //
 // private is where the write's token goes, so this instance's own destroy can
 // tell the write it finds in the ledger is its own. See bindingWriteKey.
-func (r *vpcSecurityGroupsResource) apply(ctx context.Context, plan vpcSecurityGroupsModel, dst *tfsdk.State, private privateSetter) (vpcSecurityGroupsModel, diag.Diagnostics) {
+func (r *vpcSecurityGroupsResource) apply(ctx context.Context, plan vpcSecurityGroupsModel, dst *tfsdk.State, private privateWriter) (vpcSecurityGroupsModel, diag.Diagnostics) {
 	var diags diag.Diagnostics
 
 	target, ok := resolveScope(r.meta, plan.Region, plan.Project, &diags)
@@ -501,11 +485,7 @@ func (r *vpcSecurityGroupsResource) apply(ctx context.Context, plan vpcSecurityG
 		return vpcSecurityGroupsModel{}, diags
 	}
 	if err != nil || set.JSON202 == nil {
-		var respBody []byte
-		var httpResp *http.Response
-		if set != nil {
-			respBody, httpResp = set.Body, set.HTTPResponse
-		}
+		httpResp, respBody := set.HTTPResult()
 		if err == nil && addMissingVPCError(&diags, "attach the security groups to the VPC", target,
 			httpResp, respBody, vpc, "") {
 			return vpcSecurityGroupsModel{}, diags
@@ -567,33 +547,19 @@ func (r *vpcSecurityGroupsResource) apply(ctx context.Context, plan vpcSecurityG
 	return out, diags
 }
 
+// Read drops a binding whose VPC is gone: its owner was destroyed, and the
+// binding went with it.
 func (r *vpcSecurityGroupsResource) Read(ctx context.Context, req resource.ReadRequest, resp *resource.ReadResponse) {
-	defer syncIdentity(ctx, r.meta, resp.Identity, &resp.Diagnostics, &resp.State, &req.State)
-	var prior vpcSecurityGroupsModel
-	resp.Diagnostics.Append(req.State.Get(ctx, &prior)...)
-	if resp.Diagnostics.HasError() {
-		return
-	}
-	target, ok := resolveScope(r.meta, prior.Region, prior.Project, &resp.Diagnostics)
-	if !ok {
-		return
-	}
+	scopedOps[vpcSecurityGroupsModel, k0rdent.VPC]{
+		meta: r.meta, states: vpcStates,
+		read: func(ctx context.Context, t clusterTarget, at, prior vpcSecurityGroupsModel) (vpcSecurityGroupsModel, bool, diag.Diagnostics) {
+			return r.read(ctx, t, at.VPC.ValueString(), prior)
+		},
+	}.Read(ctx, req, resp)
+}
 
-	state, found, diags := r.read(ctx, target, prior.VPC.ValueString(), prior)
-	resp.Diagnostics.Append(diags...)
-	if resp.Diagnostics.HasError() {
-		return
-	}
-	if !found {
-		// The VPC is gone, which means its owner was destroyed. The binding
-		// went with it and there is nothing to reconcile.
-		resp.State.RemoveResource(ctx)
-		return
-	}
-	if !refreshedOwnObject(ctx, req.Private, resp, "VPC", prior.VPC.ValueString(), state.uid) {
-		return
-	}
-	resp.Diagnostics.Append(resp.State.Set(ctx, &state)...)
+func (m vpcSecurityGroupsModel) scoped() scopedFields {
+	return scopedFields{m.Region, m.Project, m.VPC.ValueString(), m.uid, m.State, m.Timeouts}
 }
 
 // Delete hands the VPC back to its default group, if the binding is still the
@@ -669,11 +635,7 @@ func (r *vpcSecurityGroupsResource) Delete(ctx context.Context, req resource.Del
 	if resp.Diagnostics.HasError() {
 		return
 	}
-	own, diags := bindingToken(ctx, req.Private)
-	resp.Diagnostics.Append(diags...)
-	if resp.Diagnostics.HasError() {
-		return
-	}
+	own := bindingToken(ctx, req.Private)
 	verdict := destroyVerdict(live, lastRead, r.meta.vpcBindings.newerThan(target, vpc, own))
 	if verdict != bindingOurs {
 		// A VPC on nothing but its own default is where clearing would have
@@ -851,17 +813,7 @@ type bindingWrite struct {
 // bindingWriteKey is the private state key for the token of the instance's
 // last write. Private state follows the instance through refreshes, and a
 // replacement's new instance starts without it, which is the whole point.
-const bindingWriteKey = "binding_write"
-
-// privateSetter is the part of the framework's private state a write uses.
-type privateSetter interface {
-	SetKey(ctx context.Context, key string, value []byte) diag.Diagnostics
-}
-
-// privateGetter is the part a destroy uses.
-type privateGetter interface {
-	GetKey(ctx context.Context, key string) ([]byte, diag.Diagnostics)
-}
+var bindingWriteKey = privateKey[string]{"binding_write", "the binding write"}
 
 func newBindingToken() string {
 	b := make([]byte, 16)
@@ -869,34 +821,15 @@ func newBindingToken() string {
 	return hex.EncodeToString(b)
 }
 
-func setBindingToken(ctx context.Context, private privateSetter, token string) diag.Diagnostics {
-	if private == nil {
-		return nil
-	}
-	value, err := json.Marshal(token)
-	if err != nil {
-		var diags diag.Diagnostics
-		diags.AddError("Could not record the binding write", err.Error())
-		return diags
-	}
-	return private.SetKey(ctx, bindingWriteKey, value)
+func setBindingToken(ctx context.Context, private privateWriter, token string) diag.Diagnostics {
+	return bindingWriteKey.set(ctx, private, token)
 }
 
 // bindingToken is the token of this instance's last write, or "" when it has
 // none, as a state written before tokens existed doesn't.
-func bindingToken(ctx context.Context, private privateGetter) (string, diag.Diagnostics) {
-	// GetKey answers nothing for a nil private state, which only a test
-	// calling Delete directly passes.
-	value, diags := private.GetKey(ctx, bindingWriteKey)
-	if diags.HasError() || len(value) == 0 {
-		return "", diags
-	}
-	var token string
-	if err := json.Unmarshal(value, &token); err != nil {
-		// Not this resource's to read, so not its own write either.
-		return "", diags
-	}
-	return token, diags
+func bindingToken(ctx context.Context, private privateState) string {
+	token, _ := bindingWriteKey.get(ctx, private)
+	return token
 }
 
 // hold takes the VPC for one read-then-write or write-then-record, and returns
@@ -969,22 +902,12 @@ func (r *vpcSecurityGroupsResource) IdentitySchema(_ context.Context, _ resource
 }
 
 func (r *vpcSecurityGroupsResource) read(ctx context.Context, target clusterTarget, vpc string, prior vpcSecurityGroupsModel) (vpcSecurityGroupsModel, bool, diag.Diagnostics) {
-	var diags diag.Diagnostics
-
-	got, err := r.meta.Client.GetVPCWithResponse(ctx, target.region, target.project, vpc)
-	if err != nil {
-		addAPIError(&diags, "read the VPC", nil, nil, err)
-		return vpcSecurityGroupsModel{}, false, diags
-	}
-	if isNotFound(got.HTTPResponse, got.Body) {
-		return vpcSecurityGroupsModel{}, false, diags
-	}
-	if got.JSON200 == nil {
-		addAPIError(&diags, "read the VPC", got.HTTPResponse, got.Body, nil)
+	got, diags := readObject(ctx, "VPC", vpcReader(r.meta, target, vpc))
+	if got == nil {
 		return vpcSecurityGroupsModel{}, false, diags
 	}
 
-	attached, d := types.ListValueFrom(ctx, types.StringType, got.JSON200.SecurityGroups)
+	attached, d := types.ListValueFrom(ctx, types.StringType, got.SecurityGroups)
 	diags.Append(d...)
 
 	out := vpcSecurityGroupsModel{
@@ -995,8 +918,8 @@ func (r *vpcSecurityGroupsResource) read(ctx context.Context, target clusterTarg
 		Attached: attached,
 		State:    types.StringNull(),
 	}
-	if got.JSON200.State != nil {
-		out.State = types.StringValue(string(*got.JSON200.State))
+	if got.State != nil {
+		out.State = types.StringValue(string(*got.State))
 	}
 
 	// The binding is compared against what the platform reports, so a change
@@ -1014,8 +937,8 @@ func (r *vpcSecurityGroupsResource) read(ctx context.Context, target clusterTarg
 		// that plan clean. One that names the default group outright plans
 		// an update that sends the same group again.
 		out.SecurityGroups = attached
-		if len(got.JSON200.SecurityGroups) > 0 {
-			defaults, d := r.allDefaultGroups(ctx, target, got.JSON200.SecurityGroups)
+		if len(got.SecurityGroups) > 0 {
+			defaults, d := r.allDefaultGroups(ctx, target, got.SecurityGroups)
 			diags.Append(d...)
 			if defaults {
 				out.SecurityGroups = types.ListValueMust(types.StringType, []attr.Value{})
@@ -1023,7 +946,7 @@ func (r *vpcSecurityGroupsResource) read(ctx context.Context, target clusterTarg
 		}
 	case len(prior.SecurityGroups.Elements()) == 0:
 		out.SecurityGroups = prior.SecurityGroups
-		defaults, d := r.allDefaultGroups(ctx, target, got.JSON200.SecurityGroups)
+		defaults, d := r.allDefaultGroups(ctx, target, got.SecurityGroups)
 		diags.Append(d...)
 		if !defaults {
 			out.SecurityGroups = attached
@@ -1032,7 +955,7 @@ func (r *vpcSecurityGroupsResource) read(ctx context.Context, target clusterTarg
 		out.SecurityGroups = attached
 	}
 
-	out.uid = uidOf(got.JSON200.Uid)
+	out.uid = uidOf(got.Uid)
 	return out, true, diags
 }
 

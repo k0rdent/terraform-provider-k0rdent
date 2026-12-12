@@ -46,9 +46,8 @@ import (
 // refuse changes Terraform makes in place. Region and project are decided in
 // ModifyPlan itself (scope.go).
 //
-// A resource opts in through guardReplacements, which owns the attribute, its
-// documentation, the refusal and the value in state. See
-// replace_guard_resource.go.
+// A resource is guarded by declaring the attribute and taking the shared steps
+// in replace_guard_resource.go.
 
 // allowReplaceAttribute is the opt-in's name on every guarded resource.
 const allowReplaceAttribute = "allow_replace"
@@ -219,35 +218,6 @@ func ReplacingAttributes(s schema.Schema) []string {
 	return out
 }
 
-// UnguardableReplacements lists replacement modifiers the guard cannot reach:
-// ones inside a list, set or map of nested objects, whose paths depend on the
-// elements. None exists today, and TestNoReplacementTheGuardCannotReach keeps it
-// that way.
-func UnguardableReplacements(s schema.Schema) []string {
-	var out []string
-	var walk func(attrs map[string]schema.Attribute, parent string, inCollection bool)
-	walk = func(attrs map[string]schema.Attribute, parent string, inCollection bool) {
-		for name, a := range attrs {
-			if inCollection && len(replacementModifiers(a)) > 0 {
-				out = append(out, parent+name)
-			}
-			switch n := a.(type) {
-			case schema.SingleNestedAttribute:
-				walk(n.Attributes, parent+name+".", inCollection)
-			case schema.ListNestedAttribute:
-				walk(n.NestedObject.Attributes, parent+name+".", true)
-			case schema.SetNestedAttribute:
-				walk(n.NestedObject.Attributes, parent+name+".", true)
-			case schema.MapNestedAttribute:
-				walk(n.NestedObject.Attributes, parent+name+".", true)
-			}
-		}
-	}
-	walk(s.Attributes, "", false)
-	slices.Sort(out)
-	return out
-}
-
 // replacementModifiers returns an attribute's RequiresReplace modifiers, typed
 // as whatever modifier kind the attribute takes.
 func replacementModifiers(a schema.Attribute) []any {
@@ -406,12 +376,16 @@ func refuseReplacement(diags *diag.Diagnostics, p path.Path, from, to attr.Value
 			"The plan is refused rather than making the replacement silently. To replace the %s "+
 			"on purpose, add `%s = true` to this resource and plan again. To keep it, put `%s` back "+
 			"to its current value.\n\n"+
-			"If you ran `terraform destroy`: Terraform plans a refresh before every destroy as if "+
-			"applying, and this refusal stops that plan. Run `terraform destroy -refresh=false` to "+
-			"destroy from state as it is.",
+			"%s",
 			changed, what.noun, what.loses,
-			what.noun, allowReplaceAttribute, name))
+			what.noun, allowReplaceAttribute, name, destroyRefreshFalse))
 }
+
+// destroyRefreshFalse is the way past a plan-time refusal that stops
+// `terraform destroy`, which plans a refresh first.
+const destroyRefreshFalse = "If you ran `terraform destroy`: Terraform plans a refresh before every destroy as if " +
+	"applying, and this refusal stops that plan. Run `terraform destroy -refresh=false` to " +
+	"destroy from state as it is."
 
 func describeValue(v attr.Value) string {
 	switch {

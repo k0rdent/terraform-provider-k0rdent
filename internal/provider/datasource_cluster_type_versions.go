@@ -3,7 +3,6 @@ package provider
 import (
 	"context"
 	"fmt"
-	"net/http"
 	"sort"
 	"time"
 
@@ -84,12 +83,12 @@ func (d *clusterTypeVersionsDataSource) Schema(_ context.Context, _ datasource.S
 			"cluster_type": schema.StringAttribute{
 				Required:            true,
 				MarkdownDescription: "ClusterType slug whose history to read.",
-				Validators:          []validator.String{urlSafeIdentifier{}},
+				Validators:          []validator.String{urlSafeIdentifier},
 			},
 			"region": schema.StringAttribute{
 				Optional:            true,
 				MarkdownDescription: "Region to read. Defaults to the provider's `region`.",
-				Validators:          []validator.String{urlSafeIdentifier{}},
+				Validators:          []validator.String{urlSafeIdentifier},
 			},
 			"status": schema.StringAttribute{
 				Optional: true,
@@ -192,11 +191,7 @@ func (d *clusterTypeVersionsDataSource) Read(ctx context.Context, req datasource
 	// whole history and a paging loop would be inventing a parameter.
 	got, err := d.meta.Client.ListClusterTypeVersionsWithResponse(ctx, region, clusterType, &params)
 	if err != nil || got.JSON200 == nil {
-		var body []byte
-		var httpResp *http.Response
-		if got != nil {
-			body, httpResp = got.Body, got.HTTPResponse
-		}
+		httpResp, body := got.HTTPResult()
 		addAPIError(&resp.Diagnostics, "list the cluster type's versions", httpResp, body, err)
 		return
 	}
@@ -256,11 +251,7 @@ func (d *clusterTypeVersionsDataSource) Read(ctx context.Context, req datasource
 func (m *Meta) readVersion(ctx context.Context, region, clusterType string, versionID openapi_types.UUID, diags *diag.Diagnostics) (k0rdent.ClusterType, bool) {
 	got, err := m.Client.GetClusterTypeVersionWithResponse(ctx, region, clusterType, versionID)
 	if err != nil || got.JSON200 == nil {
-		var body []byte
-		var httpResp *http.Response
-		if got != nil {
-			body, httpResp = got.Body, got.HTTPResponse
-		}
+		httpResp, body := got.HTTPResult()
 		addAPIError(diags, "read that version of the cluster type", httpResp, body, err)
 		return k0rdent.ClusterType{}, false
 	}
@@ -339,18 +330,18 @@ func (d *clusterTypeVersionDataSource) Schema(_ context.Context, _ datasource.Sc
 			"cluster_type": schema.StringAttribute{
 				Required:            true,
 				MarkdownDescription: "The ClusterType's id, its slug in the region's catalog.",
-				Validators:          []validator.String{urlSafeIdentifier{}},
+				Validators:          []validator.String{urlSafeIdentifier},
 			},
 			"version_id": schema.StringAttribute{
 				Required: true,
 				MarkdownDescription: "UUID of the version to read, from `" +
 					ResourceName(clusterTypeVersionsDataSourceSuffix) + "`.",
-				Validators: []validator.String{versionID{}},
+				Validators: []validator.String{versionIDCheck},
 			},
 			"region": schema.StringAttribute{
 				Optional:            true,
 				MarkdownDescription: "Region to read. Defaults to the provider's `region`.",
-				Validators:          []validator.String{urlSafeIdentifier{}},
+				Validators:          []validator.String{urlSafeIdentifier},
 			},
 			"display_name": schema.StringAttribute{Computed: true, MarkdownDescription: "Human-readable name, for display only."},
 			"description":  schema.StringAttribute{Computed: true, MarkdownDescription: "Free-form text describing it, for people to read, when one was set."},

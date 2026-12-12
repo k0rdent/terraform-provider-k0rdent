@@ -102,11 +102,7 @@ func upgradePath(versions []k0rdent.ClusterTypeVersion, boundID, targetID string
 func (m *Meta) listVersions(ctx context.Context, region, typeID string, diags *diag.Diagnostics) ([]k0rdent.ClusterTypeVersion, bool) {
 	got, err := m.Client.ListClusterTypeVersionsWithResponse(ctx, region, typeID, nil)
 	if err != nil || got.JSON200 == nil {
-		var body []byte
-		var httpResp *http.Response
-		if got != nil {
-			body, httpResp = got.Body, got.HTTPResponse
-		}
+		httpResp, body := got.HTTPResult()
 		addAPIError(diags, "list the cluster type's versions", httpResp, body, err)
 		return nil, false
 	}

@@ -2,7 +2,6 @@ package provider
 
 import (
 	"context"
-	"net/http"
 	"time"
 
 	"github.com/hashicorp/terraform-plugin-framework/datasource"
@@ -126,7 +125,7 @@ func (d *clusterDataSource) Schema(_ context.Context, _ datasource.SchemaRequest
 			"id": schema.StringAttribute{
 				Required:            true,
 				MarkdownDescription: "The cluster's name, which is its id.",
-				Validators:          []validator.String{urlSafeIdentifier{}},
+				Validators:          []validator.String{urlSafeIdentifier},
 			},
 			"uid":     uidDataSourceAttribute("cluster"),
 			"region":  dataSourceRegionAttribute(),
@@ -336,11 +335,7 @@ func (d *clusterDataSource) Read(ctx context.Context, req datasource.ReadRequest
 		// Without it the operation carries no progress.
 		&k0rdent.GetClusterParams{IncludeStages: &includeStages})
 	if err != nil || got.JSON200 == nil {
-		var body []byte
-		var httpResp *http.Response
-		if got != nil {
-			body, httpResp = got.Body, got.HTTPResponse
-		}
+		httpResp, body := got.HTTPResult()
 		addAPIError(&resp.Diagnostics, "read the cluster", httpResp, body, err)
 		return
 	}

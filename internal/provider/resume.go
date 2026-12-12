@@ -287,15 +287,20 @@ func (p resumable[M]) finish(ctx context.Context, req resource.UpdateRequest, re
 	return true
 }
 
+// addressHint is how advice that shows a command asks for the resource's
+// address in place of <address>.
+func addressHint(resourceName string) string {
+	return "replacing <address> with this resource's address, such as " + resourceName + ".example"
+}
+
 // untaintAdvice is the way back to an object whose create stopped waiting: keep
 // it, and wait for it.
 func untaintAdvice(kind, resourceName string) string {
-	return fmt.Sprintf("Next, to wait for this same %s, replacing <address> with this resource's address, "+
-		"such as %s.example:\n\n"+
+	return fmt.Sprintf("Next, to wait for this same %s, %s:\n\n"+
 		"    terraform untaint <address>\n"+
 		"    terraform apply\n\n"+
 		"Don't run `terraform apply` first: Terraform would plan to destroy the %s, cancelling what the "+
-		"platform has built so far, and create it again.", kind, resourceName, kind)
+		"platform has built so far, and create it again.", kind, addressHint(resourceName), kind)
 }
 
 // addCreateStillRunning reports a create whose wait stopped while the platform
@@ -324,8 +329,7 @@ func addCreateStillRunning(diags *diag.Diagnostics, kind, resourceName string, e
 // delete, in configuration rather than by editing state.
 func removedBlockAdvice(kind, resourceName string) string {
 	return fmt.Sprintf("To stop managing the %s until then, without editing state by hand, delete its "+
-		"block from the configuration and add this one, replacing <address> with this resource's "+
-		"address, such as %s.example:\n\n"+
+		"block from the configuration and add this one, %s:\n\n"+
 		"    removed {\n"+
 		"      from = <address>\n"+
 		"      lifecycle {\n"+
@@ -333,7 +337,7 @@ func removedBlockAdvice(kind, resourceName string) string {
 		"      }\n"+
 		"    }\n\n"+
 		"Then `terraform apply`. Terraform forgets the %s and leaves it on the platform, and the plan "+
-		"shows that before anything happens. This needs Terraform 1.7 or later.", kind, resourceName, kind)
+		"shows that before anything happens. This needs Terraform 1.7 or later.", kind, addressHint(resourceName), kind)
 }
 
 // deleteRefusedAdvice opens the advice on a delete the platform ended without

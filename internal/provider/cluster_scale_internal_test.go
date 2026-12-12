@@ -49,6 +49,17 @@ func TestScaleRetriesTheConflictWithNoReason(t *testing.T) {
 	}
 }
 
+// API v1.4 names that window CONFLICT_STATE, and it can take more than one
+// resend to close: each is sent while the cluster reads `active`.
+func TestScaleRetriesARepeatedConflictState(t *testing.T) {
+	server, posts := scaleServer(t, `{"error":{"code":409,"message":"settling","reason":"CONFLICT_STATE"}}`, 2)
+	r := &clusterResource{meta: testClusterMeta(t, server.URL, time.Minute)}
+	diags := r.scaleOnce(context.Background(), heldTestCluster(r, ""), k0rdent.ClusterScaleRequest{})
+	if diags.HasError() || posts.Load() != 3 {
+		t.Errorf("posts=%d diags=%v", posts.Load(), diags.Errors())
+	}
+}
+
 // A refusal with a reason is the answer, not a window to wait out.
 func TestScaleReportsAQuotaRefusalAtOnce(t *testing.T) {
 	server, posts := scaleServer(t, `{"error":{"code":409,"message":"over quota","reason":"QUOTA_EXCEEDED"}}`, 100)

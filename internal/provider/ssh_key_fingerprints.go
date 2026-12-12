@@ -2,10 +2,8 @@ package provider
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"maps"
-	"reflect"
 	"slices"
 	"strings"
 
@@ -32,9 +30,9 @@ import (
 // sshKeysUncheckedKey holds, by username, why the last refresh couldn't read
 // that user's fingerprints, and sshKeysRevokedKey the users with a key whose
 // credential the platform has revoked or is revoking.
-const (
-	sshKeysUncheckedKey = "ssh_keys_unchecked"
-	sshKeysRevokedKey   = "ssh_keys_revoked"
+var (
+	sshKeysUncheckedKey = privateKey[map[string]string]{"ssh_keys_unchecked", "the unchecked SSH keys"}
+	sshKeysRevokedKey   = privateKey[[]string]{"ssh_keys_revoked", "the revoked SSH keys"}
 )
 
 // holdPlatformFingerprints reads each user's keys as the platform holds them:
@@ -46,7 +44,7 @@ func holdPlatformFingerprints(ctx context.Context, meta *Meta, private interface
 	privateState
 	privateWriter
 }, access types.Set, imported bool) diag.Diagnostics {
-	if v := reflect.ValueOf(private); !v.IsValid() || (v.Kind() == reflect.Pointer && v.IsNil()) ||
+	if absent(private) ||
 		meta == nil || meta.Client == nil || access.IsNull() || access.IsUnknown() {
 		return nil
 	}
@@ -83,12 +81,8 @@ func holdPlatformFingerprints(ctx context.Context, meta *Meta, private interface
 	slices.Sort(revoked)
 	var diags diag.Diagnostics
 	diags.Append(saveFingerprints(ctx, private, held)...)
-	if b, err := json.Marshal(unchecked); err == nil {
-		diags.Append(private.SetKey(ctx, sshKeysUncheckedKey, b)...)
-	}
-	if b, err := json.Marshal(revoked); err == nil {
-		diags.Append(private.SetKey(ctx, sshKeysRevokedKey, b)...)
-	}
+	diags.Append(sshKeysUncheckedKey.set(ctx, private, unchecked)...)
+	diags.Append(sshKeysRevokedKey.set(ctx, private, revoked)...)
 	if imported && len(unchecked) > 0 {
 		diags.AddWarning("The SSH keys can't be checked",
 			fmt.Sprintf("The platform answers the keys of %s only as references, and the provider couldn't "+
@@ -163,27 +157,13 @@ func warnRevokedKeys(diags *diag.Diagnostics, users []string) {
 
 // loadRevoked is sshKeysRevokedKey's users.
 func loadRevoked(ctx context.Context, private privateState) []string {
-	raw, diags := private.GetKey(ctx, sshKeysRevokedKey)
-	if diags.HasError() || len(raw) == 0 {
-		return nil
-	}
-	var users []string
-	if json.Unmarshal(raw, &users) != nil {
-		return nil
-	}
+	users, _ := sshKeysRevokedKey.get(ctx, private)
 	return users
 }
 
 // loadUnchecked is sshKeysUncheckedKey's reasons by username.
 func loadUnchecked(ctx context.Context, private privateState) map[string]string {
-	raw, diags := private.GetKey(ctx, sshKeysUncheckedKey)
-	if diags.HasError() || len(raw) == 0 {
-		return nil
-	}
-	var why map[string]string
-	if json.Unmarshal(raw, &why) != nil {
-		return nil
-	}
+	why, _ := sshKeysUncheckedKey.get(ctx, private)
 	return why
 }
 
@@ -197,7 +177,7 @@ func describeUnchecked(why map[string]string) string {
 
 // sshKeysBlockedKey holds, from a plan to its apply, why the configured keys
 // of some users couldn't be checked: the apply stops on it.
-const sshKeysBlockedKey = "ssh_keys_blocked"
+var sshKeysBlockedKey = privateKey[string]{"ssh_keys_blocked", "why the SSH keys can't be checked"}
 
 // keysNeedRole is how an account gets to read a key's fingerprint. The
 // platform applies `credentials-admin` only at platform or project scope
@@ -273,21 +253,14 @@ func planUncheckedKeys(ctx context.Context, resp *resource.ModifyPlanResponse, u
 		return
 	}
 	resp.Diagnostics.Append(resp.Plan.SetAttribute(ctx, path.Root("ssh_access"), marked)...)
-	// Private state holds JSON, so the message goes in as a JSON string.
-	if b, err := json.Marshal(text); err == nil {
-		resp.Diagnostics.Append(resp.Private.SetKey(ctx, sshKeysBlockedKey, b)...)
-	}
+	resp.Diagnostics.Append(sshKeysBlockedKey.set(ctx, resp.Private, text)...)
 }
 
 // refuseUncheckedKeys stops an apply whose plan couldn't check the configured
 // keys, before anything is sent, and reports whether it did.
 func refuseUncheckedKeys(ctx context.Context, private privateState, diags *diag.Diagnostics) bool {
-	if v := reflect.ValueOf(private); !v.IsValid() || (v.Kind() == reflect.Pointer && v.IsNil()) {
-		return false
-	}
-	raw, d := private.GetKey(ctx, sshKeysBlockedKey)
-	var text string
-	if d.HasError() || len(raw) == 0 || json.Unmarshal(raw, &text) != nil || text == "" {
+	text, _ := sshKeysBlockedKey.get(ctx, private)
+	if text == "" {
 		return false
 	}
 	diags.AddError("The SSH keys can't be checked", text)

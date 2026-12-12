@@ -349,16 +349,15 @@ func TestAGroupCreateHoldsTheFingerprintsOfTheKeysItSent(t *testing.T) {
 func TestAChangedWriteOnlyKeyIsRefusedAsAReplacement(t *testing.T) {
 	for _, rc := range []struct {
 		name string
-		r    guardable
-		what tenantState
+		r    resource.ResourceWithModifyPlan
 		base map[string]tftypes.Value
 	}{
-		{"cluster", &clusterResource{meta: testClusterMeta(t, "https://unused.invalid", time.Minute)}, clusterTenantState, existingCluster(nil)},
-		{"instance group", &instanceGroupResource{meta: testClusterMeta(t, "https://unused.invalid", time.Minute)}, instanceGroupTenantState, opsGroup("active")},
+		{"cluster", &clusterResource{meta: testClusterMeta(t, "https://unused.invalid", time.Minute)}, existingCluster(nil)},
+		{"instance group", &instanceGroupResource{meta: testClusterMeta(t, "https://unused.invalid", time.Minute)}, opsGroup("active")},
 	} {
 		for key, refused := range map[string]bool{keyA: false, keyB: true} {
 			t.Run(fmt.Sprintf("%s/refused %v", rc.name, refused), func(t *testing.T) {
-				r := guardedModifier(t, rc.r, rc.what)
+				r := rc.r
 				stateRaw, s := testValue(t, r, with(rc.base, map[string]tftypes.Value{"ssh_access": woUsers()}))
 				configRaw, _ := testValue(t, r, with(rc.base, map[string]tftypes.Value{"ssh_access": woUsers(), "ssh_public_keys_wo": woKeys(key)}))
 				plan := tfsdk.Plan{Raw: stateRaw, Schema: s.Schema}

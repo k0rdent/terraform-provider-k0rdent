@@ -101,19 +101,19 @@ func (a *clusterCancelOperationAction) Schema(ctx context.Context, _ action.Sche
 				Required: true,
 				MarkdownDescription: "The cluster whose operation to cancel, such as a `" +
 					ResourceName(clusterResourceSuffix) + "` resource's `id`.",
-				Validators: []validator.String{urlSafeIdentifier{}},
+				Validators: []validator.String{urlSafeIdentifier},
 			},
 			// A cluster can be created outside the provider's scope, so the
 			// cancel has to reach it there too, as the kubeconfig does.
 			"region": schema.StringAttribute{
 				Optional:            true,
 				MarkdownDescription: "Region the cluster is in. Defaults to the provider's `region`.",
-				Validators:          []validator.String{urlSafeIdentifier{}},
+				Validators:          []validator.String{urlSafeIdentifier},
 			},
 			"project": schema.StringAttribute{
 				Optional:            true,
 				MarkdownDescription: "Project the cluster is in. Defaults to the provider's `project`.",
-				Validators:          []validator.String{urlSafeIdentifier{}},
+				Validators:          []validator.String{urlSafeIdentifier},
 			},
 			"execution_id": schema.StringAttribute{
 				Optional: true,
@@ -149,16 +149,10 @@ func (a *clusterCancelOperationAction) ModifyPlan(ctx context.Context, req actio
 	if resp.Diagnostics.HasError() {
 		return
 	}
-	for _, v := range []types.String{data.ClusterID, data.Region, data.Project, data.ExecutionID} {
-		if v.IsUnknown() {
-			return
-		}
-	}
-	if data.ClusterID.IsNull() {
+	if data.ClusterID.IsNull() || data.ClusterID.IsUnknown() || data.ExecutionID.IsUnknown() {
 		return
 	}
-	var scope diag.Diagnostics
-	target, ok := resolveScope(a.meta, data.Region, data.Project, &scope)
+	target, ok := knownTarget(a.meta, data.Region, data.Project)
 	if !ok {
 		return // the invoke reports it
 	}

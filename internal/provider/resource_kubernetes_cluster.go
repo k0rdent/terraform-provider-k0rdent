@@ -50,7 +50,7 @@ var (
 const clusterResourceSuffix = "kubernetes_cluster"
 
 func newClusterResource() resource.Resource {
-	return guardReplacements(&clusterResource{}, clusterTenantState)
+	return &clusterResource{}
 }
 
 type clusterResource struct {
@@ -94,6 +94,7 @@ type clusterModel struct {
 	CreateToken         types.String   `tfsdk:"create_token"`
 	AdoptOnly           types.Bool     `tfsdk:"adopt_only"`
 	Timeouts            timeouts.Value `tfsdk:"timeouts"`
+	AllowReplace        types.Bool     `tfsdk:"allow_replace"`
 
 	// uid is the platform's uid for the cluster read, which own_object.go
 	// keeps in private state. UID is the same value as an attribute.
@@ -249,7 +250,7 @@ func (r *clusterResource) Schema(ctx context.Context, _ resource.SchemaRequest, 
 					knownGap("A tenant can't read the hardware or the image behind a ClusterType's machine types, "+
 						"so choosing a ClusterType for its hardware means writing one an operator named."),
 				PlanModifiers: []planmodifier.String{clusterTypeVersionGuard()},
-				Validators:    []validator.String{clusterTypeRefForm{}, clusterTypeVersionRef{}},
+				Validators:    []validator.String{clusterTypeRefForm, clusterTypeVersionRef},
 			},
 			"cluster_type_resolved": schema.StringAttribute{
 				Computed: true,
@@ -289,7 +290,7 @@ func (r *clusterResource) Schema(ctx context.Context, _ resource.SchemaRequest, 
 				ElementType: types.StringType,
 				MarkdownDescription: "User-defined labels. Terraform owns the whole map, and the next apply " +
 					"removes a tag set another way. An apply with `adopt_only = true` keeps the platform's tags. Mutable.",
-				Validators: []validator.Map{reservedTagKey{}},
+				Validators: []validator.Map{reservedTags},
 			},
 			tagsAllAttribute: tagsAllSchemaAttribute(""),
 			// Optional+Computed. A pool this map does not name is not drift-checked,
@@ -387,7 +388,7 @@ func (r *clusterResource) Schema(ctx context.Context, _ resource.SchemaRequest, 
 					"on such a cluster's nodes, set `allow_replace = true`, run `terraform apply -replace`, then " +
 					"remove `allow_replace`.",
 				Validators: []validator.Set{setvalidator.SizeAtMost(k0rdent.ClusterCreateRequestSshAccessMaxItems)},
-				PlanModifiers: []planmodifier.Set{setplanmodifier.UseStateForUnknown(), refsByUsername{}, setplanmodifier.RequiresReplaceIf(clusterSSHAccessRequiresReplace,
+				PlanModifiers: []planmodifier.Set{setplanmodifier.UseStateForUnknown(), keepRefsByUsername, setplanmodifier.RequiresReplaceIf(clusterSSHAccessRequiresReplace,
 					"replaced when it changes, unless state has no record of the nodes' users",
 					"replaced when it changes, unless state has no record of the nodes' users")},
 				NestedObject: sshUserNestedObject(),
@@ -400,6 +401,7 @@ func (r *clusterResource) Schema(ctx context.Context, _ resource.SchemaRequest, 
 			onCreateTimeoutAttribute: onCreateTimeoutSchemaAttribute(),
 		},
 	}
+	declareReplacementGuard(&resp.Schema, clusterTenantState)
 }
 
 // clusterSecurityGroupsAttribute is the cluster's own security-group binding.
@@ -479,6 +481,7 @@ func (r *clusterResource) Configure(_ context.Context, req resource.ConfigureReq
 // (plan_known.go).
 func (r *clusterResource) ModifyPlan(ctx context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse) {
 	ctx = withClusterPlanRead(ctx)
+	defer guardPlan(ctx, r, clusterTenantState, req, resp)
 	// Runs on every plan, create included: the resolved scope has to reach state.
 	modifyScopePlan(ctx, r.meta, req, resp)
 	if r.planAdoptOnly(ctx, req, resp) {
@@ -519,7 +522,7 @@ func (r *clusterResource) ModifyPlan(ctx context.Context, req resource.ModifyPla
 	// though nothing in state moved (cluster_token_tag.go).
 	planCreateTokenTag(ctx, req, resp, record)
 	// resp.Plan, not req.Plan: the scope has just been resolved into it.
-	if resp.Plan.Raw.Equal(req.State.Raw) {
+	if sameButOptIn(resp.Plan.Raw, req.State.Raw) {
 		return // no-op
 	}
 	// The total over every pool, the ones the configuration doesn't name
@@ -552,6 +555,7 @@ func (r *clusterResource) planAdoptOnly(ctx context.Context, req resource.Modify
 }
 
 func (r *clusterResource) Create(ctx context.Context, req resource.CreateRequest, resp *resource.CreateResponse) {
+	defer recordOptIn(ctx, req.Plan, &resp.State, &resp.Diagnostics)
 	defer syncIdentity(ctx, r.meta, resp.Identity, &resp.Diagnostics, &resp.State)
 	var plan clusterModel
 	resp.Diagnostics.Append(req.Plan.Get(ctx, &plan)...)
@@ -692,6 +696,7 @@ func clusterCreateBodyForPlan(ctx context.Context, config tfsdk.Config, plan clu
 }
 
 func (r *clusterResource) Read(ctx context.Context, req resource.ReadRequest, resp *resource.ReadResponse) {
+	defer recordOptIn(ctx, req.State, &resp.State, &resp.Diagnostics)
 	defer syncIdentity(ctx, r.meta, resp.Identity, &resp.Diagnostics, &resp.State, &req.State)
 	var prior clusterModel
 	resp.Diagnostics.Append(req.State.Get(ctx, &prior)...)
@@ -772,6 +777,10 @@ func (r *clusterResource) Read(ctx context.Context, req resource.ReadRequest, re
 
 func (r *clusterResource) Update(ctx context.Context, req resource.UpdateRequest, resp *resource.UpdateResponse) {
 	defer syncIdentity(ctx, r.meta, resp.Identity, &resp.Diagnostics, &resp.State)
+	defer recordUpdatedOptIn(ctx, req, resp)
+	if onlyOptIn(req) {
+		return
+	}
 	ctx = trackSent(ctx)
 	defer sentBeforeError(ctx, &resp.Diagnostics)
 	var plan, state clusterModel
@@ -1008,11 +1017,7 @@ func (r *clusterResource) Update(ctx context.Context, req resource.UpdateRequest
 		// workflow. Checking only JSON200 breaks on the async path with a nil
 		// that looks like a malformed body.
 		if err != nil || (updated.JSON200 == nil && updated.JSON202 == nil) {
-			var respBody []byte
-			var httpResp *http.Response
-			if updated != nil {
-				respBody, httpResp = updated.Body, updated.HTTPResponse
-			}
+			httpResp, respBody := updated.HTTPResult()
 			addAPIError(&resp.Diagnostics, "update the cluster", httpResp, respBody, err)
 			return
 		}
@@ -1555,11 +1560,7 @@ func (r *clusterResource) setSecurityGroups(ctx context.Context, h heldCluster, 
 	updated, err := r.meta.Client.UpdateClusterWithResponse(ctx, h.target.region, h.target.project, h.id,
 		k0rdent.ClusterUpdateRequest{SecurityGroups: groups})
 	if err != nil || (updated.JSON200 == nil && updated.JSON202 == nil) {
-		var respBody []byte
-		var httpResp *http.Response
-		if updated != nil {
-			respBody, httpResp = updated.Body, updated.HTTPResponse
-		}
+		httpResp, respBody := updated.HTTPResult()
 		addAPIError(&diags, "change the cluster's security groups", httpResp, respBody, err)
 		return diags
 	}

@@ -146,7 +146,7 @@ func (p *aiProvider) Schema(_ context.Context, _ provider.SchemaRequest, resp *p
 					"network and security group the platform doesn't own, plans an in-place update, and at apply " +
 					"one whose tags come out the same as before sends nothing. A VPC peering plans nothing. The key `" +
 					createTokenTag() + "` is the provider's own and is refused.",
-				Validators: []validator.Map{reservedTagKey{}},
+				Validators: []validator.Map{reservedTags},
 			},
 			"poll_interval": schema.StringAttribute{
 				Optional: true,
