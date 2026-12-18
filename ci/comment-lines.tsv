@@ -82,7 +82,7 @@ internal/acceptance/webhook_subscription_test.go	30
 internal/apiaudit/publicrequests.go	0
 internal/apiaudit/publicrequests_test.go	9
 internal/apiaudit/visibility.go	0
-internal/fakeserver/fakeserver.go	2
+internal/fakeserver/fakeserver.go	3
 internal/fakeserver/fakeserver_test.go	0
 internal/provider/action_cluster_cancel_operation.go	2
 internal/provider/action_cluster_cancel_operation_internal_test.go	4
@@ -345,7 +345,7 @@ internal/repocheck/credentials_test.go	0
 internal/repocheck/doc.go	0
 internal/repocheck/docs_pages_test.go	3
 internal/repocheck/hardcoded_values_test.go	68
-internal/repocheck/hygiene_test.go	7
+internal/repocheck/hygiene_test.go	5
 internal/repocheck/nightly_report_test.go	4
 internal/repocheck/release_checkout_test.go	0
 internal/repocheck/release_platforms_test.go	7
@@ -356,7 +356,7 @@ internal/repocheck/schema_test.go	2
 internal/repocheck/surfaces_test.go	11
 internal/repocheck/testing_matrix_rules_test.go	3
 internal/repocheck/testing_matrix_test.go	17
-internal/repocheck/workflow_actions_test.go	42
+internal/repocheck/workflow_actions_test.go	35
 internal/testmatrix/finish.go	0
 internal/testmatrix/record.go	1
 internal/testmatrix/record_test.go	2
@@ -439,8 +439,8 @@ internal/tools/realapi/main.go	0
 internal/tools/release/artifacts.go	1
 internal/tools/release/artifacts_test.go	0
 internal/tools/release/main.go	0
-internal/tools/release/signingkey.go	13
-internal/tools/release/signingkey_test.go	42
+internal/tools/release/signingkey.go	1
+internal/tools/release/signingkey_test.go	6
 internal/tools/release/tag.go	0
 internal/tools/release/tag_test.go	44
 internal/walkthrough/walkthrough.go	1

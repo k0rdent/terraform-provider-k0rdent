@@ -623,7 +623,8 @@ func attachG1(t *testing.T, r *vpcSecurityGroupsResource, vpc string) diag.Diagn
 	})
 	dst := tfsdk.State{Raw: tftypes.NewValue(raw.Type(), nil), Schema: s.Schema}
 	var diags diag.Diagnostics
-	r.apply(context.Background(), tfsdk.Plan{Raw: raw, Schema: s.Schema}.Get, timeouts.Value.Create, &dst, nil, &diags, nil)
+	r.apply(context.Background(), tfsdk.Plan{Raw: raw, Schema: s.Schema}.Get, timeouts.Value.Create, &dst, nil, &diags,
+		vpcSecurityGroupsApplyOptions{})
 	return diags
 }
 
@@ -763,6 +764,31 @@ func TestADestroyRefusedForNoDefaultGroupLeavesTheGroupsOn(t *testing.T) {
 	}
 	if left := vpcBindingsOf(r.meta).leftHolding(clusterTarget{region: "test", project: "test"}, "g"); strings.Join(left, ",") != "v1" {
 		t.Errorf("g is remembered as left on %v, want [v1]", left)
+	}
+}
+
+func TestBindingDeleteWithUnsettledListReturnsVPCToDefault(t *testing.T) {
+	server := &bindingServer{t: t, groups: []string{"g"}, uid: "00000000-0000-4000-8000-0000000000aa"}
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/security-groups") {
+			w.Header().Set("Content-Type", "application/json")
+			if _, err := w.Write([]byte(`{"securityGroups":[],"totalCount":1}`)); err != nil {
+				t.Errorf("write: %v", err)
+			}
+			return
+		}
+		server.ServeHTTP(w, r)
+	}))
+	defer ts.Close()
+	r := &vpcSecurityGroupsResource{meta: testClusterMeta(t, ts.URL, time.Minute)}
+	stateRaw, s := testValue(t, r, bindingValues("v1", "g"))
+	var resp resource.DeleteResponse
+	r.Delete(context.Background(), resource.DeleteRequest{State: tfsdk.State{Raw: stateRaw, Schema: s.Schema}}, &resp)
+	if resp.Diagnostics.HasError() {
+		t.Fatalf("the destroy failed when the default group list never settled: %v", resp.Diagnostics)
+	}
+	if got := strings.Join(server.holds(), ","); got != "default" {
+		t.Errorf("the VPC holds %q, want its default group after an inconclusive list", got)
 	}
 }
 

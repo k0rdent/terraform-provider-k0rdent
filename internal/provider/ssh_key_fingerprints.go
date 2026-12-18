@@ -83,7 +83,7 @@ func readFingerprints(ctx context.Context, meta *Meta, refs []string) (fps []str
 		got, err := meta.Client.GetProjectCredentialWithResponse(ctx, p[nameRegion], p[nameProject], p["id"])
 		switch {
 		case err != nil:
-			return nil, false, fmt.Sprintf("reading %s failed: %v", ref, err)
+			return nil, false, redactDiagnosticText(fmt.Sprintf("reading %s failed: %v", ref, err))
 		case got.JSON200 == nil:
 			return nil, false, fmt.Sprintf("HTTP %d reading %s", got.StatusCode(), ref)
 		}

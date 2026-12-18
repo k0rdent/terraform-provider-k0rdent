@@ -210,7 +210,7 @@ func readPlanned(ctx context.Context, meta *Meta, plan tfsdk.Plan, kind, suffix 
 	if err != nil {
 		tflog.Debug(ctx, "the plan-time read of the "+kind+" failed", map[string]any{nameError: redactDiagnosticText(err.Error())})
 	}
-	if !ok || state == stateDeleting || state == "deleted" {
+	if !ok || goingAway(state) {
 		return existing{}, false
 	}
 	return existing{kind: kind, resourceName: ResourceName(suffix), target: target, id: id, state: state}, true

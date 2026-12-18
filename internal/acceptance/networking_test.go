@@ -891,6 +891,20 @@ func TestAccNetworking_SubnetWithoutRangesStillChanges(t *testing.T) {
 	})
 }
 
+func TestAccNetworking_SubnetMalformedExcludeRangeFailsThePlan(t *testing.T) {
+	t.Parallel()
+	accTest(t, resource.TestCase{
+		ProtoV6ProviderFactories: protoV6,
+		Steps: []resource.TestStep{{
+			Config: strings.Replace(subnetConfig("acc-bad-range-net", "acc-bad-range"),
+				`"10.0.0.10-10.0.0.20"`, `"10.0.0.300"`, 1),
+			PlanOnly: true,
+			ExpectError: regexp.MustCompile(`(?s)Not an exclude range.*exclude_ranges.*"10\.0\.0\.300".*` +
+				`10\.0\.0\.4.*10\.0\.0\.0/29.*10\.0\.0\.10-10\.0\.0\.20`),
+		}},
+	})
+}
+
 // The contract caps a subnet prefix at /32, so /33 fails the plan, not the apply.
 func TestAccNetworking_SubnetPrefixPastThirtyTwoFailsThePlan(t *testing.T) {
 	t.Parallel()

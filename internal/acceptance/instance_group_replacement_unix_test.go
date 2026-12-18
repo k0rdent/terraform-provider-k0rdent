@@ -12,7 +12,9 @@ import (
 	"net/http/httptest"
 	"net/http/httputil"
 	"net/url"
+	"os"
 	"os/exec"
+	"path/filepath"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -53,12 +55,14 @@ resource %q "test" {
 	old := replacementStoredUID(t, collection+"/"+id, http.StatusOK)
 	write(2, 0, true)
 	mustSay(t, "replacement plan", c.must("plan", "-out=replacement.tfplan"), "1 to add, 0 to change, 1 to destroy")
+	statePath := filepath.Join(c.dir, "terraform.tfstate")
+	beforeApply, err := readInterruptedReplacementState(statePath, "")
+	if err != nil {
+		t.Fatalf("read pre-apply state: %v", err)
+	}
 	gate.armed.Store(true)
-	out, applyErr := c.runWith(c.signalAfter(gate.held, func(cmd *exec.Cmd) {
-		if err := syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL); err != nil {
-			t.Errorf("kill the apply process group: %v", err)
-			gate.release()
-		}
+	out, applyErr := c.runWithCoreFirstInterruption(c.signalAfterCoreFirst(gate.held, func(cmd *exec.Cmd, coreExited <-chan struct{}) {
+		killInterruptedReplacementCoreFirst(t, cmd, coreExited, nil)
 	}), "apply", "-input=false", "-no-color", "replacement.tfplan")
 	var exited *exec.ExitError
 	if !errors.As(applyErr, &exited) {
@@ -68,6 +72,12 @@ resource %q "test" {
 	if !ok || !status.Signaled() || status.Signal() != syscall.SIGKILL {
 		t.Fatalf("apply exit status = %v, want SIGKILL", status)
 	}
+	state, err := readInterruptedReplacementStateWithIO(statePath, "", address, beforeApply.serial, os.ReadFile)
+	if err != nil {
+		t.Fatalf("post-kill Terraform state for %s: %v (%s)", address, err, state.summary)
+	}
+	t.Logf("post-kill assertion serial=%d state=%s", state.serial, state.summary)
+	logInterruptedReplacementStates(t, c.dir)
 	requireNoManagedState(t, c)
 	replacementStoredUID(t, collection+"/"+id, http.StatusNotFound)
 	gate.release()
@@ -145,6 +155,7 @@ func newReplacementAdmissionGate(t *testing.T, collection string) *replacementAd
 		}
 		r = r.Clone(t.Context())
 		r.Body = io.NopCloser(bytes.NewReader(body))
+		t.Logf("replacement admission event=gate.held time=%s collection=%q", interruptedReplacementLogTime(), collection)
 		close(g.held)
 		<-admit
 		reply := httptest.NewRecorder()

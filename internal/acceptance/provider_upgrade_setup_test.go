@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"cmp"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -21,11 +23,14 @@ import (
 	"testing"
 	"time"
 
+	"github.com/hashicorp/hcl/v2"
+	"github.com/hashicorp/hcl/v2/hclsimple"
 	tfjson "github.com/hashicorp/terraform-json"
 	"github.com/hashicorp/terraform-plugin-testing/helper/resource"
 
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/provider"
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/realapi"
+	"github.com/k0rdent/terraform-provider-k0rdent/internal/testutil"
 
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/testwait"
 )
@@ -69,6 +74,7 @@ func setUpUpgrade(t *testing.T) (upgradeRun, bool) {
 	up.previous, up.chosen = previousRelease(t)
 	up.keep = os.Getenv("UPGRADE_KEEP") == "1"
 	t.Setenv(resource.EnvTfAccProviderNamespace, provider.RegistryNamespace)
+	t.Setenv("TF_PLUGIN_CACHE_DIR", "")
 	t.Setenv("TF_CLI_CONFIG_FILE", mirrorRelease(t, up.previous))
 	if up.keep {
 		t.Setenv("TF_ACC_PERSIST_WORKING_DIR", "1")
@@ -354,28 +360,85 @@ func retry(t *testing.T, what string, try func() error) {
 	}
 }
 
-// mirrorRelease downloads the previous release once, into a filesystem mirror
-// with this tree's build beside it, and returns a CLI configuration that
-// installs every provider from it, so no case downloads anything.
+// mirrorRelease verifies the previous release against its checked-in lock,
+// builds the candidate beside it, and returns the filesystem mirror config.
 func mirrorRelease(t *testing.T, previous string) string {
 	t.Helper()
 	dir := t.TempDir()
 	mirror := filepath.Join(dir, "mirror")
+	host := "registry.terraform.io"
+	if underOpenTofu(t) {
+		host = openTofuRegistry
+	}
+	lockPath := filepath.Join("testdata", "upgrade-locks", "v"+previous+".lock.hcl")
+	lock, err := upgradeLockForCLI(lockPath, host)
+	if err != nil {
+		t.Fatalf("read the upgrade lock for v%s: %v. See TESTING.md for how to pin a release", previous, err)
+	}
+	writeFile(t, filepath.Join(dir, ".terraform.lock.hcl"), lock)
 	writeFile(t, filepath.Join(dir, "main.tf"), requirePrevious(previous))
 	retry(t, "mirroring "+previous, func() error {
 		_, err := tryCLI(dir, "providers", "mirror", "-platform="+runtime.GOOS+"_"+runtime.GOARCH, mirror)
 		return err
 	})
-	host := "registry.terraform.io"
-	if underOpenTofu(t) {
-		host = openTofuRegistry
+	rc := filepath.Join(dir, "mirror.tfrc")
+	writeFile(t, rc, fmt.Sprintf("provider_installation {\n  filesystem_mirror {\n    path = %q\n  }\n}\n", mirror))
+	env := environWithout("TF_CLI_CONFIG_FILE", "TF_CLI_ARGS", "TF_CLI_ARGS_init", "TF_DATA_DIR",
+		"TF_PLUGIN_CACHE_DIR", "TF_PLUGIN_CACHE_MAY_BREAK_DEPENDENCY_LOCK_FILE")
+	env = append(env, "TF_CLI_CONFIG_FILE="+rc)
+	if _, _, err := execIn(env, dir, "", os.Getenv("TF_ACC_TERRAFORM_PATH"), "init", "-input=false", "-lockfile=readonly", "-no-color"); err != nil {
+		t.Fatalf("verify the v%s upgrade archive against %s: %v", previous, lockPath, err)
 	}
+	t.Logf("verified the v%s upgrade archive against %s", previous, lockPath)
 	bin := filepath.Join(mirror, host, previousSource, candidateVersion, runtime.GOOS+"_"+runtime.GOARCH,
 		"terraform-provider-"+provider.ProviderTypeName+"_v"+candidateVersion)
 	buildProvider(t, candidateVersion, bin)
-	rc := filepath.Join(dir, "mirror.tfrc")
-	writeFile(t, rc, fmt.Sprintf("provider_installation {\n  filesystem_mirror {\n    path = %q\n  }\n}\n", mirror))
 	return rc
+}
+
+func upgradeLockForCLI(path, host string) (string, error) {
+	lock, err := os.ReadFile(path)
+	if err != nil {
+		return "", err
+	}
+	var config struct {
+		Provider struct {
+			Source string   `hcl:"source,label"`
+			Hashes []string `hcl:"hashes"`
+			Rest   hcl.Body `hcl:",remain"`
+		} `hcl:"provider,block"`
+	}
+	if err := hclsimple.Decode(path, lock, nil, &config); err != nil {
+		return "", err
+	}
+	source := "registry.terraform.io/" + previousSource
+	if config.Provider.Source != source || len(config.Provider.Hashes) == 0 {
+		return "", fmt.Errorf("%s must lock %s with archive hashes", path, source)
+	}
+	for _, hash := range config.Provider.Hashes {
+		digest, archive := strings.CutPrefix(hash, "zh:")
+		if _, err := hex.DecodeString(digest); !archive || len(digest) != sha256.Size*2 || err != nil {
+			return "", fmt.Errorf("%s: expected a zh: SHA-256 archive hash, got %q", path, hash)
+		}
+	}
+	return strings.Replace(string(lock), strconv.Quote(source), strconv.Quote(host+"/"+previousSource), 1), nil
+}
+
+func TestUpgradeLockRequiresArchiveHashes(t *testing.T) {
+	t.Parallel()
+	const source = "registry.terraform.io/k0rdent/k0rdent"
+	path := filepath.Join(t.TempDir(), ".terraform.lock.hcl")
+	writeFile(t, path, fmt.Sprintf("provider %q {\n  version = \"0.1.0\"\n}\n", source))
+	if _, err := upgradeLockForCLI(path, openTofuRegistry); err == nil || !strings.Contains(err.Error(), "hashes") {
+		t.Fatalf("version-only lock: want an error naming the missing hashes, got %v", err)
+	}
+	lock, err := upgradeLockForCLI(filepath.Join("testdata", "upgrade-locks", "v0.1.0.lock.hcl"), openTofuRegistry)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(lock, strconv.Quote(openTofuRegistry+"/k0rdent/k0rdent")) {
+		t.Fatalf("OpenTofu lock names the wrong provider: %s", lock)
+	}
 }
 
 // logUpgradeAPI says which API this run upgrades against.
@@ -481,7 +544,9 @@ func served(t *testing.T, host, version string) bool {
 func releaseWalkthrough(t *testing.T, previous, landscape string) (string, []string) {
 	t.Helper()
 	git := func(args ...string) string {
-		out, err := exec.Command("git", append([]string{"-C", "../.."}, args...)...).Output()
+		cmd := exec.Command("git", append([]string{"-C", "../.."}, args...)...)
+		cmd.Env = testutil.GitEnv()
+		out, err := cmd.Output()
 		if err != nil {
 			t.Fatalf("git %s: %v. git fetch --tags", strings.Join(args, " "), err)
 		}

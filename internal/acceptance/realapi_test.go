@@ -379,6 +379,17 @@ func accTest(t *testing.T, tc resource.TestCase) {
 // still searches the TRACE log, for the real client secret. The request
 // visibility audit doesn't run: it reads the fake's request log.
 func runReal(m *testing.M) (int, error) {
+	if strings.HasPrefix(os.Getenv("REAL_API_KUBE_CONTEXT"), "kind-") {
+		restoreCtx, cancel := context.WithTimeout(context.Background(), kindWorkerResumeTimeout)
+		restored, restoreErr := restoreKindWorkflowWorker(restoreCtx, os.Getenv("REAL_API_KUBE_CONTEXT"), endpoint, os.Getenv("KIND_NAMESPACE"), runKindKubectl)
+		cancel()
+		if restoreErr != nil {
+			return 0, fmt.Errorf("restore the kind workflow worker before the run: %w", restoreErr)
+		}
+		if restored {
+			fmt.Fprintln(os.Stderr, "acceptance: restored the kind workflow worker to the chart's one replica")
+		}
+	}
 	scratch, err := os.MkdirTemp("", "k0rdent-acc-")
 	if err != nil {
 		return 0, fmt.Errorf("making a scratch directory: %w", err)

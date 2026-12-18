@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -683,4 +684,253 @@ func (r *destroyReplay) checkConverged(t *testing.T) {
 	if err != nil || (row.UID != "" && row.UID != r.theirs) {
 		t.Fatalf("after the last apply the ID holds %q, ours was %q: %v", row.UID, r.ours, err)
 	}
+}
+
+const formalProjectPath = "/v1/regions/" + formalRegion + "/projects/" + formalProject
+
+// destroyReplayKind is a kind the shared destroy deletes, made on the fake
+// through the provider as an apply would make it, after its parents.
+type destroyReplayKind struct {
+	name, suffix, collection, id string
+	config                       map[string]tftypes.Value
+	nested                       map[string]map[string]string
+	parents                      []destroyReplayKind
+	groups                       []string
+	global                       bool // not in a project, as a project itself isn't
+}
+
+func formalNetwork(id string) destroyReplayKind {
+	return destroyReplayKind{name: "network", suffix: networkResourceSuffix, id: id,
+		collection: formalProjectPath + "/networking/networks",
+		nested:     map[string]map[string]string{"evpn": {"service_type": "l3vpn"}}}
+}
+
+func destroyReplayKinds() []destroyReplayKind {
+	return []destroyReplayKind{
+		formalNetwork("formal-network-swap"),
+		{name: "subnet", suffix: subnetResourceSuffix, id: "formal-subnet-swap",
+			collection: formalProjectPath + "/networking/networks/formal-subnet-parent/subnets",
+			config: map[string]tftypes.Value{"network": str("formal-subnet-parent"),
+				"address_pool":  str("/v1/regions/" + formalRegion + "/networking/address-pools/tenant"),
+				"prefix_length": tftypes.NewValue(tftypes.Number, 24)},
+			parents: []destroyReplayKind{formalNetwork("formal-subnet-parent")}},
+		{name: "security group", suffix: securityGroupResourceSuffix, id: "formal-security-group-swap",
+			collection: formalProjectPath + "/networking/security-groups"},
+		{name: "file store", suffix: fileStoreResourceSuffix, id: "formal-file-store-swap",
+			collection: formalProjectPath + "/storage/file-stores",
+			config:     map[string]tftypes.Value{"share_type": str("general"), "capacity_gib": tftypes.NewValue(tftypes.Number, 1024)}},
+		{name: "project", suffix: projectResourceSuffix, id: "formal-project-swap", global: true,
+			collection: "/v1/regions/global/organizations/org-demo/projects",
+			config:     map[string]tftypes.Value{"organization_id": str("org-demo")}},
+		{name: "VPC peering", suffix: vpcPeeringResourceSuffix, id: "formal-peering-swap",
+			collection: formalProjectPath + "/networking/vpcs/vpc-formal-peer-local/peerings",
+			config: map[string]tftypes.Value{"vpc": str("vpc-formal-peer-local"),
+				"remote_vpc": str(formalProjectPath + "/networking/vpcs/vpc-formal-peer-remote")},
+			groups: []string{"formal-peer-local", "formal-peer-remote"}},
+	}
+}
+
+// run is the kind's resource, configured against the fake through endpoint.
+func (k destroyReplayKind) run(t *testing.T, endpoint string, fake *fakeserver.Fake) *protocolRun {
+	t.Helper()
+	p := &aiProvider{version: "test", lookupEnv: envMap(saEnv(map[string]string{
+		EnvVar(envClientID):     fake.Secrets["FAKE_CLIENT_ID"],
+		EnvVar(envClientSecret): fake.Secrets["FAKE_CLIENT_SECRET"],
+	}))}
+	values := map[string]tftypes.Value{"region": str(formalRegion)}
+	if !k.global {
+		values["project"] = str(formalProject)
+	}
+	if k.id != "" {
+		values["id"] = str(k.id)
+	}
+	for name, v := range k.config {
+		values[name] = v
+	}
+	run := newProtocolRunWithProvider(t, endpoint, k.suffix, values, nil, p)
+	if len(k.nested) > 0 {
+		var all map[string]tftypes.Value
+		if err := run.config.As(&all); err != nil {
+			t.Fatal(err)
+		}
+		for name, fields := range k.nested {
+			dv := nullObjectWith(t, run.obj.AttributeTypes[name], fields)
+			v, err := dv.Unmarshal(run.obj.AttributeTypes[name])
+			if err != nil {
+				t.Fatal(err)
+			}
+			all[name] = v
+		}
+		run.config = tftypes.NewValue(run.obj, all)
+	}
+	return run
+}
+
+// create applies the kind and returns its refreshed state.
+func (k destroyReplayKind) create(t *testing.T, run *protocolRun) (tftypes.Value, []byte) {
+	t.Helper()
+	null := tftypes.NewValue(run.obj, nil)
+	created := run.apply(t.Context(), null, run.plan(null, nil))
+	if errs := diagnosticErrors(created.diags); len(errs) != 0 || created.state.IsNull() {
+		t.Fatalf("creating the %s: %v", k.name, errs)
+	}
+	return run.read(created.state, created.private)
+}
+
+// createProxy forwards to the fake and keeps the create the fake answered
+// 201 under collection, for another tool to send again.
+type createProxy struct {
+	t          *testing.T
+	collection string
+	sender     *formalProxy
+
+	mu   sync.Mutex
+	post formalRequest
+}
+
+func (p *createProxy) ServeHTTP(w http.ResponseWriter, req *http.Request) {
+	body, err := io.ReadAll(req.Body)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	call := formalRequest{req.Method, req.URL.RequestURI(), req.Header.Clone(), body}
+	reply, err := p.sender.send(req.Context(), call)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusBadGateway)
+		return
+	}
+	if req.Method == http.MethodPost && req.URL.Path == p.collection && reply.status == http.StatusCreated {
+		p.mu.Lock()
+		p.post = call
+		p.mu.Unlock()
+	}
+	for header, values := range reply.header {
+		w.Header()[header] = values
+	}
+	w.WriteHeader(reply.status)
+	if _, err := w.Write(reply.body); err != nil {
+		p.t.Error(err)
+	}
+}
+
+// A destroy reads its plan's refresh, then deletes by ID. If another tool
+// replaces the object in between, the destroy must leave the other tool's
+// object. TestAnInstanceGroupDestroyLeavesAGroupMadeSinceThePlan checks the
+// instance group. This checks the other kinds the shared delete serves.
+func TestADestroyLeavesAnObjectMadeSinceThePlan(t *testing.T) {
+	if os.Getenv("FORMAL_REPLACEMENT_REPLAY") == "" {
+		t.Skip("set FORMAL_REPLACEMENT_REPLAY=1 to run the destroy identity checks")
+	}
+	fake := startLifecycleFake(t)
+	for _, kind := range destroyReplayKinds() {
+		t.Run(kind.name, func(t *testing.T) { kind.replay(t, fake) })
+	}
+	t.Run("VPC security groups", func(t *testing.T) { vpcBindingReplay(t, fake) })
+}
+
+// replay makes the kind and its parents, has another tool replace it under
+// the same ID, destroys it, and checks the other tool's object is left.
+func (k destroyReplayKind) replay(t *testing.T, fake *fakeserver.Fake) {
+	t.Helper()
+	p := &createProxy{t: t, collection: k.collection,
+		sender: &formalProxy{fake: fake, path: k.collection + "/" + k.id}}
+	proxy := httptest.NewServer(p)
+	defer proxy.Close()
+	for _, parent := range k.parents {
+		parent.create(t, parent.run(t, proxy.URL, fake))
+	}
+	for _, group := range k.groups {
+		destroyReplayKind{name: "instance group " + group}.create(t, lifecycleGroupRun(t, proxy.URL, group, fake, 1, 1))
+	}
+	run := k.run(t, proxy.URL, fake)
+	refreshed, private := k.create(t, run)
+	ours, err := p.sender.inspect(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	p.mu.Lock()
+	post := p.post
+	p.mu.Unlock()
+	req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, proxy.URL, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	theirs, err := replaceUnderTheID(req, p.sender, formalRequest{http.MethodGet, p.sender.path, post.header, nil}, post)
+	if err != nil || theirs == ours.UID {
+		t.Fatalf("another tool replacing the %s made UID %q beside ours %q: %v", k.name, theirs, ours.UID, err)
+	}
+	destroyed := run.destroy(refreshed, private)
+	left, err := p.sender.inspect(t.Context())
+	if err != nil || left.UID != theirs {
+		t.Fatalf("the destroy planned for our %s left %q, want the other tool's %s untouched (errors %v, read error %v)",
+			k.name, left.UID, theirs, diagnosticErrors(destroyed.diags), err)
+	}
+}
+
+// vpcBindingReplay binds a security group to an instance group's VPC. Before
+// the destroy, another tool remakes the group, which makes a new VPC under
+// the same ID, and binds the same security group there. Only the UID tells
+// the VPCs apart. The destroy, which would return our VPC to its default
+// group, must leave theirs bound.
+func vpcBindingReplay(t *testing.T, fake *fakeserver.Fake) {
+	t.Helper()
+	const group, vpc = "formal-binding", "vpc-formal-binding"
+	p := &createProxy{t: t, collection: formalGroupCollection,
+		sender: &formalProxy{fake: fake, path: formalProjectPath + "/networking/vpcs/" + vpc}}
+	proxy := httptest.NewServer(p)
+	defer proxy.Close()
+	groupRun := lifecycleGroupRun(t, proxy.URL, group, fake, 1, 1)
+	destroyReplayKind{name: "instance group"}.create(t, groupRun)
+	sg := destroyReplayKind{name: "security group", suffix: securityGroupResourceSuffix, id: "formal-binding-group"}
+	sg.create(t, sg.run(t, proxy.URL, fake))
+	binding := destroyReplayKind{name: "VPC security groups", suffix: vpcSecurityGroupsResourceSuffix,
+		config: map[string]tftypes.Value{"vpc": str(vpc), "security_groups": tftypes.NewValue(
+			tftypes.List{ElementType: tftypes.String}, []tftypes.Value{str("formal-binding-group")})}}
+	run := binding.run(t, proxy.URL, fake)
+	refreshed, private := binding.create(t, run)
+	ours := boundVPC(t, p.sender)
+	p.mu.Lock()
+	post := p.post
+	p.mu.Unlock()
+	req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, proxy.URL, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	groupPath := formalGroupCollection + "/" + group
+	if _, err = replaceUnderTheID(req, p.sender, formalRequest{http.MethodGet, groupPath, post.header, nil}, post); err != nil {
+		t.Fatalf("another tool remaking the instance group: %v", err)
+	}
+	bind := formalRequest{http.MethodPost, p.sender.path, post.header, []byte(`{"securityGroups":["formal-binding-group"]}`)}
+	if reply, err := p.sender.send(t.Context(), bind); err != nil || reply.status >= 300 {
+		t.Fatalf("another tool binding the group: %v %s", err, reply.body)
+	}
+	theirs := boundVPC(t, p.sender)
+	if theirs.UID == ours.UID {
+		t.Fatalf("the remade VPC kept UID %s, want a new one", ours.UID)
+	}
+	destroyed := run.destroy(refreshed, private)
+	left := boundVPC(t, p.sender)
+	if left.UID != theirs.UID || !slices.Equal(left.SecurityGroups, []string{"formal-binding-group"}) {
+		t.Fatalf("the destroy planned for our VPC's binding left %s bound to %v, want the other tool's %s still bound to the group (errors %v)",
+			left.UID, left.SecurityGroups, theirs.UID, diagnosticErrors(destroyed.diags))
+	}
+}
+
+type vpcRow struct {
+	UID            string
+	SecurityGroups []string
+}
+
+func boundVPC(t *testing.T, sender *formalProxy) vpcRow {
+	t.Helper()
+	reply, err := sender.send(t.Context(), formalRequest{http.MethodGet, "/_harness/store" + sender.path, sender.ownerHeader(), nil})
+	if err != nil || reply.status != http.StatusOK {
+		t.Fatalf("reading the VPC: %v %s", err, reply.body)
+	}
+	var row vpcRow
+	if err := json.Unmarshal(reply.body, &row); err != nil {
+		t.Fatal(err)
+	}
+	return row
 }

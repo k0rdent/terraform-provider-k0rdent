@@ -73,6 +73,9 @@ func (hw *hwRun) grow(r *tfRun, dir string) error {
 			continue
 		}
 		pool := slices.Sorted(maps.Keys(pools))[0]
+		if !poolIDShape.MatchString(pool) {
+			return fail("instance group pool %q has an invalid ID, want only lowercase letters, digits and hyphens", pool)
+		}
 		p, ok := pools[pool].(map[string]any)
 		if !ok {
 			continue
@@ -81,7 +84,7 @@ func (hw *hwRun) grow(r *tfRun, dir string) error {
 		if !ok {
 			return fail("instance group pool %s has no size in state", pool)
 		}
-		appendLine(filepath.Join(dir, "terraform.tfvars"), fmt.Sprintf("worker_counts = { %s = %d }", pool, int(size)+1))
+		appendLine(filepath.Join(dir, "terraform.tfvars"), fmt.Sprintf("worker_counts = { %q = %d }", pool, int(size)+1))
 		return nil
 	}
 	return errors.New("no instance group with a pool in state")
@@ -107,6 +110,7 @@ func LandscapeAPIVersion() (version, source string, err error) {
 
 var (
 	labelShape    = regexp.MustCompile(`^[a-z][a-z0-9-]{0,30}$`)
+	poolIDShape   = regexp.MustCompile(`^[a-z0-9-]+$`)
 	crashingTF    = regexp.MustCompile(`^Terraform v1\.16\.[0-4]$`)
 	createdLine   = regexp.MustCompile(`(?m)^([a-z0-9]+_[a-z_]*)\.[^:]*: Creation complete`)
 	loopbackHosts = regexp.MustCompile(`^(localhost(:.*)?|127\..*|\[::1\].*)$`)

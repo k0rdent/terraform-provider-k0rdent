@@ -234,10 +234,15 @@ func checkSymlinkRunDirectory(t *testing.T, bin, work string) {
 	if err := os.Symlink(target, planted); err != nil {
 		t.Fatal(err)
 	}
-	for _, mode := range []string{"cleanup", "env", "up", "session"} {
-		out, ok := runDemo(t, bin, planted, "", mode)
+	for _, mode := range []string{"cleanup", "env", "up", "session", "run"} {
+		out, ok := runDemoEnv(t, bin, planted, "", []string{"TF_BIN=false"}, mode)
 		if ok || !strings.Contains(out, "is a symlink") {
 			t.Errorf("%s used a planted run directory: %v\n%s", mode, ok, out)
+		}
+		for _, name := range []string{"endpoint", "fake-secrets.env"} {
+			if _, err := os.Stat(filepath.Join(target, name)); err != nil {
+				t.Errorf("%s cleanup touched the planted %s: %v", mode, name, err)
+			}
 		}
 	}
 }

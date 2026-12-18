@@ -10,10 +10,35 @@ updates:
     schedule:
       interval: weekly
     # A release is a week old before it's proposed, so one that's pulled
-    # for being compromised is gone by then. Security updates don't wait.
+    # for being compromised is gone by then. Security updates don't wait,
+    # but make dependency-age-check refuses one less than a week old unless
+    # it has an entry in ci/dependency-age-overrides.txt or qualifies for a
+    # manual security exception under ci/security-exceptions.txt.
     cooldown:
       default-days: 7
     labels: [dependencies, no-changelog-needed]
+    # The HashiCorp hold. On 2026-12-05 HashiCorp's CI credentials, its
+    # release-signing keys among them, were reported leaked
+    # (https://www.aikido.dev/blog/stolen-hashicorp-release-keys-users-at-risk).
+    # A release made with them carries a valid signature and still might not
+    # be HashiCorp's. So the rule is: nothing HashiCorp released on or after
+    # 2026-12-05, until HashiCorp confirms the credentials are rotated.
+    # Dependabot can't filter by release date, so it holds every HashiCorp
+    # update. An ignore entry stops security updates too, so the govulncheck
+    # and OSV jobs, which fail on a known vulnerability, are what still catch
+    # one while the hold is on.
+    # The hold, its reason and its review date, 2026-12-21, are in
+    # internal/repocheck/holds_test.go. From that date the nightly fails until
+    # the hold is lifted or given a new date. To lift it, delete it there and
+    # both ignore entries here in one pull request.
+    # A hold wins over a security exception in ci/security-exceptions.txt.
+    # For a vulnerability this code calls in a held module, before the
+    # review: read the fix's source diff, check the release tag points at that
+    # source and the module's checksum matches sum.golang.org, then lift the
+    # hold for that one version in its own reviewed pull request. The steps
+    # are in holds_test.go.
+    ignore:
+      - dependency-name: "github.com/hashicorp/*"
     groups:
       # HashiCorp's terraform-plugin-* modules in one pull request rather
       # than one each.
@@ -25,7 +50,12 @@ updates:
     schedule:
       interval: weekly
     # A release is a week old before it's proposed, so one that's pulled
-    # for being compromised is gone by then. Security updates don't wait.
+    # for being compromised is gone by then. Security updates don't wait,
+    # but make dependency-age-check refuses one less than a week old: an
+    # action gets no security exception.
     cooldown:
       default-days: 7
     labels: [dependencies, no-changelog-needed]
+    # The HashiCorp hold, as for gomod above.
+    ignore:
+      - dependency-name: "hashicorp/*"

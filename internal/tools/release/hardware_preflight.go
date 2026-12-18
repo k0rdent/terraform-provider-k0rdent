@@ -31,6 +31,7 @@ const hardwareMaxCapacityAge = 2 * time.Minute
 var (
 	errHardwareCapacityInsufficient = errors.New("insufficient hardware capacity")
 	errHardwareStorageUnavailable   = errors.New("no active storage share type")
+	errHardwareWalkthroughSize      = errors.New("hardware walkthrough exceeds the release node budget")
 	hardwareQuotaID                 = regexp.MustCompile(`^[a-z]([-a-z0-9]*[a-z0-9])?$`)
 	hardwarePoolLabel               = regexp.MustCompile(`^[A-Za-z0-9_.-]+$`)
 )
@@ -123,7 +124,7 @@ func checkHardwareWalkthroughSize(ctx context.Context, e env) error {
 	}
 	if nodes > hardwareNodeCount {
 		return fmt.Errorf("%w: the cluster and instance group in the walkthrough need %d nodes together, above the %d-node release budget",
-			errHardwareCapacityInsufficient, nodes, hardwareNodeCount)
+			errHardwareWalkthroughSize, nodes, hardwareNodeCount)
 	}
 	return nil
 }

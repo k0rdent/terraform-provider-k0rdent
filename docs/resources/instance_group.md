@@ -91,7 +91,7 @@ Left out, it's read from the platform and changes nothing, so an import without 
 - `self_link` (String) Platform-defined reference to this instance group.
 - `state` (String) Lifecycle state as last read from the platform.
 - `uid` (String) The platform's unique id for this instance group, a UUID. Unlike `id`, it's never reused: another instance group created later under the same `id` gets a different one. A refresh that finds another uid under `id` drops the instance group from state with a warning rather than adopting the other one.
-- `vpc` (String) Id of the VPC this instance group brought with it. Name the VPC through this attribute. A data source can leave the ID unknown at plan time. This attribute stays known during an update, so dependent peerings and security group bindings avoid replacement. A peering takes it as `vpc`, and a peering in this project that points at it takes it as `remote_vpc`.
+- `vpc` (String) Id of the VPC this instance group brought with it. Name the VPC through this attribute. When the bound ClusterType version declares VPCs and create reaches `active`, the provider waits up to 2 minutes, within the create timeout, for the platform to list the VPC. If it still isn't listed, the apply keeps the instance group with this attribute null and warns, and the next apply reads it. A data source can leave the ID unknown at plan time. This attribute stays known during an update, so dependent peerings and security group bindings avoid replacement. A peering takes it as `vpc`, and a peering in this project that points at it takes it as `remote_vpc`.
 
 <a id="nestedatt--node_pool"></a>
 ### Nested Schema for `node_pool`

@@ -16,8 +16,12 @@
 # Each expiry must be no later than the pin's normal seven-day eligibility.
 # Add the entry in the commit that pins the version. Delete each target at
 # expiry. If a required target expires first, remove just that target and
-# leave the remaining approvals in the row. Git history records the original
-# override after the normal age rule would clear the pin.
+# leave the remaining approvals in the row. A row with an expired target fails
+# until every target in it is seven days old. Then the row stops causing a
+# failure and only warns "expired, safe to delete". It approves nothing, and
+# the pinning-commit checks still apply, so a pin made after expiry fails.
+# Git history records the original override after the normal age rule would
+# clear the pin.
 
 go.mod golang.org/x/net v0.64.0 2026-12-15T21:49:24Z GO-2026-7051,GO-2026-7052 - Explicit override to apply the HTTP security fixes and the crypto version x/net requires.
 ci/gosec/go.mod golang.org/x/net v0.64.0 2026-12-15T21:49:24Z GO-2026-7051,GO-2026-7052 - Explicit override to apply the HTTP security fixes to gosec and take up the crypto version x/net requires.

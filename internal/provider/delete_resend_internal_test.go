@@ -37,7 +37,7 @@ type resentDeleteAPI struct {
 
 func (a *resentDeleteAPI) serve(t *testing.T) *httptest.Server {
 	t.Helper()
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	server := httptest.NewServer(withProjectHostingRegion(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		a.mu.Lock()
 		defer a.mu.Unlock()
 		switch r.Method {
@@ -77,7 +77,7 @@ func (a *resentDeleteAPI) serve(t *testing.T) *httptest.Server {
 		default:
 			writeTestError(t, w, http.StatusMethodNotAllowed, r.Method+" "+r.URL.Path)
 		}
-	}))
+	})))
 	t.Cleanup(server.Close)
 	return server
 }

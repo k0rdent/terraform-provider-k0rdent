@@ -2,6 +2,7 @@ package provider
 
 import (
 	"context"
+	"strings"
 	"testing"
 
 	"github.com/hashicorp/terraform-plugin-framework/path"
@@ -54,6 +55,48 @@ func TestCIDRHostBitsZero(t *testing.T) {
 				t.Fatalf("accepted %q, wanted %q", tt.value, tt.want)
 			case tt.want != "" && got[0] != tt.want:
 				t.Fatalf("got %q, wanted %q", got[0], tt.want)
+			}
+		})
+	}
+}
+
+func TestExcludeRange(t *testing.T) {
+	tests := []struct {
+		name  string
+		value types.String
+		want  string
+	}{
+		{"a single IPv4 address", types.StringValue("10.0.0.4"), ""},
+		{"an IPv4 CIDR", types.StringValue("10.0.0.0/29"), ""},
+		{"an IPv4 range", types.StringValue("10.0.0.10-10.0.0.20"), ""},
+		{"an IPv4 range of one", types.StringValue("10.0.0.10-10.0.0.10"), ""},
+		{"a CIDR with host bits set", types.StringValue("10.0.0.9/29"), ""},
+		{"an octet past 255", types.StringValue("10.0.0.300"), "Not an exclude range"},
+		{"a malformed range", types.StringValue("10.0.0.9-banana"), "Not an exclude range"},
+		{"a backwards range", types.StringValue("10.0.0.20-10.0.0.10"), "Exclude range runs backwards"},
+		{"a mixed IP family range", types.StringValue("10.0.0.10-2001:db8::20"), "Exclude range mixes IP families"},
+		{"an IPv6 address", types.StringValue("2001:db8::4"), "Exclude range is not IPv4"},
+		{"an IPv6 CIDR", types.StringValue("2001:db8::/126"), "Exclude range is not IPv4"},
+		{"an IPv6 range", types.StringValue("2001:db8::10-2001:db8::20"), "Exclude range is not IPv4"},
+		{"null", types.StringNull(), ""},
+		{"unknown", types.StringUnknown(), ""},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			req := validator.StringRequest{Path: path.Root("attr"), ConfigValue: tt.value}
+			resp := &validator.StringResponse{}
+			excludeRange.ValidateString(context.Background(), req, resp)
+			got := resp.Diagnostics.Errors()
+			switch {
+			case tt.want == "" && len(got) > 0:
+				t.Fatalf("rejected a valid exclude range: %v", got)
+			case tt.want != "" && len(got) == 0:
+				t.Fatalf("accepted %q, wanted %q", tt.value, tt.want)
+			case tt.want != "" && got[0].Summary() != tt.want:
+				t.Fatalf("got %q, wanted %q", got[0].Summary(), tt.want)
+			case tt.want != "" && !strings.Contains(got[0].Detail(), tt.value.ValueString()):
+				t.Fatalf("detail %q does not name %q", got[0].Detail(), tt.value.ValueString())
 			}
 		})
 	}

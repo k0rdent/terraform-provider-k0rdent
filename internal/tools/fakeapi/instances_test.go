@@ -366,6 +366,50 @@ func listFailedGroupHosts(t *testing.T, s *state, query string) []map[string]any
 	return got
 }
 
+func TestAnInfiniBandGroupGrantKeepsInfiniBandAddressesAfterScale(t *testing.T) {
+	s := newState()
+	if code, out := in(t, s.createInstanceGroup, http.MethodPost, "r", "p", nil, groupSized(2)); code != http.StatusCreated {
+		t.Fatalf("group: %d %v", code, out)
+	}
+	for range settleAfter {
+		readGroup(t, s)
+	}
+	o := s.scopes[scope{"r", "p"}]
+	hosts := o.instancesOf(o.groups[at{id: "g"}])
+	consumer := `"consumers":[{"type":"instanceGroup","ref":"g","network":{"type":"infiniband"}}]`
+	if code, out := in(t, s.createFileStore, http.MethodPost, "r", "p", nil,
+		`{"id":"fs","shareType":"general","capacityGiB":10,`+consumer+`}`); code != http.StatusCreated {
+		t.Fatalf("store: %d %v", code, out)
+	}
+	grant := func() map[string]any {
+		t.Helper()
+		_, out := call(t, s.getFileStore, http.MethodGet, "fs", "")
+		return object(t, listOf(t, out["consumerStatus"])[0])
+	}
+	requireGrant := func(want []string) {
+		t.Helper()
+		got := grant()
+		addresses := listOf(t, got["resolvedAddresses"])
+		if got["state"] != "active" || len(addresses) != len(want) {
+			t.Fatalf("grant = %v, want active addresses %v", got, want)
+		}
+		for i := range want {
+			if addresses[i] != want[i] {
+				t.Errorf("resolved addresses = %v, want InfiniBand addresses %v", addresses, want)
+				return
+			}
+		}
+	}
+	for range 2 * settleAfter {
+		grant()
+	}
+	requireGrant([]string{hosts[0].ibA, hosts[1].ibA})
+
+	checkScaledGroupGrant(t, s, grant)
+	hosts = o.instancesOf(o.groups[at{id: "g"}])
+	requireGrant([]string{hosts[0].ibA, hosts[1].ibA, hosts[2].ibA})
+}
+
 // API v1.3.1 grants a group only the addresses its running members have. A
 // member being provisioned or `degraded` isn't checked and has none to give,
 // so a group of only those is refused with group_no_ready_hosts, a grant

@@ -49,6 +49,38 @@ func TestHardwareReleaseRequiresPipelineInputsBeforeCheckingCLIs(t *testing.T) {
 	}
 }
 
+func TestHardwareResumeScopeIncludesEndpointPath(t *testing.T) {
+	repo := t.TempDir()
+	t.Chdir(repo)
+	testGit(t, repo, "init", "-q")
+	testGit(t, repo, "commit", "--allow-empty", "-qm", "Provider source")
+	driverFor := func(endpoint string) *hardwareReleaseDriver {
+		t.Helper()
+		directory := t.TempDir()
+		driver, err := newHardwareReleaseDriver(env{
+			"K0RDENT_ENDPOINT":             endpoint,
+			"K0RDENT_REGION":               "region",
+			"K0RDENT_PROJECT":              "project",
+			"REAL_API_CONFIRM":             "h",
+			"REAL_API_KUBE_CONTEXT":        "hardware-fixture",
+			"RELEASE_CLI_DIR":              directory,
+			"RELEASE_PROOF_DIR":            directory,
+			"ACC_REAL_TOKEN_SCOPE_PROJECT": "second-project",
+			"ACC_REAL_CLUSTER_TYPE":        "cluster-type",
+			"ACC_REAL_WORKER_POOL":         "workers",
+		}, nil)
+		if err != nil {
+			t.Fatalf("new driver for %s: %v", endpoint, err)
+		}
+		return driver
+	}
+	a := driverFor("https://h/a/")
+	b := driverFor("https://h/b/")
+	if a.progress.Scope == b.progress.Scope {
+		t.Errorf("endpoint paths produced the same resume scope %q", a.progress.Scope)
+	}
+}
+
 func TestHardwareReleaseResumesOnTheTestedTree(t *testing.T) {
 	repo := t.TempDir()
 	proofDir := t.TempDir()
@@ -91,6 +123,73 @@ func TestHardwareReleaseResumesOnTheTestedTree(t *testing.T) {
 	changed := newDriver()
 	if err := changed.restoreProgress(stepUpgrade); err == nil || !strings.Contains(err.Error(), "different tree") {
 		t.Fatalf("expected a different-tree error, got %v", err)
+	}
+}
+
+func TestHardwareJournalRefusesSymlink(t *testing.T) {
+	directory := t.TempDir()
+	target := filepath.Join(directory, "target.jsonl")
+	original := []byte("unchanged\n")
+	if err := os.WriteFile(target, original, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(target, filepath.Join(directory, "hardware-results.jsonl")); err != nil {
+		t.Fatal(err)
+	}
+	driver := hardwareReleaseDriver{directory: directory}
+	if err := driver.appendJournal(hardwareJournalEntry{Step: "preflight", Status: proofPassed}); err == nil {
+		t.Fatal("appendJournal followed a symlink")
+	}
+	if got, err := os.ReadFile(target); err != nil || !bytes.Equal(got, original) {
+		t.Errorf("symlink target = %q, %v, want %q", got, err, original)
+	}
+}
+
+func TestOpenHardwareJournalRefusesSymlink(t *testing.T) {
+	if hardwareJournalNoFollow == 0 {
+		t.Skip("O_NOFOLLOW requires a Unix host")
+	}
+	directory := t.TempDir()
+	target := filepath.Join(directory, "target.jsonl")
+	original := []byte("unchanged\n")
+	if err := os.WriteFile(target, original, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	journal := filepath.Join(directory, "hardware-results.jsonl")
+	if err := os.Symlink(target, journal); err != nil {
+		t.Fatal(err)
+	}
+	file, err := openHardwareJournal(journal)
+	if err == nil {
+		_ = file.Close()
+		t.Fatal("openHardwareJournal followed a symlink")
+	}
+	if got, err := os.ReadFile(target); err != nil || !bytes.Equal(got, original) {
+		t.Errorf("symlink target = %q, %v, want %q", got, err, original)
+	}
+}
+
+func TestOpenHardwareJournalRefusesRelativeSymlink(t *testing.T) {
+	if hardwareJournalNoFollow == 0 {
+		t.Skip("O_NOFOLLOW requires a Unix host")
+	}
+	directory := t.TempDir()
+	target := filepath.Join(directory, "target.jsonl")
+	original := []byte("unchanged\n")
+	if err := os.WriteFile(target, original, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	journal := filepath.Join(directory, "hardware-results.jsonl")
+	if err := os.Symlink("target.jsonl", journal); err != nil {
+		t.Fatal(err)
+	}
+	file, err := openHardwareJournal(journal)
+	if err == nil {
+		_ = file.Close()
+		t.Fatal("openHardwareJournal followed a relative symlink")
+	}
+	if got, err := os.ReadFile(target); err != nil || !bytes.Equal(got, original) {
+		t.Errorf("symlink target = %q, %v, want %q", got, err, original)
 	}
 }
 

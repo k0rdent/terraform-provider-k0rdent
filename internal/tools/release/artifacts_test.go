@@ -77,6 +77,15 @@ func must(t *testing.T, err error) {
 	}
 }
 
+func readFile(t *testing.T, path string) []byte {
+	t.Helper()
+	raw, err := os.ReadFile(path) //nolint:gosec // the test's own file
+	if err != nil {
+		t.Fatal(err)
+	}
+	return raw
+}
+
 func validateArtifactsIn(t *testing.T, dist string, e env) error {
 	t.Helper()
 	var out bytes.Buffer
@@ -109,7 +118,7 @@ func rewriteSums(t *testing.T, dist, version string, extra ...string) {
 
 // The artifacts check passes a release laid out as goreleaser lays it out,
 // and refuses each way a release can be wrong before it reaches the
-// registry. The signature cases need gpg and run in TestSigningKeyCheck.
+// registry. The signature cases need gpg and run in TestReleaseArtifactsSignatureKey.
 func TestReleaseArtifacts(t *testing.T) {
 	t.Parallel()
 	unsigned := env{"REQUIRE_SIGNATURE": "false"}

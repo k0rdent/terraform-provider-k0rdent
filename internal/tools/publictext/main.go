@@ -300,7 +300,7 @@ func (rep *report) scanFiles(r rules, paths []string, staged bool) error {
 		if err != nil {
 			return err
 		}
-		if data != nil && !bytes.Contains(data[:min(8000, len(data))], []byte{0}) {
+		if data != nil {
 			rep.scan(r, path, data, r.deny, true)
 		}
 	}
@@ -469,9 +469,19 @@ func content(path string, staged bool) ([]byte, error) {
 	if staged {
 		return git("show", ":"+path)
 	}
-	info, err := os.Stat(path)
-	if err != nil || !info.Mode().IsRegular() {
+	info, err := os.Lstat(path)
+	if err != nil {
 		return nil, nil //nolint:nilerr // a file that isn't there has nothing to scan
+	}
+	if info.Mode()&os.ModeSymlink != 0 {
+		target, readlinkErr := os.Readlink(path)
+		if readlinkErr != nil {
+			return nil, unreadable(path, readlinkErr)
+		}
+		return []byte(target), nil
+	}
+	if !info.Mode().IsRegular() {
+		return nil, nil
 	}
 	data, err := os.ReadFile(path) //nolint:gosec // a tracked file
 	if err != nil {

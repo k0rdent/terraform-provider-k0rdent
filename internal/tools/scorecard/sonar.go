@@ -22,21 +22,21 @@ type sonarValues struct {
 }
 
 func sonarRatchets(tree fs.FS, receiptPath string) ([]ratchetRow, error) {
-	var baseline sonarValues
+	var baseline struct {
+		Duplication *json.Number `json:"duplicated_lines_percent"`
+	}
 	capErr := readJSONFile(tree, sonarCap, &baseline)
 	current, evidence, receiptErr := readSonarMeasurement(receiptPath)
-	capReference := "`" + sonarCap + "`"
-	baselineRate := func(count *int64) string {
-		return presentLimit(perThousand(count, baseline.Lines), capReference)
-	}
+	const informational = "Informational"
 	rows := []ratchetRow{
-		{"Sonar Go code lines", sonarCell(rawCount(current.Lines)), "Denominator reference " + rawCount(baseline.Lines), evidence},
-		{"Sonar S3776 functions over 15 per 1,000 lines", sonarCell(perThousand(current.Functions, current.Lines)), baselineRate(baseline.Functions), evidence},
-		{"Sonar S3776 points above 15 per 1,000 lines", sonarCell(perThousand(current.Above, current.Lines)), baselineRate(baseline.Above), evidence},
-		{"Sonar non-test smells", sonarCell(rawCount(current.Smells)), presentLimit(rawCount(baseline.Smells), capReference), evidence},
-		{"Sonar non-test smells per 1,000 lines", sonarCell(perThousand(current.Smells, current.Lines)), baselineRate(baseline.Smells), evidence},
-		{"Sonar duplicated lines percent", sonarCell(percentValue(current.Duplication)), presentLimit(percentValue(baseline.Duplication), capReference), evidence},
-		{"Sonar total cognitive points per 1,000 lines", sonarCell(perThousand(current.Total, current.Lines)), "Informational in this summary", evidence},
+		{"Sonar Go code lines", sonarCell(rawCount(current.Lines)), informational, evidence},
+		{"Sonar S3776 functions over 15 per 1,000 lines", sonarCell(perThousand(current.Functions, current.Lines)), informational, evidence},
+		{"Sonar S3776 points above 15 per 1,000 lines", sonarCell(perThousand(current.Above, current.Lines)), informational, evidence},
+		{"Sonar non-test smells", sonarCell(rawCount(current.Smells)), informational, evidence},
+		{"Sonar non-test smells per 1,000 lines", sonarCell(perThousand(current.Smells, current.Lines)), informational, evidence},
+		{"Sonar duplicated lines percent", sonarCell(percentValue(current.Duplication)), presentLimit(percentValue(baseline.Duplication), "`"+sonarCap+"`"), evidence},
+		{"Sonar total cognitive points", sonarCell(rawCount(current.Total)), informational, evidence},
+		{"Sonar total cognitive points per 1,000 lines", sonarCell(perThousand(current.Total, current.Lines)), informational, evidence},
 	}
 	return rows, errors.Join(capErr, receiptErr)
 }

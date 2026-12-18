@@ -20,6 +20,7 @@ TFPROVIDERLINT_VERSION ?= v0.31.0
 TFLINT_VERSION        ?= v0.66.0
 TERRAFMT_VERSION      ?= v1.0.1
 GOVULNCHECK_VERSION   ?= v1.8.0
+GOVULNCHECK_DB        ?= https://vuln.go.dev
 ACTIONLINT_VERSION    ?= v1.7.12
 
 # The Go the signed release is built with. release-dispatch.yml, the docs job
@@ -53,21 +54,110 @@ help: ## List targets
 		| awk 'BEGIN {FS = ":.*?## "}; {printf "  \033[36m%-16s\033[0m %s\n", $$1, $$2}'
 
 .PHONY: check
-check: hygiene public-text-check secrets-check doc-commands golden-commits-test golden-commits-check fmt-check comment-ratchet vet lint nolint-check deadcode cognitive-ratchet test client-check docs-check docs-hcl-check provider-lint examples-lint vulncheck osv-check changelog-check actionlint zizmor weighted-crud-check ## Everything CI runs
+check: hygiene pin-age-check dependency-age-check public-text-check secrets-check doc-commands golden-commits-test golden-commits-check fmt-check comment-ratchet vet lint nolint-check deadcode cognitive-ratchet test client-check docs-check docs-hcl-check provider-lint examples-lint vulncheck vulncheck-binary security-exceptions-check osv-check changelog-check actionlint zizmor weighted-crud-check build real-api-record-check shellcheck install-syft-test signing-key-check-test repo-advisories scorecard-check ## The default local verification suite
 
 .PHONY: vulncheck
 vulncheck: ## Gate S6: reachable known vulnerabilities, under the CI Go and the release Go
-	# Reachability-based rather than a generic scanner. A scanner that reports
-	# the whole module graph produces a list people route around; govulncheck
-	# reports only what this code actually calls, so a hit is a thing to fix.
+	# Reachability analysis reports the vulnerable code this build can call
+	# instead of listing findings across the whole module graph.
 	# It needs the network for the vulnerability database.
-	go run golang.org/x/vuln/cmd/govulncheck@$(GOVULNCHECK_VERSION) ./...
-	# Again under the release Go. Standard library findings belong to the
-	# toolchain govulncheck runs under, so the line above can be clean while
-	# the Go that builds the signed binaries has advisories. That happened
-	# with go1.27.1, which CI never scanned. GOTOOLCHAIN downloads it if
-	# it isn't installed.
-	GOTOOLCHAIN=go$(RELEASE_GO_VERSION) go run golang.org/x/vuln/cmd/govulncheck@$(GOVULNCHECK_VERSION) ./...
+	# Scan each release platform to cover platform-specific source files and tags.
+	# The root main package is the release's sole build target, so darwin and
+	# windows scan it and its imports.
+	# Linux scans every package, which adds the test helpers and tools CI runs:
+	# some of them use Unix-only syscalls and don't build for windows.
+	# Standard library findings belong to the Go version running the scan.
+	# The CI Go can be clean while the Go that builds signed binaries has
+	# advisories. GOTOOLCHAIN downloads the release Go if it isn't installed.
+	# Set the target only at execution so the scanner itself runs on the host.
+	@status=0; \
+	for p in $(RELEASE_PLATFORMS); do \
+		scan="env CGO_ENABLED=0 GOOS=$${p%/*} GOARCH=$${p#*/}"; \
+		case $$p in linux/*) pkgs=./... ;; *) pkgs=. ;; esac; \
+		echo "govulncheck $$p (CI Go)"; \
+		go run -exec "$$scan" golang.org/x/vuln/cmd/govulncheck@$(GOVULNCHECK_VERSION) $$pkgs || \
+			{ echo "vulncheck: $$p failed under the CI Go" >&2; status=1; }; \
+		echo "govulncheck $$p (release Go $(RELEASE_GO_VERSION))"; \
+		GOTOOLCHAIN=go$(RELEASE_GO_VERSION) go run -exec "$$scan" golang.org/x/vuln/cmd/govulncheck@$(GOVULNCHECK_VERSION) $$pkgs || \
+			{ echo "vulncheck: $$p failed under the release Go" >&2; status=1; }; \
+	done; \
+	exit $$status
+
+.PHONY: build-release-binaries
+build-release-binaries: ## Build release binaries into DIST=<dir> without scanning them
+	# The flags mirror .goreleaser.yaml, including its release Go, VCS stamping
+	# and stripped ldflags. BINARY_SHA256_MANIFEST optionally records the hashes,
+	# keyed by platform directory, for scripts/check-release-binaries.sh.
+	@status=0; \
+	if [ -z "$(DIST)" ]; then \
+		echo "build-release-binaries: set DIST to the output directory" >&2; \
+		exit 1; \
+	fi; \
+	mkdir -p "$(DIST)" || exit 1; \
+	for p in $(RELEASE_PLATFORMS); do \
+		ext=""; \
+		case $$p in windows/*) ext=.exe ;; esac; \
+		out="$(DIST)/$${p%/*}_$${p#*/}/terraform-provider-$(PROVIDER_NAME)_v$(VERSION)$$ext"; \
+		mkdir -p "$${out%/*}" || exit 1; \
+		echo "go build $$p (release Go $(RELEASE_GO_VERSION))"; \
+		if ! env CGO_ENABLED=0 GOOS=$${p%/*} GOARCH=$${p#*/} GOTOOLCHAIN=go$(RELEASE_GO_VERSION) \
+			go build -trimpath -buildvcs=true -ldflags "-s -w -X main.version=$(VERSION)" -o "$$out" .; then \
+			status=1; \
+		fi; \
+	done; \
+	if [ "$$status" -ne 0 ]; then exit "$$status"; fi; \
+	if [ -n "$(BINARY_SHA256_MANIFEST)" ]; then \
+		: > "$(BINARY_SHA256_MANIFEST)" || exit 1; \
+		for p in $(RELEASE_PLATFORMS); do \
+			ext=""; \
+			case $$p in windows/*) ext=.exe ;; esac; \
+			relative="$${p%/*}_$${p#*/}/terraform-provider-$(PROVIDER_NAME)_v$(VERSION)$$ext"; \
+			( cd "$(DIST)" && sha256sum "$$relative" ) >> "$(BINARY_SHA256_MANIFEST)" || exit 1; \
+		done; \
+	fi
+
+.PHONY: vulncheck-binary
+vulncheck-binary: ## Known vulnerabilities linked into release binaries, or into DIST=<dir>
+	# Binary mode reads the symbols and resolved modules in the built provider.
+	# DIST skips the builds and scans the binaries already under that directory.
+	# security-exceptions-check validates early adoption of fixed versions.
+	# Its entries don't suppress findings in source mode or binary mode.
+	@work=$$(mktemp -d "$${TMPDIR:-/tmp}/vulncheck-binary.XXXXXX") || exit 1; \
+	trap 'rm -rf "$$work"' EXIT HUP INT TERM; \
+	status=0; \
+	if [ -n "$(DIST)" ] && [ -n "$(BINARY_SHA256_MANIFEST)" ]; then \
+		echo "vulncheck-binary: BINARY_SHA256_MANIFEST needs a fresh build, not DIST" >&2; \
+		exit 1; \
+	fi; \
+	if [ -n "$(DIST)" ]; then \
+		dir="$(DIST)"; \
+	else \
+		dir="$$work/dist"; \
+		$(MAKE) --no-print-directory build-release-binaries DIST="$$dir" || exit 1; \
+	fi; \
+	if [ ! -d "$$dir" ]; then \
+		echo "vulncheck-binary: no such directory: $$dir" >&2; \
+		exit 1; \
+	fi; \
+	if ! find "$$dir" -type f \( \
+		-name 'terraform-provider-$(PROVIDER_NAME)_v*' -o \
+		-name 'terraform-provider-$(PROVIDER_NAME)' -o \
+		-name 'terraform-provider-$(PROVIDER_NAME).exe' \) -print > "$$work/binaries"; then \
+		echo "vulncheck-binary: couldn't list provider binaries under $$dir" >&2; \
+		exit 1; \
+	fi; \
+	if [ ! -s "$$work/binaries" ]; then \
+		echo "vulncheck-binary: no provider binaries under $$dir" >&2; \
+		exit 1; \
+	fi; \
+	while IFS= read -r binary; do \
+		echo "govulncheck binary $$binary"; \
+		if ! go run golang.org/x/vuln/cmd/govulncheck@$(GOVULNCHECK_VERSION) -db "$(GOVULNCHECK_DB)" -mode binary "$$binary"; then \
+			echo "vulncheck-binary: $$binary failed" >&2; \
+			status=1; \
+		fi; \
+	done < "$$work/binaries"; \
+	exit $$status
 
 .PHONY: actionlint
 actionlint: ## Lint the GitHub workflows: expression injection, types, and shellcheck on run blocks
@@ -91,9 +181,8 @@ zizmor-test: ## Prove zizmor fails on a planted expression, tag pin and kept tok
 build: ## Compile the provider binary
 	go build $(LDFLAGS) -o $(BINARY) .
 
-# Every platform .goreleaser.yaml ships, so a break that only shows on one of
-# them fails a pull request without the full release rehearsal.
-# TestReleasePlatformsAgree in internal/repocheck fails when it differs.
+# Release platforms from .goreleaser.yaml, shared by cross-build and vulncheck.
+# TestReleasePlatformsAgree fails if this list differs from the release config.
 RELEASE_PLATFORMS := darwin/amd64 darwin/arm64 linux/amd64 linux/arm64 windows/amd64
 
 .PHONY: cross-build
@@ -488,6 +577,7 @@ $(TFPLUGINDOCS):
 
 .PHONY: docs
 docs: $(TFPLUGINDOCS) ## Generate committed provider registry documentation
+	@command -v terraform >/dev/null || { echo "docs: terraform is not on PATH, and tfplugindocs would download one it can't check. Install the pinned one with go run ./internal/tools/repoaudit install-cli terraform VERSION" >&2; exit 1; }
 	$(TFPLUGINDOCS) generate --provider-name $(PROVIDER_NAME)
 	go run ./internal/tools/docsections
 
@@ -588,13 +678,19 @@ live-kept-vars-test: ## Prove LIVE_KEEP=1 keeps the cluster type and version, an
 # Every tracked shell script, at warning and above. Notes are
 # left out because most are single quotes around text another program
 # expands, which is the point. .shellcheckrc lets -x follow a sourced file
-# relative to the script that sources it. Not part of `check`, because
-# shellcheck isn't a tool every machine has. CI runs it.
+# relative to the script that sources it. It stays in `check`, but a machine
+# without shellcheck skips it locally because shellcheck isn't a tool every
+# machine has. CI requires it.
 SHELL_SCRIPTS = $(shell git ls-files 'scripts/*.sh' 'scripts/hooks/*' 'examples/walkthrough/*.sh')
 
 .PHONY: shellcheck
 shellcheck: ## Shellcheck every script under scripts/ and examples/walkthrough/
-	shellcheck -x -S warning $(SHELL_SCRIPTS)
+	@if ! command -v shellcheck >/dev/null 2>&1; then \
+		echo "shellcheck: missing, install it with 'brew install shellcheck' or your OS package manager"; \
+		test -z "$$CI"; \
+	else \
+		shellcheck -x -S warning $(SHELL_SCRIPTS); \
+	fi
 
 .PHONY: docs-check
 docs-check: $(TFPLUGINDOCS) ## Fail when generated provider documentation is stale
@@ -660,12 +756,36 @@ workflow-actions-test: ## Refuse an unpinned action, a kept token or keyring, or
 	go test ./internal/repocheck/ -count=1 -run '^TestWorkflowActions'
 
 .PHONY: cli-releases-check
-cli-releases-check: ## Fail when ci.yml's acceptance matrices aren't the two newest Terraform and OpenTofu releases (reads both release sites)
-	go test ./internal/repocheck/ -count=1 -v -run '^TestCLIReleasesAreTheNewestTwo$$' -args -cli-releases=fetch
+cli-releases-check: ## Fail when ci.yml's Terraform and OpenTofu matrices aren't what the version policy has today (reads both projects' release records)
+	go test ./internal/repocheck/ -count=1 -v -run '^TestCLIVersionsFollowThePolicy$$' -args -cli-releases=fetch
+
+.PHONY: holds-check
+holds-check: ## Fail when a Dependabot hold in internal/repocheck/holds_test.go is past its review date (reads the clock, so the nightly runs it, not pull requests)
+	go test ./internal/repocheck/ -count=1 -v -run '^TestHoldsAreUnderReview$$' -args -holds=now
+
+.PHONY: pin-age-check
+pin-age-check: ## Fail when a release in ci/pinned-downloads.txt was pinned less than a week after it came out (needs the whole history)
+	go test ./internal/repocheck/ -count=1 -v -run '^TestPinsWereAWeekOldWhenPinned$$' -args -pin-age=check
+
+.PHONY: dependency-age-check
+dependency-age-check: ## Fail when a Go module, action or version-pinned tool was pinned less than a week after it came out (needs the whole history and reads the module proxy and GitHub)
+	go test ./internal/repocheck/ -count=1 -v -run '^TestDependenciesWereAWeekOldWhenPinned$$' -args -dependency-age=check
+
+.PHONY: security-exceptions-check
+security-exceptions-check: ## Fail when a line in ci/security-exceptions.txt isn't for a vulnerability this code calls that its version fixes, or its version is a week old (reads the module proxy and the vulnerability database)
+	go test ./internal/repocheck/ -count=1 -v -run '^TestSecurityExceptionsAreEarned$$' -args -security-exceptions="golang.org/x/vuln/cmd/govulncheck@$(GOVULNCHECK_VERSION)"
+
+.PHONY: pin-dates-check
+pin-dates-check: ## Fail when a release time in ci/pinned-downloads.txt isn't its vendor's (reads each vendor's release record)
+	go test ./internal/repocheck/ -count=1 -v -run '^TestPinnedReleaseDatesAreTheVendors$$' -args -pin-dates=check
+
+.PHONY: cli-pin
+cli-pin: ## Write a Terraform or OpenTofu release's checksums into ci/pinned-downloads.txt once two sources agree. CLI=terraform|tofu VERSION=x.y.z
+	go test ./internal/repocheck/ -count=1 -v -run '^TestCLIPin$$' -args -cli-pin=$(CLI)/$(VERSION)
 
 .PHONY: cli-releases-check-test
-cli-releases-check-test: ## Refuse a Terraform or OpenTofu matrix behind a new patch or minor, from local release indexes
-	go test ./internal/repocheck/ -count=1 -run '^TestCLIReleasesRefuse$$'
+cli-releases-check-test: ## Check the version policy offline: the week's edge, a hold, refused releases and the oldest supported Terraform
+	go test ./internal/repocheck/ -count=1 -run '^(TestCLIPolicyRefuses|TestCLIReleaseRecordsParse|TestOldestTerraformKeepsItsSpecialCases)$$'
 
 .PHONY: major-release-gate-test
 major-release-gate-test: ## Verify the major version gate refuses and explains
@@ -677,11 +797,18 @@ release-tag-validation-test: ## Run the release dispatch's tag checks against a 
 
 .PHONY: signing-key-check
 signing-key-check: ## Warn when the committed signing subkey is due to rotate, and fail when it's near expiry
-	go run ./internal/tools/release signing-key public docs/signing-key.asc
+	go run ./internal/tools/release/signingkey public docs/signing-key.asc
 
+# The throwaway-key tests need gpg. They stay in check, with the same local
+# skip and CI requirement as shellcheck.
 .PHONY: signing-key-check-test
 signing-key-check-test: ## Run the signing key check against throwaway keys
-	SIGNING_KEY_TEST=1 go test ./internal/tools/release/ -count=1 -timeout 30m -run '^(TestSigningKeyCheck|TestSigningKeyReminder)$$'
+	@if ! command -v gpg >/dev/null 2>&1; then \
+		echo "gpg: missing, install it with 'brew install gnupg' or your OS package manager"; \
+		test -z "$$CI"; \
+	else \
+		SIGNING_KEY_TEST=1 go test ./internal/tools/release/... -count=1 -timeout 30m -run '^(TestSigningKeyCheck|TestSigningKeyReminder|TestReleaseArtifactsSignatureKey)$$'; \
+	fi
 
 .PHONY: mod
 mod: ## Download module dependencies that can actually be resolved

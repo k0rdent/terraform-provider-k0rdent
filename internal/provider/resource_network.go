@@ -70,7 +70,8 @@ type networkModel struct {
 	Timeouts     timeouts.Value      `tfsdk:"timeouts"`
 	AllowReplace types.Bool          `tfsdk:"allow_replace"`
 
-	uid string
+	uid         string
+	createToken string
 }
 
 func (m networkModel) metadata() tenantMetadata {
@@ -597,7 +598,7 @@ func (r *networkResource) Update(ctx context.Context, req resource.UpdateRequest
 	ctx, plan, state, target := update.ctx, update.plan, update.prior, update.target
 
 	if update.changed {
-		if !r.patchNetworkMetadata(ctx, target, state, req.Private, update.metadata, &resp.Diagnostics) {
+		if !r.patchNetworkMetadata(ctx, target, state, req.Private, update.observed.createToken, update.metadata, &resp.Diagnostics) {
 			return
 		}
 	} else if state.State.ValueString() == creatingState {
@@ -612,9 +613,9 @@ func (r *networkResource) Update(ctx context.Context, req resource.UpdateRequest
 }
 
 func (r *networkResource) patchNetworkMetadata(ctx context.Context, target clusterTarget, prior networkModel,
-	private privateState, md metadataFields, diags *diag.Diagnostics) bool {
+	private privateState, observedToken string, md metadataFields, diags *diag.Diagnostics) bool {
 	id := prior.ID.ValueString()
-	if !r.keepNetworkCreateToken(ctx, target, id, private, &md, diags) {
+	if !r.keepNetworkCreateToken(ctx, target, id, private, observedToken, &md, diags) {
 		return false
 	}
 	updated, httpResp, respBody, err := readJSON200(r.meta.Client.UpdateNetworkWithResponse(ctx, target.region, target.project, id,
@@ -638,8 +639,12 @@ func (r *networkResource) patchNetworkMetadata(ctx context.Context, target clust
 
 // A tag PATCH replaces the map, so the create token tag is read back and sent with it.
 func (r *networkResource) keepNetworkCreateToken(ctx context.Context, target clusterTarget, id string,
-	private privateState, md *metadataFields, diags *diag.Diagnostics) bool {
+	private privateState, observedToken string, md *metadataFields, diags *diag.Diagnostics) bool {
 	if md.Tags == nil {
+		return true
+	}
+	if heldUID(ctx, private) != "" {
+		md.Tags = keepCreateToken(md.Tags, observedToken)
 		return true
 	}
 	view, readDiags := readObject(ctx, nameNetwork, r.reader(target, id))
@@ -650,11 +655,6 @@ func (r *networkResource) keepNetworkCreateToken(ctx context.Context, target clu
 	if view == nil {
 		diags.AddError("The network disappeared before the update", fmt.Sprintf(
 			"Reading %q before updating its tags answered 404. No update was sent. Run a fresh plan to reconcile state.", id))
-		return false
-	}
-	if _, same := heldObject(ctx, private, view.uid); !same {
-		diags.AddError("The network changed identity before the update", fmt.Sprintf(
-			"The network %q now has a different UID. No update was sent. Run a fresh plan to reconcile state.", id))
 		return false
 	}
 	md.Tags = keepCreateToken(md.Tags, createTokenOf(view.tags))
@@ -720,6 +720,7 @@ func (r *networkResource) getNetwork(target clusterTarget, id string) stateRead[
 var networkStates = stateKind[networkView]{
 	name:     nameNetwork,
 	resource: networkResourceSuffix,
+	uid:      func(v networkView) string { return v.uid },
 	deleting: string(k0rdent.NetworkEVPNStateDeleting),
 	// The platform starts a delete only from active or failed, though the contract doesn't say so.
 	busy:  []string{string(k0rdent.NetworkEVPNStateCreating), string(k0rdent.NetworkEVPNStateUpdating)},
@@ -918,6 +919,7 @@ func networkStateFrom(ctx context.Context, n k0rdent.Network, prior networkModel
 		TagsAll:     md.TagsAll,
 		SelfLink:    stringOrNull(view.selfLink),
 		uid:         view.uid,
+		createToken: createTokenOf(view.tags),
 		VPC:         stringOrNull(view.vpc),
 		ClusterID:   stringOrNull(view.clusterID),
 		Type:        types.StringValue(view.kind),

@@ -26,6 +26,7 @@ import (
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/apiaudit"
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/fakeserver"
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/provider"
+	"github.com/k0rdent/terraform-provider-k0rdent/internal/testutil"
 )
 
 var endpoint string
@@ -62,6 +63,7 @@ var protoV6 = map[string]func() (tfprotov6.ProviderServer, error){
 }
 
 func TestMain(m *testing.M) {
+	testutil.IsolateGitEnv()
 	// `-sweep` runs the sweepers against whatever API the environment names
 	// and nothing else: no fake, no tests. terraform-plugin-testing's own
 	// TestMain does that and exits. See sweep_test.go.
