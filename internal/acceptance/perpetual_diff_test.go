@@ -5,6 +5,9 @@ import (
 	"context"
 	"fmt"
 	"net/http"
+	"net/http/httptest"
+	"os"
+	"os/exec"
 	"slices"
 	"strings"
 	"testing"
@@ -133,7 +136,56 @@ func perpetualDiffCases() []perpetualDiffCase {
 // object here carries the churn marker, the first step proves the fake really
 // did answer two different bodies, and the refresh and plan are repeated so
 // the varied fields go through every shape they take.
+func TestPerpetualDiffSkipsBeforeRealSetup(t *testing.T) {
+	t.Setenv("WALKTHROUGH_API_ONLY", "1")
+	var requests int
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests++
+		w.Header().Set("Content-Type", "application/json")
+		if r.Method == http.MethodPost && r.URL.Path == "/v1/regions/global/auth/token" {
+			if _, writeErr := w.Write([]byte(`{"access_token":"stand-in","expires_in":3600}`)); writeErr != nil {
+				t.Errorf("writing test response: %v", writeErr)
+			}
+			return
+		}
+		w.WriteHeader(http.StatusInternalServerError)
+	}))
+	defer server.Close()
+	terraformBin := os.Getenv("TF_ACC_TERRAFORM_PATH")
+	if terraformBin == "" {
+		var err error
+		terraformBin, err = exec.LookPath("terraform")
+		if err != nil {
+			skipTest(t, "the real-mode harness needs Terraform")
+		}
+	}
+	cmd := exec.Command(os.Args[0], "-test.run=^TestAccPlan_PerpetualDiff$/^vpc_security_groups$", "-test.v") //nolint:gosec // this test's own binary
+	cmd.Env = append(realStandInEnv(),
+		"TF_ACC=1",
+		"TF_ACC_TERRAFORM_PATH="+terraformBin,
+		realConfirm+"="+strings.TrimPrefix(server.URL, "http://"),
+		provider.EnvVar("ENDPOINT")+"="+server.URL,
+		provider.EnvVar("REGION")+"=region",
+		provider.EnvVar("PROJECT")+"=project",
+		provider.EnvVar("CLIENT_ID")+"=stand-in",
+		provider.EnvVar("CLIENT_SECRET")+"=stand-in",
+		realClusterType+"=cluster-type",
+		realWorkerPool+"=workers",
+	)
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("real-mode perpetual-diff run failed: %v\n%s", err, out)
+	}
+	if !strings.Contains(string(out), "fake only: perpetual-diff churn is a fake behavior") {
+		t.Fatalf("real-mode run did not report the fake-only skip:\n%s", out)
+	}
+	if requests != 0 {
+		t.Errorf("real-mode skip sent %d setup request(s)", requests)
+	}
+}
+
 func TestAccPlan_PerpetualDiff(t *testing.T) {
+	fakeOnly(t, "perpetual-diff churn is a fake behavior")
 	t.Parallel()
 	for _, c := range perpetualDiffCases() {
 		t.Run(c.kind, func(t *testing.T) {

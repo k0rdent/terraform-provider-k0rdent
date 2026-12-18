@@ -28,8 +28,12 @@ type platformAnswer struct {
 }
 
 func readFakeObject(path string) (platformAnswer, error) {
+	return readFakeObjectWith(currentAcceptanceAPI(), path)
+}
+
+func readFakeObjectWith(api acceptanceAPI, path string) (platformAnswer, error) {
 	var got platformAnswer
-	status, body, err := readFake(path)
+	status, body, err := api.read(path)
 	if err != nil || status != http.StatusOK {
 		return got, fmt.Errorf("reading %s: %d %v", path, status, err)
 	}

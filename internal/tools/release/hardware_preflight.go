@@ -134,21 +134,38 @@ func checkHardwareStorage(ctx context.Context, e env) error {
 	if err != nil {
 		return errors.New("the hardware storage check needs a valid API endpoint")
 	}
-	limit := k0rdent.Limit(500)
-	result, err := api.ListShareTypesWithResponse(ctx, e["K0RDENT_REGION"], &k0rdent.ListShareTypesParams{Limit: &limit})
-	if err != nil || result.JSON200 == nil {
-		return errors.New("could not read the hardware storage catalog")
+	params := k0rdent.ListShareTypesParams{Limit: new(k0rdent.Limit(500)), Offset: new(k0rdent.Offset)}
+	var total int64
+	complete := true
+	for {
+		result, err := api.ListShareTypesWithResponse(ctx, e["K0RDENT_REGION"], &params)
+		if err != nil || result.JSON200 == nil {
+			return errors.New("could not read the hardware storage catalog")
+		}
+		page := result.JSON200
+		if page.ShareTypes == nil || page.TotalCount == nil || (*params.Offset != 0 && *page.TotalCount != total) {
+			return nil
+		}
+		total = *page.TotalCount
+		if slices.ContainsFunc(*page.ShareTypes, func(share k0rdent.ShareType) bool {
+			return share.State == nil || *share.State == k0rdent.ShareTypeStateActive
+		}) {
+			return nil
+		}
+		offset, limit := int64(*params.Offset), int64(*params.Limit)
+		complete = complete && int64(len(*page.ShareTypes)) == min(limit, total-offset)
+		next := offset + limit
+		if next >= total {
+			if complete {
+				return errHardwareStorageUnavailable
+			}
+			return nil
+		}
+		if next > math.MaxInt32 {
+			return nil
+		}
+		*params.Offset += *params.Limit
 	}
-	page := result.JSON200
-	if page.ShareTypes == nil || page.TotalCount == nil || int64(len(*page.ShareTypes)) != *page.TotalCount {
-		return nil
-	}
-	if !slices.ContainsFunc(*page.ShareTypes, func(share k0rdent.ShareType) bool {
-		return share.State == nil || *share.State == k0rdent.ShareTypeStateActive
-	}) {
-		return errHardwareStorageUnavailable
-	}
-	return nil
 }
 
 // The walkthrough uses the first cluster worker pool and any with a positive minimum.

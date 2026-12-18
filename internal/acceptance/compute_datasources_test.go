@@ -30,29 +30,42 @@ var (
 // postFake sends what the provider never does, such as an upgrade, so a data
 // source has something to observe.
 func postFake(path, body string) error {
-	token, err := mintFakeToken()
+	return postFakeWith(currentAcceptanceAPI(), path, body)
+}
+
+func postFakeWith(api acceptanceAPI, path, body string) error {
+	resp, err := api.post(path, body)
 	if err != nil {
 		return err
 	}
-	req, err := http.NewRequest(http.MethodPost, endpoint+path, bytes.NewBufferString(body))
+	_ = resp.Body.Close()
+	return nil
+}
+
+func (a acceptanceAPI) post(path, body string) (*http.Response, error) {
+	token, err := a.token()
 	if err != nil {
-		return err
+		return nil, err
+	}
+	req, err := http.NewRequest(http.MethodPost, a.endpoint+path, bytes.NewBufferString(body))
+	if err != nil {
+		return nil, err
 	}
 	req.Header.Set("Authorization", "Bearer "+token)
 	req.Header.Set("Content-Type", "application/json")
-	resp, err := harnessHTTP.Do(req)
+	resp, err := a.client.Do(req)
 	if err != nil {
-		return err
+		return nil, err
 	}
-	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode/100 != 2 {
+		defer func() { _ = resp.Body.Close() }()
 		out, rerr := io.ReadAll(resp.Body)
 		if rerr != nil {
-			return fmt.Errorf("POST %s answered %d: %w", path, resp.StatusCode, rerr)
+			return nil, fmt.Errorf("POST %s answered %d: %w", path, resp.StatusCode, rerr)
 		}
-		return fmt.Errorf("POST %s answered %d: %s", path, resp.StatusCode, out)
+		return nil, fmt.Errorf("POST %s answered %d: %s", path, resp.StatusCode, out)
 	}
-	return nil
+	return resp, nil
 }
 
 func clusterReadConfig(name string) string {

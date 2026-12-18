@@ -415,8 +415,22 @@ func trackedPaths(args []string, staged bool) ([]string, error) {
 	return paths, nil
 }
 
+var pythonLineBoundaries = strings.NewReplacer(
+	"\r\n", "\n",
+	"\r", "\n",
+	"\v", "\n",
+	"\f", "\n",
+	"\x1c", "\n",
+	"\x1d", "\n",
+	"\x1e", "\n",
+	"\u0085", "\n",
+	"\u2028", "\n",
+	"\u2029", "\n",
+)
+
 func (rep *report) scan(r rules, path string, data []byte, rs []rule, useHashed bool) {
-	for n, line := range strings.Split(strings.ReplaceAll(string(data), "\r\n", "\n"), "\n") {
+	normalized := pythonLineBoundaries.Replace(string(data))
+	for n, line := range strings.Split(normalized, "\n") {
 		rep.scanLine(r, path, n+1, line, rs)
 		if !useHashed {
 			continue

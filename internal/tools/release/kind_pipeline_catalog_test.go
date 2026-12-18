@@ -16,6 +16,7 @@ import (
 	"os/exec"
 	"os/signal"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"syscall"
@@ -30,6 +31,7 @@ const (
 	kindFixtureAddressPoolsPath   = "/networking/address-pools"
 	kindFixtureMachineTypesPath   = "/infrastructure/machine-types"
 	kindFixtureTag                = "tf-kind-pipeline-fixture"
+	kindFixtureRunTag             = "tf-kind-pipeline-fixture-run"
 	kindFixtureGPU                = "gpu-worker"
 	kindFixtureCleanup            = "cleanup"
 	kindFixtureAvailable          = "available"
@@ -39,6 +41,8 @@ const (
 
 var kindFixtureCLIPath = regexp.MustCompile(`^/[A-Za-z0-9_./-]+$`)
 
+var errKindFixtureTransient = errors.New("temporary kind fixture inventory failure")
+
 type kindPipelineManifest struct {
 	Target kindFixtureTarget `json:"target"`
 	Seed   string            `json:"seed"`
@@ -47,8 +51,10 @@ type kindPipelineManifest struct {
 type kindPipelineFixture struct {
 	kindFixtureHTTP
 	kindPipelineManifest
-	env env
-	out io.Writer
+	env                 env
+	out                 io.Writer
+	createdMachineTypes map[string]bool
+	runNonce            string
 }
 
 type kindPipelinePool struct {
@@ -184,33 +190,49 @@ func (f kindPipelineFixture) machineType(p kindPipelinePool) string {
 	return "mt-deep-e2e-" + f.Seed + "-" + p.name
 }
 
-func (f kindPipelineFixture) publish(ctx context.Context) error {
+func (f *kindPipelineFixture) publish(ctx context.Context) error {
 	seed, err := strconv.ParseUint(f.Seed, 16, 32)
 	if err != nil {
 		return err
 	}
+	f.createdMachineTypes = map[string]bool{}
+	nonce := make([]byte, 8)
+	if _, err := rand.Read(nonce); err != nil {
+		return err
+	}
+	f.runNonce = hex.EncodeToString(nonce)
 	for i, p := range kindPipelinePools() {
 		name := f.machineType(p)
 		selector := map[string]any{"cpuCoresMin": p.cpu, "cpuCoresMax": p.cpu, "memoryGibMin": p.memory, "memoryGibMax": p.memory,
-			"tags": map[string][]string{kindFixtureTag: {f.Seed}}}
+			"tags": map[string][]string{kindFixtureTag: {f.Seed}, kindFixtureRunTag: {f.runNonce}}}
 		if p.name == kindFixtureGPU {
 			selector["gpuInstalledMin"], selector["gpuInstalledMax"] = 1, 1
 		}
-		if err := f.post(ctx, kindFixtureMachineTypesPath, map[string]any{
+		status, err := f.postStatus(ctx, kindFixtureMachineTypesPath, map[string]any{
 			"name": name, fixtureInfrastructureProvider: "nico", "selector": selector,
 			"config": map[string]any{"image": map[string]any{fixtureInfrastructureProvider: "nico",
 				"url": "https://example.invalid/image.qcow2", "checksum": strings.Repeat("0", 64)}},
-		}); err != nil {
+		})
+		if err != nil {
+			if status == 0 || status >= http.StatusInternalServerError {
+				cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), kindFixtureCleanupTimeout)
+				defer cancel()
+				if f.ownsMachineType(cleanup, name) {
+					f.createdMachineTypes[name] = true
+				}
+			}
 			return err
 		}
+		f.createdMachineTypes[name] = true
 		for slot := 0; slot < p.count; slot++ {
 			token := 30000 + int(seed%1900)*10 + i*3 + slot
 			if p.name == kindFixtureGPU {
 				token = 11000 + int(seed%490)*2 + slot
 			}
 			if err := f.post(ctx, "/infrastructure/servers", map[string]any{
-				fixtureDisplayName: fmt.Sprintf("pipeline-fixture-%s-%d-%d", f.Seed, i, slot),
-				"tags":             map[string]string{kindFixtureTag: f.Seed}, fixtureInfrastructureProvider: "nico",
+				fixtureDisplayName:            fmt.Sprintf("pipeline-fixture-%s-%d-%d", f.Seed, i, slot),
+				"tags":                        map[string]string{kindFixtureTag: f.Seed, kindFixtureRunTag: f.runNonce},
+				fixtureInfrastructureProvider: "nico",
 				"serverCreateParameters": map[string]any{
 					"bmc": map[string]any{"macAddress": fmt.Sprintf("02:%s:%s:%s:%s:%02x",
 						f.Seed[:2], f.Seed[2:4], f.Seed[4:6], f.Seed[6:], i*3+slot), "username": "fixture", "password": "fixture"},
@@ -237,6 +259,19 @@ func (f kindPipelineFixture) publish(ctx context.Context) error {
 		return err
 	}
 	return f.ensureClusterTypeVersion(ctx)
+}
+
+func (f kindPipelineFixture) ownsMachineType(ctx context.Context, name string) bool {
+	var row struct {
+		Name     string
+		Selector struct {
+			Tags map[string][]string
+		}
+	}
+	code, _, err := f.call(ctx, http.MethodGet, f.base()+kindFixtureMachineTypesPath+"/"+name, nil, &row)
+	return err == nil && code == http.StatusOK && row.Name == name &&
+		slices.Contains(row.Selector.Tags[kindFixtureTag], f.Seed) &&
+		slices.Contains(row.Selector.Tags[kindFixtureRunTag], f.runNonce)
 }
 
 func (f kindPipelineFixture) ensureClusterTypeVersion(ctx context.Context) error {
@@ -304,11 +339,16 @@ func (f kindPipelineFixture) clusterTypeBody() map[string]any {
 }
 
 func (f kindPipelineFixture) post(ctx context.Context, path string, body any) error {
+	_, err := f.postStatus(ctx, path, body)
+	return err
+}
+
+func (f kindPipelineFixture) postStatus(ctx context.Context, path string, body any) (int, error) {
 	code, _, err := f.call(ctx, http.MethodPost, f.base()+path, body, nil)
 	if err != nil || (code != http.StatusCreated && code != http.StatusAccepted) {
-		return fmt.Errorf("publishing %s returned HTTP %d: %v", path, code, err)
+		return code, fmt.Errorf("publishing %s returned HTTP %d: %v", path, code, err)
 	}
-	return nil
+	return code, nil
 }
 
 func (f kindPipelineFixture) waitState(ctx context.Context, path, want string) error {
@@ -330,21 +370,31 @@ type kindPipelineServer struct {
 }
 
 func (f kindPipelineFixture) servers(ctx context.Context) ([]kindPipelineServer, error) {
-	var result struct{ Servers []kindPipelineServer }
+	var result struct{ Servers json.RawMessage }
 	address := f.base() + "/infrastructure/servers?limit=25&tag=" + url.QueryEscape(kindFixtureTag+"="+f.Seed)
 	code, _, err := f.call(ctx, http.MethodGet, address, nil, &result)
+	if (err != nil && code == 0) || code/100 == 5 {
+		return nil, fmt.Errorf("%w: reading only fixture servers returned HTTP %d: %v", errKindFixtureTransient, code, err)
+	}
 	if err != nil || code != http.StatusOK {
 		return nil, fmt.Errorf("reading only fixture servers returned HTTP %d: %v", code, err)
 	}
-	for _, s := range result.Servers {
+	if len(result.Servers) == 0 || string(result.Servers) == "null" {
+		return nil, errors.New("server listing has no servers array")
+	}
+	var servers []kindPipelineServer
+	if err := json.Unmarshal(result.Servers, &servers); err != nil {
+		return nil, fmt.Errorf("decoding the server listing: %w", err)
+	}
+	for _, s := range servers {
 		if !kindFixtureSlug.MatchString(s.ID) || s.Tags[kindFixtureTag] != f.Seed || !strings.HasPrefix(s.DisplayName, "pipeline-fixture-"+f.Seed+"-") {
 			return nil, errors.New("server listing returned an object outside the fixture")
 		}
 	}
-	if len(result.Servers) > 6 {
+	if len(servers) > 6 {
 		return nil, errors.New("the server listing exceeded the six owned fixture servers")
 	}
-	return result.Servers, nil
+	return servers, nil
 }
 
 func (f kindPipelineFixture) serversReady(ctx context.Context) (bool, error) {
@@ -365,7 +415,7 @@ func (f kindPipelineFixture) waitServers(ctx context.Context) error {
 	ok := testwait.Retry(ctx, 120, time.Second, func(_ int) (bool, time.Duration) {
 		ready, err := f.serversReady(ctx)
 		failure = err
-		return ready || err != nil, time.Second
+		return ready || err != nil && !errors.Is(err, errKindFixtureTransient), time.Second
 	})
 	if !ok {
 		return errors.New("six synthetic fixture servers did not become claimable")
@@ -400,7 +450,11 @@ func (f kindPipelineFixture) remove(ctx context.Context, deferCatalogRetention b
 		failures = append(failures, f.deleteOwned(ctx, "/infrastructure/servers/"+s.ID, deferCatalogRetention))
 	}
 	for _, pool := range kindPipelinePools() {
-		failures = append(failures, f.deleteOwned(ctx, kindFixtureMachineTypesPath+"/"+f.machineType(pool), deferCatalogRetention))
+		name := f.machineType(pool)
+		if f.createdMachineTypes != nil && !f.createdMachineTypes[name] {
+			continue
+		}
+		failures = append(failures, f.deleteOwned(ctx, kindFixtureMachineTypesPath+"/"+name, deferCatalogRetention))
 	}
 	return errors.Join(failures...)
 }

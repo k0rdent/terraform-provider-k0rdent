@@ -6,6 +6,7 @@ import (
 	"go/parser"
 	"go/token"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"regexp"
 	"slices"
@@ -181,6 +182,67 @@ func readReleasePlatformFiles(t *testing.T) (goreleaser, makefile, artifacts str
 		texts[i] = string(raw)
 	}
 	return texts[0], texts[1], texts[2]
+}
+
+func assertReleaseTestSelection(t *testing.T, goos, goarch, name string, want bool) {
+	t.Helper()
+	dir := filepath.Join(repoRoot(t), "internal", "tools", "release")
+	cmd := exec.CommandContext(t.Context(), "go", "list", "-f", "{{range .TestGoFiles}}{{println .}}{{end}}", ".")
+	cmd.Dir = dir
+	cmd.Env = append(os.Environ(), "GOOS="+goos, "GOARCH="+goarch, "CGO_ENABLED=0")
+	output, err := cmd.Output()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var selected []string
+	for _, file := range strings.Fields(string(output)) {
+		raw, err := os.ReadFile(filepath.Join(dir, file))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if strings.Contains(string(raw), "func "+name+"(") {
+			selected = append(selected, file)
+		}
+	}
+	if got := len(selected) != 0; got != want {
+		t.Errorf("%s/%s: %s selected from %v, want selected = %v", goos, goarch, name, selected, want)
+	}
+}
+
+func TestCancellationCasesRequireHardwareRunner(t *testing.T) {
+	for _, name := range []string{
+		"TestHardwareCancellationWaitsForGroupCleanup",
+		"TestHardwareCancellationKillsStubbornChildrenAtDeadline",
+	} {
+		assertReleaseTestSelection(t, "solaris", "amd64", name, false)
+		assertReleaseTestSelection(t, "aix", "ppc64", name, false)
+		assertReleaseTestSelection(t, "linux", "amd64", name, true)
+	}
+}
+
+func TestSkippedReleaseCaseRequiresHardwareRunner(t *testing.T) {
+	const name = "TestRunMakeRejectsASkippedRequiredReleaseCase"
+	assertReleaseTestSelection(t, "windows", "amd64", name, false)
+	assertReleaseTestSelection(t, "linux", "amd64", name, true)
+}
+
+func TestReleasePackageCompilesOnSolarisAndAIX(t *testing.T) {
+	for _, platform := range []struct {
+		goos, goarch string
+	}{
+		{"solaris", "amd64"},
+		{"aix", "ppc64"},
+	} {
+		t.Run(platform.goos, func(t *testing.T) {
+			binary := filepath.Join(t.TempDir(), "release.test")
+			cmd := exec.Command("go", "test", "-c", "-o", binary, "./internal/tools/release")
+			cmd.Dir = repoRoot(t)
+			cmd.Env = append(os.Environ(), "GOOS="+platform.goos, "GOARCH="+platform.goarch, "CGO_ENABLED=0")
+			if output, err := cmd.CombinedOutput(); err != nil {
+				t.Fatalf("cross-compilation failed: %v\n%s", err, output)
+			}
+		})
+	}
 }
 
 func TestReleasePlatformsAgree(t *testing.T) {

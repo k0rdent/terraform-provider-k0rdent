@@ -30,6 +30,7 @@ var treeFiles = map[string]string{
 	"internal/tools/fakedrift/main.go":      "package main\n",
 	"internal/tools/realapi/main.go":        "package main\n",
 	"internal/realapi/check.go":             "package realapi\n",
+	"internal/realapi/capture.go":           "package realapi\n",
 	"internal/realapi/coverage.go":          "package realapi\n",
 	"internal/realapi/cli.go":               "package realapi\n",
 	"internal/realapi/hardware.go":          "package realapi\n",
@@ -55,7 +56,11 @@ var testManagedResources = []string{"k0rdent_kubernetes_cluster", "k0rdent_netwo
 
 func newTree(t *testing.T) string {
 	t.Helper()
-	repo := t.TempDir()
+	return newTreeAt(t, t.TempDir())
+}
+
+func newTreeAt(t *testing.T, repo string) string {
+	t.Helper()
 	paths, err := os.ReadFile("../../" + pathsFile)
 	if err != nil {
 		t.Fatal(err)
@@ -136,6 +141,19 @@ func TestCheckRecordRequiresDestroyInventory(t *testing.T) {
 		t.Fatal(err)
 	}
 	passes(t, "every destroy inventory passed", repo, false)
+}
+
+func TestCheckRecordRequiresDestroyInventoryInBracketCheckout(t *testing.T) {
+	t.Parallel()
+	repo := newTree(t)
+	write(t, filepath.Join(repo, "examples/walkthrough/network/main.tf"), "# network\n")
+	record(t, repo, "v1.3.0-rc.5", "PASS", Hashing)
+	bracketed := filepath.Join(filepath.Dir(repo), "provider [release]")
+	if err := os.Rename(repo, bracketed); err != nil {
+		t.Fatal(err)
+	}
+	failsWith(t, "bracketed checkout without network destroy inventory", bracketed, false,
+		"real-walkthrough/network-destroy inventory")
 }
 
 func TestCheckRecordRequiresZeroHostPeeringDestroyInventory(t *testing.T) {
@@ -318,6 +336,35 @@ func TestCheckRecord(t *testing.T) {
 	failsWith(t, "no record", repo, false, "no ci/real-api/record.json")
 }
 
+func TestVerifyFindsRepositoryFromSubdirectory(t *testing.T) {
+	repo := newTree(t)
+	record(t, repo, "v1.3.0-rc.5", "PASS", Hashing)
+	spaced := newTreeAt(t, filepath.Join(t.TempDir(), "repository "))
+	record(t, spaced, "v1.3.0-rc.5", "PASS", Hashing)
+	release := newTree(t)
+	write(t, filepath.Join(release, apiVersionFile), "v1.3.0-rc.6\n")
+	record(t, release, "v1.3.0-rc.6", "PASS", Hashing)
+	for _, tc := range []struct {
+		name, dir, version, scope string
+		args                      []string
+	}{
+		{"verify at root", repo, "v1.3.0-rc.5", "fake", []string{"verify"}},
+		{"verify in subdirectory", filepath.Join(repo, "internal"), "v1.3.0-rc.5", "fake", []string{"verify"}},
+		{"verify at root with trailing space", spaced, "v1.3.0-rc.5", "fake", []string{"verify"}},
+		{"verify below root with trailing space", filepath.Join(spaced, "internal"), "v1.3.0-rc.5", "fake", []string{"verify"}},
+		{"implicit release in subdirectory", filepath.Join(repo, "internal"), "v1.3.0-rc.5", "release", []string{"verify-release"}},
+		{"implicit release below root with trailing space", filepath.Join(spaced, "internal"), "v1.3.0-rc.5", "release", []string{"verify-release"}},
+		{"explicit release tree", filepath.Join(repo, "internal"), "v1.3.0-rc.6", "release", []string{"verify-release", release}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			code, out := runMain(t, tc.dir, tc.args...)
+			if code != 0 || !strings.Contains(out, "real-api record: API "+tc.version) || !strings.Contains(out, "covers this "+tc.scope) {
+				t.Fatalf("verification exited %d:\n%s", code, out)
+			}
+		})
+	}
+}
+
 // A release tree is hashed by its own ci/real-api/paths, and a change to the
 // lists or to the hashing says so plainly rather than blaming the code. An
 // entry has to be one path that matches a file.
@@ -414,14 +461,62 @@ func TestTheHashingIsPinned(t *testing.T) {
 
 // A record round-trips with its steps in order, so a failure names them in
 // the order the run wrote them.
+func TestHardwareMergeSeparatesAPIAndLandscape(t *testing.T) {
+	for _, tc := range []struct {
+		name                   string
+		oldAPI, oldLandscape   string
+		newLandscape           string
+		wantCoverage, wantRuns []string
+	}{
+		{"different API", "v1.3.0", "lab-b", "", []string{"group"}, []string{"new"}},
+		{"different landscape", "v1.3.1", "lab-a", "", []string{"group"}, []string{"new"}},
+		{"generic old landscape", "v1.3.1", "hardware", "hardware", []string{"group"}, []string{"new"}},
+		{"generic new landscape", "v1.3.1", "lab-b", "hardware", []string{"group"}, []string{"new"}},
+		{"matching record", "v1.3.1", "lab-b", "", []string{"cluster", "group"}, []string{"old", "new"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "hardware.json")
+			old := HardwareRecord{Code: "same-code", APIVersion: tc.oldAPI, Landscape: tc.oldLandscape,
+				Covered: []string{"cluster"}, Runs: []HardwareRun{{ID: "old", Covered: []string{"cluster"}}}}
+			if err := writeJSON(path, old); err != nil {
+				t.Fatal(err)
+			}
+			current := HardwareRecord{Code: "same-code", APIVersion: "v1.3.1", Landscape: cmpOr(tc.newLandscape, "lab-b")}
+			run := HardwareRun{ID: "new", Covered: []string{"group"}}
+			if err := mergeHardwareRecord(path, current, run); err != nil {
+				t.Fatal(err)
+			}
+			var got HardwareRecord
+			if err := readJSON(path, &got); err != nil {
+				t.Fatal(err)
+			}
+			if !slices.Equal(got.Covered, tc.wantCoverage) {
+				t.Errorf("coverage = %v, want %v", got.Covered, tc.wantCoverage)
+			}
+			var runs []string
+			for _, r := range got.Runs {
+				runs = append(runs, r.ID)
+			}
+			if !slices.Equal(runs, tc.wantRuns) {
+				t.Errorf("runs = %v, want %v", runs, tc.wantRuns)
+			}
+		})
+	}
+}
+
 func TestRecordKeepsItsStepOrder(t *testing.T) {
 	t.Parallel()
-	var r Record
-	if err := json.Unmarshal([]byte(`{"steps": {"live": "FAIL", "fake drift": "FAIL"}}`), &r); err != nil {
+	want := Record{Steps: orderedSteps{{"live", "FAIL"}, {"fake drift", "FAIL"}, {"apply", "PASS"}}}
+	raw, err := json.Marshal(want)
+	if err != nil {
 		t.Fatal(err)
 	}
-	if got := r.Steps; len(got) != 2 || got[0][0] != "live" || got[1][0] != "fake drift" {
-		t.Errorf("steps %q, want live then fake drift", got)
+	var got Record
+	if err := json.Unmarshal(raw, &got); err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(got.Steps, want.Steps) {
+		t.Errorf("steps after the write-read round trip = %q, want %q", got.Steps, want.Steps)
 	}
 }
 

@@ -4,6 +4,7 @@ import (
 	"context"
 	"reflect"
 	"regexp"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -57,6 +58,31 @@ func TestEveryAttributeDescriptionStatesItsSchema(t *testing.T) {
 	}
 }
 
+func renderedDefaultProblem(ctx context.Context, key string, v reflect.Value, providerConfig bool, doc string) string {
+	if providerConfig {
+		return ""
+	}
+	f := v.FieldByName("Default")
+	if !f.IsValid() || f.IsNil() {
+		return ""
+	}
+	def, ok := defaultValue(ctx, v)
+	if !ok {
+		return key + ": schema default has no derivable sentence"
+	}
+	if sentence := "Defaults to " + def + "."; !strings.Contains(doc, sentence) {
+		return key + ": missing rendered default " + strconv.Quote(sentence)
+	}
+	return ""
+}
+
+func TestRenderedDefaultChecksTheSchemaIndependently(t *testing.T) {
+	v := reflect.ValueOf(struct{ Default any }{Default: struct{}{}})
+	if got := renderedDefaultProblem(context.Background(), "resource k0rdent_file_store.consumers.access_level", v, false, ""); got == "" {
+		t.Fatal("a non-nil schema default with no derivable sentence was accepted")
+	}
+}
+
 var unreadableConstraint = regexp.MustCompile(`\b1 elements\b| \+ |satisfy all validations|-1\.5h`)
 
 func checkAttributeProse(ctx context.Context, t *testing.T, key string, v reflect.Value, scope scopeRole, providerConfig bool, want string) {
@@ -77,6 +103,9 @@ func checkAttributeProse(ctx context.Context, t *testing.T, key string, v reflec
 	}
 	if want != "" && !strings.Contains(doc, want) {
 		t.Errorf("%s: missing %q", key, want)
+	}
+	if problem := renderedDefaultProblem(ctx, key, v, providerConfig, doc); problem != "" {
+		t.Error(problem)
 	}
 	for _, limit := range validatorDescriptions(ctx, v) {
 		if unreadableConstraint.MatchString(limit) {

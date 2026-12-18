@@ -27,6 +27,7 @@ func scratchRepo(t *testing.T) string {
 	put(t, dir, "a.go", aGo("// One.", "// Two."))
 	put(t, dir, "internal/k0rdent/c.go", "package k0rdent\n\nfunc C() {\n\t// Not counted.\n}\n")
 	put(t, dir, "ci/comment-lines.tsv", "a.go\t2\n")
+	put(t, dir, "ci/comment-density.tsv", "provider\t3\t2\nsdk\t0\n")
 	git(t, dir, "add", ".")
 	commit(t, dir, "base")
 	git(t, dir, "checkout", "-q", "-b", "work")
@@ -178,6 +179,14 @@ func (T) G() {}
 		{"a new file with comments passes and stays unlisted", func(t *testing.T, dir string) {
 			put(t, dir, "b.go", "package a\n\n// New.\n// Also new.\n")
 		}, 0, "a.go\t2\n", ""},
+		{"a Git-quoted path warns against its reference", func(t *testing.T, dir string) {
+			put(t, dir, "ci/comment-lines.tsv", "a.go\t2\ndémo.go\t0\n")
+			put(t, dir, "démo.go", aGo("// One."))
+			git(t, dir, "add", "démo.go")
+		}, 0, "a.go\t2\ndémo.go\t0\n", "warning: démo.go: measured 1 comment lines, recorded 0 (info only)"},
+		{"an unlisted malformed fixture doesn't block the check", func(t *testing.T, dir string) {
+			put(t, dir, "testdata/invalid.go", "package invalid\n\nfunc Broken(")
+		}, 0, "a.go\t2\n", ""},
 		{"a committed rename above the reference warns", func(t *testing.T, dir string) {
 			rename(t, dir)
 			put(t, dir, "b/b.go", aGo("// One.", "// Two.", "// Three."))
@@ -202,6 +211,12 @@ func (T) G() {}
 			rename(t, dir)
 			put(t, dir, "d.go", "package a\n")
 		}, 0, "a.go\t2\nb/b.go\t5\n", ""},
+		{"a raised reference after a rename warns", func(t *testing.T, dir string) {
+			rename(t, dir)
+			put(t, dir, "ci/comment-lines.tsv", "b/b.go\t5\n")
+			git(t, dir, "add", ".")
+			commit(t, dir, "raise the renamed ceiling")
+		}, 0, "b/b.go\t5\n", "b/b.go ceiling rose from 2 to 5 (renamed from a.go)"},
 		{"a directive doesn't count", func(t *testing.T, dir string) {
 			put(t, dir, "a.go", "//go:build linux\n\n"+aGoThen("\nvar _ = 1 //nolint:unused\n\nvar _ = 2 //nolint:unused // a reason\n", "// One.", "// Two.", "//line a.go:1"))
 		}, 0, "a.go\t2\n", ""},
@@ -239,6 +254,62 @@ func (T) G() {}
 	}
 }
 
+func TestDefaultBaseUnavailableSkipsComparison(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		args []string
+		want int
+	}{
+		{name: "default per-file", want: 0},
+		{name: "default density", args: []string{"-density-baseline", "ci/comment-density.tsv"}, want: 0},
+		{name: "explicit default per-file", args: []string{"-base", "origin/main"}, want: 2},
+		{name: "explicit default density", args: []string{"-base", "origin/main", "-density-baseline", "ci/comment-density.tsv"}, want: 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := scratchRepo(t)
+			if tc.want == 0 && len(tc.args) > 0 {
+				put(t, dir, "ci/comment-density.tsv", "provider\t6\t4\nsdk\t0\n")
+			}
+			var stdout, stderr bytes.Buffer
+			if got := run(tc.args, dir, &stdout, &stderr); got != tc.want {
+				t.Fatalf("run(%v) = %d, want %d\nstdout: %s\nstderr: %s", tc.args, got, tc.want, stdout.String(), stderr.String())
+			}
+			if tc.want == 2 && !strings.Contains(stderr.String(), "origin/main") {
+				t.Fatalf("explicit base error did not name origin/main: %s", stderr.String())
+			}
+		})
+	}
+}
+
+func TestRunReportsUnavailableExplicitBase(t *testing.T) {
+	for _, args := range [][]string{{"-base", "no-such-branch"}, {"-base", "no-such-branch", "-density-baseline", "ci/comment-density.tsv"}} {
+		dir := scratchRepo(t)
+		var stdout, stderr bytes.Buffer
+		if got := run(args, dir, &stdout, &stderr); got != 2 || !strings.Contains(stderr.String(), "no-such-branch") {
+			t.Fatalf("run(%v) = %d, want 2 naming the missing base\nstdout: %s\nstderr: %s", args, got, stdout.String(), stderr.String())
+		}
+	}
+}
+
+func TestMissingCommentRowWarns(t *testing.T) {
+	dir := scratchRepo(t)
+	put(t, dir, "ci/comment-lines.tsv", "")
+	var stdout, stderr bytes.Buffer
+	if got := run([]string{"-base", "main"}, dir, &stdout, &stderr); got != 0 || !strings.Contains(stderr.String(), "a.go has no ceiling") {
+		t.Fatalf("missing row exit = %d, want 0 naming a.go\nstdout: %s\nstderr: %s", got, stdout.String(), stderr.String())
+	}
+}
+
+func TestTheRatchetAcceptsAnAbsoluteBaseline(t *testing.T) {
+	t.Parallel()
+	dir := scratchRepo(t)
+	var stdout, stderr bytes.Buffer
+	args := []string{"-base", "main", "-baseline", filepath.Join(dir, "ci", "comment-lines.tsv")}
+	if got := run(args, dir, &stdout, &stderr); got != 0 {
+		t.Fatalf("absolute baseline exit = %d, want 0\nstdout: %s\nstderr: %s", got, stdout.String(), stderr.String())
+	}
+}
+
 func TestWriteRecordsTheCurrentCounts(t *testing.T) {
 	t.Parallel()
 	dir := scratchRepo(t)
@@ -249,6 +320,67 @@ func TestWriteRecordsTheCurrentCounts(t *testing.T) {
 	}
 	if got, want := baseline(t, dir), "a.go\t2\nb.go\t1\n"; got != want {
 		t.Errorf("baseline %q, want %q", got, want)
+	}
+}
+
+func TestWriteRejectsPathsThatBreakTheBaseline(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct{ name, path string }{
+		{"tab", "with\ttab.go"},
+		{"newline", "with\nnewline.go"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := scratchRepo(t)
+			put(t, dir, tc.path, aGo("// One."))
+			git(t, dir, "add", "--", tc.path)
+			var stdout, stderr bytes.Buffer
+			status := run([]string{"-write"}, dir, &stdout, &stderr)
+			if status != 2 || !strings.Contains(stderr.String(), "cannot represent") {
+				t.Errorf("write exit = %d, want 2 with a path representation error\nstdout: %sstderr: %s", status, &stdout, &stderr)
+			}
+			if got := baseline(t, dir); got != "a.go\t2\n" {
+				t.Errorf("write changed the baseline to %q", got)
+			}
+			stdout.Reset()
+			stderr.Reset()
+			if status := run([]string{"-base", "main"}, dir, &stdout, &stderr); status != 0 {
+				t.Errorf("check after write exited %d, want 0: %s", status, &stderr)
+			}
+		})
+	}
+}
+
+func TestChangedCommentReferences(t *testing.T) {
+	for _, tc := range []struct {
+		name, flag, path, want string
+	}{
+		{"per-file", "-baseline", "ci/comment-lines.tsv", "a.go ceiling rose from 2 to 5"},
+		{"density", "-density-baseline", "ci/comment-density.tsv", "density ceiling rose from 2 over 3 code lines to 5 over 3 code lines"},
+		{"per-file-default", "", "", "a.go ceiling rose from 2 to 5"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := scratchRepo(t)
+			put(t, dir, "ci/comment-lines.tsv", "a.go\t5\n")
+			put(t, dir, "ci/comment-density.tsv", "provider\t3\t5\nsdk\t0\n")
+			git(t, dir, "add", ".")
+			commit(t, dir, "raise tracked ceilings")
+			check := func(args []string, runDir string) {
+				t.Helper()
+				var stdout, stderr bytes.Buffer
+				if got := run(args, runDir, &stdout, &stderr); got != 0 || !strings.Contains(stderr.String(), tc.want) {
+					t.Errorf("run(%v, %q): exit %d, want 0 with %q\nstdout: %s\nstderr: %s", args, runDir, got, tc.want, stdout.String(), stderr.String())
+				}
+			}
+			if tc.flag == "" {
+				check([]string{"-base", "main"}, dir)
+			} else {
+				t.Chdir(dir)
+				for _, path := range []string{tc.path, filepath.Join(dir, tc.path)} {
+					check([]string{"-base", "main", tc.flag, path}, ".")
+				}
+			}
+			git(t, dir, "diff", "--exit-code")
+		})
 	}
 }
 

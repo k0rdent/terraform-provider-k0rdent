@@ -10,6 +10,8 @@ func TestDocsStyleFindsEachPlantedRule(t *testing.T) {
 	for _, test := range []struct{ name, body, rule string }{
 		{"dash", "Read — then plan.", "em-dash"},
 		{"semicolon", "Read first; then plan.", "semicolon"},
+		{"numeric semicolon entity", "Read first&#59; then plan.", "semicolon"},
+		{"named semicolon entity", "Read first&semi; then plan.", "semicolon"},
 		{"list label", "- **State:** ready.", "bold-label"},
 		{"ordered label", "1. **State**: ready.", "bold-label"},
 		{"garnering", "The tool is garnering interest.", "vocabulary"},
@@ -31,6 +33,14 @@ func TestDocsStyleFindsEachPlantedRule(t *testing.T) {
 				t.Fatalf("expected one %s hit on line 1, got %v", test.rule, hits)
 			}
 		})
+	}
+}
+
+func TestDocsStyleReportsThePhysicalMatchLine(t *testing.T) {
+	t.Parallel()
+	hits := scanDocsStyle([]byte("Read first\n; then plan."))
+	if got := hits["semicolon"]; len(got) != 1 || got[0] != 2 {
+		t.Fatalf("semicolon on physical line 2 reported as %v", got)
 	}
 }
 

@@ -286,11 +286,19 @@ func hashBlob(s string) (string, error) {
 	return strings.TrimSpace(out), err
 }
 
+func withoutGitRepoEnv(env []string) []string {
+	return slices.DeleteFunc(env, func(v string) bool {
+		key, _, _ := strings.Cut(v, "=")
+		return key == "GIT_DIR" || key == "GIT_WORK_TREE" || key == "GIT_INDEX_FILE"
+	})
+}
+
 func git(dir, stdin string, args ...string) (string, error) {
 	if dir != "" {
 		args = append([]string{"-C", dir}, args...)
 	}
 	cmd := exec.Command("git", args...)
+	cmd.Env = withoutGitRepoEnv(os.Environ())
 	cmd.Stdin = strings.NewReader(stdin)
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
@@ -625,7 +633,8 @@ func WriteRecord(tree, api, cli string, landscapeGaps []string, inventories orde
 func mergeHardwareRecord(path string, r HardwareRecord, run HardwareRun) error {
 	var old HardwareRecord
 	r.Covered, r.Runs = run.Covered, []HardwareRun{run}
-	if err := readJSON(path, &old); err == nil && old.Code == r.Code {
+	if err := readJSON(path, &old); err == nil && old.Code == r.Code && old.APIVersion == r.APIVersion &&
+		old.Landscape == r.Landscape && old.Landscape != "hardware" && r.Landscape != "hardware" {
 		r.Covered = slices.Compact(slices.Sorted(slices.Values(append(append([]string{}, old.Covered...), run.Covered...))))
 		r.Runs = append(slices.DeleteFunc(old.Runs, func(o HardwareRun) bool { return o.ID == run.ID }), run)
 	}

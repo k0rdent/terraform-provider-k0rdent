@@ -54,7 +54,7 @@
   "ClusterDestroy": [
     {
       "model": ["action.Init", "action.ReadBeforeDelete", "phase.preread", "field.tracked", "field.policy", "field.remote", "field.phase"],
-      "code": ["internal/provider/resource_kubernetes_cluster.go#clusterResource.Delete", "internal/provider/cluster_cancel.go#clusterDelete.preread", "internal/provider/cluster_cancel.go#clusterDelete.observe", "internal/provider/cluster_destroy_busy.go#destroyBusyOf"],
+      "code": ["internal/provider/resource_kubernetes_cluster.go#clusterResource.Delete", "internal/provider/resource_kubernetes_cluster.go#clusterResource.destroy", "internal/provider/cluster_cancel.go#clusterDelete.preread", "internal/provider/cluster_cancel.go#clusterDelete.observe", "internal/provider/cluster_destroy_busy.go#destroyBusyOf"],
       "tests": ["internal/provider/cluster_cancel_internal_test.go#TestDestroySendsNothingToAnotherClusterUnderTheID", "internal/provider/cluster_cancel_internal_test.go#TestDestroyWaitsOutADeleteAlreadyRunning", "internal/provider/cluster_destroy_replay_internal_test.go#TestClusterDestroyModelReplay"]
     },
     {
@@ -69,7 +69,7 @@
     },
     {
       "model": ["action.WaitDelete", "action.FinishTeardown", "action.CommitAbsent", "phase.wait-delete", "phase.commit", "phase.done", "remote.deleting", "remote.absent"],
-      "code": ["internal/provider/cluster_wait.go#clusterResource.waitForDeleted", "internal/provider/resource_kubernetes_cluster.go#clusterResource.Delete", "internal/k0rdent/fake/kinds.go#kind[T].read", "internal/k0rdent/fake/kinds.go#kind[T].tearDown", "internal/k0rdent/fake/kinds.go#clusterKind", "internal/provider/cluster_lifecycle.go#clusterReadStates", "internal/provider/cluster_lifecycle.go#clusterStateKind", "internal/provider/cluster_update_identity.go#heldCluster.get"],
+      "code": ["internal/provider/cluster_wait.go#clusterResource.waitForDeleted", "internal/provider/resource_kubernetes_cluster.go#clusterResource.Delete", "internal/provider/resource_kubernetes_cluster.go#clusterResource.destroy", "internal/k0rdent/fake/kinds.go#kind[T].read", "internal/k0rdent/fake/kinds.go#kind[T].tearDown", "internal/k0rdent/fake/kinds.go#clusterKind", "internal/k0rdent/fake/kinds.go#deleteWaiterProbeReads", "internal/provider/cluster_lifecycle.go#clusterReadStates", "internal/provider/cluster_lifecycle.go#clusterStateKind", "internal/provider/cluster_update_identity.go#heldCluster.get"],
       "tests": ["internal/k0rdent/fake/teardown_test.go#TestAClusterBeingTornDownKeepsItsNodePools", "internal/provider/cluster_cancel_internal_test.go#TestDestroyWaitsOutADeleteAlreadyRunning", "internal/provider/cluster_destroy_replay_internal_test.go#TestClusterDestroyModelReplay"]
     },
     {

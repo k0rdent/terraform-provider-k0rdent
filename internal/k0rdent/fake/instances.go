@@ -269,17 +269,22 @@ func instanceGone(w http.ResponseWriter, id string) {
 
 func narrowedAddresses(instances []fakeInstance, n fakeConsumerNetwork) ([]string, bool) {
 	var out []string
+	matched := false
 	for _, in := range instances {
 		switch {
-		case in.degraded:
-			// Not checked on API v1.3.1, and it has no address to give.
 		case n.Type == "ethernet" && n.MacAddress != nil && strings.EqualFold(*n.MacAddress, in.mac):
-			out = append(out, in.ethernet)
+			matched = true
+			if !in.degraded {
+				out = append(out, in.ethernet)
+			}
 		case n.Type == "infiniband" && n.GUID != nil && strings.EqualFold(*n.GUID, in.guid):
-			out = append(out, in.ibA)
+			matched = true
+			if !in.degraded {
+				out = append(out, in.ibA)
+			}
 		}
 	}
-	return out, len(out) > 0
+	return out, matched
 }
 
 const (

@@ -1,4 +1,4 @@
-//go:build unix
+//go:build unix && !aix && !solaris
 
 package main
 
@@ -47,13 +47,31 @@ func interruptHardwareProcess(ctx context.Context, group int, done <-chan error,
 	interrupt := hardwareSignal(group, syscall.SIGINT)
 	timer := time.NewTimer(grace)
 	defer timer.Stop()
+	ticker := time.NewTicker(10 * time.Millisecond)
+	defer ticker.Stop()
 	var result error
-	select {
-	case result = <-done:
-	case <-timer.C:
-		result = errors.Join(hardwareSignal(group, syscall.SIGKILL), <-done)
+	running := true
+	for {
+		select {
+		case result = <-done:
+			done = nil
+			if !running {
+				return errors.Join(ctx.Err(), interrupt, result)
+			}
+		case <-ticker.C:
+			err := syscall.Kill(-group, 0)
+			running = err == nil || !errors.Is(err, syscall.ESRCH)
+			if !running && done == nil {
+				return errors.Join(ctx.Err(), interrupt, result)
+			}
+		case <-timer.C:
+			kill := hardwareSignal(group, syscall.SIGKILL)
+			if done != nil {
+				result = <-done
+			}
+			return errors.Join(ctx.Err(), interrupt, result, kill)
+		}
 	}
-	return errors.Join(ctx.Err(), interrupt, result, hardwareSignal(group, syscall.SIGKILL))
 }
 
 func hardwareSignal(group int, signal syscall.Signal) error {

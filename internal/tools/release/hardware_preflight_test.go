@@ -128,6 +128,40 @@ func TestHardwareStorageRequiresCompleteEvidenceOfUnavailableStorage(t *testing.
 	}
 }
 
+func TestStorageShortCatalogPage(t *testing.T) {
+	t.Parallel()
+	token := hardwareQuotaHTTP(t, "3")
+	offsets := make(chan string, 3)
+	api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v1/regions/region-a/storage/share-types" {
+			token.ServeHTTP(w, r)
+			return
+		}
+		offset := r.URL.Query().Get("offset")
+		offsets <- offset
+		w.Header().Set("Content-Type", "application/json")
+		const inactive = `{"state":"creating"}`
+		entries := inactive
+		switch offset {
+		case "0":
+			entries = strings.Repeat(inactive+",", 498) + inactive
+		case "499":
+			entries = inactive + "," + inactive
+		}
+		_, _ = fmt.Fprintf(w, `{"shareTypes":[%s],"totalCount":501}`, entries)
+	}))
+	t.Cleanup(api.Close)
+	err := checkHardwareStorage(t.Context(), hardwarePreflightEnv(api.URL, api.URL))
+	close(offsets)
+	var seen []string
+	for offset := range offsets {
+		seen = append(seen, offset)
+	}
+	if err != nil || strings.Join(seen, ",") != "0,500" {
+		t.Fatalf("offsets = %v and err = %v, want offsets 0 and 500 with an inconclusive result", seen, err)
+	}
+}
+
 func TestHardwareCapacityPreflight(t *testing.T) {
 	tests := []struct {
 		name         string

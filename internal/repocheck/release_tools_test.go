@@ -72,7 +72,7 @@ func readReleaseFixture(t *testing.T, dir, name string) string {
 func initReleaseFixture(t *testing.T) string {
 	t.Helper()
 	dir := t.TempDir()
-	gitIn(t, dir, "init", "-q")
+	gitInScratch(t, dir, "init", "-q")
 	return dir
 }
 
@@ -181,7 +181,7 @@ func TestReleaseSecretScan(t *testing.T) {
 		writeReleaseFixture(t, dir, name, readReleaseFixture(t, root, name), 0o600)
 	}
 	writeReleaseFixture(t, dir, "clean.go", "package x\n", 0o600)
-	gitIn(t, dir, "add", "-A")
+	gitInScratch(t, dir, "add", "-A")
 	expectReleaseTool(t, canBeClean, dir, gate, "secrets")
 
 	// The fixed synthetic values are split so the test source can be scanned.
@@ -190,7 +190,7 @@ func TestReleaseSecretScan(t *testing.T) {
 	plant := func(content string) {
 		t.Helper()
 		writeReleaseFixture(t, dir, "planted.go", content, 0o600)
-		gitIn(t, dir, "add", "planted.go")
+		gitInScratch(t, dir, "add", "planted.go")
 	}
 
 	tokenSource := fmt.Sprintf("token := %q\n", "ghp_"+token)
@@ -204,11 +204,11 @@ func TestReleaseSecretScan(t *testing.T) {
 
 	writeReleaseFixture(t, dir, "planted.go", "package x\n", 0o600)
 	expectReleaseTool(t, expectFinding, dir, gate, "secrets", "--staged")
-	gitIn(t, dir, "add", "planted.go")
+	gitInScratch(t, dir, "add", "planted.go")
 	writeReleaseFixture(t, dir, "planted.go", tokenSource, 0o600)
 	expectReleaseTool(t, canBeClean, dir, gate, "secrets", "--staged")
 
-	gitIn(t, dir, "add", "planted.go")
+	gitInScratch(t, dir, "add", "planted.go")
 	expectReleaseTool(t, expectFinding, dir, filepath.Join(root, "scripts", "hooks", "pre-commit"))
 	expectReleaseTool(t, []int{2}, dir, gate, "secrets", "--bogus")
 	const sums = "ci/gitleaks/go.sum"
@@ -222,6 +222,37 @@ func TestReleaseSecretScan(t *testing.T) {
 	out := expectReleaseTool(t, []int{2}, dir, gate, "secrets")
 	if !strings.Contains(out, "checksum mismatch") {
 		t.Fatalf("gitleaks build should refuse the planted checksum\n%s", out)
+	}
+}
+
+func TestSecretsTargetSelectsStagedHygiene(t *testing.T) {
+	out := expectReleaseTool(t, []int{0}, repoRoot(t), "make", "--no-print-directory", "-n", "secrets-test")
+	recipe := regexp.MustCompile(`(?m)^REPOCHECK_RELEASE_TOOLS=1 go test .* -run '([^']+)'$`).FindStringSubmatch(out)
+	if recipe == nil {
+		t.Fatalf("secrets-test has no opted-in test selector:\n%s", out)
+	}
+	selector := regexp.MustCompile(recipe[1])
+	for _, name := range []string{"TestReleaseSecretScan", "TestPreCommitChecksStagedHygiene"} {
+		if !selector.MatchString(name) {
+			t.Errorf("secrets-test selector %q excludes %s", selector, name)
+		}
+	}
+}
+
+func TestPreCommitChecksStagedHygiene(t *testing.T) {
+	root := startReleaseToolTest(t)
+	dir := initReleaseFixture(t)
+	for _, name := range []string{".gitleaks.toml", ".go-release-version", "ci/gitleaks/go.mod", "ci/gitleaks/go.sum", ".github/public-text/denylist.txt", ".github/public-text/allowlist.txt", ".github/public-text/hashed.txt"} {
+		writeReleaseFixture(t, dir, name, readReleaseFixture(t, root, name), 0o600)
+	}
+	writeReleaseFixture(t, dir, "example.tfstate", "{}\n", 0o600)
+	gitInScratch(t, dir, "add", "--", "example.tfstate")
+	code, out := runReleaseTool(t, dir, filepath.Join(root, "scripts", "hooks", "pre-commit"))
+	if code == 0 {
+		t.Fatalf("the pre-commit hook accepted a staged state file\n%s", out)
+	}
+	if !strings.Contains(out, "example.tfstate has the restricted extension .tfstate") {
+		t.Fatalf("the pre-commit hook should report the staged state file\n%s", out)
 	}
 }
 

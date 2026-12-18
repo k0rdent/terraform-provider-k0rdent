@@ -83,7 +83,8 @@ func (o *objects) instanceGroupVPC(version fakeVersion, id, uid string) {
 }
 
 func (o *objects) vpcForOwner(ownerKind, ownerID, ownerUID string) {
-	vpc := "vpc-" + ownerID
+	withNetworks := !strings.Contains(ownerID, noSubnetsMarker)
+	vpc := o.nextVPCName(ownerKind, ownerID, withNetworks)
 	backend := "nico"
 	if strings.Contains(ownerID, ufoBackendMarker) {
 		backend = "ufo"
@@ -96,7 +97,7 @@ func (o *objects) vpcForOwner(ownerKind, ownerID, ownerUID string) {
 	o.vpcs[at{id: vpc}] = v
 
 	var prefixes []string
-	if !strings.Contains(ownerID, noSubnetsMarker) {
+	if withNetworks {
 		network, subnet := vpc+"-net", vpc+"-net-sub"
 		o.networks[at{id: network}] = &fakeNetwork{
 			id: network, uid: o.newUID("network", network),
@@ -124,6 +125,40 @@ func (o *objects) vpcForOwner(ownerKind, ownerID, ownerUID string) {
 	o.groupsSec[at{id: g.id}] = g
 	v.defaultGroup = g.id
 	v.securityGroups = []string{g.id}
+}
+
+func (o *objects) nextVPCName(kind, id string, withNetworks bool) string {
+	const maxVPCName = 63
+	budget := maxVPCName
+	if withNetworks {
+		budget -= len("-net-sub")
+	}
+	id = strings.Map(func(r rune) rune {
+		if (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') {
+			return r
+		}
+		return '-'
+	}, strings.ToLower(id))
+	take := func(prefix, suffix string) string {
+		return strings.TrimRight(prefix[:min(len(prefix), budget-len(suffix))], "-") + suffix
+	}
+	free := func(candidate string) bool {
+		network := candidate + "-net"
+		return o.vpcs[at{id: candidate}] == nil &&
+			(!withNetworks || o.networks[at{id: network}] == nil && o.subnets[at{network, network + "-sub"}] == nil)
+	}
+	if primary := take("vpc-"+id, ""); free(primary) {
+		return primary
+	}
+	fallback := "vpc-" + strings.ReplaceAll(kind, "_", "-") + "-" + id
+	if candidate := take(fallback, ""); free(candidate) {
+		return candidate
+	}
+	for i := 2; ; i++ {
+		if candidate := take(fallback, "-"+strconv.Itoa(i)); free(candidate) {
+			return candidate
+		}
+	}
 }
 
 const maxDefaultGroupPrefixes = 16
@@ -174,6 +209,15 @@ func defaultGroup(v *fakeVPC, prefixes []string) *fakeSecurityGroup {
 			"without this group replaces it."),
 		ingress: ingress,
 		egress:  egress,
+	}
+}
+
+func (o *objects) dropOwner(ownerKind, ownerID string) {
+	for key, vpc := range o.vpcs {
+		if vpc.ownerKind == ownerKind && vpc.owner == ownerID {
+			o.dropOwnerNetwork(key.id)
+			o.dropVPC(key.id)
+		}
 	}
 }
 

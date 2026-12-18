@@ -159,8 +159,14 @@ func (d *clusterDelete) ask(ctx context.Context) bool {
 			return next == deleteNextWait
 		}
 	}
-	addAPIError(d.diags, opDeleteCluster, d.refused.HTTP, d.refused.Body, nil)
+	d.reportRefused(ctx)
 	return false
+}
+
+func (d *clusterDelete) reportRefused(ctx context.Context) {
+	reportDeleteOutcome(ctx, d.diags, nameCluster, k0rdent.CheckResponse(d.refused.HTTP, d.refused.Body), func() {
+		addAPIError(d.diags, opDeleteCluster, d.refused.HTTP, d.refused.Body, nil)
+	})
 }
 
 func (d *clusterDelete) send(ctx context.Context) deleteNext {
@@ -172,14 +178,18 @@ func (d *clusterDelete) send(ctx context.Context) deleteNext {
 	}
 	switch {
 	case err != nil:
-		addAPIError(d.diags, opDeleteCluster, nil, nil, err)
+		reportDeleteAnswer(ctx, d.diags, nameCluster, err, func() {
+			addAPIError(d.diags, opDeleteCluster, nil, nil, err)
+		})
 		return deleteNextStop
 	case isNotFound(resp, raw):
 		return deleteNextStop
 	case status/100 == 2:
 		return deleteNextWait
 	case status != http.StatusConflict:
-		addAPIError(d.diags, opDeleteCluster, resp, raw, nil)
+		reportDeleteAnswer(ctx, d.diags, nameCluster, k0rdent.CheckResponse(resp, raw), func() {
+			addAPIError(d.diags, opDeleteCluster, resp, raw, nil)
+		})
 		return deleteNextStop
 	}
 	d.refused = answer
@@ -207,8 +217,7 @@ func (d *clusterDelete) confirmUnanswered(ctx context.Context, answer *http.Resp
 	case settled:
 		addAdvisedError(d.diags, "Could not delete the cluster", fmt.Sprintf("The platform didn't say whether it "+
 			"took the delete, %d times, and the cluster still reads `%s` under the UID this state holds. "+
-			"Nothing more was sent. Run `terraform destroy` again: it reads the cluster first, and waits "+
-			"for a delete already under way.", maxDeleteAsks, current.state), deleteAnswer(answer, raw, err))
+			"Nothing more was sent. %s", maxDeleteAsks, current.state, deleteCommandAdvice), deleteAnswer(answer, raw, err))
 		return deleteNextStop, true
 	}
 	return deleteNextStop, false
@@ -217,7 +226,9 @@ func (d *clusterDelete) confirmUnanswered(ctx context.Context, answer *http.Resp
 func (d *clusterDelete) afterConflict(ctx context.Context) deleteNext {
 	current, err := d.read(ctx)
 	if err != nil {
-		addWaitError(d.diags, "Could not read the cluster after the platform refused to delete it", err)
+		reportDeleteOutcome(ctx, d.diags, nameCluster, err, func() {
+			addWaitError(d.diags, "Could not read the cluster after the platform refused to delete it", err)
+		})
 		return deleteNextStop
 	}
 	if !current.found {
@@ -229,7 +240,7 @@ func (d *clusterDelete) afterConflict(ctx context.Context) deleteNext {
 	case deleteAsksAgain:
 		d.asked++
 	case deleteGivesUp:
-		addAPIError(d.diags, opDeleteCluster, d.refused.HTTP, d.refused.Body, nil)
+		d.reportRefused(ctx)
 		return deleteNextStop
 	case deleteCancelsFirst:
 		if !d.r.cancelOperation(ctx, d.h.target, d.h.id, d.read, current, d.diags) {
@@ -243,7 +254,10 @@ func (d *clusterDelete) afterConflict(ctx context.Context) deleteNext {
 		}
 		d.waits++
 	default:
-		addWaitError(d.diags, "Could not delete the cluster", unknownStateError(nameCluster, string(current.state)))
+		unknown := unknownStateError(nameCluster, string(current.state))
+		reportDeleteOutcome(ctx, d.diags, nameCluster, unknown, func() {
+			addWaitError(d.diags, "Could not delete the cluster", unknown)
+		})
 		return deleteNextStop
 	}
 	return deleteNextAsk
@@ -263,7 +277,7 @@ func (r *clusterResource) awaitOperation(ctx context.Context, id string, read fu
 	advice := awaitTimedOutAdvice(string(now.state), keep)
 	if waited > 0 {
 		if err := sleepOrCancel(ctx, fullJitter(backoffCeiling(r.meta.Wait, waited-1, time.Minute))); err != nil {
-			addAdvisedError(diags, summary, advice, err)
+			reportDeleteOutcome(ctx, diags, nameCluster, err, func() { addAdvisedError(diags, summary, advice, err) })
 			return false
 		}
 	}
@@ -271,7 +285,7 @@ func (r *clusterResource) awaitOperation(ctx context.Context, id string, read fu
 		map[string]any{nameCluster: id, nameState: string(now.state), nameExecution: now.execution, "waited": waited})
 	_, err := waitForClusterOperation(ctx, r.meta.Wait, "the cluster's operation to finish", read, nil)
 	if err != nil {
-		addClusterWaitError(diags, summary, advice, err)
+		reportDeleteOutcome(ctx, diags, nameCluster, err, func() { addClusterWaitError(diags, summary, advice, err) })
 		return false
 	}
 	return true
@@ -308,13 +322,15 @@ func (r *clusterResource) cancelOperation(ctx context.Context, target clusterTar
 	refusedOnce := false
 	for {
 		if now.execution == "" {
-			addAdvisedError(diags, "Could not cancel the cluster's in-flight operation", fmt.Sprintf(
-				"The cluster is `%s`, and the platform deletes a cluster only once it is `active` or `failed`, "+
-					"so the destroy cancels the running operation first. The platform cancels an operation only "+
-					"by the id in the cluster's `operation.executionId`, and the cluster names none, so there "+
-					"was nothing to cancel. Nothing was deleted and the cluster stays in state. Once the "+
-					"cluster names its operation, or settles, the destroy can be run again.", now.state),
-				fmt.Errorf("the cluster is %s and reports no operation.executionId", now.state))
+			unnamed := fmt.Errorf("the cluster is %s and reports no operation.executionId", now.state)
+			reportDeleteOutcome(ctx, diags, nameCluster, unnamed, func() {
+				addAdvisedError(diags, "Could not cancel the cluster's in-flight operation", fmt.Sprintf(
+					"The cluster is `%s`, and the platform deletes a cluster only once it is `active` or `failed`, "+
+						"so the destroy cancels the running operation first. The platform cancels an operation only "+
+						"by the id in the cluster's `operation.executionId`, and the cluster names none, so there "+
+						"was nothing to cancel. Nothing was deleted and the cluster stays in state. Once the "+
+						"cluster names its operation, or settles, the destroy can be run again.", now.state), unnamed)
+			})
 			return false
 		}
 		reply, _, cause := cancelCluster(ctx, r.meta.Client, target, id, now.execution)
@@ -326,7 +342,9 @@ func (r *clusterResource) cancelOperation(ctx context.Context, target clusterTar
 		case clusterCancelGone:
 			return false
 		case clusterCancelUnanswered:
-			addAPIError(diags, "cancel the cluster's in-flight operation", nil, nil, cause)
+			reportDeleteOutcome(ctx, diags, nameCluster, cause, func() {
+				addAPIError(diags, "cancel the cluster's in-flight operation", nil, nil, cause)
+			})
 			return false
 		case clusterCancelConflict:
 			again, readErr := read(ctx)
@@ -347,7 +365,9 @@ func (r *clusterResource) cancelOperation(ctx context.Context, target clusterTar
 			now = moved
 			continue
 		}
-		addAdvisedError(diags, "Could not cancel the cluster's in-flight operation", destroyCancelAdvice(now, moved), cause)
+		reportDeleteOutcome(ctx, diags, nameCluster, cause, func() {
+			addAdvisedError(diags, "Could not cancel the cluster's in-flight operation", destroyCancelAdvice(now, moved), cause)
+		})
 		return false
 	}
 }
@@ -368,10 +388,12 @@ func destroyCancelAdvice(now, moved clusterNow) string {
 func (r *clusterResource) awaitDestroyCancel(ctx context.Context, read clusterNowRead, now clusterNow, diags *diag.Diagnostics) bool {
 	after, err := waitForClusterOperation(ctx, r.meta.Wait, "the cancelled cluster to settle", read, nil)
 	if err != nil {
-		addAdvisedError(diags, "The cluster did not settle after its operation was cancelled", fmt.Sprintf(
-			"The platform accepted the cancel of `%s`, and that isn't undone. Nothing was deleted, and the "+
-				"cluster stays in state. Run `terraform destroy` again: it reads the cluster first, and "+
-				"deletes it once it settles.", now.execution), err)
+		reportDeleteOutcome(ctx, diags, nameCluster, err, func() {
+			addAdvisedError(diags, "The cluster did not settle after its operation was cancelled", fmt.Sprintf(
+				"The platform accepted the cancel of `%s`, and that isn't undone. Nothing was deleted, and the "+
+					"cluster stays in state. Run `terraform destroy` again: it reads the cluster first, and "+
+					"deletes it once it settles.", now.execution), err)
+		})
 		return false
 	}
 	if after.another == "" {

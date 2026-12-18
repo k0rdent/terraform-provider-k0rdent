@@ -18,6 +18,21 @@ import (
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/testutil"
 )
 
+func TestRemovedNameAuditHasNoTroubleshootingReferences(t *testing.T) {
+	t.Parallel()
+	for _, name := range []string{"TESTING.md", "docs/design/real-api-runners.md"} {
+		raw, err := os.ReadFile(filepath.Join(repoRoot(t), name))
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, stale := range []string{"nameaudit", "name-audit", "name audit", "Places a rename must edit"} {
+			if strings.Contains(string(raw), stale) {
+				t.Errorf("%s still refers to the removed name audit through %q", name, stale)
+			}
+		}
+	}
+}
+
 // What the tree may hold, as make hygiene, make tracked-ignored and make
 // doc-commands check it.
 
@@ -25,9 +40,22 @@ var docFiles = flag.String("doc-files", "", "make doc-commands checks these spac
 
 func gitIn(t *testing.T, dir string, args ...string) string {
 	t.Helper()
+	var extra []string
+	if index, ok := os.LookupEnv("GIT_INDEX_FILE"); ok {
+		extra = append(extra, "GIT_INDEX_FILE="+index)
+	}
+	return gitInEnv(t, dir, testutil.GitEnv(extra...), args...)
+}
+
+func gitInScratch(t *testing.T, dir string, args ...string) string {
+	t.Helper()
+	return gitInEnv(t, dir, testutil.GitEnv(), args...)
+}
+
+func gitInEnv(t *testing.T, dir string, env []string, args ...string) string {
+	t.Helper()
 	cmd := exec.Command("git", args...)
-	cmd.Dir = dir
-	cmd.Env = testutil.GitEnv()
+	cmd.Dir, cmd.Env = dir, env
 	out, err := cmd.Output()
 	if err != nil {
 		t.Fatalf("git %s: %v", strings.Join(args, " "), err)
@@ -137,7 +165,7 @@ func hygieneProblems(t *testing.T, dir string, maxBytes int64) []string {
 	t.Helper()
 	var files, total int64
 	var problems []string
-	for _, entry := range strings.Split(gitIn(t, dir, "ls-tree", "-r", "-l", "-z", "--full-tree", "HEAD"), "\x00") {
+	for _, entry := range strings.Split(gitInScratch(t, dir, "ls-tree", "-r", "-l", "-z", "--full-tree", "HEAD"), "\x00") {
 		meta, path, ok := strings.Cut(entry, "\t")
 		if !ok {
 			continue
@@ -205,13 +233,33 @@ func TestStagedFilesKeepTheFileRules(t *testing.T) {
 	}
 }
 
+func TestStagedHygieneUsesPendingCommitIndex(t *testing.T) {
+	dir := hygieneRepo(t, map[string]string{})
+	writeReleaseFixture(t, dir, "unrelated.tfstate", "{}\n", 0o600)
+	writeReleaseFixture(t, dir, "pending.txt", "pending\n", 0o600)
+	writeReleaseFixture(t, dir, "pending.tfstate", "{}\n", 0o600)
+	gitInScratch(t, dir, "add", "--", "unrelated.tfstate")
+
+	t.Setenv("GIT_INDEX_FILE", filepath.Join(t.TempDir(), "pending-index"))
+	expectReleaseTool(t, []int{0}, dir, "git", "read-tree", "HEAD")
+	expectReleaseTool(t, []int{0}, dir, "git", "add", "--", "pending.txt")
+	args := []string{"-test.run=^TestStagedFilesKeepTheFileRules$", "-staged=" + dir}
+	expectReleaseTool(t, []int{0}, dir, os.Args[0], args...)
+
+	expectReleaseTool(t, []int{0}, dir, "git", "add", "--", "pending.tfstate")
+	out := expectReleaseTool(t, []int{1}, dir, os.Args[0], args...)
+	if !strings.Contains(out, "pending.tfstate has the restricted extension .tfstate") {
+		t.Errorf("staged hygiene did not report the file in the pending index:\n%s", out)
+	}
+}
+
 // trackedIgnored is every tracked file a .gitignore rule matches. Such a file
 // is almost always a cache added with `git add -f` or before the rule
 // existed. Go caches got into history this way once, at ~48k files and
 // >1.5 GB, and had to be rewritten out.
 func trackedIgnored(t *testing.T, dir string) []string {
 	t.Helper()
-	return slices.DeleteFunc(strings.Split(gitIn(t, dir, "ls-files", "--cached", "--ignored", "--exclude-standard"), "\n"),
+	return slices.DeleteFunc(strings.Split(gitInScratch(t, dir, "ls-files", "--cached", "--ignored", "--exclude-standard"), "\n"),
 		func(s string) bool { return s == "" })
 }
 
@@ -243,12 +291,12 @@ func hygieneRepo(t *testing.T, files map[string]string, force ...string) string 
 	t.Helper()
 	files["kept.txt"] = "ok\n"
 	dir := writeTree(t, files)
-	gitIn(t, dir, "init", "-q")
-	gitIn(t, dir, "add", "-A")
+	gitInScratch(t, dir, "init", "-q")
+	gitInScratch(t, dir, "add", "-A")
 	if len(force) > 0 {
-		gitIn(t, dir, append([]string{"add", "-f"}, force...)...)
+		gitInScratch(t, dir, append([]string{"add", "-f"}, force...)...)
 	}
-	gitIn(t, dir, "-c", "user.name=t", "-c", "user.email=t@example.invalid", "-c", "commit.gpgsign=false", "commit", "-qm", "t")
+	gitInScratch(t, dir, "-c", "user.name=t", "-c", "user.email=t@example.invalid", "-c", "commit.gpgsign=false", "commit", "-qm", "t")
 	return dir
 }
 
@@ -397,14 +445,32 @@ func fileCommentProblems(t *testing.T, file, path string) []string {
 	return problems
 }
 
+func trackedDocFiles(t *testing.T, root string) []string {
+	t.Helper()
+	return slices.DeleteFunc(strings.Split(gitInScratch(t, root, "ls-files", "-z", "--", "*.md"), "\x00"), func(s string) bool { return s == "" })
+}
+
 func TestDocShellBlocksPasteIntoZsh(t *testing.T) {
 	root := repoRoot(t)
 	paths := strings.Fields(*docFiles)
 	if len(paths) == 0 {
-		paths = slices.DeleteFunc(strings.Split(gitIn(t, root, "ls-files", "*.md"), "\n"), func(s string) bool { return s == "" })
+		paths = trackedDocFiles(t, root)
 	}
 	for _, p := range docCommentProblems(t, root, paths) {
 		t.Error(p)
+	}
+}
+
+func TestDocShellBlocksAcceptNonASCIITrackedFilename(t *testing.T) {
+	root := t.TempDir()
+	page := "Text.\n\n```sh\ncd ../cluster\n```\n"
+	if err := os.WriteFile(filepath.Join(root, "café.md"), []byte(page), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	gitInScratch(t, root, "init", "-q")
+	gitInScratch(t, root, "add", "--", "café.md")
+	if problems := docCommentProblems(t, root, trackedDocFiles(t, root)); len(problems) > 0 {
+		t.Fatalf("a clean accented filename produced diagnostics: %v", problems)
 	}
 }
 

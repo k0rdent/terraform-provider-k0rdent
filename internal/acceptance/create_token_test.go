@@ -142,7 +142,19 @@ func TestAccCluster_CreateTokenDestroyLeavesAReusedName(t *testing.T) {
 	if replacement == uid {
 		t.Fatal("the replacement reused the adopted UID")
 	}
-	unchanged := clusterWrites(t, path)
+	var unchanged func(string)
+	if realAPI {
+		recorder := newPipelineRecorder(t, endpoint)
+		c.addEnv(provider.EnvVar("ENDPOINT"), recorder.endpoint)
+		start := recorder.mark()
+		unchanged = func(step string) {
+			if writes := recorder.writesSince(start); len(writes) > 0 {
+				t.Errorf("%s sent cluster writes: %v", step, writes)
+			}
+		}
+	} else {
+		unchanged = clusterWrites(t, path)
+	}
 	c.must("apply", "destroy.tfplan")
 	requireNoManagedState(t, c)
 	unchanged("destroy over a reused name")

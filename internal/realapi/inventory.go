@@ -64,7 +64,7 @@ func (l inventoryList) rows(ctx context.Context) ([]inventoryRow, error) {
 	var all []inventoryRow
 	var query inventoryQuery
 	var offset int32
-	const pageLimit int32 = 50
+	const pageLimit int32 = 100
 	limit := pageLimit
 	if l.offset {
 		query.offset, query.limit = &offset, &limit
@@ -110,13 +110,22 @@ func (l inventoryList) rows(ctx context.Context) ([]inventoryRow, error) {
 }
 
 func (l inventoryList) decodeRows(page map[string]json.RawMessage) ([]inventoryRow, error) {
-	var rows []inventoryRow
-	raw := page[l.field]
-	// The compute lists can omit the field for an empty result.
-	if raw == nil && len(page) == 0 && (l.field == "clusters" || l.field == "instanceGroups") {
-		return nil, nil
+	_, present := page[l.field]
+	if !present {
+		var next string
+		nextRaw, hasNext := page["nextPageToken"]
+		var total int64
+		totalRaw, hasTotal := page["totalCount"]
+		more := hasNext && (json.Unmarshal(nextRaw, &next) != nil || next != "")
+		more = more || hasTotal && (json.Unmarshal(totalRaw, &total) != nil || total != 0)
+		optionalEmptyFileStores := l.field == "fileStores" && !more
+		if optionalEmptyFileStores {
+			return nil, nil
+		}
+		return nil, fail("reading %s returned no valid %s list", l.path, l.field)
 	}
-	if json.Unmarshal(raw, &rows) != nil {
+	rows, err := decodeList[inventoryRow](page, l.field)
+	if err != nil {
 		return nil, fail("reading %s returned no valid %s list", l.path, l.field)
 	}
 	for _, row := range rows {

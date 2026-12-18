@@ -98,19 +98,40 @@ func TestDoctorReadsTheDevOverride(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(bin, "terraform-provider-k0rdent"), []byte("#!/bin/sh\n"), 0o700); err != nil { //nolint:gosec // a stub provider
 		t.Fatal(err)
 	}
+	if err := os.WriteFile(filepath.Join(bin, "terraform-provider-path"), []byte("#!/bin/sh\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	looksLikeBin := filepath.Join(dir, "contains-directory")
+	if err := os.MkdirAll(filepath.Join(looksLikeBin, "terraform-provider-k0rdent"), 0o700); err != nil {
+		t.Fatal(err)
+	}
 	for _, c := range []struct{ name, body, want string }{
 		{"one line", `provider_installation { dev_overrides { "k0rdent/k0rdent" = "` + bin + `" } direct {} }`, "dev override resolves"},
 		{"several lines", "provider_installation {\n  dev_overrides {\n    \"k0rdent/k0rdent\" = \"" + bin + "\"\n  }\n  direct {}\n}", "dev override resolves"},
 		{"a registry host", "provider_installation {\n  dev_overrides {\n    \"registry.terraform.io/k0rdent/k0rdent\" = \"" + bin + "\"\n  }\n}", "dev override resolves"},
+		{"directory in place of binary", `provider_installation { dev_overrides { "k0rdent/k0rdent" = "` + looksLikeBin + `" } }`, "names a directory with no provider binary"},
 		{"empty", "", "has no dev override in it"},
+		{"commented mapping", "provider_installation {\n  dev_overrides {\n    # \"k0rdent/k0rdent\" = \"" + bin + "\"\n    // \"k0rdent/k0rdent\" = \"" + bin + "\"\n  }\n}", "has no dev override in it"},
+		{"invalid HCL before mapping", ";\nprovider_installation {\n  dev_overrides {\n    \"k0rdent/k0rdent\" = \"" + bin + "\"\n  }\n}", "isn't valid HCL"},
+		{"mirror after empty override", fmt.Sprintf("provider_installation {\n  dev_overrides {\n  } # no overrides\n  filesystem_mirror { \"path\" = %q }\n}", bin), "has no dev override in it"},
 		{"no binary", "provider_installation {\n  dev_overrides {\n    \"k0rdent/k0rdent\" = \"" + filepath.Join(dir, "nowhere") + "\"\n  }\n}", "names a directory with no provider binary"},
 	} {
 		rc := filepath.Join(dir, strings.ReplaceAll(c.name, " ", "-")+".rc")
 		if err := os.WriteFile(rc, []byte(c.body+"\n"), 0o600); err != nil {
 			t.Fatal(err)
 		}
-		if out, _ := doctorWith(t, "darwin", []string{"TF_CLI_CONFIG_FILE=" + rc}, os.Getenv("PATH"), ok); !strings.Contains(out, c.want) {
+		out, code := doctorWith(t, "darwin", []string{"TF_CLI_CONFIG_FILE=" + rc}, os.Getenv("PATH"), ok)
+		if !strings.Contains(out, c.want) {
 			t.Errorf("override case %s did not report %q\n%s", c.name, c.want, out)
+		}
+		if c.name == "empty" && (!strings.Contains(out, "normal registry") ||
+			!strings.Contains(out, "local development build") || strings.Contains(out, "never published")) {
+			t.Errorf("empty override advice is wrong\n%s", out)
+		}
+		if c.name == "invalid HCL before mapping" && (code == 0 ||
+			!strings.Contains(out, rc+":1,1") || !strings.Contains(out, "Invalid character") ||
+			!strings.Contains(out, "Fix the syntax") || strings.Contains(out, "dev override resolves")) {
+			t.Errorf("invalid override diagnostic or exit code %d is wrong\n%s", code, out)
 		}
 	}
 	out, code := doctorWith(t, "darwin", []string{"TF_CLI_CONFIG_FILE=" + filepath.Join(dir, "absent.rc")}, os.Getenv("PATH"), ok)

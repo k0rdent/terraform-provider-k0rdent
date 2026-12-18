@@ -228,8 +228,13 @@ func fakeUID(t *testing.T, path string) string {
 // one step of the fake's teardown.
 func awaitFakeGone(t *testing.T, path string) {
 	t.Helper()
+	awaitFakeGoneWith(t, currentAcceptanceAPI(), path)
+}
+
+func awaitFakeGoneWith(t *testing.T, api acceptanceAPI, path string) {
+	t.Helper()
 	if !testwait.Retry(context.WithoutCancel(t.Context()), 200, 0, func(_ int) (bool, time.Duration) {
-		status, _, err := readFake(path)
+		status, _, err := api.read(path)
 		if err != nil {
 			t.Fatal(err)
 		}
