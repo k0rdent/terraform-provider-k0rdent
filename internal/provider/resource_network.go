@@ -664,14 +664,8 @@ func (r *networkResource) keepNetworkCreateToken(ctx context.Context, target clu
 		md.Tags = keepCreateToken(md.Tags, observedToken)
 		return true
 	}
-	view, readDiags := readObject(ctx, nameNetwork, r.reader(target, id))
-	diags.Append(readDiags...)
-	if diags.HasError() {
-		return false
-	}
+	view := readTagUpdateTarget(ctx, nameNetwork, id, r.reader(target, id), diags)
 	if view == nil {
-		diags.AddError("The network disappeared before the update", fmt.Sprintf(
-			"Reading %q before updating its tags answered 404. No update was sent. Run a fresh plan to reconcile state.", id))
 		return false
 	}
 	md.Tags = keepCreateToken(md.Tags, createTokenOf(view.Tags))
@@ -679,7 +673,9 @@ func (r *networkResource) keepNetworkCreateToken(ctx context.Context, target clu
 }
 
 func (r *networkResource) Delete(ctx context.Context, req resource.DeleteRequest, resp *resource.DeleteResponse) {
-	r.ops().Delete(ctx, req, resp, func(t clusterTarget, at networkModel) func(context.Context) (*http.Response, []byte, error) {
+	r.ops().Delete(ctx, req, resp, func(t clusterTarget, at networkModel) (string, error) {
+		return deleteRequestPath(k0rdent.NewDeleteNetworkRequest(deleteRequestOrigin(r.meta.Endpoint), t.region, t.project, at.ID.ValueString()))
+	}, func(t clusterTarget, at networkModel) func(context.Context) (*http.Response, []byte, error) {
 		return func(ctx context.Context) (*http.Response, []byte, error) {
 			return sdkHTTPResult(r.meta.networkScope().Client.DeleteNetwork(ctx, t.region, t.project, at.ID.ValueString()))
 		}

@@ -50,6 +50,8 @@ type demo struct {
 	portFile, secretsFile, log string
 	tfBin, endpoint            string
 	env                        []string
+	openRoot                   func(string) (*os.Root, error)
+	afterOwnership             func()
 	// stdout and stderr are as given, so a subprocess on a terminal keeps it.
 	// The demo's own lines go through out and errOut.
 	stdout, stderr                io.Writer
@@ -120,7 +122,7 @@ func newDemo(stdout, stderr io.Writer) (*demo, error) {
 		return nil, err
 	}
 	d := &demo{repo: repo, stdout: stdout, stderr: stderr, out: cliout.New(stdout), errOut: cliout.New(stderr),
-		env: os.Environ()}
+		env: os.Environ(), openRoot: os.OpenRoot}
 	if isTerminal(stdout) {
 		d.bold, d.dim, d.green, d.yellow, d.red, d.reset = "\033[1m", "\033[2m", "\033[32m", "\033[33m", "\033[31m", "\033[0m"
 	}
@@ -597,15 +599,72 @@ func (d *demo) runAll() (result error) {
 		return err
 	}
 
-	d.out.Printf("\n%s%sPASS%s — against a fake. Read the header of internal/tools/demo/main.go for the caveats.\n", d.green, d.bold, d.reset)
+	d.out.Printf("\n%s%sPASS%s against a fake. Read docs/local-demo.md for the caveats.\n", d.green, d.bold, d.reset)
 	d.out.Printf("\nIterate: %smake demo-up%s, then edit %sexamples/demo/main.tf%s and run terraform there.\n\n", d.bold, d.reset, d.bold, d.reset)
 	return nil
 }
 
+func (d *demo) terraformDirOwnership() (string, string, bool, error) {
+	runDir, err := filepath.EvalSymlinks(d.runDir)
+	if err != nil {
+		return "", "", false, die("could not resolve the demo run directory: %v", err)
+	}
+	tfDir, err := filepath.EvalSymlinks(d.tfDir)
+	if err != nil {
+		return "", "", false, die("could not resolve the Terraform directory: %v", err)
+	}
+	info, err := os.Stat(tfDir)
+	if err != nil || !info.IsDir() {
+		return "", "", false, die("could not confirm that %s is a directory", d.tfDir)
+	}
+	rel, err := filepath.Rel(runDir, tfDir)
+	owned := err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
+	return runDir, tfDir, owned, nil
+}
+
 func (d *demo) skipInit() error {
 	d.step("2/8  No init — and why, because this is the confusing part")
-	for _, f := range []string{".terraform", ".terraform.lock.hcl", "terraform.tfstate", "terraform.tfstate.backup"} {
-		if err := os.RemoveAll(filepath.Join(d.tfDir, f)); err != nil {
+	runRoot, err := d.openRoot(d.runDir)
+	if err != nil {
+		return err
+	}
+	defer runRoot.Close()
+	runDir, tfDir, owned, err := d.terraformDirOwnership()
+	if err != nil {
+		return err
+	}
+	if d.afterOwnership != nil {
+		d.afterOwnership()
+	}
+	var root *os.Root
+	if owned {
+		var rel string
+		rel, err = filepath.Rel(runDir, tfDir)
+		if err == nil {
+			root, err = runRoot.OpenRoot(rel)
+		}
+	} else {
+		root, err = d.openRoot(tfDir)
+	}
+	if err != nil {
+		return err
+	}
+	defer root.Close()
+	if !owned {
+		for _, f := range []string{"terraform.tfstate", "terraform.tfstate.backup", ".terraform.lock.hcl"} {
+			if _, err := root.Lstat(f); err == nil {
+				return die("%s contains preexisting Terraform state or lock file %s outside this demo's run directory. Use a disposable directory", d.tfDir, f)
+			} else if !os.IsNotExist(err) {
+				return err
+			}
+		}
+	}
+	cleanup := []string{".terraform", ".terraform.lock.hcl"}
+	if owned {
+		cleanup = append(cleanup, "terraform.tfstate", "terraform.tfstate.backup")
+	}
+	for _, f := range cleanup {
+		if err := root.RemoveAll(f); err != nil {
 			return err
 		}
 	}
@@ -642,25 +701,30 @@ func (d *demo) verifyInitialPlan(endpoint string) error {
 	default:
 		return die("terraform plan failed with exit %d", status)
 	}
-	d.out.Printf("\n%s   What that does and does not mean: the fake does not echo back what it was\n", d.dim)
-	d.out.Print(`   sent. It resolves the unversioned cluster type to a pinned version, returns
-   relative paths for a field declared format:uri, creates node pools the
-   configuration never mentioned, drops an empty tag map, and answers an empty
-   list by omitting the key. So exit 0 is a bounded claim — correct given those
-   assumptions — not a tautology. None of them has been checked against a real
+	d.out.Printf("\n%s   The fake pins an unversioned cluster type to a concrete version. It returns\n", d.dim)
+	d.out.Print(`   relative paths for clusterType and selfLink (both format: uri-reference),
+   and adds node pools omitted from the configuration. The cluster and
+   instance group lists omit their collection keys when empty.
+   Exit 0 verifies the round trip against these modeled behaviors.
 `)
-	d.out.Printf("   server.%s\n", d.reset)
+	d.out.Printf("   For tests against the real API, see TESTING.md.%s\n", d.reset)
 	return nil
 }
 
 func (d *demo) scaleAndReplan(endpoint string) ([]string, error) {
 	d.step("6/8  Scale the cluster, then plan again")
-	workers, err := strconv.Atoi(cmp.Or(os.Getenv("DEMO_WORKERS"), "2"))
+	const startingWorkers = 2
+	workers, err := strconv.Atoi(cmp.Or(os.Getenv("DEMO_WORKERS"), "4"))
 	if err != nil {
 		return nil, die("DEMO_WORKERS=%q is not a number", os.Getenv("DEMO_WORKERS"))
 	}
-	scaled := strconv.Itoa(workers + 2)
-	d.note("worker pool 2 -> " + scaled + " nodes")
+	scaled := strconv.Itoa(workers)
+	atTarget := workers == startingWorkers
+	if atTarget {
+		d.note("worker pool already at target (" + scaled + " nodes); scale is a no-op")
+	} else {
+		d.note("worker pool " + strconv.Itoa(startingWorkers) + " -> " + scaled + " nodes")
+	}
 	vars := []string{"-var", endpoint, "-var", "worker_nodes=" + scaled}
 	if d.apply(nil, vars) != 0 {
 		return nil, die("the scale apply failed")
@@ -668,7 +732,11 @@ func (d *demo) scaleAndReplan(endpoint string) ([]string, error) {
 	if status := d.plan(io.Discard, nil, vars); status != 0 {
 		return nil, die("the plan after scaling proposes changes (exit %d)", status)
 	}
-	d.good("scaled, and the plan is still clean")
+	if atTarget {
+		d.good("already at target, and the plan is still clean")
+	} else {
+		d.good("scaled, and the plan is still clean")
+	}
 	if d.tf(nil, nil, "output", flagNoColor, "cluster") != 0 {
 		return nil, die("terraform output failed")
 	}

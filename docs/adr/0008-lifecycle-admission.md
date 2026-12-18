@@ -8,7 +8,7 @@ Some platform changes need a replacement, a cancel, a wait or a refusal. Applyin
 
 ## Decision
 
-Check replacement and operation admission before the first write. On a resource that holds tenant data or runs tenant workloads, fail a plan that would replace it unless the configuration sets `allow_replace = true`. State each kind's replace and refuse rules once, in the acceptance replace-invariant suite, and plan every way into them through real Terraform. Keep a cancel action separate from a destroy. Keep a tainted resource's destroy settings and object identity. Fail closed when the safety of an operation is unknown.
+Check replacement and operation admission before the first write. On a resource that holds tenant data or runs tenant workloads, fail a plan that would replace it unless the configuration sets `allow_replace = true`. A cluster's confirmed failed-create recovery path is the exception when its UID, create execution and completion evidence still match the recorded create. State each kind's replace and refuse rules once, in the acceptance replace-invariant suite, and plan every way into them through real Terraform. Keep a cancel action separate from a destroy. Keep a tainted resource's destroy settings and object identity. Fail closed when the safety of an operation is unknown.
 
 ## Validate platform inputs before apply
 

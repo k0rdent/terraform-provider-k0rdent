@@ -392,7 +392,9 @@ func lastAddr(p netip.Prefix) netip.Addr {
 }
 
 func (r *subnetResource) Delete(ctx context.Context, req resource.DeleteRequest, resp *resource.DeleteResponse) {
-	r.ops().Delete(ctx, req, resp, func(t clusterTarget, at subnetModel) func(context.Context) (*http.Response, []byte, error) {
+	r.ops().Delete(ctx, req, resp, func(t clusterTarget, at subnetModel) (string, error) {
+		return deleteRequestPath(k0rdent.NewDeleteSubnetRequest(deleteRequestOrigin(r.meta.Endpoint), t.region, t.project, at.Network.ValueString(), at.ID.ValueString()))
+	}, func(t clusterTarget, at subnetModel) func(context.Context) (*http.Response, []byte, error) {
 		return func(ctx context.Context) (*http.Response, []byte, error) {
 			return sdkHTTPResult(r.meta.networkScope().Client.DeleteSubnet(ctx, t.region, t.project, at.Network.ValueString(), at.ID.ValueString()))
 		}

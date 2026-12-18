@@ -122,6 +122,12 @@ resource "k0rdent_project" "production" {
 - An existing project needs no change if its configuration leaves
   `region` out. The first refresh reads its region. A project made before
   regions existed has none, and setting `region` on it fails the plan.
+  The holdings check uses the project's own region. For a legacy project with
+  no region, it checks every region that can hold projects instead of using the
+  provider region. By default, destroy deletes the project when all of those
+  checks find no holdings. It refuses the delete if anything remains or cannot
+  be checked. `delete_nonempty_projects = true` is the explicit override that
+  allows deletion after the checks, including when the inventory is unavailable.
 - Regional resources must be in their project's region. The platform
   refuses anything else with `409 PROJECT_REGION_MISMATCH`, and the provider
   catches it at plan where it can.
@@ -136,9 +142,10 @@ Deleting a project doesn't delete what it holds: the API keeps the objects
 under the project's id, a project made again with that id gets them back, and
 their quota isn't freed.
 
-- A configuration that destroys only what it made needs no change.
-  Terraform deletes the project's objects before the project, and objects
-  already being deleted aren't counted.
+- A configuration that destroys only what it made needs no change when
+  resource references or `depends_on` put its objects before the project in
+  Terraform's graph. Objects already being deleted aren't counted. Missing
+  graph dependencies can leave objects for the provider's refusal to name.
 - The platform's own objects never stop the destroy. A VPC, its default
   security group and a cluster's own network go with their cluster or
   instance group. One whose owner is gone is given up to 3 minutes to go, as

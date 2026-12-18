@@ -84,6 +84,14 @@ func TestMain(m *testing.M) {
 		fmt.Println("acceptance: TF_ACC is not set, running only the checks that need no fake")
 		os.Exit(runWithCLIProvider(m))
 	}
+	if os.Getenv("WALKTHROUGH_API_ONLY") == "1" && realAPIRequested() {
+		fmt.Fprintln(os.Stderr, "acceptance: WALKTHROUGH_API_ONLY and ACC_REAL_CONFIRM cannot be set together")
+		os.Exit(1)
+	}
+	if os.Getenv("AGAINST_FAKE") != "" && realAPIRequested() {
+		fmt.Fprintln(os.Stderr, "acceptance: AGAINST_FAKE and ACC_REAL_CONFIRM cannot be set together")
+		os.Exit(1)
+	}
 	if realAPIRequested() {
 		if err := configureRealAPI(); err != nil {
 			fmt.Fprintln(os.Stderr, "acceptance:", err)
@@ -191,7 +199,7 @@ func run(m *testing.M) (int, error) {
 			return 0, err
 		}
 	}
-	logPath, tfErr := setUpTerraform(scratch)
+	logPath, tfErr := setUpTerraformForMode(scratch, os.Getenv("WALKTHROUGH_API_ONLY") == "1")
 	if tfErr != nil {
 		return 0, tfErr
 	}
@@ -220,6 +228,13 @@ func run(m *testing.M) (int, error) {
 		return 1, nil
 	}
 	return code, nil
+}
+
+func setUpTerraformForMode(scratch string, apiOnly bool) (string, error) {
+	if apiOnly {
+		return "", nil
+	}
+	return setUpTerraform(scratch)
 }
 
 // setUpTerraform points the CLI at the provider this suite serves and sends
@@ -364,6 +379,20 @@ func (t harnessTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	req = req.Clone(req.Context())
 	req.Header.Set("User-Agent", apiaudit.HarnessUserAgent)
 	return t.base.RoundTrip(req)
+}
+
+func TestAPIOnlySetupSkipsTerraform(t *testing.T) {
+	t.Setenv("PATH", "")
+	t.Setenv("TF_ACC_TERRAFORM_PATH", "")
+	callerLog := filepath.Join(t.TempDir(), "caller.log")
+	t.Setenv("TF_ACC_LOG_PATH", callerLog)
+	logPath, err := setUpTerraformForMode(t.TempDir(), true)
+	if err != nil || logPath != "" {
+		t.Fatalf("API-only setup = %q, %v, want no Terraform setup", logPath, err)
+	}
+	if got := os.Getenv("TF_ACC_LOG_PATH"); got != callerLog {
+		t.Fatalf("API-only setup changed the caller's Terraform log from %q to %q", callerLog, got)
+	}
 }
 
 // Gate S4's check has to be able to fail: a grep with no producer is not a

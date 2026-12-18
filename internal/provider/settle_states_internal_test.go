@@ -634,7 +634,7 @@ func pinnedKinds() []pinnedKind {
 			wired: overHTTP("status", nil,
 				func(ctx context.Context, t *testing.T, meta *Meta) diag.Diagnostics {
 					return deleteThrough(ctx, t, &projectResource{meta: meta},
-						map[string]string{"id": "p1", "organization_id": "org"})
+						map[string]string{"id": "p1", "organization_id": "org", "region": "test"})
 				}),
 		},
 	}

@@ -231,19 +231,6 @@ func (d *doctor) tierOne() {
 
 	d.checkLinter()
 
-	if executable := d.lookPath("python3"); executable != "" {
-		v := d.output(executable, "--version")
-		if f := strings.Fields(v); len(f) > 1 {
-			v = f[1]
-		}
-		d.good("python3 " + strings.TrimSpace(v))
-	} else {
-		d.bad("python3 is not on PATH")
-		d.note("make live and the scripts it shares helpers with read JSON with it")
-		d.hint(hints["python3"])
-		d.tier1++
-	}
-
 	d.devOverride()
 }
 
@@ -376,7 +363,7 @@ func (d *doctor) tierTwo() {
 				d.good(fmt.Sprintf("docker has %d CPUs", cpus))
 			default:
 				d.warn(fmt.Sprintf("docker has only %d CPUs; the kind stack needs about %d", cpus, kindMinCPU))
-				d.note("with fewer, pods stay Pending on 'Insufficient cpu' and 'make kind-up' times out")
+				d.note("with fewer, pods stay Pending on 'Insufficient cpu' and 'make real-api-stack' times out")
 				d.hint(hints["cpus"])
 				d.tier2++
 			}

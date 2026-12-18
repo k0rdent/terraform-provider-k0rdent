@@ -13,13 +13,19 @@ need network access to populate the Go module cache.
 | Variable | Purpose |
 | --- | --- |
 | `DEMO_RUN_DIR` | Run files and fake ownership, under `.demo` by default. Use a distinct directory for concurrent runs. |
-| `DEMO_TF_DIR` | Terraform working directory, under the run directory's `terraform` subdirectory by default. |
+| `DEMO_TF_DIR` | Disposable Terraform working directory, under the run directory's `terraform` subdirectory by default. |
 | `TF_BIN` | CLI to launch. The default lookup tries Terraform, then OpenTofu. |
 | `DEMO_KEEP=1` | Leave the fake started by a full demo running. |
-| `DEMO_WORKERS` | Number of workers at the scale step. |
+| `DEMO_WORKERS` | Target number of workers at the scale step, four by default. |
 | `DEMO_CLUSTER` | Name of the cluster to import. |
 
 ## Ownership and cleanup
+
+Before any cleanup, the demo refuses preexisting `terraform.tfstate`,
+`terraform.tfstate.backup` or `.terraform.lock.hcl` in a working directory
+outside its run directory. Use a disposable directory for `DEMO_TF_DIR`.
+Cleanup removes `.terraform`, `.terraform.lock.hcl`, `terraform.tfstate` and
+`terraform.tfstate.backup` from that directory.
 
 The demo keeps credentials in the run directory and passes them to the
 provider through Terraform's environment. It checks the run directory

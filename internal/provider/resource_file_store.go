@@ -916,8 +916,15 @@ func (r *fileStoreResource) Delete(ctx context.Context, req resource.DeleteReque
 		return
 	}
 
-	fileStoreStates.reportDeleteWait(&resp.Diagnostics,
-		fileStoreStates.awaitDeleted(ctx, r.meta.Wait, "the file store to finish deleting", r.reader(target, id)))
+	err = fileStoreStates.awaitDeleteCurrent(ctx, r.meta.Wait, "the file store to finish deleting", owned.current)
+	var another anotherObject
+	if err == nil || errors.As(err, &another) {
+		fileStoreStates.reportDeleteWait(&resp.Diagnostics, err)
+		return
+	}
+	reportDeleteOutcome(ctx, &resp.Diagnostics, fileStoreStates.name, err, func() {
+		fileStoreStates.reportDeleteWait(&resp.Diagnostics, err)
+	})
 }
 
 // The platform checks consumers on an active store alone, and refuses a detach on a failed one.

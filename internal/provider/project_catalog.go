@@ -32,11 +32,17 @@ func projectResult(receipt project.Receipt, err error) (*k0rdent.Project, *http.
 }
 
 func listProjects(ctx context.Context, meta *Meta, params k0rdent.ListProjectsParams, diags *diag.Diagnostics) ([]k0rdent.Project, bool) {
-	return listByOffset(diags, "projects", projectKey, projectPages(ctx, meta, params))
+	return listByOffsetAt(diags, projectCatalogPager(), "projects", projectKey, projectPages(ctx, meta, params))
 }
 
 func readProjects(ctx context.Context, meta *Meta, params k0rdent.ListProjectsParams) ([]k0rdent.Project, error) {
-	return readByOffset("projects", projectKey, projectPages(ctx, meta, params))
+	return readByOffsetAt(projectCatalogPager(), "projects", projectKey, projectPages(ctx, meta, params))
+}
+
+// The project and organization APIs can answer one row per request. Allow
+// enough pages for that case and keep the same row budget for larger pages.
+func projectCatalogPager() pager {
+	return pager{size: OffsetPageLimit, maxPages: maxCatalogRows, maxRows: maxCatalogRows}
 }
 
 func projectKey(p k0rdent.Project) string { return deref(p.OrganizationId) + "/" + deref(p.Id) }

@@ -31,6 +31,6 @@ data "k0rdent_networks" "prod" {
 }
 
 output "prod_network" {
-  description = "The network found by its exact production name."
+  description = "The single active network matching the configured tags and display-name prefix."
   value       = one(data.k0rdent_networks.prod.ids)
 }

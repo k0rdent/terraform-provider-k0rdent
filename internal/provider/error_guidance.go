@@ -135,7 +135,8 @@ func guidanceFor(apiErr *k0rdent.APIError) string {
 	switch operation := apiErr.Operation; {
 	case apiErr.StatusCode == http.StatusConflict && apiErr.HasReason(conflictState) && conflictStateGuidance[operation] != "":
 		return conflictStateGuidance[operation]
-	case apiErr.StatusCode == http.StatusForbidden && apiErr.Reason == "" && forbiddenGuidance[operation] != "":
+	case apiErr.StatusCode == http.StatusForbidden && apiErr.Reason == "" && len(apiErr.DetailReasons()) == 0 &&
+		forbiddenGuidance[operation] != "":
 		return forbiddenGuidance[operation]
 	case apiErr.HasReason(regionMismatch):
 		// The transport's lookup, when it ran, already named the region.

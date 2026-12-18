@@ -12,3 +12,8 @@ func Command(env []string, dir, name string, args ...string) *exec.Cmd {
 	cmd.Env, cmd.Dir = env, dir
 	return cmd
 }
+
+func RunCombined(env []string, dir, name string, args ...string) (string, bool) {
+	out, err := Command(env, dir, name, args...).CombinedOutput()
+	return string(out), err == nil
+}

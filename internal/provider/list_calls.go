@@ -109,17 +109,25 @@ func (m *Meta) peeringScope() peeringScope {
 
 func listVPCPeerings(ctx context.Context, meta *Meta, target clusterTarget, vpc string, diags *diag.Diagnostics) ([]k0rdent.VPCPeering, bool) {
 	rows, err := readVPCPeerings(ctx, meta, target, vpc)
-	var resp pageResponse
-	switch {
-	case errors.As(err, &resp) && isNotFound(resp.resp, resp.body):
-		diags.AddError(noSuchVPC,
-			fmt.Sprintf("No VPC named %q in project %q of region %q.", vpc, target.project, target.region))
-		return nil, false
-	case err != nil:
-		addListError(diags, "VPC peerings", err)
+	if err != nil {
+		addPeeringListError(diags, target, vpc, err)
 		return nil, false
 	}
 	return rows, true
+}
+
+func peeringParentMissing(err error) bool {
+	var resp pageResponse
+	return errors.As(err, &resp) && isNotFound(resp.resp, resp.body)
+}
+
+func addPeeringListError(diags *diag.Diagnostics, target clusterTarget, vpc string, err error) {
+	if peeringParentMissing(err) {
+		diags.AddError(noSuchVPC,
+			fmt.Sprintf("No VPC named %q in project %q of region %q.", vpc, target.project, target.region))
+		return
+	}
+	addListError(diags, "VPC peerings", err)
 }
 
 func readVPCPeerings(ctx context.Context, meta *Meta, target clusterTarget, vpc string) ([]k0rdent.VPCPeering, error) {

@@ -26,7 +26,7 @@ func TestEachOperationRunsUnderItsKindsDefaultTimeout(t *testing.T) {
 	kinds["project"] = pendingKind{
 		build: func(m *Meta) resource.Resource { return &projectResource{meta: m} },
 		plan: func(*testing.T, resource.Resource) map[string]tftypes.Value {
-			return map[string]tftypes.Value{"id": str("p1"), "organization_id": str("o1")}
+			return map[string]tftypes.Value{"id": str("p1"), "organization_id": str("o1"), "region": str("test")}
 		},
 	}
 	for kind, c := range map[string]struct {

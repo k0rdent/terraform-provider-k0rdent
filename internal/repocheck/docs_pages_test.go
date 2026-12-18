@@ -4,10 +4,18 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"testing"
+
+	"github.com/hashicorp/hcl/v2"
+	"github.com/hashicorp/hcl/v2/hclsyntax"
+	"github.com/zclconf/go-cty/cty"
+	"github.com/zclconf/go-cty/cty/function"
+	"github.com/zclconf/go-cty/cty/function/stdlib"
 )
 
 // Checks that hold a serviceability page to the files it describes. A page
@@ -173,5 +181,337 @@ func TestSDKReadmeQuickStart(t *testing.T) {
 	snippet, _, found = strings.Cut(snippet, "\n```")
 	if !found || snippet != declaration+body+"\n}" {
 		t.Fatalf("the SDK README quick-start snippet differs from %s", path)
+	}
+}
+
+func requirePageText(t *testing.T, root, name string, wanted ...string) string {
+	t.Helper()
+	raw, err := os.ReadFile(filepath.Join(root, name)) //nolint:gosec // a path inside this repository
+	if err != nil {
+		t.Fatal(err)
+	}
+	page := string(raw)
+	for _, text := range wanted {
+		if !strings.Contains(page, text) {
+			t.Errorf("%s doesn't contain %q", name, text)
+		}
+	}
+	return page
+}
+
+func repoHCL(t *testing.T, root, name string) *hclsyntax.Body {
+	t.Helper()
+	raw, err := os.ReadFile(filepath.Join(root, name)) //nolint:gosec // a path inside this repository
+	if err != nil {
+		t.Fatal(err)
+	}
+	file, diags := hclsyntax.ParseConfig(raw, name, hcl.Pos{Line: 1, Column: 1})
+	if diags.HasErrors() {
+		t.Fatal(diags)
+	}
+	body, ok := file.Body.(*hclsyntax.Body)
+	if !ok {
+		t.Fatalf("parsed configuration body has type %T", file.Body)
+	}
+	return body
+}
+
+func hclBlock(t *testing.T, body *hclsyntax.Body, kind, label string) *hclsyntax.Block {
+	t.Helper()
+	for _, block := range body.Blocks {
+		if block.Type == kind && slices.Contains(block.Labels, label) {
+			return block
+		}
+	}
+	t.Fatalf("no %s block named %s", kind, label)
+	return nil
+}
+
+func hclValue(t *testing.T, expression hcl.Expression, variables map[string]cty.Value, functions map[string]function.Function) cty.Value {
+	t.Helper()
+	value, diags := expression.Value(&hcl.EvalContext{Variables: variables, Functions: functions})
+	if diags.HasErrors() {
+		t.Fatal(diags)
+	}
+	return value
+}
+
+func TestDoctorGuideDoesNotAssignMakeExitStatuses(t *testing.T) {
+	page := requirePageText(t, repoRoot(t), "docs/test-prerequisites.md", "`make doctor` fails")
+	for _, stale := range []string{"command exits 1", "command exits 2", "`make doctor` exits"} {
+		if strings.Contains(page, stale) {
+			t.Errorf("prerequisites still assigns an exit status to make: %q", stale)
+		}
+	}
+}
+
+func TestPerformanceFiguresNameTheirHistoricalRevision(t *testing.T) {
+	requirePageText(t, repoRoot(t), "docs/performance.md", "removed `make bench` harness", "da0afb34", "current regression check",
+		"historical `da0afb34` measurements", "Local fake (3ms a request)", "same historical baseline")
+}
+
+func TestReleaseGuidesDocumentDispatchAndCommandExitStatuses(t *testing.T) {
+	root := repoRoot(t)
+	page := requirePageText(t, root, "docs/release-signing.md", "proof_commit", "tag", "../RELEASE.md#cut-a-release",
+		"full checkout", "no checkout token", "compiled utilities", "`go run` maps",
+		"go run ./internal/tools/release/signingkey public docs/signing-key.asc", "secret mode",
+		"Git's own failure status", "128", "unknown revision")
+	for _, stale := range []string{"one exception", "needs the token to fetch"} {
+		if strings.Contains(page, stale) {
+			t.Errorf("release signing still says %q", stale)
+		}
+	}
+	requirePageText(t, root, "docs/public-text-check.md", "compiled utility", "`go run` maps")
+}
+
+func TestDataSourceExamplesDescribeTheirValues(t *testing.T) {
+	root := repoRoot(t)
+	for _, name := range []string{"kubernetes_cluster", "networks", "share_types", "subnet", "project_quota"} {
+		source := requirePageText(t, root, "examples/data-sources/k0rdent_"+name+"/data-source.tf")
+		page := requirePageText(t, root, "docs/data-sources/"+name+".md")
+		if !strings.Contains(page, "```terraform\n"+source+"```") {
+			t.Errorf("docs/data-sources/%s.md doesn't render its current source example", name)
+		}
+	}
+	t.Run("health means anything but healthy", func(t *testing.T) {
+		const name = "examples/data-sources/k0rdent_kubernetes_cluster/data-source.tf"
+		output := hclBlock(t, repoHCL(t, root, name), "output", "is_degraded")
+		description := hclValue(t, output.Body.Attributes["description"].Expr, nil, nil).AsString()
+		if !strings.Contains(description, "other than reported healthy") {
+			t.Errorf("description = %q", description)
+		}
+		for state, want := range map[string]bool{"null": true, "unknown": true, "healthy": false, "degraded": true} {
+			health := cty.NullVal(cty.String)
+			if state != "null" {
+				health = cty.StringVal(state)
+			}
+			variables := map[string]cty.Value{"data": cty.ObjectVal(map[string]cty.Value{
+				"k0rdent_kubernetes_cluster": cty.ObjectVal(map[string]cty.Value{
+					"training": cty.ObjectVal(map[string]cty.Value{"health_state": health}),
+				}),
+			})}
+			if got := hclValue(t, output.Body.Attributes["value"].Expr, variables, nil).True(); got != want {
+				t.Errorf("health %s evaluates %t, want %t", state, got, want)
+			}
+		}
+	})
+	t.Run("network selection uses tags state and prefix", func(t *testing.T) {
+		const name = "examples/data-sources/k0rdent_networks/data-source.tf"
+		body := repoHCL(t, root, name)
+		data := hclBlock(t, body, "data", "prod")
+		for _, attribute := range []string{"tags", "state", "display_name_regex"} {
+			if data.Body.Attributes[attribute] == nil {
+				t.Errorf("prod has no %s filter", attribute)
+			}
+		}
+		if data.Body.Attributes["display_name"] != nil {
+			t.Error("prod unexpectedly has an exact-name input")
+		}
+		prefix := hclValue(t, data.Body.Attributes["display_name_regex"].Expr, nil, nil).AsString()
+		state := hclValue(t, data.Body.Attributes["state"].Expr, nil, nil).AsString()
+		tags := hclValue(t, data.Body.Attributes["tags"].Expr, nil, nil).AsValueMap()
+		fixture := map[string]string{"name": "prod-east", "state": "active", "env": "prod", "team": "ml"}
+		matched, err := regexp.MatchString(prefix, fixture["name"])
+		if err != nil || !matched || fixture["state"] != state || fixture["env"] != tags["env"].AsString() || fixture["team"] != tags["team"].AsString() {
+			t.Errorf("the prod-east fixture doesn't match the filters: %t, %v", matched, err)
+		}
+		if matched, err := regexp.MatchString(prefix, "old-"+fixture["name"]); err != nil || matched {
+			t.Errorf("the example's prefix filter matches old-prod-east: %t, %v", matched, err)
+		}
+		description := hclValue(t, hclBlock(t, body, "output", "prod_network").Body.Attributes["description"].Expr, nil, nil).AsString()
+		for _, want := range []string{"active", "tags", "display-name prefix"} {
+			if !strings.Contains(description, want) {
+				t.Errorf("description %q doesn't name %q", description, want)
+			}
+		}
+		if strings.Contains(description, "exact") {
+			t.Errorf("description still claims an exact-name match: %q", description)
+		}
+	})
+	t.Run("share types are keyed by ID", func(t *testing.T) {
+		const name = "examples/data-sources/k0rdent_share_types/data-source.tf"
+		output := hclBlock(t, repoHCL(t, root, name), "output", "classes_by_protocol")
+		rows := []cty.Value{}
+		for _, id := range []string{"fast", "standard"} {
+			rows = append(rows, cty.ObjectVal(map[string]cty.Value{
+				"id": cty.StringVal(id), "capabilities": cty.ObjectVal(map[string]cty.Value{"protocol": cty.StringVal("nfs")}),
+			}))
+		}
+		variables := map[string]cty.Value{"data": cty.ObjectVal(map[string]cty.Value{
+			"k0rdent_share_types": cty.ObjectVal(map[string]cty.Value{
+				"available": cty.ObjectVal(map[string]cty.Value{"share_types": cty.TupleVal(rows)}),
+			}),
+		})}
+		got := hclValue(t, output.Body.Attributes["value"].Expr, variables, map[string]function.Function{"lookup": stdlib.LookupFunc}).AsValueMap()
+		if len(got) != 2 || got["fast"].AsString() != "nfs" || got["standard"].AsString() != "nfs" {
+			t.Errorf("two NFS classes evaluate to %#v", got)
+		}
+		description := hclValue(t, output.Body.Attributes["description"].Expr, nil, nil).AsString()
+		if !strings.Contains(description, "protocol by share-type ID") || strings.Contains(description, "grouped") {
+			t.Errorf("description = %q", description)
+		}
+	})
+	t.Run("subnet only reads a route target", func(t *testing.T) {
+		const name = "examples/data-sources/k0rdent_subnet/data-source.tf"
+		body := repoHCL(t, root, name)
+		for _, block := range body.Blocks {
+			if block.Type == "resource" {
+				t.Errorf("the example applies resource %v", block.Labels)
+			}
+		}
+		description := hclValue(t, hclBlock(t, body, "output", "route_target").Body.Attributes["description"].Expr, nil, nil).AsString()
+		if !strings.Contains(description, "CIDR and gateway for a route configured elsewhere") || strings.Contains(description, "applied") {
+			t.Errorf("description = %q", description)
+		}
+	})
+	t.Run("quota names both enforced scopes", func(t *testing.T) {
+		const name = "examples/data-sources/k0rdent_project_quota/data-source.tf"
+		requirePageText(t, root, name, "binding_scope")
+		output := hclBlock(t, repoHCL(t, root, name), "output", "node_headroom")
+		description := hclValue(t, output.Body.Attributes["description"].Expr, nil, nil).AsString()
+		for _, want := range []string{"organization", "project", "binding_on"} {
+			if !strings.Contains(description, want) {
+				t.Errorf("description %q doesn't name %q", description, want)
+			}
+		}
+	})
+}
+
+func TestVLANDocsAllowTheReturnedAutoSetting(t *testing.T) {
+	root := repoRoot(t)
+	for _, name := range []string{"docs/guides/import.md", "docs/adr/0005-terraform-plan-and-state.md", "examples/data-sources/k0rdent_network/data-source.tf", "docs/data-sources/network.md"} {
+		requirePageText(t, root, name, "VLAN", `"auto"`)
+	}
+	for name, stale := range map[string]string{
+		"docs/guides/import.md":                                "allocated VLAN id",
+		"docs/adr/0005-terraform-plan-and-state.md":            "numeric result",
+		"examples/data-sources/k0rdent_network/data-source.tf": "Resolved VLAN ID",
+		"docs/data-sources/network.md":                         "Resolved VLAN ID",
+	} {
+		raw, err := os.ReadFile(filepath.Join(root, name)) //nolint:gosec // a path inside this repository
+		if err != nil {
+			t.Fatal(err)
+		}
+		if strings.Contains(string(raw), stale) {
+			t.Errorf("%s still promises %q", name, stale)
+		}
+	}
+}
+
+func TestCatalogDocsCoverUnverifiableWalksAndOneRowBudgets(t *testing.T) {
+	page := requirePageText(t, repoRoot(t), "docs/adr/0006-deterministic-catalogs-and-paging.md",
+		"returns an error and no rows", "20,000-page cap", "project and organization")
+	if strings.Contains(page, "Persistent churn returns the most recent walk") {
+		t.Error("the catalog ADR still promises partial rows after persistent churn")
+	}
+}
+
+func TestVersionHistoryDocsCoverOptionalPaging(t *testing.T) {
+	root := repoRoot(t)
+	requirePageText(t, root, "docs/adr/0006-deterministic-catalogs-and-paging.md", "optional offset paging", "unparameterized request returns the whole history")
+	requirePageText(t, root, "docs/design/fake-api-behavior.md", "optional offset paging", "whole history on a bare request", "None of these routes issues a `nextPageToken`")
+}
+
+func TestLifecycleDocsCoverKeptCreatesAndPowerDeferrals(t *testing.T) {
+	root := repoRoot(t)
+	requirePageText(t, root, "docs/design/shared-lifecycle.md", "on_create_timeout = \"keep\"", "last observed lifecycle state, normally `creating`",
+		"active-state postcondition", "one logical invocation", "429 deferral", "whole invocation, including transport deferrals")
+	requirePageText(t, root, "docs/index.md", "on_create_timeout = \"keep\"")
+	for _, name := range []string{"docs/index.md", "internal/provider/provider.go"} {
+		requirePageText(t, root, name, "last observed lifecycle state, normally `creating`", "active-state postcondition")
+	}
+}
+
+func TestOwnershipADRScopesUnresolvedCreateRecovery(t *testing.T) {
+	page := requirePageText(t, repoRoot(t), "docs/adr/0004-create-ownership.md", "generated IDs and confirmed ownership",
+		"For a resource that accepts an `id`, every create names it", "configured ID", "server-assigned UUID", "list-and-import")
+	if strings.Contains(page, "Every create names an id") {
+		t.Error("the ADR still applies the configured-or-generated ID rule to webhooks")
+	}
+}
+
+func TestDriftGuideDocumentsLandscapeAndPartialComparisons(t *testing.T) {
+	requirePageText(t, repoRoot(t), "docs/fake-api-drift.md", `"landscape": "hardware"`,
+		"Full comparisons fail stale", "partial comparisons only report")
+}
+
+func TestClusterDesignDocumentsRecoveryAndDeleteResends(t *testing.T) {
+	root := repoRoot(t)
+	requirePageText(t, root, "docs/design/cluster-resource.md", "confirmed failed create", "same UID, create execution and completion",
+		"Outside an adopt-only plan", "known `on_failed`", "429 and 503", "502, 504 or a dropped", "maxDeleteAsks = 3")
+	requirePageText(t, root, "docs/adr/0008-lifecycle-admission.md", "failed-create recovery")
+	requirePageText(t, root, "docs/adr/0003-provider-owned-lifecycle.md", "maxDeleteAsks", "transport's own confirmation read")
+}
+
+func TestProjectDestroyDocsRequireRegionAndGraphEdges(t *testing.T) {
+	root := repoRoot(t)
+	requirePageText(t, root, "docs/public-compatibility.md", "resource references or `depends_on`", "graph dependencies",
+		"checks every region that can hold projects", "instead of using the",
+		"`delete_nonempty_projects = true`", "allows deletion after the checks")
+	requirePageText(t, root, "docs/resources/project.md",
+		"warns when it cannot list the project's holdings", "names any remaining objects it finds")
+	requirePageText(t, root, "docs/index.md", "references or `depends_on`")
+	for _, name := range []string{"internal/provider/provider.go", "internal/provider/project_holdings.go"} {
+		requirePageText(t, root, name, "only when resource references or `depends_on`", "create that graph edge")
+	}
+	if page := requirePageText(t, root, "docs/public-compatibility.md"); strings.Contains(page, "skips the holdings check") {
+		t.Error("the legacy-region guidance still says the override skips the holdings check")
+	}
+}
+
+func TestProjectDestroyOrderNeedsAGraphEdge(t *testing.T) {
+	cli, err := exec.LookPath("terraform")
+	if err != nil {
+		t.Skip("terraform isn't installed")
+	}
+	for _, tc := range []struct {
+		name, groupInput string
+		dependsOn        bool
+		wantEdge         bool
+	}{
+		{"literal IDs", `"group"`, false, false},
+		{"reference", "terraform_data.project.id", false, true},
+		{"depends_on", `"group"`, true, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			config := "resource \"terraform_data\" \"group\" {\n  input = " + tc.groupInput + "\n"
+			if tc.dependsOn {
+				config += "  depends_on = [terraform_data.project]\n"
+			}
+			config += "}\n"
+			config += `resource "terraform_data" "project" { input = "project" }` + "\n"
+			if err := os.WriteFile(filepath.Join(dir, "main.tf"), []byte(config), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			run := func(args ...string) string {
+				t.Helper()
+				cmd := exec.Command(cli, args...)
+				cmd.Dir = dir
+				cmd.Env = append(os.Environ(), "TF_IN_AUTOMATION=1")
+				out, err := cmd.CombinedOutput()
+				if err != nil {
+					t.Fatalf("terraform %s: %v\n%s", strings.Join(args, " "), err, out)
+				}
+				return string(out)
+			}
+			run("init", "-input=false", "-no-color")
+			run("apply", "-auto-approve", "-input=false", "-no-color")
+			run("plan", "-destroy", "-out=destroy.plan", "-input=false", "-no-color")
+			graph := run("graph", "-plan=destroy.plan")
+			edge := `terraform_data.project (destroy)" -> "[root] terraform_data.group (destroy)`
+			if got := strings.Contains(graph, edge); got != tc.wantEdge {
+				t.Errorf("project-to-group edge present = %t, want %t:\n%s", got, tc.wantEdge, graph)
+			}
+		})
+	}
+}
+
+func TestDemoGuideDocumentsDisposableDirectory(t *testing.T) {
+	page := requirePageText(t, repoRoot(t), "docs/local-demo.md", "disposable", "Before any cleanup")
+	for _, name := range []string{".terraform", ".terraform.lock.hcl", "terraform.tfstate", "terraform.tfstate.backup"} {
+		if !strings.Contains(page, "`"+name+"`") {
+			t.Errorf("the cleanup list doesn't name %s", name)
+		}
 	}
 }

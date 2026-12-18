@@ -16,8 +16,10 @@ runs separately.
 | `--text NAME FILE` | One named input such as the pull request title. |
 
 Run `go run ./internal/tools/publictext` with the listed input. The commit and
-named input options can repeat. Exit status 0 means the input passed, 1
-means a rule matched and 2 means the check could not run.
+named input options can repeat. The compiled utility uses exit status 0 when
+the input passes, 1 when a rule matches and 2 when the check can't run.
+`go run` maps every nonzero child status to shell status 1 and prints the
+child's status in its diagnostic.
 
 Commit authors and committers use only the rules for automated attribution.
 Commit messages and other named text use the full check. A hashed name
