@@ -100,7 +100,7 @@ func checkUnchangedCBDReplacement(t *testing.T, tc cbdReplacementCase, token boo
 	c.addEnv(provider.EnvVar("ENDPOINT"), recorder.endpoint)
 	extra := "  lifecycle {\n    create_before_destroy = true\n"
 	if mode == "triggered" {
-		extra += "    replace_triggered_by = [terraform_data.trigger]\n"
+		extra += "    replace_triggered_by  = [terraform_data.trigger]\n"
 	}
 	extra += "  }\n"
 	variable := ""
