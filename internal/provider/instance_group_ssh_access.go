@@ -24,6 +24,7 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/types"
 
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent"
+	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent/instancegroup"
 )
 
 var sshUsernamePattern = regexp.MustCompile(k0rdent.SshUserUsernamePattern)
@@ -51,7 +52,7 @@ const (
 	sshDisplayNameDescription = "Human-friendly name for this entry."
 )
 
-func missingSSHAccessAdvice(access types.Set, last *k0rdent.InstanceGroup) string {
+func missingSSHAccessAdvice(access types.Set, last *instancegroup.Group) string {
 	if last == nil || last.State == nil || *last.State != k0rdent.InstanceGroupStateFailed ||
 		last.StateReason == nil || *last.StateReason != k0rdent.StateReasonINVALIDCONFIGURATION {
 		return ""

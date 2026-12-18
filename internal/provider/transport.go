@@ -7,11 +7,10 @@ import (
 	"io"
 	"net"
 	"net/http"
-	"net/url"
-	"strings"
 	"time"
 
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent"
+	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent/kubeconfig"
 )
 
 // Use a separate pool so closing the shared idle connections cannot abort provider requests.
@@ -42,45 +41,6 @@ func errNoBase(wrapper string) error {
 		"This is a bug in the provider", wrapper)
 }
 
-type route []string
-
-func routeOf(id string) route {
-	op, ok := k0rdent.Operations[id]
-	if !ok {
-		panic("the client has no operation " + id)
-	}
-	return strings.Split(strings.Trim(op.Path, "/"), "/")
-}
-
-// Match the escaped path suffix so endpoint prefixes and escaped slashes work.
-func (r route) params(ref string) (map[string]string, bool) {
-	u, err := url.Parse(ref)
-	if err != nil {
-		return nil, false
-	}
-	got := strings.Split(strings.Trim(u.EscapedPath(), "/"), "/")
-	if len(got) < len(r) {
-		return nil, false
-	}
-	got = got[len(got)-len(r):]
-	out := map[string]string{}
-	for i, want := range r {
-		name, isParam := strings.CutPrefix(want, "{")
-		if !isParam {
-			if want != got[i] {
-				return nil, false
-			}
-			continue
-		}
-		v, err := url.PathUnescape(got[i])
-		if err != nil || v == "" {
-			return nil, false
-		}
-		out[strings.TrimSuffix(name, "}")] = v
-	}
-	return out, true
-}
-
 type regionMismatchTransport struct {
 	next   http.RoundTripper
 	lookup func(ctx context.Context, project string) (string, bool)
@@ -92,20 +52,31 @@ func (t *regionMismatchTransport) annotate(req *http.Request, resp *http.Respons
 		return resp
 	}
 	id, _ := k0rdent.OperationIDFromContext(req.Context())
-	if _, ok := k0rdent.Operations[id]; !ok {
+	operation, ok := k0rdent.Operations[id]
+	if !ok {
 		return resp
 	}
-	p, ok := routeOf(id).params(req.URL.EscapedPath())
+	p, ok := operation.Route().Params(req.URL.EscapedPath())
 	if !ok || p[nameRegion] == "" || p[nameProject] == "" {
 		return resp
 	}
-	body, readErr := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	const regionMismatchBodyLimit = 1 << 20
+	readLimit := int64(regionMismatchBodyLimit)
+	isKubeconfigDownload := id == "getClusterKubeconfig"
+	if isKubeconfigDownload {
+		// Let the credential reader detect and report its own limit.
+		readLimit = kubeconfig.MaxDownloadBytes + 1
+	}
+	body, readErr := io.ReadAll(io.LimitReader(resp.Body, readLimit))
 	_ = resp.Body.Close()
 	if readErr != nil {
 		resp.Body = io.NopCloser(io.MultiReader(bytes.NewReader(body), failingReader{readErr}))
 		return resp
 	}
 	resp.Body = io.NopCloser(bytes.NewReader(body))
+	if isKubeconfigDownload && len(body) > kubeconfig.MaxDownloadBytes {
+		return resp
+	}
 	if !k0rdent.NewAPIError(resp, body).HasReason(regionMismatch) {
 		return resp
 	}

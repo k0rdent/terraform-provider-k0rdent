@@ -8,10 +8,20 @@ import (
 
 	"github.com/hashicorp/terraform-plugin-framework/diag"
 
-	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent"
+	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent/behavior"
+	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent/webhook"
 )
 
 const webhookListFresh = 10 * time.Second
+
+func findWebhookSubscription(ctx context.Context, meta *Meta, id string) (webhook.Subscription, bool, diag.Diagnostics) {
+	rows, diags := webhookListOf(meta).list(ctx, meta)
+	if diags.HasError() {
+		return webhook.Subscription{}, false, diags
+	}
+	row, ok := rows.ByID(id)
+	return row, ok, diags
+}
 
 func (m *webhookListMemo) clock() time.Time {
 	if m.now != nil {
@@ -20,7 +30,7 @@ func (m *webhookListMemo) clock() time.Time {
 	return time.Now()
 }
 
-func (m *webhookListMemo) list(ctx context.Context, meta *Meta) ([]k0rdent.WebhookSubscription, diag.Diagnostics) {
+func (m *webhookListMemo) list(ctx context.Context, meta *Meta) (webhook.Subscriptions, diag.Diagnostics) {
 	m.mu.Lock()
 	if m.held && m.clock().Sub(m.at) < webhookListFresh {
 		rows := slices.Clone(m.rows)
@@ -67,23 +77,33 @@ func (m *webhookListMemo) forget() {
 
 func webhookListOf(m *Meta) *webhookListMemo { return &m.caches.webhookList }
 
+type webhookScope struct {
+	Client struct {
+		webhook.Reader
+		webhook.Writer
+	}
+}
+
+func (m *Meta) webhookScope() webhookScope {
+	var scope webhookScope
+	wire, policy := m.Client.ClientInterface, behavior.RetryPolicy{}
+	scope.Client.Reader = webhook.FromClient(wire, policy)
+	scope.Client.Writer = webhook.WritesFromClient(wire, policy)
+	return scope
+}
+
 // An omitted list could make refresh drop every subscription.
-func listWebhookSubscriptions(ctx context.Context, meta *Meta) ([]k0rdent.WebhookSubscription, diag.Diagnostics) {
+func listWebhookSubscriptions(ctx context.Context, meta *Meta) (webhook.Subscriptions, diag.Diagnostics) {
 	var diags diag.Diagnostics
-	got, err := meta.Client.ListWebhookSubscriptionsWithResponse(ctx)
-	if err != nil {
-		addAPIError(&diags, "list the webhook subscriptions", nil, nil, err)
+	got, resp, body, err := sdkResult(meta.webhookScope().Client.ListWebhookSubscriptions(ctx))
+	if err != nil || got == nil {
+		addAPIError(&diags, "list the webhook subscriptions", resp, body, err)
 		return nil, diags
 	}
-	if got.JSON200 == nil {
-		addAPIError(&diags, "list the webhook subscriptions", got.HTTPResponse, got.Body, nil)
-		return nil, diags
-	}
-	if got.JSON200.Subscriptions == nil {
+	if got.Subscriptions == nil {
 		diags.AddError("Could not list the webhook subscriptions",
-			fmt.Sprintf("listWebhookSubscriptions answered %d without `subscriptions`.", got.StatusCode()))
+			fmt.Sprintf("listWebhookSubscriptions answered %d without `subscriptions`.", resp.StatusCode))
 		return nil, diags
 	}
-	rows := slices.DeleteFunc(got.JSON200.Subscriptions, func(s k0rdent.WebhookSubscription) bool { return s.Id == nil })
-	return rows, diags
+	return got.Subscriptions.Identified(), diags
 }

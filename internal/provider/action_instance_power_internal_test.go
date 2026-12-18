@@ -13,7 +13,7 @@ import (
 	"github.com/hashicorp/terraform-plugin-go/tftypes"
 )
 
-const testPowerInstance = "inst-0123456789abcdef0123456789abcdef"
+const testPowerInstance = "inst-fedcba0987654321fedcba0987654321"
 
 // powerAPI is one instance and the power action on it. refuse, when set,
 // answers the action instead of accepting it, and hang never answers it,

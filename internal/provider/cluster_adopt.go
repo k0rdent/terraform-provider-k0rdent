@@ -13,7 +13,7 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/types"
 	"github.com/hashicorp/terraform-plugin-go/tftypes"
 
-	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent"
+	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent/cluster"
 )
 
 func adoptCluster(ctx context.Context, c convergingCreate) (createOutcome, createdAs, diag.Diagnostics) {
@@ -47,7 +47,7 @@ func adoptCluster(ctx context.Context, c convergingCreate) (createOutcome, creat
 type adoptedCreate struct {
 	target  clusterTarget
 	id      string
-	cluster k0rdent.Cluster
+	cluster cluster.Observation
 }
 
 func (r *clusterResource) checkAdoptOnly(ctx context.Context, plan tfsdk.Plan, state tfsdk.State, config tfsdk.Config, diags *diag.Diagnostics) *adoptedCreate {
@@ -172,7 +172,7 @@ func (r *clusterResource) adoptedCreateState(ctx context.Context, found adoptedC
 		return tftypes.Value{}, false
 	}
 	// The projection the create readback applies. Its warnings repeat at apply.
-	got, d := clusterStateFrom(ctx, found.cluster, planned, r.meta.defaultTags())
+	got, d := clusterObservationStateFrom(ctx, found.cluster, planned, r.meta.defaultTags())
 	if d.HasError() {
 		refuseUnverifiedAdoptCreate(diags, fmt.Sprintf("The plan couldn't project cluster %q: %s.", found.id, d.Errors()[0].Summary()))
 		return tftypes.Value{}, false

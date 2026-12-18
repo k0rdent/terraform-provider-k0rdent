@@ -489,7 +489,6 @@ func writeTimeoutExample(b *strings.Builder, s docSurface, ops []documentedTimeo
 	case schemaKindEphemeralResource:
 		kind = "ephemeral"
 	case nameAction:
-		// Action arguments go inside config.
 		kind, indent, opening, closing = nameAction, "    ", "  config {\n", "  }\n"
 	}
 	fmt.Fprintf(b, "```terraform\n%s %q \"example\" {\n%s%s# ...\n\n%stimeouts {\n", kind, s.name, opening, indent, indent)

@@ -13,6 +13,7 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/diag"
 
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent"
+	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent/behavior"
 )
 
 type apiCall string
@@ -40,30 +41,49 @@ func rawWriteResult(response k0rdent.HTTPResulter, err error) (*http.Response, [
 
 func addAPIErrorHiding(diags *diag.Diagnostics, secret string, what apiCall, resp *http.Response, body []byte, transportErr error) {
 	var got diag.Diagnostics
-	addAPIError(&got, what, resp, body, transportErr)
+	addAPIErrorWithDetail(&got, what, resp, body, transportErr, apiErrorDetailRaw)
+	addDiagnosticsHiding(diags, secret, got)
+}
+
+func addDiagnosticsHiding(diags *diag.Diagnostics, secret string, got diag.Diagnostics) {
 	for _, d := range got {
-		summary, detail := d.Summary(), d.Detail()
-		if secret != "" {
-			summary = redactDiagnosticText(strings.ReplaceAll(summary, secret, "[REDACTED]"))
-			detail = redactDiagnosticText(strings.ReplaceAll(detail, secret, "[REDACTED]"))
-		}
-		if d.Severity() == diag.SeverityError {
-			diags.AddError(summary, detail)
-		} else {
-			diags.AddWarning(summary, detail)
-		}
+		addDiagnosticHiding(diags, secret, d.Summary(), d.Detail(), d.Severity())
+	}
+}
+
+func addDiagnosticHiding(diags *diag.Diagnostics, secret, summary, detail string, severity diag.Severity) {
+	if secret != "" {
+		summary = strings.ReplaceAll(summary, secret, "[REDACTED]")
+		detail = strings.ReplaceAll(detail, secret, "[REDACTED]")
+	}
+	summary = escapeControl(redactDiagnosticCredentials(summary))
+	detail = escapeControl(redactDiagnosticCredentials(detail))
+	if severity == diag.SeverityError {
+		diags.AddError(summary, detail)
+	} else {
+		diags.AddWarning(summary, detail)
 	}
 }
 
 func addAPIError(diags *diag.Diagnostics, what apiCall, resp *http.Response, body []byte, transportErr error) {
+	addAPIErrorHiding(diags, "", what, resp, body, transportErr)
+}
+
+func addAPIErrorWithDetail(diags *diag.Diagnostics, what apiCall, resp *http.Response, body []byte, transportErr error,
+	detail func(*k0rdent.APIError) string,
+) {
 	if transportErr != nil {
-		if addMintError(diags, fmt.Sprintf("Could not %s", what), transportErr) {
+		summary := fmt.Sprintf("Could not %s", what)
+		if addMintError(diags, summary, transportErr) {
+			return
+		}
+		if errors.Is(transportErr, behavior.ErrResponseBodyLimit) {
+			diags.AddError(summary, responseBodyLimitDetail(transportErr))
 			return
 		}
 		diags.AddError(
-			fmt.Sprintf("Could not %s", what),
-			redactDiagnosticText("The request did not complete: "+withoutInlineRequestID(transportErr)+
-				requestIDLine(requestIDIn(transportErr))),
+			summary,
+			"The request did not complete: "+transportErrorDetail(transportErr)+requestIDLine(requestIDIn(transportErr)),
 		)
 		return
 	}
@@ -80,44 +100,105 @@ func addAPIError(diags *diag.Diagnostics, what apiCall, resp *http.Response, bod
 		}
 		diags.AddError(
 			fmt.Sprintf("Unexpected response when asked to %s", what),
-			redactDiagnosticText(fmt.Sprintf("The platform answered %s, content type %s, which this provider "+
+			fmt.Sprintf("The platform answered %s, content type %s, which this client "+
 				"does not know how to read. The body isn't shown, because a successful answer can carry a "+
-				"value the platform shows only once.", status, contentType)+requestIDLine(id)),
+				"value the platform shows only once.", status, contentType)+requestIDLine(id),
 		)
 		return
 	}
 
 	var apiErr *k0rdent.APIError
 	if !errors.As(err, &apiErr) {
-		diags.AddError(fmt.Sprintf("Could not %s", what), redactDiagnosticText(err.Error()))
+		diags.AddError(fmt.Sprintf("Could not %s", what), err.Error())
 		return
 	}
-	diags.AddError(fmt.Sprintf("Could not %s", what), apiErrorDetail(apiErr))
+	diags.AddError(fmt.Sprintf("Could not %s", what), detail(apiErr))
+}
+
+func addTypedAPIError(diags *diag.Diagnostics, what apiCall, err error) {
+	var got diag.Diagnostics
+	addTypedAPIErrorRaw(&got, what, err)
+	addDiagnosticsHiding(diags, "", got)
+}
+
+func addTypedAPIErrorRaw(diags *diag.Diagnostics, what apiCall, err error) {
+	if errors.Is(err, behavior.ErrResponseBodyLimit) {
+		addAPIErrorWithDetail(diags, what, nil, nil, err, apiErrorDetailRaw)
+		return
+	}
+	var apiErr *k0rdent.APIError
+	switch {
+	case errors.Is(err, k0rdent.ErrTokenMint) || !errors.As(err, &apiErr) || apiErr.StatusCode == 0:
+		addAPIErrorWithDetail(diags, what, nil, nil, err, apiErrorDetailRaw)
+	case apiErr.StatusCode/100 == 2 && apiErr.Message == "":
+		addAPIErrorWithDetail(diags, what, &http.Response{
+			StatusCode: apiErr.StatusCode, Status: apiErr.Status, Header: apiErr.Header,
+		}, nil, nil, apiErrorDetailRaw)
+	default:
+		diags.AddError(fmt.Sprintf("Could not %s", what), apiErrorDetailRaw(apiErr))
+	}
 }
 
 func addWaitError(diags *diag.Diagnostics, summary string, err error) {
+	var got diag.Diagnostics
+	addWaitErrorRaw(&got, summary, err)
+	addDiagnosticsHiding(diags, "", got)
+}
+
+func addWaitErrorRaw(diags *diag.Diagnostics, summary string, err error) {
+	if errors.Is(err, behavior.ErrResponseBodyLimit) {
+		diags.AddError(summary, responseBodyLimitDetail(err))
+		return
+	}
 	if addMintError(diags, summary, err) {
 		return
 	}
 	var apiErr *k0rdent.APIError
 	if errors.As(err, &apiErr) {
-		diags.AddError(summary, apiErrorDetail(apiErr))
+		diags.AddError(summary, apiErrorDetailRaw(apiErr))
 		return
 	}
 	diags.AddError(summary, waitErrorDetail(err))
 }
 
+func responseBodyLimitDetail(err error) string {
+	detail := transportErrorDetail(err)
+	lines := strings.Split(detail, "\n")
+	for i, line := range lines {
+		if strings.Contains(line, behavior.ErrResponseBodyLimit.Error()) {
+			detail = line
+			var apiErr *k0rdent.APIError
+			if i > 0 && errors.As(err, &apiErr) && apiErr.StatusCode >= http.StatusMultipleChoices {
+				context := strings.SplitN(lines[0], " (", 2)[0]
+				detail = context + "\n" + line
+			}
+			break
+		}
+	}
+	return "The response body exceeded the size limit: " + detail + requestIDLine(requestIDIn(err))
+}
+
+func transportErrorDetail(err error) string {
+	return withoutInlineRequestID(err)
+}
+
 func addAdvisedError(diags *diag.Diagnostics, summary, advice string, err error) {
+	var got diag.Diagnostics
+	addAdvisedErrorRaw(&got, summary, advice, err)
+	addDiagnosticsHiding(diags, "", got)
+}
+
+func addAdvisedErrorRaw(diags *diag.Diagnostics, summary, advice string, err error) {
 	if addMintError(diags, summary, err) {
 		return
 	}
 	detail := waitErrorDetail(err)
 	var apiErr *k0rdent.APIError
-	if errors.As(err, &apiErr) {
-		detail = apiErrorDetailGuided(apiErr, advice == "")
+	if errors.As(err, &apiErr) && apiErr.StatusCode != 0 {
+		detail = apiErrorDetailGuidedRaw(apiErr, advice == "")
 	}
 	if advice != "" {
-		detail += "\n\n" + redactDiagnosticText(advice)
+		detail += "\n\n" + advice
 	}
 	diags.AddError(summary, detail)
 }
@@ -130,28 +211,27 @@ func addMintError(diags *diag.Diagnostics, summary string, err error) bool {
 	refused := summary + " because the platform refused the provider's credential"
 	var apiErr *k0rdent.APIError
 	if !errors.As(err, &apiErr) {
-		diags.AddError(noToken,
-			redactDiagnosticText(withoutInlineRequestID(err)+requestIDLine(requestIDIn(err))))
+		diags.AddError(noToken, withoutInlineRequestID(err)+requestIDLine(requestIDIn(err)))
 		return true
 	}
 	switch apiErr.StatusCode {
 	case http.StatusUnauthorized:
 		diags.AddError(refused,
-			apiErrorDetail(apiErr)+"\n\n"+redactDiagnosticText(fmt.Sprintf(
+			apiErrorDetailRaw(apiErr)+"\n\n"+fmt.Sprintf(
 				"The token endpoint doesn't accept the credential in %s and %s, or %s. Check that it's "+
 					"the one issued for this endpoint, and that its service account is still enabled and "+
 					"the credential hasn't been deleted. Running again won't help until it's fixed.",
-				EnvVar(envClientID), EnvVar(envClientSecret), EnvVar(envAPIKey))))
+				EnvVar(envClientID), EnvVar(envClientSecret), EnvVar(envAPIKey)))
 	case http.StatusForbidden:
 		diags.AddError(refused,
-			apiErrorDetail(apiErr)+"\n\n"+redactDiagnosticText(
+			apiErrorDetailRaw(apiErr)+"\n\n"+
 				"The token endpoint accepted the credential and won't issue it a token. "+
-					"The platform's answer above says why."))
+				"The platform's answer above says why.")
 	case http.StatusTooManyRequests:
 		diags.AddError(noToken,
-			apiErrorDetailNext(apiErr, mintThrottledAdvice(err, apiErr)))
+			apiErrorDetailNextRaw(apiErr, mintThrottledAdvice(err, apiErr)))
 	default:
-		diags.AddError(noToken, apiErrorDetail(apiErr))
+		diags.AddError(noToken, apiErrorDetailRaw(apiErr))
 	}
 	return true
 }
@@ -181,18 +261,30 @@ func mintThrottledAdvice(err error, apiErr *k0rdent.APIError) string {
 }
 
 func apiErrorDetail(apiErr *k0rdent.APIError) string {
-	return apiErrorDetailGuided(apiErr, true)
+	return apiErrorDetailRaw(apiErr)
+}
+
+func apiErrorDetailRaw(apiErr *k0rdent.APIError) string {
+	return apiErrorDetailGuidedRaw(apiErr, true)
 }
 
 func apiErrorDetailGuided(apiErr *k0rdent.APIError, guided bool) string {
+	return apiErrorDetailGuidedRaw(apiErr, guided)
+}
+
+func apiErrorDetailGuidedRaw(apiErr *k0rdent.APIError, guided bool) string {
 	var next string
 	if guided {
 		next = guidanceFor(apiErr)
 	}
-	return apiErrorDetailNext(apiErr, next)
+	return apiErrorDetailNextRaw(apiErr, next)
 }
 
 func apiErrorDetailNext(apiErr *k0rdent.APIError, next string) string {
+	return apiErrorDetailNextRaw(apiErr, next)
+}
+
+func apiErrorDetailNextRaw(apiErr *k0rdent.APIError, next string) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "The platform answered %s.", apiErr.Status)
 	if apiErr.Message != "" {
@@ -223,7 +315,7 @@ func apiErrorDetailNext(apiErr *k0rdent.APIError, next string) string {
 			"guard in front of the service answered it and the request didn't reach the service.")
 	}
 
-	return redactDiagnosticText(b.String())
+	return b.String()
 }
 
 type quotaRefusal struct {
@@ -330,9 +422,9 @@ func withCapacityRecovery(err error, resource, reason string, resp *http.Respons
 func waitErrorDetail(err error) string {
 	var capacity capacityWaitError
 	if errors.As(err, &capacity) {
-		return redactDiagnosticText(err.Error() + "\n\n" + capacity.advice + requestIDLine(oneLine(capacity.requestID)))
+		return err.Error() + "\n\n" + capacity.advice + requestIDLine(oneLine(capacity.requestID))
 	}
-	return redactDiagnosticText(err.Error() + requestIDLine(requestIDIn(err)))
+	return err.Error() + requestIDLine(requestIDIn(err))
 }
 
 func requestIDIn(err error) string {

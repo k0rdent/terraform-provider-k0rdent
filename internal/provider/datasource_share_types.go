@@ -2,6 +2,7 @@ package provider
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sort"
 
@@ -12,6 +13,7 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/types"
 
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent"
+	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent/filestore"
 )
 
 var (
@@ -157,7 +159,6 @@ func (d *shareTypesDataSource) Read(ctx context.Context, req datasource.ReadRequ
 
 	data.Region = types.StringValue(region)
 	data.ShareTypes = []shareTypeEntryModel{}
-	ids := []string{}
 	for _, st := range shareTypes {
 		if !filter.keeps(filterSubject{displayName: st.DisplayName, state: stateString(st.State)}) {
 			continue
@@ -168,10 +169,9 @@ func (d *shareTypesDataSource) Read(ctx context.Context, req datasource.ReadRequ
 			return
 		}
 		data.ShareTypes = append(data.ShareTypes, entry)
-		ids = append(ids, deref(st.Id))
 	}
 
-	list, diags := types.ListValueFrom(ctx, types.StringType, ids)
+	list, diags := listedIDs(ctx, data.ShareTypes, func(st shareTypeEntryModel) types.String { return st.ID })
 	resp.Diagnostics.Append(diags...)
 	if resp.Diagnostics.HasError() {
 		return
@@ -181,13 +181,18 @@ func (d *shareTypesDataSource) Read(ctx context.Context, req datasource.ReadRequ
 	resp.Diagnostics.Append(resp.State.Set(ctx, &data)...)
 }
 
+type shareTypeScope struct{ Client filestore.ShareTypeCatalog }
+
+func (m *Meta) shareTypeScope() shareTypeScope {
+	return shareTypeScope{Client: filestore.ShareTypeCatalog{Wire: m.Client.ClientInterface}}
+}
+
 func listShareTypes(ctx context.Context, meta *Meta, region string) ([]k0rdent.ShareType, diag.Diagnostics) {
 	var diags diag.Diagnostics
+	scope := meta.shareTypeScope()
 	shareTypes, _ := listByToken(&diags, "storage share types", func(token *string, size *int) (page[k0rdent.ShareType], error) {
-		got, err := meta.Client.ListShareTypesWithResponse(ctx, region, &k0rdent.ListShareTypesParams{PageToken: token, PageSize: size})
-		return listPageFromResponse(got, err, func(payload *k0rdent.ShareTypePage) page[k0rdent.ShareType] {
-			return page[k0rdent.ShareType]{items: rowsOf(payload.ShareTypes), next: payload.NextPageToken}
-		})
+		got, err := scope.Client.ListShareTypes(ctx, region, &k0rdent.ListShareTypesParams{PageToken: token, PageSize: size})
+		return page[k0rdent.ShareType]{items: rowsOf(got.ShareTypes), next: got.NextPageToken}, err
 	})
 	return shareTypes, diags
 }
@@ -233,12 +238,8 @@ func (d *shareTypeDataSource) Read(ctx context.Context, req datasource.ReadReque
 	}
 	id := data.ID.ValueString()
 
-	got, err := d.meta.Client.GetShareTypeWithResponse(ctx, region, id)
-	if err != nil {
-		addAPIError(&resp.Diagnostics, "read the storage share type", nil, nil, err)
-		return
-	}
-	if isNotFound(got.HTTPResponse, got.Body) {
+	got, err := d.meta.shareTypeScope().Client.GetShareType(ctx, region, id)
+	if errors.Is(err, k0rdent.ErrNotFound) {
 		resp.Diagnostics.AddError(
 			"No such storage share type",
 			fmt.Sprintf("No share type %q in region %q. Classes are operator-authored and differ "+
@@ -247,12 +248,12 @@ func (d *shareTypeDataSource) Read(ctx context.Context, req datasource.ReadReque
 		)
 		return
 	}
-	if got.JSON200 == nil {
-		addAPIError(&resp.Diagnostics, "read the storage share type", got.HTTPResponse, got.Body, nil)
+	if err != nil {
+		addTypedAPIError(&resp.Diagnostics, "read the storage share type", err)
 		return
 	}
 
-	entry, diags := shareTypeEntryFrom(ctx, *got.JSON200)
+	entry, diags := shareTypeEntryFrom(ctx, got)
 	resp.Diagnostics.Append(diags...)
 	if resp.Diagnostics.HasError() {
 		return
@@ -266,16 +267,12 @@ func (d *shareTypeDataSource) Read(ctx context.Context, req datasource.ReadReque
 func shareTypeEntryFrom(ctx context.Context, st k0rdent.ShareType) (shareTypeEntryModel, diag.Diagnostics) {
 	capabilities, diags := stringMapOrNull(ctx, st.Capabilities)
 
-	state := types.StringNull()
-	if st.State != nil {
-		state = types.StringValue(string(*st.State))
-	}
 	return shareTypeEntryModel{
 		ID:             types.StringValue(deref(st.Id)),
 		DisplayName:    stringOrNull(st.DisplayName),
 		Capabilities:   capabilities,
 		MaxCapacityGiB: int64OrNull(st.MaxCapacityGiB),
-		State:          state,
+		State:          enumOrNull(st.State),
 		SelfLink:       stringOrNull(st.SelfLink),
 	}, diags
 }

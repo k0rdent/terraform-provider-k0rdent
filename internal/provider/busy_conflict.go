@@ -5,9 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
-	"net/url"
 	"slices"
-	"strings"
 	"time"
 
 	"github.com/hashicorp/terraform-plugin-framework/diag"
@@ -172,17 +170,6 @@ func (b *busyRetry) awaitLeaving(ctx context.Context, dep dependency) error {
 
 func (b *busyRetry) backoff(n int) time.Duration {
 	return backoffCeiling(b.cfg, n, b.backoffCap)
-}
-
-func (r route) path(values map[string]string) string {
-	out := make([]string, len(r))
-	for i, seg := range r {
-		if name, isParam := strings.CutPrefix(seg, "{"); isParam {
-			seg = url.PathEscape(values[strings.TrimSuffix(name, "}")])
-		}
-		out[i] = seg
-	}
-	return "/" + strings.Join(out, "/")
 }
 
 func (b *busyRetry) sendUntilSettled(ctx context.Context, send func(context.Context) (*http.Response, []byte, error)) error {

@@ -2,7 +2,6 @@ package provider
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/url"
@@ -27,6 +26,8 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/types"
 
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent"
+	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent/behavior"
+	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent/webhook"
 )
 
 var (
@@ -45,19 +46,12 @@ func newWebhookSubscriptionResource() resource.Resource { return &webhookSubscri
 type webhookSubscriptionResource struct{ meta *Meta }
 
 type webhookSubscriptionModel struct {
+	webhookSubscriptionFields
+
 	ID              types.String `tfsdk:"id"`
-	URL             types.String `tfsdk:"url"`
-	EventTypes      types.Set    `tfsdk:"event_types"`
 	SecretWO        types.String `tfsdk:"secret_wo"`
 	SecretWOVersion types.Int64  `tfsdk:"secret_wo_version"`
 	RotationOverlap types.Bool   `tfsdk:"rotation_overlap"`
-
-	SecretVersion           types.Int64  `tfsdk:"secret_version"`
-	IsActive                types.Bool   `tfsdk:"is_active"`
-	CreatedAt               types.String `tfsdk:"created_at"`
-	RotatedAt               types.String `tfsdk:"rotated_at"`
-	PreviousSecretExpiresAt types.String `tfsdk:"previous_secret_expires_at"`
-	DisabledAt              types.String `tfsdk:"disabled_at"`
 }
 
 func (r *webhookSubscriptionResource) Metadata(_ context.Context, _ resource.MetadataRequest, resp *resource.MetadataResponse) {
@@ -219,6 +213,7 @@ func (r *webhookSubscriptionResource) Create(ctx context.Context, req resource.C
 	// A write-only value is null in the plan. Only the configuration has it.
 	var secret types.String
 	resp.Diagnostics.Append(req.Config.GetAttribute(ctx, path.Root("secret_wo"), &secret)...)
+	k0rdent.RegisterDiagnosticSecret(secret.ValueString())
 	body := k0rdent.CreateWebhookSubscriptionJSONRequestBody{Url: plan.URL.ValueString(), Secret: optionalString(secret)}
 	if !plan.EventTypes.IsNull() {
 		body.EventTypes = &[]string{}
@@ -231,37 +226,36 @@ func (r *webhookSubscriptionResource) Create(ctx context.Context, req resource.C
 	// Listed first so an unreadable answer can still be matched. A failed list costs only that.
 	before, _ := listWebhookSubscriptions(ctx, r.meta)
 
-	created, err := r.meta.Client.CreateWebhookSubscriptionWithResponse(ctx, body)
+	created, err := r.meta.webhookScope().Client.CreateWebhookSubscription(ctx, body)
 	webhookListOf(r.meta).forget()
-	// A body that doesn't decode comes back with its error and is handled below.
-	if created == nil {
-		addAPIErrorHiding(&resp.Diagnostics, secret.ValueString(), action, nil, nil, err)
-		addLostCreateAdvice(&resp.Diagnostics)
-		return
-	}
+	answer := created.Answer
 	var id string
-	switch status := created.StatusCode(); {
-	case created.JSON201 != nil:
-		id = created.JSON201.Id.String()
-		plan.CreatedAt = timeOrNull(&created.JSON201.CreatedAt)
-	case status >= 200 && status < 300:
+	switch {
+	case err == nil:
+		id = created.Value.Id.String()
+		plan.CreatedAt = timeOrNull(&created.Value.CreatedAt)
+	case answer.HTTP != nil && answer.HTTP.StatusCode/100 == 2:
 		var found bool
-		if id, found = createdSubscriptionID(ctx, r.meta, created.Body, before, plan.URL.ValueString()); !found {
-			addAPIErrorHiding(&resp.Diagnostics, secret.ValueString(), action, created.HTTPResponse, created.Body, nil)
+		if id, found = createdSubscriptionID(ctx, r.meta, created.RecoveryID, before, plan.URL.ValueString()); !found {
+			addWebhookWriteError(&resp.Diagnostics, secret.ValueString(), action, answer, err)
 			addLostCreateAdvice(&resp.Diagnostics)
 			return
 		}
 		plan.CreatedAt = types.StringNull()
 	default:
-		addAPIErrorHiding(&resp.Diagnostics, secret.ValueString(), action, created.HTTPResponse, created.Body, nil)
-		if status >= http.StatusInternalServerError {
+		addWebhookWriteError(&resp.Diagnostics, secret.ValueString(), action, answer, err)
+		if answer.HTTP == nil || answer.HTTP.StatusCode >= http.StatusInternalServerError {
 			addLostCreateAdvice(&resp.Diagnostics)
 		}
 		return
 	}
 	// Recorded before the read, so a failed read doesn't lead to a second create.
-	plan = webhookSubscriptionModel{ID: types.StringValue(id), URL: plan.URL, EventTypes: plan.EventTypes,
-		SecretWOVersion: plan.SecretWOVersion, RotationOverlap: plan.RotationOverlap, CreatedAt: plan.CreatedAt}
+	plan = webhookSubscriptionModel{
+		ID:                        types.StringValue(id),
+		SecretWOVersion:           plan.SecretWOVersion,
+		RotationOverlap:           plan.RotationOverlap,
+		webhookSubscriptionFields: webhookSubscriptionFields{URL: plan.URL, EventTypes: plan.EventTypes, CreatedAt: plan.CreatedAt},
+	}
 	resp.Diagnostics.Append(resp.State.Set(ctx, &plan)...)
 	r.settle(ctx, plan, resp.State.Set, &resp.Diagnostics, "The new webhook subscription isn't listed",
 		fmt.Sprintf("createWebhookSubscription answered %s, and the list of subscriptions read straight "+
@@ -308,6 +302,7 @@ func (r *webhookSubscriptionResource) Update(ctx context.Context, req resource.U
 	resp.Diagnostics.Append(req.State.Get(ctx, &state)...)
 	var secret types.String
 	resp.Diagnostics.Append(req.Config.GetAttribute(ctx, path.Root("secret_wo"), &secret)...)
+	k0rdent.RegisterDiagnosticSecret(secret.ValueString())
 	if resp.Diagnostics.HasError() {
 		return
 	}
@@ -323,30 +318,32 @@ func (r *webhookSubscriptionResource) Update(ctx context.Context, req resource.U
 			return
 		}
 		overlap := state.RotationOverlap.ValueBool()
-		rotated, err := r.meta.Client.RotateWebhookSubscriptionSecretWithResponse(ctx, subscription,
-			k0rdent.RotateWebhookSubscriptionSecretJSONRequestBody{Secret: optionalString(secret), Overlap: &overlap})
+		body := k0rdent.RotateWebhookSubscriptionSecretJSONRequestBody{Secret: optionalString(secret), Overlap: &overlap}
+		rotated, err := r.meta.webhookScope().Client.RotateWebhookSubscriptionSecret(ctx, subscription, &body)
 		webhookListOf(r.meta).forget()
-		if rotated == nil {
-			addAPIErrorHiding(&resp.Diagnostics, secret.ValueString(), "rotate the webhook subscription's secret", nil, nil, err)
+		answer := rotated.Answer
+		switch {
+		case rotated.IdentityMismatch:
+			detail := "The platform returned a reply for a different subscription. Check the intended subscription before applying again." +
+				requestIDLine(requestIDIn(err))
+			addDiagnosticHiding(&resp.Diagnostics, secret.ValueString(), "Could not rotate the webhook subscription's secret", detail, diag.SeverityError)
 			return
-		}
-		status := rotated.StatusCode()
-		if rotated.JSON200 == nil && (status < 200 || status > 299) {
-			addAPIErrorHiding(&resp.Diagnostics, secret.ValueString(), "rotate the webhook subscription's secret", rotated.HTTPResponse, rotated.Body, nil)
+		case err != nil && (answer.HTTP == nil || answer.HTTP.StatusCode/100 != 2):
+			addWebhookWriteError(&resp.Diagnostics, secret.ValueString(), "rotate the webhook subscription's secret", answer, err)
 			return
 		}
 		// Recorded before the read: a second rotation would push the receivers' secret out of the overlap.
 		// An undecoded answer leaves secret_version null, or the next refresh reads a rotation made elsewhere.
-		if rotated.JSON200 != nil {
-			state.SecretVersion = types.Int64Value(int64(rotated.JSON200.SecretVersion))
-			state.RotatedAt = timeOrNull(&rotated.JSON200.RotatedAt)
-			state.PreviousSecretExpiresAt = timeOrNull(rotated.JSON200.PreviousSecretExpiresAt)
+		if err == nil {
+			state.SecretVersion = types.Int64Value(rotated.Value.SecretVersion)
+			state.RotatedAt = timeOrNull(&rotated.Value.RotatedAt)
+			state.PreviousSecretExpiresAt = timeOrNull(rotated.Value.PreviousSecretExpiresAt)
 		} else {
 			state.SecretVersion, state.RotatedAt, state.PreviousSecretExpiresAt =
 				types.Int64Null(), types.StringNull(), types.StringNull()
 			resp.Diagnostics.AddWarning("The rotation's answer couldn't be read",
 				fmt.Sprintf("The platform accepted the rotation with %d, and its body didn't decode, so the "+
-					"new secret_version is read back from the subscription list instead.", status))
+					"new secret_version is read back from the subscription list instead.", answer.HTTP.StatusCode))
 		}
 		resp.Diagnostics.Append(resp.State.Set(ctx, &state)...)
 	}
@@ -366,6 +363,7 @@ func (r *webhookSubscriptionResource) ModifyPlan(ctx context.Context, req resour
 	resp.Diagnostics.Append(req.Plan.Get(ctx, &plan)...)
 	var secret types.String
 	resp.Diagnostics.Append(req.Config.GetAttribute(ctx, path.Root("secret_wo"), &secret)...)
+	k0rdent.RegisterDiagnosticSecret(secret.ValueString())
 	if resp.Diagnostics.HasError() {
 		return
 	}
@@ -462,11 +460,17 @@ func (r *webhookSubscriptionResource) Delete(ctx context.Context, req resource.D
 			fmt.Sprintf("State holds %q, and the platform names a subscription by UUID.", state.ID.ValueString()))
 		return
 	}
-	httpResp, body, err := rawWriteResult(r.meta.Client.DeleteWebhookSubscriptionWithResponse(ctx, subscription))
+	answer, err := r.meta.webhookScope().Client.DeleteWebhookSubscription(ctx, subscription)
 	webhookListOf(r.meta).forget()
-	if err != nil || httpResp.StatusCode != http.StatusNoContent && !isNotFound(httpResp, body) {
-		addAPIError(&resp.Diagnostics, "delete the webhook subscription", httpResp, body, err)
+	if answer.HTTP != nil && (answer.HTTP.StatusCode == http.StatusNoContent || isNotFound(answer.HTTP, answer.Body)) {
+		return
 	}
+	addWebhookWriteError(&resp.Diagnostics, "", "delete the webhook subscription", answer, err)
+}
+
+func addWebhookWriteError(diags *diag.Diagnostics, secret string, action apiCall, answer behavior.Response, err error) {
+	resp, body, err := sdkHTTPResult(answer, err)
+	addAPIErrorHiding(diags, secret, action, resp, body, err)
 }
 
 func (r *webhookSubscriptionResource) ImportState(ctx context.Context, req resource.ImportStateRequest, resp *resource.ImportStateResponse) {
@@ -501,7 +505,7 @@ func (r *webhookSubscriptionResource) read(ctx context.Context, held webhookSubs
 	if d.HasError() || !found {
 		return webhookSubscriptionModel{}, false
 	}
-	out, d := webhookSubscriptionStateFrom(ctx, row, held)
+	out, d := observedWebhookSubscriptionState(ctx, row, held)
 	diags.Append(d...)
 	return out, true
 }
@@ -520,21 +524,17 @@ func (r *webhookSubscriptionResource) settle(ctx context.Context, written webhoo
 }
 
 func webhookSubscriptionStateFrom(ctx context.Context, row k0rdent.WebhookSubscription, prior webhookSubscriptionModel) (webhookSubscriptionModel, diag.Diagnostics) {
-	var diags diag.Diagnostics
-	out := webhookSubscriptionModel{
-		ID:              types.StringValue(row.Id.String()),
-		URL:             stringOrNull(row.Url),
-		EventTypes:      types.SetNull(types.StringType),
-		SecretWO:        types.StringNull(),
-		SecretWOVersion: prior.SecretWOVersion,
-		RotationOverlap: prior.RotationOverlap,
+	return observedWebhookSubscriptionState(ctx, webhook.FromWire(row), prior)
+}
 
-		SecretVersion:           int64OrNull(row.SecretVersion),
-		IsActive:                boolOrNull(row.IsActive),
-		CreatedAt:               timeOrNull(row.CreatedAt),
-		RotatedAt:               timeOrNull(row.RotatedAt),
-		PreviousSecretExpiresAt: timeOrNull(row.PreviousSecretExpiresAt),
-		DisabledAt:              timeOrNull(row.DisabledAt),
+func observedWebhookSubscriptionState(ctx context.Context, row webhook.Subscription, prior webhookSubscriptionModel) (webhookSubscriptionModel, diag.Diagnostics) {
+	fields, diags := webhookSubscriptionFieldsFrom(ctx, row)
+	out := webhookSubscriptionModel{
+		ID:                        types.StringValue(row.ID()),
+		SecretWO:                  types.StringNull(),
+		SecretWOVersion:           prior.SecretWOVersion,
+		RotationOverlap:           prior.RotationOverlap,
+		webhookSubscriptionFields: fields,
 	}
 	if out.RotationOverlap.IsNull() {
 		// An import has no configuration yet. The schema's default keeps the plan after it empty.
@@ -542,9 +542,6 @@ func webhookSubscriptionStateFrom(ctx context.Context, row k0rdent.WebhookSubscr
 	}
 	if out.CreatedAt.IsNull() {
 		out.CreatedAt = prior.CreatedAt
-	}
-	if row.EventTypes != nil && len(*row.EventTypes) > 0 {
-		out.EventTypes, diags = stringSetOrNull(ctx, row.EventTypes)
 	}
 	return out, diags
 }
@@ -618,32 +615,16 @@ func (eventTypesInCatalogForm) ValidateSet(ctx context.Context, req validator.Se
 			strings.Join(odd, ", "), eventTypeMaxLength))
 }
 
-func createdSubscriptionID(ctx context.Context, meta *Meta, body []byte, before []k0rdent.WebhookSubscription, endpoint string) (string, bool) {
-	var answer struct {
-		ID string `json:"id"`
-	}
-	if json.Unmarshal(body, &answer) == nil && canonicalUUID.MatchString(answer.ID) {
-		return answer.ID, true
+func createdSubscriptionID(ctx context.Context, meta *Meta, recoveryID string, before webhook.Subscriptions, endpoint string) (string, bool) {
+	if recoveryID != "" {
+		return recoveryID, true
 	}
 	if before == nil {
 		return "", false
-	}
-	known := map[string]bool{}
-	for _, row := range before {
-		known[row.Id.String()] = true
 	}
 	after, diags := listWebhookSubscriptions(ctx, meta)
 	if diags.HasError() {
 		return "", false
 	}
-	var made []string
-	for _, row := range after {
-		if !known[row.Id.String()] && deref(row.Url) == endpoint {
-			made = append(made, row.Id.String())
-		}
-	}
-	if len(made) != 1 {
-		return "", false
-	}
-	return made[0], true
+	return after.UniqueAdditionAtURL(before, endpoint)
 }

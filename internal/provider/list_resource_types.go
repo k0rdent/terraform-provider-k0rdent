@@ -9,6 +9,10 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/schema/validator"
 
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent"
+	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent/filestore"
+	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent/instancegroup"
+	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent/network"
+	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent/securitygroup"
 )
 
 func listSpecs() []listSpec {
@@ -81,7 +85,7 @@ func instanceGroupListSpec() listSpec {
 		newResource: newInstanceGroupResource,
 		description: "Every instance group in a project. " + goingAwayNote,
 		attributes:  scopedAttributes(nil),
-		find: listScopedRows(listInstanceGroups, func(g k0rdent.InstanceGroup) listRow {
+		find: listScopedRows(listInstanceGroups, func(g instancegroup.Group) listRow {
 			return listRow{id: g.Id, display: g.DisplayName, state: stateString(g.State)}
 		}),
 	}
@@ -130,14 +134,13 @@ func networkListSpec() listSpec {
 		attributes: scopedAttributes(map[string]listschema.Attribute{
 			nameIncludePlatformOwned: listPlatformOwnedAttribute("networks", nameClusterID),
 		}),
-		find: listScopedOwnedRows(listNetworks, func(n k0rdent.Network, owned bool, diags *diag.Diagnostics) listRow {
-			view, err := networkViewOf(n)
-			if err != nil {
-				diags.AddWarning("A network in this project was left out", redactDiagnosticText(err.Error()))
+		find: listScopedOwnedRows(listNetworks, func(view catalogNetwork, owned bool, diags *diag.Diagnostics) listRow {
+			if view.Err != nil {
+				diags.AddWarning("A network in this project was left out", redactDiagnosticText(networkCatalogError(view.Err).Error()))
 				return listRow{}
 			}
-			return listRow{id: view.id, display: view.displayName, state: view.state,
-				excluded: view.clusterID != nil && !owned}
+			return listRow{id: view.ID, display: view.DisplayName, state: view.State,
+				excluded: view.ClusterID != nil && !owned}
 		}),
 	}
 }
@@ -159,16 +162,16 @@ func subnetListSpec() listSpec {
 		find: func(ctx context.Context, meta *Meta, config listConfig, diags *diag.Diagnostics) []listedObject {
 			target, scoped := listScope(meta, config, diags)
 			owned := config.flag(nameIncludePlatformOwned, diags)
-			network, named := known(config.str(nameNetwork, diags))
+			networkID, named := known(config.str(nameNetwork, diags))
 			if !scoped || diags.HasError() {
 				return nil
 			}
-			return listChildren(listParent{target: target, name: network, named: named, key: nameNetwork, noun: nameNetwork}, diags,
+			return listChildren(listParent{target: target, name: networkID, named: named, key: nameNetwork, noun: nameNetwork}, diags,
 				func() ([]string, bool) { return subnetNetworkIDs(ctx, meta, target, diags) },
-				func(parent string, d *diag.Diagnostics) ([]k0rdent.Subnet, bool) {
+				func(parent string, d *diag.Diagnostics) ([]network.Subnet, bool) {
 					return listSubnets(ctx, meta, target, parent, d)
 				},
-				func(s k0rdent.Subnet) listRow {
+				func(s network.Subnet) listRow {
 					return listRow{id: deref(s.Id), display: s.DisplayName, state: stateString(s.State),
 						excluded: s.ClusterId != nil && !owned}
 				})
@@ -182,9 +185,9 @@ func subnetNetworkIDs(ctx context.Context, meta *Meta, target clusterTarget, dia
 		return nil, false
 	}
 	var ids []string
-	for _, n := range rows {
-		if view, err := networkViewOf(n); err == nil && view.id != "" && !goingAway(view.state) {
-			ids = append(ids, view.id)
+	for _, view := range rows {
+		if view.Err == nil && view.ID != "" && !goingAway(view.State) {
+			ids = append(ids, view.ID)
 		}
 	}
 	return ids, true
@@ -249,41 +252,20 @@ func securityGroupListSpec() listSpec {
 		attributes: scopedAttributes(map[string]listschema.Attribute{
 			nameIncludePlatformOwned: listPlatformOwnedAttribute("security groups, each VPC's default,", nameOwnerKind),
 		}),
-		find: listScopedOwnedRows(listSecurityGroupsForAdoption, func(g k0rdent.SecurityGroup, owned bool, _ *diag.Diagnostics) listRow {
+		find: listScopedOwnedRows(listSecurityGroupsForAdoption, func(g securitygroup.Group, owned bool, _ *diag.Diagnostics) listRow {
 			return listRow{id: g.Id, display: g.DisplayName, state: stateString(g.State),
-				excluded: g.OwnerKind != nil && !owned}
+				excluded: !g.IsTenantOwned() && !owned}
 		}),
 	}
 }
 
-func listSecurityGroupsForAdoption(ctx context.Context, meta *Meta, target clusterTarget, diags *diag.Diagnostics) ([]k0rdent.SecurityGroup, bool) {
+func listSecurityGroupsForAdoption(ctx context.Context, meta *Meta, target clusterTarget, diags *diag.Diagnostics) ([]securitygroup.Group, bool) {
 	return listSecurityGroups(ctx, meta, target, k0rdent.ListSecurityGroupsParams{}, diags)
 }
 
-func vpcsIn(ctx context.Context, meta *Meta, target clusterTarget, diags *diag.Diagnostics) ([]k0rdent.VPC, bool) {
-	rows, ok := listVPCs(ctx, meta, target, k0rdent.ListVPCsParams{}, diags)
-	if !ok {
-		return nil, false
-	}
-	out := rows[:0]
-	for _, v := range rows {
-		if v.Id != "" && !goingAway(stateString(v.State)) {
-			out = append(out, v)
-		}
-	}
-	return out, true
-}
-
 func peeringVPCIDs(ctx context.Context, meta *Meta, target clusterTarget, diags *diag.Diagnostics) ([]string, bool) {
-	rows, ok := vpcsIn(ctx, meta, target, diags)
-	if !ok {
-		return nil, false
-	}
-	var ids []string
-	for _, v := range rows {
-		ids = append(ids, v.Id)
-	}
-	return ids, true
+	ids, stable, err := vpcCatalog(meta, target).BindingIDs(ctx, vpcCatalogLimits())
+	return reportOffsetCatalog(diags, "VPCs", ids, stable, err)
 }
 
 func vpcPeeringListSpec() listSpec {
@@ -329,13 +311,13 @@ func vpcSecurityGroupsListSpec() listSpec {
 			if !ok {
 				return nil
 			}
-			rows, ok := vpcsIn(ctx, meta, target, diags)
+			rows, ok := listVPCBindings(ctx, meta, target, diags)
 			if !ok {
 				return nil
 			}
 			out := make([]listedObject, 0, len(rows))
 			for _, v := range rows {
-				out = append(out, listedObject{scopedIdentity(target, "vpc", v.Id), displayName(v.DisplayName, v.Id)})
+				out = append(out, listedObject{scopedIdentity(target, "vpc", v.VPC), displayName(v.DisplayName, v.VPC)})
 			}
 			return out
 		},
@@ -348,7 +330,7 @@ func fileStoreListSpec() listSpec {
 		newResource: newFileStoreResource,
 		description: "Every file store in a project. " + goingAwayNote,
 		attributes:  scopedAttributes(nil),
-		find: listScopedRows(listFileStores, func(s k0rdent.FileStore) listRow {
+		find: listScopedRows(listFileStores, func(s filestore.FileStore) listRow {
 			return listRow{id: s.Id, display: s.DisplayName, state: stateString(s.State)}
 		}),
 	}

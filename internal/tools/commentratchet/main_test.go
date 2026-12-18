@@ -102,12 +102,20 @@ func TestTheRatchet(t *testing.T) {
 		wantStderr   string
 	}{
 		{"unchanged passes", func(*testing.T, string) {}, 0, "a.go\t2\n", ""},
-		{"a comment line added in a body fails and writes nothing", func(t *testing.T, dir string) {
+		{"a comment line added in a body warns and leaves the reference", func(t *testing.T, dir string) {
 			put(t, dir, "a.go", aGo("// One.", "// Two.", "// Three."))
-		}, 1, "a.go\t2\n", "a.go: 3 comment lines, ceiling 2"},
-		{"a comment line removed passes and lowers the ceiling", func(t *testing.T, dir string) {
+		}, 0, "a.go\t2\n", "warning: a.go: measured 3 comment lines, recorded 2 (info only)"},
+		{"a lower count leaves the reference", func(t *testing.T, dir string) {
 			put(t, dir, "a.go", aGo("// One."))
-		}, 0, "a.go\t1\n", ""},
+		}, 0, "a.go\t2\n", ""},
+		{"the SDK fake stays outside provider ceilings", func(t *testing.T, dir string) {
+			const dest = "internal/k0rdent/fake/a.go"
+			if err := os.MkdirAll(filepath.Join(dir, filepath.Dir(dest)), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			git(t, dir, "mv", "a.go", dest)
+			put(t, dir, dest, aGo("// One.", "// Two.", "// Three."))
+		}, 0, "a.go\t2\n", ""},
 		{"a documented exported function passes", func(t *testing.T, dir string) {
 			put(t, dir, "a.go", aGoThen("\n// B does one thing.\n// It takes nothing\n// and returns nothing.\nfunc B() {}\n", "// One.", "// Two."))
 		}, 0, "a.go\t2\n", ""},
@@ -155,60 +163,60 @@ func F() { fmt.Println(Low, High) }
 func (T) G() {}
 `)
 		}, 0, "a.go\t2\nz.go\t0\n", ""},
-		{"a trailing comment past the ceiling fails", func(t *testing.T, dir string) {
+		{"a trailing comment past the reference warns", func(t *testing.T, dir string) {
 			put(t, dir, "a.go", aGoThen("\n// B is documented.\nfunc B() {} // Trailing.\n", "// One.", "// Two."))
-		}, 1, "a.go\t2\n", "a.go: 3 comment lines, ceiling 2"},
-		{"a trailing field comment past the ceiling fails", func(t *testing.T, dir string) {
+		}, 0, "a.go\t2\n", "warning: a.go: measured 3 comment lines, recorded 2 (info only)"},
+		{"a trailing field comment past the reference warns", func(t *testing.T, dir string) {
 			put(t, dir, "a.go", aGoThen("\n// T is documented.\ntype T struct {\n\tN int // Trailing.\n}\n", "// One.", "// Two."))
-		}, 1, "a.go\t2\n", "a.go: 3 comment lines, ceiling 2"},
-		{"a loose comment between declarations past the ceiling fails", func(t *testing.T, dir string) {
+		}, 0, "a.go\t2\n", "warning: a.go: measured 3 comment lines, recorded 2 (info only)"},
+		{"a loose comment between declarations past the reference warns", func(t *testing.T, dir string) {
 			put(t, dir, "a.go", aGoThen("\n// Loose.\n\n// B is documented.\nfunc B() {}\n", "// One.", "// Two."))
-		}, 1, "a.go\t2\n", "a.go: 3 comment lines, ceiling 2"},
+		}, 0, "a.go\t2\n", "warning: a.go: measured 3 comment lines, recorded 2 (info only)"},
 		{"a comment above a declaration in a body counts", func(t *testing.T, dir string) {
 			put(t, dir, "a.go", aGo("// One.", "// Two.", "// Three.", "var x = 1", "_ = x"))
-		}, 1, "a.go\t2\n", "a.go: 3 comment lines, ceiling 2"},
+		}, 0, "a.go\t2\n", "warning: a.go: measured 3 comment lines, recorded 2 (info only)"},
 		{"a new file with comments passes and stays unlisted", func(t *testing.T, dir string) {
 			put(t, dir, "b.go", "package a\n\n// New.\n// Also new.\n")
 		}, 0, "a.go\t2\n", ""},
-		{"a committed rename that grows past the ceiling fails", func(t *testing.T, dir string) {
+		{"a committed rename above the reference warns", func(t *testing.T, dir string) {
 			rename(t, dir)
 			put(t, dir, "b/b.go", aGo("// One.", "// Two.", "// Three."))
 			git(t, dir, "add", ".")
 			commit(t, dir, "move")
-		}, 1, "a.go\t2\n", "b/b.go: 3 comment lines, ceiling 2 (renamed from a.go)"},
-		{"an uncommitted rename that grows past the ceiling fails", func(t *testing.T, dir string) {
+		}, 0, "a.go\t2\n", "warning: b/b.go: measured 3 comment lines, recorded 2 (renamed from a.go) (info only)"},
+		{"an uncommitted rename above the reference warns", func(t *testing.T, dir string) {
 			rename(t, dir)
 			put(t, dir, "b/b.go", aGo("// One.", "// Two.", "// Three."))
-		}, 1, "a.go\t2\n", "b/b.go: 3 comment lines, ceiling 2 (renamed from a.go)"},
-		{"a committed rename without growth passes and moves the ceiling", func(t *testing.T, dir string) {
+		}, 0, "a.go\t2\n", "warning: b/b.go: measured 3 comment lines, recorded 2 (renamed from a.go) (info only)"},
+		{"a committed rename leaves the reference", func(t *testing.T, dir string) {
 			rename(t, dir)
 			commit(t, dir, "move")
-		}, 0, "b/b.go\t2\n", ""},
-		{"a plain mv without growth passes and moves the ceiling", func(t *testing.T, dir string) {
+		}, 0, "a.go\t2\n", ""},
+		{"a plain move leaves the reference", func(t *testing.T, dir string) {
 			if err := os.Rename(filepath.Join(dir, "a.go"), filepath.Join(dir, "b.go")); err != nil {
 				t.Fatal(err)
 			}
-		}, 0, "b.go\t2\n", ""},
-		{"a rename onto a listed file drops the old row", func(t *testing.T, dir string) {
+		}, 0, "a.go\t2\n", ""},
+		{"a rename onto a listed file preserves both rows", func(t *testing.T, dir string) {
 			put(t, dir, "ci/comment-lines.tsv", "a.go\t2\nb/b.go\t5\n")
 			rename(t, dir)
 			put(t, dir, "d.go", "package a\n")
-		}, 0, "b/b.go\t2\n", ""},
+		}, 0, "a.go\t2\nb/b.go\t5\n", ""},
 		{"a directive doesn't count", func(t *testing.T, dir string) {
 			put(t, dir, "a.go", "//go:build linux\n\n"+aGoThen("\nvar _ = 1 //nolint:unused\n\nvar _ = 2 //nolint:unused // a reason\n", "// One.", "// Two.", "//line a.go:1"))
 		}, 0, "a.go\t2\n", ""},
 		{"a block comment counts each line", func(t *testing.T, dir string) {
 			put(t, dir, "a.go", aGo("/* One.", "Two.", "Three. */"))
-		}, 1, "a.go\t2\n", "a.go: 3 comment lines, ceiling 2"},
+		}, 0, "a.go\t2\n", "warning: a.go: measured 3 comment lines, recorded 2 (info only)"},
 		{"a deleted file drops out", func(t *testing.T, dir string) {
 			if err := os.Remove(filepath.Join(dir, "a.go")); err != nil {
 				t.Fatal(err)
 			}
-		}, 0, "", ""},
+		}, 0, "a.go\t2\n", ""},
 		{"a deleted file beside a new one drops out", func(t *testing.T, dir string) {
 			git(t, dir, "rm", "-q", "a.go")
 			put(t, dir, "e.go", "package e\n\n// Unrelated.\nvar E = 1\n")
-		}, 0, "", ""},
+		}, 0, "a.go\t2\n", ""},
 		{"a malformed baseline can't run", func(t *testing.T, dir string) {
 			put(t, dir, "ci/comment-lines.tsv", "a.go 2\n")
 		}, 2, "a.go 2\n", "want a file, a tab and a count"},
@@ -224,7 +232,7 @@ func (T) G() {}
 			if got := baseline(t, dir); got != tc.wantBaseline {
 				t.Errorf("baseline %q, want %q", got, tc.wantBaseline)
 			}
-			if !strings.Contains(stderr.String(), tc.wantStderr) {
+			if got := stderr.String(); !strings.Contains(got, tc.wantStderr) || (tc.wantStderr == "" && got != "") {
 				t.Errorf("stderr %q, want it to hold %q", stderr.String(), tc.wantStderr)
 			}
 		})
@@ -244,28 +252,196 @@ func TestWriteRecordsTheCurrentCounts(t *testing.T) {
 	}
 }
 
-// CI runs the ratchet, then fails when the baseline it leaves differs from the
-// committed one.
-func TestCIFailsWhenALowerCeilingIsNotCommitted(t *testing.T) {
+func TestLowerFileCountLeavesReferenceClean(t *testing.T) {
 	t.Parallel()
 	dir := scratchRepo(t)
 	put(t, dir, "a.go", aGo("// One."))
 	git(t, dir, "add", "a.go")
 	commit(t, dir, "drop a comment")
+
 	var stdout, stderr bytes.Buffer
 	if got := run([]string{"-base", "main"}, dir, &stdout, &stderr); got != 0 {
-		t.Fatalf("exit %d: %s", got, stderr.String())
+		t.Fatalf("exit %d, want 0\nstdout: %s\nstderr: %s", got, &stdout, &stderr)
 	}
-	diff := exec.Command("git", "diff", "--exit-code", "--", "ci/comment-lines.tsv")
-	diff.Dir = dir
-	diff.Env = testutil.GitEnv()
-	if err := diff.Run(); err == nil {
-		t.Fatal("git diff --exit-code passed with the lower ceiling uncommitted")
-	}
-	git(t, dir, "add", "ci/comment-lines.tsv")
-	commit(t, dir, "lower the ceiling")
-	if got := run([]string{"-base", "main"}, dir, &stdout, &stderr); got != 0 {
-		t.Fatalf("exit %d: %s", got, stderr.String())
+	if want := "Provider per-file comments: 1 lines, recorded 2 across 1 files\n"; stdout.String() != want {
+		t.Errorf("stdout %q, want %q", &stdout, want)
 	}
 	git(t, dir, "diff", "--exit-code", "--", "ci/comment-lines.tsv")
+}
+
+func TestInvalidReportInputs(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name, file, body, diagnostic string
+		args                         []string
+	}{
+		{"malformed density reference", "ci/comment-density.tsv", "provider\t1\t0\nsdk\tbad\n",
+			"sdk must list one nonnegative comment-line count", []string{"-density-baseline", "ci/comment-density.tsv"}},
+		{"malformed SDK reference", "ci/comment-density.tsv", "provider\tbad\t0\nsdk\t1\n",
+			"provider must list positive code lines and nonnegative comment lines", []string{"-sdk-baseline", "ci/comment-density.tsv"}},
+		{"missing file reference", "", "", "read the baseline", []string{"-base", "main", "-baseline", "ci/missing.tsv"}},
+		{"unknown flag", "", "", "flag provided but not defined", []string{"-unknown"}},
+		{"provider Go parse error", "a.go", "package", "parse", []string{"-base", "main"}},
+		{"density Go parse error", "a.go", "package", "expected", []string{"-density-baseline", "ci/comment-density.tsv"}},
+		{"SDK Go parse error", "internal/k0rdent/invalid.go", "package", "parse", []string{"-sdk-baseline", "ci/comment-density.tsv"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			dir := scratchRepo(t)
+			put(t, dir, "ci/comment-density.tsv", "provider\t1\t0\nsdk\t0\n")
+			if tc.file != "" {
+				put(t, dir, tc.file, tc.body)
+			}
+			var stdout, stderr bytes.Buffer
+			if code := run(tc.args, dir, &stdout, &stderr); code != 2 {
+				t.Errorf("exit %d, want 2\nstdout: %s\nstderr: %s", code, &stdout, &stderr)
+			}
+			if !strings.Contains(stderr.String(), tc.diagnostic) {
+				t.Errorf("stderr %q does not contain %q", &stderr, tc.diagnostic)
+			}
+		})
+	}
+}
+
+func TestSDKGodocRequiresEveryExportedHandwrittenDeclaration(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	git(t, dir, "init", "-q")
+	put(t, dir, "provider.go", "package provider\n\nfunc UndocumentedProviderFunc() {}\n")
+	put(t, dir, "internal/k0rdent/api.go", `package k0rdent
+
+// API is documented.
+func API() {}
+
+func hidden() {}
+
+// Thing is documented.
+type Thing struct {
+	Field int
+}
+
+// Method is documented.
+func (Thing) Method() {}
+
+const (
+	// Answer is documented.
+	Answer = 42
+	hiddenAnswer = 0
+)
+
+// The grouped variables share a declaration doc.
+var (
+	First, second int
+)
+`)
+	put(t, dir, "internal/k0rdent/api_test.go", "package k0rdent\n\nfunc ExportedTestHelper() {}\n")
+	put(t, dir, "internal/k0rdent/generated.go", "// Code generated by a test. DO NOT EDIT.\npackage k0rdent\n\nfunc GeneratedWithoutDoc() {}\n")
+	git(t, dir, "add", ".")
+
+	var stdout, stderr bytes.Buffer
+	if got := run([]string{"-sdk-godoc"}, dir, &stdout, &stderr); got != 0 {
+		t.Fatalf("documented SDK exit %d\nstdout: %s\nstderr: %s", got, &stdout, &stderr)
+	}
+	if got, want := stdout.String(), "SDK Godoc coverage: 5 of 5 exported symbols documented, 100.00%\n"; got != want {
+		t.Fatalf("Godoc output %q, want %q", got, want)
+	}
+
+	put(t, dir, "internal/k0rdent/missing.go", "package k0rdent\n\nfunc Missing() {}\n")
+	stdout.Reset()
+	stderr.Reset()
+	if got := run([]string{"-sdk-godoc"}, dir, &stdout, &stderr); got != 1 {
+		t.Fatalf("undocumented SDK exit %d, want 1\nstdout: %s\nstderr: %s", got, &stdout, &stderr)
+	}
+	want := "internal/k0rdent/missing.go:3: exported func Missing has no doc comment"
+	if !strings.Contains(stderr.String(), want) {
+		t.Fatalf("stderr %q, want it to hold %q", &stderr, want)
+	}
+}
+
+func TestSDKCommentReferenceWarnsOnAnInlineComment(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	git(t, dir, "init", "-q")
+	put(t, dir, "provider.go", "package provider\n\nfunc F() {\n// Provider comments do not count.\n}\n")
+	put(t, dir, "internal/k0rdent/api.go", `package k0rdent
+
+// Import docs count as non-doc comments.
+import "fmt"
+
+var _ = fmt.Sprint
+
+// API is a top-level doc.
+func API() {
+	// First inline comment.
+}
+
+func hidden() {}
+
+// Thing is a top-level doc.
+type Thing struct {
+	// Field docs are not top-level docs.
+	Field int
+}
+
+const (
+	// Answer is a top-level spec doc.
+	Answer = 42
+)
+`)
+	put(t, dir, "ci/comment-density.tsv", "provider\t1\t0\nsdk\t3\n")
+	git(t, dir, "add", ".")
+
+	var stdout, stderr bytes.Buffer
+	if got := run([]string{"-sdk-baseline", "ci/comment-density.tsv"}, dir, &stdout, &stderr); got != 0 {
+		t.Fatalf("current SDK comments exit %d\nstdout: %s\nstderr: %s", got, &stdout, &stderr)
+	}
+
+	put(t, dir, "internal/k0rdent/extra.go", "package k0rdent\n\n// hiddenExtra is a top-level doc.\nfunc hiddenExtra() {}\n")
+	stdout.Reset()
+	stderr.Reset()
+	if got := run([]string{"-sdk-baseline", "ci/comment-density.tsv"}, dir, &stdout, &stderr); got != 0 {
+		t.Fatalf("added top-level doc exit %d\nstdout: %s\nstderr: %s", got, &stdout, &stderr)
+	}
+
+	put(t, dir, "internal/k0rdent/extra.go", "package k0rdent\n\n// hiddenExtra is a top-level doc.\nfunc hiddenExtra() {\n\t// Planted inline regression.\n}\n")
+	stdout.Reset()
+	stderr.Reset()
+	if got := run([]string{"-sdk-baseline", "ci/comment-density.tsv"}, dir, &stdout, &stderr); got != 0 {
+		t.Fatalf("added inline comment exit %d, want 0\nstdout: %s\nstderr: %s", got, &stdout, &stderr)
+	}
+	if !strings.Contains(stderr.String(), "warning: SDK non-doc comments: measured 4 lines, recorded 3 (info only)") {
+		t.Fatalf("missing warning: %s", &stderr)
+	}
+	if got := readSDKBaselineForTest(t, dir); got != "provider\t1\t0\nsdk\t3\n" {
+		t.Fatalf("report changed the reference to %q", got)
+	}
+}
+
+func TestLowerSDKCountLeavesReferenceClean(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	git(t, dir, "init", "-q")
+	put(t, dir, "internal/k0rdent/api.go", "package k0rdent\n\n// API is documented.\nfunc API() {}\n")
+	put(t, dir, "ci/comment-density.tsv", "provider\t1\t0\nsdk\t2\n")
+	git(t, dir, "add", ".")
+
+	var stdout, stderr bytes.Buffer
+	if got := run([]string{"-sdk-baseline", "ci/comment-density.tsv"}, dir, &stdout, &stderr); got != 0 {
+		t.Fatalf("lower SDK comments exit %d\nstdout: %s\nstderr: %s", got, &stdout, &stderr)
+	}
+	if got := readSDKBaselineForTest(t, dir); got != "provider\t1\t0\nsdk\t2\n" {
+		t.Fatalf("baseline %q, want both rows preserved", got)
+	}
+	if want := "SDK non-doc comments: 0 lines, recorded 2\n"; stdout.String() != want {
+		t.Errorf("stdout %q, want %q", &stdout, want)
+	}
+}
+
+func readSDKBaselineForTest(t *testing.T, dir string) string {
+	t.Helper()
+	body, err := os.ReadFile(filepath.Join(dir, "ci", "comment-density.tsv"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(body)
 }

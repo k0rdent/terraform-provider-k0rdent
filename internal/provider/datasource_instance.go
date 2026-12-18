@@ -65,15 +65,14 @@ func (d *instanceDataSource) Read(ctx context.Context, req datasource.ReadReques
 		return
 	}
 
-	got, err := d.meta.Client.GetInstanceWithResponse(ctx, target.region, target.project, data.ID.ValueString(), nil)
-	if err != nil || got.JSON200 == nil {
-		httpResp, body := got.HTTPResult()
-		addAPIError(&resp.Diagnostics, "read the instance", httpResp, body, err)
+	got, err := d.meta.instanceScope().Client.GetInstance(ctx, target.region, target.project, data.ID.ValueString(), nil)
+	if err != nil {
+		addTypedAPIError(&resp.Diagnostics, "read the instance", err)
 		return
 	}
 
 	id := data.ID
-	data.instanceEntryModel = instanceEntryOf(*got.JSON200)
+	data.instanceEntryModel = instanceEntryOf(got)
 	if data.ID.IsNull() {
 		data.ID = id
 	}

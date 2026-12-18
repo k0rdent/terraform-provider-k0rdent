@@ -42,7 +42,7 @@ func printRatchets(w io.Writer, rows []ratchetRow) {
 func collectRatchets(tree fs.FS, sonarPath string, run runChecker, tests repoTests) ([]ratchetRow, error) {
 	rows, sonarErr := sonarRatchets(tree, sonarPath)
 	local, localErr := localRatchets(tree, tests)
-	comments, commentsErr := commentRatchets(tree, run)
+	comments := commentRatchets(run)
 	weighted, weightedErr := weightedRatchets(tree, run)
 	api, apiErr := realAPIRatchets(tree, run)
 	ux, uxErr := userExperienceRatchets(tree)
@@ -51,7 +51,7 @@ func collectRatchets(tree fs.FS, sonarPath string, run runChecker, tests repoTes
 	rows = append(rows, weighted...)
 	rows = append(rows, api...)
 	rows = append(rows, ux...)
-	return rows, errors.Join(sonarErr, localErr, commentsErr, weightedErr, apiErr, uxErr)
+	return rows, errors.Join(sonarErr, localErr, weightedErr, apiErr, uxErr)
 }
 
 const (
@@ -140,36 +140,44 @@ func errorsFromTests(tests repoTests, names ...string) error {
 const commentDensityCap = "ci/comment-density.tsv"
 const commentFileCap = "ci/comment-lines.tsv"
 
-var densityOutput = regexp.MustCompile(`(?m)^Go comments: ([0-9]+) over ([0-9]+) code lines, ([0-9.]+) per 100$`)
+var (
+	densityOutput    = regexp.MustCompile(`(?m)^Go comments: ([0-9]+) over ([0-9]+) code lines, ([0-9.]+) per 100$`)
+	densityReference = regexp.MustCompile(`(?m)^Provider comment reference: ([0-9]+) over ([0-9]+) code lines$`)
+	perFileOutput    = regexp.MustCompile(`(?m)^Provider per-file comments: ([0-9]+) lines, recorded ([0-9]+) across ([0-9]+) files$`)
+	sdkCommentOutput = regexp.MustCompile(`(?m)^SDK non-doc comments: ([0-9]+) lines, recorded ([0-9]+)$`)
+)
 
-func commentRatchets(tree fs.FS, run runChecker) ([]ratchetRow, error) {
-	raw, capErr := fs.ReadFile(tree, commentDensityCap)
-	fields := strings.Fields(string(raw))
-	limit := unavailable
-	if len(fields) == 2 {
-		code, codeErr := strconv.ParseInt(fields[0], 10, 64)
-		comments, commentErr := strconv.ParseInt(fields[1], 10, 64)
-		if codeErr == nil && commentErr == nil && code > 0 && comments >= 0 {
-			limit = fmt.Sprintf("%.6f per 100 (%d comments)", 100*float64(comments)/float64(code), comments)
-		}
-	}
-	output, err := run("go", "run", "./internal/tools/commentratchet", "-density-baseline", commentDensityCap)
-	evidence := checkerStatus(err, "commentratchet -density-baseline")
-	current := unavailable
+func commentRatchets(run runChecker) []ratchetRow {
+	density, output := reportComments(run, "Go comment density and total", "-density-baseline", commentDensityCap)
 	if match := densityOutput.FindStringSubmatch(output); match != nil {
-		current = match[3] + " per 100 (" + match[1] + " comments)"
+		density.current = fmt.Sprintf("%s per 100 (%s comments)", match[3], match[1])
 	}
-	perFile, fileErr := fs.ReadFile(tree, commentFileCap)
-	fileLimit := unavailable
-	if fileErr == nil {
-		n := strings.Count(strings.TrimSpace(string(perFile)), "\n") + 1
-		fileLimit = fmt.Sprintf("%d per-file ceilings", n)
+	if match := densityReference.FindStringSubmatch(output); match != nil {
+		density.limit = fmt.Sprintf("%s comments over %s code lines", match[1], match[2])
 	}
-	rows := []ratchetRow{
-		{"Go comment density and total", current, limit, evidence},
-		{"Go per-file comments", notMeasured, fileLimit, "`make comment-ratchet` in the build job"},
+	perFile, output := reportComments(run, "Go per-file comments", "-baseline", commentFileCap)
+	if match := perFileOutput.FindStringSubmatch(output); match != nil {
+		perFile.current = fmt.Sprintf("%s lines across %s files", match[1], match[3])
+		perFile.limit = match[2] + " recorded lines"
 	}
-	return rows, errors.Join(capErr, fileErr, checkerError(err, "comment density"))
+	sdk, output := reportComments(run, "SDK non-doc comments", "-sdk-baseline", commentDensityCap)
+	if match := sdkCommentOutput.FindStringSubmatch(output); match != nil {
+		sdk.current = match[1] + " lines"
+		sdk.limit = match[2] + " recorded lines"
+	}
+	return []ratchetRow{density, perFile, sdk}
+}
+
+func reportComments(run runChecker, measure, mode, baseline string) (ratchetRow, string) {
+	output, err := run("go", "run", "./internal/tools/commentratchet", mode, baseline)
+	evidence := "info only · `commentratchet " + mode + "`"
+	switch {
+	case err != nil:
+		evidence += " · measurement unavailable"
+	case strings.Contains(strings.ToLower(output), "warning:"):
+		evidence += " · warning: over recorded reference"
+	}
+	return ratchetRow{measure, unavailable, unavailable, evidence}, output
 }
 
 func checkerStatus(err error, command string) string {

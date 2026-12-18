@@ -242,11 +242,15 @@ func (r *projectResource) Create(ctx context.Context, req resource.CreateRequest
 		resourceName: ResourceName(projectResourceSuffix),
 		importID:     func(id string) string { return org + "/" + id },
 		send: func(ctx context.Context) createAnswer {
-			response, err := r.meta.Client.CreateProjectInOrgWithResponse(ctx, org, body)
-			return createAnswerFrom(response, err, func(created *k0rdent.Project) (string, string) {
-				got = created
-				return deref(created.Id), uidOf(created.Uid)
-			})
+			receipt, err := r.meta.projectScope().Client.CreateProjectInOrg(ctx, org, body)
+			if receipt.IdentityMismatch {
+				return createAnswer{rejected: err}
+			}
+			response, raw, err := sdkHTTPResult(receipt.Answer, err)
+			if err == nil && statusOf(response) == http.StatusCreated {
+				got = &receipt.Project
+			}
+			return createAnswer{id: deref(receipt.Project.Id), uid: uidOf(receipt.Project.Uid), resp: response, body: raw, err: err}
 		},
 		lookup: func(ctx context.Context, id string) createLookup {
 			return lookupCreate(ctx, r.reader(org, id), func(found *k0rdent.Project) (string, string) {
@@ -331,7 +335,7 @@ func (r *projectResource) Update(ctx context.Context, req resource.UpdateRequest
 	}
 	state.Timeouts = plan.Timeouts
 	if changed {
-		got, httpResp, body, err := readJSON200(r.meta.Client.UpdateProjectInOrgWithResponse(ctx, state.OrganizationID.ValueString(),
+		got, httpResp, body, err := projectResult(r.meta.projectScope().Client.UpdateProjectInOrg(ctx, state.OrganizationID.ValueString(),
 			state.ID.ValueString(), k0rdent.ProjectUpdateRequest{DisplayName: md.DisplayName, Description: md.Description}))
 		if got == nil {
 			addAPIError(&resp.Diagnostics, "update the project", httpResp, body, err)
@@ -362,7 +366,7 @@ func (r *projectResource) Delete(ctx context.Context, req resource.DeleteRequest
 		if err := checkOwnProjectDelete(ctx, r.meta, region, owned, &resp.Diagnostics); err != nil {
 			return nil, nil, err
 		}
-		return rawWriteResult(r.meta.Client.DeleteProjectInOrgWithResponse(ctx, org, id))
+		return sdkHTTPResult(r.meta.projectScope().Client.DeleteProjectInOrg(ctx, org, id))
 	}, owned.read, identity, &resp.Diagnostics)
 }
 
@@ -383,7 +387,7 @@ func checkOwnProjectDelete(ctx context.Context, meta *Meta, region string, owned
 
 func (r *projectResource) reader(org, id string) stateRead[k0rdent.Project] {
 	return func(ctx context.Context) (*k0rdent.Project, *http.Response, []byte, error) {
-		return readJSON200(r.meta.Client.GetProjectInOrgWithResponse(ctx, org, id))
+		return r.meta.readProject(ctx, org, id)
 	}
 }
 
@@ -542,26 +546,22 @@ func findProject(ctx context.Context, meta *Meta, id string, diags *diag.Diagnos
 }
 
 func projectStateFrom(p k0rdent.Project, prior projectModel) projectModel {
-	md := prior.metadata().read(metadataAnswer{DisplayName: p.DisplayName, Description: p.Description})
-	out := projectModel{
-		ID:             stringOrNull(p.Id),
-		OrganizationID: prior.OrganizationID,
-		DisplayName:    md.DisplayName,
-		Description:    md.Description,
-		SelfLink:       stringOrNull(p.SelfLink),
-		Status:         types.StringNull(),
+	entry := projectEntryFrom(p, prior.metadata())
+	if entry.OrganizationID.IsNull() {
+		entry.OrganizationID = prior.OrganizationID
+	}
+	if entry.Region.ValueString() == "" {
+		entry.Region = prior.Region
+	}
+	return projectModel{
+		ID:             entry.ID,
+		OrganizationID: entry.OrganizationID,
+		Region:         entry.Region,
+		DisplayName:    entry.DisplayName,
+		Description:    entry.Description,
+		Status:         entry.Status,
+		SelfLink:       entry.SelfLink,
 		Timeouts:       prior.Timeouts,
 		uid:            uidOf(p.Uid),
 	}
-	if p.OrganizationId != nil {
-		out.OrganizationID = types.StringValue(*p.OrganizationId)
-	}
-	if p.Status != nil {
-		out.Status = types.StringValue(string(*p.Status))
-	}
-	out.Region = prior.Region
-	if p.Region != nil && *p.Region != "" {
-		out.Region = types.StringValue(*p.Region)
-	}
-	return out
 }

@@ -1,6 +1,6 @@
 # Fake API operations
 
-Platform behavior the fake API in `internal/tools/fakeapi` copies on purpose.
+Platform behavior the fake API in `internal/k0rdent/fake` copies on purpose.
 Each item would look like a fake bug, or break parity if changed.
 
 ## Display-name markers

@@ -25,6 +25,9 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/types"
 
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent"
+	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent/addresspool"
+	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent/network"
+	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent/subnet"
 )
 
 var (
@@ -44,7 +47,7 @@ func newSubnetResource() resource.Resource {
 
 type subnetResource struct {
 	meta *Meta
-	scopedResource[subnetModel, k0rdent.Subnet]
+	scopedResource[subnetModel, network.Subnet]
 }
 
 type subnetModel struct {
@@ -211,11 +214,11 @@ func (r *subnetResource) ModifyPlan(ctx context.Context, req resource.ModifyPlan
 			if resp.Plan.GetAttribute(ctx, path.Root(nameNetwork), &network).HasError() || network.IsUnknown() {
 				return "", "", false
 			}
-			got, err := r.meta.Client.GetSubnetWithResponse(ctx, target.region, target.project, network.ValueString(), id)
-			if err != nil || got.JSON200 == nil || got.JSON200.ClusterId == nil || *got.JSON200.ClusterId == "" {
+			got, _, _, err := r.reader(target, network.ValueString(), id)(ctx)
+			if err != nil || got == nil || deref(got.ClusterId) == "" {
 				return "", "", false
 			}
-			return *got.JSON200.ClusterId, nestedScopedImportID(target, network.ValueString())(id), true
+			return *got.ClusterId, nestedScopedImportID(target, network.ValueString())(id), true
 		}, req, resp)
 	if resp.Diagnostics.HasError() {
 		return
@@ -248,7 +251,7 @@ func (r *subnetResource) Create(ctx context.Context, req resource.CreateRequest,
 	if !ok {
 		return
 	}
-	network := plan.Network.ValueString()
+	networkID := plan.Network.ValueString()
 	body := k0rdent.SubnetCreateRequest{
 		Id:              &key.id,
 		Tags:            key.tagged(nil),
@@ -263,15 +266,18 @@ func (r *subnetResource) Create(ctx context.Context, req resource.CreateRequest,
 	create := convergingCreate{
 		key: key, kind: nameSubnet, what: "create the subnet", claims: r.meta.claims,
 		resourceName: ResourceName(subnetResourceSuffix),
-		importID:     nestedScopedImportID(target, network),
+		importID:     nestedScopedImportID(target, networkID),
 		send: func(ctx context.Context) createAnswer {
-			response, err := r.meta.Client.CreateSubnetWithResponse(ctx, target.region, target.project, network, body)
-			return createAnswerFrom(response, err, func(created *k0rdent.Subnet) (string, string) {
+			response, err := r.meta.networkScope().Client.CreateSubnet(ctx, target.region, target.project, networkID, body)
+			if subnet.IsScopeMismatch(err) {
+				return createAnswer{rejected: err}
+			}
+			return createAnswerFrom(response, err, func(created *network.Subnet) (string, string) {
 				return deref(created.Id), uidOf(created.Uid)
 			})
 		},
 		lookup: func(ctx context.Context, id string) createLookup {
-			return lookupCreate(ctx, r.reader(target, network, id), func(found *k0rdent.Subnet) (string, string) {
+			return lookupCreate(ctx, r.reader(target, networkID, id), func(found *network.Subnet) (string, string) {
 				return createTokenOf(presentMap(found.Tags)), uidOf(found.Uid)
 			})
 		},
@@ -279,12 +285,12 @@ func (r *subnetResource) Create(ctx context.Context, req resource.CreateRequest,
 	}
 	createFinish[subnetModel]{
 		operation: operationCreateSubnet, target: target,
-		parentAttr: nameNetwork, parentID: network,
+		parentAttr: nameNetwork, parentID: networkID,
 		wait: func(ctx context.Context, id string) error {
-			return r.waitForSettled(ctx, target, network, id)
+			return r.waitForSettled(ctx, target, networkID, id)
 		},
 		read: func(ctx context.Context, id string) (subnetModel, bool, diag.Diagnostics) {
-			return r.read(ctx, target, network, id, plan)
+			return r.read(ctx, target, networkID, id, plan)
 		},
 	}.run(ctx, create, req.Plan, &resp.State, resp.Private, &resp.Diagnostics)
 }
@@ -388,16 +394,16 @@ func lastAddr(p netip.Prefix) netip.Addr {
 func (r *subnetResource) Delete(ctx context.Context, req resource.DeleteRequest, resp *resource.DeleteResponse) {
 	r.ops().Delete(ctx, req, resp, func(t clusterTarget, at subnetModel) func(context.Context) (*http.Response, []byte, error) {
 		return func(ctx context.Context) (*http.Response, []byte, error) {
-			return rawWriteResult(r.meta.Client.DeleteSubnetWithResponse(ctx, t.region, t.project, at.Network.ValueString(), at.ID.ValueString()))
+			return sdkHTTPResult(r.meta.networkScope().Client.DeleteSubnet(ctx, t.region, t.project, at.Network.ValueString(), at.ID.ValueString()))
 		}
 	})
 }
 
-func (r *subnetResource) ops() scopedOps[subnetModel, k0rdent.Subnet] {
-	return scopedOps[subnetModel, k0rdent.Subnet]{
+func (r *subnetResource) ops() scopedOps[subnetModel, network.Subnet] {
+	return scopedOps[subnetModel, network.Subnet]{
 		meta: r.meta, states: subnetStates, ownedBy: nameClusterID,
 		parent: nameNetwork, example: "training-fabric/pods",
-		reader: func(t clusterTarget, at subnetModel) stateRead[k0rdent.Subnet] {
+		reader: func(t clusterTarget, at subnetModel) stateRead[network.Subnet] {
 			return r.reader(t, at.Network.ValueString(), at.ID.ValueString())
 		},
 		read: func(ctx context.Context, t clusterTarget, at, prior subnetModel) (subnetModel, bool, diag.Diagnostics) {
@@ -415,9 +421,9 @@ func (r *subnetResource) read(ctx context.Context, target clusterTarget, network
 	if got == nil {
 		return subnetModel{}, false, diags
 	}
-	out, d := subnetStateFrom(ctx, *got, network, prior)
+	out, d := subnetState(ctx, *got, network, prior)
 	diags.Append(d...)
-	if out.AllocateGateway.IsNull() && deref(got.Gateway) == "" && r.poolIsRoutable(ctx, target.region, got.AddressPool) {
+	if out.AllocateGateway.IsNull() && out.Gateway.ValueString() == "" && r.poolIsRoutable(ctx, target.region, got.AddressPool) {
 		out.AllocateGateway = types.BoolValue(false)
 	}
 	out.uid = uidOf(got.Uid)
@@ -437,25 +443,26 @@ func (r *subnetResource) waitForSettled(ctx context.Context, target clusterTarge
 	return subnetStates.awaitSettled(ctx, r.meta.Wait, "the subnet's CIDR to be allocated", r.reader(target, network, id))
 }
 
-func (r *subnetResource) reader(target clusterTarget, network, id string) stateRead[k0rdent.Subnet] {
-	return func(ctx context.Context) (*k0rdent.Subnet, *http.Response, []byte, error) {
-		return readJSON200(r.meta.Client.GetSubnetWithResponse(ctx, target.region, target.project, network, id))
+func (r *subnetResource) reader(target clusterTarget, networkID, id string) stateRead[network.Subnet] {
+	return func(ctx context.Context) (*network.Subnet, *http.Response, []byte, error) {
+		return readJSON200(r.meta.networkScope().Client.GetSubnet(ctx, target.region, target.project, networkID, id))
 	}
 }
 
-var subnetStates = stateKind[k0rdent.Subnet]{
+var subnetStates = stateKind[network.Subnet]{
 	name:     nameSubnet,
 	resource: subnetResourceSuffix,
-	uid:      func(n k0rdent.Subnet) string { return uidOf(n.Uid) },
+	uid:      func(n network.Subnet) string { return uidOf(n.Uid) },
 	deleting: string(k0rdent.SubnetStateDeleting),
 	busy:     []string{string(k0rdent.SubnetStateCreating)},
-	state: func(n k0rdent.Subnet) (string, bool) {
-		return stateString(n.State), stateString(n.State) != ""
+	state: func(n network.Subnet) (string, bool) {
+		state := stateString(n.State)
+		return state, state != ""
 	},
-	detail: func(n k0rdent.Subnet) string {
+	detail: func(n network.Subnet) string {
 		return stateDetail(n.StateMessage, reasonString(n.StateReason))
 	},
-	reason: func(n k0rdent.Subnet) string { return reasonString(n.StateReason) },
+	reason: func(n network.Subnet) string { return reasonString(n.StateReason) },
 	settle: stateTable{
 		missing: stateRule{verdict: settled},
 		states: map[string]stateRule{
@@ -476,37 +483,35 @@ var subnetStates = stateKind[k0rdent.Subnet]{
 	},
 }
 
-func subnetStateFrom(ctx context.Context, s k0rdent.Subnet, network string, prior subnetModel) (subnetModel, diag.Diagnostics) {
-	var diags diag.Diagnostics
+func subnetStateFrom(ctx context.Context, s k0rdent.Subnet, networkID string, prior subnetModel) (subnetModel, diag.Diagnostics) {
+	return subnetState(ctx, subnet.FromWire(s), networkID, prior)
+}
 
+func subnetState(ctx context.Context, s network.Subnet, networkID string, prior subnetModel) (subnetModel, diag.Diagnostics) {
+	var diags diag.Diagnostics
+	observed := subnetSummary(s)
 	md := prior.metadata().read(metadataAnswer{DisplayName: s.DisplayName, Description: s.Description})
 	out := subnetModel{
-		ID:              types.StringValue(deref(s.Id)),
+		ID:              observed.ID,
 		Region:          prior.Region,
 		Project:         prior.Project,
 		Timeouts:        prior.Timeouts,
-		Network:         types.StringValue(network),
-		PrefixLength:    types.Int64Value(int64(s.PrefixLength)),
+		Network:         types.StringValue(networkID),
+		PrefixLength:    observed.PrefixLength,
 		AllocateGateway: prior.AllocateGateway,
 		DisplayName:     md.DisplayName,
 		Description:     md.Description,
-		CIDR:            stringOrNull(s.Cidr),
-		Gateway:         stringOrNull(s.Gateway),
-		IPVersion:       types.StringNull(),
-		State:           types.StringNull(),
-		SelfLink:        stringOrNull(s.SelfLink),
-		ClusterID:       stringOrNull(s.ClusterId),
-	}
-	if s.IpVersion != nil {
-		out.IPVersion = types.StringValue(string(*s.IpVersion))
-	}
-	if s.State != nil {
-		out.State = types.StringValue(string(*s.State))
+		CIDR:            observed.CIDR,
+		Gateway:         observed.Gateway,
+		IPVersion:       enumOrNull(s.IpVersion),
+		State:           observed.State,
+		SelfLink:        observed.SelfLink,
+		ClusterID:       observed.ClusterID,
 	}
 
 	if prior.AllocateGateway.IsNull() || prior.AllocateGateway.IsUnknown() {
 		out.AllocateGateway = types.BoolNull()
-		if s.Gateway != nil && *s.Gateway != "" {
+		if observed.Gateway.ValueString() != "" {
 			out.AllocateGateway = types.BoolValue(true)
 		}
 	}
@@ -525,18 +530,15 @@ func subnetStateFrom(ctx context.Context, s k0rdent.Subnet, network string, prio
 }
 
 func (r *subnetResource) dependencies(pool string) []dependency {
-	p, ok := addressPoolRoute.params(pool)
+	p, ok := addresspool.ParseReference(pool)
 	if !ok {
 		return nil
 	}
-	region, id := p[nameRegion], p["id"]
-	read := func(ctx context.Context) (*k0rdent.AddressPool, *http.Response, []byte, error) {
-		return readJSON200(r.meta.Client.GetAddressPoolWithResponse(ctx, region, id))
-	}
 	state := func(p k0rdent.AddressPool) (string, bool) {
-		return stateString(p.State), stateString(p.State) != ""
+		value := stateString(p.State)
+		return value, value != ""
 	}
-	return []dependency{dependsOn(fmt.Sprintf("the AddressPool %q", id), read, state,
+	return []dependency{dependsOn(fmt.Sprintf("the AddressPool %q", p.ID), addressPoolReader(r.meta, p.Region, p.ID), state,
 		string(k0rdent.AddressPoolStateCreating), string(k0rdent.AddressPoolStateUpdating))}
 }
 

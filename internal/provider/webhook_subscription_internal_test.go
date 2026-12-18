@@ -93,6 +93,11 @@ func rotationRecordedWhenReadFails(t *testing.T, answer string, secretVersion in
 // secret_wo_version 1 to 2, which is a rotation.
 func rotateSubscription(t *testing.T, r *webhookSubscriptionResource) resource.UpdateResponse {
 	t.Helper()
+	return rotateSubscriptionWithSecret(t, r, strings.Repeat("n", 32))
+}
+
+func rotateSubscriptionWithSecret(t *testing.T, r *webhookSubscriptionResource, secret string) resource.UpdateResponse {
+	t.Helper()
 	prior, s := testValue(t, r, map[string]tftypes.Value{
 		"id": str(testSubscriptionID), "url": str("https://hooks.example.test/x"),
 		"secret_wo_version": num(1), "rotation_overlap": tftypes.NewValue(tftypes.Bool, true),
@@ -110,7 +115,7 @@ func rotateSubscription(t *testing.T, r *webhookSubscriptionResource) resource.U
 	})
 	config, _ := testValue(t, r, map[string]tftypes.Value{
 		"url": str("https://hooks.example.test/x"), "secret_wo_version": num(2),
-		"secret_wo": str(strings.Repeat("n", 32)),
+		"secret_wo": str(secret),
 	})
 	resp := resource.UpdateResponse{State: tfsdk.State{Raw: prior, Schema: s.Schema}}
 	r.Update(context.Background(), resource.UpdateRequest{
@@ -119,6 +124,82 @@ func rotateSubscription(t *testing.T, r *webhookSubscriptionResource) resource.U
 		Config: tfsdk.Config{Raw: config, Schema: s.Schema},
 	}, &resp)
 	return resp
+}
+
+func TestRotationIdentityMismatchRedactsTheRequestID(t *testing.T) {
+	const requestID = "Bearer request-secret.token"
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("X-Request-Id", requestID)
+		if _, err := w.Write([]byte(`{"id":"11111111-1111-1111-1111-111111111111","secret_version":2}`)); err != nil {
+			t.Error(err)
+		}
+	}))
+	defer server.Close()
+	r := &webhookSubscriptionResource{meta: testClusterMeta(t, server.URL, time.Minute)}
+	resp := rotateSubscription(t, r)
+	text := diagText(resp.Diagnostics)
+	if !resp.Diagnostics.HasError() || !strings.Contains(text, "different subscription") {
+		t.Fatalf("rotation diagnostics = %q", text)
+	}
+	if strings.Contains(text, "request-secret.token") || !strings.Contains(text, "Request id: Bearer [REDACTED]") {
+		t.Fatalf("request id was not redacted: %q", text)
+	}
+}
+
+func TestRotationIdentityMismatchRedactsConfiguredSecret(t *testing.T) {
+	const requestID = "nnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnn"
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("X-Request-Id", requestID)
+		if _, err := w.Write([]byte(`{"id":"11111111-1111-1111-1111-111111111111","secret_version":2}`)); err != nil {
+			t.Error(err)
+		}
+	}))
+	defer server.Close()
+	r := &webhookSubscriptionResource{meta: testClusterMeta(t, server.URL, time.Minute)}
+	resp := rotateSubscription(t, r)
+	text := diagText(resp.Diagnostics)
+	if !resp.Diagnostics.HasError() || !strings.Contains(text, "different subscription") {
+		t.Fatalf("rotation diagnostics = %q", text)
+	}
+	if strings.Contains(text, requestID) || !strings.Contains(text, "Request id: [REDACTED]") {
+		t.Fatalf("configured signing secret was not redacted: %q", text)
+	}
+}
+
+func TestRotationIdentityMismatchUsesWholeDiagnosticRedaction(t *testing.T) {
+	const fixedDetail = "The platform returned a reply for a different subscription. " +
+		"Check the intended subscription before applying again."
+	for _, tc := range []struct {
+		name, secret, requestID, wantDetail string
+	}{
+		{name: "secret within request id", secret: webhookTestSecret, requestID: "rid-" + webhookTestSecret,
+			wantDetail: fixedDetail + "\n\nRequest id: rid-[REDACTED]"},
+		{name: "two copies of the secret", secret: webhookTestSecret, requestID: webhookTestSecret + "/" + webhookTestSecret,
+			wantDetail: fixedDetail + "\n\nRequest id: [REDACTED]/[REDACTED]"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				w.Header().Set("X-Request-Id", tc.requestID)
+				if _, err := w.Write([]byte(`{"id":"11111111-1111-1111-1111-111111111111","secret_version":2}`)); err != nil {
+					t.Error(err)
+				}
+			}))
+			defer server.Close()
+			r := &webhookSubscriptionResource{meta: testClusterMeta(t, server.URL, time.Minute)}
+			resp := rotateSubscriptionWithSecret(t, r, tc.secret)
+			if len(resp.Diagnostics) != 1 || !resp.Diagnostics.HasError() {
+				t.Fatalf("rotation diagnostics = %q, want one error", diagText(resp.Diagnostics))
+			}
+			got := resp.Diagnostics[0]
+			const wantSummary = "Could not rotate the webhook subscription's secret"
+			if got.Summary() != wantSummary || got.Detail() != tc.wantDetail {
+				t.Fatalf("rotation diagnostic = %q / %q, want %q / %q", got.Summary(), got.Detail(), wantSummary, tc.wantDetail)
+			}
+		})
+	}
 }
 
 func writeRotatedSubscriptionList(t *testing.T, w http.ResponseWriter, up bool) {

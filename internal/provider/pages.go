@@ -3,10 +3,11 @@ package provider
 import (
 	"errors"
 	"fmt"
-	"math"
 	"net/http"
 
 	"github.com/hashicorp/terraform-plugin-framework/diag"
+
+	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent/behavior"
 )
 
 type page[T any] struct {
@@ -52,11 +53,17 @@ func listByTokenAt[T any](diags *diag.Diagnostics, p pager, noun string, fetch f
 }
 
 func listByOffset[T any](diags *diag.Diagnostics, noun string, key func(T) string, fetch func(offset, limit int32) (page[T], error)) ([]T, bool) {
-	items, settled, err := settledByOffset(noun, key, fetch)
+	items, settled, err := settledByOffset(key, fetch)
+	return reportOffsetCatalog(diags, noun, items, settled, err)
+}
+
+func reportOffsetCatalog[T any](diags *diag.Diagnostics, noun string, items T, settled bool, err error) (T, bool) {
 	if err != nil {
-		addListError(diags, noun, err)
-		return nil, false
+		addListError(diags, noun, catalogLimitError(err, behavior.ErrOffsetPageLimit, noun, cappedPager(OffsetPageLimit).maxPages))
+		var empty T
+		return empty, false
 	}
+	// Terraform can still show the last walk if the catalog never settled.
 	if !settled {
 		diags.AddWarning(fmt.Sprintf("The list of %s changed while it was read", noun),
 			fmt.Sprintf("The platform's count of %s moved between pages on each of %d reads, so a row "+
@@ -68,35 +75,29 @@ func listByOffset[T any](diags *diag.Diagnostics, noun string, key func(T) strin
 }
 
 func readByOffset[T any](noun string, key func(T) string, fetch func(offset, limit int32) (page[T], error)) ([]T, error) {
-	items, _, err := settledByOffset(noun, key, fetch)
-	return items, err
+	items, _, err := settledByOffset(key, fetch)
+	return items, catalogLimitError(err, behavior.ErrOffsetPageLimit, noun, cappedPager(OffsetPageLimit).maxPages)
 }
 
 const offsetRereads = 3
 
-func settledByOffset[T any](noun string, key func(T) string, fetch func(offset, limit int32) (page[T], error)) (rows []T, settled bool, err error) {
-	for range 1 + offsetRereads {
-		var (
-			total *int64
-			moved bool
-		)
-		items, err := byOffset(cappedPager(OffsetPageLimit), noun, func(offset, limit int32) (page[T], error) {
-			got, err := fetch(offset, limit)
-			if got.total != nil {
-				moved = moved || (total != nil && *total != *got.total)
-				total = got.total
-			}
-			return got, err
-		})
-		if err != nil {
-			return nil, false, err
-		}
-		rows = firstOfEach(items, key)
-		if total == nil || (!moved && int64(len(rows)) >= *total) {
-			return rows, true, nil
-		}
+func settledByOffset[T any](key func(T) string, fetch func(offset, limit int32) (page[T], error)) ([]T, bool, error) {
+	p := cappedPager(OffsetPageLimit)
+	return behavior.ReadStableOffsetPages(p.size, p.maxPages, 1+offsetRereads, key, offsetPageFetcher(fetch))
+}
+
+func offsetPageFetcher[T any](fetch func(offset, limit int32) (page[T], error)) func(offset, limit int32) (behavior.OffsetPage[T], error) {
+	return func(offset, limit int32) (behavior.OffsetPage[T], error) {
+		got, err := fetch(offset, limit)
+		return behavior.OffsetPage[T]{Items: got.items, Total: got.total}, err
 	}
-	return rows, false, nil
+}
+
+func catalogLimitError(err, limitErr error, noun string, maxPages int) error {
+	if errors.Is(err, limitErr) {
+		return errListDidNotEnd{noun: noun, maxPages: maxPages}
+	}
+	return err
 }
 
 func firstOfEach[T any](items []T, key func(T) string) []T {
@@ -135,39 +136,12 @@ func byToken[T any](p pager, noun string, fetch func(token *string, size *int) (
 }
 
 func byOffset[T any](p pager, noun string, fetch func(offset, limit int32) (page[T], error)) ([]T, error) {
-	limit, err := offsetPageNumber(int64(p.size))
-	if err != nil || limit == 0 {
-		return nil, fmt.Errorf("page size %d is outside the supported range", p.size)
-	}
-	var all []T
-	for range p.maxPages {
-		offset, err := offsetPageNumber(int64(len(all)))
-		if err != nil {
-			return nil, err
-		}
-		got, err := fetch(offset, limit)
-		if err != nil {
-			return nil, err
-		}
-		all = append(all, got.items...)
-		switch {
-		// Stop even when totalCount disagrees, or an empty page could keep the walk open.
-		case len(got.items) == 0:
-			return all, nil
-		case got.total == nil && len(got.items) < p.size:
-			return all, nil
-		case got.total != nil && int64(len(all)) >= *got.total:
-			return all, nil
-		}
-	}
-	return nil, errListDidNotEnd{noun: noun, maxPages: p.maxPages}
+	items, err := behavior.ReadOffsetPages(p.size, p.maxPages, offsetPageFetcher(fetch))
+	return items, catalogLimitError(err, behavior.ErrOffsetPageLimit, noun, p.maxPages)
 }
 
 func offsetPageNumber(n int64) (int32, error) {
-	if n < 0 || n > math.MaxInt32 {
-		return 0, fmt.Errorf("page value %d is outside the supported range", n)
-	}
-	return int32(n), nil
+	return behavior.OffsetPageNumber(n)
 }
 
 type errListDidNotEnd struct {
@@ -209,12 +183,16 @@ func addListError(diags *diag.Diagnostics, noun string, err error) {
 	case errors.As(err, &unended):
 		diags.AddError(fmt.Sprintf("The list of %s did not end", noun), unended.Error())
 	default:
-		addAPIError(diags, apiCall("list the "+noun), nil, nil, err)
+		addTypedAPIError(diags, apiCall("list the "+noun), err)
 	}
 }
 
 func listPageFromResponse[T, P any](response json200Response[P], err error, toPage func(*P) page[T]) (page[T], error) {
 	payload, resp, raw, err := readJSON200(response, err)
+	return decodePage(payload, resp, raw, err, toPage)
+}
+
+func decodePage[T, P any](payload *P, resp *http.Response, raw []byte, err error, toPage func(*P) page[T]) (page[T], error) {
 	if err != nil {
 		return page[T]{}, err
 	}

@@ -142,11 +142,11 @@ func addMissingVPCError(diags *diag.Diagnostics, what apiCall, target clusterTar
 		if !ok || id == "" || refusal == nil || !ref.missing(refusal, id) {
 			continue
 		}
-		diags.AddError(fmt.Sprintf("Could not %s because VPC %q doesn't exist", what, id),
+		addDiagnosticHiding(diags, "", fmt.Sprintf("Could not %s because VPC %q doesn't exist", what, id),
 			apiErrorDetailNext(refusal, fmt.Sprintf("VPC %q doesn't exist in project %q of "+
 				"region %q. If its owner's teardown started, run `terraform destroy` to finish it. "+
 				"Otherwise check the VPC id in `%s`.",
-				id, at.project, at.region, ref.attribute)))
+				id, at.project, at.region, ref.attribute)), diag.SeverityError)
 		return true
 	}
 	return false

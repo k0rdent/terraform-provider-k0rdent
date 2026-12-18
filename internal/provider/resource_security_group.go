@@ -4,7 +4,6 @@ import (
 	"context"
 	"fmt"
 	"net/http"
-	"reflect"
 	"strings"
 
 	"github.com/hashicorp/terraform-plugin-framework-timeouts/resource/timeouts"
@@ -19,6 +18,8 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/types"
 
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent"
+	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent/network"
+	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent/securitygroup"
 )
 
 const securityGroupKind = "security group"
@@ -41,7 +42,7 @@ func newSecurityGroupResource() resource.Resource {
 
 type securityGroupResource struct {
 	meta *Meta
-	scopedResource[securityGroupModel, k0rdent.SecurityGroup]
+	scopedResource[securityGroupModel, securitygroup.Group]
 }
 
 type securityGroupModel struct {
@@ -54,11 +55,8 @@ type securityGroupModel struct {
 	TagsAll     types.Map      `tfsdk:"tags_all"`
 	Ingress     []ruleModel    `tfsdk:"ingress"`
 	Egress      []ruleModel    `tfsdk:"egress"`
-	RuleCount   types.Int64    `tfsdk:"rule_count"`
-	OwnerKind   types.String   `tfsdk:"owner_kind"`
-	State       types.String   `tfsdk:"state"`
-	SelfLink    types.String   `tfsdk:"self_link"`
 	Timeouts    timeouts.Value `tfsdk:"timeouts"`
+	securityGroupReadFields
 
 	uid string
 }
@@ -241,7 +239,7 @@ func (r *securityGroupResource) ValidateConfig(ctx context.Context, req resource
 
 func validateSecurityRulePorts(where path.Path, rule ruleModel, diags *diag.Diagnostics) {
 	protocol := rule.Protocol.ValueString()
-	if protocol == "" || protocol == "tcp" || protocol == "udp" {
+	if protocol == "" || securitygroup.SupportsPortRanges(k0rdent.SecurityGroupRuleProtocol(protocol)) {
 		return
 	}
 	validateSecurityRulePort(where, "source_port_range", rule.SourcePortRange, protocol, diags)
@@ -274,8 +272,8 @@ func (r *securityGroupResource) ModifyPlan(ctx context.Context, req resource.Mod
 		[]string{nameDisplayName, nameDescription, "tags", nameIngress, nameEgress}, req, resp)
 	refuseOwnedCreate(ctx, r.meta, ownedKind{securityGroupKind, ResourceName(securityGroupResourceSuffix), nameOwnerKind},
 		func(ctx context.Context, target clusterTarget, id string) (string, string, bool) {
-			got, err := r.meta.Client.GetSecurityGroupWithResponse(ctx, target.region, target.project, id)
-			if err != nil || got.JSON200 == nil || got.JSON200.OwnerKind == nil || string(*got.JSON200.OwnerKind) != owned {
+			got, _, _, err := securityGroupReader(r.meta, target, id)(ctx)
+			if err != nil || got == nil || !got.IsVPCDefault() {
 				return "", "", false
 			}
 			return owned, scopedImportID(target)(id), true
@@ -308,31 +306,31 @@ func (r *securityGroupResource) Create(ctx context.Context, req resource.CreateR
 	}
 
 	rules := rulesRequest(plan)
-	body := k0rdent.SecurityGroupCreateRequest{
-		Id:          &key.id,
-		DisplayName: md.DisplayName,
-		Description: md.Description,
-		Tags:        key.taggedFreeform(freeformTags(md.Tags)),
-		Rules:       &rules,
-	}
+	body := securitygroup.CreateRequest{Rules: &rules}
+	body.Id = &key.id
+	body.DisplayName, body.Description = md.DisplayName, md.Description
+	body.Tags = key.taggedFreeform(freeformTags(md.Tags))
 	create := convergingCreate{
 		key: key, kind: securityGroupKind, what: "create the security group", claims: r.meta.claims,
 		resourceName: ResourceName(securityGroupResourceSuffix),
 		importID:     scopedImportID(target),
 		send: func(ctx context.Context) createAnswer {
-			response, err := r.meta.Client.CreateSecurityGroupWithResponse(ctx, target.region, target.project, body)
-			return createAnswerFrom(response, err, func(created *k0rdent.SecurityGroup) (string, string) {
+			response, err := r.meta.networkScope().Client.CreateSecurityGroup(ctx, target.region, target.project, body)
+			if securitygroup.IsScopeMismatch(err) {
+				return createAnswer{rejected: err}
+			}
+			return createAnswerFrom(response, err, func(created *securitygroup.Group) (string, string) {
 				return created.Id, uidOf(created.Uid)
 			})
 		},
 		lookup: func(ctx context.Context, id string) createLookup {
-			return lookupCreate(ctx, r.reader(target, id), func(found *k0rdent.SecurityGroup) (string, string) {
+			return lookupCreate(ctx, securityGroupReader(r.meta, target, id), func(found *securitygroup.Group) (string, string) {
 				return createTokenOfFreeform(presentMap(found.Tags)), uidOf(found.Uid)
 			})
 		},
 		timeoutID: timeoutMetadataID("securityGroupId"),
 		busy: newBusyRetry("createSecurityGroup", r.meta.Wait, dependsOn(fmt.Sprintf("the security group %q", key.id),
-			r.reader(target, key.id), securityGroupStates.state, string(k0rdent.SecurityGroupStateDeleting))),
+			securityGroupReader(r.meta, target, key.id), securityGroupStates.state, string(k0rdent.SecurityGroupStateDeleting))),
 	}
 	createFinish[securityGroupModel]{
 		operation: "createSecurityGroup", target: target,
@@ -360,29 +358,26 @@ func (r *securityGroupResource) Update(ctx context.Context, req resource.UpdateR
 	ctx, target, id := update.ctx, update.target, update.prior.ID.ValueString()
 	// An omitted `rules` keeps the platform's rules, so it's always sent.
 	rules := rulesRequest(update.plan)
-	if update.changed || !reflect.DeepEqual(rules, rulesRequest(update.prior)) {
+	if update.changed || !rules.Equal(rulesRequest(update.prior)) {
 		busy := newBusyRetry("updateSecurityGroup", r.meta.Wait, dependsOn(fmt.Sprintf("the security group %q", id),
-			r.reader(target, id), securityGroupStates.state,
+			securityGroupReader(r.meta, target, id), securityGroupStates.state,
 			string(k0rdent.SecurityGroupStateCreating), string(k0rdent.SecurityGroupStateUpdating)))
-		var updated *k0rdent.UpdateSecurityGroupResponse
+		var updated network.Response[securitygroup.Group]
 		var err error
+		body := securitygroup.UpdateRequest{Rules: &rules}
+		body.DisplayName, body.Description = update.metadata.DisplayName, update.metadata.Description
+		body.Tags = freeformTags(update.metadata.Tags)
 		waitErr := busy.sendUntilSettled(ctx, func(ctx context.Context) (*http.Response, []byte, error) {
-			updated, err = r.meta.Client.UpdateSecurityGroupWithResponse(ctx, target.region, target.project, id,
-				k0rdent.SecurityGroupUpdateRequest{
-					DisplayName: update.metadata.DisplayName,
-					Description: update.metadata.Description,
-					Tags:        freeformTags(update.metadata.Tags),
-					Rules:       &rules,
-				})
+			updated, err = r.meta.networkScope().Client.UpdateSecurityGroup(ctx, target.region, target.project, id, body)
 			return rawWriteResult(updated, err)
 		})
+		httpResp, raw := updated.HTTPResult()
 		if waitErr != nil {
-			busy.report(&resp.Diagnostics, "update the security group", updated.HTTPResponse, updated.Body, waitErr)
+			busy.report(&resp.Diagnostics, "update the security group", httpResp, raw, waitErr)
 			return
 		}
-		if err != nil || updated.JSON200 == nil {
-			httpResp, respBody := updated.HTTPResult()
-			addAPIError(&resp.Diagnostics, "update the security group", httpResp, respBody, err)
+		if err != nil || updated.GetJSON200() == nil {
+			addAPIError(&resp.Diagnostics, "update the security group", httpResp, raw, err)
 			return
 		}
 		if err := r.waitForSettled(ctx, target, id, "the security group change to be applied"); err != nil {
@@ -399,7 +394,7 @@ func (r *securityGroupResource) Delete(ctx context.Context, req resource.DeleteR
 	r.ops().Delete(ctx, req, resp, func(t clusterTarget, at securityGroupModel) func(context.Context) (*http.Response, []byte, error) {
 		id := at.ID.ValueString()
 		send := func(ctx context.Context) (*http.Response, []byte, error) {
-			return rawWriteResult(r.meta.Client.DeleteSecurityGroupWithResponse(ctx, t.region, t.project, id))
+			return rawWriteResult(r.meta.networkScope().Client.DeleteSecurityGroup(ctx, t.region, t.project, id))
 		}
 		if len(vpcBindingsOf(r.meta).leftHolding(t, id)) > 0 {
 			send = releasedByLeftVPCs(r.meta, t, id, send)
@@ -408,12 +403,12 @@ func (r *securityGroupResource) Delete(ctx context.Context, req resource.DeleteR
 	})
 }
 
-func (r *securityGroupResource) ops() scopedOps[securityGroupModel, k0rdent.SecurityGroup] {
-	return scopedOps[securityGroupModel, k0rdent.SecurityGroup]{
+func (r *securityGroupResource) ops() scopedOps[securityGroupModel, securitygroup.Group] {
+	return scopedOps[securityGroupModel, securitygroup.Group]{
 		meta: r.meta, states: securityGroupStates,
 		ownedBy: nameOwnerKind, ownedValue: string(k0rdent.SecurityGroupOwnerKindVpc),
-		reader: func(t clusterTarget, at securityGroupModel) stateRead[k0rdent.SecurityGroup] {
-			return r.reader(t, at.ID.ValueString())
+		reader: func(t clusterTarget, at securityGroupModel) stateRead[securitygroup.Group] {
+			return securityGroupReader(r.meta, t, at.ID.ValueString())
 		},
 		read: func(ctx context.Context, t clusterTarget, at, prior securityGroupModel) (securityGroupModel, bool, diag.Diagnostics) {
 			return r.read(ctx, t, at.ID.ValueString(), prior)
@@ -429,16 +424,14 @@ func (m securityGroupModel) scoped() scopedFields {
 }
 
 func (r *securityGroupResource) nameTheHolders(ctx context.Context, target clusterTarget, id string, diags *diag.Diagnostics) {
-	got, err := r.meta.Client.ListSecurityGroupAttachmentsWithResponse(ctx, target.region, target.project, id)
-	if err != nil || got.JSON200 == nil {
+	got, err := r.meta.networkScope().Client.ListSecurityGroupAttachments(ctx, target.region, target.project, id)
+	if err != nil {
 		return
 	}
 
-	holders := make([]string, 0, len(got.JSON200.Attachments))
-	heldByFailed := false
-	for _, a := range got.JSON200.Attachments {
+	holders := make([]string, 0, len(got.Attachments))
+	for _, a := range got.Attachments {
 		holders = append(holders, fmt.Sprintf("%s %s (%s)", a.Kind, a.Id, a.State))
-		heldByFailed = heldByFailed || a.State == string(k0rdent.ClusterStateFailed)
 	}
 	if len(holders) == 0 {
 		diags.AddWarning(
@@ -451,7 +444,7 @@ func (r *securityGroupResource) nameTheHolders(ctx context.Context, target clust
 	}
 
 	detail := fmt.Sprintf("Detach it from these before deleting it:\n\n  %s", strings.Join(holders, "\n  "))
-	if heldByFailed {
+	if got.HasFailedHolder() {
 		detail += "\n\nA `failed` holder is usually a delete the platform couldn't finish. Nothing can " +
 			"detach the group from it: the platform releases the group when it finishes deleting the " +
 			"holder, so report the holder to whoever runs the landscape. " +
@@ -461,37 +454,31 @@ func (r *securityGroupResource) nameTheHolders(ctx context.Context, target clust
 }
 
 func (r *securityGroupResource) read(ctx context.Context, target clusterTarget, id string, prior securityGroupModel) (securityGroupModel, bool, diag.Diagnostics) {
-	got, diags := readObject(ctx, securityGroupKind, r.reader(target, id))
+	got, diags := readObject(ctx, securityGroupKind, securityGroupReader(r.meta, target, id))
 	if got == nil {
 		return securityGroupModel{}, false, diags
 	}
-	out, d := securityGroupStateFrom(*got, prior, r.meta.defaultTags())
+	out, d := securityGroupState(*got, prior, r.meta.defaultTags())
 	diags.Append(d...)
 	out.uid = uidOf(got.Uid)
 	return out, true, diags
 }
 
 func (r *securityGroupResource) waitForSettled(ctx context.Context, target clusterTarget, id, what string) error {
-	return securityGroupStates.awaitSettled(ctx, r.meta.Wait, what, r.reader(target, id))
+	return securityGroupStates.awaitSettled(ctx, r.meta.Wait, what, securityGroupReader(r.meta, target, id))
 }
 
-func (r *securityGroupResource) reader(target clusterTarget, id string) stateRead[k0rdent.SecurityGroup] {
-	return func(ctx context.Context) (*k0rdent.SecurityGroup, *http.Response, []byte, error) {
-		return readJSON200(r.meta.Client.GetSecurityGroupWithResponse(ctx, target.region, target.project, id))
-	}
-}
-
-var securityGroupStates = stateKind[k0rdent.SecurityGroup]{
+var securityGroupStates = stateKind[securitygroup.Group]{
 	name:     securityGroupKind,
 	resource: securityGroupResourceSuffix,
-	uid:      func(g k0rdent.SecurityGroup) string { return uidOf(g.Uid) },
+	uid:      func(g securitygroup.Group) string { return uidOf(g.Uid) },
 	// The contract answers 204 here, but a 409 is read too.
 	deleting: string(k0rdent.SecurityGroupStateDeleting),
 	busy:     []string{string(k0rdent.SecurityGroupStateCreating), string(k0rdent.SecurityGroupStateUpdating)},
-	state: func(g k0rdent.SecurityGroup) (string, bool) {
+	state: func(g securitygroup.Group) (string, bool) {
 		return stateString(g.State), stateString(g.State) != ""
 	},
-	detail: func(g k0rdent.SecurityGroup) string { return stateDetail(g.StatusReason, "") },
+	detail: func(g securitygroup.Group) string { return stateDetail(g.StatusReason, "") },
 	settle: stateTable{
 		missing: stateRule{verdict: settled},
 		states: map[string]stateRule{
@@ -514,16 +501,14 @@ var securityGroupStates = stateKind[k0rdent.SecurityGroup]{
 	},
 }
 
-func rulesRequest(m securityGroupModel) k0rdent.SecurityGroupRules {
-	out := k0rdent.SecurityGroupRules{
-		Ingress: make([]k0rdent.SecurityGroupRule, 0, len(m.Ingress)),
-		Egress:  make([]k0rdent.SecurityGroupRule, 0, len(m.Egress)),
-	}
-	for _, rule := range m.Ingress {
-		out.Ingress = append(out.Ingress, ruleRequest(rule))
-	}
-	for _, rule := range m.Egress {
-		out.Egress = append(out.Egress, ruleRequest(rule))
+func rulesRequest(m securityGroupModel) securitygroup.Rules {
+	return securitygroup.Rules{Ingress: ruleRequests(m.Ingress), Egress: ruleRequests(m.Egress)}
+}
+
+func ruleRequests(rules []ruleModel) []k0rdent.SecurityGroupRule {
+	out := make([]k0rdent.SecurityGroupRule, len(rules))
+	for i, rule := range rules {
+		out[i] = ruleRequest(rule)
 	}
 	return out
 }
@@ -541,24 +526,25 @@ func ruleRequest(rule ruleModel) k0rdent.SecurityGroupRule {
 }
 
 func securityGroupStateFrom(g k0rdent.SecurityGroup, prior securityGroupModel, defaults defaultTags) (securityGroupModel, diag.Diagnostics) {
+	return securityGroupState(securitygroup.FromWire(g), prior, defaults)
+}
+
+func securityGroupState(g securitygroup.Group, prior securityGroupModel, defaults defaultTags) (securityGroupModel, diag.Diagnostics) {
 	tags, diags := tagAnswerOfRequired(g.Tags).forResource(prior.Tags)
 	md := prior.metadata().read(metadataAnswer{DisplayName: g.DisplayName, Description: g.Description, Tags: tags, Defaults: defaults})
 
 	return securityGroupModel{
-		ID:          types.StringValue(g.Id),
-		Region:      prior.Region,
-		Project:     prior.Project,
-		Timeouts:    prior.Timeouts,
-		DisplayName: md.DisplayName,
-		Description: md.Description,
-		Tags:        md.Tags,
-		TagsAll:     md.TagsAll,
-		Ingress:     rulesFrom(g.Rules.Ingress, prior.Ingress),
-		Egress:      rulesFrom(g.Rules.Egress, prior.Egress),
-		RuleCount:   int64OrNull(g.RuleCount),
-		OwnerKind:   enumOrNull(g.OwnerKind),
-		State:       enumOrNull(g.State),
-		SelfLink:    stringOrNull(g.SelfLink),
+		ID:                      types.StringValue(g.Id),
+		Region:                  prior.Region,
+		Project:                 prior.Project,
+		Timeouts:                prior.Timeouts,
+		DisplayName:             md.DisplayName,
+		Description:             md.Description,
+		Tags:                    md.Tags,
+		TagsAll:                 md.TagsAll,
+		Ingress:                 rulesFrom(g.Rules.Ingress, prior.Ingress),
+		Egress:                  rulesFrom(g.Rules.Egress, prior.Egress),
+		securityGroupReadFields: securityGroupFieldsFrom(g),
 	}, diags
 }
 
@@ -576,10 +562,9 @@ func rulesFrom(rules []k0rdent.SecurityGroupRule, prior []ruleModel) []ruleModel
 }
 
 func keepPortSpelling(prior, got types.String) types.String {
-	if got.IsNull() {
-		return got
-	}
-	if lo, hi, ok := strings.Cut(prior.ValueString(), "-"); ok && lo == hi && lo == got.ValueString() {
+	spelling := prior.ValueString()
+	normalized := securitygroup.NormalizePortRange(spelling)
+	if !got.IsNull() && normalized != spelling && normalized == got.ValueString() {
 		return prior
 	}
 	return got

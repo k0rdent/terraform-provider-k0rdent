@@ -11,6 +11,7 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/types"
 
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent"
+	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent/securitygroup"
 )
 
 var (
@@ -38,14 +39,27 @@ type securityGroupsDataSource struct{ meta *Meta }
 type effectiveSecurityGroupsDataSource struct{ meta *Meta }
 type vpcPeeringsDataSource struct{ meta *Meta }
 
+type securityGroupReadFields struct {
+	RuleCount types.Int64  `tfsdk:"rule_count"`
+	OwnerKind types.String `tfsdk:"owner_kind"`
+	State     types.String `tfsdk:"state"`
+	SelfLink  types.String `tfsdk:"self_link"`
+}
+
+func securityGroupFieldsFrom(g securitygroup.Group) securityGroupReadFields {
+	return securityGroupReadFields{
+		RuleCount: int64OrNull(g.RuleCount),
+		OwnerKind: enumOrNull(g.OwnerKind),
+		State:     enumOrNull(g.State),
+		SelfLink:  stringOrNull(g.SelfLink),
+	}
+}
+
 type securityGroupSummaryModel struct {
 	ID          types.String `tfsdk:"id"`
 	DisplayName types.String `tfsdk:"display_name"`
 	Tags        types.Map    `tfsdk:"tags"`
-	RuleCount   types.Int64  `tfsdk:"rule_count"`
-	OwnerKind   types.String `tfsdk:"owner_kind"`
-	State       types.String `tfsdk:"state"`
-	SelfLink    types.String `tfsdk:"self_link"`
+	securityGroupReadFields
 }
 
 type securityGroupsModel struct {
@@ -80,12 +94,11 @@ type effectiveSecurityGroupsModel struct {
 }
 
 type peeringSummaryModel struct {
+	peeringReadFields
+
 	ID          types.String `tfsdk:"id"`
 	DisplayName types.String `tfsdk:"display_name"`
 	Tags        types.Map    `tfsdk:"tags"`
-	RemoteVPC   types.String `tfsdk:"remote_vpc"`
-	State       types.String `tfsdk:"state"`
-	SelfLink    types.String `tfsdk:"self_link"`
 }
 
 type vpcPeeringsModel struct {
@@ -179,29 +192,19 @@ func (d *securityGroupsDataSource) Read(ctx context.Context, req datasource.Read
 		return
 	}
 
-	sort.SliceStable(groups, func(i, j int) bool { return groups[i].Id < groups[j].Id })
-
-	onlyTenant := data.OnlyTenantOwned.ValueBool()
-
 	data.Region = types.StringValue(target.region)
 	data.Project = types.StringValue(target.project)
 	data.SecurityGroups = []securityGroupSummaryModel{}
-	for _, g := range groups {
-		if onlyTenant && g.OwnerKind != nil {
-			continue
-		}
+	for _, g := range securitygroup.SelectByID(groups, data.OnlyTenantOwned.ValueBool()) {
 		tags := tagAnswerOfRequired(g.Tags)
 		if !filter.keeps(filterSubject{tags: tags.tags, displayName: g.DisplayName, state: stateString(g.State)}) {
 			continue
 		}
 		data.SecurityGroups = append(data.SecurityGroups, securityGroupSummaryModel{
-			ID:          types.StringValue(g.Id),
-			DisplayName: stringOrNull(g.DisplayName),
-			Tags:        tags.forList(),
-			RuleCount:   int64OrNull(g.RuleCount),
-			OwnerKind:   enumOrNull(g.OwnerKind),
-			State:       enumOrNull(g.State),
-			SelfLink:    stringOrNull(g.SelfLink),
+			ID:                      types.StringValue(g.Id),
+			DisplayName:             stringOrNull(g.DisplayName),
+			Tags:                    tags.forList(),
+			securityGroupReadFields: securityGroupFieldsFrom(g),
 		})
 	}
 
@@ -294,8 +297,9 @@ func (d *effectiveSecurityGroupsDataSource) Read(ctx context.Context, req dataso
 		ObjectKind: k0rdent.ListSecurityGroupsEffectiveParamsObjectKind(data.ObjectKind.ValueString()),
 		ObjectId:   data.ObjectID.ValueString(),
 	}
-	got, err := d.meta.Client.ListSecurityGroupsEffectiveWithResponse(ctx, target.region, target.project, &params)
-	if err != nil || got.JSON200 == nil {
+	got, err := d.meta.networkScope().Client.ListSecurityGroupsEffective(ctx, target.region, target.project, &params)
+	bindings := got.GetJSON200()
+	if err != nil || bindings == nil {
 		httpResp, body := got.HTTPResult()
 		addAPIError(&resp.Diagnostics, "read the effective security groups", httpResp, body, err)
 		return
@@ -304,10 +308,10 @@ func (d *effectiveSecurityGroupsDataSource) Read(ctx context.Context, req dataso
 	data.Region = types.StringValue(target.region)
 	data.Project = types.StringValue(target.project)
 	data.VPCs = []effectiveVPCModel{}
-	sort.SliceStable(got.JSON200.Vpcs, func(i, j int) bool {
-		return got.JSON200.Vpcs[i].Id < got.JSON200.Vpcs[j].Id
+	sort.SliceStable(bindings.Vpcs, func(i, j int) bool {
+		return bindings.Vpcs[i].Id < bindings.Vpcs[j].Id
 	})
-	for _, v := range got.JSON200.Vpcs {
+	for _, v := range bindings.Vpcs {
 		entry := effectiveVPCModel{
 			ID:             types.StringValue(v.Id),
 			SecurityGroups: []effectiveGroupModel{},
@@ -317,7 +321,7 @@ func (d *effectiveSecurityGroupsDataSource) Read(ctx context.Context, req dataso
 				ID:       types.StringValue(g.Id),
 				Source:   types.StringValue(string(g.Source)),
 				SourceID: types.StringValue(g.SourceId),
-				Rules:    types.Int64Value(int64(g.RuleCount)),
+				Rules:    types.Int64Value(g.RuleCount),
 			})
 		}
 		data.VPCs = append(data.VPCs, entry)
@@ -412,12 +416,10 @@ func (d *vpcPeeringsDataSource) Read(ctx context.Context, req datasource.ReadReq
 			continue
 		}
 		data.Peerings = append(data.Peerings, peeringSummaryModel{
-			ID:          types.StringValue(deref(p.Id)),
-			DisplayName: stringOrNull(p.DisplayName),
-			Tags:        tags.forList(),
-			RemoteVPC:   stringOrNull(p.RemoteVpc),
-			State:       enumOrNull(p.State),
-			SelfLink:    stringOrNull(p.SelfLink),
+			ID:                types.StringValue(deref(p.Id)),
+			DisplayName:       stringOrNull(p.DisplayName),
+			Tags:              tags.forList(),
+			peeringReadFields: peeringFieldsFrom(p),
 		})
 	}
 
