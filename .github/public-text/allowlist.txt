@@ -10,6 +10,9 @@
 # ticket: standards, encodings and advisory ids, not tickets
 .:^(SHA|UTF|RFC|ISO|HTTP|CVE|GO|TLS|AES|ECDSA|RSA|PKCS|X|LICENSE|GPL|BSD|MIT|EC|P|ARM|AMD|ED|IPV|IPv|CP|DES|SHA3|HMAC|ECMA|DNS)-[0-9]+$
 
+# The matcher reads the RustSec year as a ticket in the Zizmor OSV exception.
+^ci/zizmor/osv-scanner\.toml$:^RUSTSEC-2026$
+
 # email: noreply, the reserved example and test domains, git remotes
 .:^noreply@
 .:@(example\.(com|org|net|test|invalid)|[A-Za-z0-9.-]+\.(example|test|invalid|localhost))$

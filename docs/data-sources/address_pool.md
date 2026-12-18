@@ -56,11 +56,11 @@ output "reserved_ranges" {
 
 ### Required
 
-- `id` (String) The pool's name. **Constraints:** Must be lower-case letters, digits and hyphens, starting with a letter and not ending with a hyphen (`[a-z]([-a-z0-9]*[a-z0-9])?`), because it becomes a segment of a request URL.
+- `id` (String) The pool's name. **Constraints:** Must match `[a-z]([-a-z0-9]*[a-z0-9])?` for use in a request URL. Use lowercase letters, digits and hyphens. Start with a letter and end with a letter or digit.
 
 ### Optional
 
-- `region` (String) Region to read. Defaults to the provider's `region`. **Constraints:** Must be lower-case letters, digits and hyphens, starting with a letter and not ending with a hyphen (`[a-z]([-a-z0-9]*[a-z0-9])?`), because it becomes a segment of a request URL.
+- `region` (String) Region to read. Defaults to the provider's `region`. **Constraints:** Must match `[a-z]([-a-z0-9]*[a-z0-9])?` for use in a request URL. Use lowercase letters, digits and hyphens. Start with a letter and end with a letter or digit.
 
 ### Read-Only
 
@@ -68,7 +68,7 @@ output "reserved_ranges" {
 - `display_name` (String) Human-friendly name, for display only.
 - `exclude_ranges` (List of String) Addresses inside `prefixes` the operator has reserved. A subnet allocated from this pool will never contain them. Sorted lexically by range.
 - `ip_version` (String) IP family of every prefix in the pool. IPv4 only, today.
-- `max_prefix_length` (Number) Largest `prefix_length` a subnet may ask this pool for. Defaults to `30` on IPv4; `/32` is permitted where the operator has raised it, for a single-host case such as a control-plane VIP.
+- `max_prefix_length` (Number) Largest `prefix_length` a subnet may ask this pool for. Defaults to `30` on IPv4. If the operator raises the limit to `/32`, a subnet can hold one address, such as a control-plane VIP.
 - `min_prefix_length` (Number) Smallest `prefix_length` a subnet may ask this pool for. Defaults to `8` on IPv4.
 - `prefixes` (List of String) The blocks subnets are allocated from. Sorted lexically by prefix.
 - `routable` (Boolean) Whether subnets from this pool are reachable from outside the tenant VPC. A subnet's `allocate_gateway` only takes effect on a routable pool.

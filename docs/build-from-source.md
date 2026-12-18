@@ -48,7 +48,7 @@ For the hardware walkthrough, build into a run folder instead, as
 
 - Every Terraform command warns that a development override is in effect.
   That's expected: it's your build.
-- **Don't run `terraform init`** in a configuration that uses only this
+- Don't run `terraform init` in a configuration that uses only this
   provider. There's nothing to install, and the error it gives is
   misleading. A configuration that also uses other providers does need
   `init` for those.

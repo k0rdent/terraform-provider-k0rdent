@@ -229,7 +229,12 @@ func overHTTP(
 		meta := testClusterMeta(t, server.URL, time.Hour)
 		meta.Wait.Interval = time.Millisecond
 		if op == opSettle {
-			return classify(settle(ctx, meta))
+			err := settle(ctx, meta)
+			var capacity capacityWaitError
+			if body[stateKey] != failedState && errors.As(err, &capacity) {
+				t.Errorf("state %q should not report a capacity failure: %s", body[stateKey], waitErrorDetail(err))
+			}
+			return classify(err)
 		}
 		diags := del(ctx, t, meta)
 		if !diags.HasError() {

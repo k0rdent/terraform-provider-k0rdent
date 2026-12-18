@@ -98,12 +98,12 @@ func instanceAttributes() map[string]schema.Attribute {
 		},
 		"last_power_action_error": schema.StringAttribute{
 			Computed: true,
-			MarkdownDescription: "Why the most recent power operation on the host's machine is known to have " +
-				"failed: a power action sent by `" + ResourceName(instancePowerActionSuffix) + "` or by an " +
-				"operator on the machine directly, or a reset of the machine's BMC that an operator ran. So a " +
-				"failure here can be one this configuration never asked for. Null when no failure is known, " +
-				"which is also how an operation that succeeded reads: the platform doesn't report success. " +
-				"Separate from `state`.",
+			MarkdownDescription: "The reported reason the most recent machine power operation failed, when a failure is " +
+				"known. It can cover an action from `" +
+				ResourceName(instancePowerActionSuffix) +
+				"`, a direct operator action or an operator reset of the BMC. So a failure here can be one this " +
+				"configuration never asked for. Null when the outcome is unknown or the operation succeeded. " +
+				"The platform doesn't report success. Separate from `state`.",
 		},
 		nameCreatedAt: schema.StringAttribute{
 			Computed:            true,
@@ -218,10 +218,9 @@ func (d *instancesDataSource) Schema(_ context.Context, _ datasource.SchemaReque
 			},
 			nameState: func() schema.StringAttribute {
 				a := stateFilterAttribute("hosts", nameState, instanceStatesFilter, true)
-				a.MarkdownDescription += " `deleted` returns the instances the platform keeps a record " +
-					"of after they're gone, which an ordinary read leaves out: the platform turns its " +
-					"`showDeleted` on for that state. Those records are never reaped, so a long-lived " +
-					"group can return many."
+				a.MarkdownDescription += " `deleted` returns the records the platform keeps for deleted instances. The platform enables " +
+					"`showDeleted` for this state. An ordinary read omits those records. Those records are never " +
+					"reaped, so a long-lived group can return many."
 				return a
 			}(),
 			"instances": schema.ListNestedAttribute{

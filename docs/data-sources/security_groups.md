@@ -35,15 +35,15 @@ data "k0rdent_security_groups" "ml" {
 
 - `display_name_regex` (String) Return only the groups whose `display_name` matches this regular expression, in the RE2 syntax Terraform's own `regex` function takes. The match isn't anchored, so `prod` finds `preprod-a`: write `^prod-` for a prefix. One with no `display_name` never matches. Filtered in the provider, after the whole list is read: the list operation takes no such filter. **Constraints:** Must be a regular expression in RE2 syntax.
 - `only_tenant_owned` (Boolean) Return only the groups with no `owner_kind`, which are the ones a `k0rdent_security_group` can manage. Filtered in the provider: the list operation takes no filter for it.
-- `project` (String) Project to read. Defaults to the provider's `project`. **Constraints:** Must be lower-case letters, digits and hyphens, starting with a letter and not ending with a hyphen (`[a-z]([-a-z0-9]*[a-z0-9])?`), because it becomes a segment of a request URL.
-- `region` (String) Region to read. Defaults to the provider's `region`. **Constraints:** Must be lower-case letters, digits and hyphens, starting with a letter and not ending with a hyphen (`[a-z]([-a-z0-9]*[a-z0-9])?`), because it becomes a segment of a request URL.
+- `project` (String) Project to read. Defaults to the provider's `project`. **Constraints:** Must match `[a-z]([-a-z0-9]*[a-z0-9])?` for use in a request URL. Use lowercase letters, digits and hyphens. Start with a letter and end with a letter or digit.
+- `region` (String) Region to read. Defaults to the provider's `region`. **Constraints:** Must match `[a-z]([-a-z0-9]*[a-z0-9])?` for use in a request URL. Use lowercase letters, digits and hyphens. Start with a letter and end with a letter or digit.
 - `state` (String) Return only the groups whose `state` is this value. Sent to the platform as the list operation's own filter, and checked again on what comes back. **Constraints:** Value must be one of: ["creating" "active" "updating" "deleting" "failed"].
 - `tags` (Map of String) Return only the groups carrying every one of these tags with exactly this value. Tags beyond these don't matter. Filtered in the provider, after the whole list is read: the list operation takes no such filter. **Constraints:** Every tag value must be set: a null value matches nothing.
 
 ### Read-Only
 
 - `ids` (List of String) Just the ids, for `for_each` and `contains`. Sorted by `id`, the same positions as `security_groups`.
-- `security_groups` (Attributes List) The groups, sorted by `id`, which is the group's name and never changes. That order is stable under a reorder upstream but not under an insertion: a new group sorting ahead of one you read shifts every later index, so drive dependent resources with `for_each` rather than `security_groups[0]`. (see [below for nested schema](#nestedatt--security_groups))
+- `security_groups` (Attributes List) The groups, sorted by `id`, which is the group's name and never changes. The order survives an upstream reorder. Inserting a group shifts every later index. Drive dependent resources with `for_each`. An index such as `security_groups[0]` can point at another group later. (see [below for nested schema](#nestedatt--security_groups))
 
 <a id="nestedatt--security_groups"></a>
 ### Nested Schema for `security_groups`

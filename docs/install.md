@@ -123,9 +123,9 @@ version in the mirror so you can roll back.
 
 ## Not ways to install
 
-- **Downloading an archive from a GitHub Release by hand.** It skips the
+- Downloading an archive from a GitHub Release by hand. It skips the
   signature check `init` does.
-- **`dev_overrides`.** It's for provider developers, and skips the checksum
+- `dev_overrides`. It's for provider developers, and skips the checksum
   check too.
 
 ## What a release contains

@@ -4,14 +4,14 @@ page_title: "k0rdent_service_accounts Data Source - k0rdent"
 subcategory: ""
 description: |-
   Every service account in an organization, or at one scope in it.
-  Use it to see which accounts exist, what roles each holds, and whether it's still active. The provider reads service accounts and doesn't make them: the platform refuses to create an account or a credential for a client_credentials login, which is the only login the provider has.
+  Use it to see which accounts exist, what roles each holds, and whether it's still active. The provider can read service accounts. It uses client_credentials, and the platform refuses that login for creating an account or credential.
 ---
 
 # k0rdent_service_accounts (Data Source)
 
 Every service account in an organization, or at one scope in it.
 
-Use it to see which accounts exist, what roles each holds, and whether it's still `active`. The provider reads service accounts and doesn't make them: the platform refuses to create an account or a credential for a `client_credentials` login, which is the only login the provider has.
+Use it to see which accounts exist, what roles each holds, and whether it's still `active`. The provider can read service accounts. It uses `client_credentials`, and the platform refuses that login for creating an account or credential.
 
 ## Example Usage
 
@@ -36,13 +36,13 @@ output "roles_by_account" {
 
 ### Required
 
-- `organization_id` (String) Organization to search. The service account operations are all inside one. **Constraints:** Must be lower-case letters, digits and hyphens, starting with a letter and not ending with a hyphen (`[a-z]([-a-z0-9]*[a-z0-9])?`), because it becomes a segment of a request URL. String length must be at most 63.
+- `organization_id` (String) Organization to search. The service account operations are all inside one. **Constraints:** Must match `[a-z]([-a-z0-9]*[a-z0-9])?` for use in a request URL. Use lowercase letters, digits and hyphens. Start with a letter and end with a letter or digit. String length must be at most 63.
 
 ### Optional
 
 - `display_name_regex` (String) Return only the accounts whose `display_name` matches this regular expression, in the RE2 syntax Terraform's own `regex` function takes. The match isn't anchored, so `prod` finds `preprod-a`: write `^prod-` for a prefix. One with no `display_name` never matches. Filtered in the provider, after the whole list is read: the list operation takes no such filter. **Constraints:** Must be a regular expression in RE2 syntax.
 - `scope` (String) Search only the accounts at this level: `organization`, `folder` or `project`. Left out, the organization's own accounts and those of every project in it are searched. A folder's accounts are found only by naming the folder, since the contract has no operation that lists folders. **Constraints:** Value must be one of: ["organization" "folder" "project"].
-- `scope_id` (String) What `scope` names: a folder id for `folder`, a project id for `project`. For `organization` it's the organization's id, and that's the default. **Known gap.** The contract declares no folder operation, so a folder's id can't be read. The [hardcoded values](../guides/hardcoded-values.md) guide names the side that has to change. **Constraints:** Must be lower-case letters, digits and hyphens, starting with a letter and not ending with a hyphen (`[a-z]([-a-z0-9]*[a-z0-9])?`), because it becomes a segment of a request URL. String length must be at most 63.
+- `scope_id` (String) What `scope` names: a folder id for `folder`, a project id for `project`. For `organization` it's the organization's id, and that's the default. **Known gap.** The contract declares no folder operation, so a folder's id can't be read. The [hardcoded values](../guides/hardcoded-values.md) guide names the side that has to change. **Constraints:** Must match `[a-z]([-a-z0-9]*[a-z0-9])?` for use in a request URL. Use lowercase letters, digits and hyphens. Start with a letter and end with a letter or digit. String length must be at most 63.
 - `status` (String) Return only the accounts whose `status` is this value. Filtered in the provider, after the whole list is read: the list operation takes no such filter. **Constraints:** Value must be one of: ["active" "disabled"].
 
 ### Read-Only

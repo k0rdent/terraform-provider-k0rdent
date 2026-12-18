@@ -20,3 +20,5 @@
 # override after the normal age rule would clear the pin.
 
 go.mod golang.org/x/net v0.64.0 2026-12-15T21:49:24Z GO-2026-7051,GO-2026-7052 - Explicit override to apply the HTTP security fixes and the crypto version x/net requires.
+ci/gosec/go.mod golang.org/x/net v0.64.0 2026-12-15T21:49:24Z GO-2026-7051,GO-2026-7052 - Explicit override to apply the HTTP security fixes to gosec and take up the crypto version x/net requires.
+ci/osv-scanner/go.mod golang.org/x/net v0.64.0 2026-12-15T21:49:24Z GO-2026-7051,GO-2026-7052 - Explicit override to apply the HTTP security fixes to OSV-Scanner and take up the crypto version x/net requires.

@@ -6,6 +6,7 @@
 exit 0
 requests:
   GET /v1/regions/global/projects?offset=0&limit=500&search=demo -> 200
+  GET /v1/regions/us-texas-1/projects/demo/storage/file-stores/lc-file-store-create-and-resume-fresh -> 404
   (repeated)
   POST /v1/regions/us-texas-1/projects/demo/storage/file-stores -> 201 {"capacityGiB":1024,"consumers":[],"displayName":"fresh","id":"lc-file-store-create-and-resume-fresh","shareType":"general"}
   GET /v1/regions/us-texas-1/projects/demo/storage/file-stores/lc-file-store-create-and-resume-fresh -> 200
@@ -73,6 +74,7 @@ state:
 exit 1
 requests:
   GET /v1/regions/global/projects?offset=0&limit=500&search=demo -> 200
+  GET /v1/regions/us-texas-1/projects/demo/storage/file-stores/lc-file-store-create-and-resume -> 404
   (repeated)
   POST /v1/regions/us-texas-1/projects/demo/storage/file-stores -> 201 {"capacityGiB":1024,"consumers":[],"displayName":"fake-creates-slowly","id":"lc-file-store-create-and-resume","shareType":"general"}
   GET /v1/regions/us-texas-1/projects/demo/storage/file-stores/lc-file-store-create-and-resume -> 200

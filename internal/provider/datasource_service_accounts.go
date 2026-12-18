@@ -220,11 +220,10 @@ func (d *serviceAccountsDataSource) Schema(_ context.Context, _ datasource.Schem
 		NestedObject:        schema.NestedAttributeObject{Attributes: serviceAccountViewAttributes()},
 	}
 	resp.Schema = schema.Schema{
-		MarkdownDescription: "Every service account in an organization, or at one scope in it.\n\n" +
-			"Use it to see which accounts exist, what roles each holds, and whether it's still " +
-			"`active`. The provider reads service accounts and doesn't make them: the platform refuses " +
-			"to create an account or a credential for a `client_credentials` login, which is the only " +
-			"login the provider has.",
+		MarkdownDescription: "Every service account in an organization, or at one scope in it.\n\nUse it to see which accounts " +
+			"exist, what roles each holds, and whether it's still `active`. The provider can read service " +
+			"accounts. It uses `client_credentials`, and the platform refuses that login for creating an " +
+			"account or credential.",
 		Attributes: attrs,
 	}
 	documentDataSourceSchema(&resp.Schema)

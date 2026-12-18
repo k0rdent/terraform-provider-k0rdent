@@ -4,14 +4,14 @@ page_title: "k0rdent_service_account Data Source - k0rdent"
 subcategory: ""
 description: |-
   One service account, read rather than managed.
-  Use it to hand a pipeline's client_id to the configuration that needs it, or to check the account is still active, without putting its destroy in this state file. Like the resource, it takes no region and no project, and is addressed inside an organization. Unlike a project's, the organization can't be looked up from the id: the platform lists service accounts only within a scope.
+  Use this data source to supply a pipeline's client_id or check that the account is still active. The account's destroy stays outside this state file. Like the resource, it takes no region and no project, and is addressed inside an organization. Unlike a project's, the organization can't be looked up from the id: the platform lists service accounts only within a scope.
 ---
 
 # k0rdent_service_account (Data Source)
 
 One service account, read rather than managed.
 
-Use it to hand a pipeline's `client_id` to the configuration that needs it, or to check the account is still `active`, without putting its destroy in this state file. Like the resource, it takes no `region` and no `project`, and is addressed inside an organization. Unlike a project's, the organization can't be looked up from the id: the platform lists service accounts only within a scope.
+Use this data source to supply a pipeline's `client_id` or check that the account is still `active`. The account's destroy stays outside this state file. Like the resource, it takes no `region` and no `project`, and is addressed inside an organization. Unlike a project's, the organization can't be looked up from the id: the platform lists service accounts only within a scope.
 
 ## Example Usage
 
@@ -42,8 +42,8 @@ output "deployer_client_id" {
 
 ### Required
 
-- `id` (String) Service account id. **Constraints:** Must be lower-case letters, digits and hyphens, starting with a letter and not ending with a hyphen (`[a-z]([-a-z0-9]*[a-z0-9])?`), because it becomes a segment of a request URL. String length must be at most 63.
-- `organization_id` (String) The organization the service account is in. **Constraints:** Must be lower-case letters, digits and hyphens, starting with a letter and not ending with a hyphen (`[a-z]([-a-z0-9]*[a-z0-9])?`), because it becomes a segment of a request URL. String length must be at most 63.
+- `id` (String) Service account id. **Constraints:** Must match `[a-z]([-a-z0-9]*[a-z0-9])?` for use in a request URL. Use lowercase letters, digits and hyphens. Start with a letter and end with a letter or digit. String length must be at most 63.
+- `organization_id` (String) The organization the service account is in. **Constraints:** Must match `[a-z]([-a-z0-9]*[a-z0-9])?` for use in a request URL. Use lowercase letters, digits and hyphens. Start with a letter and end with a letter or digit. String length must be at most 63.
 
 ### Read-Only
 

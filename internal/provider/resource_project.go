@@ -71,40 +71,36 @@ func (r *projectResource) UpgradeState(context.Context) map[int64]resource.State
 func (r *projectResource) Schema(ctx context.Context, _ resource.SchemaRequest, resp *resource.SchemaResponse) {
 	resp.Schema = schema.Schema{
 		Version: stateHistories[projectResourceSuffix].version(),
-		MarkdownDescription: "A project, which is the scope most other resources in this provider are " +
-			"created inside.\n\n" +
-			"Unlike every other resource here it takes no `project`, and its `region` isn't part of " +
-			"its address: it lives on the global control-plane tier and is addressed inside an " +
-			"organization. It's created in one region and locked to it, and every regional resource " +
-			"in it has to be in that region. The value it " +
-			"produces in `id` is what goes in the provider block's `project`, or in another " +
-			"resource's `project` argument.\n\n" +
-			"The provider block cannot take a value that is unknown at plan time. When one " +
-			"configuration both creates a project and points the provider block at it, set `id` " +
-			"here so the value is known; a resource's own `project` argument has no such limit.\n\n" +
-			"Deleting a project doesn't delete what it holds. The platform refuses while it holds " +
-			"clusters, and keeps its networks, subnets, VPCs, security groups, file stores and the " +
-			"like under the project's id. A project created again with the same id gets them " +
-			"back, and they still count against the organization's quota, since deleting a " +
-			"project doesn't free quota. So a destroy fails while the project still holds objects, " +
-			"naming each one, unless the provider block's `" + deleteNonemptyAttribute + "` is `true`, " +
-			"and then it names them in a warning and deletes the project. A create names what a new " +
-			"project already holds. Delete those objects themselves to remove them. The platform's " +
-			"own objects never stop a destroy: a VPC, its default security group and a cluster's " +
-			"own network go with their cluster or instance group. One whose owner is gone is given " +
-			"up to 3 minutes to go, as the platform may still be removing it, and is named in a " +
-			"warning if it's still there, since the tenant API can't delete it.\n\n" +
-			"**This provider cannot create an organization.** That is an operator-plane operation " +
-			"and is not reachable by a tenant credential, so `organization_id` is an input. The `" +
-			ResourceName(projectsDataSourceSuffix) + "` data source reports it per project.",
+		MarkdownDescription: "A project, which is the scope most other resources in this provider are created inside.\n\nA " +
+			"project takes no `project` argument. Its `region` isn't part of its address. The project lives " +
+			"on the global control-plane tier and is addressed within its organization. It's created in one region and " +
+			"locked to it, and every regional resource in it has to be in that region. The value it " +
+			"produces in `id` is what goes in the provider block's `project`, or in another resource's " +
+			"`project` argument.\n\nThe provider block cannot take a value that is unknown at plan time. If " +
+			"this configuration creates the provider block's target project, set `id` so the value is " +
+			"known. A resource's own `project` argument can use a value that becomes known later.\n\nDeleting " +
+			"a project doesn't delete what it holds. The platform refuses while it holds clusters, and " +
+			"keeps its networks, subnets, VPCs, security groups, file stores and the like under the " +
+			"project's id. A new project with the same id restores access to those objects. They continue " +
+			"to count against the organization's quota after deletion. Destroy fails while the project still " +
+			"holds objects that block deletion. It names each one. Set the provider's `" +
+			deleteNonemptyAttribute +
+			"` to `true` to delete it anyway. Destroy then lists the remaining objects in a warning. A " +
+			"create names what a new project already holds. Delete those objects themselves to remove them. " +
+			"Platform-owned objects don't block destroy. A VPC, its default security group and a cluster's " +
+			"own network go with their cluster or instance group. If the owner is gone, the provider waits " +
+			"up to 3 minutes for platform cleanup. It warns if the object remains because the tenant API " +
+			"can't delete it.\n\n**This provider cannot create an organization.** That is an operator-plane " +
+			"operation and is not reachable by a tenant credential, so `organization_id` is an input. The `" +
+			ResourceName(projectsDataSourceSuffix) +
+			"` data source reports it per project.",
 		Blocks: map[string]schema.Block{
 			nameTimeouts: timeouts.Block(ctx, timeouts.Opts{Delete: true}),
 		},
 		Attributes: map[string]schema.Attribute{
-			"id": generatedIDAttribute("Project id, the value the provider block's `project` takes. " +
-				"Unique inside its organization. Omit it and the provider " +
-				"generates one, `tf-` and 16 hex digits, which is known only after apply, so " +
-				"that a create whose answer is lost can be read back rather than sent twice."),
+			"id": generatedIDAttribute("Project id, the value the provider block's `project` takes. Unique inside its organization. " +
+				"Omit it to generate an ID from `tf-` and 16 hex digits. The ID is known after apply. The " +
+				"provider uses it to look up a create whose reply was lost."),
 			nameOrganizationID: schema.StringAttribute{
 				Required: true,
 				MarkdownDescription: "The organization to create the project in. A project cannot be " +
@@ -128,8 +124,8 @@ func (r *projectResource) Schema(ctx context.Context, _ resource.SchemaRequest, 
 					"resource in the project has to be in this region. Defaults to the provider's `region`, " +
 					"and a project needs one or the other. The region has to be one that can hold a project: " +
 					"the `" + ResourceName(regionsDataSourceSuffix) + "` data source lists each region's " +
-					"`hosts_projects`. A project's region can't change, so changing this, or the provider " +
-					"region it defaults from, replaces the project. A project made before regions were " +
+					"`hosts_projects`. A project's region is fixed at create. Changing it directly or through the " +
+					"provider's default region replaces the project. A project made before regions were " +
 					"required reads back with none and can't be given one: leave `region` out for it.",
 				Validators: regionIDValidators(),
 			},
@@ -362,6 +358,19 @@ func (r *projectResource) reader(org, id string) stateRead[k0rdent.Project] {
 	return func(ctx context.Context) (*k0rdent.Project, *http.Response, []byte, error) {
 		return readJSON200(r.meta.Client.GetProjectInOrgWithResponse(ctx, org, id))
 	}
+}
+
+func (r *projectResource) refuseExisting(ctx context.Context, plan tfsdk.Plan, _ tfsdk.Config, diags *diag.Diagnostics) {
+	id, knownID := knownPlanString(ctx, plan, "id")
+	org, knownOrg := knownPlanString(ctx, plan, nameOrganizationID)
+	if !knownID || !knownOrg || r.meta == nil || r.meta.Client == nil {
+		return
+	}
+	got, _, _, err := r.reader(org, id)(ctx)
+	if err != nil || got == nil || stateString(got.Status) == projectStates.deleting {
+		return
+	}
+	existing{kind: nameProject, resourceName: ResourceName(projectResourceSuffix), id: id}.warnImport(diags, org+"/"+id)
 }
 
 var projectStates = stateKind[k0rdent.Project]{

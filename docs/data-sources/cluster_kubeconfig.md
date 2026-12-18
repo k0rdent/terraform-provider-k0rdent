@@ -6,7 +6,7 @@ description: |-
   Deprecated: This data source stops working when the platform moves to API 1.4, which removes kubeconfig records. It's removed in v1.0.0. Move to the k0rdent_cluster_kubeconfig ephemeral resource's raw attribute for the kubeconfig now. For readiness, use state on the k0rdent_kubernetes_cluster resource or data source.
   Facts about a cluster's kubeconfig: which one, and whether it is usable. For the kubeconfig itself use the ephemeral resource of the same name.
   The platform issues a cluster's kubeconfig shortly after the cluster becomes active. On an active cluster this waits up to two minutes for that, within the provider's operation_timeout. On a cluster still creating or updating, or failed, it fails at once rather than hold a plan for the length of a provisioning.
-  For a cluster created in the same apply, cluster_id = <cluster>.id is enough: the reference makes this depend on the cluster, and Terraform holds the read until the cluster's create has applied. A depends_on on the cluster does the same for a cluster named some other way.
+  Set cluster_id = <cluster>.id for a cluster created in the same apply. That reference makes Terraform wait for the create before reading. A depends_on on the cluster does the same for a cluster named some other way.
 ---
 
 # k0rdent_cluster_kubeconfig (Data Source)
@@ -17,7 +17,7 @@ Facts about a cluster's kubeconfig: which one, and whether it is usable. For the
 
 The platform issues a cluster's kubeconfig shortly after the cluster becomes active. On an active cluster this waits up to two minutes for that, within the provider's `operation_timeout`. On a cluster still creating or updating, or `failed`, it fails at once rather than hold a plan for the length of a provisioning.
 
-For a cluster created in the same apply, `cluster_id = <cluster>.id` is enough: the reference makes this depend on the cluster, and Terraform holds the read until the cluster's create has applied. A `depends_on` on the cluster does the same for a cluster named some other way.
+Set `cluster_id = <cluster>.id` for a cluster created in the same apply. That reference makes Terraform wait for the create before reading. A `depends_on` on the cluster does the same for a cluster named some other way.
 
 ## Example Usage
 
@@ -41,13 +41,13 @@ output "kubeconfig_status" {
 
 ### Required
 
-- `cluster_id` (String) Id of the cluster whose kubeconfigs to read. **Constraints:** Must be lower-case letters, digits and hyphens, starting with a letter and not ending with a hyphen (`[a-z]([-a-z0-9]*[a-z0-9])?`), because it becomes a segment of a request URL.
+- `cluster_id` (String) Id of the cluster whose kubeconfigs to read. **Constraints:** Must match `[a-z]([-a-z0-9]*[a-z0-9])?` for use in a request URL. Use lowercase letters, digits and hyphens. Start with a letter and end with a letter or digit.
 
 ### Optional
 
-- `id` (String) Which kubeconfig. Omit it to take the first `active` one the platform lists. **Constraints:** Must be lower-case letters, digits and hyphens, starting with a letter and not ending with a hyphen (`[a-z]([-a-z0-9]*[a-z0-9])?`), because it becomes a segment of a request URL.
-- `project` (String) Project the cluster is in. Defaults to the provider's `project`. **Constraints:** Must be lower-case letters, digits and hyphens, starting with a letter and not ending with a hyphen (`[a-z]([-a-z0-9]*[a-z0-9])?`), because it becomes a segment of a request URL.
-- `region` (String) Region the cluster is in. Defaults to the provider's `region`. **Constraints:** Must be lower-case letters, digits and hyphens, starting with a letter and not ending with a hyphen (`[a-z]([-a-z0-9]*[a-z0-9])?`), because it becomes a segment of a request URL.
+- `id` (String) Which kubeconfig. Omit it to take the first `active` one the platform lists. **Constraints:** Must match `[a-z]([-a-z0-9]*[a-z0-9])?` for use in a request URL. Use lowercase letters, digits and hyphens. Start with a letter and end with a letter or digit.
+- `project` (String) Project the cluster is in. Defaults to the provider's `project`. **Constraints:** Must match `[a-z]([-a-z0-9]*[a-z0-9])?` for use in a request URL. Use lowercase letters, digits and hyphens. Start with a letter and end with a letter or digit.
+- `region` (String) Region the cluster is in. Defaults to the provider's `region`. **Constraints:** Must match `[a-z]([-a-z0-9]*[a-z0-9])?` for use in a request URL. Use lowercase letters, digits and hyphens. Start with a letter and end with a letter or digit.
 
 ### Read-Only
 

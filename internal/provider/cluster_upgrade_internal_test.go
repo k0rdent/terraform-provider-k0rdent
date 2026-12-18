@@ -914,8 +914,9 @@ func TestVersionRefusalDescriptionsMatchTheApply(t *testing.T) {
 	var s resource.SchemaResponse
 	(&clusterResource{}).Schema(context.Background(), resource.SchemaRequest{}, &s)
 	onFailed := s.Schema.Attributes[onFailedAttribute].GetMarkdownDescription()
-	if !strings.Contains(onFailed, "fails, changing nothing on the cluster, until `cluster_type` is set back to the "+
-		"version in `cluster_type_resolved`") || strings.Contains(onFailed, "sending nothing") {
+	if !strings.Contains(onFailed, "changing the ClusterType version fails before apply changes the cluster") ||
+		!strings.Contains(onFailed, "Set `cluster_type` back to the version in `cluster_type_resolved`") ||
+		strings.Contains(onFailed, "sending nothing") {
 		t.Errorf("on_failed's description:\n%s", onFailed)
 	}
 	clusterType := s.Schema.Attributes["cluster_type"].GetMarkdownDescription()

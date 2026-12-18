@@ -14,7 +14,7 @@ import (
 func guardPlan(ctx context.Context, r any, what tenantState, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse) {
 	guardReplacement(ctx, what, req, resp)
 	if c, ok := r.(createGuard); ok && req.State.Raw.IsNull() && !resp.Plan.Raw.IsNull() &&
-		!resp.Diagnostics.HasError() && !replacementAllowed(ctx, req.Config) {
+		!resp.Diagnostics.HasError() {
 		c.refuseExisting(ctx, resp.Plan, req.Config, &resp.Diagnostics)
 	}
 }

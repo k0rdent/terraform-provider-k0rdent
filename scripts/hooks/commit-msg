@@ -9,5 +9,5 @@ repo="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
 sed '/^. -\{24\} >8 -\{24\}$/,$d' "$1" | git stripspace --strip-comments > "$work/message"
-go build -C "$repo" -o "$work/publictext" ./internal/tools/publictext
+go build -C "$repo" -buildvcs=false -o "$work/publictext" ./internal/tools/publictext
 "$work/publictext" --text "commit message" "$work/message"

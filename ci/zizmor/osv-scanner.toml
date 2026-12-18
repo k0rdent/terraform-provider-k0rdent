@@ -1,0 +1,3 @@
+[[IgnoredVulns]]
+id = "RUSTSEC-2026-0186"
+reason = "cacache 13.1.0 maps and flushes whole files. Its only memmap2 flush uses offset zero and the full mapping length. The affected range-taking methods are absent from its call sites."

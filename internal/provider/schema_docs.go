@@ -346,13 +346,13 @@ func describeTimeouts(blocks reflect.Value) {
 	}
 	which := "Each operation left out defaults"
 	if hasHardwareTimeouts {
-		which = "Left out, `create` and `delete` default to `" + shortDuration(DefaultLongOperationTimeout) +
-			"` and every other operation"
+		which = "By default, `create` and `delete` each wait up to `" + shortDuration(DefaultLongOperationTimeout) +
+			"`. Every other operation defaults"
 	}
 	out := reflect.New(block.Type()).Elem()
 	out.Set(block)
 	out.FieldByName("MarkdownDescription").SetString("How long each operation may take before it fails. " + which +
-		" to the provider's `operation_timeout`, which is `" + shortDuration(DefaultOperationTimeout) +
+		" to the provider's `operation_timeout`. That timeout is `" + shortDuration(DefaultOperationTimeout) +
 		"` unless the provider block or `" + EnvVar(envOperationTimeout) + descOperationTimeoutSetSuffix)
 	blocks.SetMapIndex(reflect.ValueOf(nameTimeouts), out)
 }

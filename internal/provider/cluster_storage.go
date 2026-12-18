@@ -25,14 +25,14 @@ func storageCeilingAttribute() schema.Int64Attribute {
 	return schema.Int64Attribute{
 		Optional: true,
 		Computed: true,
-		MarkdownDescription: fmt.Sprintf("Storage the cluster declares, in GiB. It's charged against the "+
-			"organization's and the project's `storage_gib` quota, and isn't enforced on the storage array. "+
-			"From %d to %d.\n\n"+
-			"It can be raised in place and never lowered: a lower value is refused at plan time, since the "+
+		MarkdownDescription: fmt.Sprintf("Storage the cluster declares, in GiB. It's charged against the organization's and the "+
+			"project's `storage_gib` quota, and isn't enforced on the storage array. From %d to %d.\n\nIt can "+
+			"be raised in place and never lowered: a lower value is refused at plan time, since the "+
 			"platform refuses it too. Left out, the cluster keeps whatever ceiling it has, and removing it "+
-			"from configuration doesn't clear it. A raise is sent once the cluster is `active`, and one "+
-			"refused while the cluster or its quota accounting is settling is sent again after the cluster "+
-			"settles. A raise past a quota is refused with the amount that would be admitted.",
+			"from configuration doesn't clear it. The provider sends an increase once the cluster is "+
+			"`active`. If the API refuses it while the cluster or its quota accounting settles, the "+
+			"provider retries after the cluster settles. A raise past a quota is refused with the amount "+
+			"that would be admitted.",
 			k0rdent.ClusterStorageCeilingGiBMinimum, k0rdent.ClusterStorageCeilingGiBMaximum),
 		Validators: []validator.Int64{int64validator.Between(
 			k0rdent.ClusterStorageCeilingGiBMinimum, k0rdent.ClusterStorageCeilingGiBMaximum)},

@@ -104,14 +104,14 @@ func addWaitError(diags *diag.Diagnostics, summary string, err error) {
 		diags.AddError(summary, apiErrorDetail(apiErr))
 		return
 	}
-	diags.AddError(summary, redactDiagnosticText(err.Error()+requestIDLine(requestIDIn(err))))
+	diags.AddError(summary, waitErrorDetail(err))
 }
 
 func addAdvisedError(diags *diag.Diagnostics, summary, advice string, err error) {
 	if addMintError(diags, summary, err) {
 		return
 	}
-	detail := redactDiagnosticText(err.Error() + requestIDLine(requestIDIn(err)))
+	detail := waitErrorDetail(err)
 	var apiErr *k0rdent.APIError
 	if errors.As(err, &apiErr) {
 		detail = apiErrorDetailGuided(apiErr, advice == "")
@@ -300,6 +300,39 @@ func newAnswerError(resp *http.Response, says string) error {
 
 func answeredWithout(resp *http.Response, what string) error {
 	return newAnswerError(resp, " with no "+what)
+}
+
+type capacityWaitError struct {
+	error
+	advice, requestID string
+}
+
+func (e capacityWaitError) Unwrap() error { return e.error }
+
+func withCapacityRecovery(err error, resource, reason string, resp *http.Response) error {
+	if reason != string(k0rdent.StateReasonINSUFFICIENTCAPACITY) {
+		return err
+	}
+	advice := "Choose a smaller size if the configuration supports it, or apply again later. You can also use a project in another region."
+	switch resource {
+	case subnetResourceSuffix:
+		advice = "Ask for a smaller address block with a larger `prefix_length`, or choose another `address_pool` with space."
+	case networkResourceSuffix:
+		advice = "Wait for capacity and apply again later, or use a project in another region."
+	}
+	var id string
+	if resp != nil {
+		id = k0rdent.RequestIDFromHeader(resp.Header)
+	}
+	return capacityWaitError{error: err, advice: advice, requestID: id}
+}
+
+func waitErrorDetail(err error) string {
+	var capacity capacityWaitError
+	if errors.As(err, &capacity) {
+		return redactDiagnosticText(err.Error() + "\n\n" + capacity.advice + requestIDLine(oneLine(capacity.requestID)))
+	}
+	return redactDiagnosticText(err.Error() + requestIDLine(requestIDIn(err)))
 }
 
 func requestIDIn(err error) string {

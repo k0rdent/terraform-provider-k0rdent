@@ -27,7 +27,8 @@ const proofWorkflowFixture = `jobs:
 type proofRecordFixture struct {
 	Version     int                `json:"version"`
 	Environment string             `json:"environment"`
-	Commit      string             `json:"commit"`
+	Commit      string             `json:"commit,omitempty"`
+	Tree        string             `json:"tree,omitempty"`
 	Steps       []proofStepFixture `json:"steps"`
 }
 

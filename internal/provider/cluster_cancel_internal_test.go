@@ -819,7 +819,7 @@ func TestATimeoutBeforeTheCreateAnswerRecordsNothing(t *testing.T) {
 		t.Errorf("id in state = %q, want nothing recorded", stateAttr(t, resp.State, "id"))
 	}
 	text := diagText(resp.Diagnostics)
-	for _, want := range []string{"got no answer", "Nothing is recorded in state", `"c1" was set in configuration`} {
+	for _, want := range []string{"got no answer", "Nothing is recorded in state", `"c1" was set in configuration`, "`create_token` was set before the first apply"} {
 		if !strings.Contains(text, want) {
 			t.Errorf("diagnostic does not say %q:\n%s", want, text)
 		}

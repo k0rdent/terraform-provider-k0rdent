@@ -40,7 +40,7 @@ func startKindRelease(ctx context.Context, e env, report io.Writer) error {
 	if scopeErr := requirePipelineScopeProject(e); scopeErr != nil {
 		return scopeErr
 	}
-	directory, cliDir, commit, err := releaseRunInputs(e, "kind")
+	directory, cliDir, tree, err := releaseRunInputs(e, "kind")
 	if err != nil {
 		return err
 	}
@@ -65,7 +65,7 @@ func startKindRelease(ctx context.Context, e env, report io.Writer) error {
 		return err
 	}
 	steps := kindReleaseSteps(clis)
-	receipt := releaseReceipt{Version: 1, Environment: "kind", Commit: commit}
+	receipt := releaseReceipt{Version: treeReceiptVersion, Environment: "kind", Tree: tree}
 	for _, step := range steps {
 		waits, err := runKindReleaseStep(ctx, &driver, endpoint.Host, step)
 		if err != nil {
@@ -188,7 +188,7 @@ func pipelineAcceptanceSelector(cases []string) string {
 	return "RUN=^(" + strings.Join(slices.Compact(names), "|") + ")$$"
 }
 
-func releaseRunInputs(e env, environment string) (dir, cliDir, commit string, err error) {
+func releaseRunInputs(e env, environment string) (dir, cliDir, tree string, err error) {
 	if e["RELEASE_PROOF_DIR"] == "" || e["RELEASE_CLI_DIR"] == "" {
 		return "", "", "", errors.New("set RELEASE_PROOF_DIR and RELEASE_CLI_DIR for the release verification")
 	}
@@ -203,12 +203,9 @@ func releaseRunInputs(e env, environment string) (dir, cliDir, commit string, er
 	if directoryErr := os.MkdirAll(dir, 0o700); directoryErr != nil {
 		return "", "", "", directoryErr
 	}
-	commit, err = hardwareGit("rev-parse", "HEAD")
+	tree, err = releaseTree("", "HEAD")
 	if err != nil {
 		return "", "", "", err
-	}
-	if !proofCommit.MatchString(commit) {
-		return "", "", "", errors.New("could not read the full checked-out commit")
 	}
 	skip := ":(exclude)ci/real-api/record.json"
 	if environment == proofHardware {
@@ -221,7 +218,7 @@ func releaseRunInputs(e env, environment string) (dir, cliDir, commit string, er
 	if dirty != "" {
 		return "", "", "", errors.New("release checks need a clean source checkout")
 	}
-	return dir, cliDir, commit, nil
+	return dir, cliDir, tree, nil
 }
 
 func runKindPipelineFixtureCommand(ctx context.Context, args []string, e env, out io.Writer) (err error) {

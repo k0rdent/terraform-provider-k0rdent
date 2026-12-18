@@ -9,8 +9,10 @@ import (
 	"net/http/httptest"
 	"net/http/httputil"
 	"net/url"
+	"runtime"
 	"strings"
 	"sync/atomic"
+	"syscall"
 	"testing"
 
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/provider"
@@ -238,4 +240,90 @@ func TestAccCluster_KeptCreateRefusesBeforeAcceptance(t *testing.T) {
 	}
 	mustSay(t, "unaccepted create", out, "nonexistent-pool")
 	requireNoManagedState(t, c)
+}
+
+func TestAccCluster_CancelSettlesDuringCreateRecovery(t *testing.T) {
+	t.Parallel()
+	fakeOnly(t, "it cancels a create during recovery through the fake's harness")
+	if runtime.GOOS == "windows" {
+		skipTest(t, "the interrupted apply uses SIGTERM")
+	}
+	for _, timing := range []string{"before-recovery", "during-recovery", "during-recovery-with-change"} {
+		t.Run(timing, func(t *testing.T) {
+			t.Parallel()
+			name := "acc-create-cancel-" + timing
+			path := clusterAPIPath(name)
+			c := newCLIRun(t)
+			t.Cleanup(func() { cancelAndRemoveFromFake(t, name) })
+
+			recorder := newPipelineRecorder(t, endpoint)
+			c.addEnv(provider.EnvVar("ENDPOINT"), recorder.endpoint)
+			c.write(createOutcomeConfig(name, createsSlowly, keepCreate))
+			killCreateWhen(t, c, func() bool {
+				return observedClusterCreatePoll(recorder.snapshot(), path)
+			}, syscall.SIGTERM)
+			uid := assertCreateOutcome(t, c, name, "creating", false)
+
+			status, body, err := readFake(path)
+			var row struct {
+				Operation struct{ ExecutionID string }
+			}
+			if err != nil || status != http.StatusOK || json.Unmarshal(body, &row) != nil || row.Operation.ExecutionID == "" {
+				t.Fatalf("read the creating operation: HTTP %d, %v", status, err)
+			}
+			cancel := func() error {
+				return postFake(path+"/cancel", fmt.Sprintf(`{"executionId":%q}`, row.Operation.ExecutionID))
+			}
+			var patched atomic.Bool
+			if timing == "before-recovery" {
+				if err := cancel(); err != nil {
+					t.Fatal(err)
+				}
+				awaitFakeState(t, path, "failed")
+			} else {
+				var firstRead atomic.Bool
+				proxyClusterRequests(t, c, nil, func(w http.ResponseWriter, req *http.Request) bool {
+					if req.Method == http.MethodPatch && req.URL.Path == path {
+						patched.Store(true)
+					}
+					if req.Method == http.MethodGet && req.URL.Path == path && firstRead.CompareAndSwap(false, true) {
+						if err := cancel(); err != nil {
+							t.Error(err)
+							http.Error(w, "fake cancel failed", http.StatusBadGateway)
+							return true
+						}
+					}
+					return false
+				})
+			}
+			if timing == "during-recovery-with-change" {
+				c.write(createOutcomeConfig(name, "a new display name", keepCreate))
+			}
+
+			out := c.must("plan", "-out=recovery.tfplan")
+			if timing != "before-recovery" {
+				mustSay(t, "recovery plan", out, "0 to add, 1 to change, 0 to destroy")
+			}
+			out, code := c.runCode("apply", "recovery.tfplan")
+			checkFakeStateNow(t, name, "failed")
+			if got := fakeUID(t, path); got != uid {
+				t.Fatalf("recovery replaced UID %q with %q", uid, got)
+			}
+			if timing == "during-recovery-with-change" {
+				if code != 1 || patched.Load() {
+					t.Fatalf("applying a change while create was cancelled exited %d, sent PATCH %t:\n%s", code, patched.Load(), out)
+				}
+				mustSay(t, "interrupted recovery with a change", out, "CANCELLED")
+				return
+			}
+			if code != 0 {
+				t.Fatalf("recovery of the same cancelled cluster exited %d:\n%s", code, out)
+			}
+			if timing == "during-recovery" {
+				mustSay(t, "recovery apply", out, "The cluster create was cancelled")
+			}
+			assertClusterInstance(t, c, uid, "failed", false)
+			c.must("plan", "-detailed-exitcode")
+		})
+	}
 }

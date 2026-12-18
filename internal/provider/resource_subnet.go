@@ -90,9 +90,8 @@ func (r *subnetResource) Schema(ctx context.Context, _ resource.SchemaRequest, r
 			"Subnets created by a cluster are not managed here. They carry a `cluster_id`, "+
 			"and `DELETE` against one answers `409`.\n\n"+
 			"Requires `region` and `project` on the provider.",
-		"Subnet name. Omit it and the provider generates one, `tf-` "+
-			"and 16 hex digits, so that a create whose answer is lost can be read back rather "+
-			"than sent twice.",
+		"Subnet name. Omit it to generate an ID from `tf-` and 16 hex digits. The provider can use that "+
+			"ID to look up a create whose reply was lost.",
 		map[string]schema.Attribute{
 			nameNetwork: schema.StringAttribute{
 				Required: true,
@@ -126,12 +125,12 @@ func (r *subnetResource) Schema(ctx context.Context, _ resource.SchemaRequest, r
 				MarkdownDescription: "Ask the platform to populate `gateway` with the last usable " +
 					"host address. Only takes effect when the AddressPool is routable.",
 				PlanModifiers: []planmodifier.Bool{boolplanmodifier.RequiresReplaceIf(replaceUnlessUnrecorded,
-					"replaces the subnet when it changes. The platform doesn't report it, so after "+
-						"importing a subnet on a pool that isn't routable the provider can't tell what it "+
-						"was, and the first apply records the configured value without replacing anything",
-					"replaces the subnet when it changes. The platform doesn't report it, so after "+
-						"importing a subnet on a pool that isn't routable the provider can't tell what it "+
-						"was, and the first apply records the configured value without replacing anything")},
+					"a change replaces the subnet when the prior value is known. The platform doesn't return "+
+						"`allocate_gateway`. If the provider can't infer it on import, the first apply records "+
+						"the configured value without replacing the subnet",
+					"a change replaces the subnet when the prior value is known. The platform doesn't return "+
+						"`allocate_gateway`. If the provider can't infer it on import, the first apply records "+
+						"the configured value without replacing the subnet")},
 			},
 			nameExcludeRanges: schema.ListAttribute{
 				Optional:    true,
@@ -258,7 +257,7 @@ func (r *subnetResource) Create(ctx context.Context, req resource.CreateRequest,
 	}
 
 	create := convergingCreate{
-		key: key, kind: nameSubnet, what: "create the subnet",
+		key: key, kind: nameSubnet, what: "create the subnet", claims: r.meta.claims,
 		resourceName: ResourceName(subnetResourceSuffix),
 		importID:     nestedScopedImportID(target, network),
 		send: func(ctx context.Context) createAnswer {
@@ -451,6 +450,7 @@ var subnetStates = stateKind[k0rdent.Subnet]{
 	detail: func(n k0rdent.Subnet) string {
 		return stateDetail(n.StateMessage, reasonString(n.StateReason))
 	},
+	reason: func(n k0rdent.Subnet) string { return reasonString(n.StateReason) },
 	settle: stateTable{
 		missing: stateRule{verdict: settled},
 		states: map[string]stateRule{

@@ -17,7 +17,6 @@ import (
 	"time"
 
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/provider"
-
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/testwait"
 )
 
@@ -143,14 +142,14 @@ func cmdPID(exit *exec.ExitError) int {
 	return exit.Pid()
 }
 
-func (p *pipelineRun) runWith(started func(*exec.Cmd), args ...string) (string, error) {
-	p.t.Helper()
-	cmd := p.command(args...)
+func (c *cliRun) runWith(started func(*exec.Cmd), args ...string) (string, error) {
+	c.t.Helper()
+	cmd := c.command(args...)
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	var stdout bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &stdout, &stdout
 	if err := cmd.Start(); err != nil {
-		p.t.Fatal(err)
+		c.t.Fatal(err)
 	}
 	if started != nil {
 		started(cmd)
@@ -159,15 +158,15 @@ func (p *pipelineRun) runWith(started func(*exec.Cmd), args ...string) (string, 
 	return stdout.String(), err
 }
 
-func (p *pipelineRun) signalAfter(accepted <-chan struct{}, signal func(*exec.Cmd)) func(*exec.Cmd) {
+func (c *cliRun) signalAfter(accepted <-chan struct{}, signal func(*exec.Cmd)) func(*exec.Cmd) {
 	return func(cmd *exec.Cmd) {
 		select {
 		case <-accepted:
 			signal(cmd)
 		case <-time.After(time.Minute):
-			p.t.Error("never saw the accepted write response")
+			c.t.Error("never reached the expected request or response")
 			if err := syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL); err != nil {
-				p.t.Error(err)
+				c.t.Error(err)
 			}
 		}
 	}

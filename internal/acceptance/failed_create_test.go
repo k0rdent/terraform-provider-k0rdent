@@ -69,6 +69,7 @@ func TestAccCluster_FailedCreateReplacesTheRecordedUID(t *testing.T) { //nolint:
 
 func TestAccCluster_KeptCreateReadbackFailureDoesNotReplace(t *testing.T) {
 	t.Parallel()
+	fakeOnly(t, "it controls the post-create readback from the fake")
 	const name = "acc-create-failed-at-readback"
 	c := newCLIRun(t)
 	path := clusterAPIPath(name)
@@ -79,6 +80,7 @@ func TestAccCluster_KeptCreateReadbackFailureDoesNotReplace(t *testing.T) {
 			if row["state"] == "active" && active.Add(1) >= 2 {
 				row["state"], row["stateReason"] = "failed", "INSUFFICIENT_CAPACITY"
 				row["stateMessage"] = "failed between wait and readback"
+				resp.Header.Set("X-Kong-Request-ID", "capacity-readback-cluster")
 			}
 			return http.StatusOK
 		})
@@ -88,7 +90,8 @@ func TestAccCluster_KeptCreateReadbackFailureDoesNotReplace(t *testing.T) {
 	if code != 1 {
 		t.Fatalf("create failed at readback exited %d:\n%s", code, out)
 	}
-	mustSay(t, "failed readback", out, "Warning: The platform failed the cluster create", "Error: Resource postcondition failed", "INSUFFICIENT_CAPACITY")
+	mustSay(t, "failed readback", out, "Warning: The platform failed the cluster create", "Error: Resource postcondition failed",
+		"INSUFFICIENT_CAPACITY", "apply again later", "Request id: capacity-readback-cluster")
 	assertCreateOutcome(t, c, name, "failed", false)
 	mustNotSay(t, "plan after failed readback", c.must("plan"), "1 to destroy", "must be replaced")
 }
@@ -110,6 +113,88 @@ func TestAccCluster_KeptFailedCreateCanStayOrRecover(t *testing.T) {
 				awaitFakeState(t, clusterAPIPath(name), "active")
 			}
 			c.must("plan", "-detailed-exitcode")
+		})
+	}
+}
+
+func TestAccCluster_CapacityFailureShowsRecovery(t *testing.T) {
+	t.Parallel()
+	fakeOnly(t, "it controls the response that reports a provisioning failure")
+	const network = "acc-capacity-net"
+	for _, tc := range []struct {
+		name, address, advice string
+		config                func(string) string
+		path                  func(map[string]string) string
+	}{
+		{
+			name: "subnet", address: subnetAddr, advice: "larger `prefix_length`",
+			config: func(name string) string { return subnetWithoutRangesConfig(network, name, "") },
+			path:   subnetPath,
+		},
+		{
+			name: "network", address: networkAddr, advice: "apply again later",
+			config: func(name string) string { return evpnConfig(name, "acceptance") },
+			path:   networkPath,
+		},
+		{
+			name: "cluster", address: clusterAddr, advice: "apply again later",
+			config: func(name string) string { return clusterConfig(name, 1) },
+			path:   clusterPath,
+		},
+		{
+			name: "instance-group", address: instanceGroupAddr, advice: "apply again later",
+			config: func(name string) string { return instanceGroupConfig(name, 1) },
+			path:   instanceGroupPath,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			name := "acc-capacity-" + tc.name
+			path := tc.path(map[string]string{"region": accRegion, "project": accProject, "id": name, "network": network})
+			requestID := "capacity-poll-" + tc.name
+			var fail atomic.Bool
+			fail.Store(true)
+			defer fail.Store(false)
+			c := newCLIRun(t)
+			proxyCluster(t, c, func(resp *http.Response) error {
+				if !fail.Load() {
+					return nil
+				}
+				return editClusterRead(resp, path, func(row map[string]any) int {
+					row["state"] = "failed"
+					row["stateReason"] = "INSUFFICIENT_CAPACITY"
+					row["stateMessage"] = "capacity is exhausted"
+					resp.Header.Set("X-Kong-Request-ID", requestID)
+					return http.StatusOK
+				})
+			})
+			c.write(tc.config(name))
+			c.destroyOnCleanup()
+			c.must("plan", "-out=capacity.tfplan")
+			out, code := c.runCode("apply", "capacity.tfplan")
+			if code != 1 {
+				t.Fatalf("capacity refusal exited %d, want 1:\n%s", code, out)
+			}
+			mustSay(t, "capacity refusal", out, tc.address, "INSUFFICIENT_CAPACITY", tc.advice, "Request id: "+requestID)
+			if instance := c.cliInstance(tc.address); instance.Attributes.ID != name || instance.Status != "tainted" {
+				t.Fatalf("accepted create should leave its recorded instance tainted, got %+v", instance)
+			}
+
+			fail.Store(false)
+			c.must("destroy", "-auto-approve")
+			c.must("apply", "-auto-approve")
+			c.must("plan", "-detailed-exitcode")
+			c.must("destroy", "-auto-approve")
+			requireNoManagedState(t, c)
+			if status, _, err := readFake(path); err != nil || status != http.StatusNotFound {
+				t.Fatalf("read after destroy: HTTP %d, %v", status, err)
+			}
+			if tc.name == "subnet" {
+				parent := networkPath(map[string]string{"region": accRegion, "project": accProject, "id": network})
+				if status, _, err := readFake(parent); err != nil || status != http.StatusNotFound {
+					t.Fatalf("read parent network after destroy: HTTP %d, %v", status, err)
+				}
+			}
 		})
 	}
 }

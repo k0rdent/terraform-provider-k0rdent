@@ -20,10 +20,11 @@ const untaintCommand = "    terraform untaint <address>\n"
 func hardwareIDAttribute(name string) schema.StringAttribute {
 	return schema.StringAttribute{
 		Required: true,
-		MarkdownDescription: name + " name, the one the platform shows, and the id this resource is imported " +
-			"by. Lower-case letters, digits and hyphens, starting with a letter. Required, so that a plan " +
-			"can read it before creating it: a create that stopped waiting leaves it still being built, and " +
-			"the plan that would replace it warns so, with the way to wait for it instead.",
+		MarkdownDescription: name +
+			" name, the one the platform shows, and the id this resource is imported by. Lower-case " +
+			"letters, digits and hyphens, starting with a letter. The plan can use this ID to look up the " +
+			"resource before create. If a create stopped waiting, the platform may still be building it. " +
+			"A replacement plan warns and gives the steps to keep waiting.",
 		PlanModifiers: []planmodifier.String{stringplanmodifier.RequiresReplace()},
 		Validators:    idValidators(),
 	}
@@ -42,18 +43,24 @@ func generatedIDAttribute(description string) schema.StringAttribute {
 	}
 }
 
+func knownPlanString(ctx context.Context, plan tfsdk.Plan, name string) (string, bool) {
+	var value types.String
+	if plan.GetAttribute(ctx, path.Root(name), &value).HasError() || value.IsUnknown() {
+		return "", false
+	}
+	return value.ValueString(), value.ValueString() != ""
+}
+
 func plannedTarget(ctx context.Context, meta *Meta, plan tfsdk.Plan) (clusterTarget, string, bool) {
-	var id, region, project types.String
-	if plan.GetAttribute(ctx, path.Root("id"), &id).HasError() ||
+	id, known := knownPlanString(ctx, plan, "id")
+	var region, project types.String
+	if !known ||
 		plan.GetAttribute(ctx, path.Root(nameRegion), &region).HasError() ||
 		plan.GetAttribute(ctx, path.Root(nameProject), &project).HasError() {
 		return clusterTarget{}, "", false
 	}
-	if id.IsNull() || id.IsUnknown() || id.ValueString() == "" {
-		return clusterTarget{}, "", false
-	}
 	target, ok := knownTarget(meta, region, project)
-	return target, id.ValueString(), ok
+	return target, id, ok
 }
 
 type existing struct {
@@ -63,6 +70,13 @@ type existing struct {
 	tagged             bool
 	busyNote           string
 	keeps              bool
+}
+
+func (e existing) warnImport(diags *diag.Diagnostics, importID string) {
+	diags.AddAttributeWarning(path.Root("id"), fmt.Sprintf("The %s %q already exists", e.kind, e.id),
+		redactDiagnosticText(fmt.Sprintf("A create from empty state fails when this id is in use. If another "+
+			"configuration manages the %s, choose another `id`. To manage it here, import it, %s.\n\n"+
+			"    terraform import <address> %s", e.kind, addressHint(e.resourceName), importID)))
 }
 
 // A warning, because a refusal would stop `terraform destroy`, which runs this plan first.

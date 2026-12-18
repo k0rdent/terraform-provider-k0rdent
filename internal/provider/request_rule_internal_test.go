@@ -35,6 +35,7 @@ var wantRequestRuleExemptions = []string{
 	`linters=[forbidigo] path=^internal/provider/(logging|retry)\.go$ text=RoundTrip`,
 	`linters=[forbidigo] path=^internal/k0rdent/auth\.go$ text=RoundTrip`,
 	`linters=[forbidigo] path=^internal/provider/kubeconfig_relay\.go$ text=RoundTrip`,
+	"linters=[forbidigo] path=^internal/tools/repoaudit/repository_advisories\\.go$ text=^use of `(http\\.NewRequestWithContext|client\\.Do)` forbidden",
 	`linters=[forbidigo] path-except=^internal/`,
 }
 

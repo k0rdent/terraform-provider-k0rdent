@@ -37,13 +37,13 @@ output "gpu_cluster_types" {
 ### Optional
 
 - `display_name_regex` (String) Return only the ClusterTypes whose `display_name` matches this regular expression, in the RE2 syntax Terraform's own `regex` function takes. The match isn't anchored, so `prod` finds `preprod-a`: write `^prod-` for a prefix. One with no `display_name` never matches. Filtered in the provider, after the whole list is read: the list operation takes no such filter. **Constraints:** Must be a regular expression in RE2 syntax.
-- `include_deprecated` (Boolean) Include the ClusterTypes the platform hides by default: the `deprecated` ones, and on a platform that lists each type at its latest `available` version, every one with no `available` version.
-- `region` (String) Region to read. Defaults to the provider's `region`. Region ids come from `GET /v1/regions`. **Constraints:** Must be lower-case letters, digits and hyphens, starting with a letter and not ending with a hyphen (`[a-z]([-a-z0-9]*[a-z0-9])?`), because it becomes a segment of a request URL.
+- `include_deprecated` (Boolean) Include the `deprecated` ClusterTypes the platform hides by default. If it lists types at their latest `available` version, this also includes types with no `available` version.
+- `region` (String) Region to read. Defaults to the provider's `region`. Region ids come from `GET /v1/regions`. **Constraints:** Must match `[a-z]([-a-z0-9]*[a-z0-9])?` for use in a request URL. Use lowercase letters, digits and hyphens. Start with a letter and end with a letter or digit.
 - `status` (String) Return only the ClusterTypes whose `status` is this value. Filtered in the provider, after the whole list is read: the list operation takes no such filter. `draft` and `deprecated` ask the platform for the types it hides by default too, so neither needs `include_deprecated` beside it. `include_deprecated = false` beside `deprecated` is refused at plan, since the pair can only answer an empty list. **Constraints:** Value must be one of: ["draft" "available" "deprecated"].
 
 ### Read-Only
 
-- `cluster_types` (Attributes List) The catalog. Sorted by `id`, then `self_link`. The order holds across reads, but a new entry sorting above an existing one shifts every index below it, so iterate with `for_each` rather than reading `cluster_types[0]`. (see [below for nested schema](#nestedatt--cluster_types))
+- `cluster_types` (Attributes List) The catalog. Sorted by `id`, then `self_link`. The order holds across reads. Inserting an entry shifts all later indexes. Use `for_each` for stable keys. An index such as `cluster_types[0]` can refer to a different entry later. (see [below for nested schema](#nestedatt--cluster_types))
 
 <a id="nestedatt--cluster_types"></a>
 ### Nested Schema for `cluster_types`

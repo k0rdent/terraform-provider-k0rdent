@@ -1,0 +1,50 @@
+```release-note:bug
+resource/k0rdent_kubernetes_cluster: Keep the same cluster if its create is cancelled during recovery with `on_create_timeout = "keep"`
+```
+
+```release-note:bug
+resource/k0rdent_kubernetes_cluster: Include the request ID and retry guidance when cluster provisioning runs out of capacity
+```
+
+```release-note:bug
+resource/k0rdent_instance_group: Include the request ID and retry guidance when instance group provisioning runs out of capacity
+```
+
+```release-note:bug
+resource/k0rdent_network: Include the request ID and retry guidance when network provisioning runs out of capacity
+```
+
+```release-note:bug
+resource/k0rdent_subnet: Include the request ID and explain how to choose a smaller block or another pool when subnet allocation runs out of capacity
+```
+
+```release-note:bug
+resource/k0rdent_instance_group: Show the import command at plan time when an explicit ID is taken, including with `allow_replace` set
+```
+
+```release-note:bug
+resource/k0rdent_file_store: Show the import command when a planned create finds the configured ID in use
+```
+```release-note:bug
+resource/k0rdent_project: Show the import command when a planned create finds the configured ID in use
+```
+```release-note:bug
+resource/k0rdent_kubernetes_cluster: Say that only a `create_token` set before the first apply lets a retry recover without an import
+```
+```release-note:bug
+resource/k0rdent_network: Say that only a `create_token` set before the first apply lets a retry recover without an import
+```
+```release-note:bug
+resource/k0rdent_kubernetes_cluster: Keep a cluster that a `create_before_destroy` replacement adopts through a fixed `create_token`, and warn "The replacement adopted the same cluster". If the apply stops between the replacement's create and the old copy's delete, the next apply can still delete the cluster. That gap stays until a later release adds durable receipts
+```
+```release-note:bug
+resource/k0rdent_network: Keep a network that a `create_before_destroy` replacement adopts through a fixed `create_token`, and warn "The replacement adopted the same network". If the apply stops between the replacement's create and the old copy's delete, the next apply can still delete the network. That gap stays until a later release adds durable receipts
+```
+
+```release-note:bug
+provider: Keep the UID from the create response when the final read finds a different object with the same ID
+```
+
+```release-note:bug
+resource/k0rdent_instance_group: Recover an interrupted scale when the group already holds every requested pool size
+```

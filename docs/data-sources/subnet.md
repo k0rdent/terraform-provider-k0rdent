@@ -4,14 +4,14 @@ page_title: "k0rdent_subnet Data Source - k0rdent"
 subcategory: ""
 description: |-
   One subnet, by name, read rather than managed.
-  The CIDR is what this is usually read for: the block is chosen by the platform from an address pool, so a configuration that has to route to a subnet somebody else created cannot know it any other way.
+  Read this data source to find the subnet's CIDR. The platform selects it from an address pool. A configuration routing to an existing subnet can read the assigned block here.
 ---
 
 # k0rdent_subnet (Data Source)
 
 One subnet, by name, read rather than managed.
 
-The CIDR is what this is usually read for: the block is chosen by the platform from an address pool, so a configuration that has to route to a subnet somebody else created cannot know it any other way.
+Read this data source to find the subnet's CIDR. The platform selects it from an address pool. A configuration routing to an existing subnet can read the assigned block here.
 
 ## Example Usage
 
@@ -44,13 +44,13 @@ output "route_target" {
 
 ### Required
 
-- `id` (String) The subnet's name. **Constraints:** Must be lower-case letters, digits and hyphens, starting with a letter and not ending with a hyphen (`[a-z]([-a-z0-9]*[a-z0-9])?`), because it becomes a segment of a request URL.
-- `network` (String) The network the subnet belongs to. Subnet names are unique within a network, not within a project. **Constraints:** Must be lower-case letters, digits and hyphens, starting with a letter and not ending with a hyphen (`[a-z]([-a-z0-9]*[a-z0-9])?`), because it becomes a segment of a request URL.
+- `id` (String) The subnet's name. **Constraints:** Must match `[a-z]([-a-z0-9]*[a-z0-9])?` for use in a request URL. Use lowercase letters, digits and hyphens. Start with a letter and end with a letter or digit.
+- `network` (String) The network the subnet belongs to. Subnet names are unique within a network, not within a project. **Constraints:** Must match `[a-z]([-a-z0-9]*[a-z0-9])?` for use in a request URL. Use lowercase letters, digits and hyphens. Start with a letter and end with a letter or digit.
 
 ### Optional
 
-- `project` (String) Project to read. Defaults to the provider's `project`. **Constraints:** Must be lower-case letters, digits and hyphens, starting with a letter and not ending with a hyphen (`[a-z]([-a-z0-9]*[a-z0-9])?`), because it becomes a segment of a request URL.
-- `region` (String) Region to read. Defaults to the provider's `region`. **Constraints:** Must be lower-case letters, digits and hyphens, starting with a letter and not ending with a hyphen (`[a-z]([-a-z0-9]*[a-z0-9])?`), because it becomes a segment of a request URL.
+- `project` (String) Project to read. Defaults to the provider's `project`. **Constraints:** Must match `[a-z]([-a-z0-9]*[a-z0-9])?` for use in a request URL. Use lowercase letters, digits and hyphens. Start with a letter and end with a letter or digit.
+- `region` (String) Region to read. Defaults to the provider's `region`. **Constraints:** Must match `[a-z]([-a-z0-9]*[a-z0-9])?` for use in a request URL. Use lowercase letters, digits and hyphens. Start with a letter and end with a letter or digit.
 
 ### Read-Only
 

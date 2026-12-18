@@ -47,7 +47,7 @@ output "unknown_roles" {
 
 ### Required
 
-- `organization_id` (String) The organization whose roles to list. **Constraints:** Must be lower-case letters, digits and hyphens, starting with a letter and not ending with a hyphen (`[a-z]([-a-z0-9]*[a-z0-9])?`), because it becomes a segment of a request URL. String length must be at most 63.
+- `organization_id` (String) The organization whose roles to list. **Constraints:** Must match `[a-z]([-a-z0-9]*[a-z0-9])?` for use in a request URL. Use lowercase letters, digits and hyphens. Start with a letter and end with a letter or digit. String length must be at most 63.
 
 ### Optional
 

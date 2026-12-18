@@ -90,8 +90,8 @@ func addressPoolEntryAttributes() map[string]schema.Attribute {
 		"max_prefix_length": schema.Int64Attribute{
 			Computed: true,
 			MarkdownDescription: "Largest `prefix_length` a subnet may ask this pool for. Defaults " +
-				"to `30` on IPv4; `/32` is permitted where the operator has raised it, for a " +
-				"single-host case such as a control-plane VIP.",
+				"to `30` on IPv4. If the operator raises the limit to `/32`, a subnet can hold one address, " +
+				"such as a control-plane VIP.",
 		},
 		"routable": schema.BoolAttribute{
 			Computed: true,
@@ -116,10 +116,9 @@ func (d *addressPoolsDataSource) Metadata(_ context.Context, _ datasource.Metada
 
 func (d *addressPoolsDataSource) Schema(_ context.Context, _ datasource.SchemaRequest, resp *datasource.SchemaResponse) {
 	resp.Schema = schema.Schema{
-		MarkdownDescription: "Every AddressPool in a region.\n\n" +
-			"Pools are operator-authored and there is no published list, so without this the only " +
-			"way to fill in a subnet's `address_pool` is to be told the URI.\n\n" +
-			"Region-scoped, not project-scoped: a pool serves every project in its region.",
+		MarkdownDescription: "Every AddressPool in a region.\n\nOperators define the pools. There is no published list. Use " +
+			"this data source to find the URI for a subnet's `address_pool`.\n\nRegion-scoped, not " +
+			"project-scoped: a pool serves every project in its region.",
 		Attributes: map[string]schema.Attribute{
 			nameRegion: dataSourceRegionAttribute(),
 			"only_routable": schema.BoolAttribute{
@@ -132,9 +131,8 @@ func (d *addressPoolsDataSource) Schema(_ context.Context, _ datasource.SchemaRe
 			nameState:            stateFilterAttribute("pools", nameState, addressPoolStatesFilter, false),
 			"address_pools": schema.ListNestedAttribute{
 				Computed: true,
-				MarkdownDescription: "The pools, sorted by `id`. The order survives a reorder " +
-					"upstream but not an insertion: a new pool sorting ahead of the others shifts " +
-					"every index after it, so reach for `for_each` rather than `[0]`.",
+				MarkdownDescription: "The pools, sorted by `id`. The order survives an upstream reorder. Inserting a pool shifts the " +
+					"indexes after it. Use `for_each` to address pools without depending on an index such as `[0]`.",
 				NestedObject: schema.NestedAttributeObject{Attributes: addressPoolEntryAttributes()},
 			},
 			"ids": schema.ListAttribute{

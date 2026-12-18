@@ -6,6 +6,7 @@ on:
   push:
     branches: [main, "release-v*"]
   pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
   workflow_dispatch:
 
 permissions:
@@ -77,11 +78,14 @@ jobs:
       - name: lint the workflows
         run: make actionlint
       - name: the zizmor gate can still fail
+        env:
+          CARGO_TARGET_DIR: ${{ runner.temp }}/zizmor-target
         run: make zizmor-test
       # The token turns on zizmor's online audits, such as a pin to a commit
       # that isn't in the action's repository.
       - name: audit the workflows for security problems
         env:
+          CARGO_TARGET_DIR: ${{ runner.temp }}/zizmor-target
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: make zizmor
       - name: work out what this event added
@@ -100,6 +104,7 @@ jobs:
             echo "range=${BASE}..${HEAD}" >> "$GITHUB_OUTPUT"
           fi
       - name: every commit is signed
+        if: github.event_name != 'pull_request' || !github.event.repository.private || !github.event.pull_request.draft
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           RANGE: ${{ steps.range.outputs.range }}
@@ -126,12 +131,15 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
+          fetch-depth: 0
           persist-credentials: false
       - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e  # v7.0.0
         with:
           go-version: ${{ env.GO_VERSION }}
           cache: false
       - name: no text that isn't for a public repository
+        env:
+          DOCS_STYLE_BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
         run: make public-text-check
 
   # make real-api-check runs on a local kind stack with the real API, which
@@ -190,7 +198,7 @@ jobs:
   # CLI, pinned and checksum-checked by repoaudit, not
   # gitleaks-action, which needs a license on an organization's repositories.
   secrets:
-    name: "health: secrets"
+    name: "security: secrets"
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -270,8 +278,6 @@ jobs:
       - name: provider quality scorecard
         shell: bash
         run: make scorecard-check | tee -a "$GITHUB_STEP_SUMMARY"
-      - name: Go lint reasons and gosec exception budget
-        run: make nolint-check
       - name: weighted CRUD stays at or below both ceilings
         shell: bash
         run: make weighted-crud-check | tee -a "$GITHUB_STEP_SUMMARY"
@@ -425,7 +431,7 @@ jobs:
           go run ./internal/tools/providerlines -compare-from "$baseline" .
 
   vulncheck:
-    name: "health: vulncheck"
+    name: "security: govulncheck"
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
@@ -442,6 +448,57 @@ jobs:
       # library advisories belong to the Go govulncheck runs under.
       - name: reachable known vulnerabilities
         run: make vulncheck
+
+  gosec-budget:
+    name: "security: gosec"
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e  # v7.0.0
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          cache: true
+      - name: Go lint reasons and gosec exception budget
+        run: make nolint-check
+      - name: extract the comparison revision
+        shell: bash
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: |
+          base="$BASE_SHA"
+          if [[ -z "$base" || "$base" =~ ^0+$ ]]; then
+            base=$(git rev-parse HEAD^)
+          fi
+          baseline=$(mktemp -d)
+          git archive "$base" | tar -x -C "$baseline"
+          printf 'GOSEC_BASE=%s\n' "$baseline" >> "$GITHUB_ENV"
+      - name: reject new native gosec findings
+        run: make gosec-check
+
+  osv:
+    name: "security: OSV-Scanner"
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e  # v7.0.0
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          cache: true
+      - name: the dependency gate can still fail
+        run: make osv-test
+      - name: check dependencies and pinned GitHub Actions
+        run: make osv-check
+      - name: check published advisories from dependency repositories
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: make repo-advisories
 
   docs:
     name: "quality: generated docs"
@@ -487,6 +544,38 @@ jobs:
 
       - name: the curl walkthrough works as written
         run: make test-fake-walkthrough-api
+
+  # The formal pilot's gate: TLC on the lifecycle models, then their
+  # replays through the provider against the fake. Cases failing on an open
+  # finding are listed in formal/known-failures.txt and must still fail.
+  formal:
+    name: "verify: formal models and replays"
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e  # v7.0.0
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          cache: true
+      - name: model check and replay the lifecycle models
+        env:
+          TLA_TOOLS: https://github.com/tlaplus/tlaplus/releases/download/v1.7.4/tla2tools.jar
+        run: |
+          curl -fLsS -o "$RUNNER_TEMP/tla2tools.jar" "$TLA_TOOLS"
+          FORMAL_TLA_JAR="$RUNNER_TEMP/tla2tools.jar" JAVA_BIN="$JAVA_HOME_21_X64/bin/java" \
+            FORMAL_OUT="$RUNNER_TEMP/formal" go test ./formal/... -count=1 -v -timeout 15m
+      - name: keep the replay logs and traces
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: formal-replays
+          path: |
+            ${{ runner.temp }}/formal/*.log
+            ${{ runner.temp }}/formal/*.json
+          retention-days: 7
 
   # Its own job because the walkthrough already takes most of that job's
   # time, and this applies the same directories again.
@@ -711,6 +800,8 @@ jobs:
       - sonar-quality
       - lint
       - vulncheck
+      - gosec-budget
+      - osv
       - docs
       - against-fake
       - plan-quality
@@ -718,6 +809,7 @@ jobs:
       - upgrade-tofu
       - release-validation
       - release-checkout
+      - formal
     steps:
       - name: require every job to have succeeded
         env:

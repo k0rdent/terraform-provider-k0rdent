@@ -537,3 +537,25 @@ func readInstancesOffsetPage(t *testing.T, s *state, query string) (int, instanc
 	}
 	return rec.Code, out
 }
+
+// A group pool only grows in place. A size at or below the count the pool
+// holds is refused and changes nothing, so a shrink has to replace the group.
+// The PoolScale model relies on this (formal/PoolScale.tla, Shrinks).
+func TestAGroupPoolIsNeverShrunkOrResizedInPlace(t *testing.T) {
+	for _, size := range []string{"1", "2"} {
+		t.Run(size, func(t *testing.T) {
+			s := newState()
+			activeGroup(t, s, "g")
+			id := map[string]string{"id": "x"}
+			code, out := in(t, s.scaleInstanceGroup, http.MethodPost, "r", "p", id,
+				`{"nodePools":[{"nodePool":"workers","size":`+size+`}]}`)
+			if code != http.StatusUnprocessableEntity || !strings.Contains(fmt.Sprint(out), "must exceed the settled count") {
+				t.Fatalf("scale to %s: %d %v, want 422 naming the settled count", size, code, out)
+			}
+			_, got := in(t, s.getInstanceGroup, http.MethodGet, "r", "p", id, "")
+			if got["state"] != "active" || !strings.Contains(fmt.Sprint(got["nodePools"]), "2") {
+				t.Errorf("after the refused scale: state %v, pools %v, want active with workers at 2", got["state"], got["nodePools"])
+			}
+		})
+	}
+}

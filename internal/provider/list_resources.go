@@ -55,10 +55,10 @@ func (l *listResource) ListResourceConfigSchema(_ context.Context, _ list.ListRe
 		attrs[name] = a
 	}
 	resp.Schema = listschema.Schema{
-		MarkdownDescription: fmt.Sprintf("Finds every `%s` a `terraform query` can adopt, by its "+
-			"identity. With `include_resource = true`, or under `-generate-config-out`, each result also "+
-			"carries the object as an import of that identity would read it, so the generated "+
-			"configuration is what an import plans against. Terraform 1.14 and later.\n\n",
+		MarkdownDescription: fmt.Sprintf("Finds every `%s` a `terraform query` can adopt, by its identity. With `include_resource = "+
+			"true` or `-generate-config-out`, each result includes the object as an import would read it. "+
+			"The generated configuration uses the same values as a plan after import. Terraform 1.14 and "+
+			"later.\n\n",
 			ResourceName(l.spec.suffix)) + l.spec.description,
 		Attributes: attrs,
 	}

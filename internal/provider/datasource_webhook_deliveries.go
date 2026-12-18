@@ -79,15 +79,13 @@ func (d *webhookDeliveriesDataSource) Metadata(_ context.Context, _ datasource.M
 
 func (d *webhookDeliveriesDataSource) Schema(_ context.Context, _ datasource.SchemaRequest, resp *datasource.SchemaResponse) {
 	resp.Schema = schema.Schema{
-		MarkdownDescription: "One webhook subscription's recent delivery attempts, newest first.\n\n" +
-			"The subscription's own `consecutive_failures` and `failing_since` say whether the " +
-			"endpoint is failing. This says which deliveries failed, what the endpoint answered, " +
-			"and whether the platform will try again: a `failed` delivery with `retry_scheduled` " +
-			"false has been dead-lettered and won't be retried.\n\n" +
-			"`status` applies to the newest `limit` deliveries only: an older delivery with that " +
-			"status isn't returned.\n\n" +
-			"A delivery carries no request or response body, no headers, no signature and never " +
-			"the signing secret.",
+		MarkdownDescription: "One webhook subscription's recent delivery attempts, newest first.\n\nThe subscription's own " +
+			"`consecutive_failures` and `failing_since` say whether the endpoint is failing. The data " +
+			"source reports failed deliveries, endpoint responses and whether the platform will retry. A " +
+			"`failed` delivery with `retry_scheduled` false has been dead-lettered. The platform won't " +
+			"retry it.\n\n`status` applies to the newest `limit` deliveries only: an older delivery with that " +
+			"status isn't returned.\n\nA delivery carries no request or response body, no headers, no " +
+			"signature and never the signing secret.",
 		Attributes: map[string]schema.Attribute{
 			"subscription_id": schema.StringAttribute{
 				Required:            true,
@@ -131,11 +129,11 @@ func (d *webhookDeliveriesDataSource) Schema(_ context.Context, _ datasource.Sch
 					},
 					"last_error": schema.StringAttribute{
 						Computed: true,
-						MarkdownDescription: "The platform's account of the last failed attempt. Null when no " +
-							"attempt has failed, and once the delivery succeeds, even after failed attempts. " +
-							"The platform never reads the endpoint's answer, so no response body is here. A " +
-							"connection failure is reported in the network's own words, which can name the " +
-							"endpoint's URL, as `url` on the subscription does, or a URL the endpoint redirected to.",
+						MarkdownDescription: "The platform's account of the last failed attempt. Null when no attempt has failed, and once " +
+							"the delivery succeeds, even after failed attempts. The platform never reads the endpoint's " +
+							"answer, so no response body is here. The service reports the network's connection error. It " +
+							"can include the endpoint from the subscription's `url` or the URL that the endpoint redirected " +
+							"to.",
 					},
 					nameCreatedAt: schema.StringAttribute{
 						Computed:            true,

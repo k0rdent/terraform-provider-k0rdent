@@ -5,7 +5,7 @@ subcategory: ""
 description: |-
   The security groups that actually filter one object's interfaces, merged and in the order the fabric applies them.
   A cluster or instance_group read returns the merged set: the object's own binding plus the floor of every VPC created with it. A vpc read returns only that VPC's own binding, because the owner's groups filter traffic there too and are read from the owner.
-  An empty list for a VPC means nothing filters interfaces in it. That is not an error, and it is always the case on a fabric backend with no security-group construct behind it, where neither binding can be enforced.
+  An empty list for a VPC means nothing filters interfaces in it. An empty result is valid. Fabrics without security group support always return empty, because they can't enforce either binding.
 ---
 
 # k0rdent_effective_security_groups (Data Source)
@@ -14,7 +14,7 @@ The security groups that actually filter one object's interfaces, merged and in 
 
 A `cluster` or `instance_group` read returns the merged set: the object's own binding plus the floor of every VPC created with it. A `vpc` read returns only that VPC's own binding, because the owner's groups filter traffic there too and are read from the owner.
 
-An empty list for a VPC means nothing filters interfaces in it. That is not an error, and it is always the case on a fabric backend with no security-group construct behind it, where neither binding can be enforced.
+An empty list for a VPC means nothing filters interfaces in it. An empty result is valid. Fabrics without security group support always return empty, because they can't enforce either binding.
 
 ## Example Usage
 
@@ -42,13 +42,13 @@ output "what_actually_filters_it" {
 
 ### Required
 
-- `object_id` (String) Id of the object to report on. **Constraints:** Must be lower-case letters, digits and hyphens, starting with a letter and not ending with a hyphen (`[a-z]([-a-z0-9]*[a-z0-9])?`), because it becomes a segment of a request URL. String length must be at most 63.
+- `object_id` (String) Id of the object to report on. **Constraints:** Must match `[a-z]([-a-z0-9]*[a-z0-9])?` for use in a request URL. Use lowercase letters, digits and hyphens. Start with a letter and end with a letter or digit. String length must be at most 63.
 - `object_kind` (String) `cluster`, `instance_group` or `vpc`. Both this and `object_id` are required: the answer is only meaningful for one named object. **Constraints:** Value must be one of: ["cluster" "instance_group" "vpc"].
 
 ### Optional
 
-- `project` (String) Project to read. Defaults to the provider's `project`. **Constraints:** Must be lower-case letters, digits and hyphens, starting with a letter and not ending with a hyphen (`[a-z]([-a-z0-9]*[a-z0-9])?`), because it becomes a segment of a request URL.
-- `region` (String) Region to read. Defaults to the provider's `region`. **Constraints:** Must be lower-case letters, digits and hyphens, starting with a letter and not ending with a hyphen (`[a-z]([-a-z0-9]*[a-z0-9])?`), because it becomes a segment of a request URL.
+- `project` (String) Project to read. Defaults to the provider's `project`. **Constraints:** Must match `[a-z]([-a-z0-9]*[a-z0-9])?` for use in a request URL. Use lowercase letters, digits and hyphens. Start with a letter and end with a letter or digit.
+- `region` (String) Region to read. Defaults to the provider's `region`. **Constraints:** Must match `[a-z]([-a-z0-9]*[a-z0-9])?` for use in a request URL. Use lowercase letters, digits and hyphens. Start with a letter and end with a letter or digit.
 
 ### Read-Only
 

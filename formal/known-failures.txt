@@ -1,0 +1,33 @@
+# Replay cases at seed 55 that fail on an open finding in FINDINGS.md.
+# An instance-group replacement admitted after interruption needs import. The model
+# assumes durable ownership of the replacement, which the provider lacks:
+group-add-replacement-baseline
+group-add-replacement-interrupt-commit-none-active
+group-add-replacement-interrupt-observe-none-active
+group-add-replacement-interrupt-observe-none-creating
+group-add-replacement-interrupt-observe-none-creating-read-first
+group-add-replacement-interrupt-plan-create-active
+group-add-replacement-interrupt-plan-create-creating
+group-add-replacement-interrupt-plan-create-creating-read-first
+group-add-replacement-interrupt-plan-none-active
+group-add-replacement-interrupt-wire-create-absent
+group-add-replacement-interrupt-wire-create-absent-read-first
+group-add-replacement-interrupt-wire-create-absent-read-then-late
+group-add-replacement-interrupt-wire-create-absent-late-admitted
+group-add-replacement-client-first-0
+group-add-replacement-client-first-5
+group-mixed-replacement-baseline
+group-mixed-replacement-interrupt-commit-none-active
+group-mixed-replacement-interrupt-observe-none-active
+group-mixed-replacement-interrupt-observe-none-creating
+group-mixed-replacement-interrupt-observe-none-creating-read-first
+group-mixed-replacement-interrupt-plan-create-creating
+group-mixed-replacement-interrupt-plan-create-creating-read-first
+group-mixed-replacement-interrupt-plan-none-active
+group-mixed-replacement-interrupt-wire-create-absent
+group-mixed-replacement-interrupt-wire-create-absent-read-first
+group-mixed-replacement-interrupt-wire-create-absent-read-then-late
+group-mixed-replacement-interrupt-wire-create-absent-late-admitted
+group-mixed-replacement-client-first-3
+group-mixed-replacement-client-first-4
+group-mixed-replacement-client-first-5

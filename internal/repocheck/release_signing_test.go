@@ -108,6 +108,7 @@ func validateReleaseDispatcher(dispatcher, dispatch string) error {
 		{"RELEASE_TAG: ${{ inputs.tag }}", "validate the tag it builds"},
 		{"ALLOW_MAJOR: ${{ inputs.allow_major && '1' || '0' }}", "give the major version gate its input"},
 		{"GH_TOKEN: ${{ github.token }}", "let the validation read the branch's rules and pull requests"},
+		{`run: go run ./internal/tools/repoaudit repo-advisories "$RUNNER_TEMP/tagged"`, "check the tagged Go dependencies for repository advisories"},
 	} {
 		if !strings.Contains(validate, check.text) {
 			return fmt.Errorf("%s doesn't %s", dispatcher, check.what)
@@ -397,6 +398,14 @@ func TestProtectedReleaseSigningRejectsSecurityRegressions(t *testing.T) {
 				workflows["release-dispatch.yml"] = strings.Replace(workflows["release-dispatch.yml"], "run: go run ./internal/tools/release tag", "run: 'true'", 1)
 			},
 			want: "doesn't run the tag validation",
+		},
+		{
+			name: "repository advisories checked on main instead of the tag",
+			mutate: func(workflows map[string]string) {
+				workflows["release-dispatch.yml"] = strings.Replace(workflows["release-dispatch.yml"],
+					`repo-advisories "$RUNNER_TEMP/tagged"`, "repo-advisories", 1)
+			},
+			want: "doesn't check the tagged Go dependencies for repository advisories",
 		},
 		{
 			name: "tag validation of another tag",

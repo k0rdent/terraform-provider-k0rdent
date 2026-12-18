@@ -106,15 +106,12 @@ type networkNVLinkModel struct {
 func (r *networkResource) Schema(ctx context.Context, _ resource.SchemaRequest, resp *resource.SchemaResponse) {
 	resp.Schema = schema.Schema{
 		Version: stateHistories[networkResourceSuffix].version(),
-		MarkdownDescription: "A tenant fabric network: an Ethernet (EVPN), InfiniBand or NVLink " +
-			"segment that subnets are allocated inside.\n\n" +
-			"Exactly one of `evpn`, `infiniband` or `nvlink` must be set, and it is the one that " +
-			"decides the network's `type`. Everything except `display_name`, `description` and " +
-			"`tags` is immutable: the API offers no way to change a fabric in place, so a change " +
-			"anywhere else replaces the network.\n\n" +
-			"Networks created by a cluster are not managed here. They carry a `cluster_id`, " +
-			"and the tenant API answers `409` to any write against them.\n\n" +
-			"Requires `region` and `project` on the provider.",
+		MarkdownDescription: "A tenant fabric network: an Ethernet (EVPN), InfiniBand or NVLink segment that subnets are " +
+			"allocated inside.\n\nExactly one of `evpn`, `infiniband` or `nvlink` must be set, and it is the " +
+			"one that decides the network's `type`. You can change `display_name`, `description` and `tags` " +
+			"in place. Other changes replace the network because the API can't update a fabric.\n\nNetworks " +
+			"created by a cluster are not managed here. They carry a `cluster_id`, and the tenant API " +
+			"answers `409` to any write against them.\n\nRequires `region` and `project` on the provider.",
 		Blocks: map[string]schema.Block{
 			nameTimeouts: timeouts.Block(ctx, timeouts.Opts{
 				Create: true, Update: true, Delete: true,
@@ -128,18 +125,17 @@ func (r *networkResource) Schema(ctx context.Context, _ resource.SchemaRequest, 
 				WriteOnly: true,
 				Validators: []validator.String{createTokenNonBlankValidator(),
 					stringvalidator.AlsoRequires(path.MatchRoot("id"))},
-				MarkdownDescription: "A durable token for recovering an interrupted network create. Set `id` and supply " +
-					"the same token before the first apply and on every retry. If the platform created the network " +
-					"before Terraform saved state, the next apply reads that `id`, `region` and `project` and adopts " +
-					"the network only when the token matches and the platform reports its UID. Use a different token " +
-					"for each intended network. Terraform keeps this value out of plan and state. Use an ephemeral input " +
+				MarkdownDescription: "A durable token for recovering an interrupted network create. Set `id` and supply the same " +
+					"token before the first apply and on every retry. If Terraform loses state after a network " +
+					"create, the next apply looks up its `id`, `region` and `project`. It adopts the network only " +
+					"when the token matches and the platform reports the UID. Use a different token for each " +
+					"intended network. Terraform keeps this value out of plan and state. Use an ephemeral input " +
 					"variable when applying a saved plan. The platform stores the value in its create-token tag and " +
 					"returns it on reads. It is used on create and recovery. Updates preserve the existing tag.",
 			},
-			"id": generatedIDAttribute("Network name, and the id this resource is imported by. " +
-				"Omit it and the provider generates one, `tf-` and 16 hex digits, so that a " +
-				"create whose answer is lost can be read back rather than sent twice. Cannot be " +
-				"changed after creation."),
+			"id": generatedIDAttribute("Network name, and the id this resource is imported by. Omit it to generate an ID from `tf-` " +
+				"and 16 hex digits. The provider can use that ID to look up a create whose reply was lost. " +
+				"Cannot be changed after creation."),
 			nameDisplayName: schema.StringAttribute{
 				Optional:            true,
 				MarkdownDescription: "Human-friendly name. One of three mutable fields.",
@@ -151,9 +147,8 @@ func (r *networkResource) Schema(ctx context.Context, _ resource.SchemaRequest, 
 			"tags": schema.MapAttribute{
 				Optional:    true,
 				ElementType: types.StringType,
-				MarkdownDescription: "User-defined labels. The platform keeps its own `systemTags` " +
-					"separately and they are not exposed here, so nothing the platform writes can " +
-					"collide with a tag set in configuration.",
+				MarkdownDescription: "User-defined labels. The platform keeps `systemTags` separately. The resource doesn't expose " +
+					"them, so platform writes can't conflict with configured tags.",
 				Validators: []validator.Map{reservedTags},
 			},
 			tagsAllAttribute: tagsAllSchemaAttribute(""),
@@ -232,10 +227,10 @@ func (r *networkResource) Schema(ctx context.Context, _ resource.SchemaRequest, 
 					"pkey": schema.StringAttribute{
 						Optional: true,
 						Computed: true,
-						MarkdownDescription: "Partition key in hex, e.g. `0x1234`. The `nico` backend ignores it " +
-							"and uses the partition name. See `pkey_allocated`. An import cannot recover the " +
-							"requested value, so when the platform reports a PKey, the first apply after one " +
-							"records the configured value without replacing the network.",
+						MarkdownDescription: "Partition key in hex, e.g. `0x1234`. The `nico` backend ignores it and uses the partition " +
+							"name. See `pkey_allocated`. Import can't recover the requested value. If the platform reports " +
+							"a PKey, the first apply after import records the configured value without replacing the " +
+							"network.",
 						PlanModifiers: []planmodifier.String{stringplanmodifier.UseStateForUnknown()},
 						Validators: []validator.String{stringvalidator.RegexMatches(pkeyPattern,
 							"must be 0x and hex digits, such as 0x1234")},
@@ -517,10 +512,11 @@ func (r *networkResource) Create(ctx context.Context, req resource.CreateRequest
 	}
 
 	create := convergingCreate{
-		key: key, kind: nameNetwork, what: "create the network",
+		key: key, kind: nameNetwork, what: "create the network", claims: r.meta.claims,
 		resourceName:     ResourceName(networkResourceSuffix),
 		importID:         scopedImportID(target),
 		lookupBeforeSend: key.durableToken,
+		tokenSetting:     true,
 		send: func(ctx context.Context) createAnswer {
 			response, err := r.meta.Client.CreateNetworkWithResponse(ctx, target.region, target.project, body)
 			return createAnswerFrom(response, err, func(created *k0rdent.Network) (string, string) {
@@ -731,6 +727,7 @@ var networkStates = stateKind[networkView]{
 	detail: func(v networkView) string {
 		return stateDetail(v.stateMessage, reasonString(v.stateReason))
 	},
+	reason: func(v networkView) string { return reasonString(v.stateReason) },
 	settle: stateTable{
 		missing: stateRule{verdict: settled},
 		states: map[string]stateRule{

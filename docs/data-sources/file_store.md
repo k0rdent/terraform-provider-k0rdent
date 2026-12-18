@@ -4,7 +4,7 @@ page_title: "k0rdent_file_store Data Source - k0rdent"
 subcategory: ""
 description: |-
   One file store, read rather than managed.
-  Use it to name a store another configuration owns, from a state boundary that holds the things mounting it. consumer_status is what to read on that side: it is what the backing storage is actually enforcing rather than what was asked for, so a host can mount once its entry reads active and not before.
+  Use it to name a store another configuration owns, from a state boundary that holds the things mounting it. consumer_status shows what the storage backend enforces. A host can mount once its consumer entry reads active.
   The desired consumer list is not returned. That belongs to whoever manages the store.
 ---
 
@@ -12,7 +12,7 @@ description: |-
 
 One file store, read rather than managed.
 
-Use it to name a store another configuration owns, from a state boundary that holds the things mounting it. `consumer_status` is what to read on that side: it is what the backing storage is actually enforcing rather than what was asked for, so a host can mount once its entry reads `active` and not before.
+Use it to name a store another configuration owns, from a state boundary that holds the things mounting it. `consumer_status` shows what the storage backend enforces. A host can mount once its consumer entry reads `active`.
 
 The desired consumer list is not returned. That belongs to whoever manages the store.
 
@@ -51,16 +51,16 @@ output "mount_source" {
 
 ### Required
 
-- `id` (String) File store name. **Constraints:** Must be lower-case letters, digits and hyphens, starting with a letter and not ending with a hyphen (`[a-z]([-a-z0-9]*[a-z0-9])?`), because it becomes a segment of a request URL.
+- `id` (String) File store name. **Constraints:** Must match `[a-z]([-a-z0-9]*[a-z0-9])?` for use in a request URL. Use lowercase letters, digits and hyphens. Start with a letter and end with a letter or digit.
 
 ### Optional
 
-- `project` (String) Project to read. Defaults to the provider's `project`. **Constraints:** Must be lower-case letters, digits and hyphens, starting with a letter and not ending with a hyphen (`[a-z]([-a-z0-9]*[a-z0-9])?`), because it becomes a segment of a request URL.
-- `region` (String) Region to read. Defaults to the provider's `region`. **Constraints:** Must be lower-case letters, digits and hyphens, starting with a letter and not ending with a hyphen (`[a-z]([-a-z0-9]*[a-z0-9])?`), because it becomes a segment of a request URL.
+- `project` (String) Project to read. Defaults to the provider's `project`. **Constraints:** Must match `[a-z]([-a-z0-9]*[a-z0-9])?` for use in a request URL. Use lowercase letters, digits and hyphens. Start with a letter and end with a letter or digit.
+- `region` (String) Region to read. Defaults to the provider's `region`. **Constraints:** Must match `[a-z]([-a-z0-9]*[a-z0-9])?` for use in a request URL. Use lowercase letters, digits and hyphens. Start with a letter and end with a letter or digit.
 
 ### Read-Only
 
-- `capacity_gib` (Number) Declared capacity, in binary gibibytes. It is what the store is accounted at rather than a hard quota: the storage behind this API does not enforce it, so a store can consume beyond it.
+- `capacity_gib` (Number) Declared capacity, in binary gibibytes. The size is for accounting. The storage backend doesn't enforce it as a hard quota, so consumption can exceed that size.
 - `consumer_status` (Attributes Map) What the backing storage is enforcing, keyed by consumer `ref`. A superset of the configured consumers while a revocation is in flight.
 
 A `failed` entry whose `state_reason` is `GROUP_MEMBERSHIP_DRIFTED` still covers the machines it was written against, so it is not necessarily an outage. (see [below for nested schema](#nestedatt--consumer_status))

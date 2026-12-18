@@ -4,7 +4,7 @@ page_title: "k0rdent_cluster_type_versions Data Source - k0rdent"
 subcategory: ""
 description: |-
   Every version of one ClusterType, oldest first.
-  This is the nearest thing the platform has to a catalogue of supported Kubernetes versions. A tenant does not choose a Kubernetes version directly: it comes with the ClusterType version a cluster is bound to, so the list to read is this one.
+  This is the nearest thing the platform has to a catalogue of supported Kubernetes versions. The ClusterType version determines the Kubernetes version. Use this data source to list ClusterType versions before choosing a version to pin.
   Each entry's self_link is version-scoped, which is what pins a cluster to an immutable version instead of to whatever the latest one becomes.
 ---
 
@@ -12,7 +12,7 @@ description: |-
 
 Every version of one ClusterType, oldest first.
 
-This is the nearest thing the platform has to a catalogue of supported Kubernetes versions. A tenant does not choose a Kubernetes version directly: it comes with the ClusterType version a cluster is bound to, so the list to read is this one.
+This is the nearest thing the platform has to a catalogue of supported Kubernetes versions. The ClusterType version determines the Kubernetes version. Use this data source to list ClusterType versions before choosing a version to pin.
 
 Each entry's `self_link` is version-scoped, which is what pins a cluster to an immutable version instead of to whatever the latest one becomes.
 
@@ -49,12 +49,12 @@ resource "k0rdent_kubernetes_cluster" "pinned" {
 
 ### Required
 
-- `cluster_type` (String) ClusterType slug whose history to read. **Constraints:** Must be lower-case letters, digits and hyphens, starting with a letter and not ending with a hyphen (`[a-z]([-a-z0-9]*[a-z0-9])?`), because it becomes a segment of a request URL.
+- `cluster_type` (String) ClusterType slug whose history to read. **Constraints:** Must match `[a-z]([-a-z0-9]*[a-z0-9])?` for use in a request URL. Use lowercase letters, digits and hyphens. Start with a letter and end with a letter or digit.
 
 ### Optional
 
 - `display_name_regex` (String) Return only the versions whose `display_name` matches this regular expression, in the RE2 syntax Terraform's own `regex` function takes. The match isn't anchored, so `prod` finds `preprod-a`: write `^prod-` for a prefix. One with no `display_name` never matches. Filtered in the provider, after the whole list is read: the list operation takes no such filter. It runs before each kept version is read for its `kubernetes_version`, so a narrow pattern also saves those reads. **Constraints:** Must be a regular expression in RE2 syntax.
-- `region` (String) Region to read. Defaults to the provider's `region`. **Constraints:** Must be lower-case letters, digits and hyphens, starting with a letter and not ending with a hyphen (`[a-z]([-a-z0-9]*[a-z0-9])?`), because it becomes a segment of a request URL.
+- `region` (String) Region to read. Defaults to the provider's `region`. **Constraints:** Must match `[a-z]([-a-z0-9]*[a-z0-9])?` for use in a request URL. Use lowercase letters, digits and hyphens. Start with a letter and end with a letter or digit.
 - `status` (String) Return only versions with this lifecycle status: `draft`, `available` or `deprecated`. Omit it for all of them. Only `available` can back a new cluster. Filtered by the platform. **Constraints:** Value must be one of: ["draft" "available" "deprecated"].
 
 ### Read-Only

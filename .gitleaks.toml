@@ -30,6 +30,15 @@ condition = "AND"
 paths = ['''(^|/)internal/provider/log_redaction_echo_internal_test\.go$''']
 regexes = ['''^dummy-secret-123$''']
 
+# Not a secret: the formal drift lock holds a SHA-256 of each mapped Go
+# declaration, keyed by its name, and names like clusterCreateKey or a test
+# about create tokens make the generic-api-key rule read the hash as a key.
+[[allowlists]]
+description = "the formal drift lock's SHA-256 fingerprints"
+condition = "AND"
+paths = ['''(^|/)formal/drift-lock\.json$''']
+regexes = ['''^[0-9a-f]{64}$''']
+
 # Not a secret: the generic-api-key rule reads the path after the port in
 # https://api.k0rdent.example:8443/v1/anything as one.
 [[allowlists]]

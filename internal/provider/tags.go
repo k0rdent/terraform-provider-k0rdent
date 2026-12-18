@@ -283,9 +283,8 @@ func sameTagMap(a, b map[string]string) bool {
 }
 
 func replaceTagsIfTheyChange(defaults *providerDefaults) planmodifier.Map {
-	const why = "Replaces the resource when the tags the platform would hold change, and not when it " +
-		"writes out a tag the provider's `" + defaultTagsAttribute + "` already supplies with the same " +
-		"value, or leaves one there."
+	const why = "Changes to the effective tags replace the resource. You can move an unchanged tag between " +
+		"the resource and the provider's `" + defaultTagsAttribute + "` without replacing it."
 	return mapplanmodifier.RequiresReplaceIf(func(ctx context.Context, req planmodifier.MapRequest, resp *mapplanmodifier.RequiresReplaceIfFuncResponse) {
 		var stateAll types.Map
 		resp.Diagnostics.Append(req.State.GetAttribute(ctx, path.Root(tagsAllAttribute), &stateAll)...)
@@ -321,10 +320,12 @@ func tagsAllSchemaAttribute(note string) schema.MapAttribute {
 	return schema.MapAttribute{
 		Computed:    true,
 		ElementType: types.StringType,
-		MarkdownDescription: "Every tag the platform holds for this resource: the provider's `" +
-			defaultTagsAttribute + "` with this resource's own `tags` on top, a resource tag winning over " +
-			"a default with the same key. Known at plan whenever both are, so the plan shows the result. " +
-			"The provider's create token never appears here." + note,
+		MarkdownDescription: "All tags the platform holds for this resource. The provider merges `" +
+			defaultTagsAttribute +
+			"` with the resource's `tags`. The resource value wins if both set the same key. Known at plan " +
+			"whenever both are, so the plan shows the result. The provider's create token never appears " +
+			"here." +
+			note,
 	}
 }
 

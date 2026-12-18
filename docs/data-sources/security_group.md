@@ -4,7 +4,7 @@ page_title: "k0rdent_security_group Data Source - k0rdent"
 subcategory: ""
 description: |-
   One security group, by name, read rather than managed.
-  owner_kind is the attribute to read before doing anything with the result. vpc marks a VPC's default group, which the platform owns: it cannot be changed or deleted, and it can be bound only to the VPC named by owner_id. Binding it back to that VPC is how to keep it alongside your own groups; binding it anywhere else is refused at apply rather than at plan.
+  owner_kind is the attribute to read before doing anything with the result. vpc marks a platform-owned default group. You can't change or delete it. Bind it only to the VPC named by owner_id. Bind it back to its own VPC to keep it alongside your groups. Apply refuses a binding to any other VPC.
   ingress and egress are the group's own rules, in the order they're matched. A VPC's default group can't be managed, so this is how to read what it allows. A group is rarely all that filters an interface: the k0rdent_effective_security_groups data source says which groups reach one, and in what order.
 ---
 
@@ -12,7 +12,7 @@ description: |-
 
 One security group, by name, read rather than managed.
 
-`owner_kind` is the attribute to read before doing anything with the result. `vpc` marks a VPC's default group, which the platform owns: it cannot be changed or deleted, and it can be bound only to the VPC named by `owner_id`. Binding it back to that VPC is how to keep it alongside your own groups; binding it anywhere else is refused at apply rather than at plan.
+`owner_kind` is the attribute to read before doing anything with the result. `vpc` marks a platform-owned default group. You can't change or delete it. Bind it only to the VPC named by `owner_id`. Bind it back to its own VPC to keep it alongside your groups. Apply refuses a binding to any other VPC.
 
 `ingress` and `egress` are the group's own rules, in the order they're matched. A VPC's default group can't be managed, so this is how to read what it allows. A group is rarely all that filters an interface: the `k0rdent_effective_security_groups` data source says which groups reach one, and in what order.
 
@@ -68,12 +68,12 @@ data "k0rdent_effective_security_groups" "vpc" {
 
 ### Required
 
-- `id` (String) The group's name. **Constraints:** Must be lower-case letters, digits and hyphens, starting with a letter and not ending with a hyphen (`[a-z]([-a-z0-9]*[a-z0-9])?`), because it becomes a segment of a request URL.
+- `id` (String) The group's name. **Constraints:** Must match `[a-z]([-a-z0-9]*[a-z0-9])?` for use in a request URL. Use lowercase letters, digits and hyphens. Start with a letter and end with a letter or digit.
 
 ### Optional
 
-- `project` (String) Project to read. Defaults to the provider's `project`. **Constraints:** Must be lower-case letters, digits and hyphens, starting with a letter and not ending with a hyphen (`[a-z]([-a-z0-9]*[a-z0-9])?`), because it becomes a segment of a request URL.
-- `region` (String) Region to read. Defaults to the provider's `region`. **Constraints:** Must be lower-case letters, digits and hyphens, starting with a letter and not ending with a hyphen (`[a-z]([-a-z0-9]*[a-z0-9])?`), because it becomes a segment of a request URL.
+- `project` (String) Project to read. Defaults to the provider's `project`. **Constraints:** Must match `[a-z]([-a-z0-9]*[a-z0-9])?` for use in a request URL. Use lowercase letters, digits and hyphens. Start with a letter and end with a letter or digit.
+- `region` (String) Region to read. Defaults to the provider's `region`. **Constraints:** Must match `[a-z]([-a-z0-9]*[a-z0-9])?` for use in a request URL. Use lowercase letters, digits and hyphens. Start with a letter and end with a letter or digit.
 
 ### Read-Only
 
@@ -81,7 +81,7 @@ data "k0rdent_effective_security_groups" "vpc" {
 - `display_name` (String) Human-friendly name, for display only.
 - `egress` (Attributes List) Rules filtering traffic leaving the instance, in evaluation order.
 
-Rules are stateless, with one exception the platform applies on the `nico` fabric: an egress `tcp` or `udp` rule with a `destination_port_range` and no `source_port_range` is made stateful, so return traffic does not need a matching ingress rule. It is a property of the enforcement and is not reported back, so nothing in this schema can show it. (see [below for nested schema](#nestedatt--egress))
+Rules are stateless by default. On the `nico` fabric, an egress `tcp` or `udp` rule with a `destination_port_range` and no `source_port_range` is stateful. Return traffic for that rule needs no matching ingress rule. It is a property of the enforcement and is not reported back, so nothing in this schema can show it. (see [below for nested schema](#nestedatt--egress))
 - `ingress` (Attributes List) Rules filtering traffic arriving at the instance, in evaluation order. (see [below for nested schema](#nestedatt--ingress))
 - `owner_id` (String) UID of the owning resource: the VPC's `uid` when `owner_kind` is `vpc`. Null on a group a tenant created.
 - `owner_kind` (String) `vpc` on a VPC's default group, which the platform owns and a tenant can't modify through the API. Null on a group a tenant created.
@@ -101,7 +101,7 @@ Read-Only:
 - `name` (String) A label for the rule. Free text, not unique, and not used for ordering: position in the list is the only ordering signal. At most 253 characters.
 - `protocol` (String) `tcp`, `udp`, `icmp`, `icmp6` or `any`. `icmp6` is distinct from `icmp`: a rule written for one does not match the other. Only `tcp` and `udp` may carry ports.
 - `source_port_range` (String) A single port (`"80"`) or an inclusive range (`"80-81"`), as a string. Omit it to match any source port. Valid only on `tcp` and `udp`.
-- `source_prefix` (String) Source range in CIDR notation, with host bits zero. Both prefixes are required: a rule that constrains one side is written with `0.0.0.0/0` or `::/0` on the other, so the intent is in the rule rather than in an omission.
+- `source_prefix` (String) Source range in CIDR notation, with host bits zero. Both prefixes are required. Use `0.0.0.0/0` or `::/0` on a side the rule leaves unrestricted.
 
 
 <a id="nestedatt--ingress"></a>
@@ -115,7 +115,7 @@ Read-Only:
 - `name` (String) A label for the rule. Free text, not unique, and not used for ordering: position in the list is the only ordering signal. At most 253 characters.
 - `protocol` (String) `tcp`, `udp`, `icmp`, `icmp6` or `any`. `icmp6` is distinct from `icmp`: a rule written for one does not match the other. Only `tcp` and `udp` may carry ports.
 - `source_port_range` (String) A single port (`"80"`) or an inclusive range (`"80-81"`), as a string. Omit it to match any source port. Valid only on `tcp` and `udp`.
-- `source_prefix` (String) Source range in CIDR notation, with host bits zero. Both prefixes are required: a rule that constrains one side is written with `0.0.0.0/0` or `::/0` on the other, so the intent is in the rule rather than in an omission.
+- `source_prefix` (String) Source range in CIDR notation, with host bits zero. Both prefixes are required. Use `0.0.0.0/0` or `::/0` on a side the rule leaves unrestricted.
 
 ## Related
 

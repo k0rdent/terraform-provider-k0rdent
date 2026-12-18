@@ -84,12 +84,10 @@ func (d *fileStoreDataSource) Schema(_ context.Context, _ datasource.SchemaReque
 	}
 
 	resp.Schema = schema.Schema{
-		MarkdownDescription: "One file store, read rather than managed.\n\n" +
-			"Use it to name a store another configuration owns, from a state boundary that holds " +
-			"the things mounting it. `consumer_status` is what to read on that side: it is what " +
-			"the backing storage is actually enforcing rather than what was asked for, so a host " +
-			"can mount once its entry reads `active` and not before.\n\n" +
-			"The desired consumer list is not returned. That belongs to whoever manages the store.",
+		MarkdownDescription: "One file store, read rather than managed.\n\nUse it to name a store another configuration owns, " +
+			"from a state boundary that holds the things mounting it. `consumer_status` shows what the " +
+			"storage backend enforces. A host can mount once its consumer entry reads `active`.\n\nThe " +
+			"desired consumer list is not returned. That belongs to whoever manages the store.",
 		Attributes: map[string]schema.Attribute{
 			"id": schema.StringAttribute{
 				Required:            true,
@@ -110,9 +108,8 @@ func (d *fileStoreDataSource) Schema(_ context.Context, _ datasource.SchemaReque
 			},
 			nameCapacityGiB: schema.Int64Attribute{
 				Computed: true,
-				MarkdownDescription: "Declared capacity, in binary gibibytes. It is what the store is " +
-					"accounted at rather than a hard quota: the storage behind this API does not " +
-					"enforce it, so a store can consume beyond it.",
+				MarkdownDescription: "Declared capacity, in binary gibibytes. The size is for accounting. The storage backend " +
+					"doesn't enforce it as a hard quota, so consumption can exceed that size.",
 			},
 			nameState: schema.StringAttribute{
 				Computed:            true,

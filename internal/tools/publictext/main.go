@@ -51,7 +51,13 @@ func run(args []string, stdout, stderr io.Writer) int {
 		}
 		return 0
 	}
-	hits, err := check(args, out)
+	var hits int
+	var err error
+	if len(args) > 0 && args[0] == "--docs-style" {
+		hits, err = docsStyle(args[1:], out)
+	} else {
+		hits, err = check(args, out)
+	}
 	if err == nil {
 		err = out.Err()
 	}
