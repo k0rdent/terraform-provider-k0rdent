@@ -83,7 +83,7 @@ func OpenAppend(path, kind string, noFollow int) (*os.File, error) {
 	}
 	defer func() { _ = root.Close() }()
 	name := filepath.Base(path)
-	file, err := root.OpenFile(name, os.O_APPEND|os.O_CREATE|os.O_WRONLY|noFollow, 0o600)
+	file, err := openAppend(root, name, path, kind, noFollow)
 	if err != nil {
 		return nil, err
 	}
@@ -100,4 +100,25 @@ func OpenAppend(path, kind string, noFollow int) (*os.File, error) {
 		return fail(fmt.Errorf("%s %s is a symlink or changed while opening", kind, path))
 	}
 	return file, nil
+}
+
+func openAppend(root *os.Root, name, path, kind string, noFollow int) (*os.File, error) {
+	flags := os.O_APPEND | os.O_WRONLY | noFollow
+	if noFollow == 0 {
+		return root.OpenFile(name, flags|os.O_CREATE, 0o600)
+	}
+	// Root resolves symlinks itself. Exclusive creation prevents it from
+	// creating a dangling symlink's target before we can inspect the name.
+	file, err := root.OpenFile(name, flags|os.O_CREATE|os.O_EXCL, 0o600)
+	if !errors.Is(err, os.ErrExist) {
+		return file, err
+	}
+	info, err := root.Lstat(name)
+	if err != nil {
+		return nil, err
+	}
+	if info.Mode()&os.ModeSymlink != 0 {
+		return nil, fmt.Errorf("%s %s is a symlink or changed while opening", kind, path)
+	}
+	return root.OpenFile(name, flags, 0o600)
 }

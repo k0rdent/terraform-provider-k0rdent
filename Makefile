@@ -303,13 +303,15 @@ test-hardware-release: ## Run the ordered hardware tiers and write their release
 # every go test flag it takes, for make drift too. RUN=<regexp> runs only the
 # tests it matches.
 #
-# A whole run records what each test did (internal/testmatrix) and checks
-# docs/testing-matrix.md against it (internal/repocheck). The page is
-# terraform's run, so TF_BIN=tofu, where some tests skip, neither records nor
-# checks, and nor does a run that RUN or a -run or -skip flag narrows, which
-# leaves the last whole run's record alone. testing-matrix rewrites the page
-# instead of checking it, and testing-matrix-page rewrites it from the record
-# in .testing-matrix/ without the suite, after a change to the gap list.
+# A whole run records what each test did (internal/testmatrix) and compares
+# those cells with ci/testing-matrix-record.jsonl (internal/repocheck).
+# docs-check checks the page the canonical record generates. The page is
+# terraform's run, so TF_BIN=tofu, where some tests skip, neither records
+# nor checks, and nor does a run that RUN or a -run or -skip flag narrows,
+# which leaves the last whole run's record alone. testing-matrix rewrites
+# the canonical record and page instead of checking them.
+# testing-matrix-page rewrites only the page from the canonical record,
+# without the suite, after a change to the gap list.
 #
 # A TF_BIN that isn't on PATH fails here, because an empty
 # TF_ACC_TERRAFORM_PATH would quietly run terraform instead.
@@ -318,13 +320,14 @@ test-hardware-release: ## Run the ordered hardware tiers and write their release
 TESTACC_FLAGS := -count=1 -timeout 20m -parallel $(TESTACC_PARALLEL)
 RUN           :=
 MATRIX_RECORD := $(CURDIR)/.testing-matrix/record.jsonl
+CANONICAL_MATRIX_RECORD := $(CURDIR)/ci/testing-matrix-record.jsonl
 ATTRIBUTE_RECORD := $(CURDIR)/.testing-matrix/attributes.tsv
 MATRIX_FLAGS = -args -matrix-record="$(MATRIX_RECORD)" $(if $(filter 1,$(TESTACC_ATTRIBUTE_RECORD)),-attribute-record="$(ATTRIBUTE_RECORD)")
-MATRIX_CHECK  := go test ./internal/repocheck/ -count=1 -run '^TestTheTestingMatrixIsCurrent$$' -args -matrix-record="$(MATRIX_RECORD)"
+MATRIX_CHECK = go test ./internal/repocheck/ -count=1 -run '^TestTheTestingMatrixIsCurrent$$' -args -matrix-record="$(1)" $(if $(2),-canonical-matrix-record="$(2)")
 MATRIX_OFF     = $(if $(filter tofu,$(notdir $(TF_BIN))),OpenTofu skips some tests,$(if $(RUN)$(filter -run -run=% -skip -skip=%,$(TESTACC_FLAGS)),only some tests ran))
 
 .PHONY: testacc
-testacc: ## Acceptance tests against the local fake, then the check that docs/testing-matrix.md is what they did. RUN=<regexp> for some, TF_BIN=tofu for OpenTofu, neither checked
+testacc: ## Acceptance tests against the local fake, then compare fresh and canonical matrix records. RUN=<regexp> for some, TF_BIN=tofu for OpenTofu, neither checked
 ifeq ($(TESTACC_HCL),1)
 	@$(MAKE) --no-print-directory testacc-hcl
 else
@@ -332,7 +335,7 @@ else
 	echo "testacc: $$("$$tf" version | head -1) at $$tf"; \
 	mkdir -p "$(dir $(MATRIX_RECORD))"; \
 	TF_ACC=1 TF_ACC_TERRAFORM_PATH="$$tf" go test ./internal/acceptance/ $(TESTACC_FLAGS) $(if $(RUN),-run '$(RUN)') $(if $(MATRIX_OFF),,$(MATRIX_FLAGS))
-	$(if $(MATRIX_OFF),@echo "testacc: docs/testing-matrix.md not checked or recorded: $(MATRIX_OFF)",$(MATRIX_CHECK) $(MATRIX_UPDATE))
+	$(if $(MATRIX_OFF),@echo "testacc: canonical testing-matrix record not checked or written: $(MATRIX_OFF)",$(call MATRIX_CHECK,$(MATRIX_RECORD),$(CANONICAL_MATRIX_RECORD)) $(MATRIX_UPDATE))
 endif
 
 .PHONY: testacc-hcl
@@ -364,12 +367,12 @@ testacc-pipeline-real: ## Pipeline acceptance tests against a real API. CREATES 
 	@$(MAKE) --no-print-directory testacc-real RUN='$(if $(RUN),$(RUN),^TestAccPipeline)'
 
 .PHONY: testing-matrix
-testing-matrix: ## make testacc, rewriting docs/testing-matrix.md from what it saw instead of checking it
+testing-matrix: ## make testacc, rewriting the canonical matrix record and docs page instead of checking them
 	@$(MAKE) --no-print-directory testacc TF_BIN=terraform MATRIX_UPDATE=-update-matrix
 
 .PHONY: testing-matrix-page
-testing-matrix-page: ## Rewrite docs/testing-matrix.md from the record the last make testacc left
-	$(MATRIX_CHECK) -update-matrix
+testing-matrix-page: ## Rewrite docs/testing-matrix.md from ci/testing-matrix-record.jsonl
+	$(call MATRIX_CHECK,$(CANONICAL_MATRIX_RECORD)) -update-matrix
 
 # The perpetual-diff check on its own, so the nightly can name it when it
 # fails: every managed resource applied, then planned, refreshed and planned
@@ -746,7 +749,7 @@ shellcheck: ## Shellcheck every script under scripts/ and examples/walkthrough/
 	fi
 
 .PHONY: docs-check
-docs-check: $(TFPLUGINDOCS) ## Fail when generated provider documentation is stale
+docs-check: $(TFPLUGINDOCS) ## Fail when generated provider documentation or its static assertions are stale
 	@$(MAKE) --no-print-directory docs
 	@if ! git diff --quiet -- docs templates || \
 		[ -n "$$(git ls-files --others --exclude-standard -- docs templates)" ]; then \
@@ -754,6 +757,9 @@ docs-check: $(TFPLUGINDOCS) ## Fail when generated provider documentation is sta
 		git status --short -- docs templates; \
 		exit 1; \
 	fi
+	go test ./internal/repocheck/ -count=1 -run '^(TestTheAdoptOnlyGuideUsesTheTestedModule|TestAPIWalkthroughPaths|TestWalkthroughPageMatchesExamples)$$'
+	TF_ACC= go test ./internal/acceptance/ -count=1 -run '^(TestEveryUnimportableSurfaceIsNamed|TestReplacementRulesNameEveryDocumentedAttribute)$$'
+	$(call MATRIX_CHECK,$(CANONICAL_MATRIX_RECORD))
 
 .PHONY: docs-hcl-check
 docs-hcl-check: ## Check Terraform code blocks in Markdown documentation

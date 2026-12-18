@@ -228,7 +228,9 @@ func TestClusterCreateTokenAdoptionWaitsForItsOwnedVPC(t *testing.T) {
 		t.Fatal("seed create has no UID")
 	}
 
-	run := ownedVPCClusterRunWithPolling(t, fake, id, 40*time.Millisecond, 5*time.Minute)
+	// The two empty replies and the matching reply cross real loopback HTTP.
+	// Leave room for the scheduler to delay either of the polls.
+	run := ownedVPCClusterRunWithPolling(t, fake, id, time.Second, 5*time.Minute)
 	null := tftypes.NewValue(run.obj, nil)
 	planned := run.plan(null, nil)
 	before := ownedVPCListRequests(t, fake)
