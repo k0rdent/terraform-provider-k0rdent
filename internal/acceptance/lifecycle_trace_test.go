@@ -363,11 +363,17 @@ func lifecycleTimedOut(output string) bool {
 // fixed order (destroy-after-vpc-release did, 6 runs in 30). Each
 // run of addressed diagnostics with no other kept line between them is
 // written sorted by address. The order within one address is the provider's
-// and stays. A diagnostic with no address, such as Terraform's "execution
-// halted", stays where Terraform put it and ends the run.
+// and stays. A diagnostic with no address stays where Terraform put it and
+// ends the run.
+//
+// Terraform's stop hook (hook_stop.go:133-136) can be set before or between
+// two apply hooks (node_resource_apply_instance.go:380-381). This changes how
+// many times Terraform reports "execution halted". Write consecutive copies
+// of that diagnostic once.
 func (tr *lifecycleTrace) writeJSONOutput(stream string) {
 	tr.out.WriteString("output:\n")
 	type diagnostic struct{ Severity, Summary, Detail, Address string }
+	halt := diagnostic{Severity: "error", Summary: "execution halted"}
 	var run []diagnostic
 	// flush normalizes after sorting, so placeholder numbers such as <uid-2>
 	// follow the written order, not the arrival order.
@@ -382,7 +388,10 @@ func (tr *lifecycleTrace) writeJSONOutput(stream string) {
 		run = run[:0]
 	}
 	defer flush()
+	previousHalt := false
 	for _, line := range strings.Split(stream, "\n") {
+		followsHalt := previousHalt
+		previousHalt = false
 		var m struct {
 			Type       string      `json:"type"`
 			Diagnostic *diagnostic `json:"diagnostic"`
@@ -408,6 +417,10 @@ func (tr *lifecycleTrace) writeJSONOutput(stream string) {
 				continue
 			}
 			if d.Address == "" {
+				previousHalt = *d == halt
+				if previousHalt && followsHalt {
+					continue
+				}
 				flush()
 				run = append(run, *d)
 				flush()
