@@ -1,0 +1,3 @@
+```release-note:bug
+provider: Refresh a rejected cached access token and retry a read once after a 401. A write returns its 401.
+```
