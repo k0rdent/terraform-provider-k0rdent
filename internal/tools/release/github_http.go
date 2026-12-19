@@ -47,7 +47,19 @@ func githubNextPage(header http.Header) string {
 
 func sameGitHubOrigin(endpoint *url.URL, base url.URL) bool {
 	return endpoint.Scheme == base.Scheme && endpoint.Host == base.Host &&
-		endpoint.User == nil && strings.HasPrefix(endpoint.Path, base.Path+"repos/")
+		endpoint.User == nil && strings.HasPrefix(endpoint.Path, base.Path+"repos/") && !hasDotSegment(endpoint.Path)
+}
+
+// hasDotSegment reports a "." or ".." path segment, which a server resolves
+// out of the repos/ prefix. url.Parse has decoded %2e, so this also catches
+// percent-encoded dot segments.
+func hasDotSegment(path string) bool {
+	for _, segment := range strings.Split(path, "/") {
+		if segment == "." || segment == ".." {
+			return true
+		}
+	}
+	return false
 }
 
 func (g githubREST) request(method, address string, body any) ([]byte, http.Header, error) {

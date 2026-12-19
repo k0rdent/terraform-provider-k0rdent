@@ -14,7 +14,8 @@ import (
 	"github.com/go-git/go-git/v5/plumbing/storer"
 )
 
-// Open discovers a repository from dir, including linked worktrees.
+// Open discovers a repository from dir, including linked worktrees. A set
+// GIT_DIR names the repository instead.
 func Open(dir string) (*git.Repository, error) {
 	if dir == "" {
 		dir = "."
@@ -28,6 +29,15 @@ func Open(dir string) (*git.Repository, error) {
 		options.DetectDotGit = false
 	}
 	return git.PlainOpenWithOptions(dir, options)
+}
+
+// OpenDir discovers the repository holding dir and ignores GIT_DIR, so an
+// inherited environment can't point a release gate at another repository.
+func OpenDir(dir string) (*git.Repository, error) {
+	if dir == "" {
+		dir = "."
+	}
+	return git.PlainOpenWithOptions(dir, &git.PlainOpenOptions{DetectDotGit: true, EnableDotGitCommonDir: true})
 }
 
 // Commit resolves a revision to a commit, peeling an annotated tag if needed.

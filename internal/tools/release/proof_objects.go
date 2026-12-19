@@ -19,7 +19,7 @@ import (
 
 // Object reads bypass replace refs. Callers supply full IDs or HEAD.
 func releaseTree(dir, revision string) (string, error) {
-	repo, err := gitread.Open(dir)
+	repo, err := gitread.OpenDir(dir)
 	if err != nil {
 		return "", fmt.Errorf("resolve the release tree: %w", err)
 	}
@@ -37,7 +37,7 @@ func releaseTree(dir, revision string) (string, error) {
 }
 
 func proofBlob(dir, revision, path string) ([]byte, error) {
-	repo, err := gitread.Open(dir)
+	repo, err := gitread.OpenDir(dir)
 	if err != nil {
 		return nil, err
 	}
@@ -67,7 +67,7 @@ func proofBlob(dir, revision, path string) ([]byte, error) {
 }
 
 func proofTree(dir, tree string) ([]byte, error) {
-	repo, err := gitread.Open(dir)
+	repo, err := gitread.OpenDir(dir)
 	if err != nil {
 		return nil, err
 	}
@@ -84,7 +84,7 @@ func proofTree(dir, tree string) ([]byte, error) {
 }
 
 func proofHasOnlyParent(dir, revision, parent string) (bool, error) {
-	repo, err := gitread.Open(dir)
+	repo, err := gitread.OpenDir(dir)
 	if err != nil {
 		return false, err
 	}
@@ -98,7 +98,7 @@ func proofHasOnlyParent(dir, revision, parent string) (bool, error) {
 }
 
 func proofOnRemoteBranch(dir, revision string) (bool, error) {
-	repo, err := gitread.Open(dir)
+	repo, err := gitread.OpenDir(dir)
 	if err != nil {
 		return false, err
 	}
@@ -113,7 +113,7 @@ func proofOnRemoteBranch(dir, revision string) (bool, error) {
 }
 
 func proofAddsOnlyReceipts(dir, tag, proof string) (bool, error) {
-	repo, err := gitread.Open(dir)
+	repo, err := gitread.OpenDir(dir)
 	if err != nil {
 		return false, err
 	}

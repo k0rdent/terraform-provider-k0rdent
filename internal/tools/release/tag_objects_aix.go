@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
-	"os"
 	"os/exec"
 	"strings"
 
@@ -29,7 +28,7 @@ func (v tagValidation) runGit(cmd *exec.Cmd) (string, error) {
 		return "", err
 	}
 	cmd.Dir = v.dir
-	cmd.Env = append(os.Environ(), "LC_ALL=C")
+	cmd.Env = append(releaseCheckoutGitEnv(cmd.Environ()), "LC_ALL=C")
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
 	out, err := cmd.Output()

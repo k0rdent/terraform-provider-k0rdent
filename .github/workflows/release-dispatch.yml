@@ -377,7 +377,7 @@ jobs:
         working-directory: tagged
         run: |
           set -euo pipefail
-          cli="$GITHUB_WORKSPACE/.tools/cli/terraform-1.15.5/terraform"
+          cli="$GITHUB_WORKSPACE/.tools/cli/terraform-${{ matrix.terraform }}/terraform"
           TF_ACC=1 TF_ACC_TERRAFORM_PATH="$cli" go test -tags=testmatrix ./internal/acceptance/ -run '^TestAccCreateBeforeDestroy_UnchangedReplacementKeepsTheObject$' -v -count=1 2>&1 | tee "$RUNNER_TEMP/cbd-recovery-terraform.log"
       - id: upload
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
@@ -586,7 +586,6 @@ jobs:
           RELEASE_TAG: ${{ needs.validate-release-tag.outputs.tag }}
           TAG_COMMIT: ${{ needs.validate-release-tag.outputs.tag_commit }}
           REGISTRY_MANIFEST_SHA256: ${{ needs.validate-release-tag.outputs.registry_manifest_sha256 }}
-          GNUPGHOME: ${{ runner.temp }}/gnupg-public
           GPG_KEY_FINGERPRINT: ${{ secrets.TERRAFORM_PROVIDER_GPG_KEY_FINGERPRINT }}
         run: |
           set -euo pipefail
@@ -596,7 +595,8 @@ jobs:
           fi
           : "${TAG_COMMIT:?Missing validated tag commit}"
           : "${REGISTRY_MANIFEST_SHA256:?Missing tagged registry manifest digest}"
-          install -d -m 700 "$GNUPGHOME"
+          GNUPGHOME="$(mktemp -d "$RUNNER_TEMP/gnupg-public.XXXXXXXX")"
+          export GNUPGHOME
           gpg --batch --homedir "$GNUPGHOME" --import docs/signing-key.asc
           EXPECTED_VERSION="${RELEASE_TAG#v}" REQUIRE_SIGNATURE=true \
             "$RUNNER_TEMP/release-check" artifacts "$RUNNER_TEMP/approved/dist"
