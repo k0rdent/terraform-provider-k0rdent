@@ -8,6 +8,8 @@ import (
 	"strings"
 
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/cliout"
+
+	"github.com/k0rdent/terraform-provider-k0rdent/internal/execpath"
 )
 
 const goldenDir = "internal/acceptance/testdata/lifecycle/"
@@ -31,11 +33,15 @@ func run(dir string, args []string, stdout, stderr io.Writer) int {
 }
 
 func inspect(dir, revisions string, out, errOut *cliout.Writer) (int, error) {
-	list, err := git(dir, "rev-list", "--end-of-options", revisions)
+	// #nosec G204 G702 -- gitOutput pins the selected Git path to an absolute regular file and checks the operation. The requested revision set is a single operand after --end-of-options, with no pathspecs.
+	list, err := gitOutput(dir, exec.Command("git", "rev-list", "--end-of-options", revisions, "--"))
 	if err != nil {
 		return 2, err
 	}
-	commits := strings.Fields(list)
+	commits, err := execpath.GitObjectIDs(list)
+	if err != nil {
+		return 2, err
+	}
 	if len(commits) > 0 {
 		checkout, err := isPullRequestCheckoutMerge(dir, commits[0])
 		if err != nil {
@@ -76,9 +82,16 @@ func isPullRequestCheckoutMerge(dir, commit string) (bool, error) {
 }
 
 func commitParents(dir, commit string) ([]string, error) {
-	line, err := git(dir, "rev-list", "--parents", "-n", "1", commit)
-	_, parents, _ := strings.Cut(line, " ")
-	return strings.Fields(parents), err
+	// #nosec G204 G702 -- inspect checks each commit ID as full hex, and gitOutput checks the operation and pins the selected Git path to an absolute regular file. The parent listing flags are fixed.
+	line, err := gitOutput(dir, exec.Command("git", "rev-list", "--parents", "-n", "1", commit, "--"))
+	if err != nil {
+		return nil, err
+	}
+	ids, err := execpath.GitObjectIDs(line)
+	if err != nil || len(ids) == 0 || ids[0] != commit {
+		return nil, fmt.Errorf("git rev-list returned invalid parents for %s", commit)
+	}
+	return ids[1:], nil
 }
 
 func reportCommit(dir, commit string, out *cliout.Writer) (bool, error) {
@@ -86,14 +99,20 @@ func reportCommit(dir, commit string, out *cliout.Writer) (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	args := []string{"diff-tree", "--no-commit-id", "--name-only", "-r", "-z"}
+	args := []string{"diff-tree", "--no-commit-id", "--name-only", "--no-renames", "-r", "-z"}
 	switch len(parents) {
 	case 2:
-		merged, mergeErr := git(dir, "merge-tree", "--write-tree", "--no-messages", parents[0], parents[1])
-		if mergeErr != nil && strings.TrimSpace(merged) == "" {
+		// #nosec G204 -- commitParents checks both full hex parent IDs. Git is pinned and receives them after -- with fixed merge-tree flags.
+		merged, mergeErr := gitOutput(dir, exec.Command("git", "merge-tree", "--write-tree", "--no-messages", "--", parents[0], parents[1]))
+		treeLine, _, _ := strings.Cut(merged, "\n")
+		if treeLine == "" && mergeErr != nil {
 			return false, mergeErr
 		}
-		args = append(args, strings.Fields(merged)[0], commit)
+		tree, idErr := execpath.GitObjectID(treeLine)
+		if idErr != nil {
+			return false, idErr
+		}
+		args = append(args, tree, commit)
 	case 1:
 		args = append(args, commit)
 	case 0:
@@ -101,7 +120,8 @@ func reportCommit(dir, commit string, out *cliout.Writer) (bool, error) {
 	default:
 		args = append(args, "--cc", commit)
 	}
-	files, err := git(dir, args...)
+	// #nosec G204 -- reportCommit fixes the diff-tree flags and validates the full hex tree and commit IDs before using them. gitOutput pins the selected Git path to an absolute regular file.
+	files, err := gitOutput(dir, exec.Command("git", append(args, "--")...))
 	if err != nil {
 		return false, err
 	}
@@ -109,16 +129,17 @@ func reportCommit(dir, commit string, out *cliout.Writer) (bool, error) {
 	if len(goldens) == 0 || len(code) == 0 {
 		return false, nil
 	}
-	subject, err := git(dir, "log", "-1", "--format=%s", commit)
+	// #nosec G204 G702 -- inspect checks the full hex commit ID. gitOutput pins the selected Git path to an absolute regular file and the single revision operand follows --end-of-options.
+	subject, err := gitOutput(dir, exec.Command("git", "log", "-1", "--format=%s", "--end-of-options", commit, "--"))
 	if err != nil {
 		return false, err
 	}
 	out.Printf("  %s  %s\n", commit, strings.TrimSuffix(subject, "\n"))
 	for _, path := range goldens {
-		out.Printf("      golden: %s\n", path)
+		out.Printf("      golden: %q\n", path)
 	}
 	for _, path := range code {
-		out.Printf("      code:   %s\n", path)
+		out.Printf("      code:   %q\n", path)
 	}
 	return true, out.Err()
 }
@@ -135,8 +156,13 @@ func splitFiles(files string) (goldens, code []string) {
 	return goldens, code
 }
 
-func git(dir string, args ...string) (string, error) {
-	cmd := exec.Command("git", args...) //nolint:gosec // arguments never go through a shell
+func gitOutput(dir string, cmd *exec.Cmd) (string, error) {
+	if err := execpath.CheckGitOperation(cmd.Args[1:]); err != nil {
+		return "", err
+	}
+	if err := execpath.Pin(cmd); err != nil {
+		return "", err
+	}
 	cmd.Dir = dir
 	for _, entry := range os.Environ() {
 		name, _, _ := strings.Cut(entry, "=")
@@ -147,9 +173,9 @@ func git(dir string, args ...string) (string, error) {
 	data, err := cmd.Output()
 	if err != nil {
 		if exit, ok := err.(*exec.ExitError); ok {
-			return string(data), fmt.Errorf("git %s: %s", args[0], strings.TrimSpace(string(exit.Stderr)))
+			return string(data), fmt.Errorf("git %s: %s", cmd.Args[1], strings.TrimSpace(string(exit.Stderr)))
 		}
-		return string(data), fmt.Errorf("git %s: %w", args[0], err)
+		return string(data), fmt.Errorf("git %s: %w", cmd.Args[1], err)
 	}
 	return string(data), nil
 }

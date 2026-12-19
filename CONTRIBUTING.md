@@ -39,6 +39,8 @@ make testacc
 make demo
 ```
 
+Every new feature and bug fix must include automated tests.
+
 A pull request:
 
 - is approved by a maintainer other than its author
@@ -53,3 +55,19 @@ A pull request:
   example or a template
 - gives a new CI secret its own environment and job, as
   [SECURITY.md](SECURITY.md#secrets-in-ci) says
+
+CI rejects new lint and security findings and checks example and fixture
+formatting. New or edited Go functions may not newly exceed cyclomatic
+complexity 15. Handwritten provider Go files may have up to 500 code lines.
+Use `make measure` for a manual release comparison.
+
+Pull requests and pushes to main can restore Go caches in CI. Only main
+pushes save them. Release branch pushes and the release dispatcher's full
+CI run start with empty caches.
+
+CI runs `make install-cli` with either `TERRAFORM_VERSION` or `TOFU_VERSION`
+in the step's environment. The target checks the archive against the SHA-256
+in `ci/pinned-downloads.txt` before unpacking the binary in
+`.tools/cli/NAME-VERSION`. CI passes that directory to Make, which puts it first
+on PATH for its recipes. The release recovery jobs invoke the checked binary by
+absolute path from the tagged checkout.

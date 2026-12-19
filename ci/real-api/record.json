@@ -1,13 +1,13 @@
 {
-  "fake": "8cac42eaf1c52e92d3efcc9cbba04ccbda51c198",
-  "code": "8262c76bc9b50e25459985dcf40883ac4b34274b",
+  "fake": "46e574764b6a9ca9aa4222502c182911bfb6a152",
+  "code": "387cde939f43e05349b8b170770b131bcde72936",
   "hashing": 2,
   "lists": {
-    "code": "29f4f9aa4bf97c7cb075d14495eddfc144d84597",
-    "fake": "88cc033cda7608dc54b13e204918521bfb9c24ab"
+    "code": "00ea82cba5dc837e3d36d08b8511186dc2075d6f",
+    "fake": "d5e61c7a48bd5502dbcf3e68faf086cf866d78d3"
   },
-  "api_version": "v1.3.1-rc.4",
-  "terraform": "Terraform v1.17.1",
+  "api_version": "v1.3.2",
+  "terraform": "Terraform v1.17.3",
   "steps": {
     "fake drift": "PASS",
     "live": "PASS",
@@ -38,5 +38,5 @@
     "subnet-cidr",
     "no-hosts"
   ],
-  "ran": "2026-12-10T06:48:00Z"
+  "ran": "2026-12-19T21:50:41Z"
 }

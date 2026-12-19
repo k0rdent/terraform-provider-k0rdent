@@ -72,9 +72,19 @@ since the rendered line adds them.
 - Backticks around attribute names, values and type names in the message.
 - A `breaking-change` line says what a configuration has to change, and the
   migration goes in [`docs/public-compatibility.md`](../docs/public-compatibility.md).
-- A deprecation is a `note` that says what replaces the deprecated thing and
-  the version it's removed in, matching its `DeprecationMessage`. The
-  deprecation policy in `docs/public-compatibility.md` sets that version.
+- A deprecation is a `note` that says what replaces the deprecated element
+  and the version that removes it, matching its `DeprecationMessage`.
+  For an attribute or block, name its dotted path in backticks after the
+  surface prefix. Copy the note into the current **NOTES** section of
+  [`CHANGELOG.md`](../CHANGELOG.md) and run `make docs`.
+- Add the deprecation to **Current deprecations** in the compatibility guide.
+  Use the changelog surface prefix as its linked name. Append a dot and the
+  dotted path for an attribute or block, such as
+  `resource/k0rdent_project.settings.legacy`. Use the same name in the upgrade
+  guide heading and include before and after HCL and **State impact**.
+- Mark the element **Deprecated** on its page and include the removal
+  version. For an attribute or block, put its dotted path in backticks
+  immediately before the bold `Deprecated:` label on the same line.
 
 ## What CI checks on a pull request
 
@@ -124,3 +134,12 @@ make changelog VERSION=0.2.0 CHANGELOG_DATE=2026-10-20
 
 [`RELEASE.md`](../RELEASE.md) says how the rendered section goes into
 `CHANGELOG.md` when a release is cut.
+
+### Public pull request links
+
+Set `CHANGELOG_PR_MAP` to a text file outside this directory. Each line
+pairs an entry name without `.txt` with its verified public pull request
+number, separated by whitespace. For example, `123 456` links every block
+in `123.txt` to pull request 456. Include a row even if both numbers match.
+An undated preview leaves unmapped notes unlinked. A dated release requires
+one mapping per entry and rejects duplicate or unused rows.

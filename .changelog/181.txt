@@ -25,20 +25,9 @@ resource/k0rdent_instance_group: Show the import command at plan time when an ex
 ```release-note:bug
 resource/k0rdent_file_store: Show the import command when a planned create finds the configured ID in use
 ```
+
 ```release-note:bug
 resource/k0rdent_project: Show the import command when a planned create finds the configured ID in use
-```
-```release-note:bug
-resource/k0rdent_kubernetes_cluster: Say that only a `create_token` set before the first apply lets a retry recover without an import
-```
-```release-note:bug
-resource/k0rdent_network: Say that only a `create_token` set before the first apply lets a retry recover without an import
-```
-```release-note:bug
-resource/k0rdent_kubernetes_cluster: Keep a cluster that a `create_before_destroy` replacement adopts through a fixed `create_token`, and warn "The replacement adopted the same cluster". If the apply stops between the replacement's create and the old copy's delete, the next apply can still delete the cluster. That gap stays until a later release adds durable receipts
-```
-```release-note:bug
-resource/k0rdent_network: Keep a network that a `create_before_destroy` replacement adopts through a fixed `create_token`, and warn "The replacement adopted the same network". If the apply stops between the replacement's create and the old copy's delete, the next apply can still delete the network. That gap stays until a later release adds durable receipts
 ```
 
 ```release-note:bug

@@ -141,6 +141,8 @@ func releasePlatformName(entry ast.Expr) (string, error) {
 	return "", fmt.Errorf("releasePlatforms entry must name its platform as a string literal")
 }
 
+var crossBuildLoop = regexp.MustCompile(`(?m)^\t@for[ \t]+p[ \t]+in[ \t]+\$\(RELEASE_PLATFORMS\)[ \t]*;[ \t]*do[ \t]+\\$`)
+
 func releasePlatformProblems(goreleaser, makefile, artifacts string) []string {
 	want, err := goreleaserPlatforms(goreleaser)
 	if err != nil {
@@ -149,6 +151,10 @@ func releasePlatformProblems(goreleaser, makefile, artifacts string) []string {
 	var problems []string
 	if !strings.Contains(vulncheckRecipe(makefile), "\n\tfor p in $(RELEASE_PLATFORMS); do \\") {
 		problems = append(problems, "make vulncheck doesn't loop over RELEASE_PLATFORMS")
+	}
+	crossBuild := sectionAfter(makefile, regexp.MustCompile(`^cross-build:`), regexp.MustCompile(`^[^\t]`))
+	if !crossBuildLoop.MatchString(crossBuild) {
+		problems = append(problems, "make cross-build doesn't loop over RELEASE_PLATFORMS")
 	}
 	for _, c := range []struct {
 		where string
@@ -175,7 +181,7 @@ func readReleasePlatformFiles(t *testing.T) (goreleaser, makefile, artifacts str
 	root := repoRoot(t)
 	var texts [3]string
 	for i, f := range []string{".goreleaser.yaml", "Makefile", filepath.Join("internal", "tools", "release", "artifacts.go")} {
-		raw, err := os.ReadFile(filepath.Join(root, f)) //nolint:gosec // a file of this repository
+		raw, err := os.ReadFile(filepath.Join(root, f))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -252,6 +258,23 @@ func TestReleasePlatformsAgree(t *testing.T) {
 	}
 }
 
+func TestCrossBuildWhitespace(t *testing.T) {
+	t.Parallel()
+	goreleaser, makefile, artifacts := readReleasePlatformFiles(t)
+	for _, tc := range []struct{ name, old, new string }{
+		{"between loop words", "@for p in $(RELEASE_PLATFORMS)", "@for p  in $(RELEASE_PLATFORMS)"},
+		{"before semicolon", "@for p in $(RELEASE_PLATFORMS); do", "@for p in $(RELEASE_PLATFORMS) ; do"},
+		{"after semicolon", "@for p in $(RELEASE_PLATFORMS); do", "@for p in $(RELEASE_PLATFORMS);do"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			edited := strings.Replace(makefile, tc.old, tc.new, 1)
+			if problems := releasePlatformProblems(goreleaser, edited, artifacts); len(problems) > 0 {
+				t.Fatalf("a valid cross-build loop with shell whitespace was refused: %q", problems)
+			}
+		})
+	}
+}
+
 // Each drift still fails, one file at a time.
 func TestReleasePlatformsRefuse(t *testing.T) {
 	t.Parallel()
@@ -274,6 +297,10 @@ func TestReleasePlatformsRefuse(t *testing.T) {
 			func(t *testing.T) string {
 				return replace(t, makefile, " windows/amd64", " windows/amd64 windows/arm64")
 			}, nil, "the Makefile's RELEASE_PLATFORMS"},
+		{"a cross-build loop that skips the release platforms", nil,
+			func(t *testing.T) string {
+				return replace(t, makefile, "\t@for p in $(RELEASE_PLATFORMS)", "\t@for p in linux/amd64")
+			}, nil, "make cross-build doesn't loop over RELEASE_PLATFORMS"},
 		{"a vulncheck loop that skips the release platforms", nil,
 			func(t *testing.T) string {
 				return replace(t, makefile, "\n\tfor p in $(RELEASE_PLATFORMS)", "\n\tfor p in linux/amd64")

@@ -1,0 +1,15 @@
+#!/usr/bin/env bash
+printf '%s\n' "$*" >> "$GH_LOG"
+case "$1 $2" in
+  "api repos/o/r/issues?"*) data="$ISSUES" ;;
+  "api repos/o/r/actions/runs/1/jobs") data='{"jobs":[{"name":"demo","conclusion":"failure","steps":[{"name":"run","conclusion":"failure"}]}]}' ;;
+  "issue view") data='{"body":"<!-- failing: demo: run -->"}' ;;
+  "issue create" | "issue edit" | "issue comment" | "issue close") exit 0 ;;
+  *) echo "fake gh: no answer for: $*" >&2; exit 1 ;;
+esac
+filter=""
+while [ "$#" -gt 0 ]; do
+  if [ "$1" = "--jq" ]; then filter="$2"; fi
+  shift
+done
+if [ -n "$filter" ]; then jq -r "$filter" <<<"$data"; else printf '%s\n' "$data"; fi
