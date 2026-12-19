@@ -46,3 +46,10 @@ type createSettlement struct {
 	outcome verdict
 	failure error
 }
+
+func (o scopedOps[M, B]) importIDFormat(target clusterTarget) string {
+	if o.parent != "" {
+		return nestedScopedImportID(target, "<"+o.parent+">")("<id>")
+	}
+	return scopedImportID(target)("<id>")
+}

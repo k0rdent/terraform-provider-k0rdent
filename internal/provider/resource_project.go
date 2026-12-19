@@ -269,6 +269,7 @@ func projectStateFrom(p k0rdent.Project, prior projectModel) projectModel {
 func (r *projectResource) projectPermit(ctx context.Context, state projectModel, private privateState, editing bool) context.Context {
 	org, id := state.OrganizationID.ValueString(), state.ID.ValueString()
 	p := heldPin(ctx, private, clusterTarget{project: id}, id, "")
+	p.importID = org + "/<id>"
 	return withPermit(ctx, func(ctx context.Context) error {
 		return verifyLive(ctx, p, r.reader(org, id), func(row k0rdent.Project) error {
 			status, _ := projectStates.state(row)
