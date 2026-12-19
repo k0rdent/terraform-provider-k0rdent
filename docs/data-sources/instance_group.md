@@ -93,4 +93,4 @@ Read-Only:
 ## Related
 
 - [`k0rdent_instance_group`](../resources/instance_group.md) resource: manages one.
-- [`k0rdent_instances`](../data-sources/instances.md) data source: lists the hosts the group holds.
+- [`k0rdent_instances`](instances.md) data source: lists the hosts the group holds.

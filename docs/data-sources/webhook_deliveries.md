@@ -77,4 +77,4 @@ Read-Only:
 ## Related
 
 - [`k0rdent_webhook_subscription`](../resources/webhook_subscription.md) resource: manages the subscription whose deliveries this reads.
-- [`k0rdent_webhook_subscription`](../data-sources/webhook_subscription.md) data source: reads the endpoint's rolled-up delivery health.
+- [`k0rdent_webhook_subscription`](webhook_subscription.md) data source: reads the endpoint's rolled-up delivery health.

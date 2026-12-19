@@ -1,9 +1,16 @@
+---
+page_title: "Checking the API with curl"
+subcategory: "Walkthroughs"
+description: |-
+  Check the cluster lifecycle directly with curl.
+---
+
 # Checking the API with curl
 
-Creates a cluster, checks its nodes, and deletes it, with only `curl` and
-`jq`. If this works, the API can do what
-[the hardware walkthrough](walkthrough-hardware.md) needs. If it fails, the
-problem is the platform, not the provider.
+Use `curl` and `jq` to create a cluster and delete it. Use `kubectl` to
+check its nodes. This exercises the cluster lifecycle used in the
+[hardware walkthrough](walkthrough-hardware.md). If a request fails, check its
+status, the project and your credentials before retrying it from Terraform.
 
 Run it when a platform is new or has changed, before a demo, and when a
 provider run fails.
@@ -36,14 +43,14 @@ The block also defines four helpers:
 | `events` | Shows what the platform logged for the current operation |
 
 ```sh
-export K0RDENT_ENDPOINT=https://<the gateway's host>
-export K0RDENT_CLIENT_ID=<the service account's client id>
+export K0RDENT_ENDPOINT="https://<the gateway's host>"
+export K0RDENT_CLIENT_ID="<the service account's client id>"
 printf 'client secret: ' >&2
 read -rs K0RDENT_CLIENT_SECRET && export K0RDENT_CLIENT_SECRET && echo >&2
 
-REGION=<region id>
-PROJECT=<a project id>
-CLUSTER_TYPE=<a cluster type id>
+REGION="<region id>"
+PROJECT="<a project id>"
+CLUSTER_TYPE="<a cluster type id>"
 NAME=curl-walkthrough
 
 T="$K0RDENT_ENDPOINT/v1/regions/$REGION/compute/cluster-types/$CLUSTER_TYPE"

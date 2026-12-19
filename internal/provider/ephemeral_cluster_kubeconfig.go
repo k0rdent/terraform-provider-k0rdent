@@ -51,7 +51,7 @@ func (e *clusterKubeconfigEphemeral) Metadata(_ context.Context, _ ephemeral.Met
 func (e *clusterKubeconfigEphemeral) Schema(ctx context.Context, _ ephemeral.SchemaRequest, resp *ephemeral.SchemaResponse) {
 	resp.Schema = schema.Schema{
 		MarkdownDescription: "A kubeconfig for a cluster, fetched for the length of the run and never written to state.\n\n" +
-			"For " +
+			"See [the kubeconfig migration](../guides/compatibility.md#kubeconfig-metadata) if you use the data source today.\n\nFor " +
 			"a cluster created in the same apply, pass `cluster_id = <cluster>.state != null ? <cluster>.id " +
 			": null`. Terraform opens an ephemeral resource at plan time when its arguments are known, even " +
 			"with `depends_on`. The cluster's `id` comes from configuration. A plain `.id` reference can " +

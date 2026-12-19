@@ -69,4 +69,4 @@ Read-Only:
 ## Related
 
 - [`k0rdent_project`](../resources/project.md) resource: manages the project the quota applies to.
-- [`k0rdent_tenant_quota`](../data-sources/tenant_quota.md) data source: reports the organization's own limits.
+- [`k0rdent_tenant_quota`](tenant_quota.md) data source: reports the organization's own limits.

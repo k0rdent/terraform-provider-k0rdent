@@ -59,6 +59,6 @@ Read-Only:
 
 ## Related
 
-- [`k0rdent_cluster_type`](../data-sources/cluster_type.md) data source: reads one by id.
+- [`k0rdent_cluster_type`](cluster_type.md) data source: reads one by id.
 - [`k0rdent_kubernetes_cluster`](../resources/kubernetes_cluster.md) resource: takes a ClusterType's `self_link` in `cluster_type`.
 - [`k0rdent_instance_group`](../resources/instance_group.md) resource: takes a ClusterType's `self_link` in `cluster_type`.

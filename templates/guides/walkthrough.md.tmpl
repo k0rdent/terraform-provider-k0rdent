@@ -1,17 +1,28 @@
+---
+page_title: "Walkthrough on your laptop"
+subcategory: "Walkthroughs"
+description: |-
+  Create and remove a simulated cluster on your laptop.
+---
+
 # Walkthrough on your laptop
 
-Takes the provider from nothing to a cluster and back, against a local fake
-API. You need only this repository: no account, no VPN, no credential.
+Takes the provider from nothing to a cluster and back, against a local fake API. It uses a provider and fake API built from source.
+An account, VPN and platform credential are unnecessary. The
+[example configuration](#example-files) is included below.
 
 For a real platform, use [the hardware walkthrough](walkthrough-hardware.md)
-instead.
+instead. Use the [local demo commands](local-demo.md) to run the fake and the
+sample lifecycle with `make demo`.
 
 The result is `terraform output scorecard`: one row per feature, filled in by
 the run.
 
 ## What you need
 
-Go 1.26.12 or newer, `terraform` or `tofu`, `curl` and `lsof`. Check with:
+Go 1.26.12 or newer, `terraform` or `tofu`, `curl` and `lsof`.
+Get the source with the [source build steps](build-from-source.md#build-it).
+Check prerequisites from the source directory with:
 
 ```sh
 go run ./internal/tools/doctor
@@ -90,9 +101,9 @@ k0rdent_fake_up
 | --- | --- |
 | `Unable to open CLI configuration file`, then `Inconsistent dependency lock file` | The build is gone, or your shell points at an old one. Run `k0rdent_fake_up` |
 | `port 18901 is held by ..., not a fake` | Stop that process, or change `PORT` in the block |
-| A plan wants to recreate everything | Restarting the fake forgets its objects. Run `rm -f examples/live/terraform.tfstate*` to start clean |
+| A plan wants to recreate everything | Restarting the fake forgets its objects. From the demo directory, run `rm -f terraform.tfstate*` to start clean |
 
-## 2. Say what to build, and where
+## 2. Set the variables
 
 The run's settings go in `TF_VAR_` variables:
 
@@ -162,3 +173,16 @@ A project the run created goes last.
   walkthrough lists what each part needs on a real platform.
 - Run the same steps on real hardware with
   [the hardware walkthrough](walkthrough-hardware.md).
+
+## Example files
+
+Save each block at the path shown, relative to your working directory.
+
+### `examples/live/main.tf`
+
+{{ tffile "examples/live/main.tf" }}
+
+
+### `examples/live/storage/main.tf`
+
+{{ tffile "examples/live/storage/main.tf" }}

@@ -4,7 +4,7 @@ Signed releases are built only by a workflow that runs from protected `main`
 and waits for a second maintainer. This page lists the controls and what each
 one stops. [RELEASE.md](../RELEASE.md) has the steps and the commands that
 check each setting. Publishing to the registries is in
-[distribution](distribution.md).
+[distribution](guides/distribution.md).
 
 ## Repository settings
 
@@ -146,7 +146,7 @@ separate public-only keyring and verifies the signatures there.
 ## The API client
 
 The release builds the client generated in `internal/k0rdent`, from the
-pinned API contract in the [support matrix](support-matrix.md). It's
+pinned API contract in the [support matrix](guides/support-matrix.md). It's
 committed, so rebuilding a tag uses the same client. To upgrade it:
 
 1. Regenerate it with `make client-sync`, as `internal/k0rdent/README.md`

@@ -20,7 +20,7 @@ type gitOptions struct {
 var gitOperations = map[string]gitOptions{
 	"add":          {short: "A"},
 	"archive":      {},
-	"cat-file":     {flags: []string{"--batch", "--batch-check"}},
+	"cat-file":     {},
 	"check-ignore": {},
 	"diff": {
 		flags:  []string{"--cached", "--no-ext-diff", "--name-only", "--name-status", "--no-renames"},

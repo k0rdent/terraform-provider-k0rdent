@@ -87,7 +87,7 @@ Read-Only:
 
 ## Related
 
-- [`k0rdent_cluster_types`](../data-sources/cluster_types.md) data source: lists every one.
+- [`k0rdent_cluster_types`](cluster_types.md) data source: lists every one.
 - [`k0rdent_kubernetes_cluster`](../resources/kubernetes_cluster.md) resource: takes the ClusterType's `self_link` in `cluster_type`.
 - [`k0rdent_instance_group`](../resources/instance_group.md) resource: takes the ClusterType's `self_link` in `cluster_type`.
-- [`k0rdent_cluster_type_versions`](../data-sources/cluster_type_versions.md) data source: lists every version of it.
+- [`k0rdent_cluster_type_versions`](cluster_type_versions.md) data source: lists every version of it.

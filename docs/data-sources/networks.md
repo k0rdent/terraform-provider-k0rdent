@@ -87,6 +87,6 @@ Read-Only:
 
 ## Related
 
-- [`k0rdent_network`](../data-sources/network.md) data source: reads one by id.
+- [`k0rdent_network`](network.md) data source: reads one by id.
 - [`k0rdent_subnet`](../resources/subnet.md) resource: allocates a CIDR inside a network.
 - [`k0rdent_kubernetes_cluster`](../resources/kubernetes_cluster.md) resource: creates networks of its own, which carry a `cluster_id`.

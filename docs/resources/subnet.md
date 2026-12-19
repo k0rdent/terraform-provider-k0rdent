@@ -136,7 +136,7 @@ resource "k0rdent_subnet" "example" {
 
 - [`k0rdent_subnet`](../data-sources/subnet.md) data source: reads one this configuration doesn't manage.
 - [`k0rdent_subnet`](../list-resources/subnet.md) list resource: finds every one, for `terraform query` to adopt.
-- [`k0rdent_network`](../resources/network.md) resource: the network the subnet is allocated in.
+- [`k0rdent_network`](network.md) resource: the network the subnet is allocated in.
 - [`k0rdent_address_pools`](../data-sources/address_pools.md) data source: lists the pools whose `self_link` `address_pool` takes.
 
 ## Import

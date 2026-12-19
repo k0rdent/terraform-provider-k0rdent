@@ -18,6 +18,9 @@ import (
 	"github.com/zclconf/go-cty/cty/function/stdlib"
 
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/provider"
+	"github.com/k0rdent/terraform-provider-k0rdent/internal/provider/schemaprose"
+	"github.com/k0rdent/terraform-provider-k0rdent/internal/testutil"
+	"github.com/k0rdent/terraform-provider-k0rdent/internal/tools/schemadocs"
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/walkthrough"
 )
 
@@ -25,8 +28,13 @@ import (
 // that names the contract the client is generated from goes stale when the
 // client is regenerated against a different release.
 
-// contractRelease is a k0rdent API release tag as a page names one.
-var contractRelease = regexp.MustCompile(`\bv\d+\.\d+\.\d+-[a-z]+\.\d+\b|\bv1\.\d+\.\d+\b`)
+// The support matrix can name both the build contract and deployment releases.
+const releaseSuffix = `(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?`
+
+var generatedContract = regexp.MustCompile(`generated from (?:API )?(v\d+\.\d+\.\d+` + releaseSuffix + `)\b`)
+var apiReleaseTag = regexp.MustCompile(`\bv1\.\d+\.\d+` + releaseSuffix + `\b|\bv\d+\.\d+\.\d+-[a-z]+\.\d+\b`)
+
+var supportedAPIReleases = []string{"v1.3.1"}
 
 // clientVersion is a client version a page names in prose, from when the
 // client was a separate module pinned by version.
@@ -37,17 +45,20 @@ var clientVersion = regexp.MustCompile(`client version\W+(v\d+\.\d+\.\d+(?:-[0-9
 var clientCommit = regexp.MustCompile(`client commit\W+([0-9a-f]{40})\b`)
 
 // clientContractIsNamed asserts that the page at doc names release, the
-// contract the client in internal/k0rdent is generated from, and no other
-// contract. No page under docs/ may name a client version or a client commit:
+// contract the client in internal/k0rdent is generated from. No page under docs/ may name a client version or a client commit:
 // the client is generated in this repository, so either is stale. A
 // regenerate from a newer contract that leaves the prose on the old one fails
 // here.
 func clientContractIsNamed(root, doc, release string) error {
-	page, err := os.ReadFile(filepath.Join(root, doc)) //nolint:gosec // a path inside this repository
+	page, err := os.ReadFile(filepath.Join(root, doc))
 	if err != nil {
 		return fmt.Errorf("read %s: %w", doc, err)
 	}
-	if problems := proseMatchesTheContract(root, doc, string(page), release); len(problems) > 0 {
+	target, err := os.ReadFile(filepath.Join(root, "ci", "real-api", "api-version"))
+	if err != nil {
+		return fmt.Errorf("read the API deployment target: %w", err)
+	}
+	if problems := proseMatchesTheContract(root, doc, string(page), release, strings.TrimSpace(string(target))); len(problems) > 0 {
 		return fmt.Errorf("%s", strings.Join(problems, "; "))
 	}
 	return nil
@@ -57,7 +68,7 @@ func clientContractIsNamed(root, doc, release string) error {
 // records the client's spec was cut from.
 func clientContract(t *testing.T, root string) string {
 	t.Helper()
-	raw, err := os.ReadFile(filepath.Join(root, "internal", "k0rdent", "spec", "SOURCE.json")) //nolint:gosec // a path inside this repository
+	raw, err := os.ReadFile(filepath.Join(root, "internal", "k0rdent", "spec", "SOURCE.json"))
 	if err != nil {
 		t.Fatalf("read the client's source record: %v", err)
 	}
@@ -73,36 +84,56 @@ func clientContract(t *testing.T, root string) string {
 }
 
 // proseMatchesTheContract lists what in the docs disagrees with release.
-func proseMatchesTheContract(root, doc, page, release string) []string {
+func proseMatchesTheContract(root, doc, page, release, target string) []string {
 	var problems []string
-	if !strings.Contains(page, release) {
+	contracts := generatedContract.FindAllStringSubmatch(page, -1)
+	if len(contracts) == 0 {
 		problems = append(problems, fmt.Sprintf("%s doesn't name %s, the contract the client is generated from", doc, release))
 	}
-	for _, named := range contractRelease.FindAllString(page, -1) {
-		if named != release {
+	for _, match := range contracts {
+		if named := match[1]; named != release {
 			problems = append(problems, fmt.Sprintf("%s names contract %s, and the client is generated from %s",
 				doc, named, release))
 		}
 	}
-	pages, err := filepath.Glob(filepath.Join(root, "docs", "*.md"))
+	for _, named := range apiReleaseTag.FindAllString(page, -1) {
+		if named != release && named != target && !slices.Contains(supportedAPIReleases, named) {
+			problems = append(problems, fmt.Sprintf("%s names unlisted API release %s", doc, named))
+		}
+	}
+	pages, err := rootMarkdownPages(root)
 	if err != nil {
 		return append(problems, err.Error())
 	}
 	for _, path := range pages {
-		raw, err := os.ReadFile(path) //nolint:gosec // a path inside this repository
+		raw, err := os.ReadFile(filepath.Join(root, path))
 		if err != nil {
 			return append(problems, err.Error())
 		}
 		for _, m := range clientVersion.FindAllStringSubmatch(string(raw), -1) {
-			problems = append(problems, fmt.Sprintf("docs/%s names client version %s, and the client is generated "+
-				"in internal/k0rdent", filepath.Base(path), m[1]))
+			problems = append(problems, fmt.Sprintf("%s names client version %s, and the client is generated "+
+				"in internal/k0rdent", path, m[1]))
 		}
 		for _, m := range clientCommit.FindAllStringSubmatch(string(raw), -1) {
-			problems = append(problems, fmt.Sprintf("docs/%s names client commit %s, and the client is generated "+
-				"in internal/k0rdent", filepath.Base(path), m[1]))
+			problems = append(problems, fmt.Sprintf("%s names client commit %s, and the client is generated "+
+				"in internal/k0rdent", path, m[1]))
 		}
 	}
 	return problems
+}
+
+func rootMarkdownPages(root string) ([]string, error) {
+	var pages []string
+	for _, pattern := range []string{"docs/*.md", "docs/guides/*.md"} {
+		matches, err := filepath.Glob(filepath.Join(root, pattern))
+		if err != nil {
+			return nil, err
+		}
+		for _, match := range matches {
+			pages = append(pages, strings.TrimPrefix(match, root+string(filepath.Separator)))
+		}
+	}
+	return pages, nil
 }
 
 func TestTheClientContractIsNamed(t *testing.T) {
@@ -112,25 +143,29 @@ func TestTheClientContractIsNamed(t *testing.T) {
 		want  string
 	}{
 		{"named", map[string]string{
-			"docs/support-matrix.md": "the client in internal/k0rdent, generated from v1.3.0-dev.4",
+			"docs/guides/support-matrix.md": "the client in internal/k0rdent, generated from v1.3.0-dev.4. Deployments can use v1.3.2 or v1.3.1.",
 		}, ""},
 		{"a page naming an older contract", map[string]string{
-			"docs/support-matrix.md": "v1.3.0-dev.4, then **v1.3.0-dev.3**",
-		}, "docs/support-matrix.md names contract v1.3.0-dev.3, and the client is generated from v1.3.0-dev.4"},
+			"docs/guides/support-matrix.md": "the client is generated from v1.3.0-dev.3. Deployments can use v1.3.0-dev.4.",
+		}, "docs/guides/support-matrix.md names contract v1.3.0-dev.3, and the client is generated from v1.3.0-dev.4"},
+		{"a page naming a stale deployment release", map[string]string{
+			"docs/guides/support-matrix.md": "generated from v1.3.0-dev.4. Deployments can use v1.2.9.",
+		}, "docs/guides/support-matrix.md names unlisted API release v1.2.9"},
 		{"a page naming no contract", map[string]string{
-			"docs/support-matrix.md": "the client",
-		}, "docs/support-matrix.md doesn't name v1.3.0-dev.4"},
+			"docs/guides/support-matrix.md": "the client",
+		}, "docs/guides/support-matrix.md doesn't name v1.3.0-dev.4"},
 		{"another page still naming a client version", map[string]string{
-			"docs/support-matrix.md":  "generated from v1.3.0-dev.4",
-			"docs/release-signing.md": "builds against the client version\n`v0.1.0`, from",
+			"docs/guides/support-matrix.md": "generated from v1.3.0-dev.4",
+			"docs/release-signing.md":       "builds against the client version\n`v0.1.0`, from",
 		}, "docs/release-signing.md names client version v0.1.0"},
 		{"a page still naming a client commit", map[string]string{
-			"docs/support-matrix.md":  "generated from v1.3.0-dev.4",
-			"docs/release-signing.md": "the pinned client commit `8bca31ed9bba55263b3e57b654ec7aa3f940fd00`",
+			"docs/guides/support-matrix.md": "generated from v1.3.0-dev.4",
+			"docs/release-signing.md":       "the pinned client commit `8bca31ed9bba55263b3e57b654ec7aa3f940fd00`",
 		}, "docs/release-signing.md names client commit 8bca31ed9bba55263b3e57b654ec7aa3f940fd00"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			err := clientContractIsNamed(writeTree(t, tc.files), "docs/support-matrix.md", "v1.3.0-dev.4")
+			tc.files["ci/real-api/api-version"] = "v1.3.2\n"
+			err := clientContractIsNamed(writeTree(t, tc.files), "docs/guides/support-matrix.md", "v1.3.0-dev.4")
 			switch {
 			case tc.want == "" && err != nil:
 				t.Fatalf("refused: %v", err)
@@ -144,7 +179,7 @@ func TestTheClientContractIsNamed(t *testing.T) {
 // The real files.
 func TestTheRepositorysClientIsDocumented(t *testing.T) {
 	root := repoRoot(t)
-	if err := clientContractIsNamed(root, "docs/support-matrix.md", clientContract(t, root)); err != nil {
+	if err := clientContractIsNamed(root, "docs/guides/support-matrix.md", clientContract(t, root)); err != nil {
 		t.Error(err)
 	}
 }
@@ -166,6 +201,11 @@ func TestSDKReadmeQuickStart(t *testing.T) {
 	path, _, found := strings.Cut(link, ")")
 	if !found {
 		t.Fatal("the SDK README quick start must link to its runnable example")
+	}
+	// Go also exits successfully when the selected package has no examples.
+	pkg := filepath.ToSlash(filepath.Join("internal", "k0rdent", filepath.Dir(path)))
+	if !strings.Contains(string(readme), "go test ./"+pkg+" ") {
+		t.Errorf("the SDK walkthrough must run the examples in ./%s", pkg)
 	}
 	source, err := root.ReadFile(path)
 	if err != nil {
@@ -189,7 +229,7 @@ func TestSDKReadmeQuickStart(t *testing.T) {
 
 func requirePageText(t *testing.T, root, name string, wanted ...string) string {
 	t.Helper()
-	raw, err := os.ReadFile(filepath.Join(root, name)) //nolint:gosec // a path inside this repository
+	raw, err := os.ReadFile(filepath.Join(root, name))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -204,7 +244,7 @@ func requirePageText(t *testing.T, root, name string, wanted ...string) string {
 
 func repoHCL(t *testing.T, root, name string) *hclsyntax.Body {
 	t.Helper()
-	raw, err := os.ReadFile(filepath.Join(root, name)) //nolint:gosec // a path inside this repository
+	raw, err := os.ReadFile(filepath.Join(root, name))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -249,8 +289,8 @@ func TestDoctorGuideDoesNotAssignMakeExitStatuses(t *testing.T) {
 }
 
 func TestPerformanceFiguresNameTheirHistoricalRevision(t *testing.T) {
-	requirePageText(t, repoRoot(t), "docs/performance.md", "restored target and nightly run", "da0afb34", "current regression check",
-		"historical `da0afb34` measurements", "Local fake (3ms a request)", "same historical baseline", "not a measurement of the current build")
+	requirePageText(t, repoRoot(t), "docs/guides/performance.md", "restored target and nightly run", "an earlier run of `make bench`", "current regression check",
+		"these historical measurements", "Local fake (3ms a request)", "same historical baseline", "not a measurement of the current build")
 }
 
 func TestReleaseGuidesDocumentDispatchAndCommandExitStatuses(t *testing.T) {
@@ -269,7 +309,10 @@ func TestReleaseGuidesDocumentDispatchAndCommandExitStatuses(t *testing.T) {
 
 func TestDataSourceExamplesDescribeTheirValues(t *testing.T) {
 	root := repoRoot(t)
-	for _, name := range []string{"kubernetes_cluster", "networks", "share_types", "subnet", "project_quota"} {
+	for _, name := range []string{
+		"kubernetes_cluster", "networks", "share_types", "subnet", "project_quota",
+		"cluster_type", "cluster_type_versions", "cluster_type_version", "instances",
+	} {
 		source := requirePageText(t, root, "examples/data-sources/k0rdent_"+name+"/data-source.tf")
 		page := requirePageText(t, root, "docs/data-sources/"+name+".md")
 		if !strings.Contains(page, "```terraform\n"+source+"```") {
@@ -391,7 +434,7 @@ func TestVLANDocsAllowTheReturnedAutoSetting(t *testing.T) {
 		"examples/data-sources/k0rdent_network/data-source.tf": "Resolved VLAN ID",
 		"docs/data-sources/network.md":                         "Resolved VLAN ID",
 	} {
-		raw, err := os.ReadFile(filepath.Join(root, name)) //nolint:gosec // a path inside this repository
+		raw, err := os.ReadFile(filepath.Join(root, name))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -450,7 +493,7 @@ func TestProjectDestroyDocsRequireRegionAndGraphEdges(t *testing.T) {
 	root := repoRoot(t)
 	requirePageText(t, root, "docs/public-compatibility.md", "resource references or `depends_on`", "graph dependencies",
 		"checks every region that can hold projects", "instead of using the",
-		"`delete_nonempty_projects = true`", "allows deletion after the checks")
+		"`delete_nonempty_projects = true`", "allows the provider to submit deletion")
 	requirePageText(t, root, "docs/resources/project.md",
 		"warns when it cannot list the project's holdings", "names any remaining objects it finds")
 	requirePageText(t, root, "docs/index.md", "references or `depends_on`")
@@ -511,7 +554,7 @@ func TestProjectDestroyOrderNeedsAGraphEdge(t *testing.T) {
 }
 
 func TestDemoGuideDocumentsDisposableDirectory(t *testing.T) {
-	page := requirePageText(t, repoRoot(t), "docs/local-demo.md", "disposable", "Before any cleanup")
+	page := requirePageText(t, repoRoot(t), "docs/guides/local-demo.md", "disposable", "Before any cleanup")
 	for _, name := range []string{".terraform", ".terraform.lock.hcl", "terraform.tfstate", "terraform.tfstate.backup"} {
 		if !strings.Contains(page, "`"+name+"`") {
 			t.Errorf("the cleanup list doesn't name %s", name)
@@ -519,9 +562,57 @@ func TestDemoGuideDocumentsDisposableDirectory(t *testing.T) {
 	}
 }
 
+func TestTheAdoptOnlyGuideUsesTheTestedModule(t *testing.T) {
+	t.Parallel()
+	root := repoRoot(t)
+	doc, err := os.ReadFile(filepath.Join(root, "docs", "guides", "import.md"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(doc), "```hcl\n"+testutil.AdoptOnlyModule()+"```") {
+		t.Fatal("the guide's adopt-only HCL differs from the module the acceptance tests execute")
+	}
+	move := testutil.AdoptOnlyMovedBlock(provider.ResourceName("kubernetes_cluster"), "ml-training")
+	if !strings.Contains(string(doc), strings.TrimSpace(move)) {
+		t.Fatal("the guide's moved block differs from the block the acceptance tests execute")
+	}
+	for page, promises := range map[string][]string{
+		"guides/import.md": {
+			"Each create token must belong to exactly one state",
+			"both states can delete the cluster",
+			"A create kept after a timeout or unconfirmed read can fail later.",
+			"While evidence is pending, a normal `on_failed = \"wait\"` plan schedules an in-place update",
+			"Once recorded, the next normal plan can immediately propose replacement only if the original non-cancelled execution, UID, operation completion time and `failed` state still match.",
+			"A readback that answers no UID warns and records no failure",
+			"If the final read returns another UID, the create returns the identity error under any `on_create_timeout`",
+		},
+		"resources/kubernetes_cluster.md": {
+			"operation completion time", "Missing execution ID or completion time",
+			"Terraform's own `-replace` and taint-driven replacement are outside that guard",
+			"A create kept after a timeout or unconfirmed read can fail later.",
+			"While evidence is pending, a normal `on_failed = \"wait\"` plan schedules an in-place update",
+			"Once recorded, the next normal plan can immediately propose replacement only if the original non-cancelled execution, UID, operation completion time and `failed` state still match.",
+			"A final 404 clears the row with or without a durable token.",
+			"With `adopt_only`, use an import block for this cluster.",
+			"Without a durable token, the rejected readback keeps the verified UID and Terraform marks the row tainted.",
+		},
+	} {
+		raw, err := os.ReadFile(filepath.Join(root, "docs", filepath.FromSlash(page)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		text := strings.Join(strings.Fields(string(raw)), " ")
+		for _, promise := range promises {
+			if !strings.Contains(text, promise) {
+				t.Errorf("%s doesn't say %q", page, promise)
+			}
+		}
+	}
+}
+
 func TestAPIWalkthroughPaths(t *testing.T) {
 	t.Parallel()
-	page, err := os.ReadFile(filepath.Join(repoRoot(t), "docs", "walkthrough-api.md"))
+	page, err := os.ReadFile(filepath.Join(repoRoot(t), "docs", "guides", "walkthrough-api.md"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -543,7 +634,7 @@ func TestAPIWalkthroughPaths(t *testing.T) {
 		"8 of them": func(s string) string { return strings.Replace(s, "```sh\n", "```text\n", 1) },
 		"step 1 no longer says \"export": func(s string) string {
 			name := provider.EnvVar("ENDPOINT")
-			return strings.Replace(s, "export "+name+"=https://<the gateway's host>", "unset "+name, 1)
+			return strings.Replace(s, "export "+name+`="https://<the gateway's host>"`, "unset "+name, 1)
 		},
 		"no longer says": func(s string) string { return strings.Replace(s, "<region id>", "<a region>", 1) },
 		"no longer reads the": func(s string) string {
@@ -560,7 +651,7 @@ func TestAPIWalkthroughPaths(t *testing.T) {
 func TestWalkthroughPageMatchesExamples(t *testing.T) {
 	t.Parallel()
 	root := repoRoot(t)
-	page, err := os.ReadFile(filepath.Join(root, "docs", "walkthrough-hardware.md"))
+	page, err := os.ReadFile(filepath.Join(root, "docs", "guides", "walkthrough-hardware.md"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -575,8 +666,336 @@ func TestWalkthroughPageMatchesExamples(t *testing.T) {
 	// terraform.tfvars ships empty, so nobody applies someone else's ids, and the plan refuses until it's filled in.
 	shipsValue := regexp.MustCompile(`(?m)^(prefix|region|project|organization|cluster_type|allowed_cidrs?|webhook_url) += +\[? *"[^"]`)
 	for _, d := range []string{"cluster", "cluster-own-project", "nodes", "network", "full"} {
-		if body, err := os.ReadFile(filepath.Join(root, "examples", "walkthrough", d, "terraform.tfvars")); err != nil || shipsValue.Match(body) { //nolint:gosec // the tree's own example
+		if body, err := os.ReadFile(filepath.Join(root, "examples", "walkthrough", d, "terraform.tfvars")); err != nil || shipsValue.Match(body) {
 			t.Errorf("examples/walkthrough/%s/terraform.tfvars ships a value, or can't be read: %v", d, err)
+		}
+	}
+}
+
+func TestFailedClusterRetryGuidance(t *testing.T) {
+	t.Parallel()
+	const failedRetry = "An already failed cluster needs `on_create_timeout = \"keep\"` on a normal retry before the provider can record it."
+	const importWithoutProof = "An explicit `id` without durable create proof needs import."
+	for _, tc := range []struct {
+		path       string
+		retryCount int
+		teardown   string
+		recovery   string
+	}{
+		{
+			path:       "templates/guides/apply-lifecycle.md.tmpl",
+			retryCount: 1,
+			teardown:   "To record a failed cluster only before teardown, use the [import guide's adopt-only flow](import.md#recover-a-cluster-after-a-lost-runner).",
+			recovery:   "A Kubernetes cluster, network, or security group can recover without import when a retry reuses the original `create_token`.",
+		},
+		{
+			path:       "templates/guides/import.md.tmpl",
+			retryCount: 2,
+			teardown:   "To record a failed cluster only before teardown, set `adopt_only = true` and use the flow below.",
+			recovery:   "A cluster needs its original `id` and `create_token` on retry.",
+		},
+	} {
+		t.Run(filepath.Base(tc.path), func(t *testing.T) {
+			text := guideText(t, tc.path)
+			if got := strings.Count(text, failedRetry); got != tc.retryCount {
+				t.Errorf("%s qualifies failed-cluster retries %d times, want %d", tc.path, got, tc.retryCount)
+			}
+			if !strings.Contains(text, tc.teardown) {
+				t.Errorf("%s doesn't contain %q", tc.path, tc.teardown)
+			}
+			for _, want := range []string{tc.recovery, importWithoutProof} {
+				if !strings.Contains(text, want) {
+					t.Errorf("%s doesn't contain %q", tc.path, want)
+				}
+			}
+		})
+	}
+}
+
+func guideText(t *testing.T, path string) string {
+	t.Helper()
+	raw, err := os.ReadFile(filepath.Join(repoRoot(t), path))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return strings.Join(strings.Fields(string(raw)), " ")
+}
+
+func TestClusterAdoptOnlyRequiresImport(t *testing.T) {
+	cluster, ok := findSurface("resource", provider.ResourceName("kubernetes_cluster"))
+	if !ok {
+		t.Fatal("missing cluster schema")
+	}
+	for key, phrases := range map[string][]string{
+		"adopt_only":   {"Direct adopt-only creation always fails", "Explicit import establishes the state row", "With an existing untainted row"},
+		"create_token": {"use explicit import", "even for a matching `failed` cluster"},
+	} {
+		doc := cluster.Attributes[key].Doc
+		for _, phrase := range phrases {
+			if !strings.Contains(doc, phrase) {
+				t.Errorf("%s lacks %q", key, phrase)
+			}
+		}
+		requirePageText(t, repoRoot(t), "docs/resources/kubernetes_cluster.md", doc)
+	}
+}
+
+func TestClusterSSHReplacementCommand(t *testing.T) {
+	page := requirePageText(t, repoRoot(t), "docs/resources/kubernetes_cluster.md",
+		"set `allow_replace = true`, run `terraform apply -replace=<address>`, then remove `allow_replace`")
+	if strings.Contains(page, "-replace=<address>=<address>") {
+		t.Error("the cluster replacement command repeats its address")
+	}
+}
+
+func TestReplacementGuideQualifications(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		path string
+		want []string
+	}{
+		{
+			path: "templates/guides/apply-lifecycle.md.tmpl",
+			want: []string{
+				"By default, replacement deletes the old store and its data before creating an empty one.",
+				"`create_before_destroy = true`",
+				"distinct destination ID",
+				"the provider blocks replacements it marks for a file store",
+				"`replace_triggered_by`",
+				"`-replace`",
+				"bypass the `allow_replace` guard",
+			},
+		},
+		{
+			path: "templates/guides/import.md.tmpl",
+			want: []string{
+				"By default, apply deletes the existing resource before creating another.",
+				"`create_before_destroy = true`",
+				"either order deletes the old store's data",
+			},
+		},
+	} {
+		t.Run(filepath.Base(tc.path), func(t *testing.T) {
+			raw, err := os.ReadFile(filepath.Join(repoRoot(t), tc.path))
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, want := range tc.want {
+				if !strings.Contains(string(raw), want) {
+					t.Errorf("%s doesn't contain %q", tc.path, want)
+				}
+			}
+		})
+	}
+}
+
+func adoptOnlyModuleBody(t *testing.T) *hclsyntax.Body {
+	t.Helper()
+	file, diags := hclsyntax.ParseConfig([]byte(testutil.AdoptOnlyModule()), "adopt-only.tf", hcl.InitialPos)
+	if diags.HasErrors() {
+		t.Fatal(diags)
+	}
+	body, ok := file.Body.(*hclsyntax.Body)
+	if !ok || body == nil {
+		t.Fatalf("adopt-only.tf: expected a non-nil *hclsyntax.Body, got %T", file.Body)
+	}
+	return body
+}
+
+func TestAdoptionUsesOnlyTheModuleVariable(t *testing.T) {
+	t.Parallel()
+	doc, err := os.ReadFile(filepath.Join(repoRoot(t), "docs/guides/import.md"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, section, ok := strings.Cut(string(doc), "## Recover a cluster after a lost runner")
+	section, _, _ = strings.Cut(section, "\n## ")
+	if !ok || strings.Contains(section, "jq") || strings.Contains(section, "terraform show") {
+		t.Fatal("adoption must work without a saved-plan filter")
+	}
+	required := map[string]bool{"provider": true, "resource": true}
+	for _, block := range adoptOnlyModuleBody(t).Blocks {
+		if !required[block.Type] {
+			continue
+		}
+		attr := block.Body.Attributes["adopt_only"]
+		if attr == nil {
+			t.Fatalf("%s has no adopt_only setting", block.Type)
+		}
+		for _, adopt := range []bool{false, true} {
+			ctx := &hcl.EvalContext{Variables: map[string]cty.Value{
+				"var": cty.ObjectVal(map[string]cty.Value{"adopt_only": cty.BoolVal(adopt)}),
+			}}
+			if got, d := attr.Expr.Value(ctx); d.HasErrors() || !got.RawEquals(cty.BoolVal(adopt)) {
+				t.Errorf("%s adopt_only=%t: got %#v, diagnostics %v", block.Type, adopt, got, d)
+			}
+		}
+		delete(required, block.Type)
+	}
+	if len(required) > 0 {
+		t.Errorf("missing module blocks: %v", required)
+	}
+}
+
+func TestRecoveryDisplayName(t *testing.T) {
+	t.Parallel()
+	for _, block := range adoptOnlyModuleBody(t).Blocks {
+		if block.Type != "resource" {
+			continue
+		}
+		attr := block.Body.Attributes["display_name"]
+		if attr == nil {
+			t.Fatal("normal creation lost its display name")
+		}
+		for _, adopt := range []bool{true, false} {
+			ctx := &hcl.EvalContext{Variables: map[string]cty.Value{
+				"var": cty.ObjectVal(map[string]cty.Value{"adopt_only": cty.BoolVal(adopt)}),
+			}}
+			got, d := attr.Expr.Value(ctx)
+			if d.HasErrors() || adopt && !got.IsNull() || !adopt && !got.RawEquals(cty.StringVal("acceptance")) {
+				t.Errorf("adopt_only=%t: display_name = %#v, diagnostics %v", adopt, got, d)
+			}
+		}
+		return
+	}
+	t.Fatal("no cluster resource in the guide module")
+}
+
+func TestPinnedExampleRequiresEachWorkerCount(t *testing.T) {
+	body := repoHCL(t, repoRoot(t), "examples/data-sources/k0rdent_cluster_type_versions/data-source.tf")
+	pool := func(id, role string) cty.Value {
+		return cty.ObjectVal(map[string]cty.Value{"id": cty.StringVal(id), "role": cty.StringVal(role)})
+	}
+	snapshot := cty.ObjectVal(map[string]cty.Value{"node_pools": cty.TupleVal([]cty.Value{
+		pool("control-plane", "control-plane"), pool("system", "worker"), pool("gpu", "worker"),
+	})})
+	data := cty.ObjectVal(map[string]cty.Value{
+		"k0rdent_cluster_type_version": cty.ObjectVal(map[string]cty.Value{"selected": snapshot}),
+	})
+	var workers cty.Value
+	for _, block := range body.Blocks {
+		if block.Type == "locals" && block.Body.Attributes["worker_pools"] != nil {
+			workers = hclValue(t, block.Body.Attributes["worker_pools"].Expr, map[string]cty.Value{"data": data}, nil)
+		}
+	}
+	if workers == cty.NilVal {
+		t.Fatal("missing worker_pools")
+	}
+	nodePool := hclBlock(t, body, "resource", "pinned").Body.Attributes["node_pool"]
+	if nodePool == nil {
+		t.Fatal("missing node_pool")
+	}
+	expr := nodePool.Expr
+	counts := map[string]cty.Value{"system": cty.NumberIntVal(2), "gpu": cty.NumberIntVal(0)}
+	ctx := &hcl.EvalContext{
+		Variables: map[string]cty.Value{
+			"local": cty.ObjectVal(map[string]cty.Value{"worker_pools": workers}),
+			"var":   cty.ObjectVal(map[string]cty.Value{"worker_counts": cty.MapVal(counts)}),
+		},
+		Functions: map[string]function.Function{"keys": stdlib.KeysFunc},
+	}
+	got, diags := expr.Value(ctx)
+	if diags.HasErrors() {
+		t.Fatal(diags)
+	}
+	want := cty.ObjectVal(map[string]cty.Value{
+		"system": cty.ObjectVal(map[string]cty.Value{"node_count": cty.NumberIntVal(2)}),
+		"gpu":    cty.ObjectVal(map[string]cty.Value{"node_count": cty.NumberIntVal(0)}),
+	})
+	if !got.RawEquals(want) {
+		t.Fatalf("unexpected worker counts: %#v", got)
+	}
+	delete(counts, "gpu")
+	ctx.Variables["var"] = cty.ObjectVal(map[string]cty.Value{"worker_counts": cty.MapVal(counts)})
+	if _, diags := expr.Value(ctx); !diags.HasErrors() {
+		t.Fatal("missing GPU count allowed a platform default")
+	}
+}
+
+func TestDocumentedReadinessLimits(t *testing.T) {
+	root := repoRoot(t)
+	kinds := make(map[string]bool)
+	for _, name := range matrixResources(t) {
+		kinds[name] = true
+	}
+	checkReadinessKinds(t, root, "docs/guides/known-limitations.md", kinds)
+
+	timeout := regexp.MustCompile("(?m)^- `([^\x60]+)` \\(default `([^\x60]+)`\\)\\.")
+	defaults := map[string]map[string]string{}
+	sectionsByPage, err := schemadocs.PageSections(t.Context(), provider.New("docs")(), os.DirFS(filepath.Join(root, "templates/_partials")), schemaprose.Timeouts{
+		Default:     schemaprose.ShortDuration(provider.DefaultOperationTimeout),
+		LongDefault: schemaprose.ShortDuration(provider.DefaultLongOperationTimeout),
+		Env:         provider.EnvVar("OPERATION_TIMEOUT"),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for page, sections := range sectionsByPage {
+		_, timeouts, ok := strings.Cut(sections, "## Timeouts\n")
+		if !ok {
+			continue
+		}
+		timeouts, _, _ = strings.Cut(timeouts, "\n## ")
+		for _, match := range timeout.FindAllStringSubmatch(timeouts, -1) {
+			if defaults[page] == nil {
+				defaults[page] = map[string]string{}
+			}
+			defaults[page][match[1]] = match[2]
+		}
+	}
+	if len(defaults) == 0 {
+		t.Fatal("no timeout defaults found in the schema reference")
+	}
+	checkTimeoutProvenance(t, root, "docs/guides/performance.md", defaults)
+}
+
+func checkReadinessKinds(t *testing.T, root, name string, kinds map[string]bool) {
+	t.Helper()
+	page := requirePageText(t, root, name, "## Outcomes first known at apply")
+	_, outcomes, _ := strings.Cut(page, "## Outcomes first known at apply")
+	outcomes, _, _ = strings.Cut(outcomes, "\n## ")
+	require := fmt.Sprintf("**%d managed resource kinds**", len(kinds))
+	if !strings.Contains(outcomes, require) {
+		t.Errorf("%s: need %s", name, require)
+	}
+	row := regexp.MustCompile("(?m)^\\| `(k0rdent_[a-z_]+)` \\| ([^|]+) \\|$")
+	seen := map[string]bool{}
+	for _, match := range row.FindAllStringSubmatch(outcomes, -1) {
+		kind := match[1]
+		if seen[kind] || !kinds[kind] || strings.TrimSpace(match[2]) == "" {
+			t.Errorf("%s: duplicate, untracked or unexplained kind %s", name, kind)
+		}
+		seen[kind] = true
+	}
+	for kind := range kinds {
+		if !seen[kind] {
+			t.Errorf("%s: missing outcome for %s", name, kind)
+		}
+	}
+}
+
+func checkTimeoutProvenance(t *testing.T, root, name string, defaults map[string]map[string]string) {
+	t.Helper()
+	page := requirePageText(t, root, name, "## Operation timeout defaults")
+	row := regexp.MustCompile("(?m)^\\| \\[[^\\]]+\\]\\((?:\\.\\./)?([^#)]+)\\.md#timeouts\\) \\| `([^\x60]+)` \\| `([^\x60]+)` \\| ([^|]+) \\|$")
+	published := regexp.MustCompile(`\b\d+(?:\.\d+)?\s+(?:seconds?|minutes?|hours?).*\]\(https://[^)]+\)`)
+	seen := map[[2]string]bool{}
+	for _, match := range row.FindAllStringSubmatch(page, -1) {
+		surface, op, duration, source := match[1], match[2], match[3], match[4]
+		key := [2]string{surface, op}
+		if want := defaults[surface][op]; seen[key] || want != duration {
+			t.Errorf("%s: %s %s has default %q, schema has %q or the row is duplicated", name, surface, op, duration, want)
+		}
+		seen[key] = true
+		if source != "No published figure" && !published.MatchString(source) {
+			t.Errorf("%s: %s %s needs a linked timing figure or explicit absence", name, surface, op)
+		}
+	}
+	for surface, ops := range defaults {
+		for op := range ops {
+			if !seen[[2]string{surface, op}] {
+				t.Errorf("%s: missing timeout for %s %s", name, surface, op)
+			}
 		}
 	}
 }

@@ -1,4 +1,4 @@
-// Command docsections inserts Timeouts and Related, which tfplugindocs can't render.
+// Command docsections adds supplemental sections and publishes registry guides after tfplugindocs runs.
 package main
 
 import (
@@ -18,14 +18,34 @@ import (
 
 func main() {
 	dir := flag.String("docs", "docs", "the generated documentation directory")
+	checkNotes := flag.Bool("check-release-notes", false, "check whether the registry release notes match CHANGELOG.md")
+	generator := flag.String("tfplugindocs", "", "run tfplugindocs with the remaining arguments")
 	flag.Parse()
-	if err := run(*dir); err != nil {
+	var err error
+	if *generator != "" {
+		err = generate(context.Background(), *generator, flag.Args())
+	} else {
+		err = updateDocs(*dir, *checkNotes)
+	}
+	if err != nil {
 		fmt.Fprintln(os.Stderr, "docsections:", err)
 		os.Exit(1)
 	}
 }
 
+func updateDocs(dir string, checkNotes bool) error {
+	if checkNotes {
+		return checkReleaseNotes(dir, newRegistryLinks(dir))
+	}
+	return run(dir)
+}
+
 func run(dir string) error {
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		return err
+	}
+	defer root.Close()
 	sections, err := schemadocs.PageSections(context.Background(), provider.New("docs")(), os.DirFS("templates/_partials"), schemaprose.Timeouts{
 		Default:     schemaprose.ShortDuration(provider.DefaultOperationTimeout),
 		LongDefault: schemaprose.ShortDuration(provider.DefaultLongOperationTimeout),
@@ -35,20 +55,20 @@ func run(dir string) error {
 		return err
 	}
 	for _, page := range slices.Sorted(maps.Keys(sections)) {
-		path := filepath.Join(dir, filepath.FromSlash(page)+".md")
-		raw, err := os.ReadFile(path) //nolint:gosec // a page this repository generates
+		path := filepath.FromSlash(page) + ".md"
+		raw, err := root.ReadFile(path)
 		if err != nil {
 			return fmt.Errorf("%s has no generated page: %w", page, err)
 		}
 		out, err := insert(string(raw), sections[page])
 		if err != nil {
-			return fmt.Errorf("%s: %w", path, err)
+			return fmt.Errorf("%s: %w", filepath.Join(dir, path), err)
 		}
-		if err := os.WriteFile(path, []byte(out), 0o644); err != nil { //nolint:gosec // documentation, read by everyone
+		if err := root.WriteFile(path, []byte(out), 0o600); err != nil {
 			return err
 		}
 	}
-	return nil
+	return publishRegistryDocs(dir)
 }
 
 func insert(page, sections string) (string, error) {

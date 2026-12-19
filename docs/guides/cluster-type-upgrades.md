@@ -10,7 +10,7 @@ description: |-
 The API v1.3.2 contract
 declares `upgradeCluster` and marks it "Not yet applied: declared ahead of its implementation."
 Ask your platform operator whether the deployed build supports it before
-planning an in-place upgrade. See the [support matrix](../support-matrix.md)
+planning an in-place upgrade. See the [support matrix](support-matrix.md)
 for release pairings tested on hardware.
 
 ## What the API declares

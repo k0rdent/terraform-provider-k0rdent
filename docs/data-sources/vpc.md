@@ -55,6 +55,6 @@ output "attached_groups" {
 
 ## Related
 
-- [`k0rdent_vpcs`](../data-sources/vpcs.md) data source: lists every one.
+- [`k0rdent_vpcs`](vpcs.md) data source: lists every one.
 - [`k0rdent_vpc_peering`](../resources/vpc_peering.md) resource: peers the VPC with another.
 - [`k0rdent_vpc_security_groups`](../resources/vpc_security_groups.md) resource: binds security groups to the VPC.

@@ -21,9 +21,11 @@ var (
 	_ datasource.DataSourceWithConfigure = (*clusterKubeconfigDataSource)(nil)
 )
 
-func newClusterKubeconfigDataSource() datasource.DataSource { return &clusterKubeconfigDataSource{} }
+func newClusterKubeconfigDataSource() datasource.DataSource {
+	return &clusterKubeconfigDataSource{dataSourceBase: dataSourceBase{suffix: kubeconfigDataSourceSuffix}}
+}
 
-type clusterKubeconfigDataSource struct{ meta *Meta }
+type clusterKubeconfigDataSource struct{ dataSourceBase }
 
 type clusterKubeconfigModel struct {
 	Region    types.String `tfsdk:"region"`
@@ -35,22 +37,14 @@ type clusterKubeconfigModel struct {
 	Available types.Int64  `tfsdk:"available"`
 }
 
-func (d *clusterKubeconfigDataSource) Metadata(_ context.Context, _ datasource.MetadataRequest, resp *datasource.MetadataResponse) {
-	resp.TypeName = ResourceName(kubeconfigDataSourceSuffix)
-}
-
 func (d *clusterKubeconfigDataSource) Schema(_ context.Context, _ datasource.SchemaRequest, resp *datasource.SchemaResponse) {
+	deprecated := "This data source stops working when the platform moves to API 1.4, which removes kubeconfig records. " +
+		"It's removed in v1.0.0. Move to the `" + ResourceName(kubeconfigDataSourceSuffix) + "` ephemeral resource's `raw` attribute " +
+		"for the kubeconfig now. For readiness, use `state` on the `" + ResourceName(clusterResourceSuffix) + "` resource or data source."
 	resp.Schema = schema.Schema{
-		DeprecationMessage: "This data source stops working when the platform moves to API 1.4, which removes kubeconfig records. " +
-			"It's removed in v1.0.0. Move to the `" + ResourceName(kubeconfigDataSourceSuffix) + "` ephemeral resource's `raw` attribute " +
-			"for the kubeconfig now. For readiness, use `state` on the `" + ResourceName(clusterResourceSuffix) + "` resource or data source.",
-		MarkdownDescription: "**Deprecated:** This data source stops working when the platform moves to API 1.4, which " +
-			"removes kubeconfig records. It's removed in v1.0.0. Move to the `" +
-			ResourceName(kubeconfigDataSourceSuffix) +
-			"` ephemeral resource's `raw` attribute for the kubeconfig now. For readiness, use `state` on " +
-			"the `" +
-			ResourceName(clusterResourceSuffix) +
-			"` resource or data source.\n\n" +
+		DeprecationMessage: deprecated,
+		MarkdownDescription: "**Deprecated:** " + deprecated +
+			" See [the kubeconfig migration](../guides/compatibility.md#kubeconfig-metadata).\n\n" +
 			"Facts about a cluster's kubeconfig: which one, and whether it is " +
 			"usable. For the kubeconfig itself use the ephemeral resource of the same name.\n\nThe platform " +
 			"issues a cluster's kubeconfig shortly after the cluster becomes active. On an active cluster, " +
@@ -62,21 +56,9 @@ func (d *clusterKubeconfigDataSource) Schema(_ context.Context, _ datasource.Sch
 			"apply. That reference makes Terraform wait for the create before reading. A `depends_on` on " +
 			"the cluster does the same for a cluster named some other way.",
 		Attributes: map[string]schema.Attribute{
-			nameClusterID: schema.StringAttribute{
-				Required:            true,
-				MarkdownDescription: "Id of the cluster whose kubeconfigs to read.",
-				Validators:          []validator.String{urlSafeIdentifier},
-			},
-			nameRegion: schema.StringAttribute{
-				Optional:            true,
-				MarkdownDescription: descClusterRegion,
-				Validators:          []validator.String{urlSafeIdentifier},
-			},
-			nameProject: schema.StringAttribute{
-				Optional:            true,
-				MarkdownDescription: descClusterProject,
-				Validators:          []validator.String{urlSafeIdentifier},
-			},
+			nameClusterID: requiredDataSourceID("Id of the cluster whose kubeconfigs to read."),
+			nameRegion:    optionalDataSourceID(descClusterRegion),
+			nameProject:   optionalDataSourceID(descClusterProject),
 			"id": schema.StringAttribute{
 				Optional: true,
 				Computed: true,
@@ -84,34 +66,20 @@ func (d *clusterKubeconfigDataSource) Schema(_ context.Context, _ datasource.Sch
 					"platform lists.",
 				Validators: []validator.String{urlSafeIdentifier},
 			},
-			"issued_for": schema.StringAttribute{
-				Computed: true,
-				MarkdownDescription: "Who the stored kubeconfig record names. The record grants nothing " +
-					"itself: the token in a kubeconfig is minted for whoever reads it.",
-			},
-			nameStatus: schema.StringAttribute{
-				Computed: true,
-				MarkdownDescription: "Lifecycle status: `active` is usable, `failed` is terminal. " +
-					"The platform's list excludes `pending`, `revoking` and `revoked`.",
-			},
-			"available": schema.Int64Attribute{
-				Computed: true,
-				MarkdownDescription: "How many kubeconfig records the platform lists for this cluster, " +
-					"including earlier attempts that failed. Use `status` to check whether the selected record is active.",
-			},
+			"issued_for": computedString("Who the stored kubeconfig record names. The record grants nothing " +
+				"itself: the token in a kubeconfig is minted for whoever reads it."),
+			nameStatus: computedString("Lifecycle status: `active` is usable, `failed` is terminal. " +
+				"The platform's list excludes `pending`, `revoking` and `revoked`."),
+			"available": computedInt64("How many kubeconfig records the platform lists for this cluster, " +
+				"including earlier attempts that failed. Use `status` to check whether the selected record is active."),
 		},
 	}
 	documentDataSourceSchema(&resp.Schema, &resp.Diagnostics)
 }
 
-func (d *clusterKubeconfigDataSource) Configure(_ context.Context, req datasource.ConfigureRequest, resp *datasource.ConfigureResponse) {
-	d.meta = configureMeta(req.ProviderData, &resp.Diagnostics)
-}
-
 func (d *clusterKubeconfigDataSource) Read(ctx context.Context, req datasource.ReadRequest, resp *datasource.ReadResponse) {
 	var data clusterKubeconfigModel
-	resp.Diagnostics.Append(req.Config.Get(ctx, &data)...)
-	if resp.Diagnostics.HasError() {
+	if !getDataSourceConfig(ctx, req.Config, &data, &resp.Diagnostics) {
 		return
 	}
 	target, ok := resolveScope(d.meta, data.Region, data.Project, &resp.Diagnostics)
@@ -162,7 +130,7 @@ func listKubeconfigs(ctx context.Context, meta *Meta, target clusterTarget, clus
 	err := waitFor(ctx, cfg, fmt.Sprintf("the kubeconfig of cluster %q", clusterID), func(ctx context.Context) (bool, error) {
 		listed, err := readKubeconfigList(ctx, meta, target, clusterID)
 		if err != nil {
-			return false, unlessDeadline(ctx, metadataReadError(err))
+			return false, metadataReadError(err)
 		}
 		// The metadata list omits pending issuance, so an empty list can still mean pending.
 		if len(listed) > 0 {
@@ -205,7 +173,7 @@ func fetchKubeconfig(ctx context.Context, meta *Meta, target clusterTarget, clus
 	}
 	failure, ok := errors.AsType[*k0rdent.APIError](err)
 	if !ok || failure.Operation != getClusterKubeconfigOperation || ctx.Err() != nil {
-		return "", false, unlessDeadline(ctx, err)
+		return "", false, err
 	}
 	switch {
 	case failure.IsServiceNotFound():
@@ -234,7 +202,7 @@ func fetchKubeconfig(ctx context.Context, meta *Meta, target clusterTarget, clus
 func kubeconfigIsComing(ctx context.Context, meta *Meta, target clusterTarget, clusterID string, waitForProvisioning bool) error {
 	got, response, raw, err := sdkResult(meta.clusterScope().Client.GetCluster(ctx, target.region, target.project, clusterID, nil))
 	if err != nil {
-		return unlessDeadline(ctx, fmt.Errorf("the request did not complete: %w", err))
+		return fmt.Errorf("the request did not complete: %w", err)
 	}
 	if isNotFound(response, raw) {
 		return kubeconfigFailure{
@@ -304,14 +272,6 @@ func readKubeconfigList(ctx context.Context, meta *Meta, target clusterTarget, c
 	return all, catalogLimitError(err, kubeconfig.ErrPageLimit, "kubeconfigs", catalog.maxPages)
 }
 
-// The wait owns the deadline diagnostic, so it discards a request error from that deadline.
-func unlessDeadline(ctx context.Context, err error) error {
-	if ctx.Err() != nil {
-		return nil //nolint:nilerr // waitFor sees the same deadline and reports it
-	}
-	return err
-}
-
 type kubeconfigFailure struct {
 	summary, detail string
 	api             *k0rdent.APIError
@@ -337,12 +297,6 @@ func pickKubeconfig(items kubeconfig.MetadataList, want types.String, clusterID 
 	id := want.ValueString()
 	chosen := items.Select(id)
 	switch chosen.Outcome {
-	case kubeconfig.NoKubeconfigs:
-		diags.AddError(
-			"The cluster has no kubeconfig",
-			fmt.Sprintf("The platform lists no kubeconfig for %q. One is created when the "+
-				"cluster becomes active, so a cluster still provisioning has none yet.", clusterID),
-		)
 	case kubeconfig.RequestedIDMissing:
 		diags.AddError(
 			"No such kubeconfig on the cluster",
