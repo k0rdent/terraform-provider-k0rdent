@@ -15,8 +15,6 @@ import (
 	"github.com/hashicorp/terraform-plugin-go/tftypes"
 )
 
-// runStringValidatorDetail runs a string validator and returns its errors'
-// detail text joined, for checks on what the message says.
 func runStringValidatorDetail(v validator.String, value types.String) string {
 	req := validator.StringRequest{Path: path.Root("attr"), ConfigValue: value}
 	resp := &validator.StringResponse{}

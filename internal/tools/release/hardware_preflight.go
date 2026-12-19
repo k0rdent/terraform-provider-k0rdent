@@ -20,7 +20,6 @@ import (
 	"github.com/hashicorp/go-retryablehttp"
 
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent"
-	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent/quota"
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/realapi"
 )
 
@@ -240,43 +239,7 @@ func hardwarePrometheusEndpoint(raw string) (*url.URL, error) {
 }
 
 func hardwareQuotaHeadroom(ctx context.Context, api *k0rdent.ClientWithResponses, org, project string) (*int64, error) {
-	reader := quota.Catalog{Wire: api.ClientInterface}
-	view, err := reader.GetProjectQuota(ctx, org, project)
-	if err != nil {
-		return nil, hardwareQuotaReadError(ctx, err)
-	}
-
-	for _, dimension := range view.Dimensions {
-		if dimension.Dimension != "node_count" {
-			continue
-		}
-		if (dimension.Enforced && dimension.Headroom == nil) ||
-			(dimension.OverLimit && dimension.Headroom != nil && *dimension.Headroom != 0) {
-			return nil, errors.New("project quota has no unambiguous measured node_count headroom")
-		}
-		if dimension.Enforced {
-			return dimension.Headroom, nil
-		}
-	}
-	return nil, nil
-}
-
-func hardwareQuotaReadError(ctx context.Context, err error) error {
-	if ctx.Err() != nil {
-		return ctx.Err()
-	}
-	failure, ok := errors.AsType[*k0rdent.APIError](err)
-	switch {
-	case !ok || failure.StatusCode == 0 || errors.Is(err, k0rdent.ErrTokenMint):
-		return errors.New("read project quota failed")
-	case failure.StatusCode != http.StatusOK:
-		return fmt.Errorf("read project quota: HTTP %d", failure.StatusCode)
-	case failure.Message != "":
-		// The SDK discards HTTP 200 error bodies and supplies its own validation message.
-		return fmt.Errorf("invalid project quota response: %s", failure.Message)
-	default:
-		return errors.New("project quota response is not a JSON quota view")
-	}
+	return realapi.ProjectNodeHeadroom(ctx, api, org, project)
 }
 
 type hardwarePrometheus struct {

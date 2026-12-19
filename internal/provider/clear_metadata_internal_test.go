@@ -18,21 +18,24 @@ import (
 
 // testValue builds a resource value from r's schema, null except for set.
 func clusterPoolTFType() tftypes.Object {
+	taints := tftypes.List{ElementType: tftypes.Object{AttributeTypes: map[string]tftypes.Type{
+		"key": tftypes.String, "value": tftypes.String, "effect": tftypes.String,
+	}}}
 	return tftypes.Object{AttributeTypes: map[string]tftypes.Type{
-		"node_count": tftypes.Number,
-		"labels":     tftypes.Map{ElementType: tftypes.String},
-		"taints": tftypes.List{ElementType: tftypes.Object{AttributeTypes: map[string]tftypes.Type{
-			"key": tftypes.String, "value": tftypes.String, "effect": tftypes.String,
-		}}},
+		"node_count":       tftypes.Number,
+		"labels":           tftypes.Map{ElementType: tftypes.String},
+		"taints":           taints,
+		"effective_taints": taints,
 	}}
 }
 
 func clusterPoolTFValue(count int) tftypes.Value {
 	object := clusterPoolTFType()
 	return tftypes.NewValue(object, map[string]tftypes.Value{
-		"node_count": tftypes.NewValue(tftypes.Number, count),
-		"labels":     tftypes.NewValue(object.AttributeTypes["labels"], nil),
-		"taints":     tftypes.NewValue(object.AttributeTypes["taints"], nil),
+		"node_count":       tftypes.NewValue(tftypes.Number, count),
+		"labels":           tftypes.NewValue(object.AttributeTypes["labels"], nil),
+		"taints":           tftypes.NewValue(object.AttributeTypes["taints"], nil),
+		"effective_taints": tftypes.NewValue(object.AttributeTypes["effective_taints"], nil),
 	})
 }
 

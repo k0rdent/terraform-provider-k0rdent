@@ -41,7 +41,6 @@ func actionConfig(t *testing.T, a action.Action, set map[string]tftypes.Value) t
 	return tfsdk.Config{Raw: tftypes.NewValue(object, values), Schema: s.Schema}
 }
 
-// invoked is what one invocation reported.
 type invoked struct {
 	diags    diag.Diagnostics
 	progress []string

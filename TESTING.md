@@ -129,10 +129,10 @@ under `RELEASE_PROOF_DIR`.
   budget, its journal row records the need and waits for hardware.
   Failed-create adoption and replacement are proven with the seeded hosts
   on kind and recorded in `kind.json`.
-  The runner sweeps on success and after a failed step. The
-  full walkthrough needs room for its cluster and instance group together.
-  Under a three-node budget, a type with one control-plane node and an
-  empty worker pool for the cluster can leave two nodes for the group.
+  The runner sweeps on success and after a failed step. Preflight checks
+  the rest walkthrough's baseline and metadata peak against node headroom.
+  The rest walkthrough creates and destroys its regular cluster, instance group,
+  peering and file store before it starts its separate pool metadata check.
 - The hardware results journal records the outcome and tier for each step.
   Set `FROM` to the failed step to resume with the same Git tree and landscape.
   For a step on another CLI, qualify it as `smoke:tofu/1.13.11` or
@@ -1249,13 +1249,11 @@ It rejects unexplained differences and lists unused exceptions in
 A passing kind run cannot establish whether a hardware-only exception is
 still needed.
 
-On versions that cannot grow an empty pool, the check provisions the kind
-reservation fixture automatically. It creates the live cluster with one
-worker, adds a second worker using the reserved capacity, and requires a clean
-plan after scaling. The fixture also enables reservations for the matching
-fake catalog types. For a walkthrough with a fixture you already prepared,
-set `REAL_API_FAKE_RESERVED_CLUSTER_TYPES` to the corresponding fake catalog
-IDs and point `TF_VAR_cluster_type_id` and `LIVE_WORKERS` at that fixture.
+The kind check seeds reservation capacity through the release fixture. Its
+walkthrough starts with a system node and one worker, then drains the
+system pool and grows the worker pool by one. The API requires reservations
+to resize nonempty pools, including on the mock stack. The same fixture
+also backs the live lifecycle's growth and upgrade checks.
 
 When every step passes, the check writes `ci/real-api/record.json`. Commit it
 with the release evidence. It lists the managed resource types observed in
@@ -1382,6 +1380,30 @@ with the hardware switches on, against the fake and the landscape through
 the same recorder, then runs `fakedrift compare`. It creates a cluster and
 hosts, or an instance group alone when the cluster is disabled.
 
+With `cluster` on, preflight chooses a worker pool that can run a node
+within its bounds and the project budget. A second pool participates if
+it fits. The check keeps writable ClusterType defaults and adds distinct
+labels and `PreferNoSchedule` taints. It requires an empty replan after
+create and update and verifies the platform pool's labels and
+`effective_taints`. It observes how existing Nodes pick up changes and
+checks that new Nodes register with the new metadata. A Node-local taint
+survives an empty plan and stays out of the platform pool's
+`effective_taints`. The check removes the taint and its temporary plan.
+
+The runner needs `kubectl`, workload API network access and permission to
+read and update Nodes. `REAL_API_NODE_WAIT` sets the convergence window
+in seconds, with a default of 300. The kind fixture uses two worker pools
+backed by mock reservations and checks the platform pool values. The
+hardware stand-in also exercises Kubernetes Node reads and writes.
+
+Preflight reads the project's enforced node quota using the project's
+organization. Set `REAL_API_ORGANIZATION_ID` if the credential cannot
+discover it. `REAL_API_NODE_BUDGET` can lower the quota or supply a limit
+when the project has no enforced node quota. A type or quota that cannot
+accommodate any worker skips pool metadata checks and records why. A pool
+that can run a node but cannot grow still runs the create, update and
+Node-local checks. The regular walkthrough keeps its build switches.
+
 It refuses to start unless `REAL_API_CONFIRM` names the endpoint's host, and it
 refuses localhost, where `make real-api-check` runs. Before it creates
 anything, a preflight reads the landscape: the credential's token, the region,
@@ -1390,7 +1412,7 @@ file stores on, a share type. A missing piece fails there, in seconds.
 
 | Build switch in `full/` | Here | Why |
 | --- | --- | --- |
-| `cluster` | On | Hardware, for the cluster's create, upgrade and destroy paths |
+| `cluster` | On | Cluster lifecycle, pool metadata and Kubernetes Node checks |
 | `network`, `security_group`, `vpc_security_groups` | On | Subnets allocated from a real pool, and groups on a real VPC |
 | `instance_group`, `vpc_peering` | On | Kind has no host for a group |
 | `file_store` | On | Covers provisioning and cleanup on a real storage backend |
@@ -1440,7 +1462,7 @@ records without those lists, it uses the saved total.
 | `REAL_API_CONFIRM` | The endpoint's host, to confirm the landscape |
 | `K0RDENT_REGION`, `K0RDENT_PROJECT` | Where to build. The walkthrough takes them from here, not from what `look/` lists first |
 | `K0RDENT_CLIENT_ID`, `K0RDENT_CLIENT_SECRET` | A service account scoped to the organization, with `compute-admin`, `organizations-viewer` and `iam-viewer` |
-| `REAL_API_CLUSTER_TYPE` | A cluster type in the region with a worker pool and hardware free for one control plane, its workers and one host |
+| `REAL_API_CLUSTER_TYPE` | A cluster type in the region with two worker-role pools for the metadata check. For a three-node budget with a standalone control plane, choose two zero-minimum worker pools and a type whose group defaults fit after the cluster workers are released |
 | `REAL_API_VERSION` or `REAL_API_KUBE_CONTEXT` | The landscape's API version, stated, or a kube context to read it from the API's images. The record says which |
 | `REAL_API_LANDSCAPE` | A deployment-specific label for the record, never a host name. Default `hardware`, which is ineligible for merging |
 | `REAL_API_ORGANIZATION` | The organization the quota checks read. Default: the first `look/` lists |

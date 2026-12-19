@@ -972,7 +972,6 @@ func TestInstanceGroupPoolRefusalsSayWhatToDo(t *testing.T) {
 	}
 }
 
-// poolValue is a node_pool map for the instance group schema.
 func poolValue(t *testing.T, r resource.Resource, sizes map[string]int64) tftypes.Value {
 	t.Helper()
 	var s resource.SchemaResponse

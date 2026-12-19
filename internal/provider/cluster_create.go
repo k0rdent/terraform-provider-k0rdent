@@ -52,6 +52,9 @@ func clusterCreateBody(ctx context.Context, config tfsdk.Config, plan clusterMod
 		count := pools[id]
 		overrides = append(overrides, k0rdent.ClusterNodePoolCreateRequest{Id: id, NodeCount: &count})
 	}
+	metadata, fieldsDiags := configuredPoolMetadata(ctx, config)
+	diags.Append(fieldsDiags...)
+	createPoolMetadata(overrides, metadata)
 	if len(overrides) > 0 {
 		body.NodePools = &overrides
 	}
@@ -94,7 +97,7 @@ func (r *clusterResource) createScoped(ctx context.Context, target clusterTarget
 	}
 	defer settle()
 
-	observed := clusterCreateObservation{sshAccess: body.SshAccess, token: key.token}
+	observed := clusterCreateObservation{sshAccess: body.SshAccess, token: key.token, poolMetadata: createdPoolMetadata(body)}
 	if key.durableToken {
 		observed.durableToken = key.durableToken
 		if !plan.AdoptOnly.ValueBool() {

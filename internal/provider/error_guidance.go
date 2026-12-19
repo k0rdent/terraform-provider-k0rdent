@@ -14,8 +14,6 @@ import (
 // INVALID_DISCOVERY_URL, aren't listed: guidance for an answer it can't get
 // would be untested text.
 
-// reasonGuidance is the next step for each known reason, top-level or in a
-// detail.
 var reasonGuidance = map[string]string{
 	"INVALID_ARGUMENT": "Check the field named in the platform's message. Correct it in the Terraform " +
 		"configuration, then run a new plan. If the message names no setting you control, report it to the " +
@@ -98,7 +96,6 @@ var forbiddenGuidance = func() map[string]string {
 		accounts = "Reading service accounts needs iam-admin on the organization, not iam-viewer, " +
 			noSuchOrg + " A credential scoped to a project can't have it, so use one scoped to the " +
 			"organization or leave this read out."
-		// organizations-member can create and update a project, and can't delete one.
 		createProject = "Creating a project needs organizations-member or organizations-admin on the " +
 			organizationScopeClause + noSuchOrg + " A credential scoped to a project can't have either. Ask for " +
 			"organizations-admin: organizations-member can create a project but can't delete it, so a " +
@@ -143,24 +140,15 @@ const reportDetails = "the time of the failure and any operation or request IDs 
 // said than the platform's message. A top-level reason wins over a detail's,
 // and a reason over the status.
 func guidanceFor(apiErr *k0rdent.APIError) string {
-	reasons := append([]string{apiErr.Reason}, apiErr.DetailReasons()...)
-	for _, r := range reasons {
-		if r == "INVALID_ARGUMENT" && invalidArgumentGuidance[apiErr.Operation] != "" {
-			return invalidArgumentGuidance[apiErr.Operation]
-		}
-		if g, ok := reasonGuidance[r]; ok {
-			return g
-		}
+	if guidance, found := guidanceForReason(apiErr); found {
+		return guidance
+	}
+	if guidance := unauthorizedGuidance(apiErr); guidance != "" {
+		return guidance
 	}
 	// A 403 with a reason is a refusal of its own kind, guided above or not
 	// at all. Without one, it's the missing role.
 	switch operation := apiErr.Operation; {
-	case apiErr.StatusCode == http.StatusUnauthorized && apiErr.Envelope == k0rdent.EnvelopeGateway:
-		return "The gateway refused the token before the request reached the service, so this request changed nothing. Run the apply again."
-	case apiErr.StatusCode == http.StatusUnauthorized && apiErr.Envelope == k0rdent.EnvelopeContract:
-		return "The service returned an authentication error. Check whether the operation took effect and verify the configured credentials. Make a new plan before retrying."
-	case apiErr.StatusCode == http.StatusUnauthorized:
-		return "Check the configured credentials and whether the operation took effect. Make a new plan before retrying."
 	case apiErr.StatusCode == http.StatusConflict && apiErr.HasReason(conflictState) && conflictStateGuidance[operation] != "":
 		return conflictStateGuidance[operation]
 	case apiErr.StatusCode == http.StatusForbidden && apiErr.Reason == "" && len(apiErr.DetailReasons()) == 0 &&
@@ -178,6 +166,31 @@ func guidanceFor(apiErr *k0rdent.APIError) string {
 			ResourceName(networkResourceSuffix) + "` data source for an existing network, or reference the network resource's `id` if Terraform creates it."
 	}
 	return refusalFallbackAdvice(apiErr)
+}
+
+func guidanceForReason(apiErr *k0rdent.APIError) (string, bool) {
+	reasons := append([]string{apiErr.Reason}, apiErr.DetailReasons()...)
+	for _, r := range reasons {
+		if r == "INVALID_ARGUMENT" && invalidArgumentGuidance[apiErr.Operation] != "" {
+			return invalidArgumentGuidance[apiErr.Operation], true
+		}
+		if g, ok := reasonGuidance[r]; ok {
+			return g, true
+		}
+	}
+	return "", false
+}
+
+func unauthorizedGuidance(apiErr *k0rdent.APIError) string {
+	switch {
+	case apiErr.StatusCode == http.StatusUnauthorized && apiErr.Envelope == k0rdent.EnvelopeGateway:
+		return "The gateway refused the token before the request reached the service, so this request changed nothing. Run the apply again."
+	case apiErr.StatusCode == http.StatusUnauthorized && apiErr.Envelope == k0rdent.EnvelopeContract:
+		return "The service returned an authentication error. Check whether the operation took effect and verify the configured credentials. Make a new plan before retrying."
+	case apiErr.StatusCode == http.StatusUnauthorized:
+		return "Check the configured credentials and whether the operation took effect. Make a new plan before retrying."
+	}
+	return ""
 }
 
 func lookupScope(apiErr *k0rdent.APIError) string {

@@ -13,8 +13,6 @@ type described string
 func (d described) Description(context.Context) string         { return string(d) }
 func (d described) MarkdownDescription(context.Context) string { return string(d) }
 
-// stringCheck is a string validator that passes a null or unknown value, and
-// refuses one that check answers a summary for.
 type stringCheck struct {
 	described
 	check func(raw string) (summary, detail string)
@@ -25,7 +23,6 @@ func (c stringCheck) ValidateString(_ context.Context, req validator.StringReque
 		return
 	}
 	if summary, detail := c.check(req.ConfigValue.ValueString()); summary != "" {
-		// Local: configuration validation, no request made.
 		resp.Diagnostics.AddAttributeError(req.Path, summary, detail)
 	}
 }

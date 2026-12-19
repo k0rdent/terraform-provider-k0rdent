@@ -23,7 +23,6 @@ func withCeiling(v map[string]tftypes.Value, gib int) map[string]tftypes.Value {
 	return v
 }
 
-// runRaise applies a plan that changes only the storage ceiling.
 func runRaise(t *testing.T, api *upgradeAPI, to int) resource.UpdateResponse {
 	t.Helper()
 	server := api.serve(t)
@@ -91,7 +90,6 @@ func TestARaiseRefusedOverAndOverStops(t *testing.T) {
 	}
 }
 
-// planCeiling runs the attribute's plan modifiers for one change.
 func planCeiling(t *testing.T, state, config types.Int64) planmodifier.Int64Response {
 	t.Helper()
 	var s resource.SchemaResponse

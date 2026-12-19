@@ -313,7 +313,6 @@ func TestARevokedKeyWarnsAndPlansNothing(t *testing.T) {
 	}
 }
 
-// refsValue is `ssh_access` with ops, no keys and the given references.
 func refsValue(ids ...string) tftypes.Value {
 	refs := make([]tftypes.Value, 0, len(ids))
 	for _, id := range ids {

@@ -288,6 +288,8 @@ func clusterPoolMap(t *testing.T, sizes map[string]attr.Value) types.Map {
 			nameNodeCount: size,
 			"labels":      types.MapNull(types.StringType),
 			"taints":      types.ListNull(nodeTaintObjectType()),
+
+			nameEffectiveTaints: types.ListNull(nodeTaintObjectType()),
 		})
 		if d.HasError() {
 			t.Fatal(d)

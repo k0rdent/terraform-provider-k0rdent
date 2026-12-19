@@ -47,7 +47,6 @@ const rejectedReadbackClears = "state records no cluster. The next apply with th
 	"To remove the cluster, run that apply first, then destroy. " +
 	"With `adopt_only`, use an import block for this cluster."
 
-// clusterRefreshOutcome is what the next refresh of a kept cluster decides.
 const clusterRefreshOutcome = "If the next refresh reads it `active` with no ownership work remaining, the plan is empty. " +
 	"If it reads `failed`, the plan follows `on_failed`. "
 

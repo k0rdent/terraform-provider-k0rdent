@@ -117,8 +117,6 @@ func writeOnlyKeysChanged(keys []string, configured bool, have []string) bool {
 	return keys == nil || !sameFingerprints(fingerprintList(keys), have)
 }
 
-// inlineKeysChanged reports whether an inline key list is set and fingerprints
-// differently from the keys the cluster holds.
 func inlineKeysChanged(keys, have []string) bool {
 	return keys != nil && !sameFingerprints(fingerprintList(keys), have)
 }

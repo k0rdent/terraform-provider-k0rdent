@@ -10,10 +10,12 @@ import (
 
 	"github.com/hashicorp/terraform-plugin-framework/diag"
 	"github.com/hashicorp/terraform-plugin-framework/tfsdk"
+	"github.com/hashicorp/terraform-plugin-framework/types"
 
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent"
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent/behavior"
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent/cluster"
+	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent/cluster/template"
 )
 
 type upgradeStepPlan struct {
@@ -36,6 +38,37 @@ type clusterRecording struct {
 	plan    clusterModel
 	state   *tfsdk.State
 	private privateWriter
+	// unadded is the pools an upgrade's plan adds to `node_pool` that no step
+	// it completed has given the cluster yet.
+	unadded map[string]bool
+}
+
+// over is the plan a readback of c projects over: recordedOver's, without
+// each pool in unadded that c doesn't report. Projection fills a pool the read
+// leaves out from the plan, so an upgrade that stops before the step that adds
+// a pool would otherwise record one the platform never created, and the next
+// apply would look for that pool's sets on a cluster without it.
+func (rec clusterRecording) over(ctx context.Context, c *cluster.Observation) clusterModel {
+	plan := recordedOver(ctx, rec.plan, rec.state)
+	if len(rec.unadded) == 0 || c == nil || !hasKnownValue(plan.NodePool) {
+		return plan
+	}
+	reported, pools := livePools(*c), plan.NodePool.Elements()
+	for id := range rec.unadded {
+		if _, has := reported[id]; !has {
+			delete(pools, id)
+		}
+	}
+	plan.NodePool = types.MapValueMust(plan.NodePool.ElementType(ctx), pools)
+	return plan
+}
+
+// completedStepTo notes a step that completed to version. It gave the cluster
+// every pool that version lists, so none of them is unadded any longer.
+func (rec clusterRecording) completedStepTo(version template.ClusterType) {
+	for _, listed := range version.NodePools {
+		delete(rec.unadded, listed.Id)
+	}
 }
 
 func (r *clusterResource) takeStep(ctx context.Context, recording clusterRecording, step upgradeStepPlan, busy *upgradeBusy, diags *diag.Diagnostics) (reached string, again bool) {
@@ -80,7 +113,7 @@ func (r *clusterResource) applyScale(ctx context.Context, recording clusterRecor
 	if failed == nil {
 		return false, diags
 	}
-	reached, d := r.model(ctx, clusterObservationAt{h.target, failed}, recordedOver(ctx, recording.plan, st), false, recording.private)
+	reached, d := r.model(ctx, clusterObservationAt{h.target, failed}, recording.over(ctx, failed), false, recording.private)
 	diags.Append(d...)
 	if !d.HasError() {
 		diags.Append(st.Set(ctx, &reached)...)
@@ -93,7 +126,8 @@ func (r *clusterResource) recordReached(ctx context.Context, recording clusterRe
 	h := recording.h
 	readCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Minute)
 	defer cancel()
-	reached, found, d := r.projectAnswer(readCtx, h.get(readCtx), recordedOver(ctx, recording.plan, recording.state), clusterAnswerProjection{phase: "upgrade readback", action: opReadCluster}, recording.private)
+	answer := h.get(readCtx)
+	reached, found, d := r.projectAnswer(readCtx, answer, recording.over(ctx, answer.cluster), clusterAnswerProjection{phase: "upgrade readback", action: opReadCluster}, recording.private)
 	if !found || d.HasError() || recording.state.Set(ctx, &reached).HasError() {
 		return false
 	}

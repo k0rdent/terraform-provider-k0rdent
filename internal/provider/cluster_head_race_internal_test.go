@@ -10,28 +10,36 @@ import (
 	"github.com/hashicorp/terraform-plugin-go/tftypes"
 )
 
+// A create that names a ClusterType without a version binds to whichever
+// version is the head when the platform takes it, whose pools may have other
+// sets than the one the plan read. Its labels and effective_taints plan
+// unknown, whatever the head read answered, and the apply records the bound
+// version's.
 func TestClusterCreateUnpinnedPoolMetadata(t *testing.T) {
 	for _, tc := range []struct {
-		name, body string
-		status     int
-		unknown    []string
+		name, body, api string
+		status          int
 	}{
-		{"head advances with stable metadata", "", http.StatusOK, nil},
-		{"empty metadata", `{"nodePools":[{"id":"workers","labels":null,"taints":[]}]}`, http.StatusOK, nil},
-		{"missing pool", `{"nodePools":[{"id":"other"}]}`, http.StatusOK, []string{nameLabels, nameTaints}},
-		{"older reply missing labels", `{"nodePools":[{"id":"workers","taints":[]}]}`, http.StatusOK, []string{nameLabels}},
-		{"older reply missing taints", `{"nodePools":[{"id":"workers","labels":{}}]}`, http.StatusOK, []string{nameTaints}},
-		{"unreadable reply", `{"nodePools":[{"id":"workers","labels":123}]}`, http.StatusOK, []string{nameLabels, nameTaints}},
-		{"forbidden", `{}`, http.StatusForbidden, []string{nameLabels, nameTaints}},
-		{"not found", `{}`, http.StatusNotFound, []string{nameLabels, nameTaints}},
+		{"head advances with stable metadata", "", "", http.StatusOK},
+		{"head advances after an empty catalog", emptyHeadCatalog, "v1.3.2-rc.2", http.StatusOK},
+		{"empty metadata", `{"nodePools":[{"id":"workers","labels":null,"taints":[]}]}`, "", http.StatusOK},
+		{"missing pool", `{"nodePools":[{"id":"other"}]}`, "", http.StatusOK},
+		{"older reply missing labels", `{"nodePools":[{"id":"workers","taints":[]}]}`, "", http.StatusOK},
+		{"older reply missing taints", `{"nodePools":[{"id":"workers","labels":{}}]}`, "", http.StatusOK},
+		{"unreadable reply", `{"nodePools":[{"id":"workers","labels":123}]}`, "", http.StatusOK},
+		{"forbidden", `{}`, "", http.StatusForbidden},
+		{"not found", `{}`, "", http.StatusNotFound},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			checkUnpinnedPoolMetadata(t, tc.status, tc.body, tc.unknown)
+			checkUnpinnedPoolMetadata(t, tc.status, tc.body, tc.api)
 		})
 	}
 }
 
-func checkUnpinnedPoolMetadata(t *testing.T, status int, body string, unknown []string) {
+// emptyHeadCatalog is a head whose pool has no labels or taints.
+const emptyHeadCatalog = `{"nodePools":[{"id":"workers","labels":null}]}`
+
+func checkUnpinnedPoolMetadata(t *testing.T, status int, body, api string) {
 	t.Helper()
 	url, checkPlan, checkApply := changingHeadServer(t, status, body)
 	k := pendingKinds()["cluster"]
@@ -39,15 +47,16 @@ func checkUnpinnedPoolMetadata(t *testing.T, status int, body string, unknown []
 	set[nameClusterType] = str(upgradeTypeRef)
 	set[nameNodePool] = workersValue(1)
 	run := newProtocolRun(t, url, clusterResourceSuffix, set, nil)
+	if api != "" {
+		p := &ownedVPCWaitProvider{t: t, aiProvider: &aiProvider{version: "test",
+			lookupEnv: envMap(saEnv(map[string]string{EnvVar(envAPIVersion): api}))}}
+		run = newProtocolRunWithProvider(t, url, clusterResourceSuffix, set, nil, p)
+	}
 	null := tftypes.NewValue(run.obj, nil)
 	plan := run.plan(null, nil)
 	checkPlan()
 	checkUnresolvedClusterVersion(t, plan.state)
-	if body == "" {
-		checkPlannedWorkerMetadata(t, plan.state)
-	} else {
-		checkSparseWorkerMetadata(t, plan.state, unknown)
-	}
+	checkSparseWorkerMetadata(t, plan.state, []string{nameLabels, nameEffectiveTaints})
 	got := run.apply(t.Context(), null, plan)
 	if errs := diagnosticErrors(got.diags); len(errs) > 0 {
 		t.Fatalf("unpinned apply failed: %v", errs)
@@ -57,6 +66,15 @@ func checkUnpinnedPoolMetadata(t *testing.T, status int, body string, unknown []
 		t.Errorf("created binding = %s, want version 2", v)
 	}
 	conforms(t, plan.state, got.state)
+	if createdWithMetadata(body) {
+		checkPlannedWorkerMetadata(t, got.state)
+	}
+}
+
+// createdWithMetadata reports a head fixture whose created cluster's pool
+// has labels and taints.
+func createdWithMetadata(body string) bool {
+	return body == "" || body == emptyHeadCatalog
 }
 
 func checkUnresolvedClusterVersion(t *testing.T, plan tftypes.Value) {
@@ -71,7 +89,7 @@ func checkUnresolvedClusterVersion(t *testing.T, plan tftypes.Value) {
 func checkSparseWorkerMetadata(t *testing.T, plan tftypes.Value, unknown []string) {
 	t.Helper()
 	workers := recoveryValue(t, recoveryValue(t, plan, nameNodePool), "workers")
-	for _, field := range []string{nameLabels, nameTaints} {
+	for _, field := range []string{nameLabels, nameEffectiveTaints} {
 		wantUnknown := slices.Contains(unknown, field)
 		v := recoveryValue(t, workers, field)
 		if wantUnknown && v.IsKnown() || !wantUnknown && !v.IsNull() {
@@ -85,7 +103,7 @@ func changingHeadServer(t *testing.T, status int, body string) (url string, chec
 	platform := hardwarePlatform(t, "cluster")
 	platform.createState = "active"
 	metadata := ""
-	if body == "" {
+	if createdWithMetadata(body) {
 		metadata = "training"
 	}
 	legacyPoolReply(verRef(2), 1, metadata)(platform.body)

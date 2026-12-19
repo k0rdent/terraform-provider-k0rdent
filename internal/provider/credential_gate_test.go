@@ -321,9 +321,6 @@ func TestOnlyAWriteOnlyCredentialPassesOnAResource(t *testing.T) {
 		{rschema.StringAttribute{Optional: true, Sensitive: true}, true},
 		{rschema.StringAttribute{Optional: true, Computed: true, Sensitive: true}, true},
 		{rschema.StringAttribute{Computed: true, Sensitive: true}, true},
-		// The sealed-secret exception's shape, computed only and unmarked.
-		// The write-only rule doesn't take it: only that exception does, on
-		// its one resource, through ResourceCredentialViolations.
 		{rschema.StringAttribute{Computed: true}, true},
 	} {
 		schema := rschema.Schema{Attributes: map[string]rschema.Attribute{"secret_wo": tc.attr}}

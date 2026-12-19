@@ -48,13 +48,11 @@ func (r *clusterResource) explainFailure(ctx context.Context, target clusterTarg
 	return withRuntimeEvents{err: err, quoted: quoted}
 }
 
-// explainFailureWithin is explainFailure for a create, whose lookup stays
-// inside budget, its `timeouts.create` context. It keeps that context's
-// cancellation and its deadline when that comes first, still capped at a
-// minute, and it reads nothing once budget is done.
+// explainFailureWithin gives the lookup up to a minute within the
+// operation's deadline and honors its cancellation.
 func (r *clusterResource) explainFailureWithin(budget context.Context, target clusterTarget, id string, err error) error {
 	if budget.Err() != nil {
-		tflog.Debug(budget, "the create's time is spent or the run was interrupted, so the failure is reported without the runtime event log",
+		tflog.Debug(budget, "the operation's time is spent or the run was interrupted, so the failure is reported without the runtime event log",
 			map[string]any{nameCluster: id})
 		return err
 	}

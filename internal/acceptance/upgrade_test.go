@@ -67,7 +67,7 @@ func TestAccCluster_UpgradeKeepsNodePoolLabelsAndTaints(t *testing.T) {
 				Check: resource.ComposeAggregateTestCheckFunc(
 					resource.TestCheckResourceAttr(clusterAddr, "node_pool.workers.labels.accelerator", "gpu"),
 					resource.TestCheckNoResourceAttr(clusterAddr, "node_pool.workers.labels.workload"),
-					recordTestCheckResourceAttr(clusterAddr, "node_pool.workers.taints.0.effect", "PreferNoSchedule"),
+					recordTestCheckResourceAttr(clusterAddr, "node_pool.workers.effective_taints.0.effect", "PreferNoSchedule"),
 				),
 			},
 			{
@@ -80,7 +80,7 @@ func TestAccCluster_UpgradeKeepsNodePoolLabelsAndTaints(t *testing.T) {
 					recordTestCheckResourceAttr(clusterAddr, "cluster_type_resolved", to),
 					resource.TestCheckResourceAttr(clusterAddr, "node_pool.workers.labels.accelerator", "gpu"),
 					resource.TestCheckNoResourceAttr(clusterAddr, "node_pool.workers.labels.workload"),
-					recordTestCheckResourceAttr(clusterAddr, "node_pool.workers.taints.0.effect", "PreferNoSchedule"),
+					recordTestCheckResourceAttr(clusterAddr, "node_pool.workers.effective_taints.0.effect", "PreferNoSchedule"),
 				),
 			},
 			{Config: poolConfig(name, to, 1), PlanOnly: true},
@@ -105,7 +105,7 @@ func TestAccCluster_UpgradeOnV131ChangesNodePoolLabelsAndTaints(t *testing.T) {
 				Config: config(from),
 				Check: resource.ComposeAggregateTestCheckFunc(
 					resource.TestCheckNoResourceAttr(clusterAddr, "node_pool.workers.labels.workload"),
-					recordTestCheckResourceAttr(clusterAddr, "node_pool.workers.taints.0.effect", "PreferNoSchedule"),
+					recordTestCheckResourceAttr(clusterAddr, "node_pool.workers.effective_taints.0.effect", "PreferNoSchedule"),
 				),
 			},
 			{
@@ -114,7 +114,7 @@ func TestAccCluster_UpgradeOnV131ChangesNodePoolLabelsAndTaints(t *testing.T) {
 				Check: resource.ComposeAggregateTestCheckFunc(
 					recordTestCheckResourceAttr(clusterAddr, "cluster_type_resolved", to),
 					recordTestCheckResourceAttr(clusterAddr, "node_pool.workers.labels.workload", "training"),
-					recordTestCheckResourceAttr(clusterAddr, "node_pool.workers.taints.0.effect", "NoSchedule"),
+					recordTestCheckResourceAttr(clusterAddr, "node_pool.workers.effective_taints.0.effect", "NoSchedule"),
 				),
 			},
 			{Config: config(to), PlanOnly: true},
@@ -146,13 +146,23 @@ func TestAccCluster_UpgradeFromV010KeepsPoolMetadataWithoutRefresh(t *testing.T)
 	changed := strings.Replace(config, `display_name = "acceptance"`, `display_name = "after upgrade"`, 1)
 	writeFile(t, main, requirePrevious(candidateVersion)+changed)
 	w.run("init", "-upgrade", "-input=false")
+	// The configuration predates `taints`: the apply sends the display name
+	// and nothing for the pool, whose ClusterType taints stay.
+	renameOnly := clusterWrites(t, clusterAPIPath("acc-prev-metadata-no-refresh"), 1)
 	w.run("apply", "-refresh=false", "-auto-approve", "-input=false")
+	renameOnly("the first apply after the upgrade")
 	state := w.run("state", "show", clusterAddr)
-	for _, value := range []string{"accelerator", "NoSchedule"} {
+	for _, value := range []string{"effective_taints", "accelerator", "NoSchedule"} {
 		if !strings.Contains(state, value) {
 			t.Errorf("upgraded pool state is missing %q:\n%s", value, state)
 		}
 	}
+	if regexp.MustCompile(`(?m)^\s*taints\s*=`).MatchString(state) {
+		t.Errorf("upgraded pool state records written taints the configuration never wrote:\n%s", state)
+	}
+	nothing := clusterWrites(t, clusterAPIPath("acc-prev-metadata-no-refresh"))
+	mustSay(t, "refreshed plan after the upgrade", w.run("plan", "-input=false"), "No changes.")
+	nothing("the refreshed plan after the upgrade")
 }
 
 func TestAccCluster_UpgradeFromV010AfterExternalAdvance(t *testing.T) {

@@ -32,7 +32,6 @@ import (
 // right reader and decides with the right table. The cases were first checked
 // against each kind's own switch, before the tables existed.
 
-// The verdicts a case can pin.
 const (
 	pinDone        = "done"        // the wait ends and the resource is usable, or gone
 	pinWaits       = "waits"       // the wait keeps polling
@@ -52,8 +51,7 @@ type stateCase struct {
 	detail bool
 	// extra is merged into the body last.
 	extra map[string]any
-	// want is the verdict.
-	want string
+	want  string
 	// says is the error a failure reports. An unknown state's error is
 	// unknownStateError's, and is spelled out only where says is set, which
 	// one case does so that a change to that wording is caught.
@@ -88,11 +86,9 @@ const (
 	fromStatusReason     = ": " + pinnedStatusReason
 )
 
-// pinnedKind is one resource kind's cases and how to drive them.
 type pinnedKind struct {
 	// name is the kind as an unknown state's error names it.
-	name string
-	// stateKey is the body field the state is served in.
+	name     string
 	stateKey string
 	// base is the body every case starts from.
 	base   map[string]any
@@ -304,7 +300,6 @@ func resettingServer(t *testing.T, h http.Handler) *httptest.Server {
 	return server
 }
 
-// deleteThrough runs res's Delete against state built from attrs.
 func deleteThrough(ctx context.Context, t *testing.T, res resource.Resource, attrs map[string]string) diag.Diagnostics {
 	set := make(map[string]tftypes.Value, len(attrs))
 	for name, v := range attrs {

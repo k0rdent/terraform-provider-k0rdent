@@ -117,7 +117,6 @@ func withFailure(err, failing error) error {
 	return stopped
 }
 
-// withReserve marks a wait that timed out at the reserve, not at its timeout.
 func withReserve(err error) error {
 	var stopped stoppedWaiting
 	if !errors.As(err, &stopped) || stopped.interrupted {
@@ -157,7 +156,6 @@ func (a answerFailure) carriedInto(err error) error {
 	return stopped
 }
 
-// appliesTo reports a failure shown and a wait stopped before any read answered.
 func (a answerFailure) appliesTo(err error) bool {
 	var stopped stoppedWaiting
 	return a.failing != nil && errors.As(err, &stopped) && !stopped.answered

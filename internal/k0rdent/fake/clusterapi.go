@@ -33,6 +33,7 @@ const (
 type clusterToken struct {
 	expires     time.Time
 	clusterPath string
+	workload    http.HandlerFunc
 }
 
 type clusterAPI struct {
@@ -65,12 +66,15 @@ func startClusterAPI() (*clusterAPI, error) {
 }
 
 // The `not-a-real-token` prefix is what the acceptance log gate searches for.
-func (a *clusterAPI) mint(opaque bool, clusterID string) string {
+func (a *clusterAPI) mint(opaque bool, clusterID string, workload http.HandlerFunc) string {
 	b := make([]byte, 12)
 	_, _ = rand.Read(b)
 	name := "not-a-real-token-" + hex.EncodeToString(b)
 	expires := a.now().Add(a.ttl)
 	token := name
+	if workload != nil {
+		expires = a.now().Add(15 * time.Minute)
+	}
 	if !opaque {
 		enc := base64.RawURLEncoding.EncodeToString
 		token = enc([]byte(`{"alg":"none","typ":"JWT"}`)) + "." +
@@ -78,7 +82,7 @@ func (a *clusterAPI) mint(opaque bool, clusterID string) string {
 	}
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	a.tokens[token] = clusterToken{expires: expires, clusterPath: "/clusters/" + url.PathEscape(clusterID) + "/"}
+	a.tokens[token] = clusterToken{expires: expires, clusterPath: "/clusters/" + url.PathEscape(clusterID) + "/", workload: workload}
 	return token
 }
 
@@ -97,6 +101,15 @@ func (a *clusterAPI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case !a.now().Before(issued.expires):
 		log.Printf("cluster-api response %s 401 expired", issued.clusterPath)
 		clusterStatus(w, http.StatusUnauthorized, "Unauthorized", "Unauthorized")
+		return
+	}
+	if issued.workload != nil {
+		if path, ok := strings.CutPrefix(r.URL.Path, issued.clusterPath); ok {
+			r.URL.Path = "/" + path
+			issued.workload(w, r)
+			return
+		}
+		http.NotFound(w, r)
 		return
 	}
 	body, err := io.ReadAll(r.Body)
@@ -154,11 +167,15 @@ func clusterAPICertificates() ([]byte, tls.Certificate, error) {
 		tls.Certificate{Certificate: [][]byte{leafDER}, PrivateKey: key}, nil
 }
 
-func (s *state) expiringKubeconfig(c *cluster) (string, bool) {
-	if s.clusterAPI == nil || !nameCarries(c.displayName, kubeconfigExpires) {
+func (s *state) clusterKubeconfig(c *cluster) (string, bool) {
+	if s.clusterAPI == nil || (!s.workloadNodes && !nameCarries(c.displayName, kubeconfigExpires)) {
 		return "", false
 	}
-	token := s.clusterAPI.mint(nameCarries(c.displayName, kubeconfigExpiresOpaque), c.id)
+	var workload http.HandlerFunc
+	if s.workloadNodes {
+		workload = func(w http.ResponseWriter, r *http.Request) { s.serveWorkloadNodes(w, r, c) }
+	}
+	token := s.clusterAPI.mint(workload != nil || nameCarries(c.displayName, kubeconfigExpiresOpaque), c.id, workload)
 	return fmt.Sprintf(`apiVersion: v1
 kind: Config
 # NOT A REAL CREDENTIAL. Served by internal/tools/fakeapi for local

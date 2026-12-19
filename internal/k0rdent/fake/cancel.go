@@ -76,6 +76,9 @@ func (c *cluster) settleCancel(o *objects) (bool, error) {
 		return true, nil
 	}
 	c.reads = 0
+	if nameCarries(c.displayName, cancelLoses) && c.metadataTargets != nil {
+		return true, c.commitPoolMetadata(o)
+	}
 	if nameCarries(c.displayName, cancelLoses) {
 		return true, c.complete(o)
 	}
@@ -85,6 +88,9 @@ func (c *cluster) settleCancel(o *objects) (bool, error) {
 		err := c.finish("cancelled")
 		c.op.reason = "CANCELLED"
 		return true, err
+	}
+	if c.metadataTargets != nil {
+		return true, c.undoPoolMetadata("cancelled", "", "the node pool change was cancelled; the pools keep their current labels and taints")
 	}
 	c.targets, c.upgradeTo = nil, nil
 	c.state = "failed"

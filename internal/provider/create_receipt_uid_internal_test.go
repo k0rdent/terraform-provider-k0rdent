@@ -171,7 +171,6 @@ type receiptResult struct {
 	posts, reads int
 }
 
-// create runs Create with id and, when token isn't empty, that `create_token`.
 func (k receiptKind) create(t *testing.T, id tftypes.Value, token string, p *receiptPlatform) receiptResult {
 	t.Helper()
 	p.t = t

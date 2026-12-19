@@ -206,7 +206,6 @@ func checkFileStoreLostDelete(t *testing.T, resp resource.DeleteResponse, delete
 	}
 }
 
-// consumersInState is the refs `consumers` holds in a destroy's response.
 func consumersInState(t *testing.T, resp resource.DeleteResponse) []string {
 	t.Helper()
 	var m fileStoreModel

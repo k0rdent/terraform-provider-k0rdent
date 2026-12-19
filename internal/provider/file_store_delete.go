@@ -15,8 +15,6 @@ import (
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent/filestore"
 )
 
-// provenDeletePath builds the delete path and proves an unconfirmed create's
-// generated ID before the delete can send anything to it.
 func (r *fileStoreResource) provenDeletePath(ctx context.Context, private privateReadWriter, target clusterTarget, id string,
 	diags *diag.Diagnostics) (string, bool) {
 	path, err := deleteRequestPath(k0rdent.NewDeleteFileStoreRequest(deleteRequestOrigin(r.meta.Endpoint), target.region, target.project, id,

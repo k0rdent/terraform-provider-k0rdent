@@ -11,7 +11,6 @@ import (
 	"github.com/hashicorp/terraform-plugin-go/tftypes"
 )
 
-// protoAttrs is a protocol state's attributes.
 func protoAttrs(t *testing.T, state tftypes.Value) map[string]tftypes.Value {
 	t.Helper()
 	var attrs map[string]tftypes.Value

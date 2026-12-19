@@ -43,34 +43,59 @@ func TestKindFixtureRequiresExplicitLoopbackAndKind(t *testing.T) {
 	}
 }
 
-func TestKindKilledUpdateUsesWalkthroughTopology(t *testing.T) {
+func TestKindKilledUpdateUsesOneWorkerPool(t *testing.T) {
 	t.Parallel()
-	for _, mode := range []string{kindFixtureWalkthrough, kindPipelineFixtureMode("TestAccPipeline_KilledUpdate")} {
-		fixture := kindPipelineFixture{mode: mode}
-		if got := fixture.hostCount(); got != 3 {
-			t.Errorf("%s fixture seeds %d hosts, want three", mode, got)
+	mode := kindPipelineFixtureMode("TestAccPipeline_KilledUpdate")
+	fixture := kindPipelineFixture{mode: mode}
+	if got := fixture.hostCount(); got != 3 {
+		t.Errorf("%s fixture seeds %d hosts, want three", mode, got)
+	}
+	body := fixture.clusterTypeBody()
+	k8s, ok := body["k8s"].(map[string]any)
+	if !ok {
+		t.Fatalf("%s cluster type has no Kubernetes configuration", mode)
+	}
+	control, ok := k8s["controlPlane"].(map[string]any)
+	if !ok || control["type"] != "standalone" || control["replicas"] != 1 {
+		t.Errorf("%s control plane = %v, want one standalone replica", mode, control)
+	}
+	pools, ok := body["nodePools"].([]map[string]any)
+	if !ok || len(pools) != 2 {
+		t.Fatalf("%s pools = %v, want one control-plane pool and one GPU pool", mode, pools)
+	}
+	cp, gpu := pools[0], pools[1]
+	if cp["id"] != "control-plane" || cp["role"] != "control-plane" || cp["nodeCountDefault"] != 1 {
+		t.Errorf("%s control-plane pool = %v, want one node", mode, cp)
+	}
+	if gpu["id"] != "gpu-worker" || gpu["role"] != "worker" || gpu["nodeCountMin"] != 0 ||
+		gpu["nodeCountDefault"] != 2 || gpu["nodeCountMax"] != 2 {
+		t.Errorf("%s GPU pool = %v, want two nodes with bounds zero through two", mode, gpu)
+	}
+}
+
+func TestKindWalkthroughReservesBothWorkerPools(t *testing.T) {
+	t.Parallel()
+	fixture := kindPipelineFixture{mode: kindFixtureWalkthrough}
+	if got := fixture.hostCount(); got != 4 {
+		t.Fatalf("walkthrough fixture seeds %d hosts, want four including the growth slot", got)
+	}
+	pools, ok := fixture.clusterTypeBody()["nodePools"].([]map[string]any)
+	if !ok || len(pools) != 3 {
+		t.Fatalf("walkthrough pools = %v, want one control plane and two workers", pools)
+	}
+	for _, pool := range pools[1:] {
+		if pool["role"] != "worker" || pool["nodeCountMin"] != 0 {
+			t.Errorf("walkthrough pool %v must support workers and allow draining to zero", pool)
 		}
-		body := fixture.clusterTypeBody()
-		k8s, ok := body["k8s"].(map[string]any)
-		if !ok {
-			t.Fatalf("%s cluster type has no Kubernetes configuration", mode)
-		}
-		control, ok := k8s["controlPlane"].(map[string]any)
-		if !ok || control["type"] != "standalone" || control["replicas"] != 1 {
-			t.Errorf("%s control plane = %v, want one standalone replica", mode, control)
-		}
-		pools, ok := body["nodePools"].([]map[string]any)
-		if !ok || len(pools) != 2 {
-			t.Fatalf("%s pools = %v, want one control-plane pool and one GPU pool", mode, pools)
-		}
-		cp, gpu := pools[0], pools[1]
-		if cp["id"] != "control-plane" || cp["role"] != "control-plane" || cp["nodeCountDefault"] != 1 {
-			t.Errorf("%s control-plane pool = %v, want one node", mode, cp)
-		}
-		if gpu["id"] != "gpu-worker" || gpu["role"] != "worker" || gpu["nodeCountMin"] != 0 ||
-			gpu["nodeCountDefault"] != 2 || gpu["nodeCountMax"] != 2 {
-			t.Errorf("%s GPU pool = %v, want two nodes with bounds zero through two", mode, gpu)
-		}
+	}
+	gpu := pools[2]
+	labels, ok := gpu["labels"].(map[string]string)
+	if !ok || labels["accelerator"] != "gpu" || labels["node.kubernetes.io/gpu"] != "true" {
+		t.Errorf("walkthrough GPU pool lacks its default labels: %v", gpu)
+	}
+	taints, ok := gpu["taints"].([]map[string]string)
+	if !ok || len(taints) != 1 || taints[0]["key"] != "gpu" || taints[0]["effect"] != "NoSchedule" {
+		t.Errorf("walkthrough GPU pool lacks its default taint: %v", gpu)
 	}
 }
 

@@ -125,14 +125,13 @@ func checkCreatePollState(t *testing.T, got applied, uid, wantState string, keep
 }
 
 type createPollFixture struct {
-	t            *testing.T
-	test         createPollCase
-	platform     http.Handler
-	settle, reap func()
-	id, uid      string
-	posts, reads int
-	ordinaryRead bool
-	// deletes and deleteReads count the DELETE and the reads after it.
+	t                    *testing.T
+	test                 createPollCase
+	platform             http.Handler
+	settle, reap         func()
+	id, uid              string
+	posts, reads         int
+	ordinaryRead         bool
 	deletes, deleteReads int
 }
 

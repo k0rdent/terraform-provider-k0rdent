@@ -5,14 +5,13 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
-
-	"github.com/k0rdent/terraform-provider-k0rdent/internal/tools/internal/gosecpath"
 )
 
 type gosecFinding struct {
@@ -162,15 +161,9 @@ func (a auditSystem) scanGosecPackages(binary installedAudit, scope gosecScope, 
 	if err != nil {
 		return nil, err
 	}
-	alias, release, err := gosecpath.Alias(a.root)
-	if err != nil {
-		return nil, err
-	}
-	defer release()
-
 	// #nosec G204 -- install provides the pinned native scanner. gosecArgs fixes the scan flags and validates absolute package paths before making them relative to the scan root.
 	cmd := exec.Command(binary.path, args...)
-	cmd.Dir = alias
+	cmd.Dir = a.root
 	if scope == gosecReleaseAIX {
 		cmd.Env = append(cmd.Environ(), "GOOS=aix", "GOARCH=ppc64", "CGO_ENABLED=0")
 	}
@@ -178,13 +171,7 @@ func (a auditSystem) scanGosecPackages(binary installedAudit, scope gosecScope, 
 	if err != nil || (code != 0 && code != 1) {
 		return nil, fmt.Errorf("native scanner exited %d: %v", code, err)
 	}
-	findings, err := decodeGosecReport(raw.Bytes(), code)
-	for i, finding := range findings {
-		if rel, ok := strings.CutPrefix(finding.File, alias+string(filepath.Separator)); ok && filepath.IsLocal(rel) {
-			findings[i].File = filepath.Join(a.root, rel)
-		}
-	}
-	return findings, err
+	return decodeGosecReport(raw.Bytes(), code)
 }
 
 func (a auditSystem) gosecArgs(scope gosecScope, packages []string) ([]string, error) {
@@ -211,7 +198,9 @@ func (a auditSystem) gosecArgs(scope gosecScope, packages []string) ([]string, e
 
 func decodeGosecReport(raw []byte, exitCode int) ([]gosecFinding, error) {
 	var report struct {
-		Errors map[string]json.RawMessage `json:"Golang errors"`
+		Errors map[string][]struct {
+			Message string `json:"error"`
+		} `json:"Golang errors"`
 		Issues []gosecFinding
 		Stats  struct{ Files int }
 	}
@@ -219,7 +208,16 @@ func decodeGosecReport(raw []byte, exitCode int) ([]gosecFinding, error) {
 		return nil, fmt.Errorf("decode native report: %w", err)
 	}
 	if len(report.Errors) != 0 || report.Stats.Files < 1 {
-		return nil, fmt.Errorf("native report is incomplete (%d files, %d error groups)", report.Stats.Files, len(report.Errors))
+		var message strings.Builder
+		fmt.Fprintf(&message, "native report is incomplete (%d files, %d error groups)", report.Stats.Files, len(report.Errors))
+		for _, group := range slices.Sorted(maps.Keys(report.Errors)) {
+			detail := "no error details"
+			if entries := report.Errors[group]; len(entries) != 0 && entries[0].Message != "" {
+				detail = entries[0].Message
+			}
+			fmt.Fprintf(&message, "\n%s: %s", group, detail)
+		}
+		return nil, errors.New(message.String())
 	}
 	var unsuppressed int
 	for _, finding := range report.Issues {

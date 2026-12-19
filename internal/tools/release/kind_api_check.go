@@ -10,7 +10,6 @@ import (
 	"path/filepath"
 
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/execpath"
-	"github.com/k0rdent/terraform-provider-k0rdent/internal/provider"
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/realapi"
 )
 
@@ -22,7 +21,7 @@ func runKindAPICheck(ctx context.Context, e env, out io.Writer) error {
 		return err
 	}
 	e["K0RDENT_API_VERSION"] = version
-	if !provider.EmptyPoolScaleAffected(version) || e["REAL_API_FAKE_RESERVED_CLUSTER_TYPES"] != "" {
+	if e["REAL_API_POOL_METADATA_CLUSTER_TYPE"] != "" {
 		cmd := exec.Command("go", "run", "./internal/tools/realapi", "run")
 		if pinErr := execpath.Pin(cmd); pinErr != nil {
 			return pinErr
@@ -32,8 +31,8 @@ func runKindAPICheck(ctx context.Context, e env, out io.Writer) error {
 		return runHardwareProcess(ctx, cmd, hardwareInterruptGrace)
 	}
 
-	// The live check must grow a nonempty worker pool on these versions.
-	// Both its initial worker and the added worker need reservation capacity.
+	// The pool metadata walkthrough shrinks and grows nonempty worker pools.
+	// Both operations need reservations, including on current mock APIs.
 	cli := e["TF_BIN"]
 	if cli == "" {
 		cli = "terraform"

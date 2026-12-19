@@ -19,8 +19,13 @@ func (u *clusterUpdate) checkWriteBase(ctx context.Context, live cluster.Observa
 	if err := version.check(binding); err != nil {
 		return err
 	}
-	if ctx.Value(clusterUpgradeRequestKey{}) == true && version.atTarget(binding) {
-		return errClusterUpgradeSatisfied
+	if ctx.Value(clusterUpgradeRequestKey{}) == true {
+		if version.atTarget(binding) {
+			return errClusterUpgradeSatisfied
+		}
+		if err := u.checkKeptPoolSets(ctx, live); err != nil {
+			return err
+		}
 	}
 	counts := live.SettledSizes().ByID
 	base := upgradePoolBaseFrom(ctx)
@@ -32,6 +37,9 @@ func (u *clusterUpdate) checkWriteBase(ctx context.Context, live cluster.Observa
 		return err
 	}
 	if err := checkScaleCounts(ctx, live); err != nil {
+		return err
+	}
+	if err := u.checkPoolMetadataBase(ctx, live); err != nil {
 		return err
 	}
 	if !u.hasSavedPlanBase() {

@@ -21,7 +21,6 @@ type createAnswer struct {
 	err      error
 }
 
-// conflicted reports a plain 409 answer to the create.
 func (a createAnswer) conflicted() bool {
 	return a.rejected == nil && a.err == nil && statusOf(a.resp) == http.StatusConflict
 }
@@ -42,7 +41,6 @@ type createLookup struct {
 
 func (l createLookup) failed() bool { return l.err != nil || l.resp != nil }
 
-// absent reports a lookup that read the ID and found nothing there.
 func (l createLookup) absent() bool { return !l.found && !l.failed() }
 
 type createOutcome int

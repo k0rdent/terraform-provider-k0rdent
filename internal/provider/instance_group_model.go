@@ -20,8 +20,6 @@ type instanceGroupResource struct {
 	scopedResource[instanceGroupModel, instancegroup.Group]
 }
 
-// heldGroup is the instance group an apply or refresh acts on: the resource
-// that reaches it, its region and project, and the ID and UID state holds.
 type heldGroup struct {
 	r      *instanceGroupResource
 	target clusterTarget
@@ -179,8 +177,6 @@ func instanceGroupPoolsFrom(ctx context.Context, m types.Map, diags *diag.Diagno
 	return out
 }
 
-// groupUpdate is one instance group Update in progress: the scoped update,
-// the group it holds, and the response it fills in.
 type groupUpdate struct {
 	scopedUpdate[instanceGroupModel]
 	group heldGroup

@@ -22,7 +22,7 @@ func TestMain(m *testing.M) {
 func TestHashFileBatchesRejectsNonHexOutput(t *testing.T) {
 	dir := t.TempDir()
 	bad := strings.Repeat("g", 40)
-	script := "#!/bin/sh\n[ \"$1 $2\" = 'hash-object --' ] || exit 1\nprintf '%s\\n' " + bad + "\n"
+	script := "#!/bin/sh\n[ \"$1 $2 $3 $4\" = '-c core.fsmonitor=false hash-object --' ] || exit 1\nprintf '%s\\n' " + bad + "\n"
 	if err := os.WriteFile(filepath.Join(dir, "git"), []byte(script), 0o700); err != nil {
 		t.Fatal(err)
 	}
@@ -36,41 +36,47 @@ func TestHashFileBatchesRejectsNonHexOutput(t *testing.T) {
 // treeFiles is a throwaway tree shaped like this repository, for what the
 // record's hashes cover.
 var treeFiles = map[string]string{
-	managedResourceFloor:                    "k0rdent_kubernetes_cluster\nk0rdent_network\n",
-	"ci/real-api/api-version":               "v1.3.0-rc.5\n",
-	"ci/fake-drift-accepted.json":           "[]\n",
-	"ci/real-api/lifecycle/main.tf":         "# lifecycle\n",
-	"ci/real-api/peering/main.tf":           "# peering\n",
-	"internal/tools/fakeapi/main.go":        "package main\n",
-	"internal/tools/fakedrift/main.go":      "package main\n",
-	"internal/tools/realapi/main.go":        "package main\n",
-	"internal/realapi/check.go":             "package realapi\n",
-	"internal/realapi/capture.go":           "package realapi\n",
-	"internal/realapi/coverage.go":          "package realapi\n",
-	"internal/realapi/cli.go":               "package realapi\n",
-	"internal/realapi/hardware.go":          "package realapi\n",
-	"internal/execpath/execpath.go":         "package execpath\n",
-	"internal/realapi/kubernetes.go":        "package realapi\n",
-	"internal/realapi/inventory.go":         "package realapi\n",
-	"internal/realapi/record.go":            "package realapi\n",
-	"internal/realapi/live_results.go":      "package realapi\n",
-	"internal/realapi/process_unix.go":      "package realapi\n",
-	"internal/realapi/process_windows.go":   "package realapi\n",
-	"internal/realapi/stack.go":             "package realapi\n",
-	"internal/realapi/tf.go":                "package realapi\n",
-	"internal/realapi/tf_args.go":           "package realapi\n",
-	"internal/realapi/live.go":              "package realapi\n",
-	"internal/repocheck/check.go":           "package repocheck\n",
-	"internal/walkthrough/walkthrough.go":   "package walkthrough\n",
-	"examples/live/main.tf":                 "# live\n",
-	"examples/walkthrough/look/main.tf":     "# look\n",
-	"main.go":                               "package main\n",
-	"go.mod":                                "module example.com/p\n",
-	"go.sum":                                "",
-	"internal/k0rdent/client.go":            "package k0rdent\n",
-	"internal/provider/resource.go":         "package provider\n",
-	"internal/provider/resource_test.go":    "package provider\n",
-	"internal/acceptance/lifecycle_test.go": "package acceptance\n",
+	managedResourceFloor:                       "k0rdent_kubernetes_cluster\nk0rdent_network\n",
+	"ci/real-api/api-version":                  "v1.3.0-rc.5\n",
+	"ci/fake-drift-accepted.json":              "[]\n",
+	"ci/real-api/lifecycle/main.tf":            "# lifecycle\n",
+	"ci/real-api/peering/main.tf":              "# peering\n",
+	"internal/tools/fakeapi/main.go":           "package main\n",
+	"internal/tools/fakedrift/main.go":         "package main\n",
+	"internal/tools/realapi/main.go":           "package main\n",
+	"internal/realapi/check.go":                "package realapi\n",
+	"internal/realapi/capture.go":              "package realapi\n",
+	"internal/realapi/coverage.go":             "package realapi\n",
+	"internal/realapi/cli.go":                  "package realapi\n",
+	"internal/realapi/hardware.go":             "package realapi\n",
+	"internal/execpath/execpath.go":            "package execpath\n",
+	"internal/realapi/kubernetes.go":           "package realapi\n",
+	"internal/realapi/hardware_walkthrough.go": "package realapi\n",
+	"internal/realapi/pool_layout.go":          "package realapi\n",
+	"internal/realapi/pool_check.tf":           "# pool check\n",
+	"internal/realapi/pool_override.tf":        "# pool override\n",
+	"internal/realapi/pool_metadata.go":        "package realapi\n",
+	"internal/realapi/pool_nodes.go":           "package realapi\n",
+	"internal/realapi/inventory.go":            "package realapi\n",
+	"internal/realapi/record.go":               "package realapi\n",
+	"internal/realapi/live_results.go":         "package realapi\n",
+	"internal/realapi/process_unix.go":         "package realapi\n",
+	"internal/realapi/process_windows.go":      "package realapi\n",
+	"internal/realapi/stack.go":                "package realapi\n",
+	"internal/realapi/tf.go":                   "package realapi\n",
+	"internal/realapi/tf_args.go":              "package realapi\n",
+	"internal/realapi/live.go":                 "package realapi\n",
+	"internal/repocheck/check.go":              "package repocheck\n",
+	"internal/walkthrough/walkthrough.go":      "package walkthrough\n",
+	"examples/live/main.tf":                    "# live\n",
+	"examples/walkthrough/look/main.tf":        "# look\n",
+	"main.go":                                  "package main\n",
+	"go.mod":                                   "module example.com/p\n",
+	"go.sum":                                   "",
+	"internal/k0rdent/client.go":               "package k0rdent\n",
+	"internal/provider/resource.go":            "package provider\n",
+	"internal/provider/resource_test.go":       "package provider\n",
+	"internal/acceptance/lifecycle_test.go":    "package acceptance\n",
 }
 
 var testManagedResources = []string{"k0rdent_kubernetes_cluster", "k0rdent_network"}
@@ -160,6 +166,24 @@ func TestCheckRecordRequiresLifecycleSteps(t *testing.T) {
 			}
 			failsWith(t, "release without "+missing, repo, true, "missing required passing steps: "+missing)
 		})
+	}
+}
+
+func TestTreeHashDisablesGitFSMonitor(t *testing.T) {
+	repo := newTree(t)
+	const hook = ".git/fsmonitor-hook"
+	const marker = ".git/fsmonitor-ran"
+	script := "#!/bin/sh\n: > " + marker + "\nprintf 'fixture\\000'\n"
+	if err := os.WriteFile(filepath.Join(repo, hook), []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	gitIn(t, repo, "config", "--local", "core.fsmonitor", hook)
+
+	if _, err := TreeHash("code", repo); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(repo, marker)); !os.IsNotExist(err) {
+		t.Fatalf("expected the fsmonitor marker to be absent after TreeHash, stat returned %v", err)
 	}
 }
 

@@ -37,8 +37,6 @@ func onCreateTimeoutSchemaAttributeFor(kind string) schema.StringAttribute {
 	}
 }
 
-// keptCreateWarning is the warning a create returns instead of an error when
-// it stops waiting and keeps its row untainted, and the state it last read.
 func keptCreateWarning(kind, resourceName, refresh string, err error) (string, diag.Diagnostic) {
 	last := creatingState
 	var stopped stoppedWaiting
@@ -64,14 +62,10 @@ func keepsOnTimeout(onCreateTimeout types.String) bool {
 	return onCreateTimeout.ValueString() == createTimeoutKeeps
 }
 
-// keepsStoppedCreate reports a create wait that stopped while the create
-// still ran, and whose row stays untainted. The create returned a verified
-// UID, and either the run was interrupted or `on_create_timeout` is `keep`.
 func keepsStoppedCreate(err error, uid string, keep bool) bool {
 	return uid != "" && stillRunning(err) && !failedWhenStopped(err) && (keep || waitInterrupted(err))
 }
 
-// interruptedRun reports a run that was interrupted, not one out of time.
 func interruptedRun(ctx context.Context) bool {
 	return ctx.Err() != nil && !errors.Is(ctx.Err(), context.DeadlineExceeded)
 }

@@ -5,6 +5,12 @@ package fake
 func seedKindCatalog(catalog []fakeClusterType) {
 	for i := range catalog {
 		ct := &catalog[i]
+		if ct.id == "walkthrough-two-workers" {
+			// Kind reserves a standalone control plane and GPU hardware for
+			// this fixture, and its mock workload reports no endpoint or health timestamp.
+			ct.kindMockStandalone = true
+			continue
+		}
 		if ct.id != "gpu-training" {
 			continue
 		}

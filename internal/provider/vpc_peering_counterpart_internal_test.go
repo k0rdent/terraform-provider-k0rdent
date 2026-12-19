@@ -68,7 +68,6 @@ func createPeeringToward(t *testing.T, server *httptest.Server) diag.Diagnostics
 	return createPeeringTo(t, server, peerRemote)
 }
 
-// createPeeringTo is createPeeringToward with the remote VPC named.
 func createPeeringTo(t *testing.T, server *httptest.Server, remote string) diag.Diagnostics {
 	t.Helper()
 	r := withMeta(&vpcPeeringResource{}, testClusterMeta(t, server.URL, time.Minute))

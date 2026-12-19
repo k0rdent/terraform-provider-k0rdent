@@ -88,7 +88,8 @@ func upgradeCases() map[string]upgradeCase {
 					"accelerator":            knownvalue.StringExact("gpu"),
 					"node.kubernetes.io/gpu": knownvalue.StringExact("true"),
 				})),
-				plancheck.ExpectKnownValue(clusterAddr, tfjsonpath.New("node_pool").AtMapKey(accWorkerPool).AtMapKey("taints"), knownvalue.ListExact([]knownvalue.Check{
+				plancheck.ExpectKnownValue(clusterAddr, tfjsonpath.New("node_pool").AtMapKey(accWorkerPool).AtMapKey("taints"), knownvalue.Null()),
+				plancheck.ExpectKnownValue(clusterAddr, tfjsonpath.New("node_pool").AtMapKey(accWorkerPool).AtMapKey("effective_taints"), knownvalue.ListExact([]knownvalue.Check{
 					knownvalue.ObjectExact(map[string]knownvalue.Check{
 						"key":    knownvalue.StringExact("accelerator"),
 						"value":  knownvalue.Null(),
@@ -409,20 +410,22 @@ func TestUpgradePoolMetadataDrift(t *testing.T) {
 		extraPool      bool
 		baseline, want []string
 	}{
-		{name: "allows backfill", previous: "0.1.0", after: map[string]any{"labels": labels, "taints": taints}},
-		{name: "allows backfill from rc.2", previous: "0.1.0-rc.2", after: map[string]any{"labels": labels, "taints": taints}},
-		{name: "allows missing API fields", previous: "0.1.0", after: map[string]any{"labels": labels, "taints": nil}},
-		{name: "reports another release", previous: "0.1.1", after: map[string]any{"labels": labels, "taints": taints},
-			want: []string{`node_pool["workers"].labels`, `node_pool["workers"].taints`}},
+		{name: "allows backfill", previous: "0.1.0", after: map[string]any{"labels": labels, "effective_taints": taints}},
+		{name: "allows backfill from rc.2", previous: "0.1.0-rc.2", after: map[string]any{"labels": labels, "effective_taints": taints}},
+		{name: "allows missing API fields", previous: "0.1.0", after: map[string]any{"labels": labels, "effective_taints": nil}},
+		{name: "reports written taints backfilled", previous: "0.1.0", after: map[string]any{"labels": labels, "taints": taints},
+			want: []string{`node_pool["workers"].taints`}},
+		{name: "reports another release", previous: "0.1.1", after: map[string]any{"labels": labels, "effective_taints": taints},
+			want: []string{`node_pool["workers"].effective_taints`, `node_pool["workers"].labels`}},
 		{name: "reports count and name", previous: "0.1.0", after: map[string]any{"node_count": 2, "name": "renamed", "labels": labels},
 			want: []string{`node_pool["workers"].name`, `node_pool["workers"].node_count`}},
-		{name: "reports name beyond count baseline", previous: "0.1.0", after: map[string]any{"node_count": 2, "name": "renamed", "taints": taints},
+		{name: "reports name beyond count baseline", previous: "0.1.0", after: map[string]any{"node_count": 2, "name": "renamed", "effective_taints": taints},
 			baseline: []string{`node_pool["workers"].node_count`}, want: []string{`node_pool["workers"].name`}},
 		{name: "reports new pool", previous: "0.1.0", after: map[string]any{"labels": labels}, extraPool: true,
 			want: []string{`node_pool["extra"]`}},
-		{name: "reports published metadata changing", previous: "0.1.0", before: map[string]any{"labels": labels, "taints": taints},
-			after: map[string]any{"labels": map[string]any{"workload": "other"}, "taints": nil},
-			want:  []string{`node_pool["workers"].labels`, `node_pool["workers"].taints`}},
+		{name: "reports published metadata changing", previous: "0.1.0", before: map[string]any{"labels": labels, "effective_taints": taints},
+			after: map[string]any{"labels": map[string]any{"workload": "other"}, "effective_taints": nil},
+			want:  []string{`node_pool["workers"].effective_taints`, `node_pool["workers"].labels`}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
@@ -510,7 +513,8 @@ func clusterPoolDrift(before, after any, allowBackfill bool) []string {
 		}
 		for _, field := range unionKeys(old, live) {
 			// v0.1.0 never stored these computed fields. An API may omit either.
-			if allowBackfill && old[field] == nil && (field == "labels" || field == "taints") {
+			// `taints` holds only what a configuration writes, so it isn't one.
+			if allowBackfill && old[field] == nil && (field == "labels" || field == "effective_taints") {
 				continue
 			}
 			if !reflect.DeepEqual(old[field], live[field]) {

@@ -75,8 +75,6 @@ func replacedOtherwise(plan, state instanceGroupModel) bool {
 	return !plan.ClusterType.Equal(state.ClusterType) || !sameGroupIdentity(plan, state) || !plan.SSHAccess.Equal(state.SSHAccess)
 }
 
-// sameGroupIdentity reports whether plan and state name the same group:
-// the same ID in the same region and project.
 func sameGroupIdentity(plan, state instanceGroupModel) bool {
 	return plan.ID.Equal(state.ID) && plan.Region.Equal(state.Region) && plan.Project.Equal(state.Project)
 }

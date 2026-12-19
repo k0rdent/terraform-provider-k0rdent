@@ -2,6 +2,8 @@ package provider
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"net/http"
 
 	"github.com/hashicorp/terraform-plugin-framework/diag"
@@ -105,9 +107,18 @@ func (u *clusterUpdate) tagsToRetag(ctx context.Context, tags *map[string]string
 	return sent, true
 }
 
+// changesSecurityGroups compares the plan with the state it was made from as
+// well as the live list, so a list that moved after the plan isn't sent back.
+func (u *clusterUpdate) changesSecurityGroups() bool {
+	if u.hasSavedPlanBase() && u.plan.SecurityGroups.Equal(u.prior.SecurityGroups) {
+		return false
+	}
+	return securityGroupsChanged(u.plan, u.state)
+}
+
 func (u *clusterUpdate) writeSecurityGroups(ctx context.Context) bool {
 	// A PATCH of its own: the platform answers 422 to `securityGroups` sent with any other field.
-	if !securityGroupsChanged(u.plan, u.state) {
+	if !u.changesSecurityGroups() {
 		return true
 	}
 	if !u.confirm(ctx) {
@@ -158,4 +169,68 @@ func (u *clusterUpdate) writeStorage(ctx context.Context) bool {
 	}
 	u.resp.Diagnostics.Append(u.r.raiseStorage(ctx, u.h, u.plan.StorageCeilingGiB, wait)...)
 	return !u.resp.Diagnostics.HasError()
+}
+
+// writePoolMetadata sends the configured labels and taints that differ from
+// the cluster's, in one PATCH of their own: the platform answers 422 to
+// `nodePools` sent with any other field. It goes before a scale, so nodes a
+// scale-up adds register with the new sets. An operation the cluster is
+// still running is waited out first, as a scale waits.
+func (u *clusterUpdate) writePoolMetadata(ctx context.Context) bool {
+	if len(u.poolMetadata) == 0 {
+		return true
+	}
+	if !u.confirm(ctx) {
+		return false
+	}
+	entries, ok := u.poolMetadataEntriesOnceSettled(ctx)
+	if !ok || len(entries) == 0 {
+		return ok
+	}
+	u.queued = true
+	// The write permit checks the entries against its own read.
+	patchCtx := context.WithValue(ctx, clusterPoolMetadataPatchKey{}, entries)
+	if _, sent := u.patch(patchCtx, "change the node pools' labels and taints", "node pool labels and taints update",
+		k0rdent.ClusterUpdateRequest{NodePools: &entries}); !sent {
+		return false
+	}
+	settled, err := u.r.observeClusterSettlement(ctx, u.h, "the cluster to apply its node pools' labels and taints",
+		u.afterWrites(u.updateReader("node pool labels and taints poll")), clusterReadStates)
+	if err != nil {
+		var failed failedClusterWait
+		if errors.As(err, &failed) || settled != nil && cluster.LifecycleState(*settled) == k0rdent.ClusterStateFailed {
+			// An unconfirmed rollback settles failed. Record that, not the cluster from before the write.
+			u.recordAfterFailedPoolMetadata(ctx)
+		}
+		addClusterWaitError(&u.resp.Diagnostics, "The cluster did not settle after its node pools' labels and taints changed",
+			changeKeepsRunning, err)
+		return false
+	}
+	kept, missing := poolMetadataUpdates(u.poolMetadata, *settled)
+	if len(missing) != 0 {
+		addUnreportedPoolsError(&u.resp.Diagnostics, missing, "after the change, so it can't be confirmed.")
+		return false
+	}
+	if len(kept) != 0 {
+		// State records what the platform reports, not the plan.
+		u.recordAfterFailedPoolMetadata(ctx)
+		u.resp.Diagnostics.AddError("The platform kept the node pools' previous labels or taints",
+			fmt.Sprintf("Pools %s settled without the configured sets%s. Nothing else was changed after it. "+
+				"Plan again to see the sets the platform reports, then fix the cause and apply again.",
+				poolIDs(kept), operationOutcome(settled)))
+		return false
+	}
+	return true
+}
+
+func operationOutcome(c *cluster.Observation) string {
+	op := c.Operation
+	if op == nil || op.Status == nil {
+		return ""
+	}
+	out := fmt.Sprintf(": the operation reports %s", *op.Status)
+	if op.Message != nil && *op.Message != "" {
+		out += fmt.Sprintf(" (%s)", *op.Message)
+	}
+	return out
 }

@@ -11,6 +11,7 @@ import (
 	"strconv"
 
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent"
+	"github.com/k0rdent/terraform-provider-k0rdent/internal/realapi"
 )
 
 var errHardwareScaleMinimum = errors.New("scaling up from zero needs minimum 0")
@@ -31,14 +32,8 @@ func (d *hardwareReleaseDriver) checkStepCapacity(ctx context.Context, step rele
 	if capacityErr != nil && (!errors.Is(capacityErr, errHardwareCapacityInsufficient) || capacity.Budget < hardwareNodeFloor) {
 		return capacityErr
 	}
-	if step.Step != stepPreflight {
-		peak, err := hardwareStepNodes(ctx, d.do, step.Step)
-		if err != nil {
-			return err
-		}
-		if err := capacity.checkPeak(step.Step, peak); err != nil {
-			return err
-		}
+	if err := d.checkWalkthroughCapacity(ctx, step.Step, capacity); err != nil {
+		return err
 	}
 	if capacityErr != nil {
 		return capacityErr
@@ -51,6 +46,29 @@ func (d *hardwareReleaseDriver) checkStepCapacity(ctx context.Context, step rele
 			*capacity.QuotaHeadroom, capacity.Budget, len(capacity.Pools))
 	}
 	return nil
+}
+
+func (d *hardwareReleaseDriver) checkWalkthroughCapacity(ctx context.Context, step string, capacity hardwareCapacity) error {
+	switch step {
+	case stepPreflight, stepRest:
+		pools, err := hardwareClusterPools(ctx, d.do, d.do["REAL_API_CLUSTER_TYPE"])
+		if err != nil {
+			return err
+		}
+		layout := realapi.PlanPoolWalkthrough(pools, true, true, capacity.Budget)
+		if layout.Skip != "" {
+			fmt.Fprintln(d.report, "Pool metadata checks skipped:", layout.Skip)
+		} else if layout.GrowSkip != "" {
+			fmt.Fprintln(d.report, "Pool metadata growth skipped:", layout.GrowSkip)
+		}
+		return capacity.checkPeak(stepRest, layout.Peak())
+	default:
+		peak, err := hardwareStepNodes(ctx, d.do, step)
+		if err != nil {
+			return err
+		}
+		return capacity.checkPeak(step, peak)
+	}
 }
 
 func (c hardwareCapacity) checkPeak(step string, peak int64) error {
@@ -76,7 +94,7 @@ func hardwareStorageType(e env) string {
 func hardwareStepNodes(ctx context.Context, e env, step string) (int64, error) {
 	id := e["ACC_REAL_CLUSTER_TYPE"]
 	switch step {
-	case stepUpgrade, stepRest:
+	case stepUpgrade:
 		id = e["REAL_API_CLUSTER_TYPE"]
 	case stepStorage:
 		id = hardwareStorageType(e)
@@ -86,8 +104,6 @@ func hardwareStepNodes(ctx context.Context, e env, step string) (int64, error) {
 		return 0, err
 	}
 	switch step {
-	case stepRest:
-		return hardwareWalkthroughNodes(pools)
 	case stepUpgrade:
 		return hardwareUpgradeNodes(pools)
 	case stepSmoke:
