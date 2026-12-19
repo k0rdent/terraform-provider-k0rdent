@@ -3,26 +3,24 @@ package main
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"io"
-	"net/http"
-	"net/http/httptest"
 	"net/url"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/k0rdent/terraform-provider-k0rdent/internal/realapi"
 )
 
 func fixtureHardwareSteps() []releaseStep {
-	return []releaseStep{
-		{hardwareTerraform, "preflight"}, {hardwareTerraform, "upgrade"},
-		{hardwareTerraform, "pipeline"}, {"terraform/1.17.2", "smoke"},
-		{"tofu/1.13.11", "smoke"}, {"terraform/1.17.2", "pipeline"},
-		{hardwareTerraform, "storage"}, {hardwareTerraform, "rest"}, {hardwareTerraform, "sweep"},
-	}
+	return hardwareReleaseSteps([]string{hardwareTerraform, "terraform/1.17.2", "tofu/1.13.11"})
 }
 
 func TestHardwareReleaseRequiresPipelineInputsBeforeCheckingCLIs(t *testing.T) {
@@ -57,7 +55,11 @@ func TestHardwareResumeScopeIncludesEndpointPath(t *testing.T) {
 	repo := t.TempDir()
 	t.Chdir(repo)
 	testGit(t, repo, "init", "-q")
-	testGit(t, repo, "commit", "--allow-empty", "-qm", "Provider source")
+	if err := os.WriteFile(".go-release-version", []byte(strings.TrimPrefix(runtime.Version(), "go")), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	testGit(t, repo, "add", ".go-release-version")
+	testGit(t, repo, "commit", "-qm", "Provider source")
 	driverFor := func(endpoint string) *hardwareReleaseDriver {
 		t.Helper()
 		directory := t.TempDir()
@@ -323,22 +325,17 @@ func TestHardwareReleaseDecisionOrder(t *testing.T) {
 	for _, step := range sequence {
 		tiers = append(tiers, hardwareTier(step))
 	}
-	if want := []int{1, 1, 1, 2, 2, 3, 3, 3, 0}; !slices.Equal(tiers, want) {
+	if want := []int{1, 1, 1, 1, 1, 1, 2, 2, 3, 3, 3, 3, 0}; !slices.Equal(tiers, want) {
 		t.Fatalf("tiers %v, want %v", tiers, want)
 	}
 }
 
-func TestHardwareCapacityIsCheckedAgainBeforeDeferredPipelines(t *testing.T) {
+func TestHardwareCapacityIsCheckedForEveryCreatingStage(t *testing.T) {
 	t.Parallel()
-	var checked []string
 	for _, step := range fixtureHardwareSteps() {
-		if checksHardwareCapacity(step) {
-			checked = append(checked, stageName(step))
+		if checksHardwareCapacity(step) != (step.Step != stepSweep) {
+			t.Errorf("%s has incorrect capacity check", stageName(step))
 		}
-	}
-	want := []string{"preflight", "smoke:terraform/1.17.2", "smoke:tofu/1.13.11", "pipeline:terraform/1.17.2", "rest"}
-	if !slices.Equal(checked, want) {
-		t.Fatalf("capacity checks = %v, want %v", checked, want)
 	}
 }
 
@@ -418,77 +415,17 @@ func TestHardwareReleaseRejectsLoopbackIndependentOfKindGatewayRules(t *testing.
 	}
 }
 
-func TestHardwareRestWaitsForUnavailableStorage(t *testing.T) {
-	makeDir := t.TempDir()
-	script := "#!/bin/sh\n: > \"$MAKE_MARKER\"\n"
-	if err := os.WriteFile(filepath.Join(makeDir, "make"), []byte(script), 0o700); err != nil {
-		t.Fatal(err)
-	}
-	path := makeDir + string(os.PathListSeparator) + os.Getenv("PATH")
-	t.Setenv("PATH", path)
-	for _, stepName := range []string{stepStorage, stepRest} {
-		t.Run(stepName, func(t *testing.T) {
-			makeMarker := filepath.Join(t.TempDir(), "make-called")
-			quota := hardwareQuotaHTTP(t, "8")
-			api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				switch r.Method + " " + r.URL.Path {
-				case "GET /v1/regions/region-a/compute/cluster-types/fixture-type":
-					w.Header().Set("Content-Type", "application/json")
-					if _, writeErr := w.Write([]byte(`{"status":"available","nodePools":[{"role":"worker"}]}`)); writeErr != nil {
-						t.Errorf("writing test response: %v", writeErr)
-					}
-				case "GET /v1/regions/region-a/storage/share-types":
-					var entries string
-					const inactive = `{"state":"creating"}`
-					switch r.URL.Query().Get("offset") {
-					case "", "0":
-						entries = strings.Repeat(inactive+",", 499) + inactive
-					case "500":
-						entries = inactive
-					default:
-						w.WriteHeader(http.StatusBadRequest)
-						return
-					}
-					w.Header().Set("Content-Type", "application/json")
-					if _, writeErr := w.Write([]byte(`{"shareTypes":[` + entries + `],"totalCount":501}`)); writeErr != nil {
-						t.Errorf("writing test response: %v", writeErr)
-					}
-				default:
-					quota.ServeHTTP(w, r)
-				}
-			}))
-			t.Cleanup(api.Close)
-			prom := httptest.NewServer(hardwareCapacityHTTP(t, []int{8}, 0, ""))
-			t.Cleanup(prom.Close)
-			settings := hardwarePreflightEnv(api.URL, prom.URL)
-			settings["REAL_API_CLUSTER_TYPE"] = "fixture-type"
-			settings["PATH"] = path
-			settings["MAKE_MARKER"] = makeMarker
-			var report bytes.Buffer
-			driver := hardwareReleaseDriver{do: settings, directory: t.TempDir(), cliDir: t.TempDir(), report: &report}
-			err := driver.run(t.Context(), releaseStep{CLI: hardwareTerraform, Step: stepName})
-			if !errors.Is(err, errHardwareStorageUnavailable) {
-				_, markerErr := os.Stat(makeMarker)
-				t.Fatalf("%s returned %v and invoked make = %t, want the typed storage wait before make", stepName, err, markerErr == nil)
-			}
-			if _, err := os.Stat(makeMarker); !errors.Is(err, os.ErrNotExist) {
-				t.Fatalf("%s invoked make despite unavailable storage", stepName)
-			}
-		})
-	}
-}
-
 func TestHardwareReleaseSweepsAfterFailureAndCancellation(t *testing.T) {
 	t.Parallel()
 	steps := fixtureHardwareSteps()
 	ctx, cancel := context.WithCancel(t.Context())
 	t.Cleanup(cancel)
-	firstSmoke := steps[3]
+	firstSmoke := slices.Index(steps, releaseStep{CLI: "terraform/1.17.2", Step: stepSmoke})
 	failure := errors.New("smoke interrupted")
 	var executed []releaseStep
 	action := func(ctx context.Context, step releaseStep) error {
 		executed = append(executed, step)
-		if step == firstSmoke {
+		if step == steps[firstSmoke] {
 			cancel()
 			return failure
 		}
@@ -502,11 +439,11 @@ func TestHardwareReleaseSweepsAfterFailureAndCancellation(t *testing.T) {
 	if err := runHardwareRelease(ctx, steps, nil, "", action, journal); !errors.Is(err, failure) {
 		t.Fatalf("run error %v, want %v", err, failure)
 	}
-	want := append(slices.Clone(steps[:4]), steps[len(steps)-1])
+	want := append(slices.Clone(steps[:firstSmoke+1]), steps[len(steps)-1])
 	if !slices.Equal(executed, want) {
 		t.Fatalf("ran %v, should stop after smoke and sweep: %v", executed, want)
 	}
-	if len(logged) != len(steps) || logged[3].Status != "failed" || logged[4].Status != "skipped" ||
+	if len(logged) != len(steps) || logged[firstSmoke].Status != "failed" || logged[firstSmoke+1].Status != "skipped" ||
 		logged[len(logged)-1].Status != proofPassed {
 		t.Fatalf("incomplete failure and sweep journal: %+v", logged)
 	}
@@ -515,10 +452,10 @@ func TestHardwareReleaseSweepsAfterFailureAndCancellation(t *testing.T) {
 func TestHardwareTierThreeRecordsCapacityThenContinuesToSweep(t *testing.T) {
 	t.Parallel()
 	steps := fixtureHardwareSteps()
-	waitingStep := steps[5]
+	waiting := slices.Index(steps, releaseStep{CLI: "terraform/1.17.2", Step: stepPipeline})
 	var rows []releaseProofRow
 	err := runHardwareRelease(t.Context(), steps, nil, "", func(_ context.Context, step releaseStep) error {
-		if step == waitingStep {
+		if step == steps[waiting] {
 			return errHardwareCapacityInsufficient
 		}
 		return nil
@@ -529,7 +466,7 @@ func TestHardwareTierThreeRecordsCapacityThenContinuesToSweep(t *testing.T) {
 	if err != nil || len(rows) != len(steps) {
 		t.Fatalf("release returned %v with results %v", err, rows)
 	}
-	if !qualifiesForHardwareWait(rows[5]) || rows[6].Status != proofPassed || rows[len(rows)-1].Status != proofPassed {
+	if !qualifiesForHardwareWait(rows[waiting]) || rows[waiting+1].Status != proofPassed || rows[len(rows)-1].Status != proofPassed {
 		t.Fatalf("failed to record and continue after the hardware wait: %v", rows)
 	}
 }
@@ -537,8 +474,12 @@ func TestHardwareTierThreeRecordsCapacityThenContinuesToSweep(t *testing.T) {
 func TestHardwareReleaseResumesOnlyAfterPassedPrerequisites(t *testing.T) {
 	t.Parallel()
 	steps := fixtureHardwareSteps()
-	from := stageName(steps[3])
-	previous := []releaseProofRow{{releaseStep: steps[1], Status: proofPassed}}
+	firstSmoke := slices.Index(steps, releaseStep{CLI: "terraform/1.17.2", Step: stepSmoke})
+	from := stageName(steps[firstSmoke])
+	var previous []releaseProofRow
+	for _, step := range steps[1 : firstSmoke-1] {
+		previous = append(previous, releaseProofRow{releaseStep: step, Status: proofPassed})
+	}
 	var executed []releaseStep
 	action := func(_ context.Context, step releaseStep) error {
 		executed = append(executed, step)
@@ -548,11 +489,11 @@ func TestHardwareReleaseResumesOnlyAfterPassedPrerequisites(t *testing.T) {
 	if err := runHardwareRelease(t.Context(), steps, previous, from, action, journal); err == nil || len(executed) > 0 {
 		t.Fatalf("accepted a resume without pipeline proof: steps %v, error %v", executed, err)
 	}
-	previous = append(previous, releaseProofRow{releaseStep: steps[2], Status: proofPassed})
+	previous = append(previous, releaseProofRow{releaseStep: steps[firstSmoke-1], Status: proofPassed})
 	if err := runHardwareRelease(t.Context(), steps, previous, from, action, journal); err != nil {
 		t.Fatal(err)
 	}
-	want := append([]releaseStep{steps[0]}, steps[3:]...)
+	want := append([]releaseStep{steps[0]}, steps[firstSmoke:]...)
 	if !slices.Equal(executed, want) {
 		t.Fatalf("resumed with %v, want %v", executed, want)
 	}
@@ -580,12 +521,13 @@ func TestReleaseUpgradeRunsTheFullSuiteWithAReleaseDeadline(t *testing.T) {
 			if err := os.WriteFile(filepath.Join(directory, "make"), []byte(makeScript), 0o700); err != nil {
 				t.Fatal(err)
 			}
-			t.Setenv("PATH", directory)
-			var report bytes.Buffer
-			driver := &hardwareReleaseDriver{
-				do:        env{"PATH": directory, "RECORD_ARGS": record, "REAL_API_CONFIRM": "hardware.invalid", "DIRS": "cluster"},
-				directory: directory, cliDir: directory, report: &report,
-			}
+			driver := hardwarePlatformDriver(t, 3, 0)
+			path := directory + string(os.PathListSeparator) + os.Getenv("PATH")
+			t.Setenv("PATH", path)
+			driver.do["PATH"] = path
+			driver.do["RECORD_ARGS"] = record
+			driver.do["REAL_API_CONFIRM"] = "hardware.invalid"
+			driver.do["DIRS"] = "cluster"
 			if err := tc.run(t.Context(), driver); err != nil {
 				t.Fatal(err)
 			}
@@ -601,8 +543,28 @@ func TestReleaseUpgradeRunsTheFullSuiteWithAReleaseDeadline(t *testing.T) {
 	}
 }
 
+func TestHardwareUpgradeRecordsStorageSkip(t *testing.T) {
+	t.Parallel()
+	driver := hardwareReleaseDriver{directory: t.TempDir(), report: io.Discard}
+	log := "    upgrade_test.go:12: " + realapi.UpgradeStorageSkip + "\n" +
+		"    --- PASS: TestAccPipeline_UpgradeFromPreviousRelease/walkthrough/cluster (1.2s)\n"
+	if err := driver.verifyReleaseTestLog(stepUpgrade, strings.NewReader(log), nil); err != nil {
+		t.Fatal(err)
+	}
+	step := releaseStep{CLI: hardwareTerraform, Step: stepUpgrade}
+	if err := driver.record(releaseProofRow{releaseStep: step, Status: proofPassed}, nil); err != nil {
+		t.Fatal(err)
+	}
+	row := driver.progress.Receipt.Steps[0]
+	journal := readFile(t, filepath.Join(driver.directory, "hardware-results.jsonl"))
+	if row.Status != proofPassed || row.WaitingForHardware || row.Reason != realapi.UpgradeStorageSkip || !bytes.Contains(journal, []byte(row.Reason)) {
+		t.Fatalf("upgrade did not record the file store exception: %+v, journal %s", row, journal)
+	}
+}
+
 func TestReleaseDoesNotCreditSkippedOrMissingCases(t *testing.T) {
 	t.Parallel()
+	var driver hardwareReleaseDriver
 	cases := []struct {
 		stage  string
 		report string
@@ -621,9 +583,38 @@ func TestReleaseDoesNotCreditSkippedOrMissingCases(t *testing.T) {
 	}
 	index := []string{"TestAccPipeline_RetryWhileCreating", "TestAccPipeline_RecoverAfterRunnerLoss"}
 	for _, c := range cases {
-		err := verifyReleaseTestLog(c.stage, strings.NewReader(c.report), index)
+		err := driver.verifyReleaseTestLog(c.stage, strings.NewReader(c.report), index)
 		if (err == nil) != c.passes {
 			t.Errorf("%s with %q: got %v, want pass = %v", c.stage, c.report, err, c.passes)
+		}
+	}
+}
+
+func TestHardwareSmokeSelectsAnExistingAcceptanceCase(t *testing.T) {
+	t.Parallel()
+	cmd := exec.Command("go", "test", "./internal/acceptance", "-list", "^TestAcc.*AbsoluteClusterTypeCreates$")
+	cmd.Dir = "../../.."
+	cmd.Env = append(os.Environ(), "TF_ACC=")
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("list absolute cluster type acceptance tests: %v\n%s", err, out)
+	}
+	var listed []string
+	for line := range strings.SplitSeq(string(out), "\n") {
+		if strings.HasPrefix(line, "TestAcc") {
+			listed = append(listed, line)
+		}
+	}
+	if len(listed) != 1 {
+		t.Fatalf("listed %v, want one absolute cluster type acceptance test", listed)
+	}
+	source, err := os.ReadFile("hardware_actions.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{"RUN=^" + listed[0] + "$$/^cluster$$", `"` + listed[0] + `/cluster"`} {
+		if !strings.Contains(string(source), want) {
+			t.Errorf("hardware smoke does not use listed acceptance case %s: missing %q", listed[0], want)
 		}
 	}
 }
@@ -631,58 +622,58 @@ func TestReleaseDoesNotCreditSkippedOrMissingCases(t *testing.T) {
 func TestTierDecisionsAreWrittenAtEachBoundary(t *testing.T) {
 	t.Parallel()
 	driver := hardwareReleaseDriver{steps: fixtureHardwareSteps()}
-	for _, step := range driver.steps[:3] {
+	firstSmoke := slices.Index(driver.steps, releaseStep{CLI: "terraform/1.17.2", Step: stepSmoke})
+	for _, step := range driver.steps[:firstSmoke] {
 		driver.progress.Receipt.Steps = append(driver.progress.Receipt.Steps, releaseProofRow{releaseStep: step, Status: proofPassed})
 	}
 	if decision := driver.tierDecision(driver.steps[0]); decision != "" {
 		t.Fatalf("preflight alone records a tier decision: %s", decision)
 	}
-	if decision := driver.tierDecision(driver.steps[2]); !strings.Contains(decision, "passed") {
+	if decision := driver.tierDecision(driver.steps[firstSmoke-1]); !strings.Contains(decision, "passed") {
 		t.Fatalf("missing Tier 1 passing decision: %s", decision)
 	}
-	if decision := driver.tierDecision(driver.steps[4]); !strings.Contains(decision, "Tier 2 is incomplete") {
+	if decision := driver.tierDecision(releaseStep{CLI: "tofu/1.13.11", Step: stepSmoke}); !strings.Contains(decision, "Tier 2 is incomplete") {
 		t.Fatalf("missing Tier 2 incomplete decision: %s", decision)
 	}
 }
 
-func TestKindPipelineReservationCasesSelectBothFailedCreateVariants(t *testing.T) {
+func TestKindPipelineDispatchUsesRequiredCatalogs(t *testing.T) {
 	t.Parallel()
-	ordinary := "TestAccPipeline_DeleteWithARefusedVersion"
 	scale := "TestAccPipeline_ScalesAnEmptyPoolUpAndBackToZero"
 	variant := pipelineFailedCreate + "/replace-destroy"
-	if kindNeedsReservations(ordinary) || !kindNeedsReservations(scale) || !kindNeedsReservations(variant) {
-		t.Fatal("ordinary and reservation-dependent pipeline cases used the wrong catalog")
+	for _, tc := range []struct{ name, mode string }{
+		{"TestAccPipeline_DeleteWithARefusedVersion", ""},
+		{"TestAccPipeline_UnansweredWrite", ""},
+		{"TestAccPipeline_KilledUpdate", kindFixtureKilledUpdate},
+		{scale, kindFixtureRun},
+		{pipelineFailedCreate + "/adopt-destroy", kindFixtureRun},
+		{variant, kindFixtureRun},
+	} {
+		if got := kindPipelineFixtureMode(tc.name); got != tc.mode {
+			t.Errorf("%s fixture mode = %q, want %q", tc.name, got, tc.mode)
+		}
 	}
 	cases := []string{scale, pipelineFailedCreate, pipelineFailedCreate + "/adopt-destroy", variant}
-	want := "RUN=^(" + pipelineFailedCreate + "|" + scale + ")$$"
+	want := "RUN=^(" + pipelineFailedCreate + "|" + scale + `)\z`
 	if got := pipelineAcceptanceSelector(cases); got != want {
 		t.Fatalf("reservation suite selector = %s, want %s", got, want)
 	}
 }
 
-func TestReleasePipelineRequiresASecondProject(t *testing.T) {
-	t.Parallel()
-	for _, project := range []string{"", "main-project", "other-project"} {
-		err := requirePipelineScopeProject(env{"K0RDENT_PROJECT": "main-project", pipelineScopeProject: project})
-		if (err == nil) != (project == "other-project") {
-			t.Errorf("secondary project %q returned %v", project, err)
-		}
-	}
-}
-
 func TestReleasePipelineRequiresEveryTokenScope(t *testing.T) {
 	t.Parallel()
+	var driver hardwareReleaseDriver
 	required := []string{pipelineTokenScope, pipelineTokenScope + "/id", pipelineTokenScope + "/project", pipelineTokenScope + "/region"}
 	var output strings.Builder
 	for _, name := range required[:3] {
 		output.WriteString("--- PASS: " + name + " (0.1s)\n")
 	}
-	if err := verifyReleaseTestLog(stepPipeline, strings.NewReader(output.String()), required); err == nil ||
+	if err := driver.verifyReleaseTestLog(stepPipeline, strings.NewReader(output.String()), required); err == nil ||
 		!strings.Contains(err.Error(), pipelineTokenScope+"/region") {
 		t.Fatalf("pipeline accepted a missing region case: %v", err)
 	}
 	output.WriteString("--- PASS: " + pipelineTokenScope + "/region (0.1s)\n")
-	if err := verifyReleaseTestLog(stepPipeline, strings.NewReader(output.String()), required); err != nil {
+	if err := driver.verifyReleaseTestLog(stepPipeline, strings.NewReader(output.String()), required); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -697,7 +688,13 @@ func TestHardwareEventsOnlyIncludeTheFailureWindow(t *testing.T) {
 	{"message":"new singular event","lastTimestamp":"2026-12-01T12:00:50Z"},
 	{"message":"future","eventTime":"2026-12-01T12:01:10Z"}
 	]}`)
-	got, err := recentHardwareEvents(input, since, until)
+	var response struct {
+		Items []json.RawMessage `json:"items"`
+	}
+	if err := json.Unmarshal(input, &response); err != nil {
+		t.Fatal(err)
+	}
+	got, err := recentHardwareEvents(response.Items, since, until)
 	if err != nil || len(got) != 2 || !strings.Contains(string(got[0]), "new replica event") ||
 		!strings.Contains(string(got[1]), "new singular event") {
 		t.Fatalf("filtered hardware events = %q, error %v", got, err)

@@ -67,7 +67,7 @@ type kindPipelinePool struct {
 func kindPipelinePools(mode string) []kindPipelinePool {
 	control := kindPipelinePool{name: "control-plane", role: "control-plane", cpu: 473, memory: 7351, count: 3}
 	gpu := kindPipelinePool{name: kindFixtureGPU, role: "worker", cpu: 479, memory: 7357, count: 2}
-	if mode == kindFixtureWalkthrough {
+	if mode == kindFixtureWalkthrough || mode == kindFixtureKilledUpdate {
 		control.count = 1
 		return []kindPipelinePool{control, gpu}
 	}
@@ -92,14 +92,14 @@ func TestRunLocalKindFixture(t *testing.T) {
 }
 
 func runKindPipelineFixture(ctx context.Context, args []string, e env, out io.Writer) error {
-	usage := errors.New("usage: release kind-pipeline-fixture run MANIFEST CLI... | walkthrough MANIFEST CLI | cleanup MANIFEST")
+	usage := errors.New("usage: release kind-pipeline-fixture run MANIFEST CLI... | walkthrough MANIFEST CLI | killed-update MANIFEST CLI | cleanup MANIFEST")
 	if len(args) < 2 {
 		return usage
 	}
 	mode := args[0]
 	switch {
-	case mode == "run" && len(args) >= 3:
-	case (mode == kindFixtureWalkthrough) && len(args) == 3:
+	case mode == kindFixtureRun && len(args) >= 3:
+	case (mode == kindFixtureWalkthrough || mode == kindFixtureKilledUpdate) && len(args) == 3:
 	case mode == kindFixtureCleanup && len(args) == 2:
 	default:
 		return usage
@@ -178,7 +178,7 @@ func (f *kindPipelineFixture) exercise(ctx context.Context, target kindFixtureTa
 	if err := f.publish(ctx); err != nil {
 		return err
 	}
-	waitForCapacity = f.mode == kindFixtureWalkthrough
+	waitForCapacity = f.mode == kindFixtureWalkthrough || f.mode == kindFixtureKilledUpdate
 	if f.mode == kindFixtureWalkthrough {
 		return f.runWalkthrough(ctx, clis[0])
 	}
@@ -300,10 +300,6 @@ func (f kindPipelineFixture) ownsMachineType(ctx context.Context, name string) b
 	return err == nil && code == http.StatusOK && row.Name == name &&
 		slices.Contains(row.Selector.Tags[kindFixtureTag], f.Seed) &&
 		slices.Contains(row.Selector.Tags[kindFixtureRunTag], f.runNonce)
-}
-
-func (f kindPipelineFixture) ensureClusterTypeVersion(ctx context.Context) error {
-	return f.ensureClusterTypeVersions(ctx, 1)
 }
 
 func (f kindPipelineFixture) ensureClusterTypeVersions(ctx context.Context, minimum int) error {
@@ -543,19 +539,28 @@ func (f kindPipelineFixture) runCases(ctx context.Context, cli string) error {
 	if err != nil {
 		return err
 	}
-	capacity := httptest.NewServer(http.HandlerFunc(f.capacityReadiness))
-	defer capacity.Close()
-	for _, selector := range []string{
-		"^TestAccPipeline_CreateFails/^(adopt-destroy|replace-destroy)",
-		"^TestAccPipeline_ScalesAnEmptyPoolUpAndBackToZero",
-	} {
-		cmd := exec.Command("make", "-j1", "testacc-pipeline-real", "TF_BIN="+cli, "RUN="+selector, "TESTACC_REAL_PARALLEL=1")
-		cmd.Env = append(f.env.List(), "ACC_REAL_CONFIRM="+gateway.Host, "ACC_REAL_GAPS=subnet-cidr", "ACC_REAL_CLUSTER_TYPE="+f.clusterType(),
-			"ACC_REAL_WORKER_POOL=gpu-worker", "ACC_REAL_PIPELINE_PREFIX=acc-pipeline-"+f.Seed,
+	makeEnv := append(f.env.List(), "ACC_REAL_CONFIRM="+gateway.Host, "ACC_REAL_GAPS=subnet-cidr",
+		"ACC_REAL_CLUSTER_TYPE="+f.clusterType(), "ACC_REAL_WORKER_POOL="+kindFixtureGPU, "ACC_REAL_PIPELINE_PREFIX=acc-pipeline-"+f.Seed)
+	var selectors []string
+	if f.mode == kindFixtureKilledUpdate {
+		selectors = []string{pipelineCaseSelector(pipelineKilledUpdate)}
+		makeEnv = append(makeEnv, "ACC_REAL_PIPELINE_NODE_POOL=", "ACC_REAL_PIPELINE_SCALE_PROBE=0")
+	} else {
+		selectors = []string{
+			"RUN=^TestAccPipeline_CreateFails/^(adopt-destroy|replace-destroy)",
+			"RUN=^TestAccPipeline_ScalesAnEmptyPoolUpAndBackToZero",
+		}
+		capacity := httptest.NewServer(http.HandlerFunc(f.capacityReadiness))
+		defer capacity.Close()
+		makeEnv = append(makeEnv,
 			"ACC_REAL_PIPELINE_FAILED_CREATE_BLOCKER=1", "ACC_REAL_PIPELINE_FAILED_CREATE_POOL=",
 			"ACC_REAL_PIPELINE_KIND_CAPACITY_URL="+capacity.URL,
 			"ACC_REAL_PIPELINE_SCALE_BASE_POOL=cpu-worker", "ACC_REAL_PIPELINE_SCALE_CLUSTER_ID=acc-pipeline-"+f.Seed+"-scale",
 			`ACC_REAL_PIPELINE_NODE_POOL={"control-plane":{"node_count":3},"cpu-worker":{"node_count":1},"gpu-worker":{"node_count":2}}`)
+	}
+	for _, selector := range selectors {
+		cmd := exec.Command("make", "-j1", "testacc-kind", "TF_BIN="+cli, selector, "TESTACC_REAL_PARALLEL=1")
+		cmd.Env = makeEnv
 		cmd.Stdout, cmd.Stderr = f.out, f.out
 		if runErr := runHardwareProcess(ctx, cmd, hardwareInterruptGrace); runErr != nil {
 			return fmt.Errorf("kind pipeline fixture test %s: %w", selector, runErr)

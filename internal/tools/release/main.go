@@ -2,15 +2,13 @@ package main
 
 import (
 	"context"
-	"fmt"
 	"io"
 	"os"
-	"os/exec"
 	"os/signal"
-	"strings"
 	"syscall"
 
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/cliout"
+	"github.com/k0rdent/terraform-provider-k0rdent/internal/kindtarget"
 )
 
 func main() {
@@ -27,55 +25,93 @@ func run(args []string, e env, stdout, stderr io.Writer) int {
 
 func subcommand(args []string, e env, stdout, stderr *cliout.Writer) int {
 	if len(args) == 0 {
-		stderr.Println("usage: release tag|proof|proof-commit|artifacts|signatures|signing-reminder|hardware|kind|kind-pipeline-fixture ...")
+		stderr.Println("usage: release tag|registry-install|proof|proof-commit|record-binaries|artifacts|signatures|signing-reminder|hardware|kind|kind-pipeline-fixture ...")
 		return 2
 	}
 	switch args[0] {
+	case "registry-install":
+		return registryInstall(args[1:], stdout, stderr)
 	case "tag":
-		return validateTag(tagValidation{env: e, gh: execGH(e), out: stdout})
+		return validateTag(tagValidation{env: e, gh: githubQueries(e), out: stdout})
 	case "proof":
 		return verifyProofCommand(args[1:], e, stdout, stderr)
 	case "proof-commit":
-		return verifyProofCommitCommand(args[1:], e, "", execGHWithStderr(e, io.Discard), stdout, stderr)
+		return verifyProofCommitCommand(args[1:], e, "", githubQueries(e), stdout, stderr)
 	case proofHardware:
 		return runReleaseCheck(args, e, stdout, stderr, startHardwareRelease)
 	case "kind":
 		return runReleaseCheck(args, e, stdout, stderr, startKindRelease)
 	case "kind-api-check":
 		return runReleaseCheck(args, e, stdout, stderr, runKindAPICheck)
+	case "kind-pipeline-check":
+		return checkKindPipelineTarget(e, stderr)
 	case "kind-pipeline-fixture":
 		return runReleaseCheckCommand(args[0], e, stdout, stderr, func(ctx context.Context, e env, out io.Writer) error {
 			return runKindPipelineFixtureCommand(ctx, args[1:], e, out)
 		})
+	case "record-binaries":
+		return recordBinariesCommand(args, stderr)
 	case "artifacts":
-		dir := "dist"
-		if len(args) > 1 {
-			dir = args[1]
-		}
-		if err := validateArtifacts(".", dir, e, stdout); err != nil {
-			stderr.Printf("release artifact validation: %v\n", err)
-			return 1
-		}
-		return 0
+		return artifactsCommand(args, e, stdout, stderr)
 	case "signatures":
-		if len(args) != 2 || args[1] == "" {
-			stderr.Println("usage: release signatures <base>..<head>")
-			return 2
-		}
-		return verifySignatures("", args[1], signatureRepo(e), execGHWithStderr(e, io.Discard), stdout, stderr)
+		return signaturesCommand(args, e, stdout, stderr)
 	case "signing-reminder":
-		if len(args) != 2 {
-			stderr.Println("usage: release signing-reminder DUE_FILE")
-			return 2
-		}
-		if err := remind(args[1], e, execGH(e), stdout); err != nil {
-			stderr.Printf("signing key reminder: %v\n", err)
-			return 1
-		}
-		return 0
+		return signingReminderCommand(args, e, stdout, stderr)
 	}
 	stderr.Printf("release: no subcommand %q\n", args[0])
 	return 2
+}
+
+func checkKindPipelineTarget(e env, stderr *cliout.Writer) int {
+	if !kindtarget.IsLocalPipeline(e["K0RDENT_ENDPOINT"], e["REAL_API_KUBE_CONTEXT"]) {
+		stderr.Println("kind pipeline checks require a loopback HTTP gateway and a kind kube context")
+		return 1
+	}
+	return 0
+}
+
+func recordBinariesCommand(args []string, stderr *cliout.Writer) int {
+	if len(args) != 4 {
+		stderr.Println("usage: release record-binaries DIST VERSION MANIFEST")
+		return 2
+	}
+	if err := recordReleaseBinaryHashes(args[1], args[2], args[3]); err != nil {
+		stderr.Printf("record release binaries: %v\n", err)
+		return 1
+	}
+	return 0
+}
+
+func artifactsCommand(args []string, e env, stdout, stderr *cliout.Writer) int {
+	dir := "dist"
+	if len(args) > 1 {
+		dir = args[1]
+	}
+	if err := validateArtifacts(".", dir, e, stdout); err != nil {
+		stderr.Printf("release artifact validation: %v\n", err)
+		return 1
+	}
+	return 0
+}
+
+func signaturesCommand(args []string, e env, stdout, stderr *cliout.Writer) int {
+	if len(args) != 2 || args[1] == "" {
+		stderr.Println("usage: release signatures <base>..<head>")
+		return 2
+	}
+	return verifySignatures("", args[1], signatureRepo(e), githubQueries(e), stdout, stderr)
+}
+
+func signingReminderCommand(args []string, e env, stdout, stderr *cliout.Writer) int {
+	if len(args) != 2 {
+		stderr.Println("usage: release signing-reminder DUE_FILE")
+		return 2
+	}
+	if err := remind(args[1], e, githubQueries(e), stdout); err != nil {
+		stderr.Printf("signing key reminder: %v\n", err)
+		return 1
+	}
+	return 0
 }
 
 func runReleaseCheck(args []string, e env, stdout, stderr *cliout.Writer, verify func(context.Context, env, io.Writer) error) int {
@@ -87,8 +123,16 @@ func runReleaseCheck(args []string, e env, stdout, stderr *cliout.Writer, verify
 }
 
 func runReleaseCheckCommand(name string, e env, stdout, stderr *cliout.Writer, verify func(context.Context, env, io.Writer) error) int {
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	interrupted, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go func() {
+		<-interrupted.Done()
+		// Restore default signal handling before Terraform sees cancellation.
+		stop()
+		cancel()
+	}()
 	if err := verify(ctx, e, stdout); err != nil {
 		stderr.Printf("release %s: %v\n", name, err)
 		return 1
@@ -97,20 +141,3 @@ func runReleaseCheckCommand(name string, e env, stdout, stderr *cliout.Writer, v
 }
 
 type gh func(args ...string) ([]byte, error)
-
-func execGH(e env) gh {
-	return execGHWithStderr(e, os.Stderr)
-}
-
-func execGHWithStderr(e env, stderr io.Writer) gh {
-	return func(args ...string) ([]byte, error) {
-		cmd := exec.Command("gh", args...)
-		cmd.Env = e.List()
-		cmd.Stderr = stderr
-		out, err := cmd.Output()
-		if err != nil {
-			return nil, fmt.Errorf("gh %s: %w", strings.Join(args, " "), err)
-		}
-		return out, nil
-	}
-}

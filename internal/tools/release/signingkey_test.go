@@ -25,9 +25,12 @@ type fakeIssues struct {
 }
 
 type fakeIssue struct {
-	author, title, body string
-	open                bool
-	pointers            int
+	author, title, body  string
+	open                 bool
+	pointers             int
+	fullCommentPage      bool
+	blankCommentResponse bool
+	commentResponse      string
 }
 
 func flagValue(args []string, name string) string {
@@ -43,7 +46,12 @@ func (f *fakeIssues) gh(args ...string) ([]byte, error) {
 		return nil, nil
 	}
 	if args[0] == "api" {
-		return f.listIssuesOrComments(args[1])
+		paginate := args[1] == "--paginate"
+		path := args[1]
+		if paginate {
+			path = args[2]
+		}
+		return f.listIssuesOrComments(path, paginate)
 	}
 	n, err := strconv.Atoi(args[2])
 	if err != nil && args[1] != "create" {
@@ -111,17 +119,49 @@ func TestSigningKeyReminder(t *testing.T) {
 	checkSigningReminderLeavesOtherAuthors(t, fresh(), remindWith, due1, none)
 
 	checkDuplicateSigningReminders(t, fresh(), remindWith, due1, none)
+
+	unreadable := fresh()
+	unreadable.issues[7] = &fakeIssue{author: githubActionsUser, open: true}
+	var out bytes.Buffer
+	err := remind(work, env{"GH_REPO": "k0rdent/terraform-provider-k0rdent", "RESULT": "success", "RUN_URL": "https://example.invalid/run"}, unreadable.gh, cliout.New(&out))
+	if err == nil {
+		t.Fatal("an unreadable due file did not fail the reminder")
+	}
+	if unreadable.count("issue close") != 0 || !unreadable.issues[7].open {
+		t.Fatalf("an unreadable due file closed the rotation issue: calls %q, open %t", unreadable.calls, unreadable.issues[7].open)
+	}
 }
 
-func (f *fakeIssues) listIssuesOrComments(path string) ([]byte, error) {
+func (f *fakeIssues) listIssuesOrComments(path string, paginate bool) ([]byte, error) {
 	if strings.Contains(path, "/comments") {
 		n, err := strconv.Atoi(strings.Split(strings.Split(path, "/issues/")[1], "/")[0])
 		if err != nil {
 			return nil, err
 		}
-		var comments []map[string]any
+		if f.issues[n].blankCommentResponse {
+			return nil, nil
+		}
+		if f.issues[n].commentResponse != "" {
+			return []byte(f.issues[n].commentResponse), nil
+		}
+		comments := make([]map[string]any, 0)
 		for range f.issues[n].pointers {
 			comments = append(comments, map[string]any{"body": "<!-- signing-key-rotation pointer -->", "user": map[string]string{"login": githubActionsUser}})
+		}
+		if f.issues[n].fullCommentPage {
+			first := make([]map[string]any, 100)
+			for i := range first {
+				first[i] = map[string]any{"body": "a person's comment", "user": map[string]string{"login": "someone"}}
+			}
+			if !paginate {
+				return json.Marshal(first)
+			}
+			firstPage, err := json.Marshal(first)
+			if err != nil {
+				return nil, err
+			}
+			secondPage, err := json.Marshal(comments)
+			return append(firstPage, append([]byte("\n"), secondPage...)...), err
 		}
 		return json.Marshal(append(comments, map[string]any{"body": "a person's comment", "user": map[string]string{"login": "someone"}}))
 	}
@@ -134,6 +174,46 @@ func (f *fakeIssues) listIssuesOrComments(path string) ([]byte, error) {
 	// A pull request carrying the label, which the endpoint returns too.
 	open = append(open, map[string]any{"number": 99, "pull_request": map[string]string{"url": "x"}, "user": map[string]string{"login": githubActionsUser}})
 	return json.Marshal(open)
+}
+
+func TestMissingCommentResponseStopsPosting(t *testing.T) {
+	t.Parallel()
+	f := &fakeIssues{issues: map[int]*fakeIssue{
+		1: {author: githubActionsUser, open: true, pointers: 1, blankCommentResponse: true},
+	}}
+	err := pointToRotationIssue(f.gh, "k0rdent/test", []labeledIssue{{Number: 1}}, "7")
+	if err == nil {
+		t.Fatal("a blank comments response was accepted as an empty list")
+	}
+	if got := f.count("issue comment"); got != 0 {
+		t.Fatalf("blank comments response led to %d pointer comments, want 0", got)
+	}
+}
+
+func TestExplicitEmptyCommentPageIsAccepted(t *testing.T) {
+	t.Parallel()
+	f := &fakeIssues{issues: map[int]*fakeIssue{}}
+	if err := pointToRotationIssue(f.gh, "k0rdent/test", nil, "7"); err != nil {
+		t.Fatal(err)
+	}
+	f.issues[1] = &fakeIssue{author: githubActionsUser, open: true, commentResponse: "[]"}
+	if err := pointToRotationIssue(f.gh, "k0rdent/test", []labeledIssue{{Number: 1}}, "7"); err != nil {
+		t.Fatalf("an explicit empty comment array was refused: %v", err)
+	}
+}
+
+func TestNullCommentPageIsRejected(t *testing.T) {
+	t.Parallel()
+	f := &fakeIssues{issues: map[int]*fakeIssue{
+		1: {author: githubActionsUser, open: true, pointers: 1, commentResponse: "null"},
+	}}
+	err := pointToRotationIssue(f.gh, "k0rdent/test", []labeledIssue{{Number: 1}}, "7")
+	if err == nil {
+		t.Fatal("a null comments page was accepted as an empty array")
+	}
+	if got := f.count("issue comment"); got != 0 {
+		t.Fatalf("a null comments page led to %d pointer comments, want 0", got)
+	}
 }
 
 func checkSigningReminderLifecycle(t *testing.T, f *fakeIssues, remindWith func(*fakeIssues, string, string), due1, due2, none string) {
@@ -221,7 +301,7 @@ func checkDuplicateSigningReminders(t *testing.T, f *fakeIssues, remindWith func
 	// Two of the workflow's own: the oldest is managed, the other pointed to
 	// it once and otherwise left alone.
 	f.issues[10] = &fakeIssue{author: githubActionsUser, open: true, title: "theirs"}
-	f.issues[11] = &fakeIssue{author: githubActionsUser, open: true, title: "theirs"}
+	f.issues[11] = &fakeIssue{author: githubActionsUser, open: true, title: "theirs", fullCommentPage: true}
 	remindWith(f, "success", due1)
 	if f.count("issue create") != 0 || f.count("issue edit 10 ") != 1 || f.count("issue edit 11 ") != 0 {
 		t.Fatalf("the oldest reminder wasn't the one updated: %q", f.calls)

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 #
-# The quick path through docs/walkthrough-hardware.md. It runs the same
+# The quick path through docs/guides/walkthrough-hardware.md. It runs the same
 # commands the page shows, and prints each one first, so you can follow along
 # or do it by hand next time.
 #
@@ -62,7 +62,7 @@ setup() {
   say "cd $run_dir/provider"
   cd "$run_dir/provider"
   run go build -o "$run_dir/bin/terraform-provider-k0rdent" . ||
-    stop "The build failed. docs/build-from-source.md has what to check."
+    stop "The build failed. docs/guides/build-from-source.md has what to check."
   run cp -R examples/walkthrough "$run_dir/walkthrough"
 
   printf '\nWriting %s, which points Terraform at the build in bin/.\n' "$run_dir/terraform.rc" >&2
@@ -100,7 +100,7 @@ ready() {
   elif command -v tofu >/dev/null 2>&1; then
     tf=tofu
   else
-    stop "Neither terraform nor tofu is on PATH. See docs/support-matrix.md."
+    stop "Neither terraform nor tofu is on PATH. See docs/guides/support-matrix.md."
   fi
 
   if grep -Eq '^prefix *= *""' "$here/$1/terraform.tfvars" 2>/dev/null; then

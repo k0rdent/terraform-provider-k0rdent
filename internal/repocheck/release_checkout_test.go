@@ -194,8 +194,8 @@ func isReleaseDispatch(words []string) bool {
 		filepath.Base(words[3]) == releaseCheckoutDispatch
 }
 
-func releaseDispatchInputs(words []string) map[string]bool {
-	passed := make(map[string]bool)
+func releaseDispatchInputs(words []string) map[string]string {
+	passed := make(map[string]string)
 	for i := 4; i < len(words); i++ {
 		var argument string
 		switch {
@@ -210,9 +210,9 @@ func releaseDispatchInputs(words []string) map[string]bool {
 		default:
 			continue
 		}
-		name, _, ok := strings.Cut(argument, "=")
+		name, value, ok := strings.Cut(argument, "=")
 		if ok && name != "" {
-			passed[name] = true
+			passed[name] = value
 		}
 	}
 	return passed
@@ -227,8 +227,8 @@ func validateReleaseDispatchDocumentation(markdown string, required []string) er
 		found = true
 		passed := releaseDispatchInputs(command.words)
 		for _, name := range required {
-			if !passed[name] {
-				return fmt.Errorf("RELEASE.md:%d: dispatch %q doesn't pass required input %q", command.line, strings.Join(command.words, " "), name)
+			if value, ok := passed[name]; !ok || value == "" {
+				return fmt.Errorf("RELEASE.md:%d: dispatch %q doesn't pass a nonempty value for required input %q", command.line, strings.Join(command.words, " "), name)
 			}
 		}
 	}
@@ -266,6 +266,7 @@ func TestReleaseDispatchMatcher(t *testing.T) {
 		wantErr        bool
 	}{
 		{"short fields", validDispatch, false},
+		{"empty proof commit", "```sh\ngh workflow run release-dispatch.yml -f tag=v1 -f proof_commit=\"\"\n```\n", true},
 		{"short raw fields and a quoted workflow", "```sh\ngh workflow run \"release-dispatch.yml\" -F tag=v1 -F proof_commit=abc\n```\n", false},
 		{"long fields in a bash fence", "```bash\ngh workflow run release-dispatch.yml --field tag=v1 --field proof_commit=abc\n```\n", false},
 		{"long raw fields in a shell fence", "```shell\ngh workflow run release-dispatch.yml --raw-field tag=v1 --raw-field proof_commit=abc\n```\n", false},

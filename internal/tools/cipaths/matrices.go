@@ -19,6 +19,7 @@ const terraformAxis = "terraform"
 var pullRequestLegs = map[string]matrixLeg{
 	"testacc":          {terraformAxis: pullRequestTerraform},
 	"testacc-opentofu": {"tofu": "1.13.11"},
+	"cbd-recovery":     {terraformAxis: pullRequestTerraform},
 	"upgrade":          {terraformAxis: pullRequestTerraform},
 	formalJob:          {"seed": 55},
 }

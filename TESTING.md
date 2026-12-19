@@ -28,7 +28,6 @@ See [CI path selection](#ci-path-selection) for how PRs select jobs.
 | `make test-fake-plan-quality` | Loopback fake API | No refresh-only changes and unknown values stay inside the budget | 1.4 to 1.6 per CLI in CI | No platform credential | PRs that select it, and every push and nightly run |
 | `make test-fake-walkthrough`, `make test-fake-walkthrough-api`, `make test-fake-configuration` | Loopback fake API | Terraform and API examples, authentication and error paths work | 1.7 for the combined CI job | No platform credential | PRs that select it, and every push and nightly run |
 | `make public-text-check` | Local and CI | Checks public text | 0.6 in CI | No platform credential | Every PR |
-| `make comment-ratchet` | Local and CI | Reports provider and SDK comment counts and provider comment density | Included in build | No platform credential | PRs that select it, and every push and nightly run |
 | `make sdk-godoc-check` | Local and CI | Requires SDK Godoc coverage | Included in build | No platform credential | PRs that select it, and every push and nightly run |
 | [SonarQube](#sonarqube) | CI | Open findings match the reviewed list and duplicated lines stay at or below 0.1% | 4.1 in CI | No platform credential | PRs that select it, and every push and nightly run |
 | OpenSSF Scorecard | CI | Measures repository security and blocks a release if a score falls below the baseline | Varies | GitHub read token | Pushes to main, nightly, and other full runs including release |
@@ -59,17 +58,25 @@ in the CI workflow. Set `RELEASE_PROOF_DIR` to a private directory for the
 results and receipts. Use a path outside the checkout or a Git-ignored path
 inside it with no tracked files.
 
-For both kind and hardware, set `ACC_REAL_TOKEN_SCOPE_PROJECT` to a second
-project in the same region that the test credential can read. The create-token
-scope test checks that a matching token cannot claim a resource in that project.
+The kind and hardware release runners create a temporary project in
+`K0RDENT_REGION` with `k0rdent_project` for the create-token scope check.
+Automatic provisioning requires project create and delete permissions
+provided by `organizations-admin`, plus organization-level compute read
+access. If the credential lacks any of these permissions, preflight stops
+before Terraform runs. Set `ACC_REAL_TOKEN_SCOPE_PROJECT` to a second
+authorized project in the same region to use that project instead.
+The temporary project needs no nodes. Its scope case only reads compute
+inventory. The runner destroys the project on success, failure or Ctrl-C.
+Each project name starts with its run ID. If the runner is killed, find
+its Terraform state, logs and cleanup commands in the run directory
+under `RELEASE_PROOF_DIR`.
 
 - After setting up kind, source its environment file. Set
   `ACC_REAL_CLUSTER_TYPE` and `ACC_REAL_WORKER_POOL` for the local pipeline.
-  Set `REAL_API_OTHER_PROJECT` to the same second project as
-  `ACC_REAL_TOKEN_SCOPE_PROJECT` so the inventory check accepts that fixture.
-  Keep the project credentials from the kind environment. The kind pipeline
-  uses the local organization credential for the cross-project check so that
-  it can read the second project's inventory.
+  Keep the project credentials from the kind environment. The kind runner
+  uses the local organization credential to manage the temporary project and
+  read the second project's inventory. If you supply a project, set
+  `REAL_API_OTHER_PROJECT` to the same value so the inventory check allows it.
   `make test-kind-release` checks the API, prior-release state and the pipeline
   on each pinned CLI. The pipeline must exercise every workflow in the index.
   The release runner seeds an isolated catalog of synthetic hosts in the
@@ -140,7 +147,27 @@ under `ci/real-api/release-proof/` in a signed commit whose only parent is
 the tagged release commit. Keep that proof commit on a separate branch. Pass
 its hash as `proof_commit` to **Dispatch signed provider release**. The
 dispatcher checks the proof signature and compares the receipt trees with
-the tagged tree. Each receipt records the Go toolchain used for the provider
+the tagged tree.
+
+The tagged tree can differ from the tested tree in the contents of
+`ci/real-api/record.json` and `ci/real-api/hardware-record.json`, so the
+records can be committed after the runs that write them. The hardware record
+can also be new. [RELEASE.md](RELEASE.md#cut-a-release) has the order of
+steps. A version 3 receipt carries three hashes for this:
+
+| Field | Value |
+| --- | --- |
+| `tree` | The tested Git tree |
+| `source` | The same tree with the contents of both records emptied. The dispatcher computes this hash for the tag, so it doesn't need the tested commit |
+| `record` | The record file as that run left it. The tagged file must match it when the trees differ |
+
+A changed file, mode, name or symlink anywhere else is refused, and so is a
+record that isn't a regular file. Version 1 and 2 receipts lack these hashes,
+so they cover only the exact tree they tested. The dispatcher also runs
+`verify-release` on the tag, which checks the records' own hash of the
+provider code.
+
+Each receipt records the Go toolchain used for the provider
 builds. The dispatcher compares it with the tagged `.go-release-version`
 and verifies the required CLI versions and steps before
 building release artifacts.
@@ -207,13 +234,13 @@ commit ID of the comparison snapshot agreed for the release. Record both
 IDs so another reviewer can repeat the comparison. The API version comes
 from `ci/real-api/api-version` in the candidate checkout.
 
-Run the same scorecard checks on the base and candidate and compare each
-reported measure. For each changed SDK behavior, run the new regression
+Run `make measure` on the base and candidate with the same method and compare
+the reports. For each changed SDK behavior, run the new regression
 test on the candidate, temporarily restore the previous behavior, and
 confirm the test fails for the expected reason. Restore the fix and rerun
 the test. For a validation check, also try an invalid input and confirm
 the diagnostic identifies it. Save the commands and results with the
-scorecards. Keep the lifecycle traces unchanged.
+measurement reports. Keep the lifecycle traces unchanged.
 
 ## Set up
 
@@ -309,8 +336,8 @@ use Terraform 1.17.3, OpenTofu 1.13.11 and formal seed 55.
 
 Pushes to `main` and `release-v*`, the nightly schedule, manual CI dispatch
 and release dispatch run every job. Full CI runs the supported CLI matrices,
-formal seeds 55, 7 and 13, plan quality on both CLIs, the complexity limit and
-all audit checks. Code size and comment counts are reports. The final CI job
+formal seeds 55, 7 and 13, plan quality on both CLIs and all audit checks. Go
+pull requests also run the complexity and provider file size checks. The final CI job
 requires every selected job to succeed. A failed or skipped selected job
 fails CI. Tests check that every pull request job and matrix entry also runs
 in full CI.
@@ -413,119 +440,34 @@ such as `SDKROOT` in the `[env]` table of `~/.cargo/config.toml`.
 - A fresh CI runner has no saved build, so each CI job still builds zizmor
   once.
 
-### Go structure ratchet
+### Go complexity and file size
 
-`make measure` reports long parameter lists, complex Boolean expressions and
-files with high cognitive complexity by product. It uses the Go rules and
-inclusive thresholds from [Qlty v0.677.0](ci/measure/README.md).
-`make measure-check` rejects changes in gated Qlty totals. When a total falls,
-copy that row's `total` and `per_kloc` from `measure-out/results.tsv` into
-`ci/measure/baseline.tsv` and commit the lower ceiling. Run
-`make measure-baseline` at the default revision when the measurement method
-changes.
+Run `COMPLEXITY_BASE=origin/main make complexity-check` to check for named Go
+functions over Sonar cyclomatic complexity 15. The check matches function
+names, including receiver types, within each package directory. It fails
+only when the number over 15 rises in a package. Editing an already-complex
+function, renaming it, or moving it between files in the same package passes.
+Moving it to a different package counts as new in that package.
 
-### Code-size ratchet
+`make provider-file-size-check` limits handwritten provider Go files to 500
+code lines. It takes the provider packages from `go list -deps .` and excludes
+the SDK, tests, generated files and `testdata`. The complexity check scans
+tracked Go source. Both work without a product list. Use
+[`make measure`](ci/measure/README.md) for a manual release comparison.
 
-For v0.2.0, `make weighted-crud-check`, `make code-size-ratchet`, and
-`make comment-ratchet` report their measurements in CI and in `make check`.
-The reports show the current values and their references. Exceeding a
-reference prints a warning. Errors that prevent a measurement or
-comparison fail the command. The scorecard rows are informational.
-The separate SDK Godoc check still requires full coverage.
+### Review records
 
-`make weighted-crud-check` uses the frozen line census to report total
-weighted CRUD and weighted CRUD per managed resource. The CI lint job
-also lists exact moves and reclassifications against the pull request base.
-It warns about moves to uncounted files and reports when reclassified
-lines would put the result over a weighted CRUD ceiling.
-
-`make code-size-ratchet` compares the three product measures with
-`ci/code-size.tsv`. The total handwritten Go lines in the provider and in
-the SDK are informational. These figures are line equivalents. The census
-counts AST operations and operands, including assignment destinations,
-bindings, and literal elements. Grouping statements and inlining a computed
-value preserve the units for those operations. Source layout, tests,
-generated source, and comments do not contribute. The command divides the
-units by a fixed scale of 54,975 units per 15,237 raw CRUD lines.
-Both revisions use this scale. JSON contains the unscaled measurements and
-`unitsPerLine`. The summary prints lines per tested attribute from
-`ci/tested-resource-attributes.tsv`.
-The provider measurement follows typed Go calls from Terraform framework
-entry points. Lifecycle methods and the existing metadata, configuration,
-action, and list entry points contribute CRUD reachability. Schema,
-validation, and plan methods have separate roots. The analysis follows
-imports within this module, including calls through the SDK. Syntax
-units inside reachable function, method, and closure bodies outside the
-SDK get the managed-resource fraction of their distinct reaching roots.
-Signatures contribute to file totals. A return contributes a control
-operation and the expressions it evaluates.
-Other lifecycle and non-CRUD roots contribute to the denominator. SSA and
-variable type analysis resolve calls. The graph follows methods exposed by
-interfaces passed to library code. It traces `errors.Is` and `errors.As`
-through their `Is`, `As`, and `Unwrap` contracts. For known standard library
-entry points that accept `any`, it follows the typed formatting and codec
-contracts on values, collection elements, and exported fields the library
-can visit. That includes values visible in local SSA flows through interface
-slots. For unresolved calls,
-class hierarchy analysis can add possible managed CRUD reach. Only
-precisely resolved paths from other roots can reduce that managed share.
-
-The source inventory covers regular Go files in this checkout outside
-hidden directories, `vendor`, `testdata`, `node_modules`, and nested Go
-modules. The declaration review also inspects test files in those inventoried
-directories. The census loads all release targets from `.goreleaser.yaml`
-with `CGO_ENABLED=0` and the configured build flags and tags. A function
-built on several targets contributes once with the union of its reaching
-roots. R4 reports provider imports from excluded paths. With `BASE`, the
-base exclusions and an unchanged or smaller set of head exclusions are
-marked `existing on base`. A newly excluded file in the head produces a
-warning. The totals omit the excluded source, including source in local
-module replacements outside the checkout. The baseline writer refuses to
-record those partial totals. Versioned dependencies and the standard
-library supply types for analysis.
-
-- **R1.** The report flags growth above the baseline or a baseline increase
-  without a matching review row in `ci/code-size-raises.tsv`.
-- **R2.** The report suggests a lower baseline when a measure falls by more
-  than half a line. Run `make code-size-write` to update the baseline.
-- **R3.** The report flags a drop in weighted CRUD alongside an increase
-  in SDK client lines.
-- **R4.** The report flags a drop alongside a lifecycle golden change. It
-  also lists declarations that move out of CRUD, lose managed CRUD share,
-  or become generated code. The comparison uses unchanged bodies and
-  overlapping four-token windows to find moves, including moves into
-  methods or function literals.
-- **R5.** The report flags removed provider or SDK tests without a matching
-  entry in `ci/tests-removed.tsv`.
-- **R6.** The probe warns if a managed resource never sends the expected
-  Create, Update or Delete request, or drops the refusal from its
-  diagnostics. A subnet or peering update can fail on the read that settles it.
-
-Run `make code-size-ratchet BASE=origin/main` to compare the working tree with
-the merge base of `HEAD` and `origin/main`. CI checks out the pull request
-head and uses the target branch SHA from the event. The summary identifies
-the merge base and shows its measurements alongside the checked-in rows.
-R1 and R2 gaps that were at least as large on the base are marked
-`existing on base`. A new or wider gap produces a warning. R1 also
-reports unreviewed growth within a stale ceiling.
-Without `BASE`, the command reports the current measures, R1 and R2
-comparisons to the checked-in rows, and excluded imports. The CI job also
-runs the R6 probe. To run the probe locally, use
-`go test -count=1 -v ./internal/provider -run '^TestManagedCRUDReportsAPICallRefusals$'`.
-
-Known review gaps remain.
-
-- A call through `reflect.Value.MethodByName` can hide a new helper from
-  both the CRUD count and R4. The report may count only the call site.
-  R4 can still detect a move when the original body survives.
-- The graph follows interface values and supported standard-library
-  contracts. It can miss callbacks through other opaque library code.
-- R4 can report a move even when a change only adds code. Common
-  four-token sequences in new Go files can match the existing CRUD body.
-- Excluded local imports are reported and their code stays outside the
-  totals.
-- R5 tracks test names. It cannot tell whether a retained test still checks
-  the same behavior or whether the `caught-by` ledger entry catches the fault.
+- `ci/lifecycle-golden-refresh.tsv` records why an existing golden changed. New goldens, byte-identical renames and deletions need no row.
+- `ci/deadcode-kept.tsv` gives a reason for retaining each reviewed unreachable function.
+- `ci/tested-resource-attributes.tsv` preserves SDK assertions CI has already observed.
+- `ci/sonar-issues.tsv` and the Go gosec budget record findings and suppressions a reviewer agreed to keep.
+- `ci/secret-jobs.tsv` limits which jobs can read secrets.
+- The download pins, dependency age overrides and security exceptions record deliberate supply-chain decisions.
+- The public-text lists identify text the repository must keep out of public output and terms reviewers allow.
+- `ci/scorecard-baseline.json` guards repository settings at release.
+- `formal/mapping.json` links model cases to existing Go functions and tests.
+- `formal/known-failures.txt` identifies replays that must fail until their fixes land.
+- `internal/repocheck/testdata/testing-matrix-gaps.txt` records accepted gaps so a newly uncovered attribute gets flagged.
 
 ### SonarQube
 
@@ -535,68 +477,51 @@ smells, bugs and vulnerabilities in Go source. It skips tests, generated
 files and vendored code. Security hotspots awaiting review need a row too.
 
 Each finding needs a tab-separated row in `ci/sonar-issues.tsv` with its rule
-key, file path from the repository root, enclosing function or `Type.Method`,
-status and reason. Use `<file>` in the function column for a finding outside
-a named function. The first list records findings already on main as
+key, package directory from the repository root, message, status and reason.
+SonarQube matches approvals by rule, package directory and normalized message,
+with runs of digits replaced by `<number>` and whitespace collapsed.
+The gosec suppression check matches approvals by rule, package directory and
+normalized statement text.
+The first list records findings already on main as
 `existing` with the reason `present on main when the gate began`. If a
 reviewer agrees to keep a finding, use `accepted` and say why. Use
 `false-positive` and explain why if the finding's wrong. The CI log shows
-the finding, its line number and a row to fill in. Moving it within a
-function doesn't change the match. If SonarQube reports the same rule twice
-in a function, it needs two rows. Delete a row when it no longer matches a
-finding.
+the finding, its line number and a row to fill in. Renaming the file or
+moving its function within the package preserves the match. Each occurrence
+consumes one approval. Fixing a finding passes without a ledger edit.
 
-The scorecard shows cognitive complexity, functions over 15, code smells and
-their rates for reference. Duplicated lines must stay at or below 0.1% across
-the Go source the scan covers. `TestSonarCI` skips unless `SONAR_CI_RUN=1` is
-set. The tests for matching issues run without a SonarQube service.
+The gate verifies the reviewed generated exclusions and compares the indexed
+main-source paths with tracked Go files. Run the issue-matching tests locally
+or set `SONAR_CI_RUN=1` with the private service to run the scanner.
 
 ### Terraform provider lint
 
 `make provider-lint` runs the pinned tfproviderlint analyzer over the Go
-module. CI uses the same command. It reports the native total and fails on
-findings beyond these reviewed locations.
-
-- AT003 matches six existing test names. The walkthrough target selects the
-  GPU example by its exact name. The canonical testing matrix uses the other
-  five names to identify file-store coverage.
-- AT004 matches seven diagnostic or schema strings in `apierr.go`,
-  `cluster_create_timeout.go`, `cluster_upgrade.go`, `provider.go`,
-  `resource_instance_group.go`, and twice in `resource_project.go`. Their
-  prose mentions a provider and contains no HCL provider block.
-- AT004 in `plan_fake_test.go` sees the provider block in the standalone CLI
-  fixture. That fixture intentionally tests explicit provider settings.
-- R009 in `busy_conflict.go` and `transport.go` guards code-owned operation
-  names and generated API routes. The calls use static identifiers.
-- R009 in the fake API guards one illegal cluster transition in `main.go`,
-  random fixture generation in `projects.go`, `serviceaccounts.go` and twice
-  in `webhooks.go`, and fixture failures in `churn_test.go` and
-  `run_guard_test.go`.
-
-The check requires an exact match for the rule, source location and line.
-When an exception moves or changes, check the finding before updating it.
+module. It compares findings by package directory, rule and message against
+`PROVIDER_LINT_BASE`, which defaults to `HEAD` locally. CI uses the PR base,
+so moving a warning to another file in the package preserves the match.
 
 ### Terraform example lint
 
-`make examples-lint` runs pinned TFLint over every directory in
-`examples/`. CI uses the same command and prints the native finding count.
+`make examples-lint` checks Terraform and OpenTofu examples with pinned
+TFLint. It compares findings by directory, rule and message against
+`EXAMPLES_BASE`, which defaults to `HEAD` locally. CI uses the PR base.
+Renaming an example file within its directory preserves its findings.
 
-- Registry documentation snippets are inputs to the documentation generator.
-  They inherit the CLI and provider version choices of the configuration
-  that uses them. The standalone walkthrough and demo roots declare the
-  CLI version needed by their language features.
-- The examples use the provider built from this checkout when run by the
-  corresponding Make target or walkthrough. The registry examples refer
-  to the configuration's chosen provider versions.
-- The standard module file layout is for distributed, reusable modules.
-  These directories are standalone demonstrations or generator inputs.
-- The read-only walkthrough asks readers to inspect data sources in state.
-  The full walkthrough has reads whose lifecycle postconditions verify
-  that the example ran correctly. Specific standalone query and provider
-  alias demonstrations are also reviewed exceptions.
+Registry snippets inherit the surrounding configuration's file layout and
+Terraform and provider version requirements, so the gate skips those three
+rules for registry directories. Registry snippets under
+`examples/data-sources` may declare unused data blocks. The gate checks that TFLint initialized
+each directory and rejects in-source ignores and symlinks.
 
-The unused-declaration rule still applies to new declarations. The gate
-matches each reviewed unused declaration by file and diagnostic.
+### Static Terraform fixtures and Python in examples
+
+`make test-hcl-ratchet` checks static fixture formatting and syntax.
+Fixtures interpolated by Go format calls or assembled by concatenation are
+checked after rendering by `make testacc-hcl`.
+
+`make examples-python-check` rejects Python files, interpreter shebangs and
+Python calls from example scripts and Terraform or OpenTofu `local-exec`.
 
 ### `make testacc`
 
@@ -614,7 +539,7 @@ identifies separately.
   by default. The serial ones run first, one at a time. Lint fails a new test
   that doesn't call `t.Parallel()`, unless it calls `t.Setenv`, which Go
   keeps serial, or carries `//nolint:paralleltest // <why>`.
-- Runs under `terraform`, then checks the [testing matrix](#the-testing-matrix).
+- Runs under `terraform`, then checks [coverage gaps](#the-testing-matrix).
   `make testacc TF_BIN=tofu` runs it under OpenTofu, without the matrix
   check, and CI runs both.
 - `make testacc RUN=TestAccImport_TenManagedResources` runs only the tests the regexp matches.
@@ -668,9 +593,9 @@ managed fields exercised by passing SDK attribute assertions. Full CI also
 checks them on Terraform 1.15.5. The record contains resource types and
 top-level field names. To reproduce it locally, run
 `make testacc TESTACC_ATTRIBUTE_RECORD=1` with Terraform 1.17.3, then run
-`go run ./internal/tools/attributeproof`. The check compares observed fields
-with `ci/tested-resource-attributes.tsv`. Review and update that file when an
-intentional schema or test change changes the set.
+`go run ./internal/tools/attributeproof`. The check fails if a field in
+`ci/tested-resource-attributes.tsv` loses its passing assertion. New passing
+assertions need no record edit.
 
 - When a release qualifies under the policy, the nightly's
   `make cli-releases-check` fails, and the nightly-failing issue says so.
@@ -899,17 +824,15 @@ running those commands.
 of every resource, the acceptance tests that import it and change it. No
 test declares what it covers. `make testacc` runs the suite with a recorder
 around the provider, which writes down what each test made the provider do.
-It compares the cells from that run with `ci/testing-matrix-record.jsonl`.
-`make docs-check` checks the page against the canonical record without
-running the suite. The page is terraform's
-run: under OpenTofu, the tests it can't run skip, so `make testacc TF_BIN=tofu`
-doesn't check it. The page and the check depend only on the commit, so a
-release tag changes neither.
+PR acceptance checks the fresh Terraform observations against the schema and
+gap list so new uncovered cells fail immediately. Release CI compares those
+observations with `ci/testing-matrix-record.jsonl` and the generated page
+because those files describe a complete release test run.
 
 - A gap is a cell no test covers yet. The page shows it as gap, and each one
   is a line in `internal/repocheck/testdata/testing-matrix-gaps.txt`. A cell
-  with no test and no line fails the check, and so does a line for a cell a
-  test now covers. Drop the line in the same change as the test.
+  with no test and no line fails. When a test closes a gap, the release
+  regeneration removes its line.
 - A change to an attribute that only sometimes replaces, such as
   `ssh_access`, counts for its update cell whether the plan updates it in
   place or replaces the resource. The page says which it saw.
@@ -919,15 +842,14 @@ release tag changes neither.
 Upgrades aren't on the page and the check doesn't gate them.
 [`make upgrade-test`](#make-upgrade-test) is what gates upgrades.
 
-When the check says the canonical record or page isn't current, regenerate
-both and commit them:
+Before release, regenerate the record, page and gap list, then commit them.
 
 ```sh
 make testing-matrix
 ```
 
-After a change to the gap list alone, `make testing-matrix-page` rewrites
-the page from `ci/testing-matrix-record.jsonl`, without the suite.
+`make testing-matrix-check` verifies the page against the committed record.
+`make testing-matrix-page` regenerates it from that record.
 Both refuse a record from a run that failed, ran only some tests or stopped
 early, or one where a test skipped, which the check names. A test here skips
 only through `skipTest`, which notes the skip in the record.
@@ -1195,10 +1117,9 @@ landscape:
   [`make real-api-check-hardware`](#make-real-api-check-hardware) documents
   its variables. The run holds at most three servers, since it runs one
   directory at a time and destroys each before the next starts: one cluster
-  with its workers and one host. `cluster-own-project` is left out, since
-  its project needs `organizations-admin`, which the landscape's service
-  account doesn't carry, and `full/`'s `webhook` and `own_project` switches
-  go off, for the same reasons the hardware check turns them off.
+  with its workers and one host. The hardware upgrade matrix leaves out
+  `cluster-own-project` and turns off `full/`'s `webhook` and
+  `own_project` switches, as the hardware check does.
   When the region reports zero share types, `full-everything` also leaves
   `file_store` off. The run logs why and still checks coverage for every
   other supported resource.
@@ -1337,21 +1258,18 @@ set `REAL_API_FAKE_RESERVED_CLUSTER_TYPES` to the corresponding fake catalog
 IDs and point `TF_VAR_cluster_type_id` and `LIVE_WORKERS` at that fixture.
 
 When every step passes, the check writes `ci/real-api/record.json`. Commit it
-with the change. It lists the managed resource types observed in Terraform
-state before verified cleanup. CI requires each type named in
-`ci/real-api/required-managed-resources`.
+with the release evidence. It lists the managed resource types observed in
+Terraform state before verified cleanup. The release check requires each
+type named in `ci/real-api/required-managed-resources`.
 
-The record holds two hashes.
+PR CI runs the real-API checks' negative controls against local stand-ins.
+Release CI runs `make real-api-record-check` because refreshing the record
+requires a local kind stack running the real API.
 
-| Hash | Covers | CI checks it |
+| Hash | Covers | Release check |
 | --- | --- | --- |
-| `fake` | The fake, the API client and its spec, `fakedrift`, the accepted list, the lifecycle and the check itself in `internal/realapi` | When CI selects the real-API record job, with the API version in `ci/real-api/api-version` |
-| `code` | Everything in `fake`, plus the provider, `make live` and the walkthroughs | Before a release, with `go run ./internal/tools/realapi verify-release` |
-
-So a pull request needs a new run when it changes the fake or the API client,
-or moves `ci/real-api/api-version` to a new API. A change to the provider alone
-doesn't, since its tests run against a fake that's known to match. A release
-does.
+| `fake` | The fake, the API client and its spec, `fakedrift`, the accepted list, the lifecycle and the check itself in `internal/realapi` | `make real-api-record-check` with the API version in `ci/real-api/api-version` |
+| `code` | Everything in `fake`, plus the provider, `make live` and the walkthroughs | `make real-api-record-release-check` |
 
 `ci/real-api/paths` lists what each hash covers. The check reads it from the
 tree it checks, so a release branch's tag is held to that branch's own lists,
@@ -1586,7 +1504,7 @@ ACC_REAL_CONFIRM=api.example.com ACC_REAL_CLUSTER_TYPE="<cluster type id>" \
 | `ACC_REAL_ADDRESS_POOL` | An address pool in the region, for subnets. Optional, as above |
 | `ACC_REAL_GAPS` | What the landscape can't do, from `no-file-store`, `no-hosts` and `subnet-cidr`, as `REAL_API_WALKTHROUGH_GAPS` names them. The tests that need it skip |
 | `ACC_REAL_OTHER_REGION`, `ACC_REAL_OTHER_PROJECT` | A second region the landscape lists and a project locked to it, as `REAL_API_OTHER_REGION` and `REAL_API_OTHER_PROJECT` name them on a kind stack built with `REAL_API_SECOND_REGION=1`. Optional: the region mismatch tests read them |
-| `ACC_REAL_TOKEN_SCOPE_PROJECT` | A second project in the same region that the credential may read. The create-token scope test's project case skips without it |
+| `ACC_REAL_TOKEN_SCOPE_PROJECT` | Optional for release runners, which create a temporary project in the same region by default. Set it to a second project the credential may read to reuse that project. The project case skips when a standalone acceptance command runs without this variable |
 | `ACC_REAL_KEEP_LOG` | Set, it keeps the run's TRACE log and prints where |
 
 - A test that needs the fake skips and says why: one that sends a marker
