@@ -3,8 +3,11 @@ package repocheck
 import (
 	"maps"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -25,9 +28,10 @@ func TestCIJobNeedsEveryJob(t *testing.T) {
 }
 
 type ciJob struct {
-	Needs   any    `yaml:"needs"`
-	If      string `yaml:"if"`
-	Outputs struct {
+	Needs           any    `yaml:"needs"`
+	If              string `yaml:"if"`
+	ContinueOnError string `yaml:"continue-on-error"`
+	Outputs         struct {
 		Jobs    string `yaml:"jobs"`
 		Release string `yaml:"release"`
 	} `yaml:"outputs"`
@@ -39,8 +43,10 @@ type ciJob struct {
 		} `yaml:"matrix"`
 	} `yaml:"strategy"`
 	Steps []struct {
-		If  string `yaml:"if"`
-		Run string `yaml:"run"`
+		If              string `yaml:"if"`
+		Run             string `yaml:"run"`
+		Shell           string `yaml:"shell"`
+		ContinueOnError string `yaml:"continue-on-error"`
 	} `yaml:"steps"`
 }
 
@@ -98,6 +104,9 @@ func TestEveryCILeafUsesThePathSelector(t *testing.T) {
 	jobs := readCIWorkflow(t).Jobs
 	const condition = "needs.changes.result == 'success' && fromJSON(needs.changes.outputs.jobs)['"
 	for name, job := range jobs {
+		if job.ContinueOnError != "" {
+			t.Errorf("%s sets continue-on-error", name)
+		}
 		switch name {
 		case "changes":
 			if job.Outputs.Jobs == "" || job.Outputs.Release == "" {
@@ -130,18 +139,187 @@ func TestCIPathSelectorFullRunAndReleaseGuards(t *testing.T) {
 		{job: "release-validation", ifCondition: "needs.changes.outputs.release == 'true'", want: 3},
 		{job: "build", run: "make client-check", want: 1},
 		{job: "docs", run: "make examples-lint", want: 1},
+		{job: "fixture-quality", run: "make examples-python-check", want: 1},
+		{job: "fixture-quality", run: "make test-hcl-ratchet", want: 1},
+		{job: "code-size", run: "make complexity-check", want: 1},
+		{job: "code-size", run: "make provider-file-size-check", want: 1},
 		{job: "formal", run: "go test ./formal/...", want: 1},
+		{job: "test", run: "make test-unit", want: 1},
+		{job: "test-slow", run: "make test-unit", want: 1},
+		{job: "test-sdk", run: "make test-unit", want: 1},
+		{job: "testacc", run: "make test-fake-lifecycle TF_BIN=terraform", want: 1},
+		{job: "testacc-opentofu", run: "make test-fake-lifecycle TF_BIN=tofu", want: 1},
+		{job: "gosec-budget", run: "make nolint-check", want: 1},
+		{job: "gosec-budget", run: "make gosec-check", want: 1},
+		{job: "gosec-budget", run: "make test-provider-gosec", want: 1},
+		{job: "osv", run: "make osv-check", want: 1},
+		{job: "osv", run: "make osv-test", want: 1},
+		{job: "secrets", run: "make secrets-check", want: 1},
+		{job: "secrets", run: "make secrets-test", want: 1},
+		{job: "workflow-audit", run: "make zizmor", want: 1},
+		{job: "workflow-audit", run: "make zizmor-test", want: 1},
+		{job: "real-api-record", run: "make real-api-record-check", ifCondition: "inputs.release_sha != ''", want: 1},
+		{job: "real-api-record", run: "make real-api-check-test", want: 1},
+		{job: "real-api-record", run: "make script-credentials-test", want: 1},
+		{job: "real-api-hardware", run: "make real-api-check-hardware-test", want: 1},
 	} {
 		got := 0
 		for _, step := range doc.Jobs[tc.job].Steps {
-			if (tc.run == "" || strings.Contains(step.Run, tc.run)) && (tc.ifCondition == "" || step.If == tc.ifCondition) {
+			if step.If != tc.ifCondition || step.ContinueOnError != "" || doc.Jobs[tc.job].ContinueOnError != "" {
+				continue
+			}
+			matches, reason := ciRequiredRun(step.Run, step.Shell, tc.run)
+			if reason != "" {
+				t.Errorf("%s required step %q: %s", tc.job, tc.run, reason)
+			}
+			if matches {
 				got++
 			}
 		}
 		if got != tc.want {
-			t.Errorf("%s has %d steps matching run %q and if %q, want %d", tc.job, got, tc.run, tc.ifCondition, tc.want)
+			t.Errorf("%s has %d required steps matching run %q and if %q, want %d", tc.job, got, tc.run, tc.ifCondition, tc.want)
 		}
 	}
+	cmd := exec.Command("make", "--no-print-directory", "-n", "test-unit", "TEST_PACKAGES=./internal/repocheck")
+	cmd.Dir = repoRoot(t)
+	dryRun, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("make -n test-unit: %v\n%s", err, dryRun)
+	}
+	for line := range strings.Lines(string(dryRun)) {
+		if strings.HasPrefix(line, "go test ") && slices.Contains(strings.Fields(line), "-race") {
+			return
+		}
+	}
+	t.Errorf("make test-unit must run go test with -race, got %s", dryRun)
+
+}
+
+var (
+	ciMasksFailure = regexp.MustCompile(`(?:^|[;&|()])[ \t]*(true|:|exit[ \t]+0|set[ \t]+(?:\+[a-z]*e[a-z]*|\+o[ \t]+errexit))(?:[ \t;&|()]|$)`)
+	ciQuotedWord   = regexp.MustCompile(`"[^"\\]*(?:\\.[^"\\]*)*"|'[^']*'|\\.|[<>]&|>\||&>>?|(?:^|[ \t])#.*`)
+	ciParamCheck   = regexp.MustCompile(`^:(?:[ \t]+"\$\{[a-zA-Z_][a-zA-Z0-9_]*:?\?[^"}]*\}")+[ \t]*(?:#.*)?$`)
+	ciOperator     = regexp.MustCompile(`\|\||\|&|[|;&()]`)
+	ciPipefail     = regexp.MustCompile(`^set[ \t]+-o[ \t]+pipefail(?:[ \t]*;)?$`)
+	ciBraceBranch  = regexp.MustCompile(`^\{([^{}]*)[;\n][ \t\n]*\}[ \t]*(?:;[ \t]*)?(?:\n|$)`)
+	ciExitStatus   = regexp.MustCompile(`^exit[ \t]+(-?[0-9]+)$`)
+)
+
+func ciRequiredRun(run, shell, command string) (bool, string) {
+	raw := strings.Split(strings.ReplaceAll(run, "\\\n", ""), "\n")
+	lines := make([]string, len(raw))
+	for i, line := range raw {
+		line = strings.TrimSpace(line)
+		if ciParamCheck.MatchString(line) {
+			lines[i] = "_"
+			continue
+		}
+		// Only unquoted shell operators affect the gate's exit status.
+		lines[i] = strings.TrimSpace(ciQuotedWord.ReplaceAllStringFunc(line, func(word string) string {
+			if strings.HasPrefix(strings.TrimSpace(word), "#") {
+				return ""
+			}
+			return "_"
+		}))
+	}
+	pipefail := shell == "bash" || shell == "bash -o pipefail {0}"
+	for i, line := range lines {
+		if line != "" {
+			first, rest, _ := strings.Cut(line, ";")
+			if ciPipefail.MatchString(strings.TrimSpace(first)) {
+				pipefail = true
+				lines[i] = strings.TrimSpace(rest)
+			}
+			break
+		}
+	}
+	want := strings.Fields(command)
+	found := command == ""
+	var masked string
+	for i, line := range lines {
+		head := line
+		op := ciOperator.FindStringIndex(line)
+		if op != nil {
+			head = line[:op[0]]
+		}
+		if startsCICommand(strings.Fields(head), want) {
+			found = true
+			if op != nil {
+				operator := line[op[0]:op[1]]
+				if !pipefail && (operator == "|" || operator == "|&") {
+					return false, "pipeline requires pipefail"
+				}
+				// Check a fallback on both a plain gate and a pipefail-enabled pipeline.
+				chain, _, _ := strings.Cut(line[op[0]:], ";")
+				if offset := strings.Index(chain, "||"); offset >= 0 {
+					branch := line[op[0]+offset+2:] + "\n" + strings.Join(lines[i+1:], "\n")
+					if !ciBranchExitsNonzero(branch) {
+						return false, "|| fallback must end with a nonzero exit"
+					}
+				}
+			}
+		}
+		if match := ciMasksFailure.FindStringSubmatch(line); match != nil && masked == "" {
+			masked = strconv.Quote(match[1]) + " can mask a failure in " + strconv.Quote(strings.TrimSpace(raw[i]))
+		}
+	}
+	if found && masked != "" {
+		return false, masked
+	}
+	return found, ""
+}
+
+func ciBranchExitsNonzero(branch string) bool {
+	branch = strings.TrimSpace(branch)
+	last, _, _ := strings.Cut(branch, "\n")
+	if group := ciBraceBranch.FindStringSubmatch(branch); group != nil {
+		body := strings.TrimSpace(group[1])
+		last = body[strings.LastIndexAny(body, ";\n")+1:]
+	}
+	match := ciExitStatus.FindStringSubmatch(strings.TrimSpace(strings.TrimSuffix(strings.TrimSpace(last), ";")))
+	if match == nil {
+		return false
+	}
+	status, err := strconv.Atoi(match[1])
+	return err == nil && status%256 != 0
+}
+
+func TestCIRequiredRunWrappers(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		run, shell, reason string
+	}{
+		{run: "make osv-check 2>&1|tee osv.log", reason: "pipeline requires pipefail"},
+		{run: "make osv-check | tee osv.log", shell: "bash -o pipefail {0}"},
+		{run: "set -o pipefail; make osv-check | tee osv.log"},
+		{run: "set -o pipefail\nmake osv-check | tee osv.log || echo ignored", reason: "|| fallback"},
+		{run: `make osv-check LABEL="a | b || c"`},
+		{run: "make osv-check || {\n  echo 'See SECURITY.md'\n  exit 2\n}"},
+		{run: "make osv-check || exit 256", reason: "|| fallback"},
+		{run: ": \"${BASE_SHA:?set BASE_SHA}\"\nmake osv-check"},
+		{run: "set +e\nmake osv-check", reason: "set +e"},
+	} {
+		got, reason := ciRequiredRun(tc.run, tc.shell, "make osv-check")
+		if got != (tc.reason == "") || !strings.Contains(reason, tc.reason) {
+			t.Errorf("run %q, shell %q: matches = %t, reason = %q, want reason containing %q", tc.run, tc.shell, got, reason, tc.reason)
+		}
+	}
+}
+
+func startsCICommand(words, want []string) bool {
+	if len(want) == 0 {
+		return false
+	}
+	for len(words) >= len(want) {
+		if slices.Equal(words[:len(want)], want) {
+			return true
+		}
+		if !strings.Contains(words[0], "=") {
+			return false
+		}
+		words = words[1:]
+	}
+	return false
 }
 
 func TestCIReclassifiesEditedPullRequests(t *testing.T) {

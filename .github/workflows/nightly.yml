@@ -34,6 +34,8 @@ jobs:
       fail-fast: false
       matrix:
         cli: [terraform, tofu]
+    env:
+      VERIFIED_CLI_DIR: ${{ github.workspace }}/.tools/cli/${{ matrix.cli == 'terraform' && 'terraform-1.17.3' || 'tofu-1.13.11' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
@@ -47,15 +49,17 @@ jobs:
       # day. The nightly runs the newer of the two versions of each CLI that
       # ci.yml tests. internal/repocheck/workflow_actions_test.go holds the pins to
       # TESTING.md's rule. Move them deliberately, in every workflow at once.
-      - uses: ./.github/actions/install-cli
+      - name: Install the pinned Terraform
         id: install-terraform
         if: matrix.cli == 'terraform'
-        with:
-          terraform_version: "1.17.3"
-      - uses: ./.github/actions/install-cli
+        env:
+          TERRAFORM_VERSION: "1.17.3"
+        run: make install-cli
+      - name: Install the pinned OpenTofu
         if: matrix.cli == 'tofu'
-        with:
-          tofu_version: "1.13.11"
+        env:
+          TOFU_VERSION: "1.13.11"
+        run: make install-cli
       - name: demo
         env:
           TF_BIN: ${{ matrix.cli }}

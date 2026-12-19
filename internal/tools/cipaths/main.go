@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -16,15 +17,21 @@ import (
 )
 
 type selection struct {
-	Jobs    map[string]bool `json:"jobs"`
-	Release bool            `json:"release"`
+	Jobs     map[string]bool        `json:"jobs"`
+	Release  bool                   `json:"release"`
+	Full     bool                   `json:"full"`
+	Matrices map[string][]matrixLeg `json:"matrices"`
+	excluded map[string][]matrixLeg
 }
 
 // These jobs cover the whole tree and run on every pull request.
-const always = "tracked-ignored records public-text secrets test fixture-quality"
+const always = "tracked-ignored records public-text secrets fixture-quality"
 
 const acceptance = "testacc testacc-opentofu"
 const releaseValidation = "release-validation"
+const formalJob = "formal"
+const release = "release"
+
 const behavior = acceptance + " real-api-hardware against-fake formal plan-quality upgrade upgrade-tofu"
 
 // A rule can add jobs to those selected by another rule for the same path.
@@ -37,44 +44,53 @@ type rule struct {
 }
 
 var jobIDs = strings.Fields(always + " " + behavior + ` workflow-audit real-api-record build sonar-quality
-lint vulncheck vulncheck-binary gosec-budget osv docs release-checkout code-size ` + releaseValidation)
+lint vulncheck vulncheck-binary gosec-budget osv docs release-checkout code-size test test-slow test-sdk ` + releaseValidation)
 
 var shared = rule{name: "shared", matches: paths(".github/", ".changelog/", "ci/", "scripts/", "Makefile", "go.mod", "go.sum",
 	"go.work", "go.work.sum", ".go-release-version", "internal/fakeserver/", "internal/apiaudit/",
 	"internal/testwait/", "internal/repocheck/", "internal/tools/cipaths/", "internal/tools/repoaudit/",
 	"internal/tools/fakeapi/", "internal/tools/fakedrift/", "internal/execpath/")}
 
+var providerLinesPath = paths("internal/tools/providerlines/")
+
 var rules = []rule{
-	{name: "docs", matches: docsInput, jobs: "docs"},
-	{name: "formal", matches: paths("formal/"), jobs: "formal"},
+	// The repository checks in the test job read every page.
+	{name: "docs", matches: docsInput, jobs: "docs test"},
+	{name: formalJob, matches: paths("formal/"), jobs: formalJob},
 	{name: "walkthrough-examples", matches: paths("examples/walkthrough/"),
 		jobs: acceptance + " against-fake plan-quality real-api-hardware"},
+	{name: "gpu-cluster-example", matches: paths("examples/gpu-cluster-pipeline/"), jobs: "against-fake"},
 	{name: "data-source-examples", matches: paths("examples/data-sources/"), jobs: acceptance},
-	{name: "walkthrough-docs", matches: paths("docs/walkthrough-api.md", "docs/walkthrough-hardware.md"),
+	{name: "walkthrough-docs", matches: paths("docs/guides/walkthrough-api.md", "docs/guides/walkthrough-hardware.md"),
 		jobs: "against-fake"},
 	{name: "live-examples", matches: paths("examples/live/"), jobs: "real-api-record"},
 	{name: "signing-key", matches: paths("docs/signing-key.asc"), jobs: releaseValidation},
 	{name: "upgrade-changelog", matches: paths("CHANGELOG.md"), jobs: "upgrade upgrade-tofu"},
-	{name: "code", matches: goSource, jobs: acceptance + " build sonar-quality lint vulncheck vulncheck-binary gosec-budget code-size"},
+	{name: "code", matches: goSource, jobs: acceptance + " build sonar-quality lint vulncheck vulncheck-binary gosec-budget test code-size"},
+	// The provider and demo suites read these as test inputs.
+	{name: "slow-unit-inputs", matches: paths("examples/", ".golangci.yml", "CHANGELOG.md", "TESTING.md",
+		"internal/tools/demo/", "docs/guides/known-limitations.md", "docs/guides/local-demo.md", "docs/design/fake-api-behavior.md",
+		"docs/index.md", "docs/resources/", "docs/data-sources/", "docs/actions/", "templates/_partials/"), jobs: "test-slow"},
 	{name: "provider", matches: providerInput,
-		jobs: behavior + " real-api-record docs " + releaseValidation, release: true},
+		jobs: behavior + " real-api-record docs test-slow " + releaseValidation, release: true},
 	{name: "sdk", matches: paths("internal/k0rdent/", "internal/tlsconfig/"),
-		jobs: behavior + " build real-api-record docs " + releaseValidation, release: true},
+		jobs: behavior + " build real-api-record docs test-slow test-sdk " + releaseValidation, release: true},
 	{name: "sdk-generator", matches: paths("internal/openapi/", "internal/tools/clientspec/", "internal/tools/clientlimits/"),
 		jobs: "build"},
 	{name: "behavior", matches: paths("internal/acceptance/", "internal/realapi/", "internal/walkthrough/", "internal/cliout/",
-		"internal/testutil/"), jobs: behavior + " docs " + releaseValidation},
+		"internal/testutil/", "internal/kindtarget/"), jobs: behavior + " docs " + releaseValidation},
 	{name: "record", matches: paths("internal/realapi/", "internal/tools/realapi/", "internal/tools/demo/", "internal/quiet/",
 		"internal/cliout/", "internal/testutil/", "internal/walkthrough/"),
 		jobs: "real-api-record"},
 	{name: "attribute-proof", matches: paths("internal/tools/attributeproof/"), jobs: acceptance},
 	{name: "docs-generator", matches: paths("internal/tools/docsections/"), jobs: "docs"},
 	{name: "bench", matches: paths("internal/tools/bench/"), jobs: "lint"},
-	{name: "provider-lines", matches: paths("internal/tools/providerlines/"), jobs: "lint"},
+	{name: "provider-lines", matches: providerLinesPath, jobs: "lint"},
 	{name: "lint-suppressions", matches: paths("internal/tools/lintsuppressions/"), jobs: "gosec-budget"},
-	{name: "release", matches: paths(".goreleaser.yaml", ".syft.yaml", ".syft.yml", "terraform-registry-manifest.json"),
+	{name: release, matches: paths(".goreleaser.yaml", ".syft.yaml", ".syft.yml", "terraform-registry-manifest.json"),
+		jobs: releaseValidation + "", release: true},
+	{name: "release-tools", matches: paths("internal/tools/release/", "internal/kindtarget/", "internal/publictext/"),
 		jobs: releaseValidation, release: true},
-	{name: "release-tools", matches: paths("internal/tools/release/", "internal/publictext/"), jobs: releaseValidation, release: true},
 	{name: "release-checks", matches: paths("internal/tools/doctor/", "internal/quiet/"), jobs: releaseValidation},
 	{name: "lint-config", matches: paths(".golangci.yml"), jobs: "lint gosec-budget"},
 	{name: "secrets-config", matches: paths(".gitleaks.toml"), jobs: "secrets"},
@@ -119,6 +135,7 @@ func allJobs() selection {
 		s.Jobs[job] = true
 	}
 	s.Release = true
+	s.Full = true
 	return s
 }
 
@@ -145,8 +162,11 @@ func selectPaths(names []string) selection {
 	s := emptySelection()
 	s.add(rule{jobs: always})
 	for _, name := range names {
-		if shared.matches(name) || !s.addPath(name) {
-			return allJobs()
+		if shared.matches(name) && !docsInput(name) || !s.addPath(name) {
+			s = allJobs()
+			s.Full = false
+
+			break
 		}
 	}
 	return s
@@ -197,7 +217,7 @@ func run(ctx context.Context, args []string, stdout io.Writer) error {
 	base := flags.String("base", "", "pull request base revision")
 	head := flags.String("head", "", "pull request head revision")
 	dir := flags.String("repo", ".", "repository to diff")
-	githubOutput := flags.String("github-output", "", "GitHub output file to append jobs and release to")
+	githubOutput := flags.String("github-output", "", "GitHub output file to append the selection to")
 	var synthetic pathFlags
 	flags.Var(&synthetic, "path", "classify this changed path without reading git; repeatable")
 	if err := flags.Parse(args); err != nil {
@@ -220,11 +240,14 @@ func run(ctx context.Context, args []string, stdout io.Writer) error {
 		s = selectPaths(paths)
 	} else {
 		switch *event {
-		case "push", "workflow_dispatch", "schedule", "merge_group":
+		case "push", "workflow_dispatch", "schedule", "merge_group", "workflow_call", release:
 			s = allJobs()
 		default:
 			return fmt.Errorf("unsupported event %q", *event)
 		}
+	}
+	if err := s.selectMatrices(*dir); err != nil {
+		return err
 	}
 	encoded, err := json.Marshal(s)
 	if err != nil {
@@ -240,15 +263,28 @@ func run(ctx context.Context, args []string, stdout io.Writer) error {
 }
 
 func writeGitHubOutput(name string, selected selection) error {
-	jobs, err := json.Marshal(selected.Jobs)
-	if err != nil {
-		return err
-	}
 	file, err := cliout.OpenAppend(name, "GitHub output", syscall.O_NOFOLLOW)
 	if err != nil {
 		return err
 	}
-	_, writeErr := fmt.Fprintf(file, "jobs=%s\nrelease=%t\n", jobs, selected.Release)
+	values := []struct {
+		name  string
+		value any
+	}{
+		{"jobs", selected.Jobs},
+		{release, selected.Release},
+		{"full", selected.Full},
+		{"exclude", selected.excluded},
+	}
+	var data bytes.Buffer
+	for _, output := range values {
+		encoded, encodeErr := json.Marshal(output.value)
+		if encodeErr != nil {
+			return errors.Join(encodeErr, file.Close())
+		}
+		fmt.Fprintf(&data, "%s=%s\n", output.name, encoded)
+	}
+	_, writeErr := data.WriteTo(file)
 	return errors.Join(writeErr, file.Close())
 }
 

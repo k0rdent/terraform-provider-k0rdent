@@ -38,16 +38,6 @@ terraform 1.16.7 linux_amd64 5454efcf7fc87f0c2113111b9a5c7182f0ca1c6f0f23a1e110a
 terraform 1.16.7 linux_arm64 2d6a3f1098de94f1672aaa4e6873ef91ade9eac38851d3a403e2009193208de4
 terraform 1.16.7 released 2026-10-22T09:31:21.176Z
 
-# releases.hashicorp.com's terraform_1.17.3_SHA256SUMS, read 2026-12-13,
-# matches Formula/terraform.rb in github.com/hashicorp/homebrew-tap at
-# 221d2a6c45598a64beb4ca6890cd35655bc8103f, pushed 2026-12-02T15:21:00Z by
-# GitHub's activity log.
-terraform 1.17.3 darwin_amd64 f5dc415ff9368b0856f3c97c90191bf4715f9f9cfcbd6e9c9926515cd1f9f2c4
-terraform 1.17.3 darwin_arm64 1ec818694f4905a016f34daf131ea6e8a058d1c8fb031eca3b63a19d1f22d184
-terraform 1.17.3 linux_amd64 c020da3e2b9e6ab1484119034bfe4233aa2b1669fc10e2455edded020ccd0510
-terraform 1.17.3 linux_arm64 f776c79bfd8ab9c2ddef36a2a2c27b8b44f9cd0ab56f7e6ce1e39e5884a985db
-terraform 1.17.3 released 2026-12-02T13:43:53.934Z
-
 # tofu_1.12.13_SHA256SUMS on the GitHub release, read 2026-12-07, whose
 # .gpgsig verifies against OpenTofu's key
 # E3E6E43D84CB852EADB0051D0C0AF313E5FD9F80, matches the SHA-256 GitHub
@@ -114,3 +104,13 @@ terraform-provider-kubernetes 2.38.0 released 2025-07-21T18:14:17.939Z
 # checksum.
 tla2tools 1.7.4 jar 936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88
 tla2tools 1.7.4 released 2024-08-05T20:16:41Z
+
+# releases.hashicorp.com's terraform_1.17.3_SHA256SUMS, read 2026-12-13,
+# matches Formula/terraform.rb in github.com/hashicorp/homebrew-tap at
+# 221d2a6c45598a64beb4ca6890cd35655bc8103f, pushed 2026-12-02T15:21:00Z by
+# GitHub's activity log.
+terraform 1.17.3 darwin_amd64 f5dc415ff9368b0856f3c97c90191bf4715f9f9cfcbd6e9c9926515cd1f9f2c4
+terraform 1.17.3 darwin_arm64 1ec818694f4905a016f34daf131ea6e8a058d1c8fb031eca3b63a19d1f22d184
+terraform 1.17.3 linux_amd64 c020da3e2b9e6ab1484119034bfe4233aa2b1669fc10e2455edded020ccd0510
+terraform 1.17.3 linux_arm64 f776c79bfd8ab9c2ddef36a2a2c27b8b44f9cd0ab56f7e6ce1e39e5884a985db
+terraform 1.17.3 released 2026-12-02T13:43:53.934Z

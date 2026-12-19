@@ -84,7 +84,7 @@ func getURL(u string) ([]byte, error) {
 }
 
 func getOnce(u string) ([]byte, error) {
-	req, err := http.NewRequest(http.MethodGet, u, nil) //nolint:noctx // one read, with the client's timeout
+	req, err := http.NewRequest(http.MethodGet, u, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -155,11 +155,11 @@ func TestCLIPin(t *testing.T) {
 		t.Fatal(err)
 	}
 	path := filepath.Join(repoRoot(t), pinFile)
-	raw, err := os.ReadFile(path) //nolint:gosec // the repository's pin file
+	raw, err := os.ReadFile(path)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(path, withPin(raw, pin, source, released), 0o600); err != nil { //nolint:gosec // the repository's pin file
+	if err := os.WriteFile(path, withPin(raw, pin, source, released), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	t.Logf("wrote %s %s into %s: %s", name, version, pinFile, source)
