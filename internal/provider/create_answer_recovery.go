@@ -53,9 +53,7 @@ func (s *createSubmission) reportUnidentifiedReceipt(l createLookup, why string)
 		detail += " The platform accepted the request but the lookup found no object. The provider did not send another create."
 	}
 	if keep {
-		detail += fmt.Sprintf(" State records %q so that the next run reads it back rather than "+
-			"creating another. Terraform marks it tainted: if the next plan finds it and proposes to "+
-			"replace it, `terraform untaint` keeps it as it is.", id)
+		detail += " " + keptUnprovenIDAdvice
 		s.diags.AddError(fmt.Sprintf("Could not confirm the %s was created", c.kind), redactDiagnosticText(detail))
 		return ended(c.unconfirmed(s.diags))
 	}

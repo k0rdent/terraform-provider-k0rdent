@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"sync"
 
 	dsschema "github.com/hashicorp/terraform-plugin-framework/datasource/schema"
@@ -272,15 +273,59 @@ func provenForUpdate[M any](ctx context.Context, req resource.UpdateRequest, res
 }
 
 func addUnprovenRead(diags *diag.Diagnostics, create unprovenCreateID, finding, reading, outcome string) {
-	diags.AddError(fmt.Sprintf("Could not confirm the %s %q is the one this configuration created", create.kind, create.id),
-		redactDiagnosticText(fmt.Sprintf("An earlier create for %s %q couldn't confirm which object it made, so "+
+	diags.AddError(fmt.Sprintf("Could not confirm the %s is the one this configuration created", create.kind),
+		redactDiagnosticText(withoutUnprovenID(fmt.Sprintf("An earlier create for %s %q couldn't confirm which object it made, so "+
 			"state kept that ID with no UID. %s %s, so it can't show it's the one that create "+
 			"made. %s\n\n"+
-			"If it is the one this configuration describes, take it out of state and import it, %s:\n\n"+
-			"    terraform state rm <address>\n    terraform import <address> %s\n\n"+
+			"Follow these steps, %s. %s\n\n"+
 			"If it isn't, `terraform state rm <address>` alone drops it from state and sends nothing. "+
 			"A later create attempt can still fail with an ID conflict.",
-			create.kind, create.id, reading, finding, outcome, addressHint(ResourceName(create.resource)), create.importID)))
+			create.kind, create.id, reading, finding, outcome, addressHint(ResourceName(create.resource)), reimportSteps(create.importID, "id")),
+			create.id)+" "+unprovenIDWhereabouts))
+}
+
+// unprovenIDPlaceholder stands in for a generated ID that no UID proves yet.
+// Rewritten diagnostics omit the ID and tell the user where to find it.
+const unprovenIDPlaceholder = "<generated-id>"
+
+const unprovenIDWhereabouts = "This message shows " + unprovenIDPlaceholder + " in place of the ID, since it " +
+	"isn't proven yet. `terraform state show <address>` gives it."
+
+const keptUnprovenIDAdvice = "State records the generated ID so that the next run reads it back rather than " +
+	"creating another. Terraform marks it tainted: if the next plan finds it and proposes to " +
+	"replace it, `terraform untaint` keeps it as it is. " + unprovenIDWhereabouts
+
+// hideUnprovenID rewrites the diagnostics of a create that kept its generated
+// ID with no UID, so none prints the ID, and says where to find it.
+func hideUnprovenID(diags diag.Diagnostics, id string) diag.Diagnostics {
+	var out diag.Diagnostics
+	for _, d := range diags {
+		summary, detail := withoutUnprovenID(d.Summary(), id), withoutUnprovenID(d.Detail(), id)
+		switch {
+		case summary == d.Summary() && detail == d.Detail():
+			out.Append(d)
+			continue
+		case !strings.Contains(detail, unprovenIDWhereabouts):
+			detail += "\n\n" + unprovenIDWhereabouts
+		}
+		var rewritten diag.Diagnostic = diag.NewWarningDiagnostic(summary, detail)
+		if d.Severity() == diag.SeverityError {
+			rewritten = diag.NewErrorDiagnostic(summary, detail)
+		}
+		if attributed, ok := d.(diag.DiagnosticWithPath); ok {
+			rewritten = diag.WithPath(attributed.Path(), rewritten)
+		}
+		out.Append(rewritten)
+	}
+	return out
+}
+
+// withoutUnprovenID replaces every occurrence of id in text, request URLs included.
+func withoutUnprovenID(text, id string) string {
+	if id == "" {
+		return text
+	}
+	return strings.ReplaceAll(text, id, unprovenIDPlaceholder)
 }
 
 func foundNamed(named string) string {
