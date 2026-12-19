@@ -64,7 +64,7 @@ func TestVPCBindingRetainsIdentityFromAnIncompleteReceipt(t *testing.T) {
 	}
 	client := vpc.BindingClient{Wire: wire.ClientInterface}
 	watch := client.WatchBinding("test", "demo", "test-vpc", nil)
-	write, _, err := watch.SetVPCSecurityGroups(t.Context(), nil)
+	write, _, err := watch.SetVPCSecurityGroups(t.Context(), []string{"requested"})
 	if !write.Accepted || write.UID == nil || write.UID.String() != uid || write.ReceiptConflict != nil {
 		t.Fatalf("write = %+v, error = %v", write, err)
 	}
@@ -79,13 +79,15 @@ func TestVPCBindingReceiptChecksTheExpectedUID(t *testing.T) {
 	for _, test := range []struct {
 		name, body, problem string
 		conflict            bool
+		groups              []string
 	}{
-		{"omitted UID", `{"id":"test-vpc","securityGroups":["requested"]}`, "", false},
-		{"conflicting UID", `{"id":"test-vpc","uid":"00000000-0000-4000-8000-000000000002"}`, "different VPC UID", true},
-		{"conflicting ID", `{"id":"other"}`, "different VPC", true},
-		{"conflicting scope", `{"id":"test-vpc","projectId":"other"}`, "another region or project", true},
-		{"conflicting self link", `{"selfLink":"/v1/regions/test/projects/other/networking/vpcs/test-vpc"}`, "another region or project", true},
-		{"missing groups", `{"id":"test-vpc"}`, "missing required array securityGroups", false},
+		{"omitted UID", `{"id":"test-vpc","securityGroups":["requested"]}`, "", false, []string{"requested"}},
+		{"conflicting UID", `{"id":"test-vpc","uid":"00000000-0000-4000-8000-000000000002"}`, "different VPC UID", true, nil},
+		{"conflicting ID", `{"id":"other"}`, "different VPC", true, nil},
+		{"conflicting scope", `{"id":"test-vpc","projectId":"other"}`, "another region or project", true, nil},
+		{"conflicting self link", `{"selfLink":"/v1/regions/test/projects/other/networking/vpcs/test-vpc"}`, "another region or project", true, nil},
+		{"missing groups", `{"id":"test-vpc"}`, "", false, nil},
+		{"null groups", `{"id":"test-vpc","securityGroups":null}`, "", false, nil},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			wire, err := k0rdent.New("https://example.test", k0rdent.WithTransport(transportFunc(func(_ *http.Request) (*http.Response, error) {
@@ -103,8 +105,11 @@ func TestVPCBindingReceiptChecksTheExpectedUID(t *testing.T) {
 			}
 			got := write.Receipt
 			if test.problem == "" {
-				if err != nil || got.Uid == nil || *got.Uid != want || !slices.Equal(got.SecurityGroups, []string{"requested"}) {
-					t.Fatalf("receipt without a UID = %+v, %v", got, err)
+				if err != nil || got.Uid == nil || *got.Uid != want || got.SecurityGroups == nil || !slices.Equal(got.SecurityGroups, test.groups) {
+					t.Fatalf("receipt = %+v, %v", got, err)
+				}
+				if test.groups == nil && write.Groups() != nil {
+					t.Fatalf("omitted groups supplied binding ownership evidence: %v", write.Groups())
 				}
 				return
 			}
@@ -180,7 +185,7 @@ func TestSDKVPCBindingRejectsAReceiptForDifferentGroups(t *testing.T) {
 	}
 }
 
-func TestSDKVPCBindingRejectsMissingAndNullObservations(t *testing.T) {
+func TestSDKVPCBindingReadsOmittedOrNullGroupsAsEmpty(t *testing.T) {
 	for _, body := range []string{`{"id":"test-vpc"}`, `{"id":"test-vpc","securityGroups":null}`, `{"id":"test-vpc","securityGroups":[]}`} {
 		t.Run(body, func(t *testing.T) {
 			var calls int
@@ -204,16 +209,11 @@ func TestSDKVPCBindingRejectsMissingAndNullObservations(t *testing.T) {
 			if calls != 2 {
 				t.Fatalf("wire calls = %d, want one read and one write", calls)
 			}
-			if strings.Contains(body, `[]`) {
-				if readErr != nil || writeErr != nil || got.SecurityGroups == nil || set.SecurityGroups == nil || defaultErr != nil || !usesDefault {
-					t.Fatalf("explicit empty binding = %+v, %+v, errors = %v, %v", got, set, readErr, writeErr)
-				}
-				return
-			}
-			checkMissingVPCBinding(t, got, readErr, "getVPC", http.StatusOK, "binding-observation")
-			checkMissingVPCBinding(t, set, writeErr, "setVPCSecurityGroups", http.StatusAccepted, "binding-observation")
-			if defaultErr == nil || usesDefault {
-				t.Fatalf("missing binding reported default = %t, error = %v", usesDefault, defaultErr)
+			if readErr != nil || writeErr != nil || defaultErr != nil || !usesDefault ||
+				got.Id != "test-vpc" || set.Id != "test-vpc" || got.SecurityGroups == nil ||
+				set.SecurityGroups == nil || len(got.SecurityGroups) != 0 || len(set.SecurityGroups) != 0 {
+				t.Fatalf("empty binding read = %+v, %v; write = %+v, %v; uses default = %t, %v",
+					got, readErr, set, writeErr, usesDefault, defaultErr)
 			}
 		})
 	}
@@ -297,14 +297,14 @@ func assertVPCScopeError(t *testing.T, observed k0rdent.VPC, err error, operatio
 	}
 }
 
-func TestVPCListRejectsContradictoryPagingMetadata(t *testing.T) {
+func TestVPCListPagingMetadata(t *testing.T) {
 	for _, test := range []struct {
 		name, body, message string
 		params              *k0rdent.ListVPCsParams
 	}{
 		{"cursor on an offset reply", `{"vpcs":[{"id":"one","securityGroups":[]}],"nextPageToken":"more"}`, "cursor for an offset request", &k0rdent.ListVPCsParams{Offset: new(int32)}},
-		{"offset on a cursor reply", `{"vpcs":[{"id":"one","securityGroups":[]}],"offset":0}`, "offset metadata for a cursor request", &k0rdent.ListVPCsParams{PageSize: new(2)}},
-		{"mixed reply", `{"vpcs":[{"id":"one","securityGroups":[]}],"limit":1,"nextPageToken":"more"}`, "mixed offset and cursor metadata", nil},
+		{"offset on a cursor reply", `{"vpcs":[{"id":"one","securityGroups":[]}],"offset":0}`, "", &k0rdent.ListVPCsParams{PageSize: new(2)}},
+		{"mixed reply", `{"vpcs":[{"id":"one","securityGroups":[]}],"limit":1,"nextPageToken":"more"}`, "", nil},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			client, err := sdk.New("https://example.test", k0rdent.WithTransport(transportFunc(func(_ *http.Request) (*http.Response, error) {
@@ -316,6 +316,12 @@ func TestVPCListRejectsContradictoryPagingMetadata(t *testing.T) {
 				t.Fatal(err)
 			}
 			page, err := client.ListVPCs(t.Context(), "test", "demo", test.params)
+			if test.message == "" {
+				if err != nil || len(page.Vpcs) != 1 || page.Vpcs[0].Id != "one" {
+					t.Fatalf("cursor page returned %+v, %v", page, err)
+				}
+				return
+			}
 			failure, ok := errors.AsType[*k0rdent.APIError](err)
 			if !ok || failure.Operation != "listVPCs" || failure.StatusCode != http.StatusOK ||
 				failure.RequestID != "vpc-paging" || !strings.Contains(failure.Message, test.message) ||
@@ -326,12 +332,12 @@ func TestVPCListRejectsContradictoryPagingMetadata(t *testing.T) {
 	}
 }
 
-func TestSDKVPCListRejectsAnInvalidBindingPage(t *testing.T) {
+func TestSDKVPCListChecksScopeAndAcceptsOmittedGroups(t *testing.T) {
 	for _, tc := range []struct {
 		name, row, message string
 	}{
-		{"missing groups", `{"id":"second"}`, "securityGroups"},
-		{"null groups", `{"id":"second","securityGroups":null}`, "securityGroups"},
+		{"missing groups", `{"id":"second"}`, ""},
+		{"null groups", `{"id":"second","securityGroups":null}`, ""},
 		{"wrong project", `{"id":"second","securityGroups":[],"projectId":"other"}`, "another region or project"},
 		{"wrong region", `{"id":"second","securityGroups":[],"region":"other"}`, "another region or project"},
 		{"wrong project link", `{"id":"second","securityGroups":[],"selfLink":"/v1/regions/test/projects/other/networking/vpcs/second"}`, "another region or project"},
@@ -349,7 +355,7 @@ func TestSDKVPCListRejectsAnInvalidBindingPage(t *testing.T) {
 				if cursor == "" {
 					return sdkJSONReply(http.StatusOK, `{"vpcs":[{"id":"first","securityGroups":[],"selfLink":"https://example.test/gateway/v1/regions/test/projects/demo/networking/vpcs/first"}],"nextPageToken":"more"}`), nil
 				}
-				answer := sdkJSONReply(http.StatusOK, `{"vpcs":[{"id":"valid","securityGroups":[]},`+tc.row+`],"nextPageToken":"unread"}`)
+				answer := sdkJSONReply(http.StatusOK, `{"vpcs":[{"id":"valid","securityGroups":[]},`+tc.row+`]}`)
 				answer.Header.Set("X-Request-ID", "binding-observation")
 				return answer, nil
 			})))
@@ -366,6 +372,9 @@ func TestSDKVPCListRejectsAnInvalidBindingPage(t *testing.T) {
 			}
 			for observed, err := range client.AllVPCs(t.Context(), "test", "demo", params, label) {
 				if err != nil {
+					if tc.message == "" {
+						t.Fatalf("empty binding was refused: %v", err)
+					}
 					failure, ok := errors.AsType[*k0rdent.APIError](err)
 					if !ok || failure.Operation != "listVPCs" || failure.StatusCode != http.StatusOK ||
 						failure.RequestID != "binding-observation" || !strings.Contains(failure.Message, tc.message) ||
@@ -380,7 +389,11 @@ func TestSDKVPCListRejectsAnInvalidBindingPage(t *testing.T) {
 				}
 				ids = append(ids, observed.Id)
 			}
-			if !slices.Equal(ids, []string{"first"}) || failures != 1 || !slices.Equal(cursors, []string{"", "more"}) {
+			wantIDs, wantFailures := []string{"first"}, 1
+			if tc.message == "" {
+				wantIDs, wantFailures = []string{"first", "valid", "second"}, 0
+			}
+			if !slices.Equal(ids, wantIDs) || failures != wantFailures || !slices.Equal(cursors, []string{"", "more"}) {
 				t.Fatalf("yielded IDs %v, failures %d, requested cursors %v", ids, failures, cursors)
 			}
 		})

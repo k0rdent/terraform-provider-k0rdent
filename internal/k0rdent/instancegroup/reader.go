@@ -18,20 +18,13 @@ func FromWire(group k0rdent.InstanceGroup) Group {
 			result.NodePools = append(result.NodePools, NodePool{
 				instanceGroupNodePoolFields: instanceGroupNodePoolFields(pool),
 				DesiredCount:                int64(pool.DesiredCount),
-				HostsFired:                  widePoolCount(pool.HostsFired),
-				ReadyCount:                  widePoolCount(pool.ReadyCount),
-				NotReadyCount:               widePoolCount(pool.NotReadyCount),
+				HostsFired:                  k0rdent.WidenInt(pool.HostsFired),
+				ReadyCount:                  k0rdent.WidenInt(pool.ReadyCount),
+				NotReadyCount:               k0rdent.WidenInt(pool.NotReadyCount),
 			})
 		}
 	}
 	return result
-}
-
-func widePoolCount(count *int32) *int64 {
-	if count == nil {
-		return nil
-	}
-	return new(int64(*count))
 }
 
 // Client reads and writes instance groups through a generated wire client and

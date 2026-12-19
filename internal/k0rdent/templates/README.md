@@ -57,6 +57,13 @@ Each override is the stock template with its changes:
   `operationId` on the request context, where `OperationIDFromContext` reads
   it, so a transport can tell which operation a request is without matching
   its URL. The include renders `added/operations.tmpl`.
+- `typedef.tmpl` and `request-bodies.tmpl` include `added/credential-json.tmpl`
+  for token grants and webhook credential requests. The explicit JSON encoders
+  list the fields sent to the endpoint, and the diagnostic formatting methods
+  redact the whole request, including the token request union.
+- `param-types.tmpl` includes `added/credential-json.tmpl` too, so a body
+  declared as an operation's parameter type, such as the form-encoded token
+  request `MintTokenFormdataBody`, gets the same redacting formatting methods.
 
 `added/` holds templates with no stock counterpart, so there is no stock copy
 to diff, and `make client-template-check` only makes sure none of them shares a stock

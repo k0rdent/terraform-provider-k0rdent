@@ -27,7 +27,6 @@
 # private-ip: generic CIDRs and addresses in examples, tests and the fake
 ^(examples|docs|templates)/:^(10\.0\.[0-9]+\.[0-9]+|10\.[0-9]+\.0\.0|172\.16\.[0-9]+\.[0-9]+|192\.168\.[0-9]+\.[0-9]+)$
 _test\.go$:^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$
-^internal/tools/fakeapi/:^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$
 
 ^internal/k0rdent/fake/networking\.go$:^(10\.90\.0\.0|192\.168\.0\.0)$
 ^internal/k0rdent/fake/storage\.go$:^10\.9[67]\.0\.20$
@@ -37,7 +36,6 @@ _test\.go$:^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$
 
 # ai-tool: the API's pagination field, not the editor
 ^internal/provider/(cluster_events|datasource_webhook_deliveries)\.go$:^Cursor$
-^internal/tools/fakeapi/pager\.go$:^Cursor$
 ^internal/k0rdent/(spec/openapi\.yaml|types\.gen\.go|client\.gen\.go)$:^Cursor$
 ^internal/k0rdent/(cluster/runtime_events|fake/runtime_events|sdk/operations\.gen|sdk/runtime_events_test|webhook/history/delivery)\.go$:^Cursor$
 ^internal/tools/sdkoperations/pagination\.go$:^Cursor$
@@ -54,6 +52,7 @@ _test\.go$:^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$
 
 # The pre-release provider address a migrating state may still name
 ^docs/public-compatibility\.md$:^retrospct$
+^docs/guides/compatibility\.md$:^retrospct$
 
 # A test that bans the word from guidance text has to spell it
 ^internal/provider/error_guidance_internal_test\.go$:^customer$
@@ -63,14 +62,23 @@ _test\.go$:^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$
 ^internal/k0rdent/(spec/openapi\.yaml|[a-z]+\.gen\.go)$:^(10\.[0-9.]+|172\.(1[6-9]|2[0-9]|3[01])\.[0-9.]+|192\.168\.[0-9.]+)$
 ^internal/k0rdent/spec/openapi\.yaml$:^(ops@vendor\.example\.com|k0smotron@db\.example\.internal)$
 
+# The upstream example uses the standard Kubernetes GPU resource name.
+^internal/k0rdent/spec/openapi\.yaml$:^nvidia\.com/gpu$
+
 # machine-type: the API's GPU platform enum, copied unchanged from its spec
 ^internal/k0rdent/(spec/openapi\.yaml|[a-z]+\.gen\.go)$:^GB300$
 
-# private-ip: the stand-in API's fixed NFS mount addresses (internal/tools/fakeapi/storage.go), recorded in the lifecycle parity traces
+# machine-type: the hardware model for measured cluster timings
+^(docs/resources/kubernetes_cluster\.md|templates/_partials/page\.md\.tmpl)$:^GB300$
+
+# private-ip: the stand-in API's fixed NFS mount addresses (internal/k0rdent/fake/storage.go), recorded in the lifecycle parity traces
 ^internal/acceptance/testdata/lifecycle/[a-z-]+\.golden$:^10\.9[67]\.0\.20$
 
 # tfproviderlint names its panic rule R009. Keep the upstream rule identifier in the gate and its testing guide.
 ^(TESTING\.md|internal/tools/repoaudit/main\.go)$:^R009$
+
+# The inventory quotes the pinned API descriptions of cursor pagination and the customer audience.
+^internal/k0rdent/spec/testdata/deprecations\.tsv$:^(Cursor|customer)$
 
 # Preserve these exact lines in the pinned upstream API spec and generated client.
 # The same exceptions apply to hashed repository names and the local word list.

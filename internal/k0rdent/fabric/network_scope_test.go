@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent"
+	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent/behavior"
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent/fabric"
 )
 
@@ -38,7 +39,7 @@ func TestCreateChoiceCarriesTheScopeOfTheSelectedFabric(t *testing.T) {
 				t.Fatalf("scope = %+v, %v, want %+v", scope, err, want)
 			}
 			answer := &http.Response{StatusCode: http.StatusCreated, Header: http.Header{"X-Request-Id": {"fabric-create"}}}
-			err = scope.Check("fabric", tc.kind, new("/v1/regions/region/projects/other/networking/networks/fabric"), answer, "createNetwork")
+			err = scope.Check("fabric", tc.kind, new("/v1/regions/region/projects/other/networking/networks/fabric"), behavior.Response{HTTP: answer}, "createNetwork")
 			failure, ok := errors.AsType[*k0rdent.APIError](err)
 			if !fabric.IsNetworkScopeMismatch(err) || !ok || failure.StatusCode != http.StatusCreated || failure.RequestID != "fabric-create" {
 				t.Fatalf("foreign receipt = %v", err)

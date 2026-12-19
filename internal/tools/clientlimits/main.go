@@ -1,3 +1,28 @@
+// Command clientlimits writes the contract's limits on values as Go constants in
+// the client package.
+//
+// oapi-codegen keeps a schema's enum, as typed constants with a generated
+// Values() list, and drops every other limit: a pattern, a length, a range, a
+// count. A consumer that wants
+// to refuse a value before the API does would otherwise copy those numbers out
+// of the spec by hand, and the copy drifts the day the contract moves. This
+// reads them from internal/k0rdent/spec/openapi.yaml, the same file the
+// generator reads, so they move with every sync.
+//
+// It covers every property of every component schema, and of every request
+// body declared in place, at any depth, and every path parameter of every
+// operation, and these keywords: pattern, minLength, maxLength, minimum,
+// maximum, minItems and maxItems. Each is one constant, named for where it
+// sits and what it limits:
+//
+//	FileStoreCreateRequest.capacityGiB  maximum  FileStoreCreateRequestCapacityGiBMaximum
+//	SshUser.sshPublicKeys[]             maxLength SshUserSshPublicKeysItemMaxLength
+//	getInstance path id                 pattern  GetInstancePathIdPattern
+//	createServiceAccount body.id        pattern  CreateServiceAccountJSONBodyIdPattern
+//
+// A pattern is the contract's, verbatim. OpenAPI patterns are ECMA-262, and
+// the few Go's regexp can't compile as written are marked where they're
+// declared.
 package main
 
 import (
@@ -7,6 +32,7 @@ import (
 	"go/format"
 	"maps"
 	"os"
+	"path/filepath"
 	"regexp"
 	"slices"
 	"strconv"
@@ -30,7 +56,12 @@ func main() {
 }
 
 func run(in, out string) error {
-	raw, err := os.ReadFile(in)
+	root, err := os.OpenRoot(filepath.Dir(in))
+	if err != nil {
+		return err
+	}
+	defer root.Close()
+	raw, err := root.ReadFile(filepath.Base(in))
 	if err != nil {
 		return err
 	}
@@ -46,13 +77,14 @@ func run(in, out string) error {
 	if err != nil {
 		return err
 	}
-	if err := os.WriteFile(out, src, 0o644); err != nil {
+	if err := os.WriteFile(out, src, 0o600); err != nil {
 		return err
 	}
 	fmt.Printf("clientlimits: wrote %d limits at %d locations to %s\n", count(locs), len(locs), out)
 	return nil
 }
 
+// keywords are the limits written out, in the order they're declared.
 var keywords = []struct{ spec, suffix string }{
 	{specKeywordPattern, "Pattern"},
 	{"minLength", "MinLength"},
@@ -63,6 +95,8 @@ var keywords = []struct{ spec, suffix string }{
 	{"maxItems", "MaxItems"},
 }
 
+// location is one limited value: where the contract declares it, the Go name
+// its constants start with, and the keywords that limit it.
 type location struct {
 	where  string
 	name   string
@@ -135,13 +169,16 @@ func (locations limitLocations) collectOperation(doc, item map[string]any, metho
 	if op == nil {
 		return nil
 	}
-	id, _ := op["operationId"].(string) //nolint:errcheck // a missing id reads as empty
-	if id == "" {
+	id, ok := op["operationId"].(string)
+	if !ok || id == "" {
 		return fmt.Errorf("%s %s has no operationId", method, path)
 	}
 	name := goName(id)
 	for _, param := range pathParams(doc, item, op) {
-		pname, _ := param["name"].(string) //nolint:errcheck // a missing name reads as empty
+		pname, ok := param["name"].(string)
+		if !ok || pname == "" {
+			return fmt.Errorf("%s %s has a path parameter without a name", method, path)
+		}
 		schema := resolve(doc, param["schema"])
 		if err := locations.add(id+" path "+pname, name+"Path"+goName(pname), schema); err != nil {
 			return err
@@ -156,6 +193,7 @@ func (locations limitLocations) collectOperation(doc, item map[string]any, metho
 func (locations limitLocations) walk(where, name string, node any, depth int) error {
 	schema := asMap(node)
 	if schema == nil || schema["$ref"] != nil {
+		// A reference's limits are the referenced schema's, declared there.
 		return nil
 	}
 	if depth > 32 {
@@ -201,7 +239,11 @@ func pathParams(doc, item, op map[string]any) []map[string]any {
 			if p["in"] != "path" {
 				continue
 			}
-			name, _ := p["name"].(string) //nolint:errcheck // a missing name reads as empty
+			name, ok := p["name"].(string)
+			if !ok || name == "" {
+				out = append(out, p) // Keep it for the collector's schema diagnostic.
+				continue
+			}
 			i, seen := positions[name]
 			if !seen {
 				i = len(out)
@@ -214,6 +256,7 @@ func pathParams(doc, item, op map[string]any) []map[string]any {
 	return out
 }
 
+// resolve follows local $refs to the node they name.
 func resolve(doc map[string]any, node any) map[string]any {
 	for range 32 {
 		m := asMap(node)
@@ -252,13 +295,28 @@ package k0rdent
 			if err != nil {
 				return nil, err
 			}
-			consts = append(consts, limitPatternNote(k.spec, v)+fmt.Sprintf("\t%s = %s\n", name, lit))
+			consts = append(consts, limitPatternNote(k.spec, v)+fmt.Sprintf("\t%s = %s%s\n", name, lit, limitSuppression(k.spec, name)))
 		}
 		if len(consts) > 0 {
 			b.WriteString("const (\n" + strings.Join(consts, "") + ")\n")
 		}
 	}
 	return format.Source(b.Bytes())
+}
+
+func limitSuppression(keyword, name string) string {
+	if keyword != specKeywordPattern {
+		return ""
+	}
+	switch name {
+	case "ListServiceAccountCredentialsPathOrgIdPattern":
+		return " // #nosec G101 -- This OpenAPI pattern constrains organization ID characters."
+	case "ServiceAccountCredentialIdPattern":
+		return " // #nosec G101 -- This OpenAPI pattern constrains the credential ID format."
+	case "SshUserSshPublicKeyCredentialsItemPattern":
+		return " // #nosec G101 -- This OpenAPI pattern constrains the SSH credential reference path."
+	}
+	return ""
 }
 
 func limitPatternNote(keyword string, value any) string {
@@ -325,13 +383,17 @@ func count(locs []location) int {
 }
 
 func asMap(v any) map[string]any {
-	m, _ := v.(map[string]any) //nolint:errcheck // a node of another shape reads as empty
-	return m
+	if m, ok := v.(map[string]any); ok {
+		return m
+	}
+	return nil
 }
 
 func asList(v any) []any {
-	l, _ := v.([]any) //nolint:errcheck // as asMap
-	return l
+	if l, ok := v.([]any); ok {
+		return l
+	}
+	return nil
 }
 
 func sortedKeys(m map[string]any) []string {

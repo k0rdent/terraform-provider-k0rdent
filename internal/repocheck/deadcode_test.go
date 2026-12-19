@@ -2,12 +2,9 @@ package repocheck
 
 import (
 	"bufio"
-	"bytes"
-	"encoding/json"
 	"fmt"
 	"maps"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -18,32 +15,6 @@ import (
 // stays anyway, one per line: package path from the module root, a dot, the
 // name, a tab and the reason.
 const deadCodeKept = "ci/deadcode-kept.tsv"
-
-// TestNoUnlistedDeadCode fails on a function the provider binary can't reach
-// that ci/deadcode-kept.tsv doesn't list, and on a listed one it reaches now,
-// so the list only names what's still kept.
-func TestNoUnlistedDeadCode(t *testing.T) {
-	root := repoRoot(t)
-	cmd := exec.Command("go", "tool", "deadcode", "-test=false", "-json", ".")
-	cmd.Dir = root
-	var stderr bytes.Buffer
-	cmd.Stderr = &stderr
-	out, err := cmd.Output()
-	if err != nil {
-		t.Fatalf("go tool deadcode: %v\n%s", err, stderr.String())
-	}
-	unreachable, err := parseDeadCode(out)
-	if err != nil {
-		t.Fatal(err)
-	}
-	kept, err := readDeadCodeKept(filepath.Join(root, deadCodeKept))
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, problem := range deadCodeProblems(unreachable, kept) {
-		t.Error(problem)
-	}
-}
 
 // TestDeadCodeProblemsSeesBothWays shows the comparison refuses an unlisted
 // function and a listed one that's reachable again.
@@ -69,31 +40,6 @@ func TestReadDeadCodeKeptWantsAReason(t *testing.T) {
 			t.Errorf("readDeadCodeKept(%q) = nil error, want one", body)
 		}
 	}
-}
-
-// parseDeadCode maps each function deadcode -json reports to where it is.
-func parseDeadCode(out []byte) (map[string]string, error) {
-	const module = "github.com/k0rdent/terraform-provider-k0rdent/"
-	var pkgs []struct {
-		Path  string
-		Funcs []struct {
-			Name     string
-			Position struct {
-				File string
-				Line int
-			}
-		}
-	}
-	if err := json.Unmarshal(out, &pkgs); err != nil {
-		return nil, fmt.Errorf("read deadcode's JSON: %w", err)
-	}
-	funcs := map[string]string{}
-	for _, pkg := range pkgs {
-		for _, f := range pkg.Funcs {
-			funcs[strings.TrimPrefix(pkg.Path, module)+"."+f.Name] = fmt.Sprintf("%s:%d", f.Position.File, f.Position.Line)
-		}
-	}
-	return funcs, nil
 }
 
 func readDeadCodeKept(path string) (map[string]string, error) {

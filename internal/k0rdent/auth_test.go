@@ -10,6 +10,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -22,6 +23,7 @@ type fakeAPI struct {
 	lifetime    int          // expires_in to report
 	mintRelease <-chan struct{}
 	readSays    int // status for the read; 0 means 200
+	readStatus  func(string) int
 }
 
 func (f *fakeAPI) server(t *testing.T) *httptest.Server {
@@ -58,11 +60,15 @@ func (f *fakeAPI) server(t *testing.T) *httptest.Server {
 	mux.HandleFunc("GET /v1/regions/{region}/compute/cluster-types", func(w http.ResponseWriter, r *http.Request) {
 		f.reads.Add(1)
 		f.authSeen.Store(r.Header.Get("Authorization"))
-		if f.readSays != 0 {
+		status := f.readSays
+		if f.readStatus != nil {
+			status = f.readStatus(r.Header.Get("Authorization"))
+		}
+		if status != 0 {
 			w.Header().Set("Content-Type", "application/json")
-			w.WriteHeader(f.readSays)
+			w.WriteHeader(status)
 			_ = json.NewEncoder(w).Encode(map[string]any{
-				"error": map[string]any{"code": f.readSays, "message": "denied"},
+				"error": map[string]any{"code": status, "message": "denied"},
 			})
 			return
 		}
@@ -429,26 +435,53 @@ func TestTokenCache_DoesNotMintAfterGrantCancellation(t *testing.T) {
 	}
 }
 
-// ADR D4: never retry. A 401 mid-apply usually means the credential was
-// revoked, and replaying a create that may already have been accepted is how a
-// provider builds two clusters.
-func TestAuthTransport_DoesNotReplayOn401(t *testing.T) {
-	f := &fakeAPI{readSays: http.StatusUnauthorized}
-	srv := f.server(t)
-	c := testClient(t, srv)
+func TestAuthTransportRefreshesOneTokenForConcurrent401s(t *testing.T) {
+	const callers = 4
+	var rejected atomic.Int64
+	allStale := make(chan struct{})
+	f := &fakeAPI{readStatus: func(bearer string) int {
+		if bearer != "Bearer token-1" {
+			return 0
+		}
+		if rejected.Add(1) == callers {
+			close(allStale)
+		}
+		<-allStale
+		return http.StatusUnauthorized
+	}}
+	c := testClient(t, f.server(t))
+	var pending sync.WaitGroup
+	for range callers {
+		pending.Go(func() {
+			r, err := c.ListClusterTypesWithResponse(t.Context(), "us-texas-1", nil)
+			if err == nil {
+				err = CheckResponse(r.HTTPResponse, r.Body)
+			}
+			if err != nil {
+				t.Errorf("read with refreshed token: %v", err)
+			}
+		})
+	}
+	pending.Wait()
+	if mints, reads := f.mints.Load(), f.reads.Load(); mints != 2 || reads != 2*callers {
+		t.Errorf("mints = %d, reads = %d, want 2 mints and %d reads", mints, reads, 2*callers)
+	}
+}
 
-	r, err := c.ListClusterTypesWithResponse(context.Background(), "us-texas-1", nil)
+func TestAuthTransportReturnsTheSecond401(t *testing.T) {
+	f := &fakeAPI{readSays: http.StatusUnauthorized}
+	c := testClient(t, f.server(t))
+	r, err := c.ListClusterTypesWithResponse(t.Context(), "us-texas-1", nil)
 	if err != nil {
 		t.Fatalf("read: %v", err)
 	}
-	if err := CheckResponse(r.HTTPResponse, r.Body); err == nil {
-		t.Fatal("CheckResponse = nil for a 401")
+	var refused *APIError
+	if err := CheckResponse(r.HTTPResponse, r.Body); !errors.As(err, &refused) ||
+		refused.StatusCode != http.StatusUnauthorized || refused.Message != "denied" {
+		t.Errorf("CheckResponse = %v, want the platform's 401 diagnostic", err)
 	}
-	if got := f.reads.Load(); got != 1 {
-		t.Errorf("reads = %d, want 1 -- the request must not be replayed", got)
-	}
-	if got := f.mints.Load(); got != 1 {
-		t.Errorf("mints = %d, want 1 -- a 401 must not trigger a re-mint", got)
+	if mints, reads := f.mints.Load(), f.reads.Load(); mints != 2 || reads != 2 {
+		t.Errorf("mints = %d, reads = %d, want one retry after the first 401", mints, reads)
 	}
 }
 
@@ -730,5 +763,107 @@ func TestNew_Validation(t *testing.T) {
 	}
 	if _, err := New("https://example.test", WithTransport(nil)); err == nil {
 		t.Error("WithTransport(nil) = nil error, want an error")
+	}
+}
+
+func TestTokenCache_SharesFailedMintUntilNextCall(t *testing.T) {
+	for _, failure := range []error{errors.New("refused"), context.Canceled} {
+		t.Run(failure.Error(), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				release := make(chan struct{})
+				calls := 0
+				cache := newTokenCache(NewAPIKeyCredential("key", nil), DefaultRefreshSkew, func(context.Context, MintTokenJSONBody) (*MintTokenResult, error) {
+					calls++
+					<-release
+					if calls == 1 {
+						return nil, failure
+					}
+					return mintedTokenFixture(900), nil
+				})
+				get := func(ctx context.Context) <-chan error {
+					done := make(chan error, 1)
+					go func() { _, err := cache.get(ctx); done <- err }()
+					return done
+				}
+				first := get(t.Context())
+				synctest.Wait()
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				canceled := get(ctx)
+				second, third := get(t.Context()), get(t.Context())
+				synctest.Wait()
+				cancel()
+				if err := <-canceled; err != context.Canceled {
+					t.Fatalf("waiter: %v", err)
+				}
+				close(release)
+				for _, result := range []<-chan error{first, second, third} {
+					if err := <-result; !errors.Is(err, failure) || !errors.Is(err, ErrTokenMint) {
+						t.Errorf("mint: %v, want shared %v", err, failure)
+					}
+				}
+				if calls != 1 {
+					t.Errorf("got %d mints for one flight", calls)
+				}
+				if token, err := cache.get(t.Context()); err != nil || token == "" || calls != 2 {
+					t.Errorf("retry: %v, calls %d", err, calls)
+				}
+			})
+		})
+	}
+}
+
+func TestTokenCache_WaitersRecoverWhenOwnerStops(t *testing.T) {
+	for _, mode := range []string{"cancel", "panic"} {
+		t.Run(mode, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				owner, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				attempts := 0
+				cache := newTokenCache(NewAPIKeyCredential("key", nil), DefaultRefreshSkew, func(ctx context.Context, _ MintTokenJSONBody) (*MintTokenResult, error) {
+					attempts++
+					if attempts == 1 {
+						<-ctx.Done()
+						if mode == "panic" {
+							// Exercise an unexpected panic while the mint owns the flight.
+							var pending sync.WaitGroup
+							pending.Done()
+						}
+						return nil, ctx.Err()
+					}
+					return mintedTokenFixture(900), nil
+				})
+				go func() {
+					defer func() {
+						if caught := recover(); (caught != nil) != (mode == "panic") {
+							t.Errorf("panic: %v", caught)
+						}
+					}()
+					if _, err := cache.get(owner); !errors.Is(err, context.Canceled) {
+						t.Errorf("owner: %v", err)
+					}
+				}()
+				synctest.Wait()
+				done := make(chan error, 2)
+				for range 2 {
+					go func() {
+						ctx, stop := context.WithTimeout(t.Context(), time.Minute)
+						defer stop()
+						_, err := cache.get(ctx)
+						done <- err
+					}()
+				}
+				synctest.Wait()
+				cancel()
+				for range 2 {
+					if err := <-done; err != nil {
+						t.Errorf("live waiter: %v", err)
+					}
+				}
+				if attempts != 2 {
+					t.Errorf("mints: %d, want 2", attempts)
+				}
+			})
+		})
 	}
 }

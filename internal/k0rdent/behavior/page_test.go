@@ -45,13 +45,12 @@ func TestOffsetItemsRejectsBadProgress(t *testing.T) {
 		},
 		{
 			name: "echoed offset differs", start: 3, limit: math.MaxInt32,
-			firstPage: behavior.OffsetPage[string]{Offset: new(int64(2)), Items: []string{"wrong-page"}}, wantCalls: 1,
+			firstPage: behavior.OffsetPage[string]{Offset: new(int64(2)), Items: []string{"last"}}, wantCalls: 1,
 			wantError: "requested offset 3",
 		},
 		{
 			name: "empty page before total", start: 3, limit: math.MaxInt32,
 			firstPage: behavior.OffsetPage[string]{Total: new(int64(4))}, wantCalls: 1,
-			wantError: "empty page before the reported total",
 		},
 		{
 			name: "cannot represent next offset", start: math.MaxInt64, limit: math.MaxInt64,
@@ -111,6 +110,42 @@ func TestOffsetItemsContinuesWithoutTotalOrLimit(t *testing.T) {
 	if !slices.Equal(offsets, []int64{0, 2, 3}) || !slices.Equal(got, []string{"first", "second", "third"}) {
 		t.Fatalf("offsets %v gave %v", offsets, got)
 	}
+}
+
+func TestOffsetWalksStopOnAnEmptyPageBeforeTotal(t *testing.T) {
+	want := []string{"first", "second"}
+	fetch := func(t *testing.T, offset int64) (behavior.OffsetPage[string], error) {
+		t.Helper()
+		switch offset {
+		case 0:
+			return behavior.OffsetPage[string]{Items: []string{"first", "second"}, Limit: 2, Total: new(int64(3))}, nil
+		case 2:
+			return behavior.OffsetPage[string]{Total: new(int64(3))}, nil
+		default:
+			t.Fatalf("unexpected fetch at offset %d", offset)
+			return behavior.OffsetPage[string]{}, nil
+		}
+	}
+	t.Run("iterator", func(t *testing.T) {
+		items := behavior.OffsetItemsWithBudget(t.Context(), 0, math.MaxInt32, 3, func(_ context.Context, offset int64) (behavior.OffsetPage[string], error) {
+			return fetch(t, offset)
+		})
+		got, err := behavior.CollectItems(items)
+		if err != nil || !slices.Equal(got, want) {
+			t.Fatalf("collected %v, %v, want %v without error", got, err, want)
+		}
+	})
+	t.Run("catalog", func(t *testing.T) {
+		got, err := behavior.ReadOffsetPages(2, 3, func(offset, limit int32) (behavior.OffsetPage[string], error) {
+			if limit != 2 {
+				t.Fatalf("requested limit %d, want 2", limit)
+			}
+			return fetch(t, int64(offset))
+		})
+		if err != nil || !slices.Equal(got, want) {
+			t.Fatalf("read %v, %v, want %v without error", got, err, want)
+		}
+	})
 }
 
 func TestOffsetItemsRetainsTheFirstReportedTotalWithinEachWalk(t *testing.T) {
@@ -230,7 +265,7 @@ func TestCursorItemsRejectsRepeatedCursors(t *testing.T) {
 	}
 }
 
-func TestCursorPageItemsReportsAnUnexpectedOffsetPage(t *testing.T) {
+func TestCursorPageItemsIgnoresOffsetMetadata(t *testing.T) {
 	paging := behavior.Paging{PageToken: new("start"), PageSize: new(1)}
 	var cursors []string
 	items := behavior.PageItems(t.Context(), paging, func(_ context.Context, request behavior.Paging) (behavior.Page[string], error) {
@@ -238,19 +273,18 @@ func TestCursorPageItemsReportsAnUnexpectedOffsetPage(t *testing.T) {
 		cursors = append(cursors, cursor)
 		switch cursor {
 		case "start":
-			return behavior.Page[string]{Items: []string{"first"}, NextToken: new("next")}, nil
+			return behavior.Page[string]{Items: []string{"first"}, Offset: new(int32(20)), Limit: new(int32(1)), Total: new(int64(21)), NextToken: new("next")}, nil
 		case "next":
-			return behavior.Page[string]{Items: []string{"wrong-page"}, Offset: new(int32(0)), Limit: new(int32(1)), Total: new(int64(3))}, nil
+			return behavior.Page[string]{Items: []string{"last"}, Offset: new(int32(0)), Limit: new(int32(1)), Total: new(int64(3))}, nil
 		default:
 			t.Fatalf("unexpected cursor %q", cursor)
 			return behavior.Page[string]{}, nil
 		}
 	})
 	got, failures := visitPages(items)
-	if !slices.Equal(cursors, []string{"start", "next"}) || !slices.Equal(got, []string{"first"}) {
-		t.Fatalf("requests %v yielded %v", cursors, got)
+	if !slices.Equal(cursors, []string{"start", "next"}) || !slices.Equal(got, []string{"first", "last"}) || len(failures) != 0 {
+		t.Fatalf("requests %v yielded %v and %v", cursors, got, failures)
 	}
-	assertPageFailure(t, failures, "offset metadata for a cursor request")
 }
 
 func TestOffsetItemsObservesCancellationBetweenItems(t *testing.T) {

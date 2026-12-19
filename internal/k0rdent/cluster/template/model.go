@@ -1,7 +1,11 @@
 // Package template contains the cluster catalog's checked template models.
 package template
 
-import "github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent"
+import (
+	"encoding/json"
+
+	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent"
+)
 
 type clusterTypeFields k0rdent.ClusterType
 
@@ -32,6 +36,34 @@ type ClusterTypeNodePool struct {
 	clusterTypeNodePoolFields
 
 	NetworkAttachment NetworkAttachment `json:"networkAttachment"`
+
+	LabelsPresent bool `json:"-"`
+	TaintsPresent bool `json:"-"`
+}
+
+// UnmarshalJSON distinguishes an explicit null from a field omitted by an older API.
+func (p *ClusterTypeNodePool) UnmarshalJSON(data []byte) error {
+	type pool ClusterTypeNodePool
+	var wire struct {
+		*pool
+		Labels json.RawMessage `json:"labels"`
+		Taints json.RawMessage `json:"taints"`
+	}
+	wire.pool = (*pool)(p)
+	if err := json.Unmarshal(data, &wire); err != nil {
+		return err
+	}
+	p.LabelsPresent = len(wire.Labels) > 0
+	p.TaintsPresent = len(wire.Taints) > 0
+	if p.LabelsPresent {
+		if err := json.Unmarshal(wire.Labels, &p.Labels); err != nil {
+			return err
+		}
+	}
+	if p.TaintsPresent {
+		return json.Unmarshal(wire.Taints, &p.Taints)
+	}
+	return nil
 }
 
 type networkAttachmentFields k0rdent.NetworkAttachment

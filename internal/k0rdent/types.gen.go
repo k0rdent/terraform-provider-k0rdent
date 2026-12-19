@@ -2065,6 +2065,39 @@ func NodePoolRoleValues() []NodePoolRole {
 	}
 }
 
+// Defines values for NodeTaintEffect.
+const (
+	NodeTaintEffectNoExecute        NodeTaintEffect = "NoExecute"
+	NodeTaintEffectNoSchedule       NodeTaintEffect = "NoSchedule"
+	NodeTaintEffectPreferNoSchedule NodeTaintEffect = "PreferNoSchedule"
+)
+
+// Valid indicates whether the value is a known member of the NodeTaintEffect enum.
+func (e NodeTaintEffect) Valid() bool {
+	switch e {
+	case NodeTaintEffectNoExecute:
+		return true
+	case NodeTaintEffectNoSchedule:
+		return true
+	case NodeTaintEffectPreferNoSchedule:
+		return true
+	default:
+		return false
+	}
+}
+
+// NodeTaintEffectValues returns every member of the enum, in the contract's
+// order. A null member is left out: the generator turns it into a "<nil>"
+// constant that Valid accepts, and no client ever sends that string. The slice
+// is new on each call, so a caller may keep or change it.
+func NodeTaintEffectValues() []NodeTaintEffect {
+	return []NodeTaintEffect{
+		NodeTaintEffectNoSchedule,
+		NodeTaintEffectPreferNoSchedule,
+		NodeTaintEffectNoExecute,
+	}
+}
+
 // Defines values for NotificationEventActortype.
 const (
 	NotificationEventActortypeAutomation     NotificationEventActortype = "automation"
@@ -4562,6 +4595,21 @@ type ApiKeyGrant struct {
 	ScopeNarrowing *ScopeNarrowing `json:"scope_narrowing,omitempty"`
 }
 
+// MarshalJSON includes the API key in the token endpoint's request.
+func (v ApiKeyGrant) MarshalJSON() ([]byte, error) {
+	return json.Marshal(struct {
+		ApiKey         string               `json:"api_key"`
+		GrantType      ApiKeyGrantGrantType `json:"grant_type"`
+		ScopeNarrowing *ScopeNarrowing      `json:"scope_narrowing,omitempty"`
+	}{ApiKey: v.ApiKey, GrantType: v.GrantType, ScopeNarrowing: v.ScopeNarrowing})
+}
+
+// String redacts the request when formatted for diagnostics.
+func (ApiKeyGrant) String() string { return "ApiKeyGrant{[REDACTED]}" }
+
+// GoString redacts the request when formatted with %#v.
+func (v ApiKeyGrant) GoString() string { return v.String() }
+
 // ApiKeyGrantGrantType defines model for ApiKeyGrant.GrantType.
 type ApiKeyGrantGrantType string
 
@@ -4629,6 +4677,22 @@ type ClientCredentialsGrant struct {
 	// request leaves the refresh token usable.
 	ScopeNarrowing *ScopeNarrowing `json:"scope_narrowing,omitempty"`
 }
+
+// MarshalJSON includes the client credential in the token endpoint's request.
+func (v ClientCredentialsGrant) MarshalJSON() ([]byte, error) {
+	return json.Marshal(struct {
+		ClientId       string                          `json:"client_id"`
+		ClientSecret   string                          `json:"client_secret"`
+		GrantType      ClientCredentialsGrantGrantType `json:"grant_type"`
+		ScopeNarrowing *ScopeNarrowing                 `json:"scope_narrowing,omitempty"`
+	}{ClientId: v.ClientId, ClientSecret: v.ClientSecret, GrantType: v.GrantType, ScopeNarrowing: v.ScopeNarrowing})
+}
+
+// String redacts the request when formatted for diagnostics.
+func (ClientCredentialsGrant) String() string { return "ClientCredentialsGrant{[REDACTED]}" }
+
+// GoString redacts the request when formatted with %#v.
+func (v ClientCredentialsGrant) GoString() string { return v.String() }
 
 // ClientCredentialsGrantGrantType defines model for ClientCredentialsGrant.GrantType.
 type ClientCredentialsGrantGrantType string
@@ -4786,13 +4850,14 @@ type Cluster struct {
 	// turns `failed` and can be deleted; the platform's retry returns it to
 	// `active`. **Not yet applied:** declared ahead of its implementation.
 	//
+	// A scale-up that failed before it changed the cluster (for example, too few servers were available) returns the cluster to `active` with `stateMessage` and `stateReason` set. So does a failed `nodePools` change (`updateCluster`) that left or put back the pools' previous labels and taints.
 	// A scale-up whose new nodes had not all joined when it timed out or was cancelled returns the cluster to `active` at the size that joined, with `stateMessage` set and, after a timeout, `stateReason` `TIMEOUT`; so does one whose new nodes all joined but whose cluster did not report ready in time, at the requested size.
 	State *ClusterState `json:"state,omitempty"`
 
 	// StateMessage Caller-safe detail for the current `state`; omitted when there is none and not stable across releases.
 	StateMessage *string `json:"stateMessage,omitempty"`
 
-	// StateReason Stable machine-readable form of the failure that put the cluster in `failed`, also set to `TIMEOUT` on a cluster that settled back to `active` after a scale-up timed out with some new nodes not joined or with the cluster not ready (omitted when such a scale-up was cancelled, whose reason is on its operation); carried by failures recorded from this release onward, omitted otherwise.
+	// StateReason Stable machine-readable form of the failure that put the cluster in `failed`, also set on a cluster that settled back to `active` after a scale-up that failed before it changed the cluster (its failure code, such as `INSUFFICIENT_CAPACITY`), after a failed `nodePools` change that left or put back the pools' previous labels and taints (its failure code), and to `TIMEOUT` on one that settled back to `active` after a scale-up timed out with some new nodes not joined or with the cluster not ready (omitted when such a scale-up was cancelled, whose reason is on its operation); carried by failures recorded from this release onward, omitted otherwise.
 	StateReason *StateReason `json:"stateReason,omitempty"`
 
 	// Storage Storage the cluster declares; charged against the storage_gib quota and not enforced on the storage array.
@@ -4835,6 +4900,7 @@ type Cluster struct {
 // turns `failed` and can be deleted; the platform's retry returns it to
 // `active`. **Not yet applied:** declared ahead of its implementation.
 //
+// A scale-up that failed before it changed the cluster (for example, too few servers were available) returns the cluster to `active` with `stateMessage` and `stateReason` set. So does a failed `nodePools` change (`updateCluster`) that left or put back the pools' previous labels and taints.
 // A scale-up whose new nodes had not all joined when it timed out or was cancelled returns the cluster to `active` at the size that joined, with `stateMessage` set and, after a timeout, `stateReason` `TIMEOUT`; so does one whose new nodes all joined but whose cluster did not report ready in time, at the requested size.
 type ClusterState string
 
@@ -4873,6 +4939,12 @@ type ClusterControlPlane struct {
 	// either kind, so an absent endpoint does not block cluster access.
 	Endpoint *ClusterEndpoint    `json:"endpoint,omitempty"`
 	Hosted   *HostedControlPlane `json:"hosted,omitempty"`
+
+	// ReplacementIncomplete `true` while a node replacement on a `standalone` control plane is in
+	// progress: a node was removed by a scale and its replacement not yet
+	// added. The cluster cannot be upgraded until a control-plane node is
+	// added. Absent otherwise.
+	ReplacementIncomplete *bool `json:"replacementIncomplete,omitempty"`
 }
 
 // ClusterCreateRequest Request to create Kubernetes cluster.
@@ -4982,9 +5054,13 @@ type ClusterEndpoint struct {
 // a `ClusterTypeNodePool`. `id` and `clusterTypeNodePoolId` both carry the
 // slug of the source pool on the bound ClusterType version; structural fields
 // (role/network/subnet/machineType) live on that bound `ClusterTypeNodePool`
-// and are not echoed here. `displayName` is the exception — it is read-only and
-// resolved from that bound `ClusterTypeNodePool`. `nodeCount` is the per-cluster
-// override; `targetNodeCount` is the in-flight scale target.
+// and are not echoed here. `displayName` is read-only and resolved from the
+// bound `ClusterTypeNodePool`. `labels` and `taints` are the Cluster's own for
+// this pool: set at create (the request's, or else copied from the source
+// `ClusterTypeNodePool`), changed through `updateCluster`'s `nodePools`, and
+// not changed by a ClusterType upgrade.
+// `nodeCount` is the per-cluster override; `targetNodeCount` is the in-flight
+// scale target.
 //
 // Mutability, scalability and defaults are properties of the bound
 // `ClusterTypeNodePool`, not of this materialized pool, so they are not echoed
@@ -4994,16 +5070,17 @@ type ClusterEndpoint struct {
 // admits a `nodeCount` change only within those bounds, and a control-plane-role
 // pool is not scalable at all — a scale targeting one is rejected with `422`.
 //
-// `nodeCount` is the only client-mutable field on this pool, and it changes only
-// through `scaleCluster` — not through `updateCluster` (which does not touch pools)
-// nor by re-sending it on any request. The identity fields (`id`, `uid`,
+// The client-mutable fields on this pool are `nodeCount`, which changes only
+// through `scaleCluster`, and `labels` / `taints`, which change only through
+// `updateCluster`'s `nodePools`; re-sending any of them on another request
+// changes nothing. The identity fields (`id`, `uid`,
 // `clusterTypeNodePoolId`) and `createdAt` are fixed at materialization. The rest
 // are server-managed and may change: `targetNodeCount` is set and cleared around a
 // scale; `reservationId` appears once the pool is first reserved and then persists,
 // naming the last reservation even after a scale to zero has released it;
-// `displayName` is resolved from the bound
-// `ClusterTypeNodePool`, so it (and `updatedAt`) follow the bound version when a
-// ClusterType upgrade repoints the pool to the new version.
+// `displayName` is resolved from the bound `ClusterTypeNodePool`, so it (and
+// `updatedAt`) follows the bound version when a ClusterType upgrade repoints the
+// pool to the new version; `labels` and `taints` do not.
 type ClusterNodePool struct {
 	// ClusterTypeNodePoolId Slug of the source `ClusterTypeNodePool` on the bound ClusterType
 	// version that this pool was materialized from. Equal to `id`.
@@ -5056,6 +5133,13 @@ type ClusterNodePool struct {
 		NextPageToken *string `json:"nextPageToken,omitempty"`
 	} `json:"instances,omitempty"`
 
+	// Labels The labels this pool's nodes register with: the Cluster's own,
+	// set at create from `nodePools[].labels` or else copied from the
+	// source `ClusterTypeNodePool`'s `labels`, and changed through
+	// `updateCluster`'s `nodePools`. A ClusterType upgrade does not change
+	// them. Absent when there are none.
+	Labels *NodeLabels `json:"labels,omitempty"`
+
 	// NodeCount Settled number of nodes in the pool.
 	NodeCount int `json:"nodeCount"`
 
@@ -5065,10 +5149,28 @@ type ClusterNodePool struct {
 	// ReservationId Infrastructure reservation most recently held for this pool. Absent until the pool is first reserved; a pool scaled to zero keeps the id of its last reservation, which has already been released, until the next scale-up reserves again. That scale-up may reserve under the same id, so an unchanged value does not mean the pool holds the same servers.
 	ReservationId *openapi_types.UUID `json:"reservationId,omitempty"`
 
+	// Taints The taints this pool's nodes register with, sorted by `key` and
+	// `effect`: the Cluster's own, set at create from `nodePools[].taints` or
+	// else copied from the source `ClusterTypeNodePool`'s `taints`, and
+	// changed through `updateCluster`'s `nodePools`. A ClusterType upgrade does
+	// not change them. Absent when there are none.
+	Taints *[]NodeTaint `json:"taints,omitempty"`
+
+	// TargetLabels The labels an in-flight `updateCluster` `nodePools` change will give
+	// this pool; they replace `labels` when the change completes (`{}`
+	// means none). Absent when no change of the pool's labels is in flight.
+	TargetLabels *NodeLabels `json:"targetLabels,omitempty"`
+
 	// TargetNodeCount Desired node count while a scale is in flight, and on a pool whose
 	// scale was force-failed until the retry window retires; omitted when
 	// the pool is idle (the settled count is `nodeCount`).
 	TargetNodeCount *int `json:"targetNodeCount,omitempty"`
+
+	// TargetTaints The taints an in-flight `updateCluster` `nodePools` change will give this
+	// pool, sorted by `key` and `effect`; they replace `taints` when the change
+	// completes (`[]` means none). Absent when no change of the pool's taints
+	// is in flight.
+	TargetTaints *[]NodeTaint `json:"targetTaints,omitempty"`
 
 	// Uid Server-generated UUID.
 	Uid       *openapi_types.UUID `json:"uid,omitempty"`
@@ -5077,18 +5179,36 @@ type ClusterNodePool struct {
 
 // ClusterNodePoolCreateRequest Per-pool entry inside `ClusterCreateRequest.nodePools[]`. The pool itself
 // is created by the server when materializing the cluster from the bound
-// ClusterType; this entry only references the source `ClusterTypeNodePool`
-// by `id` and sets its `nodeCount`. Role/network/machineType and any
-// descriptive/tag fields are owned by the bound `ClusterTypeNodePool`.
+// ClusterType; this entry references the source `ClusterTypeNodePool` by `id`
+// and may set its `nodeCount`, its `labels` and its `taints`. Role/network/
+// machineType and any descriptive/tag fields are owned by the bound
+// `ClusterTypeNodePool`.
 type ClusterNodePoolCreateRequest struct {
 	// Id Slug of the source `ClusterTypeNodePool.id` on the bound
 	// ClusterType version. Unknown id (not on the bound version) ⇒ 422.
 	Id string `json:"id"`
 
+	// Labels The labels this pool's nodes register with. Sent, they replace the
+	// source `ClusterTypeNodePool`'s `labels` as a whole (no per-key
+	// merge); `{}` means none. Omit to use the source pool's. `null` is
+	// refused with 422. A non-empty value is valid only on a worker pool
+	// of a Kubernetes ClusterType, and is checked as `createClusterType`
+	// checks a pool's labels (422 otherwise). The Cluster owns them from then on: a
+	// ClusterType upgrade does not change them.
+	Labels *NodeLabels `json:"labels,omitempty"`
+
 	// NodeCount Override the number of nodes for this pool. Omit to use the source
 	// ClusterType pool's `nodeCountDefault`; must lie within
 	// `[nodeCountMin, nodeCountMax]` when those are set.
 	NodeCount *int `json:"nodeCount,omitempty"`
+
+	// Taints The taints this pool's nodes register with. Sent, they replace the
+	// source `ClusterTypeNodePool`'s `taints` as a whole; `[]` means none.
+	// Omit to use the source pool's. `null` is refused with 422. A non-empty
+	// value is valid only on a worker pool of a Kubernetes ClusterType, and is
+	// checked as `createClusterType` checks a pool's taints (422 otherwise). The Cluster
+	// owns them from then on: a ClusterType upgrade does not change them.
+	Taints *[]NodeTaint `json:"taints,omitempty"`
 }
 
 // ClusterNodePoolProgress In-flight progress of a cluster node pool while a cluster create, scale or upgrade runs (a cluster being deleted reports none): the servers of the pool's reservation by lifecycle state, and how many have a Ready Kubernetes node. Refreshed while the operation runs (see Cluster.progressUpdatedAt) and absent once it settles. Unlike `Cluster.operation.progress`, which counts the operation's stages, this counts the pool's servers.
@@ -5119,6 +5239,51 @@ type ClusterNodePoolProgress struct {
 		// Total Servers held by the pool's reservation, including those in no other bucket (claimed by the reservation but not yet moving). Once the pool's reservation is released, its servers are no longer counted.
 		Total int `json:"total"`
 	} `json:"servers,omitempty"`
+}
+
+// ClusterNodePoolScaleRequest Per-pool entry inside `ClusterScaleRequest.nodePools[]`: a pool of the
+// cluster, by `id`, and its absolute desired `nodeCount`.
+type ClusterNodePoolScaleRequest struct {
+	// Id Slug of a node pool of the cluster (its `nodePools[].id`). Unknown id
+	// (not on the cluster) ⇒ 422.
+	Id string `json:"id"`
+
+	// Labels Refused with 422, whatever its value: a scale changes node counts only; updateCluster nodePools changes them.
+	Labels *map[string]interface{} `json:"labels,omitempty"`
+
+	// NodeCount The absolute desired number of nodes for this pool. Must lie within
+	// the source ClusterType pool's `[nodeCountMin, nodeCountMax]` when those
+	// are set.
+	NodeCount int `json:"nodeCount"`
+
+	// Taints Refused with 422, whatever its value: a scale changes node counts only; updateCluster nodePools changes them.
+	Taints *[]interface{} `json:"taints,omitempty"`
+}
+
+// ClusterNodePoolUpdate One entry of `ClusterUpdateRequest.nodePools`: a node pool of the cluster, by
+// `id`, and its new `labels` and/or `taints`. Each field is handled on its own:
+// sent, it replaces the pool's whole set (no per-key merge; `{}` / `[]` for
+// none); omitted, the pool keeps it; `null` is refused with 422. An entry with
+// neither field is refused with 422. Node counts are not changed here: an entry
+// carrying `nodeCount` is refused with 422 (use `scaleCluster`).
+type ClusterNodePoolUpdate struct {
+	// Id A node pool of the cluster (its `nodePools[].id`). Unknown or repeated
+	// id ⇒ 422.
+	Id string `json:"id"`
+
+	// Labels The labels the pool's nodes register with from now on, replacing its
+	// current set as a whole. Checked as `createClusterType` checks a
+	// pool's labels; a non-empty set is valid only on a worker pool (422
+	// otherwise).
+	// Which nodes get them is as `ClusterUpdateRequest.nodePools`
+	// describes.
+	Labels *NodeLabels `json:"labels,omitempty"`
+
+	// Taints The taints the pool's nodes register with from now on, replacing its
+	// current set as a whole. Checked as `createClusterType` checks a pool's
+	// taints; a non-empty set is valid only on a worker pool (422 otherwise).
+	// Which nodes get them is as `ClusterUpdateRequest.nodePools` describes.
+	Taints *[]NodeTaint `json:"taints,omitempty"`
 }
 
 // ClusterPage defines model for ClusterPage.
@@ -5216,8 +5381,8 @@ type ClusterRuntimeEventList struct {
 // A single request must move all the pools it lists in one direction — mixing
 // increases and decreases in the same request is rejected. Each listed pool
 // must actually change its count; a target equal to the pool's current
-// `nodeCount` is rejected. A decrease removes machines from the pool (the
-// system selects which, preferring not-Ready ones). While the scale
+// `nodeCount` is rejected. A decrease removes machines from the pool; the
+// system selects which, as `scaleCluster` describes. While the scale
 // workflow is in flight, the settled count remains in `nodeCount` and the
 // in-flight target is exposed as `targetNodeCount` on the pool.
 type ClusterScaleRequest struct {
@@ -5227,18 +5392,11 @@ type ClusterScaleRequest struct {
 	// configured node-count bounds (`nodeCountMin`/`nodeCountMax`, each
 	// enforced only when set — a pool with no `nodeCountMin` may scale to 0)
 	// ⇒ 422; a request mixing increases and
-	// decreases ⇒ 422; pools with no bound infrastructure reservation
-	// (e.g. control-plane pools) ⇒ 422.
-	NodePools []struct {
-		// Id Slug of the source `ClusterTypeNodePool.id` on the bound
-		// ClusterType version. Unknown id (not on the bound version) ⇒ 422.
-		Id string `json:"id"`
-
-		// NodeCount Override the number of nodes for this pool. Omit to use the source
-		// ClusterType pool's `nodeCountDefault`; must lie within
-		// `[nodeCountMin, nodeCountMax]` when those are set.
-		NodeCount int `json:"nodeCount"`
-	} `json:"nodePools"`
+	// decreases ⇒ 422; pools with no bound infrastructure reservation ⇒
+	// 422; a control-plane pool listed with another pool, or whose target
+	// is not a larger odd count or `n - 1` for an odd count `n` of at least
+	// 3, or `n + 1` for an even count ⇒ 422.
+	NodePools []ClusterNodePoolScaleRequest `json:"nodePools"`
 }
 
 // ClusterStorage Storage the cluster declares; charged against the storage_gib quota and not enforced on the storage array.
@@ -5247,7 +5405,7 @@ type ClusterStorage struct {
 	CeilingGiB int64 `json:"ceilingGiB"`
 }
 
-// ClusterType ClusterType catalog template — full response at the current version.
+// ClusterType ClusterType catalog template — full response at one version.
 type ClusterType struct {
 	// CreatedAt The returned version's creation time on getClusterTypeVersion, setClusterTypeVersionStatus and addClusterTypeVersion; the ClusterType's creation time otherwise.
 	CreatedAt *time.Time `json:"createdAt,omitempty"`
@@ -5267,13 +5425,13 @@ type ClusterType struct {
 	// NetworkSchema Network configuration schema. Structurally invariant after creation.
 	NetworkSchema NetworkSchema `json:"networkSchema"`
 
-	// NodePools Node pool definitions effective at the current version.
+	// NodePools Node pool definitions effective at this version.
 	NodePools []ClusterTypeNodePool `json:"nodePools"`
 
-	// SelfLink Server-defined URL for this resource. Its shape depends on which operation returned this body: `createClusterType`, `getClusterType`, and `addClusterTypeVersion` return the head-scoped form (`.../cluster-types/{id}`), matching "current version, whatever that is right now"; `getClusterTypeVersion` and `setClusterTypeVersionStatus` return the version-scoped form (`.../cluster-types/{id}/versions/{versionId}`), matching "this exact immutable snapshot". Both forms resolve via GET.
+	// SelfLink Server-defined URL for this resource. Its shape depends on which operation returned this body: `createClusterType`, `getClusterType`, and `addClusterTypeVersion` return the head-scoped form (`.../cluster-types/{id}`), matching "the version `getClusterType` reports right now"; `getClusterTypeVersion` and `setClusterTypeVersionStatus` return the version-scoped form (`.../cluster-types/{id}/versions/{versionId}`), matching "this exact immutable snapshot". The version-scoped form always resolves via GET. The head-scoped form resolves to the ClusterType's latest `available` version, which need not be the version in this body: after `addClusterTypeVersion` creates a `draft` it is an older version, and for a ClusterType with no `available` version it answers `404` unless `includeUnavailable=true`.
 	SelfLink *string `json:"selfLink,omitempty"`
 
-	// Status Lifecycle status of this version. A `deprecated` version is hidden from list responses unless includeDeprecated=true.
+	// Status Lifecycle status of this version. A ClusterType with no `available` version is left out of the list, and `getClusterType` answers `404` for it, unless `includeUnavailable=true`.
 	Status ClusterTypeVersionStatus `json:"status"`
 
 	// Uid Server-generated UUID of the head row.
@@ -5285,7 +5443,7 @@ type ClusterType struct {
 	// Version Sequential version number (display only).
 	Version *int32 `json:"version,omitempty"`
 
-	// VersionId UUID of the current version row.
+	// VersionId UUID of the version this body reports.
 	VersionId *openapi_types.UUID `json:"versionId,omitempty"`
 }
 
@@ -5361,7 +5519,7 @@ type ClusterTypeK8s struct {
 	// K0sNetworkProvider k0s network provider (CNI). Structurally invariant after creation.
 	K0sNetworkProvider string `json:"k0sNetworkProvider"`
 
-	// K0sVersion k0s version, as `vX.Y.Z` or `vX.Y.Z+k0s.N`. Structurally invariant after creation. Must be at least `v1.34.0`: every Kubernetes-flavor cluster is provisioned with a CEL-based OIDC ClusterAuthentication whose groups expression needs kube-apiserver's CEL `ext.Lists` library, gated to Kubernetes 1.34+. A lower version is rejected with 422 at ClusterType creation, when adding a version (including a below-floor value inherited from the current version), and again at cluster creation. The format is validated strictly: a missing `v` prefix, a non-`+k0s.N` build suffix, or extra components are all rejected.
+	// K0sVersion k0s version, as `vX.Y.Z` or `vX.Y.Z+k0s.N`. Structurally invariant after creation. Must be at least `v1.34.0`: every Kubernetes-flavor cluster is provisioned with a CEL-based OIDC ClusterAuthentication whose groups expression needs kube-apiserver's CEL `ext.Lists` library, gated to Kubernetes 1.34+. A lower version is rejected with 422 at ClusterType creation, when adding a version (including a below-floor value inherited from the latest version), and again at cluster creation. The format is validated strictly: a missing `v` prefix, a non-`+k0s.N` build suffix, or extra components are all rejected.
 	K0sVersion string `json:"k0sVersion"`
 
 	// NetworkOperatorProfile Name of the network operator profile that clusters of this type run:
@@ -5477,6 +5635,16 @@ type ClusterTypeNodePool struct {
 	// Id Slug identifying this node pool within the ClusterType. Used to anchor per-cluster overrides.
 	Id string `json:"id"`
 
+	// Labels Default labels for a Cluster's pool built from this one: copied
+	// onto the Cluster's pool when the Cluster is created, unless the
+	// create sends its own `nodePools[].labels`. A later version can
+	// change the default; that reaches only Clusters created on it, never
+	// an existing Cluster's pool, upgrades included. Absent when there are
+	// none. Worker pools only. Needs a ClusterTemplate built from the
+	// `cluster-nico` chart 0.11.2 or later; an older one refuses the
+	// cluster's configuration.
+	Labels *NodeLabels `json:"labels,omitempty"`
+
 	// MachineType URI of the MachineType backing this pool. The MachineType pins the
 	// hardware selector and provisioning config copied onto every server
 	// reserved for this pool.
@@ -5514,6 +5682,10 @@ type ClusterTypeNodePool struct {
 	// Control Plane (SCP) topologies require exactly one `control-plane` pool.
 	Role NodePoolRole `json:"role"`
 
+	// Taints Default taints for a Cluster's pool built from this one, copied and
+	// changed like `labels`. Absent when there are none. Worker pools only.
+	Taints *[]NodeTaint `json:"taints,omitempty"`
+
 	// Uid Server-generated UUID. Stable across ClusterType versions.
 	Uid *openapi_types.UUID `json:"uid,omitempty"`
 
@@ -5543,7 +5715,7 @@ type ClusterTypePage struct {
 	// Present only on the `offset`/`limit` path; absent on the deprecated `pageToken` path.
 	Offset *PageOffset `json:"offset,omitempty"`
 
-	// TotalCount Total ClusterTypes in the region that the request's `includeDeprecated` setting lists, so `ceil(totalCount / limit)` is the page count.
+	// TotalCount Total ClusterTypes in the region that the request's `includeUnavailable` setting lists, so `ceil(totalCount / limit)` is the page count.
 	//
 	// Present only on the `offset`/`limit` path, and omitted when the caller passes `includeTotal=false`. Absent otherwise.
 	TotalCount *int64 `json:"totalCount,omitempty"`
@@ -5570,10 +5742,10 @@ type ClusterTypeSummary struct {
 		} `json:"controlPlane"`
 	} `json:"k8s,omitempty"`
 
-	// SelfLink Server-defined URL for this resource.
+	// SelfLink Server-defined URL for this resource, in the head-scoped form (`.../cluster-types/{id}`) that `getClusterType` resolves. A ClusterType with no `available` version, listed only with `includeUnavailable=true`, answers `404` there unless the same flag is passed; see `ClusterType.selfLink`.
 	SelfLink *string `json:"selfLink,omitempty"`
 
-	// Status Lifecycle status of this ClusterType's latest version.
+	// Status Lifecycle status of the reported version.
 	Status ClusterTypeVersionStatus `json:"status"`
 
 	// Uid Server-generated UUID of the head row.
@@ -5583,7 +5755,7 @@ type ClusterTypeSummary struct {
 	// Version Sequential version number (display only).
 	Version *int32 `json:"version,omitempty"`
 
-	// VersionId UUID of the current version row.
+	// VersionId UUID of the reported version: the latest `available` one, or the latest one when the ClusterType has no `available` version.
 	VersionId *openapi_types.UUID `json:"versionId,omitempty"`
 }
 
@@ -5652,6 +5824,30 @@ type ClusterUpdateRequest struct {
 	// `additionalProperties: false` gate does not reject old payloads.
 	// Deprecated: this property has been marked as deprecated upstream, but no `x-deprecated-reason` was set
 	KubernetesVersion *string `json:"kubernetesVersion,omitempty"`
+
+	// NodePools Changes the labels and taints of the node pools it lists, each by `id`;
+	// pools not listed are untouched. All listed pools change in one
+	// operation: asynchronous, so the request returns `202` with the cluster
+	// `updating` and each changed pool's pending set in `targetLabels` /
+	// `targetTaints`, and the cluster settles to `active` once the change is
+	// applied. Whether existing nodes get the change in place, without being
+	// replaced, or only nodes that join later get it depends on the cluster's
+	// template and the platform. A change the cluster's template cannot take
+	// fails, and the pools keep their current sets.
+	//
+	// An entry equal to the pool's current set is skipped, and a request that
+	// changes nothing returns `200` with the cluster as it is. If the change
+	// fails or is cancelled, the pools keep their current sets: whatever was
+	// already applied is undone, and the cluster returns to `active` with the
+	// operation reported failed or cancelled. It settles `failed` when the
+	// previous sets could not be confirmed to be back in place, or when a
+	// cancel came before the operation began to run.
+	//
+	// **Send it on its own.** Combining it with any other field is rejected
+	// with `422` (the deprecated `kubernetesVersion` is ignored, as always).
+	// The cluster must be `active` (`409` otherwise), as for a scale. Node counts
+	// change only through `scaleCluster`.
+	NodePools *[]ClusterNodePoolUpdate `json:"nodePools,omitempty"`
 
 	// SecurityGroups Replace this cluster's whole security-group binding.
 	//
@@ -6852,9 +7048,9 @@ type Error struct {
 }
 
 // ErrorDetail A structured failure detail. Conventionally carries a `reason` (machine-readable class), an optional `message`, and an optional `metadata` object of recovery data. The entry's `reason` tells a client which metadata shape applies: `QUOTA_EXCEEDED` entries carry `QuotaRefusal`, `QUOTA_ENFORCEMENT_ACKNOWLEDGEMENT_REQUIRED` entries carry `QuotaEnforcementAcknowledgement`, and every other class carries a free-form object.
-// Well-known metadata keys on the free-form classes: `clusterId` (string) and `selfLink` (string) on compute createCluster 504s; `instanceGroupId` (string) and `selfLink` (string) on compute createInstanceGroup 504s; `addressPoolId` (string) and `selfLink` (string) on compute createAddressPool 504s; `fileStoreId` (string) and `selfLink` (string) on compute createFileStore 504s; `storageBackendId` (string) and `selfLink` (string) on compute createStorageBackend 504s; `securityGroupId` (string) and `selfLink` (string) on compute createSecurityGroup 504s; `controlPlatformId` (string) and `selfLink` (string) on compute createControlPlatform 504s; `batchId` (string) on infrastructure batchCreate 409s; `invalidRoles` and `validRoles` (string arrays) on organizations 422 role-assignment errors; `reservationErrorCode` (string, `not_enough_servers` or `not_enough_symmetric_servers`) on infrastructure addReservationServers 422s; on `INVALID_EMAIL_TEMPLATE` 422s, one entry per violation whose `metadata` carries only the keys that apply: `line` and `column` (integers, 1-based position in the submitted template; `column` is absent when only the line is known, as on a `TEMPLATE_PARSE_ERROR` or `RENDER_ERROR`), and `variable` (string, the template variable).
+// Well-known metadata keys on the free-form classes: `clusterId` (string) and `selfLink` (string) on compute createCluster 504s; `instanceGroupId` (string) and `selfLink` (string) on compute createInstanceGroup 504s; `addressPoolId` (string) and `selfLink` (string) on compute createAddressPool 504s; `fileStoreId` (string) and `selfLink` (string) on compute createFileStore 504s; `storageBackendId` (string) and `selfLink` (string) on compute createStorageBackend 504s; `securityGroupId` (string) and `selfLink` (string) on compute createSecurityGroup 504s; `controlPlatformId` (string) and `selfLink` (string) on compute createControlPlatform 504s; `reportId` (string) on compute createBreakFixReport `CONFLICT_DUPLICATE` 409s, naming the target's open report, or the report that already has the requested `id`, when that report is one the caller's project can read, and absent when it could not be read back after the refusal; and on compute updateBreakFixReport `CONFLICT_DUPLICATE` 409s, naming the target's open report; `eventId` (string) on compute createMaintenanceEvent `CONFLICT_DUPLICATE` 409s; `instanceId` (string) on compute createMaintenanceEvent `NOT_FOUND` 404s, naming the first target that names no instance in the region; `state` (string, the current state) on compute cancelBreakFixReport `CONFLICT_STATE` 409s; `batchId` (string) on infrastructure batchCreate 409s; `invalidRoles` and `validRoles` (string arrays) on organizations 422 role-assignment errors; `reservationErrorCode` (string, `not_enough_servers` or `not_enough_symmetric_servers`) on infrastructure addReservationServers 422s; `requested` and `available` (integers, server counts: the servers asked for and the servers the request could have had, which for a symmetric reservation is the largest group of identical servers) on infrastructure addReservationServers `INSUFFICIENT_CAPACITY` 422s, both absent when the counts are unknown; on `INVALID_EMAIL_TEMPLATE` 422s, one entry per violation whose `metadata` carries only the keys that apply: `line` and `column` (integers, 1-based position in the submitted template; `column` is absent when only the line is known, as on a `TEMPLATE_PARSE_ERROR` or `RENDER_ERROR`), and `variable` (string, the template variable).
 // Placement refusals and the refusals of changes to what is placed (operator-only, compute): `controlPlatform` (string, the Control Platform's URI) on each per-platform entry; `dimension` (string: `cpu`, `memory`, `disk` or `loadBalancerAddresses`), `needed` and `free` (integers, in the dimension's capacity unit) on `INSUFFICIENT_CAPACITY` entries; `topologyKey` (string) on a `TOO_FEW_NODES` entry whose count left out workers without a `DoNotSchedule` spread constraint's key, naming that key, and absent otherwise; `cluster` (string, the Cluster's URI) on `HOST_NOT_CONNECTED` and per-Cluster `CONFLICT_IMMUTABLE` entries; `removable` and `requested` (integers, worker counts) on `NODES_HOLD_ETCD_VOLUMES`. Not yet applied: `cluster`, `removable` and `requested`, and every key on the refusals of changes to what is placed, are declared ahead of their implementation.
-// Well-known detail classes: `INSUFFICIENT_CAPACITY` (422 on infrastructure addReservationServers — the region has no matching servers left, as opposed to the request being invalid; the caller can retry later or ask for fewer hosts); `RESERVATION_ID_CONFLICT` (409 on infrastructure createReservation — the caller-supplied `reservationId` cannot be used for this request; generate a new id and retry, or retry the same id once a release in progress completes); `RESERVATION_ID_COUNT_MISMATCH` (409 on the same operation — the id names a live reservation that differs only in `numberOfServers`, typically the caller's own after a resize; do not mint a new id for it); `RESERVATION_REQUEST_EXPIRED` (409 on the same operation — the request came after its `notAfter` and reserved nothing); `QUOTA_EXCEEDED` (409 — the per-dimension breakdown of the top-level class of the same name); `CONFLICT_BACKEND_CAPACITY_EXCEEDED` (409), `CONFLICT_CAPACITY_BELOW_USAGE` (409 on updateFileStore), `CONFLICT_SHARE_TYPE_MISMATCH` (409 on createFileStore) and `STORAGE_BACKEND_MISSING` / `STORAGE_BACKEND_OUT_OF_SERVICE` / `STORAGE_PLACEMENT_NOT_APPLIED` (422) on compute createFileStore/updateFileStore — see those operations for which precondition each names; on `INVALID_EMAIL_TEMPLATE` 422s, one of `TEMPLATE_TOO_LARGE`, `INVALID_ENCODING` (the template is not valid UTF-8), `TEMPLATE_PARSE_ERROR` (the template does not parse), `DISALLOWED_TEMPLATE_ACTION`, `UNKNOWN_VARIABLE`, `MISSING_REQUIRED_VARIABLE` (a required variable is not referenced, or `AcceptURL` is referenced but the accept link does not reach the sent email), `RENDER_ERROR` (the template parses but cannot be rendered, for example `{{if}}` branches that end in different HTML contexts), and a final `TOO_MANY_VIOLATIONS` entry when the list was truncated at 100.
+// Well-known detail classes: `INSUFFICIENT_CAPACITY` (422 on infrastructure addReservationServers — the region has no matching servers left, as opposed to the request being invalid; the caller can retry later or ask for fewer hosts); `RESERVATION_ID_CONFLICT` (409 on infrastructure createReservation — the caller-supplied `reservationId` cannot be used for this request; generate a new id and retry, or retry the same id once a release in progress completes); `RESERVATION_ID_COUNT_MISMATCH` (409 on the same operation — the id names a live reservation that differs only in `numberOfServers`, typically the caller's own after a resize; do not mint a new id for it); `RESERVATION_REQUEST_EXPIRED` (409 on the same operation — the request came after its `notAfter` and reserved nothing); `RESERVATION_NOT_READY` (503 on the same operation, and on infrastructure addReservationServers for a reservation that has no organization yet — the organization of the project could not be determined; nothing was changed and the same request can be repeated); `QUOTA_EXCEEDED` (409 — the per-dimension breakdown of the top-level class of the same name); `CONFLICT_BACKEND_CAPACITY_EXCEEDED` (409), `CONFLICT_CAPACITY_BELOW_USAGE` (409 on updateFileStore), `CONFLICT_SHARE_TYPE_MISMATCH` (409 on createFileStore), `ADMISSION_LIMIT_REACHED` (409 on createBreakFixCategory and createBreakFixRepairAction) and `STORAGE_BACKEND_MISSING` / `STORAGE_BACKEND_OUT_OF_SERVICE` / `STORAGE_PLACEMENT_NOT_APPLIED` (422) on compute createFileStore/updateFileStore — see those operations for which precondition each names; on `INVALID_EMAIL_TEMPLATE` 422s, one of `TEMPLATE_TOO_LARGE`, `INVALID_ENCODING` (the template is not valid UTF-8), `TEMPLATE_PARSE_ERROR` (the template does not parse), `DISALLOWED_TEMPLATE_ACTION`, `UNKNOWN_VARIABLE`, `MISSING_REQUIRED_VARIABLE` (a required variable is not referenced, or `AcceptURL` is referenced but the accept link does not reach the sent email), `RENDER_ERROR` (the template parses but cannot be rendered, for example `{{if}}` branches that end in different HTML contexts), and a final `TOO_MANY_VIOLATIONS` entry when the list was truncated at 100.
 // `INSUFFICIENT_CAPACITY` also means a hosted control plane that does not fit (422 on compute createCluster and createControlPlatform; 409 on updateHCPConfig, updateClusterType and the scale-down of a Control Platform's backing Cluster). A tenant caller gets a single entry with a generic message; a caller holding `compute.controlplatforms.read` gets one entry per candidate Control Platform with its own reason, one of the `PlacementReason` codes, or, with no candidate, a single `HCPCONFIG_NOT_ACCEPTED` entry naming none. The 409s carry their codes in `details[].reason` only, with no top-level reason. Further compute classes: `HOST_CLUSTER_TYPE_UNSUITABLE` (422 on createControlPlatform — the ClusterType cannot back a host cluster); `OPERATOR_PROJECT_NOT_CONFIGURED` (503 on the same operation, and on updateControlPlatform when `allowedOrganizations` changes while a backing Cluster's control plane is placed on the platform — the region has no operator project, or names one that does not exist); `HOST_NOT_CONNECTED` (409 on updateClusterType — a live Cluster of the type runs on a host cluster not connected as a Control Platform); `NODES_HOLD_ETCD_VOLUMES` (409 on the scale-down of a backing Cluster — fewer workers without etcd volumes than asked to remove). Not yet applied: `HOST_NOT_CONNECTED` and `NODES_HOLD_ETCD_VOLUMES` are declared ahead of their implementation.
 type ErrorDetail struct {
 	// Message Human-readable description of this entry.
@@ -8350,7 +8546,7 @@ type InstanceGroupState string
 
 // InstanceGroupCreateRequest Request body for creating a new InstanceGroup (BMaaS simple mode).
 type InstanceGroupCreateRequest struct {
-	// ClusterType URI of the `ClusterType` version to bind (`/v1/regions/{region}/compute/cluster-types/{slug}/versions/{versionId}`). The version segment is optional — an absent version binds the current head. Its node pools, `machineType`/`networkAttachment`, and `networkSchema` drive provisioning; the Kubernetes/control-plane fields are unused.
+	// ClusterType URI of the `ClusterType` version to bind (`/v1/regions/{region}/compute/cluster-types/{slug}/versions/{versionId}`). The version segment is optional — an absent version binds the latest `available` version. Its node pools, `machineType`/`networkAttachment`, and `networkSchema` drive provisioning; the Kubernetes/control-plane fields are unused.
 	ClusterType string `json:"clusterType"`
 
 	// Description Free-form description.
@@ -9666,6 +9862,32 @@ type NetworkUpdateRequest struct {
 	Tags *map[string]string `json:"tags,omitempty"`
 }
 
+// NodeLabels Kubernetes labels a node pool's nodes register with, as label key to value.
+// At most 64 labels (422 otherwise). Keys and values use Kubernetes label
+// syntax: a key is an optional DNS subdomain prefix of at most 253 characters
+// and `/`, then a name of at most 63 characters; a value is at most 63
+// characters and may be empty.
+//
+// A key in the `kubernetes.io` or `k8s.io` namespaces, or a subdomain of
+// either, must be one a node may register with: a key in the
+// `node.kubernetes.io` or `kubelet.kubernetes.io` namespaces (or their
+// subdomains), or one of `kubernetes.io/hostname`, `kubernetes.io/os`,
+// `kubernetes.io/arch`, `beta.kubernetes.io/os`, `beta.kubernetes.io/arch`,
+// `beta.kubernetes.io/instance-type`, `topology.kubernetes.io/zone`,
+// `topology.kubernetes.io/region`, `failure-domain.beta.kubernetes.io/zone` and
+// `failure-domain.beta.kubernetes.io/region` (422 otherwise): with any other
+// key, such as `node-role.kubernetes.io/worker`, the node never joins.
+//
+// Keys reserved on the pool's machines are refused with 422: any key in
+// `cluster.x-k8s.io/*` or `topology.cluster.x-k8s.io/*`, `machine-template-hash`
+// and `ufo.mirantis.com/networkbundle`. Keys in `node.cluster.x-k8s.io/*` are
+// allowed.
+//
+// Other keys and values are not checked: the platform does not track the labels
+// other components reserve or set on nodes. A label applies to every node in
+// the pool.
+type NodeLabels map[string]string
+
 // NodeMacAddressFromAnnotation Source for a network interface MAC address — read from an annotation
 // on a node-side object (Cluster API `Machine` or `BareMetalHost`).
 type NodeMacAddressFromAnnotation struct {
@@ -9786,6 +10008,30 @@ type NodePoolReservationPhase string
 // Control Plane (SCP) topologies require exactly one `control-plane` pool.
 type NodePoolRole string
 
+// NodeTaint A Kubernetes taint a node pool's nodes register with. A list of taints holds
+// at most 32 taints, and at most one taint for each `key` and `effect` pair
+// (422 otherwise): the Kubernetes API refuses a node that repeats one.
+type NodeTaint struct {
+	// Effect What the taint does to pods that do not tolerate it.
+	Effect NodeTaintEffect `json:"effect"`
+
+	// Key Taint key, in Kubernetes label key syntax: an optional DNS subdomain
+	// prefix of at most 253 characters and `/`, then a name of at most 63
+	// characters. Keys that Kubernetes and the platform's node management set
+	// themselves are refused with 422: any key in `node.kubernetes.io/*` except
+	// `node.kubernetes.io/out-of-service`, any key in
+	// `node.cloudprovider.kubernetes.io/*`, `node-role.kubernetes.io/master`,
+	// `node.cluster.x-k8s.io/uninitialized` and
+	// `node.cluster.x-k8s.io/outdated-revision`.
+	Key string `json:"key"`
+
+	// Value Taint value, in Kubernetes label value syntax. Omit it for a taint with no value.
+	Value *string `json:"value,omitempty"`
+}
+
+// NodeTaintEffect What the taint does to pods that do not tolerate it.
+type NodeTaintEffect string
+
 // NotificationEvent The CloudEvents envelope POSTed to a webhook subscriber's URL. Mirrors the
 // server's cloudevents.Event: `id`, `source`, `specversion`, `type`, `tenant`,
 // `region`, `time` and `severity` are always present; the rest appear only when
@@ -9877,9 +10123,11 @@ type NotificationEventSeverity string
 // Distinct from `state`, which describes the resource itself. `reason` and
 // `message` mirror the resource's own failure code and diagnostic
 // (`stateReason`/`stateMessage` on a cluster) so the operation can be read
-// from one object. One exception: a cluster whose scale was cancelled before
-// it changed the cluster is normally `active`, so it has no `stateReason`,
-// while its operation carries `reason` `CANCELLED`.
+// from one object. One exception: a cluster that returned to `active` after a
+// cancel has no `stateReason`, while its operation carries `reason`
+// `CANCELLED`. That is normally a scale cancelled before it changed the
+// cluster, a scale-up cancelled while it waited for its new nodes, or a
+// `nodePools` change whose pools keep their previous labels and taints.
 //
 // Absent on a resource that has never run an operation.
 type Operation struct {
@@ -9915,8 +10163,15 @@ type Operation struct {
 	// failed. A cluster scale cancelled before it changed the cluster is the
 	// exception: the cluster normally returns to `active`, keeping its node
 	// counts, and the operation reads `cancelled` with `reason` `CANCELLED`.
-	// Likewise a cluster scale-up whose new nodes had not all joined when it
-	// timed out or was cancelled: the nodes that did not join are removed and
+	// Likewise a cluster scale-up that failed before it changed the cluster
+	// leaves it `active` with the operation `failed` and `reason` the
+	// failure's code, such as `INSUFFICIENT_CAPACITY`. A cluster's
+	// `nodePools` change that failed or was cancelled with the pools'
+	// previous labels and taints in place also leaves the cluster `active`,
+	// with the operation `failed` or `cancelled`. A cluster scale-up
+	// whose new nodes had not all joined when it timed out or was cancelled
+	// also leaves the cluster `active`: the nodes that did not join are
+	// removed and
 	// the cluster returns to `active` at the size that joined, while the
 	// operation reads `failed` with `reason` `TIMEOUT` (or `cancelled` with
 	// `CANCELLED`). The same holds, with nothing removed, when every new node
@@ -9939,8 +10194,15 @@ type Operation struct {
 // failed. A cluster scale cancelled before it changed the cluster is the
 // exception: the cluster normally returns to `active`, keeping its node
 // counts, and the operation reads `cancelled` with `reason` `CANCELLED`.
-// Likewise a cluster scale-up whose new nodes had not all joined when it
-// timed out or was cancelled: the nodes that did not join are removed and
+// Likewise a cluster scale-up that failed before it changed the cluster
+// leaves it `active` with the operation `failed` and `reason` the
+// failure's code, such as `INSUFFICIENT_CAPACITY`. A cluster's
+// `nodePools` change that failed or was cancelled with the pools'
+// previous labels and taints in place also leaves the cluster `active`,
+// with the operation `failed` or `cancelled`. A cluster scale-up
+// whose new nodes had not all joined when it timed out or was cancelled
+// also leaves the cluster `active`: the nodes that did not join are
+// removed and
 // the cluster returns to `active` at the size that joined, while the
 // operation reads `failed` with `reason` `TIMEOUT` (or `cancelled` with
 // `CANCELLED`). The same holds, with nothing removed, when every new node
@@ -10568,6 +10830,21 @@ type RefreshTokenGrant struct {
 	// request leaves the refresh token usable.
 	ScopeNarrowing *ScopeNarrowing `json:"scope_narrowing,omitempty"`
 }
+
+// MarshalJSON includes the refresh token when the caller supplies one.
+func (v RefreshTokenGrant) MarshalJSON() ([]byte, error) {
+	return json.Marshal(struct {
+		GrantType      RefreshTokenGrantGrantType `json:"grant_type"`
+		RefreshToken   *string                    `json:"refresh_token,omitempty"`
+		ScopeNarrowing *ScopeNarrowing            `json:"scope_narrowing,omitempty"`
+	}{GrantType: v.GrantType, RefreshToken: v.RefreshToken, ScopeNarrowing: v.ScopeNarrowing})
+}
+
+// String redacts the request when formatted for diagnostics.
+func (RefreshTokenGrant) String() string { return "RefreshTokenGrant{[REDACTED]}" }
+
+// GoString redacts the request when formatted with %#v.
+func (v RefreshTokenGrant) GoString() string { return v.String() }
 
 // RefreshTokenGrantGrantType defines model for RefreshTokenGrant.GrantType.
 type RefreshTokenGrantGrantType string
@@ -12511,8 +12788,14 @@ type FileStoreShareTypeFilter = string
 // FileStoreStateFilter defines model for FileStoreStateFilter.
 type FileStoreStateFilter string
 
+// IncludeDeprecated defines model for IncludeDeprecated.
+type IncludeDeprecated = bool
+
 // IncludeTotal defines model for IncludeTotal.
 type IncludeTotal = bool
+
+// IncludeUnavailable defines model for IncludeUnavailable.
+type IncludeUnavailable = bool
 
 // Limit defines model for Limit.
 type Limit = int32
@@ -12598,13 +12881,16 @@ type Unauthorized = Error
 // UnprocessableEntity Standard error response. A machine-readable failure class may appear in one of two places depending on the operation: at the top level as `error.reason` (used where the status alone is ambiguous, e.g. iam 403s), or per-entry inside `error.details[].reason` (used where structured recovery data accompanies the class, e.g. compute/infrastructure). Clients that branch on the failure class should check both locations.
 type UnprocessableEntity = Error
 
-// UnsupportedMediaType Standard error response. A machine-readable failure class may appear in one of two places depending on the operation: at the top level as `error.reason` (used where the status alone is ambiguous, e.g. iam 403s), or per-entry inside `error.details[].reason` (used where structured recovery data accompanies the class, e.g. compute/infrastructure). Clients that branch on the failure class should check both locations.
-type UnsupportedMediaType = Error
-
 // MintTokenJSONBody defines parameters for MintToken.
 type MintTokenJSONBody struct {
 	union json.RawMessage
 }
+
+// String redacts the request when formatted for diagnostics.
+func (MintTokenJSONBody) String() string { return "MintTokenJSONBody{[REDACTED]}" }
+
+// GoString redacts the request when formatted with %#v.
+func (v MintTokenJSONBody) GoString() string { return v.String() }
 
 // MintTokenFormdataBody defines parameters for MintToken.
 type MintTokenFormdataBody struct {
@@ -12630,6 +12916,12 @@ type MintTokenFormdataBody struct {
 	// Scope kubelogin's `client_credentials` grant only: `k0r.org:<organization slug> k0r.project:<project slug>`.
 	Scope *string `form:"scope,omitempty" json:"scope,omitempty"`
 }
+
+// String redacts the request when formatted for diagnostics.
+func (MintTokenFormdataBody) String() string { return "MintTokenFormdataBody{[REDACTED]}" }
+
+// GoString redacts the request when formatted with %#v.
+func (v MintTokenFormdataBody) GoString() string { return v.String() }
 
 // MintTokenFormdataBodyGrantType defines parameters for MintToken.
 type MintTokenFormdataBodyGrantType string
@@ -12978,8 +13270,12 @@ type ListProjectsParamsStatus string
 
 // ListClusterTypesParams defines parameters for ListClusterTypes.
 type ListClusterTypesParams struct {
-	// IncludeDeprecated Include deprecated ClusterTypes in the response.
-	IncludeDeprecated *bool `form:"includeDeprecated,omitempty" json:"includeDeprecated,omitempty"`
+	// IncludeUnavailable Whether a ClusterType with no `available` version (every version `draft` or `deprecated`) is included, reported at its latest version. Without it the list leaves such a ClusterType out and `getClusterType` answers `404` for it. A ClusterType with an `available` version is reported at its latest `available` version either way. A value that is not a boolean is rejected with 422.
+	IncludeUnavailable *IncludeUnavailable `form:"includeUnavailable,omitempty" json:"includeUnavailable,omitempty"`
+
+	// IncludeDeprecated **Deprecated.** Use `includeUnavailable`, which this parameter is an alias of: `true` here has the same effect as `includeUnavailable=true`, and any other value is ignored. Accepted until at least 2027-01-26.
+	// Deprecated: Renamed to `includeUnavailable`, which also covers ClusterTypes whose versions are all `draft`.
+	IncludeDeprecated *IncludeDeprecated `form:"includeDeprecated,omitempty" json:"includeDeprecated,omitempty"`
 
 	// Offset Number of items to skip in the filtered, searched, and sorted result set. Zero-based, so `0` returns the first page. Combines with `limit` to select a page.
 	//
@@ -13021,6 +13317,12 @@ type ListClusterTypesParams struct {
 	// This component is shared, and operations are migrating individually. On an operation whose parameter list also documents `limit`, the two styles are mutually exclusive and supplying both is rejected with 422. An operation that does not yet document `limit` accepts only cursor pagination — consult that operation's own parameters.
 	// Deprecated: Page sizing is being replaced by `limit`. Operations migrate individually; this parameter remains the only pagination style on operations that do not yet document `limit`.
 	PageSize *PageSize `form:"pageSize,omitempty" json:"pageSize,omitempty"`
+}
+
+// GetClusterTypeParams defines parameters for GetClusterType.
+type GetClusterTypeParams struct {
+	// IncludeUnavailable Whether a ClusterType with no `available` version (every version `draft` or `deprecated`) is included, reported at its latest version. Without it the list leaves such a ClusterType out and `getClusterType` answers `404` for it. A ClusterType with an `available` version is reported at its latest `available` version either way. A value that is not a boolean is rejected with 422.
+	IncludeUnavailable *IncludeUnavailable `form:"includeUnavailable,omitempty" json:"includeUnavailable,omitempty"`
 }
 
 // ListClusterTypeVersionsParams defines parameters for ListClusterTypeVersions.
@@ -13925,11 +14227,52 @@ type MintTokenJSONRequestBody = MintTokenJSONBody
 // MintTokenFormdataRequestBody defines body for MintToken for application/x-www-form-urlencoded ContentType.
 type MintTokenFormdataRequestBody MintTokenFormdataBody
 
+// String redacts the request when formatted for diagnostics.
+func (MintTokenFormdataRequestBody) String() string {
+	return "MintTokenFormdataRequestBody{[REDACTED]}"
+}
+
+// GoString redacts the request when formatted with %#v.
+func (v MintTokenFormdataRequestBody) GoString() string { return v.String() }
+
 // CreateWebhookSubscriptionJSONRequestBody defines body for CreateWebhookSubscription for application/json ContentType.
 type CreateWebhookSubscriptionJSONRequestBody CreateWebhookSubscriptionJSONBody
 
+// MarshalJSON includes the signing secret when the caller supplies one.
+func (v CreateWebhookSubscriptionJSONRequestBody) MarshalJSON() ([]byte, error) {
+	return json.Marshal(struct {
+		EventTypes *[]string `json:"event_types,omitempty"`
+		Secret     *string   `json:"secret,omitempty"`
+		Url        string    `json:"url"`
+	}{EventTypes: v.EventTypes, Secret: v.Secret, Url: v.Url})
+}
+
+// String redacts the request when formatted for diagnostics.
+func (CreateWebhookSubscriptionJSONRequestBody) String() string {
+	return "CreateWebhookSubscriptionJSONRequestBody{[REDACTED]}"
+}
+
+// GoString redacts the request when formatted with %#v.
+func (v CreateWebhookSubscriptionJSONRequestBody) GoString() string { return v.String() }
+
 // RotateWebhookSubscriptionSecretJSONRequestBody defines body for RotateWebhookSubscriptionSecret for application/json ContentType.
 type RotateWebhookSubscriptionSecretJSONRequestBody RotateWebhookSubscriptionSecretJSONBody
+
+// MarshalJSON includes the replacement signing secret when the caller supplies one.
+func (v RotateWebhookSubscriptionSecretJSONRequestBody) MarshalJSON() ([]byte, error) {
+	return json.Marshal(struct {
+		Overlap *bool   `json:"overlap,omitempty"`
+		Secret  *string `json:"secret,omitempty"`
+	}{Overlap: v.Overlap, Secret: v.Secret})
+}
+
+// String redacts the request when formatted for diagnostics.
+func (RotateWebhookSubscriptionSecretJSONRequestBody) String() string {
+	return "RotateWebhookSubscriptionSecretJSONRequestBody{[REDACTED]}"
+}
+
+// GoString redacts the request when formatted with %#v.
+func (v RotateWebhookSubscriptionSecretJSONRequestBody) GoString() string { return v.String() }
 
 // CreateProjectInOrgJSONRequestBody defines body for CreateProjectInOrg for application/json ContentType.
 type CreateProjectInOrgJSONRequestBody = ProjectCreateRequest

@@ -87,10 +87,8 @@ func (w Writer) RotateWebhookSubscriptionSecret(ctx context.Context, id uuid.UUI
 	}
 	answer.Body = nil // A successful reply can contain a signing secret.
 	if reported != uuid.Nil && reported != id {
-		failure := k0rdent.NewAPIError(answer.HTTP, nil)
-		failure.Operation = operation
-		failure.Message = "response identifies a different webhook subscription"
-		return RotationReceipt{Answer: answer, IdentityMismatch: true}, failure
+		return RotationReceipt{Answer: answer, IdentityMismatch: true}, k0rdent.NewAPIErrorWithMessage(answer.HTTP, answer.Body, operation,
+			"response identifies a different webhook subscription")
 	}
 	return RotationReceipt{Value: value, Answer: answer}, err
 }

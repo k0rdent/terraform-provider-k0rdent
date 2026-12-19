@@ -117,7 +117,7 @@ func (c BindingClient) readGroupOwner(ctx context.Context, region, project, id s
 		return GroupOwner{}, err
 	}
 	if problem := group.identityProblem(region, project, id); problem != "" {
-		return GroupOwner{}, vpcResponseError(answer, operation, problem)
+		return GroupOwner{}, k0rdent.NewAPIErrorWithMessage(answer.HTTP, answer.Body, operation, problem)
 	}
 	return group.GroupOwner, nil
 }

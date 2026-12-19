@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent"
+	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent/behavior"
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent/vpc"
 )
 
@@ -13,7 +14,7 @@ import (
 func (c *Client) WaitForVPCBinding(ctx context.Context, region, project, id string, interval time.Duration) (k0rdent.VPC, error) {
 	client := vpc.BindingClient{Wire: c.wire, Policy: c.policy}
 	watch := client.WatchBinding(region, project, id, nil)
-	return waitForResource(ctx, id, interval, false, string(k0rdent.VPCStateDeleting),
+	return waitForResource(ctx, id, behavior.WaitOptions{Interval: interval}, string(k0rdent.VPCStateDeleting),
 		func(attempt context.Context) (k0rdent.VPC, string, error) {
 			observed, _, err := watch.Read(attempt, true)
 			if err != nil {
@@ -47,7 +48,7 @@ func (c *Client) HasVPCDefaultSecurityGroup(ctx context.Context, region, project
 // GetVPC reads a VPC with its security group binding and checks the returned identity.
 func (c *Client) GetVPC(ctx context.Context, region, project, id string, edits ...k0rdent.RequestEditorFn) (k0rdent.VPC, error) {
 	client := vpc.BindingClient{Wire: c.wire, Policy: c.policy}
-	observed, _, err := client.GetVPC(ctx, region, project, id, vpc.ReadOptions{RequireGroups: true}, edits...)
+	observed, _, err := client.GetVPC(ctx, region, project, id, vpc.ReadOptions{}, edits...)
 	if err != nil {
 		return k0rdent.VPC{}, err
 	}

@@ -251,13 +251,6 @@ func (c *Client) WaitForClusterDeletion(ctx context.Context, region string, proj
 	return err
 }
 
-func (c *Client) waitForCluster(ctx context.Context, region string, project string, id string, interval time.Duration, deleting bool) (Cluster, error) {
-	return waitForResource(ctx, id, interval, deleting, "deleted", func(ctx context.Context) (Cluster, string, error) {
-		result, err := c.GetCluster(ctx, region, project, id, nil)
-		return result, string(cluster.LifecycleState(result)), err
-	})
-}
-
 // GetClusterType calls the getClusterType operation.
 func (c *Client) GetClusterType(ctx context.Context, region string, id string, reqEditors ...k0rdent.RequestEditorFn) (ClusterType, error) {
 	value, _, err := (template.Reader{Wire: c.wire, Policy: c.policy}).GetClusterType(ctx, region, id, reqEditors...)
@@ -299,13 +292,6 @@ func (c *Client) WaitForNetwork(ctx context.Context, region string, project stri
 func (c *Client) WaitForNetworkDeletion(ctx context.Context, region string, project string, id string, interval time.Duration) error {
 	_, err := c.waitForNetwork(ctx, region, project, id, interval, true)
 	return err
-}
-
-func (c *Client) waitForNetwork(ctx context.Context, region string, project string, id string, interval time.Duration, deleting bool) (Network, error) {
-	return waitForResource(ctx, id, interval, deleting, "", func(ctx context.Context) (Network, string, error) {
-		result, err := c.GetNetwork(ctx, region, project, id)
-		return result, result.State, err
-	})
 }
 
 // GetOrganization calls the getOrganization operation.
@@ -353,7 +339,7 @@ func (c *Client) WaitForSecurityGroupDeletion(ctx context.Context, region string
 }
 
 func (c *Client) waitForSecurityGroup(ctx context.Context, region string, project string, id string, interval time.Duration, deleting bool) (SecurityGroup, error) {
-	return waitForResource(ctx, id, interval, deleting, "", func(ctx context.Context) (SecurityGroup, string, error) {
+	return waitForResource(ctx, id, behavior.WaitOptions{Interval: interval, Deleting: deleting}, "", func(ctx context.Context) (SecurityGroup, string, error) {
 		result, err := c.GetSecurityGroup(ctx, region, project, id)
 		return result, stateValue(result.State), err
 	})
@@ -376,6 +362,7 @@ func (c *Client) GetSubnet(ctx context.Context, region string, project string, n
 }
 
 // WaitForSubnet polls the subnet until it becomes active or its lifecycle fails.
+// An initial service 404 is retried until the subnet becomes visible or the context ends.
 func (c *Client) WaitForSubnet(ctx context.Context, region string, project string, networkID string, id string, interval time.Duration) (Subnet, error) {
 	return c.waitForSubnet(ctx, region, project, networkID, id, interval, false)
 }
@@ -387,7 +374,7 @@ func (c *Client) WaitForSubnetDeletion(ctx context.Context, region string, proje
 }
 
 func (c *Client) waitForSubnet(ctx context.Context, region string, project string, networkID string, id string, interval time.Duration, deleting bool) (Subnet, error) {
-	return waitForResource(ctx, id, interval, deleting, "", func(ctx context.Context) (Subnet, string, error) {
+	return waitForResource(ctx, id, behavior.WaitOptions{Interval: interval, Deleting: deleting, WaitForVisibility: !deleting}, "", func(ctx context.Context) (Subnet, string, error) {
 		result, err := c.GetSubnet(ctx, region, project, networkID, id)
 		return result, stateValue(result.State), err
 	})
@@ -419,7 +406,7 @@ func (c *Client) WaitForVPCPeeringDeletion(ctx context.Context, region string, p
 }
 
 func (c *Client) waitForVPCPeering(ctx context.Context, region string, project string, vpcID string, id string, interval time.Duration, deleting bool) (k0rdent.VPCPeering, error) {
-	return waitForResource(ctx, id, interval, deleting, "", func(ctx context.Context) (k0rdent.VPCPeering, string, error) {
+	return waitForResource(ctx, id, behavior.WaitOptions{Interval: interval, Deleting: deleting}, "", func(ctx context.Context) (k0rdent.VPCPeering, string, error) {
 		result, err := c.GetVPCPeering(ctx, region, project, vpcID, id)
 		return result, stateValue(result.State), err
 	})
@@ -833,9 +820,7 @@ func (c *Client) ListSubnets(ctx context.Context, region string, project string,
 		return SubnetPage{}, err
 	}
 	if receipt.Value.Subnets == nil {
-		failure := k0rdent.NewAPIErrorForOperation(receipt.Answer.HTTP, nil, "listSubnets")
-		failure.Message = "response is missing required array subnets"
-		return SubnetPage{}, failure
+		return SubnetPage{}, k0rdent.NewAPIErrorWithMessage(receipt.Answer.HTTP, receipt.Answer.Body, "listSubnets", "response is missing required array subnets")
 	}
 	return SubnetPage(receipt.Value), nil
 }

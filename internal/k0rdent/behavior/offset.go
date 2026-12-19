@@ -49,24 +49,24 @@ func offsetItems[T any](ctx context.Context, start, maxOffset int64, maxPages in
 	}
 }
 
-// nextOffset advances by item count. A short page without a known limit could have a continuation.
+// nextOffset advances by item count and stops on an empty page even if the total disagrees.
+// A short page without a known limit could have a continuation.
 func nextOffset[T any](page OffsetPage[T], offset int64) (int64, bool, error) {
 	count := int64(len(page.Items))
+	if count == 0 {
+		return offset, false, nil
+	}
 	if count > math.MaxInt64-offset {
 		return 0, false, errors.New("next page offset overflows int64")
 	}
 	next := offset + count
 	if page.Total != nil {
-		if count != 0 && next > *page.Total {
+		if next > *page.Total {
 			return 0, false, fmt.Errorf("page extends beyond the reported total of %d", *page.Total)
 		}
-		more := *page.Total > next
-		if more && count == 0 {
-			return 0, false, errors.New("empty page before the reported total")
-		}
-		return next, more, nil
+		return next, next < *page.Total, nil
 	}
-	return next, count != 0 && (page.Limit <= 0 || count >= page.Limit), nil
+	return next, page.Limit <= 0 || count >= page.Limit, nil
 }
 
 func retainPageTotal(previous, reported *int64) (*int64, error) {
@@ -90,15 +90,17 @@ func retainPageTotal(previous, reported *int64) (*int64, error) {
 var ErrOffsetPageLimit = errors.New("offset catalog reached its page limit")
 
 // ReadOffsetPages reads a catalog by offset until it ends, stops short of size,
-// or reaches the reported total. A size of zero or outside the 32-bit range is an
-// error, and an exhausted page budget returns ErrOffsetPageLimit.
+// or reaches the reported total. A full page without a total at the page limit
+// allows one extra fetch to check for an empty page. An exhausted page budget
+// returns ErrOffsetPageLimit. The size must be positive and fit in 32 bits.
 func ReadOffsetPages[T any](size, maxPages int, fetch func(offset, limit int32) (OffsetPage[T], error)) ([]T, error) {
 	limit, err := OffsetPageNumber(int64(size))
 	if err != nil || limit == 0 {
 		return nil, fmt.Errorf("page size %d is outside the supported range", size)
 	}
 	var rows []T
-	for range maxPages {
+	probe := false
+	for pages := 0; pages < maxPages || probe; pages++ {
 		offset, err := OffsetPageNumber(int64(len(rows)))
 		if err != nil {
 			return nil, err
@@ -107,16 +109,20 @@ func ReadOffsetPages[T any](size, maxPages int, fetch func(offset, limit int32) 
 		if err != nil {
 			return nil, err
 		}
-		rows = append(rows, page.Items...)
 		switch {
-		// Stop even when the total disagrees, or an empty page could keep the walk open.
 		case len(page.Items) == 0:
 			return rows, nil
+		case pages == maxPages:
+			return nil, ErrOffsetPageLimit
+		}
+		rows = append(rows, page.Items...)
+		switch {
 		case page.Total == nil && len(page.Items) < size:
 			return rows, nil
 		case page.Total != nil && int64(len(rows)) >= *page.Total:
 			return rows, nil
 		}
+		probe = page.Total == nil && len(page.Items) == size
 	}
 	return nil, ErrOffsetPageLimit
 }

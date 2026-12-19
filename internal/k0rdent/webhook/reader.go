@@ -16,16 +16,9 @@ import (
 func FromWire(row k0rdent.WebhookSubscription) Subscription {
 	return Subscription{
 		subscriptionFields:  subscriptionFields(row),
-		ConsecutiveFailures: widen(row.ConsecutiveFailures),
-		SecretVersion:       widen(row.SecretVersion),
+		ConsecutiveFailures: k0rdent.WidenInt(row.ConsecutiveFailures),
+		SecretVersion:       k0rdent.WidenInt(row.SecretVersion),
 	}
-}
-
-func widen(n *int) *int64 {
-	if n == nil {
-		return nil
-	}
-	return new(int64(*n))
 }
 
 // Reader runs the shared webhook read operations against one wire client. The

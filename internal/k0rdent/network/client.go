@@ -121,7 +121,7 @@ func (c Client) receiveNetwork(ctx context.Context, scope fabric.NetworkScope, m
 		return result, err
 	}
 	value := result.Value
-	if err := scope.Check(value.ID, value.Type, value.SelfLink, result.Answer.HTTP, operation); err != nil {
+	if err := scope.Check(value.ID, value.Type, value.SelfLink, result.Answer, operation); err != nil {
 		return behavior.Result[Network]{}, err
 	}
 	return result, nil
@@ -152,7 +152,7 @@ func (c Client) ListNetworks(ctx context.Context, region, project string, params
 	}
 	scope := fabric.NetworkScope{Region: region, Project: project}
 	for _, item := range result.Value.Networks {
-		if err := scope.Check(item.ID, item.Type, item.SelfLink, result.Answer.HTTP, operation); err != nil {
+		if err := scope.Check(item.ID, item.Type, item.SelfLink, result.Answer, operation); err != nil {
 			return behavior.Result[Page]{}, err
 		}
 	}

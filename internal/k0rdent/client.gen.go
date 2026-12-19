@@ -404,7 +404,10 @@ type ClientInterface interface {
 	//
 	// A subscription belongs to the caller's partition: a customer's to its
 	// organization, and provider personnel's to the provider partition, which
-	// receives every platform-wide event, security events included. Creating a
+	// receives every platform-wide event, security events included, and a copy of
+	// each break-fix report and maintenance event about an organization's nodes,
+	// with every field of its data. That organization's own subscriptions receive
+	// the same event without the fields only the provider may see. Creating a
 	// provider subscription therefore requires the platform-admin role (403
 	// otherwise); a customer needs no platform role to subscribe its own
 	// organization.
@@ -656,7 +659,10 @@ type ClientInterface interface {
 	//
 	// A subscription belongs to the caller's partition: a customer's to its
 	// organization, and provider personnel's to the provider partition, which
-	// receives every platform-wide event, security events included. Creating a
+	// receives every platform-wide event, security events included, and a copy of
+	// each break-fix report and maintenance event about an organization's nodes,
+	// with every field of its data. That organization's own subscriptions receive
+	// the same event without the fields only the provider may see. Creating a
 	// provider subscription therefore requires the platform-admin role (403
 	// otherwise); a customer needs no platform role to subscribe its own
 	// organization.
@@ -1229,16 +1235,21 @@ type ClientInterface interface {
 	// re-create the namespace after the teardown removed it, leaving the namespace
 	// behind with no project to own it.
 	//
-	// Tear down the project's clusters first. A delete is refused with 409 while
-	// the project still holds clusters, because removing the namespace would remove
-	// every object inside it — including the ClusterDeployment resources backing
-	// those clusters — without their normal teardown running. CAPI would never
-	// reconcile them, leaving the clusters listed by the compute API with their node
-	// reservations still held while their Kubernetes objects were gone. This check
-	// is best-effort: it reads the quota records the platform already keeps, so it
-	// cannot see a cluster created while quota enforcement was unconfigured, or one
-	// admitted under the quota fail-open override before the reconcile sweep caught
-	// up.
+	// Tear down the project's clusters and file stores first. A delete is refused
+	// with 409 while the project still holds clusters or file stores, because
+	// removing the namespace would remove every object inside it — including the
+	// ClusterDeployment resources backing those clusters — without their normal
+	// teardown running. CAPI would never reconcile them, leaving the clusters listed
+	// by the compute API with their node reservations still held while their
+	// Kubernetes objects were gone, and a file store would stay readable under a
+	// project that no longer exists. The cluster check is best-effort: it reads the
+	// quota records the platform already keeps, so it cannot see a cluster created
+	// while quota enforcement was unconfigured. The file-store check counts every
+	// registered file store of the project whose removal is not yet confirmed,
+	// with or without quota limits; a store created before registration was
+	// in place counts only once the platform has registered it, and a
+	// force-deleted store counts until `confirm-removal`. A delete is answered
+	// with 503 when the project's file stores cannot be counted.
 	//
 	// Two exceptions to the contract above, both on deployments that cannot
 	// schedule a teardown at all — no workflow integration configured, or an
@@ -1297,12 +1308,11 @@ type ClientInterface interface {
 	// Two limits apply to a re-created project. First, its predecessor's resources
 	// in other services (networks, subnets, VPCs and the like) key the project id
 	// and are NOT removed by this call, so they remain addressable under the new
-	// project; the 409-while-it-holds-clusters check above reduces the cluster part
-	// of that exposure, and only that part: it counts clusters, so resources of
-	// every other kind are not covered by it, and even for clusters it is a
-	// best-effort check rather than a proof. Its own caveat above says why it
-	// cannot see a cluster created while quota enforcement was unconfigured or
-	// admitted under the fail-open override, and a ledger read that fails lets the
+	// project; the 409 check above reduces that exposure for clusters and file
+	// stores, and only for them: resources of every other kind are not covered by
+	// it, and for clusters it is a best-effort check rather than a proof. Its own
+	// caveat above says why it cannot see a cluster created while quota
+	// enforcement was unconfigured, and a ledger read that fails lets the
 	// delete through as well. Second, quota consumption is accounted per
 	// organization rather than per project, so deleting a project does not free
 	// quota; the resources it held must themselves be deleted.
@@ -1380,12 +1390,14 @@ type ClientInterface interface {
 	//
 	// **Visibility:** `internal` · `public` (x-visibility)
 	//
-	// List all ClusterTypes available in the region, newest first. Deprecated
-	// types are excluded unless `includeDeprecated=true`.
+	// List the ClusterTypes of the region, newest first. Each is reported at its
+	// latest `available` version, the one a Cluster or InstanceGroup create that
+	// names the ClusterType without a version binds. A ClusterType with no
+	// `available` version is excluded unless `includeUnavailable=true`.
 	//
 	// Supply any of `offset`, `limit` or `includeTotal` to page by position and
 	// receive `totalCount`, which counts the ClusterTypes the same
-	// `includeDeprecated` setting lists. This is the only way to read past the
+	// `includeUnavailable` setting lists. This is the only way to read past the
 	// first page. Without those parameters the list returns its first page only,
 	// sized by the deprecated `pageSize`; the deprecated `pageToken` has never
 	// been implemented here and is rejected with 400 on its own, or with 422
@@ -1398,10 +1410,10 @@ type ClientInterface interface {
 	//
 	// **Visibility:** `internal` · `public` (x-visibility)
 	//
-	// Get a ClusterType by slug. Always resolves to the head's literal latest version, whatever its status (draft/available/deprecated) — the same version `POST .../versions` most recently created. This is distinct from Cluster/InstanceGroup creation's default (unpinned) resolution, which binds to the latest `available` version instead.
+	// Get a ClusterType by slug at its latest `available` version, the one a Cluster or InstanceGroup create that names the ClusterType without a version binds. A ClusterType with no `available` version is not found unless `includeUnavailable=true`, which reports it at its latest version; the list includes the same ClusterTypes under the same setting. Every version, whatever its status, is read through `GET .../versions/{versionId}`.
 	//
 	// Corresponds with GET /v1/regions/{region}/compute/cluster-types/{id} (the `GetClusterType` operationId).
-	GetClusterType(ctx context.Context, region RegionPathParam, id string, reqEditors ...RequestEditorFn) (*http.Response, error)
+	GetClusterType(ctx context.Context, region RegionPathParam, id string, params *GetClusterTypeParams, reqEditors ...RequestEditorFn) (*http.Response, error)
 
 	// ListClusterTypeVersions List ClusterType versions
 	//
@@ -1622,7 +1634,7 @@ type ClientInterface interface {
 	//
 	// **Visibility:** `internal` · `public` (x-visibility)
 	//
-	// "Cluster CRUD API"; Update cluster configuration: display name, description, tags, storage ceiling, or security groups. Node counts are not changed here; use `scaleCluster`, and a request carrying `nodePools` is refused with `422`.
+	// "Cluster CRUD API"; Update cluster configuration: display name, description, tags, storage ceiling, security groups, or the labels and taints of node pools (`nodePools`). Node counts are not changed here; use `scaleCluster`.
 	//
 	// Takes any type of body and a specified content type.
 	//
@@ -1633,7 +1645,7 @@ type ClientInterface interface {
 	//
 	// **Visibility:** `internal` · `public` (x-visibility)
 	//
-	// "Cluster CRUD API"; Update cluster configuration: display name, description, tags, storage ceiling, or security groups. Node counts are not changed here; use `scaleCluster`, and a request carrying `nodePools` is refused with `422`.
+	// "Cluster CRUD API"; Update cluster configuration: display name, description, tags, storage ceiling, security groups, or the labels and taints of node pools (`nodePools`). Node counts are not changed here; use `scaleCluster`.
 	//
 	// Takes a body of the `application/json` content type.
 	//
@@ -1654,7 +1666,11 @@ type ClientInterface interface {
 	// normally settles `active` with its node counts unchanged, `operation.status`
 	// `cancelled`, `operation.reason` `CANCELLED` and no `stateReason`; when that
 	// outcome cannot be confirmed, it settles `failed` with `stateReason`
-	// `CANCELLED` instead. A scale-up stopped after it resized the cluster, while
+	// `CANCELLED` instead. A `nodePools` change (`updateCluster`) that is
+	// stopped puts back the pools' previous labels and taints if it had begun to
+	// change them, then settles `active` the same way; it settles `failed` when
+	// they could not be confirmed to be back in place, or when the cancel came
+	// before the operation began to run. A scale-up stopped after it resized the cluster, while
 	// it waits for its new nodes to join and the cluster to report ready,
 	// removes the new nodes that had not joined and settles `active` at the size
 	// that joined, with `operation.status` `cancelled`, `operation.reason`
@@ -1682,7 +1698,8 @@ type ClientInterface interface {
 	//
 	// Retrying the cancel — the same `executionId` on a cluster that has since
 	// settled with `operation.status` `cancelled` (`failed`, or `active` after a
-	// scale stopped before it changed the cluster) — returns `200` with that
+	// scale stopped before it changed the cluster or a `nodePools` change whose
+	// pools keep their previous labels and taints) — returns `200` with that
 	// settled cluster, so the operation is idempotent; a cancel that lost to
 	// completion leaves nothing to cancel, so its retry is refused with `409`
 	// like any other settled cluster. Cancelling is rejected with `409` when the
@@ -1712,7 +1729,11 @@ type ClientInterface interface {
 	// normally settles `active` with its node counts unchanged, `operation.status`
 	// `cancelled`, `operation.reason` `CANCELLED` and no `stateReason`; when that
 	// outcome cannot be confirmed, it settles `failed` with `stateReason`
-	// `CANCELLED` instead. A scale-up stopped after it resized the cluster, while
+	// `CANCELLED` instead. A `nodePools` change (`updateCluster`) that is
+	// stopped puts back the pools' previous labels and taints if it had begun to
+	// change them, then settles `active` the same way; it settles `failed` when
+	// they could not be confirmed to be back in place, or when the cancel came
+	// before the operation began to run. A scale-up stopped after it resized the cluster, while
 	// it waits for its new nodes to join and the cluster to report ready,
 	// removes the new nodes that had not joined and settles `active` at the size
 	// that joined, with `operation.status` `cancelled`, `operation.reason`
@@ -1740,7 +1761,8 @@ type ClientInterface interface {
 	//
 	// Retrying the cancel — the same `executionId` on a cluster that has since
 	// settled with `operation.status` `cancelled` (`failed`, or `active` after a
-	// scale stopped before it changed the cluster) — returns `200` with that
+	// scale stopped before it changed the cluster or a `nodePools` change whose
+	// pools keep their previous labels and taints) — returns `200` with that
 	// settled cluster, so the operation is idempotent; a cancel that lost to
 	// completion leaves nothing to cancel, so its retry is refused with `409`
 	// like any other settled cluster. Cancelling is rejected with `409` when the
@@ -1772,9 +1794,31 @@ type ClientInterface interface {
 	// Change node counts on one or more materialized node pools and dispatch
 	// the asynchronous scale workflow — `cluster-deployment-scale-up` when the
 	// request grows pools, `cluster-deployment-scale-down` when it shrinks them.
-	// A scale-down selects which machines to remove (preferring not-Ready ones),
-	// deletes them at the CAPI level, and releases the freed servers from the
-	// reservation.
+	// A worker pool's scale-down selects which machines to remove, deletes them
+	// at the CAPI level, and releases the freed servers from the reservation.
+	// It takes
+	// first any machines an operator has already marked for deletion with the
+	// `cluster.x-k8s.io/delete-machine` annotation on the management cluster,
+	// in name order, then machines that are not Ready or whose node is not
+	// healthy (for example, powered off), then the newest. Marked machines
+	// beyond the number removed stay marked for a later scale-down.
+	//
+	// A scale-up that fails before it changes the cluster, most often because
+	// too few servers of the pool's machine type are available, leaves the
+	// cluster `active` with its node counts unchanged, and it can be scaled again.
+	// Its `operation.status` reads `failed`, and `stateReason` is the failure's
+	// code (`INSUFFICIENT_CAPACITY` when servers ran out, otherwise
+	// `RESERVATION_FAILED` or `INVALID_CONFIGURATION`). `stateMessage`
+	// starts "Scale-up failed, nothing changed:" and gives the reason; for
+	// `INSUFFICIENT_CAPACITY` it names the pool, its machine type, how many
+	// servers the pool needed and, when known, how many were available. When the
+	// scale-up may have left servers reserved that the cluster does not use, the
+	// message also says an operator may need to release them. A failure after
+	// the scale-up began changing the cluster, an internal error, and a timeout
+	// before it changed the cluster (such as waiting for servers) still leave
+	// the cluster `failed`; a timeout or cancel after the new nodes were
+	// requested ends as described below (nodes not all joined, or the cluster
+	// not ready in time).
 	//
 	// Each `nodePools[]` entry supplies an absolute desired count (not a
 	// delta). Only the pools listed are affected; any pool omitted is left
@@ -1786,13 +1830,31 @@ type ClientInterface interface {
 	// configured node-count bounds (`nodeCountMin`/`nodeCountMax`, each enforced
 	// only when set — a pool with no `nodeCountMin` may scale to 0), the request
 	// mixes increases and
-	// decreases, or a pool has no bound infrastructure reservation
-	// (control-plane pools have none and cannot be scaled here); and with
+	// decreases, a pool has no bound infrastructure reservation, or a
+	// control-plane pool's request breaks the rules below; and with
 	// `409` when the cluster is not in the settled `active` state — i.e.
 	// another lifecycle operation (create, update, delete, or a concurrent
 	// scale) is already in flight, or the cluster is `failed`. The accepted
 	// scale atomically moves the cluster to `updating` and returns the
 	// in-flight snapshot.
+	//
+	// A `standalone` control plane's pool is scaled alone. From an odd count
+	// `n` of at least 3, it grows to any larger odd count or goes to `n - 1` to
+	// replace a node; from an even count, it goes to `n + 1`. Any other target
+	// is refused with `422`. A growth is bounded by `nodeCountMax`; a removal may
+	// go below `nodeCountMin`.
+	//
+	// A new control-plane node that has not joined when the scale times out or
+	// is cancelled is kept for repair, and `stateMessage` names it. A removal
+	// takes the one machine an operator marked with
+	// `cluster.x-k8s.io/delete-machine` on the management cluster. If the
+	// control plane does not run the recorded count, its newest machine is not
+	// ready, not exactly one of its machines is marked, the marked machine has
+	// no provisioned server, or the members left would lose their majority,
+	// nothing changes and `stateMessage` starts
+	// "Scale-down refused, nothing changed:". After a removal, until a node is
+	// added, `controlPlane.replacementIncomplete` is `true` and the cluster
+	// cannot be upgraded.
 	//
 	// Returns the current cluster snapshot with in-flight targets in
 	// `nodePools[].targetNodeCount`. Poll `GET .../clusters/{id}` or the
@@ -1801,8 +1863,8 @@ type ClientInterface interface {
 	// A scale-up succeeds only once every new node has joined the cluster and
 	// the cluster reports ready; one that could not list the pools' nodes before
 	// it resized them succeeds once the cluster reports ready.
-	// A scale-up whose new nodes have not all joined when it times out or is
-	// cancelled removes the ones that did not join, returns their servers to the
+	// A worker pool's scale-up whose new nodes have not all joined when it times
+	// out or is cancelled removes the ones that did not join, returns their servers to the
 	// available pool, and leaves the cluster `active`
 	// with each pool's `nodeCount` at the nodes it kept. Its `operation.status`
 	// reads `failed` with `reason` `TIMEOUT` (or `cancelled` with `CANCELLED`);
@@ -1828,9 +1890,31 @@ type ClientInterface interface {
 	// Change node counts on one or more materialized node pools and dispatch
 	// the asynchronous scale workflow — `cluster-deployment-scale-up` when the
 	// request grows pools, `cluster-deployment-scale-down` when it shrinks them.
-	// A scale-down selects which machines to remove (preferring not-Ready ones),
-	// deletes them at the CAPI level, and releases the freed servers from the
-	// reservation.
+	// A worker pool's scale-down selects which machines to remove, deletes them
+	// at the CAPI level, and releases the freed servers from the reservation.
+	// It takes
+	// first any machines an operator has already marked for deletion with the
+	// `cluster.x-k8s.io/delete-machine` annotation on the management cluster,
+	// in name order, then machines that are not Ready or whose node is not
+	// healthy (for example, powered off), then the newest. Marked machines
+	// beyond the number removed stay marked for a later scale-down.
+	//
+	// A scale-up that fails before it changes the cluster, most often because
+	// too few servers of the pool's machine type are available, leaves the
+	// cluster `active` with its node counts unchanged, and it can be scaled again.
+	// Its `operation.status` reads `failed`, and `stateReason` is the failure's
+	// code (`INSUFFICIENT_CAPACITY` when servers ran out, otherwise
+	// `RESERVATION_FAILED` or `INVALID_CONFIGURATION`). `stateMessage`
+	// starts "Scale-up failed, nothing changed:" and gives the reason; for
+	// `INSUFFICIENT_CAPACITY` it names the pool, its machine type, how many
+	// servers the pool needed and, when known, how many were available. When the
+	// scale-up may have left servers reserved that the cluster does not use, the
+	// message also says an operator may need to release them. A failure after
+	// the scale-up began changing the cluster, an internal error, and a timeout
+	// before it changed the cluster (such as waiting for servers) still leave
+	// the cluster `failed`; a timeout or cancel after the new nodes were
+	// requested ends as described below (nodes not all joined, or the cluster
+	// not ready in time).
 	//
 	// Each `nodePools[]` entry supplies an absolute desired count (not a
 	// delta). Only the pools listed are affected; any pool omitted is left
@@ -1842,13 +1926,31 @@ type ClientInterface interface {
 	// configured node-count bounds (`nodeCountMin`/`nodeCountMax`, each enforced
 	// only when set — a pool with no `nodeCountMin` may scale to 0), the request
 	// mixes increases and
-	// decreases, or a pool has no bound infrastructure reservation
-	// (control-plane pools have none and cannot be scaled here); and with
+	// decreases, a pool has no bound infrastructure reservation, or a
+	// control-plane pool's request breaks the rules below; and with
 	// `409` when the cluster is not in the settled `active` state — i.e.
 	// another lifecycle operation (create, update, delete, or a concurrent
 	// scale) is already in flight, or the cluster is `failed`. The accepted
 	// scale atomically moves the cluster to `updating` and returns the
 	// in-flight snapshot.
+	//
+	// A `standalone` control plane's pool is scaled alone. From an odd count
+	// `n` of at least 3, it grows to any larger odd count or goes to `n - 1` to
+	// replace a node; from an even count, it goes to `n + 1`. Any other target
+	// is refused with `422`. A growth is bounded by `nodeCountMax`; a removal may
+	// go below `nodeCountMin`.
+	//
+	// A new control-plane node that has not joined when the scale times out or
+	// is cancelled is kept for repair, and `stateMessage` names it. A removal
+	// takes the one machine an operator marked with
+	// `cluster.x-k8s.io/delete-machine` on the management cluster. If the
+	// control plane does not run the recorded count, its newest machine is not
+	// ready, not exactly one of its machines is marked, the marked machine has
+	// no provisioned server, or the members left would lose their majority,
+	// nothing changes and `stateMessage` starts
+	// "Scale-down refused, nothing changed:". After a removal, until a node is
+	// added, `controlPlane.replacementIncomplete` is `true` and the cluster
+	// cannot be upgraded.
 	//
 	// Returns the current cluster snapshot with in-flight targets in
 	// `nodePools[].targetNodeCount`. Poll `GET .../clusters/{id}` or the
@@ -1857,8 +1959,8 @@ type ClientInterface interface {
 	// A scale-up succeeds only once every new node has joined the cluster and
 	// the cluster reports ready; one that could not list the pools' nodes before
 	// it resized them succeeds once the cluster reports ready.
-	// A scale-up whose new nodes have not all joined when it times out or is
-	// cancelled removes the ones that did not join, returns their servers to the
+	// A worker pool's scale-up whose new nodes have not all joined when it times
+	// out or is cancelled removes the ones that did not join, returns their servers to the
 	// available pool, and leaves the cluster `active`
 	// with each pool's `nodeCount` at the nodes it kept. Its `operation.status`
 	// reads `failed` with `reason` `TIMEOUT` (or `cancelled` with `CANCELLED`);
@@ -1888,7 +1990,9 @@ type ClientInterface interface {
 	// workflow, which rebuilds and applies the target's ClusterDeployment chart
 	// config and cluster template directly. Node counts, reservations, and
 	// network topology are untouched (they are invariant within one ClusterType
-	// across versions).
+	// across versions), and so are the node pools' `labels` and `taints`: they
+	// are the Cluster's own, so a target version with other defaults does not
+	// change them.
 	//
 	// The cluster moves to `updating` while the single config is patched and
 	// reconciled. On success it returns to `active` with `clusterType` at the
@@ -1918,7 +2022,9 @@ type ClientInterface interface {
 	// workflow, which rebuilds and applies the target's ClusterDeployment chart
 	// config and cluster template directly. Node counts, reservations, and
 	// network topology are untouched (they are invariant within one ClusterType
-	// across versions).
+	// across versions), and so are the node pools' `labels` and `taints`: they
+	// are the Cluster's own, so a target version with other defaults does not
+	// change them.
 	//
 	// The cluster moves to `updating` while the single config is patched and
 	// reconciled. On success it returns to `active` with `clusterType` at the
@@ -3257,7 +3363,10 @@ func (c *Client) ListWebhookSubscriptions(ctx context.Context, reqEditors ...Req
 //
 // A subscription belongs to the caller's partition: a customer's to its
 // organization, and provider personnel's to the provider partition, which
-// receives every platform-wide event, security events included. Creating a
+// receives every platform-wide event, security events included, and a copy of
+// each break-fix report and maintenance event about an organization's nodes,
+// with every field of its data. That organization's own subscriptions receive
+// the same event without the fields only the provider may see. Creating a
 // provider subscription therefore requires the platform-admin role (403
 // otherwise); a customer needs no platform role to subscribe its own
 // organization.
@@ -3522,7 +3631,10 @@ func (c *Client) CreateWebhookSubscriptionWithBody(ctx context.Context, contentT
 //
 // A subscription belongs to the caller's partition: a customer's to its
 // organization, and provider personnel's to the provider partition, which
-// receives every platform-wide event, security events included. Creating a
+// receives every platform-wide event, security events included, and a copy of
+// each break-fix report and maintenance event about an organization's nodes,
+// with every field of its data. That organization's own subscriptions receive
+// the same event without the fields only the provider may see. Creating a
 // provider subscription therefore requires the platform-admin role (403
 // otherwise); a customer needs no platform role to subscribe its own
 // organization.
@@ -4240,16 +4352,21 @@ func (c *Client) CreateProjectInOrg(ctx context.Context, orgId string, body Crea
 // re-create the namespace after the teardown removed it, leaving the namespace
 // behind with no project to own it.
 //
-// Tear down the project's clusters first. A delete is refused with 409 while
-// the project still holds clusters, because removing the namespace would remove
-// every object inside it — including the ClusterDeployment resources backing
-// those clusters — without their normal teardown running. CAPI would never
-// reconcile them, leaving the clusters listed by the compute API with their node
-// reservations still held while their Kubernetes objects were gone. This check
-// is best-effort: it reads the quota records the platform already keeps, so it
-// cannot see a cluster created while quota enforcement was unconfigured, or one
-// admitted under the quota fail-open override before the reconcile sweep caught
-// up.
+// Tear down the project's clusters and file stores first. A delete is refused
+// with 409 while the project still holds clusters or file stores, because
+// removing the namespace would remove every object inside it — including the
+// ClusterDeployment resources backing those clusters — without their normal
+// teardown running. CAPI would never reconcile them, leaving the clusters listed
+// by the compute API with their node reservations still held while their
+// Kubernetes objects were gone, and a file store would stay readable under a
+// project that no longer exists. The cluster check is best-effort: it reads the
+// quota records the platform already keeps, so it cannot see a cluster created
+// while quota enforcement was unconfigured. The file-store check counts every
+// registered file store of the project whose removal is not yet confirmed,
+// with or without quota limits; a store created before registration was
+// in place counts only once the platform has registered it, and a
+// force-deleted store counts until `confirm-removal`. A delete is answered
+// with 503 when the project's file stores cannot be counted.
 //
 // Two exceptions to the contract above, both on deployments that cannot
 // schedule a teardown at all — no workflow integration configured, or an
@@ -4308,12 +4425,11 @@ func (c *Client) CreateProjectInOrg(ctx context.Context, orgId string, body Crea
 // Two limits apply to a re-created project. First, its predecessor's resources
 // in other services (networks, subnets, VPCs and the like) key the project id
 // and are NOT removed by this call, so they remain addressable under the new
-// project; the 409-while-it-holds-clusters check above reduces the cluster part
-// of that exposure, and only that part: it counts clusters, so resources of
-// every other kind are not covered by it, and even for clusters it is a
-// best-effort check rather than a proof. Its own caveat above says why it
-// cannot see a cluster created while quota enforcement was unconfigured or
-// admitted under the fail-open override, and a ledger read that fails lets the
+// project; the 409 check above reduces that exposure for clusters and file
+// stores, and only for them: resources of every other kind are not covered by
+// it, and for clusters it is a best-effort check rather than a proof. Its own
+// caveat above says why it cannot see a cluster created while quota
+// enforcement was unconfigured, and a ledger read that fails lets the
 // delete through as well. Second, quota consumption is accounted per
 // organization rather than per project, so deleting a project does not free
 // quota; the resources it held must themselves be deleted.
@@ -4468,12 +4584,14 @@ func (c *Client) ListProjects(ctx context.Context, params *ListProjectsParams, r
 //
 // **Visibility:** `internal` · `public` (x-visibility)
 //
-// List all ClusterTypes available in the region, newest first. Deprecated
-// types are excluded unless `includeDeprecated=true`.
+// List the ClusterTypes of the region, newest first. Each is reported at its
+// latest `available` version, the one a Cluster or InstanceGroup create that
+// names the ClusterType without a version binds. A ClusterType with no
+// `available` version is excluded unless `includeUnavailable=true`.
 //
 // Supply any of `offset`, `limit` or `includeTotal` to page by position and
 // receive `totalCount`, which counts the ClusterTypes the same
-// `includeDeprecated` setting lists. This is the only way to read past the
+// `includeUnavailable` setting lists. This is the only way to read past the
 // first page. Without those parameters the list returns its first page only,
 // sized by the deprecated `pageSize`; the deprecated `pageToken` has never
 // been implemented here and is rejected with 400 on its own, or with 422
@@ -4497,11 +4615,11 @@ func (c *Client) ListClusterTypes(ctx context.Context, region RegionPathParam, p
 //
 // **Visibility:** `internal` · `public` (x-visibility)
 //
-// Get a ClusterType by slug. Always resolves to the head's literal latest version, whatever its status (draft/available/deprecated) — the same version `POST .../versions` most recently created. This is distinct from Cluster/InstanceGroup creation's default (unpinned) resolution, which binds to the latest `available` version instead.
+// Get a ClusterType by slug at its latest `available` version, the one a Cluster or InstanceGroup create that names the ClusterType without a version binds. A ClusterType with no `available` version is not found unless `includeUnavailable=true`, which reports it at its latest version; the list includes the same ClusterTypes under the same setting. Every version, whatever its status, is read through `GET .../versions/{versionId}`.
 //
 // Corresponds with GET /v1/regions/{region}/compute/cluster-types/{id} (the `GetClusterType` operationId).
-func (c *Client) GetClusterType(ctx context.Context, region RegionPathParam, id string, reqEditors ...RequestEditorFn) (*http.Response, error) {
-	req, err := NewGetClusterTypeRequest(c.Server, region, id)
+func (c *Client) GetClusterType(ctx context.Context, region RegionPathParam, id string, params *GetClusterTypeParams, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	req, err := NewGetClusterTypeRequest(c.Server, region, id, params)
 	if err != nil {
 		return nil, err
 	}
@@ -4862,7 +4980,7 @@ func (c *Client) GetCluster(ctx context.Context, region RegionPathParam, project
 //
 // **Visibility:** `internal` · `public` (x-visibility)
 //
-// "Cluster CRUD API"; Update cluster configuration: display name, description, tags, storage ceiling, or security groups. Node counts are not changed here; use `scaleCluster`, and a request carrying `nodePools` is refused with `422`.
+// "Cluster CRUD API"; Update cluster configuration: display name, description, tags, storage ceiling, security groups, or the labels and taints of node pools (`nodePools`). Node counts are not changed here; use `scaleCluster`.
 //
 // Takes any type of body and a specified content type.
 //
@@ -4884,7 +5002,7 @@ func (c *Client) UpdateClusterWithBody(ctx context.Context, region RegionPathPar
 //
 // **Visibility:** `internal` · `public` (x-visibility)
 //
-// "Cluster CRUD API"; Update cluster configuration: display name, description, tags, storage ceiling, or security groups. Node counts are not changed here; use `scaleCluster`, and a request carrying `nodePools` is refused with `422`.
+// "Cluster CRUD API"; Update cluster configuration: display name, description, tags, storage ceiling, security groups, or the labels and taints of node pools (`nodePools`). Node counts are not changed here; use `scaleCluster`.
 //
 // Takes a body of the `application/json` content type.
 //
@@ -4916,7 +5034,11 @@ func (c *Client) UpdateCluster(ctx context.Context, region RegionPathParam, proj
 // normally settles `active` with its node counts unchanged, `operation.status`
 // `cancelled`, `operation.reason` `CANCELLED` and no `stateReason`; when that
 // outcome cannot be confirmed, it settles `failed` with `stateReason`
-// `CANCELLED` instead. A scale-up stopped after it resized the cluster, while
+// `CANCELLED` instead. A `nodePools` change (`updateCluster`) that is
+// stopped puts back the pools' previous labels and taints if it had begun to
+// change them, then settles `active` the same way; it settles `failed` when
+// they could not be confirmed to be back in place, or when the cancel came
+// before the operation began to run. A scale-up stopped after it resized the cluster, while
 // it waits for its new nodes to join and the cluster to report ready,
 // removes the new nodes that had not joined and settles `active` at the size
 // that joined, with `operation.status` `cancelled`, `operation.reason`
@@ -4944,7 +5066,8 @@ func (c *Client) UpdateCluster(ctx context.Context, region RegionPathParam, proj
 //
 // Retrying the cancel — the same `executionId` on a cluster that has since
 // settled with `operation.status` `cancelled` (`failed`, or `active` after a
-// scale stopped before it changed the cluster) — returns `200` with that
+// scale stopped before it changed the cluster or a `nodePools` change whose
+// pools keep their previous labels and taints) — returns `200` with that
 // settled cluster, so the operation is idempotent; a cancel that lost to
 // completion leaves nothing to cancel, so its retry is refused with `409`
 // like any other settled cluster. Cancelling is rejected with `409` when the
@@ -4985,7 +5108,11 @@ func (c *Client) CancelClusterWithBody(ctx context.Context, region RegionPathPar
 // normally settles `active` with its node counts unchanged, `operation.status`
 // `cancelled`, `operation.reason` `CANCELLED` and no `stateReason`; when that
 // outcome cannot be confirmed, it settles `failed` with `stateReason`
-// `CANCELLED` instead. A scale-up stopped after it resized the cluster, while
+// `CANCELLED` instead. A `nodePools` change (`updateCluster`) that is
+// stopped puts back the pools' previous labels and taints if it had begun to
+// change them, then settles `active` the same way; it settles `failed` when
+// they could not be confirmed to be back in place, or when the cancel came
+// before the operation began to run. A scale-up stopped after it resized the cluster, while
 // it waits for its new nodes to join and the cluster to report ready,
 // removes the new nodes that had not joined and settles `active` at the size
 // that joined, with `operation.status` `cancelled`, `operation.reason`
@@ -5013,7 +5140,8 @@ func (c *Client) CancelClusterWithBody(ctx context.Context, region RegionPathPar
 //
 // Retrying the cancel — the same `executionId` on a cluster that has since
 // settled with `operation.status` `cancelled` (`failed`, or `active` after a
-// scale stopped before it changed the cluster) — returns `200` with that
+// scale stopped before it changed the cluster or a `nodePools` change whose
+// pools keep their previous labels and taints) — returns `200` with that
 // settled cluster, so the operation is idempotent; a cancel that lost to
 // completion leaves nothing to cancel, so its retry is refused with `409`
 // like any other settled cluster. Cancelling is rejected with `409` when the
@@ -5067,9 +5195,31 @@ func (c *Client) ListClusterRuntimeEvents(ctx context.Context, region RegionPath
 // Change node counts on one or more materialized node pools and dispatch
 // the asynchronous scale workflow — `cluster-deployment-scale-up` when the
 // request grows pools, `cluster-deployment-scale-down` when it shrinks them.
-// A scale-down selects which machines to remove (preferring not-Ready ones),
-// deletes them at the CAPI level, and releases the freed servers from the
-// reservation.
+// A worker pool's scale-down selects which machines to remove, deletes them
+// at the CAPI level, and releases the freed servers from the reservation.
+// It takes
+// first any machines an operator has already marked for deletion with the
+// `cluster.x-k8s.io/delete-machine` annotation on the management cluster,
+// in name order, then machines that are not Ready or whose node is not
+// healthy (for example, powered off), then the newest. Marked machines
+// beyond the number removed stay marked for a later scale-down.
+//
+// A scale-up that fails before it changes the cluster, most often because
+// too few servers of the pool's machine type are available, leaves the
+// cluster `active` with its node counts unchanged, and it can be scaled again.
+// Its `operation.status` reads `failed`, and `stateReason` is the failure's
+// code (`INSUFFICIENT_CAPACITY` when servers ran out, otherwise
+// `RESERVATION_FAILED` or `INVALID_CONFIGURATION`). `stateMessage`
+// starts "Scale-up failed, nothing changed:" and gives the reason; for
+// `INSUFFICIENT_CAPACITY` it names the pool, its machine type, how many
+// servers the pool needed and, when known, how many were available. When the
+// scale-up may have left servers reserved that the cluster does not use, the
+// message also says an operator may need to release them. A failure after
+// the scale-up began changing the cluster, an internal error, and a timeout
+// before it changed the cluster (such as waiting for servers) still leave
+// the cluster `failed`; a timeout or cancel after the new nodes were
+// requested ends as described below (nodes not all joined, or the cluster
+// not ready in time).
 //
 // Each `nodePools[]` entry supplies an absolute desired count (not a
 // delta). Only the pools listed are affected; any pool omitted is left
@@ -5081,13 +5231,31 @@ func (c *Client) ListClusterRuntimeEvents(ctx context.Context, region RegionPath
 // configured node-count bounds (`nodeCountMin`/`nodeCountMax`, each enforced
 // only when set — a pool with no `nodeCountMin` may scale to 0), the request
 // mixes increases and
-// decreases, or a pool has no bound infrastructure reservation
-// (control-plane pools have none and cannot be scaled here); and with
+// decreases, a pool has no bound infrastructure reservation, or a
+// control-plane pool's request breaks the rules below; and with
 // `409` when the cluster is not in the settled `active` state — i.e.
 // another lifecycle operation (create, update, delete, or a concurrent
 // scale) is already in flight, or the cluster is `failed`. The accepted
 // scale atomically moves the cluster to `updating` and returns the
 // in-flight snapshot.
+//
+// A `standalone` control plane's pool is scaled alone. From an odd count
+// `n` of at least 3, it grows to any larger odd count or goes to `n - 1` to
+// replace a node; from an even count, it goes to `n + 1`. Any other target
+// is refused with `422`. A growth is bounded by `nodeCountMax`; a removal may
+// go below `nodeCountMin`.
+//
+// A new control-plane node that has not joined when the scale times out or
+// is cancelled is kept for repair, and `stateMessage` names it. A removal
+// takes the one machine an operator marked with
+// `cluster.x-k8s.io/delete-machine` on the management cluster. If the
+// control plane does not run the recorded count, its newest machine is not
+// ready, not exactly one of its machines is marked, the marked machine has
+// no provisioned server, or the members left would lose their majority,
+// nothing changes and `stateMessage` starts
+// "Scale-down refused, nothing changed:". After a removal, until a node is
+// added, `controlPlane.replacementIncomplete` is `true` and the cluster
+// cannot be upgraded.
 //
 // Returns the current cluster snapshot with in-flight targets in
 // `nodePools[].targetNodeCount`. Poll `GET .../clusters/{id}` or the
@@ -5096,8 +5264,8 @@ func (c *Client) ListClusterRuntimeEvents(ctx context.Context, region RegionPath
 // A scale-up succeeds only once every new node has joined the cluster and
 // the cluster reports ready; one that could not list the pools' nodes before
 // it resized them succeeds once the cluster reports ready.
-// A scale-up whose new nodes have not all joined when it times out or is
-// cancelled removes the ones that did not join, returns their servers to the
+// A worker pool's scale-up whose new nodes have not all joined when it times
+// out or is cancelled removes the ones that did not join, returns their servers to the
 // available pool, and leaves the cluster `active`
 // with each pool's `nodeCount` at the nodes it kept. Its `operation.status`
 // reads `failed` with `reason` `TIMEOUT` (or `cancelled` with `CANCELLED`);
@@ -5134,9 +5302,31 @@ func (c *Client) ScaleClusterWithBody(ctx context.Context, region RegionPathPara
 // Change node counts on one or more materialized node pools and dispatch
 // the asynchronous scale workflow — `cluster-deployment-scale-up` when the
 // request grows pools, `cluster-deployment-scale-down` when it shrinks them.
-// A scale-down selects which machines to remove (preferring not-Ready ones),
-// deletes them at the CAPI level, and releases the freed servers from the
-// reservation.
+// A worker pool's scale-down selects which machines to remove, deletes them
+// at the CAPI level, and releases the freed servers from the reservation.
+// It takes
+// first any machines an operator has already marked for deletion with the
+// `cluster.x-k8s.io/delete-machine` annotation on the management cluster,
+// in name order, then machines that are not Ready or whose node is not
+// healthy (for example, powered off), then the newest. Marked machines
+// beyond the number removed stay marked for a later scale-down.
+//
+// A scale-up that fails before it changes the cluster, most often because
+// too few servers of the pool's machine type are available, leaves the
+// cluster `active` with its node counts unchanged, and it can be scaled again.
+// Its `operation.status` reads `failed`, and `stateReason` is the failure's
+// code (`INSUFFICIENT_CAPACITY` when servers ran out, otherwise
+// `RESERVATION_FAILED` or `INVALID_CONFIGURATION`). `stateMessage`
+// starts "Scale-up failed, nothing changed:" and gives the reason; for
+// `INSUFFICIENT_CAPACITY` it names the pool, its machine type, how many
+// servers the pool needed and, when known, how many were available. When the
+// scale-up may have left servers reserved that the cluster does not use, the
+// message also says an operator may need to release them. A failure after
+// the scale-up began changing the cluster, an internal error, and a timeout
+// before it changed the cluster (such as waiting for servers) still leave
+// the cluster `failed`; a timeout or cancel after the new nodes were
+// requested ends as described below (nodes not all joined, or the cluster
+// not ready in time).
 //
 // Each `nodePools[]` entry supplies an absolute desired count (not a
 // delta). Only the pools listed are affected; any pool omitted is left
@@ -5148,13 +5338,31 @@ func (c *Client) ScaleClusterWithBody(ctx context.Context, region RegionPathPara
 // configured node-count bounds (`nodeCountMin`/`nodeCountMax`, each enforced
 // only when set — a pool with no `nodeCountMin` may scale to 0), the request
 // mixes increases and
-// decreases, or a pool has no bound infrastructure reservation
-// (control-plane pools have none and cannot be scaled here); and with
+// decreases, a pool has no bound infrastructure reservation, or a
+// control-plane pool's request breaks the rules below; and with
 // `409` when the cluster is not in the settled `active` state — i.e.
 // another lifecycle operation (create, update, delete, or a concurrent
 // scale) is already in flight, or the cluster is `failed`. The accepted
 // scale atomically moves the cluster to `updating` and returns the
 // in-flight snapshot.
+//
+// A `standalone` control plane's pool is scaled alone. From an odd count
+// `n` of at least 3, it grows to any larger odd count or goes to `n - 1` to
+// replace a node; from an even count, it goes to `n + 1`. Any other target
+// is refused with `422`. A growth is bounded by `nodeCountMax`; a removal may
+// go below `nodeCountMin`.
+//
+// A new control-plane node that has not joined when the scale times out or
+// is cancelled is kept for repair, and `stateMessage` names it. A removal
+// takes the one machine an operator marked with
+// `cluster.x-k8s.io/delete-machine` on the management cluster. If the
+// control plane does not run the recorded count, its newest machine is not
+// ready, not exactly one of its machines is marked, the marked machine has
+// no provisioned server, or the members left would lose their majority,
+// nothing changes and `stateMessage` starts
+// "Scale-down refused, nothing changed:". After a removal, until a node is
+// added, `controlPlane.replacementIncomplete` is `true` and the cluster
+// cannot be upgraded.
 //
 // Returns the current cluster snapshot with in-flight targets in
 // `nodePools[].targetNodeCount`. Poll `GET .../clusters/{id}` or the
@@ -5163,8 +5371,8 @@ func (c *Client) ScaleClusterWithBody(ctx context.Context, region RegionPathPara
 // A scale-up succeeds only once every new node has joined the cluster and
 // the cluster reports ready; one that could not list the pools' nodes before
 // it resized them succeeds once the cluster reports ready.
-// A scale-up whose new nodes have not all joined when it times out or is
-// cancelled removes the ones that did not join, returns their servers to the
+// A worker pool's scale-up whose new nodes have not all joined when it times
+// out or is cancelled removes the ones that did not join, returns their servers to the
 // available pool, and leaves the cluster `active`
 // with each pool's `nodeCount` at the nodes it kept. Its `operation.status`
 // reads `failed` with `reason` `TIMEOUT` (or `cancelled` with `CANCELLED`);
@@ -5205,7 +5413,9 @@ func (c *Client) ScaleCluster(ctx context.Context, region RegionPathParam, proje
 // workflow, which rebuilds and applies the target's ClusterDeployment chart
 // config and cluster template directly. Node counts, reservations, and
 // network topology are untouched (they are invariant within one ClusterType
-// across versions).
+// across versions), and so are the node pools' `labels` and `taints`: they
+// are the Cluster's own, so a target version with other defaults does not
+// change them.
 //
 // The cluster moves to `updating` while the single config is patched and
 // reconciled. On success it returns to `active` with `clusterType` at the
@@ -5246,7 +5456,9 @@ func (c *Client) UpgradeClusterWithBody(ctx context.Context, region RegionPathPa
 // workflow, which rebuilds and applies the target's ClusterDeployment chart
 // config and cluster template directly. Node counts, reservations, and
 // network topology are untouched (they are invariant within one ClusterType
-// across versions).
+// across versions), and so are the node pools' `labels` and `taints`: they
+// are the Cluster's own, so a target version with other defaults does not
+// change them.
 //
 // The cluster moves to `updating` while the single config is patched and
 // reconciled. On success it returns to `active` with `clusterType` at the
@@ -6805,6 +7017,8 @@ func checkPathParam(operation, param, value, segment string, rule pathParamRule)
 		return refuse("segment", "is empty, and would drop its segment from the URL")
 	case segment == "." || segment == "..":
 		return refuse("segment", "is a dot segment, and would send the request to another route")
+	case hasControlCharacter(value):
+		return refuse("segment", "contains a control character")
 	case strings.ContainsAny(segment, "/?#"):
 		return refuse("segment", "would put a raw `/`, `?` or `#` into the URL")
 	case rule.pattern != nil && !rule.pattern.MatchString(value):
@@ -8251,6 +8465,18 @@ func NewListClusterTypesRequest(server string, region RegionPathParam, params *L
 		// per the OpenAPI spec (e.g. "color=blue,black,brown").
 		var rawQueryFragments []string
 
+		if params.IncludeUnavailable != nil {
+
+			if queryFrag, err := runtime.StyleParamWithOptions("form", true, "includeUnavailable", *params.IncludeUnavailable, runtime.StyleParamOptions{ParamLocation: runtime.ParamLocationQuery, Type: "boolean", Format: ""}); err != nil {
+				return nil, err
+			} else {
+				for _, qp := range strings.Split(queryFrag, "&") {
+					rawQueryFragments = append(rawQueryFragments, qp)
+				}
+			}
+
+		}
+
 		if params.IncludeDeprecated != nil {
 
 			if queryFrag, err := runtime.StyleParamWithOptions("form", true, "includeDeprecated", *params.IncludeDeprecated, runtime.StyleParamOptions{ParamLocation: runtime.ParamLocationQuery, Type: "boolean", Format: ""}); err != nil {
@@ -8338,7 +8564,7 @@ func NewListClusterTypesRequest(server string, region RegionPathParam, params *L
 }
 
 // NewGetClusterTypeRequest constructs an http.Request for the GetClusterType method
-func NewGetClusterTypeRequest(server string, region RegionPathParam, id string) (*http.Request, error) {
+func NewGetClusterTypeRequest(server string, region RegionPathParam, id string, params *GetClusterTypeParams) (*http.Request, error) {
 	var err error
 
 	var pathParam0 string
@@ -8376,6 +8602,33 @@ func NewGetClusterTypeRequest(server string, region RegionPathParam, id string) 
 	queryURL, err := serverURL.Parse(operationPath)
 	if err != nil {
 		return nil, err
+	}
+
+	if params != nil {
+		// queryValues collects non-styled parameters (passthrough, JSON)
+		// that are safe to round-trip through url.Values.Encode().
+		queryValues := queryURL.Query()
+		// rawQueryFragments collects pre-encoded query fragments from
+		// styled parameters, preserving literal commas as delimiters
+		// per the OpenAPI spec (e.g. "color=blue,black,brown").
+		var rawQueryFragments []string
+
+		if params.IncludeUnavailable != nil {
+
+			if queryFrag, err := runtime.StyleParamWithOptions("form", true, "includeUnavailable", *params.IncludeUnavailable, runtime.StyleParamOptions{ParamLocation: runtime.ParamLocationQuery, Type: "boolean", Format: ""}); err != nil {
+				return nil, err
+			} else {
+				for _, qp := range strings.Split(queryFrag, "&") {
+					rawQueryFragments = append(rawQueryFragments, qp)
+				}
+			}
+
+		}
+
+		if encoded := queryValues.Encode(); encoded != "" {
+			rawQueryFragments = append(rawQueryFragments, encoded)
+		}
+		queryURL.RawQuery = strings.Join(rawQueryFragments, "&")
 	}
 
 	req, err := http.NewRequest(http.MethodGet, queryURL.String(), nil)
@@ -13411,7 +13664,7 @@ var Operations = map[string]OperationInfo{
 			401: {Description: "Unauthorized", Ref: "#/components/responses/Unauthorized"},
 			403: {Description: "Forbidden", Ref: "#/components/responses/Forbidden"},
 			413: {Description: "Request body exceeds the 1 MB per-handler cap enforced by\n`http.MaxBytesReader` inside the service's `readJSON` helper. The\nresponse carries the standard error envelope; no further body parsing\noccurs once the limit is hit.\n\nFIRST FAULT WINS. The cap raises only once a read crosses it, so a body\nthat is oversized AND invalid in some other way may be reported as that\nother fault — a body opening with an unrecognised field, for instance,\nis refused for the field before enough of it has been read to trip the\nlimit. Every such answer is still a 4xx naming the more specific\nproblem; the cap exists to bound the work a request can cause, not to\ntake precedence over faults found earlier. Do not treat the absence of\na 413 as evidence that a body was within the limit.\n", Ref: "#/components/responses/PayloadTooLarge"},
-			415: {Description: "The request Content-Type is not `application/json`. Every POST, PUT, and\nPATCH on this service is gated by the `RequireJSON` middleware, which rejects\na missing or non-JSON Content-Type before the handler runs. The response\ncarries the standard error envelope.\n", Ref: "#/components/responses/UnsupportedMediaType"},
+			415: {Description: "The request Content-Type must be `application/json` or\n`application/x-www-form-urlencoded`, the two media types this token\nendpoint accepts. The response carries the standard error envelope.\n", Ref: ""},
 			429: {Description: "Too many requests. The caller exceeded a per-account rate limit enforced by\nthe auth service: a fixed number of requests per window, counted\nper account rather than per client address.\n\nThe limit is counted against the identifier in the request body — the email\naddress for `login/initiate`, the `client_id` for a `client_credentials`\ngrant, the API key for an `api_key` grant — so it constrains an attacker\nspreading attempts for one account across many addresses, which a per-address\nlimit cannot see. A separate per-address limit is applied independently at the\ngateway and can also produce a `429` on these paths.\n\nThis response deliberately carries no information about the identifier used.\nThe limit is applied before any account lookup, so the status, body, and\nheaders are identical whether or not the account, client, or key exists — a\n`429` is not a signal that an account is real.\n\nRetry after the interval given in the `Retry-After` header when one is\npresent. Requests sent before then still count against the window, so\nretrying early delays recovery rather than hastening it. A client that finds\nno `Retry-After` should back off on its own schedule.\n", Ref: "#/components/responses/TooManyRequests"},
 			500: {Description: "Internal server error", Ref: "#/components/responses/InternalServerError"},
 			503: {Description: "Service unavailable. The server is temporarily unable to handle the\nrequest because a required dependency is not configured (e.g., an upstream\ndependency is not wired up) or cannot be reached. Distinct from 504\nGateway Timeout, which signals a transient upstream stall.\n", Ref: "#/components/responses/ServiceUnavailable"},
@@ -13667,6 +13920,7 @@ var Operations = map[string]OperationInfo{
 			401: {Description: "Unauthorized", Ref: "#/components/responses/Unauthorized"},
 			403: {Description: "Forbidden", Ref: "#/components/responses/Forbidden"},
 			404: {Description: "Not found", Ref: "#/components/responses/NotFound"},
+			422: {Description: "`includeUnavailable` is not a boolean. Refused rather than read as false, which would answer `404` for a ClusterType that exists.", Ref: ""},
 			500: {Description: "Internal server error", Ref: "#/components/responses/InternalServerError"},
 		},
 	},
@@ -13746,7 +14000,7 @@ var Operations = map[string]OperationInfo{
 			404: {Description: "Resource not found: the ClusterType, an AddressPool its network schema\nreferences, or the project. A project is also found missing when the\ncluster's organization is looked up from it for placement (see 503).\n", Ref: ""},
 			409: {Description: "Three deterministic state conflicts and one transient one, none of\nwhich writes anything:\n\n- `QUOTA_EXCEEDED`: the create would exceed a\n  node-count or `storage_gib` quota limit at the organization or the project scope; the\n  limits are independent gates and the request must fit at both.\n  `error.reason` is `QUOTA_EXCEEDED` and `error.details[]` carries one\n  entry per refused dimension with `dimension`, `requested`,\n  `admissible` (the largest amount of that dimension that would have been admitted),\n  `bindingScope` (`tenant` or `project`) and `scopes` (every gating\n  scope's `limit`, `used` and `headroom`). Retrying without freeing\n  capacity, asking for `admissible` or less, or raising the binding\n  limit returns the same result.\n- `QUOTA_UNASSIGNED`: the organization holds no quota limits\n  while the platform requires them (a default profile is\n  designated), so the create is refused before any limit is measured.\n  `error.reason` is `QUOTA_UNASSIGNED` with no `details[]`. Retrying\n  returns the same result until an operator gives the organization\n  limits, by applying a profile or setting them directly.\n- The target project is being deleted. No `reason`. Retrying\n  can never succeed — a project leaves `deleting` only for a terminal\n  state.\n- `CONFLICT_VERSION`: placing the hosted control plane of a cluster\n  whose ClusterType references an HCPConfig lost, several times in a\n  row, to concurrent changes of that HCPConfig or of the Control\n  Platforms that could host it. Retry the create.\n\nAlso returned, with top-level `reason: PROJECT_REGION_MISMATCH`, when the project is locked to a different region than the one in the URL. A project's region is immutable once set, so address the project's own region instead of retrying.\n", Ref: ""},
 			413: {Description: "Request body exceeds the 1 MB per-handler cap enforced by\n`http.MaxBytesReader` inside the service's `readJSON` helper. The\nresponse carries the standard error envelope; no further body parsing\noccurs once the limit is hit.\n\nFIRST FAULT WINS. The cap raises only once a read crosses it, so a body\nthat is oversized AND invalid in some other way may be reported as that\nother fault — a body opening with an unrecognised field, for instance,\nis refused for the field before enough of it has been read to trip the\nlimit. Every such answer is still a 4xx naming the more specific\nproblem; the cap exists to bound the work a request can cause, not to\ntake precedence over faults found earlier. Do not treat the absence of\na 413 as evidence that a body was within the limit.\n", Ref: "#/components/responses/PayloadTooLarge"},
-			422: {Description: "Validation failed or invalid state, or the cluster's control plane\ncannot be placed.\n\nA cluster whose ClusterType references an HCPConfig is placed inside\nthe create; when no host can take its control plane, the create is\nrefused before anything is created, with top-level `reason:\nINSUFFICIENT_CAPACITY` and one `details[]` entry, also\n`INSUFFICIENT_CAPACITY`, with a generic message. Retry later. The\nhosted control plane does not count against quota.\n\nOperators holding `compute.controlplatforms.read` get one `details[]`\nentry per candidate Control Platform instead, naming it in `metadata`\nwith its reason (`PlacementReason`), in Control Platform id order;\nwith no candidate, a single `HCPCONFIG_NOT_ACCEPTED` entry naming none.\nA ClusterType without an HCPConfig is never refused this way.\n\n**Not yet applied:** a create that would be placed is refused with 422\n(no `reason`) and writes nothing: hosted control planes are not yet\ndeployed on the Control Platform they are placed on. The refusals\nabove are served.\n", Ref: ""},
+			422: {Description: "Validation failed or invalid state, or the cluster's control plane\ncannot be placed. Validation covers a node pool of the ClusterType\nwhose labels or taints carry a key reserved on the pool's machines (a\nClusterType stored before such keys were refused) unless the request\nsends that pool's own labels or taints in place of the ones carrying\nthe key; the message names the pool and the key.\n\nA cluster whose ClusterType references an HCPConfig is placed inside\nthe create; when no host can take its control plane, the create is\nrefused before anything is created, with top-level `reason:\nINSUFFICIENT_CAPACITY` and one `details[]` entry, also\n`INSUFFICIENT_CAPACITY`, with a generic message. Retry later. The\nhosted control plane does not count against quota.\n\nOperators holding `compute.controlplatforms.read` get one `details[]`\nentry per candidate Control Platform instead, naming it in `metadata`\nwith its reason (`PlacementReason`), in Control Platform id order;\nwith no candidate, a single `HCPCONFIG_NOT_ACCEPTED` entry naming none.\nA ClusterType without an HCPConfig is never refused this way.\n\n**Not yet applied:** a create that would be placed is refused with 422\n(no `reason`) and writes nothing: hosted control planes are not yet\ndeployed on the Control Platform they are placed on. The refusals\nabove are served.\n", Ref: ""},
 			500: {Description: "Internal server error", Ref: "#/components/responses/InternalServerError"},
 			503: {Description: "A dependency is unavailable; retry later. This includes placement:\nwhen a candidate Control Platform restricts `allowedOrganizations` and\nthe request does not carry the cluster's organization, it is looked up\nfrom the project, and a lookup that is not configured or cannot answer\nrefuses the create.\n", Ref: ""},
 			504: {Description: "Gateway timeout. The server, while acting as a gateway, did not receive a\ntimely response from an upstream dependency. Retries with backoff are\nappropriate.\n", Ref: "#/components/responses/GatewayTimeout"},
@@ -13834,10 +14088,11 @@ var Operations = map[string]OperationInfo{
 			401: {Description: "Unauthorized", Ref: "#/components/responses/Unauthorized"},
 			403: {Description: "Forbidden", Ref: "#/components/responses/Forbidden"},
 			404: {Description: "Not found", Ref: "#/components/responses/NotFound"},
-			409: {Description: "An immutable field (`id`, `clusterType`) was present in the request\nbody, or a concurrent writer modified the cluster between this PATCH's\ninternal read and write. `details[].reason` is `CONFLICT_IMMUTABLE`\nor `CONFLICT_VERSION` respectively.\n\nAlso returned, with top-level `reason: PROJECT_REGION_MISMATCH`, when the project is locked to a different region than the one in the URL. A project's region is immutable once set, so address the project's own region instead of retrying.\n\n- A `storage` raise on a cluster that is not `ACTIVE` answers this `409` without a reason; one whose quota accounting is still settling or whose ceiling changed concurrently answers the same and can be retried shortly.\n- `QUOTA_EXCEEDED` — a `storage.ceilingGiB` raise would exceed a `storage_gib` limit; `requested` and `admissible` are increases in GiB, see `Error`.\n- `QUOTA_UNASSIGNED` — a `storage.ceilingGiB` raise while the organization holds no quota limits and a default is designated; see `Error`.\n", Ref: ""},
-			422: {Description: "Validation failed, including a `storage.ceilingGiB` outside 1..1048576 or below the current ceiling, `storage` combined with `securityGroups`, or a body that carries `nodePools` (alone or with other fields; nothing is applied). Node counts change only through `scaleCluster`.", Ref: ""},
+			409: {Description: "An immutable field (`id`, `clusterType`) was present in the request\nbody, or a concurrent writer modified the cluster between this PATCH's\ninternal read and write. `details[].reason` is `CONFLICT_IMMUTABLE`\nor `CONFLICT_VERSION` respectively.\n\nAlso returned, with top-level `reason: PROJECT_REGION_MISMATCH`, when the project is locked to a different region than the one in the URL. A project's region is immutable once set, so address the project's own region instead of retrying.\n\n- A `storage` raise on a cluster that is not `ACTIVE` answers this `409` without a reason; one whose quota accounting is still settling or whose ceiling changed concurrently answers the same and can be retried shortly.\n- A `nodePools` change on a cluster that is not `active`, or that anything else changed before the change could start, answers this `409` without a reason; re-read the cluster and retry.\n- `QUOTA_EXCEEDED` — a `storage.ceilingGiB` raise would exceed a `storage_gib` limit; `requested` and `admissible` are increases in GiB, see `Error`.\n- `QUOTA_UNASSIGNED` — a `storage.ceilingGiB` raise while the organization holds no quota limits and a default is designated; see `Error`.\n", Ref: ""},
+			422: {Description: "Validation failed, including a `storage.ceilingGiB` outside 1..1048576 or below the current ceiling, `storage` combined with `securityGroups`, `nodePools` combined with any other field, or a `nodePools` entry that names no pool of the cluster, sets neither `labels` nor `taints`, sends `null` or `nodeCount`, or sets labels or taints `createClusterType` would refuse or on a control-plane pool, or leaves out the labels or taints of a pool whose current ones carry a key reserved on its machines (nothing is applied). Node counts change only through `scaleCluster`.", Ref: ""},
 			500: {Description: "Internal server error", Ref: "#/components/responses/InternalServerError"},
 			503: {Description: "A `storage` raise on a quota-accounted cluster could not be checked against the quota; nothing was changed, retry.", Ref: ""},
+			504: {Description: "A `nodePools` change was recorded but its operation could not be\nstarted (for example, a dependency was unreachable). The cluster stays\n`updating` until the platform settles it, normally `failed`, as for a\nscale or an upgrade whose operation could not be started, with the\npools' labels and taints unchanged. Until then another change is\nrefused with `409`.\n", Ref: ""},
 		},
 	},
 	"cancelCluster": {
@@ -13899,8 +14154,8 @@ var Operations = map[string]OperationInfo{
 			401: {Description: "Unauthorized", Ref: "#/components/responses/Unauthorized"},
 			403: {Description: "Forbidden", Ref: "#/components/responses/Forbidden"},
 			404: {Description: "Not found", Ref: "#/components/responses/NotFound"},
-			409: {Description: "The cluster is not in an upgradable state. Upgrade is admitted only\nfrom the settled `active` state — a `creating`, `updating`, or\n`deleting` cluster (another lifecycle operation already in flight)\nis rejected, and so is a `failed` cluster (a prior mid-chain upgrade\nfailure is not retryable via this call).\n\nAlso returned, with top-level `reason: PROJECT_REGION_MISMATCH`, when the project is locked to a different region than the one in the URL. A project's region is immutable once set, so address the project's own region instead of retrying.\n", Ref: ""},
-			422: {Description: "Unprocessable entity (validation or invalid state)", Ref: "#/components/responses/UnprocessableEntity"},
+			409: {Description: "The cluster is not in an upgradable state. Upgrade is admitted only\nfrom the settled `active` state — a `creating`, `updating`, or\n`deleting` cluster (another lifecycle operation already in flight)\nis rejected, and so is a `failed` cluster (a prior mid-chain upgrade\nfailure is not retryable via this call).\n\nAlso returned, with top-level `reason: CONFLICT_STATE`, while a node replacement on the cluster's `standalone` control plane is incomplete (`controlPlane.replacementIncomplete`): add the replacement node, then retry. With top-level `reason: CONFLICT_VERSION`, when the node counts of the cluster's node pools changed while the upgrade was being prepared: retry the upgrade.\n\nAlso returned, with top-level `reason: PROJECT_REGION_MISMATCH`, when the project is locked to a different region than the one in the URL. A project's region is immutable once set, so address the project's own region instead of retrying.\n", Ref: ""},
+			422: {Description: "Validation failed or invalid state: no next available version, a\ntarget that is not the next available one or is BMaaS-only, existing\npools outside the target's bounds (a `standalone` control-plane pool\nonly above its `nodeCountMax`: it may sit below `nodeCountMin` after a\nnode was removed to be replaced), or, when the target changes the\ncluster template (its `clusterTemplateName` or\n`clusterTemplateVersion`), a pool of the cluster whose labels or taints\ncarry a key reserved on the pool's machines (a cluster built from a\nClusterType stored before such keys were refused); that message names\nthe pool and the key. An upgrade that keeps the cluster template is not\nrefused for such a key. Replacing that pool's labels or taints through\n`nodePools` on `updateCluster` first lets the upgrade through.\n", Ref: ""},
 			500: {Description: "Internal server error", Ref: "#/components/responses/InternalServerError"},
 			503: {Description: "Service unavailable. The server is temporarily unable to handle the\nrequest because a required dependency is not configured (e.g., an upstream\ndependency is not wired up) or cannot be reached. Distinct from 504\nGateway Timeout, which signals a transient upstream stall.\n", Ref: "#/components/responses/ServiceUnavailable"},
 			504: {Description: "The target version was staged but the upgrade workflow could not be\nstarted (e.g. an upstream dependency was unreachable).\n", Ref: ""},
@@ -14827,7 +15082,10 @@ type ClientWithResponsesInterface interface {
 	//
 	// A subscription belongs to the caller's partition: a customer's to its
 	// organization, and provider personnel's to the provider partition, which
-	// receives every platform-wide event, security events included. Creating a
+	// receives every platform-wide event, security events included, and a copy of
+	// each break-fix report and maintenance event about an organization's nodes,
+	// with every field of its data. That organization's own subscriptions receive
+	// the same event without the fields only the provider may see. Creating a
 	// provider subscription therefore requires the platform-admin role (403
 	// otherwise); a customer needs no platform role to subscribe its own
 	// organization.
@@ -15079,7 +15337,10 @@ type ClientWithResponsesInterface interface {
 	//
 	// A subscription belongs to the caller's partition: a customer's to its
 	// organization, and provider personnel's to the provider partition, which
-	// receives every platform-wide event, security events included. Creating a
+	// receives every platform-wide event, security events included, and a copy of
+	// each break-fix report and maintenance event about an organization's nodes,
+	// with every field of its data. That organization's own subscriptions receive
+	// the same event without the fields only the provider may see. Creating a
 	// provider subscription therefore requires the platform-admin role (403
 	// otherwise); a customer needs no platform role to subscribe its own
 	// organization.
@@ -15668,16 +15929,21 @@ type ClientWithResponsesInterface interface {
 	// re-create the namespace after the teardown removed it, leaving the namespace
 	// behind with no project to own it.
 	//
-	// Tear down the project's clusters first. A delete is refused with 409 while
-	// the project still holds clusters, because removing the namespace would remove
-	// every object inside it — including the ClusterDeployment resources backing
-	// those clusters — without their normal teardown running. CAPI would never
-	// reconcile them, leaving the clusters listed by the compute API with their node
-	// reservations still held while their Kubernetes objects were gone. This check
-	// is best-effort: it reads the quota records the platform already keeps, so it
-	// cannot see a cluster created while quota enforcement was unconfigured, or one
-	// admitted under the quota fail-open override before the reconcile sweep caught
-	// up.
+	// Tear down the project's clusters and file stores first. A delete is refused
+	// with 409 while the project still holds clusters or file stores, because
+	// removing the namespace would remove every object inside it — including the
+	// ClusterDeployment resources backing those clusters — without their normal
+	// teardown running. CAPI would never reconcile them, leaving the clusters listed
+	// by the compute API with their node reservations still held while their
+	// Kubernetes objects were gone, and a file store would stay readable under a
+	// project that no longer exists. The cluster check is best-effort: it reads the
+	// quota records the platform already keeps, so it cannot see a cluster created
+	// while quota enforcement was unconfigured. The file-store check counts every
+	// registered file store of the project whose removal is not yet confirmed,
+	// with or without quota limits; a store created before registration was
+	// in place counts only once the platform has registered it, and a
+	// force-deleted store counts until `confirm-removal`. A delete is answered
+	// with 503 when the project's file stores cannot be counted.
 	//
 	// Two exceptions to the contract above, both on deployments that cannot
 	// schedule a teardown at all — no workflow integration configured, or an
@@ -15736,12 +16002,11 @@ type ClientWithResponsesInterface interface {
 	// Two limits apply to a re-created project. First, its predecessor's resources
 	// in other services (networks, subnets, VPCs and the like) key the project id
 	// and are NOT removed by this call, so they remain addressable under the new
-	// project; the 409-while-it-holds-clusters check above reduces the cluster part
-	// of that exposure, and only that part: it counts clusters, so resources of
-	// every other kind are not covered by it, and even for clusters it is a
-	// best-effort check rather than a proof. Its own caveat above says why it
-	// cannot see a cluster created while quota enforcement was unconfigured or
-	// admitted under the fail-open override, and a ledger read that fails lets the
+	// project; the 409 check above reduces that exposure for clusters and file
+	// stores, and only for them: resources of every other kind are not covered by
+	// it, and for clusters it is a best-effort check rather than a proof. Its own
+	// caveat above says why it cannot see a cluster created while quota
+	// enforcement was unconfigured, and a ledger read that fails lets the
 	// delete through as well. Second, quota consumption is accounted per
 	// organization rather than per project, so deleting a project does not free
 	// quota; the resources it held must themselves be deleted.
@@ -15829,12 +16094,14 @@ type ClientWithResponsesInterface interface {
 	//
 	// **Visibility:** `internal` · `public` (x-visibility)
 	//
-	// List all ClusterTypes available in the region, newest first. Deprecated
-	// types are excluded unless `includeDeprecated=true`.
+	// List the ClusterTypes of the region, newest first. Each is reported at its
+	// latest `available` version, the one a Cluster or InstanceGroup create that
+	// names the ClusterType without a version binds. A ClusterType with no
+	// `available` version is excluded unless `includeUnavailable=true`.
 	//
 	// Supply any of `offset`, `limit` or `includeTotal` to page by position and
 	// receive `totalCount`, which counts the ClusterTypes the same
-	// `includeDeprecated` setting lists. This is the only way to read past the
+	// `includeUnavailable` setting lists. This is the only way to read past the
 	// first page. Without those parameters the list returns its first page only,
 	// sized by the deprecated `pageSize`; the deprecated `pageToken` has never
 	// been implemented here and is rejected with 400 on its own, or with 422
@@ -15849,12 +16116,12 @@ type ClientWithResponsesInterface interface {
 	//
 	// **Visibility:** `internal` · `public` (x-visibility)
 	//
-	// Get a ClusterType by slug. Always resolves to the head's literal latest version, whatever its status (draft/available/deprecated) — the same version `POST .../versions` most recently created. This is distinct from Cluster/InstanceGroup creation's default (unpinned) resolution, which binds to the latest `available` version instead.
+	// Get a ClusterType by slug at its latest `available` version, the one a Cluster or InstanceGroup create that names the ClusterType without a version binds. A ClusterType with no `available` version is not found unless `includeUnavailable=true`, which reports it at its latest version; the list includes the same ClusterTypes under the same setting. Every version, whatever its status, is read through `GET .../versions/{versionId}`.
 	//
 	// Returns a wrapper object for the known response body format(s).
 	//
 	// Corresponds with GET /v1/regions/{region}/compute/cluster-types/{id} (the `GetClusterType` operationId).
-	GetClusterTypeWithResponse(ctx context.Context, region RegionPathParam, id string, reqEditors ...RequestEditorFn) (*GetClusterTypeResponse, error)
+	GetClusterTypeWithResponse(ctx context.Context, region RegionPathParam, id string, params *GetClusterTypeParams, reqEditors ...RequestEditorFn) (*GetClusterTypeResponse, error)
 
 	// ListClusterTypeVersionsWithResponse List ClusterType versions
 	//
@@ -16095,7 +16362,7 @@ type ClientWithResponsesInterface interface {
 	//
 	// **Visibility:** `internal` · `public` (x-visibility)
 	//
-	// "Cluster CRUD API"; Update cluster configuration: display name, description, tags, storage ceiling, or security groups. Node counts are not changed here; use `scaleCluster`, and a request carrying `nodePools` is refused with `422`.
+	// "Cluster CRUD API"; Update cluster configuration: display name, description, tags, storage ceiling, security groups, or the labels and taints of node pools (`nodePools`). Node counts are not changed here; use `scaleCluster`.
 	//
 	// Takes any type of body and a specified content type, and returns a wrapper object for the known response body format(s).
 	//
@@ -16106,7 +16373,7 @@ type ClientWithResponsesInterface interface {
 	//
 	// **Visibility:** `internal` · `public` (x-visibility)
 	//
-	// "Cluster CRUD API"; Update cluster configuration: display name, description, tags, storage ceiling, or security groups. Node counts are not changed here; use `scaleCluster`, and a request carrying `nodePools` is refused with `422`.
+	// "Cluster CRUD API"; Update cluster configuration: display name, description, tags, storage ceiling, security groups, or the labels and taints of node pools (`nodePools`). Node counts are not changed here; use `scaleCluster`.
 	//
 	// Takes a body of the `application/json` content type, and returns a wrapper object for the known response body format(s).
 	//
@@ -16127,7 +16394,11 @@ type ClientWithResponsesInterface interface {
 	// normally settles `active` with its node counts unchanged, `operation.status`
 	// `cancelled`, `operation.reason` `CANCELLED` and no `stateReason`; when that
 	// outcome cannot be confirmed, it settles `failed` with `stateReason`
-	// `CANCELLED` instead. A scale-up stopped after it resized the cluster, while
+	// `CANCELLED` instead. A `nodePools` change (`updateCluster`) that is
+	// stopped puts back the pools' previous labels and taints if it had begun to
+	// change them, then settles `active` the same way; it settles `failed` when
+	// they could not be confirmed to be back in place, or when the cancel came
+	// before the operation began to run. A scale-up stopped after it resized the cluster, while
 	// it waits for its new nodes to join and the cluster to report ready,
 	// removes the new nodes that had not joined and settles `active` at the size
 	// that joined, with `operation.status` `cancelled`, `operation.reason`
@@ -16155,7 +16426,8 @@ type ClientWithResponsesInterface interface {
 	//
 	// Retrying the cancel — the same `executionId` on a cluster that has since
 	// settled with `operation.status` `cancelled` (`failed`, or `active` after a
-	// scale stopped before it changed the cluster) — returns `200` with that
+	// scale stopped before it changed the cluster or a `nodePools` change whose
+	// pools keep their previous labels and taints) — returns `200` with that
 	// settled cluster, so the operation is idempotent; a cancel that lost to
 	// completion leaves nothing to cancel, so its retry is refused with `409`
 	// like any other settled cluster. Cancelling is rejected with `409` when the
@@ -16185,7 +16457,11 @@ type ClientWithResponsesInterface interface {
 	// normally settles `active` with its node counts unchanged, `operation.status`
 	// `cancelled`, `operation.reason` `CANCELLED` and no `stateReason`; when that
 	// outcome cannot be confirmed, it settles `failed` with `stateReason`
-	// `CANCELLED` instead. A scale-up stopped after it resized the cluster, while
+	// `CANCELLED` instead. A `nodePools` change (`updateCluster`) that is
+	// stopped puts back the pools' previous labels and taints if it had begun to
+	// change them, then settles `active` the same way; it settles `failed` when
+	// they could not be confirmed to be back in place, or when the cancel came
+	// before the operation began to run. A scale-up stopped after it resized the cluster, while
 	// it waits for its new nodes to join and the cluster to report ready,
 	// removes the new nodes that had not joined and settles `active` at the size
 	// that joined, with `operation.status` `cancelled`, `operation.reason`
@@ -16213,7 +16489,8 @@ type ClientWithResponsesInterface interface {
 	//
 	// Retrying the cancel — the same `executionId` on a cluster that has since
 	// settled with `operation.status` `cancelled` (`failed`, or `active` after a
-	// scale stopped before it changed the cluster) — returns `200` with that
+	// scale stopped before it changed the cluster or a `nodePools` change whose
+	// pools keep their previous labels and taints) — returns `200` with that
 	// settled cluster, so the operation is idempotent; a cancel that lost to
 	// completion leaves nothing to cancel, so its retry is refused with `409`
 	// like any other settled cluster. Cancelling is rejected with `409` when the
@@ -16247,9 +16524,31 @@ type ClientWithResponsesInterface interface {
 	// Change node counts on one or more materialized node pools and dispatch
 	// the asynchronous scale workflow — `cluster-deployment-scale-up` when the
 	// request grows pools, `cluster-deployment-scale-down` when it shrinks them.
-	// A scale-down selects which machines to remove (preferring not-Ready ones),
-	// deletes them at the CAPI level, and releases the freed servers from the
-	// reservation.
+	// A worker pool's scale-down selects which machines to remove, deletes them
+	// at the CAPI level, and releases the freed servers from the reservation.
+	// It takes
+	// first any machines an operator has already marked for deletion with the
+	// `cluster.x-k8s.io/delete-machine` annotation on the management cluster,
+	// in name order, then machines that are not Ready or whose node is not
+	// healthy (for example, powered off), then the newest. Marked machines
+	// beyond the number removed stay marked for a later scale-down.
+	//
+	// A scale-up that fails before it changes the cluster, most often because
+	// too few servers of the pool's machine type are available, leaves the
+	// cluster `active` with its node counts unchanged, and it can be scaled again.
+	// Its `operation.status` reads `failed`, and `stateReason` is the failure's
+	// code (`INSUFFICIENT_CAPACITY` when servers ran out, otherwise
+	// `RESERVATION_FAILED` or `INVALID_CONFIGURATION`). `stateMessage`
+	// starts "Scale-up failed, nothing changed:" and gives the reason; for
+	// `INSUFFICIENT_CAPACITY` it names the pool, its machine type, how many
+	// servers the pool needed and, when known, how many were available. When the
+	// scale-up may have left servers reserved that the cluster does not use, the
+	// message also says an operator may need to release them. A failure after
+	// the scale-up began changing the cluster, an internal error, and a timeout
+	// before it changed the cluster (such as waiting for servers) still leave
+	// the cluster `failed`; a timeout or cancel after the new nodes were
+	// requested ends as described below (nodes not all joined, or the cluster
+	// not ready in time).
 	//
 	// Each `nodePools[]` entry supplies an absolute desired count (not a
 	// delta). Only the pools listed are affected; any pool omitted is left
@@ -16261,13 +16560,31 @@ type ClientWithResponsesInterface interface {
 	// configured node-count bounds (`nodeCountMin`/`nodeCountMax`, each enforced
 	// only when set — a pool with no `nodeCountMin` may scale to 0), the request
 	// mixes increases and
-	// decreases, or a pool has no bound infrastructure reservation
-	// (control-plane pools have none and cannot be scaled here); and with
+	// decreases, a pool has no bound infrastructure reservation, or a
+	// control-plane pool's request breaks the rules below; and with
 	// `409` when the cluster is not in the settled `active` state — i.e.
 	// another lifecycle operation (create, update, delete, or a concurrent
 	// scale) is already in flight, or the cluster is `failed`. The accepted
 	// scale atomically moves the cluster to `updating` and returns the
 	// in-flight snapshot.
+	//
+	// A `standalone` control plane's pool is scaled alone. From an odd count
+	// `n` of at least 3, it grows to any larger odd count or goes to `n - 1` to
+	// replace a node; from an even count, it goes to `n + 1`. Any other target
+	// is refused with `422`. A growth is bounded by `nodeCountMax`; a removal may
+	// go below `nodeCountMin`.
+	//
+	// A new control-plane node that has not joined when the scale times out or
+	// is cancelled is kept for repair, and `stateMessage` names it. A removal
+	// takes the one machine an operator marked with
+	// `cluster.x-k8s.io/delete-machine` on the management cluster. If the
+	// control plane does not run the recorded count, its newest machine is not
+	// ready, not exactly one of its machines is marked, the marked machine has
+	// no provisioned server, or the members left would lose their majority,
+	// nothing changes and `stateMessage` starts
+	// "Scale-down refused, nothing changed:". After a removal, until a node is
+	// added, `controlPlane.replacementIncomplete` is `true` and the cluster
+	// cannot be upgraded.
 	//
 	// Returns the current cluster snapshot with in-flight targets in
 	// `nodePools[].targetNodeCount`. Poll `GET .../clusters/{id}` or the
@@ -16276,8 +16593,8 @@ type ClientWithResponsesInterface interface {
 	// A scale-up succeeds only once every new node has joined the cluster and
 	// the cluster reports ready; one that could not list the pools' nodes before
 	// it resized them succeeds once the cluster reports ready.
-	// A scale-up whose new nodes have not all joined when it times out or is
-	// cancelled removes the ones that did not join, returns their servers to the
+	// A worker pool's scale-up whose new nodes have not all joined when it times
+	// out or is cancelled removes the ones that did not join, returns their servers to the
 	// available pool, and leaves the cluster `active`
 	// with each pool's `nodeCount` at the nodes it kept. Its `operation.status`
 	// reads `failed` with `reason` `TIMEOUT` (or `cancelled` with `CANCELLED`);
@@ -16303,9 +16620,31 @@ type ClientWithResponsesInterface interface {
 	// Change node counts on one or more materialized node pools and dispatch
 	// the asynchronous scale workflow — `cluster-deployment-scale-up` when the
 	// request grows pools, `cluster-deployment-scale-down` when it shrinks them.
-	// A scale-down selects which machines to remove (preferring not-Ready ones),
-	// deletes them at the CAPI level, and releases the freed servers from the
-	// reservation.
+	// A worker pool's scale-down selects which machines to remove, deletes them
+	// at the CAPI level, and releases the freed servers from the reservation.
+	// It takes
+	// first any machines an operator has already marked for deletion with the
+	// `cluster.x-k8s.io/delete-machine` annotation on the management cluster,
+	// in name order, then machines that are not Ready or whose node is not
+	// healthy (for example, powered off), then the newest. Marked machines
+	// beyond the number removed stay marked for a later scale-down.
+	//
+	// A scale-up that fails before it changes the cluster, most often because
+	// too few servers of the pool's machine type are available, leaves the
+	// cluster `active` with its node counts unchanged, and it can be scaled again.
+	// Its `operation.status` reads `failed`, and `stateReason` is the failure's
+	// code (`INSUFFICIENT_CAPACITY` when servers ran out, otherwise
+	// `RESERVATION_FAILED` or `INVALID_CONFIGURATION`). `stateMessage`
+	// starts "Scale-up failed, nothing changed:" and gives the reason; for
+	// `INSUFFICIENT_CAPACITY` it names the pool, its machine type, how many
+	// servers the pool needed and, when known, how many were available. When the
+	// scale-up may have left servers reserved that the cluster does not use, the
+	// message also says an operator may need to release them. A failure after
+	// the scale-up began changing the cluster, an internal error, and a timeout
+	// before it changed the cluster (such as waiting for servers) still leave
+	// the cluster `failed`; a timeout or cancel after the new nodes were
+	// requested ends as described below (nodes not all joined, or the cluster
+	// not ready in time).
 	//
 	// Each `nodePools[]` entry supplies an absolute desired count (not a
 	// delta). Only the pools listed are affected; any pool omitted is left
@@ -16317,13 +16656,31 @@ type ClientWithResponsesInterface interface {
 	// configured node-count bounds (`nodeCountMin`/`nodeCountMax`, each enforced
 	// only when set — a pool with no `nodeCountMin` may scale to 0), the request
 	// mixes increases and
-	// decreases, or a pool has no bound infrastructure reservation
-	// (control-plane pools have none and cannot be scaled here); and with
+	// decreases, a pool has no bound infrastructure reservation, or a
+	// control-plane pool's request breaks the rules below; and with
 	// `409` when the cluster is not in the settled `active` state — i.e.
 	// another lifecycle operation (create, update, delete, or a concurrent
 	// scale) is already in flight, or the cluster is `failed`. The accepted
 	// scale atomically moves the cluster to `updating` and returns the
 	// in-flight snapshot.
+	//
+	// A `standalone` control plane's pool is scaled alone. From an odd count
+	// `n` of at least 3, it grows to any larger odd count or goes to `n - 1` to
+	// replace a node; from an even count, it goes to `n + 1`. Any other target
+	// is refused with `422`. A growth is bounded by `nodeCountMax`; a removal may
+	// go below `nodeCountMin`.
+	//
+	// A new control-plane node that has not joined when the scale times out or
+	// is cancelled is kept for repair, and `stateMessage` names it. A removal
+	// takes the one machine an operator marked with
+	// `cluster.x-k8s.io/delete-machine` on the management cluster. If the
+	// control plane does not run the recorded count, its newest machine is not
+	// ready, not exactly one of its machines is marked, the marked machine has
+	// no provisioned server, or the members left would lose their majority,
+	// nothing changes and `stateMessage` starts
+	// "Scale-down refused, nothing changed:". After a removal, until a node is
+	// added, `controlPlane.replacementIncomplete` is `true` and the cluster
+	// cannot be upgraded.
 	//
 	// Returns the current cluster snapshot with in-flight targets in
 	// `nodePools[].targetNodeCount`. Poll `GET .../clusters/{id}` or the
@@ -16332,8 +16689,8 @@ type ClientWithResponsesInterface interface {
 	// A scale-up succeeds only once every new node has joined the cluster and
 	// the cluster reports ready; one that could not list the pools' nodes before
 	// it resized them succeeds once the cluster reports ready.
-	// A scale-up whose new nodes have not all joined when it times out or is
-	// cancelled removes the ones that did not join, returns their servers to the
+	// A worker pool's scale-up whose new nodes have not all joined when it times
+	// out or is cancelled removes the ones that did not join, returns their servers to the
 	// available pool, and leaves the cluster `active`
 	// with each pool's `nodeCount` at the nodes it kept. Its `operation.status`
 	// reads `failed` with `reason` `TIMEOUT` (or `cancelled` with `CANCELLED`);
@@ -16363,7 +16720,9 @@ type ClientWithResponsesInterface interface {
 	// workflow, which rebuilds and applies the target's ClusterDeployment chart
 	// config and cluster template directly. Node counts, reservations, and
 	// network topology are untouched (they are invariant within one ClusterType
-	// across versions).
+	// across versions), and so are the node pools' `labels` and `taints`: they
+	// are the Cluster's own, so a target version with other defaults does not
+	// change them.
 	//
 	// The cluster moves to `updating` while the single config is patched and
 	// reconciled. On success it returns to `active` with `clusterType` at the
@@ -16393,7 +16752,9 @@ type ClientWithResponsesInterface interface {
 	// workflow, which rebuilds and applies the target's ClusterDeployment chart
 	// config and cluster template directly. Node counts, reservations, and
 	// network topology are untouched (they are invariant within one ClusterType
-	// across versions).
+	// across versions), and so are the node pools' `labels` and `taints`: they
+	// are the Cluster's own, so a target version with other defaults does not
+	// change them.
 	//
 	// The cluster moves to `updating` while the single config is patched and
 	// reconciled. On success it returns to `active` with `clusterType` at the
@@ -17511,7 +17872,7 @@ type MintTokenResponse struct {
 	// JSON413 the response for an HTTP 413 `application/json` response
 	JSON413 *PayloadTooLarge
 	// JSON415 the response for an HTTP 415 `application/json` response
-	JSON415 *UnsupportedMediaType
+	JSON415 *Error
 	// JSON429 the response for an HTTP 429 `application/json` response
 	JSON429 *TooManyRequests
 	// JSON500 the response for an HTTP 500 `application/json` response
@@ -17550,7 +17911,7 @@ func (r MintTokenResponse) GetJSON413() *PayloadTooLarge {
 }
 
 // GetJSON415 returns the response for an HTTP 415 `application/json` response
-func (r MintTokenResponse) GetJSON415() *UnsupportedMediaType {
+func (r MintTokenResponse) GetJSON415() *Error {
 	return r.JSON415
 }
 
@@ -19184,6 +19545,8 @@ type GetClusterTypeResponse struct {
 	JSON403 *Forbidden
 	// JSON404 the response for an HTTP 404 `application/json` response
 	JSON404 *NotFound
+	// JSON422 the response for an HTTP 422 `application/json` response
+	JSON422 *Error
 	// JSON500 the response for an HTTP 500 `application/json` response
 	JSON500 *InternalServerError
 }
@@ -19206,6 +19569,11 @@ func (r GetClusterTypeResponse) GetJSON403() *Forbidden {
 // GetJSON404 returns the response for an HTTP 404 `application/json` response
 func (r GetClusterTypeResponse) GetJSON404() *NotFound {
 	return r.JSON404
+}
+
+// GetJSON422 returns the response for an HTTP 422 `application/json` response
+func (r GetClusterTypeResponse) GetJSON422() *Error {
+	return r.JSON422
 }
 
 // GetJSON500 returns the response for an HTTP 500 `application/json` response
@@ -20286,6 +20654,8 @@ type UpdateClusterResponse struct {
 	JSON500 *InternalServerError
 	// JSON503 the response for an HTTP 503 `application/json` response
 	JSON503 *Error
+	// JSON504 the response for an HTTP 504 `application/json` response
+	JSON504 *Error
 }
 
 // GetJSON200 returns the response for an HTTP 200 `application/json` response
@@ -20336,6 +20706,11 @@ func (r UpdateClusterResponse) GetJSON500() *InternalServerError {
 // GetJSON503 returns the response for an HTTP 503 `application/json` response
 func (r UpdateClusterResponse) GetJSON503() *Error {
 	return r.JSON503
+}
+
+// GetJSON504 returns the response for an HTTP 504 `application/json` response
+func (r UpdateClusterResponse) GetJSON504() *Error {
+	return r.JSON504
 }
 
 // GetBody returns the raw response body bytes
@@ -20717,7 +21092,7 @@ type UpgradeClusterResponse struct {
 	// JSON409 the response for an HTTP 409 `application/json` response
 	JSON409 *Error
 	// JSON422 the response for an HTTP 422 `application/json` response
-	JSON422 *UnprocessableEntity
+	JSON422 *Error
 	// JSON500 the response for an HTTP 500 `application/json` response
 	JSON500 *InternalServerError
 	// JSON503 the response for an HTTP 503 `application/json` response
@@ -20757,7 +21132,7 @@ func (r UpgradeClusterResponse) GetJSON409() *Error {
 }
 
 // GetJSON422 returns the response for an HTTP 422 `application/json` response
-func (r UpgradeClusterResponse) GetJSON422() *UnprocessableEntity {
+func (r UpgradeClusterResponse) GetJSON422() *Error {
 	return r.JSON422
 }
 
@@ -24929,7 +25304,10 @@ func (c *ClientWithResponses) ListWebhookSubscriptionsWithResponse(ctx context.C
 //
 // A subscription belongs to the caller's partition: a customer's to its
 // organization, and provider personnel's to the provider partition, which
-// receives every platform-wide event, security events included. Creating a
+// receives every platform-wide event, security events included, and a copy of
+// each break-fix report and maintenance event about an organization's nodes,
+// with every field of its data. That organization's own subscriptions receive
+// the same event without the fields only the provider may see. Creating a
 // provider subscription therefore requires the platform-admin role (403
 // otherwise); a customer needs no platform role to subscribe its own
 // organization.
@@ -25189,7 +25567,10 @@ func (c *ClientWithResponses) CreateWebhookSubscriptionWithBodyWithResponse(ctx 
 //
 // A subscription belongs to the caller's partition: a customer's to its
 // organization, and provider personnel's to the provider partition, which
-// receives every platform-wide event, security events included. Creating a
+// receives every platform-wide event, security events included, and a copy of
+// each break-fix report and maintenance event about an organization's nodes,
+// with every field of its data. That organization's own subscriptions receive
+// the same event without the fields only the provider may see. Creating a
 // provider subscription therefore requires the platform-admin role (403
 // otherwise); a customer needs no platform role to subscribe its own
 // organization.
@@ -25858,16 +26239,21 @@ func (c *ClientWithResponses) CreateProjectInOrgWithResponse(ctx context.Context
 // re-create the namespace after the teardown removed it, leaving the namespace
 // behind with no project to own it.
 //
-// Tear down the project's clusters first. A delete is refused with 409 while
-// the project still holds clusters, because removing the namespace would remove
-// every object inside it — including the ClusterDeployment resources backing
-// those clusters — without their normal teardown running. CAPI would never
-// reconcile them, leaving the clusters listed by the compute API with their node
-// reservations still held while their Kubernetes objects were gone. This check
-// is best-effort: it reads the quota records the platform already keeps, so it
-// cannot see a cluster created while quota enforcement was unconfigured, or one
-// admitted under the quota fail-open override before the reconcile sweep caught
-// up.
+// Tear down the project's clusters and file stores first. A delete is refused
+// with 409 while the project still holds clusters or file stores, because
+// removing the namespace would remove every object inside it — including the
+// ClusterDeployment resources backing those clusters — without their normal
+// teardown running. CAPI would never reconcile them, leaving the clusters listed
+// by the compute API with their node reservations still held while their
+// Kubernetes objects were gone, and a file store would stay readable under a
+// project that no longer exists. The cluster check is best-effort: it reads the
+// quota records the platform already keeps, so it cannot see a cluster created
+// while quota enforcement was unconfigured. The file-store check counts every
+// registered file store of the project whose removal is not yet confirmed,
+// with or without quota limits; a store created before registration was
+// in place counts only once the platform has registered it, and a
+// force-deleted store counts until `confirm-removal`. A delete is answered
+// with 503 when the project's file stores cannot be counted.
 //
 // Two exceptions to the contract above, both on deployments that cannot
 // schedule a teardown at all — no workflow integration configured, or an
@@ -25926,12 +26312,11 @@ func (c *ClientWithResponses) CreateProjectInOrgWithResponse(ctx context.Context
 // Two limits apply to a re-created project. First, its predecessor's resources
 // in other services (networks, subnets, VPCs and the like) key the project id
 // and are NOT removed by this call, so they remain addressable under the new
-// project; the 409-while-it-holds-clusters check above reduces the cluster part
-// of that exposure, and only that part: it counts clusters, so resources of
-// every other kind are not covered by it, and even for clusters it is a
-// best-effort check rather than a proof. Its own caveat above says why it
-// cannot see a cluster created while quota enforcement was unconfigured or
-// admitted under the fail-open override, and a ledger read that fails lets the
+// project; the 409 check above reduces that exposure for clusters and file
+// stores, and only for them: resources of every other kind are not covered by
+// it, and for clusters it is a best-effort check rather than a proof. Its own
+// caveat above says why it cannot see a cluster created while quota
+// enforcement was unconfigured, and a ledger read that fails lets the
 // delete through as well. Second, quota consumption is accounted per
 // organization rather than per project, so deleting a project does not free
 // quota; the resources it held must themselves be deleted.
@@ -26061,12 +26446,14 @@ func (c *ClientWithResponses) ListProjectsWithResponse(ctx context.Context, para
 //
 // **Visibility:** `internal` · `public` (x-visibility)
 //
-// List all ClusterTypes available in the region, newest first. Deprecated
-// types are excluded unless `includeDeprecated=true`.
+// List the ClusterTypes of the region, newest first. Each is reported at its
+// latest `available` version, the one a Cluster or InstanceGroup create that
+// names the ClusterType without a version binds. A ClusterType with no
+// `available` version is excluded unless `includeUnavailable=true`.
 //
 // Supply any of `offset`, `limit` or `includeTotal` to page by position and
 // receive `totalCount`, which counts the ClusterTypes the same
-// `includeDeprecated` setting lists. This is the only way to read past the
+// `includeUnavailable` setting lists. This is the only way to read past the
 // first page. Without those parameters the list returns its first page only,
 // sized by the deprecated `pageSize`; the deprecated `pageToken` has never
 // been implemented here and is rejected with 400 on its own, or with 422
@@ -26087,13 +26474,13 @@ func (c *ClientWithResponses) ListClusterTypesWithResponse(ctx context.Context, 
 //
 // **Visibility:** `internal` · `public` (x-visibility)
 //
-// Get a ClusterType by slug. Always resolves to the head's literal latest version, whatever its status (draft/available/deprecated) — the same version `POST .../versions` most recently created. This is distinct from Cluster/InstanceGroup creation's default (unpinned) resolution, which binds to the latest `available` version instead.
+// Get a ClusterType by slug at its latest `available` version, the one a Cluster or InstanceGroup create that names the ClusterType without a version binds. A ClusterType with no `available` version is not found unless `includeUnavailable=true`, which reports it at its latest version; the list includes the same ClusterTypes under the same setting. Every version, whatever its status, is read through `GET .../versions/{versionId}`.
 //
 // Returns a wrapper object for the known response body format(s).
 //
 // Corresponds with GET /v1/regions/{region}/compute/cluster-types/{id} (the `GetClusterType` operationId).
-func (c *ClientWithResponses) GetClusterTypeWithResponse(ctx context.Context, region RegionPathParam, id string, reqEditors ...RequestEditorFn) (*GetClusterTypeResponse, error) {
-	rsp, err := c.GetClusterType(ctx, region, id, reqEditors...)
+func (c *ClientWithResponses) GetClusterTypeWithResponse(ctx context.Context, region RegionPathParam, id string, params *GetClusterTypeParams, reqEditors ...RequestEditorFn) (*GetClusterTypeResponse, error) {
+	rsp, err := c.GetClusterType(ctx, region, id, params, reqEditors...)
 	if err != nil {
 		return nil, err
 	}
@@ -26410,7 +26797,7 @@ func (c *ClientWithResponses) GetClusterWithResponse(ctx context.Context, region
 //
 // **Visibility:** `internal` · `public` (x-visibility)
 //
-// "Cluster CRUD API"; Update cluster configuration: display name, description, tags, storage ceiling, or security groups. Node counts are not changed here; use `scaleCluster`, and a request carrying `nodePools` is refused with `422`.
+// "Cluster CRUD API"; Update cluster configuration: display name, description, tags, storage ceiling, security groups, or the labels and taints of node pools (`nodePools`). Node counts are not changed here; use `scaleCluster`.
 //
 // Takes any type of body and a specified content type, and returns a wrapper object for the known response body format(s).
 //
@@ -26427,7 +26814,7 @@ func (c *ClientWithResponses) UpdateClusterWithBodyWithResponse(ctx context.Cont
 //
 // **Visibility:** `internal` · `public` (x-visibility)
 //
-// "Cluster CRUD API"; Update cluster configuration: display name, description, tags, storage ceiling, or security groups. Node counts are not changed here; use `scaleCluster`, and a request carrying `nodePools` is refused with `422`.
+// "Cluster CRUD API"; Update cluster configuration: display name, description, tags, storage ceiling, security groups, or the labels and taints of node pools (`nodePools`). Node counts are not changed here; use `scaleCluster`.
 //
 // Takes a body of the `application/json` content type, and returns a wrapper object for the known response body format(s).
 //
@@ -26454,7 +26841,11 @@ func (c *ClientWithResponses) UpdateClusterWithResponse(ctx context.Context, reg
 // normally settles `active` with its node counts unchanged, `operation.status`
 // `cancelled`, `operation.reason` `CANCELLED` and no `stateReason`; when that
 // outcome cannot be confirmed, it settles `failed` with `stateReason`
-// `CANCELLED` instead. A scale-up stopped after it resized the cluster, while
+// `CANCELLED` instead. A `nodePools` change (`updateCluster`) that is
+// stopped puts back the pools' previous labels and taints if it had begun to
+// change them, then settles `active` the same way; it settles `failed` when
+// they could not be confirmed to be back in place, or when the cancel came
+// before the operation began to run. A scale-up stopped after it resized the cluster, while
 // it waits for its new nodes to join and the cluster to report ready,
 // removes the new nodes that had not joined and settles `active` at the size
 // that joined, with `operation.status` `cancelled`, `operation.reason`
@@ -26482,7 +26873,8 @@ func (c *ClientWithResponses) UpdateClusterWithResponse(ctx context.Context, reg
 //
 // Retrying the cancel — the same `executionId` on a cluster that has since
 // settled with `operation.status` `cancelled` (`failed`, or `active` after a
-// scale stopped before it changed the cluster) — returns `200` with that
+// scale stopped before it changed the cluster or a `nodePools` change whose
+// pools keep their previous labels and taints) — returns `200` with that
 // settled cluster, so the operation is idempotent; a cancel that lost to
 // completion leaves nothing to cancel, so its retry is refused with `409`
 // like any other settled cluster. Cancelling is rejected with `409` when the
@@ -26518,7 +26910,11 @@ func (c *ClientWithResponses) CancelClusterWithBodyWithResponse(ctx context.Cont
 // normally settles `active` with its node counts unchanged, `operation.status`
 // `cancelled`, `operation.reason` `CANCELLED` and no `stateReason`; when that
 // outcome cannot be confirmed, it settles `failed` with `stateReason`
-// `CANCELLED` instead. A scale-up stopped after it resized the cluster, while
+// `CANCELLED` instead. A `nodePools` change (`updateCluster`) that is
+// stopped puts back the pools' previous labels and taints if it had begun to
+// change them, then settles `active` the same way; it settles `failed` when
+// they could not be confirmed to be back in place, or when the cancel came
+// before the operation began to run. A scale-up stopped after it resized the cluster, while
 // it waits for its new nodes to join and the cluster to report ready,
 // removes the new nodes that had not joined and settles `active` at the size
 // that joined, with `operation.status` `cancelled`, `operation.reason`
@@ -26546,7 +26942,8 @@ func (c *ClientWithResponses) CancelClusterWithBodyWithResponse(ctx context.Cont
 //
 // Retrying the cancel — the same `executionId` on a cluster that has since
 // settled with `operation.status` `cancelled` (`failed`, or `active` after a
-// scale stopped before it changed the cluster) — returns `200` with that
+// scale stopped before it changed the cluster or a `nodePools` change whose
+// pools keep their previous labels and taints) — returns `200` with that
 // settled cluster, so the operation is idempotent; a cancel that lost to
 // completion leaves nothing to cancel, so its retry is refused with `409`
 // like any other settled cluster. Cancelling is rejected with `409` when the
@@ -26592,9 +26989,31 @@ func (c *ClientWithResponses) ListClusterRuntimeEventsWithResponse(ctx context.C
 // Change node counts on one or more materialized node pools and dispatch
 // the asynchronous scale workflow — `cluster-deployment-scale-up` when the
 // request grows pools, `cluster-deployment-scale-down` when it shrinks them.
-// A scale-down selects which machines to remove (preferring not-Ready ones),
-// deletes them at the CAPI level, and releases the freed servers from the
-// reservation.
+// A worker pool's scale-down selects which machines to remove, deletes them
+// at the CAPI level, and releases the freed servers from the reservation.
+// It takes
+// first any machines an operator has already marked for deletion with the
+// `cluster.x-k8s.io/delete-machine` annotation on the management cluster,
+// in name order, then machines that are not Ready or whose node is not
+// healthy (for example, powered off), then the newest. Marked machines
+// beyond the number removed stay marked for a later scale-down.
+//
+// A scale-up that fails before it changes the cluster, most often because
+// too few servers of the pool's machine type are available, leaves the
+// cluster `active` with its node counts unchanged, and it can be scaled again.
+// Its `operation.status` reads `failed`, and `stateReason` is the failure's
+// code (`INSUFFICIENT_CAPACITY` when servers ran out, otherwise
+// `RESERVATION_FAILED` or `INVALID_CONFIGURATION`). `stateMessage`
+// starts "Scale-up failed, nothing changed:" and gives the reason; for
+// `INSUFFICIENT_CAPACITY` it names the pool, its machine type, how many
+// servers the pool needed and, when known, how many were available. When the
+// scale-up may have left servers reserved that the cluster does not use, the
+// message also says an operator may need to release them. A failure after
+// the scale-up began changing the cluster, an internal error, and a timeout
+// before it changed the cluster (such as waiting for servers) still leave
+// the cluster `failed`; a timeout or cancel after the new nodes were
+// requested ends as described below (nodes not all joined, or the cluster
+// not ready in time).
 //
 // Each `nodePools[]` entry supplies an absolute desired count (not a
 // delta). Only the pools listed are affected; any pool omitted is left
@@ -26606,13 +27025,31 @@ func (c *ClientWithResponses) ListClusterRuntimeEventsWithResponse(ctx context.C
 // configured node-count bounds (`nodeCountMin`/`nodeCountMax`, each enforced
 // only when set — a pool with no `nodeCountMin` may scale to 0), the request
 // mixes increases and
-// decreases, or a pool has no bound infrastructure reservation
-// (control-plane pools have none and cannot be scaled here); and with
+// decreases, a pool has no bound infrastructure reservation, or a
+// control-plane pool's request breaks the rules below; and with
 // `409` when the cluster is not in the settled `active` state — i.e.
 // another lifecycle operation (create, update, delete, or a concurrent
 // scale) is already in flight, or the cluster is `failed`. The accepted
 // scale atomically moves the cluster to `updating` and returns the
 // in-flight snapshot.
+//
+// A `standalone` control plane's pool is scaled alone. From an odd count
+// `n` of at least 3, it grows to any larger odd count or goes to `n - 1` to
+// replace a node; from an even count, it goes to `n + 1`. Any other target
+// is refused with `422`. A growth is bounded by `nodeCountMax`; a removal may
+// go below `nodeCountMin`.
+//
+// A new control-plane node that has not joined when the scale times out or
+// is cancelled is kept for repair, and `stateMessage` names it. A removal
+// takes the one machine an operator marked with
+// `cluster.x-k8s.io/delete-machine` on the management cluster. If the
+// control plane does not run the recorded count, its newest machine is not
+// ready, not exactly one of its machines is marked, the marked machine has
+// no provisioned server, or the members left would lose their majority,
+// nothing changes and `stateMessage` starts
+// "Scale-down refused, nothing changed:". After a removal, until a node is
+// added, `controlPlane.replacementIncomplete` is `true` and the cluster
+// cannot be upgraded.
 //
 // Returns the current cluster snapshot with in-flight targets in
 // `nodePools[].targetNodeCount`. Poll `GET .../clusters/{id}` or the
@@ -26621,8 +27058,8 @@ func (c *ClientWithResponses) ListClusterRuntimeEventsWithResponse(ctx context.C
 // A scale-up succeeds only once every new node has joined the cluster and
 // the cluster reports ready; one that could not list the pools' nodes before
 // it resized them succeeds once the cluster reports ready.
-// A scale-up whose new nodes have not all joined when it times out or is
-// cancelled removes the ones that did not join, returns their servers to the
+// A worker pool's scale-up whose new nodes have not all joined when it times
+// out or is cancelled removes the ones that did not join, returns their servers to the
 // available pool, and leaves the cluster `active`
 // with each pool's `nodeCount` at the nodes it kept. Its `operation.status`
 // reads `failed` with `reason` `TIMEOUT` (or `cancelled` with `CANCELLED`);
@@ -26654,9 +27091,31 @@ func (c *ClientWithResponses) ScaleClusterWithBodyWithResponse(ctx context.Conte
 // Change node counts on one or more materialized node pools and dispatch
 // the asynchronous scale workflow — `cluster-deployment-scale-up` when the
 // request grows pools, `cluster-deployment-scale-down` when it shrinks them.
-// A scale-down selects which machines to remove (preferring not-Ready ones),
-// deletes them at the CAPI level, and releases the freed servers from the
-// reservation.
+// A worker pool's scale-down selects which machines to remove, deletes them
+// at the CAPI level, and releases the freed servers from the reservation.
+// It takes
+// first any machines an operator has already marked for deletion with the
+// `cluster.x-k8s.io/delete-machine` annotation on the management cluster,
+// in name order, then machines that are not Ready or whose node is not
+// healthy (for example, powered off), then the newest. Marked machines
+// beyond the number removed stay marked for a later scale-down.
+//
+// A scale-up that fails before it changes the cluster, most often because
+// too few servers of the pool's machine type are available, leaves the
+// cluster `active` with its node counts unchanged, and it can be scaled again.
+// Its `operation.status` reads `failed`, and `stateReason` is the failure's
+// code (`INSUFFICIENT_CAPACITY` when servers ran out, otherwise
+// `RESERVATION_FAILED` or `INVALID_CONFIGURATION`). `stateMessage`
+// starts "Scale-up failed, nothing changed:" and gives the reason; for
+// `INSUFFICIENT_CAPACITY` it names the pool, its machine type, how many
+// servers the pool needed and, when known, how many were available. When the
+// scale-up may have left servers reserved that the cluster does not use, the
+// message also says an operator may need to release them. A failure after
+// the scale-up began changing the cluster, an internal error, and a timeout
+// before it changed the cluster (such as waiting for servers) still leave
+// the cluster `failed`; a timeout or cancel after the new nodes were
+// requested ends as described below (nodes not all joined, or the cluster
+// not ready in time).
 //
 // Each `nodePools[]` entry supplies an absolute desired count (not a
 // delta). Only the pools listed are affected; any pool omitted is left
@@ -26668,13 +27127,31 @@ func (c *ClientWithResponses) ScaleClusterWithBodyWithResponse(ctx context.Conte
 // configured node-count bounds (`nodeCountMin`/`nodeCountMax`, each enforced
 // only when set — a pool with no `nodeCountMin` may scale to 0), the request
 // mixes increases and
-// decreases, or a pool has no bound infrastructure reservation
-// (control-plane pools have none and cannot be scaled here); and with
+// decreases, a pool has no bound infrastructure reservation, or a
+// control-plane pool's request breaks the rules below; and with
 // `409` when the cluster is not in the settled `active` state — i.e.
 // another lifecycle operation (create, update, delete, or a concurrent
 // scale) is already in flight, or the cluster is `failed`. The accepted
 // scale atomically moves the cluster to `updating` and returns the
 // in-flight snapshot.
+//
+// A `standalone` control plane's pool is scaled alone. From an odd count
+// `n` of at least 3, it grows to any larger odd count or goes to `n - 1` to
+// replace a node; from an even count, it goes to `n + 1`. Any other target
+// is refused with `422`. A growth is bounded by `nodeCountMax`; a removal may
+// go below `nodeCountMin`.
+//
+// A new control-plane node that has not joined when the scale times out or
+// is cancelled is kept for repair, and `stateMessage` names it. A removal
+// takes the one machine an operator marked with
+// `cluster.x-k8s.io/delete-machine` on the management cluster. If the
+// control plane does not run the recorded count, its newest machine is not
+// ready, not exactly one of its machines is marked, the marked machine has
+// no provisioned server, or the members left would lose their majority,
+// nothing changes and `stateMessage` starts
+// "Scale-down refused, nothing changed:". After a removal, until a node is
+// added, `controlPlane.replacementIncomplete` is `true` and the cluster
+// cannot be upgraded.
 //
 // Returns the current cluster snapshot with in-flight targets in
 // `nodePools[].targetNodeCount`. Poll `GET .../clusters/{id}` or the
@@ -26683,8 +27160,8 @@ func (c *ClientWithResponses) ScaleClusterWithBodyWithResponse(ctx context.Conte
 // A scale-up succeeds only once every new node has joined the cluster and
 // the cluster reports ready; one that could not list the pools' nodes before
 // it resized them succeeds once the cluster reports ready.
-// A scale-up whose new nodes have not all joined when it times out or is
-// cancelled removes the ones that did not join, returns their servers to the
+// A worker pool's scale-up whose new nodes have not all joined when it times
+// out or is cancelled removes the ones that did not join, returns their servers to the
 // available pool, and leaves the cluster `active`
 // with each pool's `nodeCount` at the nodes it kept. Its `operation.status`
 // reads `failed` with `reason` `TIMEOUT` (or `cancelled` with `CANCELLED`);
@@ -26720,7 +27197,9 @@ func (c *ClientWithResponses) ScaleClusterWithResponse(ctx context.Context, regi
 // workflow, which rebuilds and applies the target's ClusterDeployment chart
 // config and cluster template directly. Node counts, reservations, and
 // network topology are untouched (they are invariant within one ClusterType
-// across versions).
+// across versions), and so are the node pools' `labels` and `taints`: they
+// are the Cluster's own, so a target version with other defaults does not
+// change them.
 //
 // The cluster moves to `updating` while the single config is patched and
 // reconciled. On success it returns to `active` with `clusterType` at the
@@ -26756,7 +27235,9 @@ func (c *ClientWithResponses) UpgradeClusterWithBodyWithResponse(ctx context.Con
 // workflow, which rebuilds and applies the target's ClusterDeployment chart
 // config and cluster template directly. Node counts, reservations, and
 // network topology are untouched (they are invariant within one ClusterType
-// across versions).
+// across versions), and so are the node pools' `labels` and `taints`: they
+// are the Cluster's own, so a target version with other defaults does not
+// change them.
 //
 // The cluster moves to `updating` while the single config is patched and
 // reconciled. On success it returns to `active` with `clusterType` at the
@@ -28182,7 +28663,7 @@ func decodeMintTokenResponse(response *MintTokenResponse, rsp *http.Response, bo
 		response.JSON413 = &dest
 
 	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 415:
-		var dest UnsupportedMediaType
+		var dest Error
 		if err := json.Unmarshal(bodyBytes, &dest); err != nil {
 			return nil, err
 		}
@@ -29537,6 +30018,13 @@ func decodeGetClusterTypeResponse(response *GetClusterTypeResponse, rsp *http.Re
 		}
 		response.JSON404 = &dest
 
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 422:
+		var dest Error
+		if err := json.Unmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON422 = &dest
+
 	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 500:
 		var dest InternalServerError
 		if err := json.Unmarshal(bodyBytes, &dest); err != nil {
@@ -30493,6 +30981,13 @@ func decodeUpdateClusterResponse(response *UpdateClusterResponse, rsp *http.Resp
 		}
 		response.JSON503 = &dest
 
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 504:
+		var dest Error
+		if err := json.Unmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON504 = &dest
+
 	}
 
 	return nil, nil
@@ -30840,7 +31335,7 @@ func decodeUpgradeClusterResponse(response *UpgradeClusterResponse, rsp *http.Re
 		response.JSON409 = &dest
 
 	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 422:
-		var dest UnprocessableEntity
+		var dest Error
 		if err := json.Unmarshal(bodyBytes, &dest); err != nil {
 			return nil, err
 		}

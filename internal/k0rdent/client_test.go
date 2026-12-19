@@ -6,6 +6,7 @@ import (
 	"crypto/x509"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -13,11 +14,75 @@ import (
 	"net/url"
 	"os"
 	"os/exec"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 )
+
+func TestClientLimitsResponseBodiesBeforeParsing(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		operation string
+		status    int
+	}{
+		{"generated success", "listClusterTypes", http.StatusOK},
+		{"generated refusal", "listClusterTypes", http.StatusBadRequest},
+		{"token mint", "mintToken", http.StatusOK},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			checkResponseBodyLimit(t, tc.operation, tc.status)
+		})
+	}
+}
+
+func checkResponseBodyLimit(t *testing.T, operation string, status int) {
+	t.Helper()
+	const limit = 32 << 20
+	body := &oversizedResponse{left: limit + 2}
+	transport := schemeRecorder(func(req *http.Request) *http.Response {
+		if op, _ := OperationIDFromContext(req.Context()); op != operation {
+			t.Errorf("sent %s, want %s", op, operation)
+		}
+		return &http.Response{StatusCode: status, Body: body, ContentLength: -1}
+	})
+	opts := []Option{WithTransport(transport)}
+	if operation == "mintToken" {
+		opts = append(opts, WithCredential(NewAPIKeyCredential("test-key", nil)))
+	}
+	client, err := New("https://example.test", opts...)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = client.ListClusterTypesWithResponse(t.Context(), "us-texas-1", nil)
+	if err == nil || !strings.Contains(err.Error(), operation) || !strings.Contains(err.Error(), "33554432 byte limit") {
+		t.Errorf("response error = %v, want %s and the 33554432 byte limit", err, operation)
+	}
+	if body.left != 1 || !body.closed {
+		t.Errorf("oversize body has %d unread bytes and closed = %v, want 1 and true", body.left, body.closed)
+	}
+}
+
+type oversizedResponse struct {
+	left   int
+	closed bool
+}
+
+func (b *oversizedResponse) Read(p []byte) (int, error) {
+	if b.left == 0 {
+		return 0, io.EOF
+	}
+	n := min(len(p), b.left)
+	clear(p[:n])
+	b.left -= n
+	return n, nil
+}
+
+func (b *oversizedResponse) Close() error {
+	b.closed = true
+	return nil
+}
 
 func TestRedactDiagnosticStaticTokenRegistration(t *testing.T) {
 	freshDiagnosticSecrets(t)
@@ -296,14 +361,32 @@ func TestNew_DefaultTransportCanReachATLS12HTTPSProxy(t *testing.T) {
 	}
 }
 
+func TestNew_DefaultTransportRefusesTLS12CBC(t *testing.T) {
+	server := httptest.NewUnstartedServer(http.NotFoundHandler())
+	server.TLS = &tls.Config{
+		MinVersion: tls.VersionTLS12, MaxVersion: tls.VersionTLS12,
+		CipherSuites: []uint16{tls.TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA},
+	}
+	server.StartTLS()
+	t.Cleanup(server.Close)
+
+	client, err := New(server.URL, WithTimeout(5*time.Second))
+	if err != nil {
+		t.Fatal(err)
+	}
+	trustLoopbackTLS(t, client, server)
+	_, err = client.ListClusterTypesWithResponse(t.Context(), "us-texas-1", nil)
+	if err == nil || !strings.Contains(err.Error(), "tls: handshake failure") {
+		t.Errorf("CBC-only TLS server returned %v, want a handshake failure", err)
+	}
+}
+
 func trustLoopbackTLS(t *testing.T, client *ClientWithResponses, server *httptest.Server) *http.Transport {
 	t.Helper()
-	wire := client.ClientInterface.(*Client)
-	httpClient := wire.Client.(*http.Client)
-	redirects := httpClient.Transport.(*redirectTransport)
-	transport, ok := redirects.base.(*http.Transport)
+	base := clientBaseTransport(t, client)
+	transport, ok := base.(*http.Transport)
 	if !ok {
-		t.Fatalf("default transport = %T, want *http.Transport", redirects.base)
+		t.Fatalf("default transport = %T, want *http.Transport", base)
 	}
 	t.Cleanup(transport.CloseIdleConnections)
 
@@ -316,6 +399,51 @@ func trustLoopbackTLS(t *testing.T, client *ClientWithResponses, server *httptes
 	config.RootCAs.AddCert(server.Certificate())
 	transport.TLSClientConfig = config
 	return transport
+}
+
+func clientBaseTransport(t *testing.T, client *ClientWithResponses) http.RoundTripper {
+	t.Helper()
+	wire := client.ClientInterface.(*Client)
+	httpClient := wire.Client.(*http.Client)
+	redirects := httpClient.Transport.(*redirectTransport)
+	credentials, ok := redirects.base.(*credentialTransport)
+	if !ok {
+		t.Fatalf("redirect transport base = %T, want *credentialTransport", redirects.base)
+	}
+	return credentials.base
+}
+
+func useWrappedDefaultTransport(t *testing.T) {
+	t.Helper()
+	previous := http.DefaultTransport
+	transport := previous.(*http.Transport).Clone()
+	t.Cleanup(transport.CloseIdleConnections)
+	t.Cleanup(func() { http.DefaultTransport = previous })
+	http.DefaultTransport = struct{ http.RoundTripper }{transport}
+}
+
+func TestNewForSDK_WrappedDefaultUsesAEADCipherSuites(t *testing.T) {
+	useWrappedDefaultTransport(t)
+	client, _, err := NewForSDK("https://example.test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	base := clientBaseTransport(t, client)
+	pool, ok := base.(*http.Transport)
+	if !ok || pool.TLSClientConfig == nil {
+		t.Fatalf("SDK transport is %T with no owned TLS config, want a pool with AEAD-only TLS 1.2 cipher suites", base)
+	}
+	want := []uint16{
+		tls.TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256,
+		tls.TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384,
+		tls.TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256,
+		tls.TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256,
+		tls.TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384,
+		tls.TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256,
+	}
+	if got := pool.TLSClientConfig.CipherSuites; !slices.Equal(got, want) {
+		t.Errorf("SDK TLS 1.2 cipher suites = %x, want %x", got, want)
+	}
 }
 
 // The User-Agent goes on the mint as well as the API call, so a server-side
@@ -421,6 +549,26 @@ func TestNew_ValidatesTheEndpoint(t *testing.T) {
 	}
 }
 
+func TestCheckEndpointRefusesControlCharacters(t *testing.T) {
+	t.Parallel()
+
+	for _, endpoint := range []string{
+		"https://api.k0rdent.example/base%00",
+		"https://api.k0rdent.example/base%0a",
+		"https://api.k0rdent.example/base%7f",
+		"https://api.k0rdent.example/base\t",
+	} {
+		u, err := checkEndpoint(endpoint)
+		if err == nil {
+			t.Errorf("checkEndpoint(%q) = %q, want a refusal", endpoint, u)
+			continue
+		}
+		if !strings.Contains(err.Error(), "control character") {
+			t.Errorf("checkEndpoint(%q) error %q doesn't name the control character", endpoint, err)
+		}
+	}
+}
+
 // Go's proxy environment is process-wide and cached. Run the request in a
 // fresh process so HTTP_PROXY is known to come from this test.
 func TestNew_LocalhostTrailingDotBypassesProxy(t *testing.T) {
@@ -497,6 +645,90 @@ func TestNew_LocalhostTrailingDotBypassesProxy(t *testing.T) {
 	}
 	if got := originReads.Load(); got != 1 {
 		t.Errorf("the origin received %d reads, want one", got)
+	}
+}
+
+// Run in a fresh process before Go caches the proxy environment.
+func TestNewForSDK_WrappedDefaultBypassesLoopbackProxy(t *testing.T) {
+	const endpointEnv = "K0RDENT_SDK_LOOPBACK_ENDPOINT"
+	if endpoint := os.Getenv(endpointEnv); endpoint != "" {
+		checkWrappedDefaultLoopbackRequest(t, endpoint)
+		return
+	}
+	origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	t.Cleanup(origin.Close)
+	proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("X-Test-Proxy", "hit")
+		w.WriteHeader(http.StatusBadGateway)
+	}))
+	t.Cleanup(proxy.Close)
+	t.Setenv("HTTP_PROXY", proxy.URL)
+	t.Setenv("NO_PROXY", "")
+	t.Setenv("no_proxy", "")
+	t.Setenv("REQUEST_METHOD", "")
+	t.Setenv(endpointEnv, strings.Replace(origin.URL, "127.0.0.1", "localhost.", 1))
+	cmd := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^TestNewForSDK_WrappedDefaultBypassesLoopbackProxy$")
+	if output, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("isolated loopback request: %v\n%s", err, output)
+	}
+}
+
+func checkWrappedDefaultLoopbackRequest(t *testing.T, endpoint string) {
+	t.Helper()
+	useWrappedDefaultTransport(t)
+	client, _, err := NewForSDK(endpoint)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if pool, ok := clientBaseTransport(t, client).(*http.Transport); ok {
+		t.Cleanup(pool.CloseIdleConnections)
+		dial := pool.DialContext
+		pool.DialContext = func(ctx context.Context, network, address string) (net.Conn, error) {
+			address = strings.Replace(address, "localhost.:", "127.0.0.1:", 1)
+			return dial(ctx, network, address)
+		}
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	resp, err := client.ListClusterTypes(ctx, "us-texas-1", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if resp.Header.Get("X-Test-Proxy") == "hit" {
+		t.Fatal("the proxy fixture received the SDK request for the loopback endpoint")
+	}
+	if resp.StatusCode != http.StatusNoContent {
+		t.Errorf("loopback request returned HTTP %d, want %d from the origin", resp.StatusCode, http.StatusNoContent)
+	}
+}
+
+// The kubeconfig download pool is a clone of the caller's transport, and it
+// sends cluster credentials, so it keeps every loopback spelling the endpoint
+// check accepts off the proxy and leaves other hosts to the caller's proxy.
+func TestCredentialTransport_LoopbackBypassesProxy(t *testing.T) {
+	proxyURL, _ := url.Parse("http://proxy.example:3128")
+	base := &http.Transport{Proxy: http.ProxyURL(proxyURL)}
+	pool := NewCredentialTransport(base).(*credentialTransport).credential
+	for endpoint, want := range map[string]*url.URL{
+		"http://localhost:8443":       nil,
+		"http://localhost.:8443":      nil,
+		"http://LocalHost:8443":       nil,
+		"http://127.0.0.2:8443":       nil,
+		"http://[::1]:8443":           nil,
+		"https://api.k0rdent.example": proxyURL,
+		"http://localhost.example":    proxyURL,
+	} {
+		req, err := http.NewRequest(http.MethodGet, endpoint, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, err := pool.Proxy(req)
+		if err != nil || fmt.Sprint(got) != fmt.Sprint(want) {
+			t.Errorf("proxy for %s = %v (%v), want %v", endpoint, got, err, want)
+		}
 	}
 }
 

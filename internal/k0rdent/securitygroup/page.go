@@ -56,10 +56,7 @@ func ReadPage(ctx context.Context, policy behavior.RetryPolicy, params *k0rdent.
 		return Page{}, err
 	}
 	if message := page.collectionProblem(params, requireComplete); message != "" {
-		failure := k0rdent.NewAPIError(answer.HTTP, answer.Body)
-		failure.Operation = operation
-		failure.Message = message
-		return Page{}, failure
+		return Page{}, k0rdent.NewAPIErrorWithMessage(answer.HTTP, answer.Body, operation, message)
 	}
 	if requireComplete {
 		for _, group := range page.SecurityGroups {
@@ -72,8 +69,7 @@ func ReadPage(ctx context.Context, policy behavior.RetryPolicy, params *k0rdent.
 }
 
 func (p Page) collectionProblem(params *k0rdent.ListSecurityGroupsParams, requireComplete bool) string {
-	explicitOffset := params != nil && (params.Offset != nil || params.Limit != nil) &&
-		params.PageToken == nil && params.PageSize == nil
+	explicitOffset := securityGroupOffsetRequest(params)
 	continuation := params != nil && ((params.Offset != nil && *params.Offset > 0) ||
 		(params.PageToken != nil && *params.PageToken != ""))
 	hasRows := p.TotalCount != nil && *p.TotalCount > 0
@@ -85,4 +81,9 @@ func (p Page) collectionProblem(params *k0rdent.ListSecurityGroupsParams, requir
 	default:
 		return ""
 	}
+}
+
+func securityGroupOffsetRequest(params *k0rdent.ListSecurityGroupsParams) bool {
+	return params != nil && (params.Offset != nil || params.Limit != nil) &&
+		params.PageToken == nil && params.PageSize == nil
 }

@@ -54,7 +54,7 @@ func (r Operations) GetAddressPool(ctx context.Context, region, id string, edits
 	}
 	target := Reference{Region: region, ID: id}
 	if !target.matches(pool) {
-		return nil, behavior.Response{}, poolError(answer, operation, "response identifies a different address pool or region")
+		return nil, behavior.Response{}, k0rdent.NewAPIErrorWithMessage(answer.HTTP, answer.Body, operation, "response identifies a different address pool or region")
 	}
 	return &pool, answer, nil
 }
@@ -75,12 +75,12 @@ func (r Operations) ListAddressPools(ctx context.Context, region string, params 
 		return k0rdent.AddressPoolPage{}, err
 	}
 	if problem := addressPoolPageProblem(page, params); problem != "" {
-		return k0rdent.AddressPoolPage{}, poolError(answer, operation, problem)
+		return k0rdent.AddressPoolPage{}, k0rdent.NewAPIErrorWithMessage(answer.HTTP, answer.Body, operation, problem)
 	}
 	target := Reference{Region: region}
 	for _, pool := range page.AddressPools {
 		if !target.matches(pool) {
-			return k0rdent.AddressPoolPage{}, poolError(answer, operation, "response contains an address pool with a conflicting ID or region")
+			return k0rdent.AddressPoolPage{}, k0rdent.NewAPIErrorWithMessage(answer.HTTP, answer.Body, operation, "response contains an address pool with a conflicting ID or region")
 		}
 	}
 	return page, nil
@@ -110,10 +110,4 @@ func (p Reference) matches(pool k0rdent.AddressPool) bool {
 	}
 	link, known := ParseReference(*pool.SelfLink)
 	return !known || (p.Region == link.Region && (p.ID == "" || p.ID == link.ID))
-}
-
-func poolError(answer behavior.Response, operation, message string) *k0rdent.APIError {
-	failure := k0rdent.NewAPIErrorForOperation(answer.HTTP, answer.Body, operation)
-	failure.Message = message
-	return failure
 }

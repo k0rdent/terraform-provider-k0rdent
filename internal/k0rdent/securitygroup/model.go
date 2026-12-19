@@ -41,10 +41,7 @@ func (g Group) CheckRuleLists(response *http.Response, body []byte, operation st
 	default:
 		return nil
 	}
-	failure := k0rdent.NewAPIError(response, body)
-	failure.Operation = operation
-	failure.Message = "response is missing required array " + missing
-	return failure
+	return k0rdent.NewAPIErrorWithMessage(response, body, operation, "response is missing required array "+missing)
 }
 
 type pageFields k0rdent.SecurityGroupPage
