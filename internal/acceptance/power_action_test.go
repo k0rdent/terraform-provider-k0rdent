@@ -159,3 +159,28 @@ func TestAccPowerAction_FailureShowsOnTheInstance(t *testing.T) {
 		},
 	})
 }
+
+func TestAccPowerAction_UnsupportedHostIsRefusedWithoutRetry(t *testing.T) {
+	fakeOnly(t, "it provisions a host with no power control")
+	t.Parallel()
+	skipUnderOpenTofu(t, openTofuHasNoActions)
+	const group, display = "acc-power-unsupported", "acceptance fake-power-unsupported"
+	base := powerTriggered(group, display)
+	accTest(t, resource.TestCase{
+		TerraformVersionChecks:   actionsVersion,
+		ProtoV6ProviderFactories: protoV6,
+		CheckDestroy:             checkGone(instanceGroupType, instanceGroupPath),
+		Steps: []resource.TestStep{
+			{Config: base},
+			{
+				Config: powerTriggered(group, display, "powerOff"),
+				ExpectError: regexp.MustCompile(
+					`(?s)POWER_ACTION_UNSUPPORTED.*has no power control.*invoking again won't help`),
+			},
+			{
+				Config: base,
+				Check:  checkPowerSent("powerOff", 1),
+			},
+		},
+	})
+}
