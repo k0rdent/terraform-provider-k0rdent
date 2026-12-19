@@ -38,12 +38,12 @@ func DeriveCreateID(scope, region, resourceType, token string) string {
 	return "tf-" + hex.EncodeToString(digest[:8])
 }
 
-// CreateKey identifies a create across runs. Use the token sent in the
-// platform tag for tagged resources. For an untagged resource, leave Token
-// empty and set Derived only if ID came from [DeriveCreateID].
+// CreateKey identifies a create across runs by its ID and the token sent in
+// the platform tag. An ID alone, derived or not, proves nothing: anyone who
+// can create in the scope can create an object under it. A key with no Token
+// owns nothing, so an untagged object has to be imported instead.
 type CreateKey struct {
 	ID, Token string
-	Derived   bool
 }
 
 // CreateIdentity is the observed identity of a platform object. Token is the
@@ -58,12 +58,11 @@ func (k CreateKey) Owns(identity CreateIdentity) bool {
 	return identity.UID != "" && k.MatchesProof(identity)
 }
 
-// MatchesProof compares the lookup ID and proof without checking the UID.
-// Use Owns before adopting. MatchesProof can distinguish a matched proof
+// MatchesProof compares the lookup ID and create token without checking the
+// UID. Use Owns before adopting. MatchesProof can distinguish a matched proof
 // with a missing UID from an ownership mismatch.
 func (k CreateKey) MatchesProof(identity CreateIdentity) bool {
-	return k.ID != "" && identity.ID == k.ID &&
-		(k.Token != "" && identity.Token == k.Token || k.Derived && k.Token == "" && identity.Token == "")
+	return k.ID != "" && identity.ID == k.ID && k.Token != "" && identity.Token == k.Token
 }
 
 // CreateLookup is the result of a read by ID in the create's scope. A lookup
