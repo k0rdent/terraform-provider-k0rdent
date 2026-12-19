@@ -18,9 +18,13 @@ import (
 
 // failingCreate answers the create with body and every read with a failed state.
 func failingCreate(t *testing.T, body map[string]any) *httptest.Server {
+	if body["uid"] == nil {
+		body["uid"] = "00000000-0000-4000-8000-00000000000c"
+	}
 	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		if r.Method == http.MethodPost {
+			body["tags"] = postedTags(t, r)
 			w.WriteHeader(http.StatusCreated)
 		}
 		if err := json.NewEncoder(w).Encode(body); err != nil {
@@ -62,7 +66,7 @@ func TestClusterCreateKeepsScopeWhenTheWaitFails(t *testing.T) {
 		"health": map[string]string{"state": "unknown"},
 	})
 	defer server.Close()
-	r := &clusterResource{meta: testClusterMeta(t, server.URL, time.Minute)}
+	r := withMeta(&clusterResource{}, testClusterMeta(t, server.URL, time.Minute))
 	assertCreateKeepsScope(t, r, map[string]tftypes.Value{
 		"id": str("c1"), "cluster_type": str("/v1/regions/test/compute/cluster-types/test"),
 		"region": str("test"), "project": str("elsewhere"),
@@ -78,7 +82,7 @@ func TestInstanceGroupCreateKeepsScopeWhenTheWaitFails(t *testing.T) {
 		"selfLink": "/v1/regions/test/projects/elsewhere/compute/instance-groups/g1",
 	})
 	defer server.Close()
-	r := &instanceGroupResource{meta: testClusterMeta(t, server.URL, time.Minute)}
+	r := withMeta(&instanceGroupResource{}, testClusterMeta(t, server.URL, time.Minute))
 	pool := tftypes.Object{AttributeTypes: map[string]tftypes.Type{"size": tftypes.Number}}
 	assertCreateKeepsScope(t, r, map[string]tftypes.Value{
 		"id": str("g1"), "cluster_type": str("/v1/regions/test/compute/cluster-types/test"),
@@ -109,7 +113,7 @@ func TestATimedOutClusterCreateRefreshesToWhatWasConfigured(t *testing.T) {
 		"health": map[string]string{"state": "unknown"},
 	})
 	defer server.Close()
-	r := &clusterResource{meta: testClusterMeta(t, server.URL, time.Minute)}
+	r := withMeta(&clusterResource{}, testClusterMeta(t, server.URL, time.Minute))
 	values := clusterValues("/v1/regions/test/compute/cluster-types/test", "", 1, "")
 	values["display_name"] = str("Terraform walkthrough")
 	planRaw, s := testValue(t, r, values)

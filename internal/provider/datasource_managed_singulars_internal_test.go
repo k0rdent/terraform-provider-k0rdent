@@ -11,17 +11,15 @@ import (
 	rschema "github.com/hashicorp/terraform-plugin-framework/resource/schema"
 	"github.com/hashicorp/terraform-plugin-framework/types"
 
-	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent"
+	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent/network"
+	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent/securitygroup"
 )
 
 func TestSubnetDataReadsTagsAndTheStableReason(t *testing.T) {
 	var data subnetDataSourceModel
-	diags := data.fill(decodeInto[k0rdent.Subnet](t, `{"id":"s","uid":"00000000-0000-4000-8000-000000000002",
+	data.fillSubnet(decodeInto[network.Subnet](t, `{"id":"s","uid":"00000000-0000-4000-8000-000000000002",
 		"selfLink":"/s","network":"/n","addressPool":"/p","prefixLength":24,"state":"failed",
 		"stateReason":"INVALID_CONFIGURATION","statusReason":"free text","tags":{"team":"ml"}}`))
-	if diags.HasError() {
-		t.Fatal(diags)
-	}
 	if got := data.StateReason.ValueString(); got != "INVALID_CONFIGURATION" {
 		t.Errorf("state_reason = %q", got)
 	}
@@ -32,9 +30,10 @@ func TestSubnetDataReadsTagsAndTheStableReason(t *testing.T) {
 
 func TestSubnetDataLeavesAbsentTagsNull(t *testing.T) {
 	var data subnetDataSourceModel
-	if diags := data.fill(decodeInto[k0rdent.Subnet](t, `{"id":"s","uid":"00000000-0000-4000-8000-000000000002",
-		"selfLink":"/s","network":"/n","addressPool":"/p","prefixLength":24}`)); diags.HasError() {
-		t.Fatal(diags)
+	data.fillSubnet(decodeInto[network.Subnet](t, `{"id":"s","uid":"00000000-0000-4000-8000-000000000002",
+		"selfLink":"/s","network":"/n","addressPool":"/p","prefixLength":24}`))
+	if data.PrefixLength.ValueInt64() != 24 {
+		t.Errorf("prefix_length = %v, want 24", data.PrefixLength)
 	}
 	if !data.Tags.IsNull() || !data.StateReason.IsNull() {
 		t.Errorf("tags %s, state_reason %s: want both null", data.Tags, data.StateReason)
@@ -43,7 +42,7 @@ func TestSubnetDataLeavesAbsentTagsNull(t *testing.T) {
 
 func TestSecurityGroupDataNamesTheOwningVPC(t *testing.T) {
 	var data securityGroupDataSourceModel
-	data.fill(decodeInto[k0rdent.SecurityGroup](t, `{"id":"vpc-a-6484e673-default","ownerKind":"vpc",
+	data.fillGroup(decodeInto[securitygroup.Group](t, `{"id":"vpc-a-6484e673-default","ownerKind":"vpc",
 		"ownerId":"ad9e7bf7-973b-4063-a309-8f2da3d56046","state":"active","ruleCount":0}`))
 
 	if got := data.OwnerID.ValueString(); got != "ad9e7bf7-973b-4063-a309-8f2da3d56046" {
@@ -51,7 +50,7 @@ func TestSecurityGroupDataNamesTheOwningVPC(t *testing.T) {
 	}
 
 	var tenant securityGroupDataSourceModel
-	tenant.fill(decodeInto[k0rdent.SecurityGroup](t, `{"id":"mine","state":"active","ruleCount":0}`))
+	tenant.fillGroup(decodeInto[securitygroup.Group](t, `{"id":"mine","state":"active","ruleCount":0}`))
 	if !tenant.OwnerKind.IsNull() || !tenant.OwnerID.IsNull() {
 		t.Errorf("owner_kind %s, owner_id %s: want both null on a tenant group", tenant.OwnerKind, tenant.OwnerID)
 	}
@@ -66,9 +65,19 @@ func TestSecurityGroupDataReportsAnIncompatibleRuleType(t *testing.T) {
 	}
 }
 
+func TestSecurityGroupSchemaReportsAnIncompatibleRuleType(t *testing.T) {
+	rules := ruleAttributes()
+	rules["name"] = rschema.Int64Attribute{}
+	var resp datasource.SchemaResponse
+	securityGroupDataSourceSchema(context.Background(), rules, &resp)
+	if !resp.Diagnostics.HasError() || !strings.Contains(diagText(resp.Diagnostics), "Could not describe security group rules") {
+		t.Errorf("diagnostics = %s, want the incompatible rule schema error", diagText(resp.Diagnostics))
+	}
+}
+
 func TestSecurityGroupDataReadsTheRules(t *testing.T) {
 	var data securityGroupDataSourceModel
-	data.fill(decodeInto[k0rdent.SecurityGroup](t, `{"id":"vpc-a-6484e673-default","ownerKind":"vpc",
+	data.fillGroup(decodeInto[securitygroup.Group](t, `{"id":"vpc-a-6484e673-default","ownerKind":"vpc",
 		"ownerId":"e7aff1bc-e01d-4ce2-bf63-2361cc777830","state":"active","ruleCount":3,
 		"rules":{"ingress":[
 			{"name":"intra-vpc-1","protocol":"any","action":"permit","sourcePrefix":"10.0.0.64/26","destinationPrefix":"10.210.0.0/24"},
@@ -98,7 +107,7 @@ func TestSecurityGroupDataReadsTheRules(t *testing.T) {
 
 func TestSecurityGroupDataReadsAnEmptyGroupAsEmptyLists(t *testing.T) {
 	var data securityGroupDataSourceModel
-	data.fill(decodeInto[k0rdent.SecurityGroup](t, `{"id":"vpc-b-a7b5b819-default","ownerKind":"vpc",
+	data.fillGroup(decodeInto[securitygroup.Group](t, `{"id":"vpc-b-a7b5b819-default","ownerKind":"vpc",
 		"state":"active","ruleCount":0,"rules":{"ingress":[],"egress":[]}}`))
 	if data.Ingress == nil || data.Egress == nil || len(data.Ingress)+len(data.Egress) != 0 {
 		t.Errorf("ingress %#v, egress %#v: want two empty, non-nil lists", data.Ingress, data.Egress)

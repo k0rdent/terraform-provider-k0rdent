@@ -95,14 +95,15 @@ resource %q "test" {
 resource %q "taken" {
   id      = %q
   project = %s.test.id
+`+denyIngress+`
 }
 `, securityGroupType, group, projectType))
 	out, ok = c.run("apply", "-auto-approve")
 	if ok {
 		t.Fatalf("the create over the earlier project's group passed:\n%s", out)
 	}
-	mustSay(t, "the create over the group", out, "already exists", "a killed process",
-		"a project deleted and created again with the same id")
+	mustSay(t, "the create over the group", out, "already exists", "A killed process or lost CI runner may have stopped an apply before it saved state.",
+		"A recreated project may also list objects from the previous project.")
 }
 
 // A project and what its configuration puts in it come and go without a
@@ -125,6 +126,7 @@ resource %q "test" {
 resource %q "test" {
   id      = "acc-quiet-group"
   project = %s.test.id
+`+denyIngress+`
 }
 `, projectType, id, accOrg, securityGroupType, projectType))
 	for _, args := range [][]string{{"apply", "-auto-approve"}, {"destroy", "-auto-approve"}} {

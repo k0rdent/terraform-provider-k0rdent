@@ -20,7 +20,7 @@ func TestAccPipeline_KilledUpdate(t *testing.T) { //nolint:paralleltest // real 
 		if noReservations() {
 			startWorkers = 0
 		}
-		pools = p.prepareInterruptedWritePools(startWorkers, targetWorkers)
+		pools = p.pinPipelineWorkerCounts(startWorkers, targetWorkers)
 	}
 	uid := p.createInterruptedWriteFixture(startWorkers)
 	before := p.savedBackendState()

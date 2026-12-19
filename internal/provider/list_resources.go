@@ -1,9 +1,11 @@
 package provider
 
 import (
+	"cmp"
 	"context"
 	"fmt"
-	"sort"
+	"maps"
+	"slices"
 	"strings"
 
 	"github.com/hashicorp/terraform-plugin-framework/diag"
@@ -28,7 +30,6 @@ type listSpec struct {
 	description string
 	attributes  map[string]listschema.Attribute
 	find        func(ctx context.Context, meta *Meta, config listConfig, diags *diag.Diagnostics) []listedObject
-	validate    func(config listConfig, diags *diag.Diagnostics)
 }
 
 type listResource struct {
@@ -36,10 +37,7 @@ type listResource struct {
 	meta *Meta
 }
 
-var (
-	_ list.ListResourceWithConfigure      = (*listResource)(nil)
-	_ list.ListResourceWithValidateConfig = (*listResource)(nil)
-)
+var _ list.ListResourceWithConfigure = (*listResource)(nil)
 
 func (l *listResource) Metadata(_ context.Context, _ resource.MetadataRequest, resp *resource.MetadataResponse) {
 	resp.TypeName = ResourceName(l.spec.suffix)
@@ -50,29 +48,15 @@ func (l *listResource) Configure(_ context.Context, req resource.ConfigureReques
 }
 
 func (l *listResource) ListResourceConfigSchema(_ context.Context, _ list.ListResourceSchemaRequest, resp *list.ListResourceSchemaResponse) {
-	attrs := make(map[string]listschema.Attribute, len(l.spec.attributes))
-	for name, a := range l.spec.attributes {
-		attrs[name] = a
-	}
 	resp.Schema = listschema.Schema{
 		MarkdownDescription: fmt.Sprintf("Finds every `%s` a `terraform query` can adopt, by its identity. With `include_resource = "+
 			"true` or `-generate-config-out`, each result includes the object as an import would read it. "+
 			"The generated configuration uses the same values as a plan after import. Terraform 1.14 and "+
 			"later.\n\n",
 			ResourceName(l.spec.suffix)) + l.spec.description,
-		Attributes: attrs,
+		Attributes: maps.Clone(l.spec.attributes),
 	}
-	documentListSchema(&resp.Schema)
-}
-
-func (l *listResource) ValidateListResourceConfig(_ context.Context, req list.ValidateConfigRequest, resp *list.ValidateConfigResponse) {
-	l.validate(listConfig{config: req.Config}, &resp.Diagnostics)
-}
-
-func (l *listResource) validate(config listConfig, diags *diag.Diagnostics) {
-	if l.spec.validate != nil {
-		l.spec.validate(config, diags)
-	}
+	documentListSchema(&resp.Schema, &resp.Diagnostics)
 }
 
 func (l *listResource) List(ctx context.Context, req list.ListRequest, stream *list.ListResultsStream) {
@@ -81,13 +65,7 @@ func (l *listResource) List(ctx context.Context, req list.ListRequest, stream *l
 		stream.Results = list.ListResultsStreamDiagnostics(diags)
 		return
 	}
-	config := listConfig{config: req.Config}
-	l.validate(config, &diags)
-	if diags.HasError() {
-		stream.Results = list.ListResultsStreamDiagnostics(diags)
-		return
-	}
-	found := l.spec.find(ctx, l.meta, config, &diags)
+	found := l.spec.find(ctx, l.meta, listConfig{config: req.Config}, &diags)
 	if diags.HasError() {
 		stream.Results = list.ListResultsStreamDiagnostics(diags)
 		return
@@ -200,7 +178,7 @@ func (l *listResource) importAndRead(ctx context.Context, req list.ListRequest, 
 		State:    tfsdk.State{Raw: imported.State.Raw.Copy(), Schema: imported.State.Schema},
 		Identity: copyIdentity(imported.Identity),
 	}
-	r.Read(ctx, resource.ReadRequest{
+	r.Read(context.WithValue(ctx, listImportKey{}, true), resource.ReadRequest{
 		State:    imported.State,
 		Identity: copyIdentity(imported.Identity),
 	}, &read)
@@ -223,11 +201,11 @@ func sortListed(found []listedObject) {
 		}
 		return strings.Join(parts, "/")
 	}
-	sort.SliceStable(found, func(i, j int) bool {
-		if found[i].display != found[j].display {
-			return found[i].display < found[j].display
+	slices.SortStableFunc(found, func(a, b listedObject) int {
+		if byDisplay := cmp.Compare(a.display, b.display); byDisplay != 0 {
+			return byDisplay
 		}
-		return key(found[i]) < key(found[j])
+		return cmp.Compare(key(a), key(b))
 	})
 }
 
@@ -260,22 +238,6 @@ func (c listConfig) flag(name string, diags *diag.Diagnostics) bool {
 	return v.ValueBool()
 }
 
-func listRegionAttribute() listschema.StringAttribute {
-	return listschema.StringAttribute{
-		Optional:            true,
-		MarkdownDescription: "Region to search. Defaults to the provider's `region`.",
-		Validators:          []validator.String{urlSafeIdentifier},
-	}
-}
-
-func listProjectAttribute() listschema.StringAttribute {
-	return listschema.StringAttribute{
-		Optional:            true,
-		MarkdownDescription: "Project to search. Defaults to the provider's `project`.",
-		Validators:          []validator.String{urlSafeIdentifier},
-	}
-}
-
 func listPlatformOwnedAttribute(what, marker string) listschema.BoolAttribute {
 	return listschema.BoolAttribute{
 		Optional: true,
@@ -287,12 +249,18 @@ func listPlatformOwnedAttribute(what, marker string) listschema.BoolAttribute {
 
 func scopedAttributes(extra map[string]listschema.Attribute) map[string]listschema.Attribute {
 	attrs := map[string]listschema.Attribute{
-		nameRegion:  listRegionAttribute(),
-		nameProject: listProjectAttribute(),
+		nameRegion: listschema.StringAttribute{
+			Optional:            true,
+			MarkdownDescription: "Region to search. Defaults to the provider's `region`.",
+			Validators:          []validator.String{urlSafeIdentifier},
+		},
+		nameProject: listschema.StringAttribute{
+			Optional:            true,
+			MarkdownDescription: "Project to search. Defaults to the provider's `project`.",
+			Validators:          []validator.String{urlSafeIdentifier},
+		},
 	}
-	for name, a := range extra {
-		attrs[name] = a
-	}
+	maps.Copy(attrs, extra)
 	return attrs
 }
 

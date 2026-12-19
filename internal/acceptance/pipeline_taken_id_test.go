@@ -14,7 +14,15 @@ func TestAccPipeline_TakenIDSecondState(t *testing.T) { //nolint:paralleltest //
 	}
 	owner := newPipelineRun(t, "taken-id", false)
 	defer owner.verifyBackend()
+	if realAPI {
+		// The API checks quota before it checks the cluster ID. Leave room for
+		// the duplicate request to reach the ID check while the owner is active.
+		owner.pinPipelineWorkerCounts(0, 0)
+	}
 	uid := owner.create(true)
+	if realAPI && owner.timing.cluster.nodesIn(accWorkerPool) > 0 {
+		t.Fatal("the duplicate-ID fixture needs an active cluster with zero workers")
+	}
 	before := owner.savedBackendState()
 
 	other := owner.newDirectory()
@@ -34,7 +42,7 @@ func TestAccPipeline_TakenIDSecondState(t *testing.T) { //nolint:paralleltest //
 	out := other.expect(0, "plan", "-input=false", "-out=taken.tfplan")
 	other.requireActions("second state", other.readSavedPlan("taken"), "create")
 	mustSay(t, "second state's plan", out, "1 to add, 0 to change, 0 to destroy",
-		"applying this plan replaces it if this state holds it", "If this state doesn't hold it",
+		"Replacement can destroy the held object", "If this state doesn't hold it",
 		`the create fails with "already exists" and nothing is deleted`)
 	other.requireNoWrites(start, "second state's plan")
 

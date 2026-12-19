@@ -125,7 +125,7 @@ func TestWholeWebhookDiagnosticHidesTheSecret(t *testing.T) {
 			if tc.wantSummary != "" {
 				what = apiCall("create " + webhookTestSecret + " using " + webhookTestSecret)
 			}
-			addAPIErrorHiding(&diags, secret, what, resp, body, tc.err)
+			addDiagnosticsHiding(&diags, secret, apiErrorDiagnostics(what, resp, body, tc.err))
 			assertWholeDiagnosticRedaction(t, diags, secret, tc.wantSummary, tc.wantDetail)
 		})
 	}
@@ -157,7 +157,7 @@ func TestEveryWebhookErrorPathHidesControlBearingSecrets(t *testing.T) {
 					err = fmt.Errorf("token: %s: %w", message, k0rdent.ErrTokenMint)
 				}
 				var diags diag.Diagnostics
-				addAPIErrorHiding(&diags, secret, "test the webhook", resp, body, err)
+				addDiagnosticsHiding(&diags, secret, apiErrorDiagnostics("test the webhook", resp, body, err))
 				assertWholeDiagnosticRedaction(t, diags, secret, "", "[REDACTED]")
 			})
 		}
@@ -172,10 +172,12 @@ type diagnosticErrorHelperCase struct {
 
 func TestDiagnosticErrorHelpersDoNotEscapeBeforeRedaction(t *testing.T) {
 	outputCalls := 0
-	for _, tc := range diagnosticErrorHelperCases(t, "apierr.go") {
-		t.Run(tc.name, func(t *testing.T) {
-			outputCalls += checkDiagnosticErrorHelperCase(t, tc)
-		})
+	for _, file := range []string{"apierr.go", "apierr_detail.go", "apierr_quota.go", "apierr_request_ids.go", "apierr_wait.go", "token_mint_error.go"} {
+		for _, tc := range diagnosticErrorHelperCases(t, file) {
+			t.Run(tc.name, func(t *testing.T) {
+				outputCalls += checkDiagnosticErrorHelperCase(t, tc)
+			})
+		}
 	}
 	if outputCalls == 0 {
 		t.Error("addDiagnosticHiding does not escape the redacted diagnostic")
@@ -296,7 +298,7 @@ func TestTransportErrorRedactionPreservesProviderWording(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var diags diag.Diagnostics
-			addAPIErrorHiding(&diags, webhookTestSecret, "test the transport", nil, nil, tc.err)
+			addDiagnosticsHiding(&diags, webhookTestSecret, apiErrorDiagnostics("test the transport", nil, nil, tc.err))
 			if len(diags) != 1 || !diags.HasError() {
 				t.Fatalf("transport diagnostics = %q, want one error", diagText(diags))
 			}
@@ -309,8 +311,16 @@ func TestTransportErrorRedactionPreservesProviderWording(t *testing.T) {
 	}
 }
 
+func writeHeldSubscription(w http.ResponseWriter) {
+	writeJSON(w, map[string]any{"subscriptions": []any{map[string]any{"id": testSubscriptionID, "url": "https://hooks.example.test/x", "event_types": []string{}, "secret_version": 1}}})
+}
+
 func mismatchWebhookIdentity(requestID string) http.HandlerFunc {
-	return func(w http.ResponseWriter, _ *http.Request) {
+	return func(w http.ResponseWriter, req *http.Request) {
+		if req.Method == http.MethodGet {
+			writeHeldSubscription(w)
+			return
+		}
 		w.Header().Set("Content-Type", "application/json")
 		w.Header().Set("X-Request-Id", requestID)
 		writeJSON(w, map[string]any{"id": "11111111-1111-1111-1111-111111111111", "secret_version": 2})
@@ -348,13 +358,21 @@ func runWebhookRedactionCase(t *testing.T, c webhookRedactionCase, secret string
 	freshProviderDiagnosticSecrets(t)
 	var writes atomic.Int32
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Method == http.MethodPost {
+		switch r.Method {
+		case http.MethodPost:
 			writes.Add(1)
+		case http.MethodGet:
+			if strings.Contains(c.summary, "rotate") {
+				writeHeldSubscription(w)
+				return
+			}
+			writeJSON(w, map[string]any{"subscriptions": []any{}})
+			return
 		}
 		c.serve(w, r)
 	}))
 	defer server.Close()
-	r := &webhookSubscriptionResource{meta: testClusterMeta(t, server.URL, time.Minute)}
+	r := withMeta(&webhookSubscriptionResource{}, testClusterMeta(t, server.URL, time.Minute))
 	raw, s := testValue(t, r, map[string]tftypes.Value{
 		"url": str("https://hooks.example.test/x"), "secret_wo_version": num(2), "secret_wo": str(secret),
 	})
@@ -389,7 +407,7 @@ func TestWebhookUpdateRegistersSecretWithoutRotation(t *testing.T) {
 	const secret = "webhook-update-without-rotation-0123456789"
 	server := httptest.NewServer(refuseWebhook("secret " + secret + " rejected"))
 	t.Cleanup(server.Close)
-	r := &webhookSubscriptionResource{meta: testClusterMeta(t, server.URL, time.Minute)}
+	r := withMeta(&webhookSubscriptionResource{}, testClusterMeta(t, server.URL, time.Minute))
 	raw, s := testValue(t, r, map[string]tftypes.Value{
 		"url": str("https://hooks.example.test/x"), "secret_wo_version": num(1), "secret_wo": str(secret),
 	})

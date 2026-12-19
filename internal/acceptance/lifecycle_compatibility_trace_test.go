@@ -58,7 +58,7 @@ func TestPlanTokenAuditDecodesPrivateResourceChanges(t *testing.T) {
 	t.Setenv(realConfirm, "example.invalid")
 	for _, field := range []string{"resource_changes", "resource_drift", "deferred_changes"} {
 		t.Run(field, func(t *testing.T) {
-			cmd := exec.Command(os.Args[0], "-test.run=^TestPlanTokenAuditDecodesPrivateResourceChanges$") //nolint:gosec // this test's own binary
+			cmd := exec.Command(os.Args[0], "-test.run=^TestPlanTokenAuditDecodesPrivateResourceChanges$")
 			cmd.Env = append(environWithout("TF_ACC"), helper+"="+field)
 			out, err := cmd.CombinedOutput()
 			if err == nil {
@@ -115,7 +115,7 @@ func traceLegacyToken(tr *lifecycleTrace) {
 	tr.writeState()
 	tr.expect(0, "apply", "-refresh-only", "-auto-approve")
 	assertClusterInstance(tr.t, tr.c, uid, "active", false)
-	pushLegacyClusterState(tr.t, tr.c, "cluster_create")
+	pushLegacyClusterState(tr.t, tr.c, "cluster_create", "ownership_digests")
 	tr.note("older Terraform row with a private UID and no create record")
 	tr.writeState()
 

@@ -51,12 +51,8 @@ func TestKubeconfigMetadataSelection(t *testing.T) {
 	if chosen, active := items[1:3].Preferred(); active || chosen.Id == nil || *chosen.Id != "unreported" {
 		t.Fatalf("fallback selection = %+v, active = %t", chosen, active)
 	}
-	if got := items.FirstFailureReason(); got != "first issuance failed" {
-		t.Fatalf("failure reason = %q", got)
-	}
-
 	var empty kubeconfig.MetadataList
-	if chosen, active := empty.Preferred(); active || chosen.Id != nil || empty.FirstFailureReason() != "" {
+	if chosen, active := empty.Preferred(); active || chosen.Id != nil {
 		t.Fatalf("empty list selection = %+v, active = %t", chosen, active)
 	}
 }

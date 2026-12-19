@@ -1,0 +1,161 @@
+package provider
+
+import (
+	"context"
+	"net/http"
+
+	"github.com/hashicorp/terraform-plugin-framework/diag"
+
+	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent"
+	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent/behavior"
+	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent/cluster"
+)
+
+func (u *clusterUpdate) metadataPatch(ctx context.Context) (metadataFields, bool, diag.Diagnostics) {
+	plan := u.plan.metadata()
+	if !u.hasSavedPlanBase() {
+		return plan.patch(ctx, u.state.metadata())
+	}
+	prior := u.prior.metadata()
+	md, changed, diags := plan.patch(ctx, prior)
+	// The refreshed cluster supplies evidence for the write permit. The
+	// saved plan and its prior state determine which fields to send.
+	if plan.DisplayName.Equal(prior.DisplayName) {
+		md.DisplayName = nil
+	}
+	if plan.Description.Equal(prior.Description) {
+		md.Description = nil
+	}
+	if sameTags(plan.sent(), prior.sent()) {
+		md.Tags = nil
+	}
+	return md, changed, diags
+}
+
+func (u *clusterUpdate) writeMetadata(ctx context.Context, md metadataFields) bool {
+	if !u.metadataChanged {
+		return true
+	}
+	tags, ok := u.metadataTags(ctx, md.Tags)
+	if !ok {
+		return false
+	}
+	md.Tags = tags
+	confirmedUnclaimed := !u.unconfirmed && u.claim == nil
+	u.metadataOnly = confirmedUnclaimed && !u.retag && u.claimReceipt == "" && onlyProviderSettingsChanged(u.plan, u.prior)
+	ctx = context.WithValue(ctx, clusterMetadataPatchKey{}, md)
+	updated, sent := u.patch(ctx, "update the cluster", "metadata update", k0rdent.ClusterUpdateRequest{
+		DisplayName: md.DisplayName,
+		Description: md.Description,
+		Tags:        md.Tags,
+	})
+	if sent {
+		if p := watchedPin(ctx); p != nil {
+			if u.claim != nil {
+				p.proof.Receipt = receiptDigest(u.claimReceipt)
+			}
+			if u.retag {
+				p.proof.Token = receiptDigest(u.token)
+			}
+		}
+	}
+	u.metadataOnly = u.metadataOnly && updated != nil
+	u.leftFailed = u.state.State.ValueString() == string(k0rdent.ClusterStateFailed) &&
+		updated != nil && updated.State != nil &&
+		*updated.State == k0rdent.ClusterStateFailed
+	return sent
+}
+
+func (u *clusterUpdate) metadataTags(ctx context.Context, tags *map[string]string) (*map[string]string, bool) {
+	token := u.remoteToken
+	if u.retag {
+		token = u.token
+	}
+	switch {
+	case u.retag || u.claimReceipt != "":
+		var ok bool
+		if tags, ok = u.tagsToRetag(ctx, tags); !ok {
+			return nil, false
+		}
+		tags = keepCreateToken(tags, token)
+	case tags != nil:
+		tags = keepCreateToken(tags, u.remoteToken)
+	}
+	receipt := u.state.ownershipReceipt
+	if u.claimReceipt != "" {
+		receipt = u.claimReceipt
+	}
+	if tags != nil && receipt != "" {
+		tags = withOwnershipReceipt(tags, receipt)
+	}
+	return tags, true
+}
+
+func (u *clusterUpdate) tagsToRetag(ctx context.Context, tags *map[string]string) (*map[string]string, bool) {
+	if tags != nil {
+		return tags, true
+	}
+	sent, diags := optionalStringMap(ctx, u.state.metadata().sent())
+	if u.resp.Diagnostics.Append(diags...); u.resp.Diagnostics.HasError() {
+		return nil, false
+	}
+	if sent == nil {
+		sent = &map[string]string{}
+	}
+	return sent, true
+}
+
+func (u *clusterUpdate) writeSecurityGroups(ctx context.Context) bool {
+	// A PATCH of its own: the platform answers 422 to `securityGroups` sent with any other field.
+	if !securityGroupsChanged(u.plan, u.state) {
+		return true
+	}
+	if !u.confirm(ctx) {
+		return false
+	}
+	u.queued = true
+	groups, diags := optionalStringList(ctx, u.plan.SecurityGroups)
+	if u.resp.Diagnostics.Append(diags...); u.resp.Diagnostics.HasError() {
+		return false
+	}
+	if _, sent := u.patch(ctx, "change the cluster's security groups", "security group update",
+		k0rdent.ClusterUpdateRequest{SecurityGroups: groups}); !sent {
+		return false
+	}
+	if err := u.r.waitForCluster(ctx, u.h, "the cluster to apply its security groups", u.afterWrites(u.updateReader("security group poll"))); err != nil {
+		addClusterWaitError(&u.resp.Diagnostics, "The cluster did not settle after its security groups changed",
+			changeKeepsRunning, err)
+	}
+	return !u.resp.Diagnostics.HasError()
+}
+
+// patch sends one cluster PATCH. The answer is a decoded 200 cluster or a decoded 202 queued workflow.
+func (u *clusterUpdate) patch(ctx context.Context, what apiCall, sent string, body k0rdent.ClusterUpdateRequest) (*cluster.Observation, bool) {
+	updated, httpResp, respBody, err := sdkResult(managedWrite(ctx, func(ctx context.Context) (behavior.Result[cluster.Observation], error) {
+		return u.r.meta.clusterScope().Client.UpdateCluster(ctx, u.h.target.region, u.h.target.project, u.h.id, body)
+	}))
+	if updated == nil {
+		addAPIError(&u.resp.Diagnostics, what, httpResp, respBody, err)
+		return nil, false
+	}
+	noteSent(ctx, sent)
+	if statusOf(httpResp) == http.StatusAccepted {
+		return nil, true
+	}
+	return updated, true
+}
+
+func (u *clusterUpdate) writeStorage(ctx context.Context) bool {
+	if !storageRaised(u.plan, u.state) {
+		return true
+	}
+	if !u.confirm(ctx) {
+		return false
+	}
+	u.queued = true
+	wait := func(ctx context.Context) error {
+		return u.r.waitForCluster(ctx, u.h, "the cluster to settle before raising its storage ceiling", u.updateReader("storage poll"))
+	}
+	u.resp.Diagnostics.Append(u.r.raiseStorage(ctx, u.h, u.plan.StorageCeilingGiB, wait)...)
+	return !u.resp.Diagnostics.HasError()
+}

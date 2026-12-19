@@ -3,13 +3,13 @@
 page_title: "k0rdent_service_account_credentials Data Source - k0rdent"
 subcategory: ""
 description: |-
-  The credentials of one service account, or of every account in an organization, with when each expires.
+  The credentials of one service account, or of accounts at organization and project scopes, with when each expires. When discovering accounts, folder accounts require an explicit folder ID through scope = "folder" and scope_id. A known service_account_id reads that account directly, without scope discovery.
   Use it to warn before a pipeline's credential lapses. The provider reads credentials and doesn't issue them: the platform refuses that to a client_credentials login.
 ---
 
 # k0rdent_service_account_credentials (Data Source)
 
-The credentials of one service account, or of every account in an organization, with when each expires.
+The credentials of one service account, or of accounts at organization and project scopes, with when each expires. When discovering accounts, folder accounts require an explicit folder ID through `scope = "folder"` and `scope_id`. A known `service_account_id` reads that account directly, without scope discovery.
 
 Use it to warn before a pipeline's credential lapses. The provider reads credentials and doesn't issue them: the platform refuses that to a `client_credentials` login.
 

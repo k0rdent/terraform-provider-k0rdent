@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"os"
+	"strings"
 	"testing"
 	"time"
 
@@ -13,21 +15,21 @@ import (
 
 // Pin the checked snapshot so a newly published catalog version cannot change
 // the hardware footprint between validation and create.
-func (p *pipelineRun) prepareInterruptedWritePools(start, target int) map[string]map[string]int {
+func (p *pipelineRun) pinPipelineWorkerCounts(start, target int) map[string]map[string]int {
 	p.t.Helper()
 	ctx, cancel := context.WithTimeout(p.t.Context(), 45*time.Second)
 	defer cancel()
 	_, body := p.api(ctx, http.MethodGet, clusterTypeRef, nil, http.StatusOK)
 	var template k0rdent.ClusterType
 	if err := json.Unmarshal(body, &template); err != nil {
-		p.t.Fatalf("reading the interrupted-write cluster type: %v", err)
+		p.t.Fatalf("reading the pipeline cluster type: %v", err)
 	}
 	if template.VersionId == nil || template.Status != k0rdent.ClusterTypeVersionStatusAvailable {
-		p.t.Fatalf("interrupted-write cluster type %s needs an available pinned version", clusterTypeRef)
+		p.t.Fatalf("pipeline cluster type %s needs an available pinned version", clusterTypeRef)
 	}
 	pools, err := interruptedWritePools(template, accWorkerPool, start, target, !noReservations())
 	if err != nil {
-		p.t.Fatalf("interrupted-write cluster type %s: %v", clusterTypeRef, err)
+		p.t.Fatalf("pipeline cluster type %s: %v", clusterTypeRef, err)
 	}
 	p.addEnv("TF_VAR_cluster_type", clusterTypeRef+"/versions/"+template.VersionId.String())
 	p.setInterruptedWritePools(pools)
@@ -110,6 +112,19 @@ func (p *pipelineRun) createInterruptedWriteFixture(workers int) string {
 	return row.UID
 }
 
+func TestInterruptedWriteCatalogGuardCoverage(t *testing.T) {
+	t.Parallel()
+	source, err := os.ReadFile("pipeline_interrupted_write_test.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{"{\"hardware hosted control plane\"", "{\"worker minimum above start\"", "{\"worker maximum below target\""} {
+		if !strings.Contains(string(source), want) {
+			t.Errorf("interrupted-write catalog coverage lacks %q", want)
+		}
+	}
+}
+
 func TestInterruptedWritePoolsRespectHostCap(t *testing.T) {
 	t.Parallel()
 	worker := k0rdent.ClusterTypeNodePool{Id: "workers", Role: k0rdent.NodePoolRoleWorker}
@@ -121,17 +136,34 @@ func TestInterruptedWritePoolsRespectHostCap(t *testing.T) {
 		pools         []k0rdent.ClusterTypeNodePool
 		start, target int
 		wantError     bool
+		edit          func(*k0rdent.ClusterType)
 	}{
-		{"kind grows from zero", false, 3, []k0rdent.ClusterTypeNodePool{worker}, 0, 2, false},
-		{"hardware one control and two workers", true, 1, []k0rdent.ClusterTypeNodePool{worker, control}, 1, 2, false},
-		{"hardware replica count exceeds cap", true, 3, []k0rdent.ClusterTypeNodePool{worker, control}, 1, 2, true},
-		{"hardware worker count exceeds cap", true, 1, []k0rdent.ClusterTypeNodePool{worker, control}, 1, 3, true},
-		{"hardware catalog without explicit control pool", true, 1, []k0rdent.ClusterTypeNodePool{worker}, 1, 2, true},
+		{"kind grows from zero", false, 3, []k0rdent.ClusterTypeNodePool{worker}, 0, 2, false, nil},
+		{"hardware duplicate ID needs one host per attempt", true, 1, []k0rdent.ClusterTypeNodePool{worker, control}, 0, 0, false, nil},
+		{"hardware one control and two workers", true, 1, []k0rdent.ClusterTypeNodePool{worker, control}, 1, 2, false, nil},
+		{"hardware replica count exceeds cap", true, 3, []k0rdent.ClusterTypeNodePool{worker, control}, 1, 2, true, nil},
+		{"hardware worker count exceeds cap", true, 1, []k0rdent.ClusterTypeNodePool{worker, control}, 1, 3, true, nil},
+		{"hardware catalog without explicit control pool", true, 1, []k0rdent.ClusterTypeNodePool{worker}, 1, 2, true, nil},
+		{"hardware hosted control plane", true, 1, []k0rdent.ClusterTypeNodePool{worker, control}, 1, 2, true,
+			func(template *k0rdent.ClusterType) { template.K8s.ControlPlane.Type = k0rdent.ControlPlaneTypeHcp }},
+		{"worker minimum above start", false, 3, []k0rdent.ClusterTypeNodePool{worker}, 0, 2, true,
+			func(template *k0rdent.ClusterType) {
+				minimum := int32(1)
+				template.NodePools[0].NodeCountMin = &minimum
+			}},
+		{"worker maximum below target", false, 3, []k0rdent.ClusterTypeNodePool{worker}, 0, 2, true,
+			func(template *k0rdent.ClusterType) {
+				maximum := int32(1)
+				template.NodePools[0].NodeCountMax = &maximum
+			}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			template := k0rdent.ClusterType{K8s: &k0rdent.ClusterTypeK8s{}, NodePools: tc.pools}
 			template.K8s.ControlPlane.Type = k0rdent.ControlPlaneTypeStandalone
 			template.K8s.ControlPlane.Replicas = tc.replicas
+			if tc.edit != nil {
+				tc.edit(&template)
+			}
 			pools, err := interruptedWritePools(template, worker.Id, tc.start, tc.target, tc.hardware)
 			if (err != nil) != tc.wantError {
 				t.Fatalf("pool validation error = %v, want error %t", err, tc.wantError)

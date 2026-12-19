@@ -17,6 +17,9 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/tfsdk"
 	"github.com/hashicorp/terraform-plugin-framework/types"
 	"github.com/hashicorp/terraform-plugin-go/tftypes"
+
+	"github.com/k0rdent/terraform-provider-k0rdent/internal/provider/schemawalk"
+	"github.com/k0rdent/terraform-provider-k0rdent/internal/tools/schemadocs"
 )
 
 // planPair is prior state and a plan for one resource, built from its own
@@ -268,7 +271,12 @@ func TestRuleCountFollowsTheRules(t *testing.T) {
 			prior, group(tftypes.NewValue(in2.Type(), tftypes.UnknownValue), eg1, unknownNumber, "before"), nil},
 		{"a count the platform never reported stays unknown when the rules change",
 			group(in2, eg1, tftypes.NewValue(tftypes.Number, nil), "before"), group(ruleList(t, r, "ingress", 3), eg1, unknownNumber, "before"), nil},
-		{"a create is left alone", nil, group(in2, eg1, unknownNumber, "before"), nil},
+		{"a create counts both lists", nil, group(in2, eg1, unknownNumber, "before"), ptr(int64(3))},
+		{"an empty create has zero rules", nil, group(ruleList(t, r, "ingress", 0), ruleList(t, r, "egress", 0), unknownNumber, "before"), ptr(int64(0))},
+		{"a create with unknown ingress stays unknown", nil,
+			group(tftypes.NewValue(in2.Type(), tftypes.UnknownValue), eg1, unknownNumber, "before"), nil},
+		{"a create with unknown egress stays unknown", nil,
+			group(in2, tftypes.NewValue(eg1.Type(), tftypes.UnknownValue), unknownNumber, "before"), nil},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			got := keepInt64(t, ruleCount{}, pairOf(t, r, tc.prior, tc.planned), "rule_count")
@@ -508,16 +516,14 @@ func TestSettledRead(t *testing.T) {
 	run := func(planned types.String, reads []read, waitErr error) (string, int, error) {
 		at, waits := 0, 0
 		got, _, _, err := settledRead(context.Background(), planned, networkStates.settle,
-			func(context.Context) (read, bool, diag.Diagnostics) {
+			func(context.Context) (read, types.String, bool, diag.Diagnostics) {
 				r := reads[min(at, len(reads)-1)]
 				at++
-				return r, r.found, nil
-			},
-			func(r read) types.String {
-				if r.state == "" {
-					return types.StringNull()
+				state := types.StringNull()
+				if r.state != "" {
+					state = types.StringValue(r.state)
 				}
-				return types.StringValue(r.state)
+				return r, state, r.found, nil
 			},
 			func(context.Context) error { waits++; return waitErr })
 		return got.state, waits, err
@@ -550,13 +556,14 @@ func TestSettledRead(t *testing.T) {
 // fails TestEveryComputedAttributeIsPlanned until it's decided and listed,
 // so none is left to show "known after apply" on every update by default.
 var computedDecisions = map[string]string{
-	"region":       "modifyScopePlan in ModifyPlan, or planRegion on a project",
-	"project":      "modifyScopePlan in ModifyPlan",
-	"tags_all":     "planTagsAll, or planTagsAllAtCreation, in ModifyPlan",
-	"state":        "planSettledState in ModifyPlan",
-	"description":  "planAdoptedCluster or planUnconfiguredClusterMetadata in ModifyPlan",
-	"display_name": "planAdoptedCluster or planUnconfiguredClusterMetadata in ModifyPlan",
-	"tags":         "planAdoptedCluster or planUnconfiguredClusterMetadata in ModifyPlan",
+	"region":                "modifyScopePlan in ModifyPlan, or planRegion on a project",
+	"create_receipt_digest": "planClusterReceipt in ModifyPlan preserves the digest until a pending rotation",
+	"project":               "modifyScopePlan in ModifyPlan",
+	"tags_all":              "planTagsAll, or planTagsAllAtCreation, in ModifyPlan",
+	"state":                 "planSettledState in ModifyPlan",
+	"description":           "planAdoptedCluster or planUnconfiguredClusterMetadata in ModifyPlan",
+	"display_name":          "planAdoptedCluster or planUnconfiguredClusterMetadata in ModifyPlan",
+	"tags":                  "planAdoptedCluster or planUnconfiguredClusterMetadata in ModifyPlan",
 }
 
 // The kinds whose `state` is planned in ModifyPlan, as computedDecisions says.
@@ -567,13 +574,13 @@ var settledStateKinds = []string{
 
 func TestEveryComputedAttributeIsPlanned(t *testing.T) {
 	ctx := context.Background()
-	for _, s := range docSurfaces(ctx) {
-		if s.kind != "resource" {
+	for _, s := range schemadocs.Surfaces(ctx, New("docs")()) {
+		if s.Kind != "resource" {
 			continue
 		}
-		kind := strings.TrimPrefix(s.name, ResourcePrefix())
-		checkComputedPlanModifiers(t, s.name, kind, s.attributes, "")
-		checkComputedPlanModifiers(t, s.name, kind, s.blocks, "")
+		kind := strings.TrimPrefix(s.Name, ResourcePrefix())
+		checkComputedPlanModifiers(t, s.Name, kind, s.Attributes, "")
+		checkComputedPlanModifiers(t, s.Name, kind, s.Blocks, "")
 	}
 }
 
@@ -583,7 +590,7 @@ func checkComputedPlanModifiers(t *testing.T, resourceName, kind string, m refle
 		return
 	}
 	for _, k := range m.MapKeys() {
-		v := concrete(m.MapIndex(k))
+		v := schemawalk.Concrete(m.MapIndex(k))
 		if !v.IsValid() {
 			continue
 		}
@@ -596,7 +603,7 @@ func checkComputedPlanModifiers(t *testing.T, resourceName, kind string, m refle
 		if computed {
 			continue
 		}
-		for _, nested := range nestedMaps(v) {
+		for _, nested := range schemawalk.NestedMaps(v) {
 			checkComputedPlanModifiers(t, resourceName, kind, nested, name+".")
 		}
 	}

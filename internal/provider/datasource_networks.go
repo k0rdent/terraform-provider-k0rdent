@@ -141,7 +141,7 @@ func (d *networksDataSource) Schema(_ context.Context, _ datasource.SchemaReques
 			},
 		},
 	}
-	documentDataSourceSchema(&resp.Schema)
+	documentDataSourceSchema(&resp.Schema, &resp.Diagnostics)
 }
 
 func (d *networksDataSource) Configure(_ context.Context, req datasource.ConfigureRequest, resp *datasource.ConfigureResponse) {
@@ -256,7 +256,7 @@ func (d *subnetsDataSource) Schema(_ context.Context, _ datasource.SchemaRequest
 			},
 		},
 	}
-	documentDataSourceSchema(&resp.Schema)
+	documentDataSourceSchema(&resp.Schema, &resp.Diagnostics)
 }
 
 func (d *subnetsDataSource) Configure(_ context.Context, req datasource.ConfigureRequest, resp *datasource.ConfigureResponse) {

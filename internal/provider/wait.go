@@ -8,6 +8,9 @@ import (
 	"time"
 
 	"github.com/hashicorp/terraform-plugin-framework/diag"
+
+	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent"
+	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent/behavior"
 )
 
 func (c waitConfig) long() time.Duration {
@@ -26,6 +29,16 @@ type provisionalFailure struct {
 func (p provisionalFailure) Error() string { return p.err.Error() }
 func (p provisionalFailure) Unwrap() error { return p.err }
 
+type forbiddenAtDeadline struct {
+	answer *k0rdent.APIError
+	held   time.Duration
+}
+
+func (e forbiddenAtDeadline) Error() string {
+	return fmt.Sprintf("reads were blocked for %s by %s before the wait stopped at the operation deadline",
+		e.held.Round(time.Millisecond), e.answer)
+}
+
 var errWaitTimeout = errors.New("timed out waiting for the operation to settle")
 
 var errWaitInterrupted = errors.New("interrupted while waiting for the operation to settle")
@@ -37,13 +50,27 @@ type stoppedWaiting struct {
 	last        string
 	raise       string
 	failing     error
+	// answered reports a read that answered during the wait. A wait stopped
+	// before one did knows only what came before it, such as the create's
+	// own answer.
+	answered bool
+	// reserved reports a wait that stopped before its timeout to keep the
+	// reserve a kept cluster create reads in. See keptFillReserve.
+	reserved bool
 }
+
+// keptReserveRule says how much earlier than `timeouts.create` a kept
+// cluster create's wait stops.
+const keptReserveRule = "a tenth of the time left when the wait began, at most 10 seconds"
 
 func (e stoppedWaiting) Error() string {
 	var b strings.Builder
 	if e.interrupted {
 		fmt.Fprintf(&b, "%s: the run was interrupted after %s waiting for %s",
 			errWaitInterrupted, e.waited.Round(time.Second), e.what)
+	} else if e.reserved {
+		fmt.Fprintf(&b, "%s: waited %s for %s, then stopped early to keep %s, for recording what a refresh reads",
+			errWaitTimeout, e.waited.Round(time.Second), e.what, keptReserveRule)
 	} else {
 		fmt.Fprintf(&b, "%s: waited %s for %s, which is as long as the timeout allows",
 			errWaitTimeout, e.waited.Round(time.Second), e.what)
@@ -90,16 +117,66 @@ func withFailure(err, failing error) error {
 	return stopped
 }
 
+// withReserve marks a wait that timed out at the reserve, not at its timeout.
+func withReserve(err error) error {
+	var stopped stoppedWaiting
+	if !errors.As(err, &stopped) || stopped.interrupted {
+		return err
+	}
+	stopped.reserved = true
+	return stopped
+}
+
+func withAnswered(err error, answered bool) error {
+	var stopped stoppedWaiting
+	if !answered || !errors.As(err, &stopped) {
+		return err
+	}
+	stopped.answered = true
+	return stopped
+}
+
+// answerFailure is the failure an answer already in hand showed, such as a
+// create's own verified response: the state it reported and the platform's
+// failure.
+type answerFailure struct {
+	last    string
+	failing error
+}
+
+// carriedInto gives a wait that stopped before any read answered the failure
+// the answer before it showed. That wait then takes the failure path a read
+// showing it would have, so an interrupt can't keep a create that already
+// reported failure.
+func (a answerFailure) carriedInto(err error) error {
+	var stopped stoppedWaiting
+	if !a.appliesTo(err) || !errors.As(err, &stopped) {
+		return err
+	}
+	stopped.last, stopped.failing = a.last, a.failing
+	return stopped
+}
+
+// appliesTo reports a failure shown and a wait stopped before any read answered.
+func (a answerFailure) appliesTo(err error) bool {
+	var stopped stoppedWaiting
+	return a.failing != nil && errors.As(err, &stopped) && !stopped.answered
+}
+
 func failedWhenStopped(err error) bool {
 	var stopped stoppedWaiting
 	return errors.As(err, &stopped) && stopped.failing != nil
 }
 
-func waitFor(ctx context.Context, cfg waitConfig, what string, probe func(context.Context) (bool, error)) error {
-	interval := cfg.Interval
-	if interval <= 0 {
-		interval = DefaultPollInterval
+func (c waitConfig) pollInterval() time.Duration {
+	if c.Interval > 0 {
+		return c.Interval
 	}
+	return DefaultPollInterval
+}
+
+func waitFor(ctx context.Context, cfg waitConfig, what string, probe func(context.Context) (bool, error)) error {
+	interval := cfg.pollInterval()
 	timeout := cfg.Timeout
 	if timeout <= 0 {
 		timeout = DefaultOperationTimeout
@@ -111,61 +188,45 @@ func waitFor(ctx context.Context, cfg waitConfig, what string, probe func(contex
 		defer cancel()
 	}
 
-	raise := cfg.Raise
-	if raise == "" {
-		raise = "the resource's `timeouts` block, or `operation_timeout` in the provider block"
-	}
-
 	started := time.Now()
-	var failingSince time.Time
-	stopped := func() error {
-		return stoppedWaiting{
-			what: what, waited: time.Since(started), raise: raise,
-			interrupted: !errors.Is(ctx.Err(), context.DeadlineExceeded),
-		}
-	}
+	var failureClock behavior.ProvisionalFailure
 	for {
 		done, err := probe(ctx)
 		var provisional provisionalFailure
+		var forbidden forbiddenAtDeadline
 		switch {
 		case errors.As(err, &provisional):
-			since, expired := ageProvisionalFailure(failingSince, provisional, cfg.ProvisionalFailureWindow)
-			if expired != nil {
-				return expired
+			if held := failureClock.Age(true, provisional.since); held >= cfg.ProvisionalFailureWindow {
+				return fmt.Errorf("%w, and stayed that way for %s", provisional.err, held.Round(time.Second))
 			}
-			failingSince = since
+		case errors.As(err, &forbidden):
+			return err
 		case err != nil && ctx.Err() != nil:
-			return stopped()
+			return cfg.stopped(ctx, what, started)
 		case err != nil:
 			return err
 		default:
-			failingSince = time.Time{}
+			failureClock = behavior.ProvisionalFailure{}
 		}
 		if done {
 			return nil
 		}
 
-		timer := time.NewTimer(interval)
-		select {
-		case <-ctx.Done():
-			timer.Stop()
-			return stopped()
-		case <-timer.C:
+		if sleepOrCancel(ctx, interval) != nil {
+			return cfg.stopped(ctx, what, started)
 		}
 	}
 }
 
-func ageProvisionalFailure(since time.Time, failure provisionalFailure, window time.Duration) (time.Time, error) {
-	if since.IsZero() {
-		since = time.Now()
+func (c waitConfig) stopped(ctx context.Context, what string, started time.Time) stoppedWaiting {
+	raise := c.Raise
+	if raise == "" {
+		raise = "the resource's `timeouts` block, or `operation_timeout` in the provider block"
 	}
-	if !failure.since.IsZero() && failure.since.Before(since) {
-		since = failure.since
+	return stoppedWaiting{
+		what: what, waited: time.Since(started), raise: raise,
+		interrupted: !errors.Is(ctx.Err(), context.DeadlineExceeded),
 	}
-	if held := time.Since(since); held >= window {
-		return since, fmt.Errorf("%w, and stayed that way for %s", failure.err, held.Round(time.Second))
-	}
-	return since, nil
 }
 
 func unknownStateError(what, state string) error {
@@ -177,21 +238,19 @@ func unknownStateError(what, state string) error {
 }
 
 func withTimeout(ctx context.Context, get func(context.Context, time.Duration) (time.Duration, diag.Diagnostics), fallback time.Duration, diags *diag.Diagnostics) (context.Context, context.CancelFunc) {
+	return context.WithTimeout(ctx, configuredTimeout(ctx, get, fallback, diags))
+}
+
+// configuredTimeout is also used when an operation saves the duration for a later retry.
+func configuredTimeout(ctx context.Context, get func(context.Context, time.Duration) (time.Duration, diag.Diagnostics), fallback time.Duration, diags *diag.Diagnostics) time.Duration {
 	d, ds := get(ctx, fallback)
 	diags.Append(ds...)
 	if d <= 0 {
-		d = fallback
+		return fallback
 	}
-	return context.WithTimeout(ctx, d)
+	return d
 }
 
 func backoffCeiling(cfg waitConfig, n int, most time.Duration) time.Duration {
-	d := cfg.Interval
-	if d <= 0 {
-		d = DefaultPollInterval
-	}
-	for i := 0; i < n && d < most; i++ {
-		d *= 2
-	}
-	return min(d, most)
+	return doubledUpTo(cfg.pollInterval(), n, most)
 }

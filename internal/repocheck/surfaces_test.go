@@ -53,7 +53,7 @@ type attribute struct {
 // independent.
 func surfaces() []surface {
 	ctx := context.Background()
-	p := provider.New("test")()
+	var p fwprovider.Provider = provider.New("test")()
 
 	var providerSchema fwprovider.SchemaResponse
 	p.Schema(ctx, fwprovider.SchemaRequest{}, &providerSchema)
@@ -314,7 +314,8 @@ func walkAttributes(attrs map[string]attribute, prefix string, fn func(string, a
 // the provider registers, as it reaches every resource.
 func TestSurfacesReachEveryListResource(t *testing.T) {
 	ctx := context.Background()
-	p, ok := provider.New("test")().(fwprovider.ProviderWithListResources)
+	var instance fwprovider.Provider = provider.New("test")()
+	p, ok := instance.(fwprovider.ProviderWithListResources)
 	if !ok {
 		t.Fatal("the provider registers no list resources, so this test has nothing to hold")
 	}
@@ -334,7 +335,8 @@ func TestSurfacesReachEveryListResource(t *testing.T) {
 // configuration like any resource's arguments.
 func TestSurfacesReachEveryAction(t *testing.T) {
 	ctx := context.Background()
-	p, ok := provider.New("test")().(fwprovider.ProviderWithActions)
+	var instance fwprovider.Provider = provider.New("test")()
+	p, ok := instance.(fwprovider.ProviderWithActions)
 	if !ok {
 		t.Fatal("the provider registers no actions, so this test has nothing to hold")
 	}

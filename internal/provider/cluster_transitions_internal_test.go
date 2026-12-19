@@ -50,7 +50,7 @@ func (s *scriptedCluster) serve(t *testing.T) *httptest.Server {
 		state := s.reads[0]
 		s.reads = s.reads[1:]
 		// Every read names the same operation, so a cancel always names it.
-		writeJSON(w, map[string]any{"id": "c1", "state": state,
+		writeJSON(w, map[string]any{"id": "c1", "uid": identityHeld, "state": state,
 			"operation": map[string]any{"executionId": "e1", "status": "running"}})
 	})
 	mux.HandleFunc("DELETE "+clusterPath, func(w http.ResponseWriter, _ *http.Request) {
@@ -109,7 +109,7 @@ func TestEveryStateAfterARefusedDelete(t *testing.T) {
 			calls: "delete delete delete", err: "409"},
 		{name: "another refusal is the answer", deletes: []int{422}, calls: "delete", err: "422"},
 		{name: "a cancel waits through updating and stops at deleting", deletes: []int{409},
-			reads: []string{"creating", "updating", "deleting"}, calls: "delete cancel delete", warns: true},
+			reads: []string{"creating", "updating", "deleting", "deleting"}, calls: "delete cancel", warns: true},
 		{name: "a cancel that meets an unrecognised state stops", deletes: []int{409},
 			reads: []string{"creating", "quiescing"}, calls: "delete cancel", err: "accepted the cancel of `e1`, and that isn't undone"},
 		{name: "a refused cancel on a cluster that settled asks again", deletes: []int{409}, cancelStatus: 409,
@@ -120,13 +120,10 @@ func TestEveryStateAfterARefusedDelete(t *testing.T) {
 			reads: []string{"updating", "updating"}, calls: "delete cancel", err: "Could not cancel"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			// The destroy reads the cluster before its first DELETE, to find a
-			// delete already running. Here it finds the cluster `active`, so
-			// every row starts from the DELETE it scripts.
-			reads := append([]string{"active"}, tc.reads...)
+			reads := clusterDestroyReads(tc.calls, tc.reads)
 			s := &scriptedCluster{deletes: tc.deletes, reads: reads, cancelStatus: tc.cancelStatus}
 			server := s.serve(t)
-			r := &clusterResource{meta: testClusterMeta(t, server.URL, time.Minute)}
+			r := withMeta(&clusterResource{}, testClusterMeta(t, server.URL, time.Minute))
 			raw, sch := testValue(t, r, clusterValues(verRef(1), verRef(1), 2, "creating"))
 			st := tfsdk.State{Raw: raw, Schema: sch.Schema}
 			resp := resource.DeleteResponse{State: st}
@@ -168,11 +165,14 @@ func TestEveryStateAfterARefusedScale(t *testing.T) {
 	} {
 		t.Run(tc.state+" "+tc.conflict, func(t *testing.T) {
 			server, posts := scaleServerIn(t, tc.state, tc.conflict, 1)
-			r := &clusterResource{meta: testClusterMeta(t, server.URL, time.Minute)}
-			r.scaleOnce(context.Background(), heldTestCluster(r, ""),
-				k0rdent.ClusterScaleRequest{})
+			r := withMeta(&clusterResource{}, testClusterMeta(t, server.URL, time.Minute))
+			h := heldTestCluster(r, identityHeld)
+			_, ds := r.scaleOnce(clusterWriteContext(t.Context(), h), h, k0rdent.ClusterScaleRequest{})
 			if got := posts.Load() > 1; got != tc.retried {
 				t.Errorf("retried = %v (posts=%d), want %v", got, posts.Load(), tc.retried)
+			}
+			if ds.HasError() == tc.retried {
+				t.Errorf("scale diagnostics = %v, want error=%t", ds, !tc.retried)
 			}
 		})
 	}
@@ -183,12 +183,7 @@ func TestEveryStateAfterARefusedScale(t *testing.T) {
 func TestEveryClusterTypeChangeAtPlan(t *testing.T) {
 	const origin = "https://api.k0rdent.test"
 	other := "/v1/regions/test/compute/cluster-types/cpu"
-	for _, tc := range []struct {
-		name, stored, configured, state string
-		replace, resolvedUnknown        bool
-		// warning is the plan's warning that the apply refuses the change.
-		warning string
-	}{
+	for _, tc := range []clusterTypeChangeCase{
 		{name: "the same reference", stored: verRef(1), configured: verRef(1), state: "active"},
 		{name: "the same reference with an origin", stored: verRef(1), configured: origin + verRef(1), state: "active"},
 		{name: "the head of the bound version", stored: verRef(1), configured: upgradeTypeRef, state: "active"},
@@ -205,43 +200,55 @@ func TestEveryClusterTypeChangeAtPlan(t *testing.T) {
 		{name: "a head reference over an imported version", stored: verRef(1), configured: upgradeTypeRef, state: "active"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			r := &clusterResource{}
-			stateRaw, s := testValue(t, r, clusterValues(tc.stored, tc.stored, 2, tc.state))
-			planRaw, _ := testValue(t, r, clusterValues(tc.configured, tc.stored, 2, tc.state))
-			req := planmodifier.StringRequest{
-				Path:        path.Root("cluster_type"),
-				ConfigValue: types.StringValue(tc.configured),
-				PlanValue:   types.StringValue(tc.configured),
-				StateValue:  types.StringValue(tc.stored),
-				State:       tfsdk.State{Raw: stateRaw, Schema: s.Schema},
-				Plan:        tfsdk.Plan{Raw: planRaw, Schema: s.Schema},
-			}
-			guard := planmodifier.StringResponse{PlanValue: req.PlanValue}
-			clusterTypeVersionGuard().PlanModifyString(context.Background(), req, &guard)
-			if guard.RequiresReplace != tc.replace {
-				t.Errorf("replace = %v, want %v", guard.RequiresReplace, tc.replace)
-			}
-
-			// A replacement is permitted here: what is under test is the
-			// classification, and the refusal of an unpermitted one is
-			// TestTenantStateReplacementIsRefused.
-			planned := clusterValues(tc.configured, tc.stored, 2, tc.state)
-			if tc.replace {
-				planned["allow_replace"] = tftypes.NewValue(tftypes.Bool, true)
-			}
-			plan := planWith(t, nil, clusterValues(tc.stored, tc.stored, 2, tc.state), planned)
-			if got := resolvedIsUnknown(t, plan); got != tc.resolvedUnknown {
-				t.Errorf("cluster_type_resolved unknown = %v, want %v", got, tc.resolvedUnknown)
-			}
-			// A version change is made in place, so even one the apply
-			// refuses only warns at plan, and `terraform destroy` still runs.
-			if plan.Diagnostics.HasError() {
-				t.Errorf("plan refused: %s", detailOf(plan.Diagnostics))
-			}
-			if tc.warning != "" && !hasWarning(plan.Diagnostics, tc.warning) {
-				t.Errorf("plan does not warn with %q: %v", tc.warning, plan.Diagnostics)
-			}
+			checkClusterTypeChangePlan(t, tc)
 		})
+	}
+}
+
+type clusterTypeChangeCase struct {
+	name, stored, configured, state string
+	replace, resolvedUnknown        bool
+	// warning is the plan's warning that the apply refuses the change.
+	warning string
+}
+
+func checkClusterTypeChangePlan(t *testing.T, tc clusterTypeChangeCase) {
+	t.Helper()
+	r := &clusterResource{}
+	stateRaw, s := testValue(t, r, clusterValues(tc.stored, tc.stored, 2, tc.state))
+	planRaw, _ := testValue(t, r, clusterValues(tc.configured, tc.stored, 2, tc.state))
+	req := planmodifier.StringRequest{
+		Path:        path.Root("cluster_type"),
+		ConfigValue: types.StringValue(tc.configured),
+		PlanValue:   types.StringValue(tc.configured),
+		StateValue:  types.StringValue(tc.stored),
+		State:       tfsdk.State{Raw: stateRaw, Schema: s.Schema},
+		Plan:        tfsdk.Plan{Raw: planRaw, Schema: s.Schema},
+	}
+	guard := planmodifier.StringResponse{PlanValue: req.PlanValue}
+	clusterTypeVersionGuard().PlanModifyString(context.Background(), req, &guard)
+	if guard.RequiresReplace != tc.replace {
+		t.Errorf("replace = %v, want %v", guard.RequiresReplace, tc.replace)
+	}
+
+	// A replacement is permitted here: what is under test is the
+	// classification, and the refusal of an unpermitted one is
+	// TestTenantStateReplacementIsRefused.
+	planned := clusterValues(tc.configured, tc.stored, 2, tc.state)
+	if tc.replace {
+		planned["allow_replace"] = tftypes.NewValue(tftypes.Bool, true)
+	}
+	plan := planWith(t, nil, clusterValues(tc.stored, tc.stored, 2, tc.state), planned)
+	if got := resolvedIsUnknown(t, plan); got != tc.resolvedUnknown {
+		t.Errorf("cluster_type_resolved unknown = %v, want %v", got, tc.resolvedUnknown)
+	}
+	// A version change is made in place, so even one the apply
+	// refuses only warns at plan, and `terraform destroy` still runs.
+	if plan.Diagnostics.HasError() {
+		t.Errorf("plan refused: %s", detailOf(plan.Diagnostics))
+	}
+	if tc.warning != "" && !hasWarning(plan.Diagnostics, tc.warning) {
+		t.Errorf("plan does not warn with %q: %v", tc.warning, plan.Diagnostics)
 	}
 }
 
@@ -260,7 +267,7 @@ func TestEveryClusterTypeChangeAtApply(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			api := &upgradeAPI{bound: 1, state: "active", workers: 2}
 			server := api.serve(t)
-			r := &clusterResource{meta: testClusterMeta(t, server.URL, time.Minute)}
+			r := withMeta(&clusterResource{}, testClusterMeta(t, server.URL, time.Minute))
 			stateRaw, s := testValue(t, r, clusterValues(verRef(1), verRef(1), 2, "active"))
 			planRaw, _ := testValue(t, r, clusterValues(tc.configured, "", 2, ""))
 			resp := resource.UpdateResponse{State: tfsdk.State{Raw: planRaw, Schema: s.Schema}}
@@ -367,7 +374,7 @@ func TestTheClusterTypeGuardOnUnknownAndNullValues(t *testing.T) {
 func upgradeTo(t *testing.T, api *upgradeAPI, want string) resource.UpdateResponse {
 	t.Helper()
 	server := api.serve(t)
-	r := &clusterResource{meta: testClusterMeta(t, server.URL, time.Minute)}
+	r := withMeta(&clusterResource{}, testClusterMeta(t, server.URL, time.Minute))
 	planRaw, s := testValue(t, r, clusterValues(want, "", api.workers, ""))
 	var plan clusterModel
 	if d := (tfsdk.Plan{Raw: planRaw, Schema: s.Schema}).Get(context.Background(), &plan); d.HasError() {
@@ -377,7 +384,8 @@ func upgradeTo(t *testing.T, api *upgradeAPI, want string) resource.UpdateRespon
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	resp := resource.UpdateResponse{State: tfsdk.State{Raw: planRaw, Schema: s.Schema}}
-	resp.Diagnostics = r.upgrade(ctx, heldTestCluster(r, ""), plan, &resp.State)
+	h := heldTestCluster(r, identityHeld)
+	resp.Diagnostics = r.upgrade(clusterWriteContext(ctx, h), clusterRecording{h: h, plan: plan, state: &resp.State, private: memPrivate{}}, nil)
 	return resp
 }
 
@@ -398,13 +406,14 @@ func TestTheUpgradeLoopStopsOnWhatAPassReads(t *testing.T) {
 	t.Run("a step settled without moving", func(t *testing.T) {
 		api := &upgradeAPI{bound: 1, state: "active", workers: 2, stuck: true}
 		resp := upgradeTo(t, api, verRef(2))
-		if got := detailOf(resp.Diagnostics); !strings.Contains(got, "settled without changing the version") {
+		if got := detailOf(resp.Diagnostics); !strings.Contains(got, "upgrade step to version 2 did not take effect") ||
+			!strings.Contains(got, "Nothing further was sent") {
 			t.Errorf("diagnostics:\n%s", got)
 		}
 		if got := fmt.Sprint(api.calls); got != "[upgrade 2]" {
 			t.Errorf("calls = %s, want one upgrade and no second ask", got)
 		}
-		// Checked before the replan, so the second pass reads no versions.
+		// The failed step stops the loop before it can read another route.
 		if api.lists != 1 {
 			t.Errorf("version lists = %d, want 1", api.lists)
 		}
@@ -419,4 +428,21 @@ func TestTheUpgradeLoopStopsOnWhatAPassReads(t *testing.T) {
 			t.Errorf("calls = %v, version lists = %d, want no calls after one list", api.calls, api.lists)
 		}
 	})
+}
+
+func clusterDestroyReads(calls string, states []string) []string {
+	// The destroy reads the cluster before its first DELETE, to find a
+	// delete already running. Here it finds the cluster `active`, so
+	// every row starts from the DELETE it scripts.
+	// Replay each observation that leads to a mutation at its gate.
+	reads := []string{"active", "active"}
+	remaining := strings.Fields(calls)[1:]
+	for _, state := range states {
+		reads = append(reads, state)
+		if len(remaining) > 0 && (remaining[0] == "cancel" || state == "active" || state == "failed") {
+			reads = append(reads, state)
+			remaining = remaining[1:]
+		}
+	}
+	return reads
 }

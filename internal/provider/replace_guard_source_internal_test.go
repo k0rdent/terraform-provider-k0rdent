@@ -195,11 +195,77 @@ var guardSteps = map[string][]string{
 	"Update":     {"recordUpdatedOptIn", "onlyOptIn"},
 }
 
+// Follow the two shared operations only when their bodies defer the guard.
+// Resolve the actual declaration so a different Read method cannot satisfy the check.
+func scopedOptInCalls(c checkedPackage) map[*types.Func]string {
+	out := make(map[*types.Func]string)
+	for _, file := range c.files {
+		for _, decl := range file.Decls {
+			fn, ok := decl.(*ast.FuncDecl)
+			if !ok || fn.Body == nil {
+				continue
+			}
+			if obj, method := scopedGuardMethod(c, fn); method != "" {
+				out[obj] = method
+			}
+		}
+	}
+	return out
+}
+
+func scopedGuardMethod(c checkedPackage, fn *ast.FuncDecl) (*types.Func, string) {
+	obj, ok := c.info.Defs[fn.Name].(*types.Func)
+	if !ok || !defersOptIn(c, fn.Body) {
+		return nil, ""
+	}
+	switch recv := receiverOf(obj); {
+	case recv != nil && recv.Name() == "scopedOps" && obj.Name() == "runCreate":
+		return obj, "Create"
+	case recv != nil && recv.Name() == "scopedOps" && obj.Name() == "Read":
+		return obj, "Read"
+	}
+	return nil, ""
+}
+
+func defersOptIn(c checkedPackage, body *ast.BlockStmt) bool {
+	for _, stmt := range body.List {
+		if d, ok := stmt.(*ast.DeferStmt); ok {
+			if id, ok := d.Call.Fun.(*ast.Ident); ok && c.info.Uses[id] == c.pkg.Scope().Lookup("recordOptIn") {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func callsScopedOptIn(c checkedPackage, stmt ast.Stmt, method string, helpers map[*types.Func]string) bool {
+	expr, ok := stmt.(*ast.ExprStmt)
+	if !ok {
+		return false
+	}
+	call, ok := expr.X.(*ast.CallExpr)
+	if !ok {
+		return false
+	}
+	var id *ast.Ident
+	switch f := call.Fun.(type) {
+	case *ast.Ident:
+		id = f
+	case *ast.SelectorExpr:
+		id = f.Sel
+	default:
+		return false
+	}
+	fn, ok := c.info.Uses[id].(*types.Func)
+	return ok && helpers[fn.Origin()] == method
+}
+
 // A resource that declares `allow_replace` takes every guard step, and no code
 // reads a model's AllowReplace: the opt-in is configuration the platform never
 // sees, which the shared steps alone carry into state.
 func TestEveryGuardedResourceTakesEveryStep(t *testing.T) {
 	c := checkedProvider(t)
+	helpers := scopedOptInCalls(c)
 	declares := map[string]bool{}
 	calls := map[string]map[string]bool{}
 	for _, f := range c.files {
@@ -213,6 +279,12 @@ func TestEveryGuardedResourceTakesEveryStep(t *testing.T) {
 				continue
 			}
 			key := recv.Name() + "." + fn.Name.Name
+			calls[key] = map[string]bool{}
+			for _, stmt := range fn.Body.List {
+				if callsScopedOptIn(c, stmt, fn.Name.Name, helpers) {
+					calls[key]["recordOptIn"] = true
+				}
+			}
 			ast.Inspect(fn.Body, func(n ast.Node) bool {
 				switch n := n.(type) {
 				case *ast.CallExpr:
@@ -220,10 +292,9 @@ func TestEveryGuardedResourceTakesEveryStep(t *testing.T) {
 						if id.Name == "declareReplacementGuard" && fn.Name.Name == "Schema" {
 							declares[recv.Name()] = true
 						}
-						if calls[key] == nil {
-							calls[key] = map[string]bool{}
+						if c.info.Uses[id] == c.pkg.Scope().Lookup(id.Name) {
+							calls[key][id.Name] = true
 						}
-						calls[key][id.Name] = true
 					}
 				case *ast.SelectorExpr:
 					if n.Sel.Name == "AllowReplace" {

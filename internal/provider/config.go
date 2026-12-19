@@ -1,18 +1,22 @@
 package provider
 
 import (
+	"cmp"
 	"fmt"
-	"net"
 	"net/url"
 	"regexp"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 
 	"github.com/hashicorp/terraform-plugin-framework/diag"
 
+	"github.com/k0rdent/terraform-provider-k0rdent/internal/createrun"
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent"
+	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent/behavior"
+	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent/cluster/template"
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent/webhook"
 )
 
@@ -37,7 +41,7 @@ const (
 
 	MinPollInterval = time.Second
 
-	DefaultProvisionalFailureWindow = 2 * time.Minute
+	DefaultProvisionalFailureWindow = behavior.ProvisionalFailureWindow
 
 	DefaultLeftoverWindow      = 3 * time.Minute
 	DefaultOwnedVPCWindow      = 2 * time.Minute
@@ -103,6 +107,7 @@ func (c CredentialSource) build() k0rdent.Credential {
 
 type blockValues struct {
 	Endpoint               string
+	APIVersion             string
 	Region                 string
 	Project                string
 	OperationTimeout       string
@@ -122,17 +127,17 @@ func resolveSettings(block blockValues, getenv func(string) string) (Settings, d
 	}
 
 	s := Settings{
-		Endpoint:   firstNonEmpty(strings.TrimSpace(block.Endpoint), env(envEndpoint), DefaultEndpoint),
-		apiVersion: env("API_VERSION"),
-		Region:     firstNonEmpty(strings.TrimSpace(block.Region), env(envRegion)),
-		Project:    firstNonEmpty(strings.TrimSpace(block.Project), env(envProject)),
+		Endpoint:   cmp.Or(strings.TrimSpace(block.Endpoint), env(envEndpoint), DefaultEndpoint),
+		apiVersion: cmp.Or(strings.TrimSpace(block.APIVersion), env(envAPIVersion)),
+		Region:     cmp.Or(strings.TrimSpace(block.Region), env(envRegion)),
+		Project:    cmp.Or(strings.TrimSpace(block.Project), env(envProject)),
 	}
 
 	diags.Append(validateEndpoint(s.Endpoint)...)
 	diags.Append(validateRegion(s.Region)...)
 	diags.Append(validateProject(s.Project)...)
 
-	operationTimeout := firstNonEmpty(strings.TrimSpace(block.OperationTimeout), env(envOperationTimeout))
+	operationTimeout := cmp.Or(strings.TrimSpace(block.OperationTimeout), env(envOperationTimeout))
 	s.OperationTimeout = resolveDuration(
 		"operation_timeout", envOperationTimeout, operationTimeout, DefaultOperationTimeout, &diags,
 	)
@@ -142,7 +147,7 @@ func resolveSettings(block blockValues, getenv func(string) string) (Settings, d
 	}
 	s.PollInterval = resolveDuration(
 		"poll_interval", envPollInterval,
-		firstNonEmpty(strings.TrimSpace(block.PollInterval), env(envPollInterval)),
+		cmp.Or(strings.TrimSpace(block.PollInterval), env(envPollInterval)),
 		DefaultPollInterval, &diags,
 	)
 	if s.PollInterval > 0 && s.PollInterval < MinPollInterval && !endpointIsLoopback(s.Endpoint) {
@@ -168,15 +173,6 @@ func resolveSettings(block blockValues, getenv func(string) string) (Settings, d
 	s.Credential = cred
 
 	return s, diags
-}
-
-func firstNonEmpty(values ...string) string {
-	for _, v := range values {
-		if v != "" {
-			return v
-		}
-	}
-	return ""
 }
 
 func resolveDuration(attr, envSuffix, raw string, fallback time.Duration, diags *diag.Diagnostics) time.Duration {
@@ -232,6 +228,10 @@ func resolveBool(attr, envSuffix string, block *bool, raw string, diags *diag.Di
 
 var apiVersionSegment = regexp.MustCompile(`^v[0-9]+$`)
 
+func hasControlCharacter(value string) bool {
+	return strings.ContainsFunc(value, unicode.IsControl)
+}
+
 func validateEndpoint(endpoint string) diag.Diagnostics {
 	var diags diag.Diagnostics
 
@@ -249,6 +249,10 @@ func validateEndpoint(endpoint string) diag.Diagnostics {
 	}
 
 	u, err := url.Parse(endpoint)
+	if hasControlCharacter(endpoint) || err == nil && hasControlCharacter(u.Path) {
+		invalid("The endpoint contains a literal or percent-encoded control character.")
+		return diags
+	}
 	if err != nil {
 		invalid("The endpoint is not a URL.")
 		return diags
@@ -261,7 +265,7 @@ func validateEndpoint(endpoint string) diag.Diagnostics {
 		invalid("The endpoint has no host.")
 		return diags
 	}
-	if u.Scheme == "http" && !isLoopbackHost(u.Hostname()) {
+	if u.Scheme == "http" && !k0rdent.IsLoopbackHost(u.Hostname()) {
 		diags.AddError(
 			"The API endpoint is not encrypted",
 			fmt.Sprintf(
@@ -305,18 +309,7 @@ func endpointIsLoopback(endpoint string) bool {
 	if err != nil || u.Host == "" {
 		return false
 	}
-	return isLoopbackHost(u.Hostname())
-}
-
-// Avoid using DNS to decide whether cleartext is safe.
-func isLoopbackHost(host string) bool {
-	if strings.EqualFold(strings.TrimSuffix(host, "."), "localhost") {
-		return true
-	}
-	if ip := net.ParseIP(host); ip != nil {
-		return ip.IsLoopback()
-	}
-	return false
+	return k0rdent.IsLoopbackHost(u.Hostname())
 }
 
 var pathSegment = regexp.MustCompile(`^[a-z]([-a-z0-9]*[a-z0-9])?$`)
@@ -436,9 +429,15 @@ func resolveCredential(env func(string) string) (CredentialSource, diag.Diagnost
 	}
 }
 
+type derivedCreateIDs struct {
+	prior, creating sync.Map
+	run             func() (*createrun.Run, error)
+}
+
 type Meta struct {
 	Client     *k0rdent.ClientWithResponses
 	apiVersion string
+	adoptOnly  bool
 
 	Endpoint string
 
@@ -455,9 +454,12 @@ type Meta struct {
 
 	addressPools memo[string, k0rdent.AddressPool]
 
-	caches familyCaches
+	poolCatalogs memo[string, template.ClusterType]
 
-	claims *replacementClaims
+	caches            familyCaches
+	derivedIDs        *derivedCreateIDs
+	plannedDerivedIDs sync.Map
+	heldPlans         heldPlans
 
 	DeleteNonemptyProjects bool
 }
@@ -498,7 +500,8 @@ func (m *Meta) RequireProject() (string, diag.Diagnostics) {
 }
 
 type familyCaches struct {
-	vpcTeardown vpcTeardownMemo
+	vpcTeardown      vpcTeardownMemo
+	pendingVPCOwners sync.Map // clusterTarget scopes with a planned owner create
 
 	vpcBindings bindingLedger
 
@@ -524,6 +527,8 @@ type webhookListFlight struct {
 	done  chan struct{}
 	rows  webhook.Subscriptions
 	diags diag.Diagnostics
+	// private marks an error from the lister's own cancellation or deadline.
+	private bool
 }
 
 type defaultTags struct {

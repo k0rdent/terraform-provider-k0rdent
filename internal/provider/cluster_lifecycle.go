@@ -10,6 +10,7 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/types"
 
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent"
+	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent/behavior"
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent/cluster"
 )
 
@@ -39,14 +40,10 @@ func clusterStateKind[T any](observe func(T) cluster.Observation) stateKind[T] {
 		},
 		reason: func(c T) string { return reasonString(observe(c).StateReason) },
 		final: func(c T) bool {
-			return !failedRead{Reason: reasonString(observe(c).StateReason)}.waits()
+			return observe(c).HasFinalFailure()
 		},
 		failedSince: func(c T) time.Time {
-			op := observe(c).Operation
-			if op != nil && op.Status != nil && *op.Status == k0rdent.OperationStatusFailed && op.CompletedAt != nil {
-				return *op.CompletedAt
-			}
-			return time.Time{}
+			return observe(c).FailedAt()
 		},
 		settle: stateTable{
 			// The contract requires state. Without it there's nothing to wait on.
@@ -55,9 +52,12 @@ func clusterStateKind[T any](observe func(T) cluster.Observation) stateKind[T] {
 				string(k0rdent.ClusterStateActive):   {verdict: settled},
 				string(k0rdent.ClusterStateCreating): {verdict: keepWaiting},
 				string(k0rdent.ClusterStateUpdating): {verdict: keepWaiting},
-				string(k0rdent.ClusterStateDeleting): {verdict: keepWaiting},
-				string(k0rdent.ClusterStateFailed):   {verdict: failsProvisionally, detail: true},
-				string(k0rdent.ClusterStateDeleted):  {verdict: failsTerminally},
+				string(k0rdent.ClusterStateDeleting): {
+					verdict: failsTerminally, detail: true,
+					says: createTeardownSays,
+				},
+				string(k0rdent.ClusterStateFailed):  {verdict: failsProvisionally, detail: true},
+				string(k0rdent.ClusterStateDeleted): {verdict: failsTerminally},
 			},
 		},
 		delete: stateTable{
@@ -185,7 +185,9 @@ const (
 
 func cancelCluster(ctx context.Context, client *k0rdent.ClientWithResponses, target clusterTarget, id, execution string) (clusterCancelReply, *http.Response, error) {
 	scope := clusterScope{Client: cluster.Client{Wire: client.ClientInterface}}
-	result, sendErr := scope.Client.CancelCluster(ctx, target.region, target.project, id, k0rdent.CancelClusterRequest{ExecutionId: execution})
+	result, sendErr := managedWrite(ctx, func(ctx context.Context) (behavior.Result[cluster.Observation], error) {
+		return scope.Client.CancelCluster(ctx, target.region, target.project, id, k0rdent.CancelClusterRequest{ExecutionId: execution})
+	})
 	resp, raw, err := sdkHTTPResult(result.Answer, sendErr)
 	switch {
 	case err != nil:

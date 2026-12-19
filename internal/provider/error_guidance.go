@@ -17,6 +17,12 @@ import (
 // reasonGuidance is the next step for each known reason, top-level or in a
 // detail.
 var reasonGuidance = map[string]string{
+	"INVALID_ARGUMENT": "Check the field named in the platform's message. Correct it in the Terraform " +
+		"configuration, then run a new plan. If the message names no setting you control, report it to the " +
+		"platform team with " + reportDetails,
+	"CONFLICT_SHARE_TYPE_MISMATCH": "Check the `share_type` of the project's existing file stores in this region. " +
+		"Set `share_type` to match them, or choose another project or region. If a conflicting store is being " +
+		"removed, wait for its removal before applying again.",
 	"NON_INTERACTIVE_PRINCIPAL": "The platform lets only a person create credentials or change access " +
 		"policies, and the provider signs in as a service account. Make this change as a person in the " +
 		"console, or take it out of this configuration.",
@@ -25,7 +31,7 @@ var reasonGuidance = map[string]string{
 		"`address_pool`. A routable pool also holds cluster VIPs, so a non-routable pool is the usual fix. " +
 		"For compute, choose another size or region, or apply again later.",
 	"CONFLICT_BACKEND_CAPACITY_EXCEEDED": "The storage behind this share type has no capacity left. " +
-		"Choose another `share_type` or a smaller `capacity_gib`, or report it with the request id.",
+		"Choose another `share_type` or a smaller `capacity_gib`, or report it with " + reportDetails,
 	"CONFLICT_CAPACITY_BELOW_USAGE": "The new `capacity_gib` is below what the store already holds. " +
 		"Set it at or above the store's usage, or free space first.",
 	"CONFLICT_IMMUTABLE": "The platform won't change this field in place. Put it back to the value in " +
@@ -34,6 +40,19 @@ var reasonGuidance = map[string]string{
 		"again unchanged gets the same answer.",
 	"QUOTA_UNASSIGNED": "The organization has no quota profile, and the platform requires one. An " +
 		"operator has to assign it. Applying again won't help until then.",
+}
+
+// invalidArgumentGuidance adds the contract's ClusterType checks to the
+// generic field correction for the two creates that take node pools.
+var invalidArgumentGuidance = map[string]string{
+	operationCreateCluster: "Check each `node_pool` id and `node_count` against " +
+		"`data.k0rdent_cluster_type.node_pools`. Keep each count within `node_count_min` and `node_count_max`, " +
+		"and check `node_count_default` for an omitted pool. Check that `status` is `available`, since the " +
+		"platform refuses a deprecated cluster type. Correct the configuration, then run a new plan.",
+	operationCreateInstanceGroup: "Check each `node_pool` id and `size` against " +
+		"`data.k0rdent_cluster_type.node_pools`. Keep each size within `node_count_min` and `node_count_max`. " +
+		"Check that `status` is `available`, since the platform refuses a deprecated cluster type. Correct the " +
+		"configuration, then run a new plan.",
 }
 
 // conflictStateGuidance is the next step for a create the platform refused
@@ -46,7 +65,7 @@ var conflictStateGuidance = map[string]string{
 		"create the cluster in another project. An address pool is for whoever runs the platform: `" +
 		ResourceName(addressPoolsDataSourceSuffix) + "` shows its state, so apply again once it's `active`. " +
 		"A security group being deleted has to come out of `security_groups` before applying again.",
-	"createInstanceGroup": "Nothing was created. An address pool the cluster type's network uses isn't " +
+	operationCreateInstanceGroup: "Nothing was created. An address pool the cluster type's network uses isn't " +
 		"`active`, and the platform creates an instance group only while it is. An address pool is for " +
 		"whoever runs the platform: `" + ResourceName(addressPoolsDataSourceSuffix) + "` shows its state, " +
 		"so apply again once it's `active`.",
@@ -104,7 +123,7 @@ var forbiddenGuidance = func() map[string]string {
 		"getServiceAccount":             accounts,
 		"listServiceAccounts":           accounts,
 		"listServiceAccountCredentials": accounts,
-		"createProjectInOrg":            createProject,
+		operationCreateProjectInOrg:     createProject,
 		"updateProjectInOrg":            updateProject,
 		"deleteProjectInOrg":            deleteProject,
 		getClusterKubeconfigOperation: "The provider's credential may no longer read the kubeconfig. " +
@@ -118,7 +137,7 @@ var forbiddenGuidance = func() map[string]string {
 // 400 "prefixLength must be at most 31" about a VPCPrefix it made.
 var platformBuiltKinds = []string{"VPCPrefix"}
 
-const reportIt = "Report it to the platform team with the request id."
+const reportDetails = "the time of the failure and any operation or request IDs shown below."
 
 // guidanceFor is the next step for a refusal, or "" when nothing more can be
 // said than the platform's message. A top-level reason wins over a detail's,
@@ -126,6 +145,9 @@ const reportIt = "Report it to the platform team with the request id."
 func guidanceFor(apiErr *k0rdent.APIError) string {
 	reasons := append([]string{apiErr.Reason}, apiErr.DetailReasons()...)
 	for _, r := range reasons {
+		if r == "INVALID_ARGUMENT" && invalidArgumentGuidance[apiErr.Operation] != "" {
+			return invalidArgumentGuidance[apiErr.Operation]
+		}
 		if g, ok := reasonGuidance[r]; ok {
 			return g
 		}
@@ -152,25 +174,60 @@ func guidanceFor(apiErr *k0rdent.APIError) string {
 	return refusalFallbackAdvice(apiErr)
 }
 
+func lookupScope(apiErr *k0rdent.APIError) string {
+	// A nonempty body that isn't a recognizable refusal may be an object
+	// returned with the wrong status. Don't infer a permission or ID problem.
+	if apiErr.Envelope == k0rdent.EnvelopeNone && len(apiErr.Body) != 0 {
+		return ""
+	}
+	switch apiErr.Operation {
+	case "getCluster", "getInstanceGroup", "getFileStore", "getNetwork", "getSubnet",
+		"getSecurityGroup", "getVPCPeering", "getVPC":
+		return "the configured region and project"
+	case "getProjectInOrg":
+		return "the configured organization"
+	case "listWebhookSubscriptions":
+		// The webhook API lists the account's subscriptions instead of getting one by ID.
+		return "the account that owns the subscription"
+	default:
+		return ""
+	}
+}
+
+// applyAgainLater is general advice for a server error. A create that kept a
+// tainted row drops it, because that apply would replace the object.
+const applyAgainLater = "Apply again later. "
+
 func refusalFallbackAdvice(apiErr *k0rdent.APIError) string {
 	for _, kind := range platformBuiltKinds {
 		if strings.Contains(apiErr.Message, kind) {
 			return fmt.Sprintf("%s is an object the platform builds for itself, and nothing in this "+
-				"configuration sets it, so the platform has to fix it. %s", kind, reportIt)
+				"configuration sets it, so the platform has to fix it. Report it to the platform team with %s", kind, reportDetails)
+		}
+	}
+	if scope := lookupScope(apiErr); scope != "" && apiErr.Reason == "" && len(apiErr.DetailReasons()) == 0 {
+		switch apiErr.StatusCode {
+		case http.StatusForbidden:
+			return "Check that the provider's credential has read permission in " + scope + "."
+		case http.StatusBadRequest:
+			if apiErr.Operation == "listWebhookSubscriptions" {
+				return "Check that the provider's credential is for the intended account. If it is, report the request ID to the platform team."
+			}
+			return "Verify the resource ID in " + scope + ". If the ID is correct, report the request ID to the platform team."
 		}
 	}
 	switch {
 	case apiErr.Operation == operationCreateNetwork && apiErr.StatusCode == http.StatusBadRequest && apiErr.Envelope == k0rdent.EnvelopeContract:
 		return "Check the network settings named in the platform's message. " +
 			"Correct them in the Terraform configuration, then run a new plan. " +
-			"If the message names no setting you control, report it to the platform team with the request id."
+			"If the message names no setting you control, report it to the platform team with " + reportDetails
 	case apiErr.Operation == operationCreateNetwork && apiErr.StatusCode >= http.StatusInternalServerError:
 		return "Wait for the network service to recover, then check the network list for the configured region and project before applying again. " +
 			"Import an existing network only if you can confirm it belongs to this configuration. " +
-			"If the create outcome is unclear, report it to the platform team with the request id."
+			"If the create outcome is unclear, report it to the platform team with " + reportDetails
 	case apiErr.StatusCode >= http.StatusInternalServerError:
-		return "The platform failed, not the configuration. Apply again later. If it keeps failing, " +
-			"report it to the platform team with the request id."
+		return "The platform returned a server error. " + applyAgainLater + "If it keeps failing, " +
+			"report it to the platform team with " + reportDetails
 	default:
 		return ""
 	}

@@ -9,8 +9,12 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -100,16 +104,26 @@ var gapTypes = map[string]string{}
 // realAPI is whether this run targets a real API rather than the fake.
 var realAPI bool
 
+// Logs from raw Terraform commands must reach gate S4 too.
+var rawTerraformCommands atomic.Int64
+
+var realCredentialLogPaths sync.Map
+
+var realCredentialLogCleanups sync.Map
+
+var errRawCommandTraceMissing = errors.New("raw Terraform commands ran without a searchable TRACE log")
+
 // The region, project, cluster type and address pool the suite builds in.
 // The fake's seeded ones unless a real-API run names others. They're read
 // when the package initializes, not in TestMain, so every package-level name
 // built from them, such as clusterTypeRef, is the real one too.
 var (
-	accRegion      = realOr(provider.EnvVar("REGION"), "us-texas-1")
-	accProject     = realOr(provider.EnvVar("PROJECT"), "demo")
-	accClusterType = realOr(realClusterType, "gpu-training")
-	accAddressPool = realOr(realAddressPool, "tenant")
-	accWorkerPool  = realOr(realWorkerPool, "gpu-workers")
+	accRegion           = realOr(provider.EnvVar("REGION"), "us-texas-1")
+	accProject          = realOr(provider.EnvVar("PROJECT"), "demo")
+	accClusterType      = realOr(realClusterType, "gpu-training")
+	accAddressPool      = realOr(realAddressPool, "tenant")
+	accWorkerPool       = realOr(realWorkerPool, "gpu-workers")
+	accControlPlanePool = realOr(realControlPlanePool, "control-plane")
 	// The id of accClusterType's version 2.
 	accClusterTypeV2ID = realOr(realClusterTypeV2, "22222222-2222-2222-2222-222222222222")
 )
@@ -209,8 +223,8 @@ const countsServed = "it counts the requests the fake served, which only the fak
 // into an infrastructure reservation, and answers 422 "node pool has no
 // reservation and 1 existing node(s); scale-up without a reservation is only
 // supported when the pool has zero nodes" without one, as the contract lists.
-// A stack without hardware has none, and an empty pool grows on any
-// landscape.
+// A stack without hardware has none. Growth from zero depends on the
+// deployed compute and workflow versions.
 func poolStart(fake int) int {
 	if realAPI {
 		return 0
@@ -342,11 +356,23 @@ func fakeMarkerIn(s string) (string, string) {
 		if m.marker == controlPlaneMarker && realOr(realControlPlanePool, "") == "control-plane" {
 			continue
 		}
-		if strings.Contains(s, m.marker) {
+		region := m.marker == "us-texas-1" || m.marker == "us-elsewhere-1" || m.marker == "eu-west-1"
+		if region && (m.marker == realOr(provider.EnvVar("REGION"), "") || m.marker == realOr(realOtherRegion, "")) {
+			continue
+		}
+		if region && !containsRegionIdentifier(s, m.marker) {
+			continue
+		}
+		if region || strings.Contains(s, m.marker) {
 			return m.marker, m.means
 		}
 	}
 	return "", ""
+}
+
+func containsRegionIdentifier(s, region string) bool {
+	pattern := `(^|[^A-Za-z0-9-])` + regexp.QuoteMeta(region) + `($|[^A-Za-z0-9-])`
+	return regexp.MustCompile(pattern).MatchString(s)
 }
 
 // skipOnFakeMarker skips the test in a real-API run when s, the thing it's
@@ -416,16 +442,215 @@ func runReal(m *testing.M) (int, error) {
 	if keep {
 		fmt.Fprintln(os.Stderr, "acceptance: the TRACE log is kept at", logPath)
 	}
-	switch gateErr := assertNoSecretInLog(logPath); {
-	case gateErr == nil:
-	case errors.Is(gateErr, errNothingSearched):
-		fmt.Fprintln(os.Stderr, "acceptance: gate S4 had nothing to search, no acceptance test ran")
-	default:
-		fmt.Fprintln(os.Stderr, "acceptance:", gateErr)
+	if realCredentialGateFailed(logPath) {
 		return 1, nil
 	}
 	fmt.Fprintln(os.Stderr, "acceptance: the request visibility audit reads the fake's log, so it did not run")
 	return code, nil
+}
+
+func TestConfiguredRegionsAreNotFakeMarkers(t *testing.T) {
+	t.Setenv(realConfirm, "configured")
+	t.Setenv(provider.EnvVar("REGION"), "us-texas-1")
+	t.Setenv(realOtherRegion, "eu-west-1")
+	for _, configured := range []string{"region = \"us-texas-1\"", "region = \"eu-west-1\""} {
+		if marker, _ := fakeMarkerIn(configured); marker != "" {
+			t.Errorf("configured real region produced fake marker %q", marker)
+		}
+	}
+	if marker, _ := fakeMarkerIn(`region = "us-elsewhere-1"`); marker != "us-elsewhere-1" {
+		t.Errorf("unconfigured region marker = %q, want us-elsewhere-1", marker)
+	}
+}
+
+func TestConfiguredRegionWithSharedPrefix(t *testing.T) {
+	t.Setenv(provider.EnvVar("REGION"), "eu-west-10")
+	t.Setenv(realOtherRegion, "")
+	for _, configured := range []string{
+		`region = "eu-west-10"`,
+		`/v1/regions/eu-west-10/projects/demo/compute/clusters`,
+	} {
+		if marker, _ := fakeMarkerIn(configured); marker != "" {
+			t.Errorf("configured region in %q found fake marker %q", configured, marker)
+		}
+	}
+	if marker, _ := fakeMarkerIn(`/v1/regions/eu-west-1/projects/demo`); marker != "eu-west-1" {
+		t.Errorf("unconfigured scoped region marker = %q, want eu-west-1", marker)
+	}
+}
+
+func TestRawCLICredentialGate(t *testing.T) {
+	oldReal := realAPI
+	realAPI = true
+	t.Cleanup(func() { realAPI = oldReal })
+	rawTerraformCommands.Store(0)
+	realCredentialLogPaths.Clear()
+	t.Cleanup(realCredentialLogPaths.Clear)
+
+	dir := t.TempDir()
+	stub := filepath.Join(dir, "terraform")
+	environment := filepath.Join(dir, "environment")
+	body := "#!/bin/sh\nprintf 'TF_LOG=%s\\nTF_LOG_PATH=%s\\n' \"$TF_LOG\" \"$TF_LOG_PATH\" > \"$RAW_CLI_ENVIRONMENT\"\n"
+	if err := os.WriteFile(stub, []byte(body), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("RAW_CLI_ENVIRONMENT", environment)
+	logPath := filepath.Join(dir, "trace.log")
+	t.Setenv("TF_ACC_LOG_PATH", logPath)
+	c := &cliRun{t: t, terraform: stub, dir: dir}
+	if out, err := c.command("version").CombinedOutput(); err != nil {
+		t.Fatalf("stub Terraform failed: %v\n%s", err, out)
+	}
+	raw, err := os.ReadFile(environment)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{"TF_LOG=TRACE", "TF_LOG_PATH=" + logPath} {
+		if !strings.Contains(string(raw), want) {
+			t.Errorf("raw CLI environment doesn't contain %q: %s", want, raw)
+		}
+	}
+	if got := rawTerraformCommands.Load(); got != 1 {
+		t.Fatalf("executed raw Terraform commands = %d, want 1", got)
+	}
+	err = checkRealCredentialGate(logPath)
+	if errors.Is(err, errNothingSearched) {
+		t.Errorf("executed raw command with no log was classified as no tests run: %v", err)
+	}
+	if !errors.Is(err, errRawCommandTraceMissing) {
+		t.Errorf("executed raw command with no log produced %v, want %v", err, errRawCommandTraceMissing)
+	}
+	if !realCredentialGateFailed(logPath) {
+		t.Error("executed raw command with no log returned a passing verdict")
+	}
+
+	override := filepath.Join(dir, "caller-trace.log")
+	c.env = []string{"TF_LOG_PATH=" + override}
+	cmd := c.command("version")
+	if got := getenv(cmd.Env, "TF_LOG_PATH"); got != override {
+		t.Fatalf("caller-specific log path = %q, want %q", got, override)
+	}
+	if err := os.WriteFile(override, []byte("clean caller trace\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(logPath, []byte("clean suite trace\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := checkRealCredentialGate(logPath); err != nil {
+		t.Errorf("gate didn't search the caller-specific trace: %v", err)
+	}
+}
+
+func TestRawCLICredentialGateRefusesDeletedRecordedTrace(t *testing.T) {
+	t.Parallel()
+	realCredentialLogPaths.Clear()
+	t.Cleanup(realCredentialLogPaths.Clear)
+	dir := t.TempDir()
+	suiteLog := filepath.Join(dir, "suite.log")
+	if err := os.WriteFile(suiteLog, []byte("clean suite trace\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	trace := filepath.Join(dir, "caller.log")
+	if err := os.WriteFile(trace, []byte("Authorization: Bearer planted\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	recordRealCommandLog(t, []string{"TF_LOG_PATH=" + trace})
+	if err := os.Remove(trace); err != nil {
+		t.Fatal(err)
+	}
+	if err := checkRealCredentialGate(suiteLog); err == nil {
+		t.Fatal("a clean suite log hid a recorded caller trace deleted before the suite gate")
+	}
+	if err := os.WriteFile(trace, []byte("cleaned up caller trace\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestRecordedRealCommandLogRejectsBearer(t *testing.T) {
+	t.Parallel()
+	path := filepath.Join(t.TempDir(), "caller.log")
+	if err := os.WriteFile(path, []byte("Authorization: Bearer planted\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	err := checkRecordedRealCommandLog(path)
+	if err == nil || !strings.Contains(err.Error(), "Authorization header") {
+		t.Fatalf("a planted bearer header in a recorded trace produced %v", err)
+	}
+}
+
+func recordRealCommandLog(t *testing.T, env []string) {
+	t.Helper()
+	path := getenv(env, "TF_LOG_PATH")
+	if path == "" {
+		return
+	}
+	realCredentialLogPaths.Store(path, struct{}{})
+	if path == os.Getenv("TF_ACC_LOG_PATH") {
+		return
+	}
+	key := struct {
+		t    *testing.T
+		path string
+	}{t, path}
+	if _, loaded := realCredentialLogCleanups.LoadOrStore(key, struct{}{}); loaded {
+		return
+	}
+	t.Cleanup(func() {
+		realCredentialLogCleanups.Delete(key)
+		realCredentialLogPaths.Delete(path)
+		if err := checkRecordedRealCommandLog(path); err != nil {
+			t.Errorf("caller-specific Terraform trace failed gate S4: %v", err)
+		}
+	})
+}
+
+func checkRecordedRealCommandLog(path string) error {
+	if _, err := os.Stat(path); err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return fmt.Errorf("%w: %s", errRawCommandTraceMissing, path)
+		}
+		return fmt.Errorf("could not stat the recorded Terraform trace at %s: %w", path, err)
+	}
+	return assertNoSecretInLog(path)
+}
+
+func checkRealCredentialGate(logPath string) error {
+	paths := []string{logPath}
+	var recordedErr error
+	realCredentialLogPaths.Range(func(path, _ any) bool {
+		recordedPath, ok := path.(string)
+		if !ok {
+			recordedErr = fmt.Errorf("recorded command log path is not a string: %v", path)
+			return false
+		}
+		if err := checkRecordedRealCommandLog(recordedPath); err != nil {
+			recordedErr = err
+			return false
+		}
+		paths = append(paths, recordedPath)
+		return true
+	})
+	if recordedErr != nil {
+		return recordedErr
+	}
+	err := assertNoSecretInLog(paths...)
+	if errors.Is(err, errNothingSearched) && rawTerraformCommands.Load() > 0 {
+		return errRawCommandTraceMissing
+	}
+	return err
+}
+
+func realCredentialGateFailed(logPath string) bool {
+	switch gateErr := checkRealCredentialGate(logPath); {
+	case gateErr == nil:
+		return false
+	case errors.Is(gateErr, errNothingSearched):
+		fmt.Fprintln(os.Stderr, "acceptance: gate S4 had nothing to search, no acceptance test ran")
+		return false
+	default:
+		fmt.Fprintln(os.Stderr, "acceptance:", gateErr)
+		return true
+	}
 }
 
 // realToken is the bearer the harness reads and changes the real API with.
@@ -441,7 +666,6 @@ var realTokenGate = make(chan struct{}, 1)
 
 // mintRealToken returns the harness's token, minting one when there's none
 // or it's about to expire.
-func mintRealToken() (string, error) { return mintRealTokenContext(context.Background()) }
 
 func mintRealTokenContext(ctx context.Context) (string, error) {
 	select {

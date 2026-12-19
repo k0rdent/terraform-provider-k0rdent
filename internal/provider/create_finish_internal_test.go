@@ -30,7 +30,7 @@ type finishModel struct {
 }
 
 func (m finishModel) scoped() scopedFields {
-	return scopedFields{region: m.Region, project: m.Project, id: m.ID.ValueString(), uid: m.uid, state: m.State}
+	return scopedFields{region: m.Region, project: m.Project, id: m.ID.ValueString(), uid: m.uid, state: m.State, settlement: createSettlement{name: m.State.ValueString(), outcome: settled}}
 }
 
 var finishSchema = schema.Schema{Attributes: map[string]schema.Attribute{
@@ -86,11 +86,67 @@ type finishCase struct {
 	wantNullState bool
 }
 
-func answerCreated() createAnswer {
-	return createAnswer{resp: &http.Response{StatusCode: http.StatusCreated, Status: "201 Created"}}
+// createdUID is the UID a complete create answer names and its read back confirms.
+const createdUID = "00000000-0000-4000-8000-0000000000bb"
+
+func answerCreated(id string) createAnswer {
+	return createAnswer{resp: &http.Response{StatusCode: http.StatusCreated, Status: "201 Created"}, id: id, uid: createdUID}
+}
+
+func TestCreateFinishConfirmsOwnershipBeforeSavingAnAdoptedObject(t *testing.T) {
+	for _, name := range []string{"rotation succeeds", "rotation fails"} {
+		t.Run(name, func(t *testing.T) { checkAdoptedReceiptBeforeSave(t, name == "rotation fails") })
+	}
+}
+
+func checkAdoptedReceiptBeforeSave(t *testing.T, fails bool) {
+	const id, token, uid = "tf-recovered", "original-token", "original-uid"
+	plan := finishPlan(t)
+	state := tfsdk.State{Schema: plan.Schema, Raw: tftypes.NewValue(plan.Raw.Type(), nil)}
+	private := memPrivate{}
+	var diags diag.Diagnostics
+	meta := &Meta{derivedIDs: &derivedCreateIDs{}}
+	pending, reserved := reserveCreatingDerivedID(meta, networkResourceSuffix, id, &diags)
+	if !reserved || pending.receipt == "" {
+		t.Fatalf("could not reserve the derived ID: %v", diags)
+	}
+	adoptReceipt := func(_ context.Context, _ createdAs, receipt string, ds *diag.Diagnostics) {
+		if !state.Raw.IsNull() || len(private) != 0 || receipt != pending.receipt {
+			t.Errorf("state or private data was saved before confirming the receipt")
+		}
+		if fails {
+			ds.AddError("Receipt rotation failed", "The platform refused the change.")
+		}
+	}
+	_, ok := createFinish[finishModel]{
+		claim: func(context.Context, createdAs) (finishModel, diag.Diagnostics) {
+			return finishModel{ID: types.StringValue(id), uid: uid}, nil
+		},
+		adoptReceipt: adoptReceipt,
+		read: func(context.Context, string) (finishModel, bool, diag.Diagnostics) {
+			return finishModel{ID: types.StringValue(id), uid: uid}, true, nil
+		},
+	}.run(t.Context(), convergingCreate{
+		key:  createKey{id: id, token: token, derived: true, durableToken: true, reservation: pending},
+		kind: "thing", lookupBeforeSend: true,
+		lookup: func(context.Context, string) createLookup {
+			return createLookup{found: true, uid: uid, token: token}
+		},
+	}, createRecording{plan: plan, state: &state, private: private, diags: &diags})
+	if ok == fails || diags.HasError() != fails || state.Raw.IsNull() != fails {
+		t.Fatalf("ok=%t, state null=%t, diagnostics=%v", ok, state.Raw.IsNull(), diags)
+	}
+	got, exists := ownershipReceiptKey.get(t.Context(), private)
+	if exists == fails || !fails && got != pending.receipt {
+		t.Errorf("saved receipt = %q, present=%t, rotation failed=%t", got, exists, fails)
+	}
 }
 
 func TestCreateFinish(t *testing.T) {
+	key, err := newCreateKey(types.StringNull(), false)
+	if err != nil {
+		t.Fatal(err)
+	}
 	lost := createAnswer{err: errors.New("connection reset by peer")}
 	readFailed := createLookup{resp: &http.Response{StatusCode: http.StatusInternalServerError, Status: "500 Internal Server Error"}}
 	finished := map[string]string{"network": "n1", "region": "test", "project": "elsewhere", "name": "web", "state": "active"}
@@ -100,7 +156,7 @@ func TestCreateFinish(t *testing.T) {
 
 	for name, tc := range map[string]finishCase{
 		"created, settled and read back": {
-			answers: []createAnswer{answerCreated()}, readFound: true,
+			answers: []createAnswer{answerCreated(key.id)}, readFound: true,
 			wantOK: true, wantSends: 1, wantWaits: 1, wantReads: 1,
 			wantState: finished,
 		},
@@ -108,13 +164,13 @@ func TestCreateFinish(t *testing.T) {
 		// orphaned: it carries the id, the scope and the parent, so the next
 		// refresh reads it where it is.
 		"wait fails": {
-			answers: []createAnswer{answerCreated()}, waitErr: errors.New("the platform reports state failed"),
+			answers: []createAnswer{answerCreated(key.id)}, waitErr: errors.New("the platform reports state failed"),
 			wantSends: 1, wantWaits: 1,
 			wantError: "The thing did not become active",
 			wantState: waitFailedRow,
 		},
 		"read back answers 404": {
-			answers: []createAnswer{answerCreated()}, readFound: false,
+			answers: []createAnswer{answerCreated(key.id)}, readFound: false,
 			wantSends: 1, wantWaits: 1, wantReads: 1,
 			wantError: "The new thing could not be read back",
 			wantState: waitFailedRow,
@@ -122,19 +178,19 @@ func TestCreateFinish(t *testing.T) {
 		// The read's own error is the whole story: it is not also reported as
 		// a 404.
 		"read back fails": {
-			answers: []createAnswer{answerCreated()}, readError: "Could not read the thing",
+			answers: []createAnswer{answerCreated(key.id)}, readError: "Could not read the thing",
 			wantSends: 1, wantWaits: 1, wantReads: 1,
 			wantError: "Could not read the thing",
 			wantState: waitFailedRow,
 		},
 		"lost answer, then the lookup finds it": {
-			answers: []createAnswer{lost}, lookup: createLookup{found: true}, readFound: true,
+			answers: []createAnswer{lost}, lookup: createLookup{found: true, uid: createdUID}, readFound: true,
 			wantOK: true, wantSends: 1, wantWaits: 1, wantReads: 1,
 			wantWarning: "was created, though the create did not say so",
 			wantState:   finished,
 		},
 		"lost answer, the lookup finds nothing, and the resend lands": {
-			answers: []createAnswer{lost, answerCreated()}, readFound: true,
+			answers: []createAnswer{lost, answerCreated(key.id)}, readFound: true,
 			wantOK: true, wantSends: 2, wantWaits: 1, wantReads: 1,
 			wantState: finished,
 		},
@@ -153,13 +209,10 @@ func TestCreateFinish(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			ctx := context.Background()
-			key, err := newCreateKey(types.StringNull(), false)
-			if err != nil {
-				t.Fatal(err)
-			}
 			var sends, waits, reads int
 			create := convergingCreate{
-				key: key, kind: "thing", what: "create the thing", resourceName: ResourceName("thing"),
+				operation: "createThing",
+				key:       key, kind: "thing", what: "create the thing", resourceName: ResourceName("thing"),
 				importID: func(id string) string { return id },
 				send: func(context.Context) createAnswer {
 					a := tc.answers[min(sends, len(tc.answers)-1)]
@@ -171,12 +224,11 @@ func TestCreateFinish(t *testing.T) {
 
 			plan := finishPlan(t)
 			state := tfsdk.State{Schema: plan.Schema, Raw: tftypes.NewValue(plan.Raw.Type(), nil)}
-			const readUID = "00000000-0000-4000-8000-0000000000bb"
+			const readUID = createdUID
 			resp := resource.CreateResponse{}
 			freshPrivate(t, &resp.Private, nil)
 			var diags diag.Diagnostics
 			got, ok := createFinish[finishModel]{
-				operation:  "createThing",
 				target:     clusterTarget{region: "test", project: "elsewhere"},
 				parentAttr: "network", parentID: "n1",
 				wait: func(_ context.Context, waited string) error {
@@ -198,7 +250,7 @@ func TestCreateFinish(t *testing.T) {
 						Name: types.StringValue("web"), State: types.StringValue("active"), uid: readUID,
 					}, tc.readFound, readDiags
 				},
-			}.run(ctx, create, plan, &state, resp.Private, &diags)
+			}.run(ctx, create, createRecording{plan: plan, state: &state, private: resp.Private, diags: &diags})
 
 			if ok != tc.wantOK {
 				t.Errorf("ok = %t, want %t: %v", ok, tc.wantOK, diags)
@@ -259,7 +311,7 @@ func TestCreateFinishReportsAWaitFailureTheKindsWay(t *testing.T) {
 	state := tfsdk.State{Schema: plan.Schema, Raw: tftypes.NewValue(plan.Raw.Type(), nil)}
 	var diags diag.Diagnostics
 	_, ok := createFinish[finishModel]{
-		operation: "createThing", target: clusterTarget{region: "test", project: "elsewhere"},
+		target:     clusterTarget{region: "test", project: "elsewhere"},
 		parentAttr: "network", parentID: "n1",
 		wait: func(context.Context, string) error {
 			return errors.New("the platform reports the thing as failed")
@@ -273,13 +325,12 @@ func TestCreateFinishReportsAWaitFailureTheKindsWay(t *testing.T) {
 			return finishModel{}, false, nil
 		},
 	}.run(context.Background(), convergingCreate{
-		key: createKey{id: "t1"}, kind: "thing", what: "create the thing",
+		operation: "createThing",
+		key:       createKey{id: "t1"}, kind: "thing", what: "create the thing",
 		send: func(context.Context) createAnswer {
-			a := answerCreated()
-			a.id = "t1"
-			return a
+			return answerCreated("t1")
 		},
-	}, plan, &state, nil, &diags)
+	}, createRecording{plan: plan, state: &state, private: nil, diags: &diags})
 	if ok {
 		t.Fatal("a failed wait finished")
 	}
@@ -307,7 +358,7 @@ func TestCreateFinishReportsACreateStillRunning(t *testing.T) {
 			state := tfsdk.State{Schema: plan.Schema, Raw: tftypes.NewValue(plan.Raw.Type(), nil)}
 			var diags diag.Diagnostics
 			_, ok := createFinish[finishModel]{
-				operation: "createThing", target: clusterTarget{region: "test", project: "elsewhere"},
+				target:     clusterTarget{region: "test", project: "elsewhere"},
 				parentAttr: "network", parentID: "n1",
 				wait: func(context.Context, string) error { return stopped },
 				reportWait: func(*diag.Diagnostics, string, error) {
@@ -318,15 +369,28 @@ func TestCreateFinishReportsACreateStillRunning(t *testing.T) {
 					return finishModel{}, false, nil
 				},
 			}.run(context.Background(), convergingCreate{
-				key: createKey{id: "t1"}, kind: "thing", what: "create the thing", resourceName: ResourceName("thing"),
+				operation: "createThing",
+				key:       createKey{id: "t1"}, kind: "thing", what: "create the thing", resourceName: ResourceName("thing"),
 				send: func(context.Context) createAnswer {
-					a := answerCreated()
-					a.id = "t1"
-					return a
+					return answerCreated("t1")
 				},
-			}, plan, &state, nil, &diags)
+			}, createRecording{plan: plan, state: &state, private: nil, diags: &diags})
 			if ok {
 				t.Fatal("a create still running finished")
+			}
+			if got := stateID(t, state); got != "t1" {
+				t.Errorf("id in state = %q, want t1", got)
+			}
+			if stopped.interrupted {
+				// Terraform halts an interrupted run anyway, and a warning
+				// keeps the row untainted so the next apply waits for it.
+				if errs := diags.Errors(); len(errs) != 0 {
+					t.Fatalf("errors = %v, want none, so Terraform doesn't taint the row", errs)
+				}
+				containsAll(t, "the warning", diagText(diags), "The thing is still being created",
+					"The run was interrupted while the thing was `creating`", "State records it untainted",
+					"apply waits for this same thing")
+				return
 			}
 			if errs := diags.Errors(); len(errs) != 1 {
 				t.Fatalf("errors = %v, want one, so the apply exits 1", errs)
@@ -340,11 +404,8 @@ func TestCreateFinishReportsACreateStillRunning(t *testing.T) {
 					t.Errorf("the error does not say %q:\n%s", want, text)
 				}
 			}
-			if raise := strings.Contains(text, "`timeouts`"); raise == stopped.interrupted {
-				t.Errorf("the error names the timeout = %v, want %v:\n%s", raise, !stopped.interrupted, text)
-			}
-			if got := stateID(t, state); got != "t1" {
-				t.Errorf("id in state = %q, want t1", got)
+			if !strings.Contains(text, "`timeouts`") {
+				t.Errorf("the error doesn't name the timeout:\n%s", text)
 			}
 		})
 	}
@@ -368,6 +429,10 @@ func assertFirstError(t *testing.T, diags diag.Diagnostics, want string) {
 // the read after a 504 that names it.
 func TestACreateRecordsTheUIDBeforeItsWait(t *testing.T) {
 	const made = "00000000-0000-4000-8000-0000000000aa"
+	key, err := newCreateKey(types.StringNull(), false)
+	if err != nil {
+		t.Fatal(err)
+	}
 	status := func(code int) createAnswer {
 		return createAnswer{resp: &http.Response{StatusCode: code, Status: http.StatusText(code)}}
 	}
@@ -377,20 +442,18 @@ func TestACreateRecordsTheUIDBeforeItsWait(t *testing.T) {
 		lookup  createLookup
 		timeout bool
 	}{
-		"201":                             {answer: createAnswer{resp: answerCreated().resp, uid: made}},
-		"lost answer, then read back":     {answer: createAnswer{err: errors.New("connection reset by peer")}, lookup: found},
-		"409, then read back":             {answer: status(http.StatusConflict), lookup: found},
-		"502, then read back":             {answer: status(http.StatusBadGateway), lookup: found},
-		"504 naming it, then read back":   {answer: status(http.StatusGatewayTimeout), lookup: found, timeout: true},
-		"201 naming none, nothing to add": {answer: answerCreated()},
+		"201":                           {answer: createAnswer{resp: status(http.StatusCreated).resp, id: key.id, uid: made}},
+		"lost answer, then read back":   {answer: createAnswer{err: errors.New("connection reset by peer")}, lookup: found},
+		"409, then read back":           {answer: status(http.StatusConflict), lookup: found},
+		"502, then read back":           {answer: status(http.StatusBadGateway), lookup: found},
+		"504 naming it, then read back": {answer: status(http.StatusGatewayTimeout), lookup: found, timeout: true},
+		"201 naming the ID without a UID, then read back": {
+			answer: createAnswer{resp: status(http.StatusCreated).resp, id: key.id}, lookup: found},
 	} {
 		t.Run(name, func(t *testing.T) {
-			key, err := newCreateKey(types.StringNull(), false)
-			if err != nil {
-				t.Fatal(err)
-			}
 			create := convergingCreate{
-				key: key, kind: "thing", what: "create the thing", resourceName: ResourceName("thing"),
+				operation: "createThing",
+				key:       key, kind: "thing", what: "create the thing", resourceName: ResourceName("thing"),
 				importID: func(id string) string { return id },
 				send:     func(context.Context) createAnswer { return tc.answer },
 				lookup:   func(context.Context, string) createLookup { return tc.lookup },
@@ -404,14 +467,14 @@ func TestACreateRecordsTheUIDBeforeItsWait(t *testing.T) {
 			freshPrivate(t, &resp.Private, nil)
 			var diags diag.Diagnostics
 			createFinish[finishModel]{
-				operation: "createThing", target: clusterTarget{region: "test", project: "elsewhere"},
+				target:     clusterTarget{region: "test", project: "elsewhere"},
 				parentAttr: "network", parentID: "n1",
 				wait: func(context.Context, string) error { return errors.New("the platform reports the thing as failed") },
 				read: func(context.Context, string) (finishModel, bool, diag.Diagnostics) {
 					t.Error("read after a failed wait")
 					return finishModel{}, false, nil
 				},
-			}.run(context.Background(), create, plan, &state, resp.Private, &diags)
+			}.run(context.Background(), create, createRecording{plan: plan, state: &state, private: resp.Private, diags: &diags})
 			assertFirstError(t, diags, "The thing did not become active")
 			want := made
 			if tc.answer.uid == "" && !tc.lookup.found {

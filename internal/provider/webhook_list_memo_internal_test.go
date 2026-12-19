@@ -59,13 +59,13 @@ func listedSubscriptionID(i int) string { return fmt.Sprintf("0f8fad5b-d9cb-469f
 
 // The contract has no read of one subscription, so each one's refresh reads
 // the whole list. Read that way, a configuration of n subscriptions makes n
-// lists of n rows on every plan: the quadratic shape docs/performance.md was
+// lists of n rows on every plan: the quadratic shape docs/guides/performance.md was
 // measured to catch. One provider process serves one plan, and a refresh of
 // every subscription in it reads the list once.
 func TestARefreshOfManySubscriptionsReadsTheListOnce(t *testing.T) {
 	const n = 20
 	server, lists := webhookListServer(t, n, false)
-	r := &webhookSubscriptionResource{meta: testClusterMeta(t, server.URL, time.Minute)}
+	r := withMeta(&webhookSubscriptionResource{}, testClusterMeta(t, server.URL, time.Minute))
 
 	var wg sync.WaitGroup
 	for i := range n {
@@ -219,9 +219,9 @@ func TestAListInFlightDuringAWriteIsNotKept(t *testing.T) {
 // otherwise be answered by the first one's list and report itself missing.
 func TestACreateIsReadFromAListTakenAfterIt(t *testing.T) {
 	server := webhookServer(t, http.StatusCreated, "application/json",
-		`{"id":"`+testSubscriptionID+`","signing_secret":"s","created_at":"2026-10-11T00:00:00Z"}`, testSubscriptionID)
+		`{"id":"`+testSubscriptionID+`","signing_secret":"s","created_at":"2026-10-11T00:00:00Z"}`, testSubscriptionID, 1)
 	defer server.Close()
-	r := &webhookSubscriptionResource{meta: testClusterMeta(t, server.URL, time.Minute)}
+	r := withMeta(&webhookSubscriptionResource{}, testClusterMeta(t, server.URL, time.Minute))
 	if _, found, diags := findWebhookSubscription(context.Background(), r.meta, testSubscriptionID); diags.HasError() || found {
 		t.Fatalf("before the create: found %v, %v", found, diags)
 	}
@@ -360,7 +360,7 @@ func webhookWriteServer(t *testing.T) *httptest.Server {
 // secret_version from before the rotation, and the next refresh would take
 // the rotation for one made outside Terraform.
 func TestARotationIsReadFromAListTakenAfterIt(t *testing.T) {
-	r := &webhookSubscriptionResource{meta: testClusterMeta(t, webhookWriteServer(t).URL, time.Minute)}
+	r := withMeta(&webhookSubscriptionResource{}, testClusterMeta(t, webhookWriteServer(t).URL, time.Minute))
 	if _, found, diags := findWebhookSubscription(context.Background(), r.meta, testSubscriptionID); diags.HasError() || !found {
 		t.Fatalf("before the rotation: found %v, %v", found, diags)
 	}
@@ -380,7 +380,7 @@ func TestARotationIsReadFromAListTakenAfterIt(t *testing.T) {
 // A delete is in the next lookup's list too. Answered from a list taken
 // before it, a lookup later in the same run finds a subscription that's gone.
 func TestADeleteIsNotAnsweredFromAListTakenBeforeIt(t *testing.T) {
-	r := &webhookSubscriptionResource{meta: testClusterMeta(t, webhookWriteServer(t).URL, time.Minute)}
+	r := withMeta(&webhookSubscriptionResource{}, testClusterMeta(t, webhookWriteServer(t).URL, time.Minute))
 	ctx := context.Background()
 	if _, found, diags := findWebhookSubscription(ctx, r.meta, testSubscriptionID); diags.HasError() || !found {
 		t.Fatalf("before the delete: found %v, %v", found, diags)

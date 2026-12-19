@@ -34,8 +34,7 @@ const (
 //     it does
 //  4. `terraform destroy` removes it with no untaint, and state is empty
 //
-// A cluster is told apart from one made outside Terraform by its create
-// token. An instance group carries none, so it passes on its state alone.
+// A cluster can carry a create token. An instance group has no such tag.
 func TestAccCluster_DestroyRunsPastATaintedCreateInEveryState(t *testing.T) {
 	t.Parallel()
 	if runtime.GOOS == "windows" {
@@ -51,19 +50,19 @@ func TestAccCluster_DestroyRunsPastATaintedCreateInEveryState(t *testing.T) {
 		warns []string
 	}{
 		{clusterType, "acc-tainted-creating", neverSettles, "creating",
-			[]string{"is still being created: applying this plan cancels it if this state holds it", "terraform untaint <address>"}},
+			[]string{"is still being created", "destroy-first", "create-before-destroy", "terraform untaint <address>"}},
 		{clusterType, "acc-tainted-updating", createsSlowly + " " + holdsUpgrade, "updating",
-			[]string{"is still being updated: applying this plan cancels it if this state holds it", "terraform untaint <address>"}},
+			[]string{"is still being updated", "destroy-first", "create-before-destroy", "terraform untaint <address>"}},
 		{clusterType, "acc-tainted-active", createsSlowly, "active",
-			[]string{"exists: applying this plan replaces it if this state holds it", "terraform untaint <address>"}},
+			[]string{"already exists", "Replacement can destroy the held object", "terraform untaint <address>"}},
 		{clusterType, "acc-tainted-failed", createsSlowly + " " + createFails, "failed",
-			[]string{"failed: applying this plan replaces it if this state holds it"}},
+			[]string{"as `failed`.", "Replacement can destroy the held object"}},
 		{instanceGroupType, "acc-tainted-group-creating", createsForever, "creating",
-			[]string{"is still being created: applying this plan cancels it if this state holds it", "terraform untaint <address>"}},
+			[]string{"is still being created", "destroy-first", "create-before-destroy", "terraform untaint <address>"}},
 		{instanceGroupType, "acc-tainted-group-active", createsSlowly, "active",
-			[]string{"exists: applying this plan replaces it if this state holds it", "terraform untaint <address>"}},
+			[]string{"already exists", "Replacement can destroy the held object", "terraform untaint <address>"}},
 		{instanceGroupType, "acc-tainted-group-failed", createsSlowly + " " + createFails, "failed",
-			[]string{"failed: applying this plan replaces it if this state holds it"}},
+			[]string{"as `failed`.", "Replacement can destroy the held object"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()

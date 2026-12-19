@@ -84,7 +84,7 @@ func region(id string, hosts bool) map[string]any {
 // attributes are unknown in the plan, as Terraform proposes them.
 func planProject(t *testing.T, meta *Meta, config, state map[string]tftypes.Value) resource.ModifyPlanResponse {
 	t.Helper()
-	r := &projectResource{meta: meta}
+	r := withMeta(&projectResource{}, meta)
 	base := map[string]tftypes.Value{"organization_id": str("org-ml")}
 	merged := func(over map[string]tftypes.Value) map[string]tftypes.Value {
 		out := map[string]tftypes.Value{}
@@ -259,7 +259,7 @@ func TestAProjectWithNoRegionOnThePlatformKeepsItsState(t *testing.T) {
 func TestAProjectCreateSendsItsRegion(t *testing.T) {
 	api := &regionsAPI{regions: []map[string]any{region("local", true)}}
 	meta := regionsMeta(t, api, "local")
-	r := &projectResource{meta: meta}
+	r := withMeta(&projectResource{}, meta)
 	planRaw, s := testValue(t, r, map[string]tftypes.Value{
 		"id": str("cp-production"), "organization_id": str("org-ml"), "region": str("local"),
 	})

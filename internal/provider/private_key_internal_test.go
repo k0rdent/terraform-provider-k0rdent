@@ -5,8 +5,8 @@ import (
 	"testing"
 )
 
-// The keys v0.1.0 released are read and written in its bytes, so state an
-// earlier version wrote keeps working, and one written now reads there.
+// The `uid` and `failed_read` keys are read and written in their v0.1.0
+// bytes, so state an earlier version wrote keeps working, and one written now reads there.
 func TestReleasedPrivateKeysKeepTheirBytes(t *testing.T) {
 	ctx := context.Background()
 	for _, tc := range []struct {

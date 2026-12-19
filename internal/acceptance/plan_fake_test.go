@@ -18,8 +18,40 @@ import (
 
 	tfjson "github.com/hashicorp/terraform-json"
 
+	"github.com/k0rdent/terraform-provider-k0rdent/internal/fakeserver"
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/provider"
 )
+
+func TestAccProviderConfig_APIKeyReadsTheCatalog(t *testing.T) {
+	fakeOnly(t, "it uses the fake's per-run API key")
+	t.Parallel()
+	c := newCLIRun(t)
+	secrets, err := fakeserver.ReadSecrets(filepath.Join(pipelineScratch, "fake-secrets.env"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	key := secrets["FAKE_API_KEY"]
+	if key == "" {
+		t.Fatal("the fake did not provide an API key")
+	}
+	c.addEnv(provider.EnvVar("CLIENT_ID"), "")
+	c.addEnv(provider.EnvVar("CLIENT_SECRET"), "")
+	c.addEnv(provider.EnvVar("API_KEY"), key)
+	c.write(fmt.Sprintf(`
+data %[1]q "catalog" {
+  id = %[2]q
+}
+
+output "catalog_id" {
+  value = data.%[1]s.catalog.id
+}
+`, provider.ResourceName("cluster_type"), accClusterType))
+	out, code := c.runCode("plan", "-detailed-exitcode")
+	if code != 2 {
+		t.Fatalf("API-key plan exited %d, want 2:\n%s", code, out)
+	}
+	mustSay(t, "API-key plan", out, "Authenticating with an API key", fmt.Sprintf("catalog_id = %q", accClusterType))
+}
 
 // TestAccProviderConfig_ConfiguredScopeAndCredentials is the configuration layer, as make plan-fake runs it:
 // what the shipped binary exposes, and how it behaves when the credential is
@@ -39,14 +71,6 @@ func TestAccProviderConfig_ConfiguredScopeAndCredentials(t *testing.T) { //nolin
   }
 }
 
-provider "%[1]s" {
-  endpoint = var.endpoint
-  region   = "us-texas-1"
-  project  = "demo"
-}
-
-variable "endpoint" { type = string }
-
 data "%[1]s_cluster_types" "catalog" {}
 
 output "catalog_size" { value = length(data.%[1]s_cluster_types.catalog.cluster_types) }
@@ -55,7 +79,7 @@ output "catalog_size" { value = length(data.%[1]s_cluster_types.catalog.cluster_
 	env := append(environWithout("TF_CLI_CONFIG_FILE", provider.EnvVar("CLIENT_ID"), provider.EnvVar("CLIENT_SECRET"), provider.EnvVar("API_KEY")),
 		"TF_CLI_CONFIG_FILE="+filepath.Join(dir, "terraform.rc"))
 	plan := func(more ...string) (string, error) {
-		_, all, err := execIn(append(slices.Clip(env), more...), dir, "", os.Getenv("TF_ACC_TERRAFORM_PATH"), "plan", "-no-color", "-var", "endpoint="+endpoint)
+		_, all, err := execIn(append(slices.Clip(env), more...), dir, "", os.Getenv("TF_ACC_TERRAFORM_PATH"), "plan", "-no-color")
 		return string(all), err
 	}
 	// The product token comes after the CLI's own, as HashiCorp's SDK writes the header.
@@ -195,8 +219,11 @@ func schemaFindings(s *tfjson.ProviderSchemas, name string) []string {
 	var found []string
 	for _, p := range s.Schemas {
 		attrs := p.ConfigSchema.Block.Attributes
-		if got := slices.Sorted(maps.Keys(attrs)); !slices.Equal(got, []string{"default_tags", "delete_nonempty_projects", "endpoint", "operation_timeout", "poll_interval", "project", "region"}) {
+		if got := slices.Sorted(maps.Keys(attrs)); !slices.Equal(got, []string{"adopt_only", "api_version", "default_tags", "delete_nonempty_projects", "endpoint", "operation_timeout", "poll_interval", "project", "region"}) {
 			found = append(found, fmt.Sprintf("the provider's attributes are %v", got))
+		}
+		for n := range p.ConfigSchema.Block.NestedBlocks {
+			found = append(found, "the provider declares nested block "+n)
 		}
 		for n, a := range attrs {
 			if !a.Optional || a.Sensitive || a.Description == "" {
@@ -238,7 +265,7 @@ func TestSchemaFindings(t *testing.T) {
 	attr := func(a tfjson.SchemaAttribute) *tfjson.SchemaAttribute { return &a }
 	good := func() *tfjson.ProviderSchemas {
 		attrs := map[string]*tfjson.SchemaAttribute{}
-		for _, n := range []string{"default_tags", "delete_nonempty_projects", "endpoint", "operation_timeout", "poll_interval", "project", "region"} {
+		for _, n := range []string{"adopt_only", "api_version", "default_tags", "delete_nonempty_projects", "endpoint", "operation_timeout", "poll_interval", "project", "region"} {
 			attrs[n] = attr(tfjson.SchemaAttribute{Optional: true, Description: "d"})
 		}
 		block := func(a map[string]*tfjson.SchemaAttribute) *tfjson.Schema {
@@ -260,6 +287,13 @@ func TestSchemaFindings(t *testing.T) {
 		"described false":                           func(p *tfjson.ProviderSchema) { p.ConfigSchema.Block.Attributes["region"].Description = "" },
 		"the provider exposes organization": func(p *tfjson.ProviderSchema) {
 			p.ConfigSchema.Block.Attributes["organization"] = attr(tfjson.SchemaAttribute{Optional: true, Description: "d"})
+		},
+		"the provider declares nested block credentials": func(p *tfjson.ProviderSchema) {
+			p.ConfigSchema.Block.NestedBlocks = map[string]*tfjson.SchemaBlockType{"credentials": {
+				Block: &tfjson.SchemaBlock{Attributes: map[string]*tfjson.SchemaAttribute{
+					"client_secret": attr(tfjson.SchemaAttribute{Optional: true, Description: "d"}),
+				}},
+			}}
 		},
 		"the provider registers no data source": func(p *tfjson.ProviderSchema) { p.DataSourceSchemas = nil },
 		"resource q_sa does not start with p_":  func(p *tfjson.ProviderSchema) { p.ResourceSchemas["q_sa"] = p.ResourceSchemas["p_sa"] },

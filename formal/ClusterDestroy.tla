@@ -9,6 +9,11 @@ Pools == {"cpu", "gpu"}
 BusyStates == {"busy", "cancelling"}
 Deletable == {"active", "failed"}
 
+\* This model starts with valid ownership evidence and holds receipts fixed.
+\* TestClusterDeleteReceiptDecision checks the receipt prerequisite in Go.
+\* TestClusterReceiptLoss checks that a missing receipt stops deletion and
+\* preserves state until the original receipt returns.
+
 \* remote.fails counts teardowns that settled failed. The fake fails a cluster's
 \* first teardown once when its name asks for it (fakeapi/main.go#clusterFailsTeardown).
 \* asks counts this run's DELETEs that didn't follow a wait for a busy operation
@@ -23,7 +28,8 @@ MaxAsks == 3
 
 \* The provider's UID check (cluster_cancel.go#clusterDelete.observe, clusterAnother).
 \* Plant "skip-uid-check" removes it.
-Another == remote.uid # 1 /\ Plant # "skip-uid-check"
+HeldUID == IF tracked THEN 1 ELSE 0
+Another == remote.uid # HeldUID /\ Plant # "skip-uid-check"
 
 Init ==
     /\ phase = "preread"
@@ -37,6 +43,8 @@ Init ==
     /\ interrupted = FALSE
     /\ asks = 0 /\ waited = FALSE
 
+\* This edge includes destroy-time refresh. A foreign observation leaves the
+\* old row and UID in state so the delete preread can diagnose that mismatch.
 ReadBeforeDelete ==
     /\ phase = "preread"
     /\ phase' = CASE remote.state = "absent" \/ Another -> "commit"

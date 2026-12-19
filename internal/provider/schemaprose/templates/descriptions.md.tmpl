@@ -1,0 +1,33 @@
+{{ define "default" -}}Defaults to {{ . }}.{{- end }}
+{{ define "constraints" -}}**Constraints:** {{ . }}{{- end }}
+{{ define "sensitive" -}}**Sensitive:** Terraform hides it in plan and apply output, but it's still written to state.{{- end }}
+{{ define "ephemeral-sensitive" -}}**Sensitive:** Terraform hides it in output, and an ephemeral resource's values are never written to plan or state.{{- end }}
+{{ define "write-only" -}}**Write-only:** Terraform sends it to the provider and never writes it to plan or state.{{- end }}
+
+{{ define "replacement-guard" -}}
+{{ if .Guarded }} (needs `{{ .AllowReplace }} = true`){{ end }}
+{{- end }}
+{{ define "replace" -}}**Forces replacement**{{ template "replacement-guard" . }}.{{- end }}
+{{ define "conditional-replace" -}}**Can force replacement**{{ template "replacement-guard" . }}: {{ .Condition }}.{{- end }}
+{{ define "region-in-project" -}}
+**Can force replacement**{{ template "replacement-guard" . }}: when `project` changes with it, to a project in the new region. The provider rejects a known region mismatch at plan time{{ if .Guarded }}, `{{ .AllowReplace }} = true` or not{{ end }}. If the provider can't determine the project's region, the platform checks it at apply.
+{{- end }}
+
+{{ define "timeouts" -}}
+How long each operation may take before it fails. {{ if .Hardware }}By default, `create` and `delete` each wait up to `{{ .LongDefault }}`. Every other operation defaults{{ else }}Each operation left out defaults{{ end }} to the provider's `operation_timeout`. That timeout is `{{ .Default }}` unless the provider block or `{{ .Env }}` sets it.
+{{- end }}
+{{ define "timeout-operation" -}}
+{{ if eq . "create" -}}Bounds the whole create, including the wait until the platform reports it ready.
+{{- else if eq . "read" -}}Bounds the whole read.
+{{- else if eq . "update" -}}Bounds the whole update, including the wait until the platform settles.
+{{- else if eq . "delete" -}}Bounds the whole destroy, including the wait until the platform reports it gone.
+{{- else if eq . "open" -}}Bounds opening it, including the wait while the cluster is creating or updating.
+{{- else if eq . "invoke" -}}Bounds the whole invocation, including any wait until the platform settles.
+{{- end }}
+{{- end }}
+{{ define "timeout-default" -}}
+Left out, it defaults to the provider's `operation_timeout`, which is `{{ .Default }}` unless the provider block or `{{ .Env }}` sets it.
+{{- end }}
+{{ define "timeout-long-default" -}}
+Left out, it defaults to `{{ .LongDefault }}`, or to the provider's `operation_timeout` once the provider block or `{{ .Env }}` sets it.
+{{- end }}

@@ -358,9 +358,9 @@ resource %q "test" {
 			typ: webhookType, noun: "subscription",
 			replacing: []string{"event_types", "url"},
 			prelude:   noPrelude,
-			base: func(string) block {
+			base: func(name string) block {
 				return block{
-					"url":               q("url", "https://hooks.example.com/inv"),
+					"url":               q("url", "https://hooks.example.com/"+name),
 					"event_types":       `event_types = ["io.k0rdent.cluster.ready.v1"]`,
 					"secret_wo":         `secret_wo = sha256("inv-subscription")`,
 					"secret_wo_version": "secret_wo_version = 1",

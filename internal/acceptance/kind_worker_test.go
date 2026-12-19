@@ -44,7 +44,7 @@ func pauseKindWorkflowWorker(t *testing.T) func() {
 	return func() {
 		t.Helper()
 		if err := resume(); err != nil {
-			t.Fatalf("resume the kind workflow worker before the destroy apply: %v", err)
+			t.Fatalf("resume the kind workflow worker: %v", err)
 		}
 	}
 }
@@ -57,6 +57,13 @@ func pauseWorkflowWorker(ctx context.Context, kubeContext, apiEndpoint, namespac
 	}
 	args := func(args ...string) []string {
 		return append([]string{"--context", kubeContext, "-n", namespace}, args...)
+	}
+	mode, err := run(ctx, args("get", "configmap/workflow-config", "-o", "jsonpath={.data.MOCK_MODE}")...)
+	if err != nil {
+		return nil, fmt.Errorf("read the kind workflow worker's mock mode: %w", err)
+	}
+	if strings.TrimSpace(mode) != "true" {
+		return nil, errors.New("the kind workflow worker must explicitly use MOCK_MODE=true")
 	}
 	replicas, err := run(ctx, args("get", "deployment/"+kindWorkerDeployment, "-o", "jsonpath={.spec.replicas}")...)
 	if err != nil {
@@ -157,7 +164,7 @@ func requireLoopbackURL(name, rawURL string) error {
 }
 
 func runKindKubectl(ctx context.Context, args ...string) (string, error) {
-	cmd := exec.CommandContext(ctx, "kubectl", args...) //nolint:gosec // requireLocalKindContext restricts the context and cluster server to local kind
+	cmd := exec.CommandContext(ctx, "kubectl", args...)
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		return string(out), fmt.Errorf("kubectl %s: %w: %s", strings.Join(args, " "), err, strings.TrimSpace(string(out)))
@@ -173,7 +180,10 @@ func TestPauseWorkflowWorkerResumeRestoresOnce(t *testing.T) {
 		if args[0] == "config" {
 			return "https://127.0.0.1:6443\n", nil
 		}
-		if args[4] == "get" {
+		switch args[5] {
+		case "configmap/workflow-config":
+			return "true\n", nil
+		case "deployment/workflow-worker":
 			return "2\n", nil
 		}
 		return "", nil
@@ -182,8 +192,8 @@ func TestPauseWorkflowWorkerResumeRestoresOnce(t *testing.T) {
 	if err != nil {
 		t.Fatalf("pause a guarded kind stack: %v", err)
 	}
-	if len(commands) != 4 {
-		t.Fatalf("pause ran %d kubectl commands, want 4: %v", len(commands), commands)
+	if len(commands) != 5 {
+		t.Fatalf("pause ran %d kubectl commands, want 5: %v", len(commands), commands)
 	}
 	if err = resume(); err != nil {
 		t.Fatalf("resume: %v", err)
@@ -191,14 +201,14 @@ func TestPauseWorkflowWorkerResumeRestoresOnce(t *testing.T) {
 	if err = resume(); err != nil {
 		t.Fatalf("resume a second time: %v", err)
 	}
-	if len(commands) != 6 {
-		t.Fatalf("two resumes ran %d total kubectl commands, want 6: %v", len(commands), commands)
+	if len(commands) != 7 {
+		t.Fatalf("two resumes ran %d total kubectl commands, want 7: %v", len(commands), commands)
 	}
-	if !strings.Contains(commands[4], "scale deployment/workflow-worker --replicas=2") {
-		t.Fatalf("resume command %q didn't restore the original two replicas", commands[4])
+	if !strings.Contains(commands[5], "scale deployment/workflow-worker --replicas=2") {
+		t.Fatalf("resume command %q didn't restore the original two replicas", commands[5])
 	}
-	if !strings.Contains(commands[5], "rollout status deployment/workflow-worker") {
-		t.Fatalf("resume command %q didn't wait for availability", commands[5])
+	if !strings.Contains(commands[6], "rollout status deployment/workflow-worker") {
+		t.Fatalf("resume command %q didn't wait for availability", commands[6])
 	}
 }
 
@@ -214,13 +224,17 @@ func TestPauseWorkflowWorkerGuardRunsBeforeScale(t *testing.T) {
 		{name: "non-kind context", kubeContext: "production", endpoint: "http://127.0.0.1:14000"},
 		{name: "non-loopback endpoint", kubeContext: "kind-k0rdent-rc5", endpoint: "https://api.example.com"},
 		{name: "remote context server", kubeContext: "kind-x", endpoint: "http://127.0.0.1:14000", server: "https://api.example.com", wantCalls: 1},
+		{name: "mock mode off", kubeContext: "kind-x", endpoint: "http://127.0.0.1:14000", server: "https://127.0.0.1:6443", wantCalls: 2},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			var calls []string
 			resume, err := pauseWorkflowWorker(context.Background(), tc.kubeContext, tc.endpoint, "test-namespace", func(_ context.Context, args ...string) (string, error) {
 				calls = append(calls, strings.Join(args, " "))
-				return tc.server, nil
+				if args[0] == "config" {
+					return tc.server, nil
+				}
+				return "false", nil
 			})
 			if err == nil {
 				t.Fatal("an unsafe stack was accepted")
@@ -279,6 +293,9 @@ func TestPauseWorkflowWorkerWaitAllowsPodsAlreadyGone(t *testing.T) {
 		}
 		switch args[4] {
 		case "get":
+			if args[5] == "configmap/workflow-config" {
+				return "true", nil
+			}
 			return "1\n", nil
 		case "wait":
 			return "", errors.New("kubectl wait: exit status 1: error: no matching resources found")

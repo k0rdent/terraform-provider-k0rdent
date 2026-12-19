@@ -24,7 +24,7 @@ import (
 // already kept plans nothing, and so does one a cancel left `failed`, kept or
 // not, so the advice would ask for what's already the case.
 func TestAFailedClusterWarningAdvisesKeepOnlyWhereThePlanWaits(t *testing.T) {
-	const advice = "To keep the cluster as it is, and plan no change for it, set `on_failed = \"keep\"`."
+	const advice = "To skip recovery, set `on_failed = \"keep\"`."
 	for _, tc := range []struct {
 		name   string
 		reason string
@@ -126,10 +126,65 @@ func TestUnattendedRecoveryAdvisesNoManualCommand(t *testing.T) {
 	}
 }
 
-// A create under a create token whose wait times out is replaced by the next
-// apply, so it isn't told to untaint, and its row carries the token mark a
-// destroy reads.
-func TestATokenCreateThatTimesOutAdvisesNoUntaint(t *testing.T) {
+func TestEmptyStateRefusalDoesNotOfferReplacement(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		keeps bool
+	}{
+		{name: "ordinary create"},
+		{name: "kept create", keeps: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) { checkEmptyStateRefusalText(t, tc.keeps) })
+	}
+	t.Run("null prior state stays a create and cannot adopt", checkNullStateCannotAdoptWithReplaceOptIn)
+}
+
+func checkEmptyStateRefusalText(t *testing.T, keeps bool) {
+	t.Helper()
+	var diags diag.Diagnostics
+	existing{kind: "cluster", resourceName: ResourceName(clusterResourceSuffix), id: "c1", state: "active",
+		tagged: true, keeps: keeps}.refuse(&diags)
+	text := diagText(diags)
+	containsAll(t, "the existing-object refusal", text, "If this state already holds it")
+	if !strings.Contains(strings.ToLower(text), "choose another `id`") {
+		t.Errorf("the refusal doesn't offer another id:\n%s", text)
+	}
+	if !keeps {
+		containsAll(t, "the unmanaged-object advice", text, "terraform import <address>")
+	}
+	for _, wrong := range []string{
+		"Choose another `id`, or set `allow_replace = true`",
+		"Otherwise choose another `id`. To replace it on purpose",
+	} {
+		if strings.Contains(text, wrong) {
+			t.Errorf("the refusal offers replacement without held state: %q\n%s", wrong, text)
+		}
+	}
+}
+
+func checkNullStateCannotAdoptWithReplaceOptIn(t *testing.T) {
+	platform := hardwarePlatform(t, "cluster")
+	platform.set("active")
+	platform.conflictOnCreate = true
+	run := hardwareRun(t, "cluster", platform,
+		map[string]tftypes.Value{allowReplaceAttribute: tftypes.NewValue(tftypes.Bool, true)}, nil)
+	null := tftypes.NewValue(run.obj, nil)
+	planned := run.plan(null, nil)
+	if len(planned.replace) != 0 {
+		t.Errorf("null prior state requires replacement of %v", planned.replace)
+	}
+	got := run.apply(context.Background(), null, planned)
+	if len(diagnosticErrors(got.diags)) == 0 || !got.state.IsNull() {
+		t.Errorf("apply state null = %t, diagnostics = %v, want a refused create with empty state",
+			got.state.IsNull(), diagnosticErrors(got.diags))
+	}
+	if n := platform.sent(http.MethodPost, ""); n != 1 {
+		t.Errorf("creates sent = %d, want one refused create and no adoption", n)
+	}
+}
+
+// A token alone does not prevent timeout taint. Keep the current row by untainting first.
+func TestATokenCreateThatTimesOutWarnsBeforeReplacement(t *testing.T) {
 	t.Parallel()
 	platform := hardwarePlatform(t, "cluster")
 	run := hardwareRun(t, "cluster", platform, map[string]tftypes.Value{
@@ -139,7 +194,7 @@ func TestATokenCreateThatTimesOutAdvisesNoUntaint(t *testing.T) {
 	got := run.apply(context.Background(), null, run.plan(null, nil))
 	text := strings.Join(diagnosticErrors(got.diags), "\n")
 	record := protocolCreateRecord(t, got.private)
-	if !strings.Contains(text, "The cluster is still being created") || strings.Contains(text, "terraform untaint") || !record.TokenSent {
+	if !strings.Contains(text, "The cluster is still being created") || !strings.Contains(text, "terraform untaint") || !strings.Contains(text, "create-before-destroy") || !record.TokenSent {
 		t.Errorf("create record %+v, errors:\n%s", record, text)
 	}
 }
@@ -197,9 +252,9 @@ func TestATokenCreatedClusterGetsNoManualAdviceAtEachStep(t *testing.T) {
 	}
 }
 
-// A random create token is never sent again, so a replacement without it
-// can't be adopted by the next apply. The refresh advises an import instead.
-func TestARandomTokenCreatedClusterReplacedWithoutTokenAdvisesImport(t *testing.T) {
+// A derived token recovers a replacement only when that object carries the
+// token this state recorded. Otherwise the next apply cannot adopt it by itself.
+func TestADerivedTokenCreatedClusterReplacedWithoutTokenAdvisesImport(t *testing.T) {
 	t.Parallel()
 	platform := hardwarePlatform(t, "cluster")
 	platform.createState = "active"
@@ -210,7 +265,7 @@ func TestARandomTokenCreatedClusterReplacedWithoutTokenAdvisesImport(t *testing.
 		t.Fatalf("create: %v", errs)
 	}
 	if record := protocolCreateRecord(t, created.private); record.TokenSent || record.TagDigest == "" {
-		t.Fatalf("random-token create record = %+v, want no durable token mark and its digest", record)
+		t.Fatalf("derived create record = %+v, want no durable token mark and its digest", record)
 	}
 
 	platform.body["uid"] = identityOther
@@ -243,7 +298,7 @@ func TestATokenCreatedClusterDestroyTimeoutAdvisesNoUntaint(t *testing.T) {
 	}))
 	t.Cleanup(server.Close)
 	for _, marked := range []bool{false, true} {
-		r := &clusterResource{meta: testClusterMeta(t, server.URL, 300*time.Millisecond)}
+		r := withMeta(&clusterResource{}, testClusterMeta(t, server.URL, 300*time.Millisecond))
 		raw, s := testValue(t, r, existingCluster(map[string]tftypes.Value{"uid": str(identityHeld), "state": str("creating"),
 			onDestroyBusyAttribute: str(destroyWaits)}))
 		req := resource.DeleteRequest{State: tfsdk.State{Raw: raw, Schema: s.Schema}}

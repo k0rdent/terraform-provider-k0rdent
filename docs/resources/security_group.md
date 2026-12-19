@@ -8,7 +8,7 @@ description: |-
   Rules are evaluated first-match in list order, and ingress and egress are independent. Only a VPC on the nico fabric backend can carry security groups.
   The platform adds no rules to a group. On the nico fabric, traffic that no rule permits is denied, in both directions. Rules the operator sets for the site are checked before the group's, so a site permit or deny wins over the group. Replies to a connection a node opened through a stateful egress rule are let back in. A change can take up to a few minutes to reach the nodes, and the cluster's Kubernetes API address isn't filtered at all.
   Requires region and project on the provider.
-  What replaces it. Changing id, project or region cannot be done in place and replaces the security group. A project is locked to one region, so a plan that changes region fails unless project changes with it, to a project in that region. Everything else changes in place.
+  What replaces it. Changing id or project cannot be done in place and replaces the security group. Some changes to region replace it too. To change region, set project to a project in the new region. The provider rejects a known region mismatch at plan time. If it can't determine the project's region, the platform checks it at apply. Everything else changes in place.
 ---
 
 # k0rdent_security_group (Resource)
@@ -23,7 +23,7 @@ The platform adds no rules to a group. On the `nico` fabric, traffic that no rul
 
 Requires `region` and `project` on the provider.
 
-**What replaces it.** Changing `id`, `project` or `region` cannot be done in place and replaces the security group. A project is locked to one region, so a plan that changes `region` fails unless `project` changes with it, to a project in that region. Everything else changes in place.
+**What replaces it.** Changing `id` or `project` cannot be done in place and replaces the security group. Some changes to `region` replace it too. To change `region`, set `project` to a project in the new region. The provider rejects a known region mismatch at plan time. If it can't determine the project's region, the platform checks it at apply. Everything else changes in place.
 
 ## Example Usage
 
@@ -110,27 +110,39 @@ resource "k0rdent_security_group" "office_access" {
 
 ### Optional
 
+> **NOTE**: [Write-only arguments](https://developer.hashicorp.com/terraform/language/resources/ephemeral#write-only-arguments) are supported in Terraform 1.11 and later.
+
+- `create_token` (String, [Write-only](https://developer.hashicorp.com/terraform/language/resources/ephemeral#write-only-arguments)) An optional token that links a retry to its first security group create. Use a new token for each new object across all states and workspaces, including after a destroy. Include `each.key` or `count.index` for repeated instances. Generate the token before the first apply. Save it with the object's configuration, for example in your pipeline's deployment record. Reuse that value on every retry. When `id` is omitted, the provider derives a stable `tf-` ID from the token and the configured scope. If a new create after state loss finds an existing security group, the original token can recover it without import. The provider checks the returned UID consistently, along with scope, the exact token and applicable claim inputs. A token alone cannot identify the original UID. A successful adoption verifies the new receipt on a fresh read. Cleanup skips a copy with a superseded receipt. Terraform keeps the token out of the plan and state. Use an ephemeral input variable for a saved plan. Adding a token to a resource already held in state keeps its existing ID.
+
+Recovering the security group updates `display_name`, `description`, `tags` and the `ingress` and `egress` rules to the configuration. Recovery fails if the platform doesn't report those values as planned afterward. The plan refuses a VPC's default group, which the platform owns. **Constraints:** Must contain at least one non-whitespace character. **Write-only:** Terraform sends it to the provider and never writes it to plan or state.
 - `description` (String) Free-form text describing it, for people to read.
 - `display_name` (String) Human-friendly name. Free text, not unique.
 - `egress` (Block List) Rules filtering traffic leaving the instance, in evaluation order.
 
 Rules are stateless by default. On the `nico` fabric, an egress `tcp` or `udp` rule with a `destination_port_range` and no `source_port_range` is stateful. Return traffic for that rule needs no matching ingress rule. It is a property of the enforcement and is not reported back, so nothing in this schema can show it. (see [below for nested schema](#nestedblock--egress))
-- `id` (String) Group name, unique in the project among live groups. Omit it to generate an ID from `tf-` and 16 hex digits. The provider can use that ID to look up a create whose reply was lost.
+- `id` (String) Group name, unique in the project among live groups. Omit it to generate a `tf-` ID with 16 hex digits. With `create_token` it is stable across retries.
 
 A group mid-teardown keeps its name: recreating one with the same `id` is refused with `409` until the old one has finished deleting. **Forces replacement**. **Constraints:** Must match `[a-z]([-a-z0-9]*[a-z0-9])?` for use in a request URL. Use lowercase letters, digits and hyphens. Start with a letter and end with a letter or digit. String length must be at most 63.
 - `ingress` (Block List) Rules filtering traffic arriving at the instance, in evaluation order. (see [below for nested schema](#nestedblock--ingress))
+- `on_create_timeout` (String) What a create does when its wait reaches `timeouts.create`. `taint`, the default when unset, returns an error, so Terraform taints the security group and plans its replacement. To keep it instead, run `terraform untaint <address>` before the next apply. With `keep`, an accepted create with a verified UID returns a warning instead. State records the security group untainted with its last observed `state`, normally `creating`. Nothing is cancelled or deleted. While the create is unfinished, the next plan proposes an in-place update whose apply waits for this same security group. Once it settles, that plan can be empty. A create the platform refuses or reports `failed`, or one without a verified UID, still returns an error.
+
+A verified UID comes from the create's answer or from a read back proving this create made the security group. A `create_token` claim proves it too, where the resource takes one. These are the proofs a finished create already needs.
+
+With `keep`, a timed-out apply exits 0. Use a `self.state == "active"` postcondition when a pipeline requires readiness. An interrupted wait is kept the same way whatever this is set to, for an accepted create with a verified UID. Terraform still exits nonzero with `execution halted`. This setting stays local and is never sent to the platform. **Constraints:** Value must be one of: ["taint" "keep"].
 - `project` (String) Project this resource belongs to. Defaults to the provider's `project`. It's part of the resource's API path, so a resource can't move between projects. **Forces replacement**. **Constraints:** Must match `[a-z]([-a-z0-9]*[a-z0-9])?` for use in a request URL. Use lowercase letters, digits and hyphens. Start with a letter and end with a letter or digit.
-- `region` (String) Region this resource lives in. Defaults to the provider's `region`. It's part of the resource's API path, so a resource can't move between regions. **Can force replacement**: when `project` changes with it, to a project in the new region. A change to `region` alone is refused. **Constraints:** Must match `[a-z]([-a-z0-9]*[a-z0-9])?` for use in a request URL. Use lowercase letters, digits and hyphens. Start with a letter and end with a letter or digit.
-- `tags` (Map of String) User-defined labels. The API accepts freeform JSON tag values. A Terraform map has one element type. This schema uses strings because every API value can round-trip through a string. **Constraints:** The key `terraform-provider-k0rdent/create-token` is the provider's own.
+- `region` (String) Region this resource lives in. Defaults to the provider's `region`. It's part of the resource's API path, so a resource can't move between regions. **Can force replacement**: when `project` changes with it, to a project in the new region. The provider rejects a known region mismatch at plan time. If the provider can't determine the project's region, the platform checks it at apply. **Constraints:** Must match `[a-z]([-a-z0-9]*[a-z0-9])?` for use in a request URL. Use lowercase letters, digits and hyphens. Start with a letter and end with a letter or digit.
+- `tags` (Map of String) User-defined labels. The API accepts freeform JSON tag values. A Terraform map has one element type. This schema uses strings because every API value can round-trip through a string. **Constraints:** The provider reserves `terraform-provider-k0rdent/create-token` and `terraform-provider-k0rdent/create-receipt`. No value is null.
 - `timeouts` (Block, Optional) How long each operation may take before it fails. Each operation left out defaults to the provider's `operation_timeout`. That timeout is `2h` unless the provider block or `K0RDENT_OPERATION_TIMEOUT` sets it. (see [below for nested schema](#nestedblock--timeouts))
 
 ### Read-Only
 
+- `create_receipt_digest` (String) Digest of the security group's create receipt, null without one. The provider checks it before it deletes a tainted security group.
 - `owner_kind` (String) Set to `vpc` when the platform owns this group rather than the tenant: a VPC's DEFAULT group. Such a group cannot be modified or deleted, so a value here means this resource cannot manage what it is pointed at.
 - `rule_count` (Number) Rules in the group, ingress plus egress, as the platform counts them. A write is refused when it would push this above 256.
 - `self_link` (String) Platform-defined reference to this group.
 - `state` (String) Lifecycle state as last read from the platform.
 - `tags_all` (Map of String) All tags the platform holds for this resource. The provider merges `default_tags` with the resource's `tags`. The resource value wins if both set the same key. Known at plan whenever both are, so the plan shows the result. The provider's create token never appears here.
+- `uid` (String) The platform's unique id for this security group, a UUID. Unlike `id`, it's never reused: another security group created later under the same `id` gets a different one. A refresh that finds another uid under `id` drops the security group from state with a warning rather than adopting the other one.
 
 <a id="nestedblock--egress"></a>
 ### Nested Schema for `egress`
@@ -185,11 +197,11 @@ The `timeouts` block sets how long each operation may take before it fails:
 
 Each default is the provider's `operation_timeout`, which is `2h` unless the provider block or `K0RDENT_OPERATION_TIMEOUT` sets it. An operation the block leaves out takes that value, so raising `operation_timeout` raises all of them at once. A value of zero or less is refused at plan time rather than read as no limit.
 
-A wait that runs out, or a run that is interrupted, stops nothing on the platform. A create that stops waiting fails, and Terraform taints the object: run `terraform untaint` on it and then `terraform apply`, which waits for the same object. A delete that stops waiting fails and stays in state, and the next `terraform destroy` waits for the same delete without sending another.
+A wait that runs out, or a run that is interrupted, stops nothing on the platform. An interrupted wait for an accepted create with a verified UID keeps the row untainted. So does a timeout with `on_create_timeout = "keep"`. If Terraform taints a retained create row, run `terraform untaint` before applying to keep it. Apply resumes while the create is unfinished. If a claim saved no row, retry with the original token. A busy wait can expire before acceptance. After an accepted delete, the next `terraform destroy` waits for the same delete without sending another.
 
 ```terraform
 resource "k0rdent_security_group" "example" {
-  # ...
+  id = "office-access"
 
   timeouts {
     create = "45m"
@@ -205,7 +217,7 @@ resource "k0rdent_security_group" "example" {
 - [`k0rdent_security_group`](../list-resources/security_group.md) list resource: finds every one, for `terraform query` to adopt.
 - [`k0rdent_kubernetes_cluster`](../resources/kubernetes_cluster.md) resource: binds groups to a cluster through `security_groups`.
 - [`k0rdent_vpc_security_groups`](../resources/vpc_security_groups.md) resource: binds groups to a VPC.
-- [`k0rdent_effective_security_groups`](../data-sources/effective_security_groups.md) data source: reports what actually filters an object once every binding is merged.
+- [`k0rdent_effective_security_groups`](../data-sources/effective_security_groups.md) data source: reports the merged desired security group bindings for the queried object kind.
 
 ## Import
 

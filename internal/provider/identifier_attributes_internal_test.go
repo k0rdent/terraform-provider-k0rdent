@@ -90,7 +90,7 @@ type identifierSurface struct {
 func identifierSurfaces(t *testing.T) []identifierSurface {
 	t.Helper()
 	ctx := context.Background()
-	p := New("test")()
+	var p fwprovider.Provider = New("test")()
 	var out []identifierSurface
 	for _, f := range p.Resources(ctx) {
 		r := f()

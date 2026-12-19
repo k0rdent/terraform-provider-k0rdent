@@ -38,6 +38,21 @@ func (run *Run) ReleasePlan(endpoint, id string) (err error) {
 	return file.Truncate(0)
 }
 
+// PlannedCreate reports whether any provider in this CLI run planned a create
+// of the ID. A provider can exit between its own plan and another's read.
+func (run *Run) PlannedCreate(endpoint, id string) (bool, error) {
+	file, err := run.lockedSlot(slotName(false, endpoint, id), os.O_RDWR)
+	if errors.Is(err, fs.ErrNotExist) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	defer file.Close()
+	info, err := file.Stat()
+	return err == nil && info.Size() > 0, err
+}
+
 // Creation identifies a managed instance within this CLI run. A reservation
 // has a receipt before the provider knows the platform UID.
 type Creation struct {

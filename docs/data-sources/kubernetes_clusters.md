@@ -41,6 +41,7 @@ data "k0rdent_kubernetes_clusters" "training" {
 
 Read-Only:
 
+- `cluster_ca_certificate` (String) PEM-encoded certificate bundle for the cluster's API server, ready for the `cluster_ca_certificate` of the kubernetes and helm providers with no `base64decode`. Only PEM CERTIFICATE blocks that parse as X.509 are kept. A nonempty bundle without one is an error. Null while the endpoint is absent during early provisioning or the platform hasn't returned a bundle. Hosted control plane clusters have no CA here. For those clusters, use the `cluster_ca_certificate` output of the `k0rdent_cluster_kubeconfig` ephemeral resource.
 - `id` (String) The cluster's exact id.
 - `project` (String) The project the cluster was read in.
 - `region` (String) The region the cluster was read in.

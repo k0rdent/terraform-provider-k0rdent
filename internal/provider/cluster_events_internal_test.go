@@ -204,7 +204,7 @@ func TestAWaitThatEndsFailedQuotesTheRuntimeEvents(t *testing.T) {
 	mux.HandleFunc("GET /v1/regions/{r}/projects/{p}/compute/clusters/{id}/runtime/events", log.serve(t))
 	server := httptest.NewServer(mux)
 	t.Cleanup(server.Close)
-	r := &clusterResource{meta: testClusterMeta(t, server.URL, time.Minute)}
+	r := withMeta(&clusterResource{}, testClusterMeta(t, server.URL, time.Minute))
 	err := r.waitForSettled(context.Background(), clusterTarget{region: "test", project: "test"}, "c1", "the cluster to finish creating")
 	if err == nil {
 		t.Fatal("a failed cluster settled")
@@ -239,7 +239,7 @@ func TestATimedOutWaitNamesTheLastRuntimeEvent(t *testing.T) {
 	}))
 	t.Cleanup(server.Close)
 
-	r := &clusterResource{meta: testClusterMeta(t, server.URL, 200*time.Millisecond)}
+	r := withMeta(&clusterResource{}, testClusterMeta(t, server.URL, 200*time.Millisecond))
 	err := r.waitForSettled(context.Background(), clusterTarget{region: "test", project: "test"}, "c1",
 		"the cluster to finish creating")
 	if err == nil || !strings.Contains(err.Error(), "waited") {
@@ -270,7 +270,7 @@ func TestADeleteThatEndsFailedNamesItsExecution(t *testing.T) {
 	mux.HandleFunc("GET /v1/regions/{r}/projects/{p}/compute/clusters/{id}/runtime/events", log.serve(t))
 	server := httptest.NewServer(mux)
 	t.Cleanup(server.Close)
-	r := &clusterResource{meta: testClusterMeta(t, server.URL, time.Minute)}
+	r := withMeta(&clusterResource{}, testClusterMeta(t, server.URL, time.Minute))
 	err := r.waitForDeleted(context.Background(), heldTestCluster(r, ""))
 	if err == nil {
 		t.Fatal("a failed delete finished")
@@ -294,7 +294,7 @@ func TestATimedOutDeleteNamesTheLastEventAndItsExecution(t *testing.T) {
 			"operation": map[string]any{"executionId": "exec-delete-2", "status": "running"}})
 	}))
 	t.Cleanup(server.Close)
-	r := &clusterResource{meta: testClusterMeta(t, server.URL, 200*time.Millisecond)}
+	r := withMeta(&clusterResource{}, testClusterMeta(t, server.URL, 200*time.Millisecond))
 	err := r.waitForDeleted(context.Background(), heldTestCluster(r, ""))
 	if err == nil || !strings.Contains(err.Error(), "waited") {
 		t.Fatalf("waitForDeleted() = %v, want a timeout", err)

@@ -22,13 +22,15 @@ func (r *projectResource) Schema(ctx context.Context, _ resource.SchemaRequest, 
 			"`project` argument.\n\nThe provider block cannot take a value that is unknown at plan time. If " +
 			"this configuration creates the provider block's target project, set `id` so the value is " +
 			"known. A resource's own `project` argument can use a value that becomes known later.\n\nDeleting " +
-			"a project doesn't delete what it holds. The platform refuses while it holds clusters, and " +
+			"a project doesn't delete what it holds. The platform refuses while it holds clusters and, on API v1.3.2, until registered file stores are fully removed. It " +
 			"keeps its networks, subnets, VPCs, security groups, file stores and the like under the " +
-			"project's id. A new project with the same id restores access to those objects. They continue " +
+			"project's id. A new project with the same id in the original organization and region restores " +
+			"access to those objects. For a legacy project with no assigned region, recreate it with that ID " +
+			"in the original organization and recover each holding in its own region. They continue " +
 			"to count against the organization's quota after deletion. Destroy fails while the project still " +
 			"holds objects that block deletion. It names each one. Set the provider's `" +
 			deleteNonemptyAttribute +
-			"` to `true` to delete it anyway. Destroy then names any remaining objects it finds and " +
+			"` to `true` to submit the delete. Destroy then names any remaining objects it finds and " +
 			"warns when it cannot list the project's holdings. A " +
 			"create names what a new project already holds. Delete those objects themselves to remove them. " +
 			"Platform-owned objects don't block destroy. A VPC, its default security group and a cluster's " +
@@ -43,14 +45,15 @@ func (r *projectResource) Schema(ctx context.Context, _ resource.SchemaRequest, 
 		},
 		Attributes: map[string]schema.Attribute{
 			"id": generatedIDAttribute("Project id, the value the provider block's `project` takes. Unique inside its organization. " +
-				"Omit it to generate an ID from `tf-` and 16 hex digits. The ID is known after apply. The " +
-				"provider uses it to look up a create whose reply was lost."),
+				"Omit it to generate an ID from `tf-` and 16 hex digits. With `create_token`, the provider derives the ID " +
+				"from that token, the organization, and the project's region. The ID is known after apply if the token is unknown at plan time."),
+			createTokenAttribute: durableCreateTokenAttribute(nameProject, false),
 			nameOrganizationID: schema.StringAttribute{
 				Required: true,
 				MarkdownDescription: "The organization to create the project in. A project cannot be " +
-					"moved between organizations, so changing this replaces it. The platform refuses " +
-					"to delete a project that still holds clusters, so a replacement fails until they " +
-					"are gone. It does not remove what else the project holds, and it does " +
+					"moved between organizations, so changing this replaces it. The platform refuses to delete a project that still holds clusters. " +
+					"On API v1.3.2 it also refuses while registered file stores remain, so a replacement fails until they are gone. " +
+					"It does not remove what else the project holds, and it does " +
 					"not disable project-scoped API keys: revoke those yourself. The `" +
 					ResourceName(organizationsDataSourceSuffix) + "` data source lists the " +
 					"organizations the credential can see." +
@@ -73,27 +76,14 @@ func (r *projectResource) Schema(ctx context.Context, _ resource.SchemaRequest, 
 					"required reads back with none and can't be given one: leave `region` out for it.",
 				Validators: regionIDValidators(),
 			},
-			nameDisplayName: schema.StringAttribute{
-				Optional:            true,
-				MarkdownDescription: "Human-friendly name. Mutable. Removing it clears it.",
-			},
-			nameDescription: schema.StringAttribute{
-				Optional:            true,
-				MarkdownDescription: "Free-form description. Mutable. Removing it clears it.",
-			},
-			nameStatus: schema.StringAttribute{
-				Computed: true,
-				MarkdownDescription: "Lifecycle status as last read. `active` is usable. `suspended` and " +
-					"`disabled` are steady states the platform can hold a project in, and are " +
-					"reported rather than waited out or treated as a failure.",
-				PlanModifiers: []planmodifier.String{stringplanmodifier.UseStateForUnknown()},
-			},
-			nameSelfLink: schema.StringAttribute{
-				Computed:            true,
-				MarkdownDescription: "Platform-defined reference to this project.",
-				PlanModifiers:       []planmodifier.String{stringplanmodifier.UseStateForUnknown()},
-			},
+			nameDisplayName: metadataStringAttribute("Human-friendly name. Mutable. Removing it clears it."),
+			nameDescription: metadataStringAttribute("Free-form description. Mutable. Removing it clears it."),
+			nameStatus: computedStringUseStateForUnknown("Lifecycle status as last read. `active` is usable. `suspended` and " +
+				"`disabled` are steady states the platform can hold a project in, and are " +
+				"reported rather than waited out or treated as a failure."),
+			"uid":        uidAttribute(nameProject),
+			nameSelfLink: computedStringUseStateForUnknown("Platform-defined reference to this project."),
 		},
 	}
-	declareReplacementGuard(&resp.Schema, projectTenantState)
+	declareReplacementGuard(&resp.Schema, projectTenantState, &resp.Diagnostics)
 }

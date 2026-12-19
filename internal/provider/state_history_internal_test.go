@@ -173,7 +173,7 @@ func snapshotPath(dir, suffix string, version int64) string {
 
 func loadSnapshot(dir, suffix string, version int64) (tftypes.Type, error) {
 	path := snapshotPath(dir, suffix, version)
-	raw, err := os.ReadFile(path) //nolint:gosec // a path under testdata
+	raw, err := os.ReadFile(path)
 	if err != nil {
 		return nil, err
 	}
@@ -238,7 +238,7 @@ func snapshotProblems(dir, typeName, suffix string, h stateHistory, got []byte, 
 	current := h.version()
 	path := snapshotPath(dir, suffix, current)
 
-	want, err := os.ReadFile(path) //nolint:gosec // a path under testdata
+	want, err := os.ReadFile(path)
 	switch {
 	case errors.Is(err, fs.ErrNotExist) && record:
 		if mkErr := os.MkdirAll(filepath.Dir(path), 0o750); mkErr != nil {

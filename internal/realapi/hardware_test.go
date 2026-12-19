@@ -658,7 +658,7 @@ func (sc *scenario) read(side, log string) string {
 // when the run exits first without printing it.
 func (sc *scenario) waitFor(file, text string) {
 	sc.t.Helper()
-	if testwait.Within(sc.t.Context(), 5*time.Minute, 200*time.Millisecond, func() bool {
+	if testwait.Within(sc.t.Context(), 5*time.Minute, 200*time.Millisecond, func(context.Context) bool {
 		if b := []byte(readText(file)); bytes.Contains(b, []byte(text)) {
 			return true
 		}

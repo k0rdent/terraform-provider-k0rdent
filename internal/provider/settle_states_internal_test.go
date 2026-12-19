@@ -184,6 +184,7 @@ func overHTTP(
 	del func(context.Context, *testing.T, *Meta) diag.Diagnostics,
 ) func(*testing.T, string, map[string]any) (string, string) {
 	return func(t *testing.T, op string, body map[string]any) (string, string) {
+		body["uid"] = identityHeld
 		var deleted atomic.Bool
 		before := map[string]any{}
 		for key, v := range body {
@@ -312,7 +313,7 @@ func deleteThrough(ctx context.Context, t *testing.T, res resource.Resource, att
 	raw, schema := testValue(t, res, set)
 	state := tfsdk.State{Raw: raw, Schema: schema.Schema}
 	resp := resource.DeleteResponse{State: state}
-	res.Delete(ctx, resource.DeleteRequest{State: state}, &resp)
+	res.Delete(ctx, heldDelete(t, state, identityHeld), &resp)
 	return resp.Diagnostics
 }
 
@@ -329,7 +330,8 @@ func pinnedKinds() []pinnedKind {
 				{state: "active", want: pinDone},
 				{state: "creating", want: pinWaits},
 				{state: "updating", want: pinWaits},
-				{state: "deleting", want: pinWaits},
+				{state: "deleting", detail: true, want: pinTerminal,
+					says: "the platform reports the cluster as deleting, so it is being torn down and will not become active" + fromMessageAndReason},
 				{state: "failed", detail: true, want: pinProvisional,
 					says: "the platform reports the cluster as failed" + fromMessageAndReason},
 				{state: "deleted", detail: true, want: pinTerminal,
@@ -356,10 +358,10 @@ func pinnedKinds() []pinnedKind {
 			},
 			wired: overHTTP("state",
 				func(ctx context.Context, meta *Meta) error {
-					return (&clusterResource{meta: meta}).waitForSettled(ctx, pinnedTarget, "c1", "the cluster to settle")
+					return (withMeta(&clusterResource{}, meta)).waitForSettled(ctx, pinnedTarget, "c1", "the cluster to settle")
 				},
 				func(ctx context.Context, t *testing.T, meta *Meta) diag.Diagnostics {
-					return deleteThrough(ctx, t, &clusterResource{meta: meta}, map[string]string{"id": "c1"})
+					return deleteThrough(ctx, t, withMeta(&clusterResource{}, meta), map[string]string{"id": "c1"})
 				}),
 		},
 		{
@@ -372,7 +374,8 @@ func pinnedKinds() []pinnedKind {
 				{state: "active", detail: true, want: pinDone},
 				{state: "creating", want: pinWaits},
 				{state: "updating", want: pinWaits},
-				{state: "deleting", want: pinWaits},
+				{state: "deleting", detail: true, want: pinTerminal,
+					says: "the platform reports the instance group as deleting, so it is being torn down and will not become active" + fromMessageAndReason},
 				{state: "failed", detail: true, want: pinTerminal,
 					says: "the platform reports the instance group as failed" + fromMessageAndReason},
 				{state: "deleted", detail: true, want: pinTerminal,
@@ -395,10 +398,11 @@ func pinnedKinds() []pinnedKind {
 			},
 			wired: overHTTP("state",
 				func(ctx context.Context, meta *Meta) error {
-					return (&instanceGroupResource{meta: meta}).waitForSettled(ctx, pinnedTarget, "g1", "the instance group to settle")
+					_, err := (withMeta(&instanceGroupResource{}, meta)).waitForSettled(ctx, pinnedTarget, "g1")
+					return err
 				},
 				func(ctx context.Context, t *testing.T, meta *Meta) diag.Diagnostics {
-					return deleteThrough(ctx, t, &instanceGroupResource{meta: meta}, map[string]string{"id": "g1"})
+					return deleteThrough(ctx, t, withMeta(&instanceGroupResource{}, meta), map[string]string{"id": "g1"})
 				}),
 		},
 		{
@@ -410,7 +414,8 @@ func pinnedKinds() []pinnedKind {
 				{state: "active", want: pinDone},
 				{state: "creating", want: pinWaits},
 				{state: "updating", want: pinWaits},
-				{state: "deleting", want: pinWaits},
+				{state: "deleting", detail: true, want: pinTerminal,
+					says: "the platform reports the network as deleting, so it is being torn down and will not become active" + fromMessageAndReason},
 				{state: "failed", detail: true, want: pinTerminal,
 					says: "the platform reports the network as failed" + fromMessageAndReason},
 				{state: "quiescing", want: pinUnknown},
@@ -431,10 +436,10 @@ func pinnedKinds() []pinnedKind {
 			},
 			wired: overHTTP("state",
 				func(ctx context.Context, meta *Meta) error {
-					return (&networkResource{meta: meta}).waitForSettled(ctx, pinnedTarget, "net", "the network to settle")
+					return (withMeta(&networkResource{}, meta)).waitForSettled(ctx, pinnedTarget, "net", "the network to settle", nil)
 				},
 				func(ctx context.Context, t *testing.T, meta *Meta) diag.Diagnostics {
-					return deleteThrough(ctx, t, &networkResource{meta: meta}, map[string]string{"id": "net"})
+					return deleteThrough(ctx, t, withMeta(&networkResource{}, meta), map[string]string{"id": "net"})
 				}),
 		},
 		{
@@ -446,7 +451,8 @@ func pinnedKinds() []pinnedKind {
 				{state: "active", want: pinDone},
 				{state: "creating", want: pinWaits},
 				{state: "updating", want: pinWaits},
-				{state: "deleting", want: pinWaits},
+				{state: "deleting", detail: true, want: pinTerminal,
+					says: "the platform reports the security group as deleting, so it is being torn down and will not become active" + fromStatusReason},
 				{state: "failed", detail: true, want: pinTerminal,
 					says: "the platform reports the security group as failed" + fromStatusReason},
 				{state: "quiescing", want: pinUnknown},
@@ -467,21 +473,22 @@ func pinnedKinds() []pinnedKind {
 			},
 			wired: overHTTP("state",
 				func(ctx context.Context, meta *Meta) error {
-					return (&securityGroupResource{meta: meta}).waitForSettled(ctx, pinnedTarget, "sg", "the security group to settle")
+					return (withMeta(&securityGroupResource{}, meta)).waitForSettled(ctx, pinnedTarget, "sg", "the security group to settle", nil)
 				},
 				func(ctx context.Context, t *testing.T, meta *Meta) diag.Diagnostics {
-					return deleteThrough(ctx, t, &securityGroupResource{meta: meta}, map[string]string{"id": "sg"})
+					return deleteThrough(ctx, t, withMeta(&securityGroupResource{}, meta), map[string]string{"id": "sg"})
 				}),
 		},
 		{
 			name: "subnet", stateKey: "state",
 			base: map[string]any{"id": "sn", "prefixLength": 24},
 			settle: []stateCase{
-				{absent: true, want: pinDone},
-				{state: "", want: pinDone},
+				{absent: true, want: pinWaits},
+				{state: "", want: pinWaits},
 				{state: "active", want: pinDone},
 				{state: "creating", want: pinWaits},
-				{state: "deleting", want: pinWaits},
+				{state: "deleting", detail: true, want: pinTerminal,
+					says: "the platform reports the subnet as deleting, so it is being torn down and will not become active" + fromMessageAndReason},
 				{state: "failed", detail: true, want: pinTerminal,
 					says: "the platform reports the subnet as failed" + fromMessageAndReason},
 				{state: "updating", want: pinUnknown},
@@ -502,10 +509,10 @@ func pinnedKinds() []pinnedKind {
 			},
 			wired: overHTTP("state",
 				func(ctx context.Context, meta *Meta) error {
-					return (&subnetResource{meta: meta}).waitForSettled(ctx, pinnedTarget, "net", "sn")
+					return (withMeta(&subnetResource{}, meta)).waitForSettled(ctx, pinnedTarget, "net", "sn", nil)
 				},
 				func(ctx context.Context, t *testing.T, meta *Meta) diag.Diagnostics {
-					return deleteThrough(ctx, t, &subnetResource{meta: meta}, map[string]string{"id": "sn", "network": "net"})
+					return deleteThrough(ctx, t, withMeta(&subnetResource{}, meta), map[string]string{"id": "sn", "network": "net"})
 				}),
 		},
 		{
@@ -516,7 +523,8 @@ func pinnedKinds() []pinnedKind {
 				{state: "", want: pinDone},
 				{state: "active", want: pinDone},
 				{state: "creating", want: pinWaits},
-				{state: "deleting", want: pinWaits},
+				{state: "deleting", detail: true, want: pinTerminal,
+					says: "the platform reports this side of the peering as deleting, so it is being torn down and will not become active" + fromMessage},
 				{state: "failed", detail: true, want: pinTerminal,
 					says: "the platform reports this side of the peering as failed" + fromMessage},
 				{state: "updating", want: pinUnknown},
@@ -537,10 +545,10 @@ func pinnedKinds() []pinnedKind {
 			},
 			wired: overHTTP("state",
 				func(ctx context.Context, meta *Meta) error {
-					return (&vpcPeeringResource{meta: meta}).waitForSettled(ctx, pinnedTarget, "vpc", "peer")
+					return (withMeta(&vpcPeeringResource{}, meta)).waitForSettled(ctx, pinnedTarget, "vpc", "peer", nil)
 				},
 				func(ctx context.Context, t *testing.T, meta *Meta) diag.Diagnostics {
-					return deleteThrough(ctx, t, &vpcPeeringResource{meta: meta}, map[string]string{"id": "peer", "vpc": "vpc"})
+					return deleteThrough(ctx, t, withMeta(&vpcPeeringResource{}, meta), map[string]string{"id": "peer", "vpc": "vpc"})
 				}),
 		},
 		{
@@ -560,7 +568,7 @@ func pinnedKinds() []pinnedKind {
 			},
 			wired: overHTTP("state",
 				func(ctx context.Context, meta *Meta) error {
-					return (&vpcSecurityGroupsResource{meta: meta}).waitForSettled(ctx, pinnedTarget, "vpc")
+					return (withMeta(&vpcSecurityGroupsResource{}, meta)).waitForSettled(ctx, pinnedTarget, "vpc")
 				}, nil),
 		},
 		{
@@ -608,10 +616,10 @@ func pinnedKinds() []pinnedKind {
 			},
 			wired: overHTTP("state",
 				func(ctx context.Context, meta *Meta) error {
-					return (&fileStoreResource{meta: meta}).waitForSettled(ctx, pinnedTarget, "fs", "the file store to settle")
+					return (withMeta(&fileStoreResource{}, meta)).waitForSettled(ctx, pinnedTarget, "fs", "the file store to settle", nil)
 				},
 				func(ctx context.Context, t *testing.T, meta *Meta) diag.Diagnostics {
-					return deleteThrough(ctx, t, &fileStoreResource{meta: meta}, map[string]string{"id": "fs"})
+					return deleteThrough(ctx, t, withMeta(&fileStoreResource{}, meta), map[string]string{"id": "fs"})
 				}),
 		},
 		{
@@ -633,9 +641,13 @@ func pinnedKinds() []pinnedKind {
 			},
 			wired: overHTTP("status", nil,
 				func(ctx context.Context, t *testing.T, meta *Meta) diag.Diagnostics {
-					return deleteThrough(ctx, t, &projectResource{meta: meta},
+					return deleteThrough(ctx, t, withMeta(&projectResource{}, meta),
 						map[string]string{"id": "p1", "organization_id": "org", "region": "test"})
 				}),
 		},
 	}
+}
+
+func (r *vpcSecurityGroupsResource) waitForSettled(ctx context.Context, target clusterTarget, vpc string) error {
+	return r.waitForBinding(ctx, r.bindingWatch(target, vpc, nil))
 }

@@ -476,3 +476,44 @@ func checkScopeResolution(t *testing.T, tc scopeResolutionCase) {
 		t.Errorf("Replace = %v, want %v", out.Replace, tc.wantReplace)
 	}
 }
+
+func TestEveryDataSourceClearsInvalidConfiguration(t *testing.T) {
+	ctx := t.Context()
+	wrongType := diag.NewErrorDiagnostic("Unexpected provider data",
+		"Expected *provider.Meta, got string. This is always a bug in the provider.")
+	for _, factory := range (&aiProvider{}).DataSources(ctx) {
+		var md datasource.MetadataResponse
+		factory().Metadata(ctx, datasource.MetadataRequest{}, &md)
+		t.Run(md.TypeName+"/nil", func(t *testing.T) {
+			checkDataSourceClearsConfiguration(t, factory(), nil, nil)
+		})
+		t.Run(md.TypeName+"/wrong_type", func(t *testing.T) {
+			checkDataSourceClearsConfiguration(t, factory(), "invalid", diag.Diagnostics{wrongType})
+		})
+	}
+}
+
+func checkDataSourceClearsConfiguration(t *testing.T, ds datasource.DataSource, data any, want diag.Diagnostics) {
+	t.Helper()
+	ctx := t.Context()
+	configured, ok := ds.(datasource.DataSourceWithConfigure)
+	if !ok {
+		t.Fatalf("%T does not implement datasource.DataSourceWithConfigure", ds)
+	}
+	var initial datasource.ConfigureResponse
+	configured.Configure(ctx, datasource.ConfigureRequest{ProviderData: &Meta{}}, &initial)
+	if initial.Diagnostics.HasError() {
+		t.Fatal(initial.Diagnostics)
+	}
+
+	var result datasource.ConfigureResponse
+	configured.Configure(ctx, datasource.ConfigureRequest{ProviderData: data}, &result)
+	if !result.Diagnostics.Equal(want) {
+		t.Errorf("Configure diagnostics = %v, want %v", result.Diagnostics, want)
+	}
+
+	read := readTestDataSource(t, ds, nil)
+	if got := errorSummaries(read.Diagnostics); len(got) != 1 || got[0] != "The provider was not configured" {
+		t.Errorf("Read errors = %q, want only that the provider was not configured", got)
+	}
+}

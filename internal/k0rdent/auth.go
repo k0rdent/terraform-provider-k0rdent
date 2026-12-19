@@ -137,10 +137,16 @@ func (c *tokenCache) runMint(ctx context.Context, f *tokenFlight) (string, error
 		close(f.done)
 		c.mu.Unlock()
 	}()
-	token, err := c.refresh(ctx)
-	// Only cancellation of this particular caller is private. A service
+	mintCtx, stopped := WithDeadlineStop(ctx)
+	token, err := c.refresh(mintCtx)
+	// This caller's cancellation is private, and so is a mint given up only
+	// because this caller's deadline was near. The next waiter mints. A service
 	// failure (even a timeout) belongs to everyone waiting on this mint.
-	if err != nil && !errors.Is(err, ctx.Err()) {
+	switch {
+	case err == nil || errors.Is(err, ctx.Err()):
+	case stopped():
+		ReportDeadlineStop(ctx)
+	default:
 		f.err = err
 	}
 	return token, err

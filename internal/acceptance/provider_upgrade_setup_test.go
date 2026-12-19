@@ -32,6 +32,7 @@ import (
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/provider"
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/realapi"
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/testutil"
+	"github.com/k0rdent/terraform-provider-k0rdent/internal/tools/releasenotes"
 
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/testwait"
 )
@@ -294,7 +295,8 @@ func (up upgradeRun) walkthroughCase(t *testing.T, dir string, cover func(*tfjso
 	if planErr == nil || (errors.As(planErr, &exit) && exit.ExitCode() == 2) {
 		p := w.plan("upgrade.plan")
 		found = append(found, plannedFindings(p)...)
-		if err := sameDrift(driftOf(p, driftOf(baseline, nil)), walkthroughDrift(dir, up.landscape)); err != nil {
+		priorDrift := driftOf(baseline, nil, "")
+		if err := sameDrift(driftOf(p, priorDrift, up.previous), walkthroughDrift(dir, up.landscape)); err != nil {
 			t.Error(err)
 		}
 	} else {
@@ -474,7 +476,7 @@ func previousReleaseIn(t *testing.T, root string, serves func(host, version stri
 	if err != nil {
 		t.Fatal(err)
 	}
-	releases := provider.Releases(changelog)
+	releases := releasenotes.Releases(changelog)
 	headTags := strings.Fields(upgradeGit(t, root, "tag", "--points-at", "HEAD", "-l", "v*"))
 	branch := strings.TrimSpace(upgradeGit(t, root, "branch", "--show-current"))
 	line := ""

@@ -128,7 +128,7 @@ func TestAccCluster_FailedClusterKeptPlansNothing(t *testing.T) {
 	if !ok {
 		t.Fatalf("the apply that records on_failed failed:\n%s", out)
 	}
-	mustSay(t, "the apply", out, "`on_failed` is `keep`, so the plan doesn't change it", "1 changed")
+	mustSay(t, "the apply", out, "`on_failed` is `keep`, so no recovery is planned", "1 changed")
 	out, ok = c.run("plan", "-detailed-exitcode")
 	if !ok {
 		t.Fatalf("the plan on the kept cluster isn't empty:\n%s", out)
@@ -214,7 +214,7 @@ func TestAccCluster_FailedWhenItsWaitTimesOutIsReportedFailed(t *testing.T) {
 		reads    int
 	}{
 		{name: "acc-failed-create-wait", markers: createFails,
-			want: []string{"The cluster did not become active", "The next apply plans to replace it", "terraform destroy", "At the last read"}},
+			want: []string{"The cluster did not become active", "To keep the current row, run `terraform untaint <address>` before applying", "terraform destroy", "At the last read"}},
 		// The window counts from the failure's completion, so a failure the
 		// import already found may be past it, or still inside it, when the
 		// apply's 1s timeout ends. Either way it's still failed.

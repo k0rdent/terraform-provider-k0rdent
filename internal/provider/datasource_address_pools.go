@@ -144,7 +144,7 @@ func (d *addressPoolsDataSource) Schema(_ context.Context, _ datasource.SchemaRe
 			},
 		},
 	}
-	documentDataSourceSchema(&resp.Schema)
+	documentDataSourceSchema(&resp.Schema, &resp.Diagnostics)
 }
 
 func (d *addressPoolsDataSource) Configure(_ context.Context, req datasource.ConfigureRequest, resp *datasource.ConfigureResponse) {
@@ -224,7 +224,7 @@ func (d *addressPoolDataSource) Schema(_ context.Context, _ datasource.SchemaReq
 			"ahead of time, or to pick by `routable`.",
 		Attributes: attrs,
 	}
-	documentDataSourceSchema(&resp.Schema)
+	documentDataSourceSchema(&resp.Schema, &resp.Diagnostics)
 }
 
 func (d *addressPoolDataSource) Configure(_ context.Context, req datasource.ConfigureRequest, resp *datasource.ConfigureResponse) {

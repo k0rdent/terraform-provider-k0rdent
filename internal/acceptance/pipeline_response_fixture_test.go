@@ -27,15 +27,26 @@ func (r *pipelineRecorder) recordResponse(resp *http.Response) error {
 func (r *pipelineRecorder) editAndRecord(resp *http.Response) (*pipelineResponseGate, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	row := pipelineRequest{method: resp.Request.Method, path: resp.Request.URL.Path, status: resp.StatusCode}
+	index, ok := pipelineRequestRow(resp.Request)
+	if !ok {
+		r.rows = append(r.rows, pipelineRequest{method: resp.Request.Method, path: resp.Request.URL.Path})
+		index = len(r.rows) - 1
+	}
+	r.rows[index].status = resp.StatusCode
 	if r.responseEdit != nil {
 		if err := r.responseEdit(resp); err != nil {
 			return nil, err
 		}
-		row.status = resp.StatusCode
+		r.rows[index].status = resp.StatusCode
 	}
-	r.rows = append(r.rows, row)
+	row := r.rows[index]
 	gate := r.responseGate
+	if gate != nil && gate.after != "" {
+		if row.path == gate.after && row.method == http.MethodGet && row.status == http.StatusOK {
+			gate.after = ""
+		}
+		return nil, nil
+	}
 	if gate == nil || gate.method != row.method || gate.path != row.path || row.status < 200 || row.status >= 300 {
 		return nil, nil
 	}
@@ -82,14 +93,19 @@ func pipelineFixtureError(resp *http.Response, status int, reason, message strin
 }
 
 type pipelineCreateRewrite struct {
-	id   string
-	hits int
+	id          string
+	displayName string
+	hits        int
 }
 
 func (r *pipelineRecorder) failFirstCreate(id string) {
+	r.failFirstCreateWithName(id, createFails)
+}
+
+func (r *pipelineRecorder) failFirstCreateWithName(id, displayName string) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	r.firstCreate = &pipelineCreateRewrite{id: id}
+	r.firstCreate = &pipelineCreateRewrite{id: id, displayName: displayName}
 }
 
 func (r *pipelineRecorder) failedCreates() int {
@@ -119,7 +135,7 @@ func (r *pipelineRecorder) rewriteCreate(req *http.Request) error {
 		return unmarshalErr
 	}
 	if row["id"] == fixture.id {
-		row["displayName"] = "fake-create-fails"
+		row["displayName"] = fixture.displayName
 		body, err = json.Marshal(row)
 		if err != nil {
 			return err

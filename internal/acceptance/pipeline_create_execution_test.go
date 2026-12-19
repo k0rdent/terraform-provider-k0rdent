@@ -79,20 +79,31 @@ func pipelineUnprovenFirstUID(t *testing.T) {
 			return http.StatusOK
 		})
 	})
-	out := p.applyExpect("unproven-uid", 1)
+	// The 201 names no UID, so the create reads the cluster back at once rather
+	// than take the ID-only answer at its word and find out at the first poll.
+	// That read carries no create token, and ADR 0004 says an object with
+	// missing or mismatched ownership evidence requires import. So this refusal
+	// gives the same-`create_token` recovery first and import as the fallback,
+	// which is why it isn't held to requireNoManualRecovery. The next apply with
+	// the same configuration still recovers with no manual step, and is.
+	out := p.expect(1, "apply", "-input=false", "unproven-uid.tfplan")
 	p.recorder.setResponseEdit(nil)
 	original := p.observe().UID
 	p.owned[original] = true
 	if !seen || createdUID != original || original == pipelineForeignUID {
 		t.Fatalf("first poll fixture didn't show another UID after creating %s: seen=%t, platform UID=%s", createdUID, seen, original)
 	}
-	mustSay(t, "unproven first UID", out, "without this configuration's create token")
+	// The 201 named no UID, so the read that finds another UID without the
+	// token refuses the object.
+	mustSay(t, "unproven first UID", out, "answered without a resource UID",
+		"cannot exactly match the `create_token`", "pass the same `create_token`")
 	p.requireNoManagedState()
 	t.Log("state after the first poll refusal: no managed instance")
 	_, plan := p.plan("unproven-uid-again", 0)
 	p.requireActions("same-configuration recovery after the first poll refusal", plan, "create")
-	p.apply("unproven-uid-again")
-	p.requireCreateStatuses(start, http.StatusCreated, http.StatusConflict)
+	out = p.applyExpect("unproven-uid-again", 0)
+	mustSay(t, "same-configuration recovery", out, "matches the original create token")
+	p.requireCreateStatuses(start, http.StatusCreated)
 	p.checkHeldUID(original, true)
 	p.adopt()
 	p.destroy(1, original)
@@ -171,14 +182,14 @@ func (p *pipelineRun) retryWithoutCompletion(uid, execution string) {
 	p.t.Helper()
 	out, plan := p.plan("no-completion-retry", 0)
 	p.requireActions("plan without a completion time", plan, "update")
-	mustNotSay(p.t, "plan without a completion time", out, "the next plan replaces the cluster")
+	mustNotSay(p.t, "plan without a completion time", out, "The next normal plan can replace it")
 	out = p.applyExpect("no-completion-retry", 1)
 	mark := p.pipelineCreateRecord()
 	if !mark.CompletedAt.IsZero() {
 		p.t.Fatalf("the apply without a completion time recorded a failed create: execution=%q, completion=%v", mark.Execution, mark.CompletedAt)
 	}
 	p.requireCreateProvenance(mark, uid, execution)
-	mustNotSay(p.t, "apply without a completion time", out, "The next same-configuration plan replaces it")
+	mustNotSay(p.t, "apply without a completion time", out, "The next same-configuration plan replaces only while")
 	_, plan = p.plan("no-completion-again", 0)
 	p.requireActions("next plan without a completion time", plan, "update")
 	p.t.Log("no completion time: no replacement promised or recorded, pending create kept")

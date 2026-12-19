@@ -4,7 +4,7 @@ page_title: "k0rdent_webhook_subscription Data Source - k0rdent"
 subcategory: ""
 description: |-
   One webhook subscription, read rather than managed, with the delivery health the resource leaves out.
-  Use it from a configuration that doesn't own the subscription, to check the endpoint is taking deliveries: consecutive_failures and failing_since say whether it's failing and for how long. The signing secret is never readable here or anywhere else after the call that set it.
+  Use it from a configuration that doesn't own the subscription to check whether the endpoint is taking deliveries. consecutive_failures and failing_since say whether it's failing and for how long. The signing secret is never readable here or anywhere else after the call that set it.
   The platform has no read of one subscription, so this reads the list and picks the id out of it.
 ---
 
@@ -12,7 +12,7 @@ description: |-
 
 One webhook subscription, read rather than managed, with the delivery health the resource leaves out.
 
-Use it from a configuration that doesn't own the subscription, to check the endpoint is taking deliveries: `consecutive_failures` and `failing_since` say whether it's failing and for how long. The signing secret is never readable here or anywhere else after the call that set it.
+Use it from a configuration that doesn't own the subscription to check whether the endpoint is taking deliveries. `consecutive_failures` and `failing_since` say whether it's failing and for how long. The signing secret is never readable here or anywhere else after the call that set it.
 
 The platform has no read of one subscription, so this reads the list and picks the id out of it.
 
@@ -40,7 +40,7 @@ data "k0rdent_webhook_subscription" "cluster_events" {
 
 ### Required
 
-- `id` (String) The subscription's id, which must be a lower-case UUID.
+- `id` (String) The subscription's id, which must be a lower-case UUID. **Constraints:** Must be a lower-case UUID.
 
 ### Read-Only
 

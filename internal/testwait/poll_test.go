@@ -2,6 +2,8 @@ package testwait
 
 import (
 	"context"
+	"net/http"
+	"net/http/httptest"
 	"testing"
 	"time"
 )
@@ -37,6 +39,43 @@ func TestRetryStopsAfterSuccess(t *testing.T) {
 		return attempt == 2, 0
 	}) || len(attempts) != 2 || attempts[0] != 1 || attempts[1] != 2 {
 		t.Fatalf("attempts = %v, want success after [1 2]", attempts)
+	}
+}
+
+func TestWithinCannotAcceptLateSuccess(t *testing.T) {
+	start := time.Now()
+	if Within(t.Context(), time.Millisecond, 0, func(context.Context) bool {
+		timer := time.NewTimer(20 * time.Millisecond)
+		defer timer.Stop()
+		<-timer.C
+		return true
+	}) {
+		t.Fatalf("Within returned true after callback took at least 20ms on a 1ms deadline, elapsed=%v", time.Since(start))
+	}
+}
+
+func TestWithinDeadlineReleasesBlockedRequest(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+		<-r.Context().Done()
+	}))
+	defer server.Close()
+	start := time.Now()
+	if Within(t.Context(), 20*time.Millisecond, 0, func(ctx context.Context) bool {
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, server.URL, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp, err := server.Client().Do(req)
+		if err == nil {
+			_ = resp.Body.Close()
+			return true
+		}
+		return false
+	}) {
+		t.Fatal("Within accepted a request that outlived its deadline")
+	}
+	if elapsed := time.Since(start); elapsed > 500*time.Millisecond {
+		t.Fatalf("deadline did not release the blocked request, elapsed=%v", elapsed)
 	}
 }
 

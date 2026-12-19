@@ -513,7 +513,7 @@ REALAPI := go run ./internal/tools/realapi
 
 .PHONY: real-api-check
 real-api-check: ## On a local kind stack: fake drift, then make live. Writes the record CI checks
-	$(REALAPI) run
+	go run ./internal/tools/release kind-api-check
 
 # `real-api-stack` builds that kind stack from the platform API's source, at
 # REAL_API_SOURCE, and writes the env file real-api-check sources.

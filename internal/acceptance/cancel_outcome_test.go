@@ -18,7 +18,7 @@ var cancelOutcomes = []struct {
 	name, markers, settles, operation string
 	destroySays, destroyNever         []string
 	actionSays, actionNever           []string
-	planSays                          []string
+	planSays                          string
 }{
 	{
 		name: "cancelled", markers: neverSettles, settles: "failed", operation: "cancelled",
@@ -26,7 +26,7 @@ var cancelOutcomes = []struct {
 		destroyNever: []string{"finished before the cancel"},
 		actionSays:   []string{"Cancelled operation", "is failed, with nothing in flight"},
 		actionNever:  []string{"finished before the cancel"},
-		planSays:     []string{"is tainted, so must be replaced", "failed: applying this plan replaces it"},
+		planSays:     "Its delete can fail the way its create did",
 	},
 	{
 		name: "lost the race", markers: neverSettles + " " + cancelLoses, settles: "active", operation: "succeeded",
@@ -36,7 +36,7 @@ var cancelOutcomes = []struct {
 		actionSays: []string{"finished before the cancel took effect", "reads `succeeded`",
 			"Nothing was cancelled"},
 		actionNever: []string{"Cancelled operation"},
-		planSays:    []string{"is tainted, so must be replaced", "exists: applying this plan replaces it"},
+		planSays:    "already exists",
 	},
 }
 
@@ -102,7 +102,7 @@ func TestAccCancelOutcome_CancelActionSaysHowTheCancelEnded(t *testing.T) {
 			if !ok {
 				t.Fatalf("the plan after the action was refused:\n%s", out)
 			}
-			mustSay(t, "the plan after the action", out, tc.planSays...)
+			mustSay(t, "the plan after the action", out, taintedReplaced(t), tc.planSays)
 		})
 	}
 }

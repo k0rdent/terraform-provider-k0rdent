@@ -22,7 +22,8 @@ type platformAnswer struct {
 	UID          string `json:"uid"`
 	ControlPlane struct {
 		Endpoint struct {
-			URL string `json:"url"`
+			URL           string `json:"url"`
+			CACertificate string `json:"caCertificate"`
 		} `json:"endpoint"`
 	} `json:"controlPlane"`
 }
@@ -65,6 +66,7 @@ func fromFake(addr, attr string, pathOf func(map[string]string) string, want fun
 
 func fakeUIDOf(o platformAnswer) string      { return o.UID }
 func fakeEndpointOf(o platformAnswer) string { return o.ControlPlane.Endpoint.URL }
+func fakeCAOf(o platformAnswer) string       { return o.ControlPlane.Endpoint.CACertificate }
 
 // importFromFake is fromFake for an import, which checks the imported row.
 func importFromFake(attr string, pathOf func(map[string]string) string, want func(platformAnswer) string) resource.ImportStateCheckFunc {
@@ -83,9 +85,8 @@ func importFromFake(attr string, pathOf func(map[string]string) string, want fun
 	}
 }
 
-// A create, an import and the data sources all record the uid the platform
-// gave the cluster and the instance group, and the cluster's API server URL,
-// and nothing plans after either.
+// A create, an import and the data sources all record the platform's uid,
+// API server URL and standalone CA, and nothing plans after either.
 func TestAccCluster_UIDAndAPIEndpointComeFromThePlatform(t *testing.T) {
 	t.Parallel()
 	const cluster, group = "acc-uid-cluster", "acc-uid-hosts"
@@ -94,13 +95,13 @@ func TestAccCluster_UIDAndAPIEndpointComeFromThePlatform(t *testing.T) {
 resource %q "test" {
   id           = %q
   cluster_type = %q
-  display_name = "acceptance"
+  display_name = "acceptance fake-standalone-control-plane"
   node_pool = {
     "control-plane" = { node_count = 1 }
     "`+accWorkerPool+`"   = { node_count = 2 }
   }
 }
-`, clusterType, cluster, clusterTypeRef) + everyPoolInstanceGroupConfig(group, 1) + fmt.Sprintf(`
+`, clusterType, cluster, clusterTypeRef) + everyPoolInstanceGroupConfig(group, 1, accControlPlanePool) + fmt.Sprintf(`
 data %q "read" {
   id = %s.id
 }
@@ -126,9 +127,11 @@ data %q "read" {
 				Check: resource.ComposeAggregateTestCheckFunc(
 					fromFake(clusterAddr, "uid", clusterPath, fakeUIDOf),
 					fromFake(clusterAddr, "api_endpoint", clusterPath, fakeEndpointOf),
+					fromFake(clusterAddr, "cluster_ca_certificate", clusterPath, fakeCAOf),
 					fromFake(instanceGroupAddr, "uid", instanceGroupPath, fakeUIDOf),
 					fromFake(clusterDataAddr, "uid", dataPath(clusterPath), fakeUIDOf),
 					fromFake(clusterDataAddr, "api_endpoint", dataPath(clusterPath), fakeEndpointOf),
+					fromFake(clusterDataAddr, "cluster_ca_certificate", dataPath(clusterPath), fakeCAOf),
 					fromFake(instanceGroupDataAddr, "uid", dataPath(instanceGroupPath), fakeUIDOf),
 				),
 			},
@@ -143,7 +146,10 @@ data %q "read" {
 					if err := importFromFake("uid", clusterPath, fakeUIDOf)(states); err != nil {
 						return err
 					}
-					return importFromFake("api_endpoint", clusterPath, fakeEndpointOf)(states)
+					if err := importFromFake("api_endpoint", clusterPath, fakeEndpointOf)(states); err != nil {
+						return err
+					}
+					return importFromFake("cluster_ca_certificate", clusterPath, fakeCAOf)(states)
 				},
 			},
 			{

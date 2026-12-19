@@ -2,6 +2,7 @@ package acceptance
 
 import (
 	"bytes"
+	"context"
 	"fmt"
 	"net/http"
 	"os"
@@ -10,6 +11,8 @@ import (
 	"syscall"
 	"testing"
 	"time"
+
+	"github.com/hashicorp/terraform-plugin-testing/plancheck"
 
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/provider"
 
@@ -21,7 +24,13 @@ func createTokenConfig(name, region, markers, options string) string {
 	if region != "" {
 		scoped = fmt.Sprintf("  region = %q\n", region)
 	}
-	return `
+	// Adopt-only recovery needs an explicit import, including when the
+	// runner died before recording a failed create.
+	recovery := ""
+	if strings.Contains(options, "adopt_only = true") {
+		recovery = clusterImportBlock(name)
+	}
+	return recovery + `
 variable "create_token" {
   type      = string
   ephemeral = true
@@ -31,13 +40,13 @@ variable "create_token" {
 
 func killAfterAcceptedCreate(t *testing.T, c *cliRun, name string, signal os.Signal) string {
 	t.Helper()
-	return killCreateWhen(t, c, func() bool {
-		status, _, err := readFake(clusterAPIPath(name))
+	return killCreateWhen(t, c, func(ctx context.Context) bool {
+		status, _, err := readFakeContext(ctx, clusterAPIPath(name))
 		return err == nil && status == http.StatusOK
 	}, signal)
 }
 
-func killCreateWhen(t *testing.T, c *cliRun, ready func() bool, signal os.Signal) string {
+func killCreateWhen(t *testing.T, c *cliRun, ready func(context.Context) bool, signal os.Signal) string {
 	t.Helper()
 	c.must("plan", "-out=create.tfplan")
 	apply := c.command("apply", "-no-color", "create.tfplan")
@@ -87,17 +96,27 @@ func TestAccCluster_CreateTokenAdoptsAfterLostRunner(t *testing.T) { //nolint:pa
 			killAfterAcceptedCreate(t, c, name, os.Kill)
 			requireNoManagedState(t, c)
 			uid := fakeUID(t, path)
-			if got := fakeTags(t, path)[createTokenKey]; got != token {
+			tags := fakeTags(t, path)
+			if got := tags[createTokenKey]; got != token {
 				t.Fatalf("accepted create's token = %q, want %q", got, token)
 			}
-			plan, state, posts := "create.tfplan", "active", 1
-			unchanged := clusterWrites(t, path)
+			const receiptTag = "terraform-provider-k0rdent/create-receipt"
+			receipt := tags[receiptTag]
+			if receipt == "" {
+				t.Fatal("the accepted create did not report its receipt")
+			}
+			plan, state := "create.tfplan", "active"
+			patches := 1
+			if mode == "failed-cluster" {
+				patches = 0
+			}
+			checkWrites := clusterWrites(t, path, patches)
 			creates := countRequests(t, http.MethodPost, clusterCollection)
 			switch mode {
 			case "fresh-plan":
 				plan = "again.tfplan"
 				out := c.must("plan", "-out="+plan)
-				mustSay(t, "fresh plan", out, "answers 409", "the token still matches", "records its UID")
+				mustSay(t, "fresh plan", out, "without sending a create request", "the token still matches", "records its UID")
 				mustNotSay(t, "fresh plan", out, "already exists")
 			case "failed-cluster":
 				awaitFakeState(t, path, "failed")
@@ -109,7 +128,7 @@ func TestAccCluster_CreateTokenAdoptsAfterLostRunner(t *testing.T) { //nolint:pa
 				requireNoManagedState(t, c)
 				c.write(createTokenConfig(name, "", markers, keepCreate+"  adopt_only = true\n"))
 				creates = countRequests(t, http.MethodPost, clusterCollection)
-				plan, state, posts = "again.tfplan", "failed", 0
+				plan, state = "again.tfplan", "failed"
 				mustSay(t, "failed adoption plan", c.must("plan", "-out="+plan), "sends no create request")
 			}
 			out := c.must("apply", plan)
@@ -122,8 +141,11 @@ func TestAccCluster_CreateTokenAdoptsAfterLostRunner(t *testing.T) { //nolint:pa
 			if got := assertCreateOutcome(t, c, name, state, false); got != uid {
 				t.Fatalf("adopted UID %q, want original %q", got, uid)
 			}
-			unchanged("lost-runner recovery")
-			creates(posts)
+			checkWrites("lost-runner recovery")
+			if got := fakeTags(t, path)[receiptTag]; got == "" || (got != receipt) != (patches != 0) {
+				t.Fatalf("receipt after recovery = %q, original %q, expected rotation=%t", got, receipt, patches != 0)
+			}
+			creates(0)
 		})
 	}
 }
@@ -135,7 +157,7 @@ func TestAccCluster_CreateTokenDestroyLeavesAReusedName(t *testing.T) {
 	c := newCLIRun(t)
 	uid := seedCluster(t, clusterCollection, name, "acceptance", outcomeToken, "active")
 	c.write(createOutcomeConfig(name, "acceptance", keepCreate+"  adopt_only = true\n"))
-	c.must("apply", "-auto-approve")
+	c.must("import", clusterType+".test", accRegion+"/"+accProject+"/"+name)
 	assertClusterInstance(t, c, uid, "active", false)
 	c.must("plan", "-destroy", "-out=destroy.tfplan")
 	replacement := replaceSeededCluster(t, name, "other-token")
@@ -185,13 +207,9 @@ func TestAccCluster_CreateTokenInterruptKeepsTheCluster(t *testing.T) {
 			default:
 				c.write(importedFailed(name, createsSlowly, ""))
 			}
-			out := killCreateWhen(t, c, func() bool {
+			out := killCreateWhen(t, c, func(context.Context) bool {
 				return observedClusterCreatePoll(recorder.snapshot(), clusterAPIPath(name))
 			}, syscall.SIGTERM)
-			if mode == "default" {
-				assertTaintedClusterUID(t, c, clusterAPIPath(name))
-				return
-			}
 			mustSay(t, "interrupted apply", out, "The run was interrupted while the cluster was")
 			assertCreateOutcome(t, c, name, "creating", false)
 		})
@@ -243,9 +261,53 @@ resource "terraform_data" "token" {}
 output "token" { value = terraform_data.token.id }
 ` + strings.Replace(clusterConfig(name, 1), "  display_name", "  create_token = terraform_data.token.id\n  display_name", 1))
 	c.must("plan", "-out=create.tfplan")
+	plan := parsePlan(t, c.must("show", "-json", "create.tfplan"))
+	var checked plancheck.CheckPlanResponse
+	unknownAfterApply(clusterAddr, "create_receipt_digest").CheckPlan(t.Context(), plancheck.CheckPlanRequest{Plan: plan}, &checked)
+	if checked.Error != nil {
+		t.Fatal(checked.Error)
+	}
 	c.must("apply", "create.tfplan")
 	token := strings.TrimSpace(c.must("output", "-raw", "token"))
 	if got := fakeTags(t, clusterAPIPath(name))[createTokenKey]; token == "" || got != token {
 		t.Fatalf("the cluster's token tag = %q, want %q", got, token)
 	}
+}
+
+func TestAccCluster_TokenlessReplacementHasNoReceipt(t *testing.T) {
+	t.Parallel()
+	fakeOnly(t, "the test creates and replaces a cluster")
+	const first, second = "acc-receipt-first", "acc-receipt-second"
+	const digestOutput = `
+output "digest" {
+  value = coalesce(k0rdent_kubernetes_cluster.test.create_receipt_digest, "none")
+}
+`
+	c := newCLIRun(t)
+	c.write(strings.Replace(clusterConfig(first, 1), "  display_name", "  create_token = \"receipt-test-token\"\n  display_name", 1) + digestOutput)
+	c.destroyOnCleanup()
+	c.must("apply", "-auto-approve")
+	uid := c.heldUID(clusterAddr)
+	if digest := strings.TrimSpace(c.must("output", "-raw", "digest")); digest == "none" {
+		t.Fatal("the first cluster should have a receipt digest")
+	}
+	c.write(strings.Replace(clusterConfig(second, 1), "\n}\n", "\n\n  allow_replace = true\n}\n", 1) + digestOutput)
+	c.must("plan", "-out=replace.tfplan")
+	plan := parsePlan(t, c.must("show", "-json", "replace.tfplan"))
+	for _, change := range plan.ResourceChanges {
+		if change.Address != clusterAddr || !change.Change.Actions.Replace() {
+			continue
+		}
+		unknown, unknownOK := change.Change.AfterUnknown.(map[string]any)
+		after, afterOK := change.Change.After.(map[string]any)
+		if !unknownOK || !afterOK || unknown["create_receipt_digest"] == true || after["create_receipt_digest"] != nil {
+			t.Fatal("the tokenless replacement should plan a null receipt digest")
+		}
+		c.must("apply", "replace.tfplan")
+		if digest := strings.TrimSpace(c.must("output", "-raw", "digest")); digest != "none" || c.heldUID(clusterAddr) == uid {
+			t.Fatalf("the replacement should record a different UID and no digest, got digest %q", digest)
+		}
+		return
+	}
+	t.Fatal("the changed cluster ID should plan a replacement")
 }

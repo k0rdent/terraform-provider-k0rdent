@@ -1,6 +1,7 @@
 package provider
 
 import (
+	"errors"
 	"fmt"
 	"go/ast"
 	"go/importer"
@@ -84,6 +85,10 @@ func checkedProvider(t *testing.T) checkedPackage {
 	out, err := exec.Command("go", "list", "-export", "-deps",
 		"-f", "{{if .Export}}{{.ImportPath}}={{.Export}}{{end}}", ".").Output()
 	if err != nil {
+		var failed *exec.ExitError
+		if errors.As(err, &failed) {
+			t.Fatalf("list the export data for this package's imports: %v\n%s", err, failed.Stderr)
+		}
 		t.Fatalf("list the export data for this package's imports: %v", err)
 	}
 	exports := map[string]string{}
@@ -114,7 +119,7 @@ func checkedProvider(t *testing.T) checkedPackage {
 		if !ok {
 			return nil, fmt.Errorf("go list built no export data for %s", importPath)
 		}
-		return os.Open(file) //nolint:gosec // the path comes from go list
+		return os.Open(file)
 	})}
 	c.pkg, err = conf.Check("github.com/k0rdent/terraform-provider-k0rdent/internal/provider", c.fset, c.files, c.info)
 	if err != nil {
@@ -205,7 +210,10 @@ func (g callGraph) reachedOnlyFrom(obj types.Object, entries ...string) bool {
 		if seen[n] || len(g[n]) == 0 {
 			return false
 		}
+		// Reject cycles on this path, but visit a shared caller again on
+		// each independent path through the graph.
 		seen[n] = true
+		defer delete(seen, n)
 		for from := range g[n] {
 			if !walk(from) {
 				return false
@@ -284,33 +292,49 @@ func (scan *destroyRuleScan) visitDeclaration(decl ast.Decl) {
 	}
 }
 
-// A DELETE named in a switch's case only classifies a request.
-func caseIdentifiers(root ast.Node) map[*ast.Ident]bool {
+// A DELETE named in a case or compared directly only classifies a request.
+func classificationIdentifiers(root ast.Node) map[*ast.Ident]bool {
 	found := map[*ast.Ident]bool{}
 	ast.Inspect(root, func(n ast.Node) bool {
-		cc, ok := n.(*ast.CaseClause)
-		if !ok {
-			return true
-		}
-		for _, expr := range cc.List {
-			ast.Inspect(expr, func(n ast.Node) bool {
-				if id, ok := n.(*ast.Ident); ok {
-					found[id] = true
-				}
-				return true
-			})
+		switch n := n.(type) {
+		case *ast.CaseClause:
+			markCaseIdentifiers(found, n)
+		case *ast.BinaryExpr:
+			markComparedSelectors(found, n)
 		}
 		return true
 	})
 	return found
 }
 
+func markCaseIdentifiers(found map[*ast.Ident]bool, clause *ast.CaseClause) {
+	for _, expr := range clause.List {
+		ast.Inspect(expr, func(n ast.Node) bool {
+			if id, ok := n.(*ast.Ident); ok {
+				found[id] = true
+			}
+			return true
+		})
+	}
+}
+
+func markComparedSelectors(found map[*ast.Ident]bool, n *ast.BinaryExpr) {
+	if n.Op != token.EQL && n.Op != token.NEQ {
+		return
+	}
+	for _, operand := range []ast.Expr{n.X, n.Y} {
+		if sel, ok := ast.Unparen(operand).(*ast.SelectorExpr); ok {
+			found[sel.Sel] = true
+		}
+	}
+}
+
 func (scan *destroyRuleScan) visit(owner types.Object, root ast.Node) {
-	inCase := caseIdentifiers(root)
+	classification := classificationIdentifiers(root)
 	ast.Inspect(root, func(n ast.Node) bool {
 		switch n := n.(type) {
 		case *ast.Ident:
-			scan.visitIdentifier(owner, n, inCase[n])
+			scan.visitIdentifier(owner, n, classification[n])
 		case *ast.SelectorExpr:
 			if sel := scan.source.info.Selections[n]; sel != nil {
 				scan.visitInterfaceMethod(owner, sel)
@@ -324,7 +348,7 @@ func (scan *destroyRuleScan) visit(owner types.Object, root ast.Node) {
 	})
 }
 
-func (scan *destroyRuleScan) visitIdentifier(owner types.Object, n *ast.Ident, inCase bool) {
+func (scan *destroyRuleScan) visitIdentifier(owner types.Object, n *ast.Ident, classification bool) {
 	// Every mention counts, not only a call: a method value
 	// handed to a wait would otherwise escape the rule.
 	obj := scan.source.info.Uses[n]
@@ -344,7 +368,7 @@ func (scan *destroyRuleScan) visitIdentifier(owner types.Object, n *ast.Ident, i
 			allowed = append(allowed, "Invoke")
 		}
 		scan.sites = append(scan.sites, destroySite{"a delete or cancel", owner, n.Pos(), allowed})
-	case path == "net/http" && obj.Name() == "MethodDelete" && !inCase:
+	case path == "net/http" && obj.Name() == "MethodDelete" && !classification:
 		scan.sites = append(scan.sites, destroySite{"a delete or cancel", owner, n.Pos(), []string{"Delete"}})
 	case path == frameworkState && obj.Name() == "RemoveResource":
 		scan.sites = append(scan.sites, destroySite{"a removal from state", owner, n.Pos(), []string{"Read"}})

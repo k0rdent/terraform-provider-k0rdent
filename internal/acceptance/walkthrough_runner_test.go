@@ -2,6 +2,7 @@ package acceptance
 
 import (
 	"bytes"
+	"context"
 	"crypto/rand"
 	"encoding/json"
 	"fmt"
@@ -10,9 +11,11 @@ import (
 	"os/exec"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	tfjson "github.com/hashicorp/terraform-json"
 
@@ -48,12 +51,12 @@ func step(t *testing.T, name string, f func(t *testing.T)) {
 
 func buildProvider(t *testing.T, version, bin string) {
 	t.Helper()
-	if out, err := exec.Command("go", "build", "-ldflags", "-X main.version="+version, "-o", bin, "../..").CombinedOutput(); err != nil {
+	if out, err := exec.Command("go", "build", "-tags=testmatrix", "-ldflags", "-X main.version="+version, "-o", bin, "../..").CombinedOutput(); err != nil {
 		t.Fatalf("building this tree: %v: %s", err, out)
 	}
 }
 
-// devRC is the CLI configuration docs/build-from-source.md writes, which
+// devRC is the CLI configuration docs/guides/build-from-source.md writes, which
 // runs the build in dir.
 func devRC(dir string) string {
 	return fmt.Sprintf("provider_installation {\n  dev_overrides {\n    %q = %q\n  }\n  direct {}\n}\n",
@@ -76,7 +79,12 @@ func (s *syncBuffer) Write(p []byte) (int, error) {
 // execIn runs name in dir with stdin, in env, or the suite's environment when
 // env is nil. out is its stdout, and all is everything it printed.
 func execIn(env []string, dir, stdin, name string, args ...string) (out, all []byte, err error) {
-	cmd := exec.Command(name, args...) //nolint:gosec // the CLI under test, or a shell running the page's commands
+	return execInContext(context.Background(), env, dir, stdin, name, args...)
+}
+
+func execInContext(ctx context.Context, env []string, dir, stdin, name string, args ...string) (out, all []byte, err error) {
+	cmd := exec.CommandContext(ctx, name, args...)
+	cmd.WaitDelay = time.Second
 	if env == nil {
 		env = quietEnviron()
 	}
@@ -128,9 +136,10 @@ func getenv(env []string, key string) string {
 // walkthroughDir is a copy of one examples/walkthrough directory, where the
 // CLI under test runs in env, the reader's environment.
 type walkthroughDir struct {
-	t         *testing.T
-	name, dir string
-	env       []string
+	t           *testing.T
+	name, dir   string
+	env         []string
+	initAttempt func(context.Context)
 }
 
 // copyWalkthrough copies root's directory name, or full/ for full-everything,
@@ -146,7 +155,47 @@ func copyWalkthrough(t *testing.T, root, name, work string, env []string) walkth
 
 // try runs the CLI with -no-color and returns everything it printed.
 func (w walkthroughDir) try(args ...string) ([]byte, error) {
+	if len(args) > 0 && args[0] == "init" {
+		return w.tryInit(args[1:]...)
+	}
 	_, all, err := execIn(w.env, w.dir, "", os.Getenv("TF_ACC_TERRAFORM_PATH"), append(args, "-no-color")...)
+	return all, err
+}
+
+// tryInit gives a transient registry failure three bounded tries, as the
+// upgrade script did before the walkthrough runner replaced it.
+func (w walkthroughDir) tryInit(args ...string) ([]byte, error) {
+	rawTimeout := os.Getenv("UPGRADE_INIT_TIMEOUT")
+	if rawTimeout == "" {
+		rawTimeout = "90"
+	}
+	seconds, err := strconv.Atoi(rawTimeout)
+	if err != nil || seconds <= 0 {
+		return nil, fmt.Errorf("UPGRADE_INIT_TIMEOUT is %q, not a positive whole number of seconds", rawTimeout)
+	}
+	timeout := time.Duration(seconds) * time.Second
+	initArgs := append([]string{"init"}, args...)
+	initArgs = append(initArgs, "-no-color")
+	var all []byte
+	for attempt := 1; attempt <= 3; attempt++ {
+		ctx, cancel := context.WithTimeout(w.t.Context(), timeout)
+		if w.initAttempt != nil {
+			w.initAttempt(ctx)
+		}
+		_, all, err = execInContext(ctx, w.env, w.dir, "", os.Getenv("TF_ACC_TERRAFORM_PATH"), initArgs...)
+		cancel()
+		if err == nil {
+			return all, nil
+		}
+		w.t.Logf("terraform init, try %d of 3: %v", attempt, err)
+		if attempt < 3 {
+			select {
+			case <-w.t.Context().Done():
+				return all, w.t.Context().Err()
+			case <-time.After(time.Duration(attempt*5) * time.Second):
+			}
+		}
+	}
 	return all, err
 }
 
@@ -199,7 +248,7 @@ func (w walkthroughDir) output(v any) {
 func (w walkthroughDir) edit(file string, change func(string) (string, error)) {
 	w.t.Helper()
 	path := filepath.Join(w.dir, file)
-	body, err := os.ReadFile(path) //nolint:gosec // a copy this test made
+	body, err := os.ReadFile(path)
 	if err == nil {
 		var s string
 		if s, err = change(string(body)); err == nil {
@@ -212,7 +261,7 @@ func (w walkthroughDir) edit(file string, change func(string) (string, error)) {
 }
 
 // fill writes terraform.tfvars as the reader fills it in. A directory without
-// one takes nothing.
+// one takes nothing when no build override is requested. A build override requires the file.
 func (w walkthroughDir) fill(f tfvars) {
 	w.t.Helper()
 	if err := f.Fill(w.name, w.dir); err != nil {
@@ -243,6 +292,69 @@ func pickLook(look walkthroughDir) lookPicks {
 		look.t.Fatal(err)
 	}
 	return p
+}
+
+func TestUpgradeInitRetriesTransientFailure(t *testing.T) {
+	dir := t.TempDir()
+	calls := filepath.Join(dir, "calls")
+	shim := filepath.Join(dir, "terraform")
+	script := `#!/bin/sh
+count=0
+if test -f "$INIT_CALLS"; then IFS= read -r count < "$INIT_CALLS"; fi
+count=$((count + 1))
+printf '%s\n' "$count" > "$INIT_CALLS"
+if test "$count" -eq 1; then
+  echo transient-init-failure >&2
+  exit 1
+fi
+exit 0
+`
+	if err := os.WriteFile(shim, []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("TF_ACC_TERRAFORM_PATH", shim)
+	t.Setenv("UPGRADE_INIT_TIMEOUT", "")
+	w := walkthroughDir{t: t, name: "init-retry", dir: dir, env: append(os.Environ(), "INIT_CALLS="+calls)}
+	if _, err := w.try("init", "-input=false"); err != nil {
+		t.Fatalf("init failed before its transient error could be retried: %v", err)
+	}
+	raw, err := os.ReadFile(calls)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := strings.TrimSpace(string(raw)); got != "2" {
+		t.Errorf("Terraform init calls=%s, want 2", got)
+	}
+}
+
+func TestUpgradeInitBoundsEveryAttempt(t *testing.T) {
+	dir := t.TempDir()
+	var attempts []context.Context
+	shim := filepath.Join(dir, "terraform")
+	script := `#!/bin/sh
+exec sleep 60
+`
+	if err := os.WriteFile(shim, []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("TF_ACC_TERRAFORM_PATH", shim)
+	t.Setenv("UPGRADE_INIT_TIMEOUT", "1")
+	w := walkthroughDir{t: t, name: "init-timeout", dir: dir, env: os.Environ(), initAttempt: func(ctx context.Context) { attempts = append(attempts, ctx) }}
+	started := time.Now()
+	if _, err := w.try("init", "-input=false"); err == nil {
+		t.Error("init succeeded despite every attempt exceeding UPGRADE_INIT_TIMEOUT")
+	}
+	if elapsed := time.Since(started); elapsed > 25*time.Second {
+		t.Errorf("three bounded init attempts took %s, want at most 25s", elapsed)
+	}
+	if got := len(attempts); got != 3 {
+		t.Errorf("Terraform init calls=%d, want 3", got)
+	}
+	for i, ctx := range attempts {
+		if ctx.Err() != context.DeadlineExceeded {
+			t.Errorf("init attempt %d ended with %v, want deadline exceeded", i+1, ctx.Err())
+		}
+	}
 }
 
 func (w walkthroughDir) appliesUnchanged(args ...string) {

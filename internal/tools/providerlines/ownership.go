@@ -57,6 +57,8 @@ func indexDeclarations(files []sourceFile) ownershipIndex {
 type userEdge struct{ user, uses int }
 
 func ownershipEdges(files []sourceFile) [][]userEdge {
+	// Only counted declarations supply names, references, and receiver links.
+	// Edits confined to other buckets cannot redistribute existing CRUD lines.
 	index := indexDeclarations(files)
 	users := make([]map[int]int, len(files))
 	add := func(owner, user, uses int) {

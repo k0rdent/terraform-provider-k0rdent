@@ -4,24 +4,41 @@ page_title: "k0rdent_instance_group Resource - k0rdent"
 subcategory: ""
 description: |-
   A group of bare hosts provisioned from a ClusterType's node pools, without a Kubernetes control plane.
-  Requires region and project, on the provider block or on this resource.
-  An interrupted replacement may finish creating the group after Terraform exits. If the next plan proposes create for the same ID, it warns when the group already exists. Check that the existing group belongs to this configuration, then run the import command from the warning before applying again. If another configuration manages the group, choose a different ID.
-  What replaces it. Changing id, project or region cannot be done in place and replaces the instance group. Some changes to cluster_type, node_pool or ssh_access replace it too, and the others are made in place. cluster_type: replaced only when the new reference names a different ClusterType binding, not merely a different spelling of the same one. node_pool: replaced when a pool shrinks, and scaled in place when a pool grows. ssh_access: replaced when it changes, unless the platform already reports none and none is configured. A project is locked to one region, so a plan that changes region fails unless project changes with it, to a project in that region. allow_replace = true doesn't change that. An instance group's hosts run tenant workloads, and a replacement deprovisions every host in it before new ones are provisioned. So a plan that would replace it fails and names the attribute, unless allow_replace = true is set on the resource. Everything else changes in place.
+  Set region and project in the provider configuration or on this resource.
+  If a replacement finishes after the runner stops, run a fresh plan. If the UID at the same ID changed, the platform has a different group. When the lookup finds a live group, the create plan shows import instructions. A failed lookup or a group that disappeared produces no warning. Check ownership before importing. If another configuration manages the group, choose a different ID. After import, check that uid matches the intended group and review the plan before applying.
+  What replaces it. Changing id or project cannot be done in place and replaces the instance group. Some changes to cluster_type, node_pool, region or ssh_access replace it too. cluster_type: replaced only when the new reference names a different ClusterType binding, not merely a different spelling of the same one. node_pool: replaced when a pool shrinks without named instances, and scaled in place when a pool grows. ssh_access: replaced when it changes, unless the platform already reports none and none is configured. To change region, set project to a project in the new region. The provider rejects a known region mismatch at plan time. If it can't determine the project's region, the platform checks it at apply. allow_replace = true doesn't change that. An instance group's hosts run tenant workloads, and a replacement deprovisions every host in it before new ones are provisioned. So a plan that would replace it fails and names the attribute, unless allow_replace = true is set on the resource. Everything else changes in place.
 ---
 
 # k0rdent_instance_group (Resource)
 
 A group of bare hosts provisioned from a ClusterType's node pools, without a Kubernetes control plane.
 
-Requires `region` and `project`, on the provider block or on this resource.
+Set `region` and `project` in the provider configuration or on this resource.
 
-An interrupted replacement may finish creating the group after Terraform exits. If the next plan proposes create for the same ID, it warns when the group already exists. Check that the existing group belongs to this configuration, then run the import command from the warning before applying again. If another configuration manages the group, choose a different ID.
+If a replacement finishes after the runner stops, run a fresh plan. If the UID at the same ID changed, the platform has a different group. When the lookup finds a live group, the create plan shows import instructions. A failed lookup or a group that disappeared produces no warning. Check ownership before importing. If another configuration manages the group, choose a different ID. After import, check that `uid` matches the intended group and review the plan before applying.
 
-**What replaces it.** Changing `id`, `project` or `region` cannot be done in place and replaces the instance group. Some changes to `cluster_type`, `node_pool` or `ssh_access` replace it too, and the others are made in place. `cluster_type`: replaced only when the new reference names a different ClusterType binding, not merely a different spelling of the same one. `node_pool`: replaced when a pool shrinks, and scaled in place when a pool grows. `ssh_access`: replaced when it changes, unless the platform already reports none and none is configured. A project is locked to one region, so a plan that changes `region` fails unless `project` changes with it, to a project in that region. `allow_replace = true` doesn't change that. An instance group's hosts run tenant workloads, and a replacement deprovisions every host in it before new ones are provisioned. So a plan that would replace it fails and names the attribute, unless `allow_replace = true` is set on the resource. Everything else changes in place.
+**What replaces it.** Changing `id` or `project` cannot be done in place and replaces the instance group. Some changes to `cluster_type`, `node_pool`, `region` or `ssh_access` replace it too. `cluster_type`: replaced only when the new reference names a different ClusterType binding, not merely a different spelling of the same one. `node_pool`: replaced when a pool shrinks without named instances, and scaled in place when a pool grows. `ssh_access`: replaced when it changes, unless the platform already reports none and none is configured. To change `region`, set `project` to a project in the new region. The provider rejects a known region mismatch at plan time. If it can't determine the project's region, the platform checks it at apply. `allow_replace = true` doesn't change that. An instance group's hosts run tenant workloads, and a replacement deprovisions every host in it before new ones are provisioned. So a plan that would replace it fails and names the attribute, unless `allow_replace = true` is set on the resource. Everything else changes in place.
 
 ## Example Usage
 
 ```terraform
+variable "ops_public_key" {
+  description = "SSH public key for the ops user, in authorized_keys format."
+  type        = string
+}
+
+variable "worker_count" {
+  description = "Set this to 3 when releasing one of the original four workers."
+  type        = number
+  default     = 4
+}
+
+variable "worker_ids_to_release" {
+  description = "Provide the IDs of the deprovisioned workers to release in the same plan that lowers worker_count."
+  type        = set(string)
+  default     = []
+}
+
 data "k0rdent_cluster_type" "gpu" {
   id = "gpu-training"
 }
@@ -33,8 +50,12 @@ resource "k0rdent_instance_group" "hosts" {
 
   node_pool = {
     gpu-workers = {
-      size = 4
+      size = var.worker_count
     }
+  }
+
+  release_instances = {
+    gpu-workers = var.worker_ids_to_release
   }
 
   # Set when hosts are built. Changing it replaces the group, which
@@ -48,7 +69,7 @@ resource "k0rdent_instance_group" "hosts" {
   # Write-only, so never stored, and an import plans clean. Needs Terraform
   # 1.11 or later.
   ssh_public_keys_wo = {
-    ops = [trimspace(file("~/.ssh/id_ed25519.pub"))]
+    ops = [trimspace(var.ops_public_key)]
   }
 }
 ```
@@ -59,24 +80,30 @@ resource "k0rdent_instance_group" "hosts" {
 ### Required
 
 - `cluster_type` (String) Reference to the ClusterType version whose node pools describe the hardware to provision. The `/versions/{id}` segment is optional. See `cluster_type_resolved`, and the note on the `kubernetes_cluster` resource's equivalent attribute. **Known gap.** Tenants can't inspect the hardware or image behind a ClusterType's machine types. To choose particular hardware, use a ClusterType named by an operator. The [hardcoded values](../guides/hardcoded-values.md) guide names the side that has to change. **Can force replacement** (needs `allow_replace = true`): replaced only when the new reference names a different ClusterType binding, not merely a different spelling of the same one. **Constraints:** Must be a ClusterType reference, /v1/regions/{region}/compute/cluster-types/{id}, with an optional /versions/{version_id} to pin a version.
-- `id` (String) Instance group name, the one the platform shows, and the id this resource is imported by. Lower-case letters, digits and hyphens, starting with a letter. The plan can use this ID to look up the resource before create. If a create stopped waiting, the platform may still be building it. A replacement plan warns and gives the steps to keep waiting. **Forces replacement** (needs `allow_replace = true`). **Constraints:** Must match `[a-z]([-a-z0-9]*[a-z0-9])?` for use in a request URL. Use lowercase letters, digits and hyphens. Start with a letter and end with a letter or digit. String length must be at most 63.
+- `id` (String) Instance group name, the one the platform shows, and the id this resource is imported by. Lower-case letters, digits and hyphens, starting with a letter. The plan can use this ID to look up the resource before create. If a create stopped waiting, the platform may still be building it. A replacement plan warns when that create can resume, and gives the untaint or busy-policy steps. **Forces replacement** (needs `allow_replace = true`). **Constraints:** Must match `[a-z]([-a-z0-9]*[a-z0-9])?` for use in a request URL. Use lowercase letters, digits and hyphens. Start with a letter and end with a letter or digit. String length must be at most 63.
 
 ### Optional
 
 > **NOTE**: [Write-only arguments](https://developer.hashicorp.com/terraform/language/resources/ephemeral#write-only-arguments) are supported in Terraform 1.11 and later.
 
-- `allow_replace` (Boolean) Permit a plan that replaces this instance group. By default or with `false`, the provider refuses a change that requires replacement. The plan names the attribute that would force it. Set it to `true` alongside the change to permit replacement. Remove the setting afterwards to restore the guard. The value must be known at plan time. Setting or removing it on its own changes Terraform state only.
+- `allow_replace` (Boolean) Permit a plan that replaces this instance group. By default or with `false`, the provider refuses a change that requires replacement. The plan names the attribute that would force it. Set it to `true` alongside the change to permit replacement. Remove the setting afterwards to restore the guard. To permit replacement, the value must be known when you plan. Setting or removing it on its own changes Terraform state only.
 - `description` (String) Free-form description. The other mutable field.
 - `display_name` (String) Human-friendly name. One of only two mutable fields on this resource.
 - `node_pool` (Attributes Map) Host counts per pool, keyed by the ClusterType node pool's id.
 
-As on a cluster, this is a **sparse override set**, not the full pool list. The platform creates every pool on the bound ClusterType version, using each pool's default size where this map does not name it. Only the pools named here are in state and drift-checked. The `k0rdent_instance_group` data source's `node_pools` lists them all.
+As on a cluster, this is a **sparse override set**, not the full pool list. The platform creates every pool on the bound ClusterType version. Omit a pool to use its default size. Supply a size for every pool whose `node_count_default` is null. Only the pools named here are in state and drift-checked. The `k0rdent_instance_group` data source's `node_pools` lists them all.
 
-Growing a pool scales in place. **Shrinking a pool replaces the whole group**, because the API implements scale up only and rejects everything else on this field with `409 CONFLICT_IMMUTABLE`. The plan compares a newly listed pool with its size on the platform. An unchanged size sends nothing. A larger size scales the pool, and a smaller size replaces the group. A pool the group doesn't have fails the plan. Removing a pool from this map stops managing it and leaves it on the group. An import reads every pool, so a configuration that names fewer plans an update that drops the rest from state.
+Growing a pool scales in place. A count-only decrease requires guarded replacement because the API's scale-down request needs specific instance IDs. Set `release_instances` on this resource to release specific deprovisioned hosts in place. Apply shrink and growth separately. The plan compares a newly listed pool with its size on the platform. An unchanged size sends nothing. A larger size scales the pool, and a smaller size requires a named shrink or replacement. A pool the group doesn't have fails the plan. Create a pool at a positive size if you expect to grow it. A pool created at zero has no reservation to extend. The API can reserve hosts again after a pool has been drained, except when the group counts against organization limits. Removing a pool from this map stops managing it and leaves it on the group. An import reads every pool, so a configuration that names fewer plans an update that drops the rest from state.
 
-A scale waits, within the `update` timeout, while another operation on the group finishes or its quota accounting settles. The platform can't scale a pool when its desired size differs from the hosts it holds. A plan that grows the pool warns before the apply fails. **Known gap.** The platform exposes the machine type by name only. To choose a pool for its hardware, write the pool ID as a literal. The [hardcoded values](../guides/hardcoded-values.md) guide names the side that has to change. **Can force replacement** (needs `allow_replace = true`): replaced when a pool shrinks, and scaled in place when a pool grows. **Constraints:** Must name at least one pool. Each pool id must use lowercase letters, digits and hyphens. Start with a letter. End with a letter or digit. Use at most 63 characters. (see [below for nested schema](#nestedatt--node_pool))
+A scale waits, within the `update` timeout, while another operation on the group finishes or its quota accounting settles. The platform can't scale a pool when its desired size differs from the hosts it holds. After partial growth, retry with the same target so the provider can verify the recorded operation, reconcile the held count, and resume growth. To keep the hosts already held, set the size to the held count. The apply reconciles the desired count and retires the growth receipt. **Known gap.** The platform exposes the machine type by name only. To choose a pool for its hardware, write the pool ID as a literal. The [hardcoded values](../guides/hardcoded-values.md) guide names the side that has to change. **Can force replacement** (needs `allow_replace = true`): replaced when a pool shrinks without named instances, and scaled in place when a pool grows. **Constraints:** Must name at least one pool. Each pool id must use lowercase letters, digits and hyphens. Start with a letter. End with a letter or digit. Use at most 63 characters. (see [below for nested schema](#nestedatt--node_pool))
+- `on_create_timeout` (String) What a create does when its wait reaches `timeouts.create`. `taint`, the default when unset, returns an error, so Terraform taints the instance group and plans its replacement. To keep it instead, run `terraform untaint <address>` before the next apply. With `keep`, an accepted create with a verified UID returns a warning instead. State records the instance group untainted with its last observed `state`, normally `creating`. Nothing is cancelled or deleted. While the create is unfinished, the next plan proposes an in-place update whose apply waits for this same instance group. Once it settles, that plan can be empty. A create the platform refuses or reports `failed`, or one without a verified UID, still returns an error.
+
+A verified UID comes from the create's answer or from a read back proving this create made the instance group. A `create_token` claim proves it too, where the resource takes one. These are the proofs a finished create already needs.
+
+With `keep`, a timed-out apply exits 0. Use a `self.state == "active"` postcondition when a pipeline requires readiness. An interrupted wait is kept the same way whatever this is set to, for an accepted create with a verified UID. Terraform still exits nonzero with `execution halted`. This setting stays local and is never sent to the platform. **Constraints:** Value must be one of: ["taint" "keep"].
 - `project` (String) Project this resource belongs to. Defaults to the provider's `project`. It's part of the resource's API path, so a resource can't move between projects. **Forces replacement** (needs `allow_replace = true`). **Constraints:** Must match `[a-z]([-a-z0-9]*[a-z0-9])?` for use in a request URL. Use lowercase letters, digits and hyphens. Start with a letter and end with a letter or digit.
-- `region` (String) Region this resource lives in. Defaults to the provider's `region`. It's part of the resource's API path, so a resource can't move between regions. **Can force replacement** (needs `allow_replace = true`): when `project` changes with it, to a project in the new region. A change to `region` alone is refused, `allow_replace = true` or not. **Constraints:** Must match `[a-z]([-a-z0-9]*[a-z0-9])?` for use in a request URL. Use lowercase letters, digits and hyphens. Start with a letter and end with a letter or digit.
+- `region` (String) Region this resource lives in. Defaults to the provider's `region`. It's part of the resource's API path, so a resource can't move between regions. **Can force replacement** (needs `allow_replace = true`): when `project` changes with it, to a project in the new region. The provider rejects a known region mismatch at plan time, `allow_replace = true` or not. If the provider can't determine the project's region, the platform checks it at apply. **Constraints:** Must match `[a-z]([-a-z0-9]*[a-z0-9])?` for use in a request URL. Use lowercase letters, digits and hyphens. Start with a letter and end with a letter or digit.
+- `release_instances` (Map of Set of String) Instance IDs to release in place, keyed by node pool ID. Lower each affected pool's `node_pool` size in the same plan by the number of named hosts still present. The IDs must be known at plan time. The plan lists the exact releases and ignores IDs that already left the group. Deprovision the selected hosts before applying. Apply shrink and growth separately. A decrease that names no remaining hosts requires guarded replacement.
 - `ssh_access` (Attributes Set) Linux users written onto every host in the group when it is provisioned, each with the public keys allowed to log in as that user. Up to 32 users. Only public keys go here. The contract says the platform never stores or generates a private key.
 
 Set it on a create. A group with no SSH keys can fail with `INVALID_CONFIGURATION`. A user's keys can go in `ssh_public_keys_wo` in place of its `ssh_public_keys`, so an import with the same configuration plans clean.
@@ -91,14 +118,14 @@ Left out, it's read from the platform and changes nothing, so an import without 
 - `self_link` (String) Platform-defined reference to this instance group.
 - `state` (String) Lifecycle state as last read from the platform.
 - `uid` (String) The platform's unique id for this instance group, a UUID. Unlike `id`, it's never reused: another instance group created later under the same `id` gets a different one. A refresh that finds another uid under `id` drops the instance group from state with a warning rather than adopting the other one.
-- `vpc` (String) Id of the VPC this instance group brought with it. Name the VPC through this attribute. When the bound ClusterType version declares VPCs and create reaches `active`, the provider waits up to 2 minutes, within the create timeout, for the platform to list the VPC. If it still isn't listed, the apply keeps the instance group with this attribute null and warns, and the next apply reads it. A data source can leave the ID unknown at plan time. This attribute stays known during an update, so dependent peerings and security group bindings avoid replacement. A peering takes it as `vpc`, and a peering in this project that points at it takes it as `remote_vpc`.
+- `vpc` (String) The ID of the VPC the platform created for this instance group. If the cluster type declares VPCs, the provider waits for the VPC to appear after the group becomes `active`. It waits up to two minutes within the create timeout. If the VPC is still missing, the provider warns and saves `null`. A later apply reads the ID once the API lists the VPC. When you resume an unfinished create, Terraform may not know the VPC ID until apply. Use a fixed `for_each` key and pass the ID as a value. For a peering, use `vpc` for the local VPC and `remote_vpc` for the peer.
 
 <a id="nestedatt--node_pool"></a>
 ### Nested Schema for `node_pool`
 
 Required:
 
-- `size` (Number) Number of hosts to provision in this pool. **Constraints:** Value must be between 0 and 2147483647.
+- `size` (Number) Number of hosts to provision in this pool. The plan checks known sizes against the ClusterType pool's bounds on creation and when a pool size changes. **Constraints:** Value must be between 0 and 2147483647.
 
 
 <a id="nestedatt--ssh_access"></a>
@@ -135,11 +162,12 @@ The `timeouts` block sets how long each operation may take before it fails:
 
 A create or a delete builds or frees hardware, which can take more than 2 hours, so it defaults to `3h`. Every other default is the provider's `operation_timeout`, which is `2h` unless the provider block or `K0RDENT_OPERATION_TIMEOUT` sets it. Once it's set, it's every operation's default, these two included. A value of zero or less is refused at plan time rather than read as no limit.
 
-A wait that runs out, or a run that is interrupted, stops nothing on the platform. A create that stops waiting fails, and Terraform taints the object: run `terraform untaint` on it and then `terraform apply`, which waits for the same object. A delete that stops waiting fails and stays in state, and the next `terraform destroy` waits for the same delete without sending another.
+A wait that runs out, or a run that is interrupted, stops nothing on the platform. An interrupted wait for an accepted create with a verified UID keeps the row untainted. So does a timeout with `on_create_timeout = "keep"`. If Terraform taints a retained create row, run `terraform untaint` before applying to keep it. Apply resumes while the create is unfinished. A busy wait can expire before acceptance. After an accepted delete, the next `terraform destroy` waits for the same delete without sending another.
 
 ```terraform
 resource "k0rdent_instance_group" "example" {
-  # ...
+  id           = "training-01-hosts"
+  cluster_type = "/v1/regions/us-texas-1/compute/cluster-types/gpu-training"
 
   timeouts {
     create = "45m"
@@ -157,7 +185,7 @@ resource "k0rdent_instance_group" "example" {
 - [`k0rdent_cluster_type`](../data-sources/cluster_type.md) data source: reads one ClusterType, whose `self_link` `cluster_type` takes.
 - [`k0rdent_instances`](../data-sources/instances.md) data source: lists the hosts the group holds.
 - [`k0rdent_file_store`](../resources/file_store.md) resource: lets the group's hosts mount storage.
-- [`k0rdent_effective_security_groups`](../data-sources/effective_security_groups.md) data source: reports what actually filters the group's interfaces.
+- [`k0rdent_effective_security_groups`](../data-sources/effective_security_groups.md) data source: reports the desired security group bindings for the group's interfaces.
 
 ## Import
 

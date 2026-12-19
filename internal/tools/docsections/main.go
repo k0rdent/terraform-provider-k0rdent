@@ -12,6 +12,8 @@ import (
 	"strings"
 
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/provider"
+	"github.com/k0rdent/terraform-provider-k0rdent/internal/provider/schemaprose"
+	"github.com/k0rdent/terraform-provider-k0rdent/internal/tools/schemadocs"
 )
 
 func main() {
@@ -24,7 +26,14 @@ func main() {
 }
 
 func run(dir string) error {
-	sections := provider.PageSections(context.Background())
+	sections, err := schemadocs.PageSections(context.Background(), provider.New("docs")(), os.DirFS("templates/_partials"), schemaprose.Timeouts{
+		Default:     schemaprose.ShortDuration(provider.DefaultOperationTimeout),
+		LongDefault: schemaprose.ShortDuration(provider.DefaultLongOperationTimeout),
+		Env:         provider.EnvVar("OPERATION_TIMEOUT"),
+	})
+	if err != nil {
+		return err
+	}
 	for _, page := range slices.Sorted(maps.Keys(sections)) {
 		path := filepath.Join(dir, filepath.FromSlash(page)+".md")
 		raw, err := os.ReadFile(path) //nolint:gosec // a page this repository generates

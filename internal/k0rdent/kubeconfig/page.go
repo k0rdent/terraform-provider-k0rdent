@@ -87,17 +87,6 @@ func (items MetadataList) Preferred() (k0rdent.Kubeconfig, bool) {
 	return items[0], false
 }
 
-// FirstFailureReason returns the failure reason of the first failed kubeconfig,
-// or an empty string when none failed with a reason.
-func (items MetadataList) FirstFailureReason() string {
-	for _, item := range items {
-		if hasStatus(item, k0rdent.KubeconfigStatusFailed) && item.FailureReason != nil && *item.FailureReason != "" {
-			return *item.FailureReason
-		}
-	}
-	return ""
-}
-
 func hasStatus(item k0rdent.Kubeconfig, status k0rdent.KubeconfigStatus) bool {
 	return item.Status != nil && *item.Status == status
 }

@@ -6,10 +6,8 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/datasource"
 	"github.com/hashicorp/terraform-plugin-framework/datasource/schema"
 	"github.com/hashicorp/terraform-plugin-framework/diag"
-	"github.com/hashicorp/terraform-plugin-framework/schema/validator"
 	"github.com/hashicorp/terraform-plugin-framework/types"
 
-	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent"
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent/instancegroup"
 )
 
@@ -18,9 +16,11 @@ var (
 	_ datasource.DataSourceWithConfigure = (*instanceGroupDataSource)(nil)
 )
 
-func newInstanceGroupDataSource() datasource.DataSource { return &instanceGroupDataSource{} }
+func newInstanceGroupDataSource() datasource.DataSource {
+	return &instanceGroupDataSource{dataSourceBase: dataSourceBase{suffix: instanceGroupDataSourceSuffix}}
+}
 
-type instanceGroupDataSource struct{ meta *Meta }
+type instanceGroupDataSource struct{ dataSourceBase }
 
 type instanceGroupDataSourceModel struct {
 	ID      types.String `tfsdk:"id"`
@@ -54,10 +54,6 @@ type instanceGroupDataSourcePoolModel struct {
 	ReservationPhase types.String `tfsdk:"reservation_phase"`
 }
 
-func (d *instanceGroupDataSource) Metadata(_ context.Context, _ datasource.MetadataRequest, resp *datasource.MetadataResponse) {
-	resp.TypeName = ResourceName(instanceGroupDataSourceSuffix)
-}
-
 func (d *instanceGroupDataSource) Schema(_ context.Context, _ datasource.SchemaRequest, resp *datasource.SchemaResponse) {
 	resp.Schema = schema.Schema{
 		MarkdownDescription: "One instance group, read rather than managed.\n\nUse it to reference a group another " +
@@ -66,85 +62,40 @@ func (d *instanceGroupDataSource) Schema(_ context.Context, _ datasource.SchemaR
 			ResourceName(instanceGroupResourceSuffix) +
 			"` resource leaves out those changing values so provisioning progress doesn't appear as drift.",
 		Attributes: map[string]schema.Attribute{
-			"id": schema.StringAttribute{
-				Required:            true,
-				MarkdownDescription: "Instance group name.",
-				Validators:          []validator.String{urlSafeIdentifier},
-			},
+			"id":        requiredDataSourceID("Instance group name."),
 			"uid":       uidDataSourceAttribute("instance group"),
 			nameRegion:  dataSourceRegionAttribute(),
 			nameProject: dataSourceProjectAttribute(),
-			nameClusterType: schema.StringAttribute{
-				Computed: true,
-				MarkdownDescription: "The bound ClusterType version, whose pools describe the hardware " +
-					"this group is provisioned from.",
-			},
-			nameDisplayName: readDisplayNameAttribute(),
-			nameDescription: readDescriptionAttribute(),
-			nameSelfLink: schema.StringAttribute{
-				Computed:            true,
-				MarkdownDescription: "Platform-defined reference to this instance group.",
-			},
-			nameState: schema.StringAttribute{
-				Computed:            true,
-				MarkdownDescription: "Lifecycle state. `active` is settled.",
-			},
-			nameStateMessage: schema.StringAttribute{
-				Computed:            true,
-				MarkdownDescription: "The platform's own explanation of the current state.",
-			},
-			nameStateReason: schema.StringAttribute{
-				Computed: true,
-				MarkdownDescription: "Machine-readable cause of the last recorded failure, such as " +
-					"`INSUFFICIENT_CAPACITY`. Stable enough to branch on. Also set on a group that " +
-					"settled back to `active` after a failed scale. Null when no failure is recorded.",
-			},
-			nameExecutionID: schema.StringAttribute{
-				Computed: true,
-				MarkdownDescription: "The workflow execution behind an operation in progress, or behind " +
-					"a recent failure. This is the handle to quote when asking the platform team what " +
-					"happened. Null on a settled group that has nothing outstanding.",
-			},
-			"progress_updated_at": schema.StringAttribute{
-				Computed: true,
-				MarkdownDescription: "When the per-pool progress in `node_pools` last moved, in RFC " +
-					"3339. A value that stops advancing while the group is in flight is a stalled " +
-					"reservation. Null until the platform has recorded any progress.",
-			},
-			nameNodePools: schema.MapNestedAttribute{
-				Computed: true,
-				MarkdownDescription: "Per-pool status as the platform reports it, keyed by the ClusterType " +
-					"pool name. `ready_count + not_ready_count` is the hosts a pool actually holds, so " +
-					"`desired_count` minus that is a shortfall the platform could not fill.",
-				NestedObject: schema.NestedAttributeObject{
-					Attributes: map[string]schema.Attribute{
-						"machine_type": schema.StringAttribute{
-							Computed: true,
-							MarkdownDescription: "The machine type behind the pool." +
-								knownGap("A name only. A tenant can't read what hardware or image it is."),
-						},
-						"desired_count": schema.Int64Attribute{
-							Computed: true,
-							MarkdownDescription: "Hosts asked for. Only a create or a scale changes it, so " +
-								"it stays at the request when the platform found fewer hosts.",
-						},
-						"ready_count": schema.Int64Attribute{
-							Computed: true,
-							MarkdownDescription: "Hosts provisioned and usable now. Null when the platform " +
-								"could not read the pool's reservation, never 0 in its place.",
-						},
-						"not_ready_count": schema.Int64Attribute{
-							Computed: true,
-							MarkdownDescription: "Hosts attached but not usable yet, or on their way out. " +
-								"Null whenever `ready_count` is.",
-						},
-						"reservation_phase": schema.StringAttribute{
-							Computed:            true,
-							MarkdownDescription: "How far the hardware reservation behind this pool has got, while the group is in flight.",
-						},
-					},
-				},
-			},
+			nameClusterType: computedString("The bound ClusterType version, whose pools describe the hardware " +
+				"this group is provisioned from."),
+			nameDisplayName:  readDisplayNameAttribute(),
+			nameDescription:  readDescriptionAttribute(),
+			nameSelfLink:     computedString("Platform-defined reference to this instance group."),
+			nameState:        computedString("Lifecycle state. `active` is settled."),
+			nameStateMessage: computedString("The platform's own explanation of the current state."),
+			nameStateReason: computedString("Machine-readable cause of the last recorded failure, such as " +
+				"`INSUFFICIENT_CAPACITY`. Stable enough to branch on. Also set on a group that " +
+				"settled back to `active` after a failed scale. Null when no failure is recorded."),
+			nameExecutionID: computedString("The workflow execution behind an operation in progress, or behind " +
+				"a recent failure. This is the handle to quote when asking the platform team what " +
+				"happened. Null on a settled group that has nothing outstanding."),
+			"progress_updated_at": computedString("When the per-pool progress in `node_pools` last moved, in RFC " +
+				"3339. A value that stops advancing while the group is in flight is a stalled " +
+				"reservation. Null before the platform first reports progress and again when the group settles."),
+			nameNodePools: computedObjectMap("Per-pool status as the platform reports it, keyed by the ClusterType "+
+				"pool name. `ready_count + not_ready_count` is the hosts a pool actually holds, so "+
+				"`desired_count` minus that is a shortfall the platform could not fill.",
+				map[string]schema.Attribute{
+					"machine_type": computedString("The machine type behind the pool." +
+						knownGap("A name only. A tenant can't read what hardware or image it is.")),
+					"desired_count": computedInt64("Hosts asked for. Only a create or a scale changes it, so " +
+						"it stays at the request when the platform found fewer hosts."),
+					"ready_count": computedInt64("Hosts provisioned and usable now. Null when the platform " +
+						"could not read the pool's reservation, never 0 in its place."),
+					"not_ready_count": computedInt64("Hosts attached but not usable yet, or on their way out. " +
+						"Null whenever `ready_count` is."),
+					"reservation_phase": computedString("How far the hardware reservation behind this pool has got, while the group is in flight."),
+				}),
 			nameSSHAccess: schema.SetNestedAttribute{
 				Computed: true,
 				MarkdownDescription: "Linux users written onto every host in the group when it was created, " +
@@ -152,33 +103,24 @@ func (d *instanceGroupDataSource) Schema(_ context.Context, _ datasource.SchemaR
 					"created without any, or when the platform does not return them.",
 				NestedObject: schema.NestedAttributeObject{
 					Attributes: map[string]schema.Attribute{
-						nameUsername:         schema.StringAttribute{Computed: true, MarkdownDescription: sshUsernameDescription},
-						nameSSHPublicKeys:    schema.ListAttribute{Computed: true, ElementType: types.StringType, MarkdownDescription: sshPublicKeysDescription},
-						nameSSHPublicKeyRefs: schema.ListAttribute{Computed: true, ElementType: types.StringType, MarkdownDescription: sshCredentialsDescription},
-						"sudo":               schema.StringAttribute{Computed: true, MarkdownDescription: sshSudoDescription},
-						nameDisplayName:      schema.StringAttribute{Computed: true, MarkdownDescription: sshDisplayNameDescription},
+						nameUsername:         computedString(sshUsernameDescription),
+						nameSSHPublicKeys:    computedStringList(sshPublicKeysDescription),
+						nameSSHPublicKeyRefs: computedStringList(sshCredentialsDescription),
+						"sudo":               computedString(sshSudoDescription),
+						nameDisplayName:      computedString(sshDisplayNameDescription),
 					},
 				},
 			},
-			nameSecurityGroups: schema.ListAttribute{
-				Computed:    true,
-				ElementType: types.StringType,
-				MarkdownDescription: "Security groups applied to the group's instances. Order is " +
-					"significant: it is the order the fabric applies them in.",
-			},
+			nameSecurityGroups: computedStringList("Security groups applied to the group's instances. Order is " +
+				"significant: it is the order the fabric applies them in."),
 		},
 	}
-	documentDataSourceSchema(&resp.Schema)
-}
-
-func (d *instanceGroupDataSource) Configure(_ context.Context, req datasource.ConfigureRequest, resp *datasource.ConfigureResponse) {
-	d.meta = configureMeta(req.ProviderData, &resp.Diagnostics)
+	documentDataSourceSchema(&resp.Schema, &resp.Diagnostics)
 }
 
 func (d *instanceGroupDataSource) Read(ctx context.Context, req datasource.ReadRequest, resp *datasource.ReadResponse) {
 	var data instanceGroupDataSourceModel
-	resp.Diagnostics.Append(req.Config.Get(ctx, &data)...)
-	if resp.Diagnostics.HasError() {
+	if !getDataSourceConfig(ctx, req.Config, &data, &resp.Diagnostics) {
 		return
 	}
 	target, ok := resolveScope(d.meta, data.Region, data.Project, &resp.Diagnostics)
@@ -198,10 +140,6 @@ func (d *instanceGroupDataSource) Read(ctx context.Context, req datasource.ReadR
 		return
 	}
 	resp.Diagnostics.Append(resp.State.Set(ctx, &data)...)
-}
-
-func (data *instanceGroupDataSourceModel) fill(ctx context.Context, g k0rdent.InstanceGroup) diag.Diagnostics {
-	return data.fillGroup(ctx, instancegroup.FromWire(g))
 }
 
 func (data *instanceGroupDataSourceModel) fillGroup(ctx context.Context, g instancegroup.Group) diag.Diagnostics {

@@ -10,15 +10,28 @@ import (
 
 	"github.com/hashicorp/terraform-plugin-framework/attr"
 	"github.com/hashicorp/terraform-plugin-framework/diag"
+	"github.com/hashicorp/terraform-plugin-framework/resource"
+	"github.com/hashicorp/terraform-plugin-framework/tfsdk"
 	"github.com/hashicorp/terraform-plugin-framework/types"
 )
+
+func decodeModel[M any](ctx context.Context, get func(context.Context, any) diag.Diagnostics, diags *diag.Diagnostics) M {
+	var model M
+	diags.Append(get(ctx, &model)...)
+	return model
+}
+
+func decodeChange[M any](ctx context.Context, plan tfsdk.Plan, state tfsdk.State, diags *diag.Diagnostics) (M, M) {
+	next := decodeModel[M](ctx, plan.Get, diags)
+	prior := decodeModel[M](ctx, state.Get, diags)
+	return next, prior
+}
 
 func optionalString(v types.String) *string {
 	if v.IsNull() || v.IsUnknown() {
 		return nil
 	}
-	s := v.ValueString()
-	return &s
+	return v.ValueStringPointer()
 }
 
 func stringOrNull(p *string) types.String {
@@ -47,6 +60,12 @@ func optionalStringMap(ctx context.Context, v types.Map) (*map[string]string, di
 		return nil, diags
 	}
 	return &out, diags
+}
+
+type resourceConfig struct{ meta *Meta }
+
+func (r *resourceConfig) Configure(_ context.Context, req resource.ConfigureRequest, resp *resource.ConfigureResponse) {
+	r.meta = configureMeta(req.ProviderData, &resp.Diagnostics)
 }
 
 func configureMeta(providerData any, diags *diag.Diagnostics) *Meta {
@@ -117,8 +136,7 @@ func optionalBool(v types.Bool) *bool {
 	if v.IsNull() || v.IsUnknown() {
 		return nil
 	}
-	b := v.ValueBool()
-	return &b
+	return v.ValueBoolPointer()
 }
 
 func optionalInt64(v types.Int64) *int64 {
@@ -315,8 +333,13 @@ func known(v types.String) (string, bool) {
 	return v.ValueString(), true
 }
 
+// hasKnownValue reports whether v is neither null nor unknown.
+func hasKnownValue(v attr.Value) bool {
+	return !v.IsNull() && !v.IsUnknown()
+}
+
 func lowered(from, to types.Int64) bool {
-	return !from.IsNull() && !from.IsUnknown() && !to.IsNull() && !to.IsUnknown() && to.ValueInt64() < from.ValueInt64()
+	return hasKnownValue(from) && hasKnownValue(to) && to.ValueInt64() < from.ValueInt64()
 }
 
 type sshUserModel struct {
@@ -336,9 +359,6 @@ func sshUserObjectType() types.ObjectType {
 		nameDisplayName:      types.StringType,
 	}}
 }
-
-// Infer the generated element type so its JSON tags cannot drift.
-func zeroElem[S ~[]E, E any](_ S) (zero E) { return }
 
 func derefOrNil[S ~[]E, E any](p *S) S {
 	if p == nil {

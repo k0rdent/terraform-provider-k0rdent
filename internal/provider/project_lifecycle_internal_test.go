@@ -11,6 +11,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -38,18 +39,27 @@ type projectAPI struct {
 	listed  int // rows the list has answered since the last offset 0
 	// holds answers a list of what the project holds, by its last path
 	// segment. Left nil, every one is empty.
-	holds   func(collection string) (int, map[string]any)
-	holdsIn func(region, collection string) (int, map[string]any)
-	regions []map[string]any // nil answers listRegions with a 500
+	holds     func(collection string) (int, map[string]any)
+	holdsIn   func(region, collection string) (int, map[string]any)
+	holdsPage func(collection string, r *http.Request) (int, map[string]any)
+	regions   []map[string]any // nil answers listRegions with a 500
 }
 
 func withProjectHostingRegion(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/v1/regions" {
-			next.ServeHTTP(w, r)
+		if r.URL.Path == "/v1/regions" {
+			writeJSON(w, map[string]any{"regions": []map[string]any{region("test", true)}})
 			return
 		}
-		writeJSON(w, map[string]any{"regions": []map[string]any{region("test", true)}})
+		if r.Method == http.MethodGet && strings.Contains(r.URL.Path, "/projects/") && r.URL.Query().Get("includeTotal") == "true" {
+			collection := r.URL.Path[strings.LastIndex(r.URL.Path, "/")+1:]
+			switch collection {
+			case "clusters", "instance-groups", "file-stores":
+				writeJSON(w, holdsBody(collection, []any{}))
+				return
+			}
+		}
+		next.ServeHTTP(w, r)
 	})
 }
 
@@ -84,17 +94,7 @@ func (a *projectAPI) serve(t *testing.T) *httptest.Server {
 			reply(http.StatusOK, body)
 		case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/v1/regions/") &&
 			strings.Contains(r.URL.Path, "/projects/") && !strings.Contains(r.URL.Path, "/organizations/"):
-			region, _, _ := strings.Cut(strings.TrimPrefix(r.URL.Path, "/v1/regions/"), "/")
-			collection := r.URL.Path[strings.LastIndex(r.URL.Path, "/")+1:]
-			if a.holdsIn != nil {
-				reply(a.holdsIn(region, collection))
-				return
-			}
-			if a.holds != nil {
-				reply(a.holds(collection))
-				return
-			}
-			reply(http.StatusOK, map[string]any{collection: []any{}, "totalCount": 0})
+			reply(a.holdings(r))
 		case r.Method == http.MethodGet:
 			a.reads++
 			reply(a.get(a.reads))
@@ -110,6 +110,21 @@ func (a *projectAPI) serve(t *testing.T) *httptest.Server {
 	}))
 }
 
+func (a *projectAPI) holdings(r *http.Request) (int, map[string]any) {
+	collection := r.URL.Path[strings.LastIndex(r.URL.Path, "/")+1:]
+	if a.holdsPage != nil {
+		return a.holdsPage(collection, r)
+	}
+	if a.holdsIn != nil {
+		region, _, _ := strings.Cut(strings.TrimPrefix(r.URL.Path, "/v1/regions/"), "/")
+		return a.holdsIn(region, collection)
+	}
+	if a.holds != nil {
+		return a.holds(collection)
+	}
+	return http.StatusOK, holdsBody(collection, []any{})
+}
+
 // checkPage holds the project list to offset paging on the wire. The two
 // styles are mutually exclusive, so a cursor parameter is a 422 upstream, and
 // an offset that doesn't advance by the rows already read re-reads or skips a
@@ -120,11 +135,15 @@ func (a *projectAPI) checkPage(t *testing.T, r *http.Request, body map[string]an
 	if q.Has("pageToken") || q.Has("pageSize") {
 		t.Errorf("sent cursor paging on the project list: %s", r.URL.RawQuery)
 	}
-	if got := q.Get("limit"); got != strconv.Itoa(OffsetPageLimit) {
-		t.Errorf("limit=%q, want %d", got, OffsetPageLimit)
-	}
 	if q.Get("offset") == "0" {
 		a.listed = 0
+	}
+	wantLimit := OffsetPageLimit
+	if a.listed == maxCatalogRows {
+		wantLimit = 1
+	}
+	if got := q.Get("limit"); got != strconv.Itoa(wantLimit) {
+		t.Errorf("limit=%q, want %d", got, wantLimit)
 	}
 	if got := q.Get("offset"); got != strconv.Itoa(a.listed) {
 		t.Errorf("offset=%q, want %d: the rows read so far", got, a.listed)
@@ -138,7 +157,7 @@ func (a *projectAPI) checkPage(t *testing.T, r *http.Request, body map[string]an
 // description are always present, as "" when unset.
 func projectBody(status, displayName, description string) map[string]any {
 	return map[string]any{
-		"id": "cp-production", "organizationId": "org-ml", "status": status,
+		"id": "cp-production", "organizationId": "org-ml", "status": status, "uid": heldUpdateUID,
 		"displayName": displayName, "description": description,
 		"selfLink": "/v1/regions/global/organizations/org-ml/projects/cp-production",
 	}
@@ -158,6 +177,30 @@ func projectState(t *testing.T, set map[string]tftypes.Value) tfsdk.State {
 	}
 	raw, s := testValue(t, &projectResource{}, v)
 	return tfsdk.State{Raw: raw, Schema: s.Schema}
+}
+
+func TestProjectReadWithoutRecordedUIDWarnsAndKeepsState(t *testing.T) {
+	api := &projectAPI{get: func(int) (int, map[string]any) {
+		return http.StatusOK, projectBody("active", "remote name", "")
+	}}
+	server := api.serve(t)
+	t.Cleanup(server.Close)
+	r := withMeta(&projectResource{}, testClusterMeta(t, server.URL, time.Minute))
+	state := projectState(t, map[string]tftypes.Value{"display_name": str("held name")})
+	req := resource.ReadRequest{State: state}
+	resp := resource.ReadResponse{State: state}
+	freshPrivate(t, &req.Private, nil)
+	freshPrivate(t, &resp.Private, nil)
+	r.Read(t.Context(), req, &resp)
+	warnings := resp.Diagnostics.Warnings()
+	if resp.Diagnostics.HasError() || len(warnings) != 1 || warnings[0].Summary() != "Ownership is missing" {
+		t.Fatalf("refresh diagnostics: %v", resp.Diagnostics)
+	}
+	api.mu.Lock()
+	defer api.mu.Unlock()
+	if !resp.State.Raw.Equal(state.Raw) || heldUID(t.Context(), resp.Private) != "" || api.reads != 1 {
+		t.Fatalf("refresh changed an unverified row or skipped the read: %v, reads=%d", resp.State.Raw, api.reads)
+	}
 }
 
 func deleteProject(t *testing.T, api *projectAPI) resource.DeleteResponse {
@@ -190,9 +233,14 @@ func deleteProjectStateTuned(t *testing.T, api *projectAPI, values map[string]tf
 	defer server.Close()
 	state := projectState(t, values)
 	resp := resource.DeleteResponse{State: state}
-	r := &projectResource{meta: testClusterMeta(t, server.URL, time.Minute)}
+	r := withMeta(&projectResource{}, testClusterMeta(t, server.URL, time.Minute))
 	tune(r.meta)
-	r.Delete(context.Background(), resource.DeleteRequest{State: state}, &resp)
+	req := resource.DeleteRequest{State: state}
+	freshPrivate(t, &req.Private, nil)
+	if d := recordUID(t.Context(), req.Private, heldUpdateUID); d.HasError() {
+		t.Fatal(d)
+	}
+	r.Delete(context.Background(), req, &resp)
 	return resp
 }
 
@@ -216,7 +264,7 @@ func TestProjectStateReadsAnUnsetFieldAsNull(t *testing.T) {
 // leaves the key out keeps the old value, and removing both would send `{}`,
 // which the contract refuses.
 func TestProjectUpdateClearsWhatConfigurationRemoved(t *testing.T) {
-	api := &projectAPI{}
+	api := &projectAPI{get: func(int) (int, map[string]any) { return 200, projectBody("active", "Production", "the old one") }}
 	server := api.serve(t)
 	defer server.Close()
 
@@ -225,10 +273,13 @@ func TestProjectUpdateClearsWhatConfigurationRemoved(t *testing.T) {
 	})
 	plan := projectState(t, map[string]tftypes.Value{"status": str("active")})
 	resp := resource.UpdateResponse{State: state}
-	r := &projectResource{meta: testClusterMeta(t, server.URL, time.Minute)}
-	r.Update(context.Background(), resource.UpdateRequest{
-		State: state, Plan: tfsdk.Plan(plan),
-	}, &resp)
+	r := withMeta(&projectResource{}, testClusterMeta(t, server.URL, time.Minute))
+	req := resource.UpdateRequest{State: state, Plan: tfsdk.Plan(plan)}
+	freshPrivate(t, &req.Private, nil)
+	if d := recordUID(t.Context(), req.Private, heldUpdateUID); d.HasError() {
+		t.Fatal(d)
+	}
+	r.Update(context.Background(), req, &resp)
 	if resp.Diagnostics.HasError() {
 		t.Fatalf("update: %v", resp.Diagnostics.Errors())
 	}
@@ -290,25 +341,29 @@ func TestProjectDeleteReportsWhyItWasRefused(t *testing.T) {
 			t.Errorf("detail does not carry %q: %q", want, detail)
 		}
 	}
-	if api.reads != 2 {
-		t.Errorf("%d reads, want one before the delete, one to tell the two 409s apart and no wait", api.reads)
+	if api.reads != 4 {
+		t.Errorf("%d reads, want preflight, holdings check, gate and conflict check", api.reads)
 	}
 }
 
-// leftovers is a project holding a security group someone else made, one
-// already being deleted, the platform's own default group of a VPC and a
-// cluster's own network, with the file stores unreadable when unread is set.
+// leftovers is a project holding tenant objects, including objects already
+// being deleted, and the platform's own default group of a VPC. File stores
+// are unreadable when unread is set.
 func leftovers(unread bool) *projectAPI {
 	return &projectAPI{
 		remove: func() (int, map[string]any) { return http.StatusNoContent, nil },
 		get: func(reads int) (int, map[string]any) {
-			if reads > 1 {
+			if reads > 3 {
 				return http.StatusNotFound, projectError(http.StatusNotFound, "NOT_FOUND", "not found")
 			}
 			return http.StatusOK, projectBody("active", "", "")
 		},
 		holds: func(collection string) (int, map[string]any) {
 			switch collection {
+			case "instance-groups":
+				return http.StatusOK, holdsBody(collection, []any{
+					map[string]any{"id": "ig-going", "state": "deleting"},
+				})
 			case "security-groups":
 				return http.StatusOK, map[string]any{"securityGroups": []any{
 					map[string]any{"id": "sg-left", "state": "active"},
@@ -319,8 +374,11 @@ func leftovers(unread bool) *projectAPI {
 				if unread {
 					return http.StatusForbidden, projectError(http.StatusForbidden, "FORBIDDEN", "forbidden")
 				}
+				return http.StatusOK, holdsBody(collection, []any{
+					map[string]any{"id": "fs-going", "state": "deleting"},
+				})
 			}
-			return http.StatusOK, map[string]any{collection: []any{}, "totalCount": 0}
+			return http.StatusOK, holdsBody(collection, []any{})
 		},
 	}
 }
@@ -331,7 +389,7 @@ func regionlessProjectAPI() *projectAPI {
 	return &projectAPI{
 		regions: []map[string]any{region("east", true), region("west", true)},
 		get: func(reads int) (int, map[string]any) {
-			if reads > 1 {
+			if reads > 3 {
 				return http.StatusNotFound, projectError(http.StatusNotFound, "NOT_FOUND", "not found")
 			}
 			return http.StatusOK, projectBody("active", "", "")
@@ -350,7 +408,7 @@ func regionlessProjectWithWesternGroup() *projectAPI {
 				map[string]any{"id": "sg-west", "state": "active"},
 			}, "totalCount": 1}
 		}
-		return http.StatusOK, map[string]any{collection: []any{}, "totalCount": 0}
+		return http.StatusOK, holdsBody(collection, []any{})
 	}
 	return api
 }
@@ -395,7 +453,7 @@ func TestRegionlessProjectDeleteRefusesRegionMismatchWithRefreshAdvice(t *testin
 			return http.StatusConflict, projectError(http.StatusConflict, regionMismatch,
 				`project "cp-production" is not in region "west"`)
 		}
-		return http.StatusOK, map[string]any{collection: []any{}, "totalCount": 0}
+		return http.StatusOK, holdsBody(collection, []any{})
 	}
 	resp := deleteRegionlessProjectTuned(t, api, withoutProviderRegion)
 	if !resp.Diagnostics.HasError() {
@@ -455,7 +513,7 @@ func TestRegionlessProjectDeleteKeepsRefusalWhenRegionListUnreadable(t *testing.
 // A destroy refuses a project that still holds objects, and sends no
 // DELETE. It names each one and its kind, says why they're most likely
 // someone else's, and gives both ways on: remove them, or set the provider
-// setting. A group already being deleted isn't named.
+// setting. Tenant objects already being deleted are named until they are gone.
 func TestProjectDeleteRefusesAProjectThatStillHoldsObjects(t *testing.T) {
 	api := leftovers(false)
 	resp := deleteProject(t, api)
@@ -467,17 +525,58 @@ func TestProjectDeleteRefusesAProjectThatStillHoldsObjects(t *testing.T) {
 	}
 	errs := diagText(resp.Diagnostics.Errors())
 	for _, want := range []string{`Project "cp-production" still holds objects, so it wasn't deleted`,
-		"security group `sg-left`", "made outside this configuration", "gets those objects back", "quota",
+		"security group `sg-left`", "security group `sg-going`", "instance group `ig-going`", "file store `fs-going`",
+		"made outside this configuration", "gets those objects back", "quota",
 		"import it into a configuration and destroy it", "`delete_nonempty_projects = true`",
-		"K0RDENT_DELETE_NONEMPTY_PROJECTS=true"} {
+		"K0RDENT_DELETE_NONEMPTY_PROJECTS=true", "Then run the destroy again."} {
 		if !strings.Contains(errs, want) {
 			t.Errorf("the error doesn't say %q:\n%s", want, errs)
 		}
 	}
-	for _, unwanted := range []string{"sg-going", "sg-vpc-default"} {
+	for _, unwanted := range []string{"sg-vpc-default"} {
 		if strings.Contains(errs, unwanted) {
 			t.Errorf("the error names %s, which the tenant can't or needn't delete:\n%s", unwanted, errs)
 		}
+	}
+}
+
+// The platform answers 409 for a project that holds clusters or file stores,
+// even with delete_nonempty_projects set. The refusal offers that setting only
+// for what it can leave behind.
+func TestProjectDeleteOffersTheSettingOnlyWhereItHelps(t *testing.T) {
+	const setting = "set `delete_nonempty_projects = true`"
+	const refused = "can't skip these:\n\n  "
+	for _, tc := range []struct {
+		name          string
+		held          map[string]string
+		first         string
+		offersSetting bool
+	}{
+		{name: "file store", held: map[string]string{"file-stores": "data"}, first: "file store `data`"},
+		{name: "cluster", held: map[string]string{"clusters": "train"}, first: "cluster `train`"},
+		{name: "network", held: map[string]string{"networks": "edge"}, offersSetting: true},
+		{name: "file store and network", held: map[string]string{"file-stores": "data", "networks": "edge"}, first: "file store `data`", offersSetting: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			api := leftovers(false)
+			api.holds = func(collection string) (int, map[string]any) {
+				if id := tc.held[collection]; id != "" {
+					return http.StatusOK, holdsBody(collection, []any{map[string]any{"id": id, "state": "active"}})
+				}
+				return http.StatusOK, holdsBody(collection, []any{})
+			}
+			errs := diagText(deleteProject(t, api).Diagnostics.Errors())
+			if !strings.Contains(errs, "still holds objects, so it wasn't deleted") || !strings.Contains(errs, "Then run the destroy again.") {
+				t.Fatalf("the refusal doesn't name the next step:\n%s", errs)
+			}
+			if got := strings.Contains(errs, setting); got != tc.offersSetting {
+				t.Errorf("offers the setting = %t, want %t:\n%s", got, tc.offersSetting, errs)
+			}
+			if tc.first == "" && strings.Contains(errs, refused) || !strings.Contains(errs, tc.first) ||
+				tc.first != "" && !strings.Contains(errs, refused+tc.first+"\n\n") {
+				t.Errorf("want %q named as what the platform refuses to leave:\n%s", tc.first, errs)
+			}
+		})
 	}
 }
 
@@ -585,13 +684,37 @@ func TestLegacyProjectDeleteNeedsARegionOrExplicitOverride(t *testing.T) {
 
 // A list that can't be read refuses the delete too, naming the list and the
 // setting that skips the check. A project that wasn't checked isn't deleted.
+func TestProjectHoldingsOwnerCollision(t *testing.T) {
+	api := leftovers(false)
+	api.holds = func(collection string) (int, map[string]any) {
+		rows := []any{}
+		switch collection {
+		case "vpcs":
+			rows = clusterVPC(collection)
+		case "file-stores":
+			rows = []any{map[string]any{"id": clusterUID, "state": "active"}}
+		}
+		return http.StatusOK, holdsBody(collection, rows)
+	}
+	server := api.serve(t)
+	defer server.Close()
+
+	h := projectHolds(context.Background(), testClusterMeta(t, server.URL, time.Minute), "test", "cp-production")
+	if !slices.Contains(h.held, "file store `"+clusterUID+"`") {
+		t.Errorf("the unrelated file store is not held: %v", h.held)
+	}
+	if len(h.leftover) != 1 || h.leftover[0].kind != "VPC" || h.leftover[0].id != "train-vpc" {
+		t.Errorf("leftovers = %v, want the VPC whose cluster is gone", h.leftover)
+	}
+}
+
 func TestProjectDeleteRefusesAProjectItCouldntCheck(t *testing.T) {
 	api := leftovers(true)
 	api.holds = func(collection string) (int, map[string]any) {
 		if collection == "file-stores" {
 			return http.StatusForbidden, projectError(http.StatusForbidden, "FORBIDDEN", "forbidden")
 		}
-		return http.StatusOK, map[string]any{collection: []any{}, "totalCount": 0}
+		return http.StatusOK, holdsBody(collection, []any{})
 	}
 	resp := deleteProject(t, api)
 	if !resp.Diagnostics.HasError() {
@@ -602,7 +725,7 @@ func TestProjectDeleteRefusesAProjectItCouldntCheck(t *testing.T) {
 	}
 	errs := diagText(resp.Diagnostics.Errors())
 	for _, want := range []string{`Couldn't check what project "cp-production" still holds, so it wasn't deleted`,
-		"file stores: ", "`delete_nonempty_projects = true`"} {
+		"file stores: ", "`delete_nonempty_projects = true`", "Run the destroy again once the lists can be read."} {
 		if !strings.Contains(errs, want) {
 			t.Errorf("the error doesn't say %q:\n%s", want, errs)
 		}
@@ -612,14 +735,50 @@ func TestProjectDeleteRefusesAProjectItCouldntCheck(t *testing.T) {
 	}
 }
 
-func TestProjectDeleteRefusesUnsettledList(t *testing.T) {
+func incompleteHoldingsBody(collection string, rows []any) map[string]any {
+	body := holdsBody(collection, rows)
+	body["totalCount"] = len(rows) + 1
+	return body
+}
+
+func incompleteProjectSecurityGroups(rows []any) *projectAPI {
 	api := leftovers(false)
 	api.holds = func(collection string) (int, map[string]any) {
 		if collection == "security-groups" {
-			return http.StatusOK, map[string]any{"securityGroups": []any{}, "totalCount": 1}
+			return http.StatusOK, incompleteHoldingsBody(collection, rows)
 		}
-		return http.StatusOK, map[string]any{collection: []any{}, "totalCount": 0}
+		return http.StatusOK, holdsBody(collection, []any{})
 	}
+	return api
+}
+
+func TestProjectDeleteRereadsAnIncompleteHoldingsList(t *testing.T) {
+	api := leftovers(false)
+	securityGroups := 0
+	api.holds = func(collection string) (int, map[string]any) {
+		if collection != "security-groups" {
+			return http.StatusOK, holdsBody(collection, []any{})
+		}
+		securityGroups++
+		if securityGroups <= 4 {
+			return http.StatusOK, incompleteHoldingsBody(collection, []any{})
+		}
+		return http.StatusOK, holdsBody(collection, []any{})
+	}
+	resp := deleteProject(t, api)
+	if resp.Diagnostics.HasError() {
+		t.Fatalf("delete after the second, settled list: %v", resp.Diagnostics.Errors())
+	}
+	if !slices.Contains(api.calls, projectDeletePath) {
+		t.Errorf("no DELETE was sent: %v", api.calls)
+	}
+	if got := api.lists("security-groups"); got != 5 {
+		t.Errorf("security groups listed %d times, want the four unsettled reads and one settled reread", got)
+	}
+}
+
+func TestProjectDeleteRefusesUnsettledList(t *testing.T) {
+	api := incompleteProjectSecurityGroups([]any{})
 	resp := deleteProject(t, api)
 	if !resp.Diagnostics.HasError() {
 		t.Fatal("a project whose security group list never settled was deleted")
@@ -630,6 +789,35 @@ func TestProjectDeleteRefusesUnsettledList(t *testing.T) {
 	errs := diagText(resp.Diagnostics.Errors())
 	if !strings.Contains(errs, "security groups: the list changed while it was read") {
 		t.Errorf("the refusal doesn't name the unsettled list:\n%s", errs)
+	}
+	if got := api.lists("security-groups"); got != 8 {
+		t.Errorf("security groups listed %d times, want two bounded attempts at one empty page each", got)
+	}
+}
+
+func TestStillLeftRequiresASettledList(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		incomplete bool
+		want       int
+	}{
+		{name: "incomplete list keeps the leftover", incomplete: true, want: 1},
+		{name: "settled empty list removes the leftover", want: 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			api := leftovers(false)
+			if tc.incomplete {
+				api = incompleteProjectSecurityGroups(nil)
+			}
+			server := api.serve(t)
+			defer server.Close()
+			left := []projectLeftover{{kind: "security group", id: "sg-first"}}
+			got := stillLeft(context.Background(), testClusterMeta(t, server.URL, time.Minute),
+				clusterTarget{region: "test", project: "cp-production"}, left)
+			if len(got) != tc.want {
+				t.Errorf("stillLeft returned %v, want %d leftovers", got, tc.want)
+			}
+		})
 	}
 }
 
@@ -643,7 +831,7 @@ func TestProjectDeleteCarriesOnPastThePlatformsOwnObjects(t *testing.T) {
 				map[string]any{"id": "sg-vpc-default", "state": "active", "ownerKind": "vpc"},
 			}, "totalCount": 1}
 		}
-		return http.StatusOK, map[string]any{collection: []any{}, "totalCount": 0}
+		return http.StatusOK, holdsBody(collection, []any{})
 	}
 	resp := deleteProject(t, api)
 	if resp.Diagnostics.HasError() {
@@ -690,6 +878,30 @@ func clusterVPC(collection string) []any {
 	return []any{}
 }
 
+func TestReviewClusterNameIsNotTheVPCOwnerUID(t *testing.T) {
+	api := leftovers(false)
+	api.holds = func(collection string) (int, map[string]any) {
+		rows := []any{}
+		switch collection {
+		case "clusters":
+			rows = []any{map[string]any{"id": clusterUID, "uid": "4f1c7a52-0000-4000-8000-000000000004", "state": "active"}}
+		case "vpcs":
+			rows = []any{map[string]any{"id": "orphan-vpc", "uid": vpcUID, "state": "active", "ownerKind": "cluster", "ownerId": clusterUID}}
+		}
+		return http.StatusOK, holdsBody(collection, rows)
+	}
+	server := api.serve(t)
+	defer server.Close()
+	h := projectHolds(context.Background(), testClusterMeta(t, server.URL, time.Minute), "test", "cp-production")
+	var ids []string
+	for _, leftover := range h.leftover {
+		ids = append(ids, leftover.id)
+	}
+	if !slices.Contains(ids, "orphan-vpc") {
+		t.Errorf("leftovers=%v, want orphan-vpc", ids)
+	}
+}
+
 // A cluster deleted right after its create can leave its VPC behind, with the
 // VPC's default group and nothing else. The tenant API has no VPC delete, so
 // the destroy goes on, and the warning names the VPC alone, says the platform
@@ -716,14 +928,93 @@ func TestProjectDeleteCarriesOnPastAVPCWhoseClusterIsGone(t *testing.T) {
 	}
 	w := diagText(resp.Diagnostics.Warnings())
 	for _, want := range []string{`Project "cp-production" still holds objects the platform made`,
-		"VPC `train-vpc`, made for a cluster", "VPC `bare-vpc`\n", "can't delete or import them", "platform's operator"} {
+		"VPC `train-vpc`, made for a cluster", "VPC `bare-vpc`\n", "can't delete them", "platform's operator"} {
 		if !strings.Contains(w, want) {
 			t.Errorf("the warning doesn't say %q:\n%s", want, w)
 		}
 	}
-	for _, unwanted := range []string{"sg-train-vpc", "console or the CLI", "outside this configuration"} {
+	for _, unwanted := range []string{"sg-train-vpc", "console or the CLI", "outside this configuration", "or import"} {
 		if strings.Contains(w, unwanted) {
 			t.Errorf("the warning says %q:\n%s", unwanted, w)
+		}
+	}
+}
+
+func TestProjectLeftoverWarningStillAllowsNetworkImport(t *testing.T) {
+	api := leftovers(false)
+	api.holds = func(collection string) (int, map[string]any) {
+		if collection == "train-net" {
+			return http.StatusOK, map[string]any{
+				"type": "evpn", "id": "train-net", "uid": "4f1c7a52-0000-4000-8000-000000000003",
+				"state": "active", "clusterId": "train",
+			}
+		}
+		rows := []any{}
+		if collection == "networks" {
+			rows = clusterVPC(collection)
+		}
+		return http.StatusOK, holdsBody(collection, rows)
+	}
+	server := api.serve(t)
+	defer server.Close()
+	meta := testClusterMeta(t, server.URL, time.Minute)
+	h := projectHolds(context.Background(), meta, "test", "cp-production")
+	var warnings diag.Diagnostics
+	warnPlatformLeftovers("cp-production", h.leftover, &warnings)
+	text := diagText(warnings)
+	if !strings.Contains(text, "network `train-net`, made for a cluster") {
+		t.Fatalf("the project warning does not name the cluster-owned network:\n%s", text)
+	}
+	if strings.Contains(text, "import") {
+		t.Fatalf("the project warning rules out importing the network:\n%s", text)
+	}
+
+	r, ok := newNetworkResource().(*networkResource)
+	if !ok {
+		t.Fatal("resource is not a networkResource")
+	}
+	r.meta = meta
+	imported, ok := importInto(t, r, "test/cp-production/train-net", nil)
+	if !ok {
+		t.Fatal("importing the cluster-owned network failed")
+	}
+	req := resource.ReadRequest{State: imported}
+	freshPrivate(t, &req.Private, nil)
+	if d := importingKey.set(t.Context(), req.Private, true); d.HasError() {
+		t.Fatal(d)
+	}
+	resp := resource.ReadResponse{State: imported, Private: req.Private}
+	r.Read(context.Background(), req, &resp)
+	if resp.Diagnostics.HasError() {
+		t.Fatalf("reading the imported cluster-owned network failed: %v", resp.Diagnostics.Errors())
+	}
+	if got := importedAttr(t, resp.State, "cluster_id"); got != "train" {
+		t.Errorf("cluster_id = %q, want train", got)
+	}
+	if got := diagText(warnings); got != text {
+		t.Errorf("the successful import changed the project warning:\n%s", got)
+	}
+}
+
+func TestProjectCreateWarnsWhenInheritanceIsUnread(t *testing.T) {
+	api := leftovers(false)
+	api.holds = func(collection string) (int, map[string]any) {
+		if collection == "file-stores" {
+			return http.StatusForbidden, projectError(http.StatusForbidden, "FORBIDDEN", "forbidden")
+		}
+		return http.StatusOK, holdsBody(collection, []any{})
+	}
+	server := api.serve(t)
+	defer server.Close()
+	var diags diag.Diagnostics
+	warnProjectInherits(context.Background(), testClusterMeta(t, server.URL, time.Minute), "test", "cp-production", "org-ml", &diags)
+	if diags.HasError() {
+		t.Fatalf("an unread inheritance list failed project creation: %v", diags.Errors())
+	}
+	warnings := diagText(diags.Warnings())
+	for _, want := range []string{"inheritance couldn't be fully checked", "file stores: Could not list the file stores"} {
+		if !strings.Contains(warnings, want) {
+			t.Errorf("the warning doesn't say %q:\n%s", want, warnings)
 		}
 	}
 }
@@ -757,24 +1048,44 @@ func TestProjectCreateNamesAnInheritedVPCAsThePlatforms(t *testing.T) {
 	}
 }
 
-// The platform's objects whose owner is still listed, even while it's being
-// deleted, go with it, so a destroy that reaches the project then says
-// nothing about them.
-func TestProjectDeleteSaysNothingOfObjectsThatGoWithTheirOwner(t *testing.T) {
+// The platform's objects whose owner is still listed go with it. A tenant
+// owner in teardown still blocks the project delete, but its objects aren't
+// named separately.
+func TestProjectDeleteRefusesDeletingOwnerWithoutNamingItsObjects(t *testing.T) {
 	api := leftovers(false)
-	api.holds = func(collection string) (int, map[string]any) {
-		rows := clusterVPC(collection)
-		if collection == "clusters" {
-			rows = []any{map[string]any{"id": "train", "uid": clusterUID, "state": "deleting"}}
+	api.holdsPage = func(collection string, r *http.Request) (int, map[string]any) {
+		if collection != "clusters" {
+			return http.StatusOK, holdsBody(collection, clusterVPC(collection))
 		}
-		return http.StatusOK, holdsBody(collection, rows)
+		var row map[string]any
+		switch offset := r.URL.Query().Get("offset"); offset {
+		case "0":
+			row = map[string]any{"id": "first", "state": "active"}
+		case "1":
+			row = map[string]any{"id": "train", "uid": clusterUID, "state": "deleting"}
+		default:
+			t.Errorf("unexpected cluster offset %q", offset)
+			return http.StatusBadRequest, nil
+		}
+		body := holdsBody(collection, []any{row})
+		body["totalCount"] = 2
+		return http.StatusOK, body
 	}
 	resp := deleteProject(t, api)
-	if resp.Diagnostics.HasError() {
-		t.Fatalf("delete: %v", resp.Diagnostics.Errors())
+	if !resp.Diagnostics.HasError() {
+		t.Fatal("a project whose cluster is still deleting was deleted")
 	}
-	if !slices.Contains(api.calls, projectDeletePath) {
-		t.Errorf("no DELETE was sent: %v", api.calls)
+	if slices.Contains(api.calls, projectDeletePath) {
+		t.Errorf("a DELETE was sent: %v", api.calls)
+	}
+	errs := diagText(resp.Diagnostics.Errors())
+	if !strings.Contains(errs, "cluster `train`") {
+		t.Errorf("the deleting cluster is not named:\n%s", errs)
+	}
+	for _, unwanted := range []string{"train-vpc", "sg-train-vpc", "train-net"} {
+		if strings.Contains(errs, unwanted) {
+			t.Errorf("an object going with its cluster was named separately:\n%s", errs)
+		}
 	}
 	if len(resp.Diagnostics.Warnings()) > 0 {
 		t.Errorf("objects going with their cluster were warned about:\n%s", diagText(resp.Diagnostics.Warnings()))
@@ -833,6 +1144,10 @@ func orphanedVPC(shown int, after func(vpc map[string]any) (int, map[string]any)
 		switch collection {
 		case "networks":
 			rows = []any{}
+		case "security-groups":
+			if shown >= 0 && vpcs >= shown {
+				rows = []any{}
+			}
 		case "vpcs":
 			if vpc, ok := rows[0].(map[string]any); ok && shown >= 0 && vpcs >= shown {
 				return after(vpc)
@@ -857,10 +1172,29 @@ func leftoverWait(window, interval time.Duration) func(*Meta) {
 	}
 }
 
+func checkRemovedVPCProjectDelete(t *testing.T, resp resource.DeleteResponse, api *projectAPI) {
+	t.Helper()
+	if resp.Diagnostics.HasError() {
+		t.Fatalf("delete: %v", resp.Diagnostics.Errors())
+	}
+	if !slices.Contains(api.calls, projectDeletePath) {
+		t.Errorf("no DELETE was sent: %v", api.calls)
+	}
+	if w := diagText(resp.Diagnostics.Warnings()); w != "" {
+		t.Errorf("a VPC the platform removed during the wait was warned about:\n%s", w)
+	}
+	if got := api.lists("vpcs"); got != 4 {
+		t.Errorf("VPCs listed %d times, want the initial list, two wait lists and a fresh list", got)
+	}
+	if got := api.lists("security-groups"); got != 2 {
+		t.Errorf("security groups listed %d times, want the initial and fresh lists", got)
+	}
+}
+
 // A cluster's VPC still listed for a while after the cluster went, as on
 // hardware, is waited on and not warned about once it goes or turns
-// `deleting`. Only the VPCs are listed again: the group goes with the VPC,
-// so it isn't waited on.
+// `deleting`. The wait lists the VPC again, then a fresh holdings snapshot
+// confirms that its default group went with it.
 func TestProjectDeleteWaitsForAVPCThePlatformIsStillRemoving(t *testing.T) {
 	for name, after := range map[string]func(map[string]any) (int, map[string]any){
 		"gone": vpcGone,
@@ -877,56 +1211,65 @@ func TestProjectDeleteWaitsForAVPCThePlatformIsStillRemoving(t *testing.T) {
 	}
 }
 
-func checkRemovedVPCProjectDelete(t *testing.T, resp resource.DeleteResponse, api *projectAPI) {
-	t.Helper()
-	if resp.Diagnostics.HasError() {
-		t.Fatalf("delete: %v", resp.Diagnostics.Errors())
+func TestProjectDeleteRechecksHoldingsAfterTheLeftoverWait(t *testing.T) {
+	api := orphanedVPC(1, vpcGone)
+	vpcLists := api.holds
+	stores := 0
+	api.holds = func(collection string) (int, map[string]any) {
+		if collection == "file-stores" {
+			stores++
+			if stores > 1 {
+				return http.StatusOK, holdsBody(collection, []any{map[string]any{"id": "fs-late", "state": "active"}})
+			}
+		}
+		return vpcLists(collection)
 	}
-	if !slices.Contains(api.calls, projectDeletePath) {
-		t.Errorf("no DELETE was sent: %v", api.calls)
+	resp := deleteProjectTuned(t, api, leftoverWait(time.Minute, time.Millisecond))
+	if !resp.Diagnostics.HasError() {
+		t.Fatal("a file store that appeared during the leftover wait did not refuse the project delete")
 	}
-	if w := diagText(resp.Diagnostics.Warnings()); w != "" {
-		t.Errorf("a VPC the platform removed during the wait was warned about:\n%s", w)
+	if slices.Contains(api.calls, projectDeletePath) {
+		t.Errorf("a DELETE was sent: %v", api.calls)
 	}
-	if got := api.lists("vpcs"); got != 3 {
-		t.Errorf("VPCs listed %d times, want 3: twice with the VPC, once without", got)
+	if got := diagText(resp.Diagnostics.Errors()); !strings.Contains(got, "file store `fs-late`") {
+		t.Errorf("the refusal does not name the new file store:\n%s", got)
 	}
-	if got := api.lists("security-groups"); got != 1 {
-		t.Errorf("security groups listed %d times, want 1: no leftover is a group", got)
+	if got := api.lists("file-stores"); got != 2 {
+		t.Errorf("file stores listed %d times, want a fresh list after the wait", got)
 	}
 }
 
-// A VPC list that fails during the wait doesn't count the VPC as gone, so the
-// warning still names it.
-func TestProjectDeleteStillWarnsWhenTheVPCsCantBeListedAgain(t *testing.T) {
+// A VPC list that fails during the wait doesn't count the VPC as gone. The
+// fresh holdings check fails too, so the default destroy refuses to proceed.
+func TestProjectDeleteRefusesWhenTheVPCsCantBeListedAgain(t *testing.T) {
 	api := orphanedVPC(1, func(map[string]any) (int, map[string]any) {
 		return http.StatusForbidden, projectError(http.StatusForbidden, "FORBIDDEN", "forbidden")
 	})
 	resp := deleteProjectTuned(t, api, leftoverWait(50*time.Millisecond, 10*time.Millisecond))
-	if resp.Diagnostics.HasError() {
-		t.Fatalf("delete: %v", resp.Diagnostics.Errors())
+	if !resp.Diagnostics.HasError() {
+		t.Fatal("a project whose fresh VPC list failed was deleted")
 	}
-	if !slices.Contains(api.calls, projectDeletePath) {
-		t.Errorf("no DELETE was sent: %v", api.calls)
+	if slices.Contains(api.calls, projectDeletePath) {
+		t.Errorf("a DELETE was sent: %v", api.calls)
 	}
-	if w := diagText(resp.Diagnostics.Warnings()); !strings.Contains(w, "VPC `train-vpc`") {
-		t.Errorf("the warning doesn't name a VPC that couldn't be listed again:\n%s", w)
+	if errs := diagText(resp.Diagnostics.Errors()); !strings.Contains(errs, "VPCs: Could not list the VPCs") {
+		t.Errorf("the refusal doesn't name the failed fresh VPC list:\n%s", errs)
 	}
 }
 
-func TestProjectDeleteStillWarnsWhenTheVPCListNeverSettles(t *testing.T) {
+func TestProjectDeleteRefusesWhenTheVPCListNeverSettles(t *testing.T) {
 	api := orphanedVPC(1, func(map[string]any) (int, map[string]any) {
 		return http.StatusOK, map[string]any{"vpcs": []any{}, "totalCount": 1}
 	})
 	resp := deleteProjectTuned(t, api, leftoverWait(50*time.Millisecond, 10*time.Millisecond))
-	if resp.Diagnostics.HasError() {
-		t.Fatalf("delete: %v", resp.Diagnostics.Errors())
+	if !resp.Diagnostics.HasError() {
+		t.Fatal("a project whose fresh VPC list never settled was deleted")
 	}
-	if !slices.Contains(api.calls, projectDeletePath) {
-		t.Errorf("no DELETE was sent: %v", api.calls)
+	if slices.Contains(api.calls, projectDeletePath) {
+		t.Errorf("a DELETE was sent: %v", api.calls)
 	}
-	if w := diagText(resp.Diagnostics.Warnings()); !strings.Contains(w, "VPC `train-vpc`") {
-		t.Errorf("the warning doesn't name a VPC whose list never settled:\n%s", w)
+	if errs := diagText(resp.Diagnostics.Errors()); !strings.Contains(errs, "VPCs: the list changed while it was read") {
+		t.Errorf("the refusal doesn't name the unsettled fresh VPC list:\n%s", errs)
 	}
 }
 
@@ -985,11 +1328,7 @@ func TestProjectDeleteWaitLeavesTheDestroyTimeToDelete(t *testing.T) {
 func TestProjectDeleteDoesntWaitWithNoLeftovers(t *testing.T) {
 	api := leftovers(false)
 	api.holds = func(collection string) (int, map[string]any) {
-		rows := clusterVPC(collection)
-		if collection == "clusters" {
-			rows = []any{map[string]any{"id": "train", "uid": clusterUID, "state": "deleting"}}
-		}
-		return http.StatusOK, holdsBody(collection, rows)
+		return http.StatusOK, holdsBody(collection, []any{})
 	}
 	started := time.Now()
 	resp := deleteProjectTuned(t, api, leftoverWait(time.Hour, time.Hour))
@@ -1051,14 +1390,11 @@ func TestProjectDeleteWithTheSettingNamesWhatItLeavesAndCarriesOn(t *testing.T) 
 		t.Errorf("no DELETE was sent: %v", api.calls)
 	}
 	warnings := diagText(resp.Diagnostics.Warnings())
-	for _, want := range []string{"security group `sg-left`", "security group `sg-vpc-default`",
-		"gets those objects back", "quota", "Couldn't check what project", "file stores: "} {
+	for _, want := range []string{"security group `sg-left`", "security group `sg-going`", "instance group `ig-going`",
+		"security group `sg-vpc-default`", "gets those objects back", "quota", "Couldn't check what project", "file stores: "} {
 		if !strings.Contains(warnings, want) {
 			t.Errorf("the warnings don't say %q:\n%s", want, warnings)
 		}
-	}
-	if strings.Contains(warnings, "sg-going") {
-		t.Errorf("a group already being deleted is named as left:\n%s", warnings)
 	}
 }
 
@@ -1073,13 +1409,16 @@ func TestProjectDeleteFailsOnAnEmptyStatus(t *testing.T) {
 	if !resp.Diagnostics.HasError() {
 		t.Fatal("an empty status was waited on")
 	}
-	if d := resp.Diagnostics.Errors()[0].Detail(); !strings.Contains(d, `""`) {
+	if d := resp.Diagnostics.Errors()[0].Detail(); !strings.Contains(d, "no lifecycle state") {
 		t.Errorf("the error does not name the empty status: %q", d)
 	}
-	// The read before the DELETE takes no view of the status. The wait's
-	// first read is where it stops.
-	if api.reads != 2 {
-		t.Errorf("%d reads, want it to stop on the wait's first", api.reads)
+	if api.reads != 3 {
+		t.Errorf("%d reads, want preflight, holdings check and gate", api.reads)
+	}
+	for _, request := range api.calls {
+		if strings.HasPrefix(request, "DELETE ") {
+			t.Errorf("unconfirmed lifecycle allowed %s", request)
+		}
 	}
 }
 
@@ -1240,6 +1579,48 @@ func TestProjectLookupsPageWithTheLoweredLimit(t *testing.T) {
 	}
 }
 
+func TestProjectCatalogProbesTheRowBudgetWithoutATotal(t *testing.T) {
+	projects := make([]any, maxCatalogRows+1)
+	for i := range projects {
+		projects[i] = map[string]any{"id": fmt.Sprintf("project-%d", i), "organizationId": "org-ml"}
+	}
+	read := func(t *testing.T, rows int) ([]k0rdent.Project, bool, diag.Diagnostics) {
+		t.Helper()
+		api := &projectAPI{list: func(r *http.Request) map[string]any {
+			query := r.URL.Query()
+			offset, offsetErr := strconv.Atoi(query.Get("offset"))
+			limit, limitErr := strconv.Atoi(query.Get("limit"))
+			if offsetErr != nil || limitErr != nil || offset < 0 || offset > maxCatalogRows || limit < 1 {
+				t.Errorf("unexpected paging parameters %v", query)
+				return map[string]any{"projects": []any{}}
+			}
+			return map[string]any{"projects": projects[offset:min(offset+limit, rows)]}
+		}}
+		server := api.serve(t)
+		defer server.Close()
+
+		var diags diag.Diagnostics
+		got, ok := listProjects(t.Context(), testClusterMeta(t, server.URL, time.Minute), k0rdent.ListProjectsParams{}, &diags)
+		if calls := len(api.calls); calls != maxCatalogPages+1 {
+			t.Errorf("made %d requests, want %d full pages and one probe", calls, maxCatalogPages)
+		}
+		return got, ok, diags
+	}
+
+	t.Run("exact fill", func(t *testing.T) {
+		got, ok, diags := read(t, maxCatalogRows)
+		if !ok || diags.HasError() || len(got) != maxCatalogRows {
+			t.Fatalf("read %d projects with %v, want all %d projects", len(got), diags, maxCatalogRows)
+		}
+	})
+	t.Run("one extra row", func(t *testing.T) {
+		got, ok, diags := read(t, maxCatalogRows+1)
+		if ok || got != nil || !diags.HasError() || !strings.Contains(diags.Errors()[0].Detail(), "after 20000 rows") {
+			t.Fatalf("read %d projects with %v, want a row budget error and no projects", len(got), diags)
+		}
+	})
+}
+
 // At the bound the lookup can't tell whether another organization holds the
 // id, and naming the organization is the way round that.
 func TestProjectOrganizationLookupSaysHowToGetPastTheBound(t *testing.T) {
@@ -1248,9 +1629,8 @@ func TestProjectOrganizationLookupSaysHowToGetPastTheBound(t *testing.T) {
 		rows[i] = map[string]any{"id": fmt.Sprintf("cp-production-%d", i), "organizationId": "org-ml"}
 	}
 	api := &projectAPI{list: func(r *http.Request) map[string]any {
-		// The next full-page offset is already outside the catalog budget.
-		if r.URL.Query().Get("offset") == strconv.Itoa(catalogPageSize*maxCatalogPages) {
-			return map[string]any{"projects": []any{}}
+		if r.URL.Query().Get("offset") == strconv.Itoa(maxCatalogRows) {
+			return map[string]any{"projects": []any{map[string]any{"id": "cp-production", "organizationId": "org-other"}}}
 		}
 		return map[string]any{"projects": rows}
 	}}
@@ -1267,8 +1647,8 @@ func TestProjectOrganizationLookupSaysHowToGetPastTheBound(t *testing.T) {
 	if e.Summary() != "The list of projects did not end" || !strings.Contains(e.Detail(), "Name the organization") {
 		t.Errorf("got %q: %q, want the bound and how to get past it", e.Summary(), e.Detail())
 	}
-	if len(api.calls) != maxCatalogPages {
-		t.Errorf("project lookup made %d requests, want %d full pages", len(api.calls), maxCatalogPages)
+	if len(api.calls) != maxCatalogPages+1 {
+		t.Errorf("project lookup made %d requests, want %d full pages and one probe", len(api.calls), maxCatalogPages)
 	}
 }
 
@@ -1292,37 +1672,202 @@ func TestProjectOrganizationLookupSaysWhenNothingMatches(t *testing.T) {
 	}
 }
 
-// A successful create with an unreadable body is still an answer. The lookup
-// stays absent to catch a client that drops that answer and sends it again.
 func TestProjectCreateDoesNotResendAnUndecodableSuccess(t *testing.T) {
-	posts, reads := 0, 0
+	for _, test := range []struct {
+		name, contentType, body string
+		status                  int
+	}{
+		{"malformed", "application/json", `{"id":`, http.StatusCreated},
+		{"empty object", "application/json", `{}`, http.StatusCreated},
+		{"missing UID", "application/json", `{"id":"cp-production"}`, http.StatusCreated},
+		{"missing ID", "application/json", `{"uid":"00000000-0000-4000-8000-000000000001"}`, http.StatusCreated},
+		{"plain text", "text/plain", "created", http.StatusCreated},
+		{"unexpected success status", "application/json", `{}`, http.StatusOK},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			checkProjectRefusesUnidentifiedReceipt(t, test.contentType, test.body, test.status)
+		})
+	}
+}
+
+func checkProjectRefusesUnidentifiedReceipt(t *testing.T, contentType, body string, status int) {
+	t.Helper()
+	var posts atomic.Int32
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		switch r.Method {
-		case http.MethodPost:
-			posts++
-			w.WriteHeader(http.StatusOK)
-			if _, err := io.WriteString(w, `{"id":`); err != nil {
-				t.Errorf("write: %v", err)
-			}
-		case http.MethodGet:
-			reads++
-			w.WriteHeader(http.StatusNotFound)
-			if err := json.NewEncoder(w).Encode(projectError(http.StatusNotFound, "NOT_FOUND", "not found")); err != nil {
-				t.Errorf("write: %v", err)
-			}
-		default:
+		if r.Method != http.MethodPost {
 			t.Errorf("unexpected method %s", r.Method)
+			w.WriteHeader(http.StatusMethodNotAllowed)
+			return
+		}
+		posts.Add(1)
+		w.Header().Set("Content-Type", contentType)
+		w.WriteHeader(status)
+		if _, err := io.WriteString(w, body); err != nil {
+			t.Errorf("write: %v", err)
 		}
 	}))
 	defer server.Close()
 
-	r := &projectResource{meta: testClusterMeta(t, server.URL, time.Minute)}
+	r := withMeta(&projectResource{}, testClusterMeta(t, server.URL, time.Minute))
 	plan := projectState(t, map[string]tftypes.Value{"region": str("local")})
-	resp := resource.CreateResponse{State: plan}
-	r.Create(context.Background(), resource.CreateRequest{Plan: tfsdk.Plan(plan)}, &resp)
-	if posts != 1 {
-		t.Errorf("POSTs = %d with %d lookups, want exactly one POST", posts, reads)
+	resp := resource.CreateResponse{State: tfsdk.State{Raw: tftypes.NewValue(plan.Raw.Type(), nil), Schema: plan.Schema}}
+	r.Create(t.Context(), resource.CreateRequest{Plan: tfsdk.Plan(plan)}, &resp)
+	if posts.Load() != 1 || !resp.State.Raw.IsNull() || !resp.Diagnostics.HasError() ||
+		!strings.Contains(diagText(resp.Diagnostics), "org-ml/cp-production") {
+		t.Fatalf("posts=%d, state empty=%t, diagnostics=%v", posts.Load(), resp.State.Raw.IsNull(), resp.Diagnostics)
+	}
+}
+
+// With no id configured, the id the create sent is one it generated, which
+// proves the project read back under it is this one. An incomplete receipt is
+// then a lost answer. A first-read 404 resends under that fixed ID, so the
+// project is recovered in this apply. A failed read keeps the ID for the next
+// apply rather than dropping it and creating another project later.
+func TestProjectCreateWithAGeneratedIDRecoversAnUnidentifiedReceipt(t *testing.T) {
+	for _, receipt := range []struct{ name, contentType, body string }{
+		{"empty object", "application/json", `{}`},
+		{"malformed", "application/json", `{"id":`},
+		{"missing UID", "application/json", `{"id":"%s"}`},
+		{"plain text", "text/plain", "created"},
+	} {
+		for _, read := range []string{"found", "first read 404", "read fails", "found without UID"} {
+			t.Run(receipt.name+"/"+read, func(t *testing.T) {
+				checkProjectRecoversGeneratedID(t, receipt.contentType, receipt.body, read)
+			})
+		}
+	}
+}
+
+// receiptProject is a platform for one project create. It answers each create
+// with receipt, under the id the create sent, and each read the way read says.
+type receiptProject struct {
+	t                          *testing.T
+	contentType, receipt, read string
+
+	mu    sync.Mutex
+	sent  []string
+	reads int
+}
+
+func (p *receiptProject) serve(w http.ResponseWriter, r *http.Request) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if r.Method == http.MethodPost {
+		p.create(w, r)
+		return
+	}
+	p.reads++
+	w.Header().Set("Content-Type", "application/json")
+	status, body := http.StatusOK, projectBody("active", "", "")
+	id := r.URL.Path[strings.LastIndex(r.URL.Path, "/")+1:]
+	body["id"], body["uid"] = id, "00000000-0000-4000-8000-0000000000cc"
+	body["selfLink"] = "/v1/regions/global/organizations/org-ml/projects/" + id
+	switch {
+	case p.read == "read fails":
+		status, body = http.StatusInternalServerError, projectError(http.StatusInternalServerError, "INTERNAL", "read failed")
+	case p.read == "first read 404" && p.reads <= 2:
+		status, body = http.StatusNotFound, projectError(http.StatusNotFound, "NOT_FOUND", "not found")
+	case p.read == "found without UID":
+		delete(body, "uid")
+	case p.read == "found without id or self link":
+		delete(body, "id")
+		delete(body, "selfLink")
+		body["uid"] = "00000000-0000-4000-8000-0000000000dd"
+	case p.read == "found with only a self link":
+		delete(body, "id")
+		body["uid"] = "00000000-0000-4000-8000-0000000000dd"
+	}
+	w.WriteHeader(status)
+	if err := json.NewEncoder(w).Encode(body); err != nil {
+		p.t.Errorf("write: %v", err)
+	}
+}
+
+func (p *receiptProject) create(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		ID string `json:"id"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		p.t.Errorf("create body: %v", err)
+	}
+	p.sent = append(p.sent, body.ID)
+	w.Header().Set("Content-Type", p.contentType)
+	w.WriteHeader(http.StatusCreated)
+	if _, err := io.WriteString(w, strings.ReplaceAll(p.receipt, "%s", body.ID)); err != nil {
+		p.t.Errorf("write: %v", err)
+	}
+}
+
+func checkProjectRecoversGeneratedID(t *testing.T, contentType, receipt, read string) {
+	t.Helper()
+	platform := &receiptProject{t: t, contentType: contentType, receipt: receipt, read: read}
+	server := httptest.NewServer(http.HandlerFunc(platform.serve))
+	defer server.Close()
+
+	r := withMeta(&projectResource{}, testClusterMeta(t, server.URL, time.Minute))
+	plan := projectState(t, map[string]tftypes.Value{"region": str("local"), "id": tftypes.NewValue(tftypes.String, tftypes.UnknownValue)})
+	resp := resource.CreateResponse{State: tfsdk.State{Raw: tftypes.NewValue(plan.Raw.Type(), nil), Schema: plan.Schema}}
+	r.Create(t.Context(), resource.CreateRequest{Plan: tfsdk.Plan(plan)}, &resp)
+	platform.mu.Lock()
+	defer platform.mu.Unlock()
+	sent := platform.sent
+	wantPosts := 1
+	if read == "first read 404" {
+		wantPosts = 2
+	}
+	if len(sent) != wantPosts || len(slices.Compact(slices.Clone(sent))) != 1 {
+		t.Fatalf("creates sent %v, want %d under one id: %v", sent, wantPosts, resp.Diagnostics)
+	}
+	if read == "found without UID" {
+		// The generated id proves the project is this create's, but without a UID it can't be bound.
+		if !resp.Diagnostics.HasError() || !resp.State.Raw.IsNull() {
+			t.Fatalf("a project read back without a UID was adopted: state=%v, %v", resp.State.Raw, resp.Diagnostics)
+		}
+		return
+	}
+	if got := stateID(t, resp.State); got != sent[0] || !strings.HasPrefix(got, generatedIDPrefix) {
+		t.Fatalf("id in state = %q, want the generated %q: %v", got, sent[0], resp.Diagnostics)
+	}
+	if failed := read == "read fails"; resp.Diagnostics.HasError() != failed {
+		t.Fatalf("errors=%t, want %t: %v", resp.Diagnostics.HasError(), failed, resp.Diagnostics)
+	}
+}
+
+// With no create token, the generated id is a project's only proof, and only a
+// body whose `id` names it carries that proof. A read back that names no id
+// might be any project, even when its self link names the generated id, so it
+// isn't adopted: the create stops with the import and writes nothing to state.
+func TestProjectCreateWithAGeneratedIDRefusesAReadBackThatNamesNoID(t *testing.T) {
+	for _, receipt := range []struct{ name, contentType, body, read string }{
+		{"empty object", "application/json", `{}`, "found without id or self link"},
+		{"missing UID", "application/json", `{"id":"%s"}`, "found without id or self link"},
+		{"empty object, read back with only a self link", "application/json", `{}`, "found with only a self link"},
+		{"missing UID, read back with only a self link", "application/json", `{"id":"%s"}`, "found with only a self link"},
+	} {
+		t.Run(receipt.name, func(t *testing.T) {
+			platform := &receiptProject{t: t, contentType: receipt.contentType, receipt: receipt.body, read: receipt.read}
+			server := httptest.NewServer(http.HandlerFunc(platform.serve))
+			defer server.Close()
+
+			r := withMeta(&projectResource{}, testClusterMeta(t, server.URL, time.Minute))
+			plan := projectState(t, map[string]tftypes.Value{"region": str("local"), "id": tftypes.NewValue(tftypes.String, tftypes.UnknownValue)})
+			resp := resource.CreateResponse{State: tfsdk.State{Raw: tftypes.NewValue(plan.Raw.Type(), nil), Schema: plan.Schema}}
+			r.Create(t.Context(), resource.CreateRequest{Plan: tfsdk.Plan(plan)}, &resp)
+			platform.mu.Lock()
+			defer platform.mu.Unlock()
+			if len(platform.sent) != 1 {
+				t.Fatalf("creates sent %v, want one: %v", platform.sent, resp.Diagnostics)
+			}
+			if !resp.Diagnostics.HasError() || !resp.State.Raw.IsNull() {
+				t.Fatalf("a project read back without its id was adopted: state=%v, %v", resp.State.Raw, resp.Diagnostics)
+			}
+			if want := "terraform import <address> org-ml/" + platform.sent[0]; !strings.Contains(diagText(resp.Diagnostics), want) {
+				t.Errorf("the error does not give %q: %v", want, resp.Diagnostics)
+			}
+			if text := diagText(resp.Diagnostics); !strings.Contains(text, "since the read names no ID") || strings.Contains(text, `another ID, ""`) {
+				t.Errorf("the error doesn't say the read names no ID: %v", resp.Diagnostics)
+			}
+		})
 	}
 }
 
@@ -1342,7 +1887,7 @@ func TestProjectCreateOn409NamesTheImportOfTheOneThatExists(t *testing.T) {
 		}
 	}))
 	defer server.Close()
-	r := &projectResource{meta: testClusterMeta(t, server.URL, time.Minute)}
+	r := withMeta(&projectResource{}, testClusterMeta(t, server.URL, time.Minute))
 	plan := projectState(t, map[string]tftypes.Value{"region": str("local")})
 	resp := resource.CreateResponse{State: plan}
 	r.Create(context.Background(), resource.CreateRequest{Plan: tfsdk.Plan(plan)}, &resp)

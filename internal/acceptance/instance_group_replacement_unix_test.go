@@ -15,6 +15,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -22,12 +23,9 @@ import (
 	"time"
 )
 
-func TestAccInstanceGroup_RecoversAnInterruptedReplacement(t *testing.T) {
+func TestAccInstanceGroup_RefusesInterruptedReplacementWithoutToken(t *testing.T) {
 	t.Parallel()
 	fakeOnly(t, "the replacement POST must be held against the local fake")
-	if underOpenTofu(t) {
-		skipTest(t, "OpenTofu retains the old binding in local state when the runner is killed at this point")
-	}
 	const id = "acc-interrupted-replacement"
 	address := instanceGroupType + ".test"
 	collection := "/v1/regions/" + accRegion + "/projects/" + accProject + "/compute/instance-groups"
@@ -72,14 +70,33 @@ resource %q "test" {
 	if !ok || !status.Signaled() || status.Signal() != syscall.SIGKILL {
 		t.Fatalf("apply exit status = %v, want SIGKILL", status)
 	}
-	state, err := readInterruptedReplacementStateWithIO(statePath, "", address, beforeApply.serial, os.ReadFile)
-	if err != nil {
-		t.Fatalf("post-kill Terraform state for %s: %v (%s)", address, err, state.summary)
-	}
-	t.Logf("post-kill assertion serial=%d state=%s", state.serial, state.summary)
 	logInterruptedReplacementStates(t, c.dir)
-	requireNoManagedState(t, c)
+	if underOpenTofu(t) {
+		retained, summary, err := readOpenTofuReplacementBinding(statePath, address)
+		if err != nil {
+			t.Fatalf("read interrupted OpenTofu state for %s: %v (%s)", address, err, summary)
+		}
+		if retained {
+			mustSay(t, "retained binding", c.must("state", "show", address), old)
+		} else {
+			requireNoManagedState(t, c)
+		}
+		t.Logf("OpenTofu retained the original binding: %t", retained)
+	} else {
+		state, err := readInterruptedReplacementStateWithIO(statePath, "", address, beforeApply.serial, os.ReadFile)
+		if err != nil {
+			t.Fatalf("post-kill Terraform state for %s: %v (%s)", address, err, state.summary)
+		}
+		t.Logf("post-kill assertion serial=%d state=%s", state.serial, state.summary)
+
+		requireNoManagedState(t, c)
+	}
 	replacementStoredUID(t, collection+"/"+id, http.StatusNotFound)
+	posts := gate.posts.Load()
+	mutations := gate.mutations.Load()
+	if mutations == 0 {
+		t.Fatal("the proxy missed the original group deletion")
+	}
 	gate.release()
 	select {
 	case code := <-gate.result:
@@ -102,29 +119,43 @@ resource %q "test" {
 			"1 to add, 0 to change, 0 to destroy", "terraform import <address> "+importID)
 	}
 	write(2, 0, true)
+	if got := gate.posts.Load(); got != posts {
+		t.Fatalf("retry plans sent %d create requests", got-posts)
+	}
 	out, code := c.runCode("apply", "-auto-approve")
 	if code != 1 {
 		t.Fatalf("retry apply exited %d, want 1:\n%s", code, out)
 	}
 	mustSay(t, "retry apply", out, "409 Conflict", "terraform import <address> "+importID)
+	if got := gate.posts.Load(); got != posts+1 {
+		t.Fatalf("retry sent %d create requests, want one", got-posts)
+	}
 	requireNoManagedState(t, c)
 	if got := replacementStoredUID(t, collection+"/"+id, http.StatusOK); got != uid {
 		t.Fatalf("retry changed the replacement UID from %q to %q", uid, got)
+	}
+	if got := gate.mutations.Load(); got != mutations {
+		t.Fatalf("retry sent %d other writes before import", got-mutations)
 	}
 	c.must("import", address, importID)
 	c.destroyOnCleanup()
 	mustSay(t, "imported state", c.must("state", "show", address), uid)
 	c.must("apply", "-auto-approve")
+	if got := replacementStoredUID(t, collection+"/"+id, http.StatusOK); got != uid {
+		t.Fatalf("apply after import changed the replacement UID from %q to %q", uid, got)
+	}
 	mustSay(t, "settled plan", c.must("plan", "-detailed-exitcode"), "No changes.")
 }
 
 type replacementAdmissionGate struct {
-	URL     string
-	armed   atomic.Bool
-	posts   atomic.Int32
-	held    chan struct{}
-	release func()
-	result  chan int
+	URL       string
+	armed     atomic.Bool
+	posts     atomic.Int32
+	mutations atomic.Int32
+	lists     atomic.Int32
+	held      chan struct{}
+	release   func()
+	result    chan int
 }
 
 func newReplacementAdmissionGate(t *testing.T, collection string) *replacementAdmissionGate {
@@ -139,7 +170,15 @@ func newReplacementAdmissionGate(t *testing.T, collection string) *replacementAd
 	}
 	proxy := &httputil.ReverseProxy{Rewrite: func(r *httputil.ProxyRequest) { r.SetURL(upstream) }}
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Method != http.MethodPost || r.URL.Path != collection {
+		create := r.Method == http.MethodPost && r.URL.Path == collection
+		groupPath := r.URL.Path == collection || strings.HasPrefix(r.URL.Path, collection+"/")
+		if groupPath && !create && r.Method != http.MethodGet && r.Method != http.MethodHead {
+			g.mutations.Add(1)
+		}
+		if r.Method == http.MethodGet && r.URL.Path == collection {
+			g.lists.Add(1)
+		}
+		if !create {
 			proxy.ServeHTTP(w, r)
 			return
 		}

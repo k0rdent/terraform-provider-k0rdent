@@ -14,7 +14,6 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/schema/validator"
 	"github.com/hashicorp/terraform-plugin-framework/types"
 
-	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent"
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent/webhook"
 )
 
@@ -26,15 +25,15 @@ var (
 )
 
 func newWebhookSubscriptionDataSource() datasource.DataSource {
-	return &webhookSubscriptionDataSource{}
+	return &webhookSubscriptionDataSource{dataSourceBase: dataSourceBase{suffix: webhookSubscriptionResourceSuffix}}
 }
 
 func newWebhookSubscriptionsDataSource() datasource.DataSource {
-	return &webhookSubscriptionsDataSource{}
+	return &webhookSubscriptionsDataSource{dataSourceBase: dataSourceBase{suffix: webhookSubscriptionsDataSourceSuffix}}
 }
 
-type webhookSubscriptionDataSource struct{ meta *Meta }
-type webhookSubscriptionsDataSource struct{ meta *Meta }
+type webhookSubscriptionDataSource struct{ dataSourceBase }
+type webhookSubscriptionsDataSource struct{ dataSourceBase }
 
 type webhookSubscriptionView struct {
 	webhookSubscriptionFields
@@ -43,10 +42,6 @@ type webhookSubscriptionView struct {
 	LastSuccessAt       types.String `tfsdk:"last_success_at"`
 	ConsecutiveFailures types.Int64  `tfsdk:"consecutive_failures"`
 	FailingSince        types.String `tfsdk:"failing_since"`
-}
-
-func webhookSubscriptionViewFrom(ctx context.Context, row k0rdent.WebhookSubscription) (webhookSubscriptionView, diag.Diagnostics) {
-	return observedWebhookSubscriptionView(ctx, webhook.FromWire(row))
 }
 
 func observedWebhookSubscriptionView(ctx context.Context, row webhook.Subscription) (webhookSubscriptionView, diag.Diagnostics) {
@@ -62,62 +57,25 @@ func observedWebhookSubscriptionView(ctx context.Context, row webhook.Subscripti
 
 func webhookSubscriptionViewAttributes() map[string]schema.Attribute {
 	return map[string]schema.Attribute{
-		"id": schema.StringAttribute{
-			Computed:            true,
-			MarkdownDescription: "The subscription's id, a UUID.",
-		},
-		"url": schema.StringAttribute{
-			Computed:            true,
-			MarkdownDescription: "The endpoint the platform POSTs events to.",
-		},
-		"event_types": schema.SetAttribute{
-			Computed:            true,
-			ElementType:         types.StringType,
-			MarkdownDescription: "The event types delivered. Null means every event.",
-		},
-		"secret_version": schema.Int64Attribute{
-			Computed: true,
-			MarkdownDescription: "The platform's count of signing secrets, which every delivery carries as " +
-				"`X-K0r-Signature-Version`.",
-		},
-		nameIsActive: schema.BoolAttribute{
-			Computed: true,
-			MarkdownDescription: "Whether the platform delivers events to the subscription's `url`. `false` means the platform " +
-				"turned the subscription off after repeated delivery failures. Delete and recreate it to resume " +
-				"delivery.",
-		},
-		nameCreatedAt: schema.StringAttribute{
-			Computed:            true,
-			MarkdownDescription: "When the subscription was created, as RFC 3339.",
-		},
-		"rotated_at": schema.StringAttribute{
-			Computed:            true,
-			MarkdownDescription: "When the secret was last rotated. Null if it never has been.",
-		},
-		"previous_secret_expires_at": schema.StringAttribute{
-			Computed: true,
-			MarkdownDescription: "When the previous secret stops being accepted. Only set while a " +
-				"rotation's overlap is open.",
-		},
-		"last_success_at": schema.StringAttribute{
-			Computed:            true,
-			MarkdownDescription: "When the endpoint last accepted a delivery with a 2xx. Null if it never has.",
-		},
-		"consecutive_failures": schema.Int64Attribute{
-			Computed: true,
-			MarkdownDescription: "Deliveries dead-lettered since `last_success_at`, not counting one still " +
-				"being retried. Zero for a healthy endpoint.",
-		},
-		"failing_since": schema.StringAttribute{
-			Computed: true,
-			MarkdownDescription: "When the current run of failures began. Null when " +
-				"`consecutive_failures` is 0. Read the two together to tell a blip from an endpoint " +
-				"that's been down for days.",
-		},
-		nameDisabledAt: schema.StringAttribute{
-			Computed:            true,
-			MarkdownDescription: webhookDisabledAtDescription,
-		},
+		"id":           computedString("The subscription's id, a UUID."),
+		"url":          computedString("The endpoint the platform POSTs events to."),
+		nameEventTypes: computedStringSet("The event types delivered. Null means every event."),
+		"secret_version": computedInt64("The platform's count of signing secrets, which every delivery carries as " +
+			"`X-K0r-Signature-Version`."),
+		nameIsActive: computedBool("Whether the platform delivers events to the subscription's `url`. `false` means the platform " +
+			"turned the subscription off after repeated delivery failures. Delete and recreate it to resume " +
+			"delivery."),
+		nameCreatedAt: computedString("When the subscription was created, as RFC 3339."),
+		"rotated_at":  computedString("When the secret was last rotated. Null if it never has been."),
+		"previous_secret_expires_at": computedString("When the previous secret stops being accepted. Only set while a " +
+			"rotation's overlap is open."),
+		"last_success_at": computedString("When the endpoint last accepted a delivery with a 2xx. Null if it never has."),
+		"consecutive_failures": computedInt64("Deliveries dead-lettered since `last_success_at`, not counting one still " +
+			"being retried. Zero for a healthy endpoint."),
+		"failing_since": computedString("When the current run of failures began. Null when " +
+			"`consecutive_failures` is 0. Read the two together to tell a blip from an endpoint " +
+			"that's been down for days."),
+		nameDisabledAt: computedString(webhookDisabledAtDescription),
 	}
 }
 
@@ -125,10 +83,6 @@ const webhookDisabledAtDescription = "When the platform turned the subscription 
 	"RFC 3339. `is_active` then reads `false`. Null while it hasn't been. You can't reenable a " +
 	"subscription once the platform turns it off. Fix the endpoint, then delete and recreate the " +
 	"subscription to resume delivery."
-
-func (d *webhookSubscriptionDataSource) Metadata(_ context.Context, _ datasource.MetadataRequest, resp *datasource.MetadataResponse) {
-	resp.TypeName = ResourceName(webhookSubscriptionDataSourceSuffix)
-}
 
 func (d *webhookSubscriptionDataSource) Schema(_ context.Context, _ datasource.SchemaRequest, resp *datasource.SchemaResponse) {
 	attrs := webhookSubscriptionViewAttributes()
@@ -140,24 +94,20 @@ func (d *webhookSubscriptionDataSource) Schema(_ context.Context, _ datasource.S
 	resp.Schema = schema.Schema{
 		MarkdownDescription: "One webhook subscription, read rather than managed, with the delivery " +
 			"health the resource leaves out.\n\n" +
-			"Use it from a configuration that doesn't own the subscription, to check the endpoint " +
-			"is taking deliveries: `consecutive_failures` and `failing_since` say whether it's " +
+			"Use it from a configuration that doesn't own the subscription to check whether the endpoint " +
+			"is taking deliveries. `consecutive_failures` and `failing_since` say whether it's " +
 			"failing and for how long. The signing secret is never readable here or anywhere else " +
 			"after the call that set it.\n\n" +
 			"The platform has no read of one subscription, so this reads the list and picks the id " +
 			"out of it.",
 		Attributes: attrs,
 	}
-}
-
-func (d *webhookSubscriptionDataSource) Configure(_ context.Context, req datasource.ConfigureRequest, resp *datasource.ConfigureResponse) {
-	d.meta = configureMeta(req.ProviderData, &resp.Diagnostics)
+	documentDataSourceSchema(&resp.Schema, &resp.Diagnostics)
 }
 
 func (d *webhookSubscriptionDataSource) Read(ctx context.Context, req datasource.ReadRequest, resp *datasource.ReadResponse) {
 	var config webhookSubscriptionView
-	resp.Diagnostics.Append(req.Config.Get(ctx, &config)...)
-	if resp.Diagnostics.HasError() || !providerConfigured(d.meta, &resp.Diagnostics) {
+	if !getDataSourceConfig(ctx, req.Config, &config, &resp.Diagnostics) || !providerConfigured(d.meta, &resp.Diagnostics) {
 		return
 	}
 	id := config.ID.ValueString()
@@ -182,10 +132,6 @@ type webhookSubscriptionsModel struct {
 	Subscriptions types.List   `tfsdk:"subscriptions"`
 }
 
-func (d *webhookSubscriptionsDataSource) Metadata(_ context.Context, _ datasource.MetadataRequest, resp *datasource.MetadataResponse) {
-	resp.TypeName = ResourceName(webhookSubscriptionsDataSourceSuffix)
-}
-
 func (d *webhookSubscriptionsDataSource) Schema(_ context.Context, _ datasource.SchemaRequest, resp *datasource.SchemaResponse) {
 	resp.Schema = schema.Schema{
 		MarkdownDescription: "Every webhook subscription the credential's organization has, with each endpoint's delivery " +
@@ -199,28 +145,16 @@ func (d *webhookSubscriptionsDataSource) Schema(_ context.Context, _ datasource.
 				MarkdownDescription: "Only the subscriptions to this endpoint, compared exactly as the " +
 					"platform reports it.",
 			},
-			nameIsActive: schema.BoolAttribute{
-				Optional: true,
-				MarkdownDescription: "Only the subscriptions whose `is_active` is this value: `false` " +
-					"finds the endpoints the platform has stopped delivering to. " + filteredInProvider,
-			},
-			"subscriptions": schema.ListNestedAttribute{
-				Computed:            true,
-				MarkdownDescription: "The subscriptions, in id order.",
-				NestedObject:        schema.NestedAttributeObject{Attributes: webhookSubscriptionViewAttributes()},
-			},
+			nameIsActive: optionalDataSourceBool("Only the subscriptions whose `is_active` is this value: `false` " +
+				"finds the endpoints the platform has stopped delivering to. " + filteredInProvider),
+			"subscriptions": computedObjectList("The subscriptions, in id order.", webhookSubscriptionViewAttributes()),
 		},
 	}
 }
 
-func (d *webhookSubscriptionsDataSource) Configure(_ context.Context, req datasource.ConfigureRequest, resp *datasource.ConfigureResponse) {
-	d.meta = configureMeta(req.ProviderData, &resp.Diagnostics)
-}
-
 func (d *webhookSubscriptionsDataSource) Read(ctx context.Context, req datasource.ReadRequest, resp *datasource.ReadResponse) {
 	var data webhookSubscriptionsModel
-	resp.Diagnostics.Append(req.Config.Get(ctx, &data)...)
-	if resp.Diagnostics.HasError() || !providerConfigured(d.meta, &resp.Diagnostics) {
+	if !getDataSourceConfig(ctx, req.Config, &data, &resp.Diagnostics) || !providerConfigured(d.meta, &resp.Diagnostics) {
 		return
 	}
 	rows, diags := listWebhookSubscriptions(ctx, d.meta)

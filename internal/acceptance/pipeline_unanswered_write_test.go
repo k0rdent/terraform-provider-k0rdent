@@ -29,7 +29,7 @@ func TestAccPipeline_UnansweredWrite(t *testing.T) { //nolint:paralleltest // re
 				if noReservations() {
 					workers = 0
 				}
-				p.prepareInterruptedWritePools(workers, workers)
+				p.pinPipelineWorkerCounts(workers, workers)
 			}
 			uid := p.createInterruptedWriteFixture(workers)
 			p.exerciseUnansweredWrite(uid, tc.method, tc.answer, tc.resent)

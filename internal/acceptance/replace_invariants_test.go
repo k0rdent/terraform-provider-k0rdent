@@ -357,7 +357,7 @@ func TestReplacementsFollowTheDocumentedRules(t *testing.T) {
 //
 //   - A configuration whose change the guard refuses refuses `terraform
 //     destroy` too, since destroy runs that plan first: "A refused plan stops
-//     `terraform destroy` too" in docs/known-limitations.md, and the guard's
+//     `terraform destroy` too" in docs/guides/known-limitations.md, and the guard's
 //     error text, which names -refresh=false. The test's own destroy, with
 //     -refresh=false, then has to remove it.
 //   - With the start's configuration the destroy passes, from every start

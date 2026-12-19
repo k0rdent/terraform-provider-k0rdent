@@ -58,7 +58,7 @@ output "execution_id" {
 - `display_name` (String) Human-friendly name, for display only.
 - `execution_id` (String) The workflow execution behind an operation in progress, or behind a recent failure. This is the handle to quote when asking the platform team what happened. Null on a settled group that has nothing outstanding.
 - `node_pools` (Attributes Map) Per-pool status as the platform reports it, keyed by the ClusterType pool name. `ready_count + not_ready_count` is the hosts a pool actually holds, so `desired_count` minus that is a shortfall the platform could not fill. (see [below for nested schema](#nestedatt--node_pools))
-- `progress_updated_at` (String) When the per-pool progress in `node_pools` last moved, in RFC 3339. A value that stops advancing while the group is in flight is a stalled reservation. Null until the platform has recorded any progress.
+- `progress_updated_at` (String) When the per-pool progress in `node_pools` last moved, in RFC 3339. A value that stops advancing while the group is in flight is a stalled reservation. Null before the platform first reports progress and again when the group settles.
 - `security_groups` (List of String) Security groups applied to the group's instances. Order is significant: it is the order the fabric applies them in.
 - `self_link` (String) Platform-defined reference to this instance group.
 - `ssh_access` (Attributes Set) Linux users written onto every host in the group when it was created, each with the public keys allowed to log in as that user. Null when the group was created without any, or when the platform does not return them. (see [below for nested schema](#nestedatt--ssh_access))

@@ -159,7 +159,7 @@ func TestPerpetualDiffSkipsBeforeRealSetup(t *testing.T) {
 			skipTest(t, "the real-mode harness needs Terraform")
 		}
 	}
-	cmd := exec.Command(os.Args[0], "-test.run=^TestAccPlan_PerpetualDiff$/^vpc_security_groups$", "-test.v") //nolint:gosec // this test's own binary
+	cmd := exec.Command(os.Args[0], "-test.run=^TestAccPlan_PerpetualDiff$/^vpc_security_groups$", "-test.v")
 	cmd.Env = append(realStandInEnv(),
 		"TF_ACC=1",
 		"TF_ACC_TERRAFORM_PATH="+terraformBin,

@@ -183,7 +183,7 @@ func (d *tenantQuotaDataSource) Schema(_ context.Context, _ datasource.SchemaReq
 			"availability.",
 		Attributes: quotaAttributes(),
 	}
-	documentDataSourceSchema(&resp.Schema)
+	documentDataSourceSchema(&resp.Schema, &resp.Diagnostics)
 }
 
 func (d *projectQuotaDataSource) Schema(_ context.Context, _ datasource.SchemaRequest, resp *datasource.SchemaResponse) {
@@ -199,7 +199,7 @@ func (d *projectQuotaDataSource) Schema(_ context.Context, _ datasource.SchemaRe
 			"`headroom` is the smaller of them and `binding_scope` names which.",
 		Attributes: attrs,
 	}
-	documentDataSourceSchema(&resp.Schema)
+	documentDataSourceSchema(&resp.Schema, &resp.Diagnostics)
 }
 
 func (d *tenantQuotaDataSource) Configure(_ context.Context, req datasource.ConfigureRequest, resp *datasource.ConfigureResponse) {

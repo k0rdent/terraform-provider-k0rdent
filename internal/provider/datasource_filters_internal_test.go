@@ -253,7 +253,9 @@ func TestAStateTheListTakesReachesThePlatform(t *testing.T) {
 				map[string]any{"id": "a", "state": "active", "tags": map[string]any{}},
 				map[string]any{"id": "b", "state": "failed", "tags": map[string]any{}},
 			}},
-			ds: func(m *Meta) datasource.DataSource { return &securityGroupsDataSource{meta: m} },
+			ds: func(m *Meta) datasource.DataSource {
+				return &securityGroupsDataSource{dataSourceBase: dataSourceBase{meta: m}}
+			},
 			count: func(_ *testing.T, resp datasource.ReadResponse) int {
 				var got securityGroupsModel
 				resp.Diagnostics.Append(resp.State.Get(context.Background(), &got)...)
@@ -268,7 +270,9 @@ func TestAStateTheListTakesReachesThePlatform(t *testing.T) {
 				map[string]any{"id": "inst-a", "state": "running"},
 				map[string]any{"id": "inst-b", "state": "stopped"},
 			}},
-			ds: func(m *Meta) datasource.DataSource { return &instancesDataSource{meta: m} },
+			ds: func(m *Meta) datasource.DataSource {
+				return &instancesDataSource{dataSourceBase: dataSourceBase{meta: m}}
+			},
 			count: func(_ *testing.T, resp datasource.ReadResponse) int {
 				var got instancesModel
 				resp.Diagnostics.Append(resp.State.Get(context.Background(), &got)...)
@@ -327,7 +331,7 @@ func TestAskingForDeprecatedClusterTypesAsksThePlatformForThem(t *testing.T) {
 	}))
 	t.Cleanup(server.Close)
 
-	resp := readTestDataSource(t, &clusterTypesDataSource{meta: testClusterMeta(t, server.URL, time.Minute)},
+	resp := readTestDataSource(t, &clusterTypesDataSource{dataSourceBase: dataSourceBase{meta: testClusterMeta(t, server.URL, time.Minute)}},
 		map[string]tftypes.Value{"status": str("deprecated")})
 	if resp.Diagnostics.HasError() {
 		t.Fatalf("read: %v", resp.Diagnostics.Errors())
@@ -366,7 +370,7 @@ func TestTheVersionNameFilterRunsBeforeEachVersionIsRead(t *testing.T) {
 	}))
 	t.Cleanup(server.Close)
 
-	resp := readTestDataSource(t, &clusterTypeVersionsDataSource{meta: testClusterMeta(t, server.URL, time.Minute)},
+	resp := readTestDataSource(t, &clusterTypeVersionsDataSource{dataSourceBase: dataSourceBase{meta: testClusterMeta(t, server.URL, time.Minute)}},
 		map[string]tftypes.Value{"cluster_type": str("gpu"), "display_name_regex": str("^GPU")})
 	if resp.Diagnostics.HasError() {
 		t.Fatalf("read: %v", resp.Diagnostics.Errors())
@@ -391,7 +395,7 @@ func TestTheSubscriptionsFilterOnIsActive(t *testing.T) {
 	meta := testClusterMeta(t, server.URL, time.Minute)
 
 	for flag, want := range map[bool]string{true: "https://a.example", false: "https://b.example"} {
-		resp := readTestDataSource(t, &webhookSubscriptionsDataSource{meta: meta},
+		resp := readTestDataSource(t, &webhookSubscriptionsDataSource{dataSourceBase: dataSourceBase{meta: meta}},
 			map[string]tftypes.Value{"is_active": tftypes.NewValue(tftypes.Bool, flag)})
 		if resp.Diagnostics.HasError() {
 			t.Fatalf("read: %v", resp.Diagnostics.Errors())
@@ -452,7 +456,9 @@ func TestEveryListReportsNoTagsAsNull(t *testing.T) {
 				map[string]any{"id": "a", "tags": map[string]any{}},
 				map[string]any{"id": "b", "tags": token},
 			},
-			ds: func(m *Meta) datasource.DataSource { return &securityGroupsDataSource{meta: m} },
+			ds: func(m *Meta) datasource.DataSource {
+				return &securityGroupsDataSource{dataSourceBase: dataSourceBase{meta: m}}
+			},
 			tags: func(_ *testing.T, resp datasource.ReadResponse) []types.Map {
 				var got securityGroupsModel
 				resp.Diagnostics.Append(resp.State.Get(context.Background(), &got)...)
@@ -469,7 +475,9 @@ func TestEveryListReportsNoTagsAsNull(t *testing.T) {
 				map[string]any{"id": "a", "tags": map[string]any{}},
 				map[string]any{"id": "b", "tags": token},
 			},
-			ds:  func(m *Meta) datasource.DataSource { return &vpcPeeringsDataSource{meta: m} },
+			ds: func(m *Meta) datasource.DataSource {
+				return &vpcPeeringsDataSource{dataSourceBase: dataSourceBase{meta: m}}
+			},
 			set: map[string]tftypes.Value{"vpc": str("v")},
 			tags: func(_ *testing.T, resp datasource.ReadResponse) []types.Map {
 				var got vpcPeeringsModel

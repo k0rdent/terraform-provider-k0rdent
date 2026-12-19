@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -17,12 +18,35 @@ import (
 
 	"github.com/hashicorp/terraform-plugin-framework/attr"
 	"github.com/hashicorp/terraform-plugin-framework/types"
+	"github.com/hashicorp/terraform-plugin-go/tfprotov6"
 	"github.com/hashicorp/terraform-plugin-go/tftypes"
 
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/fakeserver"
 )
 
 const formalGroupCollection = "/v1/regions/" + formalRegion + "/projects/" + formalProject + "/compute/instance-groups"
+
+var providerFakeDir string
+
+var providerFakeBin = sync.OnceValues(func() (fakeserver.Binary, error) {
+	dir, err := os.MkdirTemp("", "k0rdent-provider-test-fake-")
+	if err != nil {
+		return fakeserver.Binary{}, err
+	}
+	providerFakeDir = dir
+	return fakeserver.Build(dir, nil)
+})
+
+func TestMain(m *testing.M) {
+	code := m.Run()
+	if providerFakeDir != "" {
+		if err := os.RemoveAll(providerFakeDir); err != nil {
+			fmt.Fprintln(os.Stderr, "remove fake API test binary:", err)
+			code = 1
+		}
+	}
+	os.Exit(code)
+}
 
 func startLifecycleFake(t *testing.T) *fakeserver.Fake {
 	t.Helper()
@@ -37,7 +61,7 @@ func startLifecycleFakeWithVPCWaitTypes(t *testing.T) *fakeserver.Fake {
 func startLifecycleFakeWithCatalog(t *testing.T, vpcWaitTestTypes bool) *fakeserver.Fake {
 	t.Helper()
 	dir := t.TempDir()
-	bin, err := fakeserver.Build(dir, nil)
+	bin, err := providerFakeBin()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -92,6 +116,9 @@ func TestInstanceGroupReplacementTimingReplay(t *testing.T) {
 				return
 			}
 			prior, private := c.interruptCreate(t)
+			// Recovery gets only persisted state and the configuration. A fresh
+			// runner cannot use any in-memory evidence from the earlier plan.
+			c.replacement = lifecycleGroupRun(t, fake.URL, c.id, fake, 2, 0)
 			c.recoverNext(t, prior, private)
 		})
 	}
@@ -156,11 +183,18 @@ func (c *replacementCase) interruptCreate(t *testing.T) (tftypes.Value, []byte) 
 	defer proxy.Close()
 	interrupted := lifecycleGroupRun(t, proxy.URL, c.id, c.fake, 2, 0)
 	lost := interrupted.apply(ctx, c.null, interrupted.plan(c.null, nil))
-	if len(diagnosticErrors(lost.diags)) == 0 {
-		t.Fatalf("runner must stop on the interruption: %s", protoDiagText(lost.diags))
-	}
-	if learned := !lost.state.IsNull(); learned != (c.timing == "admitted-then-interrupted") {
-		t.Fatalf("%s: runner saved state %v: %s", c.timing, learned, protoDiagText(lost.diags))
+	if c.timing == "admitted-then-interrupted" {
+		if !timed.answered.Load() {
+			t.Fatal("the interrupted replacement never received a create answer")
+		}
+		checkInterruptedReplacement(t, lost, timed.answeredUID)
+	} else {
+		if len(diagnosticErrors(lost.diags)) == 0 {
+			t.Fatalf("interruption without a create answer must return an error: %s", protoDiagText(lost.diags))
+		}
+		if !lost.state.IsNull() {
+			t.Fatalf("%s: runner saved state without a create answer: %s", c.timing, protoDiagText(lost.diags))
+		}
 	}
 	timed.deliverLate()
 	if lost.state.IsNull() {
@@ -177,27 +211,125 @@ func (c *replacementCase) recoverNext(t *testing.T, prior tftypes.Value, private
 	}
 	planned, errs := c.replacement.tryPlan(prior, private)
 	if len(errs) != 0 {
-		t.Fatalf("next apply could not recover the replacement UID %q: %s", row.UID, strings.Join(errs, "\n"))
+		t.Fatalf("planning recovery for replacement UID %q failed: %s", row.UID, strings.Join(errs, "\n"))
 	}
 	finished := c.replacement.apply(t.Context(), prior, planned)
 	retained, err := c.sender.inspect(t.Context())
 	if err != nil || retained.UID != row.UID {
 		t.Fatalf("next apply changed the admitted replacement UID from %q to %q: %v", row.UID, retained.UID, err)
 	}
-	if errs := diagnosticErrors(finished.diags); len(errs) != 0 || finished.state.IsNull() {
-		t.Fatalf("next apply could not recover the replacement UID %q: %s", row.UID, protoDiagText(finished.diags))
+	errs = diagnosticErrors(finished.diags)
+	if replacementNeedsImport(c.id, finished.state.IsNull(), errs) {
+		t.Fatalf("replacement requires import after a verified 409 conflict for UID %q: %s", row.UID, protoDiagText(finished.diags))
+	}
+	if len(errs) != 0 || finished.state.IsNull() {
+		t.Fatalf("unexpected recovery result for replacement UID %q: %s", row.UID, protoDiagText(finished.diags))
+	}
+	checkResumedReplacement(t, finished, c.sender, row.UID)
+}
+
+func checkInterruptedReplacement(t *testing.T, result applied, uid string) {
+	t.Helper()
+	warned := false
+	for _, d := range result.diags {
+		if d.Severity == tfprotov6.DiagnosticSeverityWarning &&
+			(d.Summary == "The instance group is still being created" ||
+				d.Summary == "The instance group's final read was interrupted") &&
+			strings.Contains(d.Detail, "untainted") {
+			warned = true
+		}
+	}
+	if !warned || len(diagnosticErrors(result.diags)) != 0 {
+		t.Fatalf("expected the kept interruption warning without errors: %s", protoDiagText(result.diags))
+	}
+	if uid == "" || heldUIDOf(t, result) != uid || protocolPrivateUID(t, result.private) != uid || !r3Marker(t, result.private) {
+		t.Fatalf("interrupted create did not retain its verified UID %q and unfinished marker", uid)
+	}
+}
+
+func checkResumedReplacement(t *testing.T, result applied, sender *formalProxy, uid string) {
+	t.Helper()
+	if got := heldUIDOf(t, result); got != uid {
+		t.Fatalf("recovery recorded UID %q, want %q", got, uid)
+	}
+	row, err := sender.inspect(t.Context())
+	if err != nil || row.UID != uid || row.State != settledState {
+		t.Fatalf("next apply did not finish UID %q: remote UID %q, state %q, read error %v", uid, row.UID, row.State, err)
+	}
+	if got := protoStateOf(t, result.state); got != settledState || r3Marker(t, result.private) {
+		t.Fatalf("next apply recorded UID %q as %q, unsettled=%t, want %q and settled", uid, got, r3Marker(t, result.private), settledState)
+	}
+}
+
+var replacementAttempt = regexp.MustCompile(`^Operation id: [A-Z2-7]{26} \(attempt 1\)$`)
+
+func replacementNeedsImport(id string, empty bool, errs []string) bool {
+	if !empty || len(errs) != 1 {
+		return false
+	}
+	// The fake issues a fresh operation ID on each run. Check every
+	// paragraph so a second failure cannot hide in the same diagnostic.
+	parts := strings.Split(errs[0], "\n\n")
+	if len(parts) != 8 || !replacementAttempt.MatchString(parts[6]) {
+		return false
+	}
+	parts[6] = "Operation id: <operation> (attempt 1)"
+	return strings.Join(parts, "\n\n") == replacementConflict(id)
+}
+
+func replacementConflict(id string) string {
+	return fmt.Sprintf("An instance group named %[1]q already exists: The create for instance group %[1]q answered 409. "+
+		"Reading it back found one this apply cannot show it created, since an instance group has no tags to carry a create token, "+
+		"and its id was set in configuration, so it is not taken over.\n\n"+
+		"If another configuration or workspace manages it, choose another `id` for this one. If none does, import it, "+
+		"replacing <address> with this resource's address, such as k0rdent_instance_group.example:\n\n"+
+		"    terraform import <address> %[2]s/%[3]s/%[1]s\n\n"+
+		"The platform answered 409 Conflict.\n\nan instance group named %[1]s already exists\n\n"+
+		"Reason: ALREADY_EXISTS\n\nOperation id: <operation> (attempt 1)\n\nRequest id: fake-request-id", id, formalRegion, formalProject)
+}
+
+func TestReplacementImportEvidence(t *testing.T) {
+	const id = "replacement"
+	conflict := strings.Replace(replacementConflict(id), "<operation>", "ABCDEFGHIJKLMNOPQRSTUVWXYZ", 1)
+	for _, tc := range []struct {
+		name  string
+		empty bool
+		errs  []string
+		want  bool
+	}{
+		{"conflict", true, []string{conflict}, true},
+		{"plan error", true, []string{"next apply could not recover the replacement UID"}, false},
+		{"forbidden", true, []string{strings.Replace(conflict, "409", "403", 1)}, false},
+		{"timeout", true, []string{"request timed out"}, false},
+		{"appended error", true, []string{conflict + "\nrequest timed out"}, false},
+		{"embedded error", true, []string{strings.Replace(conflict, "Reason:", "timeout. Reason:", 1)}, false},
+		{"second attempt", true, []string{strings.Replace(conflict, "attempt 1", "attempt 2", 1)}, false},
+		{"second error", true, []string{conflict, "unexpected error"}, false},
+		{"other group", true, []string{strings.ReplaceAll(conflict, id, "other")}, false},
+		{"wrong import path", true, []string{strings.Replace(conflict, "/"+id, "/"+id+"-other", 1)}, false},
+		{"missing refusal", true, []string{strings.Replace(conflict, "it is not taken over.", "", 1)}, false},
+		{"state retained", false, []string{conflict}, false},
+		{"empty result", true, nil, false},
+		{"recovered", false, nil, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := replacementNeedsImport(id, tc.empty, tc.errs); got != tc.want {
+				t.Fatalf("recognized import conflict = %t, want %t", got, tc.want)
+			}
+		})
 	}
 }
 
 // timedProxy forwards to the fake and decides when the group create lands
 // and whether its 201 reaches the runner.
 type timedProxy struct {
-	t         *testing.T
-	sender    *formalProxy
-	timing    string
-	interrupt context.CancelFunc
-	queued    chan formalRequest
-	answered  atomic.Bool
+	t           *testing.T
+	sender      *formalProxy
+	timing      string
+	interrupt   context.CancelFunc
+	queued      chan formalRequest
+	answered    atomic.Bool
+	answeredUID string
 }
 
 func (p *timedProxy) ServeHTTP(w http.ResponseWriter, req *http.Request) {
@@ -239,6 +371,12 @@ func (p *timedProxy) create(w http.ResponseWriter, call formalRequest) {
 		p.stop(w)
 		return
 	}
+	var row formalRow
+	if err := json.Unmarshal(reply.body, &row); err != nil {
+		http.Error(w, err.Error(), http.StatusBadGateway)
+		return
+	}
+	p.answeredUID = row.UID
 	p.answered.Store(true)
 	p.relay(w, reply)
 }

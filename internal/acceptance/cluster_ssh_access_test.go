@@ -217,7 +217,7 @@ resource %q "test" {
 	}
 	mustSay(t, "the plan", out, "The platform reports no SSH users on this failed cluster")
 	mustNotSay(t, "the plan", out, "The platform reports no node pools on this failed cluster")
-	const advice = "set `allow_replace = true`, replace it with `terraform apply -replace`, then remove `allow_replace`"
+	const advice = "set `allow_replace = true`, replace it with `terraform apply -replace=<address>`, then remove `allow_replace`"
 	flat := strings.Join(strings.Fields(strings.ReplaceAll(out, "│", " ")), " ")
 	if n := strings.Count(flat, advice); n != 1 {
 		t.Errorf("the plan says %q %d times, want once:\n%s", advice, n, out)

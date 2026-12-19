@@ -8,6 +8,7 @@ import (
 	"os/exec"
 	"regexp"
 	"runtime"
+	"strings"
 	"testing"
 	"time"
 
@@ -57,6 +58,7 @@ func (c *cliRun) runCode(args ...string) (string, int) {
 // tokenThrottled is the provider's error when the token endpoint answered 429
 // for longer than the operation's deadline left it to wait.
 var tokenThrottled = regexp.MustCompile(`(?s)couldn't get an access token.*429 Too Many Requests`)
+var tokenThrottleRetryDelay = time.Minute
 
 // runUnthrottled is runCode, run again after the mint window when a real API
 // refused the command's token mint. Each Terraform command mints its own
@@ -78,14 +80,14 @@ func (c *cliRun) runUnthrottled(again func(), args ...string) (string, int) {
 			return true, 0
 		}
 		c.t.Logf("terraform %v: the token mint was throttled, running it again in a minute", args)
-		return false, time.Minute
+		return false, tokenThrottleRetryDelay
 	})
 	return out, code
 }
 
 // clusterWrites counts every write the provider can send a cluster, from
 // the moment they're started.
-func clusterWrites(t *testing.T, path string) func(step string) {
+func clusterWrites(t *testing.T, path string, receiptPatches ...int) func(step string) {
 	t.Helper()
 	writes := []*requestCounter{
 		{method: http.MethodPatch, path: path},
@@ -100,10 +102,87 @@ func clusterWrites(t *testing.T, path string) func(step string) {
 	return func(step string) {
 		t.Helper()
 		for _, w := range writes {
-			if n, err := fakeServed(w.method, w.path); err != nil || n != w.before {
-				t.Errorf("%s sent %d %s %s: %v", step, n-w.before, w.method, w.path, err)
+			want := 0
+			if w.method == http.MethodPatch && len(receiptPatches) != 0 {
+				want = receiptPatches[0]
+			}
+			if n, err := fakeServed(w.method, w.path); err != nil || n-w.before != want {
+				t.Errorf("%s sent %d %s %s, want %d: %v", step, n-w.before, w.method, w.path, want, err)
 			}
 		}
+	}
+}
+
+func TestAccCluster_ExternalAdvancePlansNoReversal(t *testing.T) {
+	fakeOnly(t, countsServed)
+	t.Parallel()
+
+	const name = "acc-external-version-advance"
+	path := clusterAPIPath(name)
+	c := newCLIRun(t)
+	config := func(version int, display string) {
+		c.write(strings.ReplaceAll(versionedCluster(name, inferenceVersion(version), display, 1, 100), accWorkerPool, "workers"))
+	}
+	run := func(want int, args ...string) string {
+		t.Helper()
+		out, code := c.runCode(args...)
+		if code != want {
+			t.Errorf("%v exited %d, want %d:\n%s", args, code, want, out)
+		}
+		return out
+	}
+
+	config(1, "acceptance")
+	run(0, "apply", "-auto-approve")
+	t.Cleanup(func() {
+		if out, ok := c.run("destroy", "-auto-approve", "-refresh=false"); !ok {
+			t.Errorf("cleanup destroy failed:\n%s", out)
+		}
+	})
+
+	config(1, "saved edit")
+	run(0, "plan", "-out=stale.plan")
+	if err := postFake(path+"/upgrade", `{}`); err != nil {
+		t.Fatal(err)
+	}
+	awaitFakeState(t, path, "active")
+	noWrites := clusterWrites(t, path)
+	out := run(1, "apply", "stale.plan")
+	mustSay(t, "saved apply", out, "cluster_type", "Plan again")
+	noWrites("stale saved apply")
+
+	config(1, "acceptance")
+	out = run(0, "plan", "-detailed-exitcode", "-out=drift.plan")
+	mustSay(t, "unchanged pin", out, "Warning: Cluster version advanced outside Terraform")
+	if shown, ok := c.run("show", "-json", "drift.plan"); ok {
+		mustSay(t, "observed version", shown, `"cluster_type_resolved":"`+inferenceVersion(2)+`"`, `"kubernetes_version":"v1.34.0+k0s.0"`)
+	} else {
+		t.Errorf("show plan failed:\n%s", shown)
+	}
+	noWrites("unchanged pin")
+
+	upgrade := requestCounter{method: http.MethodPost, path: path + "/upgrade"}
+	upgrade.start(t)()
+	config(4, "acceptance")
+	run(0, "apply", "-auto-approve")
+	if err := upgrade.once()(nil); err != nil {
+		t.Error(err)
+	}
+	out = run(0, "state", "show", clusterType+".test")
+	mustSay(t, "forward change", out, inferenceVersion(4), "v1.35.1")
+
+	config(2, "acceptance")
+	noWrites = clusterWrites(t, path)
+	out = run(2, "plan", "-detailed-exitcode")
+	mustSay(t, "explicit lower pin", out, "Warning: "+versionRefused)
+	out = run(1, "apply", "-auto-approve")
+	mustSay(t, "explicit lower pin", out, "Error: "+versionRefused)
+	noWrites("lower pin")
+
+	out = run(0, "destroy", "-auto-approve")
+	mustSay(t, "refresh-enabled destroy", out, "Destroy complete! Resources: 1 destroyed.")
+	if err := checkGoneAt(path)(nil); err != nil {
+		t.Error(err)
 	}
 }
 

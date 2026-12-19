@@ -26,8 +26,8 @@ func TestTheAdoptPlanKeepsRefreshedValues(t *testing.T) {
 	}
 	put(&prior, "display_name", types.StringValue("from the platform"))
 	put(&prior, "state", types.StringValue("creating"))
-	put(&prior, nameStorageCeilingGiB, types.Int64Value(100))
-	put(&input, nameStorageCeilingGiB, types.Int64Value(50))
+	put(&prior, "storage_ceiling_gib", types.Int64Value(100))
+	put(&input, "storage_ceiling_gib", types.Int64Value(50))
 	put(&input, adoptOnlyAttribute, types.BoolValue(true))
 	put(&input, "ssh_public_keys_wo", map[string][]string{"ops": {"ssh-ed25519 AAAA"}})
 	resp := resource.ModifyPlanResponse{Plan: tfsdk.Plan(input), RequiresReplace: []path.Path{path.Root("cluster_type"), path.Root("region")}}

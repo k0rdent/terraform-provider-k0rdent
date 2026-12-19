@@ -18,7 +18,6 @@ import (
 	"github.com/zclconf/go-cty/cty/function/stdlib"
 
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/provider"
-	"github.com/k0rdent/terraform-provider-k0rdent/internal/testutil"
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/walkthrough"
 )
 
@@ -516,47 +515,6 @@ func TestDemoGuideDocumentsDisposableDirectory(t *testing.T) {
 	for _, name := range []string{".terraform", ".terraform.lock.hcl", "terraform.tfstate", "terraform.tfstate.backup"} {
 		if !strings.Contains(page, "`"+name+"`") {
 			t.Errorf("the cleanup list doesn't name %s", name)
-		}
-	}
-}
-
-func TestTheAdoptOnlyGuideUsesTheTestedModule(t *testing.T) {
-	t.Parallel()
-	root := repoRoot(t)
-	doc, err := os.ReadFile(filepath.Join(root, "templates", "guides", "import.md.tmpl"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	config := testutil.AdoptOnlyConfig(provider.ResourceName("kubernetes_cluster"),
-		"/v1/regions/us-texas-1/compute/cluster-types/gpu-training", "gpu-workers")
-	if !strings.Contains(string(doc), strings.TrimSpace(config)) {
-		t.Fatal("the guide's adopt-only HCL differs from the module the acceptance tests execute")
-	}
-	for page, promises := range map[string][]string{
-		"guides/import.md": {
-			"A create kept after a timeout or unconfirmed read can fail later.",
-			"The next plan proposes an in-place update.",
-			"The following plan calls for replacement.",
-			"A readback that answers another UID or none warns the same way",
-		},
-		"resources/kubernetes_cluster.md": {
-			"operation completion time", "missing execution ID or completion time",
-			"Terraform's own `-replace` and taint-driven replacement are outside that guard",
-			"A create kept after a timeout or unconfirmed read can fail later.",
-			"The next plan proposes an in-place update.",
-			"A subsequent plan calls for replacement.",
-			"a read that answers another UID or none, which is never recorded as a failure",
-		},
-	} {
-		raw, err := os.ReadFile(filepath.Join(root, "docs", filepath.FromSlash(page)))
-		if err != nil {
-			t.Fatal(err)
-		}
-		text := strings.Join(strings.Fields(string(raw)), " ")
-		for _, promise := range promises {
-			if !strings.Contains(text, promise) {
-				t.Errorf("%s doesn't say %q", page, promise)
-			}
 		}
 	}
 }

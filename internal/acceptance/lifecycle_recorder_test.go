@@ -81,6 +81,7 @@ func TestLifecycleTimeoutRequiresATerraformDiagnostic(t *testing.T) {
 	}{
 		{"diagnostic", "timed out waiting for the operation to settle: waited 1s for the cluster", true},
 		{"diagnostic", "The create timeout expired with the cluster `creating`.", true},
+		{"diagnostic", "The wait ended shortly before `timeouts.create` with the cluster `creating`.", true},
 		{"diagnostic", "interrupted while waiting for the operation to settle", false},
 		{"log", "The create timeout expired with the cluster `creating`.", false},
 	} {

@@ -17,6 +17,8 @@ import (
 	"github.com/hashicorp/terraform-plugin-log/tflog"
 
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent"
+	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent/behavior"
+	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent/cluster"
 )
 
 const maxStorageRaises = 3
@@ -55,10 +57,10 @@ func (neverLowered) PlanModifyInt64(ctx context.Context, req planmodifier.Int64R
 }
 
 func addLoweredCeilingError(diags *diag.Diagnostics, from, to int64) {
-	diags.AddAttributeError(path.Root(nameStorageCeilingGiB), "The storage ceiling can't be lowered",
+	diags.AddAttributeError(path.Root("storage_ceiling_gib"), "The storage ceiling can't be lowered",
 		fmt.Sprintf("The cluster's storage ceiling is %d GiB and the configuration asks for %d. The platform "+
 			"raises a ceiling and never lowers one, and refuses a lower value. Keep %d or more, or replace "+
-			"the cluster, with `terraform apply -replace`, to start it at %d.", from, to, from, to))
+			"the cluster, with `terraform apply -replace=<address>`, to start it at %d.", from, to, from, to))
 }
 
 func storageLowered(plan, state clusterModel) (from, to int64, down bool) {
@@ -84,9 +86,12 @@ func storageRaised(plan, state clusterModel) bool {
 
 func (r *clusterResource) raiseStorage(ctx context.Context, h heldCluster, ceiling types.Int64, wait func(context.Context) error) diag.Diagnostics {
 	var diags diag.Diagnostics
+	ctx = k0rdent.WithRequestOperation(ctx, "updateCluster")
 	body := k0rdent.ClusterUpdateRequest{Storage: storageRequest(ceiling)}
 	for attempt := 1; ; attempt++ {
-		got, resp, raw, err := sdkResult(r.meta.clusterScope().Client.UpdateCluster(ctx, h.target.region, h.target.project, h.id, body))
+		got, resp, raw, err := sdkResult(managedWrite(ctx, func(ctx context.Context) (behavior.Result[cluster.Observation], error) {
+			return r.meta.clusterScope().Client.UpdateCluster(ctx, h.target.region, h.target.project, h.id, body)
+		}))
 		if err != nil {
 			addAPIError(&diags, "raise the cluster's storage ceiling", nil, nil, err)
 			return diags

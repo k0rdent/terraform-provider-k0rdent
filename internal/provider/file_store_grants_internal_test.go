@@ -201,7 +201,7 @@ func TestAnUngrantableGroupIsRefusedOneWay(t *testing.T) {
 	}
 	v := grantVerdicts{ungrantable: []string{"evaluators", "retired"}}
 	for name, diags := range map[string]diag.Diagnostics{
-		"replacement": v.planDiagnostics(true), "apply": v.ungrantableErrors(),
+		"replacement": v.planDiagnostics(true), "apply": ungrantableGroupErrors(v.ungrantable),
 	} {
 		checkUngrantableGroupErrors(t, name, diags, v.ungrantable, summary, detail)
 	}

@@ -16,13 +16,14 @@ import (
 	"github.com/hashicorp/terraform-plugin-go/tftypes"
 
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent"
+	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent/filestore"
 )
 
 // A destroy warns through the plan, and a replacement deletes the store as
 // surely, so it warns the same way, once. A change made in place deletes
 // nothing, so it doesn't.
 func TestFileStoreReplacementWarnsAboutEnforcedConsumers(t *testing.T) {
-	r := &fileStoreResource{meta: testClusterMeta(t, "https://unused.invalid", time.Minute)}
+	r := withMeta(&fileStoreResource{}, testClusterMeta(t, "https://unused.invalid", time.Minute))
 	var s resource.SchemaResponse
 	r.Schema(context.Background(), resource.SchemaRequest{}, &s)
 	statusType, ok := s.Schema.Attributes["consumer_status"].GetType().TerraformType(context.Background()).(tftypes.Map)
@@ -159,7 +160,9 @@ func (s *fileStoreLostDeleteScript) answer(t *testing.T, w http.ResponseWriter, 
 		if s.deletes == len(s.answers) {
 			state = "deleting"
 		}
-		if err := json.NewEncoder(w).Encode(fileStoreBody(state)); err != nil {
+		body := fileStoreBody(state)
+		body["uid"] = heldUpdateUID
+		if err := json.NewEncoder(w).Encode(body); err != nil {
 			t.Errorf("write: %v", err)
 		}
 	case http.MethodDelete:
@@ -179,12 +182,15 @@ func deleteFileStoreWithRetry(t *testing.T, endpoint string) resource.DeleteResp
 	if err != nil {
 		t.Fatal(err)
 	}
-	r := &fileStoreResource{meta: testClusterMeta(t, endpoint, 2*time.Second)}
+	r := withMeta(&fileStoreResource{}, testClusterMeta(t, endpoint, 2*time.Second))
 	r.meta.Client = client
 	raw, s := testValue(t, r, fileStorePlan(map[string]tftypes.Value{"state": str("active")}))
 	state := tfsdk.State{Raw: raw, Schema: s.Schema}
 	resp := resource.DeleteResponse{State: state}
-	r.Delete(context.Background(), resource.DeleteRequest{State: state}, &resp)
+	req := resource.DeleteRequest{State: state}
+	freshPrivate(t, &req.Private, nil)
+	pinStoreFixture(t, req.Private)
+	r.Delete(t.Context(), req, &resp)
 	return resp
 }
 
@@ -255,6 +261,7 @@ func TestFileStoreDestroyThatFailsAfterTheDetachRecordsIt(t *testing.T) {
 	})
 	resp := deleteFileStore(t, api.serve(t).URL, map[string]tftypes.Value{
 		"state": str("active"), "consumers": consumersValue(t, &fileStoreResource{}, "10.0.0.31"),
+		"allow_replace": tftypes.NewValue(tftypes.Bool, true),
 	})
 	if !resp.Diagnostics.HasError() {
 		t.Fatal("a refused delete reported success")
@@ -262,8 +269,22 @@ func TestFileStoreDestroyThatFailsAfterTheDetachRecordsIt(t *testing.T) {
 	if got := consumersInState(t, resp); len(got) != 0 {
 		t.Errorf("state still lists %v after the platform detached them", got)
 	}
+	var state fileStoreModel
+	if d := resp.State.Get(context.Background(), &state); d.HasError() {
+		t.Fatal(d)
+	}
+	if state.AllowReplace.IsNull() || !state.AllowReplace.ValueBool() {
+		t.Errorf("allow_replace = %v after a partial destroy, want the saved opt-in retained", state.AllowReplace)
+	}
 	if !hasWarning(resp.Diagnostics, "were detached") {
 		t.Errorf("nothing says the consumers already lost access: %v", resp.Diagnostics)
+	}
+	warning := diagText(resp.Diagnostics.Warnings())
+	if got := strings.Count(warning, "Running the destroy again carries on from here."); got != 1 {
+		t.Errorf("detach warning contains the shared retry advice %d times, want once:\n%s", got, warning)
+	}
+	if !strings.Contains(warning, "Running `terraform apply` instead grants the configured consumers again") {
+		t.Errorf("detach warning doesn't explain when to grant the consumers again:\n%s", warning)
 	}
 }
 
@@ -312,7 +333,7 @@ func TestRecordingTheDetachNeverFailsTheDestroy(t *testing.T) {
 	// that fails can't.
 	other := schema.Schema{Attributes: map[string]schema.Attribute{"other": schema.StringAttribute{Optional: true}}}
 	st := tfsdk.State{Raw: tftypes.NewValue(other.Type().TerraformType(context.Background()), nil), Schema: other}
-	recordDetach(context.Background(), k0rdent.FileStore{Id: "fs1"}, fileStoreModel{}, &st, &diags)
+	recordFileStoreDetach(context.Background(), decodeInto[filestore.FileStore](t, `{"id":"fs1"}`), fileStoreModel{}, &st, &diags)
 	if diags.HasError() {
 		t.Fatalf("a detach that couldn't be recorded failed the destroy: %v", diags.Errors())
 	}

@@ -1,0 +1,205 @@
+package provider
+
+import (
+	"context"
+	"fmt"
+
+	"github.com/hashicorp/terraform-plugin-framework/diag"
+	"github.com/hashicorp/terraform-plugin-framework/path"
+	"github.com/hashicorp/terraform-plugin-framework/resource"
+	"github.com/hashicorp/terraform-plugin-framework/types"
+
+	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent"
+)
+
+func (r *fileStoreResource) ValidateConfig(ctx context.Context, req resource.ValidateConfigRequest, resp *resource.ValidateConfigResponse) {
+	var config fileStoreModel
+	resp.Diagnostics.Append(req.Config.Get(ctx, &config)...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+
+	validateNullConsumerEntries(config.Consumers, &resp.Diagnostics)
+
+	for _, consumer := range consumersOf(ctx, config.Consumers, &resp.Diagnostics) {
+		r.validateConsumer(consumer, &resp.Diagnostics)
+	}
+}
+
+func (r *fileStoreResource) validateConsumer(c keyedConsumer, diags *diag.Diagnostics) {
+	where := path.Root(nameConsumers).AtMapKey(c.ref)
+	ref := c.ref
+	if c.Type.IsUnknown() {
+		return
+	}
+	if c.Type.ValueString() != string(k0rdent.ConsumerTypeInstanceGroup) && !grantableIPv4(ref) {
+		diags.AddAttributeError(where,
+			"A consumer address is not an IPv4 host address",
+			fmt.Sprintf("%q is not an IPv4 host address. An `ipAddress` entry is keyed by one literal "+
+				"IPv4 address that names a host: not a prefix, not an IPv6 spelling, and not "+
+				"`0.0.0.0`, `255.255.255.255`, a loopback, multicast or link-local address. Set "+
+				"`type = \"instanceGroup\"` if this was meant to name a group.", ref))
+	}
+
+	kind := c.Type.ValueString()
+	if kind == "" {
+		kind = string(k0rdent.ConsumerTypeIpAddress) // the documented default
+	}
+
+	if lvl := c.AccessLevel; !lvl.IsNull() && !lvl.IsUnknown() &&
+		lvl.ValueString() != string(k0rdent.ConsumerAccessLevelRw) {
+		diags.AddAttributeError(where.AtName("access_level"),
+			"Only read-write access can be granted",
+			fmt.Sprintf("The consumer %q asks for `access_level = %q`. Only `rw` can be "+
+				"granted. Ask an operator for read-only access.", ref, lvl.ValueString()))
+	}
+
+	switch {
+	case kind == string(k0rdent.ConsumerTypeIpAddress) && c.Network != nil:
+		diags.AddAttributeError(where.AtName("network"),
+			"An address entry has no interface to select",
+			fmt.Sprintf("The consumer %q is an address and also sets `network`. ", ref)+
+				"`network` selects which of a resolved member's interfaces supplies the "+
+				"address to grant. On an `ipAddress` entry `ref` already is the address, "+
+				"so there is nothing left to select. Remove `network`, or set "+
+				"`type = \"instanceGroup\"` if this was meant to name a group.")
+	case kind == string(k0rdent.ConsumerTypeInstanceGroup) && c.Network == nil:
+		diags.AddAttributeError(where.AtName("network"),
+			"A group entry has to name a fabric",
+			fmt.Sprintf("The consumer %q names an instance group and no `network`. ", ref)+
+				"A member machine sits on several fabrics at once and only you know which one "+
+				"the store should be mounted over, so the platform refuses an "+
+				"`instanceGroup` entry that omits `network` rather than choosing an "+
+				"interface on your behalf.")
+	case kind == string(k0rdent.ConsumerTypeInstanceGroup):
+		r.validateConsumerNetwork(*c.Network, where.AtName("network"), ref, diags)
+	}
+}
+
+func validateNullConsumerEntries(consumers types.Map, diags *diag.Diagnostics) {
+	if consumers.IsNull() || consumers.IsUnknown() {
+		return
+	}
+	for ref, entry := range consumers.Elements() {
+		if !entry.IsNull() {
+			continue
+		}
+		diags.AddAttributeError(path.Root(nameConsumers).AtMapKey(ref),
+			"A consumer entry is null",
+			fmt.Sprintf("The consumer %q has no value. The platform has no null grant, so the "+
+				"entry would never read back. Leave the key out instead, for example with a "+
+				"`for` expression that filters on the condition.", ref))
+	}
+}
+
+func (r *fileStoreResource) validateConsumerNetwork(n fileStoreConsumerNetworkModel, where path.Path, ref string, diags *diag.Diagnostics) {
+	mac := !n.MacAddress.IsNull() && !n.MacAddress.IsUnknown()
+	guid := !n.GUID.IsNull() && !n.GUID.IsUnknown()
+
+	if mac && guid {
+		diags.AddAttributeError(where,
+			"An interface has one hardware identifier, not two",
+			fmt.Sprintf("The consumer %q sets both `mac_address` and `guid`. ", ref)+
+				"Supply the one that goes with `type`: "+
+				"`mac_address` with `ethernet`, `guid` with `infiniband`.")
+		return
+	}
+
+	switch n.Type.ValueString() {
+	case string(k0rdent.ConsumerNetworkTypeEthernet):
+		if guid {
+			diags.AddAttributeError(where.AtName("guid"),
+				"A GUID does not identify an Ethernet interface",
+				fmt.Sprintf("The consumer %q sets `guid` with `type = \"ethernet\"`. ", ref)+
+					"Use `mac_address` to narrow an Ethernet "+
+					"selection, or set `type = \"infiniband\"`.")
+		}
+	case string(k0rdent.ConsumerNetworkTypeInfiniband):
+		if mac {
+			diags.AddAttributeError(where.AtName("mac_address"),
+				"An InfiniBand interface has no MAC address",
+				fmt.Sprintf("The consumer %q sets `mac_address` with `type = \"infiniband\"`. ", ref)+
+					"Use `guid` to narrow an "+
+					"InfiniBand selection, or set `type = \"ethernet\"`.")
+		}
+	}
+}
+
+func (r *fileStoreResource) ModifyPlan(ctx context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse) {
+	defer r.meta.guardAdoptionPlan(ctx, req, resp)
+	defer guardPlan(ctx, r, fileStoreTenantState, req, resp)
+	modifyScopePlan(ctx, r.meta, req, resp)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+
+	target, derived := planScopedDerivedCreateID(ctx, req, resp, r.meta, fileStoreResourceSuffix)
+	if derived != "" && r.meta != nil && !r.meta.heldPlans.reuses(derived) {
+		warnIfDerivedCreateExists(ctx, &resp.Diagnostics, derived, r.reader(target, derived))
+	}
+	if req.State.Raw.IsNull() {
+		return
+	}
+	if req.Plan.Raw.IsNull() {
+		var prior fileStoreModel
+		if diags := req.State.Get(ctx, &prior); !diags.HasError() {
+			warnOnDestroyingABoundStore(ctx, prior, &resp.Diagnostics)
+		}
+		return
+	}
+	planResumeWithLink(ctx, req, resp)
+
+	plan, state := decodeChange[fileStoreModel](ctx, req.Plan, req.State, &resp.Diagnostics)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+
+	replacing, allowed := planFileStoreReplacement(ctx, resp, plan, state)
+	if !allowed {
+		return
+	}
+
+	verdicts := judgeGrants(grantReportOf(ctx, state.ConsumerStatus, &resp.Diagnostics),
+		configuredRefs(plan.Consumers), readRefused(ctx, req.Private))
+	resp.Diagnostics.Append(verdicts.planDiagnostics(replacing)...)
+	// An unknown `consumer_status` makes the plan an update, so the apply refuses it.
+	if len(verdicts.ungrantable) > 0 {
+		resp.Diagnostics.Append(resp.Plan.SetAttribute(ctx, path.Root("consumer_status"),
+			types.MapUnknown(fileStoreConsumerStatusType()))...)
+		return
+	}
+
+	if len(verdicts.resend) > 0 {
+		resp.Diagnostics.Append(resp.Plan.SetAttribute(ctx, path.Root("etag"), types.StringUnknown())...)
+		resp.Diagnostics.Append(resp.Plan.SetAttribute(ctx, path.Root("consumer_status"),
+			types.MapUnknown(fileStoreConsumerStatusType()))...)
+		resp.Diagnostics.Append(resp.Plan.SetAttribute(ctx, path.Root("export_locations"),
+			types.ListUnknown(fileStoreExportLocationType()))...)
+		resp.Diagnostics.Append(resp.Plan.SetAttribute(ctx, path.Root("preferred_export_location"),
+			types.ObjectUnknown(preferredExportType().AttrTypes))...)
+	} else if sameButOptIn(req.Plan.Raw, req.State.Raw) {
+		return
+	}
+	// After the re-send above, so it sees that as a change.
+	planSettledState(ctx, fileStoreStates.settle, req, resp)
+}
+
+func planFileStoreReplacement(ctx context.Context, resp *resource.ModifyPlanResponse, plan, state fileStoreModel) (replacing, allowed bool) {
+	replacing = len(resp.RequiresReplace) > 0 || !plan.ShareType.Equal(state.ShareType) ||
+		(!plan.ID.IsUnknown() && !plan.ID.Equal(state.ID))
+	if replacing {
+		warnOnDestroyingABoundStore(ctx, state, &resp.Diagnostics)
+	} else if lowered(state.CapacityGiB, plan.CapacityGiB) {
+		resp.Diagnostics.AddAttributeError(path.Root(nameCapacityGiB),
+			"A file store cannot be shrunk",
+			fmt.Sprintf("`capacity_gib` goes from %d to %d. Capacity is expand-only: shrinking a "+
+				"filesystem that already holds data is not a safe online operation, so the "+
+				"platform refuses it.\n\nReleasing capacity means provisioning a smaller store "+
+				"and migrating the data. Terraform will not do that for you, and this resource "+
+				"deliberately does not replace the store on a shrink, because that would destroy "+
+				"the data it holds.",
+				state.CapacityGiB.ValueInt64(), plan.CapacityGiB.ValueInt64()))
+		return false, false
+	}
+	return replacing, true
+}

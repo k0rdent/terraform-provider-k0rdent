@@ -35,6 +35,36 @@ func saEnv(extra map[string]string) map[string]string {
 // Precedence
 // ---------------------------------------------------------------------------
 
+func TestAPIVersionPrecedencePerProvider(t *testing.T) {
+	t.Parallel()
+	environment := saEnv(map[string]string{EnvVar(envAPIVersion): "v1.3.1-rc.4"})
+	for _, tc := range []struct {
+		name, endpoint, configured, want string
+		affected                         bool
+	}{
+		{name: "affected alias overrides the shared environment", endpoint: "https://old.example.test",
+			configured: "v1.3.1-rc.4", want: "v1.3.1-rc.4", affected: true},
+		{name: "fixed alias overrides the shared environment", endpoint: "https://new.example.test",
+			configured: "v1.4.0", want: "v1.4.0"},
+		{name: "unset alias keeps the environment fallback", endpoint: "https://fallback.example.test",
+			want: "v1.3.1-rc.4", affected: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			got, diags := resolveSettings(blockValues{Endpoint: tc.endpoint, APIVersion: tc.configured}, envMap(environment))
+			if diags.HasError() {
+				t.Fatalf("resolve provider alias: %v", diags.Errors())
+			}
+			if got.apiVersion != tc.want {
+				t.Errorf("%s resolved API version %q, want %q", tc.endpoint, got.apiVersion, tc.want)
+			}
+			if affected := EmptyPoolScaleAffected(got.apiVersion); affected != tc.affected {
+				t.Errorf("%s scale guard = %t, want %t for %q", tc.endpoint, affected, tc.affected, got.apiVersion)
+			}
+		})
+	}
+}
+
 func TestPrecedenceBlockBeatsEnvBeatsDefault(t *testing.T) {
 	t.Parallel()
 
@@ -194,7 +224,7 @@ func TestBlockValuesCarryNoSecret(t *testing.T) {
 	t.Parallel()
 
 	notSecret := map[string]bool{
-		"Endpoint": true, "Region": true, "Project": true,
+		"Endpoint": true, "APIVersion": true, "Region": true, "Project": true,
 		"OperationTimeout": true, "PollInterval": true, "DeleteNonemptyProjects": true,
 	}
 	fields := reflect.TypeFor[blockValues]()
@@ -581,6 +611,26 @@ func TestCleartextIsRejectedExceptToLoopback(t *testing.T) {
 		got := validateEndpoint(tc.endpoint).HasError()
 		if got != tc.wantErr {
 			t.Errorf("validateEndpoint(%q) error = %v, want %v", tc.endpoint, got, tc.wantErr)
+		}
+	}
+}
+
+func TestEndpointRefusesControlCharacters(t *testing.T) {
+	t.Parallel()
+
+	for _, endpoint := range []string{
+		"https://api.k0rdent.example/base%00",
+		"https://api.k0rdent.example/base%0a",
+		"https://api.k0rdent.example/base%7f",
+		"https://api.k0rdent.example/base\t",
+	} {
+		diags := validateEndpoint(endpoint)
+		if !diags.HasError() {
+			t.Errorf("validateEndpoint(%q) accepted a control character", endpoint)
+			continue
+		}
+		if text := diagText(diags); !strings.Contains(text, "control character") {
+			t.Errorf("validateEndpoint(%q) diagnostic %q doesn't name the control character", endpoint, text)
 		}
 	}
 }

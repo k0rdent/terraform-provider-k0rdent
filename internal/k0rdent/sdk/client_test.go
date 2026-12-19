@@ -853,6 +853,18 @@ func TestAllKubeconfigsChecksTheTotalAtTheEndOfTheList(t *testing.T) {
 			ids:     []string{"first", "second"},
 		},
 		{
+			name:    "total omitted throughout",
+			cursors: []string{"", "next"},
+			pages:   []string{`{"kubeconfigs":[{"id":"first"}],"nextPageToken":"next"}`, `{"kubeconfigs":[{"id":"second"}]}`},
+			ids:     []string{"first", "second"},
+		},
+		{
+			name:    "total omitted on continuation",
+			cursors: []string{"", "next"},
+			pages:   []string{`{"kubeconfigs":[{"id":"first"}],"total":2,"nextPageToken":"next"}`, `{"kubeconfigs":[{"id":"second"}]}`},
+			ids:     []string{"first", "second"},
+		},
+		{
 			name:    "continuation disappears early",
 			cursors: []string{"", "next"},
 			pages:   []string{`{"kubeconfigs":[{"id":"first"}],"total":3,"nextPageToken":"next"}`, `{"kubeconfigs":[{"id":"partial"}],"total":3}`},
@@ -1719,17 +1731,25 @@ func TestDeleteNetworkKeepsTheResponseFromOneWrite(t *testing.T) {
 	}
 }
 
-func TestKubeconfigDownloadAcceptsSupportedMediaTypes(t *testing.T) {
+func TestKubeconfigDownloadAcceptsAConfigAcrossMediaTypes(t *testing.T) {
 	const payload = "kind: Config\napiVersion: v1\n"
-	for _, mediaType := range []string{"application/octet-stream", "application/yaml; charset=utf-8", "application/x-yaml", "text/yaml", "text/x-yaml", "text/plain; charset=utf-8"} {
-		t.Run(mediaType, func(t *testing.T) {
+	for _, mediaType := range []string{"application/octet-stream", "application/yaml; charset=utf-8", "application/x-yaml", "text/yaml", "text/x-yaml", "text/plain; charset=utf-8", "application/json", "text/html", "broken;", ""} {
+		name := mediaType
+		if name == "" {
+			name = "missing content type"
+		}
+		t.Run(name, func(t *testing.T) {
 			transport := transportFunc(func(req *http.Request) (*http.Response, error) {
 				if req.Method != http.MethodGet || !strings.HasSuffix(req.URL.Path, "/clusters/example/kubeconfig") {
 					t.Fatalf("unexpected download request: %s %s", req.Method, req.URL.Path)
 				}
+				header := make(http.Header)
+				if mediaType != "" {
+					header.Set("Content-Type", mediaType)
+				}
 				return &http.Response{
 					StatusCode: http.StatusOK,
-					Header:     http.Header{"Content-Type": {mediaType}},
+					Header:     header,
 					Body:       io.NopCloser(strings.NewReader(payload)),
 				}, nil
 			})
@@ -1745,20 +1765,24 @@ func TestKubeconfigDownloadAcceptsSupportedMediaTypes(t *testing.T) {
 	}
 }
 
-func TestKubeconfigDownloadRejectsPlainTextNonKubeconfig(t *testing.T) {
+func TestKubeconfigDownloadRejectsInvalidFallbackBodies(t *testing.T) {
 	const private = "synthetic-response-secret"
 	for _, test := range []struct {
-		name string
-		body string
+		name, contentType, body string
 	}{
-		{"JSON", `{"error":{"message":"` + private + `"}}`},
-		{"HTML", `<html>` + private + `</html>`},
+		{"plain-text JSON", "text/plain; charset=utf-8", `{"error":{"message":"` + private + `"}}`},
+		{"mislabeled HTML", "text/html", `<html>` + private + `</html>`},
+		{"missing content type", "", private},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			client, err := sdk.New("https://example.test", k0rdent.WithTransport(transportFunc(func(*http.Request) (*http.Response, error) {
+				header := http.Header{"X-Request-Id": {"download-error"}}
+				if test.contentType != "" {
+					header.Set("Content-Type", test.contentType)
+				}
 				return &http.Response{
 					StatusCode: http.StatusOK,
-					Header:     http.Header{"Content-Type": {"text/plain; charset=utf-8"}, "X-Request-Id": {"plain-text-error"}},
+					Header:     header,
 					Body:       io.NopCloser(strings.NewReader(test.body)),
 				}, nil
 			})))
@@ -1768,11 +1792,11 @@ func TestKubeconfigDownloadRejectsPlainTextNonKubeconfig(t *testing.T) {
 			body, err := client.GetClusterKubeconfig(t.Context(), "us-texas-1", "demo", "example")
 			var apiErr *k0rdent.APIError
 			if body != nil || !errors.As(err, &apiErr) || apiErr.StatusCode != http.StatusOK ||
-				apiErr.RequestID != "plain-text-error" || apiErr.Message == "" {
-				t.Fatalf("plain-text non-kubeconfig returned %q, %v", body, err)
+				apiErr.RequestID != "download-error" || apiErr.Message == "" {
+				t.Fatalf("invalid kubeconfig returned %q, %v", body, err)
 			}
 			if len(apiErr.Body) != 0 || strings.Contains(err.Error(), private) {
-				t.Fatal("rejected plain-text body reached the error")
+				t.Fatal("rejected body reached the error")
 			}
 		})
 	}

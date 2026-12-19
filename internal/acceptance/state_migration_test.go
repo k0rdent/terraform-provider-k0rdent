@@ -120,7 +120,7 @@ func TestCLIProviderBuildReusesAnArtifactAcrossWorkspaces(t *testing.T) {
 func buildProviderBinary(bin string) error {
 	window := fmt.Sprintf("-X %s.linkedProvisionalFailureWindow=%s",
 		reflect.TypeFor[provider.Settings]().PkgPath(), provider.ProvisionalFailureWindow)
-	if out, err := exec.Command("go", "build", "-ldflags", window, "-o", bin, "../..").CombinedOutput(); err != nil {
+	if out, err := exec.Command("go", "build", "-tags=testmatrix", "-ldflags", window, "-o", bin, "../..").CombinedOutput(); err != nil {
 		return fmt.Errorf("building the provider: %w: %s", err, out)
 	}
 	return nil
@@ -210,7 +210,7 @@ func writeFile(t *testing.T, path, body string) {
 // run runs terraform and returns its exit code and output.
 func (w *migrationWorkspace) run(args ...string) (int, string) {
 	w.t.Helper()
-	cmd := exec.Command(w.terraform, append(args, "-no-color")...) //nolint:gosec // the terraform under test
+	cmd := exec.Command(w.terraform, append(args, "-no-color")...)
 	cmd.Dir = w.dir
 	cmd.Env = append(append([]string(nil), w.env...), matrixTestEnv(w.t)...)
 	var out bytes.Buffer

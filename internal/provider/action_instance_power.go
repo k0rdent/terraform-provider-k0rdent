@@ -107,7 +107,7 @@ func (a *instancePowerAction) Schema(ctx context.Context, _ action.SchemaRequest
 			nameTimeouts: timeouts.Block(ctx),
 		},
 	}
-	documentActionSchema(&resp.Schema)
+	documentActionSchema(&resp.Schema, &resp.Diagnostics)
 }
 
 func (a *instancePowerAction) Configure(_ context.Context, req action.ConfigureRequest, resp *action.ConfigureResponse) {

@@ -4,7 +4,6 @@ import (
 	"cmp"
 	"context"
 	"errors"
-	"net/http"
 
 	"github.com/hashicorp/terraform-plugin-framework/diag"
 	"github.com/hashicorp/terraform-plugin-framework/path"
@@ -13,103 +12,25 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/types"
 	"github.com/hashicorp/terraform-plugin-go/tftypes"
 
-	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent"
-	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent/behavior"
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent/cluster"
 )
 
-type clusterCreateObservation struct {
-	uid, state     string
-	firstExecution string
-	latest         clusterNow
-	sawActive      bool
-	createdHere    bool
-	token          string
-	durableToken   bool
-}
-
-func (o *clusterCreateObservation) proves(c cluster.Observation) bool {
-	return o.token == "" || matchesCreateToken(o.token, createTokenOf(presentMap(c.Tags)))
-}
-
-func (o *clusterCreateObservation) see(c k0rdent.Cluster) {
-	o.seeObservation(cluster.FromWire(c))
-}
-
-func (o *clusterCreateObservation) seeObservation(c cluster.Observation) {
-	if uid := uidOf(c.Uid); o.uid == "" && o.proves(c) {
-		o.uid = uid
-	}
-	o.latest = snapshotOfCluster(c)
-	if o.firstExecution == "" && o.latest.uid == o.uid && o.latest.state == k0rdent.ClusterStateCreating &&
-		o.latest.status == k0rdent.OperationStatusRunning {
-		o.firstExecution = o.latest.execution
-	}
-	if state := stateString(c.State); state != "" {
-		o.state = state
-		o.sawActive = o.sawActive || state == string(k0rdent.ClusterStateActive)
-	}
-}
-
-func (o *clusterCreateObservation) seeCreate(c cluster.Observation) {
-	o.uid = cmp.Or(o.uid, uidOf(c.Uid))
-	o.seeObservation(c)
-	if o.latest.uid == o.uid {
-		o.firstExecution = cmp.Or(o.firstExecution, o.latest.execution)
-	}
-}
-
-func (o *clusterCreateObservation) recordCreateAnswer(id string, result behavior.Result[cluster.Observation], sendErr error,
-	timeoutID func(*http.Response, []byte) string) createAnswer {
-	created, response, raw, err := sdkResult(result, sendErr)
-	if created == nil && statusOf(response) == http.StatusCreated {
-		return createAnswer{err: sendErr}
-	}
-	a := createAnswer{resp: response, body: raw, err: err}
-	if created != nil {
-		a.id, a.uid = created.Id, uidOf(created.Uid)
-		if a.id == "" || a.id == id {
-			o.seeCreate(*created)
-		}
-	}
-	if a.err == nil {
-		o.createdHere = statusOf(a.resp)/100 == 2 || timeoutID(a.resp, a.body) == id
-	}
-	return a
-}
-
-func clusterCreateLookup(h heldCluster, observed *clusterCreateObservation) func(context.Context, string) createLookup {
-	return func(ctx context.Context, id string) createLookup {
-		lookup := h
-		lookup.id = id
-		a := lookup.get(ctx)
-		switch a.kind {
-		case clusterGone:
-			return createLookup{}
-		case clusterUnbound:
-			observed.seeObservation(*a.cluster)
-			return createLookup{found: true, token: createTokenOf(presentMap(a.cluster.Tags)), uid: a.uid}
-		default:
-			return createLookup{resp: a.response, body: a.raw, err: a.transport}
-		}
-	}
-}
-
-func (r *clusterResource) finishClusterCreate(ctx context.Context, create convergingCreate, target clusterTarget, plan tfsdk.Plan, model clusterModel, observed *clusterCreateObservation, resp *resource.CreateResponse) {
+func (c clusterCreate) finish(ctx context.Context, create convergingCreate, target clusterTarget, plan tfsdk.Plan) {
+	r, model, observed, resp := c.r, c.model, c.observed, c.resp
 	ctx = trackSent(ctx)
-	run := create.run
 	adoptOnly := model.AdoptOnly.ValueBool()
-	if adoptOnly {
-		run = func(ctx context.Context) (createOutcome, createdAs, diag.Diagnostics) {
-			return adoptCluster(ctx, create)
-		}
-	}
-	outcome, made, ds := run(ctx)
+	outcome, made, ds := observed.submit(ctx, create, adoptOnly)
 	resp.Diagnostics.Append(ds...)
-	if observed.createdHere {
-		noteSent(ctx, "create request")
-	}
 	if outcome == createFailed {
+		return
+	}
+	h := heldCluster{r.meta.Client, target, made.id, cmp.Or(observed.uid, made.uid)}
+	if adoptOnly {
+		r.requireAdoptionImport(ctx, h, observed, &resp.Diagnostics)
+		return
+	}
+	regularClaim := observed.isClaim(adoptOnly)
+	if regularClaim && h.uid != "" && !c.checkClaimInputs(ctx, h, &resp.Diagnostics) {
 		return
 	}
 	keep := model.OnCreateTimeout.ValueString() == createTimeoutKeeps
@@ -130,39 +51,177 @@ func (r *clusterResource) finishClusterCreate(ctx context.Context, create conver
 	if resp.Diagnostics.HasError() || outcome == createUnconfirmed {
 		return
 	}
-	h := heldCluster{r.meta.Client, target, made.id, observed.uid}
-	var err error
-	if !adoptOnly {
-		err = r.waitForCluster(ctx, h, "the cluster to finish creating", observed.read(h))
+	h.uid = observed.uid
+	pinCreate(ctx, resp.Private, h.uid, observed.token, observed.expectedReceipt(), &resp.Diagnostics)
+	if observed.createdHere {
+		recordClusterOwnership(ctx, &resp.State, resp.Private, observed.receipt, &resp.Diagnostics)
 	}
-	var v createVerdict
-	if err == nil {
-		h.uid = observed.uid
-		var m clusterModel
-		record.UID = observed.uid
-		intent := createReadbackIntent{state: observed.state, keep: keep, adopt: adoptOnly, created: observed.createdHere}
-		m, v = r.clusterCreateReadback(ctx, h, model, createEvidence(record), intent)
-		observed.uid = cmp.Or(observed.uid, m.uid)
-		if v.project {
-			resp.Diagnostics.Append(resp.State.Set(ctx, &m)...)
-			record.UID = observed.uid
-			record.observeTag(m.uid, m.createToken)
-		}
-	} else {
-		created := observed.createdHere || !token
-		prior := createRecord{UID: observed.uid, Execution: observed.firstExecution}
-		event := stoppedCreateWait{err: err, latest: observed.latest, sawActive: observed.sawActive}
-		advanced := advance(createEvidence(prior), event)
-		v = initialCreateVerdict(event, advanced, keep, token, created, observed.state)
-	}
+	budget := ctx
+	ctx, release := keptFillReserve(ctx, keep)
+	defer release()
+	err := r.waitForCreatedCluster(ctx, observed.waitStart(budget, keep), h, observed)
+
+	recovery := clusterCreateRecovery{keep: keep, adoptOnly: adoptOnly, waitErr: err}
+	v := c.verdict(ctx, h, &record, recovery)
+	c.recordStop(ctx, err, v, keep)
+	v = c.finishCreateTransfer(ctx, h, v, adoptOnly)
+
 	if v.clear {
 		resp.State.Raw = tftypes.NewValue(resp.State.Raw.Type(), nil)
+		resp.Diagnostics.Append(unsettledCreateKey.clear(ctx, resp.Private)...)
 	}
 	if v.state != "" {
 		resp.Diagnostics.Append(resp.State.SetAttribute(ctx, path.Root(nameState), types.StringValue(v.state))...)
 	}
+	c.recordKeptCluster(budget, target, recovery, v, &record)
 	record.CompletedAt = v.failedAt
+	if !resp.State.Raw.IsNull() {
+		v.diagnostics = taintedWithoutToken(v.diagnostics, nameCluster, ResourceName(clusterResourceSuffix))
+		if v.failedRead {
+			v.diagnostics = taintedAfterFailedRead(v.diagnostics, nameCluster, ResourceName(clusterResourceSuffix))
+		}
+	}
 	resp.Diagnostics.Append(v.diagnostics...)
+}
+
+func (c clusterCreate) finishCreateTransfer(ctx context.Context, h heldCluster, v createVerdict, adoptOnly bool) createVerdict {
+	observed := c.observed
+	if observed.isClaim(adoptOnly) && !v.clear {
+		h.uid = observed.uid
+		rotation := clusterReceiptRotation{Receipt: observed.receipt, TagDigest: tokenDigest(observed.token)}
+		v = c.transferClaimedReceipt(ctx, h, rotation, v)
+	}
+	if observed.isClaim(false) {
+		c.r.finishTransfer(ctx, h, observed, &v, c.resp)
+	}
+	return v
+}
+
+func (o *clusterCreateObservation) isClaim(adoptOnly bool) bool {
+	return o.durableToken && !adoptOnly && !o.createdHere
+}
+
+func (c clusterCreate) verdict(ctx context.Context, h heldCluster, record *createRecord, recovery clusterCreateRecovery) createVerdict {
+	observed, resp := c.observed, c.resp
+	if err := recovery.waitErr; err != nil {
+		var identity *clusterIdentityError
+		missing := errors.As(err, &identity) && identity.returnedNoUID() && observed.createdWithUID()
+		if !missing && observed.requiresProofAfterWaitError() && (observed.uid == "" || identity != nil) {
+			v := createVerdict{clear: true}
+			addAdvisedError(&v.diagnostics, "Could not confirm the cluster's identity", "No cluster was recorded. Check the requested ID, UID and create token before retrying.", err)
+			return v
+		}
+		return stoppedClusterCreateVerdict(observed, err, recovery.keep, observed.durableToken)
+	}
+	h.uid = observed.uid
+	record.UID = observed.uid
+	intent := createReadbackIntent{state: observed.state, keep: recovery.keep, adopt: recovery.adoptOnly, created: observed.createdHere,
+		durableToken: observed.durableToken}
+	m, v := c.readCreated(ctx, h, createEvidence(*record), intent)
+	if keptReadback(ctx, v, observed.uid) {
+		return createVerdict{unresolved: true, diagnostics: diag.Diagnostics{keptReadbackWarning(nameCluster, clusterRefreshOutcome)}}
+	}
+	observed.uid = cmp.Or(observed.uid, m.uid)
+	if !v.project && !v.clear && m.uid != "" {
+		observed.projected = &m // What the readback read, for a kept create to record.
+	}
+	if v.project {
+		resp.Diagnostics.Append(resp.State.Set(ctx, &m)...)
+		recordClusterOwnership(ctx, &resp.State, resp.Private, m.ownershipReceipt, &resp.Diagnostics)
+		record.UID = observed.uid
+		record.observeTag(m.uid, m.createToken)
+	}
+	return v
+}
+
+// keptReadback reports a readback the run interrupted after the wait saw
+// the cluster `active`, with its UID verified, and that received no failure,
+// teardown or other identity (createVerdict.readCut). Its errors come only
+// from the interrupt, so the cluster is kept untainted and unresolved, as a
+// stopped wait keeps it.
+func keptReadback(ctx context.Context, v createVerdict, uid string) bool {
+	if !interruptedRun(ctx) || uid == "" || !v.readCut || !v.diagnostics.HasError() {
+		return false
+	}
+	return !v.clear && !v.project && v.state != failedState && !goingAway(v.state)
+}
+
+func (c clusterCreate) checkClaimInputs(ctx context.Context, h heldCluster, diags *diag.Diagnostics) bool {
+	observed := c.observed
+	answer := h.get(ctx)
+	if !confirmClusterClaim(ctx, h, answer, observed.token, diags) {
+		return false
+	}
+	if !observed.sentCreate && observed.adoptedReceipt != ownershipReceipt(&answer.cluster.Tags) {
+		diags.AddError("The create receipt changed", "No new state row was recorded. Check ownership before retrying.")
+		return false
+	}
+	observed.adoptedReceipt = ownershipReceipt(&answer.cluster.Tags)
+	if observed.sentCreate && observed.adoptedReceipt == observed.receipt {
+		observed.createdHere = true
+		return true
+	}
+	return c.claim(h).confirmInputs(ctx, *answer.cluster, diags)
+}
+
+func (c clusterCreate) recordStop(ctx context.Context, err error, v createVerdict, keep bool) {
+	resp := c.resp
+	switch {
+	case err != nil:
+		recordStoppedCreate(ctx, err, &resp.State, resp.Private, &resp.Diagnostics)
+	case v.unresolved || c.failedButKept(v, keep):
+		recordStoppedCreate(ctx, errors.New("the create readback was inconclusive"), &resp.State, resp.Private, &resp.Diagnostics)
+	default:
+		resp.Diagnostics.Append(unsettledCreateKey.clear(ctx, resp.Private)...)
+	}
+}
+
+// failedButKept reports a create whose verdict failed while the cluster it
+// observed, with a UID, is kept and isn't being deleted. A readback that
+// received another object isn't kept: its identity error settles the run.
+func (c clusterCreate) failedButKept(v createVerdict, keep bool) bool {
+	if v.rejected {
+		return false
+	}
+	return v.diagnostics.HasError() && keep && c.observed.uid != "" && !goingAway(v.state)
+}
+
+func (c clusterCreate) transferClaimedReceipt(ctx context.Context, h heldCluster, rotation clusterReceiptRotation, v createVerdict) createVerdict {
+	observed, resp := c.observed, c.resp
+	if v.project {
+		return v
+	}
+	if v.diagnostics.HasError() {
+		return createVerdict{clear: true, diagnostics: diag.Diagnostics{diag.NewErrorDiagnostic("Could not finish the cluster claim",
+			"No new state row was recorded. The cluster did not settle under this claim. Check its state and ownership. Retry the same create after the cluster settles.")}}
+	}
+	if v.state == failedState {
+		verify := func(ctx context.Context, got cluster.Observation) bool {
+			return stateString(got.State) == failedState && c.claim(h).confirmInputs(ctx, got, &v.diagnostics)
+		}
+		ctx = context.WithValue(ctx, transferKey{}, &observed.transferSent)
+		h.rotateClusterReceipt(ctx, observed.adoptedReceipt, rotation, verify, &v.diagnostics)
+		if !v.diagnostics.HasError() {
+			recordClusterOwnership(ctx, &resp.State, resp.Private, rotation.Receipt, &v.diagnostics)
+			return v
+		}
+	}
+	v.clear, v.state = true, ""
+	v.diagnostics = v.diagnostics.Errors()
+	if !v.diagnostics.HasError() {
+		v.diagnostics.AddError("Could not protect the claimed cluster before returning",
+			"The create receipt couldn't be transferred while the cluster was unsettled. No new state row was recorded, "+
+				"and the original state copy is unchanged. Retry the same create after the cluster settles.")
+	}
+	return v
+}
+
+func stoppedClusterCreateVerdict(observed *clusterCreateObservation, err error, keep, token bool) createVerdict {
+	created := observed.createdHere || !token
+	prior := createRecord{UID: observed.uid, Execution: observed.firstExecution}
+	event := stoppedCreateWait{err: err, latest: observed.latest, sawActive: observed.sawActive}
+	advanced := advance(createEvidence(prior), event)
+	return initialCreateVerdict(event, advanced, keep, token, created, observed.state)
 }
 
 func (r *createRecord) saveClusterCreate(ctx context.Context, observed *clusterCreateObservation, keep bool, resp *resource.CreateResponse) {
@@ -170,138 +229,10 @@ func (r *createRecord) saveClusterCreate(ctx context.Context, observed *clusterC
 		return
 	}
 	r.UID, r.TokenSent = observed.uid, observed.durableToken
-	if !r.CompletedAt.IsZero() || keep && observed.createdHere {
+	if !r.CompletedAt.IsZero() || keep && observed.createdHere && !observed.createSucceeded {
 		r.Execution = observed.firstExecution
 	}
 	resp.Diagnostics.Append(resp.State.SetAttribute(ctx, path.Root("uid"), types.StringValue(observed.uid))...)
 	resp.Diagnostics.Append(recordUID(ctx, resp.Private, observed.uid)...)
 	resp.Diagnostics.Append(r.save(ctx, resp.Private)...)
-}
-
-func (o *clusterCreateObservation) read(h heldCluster) stateRead[cluster.Observation] {
-	return func(ctx context.Context) (*cluster.Observation, *http.Response, []byte, error) {
-		poll := h
-		poll.uid = o.uid
-		a := poll.get(ctx)
-		if a.kind == clusterUnbound && o.token != "" && (a.uid == "" || !o.proves(*a.cluster)) {
-			return nil, a.response, a.raw, a.identityError(ctx, "poll")
-		}
-		if a.accepted() {
-			o.seeObservation(*a.cluster)
-		}
-		return a.pollResult(ctx, "poll")
-	}
-}
-
-func (r *clusterResource) clusterCreateReadback(ctx context.Context, h heldCluster, plan clusterModel, prior createEvidence, intent createReadbackIntent) (clusterModel, createVerdict) {
-	answer := h.get(ctx)
-	m, found, ds := r.projectAnswer(ctx, h.target, answer, plan, "readback", "read the cluster", !intent.adopt)
-	if found && !ds.HasError() {
-		users, reported, d := r.readSSHAccess(ctx, h.target, h.id, m.SSHAccess)
-		ds.Append(d...)
-		if reported && (!noSSHUsers(users) || noSSHUsers(m.SSHAccess)) {
-			m.SSHAccess = users
-		}
-		m.SSHAccess = sshAccessWithoutUnknownCredentials(ctx, m.SSHAccess, &ds)
-	}
-	event := confirmedCreateReadback{now: answer.snapshot(), tokenMatched: true}
-	advanced := advance(prior, event)
-	intent.state = cmp.Or(m.State.ValueString(), intent.state)
-	return m, readbackVerdict(h.id, intent, m.failed, answer.response, ds, event, advanced)
-}
-
-func reportClusterIdentityError(ctx context.Context, err error, diags *diag.Diagnostics) bool {
-	var identity *clusterIdentityError
-	if !errors.As(err, &identity) {
-		return false
-	}
-	addClusterIdentityError(ctx, diags)
-	return true
-}
-
-func (u *clusterUpdate) finishPending(ctx context.Context) (resumed resumable[clusterModel], done bool) {
-	r, plan, resp := u.r, u.plan, u.resp
-	failureWatch := u.failureWatch()
-	classified := false
-	resumed = resumable[clusterModel]{
-		kind: nameCluster, resourceName: ResourceName(clusterResourceSuffix),
-		timeout: plan.Timeouts.Create, fallback: clusterStates.timeout(r.meta.Wait),
-		wait: func(ctx context.Context) error {
-			return u.waitForCreateRecovery(ctx, failureWatch)
-		},
-		read:           u.resumeRead,
-		errorState:     u.resumeErrorState,
-		waitsOutFailed: clusterWaitsOutFailed(plan.OnFailed.ValueString() != failedKept),
-		identityError:  reportClusterIdentityError,
-		resumeUnknown:  u.unconfirmed && u.state.State.IsNull(),
-		replace:        failedAdvice(u.record.recoversUnattended(plan.OnCreateTimeout)),
-		reportWait: func(err error) bool {
-			event := stoppedCreateWait{err: err, latest: failureWatch.latest, sawActive: failureWatch.sawActive}
-			advanced := advance(createEvidence(u.record), event)
-			classified = u.record.pending() && advanced.finding == createProvenFailed
-			u.record = advanced.record
-			v := resumedFailureVerdict(event, advanced, classified, writtenSoFar(ctx), r.meta.Wait.ProvisionalFailureWindow)
-			resp.Diagnostics.Append(v.diagnostics...)
-			return len(v.diagnostics) != 0
-		},
-	}
-
-	if u.unconfirmed || u.record.pending() && u.state.State.ValueString() == failedState {
-		resumed.finish(ctx, *u.req, resp)
-		if resp.Diagnostics.HasError() || onlyResume(u.req.Plan.Raw, u.req.State.Raw) {
-			return resumed, true
-		}
-		if classified {
-			resumed.waitsOutFailed = nil
-		}
-		u.recordObserved(ctx)
-		if !u.confirm(ctx) {
-			return resumed, true
-		}
-	}
-	return resumed, resumed.resume(ctx, *u.req, resp)
-}
-
-func (u *clusterUpdate) waitForCreateRecovery(ctx context.Context, watch *clusterCreateObservation) error {
-	what := "the cluster to finish creating"
-	if u.state.State.ValueString() == failedState {
-		what = "the cluster to come back from `failed`"
-	}
-	err := u.r.waitForCluster(ctx, u.h, what, watch.read(u.h))
-	var failed failedClusterWait
-	if u.plan.OnCreateTimeout.ValueString() == createTimeoutKeeps && u.h.uid != "" &&
-		errors.As(err, &failed) && failed.reason == string(k0rdent.StateReasonCANCELLED) &&
-		onlyResume(u.req.Plan.Raw, u.req.State.Raw) {
-		u.resp.Diagnostics.AddWarning("The cluster create was cancelled", waitErrorDetail(err)+
-			"\n\nThe cluster stays in state. The next plan keeps it as cancelled."+createFailurePostcondition)
-		return nil
-	}
-	return err
-}
-
-func (u *clusterUpdate) failureWatch() *clusterCreateObservation {
-	watch := &clusterCreateObservation{uid: u.h.uid, createdHere: true}
-	if u.record.pending() {
-		watch.firstExecution = u.record.Execution
-	}
-	return watch
-}
-
-func (u *clusterUpdate) resumeRead(ctx context.Context) (clusterModel, bool, diag.Diagnostics) {
-	a := u.h.get(ctx)
-	got, readback, diags := u.r.projectAnswer(ctx, u.h.target, a, u.observed, "readback", "read the cluster", true)
-	if a.kind == clusterSame && got.State.IsNull() {
-		diags.AddError("Could not confirm the resumed cluster is ready",
-			"The cluster read returned no lifecycle state. Nothing was written. Plan again to retry readiness.")
-	}
-	if readback && !diags.HasError() {
-		u.observed = got
-	}
-	return got, readback, diags
-}
-
-func (u *clusterUpdate) resumeErrorState(ctx context.Context, st *tfsdk.State) diag.Diagnostics {
-	var diags diag.Diagnostics
-	diags.Append(st.Set(ctx, clusterUpdateResult(u.plan, u.observed))...)
-	return diags
 }

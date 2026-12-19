@@ -5,8 +5,10 @@ import (
 	"errors"
 	"fmt"
 	"strconv"
+	"time"
 
 	"github.com/hashicorp/terraform-plugin-framework-timeouts/ephemeral/timeouts"
+	"github.com/hashicorp/terraform-plugin-framework/diag"
 	"github.com/hashicorp/terraform-plugin-framework/ephemeral"
 	"github.com/hashicorp/terraform-plugin-framework/ephemeral/schema"
 	"github.com/hashicorp/terraform-plugin-framework/schema/validator"
@@ -48,7 +50,8 @@ func (e *clusterKubeconfigEphemeral) Metadata(_ context.Context, _ ephemeral.Met
 
 func (e *clusterKubeconfigEphemeral) Schema(ctx context.Context, _ ephemeral.SchemaRequest, resp *ephemeral.SchemaResponse) {
 	resp.Schema = schema.Schema{
-		MarkdownDescription: "A kubeconfig for a cluster, fetched for the length of the run and never written to state.\n\nFor " +
+		MarkdownDescription: "A kubeconfig for a cluster, fetched for the length of the run and never written to state.\n\n" +
+			"For " +
 			"a cluster created in the same apply, pass `cluster_id = <cluster>.state != null ? <cluster>.id " +
 			": null`. Terraform opens an ephemeral resource at plan time when its arguments are known, even " +
 			"with `depends_on`. The cluster's `id` comes from configuration. A plain `.id` reference can " +
@@ -158,6 +161,7 @@ func (e *clusterKubeconfigEphemeral) Schema(ctx context.Context, _ ephemeral.Sch
 				Computed: true,
 				MarkdownDescription: "The cluster's CA certificate, PEM-encoded and ready for the " +
 					"`cluster_ca_certificate` of the kubernetes and helm providers, with no `base64decode`. " +
+					"Only PEM CERTIFICATE blocks that parse as X.509 are kept. A nonempty bundle without one is an error. " +
 					"Null when the kubeconfig carries no CA, and then those providers trust the system roots. " +
 					"Null too whenever `host` is. With `relay`, the certificate authority made for the relay.",
 			},
@@ -184,7 +188,7 @@ func (e *clusterKubeconfigEphemeral) Schema(ctx context.Context, _ ephemeral.Sch
 			},
 		},
 	}
-	documentEphemeralSchema(&resp.Schema)
+	documentEphemeralSchema(&resp.Schema, &resp.Diagnostics)
 }
 
 func (e *clusterKubeconfigEphemeral) Configure(_ context.Context, req ephemeral.ConfigureRequest, resp *ephemeral.ConfigureResponse) {
@@ -203,11 +207,13 @@ func (e *clusterKubeconfigEphemeral) Open(ctx context.Context, req ephemeral.Ope
 	}
 	clusterID := data.ClusterID.ValueString()
 
-	ctx, cancel := withTimeout(ctx, data.Timeouts.Open, e.meta.Wait.Timeout, &resp.Diagnostics)
-	defer cancel()
+	fetchTimeout := configuredTimeout(ctx, data.Timeouts.Open, e.meta.Wait.Timeout, &resp.Diagnostics)
 	if resp.Diagnostics.HasError() {
 		return
 	}
+
+	ctx, cancel := context.WithTimeout(ctx, fetchTimeout)
+	defer cancel()
 
 	raw, diags := downloadKubeconfig(ctx, e.meta, target, clusterID)
 	resp.Diagnostics.Append(diags...)
@@ -220,43 +226,54 @@ func (e *clusterKubeconfigEphemeral) Open(ctx context.Context, req ephemeral.Ope
 	for _, w := range warnings {
 		resp.Diagnostics.AddWarning("The kubeconfig's connection is incomplete", redactDiagnosticText(w))
 	}
-	data.Host = emptyAsNull(conn.Host)
-	data.ClusterCACertificate = emptyAsNull(conn.ClusterCACertificate)
-	data.Token = emptyAsNull(conn.Token)
-	data.ClientCertificate = emptyAsNull(conn.ClientCertificate)
-	data.ClientKey = emptyAsNull(conn.ClientKey)
+	data.Host = textOrNull(&conn.Host)
+	data.ClusterCACertificate = textOrNull(&conn.ClusterCACertificate)
+	data.Token = textOrNull(&conn.Token)
+	data.ClientCertificate = textOrNull(&conn.ClientCertificate)
+	data.ClientKey = textOrNull(&conn.ClientKey)
 
+	var relayID string
 	if data.Relay.ValueBool() {
-		// Terraform calls Close only after a successful open.
-		if id := e.openRelay(ctx, &data, conn, names, target, clusterID, resp); id != "" {
-			defer func() {
-				if resp.Diagnostics.HasError() {
-					e.closeRelay(id)
-				}
-			}()
-		}
-		if resp.Diagnostics.HasError() {
-			return
+		relay, relayDiags := e.openRelay(ctx, conn, target, clusterID, fetchTimeout)
+		resp.Diagnostics.Append(relayDiags...)
+		if relay != nil {
+			relayID = e.recordRelay(ctx, relay, names, &data, resp)
 		}
 	}
+	// Terraform calls Close only after a successful open.
+	if relayID != "" {
+		defer func() {
+			if resp.Diagnostics.HasError() {
+				relayRegistryFor(ctx, e.meta).close(relayID)
+			}
+		}()
+	}
+	if resp.Diagnostics.HasError() {
+		return
+	}
 
+	ca, caErr := clusterCAValue(data.ClusterCACertificate.ValueString())
+	if caErr != nil {
+		resp.Diagnostics.AddError("Invalid cluster CA certificate", caErr.Error())
+		return
+	}
+	data.ClusterCACertificate = ca
 	resp.Diagnostics.Append(resp.Result.Set(ctx, &data)...)
 }
 
 const relayPrivateKey = "relay"
 
-func (e *clusterKubeconfigEphemeral) openRelay(ctx context.Context, data *clusterKubeconfigEphemeralModel,
-	conn kubeconfigConnection, names kubeconfigNames, target clusterTarget, clusterID string, resp *ephemeral.OpenResponse) string {
+func (e *clusterKubeconfigEphemeral) openRelay(ctx context.Context, conn kubeconfigConnection, target clusterTarget, clusterID string, fetchTimeout time.Duration) (*kubeconfigRelay, diag.Diagnostics) {
+	var startupDiags diag.Diagnostics
 	switch {
 	case conn.Host == "":
-		return ""
+		return nil, startupDiags
 	case conn.Token == "":
-		resp.Diagnostics.AddWarning("The kubeconfig is not relayed",
+		startupDiags.AddWarning("The kubeconfig is not relayed",
 			fmt.Sprintf("The kubeconfig of cluster %q uses a client certificate and no token, so the "+
 				"relay has nothing to renew. The result connects to the cluster directly.", clusterID))
-		return ""
+		return nil, startupDiags
 	}
-
 	meta := e.meta
 	fetch := func(ctx context.Context) (kubeconfigConnection, error) {
 		raw, diags := downloadKubeconfig(ctx, meta, target, clusterID)
@@ -264,7 +281,7 @@ func (e *clusterKubeconfigEphemeral) openRelay(ctx context.Context, data *cluste
 			d := diags.Errors()[0]
 			return kubeconfigConnection{}, fmt.Errorf("%s: %s", d.Summary(), d.Detail())
 		}
-		next, warnings, _ := parseKubeconfigDetails(raw, false)
+		next, warnings, _ := parseKubeconfigDetails(raw, true)
 		if next.Token == "" {
 			why := "The new kubeconfig carries no token."
 			if len(warnings) > 0 {
@@ -274,22 +291,16 @@ func (e *clusterKubeconfigEphemeral) openRelay(ctx context.Context, data *cluste
 		}
 		return next, nil
 	}
-	fetchTimeout, diags := data.Timeouts.Open(ctx, meta.Wait.Timeout)
-	resp.Diagnostics.Append(diags...)
-	if resp.Diagnostics.HasError() {
-		return ""
-	}
-	if fetchTimeout <= 0 {
-		fetchTimeout = meta.Wait.Timeout
-	}
-
-	relay, err := startKubeconfigRelay(ctx, conn, fetch, fetchTimeout)
+	relay, err := startKubeconfigRelayAt(ctx, conn, fetch, fetchTimeout, time.Now)
 	if err != nil {
-		resp.Diagnostics.AddError(msgKubeconfigRelayStartFailed,
+		startupDiags.AddError(msgKubeconfigRelayStartFailed,
 			fmt.Sprintf("The relay for cluster %q didn't start: %s. Set `relay = false` to connect "+
 				"directly.", clusterID, redactDiagnosticText(err.Error())))
-		return ""
 	}
+	return relay, startupDiags
+}
+
+func (e *clusterKubeconfigEphemeral) recordRelay(ctx context.Context, relay *kubeconfigRelay, names kubeconfigNames, data *clusterKubeconfigEphemeralModel, resp *ephemeral.OpenResponse) string {
 	raw, err := relayKubeconfig(names, relay.host, relay.caPEM, relay.secret)
 	if err != nil {
 		relay.close()
@@ -297,7 +308,7 @@ func (e *clusterKubeconfigEphemeral) openRelay(ctx context.Context, data *cluste
 			"The kubeconfig for the relay could not be written: "+err.Error())
 		return ""
 	}
-	id, err := relaysOf(meta).add(relay)
+	id, err := relayRegistryFor(ctx, e.meta).add(ctx, relay)
 	if err != nil {
 		relay.close()
 		resp.Diagnostics.AddError(msgKubeconfigRelayStartFailed, err.Error())
@@ -324,13 +335,14 @@ func (e *clusterKubeconfigEphemeral) Close(ctx context.Context, req ephemeral.Cl
 	if err != nil {
 		return
 	}
-	e.closeRelay(id)
+	relayRegistryFor(ctx, e.meta).close(id)
 }
 
-func (e *clusterKubeconfigEphemeral) closeRelay(id string) {
-	if relay := relaysOf(e.meta).remove(id); relay != nil {
-		relay.close()
+func relayRegistryFor(ctx context.Context, meta *Meta) *relayRegistry {
+	if registry, ok := ctx.Value(relayRegistryKey{}).(*relayRegistry); ok {
+		return registry
 	}
+	return relaysOf(meta)
 }
 
 func relaysOf(m *Meta) *relayRegistry { return &m.caches.relays }

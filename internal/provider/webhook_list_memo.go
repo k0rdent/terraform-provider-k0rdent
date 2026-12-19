@@ -8,6 +8,7 @@ import (
 
 	"github.com/hashicorp/terraform-plugin-framework/diag"
 
+	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent"
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent/behavior"
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent/webhook"
 )
@@ -31,29 +32,42 @@ func (m *webhookListMemo) clock() time.Time {
 }
 
 func (m *webhookListMemo) list(ctx context.Context, meta *Meta) (webhook.Subscriptions, diag.Diagnostics) {
-	m.mu.Lock()
-	if m.held && m.clock().Sub(m.at) < webhookListFresh {
-		rows := slices.Clone(m.rows)
-		m.mu.Unlock()
-		return rows, nil
-	}
-	if f := m.flight; f != nil {
+	for {
+		m.mu.Lock()
+		if m.held && m.clock().Sub(m.at) < webhookListFresh {
+			rows := slices.Clone(m.rows)
+			m.mu.Unlock()
+			return rows, nil
+		}
+		f := m.flight
+		if f == nil {
+			return m.fetch(ctx, meta)
+		}
 		m.mu.Unlock()
 		select {
 		case <-f.done:
-			return slices.Clone(f.rows), f.diags
+			// Another lookup's cancellation or deadline doesn't answer this one.
+			if !f.private {
+				return slices.Clone(f.rows), f.diags
+			}
 		case <-ctx.Done():
 			var diags diag.Diagnostics
 			diags.AddError("Stopped waiting for the webhook subscription list", ctx.Err().Error())
 			return nil, diags
 		}
 	}
+}
+
+// fetch lists for every lookup that joins it. The caller holds m.mu, and fetch releases it.
+func (m *webhookListMemo) fetch(ctx context.Context, meta *Meta) (webhook.Subscriptions, diag.Diagnostics) {
 	f := &webhookListFlight{done: make(chan struct{})}
 	m.flight = f
 	writes := m.writes
 	m.mu.Unlock()
 
-	f.rows, f.diags = listWebhookSubscriptions(ctx, meta)
+	listCtx, stopped := k0rdent.WithDeadlineStop(ctx)
+	f.rows, f.diags = listWebhookSubscriptions(listCtx, meta)
+	f.private = f.diags.HasError() && (ctx.Err() != nil || stopped())
 
 	m.mu.Lock()
 	if m.flight == f {
@@ -92,8 +106,13 @@ func (m *Meta) webhookScope() webhookScope {
 	return scope
 }
 
-// An omitted list could make refresh drop every subscription.
 func listWebhookSubscriptions(ctx context.Context, meta *Meta) (webhook.Subscriptions, diag.Diagnostics) {
+	rows, diags := readWebhookSubscriptions(ctx, meta)
+	return rows.Identified(), diags
+}
+
+// An omitted list could make refresh drop every subscription.
+func readWebhookSubscriptions(ctx context.Context, meta *Meta) (webhook.Subscriptions, diag.Diagnostics) {
 	var diags diag.Diagnostics
 	got, resp, body, err := sdkResult(meta.webhookScope().Client.ListWebhookSubscriptions(ctx))
 	if err != nil || got == nil {
@@ -105,5 +124,5 @@ func listWebhookSubscriptions(ctx context.Context, meta *Meta) (webhook.Subscrip
 			fmt.Sprintf("listWebhookSubscriptions answered %d without `subscriptions`.", resp.StatusCode))
 		return nil, diags
 	}
-	return got.Subscriptions.Identified(), diags
+	return got.Subscriptions, diags
 }

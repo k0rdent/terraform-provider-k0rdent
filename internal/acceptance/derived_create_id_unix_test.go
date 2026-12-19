@@ -1,0 +1,392 @@
+//go:build unix
+
+package acceptance
+
+import (
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"os"
+	"regexp"
+	"slices"
+	"strings"
+	"testing"
+
+	"github.com/hashicorp/hcl/v2/hclwrite"
+
+	"github.com/k0rdent/terraform-provider-k0rdent/internal/provider"
+)
+
+const generatedWebhooks = "/v1/regions/global/notifications/webhooks"
+
+var (
+	generatedProjectPath     = "/v1/regions/" + accRegion + "/projects/"
+	generatedCreateIDPattern = regexp.MustCompile(`^tf-[0-9a-f]{16}$`)
+)
+
+type generatedCreateCase struct {
+	name, resource, collection, fields string
+	parent, parentID                   string
+	adoptsExisting, edit               bool
+}
+
+func generatedCreateCases() []generatedCreateCase {
+	scope := generatedProjectPath + accProject
+	networks := scope + "/networking/networks"
+	const subnetNetwork = "acc-derived-subnet-network"
+	const peeringOwner = "acc-derived-peering-owner"
+	return []generatedCreateCase{
+		{name: "network", resource: networkType, collection: networks, fields: generatedNetworkFabric, adoptsExisting: true, edit: true},
+		{name: "subnet", resource: subnetType, collection: networks + "/" + subnetNetwork + "/subnets",
+			parent: evpnConfig(subnetNetwork, subnetNetwork), parentID: networks + "/" + subnetNetwork,
+			fields: fmt.Sprintf(`  network = %s.test.id
+  address_pool = %q
+  prefix_length = 24
+`, networkType, "/v1/regions/"+accRegion+"/networking/address-pools/"+accAddressPool)},
+		{name: "security-group", resource: securityGroupType, collection: scope + "/networking/security-groups", adoptsExisting: true, edit: true,
+			fields: `  ingress {
+    name = "allow-ssh"
+    action = "permit"
+    protocol = "tcp"
+    source_prefix = "203.0.113.0/24"
+    destination_prefix = "0.0.0.0/0"
+    destination_port_range = "22"
+  }
+`},
+		{name: "file-store", resource: fileStoreType, collection: scope + "/storage/file-stores", edit: true,
+			fields: "  share_type = \"general\"\n  capacity_gib = 1024\n"},
+		{name: "vpc-peering", resource: peeringType, collection: scope + "/networking/vpcs/vpc-" + peeringOwner + "/peerings",
+			parent: clusterConfig(peeringOwner, 1), parentID: peeringOwner,
+			fields: fmt.Sprintf("  vpc = %q\n  remote_vpc = %q\n  depends_on = [%s.test]\n", "vpc-"+peeringOwner,
+				generatedProjectPath+"other/networking/vpcs/vpc-inference", clusterType)},
+		{name: "project", resource: projectType, collection: "/v1/regions/global/organizations/" + accOrg + "/projects",
+			fields: fmt.Sprintf("  organization_id = %q\n", accOrg), edit: true},
+	}
+}
+
+const generatedNetworkFabric = `  evpn = {
+    service_type = "l3vpn"
+    vlan_id = "auto"
+  }
+`
+
+func generatedCreateConfig(resourceType, display, fields string, token bool) string {
+	variable, input := "", ""
+	if token {
+		variable, input = claimTokenVariable, claimTokenInput
+	}
+	config := variable + fmt.Sprintf("resource %q \"test\" {\n  display_name = %q\n%s%s}\n", resourceType, display, input, fields)
+	return string(hclwrite.Format([]byte(config)))
+}
+
+func TestAccGeneratedCreate_ReusesTheFirstIDAfterRunnerLoss(t *testing.T) {
+	fakeOnly(t, "it kills Terraform after the fake admits a create")
+	t.Parallel()
+	for _, tc := range generatedCreateCases() {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			checkGeneratedCreateRetry(t, tc)
+		})
+	}
+}
+
+func checkGeneratedCreateRetry(t *testing.T, tc generatedCreateCase) {
+	t.Helper()
+	c := newCLIRun(t)
+	if tc.parent != "" {
+		c.write(tc.parent)
+		c.must("apply", "-auto-approve")
+		t.Cleanup(func() {
+			if tc.resource == peeringType {
+				cancelAndRemoveFromFake(t, tc.parentID)
+			} else {
+				removeGeneratedCreateFixture(t, tc.parentID)
+			}
+		})
+	}
+	marker := "acc-derived-create-" + tc.name
+	c.addEnv("TF_VAR_create_token", marker)
+	recorder, admitted := recordGeneratedCreates(t, c, tc.collection)
+	c.write(tc.parent + generatedCreateConfig(tc.resource, marker, tc.fields, true))
+	c.must("plan")
+	id := killGeneratedCreate(t, c, recorder, admitted, tc.collection)
+	t.Cleanup(func() { removeGeneratedCreateFixture(t, tc.collection+"/"+id) })
+	address := tc.resource + ".test"
+	if tc.parent == "" {
+		requireNoManagedState(t, c)
+	} else if out := c.must("state", "list"); slices.Contains(strings.Fields(out), address) {
+		t.Fatalf("the interrupted apply saved the child before recovery:\n%s", out)
+	}
+	requireGeneratedCreatePosts(t, recorder, tc.collection, http.StatusCreated)
+	assertGeneratedObjects(t, tc.collection, marker, []string{id})
+
+	display := marker
+	if tc.adoptsExisting && tc.edit {
+		display += "-edited"
+		c.write(tc.parent + generatedCreateConfig(tc.resource, display, tc.fields, true))
+	}
+	mustSay(t, "plan to recover the interrupted create", c.must("plan", "-no-color"),
+		"An object already exists at the derived ID", "interrupted create")
+	if tc.adoptsExisting {
+		c.must("apply", "-auto-approve")
+	} else {
+		out, code := c.runCode("apply", "-auto-approve", "-no-color")
+		if code != 1 {
+			t.Fatalf("the interrupted create retry exited %d, want import advice and no state:\n%s", code, out)
+		}
+		importID := tc.generatedImportID(id)
+		mustSay(t, "retry requiring import", out, "already exists", "terraform import <address> "+importID)
+		if tc.parent == "" {
+			requireNoManagedState(t, c)
+		} else if state := c.must("state", "list"); slices.Contains(strings.Fields(state), address) {
+			t.Fatalf("the refused retry saved the child:\n%s", state)
+		}
+		c.must("import", address, importID)
+	}
+	requireGeneratedCreatePosts(t, recorder, tc.collection, http.StatusCreated)
+	assertGeneratedObjects(t, tc.collection, marker, []string{id})
+	assertClaimedNetworkMetadata(t, tc.collection+"/"+id, "displayName", display)
+	out := c.must("state", "show", address)
+	mustSay(t, "recovered state", out, `id = "`+id+`"`)
+	c.must("plan", "-detailed-exitcode")
+	c.must("destroy", "-auto-approve")
+}
+
+func (tc generatedCreateCase) generatedImportID(id string) string {
+	switch tc.resource {
+	case projectType:
+		return accOrg + "/" + id
+	case subnetType, peeringType:
+		path := strings.Split(tc.collection, "/")
+		return accRegion + "/" + accProject + "/" + path[len(path)-2] + "/" + id
+	default:
+		return accRegion + "/" + accProject + "/" + id
+	}
+}
+
+func TestAccGeneratedCreate_TheSameTokenCreatesAnObjectInEachProject(t *testing.T) {
+	fakeOnly(t, "it compares objects in two projects in the fake")
+	t.Parallel()
+	var ids []string
+	for _, project := range []string{accProject, "example"} {
+		c := newCLIRun(t)
+		c.addEnv("TF_VAR_create_token", "acc-derived-across-projects")
+		collection := generatedProjectPath + project + "/networking/networks"
+		recorder, admitted := recordGeneratedCreates(t, c, collection)
+		c.write(generatedCreateConfig(networkType, "acc-derived-scope-"+project,
+			fmt.Sprintf("  project = %q\n", project)+generatedNetworkFabric, true))
+		c.must("apply", "-auto-approve")
+		requireGeneratedCreatePosts(t, recorder, collection, http.StatusCreated)
+		id := admitted.id(t)
+		assertGeneratedObjects(t, collection, "acc-derived-scope-"+project, []string{id})
+		c.must("plan", "-detailed-exitcode")
+		ids = append(ids, id)
+	}
+	if ids[0] == ids[1] {
+		t.Errorf("both projects got the same generated ID %q", ids[0])
+	}
+}
+
+func TestAccGeneratedCreate_RefusesAnObjectWhoseTagTokenDiffers(t *testing.T) {
+	fakeOnly(t, "it changes the existing network's create token through the fake")
+	t.Parallel()
+	c := newCLIRun(t)
+	const marker = "acc-derived-tag-mismatch"
+	c.addEnv("TF_VAR_create_token", marker)
+	collection := generatedProjectPath + accProject + "/networking/networks"
+	recorder, admitted := recordGeneratedCreates(t, c, collection)
+	c.write(generatedCreateConfig(networkType, marker, generatedNetworkFabric, true))
+	c.must("plan")
+	id := killGeneratedCreate(t, c, recorder, admitted, collection)
+	requireNoManagedState(t, c)
+	awaitFakeState(t, collection+"/"+id, "active")
+	if err := patchFake(collection+"/"+id, fmt.Sprintf(`{"tags":{%q:"another-create"}}`, createTokenKey)); err != nil {
+		t.Fatal(err)
+	}
+	out, code := c.runCode("apply", "-auto-approve")
+	if code != 1 {
+		t.Fatalf("retry with a different platform token exited %d, want 1:\n%s", code, out)
+	}
+	mustSay(t, "create with a different platform token", out, "terraform import <address> "+accRegion+"/"+accProject+"/"+id)
+	requireNoManagedState(t, c)
+	requireGeneratedCreatePosts(t, recorder, collection, http.StatusCreated)
+	assertGeneratedObjects(t, collection, marker, []string{id})
+}
+
+func TestAccGeneratedCreate_WarnsBeforeARandomIDCanBeDuplicated(t *testing.T) {
+	fakeOnly(t, "it demonstrates the retry behavior without a token")
+	t.Parallel()
+	c := newCLIRun(t)
+	const marker = "acc-generated-warning"
+	collection := generatedProjectPath + accProject + "/networking/networks"
+	recorder, admitted := recordGeneratedCreates(t, c, collection)
+	c.write(generatedCreateConfig(networkType, marker, generatedNetworkFabric, false))
+	out := c.must("plan")
+	first := killGeneratedCreate(t, c, recorder, admitted, collection)
+	requireNoManagedState(t, c)
+	awaitFakeState(t, collection+"/"+first, "active")
+	c.must("apply", "-auto-approve")
+	second := admitted.idAt(t, 1)
+	requireGeneratedCreatePosts(t, recorder, collection, http.StatusCreated, http.StatusCreated)
+	if first == second {
+		t.Fatal("a random create retry unexpectedly kept the first ID")
+	}
+	assertGeneratedObjects(t, collection, marker, []string{first, second})
+	mustSay(t, "plan without a token or ID", out, "a second object", "Set `id` or `create_token`")
+}
+
+func TestAccGeneratedCreate_RefusesAnIdenticalWebhookBeforePOST(t *testing.T) {
+	fakeOnly(t, "it seeds the webhook already present after a lost apply")
+	t.Parallel()
+	c := newCLIRun(t)
+	const name = "acc-generated-webhook-twin"
+	const ready = "io.k0rdent.cluster.ready.v1"
+	const deleted = "io.k0rdent.cluster.deleted.v1"
+	url := webhookURL(name)
+	status, body := sendFake(t, http.MethodPost, generatedWebhooks,
+		fmt.Sprintf(`{"url":%q,"event_types":[%q,%q]}`, url, deleted, ready))
+	if status != http.StatusCreated {
+		t.Fatalf("seed webhook: HTTP %d", status)
+	}
+	var existing struct{ ID string }
+	if err := json.Unmarshal(body, &existing); err != nil || existing.ID == "" {
+		t.Fatalf("decode seeded webhook ID: %v", err)
+	}
+	t.Cleanup(func() { removeGeneratedCreateFixture(t, generatedWebhooks+"/"+existing.ID) })
+	recorder, _ := recordGeneratedCreates(t, c, generatedWebhooks)
+	c.write(webhookConfigFixedSecret(url, []string{ready, deleted}, name))
+	out, code := c.runCode("apply", "-auto-approve")
+	if code != 1 {
+		t.Fatalf("apply with an identical webhook exited %d, want 1:\n%s", code, out)
+	}
+	mustSay(t, "apply with an identical webhook", out, existing.ID, "If the matching subscription is outside Terraform state",
+		"terraform import <address> <subscription-id>", "change `url` or `event_types`")
+	requireNoManagedState(t, c)
+	requireGeneratedCreatePosts(t, recorder, generatedWebhooks)
+}
+
+func TestAccGeneratedCreate_KeepsAnExistingRandomID(t *testing.T) {
+	fakeOnly(t, "it checks an existing token-free ID in state")
+	t.Parallel()
+	const marker = "acc-derived-upgrade-random"
+	c := newCLIRun(t)
+	collection := generatedProjectPath + accProject + "/networking/networks"
+	recorder, admitted := recordGeneratedCreates(t, c, collection)
+	c.write(generatedCreateConfig(networkType, marker, generatedNetworkFabric, false))
+	if previous := os.Getenv("TF_ACC_R6_PREVIOUS_PROVIDER_DIR"); previous != "" {
+		writeFile(t, c.rc, devOverridesRC(t, previous))
+	}
+	c.must("apply", "-auto-approve")
+	id := admitted.id(t)
+	writeFile(t, c.rc, devOverridesRC(t, builtProvider(t)))
+	c.must("plan", "-detailed-exitcode")
+
+	c.addEnv("TF_VAR_create_token", marker)
+	c.write(generatedCreateConfig(networkType, marker, generatedNetworkFabric, true))
+	c.must("plan", "-detailed-exitcode")
+	out := c.must("state", "show", networkAddr)
+	mustSay(t, "state with an added token", out, `id = "`+id+`"`)
+	requireGeneratedCreatePosts(t, recorder, collection, http.StatusCreated)
+	assertGeneratedObjects(t, collection, marker, []string{id})
+}
+
+// generatedCreates observes only creates from this CLI. Other acceptance
+// cases can use the same fake collection without affecting its assertions.
+type generatedCreates struct {
+	recorder *pipelineRecorder
+	ids      []string
+}
+
+func recordGeneratedCreates(t *testing.T, c *cliRun, collection string) (*pipelineRecorder, *generatedCreates) {
+	t.Helper()
+	recorder := newPipelineRecorder(t, endpoint)
+	admitted := &generatedCreates{recorder: recorder}
+	c.addEnv(provider.EnvVar("ENDPOINT"), recorder.endpoint)
+	recorder.setResponseEdit(func(resp *http.Response) error {
+		if !pipelineResponseIs(resp, http.MethodPost, collection, http.StatusCreated) {
+			return nil
+		}
+		return editPipelineResponseBody(resp, func(body map[string]any) {
+			if id, ok := body["id"].(string); ok {
+				admitted.ids = append(admitted.ids, id)
+			}
+		})
+	})
+	t.Cleanup(func() {
+		admitted.recorder.mu.Lock()
+		ids := slices.Clone(admitted.ids)
+		admitted.recorder.mu.Unlock()
+		for _, id := range ids {
+			removeGeneratedCreateFixture(t, collection+"/"+id)
+		}
+	})
+	return recorder, admitted
+}
+
+func (a *generatedCreates) id(t *testing.T) string {
+	t.Helper()
+	return a.idAt(t, 0)
+}
+
+func (a *generatedCreates) idAt(t *testing.T, index int) string {
+	t.Helper()
+	a.recorder.mu.Lock()
+	defer a.recorder.mu.Unlock()
+	if index >= len(a.ids) || !generatedCreateIDPattern.MatchString(a.ids[index]) {
+		t.Fatalf("accepted creates produced IDs %v, want a generated ID at index %d", a.ids, index)
+	}
+	return a.ids[index]
+}
+
+func killGeneratedCreate(t *testing.T, c *cliRun, recorder *pipelineRecorder, admitted *generatedCreates, collection string) string {
+	t.Helper()
+	gate := recorder.holdAcceptedWrite(t, http.MethodPost, collection)
+	killClaimApply(t, c, gate.accepted, gate.release)
+	return admitted.id(t)
+}
+
+func requireGeneratedCreatePosts(t *testing.T, recorder *pipelineRecorder, collection string, want ...int) {
+	t.Helper()
+	var statuses []int
+	for _, row := range recorder.snapshot() {
+		if row.method == http.MethodPost && row.path == collection {
+			statuses = append(statuses, row.status)
+		}
+	}
+	if !slices.Equal(statuses, want) {
+		t.Fatalf("POSTs to %s answered %v, want %v", collection, statuses, want)
+	}
+}
+
+func assertGeneratedObjects(t *testing.T, collection, marker string, want []string) {
+	t.Helper()
+	status, body, err := readFakeStore(collection + "?limit=500")
+	if err != nil || status != http.StatusOK {
+		t.Fatalf("list fixture objects under %s: HTTP %d, %v", collection, status, err)
+	}
+	var page map[string]json.RawMessage
+	if err := json.Unmarshal(body, &page); err != nil {
+		t.Fatal(err)
+	}
+	var ids []string
+	for _, field := range page {
+		var rows []struct{ ID, DisplayName string }
+		if json.Unmarshal(field, &rows) != nil {
+			continue
+		}
+		for _, row := range rows {
+			if strings.HasPrefix(row.DisplayName, marker) {
+				ids = append(ids, row.ID)
+			}
+		}
+	}
+	slices.Sort(ids)
+	if !slices.Equal(ids, slices.Sorted(slices.Values(want))) {
+		t.Fatalf("fixture %q has objects %v, want %v", marker, ids, want)
+	}
+}
+
+func removeGeneratedCreateFixture(t *testing.T, api string) {
+	t.Helper()
+	deleteFakeFixture(t, api)
+}

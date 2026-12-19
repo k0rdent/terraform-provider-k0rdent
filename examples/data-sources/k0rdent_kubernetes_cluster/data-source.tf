@@ -38,8 +38,14 @@ check "cluster_is_up" {
   }
 }
 
-# The API server URL. For the CA certificate, use the ephemeral kubeconfig.
+# The API server URL and its PEM CA bundle. The bundle is null on hosted
+# control planes and until the platform reports one.
 output "api_endpoint" {
   description = "Kubernetes API address reported by the cluster."
   value       = data.k0rdent_kubernetes_cluster.training.api_endpoint
+}
+
+output "cluster_ca_certificate" {
+  description = "PEM certificate bundle for the cluster's API server."
+  value       = data.k0rdent_kubernetes_cluster.training.cluster_ca_certificate
 }

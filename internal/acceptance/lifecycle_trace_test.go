@@ -47,9 +47,11 @@ var updateLifecycle = flag.Bool("update-lifecycle", false, "rewrite the lifecycl
 
 // lifecycleTrace is one scenario in progress.
 type lifecycleTrace struct {
-	t    *testing.T
-	c    *cliRun
-	name string
+	t           *testing.T
+	c           *cliRun
+	name        string
+	step        int
+	configLabel string
 
 	mu       sync.Mutex
 	requests []string
@@ -177,6 +179,7 @@ func (tr *lifecycleTrace) note(format string, args ...any) {
 // config writes main.tf and names the configuration in the trace.
 func (tr *lifecycleTrace) config(label, hcl string) {
 	tr.c.write(hcl)
+	tr.configLabel = label
 	fmt.Fprintf(&tr.out, "\n== config %s\n", label)
 }
 
@@ -209,6 +212,7 @@ func (tr *lifecycleTrace) run(args ...string) int {
 
 func (tr *lifecycleTrace) runWith(started func(*exec.Cmd), args ...string) int {
 	tr.t.Helper()
+	tr.step++
 	full := []string{args[0], "-no-color"}
 	if jsonCommands[args[0]] {
 		full = append(full, "-json")
@@ -253,13 +257,16 @@ func (tr *lifecycleTrace) runWith(started func(*exec.Cmd), args ...string) int {
 		}
 	}
 	tr.writeState()
+	if code == 0 && args[0] == "apply" {
+		tr.checkRefreshOnly(args)
+	}
 	return code
 }
 
 // signalAfter waits for the proxy to record the request before signalling Terraform.
 func (tr *lifecycleTrace) signalAfter(prefix string, signal os.Signal) func(*exec.Cmd) {
 	return func(cmd *exec.Cmd) {
-		if testwait.Within(tr.t.Context(), time.Minute, 5*time.Millisecond, func() bool {
+		if testwait.Within(tr.t.Context(), time.Minute, 5*time.Millisecond, func(context.Context) bool {
 			tr.mu.Lock()
 			defer tr.mu.Unlock()
 			return slices.ContainsFunc(tr.requests, func(l string) bool { return strings.HasPrefix(l, prefix) })
@@ -336,8 +343,21 @@ func endsWithPartialClusterPoll(cluster, events string, rest []string) bool {
 		!strings.HasSuffix(events, "&limit=500 -> 200") {
 		return false
 	}
-	return len(rest) == 1 || len(rest) == 2 &&
-		rest[1] == request+"/runtime/events?limit=500&level=warn&level=error -> 200"
+	tail := rest[1:]
+	if len(tail) > 0 && tail[0] == request+"/runtime/events?limit=500&level=warn&level=error -> 200" {
+		tail = tail[1:]
+	}
+	// A create kept at its deadline then reads what a refresh would.
+	return !slices.ContainsFunc(tail, func(line string) bool { return !keptCreateLookup(line) })
+}
+
+// keptCreateLookup is a read a kept cluster create makes after its wait: the
+// bound ClusterType version, or the cluster's VPC.
+func keptCreateLookup(line string) bool {
+	request, ok := strings.CutSuffix(line, " -> 200")
+	return ok && strings.HasPrefix(request, "GET ") &&
+		(strings.Contains(request, "/compute/cluster-types/") && strings.Contains(request, "/versions/") ||
+			strings.Contains(request, "/networking/vpcs?"))
 }
 
 func lifecycleTimedOut(output string) bool {
@@ -346,9 +366,13 @@ func lifecycleTimedOut(output string) bool {
 			Type       string                  `json:"type"`
 			Diagnostic struct{ Detail string } `json:"diagnostic"`
 		}
-		if json.Unmarshal([]byte(line), &event) == nil && event.Type == "diagnostic" &&
-			(strings.HasPrefix(event.Diagnostic.Detail, "timed out waiting for the operation to settle: waited ") ||
-				strings.HasPrefix(event.Diagnostic.Detail, "The create timeout expired with the cluster ")) {
+		if json.Unmarshal([]byte(line), &event) != nil || event.Type != "diagnostic" {
+			continue
+		}
+		detail := event.Diagnostic.Detail
+		if strings.HasPrefix(detail, "timed out waiting for the operation to settle: waited ") ||
+			strings.HasPrefix(detail, "The create timeout expired with the cluster ") ||
+			strings.HasPrefix(detail, "The wait ended shortly before `timeouts.create` with the cluster ") {
 			return true
 		}
 	}
@@ -624,10 +648,11 @@ var (
 	// The per-call create token, 16 random bytes in hex.
 	traceToken = regexp.MustCompile(`\b[0-9a-f]{32}\b`)
 	// The stand-in's execution IDs, numbered across every object it holds.
-	traceExecution = regexp.MustCompile(`\b[a-z0-9-]+-op-\d+\b`)
-	traceVPCGroup  = regexp.MustCompile(`-[0-9a-f]{8}-default\b`)
-	traceEndpoint  = regexp.MustCompile(`http://127\.0\.0\.1:\d+`)
-	traceTempDir   = regexp.MustCompile(`/(private/)?var/folders/[^ "]+|/tmp/[^ "]+`)
+	traceExecution   = regexp.MustCompile(`\b[a-z0-9-]+-op-\d+\b`)
+	traceVPCGroup    = regexp.MustCompile(`-[0-9a-f]{8}-default\b`)
+	traceEndpoint    = regexp.MustCompile(`http://127\.0\.0\.1:\d+`)
+	traceTempDir     = regexp.MustCompile(`/(private/)?var/folders/[^ "]+|/tmp/[^ "]+`)
+	traceOperationID = regexp.MustCompile(`Operation id: [A-Z2-7]{26}\b`)
 	// A request ID the provider quotes from the stand-in's answers.
 	traceRequestID = regexp.MustCompile(`(request[ _-]?[iI][dD]:? ?)[0-9a-zA-Z-]{6,}`)
 )
@@ -646,6 +671,10 @@ func (tr *lifecycleTrace) normalize(s string) string {
 		return "-" + tr.rename("group", v) + "-default"
 	})
 	s = traceTime.ReplaceAllStringFunc(s, func(v string) string { return tr.rename("time", v) })
+	s = traceOperationID.ReplaceAllStringFunc(s, func(line string) string {
+		const prefix = "Operation id: "
+		return prefix + tr.rename("operation", strings.TrimPrefix(line, prefix))
+	})
 	s = traceRequestID.ReplaceAllString(s, "${1}<request-id>")
 	return s
 }

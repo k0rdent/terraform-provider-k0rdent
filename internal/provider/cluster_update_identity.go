@@ -46,12 +46,16 @@ const (
 )
 
 type clusterAnswer struct {
+	target    clusterTarget
 	kind      clusterReadKind
 	cluster   *cluster.Observation
 	uid, held string
 	response  *http.Response
 	raw       []byte
 	transport error
+	// refused reports a body the identity checks refused: another ID, scope
+	// or receipt. Unlike a read that got no answer, it shows another object.
+	refused bool
 }
 
 func (h heldCluster) get(ctx context.Context) clusterAnswer {
@@ -60,7 +64,24 @@ func (h heldCluster) get(ctx context.Context) clusterAnswer {
 	if err != nil {
 		return clusterAnswer{transport: err}
 	}
-	a := clusterAnswer{cluster: got, held: h.uid, response: response, raw: raw}
+	if got != nil && got.Id == h.id {
+		check := ctx
+		if h.uid != "" && uidOf(got.Uid) != h.uid {
+			// Preserve the typed missing and changed UID verdicts below.
+			check = watchPin(ctx, nil)
+		}
+		if err := checkWire(check, h.target, h.id, raw, response); err != nil {
+			return clusterAnswer{transport: err, refused: true}
+		}
+	}
+	if got != nil && got.Id != h.id && h.uid != "" && watchedPin(ctx) != nil {
+		return clusterAnswer{transport: errors.New("the cluster returned a different ID"), refused: true}
+	}
+	return h.classifyAnswer(clusterAnswer{cluster: got, response: response, raw: raw})
+}
+
+func (h heldCluster) classifyAnswer(a clusterAnswer) clusterAnswer {
+	a.target, a.held = h.target, h.uid
 	switch {
 	case isNotFound(a.response, a.raw):
 		a.kind = clusterGone
@@ -78,6 +99,30 @@ func (h heldCluster) get(ctx context.Context) clusterAnswer {
 		}
 	}
 	return a
+}
+
+func (a clusterAnswer) matchesClaim(h heldCluster, token string) bool {
+	return a.kind == clusterSame && a.cluster.Id == h.id && matchesCreateToken(token, createTokenOf(presentMap(a.cluster.Tags)))
+}
+
+const planAgain = " Plan again."
+
+func confirmClusterClaim(ctx context.Context, h heldCluster, a clusterAnswer, token string, ds *diag.Diagnostics) bool {
+	if a.matchesClaim(h, token) {
+		return true
+	}
+	switch a.kind {
+	case clusterSame:
+		if a.cluster.Id == h.id {
+			ds.AddError("Could not confirm the cluster's create token", "The cluster no longer reports the configured create token. "+writtenSoFar(ctx)+planAgain)
+			return false
+		}
+	case clusterUnreadable:
+		addAPIError(ds, "read the cluster claimed by the create token", a.response, a.raw, a.transport)
+		return false
+	}
+	addClusterIdentityError(ctx, ds)
+	return false
 }
 
 func (a clusterAnswer) accepted() bool { return a.kind == clusterSame || a.kind == clusterUnbound }
@@ -173,6 +218,12 @@ func noteSent(ctx context.Context, what string) {
 	}
 }
 
+// wroteSomething reports whether this update has sent any write.
+func wroteSomething(ctx context.Context) bool {
+	sent, ok := ctx.Value(sentKey{}).(*[]string)
+	return ok && sent != nil && len(*sent) != 0
+}
+
 func sentBeforeError(ctx context.Context, diags *diag.Diagnostics) {
 	sent, ok := ctx.Value(sentKey{}).(*[]string)
 	if !ok || len(*sent) == 0 || !diags.HasError() {
@@ -184,15 +235,24 @@ func sentBeforeError(ctx context.Context, diags *diag.Diagnostics) {
 			return
 		}
 	}
-	diags.AddWarning("Part of the update was sent", said+" Plan again.")
+	diags.AddWarning("Part of the update was sent", said+planAgain)
 }
 
 type clusterIdentityError struct {
 	phase, answered, held string
+	field                 string
 	written               string
 }
 
+// returnedNoUID reports a read that named no UID and differed in no field.
+func (e *clusterIdentityError) returnedNoUID() bool {
+	return e.answered == "" && e.field == ""
+}
+
 func (e *clusterIdentityError) Error() string {
+	if e.field != "" {
+		return fmt.Sprintf("the cluster %s returned a different %s. %s Plan again", e.phase, e.field, e.written)
+	}
 	if e.held == "" && e.answered == "" {
 		return fmt.Sprintf("the cluster %s returned no UID, and the create's answer named none. %s Plan again", e.phase, e.written)
 	}
@@ -203,4 +263,8 @@ func (e *clusterIdentityError) Error() string {
 		return fmt.Sprintf("the cluster %s returned no UID, but state holds %q. %s Plan again", e.phase, e.held, e.written)
 	}
 	return fmt.Sprintf("the cluster %s returned UID %q, but state holds %q. %s Plan again", e.phase, e.answered, e.held, e.written)
+}
+
+func addClusterIdentityError(ctx context.Context, diags *diag.Diagnostics) {
+	diags.AddError("Could not confirm the cluster's identity", writtenSoFar(ctx)+planAgain)
 }

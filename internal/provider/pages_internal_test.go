@@ -10,6 +10,8 @@ import (
 	"testing"
 
 	"github.com/hashicorp/terraform-plugin-framework/diag"
+
+	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent/behavior"
 )
 
 // A small pager so a test can fill a page and hit the bound by hand.
@@ -103,6 +105,28 @@ func TestOffsetCatalogRowBudget(t *testing.T) {
 				t.Fatalf("list beyond the budget returned %v, %v, want a row limit error and no rows", got, err)
 			}
 		})
+	}
+}
+
+func TestProjectCatalogOneRowPagesReportTheRowBudget(t *testing.T) {
+	t.Parallel()
+	total := int64(maxCatalogRows + 1)
+	calls := 0
+	var diags diag.Diagnostics
+	got, ok := listByOffsetAt(&diags, projectCatalogPager(), "projects",
+		func(row int32) string { return strconv.Itoa(int(row)) },
+		func(offset, _ int32) (page[int32], error) {
+			calls++
+			return page[int32]{items: []int32{offset}, total: &total}, nil
+		})
+	if calls != maxCatalogRows {
+		t.Errorf("made %d requests, want %d and no probe when the total exceeds the budget", calls, maxCatalogRows)
+	}
+	if ok || got != nil || !diags.HasError() {
+		t.Fatalf("read %d projects with %v, want a row budget error and no projects", len(got), diags)
+	}
+	if detail := diags.Errors()[0].Detail(); !strings.Contains(detail, "after 20000 rows") {
+		t.Errorf("diagnostic = %q, want it to name the row budget", detail)
 	}
 }
 
@@ -390,4 +414,13 @@ func TestUnsettledOffsetCatalogReturnsNoRowsOrMovingCountClaim(t *testing.T) {
 			t.Fatalf("read returned %v, %v, want no rows and an error", got, err)
 		}
 	})
+}
+
+func byOffset[T any](p pager, noun string, fetch func(offset, limit int32) (page[T], error)) ([]T, error) {
+	items, err := behavior.ReadOffsetPages(p.size, p.maxPages, offsetPageFetcher(fetch))
+	return items, catalogLimitError(err, behavior.ErrOffsetPageLimit, noun, p.maxPages)
+}
+
+func offsetPageNumber(n int64) (int32, error) {
+	return behavior.OffsetPageNumber(n)
 }

@@ -32,9 +32,11 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/ephemeral/schema"
 	"github.com/hashicorp/terraform-plugin-framework/tfsdk"
 	"github.com/hashicorp/terraform-plugin-go/tftypes"
+	"github.com/hashicorp/terraform-plugin-log/tflogtest"
 	"go.yaml.in/yaml/v3"
 	"google.golang.org/protobuf/encoding/protowire"
 
+	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent"
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/testwait"
 )
 
@@ -279,6 +281,83 @@ func TestTheRelayAcceptsOnlyItsSecret(t *testing.T) {
 	}
 }
 
+func TestRelayServerLogsRedactRelaySecret(t *testing.T) {
+	freshProviderDiagnosticSecrets(t)
+	clock := newTestClock()
+	cl := newRelayCluster(t)
+	r := startTestRelay(t, cl, "initial-token-0123456789", &relayFetcher{}, clock)
+	var logs bytes.Buffer
+	writer := relayLogWriter{&kubeconfigRelay{ctx: tflogtest.RootLogger(t.Context(), &logs)}}
+	if _, err := writer.Write([]byte("request rejected with Bearer " + r.secret)); err != nil {
+		t.Fatal(err)
+	}
+	if logged := logs.String(); strings.Contains(logged, r.secret) || !strings.Contains(logged, "[REDACTED]") {
+		t.Fatalf("relay server log exposed its secret: %s", logged)
+	}
+}
+
+func TestRelayRenewalReleasesTokenAfterItsLastRequest(t *testing.T) {
+	freshProviderDiagnosticSecrets(t)
+	clock := newTestClock()
+	cl := newRelayCluster(t)
+	first := testJWT("first", clock.now().Add(15*time.Minute))
+	second := testJWT("second", clock.now().Add(30*time.Minute))
+	cl.allow(first, second)
+	started := make(chan struct{})
+	release := make(chan struct{})
+	cl.handle("/gw/c1/slow", func(w http.ResponseWriter, _ *http.Request) {
+		close(started)
+		<-release
+		w.Header().Set("Content-Type", "application/json")
+		if _, err := io.WriteString(w, `{"kind":"Status","status":"Success"}`); err != nil {
+			t.Errorf("slow response: %v", err)
+		}
+	})
+	r := startTestRelay(t, cl, first, &relayFetcher{tokens: []string{second}}, clock)
+	client := relayClient(t, r)
+	req, err := http.NewRequest(http.MethodGet, r.host+"/slow", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Authorization", "Bearer "+r.secret)
+	slowResult := make(chan error, 1)
+	go func() {
+		resp, requestErr := client.Do(req)
+		if resp != nil {
+			_, copyErr := io.Copy(io.Discard, resp.Body)
+			if requestErr == nil {
+				requestErr = copyErr
+			}
+			_ = resp.Body.Close()
+		}
+		slowResult <- requestErr
+	}()
+	<-started
+	clock.advance(14*time.Minute + time.Second)
+	if code, body := relayDo(t, client, http.MethodGet, r.host+"/api", "Bearer "+r.secret, ""); code != http.StatusOK {
+		t.Fatalf("renewal request got %d %s", code, body)
+	}
+	waitForRelayToken(t, r, second)
+	whileActive := k0rdent.RedactDiagnosticText("echo " + first)
+	close(release)
+	if err := <-slowResult; err != nil {
+		t.Fatal(err)
+	}
+	if got, want := whileActive, "echo [REDACTED]"; got != want {
+		t.Errorf("old token while its request was active = %q, want %q", got, want)
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	if !testwait.Until(ctx, 5*time.Millisecond, func() bool {
+		return k0rdent.RedactDiagnosticText("echo "+first) == "echo "+first
+	}) {
+		t.Error("old token remained registered after its last request finished")
+	}
+	if got, want := k0rdent.RedactDiagnosticText("echo "+second), "echo [REDACTED]"; got != want {
+		t.Errorf("new token redaction = %q, want %q", got, want)
+	}
+}
+
 func TestTheRelayFetchesBeforeTheTokenExpires(t *testing.T) {
 	t.Parallel()
 	clock := newTestClock()
@@ -481,7 +560,7 @@ func TestTheRelayKeepsThePlatformRefusalFromAKubeconfigDownload(t *testing.T) {
 	}
 
 	cluster := newRelayCluster(t)
-	relay, err := startKubeconfigRelay(context.Background(), cluster.conn("opaque-1"), fetch, time.Minute)
+	relay, err := startKubeconfigRelayAt(context.Background(), cluster.conn("opaque-1"), fetch, time.Minute, time.Now)
 	if err != nil {
 		t.Fatalf("start the relay: %v", err)
 	}
@@ -576,21 +655,7 @@ func TestConcurrentRequestsShareOneFetch(t *testing.T) {
 	var wg sync.WaitGroup
 	for range n {
 		wg.Go(func() {
-			requestCtx := &waitObservedContext{Context: ctx, waiting: waiting}
-			req := httptest.NewRequestWithContext(requestCtx, http.MethodGet, r.host+"/api", nil)
-			req.Header.Set("Authorization", "Bearer "+r.secret)
-			resp, err := r.roundTrip(req)
-			if err != nil {
-				t.Error(err)
-				return
-			}
-			defer func() { _ = resp.Body.Close() }()
-			if _, err := io.Copy(io.Discard, resp.Body); err != nil {
-				t.Error(err)
-			}
-			if resp.StatusCode != http.StatusOK {
-				t.Errorf("a request got %d", resp.StatusCode)
-			}
+			checkConcurrentRelayRequest(ctx, t, r, waiting)
 		})
 	}
 waiters:
@@ -609,6 +674,25 @@ waiters:
 	}
 	if got := len(cl.requests()); got != n {
 		t.Errorf("the cluster saw %d requests, want %d", got, n)
+	}
+}
+
+func checkConcurrentRelayRequest(ctx context.Context, t *testing.T, r *kubeconfigRelay, waiting chan struct{}) {
+	t.Helper()
+	requestCtx := &waitObservedContext{Context: ctx, waiting: waiting}
+	req := httptest.NewRequestWithContext(requestCtx, http.MethodGet, r.host+"/api", nil)
+	req.Header.Set("Authorization", "Bearer "+r.secret)
+	resp, err := r.RoundTrip(req)
+	if err != nil {
+		t.Error(err)
+		return
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if _, err := io.Copy(io.Discard, resp.Body); err != nil {
+		t.Error(err)
+	}
+	if resp.StatusCode != http.StatusOK {
+		t.Errorf("a request got %d", resp.StatusCode)
 	}
 }
 
@@ -969,26 +1053,31 @@ func TestTheRelayReplaysOnlyTheAuthenticatorsRefusal(t *testing.T) {
 			"/api/v1/namespaces/default/configmaps", answer("application/json", `{"message":"Unauthorized"}`), `{"message":"Unauthorized"}`},
 	} {
 		t.Run(name, func(t *testing.T) {
-			t.Parallel()
-			clock := newTestClock()
-			cl := newRelayCluster(t)
-			cl.allow("opaque-1", "opaque-2")
-			var acted atomic.Int32
-			cl.handle("/gw/c1"+tc.path, func(w http.ResponseWriter, r *http.Request) {
-				acted.Add(1)
-				tc.answer(w, r)
-			})
-			f := &relayFetcher{tokens: []string{"opaque-2"}}
-			r := startTestRelay(t, cl, "opaque-1", f, clock)
-			code, body := relayDo(t, relayClient(t, r), http.MethodPost, r.host+tc.path, "Bearer "+r.secret, `{"amount":1}`)
-			if code != http.StatusUnauthorized || acted.Load() != 1 || f.calls.Load() != 0 {
-				t.Errorf("the client got %d, the backend acted %d times and the relay fetched %d times; "+
-					"want the 401 passed back, the backend run once and no fetch", code, acted.Load(), f.calls.Load())
-			}
-			if !strings.Contains(body, tc.body) || (tc.body == "" && body != "") {
-				t.Errorf("the client got %q, want the backend's answer %q as it was", body, tc.body)
-			}
+			checkRelayPassesThroughUnauthorized(t, tc.path, tc.answer, tc.body)
 		})
+	}
+}
+
+func checkRelayPassesThroughUnauthorized(t *testing.T, requestPath string, answer http.HandlerFunc, wantBody string) {
+	t.Helper()
+	t.Parallel()
+	clock := newTestClock()
+	cl := newRelayCluster(t)
+	cl.allow("opaque-1", "opaque-2")
+	var acted atomic.Int32
+	cl.handle("/gw/c1"+requestPath, func(w http.ResponseWriter, r *http.Request) {
+		acted.Add(1)
+		answer(w, r)
+	})
+	f := &relayFetcher{tokens: []string{"opaque-2"}}
+	r := startTestRelay(t, cl, "opaque-1", f, clock)
+	code, body := relayDo(t, relayClient(t, r), http.MethodPost, r.host+requestPath, "Bearer "+r.secret, `{"amount":1}`)
+	if code != http.StatusUnauthorized || acted.Load() != 1 || f.calls.Load() != 0 {
+		t.Errorf("the client got %d, the backend acted %d times and the relay fetched %d times; "+
+			"want the 401 passed back, the backend run once and no fetch", code, acted.Load(), f.calls.Load())
+	}
+	if !strings.Contains(body, wantBody) || (wantBody == "" && body != "") {
+		t.Errorf("the client got %q, want the backend's answer %q as it was", body, wantBody)
 	}
 }
 
@@ -1188,7 +1277,7 @@ func TestASuccessfulFetchClearsTheLastFailure(t *testing.T) {
 }
 
 func TestTheRelayDoesNotReplayWithTheSameToken(t *testing.T) {
-	t.Parallel()
+	freshProviderDiagnosticSecrets(t)
 	clock := newTestClock()
 	cl := newRelayCluster(t)
 	f := &relayFetcher{tokens: []string{"opaque-1"}}
@@ -1199,6 +1288,32 @@ func TestTheRelayDoesNotReplayWithTheSameToken(t *testing.T) {
 	}
 	if n := f.calls.Load(); n != 1 {
 		t.Errorf("fetched %d times, want 1", n)
+	}
+	r.close()
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	if !testwait.Until(ctx, 5*time.Millisecond, func() bool {
+		return k0rdent.RedactDiagnosticText("opaque-1") == "opaque-1"
+	}) {
+		t.Error("the refused token stayed registered after the relay closed")
+	}
+}
+
+func TestRelayDiscardsTokenFromRefreshAfterClose(t *testing.T) {
+	freshProviderDiagnosticSecrets(t)
+	cl := newRelayCluster(t)
+	const late = "late-relay-token"
+	fetch := func(context.Context) (kubeconfigConnection, error) {
+		return cl.conn(late), nil
+	}
+	r, err := startKubeconfigRelayAt(t.Context(), cl.conn("initial-relay-token"), fetch, time.Minute, newTestClock().now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.close()
+	r.refresh(r.up, false, make(chan struct{}))
+	if got := k0rdent.RedactDiagnosticText(late); got != late {
+		t.Error("a refresh that finished after shutdown registered its token")
 	}
 }
 
@@ -1571,6 +1686,31 @@ users: [{name: u, user: {token: platform-token}}]
 		}
 		if file.CurrentContext != tc.context || len(file.Contexts) != 1 || file.Contexts[0].Name != tc.context {
 			t.Errorf("%s: current-context %q and contexts %+v, want %q current", name, file.CurrentContext, file.Contexts, tc.context)
+		}
+	}
+}
+
+// The relay's kubeconfig is handed to other providers and tools as text, so its
+// fields, their order and what it leaves out are pinned byte for byte.
+func TestTheRelayKubeconfigKeepsItsLayout(t *testing.T) {
+	t.Parallel()
+	const head = "apiVersion: v1\nkind: Config\nclusters:\n    - name: c\n      cluster:\n" +
+		"        server: https://127.0.0.1:1\n        certificate-authority-data: Q0E=\n" +
+		"contexts:\n    - name: training\n      context:\n        cluster: c\n        user: u\n"
+	const tail = "users:\n    - name: u\n      user:\n        token: secret\ncurrent-context: training\n"
+	for name, tc := range map[string]struct {
+		namespace, want string
+	}{
+		"with a namespace":    {"apps", head + "        namespace: apps\n" + tail},
+		"without a namespace": {"", head + tail},
+	} {
+		names := kubeconfigNames{context: "training", cluster: "c", user: "u", namespace: tc.namespace}
+		raw, err := relayKubeconfig(names, "https://127.0.0.1:1", "CA", "secret")
+		if err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		if raw != tc.want {
+			t.Errorf("%s: the relay kubeconfig is\n%s\nwant\n%s", name, raw, tc.want)
 		}
 	}
 }

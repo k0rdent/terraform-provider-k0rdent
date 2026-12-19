@@ -4,6 +4,8 @@ import (
 	"context"
 
 	"github.com/hashicorp/terraform-plugin-framework/diag"
+	"github.com/hashicorp/terraform-plugin-framework/resource/schema"
+	"github.com/hashicorp/terraform-plugin-framework/resource/schema/planmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/types"
 )
 
@@ -12,6 +14,25 @@ type tenantMetadata struct {
 	Description types.String
 	Tags        types.Map
 	TagsAll     types.Map
+}
+
+func metadataStringAttribute(description string, modifiers ...planmodifier.String) schema.StringAttribute {
+	return schema.StringAttribute{
+		Optional:            true,
+		MarkdownDescription: description,
+		PlanModifiers:       modifiers,
+	}
+}
+
+func textMetadata(displayName, description types.String) tenantMetadata {
+	return tenantMetadata{DisplayName: displayName, Description: description}
+}
+
+func taggedMetadata(displayName, description types.String, tags, tagsAll types.Map) tenantMetadata {
+	m := textMetadata(displayName, description)
+	m.Tags = tags
+	m.TagsAll = tagsAll
+	return m
 }
 
 func (m tenantMetadata) sent() types.Map {
@@ -34,24 +55,27 @@ type metadataAnswer struct {
 	Defaults    defaultTags
 }
 
-func (m tenantMetadata) create(ctx context.Context) (metadataFields, diag.Diagnostics) {
-	tags, diags := optionalStringMap(ctx, m.sent())
+func (m tenantMetadata) textFields() metadataFields {
 	return metadataFields{
 		DisplayName: optionalString(m.DisplayName),
 		Description: optionalString(m.Description),
-		Tags:        tags,
-	}, diags
+	}
+}
+
+func (m tenantMetadata) create(ctx context.Context) (metadataFields, diag.Diagnostics) {
+	out := m.textFields()
+	tags, diags := optionalStringMap(ctx, m.sent())
+	out.Tags = tags
+	return out, diags
 }
 
 func (m tenantMetadata) patch(ctx context.Context, state tenantMetadata) (metadataFields, bool, diag.Diagnostics) {
+	plan, prior := m.sent(), state.sent()
 	changed := !m.DisplayName.Equal(state.DisplayName) ||
 		!m.Description.Equal(state.Description) ||
-		!sameTags(m.sent(), state.sent())
+		!sameTags(plan, prior)
 
-	out := metadataFields{
-		DisplayName: optionalString(m.DisplayName),
-		Description: optionalString(m.Description),
-	}
+	out := m.textFields()
 	empty := ""
 	if removedFromConfig(m.DisplayName, state.DisplayName) {
 		out.DisplayName = &empty
@@ -59,14 +83,24 @@ func (m tenantMetadata) patch(ctx context.Context, state tenantMetadata) (metada
 	if removedFromConfig(m.Description, state.Description) {
 		out.Description = &empty
 	}
-	if plan, prior := m.sent(), state.sent(); plan.IsNull() && !prior.IsNull() && !prior.IsUnknown() ||
+	if plan.IsNull() && !prior.IsNull() && !prior.IsUnknown() ||
 		len(plan.Elements()) == 0 && len(prior.Elements()) > 0 {
 		out.Tags = &map[string]string{}
 		return out, changed, nil
 	}
-	tags, diags := optionalStringMap(ctx, m.sent())
+	tags, diags := optionalStringMap(ctx, plan)
 	out.Tags = tags
 	return out, changed, diags
+}
+
+func (m tenantMetadata) readTagged(displayName, description *string, answer tagAnswer, defaults defaultTags) (tenantMetadata, diag.Diagnostics) {
+	tags, diags := answer.forResource(m.Tags)
+	return m.read(metadataAnswer{
+		DisplayName: displayName,
+		Description: description,
+		Tags:        tags,
+		Defaults:    defaults,
+	}), diags
 }
 
 func (m tenantMetadata) read(answer metadataAnswer) tenantMetadata {

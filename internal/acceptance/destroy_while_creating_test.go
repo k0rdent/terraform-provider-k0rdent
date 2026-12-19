@@ -2,6 +2,7 @@ package acceptance
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -19,12 +20,13 @@ import (
 // The platform refuses a DELETE of a subnet, a security group, a VPC peering
 // or a network that is still `creating`, with a CONFLICT_IN_USE 409: each
 // one's delete moves it to `deleting` only from `active` or `failed`. One
-// Ctrl-C during an apply leaves them that way, tainted in state, and the
-// `terraform destroy` that follows has to wait for each create to finish
-// rather than fail on the refusal. So, through the real CLI:
+// Ctrl-C during an apply leaves them that way, untainted in state since each
+// create verified its UID, and the `terraform destroy` that follows has to
+// wait for each create to finish rather than fail on the refusal. So, through
+// the real CLI:
 //
 //  1. `terraform apply` is interrupted while each one is still `creating`
-//  2. state holds each, tainted, and the platform still reads it `creating`
+//  2. state holds each, untainted, and the platform still reads it `creating`
 //  3. `terraform destroy` removes them all, and state is empty
 func TestAccLifecycle_DestroyAfterAnInterruptWaitsOutEachCreate(t *testing.T) {
 	t.Parallel()
@@ -75,7 +77,8 @@ resource %[4]q "slow" {
 resource %[7]q "slow" {
   id           = %[8]q
   display_name = %[3]q
-  depends_on   = [%[13]s.test, %[6]s.test]
+`+denyIngress+`
+  depends_on = [%[13]s.test, %[6]s.test]
 }
 
 resource %[9]q "slow" {
@@ -114,12 +117,12 @@ resource %[9]q "slow" {
 	// Each object is read once it's there and not again, since every read is
 	// a step of the fake's settle.
 	seen := map[string]bool{}
-	if !testwait.Within(t.Context(), 2*time.Minute, 100*time.Millisecond, func() bool {
+	if !testwait.Within(t.Context(), 2*time.Minute, 100*time.Millisecond, func(ctx context.Context) bool {
 		for addr, path := range slow {
 			if seen[addr] {
 				continue
 			}
-			if status, _, err := readFake(path); err == nil && status == http.StatusOK {
+			if status, _, err := readFakeContext(ctx, path); err == nil && status == http.StatusOK {
 				seen[addr] = true
 			}
 		}
@@ -157,8 +160,8 @@ resource %[9]q "slow" {
 		}
 	}
 	for addr, path := range slow {
-		if status, present := kept[addr]; !present || status != "tainted" {
-			t.Errorf("%s is in state as %q (present %v), want tainted", addr, status, present)
+		if status, present := kept[addr]; !present || status != "" {
+			t.Errorf("%s is in state as %q (present %v), want untainted", addr, status, present)
 		}
 		// Without this the destroy below could pass against objects that
 		// had already settled, and prove nothing.

@@ -27,9 +27,7 @@ func Items(ctx context.Context, params *k0rdent.ListFileStoresParams, maxPages i
 	query := valueOr(params, k0rdent.ListFileStoresParams{})
 	paging := pagingOf(query)
 	walk := behavior.PageItemsWithBudget[FileStore]
-	defaultCursor := query.Offset == nil && query.Limit == nil && query.IncludeTotal == nil
-	cursor := defaultCursor || paging.PageToken != nil || paging.PageSize != nil
-	if defaultCursor {
+	if query.Offset == nil && query.Limit == nil && query.IncludeTotal == nil {
 		walk = behavior.CursorPageItemsWithBudget[FileStore]
 	}
 	// Leave the final refusal to the local check so callers retain ErrPageLimit.
@@ -44,7 +42,7 @@ func Items(ctx context.Context, params *k0rdent.ListFileStoresParams, maxPages i
 			next := query
 			next.Offset, next.PageToken = position.Offset, position.PageToken
 			page, err := fetch(ctx, &next)
-			return page.pagingPage(cursor), err
+			return page.pagingPage(), err
 		})(yield)
 	}
 }
@@ -53,14 +51,8 @@ func pagingOf(query k0rdent.ListFileStoresParams) behavior.Paging {
 	return behavior.Paging{Offset: query.Offset, Limit: query.Limit, PageToken: query.PageToken, PageSize: query.PageSize}
 }
 
-func (p Page) pagingPage(cursor bool) behavior.Page[FileStore] {
-	items := valueOr(p.FileStores, nil)
-	total := p.TotalCount
-	// Older servers can put the count in a complete cursor reply without an
-	// offset, a limit, or a continuation. Keep the reported total on Page.
-	if cursor && p.Offset == nil && p.Limit == nil && valueOr(p.NextPageToken, "") == "" &&
-		total != nil && *total == int64(len(items)) {
-		total = nil
+func (p Page) pagingPage() behavior.Page[FileStore] {
+	return behavior.Page[FileStore]{
+		Items: valueOr(p.FileStores, nil), Offset: p.Offset, Limit: p.Limit, Total: p.TotalCount, NextToken: p.NextPageToken,
 	}
-	return behavior.Page[FileStore]{Items: items, Offset: p.Offset, Limit: p.Limit, Total: total, NextToken: p.NextPageToken}
 }

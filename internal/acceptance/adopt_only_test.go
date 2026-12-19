@@ -1,6 +1,7 @@
 package acceptance
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -252,7 +253,7 @@ func TestSeedClusterRunsInRealAPIMode(t *testing.T) {
 	})
 	api.real = true
 	api.clusterType = "/v1/regions/us-east-1/compute/cluster-types/ct-real"
-	api.token = func() (string, error) { return "token", nil }
+	api.token = func(context.Context) (string, error) { return "token", nil }
 	if got := seedClusterWith(t, api, clusterCollection, "seeded", "acceptance", "", "active"); got != "real-seed-uid" {
 		t.Fatalf("real-mode seed returned UID %q", got)
 	}
@@ -370,14 +371,13 @@ func TestAccCluster_AdoptOnlyRefusesWrongProvenance(t *testing.T) { //nolint:par
 	fakeOnly(t, countsServed)
 	for _, tc := range []struct {
 		name, candidate, want string
-		posts                 int
 	}{
-		{"missing", "", "carries no create token", 0},
-		{"different", "another-token", "create token differs", 0},
-		{"normal-missing", "", "carries no create token", 0},
-		{"normal-different", "another-token", "does not exactly match", 1},
-		{"no-keep", "wanted-token", "Adopt-only requires keeping failed creates", 0},
-		{"allow-replace", "another-token", "different provenance", 0},
+		{"missing", "", "carries no create token"},
+		{"different", "another-token", "create token differs"},
+		{"normal-missing", "", "carries no create token"},
+		{"normal-different", "another-token", "does not exactly match"},
+		{"no-keep", "wanted-token", "Adopt-only requires keeping failed creates"},
+		{"allow-replace", "another-token", "different provenance"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			name := "acc-adopt-only-refused-" + tc.name
@@ -406,7 +406,7 @@ func TestAccCluster_AdoptOnlyRefusesWrongProvenance(t *testing.T) { //nolint:par
 			mustSay(t, "provenance refusal", out, tc.want)
 			requireNoManagedState(t, c)
 			unchanged("provenance refusal")
-			creates(tc.posts)
+			creates(0)
 			if got := fakeUID(t, path); got != uid {
 				t.Fatalf("refused UID changed from %s to %s", uid, got)
 			}
@@ -444,7 +444,7 @@ func TestAccCluster_AdoptOnlyRefusesChangedAfterPlan(t *testing.T) { //nolint:pa
 			}
 			creates := countRequests(t, http.MethodPost, clusterCollection)
 			unchanged := clusterWrites(t, path)
-			for _, args := range [][]string{{"apply", "adopt.tfplan"}, {"plan"}, {"destroy", "-auto-approve"}} {
+			for _, args := range [][]string{{"apply", "adopt.tfplan"}, {"plan"}} {
 				out, code := c.runCode(args...)
 				if code != 1 {
 					t.Fatalf("%v exited %d, want refusal:\n%s", args, code, out)
@@ -454,6 +454,32 @@ func TestAccCluster_AdoptOnlyRefusesChangedAfterPlan(t *testing.T) { //nolint:pa
 				} else {
 					mustSay(t, args[0], out, "create_token")
 				}
+				assertClusterInstance(t, c, uid, "active", false)
+			}
+			if change == "replacement" {
+				// A matching token still cannot transfer an existing row to a different UID.
+				c.addEnv("TF_VAR_create_token", "different-after-plan")
+				out, code := c.runCode("plan")
+				if code != 1 {
+					t.Fatalf("plan with the replacement's token exited %d, want refusal:\n%s", code, out)
+				}
+				mustSay(t, "replacement plan", out, "different provenance", uid, after)
+				assertClusterInstance(t, c, uid, "active", false)
+				c.addEnv("TF_VAR_create_token", token)
+			}
+			c.addEnv("TF_VAR_adopt_only", "false")
+			out, code := c.runCode("destroy", "-auto-approve")
+			if change == "replacement" {
+				if code != 0 {
+					t.Fatalf("destroy exited %d, want removal of the old row:\n%s", code, out)
+				}
+				mustSay(t, "destroy", out, fmt.Sprintf("Warning: The cluster %q is another cluster now", name), uid, after, "sent nothing to it")
+				requireNoManagedState(t, c)
+			} else {
+				if code != 1 {
+					t.Fatalf("destroy exited %d, want refusal:\n%s", code, out)
+				}
+				mustSay(t, "destroy", out, "create_token")
 				assertClusterInstance(t, c, uid, "active", false)
 			}
 			unchanged("changed candidate")
@@ -477,8 +503,8 @@ func TestAccCluster_AdoptOnlyKeepsAnEarlierPinOutOfTheDeleteFlow(t *testing.T) {
 	writeFile(t, filepath.Join(c.dir, "main.tf"), config)
 	c.must("apply", "-auto-approve")
 	uid := fakeUID(t, path)
-	config = strings.NewReplacer(clusterTypeV2, versionOne, `display_name      = "acceptance"`, `display_name      = "ignored rename"`,
-		"node_count = 2", "node_count = 1", "storage_ceiling_gib = 100", "storage_ceiling_gib = 50").Replace(config)
+	config = strings.NewReplacer(clusterTypeV2, versionOne, `var.adopt_only ? null : "acceptance"`, `"ignored rename"`,
+		"node_count = 2", "node_count = 1", "storage_ceiling_gib = 100", "storage_ceiling_gib = var.adopt_only ? 50 : 100").Replace(config)
 	writeFile(t, filepath.Join(c.dir, "main.tf"), config)
 	c.addEnv("TF_VAR_adopt_only", "true")
 	unchanged := clusterWrites(t, path)
@@ -491,10 +517,20 @@ func TestAccCluster_AdoptOnlyKeepsAnEarlierPinOutOfTheDeleteFlow(t *testing.T) {
 	mustNotSay(t, "adopted state", shown, versionOne, "ignored rename")
 	assertClusterInstance(t, c, uid, "active", false)
 	unchanged("adopt plan and apply")
+	c.addEnv("TF_VAR_adopt_only", "false")
 	c.must("plan", "-destroy", "-out=destroy.tfplan")
 	c.must("apply", "destroy.tfplan")
 	requireNoManagedState(t, c)
 	awaitFakeGone(t, path)
+}
+
+func clusterImportBlock(name string) string {
+	return fmt.Sprintf(`
+import {
+  to = %s.test
+  id = %q
+}
+`, clusterType, accRegion+"/"+accProject+"/"+name)
 }
 
 func TestAccCluster_AdoptOnlyRecordsACreatingClusterBeforeDestroy(t *testing.T) { //nolint:paralleltest // Counts creates on the shared fake.
@@ -502,7 +538,7 @@ func TestAccCluster_AdoptOnlyRecordsACreatingClusterBeforeDestroy(t *testing.T) 
 	const name = "acc-adopt-only-still-creating"
 	path := clusterAPIPath(name)
 	c := newCLIRun(t)
-	c.write(createOutcomeConfig(name, neverSettles, keepCreate+"  adopt_only = true\n"))
+	c.write(clusterImportBlock(name) + createOutcomeConfig(name, neverSettles, keepCreate+"  adopt_only = true\n"))
 	uid := seedCluster(t, clusterCollection, name, neverSettles, outcomeToken, "creating")
 	creates := countRequests(t, http.MethodPost, clusterCollection)
 	unchanged := clusterWrites(t, path)

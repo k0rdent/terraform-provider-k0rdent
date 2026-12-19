@@ -22,12 +22,8 @@ var (
 	sshKeysRevokedKey   = privateKey[[]string]{"ssh_keys_revoked", "the revoked SSH keys"}
 )
 
-func holdPlatformFingerprints(ctx context.Context, meta *Meta, private interface {
-	privateState
-	privateWriter
-}, access types.Set, imported bool) diag.Diagnostics {
-	if absent(private) ||
-		meta == nil || meta.Client == nil || access.IsNull() || access.IsUnknown() {
+func holdPlatformFingerprints(ctx context.Context, meta *Meta, private privateReadWriter, access types.Set, imported bool) diag.Diagnostics {
+	if absent(private) || meta == nil || meta.Client == nil || !hasKnownValue(access) {
 		return nil
 	}
 	var users []sshUserModel
@@ -42,22 +38,20 @@ func holdPlatformFingerprints(ctx context.Context, meta *Meta, private interface
 	revoked := []string{}
 	for _, u := range users {
 		name := u.Username.ValueString()
-		var refs []string
-		if u.Credentials.IsNull() || u.Credentials.IsUnknown() ||
-			u.Credentials.ElementsAs(ctx, &refs, false).HasError() || len(refs) == 0 {
+		refs := sshFingerprintReferences(ctx, u.Credentials)
+		if len(refs) == 0 {
 			continue
 		}
 		fps, gone, why := readFingerprints(ctx, meta, refs)
 		if gone {
 			revoked = append(revoked, name)
 		}
+		_, known := held[name]
 		switch {
-		case why != "":
-			if _, ok := held[name]; !ok {
-				unchecked[name] = why
-			}
-		default:
+		case why == "":
 			held[name] = fps
+		case !known:
+			unchecked[name] = why
 		}
 	}
 	slices.Sort(revoked)
@@ -73,6 +67,14 @@ func holdPlatformFingerprints(ctx context.Context, meta *Meta, private interface
 				strings.Join(slices.Sorted(maps.Keys(unchecked)), ", "), describeUnchecked(unchecked), keysNeedRole))
 	}
 	return diags
+}
+
+func sshFingerprintReferences(ctx context.Context, credentials types.List) []string {
+	var refs []string
+	if credentials.IsNull() || credentials.IsUnknown() || credentials.ElementsAs(ctx, &refs, false).HasError() {
+		return nil
+	}
+	return refs
 }
 
 func readFingerprints(ctx context.Context, meta *Meta, refs []string) (fps []string, revoked bool, why string) {
@@ -139,23 +141,20 @@ const keysNeedRole = "The read needs `credentials.metadata.read` bound in the re
 
 func uncheckedKeysText(users []string, why map[string]string) string {
 	slices.Sort(users)
-	reason := "the last refresh read none: plan with a refresh"
-	refused := len(why) == 0
-	if known := map[string]string{}; why != nil {
-		for _, u := range users {
-			if w, ok := why[u]; ok {
-				known[u] = w
-				refused = refused || strings.Contains(w, "HTTP 403")
-			}
-		}
-		if len(known) > 0 {
-			reason = describeUnchecked(known)
-		} else {
-			refused = true
+	known := make(map[string]string)
+	permissionDenied := false
+	for _, user := range users {
+		if detail, ok := why[user]; ok {
+			known[user] = detail
+			permissionDenied = permissionDenied || strings.Contains(detail, "HTTP 403")
 		}
 	}
+	reason := "the last refresh read none: plan with a refresh"
 	advice := ""
-	if refused {
+	if len(known) > 0 {
+		reason = describeUnchecked(known)
+	}
+	if len(known) == 0 || permissionDenied {
 		advice = keysNeedRole + " "
 	}
 	return fmt.Sprintf("The configuration sets keys for %s, and the platform answers keys only as references. "+

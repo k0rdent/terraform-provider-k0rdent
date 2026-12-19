@@ -3,6 +3,7 @@ package provider
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -13,6 +14,8 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/tfsdk"
 	"github.com/hashicorp/terraform-plugin-go/tftypes"
+
+	"github.com/k0rdent/terraform-provider-k0rdent/internal/createrun"
 )
 
 func testNetworkState(t *testing.T, id string) tfsdk.State {
@@ -35,18 +38,20 @@ func testNetworkState(t *testing.T, id string) tfsdk.State {
 // `reads` GETs and 404 after that. A negative `reads` never gets to 404.
 func deletingNetwork(t *testing.T, before string, reads int32) *httptest.Server {
 	var n atomic.Int32
+	var sent atomic.Bool
 	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method == http.MethodDelete {
+			sent.Store(true)
 			w.WriteHeader(http.StatusNoContent)
 			return
 		}
-		if reads >= 0 && n.Add(1) > reads {
+		if sent.Load() && reads >= 0 && n.Add(1) > reads {
 			writeTestError(t, w, http.StatusNotFound, "not found")
 			return
 		}
 		w.Header().Set("Content-Type", "application/json")
 		if err := json.NewEncoder(w).Encode(map[string]any{
-			"id": "net", "type": "evpn", "state": before,
+			"id": "net", "uid": identityHeld, "type": "evpn", "state": before,
 			"evpn": map[string]any{"type": "l3vpn"},
 		}); err != nil {
 			t.Errorf("write network: %v", err)
@@ -59,7 +64,7 @@ func deleteNetwork(t *testing.T, server *httptest.Server, window time.Duration) 
 	meta.Wait.ProvisionalFailureWindow = window
 	state := testNetworkState(t, "net")
 	resp := resource.DeleteResponse{State: state}
-	(&networkResource{meta: meta}).Delete(context.Background(), resource.DeleteRequest{State: state}, &resp)
+	(withMeta(&networkResource{}, meta)).Delete(context.Background(), heldDelete(t, state, identityHeld), &resp)
 	return resp
 }
 
@@ -105,9 +110,9 @@ func TestADestroyForgetsAPlatformOwnedObject(t *testing.T) {
 		r     resource.Resource
 		owner map[string]tftypes.Value
 	}{
-		{"network", &networkResource{meta: meta}, map[string]tftypes.Value{"cluster_id": str("c1")}},
-		{"subnet", &subnetResource{meta: meta}, map[string]tftypes.Value{"network": str("n1"), "cluster_id": str("c1")}},
-		{"security group", &securityGroupResource{meta: meta}, map[string]tftypes.Value{"owner_kind": str("vpc")}},
+		{"network", withMeta(&networkResource{}, meta), map[string]tftypes.Value{"cluster_id": str("c1")}},
+		{"subnet", withMeta(&subnetResource{}, meta), map[string]tftypes.Value{"network": str("n1"), "cluster_id": str("c1")}},
+		{"security group", withMeta(&securityGroupResource{}, meta), map[string]tftypes.Value{"owner_kind": str("vpc")}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			sent.Store(0)
@@ -126,5 +131,36 @@ func TestADestroyForgetsAPlatformOwnedObject(t *testing.T) {
 				t.Errorf("%d requests sent, want none", n)
 			}
 		})
+	}
+}
+
+func TestLegacyGeneratedNetworkDeleteDoesNotOpenReservations(t *testing.T) {
+	const id = "tf-0123456789abcdef"
+	var deleted atomic.Bool
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		switch {
+		case req.Method == http.MethodDelete && strings.HasSuffix(req.URL.Path, "/"+id):
+			deleted.Store(true)
+			w.WriteHeader(http.StatusNoContent)
+		case deleted.Load():
+			writeTestError(t, w, http.StatusNotFound, "not found")
+		default:
+			writeJSON(w, map[string]any{"id": id, "uid": identityHeld, "state": "active", "type": "evpn",
+				"evpn": map[string]string{"type": "l3vpn"}})
+		}
+	}))
+	t.Cleanup(server.Close)
+	opens := 0
+	cli := newForCLI("test", func() (*createrun.Run, error) {
+		opens++
+		return nil, errors.New("reservation store unavailable")
+	})
+	meta := testClusterMeta(t, server.URL, time.Minute)
+	meta.derivedIDs = derivedReservations(t, cli())
+	state := testNetworkState(t, id)
+	resp := resource.DeleteResponse{State: state}
+	withMeta(&networkResource{}, meta).Delete(t.Context(), heldDelete(t, state, identityHeld), &resp)
+	if resp.Diagnostics.HasError() || !deleted.Load() || opens != 0 {
+		t.Fatalf("legacy destroy: DELETE=%v, opens=%d, diagnostics=%v", deleted.Load(), opens, resp.Diagnostics)
 	}
 }
