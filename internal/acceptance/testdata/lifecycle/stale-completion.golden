@@ -6,6 +6,7 @@
 exit 0
 requests:
   GET /v1/regions/global/projects?offset=0&limit=500&search=demo -> 200
+  GET /v1/regions/us-texas-1/compute/cluster-types/gpu-training -> 200
   GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-stale-completion -> 404
   (repeated)
   POST /v1/regions/us-texas-1/projects/demo/compute/clusters -> 201 {"clusterType":"/v1/regions/us-texas-1/compute/cluster-types/gpu-training","displayName":"fake-create-fails","id":"lc-stale-completion","nodePools":[{"id":"control-plane","nodeCount":1},{"id":"gpu-workers","nodeCount":2}],"tags":{"terraform-provider-k0rdent/create-token":"<token-1>"}}
@@ -15,6 +16,8 @@ requests:
   GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-stale-completion/runtime/events?after=lc-stale-completion%3A5&limit=500 -> 200
   (repeated)
   GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-stale-completion/runtime/events?limit=500&level=warn&level=error -> 200
+  GET /v1/regions/us-texas-1/compute/cluster-types/gpu-training/versions/<uid-1> -> 200
+  GET /v1/regions/us-texas-1/projects/demo/networking/vpcs?offset=0&limit=500&clusterId=<uid-2> -> 200
 output:
   planned_change k0rdent_kubernetes_cluster.test create
   Plan: 1 to add, 0 to change, 0 to destroy.
@@ -25,30 +28,42 @@ output:
     |
     | The platform's execution id for this operation is <execution-1>. Quote it to whoever runs the landscape.
     |
-    | State records the cluster untainted. Nothing was deleted. The next plan replaces it if the same create operation still reads `failed`, unless `on_failed` is `keep` or the plan is adopt-only. Use a `self.state == "active"` postcondition to fail the run when the cluster isn't ready.
+    | State records the cluster untainted. Nothing was deleted. The next normal plan can replace it only if the original non-cancelled execution, UID, completion time and `failed` state still match and `on_failed` allows replacement. Use a `self.state == "active"` postcondition to fail the run when the cluster isn't ready.
   Apply complete! Resources: 1 added, 0 changed, 0 destroyed.
 state:
   k0rdent_kubernetes_cluster.test status=""
     adopt_only = null
     allow_replace = null
-    api_endpoint = null
+    api_endpoint = "https://lc-stale-completion.us-texas-1.k8s.example.invalid:6443"
+    cluster_ca_certificate = null
     cluster_type = "/v1/regions/us-texas-1/compute/cluster-types/gpu-training"
-    cluster_type_resolved = null
+    cluster_type_resolved = "/v1/regions/us-texas-1/compute/cluster-types/gpu-training/versions/<uid-1>"
+    create_receipt_digest = null
     create_token = null
     description = null
     display_name = "fake-create-fails"
     id = "lc-stale-completion"
-    kubernetes_version = null
-    node_count = null
+    kubernetes_version = "v1.35.1+k0s.0"
+    node_count = 3
+    node_pool.control-plane.labels = null
     node_pool.control-plane.node_count = 1
+    node_pool.control-plane.taints = null
+    node_pool.gpu-workers.labels.accelerator = "gpu"
+    node_pool.gpu-workers.labels.node.kubernetes.io/gpu = "true"
     node_pool.gpu-workers.node_count = 2
+    node_pool.gpu-workers.taints[0].effect = "NoExecute"
+    node_pool.gpu-workers.taints[0].key = "accelerator"
+    node_pool.gpu-workers.taints[0].value = null
+    node_pool.gpu-workers.taints[1].effect = "NoSchedule"
+    node_pool.gpu-workers.taints[1].key = "gpu"
+    node_pool.gpu-workers.taints[1].value = "reserved"
     on_create_timeout = "keep"
     on_destroy_busy = null
     on_failed = null
     project = "demo"
     region = "us-texas-1"
-    security_groups = null
-    self_link = null
+    security_groups = []
+    self_link = "/v1/regions/us-texas-1/projects/demo/compute/clusters/lc-stale-completion"
     ssh_access = null
     ssh_public_keys_wo = null
     state = "failed"
@@ -56,55 +71,70 @@ state:
     tags = null
     tags_all = {}
     timeouts = null
-    uid = "<uid-1>"
-    vpc = null
-    private cluster_create = {"uid":"<uid-1>","execution":"<execution-1>","completedAt":"<time-1>"}
+    uid = "<uid-2>"
+    vpc = "vpc-lc-stale-completion"
+    private cluster_create = {"uid":"<uid-2>","execution":"<execution-1>","completedAt":"<time-1>","tagDigest":"<digest-1>"}
+    private cluster_version_intent = {"pin":"/v1/regions/us-texas-1/compute/cluster-types/gpu-training"}
+    private failed_read = {"reason":"RESERVATION_FAILED","detail":": reason RESERVATION_FAILED; no hosts could be reserved for the node pools"}
+    private hosted_control_plane = true
+    private ownership_digests = {"Token":"<digest-1>","Receipt":""}
     private ssh_access_recorded = true
     private ssh_key_fingerprints = {}
-    private uid = "<uid-1>"
+    private uid = "<uid-2>"
     identity {"id":"lc-stale-completion","project":"demo","region":"us-texas-1"}
 
 == terraform plan -out=retry.tfplan
 exit 0
 requests:
   GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-stale-completion -> 200
-  GET /v1/regions/us-texas-1/compute/cluster-types/gpu-training/versions/<uid-2> -> 200
-  GET /v1/regions/us-texas-1/projects/demo/networking/vpcs?offset=0&limit=500&clusterId=<uid-1> -> 200
+  GET /v1/regions/us-texas-1/projects/demo/networking/vpcs?offset=0&limit=500&clusterId=<uid-2> -> 200
   GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-stale-completion/ssh-access -> 200
   GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-stale-completion -> 200
+  GET /v1/regions/us-texas-1/compute/cluster-types/gpu-training -> 200
   GET /v1/regions/global/projects?offset=0&limit=500&search=demo -> 200
   GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-stale-completion -> 200
 output:
-  resource_drift k0rdent_kubernetes_cluster.test update
   planned_change k0rdent_kubernetes_cluster.test replace cannot_update
   Plan: 1 to add, 0 to change, 1 to destroy.
   warning [k0rdent_kubernetes_cluster.test] The plan replaces cluster "lc-stale-completion" after its create failed
-    | The platform still reports the cluster `failed`: reason RESERVATION_FAILED; no hosts could be reserved for the node pools. Applying this plan deletes UID <uid-1> and creates the cluster again.
+    | The platform still reports the cluster `failed`: reason RESERVATION_FAILED; no hosts could be reserved for the node pools. A destroy-first replacement deletes UID <uid-2> if deletion succeeds. Check the order before applying. A create-before-destroy attempt can claim or refuse the cluster first.
 plan:
   k0rdent_kubernetes_cluster.test [delete create] replace_because_cannot_update replace=[["state"]]
-    unknown: api_endpoint cluster_type_resolved kubernetes_version node_count security_groups self_link state storage_ceiling_gib uid vpc
+    unknown: api_endpoint cluster_ca_certificate cluster_type_resolved kubernetes_version node_count node_pool.control-plane.labels node_pool.control-plane.taints self_link state uid vpc
 state:
   k0rdent_kubernetes_cluster.test status=""
     adopt_only = null
     allow_replace = null
-    api_endpoint = null
+    api_endpoint = "https://lc-stale-completion.us-texas-1.k8s.example.invalid:6443"
+    cluster_ca_certificate = null
     cluster_type = "/v1/regions/us-texas-1/compute/cluster-types/gpu-training"
-    cluster_type_resolved = null
+    cluster_type_resolved = "/v1/regions/us-texas-1/compute/cluster-types/gpu-training/versions/<uid-1>"
+    create_receipt_digest = null
     create_token = null
     description = null
     display_name = "fake-create-fails"
     id = "lc-stale-completion"
-    kubernetes_version = null
-    node_count = null
+    kubernetes_version = "v1.35.1+k0s.0"
+    node_count = 3
+    node_pool.control-plane.labels = null
     node_pool.control-plane.node_count = 1
+    node_pool.control-plane.taints = null
+    node_pool.gpu-workers.labels.accelerator = "gpu"
+    node_pool.gpu-workers.labels.node.kubernetes.io/gpu = "true"
     node_pool.gpu-workers.node_count = 2
+    node_pool.gpu-workers.taints[0].effect = "NoExecute"
+    node_pool.gpu-workers.taints[0].key = "accelerator"
+    node_pool.gpu-workers.taints[0].value = null
+    node_pool.gpu-workers.taints[1].effect = "NoSchedule"
+    node_pool.gpu-workers.taints[1].key = "gpu"
+    node_pool.gpu-workers.taints[1].value = "reserved"
     on_create_timeout = "keep"
     on_destroy_busy = null
     on_failed = null
     project = "demo"
     region = "us-texas-1"
-    security_groups = null
-    self_link = null
+    security_groups = []
+    self_link = "/v1/regions/us-texas-1/projects/demo/compute/clusters/lc-stale-completion"
     ssh_access = null
     ssh_public_keys_wo = null
     state = "failed"
@@ -112,12 +142,16 @@ state:
     tags = null
     tags_all = {}
     timeouts = null
-    uid = "<uid-1>"
-    vpc = null
-    private cluster_create = {"uid":"<uid-1>","execution":"<execution-1>","completedAt":"<time-1>"}
+    uid = "<uid-2>"
+    vpc = "vpc-lc-stale-completion"
+    private cluster_create = {"uid":"<uid-2>","execution":"<execution-1>","completedAt":"<time-1>","tagDigest":"<digest-1>"}
+    private cluster_version_intent = {"pin":"/v1/regions/us-texas-1/compute/cluster-types/gpu-training"}
+    private failed_read = {"reason":"RESERVATION_FAILED","detail":": reason RESERVATION_FAILED; no hosts could be reserved for the node pools"}
+    private hosted_control_plane = true
+    private ownership_digests = {"Token":"<digest-1>","Receipt":""}
     private ssh_access_recorded = true
     private ssh_key_fingerprints = {}
-    private uid = "<uid-1>"
+    private uid = "<uid-2>"
     identity {"id":"lc-stale-completion","project":"demo","region":"us-texas-1"}
 # change later-completion after saving the replacement plan
 
@@ -134,16 +168,28 @@ state:
     adopt_only = null
     allow_replace = null
     api_endpoint = "https://lc-stale-completion.us-texas-1.k8s.example.invalid:6443"
+    cluster_ca_certificate = null
     cluster_type = "/v1/regions/us-texas-1/compute/cluster-types/gpu-training"
-    cluster_type_resolved = "/v1/regions/us-texas-1/compute/cluster-types/gpu-training/versions/<uid-2>"
+    cluster_type_resolved = "/v1/regions/us-texas-1/compute/cluster-types/gpu-training/versions/<uid-1>"
+    create_receipt_digest = null
     create_token = null
     description = null
     display_name = "fake-create-fails"
     id = "lc-stale-completion"
     kubernetes_version = "v1.35.1+k0s.0"
     node_count = 3
+    node_pool.control-plane.labels = null
     node_pool.control-plane.node_count = 1
+    node_pool.control-plane.taints = null
+    node_pool.gpu-workers.labels.accelerator = "gpu"
+    node_pool.gpu-workers.labels.node.kubernetes.io/gpu = "true"
     node_pool.gpu-workers.node_count = 2
+    node_pool.gpu-workers.taints[0].effect = "NoExecute"
+    node_pool.gpu-workers.taints[0].key = "accelerator"
+    node_pool.gpu-workers.taints[0].value = null
+    node_pool.gpu-workers.taints[1].effect = "NoSchedule"
+    node_pool.gpu-workers.taints[1].key = "gpu"
+    node_pool.gpu-workers.taints[1].value = "reserved"
     on_create_timeout = "keep"
     on_destroy_busy = null
     on_failed = null
@@ -158,22 +204,26 @@ state:
     tags = null
     tags_all = {}
     timeouts = null
-    uid = "<uid-1>"
+    uid = "<uid-2>"
     vpc = "vpc-lc-stale-completion"
-    private cluster_create = {"uid":"<uid-1>","execution":"<execution-1>","completedAt":"<time-1>","tagDigest":"<digest-1>"}
+    private cluster_create = {"uid":"<uid-2>","execution":"<execution-1>","completedAt":"<time-1>","tagDigest":"<digest-1>"}
+    private cluster_version_intent = {"pin":"/v1/regions/us-texas-1/compute/cluster-types/gpu-training"}
     private failed_read = {"reason":"RESERVATION_FAILED","detail":": reason RESERVATION_FAILED; no hosts could be reserved for the node pools"}
+    private hosted_control_plane = true
+    private ownership_digests = {"Token":"<digest-1>","Receipt":""}
     private ssh_access_recorded = true
     private ssh_key_fingerprints = {}
-    private uid = "<uid-1>"
+    private uid = "<uid-2>"
     identity {"id":"lc-stale-completion","project":"demo","region":"us-texas-1"}
 
 == terraform destroy -auto-approve
 exit 0
 requests:
   GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-stale-completion -> 200
-  GET /v1/regions/us-texas-1/projects/demo/networking/vpcs?offset=0&limit=500&clusterId=<uid-1> -> 200
+  GET /v1/regions/us-texas-1/projects/demo/networking/vpcs?offset=0&limit=500&clusterId=<uid-2> -> 200
   GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-stale-completion/ssh-access -> 200
   GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-stale-completion -> 200
+  GET /v1/regions/us-texas-1/compute/cluster-types/gpu-training -> 200
   GET /v1/regions/global/projects?offset=0&limit=500&search=demo -> 200
   GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-stale-completion -> 200
   (repeated)

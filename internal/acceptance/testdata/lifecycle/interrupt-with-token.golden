@@ -6,18 +6,17 @@
 exit 1
 requests:
   GET /v1/regions/global/projects?offset=0&limit=500&search=demo -> 200
+  GET /v1/regions/us-texas-1/compute/cluster-types/gpu-training -> 200
   GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-interrupt-with-token -> 404
   (repeated)
-  POST /v1/regions/us-texas-1/projects/demo/compute/clusters -> 201 {"clusterType":"/v1/regions/us-texas-1/compute/cluster-types/gpu-training","displayName":"fake-never-settles","id":"lc-interrupt-with-token","nodePools":[{"id":"control-plane","nodeCount":1},{"id":"gpu-workers","nodeCount":2}],"tags":{"terraform-provider-k0rdent/create-token":"trace-interrupt-token"}}
+  POST /v1/regions/us-texas-1/projects/demo/compute/clusters -> 201 {"clusterType":"/v1/regions/us-texas-1/compute/cluster-types/gpu-training","displayName":"fake-never-settles","id":"lc-interrupt-with-token","nodePools":[{"id":"control-plane","nodeCount":1},{"id":"gpu-workers","nodeCount":2}],"tags":{"terraform-provider-k0rdent/create-receipt":"<token-1>","terraform-provider-k0rdent/create-token":"trace-interrupt-token"}}
   GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-interrupt-with-token -> 200
   GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-interrupt-with-token/runtime/events?limit=500 -> held
 output:
   planned_change k0rdent_kubernetes_cluster.test create
   Plan: 1 to add, 0 to change, 0 to destroy.
   warning [k0rdent_kubernetes_cluster.test] The cluster is still being created
-    | The run was interrupted while the cluster was `creating`. State records it untainted, and nothing was cancelled or deleted. The next `terraform plan` proposes an in-place update whose apply waits for this same cluster, or a refresh reads it settled and plans nothing.
-  error [] execution halted
-    |
+    | The run was interrupted while the cluster was `creating`. State records it untainted, and nothing was cancelled or deleted. If the next refresh reads it `active` with no ownership work remaining, the plan is empty. If it reads `failed`, the plan follows `on_failed`. While its create remains unsettled, the next plan proposes an in-place update whose apply waits for this same cluster.
   error [] execution halted
     |
 state:
@@ -25,23 +24,35 @@ state:
     adopt_only = null
     allow_replace = null
     api_endpoint = null
+    cluster_ca_certificate = null
     cluster_type = "/v1/regions/us-texas-1/compute/cluster-types/gpu-training"
-    cluster_type_resolved = null
+    cluster_type_resolved = "/v1/regions/us-texas-1/compute/cluster-types/gpu-training/versions/<uid-1>"
+    create_receipt_digest = "<digest-1>"
     create_token = null
     description = null
     display_name = "fake-never-settles"
     id = "lc-interrupt-with-token"
     kubernetes_version = null
-    node_count = null
+    node_count = 3
+    node_pool.control-plane.labels = null
     node_pool.control-plane.node_count = 1
+    node_pool.control-plane.taints = null
+    node_pool.gpu-workers.labels.accelerator = "gpu"
+    node_pool.gpu-workers.labels.node.kubernetes.io/gpu = "true"
     node_pool.gpu-workers.node_count = 2
+    node_pool.gpu-workers.taints[0].effect = "NoExecute"
+    node_pool.gpu-workers.taints[0].key = "accelerator"
+    node_pool.gpu-workers.taints[0].value = null
+    node_pool.gpu-workers.taints[1].effect = "NoSchedule"
+    node_pool.gpu-workers.taints[1].key = "gpu"
+    node_pool.gpu-workers.taints[1].value = "reserved"
     on_create_timeout = null
     on_destroy_busy = null
     on_failed = null
     project = "demo"
     region = "us-texas-1"
-    security_groups = null
-    self_link = null
+    security_groups = []
+    self_link = "/v1/regions/us-texas-1/projects/demo/compute/clusters/lc-interrupt-with-token"
     ssh_access = null
     ssh_public_keys_wo = null
     state = "creating"
@@ -49,20 +60,24 @@ state:
     tags = null
     tags_all = {}
     timeouts = null
-    uid = "<uid-1>"
+    uid = "<uid-2>"
     vpc = null
-    private cluster_create = {"uid":"<uid-1>","tokenSent":true}
+    private cluster_create = {"uid":"<uid-2>","tokenSent":true,"tagDigest":"<digest-2>"}
+    private cluster_version_intent = {"pin":"/v1/regions/us-texas-1/compute/cluster-types/gpu-training"}
+    private create_unsettled = true
+    private derived_ownership_receipt = "<token-1>"
+    private ownership_digests = {"Token":"<digest-2>","Receipt":"<digest-1>"}
     private ssh_access_recorded = true
     private ssh_key_fingerprints = {}
-    private uid = "<uid-1>"
+    private uid = "<uid-2>"
     identity {"id":"lc-interrupt-with-token","project":"demo","region":"us-texas-1"}
 
 == terraform plan -out=next.tfplan
 exit 0
 requests:
   GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-interrupt-with-token -> 200
-  GET /v1/regions/us-texas-1/compute/cluster-types/gpu-training/versions/<uid-2> -> 200
-  GET /v1/regions/us-texas-1/projects/demo/networking/vpcs?offset=0&limit=500&clusterId=<uid-1> -> 200
+  GET /v1/regions/us-texas-1/compute/cluster-types/gpu-training/versions/<uid-1> -> 200
+  GET /v1/regions/us-texas-1/projects/demo/networking/vpcs?offset=0&limit=500&clusterId=<uid-2> -> 200
   GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-interrupt-with-token/ssh-access -> 200
 output:
   resource_drift k0rdent_kubernetes_cluster.test update
@@ -70,29 +85,41 @@ output:
   Plan: 0 to add, 1 to change, 0 to destroy.
 plan:
   k0rdent_kubernetes_cluster.test [update]  replace=null
-    unknown: api_endpoint state storage_ceiling_gib
+    unknown: api_endpoint cluster_ca_certificate cluster_type_resolved kubernetes_version node_count security_groups self_link state storage_ceiling_gib vpc
 state:
   k0rdent_kubernetes_cluster.test status=""
     adopt_only = null
     allow_replace = null
     api_endpoint = null
+    cluster_ca_certificate = null
     cluster_type = "/v1/regions/us-texas-1/compute/cluster-types/gpu-training"
-    cluster_type_resolved = null
+    cluster_type_resolved = "/v1/regions/us-texas-1/compute/cluster-types/gpu-training/versions/<uid-1>"
+    create_receipt_digest = "<digest-1>"
     create_token = null
     description = null
     display_name = "fake-never-settles"
     id = "lc-interrupt-with-token"
     kubernetes_version = null
-    node_count = null
+    node_count = 3
+    node_pool.control-plane.labels = null
     node_pool.control-plane.node_count = 1
+    node_pool.control-plane.taints = null
+    node_pool.gpu-workers.labels.accelerator = "gpu"
+    node_pool.gpu-workers.labels.node.kubernetes.io/gpu = "true"
     node_pool.gpu-workers.node_count = 2
+    node_pool.gpu-workers.taints[0].effect = "NoExecute"
+    node_pool.gpu-workers.taints[0].key = "accelerator"
+    node_pool.gpu-workers.taints[0].value = null
+    node_pool.gpu-workers.taints[1].effect = "NoSchedule"
+    node_pool.gpu-workers.taints[1].key = "gpu"
+    node_pool.gpu-workers.taints[1].value = "reserved"
     on_create_timeout = null
     on_destroy_busy = null
     on_failed = null
     project = "demo"
     region = "us-texas-1"
-    security_groups = null
-    self_link = null
+    security_groups = []
+    self_link = "/v1/regions/us-texas-1/projects/demo/compute/clusters/lc-interrupt-with-token"
     ssh_access = null
     ssh_public_keys_wo = null
     state = "creating"
@@ -100,24 +127,30 @@ state:
     tags = null
     tags_all = {}
     timeouts = null
-    uid = "<uid-1>"
+    uid = "<uid-2>"
     vpc = null
-    private cluster_create = {"uid":"<uid-1>","tokenSent":true}
+    private cluster_create = {"uid":"<uid-2>","tokenSent":true,"tagDigest":"<digest-2>"}
+    private cluster_version_intent = {"pin":"/v1/regions/us-texas-1/compute/cluster-types/gpu-training"}
+    private create_unsettled = true
+    private derived_ownership_receipt = "<token-1>"
+    private ownership_digests = {"Token":"<digest-2>","Receipt":"<digest-1>"}
     private ssh_access_recorded = true
     private ssh_key_fingerprints = {}
-    private uid = "<uid-1>"
+    private uid = "<uid-2>"
     identity {"id":"lc-interrupt-with-token","project":"demo","region":"us-texas-1"}
 
 == terraform destroy -auto-approve
 exit 0
 requests:
   GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-interrupt-with-token -> 200
-  GET /v1/regions/us-texas-1/compute/cluster-types/gpu-training/versions/<uid-2> -> 200
-  GET /v1/regions/us-texas-1/projects/demo/networking/vpcs?offset=0&limit=500&clusterId=<uid-1> -> 200
+  GET /v1/regions/us-texas-1/compute/cluster-types/gpu-training/versions/<uid-1> -> 200
+  GET /v1/regions/us-texas-1/projects/demo/networking/vpcs?offset=0&limit=500&clusterId=<uid-2> -> 200
   GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-interrupt-with-token/ssh-access -> 200
   GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-interrupt-with-token -> 200
+  (repeated)
   DELETE /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-interrupt-with-token -> 409
   GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-interrupt-with-token -> 200
+  (repeated)
   POST /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-interrupt-with-token/cancel -> 202 {"executionId":"<execution-1>"}
   GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-interrupt-with-token -> 200
   (repeated)
