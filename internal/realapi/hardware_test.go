@@ -599,7 +599,7 @@ func (sc *scenario) run(t *testing.T) {
 	sc.cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	sc.cmd.Env = env(map[string]string{envVar("ENDPOINT"): sc.landURL, "REAL_API_CONFIRM": sc.host, "REAL_API_HARDWARE_TEST_LOOPBACK": "1",
 		envVar("REGION"): "us-texas-1", envVar("PROJECT"): "demo", envVar("CLIENT_ID"): sc.secrets["FAKE_CLIENT_ID"],
-		envVar("CLIENT_SECRET"): sc.secrets["FAKE_CLIENT_SECRET"], envVar("POLL_INTERVAL"): sc.poll, "REAL_API_CLUSTER_TYPE": "gpu-training",
+		envVar("CLIENT_SECRET"): sc.secrets["FAKE_CLIENT_SECRET"], envVar("POLL_INTERVAL"): sc.poll, "REAL_API_CLUSTER_TYPE": "gpu-chain",
 		"REAL_API_VERSION": "v1.3.0-rc.5", "REAL_API_LANDSCAPE": "stand-in", "REAL_API_HEARTBEAT": "5", "REAL_API_MINT_PACE": "0",
 		"REAL_API_BUILD_OFF": sc.off}, envVar("API_KEY"), "REAL_API_KUBE_CONTEXT", "REAL_API_ADDRESS_POOL", "REAL_API_KEEP")
 	if err := sc.cmd.Start(); err != nil {

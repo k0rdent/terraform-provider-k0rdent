@@ -502,10 +502,10 @@ func TestAPeeringRefusesOnlyTheLocalVPC(t *testing.T) {
 
 // What a project delete does to what the project holds, as the contract
 // states it for deleteProjectInOrg: it is refused while the project holds
-// clusters, and nothing else holds it up. Networks and the rest "key the
+// clusters or registered file stores. Networks and the rest "key the
 // project id and are NOT removed by this call, so they remain addressable
 // under the new project" when one is created with the same id.
-func TestAProjectDeleteWaitsOnClustersAndLeavesTheRest(t *testing.T) {
+func TestAProjectDeleteWaitsOnClustersAndFileStores(t *testing.T) {
 	s := newState()
 	org := map[string]string{"orgId": "org-demo", "project": "doomed"}
 	create := func() {
@@ -539,6 +539,8 @@ func TestAProjectDeleteWaitsOnClustersAndLeavesTheRest(t *testing.T) {
 		in(t, s.getCluster, http.MethodGet, "r", "doomed", cluster, "")
 	}
 
+	checkProjectWaitsForFileStoreTeardown(t, s, org)
+
 	// The network does not hold the delete up.
 	if code, out := in(t, s.deleteProjectInOrg, http.MethodDelete, "", "", org, ""); code != http.StatusNoContent {
 		t.Fatalf("delete with only a network: %d %v", code, out)
@@ -553,6 +555,26 @@ func TestAProjectDeleteWaitsOnClustersAndLeavesTheRest(t *testing.T) {
 	create()
 	if code, out := in(t, s.getNetwork, http.MethodGet, "r", "doomed", map[string]string{"id": "n"}, ""); code != http.StatusOK {
 		t.Errorf("the network under the re-created project: %d %v", code, out)
+	}
+}
+
+func checkProjectWaitsForFileStoreTeardown(t *testing.T, s *state, org map[string]string) {
+	t.Helper()
+	project := org["project"]
+	store := map[string]string{"id": "fs"}
+	if code, out := in(t, s.createFileStore, http.MethodPost, "r", project, nil,
+		`{"id":"fs","shareType":"general","capacityGiB":100}`); code != http.StatusCreated {
+		t.Fatalf("file store: %d %v", code, out)
+	}
+	settleIn(t, s.getFileStore, project, store)
+	if code, out := in(t, s.deleteFileStore, http.MethodDelete, "r", project, store, ""); code != http.StatusNoContent {
+		t.Fatalf("file store delete: %d %v", code, out)
+	}
+	if code, out := in(t, s.deleteProjectInOrg, http.MethodDelete, "", "", org, ""); code != http.StatusConflict {
+		t.Fatalf("delete with a file store still tearing down: %d %v", code, out)
+	}
+	for range deleteWaiterProbeReads {
+		in(t, s.getFileStore, http.MethodGet, "r", project, store, "")
 	}
 }
 
@@ -603,7 +625,7 @@ func TestAReCreatedProjectListsWhatItsPredecessorHeld(t *testing.T) {
 	s := newState()
 	org := map[string]string{"orgId": "org-demo", "project": "p"}
 	region := projectRegion
-	kept := map[string]bool{"instance group": true, "network": true, "subnet": true, "security group": true, "file store": true}
+	kept := map[string]bool{"instance group": true, "network": true, "subnet": true, "security group": true}
 	lists := map[string]func() (http.HandlerFunc, map[string]string, string){}
 	for _, k := range scopedKinds {
 		if !kept[k.name] {
@@ -656,7 +678,7 @@ func TestAReCreatedProjectListsWhatItsPredecessorHeld(t *testing.T) {
 		return nil
 	}
 	uids := map[string]string{}
-	requiredUID := map[string]bool{"VPC": true, "instance group": true, "security group": true, "file store": true}
+	requiredUID := map[string]bool{"VPC": true, "instance group": true, "security group": true}
 	for name, list := range lists {
 		h, path, key := list()
 		id := "x"
@@ -699,5 +721,52 @@ func TestAReCreatedProjectListsWhatItsPredecessorHeld(t *testing.T) {
 		if uid, hasUID := row["uid"].(string); uids[name] != "" && (!hasUID || uid != uids[name]) {
 			t.Errorf("%s under the project made again has UID %v, want %s", name, row["uid"], uids[name])
 		}
+	}
+}
+
+func TestProjectDeleteRefusesUnconfirmedFileStorePresence(t *testing.T) {
+	s := newState()
+	org := map[string]string{"orgId": "org-demo", "project": "doomed"}
+	if code, out := in(t, s.createProjectInOrg, http.MethodPost, "", "", org,
+		`{"id":"doomed","region":"us-texas-1","displayName":"fake-file-store-count-unavailable"}`); code != http.StatusCreated {
+		t.Fatalf("project: %d %v", code, out)
+	}
+	if code, out := in(t, s.deleteProjectInOrg, http.MethodDelete, "", "", org, ""); code != http.StatusServiceUnavailable {
+		t.Fatalf("delete with unavailable file store count: %d %v", code, out)
+	}
+	if code, out := in(t, s.getProjectInOrg, http.MethodGet, "", "", org, ""); code != http.StatusOK || out["status"] != "active" {
+		t.Fatalf("project after refused delete: %d %v", code, out)
+	}
+	if code, out := in(t, s.updateProjectInOrg, http.MethodPatch, "", "", org, `{"displayName":"Count available"}`); code != http.StatusOK {
+		t.Fatalf("project update: %d %v", code, out)
+	}
+	store := map[string]string{"id": "fs"}
+	if code, out := in(t, s.createFileStore, http.MethodPost, "r", "doomed", nil,
+		`{"id":"fs","shareType":"general","capacityGiB":100}`); code != http.StatusCreated {
+		t.Fatalf("file store: %d %v", code, out)
+	}
+	settleIn(t, s.getFileStore, "doomed", store)
+	force := httptest.NewRequest(http.MethodDelete, "/?force=true", nil)
+	for k, v := range map[string]string{"region": "r", "project": "doomed", "id": "fs"} {
+		force.SetPathValue(k, v)
+	}
+	rec := httptest.NewRecorder()
+	s.deleteFileStore(rec, force)
+	if rec.Code != http.StatusNoContent {
+		t.Fatalf("force delete: %d %s", rec.Code, rec.Body.String())
+	}
+	if code, out := in(t, s.getFileStore, http.MethodGet, "r", "doomed", store, ""); code != http.StatusNotFound {
+		t.Fatalf("file store after force delete: %d %v", code, out)
+	}
+	if code, out := in(t, s.deleteProjectInOrg, http.MethodDelete, "", "", org, ""); code != http.StatusConflict {
+		t.Fatalf("delete with force-deleted file store awaiting confirmation: %d %v", code, out)
+	}
+	for range 2 {
+		if code, out := in(t, s.confirmFileStoreRemoval, http.MethodPost, "r", "doomed", store, ""); code != http.StatusNoContent {
+			t.Fatalf("confirm removal: %d %v", code, out)
+		}
+	}
+	if code, out := in(t, s.deleteProjectInOrg, http.MethodDelete, "", "", org, ""); code != http.StatusNoContent {
+		t.Fatalf("delete after confirming removal: %d %v", code, out)
 	}
 }

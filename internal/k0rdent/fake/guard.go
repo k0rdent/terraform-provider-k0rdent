@@ -236,6 +236,10 @@ func (rs runSecrets) mintWith(account func(clientID, secret string) bool, w http
 		return
 	}
 
+	rs.writeMintedToken(w, token, scope)
+}
+
+func (rs runSecrets) writeMintedToken(w http.ResponseWriter, token string, scope principal) {
 	lifetime := defaultTokenLifetime
 	if rs.issued != nil {
 		var err error

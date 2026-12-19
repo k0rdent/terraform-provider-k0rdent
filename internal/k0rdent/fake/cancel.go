@@ -36,12 +36,8 @@ func (s *state) cancelCluster(w http.ResponseWriter, r *http.Request) {
 	if c.op != nil {
 		running = c.op.executionID
 	}
-	if (c.state == "failed" || c.state == "active") && c.op != nil && c.op.status == "cancelled" && running == body.ExecutionID {
-		writeJSON(w, http.StatusOK, s.clusterBody(region, c, false))
-		return
-	}
-	if c.op != nil && c.op.status == "cancelling" && running == body.ExecutionID {
-		writeJSON(w, http.StatusAccepted, s.clusterBody(region, c, false))
+	if status := c.cancelReplayStatus(running, body.ExecutionID); status != 0 {
+		writeJSON(w, status, s.clusterBody(region, c, false))
 		return
 	}
 	if (c.state == "creating" || c.state == "updating") && running != body.ExecutionID {
@@ -61,7 +57,17 @@ func (s *state) cancelCluster(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusAccepted, s.clusterBody(region, c, false))
 }
 
-func (c *cluster) settleCancel() (bool, error) {
+func (c *cluster) cancelReplayStatus(running, requested string) int {
+	if (c.state == "failed" || c.state == "active") && c.op != nil && c.op.status == "cancelled" && running == requested {
+		return http.StatusOK
+	}
+	if c.op != nil && c.op.status == "cancelling" && running == requested {
+		return http.StatusAccepted
+	}
+	return 0
+}
+
+func (c *cluster) settleCancel(o *objects) (bool, error) {
 	if c.op == nil || c.op.status != "cancelling" {
 		return false, nil
 	}
@@ -71,7 +77,7 @@ func (c *cluster) settleCancel() (bool, error) {
 	}
 	c.reads = 0
 	if nameCarries(c.displayName, cancelLoses) {
-		return true, c.complete()
+		return true, c.complete(o)
 	}
 	if c.targets != nil && c.upgradeTo == nil && !nameCarries(c.displayName, scaleCancelUnconfirmed) {
 		c.targets = nil

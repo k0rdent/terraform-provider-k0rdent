@@ -12,7 +12,7 @@ import (
 )
 
 func TestFakeCommandRequiresLoopbackAndACredentialsFile(t *testing.T) {
-	const child = "FAKEAPI_TEST_CHILD"
+	const child = "TEST_FAKE_API_CHILD"
 	if os.Getenv(child) == "1" {
 		sep := slices.Index(os.Args, "--")
 		if sep == -1 {
