@@ -45,7 +45,8 @@ func listSubnets(ctx context.Context, meta *Meta, target clusterTarget, networkI
 				return page[network.Subnet]{}, refusePage(noSuchNetwork,
 					fmt.Sprintf("No network named %q in project %q of region %q.", networkID, target.project, target.region))
 			}
-			return listPageFromResponse(got, err, func(payload *network.SubnetPage) page[network.Subnet] {
+			decoded, resp, raw, err := readJSON200(got, err)
+			return decodePage(decoded, resp, raw, err, func(payload *network.SubnetPage) page[network.Subnet] {
 				return page[network.Subnet]{items: payload.Subnets, total: payload.TotalCount}
 			})
 		})
@@ -200,11 +201,7 @@ func listFileStores(ctx context.Context, meta *Meta, target clusterTarget, diags
 			return scope.Client.ListFileStores(ctx, target.region, target.project, query)
 		})
 	items, err := behavior.CollectItems(rows)
-	if err != nil {
-		addListError(diags, "file stores", catalogLimitError(err, filestore.ErrPageLimit, "file stores", pager.maxPages))
-		return nil, false
-	}
-	return items, true
+	return reportList(diags, "file stores", items, catalogLimitError(err, filestore.ErrPageLimit, "file stores", pager.maxPages))
 }
 
 type iamScope struct{ Client iam.Catalog }

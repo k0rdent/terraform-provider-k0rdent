@@ -19,28 +19,26 @@ var (
 
 const rolesDataSourceSuffix = nameRoles
 
-func newRolesDataSource() datasource.DataSource { return &rolesDataSource{} }
+func newRolesDataSource() datasource.DataSource {
+	return &rolesDataSource{dataSourceBase: dataSourceBase{suffix: rolesDataSourceSuffix}}
+}
 
-type rolesDataSource struct{ meta *Meta }
+type rolesDataSource struct{ dataSourceBase }
 
 type rolesModel struct {
 	OrganizationID   types.String     `tfsdk:"organization_id"`
 	Scope            types.String     `tfsdk:"scope"`
 	DisplayNameRegex types.String     `tfsdk:"display_name_regex"`
 	Roles            []roleEntryModel `tfsdk:"roles"`
-	IDs              types.List       `tfsdk:"ids"`
+	IDs              []string         `tfsdk:"ids"`
 }
 
 type roleEntryModel struct {
 	ID          types.String `tfsdk:"id"`
 	DisplayName types.String `tfsdk:"display_name"`
 	Description types.String `tfsdk:"description"`
-	Scopes      types.List   `tfsdk:"scopes"`
-	Permissions types.List   `tfsdk:"permissions"`
-}
-
-func (d *rolesDataSource) Metadata(_ context.Context, _ datasource.MetadataRequest, resp *datasource.MetadataResponse) {
-	resp.TypeName = ResourceName(rolesDataSourceSuffix)
+	Scopes      []string     `tfsdk:"scopes"`
+	Permissions []string     `tfsdk:"permissions"`
 }
 
 func (d *rolesDataSource) Schema(_ context.Context, _ datasource.SchemaRequest, resp *datasource.SchemaResponse) {
@@ -50,11 +48,7 @@ func (d *rolesDataSource) Schema(_ context.Context, _ datasource.SchemaRequest, 
 			"them, are role `id`s such as `compute-admin`. This is where to read what each one is. A role " +
 			"can be bound only at the tiers its `scopes` list.",
 		Attributes: map[string]schema.Attribute{
-			nameOrganizationID: schema.StringAttribute{
-				Required:            true,
-				MarkdownDescription: "The organization whose roles to list.",
-				Validators:          idValidators(),
-			},
+			nameOrganizationID: requiredBoundedDataSourceID("The organization whose roles to list."),
 			nameScope: schema.StringAttribute{
 				Optional: true,
 				MarkdownDescription: "Only return roles that can be bound at this tier: " +
@@ -62,55 +56,24 @@ func (d *rolesDataSource) Schema(_ context.Context, _ datasource.SchemaRequest, 
 				Validators: []validator.String{oneOfEnum(k0rdent.RoleScopesValues())},
 			},
 			nameDisplayNameRegex: displayNameRegexAttribute(nameRoles),
-			nameRoles: schema.ListNestedAttribute{
-				Computed: true,
-				MarkdownDescription: "The roles, sorted by `id`. Address them with `for_each` rather " +
-					"than an index: a new role shifts every index after it.",
-				NestedObject: schema.NestedAttributeObject{
-					Attributes: map[string]schema.Attribute{
-						"id": schema.StringAttribute{
-							Computed:            true,
-							MarkdownDescription: "The id a service account's `roles` list.",
-						},
-						nameDisplayName: schema.StringAttribute{
-							Computed:            true,
-							MarkdownDescription: "Human-readable name the role is shown under.",
-						},
-						nameDescription: schema.StringAttribute{
-							Computed:            true,
-							MarkdownDescription: "What the role is for, if the platform says.",
-						},
-						nameScopes: schema.ListAttribute{
-							Computed:            true,
-							ElementType:         types.StringType,
-							MarkdownDescription: "The tiers the role can be bound at: `platform`, `org`, `project`.",
-						},
-						"permissions": schema.ListAttribute{
-							Computed:            true,
-							ElementType:         types.StringType,
-							MarkdownDescription: "The permissions the role grants, in the platform's order.",
-						},
-					},
-				},
-			},
-			"ids": schema.ListAttribute{
-				Computed:            true,
-				ElementType:         types.StringType,
-				MarkdownDescription: "Just the ids, for `contains` and `for_each`. Same order as `roles`.",
-			},
+			nameRoles: computedObjectList("The roles, sorted by `id`. Address them with `for_each` rather "+
+				"than an index: a new role shifts every index after it.",
+				map[string]schema.Attribute{
+					"id":            computedString("The id a service account's `roles` list."),
+					nameDisplayName: computedString("Human-readable name the role is shown under."),
+					nameDescription: computedString("What the role is for, if the platform says."),
+					nameScopes:      computedStringList("The tiers the role can be bound at: `platform`, `org`, `project`."),
+					"permissions":   computedStringList("The permissions the role grants, in the platform's order."),
+				}),
+			"ids": computedStringList("Just the ids, for `contains` and `for_each`. Same order as `roles`."),
 		},
 	}
 	documentDataSourceSchema(&resp.Schema, &resp.Diagnostics)
 }
 
-func (d *rolesDataSource) Configure(_ context.Context, req datasource.ConfigureRequest, resp *datasource.ConfigureResponse) {
-	d.meta = configureMeta(req.ProviderData, &resp.Diagnostics)
-}
-
 func (d *rolesDataSource) Read(ctx context.Context, req datasource.ReadRequest, resp *datasource.ReadResponse) {
 	var data rolesModel
-	resp.Diagnostics.Append(req.Config.Get(ctx, &data)...)
-	if resp.Diagnostics.HasError() || !providerConfigured(d.meta, &resp.Diagnostics) {
+	if !getDataSourceConfig(ctx, req.Config, &data, &resp.Diagnostics) || !providerConfigured(d.meta, &resp.Diagnostics) {
 		return
 	}
 	org := data.OrganizationID.ValueString()
@@ -135,20 +98,15 @@ func (d *rolesDataSource) Read(ctx context.Context, req datasource.ReadRequest, 
 	}
 	data.Roles = make([]roleEntryModel, 0, len(roles))
 	for _, r := range roles {
-		scopeList, diags := types.ListValueFrom(ctx, types.StringType, enumStrings(r.Scopes...))
-		resp.Diagnostics.Append(diags...)
-		perms, diags := types.ListValueFrom(ctx, types.StringType, r.Permissions)
-		resp.Diagnostics.Append(diags...)
 		data.Roles = append(data.Roles, roleEntryModel{
 			ID:          types.StringValue(r.Id),
 			DisplayName: types.StringValue(r.DisplayName),
 			Description: stringOrNull(r.Description),
-			Scopes:      scopeList,
-			Permissions: perms,
+			Scopes:      enumStrings(r.Scopes...),
+			Permissions: r.Permissions,
 		})
 	}
-	list, diags := listedIDs(ctx, data.Roles, func(row roleEntryModel) types.String { return row.ID })
-	resp.Diagnostics.Append(diags...)
-	data.IDs = list
+	data.IDs = listedIDs(data.Roles, func(row roleEntryModel) types.String { return row.ID })
+
 	resp.Diagnostics.Append(resp.State.Set(ctx, &data)...)
 }

@@ -32,7 +32,7 @@ func TestAReducedOrganizationRowReadsNoDescription(t *testing.T) {
 	}))
 	t.Cleanup(server.Close)
 
-	resp := readTestDataSource(t, &organizationsDataSource{meta: testClusterMeta(t, server.URL, time.Minute)}, nil)
+	resp := readTestDataSource(t, &organizationsDataSource{dataSourceBase: dataSourceBase{meta: testClusterMeta(t, server.URL, time.Minute)}}, nil)
 	if resp.Diagnostics.HasError() {
 		t.Fatalf("read: %v", resp.Diagnostics.Errors())
 	}
@@ -65,7 +65,7 @@ func TestAnOrganizationWithNoDescriptionReadsNull(t *testing.T) {
 	}))
 	t.Cleanup(server.Close)
 
-	resp := readTestDataSource(t, &organizationDataSource{meta: testClusterMeta(t, server.URL, time.Minute)},
+	resp := readTestDataSource(t, &organizationDataSource{dataSourceBase: dataSourceBase{meta: testClusterMeta(t, server.URL, time.Minute)}},
 		map[string]tftypes.Value{"id": str("o")})
 	if resp.Diagnostics.HasError() {
 		t.Fatalf("read: %v", resp.Diagnostics.Errors())
@@ -98,7 +98,7 @@ func projectRows(t *testing.T) *httptest.Server {
 }
 
 func TestAProjectWithNoNameOrDescriptionReadsNullInTheList(t *testing.T) {
-	resp := readTestDataSource(t, &projectsDataSource{meta: testClusterMeta(t, projectRows(t).URL, time.Minute)}, nil)
+	resp := readTestDataSource(t, &projectsDataSource{dataSourceBase: dataSourceBase{meta: testClusterMeta(t, projectRows(t).URL, time.Minute)}}, nil)
 	if resp.Diagnostics.HasError() {
 		t.Fatalf("read: %v", resp.Diagnostics.Errors())
 	}
@@ -130,7 +130,7 @@ func TestProjectIDsFollowTheSortedProjectRows(t *testing.T) {
 		}})
 	}))
 	defer server.Close()
-	resp := readTestDataSource(t, &projectsDataSource{meta: testClusterMeta(t, server.URL, time.Minute)}, nil)
+	resp := readTestDataSource(t, &projectsDataSource{dataSourceBase: dataSourceBase{meta: testClusterMeta(t, server.URL, time.Minute)}}, nil)
 	var got projectsModel
 	resp.Diagnostics.Append(resp.State.Get(context.Background(), &got)...)
 	if resp.Diagnostics.HasError() || len(got.Projects) != 4 {
@@ -139,15 +139,13 @@ func TestProjectIDsFollowTheSortedProjectRows(t *testing.T) {
 	if got.Projects[1].OrganizationID.ValueString() != "north" || got.Projects[2].OrganizationID.ValueString() != "south" {
 		t.Errorf("project rows with the same ID are out of organization order: %v", got.Projects)
 	}
-	var ids []string
-	diags := got.IDs.ElementsAs(context.Background(), &ids, false)
-	if diags.HasError() || !slices.Equal(ids, []string{"a", "a", "z"}) {
-		t.Errorf("project IDs = %v, want [a a z], diagnostics %v", ids, diags)
+	if !slices.Equal(got.IDs, []string{"a", "a", "z"}) {
+		t.Errorf("project IDs = %v, want [a a z]", got.IDs)
 	}
 }
 
 func TestAProjectWithNoNameOrDescriptionReadsNull(t *testing.T) {
-	resp := readTestDataSource(t, &projectDataSource{meta: testClusterMeta(t, projectRows(t).URL, time.Minute)},
+	resp := readTestDataSource(t, &projectDataSource{dataSourceBase: dataSourceBase{meta: testClusterMeta(t, projectRows(t).URL, time.Minute)}},
 		map[string]tftypes.Value{"id": str("bare")})
 	if resp.Diagnostics.HasError() {
 		t.Fatalf("read: %v", resp.Diagnostics.Errors())

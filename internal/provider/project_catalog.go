@@ -51,6 +51,6 @@ func projectPages(ctx context.Context, meta *Meta, params k0rdent.ListProjectsPa
 	return func(offset, limit int32) (page[k0rdent.Project], error) {
 		params.Offset, params.Limit = &offset, &limit
 		got, err := meta.projectScope().Client.ListProjects(ctx, &params)
-		return page[k0rdent.Project]{items: rowsOf(got.Projects), total: got.TotalCount}, err
+		return page[k0rdent.Project]{items: derefOrNil(got.Projects), total: got.TotalCount}, err
 	}
 }

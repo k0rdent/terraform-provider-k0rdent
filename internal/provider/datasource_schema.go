@@ -74,6 +74,14 @@ func requiredDataSourceID(description string) schema.StringAttribute {
 	}
 }
 
+func requiredBoundedDataSourceID(description string) schema.StringAttribute {
+	return schema.StringAttribute{
+		Required:            true,
+		MarkdownDescription: description,
+		Validators:          idValidators(),
+	}
+}
+
 func optionalDataSourceID(description string) schema.StringAttribute {
 	return schema.StringAttribute{
 		Optional:            true,

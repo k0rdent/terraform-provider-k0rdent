@@ -152,7 +152,7 @@ func readDeliveries(t *testing.T, api *deliveriesAPI, set map[string]tftypes.Val
 	if _, ok := set["subscription_id"]; !ok {
 		set["subscription_id"] = tftypes.NewValue(tftypes.String, testDeliveriesSubscription)
 	}
-	resp := readTestDataSource(t, &webhookDeliveriesDataSource{meta: meta}, set)
+	resp := readTestDataSource(t, &webhookDeliveriesDataSource{dataSourceBase: dataSourceBase{meta: meta}}, set)
 	var got webhookDeliveriesModel
 	if !resp.Diagnostics.HasError() {
 		resp.Diagnostics.Append(resp.State.Get(context.Background(), &got)...)

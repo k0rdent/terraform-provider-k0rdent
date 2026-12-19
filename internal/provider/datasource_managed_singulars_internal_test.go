@@ -69,7 +69,7 @@ func TestSecurityGroupSchemaReportsAnIncompatibleRuleType(t *testing.T) {
 	rules := ruleAttributes()
 	rules["name"] = rschema.Int64Attribute{}
 	var resp datasource.SchemaResponse
-	securityGroupDataSourceSchema(context.Background(), rules, &resp)
+	securityGroupDataSourceSchema(rules, &resp)
 	if !resp.Diagnostics.HasError() || !strings.Contains(diagText(resp.Diagnostics), "Could not describe security group rules") {
 		t.Errorf("diagnostics = %s, want the incompatible rule schema error", diagText(resp.Diagnostics))
 	}

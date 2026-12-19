@@ -7,7 +7,6 @@ import (
 	"slices"
 	"strings"
 
-	"github.com/hashicorp/terraform-plugin-framework/attr"
 	"github.com/hashicorp/terraform-plugin-framework/datasource"
 	"github.com/hashicorp/terraform-plugin-framework/datasource/schema"
 	"github.com/hashicorp/terraform-plugin-framework/diag"
@@ -46,11 +45,7 @@ type serviceAccountCredentialsDataSource struct{ dataSourceBase }
 
 func serviceAccountScopeAttributes() map[string]schema.Attribute {
 	return map[string]schema.Attribute{
-		nameOrganizationID: schema.StringAttribute{
-			Required:            true,
-			MarkdownDescription: "Organization to search. The service account operations are all inside one.",
-			Validators:          idValidators(),
-		},
+		nameOrganizationID: requiredBoundedDataSourceID("Organization to search. The service account operations are all inside one."),
 		nameScope: schema.StringAttribute{
 			Optional: true,
 			MarkdownDescription: "Search only the accounts at this level: " +
@@ -135,14 +130,6 @@ func listServiceAccountProjectIDs(ctx context.Context, meta *Meta, org string, d
 	return ids, true
 }
 
-func listedObjectType(attrs map[string]schema.Attribute) types.ObjectType {
-	out := map[string]attr.Type{}
-	for name, a := range attrs {
-		out[name] = a.GetType()
-	}
-	return types.ObjectType{AttrTypes: out}
-}
-
 type serviceAccountView struct {
 	ID                    types.String `tfsdk:"id"`
 	DisplayName           types.String `tfsdk:"display_name"`
@@ -160,7 +147,7 @@ type serviceAccountView struct {
 }
 
 func serviceAccountViewFrom(ctx context.Context, sa iam.ServiceAccount) (serviceAccountView, diag.Diagnostics) {
-	roles, diags := types.SetValueFrom(ctx, types.StringType, rowsOf(sa.Roles))
+	roles, diags := types.SetValueFrom(ctx, types.StringType, derefOrNil(sa.Roles))
 	return serviceAccountView{
 		ID:                    types.StringValue(sa.Id),
 		DisplayName:           types.StringValue(sa.DisplayName),
@@ -197,12 +184,12 @@ func serviceAccountViewAttributes() map[string]schema.Attribute {
 }
 
 type serviceAccountsModel struct {
-	OrganizationID   types.String `tfsdk:"organization_id"`
-	Scope            types.String `tfsdk:"scope"`
-	ScopeID          types.String `tfsdk:"scope_id"`
-	Status           types.String `tfsdk:"status"`
-	DisplayNameRegex types.String `tfsdk:"display_name_regex"`
-	ServiceAccounts  types.List   `tfsdk:"service_accounts"`
+	OrganizationID   types.String         `tfsdk:"organization_id"`
+	Scope            types.String         `tfsdk:"scope"`
+	ScopeID          types.String         `tfsdk:"scope_id"`
+	Status           types.String         `tfsdk:"status"`
+	DisplayNameRegex types.String         `tfsdk:"display_name_regex"`
+	ServiceAccounts  []serviceAccountView `tfsdk:"service_accounts"`
 }
 
 func (d *serviceAccountsDataSource) Schema(_ context.Context, _ datasource.SchemaRequest, resp *datasource.SchemaResponse) {
@@ -256,9 +243,7 @@ func (d *serviceAccountsDataSource) Read(ctx context.Context, req datasource.Rea
 	if resp.Diagnostics.HasError() {
 		return
 	}
-	list, diags := types.ListValueFrom(ctx, listedObjectType(serviceAccountViewAttributes()), views)
-	resp.Diagnostics.Append(diags...)
-	data.ServiceAccounts = list
+	data.ServiceAccounts = views
 	resp.Diagnostics.Append(resp.State.Set(ctx, &data)...)
 }
 
@@ -305,12 +290,12 @@ func serviceAccountCredentialViewAttributes() map[string]schema.Attribute {
 }
 
 type serviceAccountCredentialsModel struct {
-	OrganizationID   types.String `tfsdk:"organization_id"`
-	Scope            types.String `tfsdk:"scope"`
-	ScopeID          types.String `tfsdk:"scope_id"`
-	ServiceAccountID types.String `tfsdk:"service_account_id"`
-	Status           types.String `tfsdk:"status"`
-	Issued           types.List   `tfsdk:"issued"`
+	OrganizationID   types.String                   `tfsdk:"organization_id"`
+	Scope            types.String                   `tfsdk:"scope"`
+	ScopeID          types.String                   `tfsdk:"scope_id"`
+	ServiceAccountID types.String                   `tfsdk:"service_account_id"`
+	Status           types.String                   `tfsdk:"status"`
+	Issued           []serviceAccountCredentialView `tfsdk:"issued"`
 }
 
 func (d *serviceAccountCredentialsDataSource) Schema(_ context.Context, _ datasource.SchemaRequest, resp *datasource.SchemaResponse) {
@@ -390,8 +375,6 @@ func (d *serviceAccountCredentialsDataSource) Read(ctx context.Context, req data
 	if !ok {
 		return
 	}
-	list, diags := types.ListValueFrom(ctx, listedObjectType(serviceAccountCredentialViewAttributes()), views)
-	resp.Diagnostics.Append(diags...)
-	data.Issued = list
+	data.Issued = views
 	resp.Diagnostics.Append(resp.State.Set(ctx, &data)...)
 }
