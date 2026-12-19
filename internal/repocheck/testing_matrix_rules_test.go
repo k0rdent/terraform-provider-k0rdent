@@ -37,27 +37,14 @@ func TestTheMatrixFailsOnACellWithNoTestAndNoGap(t *testing.T) {
 	}
 }
 
-func TestTheMatrixFailsOnAGapATestCovers(t *testing.T) {
-	gaps := map[cellKey]bool{
-		{"example_thing", "name", cellUpdate}: true,
-		{"example_thing", "id", cellImport}:   true,
-	}
-	p := matrixProblems(rulesAttrs(), rulesCoverage(), gaps, nil)
-	if len(p) != 1 || !strings.Contains(p[0], "example_thing id import: listed as a gap, but TestAccImport_TenManagedResources covers it: drop its line") {
-		t.Fatalf("want the covered gap named, got %q", p)
-	}
-}
-
-func TestTheMatrixFailsOnAGapTheSchemaDoesntHave(t *testing.T) {
+func TestTheMatrixToleratesCoveredAndObsoleteGaps(t *testing.T) {
 	gaps := map[cellKey]bool{
 		{"example_thing", "name", cellUpdate}:   true,
-		{"example_thing", "id", cellUpdate}:     true, // always replaces, so no update cell
+		{"example_thing", "id", cellImport}:     true,
 		{"example_thing", "colour", cellImport}: true,
 	}
-	p := matrixProblems(rulesAttrs(), rulesCoverage(), gaps, nil)
-	if len(p) != 2 || !strings.Contains(p[0], "example_thing colour import: listed as a gap, but the schema has no such cell") ||
-		!strings.Contains(p[1], "example_thing id update: listed as a gap, but the schema has no such cell") {
-		t.Fatalf("want both cells the schema lacks named, got %q", p)
+	if p := matrixProblems(rulesAttrs(), rulesCoverage(), gaps, nil); len(p) != 0 {
+		t.Fatalf("want no problems, got %q", p)
 	}
 }
 

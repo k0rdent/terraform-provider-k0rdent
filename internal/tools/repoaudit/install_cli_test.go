@@ -3,15 +3,20 @@ package main
 import (
 	"archive/zip"
 	"bytes"
+	"encoding/binary"
 	"fmt"
 	"io"
+	"net/http"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"regexp"
 	"runtime"
 	"slices"
 	"strings"
 	"testing"
+
+	"go.yaml.in/yaml/v3"
 )
 
 // The Terraform and OpenTofu releases CI installs are pinned in
@@ -33,20 +38,43 @@ func readPins(t *testing.T) map[string]cliPin {
 }
 
 // cliVersionsInWorkflows is every Terraform and OpenTofu version a workflow
-// names, as "terraform 1.2.3", from install-cli inputs and matrix lists.
+// names, as "terraform 1.2.3", from the installer's environment and matrix lists.
 func cliVersionsInWorkflows(workflows map[string]string) []string {
-	input := regexp.MustCompile(`(?m)^\s*(terraform|tofu)_version:\s*["']?([0-9]+\.[0-9]+\.[0-9]+)`)
-	matrix := regexp.MustCompile(`(?m)^\s*(terraform|tofu):\s*\[([^\]]*)\]`)
 	var found []string
 	for _, text := range workflows {
-		for _, m := range input.FindAllStringSubmatch(text, -1) {
-			found = append(found, m[1]+" "+m[2])
+		var doc yaml.Node
+		if err := yaml.Unmarshal([]byte(text), &doc); err != nil {
+			continue
 		}
-		for _, m := range matrix.FindAllStringSubmatch(text, -1) {
-			for _, v := range strings.Split(m[2], ",") {
-				found = append(found, m[1]+" "+strings.Trim(v, ` "'`))
+		var walk func(*yaml.Node)
+		walk = func(node *yaml.Node) {
+			if node == nil {
+				return
+			}
+			if node.Kind == yaml.AliasNode {
+				node = node.Alias
+			}
+			if node.Kind == yaml.MappingNode {
+				for i := 0; i+1 < len(node.Content); i += 2 {
+					key, value := node.Content[i], node.Content[i+1]
+					versionKey := strings.ToUpper(key.Value)
+					if tool := strings.ToLower(strings.TrimSuffix(versionKey, "_VERSION")); (tool == "terraform" || tool == "tofu") && value.Kind == yaml.ScalarNode && strings.HasSuffix(versionKey, "_VERSION") && !strings.Contains(value.Value, "${{") {
+						found = append(found, tool+" "+value.Value)
+					}
+					if (key.Value == "terraform" || key.Value == "tofu") && value.Kind == yaml.SequenceNode {
+						for _, version := range value.Content {
+							if version.Kind == yaml.ScalarNode {
+								found = append(found, key.Value+" "+version.Value)
+							}
+						}
+					}
+				}
+			}
+			for _, child := range node.Content {
+				walk(child)
 			}
 		}
+		walk(&doc)
 	}
 	slices.Sort(found)
 	return slices.Compact(found)
@@ -79,13 +107,24 @@ func readWorkflowFiles(t *testing.T) map[string]string {
 	}
 	texts := map[string]string{}
 	for _, f := range files {
-		raw, err := os.ReadFile(f) //nolint:gosec // a workflow in this repository
+		raw, err := os.ReadFile(f)
 		if err != nil {
 			t.Fatal(err)
 		}
 		texts[f] = string(raw)
 	}
 	return texts
+}
+
+func TestWorkflowCLIScalarIsComplete(t *testing.T) {
+	t.Parallel()
+	workflows := map[string]string{"ci.yml": "TERRAFORM_VERSION: \"1.15.5.1\"\nTOFU_VERSION: \"1.12.13 \"\n"}
+	problems := unpinnedCLIs(workflows, readPins(t))
+	for _, want := range []string{"terraform 1.15.5.1", "tofu 1.12.13 "} {
+		if !slices.ContainsFunc(problems, func(p string) bool { return strings.HasPrefix(p, want+" has no lines") }) {
+			t.Errorf("unpinned install input %q accepted with problems=%q", want, problems)
+		}
+	}
 }
 
 // Every Terraform and OpenTofu a workflow installs is pinned for every
@@ -113,7 +152,7 @@ func TestUnpinnedCLIsRefuse(t *testing.T) {
 	for name, edit := range map[string]struct{ pattern, replace, want string }{
 		"a matrix entry":       {`terraform: \["1\.16\.7"`, `terraform: ["1.16.6"`, "terraform 1.16.6 has no lines"},
 		"an install input":     {`tofu_version: "1\.13\.11"`, `tofu_version: "1.13.10"`, "tofu 1.13.10 has no lines"},
-		"a single-job version": {`terraform_version: "1\.17\.2"`, `terraform_version: "1.17.3"`, "terraform 1.17.3 has no lines"},
+		"a single-job version": {`terraform_version: "1\.17\.3"`, `terraform_version: "1.17.4"`, "terraform 1.17.4 has no lines"},
 		"an OpenTofu matrix":   {`tofu: \["1\.12\.13"`, `tofu: ["1.12.12"`, "tofu 1.12.12 has no lines"},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -170,6 +209,22 @@ func TestReadCLIPinsRefusesAMalformedLine(t *testing.T) {
 	}
 }
 
+func TestReadCLIPinsRequiresPatchVersions(t *testing.T) {
+	t.Parallel()
+	for _, fields := range []string{
+		"terraform 1.17/3 linux_amd64 " + strings.Repeat("a", 64),
+		"terraform 1.17.3?extra linux_amd64 " + strings.Repeat("a", 64),
+		"terraform 1.017.3 linux_amd64 " + strings.Repeat("a", 64),
+		"tofu 1.13 linux_amd64 " + strings.Repeat("a", 64),
+		"tofu 1.13.11-rc.1 released 2026-11-01T12:00:00Z",
+	} {
+		_, err := readCLIPins([]byte("# pins\n" + fields + "\n"))
+		if err == nil || !strings.Contains(err.Error(), "ci/pinned-downloads.txt:2") || !strings.Contains(err.Error(), "version") {
+			t.Errorf("pin %q returned %v, want a version error on line 2", fields, err)
+		}
+	}
+}
+
 func zipWith(t *testing.T, name, content string) []byte {
 	t.Helper()
 	var buf bytes.Buffer
@@ -190,61 +245,132 @@ func zipWith(t *testing.T, name, content string) []byte {
 }
 
 // install-cli unpacks only an archive whose SHA-256 is the pinned one, from a
-// download or the cache, and nothing when it isn't.
+// download or the cache, and preserves the existing install when it isn't.
 func TestInstallCLIRefusesAnArchiveThatIsNotPinned(t *testing.T) {
 	platform := runtime.GOOS + "_" + runtime.GOARCH
-	pin := readPins(t)["terraform 1.17.2"]
+	pin := readPins(t)["terraform 1.17.3"]
 	if pin.sha256[platform] == "" {
-		t.Skipf("no terraform 1.17.2 pin for %s", platform)
+		t.Skipf("no terraform 1.17.3 pin for %s", platform)
 	}
 	root := t.TempDir()
 	if err := os.MkdirAll(filepath.Join(root, "ci"), 0o750); err != nil {
 		t.Fatal(err)
 	}
-	line := fmt.Sprintf("terraform 1.17.2 %s %s\n", platform, pin.sha256[platform])
+	line := fmt.Sprintf("terraform 1.17.3 %s %s\n", platform, pin.sha256[platform])
 	if err := os.WriteFile(filepath.Join(root, pinnedDownloads), []byte(line), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	tools := t.TempDir()
-	curl := `#!/bin/sh
-[ "$1" = "-fsSL" ] && [ "$4" = "-o" ] && [ "$6" = "--" ] && [ "$7" = "$REPOAUDIT_WANT_URL" ] || exit 2
-cat "$REPOAUDIT_ARCHIVE_FIXTURE" > "$5"
-`
-	if err := os.WriteFile(filepath.Join(tools, "curl"), []byte(curl), 0o700); err != nil { //nolint:gosec // the fake curl has to run
-		t.Fatal(err)
-	}
-	t.Setenv("PATH", tools+string(os.PathListSeparator)+os.Getenv("PATH"))
-	t.Setenv("REPOAUDIT_WANT_URL", pin.url(platform))
 	cacheDir := t.TempDir()
 	t.Setenv("TOOLS_BIN", cacheDir)
-	fixture := filepath.Join(t.TempDir(), "archive.zip")
-	t.Setenv("REPOAUDIT_ARCHIVE_FIXTURE", fixture)
-	if err := os.WriteFile(fixture, zipWith(t, "terraform", "not the real terraform"), 0o600); err != nil {
-		t.Fatal(err)
-	}
+	fixture := zipWith(t, "terraform", "not the real terraform")
+	client := archiveFixture(t, pin.url(platform), func(w http.ResponseWriter, _ *http.Request) {
+		if _, err := w.Write(fixture); err != nil {
+			t.Error(err)
+		}
+	})
 	// A binary an earlier run unpacked, and a cached archive that changed.
-	if err := os.MkdirAll(filepath.Join(root, ".tools", "cli", "terraform-1.17.2"), 0o750); err != nil {
+	if err := os.MkdirAll(filepath.Join(root, ".tools", "cli", "terraform-1.17.3"), 0o750); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(root, ".tools", "cli", "terraform-1.17.2", "terraform"), []byte("old"), 0o600); err != nil {
+	if err := os.WriteFile(filepath.Join(root, ".tools", "cli", "terraform-1.17.3", "terraform"), []byte("old"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	sys := auditSystem{root: root, temp: t.TempDir(), stdout: io.Discard, stderr: io.Discard}
-	code, err := sys.installCLI([]string{"terraform", "1.17.2"})
+	sys := auditSystem{root: root, temp: t.TempDir(), stdout: io.Discard, stderr: io.Discard, archiveClient: client}
+	code, err := sys.installCLI([]string{"terraform", "1.17.3"})
 	if code == 0 || err == nil || !strings.Contains(err.Error(), "want "+pin.sha256[platform]) {
 		t.Fatalf("a download that isn't the pinned archive was accepted: exit %d, %v", code, err)
 	}
-	if _, err := os.Stat(filepath.Join(root, ".tools", "cli", "terraform-1.17.2")); !os.IsNotExist(err) {
-		t.Fatalf("a refused archive left a binary behind: %v", err)
+	if raw, readErr := os.ReadFile(filepath.Join(root, ".tools", "cli", "terraform-1.17.3", "terraform")); readErr != nil || string(raw) != "old" {
+		t.Fatalf("a refused archive replaced the old binary: %q, %v", raw, err)
 	}
-	if _, err := os.Stat(filepath.Join(cacheDir, pin.filename(platform))); !os.IsNotExist(err) {
-		t.Fatalf("a refused archive stayed in the cache, so the next run can't download it again: %v", err)
+	cachedArchive := filepath.Join(cacheDir, pin.filename(platform))
+	if _, statErr := os.Stat(cachedArchive); !os.IsNotExist(statErr) {
+		t.Fatalf("a refused archive stayed in the cache, so the next run can't download it again: %v", statErr)
 	}
-	for _, args := range [][]string{{"terraform", "1.0.0"}, {"tofu", "1.17.2"}, {"vault", "1.17.2"}, {"terraform"}} {
+	if writeErr := os.WriteFile(cachedArchive, []byte("stale archive"), 0o600); writeErr != nil {
+		t.Fatal(err)
+	}
+	code, err = sys.installCLI([]string{"terraform", "1.17.3"})
+	if code == 0 || err == nil || !strings.Contains(err.Error(), "want "+pin.sha256[platform]) {
+		t.Fatalf("a cached archive that isn't pinned was accepted: exit %d, %v", code, err)
+	}
+	if _, statErr := os.Stat(cachedArchive); !os.IsNotExist(statErr) {
+		t.Fatalf("a refused cached archive stayed in the cache, so the next run can't download it again: %v", statErr)
+	}
+	for _, args := range [][]string{{"terraform", "1.0.0"}, {"tofu", "1.17.3"}, {"vault", "1.17.3"}, {"terraform"}} {
 		if code, err := sys.installCLI(args); code == 0 || err == nil {
 			t.Errorf("install-cli %q was accepted", args)
 		}
 	}
+}
+
+func TestInstallCLIKeepsWorkingBinaryOnFailure(t *testing.T) {
+	platform := runtime.GOOS + "_" + runtime.GOARCH
+	pin := readPins(t)["terraform 1.17.3"]
+	if pin.sha256[platform] == "" {
+		t.Skipf("no terraform 1.17.3 pin for %s", platform)
+	}
+	root := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(root, "ci"), 0o750); err != nil {
+		t.Fatal(err)
+	}
+	line := fmt.Sprintf("terraform 1.17.3 %s %s\n", platform, pin.sha256[platform])
+	if err := os.WriteFile(filepath.Join(root, pinnedDownloads), []byte(line), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	oldCLI := filepath.Join(root, ".tools", "cli", "terraform-1.17.3", "terraform")
+	if err := os.MkdirAll(filepath.Dir(oldCLI), 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(oldCLI, []byte("#!/bin/sh\nprintf 'working\\n'\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("TOOLS_BIN", t.TempDir())
+	client := archiveFixture(t, pin.url(platform), func(w http.ResponseWriter, _ *http.Request) {
+		output, err := exec.Command(oldCLI).CombinedOutput()
+		if err != nil || string(output) != "working\n" {
+			t.Errorf("old executable during download: %q, %v", output, err)
+		}
+		w.WriteHeader(http.StatusNotFound)
+	})
+	sys := auditSystem{root: root, temp: t.TempDir(), stdout: io.Discard, stderr: io.Discard, archiveClient: client}
+	code, err := sys.installCLI([]string{"terraform", "1.17.3"})
+	if code == 0 || err == nil {
+		t.Fatalf("failed reinstall exited %d, %v", code, err)
+	}
+	output, runErr := exec.Command(oldCLI).CombinedOutput()
+	if runErr != nil || string(output) != "working\n" {
+		t.Fatalf("old executable after failed download: %q, %v", output, runErr)
+	}
+}
+
+func corruptZipCRC(t *testing.T, archive []byte, name string) []byte {
+	t.Helper()
+	corrupt := bytes.Clone(archive)
+	for offset := 0; offset+46 <= len(corrupt); {
+		i := bytes.Index(corrupt[offset:], []byte("PK\x01\x02"))
+		if i < 0 {
+			break
+		}
+		i += offset
+		if i+46 > len(corrupt) {
+			break
+		}
+		nameLen := int(binary.LittleEndian.Uint16(corrupt[i+28 : i+30]))
+		extraLen := int(binary.LittleEndian.Uint16(corrupt[i+30 : i+32]))
+		commentLen := int(binary.LittleEndian.Uint16(corrupt[i+32 : i+34]))
+		end := i + 46 + nameLen + extraLen + commentLen
+		if end > len(corrupt) {
+			t.Fatal("truncated central ZIP entry")
+		}
+		if string(corrupt[i+46:i+46+nameLen]) == name {
+			corrupt[i+16] ^= 0xff
+			return corrupt
+		}
+		offset = end
+	}
+	t.Fatalf("no central ZIP entry for %s", name)
+	return nil
 }
 
 func TestUnpackBinaryWritesOnlyTheCLI(t *testing.T) {
@@ -258,7 +384,8 @@ func TestUnpackBinaryWritesOnlyTheCLI(t *testing.T) {
 		return root
 	}
 	dir := open()
-	if err := unpackBinary(zipWith(t, "tofu", "fixture"), "tofu", dir); err != nil {
+	archive := zipWith(t, "tofu", "fixture")
+	if err := unpackBinary(archive, "tofu", dir); err != nil {
 		t.Fatal(err)
 	}
 	entries, err := os.ReadDir(dir.Name())
@@ -269,7 +396,23 @@ func TestUnpackBinaryWritesOnlyTheCLI(t *testing.T) {
 	if err != nil || info.Mode().Perm()&0o100 == 0 {
 		t.Fatalf("tofu isn't executable: %v, %v", info, err)
 	}
-	if err := unpackBinary(zipWith(t, "terraform", "fixture"), "tofu", open()); err == nil {
+	raw, err := os.ReadFile(filepath.Join(dir.Name(), "tofu"))
+	if err != nil || string(raw) != "fixture tofu" {
+		t.Fatalf("tofu contents %q, %v; want archived bytes", raw, err)
+	}
+	if unpackErr := unpackBinary(zipWith(t, "terraform", "fixture"), "tofu", open()); unpackErr == nil {
 		t.Fatal("an archive without tofu was accepted")
+	}
+
+	corruptDir := open()
+	if writeErr := os.WriteFile(filepath.Join(corruptDir.Name(), "tofu"), []byte("old"), 0o700); writeErr != nil {
+		t.Fatal(err)
+	}
+	if unpackErr := unpackBinary(corruptZipCRC(t, archive, "tofu"), "tofu", corruptDir); unpackErr == nil {
+		t.Fatal("an archive with a bad CRC was accepted")
+	}
+	raw, err = os.ReadFile(filepath.Join(corruptDir.Name(), "tofu"))
+	if err != nil || string(raw) != "old" {
+		t.Fatalf("bad CRC replaced the old executable: %q, %v", raw, err)
 	}
 }

@@ -216,15 +216,72 @@ tool github.com/example/tool/v2/cmd/runner
 	}
 }
 
+func TestRepositoryAdvisoriesUseLongestMatchingModule(t *testing.T) {
+	t.Parallel()
+	const payload = `[{"ghsa_id":"GHSA-fixture","state":"published","vulnerabilities":[{"package":{"ecosystem":"go","name":"github.com/aws/aws-sdk-go-v2/service/s3"},"vulnerable_version_range":"< 1.4.0"}]}]`
+	page, err := decodeAdvisoryPage(strings.NewReader(payload))
+	if err != nil {
+		t.Fatal(err)
+	}
+	core := goDependency{Path: "github.com/aws/aws-sdk-go-v2", Version: "v1.2.0"}
+	for _, tc := range []struct {
+		name, version string
+		want          []string
+	}{
+		{name: "patched nested module", version: "v1.9.0"},
+		{name: "vulnerable nested module", version: "v1.3.0", want: []string{"github.com/aws/aws-sdk-go-v2/service/s3 v1.3.0 is affected by GHSA-fixture (< 1.4.0)"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			s3 := goDependency{Path: "github.com/aws/aws-sdk-go-v2/service/s3", Version: tc.version}
+			got, err := matchRepositoryAdvisories([][]repositoryAdvisory{page}, []goDependency{core, s3}, noReviewedAdvisory)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !slices.Equal(got, tc.want) {
+				t.Fatalf("findings %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestReviewAdvisoryChecksAllSelectedVersions(t *testing.T) {
+	t.Parallel()
+	const payload = `[{"ghsa_id":"GHSA-fixture","state":"published","vulnerabilities":[{"package":{"ecosystem":"go","name":"github.com/aws/aws-sdk-go-v2/service/s3"},"vulnerable_version_range":"< 1.4.0"}]}]`
+	page, err := decodeAdvisoryPage(strings.NewReader(payload))
+	if err != nil {
+		t.Fatal(err)
+	}
+	selected := []goDependency{
+		{Path: "github.com/aws/aws-sdk-go-v2/service/s3", Version: "v1.9.0"},
+		{Path: "github.com/aws/aws-sdk-go-v2/service/s3", Version: "v1.3.0"},
+	}
+	got, err := matchRepositoryAdvisories([][]repositoryAdvisory{page}, selected, noReviewedAdvisory)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 1 || !strings.Contains(got[0], "v1.3.0") {
+		t.Errorf("fixture findings=%v, want the selected v1.3.0 finding", got)
+	}
+}
+
 func TestRepositoryAdvisoriesRejectIncompleteCollection(t *testing.T) {
 	t.Parallel()
-	for _, response := range []string{"", "{}", "null"} {
+	for _, response := range []string{"", "{}", "null", "[]\n{", "[] trailing garbage"} {
 		if _, err := decodeAdvisoryPage(strings.NewReader(response)); err == nil {
 			t.Errorf("incomplete advisory response %q was accepted", response)
 		}
 	}
 	if _, err := matchRepositoryAdvisories([][]repositoryAdvisory{{{}}}, nil, noReviewedAdvisory); err == nil {
 		t.Error("advisory missing its identifier and state was accepted")
+	}
+}
+
+func TestRepositoryAdvisoriesRejectOversizedPage(t *testing.T) {
+	t.Parallel()
+	payload := "[]" + strings.Repeat(" ", 32<<20)
+	if _, err := decodeAdvisoryPage(strings.NewReader(payload)); err == nil {
+		t.Fatal("an advisory page larger than 32 MiB was accepted as complete")
 	}
 }
 

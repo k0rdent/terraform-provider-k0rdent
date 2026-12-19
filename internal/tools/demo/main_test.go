@@ -9,7 +9,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -18,6 +17,7 @@ import (
 
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/apiaudit"
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/cliout"
+	"github.com/k0rdent/terraform-provider-k0rdent/internal/execpath"
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/quiet"
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/testwait"
 )
@@ -70,19 +70,23 @@ func TestStopFakeUsesTheOwnerToken(t *testing.T) {
 	t.Run("listener closes before acknowledging shutdown", func(t *testing.T) { checkOwnedFakeShutdown(t, true) })
 }
 
-func TestStopFakePreservesRunFilesWhenCurlFails(t *testing.T) {
+func TestStopFakePreservesRunFilesWhenProbeFails(t *testing.T) {
 	dir := t.TempDir()
-	curl := filepath.Join(dir, "curl")
-	if err := os.WriteFile(curl, []byte("#!/bin/sh\nexit 2\n"), 0o700); err != nil {
-		t.Fatal(err)
-	}
-	t.Setenv("PATH", dir)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		conn, _, err := http.NewResponseController(w).Hijack()
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		_ = conn.Close()
+	}))
+	defer server.Close()
 
 	d := &demo{runDir: dir, portFile: filepath.Join(dir, "endpoint"), secretsFile: filepath.Join(dir, "fake-secrets.env")}
 	var stdout strings.Builder
 	d.out, d.errOut = cliout.New(&stdout), cliout.New(io.Discard)
 	t.Setenv("TF_BIN", "false")
-	if err := os.WriteFile(d.portFile, []byte("http://127.0.0.1:8080\n"), 0o600); err != nil {
+	if err := os.WriteFile(d.portFile, []byte(server.URL+"\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	secrets := "FAKE_OWNER_TOKEN='token'\n"
@@ -102,7 +106,7 @@ func TestStopFakePreservesRunFilesWhenCurlFails(t *testing.T) {
 		{"demo-env", d.printEnvOfRunning},
 	} {
 		t.Run(action.name, func(t *testing.T) {
-			if err := action.run(); err == nil || !strings.Contains(err.Error(), "owner-token readiness check failed: curl") {
+			if err := action.run(); err == nil || !strings.Contains(err.Error(), "owner-token readiness check failed:") {
 				t.Errorf("got %v, want the owner-token readiness probe error", err)
 			}
 			for _, path := range []string{d.portFile, d.secretsFile} {
@@ -113,7 +117,7 @@ func TestStopFakePreservesRunFilesWhenCurlFails(t *testing.T) {
 		})
 	}
 	if strings.Contains(stdout.String(), "already stopped") {
-		t.Errorf("curl failure was reported as a stopped fake:\n%s", stdout.String())
+		t.Errorf("HTTP failure was reported as a stopped fake:\n%s", stdout.String())
 	}
 }
 
@@ -348,7 +352,7 @@ esac
 		!strings.Contains(out, "stopped the owned fake control plane") {
 		t.Fatalf("a replacement wasn't refused and cleaned up: %v\n%s", ok, out)
 	}
-	transcript, err := os.ReadFile(calls) //nolint:gosec // the test's own stub recorded it
+	transcript, err := os.ReadFile(calls)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -415,7 +419,7 @@ func checkFailedDemoCleanup(t *testing.T, bin, dir string) {
 		if out, ok := runDemoEnv(t, bin, dir, "", c.env, c.mode); ok || !strings.Contains(out, "stopped the owned fake control plane") {
 			t.Fatalf("a failed %s didn't stop its fake: %v\n%s", c.mode, ok, out)
 		}
-		if ps, _ := quiet.Run(nil, "", "ps", "-eo", "command"); strings.Contains(ps, filepath.Join(dir, "fakeapi")) {
+		if ps, _ := quiet.Run(nil, "", exec.Command("ps", "-eo", "command")); strings.Contains(ps, filepath.Join(dir, "fakeapi")) {
 			t.Fatalf("a failed %s left its fake running:\n%s", c.mode, ps)
 		}
 	}
@@ -666,7 +670,7 @@ func TestDemoTextMatchesCurrentFake(t *testing.T) {
 		t.Fatal(err)
 	}
 	text := string(raw)
-	if !strings.Contains(text, "docs/local-demo.md") {
+	if !strings.Contains(text, "docs/guides/local-demo.md") {
 		t.Error("the demo doesn't link to its current documentation")
 	}
 	for _, outdated := range []string{"Read the header of internal/tools/demo/main.go", "drops an empty tag map"} {
@@ -711,16 +715,20 @@ func TestDemoWorkersIsTarget(t *testing.T) {
 				t.Fatal(err)
 			}
 			var output strings.Builder
-			d := &demo{tfDir: dir, tfBin: cli, env: append(os.Environ(), "DEMO_TEST_CALLS="+calls),
+			pinned, err := execpath.PinTerraformCLI(cli)
+			if err != nil {
+				t.Fatal(err)
+			}
+			d := &demo{tfDir: dir, tfBin: pinned, env: append(os.Environ(), "DEMO_TEST_CALLS="+calls),
 				stdout: io.Discard, stderr: io.Discard, out: cliout.New(&output), errOut: cliout.New(io.Discard)}
-			vars, err := d.scaleAndReplan("endpoint=http://127.0.0.1:1")
+			vars, err := d.scaleAndReplan("http://127.0.0.1:1")
 			if err != nil {
 				t.Fatal(err)
 			}
 			if !strings.Contains(output.String(), tc.note) {
 				t.Errorf("scale output doesn't contain %q:\n%s", tc.note, output.String())
 			}
-			if !slices.Contains(vars, tc.want) {
+			if "worker_nodes="+vars.workers != tc.want {
 				t.Errorf("scale variables = %q, want %q", vars, tc.want)
 			}
 			raw, err := os.ReadFile(calls)
@@ -870,5 +878,23 @@ func checkManagedDemoSession(t *testing.T, bin, dir string) {
 	if !ok || !strings.Contains(out, "Managed demo session ready at http://127.0.0.1:") ||
 		!strings.Contains(out, "in-session "+filepath.Join(dir, "go-build")+" rc secret") || !strings.Contains(out, "stopped the owned fake control plane") {
 		t.Fatalf("session: %v\n%s", ok, out)
+	}
+}
+
+func TestPrivateDirTightensExistingPermissions(t *testing.T) {
+	t.Parallel()
+	dir := filepath.Join(t.TempDir(), "run")
+	if err := os.Mkdir(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := privateDir(dir); err != nil {
+		t.Fatal(err)
+	}
+	info, err := os.Stat(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Mode().Perm() != 0o700 {
+		t.Fatalf("private directory mode = %04o, want 0700", info.Mode().Perm())
 	}
 }

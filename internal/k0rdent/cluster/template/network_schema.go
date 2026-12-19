@@ -211,18 +211,22 @@ func decodeSubnetAllocation(wire k0rdent.NetworkSchemaSubnet, fields map[string]
 		}
 		return NewFixedNetworkSchemaSubnet(wire.Id, wire.Network, FixedSubnetAllocation{CIDR: *wire.Cidr, AddressAllocator: wire.AddressAllocator})
 	case hasPoolFields || fields["addressAllocator"] != nil:
-		if wire.AddressPool == nil || wire.PrefixLength == nil || fields["addressAllocator"] != nil ||
-			(fields["gateway"] != nil && wire.Gateway == nil) {
-			return NetworkSchemaSubnet{}, errors.New("invalid pool subnet allocation fields")
-		}
-		return NewPoolNetworkSchemaSubnet(wire.Id, wire.Network, PoolSubnetAllocation{
-			AddressPool: *wire.AddressPool, PrefixLength: *wire.PrefixLength, Gateway: wire.Gateway,
-		})
+		return decodePoolSubnetAllocation(wire, fields)
 	case len(fields) != 0:
 		return NetworkSchemaSubnet{ID: wire.Id, Network: wire.Network, choice: fabric.Choice{Unknown: fields}}, nil
 	default:
 		return NetworkSchemaSubnet{}, errors.New("missing template subnet allocation")
 	}
+}
+
+func decodePoolSubnetAllocation(wire k0rdent.NetworkSchemaSubnet, fields map[string]json.RawMessage) (NetworkSchemaSubnet, error) {
+	if wire.AddressPool == nil || wire.PrefixLength == nil || fields["addressAllocator"] != nil ||
+		(fields["gateway"] != nil && wire.Gateway == nil) {
+		return NetworkSchemaSubnet{}, errors.New("invalid pool subnet allocation fields")
+	}
+	return NewPoolNetworkSchemaSubnet(wire.Id, wire.Network, PoolSubnetAllocation{
+		AddressPool: *wire.AddressPool, PrefixLength: *wire.PrefixLength, Gateway: wire.Gateway,
+	})
 }
 
 // MarshalJSON encodes the subnet with its allocation and keeps fields the model

@@ -1,0 +1,131 @@
+package fixture
+
+import "errors"
+
+func ifChain(a, b, c bool) int {
+	if a {
+		return 1
+	} else if b {
+		return 2
+	} else if err := errors.New("x"); err != nil && c {
+		return 3
+	} else {
+		return 4
+	}
+}
+
+func loops(xs []int, ch chan int) int {
+	n := 0
+	for i := 0; i < len(xs); i++ {
+		n += xs[i]
+	}
+	for range xs {
+		n++
+	}
+	for _, x := range xs {
+		n += x
+	}
+	for n < 100 {
+		n *= 2
+	}
+	for {
+		break
+	}
+	for v := range ch {
+		n += v
+	}
+	return n
+}
+
+func switches(x int, v any) int {
+	switch x {
+	case 1, 2, 3:
+		return 1
+	case 4:
+		return 2
+	default:
+		return 0
+	}
+}
+
+func tagless(x int) int {
+	switch {
+	case x > 0 && x < 10:
+		return 1
+	case x < 0 || x > 100:
+		return 2
+	}
+	return 0
+}
+
+func typeSwitch(v any) int {
+	switch t := v.(type) {
+	case int, int64:
+		return 1
+	case string:
+		_ = t
+		return 2
+	case nil:
+		return 3
+	default:
+		return 0
+	}
+}
+
+func selects(a, b chan int, done chan struct{}) int {
+	select {
+	case x := <-a:
+		return x
+	case b <- 1:
+		return 1
+	case <-done:
+		return 2
+	default:
+		return 0
+	}
+}
+
+func selectNoDefault(a chan int) int {
+	select {
+	case x := <-a:
+		return x
+	}
+}
+
+func emptySelect() {
+	select {}
+}
+
+func logic(a, b, c, d bool) bool {
+	x := a && b || c && !d
+	y := (a || b) && (c || d)
+	return x && y
+}
+
+func jumps(xs []int) int {
+	n := 0
+outer:
+	for _, x := range xs {
+		for {
+			if x > 0 {
+				continue outer
+			}
+			if x < 0 {
+				break outer
+			}
+			goto done
+		}
+	}
+done:
+	return n
+}
+
+func fallthroughs(x int) int {
+	switch x {
+	case 1:
+		fallthrough
+	case 2:
+		return 2
+	}
+	return 0
+}

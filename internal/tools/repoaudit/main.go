@@ -1,24 +1,28 @@
 package main
 
 import (
+	"bufio"
 	"bytes"
+	"context"
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
+	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"regexp"
-	"slices"
-	"strconv"
 	"strings"
 
 	"github.com/hashicorp/hcl/v2"
 	"github.com/hashicorp/hcl/v2/hclsyntax"
+	"github.com/hashicorp/hcl/v2/hclwrite"
+
+	"github.com/k0rdent/terraform-provider-k0rdent/internal/execpath"
 )
 
 const (
@@ -27,6 +31,7 @@ const (
 	workflowAuditTool = "zizmor"
 	osvAudit          = "osv-scanner"
 	gosecAudit        = "gosec"
+	providerGosec     = "provider-gosec"
 )
 
 func main() {
@@ -34,36 +39,77 @@ func main() {
 }
 
 func run(args []string, out, errOut io.Writer) int {
-	if len(args) > 0 && args[0] == "observe-test-hcl" {
-		if err := observeHCL(os.Getenv(captureEnv), args[1:]); err != nil {
-			fmt.Fprintln(errOut, "test HCL:", err)
-			return 1
-		}
-		return 0
-	}
-	if len(args) == 0 || !slices.Contains([]string{secretsAudit, workflowAudit, osvAudit, gosecAudit, repoAdvisoryAudit, "test-hcl", "provider-lint", "examples-lint", "install-cli"}, args[0]) {
-		fmt.Fprintln(errOut, "usage: repoaudit workflows [options] | secrets [--staged | --range BASE..HEAD] | osv-scanner [--test] | gosec BASE_DIRECTORY | repo-advisories [DIRECTORY] | test-hcl <terraform> <terrafmt> | provider-lint <tfproviderlint> | examples-lint <tflint> | install-cli terraform|tofu VERSION")
-		return 2
+	if len(args) == 0 {
+		return auditUsage(errOut)
 	}
 	name, options := args[0], args[1:]
 	sys := auditSystem{stdout: out, stderr: errOut}
-	code, err := sys.run(name, options)
-	if err != nil {
-		label := name
-		if name == workflowAudit {
-			label = workflowAuditTool
+	var code int
+	var err error
+	switch name {
+	case "observe-test-hcl":
+		name = "test HCL"
+		err = observeHCL(os.Getenv(captureEnv), options)
+		code = statusFor(err)
+	case "zizmor-clean":
+		if len(options) != 0 {
+			return auditUsage(errOut)
 		}
-		fmt.Fprintf(errOut, "%s: %v\n", label, err)
+		err = cleanZizmorBuilds()
+		code = statusFor(err)
+	default:
+		method, ok := auditCommands[name]
+		if !ok {
+			return auditUsage(errOut)
+		}
+		code, err = sys.run(name, options, method)
+	}
+	if err != nil {
+		fmt.Fprintf(errOut, "%s: %v\n", auditLabel(name), err)
 	}
 	return code
+}
+
+func statusFor(err error) int {
+	if err != nil {
+		return 1
+	}
+	return 0
+}
+
+func auditLabel(name string) string {
+	if name == workflowAudit {
+		return workflowAuditTool
+	}
+	return name
+}
+
+func auditUsage(out io.Writer) int {
+	fmt.Fprintln(out, "usage: repoaudit workflows [options] | zizmor-clean | secrets [--staged | --range BASE..HEAD] | osv-scanner [--test] | gosec BASE_DIRECTORY | provider-gosec | repo-advisories [DIRECTORY] | test-hcl <terraform> | test-hcl-static <terrafmt> | provider-lint <tfproviderlint> BASE_DIRECTORY | examples-lint <tflint> BASE_DIRECTORY | install-cli terraform|tofu VERSION")
+	return 2
+}
+
+var auditCommands = map[string]func(auditSystem, []string) (int, error){
+	secretsAudit:      auditSystem.secrets,
+	osvAudit:          auditSystem.osv,
+	gosecAudit:        auditSystem.gosec,
+	providerGosec:     auditSystem.providerGosec,
+	repoAdvisoryAudit: auditSystem.repositoryAdvisories,
+	"test-hcl":        auditSystem.testHCL,
+	"test-hcl-static": auditSystem.staticHCL,
+	"provider-lint":   auditSystem.providerLint,
+	"examples-lint":   auditSystem.examplesLint,
+	"install-cli":     auditSystem.installCLI,
+	workflowAudit:     auditSystem.workflows,
 }
 
 type auditSystem struct {
 	root, temp, cargoHome string
 	stdout, stderr        io.Writer
+	archiveClient         *http.Client
 }
 
-func (a auditSystem) run(name string, args []string) (int, error) {
+func (a auditSystem) run(name string, args []string, command func(auditSystem, []string) (int, error)) (int, error) {
 	failure := 1
 	if name == secretsAudit {
 		failure = 2
@@ -73,49 +119,48 @@ func (a auditSystem) run(name string, args []string) (int, error) {
 		return failure, errors.New("not in a git repository")
 	}
 	a.root = strings.TrimRight(string(dir), "\n")
-	var cleanup string
-	if name == workflowAudit {
-		var cacheDir, parent string
-		cacheDir, err = os.UserCacheDir()
-		if err == nil {
-			parent, a.temp, a.cargoHome, err = newZizmorBuildDir(cacheDir)
-		}
-		cleanup = parent
-	} else {
-		a.temp, err = os.MkdirTemp("", "repoaudit.")
-		cleanup = a.temp
-	}
+	cleanup, err := a.prepare(name)
 	if err != nil {
 		return failure, err
 	}
-	defer os.RemoveAll(cleanup)
-	switch name {
-	case secretsAudit:
-		return a.secrets(args)
-	case osvAudit:
-		return a.osv(args)
-	case gosecAudit:
-		return a.gosec(args)
-	case repoAdvisoryAudit:
-		return a.repositoryAdvisories(args)
-	case "test-hcl":
-		return a.testHCL(args)
-	case "provider-lint":
-		return a.providerLint(args)
-	case "examples-lint":
-		return a.examplesLint(args)
-	case "install-cli":
-		return a.installCLI(args)
+	defer func() {
+		if err := cleanup(); err != nil {
+			fmt.Fprintf(a.stderr, "couldn't remove this run's files: %v\n", err)
+		}
+	}()
+	return command(a, args)
+}
+
+func (a *auditSystem) prepare(name string) (func() error, error) {
+	if name != workflowAudit {
+		dir, err := os.MkdirTemp("", "repoaudit.")
+		a.temp = dir
+		return func() error { return os.RemoveAll(dir) }, err
 	}
-	return a.invokeAudit(workflowAuditTool, append(append([]string{"--strict-collection", "--no-progress"}, args...), ".")...)
+	cache, err := zizmorCacheDir()
+	if err != nil {
+		return nil, err
+	}
+	build, err := newZizmorBuildDir(cache)
+	a.temp, a.cargoHome = build.dir, build.cargoHome
+	for _, warning := range build.warnings {
+		fmt.Fprintln(a.stderr, warning)
+	}
+	return build.remove, err
 }
 
 func (a auditSystem) secrets(args []string) (int, error) {
-	flags, err := a.secretArgs(args)
+	scan, err := a.secretArgs(args)
 	if err != nil {
 		return 2, err
 	}
-	code, err := a.invokeAudit("gitleaks", append(flags, "--config", filepath.Join(a.root, ".gitleaks.toml"), "--redact", "--no-banner", "--exit-code", "1")...)
+	binary, err := a.install("gitleaks")
+	if err != nil {
+		return 2, err
+	}
+	flags := scan.args(a.root)
+	// #nosec G204 G702 -- install provides pinned gitleaks. secretScan fixes the scan flags and uses either the private export directory or a range made of checked full hex commit IDs.
+	code, err := a.runAudit(exec.CommandContext(context.Background(), binary.path, flags...))
 	if err != nil {
 		return 2, err
 	}
@@ -130,31 +175,57 @@ func (a auditSystem) secrets(args []string) (int, error) {
 	}
 }
 
-func (a auditSystem) secretArgs(args []string) ([]string, error) {
-	if len(args) == 0 || args[0] == "" {
-		tree := filepath.Join(a.temp, "tree")
-		// #nosec G204 -- the fixed prefix flag points to a child of this run's private directory.
-		copyIndex := exec.Command("git", "checkout-index", "--all", "--prefix="+tree+string(os.PathSeparator))
-		if code, err := a.command(copyIndex); code != 0 || err != nil {
-			return nil, errors.New("couldn't copy the tracked files")
-		}
-		return []string{"dir", tree}, nil
+type secretScan struct {
+	tree, commitRange string
+	staged            bool
+}
+
+func (s secretScan) args(root string) []string {
+	var args []string
+	switch {
+	case s.staged:
+		args = []string{"git", "--pre-commit", "--staged", "."}
+	case s.commitRange != "":
+		args = []string{"git", "--log-opts=" + s.commitRange, "."}
+	default:
+		args = []string{"dir", s.tree}
+	}
+	return append(args, "--config", filepath.Join(root, ".gitleaks.toml"), "--redact", "--no-banner", "--exit-code", "1")
+}
+
+func (a auditSystem) secretArgs(args []string) (secretScan, error) {
+	if firstArg(args) == "" {
+		return a.exportTracked()
 	}
 	switch args[0] {
 	case "--range":
 		if len(args) != 2 {
-			return nil, errors.New("--range needs A..B")
+			return secretScan{}, errors.New("--range needs A..B")
 		}
 		commits, err := a.resolveRange(args[1])
 		if err != nil {
-			return nil, err
+			return secretScan{}, err
 		}
-		return []string{"git", "--log-opts=" + commits, "."}, nil
+		return secretScan{commitRange: commits}, nil
 	case "--staged":
-		return []string{"git", "--pre-commit", "--staged", "."}, nil
+		return secretScan{staged: true}, nil
 	default:
-		return nil, fmt.Errorf("unknown argument %s. See repoaudit secrets usage", args[0])
+		return secretScan{}, fmt.Errorf("unknown argument %s. See repoaudit secrets usage", args[0])
 	}
+}
+
+func (a auditSystem) exportTracked() (secretScan, error) {
+	tree := filepath.Join(a.temp, "tree")
+	// #nosec G204 -- Pin checks the selected Git path is an absolute regular file. The checkout prefix is one value pointing to this run’s private export directory.
+	copyIndex := exec.Command("git", "checkout-index", "--all", "--prefix="+tree+string(os.PathSeparator))
+	if err := execpath.Pin(copyIndex); err != nil {
+		return secretScan{}, err
+	}
+	copyIndex.Dir = a.root
+	if code, err := a.command(copyIndex); code != 0 || err != nil {
+		return secretScan{}, errors.New("couldn't copy the tracked files")
+	}
+	return secretScan{tree: tree}, nil
 }
 
 func (a auditSystem) resolveRange(revisions string) (string, error) {
@@ -181,8 +252,11 @@ func (a auditSystem) resolveCommit(revision string) (string, error) {
 	if revision == "" {
 		revision = "HEAD"
 	}
-	// #nosec G204 G702 -- Git gets one revision after --end-of-options and verifies it as a commit.
+	// #nosec G204 G702 -- Pin checks the selected Git path is an absolute regular file. Git resolves one revision after --end-of-options to a commit and its returned ID is hex-checked.
 	cmd := exec.Command("git", "rev-parse", "--verify", "--end-of-options", revision+"^{commit}")
+	if err := execpath.Pin(cmd); err != nil {
+		return "", err
+	}
 	cmd.Dir = a.root
 	out, err := cmd.Output()
 	if err != nil {
@@ -196,21 +270,45 @@ func (a auditSystem) resolveCommit(revision string) (string, error) {
 	return commit, nil
 }
 
-func (a auditSystem) invokeAudit(tool string, args ...string) (int, error) {
-	binary, err := a.install(tool)
+func (a auditSystem) workflows(args []string) (int, error) {
+	flags, err := workflowAuditArgs(args)
+	if err != nil {
+		return 2, err
+	}
+	binary, err := a.install(workflowAuditTool)
 	if err != nil {
 		return 1, err
 	}
-	return a.runAudit(binary, args...)
+	// #nosec G204 -- install provides the pinned workflow scanner. workflowAuditArgs admits only enumerated switches and format values and fixes the input directory.
+	return a.runAudit(exec.CommandContext(context.Background(), binary.path, flags...))
 }
 
-func (a auditSystem) runAudit(binary string, args ...string) (int, error) {
-	// #nosec G204 G702 -- The caller selects a scanner built in this run's private directory.
-	return a.command(exec.Command(binary, args...))
+func workflowAuditArgs(options []string) ([]string, error) {
+	flags := []string{"--strict-collection", "--no-progress"}
+	for _, option := range options {
+		switch option {
+		case "--offline", "--no-online-audits", "--verbose", "-v", "-vv",
+			"--format=plain", "--format=json", "--format=sarif", "--format=github":
+			flags = append(flags, option)
+		default:
+			return nil, fmt.Errorf("unsupported workflow audit option %q", option)
+		}
+	}
+	return append(flags, "."), nil
+}
+
+func (a auditSystem) runAudit(cmd *exec.Cmd) (int, error) {
+	if err := execpath.CheckBuilt(cmd.Path); err != nil {
+		return 2, err
+	}
+	return a.command(cmd)
 }
 
 func (a auditSystem) command(cmd *exec.Cmd) (int, error) {
-	cmd.Dir, cmd.Stdout, cmd.Stderr = a.root, a.stdout, a.stderr
+	if cmd.Dir == "" {
+		cmd.Dir = a.root
+	}
+	cmd.Stdout, cmd.Stderr = a.stdout, a.stderr
 	err := cmd.Run()
 	var exited *exec.ExitError
 	if errors.As(err, &exited) {
@@ -235,65 +333,107 @@ exec "$K0RDENT_TEST_HCL_CLI" "$@"
 var fenceLine = regexp.MustCompile("(?m)^[ \t]*" + fence)
 
 func (a auditSystem) testHCL(args []string) (int, error) {
-	if len(args) != 2 {
-		return 2, errors.New("test-hcl needs paths to Terraform and terrafmt")
+	// The old CLI accepted a second formatter path. Formatting now uses HCL
+	// directly, so existing invocations can drop that argument.
+	if len(args) < 1 || len(args) > 2 {
+		return 2, errors.New("test-hcl needs the path to Terraform")
 	}
-	cli, err := exec.LookPath(args[0])
-	if err != nil {
-		return 1, err
+	cli, resolveErr := execpath.Resolve(args[0])
+	if resolveErr != nil {
+		return 1, resolveErr
 	}
-	tool, err := os.Executable()
-	if err != nil {
-		return 1, err
+	tool, executableErr := os.Executable()
+	if executableErr != nil {
+		return 1, executableErr
 	}
 	capture := filepath.Join(a.temp, "fixtures")
 	if err := os.Mkdir(capture, 0o700); err != nil {
 		return 1, err
 	}
-	proxy := filepath.Join(a.temp, "terraform")
-	if err := os.WriteFile(proxy, []byte(shim), 0o700); err != nil { //nolint:gosec // The local Terraform shim must be executable.
+	if err := writeTerraformShim(a.temp); err != nil {
 		return 1, err
 	}
 	nonce := rand.Text()
-	tests := exec.Command("make", "testacc", "TESTACC_HCL=0", "TF_BIN="+proxy) //nolint:gosec // Run fake acceptance with the Terraform wrapper already in place.
-	tests.Env = append(os.Environ(), "ACC_REAL_CONFIRM=", captureEnv+"="+capture, runEnv+"="+nonce,
+	// The shim runs the CLI resolved above. An empty VERIFIED_CLI_DIR stops the
+	// nested make putting that CLI's directory back in front of the shim.
+	tests := exec.Command("make", "testacc", "TESTACC_HCL=0", "TF_BIN=terraform", "VERIFIED_CLI_DIR=")
+	if pinErr := execpath.Pin(tests); pinErr != nil {
+		return 1, pinErr
+	}
+	tests.Env = append(os.Environ(), "PATH="+a.temp+string(os.PathListSeparator)+os.Getenv("PATH"), "ACC_REAL_CONFIRM=", captureEnv+"="+capture, runEnv+"="+nonce,
 		"K0RDENT_TEST_HCL_TOOL="+tool, "K0RDENT_TEST_HCL_CLI="+cli)
 	code, runErr := a.command(tests)
-	checkErr := checkHCL(capture, args[1], nonce, a.stdout)
+	checkErr := checkHCL(capture, nonce, a.stdout)
 	if code == 0 && checkErr != nil {
 		code = 1
 	}
 	return code, errors.Join(runErr, checkErr)
 }
 
+func writeTerraformShim(dir string) error {
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		return err
+	}
+	defer root.Close()
+	file, err := root.OpenFile("terraform", os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	if err != nil {
+		return err
+	}
+	// The shim is executable only after all its contents have been written.
+	_, err = io.WriteString(file, shim)
+	if err == nil {
+		err = file.Chmod(0o700)
+	}
+	return errors.Join(err, file.Close())
+}
+
 func observeHCL(capture string, args []string) error {
 	if capture == "" {
 		return errors.New("fixture capture directory is unset")
 	}
-	dir := "."
-	if len(args) > 0 {
-		if path, ok := strings.CutPrefix(args[0], "-chdir="); ok {
-			dir = path
-		}
+	dir, ok := strings.CutPrefix(firstArg(args), "-chdir=")
+	if !ok {
+		dir = "."
 	}
-	entries, err := os.ReadDir(dir)
+	source, err := os.OpenRoot(dir)
 	if err != nil {
 		return err
 	}
+	defer source.Close()
+	entries, err := fs.ReadDir(source.FS(), ".")
+	if err != nil {
+		return err
+	}
+	destination, err := os.OpenRoot(capture)
+	if err != nil {
+		return err
+	}
+	defer destination.Close()
 	for _, entry := range entries {
 		if entry.IsDir() || !isHCL(entry.Name()) {
 			continue
 		}
-		data, err := os.ReadFile(filepath.Join(dir, entry.Name()))
-		if err != nil {
-			return err
-		}
-		name := fmt.Sprintf("%x-%s", sha256.Sum256(data), entry.Name())
-		if err := captureFile(filepath.Join(capture, name), data); err != nil {
+		if err := copyFixture(source, destination, entry.Name()); err != nil {
 			return err
 		}
 	}
 	return nil
+}
+
+func firstArg(args []string) string {
+	if len(args) == 0 {
+		return ""
+	}
+	return args[0]
+}
+
+func copyFixture(source, destination *os.Root, name string) error {
+	data, err := source.ReadFile(name)
+	if err != nil {
+		return err
+	}
+	return captureFile(destination, fmt.Sprintf("%x-%s", sha256.Sum256(data), name), data)
 }
 
 func isHCL(name string) bool {
@@ -301,8 +441,8 @@ func isHCL(name string) bool {
 		strings.HasSuffix(name, ".tftest.hcl") || strings.HasSuffix(name, ".tfquery.hcl")
 }
 
-func captureFile(name string, data []byte) error {
-	file, err := os.OpenFile(name, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+func captureFile(root *os.Root, name string, data []byte) error {
+	file, err := root.OpenFile(name, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
 	if errors.Is(err, os.ErrExist) {
 		return nil
 	}
@@ -313,8 +453,13 @@ func captureFile(name string, data []byte) error {
 	return errors.Join(writeErr, file.Close())
 }
 
-func checkHCL(dir, terrafmt, nonce string, out io.Writer) error {
-	entries, err := os.ReadDir(dir)
+func checkHCL(dir, nonce string, out io.Writer) error {
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		return err
+	}
+	defer root.Close()
+	entries, err := fs.ReadDir(root.FS(), ".")
 	if err != nil {
 		return err
 	}
@@ -329,7 +474,7 @@ func checkHCL(dir, terrafmt, nonce string, out io.Writer) error {
 			failures = append(failures, errors.New("could not capture every Terraform fixture"))
 			continue
 		}
-		sdk, err := checkFile(filepath.Join(dir, entry.Name()), terrafmt, marker)
+		sdk, err := checkFile(root, entry.Name(), marker)
 		if sdk {
 			generated++
 		}
@@ -342,8 +487,8 @@ func checkHCL(dir, terrafmt, nonce string, out io.Writer) error {
 	return errors.Join(failures...)
 }
 
-func checkFile(path, terrafmt string, marker []byte) (bool, error) {
-	data, err := os.ReadFile(path)
+func checkFile(root *os.Root, path string, marker []byte) (bool, error) {
+	data, err := root.ReadFile(path)
 	if err != nil {
 		return false, err
 	}
@@ -354,15 +499,23 @@ func checkFile(path, terrafmt string, marker []byte) (bool, error) {
 	if fenceLine.Match(authored) {
 		return generated, errors.New("a fixture fence would truncate the terrafmt input")
 	}
-	fenced := append([]byte(fence+"hcl\n"), authored...)
-	if !bytes.HasSuffix(fenced, []byte("\n")) {
-		fenced = append(fenced, '\n')
+	// The fenced formatter normalized line endings before passing HCL to the
+	// parser. Keep that input convention for CRLF and a missing final newline.
+	var normalized bytes.Buffer
+	lines := bufio.NewScanner(bytes.NewReader(authored))
+	for lines.Scan() {
+		normalized.Write(lines.Bytes())
+		normalized.WriteByte('\n')
 	}
-	fenced = append(fenced, fence+"\n"...)
-	format := exec.Command(terrafmt, "diff", "--check", "--quiet") //nolint:gosec // Make installs the pinned terrafmt binary.
-	format.Stdin = bytes.NewReader(fenced)
-	if err := format.Run(); err != nil {
-		return generated, fmt.Errorf("terrafmt rejected the authored fixture: %w", err)
+	if err := lines.Err(); err != nil {
+		return generated, fmt.Errorf("couldn't read the authored fixture: %w", err)
+	}
+	body := normalized.Bytes()
+	if _, diags := hclsyntax.ParseConfig(body, filepath.Base(path), hcl.InitialPos); diags.HasErrors() {
+		return generated, fmt.Errorf("the authored fixture contains invalid HCL: %s", diags.Error())
+	}
+	if !bytes.Equal(body, hclwrite.Format(body)) {
+		return generated, errors.New("the authored fixture differs from its HCL formatting")
 	}
 	return generated, nil
 }
@@ -380,215 +533,4 @@ func isSDKImport(trailer []byte) bool {
 	attrs := block.Body.Attributes
 	return block.Type == "import" && len(block.Labels) == 0 && len(block.Body.Blocks) == 0 &&
 		len(attrs) == 2 && attrs["to"] != nil && (attrs["id"] != nil || attrs["identity"] != nil)
-}
-
-func (a auditSystem) providerLint(args []string) (int, error) {
-	if len(args) != 1 {
-		return 2, errors.New("provider-lint needs the path to tfproviderlint")
-	}
-	command := exec.Command(args[0], "-json", "./...") //nolint:gosec // The Make target installs the pinned analyzer.
-	command.Dir = a.root
-	var stderr bytes.Buffer
-	command.Stderr = &stderr
-	raw, err := command.Output()
-	if err != nil {
-		return 2, fmt.Errorf("run tfproviderlint: %w", err)
-	}
-	if stderr.Len() != 0 {
-		return 2, fmt.Errorf("load tfproviderlint packages: %s", strings.TrimSpace(stderr.String()))
-	}
-	var packages map[string]map[string][]providerFinding
-	if err := json.Unmarshal(raw, &packages); err != nil {
-		return 2, fmt.Errorf("read tfproviderlint report: %w", err)
-	}
-	if packages == nil {
-		return 2, errors.New("tfproviderlint returned an empty report")
-	}
-	findings := map[providerFinding]string{}
-	for _, rules := range packages {
-		for rule, matches := range rules {
-			for _, finding := range matches {
-				findings[finding] = rule
-			}
-		}
-	}
-	return a.checkProviderFindings(findings)
-}
-
-type providerFinding struct {
-	Position string `json:"posn"`
-	Message  string `json:"message"`
-}
-
-func (a auditSystem) checkProviderFindings(findings map[providerFinding]string) (int, error) {
-	failures := []string{}
-	for finding, rule := range findings {
-		position := strings.TrimPrefix(finding.Position, a.root+string(os.PathSeparator))
-		if !a.acceptProviderFinding(rule, position) {
-			failures = append(failures, position+": "+finding.Message)
-		}
-	}
-	slices.Sort(failures)
-	for _, failure := range failures {
-		fmt.Fprintln(a.stdout, failure)
-	}
-	fmt.Fprintf(a.stdout, "tfproviderlint: %d native findings, %d documented, %d new.\n",
-		len(findings), len(findings)-len(failures), len(failures))
-	if len(failures) != 0 {
-		return 1, errors.New("review the new findings")
-	}
-	return 0, nil
-}
-
-func (a auditSystem) acceptProviderFinding(rule, position string) bool {
-	expected, ok := providerLintExceptions[rule+" "+position]
-	if !ok {
-		return false
-	}
-	file, location, _ := strings.Cut(position, ":")
-	line, _, _ := strings.Cut(location, ":")
-	lineNumber, err := strconv.Atoi(line)
-	if err != nil || lineNumber <= 0 {
-		return false
-	}
-	raw, err := os.ReadFile(filepath.Join(a.root, file))
-	if err != nil {
-		return false
-	}
-	lines := strings.Split(string(raw), "\n")
-	return lineNumber <= len(lines) && strings.TrimSpace(lines[lineNumber-1]) == expected
-}
-
-var providerLintExceptions = map[string]string{
-	"AT004 internal/acceptance/plan_fake_test.go:36:58":        "writeFile(t, filepath.Join(dir, \"main.tf\"), fmt.Sprintf(`terraform {",
-	"AT004 internal/provider/apierr.go:83:37":                  "redactDiagnosticText(fmt.Sprintf(\"The platform answered %s, content type %s, which this provider \"+",
-	"AT004 internal/provider/cluster_create_timeout.go:30:4":   "\"`keep`, the create returns an error and Terraform taints the cluster. With `keep`, the provider \" +",
-	"AT004 internal/provider/cluster_upgrade.go:708:5":         "\"cluster stays `updating` until the platform's reconciler settles it, so this provider \"+",
-	"AT004 internal/provider/provider.go:93:45":                "\"project lives in. `\" + globalRegion + \"` is the control-plane tier, which the provider \" +",
-	"AT004 internal/provider/resource_instance_group.go:106:4": "\"Kubernetes control plane.\\n\\nRequires `region` and `project`, on the provider \" +",
-	"AT004 internal/provider/resource_project.go:105:5":        "\"Unique inside its organization. Omit it and the provider \" +",
-	"AT004 internal/provider/resource_project.go:131:6":        "\"`hosts_projects`. A project's region can't change, so changing this, or the provider \" +",
-	"R009 internal/provider/busy_conflict.go:66:3":             "panic(fmt.Sprintf(\"%s is not decided as waiting out an unsettled 409\", operation))",
-}
-
-func (a auditSystem) examplesLint(args []string) (int, error) {
-	if len(args) != 1 {
-		return 2, errors.New("examples-lint needs the path to tflint")
-	}
-	config := filepath.Join(a.temp, "tflint.hcl")
-	if err := os.WriteFile(config, []byte(`plugin "terraform" { enabled = true }`), 0o600); err != nil {
-		return 2, err
-	}
-	command := exec.Command(args[0], "--recursive", "--format=json", "--config="+config) //nolint:gosec // The Make target installs the pinned analyzer and the configuration is created here.
-	command.Dir = filepath.Join(a.root, "examples")
-	command.Stderr = a.stderr
-	raw, err := command.Output()
-	var failed *exec.ExitError
-	if err != nil && (!errors.As(err, &failed) || failed.ExitCode() != 2) {
-		return 2, fmt.Errorf("run tflint: %w", err)
-	}
-	return a.checkExampleFindings(raw)
-}
-
-type exampleFinding struct {
-	Rule struct {
-		Name string `json:"name"`
-	} `json:"rule"`
-	Message string `json:"message"`
-	Range   struct {
-		Filename string `json:"filename"`
-	} `json:"range"`
-}
-
-func (a auditSystem) checkExampleFindings(raw []byte) (int, error) {
-	var report struct {
-		Issues []exampleFinding  `json:"issues"`
-		Errors []json.RawMessage `json:"errors"`
-	}
-	if err := json.Unmarshal(raw, &report); err != nil {
-		return 2, fmt.Errorf("read tflint report: %w", err)
-	}
-	if report.Issues == nil || len(report.Errors) != 0 {
-		return 2, fmt.Errorf("incomplete examples scan: %s", raw)
-	}
-	newFindings := 0
-	for _, finding := range report.Issues {
-		sample := strings.TrimPrefix(filepath.ToSlash(finding.Range.Filename), "examples/")
-		if _, suffix, found := strings.Cut(sample, "/examples/"); found {
-			sample = suffix
-		}
-		if !exampleLintException(sample, finding.Rule.Name, finding.Message) {
-			fmt.Fprintf(a.stdout, "examples/%s: %s: %s\n", sample, finding.Rule.Name, finding.Message)
-			newFindings++
-		}
-	}
-	fmt.Fprintf(a.stdout, "tflint: %d native findings, %d documented, %d new.\n",
-		len(report.Issues), len(report.Issues)-newFindings, newFindings)
-	if newFindings != 0 {
-		return 1, errors.New("review the new findings")
-	}
-	return 0, nil
-}
-
-func exampleLintException(path, rule, message string) bool {
-	area, _, _ := strings.Cut(path, "/")
-	copiedSnippet := false
-	switch area {
-	case "actions", "data-sources", "ephemeral-resources", "list-resources", "provider", "resources":
-		copiedSnippet = true
-	case "demo", "live", "walkthrough":
-	default:
-		return false
-	}
-	switch rule {
-	case "terraform_standard_module_structure":
-		return true
-	case "terraform_required_version":
-		return copiedSnippet
-	case "terraform_required_providers":
-		if message == "Missing version constraint for provider \"k0rdent\" in `required_providers`" {
-			return true
-		}
-		return path == "ephemeral-resources/k0rdent_cluster_kubeconfig/ephemeral-resource.tf" &&
-			(message == "Missing version constraint for provider \"helm\" in `required_providers`" ||
-				message == "Missing version constraint for provider \"kubernetes\" in `required_providers`")
-	case "terraform_unused_declarations":
-		return unusedExampleReads[path+"\t"+message]
-	}
-	return false
-}
-
-var unusedExampleReads = map[string]bool{
-	"data-sources/k0rdent_cluster_types/data-source.tf\tdata \"k0rdent_cluster_types\" \"all\" is declared but not used":                          true,
-	"data-sources/k0rdent_instances/data-source.tf\tdata \"k0rdent_instances\" \"trainers_running\" is declared but not used":                     true,
-	"data-sources/k0rdent_kubernetes_clusters/data-source.tf\tdata \"k0rdent_kubernetes_clusters\" \"training\" is declared but not used":         true,
-	"data-sources/k0rdent_networks/data-source.tf\tdata \"k0rdent_networks\" \"mine\" is declared but not used":                                   true,
-	"data-sources/k0rdent_project/data-source.tf\tprovider \"k0rdent\" with alias \"shared\" is declared but not used":                            true,
-	"data-sources/k0rdent_projects/data-source.tf\tdata \"k0rdent_projects\" \"ml\" is declared but not used":                                     true,
-	"data-sources/k0rdent_security_group/data-source.tf\tdata \"k0rdent_effective_security_groups\" \"vpc\" is declared but not used":             true,
-	"data-sources/k0rdent_security_groups/data-source.tf\tdata \"k0rdent_security_groups\" \"mine\" is declared but not used":                     true,
-	"data-sources/k0rdent_security_groups/data-source.tf\tdata \"k0rdent_security_groups\" \"ml\" is declared but not used":                       true,
-	"data-sources/k0rdent_share_types/data-source.tf\tdata \"k0rdent_share_types\" \"eu\" is declared but not used":                               true,
-	"data-sources/k0rdent_vpc_peerings/data-source.tf\tdata \"k0rdent_vpc_peerings\" \"training\" is declared but not used":                       true,
-	"data-sources/k0rdent_vpcs/data-source.tf\tdata \"k0rdent_vpcs\" \"settling\" is declared but not used":                                       true,
-	"data-sources/k0rdent_webhook_subscription/data-source.tf\tdata \"k0rdent_webhook_subscription\" \"cluster_events\" is declared but not used": true,
-	"walkthrough/full/main.tf\tdata \"k0rdent_network\" \"this\" is declared but not used":                                                        true,
-	"walkthrough/full/main.tf\tdata \"k0rdent_organization\" \"this\" is declared but not used":                                                   true,
-	"walkthrough/full/main.tf\tdata \"k0rdent_regions\" \"all\" is declared but not used":                                                         true,
-	"walkthrough/full/main.tf\tdata \"k0rdent_subnets\" \"this\" is declared but not used":                                                        true,
-	"walkthrough/look/main.tf\tdata \"k0rdent_address_pool\" \"each\" is declared but not used":                                                   true,
-	"walkthrough/look/main.tf\tdata \"k0rdent_cluster_type\" \"each\" is declared but not used":                                                   true,
-	"walkthrough/look/main.tf\tdata \"k0rdent_cluster_type_version\" \"newest\" is declared but not used":                                         true,
-	"walkthrough/look/main.tf\tdata \"k0rdent_effective_security_groups\" \"each\" is declared but not used":                                      true,
-	"walkthrough/look/main.tf\tdata \"k0rdent_instance\" \"each\" is declared but not used":                                                       true,
-	"walkthrough/look/main.tf\tdata \"k0rdent_instance_group\" \"each\" is declared but not used":                                                 true,
-	"walkthrough/look/main.tf\tdata \"k0rdent_network\" \"each\" is declared but not used":                                                        true,
-	"walkthrough/look/main.tf\tdata \"k0rdent_organization\" \"this\" is declared but not used":                                                   true,
-	"walkthrough/look/main.tf\tdata \"k0rdent_project\" \"this\" is declared but not used":                                                        true,
-	"walkthrough/look/main.tf\tdata \"k0rdent_security_group\" \"each\" is declared but not used":                                                 true,
-	"walkthrough/look/main.tf\tdata \"k0rdent_share_type\" \"each\" is declared but not used":                                                     true,
-	"walkthrough/look/main.tf\tdata \"k0rdent_subnet\" \"each\" is declared but not used":                                                         true,
-	"walkthrough/look/main.tf\tdata \"k0rdent_vpc\" \"each\" is declared but not used":                                                            true,
-	"walkthrough/look/main.tf\tdata \"k0rdent_vpc_peering\" \"each\" is declared but not used":                                                    true,
-	"walkthrough/look/main.tf\tdata \"k0rdent_webhook_subscription\" \"each\" is declared but not used":                                           true,
 }

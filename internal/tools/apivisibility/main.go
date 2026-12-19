@@ -23,9 +23,14 @@ import (
 )
 
 func main() {
-	spec := filepath.Join("..", "k0rdent-clients", "go", "spec", "openapi.yaml")
+	var spec string
 	if len(os.Args) > 1 {
 		spec = os.Args[1]
+	} else if from := os.Getenv("CLIENTS_GO"); from != "" {
+		spec = filepath.Join(from, "spec", "openapi.yaml")
+	} else {
+		fmt.Fprintln(os.Stderr, "apivisibility: pass the path to the full OpenAPI contract or set CLIENTS_GO to the upstream checkout's go/ directory")
+		os.Exit(1)
 	}
 	if err := run(spec, filepath.Join("internal", "apiaudit", "data", "visibility.json"), os.Stdout); err != nil {
 		fmt.Fprintln(os.Stderr, "apivisibility:", err)

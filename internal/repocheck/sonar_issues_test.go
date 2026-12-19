@@ -2,17 +2,16 @@ package repocheck
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"fmt"
-	"go/ast"
-	"go/parser"
-	"go/token"
 	"io"
 	"io/fs"
 	"net/http"
 	"net/url"
 	"os"
-
+	pathpkg "path"
+	"regexp"
 	"strconv"
 	"strings"
 	"testing"
@@ -74,7 +73,11 @@ func (s sonarCI) hotspots(ctx context.Context, project string) ([]sonarFinding, 
 }
 
 func collectSonarFindings(load func(int) (sonarPaging, []sonarFinding, error)) ([]sonarFinding, error) {
-	var findings []sonarFinding
+	return collectSonarPages(load, func(finding sonarFinding) string { return finding.Key })
+}
+
+func collectSonarPages[T any](load func(int) (sonarPaging, []T, error), key func(T) string) ([]T, error) {
+	var findings []T
 	seen := make(map[string]bool)
 	total := 0
 	for page := 1; ; page++ {
@@ -89,10 +92,11 @@ func collectSonarFindings(load func(int) (sonarPaging, []sonarFinding, error)) (
 			total = *paging.Total
 		}
 		for _, finding := range current {
-			if finding.Key == "" || seen[finding.Key] {
-				return nil, fmt.Errorf("missing or duplicate SonarQube key %q", finding.Key)
+			id := key(finding)
+			if id == "" || seen[id] {
+				return nil, fmt.Errorf("missing or duplicate SonarQube key %q", id)
 			}
-			seen[finding.Key] = true
+			seen[id] = true
 		}
 		findings = append(findings, current...)
 		if *paging.Total != total || len(findings) > total || (len(current) == 0 && len(findings) < total) {
@@ -105,16 +109,15 @@ func collectSonarFindings(load func(int) (sonarPaging, []sonarFinding, error)) (
 }
 
 type sonarIssueKey struct {
-	rule, file, function string
+	rule, dir, message string
 }
 
 func (key sonarIssueKey) row(status, reason string) string {
-	return strings.Join([]string{key.rule, key.file, key.function, status, reason}, "\t")
+	return strings.Join([]string{key.rule, key.dir, key.message, status, reason}, "\t")
 }
 
 type sonarReview struct {
 	key sonarIssueKey
-	row string
 }
 
 func readSonarReviews(input io.Reader) ([]sonarReview, error) {
@@ -127,8 +130,8 @@ func readSonarReviews(input io.Reader) ([]sonarReview, error) {
 		}
 		fields := strings.Split(row, "\t")
 		if len(fields) != 5 || fields[0] == "" || !fs.ValidPath(fields[1]) ||
-			!strings.HasSuffix(fields[1], ".go") || fields[2] == "" {
-			return nil, fmt.Errorf("%s:%d: expected rule, Go file, function, status and reason", sonarReviewList, line)
+			strings.HasSuffix(fields[1], ".go") || normalizeSonarMessage(fields[2]) == "" {
+			return nil, fmt.Errorf("%s:%d: expected rule, package directory, message, status and reason", sonarReviewList, line)
 		}
 		switch fields[3] {
 		case "existing":
@@ -142,7 +145,7 @@ func readSonarReviews(input io.Reader) ([]sonarReview, error) {
 		default:
 			return nil, fmt.Errorf("%s:%d: unknown status %q", sonarReviewList, line, fields[3])
 		}
-		reviews = append(reviews, sonarReview{sonarIssueKey{fields[0], fields[1], fields[2]}, row})
+		reviews = append(reviews, sonarReview{sonarIssueKey{fields[0], fields[1], normalizeSonarMessage(fields[2])}})
 	}
 	return reviews, scanner.Err()
 }
@@ -152,80 +155,44 @@ type sonarLocatedIssue struct {
 	sonarFinding
 }
 
-type sonarGoFile struct {
-	set  *token.FileSet
-	file *ast.File
+func normalizeSonarMessage(message string) string {
+	return sonarMessageNumber.ReplaceAllString(strings.Join(strings.Fields(message), " "), "<number>")
 }
 
+var sonarMessageNumber = regexp.MustCompile(`[0-9]+`)
+
 func locateSonarIssues(tree fs.FS, findings []sonarFinding) ([]sonarLocatedIssue, error) {
-	files := make(map[string]sonarGoFile)
+	lineCounts := make(map[string]int)
 	located := make([]sonarLocatedIssue, 0, len(findings))
 	for _, finding := range findings {
 		_, path, ok := strings.Cut(finding.Component, ":")
-		if !ok || !fs.ValidPath(path) || !strings.HasSuffix(path, ".go") || finding.Rule == "" {
-			return nil, fmt.Errorf("unexpected SonarQube finding location: %s %s:%d", finding.Rule, finding.Component, finding.Line)
+		message := normalizeSonarMessage(finding.Message)
+		if !ok || !fs.ValidPath(path) || !strings.HasSuffix(path, ".go") || finding.Rule == "" || message == "" {
+			return nil, fmt.Errorf("unexpected SonarQube finding: %s %s:%d %q", finding.Rule, finding.Component, finding.Line, finding.Message)
 		}
-		goFile, cached := files[path]
+		lines, cached := lineCounts[path]
 		if !cached {
 			source, err := fs.ReadFile(tree, path)
 			if err != nil {
 				return nil, err
 			}
-			goFile.set = token.NewFileSet()
-			goFile.file, err = parser.ParseFile(goFile.set, path, source, parser.SkipObjectResolution)
-			if err != nil {
-				return nil, err
+			lines = bytes.Count(source, []byte("\n"))
+			if len(source) > 0 && source[len(source)-1] != '\n' {
+				lines++
 			}
-			files[path] = goFile
+			lineCounts[path] = lines
 		}
-		if finding.Line < 0 || finding.Line > goFile.set.File(goFile.file.Pos()).LineCount() {
+		if finding.Line < 0 || finding.Line > lines {
 			return nil, fmt.Errorf("SonarQube finding line out of range: %s:%d", path, finding.Line)
 		}
-		function, err := goFile.functionAt(finding.Line)
-		if err != nil {
-			return nil, fmt.Errorf("%s:%d: %w", path, finding.Line, err)
-		}
-		key := sonarIssueKey{finding.Rule, path, function}
+		key := sonarIssueKey{finding.Rule, pathpkg.Dir(path), message}
 		located = append(located, sonarLocatedIssue{key, finding})
 	}
 	return located, nil
 }
 
-func (f sonarGoFile) functionAt(line int) (string, error) {
-	for _, declaration := range f.file.Decls {
-		fn, ok := declaration.(*ast.FuncDecl)
-		if !ok || line < f.set.PositionFor(fn.Pos(), false).Line || line > f.set.PositionFor(fn.End(), false).Line {
-			continue
-		}
-		return sonarFunctionName(fn)
-	}
-	return "<file>", nil
-}
-
-func sonarFunctionName(fn *ast.FuncDecl) (string, error) {
-	if fn.Recv == nil {
-		return fn.Name.Name, nil
-	}
-	receiver := ast.Unparen(fn.Recv.List[0].Type)
-	if pointer, ok := receiver.(*ast.StarExpr); ok {
-		receiver = ast.Unparen(pointer.X)
-	}
-	switch expr := receiver.(type) {
-	case *ast.IndexExpr:
-		receiver = expr.X
-	case *ast.IndexListExpr:
-		receiver = expr.X
-	}
-	name, ok := receiver.(*ast.Ident)
-	if !ok {
-		return "", fmt.Errorf("expected a named receiver type for %s", fn.Name.Name)
-	}
-	return name.Name + "." + fn.Name.Name, nil
-}
-
 type sonarReviewResult struct {
 	unlisted []sonarLocatedIssue
-	stale    []sonarReview
 }
 
 func matchSonarIssues(issues []sonarLocatedIssue, reviews []sonarReview) sonarReviewResult {
@@ -242,26 +209,21 @@ func matchSonarIssues(issues []sonarLocatedIssue, reviews []sonarReview) sonarRe
 			matched[issue.key]++
 		}
 	}
-	for _, review := range reviews {
-		if matched[review.key] == 0 {
-			result.stale = append(result.stale, review)
-		} else {
-			matched[review.key]--
-		}
-	}
 	return result
+}
+
+func sonarSourcePath(component string) string {
+	_, file, _ := strings.Cut(component, ":")
+	return file
 }
 
 func (result sonarReviewResult) problems() []string {
 	var problems []string
 	for _, issue := range result.unlisted {
 		problems = append(problems, fmt.Sprintf(
-			"unlisted SonarQube issue %s %s:%d (%s): %s\nAfter review, add a row to %s with your reason (use false-positive if the finding is mistaken):\n%s",
-			issue.key.rule, issue.key.file, issue.Line, issue.key.function, issue.Message,
+			"unlisted SonarQube issue %s %s:%d: %s\nAfter review, add a row to %s with your reason (use false-positive if the finding is mistaken):\n%s",
+			issue.key.rule, sonarSourcePath(issue.Component), issue.Line, issue.Message,
 			sonarReviewList, issue.key.row("accepted", "<reason>")))
-	}
-	for _, review := range result.stale {
-		problems = append(problems, fmt.Sprintf("stale SonarQube row in %s, delete it:\n%s", sonarReviewList, review.row))
 	}
 	return problems
 }

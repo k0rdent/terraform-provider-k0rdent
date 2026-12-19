@@ -2,27 +2,20 @@ package main
 
 import (
 	"bytes"
-	"crypto/sha256"
-	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
-	"regexp"
 	"slices"
 	"strconv"
 	"strings"
 
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/cliout"
-)
+	"github.com/k0rdent/terraform-provider-k0rdent/internal/publictext"
 
-const (
-	denyFile   = ".github/public-text/denylist.txt"
-	hashedFile = ".github/public-text/hashed.txt"
-	allowFile  = ".github/public-text/allowlist.txt"
-	maxParts   = 4
+	"github.com/k0rdent/terraform-provider-k0rdent/internal/execpath"
 )
 
 func main() {
@@ -40,7 +33,7 @@ func unreadable(path string, err error) error { return cantRun("can't read %s: %
 func run(args []string, stdout, stderr io.Writer) int {
 	out, errOut := cliout.New(stdout), cliout.New(stderr)
 	if len(args) > 0 && args[0] == "--hash" {
-		line, err := hashLine(args[1:])
+		line, err := publictext.HashLine(args[1:])
 		if err == nil {
 			out.Println(line)
 			err = out.Err()
@@ -71,155 +64,18 @@ func run(args []string, stdout, stderr io.Writer) int {
 	return 0
 }
 
-func digest(word, flags string) string {
-	if flags == "i" {
-		word = strings.ToLower(word)
+func gitOutput(cmd *exec.Cmd) ([]byte, error) {
+	if err := execpath.CheckGitOperation(cmd.Args[1:]); err != nil {
+		return nil, err
 	}
-	sum := sha256.Sum256([]byte(word))
-	return hex.EncodeToString(sum[:])
-}
-
-var separator = regexp.MustCompile(`[-.]`)
-
-func hashLine(args []string) (string, error) {
-	if len(args) != 3 || (args[1] != "i" && args[1] != "-") {
-		return "", errors.New("usage: publictext --hash NAME i|- WORD")
-	}
-	if len(separator.Split(strings.Trim(args[2], "-."), -1)) > maxParts {
-		return "", fmt.Errorf("publictext: a hashed name has at most %d parts split at \"-\" or \".\"", maxParts)
-	}
-	return fmt.Sprintf("%s:%s:%s", args[0], args[1], digest(args[2], args[1])), nil
-}
-
-type rule struct {
-	name, pattern string
-	rx            *regexp.Regexp
-}
-
-type allow struct{ path, match *regexp.Regexp }
-
-type rules struct {
-	deny   []rule
-	hashed map[string]map[string]string
-	allows []allow
-}
-
-func eachEntry(path string, f func(where, line string) error) error {
-	raw, err := os.ReadFile(path) //nolint:gosec // a rules file in this repository
-	if err != nil {
-		return unreadable(path, err)
-	}
-	for n, line := range strings.Split(strings.ReplaceAll(string(raw), "\r\n", "\n"), "\n") {
-		if t := strings.TrimSpace(line); t != "" && !strings.HasPrefix(t, "#") {
-			if err := f(fmt.Sprintf("%s:%d", path, n+1), line); err != nil {
-				return err
-			}
-		}
-	}
-	return nil
-}
-
-func compile(where, pattern string) (*regexp.Regexp, error) {
-	rx, err := regexp.Compile(pattern)
-	if err != nil {
-		return nil, cantRun("%s: %q is not a valid regular expression: %v", where, pattern, err)
-	}
-	return rx, nil
-}
-
-var sha256Hex = regexp.MustCompile(`^[0-9a-f]{64}$`)
-
-func loadRules() (rules, error) {
-	r := rules{hashed: map[string]map[string]string{"i": {}, "-": {}}}
-	err := eachEntry(denyFile, func(where, line string) error {
-		parts := strings.SplitN(line, ":", 3)
-		if len(parts) != 3 || (parts[1] != "i" && parts[1] != "-") || parts[2] == "" {
-			return cantRun("%s is not NAME:FLAGS:REGEX", where)
-		}
-		rx, err := compile(where, map[string]string{"i": "(?i)", "-": ""}[parts[1]]+parts[2])
-		r.deny = append(r.deny, rule{name: parts[0], pattern: parts[2], rx: rx})
-		return err
-	})
-	if err == nil {
-		err = eachEntry(hashedFile, func(where, line string) error {
-			parts := strings.SplitN(line, ":", 3)
-			if len(parts) != 3 || r.hashed[parts[1]] == nil || !sha256Hex.MatchString(parts[2]) {
-				return cantRun("%s is not NAME:FLAGS:SHA256", where)
-			}
-			r.hashed[parts[1]][parts[2]] = parts[0]
-			return nil
-		})
-	}
-	if err == nil {
-		err = eachEntry(allowFile, func(where, line string) error {
-			pathRx, matchRx, ok := strings.Cut(line, ":")
-			if !ok || pathRx == "" || matchRx == "" {
-				return cantRun("%s is not PATH_REGEX:MATCH_REGEX", where)
-			}
-			p, perr := compile(where, pathRx)
-			m, merr := compile(where, matchRx)
-			r.allows = append(r.allows, allow{p, m})
-			return errors.Join(perr, merr)
-		})
-	}
-	return r, err
-}
-
-func (r rules) allowed(path, tok string) bool {
-	for _, a := range r.allows {
-		if a.path.MatchString(path) && a.match.MatchString(tok) {
-			return true
-		}
-	}
-	return false
-}
-
-var word = regexp.MustCompile(`#?[A-Za-z0-9][A-Za-z0-9._-]*`)
-
-type hashedHit struct{ rule, tok string }
-
-func (r rules) hashedHits(line string) []hashedHit {
-	var hits []hashedHit
-	for _, w := range word.FindAllString(line, -1) {
-		for _, t := range wordRuns(strings.TrimRight(w, ".-")) {
-			for _, flags := range []string{"i", "-"} {
-				if name, ok := r.hashed[flags][digest(t, flags)]; ok {
-					hits = append(hits, hashedHit{name, t})
-				}
-			}
-		}
-	}
-	return hits
-}
-
-func wordRuns(w string) []string {
-	cuts, ends := []int{0}, []int{}
-	for i := range len(w) {
-		if w[i] == '-' || w[i] == '.' {
-			cuts = append(cuts, i+1)
-			ends = append(ends, i)
-		}
-	}
-	ends = append(ends, len(w))
-	var tries []string
-	// A run is at most maxParts parts, so a long hyphenated or dotted word
-	// costs a few tries per part rather than one per pair of parts.
-	for n, a := range cuts {
-		for _, b := range ends[n:min(n+maxParts, len(ends))] {
-			tries = append(tries, w[a:b], w[a:min(b+1, len(w))])
-		}
-	}
-	slices.Sort(tries)
-	return slices.Compact(tries)
-}
-
-func git(args ...string) ([]byte, error) {
 	var stderr bytes.Buffer
-	cmd := exec.Command("git", args...)
+	if err := execpath.Pin(cmd); err != nil {
+		return nil, cantRun("git %s failed: %v", strings.Join(cmd.Args[1:], " "), err)
+	}
 	cmd.Stderr = &stderr
 	out, err := cmd.Output()
 	if err != nil {
-		return nil, cantRun("git %s failed: %s", strings.Join(args, " "), strings.TrimSpace(stderr.String()))
+		return nil, cantRun("git %s failed: %s", strings.Join(cmd.Args[1:], " "), strings.TrimSpace(stderr.String()))
 	}
 	return out, nil
 }
@@ -255,19 +111,22 @@ func check(args []string, stdout *cliout.Writer) (int, error) {
 	if err != nil {
 		return 0, cantRun("%v", err)
 	}
-	top, err := git("rev-parse", "--show-toplevel")
+	top, err := gitOutput(exec.Command("git", "rev-parse", "--show-toplevel"))
 	if err != nil {
 		return 0, err
 	}
 	if err = os.Chdir(strings.TrimSpace(string(top))); err != nil {
 		return 0, cantRun("%v", err)
 	}
-	r, err := loadRules()
+	r, err := publictext.Load(os.DirFS("."))
 	if err != nil {
 		return 0, err
 	}
+	if err = loadPrivateWords(&r, start); err != nil {
+		return 0, err
+	}
 
-	toolRules := identityRules(r.deny)
+	toolRules := identityRules(r.Deny)
 	staged := len(args) > 0 && args[0] == "--staged"
 	textMode := len(args) > 0 && (args[0] == "--commits" || args[0] == "--text")
 	in, err := readScanInput(args, start, staged, textMode, len(toolRules) > 0)
@@ -277,7 +136,7 @@ func check(args []string, stdout *cliout.Writer) (int, error) {
 
 	rep := &report{hits: map[string][]hit{}, rule: map[string][2]string{}}
 	for _, t := range in.texts {
-		rep.scan(r, t.name, t.data, r.deny, true)
+		rep.scan(r, t.name, t.data, r.Deny, true)
 	}
 	if err := rep.scanFiles(r, in.paths, staged); err != nil {
 		return 0, err
@@ -289,28 +148,33 @@ func check(args []string, stdout *cliout.Writer) (int, error) {
 	total := rep.print(stdout, os.Getenv("GITHUB_ACTIONS") == "true", textMode)
 	stdout.Printf("public text: %d hit(s) in %s\n", total, in.where(textMode, staged))
 	if total > 0 {
-		stdout.Printf("Reword each hit, or add a narrow PATH:MATCH line to %s when it is meant to be there.\n", allowFile)
+		stdout.Printf("Reword each hit. Rules that permit exceptions use narrow PATH:MATCH lines in %s.\n", publictext.AllowFile)
 	}
 	return total, nil
 }
 
-func (rep *report) scanFiles(r rules, paths []string, staged bool) error {
+func (rep *report) scanFiles(r publictext.Rules, paths []string, staged bool) error {
+	root, err := os.OpenRoot(".")
+	if err != nil {
+		return cantRun("%v", err)
+	}
+	defer root.Close()
 	for _, path := range paths {
-		data, err := content(path, staged)
+		data, err := content(root, path, staged)
 		if err != nil {
 			return err
 		}
 		if data != nil {
-			rep.scan(r, path, data, r.deny, true)
+			rep.scan(r, path, data, r.Deny, true)
 		}
 	}
 	return nil
 }
 
-func identityRules(rules []rule) []rule {
-	var toolRules []rule
+func identityRules(rules []publictext.Rule) []publictext.Rule {
+	var toolRules []publictext.Rule
 	for _, ru := range rules {
-		if ru.name == "ai-tool" {
+		if ru.Name == "ai-tool" {
 			toolRules = append(toolRules, ru)
 		}
 	}
@@ -325,7 +189,7 @@ func readScanInput(args []string, start string, staged, textMode, hasIdentityRul
 	case textMode:
 		in, err = readTexts(args, start)
 		if err == nil && len(in.identities) > 0 && !hasIdentityRules {
-			err = cantRun("%s has no ai-tool rule to check commit authors and committers against", denyFile)
+			err = cantRun("%s has no ai-tool rule to check commit authors and committers against", publictext.DenyFile)
 		}
 	case staged && len(args) > 1:
 		err = cantRun("--staged takes no files")
@@ -365,7 +229,7 @@ func readTexts(args []string, start string) (scanned, error) {
 			if !filepath.IsAbs(file) {
 				file = filepath.Join(start, file)
 			}
-			data, err := os.ReadFile(file) //nolint:gosec // the file the caller names
+			data, err := cliout.ReadSelectedFile(file)
 			if err != nil {
 				return in, unreadable(args[2], err)
 			}
@@ -379,7 +243,8 @@ func readTexts(args []string, start string) (scanned, error) {
 }
 
 func (in *scanned) addCommits(revisions string) error {
-	log, err := git("log", "-z", "--format=%H%n%an <%ae>%n%cn <%ce>%n%B", "--end-of-options", revisions, "--")
+	// #nosec G204 G702 -- gitOutput checks the log operation and pins the selected Git path to an absolute regular file. The revision set is one operand after --end-of-options and the message format is fixed.
+	log, err := gitOutput(exec.Command("git", "log", "-z", "--format=%H%n%an <%ae>%n%cn <%ce>%n%B", "--end-of-options", revisions, "--"))
 	if err != nil {
 		return err
 	}
@@ -398,13 +263,14 @@ func (in *scanned) addCommits(revisions string) error {
 
 func trackedPaths(args []string, staged bool) ([]string, error) {
 	if staged {
-		out, err := git("diff", "--cached", "--name-only", "--diff-filter=ACMR", "-z")
+		out, err := gitOutput(exec.Command("git", "diff", "--cached", "--no-ext-diff", "--name-only", "--diff-filter=ACMR", "-z"))
 		if err != nil {
 			return nil, err
 		}
 		return nonEmpty(strings.Split(string(out), "\x00")), nil
 	}
-	out, err := git(append([]string{"ls-files", "-z", "--"}, args...)...)
+	// #nosec G204 G702 -- gitOutput checks the ls-files operation and pins the selected Git path to an absolute regular file. Caller paths occupy pathspec positions after --.
+	out, err := gitOutput(exec.Command("git", append([]string{"ls-files", "-z", "--"}, args...)...))
 	if err != nil {
 		return nil, err
 	}
@@ -415,42 +281,10 @@ func trackedPaths(args []string, staged bool) ([]string, error) {
 	return paths, nil
 }
 
-var pythonLineBoundaries = strings.NewReplacer(
-	"\r\n", "\n",
-	"\r", "\n",
-	"\v", "\n",
-	"\f", "\n",
-	"\x1c", "\n",
-	"\x1d", "\n",
-	"\x1e", "\n",
-	"\u0085", "\n",
-	"\u2028", "\n",
-	"\u2029", "\n",
-)
-
-func (rep *report) scan(r rules, path string, data []byte, rs []rule, useHashed bool) {
-	normalized := pythonLineBoundaries.Replace(string(data))
-	for n, line := range strings.Split(normalized, "\n") {
-		rep.scanLine(r, path, n+1, line, rs)
-		if !useHashed {
-			continue
-		}
-		for _, h := range r.hashedHits(line) {
-			if !r.allowed(path, h.tok) {
-				rep.add(h.rule, "a word in "+hashedFile, hit{path, n + 1, h.tok})
-			}
-		}
-	}
-}
-
-func (rep *report) scanLine(r rules, path string, n int, line string, rs []rule) {
-	for _, ru := range rs {
-		for _, tok := range ru.rx.FindAllString(line, -1) {
-			if !r.allowed(path, tok) {
-				rep.add(ru.name, ru.pattern, hit{path, n, tok})
-			}
-		}
-	}
+func (rep *report) scan(r publictext.Rules, path string, data []byte, rs []publictext.Rule, useHashed bool) {
+	r.Scan(path, string(data), rs, useHashed, func(name, pattern string, line int, token string) {
+		rep.add(name, pattern, hit{path, line, token})
+	})
 }
 
 func (rep *report) print(stdout *cliout.Writer, annotate, textMode bool) int {
@@ -458,6 +292,11 @@ func (rep *report) print(stdout *cliout.Writer, annotate, textMode bool) int {
 	for _, key := range rep.keys {
 		name, pattern := rep.rule[key][0], rep.rule[key][1]
 		found := rep.hits[key]
+		total += len(found)
+		if name == publictext.PrivateWordRule || name == publictext.PrivateRepoRule {
+			printPrivateHits(stdout, name, found, annotate, textMode)
+			continue
+		}
 		stdout.Printf("== %s (%d hits) /%s/\n", name, len(found), pattern)
 		for _, h := range found {
 			path, tok := shown(h.path), shown(h.tok)
@@ -470,25 +309,41 @@ func (rep *report) print(stdout *cliout.Writer, annotate, textMode bool) int {
 			}
 		}
 		stdout.Println()
-		total += len(found)
 	}
 	return total
+}
+
+func printPrivateHits(out *cliout.Writer, rule string, hits []hit, annotate, textMode bool) {
+	for _, h := range hits {
+		path := shown(h.path)
+		out.Printf("%s:%d:%s\n", path, h.line, rule)
+		switch {
+		case annotate && textMode:
+			out.Printf("::error title=public text::%s\n", esc(fmt.Sprintf("%s:%d:%s", path, h.line, rule), false))
+		case annotate:
+			out.Printf("::error file=%s,line=%d::%s\n", esc(path, true), h.line, rule)
+		}
+	}
 }
 
 func nonEmpty(s []string) []string {
 	return slices.DeleteFunc(s, func(p string) bool { return p == "" })
 }
 
-func content(path string, staged bool) ([]byte, error) {
+func content(root *os.Root, path string, staged bool) ([]byte, error) {
 	if staged {
-		return git("show", ":"+path)
+		// #nosec G204 -- gitOutput checks the cat-file operation and pins the selected Git path to an absolute regular file. The index blob is a single colon-prefixed path operand after --.
+		return gitOutput(exec.Command("git", "cat-file", "blob", "--", ":"+path))
 	}
-	info, err := os.Lstat(path)
+	info, err := root.Lstat(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, nil
+	}
 	if err != nil {
-		return nil, nil //nolint:nilerr // a file that isn't there has nothing to scan
+		return nil, unreadable(path, err)
 	}
 	if info.Mode()&os.ModeSymlink != 0 {
-		target, readlinkErr := os.Readlink(path)
+		target, readlinkErr := root.Readlink(path)
 		if readlinkErr != nil {
 			return nil, unreadable(path, readlinkErr)
 		}
@@ -497,7 +352,7 @@ func content(path string, staged bool) ([]byte, error) {
 	if !info.Mode().IsRegular() {
 		return nil, nil
 	}
-	data, err := os.ReadFile(path) //nolint:gosec // a tracked file
+	data, err := root.ReadFile(path)
 	if err != nil {
 		return nil, unreadable(path, err)
 	}

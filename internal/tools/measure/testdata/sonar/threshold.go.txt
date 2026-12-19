@@ -1,0 +1,123 @@
+package fixture
+
+// fifteen scores 15: the function and 14 non-default cases.
+func fifteen(x int) int {
+	switch x {
+	case 1:
+		return 1
+	case 2:
+		return 2
+	case 3:
+		return 3
+	case 4:
+		return 4
+	case 5:
+		return 5
+	case 6:
+		return 6
+	case 7:
+		return 7
+	case 8:
+		return 8
+	case 9:
+		return 9
+	case 10:
+		return 10
+	case 11:
+		return 11
+	case 12:
+		return 12
+	case 13:
+		return 13
+	case 14:
+		return 14
+	default:
+		return 0
+	}
+}
+
+// sixteen scores 16: the function and 15 non-default cases.
+func sixteen(x int) int {
+	switch x {
+	case 1:
+		return 1
+	case 2:
+		return 2
+	case 3:
+		return 3
+	case 4:
+		return 4
+	case 5:
+		return 5
+	case 6:
+		return 6
+	case 7:
+		return 7
+	case 8:
+		return 8
+	case 9:
+		return 9
+	case 10:
+		return 10
+	case 11:
+		return 11
+	case 12:
+		return 12
+	case 13:
+		return 13
+	case 14:
+		return 14
+	case 15:
+		return 15
+	default:
+		return 0
+	}
+}
+
+// closureCarried scores 16 only with the closure's points: the function, 5
+// ifs of its own and 10 && inside the closure.
+func closureCarried(a, b, c, d, e, f, g, h, i, j, k bool) bool {
+	if a {
+		return true
+	}
+	if b {
+		return true
+	}
+	if c {
+		return true
+	}
+	if d {
+		return true
+	}
+	if e {
+		return true
+	}
+	check := func() bool {
+		return a && b && c && d && e && f && g && h && i && j && k
+	}
+	return check()
+}
+
+// selectCases would score 16 if each non-default select case counted, as
+// gocyclo counts them. Sonar gives it 1.
+func selectCases(c1, c2, c3, c4, c5, c6, c7, c8, c9, c10, c11, c12, c13, c14, c15 chan int) int {
+	select {
+	case <-c1:
+	case <-c2:
+	case <-c3:
+	case <-c4:
+	case <-c5:
+	case <-c6:
+	case <-c7:
+	case <-c8:
+	case <-c9:
+	case <-c10:
+	case <-c11:
+	case <-c12:
+	case <-c13:
+	case <-c14:
+	case <-c15:
+	default:
+	}
+	return 0
+}

@@ -217,8 +217,20 @@ func fetchAdvisoryPage(ctx context.Context, client *http.Client, endpoint *url.U
 
 func decodeAdvisoryPage(body io.Reader) ([]repositoryAdvisory, error) {
 	var page []repositoryAdvisory
-	if err := json.NewDecoder(io.LimitReader(body, 32<<20)).Decode(&page); err != nil {
+	limit := &io.LimitedReader{R: body, N: 32<<20 + 1}
+	decoder := json.NewDecoder(limit)
+	if err := decoder.Decode(&page); err != nil {
 		return nil, fmt.Errorf("decode advisory page: %w", err)
+	}
+	var extra json.RawMessage
+	if err := decoder.Decode(&extra); !errors.Is(err, io.EOF) {
+		if err == nil {
+			return nil, errors.New("decode advisory page: multiple JSON values")
+		}
+		return nil, fmt.Errorf("decode advisory page: %w", err)
+	}
+	if limit.N == 0 {
+		return nil, errors.New("decode advisory page: response exceeds 32 MiB")
 	}
 	if page == nil {
 		return nil, errors.New("the advisory endpoint did not return a collection")
@@ -363,6 +375,12 @@ func moduleAdvisoryRepo(path string) (string, error) {
 		return "yaml/go-yaml", nil
 	case "google.golang.org/protobuf":
 		return "protocolbuffers/protobuf-go", nil
+	case "honnef.co/go/tools":
+		return "dominikh/go-tools", nil
+	case "k8s.io/apimachinery":
+		return "kubernetes/apimachinery", nil
+	case "k8s.io/client-go":
+		return "kubernetes/client-go", nil
 	default:
 		return "", fmt.Errorf("record the upstream advisory repository for %s", path)
 	}
@@ -410,8 +428,13 @@ func (a repositoryAdvisory) matchModules(selected []goDependency, reviewed revie
 	}
 	var findings []string
 	for _, vulnerable := range a.Vulnerabilities {
+		owner := vulnerable.Package.longestMatchingModule(selected)
+		if owner < 0 {
+			continue
+		}
+		path := selected[owner].Path
 		for _, dep := range selected {
-			if !vulnerable.Package.inModule(dep.Path) {
+			if dep.Path != path {
 				continue
 			}
 			match, err := inAdvisoryRange(dep.Version, vulnerable.Range)
@@ -431,6 +454,16 @@ func (a repositoryAdvisory) matchModules(selected []goDependency, reviewed revie
 		}
 	}
 	return findings, nil
+}
+
+func (p advisoryPackage) longestMatchingModule(selected []goDependency) int {
+	owner := -1
+	for i, dep := range selected {
+		if p.inModule(dep.Path) && (owner < 0 || len(dep.Path) > len(selected[owner].Path)) {
+			owner = i
+		}
+	}
+	return owner
 }
 
 func atOrAfterOnlyPatch(version, patched string) bool {

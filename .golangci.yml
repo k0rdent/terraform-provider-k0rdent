@@ -93,11 +93,15 @@ linters:
       - linters: [forbidigo]
         path: ^internal/tools/repoaudit/repository_advisories\.go$
         text: '^use of `(http\.NewRequestWithContext|client\.Do)` forbidden'
+      # The release-only scope fixture checks permissions outside the provider.
+      - linters: [forbidigo]
+        path: ^internal/realapi/scope_permissions\.go$
+        text: '^use of `(http\.NewRequestWithContext|client\.Do)` forbidden'
       # These test and live-check harnesses aren't shipped provider code.
       # Their repeated API field names are fixture data, kept at point of use.
       - linters: [goconst]
         path: ^internal/(realapi|k0rdent/fake)/
-      # The client's tests are copied from k0rdent-clients, which lints them
+      # The tests are copied from the upstream Go client, which lints them
       # under its own configuration.
       - linters: [durationcheck, errcheck, govet, revive, unconvert]
         path: ^internal/k0rdent/.*_test\.go$

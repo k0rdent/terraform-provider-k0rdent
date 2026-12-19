@@ -122,3 +122,28 @@ func openAppend(root *os.Root, name, path, kind string, noFollow int) (*os.File,
 	}
 	return root.OpenFile(name, flags, 0o600)
 }
+
+// OpenSelectedFile opens a file explicitly selected by the caller. Resolve
+// its symlinks before opening the parent so the read stays within that parent.
+func OpenSelectedFile(path string) (*os.File, error) {
+	resolved, err := filepath.EvalSymlinks(path)
+	if err != nil {
+		return nil, err
+	}
+	root, err := os.OpenRoot(filepath.Dir(resolved))
+	if err != nil {
+		return nil, err
+	}
+	defer root.Close()
+	return root.Open(filepath.Base(resolved))
+}
+
+// ReadSelectedFile reads a file explicitly selected by the caller.
+func ReadSelectedFile(path string) ([]byte, error) {
+	file, err := OpenSelectedFile(path)
+	if err != nil {
+		return nil, err
+	}
+	defer file.Close()
+	return io.ReadAll(file)
+}

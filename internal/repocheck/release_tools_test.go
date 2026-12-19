@@ -173,6 +173,7 @@ func refuseChangedReleaseArchive(t *testing.T, dir, gate, mode, pattern string, 
 
 func TestReleaseSecretScan(t *testing.T) {
 	root := startReleaseToolTest(t)
+	t.Setenv("PUBLIC_TEXT_PRIVATE_WORDS", "zz-private-word-test")
 	dir := initReleaseFixture(t)
 	gate := buildRepoAuditFixture(t, root)
 	canBeClean := []int{0}
@@ -241,6 +242,7 @@ func TestSecretsTargetSelectsStagedHygiene(t *testing.T) {
 
 func TestPreCommitChecksStagedHygiene(t *testing.T) {
 	root := startReleaseToolTest(t)
+	t.Setenv("PUBLIC_TEXT_PRIVATE_WORDS", "zz-private-word-test")
 	dir := initReleaseFixture(t)
 	for _, name := range []string{".gitleaks.toml", ".go-release-version", "ci/gitleaks/go.mod", "ci/gitleaks/go.sum", ".github/public-text/denylist.txt", ".github/public-text/allowlist.txt", ".github/public-text/hashed.txt"} {
 		writeReleaseFixture(t, dir, name, readReleaseFixture(t, root, name), 0o600)

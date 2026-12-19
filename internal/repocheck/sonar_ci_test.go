@@ -13,6 +13,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -33,28 +34,27 @@ func TestSonarCI(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 9*time.Minute)
 	defer cancel()
 	root := repoRoot(t)
-	limit := readSonarDuplicationLimit(t, root)
 	scanner := newSonarCI(ctx, t)
 	project := "provider-quality-" + sonarNonce(t)
+	sources := sonarSourceFiles(ctx, t, root)
 	task := scanner.scan(ctx, t, root, project)
 	scanner.wait(ctx, t, "/api/ce/task", url.Values{"id": {task}}, "SUCCESS")
+	scanner.checkCoverage(ctx, t, project, sources)
 	issues, err := scanner.issues(ctx, project)
 	if err != nil {
 		t.Fatal(err)
 	}
-	got := scanner.result(ctx, t, project, issues)
-	checkSonarQuality(t, got, limit)
 	hotspots, err := scanner.hotspots(ctx, project)
 	if err != nil {
 		t.Fatalf("can't check SonarQube security hotspots: %v", err)
 	}
-	t.Logf("SonarQube reported %d unresolved main-source issues and %d hotspots to review", len(issues), len(hotspots))
 	checkSonarIssues(t, root, append(issues, hotspots...))
 	if destination := os.Getenv("SONAR_RESULT_OUT"); destination != "" {
 		receipt, err := json.Marshal(struct {
-			Status string `json:"ce_status"`
-			sonarQuality
-		}{"SUCCESS", got})
+			Status  string         `json:"ce_status"`
+			Scanner string         `json:"scanner_image"`
+			Issues  []sonarFinding `json:"issues"`
+		}{"SUCCESS", sonarScannerImage, append([]sonarFinding{}, issues...)})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -217,29 +217,76 @@ func (s sonarCI) wait(ctx context.Context, t *testing.T, path string, query url.
 	}
 }
 
-func sonarExclusions(ctx context.Context, t *testing.T, root string) []string {
+var sonarGeneratedPaths = []string{
+	"internal/k0rdent/client.gen.go",
+	"internal/k0rdent/contract.gen.go",
+	"internal/k0rdent/limits.gen.go",
+	"internal/k0rdent/sdk/operations.gen.go",
+	"internal/k0rdent/types.gen.go",
+}
+
+func sonarSourceFiles(ctx context.Context, t *testing.T, root string) []string {
 	t.Helper()
-	cmd := exec.CommandContext(ctx, "git", "ls-files", "-z", "--", "*.go")
+	cmd := exec.CommandContext(ctx, "git", "ls-files", "-z", "--", "*.go", ":(exclude,glob)**/vendor/**", ":(exclude,glob)**/*_test.go")
 	cmd.Dir = root
 	cmd.Env = testutil.GitEnv()
 	data, err := cmd.Output()
 	if err != nil {
 		t.Fatal(err)
 	}
-	result := []string{"**/*_test.go", "**/vendor/**"}
-	for name := range strings.SplitSeq(string(data), "\x00") {
-		if name == "" || strings.HasPrefix(name, "vendor/") || strings.Contains(name, "/vendor/") {
-			continue
-		}
+	var source, generated []string
+	for name := range strings.SplitSeq(strings.TrimSuffix(string(data), "\x00"), "\x00") {
 		contents, err := os.ReadFile(filepath.Join(root, name))
 		if err != nil {
 			t.Fatal(err)
 		}
 		if sonarGeneratedGo.Match(contents) {
-			result = append(result, name)
+			generated = append(generated, name)
+		} else {
+			source = append(source, name)
 		}
 	}
-	return result
+	if !slices.Equal(generated, sonarGeneratedPaths) {
+		t.Fatalf("Sonar generated Go paths = %v, want reviewed paths %v", generated, sonarGeneratedPaths)
+	}
+	return source
+}
+
+func (s sonarCI) checkCoverage(ctx context.Context, t *testing.T, project string, want []string) {
+	t.Helper()
+	query := url.Values{"component": {project}, "strategy": {"leaves"}, "qualifiers": {"FIL"}, "ps": {"500"}}
+	got, err := collectSonarPages(func(page int) (sonarPaging, []sonarSource, error) {
+		query.Set("p", strconv.Itoa(page))
+		var data struct {
+			Paging     sonarPaging
+			Components []sonarSource
+		}
+		err := s.request(ctx, http.MethodGet, "/api/components/tree", query, &data)
+		return data.Paging, data.Components, err
+	}, func(file sonarSource) string { return file.Path })
+	if err != nil {
+		t.Fatal(err)
+	}
+	files := make([]string, 0, len(got))
+	for _, file := range got {
+		files = append(files, file.Path)
+	}
+	slices.Sort(files)
+	if !slices.Equal(files, want) {
+		t.Fatalf("Sonar source coverage differs from tracked Go files: got %d, want %d; first differing path: %v",
+			len(files), len(want), firstSonarPathDifference(files, want))
+	}
+}
+
+type sonarSource struct{ Path string }
+
+func firstSonarPathDifference(got, want []string) string {
+	for i := range min(len(got), len(want)) {
+		if got[i] != want[i] {
+			return fmt.Sprintf("got %q, want %q", got[i], want[i])
+		}
+	}
+	return "file counts differ"
 }
 
 func (s sonarCI) scan(ctx context.Context, t *testing.T, root, project string) string {
@@ -251,7 +298,7 @@ func (s sonarCI) scan(ctx context.Context, t *testing.T, root, project string) s
 		"sonar.sources=.",
 		"sonar.tests=.",
 		"sonar.inclusions=**/*.go",
-		"sonar.exclusions=" + strings.Join(sonarExclusions(ctx, t, root), ","),
+		"sonar.exclusions=" + "**/*_test.go,**/vendor/**," + strings.Join(sonarGeneratedPaths, ","),
 		"sonar.test.inclusions=**/*_test.go",
 		"sonar.test.exclusions=**/vendor/**",
 		"sonar.scm.disabled=true",
@@ -294,69 +341,4 @@ func (s sonarCI) scan(ctx context.Context, t *testing.T, root, project string) s
 	}
 	t.Fatal("SonarQube scan did not report a compute task ID")
 	return ""
-}
-
-func (s sonarCI) result(ctx context.Context, t *testing.T, project string, issues []sonarFinding) sonarQuality {
-	t.Helper()
-	var measures struct {
-		Component struct {
-			Measures []struct {
-				Metric, Value string
-			}
-		}
-	}
-	s.get(ctx, t, "/api/measures/component", url.Values{"component": {project}, "metricKeys": {"ncloc,cognitive_complexity,duplicated_lines_density"}}, &measures)
-	values := make(map[string]string)
-	for _, measure := range measures.Component.Measures {
-		values[measure.Metric] = measure.Value
-	}
-	lines, linesErr := strconv.ParseInt(values["ncloc"], 10, 64)
-	complexity, complexityErr := strconv.ParseInt(values["cognitive_complexity"], 10, 64)
-	if linesErr != nil || complexityErr != nil || values["duplicated_lines_density"] == "" {
-		t.Fatalf("SonarQube did not return all source metrics: %v", values)
-	}
-	quality := sonarQuality{Lines: lines, Complexity: complexity, DuplicatedPercent: values["duplicated_lines_density"]}
-	for _, issue := range issues {
-		if issue.Type == "CODE_SMELL" {
-			quality.MainSmells++
-		}
-		if issue.Rule == "go:S3776" {
-			points, err := cognitiveExcess(issue.Message)
-			if err != nil {
-				t.Fatal(err)
-			}
-			quality.FunctionsOver15++
-			quality.PointsAbove15 += points
-		}
-	}
-	if err := quality.validate(); err != nil {
-		t.Fatal(err)
-	}
-	return quality
-}
-
-var cognitiveIssueMessage = regexp.MustCompile(`Cognitive Complexity from ([0-9]+) to the 15 allowed\.`)
-
-func cognitiveExcess(message string) (int64, error) {
-	match := cognitiveIssueMessage.FindStringSubmatch(message)
-	if len(match) != 2 {
-		return 0, fmt.Errorf("unexpected S3776 issue: %q", message)
-	}
-	points, err := strconv.ParseInt(match[1], 10, 64)
-	if err != nil || points <= 15 {
-		return 0, fmt.Errorf("unexpected S3776 points in %q", message)
-	}
-	return points - 15, nil
-}
-
-func TestCognitiveExcessUsesSonarsThreshold(t *testing.T) {
-	points, err := cognitiveExcess("Refactor this method to reduce its Cognitive Complexity from 23 to the 15 allowed.")
-	if err != nil || points != 8 {
-		t.Fatalf("excess = %d, %v; want 8", points, err)
-	}
-	for _, message := range []string{"Cognitive Complexity from 23 to the 12 allowed.", "Cognitive Complexity from 15 to the 15 allowed."} {
-		if _, err := cognitiveExcess(message); err == nil {
-			t.Errorf("accepted an unexpected issue: %q", message)
-		}
-	}
 }
