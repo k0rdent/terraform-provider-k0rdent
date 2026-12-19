@@ -3,8 +3,6 @@ package realapi
 import (
 	"encoding/json"
 	"fmt"
-	"os"
-	"path/filepath"
 	"slices"
 	"strings"
 )
@@ -45,7 +43,7 @@ func managedTypesFromState(state []byte) (map[string]struct{}, error) {
 }
 
 func (r *tfRun) managedTypes(dir string) (map[string]struct{}, error) {
-	state, err := r.output(dir, "show", "-json")
+	state, err := r.output(dir, tfAction{operation: tfShow})
 	if err != nil {
 		return nil, fmt.Errorf("read Terraform state for resource coverage: %w", err)
 	}
@@ -56,7 +54,7 @@ func (h hashes) requireManagedResources(tree string, observed []string) error {
 	if !h.managedCoverage {
 		return nil
 	}
-	raw, err := os.ReadFile(filepath.Join(tree, managedResourceFloor)) //nolint:gosec // this tree's checked-in coverage requirement
+	raw, err := readTreeFile(tree, managedResourceFloor)
 	if err != nil {
 		return fmt.Errorf("read required managed resources: %w", err)
 	}

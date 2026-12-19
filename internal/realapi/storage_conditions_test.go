@@ -15,7 +15,7 @@ func TestStorageClaimChecksFailOnEmptySpec(t *testing.T) {
 	const path = "../../examples/live/storage/main.tf"
 	const spec = "data.kubernetes_persistent_volume_claim_v1.probe.spec"
 
-	src, err := os.ReadFile(path) //nolint:gosec // the checked-in live example
+	src, err := os.ReadFile(path)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -68,7 +68,7 @@ func TestStorageClaimChecksFailOnEmptySpec(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, condition := range conditions {
-		cmd := exec.Command(bin, "console") //nolint:gosec // the Terraform CLI under test
+		cmd := exec.Command(bin.Path(), "console")
 		cmd.Dir = dir
 		cmd.Stdin = strings.NewReader(condition + "\n")
 		cmd.Env = env(map[string]string{

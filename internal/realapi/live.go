@@ -5,8 +5,10 @@ import (
 	"cmp"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"os"
 	"os/exec"
@@ -20,7 +22,11 @@ import (
 
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent"
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/provider"
+
+	"github.com/k0rdent/terraform-provider-k0rdent/internal/execpath"
 )
+
+const mayStillExist = " may still exist"
 
 type liveConfig struct {
 	endpoint, region, project, host string
@@ -62,32 +68,65 @@ func readLiveConfig(preflight bool) (liveConfig, error) {
 	return c, err
 }
 
-// A server may answer fewer rows than asked for, so read until a page is empty.
 func listAll(ctx context.Context, key string, call func(context.Context, int) (*http.Response, error)) ([]map[string]any, error) {
 	var all []map[string]any
+	var expected *int
 	for range 50 {
 		body, err := get(ctx, func(ctx context.Context) (*http.Response, error) { return call(ctx, len(all)) })
 		if err != nil {
 			return all, err
 		}
-		page, err := rows(body, key)
+		page, total, err := catalogPage(body, key)
 		if err != nil && emptyOptionalList(body, key) {
 			return all, nil
 		}
-		if err != nil || len(page) == 0 {
+		if err != nil {
 			return all, err
 		}
 		all = append(all, page...)
+		if total != nil {
+			expected = total
+		}
+		if expected == nil && len(page) == 0 {
+			return all, nil
+		}
+		if expected != nil {
+			switch {
+			case len(all) == *expected:
+				return all, nil
+			case len(all) > *expected:
+				return all, fail("catalog %s returned %d rows, more than the reported total %d", key, len(all), *expected)
+			case len(page) == 0:
+				return all, fail("catalog %s ended after %d of %d reported rows", key, len(all), *expected)
+			}
+		}
 	}
-	return all, nil
+	return all, fail("catalog %s did not end after 50 pages", key)
 }
 
 func rows(body []byte, key string) ([]map[string]any, error) {
+	r, _, err := catalogPage(body, key)
+	return r, err
+}
+
+func catalogPage(body []byte, key string) ([]map[string]any, *int, error) {
 	var page map[string]json.RawMessage
 	if err := json.Unmarshal(body, &page); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	return decodeList[map[string]any](page, key)
+	r, err := decodeList[map[string]any](page, key)
+	if err != nil {
+		return nil, nil, err
+	}
+	var total *int
+	if raw, ok := page["totalCount"]; ok && string(raw) != "null" {
+		var n int
+		if err := json.Unmarshal(raw, &n); err != nil {
+			return nil, nil, fmt.Errorf("totalCount: %w", err)
+		}
+		total = &n
+	}
+	return r, total, nil
 }
 
 func decodeList[T any](page map[string]json.RawMessage, key string) ([]T, error) {
@@ -127,9 +166,12 @@ func emptyOptionalList(body []byte, key string) bool {
 	return true
 }
 
-func pageOf(offset int) (*k0rdent.Offset, *k0rdent.Limit) {
+func pageOf(offset int) (*k0rdent.Offset, *k0rdent.Limit, error) {
+	if offset < 0 || offset > math.MaxInt32 {
+		return nil, nil, fail("catalog page offset %d is outside the API range", offset)
+	}
 	o, l := k0rdent.Offset(offset), k0rdent.Limit(100)
-	return &o, &l
+	return &o, &l, nil
 }
 
 func field(row map[string]any, k string) string {
@@ -161,67 +203,16 @@ func livePreflightWithTimeout(ctx context.Context, o *output, repo string, token
 	o.note("credential: %s", c.credKind)
 	o.note("read-only: this creates nothing")
 
-	o.step("1/5  Mint an access token")
-	anon, err := k0rdent.New(c.endpoint, k0rdent.WithTimeout(tokenTimeout))
-	if err != nil {
-		return err
-	}
-	grant, err := c.cred.Grant()
-	if err == nil {
-		_, err = get(ctx, func(ctx context.Context) (*http.Response, error) { return anon.MintToken(ctx, grant) })
-	}
-	if err != nil {
-		return fail("the credential could not mint a token: %v\n\n   A 401 means a wrong client id, secret or API key. Prefer a service account.\n   A 429 means token requests are rate limited; wait a minute", err)
-	}
-	o.good("minted an access token")
-	api, err := client(c.endpoint, c.cred)
+	api, err := c.preflightClient(ctx, o, tokenTimeout)
 	if err != nil {
 		return err
 	}
 
-	o.step("2/5  GET /v1/regions, the region ids this landscape serves")
-	body, err := get(ctx, func(ctx context.Context) (*http.Response, error) { return api.ListRegions(ctx) })
-	var regions []map[string]any
-	if err == nil {
-		regions, err = rows(body, "regions")
+	if err = preflightRegions(ctx, o, api); err != nil {
+		return err
 	}
-	if err != nil {
-		return fail("could not list regions: %v", err)
-	}
-	if len(regions) == 0 {
-		o.say("   (none advertised)")
-	}
-	for _, r := range regions {
-		o.say("   %-16s %s", field(r, "id"), field(r, "type"))
-	}
-	o.note(`the region attribute takes one whose type is "regional". "global" is the`)
-	o.note("control-plane tier. The provider addresses it on its own and rejects it here.")
 
-	o.step("3/5  The organizations and projects this credential can see")
-	if orgs, lerr := listAll(ctx, "organizations", func(ctx context.Context, n int) (*http.Response, error) {
-		off, lim := pageOf(n)
-		return api.ListOrganizations(ctx, &k0rdent.ListOrganizationsParams{Offset: off, Limit: lim})
-	}); lerr != nil {
-		o.warn("could not list organizations: %v", lerr)
-	} else {
-		o.say("   %d organization(s)", len(orgs))
-		for _, r := range orgs[:min(10, len(orgs))] {
-			o.say("   %-28s %s", field(r, "id"), field(r, "status"))
-		}
-	}
-	if projects, lerr := listAll(ctx, "projects", func(ctx context.Context, n int) (*http.Response, error) {
-		off, lim := pageOf(n)
-		return api.ListProjects(ctx, &k0rdent.ListProjectsParams{Offset: off, Limit: lim})
-	}); lerr != nil {
-		o.warn("could not list projects: %v", lerr)
-	} else {
-		o.say("   %d project(s)", len(projects))
-		for _, p := range projects[:min(10, len(projects))] {
-			o.say("   %-28s org %-20s region %-14s %s", field(p, "id"), field(p, "organizationId"), cmp.Or(field(p, "region"), "-"), field(p, "status"))
-		}
-	}
-	o.note("%s takes a project id from this list. TF_VAR_organization_id takes an", envVar("PROJECT"))
-	o.note("organization id instead, and the run makes and deletes its own project there.")
+	preflightOrganizationsAndProjects(ctx, o, api)
 	if c.region == "" {
 		o.say("\n%s. The credential works. Pick a region whose type is\n\"regional\" from the list above and run it again:\n\n   %s\n   %s\n", o.bold("PREFLIGHT PASS so far"),
 			o.bold("export "+envVar("REGION")+"=<a regional id>"), o.bold("make live-preflight"))
@@ -230,7 +221,10 @@ func livePreflightWithTimeout(ctx context.Context, o *output, repo string, token
 
 	o.step("4/5  The cluster-type catalog for " + c.region)
 	cts, err := listAll(ctx, "clusterTypes", func(ctx context.Context, n int) (*http.Response, error) {
-		off, lim := pageOf(n)
+		off, lim, pageErr := pageOf(n)
+		if pageErr != nil {
+			return nil, pageErr
+		}
 		return api.ListClusterTypes(ctx, c.region, &k0rdent.ListClusterTypesParams{Offset: off, Limit: lim})
 	})
 	if err != nil {
@@ -249,13 +243,100 @@ func livePreflightWithTimeout(ctx context.Context, o *output, repo string, token
 		return nil
 	}
 
+	return c.preflightPlan(ctx, o, repo, bin)
+}
+
+func (c liveConfig) preflightClient(ctx context.Context, o *output, tokenTimeout time.Duration) (*k0rdent.ClientWithResponses, error) {
+	o.step("1/5  Mint an access token")
+	anon, err := k0rdent.New(c.endpoint, k0rdent.WithTimeout(tokenTimeout))
+	if err != nil {
+		return nil, err
+	}
+	grant, err := c.cred.Grant()
+	if err == nil {
+		_, err = get(ctx, func(ctx context.Context) (*http.Response, error) { return anon.MintToken(ctx, grant) })
+	}
+	if err != nil {
+		return nil, fail("the credential could not mint a token: %v\n\n   A 401 means a wrong client id, secret or API key. Prefer a service account.\n   A 429 means token requests are rate limited; wait a minute", err)
+	}
+	o.good("minted an access token")
+	return client(c.endpoint, c.cred)
+}
+
+func preflightRegions(ctx context.Context, o *output, api *k0rdent.ClientWithResponses) error {
+	o.step("2/5  GET /v1/regions, the region ids this landscape serves")
+	body, err := get(ctx, func(ctx context.Context) (*http.Response, error) { return api.ListRegions(ctx) })
+	var regions []map[string]any
+	if err == nil {
+		regions, err = rows(body, "regions")
+	}
+	if err != nil {
+		return fail("could not list regions: %v", err)
+	}
+	if len(regions) == 0 {
+		o.say("   (none advertised)")
+	}
+	for _, r := range regions {
+		o.say("   %-16s %s", field(r, "id"), field(r, "type"))
+	}
+	o.note(`the region attribute takes one whose type is "regional". "global" is the`)
+	o.note("control-plane tier. The provider addresses it on its own and rejects it here.")
+
+	return nil
+}
+
+func preflightOrganizationsAndProjects(ctx context.Context, o *output, api *k0rdent.ClientWithResponses) {
+	o.step("3/5  The organizations and projects this credential can see")
+	if orgs, lerr := listAll(ctx, "organizations", func(ctx context.Context, n int) (*http.Response, error) {
+		off, lim, pageErr := pageOf(n)
+		if pageErr != nil {
+			return nil, pageErr
+		}
+		return api.ListOrganizations(ctx, &k0rdent.ListOrganizationsParams{Offset: off, Limit: lim})
+	}); lerr != nil {
+		o.warn("could not list organizations: %v", lerr)
+	} else {
+		o.say("   %d organization(s)", len(orgs))
+		for _, r := range orgs[:min(10, len(orgs))] {
+			o.say("   %-28s %s", field(r, "id"), field(r, "status"))
+		}
+	}
+	if projects, lerr := listAll(ctx, "projects", func(ctx context.Context, n int) (*http.Response, error) {
+		off, lim, pageErr := pageOf(n)
+		if pageErr != nil {
+			return nil, pageErr
+		}
+		return api.ListProjects(ctx, &k0rdent.ListProjectsParams{Offset: off, Limit: lim})
+	}); lerr != nil {
+		o.warn("could not list projects: %v", lerr)
+	} else {
+		o.say("   %d project(s)", len(projects))
+		for _, p := range projects[:min(10, len(projects))] {
+			o.say("   %-28s org %-20s region %-14s %s", field(p, "id"), field(p, "organizationId"), cmp.Or(field(p, "region"), "-"), field(p, "status"))
+		}
+	}
+	o.note("%s takes a project id from this list. TF_VAR_organization_id takes an", envVar("PROJECT"))
+	o.note("organization id instead, and the run makes and deletes its own project there.")
+}
+
+func (c liveConfig) preflightPlan(ctx context.Context, o *output, repo string, bin execpath.TerraformCLI) error {
 	o.step("5/5  terraform plan, the provider's own read path")
 	o.note("a plan reads the data sources and proposes a create. It applies nothing.")
-	l, err := newLive(ctx, o, repo, bin)
+	planDir := filepath.Join(repo, ".live", "preflight")
+	if removeErr := os.RemoveAll(planDir); removeErr != nil {
+		return removeErr
+	}
+	if privateErr := privateDir(planDir); privateErr != nil {
+		return privateErr
+	}
+	if copyErr := os.CopyFS(planDir, os.DirFS(filepath.Join(repo, "examples", "live"))); copyErr != nil {
+		return copyErr
+	}
+	l, err := newLiveIn(ctx, o, repo, bin, planDir, filepath.Join(repo, ".live", "preflight-run"))
 	if err != nil {
 		return err
 	}
-	switch code := l.tf(ctx, l.out(), "plan", flagDetailedExitcode, "-var", varClusterName+cmp.Or(os.Getenv("LIVE_CLUSTER"), "tf-live-preflight")); code {
+	switch code := l.tf(ctx, l.out(), tfAction{operation: tfPlan, detailed: true, vars: tfVariables{clusterName: cmp.Or(os.Getenv("LIVE_CLUSTER"), "tf-live-preflight")}}); code {
 	case 0:
 		o.good("plan succeeded and proposes nothing")
 	case 2:
@@ -267,18 +348,48 @@ func livePreflightWithTimeout(ctx context.Context, o *output, repo string, token
 	return nil
 }
 
+const (
+	terraformStateFile         = "terraform.tfstate"
+	terraformStateBackupFile   = "terraform.tfstate.backup"
+	saveTerraformOutputFailure = "could not save Terraform output to %s: %v"
+	destroyStep                = "destroy"
+	liveKeepDetail             = "LIVE_KEEP=1"
+)
+
 type live struct {
-	o                    *output
-	bin, dir, runDir, rc string
-	vars                 map[string]string
-	pace                 time.Duration
-	cluster, workers     string
-	results              string
-	outOfState           string
+	o                *output
+	bin              execpath.TerraformCLI
+	dir, runDir, rc  string
+	vars             map[string]string
+	pace             time.Duration
+	cluster, workers string
+	results          string
+	outOfState       string
+	originalUID      string
 }
 
-func newLive(ctx context.Context, o *output, repo, bin string) (*live, error) {
-	l := &live{o: o, bin: bin, dir: filepath.Join(repo, "examples", "live"), runDir: filepath.Join(repo, ".live"), vars: map[string]string{}}
+func requireNoState(dir string) error {
+	var existing []string
+	for _, name := range []string{terraformStateFile, terraformStateBackupFile} {
+		path := filepath.Join(dir, name)
+		if _, err := os.Stat(path); err == nil {
+			existing = append(existing, path)
+		} else if !os.IsNotExist(err) {
+			return err
+		}
+	}
+	if len(existing) > 0 {
+		return fail("refusing to start over existing Terraform state at %s. Destroy or recover the earlier run first", strings.Join(existing, " and "))
+	}
+	return nil
+}
+
+func newLive(ctx context.Context, o *output, repo string, bin execpath.TerraformCLI) (*live, error) {
+	return newLiveIn(ctx, o, repo, bin, filepath.Join(repo, "examples", "live"), filepath.Join(repo, ".live"))
+}
+
+func newLiveIn(ctx context.Context, o *output, repo string, bin execpath.TerraformCLI, dir, runDir string) (*live, error) {
+	l := &live{o: o, bin: bin, dir: dir, runDir: runDir, vars: map[string]string{}}
 	l.results = filepath.Join(l.runDir, "results.txt")
 	var err error
 	if l.pace, err = seconds("LIVE_MINT_PACE", 6); err != nil {
@@ -293,7 +404,7 @@ func newLive(ctx context.Context, o *output, repo, bin string) (*live, error) {
 		return nil, err
 	}
 	o.warn("the yellow \"Provider development overrides are in effect\" line below is the")
-	o.warn("override working, not a failure. Do not run `%s init`.", filepath.Base(bin))
+	o.warn("override working, not a failure. Do not run `%s init`.", filepath.Base(bin.Path()))
 	if l.rc, err = buildProvider(ctx, o, repo, l.runDir, "0.0.0-live"); err != nil {
 		return nil, err
 	}
@@ -302,8 +413,12 @@ func newLive(ctx context.Context, o *output, repo, bin string) (*live, error) {
 
 func (l *live) out() io.Writer { return l.o.out }
 
-func (l *live) tf(ctx context.Context, w io.Writer, args ...string) int {
-	if args[0] != "output" && sleep(ctx, l.pace) != nil {
+func (l *live) tf(ctx context.Context, w io.Writer, action tfAction) int {
+	return l.tfStreams(ctx, w, w, action)
+}
+
+func (l *live) tfStreams(ctx context.Context, stdout, stderr io.Writer, action tfAction) int {
+	if action.operation != tfOutput && sleep(ctx, l.pace) != nil {
 		return 1
 	}
 	set := map[string]string{"TF_CLI_CONFIG_FILE": l.rc, "TF_IN_AUTOMATION": "1"}
@@ -315,26 +430,36 @@ func (l *live) tf(ctx context.Context, w io.Writer, args ...string) int {
 			set["TF_VAR_"+k] = v
 		}
 	}
-	cmd := exec.Command(l.bin, withFlags(args)...) //nolint:gosec // the CLI under test
-	cmd.Dir, cmd.Env, cmd.Stdout, cmd.Stderr = l.dir, env(set, unset...), w, w
+	args, err := action.args(true)
+	if err != nil {
+		_, _ = fmt.Fprintln(stderr, err)
+		return 1
+	}
+	if err := l.bin.Check(); err != nil {
+		_, _ = fmt.Fprintln(stderr, err)
+		return 1
+	}
+	// #nosec G204 -- The live harness pins the selected Terraform executable and checks the file is unchanged. tfAction validates output names, resource addresses, IDs and variable values for fixed operations.
+	cmd := exec.Command(l.bin.Path(), args...)
+	cmd.Dir, cmd.Env, cmd.Stdout, cmd.Stderr = l.dir, env(set, unset...), stdout, stderr
 	return exitCode(cmd.Run())
 }
 
-func (l *live) clusterTF(ctx context.Context, w io.Writer, workers string, args ...string) int {
-	return l.tf(ctx, w, append([]string{args[0], "-var", varClusterName + l.cluster, "-var", varWorkerNodes + workers}, args[1:]...)...)
+func (l *live) clusterTF(ctx context.Context, w io.Writer, workers string, action tfAction) int {
+	action.vars = tfVariables{clusterName: l.cluster, workers: workers}
+	return l.tf(ctx, w, action)
 }
 
-// Terraform reads flags only before its arguments, such as an import address and id.
-func withFlags(args []string) []string {
-	n, flags := 1, []string{flagNoInput, flagNoColor}
-	switch args[0] {
-	case "state":
-		n, flags = 2, []string{flagNoColor}
-	case "output":
-		flags = []string{flagNoColor}
+func shellWord(s string) string {
+	return "'" + strings.ReplaceAll(s, "'", "'\"'\"'") + "'"
+}
+
+func (l *live) destroyCommand(args ...string) string {
+	words := []string{"TF_CLI_CONFIG_FILE=" + shellWord(l.rc), shellWord(l.bin.Path()), destroyStep}
+	for _, arg := range args {
+		words = append(words, shellWord(arg))
 	}
-	n = min(n, len(args))
-	return append(append(append([]string{}, args[:n]...), flags...), args[n:]...)
+	return strings.Join(words, " ")
 }
 
 // A platform refusal for an existing pool can leave scaling untested.
@@ -370,32 +495,131 @@ func scaleNeedsReservation(workers int, log string) bool {
 	return strings.Contains(detail, message)
 }
 
-func (l *live) toFile(ctx context.Context, name, workers string, args ...string) (int, string) {
+func liveCreateWorkers(configured, apiVersion string) string {
+	workers := cmp.Or(configured, "0")
+	n, err := strconv.Atoi(workers)
+	if err == nil && n == 0 && provider.EmptyPoolScaleAffected(apiVersion) {
+		return "1"
+	}
+	return configured
+}
+
+func (l *live) toFile(ctx context.Context, name, workers string, action tfAction) (int, string) {
 	path, f, err := l.openCommandLog(name)
 	if err != nil {
-		l.o.warn("could not save Terraform output to %s: %v", path, err)
+		l.o.warn(saveTerraformOutputFailure, path, err)
 		return 1, path
 	}
 	defer func() { _ = f.Close() }()
-	return l.clusterTF(ctx, f, workers, args...), path
+	return l.clusterTF(ctx, f, workers, action), path
 }
 
 func (l *live) openCommandLog(name string) (string, *os.File, error) {
 	path := filepath.Join(l.runDir, name)
-	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600) //nolint:gosec // under the run's own directory
+	f, err := openRunFile(l.runDir, name, os.O_WRONLY|os.O_CREATE|os.O_TRUNC)
 	return path, f, err
+}
+
+func appendRunRecord(path, status, step, detail string) {
+	appendLine(path, strings.TrimRight(fmt.Sprintf("%-5s %-22s %s", status, step, detail), " "))
 }
 
 func (l *live) record(status, step, detail string) {
 	if privateDir(l.runDir) == nil {
-		appendLine(l.results, strings.TrimRight(fmt.Sprintf("%-5s %-22s %s", status, step, detail), " "))
+		appendRunRecord(l.results, status, step, detail)
 	}
 }
 
-func (l *live) output(ctx context.Context, name string) string {
-	var b bytes.Buffer
-	l.tf(ctx, &b, "output", "-json", name)
-	return b.String()
+func (l *live) output(ctx context.Context, name string) (string, error) {
+	return l.outputCommand(ctx, name, tfJSON)
+}
+
+func (l *live) outputCommand(ctx context.Context, name string, format tfOutputFormat) (string, error) {
+	path, f, err := l.openCommandLog("output-" + name + ".txt")
+	if err != nil {
+		return "", fail(saveTerraformOutputFailure, path, err)
+	}
+	defer func() { _ = f.Close() }()
+	var stdout bytes.Buffer
+	if code := l.tfStreams(ctx, &stdout, f, tfAction{operation: tfOutput, format: format, name: name}); code != 0 {
+		return "", fail("terraform output %s failed with exit %d. Full output: %s", name, code, path)
+	}
+	return stdout.String(), nil
+}
+
+var errLiveClusterAbsent = errors.New("no k0rdent_kubernetes_cluster.live instance in Terraform state")
+
+func liveClusterUID(raw []byte) (string, error) {
+	var state struct {
+		Resources []struct {
+			Mode, Type, Name string
+			Instances        []struct {
+				Attributes struct {
+					UID string `json:"uid"`
+				} `json:"attributes"`
+			} `json:"instances"`
+		} `json:"resources"`
+	}
+	if err := json.Unmarshal(raw, &state); err != nil {
+		return "", fail("could not decode Terraform state: %v", err)
+	}
+	var uid string
+	var hasInstance bool
+	for _, resource := range state.Resources {
+		if resource.Mode != "managed" || resource.Type != provider.ResourceName("kubernetes_cluster") || resource.Name != "live" {
+			continue
+		}
+		for _, instance := range resource.Instances {
+			if hasInstance {
+				return "", fail("Terraform state has more than one k0rdent_kubernetes_cluster.live instance")
+			}
+			hasInstance = true
+			uid = instance.Attributes.UID
+		}
+	}
+	if !hasInstance {
+		return "", errLiveClusterAbsent
+	}
+	if uid == "" {
+		return "", fail("Terraform state has no UID for k0rdent_kubernetes_cluster.live")
+	}
+	return uid, nil
+}
+
+func (l *live) saveClusterState() error {
+	raw, err := os.ReadFile(filepath.Join(l.dir, terraformStateFile))
+	if err != nil {
+		return err
+	}
+	uid, err := liveClusterUID(raw)
+	if err != nil {
+		return err
+	}
+	root, err := os.OpenRoot(l.runDir)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = root.Close() }()
+	if err := root.WriteFile("pre-import.tfstate", raw, 0o600); err != nil {
+		return err
+	}
+	l.originalUID = uid
+	return nil
+}
+
+func (l *live) verifyClusterState() error {
+	raw, err := os.ReadFile(filepath.Join(l.dir, terraformStateFile))
+	if err != nil {
+		return err
+	}
+	uid, err := liveClusterUID(raw)
+	if err != nil {
+		return err
+	}
+	if uid != l.originalUID {
+		return fail("k0rdent_kubernetes_cluster.live has UID %s, want the original UID %s", uid, l.originalUID)
+	}
+	return nil
 }
 
 func (l *live) writeKeptVars() error {
@@ -434,9 +658,17 @@ func plansReplacement(path string) bool {
 }
 
 func removeState(dir string, others ...string) {
-	states, err := filepath.Glob(filepath.Join(dir, "terraform.tfstate*"))
+	states := []string{filepath.Join(dir, terraformStateFile), filepath.Join(dir, terraformStateBackupFile)}
+	backups, err := filepath.Glob(filepath.Join(dir, "terraform.tfstate.*.backup"))
 	if err != nil {
 		return
+	}
+	for _, path := range backups {
+		name := filepath.Base(path)
+		middle := strings.TrimSuffix(strings.TrimPrefix(name, "terraform.tfstate."), ".backup")
+		if middle != "" && strings.IndexFunc(middle, func(r rune) bool { return r < '0' || r > '9' }) == -1 {
+			states = append(states, path)
+		}
 	}
 	for _, p := range append(states, others...) {
 		if !filepath.IsAbs(p) {
@@ -453,7 +685,7 @@ func (l *live) failed(step, detail string, f string, a ...any) error {
 	return fail(f, a...)
 }
 
-func liveRun(ctx context.Context, o *output, repo string) (err error) {
+func liveRun(ctx context.Context, o *output, repo string, mode liveMode) (err error) {
 	bin, err := terraformBin()
 	if err != nil {
 		return err
@@ -469,6 +701,9 @@ func liveRun(ctx context.Context, o *output, repo string) (err error) {
 		return fail("LIVE_CONFIRM is %q but %s's host is %q.\n\n   They have to match. This guard exists so that a shell still holding a\n   production endpoint cannot run a create because the command was in history", confirm, envVar("ENDPOINT"), c.host)
 	}
 	keep := os.Getenv("LIVE_KEEP") == "1"
+	if err = requireNoState(filepath.Join(repo, "examples", "live")); err != nil {
+		return err
+	}
 	runDir := filepath.Join(repo, ".live")
 	if err = privateDir(runDir); err != nil {
 		return err
@@ -480,72 +715,115 @@ func liveRun(ctx context.Context, o *output, repo string) (err error) {
 		return err
 	}
 	destroyed := false
-	defer func() {
-		switch {
-		case destroyed:
-		case keep:
-			if l.writeKeptVars() == nil {
-				o.warn("LIVE_KEEP=1, leaving %s in place. Destroy it with:", l.cluster)
-				o.warn("  cd %s && %s destroy -var-file=%s", l.dir, filepath.Base(bin), filepath.Join(runDir, keptVarsFile))
-			} else {
-				o.warn("LIVE_KEEP=1, leaving %s in place, but %s could not be written.", l.cluster, filepath.Join(runDir, keptVarsFile))
-				o.warn("destroy it with: cd %s && %s destroy -var cluster_name=%s", l.dir, filepath.Base(bin), l.cluster)
-			}
-			l.record("SKIP", "destroy", "LIVE_KEEP=1")
-		case l.rc != "":
-			destroyed = l.cleanup(context.WithoutCancel(ctx), c.host)
+	defer func() { l.finishRun(ctx, c, keep, &destroyed, &err) }()
+	if err = l.lifecycle(ctx, c, bin, keep, &destroyed); err != nil {
+		return err
+	}
+	return mode.report(o, c.host, readText(l.results))
+}
+
+func (l *live) finishRun(ctx context.Context, c liveConfig, keep bool, destroyed *bool, err *error) {
+	switch {
+	case *destroyed:
+	case keep:
+		if l.identityNeedsRecovery(context.WithoutCancel(ctx)) {
+			l.warnIdentityRecovery(c.host)
+			l.record("FAIL", destroyStep, "cleanup identity recovery failed; "+l.cluster+" may still exist")
+			break
 		}
-		if destroyed && !keep {
-			removeState(l.dir, ".terraform", ".terraform.lock.hcl")
+		if l.rc == "" {
+			l.o.warn("LIVE_KEEP=1, leaving %s in place. The provider build did not complete, so no destroy command is available.", l.cluster)
+			l.record("SKIP", destroyStep, liveKeepDetail)
+			break
 		}
-		o.say("\n%sResults: %s%s", o.dim, l.results, o.rset)
-		if err == nil {
-			err = stoppedBy(ctx)
+		if l.writeKeptVars() == nil {
+			l.o.warn("LIVE_KEEP=1, leaving %s in place. Destroy it with:", l.cluster)
+			l.o.warn("  cd %s && %s", shellWord(l.dir), l.destroyCommand("-var-file="+filepath.Join(l.runDir, keptVarsFile)))
+		} else {
+			l.o.warn("LIVE_KEEP=1, leaving %s in place, but %s could not be written.", l.cluster, filepath.Join(l.runDir, keptVarsFile))
+			l.o.warn("destroy it with: cd %s && %s", shellWord(l.dir), l.destroyCommand("-var", varClusterName+l.cluster))
 		}
-	}()
-	return l.lifecycle(ctx, c, bin, keep, &destroyed)
+		l.record("SKIP", destroyStep, liveKeepDetail)
+	case l.rc != "":
+		*destroyed = l.cleanup(context.WithoutCancel(ctx), c.host)
+	}
+	if *destroyed && !keep {
+		removeState(l.dir, ".terraform", ".terraform.lock.hcl")
+	}
+	l.o.say("\n%sResults: %s%s", l.o.dim, l.results, l.o.rset)
+	if *err == nil {
+		*err = stoppedBy(ctx)
+	}
+}
+
+func (l *live) identityNeedsRecovery(_ context.Context) bool {
+	if l.outOfState != "" {
+		return true
+	}
+	return l.originalUID != "" && l.verifyClusterState() != nil
+}
+
+func (l *live) warnIdentityRecovery(host string) {
+	l.o.warn("cleanup is INCOMPLETE because the original cluster could not be restored to state. %s"+mayStillExist+" on %s.", l.cluster, host)
+	l.o.warn("the pre-import state is %s", filepath.Join(l.runDir, "pre-import.tfstate"))
+	id := l.outOfState
+	if id == "" {
+		id = l.cluster
+	}
+	l.o.warn("recover identity before any destroy; the scoped import ID is %s", id)
+	if l.outOfState != "" {
+		if err := l.writeKeptVars(); err != nil {
+			l.o.warn("could not write %s: %v", filepath.Join(l.runDir, keptVarsFile), err)
+		} else {
+			l.o.warn("restore the missing address with the saved import id: cd %s && TF_CLI_CONFIG_FILE=%s %s import -var-file=%s %s %s",
+				shellArg(l.dir), shellArg(l.rc), shellArg(l.bin.Path()), shellArg(filepath.Join(l.runDir, keptVarsFile)),
+				shellArg(provider.ResourceName("kubernetes_cluster")+".live"), shellArg(l.outOfState))
+		}
+		l.o.warn("confirm the import succeeded, then destroy with that provider configuration and those variables")
+	}
 }
 
 func (l *live) cleanup(ctx context.Context, host string) bool {
 	o := l.o
 	o.step("Cleaning up")
 	o.note("recovering state before attempting a destroy")
-	// The cluster must be back in state before a destroy can find it.
-	recoveryFailed := false
-	if l.outOfState != "" && l.clusterTF(ctx, io.Discard, cmpOr(l.workers, "0"), "import",
-		provider.ResourceName("kubernetes_cluster")+".live", l.outOfState) != 0 {
-		recoveryFailed = true
-		o.warn("could not import %s back into state for the destroy", l.cluster)
-	}
-	if recoveryFailed {
-		o.warn("the recovery import FAILED, so no destroy was attempted. %s may still exist on %s.", l.cluster, host)
-		if err := l.writeKeptVars(); err != nil {
-			o.warn("could not write %s: %v", filepath.Join(l.runDir, keptVarsFile), err)
-		} else {
-			o.warn("restore the missing address with the saved import id: cd %s && TF_CLI_CONFIG_FILE=%s %s import -var-file=%s %s %s",
-				shellArg(l.dir), shellArg(l.rc), shellArg(l.bin), shellArg(filepath.Join(l.runDir, keptVarsFile)),
-				shellArg(provider.ResourceName("kubernetes_cluster")+".live"), shellArg(l.outOfState))
+	identityFailed := false
+	if l.outOfState != "" {
+		if l.clusterTF(ctx, io.Discard, cmpOr(l.workers, "0"), tfAction{operation: tfImport, addresses: []string{provider.ResourceName("kubernetes_cluster") + ".live"}, id: l.outOfState}) != 0 {
+			identityFailed = true
+			o.warn("could not import %s back into state for the destroy", l.outOfState)
+		} else if err := l.verifyClusterState(); err != nil {
+			identityFailed = true
+			o.warn("could not verify the re-imported cluster identity: %v", err)
 		}
-		o.warn("confirm the import succeeded, then destroy with that provider configuration and those variables")
-		l.record("FAIL", "destroy", "recovery import failed; "+l.cluster+" may still exist")
+	} else if l.originalUID != "" {
+		// A partial destroy can already have removed the cluster from state.
+		if err := l.verifyClusterState(); err != nil && !errors.Is(err, errLiveClusterAbsent) {
+			identityFailed = true
+			o.warn("could not verify the cluster identity before cleanup: %v", err)
+		}
+	}
+	if identityFailed {
+		l.warnIdentityRecovery(host)
+		detail := "cleanup identity recovery failed; " + l.cluster + mayStillExist
+		if l.outOfState != "" {
+			detail = "cleanup re-import failed for " + l.outOfState + "; " + l.cluster + mayStillExist
+		}
+		l.record("FAIL", destroyStep, detail)
 		return false
 	}
-	args := []string{"destroy", flagAutoApprove, "-var", varClusterName + l.cluster}
-	if l.workers != "" {
-		args = append(args, "-var", varWorkerNodes+l.workers)
-	}
-	code, log := l.cleanupDestroy(ctx, args)
+	code, log := l.cleanupDestroy(ctx, tfAction{operation: tfDestroy, vars: tfVariables{clusterName: l.cluster, workers: l.workers}})
 	if code == 0 {
 		o.good("destroyed %s", l.cluster)
-		l.record("PASS", "destroy", "on cleanup")
+		l.record("PASS", destroyStep, "on cleanup")
 		return true
 	}
-	o.warn("the cleanup destroy FAILED. %s may still exist on %s.", l.cluster, host)
+	o.warn("the cleanup destroy FAILED. %s"+mayStillExist+" on %s.", l.cluster, host)
 	if log != "" {
 		o.warn("Full output: %s", log)
 	}
-	o.warn("check it by hand: cd %s && %s destroy -var cluster_name=%s", l.dir, filepath.Base(l.bin), l.cluster)
-	l.record("FAIL", "destroy", "cleanup destroy failed; "+l.cluster+" may still exist")
+	o.warn("check it by hand: cd %s && %s", shellWord(l.dir), l.destroyCommand("-var", varClusterName+l.cluster))
+	l.record("FAIL", destroyStep, "cleanup destroy failed; "+l.cluster+mayStillExist)
 	return false
 }
 
@@ -553,17 +831,17 @@ func shellArg(value string) string {
 	return "'" + strings.ReplaceAll(value, "'", `'"'"'`) + "'"
 }
 
-func (l *live) cleanupDestroy(ctx context.Context, args []string) (int, string) {
+func (l *live) cleanupDestroy(ctx context.Context, action tfAction) (int, string) {
 	path, f, err := l.openCommandLog("cleanup-destroy.txt")
 	if err != nil {
-		l.o.warn("could not save Terraform output to %s: %v", path, err)
-		return l.tf(ctx, io.Discard, args...), ""
+		l.o.warn(saveTerraformOutputFailure, path, err)
+		return l.tf(ctx, io.Discard, action), ""
 	}
 	defer func() { _ = f.Close() }()
-	return l.tf(ctx, f, args...), path
+	return l.tf(ctx, f, action), path
 }
 
-func (l *live) lifecycle(ctx context.Context, c liveConfig, bin string, keep bool, destroyed *bool) error {
+func (l *live) lifecycle(ctx context.Context, c liveConfig, bin execpath.TerraformCLI, keep bool, destroyed *bool) error {
 	o := l.o
 	o.say("%s", o.bold("k0rdent AI Terraform provider, LIVE run"))
 	o.note("runner: %s,  %s", cliVersion(bin), runtime.Version())
@@ -571,9 +849,6 @@ func (l *live) lifecycle(ctx context.Context, c liveConfig, bin string, keep boo
 	o.note("cluster id: %s", l.cluster)
 
 	o.step("1/8  Build the provider")
-	for _, f := range []string{"terraform.tfstate", "terraform.tfstate.backup"} {
-		_ = os.Remove(filepath.Join(l.dir, f))
-	}
 	_ = os.Remove(filepath.Join(l.runDir, keptVarsFile))
 	built, err := newLive(ctx, o, filepath.Dir(filepath.Dir(l.dir)), bin)
 	if err != nil {
@@ -592,22 +867,21 @@ func (l *live) lifecycle(ctx context.Context, c liveConfig, bin string, keep boo
 	}
 
 	o.step("2/8  terraform apply, create the cluster")
-	args := []string{"apply", flagAutoApprove, "-var", varClusterName + l.cluster}
-	if w := os.Getenv("LIVE_WORKERS"); w != "" {
-		args = append(args, "-var", varWorkerNodes+w)
-	}
-	if l.tf(ctx, o.out, args...) != 0 {
+	createWorkers := liveCreateWorkers(os.Getenv("LIVE_WORKERS"), os.Getenv("K0RDENT_API_VERSION"))
+	if l.clusterTF(ctx, o.out, createWorkers, tfAction{operation: tfApply}) != 0 {
 		return l.failed("apply", "terraform apply failed", "terraform apply failed")
 	}
-	var workers bytes.Buffer
-	l.tf(ctx, &workers, "output", "-raw", "worker_nodes")
-	l.workers = strings.TrimSpace(workers.String())
+	workers, err := l.outputCommand(ctx, "worker_nodes", tfRaw)
+	if err != nil {
+		return l.failed("apply", "no worker_nodes output", "%v", err)
+	}
+	l.workers = strings.TrimSpace(workers)
 	o.good("applied")
 	l.record("PASS", "apply", fmt.Sprintf("cluster %s, %s worker(s)", l.cluster, l.workers))
 
 	o.step("3/8  terraform plan, THE MEASUREMENT")
 	o.say("%s   Everything else is setup. This is the claim: a plan straight after an\n   apply, with the configuration untouched, must report no changes. Exit 0\n   means no changes, 2 means changes, 1 means error.%s", o.dim, o.rset)
-	switch code := l.clusterTF(ctx, o.out, l.workers, "plan", flagDetailedExitcode); code {
+	switch code := l.clusterTF(ctx, o.out, l.workers, tfAction{operation: tfPlan, detailed: true}); code {
 	case 0:
 		o.good("exit 0, no changes. The round trip held against a real server.")
 		l.record("PASS", "replan", "exit 0, no changes")
@@ -618,11 +892,32 @@ func (l *live) lifecycle(ctx context.Context, c liveConfig, bin string, keep boo
 	}
 
 	o.step("4/8  The round trip, made visible")
-	l.tf(ctx, o.out, "output", "cluster_type_round_trip")
+	l.tf(ctx, o.out, tfAction{operation: tfOutput, name: "cluster_type_round_trip"})
 	o.note("if those two strings differ and the plan above was still clean, the provider")
 	o.note("is tolerating the platform's version resolution rather than proposing to")
 	o.note("change an immutable field forever. That is the single most valuable result.")
 
+	if err := l.scaleAndReplan(ctx); err != nil {
+		return err
+	}
+
+	o.step("6/8  Upgrade in place, then plan again")
+	if skip != "" {
+		o.warn("SKIPPED: %s", skip)
+		l.record("SKIP", "upgrade", skip)
+	} else if upgradeErr := l.upgrade(ctx, up); upgradeErr != nil {
+		return upgradeErr
+	}
+
+	if err := l.importAndReplan(ctx, c.region); err != nil {
+		return err
+	}
+
+	return l.destroyOrKeep(ctx, c.host, keep, destroyed)
+}
+
+func (l *live) scaleAndReplan(ctx context.Context) error {
+	o := l.o
 	o.step("5/8  Scale the cluster, then plan again")
 	n, err := strconv.Atoi(l.workers)
 	if err != nil {
@@ -630,10 +925,10 @@ func (l *live) lifecycle(ctx context.Context, c liveConfig, bin string, keep boo
 	}
 	scaled := strconv.Itoa(n + 1)
 	o.note("worker pool %s to %s nodes", l.workers, scaled)
-	code, scaleLog := l.toFile(ctx, "scale.txt", scaled, "apply", flagAutoApprove)
+	code, scaleLog := l.toFile(ctx, "scale.txt", scaled, tfAction{operation: tfApply})
 	switch {
 	case code == 0:
-		if replan := l.clusterTF(ctx, io.Discard, scaled, "plan", flagDetailedExitcode); replan != 0 {
+		if replan := l.clusterTF(ctx, io.Discard, scaled, tfAction{operation: tfPlan, detailed: true}); replan != 0 {
 			return l.failed("scale", fmt.Sprintf("re-plan after scale exit %d", replan), "the plan after scaling proposes changes (exit %d)", replan)
 		}
 		o.good("scaled, and the plan is still clean")
@@ -650,34 +945,41 @@ func (l *live) lifecycle(ctx context.Context, c liveConfig, bin string, keep boo
 		return l.failed("scale", "scale apply failed, see "+scaleLog, "the scale apply failed. Full output: %s", scaleLog)
 	}
 
-	o.step("6/8  Upgrade in place, then plan again")
-	if skip != "" {
-		o.warn("SKIPPED: %s", skip)
-		l.record("SKIP", "upgrade", skip)
-	} else if err := l.upgrade(ctx, up); err != nil {
-		return err
-	}
+	return nil
+}
 
+func (l *live) importAndReplan(ctx context.Context, region string) error {
+	o := l.o
 	o.step("7/8  Import, drop the cluster from state and adopt it back")
+	projectOutput, err := l.output(ctx, "project")
+	if err != nil {
+		return l.failed("import", "no project output", "%v", err)
+	}
 	var project struct{ ID string }
-	if err := json.Unmarshal([]byte(l.output(ctx, "project")), &project); err != nil {
+	if err := json.Unmarshal([]byte(projectOutput), &project); err != nil {
 		return l.failed("import", "no project output", "could not read the project output: %v", err)
 	}
 	id := l.cluster
 	if project.ID != "" {
-		id = c.region + "/" + project.ID + "/" + l.cluster
+		id = region + "/" + project.ID + "/" + l.cluster
 	}
-	if l.tf(ctx, io.Discard, "state", "rm", provider.ResourceName("kubernetes_cluster")+".live") != 0 {
+	if err := l.saveClusterState(); err != nil {
+		return l.failed("import", "could not preserve the pre-import state", "could not preserve the pre-import state: %v", err)
+	}
+	if l.tf(ctx, io.Discard, tfAction{operation: tfStateRM, addresses: []string{provider.ResourceName("kubernetes_cluster") + ".live"}}) != 0 {
 		return l.failed("import", "state rm failed", "could not remove the cluster from state")
 	}
 	l.outOfState = id
 	o.note("removed from state; the cluster still exists on the platform")
-	if l.clusterTF(ctx, io.Discard, l.workers, "import", provider.ResourceName("kubernetes_cluster")+".live", id) != 0 {
+	if l.clusterTF(ctx, io.Discard, l.workers, tfAction{operation: tfImport, addresses: []string{provider.ResourceName("kubernetes_cluster") + ".live"}, id: id}) != 0 {
 		return l.failed("import", "terraform import failed", "terraform import failed")
 	}
+	if err := l.verifyClusterState(); err != nil {
+		return l.failed("import", "import returned a different cluster UID", "import of %s did not restore the original cluster: %v", id, err)
+	}
 	l.outOfState = ""
-	o.good("imported, state rebuilt from the platform alone")
-	switch code, plan := l.toFile(ctx, "import-plan.txt", l.workers, "plan", flagDetailedExitcode); code {
+	o.good("imported the original cluster, state rebuilt from the platform alone")
+	switch code, plan := l.toFile(ctx, "import-plan.txt", l.workers, tfAction{operation: tfPlan, detailed: true}); code {
 	case 0:
 		o.good("the plan after import is already clean")
 		l.record("PASS", "import", "re-plan exit 0")
@@ -688,10 +990,10 @@ func (l *live) lifecycle(ctx context.Context, c liveConfig, bin string, keep boo
 		o.note("the plan proposes an in-place update, which is expected: cluster_type moves from")
 		o.note("the platform's resolved reference to the head form the configuration uses. It is an")
 		o.note("in-place update, NOT a replacement. Getting that wrong destroys a running cluster. Full output: %s", plan)
-		if applyExit, log := l.toFile(ctx, "import-reconcile.txt", l.workers, "apply", flagAutoApprove); applyExit != 0 {
+		if applyExit, log := l.toFile(ctx, "import-reconcile.txt", l.workers, tfAction{operation: tfApply}); applyExit != 0 {
 			return l.failed("import", "reconciling apply failed", "the reconciling apply failed. Full output: %s", log)
 		}
-		switch replanExit, log := l.toFile(ctx, "import-reconciled-plan.txt", l.workers, "plan", flagDetailedExitcode); replanExit {
+		switch replanExit, log := l.toFile(ctx, "import-reconciled-plan.txt", l.workers, tfAction{operation: tfPlan, detailed: true}); replanExit {
 		case 0:
 		case 2:
 			return l.failed("import", "plan after reconciling exit 2", "the plan after reconciling still proposes changes. Full output: %s", log)
@@ -704,6 +1006,11 @@ func (l *live) lifecycle(ctx context.Context, c liveConfig, bin string, keep boo
 		return l.failed("import", fmt.Sprintf("plan after import exit %d", code), "the plan after import failed with exit %d", code)
 	}
 
+	return nil
+}
+
+func (l *live) destroyOrKeep(ctx context.Context, host string, keep bool, destroyed *bool) error {
+	o := l.o
 	o.step("8/8  terraform destroy")
 	if keep {
 		if l.writeKeptVars() == nil {
@@ -711,24 +1018,22 @@ func (l *live) lifecycle(ctx context.Context, c liveConfig, bin string, keep boo
 		} else {
 			o.warn("LIVE_KEEP=1, not destroying %s, but %s could not be written", l.cluster, filepath.Join(l.runDir, keptVarsFile))
 		}
-		l.record("SKIP", "destroy", "LIVE_KEEP=1")
+		l.record("SKIP", destroyStep, liveKeepDetail)
 		*destroyed = true
 	} else {
-		if l.clusterTF(ctx, o.out, l.workers, "destroy", flagAutoApprove) != 0 {
-			return l.failed("destroy", "terraform destroy failed", "terraform destroy failed. %s may still exist on %s", l.cluster, c.host)
+		if l.originalUID != "" {
+			if err := l.verifyClusterState(); err != nil {
+				return l.failed(destroyStep, "cluster identity changed", "refusing to destroy an unverified cluster: %v", err)
+			}
+		}
+		if l.clusterTF(ctx, o.out, l.workers, tfAction{operation: tfDestroy}) != 0 {
+			return l.failed(destroyStep, "terraform destroy failed", "terraform destroy failed. %s"+mayStillExist+" on %s", l.cluster, host)
 		}
 		o.good("destroyed")
-		l.record("PASS", "destroy", "")
+		l.record("PASS", destroyStep, "")
 		*destroyed = true
 	}
 
-	o.step("Results")
-	results := []byte(readText(l.results))
-	o.say("%s", results)
-	if bytes.Contains(results, []byte("\nFAIL")) {
-		return fail("FAIL, against %s. See the lines above", c.host)
-	}
-	o.say("%s, against %s, a real control plane. No fake anywhere in this run.\n", o.bold(o.green+"PASS"), c.host)
 	return nil
 }
 
@@ -769,7 +1074,10 @@ func (l *live) pickUpgrade(ctx context.Context, c liveConfig) (upgradePick, stri
 	ct := l.vars["cluster_type_id"]
 	if ct == "" {
 		types, lerr := listAll(ctx, "clusterTypes", func(ctx context.Context, n int) (*http.Response, error) {
-			off, lim := pageOf(n)
+			off, lim, pageErr := pageOf(n)
+			if pageErr != nil {
+				return nil, pageErr
+			}
 			return api.ListClusterTypes(ctx, region, &k0rdent.ListClusterTypesParams{Offset: off, Limit: lim})
 		})
 		if lerr != nil {
@@ -814,7 +1122,7 @@ func (l *live) upgrade(ctx context.Context, up upgradePick) error {
 	o := l.o
 	l.vars["cluster_type_version"] = up.to
 	o.note("version %s to %s", up.fromN, up.toN)
-	code, plan := l.toFile(ctx, "upgrade-plan.txt", l.workers, "plan")
+	code, plan := l.toFile(ctx, "upgrade-plan.txt", l.workers, tfAction{operation: tfPlan})
 	switch {
 	case code != 0:
 		return l.failed("upgrade", "the upgrade plan failed, see "+plan, "the upgrade plan failed. Full output: %s", plan)
@@ -826,11 +1134,15 @@ func (l *live) upgrade(ctx context.Context, up upgradePick) error {
 	if said != "" {
 		o.note("%s", said)
 	}
-	if applied, log := l.toFile(ctx, "upgrade.txt", l.workers, "apply", flagAutoApprove); applied != 0 {
+	if applied, log := l.toFile(ctx, "upgrade.txt", l.workers, tfAction{operation: tfApply}); applied != 0 {
 		return l.failed("upgrade", "the upgrade apply failed, see "+log, "the upgrade apply failed. Full output: %s", log)
 	}
+	tripOutput, err := l.output(ctx, "cluster_type_round_trip")
+	if err != nil {
+		return l.failed("upgrade", "no cluster_type_round_trip output", "%v", err)
+	}
 	var trip struct{ Returned string }
-	if err := json.Unmarshal([]byte(l.output(ctx, "cluster_type_round_trip")), &trip); err != nil {
+	if err := json.Unmarshal([]byte(tripOutput), &trip); err != nil {
 		return l.failed("upgrade", "no cluster_type_round_trip output", "could not read the cluster_type_round_trip output: %v", err)
 	}
 	if !strings.HasSuffix(trip.Returned, "/versions/"+up.to) {
@@ -838,7 +1150,7 @@ func (l *live) upgrade(ctx context.Context, up upgradePick) error {
 			"the upgrade applied but the platform reports %s, not .../versions/%s", trip.Returned, up.to)
 	}
 	o.good("the platform now reports %s", trip.Returned)
-	if replan := l.clusterTF(ctx, io.Discard, l.workers, "plan", flagDetailedExitcode); replan != 0 {
+	if replan := l.clusterTF(ctx, io.Discard, l.workers, tfAction{operation: tfPlan, detailed: true}); replan != 0 {
 		return l.failed("upgrade", fmt.Sprintf("re-plan after upgrade exit %d", replan), "the plan after upgrading proposes changes (exit %d)", replan)
 	}
 	o.good("upgraded, and the plan is still clean")
@@ -850,20 +1162,20 @@ func (l *live) upgrade(ctx context.Context, up upgradePick) error {
 
 	const headRef = "head-ref"
 	l.vars["cluster_type_version"] = ""
-	code, plan = l.toFile(ctx, "head-plan.txt", l.workers, "plan")
+	code, plan = l.toFile(ctx, "head-plan.txt", l.workers, tfAction{operation: tfPlan})
 	switch {
 	case code != 0:
 		return l.failed(headRef, "plan with the unversioned reference failed, see "+plan, "the plan with the unversioned reference failed. Full output: %s", plan)
 	case plansReplacement(plan):
 		return l.failed(headRef, "the unversioned reference plans a REPLACEMENT", "moving to the unversioned reference plans REPLACING the cluster. Full output: %s", plan)
 	}
-	if l.clusterTF(ctx, io.Discard, l.workers, "apply", flagAutoApprove) != 0 {
+	if l.clusterTF(ctx, io.Discard, l.workers, tfAction{operation: tfApply}) != 0 {
 		return l.failed(headRef, "apply with the unversioned reference failed", "the apply with the unversioned reference failed")
 	}
-	if replan := l.clusterTF(ctx, io.Discard, l.workers, "plan", flagDetailedExitcode); replan != 0 {
+	if replan := l.clusterTF(ctx, io.Discard, l.workers, tfAction{operation: tfPlan, detailed: true}); replan != 0 {
 		return l.failed(headRef, fmt.Sprintf("re-plan with the unversioned reference exit %d", replan), "the unversioned reference does not plan clean after its apply (exit %d)", replan)
 	}
-	l.tf(ctx, o.out, "output", "cluster_type_round_trip")
+	l.tf(ctx, o.out, tfAction{operation: tfOutput, name: "cluster_type_round_trip"})
 	o.good("the unversioned reference holds against the platform's pinned answer")
 	l.record("PASS", headRef, "in-place to the unversioned reference, re-plan exit 0")
 	l.vars["cluster_type_version"] = up.to

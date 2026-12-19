@@ -1,8 +1,11 @@
+//go:build unix
+
 package realapi
 
 import (
 	"bufio"
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -10,6 +13,8 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/http/httputil"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -21,9 +26,11 @@ import (
 	"testing"
 	"time"
 
+	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent"
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/provider"
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/testutil"
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/testwait"
+	"github.com/k0rdent/terraform-provider-k0rdent/internal/walkthrough"
 )
 
 func TestGrowRefusesUnsafePoolID(t *testing.T) {
@@ -32,7 +39,7 @@ func TestGrowRefusesUnsafePoolID(t *testing.T) {
 	state := `{"values":{"root_module":{"resources":[{"mode":"managed","type":"k0rdent_instance_group","values":{"node_pool":{` +
 		strconv.Quote(pool) + `:{"size":1}}}}]}}}`
 	tf := stub(t, dir, "tf", "cat <<'EOF'\n"+state+"\nEOF")
-	err := (&hwRun{}).grow(&tfRun{bin: tf}, dir)
+	err := (&hwRun{}).grow(&tfRun{bin: testTerraformCLI(t, tf)}, dir)
 	if err == nil {
 		t.Fatal("grow accepted a pool ID that can inject tfvars")
 	}
@@ -62,7 +69,7 @@ func TestGrowRejectsInvalidPoolName(t *testing.T) {
 			state := `{"values":{"root_module":{"resources":[{"mode":"managed","type":"k0rdent_instance_group","values":{"node_pool":{` +
 				strconv.Quote(c.pool) + `:{"size":2}}}}]}}}`
 			tf := stub(t, dir, "tf", "cat <<'EOF'\n"+state+"\nEOF")
-			err := (&hwRun{}).grow(&tfRun{bin: tf}, dir)
+			err := (&hwRun{}).grow(&tfRun{bin: testTerraformCLI(t, tf)}, dir)
 			tfvars := filepath.Join(dir, "terraform.tfvars")
 			if !c.valid {
 				if err == nil || !strings.Contains(err.Error(), strconv.Quote(c.pool)) {
@@ -76,7 +83,7 @@ func TestGrowRejectsInvalidPoolName(t *testing.T) {
 			if err != nil {
 				t.Fatalf("grow rejected valid pool %q: %v", c.pool, err)
 			}
-			body, readErr := os.ReadFile(tfvars) //nolint:gosec // a test's own tfvars
+			body, readErr := os.ReadFile(tfvars)
 			if readErr != nil {
 				t.Fatal(readErr)
 			}
@@ -120,11 +127,12 @@ func TestHardwareStepsPassedRequiresBothWalkthroughJournals(t *testing.T) {
 }
 
 // TestHardwareAgainstAStandIn runs hardware mode against the fake standing in
-// for a landscape, six runs at once, each in its own copy of the tree
+// for a landscape, each in its own copy of the tree
 // against its own stand-in, so nothing here needs hardware:
 //
 //   - a run that passes writes ci/real-api/hardware-record.json, naming the
 //     resources it created, and prints a line while Terraform waits.
+//   - runs with no share types record the other resources, with both worker minima.
 //   - a run with REAL_API_BUILD_OFF="cluster vpc_peering file_store" runs the
 //     instance group alone, grows it by one, and merges what it covers into a
 //     record an earlier run on the same code wrote.
@@ -149,7 +157,7 @@ func TestHardwareAgainstAStandIn(t *testing.T) {
 	// builds compile only this module's packages.
 	for _, args := range [][]string{{"-o", filepath.Join(work, "fakeapi"), "./internal/tools/fakeapi"},
 		{"-o", filepath.Join(work, "realapi"), "./internal/tools/realapi"}, {".", "./internal/tools/fakedrift"}} {
-		cmd := exec.Command("go", append([]string{"build"}, args...)...) //nolint:gosec // this tree's own tools
+		cmd := exec.Command("go", append([]string{"build"}, args...)...)
 		cmd.Dir = tree
 		if b, err := cmd.CombinedOutput(); err != nil {
 			t.Fatalf("go build %s: %v: %s", strings.Join(args, " "), err, b)
@@ -162,6 +170,12 @@ func TestHardwareAgainstAStandIn(t *testing.T) {
 		t.Parallel()
 		checkPassingHardwareRun(t, s("pass", "50ms", "5s"))
 	})
+	for _, minimum := range []int{0, 1} {
+		t.Run(fmt.Sprintf("zero-share-types/minimum-%d", minimum), func(t *testing.T) {
+			t.Parallel()
+			checkHardwareRunWithoutShareTypes(t, s(fmt.Sprintf("no-storage-%d", minimum), "0s", "1s"), minimum)
+		})
+	}
 	t.Run("group-only", func(t *testing.T) {
 		t.Parallel()
 		checkGroupOnlyHardwareRun(t, s("group-only", "50ms", "1s"))
@@ -195,7 +209,7 @@ func checkPassingHardwareRun(t *testing.T, sc *scenario) {
 	sc.says(`real/full-everything-apply: [0-9]+[sm] so far, still creating k0rdent_`, "nothing left on "+sc.host+" from this run")
 	sc.leftNothing()
 	var r HardwareRecord
-	if err := readJSON(sc.record, &r); err != nil {
+	if err := readJSON(filepath.Dir(sc.record), filepath.Base(sc.record), &r); err != nil {
 		t.Fatalf("a run that passed wrote no record: %v", err)
 	}
 	want := []string{"k0rdent_file_store", "k0rdent_instance_group", "k0rdent_kubernetes_cluster", "k0rdent_subnet", "k0rdent_vpc_peering"}
@@ -213,6 +227,124 @@ func checkPassingHardwareRun(t *testing.T, sc *scenario) {
 	sc.unlocked()
 }
 
+// On 2026-12-16, production returned {"shareTypes":[],"totalCount":0,"offset":0,"limit":100}
+// for a paged request to /v1/regions/global/storage/share-types.
+const emptyShareTypePage = `{"shareTypes":[],"totalCount":0,"offset":0,"limit":100}`
+
+func checkHardwareRunWithoutShareTypes(t *testing.T, sc *scenario, minimum int) {
+	t.Helper()
+	sc.prepare(t)
+	sc.clusterType = "terraform-small-gb300"
+	seedHardwareClusterType(t, sc, minimum)
+	upstream, err := url.Parse(sc.landURL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	proxy := &httputil.ReverseProxy{Rewrite: func(r *httputil.ProxyRequest) { r.SetURL(upstream) }}
+	land := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet && r.URL.Path == "/v1/regions/us-texas-1/storage/share-types" {
+			w.Header().Set("Content-Type", "application/json")
+			query := r.URL.Query()
+			switch {
+			case len(query) == 0:
+				_, _ = fmt.Fprint(w, `{"shareTypes":[]}`)
+			case query.Get("includeTotal") == "true" && query.Get("limit") != "" && query.Get("offset") == "0":
+				_, _ = fmt.Fprint(w, emptyShareTypePage)
+			default:
+				http.Error(w, "unexpected share-type query: "+r.URL.RawQuery, http.StatusBadRequest)
+			}
+			return
+		}
+		proxy.ServeHTTP(w, r)
+	}))
+	t.Cleanup(land.Close)
+	sc.landURL, sc.host = land.URL, strings.TrimPrefix(land.URL, "http://")
+	sc.run(t)
+	if code := sc.wait(); code != 0 {
+		t.Fatalf("worker minimum %d: hardware mode exited %d:\n%s", minimum, code, sc.output())
+	}
+	sc.passed("preflight", "real/look", "real/full-everything-apply", "real/full-everything-replan",
+		"real/full-everything-destroy", "fake drift", "record")
+	look := filepath.Join(sc.runDir(), "real", "look")
+	original := filepath.Join(sc.repo, "examples", "walkthrough", "look", "main.tf")
+	copied := filepath.Join(look, "main.tf")
+	if source := readText(original); source == "" || readText(copied) != source {
+		t.Errorf("hardware look/ main.tf differs from the walkthrough source")
+	}
+	entries, err := os.ReadDir(look)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var configs []string
+	for _, entry := range entries {
+		if name := entry.Name(); strings.HasSuffix(name, ".tf") || strings.HasSuffix(name, ".tf.json") {
+			configs = append(configs, name)
+		}
+	}
+	if !slices.Equal(configs, []string{"main.tf"}) {
+		t.Errorf("hardware look/ configuration files = %v, want only the original main.tf", configs)
+	}
+	landLook := filepath.Join(sc.runDir(), "real", "look.log")
+	const read = `data.k0rdent_share_types.all["us-texas-1"]: Read complete`
+	sc.has(landLook, regexp.QuoteMeta(read))
+	if !t.Failed() {
+		t.Log("real/look/ contains only the unmodified main.tf")
+		t.Log(read)
+	}
+	sc.says(regexp.QuoteMeta(UpgradeStorageSkip))
+	sc.leftNothing()
+	var r HardwareRecord
+	if err := readJSON(filepath.Dir(sc.record), filepath.Base(sc.record), &r); err != nil {
+		t.Fatal(err)
+	}
+	gaps := []string{"k0rdent_instance_group", "k0rdent_subnet", "k0rdent_vpc_peering"}
+	if slices.Contains(r.Covered, "k0rdent_file_store") || !containsAll(r.Covered, gaps) {
+		t.Fatalf("hardware record coverage = %v, want all of %v without file_store", r.Covered, gaps)
+	}
+	if r.Build["file_store"] != "off, zero share types" {
+		t.Fatalf("hardware record did not log why file_store was omitted: %+v", r.Build)
+	}
+	for _, line := range strings.Split(sc.output(), "\n") {
+		line = strings.TrimSpace(line)
+		if strings.Contains(line, UpgradeStorageSkip) || strings.HasPrefix(line, "PASS  real/look ") ||
+			strings.HasPrefix(line, "PASS  real/full-everything-") ||
+			strings.HasPrefix(line, "PASS  fake drift") || strings.HasPrefix(line, "PASS  record") {
+			t.Log(line)
+		}
+	}
+	t.Logf("hardware record covered: %s", strings.Join(r.Covered, ", "))
+}
+
+func seedHardwareClusterType(t *testing.T, sc *scenario, minimum int) {
+	t.Helper()
+	path := sc.landURL + "/v1/regions/us-texas-1/compute/cluster-types"
+	const gpu = "/v1/regions/global/infrastructure/machine-types/gpu"
+	body := map[string]any{
+		"id": sc.clusterType, "status": "available", "displayName": "Hardware release fixture",
+		"networkSchema": map[string]any{"vpcs": []map[string]string{{"id": "fabric"}}},
+		"k8s":           map[string]any{"k0sVersion": "v1.35.0+k0s.0"},
+		"nodePools": []map[string]any{
+			{"id": "control-plane", "role": "control-plane", "nodeCountMin": 1, "nodeCountMax": 3, "nodeCountDefault": 1, "machineType": gpu},
+			{"id": "workers", "role": "worker", "nodeCountMin": minimum, "nodeCountMax": 32, "nodeCountDefault": 1, "machineType": gpu},
+		},
+	}
+	token, err := sc.mintToken()
+	if err != nil {
+		t.Fatal(err)
+	}
+	post := func(endpoint string, payload any) {
+		t.Helper()
+		status, body, err := call(token, http.MethodPost, endpoint, payload)
+		if err != nil || status != http.StatusCreated {
+			t.Fatalf("seed hardware catalog: HTTP %d %v: %s", status, err, body)
+		}
+	}
+	post(path, body)
+	for version := 2; version <= 5; version++ {
+		post(path+"/"+sc.clusterType+"/versions", map[string]string{"status": "available"})
+	}
+}
+
 func checkGroupOnlyHardwareRun(t *testing.T, sc *scenario) {
 	t.Helper()
 	sc.prepare(t)
@@ -220,7 +352,7 @@ func checkGroupOnlyHardwareRun(t *testing.T, sc *scenario) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := writeJSON(sc.record, HardwareRecord{Landscape: "stand-in", APIVersion: "v1.3.0-rc.5", APIVersionSource: "stated by the runner",
+	if err := writeJSON(filepath.Dir(sc.record), filepath.Base(sc.record), HardwareRecord{Landscape: "stand-in", APIVersion: "v1.3.0-rc.5", APIVersionSource: "stated by the runner",
 		Code: code, Covered: []string{"k0rdent_kubernetes_cluster"}, Ran: "2026-11-01T00:00:00Z",
 		Runs: []HardwareRun{{ID: "rapi-hw-earlier", Ran: "2026-11-01T00:00:00Z", Covered: []string{"k0rdent_kubernetes_cluster"}}}}); err != nil {
 		t.Fatal(err)
@@ -241,7 +373,7 @@ func checkGroupOnlyHardwareRun(t *testing.T, sc *scenario) {
 	checkGroupOnlyApplies(t, sc)
 	sc.leftNothing()
 	var r HardwareRecord
-	if err := readJSON(sc.record, &r); err != nil {
+	if err := readJSON(filepath.Dir(sc.record), filepath.Base(sc.record), &r); err != nil {
 		t.Fatal(err)
 	}
 	var ids []string
@@ -329,7 +461,7 @@ func checkHardwareRunAfterLandscapeLoss(t *testing.T, sc *scenario) {
 	dir := filepath.Join(sc.runDir(), "real", "full-everything")
 	sc.says("real/full-everything still holds, on "+sc.host+":", "could not read "+sc.host+" to check what's left there, outside state",
 		"cd "+dir+" && TF_CLI_CONFIG_FILE="+filepath.Join(sc.runDir(), "terraform.rc")+" .* destroy")
-	cmd := exec.Command(os.Getenv("TF_BIN"), "state", "list") //nolint:gosec // the CLI under test
+	cmd := exec.Command(os.Getenv("TF_BIN"), "state", "list")
 	cmd.Dir = dir
 	held, err := cmd.Output()
 	if err != nil {
@@ -359,7 +491,7 @@ func checkFailedHardwareRun(t *testing.T, sc *scenario) {
 	t.Helper()
 	sc.prepare(t)
 	path := filepath.Join(sc.repo, "examples", "walkthrough", "look", "main.tf")
-	raw, err := os.ReadFile(path) //nolint:gosec // this scenario's own configuration
+	raw, err := os.ReadFile(path)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -443,6 +575,44 @@ func TestHardwarePreflightAcceptsNullClusters(t *testing.T) {
 		region: "us-texas-1", project: "demo", clusterType: "gpu-training", r: &tfRun{}}
 	if err := hw.preflight(t.Context()); err != nil {
 		t.Fatalf("preflight rejected an empty project: %v\n%s", err, out.String())
+	}
+}
+
+func TestHardwarePreflightOmitsFileStoreOnlyWithCountedEmptyCatalog(t *testing.T) {
+	for _, tc := range []struct {
+		name, body string
+		empty      bool
+	}{
+		{name: "counted page", body: emptyShareTypePage, empty: true},
+		{name: "no-parameter reply", body: `{"shareTypes":[]}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if query := r.URL.Query(); query.Get("includeTotal") != "true" || query.Get("limit") != "100" || query.Get("offset") != "0" {
+					t.Errorf("share-type query = %q, want the first counted page with limit 100", r.URL.RawQuery)
+				}
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = fmt.Fprint(w, tc.body)
+			}))
+			t.Cleanup(server.Close)
+			api, err := k0rdent.NewClientWithResponses(server.URL, k0rdent.WithHTTPClient(server.Client()))
+			if err != nil {
+				t.Fatal(err)
+			}
+			var out bytes.Buffer
+			hw := &hwRun{o: newOutput(&out, &out), region: "global", onSwitches: []string{"file_store", "cluster"}}
+			err = hw.preflightShareTypes(t.Context(), api)
+			if !tc.empty && (err == nil || !strings.Contains(err.Error(), "no active share type")) {
+				t.Errorf("preflight error = %v, want a refusal when the total is missing", err)
+			} else if tc.empty && err != nil {
+				t.Errorf("preflight rejected the counted empty catalog: %v", err)
+			}
+			vars := walkthrough.Tfvars{Settings: map[string]any{}}
+			hw.switches(&vars, hwReal)
+			if vars.Build["file_store"] == tc.empty || !vars.Build["cluster"] || hw.noShareTypes != tc.empty {
+				t.Errorf("walkthrough switches = %v, proven empty = %t, want cluster enabled and proven empty = %t", vars.Build, hw.noShareTypes, tc.empty)
+			}
+		})
 	}
 }
 
@@ -546,7 +716,7 @@ type scenario struct {
 	t                                     *testing.T
 	work, tree, name, latency, poll       string
 	dir, repo, record, out, landURL, host string
-	off                                   string
+	off, clusterType                      string
 	secrets                               map[string]string
 	cmd, land                             *exec.Cmd
 	done                                  chan int
@@ -561,7 +731,7 @@ func (sc *scenario) prepare(t *testing.T) {
 	}
 	sc.record = filepath.Join(sc.repo, hwRecordFile)
 	sc.out = filepath.Join(sc.dir, "out")
-	sc.land = exec.Command(filepath.Join(sc.work, "fakeapi"), "-secrets-file", filepath.Join(sc.dir, "land.env"), "-latency", sc.latency) //nolint:gosec // this tree's fake
+	sc.land = exec.Command(filepath.Join(sc.work, "fakeapi"), "-secrets-file", filepath.Join(sc.dir, "land.env"), "-latency", sc.latency)
 	stdout, err := sc.land.StdoutPipe()
 	if err != nil {
 		t.Fatal(err)
@@ -594,12 +764,16 @@ func (sc *scenario) run(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	sc.cmd = exec.Command(filepath.Join(sc.work, "realapi"), "hardware") //nolint:gosec // this tree's own check
+	sc.cmd = exec.Command(filepath.Join(sc.work, "realapi"), "hardware")
 	sc.cmd.Dir, sc.cmd.Stdout, sc.cmd.Stderr = sc.repo, out, out
 	sc.cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-	sc.cmd.Env = env(map[string]string{envVar("ENDPOINT"): sc.landURL, "REAL_API_CONFIRM": sc.host, "REAL_API_HARDWARE_TEST_LOOPBACK": "1",
+	tfdata := filepath.Join(sc.dir, "tfdata")
+	if err := os.Mkdir(tfdata, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	sc.cmd.Env = env(map[string]string{"TF_DATA_DIR": tfdata, envVar("ENDPOINT"): sc.landURL, "REAL_API_CONFIRM": sc.host, "REAL_API_HARDWARE_TEST_LOOPBACK": "1",
 		envVar("REGION"): "us-texas-1", envVar("PROJECT"): "demo", envVar("CLIENT_ID"): sc.secrets["FAKE_CLIENT_ID"],
-		envVar("CLIENT_SECRET"): sc.secrets["FAKE_CLIENT_SECRET"], envVar("POLL_INTERVAL"): sc.poll, "REAL_API_CLUSTER_TYPE": "gpu-chain",
+		envVar("CLIENT_SECRET"): sc.secrets["FAKE_CLIENT_SECRET"], envVar("POLL_INTERVAL"): sc.poll, "REAL_API_CLUSTER_TYPE": cmp.Or(sc.clusterType, "gpu-chain"),
 		"REAL_API_VERSION": "v1.3.0-rc.5", "REAL_API_LANDSCAPE": "stand-in", "REAL_API_HEARTBEAT": "5", "REAL_API_MINT_PACE": "0",
 		"REAL_API_BUILD_OFF": sc.off}, envVar("API_KEY"), "REAL_API_KUBE_CONTEXT", "REAL_API_ADDRESS_POOL", "REAL_API_KEEP")
 	if err := sc.cmd.Start(); err != nil {
@@ -727,8 +901,7 @@ func (sc *scenario) cleanedUp() {
 	}
 }
 
-// objects is every object the stand-in holds for the run, by kind.
-func (sc *scenario) objects() (map[string][]map[string]any, error) {
+func (sc *scenario) mintToken() (string, error) {
 	sc.t.Helper()
 	status, body, err := call("", http.MethodPost, sc.landURL+"/v1/regions/global/auth/token",
 		map[string]string{"grant_type": "client_credentials", "client_id": sc.secrets["FAKE_CLIENT_ID"], "client_secret": sc.secrets["FAKE_CLIENT_SECRET"]})
@@ -736,14 +909,24 @@ func (sc *scenario) objects() (map[string][]map[string]any, error) {
 		AccessToken string `json:"access_token"`
 	}
 	if err != nil || status != 200 || json.Unmarshal(body, &tok) != nil {
-		return nil, fmt.Errorf("no token from the stand-in: HTTP %d: %w", status, err)
+		return "", fmt.Errorf("no token from the stand-in: HTTP %d: %w", status, err)
+	}
+	return tok.AccessToken, nil
+}
+
+// objects is every object the stand-in holds for the run, by kind.
+func (sc *scenario) objects() (map[string][]map[string]any, error) {
+	sc.t.Helper()
+	token, err := sc.mintToken()
+	if err != nil {
+		return nil, err
 	}
 	id := filepath.Base(sc.runDir())
 	out := map[string][]map[string]any{}
 	for _, k := range []string{"compute/clusters:clusters", "compute/instance-groups:instanceGroups", "storage/file-stores:fileStores",
 		"networking/networks:networks", "networking/security-groups:securityGroups"} {
 		path, key, _ := strings.Cut(k, ":")
-		status, body, err := call(tok.AccessToken, http.MethodGet, sc.landURL+"/v1/regions/us-texas-1/projects/demo/"+path+"?limit=100", nil)
+		status, body, err := call(token, http.MethodGet, sc.landURL+"/v1/regions/us-texas-1/projects/demo/"+path+"?limit=100", nil)
 		if err != nil {
 			return nil, fmt.Errorf("listing %s on the stand-in: %w", path, err)
 		}
@@ -947,7 +1130,7 @@ func copyTree(t *testing.T, dir string) string {
 		if f == hwRecordFile {
 			continue
 		}
-		b, err := os.ReadFile(filepath.Join("../..", f)) //nolint:gosec // this tree's own files
+		b, err := os.ReadFile(filepath.Join("../..", f))
 		if os.IsNotExist(err) {
 			continue
 		}
@@ -983,4 +1166,55 @@ func below(pid int) []int {
 		}
 	}
 	return all
+}
+
+func TestHardwareCleanupRetriesOnlyTransientConflict(t *testing.T) {
+	t.Setenv("REAL_API_KEEP", "")
+	for _, tc := range []struct {
+		name, detail string
+		attempts     int
+		pass         bool
+	}{
+		{"settling", "The platform answered 409 Conflict.\n\nQuota is settling, retry shortly.", 2, true},
+		{"permanent", "The platform answered 409 Conflict.\n\nStill in use.", 1, false},
+		{"other", "The platform answered 403 Forbidden.\n\nretry shortly", 1, false},
+		{"mixed", "The platform answered 409 Conflict.\n\nretry shortly\nError: unrelated failure", 1, false},
+		{"leftovers", "", 1, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			o := newOutput(io.Discard, io.Discard)
+			r := &tfRun{o: o, results: filepath.Join(dir, "results")}
+			hw := &hwRun{o: o, dir: dir, r: r}
+			d := hw.sides()[0]
+			if err := os.MkdirAll(d, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(d, "terraform.tfstate"), nil, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			script := fmt.Sprintf(`#!/bin/sh
+if test "$1" = state; then echo k0rdent_network.example; exit 0; fi
+echo destroy >> calls
+if test -z '%[1]s'; then exit 0; fi
+if test ! -f failed; then
+ touch failed
+ echo 'Error: Could not delete network
+%[1]s' >&2
+ exit 1
+fi
+rm terraform.tfstate
+`, tc.detail)
+			bin := filepath.Join(dir, "terraform")
+			if err := os.WriteFile(bin, []byte(script), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			r.bin = testTerraformCLI(t, bin)
+			hw.cleanup(t.Context())
+			result := readText(r.results)
+			if got := strings.Count(readText(filepath.Join(d, "calls")), "destroy"); got != tc.attempts || strings.Contains(result, "PASS") != tc.pass || strings.Contains(result, "FAIL") == tc.pass {
+				t.Fatalf("destroy attempts %d: %s", got, result)
+			}
+		})
+	}
 }

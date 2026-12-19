@@ -96,6 +96,66 @@ func TestTheRecorderPassesAnswersThroughAndRecordsBothShapes(t *testing.T) {
 	}
 }
 
+func TestRecorderOnlyAcceptsLoopbackHosts(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer upstream.Close()
+	target, err := url.Parse(upstream.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	forwarded := 0
+	handler := recorder(target, func(exchange) error { forwarded++; return nil })
+	for _, tc := range []struct {
+		host string
+		want int
+	}{
+		{"localhost", http.StatusNoContent},
+		{"LOCALHOST:8080", http.StatusNoContent},
+		{"127.0.0.2:8080", http.StatusNoContent},
+		{"[::1]", http.StatusNoContent},
+		{"[::1]:8080", http.StatusNoContent},
+		{"localhost.example.invalid", http.StatusForbidden},
+		{"192.0.2.1:8080", http.StatusForbidden},
+		{"localhost:invalid", http.StatusForbidden},
+		{"", http.StatusForbidden},
+	} {
+		t.Run(tc.host, func(t *testing.T) {
+			before := forwarded
+			req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/", nil)
+			req.Host = tc.host
+			w := httptest.NewRecorder()
+			handler.ServeHTTP(w, req)
+			if w.Code != tc.want || (forwarded > before) != (tc.want == http.StatusNoContent) {
+				t.Errorf("Host %q returned %d, forwarded = %t, want %d", tc.host, w.Code, forwarded > before, tc.want)
+			}
+		})
+	}
+}
+
+func TestRecordRefusesExistingOutput(t *testing.T) {
+	dir := t.TempDir()
+	regular := filepath.Join(dir, "existing.ndjson")
+	if err := os.WriteFile(regular, []byte("existing data\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	target := filepath.Join(dir, "missing.ndjson")
+	link := filepath.Join(dir, "link.ndjson")
+	if err := os.Symlink(target, link); err != nil {
+		t.Fatal(err)
+	}
+	for _, path := range []string{regular, link} {
+		err := record([]string{"-upstream", "http://127.0.0.1", "-out", path, "-listen", "127.0.0.1:invalid"})
+		if !errors.Is(err, os.ErrExist) {
+			t.Errorf("record with %s returned %v, want existing output error", filepath.Base(path), err)
+		}
+	}
+	if _, err := os.Stat(target); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("symlink target should remain absent, stat returned %v", err)
+	}
+}
+
 const testSpec = `
 paths:
   /v1/clusters/{id}:
@@ -198,6 +258,20 @@ func TestCompareNamesEachDifferenceAndItsSide(t *testing.T) {
 	}
 }
 
+func TestCompareEscapesKeysInDiagnostics(t *testing.T) {
+	body := []byte(`{"first\nsecond\u001b":true}`)
+	fake := []exchange{get("/v1/clusters/a", "$ object")}
+	api := []exchange{get("/v1/clusters/a", shapeOf(body)...)}
+	clean, out, err := compareFiles(t, fake, api, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if clean || strings.ContainsRune(out, '\x1b') || strings.Contains(out, "first\nsecond") ||
+		!strings.Contains(out, `response $.first\nsecond\x1b: the real API answers it`) {
+		t.Errorf("compare should report the key with its control characters escaped, got %q", out)
+	}
+}
+
 func TestAnAcceptedLineExcusesItsDifferenceAndASubtree(t *testing.T) {
 	fake := []exchange{get("/v1/clusters/a", "$ object", "$.id string")}
 	api := []exchange{get("/v1/clusters/a", "$ object", "$.id string", "$.uid string", "$.health object", "$.health.reason string")}
@@ -233,6 +307,22 @@ func TestAStaleAcceptedLineFails(t *testing.T) {
 	}
 	if clean || !strings.Contains(out, "1 stale accepted lines") {
 		t.Errorf("a line that excuses nothing passed:\n%s", out)
+	}
+}
+
+func TestAPartialRunWithNoSharedOperationsFails(t *testing.T) {
+	fake := get("/v1/clusters/a", "$ object")
+	actual := get("/v1/clusters/a", "$ object")
+	actual.Status = http.StatusInternalServerError
+	clean, out, err := compareFiles(t, []exchange{fake}, []exchange{actual}, nil, "-partial")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if clean {
+		t.Errorf("partial comparison passed without a shared operation:\n%s", out)
+	}
+	if !strings.Contains(out, "0 operations compared") {
+		t.Errorf("output does not establish the zero-comparison fixture:\n%s", out)
 	}
 }
 
@@ -381,7 +471,7 @@ func TestOperationsAreNamedByTheMostLiteralTemplate(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !clean || !strings.Contains(out, "0 operations compared") || strings.Contains(out, "_harness") {
+	if clean || !strings.Contains(out, "0 operations compared") || strings.Contains(out, "_harness") {
 		t.Errorf("want GET /v1/clusters/default and GET /v1/clusters/{id} kept apart, and the harness call left out:\n%s", out)
 	}
 }
