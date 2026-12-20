@@ -1,0 +1,40 @@
+---
+page_title: "Build a standalone network on real hardware"
+subcategory: "Walkthroughs"
+description: |-
+  Apply the network configuration without provisioning a cluster.
+---
+
+# Build a standalone network on real hardware
+
+Use the run folder, endpoint and credential from the [hardware walkthrough](walkthrough-hardware.md).
+Use its inventory to find a region, a project and a nonroutable address pool.
+
+## Networking on its own
+
+Choose the network directory when you need to check these resources without a cluster.
+
+`network/` makes a network, a
+subnet, and a security group that lets in SSH, the Kubernetes API and ping
+from `allowed_cidr`, the range you connect from, and lets out what nodes
+need. No cluster, so it takes seconds.
+
+- It takes `prefix`, `region`, `project` and `allowed_cidr`.
+- The subnet is a /28 from the region's first active address pool that isn't
+  routable. A region without one stops the plan and says so.
+- The outputs show the VLAN, the subnet's CIDR and the group's rules.
+
+## Plan, apply and destroy
+
+Save the files below relative to the walkthrough directory. Enter the network directory and fill in its variables.
+Follow the [plan and cleanup sequence](walkthrough-hardware.md#10-more-to-try) to check the outputs and remove the network.
+
+## Network files
+
+### `examples/walkthrough/network/main.tf`
+
+{{ tffile "examples/walkthrough/network/main.tf" }}
+
+### `examples/walkthrough/network/terraform.tfvars`
+
+{{ tffile "examples/walkthrough/network/terraform.tfvars" }}

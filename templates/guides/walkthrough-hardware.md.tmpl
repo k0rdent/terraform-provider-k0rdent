@@ -32,9 +32,9 @@ cd ~/k0rdent-runs/2026-10-16-142233-origin-main/walkthrough
 . ./setup.sh
 ./walkthrough.sh up look
 ```
-Fill in `cluster/terraform.tfvars` from what `look` printed, then run
-`./walkthrough.sh up cluster`, and `./walkthrough.sh down cluster` when
-you're done. Each step below says which command does it.
+Fill in `cluster/terraform.tfvars` from what `look` printed. Run
+`./walkthrough.sh up cluster`. When you're done, run
+`./walkthrough.sh down cluster`. Each step below says which command does it.
 
 ## What you need
 
@@ -75,7 +75,7 @@ Ask whoever runs the platform for:
 - The role examples come from API v1.3.0-rc.4. Confirm the grants for your
   account with the operator of your deployment.
 - An API key also works, but prefer a service account. `setup.sh` only asks
-  for a client id and secret, so with a key, export `K0RDENT_ENDPOINT`,
+  for a client id and secret, so with a key, export `K0RDENT_ENDPOINT`
   and `K0RDENT_API_KEY` yourself. Set `TF_CLI_CONFIG_FILE` only for a local build.
 
 You also need `terraform` or `tofu` at a version in the
@@ -89,45 +89,12 @@ shown with each file, then enter the walkthrough directory. Fill in each
 `terraform.tfvars` before using its configuration.
 Use the [service account guide](auth-service-account.md) to set credentials.
 Run `terraform init` in each directory before its first plan. Go is only
-needed for the local build below.
+needed for a local build.
 
 ### Test a local build
 
-From a source checkout, `walkthrough.sh setup` creates a run folder with a
-provider built at the chosen branch or commit. For example,
-`walkthrough.sh setup my-branch` tests that branch.
-
-Then for each run, name a new folder and build into it. Use a branch or
-commit in place of `origin/main` to test that instead. `chmod 700` makes the
-folder yours alone, since whoever can write `bin/` chooses the provider
-Terraform runs with your credential.
-
-```sh
-cd terraform-provider-k0rdent
-git fetch origin
-RUN=~/k0rdent-runs/2026-10-16-main
-mkdir -p $RUN/bin
-chmod 700 $RUN
-git worktree add --detach $RUN/provider origin/main
-cd $RUN/provider
-go build -o $RUN/bin/terraform-provider-k0rdent .
-cp -R examples/walkthrough $RUN/walkthrough
-```
-Last, create `$RUN/terraform.rc` in an editor, for example
-`nano $RUN/terraform.rc`, using the path `echo $RUN/bin` prints:
-
-```text
-provider_installation {
-  # Use the run folder's build instead of downloading the provider.
-  dev_overrides {
-    "k0rdent/k0rdent" = "/Users/you/k0rdent-runs/2026-10-16-main/bin"
-  }
-  # Every other provider installs as usual.
-  direct {}
-}
-```
-See [Build it](build-from-source.md#build-it) for more on the build and the
-override.
+Use the [local build setup](walkthrough-hardware-local-build.md) to build a provider
+and prepare the run folder from a source checkout.
 
 ## 2. Go to the walkthrough
 
@@ -135,9 +102,7 @@ override.
 cd $RUN/walkthrough
 ```
 For a Registry install, stay in the walkthrough directory you
-created in step 1. The table lists the configurations and the two local
-build scripts. You only
-edit the `terraform.tfvars` in each directory.
+created in step 1. You only edit the `terraform.tfvars` in each directory.
 
 To reuse your values in every run, keep filled-in copies in
 `~/.config/k0rdent-walkthrough`, named for the directory, such as
@@ -333,95 +298,13 @@ When everything is destroyed, delete the run folder, then run
 
 ## 10. More to try
 
-Both directories run the same way: fill in `terraform.tfvars`, then `plan`,
+After you finish the cluster walkthrough, you can
+[build the network on its own](walkthrough-hardware-network.md#networking-on-its-own)
+or [deploy the full tenant configuration](walkthrough-hardware-full.md#every-tenant-resource-in-one-apply).
+
+Both configurations use the same sequence. Fill in `terraform.tfvars`, then `plan`,
 `apply`, `plan -detailed-exitcode` and `destroy`. `walkthrough.sh up` and
 `down` work for both.
-
-### Networking on its own
-
-`network/` makes a network, a
-subnet, and a security group that lets in SSH, the Kubernetes API and ping
-from `allowed_cidr`, the range you connect from, and lets out what nodes
-need. No cluster, so it takes seconds.
-
-- It takes `prefix`, `region`, `project` and `allowed_cidr`.
-- The subnet is a /28 from the region's first active address pool that isn't
-  routable. A region without one stops the plan and says so.
-- The outputs show the VLAN, the subnet's CIDR and the group's rules.
-
-### Every tenant resource in one apply
-
-`full/` builds everything a tenant can
-in one apply. Inputs are in `variables.tf`, resources in `main.tf`, and
-results in `outputs.tf`.
-
-By default it makes:
-
-- a network with a /28 subnet each for `nodes` and `storage`
-- a security group with a rule for each service and each range in
-  `allowed_cidrs`
-- a cluster behind that group, with your users on every node
-- the group on the cluster's VPC, before the VPC's default group
-- a webhook
-
-It takes what `cluster/` takes, plus:
-
-- `allowed_cidrs`, the ranges you connect from, such as
-  `["203.0.113.0/24"]`. `0.0.0.0/0` is refused.
-- `webhook_url`, where cluster events go.
-- The webhook's signing secret, from your shell, never a file. Every command
-  needs it while `webhook` is on, `destroy` included, so set it once for the
-  session. This makes a random one:
-
-```sh
-export TF_VAR_webhook_secret=$(openssl rand -hex 32)
-```
-The other inputs have defaults, listed commented out in `terraform.tfvars`.
-With `environment = "prod"`, a destroy waits for a running operation instead
-of cancelling it.
-
-The `build` block in `terraform.tfvars` turns each part on or off:
-
-| Switch | Default | What it makes | What it needs |
-| --- | --- | --- | --- |
-| `cluster` | on | The cluster itself | A cluster type with a worker pool, and hardware for its control plane and workers. Turn it off to run the hosts and storage alone |
-| `network` | on | A network and a subnet per purpose | An address pool that isn't routable |
-| `security_group` | on | A group on the cluster | A cluster type whose nodes sit on a `nico` VPC |
-| `vpc_security_groups` | on | The same group on every VPC this makes, before the VPC's default group | `security_group` |
-| `webhook` | on | A subscription to cluster events | `webhook_url` and the secret |
-| `instance_group` | off | Bare hosts with your users on them: at least one in the cluster type's first worker pool, and each other pool at its default size | A free host for each of them, so two on a type with a one-node control-plane pool |
-| `file_store` | off | 100 GiB of shared storage the host can mount | A share type in the region |
-| `vpc_peering` | off | The cluster's VPC peered with the host's | `instance_group` and `cluster` |
-| `own_project` | off | A new project, deleted last | `organization`, and `organizations-admin` on it |
-
-- `terraform output scorecard` shows a line for each: what it made, or the
-  switch that turns it on. It also shows what the platform reports back, such
-  as quota and webhook deliveries.
-- `nodes/` works with this cluster too, since it's also
-  `<prefix>-walkthrough`.
-- On the `nico` fabric, traffic that no rule permits is denied, in both
-  directions. Rules the operator sets for the site are checked first, so a
-  site permit or deny wins over the group. The `kubernetes_api` output gives
-  an `nc` test to run from inside and outside `allowed_cidrs`.
-- From API v1.3.0-rc.3 a VPC's default group lets nothing out of the VPC.
-  So the groups in `full/` and `network/` list what nodes reach out to: DNS, NTP,
-  HTTP, HTTPS, the Kubernetes API on 6443 and konnectivity on 8132, and NFS
-  in `full/`. Each is a `tcp` or `udp` rule with a destination port and no
-  source port, the only shape whose replies the `nico` fabric lets back in.
-  A cluster type can use other ports for those two, such as 30443 and 30132
-  for a `NodePort` control plane. Add those, or anything else your nodes
-  reach, to `egress_out` in `main.tf`.
-- Ingress rules are stateless, so each service you let in also gets an
-  egress rule for its replies, from its own port.
-- With `vpc_security_groups` on, each VPC gets this group and then the
-  VPC's default group, which permits traffic between the VPC's subnets.
-  This group comes first, so its denies also apply between nodes. That's
-  why `full/` adds a deny for each service from anywhere else, except the
-  Kubernetes API port. A list
-  without the default would replace it. The default's id is random, so
-  `full/` finds it as the group in the VPC's own `security_groups` whose
-  `owner_kind` is `vpc`, and stops with an error if it can't.
-- A security group change can take a few minutes to reach the nodes.
 
 ## When something goes wrong
 
@@ -454,7 +337,6 @@ The `build` block in `terraform.tfvars` turns each part on or off:
 ## Example files
 
 Save each block at the path shown, relative to your working directory.
-Save the script blocks as files before running them.
 
 ### `examples/walkthrough/cluster/main.tf`
 
@@ -472,34 +354,9 @@ Save the script blocks as files before running them.
 
 {{ tffile "examples/walkthrough/cluster-own-project/terraform.tfvars" }}
 
-### `examples/walkthrough/full/main.tf`
-
-{{ tffile "examples/walkthrough/full/main.tf" }}
-
-### `examples/walkthrough/full/outputs.tf`
-
-{{ tffile "examples/walkthrough/full/outputs.tf" }}
-
-### `examples/walkthrough/full/terraform.tfvars`
-
-{{ tffile "examples/walkthrough/full/terraform.tfvars" }}
-
-### `examples/walkthrough/full/variables.tf`
-
-{{ tffile "examples/walkthrough/full/variables.tf" }}
-
 ### `examples/walkthrough/look/main.tf`
 
 {{ tffile "examples/walkthrough/look/main.tf" }}
-
-### `examples/walkthrough/network/main.tf`
-
-{{ tffile "examples/walkthrough/network/main.tf" }}
-
-### `examples/walkthrough/network/terraform.tfvars`
-
-{{ tffile "examples/walkthrough/network/terraform.tfvars" }}
-
 
 ### `examples/walkthrough/nodes/main.tf`
 
@@ -508,11 +365,3 @@ Save the script blocks as files before running them.
 ### `examples/walkthrough/nodes/terraform.tfvars`
 
 {{ tffile "examples/walkthrough/nodes/terraform.tfvars" }}
-
-### `examples/walkthrough/setup.sh`
-
-{{ codefile "text" "examples/walkthrough/setup.sh" }}
-
-### `examples/walkthrough/walkthrough.sh`
-
-{{ codefile "text" "examples/walkthrough/walkthrough.sh" }}

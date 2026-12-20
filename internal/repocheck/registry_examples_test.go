@@ -39,37 +39,73 @@ func TestPublishedExamplesPinProviderMinor(t *testing.T) {
 
 func TestRegistryWalkthroughFilesMatchExamples(t *testing.T) {
 	root := repoRoot(t)
+	const hardware = "walkthrough-hardware"
+	walkthroughGuides := map[string]string{
+		"cluster/main.tf":                      hardware,
+		"cluster/terraform.tfvars":             hardware,
+		"cluster-own-project/main.tf":          hardware,
+		"cluster-own-project/terraform.tfvars": hardware,
+		"look/main.tf":                         hardware,
+		"nodes/main.tf":                        hardware,
+		"nodes/terraform.tfvars":               hardware,
+		"network/main.tf":                      hardware + "-network",
+		"network/terraform.tfvars":             hardware + "-network",
+		"full/main.tf":                         hardware + "-full-reference",
+		"full/outputs.tf":                      hardware + "-full-reference",
+		"full/terraform.tfvars":                hardware + "-full",
+		"full/variables.tf":                    hardware + "-full",
+		"setup.sh":                             hardware + "-local-build",
+		"walkthrough.sh":                       hardware + "-local-build",
+	}
 	for source, guide := range map[string]string{
-		"examples/walkthrough":          "walkthrough-hardware",
+		"examples/walkthrough":          "",
 		"examples/gpu-cluster-pipeline": "gpu-cluster-pipeline",
 		"examples/live":                 "walkthrough",
 	} {
-		t.Run(guide, func(t *testing.T) {
-			page := requirePageText(t, root, "docs/guides/"+guide+".md")
-			err := fs.WalkDir(os.DirFS(root), source, func(name string, entry fs.DirEntry, err error) error {
-				if err != nil || entry.IsDir() {
-					return err
-				}
-				language := map[string]string{".tf": "terraform", ".tfvars": "terraform", ".sh": "text"}[filepath.Ext(name)]
-				if language != "" {
-					checkRegistryExample(t, root, page, name, language)
-				}
-				return nil
-			})
-			if err != nil {
-				t.Fatal(err)
-			}
+		t.Run(source, func(t *testing.T) {
+			checkRegistryWalkthroughSource(t, root, source, guide, walkthroughGuides)
 		})
 	}
 }
 
-func checkRegistryExample(t *testing.T, root, page, name, language string) {
+func checkRegistryWalkthroughSource(t *testing.T, root, source, guide string, walkthroughGuides map[string]string) {
+	t.Helper()
+	pages := make(map[string]string)
+	err := fs.WalkDir(os.DirFS(root), source, func(name string, entry fs.DirEntry, err error) error {
+		if err != nil || entry.IsDir() {
+			return err
+		}
+		language := map[string]string{".tf": "terraform", ".tfvars": "terraform", ".sh": "text"}[filepath.Ext(name)]
+		if language == "" {
+			return nil
+		}
+		wantGuide := guide
+		if source == "examples/walkthrough" {
+			wantGuide = walkthroughGuides[strings.TrimPrefix(name, source+"/")]
+		}
+		if wantGuide == "" {
+			t.Errorf("%s has no assigned guide", name)
+			return nil
+		}
+		pagePath := "docs/guides/" + wantGuide + ".md"
+		if _, ok := pages[pagePath]; !ok {
+			pages[pagePath] = requirePageText(t, root, pagePath)
+		}
+		checkRegistryExample(t, root, pagePath, pages[pagePath], name, language)
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
+func checkRegistryExample(t *testing.T, root, pagePath, page, name, language string) {
 	t.Helper()
 	source := requirePageText(t, root, name)
 	heading := "\n### `" + name + "`\n\n"
 	want := heading + "```" + language + "\n" + source + "```\n"
 	if strings.Count(page, heading) != 1 || !strings.Contains(page, want) {
-		t.Errorf("guide must contain one unchanged fenced copy of %s", name)
+		t.Errorf("%s must contain one unchanged fenced copy of %s", pagePath, name)
 	}
 }
 

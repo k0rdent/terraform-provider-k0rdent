@@ -651,23 +651,38 @@ func TestAPIWalkthroughPaths(t *testing.T) {
 func TestWalkthroughPageMatchesExamples(t *testing.T) {
 	t.Parallel()
 	root := repoRoot(t)
-	page, err := os.ReadFile(filepath.Join(root, "docs", "guides", "walkthrough-hardware.md"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, d := range []string{"look", "cluster", "cluster-own-project", "nodes", "network", "full", "setup.sh", "walkthrough.sh"} {
-		if !strings.Contains(string(page), "examples/walkthrough/"+d) {
-			t.Errorf("the page never names examples/walkthrough/%s", d)
-		}
-		if _, err := os.Stat(filepath.Join(root, "examples", "walkthrough", d, "main.tf")); err != nil && !strings.HasSuffix(d, ".sh") {
-			t.Errorf("examples/walkthrough/%s/main.tf is missing", d)
-		}
+	for guide, examples := range map[string][]string{
+		"walkthrough-hardware":             {"look", "cluster", "cluster-own-project", "nodes"},
+		"walkthrough-hardware-network":     {"network"},
+		"walkthrough-hardware-full":        {"full"},
+		"walkthrough-hardware-local-build": {"setup.sh", "walkthrough.sh"},
+	} {
+		checkWalkthroughExampleLinks(t, root, guide, examples)
 	}
 	// terraform.tfvars ships empty, so nobody applies someone else's ids, and the plan refuses until it's filled in.
 	shipsValue := regexp.MustCompile(`(?m)^(prefix|region|project|organization|cluster_type|allowed_cidrs?|webhook_url) += +\[? *"[^"]`)
 	for _, d := range []string{"cluster", "cluster-own-project", "nodes", "network", "full"} {
 		if body, err := os.ReadFile(filepath.Join(root, "examples", "walkthrough", d, "terraform.tfvars")); err != nil || shipsValue.Match(body) {
 			t.Errorf("examples/walkthrough/%s/terraform.tfvars ships a value, or can't be read: %v", d, err)
+		}
+	}
+}
+
+func checkWalkthroughExampleLinks(t *testing.T, root, guide string, examples []string) {
+	t.Helper()
+	page := requirePageText(t, root, "docs/guides/"+guide+".md")
+	for _, example := range examples {
+		path := "examples/walkthrough/" + example
+		file := path
+		if !strings.HasSuffix(example, ".sh") {
+			path += "/"
+			file = path + "main.tf"
+		}
+		if !strings.Contains(page, path) {
+			t.Errorf("%s.md must name %s", guide, path)
+		}
+		if _, err := os.Stat(filepath.Join(root, file)); err != nil {
+			t.Errorf("%s is missing: %v", file, err)
 		}
 	}
 }

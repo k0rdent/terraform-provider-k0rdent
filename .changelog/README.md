@@ -16,6 +16,16 @@ blocks are go-changelog's, so the files read the same as
 The examples below are indented so this file isn't read as an entry. In a real
 entry the fences start at the beginning of the line.
 
+## Published release notes
+
+`.published.md` holds the published release sections and their introduction.
+Edit its entries to update the published wording or links. Use
+`make changelog CHANGELOG_PUBLISH=1` to render `CHANGELOG.md`, then run
+`make docs` to regenerate the Registry release notes. The default
+`make changelog VERSION=x.y.z` still renders the numbered entries for a new
+release. When a published note also has a numbered entry, use
+`{{ entry "123" "unique beginning of the note" }}` to share its wording.
+
 ## The format
 
 A file holds one or more blocks. Each block is a type and one line of text:
@@ -75,8 +85,8 @@ since the rendered line adds them.
 - A deprecation is a `note` that says what replaces the deprecated element
   and the version that removes it, matching its `DeprecationMessage`.
   For an attribute or block, name its dotted path in backticks after the
-  surface prefix. Copy the note into the current **NOTES** section of
-  [`CHANGELOG.md`](../CHANGELOG.md) and run `make docs`.
+  surface prefix. Reference the numbered note in the current **NOTES** section
+  of `.published.md`, then regenerate the changelog and documentation.
 - Add the deprecation to **Current deprecations** in the compatibility guide.
   Use the changelog surface prefix as its linked name. Append a dot and the
   dotted path for an attribute or block, such as
