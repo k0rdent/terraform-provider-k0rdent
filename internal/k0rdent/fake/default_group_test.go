@@ -82,7 +82,7 @@ func TestTheDefaultGroupIsRC3s(t *testing.T) {
 	if err := json.Unmarshal([]byte(rc3DefaultGroup), &want); err != nil {
 		t.Fatal(err)
 	}
-	if err := json.Unmarshal([]byte(jsonOf(t, securityGroupJSON(g))), &got); err != nil {
+	if err := json.Unmarshal([]byte(jsonOf(t, securityGroupJSON(newObjects(scope{region: "r", project: "p"}), g))), &got); err != nil {
 		t.Fatal(err)
 	}
 	for key, w := range want {
@@ -384,5 +384,16 @@ func TestALongVPCIDStillMakesAValidName(t *testing.T) {
 	g := defaultGroup(&fakeVPC{id: "vpc-" + strings.Repeat("a", 41) + "-" + strings.Repeat("b", 20)}, []string{"10.0.0.0/24"})
 	if len(g.id) > 63 || !regexp.MustCompile(`^vpc-a+-[0-9a-f]{8}-default$`).MatchString(g.id) {
 		t.Errorf("id = %q (%d characters), want at most 63 ending in -<8 hex>-default", g.id, len(g.id))
+	}
+}
+
+func TestNetworkingLinksUseTheObjectScope(t *testing.T) {
+	o := newObjects(scope{region: "west", project: "team"})
+	const base = "/v1/regions/west/projects/team/networking/"
+	n := networkJSON(o, &fakeNetwork{id: "n"})
+	s := subnetJSON(o, &fakeSubnet{id: "s", network: "n"})
+	g := securityGroupJSON(o, &fakeSecurityGroup{id: "g"})
+	if n["selfLink"] != base+"networks/n" || s["network"] != n["selfLink"] || s["selfLink"] != base+"networks/n/subnets/s" || g["selfLink"] != base+"security-groups/g" {
+		t.Fatalf("network %v, subnet %v, group %v", n, s, g)
 	}
 }

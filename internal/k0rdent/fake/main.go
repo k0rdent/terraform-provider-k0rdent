@@ -11,6 +11,7 @@ import (
 	"hash/fnv"
 	"io"
 	"log"
+	"maps"
 	"math"
 	"net"
 	"net/http"
@@ -43,7 +44,8 @@ const (
 
 	holdsUpgrade = "fake-holds-upgrade"
 
-	endpointLate = "fake-endpoint-late"
+	endpointLate           = "fake-endpoint-late"
+	standaloneControlPlane = "fake-standalone-control-plane"
 )
 
 func settle(state *string, reads *int, displayName *string) {
@@ -83,14 +85,14 @@ func RunCommand() {
 	addr := flag.String("addr", "127.0.0.1:0", "listen address; port 0 picks a free one")
 	secretsFile := flag.String("secrets-file", "", "write this run's credentials here, 0600; must not exist yet")
 	latency := flag.Duration("latency", 0, "hold every API request this long before answering it, as a real stack's round trip would")
-	withCaller := flag.Bool("exit-with-stdin", false, "exit when stdin closes, which it does when the process that started this one ends however it ends")
+	withCaller := flag.Bool("exit-with-stdin", false, "exit when stdin closes, following the launcher pipe convention")
+	reservedTypes := flag.String("reserved-cluster-types", "", "comma-separated cluster types with simulated host reservations")
+	kindCatalog := flag.Bool("kind-catalog", false, "seed GPU training without a network operator profile, like the local kind cluster types")
+	emptyShareTypes := flag.Bool("empty-share-types", false, "start with no storage share types")
 	kindStorageExports := flag.Bool("kind-storage-exports", false, "publish the single preferred mount target of the kind mock storage backend")
 	validateContract := flag.Bool("validate-contract", false, "validate SDK requests against the pinned OpenAPI contract")
 	vpcWaitTestTypes := flag.Bool("test-vpc-wait-types", false, "add the instance-group VPC-wait test cluster types")
 	flag.Parse()
-	if *vpcWaitTestTypes {
-		catalog = append(catalog, vpcWaitTestCatalog...)
-	}
 	var middleware []func(http.Handler) http.Handler
 	if *validateContract {
 		validate, err := contractRequests()
@@ -100,22 +102,10 @@ func RunCommand() {
 		middleware = append(middleware, validate)
 	}
 	if *withCaller {
-		go func() {
-			if _, err := io.Copy(io.Discard, os.Stdin); err != nil {
-				log.Printf("fakeapi: reading stdin: %v", err)
-			}
-			log.Print("fakeapi: stdin closed, so the process that started this one is gone; exiting")
-			os.Exit(0)
-		}()
+		go exitWhenStdinCloses()
 	}
 
-	host, _, hostErr := net.SplitHostPort(*addr)
-	if hostErr != nil {
-		log.Fatalf("fakeapi: -addr %q is not host:port: %v", *addr, hostErr)
-	}
-	if !isLoopback(host) {
-		log.Fatalf("fakeapi: -addr %q is not a loopback address, and this process mints tokens.", *addr)
-	}
+	requireLoopbackAddress(*addr)
 	if *secretsFile == "" {
 		log.Fatalf("fakeapi: -secrets-file is required. Each run makes its own credentials " +
 			"and writes them there for the harness to read. See guard.go.")
@@ -125,6 +115,18 @@ func RunCommand() {
 		log.Fatalf("fakeapi: %v", err)
 	}
 	s := newState()
+	if *emptyShareTypes {
+		s.shareTypes = nil
+	}
+	if *kindCatalog {
+		seedKindCatalog(s.catalog)
+	}
+	if *vpcWaitTestTypes {
+		s.catalog = append(s.catalog, cloneCatalog(vpcWaitTestCatalog)...)
+	}
+	if err = reserveClusterTypes(s.catalog, *reservedTypes); err != nil {
+		log.Fatal(err)
+	}
 	if err = secrets.write(*secretsFile, s.credentialMarker); err != nil {
 		log.Fatalf("fakeapi: write the secrets file: %v", err)
 	}
@@ -139,6 +141,10 @@ func RunCommand() {
 		log.Fatalf("fakeapi: refusing non-loopback listener %q", ln.Addr())
 	}
 
+	s.serveFake(ln, tcpAddr, secrets, *latency, *kindStorageExports, middleware...)
+}
+
+func (s *state) serveFake(ln net.Listener, addr *net.TCPAddr, secrets runSecrets, latency time.Duration, kindStorageExports bool, middleware ...func(http.Handler) http.Handler) {
 	var srv *http.Server
 	shutdown := func(requestCtx context.Context) {
 		go func() {
@@ -154,9 +160,9 @@ func RunCommand() {
 		log.Fatalf("fakeapi: start the cluster API: %v", apiErr)
 	}
 	s.clusterAPI = api
-	s.kindStorageExports = *kindStorageExports
+	s.kindStorageExports = kindStorageExports
 	s.legacyTimeoutEventStage = true
-	handler := delayed(*latency, newHandler(s, secrets, strconv.Itoa(tcpAddr.Port), shutdown, middleware...))
+	handler := delayed(latency, newHandler(s, secrets, strconv.Itoa(addr.Port), shutdown, middleware...))
 	srv = &http.Server{Handler: handler, ReadHeaderTimeout: 10 * time.Second}
 
 	// The harness reads this line for the URL. No fsync: it fails with EINVAL on a pipe.
@@ -165,6 +171,25 @@ func RunCommand() {
 	if err := srv.Serve(ln); err != nil && err != http.ErrServerClosed {
 		log.Fatalf("fakeapi: serve: %v", err)
 	}
+}
+
+func requireLoopbackAddress(addr string) {
+	host, _, hostErr := net.SplitHostPort(addr)
+	if hostErr != nil {
+		log.Fatalf("fakeapi: -addr %q is not host:port: %v", addr, hostErr)
+	}
+	if !isLoopback(host) {
+		log.Fatalf("fakeapi: -addr %q is not a loopback address, and this process mints tokens.", addr)
+	}
+}
+
+func exitWhenStdinCloses() {
+	if _, err := io.Copy(io.Discard, os.Stdin); err != nil {
+		log.Printf("fakeapi: reading stdin: %v", err)
+	} else {
+		log.Print("fakeapi: stdin closed, exiting")
+	}
+	os.Exit(0)
 }
 
 func newHandler(s *state, secrets runSecrets, port string, shutdown func(context.Context), middleware ...func(http.Handler) http.Handler) http.Handler {
@@ -177,9 +202,11 @@ func newHandlerWithLog(s *state, secrets runSecrets, port string, shutdown func(
 	mux.HandleFunc("GET /_harness/ready", secrets.ownerControl(nil))
 	mux.HandleFunc("POST /_harness/shutdown", secrets.ownerControl(shutdown))
 	mux.HandleFunc("GET /_harness/store/{path...}", secrets.owner(s.storeRead()))
+	mux.HandleFunc("GET /_harness/orphans", secrets.owner(s.orphanInventory()))
 	mux.HandleFunc("POST /_harness/webhooks/{id}/disable", secrets.owner(s.disableWebhook))
 	mux.HandleFunc("POST /_harness/regions/{region}/projects/{project}/credentials/{id}/{action}", secrets.owner(s.sshKeyHarness))
 	mux.HandleFunc("POST /_harness/regions/{region}/projects/{project}/clusters/{id}/endpoint/{action}", secrets.owner(s.clusterEndpointHarness))
+	mux.HandleFunc("POST /_harness/regions/{region}/projects/{project}/file-stores/{id}/absolute-self-link", secrets.owner(s.fileStoreAbsoluteLinkHarness))
 	mux.HandleFunc("POST /_harness/regions/{region}/projects/{project}/vpcs/{id}/drop", secrets.owner(s.dropVPCHarness))
 	mux.HandleFunc("POST /_harness/owned-vpc-list-empty/{count}", secrets.owner(s.emptyOwnedVPCListHarness))
 	counts := newRequestCounts()
@@ -219,8 +246,10 @@ func (s *state) routesWith(mux *http.ServeMux, authorized func(http.HandlerFunc)
 	mux.HandleFunc("POST "+sa+"/{serviceAccountId}/credentials", authorized(s.createServiceAccountCredential))
 	mux.HandleFunc("GET "+sa+"/{serviceAccountId}/credentials/{id}", authorized(s.getServiceAccountCredential))
 	mux.HandleFunc("DELETE "+sa+"/{serviceAccountId}/credentials/{id}", authorized(s.deleteServiceAccountCredential))
+	mux.HandleFunc("POST /v1/regions/{region}/compute/cluster-types", authorized(s.createClusterType))
 	mux.HandleFunc("GET /v1/regions/{region}/compute/cluster-types", authorized(s.listClusterTypes))
 	mux.HandleFunc("GET /v1/regions/{region}/compute/cluster-types/{id}", authorized(s.getClusterType))
+	mux.HandleFunc("POST /v1/regions/{region}/compute/cluster-types/{id}/versions", authorized(s.addClusterTypeVersion))
 	mux.HandleFunc("GET /v1/regions/{region}/compute/cluster-types/{id}/versions", authorized(s.listClusterTypeVersions))
 	mux.HandleFunc("GET /v1/regions/{region}/compute/cluster-types/{id}/versions/{versionId}", authorized(s.getClusterTypeVersion))
 	mux.HandleFunc("GET /v1/regions/{region}/networking/address-pools", authorized(s.listAddressPools))
@@ -282,6 +311,7 @@ func (s *state) routesWith(mux *http.ServeMux, authorized func(http.HandlerFunc)
 	mux.HandleFunc("GET /v1/regions/{region}/projects/{project}/storage/file-stores/{id}", authorized(s.getFileStore))
 	mux.HandleFunc("PATCH /v1/regions/{region}/projects/{project}/storage/file-stores/{id}", authorized(s.updateFileStore))
 	mux.HandleFunc("DELETE /v1/regions/{region}/projects/{project}/storage/file-stores/{id}", authorized(s.deleteFileStore))
+	mux.HandleFunc("POST /v1/regions/{region}/projects/{project}/storage/file-stores/{id}/confirm-removal", authorized(s.confirmFileStoreRemoval))
 
 	mux.HandleFunc("GET /v1/regions/global/notifications/webhooks", authorized(s.listWebhooks))
 	mux.HandleFunc("POST /v1/regions/global/notifications/webhooks", authorized(s.createWebhook))
@@ -347,6 +377,10 @@ func (w *statusLoggingWriter) Write(body []byte) (int, error) {
 func (w *statusLoggingWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
 
 type cluster struct {
+	reservations   map[string]string
+	poolSlots      map[string]poolAllocation
+	poolMetadata   map[string]fakePoolMetadata
+	markedMachines map[string]bool // set only by unit tests
 	id             string
 	uid            string
 	project        string
@@ -354,6 +388,7 @@ type cluster struct {
 	version        fakeVersion // the bound version
 	upgradeTo      *fakeVersion
 	clusterType    string // as resolved by the fake, not as sent
+	standalone     bool
 	displayName    *string
 	description    *string
 	tags           map[string]string
@@ -371,6 +406,7 @@ type cluster struct {
 	events         []fakeEvent
 	eventStart     int
 
+	replacementIncomplete   bool
 	legacyTimeoutEventStage bool
 
 	kubeconfigReads  int // kubeconfig reads since the cluster became active
@@ -427,6 +463,7 @@ type instanceGroup struct {
 	id           string
 	uid          string
 	project      string
+	revision     int64
 	clusterType  string
 	displayName  *string
 	description  *string
@@ -438,6 +475,8 @@ type instanceGroup struct {
 	createFailed bool
 	execution    string // the current or last operation's execution id
 	state        string
+	stateReason  string
+	stateMessage string
 	reads        int
 	refusals     int  // scales refused by a transient marker since the last admitted one
 	cancelled    bool // deleted while creating
@@ -451,6 +490,8 @@ type instanceGroup struct {
 
 type state struct {
 	mu        sync.Mutex
+	catalogMu sync.RWMutex
+	catalog   []fakeClusterType
 	scopes    map[scope]*objects
 	seq       int
 	subnetSeq int
@@ -462,6 +503,7 @@ type state struct {
 	clusterAPI       *clusterAPI
 	credentialMarker string
 
+	shareTypes              []fakeShareType
 	kindStorageExports      bool
 	legacyTimeoutEventStage bool
 	emptyOwnedVPCLists      int
@@ -470,19 +512,20 @@ type state struct {
 type scope struct{ region, project string }
 
 type objects struct {
-	scope      scope
-	sshKeys    map[string]*fakeSSHKey // by credential id: see ssh_key_credentials.go
-	clusters   table[*cluster]
-	groups     table[*instanceGroup]
-	networks   table[*fakeNetwork]
-	subnets    table[*fakeSubnet] // under their network
-	vpcs       table[*fakeVPC]
-	groupsSec  table[*fakeSecurityGroup]
-	peerings   table[*fakePeering] // under their VPC
-	fileStores table[*fakeFileStore]
-	released   []fakeInstance
-	power      map[string]powered
-	made       map[string]int
+	scope            scope
+	sshKeys          map[string]*fakeSSHKey // by credential id: see ssh_key_credentials.go
+	clusters         table[*cluster]
+	groups           table[*instanceGroup]
+	networks         table[*fakeNetwork]
+	subnets          table[*fakeSubnet] // under their network
+	vpcs             table[*fakeVPC]
+	groupsSec        table[*fakeSecurityGroup]
+	peerings         table[*fakePeering] // under their VPC
+	fileStores       table[*fakeFileStore]
+	forcedFileStores map[string]fileStoreTombstone // keyed by UID
+	released         []fakeInstance
+	power            map[string]powered
+	made             map[string]int
 
 	// Only the global tier's objects, the scope with no region or project, hold these.
 	projects        table[*fakeProject]
@@ -501,6 +544,8 @@ func newState() *state {
 	s := &state{
 		scopes: map[scope]*objects{{}: global}, organizations: seededOrganizations(),
 		credentialMarker: "k0r_" + randomHexString(12) + "_",
+		catalog:          cloneCatalog(catalogFixture),
+		shareTypes:       shareTypeFixture,
 	}
 	seedLeftoverCluster(s)
 	return s
@@ -578,11 +623,64 @@ type fakePool struct {
 	max         *int32
 	displayName string
 	since       int32
+	labels      map[string]string
+	taints      []fakeTaint
+}
+
+type fakeTaint struct {
+	Key    string  `json:"key"`
+	Value  *string `json:"value,omitempty"`
+	Effect string  `json:"effect"`
+}
+
+type fakePoolMetadata struct {
+	labels map[string]string
+	taints []fakeTaint
+}
+
+func poolMetadataAt(pool fakePool, version fakeVersion) fakePoolMetadata {
+	if metadata, ok := version.poolMetadata[pool.id]; ok {
+		return metadata
+	}
+	return fakePoolMetadata{labels: pool.labels, taints: pool.taints}
+}
+
+func setPoolMetadata(out map[string]any, pool fakePool, version fakeVersion) {
+	writePoolMetadata(out, poolMetadataAt(pool, version))
+}
+
+func writePoolMetadata(out map[string]any, pool fakePoolMetadata) {
+	if len(pool.labels) > 0 {
+		labels := make(map[string]any, len(pool.labels))
+		for key, value := range pool.labels {
+			labels[key] = value
+		}
+		out["labels"] = labels
+	}
+	if len(pool.taints) > 0 {
+		taints := make([]any, 0, len(pool.taints))
+		ordered := slices.Clone(pool.taints)
+		slices.SortFunc(ordered, func(a, b fakeTaint) int {
+			if a.Key != b.Key {
+				return strings.Compare(a.Key, b.Key)
+			}
+			return strings.Compare(a.Effect, b.Effect)
+		})
+		for _, taint := range ordered {
+			entry := map[string]any{"key": taint.Key, "effect": taint.Effect}
+			if taint.Value != nil {
+				entry["value"] = *taint.Value
+			}
+			taints = append(taints, entry)
+		}
+		out["taints"] = taints
+	}
 }
 
 func (p fakePool) at(v int32) bool { return p.since == 0 || v >= p.since }
 
 type fakeClusterType struct {
+	reservesPools    bool
 	id               string
 	displayName      string
 	description      string
@@ -602,22 +700,26 @@ func (ct fakeClusterType) updatedAt(version fakeVersion) string {
 }
 
 type fakeVersion struct {
-	versionID        string
-	version          int32
-	displayName      string
-	description      string
-	status           string
-	createdAt        string
-	k0sVersion       string
-	poolMin, poolMax map[string]int32
-	upgradeFails     bool
-	bmaasOnly        bool
-	vpcs             []string
+	versionID              string
+	version                int32
+	displayName            string
+	description            string
+	status                 string
+	createdAt              string
+	k0sVersion             string
+	networkOperatorProfile string
+	poolMin, poolMax       map[string]int32
+	poolMetadata           map[string]fakePoolMetadata
+	upgradeFails           bool
+	bmaasOnly              bool
+	vpcs                   []string
+
+	clusterTemplateName, clusterTemplateVersion string
 }
 
 func i32(v int32) *int32 { return &v }
 
-var catalog = []fakeClusterType{
+var catalogFixture = []fakeClusterType{
 	{
 		id:          "gpu-training",
 		displayName: "GPU training",
@@ -626,7 +728,14 @@ var catalog = []fakeClusterType{
 		version:     3,
 		pools: []fakePool{
 			controlPlanePool(),
-			{id: "gpu-workers", role: "worker", displayName: "GPU workers", def: i32(2), min: i32(0), max: i32(16)},
+			{
+				id: gpuWorkersPoolID, role: "worker", displayName: "GPU workers", def: i32(2), min: i32(0), max: i32(16),
+				labels: map[string]string{"accelerator": "gpu", "node.kubernetes.io/gpu": "true"},
+				taints: []fakeTaint{
+					{Key: "accelerator", Effect: "NoExecute"},
+					{Key: "gpu", Value: ptr("reserved"), Effect: "NoSchedule"},
+				},
+			},
 		},
 		// Versions 2 and 3 share a k0s version on purpose: a new type version can leave Kubernetes alone.
 		versions: []fakeVersion{
@@ -637,12 +746,14 @@ var catalog = []fakeClusterType{
 			},
 			{
 				versionID: "22222222-2222-2222-2222-222222222222", version: 2,
-				displayName: "GPU training v2", description: "Adds the control-plane pool.",
+				networkOperatorProfile: "fabric-v2",
+				displayName:            "GPU training v2", description: "Adds the control-plane pool.",
 				status: "available", createdAt: "2026-04-18T09:00:00Z", k0sVersion: k0s135,
 			},
 			{
 				versionID: "33333333-3333-3333-3333-333333333333", version: 3,
-				displayName: "GPU training v3", description: "Wider GPU worker bounds, same Kubernetes.",
+				networkOperatorProfile: "fabric-v3",
+				displayName:            "GPU training v3", description: "Wider GPU worker bounds, same Kubernetes.",
 				status: "available", createdAt: "2026-08-02T09:00:00Z", k0sVersion: k0s135,
 			},
 			{
@@ -652,41 +763,27 @@ var catalog = []fakeClusterType{
 			},
 		},
 	},
-	{
+	singleWorkerType(fakeClusterType{
 		id:               "cpu-general",
 		displayName:      "CPU general purpose",
 		description:      "A single worker pool, for the case where no pool is created implicitly.",
 		status:           "available",
-		version:          1,
 		noGroupInterface: true,
-		pools: []fakePool{
-			{id: "workers", role: "worker", displayName: "Workers", def: i32(1), min: i32(1), max: i32(8)},
-		},
-		versions: []fakeVersion{
-			{
-				versionID: "55555555-5555-5555-5555-555555555555", version: 1,
-				displayName: "CPU general v1", description: "The only version.",
-				status: "available", createdAt: "2026-02-11T09:00:00Z", k0sVersion: k0s134,
-			},
-		},
-	},
-	{
+	}, fakeVersion{
+		versionID:   "55555555-5555-5555-5555-555555555555",
+		displayName: "CPU general v1", description: "The only version.",
+		status: "available", createdAt: "2026-02-11T09:00:00Z", k0sVersion: k0s134,
+	}),
+	singleWorkerType(fakeClusterType{
 		id:          "gpu-single",
 		displayName: "GPU single pool",
 		description: "A single worker pool that takes security groups.",
 		status:      "available",
-		version:     1,
-		pools: []fakePool{
-			{id: "workers", role: "worker", displayName: "Workers", def: i32(1), min: i32(1), max: i32(8)},
-		},
-		versions: []fakeVersion{
-			{
-				versionID: "66666666-6666-6666-6666-666666666666", version: 1,
-				displayName: "GPU single pool v1", description: "The only version.",
-				status: "available", createdAt: "2026-02-11T09:00:00Z", k0sVersion: k0s134,
-			},
-		},
-	},
+	}, fakeVersion{
+		versionID:   "66666666-6666-6666-6666-666666666666",
+		displayName: "GPU single pool v1", description: "The only version.",
+		status: "available", createdAt: "2026-02-11T09:00:00Z", k0sVersion: k0s134,
+	}),
 	{
 		id:          "gpu-inference",
 		displayName: "GPU inference",
@@ -732,26 +829,31 @@ var catalog = []fakeClusterType{
 	boundsType("gpu-minlower", "cccccccc", "A later version lowers the workers' minimum from 2 to 1.",
 		fakeVersion{poolMin: map[string]int32{"workers": 2}}, fakeVersion{}),
 	boundsType("gpu-chain", "dddddddd", "The third version allows one worker; the fourth is BMaaS-only.",
-		fakeVersion{}, fakeVersion{}, fakeVersion{poolMax: map[string]int32{"workers": 1}},
+		fakeVersion{},
+		fakeVersion{poolMetadata: map[string]fakePoolMetadata{
+			"workers": {
+				labels: map[string]string{"accelerator": "gpu"},
+				taints: []fakeTaint{{Key: "gpu", Effect: "PreferNoSchedule"}},
+			},
+		}},
+		fakeVersion{poolMax: map[string]int32{"workers": 1}, poolMetadata: map[string]fakePoolMetadata{
+			"workers": {
+				labels: map[string]string{"accelerator": "gpu", "workload": "training"},
+				taints: []fakeTaint{{Key: "gpu", Effect: "NoSchedule"}},
+			},
+		}},
 		fakeVersion{bmaasOnly: true}, fakeVersion{}),
 	poolGrowType(),
-	{
+	singleWorkerType(fakeClusterType{
 		id:          "gpu-preview",
 		displayName: "GPU preview",
 		description: "Only a draft so far.",
 		status:      "draft",
-		version:     1,
-		pools: []fakePool{
-			{id: "workers", role: "worker", displayName: "Workers", def: i32(1), min: i32(1), max: i32(8)},
-		},
-		versions: []fakeVersion{
-			{
-				versionID: "ffffffff-0000-4000-8000-000000000001", version: 1,
-				displayName: "GPU preview v1", status: "draft",
-				createdAt: "2026-10-01T09:00:00Z", k0sVersion: k0s136,
-			},
-		},
-	},
+	}, fakeVersion{
+		versionID:   "ffffffff-0000-4000-8000-000000000001",
+		displayName: "GPU preview v1", status: "draft",
+		createdAt: "2026-10-01T09:00:00Z", k0sVersion: k0s136,
+	}),
 	{
 		id:          "mixed-cpu-gpu",
 		displayName: "Mixed CPU and GPU",
@@ -761,7 +863,7 @@ var catalog = []fakeClusterType{
 		pools: []fakePool{
 			controlPlanePool(),
 			{id: "cpu-workers", role: "worker", displayName: "CPU workers", def: i32(1), min: i32(1), max: i32(4)},
-			{id: "gpu-workers", role: "worker", displayName: "GPU workers", def: i32(0), min: i32(0), max: i32(8)},
+			{id: gpuWorkersPoolID, role: "worker", displayName: "GPU workers", def: i32(0), min: i32(0), max: i32(8)},
 		},
 		versions: []fakeVersion{
 			{
@@ -775,41 +877,37 @@ var catalog = []fakeClusterType{
 }
 
 var vpcWaitTestCatalog = []fakeClusterType{
-	{
+	singleWorkerType(fakeClusterType{
 		id:          "bare-metal-no-vpc",
 		displayName: "Bare metal without a VPC",
 		description: "A single worker pool and an empty network schema.",
 		status:      "available",
-		version:     1,
-		pools: []fakePool{
-			{id: "workers", role: "worker", displayName: "Workers", def: i32(1), min: i32(1), max: i32(8)},
-		},
-		versions: []fakeVersion{
-			{
-				versionID: "acacacac-0000-4000-8000-000000000001", version: 1,
-				displayName: "Bare metal without a VPC v1", status: "available",
-				createdAt: "2026-11-02T09:00:00Z", bmaasOnly: true, vpcs: []string{},
-			},
-		},
-	},
-	{
+	}, fakeVersion{
+		versionID:   "acacacac-0000-4000-8000-000000000001",
+		displayName: "Bare metal without a VPC v1", status: "available",
+		createdAt: "2026-11-02T09:00:00Z", bmaasOnly: true, vpcs: []string{},
+	}),
+	singleWorkerType(fakeClusterType{
 		id:               "bare-metal-unreadable-vpc",
 		displayName:      "Bare metal with an unreadable type version",
 		description:      "A type whose version read fails after create.",
 		status:           "available",
-		version:          1,
 		versionReadFails: true,
-		pools: []fakePool{
-			{id: "workers", role: "worker", displayName: "Workers", def: i32(1), min: i32(1), max: i32(8)},
-		},
-		versions: []fakeVersion{
-			{
-				versionID: "adadadad-0000-4000-8000-000000000001", version: 1,
-				displayName: "Bare metal with an unreadable type version v1", status: "available",
-				createdAt: "2026-11-03T09:00:00Z", bmaasOnly: true, vpcs: []string{"fabric"},
-			},
-		},
-	},
+	}, fakeVersion{
+		versionID:   "adadadad-0000-4000-8000-000000000001",
+		displayName: "Bare metal with an unreadable type version v1", status: "available",
+		createdAt: "2026-11-03T09:00:00Z", bmaasOnly: true, vpcs: []string{"fabric"},
+	}),
+}
+
+func singleWorkerType(ct fakeClusterType, version fakeVersion) fakeClusterType {
+	version.version = 1
+	ct.version = version.version
+	ct.versions = []fakeVersion{version}
+	ct.pools = []fakePool{
+		{id: "workers", role: "worker", displayName: "Workers", def: i32(1), min: i32(1), max: i32(8)},
+	}
+	return ct
 }
 
 func poolGrowType() fakeClusterType {
@@ -861,13 +959,47 @@ func isLoopback(host string) bool {
 	return false
 }
 
-func findClusterType(id string) (fakeClusterType, bool) {
-	for _, ct := range catalog {
-		if ct.id == id {
-			return ct, true
+func cloneCatalog(seed []fakeClusterType) []fakeClusterType {
+	catalog := slices.Clone(seed)
+	for i, ct := range seed {
+		catalog[i].pools = slices.Clone(ct.pools)
+		for j, pool := range ct.pools {
+			catalog[i].pools[j].labels = maps.Clone(pool.labels)
+			catalog[i].pools[j].taints = slices.Clone(pool.taints)
+		}
+		catalog[i].versions = slices.Clone(ct.versions)
+		for j, version := range ct.versions {
+			catalog[i].versions[j].poolMin = maps.Clone(version.poolMin)
+			catalog[i].versions[j].poolMax = maps.Clone(version.poolMax)
+			metadata := maps.Clone(version.poolMetadata)
+			for pool, config := range metadata {
+				metadata[pool] = fakePoolMetadata{labels: maps.Clone(config.labels), taints: slices.Clone(config.taints)}
+			}
+			catalog[i].versions[j].poolMetadata = metadata
+			catalog[i].versions[j].vpcs = slices.Clone(version.vpcs)
 		}
 	}
-	return fakeClusterType{}, false
+	return catalog
+}
+
+func (s *state) findInCatalog(id string) (fakeClusterType, bool) {
+	ct, _, found := s.findCatalogEntry(id)
+	return ct, found
+}
+
+func (s *state) findCatalogEntry(id string) (fakeClusterType, int, bool) {
+	for i, ct := range s.catalog {
+		if ct.id == id {
+			return ct, i, true
+		}
+	}
+	return fakeClusterType{}, 0, false
+}
+
+func (s *state) findClusterType(id string) (fakeClusterType, bool) {
+	s.catalogMu.RLock()
+	defer s.catalogMu.RUnlock()
+	return s.findInCatalog(id)
 }
 
 const contentType = "Content-Type"
@@ -893,7 +1025,7 @@ func clusterPath(region, project, id string) string {
 	return projectPath(region, project) + "/compute/clusters/" + id
 }
 
-func resolveClusterTypeRef(region, ref string) (string, fakeClusterType, fakeVersion, bool) {
+func (s *state) resolveClusterTypeRef(region, ref string) (string, fakeClusterType, fakeVersion, bool) {
 	path := ref
 	if i := strings.Index(path, "://"); i >= 0 {
 		if j := strings.Index(path[i+3:], "/"); j >= 0 {
@@ -909,7 +1041,7 @@ func resolveClusterTypeRef(region, ref string) (string, fakeClusterType, fakeVer
 	}
 
 	slug, pin, pinned := strings.Cut(rest, versionsSegment)
-	ct, found := findClusterType(slug)
+	ct, found := s.findClusterType(slug)
 	if !found {
 		return "", fakeClusterType{}, fakeVersion{}, false
 	}
@@ -980,41 +1112,51 @@ func (s *state) listClusterTypes(w http.ResponseWriter, r *http.Request) {
 		gatewayNoRoute(w)
 		return
 	}
-	include := r.URL.Query().Get("includeDeprecated") == "true"
-	items := make([]any, 0, len(catalog))
-	for _, ct := range catalog {
-		head, ok := headVersion(ct)
-		if !ok || ct.status != "available" && !include {
+	s.catalogMu.RLock()
+	defer s.catalogMu.RUnlock()
+	include, ok := readIncludeUnavailable(w, r)
+	if !ok {
+		return
+	}
+	include = include || r.URL.Query().Get("includeDeprecated") == "true"
+	items := make([]any, 0, len(s.catalog))
+	for _, ct := range s.catalog {
+		head, ok := reportedVersion(ct, include)
+		if !ok {
 			continue
 		}
-		items = append(items, map[string]any{
-			"id":          ct.id,
-			"uid":         uidFor(scope{region: region}, "cluster-type", ct.id),
-			"displayName": ct.displayName,
-			"description": ct.description,
-			"status":      ct.status,
-			"version":     ct.version,
-			"versionId":   head.versionID,
-			"selfLink":    clusterTypePath(region, ct.id),
-			"createdAt":   ct.versions[0].createdAt,
-			"updatedAt":   ct.updatedAt(head),
-		})
+		item := clusterTypeFields(region, ct, head)
+		item["status"], item["version"] = head.status, head.version
+		if head.version != ct.version {
+			item["displayName"], item["description"] = head.displayName, head.description
+		}
+		item["selfLink"], item["createdAt"] = clusterTypePath(region, ct.id), ct.versions[0].createdAt
+		items = append(items, item)
 	}
 	clusterTypeList.serve(w, r, items)
 }
 
+func readIncludeUnavailable(w http.ResponseWriter, r *http.Request) (bool, bool) {
+	q := r.URL.Query()
+	if !q.Has("includeUnavailable") {
+		return false, true
+	}
+	include, err := strconv.ParseBool(strings.TrimSpace(q.Get("includeUnavailable")))
+	if err != nil {
+		apiError(w, http.StatusUnprocessableEntity, "INVALID_ARGUMENT", "includeUnavailable must be a boolean")
+	}
+	return include, err == nil
+}
+
 func (s *state) getClusterType(w http.ResponseWriter, r *http.Request) {
 	region := r.PathValue("region")
-	includeUnavailable := false
-	if q := r.URL.Query(); q.Has("includeUnavailable") {
-		v, err := strconv.ParseBool(strings.TrimSpace(q.Get("includeUnavailable")))
-		if err != nil {
-			apiError(w, http.StatusUnprocessableEntity, "INVALID_ARGUMENT", "includeUnavailable must be a boolean")
-			return
-		}
-		includeUnavailable = v
+	includeUnavailable, ok := readIncludeUnavailable(w, r)
+	if !ok {
+		return
 	}
-	ct, ok := findClusterType(r.PathValue("id"))
+	s.catalogMu.RLock()
+	defer s.catalogMu.RUnlock()
+	ct, ok := s.findInCatalog(r.PathValue("id"))
 	if !ok {
 		noSuchClusterType(w)
 		return
@@ -1031,26 +1173,26 @@ func (s *state) getClusterType(w http.ResponseWriter, r *http.Request) {
 }
 
 func reportedVersion(ct fakeClusterType, includeUnavailable bool) (fakeVersion, bool) {
-	var newest, newestAvailable fakeVersion
+	var available fakeVersion
 	for _, v := range ct.versions {
-		if v.version > newest.version {
-			newest = v
-		}
-		if v.status == "available" && v.version > newestAvailable.version {
-			newestAvailable = v
+		if v.status == "available" && v.version > available.version {
+			available = v
 		}
 	}
-	switch {
-	case newestAvailable.version > 0:
-		return newestAvailable, true
-	case includeUnavailable && newest.version > 0:
-		return newest, true
+	if available.version > 0 {
+		return available, true
+	}
+	if includeUnavailable {
+		newest := newestCatalogVersion(ct)
+		return newest, newest.version > 0
 	}
 	return fakeVersion{}, false
 }
 
 func (s *state) listClusterTypeVersions(w http.ResponseWriter, r *http.Request) {
-	ct, ok := findClusterType(r.PathValue("id"))
+	s.catalogMu.RLock()
+	defer s.catalogMu.RUnlock()
+	ct, ok := s.findInCatalog(r.PathValue("id"))
 	if !ok {
 		noSuchClusterType(w)
 		return
@@ -1085,7 +1227,9 @@ func (s *state) listClusterTypeVersions(w http.ResponseWriter, r *http.Request) 
 
 func (s *state) getClusterTypeVersion(w http.ResponseWriter, r *http.Request) {
 	region := r.PathValue("region")
-	ct, ok := findClusterType(r.PathValue("id"))
+	s.catalogMu.RLock()
+	defer s.catalogMu.RUnlock()
+	ct, ok := s.findInCatalog(r.PathValue("id"))
 	if !ok {
 		noSuchClusterType(w)
 		return
@@ -1100,11 +1244,9 @@ func (s *state) getClusterTypeVersion(w http.ResponseWriter, r *http.Request) {
 		apiError(w, http.StatusBadRequest, "INVALID_ARGUMENT", "versionId is not a UUID")
 		return
 	}
-	for _, v := range ct.versions {
-		if v.versionID == id {
-			writeJSON(w, http.StatusOK, clusterTypeJSON(region, ct, v))
-			return
-		}
+	if v, ok := findVersion(ct, id); ok {
+		writeJSON(w, http.StatusOK, clusterTypeJSON(region, ct, v))
+		return
 	}
 	apiError(w, http.StatusNotFound, "NOT_FOUND", "no such cluster type version")
 }
@@ -1129,6 +1271,17 @@ func looksLikeUUID(s string) bool {
 	return true
 }
 
+func clusterTypeFields(region string, ct fakeClusterType, version fakeVersion) map[string]any {
+	return map[string]any{
+		"id":          ct.id,
+		"uid":         uidFor(scope{region: region}, "cluster-type", ct.id),
+		"displayName": ct.displayName,
+		"description": ct.description,
+		"versionId":   version.versionID,
+		"updatedAt":   ct.updatedAt(version),
+	}
+}
+
 func clusterTypeJSON(region string, ct fakeClusterType, version fakeVersion) map[string]any {
 	loc := scope{region: region}
 	pools := make([]any, 0, len(ct.pools))
@@ -1149,6 +1302,7 @@ func clusterTypeJSON(region string, ct fakeClusterType, version fakeVersion) map
 			"networkAttachment": map[string]any{},
 			"versionIntroduced": max(1, p.since),
 		}
+		setPoolMetadata(pool, p, version)
 		setPresent(pool, "nodeCountDefault", p.def)
 		setPresent(pool, "nodeCountMin", p.min)
 		setPresent(pool, "nodeCountMax", p.max)
@@ -1176,22 +1330,17 @@ func clusterTypeJSON(region string, ct fakeClusterType, version fakeVersion) map
 		})
 	}
 
-	out := map[string]any{
-		"id":            ct.id,
-		"uid":           uidFor(loc, "cluster-type", ct.id),
-		"displayName":   ct.displayName,
-		"description":   ct.description,
-		"status":        version.status,
-		"version":       version.version,
-		"versionId":     version.versionID,
-		"selfLink":      clusterTypePath(region, ct.id) + versionsSegment + version.versionID,
-		"createdAt":     version.createdAt,
-		"updatedAt":     ct.updatedAt(version),
-		"nodePools":     pools,
-		"networkSchema": map[string]any{"vpcs": vpcs, "networks": networks},
-	}
+	out := clusterTypeFields(region, ct, version)
+	out["status"], out["version"] = version.status, version.version
+	out["selfLink"], out["createdAt"] = versionRef(region, ct, version), version.createdAt
+	out["nodePools"] = pools
+	out["networkSchema"] = map[string]any{"vpcs": vpcs, "networks": networks}
 	if !version.bmaasOnly {
-		out["k8s"] = clusterTypeKubernetes(version.k0sVersion, topology, replicas)
+		k8s := clusterTypeKubernetes(version.k0sVersion, topology, replicas)
+		setNonEmpty(k8s, "networkOperatorProfile", version.networkOperatorProfile)
+		setNonEmpty(k8s, "clusterTemplateName", version.clusterTemplateName)
+		setNonEmpty(k8s, "clusterTemplateVersion", version.clusterTemplateVersion)
+		out["k8s"] = k8s
 	}
 	return out
 }
@@ -1212,10 +1361,10 @@ func clusterTypeKubernetes(version, topology string, replicas int32) map[string]
 	}
 }
 
-func boundVersion(ref string) (fakeClusterType, fakeVersion, bool) {
+func (s *state) boundVersion(ref string) (fakeClusterType, fakeVersion, bool) {
 	rest := ref[strings.Index(ref, "/cluster-types/")+len("/cluster-types/"):]
 	slug, pin, _ := strings.Cut(rest, versionsSegment)
-	ct, ok := findClusterType(slug)
+	ct, ok := s.findClusterType(slug)
 	if !ok {
 		return fakeClusterType{}, fakeVersion{}, false
 	}
@@ -1237,13 +1386,13 @@ func poolsForVersion(ct fakeClusterType, version fakeVersion) []fakePool {
 	return pools
 }
 
-func admitComputeType(w http.ResponseWriter, region, ref string) (string, fakeClusterType, fakeVersion, bool) {
+func (s *state) admitComputeType(w http.ResponseWriter, region, ref string) (string, fakeClusterType, fakeVersion, bool) {
 	if !clusterTypeURIHasForm(ref) {
 		apiError(w, http.StatusUnprocessableEntity, "INVALID_ARGUMENT",
 			"validation: clusterType is not a valid ClusterType URI")
 		return "", fakeClusterType{}, fakeVersion{}, false
 	}
-	resolved, ct, version, ok := resolveClusterTypeRef(region, ref)
+	resolved, ct, version, ok := s.resolveClusterTypeRef(region, ref)
 	if !ok {
 		apiError(w, http.StatusUnprocessableEntity, "INVALID_ARGUMENT",
 			"clusterType does not resolve to an available cluster type version in this region: "+ref)
@@ -1251,41 +1400,29 @@ func admitComputeType(w http.ResponseWriter, region, ref string) (string, fakeCl
 	return resolved, ct, version, ok
 }
 
+type clusterCreate struct {
+	ID             *string            `json:"id"`
+	ClusterType    string             `json:"clusterType"`
+	DisplayName    *string            `json:"displayName"`
+	Description    *string            `json:"description"`
+	Tags           *map[string]string `json:"tags"`
+	NodePools      *[]createPoolEntry `json:"nodePools"`
+	SecurityGroups *[]string          `json:"securityGroups"`
+	Storage        *clusterStorage    `json:"storage"`
+	SSHAccess      []sshUser          `json:"sshAccess"`
+}
+
 func (s *state) createCluster(w http.ResponseWriter, r *http.Request) {
 	region := r.PathValue("region")
 
-	var body struct {
-		ID          *string            `json:"id"`
-		ClusterType string             `json:"clusterType"`
-		DisplayName *string            `json:"displayName"`
-		Description *string            `json:"description"`
-		Tags        *map[string]string `json:"tags"`
-		NodePools   *[]struct {
-			ID        string `json:"id"`
-			NodeCount *int   `json:"nodeCount"`
-		} `json:"nodePools"`
-		SecurityGroups *[]string       `json:"securityGroups"`
-		Storage        *clusterStorage `json:"storage"`
-		SSHAccess      []sshUser       `json:"sshAccess"`
-	}
+	var body clusterCreate
 	if !decode(w, r, &body) {
 		return
 	}
-	if msg := invalidSSHAccess(body.SSHAccess); msg != "" {
-		apiError(w, http.StatusUnprocessableEntity, "INVALID_ARGUMENT", msg)
+	if !body.valid(w) {
 		return
 	}
-	if body.Storage != nil {
-		if msg := ceilingRefusal(body.Storage); msg != "" {
-			apiError(w, http.StatusUnprocessableEntity, "INVALID_ARGUMENT", "validation: "+msg)
-			return
-		}
-	}
-	if body.ClusterType == "" {
-		apiError(w, http.StatusBadRequest, "INVALID_ARGUMENT", "clusterType is required")
-		return
-	}
-	resolved, ct, version, ok := admitComputeType(w, region, body.ClusterType)
+	resolved, ct, version, ok := s.admitComputeType(w, region, body.ClusterType)
 	if !ok {
 		return
 	}
@@ -1301,28 +1438,8 @@ func (s *state) createCluster(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	versionPools := poolsForVersion(ct, version)
-	pools := make(map[string]int, len(versionPools))
-	for _, pool := range versionPools {
-		pools[pool.id] = 0
-		if pool.def != nil {
-			pools[pool.id] = int(*pool.def)
-		}
-	}
-	if body.NodePools != nil {
-		for _, override := range *body.NodePools {
-			if _, known := pools[override.ID]; !known {
-				apiError(w, http.StatusUnprocessableEntity, "INVALID_ARGUMENT",
-					fmt.Sprintf("no node pool %s on the bound cluster type", override.ID))
-				return
-			}
-			if override.NodeCount != nil {
-				pools[override.ID] = *override.NodeCount
-			}
-		}
-	}
-	if msg := outOfBounds(ct, version, pools); msg != "" {
-		apiError(w, http.StatusUnprocessableEntity, "INVALID_ARGUMENT", msg)
+	pools, poolMetadata, ok := admitCreatePoolOverrides(w, ct, version, body.NodePools)
+	if !ok {
 		return
 	}
 	var groups []string
@@ -1334,16 +1451,18 @@ func (s *state) createCluster(w http.ResponseWriter, r *http.Request) {
 	}
 
 	c := &cluster{
-		id:          id,
-		uid:         o.newUID("cluster", id),
-		project:     r.PathValue("project"),
-		ct:          ct,
-		version:     version,
-		clusterType: resolved,
-		displayName: body.DisplayName,
-		description: body.Description,
-		pools:       pools,
-		state:       "creating",
+		id:           id,
+		uid:          o.newUID("cluster", id),
+		project:      r.PathValue("project"),
+		ct:           ct,
+		poolMetadata: poolMetadata,
+		version:      version,
+		clusterType:  resolved,
+		standalone:   nameCarries(body.DisplayName, standaloneControlPlane),
+		displayName:  body.DisplayName,
+		description:  body.Description,
+		pools:        pools,
+		state:        "creating",
 
 		securityGroups: groups,
 		sshAccess:      o.keysAsCredentials(body.SSHAccess),
@@ -1363,6 +1482,64 @@ func (s *state) createCluster(w http.ResponseWriter, r *http.Request) {
 	o.vpcForOwner("cluster", id, c.uid)
 
 	writeJSON(w, http.StatusCreated, s.clusterBody(region, c, false))
+}
+
+type createPoolEntry struct {
+	ID        string `json:"id"`
+	NodeCount *int   `json:"nodeCount"`
+}
+
+func admitCreatePoolOverrides(w http.ResponseWriter, ct fakeClusterType, version fakeVersion, overrides *[]createPoolEntry) (map[string]int, map[string]fakePoolMetadata, bool) {
+	versionPools := poolsForVersion(ct, version)
+	pools := make(map[string]int, len(versionPools))
+	poolMetadata := make(map[string]fakePoolMetadata, len(versionPools))
+	for _, pool := range versionPools {
+		metadata := poolMetadataAt(pool, version)
+		if key := machineReservedSchedulingKey(metadata); key != "" {
+			metadataError(w, fmt.Sprintf("node pool %q carries a key %q reserved on its machines", pool.id, key))
+			return nil, nil, false
+		}
+		poolMetadata[pool.id] = fakePoolMetadata{labels: maps.Clone(metadata.labels), taints: slices.Clone(metadata.taints)}
+		pools[pool.id] = 0
+		if pool.def != nil {
+			pools[pool.id] = int(*pool.def)
+		}
+	}
+	if overrides != nil {
+		for _, override := range *overrides {
+			if _, known := pools[override.ID]; !known {
+				apiError(w, http.StatusUnprocessableEntity, "INVALID_ARGUMENT",
+					fmt.Sprintf("no node pool %s on the bound cluster type", override.ID))
+				return nil, nil, false
+			}
+			if override.NodeCount != nil {
+				pools[override.ID] = *override.NodeCount
+			}
+		}
+	}
+	if msg := outOfBounds(ct, version, pools, false); msg != "" {
+		apiError(w, http.StatusUnprocessableEntity, "INVALID_ARGUMENT", msg)
+		return nil, nil, false
+	}
+	return pools, poolMetadata, true
+}
+
+func (body clusterCreate) valid(w http.ResponseWriter) bool {
+	if msg := invalidSSHAccess(body.SSHAccess); msg != "" {
+		apiError(w, http.StatusUnprocessableEntity, "INVALID_ARGUMENT", msg)
+		return false
+	}
+	if body.Storage != nil {
+		if msg := ceilingRefusal(body.Storage); msg != "" {
+			apiError(w, http.StatusUnprocessableEntity, "INVALID_ARGUMENT", "validation: "+msg)
+			return false
+		}
+	}
+	if body.ClusterType == "" {
+		apiError(w, http.StatusBadRequest, "INVALID_ARGUMENT", "clusterType is required")
+		return false
+	}
+	return true
 }
 
 func (s *state) getCluster(w http.ResponseWriter, r *http.Request) {
@@ -1394,46 +1571,28 @@ func (s *state) listClusterSSHAccess(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *state) listClusters(w http.ResponseWriter, r *http.Request) {
-	region := r.PathValue("region")
+	serveObjects(s, w, r, clusterKind, clusterList, func(o *objects, c *cluster) map[string]any {
+		return s.clusterBody(o.scope.region, c, true)
+	}, nil)
+}
 
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	clusters, _ := clusterKind.list(w, r, s.in(r))
-
-	items := make([]any, 0, len(clusters))
-	for _, c := range clusters {
-		items = append(items, s.clusterBody(region, c, true))
-	}
-	clusterList.serve(w, r, items)
+type clusterPatch struct {
+	DisplayName    *string            `json:"displayName"`
+	Description    *string            `json:"description"`
+	Tags           *map[string]string `json:"tags"`
+	SecurityGroups *[]string          `json:"securityGroups"`
+	Storage        *clusterStorage    `json:"storage"`
 }
 
 func (s *state) updateCluster(w http.ResponseWriter, r *http.Request) {
 	region := r.PathValue("region")
 
-	var body struct {
-		DisplayName    *string            `json:"displayName"`
-		Description    *string            `json:"description"`
-		Tags           *map[string]string `json:"tags"`
-		SecurityGroups *[]string          `json:"securityGroups"`
-		Storage        *clusterStorage    `json:"storage"`
-	}
+	var body clusterPatch
 	if !decode(w, r, &body) {
 		return
 	}
-	if body.SecurityGroups != nil && (body.DisplayName != nil || body.Description != nil || body.Tags != nil) {
-		apiError(w, http.StatusUnprocessableEntity, "INVALID_ARGUMENT",
-			"securityGroups cannot be combined with other fields in one PATCH; send it on its own")
+	if !body.valid(w) {
 		return
-	}
-	if body.Storage != nil {
-		msg := ceilingRefusal(body.Storage)
-		if msg == "" && body.SecurityGroups != nil {
-			msg = "storage cannot be combined with securityGroups"
-		}
-		if msg != "" {
-			apiError(w, http.StatusUnprocessableEntity, "INVALID_ARGUMENT", "validation: "+msg)
-			return
-		}
 	}
 
 	s.mu.Lock()
@@ -1477,6 +1636,25 @@ func (s *state) updateCluster(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, s.clusterBody(region, c, false))
 }
 
+func (body clusterPatch) valid(w http.ResponseWriter) bool {
+	if body.SecurityGroups != nil && (body.DisplayName != nil || body.Description != nil || body.Tags != nil) {
+		apiError(w, http.StatusUnprocessableEntity, "INVALID_ARGUMENT",
+			"securityGroups cannot be combined with other fields in one PATCH; send it on its own")
+		return false
+	}
+	if body.Storage != nil {
+		msg := ceilingRefusal(body.Storage)
+		if msg == "" && body.SecurityGroups != nil {
+			msg = "storage cannot be combined with securityGroups"
+		}
+		if msg != "" {
+			apiError(w, http.StatusUnprocessableEntity, "INVALID_ARGUMENT", "validation: "+msg)
+			return false
+		}
+	}
+	return true
+}
+
 func (s *state) patchClusterGroups(w http.ResponseWriter, region string, o *objects, c *cluster, groups []string) {
 	if c.released {
 		msg := fmt.Sprintf("cluster %q has a delete that did not complete; retry the delete", c.id)
@@ -1499,14 +1677,18 @@ func (s *state) patchClusterGroups(w http.ResponseWriter, region string, o *obje
 	writeJSON(w, http.StatusAccepted, s.clusterBody(region, c, false))
 }
 
+type clusterScalePool struct {
+	ID        string          `json:"id"`
+	NodeCount int             `json:"nodeCount"`
+	Labels    json.RawMessage `json:"labels"`
+	Taints    json.RawMessage `json:"taints"`
+}
+
 func (s *state) scaleCluster(w http.ResponseWriter, r *http.Request) {
 	region := r.PathValue("region")
 
 	var body struct {
-		NodePools []struct {
-			ID        string `json:"id"`
-			NodeCount int    `json:"nodeCount"`
-		} `json:"nodePools"`
+		NodePools []clusterScalePool `json:"nodePools"`
 	}
 	if !decode(w, r, &body) {
 		return
@@ -1529,29 +1711,11 @@ func (s *state) scaleCluster(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	up, down := false, false
-	wanted := make(map[string]int, len(body.NodePools))
-	for _, want := range body.NodePools {
-		current, known := c.pools[want.ID]
-		if !known {
-			apiError(w, http.StatusUnprocessableEntity, "INVALID_ARGUMENT", fmt.Sprintf("no node pool %s on this cluster", want.ID))
-			return
-		}
-		if want.NodeCount == current {
-			apiError(w, http.StatusUnprocessableEntity, "INVALID_ARGUMENT",
-				fmt.Sprintf("pool %s is already at %d; there is nothing to scale", want.ID, current))
-			return
-		}
-		up = up || want.NodeCount > current
-		down = down || want.NodeCount < current
-		wanted[want.ID] = want.NodeCount
-	}
-	if up && down {
-		apiError(w, http.StatusUnprocessableEntity, "INVALID_ARGUMENT",
-			"a single scale request may not mix increases with decreases")
+	wanted, down, ok := c.clusterScaleTargets(w, body.NodePools)
+	if !ok {
 		return
 	}
-	if msg := outOfBounds(c.ct, c.version, wanted); msg != "" {
+	if msg := outOfBounds(c.ct, c.version, wanted, down && c.standalone); msg != "" {
 		apiError(w, http.StatusUnprocessableEntity, "INVALID_ARGUMENT", msg)
 		return
 	}
@@ -1560,6 +1724,46 @@ func (s *state) scaleCluster(w http.ResponseWriter, r *http.Request) {
 	c.beginUpdate("scaling node pools", "reserving-hardware", "provisioning-nodes")
 
 	writeJSON(w, http.StatusOK, s.clusterBody(region, c, false))
+}
+
+func (c *cluster) clusterScaleTargets(w http.ResponseWriter, requests []clusterScalePool) (map[string]int, bool, bool) {
+	up, down := false, false
+	controlPlane := c.controlPlanePoolID()
+	wanted := make(map[string]int, len(requests))
+	for _, want := range requests {
+		current, known := c.pools[want.ID]
+		_, duplicate := wanted[want.ID]
+		switch {
+		case want.Labels != nil || want.Taints != nil:
+			apiError(w, http.StatusUnprocessableEntity, "INVALID_ARGUMENT", "scale changes node counts only")
+			return nil, false, false
+		case !known:
+			apiError(w, http.StatusUnprocessableEntity, "INVALID_ARGUMENT", fmt.Sprintf("no node pool %s on this cluster", want.ID))
+			return nil, false, false
+		case duplicate:
+			apiError(w, http.StatusUnprocessableEntity, "INVALID_ARGUMENT", "duplicate pool "+want.ID)
+			return nil, false, false
+		case want.ID == controlPlane && !c.admitsControlPlaneScale(current, want.NodeCount, len(requests)):
+			apiError(w, http.StatusUnprocessableEntity, "INVALID_ARGUMENT", "invalid control-plane scale")
+			return nil, false, false
+		case c.refusesControlPlaneGrowth(controlPlane, want.ID, current, want.NodeCount):
+			apiError(w, http.StatusUnprocessableEntity, "INVALID_ARGUMENT", "this fake scale marker requires a worker pool for growth")
+			return nil, false, false
+		case want.NodeCount == current:
+			apiError(w, http.StatusUnprocessableEntity, "INVALID_ARGUMENT",
+				fmt.Sprintf("pool %s is already at %d; there is nothing to scale", want.ID, current))
+			return nil, false, false
+		}
+		up = up || want.NodeCount > current
+		down = down || want.NodeCount < current
+		wanted[want.ID] = want.NodeCount
+	}
+	if up && down {
+		apiError(w, http.StatusUnprocessableEntity, "INVALID_ARGUMENT",
+			"a single scale request may not mix increases with decreases")
+		return nil, false, false
+	}
+	return wanted, down, true
 }
 
 func (c *cluster) beginUpdate(message string, stages ...string) {
@@ -1690,7 +1894,7 @@ func settlingRead(state string, displayName *string, reads *int) bool {
 }
 
 func (o *objects) advance(c *cluster) (bool, error) {
-	if settled, err := c.settleCancel(); settled {
+	if settled, err := c.settleCancel(o); settled {
 		return false, err
 	}
 	if c.state == "active" || (c.state == "updating" && c.upgradeTo != nil && nameCarries(c.displayName, holdsUpgrade)) {
@@ -1709,11 +1913,28 @@ func (o *objects) advance(c *cluster) (bool, error) {
 	if !settlingRead(c.state, c.displayName, &c.reads) {
 		return false, nil
 	}
+	return false, o.settleClusterRead(c)
+}
+
+func (o *objects) settleClusterRead(c *cluster) error {
+	if handled, err := c.settleCreateFailure(o); handled {
+		return err
+	}
+	switch {
+	case c.state == "updating" && c.targets != nil && c.upgradeTo == nil:
+		return c.settleScale(o)
+	case c.state == "creating" || c.state == "updating":
+		return c.complete(o)
+	}
+	return nil
+}
+
+func (c *cluster) settleCreateFailure(o *objects) (bool, error) {
 	switch {
 	case c.state == "creating" && nameCarries(c.displayName, createFails):
 		c.state = "failed"
 		c.stateReason, c.stateMessage = "RESERVATION_FAILED", "no hosts could be reserved for the node pools"
-		return false, c.finish("failed")
+		return true, c.finish("failed")
 	case c.state == "creating" && nameCarries(c.displayName, watchdogFails) && !c.watchdogDone:
 		c.state = "failed"
 		c.stateReason, c.stateMessage = "TIMEOUT", "the platform watchdog stopped the create"
@@ -1722,14 +1943,87 @@ func (o *objects) advance(c *cluster) (bool, error) {
 		c.failedReads++
 	case c.state == "failed" && c.watchdogDone:
 		c.stateReason, c.stateMessage = "", ""
-		return false, c.complete()
-	case c.state == "creating" || c.state == "updating":
-		return false, c.complete()
+		return true, c.complete(o)
+	default:
+		return false, nil
 	}
-	return false, nil
+	return true, nil
 }
 
-func (c *cluster) complete() error {
+func partialScaleReason(displayName *string) string {
+	switch {
+	case nameCarries(displayName, scalePartialTimeout):
+		return "TIMEOUT"
+	case nameCarries(displayName, scalePartialCancel):
+		return "CANCELLED"
+	}
+	return ""
+}
+
+// API v1.3.1, spec/openapi.yaml:878-893,1204-1209. A partial scale
+// can finish on retry. Joining every node does not imply readiness.
+func (c *cluster) settleScale(o *objects) error {
+	if id := c.controlPlanePoolID(); c.standalone && c.targets[id] > 0 {
+		return c.settleControlPlaneScale(o, id)
+	}
+	status := "failed"
+	reason := partialScaleReason(c.displayName)
+	notReady := nameCarries(c.displayName, scaleNotReady)
+	noneJoined := nameCarries(c.displayName, scaleNoneJoined)
+	if notReady || noneJoined {
+		reason = "TIMEOUT"
+	}
+	switch {
+	case nameCarries(c.displayName, scaleRefusedUnchanged):
+		c.stateReason = "INSUFFICIENT_CAPACITY"
+		c.stateMessage = "Scale-up failed, nothing changed: no GPU servers are available."
+	case reason != "":
+		joined, requested := c.joinScaleNodes(noneJoined, notReady)
+		c.reserveJoinedPools()
+		if requested == 0 || (joined == requested && !notReady) {
+			return c.complete(o)
+		}
+		c.stateReason = reason
+		c.stateMessage = fmt.Sprintf("%d of %d requested worker nodes joined.", joined, requested)
+		if reason == "CANCELLED" {
+			status = "cancelled"
+		}
+	default:
+		return c.complete(o)
+	}
+	if err := c.finish(status); err != nil {
+		return err
+	}
+	if status == "cancelled" {
+		c.stateReason = ""
+	}
+	c.targets = nil
+	c.state = "active"
+	return nil
+}
+
+func (c *cluster) joinScaleNodes(noneJoined, allJoined bool) (joined, requested int) {
+	for id, target := range c.targets {
+		if target <= c.pools[id] {
+			continue
+		}
+		switch {
+		case allJoined:
+			c.pools[id] = target
+		case !noneJoined:
+			c.pools[id]++
+		}
+		requested += target
+		joined += c.pools[id]
+	}
+	return joined, requested
+}
+
+func (c *cluster) complete(o *objects) error {
+	if id := c.controlPlanePoolID(); c.standalone && c.targets[id] > 0 {
+		c.replacementIncomplete = c.targets[id] < c.pools[id]
+	}
+	c.removeScaleDownVictims(o)
 	for id, target := range c.targets {
 		c.pools[id] = target
 	}
@@ -1743,36 +2037,43 @@ func (c *cluster) complete() error {
 	if c.state == "failed" {
 		return c.finish("failed")
 	}
+	c.reserveJoinedPools()
 	return c.finish("succeeded")
 }
 
-func (s *state) clusterBody(region string, c *cluster, read bool) map[string]any {
+func clusterPoolBodies(region string, c *cluster) ([]any, int) {
 	pools := make([]any, 0, len(c.pools))
 	total := 0
 	for _, id := range sortedMapKeys(c.pools) {
 		count := c.pools[id]
 		pool := map[string]any{
 			"id":                    id,
-			"uid":                   uidFor(scope{region, c.project}, "cluster-node-pool", c.uid+"/"+id),
+			"uid":                   c.instanceOwner().poolUID(scope{region, c.project}, id),
 			"clusterTypeNodePoolId": id,
 			"nodeCount":             count,
 			"createdAt":             fixedTime,
 			"updatedAt":             fixedTime,
 		}
+		setNonEmpty(pool, "reservationId", c.reservations[id])
+		writePoolMetadata(pool, c.readPoolMetadata(id))
 		if target, pending := c.targets[id]; pending {
 			pool["targetNodeCount"] = target
 		}
 		pools = append(pools, pool)
 		total += count
 	}
+	return pools, total
+}
 
+func (s *state) clusterBody(region string, c *cluster, read bool) map[string]any {
+	pools, total := clusterPoolBodies(region, c)
 	body := map[string]any{
 		"id":              c.id,
 		"clusterType":     c.clusterType,
 		"nodePools":       pools,
 		"nodeCount":       total,
 		"state":           c.state,
-		"securityGroups":  clusterGroups(c),
+		"securityGroups":  append([]string{}, c.securityGroups...),
 		"selfLink":        clusterPath(region, c.project, c.id),
 		"uid":             c.uid,
 		"createdAt":       fixedTime,
@@ -1783,14 +2084,7 @@ func (s *state) clusterBody(region string, c *cluster, read bool) map[string]any
 	if c.op != nil {
 		body["operation"] = c.op.json()
 	}
-	controlPlane := map[string]any{}
-	if hosted := hostedControlPlane(c); hosted != nil {
-		controlPlane["hosted"] = hosted
-	}
-	if url := clusterEndpoint(region, c); url != "" {
-		controlPlane["endpoint"] = map[string]any{"url": url}
-	}
-	if len(controlPlane) > 0 {
+	if controlPlane := s.clusterControlPlane(region, c); len(controlPlane) > 0 {
 		body["controlPlane"] = controlPlane
 	}
 	setPresent(body, "displayName", c.displayName)
@@ -1817,6 +2111,25 @@ func (s *state) clusterBody(region string, c *cluster, read bool) map[string]any
 	return body
 }
 
+func (s *state) clusterControlPlane(region string, c *cluster) map[string]any {
+	controlPlane := map[string]any{}
+	if c.replacementIncomplete {
+		controlPlane["replacementIncomplete"] = true
+	}
+	hosted := s.hostedControlPlane(c)
+	if hosted != nil {
+		controlPlane["hosted"] = hosted
+	}
+	if url := clusterEndpoint(region, c); url != "" {
+		endpoint := map[string]any{"url": url}
+		if hosted == nil && s.clusterAPI != nil {
+			endpoint["caCertificate"] = string(s.clusterAPI.caPEM)
+		}
+		controlPlane["endpoint"] = endpoint
+	}
+	return controlPlane
+}
+
 // Unset fields are explicit nulls, not omitted, as the platform answers them.
 func clusterHealth(c *cluster) map[string]any {
 	health := map[string]any{"state": "unknown", "reason": nil, "observedAt": nil, "expiresAt": nil}
@@ -1831,14 +2144,15 @@ func clusterHealth(c *cluster) map[string]any {
 	return health
 }
 
-const fixedTime = "2026-09-21T00:00:00Z"
+var fixedEpoch = time.Date(2026, time.September, 21, 0, 0, 0, 0, time.UTC)
+var fixedTime = fixedEpoch.Format(time.RFC3339)
 
 // The contract's deprecated counters are still always present beside state.
-func hostedControlPlane(c *cluster) map[string]any {
-	if c.state == "creating" {
+func (s *state) hostedControlPlane(c *cluster) map[string]any {
+	if c.state == "creating" || c.standalone {
 		return nil
 	}
-	_, v, _ := boundVersion(c.clusterType)
+	_, v, _ := s.boundVersion(c.clusterType)
 	hosted := map[string]any{
 		"state":               "ready",
 		"message":             "3 of 3 control-plane replicas are ready",
@@ -2049,7 +2363,7 @@ func (s *state) createInstanceGroup(w http.ResponseWriter, r *http.Request) {
 		apiError(w, http.StatusUnprocessableEntity, "INVALID_ARGUMENT", msg)
 		return
 	}
-	resolved, ct, version, ok := admitComputeType(w, region, body.ClusterType)
+	resolved, ct, version, ok := s.admitComputeType(w, region, body.ClusterType)
 	if !ok {
 		return
 	}
@@ -2115,17 +2429,11 @@ func (s *state) createInstanceGroup(w http.ResponseWriter, r *http.Request) {
 	g.run()
 	instanceGroupKind.put(o, "", id, g)
 	o.instanceGroupVPC(version, id, g.uid)
-	writeJSON(w, http.StatusCreated, s.groupBody(region, g))
+	writeJSON(w, http.StatusCreated, groupBody(o, g))
 }
 
 func (s *state) getInstanceGroup(w http.ResponseWriter, r *http.Request) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	g, ok := instanceGroupKind.read(w, r, s.in(r))
-	if !ok {
-		return
-	}
-	writeJSON(w, http.StatusOK, s.groupBody(r.PathValue("region"), g))
+	serveObject(s, w, r, instanceGroupKind, groupBody)
 }
 
 func advanceGroup(_ *objects, g *instanceGroup) (bool, error) {
@@ -2137,20 +2445,67 @@ func advanceGroup(_ *objects, g *instanceGroup) (bool, error) {
 	}
 	switch {
 	case g.state == "failed" && !g.cancelled:
+		return false, nil
 	case g.cancelled && g.state == "failed":
 		return true, nil
 	case g.cancelled:
 		g.state = "failed"
-	case g.state == "creating" && nameCarries(g.displayName, createsForever):
-	case g.state == "creating" && nameCarries(g.displayName, createFailsFired):
-		g.rollBackUnfired()
-	case g.state == "creating" && nameCarries(g.displayName, createFails):
-		g.state, g.createFailed = "failed", true
+	case g.holdsCreation():
+		return false, nil
+	case g.state == "creating" && g.settleGroupCreateFailure():
+	case g.state == "updating" && g.settlePartialScale():
+	case g.state == "updating" && g.refusesScaleCapacity():
+		g.state = "active"
+		g.provisioning = nil
+		g.stateReason = "INSUFFICIENT_CAPACITY"
+		g.stateMessage = "Scale-up failed, nothing changed: no GPU servers are available."
 	default:
 		g.state = "active"
+		g.stateReason, g.stateMessage = "", ""
 		g.provision()
 	}
+	g.revision++
 	return false, nil
+}
+
+func (g *instanceGroup) holdsCreation() bool {
+	return g.state == "creating" && nameCarries(g.displayName, createsForever)
+}
+
+func (g *instanceGroup) settleGroupCreateFailure() bool {
+	switch {
+	case nameCarries(g.displayName, createFailsFired):
+		g.rollBackUnfired()
+	case nameCarries(g.displayName, createFails):
+		g.state, g.createFailed = "failed", true
+	default:
+		return false
+	}
+	return true
+}
+
+func (g *instanceGroup) refusesScaleCapacity() bool {
+	return nameCarries(g.displayName, scaleRefusedUnchanged) ||
+		(nameCarries(g.displayName, scaleRefusedGPUWorkers) && slices.Contains(g.provisioning, gpuWorkersPoolID))
+}
+
+// API v1.3.1, spec/openapi.yaml:2503-2517,11643. A failed grow
+// leaves desiredCount at the request and reports the hosts actually held.
+func (g *instanceGroup) settlePartialScale() bool {
+	reason := partialScaleReason(g.displayName)
+	if reason == "" {
+		return false
+	}
+	for _, id := range g.provisioning {
+		if g.pools[id]-g.held[id] > 1 {
+			g.held[id]++
+			g.provisioning = nil
+			g.state, g.stateReason = "active", reason
+			g.stateMessage = "Only 1 additional host was reserved."
+			return true
+		}
+	}
+	return false
 }
 
 func (g *instanceGroup) rollBackUnfired() {
@@ -2197,6 +2552,7 @@ func groupFailsTeardown(g *instanceGroup) bool {
 		return false
 	}
 	g.state, g.teardownLost = "failed", true
+	g.revision++
 	return true
 }
 
@@ -2209,22 +2565,10 @@ func clusterFailsTeardown(c *cluster) bool {
 }
 
 func (s *state) listInstanceGroups(w http.ResponseWriter, r *http.Request) {
-	region := r.PathValue("region")
-
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	groups, _ := instanceGroupKind.list(w, r, s.in(r))
-
-	items := make([]any, 0, len(groups))
-	for _, g := range groups {
-		items = append(items, s.groupBody(region, g))
-	}
-	instanceGroupList.serve(w, r, items)
+	serveObjects(s, w, r, instanceGroupKind, instanceGroupList, groupBody, nil)
 }
 
 func (s *state) updateInstanceGroup(w http.ResponseWriter, r *http.Request) {
-	region := r.PathValue("region")
-
 	var body struct {
 		DisplayName    *string   `json:"displayName"`
 		Description    *string   `json:"description"`
@@ -2236,7 +2580,8 @@ func (s *state) updateInstanceGroup(w http.ResponseWriter, r *http.Request) {
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	g, _, ok := instanceGroupKind.find(w, r, s.in(r))
+	o := s.in(r)
+	g, _, ok := instanceGroupKind.find(w, r, o)
 	if !ok {
 		return
 	}
@@ -2247,7 +2592,8 @@ func (s *state) updateInstanceGroup(w http.ResponseWriter, r *http.Request) {
 	}
 	g.displayName = patchString(g.displayName, body.DisplayName)
 	g.description = patchString(g.description, body.Description)
-	writeJSON(w, http.StatusOK, s.groupBody(region, g))
+	g.revision++
+	writeJSON(w, http.StatusOK, groupBody(o, g))
 }
 
 func inUse(w http.ResponseWriter, message string) {
@@ -2267,19 +2613,29 @@ func scaleConflict(w http.ResponseWriter, displayName *string, reason, message s
 const (
 	scaleSettling = "fake-scale-settling"
 	// Opt-in: the default shape is v1.3's, which the drift check compares the fake with.
-	apiV14           = "fake-api-v1.4"
-	scaleUnconfirmed = "fake-scale-unconfirmed"
-	scaleOverQuota   = "fake-scale-over-quota"
-	poolShort        = "fake-pool-short"
-	scaleRefuses     = "fake-scale-refuses-"
-	createsForever   = "fake-creates-forever"
-	deletesSlowly    = "fake-deletes-slowly"
-	createsSlowly    = "fake-creates-slowly"
-	teardownFails    = "fake-teardown-fails"
-	createFails      = "fake-create-fails"
-	createFailsFired = "fake-create-fails-fired"
-	watchdogFails    = "fake-watchdog-fails"
+	apiV131               = "fake-api-v131"
+	apiV14                = "fake-api-v1.4"
+	scaleUnconfirmed      = "fake-scale-unconfirmed"
+	scaleOverQuota        = "fake-scale-over-quota"
+	poolShort             = "fake-pool-short"
+	scaleRefuses          = "fake-scale-refuses-"
+	createsForever        = "fake-creates-forever"
+	deletesSlowly         = "fake-deletes-slowly"
+	createsSlowly         = "fake-creates-slowly"
+	teardownFails         = "fake-teardown-fails"
+	createFails           = "fake-create-fails"
+	scaleRefusedUnchanged = "fake-scale-refused-unchanged"
+	scalePartialTimeout   = "fake-scale-partial-timeout"
+	scalePartialCancel    = "fake-scale-partial-cancel"
+	scaleNoneJoined       = "fake-scale-none-joined"
+	scaleNotReady         = "fake-scale-not-ready"
+	createFailsFired      = "fake-create-fails-fired"
+	watchdogFails         = "fake-watchdog-fails"
 )
+
+const gpuWorkersPoolID = "gpu-workers"
+
+const scaleRefusedGPUWorkers = "fake-scale-refused-gpu-workers"
 
 // More than an import and a plan's refreshes, fewer than an apply's provisional-failure wait.
 const watchdogReads = 6
@@ -2295,6 +2651,7 @@ const scaleRefusalsBeforeAdmit = 2
 var refusedReason = regexp.MustCompile(regexp.QuoteMeta(scaleRefuses) + `([A-Z_]+)`)
 
 func (g *instanceGroup) run() {
+	g.revision++
 	g.execution = fmt.Sprintf("%s-op-%d", g.id, executions.Add(1))
 }
 
@@ -2317,14 +2674,16 @@ func (g *instanceGroup) provision() {
 	g.provisioning = nil
 }
 
+type groupScalePool struct {
+	NodePool string `json:"nodePool"`
+	Size     int32  `json:"size"`
+}
+
 func (s *state) scaleInstanceGroup(w http.ResponseWriter, r *http.Request) {
-	region, project, id := r.PathValue("region"), r.PathValue("project"), r.PathValue("id")
+	project, id := r.PathValue("project"), r.PathValue("id")
 
 	var body struct {
-		NodePools []struct {
-			NodePool string `json:"nodePool"`
-			Size     int32  `json:"size"`
-		} `json:"nodePools"`
+		NodePools []groupScalePool `json:"nodePools"`
 	}
 	if !decode(w, r, &body) {
 		return
@@ -2332,7 +2691,8 @@ func (s *state) scaleInstanceGroup(w http.ResponseWriter, r *http.Request) {
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	g, _, ok := instanceGroupKind.find(w, r, s.in(r))
+	o := s.in(r)
+	g, _, ok := instanceGroupKind.find(w, r, o)
 	if !ok {
 		return
 	}
@@ -2356,48 +2716,16 @@ func (s *state) scaleInstanceGroup(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	corrections, grows := map[string]int32{}, map[string]int32{}
-	var increase int32
-	for _, want := range body.NodePools {
-		desired, known := g.pools[want.NodePool]
-		if !known {
-			apiError(w, http.StatusUnprocessableEntity, "INVALID_ARGUMENT", fmt.Sprintf("no node pool %s on this group", want.NodePool))
-			return
-		}
-		held := g.held[want.NodePool]
-		switch {
-		case desired != held && want.Size == held:
-			corrections[want.NodePool] = held
-		case desired != held:
-			message := fmt.Sprintf("node pool %q asks for %d hosts but its reservation holds %d; "+
-				"send size %d to record what it holds, then scale from there", want.NodePool, desired, held, held)
-			errorEnvelope(w, http.StatusConflict, "", message,
-				[]any{map[string]any{"reason": "POOL_COUNT_MISMATCH", "message": message}})
-			return
-		case held == 0 && want.Size > 0:
-			message := fmt.Sprintf("node pool %q holds no hosts and cannot be scaled", want.NodePool)
-			errorEnvelope(w, http.StatusConflict, "", message,
-				[]any{map[string]any{"reason": "POOL_EMPTY", "message": message}})
-			return
-		case want.Size <= held:
-			apiError(w, http.StatusUnprocessableEntity, "INVALID_ARGUMENT",
-				fmt.Sprintf("pool %s is at %d; a scale must exceed the settled count", want.NodePool, held))
-			return
-		default:
-			grows[want.NodePool] = want.Size
-			increase += want.Size - held
-		}
-	}
-	if len(corrections) > 0 && len(grows) > 0 {
-		apiError(w, http.StatusUnprocessableEntity, "INVALID_ARGUMENT",
-			"a desired-size correction cannot be combined with a scale of another pool")
+	corrections, grows, increase, ok := g.groupScaleTargets(w, body.NodePools)
+	if !ok {
 		return
 	}
 	if len(corrections) > 0 {
 		for pool, size := range corrections {
 			g.pools[pool] = size
 		}
-		writeJSON(w, http.StatusOK, s.groupBody(region, g))
+		g.revision++
+		writeJSON(w, http.StatusOK, groupBody(o, g))
 		return
 	}
 
@@ -2439,10 +2767,51 @@ func (s *state) scaleInstanceGroup(w http.ResponseWriter, r *http.Request) {
 	}
 	g.progressed = true
 	g.run()
+	g.stateReason, g.stateMessage = "", ""
 	g.state = "updating"
 	g.reads = 0
 	g.refusals = 0
-	writeJSON(w, http.StatusOK, s.groupBody(region, g))
+	writeJSON(w, http.StatusOK, groupBody(o, g))
+}
+
+func (g *instanceGroup) groupScaleTargets(w http.ResponseWriter, requests []groupScalePool) (corrections, grows map[string]int32, increase int32, ok bool) {
+	corrections, grows = map[string]int32{}, map[string]int32{}
+	for _, want := range requests {
+		desired, known := g.pools[want.NodePool]
+		if !known {
+			apiError(w, http.StatusUnprocessableEntity, "INVALID_ARGUMENT", fmt.Sprintf("no node pool %s on this group", want.NodePool))
+			return nil, nil, 0, false
+		}
+		held := g.held[want.NodePool]
+		switch {
+		case desired != held && want.Size == held:
+			corrections[want.NodePool] = held
+		case desired != held:
+			message := fmt.Sprintf("node pool %q asks for %d hosts but its reservation holds %d; "+
+				"send size %d to record what it holds, then scale from there", want.NodePool, desired, held, held)
+			errorEnvelope(w, http.StatusConflict, "", message,
+				[]any{map[string]any{"reason": "POOL_COUNT_MISMATCH", "message": message}})
+			return nil, nil, 0, false
+		case held == 0 && want.Size > 0:
+			message := fmt.Sprintf("node pool %q holds no hosts and cannot be scaled", want.NodePool)
+			errorEnvelope(w, http.StatusConflict, "", message,
+				[]any{map[string]any{"reason": "POOL_EMPTY", "message": message}})
+			return nil, nil, 0, false
+		case want.Size <= held:
+			apiError(w, http.StatusUnprocessableEntity, "INVALID_ARGUMENT",
+				fmt.Sprintf("pool %s is at %d; a scale must exceed the settled count", want.NodePool, held))
+			return nil, nil, 0, false
+		default:
+			grows[want.NodePool] = want.Size
+			increase += want.Size - held
+		}
+	}
+	if len(corrections) > 0 && len(grows) > 0 {
+		apiError(w, http.StatusUnprocessableEntity, "INVALID_ARGUMENT",
+			"a desired-size correction cannot be combined with a scale of another pool")
+		return nil, nil, 0, false
+	}
+	return corrections, grows, increase, true
 }
 
 func stringOr(s *string) string {
@@ -2470,6 +2839,7 @@ func (s *state) deleteInstanceGroup(w http.ResponseWriter, r *http.Request) {
 		return
 	case "creating":
 		g.cancelled, g.reads = true, 0
+		g.revision++
 	default:
 		instanceGroupKind.tearDown(o, where, g)
 		g.released = true
@@ -2478,11 +2848,8 @@ func (s *state) deleteInstanceGroup(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusNoContent)
 }
 
-func (g *instanceGroup) poolUID(where scope, pool string) string {
-	return uidFor(where, "instance-group-node-pool", g.uid+"/"+pool)
-}
-
-func (s *state) groupBody(region string, g *instanceGroup) map[string]any {
+func groupBody(o *objects, g *instanceGroup) map[string]any {
+	region := o.scope.region
 	pools := make([]any, 0, len(g.pools))
 	for _, id := range sortedMapKeys(g.pools) {
 		pools = append(pools, groupPoolBody(region, g, id))
@@ -2496,7 +2863,7 @@ func (s *state) groupBody(region string, g *instanceGroup) map[string]any {
 		"selfLink":       projectPath(region, g.project) + "/compute/instance-groups/" + g.id,
 		"uid":            g.uid,
 		"createdAt":      fixedTime,
-		"updatedAt":      fixedTime,
+		"updatedAt":      fixedEpoch.Add(time.Duration(g.revision) * time.Second).Format(time.RFC3339),
 		"serialConsole": map[string]bool{
 			"generated":              false,
 			"nicoKeyGroupRegistered": false,
@@ -2513,7 +2880,7 @@ func (s *state) groupBody(region string, g *instanceGroup) map[string]any {
 func groupPoolBody(region string, g *instanceGroup, id string) map[string]any {
 	pool := map[string]any{
 		"nodePool": id, "desiredCount": g.pools[id],
-		"id":          g.poolUID(scope{region, g.project}, id),
+		"id":          g.instanceOwner().poolUID(scope{region, g.project}, id),
 		"machineType": regionPath(region) + "/compute/machine-types/fake-" + id,
 	}
 	if held, ok := g.held[id]; ok {
@@ -2529,7 +2896,7 @@ func groupPoolBody(region string, g *instanceGroup, id string) map[string]any {
 }
 
 func groupProgress(body map[string]any, g *instanceGroup) {
-	if g.progressed && g.reads > 0 && (g.state == "creating" || g.state == "updating") {
+	if g.hasProgressUpdate() {
 		body["progressUpdatedAt"] = fixedTime
 	}
 	switch {
@@ -2542,9 +2909,17 @@ func groupProgress(body map[string]any, g *instanceGroup) {
 	case g.state == "creating" && g.rollback != "" && len(g.unfired) > 0:
 		body["stateMessage"], body["statusReason"] = rollbackInFlight, rollbackInFlight
 	}
+	if g.state == "active" && g.stateReason != "" {
+		body["stateReason"] = g.stateReason
+		body["stateMessage"], body["statusReason"] = g.stateMessage, g.stateMessage
+	}
 	if g.state != "active" && g.execution != "" {
 		body["executionId"] = g.execution
 	}
+}
+
+func (g *instanceGroup) hasProgressUpdate() bool {
+	return g.progressed && g.reads > 0 && (g.state == "creating" || g.state == "updating")
 }
 
 func readSSHAccess(users []sshUser, released bool) []sshUser {
@@ -2665,23 +3040,22 @@ func gatewayNoRoute(w http.ResponseWriter) {
 const fakeRequestID = "fake-request-id"
 
 func apiError(w http.ResponseWriter, status int, reason, message string) {
-	writeJSON(w, status, map[string]any{
-		"error": map[string]any{
-			"code":      status,
-			"message":   message,
-			"reason":    reason,
-			"requestId": fakeRequestID,
-		},
-	})
+	body := errorFieldsJSON(status, message)
+	body["reason"] = reason
+	writeJSON(w, status, map[string]any{"error": body})
 }
 
 func errorEnvelope(w http.ResponseWriter, status int, reason, message string, details []any) {
-	body := map[string]any{"code": status, "message": message, "requestId": fakeRequestID}
+	body := errorFieldsJSON(status, message)
 	setNonEmpty(body, "reason", reason)
 	if details != nil {
 		body["details"] = details
 	}
 	writeJSON(w, status, map[string]any{"error": body})
+}
+
+func errorFieldsJSON(status int, message string) map[string]any {
+	return map[string]any{"code": status, "message": message, "requestId": fakeRequestID}
 }
 
 func writeJSON(w http.ResponseWriter, status int, body map[string]any) {

@@ -14,11 +14,6 @@ go:S1186	internal/tools/measure/testdata/qlty	Add a nested comment explaining wh
 go:S1192	internal/realapi	Define a constant instead of duplicating this literal "logs in %s" 3 times.	accepted	Each failure branch names a different problem and ends with the same pointer to the logs. A constant for a format string adds indirection without making the output clearer.
 go:S3776	internal/k0rdent/fake	Refactor this method to reduce its Cognitive Complexity from 16 to the 15 allowed.	existing	present on main when the gate began
 go:S3776	internal/k0rdent/fake	Refactor this method to reduce its Cognitive Complexity from 16 to the 15 allowed.	accepted	the scope is now set where the credential matches; the remaining points are the grant_type switch with one case per grant, which reads plainly.
-go:S3776	internal/k0rdent/fake	Refactor this method to reduce its Cognitive Complexity from 19 to the 15 allowed.	existing	present on main when the gate began
-go:S3776	internal/k0rdent/fake	Refactor this method to reduce its Cognitive Complexity from 36 to the 15 allowed.	existing	present on main when the gate began
-go:S3776	internal/k0rdent/fake	Refactor this method to reduce its Cognitive Complexity from 24 to the 15 allowed.	existing	present on main when the gate began
-go:S3776	internal/k0rdent/fake	Refactor this method to reduce its Cognitive Complexity from 23 to the 15 allowed.	existing	present on main when the gate began
-go:S3776	internal/k0rdent/fake	Refactor this method to reduce its Cognitive Complexity from 18 to the 15 allowed.	existing	present on main when the gate began
 go:S3776	internal/k0rdent/spec/spectest	Refactor this method to reduce its Cognitive Complexity from 20 to the 15 allowed.	accepted	The transport finds the route, validates the request, sends it and validates the response in order. The returned function accounts for most of the nesting. Every error path closes the body as RoundTripper requires.
 go:S3776	internal/provider	Refactor this method to reduce its Cognitive Complexity from 17 to the 15 allowed.	existing	present on main when the gate began
 go:S3776	internal/realapi	Refactor this method to reduce its Cognitive Complexity from 31 to the 15 allowed.	existing	present on main when the gate began

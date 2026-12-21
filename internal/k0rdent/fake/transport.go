@@ -64,6 +64,9 @@ func (t *Transport) RoundTrip(req *http.Request) (*http.Response, error) {
 		return nil, errors.New("request does not use the fake API endpoint")
 	}
 	request := req.Clone(req.Context())
+	if request.Host == "" {
+		request.Host = request.URL.Host
+	}
 	if req.Body == nil {
 		// Handlers receive http.NoBody for an empty server request.
 		request.Body = http.NoBody

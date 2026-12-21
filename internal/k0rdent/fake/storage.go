@@ -28,14 +28,7 @@ const expansionFailsMarker = "fake-expansion-fails"
 const updateSettlingMarker = "fake-update-settling"
 
 func storageError(w http.ResponseWriter, status int, reason, message string) {
-	writeJSON(w, status, map[string]any{
-		"error": map[string]any{
-			"code":      status,
-			"message":   message,
-			"requestId": fakeRequestID,
-			"details":   []any{map[string]any{"reason": reason}},
-		},
-	})
+	errorEnvelope(w, status, "", message, []any{map[string]any{"reason": reason}})
 }
 
 type fakeShareType struct {
@@ -45,7 +38,7 @@ type fakeShareType struct {
 	maxCapacityGiB int64 // 0 means the class sets no ceiling
 }
 
-var shareTypes = []fakeShareType{
+var shareTypeFixture = []fakeShareType{
 	{
 		id: "archive", displayName: "Archive",
 		capabilities: map[string]string{"protocol": "nfs", "tier": "archive", "redundancy": "erasure-coded"},
@@ -61,8 +54,8 @@ var shareTypes = []fakeShareType{
 	},
 }
 
-func findShareType(id string) (fakeShareType, bool) {
-	for _, st := range shareTypes {
+func (s *state) findShareType(id string) (fakeShareType, bool) {
+	for _, st := range s.shareTypes {
 		if st.id == id {
 			return st, true
 		}
@@ -90,15 +83,15 @@ func shareTypeJSON(region string, st fakeShareType) map[string]any {
 
 func (s *state) listShareTypes(w http.ResponseWriter, r *http.Request) {
 	region := r.PathValue("region")
-	items := make([]any, 0, len(shareTypes))
-	for _, st := range shareTypes {
+	items := make([]any, 0, len(s.shareTypes))
+	for _, st := range s.shareTypes {
 		items = append(items, shareTypeJSON(region, st))
 	}
 	shareTypeList.serve(w, r, items)
 }
 
 func (s *state) getShareType(w http.ResponseWriter, r *http.Request) {
-	st, ok := findShareType(r.PathValue("id"))
+	st, ok := s.findShareType(r.PathValue("id"))
 	if !ok {
 		apiError(w, http.StatusNotFound, "NOT_FOUND", "no such share type")
 		return
@@ -140,21 +133,22 @@ type fakeConsumerStatus struct {
 }
 
 type fakeFileStore struct {
-	id          string
-	uid         string
-	shareType   string
-	capacityGiB int64
-	displayName *string
-	description *string
-	consumers   []fakeConsumer
-	statuses    []*fakeConsumerStatus // a superset of consumers, keyed by ref
-	operation   *fakeOperation
-	rev         int
-	seq         int // creation order, for the newest-first list
-	createdAt   time.Time
-	updatedAt   time.Time
-	state       string
-	reads       int
+	id             string
+	uid            string
+	shareType      string
+	capacityGiB    int64
+	displayName    *string
+	description    *string
+	consumers      []fakeConsumer
+	statuses       []*fakeConsumerStatus // a superset of consumers, keyed by ref
+	createStatuses []*fakeConsumerStatus
+	operation      *fakeOperation
+	rev            int
+	seq            int // creation order, for the newest-first list
+	createdAt      time.Time
+	updatedAt      time.Time
+	state          string
+	reads          int
 
 	expanding    bool
 	expandReads  int
@@ -162,6 +156,8 @@ type fakeFileStore struct {
 
 	refusedBusy     bool
 	refusedSettling bool
+
+	absoluteSelfLink bool
 }
 
 func advanceFileStore(_ *objects, fs *fakeFileStore) (bool, error) {
@@ -173,13 +169,13 @@ func advanceFileStore(_ *objects, fs *fakeFileStore) (bool, error) {
 	if was == "creating" && fs.state != was {
 		// Settling counts as a modification, so an etag read while creating goes stale.
 		fs.rev++
-		fs.finishCreate()
 	}
 	return false, nil
 }
 
 func (fs *fakeFileStore) finishCreate() {
-	if fs.operation == nil {
+	if fs.operation == nil || fs.operation.status != "running" || fs.state == "creating" ||
+		(fs.state == "active" && applyingStatuses(fs.createStatuses)) {
 		return
 	}
 	fs.operation.completedAt = time.Now().UTC().Format(time.RFC3339Nano)
@@ -187,6 +183,14 @@ func (fs *fakeFileStore) finishCreate() {
 	if fs.state == "failed" {
 		fs.operation.status = "failed"
 		fs.operation.message = "storage_failed (ref: fake-execution-1)"
+		return
+	}
+	for _, cs := range fs.createStatuses {
+		if cs.state == "failed" {
+			fs.operation.status = "failed"
+			fs.operation.message = strings.ToLower(cs.reason) + " (ref: fake-execution-1)"
+			return
+		}
 	}
 }
 
@@ -201,7 +205,11 @@ func (fs *fakeFileStore) reconciling() bool {
 }
 
 func (fs *fakeFileStore) applying() bool {
-	for _, cs := range fs.statuses {
+	return applyingStatuses(fs.statuses)
+}
+
+func applyingStatuses(statuses []*fakeConsumerStatus) bool {
+	for _, cs := range statuses {
 		if cs.state == "creating" || cs.state == "deleting" {
 			return true
 		}
@@ -209,61 +217,37 @@ func (fs *fakeFileStore) applying() bool {
 	return false
 }
 
-type fileStoreFilter struct {
-	param, want string
-	takes       func(want string) bool
-	refusal     string
-	keeps       func(fs *fakeFileStore, want string) bool
-}
-
-var fileStoreFilters = []fileStoreFilter{
-	{param: "state", takes: isFileStoreState, refusal: "state must be creating, active, deleting or failed, got %s", keeps: inState},
-	{param: "shareType", takes: isShareType, refusal: "no share type named %s in this region", keeps: ofShareType},
-	{param: "consumer", takes: isAnyRef, keeps: holdsConsumer},
-}
-
-func isFileStoreState(want string) bool {
-	return slices.Contains([]string{"creating", "active", "deleting", "failed"}, want)
-}
-
-func isShareType(id string) bool {
-	_, ok := findShareType(id)
-	return ok
-}
-
-func isAnyRef(string) bool { return true }
-
-func inState(fs *fakeFileStore, want string) bool { return fs.state == want }
-
-func ofShareType(fs *fakeFileStore, want string) bool { return fs.shareType == want }
-
 func (s *state) listFileStores(w http.ResponseWriter, r *http.Request) {
 	query := r.URL.Query()
-	var sent []fileStoreFilter
-	for _, filter := range fileStoreFilters {
-		filter.want = query.Get(filter.param)
-		if filter.want == "" {
-			continue
-		}
-		if !filter.takes(filter.want) {
-			storageError(w, http.StatusUnprocessableEntity, "INVALID_ARGUMENT", fmt.Sprintf(filter.refusal, filter.want))
+	state, shareType, consumer := query.Get("state"), query.Get("shareType"), query.Get("consumer")
+	switch state {
+	case "", "creating", "active", "deleting", "failed":
+	default:
+		storageError(w, http.StatusUnprocessableEntity, "INVALID_ARGUMENT", "state must be creating, active, deleting or failed, got "+state)
+		return
+	}
+	if shareType != "" {
+		if _, ok := s.findShareType(shareType); !ok {
+			storageError(w, http.StatusUnprocessableEntity, "INVALID_ARGUMENT", "no share type named "+shareType+" in this region")
 			return
 		}
-		sent = append(sent, filter)
 	}
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	stores, _ := fileStoreKind.list(w, r, s.in(r))
-	for _, filter := range sent {
-		stores = slices.DeleteFunc(stores, func(fs *fakeFileStore) bool { return !filter.keeps(fs, filter.want) })
-	}
+	o := s.in(r)
+	stores, _ := fileStoreKind.list(w, r, o)
+
 	sort.SliceStable(stores, func(i, j int) bool { return stores[i].seq > stores[j].seq })
 
-	region, project := r.PathValue("region"), r.PathValue("project")
 	items := make([]any, 0, len(stores))
 	for _, fs := range stores {
-		items = append(items, s.fileStoreJSON(region, project, fs))
+		if (state != "" && fs.state != state) || (shareType != "" && fs.shareType != shareType) {
+			continue
+		}
+		if consumer == "" || holdsConsumer(fs, consumer) {
+			items = append(items, s.fileStoreJSON(o, fs))
+		}
 	}
 	fileStoreList.serve(w, r, items)
 }
@@ -289,7 +273,7 @@ func (s *state) createFileStore(w http.ResponseWriter, r *http.Request) {
 	if !decode(w, r, &body) {
 		return
 	}
-	class, ok := findShareType(body.ShareType)
+	class, ok := s.findShareType(body.ShareType)
 	if !ok {
 		storageError(w, http.StatusUnprocessableEntity, "INVALID_ARGUMENT",
 			"no share type named "+body.ShareType+" in this region")
@@ -331,27 +315,37 @@ func (s *state) createFileStore(w http.ResponseWriter, r *http.Request) {
 	fs := &fakeFileStore{
 		id: id, uid: o.newUID("file_store", id), shareType: body.ShareType, capacityGiB: body.CapacityGiB,
 		displayName: body.DisplayName, description: body.Description,
-		consumers: consumers, statuses: statuses,
+		consumers: consumers, statuses: statuses, createStatuses: cloneConsumerStatuses(statuses),
 		operation: &fakeOperation{executionID: newUUID(), status: "running", startedAt: now.Format(time.RFC3339Nano)},
 		rev:       1, seq: s.seq, createdAt: now, updatedAt: now,
 		state: "creating",
 	}
 	fileStoreKind.put(o, "", id, fs)
 
-	writeBody(w, http.StatusCreated, s.fileStoreJSON(r.PathValue("region"), r.PathValue("project"), fs))
+	writeBody(w, http.StatusCreated, s.fileStoreJSON(o, fs))
 }
 
 func (s *state) getFileStore(w http.ResponseWriter, r *http.Request) {
+	serveObject(s, w, r, fileStoreKind, s.fileStoreJSON)
+}
+
+func (s *state) fileStoreAbsoluteLinkHarness(w http.ResponseWriter, r *http.Request) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if fs, ok := fileStoreKind.read(w, r, s.in(r)); ok {
-		writeBody(w, http.StatusOK, s.fileStoreJSON(r.PathValue("region"), r.PathValue("project"), fs))
+	fs, ok := s.in(r).fileStores[at{id: r.PathValue("id")}]
+	if !ok {
+		http.Error(w, "no such file store", http.StatusNotFound)
+		return
 	}
+	fs.absoluteSelfLink = true
+	w.WriteHeader(http.StatusNoContent)
 }
 
 func observeFileStore(o *objects, fs *fakeFileStore) {
-	advanceConsumerStatuses(fs)
+	fs.statuses = advanceStatuses(fs.statuses)
+	fs.createStatuses = advanceStatuses(fs.createStatuses)
 	o.sweepGroupGrants(fs)
+	fs.finishCreate()
 	if fs.expanding {
 		fs.expandReads++
 		if fs.expandReads > settleAfter+2 {
@@ -361,15 +355,17 @@ func observeFileStore(o *objects, fs *fakeFileStore) {
 	}
 }
 
+type fileStorePatch struct {
+	DisplayName *string         `json:"displayName"`
+	Description *string         `json:"description"`
+	CapacityGiB *int64          `json:"capacityGiB"`
+	Consumers   *[]fakeConsumer `json:"consumers"`
+	Etag        *string         `json:"etag"`
+	ShareType   *string         `json:"shareType"`
+}
+
 func (s *state) updateFileStore(w http.ResponseWriter, r *http.Request) {
-	var body struct {
-		DisplayName *string         `json:"displayName"`
-		Description *string         `json:"description"`
-		CapacityGiB *int64          `json:"capacityGiB"`
-		Consumers   *[]fakeConsumer `json:"consumers"`
-		Etag        *string         `json:"etag"`
-		ShareType   *string         `json:"shareType"`
-	}
+	var body fileStorePatch
 	if !decode(w, r, &body) {
 		return
 	}
@@ -383,31 +379,10 @@ func (s *state) updateFileStore(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	switch {
-	case body.ShareType != nil:
-		storageError(w, http.StatusConflict, "CONFLICT_IMMUTABLE",
-			"shareType is fixed for the life of the store; moving between classes is a data migration")
-		return
-	case body.DisplayName == nil && body.Description == nil && body.CapacityGiB == nil && body.Consumers == nil:
-		storageError(w, http.StatusBadRequest, "INVALID_ARGUMENT",
-			"an etag-only body is not an update; send displayName, description, capacityGiB or consumers")
-		return
-	case fs.state != "active":
-		fs.refusedBusy = fs.refusedBusy || fs.state == "creating"
-		storageError(w, http.StatusConflict, "CONFLICT_IN_USE",
-			"the store is "+fs.state+" and does not accept updates")
-		return
-	case nameCarries(fs.displayName, updateSettlingMarker) && !fs.refusedSettling:
-		fs.refusedSettling = true
-		storageError(w, http.StatusConflict, "CONFLICT_IN_USE",
-			"a previous capacity change is still settling its quota accounting; retry shortly")
-		return
-	case body.Etag != nil && *body.Etag != fs.etag():
-		storageError(w, http.StatusConflict, "CONFLICT_VERSION",
-			"the store has changed since it was read; re-read it and retry")
+	if !fs.admitPatch(w, body) {
 		return
 	}
-	if body.CapacityGiB != nil && !checkFileStoreExpansion(w, fs, *body.CapacityGiB) {
+	if body.CapacityGiB != nil && !s.checkFileStoreExpansion(w, fs, *body.CapacityGiB) {
 		return
 	}
 
@@ -434,7 +409,35 @@ func (s *state) updateFileStore(w http.ResponseWriter, r *http.Request) {
 	fs.rev++
 	fs.updatedAt = time.Now().UTC()
 
-	writeBody(w, http.StatusOK, s.fileStoreJSON(r.PathValue("region"), r.PathValue("project"), fs))
+	writeBody(w, http.StatusOK, s.fileStoreJSON(o, fs))
+}
+
+func (fs *fakeFileStore) admitPatch(w http.ResponseWriter, body fileStorePatch) bool {
+	switch {
+	case body.ShareType != nil:
+		storageError(w, http.StatusConflict, "CONFLICT_IMMUTABLE",
+			"shareType is fixed for the life of the store; moving between classes is a data migration")
+		return false
+	case body.DisplayName == nil && body.Description == nil && body.CapacityGiB == nil && body.Consumers == nil:
+		storageError(w, http.StatusBadRequest, "INVALID_ARGUMENT",
+			"an etag-only body is not an update; send displayName, description, capacityGiB or consumers")
+		return false
+	case fs.state != "active":
+		fs.refusedBusy = fs.refusedBusy || fs.state == "creating"
+		storageError(w, http.StatusConflict, "CONFLICT_IN_USE",
+			"the store is "+fs.state+" and does not accept updates")
+		return false
+	case nameCarries(fs.displayName, updateSettlingMarker) && !fs.refusedSettling:
+		fs.refusedSettling = true
+		storageError(w, http.StatusConflict, "CONFLICT_IN_USE",
+			"a previous capacity change is still settling its quota accounting; retry shortly")
+		return false
+	case body.Etag != nil && *body.Etag != fs.etag():
+		storageError(w, http.StatusConflict, "CONFLICT_VERSION",
+			"the store has changed since it was read; re-read it and retry")
+		return false
+	}
+	return true
 }
 
 func (fs *fakeFileStore) applyCapacity(capacity int64) {
@@ -444,7 +447,7 @@ func (fs *fakeFileStore) applyCapacity(capacity int64) {
 	fs.capacityGiB = capacity
 }
 
-func checkFileStoreExpansion(w http.ResponseWriter, fs *fakeFileStore, capacity int64) bool {
+func (s *state) checkFileStoreExpansion(w http.ResponseWriter, fs *fakeFileStore, capacity int64) bool {
 	if capacity < fs.capacityGiB {
 		storageError(w, http.StatusConflict, "CONFLICT_IMMUTABLE",
 			fmt.Sprintf("capacity is expand-only: %d is below the store's current %d", capacity, fs.capacityGiB))
@@ -455,7 +458,7 @@ func checkFileStoreExpansion(w http.ResponseWriter, fs *fakeFileStore, capacity 
 			fmt.Sprintf("capacityGiB must be at most %d, got %d", maxCapacityGiB, capacity))
 		return false
 	}
-	class, _ := findShareType(fs.shareType)
+	class, _ := s.findShareType(fs.shareType)
 	if refusal := shareTypeCapacityRefusal(class, capacity); refusal != "" {
 		storageError(w, http.StatusUnprocessableEntity, "INVALID_ARGUMENT", refusal)
 		return false
@@ -503,6 +506,10 @@ func (s *state) deleteFileStore(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if force {
+		if o.forcedFileStores == nil {
+			o.forcedFileStores = make(map[string]fileStoreTombstone)
+		}
+		o.forcedFileStores[fs.uid] = fileStoreTombstone{id: fs.id}
 		fileStoreKind.drop(o, where, fs)
 		w.WriteHeader(http.StatusNoContent)
 		return
@@ -529,6 +536,65 @@ func (s *state) deleteFileStore(w http.ResponseWriter, r *http.Request) {
 		cs.state, cs.reads = "deleting", 0
 	}
 	w.WriteHeader(http.StatusNoContent)
+}
+
+type fileStoreTombstone struct {
+	id        string
+	confirmed bool
+}
+
+func (o *objects) unconfirmedFileStores() int {
+	count := 0
+	for _, store := range o.forcedFileStores {
+		if !store.confirmed {
+			count++
+		}
+	}
+	return count
+}
+
+func (s *state) confirmFileStoreRemoval(w http.ResponseWriter, r *http.Request) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	o := s.in(r)
+	id := r.PathValue("id")
+
+	uids := o.fileStoreTombstones(id)
+	switch len(uids) {
+	case 0:
+		for _, fs := range o.fileStores {
+			if fs.uid == id {
+				storageError(w, http.StatusConflict, "CONFLICT_IN_USE", "delete the file store before confirming removal")
+				return
+			}
+		}
+		fileStoreKind.notFound(w, id)
+	case 1:
+		uid := uids[0]
+		tombstone := o.forcedFileStores[uid]
+		tombstone.confirmed = true
+		o.forcedFileStores[uid] = tombstone
+		w.WriteHeader(http.StatusNoContent)
+	default:
+		storageError(w, http.StatusConflict, "CONFLICT_IN_USE", "confirm removal by UID: "+strings.Join(uids, ", "))
+	}
+}
+
+func (o *objects) fileStoreTombstones(id string) []string {
+	if _, ok := o.forcedFileStores[id]; ok {
+		return []string{id}
+	}
+	if _, live := o.fileStores[at{id: id}]; live {
+		return nil
+	}
+	var uids []string
+	for uid, store := range o.forcedFileStores {
+		if store.id == id {
+			uids = append(uids, uid)
+		}
+	}
+	sort.Strings(uids)
+	return uids
 }
 
 func (o *objects) resolveConsumers(list []fakeConsumer) ([]fakeConsumer, []*fakeConsumerStatus, string) {
@@ -735,9 +801,9 @@ func mergeConsumerStatuses(old, next []*fakeConsumerStatus) []*fakeConsumerStatu
 	return merged
 }
 
-func advanceConsumerStatuses(fs *fakeFileStore) {
-	kept := fs.statuses[:0]
-	for _, cs := range fs.statuses {
+func advanceStatuses(statuses []*fakeConsumerStatus) []*fakeConsumerStatus {
+	kept := statuses[:0]
+	for _, cs := range statuses {
 		cs.reads++
 		if cs.reads > settleAfter+2 {
 			if cs.state == "deleting" {
@@ -749,7 +815,16 @@ func advanceConsumerStatuses(fs *fakeFileStore) {
 		}
 		kept = append(kept, cs)
 	}
-	fs.statuses = kept
+	return kept
+}
+
+func cloneConsumerStatuses(statuses []*fakeConsumerStatus) []*fakeConsumerStatus {
+	out := make([]*fakeConsumerStatus, 0, len(statuses))
+	for _, cs := range statuses {
+		clone := *cs
+		out = append(out, &clone)
+	}
+	return out
 }
 
 func normalizeAddress(ref string) string {
@@ -812,15 +887,18 @@ type fileStoreExport struct {
 	AdminOnly bool   `json:"adminOnly,omitempty"`
 }
 
-func (s *state) fileStoreJSON(region, project string, fs *fakeFileStore) fileStoreResponse {
+func (s *state) fileStoreJSON(o *objects, fs *fakeFileStore) fileStoreResponse {
 	out := fileStoreResponse{
 		ID: fs.id, ShareType: fs.shareType, CapacityGiB: fs.capacityGiB,
 		State: fs.state, Reconciling: fs.reconciling(), ETag: fs.etag(),
-		SelfLink: projectPath(region, project) + "/storage/file-stores/" + fs.id,
+		SelfLink: projectPath(o.scope.region, o.scope.project) + "/storage/file-stores/" + fs.id,
 		UID:      fs.uid, CreatedBy: wantClientID,
 		CreatedAt: fs.createdAt.Format(time.RFC3339), UpdatedAt: fs.updatedAt.Format(time.RFC3339),
 		DisplayName: fs.displayName, Description: fs.description, Consumers: fs.consumers,
 		ConsumerStatus: fs.consumerStatus(), ExportLocations: fs.exportLocations(s.kindStorageExports),
+	}
+	if fs.absoluteSelfLink {
+		out.SelfLink = "https://api.example.invalid" + out.SelfLink
 	}
 	switch {
 	case fs.state == "failed":

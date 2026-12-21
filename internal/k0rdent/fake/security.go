@@ -36,21 +36,31 @@ type fakeSecurityGroup struct {
 
 func (s *state) listSecurityGroups(w http.ResponseWriter, r *http.Request) {
 	want := r.URL.Query().Get("state")
-	serveObjects(s, w, r, securityGroupKind, securityGroupList, scopeIndependentJSON(securityGroupJSON), func(g *fakeSecurityGroup) bool {
+	serveObjects(s, w, r, securityGroupKind, securityGroupList, securityGroupJSON, func(g *fakeSecurityGroup) bool {
 		return want == "" || g.state == want
 	})
 }
 
+type securityGroupFields struct {
+	DisplayName *string         `json:"displayName"`
+	Description *string         `json:"description"`
+	Tags        *map[string]any `json:"tags"`
+	Rules       *struct {
+		Ingress []fakeRule `json:"ingress"`
+		Egress  []fakeRule `json:"egress"`
+	} `json:"rules"`
+}
+
+func (body securityGroupFields) applyRules(g *fakeSecurityGroup) {
+	g.ingress, g.egress = body.Rules.Ingress, body.Rules.Egress
+	normalizePorts(g.ingress)
+	normalizePorts(g.egress)
+}
+
 func (s *state) createSecurityGroup(w http.ResponseWriter, r *http.Request) {
 	var body struct {
-		ID          *string         `json:"id"`
-		DisplayName *string         `json:"displayName"`
-		Description *string         `json:"description"`
-		Tags        *map[string]any `json:"tags"`
-		Rules       *struct {
-			Ingress []fakeRule `json:"ingress"`
-			Egress  []fakeRule `json:"egress"`
-		} `json:"rules"`
+		ID *string `json:"id"`
+		securityGroupFields
 	}
 	if !decode(w, r, &body) {
 		return
@@ -75,9 +85,7 @@ func (s *state) createSecurityGroup(w http.ResponseWriter, r *http.Request) {
 		g.tags = *body.Tags
 	}
 	if body.Rules != nil {
-		g.ingress, g.egress = body.Rules.Ingress, body.Rules.Egress
-		normalizePorts(g.ingress)
-		normalizePorts(g.egress)
+		body.applyRules(g)
 	}
 	if err := validateRules(g); err != "" {
 		apiError(w, http.StatusUnprocessableEntity, "INVALID_ARGUMENT", err)
@@ -85,30 +93,23 @@ func (s *state) createSecurityGroup(w http.ResponseWriter, r *http.Request) {
 	}
 	securityGroupKind.put(o, "", id, g)
 
-	writeJSON(w, http.StatusCreated, securityGroupJSON(g))
+	writeJSON(w, http.StatusCreated, securityGroupJSON(o, g))
 }
 
 func (s *state) getSecurityGroup(w http.ResponseWriter, r *http.Request) {
-	serveObject(s, w, r, securityGroupKind, scopeIndependentJSON(securityGroupJSON))
+	serveObject(s, w, r, securityGroupKind, securityGroupJSON)
 }
 
 func (s *state) updateSecurityGroup(w http.ResponseWriter, r *http.Request) {
-	var body struct {
-		DisplayName *string         `json:"displayName"`
-		Description *string         `json:"description"`
-		Tags        *map[string]any `json:"tags"`
-		Rules       *struct {
-			Ingress []fakeRule `json:"ingress"`
-			Egress  []fakeRule `json:"egress"`
-		} `json:"rules"`
-	}
+	var body securityGroupFields
 	if !decode(w, r, &body) {
 		return
 	}
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	g, _, ok := securityGroupKind.find(w, r, s.in(r))
+	o := s.in(r)
+	g, _, ok := securityGroupKind.find(w, r, o)
 	if !ok {
 		return
 	}
@@ -126,16 +127,14 @@ func (s *state) updateSecurityGroup(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if body.Rules != nil {
-		g.ingress, g.egress = body.Rules.Ingress, body.Rules.Egress
-		normalizePorts(g.ingress)
-		normalizePorts(g.egress)
+		body.applyRules(g)
 		if err := validateRules(g); err != "" {
 			apiError(w, http.StatusUnprocessableEntity, "INVALID_ARGUMENT", err)
 			return
 		}
 	}
 	g.state, g.reads = "updating", 0
-	writeJSON(w, http.StatusOK, securityGroupJSON(g))
+	writeJSON(w, http.StatusOK, securityGroupJSON(o, g))
 }
 
 func (s *state) deleteSecurityGroup(w http.ResponseWriter, r *http.Request) {
@@ -210,14 +209,6 @@ func (o *objects) admitsGroups(w http.ResponseWriter, ct fakeClusterType, groups
 	return true
 }
 
-func clusterGroups(c *cluster) []any {
-	out := make([]any, 0, len(c.securityGroups))
-	for _, g := range c.securityGroups {
-		out = append(out, g)
-	}
-	return out
-}
-
 func (o *objects) vpcsHolding(group string) []*fakeVPC {
 	var holders []*fakeVPC
 	for _, v := range vpcKind.under(o, "") {
@@ -278,7 +269,7 @@ func validateRules(g *fakeSecurityGroup) string {
 	return ""
 }
 
-func securityGroupJSON(g *fakeSecurityGroup) map[string]any {
+func securityGroupJSON(o *objects, g *fakeSecurityGroup) map[string]any {
 	ingress, egress := g.ingress, g.egress
 	if ingress == nil {
 		ingress = []fakeRule{}
@@ -287,16 +278,9 @@ func securityGroupJSON(g *fakeSecurityGroup) map[string]any {
 		egress = []fakeRule{}
 	}
 
-	out := map[string]any{
-		"id":        g.id,
-		"uid":       g.uid,
-		"state":     g.state,
-		"selfLink":  "/v1/networking/security-groups/" + g.id,
-		"ruleCount": len(ingress) + len(egress),
-		"rules":     map[string]any{"ingress": ingress, "egress": egress},
-		"createdAt": fixedTime,
-		"updatedAt": fixedTime,
-	}
+	out := networkObjectJSON(g.id, g.uid, g.state, projectPath(o.scope.region, o.scope.project)+"/networking/security-groups/"+g.id)
+	out["ruleCount"] = len(ingress) + len(egress)
+	out["rules"] = map[string]any{"ingress": ingress, "egress": egress}
 	if g.state == "failed" {
 		out["statusReason"] = "the fabric rejected the request"
 	}
@@ -410,7 +394,7 @@ func (s *state) listSecurityGroupsEffective(w http.ResponseWriter, r *http.Reque
 
 	vpcs := []any{}
 	for _, v := range vpcKind.under(o, "") {
-		if v.matchesEffectiveGroupTarget(kind, id) {
+		if v.matchesEffectiveGroupTarget(kind, id, uid) {
 			vpcs = append(vpcs, o.effectiveGroupBlock(v, ownerGroups))
 		}
 	}
@@ -440,11 +424,11 @@ func (o *objects) effectiveGroupTarget(kind, id string) (string, []string) {
 	return "", nil
 }
 
-func (v *fakeVPC) matchesEffectiveGroupTarget(kind, id string) bool {
+func (v *fakeVPC) matchesEffectiveGroupTarget(kind, id, uid string) bool {
 	if kind == "vpc" {
 		return v.id == id
 	}
-	return v.ownerKind == kind && v.owner == id
+	return v.ownerKind == kind && v.ownerUID == uid
 }
 
 type effectiveRule struct {

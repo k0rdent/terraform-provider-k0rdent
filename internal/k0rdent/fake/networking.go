@@ -73,7 +73,9 @@ type fakeVPC struct {
 
 const vpcsSegment = "/networking/vpcs/"
 
-func networkPath(id string) string { return "/v1/networking/networks/" + id }
+func (o *objects) networkPath(id string) string {
+	return projectPath(o.scope.region, o.scope.project) + "/networking/networks/" + id
+}
 
 func (o *objects) instanceGroupVPC(version fakeVersion, id, uid string) {
 	if version.vpcs != nil && len(version.vpcs) == 0 {
@@ -212,9 +214,9 @@ func defaultGroup(v *fakeVPC, prefixes []string) *fakeSecurityGroup {
 	}
 }
 
-func (o *objects) dropOwner(ownerKind, ownerID string) {
+func (o *objects) dropOwner(ownerKind, ownerID, ownerUID string) {
 	for key, vpc := range o.vpcs {
-		if vpc.ownerKind == ownerKind && vpc.owner == ownerID {
+		if vpc.ownerKind == ownerKind && vpc.owner == ownerID && vpc.ownerUID == ownerUID {
 			o.dropOwnerNetwork(key.id)
 			o.dropVPC(key.id)
 		}
@@ -399,7 +401,7 @@ func (s *state) deleteNetwork(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *state) listSubnets(w http.ResponseWriter, r *http.Request) {
-	serveObjects(s, w, r, subnetKind, subnetList, scopeIndependentJSON(subnetJSON), nil)
+	serveObjects(s, w, r, subnetKind, subnetList, subnetJSON, nil)
 }
 
 func (s *state) createSubnet(w http.ResponseWriter, r *http.Request) {
@@ -416,34 +418,9 @@ func (s *state) createSubnet(w http.ResponseWriter, r *http.Request) {
 	if !decode(w, r, &body) {
 		return
 	}
-	if body.AddressPool == "" {
-		apiError(w, http.StatusBadRequest, "INVALID_ARGUMENT", "addressPool is required")
-		return
-	}
 	region := r.PathValue("region")
-	ref := addresspool.ResolveReference(region, body.AddressPool)
-	if ref.Region != region {
-		apiError(w, http.StatusBadRequest, "INVALID_ARGUMENT", "addressPool must resolve in this region")
-		return
-	}
-	pool, ok := findAddressPool(ref.ID)
+	pool, prefix, ok := subnetAddressPool(w, region, body.AddressPool, body.PrefixLength)
 	if !ok {
-		apiError(w, http.StatusUnprocessableEntity, "INVALID_ARGUMENT",
-			"addressPool does not resolve in this region: "+body.AddressPool)
-		return
-	}
-	minLen, minOK := pool["minPrefixLength"].(int)
-	maxLen, maxOK := pool["maxPrefixLength"].(int)
-	prefixes, prefixesOK := pool["prefixes"].([]string)
-	if !minOK || !maxOK || !prefixesOK || len(prefixes) == 0 {
-		apiError(w, http.StatusInternalServerError, "INTERNAL",
-			fmt.Sprintf("the fake's pool %v has no integer prefix bounds or no prefix", pool["id"]))
-		return
-	}
-	if body.PrefixLength < minLen || body.PrefixLength > maxLen {
-		apiError(w, http.StatusUnprocessableEntity, "INVALID_ARGUMENT",
-			fmt.Sprintf("prefixLength %d is outside pool %v's range of %d to %d",
-				body.PrefixLength, pool["id"], minLen, maxLen))
 		return
 	}
 
@@ -473,18 +450,51 @@ func (s *state) createSubnet(w http.ResponseWriter, r *http.Request) {
 	if body.ExcludeRanges != nil {
 		sub.excludeRanges = asRanges(*body.ExcludeRanges)
 	}
-	cidr, last := allocateInPool(prefixes[0], s.subnetSeq, body.PrefixLength)
+	cidr, last := allocateInPool(prefix, s.subnetSeq, body.PrefixLength)
 	sub.cidr = cidr
 	if body.AllocateGateway != nil && *body.AllocateGateway && pool["routable"] == true {
 		sub.gateway = last
 	}
 	subnetKind.put(o, network, id, sub)
 
-	writeJSON(w, http.StatusCreated, subnetJSON(sub))
+	writeJSON(w, http.StatusCreated, subnetJSON(o, sub))
+}
+
+func subnetAddressPool(w http.ResponseWriter, region, addressPool string, prefixLength int) (map[string]any, string, bool) {
+	if addressPool == "" {
+		apiError(w, http.StatusBadRequest, "INVALID_ARGUMENT", "addressPool is required")
+		return nil, "", false
+	}
+	ref := addresspool.ResolveReference(region, addressPool)
+	if ref.Region != region {
+		apiError(w, http.StatusBadRequest, "INVALID_ARGUMENT", "addressPool must resolve in this region")
+		return nil, "", false
+	}
+	pool, ok := findAddressPool(ref.ID)
+	if !ok {
+		apiError(w, http.StatusUnprocessableEntity, "INVALID_ARGUMENT",
+			"addressPool does not resolve in this region: "+addressPool)
+		return nil, "", false
+	}
+	minLen, minOK := pool["minPrefixLength"].(int)
+	maxLen, maxOK := pool["maxPrefixLength"].(int)
+	prefixes, prefixesOK := pool["prefixes"].([]string)
+	if !minOK || !maxOK || !prefixesOK || len(prefixes) == 0 {
+		apiError(w, http.StatusInternalServerError, "INTERNAL",
+			fmt.Sprintf("the fake's pool %v has no integer prefix bounds or no prefix", pool["id"]))
+		return nil, "", false
+	}
+	if prefixLength < minLen || prefixLength > maxLen {
+		apiError(w, http.StatusUnprocessableEntity, "INVALID_ARGUMENT",
+			fmt.Sprintf("prefixLength %d is outside pool %v's range of %d to %d",
+				prefixLength, pool["id"], minLen, maxLen))
+		return nil, "", false
+	}
+	return pool, prefixes[0], true
 }
 
 func (s *state) getSubnet(w http.ResponseWriter, r *http.Request) {
-	serveObject(s, w, r, subnetKind, scopeIndependentJSON(subnetJSON))
+	serveObject(s, w, r, subnetKind, subnetJSON)
 }
 
 func (s *state) deleteSubnet(w http.ResponseWriter, r *http.Request) {
@@ -504,19 +514,12 @@ func (s *state) deleteSubnet(w http.ResponseWriter, r *http.Request) {
 
 func (s *state) listVPCs(w http.ResponseWriter, r *http.Request) {
 	// The owner filters match the owner's uid, not its id.
-	cluster := r.URL.Query().Get("clusterId")
-	group := r.URL.Query().Get("instanceGroupId")
-	if cluster != "" || group != "" {
-		s.mu.Lock()
-		empty := s.emptyOwnedVPCLists > 0
-		if empty {
-			s.emptyOwnedVPCLists--
-		}
-		s.mu.Unlock()
-		if empty {
-			vpcList.serve(w, r, []any{})
-			return
-		}
+	query := r.URL.Query()
+	cluster := query.Get("clusterId")
+	group := query.Get("instanceGroupId")
+	if (cluster != "" || group != "") && s.consumeEmptyOwnedVPCList() {
+		vpcList.serve(w, r, []any{})
+		return
 	}
 	serveObjects(s, w, r, vpcKind, vpcList, vpcJSON, func(v *fakeVPC) bool {
 		return (cluster == "" || (v.ownerKind == "cluster" && v.ownerUID == cluster)) &&
@@ -524,14 +527,18 @@ func (s *state) listVPCs(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-func (s *state) getVPC(w http.ResponseWriter, r *http.Request) {
-	serveObject(s, w, r, vpcKind, vpcJSON)
+func (s *state) consumeEmptyOwnedVPCList() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	empty := s.emptyOwnedVPCLists > 0
+	if empty {
+		s.emptyOwnedVPCLists--
+	}
+	return empty
 }
 
-func putNetworkField[T any](out map[string]any, key string, value *T) {
-	if value != nil {
-		out[key] = *value
-	}
+func (s *state) getVPC(w http.ResponseWriter, r *http.Request) {
+	serveObject(s, w, r, vpcKind, vpcJSON)
 }
 
 func networkTags(tags map[string]string) map[string]string {
@@ -541,23 +548,27 @@ func networkTags(tags map[string]string) map[string]string {
 	return tags
 }
 
+func networkObjectJSON(id, uid, state, selfLink string) map[string]any {
+	return map[string]any{
+		"id":        id,
+		"uid":       uid,
+		"state":     state,
+		"selfLink":  selfLink,
+		"createdAt": fixedTime,
+		"updatedAt": fixedTime,
+	}
+}
+
 func networkJSON(o *objects, n *fakeNetwork) map[string]any {
 	subnets := []any{}
 	for _, sub := range subnetKind.under(o, n.id) {
-		subnets = append(subnets, subnetJSON(sub))
+		subnets = append(subnets, subnetJSON(o, sub))
 	}
-	out := map[string]any{
-		"id":        n.id,
-		"uid":       n.uid,
-		"type":      n.kind,
-		"state":     n.state,
-		"selfLink":  networkPath(n.id),
-		"subnets":   subnets,
-		"createdAt": fixedTime,
-		"updatedAt": fixedTime,
-		// Populated on purpose: a provider that folds it into tags plans its removal.
-		"systemTags": map[string]string{"managed-by": "fakeapi"},
-	}
+	out := networkObjectJSON(n.id, n.uid, n.state, o.networkPath(n.id))
+	out["type"] = n.kind
+	out["subnets"] = subnets
+	// Populated on purpose: a provider that folds it into tags plans its removal.
+	out["systemTags"] = map[string]string{"managed-by": "fakeapi"}
 	failureDetail(n.state, out)
 	if n.clusterID != "" {
 		out["clusterId"] = n.clusterID
@@ -572,9 +583,9 @@ func networkJSON(o *objects, n *fakeNetwork) map[string]any {
 	case "evpn":
 		out["evpn"] = map[string]any{"type": n.serviceType}
 		out["vlan"] = map[string]any{"id": n.vlanID}
-		putNetworkField(out, "mtu", n.mtu)
-		putNetworkField(out, "dhcpEnabled", n.dhcpEnabled)
-		putNetworkField(out, "dnsServers", n.dnsServers)
+		setPresent(out, "mtu", n.mtu)
+		setPresent(out, "dhcpEnabled", n.dhcpEnabled)
+		setPresent(out, "dnsServers", n.dnsServers)
 	case "infiniband":
 		ib := map[string]any{}
 		if n.pkey != "" {
@@ -583,8 +594,8 @@ func networkJSON(o *objects, n *fakeNetwork) map[string]any {
 		if n.partition != "" {
 			ib["partition"] = n.partition
 		}
-		putNetworkField(ib, "index0", n.index0)
-		putNetworkField(ib, "ipOverIb", n.ipOverIB)
+		setPresent(ib, "index0", n.index0)
+		setPresent(ib, "ipOverIb", n.ipOverIB)
 		out["infiniband"] = ib
 	case "nvlink":
 		if n.partition != "" {
@@ -594,25 +605,19 @@ func networkJSON(o *objects, n *fakeNetwork) map[string]any {
 	return out
 }
 
-func subnetJSON(sub *fakeSubnet) map[string]any {
-	out := map[string]any{
-		"id":           sub.id,
-		"uid":          sub.uid,
-		"addressPool":  sub.addressPool,
-		"prefixLength": sub.prefixLength,
-		"state":        sub.state,
-		"network":      networkPath(sub.network),
-		"selfLink":     networkPath(sub.network) + "/subnets/" + sub.id,
-		"createdAt":    fixedTime,
-		"updatedAt":    fixedTime,
-	}
+func subnetJSON(o *objects, sub *fakeSubnet) map[string]any {
+	network := o.networkPath(sub.network)
+	out := networkObjectJSON(sub.id, sub.uid, sub.state, network+"/subnets/"+sub.id)
+	out["addressPool"] = sub.addressPool
+	out["prefixLength"] = sub.prefixLength
+	out["network"] = network
 	failureDetail(sub.state, out)
 	if sub.clusterID != "" {
 		out["clusterId"] = sub.clusterID
 		out["schemaEntryId"] = sub.schemaEntryID
 	}
 	if sub.state == "active" {
-		out["ipVersion"] = "ipv4"
+		out["ipVersion"] = "IPV4"
 		out["cidr"] = sub.cidr
 		if sub.gateway != "" {
 			out["gateway"] = sub.gateway
@@ -655,23 +660,17 @@ func vpcJSON(o *objects, v *fakeVPC) map[string]any {
 	if groups == nil {
 		groups = []string{}
 	}
-	return map[string]any{
-		"id":             v.id,
-		"uid":            v.uid,
-		"region":         sc.region,
-		"projectId":      sc.project,
-		"displayName":    "fabric",
-		"backend":        v.backend,
-		"ownerKind":      v.ownerKind,
-		"ownerId":        v.ownerUID,
-		"securityGroups": groups,
-		"systemTags":     map[string]string{},
-		"state":          v.state,
-		"selfLink":       projectPath(sc.region, sc.project) + vpcsSegment + v.id,
-		"ufoCrName":      ufoCRName(v.id),
-		"createdAt":      fixedTime,
-		"updatedAt":      fixedTime,
-	}
+	out := networkObjectJSON(v.id, v.uid, v.state, projectPath(sc.region, sc.project)+vpcsSegment+v.id)
+	out["region"] = sc.region
+	out["projectId"] = sc.project
+	out["displayName"] = "fabric"
+	out["backend"] = v.backend
+	out["ownerKind"] = v.ownerKind
+	out["ownerId"] = v.ownerUID
+	out["securityGroups"] = groups
+	out["systemTags"] = map[string]string{}
+	out["ufoCrName"] = ufoCRName(v.id)
+	return out
 }
 
 func ufoCRName(vpc string) string {
@@ -893,23 +892,16 @@ func (s *state) deleteVPCPeering(w http.ResponseWriter, r *http.Request) {
 func peeringJSON(o *objects, p *fakePeering) map[string]any {
 	sc := o.scope
 	local := projectPath(sc.region, sc.project) + vpcsSegment + p.vpc
-	out := map[string]any{
-		"id":         p.id,
-		"uid":        p.uid,
-		"region":     sc.region,
-		"projectId":  sc.project,
-		"remoteVpc":  p.remoteVPC,
-		"localVpc":   local,
-		"state":      p.state,
-		"selfLink":   local + "/peerings/" + p.id,
-		"createdAt":  fixedTime,
-		"updatedAt":  fixedTime,
-		"systemTags": map[string]string{},
-		"tags":       networkTags(p.tags),
-	}
+	out := networkObjectJSON(p.id, p.uid, p.state, local+"/peerings/"+p.id)
+	out["region"] = sc.region
+	out["projectId"] = sc.project
+	out["remoteVpc"] = p.remoteVPC
+	out["localVpc"] = local
+	out["systemTags"] = map[string]string{}
+	out["tags"] = networkTags(p.tags)
 	failureDetail(p.state, out)
-	putNetworkField(out, "displayName", p.displayName)
-	putNetworkField(out, "description", p.description)
+	setPresent(out, "displayName", p.displayName)
+	setPresent(out, "description", p.description)
 	return out
 }
 
@@ -947,25 +939,7 @@ func (s *state) setVPCSecurityGroups(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	var unknown []string
-	foreign := ""
-	for _, group := range *body.SecurityGroups {
-		if held, known := o.groupsSec[at{id: group}]; !known {
-			unknown = append(unknown, group)
-		} else if foreign == "" && held.ownerKind == "vpc" && held.ownerID != target.uid {
-			foreign = group
-		}
-	}
-	if len(unknown) > 0 {
-		errorEnvelope(w, http.StatusUnprocessableEntity, "",
-			"validation: unknown security group(s): "+strings.Join(unknown, ", "), nil)
-		return
-	}
-	if foreign != "" {
-		errorEnvelope(w, http.StatusUnprocessableEntity, "", fmt.Sprintf(
-			"validation: security group %q is the platform-managed default of a different VPC and "+
-				"cannot be attached to vpc %q; send an empty list to reinstate this VPC's own default",
-			foreign, target.id), nil)
+	if !o.admitVPCBindingGroups(w, target, *body.SecurityGroups) {
 		return
 	}
 
@@ -981,6 +955,31 @@ func (s *state) setVPCSecurityGroups(w http.ResponseWriter, r *http.Request) {
 	target.state, target.reads = "updating", 0
 
 	writeJSON(w, http.StatusAccepted, vpcJSON(o, target))
+}
+
+func (o *objects) admitVPCBindingGroups(w http.ResponseWriter, target *fakeVPC, groups []string) bool {
+	var unknown []string
+	foreign := ""
+	for _, group := range groups {
+		if held, known := o.groupsSec[at{id: group}]; !known {
+			unknown = append(unknown, group)
+		} else if foreign == "" && held.ownerKind == "vpc" && held.ownerID != target.uid {
+			foreign = group
+		}
+	}
+	if len(unknown) > 0 {
+		errorEnvelope(w, http.StatusUnprocessableEntity, "",
+			"validation: unknown security group(s): "+strings.Join(unknown, ", "), nil)
+		return false
+	}
+	if foreign != "" {
+		errorEnvelope(w, http.StatusUnprocessableEntity, "", fmt.Sprintf(
+			"validation: security group %q is the platform-managed default of a different VPC and "+
+				"cannot be attached to vpc %q; send an empty list to reinstate this VPC's own default",
+			foreign, target.id), nil)
+		return false
+	}
+	return true
 }
 
 func allocateInPool(prefix string, seq, length int) (cidr, last string) {

@@ -232,49 +232,30 @@ func distinct(roles []string) []string {
 	return out
 }
 
+type serviceAccountCreate struct {
+	ID          *string   `json:"id"`
+	DisplayName *string   `json:"displayName"`
+	Description *string   `json:"description"`
+	Scope       *string   `json:"scope"`
+	ScopeID     *string   `json:"scopeId"`
+	Roles       *[]string `json:"roles"`
+}
+
 func (s *state) createServiceAccount(w http.ResponseWriter, r *http.Request) {
 	org := r.PathValue("orgId")
-	var body struct {
-		ID          *string   `json:"id"`
-		DisplayName *string   `json:"displayName"`
-		Description *string   `json:"description"`
-		Scope       *string   `json:"scope"`
-		ScopeID     *string   `json:"scopeId"`
-		Roles       *[]string `json:"roles"`
-	}
+	var body serviceAccountCreate
 	if !decode(w, r, &body) {
 		return
 	}
-	switch {
-	case body.DisplayName == nil || body.Scope == nil || body.ScopeID == nil:
-		apiError(w, http.StatusBadRequest, "INVALID_ARGUMENT", "displayName, scope and scopeId are required")
-		return
-	case !slices.Contains(serviceAccountScopes, *body.Scope):
-		apiError(w, http.StatusUnprocessableEntity, "INVALID_ARGUMENT", "scope "+*body.Scope+" is not one of organization, folder, project")
-		return
-	case *body.ScopeID == "":
-		apiError(w, http.StatusUnprocessableEntity, "INVALID_ARGUMENT", "scopeId is required")
-		return
-	case !accountFields(w, body.DisplayName, body.Description, body.Roles):
+	if !body.valid(w) {
 		return
 	}
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	switch *body.Scope {
-	case "organization":
-		if *body.ScopeID != org {
-			apiError(w, http.StatusUnprocessableEntity, "INVALID_ARGUMENT",
-				"an organization-scoped service account's scopeId is its organization, "+org)
-			return
-		}
-	case "project":
-		if p, ok := projectKind.rows(s.global())[at{id: *body.ScopeID}]; !ok || p.org != org {
-			apiError(w, http.StatusUnprocessableEntity, "INVALID_ARGUMENT",
-				"scopeId \""+*body.ScopeID+"\" is not a project in organization "+org)
-			return
-		}
+	if !s.admitServiceAccountScope(w, org, *body.Scope, *body.ScopeID) {
+		return
 	}
 
 	id := ""
@@ -306,6 +287,41 @@ func (s *state) createServiceAccount(w http.ResponseWriter, r *http.Request) {
 	}
 	serviceAccountKind.put(o, "", id, sa)
 	writeJSON(w, http.StatusCreated, sa.body(o))
+}
+
+func (body serviceAccountCreate) valid(w http.ResponseWriter) bool {
+	switch {
+	case body.DisplayName == nil || body.Scope == nil || body.ScopeID == nil:
+		apiError(w, http.StatusBadRequest, "INVALID_ARGUMENT", "displayName, scope and scopeId are required")
+		return false
+	case !slices.Contains(serviceAccountScopes, *body.Scope):
+		apiError(w, http.StatusUnprocessableEntity, "INVALID_ARGUMENT", "scope "+*body.Scope+" is not one of organization, folder, project")
+		return false
+	case *body.ScopeID == "":
+		apiError(w, http.StatusUnprocessableEntity, "INVALID_ARGUMENT", "scopeId is required")
+		return false
+	case !accountFields(w, body.DisplayName, body.Description, body.Roles):
+		return false
+	}
+	return true
+}
+
+func (s *state) admitServiceAccountScope(w http.ResponseWriter, org, scope, scopeID string) bool {
+	switch scope {
+	case "organization":
+		if scopeID != org {
+			apiError(w, http.StatusUnprocessableEntity, "INVALID_ARGUMENT",
+				"an organization-scoped service account's scopeId is its organization, "+org)
+			return false
+		}
+	case "project":
+		if p, ok := projectKind.rows(s.global())[at{id: scopeID}]; !ok || p.org != org {
+			apiError(w, http.StatusUnprocessableEntity, "INVALID_ARGUMENT",
+				"scopeId \""+scopeID+"\" is not a project in organization "+org)
+			return false
+		}
+	}
+	return true
 }
 
 func (s *state) getServiceAccount(w http.ResponseWriter, r *http.Request) {

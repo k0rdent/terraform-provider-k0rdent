@@ -2,6 +2,7 @@ package fake
 
 import (
 	"net/http"
+	"net/http/httptest"
 	"testing"
 )
 
@@ -64,6 +65,113 @@ func TestFileStoreCreateExposesItsOperationUntilItSettles(t *testing.T) {
 		return
 	}
 	t.Fatal("file store did not reach active")
+}
+
+func TestFileStoreOperationWaitsForInitialGrants(t *testing.T) {
+	s := newState()
+	createFileStoreWithGroupGrant(t, s, "g")
+	var body map[string]any
+	for range settleAfter + 2 {
+		_, body = call(t, s.getFileStore, http.MethodGet, "fs", "")
+		if body["state"] == "active" {
+			break
+		}
+	}
+	if body["state"] != "active" {
+		t.Fatalf("file store did not become active: %v", body)
+	}
+	grant := object(t, listOf(t, body["consumerStatus"])[0])
+	if grant["state"] != "creating" {
+		t.Fatalf("initial grant = %v, want still creating so this test can check the operation", grant)
+	}
+	operation := storeOperation(t, body)
+	if operation["status"] != "running" {
+		t.Errorf("active store with a creating grant has operation %v, want running", operation)
+	}
+	if completed, present := operation["completedAt"]; present {
+		t.Errorf("active store with a creating grant has completedAt %v", completed)
+	}
+}
+
+func TestFileStoreOperationReportsFailedInitialGrant(t *testing.T) {
+	s := newState()
+	createFileStoreWithGroupGrant(t, s, consumerUngrantableMarker)
+	var body map[string]any
+	var grant map[string]any
+	for range 4 * settleAfter {
+		_, body = call(t, s.getFileStore, http.MethodGet, "fs", "")
+		grant = object(t, listOf(t, body["consumerStatus"])[0])
+		if grant["state"] == "failed" {
+			break
+		}
+	}
+	if grant["state"] != "failed" || grant["stateReason"] != "GROUP_NO_LONGER_GRANTABLE" {
+		t.Fatalf("initial grant = %v, want failed with GROUP_NO_LONGER_GRANTABLE", grant)
+	}
+	operation := storeOperation(t, body)
+	if operation["status"] != "failed" || operation["completedAt"] == nil || operation["completedAt"] == "" {
+		t.Errorf("failed initial grant left operation %v, want failed with completedAt", operation)
+	}
+}
+
+func TestReviewFileStoreInitialGrantSurvivesPatch(t *testing.T) {
+	s := newState()
+	createFileStoreWithGroupGrant(t, s, consumerUngrantableMarker)
+	for range settleAfter + 2 {
+		_, body := call(t, s.getFileStore, http.MethodGet, "fs", "")
+		if body["state"] == "active" {
+			break
+		}
+	}
+	code, out := in(t, s.updateFileStore, http.MethodPatch, "r", "p", map[string]string{"id": "fs"}, `{"consumers":[]}`)
+	if code != http.StatusOK {
+		t.Fatalf("patch initial consumers: %d %v", code, out)
+	}
+	var operation map[string]any
+	for range 4 * settleAfter {
+		_, body := call(t, s.getFileStore, http.MethodGet, "fs", "")
+		operation = storeOperation(t, body)
+		if operation["status"] != "running" {
+			break
+		}
+	}
+	if operation["status"] != "failed" {
+		t.Errorf("create operation after removing the pending initial grant = %v, want failed", operation)
+	}
+}
+
+func TestReviewFileStoreCreateReason(t *testing.T) {
+	s := newState()
+	createFileStoreWithGroupGrant(t, s, consumerUngrantableMarker)
+	var operation map[string]any
+	for range 4 * settleAfter {
+		_, body := call(t, s.getFileStore, http.MethodGet, "fs", "")
+		operation = storeOperation(t, body)
+		if operation["status"] != "running" {
+			break
+		}
+	}
+	if operation["status"] != "failed" {
+		t.Fatalf("create operation = %v, want failed", operation)
+	}
+	if reason, present := operation["reason"]; present {
+		t.Errorf("operation.reason = %v, want no operation reason; the cause belongs on consumerStatus", reason)
+	}
+}
+
+func createFileStoreWithGroupGrant(t *testing.T, s *state, groupID string) {
+	t.Helper()
+	req := httptest.NewRequest(http.MethodGet, "/", nil)
+	req.SetPathValue("region", "r")
+	req.SetPathValue("project", "p")
+	o := s.in(req)
+	o.groups[at{id: groupID}] = &instanceGroup{id: groupID, uid: uidFor(o.scope, "instance_group", groupID), state: "active",
+		pools: map[string]int32{"workers": 1}, held: map[string]int32{"workers": 1}}
+	consumer := `"consumers":[{"type":"instanceGroup","ref":"` + groupID + `","network":{"type":"ethernet"}}]`
+	if code, out := in(t, s.createFileStore, http.MethodPost, "r", "p", nil,
+		`{"id":"fs","shareType":"general","capacityGiB":10,`+consumer+`}`); code != http.StatusCreated {
+		t.Fatalf("create store: %d %v", code, out)
+	}
 }
 
 func storeOperation(t *testing.T, body map[string]any) map[string]any {
