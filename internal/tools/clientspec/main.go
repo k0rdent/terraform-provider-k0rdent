@@ -23,7 +23,6 @@ import (
 const componentRefPrefix = "#/components/"
 
 type source struct {
-	ClientsRepo    string   `json:"clientsRepo"`
 	ClientsCommit  string   `json:"clientsCommit"`
 	PreparedSpec   string   `json:"preparedSpec"`
 	PreparedSHA256 string   `json:"preparedSHA256"`
@@ -49,8 +48,8 @@ func main() {
 		from, commit, opsFile, out, sourceFile, contractOut string
 		contractOnly                                        bool
 	)
-	flag.StringVar(&from, "from", "", "the k0rdent-clients go/ directory")
-	flag.StringVar(&commit, "commit", "", "the k0rdent-clients commit -from is checked out at")
+	flag.StringVar(&from, "from", "", "the directory containing spec/prepared/openapi.yaml and PREPARE.json")
+	flag.StringVar(&commit, "commit", "", "upstream Go client commit for a spec taken from that checkout")
 	flag.StringVar(&opsFile, "ops", "spec/operations.txt", "the operationIds to keep, one per line")
 	flag.StringVar(&out, "out", "spec/openapi.yaml", "the filtered spec")
 	flag.StringVar(&sourceFile, "source", "spec/SOURCE.json", "the source record")
@@ -117,7 +116,6 @@ func sync(from, commit, opsFile, out, sourceFile string) error {
 
 	sum := sha256.Sum256(raw)
 	rec := source{
-		ClientsRepo:    "k0rdent/k0rdent-clients",
 		ClientsCommit:  commit,
 		PreparedSpec:   "go/" + preparedSpec,
 		PreparedSHA256: hex.EncodeToString(sum[:]),

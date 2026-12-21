@@ -24,7 +24,7 @@ func TestReleaseArtifactsSignatureKey(t *testing.T) {
 	var homes []string
 	t.Cleanup(func() {
 		for _, home := range homes {
-			quiet.Run(nil, "", "gpgconf", "--homedir", home, "--kill", "all")
+			quiet.Run(nil, "", exec.Command("gpgconf", "--homedir", home, "--kill", "all"))
 		}
 		_ = os.RemoveAll(work)
 	})

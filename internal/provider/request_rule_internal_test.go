@@ -36,6 +36,7 @@ var wantRequestRuleExemptions = []string{
 	`linters=[forbidigo] path=^internal/k0rdent/auth\.go$ text=RoundTrip`,
 	`linters=[forbidigo] path=^internal/provider/kubeconfig_relay\.go$ text=RoundTrip`,
 	"linters=[forbidigo] path=^internal/tools/repoaudit/repository_advisories\\.go$ text=^use of `(http\\.NewRequestWithContext|client\\.Do)` forbidden",
+	"linters=[forbidigo] path=^internal/realapi/scope_permissions\\.go$ text=^use of `(http\\.NewRequestWithContext|client\\.Do)` forbidden",
 	`linters=[forbidigo] path-except=^internal/`,
 }
 
@@ -133,7 +134,7 @@ func checkRequestRuleDirectives(t *testing.T, root string) {
 	t.Helper()
 	var offenders []string
 	err := walkRequestRuleSources(root, func(path string) error {
-		raw, err := os.ReadFile(path) //nolint:gosec // paths come from walking the repository
+		raw, err := os.ReadFile(path)
 		if err != nil {
 			return err
 		}

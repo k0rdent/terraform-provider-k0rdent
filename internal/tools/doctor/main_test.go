@@ -19,7 +19,7 @@ func stubLint(t *testing.T, version string) string {
 	t.Helper()
 	dir := t.TempDir()
 	script := fmt.Sprintf("#!/bin/sh\nif [ \"$1\" = version ]; then\n  printf '%%s\\n' '%s'\n  exit 0\nfi\necho \"unexpected: $*\" >&2\nexit 1\n", version)
-	if err := os.WriteFile(filepath.Join(dir, "golangci-lint"), []byte(script), 0o700); err != nil { //nolint:gosec // a stub the doctor runs
+	if err := os.WriteFile(filepath.Join(dir, "golangci-lint"), []byte(script), 0o700); err != nil {
 		t.Fatal(err)
 	}
 	return dir
@@ -95,7 +95,7 @@ func TestDoctorReadsTheDevOverride(t *testing.T) {
 	if err := os.MkdirAll(bin, 0o750); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(bin, "terraform-provider-k0rdent"), []byte("#!/bin/sh\n"), 0o700); err != nil { //nolint:gosec // a stub provider
+	if err := os.WriteFile(filepath.Join(bin, "terraform-provider-k0rdent"), []byte("#!/bin/sh\n"), 0o700); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(filepath.Join(bin, "terraform-provider-path"), []byte("#!/bin/sh\n"), 0o700); err != nil {

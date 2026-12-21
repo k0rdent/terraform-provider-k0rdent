@@ -72,11 +72,8 @@ func (d *doctor) lookPath(name string) string {
 	return ""
 }
 
-func (d *doctor) output(executable string, args ...string) string {
-	if executable == "" {
-		return ""
-	}
-	out, _ := quiet.Run(d.env, d.repo, executable, args...)
+func (d *doctor) output(cmd *exec.Cmd) string {
+	out, _ := quiet.Run(d.env, d.repo, cmd)
 	return out
 }
 
@@ -111,9 +108,13 @@ func run(env []string, osName, repo string, out io.Writer) int {
 		}
 	}
 	d.goMin = "1.26.12"
-	if mod, err := os.ReadFile(filepath.Join(abs, "go.mod")); err == nil {
-		if m := regexp.MustCompile(`(?m)^go (\S+)`).FindSubmatch(mod); m != nil {
-			d.goMin = string(m[1])
+	if root, rootErr := os.OpenRoot(abs); rootErr == nil {
+		mod, readErr := root.ReadFile("go.mod")
+		_ = root.Close()
+		if readErr == nil {
+			if m := regexp.MustCompile(`(?m)^go (\S+)`).FindSubmatch(mod); m != nil {
+				d.goMin = string(m[1])
+			}
 		}
 	}
 
@@ -190,7 +191,8 @@ var (
 
 func (d *doctor) tierOne() {
 	if executable := d.lookPath("make"); executable != "" {
-		v := d.output(executable, "--version")
+		// #nosec G204 -- Doctor selects make from its diagnostic PATH. quiet pins the command to the absolute regular file and --version is fixed.
+		v := d.output(exec.Command(executable, "--version"))
 		d.good(firstLine(v))
 	} else {
 		d.bad("make is not on PATH")
@@ -200,7 +202,8 @@ func (d *doctor) tierOne() {
 	}
 
 	executable := d.lookPath("go")
-	v := strings.TrimPrefix(strings.TrimSpace(d.output(executable, "env", "GOVERSION")), "go")
+	// #nosec G204 -- Doctor selects Go from its diagnostic PATH. quiet pins the absolute regular file and env GOVERSION is fixed.
+	v := strings.TrimPrefix(strings.TrimSpace(d.output(exec.Command(executable, "env", "GOVERSION"))), "go")
 	switch {
 	case executable == "":
 		d.bad("go is not on PATH")
@@ -215,21 +218,24 @@ func (d *doctor) tierOne() {
 		d.good("go " + v)
 	}
 
-	cliVersion := func(name string) string {
-		v := d.output(name, "version")
-		if f := strings.Fields(firstLine(v)); len(f) > 1 {
-			return f[1]
-		}
-		return ""
+	cli, suffix := "terraform", ""
+	executable = d.lookPath(cli)
+	if executable == "" {
+		cli, suffix = "tofu", " (terraform not found; scripts fall back to this)"
+		executable = d.lookPath(cli)
 	}
-	if terraform := d.lookPath("terraform"); terraform != "" {
-		d.good("terraform " + cliVersion(terraform))
-	} else if tofu := d.lookPath("tofu"); tofu != "" {
-		d.good("tofu " + cliVersion(tofu) + " (terraform not found; scripts fall back to this)")
-	} else {
+	if executable == "" {
 		d.bad("neither terraform nor tofu is on PATH")
 		d.hint(hints["terraform"])
 		d.tier1++
+	} else {
+		// #nosec G204 -- Doctor's lookPath checks for a regular executable on its diagnostic PATH. quiet pins the path and version is fixed.
+		out := d.output(exec.Command(executable, "version"))
+		var version string
+		if fields := strings.Fields(firstLine(out)); len(fields) > 1 {
+			version = fields[1]
+		}
+		d.good(cli + " " + version + suffix)
 	}
 
 	d.checkLinter()
@@ -246,7 +252,8 @@ func (d *doctor) checkLinter() {
 		d.tier1++
 		return
 	}
-	out := d.output(executable, "version")
+	// #nosec G204 -- Doctor selects golangci-lint from its diagnostic PATH. quiet pins the absolute regular file and version is fixed.
+	out := d.output(exec.Command(executable, "version"))
 	ver, goVer := "", ""
 	if m := lintVersion.FindStringSubmatch(out); m != nil {
 		ver = m[1]
@@ -287,14 +294,14 @@ func (d *doctor) devOverride() {
 	if rc == "" {
 		return
 	}
-	raw, err := os.ReadFile(rc) //nolint:gosec // the file the user's environment names
+	raw, err := cliout.ReadSelectedFile(rc)
 	if err != nil {
 		d.bad("TF_CLI_CONFIG_FILE points at a file that is not there")
 		d.note("    " + rc)
 		d.note("")
 		d.note("Terraform treats this as a warning, ignores your dev override, and fails")
 		d.note("later with a lock-file error that does not mention it. Re-run step 1 of")
-		d.note("docs/walkthrough.md, or unset the variable.")
+		d.note("docs/guides/walkthrough.md, or unset the variable.")
 		d.tier1++
 		return
 	}
@@ -320,8 +327,8 @@ func (d *doctor) devOverride() {
 		d.note("    " + rc)
 		d.note("")
 		d.note("Terraform will use the normal registry path. For a local development build,")
-		d.note("re-run step 1 of docs/walkthrough.md, or a make live-preflight for")
-		d.note("docs/walkthrough-hardware.md.")
+		d.note("re-run step 1 of docs/guides/walkthrough.md, or a make live-preflight for")
+		d.note("docs/guides/walkthrough-hardware.md.")
 		d.tier1++
 	case !hasOverrideBinary(dir, typ):
 		d.bad("the dev override names a directory with no provider binary in it")
@@ -382,13 +389,15 @@ func (d *doctor) tierTwo() {
 
 	const kindMinCPU = 6
 	if executable := d.lookPath(toolDocker); executable != "" {
-		if _, running := quiet.Run(d.env, d.repo, executable, "version", "--format", "{{.Server.Version}}"); !running {
+		// #nosec G204 -- Doctor selects Docker from its diagnostic PATH. quiet pins the absolute regular file and supplies fixed version and format arguments.
+		if _, running := quiet.Run(d.env, d.repo, exec.Command(executable, "version", "--format", "{{.Server.Version}}")); !running {
 			d.warn("docker is installed but the daemon is not running")
 			d.hint(hints["daemon"])
 			d.tier2++
 		} else {
 			d.good("docker daemon is running")
-			out := d.output(d.lookPath(toolDocker), "info", "--format", "{{.NCPU}}")
+			// #nosec G204 -- Doctor selects Docker from its diagnostic PATH. quiet pins the absolute regular file and supplies fixed info and format arguments.
+			out := d.output(exec.Command(d.lookPath(toolDocker), "info", "--format", "{{.NCPU}}"))
 			cpus, err := strconv.Atoi(strings.TrimSpace(out))
 			switch {
 			case err != nil:

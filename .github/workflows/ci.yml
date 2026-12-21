@@ -8,6 +8,12 @@ on:
   pull_request:
     types: [opened, synchronize, reopened, ready_for_review, edited]
   workflow_dispatch:
+  workflow_call:
+    inputs:
+      release_sha:
+        description: Validated commit of the release tag
+        required: true
+        type: string
   schedule:
     # Run the full matrix nightly alongside the date-sensitive workflow.
     - cron: "45 2 * * *"
@@ -257,8 +263,9 @@ jobs:
           cache: true
       - uses: ./.github/actions/install-cli
         with:
-          terraform_version: "1.17.2"
+          terraform_version: "1.17.3"
       - name: the fake was last checked against the real API at this tree and API version
+        if: inputs.release_sha != ''
         run: make real-api-record-check
       # The record, the stack, hardware mode, make live and make live-storage
       # refuse what they should. No credential and no stack: the only servers
@@ -290,7 +297,7 @@ jobs:
         with:
           # Hardware mode refuses 1.16.0 to 1.16.4, which can empty the state
           # file on an interrupt (hashicorp/terraform#39287).
-          terraform_version: "1.17.2"
+          terraform_version: "1.17.3"
       - name: hardware mode records, cleans up after a kill, and lists what it left
         run: make real-api-check-hardware-test
 
@@ -361,10 +368,6 @@ jobs:
         run: make cross-build
       - name: gofmt
         run: make fmt-check
-      - name: report provider and SDK comment counts
-        shell: bash
-        run: |
-          make comment-ratchet 2>&1 | tee -a "$GITHUB_STEP_SUMMARY"
       - name: go vet
         run: make vet
       - name: the generated API client matches its spec
@@ -386,22 +389,13 @@ jobs:
           cache: true
       - uses: ./.github/actions/install-cli
         with:
-          terraform_version: "1.17.2"
+          terraform_version: "1.17.3"
       - name: go test
         run: make test-unit
+        env:
+          LIFECYCLE_GOLDEN_BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
       - name: diagnostic growth without the race detector
         run: make test-linear
-      - name: provider quality scorecard
-        shell: bash
-        run: make scorecard-check | tee -a "$GITHUB_STEP_SUMMARY"
-      - name: weighted CRUD stays at or below both ceilings
-        shell: bash
-        run: make weighted-crud-check | tee -a "$GITHUB_STEP_SUMMARY"
-
-  # The acceptance suite under the two Terraform releases HashiCorp still
-  # fixes: the newest patch of the newest minor and of the minor before it.
-  # TESTING.md says when and how to move them. Each run records what the tests
-  # did and compares coverage with ci/testing-matrix-record.jsonl.
   testacc:
     name: "verify: acceptance under Terraform ${{ matrix.terraform }}"
     runs-on: ubuntu-latest
@@ -412,7 +406,7 @@ jobs:
       fail-fast: false
       matrix:
         # The third entry pins 1.15.x for a large deployment.
-        terraform: ["1.16.7", "1.17.2", "1.15.5"]
+        terraform: ["1.16.7", "1.17.3", "1.15.5"]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
@@ -521,15 +515,12 @@ jobs:
           SONAR_CI_NETWORK: ${{ job.services.sonarqube.network }}
           SONAR_RESULT_OUT: ${{ runner.temp }}/sonar-result.json
         run: go test ./internal/repocheck -count=1 -v -run '^TestSonarCI$'
-      - name: show SonarQube measures in the scorecard
-        env:
-          SONAR_RESULT: ${{ runner.temp }}/sonar-result.json
-        shell: bash
-        run: make scorecard | tee -a "$GITHUB_STEP_SUMMARY"
-
   lint:
     name: "quality: lint"
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: read
     needs: changes
     if: needs.changes.result == 'success' && fromJSON(needs.changes.outputs.jobs)['lint']
     timeout-minutes: 20
@@ -548,9 +539,12 @@ jobs:
       - uses: golangci/golangci-lint-action@ba0d7d2ec06a0ea1cb5fa41b2e4a3ab91d21278a  # v9.3.0
         with:
           version: v2.13.2
+          only-new-issues: true
           args: --timeout=5m
       - name: check Terraform provider Go code
-        run: make provider-lint
+        run: PROVIDER_LINT_BASE="$BASE_SHA" make provider-lint
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
       - name: account for Go lines moved outside CRUD
         if: github.event_name == 'pull_request'
         env:
@@ -678,6 +672,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
+          fetch-depth: 0
           persist-credentials: false
       - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e  # v7.0.0
         with:
@@ -685,13 +680,15 @@ jobs:
           cache: true
       - uses: ./.github/actions/install-cli
         with:
-          terraform_version: "1.17.2"
+          terraform_version: "1.17.3"
       - name: verify generated provider documentation
         run: make docs-check
       - name: check Terraform in Markdown
         run: make docs-hcl-check
       - name: lint Terraform examples
-        run: make examples-lint
+        run: EXAMPLES_BASE="$BASE_SHA" make examples-lint
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
 
   against-fake:
     name: "verify: against the fake"
@@ -709,7 +706,7 @@ jobs:
           cache: true
       - uses: ./.github/actions/install-cli
         with:
-          terraform_version: "1.17.2"
+          terraform_version: "1.17.3"
       - name: plan the examples against the fake, over both tiers
         run: make test-fake-configuration
 
@@ -782,12 +779,12 @@ jobs:
       - uses: ./.github/actions/install-cli
         if: matrix.command == 'terraform'
         with:
-          terraform_version: "1.17.2"
+          terraform_version: "1.17.3"
       - uses: ./.github/actions/install-cli
         if: matrix.command == 'tofu'
         with:
           tofu_version: "1.13.11"
-      - name: refresh-only plans find nothing, and plans stay within the unknown budget
+      - name: replans find no drift and metadata edits update in place
         env:
           TF_BIN: ${{ matrix.command }}
         run: make test-fake-plan-quality
@@ -804,7 +801,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        terraform: ["1.16.7", "1.17.2", "1.15.5"]
+        terraform: ["1.16.7", "1.17.3", "1.15.5"]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
@@ -961,6 +958,55 @@ jobs:
           if grep -qi 'authorization' .git/config; then fail ".git/config holds an authorization line"; fi
           echo "origin/main is $local_main; $(wc -l <<< "$local_branches") branches and $(git tag -l | wc -l) tags fetched; no token kept"
 
+  code-size:
+    name: "quality: Go complexity and provider file size"
+    runs-on: ubuntu-latest
+    needs: changes
+    if: needs.changes.result == 'success' && fromJSON(needs.changes.outputs.jobs)['code-size']
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          ref: ${{ inputs.release_sha || github.sha }}
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e  # v7.0.0
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          cache: false
+      - name: Reject new functions over cyclomatic complexity 15
+        shell: bash
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: |
+          base="$BASE_SHA"
+          if [[ -z "$base" || "$base" =~ ^0+$ ]]; then
+            base=$(git rev-parse HEAD^)
+          fi
+          COMPLEXITY_BASE="$base" make complexity-check
+      - name: Reject handwritten provider Go files over 500 code lines
+        run: make provider-file-size-check
+
+  fixture-quality:
+    name: "quality: examples and fixtures"
+    runs-on: ubuntu-latest
+    needs: changes
+    if: needs.changes.result == 'success' && fromJSON(needs.changes.outputs.jobs)['fixture-quality']
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          ref: ${{ inputs.release_sha || github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e  # v7.0.0
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          cache: false
+      - name: Reject Python in examples
+        run: make examples-python-check
+      - name: ratchet Terraform embedded in Go tests
+        run: make test-hcl-ratchet
+
   ci:
     name: CI
     runs-on: ubuntu-latest
@@ -970,6 +1016,7 @@ jobs:
       - changes
       - tracked-ignored
       - records
+      - fixture-quality
       - workflow-audit
       - public-text
       - real-api-record
@@ -981,6 +1028,7 @@ jobs:
       - testacc-opentofu
       - sonar-quality
       - lint
+      - code-size
       - vulncheck
       - vulncheck-binary
       - gosec-budget

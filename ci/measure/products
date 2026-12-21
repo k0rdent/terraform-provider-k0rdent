@@ -1,0 +1,85 @@
+# Which product owns each tracked file. `make measure` reads this file
+# from the tree it measures, so every result names the method it used.
+#
+# One entry a line: <bucket> <pattern>
+# A pattern is a git glob pathspec (`**` crosses folders). The first entry
+# that matches a file wins, so specific entries come first. Every file
+# `git ls-files` lists must match an entry, or the measurement fails.
+#
+# Buckets:
+#   provider          the Terraform provider: what the provider binary links, minus the SDK
+#   sdk               the hand-written Go SDK under internal/k0rdent
+#   generated-client  code generated from the OpenAPI spec, owned by no product
+#   fake-api          the in-process fake of the k0rdent API, used by tests only
+#   docs              what a user reads: guides, registry docs, examples, README
+#   test-harness      acceptance tests and the shared helpers they run on
+#   dev-tools         repository tooling, CI, release tooling, formal models
+#   meta              licence, ownership and editor files with no code
+#
+# Test files (*_test.go) stay in the bucket of the folder they test.
+# Size measures count non-test lines only. Finding measures count what each
+# tool reports at its default settings, suppressions ignored.
+#
+# Changing an entry changes the method. See ci/measure/README.md.
+
+generated-client internal/k0rdent/**/*.gen.go
+generated-client internal/k0rdent/oapi-codegen.*.yaml
+generated-client internal/k0rdent/generate.go
+fake-api         internal/k0rdent/fake/**
+fake-api         internal/fakeserver/**
+fake-api         internal/tools/fakeapi/**
+fake-api         internal/tools/fakedrift/**
+fake-api         ci/fake-drift-accepted.json
+sdk              internal/k0rdent/**
+provider         main.go
+provider         main_test.go
+provider         internal/provider/**
+provider         internal/createrun/**
+provider         internal/tlsconfig/**
+provider         terraform-registry-manifest.json
+provider         testmatrix_enabled.go
+provider         testmatrix_disabled.go
+docs             docs/**
+docs             templates/**
+docs             examples/**
+docs             README.md
+docs             CHANGELOG.md
+docs             .changelog/**
+test-harness     internal/acceptance/**
+test-harness     internal/realapi/**
+test-harness     internal/testutil/**
+test-harness     internal/testmatrix/**
+test-harness     internal/testwait/**
+test-harness     internal/kindtarget/**
+test-harness     internal/walkthrough/**
+test-harness     internal/apiaudit/**
+test-harness     internal/openapi/**
+test-harness     ci/real-api/**
+test-harness     ci/testing-matrix-record.jsonl
+test-harness     ci/tested-resource-attributes.tsv
+test-harness     TESTING.md
+dev-tools        internal/tools/**
+dev-tools        internal/repocheck/**
+dev-tools        internal/publictext/**
+dev-tools        internal/cliout/**
+dev-tools        internal/quiet/**
+dev-tools        internal/gitread/**
+dev-tools        internal/execpath/**
+dev-tools        ci/**
+dev-tools        scripts/**
+dev-tools        formal/**
+dev-tools        .github/**
+dev-tools        Makefile
+dev-tools        go.mod
+dev-tools        go.sum
+dev-tools        .golangci.yml
+dev-tools        .goreleaser.yaml
+dev-tools        .go-release-version
+dev-tools        .gitleaks.toml
+dev-tools        .shellcheckrc
+dev-tools        RELEASE.md
+meta             LICENSE
+meta             SECURITY.md
+meta             CONTRIBUTING.md
+meta             CODE_OF_CONDUCT.md
+meta             .gitignore

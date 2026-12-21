@@ -2,108 +2,83 @@ package fakeserver
 
 import (
 	"net"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
-	"strings"
 	"testing"
 	"time"
+
+	"github.com/k0rdent/terraform-provider-k0rdent/internal/apiaudit"
 )
 
 func TestOwnerTreatsConnectionRefusalAsStopped(t *testing.T) {
-	dir := t.TempDir()
-	if err := os.WriteFile(filepath.Join(dir, "curl"), []byte("#!/bin/sh\nexit 7\n"), 0o700); err != nil {
-		t.Fatal(err)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	if status, err := Ready(server.URL, "token"); err != nil || status != http.StatusNoContent {
+		t.Fatalf("ready status = %d, error = %v", status, err)
 	}
-	t.Setenv("PATH", dir)
-	status, err := owner("GET", "http://127.0.0.1:1/_harness/ready", "token")
-	if err != nil || status != 0 {
-		t.Fatalf("owner status = %d, error = %v, want a stopped fake", status, err)
-	}
-
-	listener, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer func() { _ = listener.Close() }()
-	if _, err := Ready("http://"+listener.Addr().String(), "token"); err == nil {
-		t.Error("curl exit 7 reported a stopped fake while the direct listener was open")
+	server.Close()
+	if status, err := Ready(server.URL, "token"); err != nil || status != 0 {
+		t.Fatalf("ready status = %d, error = %v, want a stopped fake", status, err)
 	}
 }
 
-func TestReadyRejectsZeroWithoutADirectRefusal(t *testing.T) {
-	dir := t.TempDir()
-	if err := os.WriteFile(filepath.Join(dir, "curl"), []byte("#!/bin/sh\nprintf 000\n"), 0o700); err != nil {
-		t.Fatal(err)
+func TestEmptyReplyIsProvisionalOnlyForShutdown(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		conn, _, err := http.NewResponseController(w).Hijack()
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		_ = conn.Close()
+	}))
+	defer server.Close()
+	if _, err := Ready(server.URL, "token"); err == nil {
+		t.Error("empty ready reply reported a stopped fake with the listener open")
 	}
-	t.Setenv("PATH", dir)
-	if _, err := Ready("http://127.0.0.1:1", "token"); err == nil {
-		t.Error("curl output 000 reported a stopped fake without a verified refusal")
+	if status, err := Shutdown(server.URL, "token"); err != nil || status != 0 {
+		t.Fatalf("empty shutdown reply returned %d, %v, want a provisional shutdown", status, err)
 	}
 }
 
-func TestOwnerUsesOnlyLoopbackHTTPWithCurlConfigDisabled(t *testing.T) {
-	dir := t.TempDir()
-	argsFile := filepath.Join(dir, "curl-args")
-	curl := filepath.Join(dir, "curl")
-	stub := "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"$CURL_ARGS\"\nprintf '204'\n"
-	if err := os.WriteFile(curl, []byte(stub), 0o700); err != nil {
-		t.Fatal(err)
-	}
-	t.Setenv("PATH", dir)
-	t.Setenv("CURL_ARGS", argsFile)
-
+func TestOwnerUsesOnlyLoopbackHTTP(t *testing.T) {
+	t.Setenv("HTTP_PROXY", "http://127.0.0.1:1")
+	t.Setenv("NO_PROXY", "")
 	for _, rawURL := range []string{"https://127.0.0.1:8443", "http://192.0.2.1", "http://localhost:8080", "not a URL", "-o/tmp/x"} {
-		t.Run("refuse "+rawURL, func(t *testing.T) {
-			if err := os.Remove(argsFile); err != nil && !os.IsNotExist(err) {
-				t.Fatal(err)
-			}
-			status, err := owner("GET", rawURL, "token")
-			if err == nil {
-				t.Errorf("owner accepted %q", rawURL)
-			}
-			if status != 0 {
-				t.Errorf("status = %d, want a refusal before curl", status)
-			}
-			if _, err := os.Stat(argsFile); !os.IsNotExist(err) {
-				t.Errorf("curl ran for %q", rawURL)
-			}
-		})
+		if status, err := owner(http.MethodGet, rawURL, "token"); err == nil || status != 0 {
+			t.Errorf("owner accepted %q: %d, %v", rawURL, status, err)
+		}
 	}
 
-	for _, rawURL := range []string{"http://127.0.0.1:8080/_harness/ready", "http://[::1]:8080/_harness/ready"} {
-		t.Run("allow "+rawURL, func(t *testing.T) {
-			if err := os.Remove(argsFile); err != nil && !os.IsNotExist(err) {
-				t.Fatal(err)
-			}
-			if status, err := owner("GET", rawURL, "token"); err != nil || status != 204 {
-				t.Fatalf("status = %d, error = %v, want 204", status, err)
-			}
-			raw, err := os.ReadFile(argsFile)
+	for _, address := range []string{"127.0.0.1:0", "[::1]:0"} {
+		t.Run(address, func(t *testing.T) {
+			listener, err := net.Listen("tcp", address)
 			if err != nil {
-				t.Fatal(err)
+				t.Skipf("listen on %s: %v", address, err)
 			}
-			args := strings.Fields(string(raw))
-			if len(args) == 0 || args[0] != "--disable" {
-				t.Fatalf("curl args = %q, want --disable first", args)
-			}
-			foundURL, foundDirect := false, false
-			for i, arg := range args[:len(args)-1] {
-				foundURL = foundURL || arg == "--url" && args[i+1] == rawURL
-				foundDirect = foundDirect || arg == "--noproxy" && args[i+1] == "*"
-			}
-			if !foundURL {
-				t.Errorf("curl args = %q, want --url %q", args, rawURL)
-			}
-			if !foundDirect {
-				t.Error("curl did not explicitly disable proxy routing")
+			server := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == "/redirect" {
+					t.Error("client followed a redirect")
+				}
+				if r.URL.Path != "/_harness/ready" || r.Method != http.MethodGet ||
+					r.Header.Get("Authorization") != "Bearer token" || r.UserAgent() != apiaudit.HarnessUserAgent {
+					t.Errorf("unexpected owner request: %s %s, headers %v", r.Method, r.URL, r.Header)
+				}
+				http.Redirect(w, r, "/redirect", http.StatusFound)
+			}))
+			_ = server.Listener.Close()
+			server.Listener = listener
+			server.Start()
+			defer server.Close()
+			if status, err := Ready(server.URL, "token"); err != nil || status != http.StatusFound {
+				t.Fatalf("status = %d, error = %v, want 302", status, err)
 			}
 		})
 	}
 }
 
-// An owned fake ends when the process that started it does, however that
-// process ends. Closing its stdin is what the end of this process does, so a
-// fake that outlives it can't be left behind by a killed or timed-out run.
 func TestAnOwnedFakeEndsWithItsCaller(t *testing.T) {
 	t.Parallel()
 	dir := t.TempDir()

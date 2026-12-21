@@ -1,7 +1,6 @@
 package fakeserver
 
 import (
-	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -12,10 +11,11 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"strconv"
 	"strings"
 	"syscall"
 	"time"
+
+	"github.com/hashicorp/go-retryablehttp"
 
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/apiaudit"
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/testwait"
@@ -170,33 +170,37 @@ func owner(method, rawURL, token string) (int, error) {
 	if err != nil || u.Scheme != "http" || u.Host == "" || !net.ParseIP(u.Hostname()).IsLoopback() {
 		return 0, fmt.Errorf("invalid loopback HTTP URL %q", rawURL)
 	}
-	// #nosec G204 -- only loopback HTTP URLs reach curl, with the method and URL passed as separate arguments.
-	cmd := exec.Command("curl", "--disable", "--noproxy", "*", "-sS", "-X", method, "-A", apiaudit.HarnessUserAgent, "-o", "/dev/null", "-w", "%{http_code}",
-		"--connect-timeout", "1", "--max-time", "2", "-H", "@-", "--url", rawURL)
-	cmd.Stdin = strings.NewReader("Authorization: Bearer " + token + "\n")
-	out, err := cmd.Output()
+	req, err := retryablehttp.NewRequestWithContext(context.Background(), method, u.String(), nil)
 	if err != nil {
-		var exit *exec.ExitError
-		if errors.As(err, &exit) && exit.ExitCode() == 7 {
-			address := net.JoinHostPort(u.Hostname(), cmp.Or(u.Port(), "80"))
-			conn, dialErr := net.DialTimeout("tcp", address, time.Second)
-			if dialErr == nil {
-				_ = conn.Close()
-			}
-			if errors.Is(dialErr, syscall.ECONNREFUSED) {
-				return 0, nil
-			}
+		return 0, err
+	}
+	req.Header.Set("Authorization", "Bearer "+token)
+	req.Header.Set("User-Agent", apiaudit.HarnessUserAgent)
+	resp, err := ownerClient.Do(req)
+	if err != nil {
+		if errors.Is(err, syscall.ECONNREFUSED) {
+			return 0, nil
 		}
-		return 0, fmt.Errorf("curl %s %s: %w", method, rawURL, err)
+		return 0, err
 	}
-	code, err := strconv.Atoi(strings.TrimSpace(string(out)))
-	if err != nil {
-		return 0, fmt.Errorf("parse curl HTTP status %q: %w", out, err)
+	defer resp.Body.Close()
+	if _, err := io.Copy(io.Discard, resp.Body); err != nil {
+		return 0, err
 	}
-	if code == 0 {
-		return 0, errors.New("curl returned no HTTP status")
-	}
-	return code, nil
+	return resp.StatusCode, nil
+}
+
+var ownerClient = &retryablehttp.Client{
+	ErrorHandler: retryablehttp.PassthroughErrorHandler,
+	CheckRetry:   func(context.Context, *http.Response, error) (bool, error) { return false, nil },
+	HTTPClient: &http.Client{
+		Timeout: 2 * time.Second,
+		Transport: &http.Transport{
+			DialContext:       (&net.Dialer{Timeout: time.Second}).DialContext,
+			DisableKeepAlives: true,
+		},
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+	},
 }
 
 func Ready(url, token string) (int, error) {
@@ -205,8 +209,7 @@ func Ready(url, token string) (int, error) {
 
 func Shutdown(url, token string) (int, error) {
 	status, err := owner(http.MethodPost, url+"/_harness/shutdown", token)
-	var exit *exec.ExitError
-	if errors.As(err, &exit) && exit.ExitCode() == 52 {
+	if errors.Is(err, io.EOF) {
 		return 0, nil
 	}
 	return status, err

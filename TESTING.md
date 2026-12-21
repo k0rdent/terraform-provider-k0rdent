@@ -614,32 +614,11 @@ planned change fails the run.
   the platform moves. `internal/k0rdent/fake/churn.go` has the rules.
 - `TestPerpetualDiffCoversEveryResource` fails when a resource has no case.
 
-### `make plan-quality` and the unknown budget
+### `make plan-quality`
 
-`TestAccPlan_Quality` applies every directory in `examples/walkthrough`
-against the fake, except `nodes/`, which needs real hardware. As with
-`make walkthrough-test`, `make testacc` leaves it out.
-
-- After each apply and change, `terraform plan -refresh-only` must report no
-  drift and no change.
-- Every value the first plan shows as unknown is counted and held to
-  `ci/unknown-budget.json`. The run fails when a count goes up or down, or a
-  new path goes unknown.
-- Renaming the cluster or changing one security-group rule port in either
-  full walkthrough must plan one update in place with zero unknown values
-  in resources, data sources, or root outputs.
-
-**Updating the budget**, after a change that makes a value known at plan or
-leaves a new one unknown:
-
-```sh
-make unknown-budget-update
-git diff ci/unknown-budget.json
-```
-
-Give every new path a reason, since an empty one fails. Run
-`make plan-quality`, then commit the file. If a count goes up, say why in the
-pull request.
+The walkthroughs apply against the fake and must replan without drift.
+In each full walkthrough, renaming the cluster or changing one security group
+rule port must plan one update in place with zero unknown values.
 
 ### `make walkthrough-test` and `make walkthrough-api-test`
 

@@ -214,7 +214,7 @@ func TestCIAcceptanceRunsAllPinnedVersions(t *testing.T) {
 	}
 	terraform := slices.Clone(jobs["testacc"].Strategy.Matrix.Terraform)
 	slices.Sort(terraform)
-	if want := []string{"1.15.5", "1.16.7", "1.17.2"}; !slices.Equal(terraform, want) {
+	if want := []string{"1.15.5", "1.16.7", "1.17.3"}; !slices.Equal(terraform, want) {
 		t.Errorf("Terraform acceptance versions = %v, want %v", terraform, want)
 	}
 	tofu := slices.Clone(jobs["testacc-opentofu"].Strategy.Matrix.Tofu)

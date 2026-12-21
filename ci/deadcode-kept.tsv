@@ -1,9 +1,9 @@
-internal/k0rdent.WithRefreshSkew	copied from k0rdent-clients with client.go, covered by its tests
+internal/k0rdent.WithRefreshSkew	copied from the upstream Go client with client.go, covered by its tests
 internal/k0rdent.WithBearerToken	static credentials for the Go client, exercised by the SDK prototype tests
 internal/k0rdent.WithBaseHTTPClient	custom HTTP clients for the Go client, exercised by the SDK prototype tests
 internal/k0rdent.NewForSDK	opens the SDK transport with its configured request timeout
-internal/k0rdent.WithTimeout	copied from k0rdent-clients with client.go, used by internal/realapi
-internal/k0rdent.WithClientOption	copied from k0rdent-clients with client.go, covered by its tests
+internal/k0rdent.WithTimeout	copied from the upstream Go client with client.go, used by internal/realapi
+internal/k0rdent.WithClientOption	copied from the upstream Go client with client.go, covered by its tests
 internal/k0rdent.ResetDiagnosticSecrets	isolates the process-wide diagnostic secret registry between tests
 internal/k0rdent/cluster/template.NewEVPNTemplateNetwork	builds EVPN template networks for SDK callers
 internal/k0rdent/cluster/template.NewInfiniBandTemplateNetwork	builds InfiniBand template networks for SDK callers

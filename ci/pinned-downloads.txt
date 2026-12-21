@@ -38,15 +38,15 @@ terraform 1.16.7 linux_amd64 5454efcf7fc87f0c2113111b9a5c7182f0ca1c6f0f23a1e110a
 terraform 1.16.7 linux_arm64 2d6a3f1098de94f1672aaa4e6873ef91ade9eac38851d3a403e2009193208de4
 terraform 1.16.7 released 2026-10-22T09:31:21.176Z
 
-# releases.hashicorp.com's terraform_1.17.2_SHA256SUMS, read 2026-12-07,
+# releases.hashicorp.com's terraform_1.17.3_SHA256SUMS, read 2026-12-13,
 # matches Formula/terraform.rb in github.com/hashicorp/homebrew-tap at
-# 12acb275db932e1e08c71a8b9103560eb07e985a, pushed 2026-11-11T12:14:40Z by
+# 221d2a6c45598a64beb4ca6890cd35655bc8103f, pushed 2026-12-02T15:21:00Z by
 # GitHub's activity log.
-terraform 1.17.2 darwin_amd64 66b472dcc36cf770d83757ed4d002c476174842c05c68637b40a7e99519cf3e1
-terraform 1.17.2 darwin_arm64 da0c7ef278a911347862758e7573a5907365e66485c2637cf5c217c5e227992e
-terraform 1.17.2 linux_amd64 e6f16b2f0b137ee5729caa8c4e79a3bae4ee261acd198a1fcfa8584a6296605b
-terraform 1.17.2 linux_arm64 858e08c181a76b6b223e8c767a8e983922eebe2d062db949a2de66ce040c368c
-terraform 1.17.2 released 2026-11-11T11:57:56.765Z
+terraform 1.17.3 darwin_amd64 f5dc415ff9368b0856f3c97c90191bf4715f9f9cfcbd6e9c9926515cd1f9f2c4
+terraform 1.17.3 darwin_arm64 1ec818694f4905a016f34daf131ea6e8a058d1c8fb031eca3b63a19d1f22d184
+terraform 1.17.3 linux_amd64 c020da3e2b9e6ab1484119034bfe4233aa2b1669fc10e2455edded020ccd0510
+terraform 1.17.3 linux_arm64 f776c79bfd8ab9c2ddef36a2a2c27b8b44f9cd0ab56f7e6ce1e39e5884a985db
+terraform 1.17.3 released 2026-12-02T13:43:53.934Z
 
 # tofu_1.12.13_SHA256SUMS on the GitHub release, read 2026-12-07, whose
 # .gpgsig verifies against OpenTofu's key

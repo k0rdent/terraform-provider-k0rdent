@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"html"
 	"maps"
+	"os"
+	"os/exec"
 	"regexp"
 	"slices"
 	"strconv"
@@ -17,6 +19,7 @@ import (
 	"github.com/yuin/goldmark/text"
 
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/cliout"
+	"github.com/k0rdent/terraform-provider-k0rdent/internal/execpath"
 )
 
 const docsStyleFile = ".github/public-text/docs-style.tsv"
@@ -45,7 +48,12 @@ func docsStyle(args []string, out *cliout.Writer) (int, error) {
 	if len(args) != 0 && !countMode && !baseMode {
 		return 0, cantRun("use --docs-style [--counts | --base COMMIT]")
 	}
-	found, err := collectDocsStyle()
+	root, err := os.OpenRoot(".")
+	if err != nil {
+		return 0, err
+	}
+	defer root.Close()
+	found, err := collectDocsStyle(root)
 	if err != nil {
 		return 0, err
 	}
@@ -54,12 +62,10 @@ func docsStyle(args []string, out *cliout.Writer) (int, error) {
 		counts[key] = len(locations)
 	}
 	if countMode {
-		for _, key := range docsStyleKeys(counts) {
-			out.Printf("%s\t%s\t%d\n", key.path, key.rule, counts[key])
-		}
+		printDocsStyleCounts(counts, out)
 		return 0, nil
 	}
-	config, err := content(docsStyleFile, false)
+	config, err := content(root, docsStyleFile, false)
 	if err != nil {
 		return 0, err
 	}
@@ -81,7 +87,13 @@ func docsStyle(args []string, out *cliout.Writer) (int, error) {
 	return failures, nil
 }
 
-func collectDocsStyle() (map[docsStyleKey][]int, error) {
+func printDocsStyleCounts(counts map[docsStyleKey]int, out *cliout.Writer) {
+	for _, key := range docsStyleKeys(counts) {
+		out.Printf("%s\t%s\t%d\n", key.path, key.rule, counts[key])
+	}
+}
+
+func collectDocsStyle(root *os.Root) (map[docsStyleKey][]int, error) {
 	paths, err := trackedPaths([]string{"docs"}, false)
 	if err != nil {
 		return nil, err
@@ -91,7 +103,7 @@ func collectDocsStyle() (map[docsStyleKey][]int, error) {
 		if !strings.HasSuffix(path, ".md") {
 			continue
 		}
-		page, err := content(path, false)
+		page, err := content(root, path, false)
 		if err != nil {
 			return nil, err
 		}
@@ -164,18 +176,38 @@ func previousDocsStyleCounts(base string) (map[docsStyleKey]int, error) {
 	if base == strings.Repeat("0", 40) {
 		return nil, nil
 	}
-	commit, err := git("rev-parse", "--verify", "--end-of-options", base+"^{commit}")
+	if strings.ContainsAny(base, "\r\n\x00") {
+		return nil, cantRun("invalid docs style base revision")
+	}
+	stat := exec.Command("git", "cat-file", "--batch-check")
+	stat.Stdin = strings.NewReader(base + "^{commit}\n")
+	entry, err := gitOutput(stat)
 	if err != nil {
 		return nil, err
 	}
-	id := strings.TrimSpace(string(commit))
-	entry, err := git("ls-tree", id, "--", docsStyleFile)
-	if err != nil || len(entry) == 0 {
-		return nil, err
+	fields := strings.Fields(string(entry))
+	if len(fields) != 3 || fields[1] != "commit" {
+		return nil, cantRun("docs style base does not resolve to a commit")
 	}
-	raw, err := git("show", id+":"+docsStyleFile)
+	id, err := execpath.GitObjectID(fields[0])
 	if err != nil {
 		return nil, err
+	}
+
+	blob := id + ":" + docsStyleFile
+	read := exec.Command("git", "cat-file", "--batch")
+	read.Stdin = strings.NewReader(blob + "\n")
+	output, err := gitOutput(read)
+	if err != nil {
+		return nil, err
+	}
+	header, data, _ := bytes.Cut(output, []byte("\n"))
+	if string(header) == blob+" missing" {
+		return nil, nil
+	}
+	raw, ok := bytes.CutSuffix(data, []byte("\n"))
+	if !ok || !bytes.Contains(header, []byte(" blob ")) {
+		return nil, cantRun("docs style baseline is not a Git blob")
 	}
 	return parseDocsStyleCounts(raw)
 }

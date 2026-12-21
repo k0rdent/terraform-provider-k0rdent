@@ -1,0 +1,40 @@
+F	file	cyclomatic_total	named_functions	function_nodes	named_over_15	function_point_sum
+F	branches.go	43	11	11	0	43
+N	branches.go	5	ifChain	5	body
+N	branches.go	17	loops	7	body
+N	branches.go	40	switches	3	body
+N	branches.go	51	tagless	5	body
+N	branches.go	61	typeSwitch	4	body
+N	branches.go	75	selects	1	body
+N	branches.go	88	selectNoDefault	1	body
+N	branches.go	95	emptySelect	1	body
+N	branches.go	99	logic	8	body
+N	branches.go	105	jumps	5	body
+N	branches.go	123	fallthroughs	3	body
+F	closures.go	32	8	17	0	37
+N	closures.go	5	-	5	body
+N	closures.go	18	-	1	body
+N	closures.go	26	withClosure	4	body
+N	closures.go	27	-	1	body
+N	closures.go	33	-	1	body
+N	closures.go	38	-	1	body
+N	closures.go	44	nestedClosures	4	body
+N	closures.go	45	-	3	body
+N	closures.go	47	-	1	body
+N	closures.go	51	-	1	body
+N	closures.go	57	value	3	body
+N	closures.go	64	pointer	3	body
+N	closures.go	73	generic	3	body
+N	closures.go	83	init	2	body
+N	closures.go	89	_	2	body
+N	closures.go	94	trivial	1	body
+N	closures.go	102	-	1	body
+F	nobody.go	2	2	2	0	2
+N	nobody.go	8	nanotime	0	nobody
+N	nobody.go	10	usesNanotime	2	body
+F	threshold.go	48	4	5	2	58
+N	threshold.go	4	fifteen	15	body
+N	threshold.go	40	sixteen	16	body
+N	threshold.go	79	closureCarried	16	body
+N	threshold.go	95	-	10	body
+N	threshold.go	103	selectCases	1	body
