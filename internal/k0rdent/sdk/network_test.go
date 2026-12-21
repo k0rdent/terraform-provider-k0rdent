@@ -19,6 +19,48 @@ import (
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent/vpcref"
 )
 
+func TestSDKGetNetworkReportsMalformedSubnets(t *testing.T) {
+	const path = "/v1/regions/test-region/projects/test-project/networking/networks/net-99"
+	const private = "fixture-private-network-value"
+	attempts := 0
+	transport := transportFunc(func(req *http.Request) (*http.Response, error) {
+		attempts++
+		if req.Method != http.MethodGet || req.URL.Path != path {
+			t.Fatalf("sent %s %s", req.Method, req.URL.Path)
+		}
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Status:     "200 OK",
+			Header: http.Header{
+				"Content-Type":      {"application/json"},
+				"X-Kong-Request-Id": {"gateway-malformed"},
+				"X-Request-Id":      {"server-malformed"},
+			},
+			Body:    io.NopCloser(strings.NewReader(`{"id":"net-99","type":"evpn","subnets":{"private":"` + private + `"}}`)),
+			Request: req,
+		}, nil
+	})
+	client, err := sdk.New("https://example.test", k0rdent.WithTransport(transport))
+	if err != nil {
+		t.Fatal(err)
+	}
+	network, err := client.GetNetwork(t.Context(), "test-region", "test-project", "net-99")
+	failure, ok := err.(*k0rdent.APIError)
+	if attempts != 1 || !reflect.ValueOf(network).IsZero() || !ok ||
+		failure.StatusCode != http.StatusOK || failure.Status != "200 OK" ||
+		failure.Operation != "getNetwork" || failure.RequestID != "gateway-malformed" || failure.Body != nil {
+		t.Fatalf("unexpected network, attempt count %d, or API error metadata, error type %T", attempts, err)
+	}
+	cause, ok := errors.AsType[*k0rdent.ResponseDecodeError](err)
+	if !ok || cause.Kind != k0rdent.DecodeJSONType || cause.ExpectedKind != reflect.Slice || cause.Offset <= 0 {
+		t.Fatalf("unexpected decode cause, type %T", failure.Unwrap())
+	}
+	if diagnostic := err.Error(); !strings.Contains(diagnostic, "200 OK: response JSON has a type mismatch") ||
+		!strings.Contains(diagnostic, "requestId gateway-malformed") || strings.Contains(diagnostic, private) {
+		t.Error("diagnostic lost the status, decode cause, or request ID, or exposed the body")
+	}
+}
+
 func TestSDKNetworkWritesPreserveOptionalFields(t *testing.T) {
 	const networks = "/v1/regions/us-texas-1/projects/demo/networking/networks"
 	type captured struct {

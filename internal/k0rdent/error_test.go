@@ -426,6 +426,26 @@ func freshDiagnosticSecrets(t *testing.T) {
 	t.Cleanup(ResetDiagnosticSecrets)
 }
 
+func TestRedactDiagnosticTextShortSecretsMatchWholeTokens(t *testing.T) {
+	freshDiagnosticSecrets(t)
+	RegisterDiagnosticSecret("abc")
+	const text = "before abc after alphabet"
+	const want = "before [REDACTED] after alphabet"
+	if got := RedactDiagnosticText(text); got != want {
+		t.Fatalf("RedactDiagnosticText(%q) = %q, want %q", text, got, want)
+	}
+}
+
+func TestRedactDiagnosticTextShortSecretKeepsContractions(t *testing.T) {
+	freshDiagnosticSecrets(t)
+	RegisterDiagnosticSecret("t")
+	const text = "didn't won't t"
+	const want = "didn't won't [REDACTED]"
+	if got := RedactDiagnosticText(text); got != want {
+		t.Fatalf("RedactDiagnosticText(%q) = %q, want %q", text, got, want)
+	}
+}
+
 func TestRedactDiagnosticTextCanonicalForms(t *testing.T) {
 	innerBody := "inner-0123456789abcdef"
 	inner := innerBody[:8] + "\u200b" + innerBody[8:] + "\r"
@@ -607,6 +627,42 @@ func TestRedactDiagnosticTextUnescapesJSONAndNestedForms(t *testing.T) {
 	})
 }
 
+// A secret in a query string, a form body or a URL path is percent-encoded.
+func TestRedactDiagnosticTextDecodesPercentEncoding(t *testing.T) {
+	for _, tc := range []struct{ name, secret, text, want string }{
+		{name: "short secret in a form body", secret: "Zq7x9",
+			text: "body=client_secret%3DZq7x9", want: "body=client_secret%3D[REDACTED]"},
+		{name: "space and literal plus in a form body", secret: "a secret+value",
+			text: "client_secret=a+secret%2Bvalue&grant_type=refresh_token", want: "client_secret=[REDACTED]&grant_type=refresh_token"},
+		{name: "space in a form body without percent escapes", secret: "a secret value",
+			text: "client_secret=a+secret+value", want: "client_secret=[REDACTED]"},
+		{name: "space and literal plus in a nested form body", secret: "a secret+value",
+			text: "body=client_secret%3Da%2Bsecret%252Bvalue", want: "body=client_secret%3D[REDACTED]"},
+		{name: "encoded characters in a query", secret: "p@ss/w0rd+long",
+			text: `Get "https://x/v1?key=p%40ss%2Fw0rd%2Blong": EOF`, want: `Get "https://x/v1?key=[REDACTED]": EOF`},
+		{name: "lowercase hex in a path", secret: "a b/c?d#e-secret",
+			text: "path /v1/a%20b%2fc%3fd%23e-secret/x", want: "path /v1/[REDACTED]/x"},
+		{name: "encoded twice", secret: "p@ss/w0rd+long",
+			text: "next=%3Fkey%3Dp%2540ss%252Fw0rd%252Blong", want: "next=%3Fkey%3D[REDACTED]"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			freshDiagnosticSecrets(t)
+			RegisterDiagnosticSecret(tc.secret)
+			if got := RedactDiagnosticText(tc.text); got != tc.want {
+				t.Fatalf("RedactDiagnosticText(%q) = %q, want %q", tc.text, got, tc.want)
+			}
+		})
+	}
+	t.Run("percent signs that encode nothing", func(t *testing.T) {
+		freshDiagnosticSecrets(t)
+		RegisterDiagnosticSecret("abcdefgh123")
+		const text = "100% done, 50%zz off, %"
+		if got := RedactDiagnosticText(text); got != text {
+			t.Fatalf("RedactDiagnosticText(%q) = %q, want it unchanged", text, got)
+		}
+	})
+}
+
 func TestDiagnosticEscapeByteBoundaries(t *testing.T) {
 	for _, tc := range []struct {
 		text string
@@ -618,14 +674,14 @@ func TestDiagnosticEscapeByteBoundaries(t *testing.T) {
 		{text: `\xff`, want: []byte{0xff}},
 	} {
 		t.Run(tc.text, func(t *testing.T) {
-			got, size, ok := diagnosticEscape(tc.text)
+			got, size, ok := diagnosticEscape(tc.text, false)
 			if !ok || size != len(tc.text) || got != string(tc.want) {
 				t.Fatalf("diagnosticEscape(%q) = %q, %d, %t; want %q, %d, true", tc.text, got, size, ok, string(tc.want), len(tc.text))
 			}
 		})
 	}
 	for _, text := range []string{`\x0`, `\xgg`} {
-		if got, size, ok := diagnosticEscape(text); ok || got != "" || size != 0 {
+		if got, size, ok := diagnosticEscape(text, false); ok || got != "" || size != 0 {
 			t.Errorf("diagnosticEscape(%q) = %q, %d, %t; want no escape", text, got, size, ok)
 		}
 	}
@@ -1018,12 +1074,8 @@ func diagnosticPropertyProse(r *rand.Rand, prose []string) string {
 func TestRedactDiagnosticTextRejectsUnsafeShortcuts(t *testing.T) {
 	freshDiagnosticSecrets(t)
 	RegisterDiagnosticSecret("        a")
-	if got, want := RedactDiagnosticText("        a / alpha / a"), "[REDACTED] / alpha / a"; got != want {
+	if got, want := RedactDiagnosticText("        a / alpha / a"), "        [REDACTED] / alpha / [REDACTED]"; got != want {
 		t.Errorf("spaces plus one letter redacted to %q, want %q", got, want)
-	}
-	RegisterDiagnosticSecret("short7")
-	if got := RedactDiagnosticText("short7"); got != "short7" {
-		t.Errorf("short secret was redacted: %q", got)
 	}
 	RegisterDiagnosticSecret("       \n")
 	if got := RedactDiagnosticText("line one\nline two"); got != "line one\nline two" {
@@ -1038,5 +1090,20 @@ func TestRedactDiagnosticBearerRequiresAToken(t *testing.T) {
 		"Bearer abcdefghijklmno; Bearer [REDACTED]"
 	if got := RedactDiagnosticBearer(text); got != want {
 		t.Fatalf("RedactDiagnosticBearer() = %q, want %q", got, want)
+	}
+}
+
+func TestAPIErrorWithMessage(t *testing.T) {
+	const message = "response identifies the wrong scope"
+	const raw = `{"error":{"code":409,"message":"server message","reason":"CONFLICT_STATE","requestId":"scope-1"}}`
+	failure := NewAPIErrorWithMessage(response(http.StatusConflict, raw, nil), []byte(raw), "read", message)
+	if failure.Message != message || failure.Operation != "read" || failure.RequestID != "scope-1" ||
+		failure.Envelope != EnvelopeContract || failure.Reason != "CONFLICT_STATE" || string(failure.Body) != raw {
+		t.Fatalf("scoped API error lost its response metadata: %+v", *failure)
+	}
+
+	failure = NewAPIErrorWithMessage(response(http.StatusOK, raw, nil), []byte(raw), "read", message)
+	if failure.Message != message || len(failure.Body) != 0 {
+		t.Fatalf("failed validation retained a success body: %+v", *failure)
 	}
 }

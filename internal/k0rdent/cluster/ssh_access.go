@@ -21,7 +21,7 @@ var sshCredentialRoute = k0rdent.Operations["getProjectCredential"].Route()
 // when the reply omits or repeats a username, or when it names a credential
 // outside the cluster's region or project.
 //
-//nolint:revive,staticcheck // The provider's operation check matches the generated name.
+//nolint:revive,staticcheck // ST1003 The provider's operation check matches the generated name.
 func (r SSHAccessReader) ListClusterSshAccess(ctx context.Context, region, project, id string, edits ...k0rdent.RequestEditorFn) ([]k0rdent.SshUser, error) {
 	const operation = "listClusterSshAccess"
 	answer, err := behavior.Send(ctx, r.Policy, http.MethodGet, operation, func(ctx context.Context) (*http.Response, error) {
@@ -35,9 +35,7 @@ func (r SSHAccessReader) ListClusterSshAccess(ctx context.Context, region, proje
 		return nil, err
 	}
 	if problem := sshUserListProblem(users, region, project); problem != "" {
-		failure := k0rdent.NewAPIErrorForOperation(answer.HTTP, answer.Body, operation)
-		failure.Message = problem
-		return nil, failure
+		return nil, k0rdent.NewAPIErrorWithMessage(answer.HTTP, answer.Body, operation, problem)
 	}
 	return users, nil
 }

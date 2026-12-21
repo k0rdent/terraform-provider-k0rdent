@@ -95,9 +95,8 @@ func (c Client) ListSubnets(ctx context.Context, region, project, network string
 		return receipt, err
 	}
 	if receipt.Value.Subnets == nil {
-		failure := k0rdent.NewAPIErrorForOperation(receipt.Answer.HTTP, nil, operation)
-		failure.Message = "response is missing required array subnets"
-		return Receipt[Page]{Answer: receipt.Answer}, failure
+		return Receipt[Page]{Answer: receipt.Answer}, k0rdent.NewAPIErrorWithMessage(receipt.Answer.HTTP, receipt.Answer.Body, operation,
+			"response is missing required array subnets")
 	}
 	for _, row := range receipt.Value.Subnets {
 		if target.conflicts(row) {
@@ -132,10 +131,8 @@ func (s scope) check(receipt Receipt[Subnet], err error, operation string) (Rece
 }
 
 func mismatchError(answer behavior.Response, operation string) error {
-	failure := k0rdent.NewAPIError(answer.HTTP, answer.Body)
-	failure.Operation = operation
-	failure.Message = "response identifies a different subnet or parent network"
-	return &scopeError{failure}
+	return &scopeError{k0rdent.NewAPIErrorWithMessage(answer.HTTP, answer.Body, operation,
+		"response identifies a different subnet or parent network")}
 }
 
 func (s scope) conflicts(row Subnet) bool {

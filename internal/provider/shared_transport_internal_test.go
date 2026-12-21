@@ -94,7 +94,7 @@ func TestTheFallbackTransportUsesProxyEnvironment(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		proxy, err := goDefaultTransport().Proxy(req)
+		proxy, err := fallbackPlatformTransport().Proxy(req)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -108,6 +108,13 @@ func TestTheFallbackTransportUsesProxyEnvironment(t *testing.T) {
 	if out, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("isolated proxy check: %v\n%s", err, out)
 	}
+}
+
+func fallbackPlatformTransport() *http.Transport {
+	previous := http.DefaultTransport
+	defer func() { http.DefaultTransport = previous }()
+	http.DefaultTransport = struct{ http.RoundTripper }{previous}
+	return NewPlatformTransport()
 }
 
 // sameAsGoDefaults checks own carries every setting of Go's default
@@ -148,13 +155,14 @@ func sameAsGoDefaults(t *testing.T, own, shared *http.Transport) {
 // lists, in production code and tests alike, so the fix doesn't quietly come
 // undone.
 
-// The only functions allowed to name http.DefaultTransport. NewPlatformTransport
-// and the client's ownPool clone it and never send through it, and the rest
-// are the tests that check a pool is its own and matches Go's defaults.
+// The transport constructors use http.DefaultTransport to build their own pools.
+// These tests inspect or replace it to verify how those pools are built.
 var sharedTransportAllowed = map[string]bool{
 	"internal/k0rdent/client.go:ownPool":                                                                       true,
 	"internal/k0rdent/client_test.go:TestNew_SurvivesTheSharedPoolClosing":                                     true,
+	"internal/k0rdent/client_test.go:useWrappedDefaultTransport":                                               true,
 	"internal/provider/shared_transport_internal_test.go:TestTheFallbackTransportIsGoDefaults":                 true,
+	"internal/provider/shared_transport_internal_test.go:fallbackPlatformTransport":                            true,
 	"internal/provider/transport.go:NewPlatformTransport":                                                      true,
 	"internal/provider/shared_transport_internal_test.go:TestAProvidersConnectionsSurviveTheSharedPoolClosing": true,
 	"internal/provider/shared_transport_internal_test.go:TestThePlatformTransportKeepsGoDefaults":              true,
@@ -392,7 +400,7 @@ func TestTheFallbackTransportIsGoDefaults(t *testing.T) {
 	if !ok {
 		t.Skip("http.DefaultTransport is not an *http.Transport in this process")
 	}
-	sameAsGoDefaults(t, goDefaultTransport(), shared)
+	sameAsGoDefaults(t, fallbackPlatformTransport(), shared)
 }
 
 // Each way of reaching the shared pool the guard knows, spelled the ways Go

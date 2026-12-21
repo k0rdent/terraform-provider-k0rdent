@@ -55,7 +55,7 @@ func (c Catalog) GetProjectCredential(ctx context.Context, region, project, id s
 		return CredentialRecord{}, err
 	}
 	if !matchesCredential(record, region, project, id) {
-		return CredentialRecord{}, catalogError(answer, operation, "response identifies a different credential or project scope")
+		return CredentialRecord{}, k0rdent.NewAPIErrorWithMessage(answer.HTTP, answer.Body, operation, "response identifies a different credential or project scope")
 	}
 	return record, nil
 }

@@ -27,6 +27,9 @@
    "internal",
    "public"
   ],
+  "cancelBreakFixReport": [
+   "internal"
+  ],
   "cancelCluster": [
    "internal",
    "public"
@@ -59,6 +62,15 @@
    "internal",
    "public"
   ],
+  "createBreakFixCategory": [
+   "internal"
+  ],
+  "createBreakFixRepairAction": [
+   "internal"
+  ],
+  "createBreakFixReport": [
+   "internal"
+  ],
   "createCluster": [
    "internal",
    "public"
@@ -88,6 +100,9 @@
    "public"
   ],
   "createMachineType": [
+   "internal"
+  ],
+  "createMaintenanceEvent": [
    "internal"
   ],
   "createNetwork": [
@@ -381,6 +396,9 @@
    "internal",
    "public"
   ],
+  "getBreakFixReport": [
+   "internal"
+  ],
   "getCluster": [
    "internal",
    "public"
@@ -468,6 +486,9 @@
   "getMachineTypeInventoryOptions": [
    "internal"
   ],
+  "getMaintenanceEvent": [
+   "internal"
+  ],
   "getNetwork": [
    "internal",
    "public"
@@ -537,6 +558,12 @@
    "public"
   ],
   "getQuotaProfileInOrg": [
+   "internal"
+  ],
+  "getRegionBreakFixReport": [
+   "internal"
+  ],
+  "getRegionMaintenanceEvent": [
    "internal"
   ],
   "getReservation": [
@@ -654,6 +681,15 @@
    "internal",
    "public"
   ],
+  "listBreakFixCategories": [
+   "internal"
+  ],
+  "listBreakFixRepairActions": [
+   "internal"
+  ],
+  "listBreakFixReports": [
+   "internal"
+  ],
   "listClusterRuntimeEvents": [
    "internal",
    "public"
@@ -725,6 +761,9 @@
    "public"
   ],
   "listMachineTypes": [
+   "internal"
+  ],
+  "listMaintenanceEvents": [
    "internal"
   ],
   "listNetworks": [
@@ -837,6 +876,21 @@
    "internal"
   ],
   "listQuotaScopeUsage": [
+   "internal"
+  ],
+  "listRegionBreakFixCategories": [
+   "internal"
+  ],
+  "listRegionBreakFixRepairActions": [
+   "internal"
+  ],
+  "listRegionBreakFixReports": [
+   "internal"
+  ],
+  "listRegionInstances": [
+   "internal"
+  ],
+  "listRegionMaintenanceEvents": [
    "internal"
   ],
   "listRegions": [
@@ -1034,6 +1088,9 @@
   "retryHCPConfigRollout": [
    "internal"
   ],
+  "retryServerFailedTransition": [
+   "internal"
+  ],
   "revokeOrganizationInvitation": [
    "internal",
    "public"
@@ -1145,6 +1202,15 @@
    "internal",
    "public"
   ],
+  "updateBreakFixCategory": [
+   "internal"
+  ],
+  "updateBreakFixRepairAction": [
+   "internal"
+  ],
+  "updateBreakFixReport": [
+   "internal"
+  ],
   "updateCluster": [
    "internal",
    "public"
@@ -1178,6 +1244,9 @@
    "public"
   ],
   "updateMachineType": [
+   "internal"
+  ],
+  "updateMaintenanceEvent": [
    "internal"
   ],
   "updateNetwork": [
@@ -1305,6 +1374,10 @@
    "method": "POST",
    "path": "/v1/regions/global/organizations/{id}/invitations/bulk"
   },
+  "cancelBreakFixReport": {
+   "method": "POST",
+   "path": "/v1/regions/{region}/projects/{project}/compute/break-fix-reports/{id}/cancel"
+  },
   "cancelCluster": {
    "method": "POST",
    "path": "/v1/regions/{region}/projects/{project}/compute/clusters/{id}/cancel"
@@ -1341,6 +1414,18 @@
    "method": "POST",
    "path": "/v1/regions/global/iam/apikeys"
   },
+  "createBreakFixCategory": {
+   "method": "POST",
+   "path": "/v1/regions/{region}/compute/break-fix-categories"
+  },
+  "createBreakFixRepairAction": {
+   "method": "POST",
+   "path": "/v1/regions/{region}/compute/break-fix-repair-actions"
+  },
+  "createBreakFixReport": {
+   "method": "POST",
+   "path": "/v1/regions/{region}/projects/{project}/compute/break-fix-reports"
+  },
   "createCluster": {
    "method": "POST",
    "path": "/v1/regions/{region}/projects/{project}/compute/clusters"
@@ -1376,6 +1461,10 @@
   "createMachineType": {
    "method": "POST",
    "path": "/v1/regions/{region}/infrastructure/machine-types"
+  },
+  "createMaintenanceEvent": {
+   "method": "POST",
+   "path": "/v1/regions/{region}/compute/maintenance-events"
   },
   "createNetwork": {
    "method": "POST",
@@ -1717,6 +1806,10 @@
    "method": "GET",
    "path": "/v1/regions/global/iam/apikeys/{id}"
   },
+  "getBreakFixReport": {
+   "method": "GET",
+   "path": "/v1/regions/{region}/projects/{project}/compute/break-fix-reports/{id}"
+  },
   "getCluster": {
    "method": "GET",
    "path": "/v1/regions/{region}/projects/{project}/compute/clusters/{id}"
@@ -1813,6 +1906,10 @@
    "method": "POST",
    "path": "/v1/regions/{region}/infrastructure/machine-types/getInventoryOptions"
   },
+  "getMaintenanceEvent": {
+   "method": "GET",
+   "path": "/v1/regions/{region}/projects/{project}/compute/maintenance-events/{id}"
+  },
   "getNetwork": {
    "method": "GET",
    "path": "/v1/regions/{region}/projects/{project}/networking/networks/{id}"
@@ -1892,6 +1989,14 @@
   "getQuotaProfileInOrg": {
    "method": "GET",
    "path": "/v1/regions/global/organizations/{orgId}/quota-profiles/{id}"
+  },
+  "getRegionBreakFixReport": {
+   "method": "GET",
+   "path": "/v1/regions/{region}/compute/break-fix-reports/{id}"
+  },
+  "getRegionMaintenanceEvent": {
+   "method": "GET",
+   "path": "/v1/regions/{region}/compute/maintenance-events/{id}"
   },
   "getReservation": {
    "method": "GET",
@@ -2025,6 +2130,18 @@
    "method": "GET",
    "path": "/v1/regions/global/iam/apikeys"
   },
+  "listBreakFixCategories": {
+   "method": "GET",
+   "path": "/v1/regions/{region}/projects/{project}/compute/break-fix-categories"
+  },
+  "listBreakFixRepairActions": {
+   "method": "GET",
+   "path": "/v1/regions/{region}/projects/{project}/compute/break-fix-repair-actions"
+  },
+  "listBreakFixReports": {
+   "method": "GET",
+   "path": "/v1/regions/{region}/projects/{project}/compute/break-fix-reports"
+  },
   "listClusterRuntimeEvents": {
    "method": "GET",
    "path": "/v1/regions/{region}/projects/{project}/compute/clusters/{id}/runtime/events"
@@ -2104,6 +2221,10 @@
   "listMachineTypes": {
    "method": "GET",
    "path": "/v1/regions/{region}/infrastructure/machine-types"
+  },
+  "listMaintenanceEvents": {
+   "method": "GET",
+   "path": "/v1/regions/{region}/projects/{project}/compute/maintenance-events"
   },
   "listNetworks": {
    "method": "GET",
@@ -2240,6 +2361,26 @@
   "listQuotaScopeUsage": {
    "method": "GET",
    "path": "/v1/regions/global/organizations/quota-usage"
+  },
+  "listRegionBreakFixCategories": {
+   "method": "GET",
+   "path": "/v1/regions/{region}/compute/break-fix-categories"
+  },
+  "listRegionBreakFixRepairActions": {
+   "method": "GET",
+   "path": "/v1/regions/{region}/compute/break-fix-repair-actions"
+  },
+  "listRegionBreakFixReports": {
+   "method": "GET",
+   "path": "/v1/regions/{region}/compute/break-fix-reports"
+  },
+  "listRegionInstances": {
+   "method": "GET",
+   "path": "/v1/regions/{region}/compute/instances"
+  },
+  "listRegionMaintenanceEvents": {
+   "method": "GET",
+   "path": "/v1/regions/{region}/compute/maintenance-events"
   },
   "listRegions": {
    "method": "GET",
@@ -2473,6 +2614,10 @@
    "method": "POST",
    "path": "/v1/regions/{region}/compute/hcp-configs/{id}/retry-rollout"
   },
+  "retryServerFailedTransition": {
+   "method": "POST",
+   "path": "/v1/regions/{region}/infrastructure/servers/{id}/retryFailedTransition"
+  },
   "revokeOrganizationInvitation": {
    "method": "DELETE",
    "path": "/v1/regions/global/organizations/{id}/invitations/{invitationId}"
@@ -2609,6 +2754,18 @@
    "method": "PATCH",
    "path": "/v1/regions/global/iam/apikeys/{id}"
   },
+  "updateBreakFixCategory": {
+   "method": "PATCH",
+   "path": "/v1/regions/{region}/compute/break-fix-categories/{id}"
+  },
+  "updateBreakFixRepairAction": {
+   "method": "PATCH",
+   "path": "/v1/regions/{region}/compute/break-fix-repair-actions/{id}"
+  },
+  "updateBreakFixReport": {
+   "method": "PATCH",
+   "path": "/v1/regions/{region}/compute/break-fix-reports/{id}"
+  },
   "updateCluster": {
    "method": "PATCH",
    "path": "/v1/regions/{region}/projects/{project}/compute/clusters/{id}"
@@ -2648,6 +2805,10 @@
   "updateMachineType": {
    "method": "PUT",
    "path": "/v1/regions/{region}/infrastructure/machine-types/{name}"
+  },
+  "updateMaintenanceEvent": {
+   "method": "PATCH",
+   "path": "/v1/regions/{region}/compute/maintenance-events/{id}"
   },
   "updateNetwork": {
    "method": "PATCH",
@@ -2755,7 +2916,7 @@
   }
  },
  "source": {
-  "releaseTag": "v1.3.1-rc.4",
-  "sha256": "73ee8880a901305c096b5d0c35584afea279540126b48cdaa2056f4c98abdaa0"
+  "releaseTag": "v1.3.2-rc.2",
+  "sha256": "d1a11681986df2b0a35bbbf0de117429d7dc50191daad530ebaedf1512a3ecd2"
  }
 }

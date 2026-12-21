@@ -41,24 +41,15 @@ func (p Page[T]) ValidCollection(allowLegacyEmpty bool) bool {
 		p.Offset == nil && p.Limit == nil && p.Total == nil)
 }
 
-// PagingProblem describes a page that answered a different paging style than the
-// request used, or that mixed the two. An empty string means the page fits the
-// request.
+// PagingProblem rejects a continuation cursor on an offset request. On a
+// cursor walk the token controls continuation even when the reply also has
+// offset metadata.
 func (p Page[T]) PagingProblem(request Paging, includeTotal *bool) string {
 	offsetRequest := request.Offset != nil || request.Limit != nil || includeTotal != nil
-	cursorRequest := request.PageToken != nil || request.PageSize != nil
-	offsetReply := p.Offset != nil || p.Limit != nil || p.Total != nil
-	cursorReply := stringValue(p.NextToken) != ""
-	switch {
-	case offsetRequest && cursorReply:
+	if offsetRequest && stringValue(p.NextToken) != "" {
 		return "response returned a continuation cursor for an offset request"
-	case cursorRequest && offsetReply:
-		return "response returned offset metadata for a cursor request"
-	case offsetReply && cursorReply:
-		return "response mixed offset and cursor metadata"
-	default:
-		return ""
 	}
+	return ""
 }
 
 // RequiresCollection reports whether the request or the page itself promises
@@ -103,9 +94,6 @@ func CursorPageItemsWithBudget[T any](ctx context.Context, paging Paging, maxPag
 			params.PageToken = &cursor
 		}
 		page, err := fetch(ctx, params)
-		if err == nil && (page.Offset != nil || page.Limit != nil || page.Total != nil) {
-			err = errors.New("server returned offset metadata for a cursor request")
-		}
 		return page.Items, stringValue(page.NextToken), err
 	})
 }

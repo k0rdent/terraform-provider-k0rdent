@@ -51,7 +51,7 @@ type APIError struct {
 	Envelope Envelope
 
 	Code int
-	// Message is `error.message`, or the gateway envelope's `message`.
+	// Message is the server's message or a problem found while checking the response.
 	Message string
 	// Reason comes from error.reason or from an OAuth error code.
 	Reason  string
@@ -59,6 +59,13 @@ type APIError struct {
 
 	// RequestID prefers error.requestId and falls back to the headers.
 	RequestID string
+
+	// Attempt identifies the provider request that received this response.
+	Attempt RequestAttempt
+
+	// LastIncompleteAttempt records a later send of the same operation when
+	// a retry failed without a complete answer. Zero means no such send is known.
+	LastIncompleteAttempt uint64
 
 	// Header is the response header set. Refused redirects omit Location.
 	Header http.Header
@@ -95,6 +102,7 @@ func NewAPIErrorForOperation(resp *http.Response, body []byte, operation string)
 		e.StatusCode = resp.StatusCode
 		e.Status = resp.Status
 		e.Header = resp.Header
+		e.Attempt = RequestAttemptFrom(resp.Request)
 		if resp.StatusCode >= 200 && resp.StatusCode < 300 {
 			body = nil
 		}
@@ -108,6 +116,14 @@ func NewAPIErrorForOperation(resp *http.Response, body []byte, operation string)
 		e.RequestID = RequestIDFromHeader(e.Header)
 	}
 	return e
+}
+
+// NewAPIErrorWithMessage reports a client-detected response problem while keeping
+// the metadata and any body permitted by NewAPIErrorForOperation.
+func NewAPIErrorWithMessage(resp *http.Response, body []byte, operation, message string) *APIError {
+	failure := NewAPIErrorForOperation(resp, body, operation)
+	failure.Message = message
+	return failure
 }
 
 // NewRequestError wraps a failure that produced no response, such as an encode
@@ -362,8 +378,8 @@ func (e *APIError) HasReason(reason string) bool {
 	return false
 }
 
-// Error formats the status, message, reason and request ID. An error that
-// carries an underlying request failure is reported from that failure instead.
+// Error formats the status, message, reason and request ID. A request failure
+// is reported from its underlying cause.
 func (e *APIError) Error() string {
 	return e.format(true)
 }
@@ -375,7 +391,7 @@ func (e *APIError) ErrorWithoutRequestID() string {
 }
 
 func (e *APIError) format(withRequestID bool) string {
-	if e.cause != nil {
+	if _, decoding := e.cause.(*ResponseDecodeError); e.cause != nil && !decoding {
 		return e.formatCause(withRequestID)
 	}
 	var b strings.Builder
@@ -423,7 +439,7 @@ func (e *APIError) formatCause(withRequestID bool) string {
 
 var (
 	diagnosticSecretsMu sync.RWMutex
-	diagnosticSecrets   = map[string]struct{}{}
+	diagnosticSecrets   = map[string]int{}
 )
 
 var diagnosticBearerValue = regexp.MustCompile(`(?i)bearer\s+[A-Za-z0-9._~+/-]{16,}`)
@@ -431,23 +447,34 @@ var diagnosticBearerValue = regexp.MustCompile(`(?i)bearer\s+[A-Za-z0-9._~+/-]{1
 // ResetDiagnosticSecrets clears the credentials used to redact diagnostic text.
 func ResetDiagnosticSecrets() {
 	diagnosticSecretsMu.Lock()
-	diagnosticSecrets = map[string]struct{}{}
+	diagnosticSecrets = map[string]int{}
 	diagnosticSecretsMu.Unlock()
 }
 
 // RegisterDiagnosticSecret remembers a credential and the forms an error can
 // carry after an HTTP header or an inner diagnostic helper has normalized it.
 func RegisterDiagnosticSecret(secret string) {
-	if !usableDiagnosticSecret(secret) {
+	if strings.TrimSpace(secret) == "" {
 		return
 	}
 	diagnosticSecretsMu.Lock()
-	diagnosticSecrets[secret] = struct{}{}
+	diagnosticSecrets[secret]++
+	diagnosticSecretsMu.Unlock()
+}
+
+// UnregisterDiagnosticSecret releases one registration while preserving any others.
+func UnregisterDiagnosticSecret(secret string) {
+	diagnosticSecretsMu.Lock()
+	if diagnosticSecrets[secret] <= 1 {
+		delete(diagnosticSecrets, secret)
+	} else {
+		diagnosticSecrets[secret]--
+	}
 	diagnosticSecretsMu.Unlock()
 }
 
 func usableDiagnosticSecret(secret string) bool {
-	return utf8.RuneCountInString(secret) >= 8 && strings.TrimSpace(secret) != ""
+	return strings.TrimSpace(secret) != ""
 }
 
 type diagnosticRange struct {
@@ -486,10 +513,14 @@ func RedactDiagnosticText(text string) string {
 	scratch := newNormalizedDiagnostic(len(text))
 	for depth := 0; ; depth++ {
 		ranges = appendDiagnosticLayerMatches(ranges, layer, values, forms, &scratch)
-		if depth == maxDiagnosticUnescapeLayers || !strings.Contains(layer.text, `\`) {
+		if depth == maxDiagnosticUnescapeLayers {
 			break
 		}
-		unescapeDiagnosticLayer(layer, &scratch)
+		ranges = appendDiagnosticFormMatches(ranges, layer, values, forms, &scratch)
+		if !strings.ContainsAny(layer.text, `\%`) {
+			break
+		}
+		unescapeDiagnosticLayer(layer, &scratch, false)
 		if scratch.text == layer.text {
 			break
 		}
@@ -497,6 +528,18 @@ func RedactDiagnosticText(text string) string {
 	}
 	text = replaceDiagnosticRanges(text, ranges)
 	return RedactDiagnosticBearer(text)
+}
+
+// appendDiagnosticFormMatches tries form decoding alongside ordinary escapes.
+func appendDiagnosticFormMatches(ranges []diagnosticRange, layer normalizedDiagnostic,
+	values []string, forms map[string][2]string, scratch *normalizedDiagnostic,
+) []diagnosticRange {
+	if !strings.Contains(layer.text, "+") {
+		return ranges
+	}
+	form := newNormalizedDiagnostic(len(layer.text))
+	unescapeDiagnosticLayer(layer, &form, true)
+	return appendDiagnosticLayerMatches(ranges, form, values, forms, scratch)
 }
 
 func appendDiagnosticLayerMatches(ranges []diagnosticRange, layer normalizedDiagnostic,
@@ -507,9 +550,7 @@ func appendDiagnosticLayerMatches(ranges []diagnosticRange, layer normalizedDiag
 		normalized := *scratch
 		for _, secret := range values {
 			canonical := forms[secret][removeWhitespaceControls]
-			if usableDiagnosticSecret(canonical) {
-				ranges = appendDiagnosticMatches(ranges, normalized.text, canonical, normalized.originalRange)
-			}
+			ranges = appendDiagnosticMatches(ranges, normalized.text, canonical, normalized.originalRange)
 		}
 	}
 	return ranges
@@ -518,6 +559,10 @@ func appendDiagnosticLayerMatches(ranges []diagnosticRange, layer normalizedDiag
 func appendDiagnosticMatches(ranges []diagnosticRange, text, secret string,
 	original func(int, int) diagnosticRange,
 ) []diagnosticRange {
+	if secret == "" {
+		return ranges
+	}
+	wholeToken := utf8.RuneCountInString(secret) < 8
 	for offset := 0; offset <= len(text)-len(secret); {
 		found := strings.Index(text[offset:], secret)
 		if found < 0 {
@@ -525,14 +570,49 @@ func appendDiagnosticMatches(ranges []diagnosticRange, text, secret string,
 		}
 		start := offset + found
 		end := start + len(secret)
-		if original != nil {
-			ranges = append(ranges, original(start, end))
-		} else {
-			ranges = append(ranges, diagnosticRange{start: start, end: end})
+		if !wholeToken || diagnosticTokenBoundaries(text, start, end) {
+			if original != nil {
+				ranges = append(ranges, original(start, end))
+			} else {
+				ranges = append(ranges, diagnosticRange{start: start, end: end})
+			}
 		}
 		offset = start + 1
 	}
 	return ranges
+}
+
+func diagnosticTokenBoundaries(text string, start, end int) bool {
+	if start > 0 {
+		r, size := utf8.DecodeLastRuneInString(text[:start])
+		if diagnosticWordRune(r) || diagnosticIntrawordApostrophe(text, start-size) {
+			return false
+		}
+	}
+	if end < len(text) {
+		r, _ := utf8.DecodeRuneInString(text[end:])
+		if diagnosticWordRune(r) || diagnosticIntrawordApostrophe(text, end) {
+			return false
+		}
+	}
+	return true
+}
+
+func diagnosticWordRune(r rune) bool {
+	return unicode.IsLetter(r) || unicode.IsDigit(r)
+}
+
+func diagnosticIntrawordApostrophe(text string, offset int) bool {
+	if offset < 0 || offset >= len(text) {
+		return false
+	}
+	r, size := utf8.DecodeRuneInString(text[offset:])
+	if r != '\'' && r != '’' || offset == 0 || offset+size == len(text) {
+		return false
+	}
+	before, _ := utf8.DecodeLastRuneInString(text[:offset])
+	after, _ := utf8.DecodeRuneInString(text[offset+size:])
+	return diagnosticWordRune(before) && diagnosticWordRune(after)
 }
 
 func replaceDiagnosticRanges(text string, ranges []diagnosticRange) string {
@@ -642,16 +722,16 @@ func normalizeDiagnosticTextInto(text string, removeWhitespaceControls bool, out
 	out.text = out.builder.String()
 }
 
-func unescapeDiagnosticLayer(layer normalizedDiagnostic, out *normalizedDiagnostic) {
-	unescapeDiagnosticInto(layer.text, out)
+func unescapeDiagnosticLayer(layer normalizedDiagnostic, out *normalizedDiagnostic, form bool) {
+	unescapeDiagnosticInto(layer.text, out, form)
 	composeDiagnosticMapping(layer, out)
 }
 
-func unescapeDiagnosticInto(text string, out *normalizedDiagnostic) {
+func unescapeDiagnosticInto(text string, out *normalizedDiagnostic, form bool) {
 	out.reset(len(text))
 	for offset := 0; offset < len(text); {
 		start := offset
-		if token, size, ok := diagnosticEscape(text[offset:]); ok {
+		if token, size, ok := diagnosticEscape(text[offset:], form); ok {
 			offset += size
 			appendDiagnosticBytes(out.builder, &out.starts, &out.ends, token, start, offset)
 			continue
@@ -663,7 +743,14 @@ func unescapeDiagnosticInto(text string, out *normalizedDiagnostic) {
 	out.text = out.builder.String()
 }
 
-func diagnosticEscape(text string) (string, int, bool) {
+// diagnosticEscape decodes a backslash escape, a percent-encoded byte, or a form space.
+func diagnosticEscape(text string, form bool) (string, int, bool) {
+	switch {
+	case form && strings.HasPrefix(text, "+"):
+		return " ", 1, true
+	case len(text) >= 3 && text[0] == '%':
+		return diagnosticHexByte(text[1:3], 3)
+	}
 	if len(text) < 2 || text[0] != '\\' {
 		return "", 0, false
 	}
@@ -677,17 +764,21 @@ func diagnosticEscape(text string) (string, int, bool) {
 		if len(text) < 4 {
 			return "", 0, false
 		}
-		value, err := strconv.ParseUint(text[2:4], 16, 8)
-		if err != nil {
-			return "", 0, false
-		}
-		return string([]byte{byte(value)}), 4, true
+		return diagnosticHexByte(text[2:4], 4)
 	}
 	r, _, tail, err := strconv.UnquoteChar(text, '"')
 	if err != nil {
 		return "", 0, false
 	}
 	return string(r), len(text) - len(tail), true
+}
+
+func diagnosticHexByte(hex string, size int) (string, int, bool) {
+	value, err := strconv.ParseUint(hex, 16, 8)
+	if err != nil {
+		return "", 0, false
+	}
+	return string([]byte{byte(value)}), size, true
 }
 
 func diagnosticSurrogatePair(text string) (string, bool) {

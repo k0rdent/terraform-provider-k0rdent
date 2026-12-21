@@ -31,7 +31,7 @@ type ReadOptions struct {
 }
 
 // GetVPC rejects a conflicting name or scope. A caller confirming a prior
-// write can also require the same UID and a complete binding.
+// write can also require the same UID and an explicitly reported binding.
 func (c BindingClient) GetVPC(ctx context.Context, region, project, id string, options ReadOptions, edits ...k0rdent.RequestEditorFn) (*k0rdent.VPC, behavior.Response, error) {
 	const operation = "getVPC"
 	answer, err := behavior.Exchange(ctx, c.Policy, http.MethodGet, operation, func(ctx context.Context) (*http.Response, error) {
@@ -51,6 +51,7 @@ func (c BindingClient) GetVPC(ctx context.Context, region, project, id string, o
 	if err != nil {
 		return nil, behavior.Response{}, err
 	}
+	observed.SecurityGroups = bindingGroups(observed.SecurityGroups)
 	return &observed, answer, nil
 }
 
@@ -113,8 +114,8 @@ func (w *BindingWatch) SetVPCSecurityGroups(ctx context.Context, groups []string
 }
 
 // ListVPCs reads a scoped page and discards it if the collection or an entry
-// is invalid. Require groups when the caller relies on complete bindings.
-func (c BindingClient) ListVPCs(ctx context.Context, region, project string, params *k0rdent.ListVPCsParams, requireGroups bool, edits ...k0rdent.RequestEditorFn) (k0rdent.VPCPage, error) {
+// is invalid. An omitted or null binding is an empty group list.
+func (c BindingClient) ListVPCs(ctx context.Context, region, project string, params *k0rdent.ListVPCsParams, requireCollection bool, edits ...k0rdent.RequestEditorFn) (k0rdent.VPCPage, error) {
 	const operation = "listVPCs"
 	answer, err := behavior.Send(ctx, c.Policy, http.MethodGet, operation, func(ctx context.Context) (*http.Response, error) {
 		return c.Wire.ListVPCs(ctx, region, project, params, edits...)
@@ -126,18 +127,15 @@ func (c BindingClient) ListVPCs(ctx context.Context, region, project string, par
 	if err != nil {
 		return k0rdent.VPCPage{}, err
 	}
-	if problem := vpcPageProblem(page, params, requireGroups); problem != "" {
-		return k0rdent.VPCPage{}, vpcResponseError(answer, operation, problem)
+	if problem := vpcPageProblem(page, params, requireCollection); problem != "" {
+		return k0rdent.VPCPage{}, k0rdent.NewAPIErrorWithMessage(answer.HTTP, answer.Body, operation, problem)
 	}
-	for _, observed := range page.Vpcs {
-		if err := checkVPCIdentity(observed, answer, operation, region, project, observed.Id); err != nil {
+	for i := range page.Vpcs {
+		observed := &page.Vpcs[i]
+		if err := checkVPCIdentity(*observed, answer, operation, region, project, observed.Id); err != nil {
 			return k0rdent.VPCPage{}, err
 		}
-		if requireGroups {
-			if err := requireBindingGroups(observed.SecurityGroups, answer, operation); err != nil {
-				return k0rdent.VPCPage{}, err
-			}
-		}
+		observed.SecurityGroups = bindingGroups(observed.SecurityGroups)
 	}
 	return page, nil
 }
@@ -152,11 +150,11 @@ type CatalogLimits struct {
 // whole catalog under CatalogLimits.
 type CatalogReader func(context.Context, *k0rdent.ListVPCsParams) (k0rdent.VPCPage, error)
 
-// Catalog returns a reader bound to a region and project. With requireGroups
-// every page must carry complete bindings.
-func (c BindingClient) Catalog(region, project string, requireGroups bool, edits ...k0rdent.RequestEditorFn) CatalogReader {
+// Catalog returns a reader bound to a region and project. With requireCollection
+// every page must carry a VPC array.
+func (c BindingClient) Catalog(region, project string, requireCollection bool, edits ...k0rdent.RequestEditorFn) CatalogReader {
 	return func(ctx context.Context, params *k0rdent.ListVPCsParams) (k0rdent.VPCPage, error) {
-		return c.ListVPCs(ctx, region, project, params, requireGroups, edits...)
+		return c.ListVPCs(ctx, region, project, params, requireCollection, edits...)
 	}
 }
 
@@ -250,7 +248,7 @@ func (read CatalogReader) collect(ctx context.Context, params k0rdent.ListVPCsPa
 		})
 }
 
-func vpcPageProblem(page k0rdent.VPCPage, params *k0rdent.ListVPCsParams, requireGroups bool) string {
+func vpcPageProblem(page k0rdent.VPCPage, params *k0rdent.ListVPCsParams, requireCollection bool) string {
 	if params == nil {
 		params = &k0rdent.ListVPCsParams{}
 	}
@@ -259,7 +257,7 @@ func vpcPageProblem(page k0rdent.VPCPage, params *k0rdent.ListVPCsParams, requir
 	if problem := paging.PagingProblem(request, params.IncludeTotal); problem != "" {
 		return problem
 	}
-	if page.Vpcs == nil && (requireGroups || paging.RequiresCollection(request)) {
+	if page.Vpcs == nil && (requireCollection || paging.RequiresCollection(request)) {
 		return "response is missing required array vpcs"
 	}
 	return ""
@@ -280,32 +278,26 @@ func checkVPCRead(observed k0rdent.VPC, answer behavior.Response, region, projec
 
 func checkVPCIdentity(observed k0rdent.VPC, answer behavior.Response, operation, region, project, id string) error {
 	if conflictingField(observed.Region, region) || conflictingField(observed.ProjectId, project) {
-		return vpcResponseError(answer, operation, "response identifies a VPC in another region or project")
+		return k0rdent.NewAPIErrorWithMessage(answer.HTTP, answer.Body, operation, "response identifies a VPC in another region or project")
 	}
 	if observed.SelfLink != nil {
 		if link, recognized := vpcref.ParseReference(*observed.SelfLink); recognized {
 			if link.Region != region || link.Project != project {
-				return vpcResponseError(answer, operation, "response identifies a VPC in another region or project")
+				return k0rdent.NewAPIErrorWithMessage(answer.HTTP, answer.Body, operation, "response identifies a VPC in another region or project")
 			}
 			if id != "" && link.ID != id {
-				return vpcResponseError(answer, operation, "response identifies a different VPC")
+				return k0rdent.NewAPIErrorWithMessage(answer.HTTP, answer.Body, operation, "response identifies a different VPC")
 			}
 		}
 	}
 	if id != "" && observed.Id != "" && observed.Id != id {
-		return vpcResponseError(answer, operation, "response identifies a different VPC")
+		return k0rdent.NewAPIErrorWithMessage(answer.HTTP, answer.Body, operation, "response identifies a different VPC")
 	}
 	return nil
 }
 
 func conflictingField(value *string, expected string) bool {
 	return value != nil && *value != "" && *value != expected
-}
-
-func vpcResponseError(answer behavior.Response, operation, message string) *k0rdent.APIError {
-	failure := k0rdent.NewAPIErrorForOperation(answer.HTTP, answer.Body, operation)
-	failure.Message = message
-	return failure
 }
 
 // BindingWrite can report acceptance even when the receipt can't be decoded.
@@ -319,6 +311,7 @@ type BindingWrite struct {
 	ReceiptUID *uuid.UUID
 	// ReceiptConflict means the accepted reply contradicts the requested VPC or binding.
 	ReceiptConflict error
+	omittedGroups   bool
 }
 
 // SetVPCSecurityGroups sends one binding replacement in the supplied order.
@@ -352,13 +345,17 @@ func (c BindingClient) SetVPCSecurityGroups(ctx context.Context, region, project
 		return result, answer, err
 	}
 	result.UID = observed.Uid
-	if err := requireBindingGroups(observed.SecurityGroups, answer, operation); err != nil {
-		return result, answer, err
+	if len(groups) > 0 {
+		if err := requireBindingGroups(observed.SecurityGroups, answer, operation); err != nil {
+			return result, answer, err
+		}
+		if !slices.Equal(observed.SecurityGroups, groups) {
+			result.ReceiptConflict = k0rdent.NewAPIErrorWithMessage(answer.HTTP, answer.Body, operation, "response did not echo the requested security groups in order")
+			return result, answer, result.ReceiptConflict
+		}
 	}
-	if len(groups) > 0 && !slices.Equal(observed.SecurityGroups, groups) {
-		result.ReceiptConflict = vpcResponseError(answer, operation, "response did not echo the requested security groups in order")
-		return result, answer, result.ReceiptConflict
-	}
+	result.omittedGroups = observed.SecurityGroups == nil
+	observed.SecurityGroups = bindingGroups(observed.SecurityGroups)
 	result.Receipt = observed
 	return result, answer, nil
 }
@@ -389,13 +386,13 @@ func (w *BindingWatch) Reader(requireGroups bool) func(context.Context) (*Bindin
 
 // SnapshotReader keeps the checked binding even if the default group lookup fails.
 func (w *BindingWatch) SnapshotReader(mode BindingMode) func(context.Context) (*BindingSnapshot, behavior.Response, error) {
-	read := w.Reader(true)
+	read := w.Reader(false)
 	return func(ctx context.Context) (*BindingSnapshot, behavior.Response, error) {
 		observed, answer, err := read(ctx)
 		if observed == nil || err != nil {
 			return nil, answer, err
 		}
-		return new(w.describeBinding(ctx, *observed, mode)), answer, nil
+		return new(w.DescribeBinding(ctx, *observed, mode)), answer, nil
 	}
 }
 
@@ -434,6 +431,11 @@ func bindingResult(observed *k0rdent.VPC, answer behavior.Response, err error) (
 	return new(ObserveBinding(*observed)), answer, nil
 }
 
-// Groups returns the security groups in the accepted receipt, which is empty
-// when the receipt could not be decoded.
-func (w BindingWrite) Groups() []string { return w.Receipt.SecurityGroups }
+// Groups returns the group list reported by the accepted receipt. An
+// unconfirmed list stays nil so an earlier binding cannot claim ownership.
+func (w BindingWrite) Groups() []string {
+	if w.omittedGroups {
+		return nil
+	}
+	return w.Receipt.SecurityGroups
+}

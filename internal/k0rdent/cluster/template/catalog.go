@@ -72,6 +72,12 @@ func optionalText(value *string) string {
 // region.
 func (c Reader) ListClusterTypes(ctx context.Context, region string, params *k0rdent.ListClusterTypesParams, edits ...k0rdent.RequestEditorFn) (k0rdent.ClusterTypePage, error) {
 	const operation = "listClusterTypes"
+	// Older servers use includeDeprecated. Keep sending it when callers set it.
+	if params != nil && params.IncludeUnavailable == nil && params.IncludeDeprecated != nil && *params.IncludeDeprecated {
+		query := *params
+		query.IncludeUnavailable = new(true)
+		params = &query
+	}
 	answer, err := behavior.Send(ctx, c.Policy, http.MethodGet, operation, func(ctx context.Context) (*http.Response, error) {
 		return c.Wire.ListClusterTypes(ctx, region, params, edits...)
 	})
@@ -83,9 +89,7 @@ func (c Reader) ListClusterTypes(ctx context.Context, region string, params *k0r
 		return k0rdent.ClusterTypePage{}, err
 	}
 	if problem := clusterTypePageProblem(page, region); problem != "" {
-		failure := k0rdent.NewAPIErrorForOperation(answer.HTTP, answer.Body, operation)
-		failure.Message = problem
-		return k0rdent.ClusterTypePage{}, failure
+		return k0rdent.ClusterTypePage{}, k0rdent.NewAPIErrorWithMessage(answer.HTTP, answer.Body, operation, problem)
 	}
 	return page, nil
 }
@@ -122,9 +126,7 @@ func (c Reader) ListClusterTypeVersions(ctx context.Context, region, id string, 
 		return k0rdent.ClusterTypeVersionPage{}, err
 	}
 	if problem := versionPageProblem(page, params); problem != "" {
-		failure := k0rdent.NewAPIErrorForOperation(answer.HTTP, answer.Body, operation)
-		failure.Message = problem
-		return k0rdent.ClusterTypeVersionPage{}, failure
+		return k0rdent.ClusterTypeVersionPage{}, k0rdent.NewAPIErrorWithMessage(answer.HTTP, answer.Body, operation, problem)
 	}
 	return page, nil
 }

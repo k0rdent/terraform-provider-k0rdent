@@ -38,6 +38,35 @@ func TestDefaultGroupLookupHonorsMaxIntPageBudget(t *testing.T) {
 	}
 }
 
+func TestDefaultGroupLookupRefusesIncompleteCatalog(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch req.URL.Query().Get("offset") {
+		case "0":
+			_, _ = fmt.Fprint(w, `{"securityGroups":[{"id":"unrelated"}],"offset":0,"limit":1,"totalCount":2}`)
+		case "1":
+			_, _ = fmt.Fprint(w, `{"securityGroups":[],"offset":1,"limit":1}`)
+		default:
+			t.Errorf("unexpected page query: %s", req.URL.RawQuery)
+			w.WriteHeader(http.StatusBadRequest)
+		}
+	}))
+	defer server.Close()
+	wire, err := k0rdent.NewClient(server.URL, k0rdent.WithHTTPClient(server.Client()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	uid := uuid.MustParse("00000000-0000-4000-8000-000000000001")
+	found, err := (vpc.DefaultGroupReader{Wire: wire}).Find(t.Context(), "west", "example", &uid, new(1), 2)
+	var failure *k0rdent.APIError
+	if found || !errors.As(err, &failure) || failure.Operation != "listSecurityGroups" || failure.StatusCode != 0 {
+		t.Fatalf("lookup = %v, %v, want a listSecurityGroups request error", found, err)
+	}
+	if cause := errors.Unwrap(failure); cause == nil || cause.Error() != "empty page before the reported total" {
+		t.Fatalf("request error cause = %v, want an incomplete catalog error", cause)
+	}
+}
+
 func TestBindingWatchFindsTheDefaultGroupForItsObservedVPC(t *testing.T) {
 	const scope = "/v1/regions/west/projects/example/networking"
 	const owned = "00000000-0000-4000-8000-000000000001"

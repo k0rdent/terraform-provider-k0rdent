@@ -219,13 +219,13 @@ func TestInstanceRepliesCheckReportedIdentity(t *testing.T) {
 	}
 }
 
-func TestInstancePageRejectsMismatchedPagingMetadata(t *testing.T) {
+func TestInstancePagePagingMetadata(t *testing.T) {
 	for _, test := range []struct {
 		name, body, problem string
 		params              *k0rdent.ListInstancesParams
 	}{
-		{"mixed metadata", `{"instances":[{}],"offset":0,"nextPageToken":"more"}`, "mixed offset and cursor metadata", nil},
-		{"explicit cursor", `{"instances":[{}],"totalCount":1}`, "offset metadata", &k0rdent.ListInstancesParams{PageSize: new(1)}},
+		{"mixed metadata", `{"instances":[{}],"offset":0,"nextPageToken":"more"}`, "", nil},
+		{"explicit cursor", `{"instances":[{}],"totalCount":1}`, "", &k0rdent.ListInstancesParams{PageSize: new(1)}},
 		{"offset", `{"instances":[{}],"nextPageToken":"more"}`, "continuation cursor", &k0rdent.ListInstancesParams{IncludeTotal: new(false)}},
 	} {
 		t.Run(test.name, func(t *testing.T) {
@@ -238,6 +238,12 @@ func TestInstancePageRejectsMismatchedPagingMetadata(t *testing.T) {
 				t.Fatal(err)
 			}
 			page, err := client.ListInstances(t.Context(), "west", "demo", test.params)
+			if test.problem == "" {
+				if err != nil || len(page.Instances) != 1 {
+					t.Fatalf("cursor page returned %+v, %v", page, err)
+				}
+				return
+			}
 			failure, ok := errors.AsType[*k0rdent.APIError](err)
 			if !ok || failure.Operation != "listInstances" || failure.StatusCode != http.StatusOK || failure.RequestID != "instance-page" ||
 				!strings.Contains(failure.Message, test.problem) || page.Instances != nil || page.NextPageToken != nil || page.Offset != nil || page.TotalCount != nil {
@@ -251,5 +257,38 @@ func assertEmptyInstanceReply(t *testing.T, got sdk.Instance) {
 	t.Helper()
 	if got.Id != nil || got.SelfLink != nil || got.State != nil || got.HealthState() != nil {
 		t.Errorf("rejected reply returned an observation: %+v", got)
+	}
+}
+
+func TestAllInstancesIgnoresOffsetMetadataOnCursorPages(t *testing.T) {
+	var cursors []string
+	client, err := sdk.New("https://example.test", k0rdent.WithTransport(transportFunc(func(req *http.Request) (*http.Response, error) {
+		cursor := req.URL.Query().Get("pageToken")
+		cursors = append(cursors, cursor)
+		switch cursor {
+		case "":
+			return sdkJSONReply(http.StatusOK, `{"instances":[{"hostname":"first"}],"nextPageToken":"next","offset":30,"limit":1,"totalCount":90}`), nil
+		case "next":
+			return sdkJSONReply(http.StatusOK, `{"instances":[{"hostname":"last"}],"offset":0,"limit":1,"totalCount":90}`), nil
+		default:
+			t.Fatalf("unexpected cursor %q", cursor)
+			return nil, nil
+		}
+	})))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var hosts []string
+	for instance, err := range client.AllInstances(t.Context(), "west", "demo", nil) {
+		if err != nil {
+			t.Fatal(err)
+		}
+		if instance.Hostname == nil {
+			t.Fatal("missing hostname")
+		}
+		hosts = append(hosts, *instance.Hostname)
+	}
+	if !slices.Equal(cursors, []string{"", "next"}) || !slices.Equal(hosts, []string{"first", "last"}) {
+		t.Fatalf("cursors %v yielded %v", cursors, hosts)
 	}
 }

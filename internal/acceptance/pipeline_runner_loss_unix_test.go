@@ -8,14 +8,11 @@ import (
 	"errors"
 	"net/http"
 	"os/exec"
-	"strconv"
-	"strings"
 	"sync"
 	"syscall"
 	"testing"
 	"time"
 
-	"github.com/k0rdent/terraform-provider-k0rdent/internal/provider"
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/testwait"
 )
 
@@ -152,31 +149,6 @@ func (c *cliRun) signalAfterCoreFirst(accepted <-chan struct{}, signal func(*exe
 	}
 }
 
-// pipelineProviderChildren identifies the provider Terraform launched as its
-// direct child. Capturing its PID before killing the group lets the test prove
-// that killing the runner took the installed provider down too.
-func pipelineProviderChildren(runnerPID int) ([]int, error) {
-	out, err := exec.Command("ps", "-eo", "pid=,ppid=,args=").Output()
-	if err != nil {
-		return nil, err
-	}
-	var pids []int
-	for _, line := range strings.Split(string(out), "\n") {
-		fields := strings.Fields(line)
-		if len(fields) < 3 {
-			continue
-		}
-		pid, pidErr := strconv.Atoi(fields[0])
-		ppid, ppidErr := strconv.Atoi(fields[1])
-		command := strings.Join(fields[2:], " ")
-		if pidErr == nil && ppidErr == nil && ppid == runnerPID &&
-			strings.Contains(command, "terraform-provider-"+provider.ProviderTypeName+"_") {
-			pids = append(pids, pid)
-		}
-	}
-	return pids, nil
-}
-
 func requireProcessGone(t *testing.T, pid int, role string) {
 	t.Helper()
 	if !testwait.Within(t.Context(), 5*time.Second, 10*time.Millisecond, func() bool {
@@ -201,11 +173,8 @@ func pipelineProcessRunning(pid int) (bool, error) {
 	}
 	// An orphaned provider can remain as a zombie until the init process reaps
 	// it. It is already dead and cannot receive the held response.
-	stat, psErr := exec.Command("ps", "-p", strconv.Itoa(pid), "-o", "stat=").Output()
-	if psErr == nil && strings.HasPrefix(strings.TrimSpace(string(stat)), "Z") {
-		return false, nil
-	}
-	return true, nil
+	zombie, err := acceptanceProcessZombie(pid)
+	return !zombie, err
 }
 
 func (p *pipelineRun) requireSingleLiveCluster(uid string) {

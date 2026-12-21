@@ -31,7 +31,7 @@ type SnapshotRef struct {
 func (c Reader) GetClusterType(ctx context.Context, region, id string, edits ...k0rdent.RequestEditorFn) (*ClusterType, behavior.Response, error) {
 	scope := snapshotScope{region: region, id: id}
 	return c.readTemplate(ctx, "getClusterType", scope, func(ctx context.Context) (*http.Response, error) {
-		return c.Wire.GetClusterType(ctx, region, id, edits...)
+		return c.Wire.GetClusterType(ctx, region, id, nil, edits...)
 	})
 }
 
@@ -74,9 +74,7 @@ func (c Reader) readTemplate(ctx context.Context, operation string, scope snapsh
 		return nil, answer, err
 	}
 	if problem := scope.problem(value); problem != "" {
-		failure := k0rdent.NewAPIErrorForOperation(answer.HTTP, answer.Body, operation)
-		failure.Message = problem
-		return nil, behavior.Response{}, failure
+		return nil, behavior.Response{}, k0rdent.NewAPIErrorWithMessage(answer.HTTP, answer.Body, operation, problem)
 	}
 	return &value, answer, nil
 }

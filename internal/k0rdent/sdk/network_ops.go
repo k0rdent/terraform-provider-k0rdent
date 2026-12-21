@@ -65,7 +65,7 @@ func (c *Client) receiveNetwork(ctx context.Context, scope fabric.NetworkScope, 
 	if err != nil {
 		return Network{}, err
 	}
-	if err := scope.Check(network.ID, network.Type, network.SelfLink, answer.HTTP, operation); err != nil {
+	if err := scope.Check(network.ID, network.Type, network.SelfLink, answer, operation); err != nil {
 		return Network{}, err
 	}
 	return network, nil

@@ -105,10 +105,8 @@ func readReceipt(answer behavior.Response, err error, operation string, status i
 		return Receipt{}, err
 	}
 	if !matchesProject(got, org, id) {
-		failure := k0rdent.NewAPIError(answer.HTTP, answer.Body)
-		failure.Operation = operation
-		failure.Message = "response identifies a different project or organization"
-		return Receipt{IdentityMismatch: true}, failure
+		return Receipt{IdentityMismatch: true}, k0rdent.NewAPIErrorWithMessage(answer.HTTP, answer.Body, operation,
+			"response identifies a different project or organization")
 	}
 	return Receipt{Project: got, Answer: answer}, nil
 }

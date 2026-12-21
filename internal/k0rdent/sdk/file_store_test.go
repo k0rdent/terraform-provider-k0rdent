@@ -236,20 +236,27 @@ func TestAllFileStoresPagesAgainstTheFakeContract(t *testing.T) {
 	}
 }
 
-func TestFileStorePagesRejectConflictingPagingMetadata(t *testing.T) {
+func TestFileStorePagesUseTheRequestedPagingStyle(t *testing.T) {
 	for _, test := range []struct {
 		name, reply string
 		params      *k0rdent.ListFileStoresParams
+		wantIDs     []string
 	}{
-		{"offset reply to cursor request", `{"fileStores":[{"id":"store"}],"offset":0,"limit":1}`, &k0rdent.ListFileStoresParams{PageSize: new(1)}},
-		{"cursor reply to offset request", `{"fileStores":[{"id":"store"}],"nextPageToken":"again"}`, &k0rdent.ListFileStoresParams{IncludeTotal: new(false)}},
-		{"mixed reply", `{"fileStores":[{"id":"store"}],"totalCount":3,"nextPageToken":"again"}`, nil},
-		{"short cursor reply", `{"fileStores":[{"id":"store"}],"totalCount":3}`, &k0rdent.ListFileStoresParams{PageSize: new(3)}},
+		{"offset reply to cursor request", `{"fileStores":[{"id":"store"}],"offset":0,"limit":1}`, &k0rdent.ListFileStoresParams{PageSize: new(1)}, []string{"store"}},
+		{"cursor reply to offset request", `{"fileStores":[{"id":"store"}],"nextPageToken":"again"}`, &k0rdent.ListFileStoresParams{IncludeTotal: new(false)}, nil},
+		{"mixed reply", `{"fileStores":[{"id":"store"}],"totalCount":3,"nextPageToken":"again"}`, nil, []string{"store", "second"}},
+		{"short cursor reply", `{"fileStores":[{"id":"store"}],"totalCount":3}`, &k0rdent.ListFileStoresParams{PageSize: new(3)}, []string{"store"}},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			calls := 0
-			client, err := sdk.New("https://example.test", k0rdent.WithTransport(transportFunc(func(*http.Request) (*http.Response, error) {
+			client, err := sdk.New("https://example.test", k0rdent.WithTransport(transportFunc(func(req *http.Request) (*http.Response, error) {
 				calls++
+				if req.URL.Query().Get("pageToken") == "again" {
+					return sdkJSONReply(http.StatusOK, `{"fileStores":[{"id":"second"}],"offset":0,"limit":1,"totalCount":3}`), nil
+				}
+				if calls > 2 {
+					t.Fatalf("unexpected request %s", req.URL)
+				}
 				reply := sdkJSONReply(http.StatusOK, test.reply)
 				reply.Header.Set("X-Request-Id", "file-store-paging")
 				return reply, nil
@@ -265,6 +272,22 @@ func TestFileStorePagesRejectConflictingPagingMetadata(t *testing.T) {
 				}
 			}
 			page, err := client.ListFileStores(t.Context(), "region", "project", test.params)
+			if test.wantIDs != nil {
+				if err != nil || page.FileStores == nil || len(*page.FileStores) != 1 || (*page.FileStores)[0].Id != "store" {
+					t.Fatalf("cursor page returned %+v, %v", page, err)
+				}
+				var ids []string
+				for store, err := range client.AllFileStores(t.Context(), "region", "project", test.params) {
+					if err != nil {
+						t.Fatal(err)
+					}
+					ids = append(ids, store.Id)
+				}
+				if !slices.Equal(ids, test.wantIDs) || calls != len(test.wantIDs)+1 {
+					t.Fatalf("%d requests yielded %v, want %v", calls, ids, test.wantIDs)
+				}
+				return
+			}
 			checkError(err)
 			if page.FileStores != nil {
 				t.Fatalf("failed page exposed rows: %+v", page)

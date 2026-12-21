@@ -23,19 +23,21 @@ import (
 const componentRefPrefix = "#/components/"
 
 type source struct {
-	ClientsCommit  string   `json:"clientsCommit"`
-	PreparedSpec   string   `json:"preparedSpec"`
-	PreparedSHA256 string   `json:"preparedSHA256"`
-	Contract       contract `json:"contract"`
-	Operations     int      `json:"operations"`
-	Paths          int      `json:"paths"`
-	Components     int      `json:"components"`
+	ClientsCommit      string   `json:"clientsCommit,omitempty"`
+	PreparedSpec       string   `json:"preparedSpec,omitempty"`
+	PreparedSHA256     string   `json:"preparedSHA256"`
+	ProviderSpecSHA256 string   `json:"providerSpecSHA256"`
+	Contract           contract `json:"contract"`
+	Operations         int      `json:"operations"`
+	Paths              int      `json:"paths"`
+	Components         int      `json:"components"`
 }
 
 type contract struct {
 	ReleaseTag   string `json:"releaseTag"`
 	SourceCommit string `json:"sourceCommit"`
 	SHA256       string `json:"sha256"`
+	Provenance   string `json:"provenance,omitempty"`
 }
 
 const (
@@ -49,7 +51,7 @@ func main() {
 		contractOnly                                        bool
 	)
 	flag.StringVar(&from, "from", "", "the directory containing spec/prepared/openapi.yaml and PREPARE.json")
-	flag.StringVar(&commit, "commit", "", "upstream Go client commit for a spec taken from that checkout")
+	flag.StringVar(&commit, "commit", "", "optional upstream Go client commit for a spec taken from that checkout")
 	flag.StringVar(&opsFile, "ops", "spec/operations.txt", "the operationIds to keep, one per line")
 	flag.StringVar(&out, "out", "spec/openapi.yaml", "the filtered spec")
 	flag.StringVar(&sourceFile, "source", "spec/SOURCE.json", "the source record")
@@ -70,14 +72,19 @@ func main() {
 }
 
 func sync(from, commit, opsFile, out, sourceFile string) error {
-	if from == "" || commit == "" {
-		return errors.New("-from and -commit are required")
+	if from == "" {
+		return errors.New("-from is required")
 	}
-	raw, err := os.ReadFile(filepath.Join(from, preparedSpec)) //nolint:gosec // a path the caller names
+	upstream, err := os.OpenRoot(from)
 	if err != nil {
 		return err
 	}
-	info, err := os.ReadFile(filepath.Join(from, preparedInfo)) //nolint:gosec // as above
+	defer upstream.Close()
+	raw, err := upstream.ReadFile(preparedSpec)
+	if err != nil {
+		return err
+	}
+	info, err := upstream.ReadFile(preparedInfo)
 	if err != nil {
 		return err
 	}
@@ -114,15 +121,19 @@ func sync(from, commit, opsFile, out, sourceFile string) error {
 		return err
 	}
 
-	sum := sha256.Sum256(raw)
+	preparedSum := sha256.Sum256(raw)
+	providerSum := sha256.Sum256(buf.Bytes())
 	rec := source{
-		ClientsCommit:  commit,
-		PreparedSpec:   "go/" + preparedSpec,
-		PreparedSHA256: hex.EncodeToString(sum[:]),
-		Contract:       prepared.Source,
-		Operations:     stats.operations,
-		Paths:          stats.paths,
-		Components:     stats.components,
+		PreparedSHA256:     hex.EncodeToString(preparedSum[:]),
+		ProviderSpecSHA256: hex.EncodeToString(providerSum[:]),
+		Contract:           prepared.Source,
+		Operations:         stats.operations,
+		Paths:              stats.paths,
+		Components:         stats.components,
+	}
+	if commit != "" {
+		rec.ClientsCommit = commit
+		rec.PreparedSpec = "go/" + preparedSpec
 	}
 	js, err := json.MarshalIndent(rec, "", "  ")
 	if err != nil {
@@ -136,8 +147,17 @@ func sync(from, commit, opsFile, out, sourceFile string) error {
 	return nil
 }
 
+func readFile(path string) ([]byte, error) {
+	root, err := os.OpenRoot(filepath.Dir(path))
+	if err != nil {
+		return nil, err
+	}
+	defer root.Close()
+	return root.ReadFile(filepath.Base(path))
+}
+
 func readOps(file string) (map[string]bool, error) {
-	raw, err := os.ReadFile(file) //nolint:gosec // a path the caller names
+	raw, err := readFile(file)
 	if err != nil {
 		return nil, err
 	}
@@ -168,9 +188,11 @@ func filter(doc *yaml.Node, ops map[string]bool) (stats, error) {
 	if paths == nil {
 		return st, errors.New("no paths")
 	}
+	components := openapi.Lookup(root, "components")
+	responses := openapi.Lookup(components, "responses")
 	selection := operationSelection{
-		wanted: ops,
-		found:  map[string]bool{}, tags: map[string]bool{}, security: map[string]bool{},
+		wanted: ops, found: map[string]bool{}, tags: map[string]bool{}, security: map[string]bool{},
+		unsupportedMediaType: openapi.Lookup(responses, "UnsupportedMediaType"),
 	}
 	collectSecurity(openapi.Lookup(root, "security"), selection.security)
 	var keptPaths []*yaml.Node
@@ -199,7 +221,6 @@ func filter(doc *yaml.Node, ops map[string]bool) (stats, error) {
 
 	filterTags(root, selection.tags)
 
-	components := openapi.Lookup(root, "components")
 	if components != nil {
 		st.components = pruneComponents(components, paths, selection.security)
 	}
@@ -208,6 +229,7 @@ func filter(doc *yaml.Node, ops map[string]bool) (stats, error) {
 
 type operationSelection struct {
 	wanted, found, tags, security map[string]bool
+	unsupportedMediaType          *yaml.Node
 }
 
 func (s operationSelection) keepOperations(item *yaml.Node) ([]*yaml.Node, int) {
@@ -222,6 +244,9 @@ func (s operationSelection) keepOperations(item *yaml.Node) ([]*yaml.Node, int) 
 		if !s.wanted[id] {
 			continue
 		}
+		if id == "mintToken" {
+			correctTokenMediaType(operation, s.unsupportedMediaType)
+		}
 		s.found[id] = true
 		count++
 		kept = append(kept, key, operation)
@@ -231,6 +256,28 @@ func (s operationSelection) keepOperations(item *yaml.Node) ([]*yaml.Node, int) 
 		collectSecurity(openapi.Lookup(operation, "security"), s.security)
 	}
 	return kept, count
+}
+
+// The shared 415 says POST requests require JSON. Token requests also accept
+// form data, so give that operation its own description and keep the shared
+// response body schema. Leave an upstream operation-specific answer alone.
+func correctTokenMediaType(operation, generic *yaml.Node) {
+	response := openapi.Lookup(openapi.Lookup(operation, "responses"), "415")
+	requestContent := openapi.Lookup(openapi.Lookup(operation, "requestBody"), "content")
+	errorContent := openapi.Lookup(generic, "content")
+	if openapi.Scalar(openapi.Lookup(response, "$ref")) != componentRefPrefix+"responses/UnsupportedMediaType" ||
+		openapi.Lookup(requestContent, "application/json") == nil ||
+		openapi.Lookup(requestContent, "application/x-www-form-urlencoded") == nil || errorContent == nil {
+		return
+	}
+	response.Content = []*yaml.Node{
+		{Kind: yaml.ScalarNode, Value: "description"},
+		{Kind: yaml.ScalarNode, Style: yaml.LiteralStyle, Value: "The request Content-Type must be `application/json` or\n" +
+			"`application/x-www-form-urlencoded`, the two media types this token\n" +
+			"endpoint accepts. The response carries the standard error envelope.\n"},
+		{Kind: yaml.ScalarNode, Value: "content"},
+		errorContent,
+	}
 }
 
 func pruneComponents(components, paths *yaml.Node, security map[string]bool) int {
@@ -361,7 +408,7 @@ func seq(n *yaml.Node) []*yaml.Node {
 }
 
 func writeContract(sourceFile, out string) error {
-	raw, err := os.ReadFile(sourceFile) //nolint:gosec // a path the caller names
+	raw, err := readFile(sourceFile)
 	if err != nil {
 		return err
 	}

@@ -37,3 +37,10 @@ description = "a test URL's path on the reserved example domain"
 condition = "AND"
 paths = ['''(^|/)internal/k0rdent/client_test\.go$''']
 regexes = ['''^8443/v1/anything$''']
+
+[[allowlists]]
+description = "the SDK's fixed derived-ID test vectors"
+condition = "AND"
+paths = ['''(^|/)internal/k0rdent/sdk/recovery/create_test\.go$''']
+regexTarget = "secret"
+regexes = ['''^tf-(8538d29c4c35d37a|84371db8952021f3|59facf2569a08716)$''']

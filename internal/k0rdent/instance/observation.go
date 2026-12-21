@@ -27,31 +27,24 @@ func FromWire(wire k0rdent.Instance) Observation {
 func hardwareFromWire(raw *k0rdent.HardwareSpecs) *Hardware {
 	out := &Hardware{PCIDevicesLayout: raw.PciDevicesLayout}
 	if cpu := raw.Cpu; cpu != nil {
-		out.CPU = &CPU{Cores: widen(cpu.Cores), FrequencyMHz: widen(cpu.FrequencyMhz),
-			Model: cpu.Model, Sockets: widen(cpu.Sockets), Vendor: cpu.Vendor}
+		out.CPU = &CPU{Cores: k0rdent.WidenInt(cpu.Cores), FrequencyMHz: k0rdent.WidenInt(cpu.FrequencyMhz),
+			Model: cpu.Model, Sockets: k0rdent.WidenInt(cpu.Sockets), Vendor: cpu.Vendor}
 	}
 	if gpu := raw.Gpu; gpu != nil {
-		out.GPU = &GPU{Count: widen(gpu.Count), Family: gpu.Family, Model: gpu.Model,
-			Vendor: gpu.Vendor, VramGiB: widen(gpu.VramGiB)}
+		out.GPU = &GPU{Count: k0rdent.WidenInt(gpu.Count), Family: gpu.Family, Model: gpu.Model,
+			Vendor: gpu.Vendor, VramGiB: k0rdent.WidenInt(gpu.VramGiB)}
 	}
 	if storage := raw.InternalStorage; storage != nil {
-		out.InternalStorage = &Storage{BootDeviceSizeGiB: widen(storage.BootDeviceSizeGiB),
-			NVMeDeviceSizeGiB: widen(storage.NvmeDeviceSizeGiB), NVMeDevices: widen(storage.NvmeDevices)}
+		out.InternalStorage = &Storage{BootDeviceSizeGiB: k0rdent.WidenInt(storage.BootDeviceSizeGiB),
+			NVMeDeviceSizeGiB: k0rdent.WidenInt(storage.NvmeDeviceSizeGiB), NVMeDevices: k0rdent.WidenInt(storage.NvmeDevices)}
 	}
 	if nics := raw.Nics; nics != nil {
-		out.NICs = &NICs{Ethernet: widen(nics.Ethernet), Infiniband: widen(nics.Infiniband)}
+		out.NICs = &NICs{Ethernet: k0rdent.WidenInt(nics.Ethernet), Infiniband: k0rdent.WidenInt(nics.Infiniband)}
 	}
 	if mem := raw.Ram; mem != nil {
-		out.RAM = &Memory{TotalGiB: widen(mem.TotalGiB)}
+		out.RAM = &Memory{TotalGiB: k0rdent.WidenInt(mem.TotalGiB)}
 	}
 	return out
-}
-
-func widen(n *int) *int64 {
-	if n == nil {
-		return nil
-	}
-	return new(int64(*n))
 }
 
 // HealthState returns the reported health state, or nil when the instance

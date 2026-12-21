@@ -113,10 +113,8 @@ func (c Client) receive(ctx context.Context, method, operation string, status in
 		return Receipt{Answer: answer}, err
 	}
 	if scope.conflicts(group) {
-		failure := k0rdent.NewAPIError(answer.HTTP, answer.Body)
-		failure.Operation = operation
-		failure.Message = "response identifies a different security group, region, or project"
-		return Receipt{Answer: answer}, &scopeError{failure}
+		return Receipt{Answer: answer}, &scopeError{k0rdent.NewAPIErrorWithMessage(answer.HTTP, answer.Body, operation,
+			"response identifies a different security group, region, or project")}
 	}
 	return Receipt{Group: group, Answer: answer}, nil
 }

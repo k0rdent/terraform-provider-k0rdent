@@ -75,18 +75,18 @@ func run(spec, out string, stdout io.Writer) error {
 	if err != nil {
 		return err
 	}
-	source, err := readVisibilityInput(filepath.Join(filepath.Dir(spec), "SOURCE.json"))
+	source, sourceErr := readVisibilityInput(filepath.Join(filepath.Dir(spec), "SOURCE.json"))
 	switch {
-	case err == nil:
+	case sourceErr == nil:
 		var s struct {
 			ReleaseTag string `json:"releaseTag"`
 		}
-		if sourceErr := json.Unmarshal(source, &s); sourceErr != nil {
-			return fmt.Errorf("SOURCE.json: %w", sourceErr)
+		if parseErr := json.Unmarshal(source, &s); parseErr != nil {
+			return fmt.Errorf("SOURCE.json: %w", parseErr)
 		}
 		v.Source.ReleaseTag = s.ReleaseTag
-	case !errors.Is(err, os.ErrNotExist):
-		return fmt.Errorf("SOURCE.json: %w", err)
+	case !errors.Is(sourceErr, os.ErrNotExist):
+		return fmt.Errorf("SOURCE.json: %w", sourceErr)
 	}
 	var b bytes.Buffer
 	enc := json.NewEncoder(&b)
@@ -145,7 +145,9 @@ func parse(raw []byte) (*visibility, error) {
 	if paths == nil {
 		return nil, errors.New("the contract has no paths")
 	}
-	v.recordOperations(root, operationRoutes(paths))
+	if err := v.recordOperations(root, paths); err != nil {
+		return nil, err
+	}
 	return v, nil
 }
 
@@ -180,20 +182,64 @@ func operationRoutes(paths *yaml.Node) map[*yaml.Node]route {
 	return routes
 }
 
-// recordOperations also finds operations under webhooks. An operationId property
-// in a schema holds a mapping rather than a scalar operation name.
-func (v *visibility) recordOperations(node *yaml.Node, routes map[*yaml.Node]route) {
-	if name := openapi.Scalar(openapi.Lookup(node, "operationId")); name != "" {
-		if r, ok := routes[node]; ok {
+// recordOperations visits only operation-bearing structures. Examples and
+// schemas can carry operationId fields without declaring API operations.
+func (v *visibility) recordOperations(root, paths *yaml.Node) error {
+	routes := operationRoutes(paths)
+	for path, item := range openapi.Entries(paths) {
+		if !strings.HasPrefix(path.Value, "/") {
+			continue
+		}
+		if err := v.recordPathItem(item, routes); err != nil {
+			return err
+		}
+	}
+	if webhooks := openapi.Lookup(root, "webhooks"); webhooks != nil {
+		for _, item := range openapi.Entries(webhooks) {
+			if err := v.recordPathItem(item, routes); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func (v *visibility) recordPathItem(item *yaml.Node, routes map[*yaml.Node]route) error {
+	if ref := openapi.Scalar(openapi.Lookup(item, "$ref")); ref != "" {
+		return fmt.Errorf("path item reference %q is unsupported; the operation inventory would be incomplete", ref)
+	}
+	for method, operation := range openapi.Entries(item) {
+		if openapi.IsMethod(method.Value) {
+			if err := v.recordOperation(operation, routes); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func (v *visibility) recordOperation(operation *yaml.Node, routes map[*yaml.Node]route) error {
+	if name := openapi.Scalar(openapi.Lookup(operation, "operationId")); name != "" {
+		if r, ok := routes[operation]; ok {
 			v.Routes[name] = r
 		} else {
 			v.unrouted = append(v.unrouted, name)
 		}
-		v.recordVisibility(name, node)
+		v.recordVisibility(name, operation)
 	}
-	for _, child := range node.Content {
-		v.recordOperations(child, routes)
+	if callbacks := openapi.Lookup(operation, "callbacks"); callbacks != nil {
+		for _, callback := range openapi.Entries(callbacks) {
+			if ref := openapi.Scalar(openapi.Lookup(callback, "$ref")); ref != "" {
+				return fmt.Errorf("callback reference %q is unsupported; the operation inventory would be incomplete", ref)
+			}
+			for _, item := range openapi.Entries(callback) {
+				if err := v.recordPathItem(item, routes); err != nil {
+					return err
+				}
+			}
+		}
 	}
+	return nil
 }
 
 func declaredVisibility(node *yaml.Node) []string {

@@ -2,11 +2,14 @@ package behavior_test
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"math"
 	"net/http"
 	"net/url"
+	"reflect"
 	"strings"
 	"testing"
 	"testing/iotest"
@@ -177,6 +180,101 @@ func TestDecodeUsesJSONCharsetAndRejectsNull(t *testing.T) {
 	var apiErr *k0rdent.APIError
 	if got.ID != "" || !errors.As(err, &apiErr) || apiErr.RequestID != "read-request" || apiErr.StatusCode != http.StatusOK {
 		t.Fatalf("null decoded as %+v, error = %v", got, err)
+	}
+}
+
+func TestDecodeReportsSanitizedResponseFailures(t *testing.T) {
+	type credential struct {
+		Token     string    `json:"token"`
+		ExpiresIn int64     `json:"expires_in"`
+		ExpiresAt time.Time `json:"expires_at"`
+	}
+	const secret = "fixture-credential-7c913"
+	const oversizedNumber = "912345678901234567890"
+	for _, tc := range []struct {
+		name, contentType, body, want string
+		kind                          k0rdent.ResponseDecodeKind
+		expected                      reflect.Kind
+		hasOffset                     bool
+	}{
+		{"media type", "text/plain", secret, "did not have a JSON content type", k0rdent.DecodeContentType, reflect.Invalid, false},
+		{"null", "application/json", " null\n", "JSON was null", k0rdent.DecodeJSONNull, reflect.Invalid, false},
+		{"syntax", "application/json", `{"token":"` + secret + `","expires_in":@}`, "contains invalid JSON", k0rdent.DecodeJSONSyntax, reflect.Invalid, true},
+		{"type", "application/json", `{"token":"` + secret + `","expires_in":` + oversizedNumber + `}`, "expected Go kind int64", k0rdent.DecodeJSONType, reflect.Int64, true},
+		{"custom decoder", "application/json", `{"expires_at":"` + secret + `"}`, "JSON could not be decoded", k0rdent.DecodeJSONValue, reflect.Invalid, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			response := behavior.Response{
+				HTTP: &http.Response{
+					StatusCode: http.StatusCreated,
+					Status:     "201 Created",
+					Header:     http.Header{"Content-Type": {tc.contentType}, "X-Request-Id": {"credential-request"}},
+				},
+				Body: []byte(tc.body),
+			}
+			value, err := behavior.Decode[credential](response, "createCredential", http.StatusCreated)
+			failure, ok := err.(*k0rdent.APIError)
+			if value != (credential{}) || !ok || failure.Operation != "createCredential" ||
+				failure.StatusCode != http.StatusCreated || failure.Status != "201 Created" ||
+				failure.RequestID != "credential-request" || failure.Envelope != k0rdent.EnvelopeNone || failure.Body != nil {
+				t.Fatalf("unexpected value or API error metadata, error type %T", err)
+			}
+			cause, ok := errors.AsType[*k0rdent.ResponseDecodeError](err)
+			if !ok || cause.Kind != tc.kind || cause.ExpectedKind != tc.expected || (cause.Offset > 0) != tc.hasOffset {
+				t.Fatalf("unexpected decode cause, type %T", failure.Unwrap())
+			}
+			if failure.Message != cause.Error() || !strings.Contains(err.Error(), tc.want) ||
+				err.Error() != "201 Created: "+cause.Error()+" (requestId credential-request)" ||
+				failure.ErrorWithoutRequestID() != "201 Created: "+cause.Error() {
+				t.Errorf("decode diagnostic lost the cause, status, or request ID")
+			}
+			for _, rendered := range []string{err.Error(), failure.ErrorWithoutRequestID(), fmt.Sprintf("%+v", err), fmt.Sprintf("%#v", err), fmt.Sprintf("%#v", cause)} {
+				for _, private := range []string{secret, oversizedNumber, "invalid character", "cannot unmarshal", "cannot parse", "no decodable error body"} {
+					if strings.Contains(rendered, private) {
+						t.Error("decode diagnostic exposed parser data or used the generic fallback")
+					}
+				}
+			}
+			if _, ok := errors.AsType[*json.SyntaxError](err); ok {
+				t.Error("raw JSON syntax error was retained")
+			}
+			if _, ok := errors.AsType[*json.UnmarshalTypeError](err); ok {
+				t.Error("raw JSON type error was retained")
+			}
+			if _, ok := errors.AsType[*time.ParseError](err); ok {
+				t.Error("raw time parser error was retained")
+			}
+		})
+	}
+}
+
+func TestDecodePreservesStatusDiagnostics(t *testing.T) {
+	const body = `{"error":{"code":404,"message":"missing","requestId":"service-id"}}`
+	response := behavior.Response{
+		HTTP: &http.Response{
+			StatusCode: http.StatusNotFound,
+			Status:     "404 Not Found",
+			Header:     http.Header{"Content-Type": {"text/plain"}, "X-Request-Id": {"gateway-id"}},
+		},
+		Body: []byte(body),
+	}
+	for _, expected := range []int{http.StatusOK, http.StatusNotFound} {
+		_, err := behavior.Decode[string](response, "read", expected)
+		failure, ok := errors.AsType[*k0rdent.APIError](err)
+		if !ok || !errors.Is(err, k0rdent.ErrNotFound) || failure.Operation != "read" ||
+			failure.StatusCode != http.StatusNotFound || string(failure.Body) != body ||
+			failure.Unwrap() != nil || err.Error() != "404 Not Found: missing (requestId service-id)" {
+			t.Fatalf("expected status %d, error = %v", expected, err)
+		}
+	}
+
+	response.HTTP.StatusCode = http.StatusAccepted
+	response.HTTP.Status = "202 Accepted"
+	_, err := behavior.Decode[string](response, "read", http.StatusOK)
+	failure, ok := errors.AsType[*k0rdent.APIError](err)
+	if !ok || failure.StatusCode != http.StatusAccepted || failure.Body != nil || failure.Unwrap() != nil ||
+		err.Error() != "202 Accepted (requestId gateway-id; no decodable error body)" {
+		t.Fatalf("unexpected 2xx status error = %v", err)
 	}
 }
 
@@ -378,7 +476,7 @@ func TestReadRetryBackoffGrowsAndStopsAtTheCap(t *testing.T) {
 	})
 }
 
-func TestReadRetriesAfterItsTimedOutAttemptReturnsAnAnswer(t *testing.T) {
+func TestReadKeepsACompleteAnswerAfterAttemptTimeout(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		policy := behavior.RetryPolicy{Retries: 1, AttemptTimeout: time.Second}
 		attempts := 0
@@ -390,7 +488,7 @@ func TestReadRetriesAfterItsTimedOutAttemptReturnsAnAnswer(t *testing.T) {
 			}
 			return jsonAnswer(http.StatusOK, `"fresh"`), nil
 		}, http.StatusOK)
-		if err != nil || got != "fresh" || attempts != 2 {
+		if err != nil || got != "late" || attempts != 1 {
 			t.Fatalf("read returned %q, %v after %d attempts", got, err, attempts)
 		}
 	})
@@ -412,21 +510,29 @@ func TestCanceledWriteKeepsAnErrorAnswerFromItsTransport(t *testing.T) {
 	}
 }
 
-func TestCanceledWriteReportsALateSuccessAnswer(t *testing.T) {
+func TestCanceledWriteKeepsACompleteSuccessAnswer(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	attempts := 0
 	got, err := behavior.Call[string](ctx, behavior.DefaultRetryPolicy(), http.MethodPost, "create", func(context.Context) (*http.Response, error) {
 		attempts++
-		cancel()
-		return jsonAnswer(http.StatusCreated, `"late"`), nil
+		answer := jsonAnswer(http.StatusCreated, `"created-id"`)
+		answer.Body = cancelOnClose{answer.Body, cancel}
+		return answer, nil
 	}, http.StatusCreated)
-	var apiErr *k0rdent.APIError
-	if got != "" || !errors.Is(err, context.Canceled) || !errors.As(err, &apiErr) ||
-		apiErr.Operation != "create" || apiErr.StatusCode != http.StatusCreated || apiErr.RequestID != "server-answer" ||
-		len(apiErr.Body) != 0 || attempts != 1 {
-		t.Fatalf("create returned %q, %v after %d attempts", got, err, attempts)
+	if got != "created-id" || err != nil || attempts != 1 || ctx.Err() != context.Canceled {
+		t.Fatalf("create returned %q, %v after %d attempts with caller error %v", got, err, attempts, ctx.Err())
 	}
+}
+
+type cancelOnClose struct {
+	io.ReadCloser
+	cancel context.CancelFunc
+}
+
+func (b cancelOnClose) Close() error {
+	b.cancel()
+	return b.ReadCloser.Close()
 }
 
 func TestCanceledReadKeepsALateErrorAnswer(t *testing.T) {

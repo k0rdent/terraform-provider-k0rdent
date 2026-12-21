@@ -363,29 +363,31 @@ func lifecycleTimedOut(output string) bool {
 // fixed order (destroy-after-vpc-release did, 6 runs in 30). Each
 // run of addressed diagnostics with no other kept line between them is
 // written sorted by address. The order within one address is the provider's
-// and stays. A diagnostic with no address, such as Terraform's "execution
-// halted", stays where Terraform put it and ends the run.
+// and stays. A diagnostic with no address stays where Terraform put it and
+// ends the run.
+//
+// Terraform's stop hook (hook_stop.go:133-136) can be set before or between
+// two apply hooks (node_resource_apply_instance.go:380-381). This changes how
+// many times Terraform reports "execution halted". Write consecutive copies
+// of that diagnostic once.
 func (tr *lifecycleTrace) writeJSONOutput(stream string) {
 	tr.out.WriteString("output:\n")
-	type diagnostic struct{ Severity, Summary, Detail, Address string }
-	var run []diagnostic
+	halt := traceDiagnostic{Severity: "error", Summary: "execution halted"}
+	var run []traceDiagnostic
 	// flush normalizes after sorting, so placeholder numbers such as <uid-2>
 	// follow the written order, not the arrival order.
 	flush := func() {
-		sort.SliceStable(run, func(i, j int) bool { return run[i].Address < run[j].Address })
-		for _, d := range run {
-			fmt.Fprintf(&tr.out, "  %s [%s] %s\n", d.Severity, d.Address, tr.normalize(d.Summary))
-			for _, l := range strings.Split(tr.normalize(d.Detail), "\n") {
-				tr.out.WriteString("    | " + l + "\n")
-			}
-		}
+		tr.writeDiagnostics(run)
 		run = run[:0]
 	}
 	defer flush()
+	previousHalt := false
 	for _, line := range strings.Split(stream, "\n") {
+		followsHalt := previousHalt
+		previousHalt = false
 		var m struct {
-			Type       string      `json:"type"`
-			Diagnostic *diagnostic `json:"diagnostic"`
+			Type       string           `json:"type"`
+			Diagnostic *traceDiagnostic `json:"diagnostic"`
 			Change     *struct {
 				Resource struct{ Addr string } `json:"resource"`
 				Action   string                `json:"action"`
@@ -403,17 +405,7 @@ func (tr *lifecycleTrace) writeJSONOutput(stream string) {
 		}
 		switch m.Type {
 		case "diagnostic":
-			d := m.Diagnostic
-			if d.Summary == "Provider development overrides are in effect" {
-				continue
-			}
-			if d.Address == "" {
-				flush()
-				run = append(run, *d)
-				flush()
-				continue
-			}
-			run = append(run, *d)
+			previousHalt = writeTraceDiagnostic(m.Diagnostic, halt, followsHalt, &run, flush)
 		case "planned_change", "resource_drift":
 			flush()
 			fmt.Fprintf(&tr.out, "  %s %s %s %s\n", m.Type, m.Change.Resource.Addr, m.Change.Action, m.Change.Reason)
@@ -422,6 +414,35 @@ func (tr *lifecycleTrace) writeJSONOutput(stream string) {
 			tr.out.WriteString("  " + tr.normalize(m.Message) + "\n")
 		}
 	}
+}
+
+type traceDiagnostic struct{ Severity, Summary, Detail, Address string }
+
+func (tr *lifecycleTrace) writeDiagnostics(run []traceDiagnostic) {
+	sort.SliceStable(run, func(i, j int) bool { return run[i].Address < run[j].Address })
+	for _, d := range run {
+		fmt.Fprintf(&tr.out, "  %s [%s] %s\n", d.Severity, d.Address, tr.normalize(d.Summary))
+		for _, l := range strings.Split(tr.normalize(d.Detail), "\n") {
+			tr.out.WriteString("    | " + l + "\n")
+		}
+	}
+}
+
+func writeTraceDiagnostic(d *traceDiagnostic, halt traceDiagnostic, followsHalt bool, run *[]traceDiagnostic, flush func()) bool {
+	if d.Summary == "Provider development overrides are in effect" {
+		return false
+	}
+	if d.Address != "" {
+		*run = append(*run, *d)
+		return false
+	}
+	previousHalt := *d == halt
+	if !previousHalt || !followsHalt {
+		flush()
+		*run = append(*run, *d)
+		flush()
+	}
+	return previousHalt
 }
 
 // writeTextOutput keeps a text command's Error and Warning blocks.
