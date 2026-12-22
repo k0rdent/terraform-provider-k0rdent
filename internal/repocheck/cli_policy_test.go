@@ -13,13 +13,15 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"go.yaml.in/yaml/v3"
 )
 
 // The Terraform and OpenTofu versions CI tests follow one policy, and the
 // nightly's make cli-releases-check works out what it says today from each
 // project's release records. A hold's rule applies here as everywhere:
-// nothing HashiCorp released on or after 2026-12-05 until HashiCorp
-// confirms the leaked credentials are rotated. Dependabot holds every
+// nothing HashiCorp released on or after 2026-12-05 until the end condition
+// in holds_test.go is met. Dependabot holds every
 // HashiCorp update because it can't filter by date. This policy can, so it
 // holds Terraform releases from then on and still moves to an older one.
 // For each CLI, the versions are:
@@ -35,7 +37,7 @@ import (
 
 // oldestTerraform is the oldest Terraform release the provider supports. The
 // testacc job's attribute record runs on it, and moving it means moving
-// those conditions in ci.yml too, which TestOldestTerraformKeepsItsSpecialCases
+// those conditions in ci.yml too, which TestTerraformAcceptanceKeepsTheAttributeAndHCLChecks
 // holds.
 const oldestTerraform = "1.15.5"
 
@@ -158,14 +160,30 @@ func (p cliPolicy) expectedVersions(releases []cliRelease, now time.Time, holds 
 	return want, notes
 }
 
-// matrixOf is the versions the first key: [...] list in a workflow names, in
-// version order.
+// matrixOf is the explicit version list in the acceptance job for key. A
+// matrix with include or exclude has no single explicit set of legs.
 func matrixOf(workflow []byte, key string) ([]string, bool) {
-	m := regexp.MustCompile(`(?m)^\s*` + key + `:\s*\[(.*)\].*$`).FindSubmatch(workflow)
-	if m == nil {
+	var doc yaml.Node
+	if err := yaml.Unmarshal(workflow, &doc); err != nil || len(doc.Content) == 0 {
 		return nil, false
 	}
-	listed := strings.Split(strings.NewReplacer(`"`, "", "'", "", " ", "").Replace(string(m[1])), ",")
+	jobName := map[string]string{"terraform": "testacc", "tofu": "testacc-opentofu"}[key]
+	job := mappingValue(mappingValue(doc.Content[0], "jobs"), jobName)
+	matrix := mappingValue(mappingValue(job, "strategy"), "matrix")
+	versions := mappingValue(matrix, key)
+	exclude := mappingValue(matrix, "exclude")
+	pathExclusion := "${{ fromJSON(needs.changes.outputs.exclude)['" + jobName + "'] }}"
+	if matrix == nil || versions == nil || versions.Kind != yaml.SequenceNode ||
+		mappingValue(matrix, "include") != nil || exclude != nil && exclude.Value != pathExclusion {
+		return nil, false
+	}
+	var listed []string
+	for _, version := range versions.Content {
+		if version.Kind != yaml.ScalarNode {
+			return nil, false
+		}
+		listed = append(listed, version.Value)
+	}
 	slices.SortFunc(listed, compareVersions)
 	return listed, true
 }
@@ -289,7 +307,16 @@ func TestCLIPolicyRefuses(t *testing.T) {
 	}
 	hashicorp := []hold{{vendor: "HashiCorp", since: at("2026-12-05T00:00:00Z"), review: at("2026-12-21T00:00:00Z"), clis: []string{"terraform"}}}
 	workflow := func(tf, tofu string) []byte {
-		return fmt.Appendf(nil, "        terraform: [%s]\n        tofu: [%s]\n", tf, tofu)
+		return fmt.Appendf(nil, `jobs:
+  testacc:
+    strategy:
+      matrix:
+        terraform: [%s]
+  testacc-opentofu:
+    strategy:
+      matrix:
+        tofu: [%s]
+`, tf, tofu)
 	}
 	check := func(what string, wf []byte, tf, tofuReleases []cliRelease, now time.Time, holds []hold, wants ...string) {
 		t.Helper()
@@ -353,6 +380,62 @@ func TestCLIPolicyRefuses(t *testing.T) {
 	}
 }
 
+func TestAcceptance_MatrixJob(t *testing.T) {
+	t.Parallel()
+	workflow := []byte(`jobs:
+  other:
+    strategy:
+      matrix:
+        terraform: ["1.15.5", "1.16.7", "1.17.2"]
+  testacc:
+    strategy:
+      matrix:
+        terraform: ["1.16.7", "1.17.2"]
+`)
+	versions, ok := matrixOf(workflow, "terraform")
+	if !ok {
+		t.Fatal("the testacc matrix was rejected")
+	}
+	if slices.Contains(versions, oldestTerraform) {
+		t.Fatalf("oldest Terraform counted from another job: %q", versions)
+	}
+}
+
+func TestCLIRefusesMatrixModifiers(t *testing.T) {
+	t.Parallel()
+	at := func(s string) time.Time {
+		t.Helper()
+		v, err := time.Parse(time.RFC3339, s)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return v
+	}
+	workflow := []byte(`jobs:
+  testacc:
+    strategy:
+      matrix:
+        terraform: ["1.15.5", "1.16.7", "1.17.2"]
+        exclude:
+          - terraform: "1.15.5"
+  testacc-opentofu:
+    strategy:
+      matrix:
+        tofu: ["1.12.13", "1.13.11"]
+`)
+	releases := map[string][]cliRelease{
+		"terraform": {{version: "1.15.5", published: at("2026-05-27T14:53:40Z")}, {version: "1.16.7", published: at("2026-10-22T09:31:21Z")}, {version: "1.17.2", published: at("2026-11-11T11:57:56Z")}},
+		"tofu":      {{version: "1.12.13", published: at("2026-11-30T14:57:26Z")}, {version: "1.13.11", published: at("2026-11-30T15:11:05Z")}},
+	}
+	problems, _ := cliPolicyProblems(workflow, releases, at("2026-12-07T16:00:00Z"), nil)
+	if !slices.ContainsFunc(problems, func(p string) bool { return strings.Contains(p, "no terraform: [...] matrix") }) {
+		t.Errorf("the policy accepted a matrix that excludes the oldest Terraform leg: %q", problems)
+	}
+	if versions, ok := matrixOf(workflow, "terraform"); ok && slices.Contains(versions, oldestTerraform) {
+		t.Errorf("the oldest Terraform check still sees %s in the effective matrix %q", oldestTerraform, versions)
+	}
+}
+
 // The release records parse as each project writes them.
 func TestCLIReleaseRecordsParse(t *testing.T) {
 	t.Parallel()
@@ -369,22 +452,54 @@ func TestCLIReleaseRecordsParse(t *testing.T) {
 	}
 }
 
-// The oldest supported Terraform keeps the jobs that run on it: the attribute
-// record and its base checkout name it, so moving it in the policy without
-// moving them fails here, on a pull request.
-func TestOldestTerraformKeepsItsSpecialCases(t *testing.T) {
+func TestTerraformAcceptanceKeepsTheAttributeAndHCLChecks(t *testing.T) {
 	t.Parallel()
 	raw, err := os.ReadFile(filepath.Join(repoRoot(t), ".github", "workflows", "ci.yml"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if n := strings.Count(string(raw), "matrix.terraform == '"+oldestTerraform+"'"); n < 3 {
-		t.Errorf("ci.yml names matrix.terraform == '%s' %d times. The attribute record, its base checkout and its report run on the oldest supported Terraform", oldestTerraform, n)
+	have, ok := matrixOf(raw, "terraform")
+	if !ok || !slices.Contains(have, oldestTerraform) {
+		t.Fatalf("ci.yml's Terraform matrix %q does not hold %s", have, oldestTerraform)
 	}
-	if have, ok := matrixOf(raw, "terraform"); !ok || !slices.Contains(have, oldestTerraform) {
-		t.Errorf("ci.yml's terraform matrix %q doesn't hold the oldest supported Terraform, %s", have, oldestTerraform)
+	var workflow struct {
+		Jobs map[string]struct {
+			Steps []struct {
+				Run string
+				If  string
+				Env map[string]string
+			}
+		}
 	}
-	if others := regexp.MustCompile(`matrix\.terraform == '([0-9.]+)'`).FindAllStringSubmatch(string(raw), -1); slices.ContainsFunc(others, func(m []string) bool { return m[1] != oldestTerraform }) {
-		t.Errorf("ci.yml has a matrix.terraform condition on a version other than %s: %q", oldestTerraform, others)
+	if err := yaml.Unmarshal(raw, &workflow); err != nil {
+		t.Fatal(err)
+	}
+	steps := workflow.Jobs["testacc"].Steps
+	newest := "matrix.terraform == '" + slices.MaxFunc(have, compareVersions) + "'"
+	oldest := "matrix.terraform == '" + oldestTerraform + "'"
+	for _, check := range []struct {
+		name  string
+		match func(int) bool
+	}{
+		{"rendered HCL on the newest Terraform", func(i int) bool {
+			return steps[i].Env["TESTACC_HCL"] == "${{ "+newest+" && '1' || '0' }}"
+		}},
+		{"attribute capture on the oldest and newest Terraform", func(i int) bool {
+			return steps[i].Env["TESTACC_ATTRIBUTE_RECORD"] == "${{ ("+oldest+" || "+newest+") && '1' || '0' }}"
+		}},
+		{"release matrix verification on the newest Terraform", func(i int) bool {
+			return steps[i].Env["MATRIX_VERIFY"] == "${{ inputs.release_sha != '' && "+newest+" && '1' || '0' }}"
+		}},
+		{"attribute regression check on the oldest and newest Terraform", func(i int) bool {
+			return steps[i].Run == "go run ./internal/tools/attributeproof" && steps[i].If == oldest+" || "+newest
+		}},
+	} {
+		found := false
+		for i := range steps {
+			found = found || check.match(i)
+		}
+		if !found {
+			t.Errorf("ci.yml is missing %s", check.name)
+		}
 	}
 }

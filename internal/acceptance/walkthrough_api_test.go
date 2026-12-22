@@ -45,7 +45,6 @@ func TestAPIOnlyModeRejectsReal(t *testing.T) {
 }
 
 func TestAPIWalkthroughStopsAfterCreateConflict(t *testing.T) {
-	t.Parallel()
 	page, err := os.ReadFile("../../docs/walkthrough-api.md")
 	if err != nil {
 		t.Fatal(err)
@@ -83,6 +82,8 @@ esac
 			t.Fatal(writeErr)
 		}
 	}
+	// Close the executable fixture before parallel tests can fork.
+	t.Parallel()
 	script := filepath.Join(work, "lifecycle.sh")
 	writeFile(t, script, paths["lifecycle"])
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)

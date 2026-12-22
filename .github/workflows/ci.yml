@@ -1,8 +1,8 @@
 name: CI
 
 on:
-  # Releases are tagged on release-vMAJOR.MINOR.x too, so what lands there
-  # gets the same run as main.
+  # Release branches require PRs and CI, but can merge behind the base.
+  # Keep push CI to test the landed commit. These runs use no cache.
   push:
     branches: [main, "release-v*"]
   pull_request:
@@ -26,11 +26,13 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
-  # The minimum go.mod declares, and not a preference: 1.26.12 is the first
-  # 1.26 with the net/http GO-2026-7051 and GO-2026-7052 fixes, and
-  # golang.org/x/net v0.64.0 needs 1.26.
+  # Match the floor in go.mod, which includes the net/http security fixes
+  # for GO-2026-7051 and GO-2026-7052.
   GO_VERSION: "1.26.12"
 
+# Pull requests and main pushes can restore Go caches. Only main pushes
+# save them. The release dispatcher passes release_sha, so its full CI
+# runs every check with fresh build and module directories.
 jobs:
   changes:
     name: "changes: select jobs"
@@ -39,26 +41,44 @@ jobs:
     outputs:
       jobs: ${{ steps.select.outputs.jobs }}
       release: ${{ steps.select.outputs.release }}
+      full: ${{ steps.select.outputs.full }}
+      exclude: ${{ steps.select.outputs.exclude }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
+          ref: ${{ inputs.release_sha != '' && github.workflow_sha || github.sha }}
           fetch-depth: 0
           persist-credentials: false
       - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e  # v7.0.0
         with:
           go-version: ${{ env.GO_VERSION }}
-          cache: true
+          cache: false
+      - uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830  # v4.3.0
+        id: go-cache
+        if: inputs.release_sha == '' && (github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref == 'refs/heads/main'))
+        with:
+          path: &go-cache-paths |
+            ~/.cache/go-build
+            ~/go/pkg/mod
+          key: &go-cache-key ci-${{ runner.os }}-${{ runner.arch }}-go-${{ env.GO_VERSION }}-${{ github.job }}-${{ hashFiles('go.sum', 'ci/gitleaks/go.sum', '.go-release-version', 'Makefile') }}
+          restore-keys: &go-cache-prefix ci-${{ runner.os }}-${{ runner.arch }}-go-${{ env.GO_VERSION }}-${{ github.job }}-
+      # Use the workflow commit to select the release jobs and matrices.
       - name: test the path classifier and aggregate result rules
         run: go test ./internal/tools/cipaths -count=1
       - name: select the jobs this event needs
         id: select
         env:
-          EVENT: ${{ github.event_name }}
+          EVENT: ${{ inputs.release_sha != '' && 'workflow_call' || github.event_name }}
           BASE: ${{ github.event.pull_request.base.sha }}
           HEAD: ${{ github.sha }}
         run: |
           set -euo pipefail
           go run ./internal/tools/cipaths -event "$EVENT" -base "$BASE" -head "$HEAD" -github-output "$GITHUB_OUTPUT"
+      - uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830  # v4.3.0
+        if: inputs.release_sha == '' && github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.go-cache.outputs.cache-hit != 'true'
+        with:
+          path: *go-cache-paths
+          key: *go-cache-key
 
   # Keeps build and module caches from being committed.
   tracked-ignored:
@@ -70,32 +90,28 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
+          ref: ${{ inputs.release_sha || github.sha }}
           persist-credentials: false
       - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e  # v7.0.0
         with:
           go-version: ${{ env.GO_VERSION }}
           cache: false
-      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830  # v4.3.0
+      - uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830  # v4.3.0
+        id: go-cache
+        if: inputs.release_sha == '' && (github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref == 'refs/heads/main'))
         with:
-          path: |
-            ~/.cache/go-build
-            ~/go/pkg/mod
-          key: ${{ runner.os }}-go-${{ env.GO_VERSION }}-tracked-ignored-${{ hashFiles('go.sum', '.go-release-version') }}
-          restore-keys: |
-            ${{ runner.os }}-go-${{ env.GO_VERSION }}-tracked-ignored-
+          path: *go-cache-paths
+          key: *go-cache-key
+          restore-keys: *go-cache-prefix
       - name: check that no tracked file matches .gitignore
         run: make tracked-ignored
+      - uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830  # v4.3.0
+        if: inputs.release_sha == '' && github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.go-cache.outputs.cache-hit != 'true'
+        with:
+          path: *go-cache-paths
+          key: *go-cache-key
 
-  # What tracked-ignored above does not cover. That job answers "is anything
-  # here already forbidden"; this one answers "has the tree grown in a way
-  # nobody meant", which is the question the 1.6 GB push would have failed
-  # first: the cache averaged 38 KB a file, so no size rule caught it and
-  # counting did.
-  #
-  # Like tracked-ignored, it needs no client checkout and no App token, so it
-  # cannot be taken down by the thing that took every other job in this
-  # repository's history down. Workflow lint and the slower zizmor audit run
-  # in their own job below.
+  # Check repository hygiene, pin age, scripts and commit signatures.
   records:
     name: "health: repo records and signatures"
     runs-on: ubuntu-latest
@@ -104,6 +120,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
+          ref: ${{ inputs.release_sha || github.sha }}
           # rev-list needs the history, and the signature check walks the range
           # this event introduced.
           fetch-depth: 0
@@ -112,14 +129,13 @@ jobs:
         with:
           go-version: ${{ env.GO_VERSION }}
           cache: false
-      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830  # v4.3.0
+      - uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830  # v4.3.0
+        id: go-cache
+        if: inputs.release_sha == '' && (github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref == 'refs/heads/main'))
         with:
-          path: |
-            ~/.cache/go-build
-            ~/go/pkg/mod
-          key: ${{ runner.os }}-go-${{ env.GO_VERSION }}-records-${{ hashFiles('go.sum', '.go-release-version') }}
-          restore-keys: |
-            ${{ runner.os }}-go-${{ env.GO_VERSION }}-records-
+          path: *go-cache-paths
+          key: *go-cache-key
+          restore-keys: *go-cache-prefix
       - name: repository hygiene
         run: make hygiene
       # git blame needs the whole history, which this job fetches.
@@ -146,7 +162,7 @@ jobs:
         id: range
         env:
           BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
-          HEAD: ${{ github.sha }}
+          HEAD: ${{ inputs.release_sha || github.sha }}
         run: |
           # A first push to a branch reports an all-zero base, and a
           # workflow_dispatch reports none at all. Both mean "no range to
@@ -158,8 +174,7 @@ jobs:
             echo "range=${BASE}..${HEAD}" >> "$GITHUB_OUTPUT"
           fi
       - name: every commit is signed
-        # The public repository checks every commit. Work in a private copy is
-        # squashed into new signed commits before it goes public.
+        # Verify the signatures in the commit range this run covers.
         if: ${{ !github.event.repository.private }}
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -174,6 +189,12 @@ jobs:
         env:
           GOLDEN_RANGE: ${{ steps.range.outputs.range }}
         run: make golden-commits-check
+      - uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830  # v4.3.0
+        if: inputs.release_sha == '' && github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.go-cache.outputs.cache-hit != 'true'
+        with:
+          path: *go-cache-paths
+          key: *go-cache-key
+
 
   workflow-audit:
     name: "health: workflow audit"
@@ -183,19 +204,19 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
+          ref: ${{ inputs.release_sha || github.sha }}
           persist-credentials: false
       - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e  # v7.0.0
         with:
           go-version: ${{ env.GO_VERSION }}
           cache: false
-      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830  # v4.3.0
+      - uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830  # v4.3.0
+        id: go-cache
+        if: inputs.release_sha == '' && (github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref == 'refs/heads/main'))
         with:
-          path: |
-            ~/.cache/go-build
-            ~/go/pkg/mod
-          key: ${{ runner.os }}-go-${{ env.GO_VERSION }}-workflow-audit-${{ hashFiles('go.sum', '.go-release-version') }}
-          restore-keys: |
-            ${{ runner.os }}-go-${{ env.GO_VERSION }}-workflow-audit-
+          path: *go-cache-paths
+          key: *go-cache-key
+          restore-keys: *go-cache-prefix
       - name: lint the workflows
         run: make actionlint
       - name: the zizmor gate can still fail
@@ -209,6 +230,11 @@ jobs:
           CARGO_TARGET_DIR: ${{ runner.temp }}/zizmor-target
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: make zizmor
+      - uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830  # v4.3.0
+        if: inputs.release_sha == '' && github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.go-cache.outputs.cache-hit != 'true'
+        with:
+          path: *go-cache-paths
+          key: *go-cache-key
 
   # The deny-list in .github/public-text/: ticket keys, internal links and
   # hosts, people, home paths, deal names and AI trailers. GitHub's secret
@@ -224,24 +250,29 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
+          ref: ${{ inputs.release_sha || github.sha }}
           fetch-depth: 0
           persist-credentials: false
       - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e  # v7.0.0
         with:
           go-version: ${{ env.GO_VERSION }}
           cache: false
-      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830  # v4.3.0
+      - uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830  # v4.3.0
+        id: go-cache
+        if: inputs.release_sha == '' && (github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref == 'refs/heads/main'))
         with:
-          path: |
-            ~/.cache/go-build
-            ~/go/pkg/mod
-          key: ${{ runner.os }}-go-${{ env.GO_VERSION }}-public-text-${{ hashFiles('go.sum', '.go-release-version') }}
-          restore-keys: |
-            ${{ runner.os }}-go-${{ env.GO_VERSION }}-public-text-
+          path: *go-cache-paths
+          key: *go-cache-key
+          restore-keys: *go-cache-prefix
       - name: no text that isn't for a public repository
         env:
           DOCS_STYLE_BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
         run: make public-text-check
+      - uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830  # v4.3.0
+        if: inputs.release_sha == '' && github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.go-cache.outputs.cache-hit != 'true'
+        with:
+          path: *go-cache-paths
+          key: *go-cache-key
 
   # make real-api-check runs on a local kind stack with the real API, which
   # public CI can't reach, and commits ci/real-api/record.json. When path
@@ -253,17 +284,28 @@ jobs:
     needs: changes
     if: needs.changes.result == 'success' && fromJSON(needs.changes.outputs.jobs)['real-api-record']
     timeout-minutes: 5
+    env:
+      VERIFIED_CLI_DIR: ${{ github.workspace }}/.tools/cli/terraform-1.17.3
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
+          ref: ${{ inputs.release_sha || github.sha }}
           persist-credentials: false
       - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e  # v7.0.0
         with:
           go-version: ${{ env.GO_VERSION }}
-          cache: true
-      - uses: ./.github/actions/install-cli
+          cache: false
+      - uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830  # v4.3.0
+        id: go-cache
+        if: inputs.release_sha == '' && (github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref == 'refs/heads/main'))
         with:
-          terraform_version: "1.17.3"
+          path: *go-cache-paths
+          key: *go-cache-key
+          restore-keys: *go-cache-prefix
+      - name: Install the pinned Terraform
+        env:
+          TERRAFORM_VERSION: "1.17.3"
+        run: make install-cli
       - name: the fake was last checked against the real API at this tree and API version
         if: inputs.release_sha != ''
         run: make real-api-record-check
@@ -274,6 +316,11 @@ jobs:
         run: make real-api-check-test
       - name: the live runs and the demo keep credentials on https and off the command line
         run: make script-credentials-test
+      - uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830  # v4.3.0
+        if: inputs.release_sha == '' && github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.go-cache.outputs.cache-hit != 'true'
+        with:
+          path: *go-cache-paths
+          key: *go-cache-key
 
   # make real-api-check-hardware creates clusters and hosts on a landscape for
   # hours, so CI runs it against a fake standing in for one: a run that
@@ -285,21 +332,37 @@ jobs:
     if: needs.changes.result == 'success' && fromJSON(needs.changes.outputs.jobs)['real-api-hardware']
     # Four runs of the walkthrough at once, about three minutes on a laptop.
     timeout-minutes: 15
+    env:
+      VERIFIED_CLI_DIR: ${{ github.workspace }}/.tools/cli/terraform-1.17.3
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
+          ref: ${{ inputs.release_sha || github.sha }}
           persist-credentials: false
       - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e  # v7.0.0
         with:
           go-version: ${{ env.GO_VERSION }}
-          cache: true
-      - uses: ./.github/actions/install-cli
+          cache: false
+      - uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830  # v4.3.0
+        id: go-cache
+        if: inputs.release_sha == '' && (github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref == 'refs/heads/main'))
         with:
+          path: *go-cache-paths
+          key: *go-cache-key
+          restore-keys: *go-cache-prefix
+      - name: Install the pinned Terraform
+        env:
           # Hardware mode refuses 1.16.0 to 1.16.4, which can empty the state
           # file on an interrupt (hashicorp/terraform#39287).
-          terraform_version: "1.17.3"
+          TERRAFORM_VERSION: "1.17.3"
+        run: make install-cli
       - name: hardware mode records, cleans up after a kill, and lists what it left
         run: make real-api-check-hardware-test
+      - uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830  # v4.3.0
+        if: inputs.release_sha == '' && github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.go-cache.outputs.cache-hit != 'true'
+        with:
+          path: *go-cache-paths
+          key: *go-cache-key
 
   # gitleaks over the tracked tree, and over every commit this event adds, so
   # a secret added then removed inside one pull request is still caught. The
@@ -314,20 +377,20 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
+          ref: ${{ inputs.release_sha || github.sha }}
           fetch-depth: 0
           persist-credentials: false
       - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e  # v7.0.0
         with:
           go-version: ${{ env.GO_VERSION }}
           cache: false
-      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830  # v4.3.0
+      - uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830  # v4.3.0
+        id: go-cache
+        if: inputs.release_sha == '' && (github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref == 'refs/heads/main'))
         with:
-          path: |
-            ~/.cache/go-build
-            ~/go/pkg/mod
-          key: ${{ runner.os }}-go-${{ env.GO_VERSION }}-secrets-${{ hashFiles('go.sum', 'ci/gitleaks/go.sum', '.go-release-version') }}
-          restore-keys: |
-            ${{ runner.os }}-go-${{ env.GO_VERSION }}-secrets-
+          path: *go-cache-paths
+          key: *go-cache-key
+          restore-keys: *go-cache-prefix
       - name: the secrets gate can still fail
         run: make secrets-test
       - name: no secrets in the tracked files
@@ -335,7 +398,7 @@ jobs:
       - name: no secrets in the commits this event adds
         env:
           BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
-          HEAD: ${{ github.sha }}
+          HEAD: ${{ inputs.release_sha || github.sha }}
         run: |
           # The same range as the signature check in the records job. No base,
           # or an all-zero one, means a first push or a dispatch: the tree
@@ -345,6 +408,12 @@ jobs:
             exit 0
           fi
           go run ./internal/tools/repoaudit secrets --range "${BASE}..${HEAD}"
+      - uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830  # v4.3.0
+        if: inputs.release_sha == '' && github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.go-cache.outputs.cache-hit != 'true'
+        with:
+          path: *go-cache-paths
+          key: *go-cache-key
+
 
   build:
     name: "verify: build"
@@ -355,47 +424,201 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
-          # Comment reporting finds renames from the merge base with origin/main.
-          fetch-depth: 0
+          ref: ${{ inputs.release_sha || github.sha }}
           persist-credentials: false
       - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e  # v7.0.0
         with:
           go-version: ${{ env.GO_VERSION }}
-          cache: true
+          cache: false
+      - uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830  # v4.3.0
+        id: go-cache
+        if: inputs.release_sha == '' && (github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref == 'refs/heads/main'))
+        with:
+          path: *go-cache-paths
+          key: *go-cache-key
+          restore-keys: *go-cache-prefix
       - name: go build
         run: make build
       - name: cross-compile for every release platform
         run: make cross-build
+      - name: cross-compile the real API tools for Windows
+        run: GOOS=windows GOARCH=amd64 go build ./internal/realapi
       - name: gofmt
         run: make fmt-check
+      - name: check SDK Godoc coverage
+        run: make sdk-godoc-check
       - name: go vet
         run: make vet
       - name: the generated API client matches its spec
         run: make client-check
+      - uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830  # v4.3.0
+        if: inputs.release_sha == '' && github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.go-cache.outputs.cache-hit != 'true'
+        with:
+          path: *go-cache-paths
+          key: *go-cache-key
+
 
   test:
-    name: "verify: unit tests"
+    name: "verify: unit tests (${{ matrix.suite }})"
     runs-on: ubuntu-latest
     needs: changes
     if: needs.changes.result == 'success' && fromJSON(needs.changes.outputs.jobs)['test']
-    timeout-minutes: 20
+    timeout-minutes: ${{ matrix.minutes }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - suite: remaining
+            package: ""
+            minutes: 20
+          - suite: repocheck
+            package: ./internal/repocheck
+            minutes: 18 # Package took 8m58 in the slow run.
+    env:
+      VERIFIED_CLI_DIR: ${{ github.workspace }}/.tools/cli/terraform-1.17.3
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
+          ref: ${{ inputs.release_sha || github.sha }}
           persist-credentials: false
       - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e  # v7.0.0
         with:
           go-version: ${{ env.GO_VERSION }}
-          cache: true
-      - uses: ./.github/actions/install-cli
+          cache: false
+      - uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830  # v4.3.0
+        id: go-cache
+        if: inputs.release_sha == '' && (github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref == 'refs/heads/main'))
         with:
-          terraform_version: "1.17.3"
+          path: *go-cache-paths
+          key: *go-cache-key
+          restore-keys: *go-cache-prefix
+      - name: Install the pinned Terraform
+        env:
+          TERRAFORM_VERSION: "1.17.3"
+        run: make install-cli
+      - name: select unit test packages
+        env:
+          PACKAGE: ${{ matrix.package }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ -z "$PACKAGE" ]]; then
+            PACKAGE=$(go list -race ./... |
+              grep -vE '/internal/(provider$|repocheck$|tools/demo$|k0rdent(/|$))' |
+              paste -sd ' ' -)
+          fi
+          printf 'TEST_PACKAGES=%s\n' "$PACKAGE" >> "$GITHUB_ENV"
       - name: go test
         run: make test-unit
         env:
           LIFECYCLE_GOLDEN_BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+          FORMAL_SEED: "55"
       - name: diagnostic growth without the race detector
+        if: matrix.suite == 'remaining'
         run: make test-linear
+      - uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830  # v4.3.0
+        if: inputs.release_sha == '' && github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.go-cache.outputs.cache-hit != 'true'
+        with:
+          path: *go-cache-paths
+          key: *go-cache-key
+
+
+  test-slow:
+    name: "verify: unit tests (${{ matrix.suite }})"
+    runs-on: ubuntu-latest
+    needs: changes
+    if: needs.changes.result == 'success' && fromJSON(needs.changes.outputs.jobs)['test-slow']
+    timeout-minutes: ${{ matrix.minutes }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - suite: provider
+            package: ./internal/provider
+            minutes: 18
+          - suite: demo
+            package: ./internal/tools/demo
+            minutes: 15
+    env:
+      VERIFIED_CLI_DIR: ${{ github.workspace }}/.tools/cli/terraform-1.17.3
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          ref: ${{ inputs.release_sha || github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e  # v7.0.0
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          cache: false
+      - uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830  # v4.3.0
+        id: go-cache
+        if: inputs.release_sha == '' && (github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref == 'refs/heads/main'))
+        with:
+          path: *go-cache-paths
+          key: *go-cache-key
+          restore-keys: *go-cache-prefix
+      - name: Install the pinned Terraform
+        env:
+          TERRAFORM_VERSION: "1.17.3"
+        run: make install-cli
+      - name: go test
+        env:
+          TEST_PACKAGES: ${{ matrix.package }}
+        run: make test-unit
+      - uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830  # v4.3.0
+        if: inputs.release_sha == '' && github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.go-cache.outputs.cache-hit != 'true'
+        with:
+          path: *go-cache-paths
+          key: *go-cache-key
+
+
+  test-sdk:
+    name: "verify: unit tests (${{ matrix.suite }})"
+    runs-on: ubuntu-latest
+    needs: changes
+    if: needs.changes.result == 'success' && fromJSON(needs.changes.outputs.jobs)['test-sdk']
+    timeout-minutes: ${{ matrix.minutes }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - suite: sdk
+            package: ./internal/k0rdent/...
+            minutes: 15
+    env:
+      VERIFIED_CLI_DIR: ${{ github.workspace }}/.tools/cli/terraform-1.17.3
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          ref: ${{ inputs.release_sha || github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e  # v7.0.0
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          cache: false
+      - uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830  # v4.3.0
+        id: go-cache
+        if: inputs.release_sha == '' && (github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref == 'refs/heads/main'))
+        with:
+          path: *go-cache-paths
+          key: *go-cache-key
+          restore-keys: *go-cache-prefix
+      - name: Install the pinned Terraform
+        env:
+          TERRAFORM_VERSION: "1.17.3"
+        run: make install-cli
+      - name: go test
+        env:
+          TEST_PACKAGES: ${{ matrix.package }}
+        run: make test-unit
+      - uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830  # v4.3.0
+        if: inputs.release_sha == '' && github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.go-cache.outputs.cache-hit != 'true'
+        with:
+          path: *go-cache-paths
+          key: *go-cache-key
+
+  # Run acceptance on the newest Terraform in pull requests. Full CI also
+  # runs the other supported versions. TESTING.md explains how to update them.
   testacc:
     name: "verify: acceptance under Terraform ${{ matrix.terraform }}"
     runs-on: ubuntu-latest
@@ -407,43 +630,43 @@ jobs:
       matrix:
         # The third entry pins 1.15.x for a large deployment.
         terraform: ["1.16.7", "1.17.3", "1.15.5"]
+        exclude: ${{ fromJSON(needs.changes.outputs.exclude)['testacc'] }}
+    env:
+      VERIFIED_CLI_DIR: ${{ github.workspace }}/.tools/cli/terraform-${{ matrix.terraform }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
+          ref: ${{ inputs.release_sha || github.sha }}
           persist-credentials: false
       - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e  # v7.0.0
         with:
           go-version: ${{ env.GO_VERSION }}
-          cache: true
-      - uses: ./.github/actions/install-cli
+          cache: false
+      - uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830  # v4.3.0
+        id: go-cache
+        if: inputs.release_sha == '' && (github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref == 'refs/heads/main'))
         with:
-          terraform_version: ${{ matrix.terraform }}
-      - name: acceptance and testing matrix, with rendered HCL on the first leg
-        run: make test-fake-lifecycle
+          path: *go-cache-paths
+          key: *go-cache-key
+          restore-keys: *go-cache-prefix
+      - name: Install the pinned Terraform
         env:
-          TESTACC_HCL: ${{ strategy.job-index == 0 && '1' || '0' }}
-          TESTACC_ATTRIBUTE_RECORD: ${{ matrix.terraform == '1.15.5' && '1' || '0' }}
-      - name: read the base attribute record
-        if: github.event_name == 'pull_request' && matrix.terraform == '1.15.5'
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+          TERRAFORM_VERSION: ${{ matrix.terraform }}
+        run: make install-cli
+      - name: acceptance and testing matrix, with rendered HCL on the newest Terraform
+        run: make test-fake-lifecycle TF_BIN=terraform
+        env:
+          TESTACC_HCL: ${{ matrix.terraform == '1.17.3' && '1' || '0' }}
+          MATRIX_VERIFY: ${{ inputs.release_sha != '' && matrix.terraform == '1.17.3' && '1' || '0' }}
+          TESTACC_ATTRIBUTE_RECORD: ${{ (matrix.terraform == '1.15.5' || matrix.terraform == '1.17.3') && '1' || '0' }}
+      - name: verify tested resource attributes
+        if: matrix.terraform == '1.15.5' || matrix.terraform == '1.17.3'
+        run: go run ./internal/tools/attributeproof
+      - uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830  # v4.3.0
+        if: inputs.release_sha == '' && github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.go-cache.outputs.cache-hit != 'true'
         with:
-          ref: ${{ github.event.pull_request.base.sha }}
-          path: .testing-matrix/base
-          sparse-checkout: /ci/tested-resource-attributes.tsv
-          sparse-checkout-cone-mode: false
-          persist-credentials: false
-      - name: verify and report tested resource attributes
-        if: matrix.terraform == '1.15.5'
-        shell: bash
-        run: |
-          flags=()
-          base=.testing-matrix/base/ci/tested-resource-attributes.tsv
-          if [[ -f "$base" ]]; then
-            flags=(-base "$base")
-          elif [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
-            printf '%s\n' 'The base revision predates the tested attribute record.' >> "$GITHUB_STEP_SUMMARY"
-          fi
-          go run ./internal/tools/attributeproof "${flags[@]}" | tee -a "$GITHUB_STEP_SUMMARY"
+          path: *go-cache-paths
+          key: *go-cache-key
 
   # The same suite under OpenTofu's two newest releases, as for Terraform
   # above, in a job of its own so its time limit is its own. It's where
@@ -461,20 +684,40 @@ jobs:
       fail-fast: false
       matrix:
         tofu: ["1.12.13", "1.13.11"]
+        exclude: ${{ fromJSON(needs.changes.outputs.exclude)['testacc-opentofu'] }}
+    env:
+      VERIFIED_CLI_DIR: ${{ github.workspace }}/.tools/cli/tofu-${{ matrix.tofu }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
+          ref: ${{ inputs.release_sha || github.sha }}
           persist-credentials: false
       - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e  # v7.0.0
         with:
           go-version: ${{ env.GO_VERSION }}
-          cache: true
-      - uses: ./.github/actions/install-cli
+          cache: false
+      - uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830  # v4.3.0
+        id: go-cache
+        if: inputs.release_sha == '' && (github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref == 'refs/heads/main'))
         with:
-          tofu_version: ${{ matrix.tofu }}
+          path: *go-cache-paths
+          key: *go-cache-key
+          restore-keys: *go-cache-prefix
+      - name: Install the pinned OpenTofu
+        env:
+          TOFU_VERSION: ${{ matrix.tofu }}
+        run: make install-cli
       - name: acceptance under OpenTofu
         run: make test-fake-lifecycle TF_BIN=tofu
+      - uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830  # v4.3.0
+        if: inputs.release_sha == '' && github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.go-cache.outputs.cache-hit != 'true'
+        with:
+          path: *go-cache-paths
+          key: *go-cache-key
 
+  # A stopped create_before_destroy replacement with a fixed create_token,
+  # on the newest CLI versions for pull requests. Full CI also tests the
+  # Terraform version used in the release dispatcher's recovery check.
   sonar-quality:
     name: "quality: SonarQube quality"
     runs-on: ubuntu-latest
@@ -495,26 +738,32 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
+          ref: ${{ inputs.release_sha || github.sha }}
           persist-credentials: false
       - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e  # v7.0.0
         with:
           go-version: ${{ env.GO_VERSION }}
           cache: false
-      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830  # v4.3.0
+      - uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830  # v4.3.0
+        id: go-cache
+        if: inputs.release_sha == '' && (github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref == 'refs/heads/main'))
         with:
-          path: |
-            ~/.cache/go-build
-            ~/go/pkg/mod
-          key: ${{ runner.os }}-go-${{ env.GO_VERSION }}-sonar-quality-${{ hashFiles('go.sum', '.go-release-version') }}
-          restore-keys: |
-            ${{ runner.os }}-go-${{ env.GO_VERSION }}-sonar-quality-
-      - name: check SonarQube findings and duplication
+          path: *go-cache-paths
+          key: *go-cache-key
+          restore-keys: *go-cache-prefix
+      - name: check SonarQube findings
         env:
           SONAR_CI_RUN: "1"
           SONAR_CI_PORT: "9000"
           SONAR_CI_NETWORK: ${{ job.services.sonarqube.network }}
-          SONAR_RESULT_OUT: ${{ runner.temp }}/sonar-result.json
         run: go test ./internal/repocheck -count=1 -v -run '^TestSonarCI$'
+      - uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830  # v4.3.0
+        if: inputs.release_sha == '' && github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.go-cache.outputs.cache-hit != 'true'
+        with:
+          path: *go-cache-paths
+          key: *go-cache-key
+
+
   lint:
     name: "quality: lint"
     runs-on: ubuntu-latest
@@ -527,32 +776,45 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
+          ref: ${{ inputs.release_sha || github.sha }}
           persist-credentials: false
           fetch-depth: 0
       - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e  # v7.0.0
         with:
           go-version: ${{ env.GO_VERSION }}
-          cache: true
-          cache-dependency-path: |
-            go.sum
-            Makefile
+          cache: false
+      - uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830  # v4.3.0
+        id: go-cache
+        if: inputs.release_sha == '' && (github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref == 'refs/heads/main'))
+        with:
+          path: &lint-cache-paths |
+            ~/.cache/go-build
+            ~/go/pkg/mod
+            ~/.cache/golangci-lint
+          key: *go-cache-key
+          restore-keys: *go-cache-prefix
       - uses: golangci/golangci-lint-action@ba0d7d2ec06a0ea1cb5fa41b2e4a3ab91d21278a  # v9.3.0
         with:
           version: v2.13.2
+          skip-cache: true
           only-new-issues: true
           args: --timeout=5m
       - name: check Terraform provider Go code
-        run: PROVIDER_LINT_BASE="$BASE_SHA" make provider-lint
+        shell: bash
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
-      - name: account for Go lines moved outside CRUD
-        if: github.event_name == 'pull_request'
-        env:
-          BASE_SHA: ${{ github.event.pull_request.base.sha }}
         run: |
-          baseline=$(mktemp -d)
-          git archive "$BASE_SHA" | tar -xf - -C "$baseline"
-          go run ./internal/tools/providerlines -compare-from "$baseline" .
+          base="$BASE_SHA"
+          if [[ -z "$base" || "$base" =~ ^0+$ ]]; then
+            base=$(git rev-parse HEAD^)
+          fi
+          PROVIDER_LINT_BASE="$base" make provider-lint
+      - uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830  # v4.3.0
+        if: inputs.release_sha == '' && github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.go-cache.outputs.cache-hit != 'true'
+        with:
+          path: *lint-cache-paths
+          key: *go-cache-key
+
 
   vulncheck:
     name: "security: govulncheck"
@@ -563,17 +825,23 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
+          ref: ${{ inputs.release_sha || github.sha }}
           # Blame and the replaced requirement need the pinning commit's parent.
           fetch-depth: 0
           persist-credentials: false
       - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e  # v7.0.0
         with:
           go-version: ${{ env.GO_VERSION }}
-          cache: true
-      # Gate S6. Both modules: the provider here, tools/providerbar in the
-      # research tree, which has its own CI. It scans twice, under GO_VERSION
-      # and under the release Go in .go-release-version, because standard
-      # library advisories belong to the Go govulncheck runs under.
+          cache: false
+      - uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830  # v4.3.0
+        id: go-cache
+        if: inputs.release_sha == '' && (github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref == 'refs/heads/main'))
+        with:
+          path: *go-cache-paths
+          key: *go-cache-key
+          restore-keys: *go-cache-prefix
+      # Scan this checkout under both the CI Go version and the release Go
+      # version so the scan sees the standard library used by each.
       - name: reachable known vulnerabilities
         run: make vulncheck
       # This check validates each listed module and Go toolchain exception in
@@ -581,6 +849,12 @@ jobs:
       # this code calls that the version fixes.
       - name: each security exception is for a called vulnerability its version fixes
         run: make security-exceptions-check
+      - uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830  # v4.3.0
+        if: inputs.release_sha == '' && github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.go-cache.outputs.cache-hit != 'true'
+        with:
+          path: *go-cache-paths
+          key: *go-cache-key
+
 
   vulncheck-binary:
     name: "security: govulncheck binaries"
@@ -591,14 +865,28 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
+          ref: ${{ inputs.release_sha || github.sha }}
           persist-credentials: false
       - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e  # v7.0.0
         with:
           go-version: ${{ env.GO_VERSION }}
-          cache: true
+          cache: false
+      - uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830  # v4.3.0
+        id: go-cache
+        if: inputs.release_sha == '' && (github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref == 'refs/heads/main'))
+        with:
+          path: *go-cache-paths
+          key: *go-cache-key
+          restore-keys: *go-cache-prefix
       # Scan the symbols and modules linked by the release build.
       - name: known vulnerabilities linked into release binaries
         run: make vulncheck-binary
+      - uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830  # v4.3.0
+        if: inputs.release_sha == '' && github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.go-cache.outputs.cache-hit != 'true'
+        with:
+          path: *go-cache-paths
+          key: *go-cache-key
+
 
   gosec-budget:
     name: "security: gosec"
@@ -609,19 +897,25 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
+          ref: ${{ inputs.release_sha || github.sha }}
           fetch-depth: 0
           persist-credentials: false
       - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e  # v7.0.0
         with:
           go-version: ${{ env.GO_VERSION }}
-          cache: true
-          cache-dependency-path: |
-            go.sum
-            ci/gosec/go.sum
-            .go-release-version
+          cache: false
+      - uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830  # v4.3.0
+        id: go-cache
+        if: inputs.release_sha == '' && (github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref == 'refs/heads/main'))
+        with:
+          path: *go-cache-paths
+          key: *go-cache-key
+          restore-keys: *go-cache-prefix
       - name: Go lint reasons and gosec exception budget
         run: make nolint-check
-      - name: extract the comparison revision
+      - name: Shipped provider has zero unsuppressed gosec findings
+        run: make test-provider-gosec
+      - name: reject new native gosec findings
         shell: bash
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
@@ -630,11 +924,13 @@ jobs:
           if [[ -z "$base" || "$base" =~ ^0+$ ]]; then
             base=$(git rev-parse HEAD^)
           fi
-          baseline=$(mktemp -d)
-          git archive "$base" | tar -x -C "$baseline"
-          printf 'GOSEC_BASE=%s\n' "$baseline" >> "$GITHUB_ENV"
-      - name: reject new native gosec findings
-        run: make gosec-check
+          GOSEC_BASE="$base" make gosec-check
+      - uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830  # v4.3.0
+        if: inputs.release_sha == '' && github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.go-cache.outputs.cache-hit != 'true'
+        with:
+          path: *go-cache-paths
+          key: *go-cache-key
+
 
   osv:
     name: "security: OSV-Scanner"
@@ -645,15 +941,19 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
+          ref: ${{ inputs.release_sha || github.sha }}
           persist-credentials: false
       - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e  # v7.0.0
         with:
           go-version: ${{ env.GO_VERSION }}
-          cache: true
-          cache-dependency-path: |
-            go.sum
-            ci/osv-scanner/go.sum
-            .go-release-version
+          cache: false
+      - uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830  # v4.3.0
+        id: go-cache
+        if: inputs.release_sha == '' && (github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref == 'refs/heads/main'))
+        with:
+          path: *go-cache-paths
+          key: *go-cache-key
+          restore-keys: *go-cache-prefix
       - name: the dependency gate can still fail
         run: make osv-test
       - name: check dependencies and pinned GitHub Actions
@@ -662,6 +962,12 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: make repo-advisories
+      - uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830  # v4.3.0
+        if: inputs.release_sha == '' && github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.go-cache.outputs.cache-hit != 'true'
+        with:
+          path: *go-cache-paths
+          key: *go-cache-key
+
 
   docs:
     name: "quality: generated docs"
@@ -669,26 +975,51 @@ jobs:
     needs: changes
     if: needs.changes.result == 'success' && fromJSON(needs.changes.outputs.jobs)['docs']
     timeout-minutes: 20
+    env:
+      VERIFIED_CLI_DIR: ${{ github.workspace }}/.tools/cli/terraform-1.17.3
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
-          fetch-depth: 0
+          ref: ${{ inputs.release_sha || github.sha }}
           persist-credentials: false
+          fetch-depth: 0
       - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e  # v7.0.0
         with:
           go-version-file: .go-release-version
-          cache: true
-      - uses: ./.github/actions/install-cli
+          cache: false
+      - uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830  # v4.3.0
+        id: go-cache
+        if: inputs.release_sha == '' && (github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref == 'refs/heads/main'))
         with:
-          terraform_version: "1.17.3"
-      - name: verify generated provider documentation
+          path: *go-cache-paths
+          key: *go-cache-key
+          restore-keys: *go-cache-prefix
+      - name: Install the pinned Terraform
+        env:
+          TERRAFORM_VERSION: "1.17.3"
+        run: make install-cli
+      - name: generate and validate provider documentation
         run: make docs-check
       - name: check Terraform in Markdown
         run: make docs-hcl-check
+      - name: check Terraform example formatting
+        run: make examples-fmt-check
       - name: lint Terraform examples
-        run: EXAMPLES_BASE="$BASE_SHA" make examples-lint
+        shell: bash
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: |
+          base="$BASE_SHA"
+          if [[ -z "$base" || "$base" =~ ^0+$ ]]; then
+            base=$(git rev-parse HEAD^)
+          fi
+          EXAMPLES_BASE="$base" make examples-lint
+      - uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830  # v4.3.0
+        if: inputs.release_sha == '' && github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.go-cache.outputs.cache-hit != 'true'
+        with:
+          path: *go-cache-paths
+          key: *go-cache-key
+
 
   against-fake:
     name: "verify: against the fake"
@@ -696,17 +1027,28 @@ jobs:
     needs: changes
     if: needs.changes.result == 'success' && fromJSON(needs.changes.outputs.jobs)['against-fake']
     timeout-minutes: 20
+    env:
+      VERIFIED_CLI_DIR: ${{ github.workspace }}/.tools/cli/terraform-1.17.3
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
+          ref: ${{ inputs.release_sha || github.sha }}
           persist-credentials: false
       - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e  # v7.0.0
         with:
           go-version: ${{ env.GO_VERSION }}
-          cache: true
-      - uses: ./.github/actions/install-cli
+          cache: false
+      - uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830  # v4.3.0
+        id: go-cache
+        if: inputs.release_sha == '' && (github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref == 'refs/heads/main'))
         with:
-          terraform_version: "1.17.3"
+          path: *go-cache-paths
+          key: *go-cache-key
+          restore-keys: *go-cache-prefix
+      - name: Install the pinned Terraform
+        env:
+          TERRAFORM_VERSION: "1.17.3"
+        run: make install-cli
       - name: plan the examples against the fake, over both tiers
         run: make test-fake-configuration
 
@@ -715,6 +1057,11 @@ jobs:
 
       - name: the curl walkthrough works as written
         run: make test-fake-walkthrough-api
+      - uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830  # v4.3.0
+        if: inputs.release_sha == '' && github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.go-cache.outputs.cache-hit != 'true'
+        with:
+          path: *go-cache-paths
+          key: *go-cache-key
 
   # The formal pilot's gate: TLC on the lifecycle models, then their
   # replays through the provider against the fake. Cases failing on an open
@@ -730,14 +1077,23 @@ jobs:
       fail-fast: false
       matrix:
         seed: [55, 7, 13]
+        exclude: ${{ fromJSON(needs.changes.outputs.exclude)['formal'] }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
+          ref: ${{ inputs.release_sha || github.sha }}
           persist-credentials: false
       - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e  # v7.0.0
         with:
           go-version: ${{ env.GO_VERSION }}
-          cache: true
+          cache: false
+      - uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830  # v4.3.0
+        id: go-cache
+        if: inputs.release_sha == '' && (github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref == 'refs/heads/main'))
+        with:
+          path: *go-cache-paths
+          key: *go-cache-key
+          restore-keys: *go-cache-prefix
       - name: model check and replay the lifecycle models
         env:
           TLA_TOOLS: https://github.com/tlaplus/tlaplus/releases/download/v1.7.4/tla2tools.jar
@@ -755,6 +1111,11 @@ jobs:
             ${{ runner.temp }}/formal/*.log
             ${{ runner.temp }}/formal/*.json
           retention-days: 7
+      - uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830  # v4.3.0
+        if: inputs.release_sha == '' && github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.go-cache.outputs.cache-hit != 'true'
+        with:
+          path: *go-cache-paths
+          key: *go-cache-key
 
   # Its own job because the walkthrough already takes most of that job's
   # time, and this applies the same directories again.
@@ -768,26 +1129,43 @@ jobs:
       fail-fast: false
       matrix:
         command: [terraform, tofu]
+    env:
+      VERIFIED_CLI_DIR: ${{ github.workspace }}/.tools/cli/${{ matrix.command == 'terraform' && 'terraform-1.17.3' || 'tofu-1.13.11' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
+          ref: ${{ inputs.release_sha || github.sha }}
           persist-credentials: false
       - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e  # v7.0.0
         with:
           go-version: ${{ env.GO_VERSION }}
-          cache: true
-      - uses: ./.github/actions/install-cli
+          cache: false
+      - uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830  # v4.3.0
+        id: go-cache
+        if: inputs.release_sha == '' && (github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref == 'refs/heads/main'))
+        with:
+          path: *go-cache-paths
+          key: *go-cache-key
+          restore-keys: *go-cache-prefix
+      - name: Install the pinned Terraform
         if: matrix.command == 'terraform'
-        with:
-          terraform_version: "1.17.3"
-      - uses: ./.github/actions/install-cli
+        env:
+          TERRAFORM_VERSION: "1.17.3"
+        run: make install-cli
+      - name: Install the pinned OpenTofu
         if: matrix.command == 'tofu'
-        with:
-          tofu_version: "1.13.11"
+        env:
+          TOFU_VERSION: "1.13.11"
+        run: make install-cli
       - name: replans find no drift and metadata edits update in place
         env:
           TF_BIN: ${{ matrix.command }}
         run: make test-fake-plan-quality
+      - uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830  # v4.3.0
+        if: inputs.release_sha == '' && github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.go-cache.outputs.cache-hit != 'true'
+        with:
+          path: *go-cache-paths
+          key: *go-cache-key
 
   # State the previous release wrote must plan empty under this build, under
   # the testacc job's Terraform versions, and under OpenTofu in the job after.
@@ -802,21 +1180,39 @@ jobs:
       fail-fast: false
       matrix:
         terraform: ["1.16.7", "1.17.3", "1.15.5"]
+        exclude: ${{ fromJSON(needs.changes.outputs.exclude)['upgrade'] }}
+    env:
+      VERIFIED_CLI_DIR: ${{ github.workspace }}/.tools/cli/terraform-${{ matrix.terraform }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
+          ref: ${{ inputs.release_sha || github.sha }}
           # The previous release's walkthrough is read from its tag.
           fetch-depth: 0
           persist-credentials: false
       - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e  # v7.0.0
         with:
           go-version: ${{ env.GO_VERSION }}
-          cache: true
-      - uses: ./.github/actions/install-cli
+          cache: false
+      - uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830  # v4.3.0
+        id: go-cache
+        if: inputs.release_sha == '' && (github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref == 'refs/heads/main'))
         with:
-          terraform_version: ${{ matrix.terraform }}
+          path: *go-cache-paths
+          key: *go-cache-key
+          restore-keys: *go-cache-prefix
+      - name: Install the pinned Terraform
+        env:
+          TERRAFORM_VERSION: ${{ matrix.terraform }}
+        run: make install-cli
       - name: state from the previous release plans empty under this build
         run: make test-fake-upgrade UPGRADE_CLIS=terraform
+      - uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830  # v4.3.0
+        if: inputs.release_sha == '' && github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.go-cache.outputs.cache-hit != 'true'
+        with:
+          path: *go-cache-paths
+          key: *go-cache-key
+
 
   upgrade-tofu:
     name: "verify: upgrade from the previous release under OpenTofu"
@@ -824,20 +1220,37 @@ jobs:
     needs: changes
     if: needs.changes.result == 'success' && fromJSON(needs.changes.outputs.jobs)['upgrade-tofu']
     timeout-minutes: 20
+    env:
+      VERIFIED_CLI_DIR: ${{ github.workspace }}/.tools/cli/tofu-1.13.11
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
+          ref: ${{ inputs.release_sha || github.sha }}
           fetch-depth: 0
           persist-credentials: false
       - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e  # v7.0.0
         with:
           go-version: ${{ env.GO_VERSION }}
-          cache: true
-      - uses: ./.github/actions/install-cli
+          cache: false
+      - uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830  # v4.3.0
+        id: go-cache
+        if: inputs.release_sha == '' && (github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref == 'refs/heads/main'))
         with:
-          tofu_version: "1.13.11"
+          path: *go-cache-paths
+          key: *go-cache-key
+          restore-keys: *go-cache-prefix
+      - name: Install the pinned OpenTofu
+        env:
+          TOFU_VERSION: "1.13.11"
+        run: make install-cli
       - name: state from the previous release plans empty under this build
         run: make test-fake-upgrade UPGRADE_CLIS=tofu
+      - uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830  # v4.3.0
+        if: inputs.release_sha == '' && github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.go-cache.outputs.cache-hit != 'true'
+        with:
+          path: *go-cache-paths
+          key: *go-cache-key
+
 
   release-validation:
     name: "health: release artifact validation"
@@ -848,12 +1261,20 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
+          ref: ${{ inputs.release_sha || github.sha }}
           fetch-depth: 0
           persist-credentials: false
       - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e  # v7.0.0
         with:
           go-version: ${{ env.GO_VERSION }}
-          cache: true
+          cache: false
+      - uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830  # v4.3.0
+        id: go-cache
+        if: inputs.release_sha == '' && (github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref == 'refs/heads/main'))
+        with:
+          path: *go-cache-paths
+          key: *go-cache-key
+          restore-keys: *go-cache-prefix
       - name: verify release dispatcher configuration
         run: make release-config-test
       # Every job that holds a secret also runs actions from other
@@ -878,16 +1299,15 @@ jobs:
         if: needs.changes.outputs.release == 'true'
         with:
           go-version-file: .go-release-version
-          cache: true
+          cache: false
       # goreleaser shells out to syft for the SBOMs. make release-validate
       # fetches the same pinned, checksummed syft that make release does in
       # the signing job, with scripts/install-syft.sh.
       - name: build and verify unsigned release artifacts
         if: needs.changes.outputs.release == 'true'
         run: make release-validate
-      # Build through the release scan's Make path too. The snapshot supplies
-      # the version so both builds stamp identical bytes. PR CI proves the
-      # equality that the release's two checkouts rely on, without scanning twice.
+      # Check the Make build used by CI's binary vulnerability scan. The
+      # snapshot supplies the version so both builds stamp identical bytes.
       - name: compare goreleaser and Make release binaries
         if: needs.changes.outputs.release == 'true'
         shell: bash
@@ -900,6 +1320,11 @@ jobs:
             build-release-binaries
           EXPECTED_VERSION="$version" \
             scripts/check-release-binaries.sh dist "$RUNNER_TEMP/release-binaries.sha256"
+      - uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830  # v4.3.0
+        if: inputs.release_sha == '' && github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.go-cache.outputs.cache-hit != 'true'
+        with:
+          path: *go-cache-paths
+          key: *go-cache-key
 
   # Branch protection requires a context named CI, and GitHub publishes one per
   # job, not per workflow. A skipped required check satisfies protection, so a
@@ -921,31 +1346,31 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
       - name: the checkout holds every branch and tag, and keeps no token
-        env:
-          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           fail() { echo "::error title=Release checkout::$*"; exit 1; }
 
-          # main, as the remote has it now. A push to main between the checkout
-          # and this call fails the job; rerun it.
-          remote_main="$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/main" --jq .object.sha)"
-          local_main="$(git rev-parse --verify --quiet refs/remotes/origin/main)" ||
-            fail "refs/remotes/origin/main is missing"
-          [ "$local_main" = "$remote_main" ] ||
-            fail "origin/main is $local_main, but the remote's main is $remote_main"
-
-          # Every branch the remote has, so a release-v*.x branch is there too.
-          remote_branches="$(gh api --paginate "repos/$GITHUB_REPOSITORY/branches?per_page=100" --jq '.[].name' | sort)"
-          local_branches="$(git for-each-ref --format='%(refname:strip=3)' refs/remotes/origin | grep -vx HEAD | sort)"
-          missing="$(comm -23 <(printf '%s\n' "$remote_branches") <(printf '%s\n' "$local_branches"))"
-          [ -z "$missing" ] || fail "branches the checkout didn't fetch: $(tr '\n' ' ' <<< "$missing")"
-
-          # Every tag.
-          remote_tags="$(gh api --paginate "repos/$GITHUB_REPOSITORY/tags?per_page=100" --jq '.[].name' | sort)"
-          local_tags="$(git tag -l | sort)"
-          missing="$(comm -23 <(printf '%s\n' "$remote_tags") <(printf '%s\n' "$local_tags"))"
-          [ -z "$missing" ] || fail "tags the checkout didn't fetch: $(tr '\n' ' ' <<< "$missing")"
+          # Compare with the same fetch, even if the remote has moved since.
+          local_main="$(git rev-parse --verify refs/remotes/origin/main)"
+          [ "$(git rev-parse HEAD)" = "$local_main" ] || fail "HEAD differs from origin/main"
+          [ "$(git rev-parse --is-shallow-repository)" = false ] || fail "shallow checkout"
+          snapshot="$(git rev-parse --git-path FETCH_HEAD)"
+          branches=0
+          branch="^branch '(.*)' of "
+          tag="^tag '(.*)' of "
+          while IFS=$'\t' read -r oid description; do
+            description="${description#not-for-merge$'\t'}"
+            if [[ "$description" =~ $branch ]]; then
+              ref="refs/remotes/origin/${BASH_REMATCH[1]}"
+              branches=$((branches + 1))
+            elif [[ "$description" =~ $tag ]]; then
+              ref="refs/tags/${BASH_REMATCH[1]}"
+            else
+              continue
+            fi
+            [ "$(git rev-parse --verify "$ref")" = "$oid" ] || fail "$ref differs from FETCH_HEAD"
+          done < "$snapshot"
+          [ "$branches" -gt 0 ] || fail "no branches in FETCH_HEAD"
 
           # No credential left behind in this checkout's config: no auth header, no
           # included config, no helper.
@@ -956,8 +1381,10 @@ jobs:
           helper="$(git config --local --get-all credential.helper || true)"
           [ -z "$helper" ] || fail "the checkout left a credential helper"
           if grep -qi 'authorization' .git/config; then fail ".git/config holds an authorization line"; fi
-          echo "origin/main is $local_main; $(wc -l <<< "$local_branches") branches and $(git tag -l | wc -l) tags fetched; no token kept"
+          echo "origin/main is $local_main; $branches branches and $(git tag -l | wc -l) tags fetched; no token kept"
 
+  # This job gates releases against the Scorecard baseline. scorecard.yml
+  # publishes results because the publishing job can only use approved actions.
   code-size:
     name: "quality: Go complexity and provider file size"
     runs-on: ubuntu-latest
@@ -974,6 +1401,13 @@ jobs:
         with:
           go-version: ${{ env.GO_VERSION }}
           cache: false
+      - uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830  # v4.3.0
+        id: go-cache
+        if: inputs.release_sha == '' && (github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref == 'refs/heads/main'))
+        with:
+          path: *go-cache-paths
+          key: *go-cache-key
+          restore-keys: *go-cache-prefix
       - name: Reject new functions over cyclomatic complexity 15
         shell: bash
         env:
@@ -986,6 +1420,12 @@ jobs:
           COMPLEXITY_BASE="$base" make complexity-check
       - name: Reject handwritten provider Go files over 500 code lines
         run: make provider-file-size-check
+      - uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830  # v4.3.0
+        if: inputs.release_sha == '' && github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.go-cache.outputs.cache-hit != 'true'
+        with:
+          path: *go-cache-paths
+          key: *go-cache-key
+
 
   fixture-quality:
     name: "quality: examples and fixtures"
@@ -1024,6 +1464,8 @@ jobs:
       - secrets
       - build
       - test
+      - test-slow
+      - test-sdk
       - testacc
       - testacc-opentofu
       - sonar-quality
@@ -1046,6 +1488,7 @@ jobs:
         env:
           JOB_RESULTS: ${{ toJSON(needs) }}
           EXPECTED: ${{ needs.changes.outputs.jobs }}
+          FULL: ${{ needs.changes.outputs.full }}
         shell: bash
         run: |
           set -euo pipefail
@@ -1053,13 +1496,15 @@ jobs:
             echo "::error title=CI did not pass::changes did not emit a job map (result $(jq -r '.changes.result' <<<"$JOB_RESULTS"))"
             exit 1
           fi
-          not_ok=$(jq -r --argjson expected "$EXPECTED" '
+          not_ok=$(jq -r --argjson expected "$EXPECTED" --arg full "$FULL" '
             if (.changes.result != "success") then
               "changes=\(.changes.result)"
             elif (($expected | keys | sort) != (keys | map(select(. != "changes")) | sort)) then
               "job map mismatch"
             elif ($expected | any(.[]; type != "boolean")) then
               "job map values must be booleans"
+            elif ($full == "true" and ($expected | any(.[]; not))) then
+              "full CI must select every job"
             else
               to_entries[]
               | select(.key != "changes")

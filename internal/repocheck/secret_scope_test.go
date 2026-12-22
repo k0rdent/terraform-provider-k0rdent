@@ -160,6 +160,8 @@ func secretJobEnvironment(rel, id string, body *yaml.Node, entry secretJob, repo
 	switch {
 	case !ok:
 		report("%s job %s reads secrets but has no environment. Set `environment: %s`, which needs a reviewer, as %s:%d says. %s", rel, id, entry.environment, secretJobsFile, entry.line, secretScopeHelp)
+	case strings.Contains(env, "${{"):
+		report("%s job %s runs in environment %q, which is a computed environment. Use a literal environment name so dispatch inputs can't select where secrets run", rel, id, env)
 	case env != entry.environment:
 		report("%s job %s runs in environment %q, and %s:%d says %q. A listed job runs only in its own environment", rel, id, env, secretJobsFile, entry.line, entry.environment)
 	}
@@ -276,7 +278,7 @@ func (r secretRead) String() string {
 // comment.
 func readSecretJobs(path string, report reportFunc) map[[2]string]secretJob {
 	listed := map[[2]string]secretJob{}
-	raw, err := os.ReadFile(path) //nolint:gosec // a file in this repository
+	raw, err := os.ReadFile(path)
 	if err != nil {
 		report("read %s: %v. It lists the jobs that may read a secret other than GITHUB_TOKEN", secretJobsFile, err)
 		return listed
@@ -288,6 +290,10 @@ func readSecretJobs(path string, report reportFunc) map[[2]string]secretJob {
 		fields := strings.Split(line, "\t")
 		if len(fields) != 5 || slices.ContainsFunc(fields, func(f string) bool { return strings.TrimSpace(f) == "" }) {
 			report("%s:%d needs five tab-separated columns, none empty: workflow file, job, environment, the secrets it reads and a plain-sentence reason", secretJobsFile, i+1)
+			continue
+		}
+		if strings.Contains(fields[2], "${{") {
+			report("%s:%d has computed environment %q. Use a literal environment name so the allowlist fixes where secrets run", secretJobsFile, i+1, fields[2])
 			continue
 		}
 		secrets, ok := secretNames(fields[3])
@@ -359,7 +365,6 @@ func TestSecretScopeRefuses(t *testing.T) {
 			{"workflows/release.yml", `workflow_dispatch:`, "workflow_call:"},
 		}, "job sneaky passes every secret with `secrets: inherit`"},
 		{"a secret in the workflow's env", []workflowEdit{{ci, `(\nenv:\n)`, "${1}  NPM: $${{ secrets.NPM_TOKEN }}\n"}}, "reads secrets.NPM_TOKEN in its top-level env, which every job gets"},
-		{"a secret in an action", []workflowEdit{{"actions/install-cli/action.yml", `\$\{\{ inputs\.terraform_version \}\}`, "$${{ secrets.NPM_TOKEN }}"}}, "install-cli/action.yml reads secrets.NPM_TOKEN. An action can't be listed"},
 		{"the private word list in the job env", []workflowEdit{{ci, `(\n  public-text:\n)`, "${1}    env:\n      PUBLIC_TEXT_PRIVATE_WORDS: $${{ secrets.PUBLIC_TEXT_PRIVATE_WORDS }}\n"}}, "job public-text reads secrets.PUBLIC_TEXT_PRIVATE_WORDS"},
 		{"the private word list in the tree scan step", []workflowEdit{{ci, `(\n          DOCS_STYLE_BASE: [^\n]+\n)(        run: make public-text-check\n)`, "${1}          PUBLIC_TEXT_PRIVATE_WORDS: $${{ secrets.PUBLIC_TEXT_PRIVATE_WORDS }}\n${2}"}}, "job public-text reads secrets.PUBLIC_TEXT_PRIVATE_WORDS"},
 		{"the private word list in the pull request text step", []workflowEdit{{"workflows/pr-text.yml", `(\n      - name: no text that isn't for a public repository\n)`, "${1}        env:\n          PUBLIC_TEXT_PRIVATE_WORDS: $${{ secrets.PUBLIC_TEXT_PRIVATE_WORDS }}\n"}}, "job pr-text reads secrets.PUBLIC_TEXT_PRIVATE_WORDS"},
@@ -376,6 +381,11 @@ func TestSecretScopeRefuses(t *testing.T) {
 			{check, `environment: release-signing`, "environment: $${{ inputs.environment }}"},
 		}, `runs in environment "${{ inputs.environment }}"`},
 		{"a listed job in another environment by name", []workflowEdit{{check, `environment: release-signing`, "environment:\n      name: release\n      url: https://example.com"}}, `runs in environment "release"`},
+		{"the same computed environment in the job and allowlist", []workflowEdit{
+			{check, `\non:\n  workflow_dispatch:\n`, "\non:\n  workflow_dispatch:\n    inputs:\n      environment:\n        required: true\n        type: environment\n"},
+			{check, `environment: release-signing`, "environment: $${{ inputs.environment }}"},
+			{list, `(release-signing-check\.yml\tcheck-signing-key\t)release-signing`, "${1}$${{ inputs.environment }}"},
+		}, "computed environment"},
 		{"a pull_request trigger", []workflowEdit{{check, `(\non:\n  workflow_dispatch:\n)`, "${1}  pull_request:\n"}}, "runs on pull_request and holds job check-signing-key"},
 		{"a pull_request_target trigger", []workflowEdit{{check, `(\non:\n  workflow_dispatch:\n)`, "${1}  pull_request_target:\n"}}, "runs on pull_request_target and holds job check-signing-key"},
 		{"a push trigger", []workflowEdit{{check, `(\non:\n  workflow_dispatch:\n)`, "${1}  push:\n    branches: [main]\n"}}, "runs on push and holds job check-signing-key"},
@@ -464,15 +474,16 @@ func TestSecretScopeReadsActionMetadata(t *testing.T) {
 	t.Run("only metadata", func(t *testing.T) {
 		t.Parallel()
 		root := secretScopeFixture(t, nil)
-		writeSecretScopeFile(t, root, "actions/install-cli/review-data.yaml", "- terraform\n- opentofu\n")
+		writeSecretScopeFile(t, root, "actions/example/review-data.yaml", "- terraform\n- opentofu\n")
 		if problems := secretScopeProblems(root); len(problems) > 0 {
 			t.Fatalf("want no problems, got:\n%s", strings.Join(problems, "\n"))
 		}
 	})
-	t.Run("yaml metadata", func(t *testing.T) {
-		t.Parallel()
-		root := secretScopeFixture(t, nil)
-		writeSecretScopeFile(t, root, "actions/install-cli/action.yaml", `name: Read a secret
+	for _, name := range []string{"action.yml", "action.yaml"} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			root := secretScopeFixture(t, nil)
+			writeSecretScopeFile(t, root, "actions/example/"+name, `name: Read a secret
 runs:
   using: composite
   steps:
@@ -481,13 +492,14 @@ runs:
         NPM_TOKEN: ${{ secrets.NPM_TOKEN }}
       run: printf '%s' "$NPM_TOKEN"
 `)
-		problems := secretScopeProblems(root)
-		if !slices.ContainsFunc(problems, func(p string) bool {
-			return strings.Contains(p, "install-cli/action.yaml reads secrets.NPM_TOKEN")
-		}) {
-			t.Fatalf("no problem reports action.yaml's secret:\n%s", strings.Join(problems, "\n"))
-		}
-	})
+			problems := secretScopeProblems(root)
+			if !slices.ContainsFunc(problems, func(p string) bool {
+				return strings.Contains(p, "example/"+name+" reads secrets.NPM_TOKEN. An action can't be listed")
+			}) {
+				t.Fatalf("no problem reports %s's secret:\n%s", name, strings.Join(problems, "\n"))
+			}
+		})
+	}
 }
 
 func writeSecretScopeFile(t *testing.T, root, name, text string) {
@@ -510,7 +522,7 @@ func secretScopeFixture(t *testing.T, edits []workflowEdit) string {
 	if err := os.CopyFS(filepath.Join(work, ".github"), os.DirFS(filepath.Join(root, ".github"))); err != nil {
 		t.Fatal(err)
 	}
-	raw, err := os.ReadFile(filepath.Join(root, secretJobsFile)) //nolint:gosec // a file in this repository
+	raw, err := os.ReadFile(filepath.Join(root, secretJobsFile))
 	if err != nil {
 		t.Fatal(err)
 	}

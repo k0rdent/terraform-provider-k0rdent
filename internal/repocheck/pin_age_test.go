@@ -258,6 +258,7 @@ var pinUses = map[string]struct {
 	"terraform-provider-kubernetes": {[]string{"examples/walkthrough/nodes/.terraform.lock.hcl", "examples/live/storage/.terraform.lock.hcl"},
 		`version     = "%s"`},
 	"tla2tools": {[]string{"formal/models_test.go"}, "TLA+ tools v%s jar"},
+	"scorecard": {[]string{".github/workflows/ci.yml"}, "ossf/scorecard/releases/download/v%s/"},
 }
 
 // notDownloadPins are the tracked files that hold SHA-256 values that aren't
@@ -273,6 +274,7 @@ var notDownloadPins = map[string]string{
 	"internal/k0rdent/contract.gen.go":       "the k0rdent API contract's own digests, generated into the client",
 	"internal/k0rdent/spec/SOURCE.json":      "the k0rdent API contract's own digests",
 	"internal/k0rdent/spec/openapi.yaml":     "the k0rdent API contract's own digests",
+	"ci/lifecycle-golden-refresh.tsv":        "hashes of the checked-in lifecycle fixtures",
 }
 
 var sha256Value = regexp.MustCompile(`(?:^|[^0-9a-f])([0-9a-f]{64})(?:[^0-9a-f]|$)`)
