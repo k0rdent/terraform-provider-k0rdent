@@ -43,41 +43,44 @@ func clusterUnderID(t *testing.T, uid string) *httptest.Server {
 	return server
 }
 
-// A deleted cluster releases its id, so another apply can make a new one
-// under it. A refresh drops the row rather than adopting that one, so a
-// destroy can't delete it.
-func TestARefreshDropsAClusterRecreatedUnderItsID(t *testing.T) {
-	const ours, theirs = "00000000-0000-4000-8000-0000000000aa", "00000000-0000-4000-8000-0000000000bb"
+// Keep the old identity through refresh so Delete can report a reused ID.
+func TestARefreshKeepsTheOriginalClusterUID(t *testing.T) {
+	const ours, theirs = identityHeld, identityOther
 	for _, tc := range []struct {
 		name, held, answered string
-		kept                 bool
 	}{
-		{"same cluster", ours, ours, true},
-		{"another cluster under the id", ours, theirs, false},
-		{"a row with none recorded takes the first", "", theirs, true},
-		{"a read without a UID keeps the row", ours, "", true},
+		{"same cluster", ours, ours},
+		{"another cluster under the id", ours, theirs},
+		{"explicit import takes the first", "", theirs},
+		{"a read without a UID keeps the row", ours, ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			r := &clusterResource{meta: testClusterMeta(t, clusterUnderID(t, tc.answered).URL, time.Minute)}
-			raw, s := testValue(t, r, clusterValues("/v1/regions/test/compute/cluster-types/test", "", 1, "active"))
+			r := withMeta(&clusterResource{}, testClusterMeta(t, clusterUnderID(t, tc.answered).URL, time.Minute))
+			values := clusterValues("/v1/regions/test/compute/cluster-types/test", "", 1, "active")
+			if tc.held == "" {
+				delete(values, "uid")
+			}
+			raw, s := testValue(t, r, values)
 			st := tfsdk.State{Raw: raw, Schema: s.Schema}
 			req := resource.ReadRequest{State: st}
 			freshPrivate(t, &req.Private, nil)
+			if tc.held == "" {
+				if d := importingKey.set(t.Context(), req.Private, true); d.HasError() {
+					t.Fatal(d)
+				}
+			}
 			if d := recordUID(context.Background(), req.Private, tc.held); d.HasError() {
 				t.Fatal(d)
 			}
-			resp := resource.ReadResponse{State: st}
-			freshPrivate(t, &resp.Private, nil)
+			resp := resource.ReadResponse{State: st, Private: req.Private}
 			r.Read(context.Background(), req, &resp)
 			if resp.Diagnostics.HasError() {
 				t.Fatalf("Read: %v", resp.Diagnostics.Errors())
 			}
-			if kept := !resp.State.Raw.IsNull(); kept != tc.kept {
-				t.Fatalf("row kept = %v, want %v", kept, tc.kept)
-			}
-			if !tc.kept {
-				if len(resp.Diagnostics.Warnings()) == 0 || !strings.Contains(resp.Diagnostics.Warnings()[0].Detail(), theirs) {
-					t.Errorf("no warning naming the other cluster: %v", resp.Diagnostics)
+			if tc.held != "" && tc.answered == theirs {
+				containsAll(t, "a replaced cluster", diagText(resp.Diagnostics), "another cluster now", ours, theirs)
+				if !resp.State.Raw.Equal(st.Raw) || heldUID(t.Context(), resp.Private) != ours {
+					t.Errorf("refresh changed the original cluster or its private UID")
 				}
 				return
 			}
@@ -120,22 +123,28 @@ func TestEveryKindDropsAnObjectRecreatedUnderItsID(t *testing.T) {
 		state map[string]tftypes.Value
 		body  map[string]any
 	}{
-		{"instance group", func(m *Meta) resource.Resource { return &instanceGroupResource{meta: m} }, scoped,
-			map[string]any{"id": "x1", "state": "active", "nodePools": []any{}}},
-		{"file store", func(m *Meta) resource.Resource { return &fileStoreResource{meta: m} }, scoped,
+		{"instance group", func(m *Meta) resource.Resource {
+			return withMeta(&instanceGroupResource{}, m)
+		}, scoped,
+			map[string]any{"id": "x1", "state": "active", "clusterType": refreshGroupVersion, "nodePools": []any{}}},
+		{"file store", func(m *Meta) resource.Resource { return withMeta(&fileStoreResource{}, m) }, scoped,
 			map[string]any{"id": "x1", "state": "available"}},
-		{"security group", func(m *Meta) resource.Resource { return &securityGroupResource{meta: m} }, scoped,
+		{"security group", func(m *Meta) resource.Resource {
+			return withMeta(&securityGroupResource{}, m)
+		}, scoped,
 			map[string]any{"id": "x1", "state": "active"}},
-		{"network", func(m *Meta) resource.Resource { return &networkResource{meta: m} }, scoped,
+		{"network", func(m *Meta) resource.Resource { return withMeta(&networkResource{}, m) }, scoped,
 			map[string]any{"id": "x1", "type": "evpn", "state": "active"}},
-		{"subnet", func(m *Meta) resource.Resource { return &subnetResource{meta: m} }, with(map[string]tftypes.Value{"network": str("n1")}),
+		{"subnet", func(m *Meta) resource.Resource { return withMeta(&subnetResource{}, m) }, with(map[string]tftypes.Value{"network": str("n1")}),
 			map[string]any{"id": "x1", "state": "active", "cidr": "10.0.0.0/24"}},
-		{"VPC peering", func(m *Meta) resource.Resource { return &vpcPeeringResource{meta: m} }, with(map[string]tftypes.Value{"vpc": str("v1")}),
+		{"VPC peering", func(m *Meta) resource.Resource { return withMeta(&vpcPeeringResource{}, m) }, with(map[string]tftypes.Value{"vpc": str("v1")}),
 			map[string]any{"id": "x1", "state": "active"}},
-		{"project", func(m *Meta) resource.Resource { return &projectResource{meta: m} },
+		{"project", func(m *Meta) resource.Resource { return withMeta(&projectResource{}, m) },
 			map[string]tftypes.Value{"id": str("x1"), "organization_id": str("org-1")},
 			map[string]any{"id": "x1", "organizationId": "org-1", "region": "test"}},
-		{"VPC security groups", func(m *Meta) resource.Resource { return &vpcSecurityGroupsResource{meta: m} },
+		{"VPC security groups", func(m *Meta) resource.Resource {
+			return withMeta(&vpcSecurityGroupsResource{}, m)
+		},
 			map[string]tftypes.Value{"vpc": str("x1"), "region": str("test"), "project": str("test")},
 			map[string]any{"id": "x1", "state": "active", "securityGroups": []any{}}},
 	} {
@@ -189,7 +198,7 @@ func TestEveryKindDropsAnObjectRecreatedUnderItsID(t *testing.T) {
 func TestACreateRecordsTheUIDOfWhatItMade(t *testing.T) {
 	t.Run("cluster", func(t *testing.T) {
 		var g groupsServer
-		r := &clusterResource{meta: testClusterMeta(t, g.start(t).URL, time.Minute)}
+		r := withMeta(&clusterResource{}, testClusterMeta(t, g.start(t).URL, time.Minute))
 		planRaw, s := testValue(t, r, existingCluster(nil))
 		resp := resource.CreateResponse{State: tfsdk.State{Raw: tftypes.NewValue(planRaw.Type(), nil), Schema: s.Schema}}
 		freshPrivate(t, &resp.Private, nil)
@@ -206,7 +215,7 @@ func TestACreateRecordsTheUIDOfWhatItMade(t *testing.T) {
 	})
 	t.Run("project", func(t *testing.T) {
 		api := &regionsAPI{regions: []map[string]any{region("local", true)}}
-		r := &projectResource{meta: regionsMeta(t, api, "local")}
+		r := withMeta(&projectResource{}, regionsMeta(t, api, "local"))
 		planRaw, s := testValue(t, r, map[string]tftypes.Value{
 			"id": str("cp-production"), "organization_id": str("org-ml"), "region": str("local"),
 		})
@@ -237,7 +246,7 @@ func stateUID(t *testing.T, st tfsdk.State) string {
 func TestARefreshOfAnActiveClusterForgetsItsCreateFailure(t *testing.T) {
 	const uid = "00000000-0000-4000-8000-0000000000aa"
 	ctx := context.Background()
-	r := &clusterResource{meta: testClusterMeta(t, clusterUnderID(t, uid).URL, time.Minute)}
+	r := withMeta(&clusterResource{}, testClusterMeta(t, clusterUnderID(t, uid).URL, time.Minute))
 	raw, s := testValue(t, r, clusterValues("/v1/regions/test/compute/cluster-types/test", "", 1, "active"))
 	st := tfsdk.State{Raw: raw, Schema: s.Schema}
 	req := resource.ReadRequest{State: st}

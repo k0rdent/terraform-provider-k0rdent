@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
 	"slices"
@@ -27,6 +28,8 @@ import (
 var RecordEnv = provider.EnvVar("TEST_MATRIX_RECORD")
 
 var TestEnv = provider.EnvVar("TEST_MATRIX_TEST")
+
+var RejectPlannedPrivateTokenEnv = provider.EnvVar("TEST_REJECT_PLANNED_PRIVATE_TOKEN")
 
 const UnknownTest = "unknown"
 
@@ -52,11 +55,11 @@ func Skipped(file, test, why string) {
 	skips[file] = append(skips[file], Line{Test: test, Cell: CellSkipped, Why: why})
 }
 
-// Keep every optional interface so recording preserves list resources, actions and state stores.
+// Keep every optional interface the provider serves so recording preserves list resources and actions.
 type server interface {
-	tfprotov6.ProviderServerWithListResource //nolint:staticcheck // what tf6server asserts today
-	tfprotov6.ProviderServerWithActions      //nolint:staticcheck // what tf6server asserts today
-	tfprotov6.ProviderServerWithStateStores  //nolint:staticcheck // what tf6server asserts today
+	tfprotov6.ProviderServer
+	tfprotov6.ListResourceServer
+	tfprotov6.ActionServer
 }
 
 func Wrap(s tfprotov6.ProviderServer, file, test, workspace string) (tfprotov6.ProviderServer, error) {
@@ -75,7 +78,7 @@ func wrap(s tfprotov6.ProviderServer, file, test string, toFile bool) (*recorder
 	s = provider.WrapProtocolServer(s)
 	full, ok := s.(server)
 	if !ok {
-		return nil, fmt.Errorf("the provider server %T doesn't serve list resources, actions and state stores, so the recorder can't wrap it", s)
+		return nil, fmt.Errorf("the provider server %T doesn't serve list resources and actions, so the recorder can't wrap it", s)
 	}
 	if !filepath.IsAbs(file) {
 		return nil, fmt.Errorf("the record file %q isn't an absolute path, so a binary run elsewhere would write somewhere else", file)
@@ -112,6 +115,47 @@ func Serve(address string, newProvider func() fwprovider.Provider, file, test st
 		return err
 	}
 	return tf6server.Serve(address, func() tfprotov6.ProviderServer { return s }, opts...)
+}
+
+// ServePlannedPrivateToken installs only the credential guard, without a
+// matrix record. Narrowed, OpenTofu and real acceptance runs use this path.
+func ServePlannedPrivateToken(address string, newProvider func() fwprovider.Provider, token string, debug bool) error {
+	var opts []tf6server.ServeOpt
+	if debug {
+		opts = append(opts, tf6server.WithManagedDebug())
+	}
+	s, err := WrapPlannedPrivateToken(providerserver.NewProtocol6(newProvider())(), token)
+	if err != nil {
+		return err
+	}
+	return tf6server.Serve(address, func() tfprotov6.ProviderServer { return s }, opts...)
+}
+
+type plannedPrivateTokenGuard struct {
+	server
+	token string
+}
+
+// WrapPlannedPrivateToken keeps the diagnostic redaction boundary, because
+// this guard is the outermost server on its serve path.
+func WrapPlannedPrivateToken(s tfprotov6.ProviderServer, token string) (tfprotov6.ProviderServer, error) {
+	s = provider.WrapProtocolServer(s)
+	full, ok := s.(server)
+	if !ok {
+		return nil, fmt.Errorf("the provider server %T doesn't serve list resources and actions, so the credential guard can't wrap it", s)
+	}
+	return &plannedPrivateTokenGuard{server: full, token: token}, nil
+}
+
+func (g *plannedPrivateTokenGuard) PlanResourceChange(ctx context.Context, req *tfprotov6.PlanResourceChangeRequest) (*tfprotov6.PlanResourceChangeResponse, error) {
+	resp, err := g.server.PlanResourceChange(ctx, req)
+	if err != nil || resp == nil {
+		return resp, err
+	}
+	if privateErr := PlannedPrivateToken(resp, g.token); privateErr != nil {
+		return resp, errors.Join(err, privateErr)
+	}
+	return resp, err
 }
 
 type recorder struct {
@@ -205,11 +249,8 @@ func appendJSON(directory, name string, values []any) error {
 		return err
 	}
 	// One write, so lines from processes appending at once don't interleave.
-	if _, err := f.Write(buf.Bytes()); err != nil {
-		_ = f.Close() //nolint:errcheck // the write's error is the one to report
-		return err
-	}
-	return f.Close()
+	_, writeErr := f.Write(buf.Bytes())
+	return errors.Join(writeErr, f.Close())
 }
 
 func openFacts(file string) (*os.Root, error) {
@@ -397,8 +438,15 @@ func (r *recorder) ApplyResourceChange(ctx context.Context, req *tfprotov6.Apply
 		return resp, err
 	}
 	if st, ok := r.decode(ctx, req.TypeName, resp.NewState); ok {
+		if prior, decoded := r.decode(ctx, req.TypeName, req.PriorState); decoded && maps.Equal(st, prior) {
+			for _, d := range resp.Diagnostics {
+				if d.Severity == tfprotov6.DiagnosticSeverityError {
+					return resp, err
+				}
+			}
+		}
 		config, _ := r.decode(ctx, req.TypeName, req.Config)
-		return failed(resp, err, r.note(ctx, req.TypeName, st, fact{Config: config}, false))
+		return failed(resp, err, r.note(ctx, req.TypeName, st, fact{Config: config, Applied: true}, false))
 	}
 	return resp, err
 }
@@ -407,6 +455,11 @@ func (r *recorder) PlanResourceChange(ctx context.Context, req *tfprotov6.PlanRe
 	resp, err := r.server.PlanResourceChange(ctx, req)
 	if err != nil || resp == nil {
 		return resp, err
+	}
+	if token := os.Getenv(RejectPlannedPrivateTokenEnv); token != "" {
+		if privateErr := PlannedPrivateToken(resp, token); privateErr != nil {
+			return failed(resp, err, privateErr)
+		}
 	}
 	for _, d := range resp.Diagnostics {
 		if d.Severity == tfprotov6.DiagnosticSeverityError {
@@ -424,6 +477,22 @@ func (r *recorder) PlanResourceChange(ctx context.Context, req *tfprotov6.PlanRe
 	}
 	f := existingObjectPlan(prior, planned, config, writeOnlyPaths(r.schema(ctx, req.TypeName)), resp.RequiresReplace)
 	return failed(resp, err, r.note(ctx, req.TypeName, prior, f, true))
+}
+
+func PlannedPrivateToken(response *tfprotov6.PlanResourceChangeResponse, token string) error {
+	if token == "" || len(response.PlannedPrivate) == 0 {
+		return nil
+	}
+	var private map[string][]byte
+	if err := json.Unmarshal(response.PlannedPrivate, &private); err != nil {
+		return fmt.Errorf("decoding planned provider-private values: %w", err)
+	}
+	for _, value := range private {
+		if bytes.Contains(value, []byte(token)) {
+			return fmt.Errorf("the create token reached planned provider-private data before apply")
+		}
+	}
+	return nil
 }
 
 func writeOnlyPaths(schema *tfprotov6.Schema) map[string]bool {

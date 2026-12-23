@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/hashicorp/terraform-plugin-framework/diag"
 	"github.com/hashicorp/terraform-plugin-framework/path"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/resource/identityschema"
@@ -52,7 +53,7 @@ func (s *stubResource) Schema(_ context.Context, _ resource.SchemaRequest, resp 
 			"size":  schema.Int64Attribute{Optional: true, MarkdownDescription: "A number."},
 		},
 	}
-	declareReplacementGuard(&resp.Schema, stubTenantState)
+	declareReplacementGuard(&resp.Schema, stubTenantState, &resp.Diagnostics)
 }
 
 func (s *stubResource) IdentitySchema(_ context.Context, _ resource.IdentitySchemaRequest, resp *resource.IdentitySchemaResponse) {
@@ -99,7 +100,7 @@ func (s *stubResource) Read(ctx context.Context, req resource.ReadRequest, resp 
 }
 
 func (s *stubResource) Update(ctx context.Context, req resource.UpdateRequest, resp *resource.UpdateResponse) {
-	defer recordUpdatedOptIn(ctx, req, resp)
+	defer recordUpdatedOptIn(ctx, nil, req, resp)
 	if onlyOptIn(req) {
 		return
 	}
@@ -194,24 +195,29 @@ func TestTheParagraphSaysARegionChangeNeedsTheProjectToMove(t *testing.T) {
 		}
 		return s
 	}
-	const refused = "a plan that changes `region` fails unless `project` changes with it"
-	if got := replacementParagraph(scoped(true), stubTenantState); !strings.Contains(got, refused) ||
-		!strings.Contains(got, "`allow_replace = true` doesn't change that") {
-		t.Errorf("a project-scoped paragraph doesn't say a region change alone is refused:\n%s", got)
+	const refused = "To change `region`, set `project` to a project in the new region. The provider rejects a known region mismatch at plan time. If it can't determine the project's region, the platform checks it at apply."
+	for _, state := range []tenantState{stubTenantState, {noun: "stub"}} {
+		got := replacementParagraph(scoped(true), state)
+		if !strings.Contains(got, "Changing `project` cannot be done in place") || !strings.Contains(got, refused) {
+			t.Errorf("only project should force replacement unconditionally:\n%s", got)
+		}
+		if state.loses != "" && !strings.Contains(got, "`allow_replace = true` doesn't change that") {
+			t.Errorf("missing warning that allow_replace can't override the refusal:\n%s", got)
+		}
+		if state.loses == "" && strings.Contains(got, "allow_replace") {
+			t.Errorf("unguarded resource mentions allow_replace:\n%s", got)
+		}
 	}
-	if got := replacementParagraph(scoped(true), tenantState{noun: "stub"}); !strings.Contains(got, refused) ||
-		strings.Contains(got, "allow_replace") {
-		t.Errorf("an unguarded paragraph should say the refusal without allow_replace:\n%s", got)
-	}
-	if got := replacementParagraph(scoped(false), stubTenantState); strings.Contains(got, refused) {
-		t.Errorf("a resource with no project says its region change is refused:\n%s", got)
+	if got := replacementParagraph(scoped(false), stubTenantState); strings.Contains(got, refused) ||
+		!strings.Contains(got, "Changing `region` cannot be done in place") {
+		t.Errorf("a region change should force replacement without a project:\n%s", got)
 	}
 }
 
 // The region attribute's own line says the same: it replaces only with a
 // project change, and the gap check holds every resource to that.
-func TestTheRegionAttributeSaysAChangeAloneIsRefused(t *testing.T) {
-	const alone = "A change to `region` alone is refused"
+func TestTheRegionAttributeExplainsProjectValidation(t *testing.T) {
+	const alone = "The provider rejects a known region mismatch at plan time"
 	for _, tc := range []struct {
 		name               string
 		project, guarded   bool
@@ -221,20 +227,10 @@ func TestTheRegionAttributeSaysAChangeAloneIsRefused(t *testing.T) {
 		{"unguarded, in a project", true, false, true, false},
 		{"guarded, no project", false, true, false, false},
 	} {
-		s := schema.Schema{MarkdownDescription: "A stub.", Attributes: map[string]schema.Attribute{
-			"id":     schema.StringAttribute{Required: true, MarkdownDescription: "The id of the stub."},
-			"region": regionAttribute(),
-		}}
-		if tc.project {
-			s.Attributes["project"] = projectAttribute()
-		}
-		if tc.guarded {
-			s.Attributes[allowReplaceAttribute] = allowReplaceSchemaAttribute(stubTenantState)
-		}
-		documentResourceSchema(&s)
+		s := describedRegionSchema(t, tc.project, tc.guarded)
 		region := s.Attributes["region"].GetMarkdownDescription()
 		if got := strings.Contains(region, alone); got != tc.wantAlone {
-			t.Errorf("%s: says a region change alone is refused = %v:\n%s", tc.name, got, region)
+			t.Errorf("%s: explains the region check = %v:\n%s", tc.name, got, region)
 		}
 		if got := strings.Contains(region, "`allow_replace = true` or not"); got != tc.wantOpt {
 			t.Errorf("%s: names allow_replace in the refusal = %v:\n%s", tc.name, got, region)
@@ -250,6 +246,26 @@ func TestTheRegionAttributeSaysAChangeAloneIsRefused(t *testing.T) {
 			t.Errorf("%s: region doesn't carry %q:\n%s", tc.name, marker, region)
 		}
 	}
+}
+
+func describedRegionSchema(t *testing.T, project, guarded bool) schema.Schema {
+	t.Helper()
+	s := schema.Schema{MarkdownDescription: "A stub.", Attributes: map[string]schema.Attribute{
+		"id":     schema.StringAttribute{Required: true, MarkdownDescription: "The id of the stub."},
+		"region": regionAttribute(),
+	}}
+	if project {
+		s.Attributes["project"] = projectAttribute()
+	}
+	if guarded {
+		s.Attributes[allowReplaceAttribute] = allowReplaceSchemaAttribute(stubTenantState)
+	}
+	var diags diag.Diagnostics
+	documentResourceSchema(&s, &diags)
+	if diags.HasError() {
+		t.Fatalf("describe schema: %v", diags)
+	}
+	return s
 }
 
 func planStub(t *testing.T, r resource.Resource, s schema.Schema, prior, planned tftypes.Value) resource.ModifyPlanResponse {

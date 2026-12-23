@@ -4,14 +4,14 @@ page_title: "k0rdent_webhook_subscription List Resource - k0rdent"
 subcategory: ""
 description: |-
   Finds every k0rdent_webhook_subscription a terraform query can adopt, by its identity. With include_resource = true or -generate-config-out, each result includes the object as an import would read it. The generated configuration uses the same values as a plan after import. Terraform 1.14 and later.
-  Every webhook subscription the provider's credential can see. Each is shown by its id, never its URL, since a receiver's URL can carry a token: url is in the object include_resource returns, and in state once adopted, as it always was. An imported subscription has no signing secret in state. The platform returns the secret only when it's set. See the import guide for what a plan does when you set one.
+  Every webhook subscription the provider's credential can see. The list shows each subscription by ID and omits its URL because the URL can carry a token. As before, the url remains in the object include_resource returns and in state after adoption. An imported subscription has no signing secret in state. The platform returns the secret only when it's set. See the import guide for what a plan does when you set one.
 ---
 
 # k0rdent_webhook_subscription (List Resource)
 
 Finds every `k0rdent_webhook_subscription` a `terraform query` can adopt, by its identity. With `include_resource = true` or `-generate-config-out`, each result includes the object as an import would read it. The generated configuration uses the same values as a plan after import. Terraform 1.14 and later.
 
-Every webhook subscription the provider's credential can see. Each is shown by its id, never its URL, since a receiver's URL can carry a token: `url` is in the object `include_resource` returns, and in state once adopted, as it always was. An imported subscription has no signing secret in state. The platform returns the secret only when it's set. See the import guide for what a plan does when you set one.
+Every webhook subscription the provider's credential can see. The list shows each subscription by ID and omits its URL because the URL can carry a token. As before, the `url` remains in the object `include_resource` returns and in state after adoption. An imported subscription has no signing secret in state. The platform returns the secret only when it's set. See the import guide for what a plan does when you set one.
 
 ## Example Usage
 

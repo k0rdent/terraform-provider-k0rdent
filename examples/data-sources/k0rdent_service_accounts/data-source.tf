@@ -1,4 +1,4 @@
-# Every service account in an organization, and the roles each holds.
+# Service accounts in an organization and its projects, and the roles each holds.
 
 data "k0rdent_service_accounts" "all" {
   organization_id = "org-ml-platform"

@@ -16,6 +16,7 @@ import (
 	"github.com/hashicorp/terraform-plugin-go/tftypes"
 
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent"
+	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent/cluster"
 )
 
 type createVerdictFixture struct {
@@ -45,7 +46,7 @@ func readbackCreateReport(f *createVerdictFixture) createVerdict {
 	advanced := advance(createEvidence(f.record), event)
 	state := cmp.Or(f.readbackState, f.state)
 	intent := createReadbackIntent{state: state, keep: f.keep, adopt: f.adopt, created: f.created}
-	return readbackVerdict(f.id, intent, f.failure, nil, f.diagnostics, event, advanced)
+	return readbackVerdict(f.id, receivedReadback{intent: intent, failure: f.failure, event: event, advanced: advanced}, f.diagnostics)
 }
 
 func resumedCreateReport(f *createVerdictFixture) createVerdict {
@@ -57,10 +58,8 @@ func resumedCreateReport(f *createVerdictFixture) createVerdict {
 
 func plannedCreateReport(f *createVerdictFixture) createVerdict {
 	event := heldCreatePoll{now: f.latest, tokenMatched: true}
-	advanced := advance(createEvidence(f.record), event)
-	createFailed := f.onFailed.ValueString() != failedKept && f.failure.waits() && ownCreateFailure(f.record, f.latest, false)
-	policy := failedCreatePlanPolicy{onFailed: f.onFailed, onCreateTimeout: f.onCreateTimeout, window: f.window}
-	return planCreateVerdict(f.id, f.remoteDetail, f.failure, policy, event, advanced, createFailed)
+	policy := failedCreatePlanPolicy{onFailed: f.onFailed, onCreateTimeout: f.onCreateTimeout, window: f.window, wait: f.window}
+	return policy.planCreateVerdict(f.id, f.remoteDetail, f.failure, event, f.record)
 }
 
 func TestCreateVerdict(t *testing.T) {
@@ -87,12 +86,24 @@ func TestCreateVerdict(t *testing.T) {
 		{name: "cancelled failure", report: initialCreateReport, change: func(f *createVerdictFixture) { e := failed; e.reason = "CANCELLED"; f.err = e }, wantState: failedState, message: "keeps it as cancelled"},
 		{name: "identity unbound", report: initialCreateReport, change: func(f *createVerdictFixture) { f.uid = ""; f.err = &clusterIdentityError{} }, clear: true, wantError: true, message: "State records no cluster"},
 		{name: "timeout kept", report: initialCreateReport, change: func(f *createVerdictFixture) { f.err = stopped }, wantState: creatingState, message: "records it untainted"},
-		{name: "timeout under token", report: initialCreateReport, change: func(f *createVerdictFixture) { f.err, f.token, f.keep = stopped, true, false }, wantError: true, message: "next apply replaces it"},
+		{name: "timeout under token", report: initialCreateReport, change: func(f *createVerdictFixture) { f.err, f.token, f.keep = stopped, true, false }, wantError: true, message: "To keep this current row, run `terraform untaint <address>` before applying."},
 		{name: "interrupt under token", report: initialCreateReport, change: func(f *createVerdictFixture) {
 			e := stopped
 			e.interrupted = true
 			f.err, f.token, f.keep = e, true, false
 		}, wantState: creatingState, message: "run was interrupted"},
+		{name: "interrupt by default", report: initialCreateReport, change: func(f *createVerdictFixture) {
+			e := stopped
+			e.interrupted = true
+			f.err, f.keep = e, false
+		}, wantState: creatingState, message: "The run was interrupted while the cluster was `creating`. State records it untainted"},
+		// Without a verified UID nothing ties the row to this create, so the
+		// interrupt still taints it.
+		{name: "interrupt by default without a UID", report: initialCreateReport, change: func(f *createVerdictFixture) {
+			e := stopped
+			e.interrupted = true
+			f.err, f.keep, f.uid = e, false, ""
+		}, wantError: true, message: "Terraform marks it tainted"},
 		{name: "readback gone", report: readbackCreateReport, change: func(f *createVerdictFixture) { f.found = false }, wantState: creatingState, message: "reading it answered 404"},
 		{name: "readback failed", report: readbackCreateReport, change: func(f *createVerdictFixture) { f.readbackState = failedState; f.record = createRecord{} }, wantState: failedState, message: "The next normal apply can wait"},
 		{name: "readback adopt", report: readbackCreateReport, change: func(f *createVerdictFixture) { f.readbackState, f.adopt = failedState, true }, project: true},
@@ -108,12 +119,12 @@ func TestCreateVerdict(t *testing.T) {
 		{name: "resume provisional timeout", report: resumedCreateReport, change: func(f *createVerdictFixture) { f.err = beforeWindow(false) }, wantError: true, message: "this run's create timeout ended first"},
 		{name: "resume provisional interrupt", report: resumedCreateReport, change: func(f *createVerdictFixture) { f.err = beforeWindow(true) }, wantError: true, message: "this run was interrupted first"},
 		{name: "resume deleted", report: resumedCreateReport, change: func(f *createVerdictFixture) { f.err = platformRefusal{"deleted"} }, wantError: true, message: "was deleted while its create was waited for"},
-		{name: "plan pending failure", report: plannedCreateReport, change: func(f *createVerdictFixture) { f.state = failedState }, resume: true, message: "after its operation completed"},
-		{name: "plan pending mismatch", report: plannedCreateReport, change: func(f *createVerdictFixture) { f.state = failedState; f.latest.execution = "upgrade" }, resume: true, message: "Its last change didn't finish"},
-		{name: "plan settled failure", report: plannedCreateReport, change: func(f *createVerdictFixture) { f.state, f.record.CompletedAt = failedState, completed }, replace: true, message: "plan replaces cluster"},
+		{name: "plan pending failure", report: plannedCreateReport, change: func(f *createVerdictFixture) { f.state = failedState }, resume: true, message: "The create operation failed. The platform can still bring it back"},
+		{name: "plan pending mismatch", report: plannedCreateReport, change: func(f *createVerdictFixture) { f.state = failedState; f.latest.execution = "upgrade" }, resume: true, message: "The provider couldn't confirm that the original create operation failed. The platform can still bring it back"},
+		{name: "plan settled failure", report: plannedCreateReport, change: func(f *createVerdictFixture) { f.state, f.record.CompletedAt = failedState, completed }, replace: true, message: "A destroy-first replacement deletes UID held if deletion succeeds. Check the order before applying."},
 		{name: "plan changed completion", report: plannedCreateReport, change: func(f *createVerdictFixture) {
 			f.state, f.record.CompletedAt = failedState, completed.Add(-time.Second)
-		}, resume: true, message: "Its last change didn't finish"},
+		}, resume: true, message: "The provider couldn't confirm that the original create operation failed."},
 		{name: "plan kept failure", report: plannedCreateReport, change: func(f *createVerdictFixture) {
 			f.state, f.record.CompletedAt, f.onFailed = failedState, completed, types.StringValue(failedKept)
 		}, message: "`on_failed` is `keep`"},
@@ -335,10 +346,11 @@ func TestCreateRecord(t *testing.T) {
 	}
 }
 
-// A 201 without a UID leaves the first poll to name the cluster. Under a
-// create token, a poll that names another UID without the token records no
-// row, so the next same-configuration plan finds the create by its token.
-func TestAFirstPollWithoutTheCreateTokenRecordsNoUID(t *testing.T) {
+// A 201 without a UID is a lost answer, so the cluster read back under the id
+// has to prove it's this create's. With a configured create token, a read that
+// names another UID without the token records no row, so the next
+// same-configuration plan finds the create by its token.
+func TestAFirstPollWithoutTheDerivedCreateTokenRecordsNoUID(t *testing.T) {
 	t.Parallel()
 	const other = "00000000-0000-4000-8000-000000000123"
 	platform := hardwarePlatform(t, "cluster")
@@ -352,13 +364,12 @@ func TestAFirstPollWithoutTheCreateTokenRecordsNoUID(t *testing.T) {
 		body["uid"], body["state"], body["tags"] = other, "active", map[string]any{}
 	}
 	run := hardwareRun(t, "cluster", platform, map[string]tftypes.Value{
-		createTokenAttribute:     tftypes.NewValue(tftypes.String, "durable-token"),
 		onCreateTimeoutAttribute: tftypes.NewValue(tftypes.String, createTimeoutKeeps),
 	}, map[string]string{"create": "5s", "update": "5s"})
 	null := tftypes.NewValue(run.obj, nil)
 	got := run.apply(context.Background(), null, run.plan(null, nil))
 	text := strings.Join(diagnosticErrors(got.diags), "\n")
-	if !polled || !strings.Contains(text, "Could not confirm the cluster's identity") || !got.state.IsNull() {
+	if !polled || !strings.Contains(text, `A cluster named "c1" already exists`) || !got.state.IsNull() {
 		t.Errorf("polled %t, recorded a row %t, errors:\n%s", polled, !got.state.IsNull(), text)
 	}
 }
@@ -452,14 +463,22 @@ func TestAKeptCreateSavesTheExecutionItsPollLearned(t *testing.T) {
 	if !ok {
 		t.Fatal("the platform fixture has no UID")
 	}
+	// The kept create also records the digest of the token tag it read, as a
+	// refresh would, but no durable token mark.
+	tags, ok := platform.body["tags"].(map[string]any)
+	token := createTokenOfFreeform(&tags)
+	if !ok || token == "" {
+		t.Fatal("the platform fixture has no create token")
+	}
 	pending := protocolCreateRecord(t, got.private)
-	if pending != (createRecord{UID: uid, Execution: "original"}) {
-		t.Errorf("pending create = %+v, want the polled execution without a durable token mark", pending)
+	if want := (createRecord{UID: uid, Execution: "original", TagDigest: tokenDigest(token)}); pending != want {
+		t.Errorf("pending create = %+v, want %+v: the polled execution without a durable token mark", pending, want)
 	}
 }
 
-// Under a create token, a first poll without a UID isn't readiness either, so
-// a readback can't then name another cluster's UID without the token.
+// Under a create token, a first read without a UID isn't proof either, so a
+// readback can't then name another cluster's UID without the token. The 201
+// named no UID, so that first read is the lost answer's lookup.
 func TestAFirstPollWithoutAUIDIsNoReadiness(t *testing.T) {
 	t.Parallel()
 	const other = "00000000-0000-4000-8000-000000000123"
@@ -487,7 +506,28 @@ func TestAFirstPollWithoutAUIDIsNoReadiness(t *testing.T) {
 	null := tftypes.NewValue(run.obj, nil)
 	got := run.apply(context.Background(), null, run.plan(null, nil))
 	text := strings.Join(diagnosticErrors(got.diags), "\n")
-	if !strings.Contains(text, "poll returned no UID") || !got.state.IsNull() {
+	if !strings.Contains(text, "lookup returned no UID") ||
+		!strings.Contains(text, "Reading it back found an object without a platform UID") || !got.state.IsNull() {
 		t.Errorf("recorded a row %t, errors:\n%s", !got.state.IsNull(), text)
 	}
+}
+
+func TestFailedCreateReplacementNamesHeldUID(t *testing.T) {
+	t.Parallel()
+	completed := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	for _, sent := range []bool{false, true} {
+		record := createRecord{UID: "held", Execution: "create-1", CompletedAt: completed, TokenSent: sent}
+		now := clusterNow{found: true, uid: record.UID, state: k0rdent.ClusterStateFailed,
+			execution: record.Execution, status: k0rdent.OperationStatusFailed, completed: completed}
+		v := plannedCreateReport(&createVerdictFixture{id: "c1", record: record, latest: now,
+			onCreateTimeout: types.StringValue(createTimeoutKeeps), remoteDetail: " RESERVATION_FAILED"})
+		if !v.replace {
+			t.Errorf("token sent %t, missing replacement", sent)
+		}
+		containsAll(t, "replacement warning", diagText(v.diagnostics), "after its create failed", "A destroy-first replacement deletes UID "+record.UID+" if deletion succeeds.", "A create-before-destroy attempt can claim or refuse the cluster first.", "RESERVATION_FAILED")
+	}
+}
+
+func (o *clusterCreateObservation) see(c k0rdent.Cluster) {
+	o.seeObservation(cluster.FromWire(c))
 }

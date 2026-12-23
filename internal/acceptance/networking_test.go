@@ -10,6 +10,7 @@ import (
 
 	"github.com/hashicorp/hcl/v2/hclwrite"
 	"github.com/hashicorp/terraform-plugin-testing/helper/resource"
+	"github.com/hashicorp/terraform-plugin-testing/knownvalue"
 	"github.com/hashicorp/terraform-plugin-testing/plancheck"
 	"github.com/hashicorp/terraform-plugin-testing/terraform"
 
@@ -163,6 +164,10 @@ func TestAccNetworking_Subnet(t *testing.T) {
 		Steps: []resource.TestStep{
 			{
 				Config: subnetConfig(network, name),
+				ConfigPlanChecks: resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{
+					unknownAfterApply(subnetAddr, "gateway"),
+					known(subnetAddr, "exclude_ranges", knownvalue.ListExact([]knownvalue.Check{knownvalue.StringExact("10.0.0.10-10.0.0.20")})),
+				}},
 				Check: resource.ComposeAggregateTestCheckFunc(
 					recordTestCheckResourceAttr(subnetAddr, "id", name),
 					recordTestCheckResourceAttr(subnetAddr, "state", "active"),
@@ -172,7 +177,7 @@ func TestAccNetworking_Subnet(t *testing.T) {
 				),
 			},
 			{
-				Config:   subnetConfig(network, name),
+				Config:   strings.Replace(subnetConfig(network, name), "  exclude_ranges   = [\"10.0.0.10-10.0.0.20\"]\n", "", 1),
 				PlanOnly: true,
 			},
 			{
@@ -202,7 +207,11 @@ func TestAccNetworking_SubnetWithoutMetadataStaysNull(t *testing.T) {
 		Steps: []resource.TestStep{
 			{
 				Config: subnetWithoutRangesConfig(network, name, ""),
+				ConfigPlanChecks: resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{
+					known(subnetAddr, "ip_version", knownvalue.StringExact("IPV4")),
+				}},
 				Check: resource.ComposeAggregateTestCheckFunc(
+					resource.TestCheckResourceAttr(subnetAddr, "ip_version", "IPV4"),
 					resource.TestCheckNoResourceAttr(subnetAddr, "display_name"),
 					resource.TestCheckNoResourceAttr(subnetAddr, "description"),
 					resource.TestCheckNoResourceAttr(networkAddr, "description"),
@@ -474,6 +483,7 @@ import {
 `, subnetAddr, network, name),
 				ConfigPlanChecks: resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{
 					plancheck.ExpectResourceAction(subnetAddr, plancheck.ResourceActionUpdate),
+					unknownAfterApply(subnetAddr, "ip_version"),
 				}},
 				Check: recordTestCheckResourceAttr(subnetAddr, "state", "active"),
 			},
@@ -878,7 +888,19 @@ func TestAccNetworking_SubnetWithoutRangesStillChanges(t *testing.T) {
 			checkGone(networkType, networkPath),
 		),
 		Steps: []resource.TestStep{
-			{Config: subnetWithoutRangesConfig(network, name, "")},
+			{
+				Config: subnetWithoutRangesConfig(network, name, ""),
+				ConfigPlanChecks: resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{
+					known(subnetAddr, "cluster_id", knownvalue.Null()),
+					known(subnetAddr, "exclude_ranges", knownvalue.Null()),
+					known(subnetAddr, "gateway", knownvalue.Null()),
+				}},
+				Check: resource.ComposeAggregateTestCheckFunc(
+					resource.TestCheckNoResourceAttr(subnetAddr, "cluster_id"),
+					observeField(subnetAddr, "exclude_ranges", resource.TestCheckNoResourceAttr(subnetAddr, "exclude_ranges.#")),
+					resource.TestCheckNoResourceAttr(subnetAddr, "gateway"),
+				),
+			},
 			{Config: subnetWithoutRangesConfig(network, name, ""), PlanOnly: true},
 			{
 				Config: subnetWithoutRangesConfig(network, name, `timeouts { create = "30m" }`),
@@ -1069,4 +1091,47 @@ import {
 			})
 		})
 	}
+}
+
+// Even on a non-routable pool, dropping a recorded true resets the flag
+// to false. The replacement guard must explain the consequence at plan.
+func TestAccNetworking_SubnetGatewayRemoval(t *testing.T) {
+	t.Parallel()
+	fakeOnly(t, countsServed)
+	config := clusterLocalSubnetConfig("acc-no-gateway-net", "acc-no-gateway")
+	c := newCLIRun(t)
+	c.write(config)
+	c.destroyOnCleanup()
+	t.Cleanup(func() { c.write(config) })
+	c.must("apply", "-auto-approve")
+	withoutGateway := strings.Replace(config, "  allocate_gateway = true\n", "", 1)
+	c.write(string(hclwrite.Format([]byte(withoutGateway))))
+	out, code := c.runCode("plan", "-detailed-exitcode")
+	if code != 1 || !strings.Contains(out, "Changing `allocate_gateway` would replace") {
+		t.Fatalf("wanted a replacement refusal for allocate_gateway, got exit %d:\n%s", code, out)
+	}
+}
+
+func TestAccNetworking_SubnetPoolSpelling(t *testing.T) {
+	t.Parallel()
+	fakeOnly(t, countsServed)
+	config := subnetConfig("acc-pool-spelling-net", "acc-pool-spelling")
+	legacy := strings.Replace(config, "/networking/address-pools/", "/compute/address-pools/", 1)
+	accTest(t, resource.TestCase{
+		ProtoV6ProviderFactories: protoV6,
+		CheckDestroy: resource.ComposeAggregateTestCheckFunc(
+			checkGone(subnetType, subnetPath),
+			checkGone(networkType, networkPath),
+		),
+		Steps: []resource.TestStep{
+			{Config: config},
+			{Config: legacy, ConfigPlanChecks: resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{
+				plancheck.ExpectResourceAction(subnetAddr, plancheck.ResourceActionUpdate),
+			}}},
+			{Config: config, ConfigPlanChecks: resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{
+				plancheck.ExpectResourceAction(subnetAddr, plancheck.ResourceActionUpdate),
+			}}},
+			{Config: config, PlanOnly: true},
+		},
+	})
 }

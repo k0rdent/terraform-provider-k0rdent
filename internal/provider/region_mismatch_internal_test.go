@@ -134,7 +134,7 @@ func TestARegionMismatchWithAnUnseenProjectSaysWhereToLook(t *testing.T) {
 
 func planNetworkCreate(t *testing.T, meta *Meta, region string) resource.ModifyPlanResponse {
 	t.Helper()
-	r := &networkResource{meta: meta}
+	r := withMeta(&networkResource{}, meta)
 	set := map[string]tftypes.Value{"id": str("n"), "project": str("p")}
 	if region != "" {
 		set["region"] = str(region)

@@ -17,6 +17,25 @@ import (
 )
 
 // testValue builds a resource value from r's schema, null except for set.
+func clusterPoolTFType() tftypes.Object {
+	return tftypes.Object{AttributeTypes: map[string]tftypes.Type{
+		"node_count": tftypes.Number,
+		"labels":     tftypes.Map{ElementType: tftypes.String},
+		"taints": tftypes.List{ElementType: tftypes.Object{AttributeTypes: map[string]tftypes.Type{
+			"key": tftypes.String, "value": tftypes.String, "effect": tftypes.String,
+		}}},
+	}}
+}
+
+func clusterPoolTFValue(count int) tftypes.Value {
+	object := clusterPoolTFType()
+	return tftypes.NewValue(object, map[string]tftypes.Value{
+		"node_count": tftypes.NewValue(tftypes.Number, count),
+		"labels":     tftypes.NewValue(object.AttributeTypes["labels"], nil),
+		"taints":     tftypes.NewValue(object.AttributeTypes["taints"], nil),
+	})
+}
+
 func testValue(t *testing.T, r resource.Resource, set map[string]tftypes.Value) (tftypes.Value, resource.SchemaResponse) {
 	t.Helper()
 	var s resource.SchemaResponse
@@ -64,7 +83,7 @@ func (p *patchRecorder) server(t *testing.T, body map[string]any) *httptest.Serv
 }
 
 func TestClusterResumeLeavesUnconfiguredMetadataNull(t *testing.T) {
-	r := &clusterResource{meta: &Meta{Region: "test", Project: "test"}}
+	r := withMeta(&clusterResource{}, &Meta{Region: "test", Project: "test"})
 	for _, lifecycle := range []string{creatingState, failedState} {
 		t.Run(lifecycle, func(t *testing.T) {
 			ctx := context.Background()
@@ -110,7 +129,7 @@ func TestClusterUpdateClearsRemovedMetadata(t *testing.T) {
 	})
 	defer server.Close()
 
-	r := &clusterResource{meta: testClusterMeta(t, server.URL, time.Minute)}
+	r := withMeta(&clusterResource{}, testClusterMeta(t, server.URL, time.Minute))
 	base := map[string]tftypes.Value{
 		"id": str("c1"), "cluster_type": str("/v1/regions/test/compute/cluster-types/test"),
 		"region": str("test"), "project": str("test"),
@@ -123,6 +142,7 @@ func TestClusterUpdateClearsRemovedMetadata(t *testing.T) {
 	for k, v := range base {
 		withMetadata[k] = v
 	}
+	withMetadata["uid"] = str(identityHeld)
 	stateRaw, s := testValue(t, r, withMetadata)
 	planRaw, _ := testValue(t, r, base)
 
@@ -147,13 +167,13 @@ func TestClusterUpdateClearsRemovedMetadata(t *testing.T) {
 func TestInstanceGroupUpdateClearsRemovedMetadata(t *testing.T) {
 	var rec patchRecorder
 	server := rec.server(t, map[string]any{
-		"id": "g1", "clusterType": "/v1/regions/test/compute/cluster-types/test",
+		"id": "g1", "uid": identityHeld, "clusterType": "/v1/regions/test/compute/cluster-types/test",
 		"nodePools": []any{}, "state": "active",
 		"selfLink": "/v1/regions/test/projects/test/compute/instance-groups/g1",
 	})
 	defer server.Close()
 
-	r := &instanceGroupResource{meta: testClusterMeta(t, server.URL, time.Minute)}
+	r := withMeta(&instanceGroupResource{}, testClusterMeta(t, server.URL, time.Minute))
 	base := map[string]tftypes.Value{
 		"id": str("g1"), "cluster_type": str("/v1/regions/test/compute/cluster-types/test"),
 		"region": str("test"), "project": str("test"),
@@ -162,6 +182,7 @@ func TestInstanceGroupUpdateClearsRemovedMetadata(t *testing.T) {
 	for k, v := range base {
 		withMetadata[k] = v
 	}
+	withMetadata["uid"] = str(identityHeld)
 	stateRaw, s := testValue(t, r, withMetadata)
 	planRaw, _ := testValue(t, r, base)
 

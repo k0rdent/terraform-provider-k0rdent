@@ -5,9 +5,12 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
+	"github.com/hashicorp/terraform-plugin-framework/datasource"
+	"github.com/hashicorp/terraform-plugin-framework/types"
 	"github.com/hashicorp/terraform-plugin-go/tftypes"
 )
 
@@ -154,4 +157,38 @@ func TestAProjectWithNoNameOrDescriptionReadsNull(t *testing.T) {
 	if !got.DisplayName.IsNull() || !got.Description.IsNull() {
 		t.Errorf("the project reads %s and %s, want null for both", got.DisplayName, got.Description)
 	}
+}
+
+func TestClusterKubeconfigDescribesNonemptyListBehavior(t *testing.T) {
+	t.Run("schema limits the wait to an empty list", func(t *testing.T) {
+		var resp datasource.SchemaResponse
+		(&clusterKubeconfigDataSource{}).Schema(context.Background(), datasource.SchemaRequest{}, &resp)
+		text := resp.Schema.MarkdownDescription
+		for _, want := range []string{"empty kubeconfig list", "nonempty list", "first record with a warning",
+			"If the list is empty and the cluster is still creating, updating, or `failed`, the data source fails at once."} {
+			if !strings.Contains(text, want) {
+				t.Errorf("schema description does not name %q:\n%s", want, text)
+			}
+		}
+	})
+
+	t.Run("a failed record ends the wait and is returned with a warning", func(t *testing.T) {
+		platform := &kubeconfigPlatform{clusterState: "active", issueFailed: true}
+		meta := platform.meta(t, time.Minute)
+		items, diags := listKubeconfigs(context.Background(), meta, clusterTarget{region: "test", project: "test"}, "c1")
+		if diags.HasError() {
+			t.Fatalf("list kubeconfigs: %s", detailOf(diags))
+		}
+		if got := platform.listReads.Load(); got != 1 {
+			t.Errorf("list calls = %d, want one", got)
+		}
+		chosen, pickDiags := pickKubeconfig(items, types.StringNull(), "c1")
+		if chosen.Status == nil || string(*chosen.Status) != "failed" {
+			t.Errorf("selected status = %v, want failed", chosen.Status)
+		}
+		warnings := pickDiags.Warnings()
+		if len(warnings) != 1 || !strings.Contains(warnings[0].Detail(), "Reporting the first") {
+			t.Errorf("warnings = %v, want the first-record warning", warnings)
+		}
+	})
 }

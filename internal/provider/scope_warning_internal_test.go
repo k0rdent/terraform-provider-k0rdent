@@ -16,7 +16,7 @@ import (
 func planNetworkUpdate(t *testing.T, configured string) resource.ModifyPlanResponse {
 	t.Helper()
 	meta := mismatchMeta(t, &mismatchAPI{home: "eu", hidden: true})
-	r := &networkResource{meta: meta}
+	r := withMeta(&networkResource{}, meta)
 	set := map[string]tftypes.Value{"id": str("n")}
 	if configured != "" {
 		set["project"] = str(configured)

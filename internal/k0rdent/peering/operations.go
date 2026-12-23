@@ -5,7 +5,6 @@ import (
 	"context"
 	"errors"
 	"net/http"
-	"strings"
 
 	"github.com/google/uuid"
 
@@ -49,13 +48,11 @@ func (r Operations) ListVPCPeerings(ctx context.Context, local vpcref.Reference,
 	return rows, failed, err
 }
 
-// CreateReceipt gives Terraform the HTTP answer, the reported identity, and
-// any remote VPC discrepancy to report once the local peering is read back.
+// CreateReceipt gives Terraform the HTTP answer and the reported identity.
 type CreateReceipt struct {
-	Answer        behavior.Response
-	ID            string
-	UID           *uuid.UUID
-	RemoteWarning error
+	Answer behavior.Response
+	ID     string
+	UID    *uuid.UUID
 }
 
 // CreateVPCPeering sends one request. An unreadable JSON success leaves the
@@ -68,10 +65,10 @@ func (r Operations) CreateVPCPeering(ctx context.Context, region, project, vpc s
 		return receipt, err
 	}
 	// Older responses may acknowledge the write without a JSON receipt.
-	if answer.HTTP.StatusCode != http.StatusCreated || !strings.Contains(answer.HTTP.Header.Get("Content-Type"), "json") {
+	if answer.HTTP.StatusCode != http.StatusCreated || !k0rdent.IsJSONMediaType(answer.HTTP.Header.Get("Content-Type")) {
 		return receipt, nil
 	}
-	observed, err := DecodeCreate(answer, local, k0rdent.VPCPeeringCreateRequest{})
+	observed, err := DecodeCreate(answer, local, body)
 	if err != nil {
 		return CreateReceipt{}, err
 	}
@@ -79,7 +76,6 @@ func (r Operations) CreateVPCPeering(ctx context.Context, region, project, vpc s
 		receipt.ID = *observed.Id
 	}
 	receipt.UID = observed.Uid
-	receipt.RemoteWarning = checkCreateRemote(answer, local, body.RemoteVpc, observed.RemoteVpc)
 	return receipt, nil
 }
 

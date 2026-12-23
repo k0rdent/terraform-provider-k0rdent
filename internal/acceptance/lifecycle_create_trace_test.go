@@ -93,7 +93,9 @@ func traceAdoptAbsent(tr *lifecycleTrace) {
 func traceAdoptState(tr *lifecycleTrace, state, marker string) {
 	name, token := "lc-"+tr.name, "trace-adopt-token"
 	uid := seedCluster(tr.t, clusterCollection, name, marker, token, state)
-	tr.config("adopt a "+state+" cluster with a different display name", traceAdoptConfig(tr, name, token))
+	// Exercise the warning for an explicitly configured, differing name.
+	config := strings.Replace(traceAdoptConfig(tr, name, token), `var.adopt_only ? null : "acceptance"`, `"acceptance"`, 1)
+	tr.config("adopt a "+state+" cluster with a different display name", config)
 	tr.expect(0, "plan", "-out=adopt.tfplan")
 	tr.expect(0, "apply", "adopt.tfplan")
 	if got := tr.c.cliInstance(clusterType + ".test").Attributes.UID; got != uid {
@@ -151,6 +153,25 @@ func traceDelayedFailure(tr *lifecycleTrace) {
 	tr.expect(0, "destroy", "-auto-approve")
 }
 
+// cancelFailedRead makes a failed read the CANCELLED platform's answer.
+func cancelFailedRead(row map[string]any) {
+	changeFailedCluster(row, "cancelled")
+	row["stateReason"] = "CANCELLED"
+}
+
+// cancelledFailureEdit answers each failed read of the cluster at path as the
+// CANCELLED platform does.
+func cancelledFailureEdit(path string) func(*http.Response) error {
+	return func(resp *http.Response) error {
+		return editClusterRead(resp, path, func(row map[string]any) int {
+			if row["state"] == "failed" {
+				cancelFailedRead(row)
+			}
+			return http.StatusOK
+		})
+	}
+}
+
 func traceUnprovedFailure(tr *lifecycleTrace, change string) {
 	name := "lc-" + tr.name
 	path := clusterAPIPath(name)
@@ -167,8 +188,7 @@ func traceUnprovedFailure(tr *lifecycleTrace, change string) {
 					changeFailedCluster(row, "active")
 				}
 			case "cancelled":
-				changeFailedCluster(row, "cancelled")
-				row["stateReason"] = "CANCELLED"
+				cancelFailedRead(row)
 			default:
 				if op, ok := row["operation"].(map[string]any); ok {
 					delete(op, change)
@@ -180,6 +200,9 @@ func traceUnprovedFailure(tr *lifecycleTrace, change string) {
 	tr.config("keep with altered failure evidence", importedFailed(name, createFails, keepCreate))
 	tr.note("alter failed reads: %s", change)
 	tr.expect(0, "apply", "-auto-approve")
+	if change == "active" && !showedActive.Load() {
+		tr.t.Fatal("the create never received the active response")
+	}
 	tr.expect(0, "plan", "-out=next.tfplan")
 	tr.setEdit(nil)
 	tr.expect(0, "destroy", "-auto-approve")

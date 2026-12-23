@@ -35,15 +35,6 @@ func (g grantStatus) addressKey() string {
 	return strings.Join(addrs, ",")
 }
 
-func (r grantReport) sortedRefs() []string {
-	refs := make([]string, 0, len(r))
-	for ref := range r {
-		refs = append(refs, ref)
-	}
-	sort.Strings(refs)
-	return refs
-}
-
 func grantReportOf(ctx context.Context, statuses types.Map, diags *diag.Diagnostics) grantReport {
 	if statuses.IsNull() || statuses.IsUnknown() {
 		return nil
@@ -69,11 +60,7 @@ func configuredRefs(consumers types.Map) []string {
 	if consumers.IsNull() || consumers.IsUnknown() {
 		return nil
 	}
-	refs := make([]string, 0, len(consumers.Elements()))
-	for ref := range consumers.Elements() {
-		refs = append(refs, ref)
-	}
-	return refs
+	return sortedKeys(consumers.Elements())
 }
 
 type grantVerdicts struct {
@@ -90,7 +77,7 @@ func judgeGrants(report grantReport, configured []string, refused refusedResends
 		wanted[ref] = true
 	}
 	var v grantVerdicts
-	for _, ref := range report.sortedRefs() {
+	for _, ref := range sortedKeys(report) {
 		cs := report[ref]
 		if !wanted[ref] {
 			continue
@@ -120,7 +107,7 @@ func (v grantVerdicts) planDiagnostics(replacing bool) diag.Diagnostics {
 	}
 	// Refused only here: `terraform destroy` plans too, and Update refuses before it sends.
 	if replacing {
-		diags.Append(v.ungrantableErrors()...)
+		diags.Append(ungrantableGroupErrors(v.ungrantable)...)
 		return diags
 	}
 	for _, ref := range v.ungrantable {
@@ -141,10 +128,6 @@ func (v grantVerdicts) planDiagnostics(replacing bool) diag.Diagnostics {
 				"asks the platform to resolve and grant the group again.", ref))
 	}
 	return diags
-}
-
-func (v grantVerdicts) ungrantableErrors() diag.Diagnostics {
-	return ungrantableGroupErrors(v.ungrantable)
 }
 
 func ungrantableGroupErrors(refs []string) diag.Diagnostics {
@@ -211,106 +194,4 @@ func writeRefused(ctx context.Context, private privateWriter, marker refusedRese
 		return refusedDriftKey.clear(ctx, private)
 	}
 	return refusedDriftKey.set(ctx, private, marker)
-}
-
-func warnOnConsumerFailures(ctx context.Context, m fileStoreModel, diags *diag.Diagnostics) {
-	report := grantReportOf(ctx, m.ConsumerStatus, diags)
-	diags.Append(report.failureWarnings()...)
-}
-
-func (r grantReport) failureWarnings() diag.Diagnostics {
-	var diags diag.Diagnostics
-	for _, ref := range r.sortedRefs() {
-		cs := r[ref]
-		switch filestore.GrantFailureOf(cs.state, cs.reason) {
-		case filestore.GrantHasNotFailed:
-			continue
-		case filestore.GrantMembershipDrifted:
-			diags.AddWarning(
-				"A consumer's instance group no longer matches its grant",
-				fmt.Sprintf("The grant for %q still covers the machines it was written against and "+
-					"is still enforced, but the group no longer matches what the entry resolved to.", ref),
-			)
-		default:
-			access := " The store itself is usable; this consumer cannot mount it."
-			if cs.enforcement() == filestore.GrantEnforced {
-				access = " The store itself is usable. The resolved addresses show that this consumer's grant is still enforced."
-			}
-			diags.AddWarning(
-				"A consumer's grant did not settle",
-				redactDiagnosticText(fmt.Sprintf("The grant for %q is `failed`%s.%s", ref,
-					stateDetail(nil, cs.reason), access)),
-			)
-		}
-	}
-	return diags
-}
-
-func plannedConsumers(consumers []keyedConsumer) filestore.ConsumerRequests {
-	if consumers == nil {
-		return nil
-	}
-	requests := make(filestore.ConsumerRequests, len(consumers))
-	for i, c := range consumers {
-		requests[i] = filestore.ConsumerRequest{
-			Ref:         c.ref,
-			Type:        (*k0rdent.ConsumerType)(optionalString(c.Type)),
-			AccessLevel: (*k0rdent.ConsumerAccessLevel)(optionalString(c.AccessLevel)),
-			MountPath:   optionalString(c.MountPath),
-		}
-		if c.Network != nil {
-			requests[i].Network = &filestore.ConsumerNetwork{
-				Type:       k0rdent.ConsumerNetworkType(c.Network.Type.ValueString()),
-				MACAddress: optionalString(c.Network.MacAddress),
-				GUID:       optionalString(c.Network.GUID),
-			}
-		}
-	}
-	return requests
-}
-
-func warnOnDestroyingABoundStore(ctx context.Context, state fileStoreModel, diags *diag.Diagnostics) {
-	var ignored diag.Diagnostics
-	diags.Append(grantReportOf(ctx, state.ConsumerStatus, &ignored).destroyWarning(state.ID.ValueString())...)
-}
-
-func (r grantReport) destroyWarning(storeID string) diag.Diagnostics {
-	var held, maybe []string
-	for ref, cs := range r {
-		line := ref
-		if len(cs.addresses) > 0 {
-			line = fmt.Sprintf("%s (%s)", ref, strings.Join(cs.addresses, ", "))
-		}
-		switch cs.enforcement() {
-		case filestore.GrantEnforced:
-			held = append(held, line)
-		case filestore.GrantMayBeEnforced:
-			maybe = append(maybe, line)
-		}
-	}
-	if len(held) == 0 && len(maybe) == 0 {
-		return nil
-	}
-	sort.Strings(held)
-	sort.Strings(maybe)
-
-	summary := fmt.Sprintf("Destroying %s will cut off %d consumer(s)", storeID, len(held))
-	if len(held) == 0 {
-		summary = fmt.Sprintf("Destroying %s may cut off %d consumer(s)", storeID, len(maybe))
-	}
-	var b strings.Builder
-	if len(held) > 0 {
-		fmt.Fprintf(&b, "These hold an enforced grant on the store as of the last refresh and will "+
-			"lose access when it is destroyed:\n\n  %s\n\n", strings.Join(held, "\n  "))
-	}
-	if len(maybe) > 0 {
-		fmt.Fprintf(&b, "These have a grant being applied, which may already be enforced: during a "+
-			"routine repair the earlier grant stays in place while the entry reads `creating`:"+
-			"\n\n  %s\n\n", strings.Join(maybe, "\n  "))
-	}
-	b.WriteString("The data on the store goes with it. A store is not recoverable once deleted, so " +
-		"if this is a migration rather than a decommission, copy the data first.")
-	var diags diag.Diagnostics
-	diags.AddWarning(redactDiagnosticText(summary), redactDiagnosticText(b.String()))
-	return diags
 }

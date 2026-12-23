@@ -1,6 +1,7 @@
 package acceptance
 
 import (
+	"fmt"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -32,7 +33,11 @@ func pipelineDestroyAbsence(t *testing.T, scenario string) {
 			!pipelineResponseIs(resp, http.MethodGet, p.path, http.StatusOK) {
 			return nil
 		}
-		confirmedAt = len(p.recorder.rows)
+		row, ok := pipelineRequestRow(resp.Request)
+		if !ok {
+			return fmt.Errorf("the confirming read %s %s has no recorder row", resp.Request.Method, resp.Request.URL.Path)
+		}
+		confirmedAt = row
 		if scenario == "replacement" {
 			return editPipelineResponseBody(resp, showPipelineReplacement)
 		}
@@ -88,8 +93,8 @@ func pipelineDeleteWaitIdentity(t *testing.T) {
 		if !deleted || !pipelineResponseIs(resp, http.MethodGet, p.path, http.StatusOK) {
 			return nil
 		}
-		if replacedAt < 0 {
-			replacedAt = len(p.recorder.rows)
+		if row, ok := pipelineRequestRow(resp.Request); ok && replacedAt < 0 {
+			replacedAt = row
 		}
 		return editPipelineResponseBody(resp, showPipelineReplacement)
 	})

@@ -1,0 +1,92 @@
+package provider
+
+import (
+	"context"
+	"fmt"
+
+	"github.com/hashicorp/terraform-plugin-framework/diag"
+	"github.com/hashicorp/terraform-plugin-framework/resource"
+)
+
+func clusterPin(ctx context.Context, private privateState, h heldCluster, state clusterModel) *objectPin {
+	p := heldPin(ctx, private, h.target, h.id, h.uid)
+	if p.learnToken {
+		record := loadCreateRecord(ctx, private, h.uid)
+		p.learnToken = record.TagDigest == ""
+		if record.TagDigest != tokenDigest("") {
+			p.proof.Token = record.TagDigest
+		}
+		if p.proof.Receipt == "" {
+			p.proof.Receipt = state.CreateReceiptDigest.ValueString()
+		}
+	}
+	return p
+}
+
+func (c clusterRefresh) refreshClusterPin(ctx context.Context, a clusterAnswer, importing bool) bool {
+	h, prior, req, resp := c.h, c.prior, c.req, c.resp
+	token, receipt := createTokenOf(&a.cluster.Tags), ownershipReceipt(&a.cluster.Tags)
+	if a.uid == "" || a.cluster.Id != h.id {
+		resp.Diagnostics.AddError("Cannot confirm the cluster ID and UID", errMissingProof.Error())
+		return false
+	}
+	if !importing && clusterPin(ctx, req.Private, h, prior).matchTags(proofFor(token, receipt)) != nil {
+		resp.Diagnostics.AddWarning("Cluster create token or receipt changed", "State retains the original UID and ownership evidence. Verify the owner before changing this cluster.")
+		resp.Diagnostics.Append(resp.State.Set(ctx, &prior)...)
+		return false
+	}
+	pinCreate(ctx, resp.Private, a.uid, token, receipt, &resp.Diagnostics)
+	resp.Diagnostics.Append(importingKey.clear(ctx, resp.Private)...)
+	return !resp.Diagnostics.HasError()
+}
+
+// Core can hide the old row during replacement. A read-only create cannot
+// revoke that row's delete authority, even if both reads match.
+func (r *clusterResource) requireAdoptionImport(ctx context.Context, h heldCluster, o *clusterCreateObservation, ds *diag.Diagnostics) {
+	a := h.get(ctx)
+	if !confirmClusterClaim(ctx, h, a, o.token, ds) {
+		return
+	}
+	if ownershipReceipt(&a.cluster.Tags) != o.adoptedReceipt {
+		ds.AddError("The cluster receipt changed", "Nothing was adopted. Plan again.")
+		return
+	}
+	ds.AddError("Import the verified cluster before using adopt_only", fmt.Sprintf("A replacement could delete the same cluster. No new row was recorded. Check for an existing owner. If none exists, run `terraform import <address> %s`.", scopedImportID(h.target)(h.id)))
+}
+
+func (r *clusterResource) finishTransfer(ctx context.Context, h heldCluster, o *clusterCreateObservation, v *createVerdict, resp *resource.CreateResponse) {
+	if !v.clear && !v.diagnostics.HasError() {
+		pinCreate(ctx, resp.Private, h.uid, o.token, o.receipt, &resp.Diagnostics)
+		return
+	}
+	if !o.transferSent {
+		// Keep the specific refusal (including attribute diagnostics).
+		// Advice about a retained row is inapplicable before transfer.
+		var refusal diag.Diagnostics
+		for _, d := range v.diagnostics.Errors() {
+			if v.clear && d.Summary() != clusterCreateWaitSummary {
+				refusal.Append(d)
+			}
+		}
+		v.clear, v.state, v.diagnostics = true, "", refusal
+		v.diagnostics.AddError("The cluster claim was refused", "No new state row was recorded. No transfer was sent. Check ownership and readiness before retrying.")
+		return
+	}
+	a := h.get(ctx)
+	if a.matchesClaim(h, o.token) && ownershipReceipt(&a.cluster.Tags) == o.adoptedReceipt && o.adoptedReceipt != o.receipt {
+		v.clear, v.state = true, ""
+		// The independent read makes the original refusal and its retry
+		// advice safe to report. An uncertain transfer below is different.
+		v.diagnostics.AddError("The cluster still has its previous receipt", "A receipt update was sent. A fresh read confirmed the previous receipt. No new state row was recorded. Verify ownership before retrying.")
+		return
+	}
+	// A missing answer can mean that the transfer succeeded. Keep the
+	// candidate UID and new receipt, never the prior owner's authority.
+	v.clear = false
+	v.state = ""
+	v.failedRead = a.kind == clusterUnreadable || a.kind == clusterSame && keepableState(stateString(a.cluster.State))
+	v.diagnostics = diag.Diagnostics{diag.NewErrorDiagnostic("Could not finish the cluster claim", "A receipt update was sent. State retains the UID and proposed receipt. Check the live receipt and access settings before retrying.")}
+	pinCreate(ctx, resp.Private, h.uid, o.token, o.receipt, &resp.Diagnostics)
+	recordClusterOwnership(ctx, &resp.State, resp.Private, o.receipt, &resp.Diagnostics)
+	resp.Diagnostics.Append(unsettledCreateKey.set(ctx, resp.Private, true)...)
+}

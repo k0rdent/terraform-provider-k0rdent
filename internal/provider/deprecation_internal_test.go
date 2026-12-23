@@ -16,6 +16,9 @@ import (
 	lschema "github.com/hashicorp/terraform-plugin-framework/list/schema"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema"
+
+	"github.com/k0rdent/terraform-provider-k0rdent/internal/tools/releasenotes"
+	"github.com/k0rdent/terraform-provider-k0rdent/internal/tools/schemadocs"
 )
 
 // A deprecation warns for the published period, which
@@ -27,7 +30,7 @@ func TestEveryDeprecationNamesTheVersionItIsRemovedIn(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, gaps := Deprecations(context.Background(), ReleasedMajor(changelog))
+	_, gaps := Deprecations(context.Background(), releasenotes.ReleasedMajor(changelog))
 	if len(gaps) > 0 {
 		t.Fatalf("%d deprecation(s) that don't follow the policy:\n%s", len(gaps), strings.Join(gaps, "\n"))
 	}
@@ -55,7 +58,7 @@ func TestReleasedMajorReadsBothHeadingStyles(t *testing.T) {
 		// Not a release: the version a section will be, and a reserved heading.
 		"## 3.0.0 (Unreleased)\n\n## [2.0.0] - planned, not published\n": 0,
 	} {
-		if got := ReleasedMajor([]byte(body)); got != want {
+		if got := releasenotes.ReleasedMajor([]byte(body)); got != want {
 			t.Errorf("ReleasedMajor(%q) = %d, want %d", body, got, want)
 		}
 	}
@@ -63,7 +66,7 @@ func TestReleasedMajorReadsBothHeadingStyles(t *testing.T) {
 
 func TestReleasesListsEachDatedReleaseOnceNewestFirst(t *testing.T) {
 	body := "## [0.4.0] - 2026-11-06 (planned)\n\n## [0.4.0] - planned for 2027-01-05\n\n## 1.1.0 (Unreleased)\n\n## 1.0.0-rc.1 (November 3, 2026)\n\n## [0.3.0] - 2026-10-20\n\n## [0.3.0] - 2026-10-20, again\n"
-	if got, want := Releases([]byte(body)), []string{"1.0.0-rc.1", "0.3.0"}; !slices.Equal(got, want) {
+	if got, want := releasenotes.Releases([]byte(body)), []string{"1.0.0-rc.1", "0.3.0"}; !slices.Equal(got, want) {
 		t.Errorf("Releases = %q, want %q", got, want)
 	}
 }
@@ -74,7 +77,7 @@ func TestReleasesRequiresCompleteISODate(t *testing.T) {
 		"## 0.2.0 (September 20, 2026)\n" +
 		"## [0.1.0] - 2026-08-20\r\n"
 	want := []string{"0.3.0", "0.2.0", "0.1.0"}
-	if got := Releases([]byte(body)); !slices.Equal(got, want) {
+	if got := releasenotes.Releases([]byte(body)); !slices.Equal(got, want) {
 		t.Errorf("release candidates = %q, want %q", got, want)
 	}
 }
@@ -164,7 +167,7 @@ func TestDeprecationGapsReadTheSurfaceItself(t *testing.T) {
 }
 
 func TestDeprecationSurfacesIncludeListResourcesAndActions(t *testing.T) {
-	surfaces := listAndActionSurfaces(context.Background(), stubProvider{})
+	surfaces := schemadocs.ListAndActionSurfaces(context.Background(), stubProvider{}, ProviderTypeName)
 	if len(surfaces) != 2 {
 		t.Fatalf("want a list resource and an action, got %d surfaces", len(surfaces))
 	}
@@ -184,11 +187,11 @@ func TestDeprecationSurfacesIncludeListResourcesAndActions(t *testing.T) {
 	}
 }
 
-func surfaceForTest(attrs map[string]schema.Attribute, blocks map[string]schema.Block, deprecation string) docSurface {
-	return docSurface{
-		kind: "resource", name: ResourceName("example"),
-		attributes: reflect.ValueOf(attrs), blocks: reflect.ValueOf(blocks),
-		deprecation: deprecation,
+func surfaceForTest(attrs map[string]schema.Attribute, blocks map[string]schema.Block, deprecation string) schemadocs.Surface {
+	return schemadocs.Surface{
+		Kind: "resource", Name: ResourceName("example"),
+		Attributes: reflect.ValueOf(attrs), Blocks: reflect.ValueOf(blocks),
+		Deprecation: deprecation,
 	}
 }
 

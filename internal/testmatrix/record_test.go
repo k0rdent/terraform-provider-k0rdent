@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
@@ -13,6 +14,8 @@ import (
 
 	"github.com/hashicorp/terraform-plugin-go/tfprotov6"
 	"github.com/hashicorp/terraform-plugin-go/tftypes"
+
+	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent"
 )
 
 // bindingServer answers like a resource with no id attribute, such as the
@@ -21,7 +24,10 @@ import (
 // change of security_groups replaces it. A plan to attach "bad" fails.
 type bindingServer struct {
 	server
-	replace bool
+	replace             bool
+	applyError, partial bool
+	plannedPrivate      []byte
+	applyWarning        string
 }
 
 const bindingType = "test_binding"
@@ -66,7 +72,7 @@ func (b bindingServer) PlanResourceChange(_ context.Context, req *tfprotov6.Plan
 	if err != nil {
 		return nil, err
 	}
-	resp := &tfprotov6.PlanResourceChangeResponse{PlannedState: req.ProposedNewState}
+	resp := &tfprotov6.PlanResourceChangeResponse{PlannedState: req.ProposedNewState, PlannedPrivate: b.plannedPrivate}
 	if b.replace {
 		resp.RequiresReplace = []*tftypes.AttributePath{tftypes.NewAttributePath().WithAttributeName("security_groups")}
 	}
@@ -76,8 +82,20 @@ func (b bindingServer) PlanResourceChange(_ context.Context, req *tfprotov6.Plan
 	return resp, nil
 }
 
-func (bindingServer) ApplyResourceChange(_ context.Context, req *tfprotov6.ApplyResourceChangeRequest) (*tfprotov6.ApplyResourceChangeResponse, error) {
-	return &tfprotov6.ApplyResourceChangeResponse{NewState: req.PlannedState}, nil
+func (b bindingServer) ApplyResourceChange(_ context.Context, req *tfprotov6.ApplyResourceChangeRequest) (*tfprotov6.ApplyResourceChangeResponse, error) {
+	if b.applyError {
+		newState := req.PriorState
+		if b.partial {
+			newState = req.PlannedState
+		}
+		return &tfprotov6.ApplyResourceChangeResponse{NewState: newState,
+			Diagnostics: []*tfprotov6.Diagnostic{{Severity: tfprotov6.DiagnosticSeverityError, Summary: "apply failed"}}}, nil
+	}
+	resp := &tfprotov6.ApplyResourceChangeResponse{NewState: req.PlannedState}
+	if b.applyWarning != "" {
+		resp.Diagnostics = []*tfprotov6.Diagnostic{{Severity: tfprotov6.DiagnosticSeverityWarning, Summary: "kept failed cluster", Detail: b.applyWarning}}
+	}
+	return resp, nil
 }
 
 // binding is the binding on vpc with group attached, and secret as its
@@ -135,6 +153,93 @@ func startWith(t *testing.T, file string, b bindingServer) command {
 		t.Fatal(err)
 	}
 	return command{t, s}
+}
+
+func TestMainInstallsPlannedPrivateTokenGuard(t *testing.T) {
+	source, err := os.ReadFile("../../testmatrix_enabled.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(source), "os.Getenv(testmatrix.RejectPlannedPrivateTokenEnv)") {
+		t.Fatal("the provider's no-matrix path doesn't install the planned-private token guard")
+	}
+}
+
+func TestPlanRejectsConfiguredTokenInPrivate(t *testing.T) {
+	const token = "synthetic-planned-private-token"
+	t.Setenv("K0RDENT_TEST_REJECT_PLANNED_PRIVATE_TOKEN", token)
+	private, err := json.Marshal(map[string][]byte{"cluster_create": []byte(`{"token":"` + token + `"}`)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := startWith(t, filepath.Join(t.TempDir(), "record.jsonl"), bindingServer{plannedPrivate: private})
+	_, err = c.s.PlanResourceChange(context.Background(), &tfprotov6.PlanResourceChangeRequest{
+		TypeName:         bindingType,
+		PriorState:       binding(t, "vpc-a", "", "default"),
+		ProposedNewState: binding(t, "vpc-a", "", "default"),
+		Config:           binding(t, "vpc-a", "", "default"),
+	})
+	if err == nil {
+		t.Fatal("a plan response carrying the configured create token in provider-private data was accepted")
+	}
+	if strings.Contains(err.Error(), token) {
+		t.Fatalf("planned-private finding repeated the token: %v", err)
+	}
+}
+
+func TestPlanRejectsTokenInPrivateWithoutRecorder(t *testing.T) {
+	const token = "synthetic-unrecorded-private-token"
+	private, err := json.Marshal(map[string][]byte{"cluster_create": []byte(`{"token":"` + token + `"}`)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	s, err := WrapPlannedPrivateToken(bindingServer{plannedPrivate: private}, token)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = s.PlanResourceChange(context.Background(), &tfprotov6.PlanResourceChangeRequest{
+		TypeName:         bindingType,
+		PriorState:       binding(t, "vpc-a", "", "default"),
+		ProposedNewState: binding(t, "vpc-a", "", "default"),
+		Config:           binding(t, "vpc-a", "", "default"),
+	})
+	if err == nil {
+		t.Fatal("the no-recorder guard accepted provider-private token data")
+	}
+	if strings.Contains(err.Error(), token) {
+		t.Fatalf("the no-recorder finding repeated the token: %v", err)
+	}
+}
+
+// Real acceptance runs serve through the guard alone, so it must keep the
+// redaction boundary: a platform message quoted in a warning is raw text.
+func TestPlannedPrivateTokenGuardRedactsDiagnostics(t *testing.T) {
+	const secret = "guard-boundary-secret-0123456789"
+	k0rdent.ResetDiagnosticSecrets()
+	t.Cleanup(k0rdent.ResetDiagnosticSecrets)
+	k0rdent.RegisterDiagnosticSecret(secret)
+	s, err := WrapPlannedPrivateToken(bindingServer{
+		applyWarning: "stateMessage: " + secret + " Bearer abcdefghijklmnopqrstuvwxyz\x1b[2J\rFAKE",
+	}, "synthetic-guard-token")
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp, err := s.ApplyResourceChange(context.Background(), &tfprotov6.ApplyResourceChangeRequest{
+		TypeName:     bindingType,
+		PriorState:   binding(t, "vpc-a", "", "default"),
+		PlannedState: binding(t, "vpc-a", "", "default"),
+		Config:       binding(t, "vpc-a", "", "default"),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(resp.Diagnostics) != 1 {
+		t.Fatalf("got %d diagnostics, want the one warning", len(resp.Diagnostics))
+	}
+	want := `stateMessage: [REDACTED] Bearer [REDACTED]\x1b[2J\rFAKE`
+	if got := resp.Diagnostics[0].Detail; got != want {
+		t.Fatalf("the guard served a diagnostic past the redaction boundary:\ngot  %q\nwant %q", got, want)
+	}
 }
 
 func (c command) importBinding(vpc string) {
@@ -207,7 +312,11 @@ func recorded(t *testing.T, file string) []string {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer f.Close() //nolint:errcheck // read only
+	defer func() {
+		if err := f.Close(); err != nil {
+			t.Error(err)
+		}
+	}()
 	var cells []string
 	finished := false
 	s := bufio.NewScanner(f)
@@ -255,14 +364,52 @@ func TestTwoObjectsWithNoIDImportedTogetherAreBothCredited(t *testing.T) {
 	// Nor is one binding's configuration measured against another's.
 	file = filepath.Join(t.TempDir(), "record.jsonl")
 	c = start(t, file)
-	c.apply("vpc-a", "one", "default")
-	c.apply("vpc-b", "two", "default")
+	c.apply("vpc-a", "one", "one")
+	c.apply("vpc-b", "two", "two")
 	c = start(t, file)
 	c.read("vpc-b")
-	c.plan("vpc-b", "two")
+	c.planValues(binding(t, "vpc-b", "", "two"), binding(t, "vpc-b", "", "two"), binding(t, "vpc-b", "two", "two"))
 	c.read("vpc-a")
-	c.plan("vpc-a", "one")
-	expect(t, "unchanged", recorded(t, file))
+	c.planValues(binding(t, "vpc-a", "", "one"), binding(t, "vpc-a", "", "two"), binding(t, "vpc-a", "one", "two"))
+	expect(t, "one object changed to the other's value", recorded(t, file), "update security_groups")
+}
+
+func TestPostApplyValueWasNotImported(t *testing.T) {
+	file := filepath.Join(t.TempDir(), "record.jsonl")
+	start(t, file).importBinding("vpc-a")
+	start(t, file).planGroup("vpc-a", "", "new", "new")
+	start(t, file).apply("vpc-a", "", "new")
+	start(t, file).planValues(binding(t, "vpc-a", "", "new"), binding(t, "vpc-a", "", "new"), binding(t, "vpc-a", "", "new"))
+	got := recorded(t, file)
+	if slices.Contains(got, "import security_groups") {
+		t.Errorf("the value written by apply was credited as an import: %v", got)
+	}
+}
+
+func TestReviewFailedApplyKeepsAttribution(t *testing.T) {
+	for _, partial := range []bool{false, true} {
+		t.Run(fmt.Sprintf("partial=%v", partial), func(t *testing.T) {
+			file := filepath.Join(t.TempDir(), "record.jsonl")
+			start(t, file).importBinding("vpc-a")
+			c := startWith(t, file, bindingServer{applyError: true, partial: partial})
+			prior := binding(c.t, "vpc-a", "", "default")
+			planned := binding(c.t, "vpc-a", "", "new")
+			if _, err := c.s.ApplyResourceChange(context.Background(), &tfprotov6.ApplyResourceChangeRequest{
+				TypeName: bindingType, PriorState: prior, PlannedState: planned, Config: planned,
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if partial {
+				start(t, file).planValues(planned, planned, planned)
+			} else {
+				start(t, file).planValues(prior, prior, prior)
+			}
+			got := recorded(t, file)
+			if slices.Contains(got, "import security_groups") == partial {
+				t.Errorf("after failed apply with partial=%v, import attribution = %v", partial, got)
+			}
+		})
+	}
 }
 
 // A sequence of refresh-free commands still follows the import. An import

@@ -19,7 +19,7 @@ func TestFileStoreUpdateJudgesGrantsAgainstTheLiveStore(t *testing.T) {
 	var mu sync.Mutex
 	var order []string
 	var sent string
-	body := fileStoreBody("active")
+	body := heldStoreBody("active")
 	body["consumerStatus"] = []any{map[string]any{
 		"ref": "trainers", "state": "failed", "stateReason": "GROUP_NO_LONGER_GRANTABLE", "statusReason": "GROUP_NO_LONGER_GRANTABLE",
 	}}
@@ -40,7 +40,7 @@ func TestFileStoreUpdateJudgesGrantsAgainstTheLiveStore(t *testing.T) {
 		}
 	}))
 	defer server.Close()
-	r := &fileStoreResource{meta: testClusterMeta(t, server.URL, time.Minute)}
+	r := withMeta(&fileStoreResource{}, testClusterMeta(t, server.URL, time.Minute))
 	resp := runFileStoreUpdate(r, t,
 		map[string]tftypes.Value{"etag": str("e1"), "consumers": groupConsumerValue(t, r, "trainers")},
 		map[string]tftypes.Value{"etag": str("e1"), "consumers": mergeConsumers(t, r, "trainers", "10.0.0.31")})
@@ -63,9 +63,9 @@ func TestFileStoreUpdateJudgesGrantsAgainstTheLiveStore(t *testing.T) {
 func TestFileStoreResendJudgesGrantsAgainstTheNewestRead(t *testing.T) {
 	var mu sync.Mutex
 	var patches, gets int
-	healthy := fileStoreBody("active")
-	creating := fileStoreBody("creating")
-	ungrantable := fileStoreBody("active")
+	healthy := heldStoreBody("active")
+	creating := heldStoreBody("creating")
+	ungrantable := heldStoreBody("active")
 	ungrantable["consumerStatus"] = []any{map[string]any{
 		"ref": "trainers", "state": "failed", "stateReason": "GROUP_NO_LONGER_GRANTABLE", "statusReason": "GROUP_NO_LONGER_GRANTABLE",
 	}}
@@ -94,7 +94,7 @@ func TestFileStoreResendJudgesGrantsAgainstTheNewestRead(t *testing.T) {
 		}
 	}))
 	defer server.Close()
-	r := &fileStoreResource{meta: testClusterMeta(t, server.URL, time.Minute)}
+	r := withMeta(&fileStoreResource{}, testClusterMeta(t, server.URL, time.Minute))
 	resp := runFileStoreUpdate(r, t,
 		map[string]tftypes.Value{"etag": str("e1"), "consumers": groupConsumerValue(t, r, "trainers")},
 		map[string]tftypes.Value{"etag": str("e1"), "consumers": mergeConsumers(t, r, "trainers", "10.0.0.31")})

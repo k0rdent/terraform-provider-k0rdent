@@ -9,7 +9,6 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/datasource"
 	"github.com/hashicorp/terraform-plugin-framework/datasource/schema"
 	"github.com/hashicorp/terraform-plugin-framework/path"
-	"github.com/hashicorp/terraform-plugin-framework/schema/validator"
 	"github.com/hashicorp/terraform-plugin-framework/types"
 
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent"
@@ -28,10 +27,14 @@ const (
 	clusterTypesDataSourceSuffix = "cluster_types"
 )
 
-func newClusterTypesDataSource() datasource.DataSource { return &clusterTypesDataSource{} }
-func newClusterTypeDataSource() datasource.DataSource  { return &clusterTypeDataSource{} }
+func newClusterTypesDataSource() datasource.DataSource {
+	return &clusterTypesDataSource{dataSourceBase: dataSourceBase{suffix: clusterTypesDataSourceSuffix}}
+}
+func newClusterTypeDataSource() datasource.DataSource {
+	return &clusterTypeDataSource{dataSourceBase: dataSourceBase{suffix: clusterTypeDataSourceSuffix}}
+}
 
-type clusterTypesDataSource struct{ meta *Meta }
+type clusterTypesDataSource struct{ dataSourceBase }
 
 type clusterTypesModel struct {
 	Region            types.String            `tfsdk:"region"`
@@ -50,10 +53,6 @@ type clusterTypeEntryModel struct {
 	SelfLink    types.String `tfsdk:"self_link"`
 }
 
-func (d *clusterTypesDataSource) Metadata(_ context.Context, _ datasource.MetadataRequest, resp *datasource.MetadataResponse) {
-	resp.TypeName = ResourceName(clusterTypesDataSourceSuffix)
-}
-
 func (d *clusterTypesDataSource) Schema(_ context.Context, _ datasource.SchemaRequest, resp *datasource.SchemaResponse) {
 	resp.Schema = schema.Schema{
 		MarkdownDescription: "Every ClusterType available in a region.\n\n" +
@@ -62,17 +61,10 @@ func (d *clusterTypesDataSource) Schema(_ context.Context, _ datasource.SchemaRe
 			"It needs a region but no project: the catalog is region-wide and scoped only by the " +
 			"token.",
 		Attributes: map[string]schema.Attribute{
-			nameRegion: schema.StringAttribute{
-				Optional: true,
-				MarkdownDescription: "Region to read. Defaults to the provider's `region`. " +
-					"Region ids come from `" + regionsOperation + "`.",
-				Validators: []validator.String{urlSafeIdentifier},
-			},
-			"include_deprecated": schema.BoolAttribute{
-				Optional: true,
-				MarkdownDescription: "Include the `deprecated` ClusterTypes the platform hides by default. If it lists types at " +
-					"their latest `available` version, this also includes types with no `available` version.",
-			},
+			nameRegion: optionalDataSourceID("Region to read. Defaults to the provider's `region`. " +
+				"Region ids come from `" + regionsOperation + "`."),
+			"include_deprecated": optionalDataSourceBool("Include the `deprecated` ClusterTypes the platform hides by default. If it lists types at " +
+				"their latest `available` version, this also includes types with no `available` version."),
 			nameDisplayNameRegex: displayNameRegexAttribute("ClusterTypes"),
 			nameStatus: func() schema.StringAttribute {
 				a := stateFilterAttribute("ClusterTypes", nameStatus, clusterTypeStatusesFilter, false)
@@ -82,54 +74,26 @@ func (d *clusterTypesDataSource) Schema(_ context.Context, _ datasource.SchemaRe
 					"only answer an empty list."
 				return a
 			}(),
-			"cluster_types": schema.ListNestedAttribute{
-				Computed: true,
-				MarkdownDescription: "The catalog. Sorted by `id`, then `self_link`. The order holds across reads. Inserting an " +
-					"entry shifts all later indexes. Use `for_each` for stable keys. An index such as " +
-					"`cluster_types[0]` can refer to a different entry later.",
-				NestedObject: schema.NestedAttributeObject{
-					Attributes: map[string]schema.Attribute{
-						"id": schema.StringAttribute{
-							Computed:            true,
-							MarkdownDescription: descClusterTypeID,
-						},
-						nameDisplayName: schema.StringAttribute{
-							Computed:            true,
-							MarkdownDescription: descDisplayName,
-						},
-						nameDescription: schema.StringAttribute{
-							Computed:            true,
-							MarkdownDescription: descOptionalFreeForm,
-						},
-						nameStatus: schema.StringAttribute{
-							Computed:            true,
-							MarkdownDescription: "Lifecycle status of the latest version: `available`, `draft` or `deprecated`.",
-						},
-						nameVersion: schema.Int64Attribute{
-							Computed:            true,
-							MarkdownDescription: descSequentialVersion,
-						},
-						nameSelfLink: schema.StringAttribute{
-							Computed: true,
-							MarkdownDescription: "Reference to this ClusterType, suitable for a cluster's " +
-								"`cluster_type`. Head-scoped, so it binds whatever the current version is.",
-						},
-					},
-				},
-			},
+			"cluster_types": computedObjectList("The catalog. Sorted by `id`, then `self_link`. The order holds across reads. Inserting an "+
+				"entry shifts all later indexes. Use `for_each` for stable keys. An index such as "+
+				"`cluster_types[0]` can refer to a different entry later.",
+				map[string]schema.Attribute{
+					"id":            computedString(descClusterTypeID),
+					nameDisplayName: computedString(descDisplayName),
+					nameDescription: computedString(descOptionalFreeForm),
+					nameStatus:      computedString("Lifecycle status of the version reported by the API: `available`, `draft` or `deprecated`."),
+					nameVersion:     computedInt64(descSequentialVersion),
+					nameSelfLink: computedString("Reference to this ClusterType, suitable for a cluster's " +
+						"`cluster_type`. Head-scoped, so a create binds the latest `available` version."),
+				}),
 		},
 	}
-	documentDataSourceSchema(&resp.Schema)
-}
-
-func (d *clusterTypesDataSource) Configure(_ context.Context, req datasource.ConfigureRequest, resp *datasource.ConfigureResponse) {
-	d.meta = configureMeta(req.ProviderData, &resp.Diagnostics)
+	documentDataSourceSchema(&resp.Schema, &resp.Diagnostics)
 }
 
 func (d *clusterTypesDataSource) Read(ctx context.Context, req datasource.ReadRequest, resp *datasource.ReadResponse) {
 	var data clusterTypesModel
-	resp.Diagnostics.Append(req.Config.Get(ctx, &data)...)
-	if resp.Diagnostics.HasError() {
+	if !getDataSourceConfig(ctx, req.Config, &data, &resp.Diagnostics) {
 		return
 	}
 	region, ok := resolveRegion(d.meta, data.Region, &resp.Diagnostics)
@@ -173,7 +137,7 @@ func (d *clusterTypesDataSource) Read(ctx context.Context, req datasource.ReadRe
 	resp.Diagnostics.Append(resp.State.Set(ctx, &data)...)
 }
 
-type clusterTypeDataSource struct{ meta *Meta }
+type clusterTypeDataSource struct{ dataSourceBase }
 
 type clusterTypeModel struct {
 	ID     types.String `tfsdk:"id"`
@@ -182,129 +146,93 @@ type clusterTypeModel struct {
 }
 
 type clusterTypeDetails struct {
-	DisplayName types.String                `tfsdk:"display_name"`
-	Description types.String                `tfsdk:"description"`
-	Status      types.String                `tfsdk:"status"`
-	Version     types.Int64                 `tfsdk:"version"`
-	SelfLink    types.String                `tfsdk:"self_link"`
-	K8sVersion  types.String                `tfsdk:"kubernetes_version"`
-	NodePools   []clusterTypePoolEntryModel `tfsdk:"node_pools"`
+	ControlPlaneType       types.String                `tfsdk:"control_plane_type"`
+	K0sNetworkProvider     types.String                `tfsdk:"k0s_network_provider"`
+	NetworkOperatorProfile types.String                `tfsdk:"network_operator_profile"`
+	DisplayName            types.String                `tfsdk:"display_name"`
+	Description            types.String                `tfsdk:"description"`
+	Status                 types.String                `tfsdk:"status"`
+	Version                types.Int64                 `tfsdk:"version"`
+	SelfLink               types.String                `tfsdk:"self_link"`
+	K8sVersion             types.String                `tfsdk:"kubernetes_version"`
+	NodePools              []clusterTypePoolEntryModel `tfsdk:"node_pools"`
 }
 
 type clusterTypePoolEntryModel struct {
-	ID               types.String `tfsdk:"id"`
-	DisplayName      types.String `tfsdk:"display_name"`
-	Role             types.String `tfsdk:"role"`
-	MachineType      types.String `tfsdk:"machine_type"`
-	NodeCountDefault types.Int64  `tfsdk:"node_count_default"`
-	NodeCountMin     types.Int64  `tfsdk:"node_count_min"`
-	NodeCountMax     types.Int64  `tfsdk:"node_count_max"`
-}
-
-func (d *clusterTypeDataSource) Metadata(_ context.Context, _ datasource.MetadataRequest, resp *datasource.MetadataResponse) {
-	resp.TypeName = ResourceName(clusterTypeDataSourceSuffix)
+	ID               types.String      `tfsdk:"id"`
+	DisplayName      types.String      `tfsdk:"display_name"`
+	Role             types.String      `tfsdk:"role"`
+	MachineType      types.String      `tfsdk:"machine_type"`
+	NodeCountDefault types.Int64       `tfsdk:"node_count_default"`
+	NodeCountMin     types.Int64       `tfsdk:"node_count_min"`
+	NodeCountMax     types.Int64       `tfsdk:"node_count_max"`
+	Labels           map[string]string `tfsdk:"labels"`
+	Taints           []nodeTaintModel  `tfsdk:"taints"`
 }
 
 func (d *clusterTypeDataSource) Schema(_ context.Context, _ datasource.SchemaRequest, resp *datasource.SchemaResponse) {
 	resp.Schema = schema.Schema{
 		MarkdownDescription: "One ClusterType, including its node pools.\n\nThe catalog list omits node pools. This data " +
 			"source gives the pool IDs, purposes and allowed node counts. Use the IDs as keys in the " +
-			"cluster's `node_pool` map.\n\nIt reads the ClusterType at its latest `available` version, the " +
-			"one a cluster created from `self_link` binds. Without an `available` version, " +
-			"the provider reads the latest version. `status` shows whether it's `draft` or `deprecated`. You can't " +
-			"create a cluster from that version's `self_link`. Platform API 1.3 reads every ClusterType at " +
-			"its latest version, whatever its status.",
+			"cluster's `node_pool` map.\n\nThe provider reads the latest `available` version. " +
+			"If API 1.3 returns a newer draft or deprecated version, the provider checks the version history. " +
+			"When no version is available, the data source shows the latest version for inspection only.\n\nThe `self_link` points to the ClusterType. " +
+			"A cluster created from that link uses the latest available version at creation time. " +
+			"To select a specific version, use the version link from `k0rdent_cluster_type_version`.",
 		Attributes: map[string]schema.Attribute{
-			"id": schema.StringAttribute{
-				Required:            true,
-				MarkdownDescription: descClusterTypeID,
-				Validators:          []validator.String{urlSafeIdentifier},
-			},
-			nameRegion: schema.StringAttribute{
-				Optional:            true,
-				MarkdownDescription: descRegionRead,
-				Validators:          []validator.String{urlSafeIdentifier},
-			},
-			nameDisplayName: schema.StringAttribute{Computed: true, MarkdownDescription: descDisplayName},
-			nameDescription: schema.StringAttribute{Computed: true, MarkdownDescription: descOptionalFreeForm},
-			nameStatus: schema.StringAttribute{
-				Computed: true,
-				MarkdownDescription: "Lifecycle status of the version read: `available`, or `draft` or " +
-					"`deprecated` for a ClusterType with no `available` version, which a cluster " +
-					"can't be created from.",
-			},
-			nameVersion: schema.Int64Attribute{
-				Computed: true,
-				MarkdownDescription: "Sequential number of the version read, for display: the latest " +
-					"`available` version, or the latest version when none is `available`.",
-			},
-			nameSelfLink: schema.StringAttribute{
-				Computed: true,
-				MarkdownDescription: "Reference to this ClusterType, for a cluster's `cluster_type`. " +
-					"Head-scoped: a cluster created from it binds the latest `available` version " +
-					"at create time. While the ClusterType has no `available` version, a create " +
-					"from it is refused.",
-			},
-			nameKubernetesVersion: schema.StringAttribute{
-				Computed: true,
-				MarkdownDescription: "The k0s version of the version read, as `vX.Y.Z` or " +
-					"`vX.Y.Z+k0s.N`, which a cluster created from `self_link` is provisioned with. " +
-					"Null for a ClusterType that is not " +
-					"Kubernetes-flavoured. There is no catalogue of supported versions, this is " +
-					"the version this type gives you.",
-			},
-			nameNodePools: schema.ListNestedAttribute{
-				Computed:            true,
-				MarkdownDescription: "Node pools defined at the version read. Sorted by `id`.",
-				NestedObject:        schema.NestedAttributeObject{Attributes: clusterTypePoolAttributes()},
-			},
+			"id":            requiredDataSourceID(descClusterTypeID),
+			nameRegion:      optionalDataSourceID(descRegionRead),
+			nameDisplayName: computedString(descDisplayName),
+			nameDescription: computedString(descOptionalFreeForm),
+			nameStatus: computedString("Lifecycle status of the version read: `available`, or `draft` or " +
+				"`deprecated` for a ClusterType with no `available` version, which a cluster " +
+				"can't be created from."),
+			nameVersion: computedInt64("Sequential number of the version read, for display: the latest " +
+				"`available` version, or the latest version when none is `available`."),
+			nameSelfLink: computedString("Reference to this ClusterType, for a cluster's `cluster_type`. " +
+				"Head-scoped: a cluster created from it binds the latest `available` version " +
+				"at create time. While the ClusterType has no `available` version, a create " +
+				"from it is refused."),
+			nameKubernetesVersion: computedString("The k0s version specified by the version read, as `vX.Y.Z` or `vX.Y.Z+k0s.N`. Null for a ClusterType that does not use Kubernetes."),
+			nameNodePools:         computedObjectList("Node pools defined at the version read. Sorted by `id`.", clusterTypePoolAttributes()),
 		},
 	}
-	documentDataSourceSchema(&resp.Schema)
+	addClusterTypeSettings(resp.Schema.Attributes)
+	documentDataSourceSchema(&resp.Schema, &resp.Diagnostics)
+}
+
+func addClusterTypeSettings(attrs map[string]schema.Attribute) {
+	attrs["control_plane_type"] = computedString("Control plane topology. `hcp` runs in a management cluster and `standalone` uses dedicated nodes in the workload cluster. Null when omitted.")
+	attrs["k0s_network_provider"] = computedString("Network provider (CNI) configured for k0s. Null when omitted.")
+	attrs["network_operator_profile"] = computedString("Network operator profile for this version. Null when the version specifies no profile.")
 }
 
 func clusterTypePoolAttributes() map[string]schema.Attribute {
 	return map[string]schema.Attribute{
-		"id": schema.StringAttribute{
-			Computed: true,
-			MarkdownDescription: "Pool slug. This is the key a cluster's or instance group's " +
-				"`node_pool` map uses.",
-		},
-		nameDisplayName: schema.StringAttribute{Computed: true, MarkdownDescription: "Optional display name."},
-		"role": schema.StringAttribute{
-			Computed: true,
-			MarkdownDescription: "`control-plane` or `worker`. Control-plane pools can't be " +
-				"scaled.",
-		},
-		"machine_type": schema.StringAttribute{
-			Computed: true,
-			MarkdownDescription: "Reference to the MachineType backing this pool." +
-				knownGap("A name only. A tenant can't read what hardware or image it is."),
-		},
-		"node_count_default": schema.Int64Attribute{
-			Computed: true,
-			MarkdownDescription: "Count used when a cluster does not override this pool. " +
-				"Null means a cluster must supply one.",
-		},
-		"node_count_min": schema.Int64Attribute{
-			Computed:            true,
-			MarkdownDescription: "Lowest count this pool accepts. Null means no floor above zero.",
-		},
-		"node_count_max": schema.Int64Attribute{
-			Computed:            true,
-			MarkdownDescription: "Highest count this pool accepts. Null means unbounded.",
-		},
+		"id": computedString("Pool slug. This is the key a cluster's or instance group's " +
+			"`node_pool` map uses."),
+		nameDisplayName: computedString("Optional display name."),
+		"role": computedString("`control-plane` or `worker`. Control-plane pools can't be " +
+			"scaled."),
+		"machine_type": computedString("Reference to the MachineType backing this pool." +
+			knownGap("A name only. A tenant can't read what hardware or image it is.")),
+		"node_count_default": computedInt64("Count used when a cluster does not override this pool. " +
+			"Null means a cluster must supply one."),
+		"node_count_min": computedInt64("Lowest count this pool accepts. Null means no floor above zero."),
+		"node_count_max": computedInt64("Highest count this pool accepts. Null means unbounded."),
+		nameLabels:       computedStringMap("Kubernetes labels defined for this pool in the ClusterType version. Null if none are defined."),
+		nameTaints: computedObjectList("Kubernetes taints defined for this pool in the ClusterType version. Null if none are defined.", map[string]schema.Attribute{
+			nameTaintKey:   computedString("Kubernetes taint key defined for this pool in the ClusterType version."),
+			nameTaintValue: computedString("Value associated with the taint key. Null when the taint has no value."),
+			nameTaintEffect: computedString("What happens to pods that don't tolerate this taint: " +
+				"`NoSchedule`, `PreferNoSchedule` or `NoExecute`."),
+		}),
 	}
-}
-
-func (d *clusterTypeDataSource) Configure(_ context.Context, req datasource.ConfigureRequest, resp *datasource.ConfigureResponse) {
-	d.meta = configureMeta(req.ProviderData, &resp.Diagnostics)
 }
 
 func (d *clusterTypeDataSource) Read(ctx context.Context, req datasource.ReadRequest, resp *datasource.ReadResponse) {
 	var data clusterTypeModel
-	resp.Diagnostics.Append(req.Config.Get(ctx, &data)...)
-	if resp.Diagnostics.HasError() {
+	if !getDataSourceConfig(ctx, req.Config, &data, &resp.Diagnostics) {
 		return
 	}
 	region, ok := resolveRegion(d.meta, data.Region, &resp.Diagnostics)
@@ -319,6 +247,26 @@ func (d *clusterTypeDataSource) Read(ctx context.Context, req datasource.ReadReq
 		return
 	}
 	data.Region = types.StringValue(region)
+	if got.Status == k0rdent.ClusterTypeVersionStatusDraft || got.Status == k0rdent.ClusterTypeVersionStatusDeprecated {
+		// API v1.3.1 returns the literal head. Unpinned creates bind the newest
+		// available version. Unpaged history is complete and oldest first.
+		status := k0rdent.ClusterTypeVersionStatusAvailable
+		params := k0rdent.ListClusterTypeVersionsParams{Status: &status}
+		id := data.ID.ValueString()
+		versions, complete := listVersions(ctx, d.meta, region, id, &params, &resp.Diagnostics)
+		if !complete {
+			return
+		}
+		if len(versions) > 0 {
+			snapshot, ok := readHistoryVersion(ctx, d.meta, region, id, versions[len(versions)-1], &resp.Diagnostics)
+			if !ok {
+				return
+			}
+			snapshot.SelfLink = got.SelfLink
+			got = &snapshot
+		}
+	}
+	d.meta.rememberPoolCatalog(*got)
 	data.clusterTypeDetails = clusterTypeDetailsFrom(*got)
 	resp.Diagnostics.Append(resp.State.Set(ctx, &data)...)
 }
@@ -331,6 +279,12 @@ func clusterTypeDetailsFrom(ct template.ClusterType) clusterTypeDetails {
 	data.SelfLink = stringOrNull(ct.SelfLink)
 	data.Version = int64OrNull(ct.Version)
 	data.K8sVersion = stringOrNull(ct.K0sVersion())
+	if k8s := ct.K8s; k8s != nil {
+		topology := string(k8s.ControlPlane.Type)
+		data.ControlPlaneType = textOrNull(&topology)
+		data.K0sNetworkProvider = textOrNull(&k8s.K0sNetworkProvider)
+		data.NetworkOperatorProfile = textOrNull(k8s.NetworkOperatorProfile)
+	}
 
 	data.NodePools = make([]clusterTypePoolEntryModel, 0, len(ct.NodePools))
 	for _, p := range ct.NodePools {
@@ -342,6 +296,8 @@ func clusterTypeDetailsFrom(ct template.ClusterType) clusterTypeDetails {
 			NodeCountDefault: int64OrNull(p.NodeCountDefault),
 			NodeCountMin:     int64OrNull(p.NodeCountMin),
 			NodeCountMax:     int64OrNull(p.NodeCountMax),
+			Labels:           nodeLabelsFromAPI(p.Labels),
+			Taints:           nodeTaintsFromAPI(p.Taints),
 		})
 	}
 	slices.SortStableFunc(data.NodePools, func(a, b clusterTypePoolEntryModel) int {
@@ -350,7 +306,8 @@ func clusterTypeDetailsFrom(ct template.ClusterType) clusterTypeDetails {
 	return data
 }
 
-// API 1.4 hides types without an available version unless explicitly requested.
+// API v1.3.2 and later report the latest available version and hide types
+// without one unless explicitly requested.
 func includeUnavailable(_ context.Context, req *http.Request) error {
 	q := req.URL.Query()
 	q.Set("includeUnavailable", "true")
@@ -360,12 +317,11 @@ func includeUnavailable(_ context.Context, req *http.Request) error {
 
 func (d *clusterTypesDataSource) ValidateConfig(ctx context.Context, req datasource.ValidateConfigRequest, resp *datasource.ValidateConfigResponse) {
 	var data clusterTypesModel
-	resp.Diagnostics.Append(req.Config.Get(ctx, &data)...)
-	if resp.Diagnostics.HasError() {
+	if !getDataSourceConfig(ctx, req.Config, &data, &resp.Diagnostics) {
 		return
 	}
-	if data.Status.IsUnknown() || data.Status.ValueString() != string(k0rdent.ClusterTypeVersionStatusDeprecated) ||
-		data.IncludeDeprecated.IsNull() || data.IncludeDeprecated.IsUnknown() || data.IncludeDeprecated.ValueBool() {
+	asksForDeprecatedOnly := !data.Status.IsUnknown() && data.Status.ValueString() == string(k0rdent.ClusterTypeVersionStatusDeprecated)
+	if !asksForDeprecatedOnly || !hasKnownValue(data.IncludeDeprecated) || data.IncludeDeprecated.ValueBool() {
 		return
 	}
 	resp.Diagnostics.AddAttributeError(path.Root("include_deprecated"), "Deprecated types excluded and asked for",

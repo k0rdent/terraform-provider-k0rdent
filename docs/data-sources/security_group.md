@@ -122,4 +122,4 @@ Read-Only:
 - [`k0rdent_security_group`](../resources/security_group.md) resource: manages one.
 - [`k0rdent_security_groups`](../data-sources/security_groups.md) data source: lists every one.
 - [`k0rdent_vpc`](../data-sources/vpc.md) data source: reads a VPC's binding, which names its default group.
-- [`k0rdent_effective_security_groups`](../data-sources/effective_security_groups.md) data source: reports what actually filters an object once every binding is merged.
+- [`k0rdent_effective_security_groups`](../data-sources/effective_security_groups.md) data source: reports the merged desired security group bindings for the queried object kind.

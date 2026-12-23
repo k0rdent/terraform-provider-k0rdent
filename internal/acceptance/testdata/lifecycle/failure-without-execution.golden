@@ -7,6 +7,7 @@
 exit 0
 requests:
   GET /v1/regions/global/projects?offset=0&limit=500&search=demo -> 200
+  GET /v1/regions/us-texas-1/compute/cluster-types/gpu-training -> 200
   GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-failure-without-execution -> 404
   (repeated)
   POST /v1/regions/us-texas-1/projects/demo/compute/clusters -> 201 {"clusterType":"/v1/regions/us-texas-1/compute/cluster-types/gpu-training","displayName":"fake-create-fails","id":"lc-failure-without-execution","nodePools":[{"id":"control-plane","nodeCount":1},{"id":"gpu-workers","nodeCount":2}],"tags":{"terraform-provider-k0rdent/create-token":"<token-1>"}}
@@ -16,6 +17,8 @@ requests:
   GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-failure-without-execution/runtime/events?after=lc-failure-without-execution%3A5&limit=500 -> 200
   (repeated)
   GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-failure-without-execution/runtime/events?limit=500&level=warn&level=error -> 200
+  GET /v1/regions/us-texas-1/compute/cluster-types/gpu-training/versions/<uid-1> -> 200
+  GET /v1/regions/us-texas-1/projects/demo/networking/vpcs?offset=0&limit=500&clusterId=<uid-2> -> 200
 output:
   planned_change k0rdent_kubernetes_cluster.test create
   Plan: 1 to add, 0 to change, 0 to destroy.
@@ -24,30 +27,42 @@ output:
     |
     | The platform's runtime event log records no warning or error for this operation.
     |
-    | State records the cluster untainted. Nothing was deleted. The next normal apply can wait for it again if it still reads `failed`. Use a `self.state == "active"` postcondition to fail the run when the cluster isn't ready.
+    | State records the cluster untainted. Nothing was deleted. The next normal apply can wait again if the cluster remains failed and `on_failed` allows recovery. Automatic replacement requires proof of the original non-cancelled create failure, including the UID, execution ID and completion time. Use a `self.state == "active"` postcondition to fail the run when the cluster isn't ready.
   Apply complete! Resources: 1 added, 0 changed, 0 destroyed.
 state:
   k0rdent_kubernetes_cluster.test status=""
     adopt_only = null
     allow_replace = null
-    api_endpoint = null
+    api_endpoint = "https://lc-failure-without-execution.us-texas-1.k8s.example.invalid:6443"
+    cluster_ca_certificate = null
     cluster_type = "/v1/regions/us-texas-1/compute/cluster-types/gpu-training"
-    cluster_type_resolved = null
+    cluster_type_resolved = "/v1/regions/us-texas-1/compute/cluster-types/gpu-training/versions/<uid-1>"
+    create_receipt_digest = null
     create_token = null
     description = null
     display_name = "fake-create-fails"
     id = "lc-failure-without-execution"
-    kubernetes_version = null
-    node_count = null
+    kubernetes_version = "v1.35.1+k0s.0"
+    node_count = 3
+    node_pool.control-plane.labels = null
     node_pool.control-plane.node_count = 1
+    node_pool.control-plane.taints = null
+    node_pool.gpu-workers.labels.accelerator = "gpu"
+    node_pool.gpu-workers.labels.node.kubernetes.io/gpu = "true"
     node_pool.gpu-workers.node_count = 2
+    node_pool.gpu-workers.taints[0].effect = "NoExecute"
+    node_pool.gpu-workers.taints[0].key = "accelerator"
+    node_pool.gpu-workers.taints[0].value = null
+    node_pool.gpu-workers.taints[1].effect = "NoSchedule"
+    node_pool.gpu-workers.taints[1].key = "gpu"
+    node_pool.gpu-workers.taints[1].value = "reserved"
     on_create_timeout = "keep"
     on_destroy_busy = null
     on_failed = null
     project = "demo"
     region = "us-texas-1"
-    security_groups = null
-    self_link = null
+    security_groups = []
+    self_link = "/v1/regions/us-texas-1/projects/demo/compute/clusters/lc-failure-without-execution"
     ssh_access = null
     ssh_public_keys_wo = null
     state = "failed"
@@ -55,53 +70,67 @@ state:
     tags = null
     tags_all = {}
     timeouts = null
-    uid = "<uid-1>"
-    vpc = null
-    private cluster_create = {"uid":"<uid-1>","execution":"<execution-1>"}
+    uid = "<uid-2>"
+    vpc = "vpc-lc-failure-without-execution"
+    private cluster_create = {"uid":"<uid-2>","execution":"<execution-1>","tagDigest":"<digest-1>"}
+    private cluster_version_intent = {"pin":"/v1/regions/us-texas-1/compute/cluster-types/gpu-training"}
+    private failed_read = {"reason":"RESERVATION_FAILED","detail":": reason RESERVATION_FAILED; no hosts could be reserved for the node pools"}
+    private hosted_control_plane = true
+    private ownership_digests = {"Token":"<digest-1>","Receipt":""}
     private ssh_access_recorded = true
     private ssh_key_fingerprints = {}
-    private uid = "<uid-1>"
+    private uid = "<uid-2>"
     identity {"id":"lc-failure-without-execution","project":"demo","region":"us-texas-1"}
 
 == terraform plan -out=next.tfplan
 exit 0
 requests:
   GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-failure-without-execution -> 200
-  GET /v1/regions/us-texas-1/compute/cluster-types/gpu-training/versions/<uid-2> -> 200
-  GET /v1/regions/us-texas-1/projects/demo/networking/vpcs?offset=0&limit=500&clusterId=<uid-1> -> 200
+  GET /v1/regions/us-texas-1/projects/demo/networking/vpcs?offset=0&limit=500&clusterId=<uid-2> -> 200
   GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-failure-without-execution/ssh-access -> 200
   GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-failure-without-execution -> 200
 output:
-  resource_drift k0rdent_kubernetes_cluster.test update
   planned_change k0rdent_kubernetes_cluster.test update
   Plan: 0 to add, 1 to change, 0 to destroy.
   warning [k0rdent_kubernetes_cluster.test] Cluster "lc-failure-without-execution" is failed
-    | The platform reports the cluster `failed`: reason RESERVATION_FAILED; no hosts could be reserved for the node pools. Its last change didn't finish. The platform can still bring it back to `active`. The plan updates it. `terraform apply` waits up to 2s for it to recover. If it doesn't, the apply fails and nothing is deleted. The provider plans no replacement without proof that this cluster's own create failed. Plan and apply the same configuration to wait again, or run `terraform destroy`. To keep the cluster as it is, and plan no change for it, set `on_failed = "keep"`.
+    | The platform reports the cluster `failed`: reason RESERVATION_FAILED; no hosts could be reserved for the node pools. The provider couldn't confirm that the original create operation failed. The platform can still bring it back to `active`. The plan updates it. `terraform apply` waits up to 2s for it to recover. If it doesn't, the apply fails and nothing is deleted. The provider plans no replacement without proof that this cluster's own create failed. Plan and apply the same configuration to wait again, or run `terraform destroy`. To skip recovery, set `on_failed = "keep"`.
 plan:
   k0rdent_kubernetes_cluster.test [update]  replace=null
-    unknown: state storage_ceiling_gib
+    unknown: cluster_ca_certificate state storage_ceiling_gib
 state:
   k0rdent_kubernetes_cluster.test status=""
     adopt_only = null
     allow_replace = null
-    api_endpoint = null
+    api_endpoint = "https://lc-failure-without-execution.us-texas-1.k8s.example.invalid:6443"
+    cluster_ca_certificate = null
     cluster_type = "/v1/regions/us-texas-1/compute/cluster-types/gpu-training"
-    cluster_type_resolved = null
+    cluster_type_resolved = "/v1/regions/us-texas-1/compute/cluster-types/gpu-training/versions/<uid-1>"
+    create_receipt_digest = null
     create_token = null
     description = null
     display_name = "fake-create-fails"
     id = "lc-failure-without-execution"
-    kubernetes_version = null
-    node_count = null
+    kubernetes_version = "v1.35.1+k0s.0"
+    node_count = 3
+    node_pool.control-plane.labels = null
     node_pool.control-plane.node_count = 1
+    node_pool.control-plane.taints = null
+    node_pool.gpu-workers.labels.accelerator = "gpu"
+    node_pool.gpu-workers.labels.node.kubernetes.io/gpu = "true"
     node_pool.gpu-workers.node_count = 2
+    node_pool.gpu-workers.taints[0].effect = "NoExecute"
+    node_pool.gpu-workers.taints[0].key = "accelerator"
+    node_pool.gpu-workers.taints[0].value = null
+    node_pool.gpu-workers.taints[1].effect = "NoSchedule"
+    node_pool.gpu-workers.taints[1].key = "gpu"
+    node_pool.gpu-workers.taints[1].value = "reserved"
     on_create_timeout = "keep"
     on_destroy_busy = null
     on_failed = null
     project = "demo"
     region = "us-texas-1"
-    security_groups = null
-    self_link = null
+    security_groups = []
+    self_link = "/v1/regions/us-texas-1/projects/demo/compute/clusters/lc-failure-without-execution"
     ssh_access = null
     ssh_public_keys_wo = null
     state = "failed"
@@ -109,20 +138,23 @@ state:
     tags = null
     tags_all = {}
     timeouts = null
-    uid = "<uid-1>"
-    vpc = null
-    private cluster_create = {"uid":"<uid-1>","execution":"<execution-1>"}
+    uid = "<uid-2>"
+    vpc = "vpc-lc-failure-without-execution"
+    private cluster_create = {"uid":"<uid-2>","execution":"<execution-1>","tagDigest":"<digest-1>"}
+    private cluster_version_intent = {"pin":"/v1/regions/us-texas-1/compute/cluster-types/gpu-training"}
+    private failed_read = {"reason":"RESERVATION_FAILED","detail":": reason RESERVATION_FAILED; no hosts could be reserved for the node pools"}
+    private hosted_control_plane = true
+    private ownership_digests = {"Token":"<digest-1>","Receipt":""}
     private ssh_access_recorded = true
     private ssh_key_fingerprints = {}
-    private uid = "<uid-1>"
+    private uid = "<uid-2>"
     identity {"id":"lc-failure-without-execution","project":"demo","region":"us-texas-1"}
 
 == terraform destroy -auto-approve
 exit 0
 requests:
   GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-failure-without-execution -> 200
-  GET /v1/regions/us-texas-1/compute/cluster-types/gpu-training/versions/<uid-2> -> 200
-  GET /v1/regions/us-texas-1/projects/demo/networking/vpcs?offset=0&limit=500&clusterId=<uid-1> -> 200
+  GET /v1/regions/us-texas-1/projects/demo/networking/vpcs?offset=0&limit=500&clusterId=<uid-2> -> 200
   GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-failure-without-execution/ssh-access -> 200
   GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-failure-without-execution -> 200
   (repeated)

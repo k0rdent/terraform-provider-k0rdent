@@ -2,6 +2,7 @@ package acceptance
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -36,7 +37,12 @@ func proxyCluster(t *testing.T, c *cliRun, modify func(*http.Response) error) {
 
 func proxyClusterRequests(t *testing.T, c *cliRun, modify func(*http.Response) error, intercept func(http.ResponseWriter, *http.Request) bool) {
 	t.Helper()
-	upstream, err := url.Parse(endpoint)
+	proxyClusterRequestsTo(t, c, endpoint, modify, intercept)
+}
+
+func proxyClusterRequestsTo(t *testing.T, c *cliRun, upstreamURL string, modify func(*http.Response) error, intercept func(http.ResponseWriter, *http.Request) bool) {
+	t.Helper()
+	upstream, err := url.Parse(upstreamURL)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -129,10 +135,11 @@ func TestAccCluster_KeptCreateCannotConfirmReadiness(t *testing.T) {
 				display, state = "readback", ""
 			}
 			adopting := tc.name == "adopt-readback-no-uid"
-			readNumber := int32(2)
+			var original string
+			var noWrites func(string)
 			if adopting {
-				seedCluster(t, clusterCollection, name, display, outcomeToken, "active")
-				readNumber = 4
+				original = seedCluster(t, clusterCollection, name, display, outcomeToken, "active")
+				noWrites = clusterWrites(t, path)
 			}
 			var seen atomic.Int32
 			var armed, injected, hideState atomic.Bool
@@ -144,7 +151,12 @@ func TestAccCluster_KeptCreateCannotConfirmReadiness(t *testing.T) {
 				return editClusterRead(resp, path, func(row map[string]any) int {
 					if hideState.Load() {
 						delete(row, "state")
-					} else if armed.Load() && (row["state"] == "active") == tc.readback && seen.Add(1) == readNumber {
+					} else if armed.Load() && adopting {
+						if seen.Add(1) == 2 && row["uid"] == original && row["state"] == "active" {
+							injected.Store(true)
+							return injectReadFault(row, tc.fault)
+						}
+					} else if armed.Load() && (row["state"] == "active") == tc.readback && seen.Add(1) == 2 {
 						injected.Store(true)
 						return injectReadFault(row, tc.fault)
 					}
@@ -152,20 +164,43 @@ func TestAccCluster_KeptCreateCannotConfirmReadiness(t *testing.T) {
 				})
 			})
 			settings := keepCreate + activeClusterPostcondition
-			wantCode := 1
+			const wantCode = 1
+			// Another UID in the final readback is the identity error even
+			// under keep. With the configured create token, no row is
+			// recorded, and the next apply claims the cluster by that token.
+			otherUID := tc.fault == "other-uid"
 			if adopting {
 				settings = keepCreate + "  adopt_only = true\n"
-				wantCode = 0
 			}
-			c.write(createOutcomeConfig(name, display, settings))
+			config := createOutcomeConfig(name, display, settings)
+			if adopting {
+				config = clusterImportBlock(name) + config
+			}
+			c.write(config)
 			c.must("plan", "-out=create.tfplan")
+			if adopting {
+				plan := parsePlan(t, c.must("show", "-json", "create.tfplan"))
+				requireAdoptionImport(t, plan, clusterType+".test", original)
+				requireNoManagedState(t, c)
+			}
 			armed.Store(true)
 			out, code := c.runCode("apply", "create.tfplan")
+			armed.Store(false)
+			if adopting && seen.Load() != 2 {
+				t.Fatalf("adoption apply made %d successful cluster reads, want two reads", seen.Load())
+			}
 			if code != wantCode || !injected.Load() || strings.Count(out, "Error:") != wantCode {
 				t.Fatalf("create exit = %d, want %d, fault injected = %t:\n%s", code, wantCode, injected.Load(), out)
 			}
-			mustSay(t, "kept create", out, "Warning: Could not confirm the cluster after create")
-			if !adopting {
+			if adopting {
+				assertClusterInstance(t, c, original, "active", false)
+				noWrites("import and unverified adoption")
+				state = "active"
+			} else if otherUID {
+				mustSay(t, "identity error", out, "Error: Could not confirm the cluster's identity", "state records no cluster")
+				mustNotSay(t, "identity error", out, "Warning: Could not confirm the cluster after create", "terraform untaint")
+			} else {
+				mustSay(t, "kept create", out, "Warning: Could not confirm the cluster after create")
 				mustSay(t, "kept create", out, "Error: Resource postcondition failed")
 			}
 			if tc.name == "accepted-504" {
@@ -178,6 +213,11 @@ func TestAccCluster_KeptCreateCannotConfirmReadiness(t *testing.T) {
 				}
 				mustSay(t, "identity readback", out, "Could not confirm the cluster's identity", message)
 				mustNotSay(t, "identity readback", out, "The platform failed the cluster create")
+			}
+			if otherUID {
+				requireNoManagedState(t, c)
+				claimAfterRejectedReadback(t, c, path)
+				return
 			}
 			uid := assertCreateOutcome(t, c, name, state, false)
 			unchanged := clusterWrites(t, path)
@@ -202,6 +242,24 @@ func TestAccCluster_KeptCreateCannotConfirmReadiness(t *testing.T) {
 			assertClusterInstance(t, c, uid, "active", false)
 			unchanged("resume")
 		})
+	}
+}
+
+// claimAfterRejectedReadback runs the next plain plan and apply after a
+// rejected readback left no row. The plan creates, and the apply claims the
+// same cluster by its create token: it transfers the receipt with one PATCH
+// and records that cluster's UID `active`, so nothing replaced it.
+func claimAfterRejectedReadback(t *testing.T, c *cliRun, path string) {
+	t.Helper()
+	uid := fakeUID(t, path)
+	transfer := clusterWrites(t, path, 1)
+	out := c.must("plan", "-out=claim.tfplan")
+	mustSay(t, "claim plan", out, "1 to add, 0 to change, 0 to destroy")
+	c.must("apply", "claim.tfplan")
+	assertClusterInstance(t, c, uid, "active", false)
+	transfer("claim")
+	if after := fakeUID(t, path); after != uid {
+		t.Errorf("the claim left cluster UID %q, want the same %q", after, uid)
 	}
 }
 
@@ -260,7 +318,7 @@ func TestAccCluster_CancelSettlesDuringCreateRecovery(t *testing.T) {
 			recorder := newPipelineRecorder(t, endpoint)
 			c.addEnv(provider.EnvVar("ENDPOINT"), recorder.endpoint)
 			c.write(createOutcomeConfig(name, createsSlowly, keepCreate))
-			killCreateWhen(t, c, func() bool {
+			killCreateWhen(t, c, func(context.Context) bool {
 				return observedClusterCreatePoll(recorder.snapshot(), path)
 			}, syscall.SIGTERM)
 			uid := assertCreateOutcome(t, c, name, "creating", false)

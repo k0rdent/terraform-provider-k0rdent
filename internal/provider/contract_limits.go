@@ -127,6 +127,9 @@ func clusterTypeSentPath(ref string) (string, bool) {
 func clusterTypeURIRegion(path string) (region string, ok bool) {
 	const middle = "/compute/cluster-types/"
 	const versions = "/versions/"
+	if hasControlCharacter(path) {
+		return "", false
+	}
 	rest, ok := strings.CutPrefix(path, clusterTypeRefRegionsPrefix)
 	if !ok || strings.ContainsAny(rest, "?#") {
 		return "", false

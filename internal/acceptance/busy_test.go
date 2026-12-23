@@ -1,6 +1,7 @@
 package acceptance
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -11,6 +12,7 @@ import (
 
 	"github.com/hashicorp/hcl/v2/hclwrite"
 	"github.com/hashicorp/terraform-plugin-testing/helper/resource"
+	"github.com/hashicorp/terraform-plugin-testing/plancheck"
 	"github.com/hashicorp/terraform-plugin-testing/terraform"
 
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/provider"
@@ -30,8 +32,12 @@ const busyAtFirstUpgrade = "fake-busy-at-first-upgrade"
 // so it holds everything an apply sent by the time the apply returns, which
 // the request log, drained through a pipe, doesn't promise.
 func fakeServed(method, path string) (int, error) {
-	status, body, err := getFake("/_harness/requests?method="+url.QueryEscape(method)+
-		"&path="+url.QueryEscape(path), fakeOwnerToken)
+	return fakeServedWith(currentAcceptanceAPI(), fakeOwnerToken, method, path)
+}
+
+func fakeServedWith(api acceptanceAPI, owner, method, path string) (int, error) {
+	status, body, err := api.get(context.Background(), "/_harness/requests?method="+url.QueryEscape(method)+
+		"&path="+url.QueryEscape(path), owner)
 	if err != nil {
 		return 0, err
 	}
@@ -220,24 +226,37 @@ resource %q "test" {
 	})
 }
 
-// A store another run is still creating is imported, and the same apply
-// changes it. The platform refuses the update with CONFLICT_IN_USE while the
-// store is `creating`. The update waits for it to settle and sends again, with
-// the etag the settled store reads: the fake moves the etag on the settle, so
-// one resent with the etag read while it was `creating` is refused as a
-// concurrent edit.
-//
-// The fake holds the store `creating` until an update is refused, so a
-// provider that waited for it without sending the update would wait out the
-// default timeout, hours, and so would the destroy after it, holding the
-// suite until `go test` kills it. `operation_timeout` bounds every wait,
-// the destroy's included, so that fails here by name. The update this test
-// expects settles in a few polls.
+// importedDescription checks that an import read the description into the
+// before side of a planned change.
+type importedDescription string
+
+func (want importedDescription) CheckPlan(_ context.Context, req plancheck.CheckPlanRequest, resp *plancheck.CheckPlanResponse) {
+	for _, rc := range req.Plan.ResourceChanges {
+		if rc.Address != fileStoreAddr {
+			continue
+		}
+		before, ok := rc.Change.Before.(map[string]any)
+		if !ok {
+			resp.Error = fmt.Errorf("%s has before state %T, want an object", fileStoreAddr, rc.Change.Before)
+			return
+		}
+		if got := before["description"]; got != string(want) {
+			resp.Error = fmt.Errorf("%s imported description %v, want %q", fileStoreAddr, got, want)
+		}
+		return
+	}
+	resp.Error = fmt.Errorf("%s is not in the plan", fileStoreAddr)
+}
+
+// Import a slow store and edit it in the same apply. The platform changes
+// its ETag at settlement. Waiting before the first PATCH must pick up that
+// revision without sending an update while the store is still creating.
 func TestAccBusyOperation_FileStoreUpdateWaitsForACreatingStore(t *testing.T) {
 	fakeOnly(t, countsServed)
 	t.Parallel()
 	const name = "acc-busy-store"
-	config := fmt.Sprintf(`
+	config := func(description string) string {
+		return fmt.Sprintf(`
 provider %[4]q {
   operation_timeout = "1m"
 }
@@ -250,37 +269,50 @@ import {
 resource %[1]q "test" {
   id           = %[2]q
   display_name = %[3]q
-  description  = "changed while it was creating"
+  description  = %[5]q
   share_type   = "general"
   capacity_gib = 10
 }
-`, fileStoreType, name, busyUntilRefused, provider.ProviderTypeName)
+`, fileStoreType, name, createsSlowly, provider.ProviderTypeName, description)
+	}
 
 	accTest(t, resource.TestCase{
 		ProtoV6ProviderFactories: protoV6,
 		CheckDestroy:             checkGone(fileStoreType, fileStorePath),
-		Steps: []resource.TestStep{{
-			PreConfig: func() {
-				if err := postFake("/v1/regions/"+accRegion+"/projects/"+accProject+"/storage/file-stores", fmt.Sprintf(
-					`{"id":%q,"shareType":"general","capacityGiB":10,"displayName":%q}`, name, busyUntilRefused)); err != nil {
-					t.Fatal(err)
-				}
-			},
-			Config: config,
-			Check: resource.ComposeAggregateTestCheckFunc(
-				recordTestCheckResourceAttr(fileStoreAddr, "description", "changed while it was creating"),
-				recordTestCheckResourceAttr(fileStoreAddr, "state", "active"),
-				func(*terraform.State) error {
-					sent, err := fakeServed("PATCH", "/v1/regions/"+accRegion+"/projects/"+accProject+"/storage/file-stores/"+name)
-					if err != nil {
-						return err
+		Steps: []resource.TestStep{
+			{
+				PreConfig: func() {
+					if err := postFake("/v1/regions/"+accRegion+"/projects/"+accProject+"/storage/file-stores", fmt.Sprintf(
+						`{"id":%q,"shareType":"general","capacityGiB":10,"displayName":%q,"description":"imported while it was creating"}`,
+						name, createsSlowly)); err != nil {
+						t.Fatal(err)
 					}
-					if sent != 2 {
-						return fmt.Errorf("the update sent %d PATCHes, want the one refused while creating and the one sent after", sent)
-					}
-					return nil
 				},
-			),
-		}},
+				Config:             config("imported while it was creating"),
+				PlanOnly:           true,
+				ExpectNonEmptyPlan: true,
+				ConfigPlanChecks: resource.ConfigPlanChecks{PostApplyPreRefresh: []plancheck.PlanCheck{
+					plancheck.ExpectResourceAction(fileStoreAddr, plancheck.ResourceActionUpdate),
+					importedDescription("imported while it was creating"),
+				}},
+			},
+			{
+				Config: config("changed while it was creating"),
+				Check: resource.ComposeAggregateTestCheckFunc(
+					recordTestCheckResourceAttr(fileStoreAddr, "description", "changed while it was creating"),
+					recordTestCheckResourceAttr(fileStoreAddr, "state", "active"),
+					func(*terraform.State) error {
+						sent, err := fakeServed("PATCH", "/v1/regions/"+accRegion+"/projects/"+accProject+"/storage/file-stores/"+name)
+						if err != nil {
+							return err
+						}
+						if sent != 1 {
+							return fmt.Errorf("the update sent %d PATCHes, want one after the store settled", sent)
+						}
+						return nil
+					},
+				),
+			},
+		},
 	})
 }

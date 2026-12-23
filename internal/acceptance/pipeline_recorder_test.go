@@ -8,7 +8,109 @@ import (
 	"slices"
 	"sync/atomic"
 	"testing"
+	"time"
 )
+
+func TestPipelineRecorderRecordsIncomingRequests(t *testing.T) {
+	t.Parallel()
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		if req.Method == http.MethodPatch {
+			conn, _, err := http.NewResponseController(w).Hijack()
+			if err != nil {
+				t.Error(err)
+				return
+			}
+			_ = conn.Close()
+			return
+		}
+		if req.Method == http.MethodPost {
+			w.WriteHeader(http.StatusCreated)
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	t.Cleanup(upstream.Close)
+	r := newPipelineRecorder(t, upstream.URL+"/gateway")
+	client := upstream.Client()
+
+	req, err := http.NewRequest(http.MethodPatch, r.endpoint+clusterCollection+"/dropped", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusBadGateway {
+		t.Fatalf("dropped upstream PATCH status = %d, want 502", resp.StatusCode)
+	}
+	if writes := r.writesSince(0); len(writes) != 1 || writes[0].method != http.MethodPatch || writes[0].responseError == "" {
+		t.Errorf("dropped PATCH records = %+v, want one with its transport error", writes)
+	}
+
+	otherScope := "/v1/regions/us-texas-1/projects/another-project/compute/clusters/fixture"
+	req, err = http.NewRequest(http.MethodDelete, r.endpoint+otherScope, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp, err = client.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	if writes := r.writesSince(0); len(writes) != 2 || writes[1].path != otherScope {
+		t.Errorf("cross-scope writes = %+v, want the DELETE counted", writes)
+	}
+
+	gate := r.holdAcceptedWrite(t, http.MethodPost, clusterCollection)
+	done := make(chan error, 1)
+	go func() {
+		req, err := http.NewRequest(http.MethodPost, r.endpoint+clusterCollection, nil)
+		if err != nil {
+			done <- err
+			return
+		}
+		resp, err := client.Do(req)
+		if err == nil {
+			_ = resp.Body.Close()
+		}
+		done <- err
+	}()
+	select {
+	case <-gate.accepted:
+		close(gate.release)
+	case <-time.After(time.Second):
+		t.Fatal("a base-path 201 didn't match the incoming-path response gate")
+	}
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	if got := r.createCount(); got != 1 {
+		t.Errorf("base-path create count = %d, want 1", got)
+	}
+}
+
+func TestPipelineRecorderKeepsResponseEditFailures(t *testing.T) {
+	t.Parallel()
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusCreated)
+	}))
+	t.Cleanup(upstream.Close)
+	r := newPipelineRecorder(t, upstream.URL)
+	r.setResponseEdit(func(*http.Response) error { return errors.New("fixture edit failed") })
+	resp, err := upstream.Client().Post(r.endpoint+clusterCollection, "application/json", nil)
+	if err == nil {
+		_ = resp.Body.Close()
+	}
+	rows := r.snapshot()
+	if len(rows) != 1 || rows[0].path != clusterCollection || rows[0].status != http.StatusCreated {
+		t.Fatalf("response edit failure rows = %+v, want the incoming create and upstream status", rows)
+	}
+	if got := r.createCount(); got != 1 {
+		t.Errorf("create count after response edit failure = %d, want 1", got)
+	}
+}
 
 func TestPipelineRecorderInterceptsOnlyTheFirstMatchingWrite(t *testing.T) {
 	t.Parallel()

@@ -122,6 +122,7 @@ func TestPeeringCreateSendsAnIdAsItsURI(t *testing.T) {
 		peering := map[string]any{
 			"id": "p1", "state": "active", "remoteVpc": sent,
 			"selfLink": "/v1/regions/r1/projects/p1/networking/vpcs/cluster/peerings/p1",
+			"uid":      "00000000-0000-4000-8000-0000000000e2",
 		}
 		switch {
 		case r.Method == http.MethodPost:
@@ -147,7 +148,7 @@ func TestPeeringCreateSendsAnIdAsItsURI(t *testing.T) {
 	}))
 	t.Cleanup(server.Close)
 
-	r := &vpcPeeringResource{meta: testClusterMeta(t, server.URL, time.Minute)}
+	r := withMeta(&vpcPeeringResource{}, testClusterMeta(t, server.URL, time.Minute))
 	raw, s := testValue(t, r, map[string]tftypes.Value{
 		"id": str("p1"), "vpc": str("cluster"), "region": str("r1"), "project": str("p1"),
 		"remote_vpc": str("hosts"),
@@ -165,4 +166,70 @@ func TestPeeringCreateSendsAnIdAsItsURI(t *testing.T) {
 	if remote.ValueString() != "hosts" {
 		t.Errorf("remote_vpc in state = %s, want the id the configuration wrote", remote)
 	}
+}
+
+func TestPeeringCreateRefusesADifferentRemoteVPC(t *testing.T) {
+	for _, tc := range []struct {
+		name, receiptRemote, wantStateRemote string
+	}{
+		{name: "wrong remote", receiptRemote: "vpc-c"},
+		{name: "no remote", wantStateRemote: "vpc-c"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			resp := createPeeringWithRemoteDisagreement(t, tc.receiptRemote)
+			if !resp.Diagnostics.HasError() || !strings.Contains(diagText(resp.Diagnostics), "another remote VPC") {
+				t.Errorf("apply should reject the remote identity mismatch: %s", diagText(resp.Diagnostics))
+			}
+			checkPeeringMismatchState(t, resp.State, tc.wantStateRemote)
+		})
+	}
+}
+
+func checkPeeringMismatchState(t *testing.T, state tfsdk.State, wantRemote string) {
+	t.Helper()
+	if wantRemote == "" {
+		if !state.Raw.IsNull() {
+			t.Errorf("state recorded a peering from the wrong create receipt: %v", state.Raw)
+		}
+		return
+	}
+	var remote types.String
+	ds := state.GetAttribute(t.Context(), path.Root("remote_vpc"), &remote)
+	if ds.HasError() || remote.ValueString() != wantRemote {
+		t.Errorf("remote_vpc in state = %v, want observed %q: %v", remote, wantRemote, ds)
+	}
+}
+
+func createPeeringWithRemoteDisagreement(t *testing.T, receiptRemote string) resource.CreateResponse {
+	t.Helper()
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		peering := map[string]any{
+			"id": "peer", "state": "active", "remoteVpc": "vpc-c",
+			"uid":      "00000000-0000-4000-8000-0000000000e2",
+			"selfLink": "/v1/regions/r1/projects/p1/networking/vpcs/vpc-a/peerings/peer",
+		}
+		switch {
+		case req.Method == http.MethodPost:
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusCreated)
+			if receiptRemote == "" {
+				delete(peering, "remoteVpc")
+			} else {
+				peering["remoteVpc"] = receiptRemote
+			}
+		case strings.HasSuffix(req.URL.Path, "/peerings"):
+			writeJSON(w, map[string]any{"peerings": []any{}})
+			return
+		}
+		writeJSON(w, peering)
+	}))
+	t.Cleanup(server.Close)
+	r := withMeta(&vpcPeeringResource{}, testClusterMeta(t, server.URL, time.Minute))
+	raw, s := testValue(t, r, map[string]tftypes.Value{
+		"id": str("peer"), "vpc": str("vpc-a"), "region": str("r1"), "project": str("p1"),
+		"remote_vpc": str("vpc-b"),
+	})
+	resp := resource.CreateResponse{State: tfsdk.State{Raw: tftypes.NewValue(raw.Type(), nil), Schema: s.Schema}}
+	r.Create(t.Context(), resource.CreateRequest{Plan: tfsdk.Plan{Raw: raw, Schema: s.Schema}}, &resp)
+	return resp
 }

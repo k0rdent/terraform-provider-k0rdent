@@ -2,8 +2,6 @@ package provider
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"time"
 
 	"github.com/hashicorp/terraform-plugin-framework/diag"
@@ -98,15 +96,37 @@ func recoverLegacyCreateRecord(ctx context.Context, private privateState, record
 	return record
 }
 
+// A partial migration can leave the execution only in the legacy key.
+// Use it to retire stale evidence, never to authorize replacement.
+func (r createRecord) executionForSuccess(ctx context.Context, prior privateState) string {
+	if r.Execution != "" || r.UID == "" {
+		return r.Execution
+	}
+	return legacyCreateRecord(ctx, prior, r.UID).Execution
+}
+
 func (r createRecord) saveRead(ctx context.Context, prior privateState, private privateWriter, now clusterNow, token string) diag.Diagnostics {
 	r.UID = now.uid
 	current := recoverLegacyCreateRecord(ctx, prior, r, now)
 	current.observeTag(now.uid, token)
+	if now.confirmsCreate(r.UID, r.executionForSuccess(ctx, prior)) {
+		return current.saveSuccess(ctx, private)
+	}
 	if now.state == k0rdent.ClusterStateActive {
 		current.forgetFailure()
 	}
 	diags := current.save(ctx, private)
 	if !diags.HasError() && !r.failed() && current.failed() {
+		diags.Append(legacyPendingCreateKey.clear(ctx, private)...)
+		diags.Append(legacyFailedCreateKey.clear(ctx, private)...)
+	}
+	return diags
+}
+
+func (r createRecord) saveSuccess(ctx context.Context, private privateWriter) diag.Diagnostics {
+	r.Execution, r.CompletedAt = "", time.Time{}
+	diags := r.save(ctx, private)
+	if !diags.HasError() {
 		diags.Append(legacyPendingCreateKey.clear(ctx, private)...)
 		diags.Append(legacyFailedCreateKey.clear(ctx, private)...)
 	}
@@ -122,6 +142,17 @@ func (r createRecord) save(ctx context.Context, private privateWriter) diag.Diag
 	return createRecordKey.clear(ctx, private)
 }
 
+// An active cluster can have another operation in progress. Only success
+// of the original execution rules out a delayed failure of that create.
+func (now clusterNow) confirmsCreate(uid, execution string) bool {
+	sameCluster := now.found && uid != "" && now.uid == uid
+	if !sameCluster {
+		return false
+	}
+	sameExecution := execution != "" && now.execution == execution
+	return sameExecution && now.state == k0rdent.ClusterStateActive && now.status == k0rdent.OperationStatusSucceeded
+}
+
 func (r createRecord) pending() bool {
 	return r.UID != "" && r.Execution != "" && r.CompletedAt.IsZero()
 }
@@ -135,9 +166,11 @@ func (r createRecord) matches(now clusterNow) bool {
 }
 
 func (r createRecord) matchesOperation(now clusterNow) bool {
-	return now.state == k0rdent.ClusterStateFailed && now.execution == r.Execution &&
-		now.completed.Equal(r.CompletedAt) && now.status == k0rdent.OperationStatusFailed &&
-		now.reason != string(k0rdent.StateReasonCANCELLED)
+	if now.state != k0rdent.ClusterStateFailed {
+		return false
+	}
+	sameOperation := now.execution == r.Execution && now.completed.Equal(r.CompletedAt)
+	return sameOperation && now.status == k0rdent.OperationStatusFailed && now.reason != string(k0rdent.StateReasonCANCELLED)
 }
 
 func (r *createRecord) forgetFailure() {
@@ -158,9 +191,4 @@ func (r createRecord) recoversUnattended(onCreateTimeout types.String) bool {
 
 func (r createRecord) matchesToken(token string) bool {
 	return r.TagDigest != "" && r.TagDigest == tokenDigest(token)
-}
-
-func tokenDigest(token string) string {
-	sum := sha256.Sum256([]byte(token))
-	return hex.EncodeToString(sum[:])
 }

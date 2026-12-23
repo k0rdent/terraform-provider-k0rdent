@@ -3,10 +3,12 @@ package provider
 import (
 	"context"
 	"errors"
-	"fmt"
+	"math"
+	"slices"
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/hashicorp/terraform-plugin-framework-validators/int64validator"
 	"github.com/hashicorp/terraform-plugin-framework/datasource"
 	"github.com/hashicorp/terraform-plugin-framework/datasource/schema"
 	"github.com/hashicorp/terraform-plugin-framework/diag"
@@ -25,20 +27,17 @@ var (
 	_ datasource.DataSourceWithConfigure = (*clusterTypeVersionDataSource)(nil)
 )
 
-const (
-	clusterTypeVersionDataSourceSuffix = "cluster_type_version"
-)
-
 func newClusterTypeVersionsDataSource() datasource.DataSource {
-	return &clusterTypeVersionsDataSource{}
+	return &clusterTypeVersionsDataSource{dataSourceBase: dataSourceBase{suffix: clusterTypeVersionsDataSourceSuffix}}
 }
 func newClusterTypeVersionDataSource() datasource.DataSource {
-	return &clusterTypeVersionDataSource{}
+	return &clusterTypeVersionDataSource{dataSourceBase: dataSourceBase{suffix: clusterTypeVersionDataSourceSuffix}}
 }
 
-type clusterTypeVersionsDataSource struct{ meta *Meta }
+type clusterTypeVersionsDataSource struct{ dataSourceBase }
 
 type clusterTypeVersionsModel struct {
+	Version          types.Int64                    `tfsdk:"version"`
 	ClusterType      types.String                   `tfsdk:"cluster_type"`
 	Region           types.String                   `tfsdk:"region"`
 	Status           types.String                   `tfsdk:"status"`
@@ -57,27 +56,20 @@ type clusterTypeVersionEntryModel struct {
 	SelfLink    types.String `tfsdk:"self_link"`
 }
 
-func (d *clusterTypeVersionsDataSource) Metadata(_ context.Context, _ datasource.MetadataRequest, resp *datasource.MetadataResponse) {
-	resp.TypeName = ResourceName(clusterTypeVersionsDataSourceSuffix)
-}
-
 func (d *clusterTypeVersionsDataSource) Schema(_ context.Context, _ datasource.SchemaRequest, resp *datasource.SchemaResponse) {
 	resp.Schema = schema.Schema{
-		MarkdownDescription: "Every version of one ClusterType, oldest first.\n\nThis is the nearest thing the platform has to " +
-			"a catalogue of supported Kubernetes versions. The ClusterType version determines the " +
-			"Kubernetes version. Use this data source to list ClusterType versions before choosing a " +
-			"version to pin.\n\nEach entry's `self_link` is version-scoped, which is what pins a cluster to " +
-			"an immutable version instead of to whatever the latest one becomes.",
+		MarkdownDescription: "Every version of one ClusterType, oldest first.\n\nUse the type's slug and `version` to select a snapshot. " +
+			"Two versions can share a Kubernetes release and have different worker pool bounds. " +
+			"Pass the matching `version_id` to `" + ResourceName(clusterTypeVersionDataSourceSuffix) + "` to inspect the pools.\n\n" +
+			"Use the version's `self_link` to pin a cluster to that snapshot.",
 		Attributes: map[string]schema.Attribute{
-			nameClusterType: schema.StringAttribute{
-				Required:            true,
-				MarkdownDescription: "ClusterType slug whose history to read.",
-				Validators:          []validator.String{urlSafeIdentifier},
-			},
-			nameRegion: schema.StringAttribute{
-				Optional:            true,
-				MarkdownDescription: descRegionRead,
-				Validators:          []validator.String{urlSafeIdentifier},
+			nameClusterType: requiredDataSourceID("ClusterType slug whose history to read."),
+			nameRegion:      optionalDataSourceID(descRegionRead),
+			nameVersion: schema.Int64Attribute{
+				Optional: true,
+				MarkdownDescription: "Match this exact ClusterType version number within `cluster_type`. The provider applies this filter before reading snapshots. " +
+					"All filters must match. If no version matches, the list is empty.",
+				Validators: []validator.Int64{int64validator.Between(1, math.MaxInt32)},
 			},
 			nameStatus: schema.StringAttribute{
 				Optional: true,
@@ -92,64 +84,36 @@ func (d *clusterTypeVersionsDataSource) Schema(_ context.Context, _ datasource.S
 					"`kubernetes_version`, so a narrow pattern also saves those reads."
 				return a
 			}(),
-			"versions": schema.ListNestedAttribute{
-				Computed: true,
-				MarkdownDescription: "The history, oldest first. Sorted by `version`, then " +
-					"`version_id`. A new version appends, but a `status` filter shifts every " +
-					"index, so reach an entry with `for_each` over `version_id` rather than " +
-					"`versions[0]`.",
-				NestedObject: schema.NestedAttributeObject{
-					Attributes: map[string]schema.Attribute{
-						"version_id": schema.StringAttribute{
-							Computed:            true,
-							MarkdownDescription: "UUID of this version. Stable, and what pins a reference.",
-						},
-						nameVersion: schema.Int64Attribute{
-							Computed:            true,
-							MarkdownDescription: descSequentialVersion,
-						},
-						nameDisplayName: schema.StringAttribute{Computed: true, MarkdownDescription: descDisplayName},
-						nameDescription: schema.StringAttribute{Computed: true, MarkdownDescription: descOptionalFreeForm},
-						nameStatus: schema.StringAttribute{
-							Computed: true,
-							MarkdownDescription: "`available`, `draft` or `deprecated`. The progression is " +
-								"forward-only and only `available` can back a new cluster.",
-						},
-						nameCreatedAt: schema.StringAttribute{
-							Computed: true,
-							MarkdownDescription: "When this version was created, as RFC 3339. This is a row " +
-								"timestamp, not a support commitment: the platform publishes no " +
-								"end-of-support date for a version.",
-						},
-						nameKubernetesVersion: schema.StringAttribute{
-							Computed: true,
-							MarkdownDescription: "The k0s version this version of the type provisions, as " +
-								"`vX.Y.Z`. Null for a ClusterType that is not Kubernetes-flavoured. Two " +
-								"entries can carry the same one: a new ClusterType version may change " +
-								"node pools or CIDRs and leave Kubernetes where it was.",
-						},
-						nameSelfLink: schema.StringAttribute{
-							Computed: true,
-							MarkdownDescription: "Version-scoped reference, suitable for a cluster's " +
-								"`cluster_type`. Binds this exact version, so a new one being published " +
-								"does not move the cluster.",
-						},
-					},
-				},
-			},
+			"versions": computedObjectList("The history, oldest first. Sorted by `version`, then "+
+				"`version_id`. A new version appends, but a `status` filter shifts every "+
+				"index, so reach an entry with `for_each` over `version_id` rather than "+
+				"`versions[0]`.",
+				map[string]schema.Attribute{
+					"version_id":    computedString("UUID of this version. Stable, and what pins a reference."),
+					nameVersion:     computedInt64(descSequentialVersion),
+					nameDisplayName: computedString(descDisplayName),
+					nameDescription: computedString(descOptionalFreeForm),
+					nameStatus: computedString("`available`, `draft` or `deprecated`. The progression is " +
+						"forward-only and only `available` can back a new cluster."),
+					nameCreatedAt: computedString("When this version was created, as RFC 3339. This is a row " +
+						"timestamp, not a support commitment: the platform publishes no " +
+						"end-of-support date for a version."),
+					nameKubernetesVersion: computedString("The k0s version this version of the type provisions, as " +
+						"`vX.Y.Z`. Null for a ClusterType that is not Kubernetes-flavoured. Two " +
+						"entries can carry the same one: a new ClusterType version may change " +
+						"node pools or CIDRs and leave Kubernetes where it was."),
+					nameSelfLink: computedString("Version-scoped reference, suitable for a cluster's " +
+						"`cluster_type`. Binds this exact version, so a new one being published " +
+						"does not move the cluster."),
+				}),
 		},
 	}
-	documentDataSourceSchema(&resp.Schema)
-}
-
-func (d *clusterTypeVersionsDataSource) Configure(_ context.Context, req datasource.ConfigureRequest, resp *datasource.ConfigureResponse) {
-	d.meta = configureMeta(req.ProviderData, &resp.Diagnostics)
+	documentDataSourceSchema(&resp.Schema, &resp.Diagnostics)
 }
 
 func (d *clusterTypeVersionsDataSource) Read(ctx context.Context, req datasource.ReadRequest, resp *datasource.ReadResponse) {
 	var data clusterTypeVersionsModel
-	resp.Diagnostics.Append(req.Config.Get(ctx, &data)...)
-	if resp.Diagnostics.HasError() {
+	if !getDataSourceConfig(ctx, req.Config, &data, &resp.Diagnostics) {
 		return
 	}
 	region, ok := resolveRegion(d.meta, data.Region, &resp.Diagnostics)
@@ -172,6 +136,12 @@ func (d *clusterTypeVersionsDataSource) Read(ctx context.Context, req datasource
 	versions, complete := listVersions(ctx, d.meta, region, clusterType, &params, &resp.Diagnostics)
 	if !complete {
 		return
+	}
+
+	if number := optionalInt64(data.Version); number != nil {
+		versions = slices.DeleteFunc(versions, func(row k0rdent.ClusterTypeVersion) bool {
+			return row.Version == nil || int64(*row.Version) != *number
+		})
 	}
 
 	reader := d.meta.clusterTypeScope().Client
@@ -206,28 +176,6 @@ func versionEntry(detail template.VersionDetails) clusterTypeVersionEntryModel {
 	return entry
 }
 
-func readHistoryVersion(ctx context.Context, m *Meta, region, clusterType string, version k0rdent.ClusterTypeVersion, diags *diag.Diagnostics) (template.ClusterType, bool) {
-	reader := m.clusterTypeScope().Client
-	got, err := reader.ReadHistorySnapshot(ctx, region, clusterType, version)
-	return reportVersionRead(got, err, diags)
-}
-
-func readVersion(ctx context.Context, m *Meta, region, clusterType string, ref template.SnapshotRef, diags *diag.Diagnostics) (template.ClusterType, bool) {
-	reader := m.clusterTypeScope().Client
-	got, err := reader.ReadVersionSnapshot(ctx, region, clusterType, ref)
-	return reportVersionRead(got, err, diags)
-}
-
-const versionReadMessage = "Could not read that version of the cluster type"
-
-func reportVersionRead(got template.ClusterType, err error, diags *diag.Diagnostics) (template.ClusterType, bool) {
-	if err != nil {
-		addWaitError(diags, versionReadMessage, err)
-		return template.ClusterType{}, false
-	}
-	return got, true
-}
-
 func boundKubernetesVersion(ctx context.Context, m *Meta, region, ref string, diags *diag.Diagnostics) types.String {
 	typeID, versionID := refTypeAndVersion(ref)
 	id, err := uuid.Parse(versionID)
@@ -254,17 +202,13 @@ func boundKubernetesVersion(ctx context.Context, m *Meta, region, ref string, di
 	return types.StringNull()
 }
 
-type clusterTypeVersionDataSource struct{ meta *Meta }
+type clusterTypeVersionDataSource struct{ dataSourceBase }
 
 type clusterTypeVersionModel struct {
 	ClusterType types.String `tfsdk:"cluster_type"`
 	VersionID   types.String `tfsdk:"version_id"`
 	Region      types.String `tfsdk:"region"`
 	clusterTypeDetails
-}
-
-func (d *clusterTypeVersionDataSource) Metadata(_ context.Context, _ datasource.MetadataRequest, resp *datasource.MetadataResponse) {
-	resp.TypeName = ResourceName(clusterTypeVersionDataSourceSuffix)
 }
 
 func (d *clusterTypeVersionDataSource) Schema(_ context.Context, _ datasource.SchemaRequest, resp *datasource.SchemaResponse) {
@@ -275,62 +219,34 @@ func (d *clusterTypeVersionDataSource) Schema(_ context.Context, _ datasource.Sc
 			"A cluster created against that link stays on this version when a newer one is " +
 			"published. The head link can resolve to a later version.",
 		Attributes: map[string]schema.Attribute{
-			nameClusterType: schema.StringAttribute{
-				Required:            true,
-				MarkdownDescription: descClusterTypeID,
-				Validators:          []validator.String{urlSafeIdentifier},
-			},
+			nameClusterType: requiredDataSourceID(descClusterTypeID),
 			"version_id": schema.StringAttribute{
 				Required: true,
 				MarkdownDescription: "UUID of the version to read, from `" +
 					ResourceName(clusterTypeVersionsDataSourceSuffix) + "`.",
 				Validators: []validator.String{versionIDCheck},
 			},
-			nameRegion: schema.StringAttribute{
-				Optional:            true,
-				MarkdownDescription: descRegionRead,
-				Validators:          []validator.String{urlSafeIdentifier},
-			},
-			nameDisplayName: schema.StringAttribute{Computed: true, MarkdownDescription: descDisplayName},
-			nameDescription: schema.StringAttribute{Computed: true, MarkdownDescription: descOptionalFreeForm},
-			nameStatus: schema.StringAttribute{
-				Computed: true,
-				MarkdownDescription: "Lifecycle status of this version. A `deprecated` or `draft` " +
-					"version cannot back a new cluster, and this is the attribute to assert on " +
-					"before pinning to one.",
-			},
-			nameVersion: schema.Int64Attribute{
-				Computed:            true,
-				MarkdownDescription: descSequentialVersion,
-			},
-			nameSelfLink: schema.StringAttribute{
-				Computed: true,
-				MarkdownDescription: "Version-scoped reference, for a cluster's `cluster_type`. This is " +
-					"the pinned form.",
-			},
-			nameKubernetesVersion: schema.StringAttribute{
-				Computed: true,
-				MarkdownDescription: "The k0s version this version provisions, as `vX.Y.Z`. Null for a " +
-					"ClusterType that is not Kubernetes-flavoured.",
-			},
-			nameNodePools: schema.ListNestedAttribute{
-				Computed:            true,
-				MarkdownDescription: "Node pools as they were defined at this version. Sorted by `id`.",
-				NestedObject:        schema.NestedAttributeObject{Attributes: clusterTypePoolAttributes()},
-			},
+			nameRegion:      optionalDataSourceID(descRegionRead),
+			nameDisplayName: computedString(descDisplayName),
+			nameDescription: computedString(descOptionalFreeForm),
+			nameStatus: computedString("Lifecycle status of this version. A `deprecated` or `draft` " +
+				"version cannot back a new cluster, and this is the attribute to assert on " +
+				"before pinning to one."),
+			nameVersion: computedInt64(descSequentialVersion),
+			nameSelfLink: computedString("Version-scoped reference, for a cluster's `cluster_type`. This is " +
+				"the pinned form."),
+			nameKubernetesVersion: computedString("The k0s version this version provisions, as `vX.Y.Z`. Null for a " +
+				"ClusterType that is not Kubernetes-flavoured."),
+			nameNodePools: computedObjectList("Node pools as they were defined at this version. Sorted by `id`.", clusterTypePoolAttributes()),
 		},
 	}
-	documentDataSourceSchema(&resp.Schema)
-}
-
-func (d *clusterTypeVersionDataSource) Configure(_ context.Context, req datasource.ConfigureRequest, resp *datasource.ConfigureResponse) {
-	d.meta = configureMeta(req.ProviderData, &resp.Diagnostics)
+	addClusterTypeSettings(resp.Schema.Attributes)
+	documentDataSourceSchema(&resp.Schema, &resp.Diagnostics)
 }
 
 func (d *clusterTypeVersionDataSource) Read(ctx context.Context, req datasource.ReadRequest, resp *datasource.ReadResponse) {
 	var data clusterTypeVersionModel
-	resp.Diagnostics.Append(req.Config.Get(ctx, &data)...)
-	if resp.Diagnostics.HasError() {
+	if !getDataSourceConfig(ctx, req.Config, &data, &resp.Diagnostics) {
 		return
 	}
 	region, ok := resolveRegion(d.meta, data.Region, &resp.Diagnostics)
@@ -340,9 +256,8 @@ func (d *clusterTypeVersionDataSource) Read(ctx context.Context, req datasource.
 
 	versionID, err := uuid.Parse(data.VersionID.ValueString())
 	if err != nil {
-		resp.Diagnostics.AddAttributeError(path.Root("version_id"), "Not a version id",
-			fmt.Sprintf("%q is not a UUID. Version ids come from `%s`.",
-				data.VersionID.ValueString(), ResourceName(clusterTypeVersionsDataSourceSuffix)))
+		summary, detail := versionIDCheck.check(data.VersionID.ValueString())
+		resp.Diagnostics.AddAttributeError(path.Root("version_id"), summary, detail)
 		return
 	}
 
@@ -352,6 +267,7 @@ func (d *clusterTypeVersionDataSource) Read(ctx context.Context, req datasource.
 	}
 
 	data.Region = types.StringValue(region)
+	d.meta.rememberPoolCatalog(ct)
 	data.clusterTypeDetails = clusterTypeDetailsFrom(ct)
 	resp.Diagnostics.Append(resp.State.Set(ctx, &data)...)
 }

@@ -18,6 +18,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/k0rdent/terraform-provider-k0rdent/internal/execpath"
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent"
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/provider"
 )
@@ -104,14 +105,41 @@ func buildProvider(ctx context.Context, o *output, repo, dir, version string) (s
 		provider.RegistryNamespace+"/"+provider.ProviderTypeName, bin), 0o600)
 }
 
-func goBuild(ctx context.Context, repo, dir, pkg string) (string, error) {
-	out := filepath.Join(dir, filepath.Base(pkg))
-	cmd := exec.CommandContext(ctx, "go", "build", "-o", out, "./"+pkg)
-	cmd.Dir = repo
-	if b, err := cmd.CombinedOutput(); err != nil {
-		return "", fail("could not build %s: %v\n%s", pkg, err, b)
+// openRunFile opens a file directly under its run directory.
+func openRunFile(dir, name string, flags int) (*os.File, error) {
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		return nil, err
 	}
-	return out, nil
+	defer root.Close()
+	return root.OpenFile(name, flags, 0o600)
+}
+
+type builtTool struct{ path string }
+
+func goBuild(ctx context.Context, repo, dir, pkg string) (builtTool, error) {
+	out := filepath.Join(dir, filepath.Base(pkg))
+	args, err := (execpath.GoBuild{Output: out, Package: "./" + pkg}).Args()
+	if err != nil {
+		return builtTool{}, fmt.Errorf("could not build %s: %w", pkg, err)
+	}
+	// #nosec G204 -- GoBuild.Args checks the package syntax and yields an absolute output path. Pin makes the selected Go path absolute and checks it is a regular file.
+	cmd := exec.CommandContext(ctx, "go", args...)
+	if pinErr := execpath.Pin(cmd); pinErr != nil {
+		return builtTool{}, fmt.Errorf("could not build %s: %w", pkg, pinErr)
+	}
+	cmd.Dir = repo
+	if b, buildErr := cmd.CombinedOutput(); buildErr != nil {
+		return builtTool{}, fail("could not build %s: %v\n%s", pkg, buildErr, b)
+	}
+	path, err := filepath.Abs(out)
+	if err != nil {
+		return builtTool{}, err
+	}
+	if err := execpath.CheckBuilt(path); err != nil {
+		return builtTool{}, err
+	}
+	return builtTool{path: path}, nil
 }
 
 func privateDir(dir string) error {

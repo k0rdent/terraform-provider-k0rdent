@@ -16,8 +16,10 @@ import (
 	fwresource "github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-go/tfprotov6"
 	"github.com/hashicorp/terraform-plugin-testing/helper/resource"
+	"github.com/hashicorp/terraform-plugin-testing/knownvalue"
 	"github.com/hashicorp/terraform-plugin-testing/plancheck"
 	"github.com/hashicorp/terraform-plugin-testing/statecheck"
+	"github.com/hashicorp/terraform-plugin-testing/tfjsonpath"
 
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/provider"
 )
@@ -31,6 +33,8 @@ type upgradeCase struct {
 	// drift is every attribute, by address, a refresh under this build may
 	// move. Each one is a value the previous release never stored.
 	drift map[string][]string
+	// postRefresh checks the values in the candidate's refreshed plan.
+	postRefresh []plancheck.PlanCheck
 	// accept is every other finding the upgrade is meant to have.
 	accept []accepted
 }
@@ -76,12 +80,32 @@ func upgradeCases() map[string]upgradeCase {
 	// The previous release fails an instance group's create unless every pool is named.
 	const group = "acc-prev-store-hosts"
 	return map[string]upgradeCase{
-		"kubernetes_cluster": {config: clusterConfig("acc-prev-cluster", 2),
-			drift: map[string][]string{clusterAddr: clusterReadsIDs}},
-		"instance_group": {config: everyPoolInstanceGroupConfig("acc-prev-group", 2),
+		"kubernetes_cluster": {
+			config: clusterConfig("acc-prev-cluster", 2),
+			drift:  map[string][]string{clusterAddr: clusterReadsIDs},
+			postRefresh: []plancheck.PlanCheck{
+				plancheck.ExpectKnownValue(clusterAddr, tfjsonpath.New("node_pool").AtMapKey(accWorkerPool).AtMapKey("labels"), knownvalue.MapExact(map[string]knownvalue.Check{
+					"accelerator":            knownvalue.StringExact("gpu"),
+					"node.kubernetes.io/gpu": knownvalue.StringExact("true"),
+				})),
+				plancheck.ExpectKnownValue(clusterAddr, tfjsonpath.New("node_pool").AtMapKey(accWorkerPool).AtMapKey("taints"), knownvalue.ListExact([]knownvalue.Check{
+					knownvalue.ObjectExact(map[string]knownvalue.Check{
+						"key":    knownvalue.StringExact("accelerator"),
+						"value":  knownvalue.Null(),
+						"effect": knownvalue.StringExact("NoExecute"),
+					}),
+					knownvalue.ObjectExact(map[string]knownvalue.Check{
+						"key":    knownvalue.StringExact("gpu"),
+						"value":  knownvalue.StringExact("reserved"),
+						"effect": knownvalue.StringExact("NoSchedule"),
+					}),
+				})),
+			},
+		},
+		"instance_group": {config: everyPoolInstanceGroupConfig("acc-prev-group", 2, accControlPlanePool),
 			drift: map[string][]string{instanceGroupAddr: groupReadsUID}},
 		"file_store": {config: strings.Replace(groupStoreConfig("acc-prev-store", group, 1),
-			instanceGroupConfig(group, 1), everyPoolInstanceGroupConfig(group, 1), 1),
+			instanceGroupConfig(group, 1), everyPoolInstanceGroupConfig(group, 1, accControlPlanePool), 1),
 			drift: map[string][]string{instanceGroupAddr: groupReadsUID}},
 		"subnet":         {config: subnetConfig("acc-prev-subnet-net", "acc-prev-subnet")},
 		"security_group": {config: securityGroupConfig("acc-prev-sg", true)},
@@ -141,6 +165,10 @@ func TestAccPipeline_UpgradeFromPreviousRelease(t *testing.T) {
 			}
 		}
 		baseline := map[string][]string{}
+		postRefresh := append([]plancheck.PlanCheck{
+			plannedOnly(planned),
+			driftCheck{want: c.drift, baseline: baseline, previous: up.previous},
+		}, c.postRefresh...)
 		steps := []resource.TestStep{
 			{
 				ExternalProviders: from, Config: c.config,
@@ -151,7 +179,7 @@ func TestAccPipeline_UpgradeFromPreviousRelease(t *testing.T) {
 				ProtoV6ProviderFactories: protoV6, Config: c.config, PlanOnly: true, ExpectNonEmptyPlan: len(planned) > 0,
 				ConfigPlanChecks: resource.ConfigPlanChecks{
 					PostApplyPreRefresh:  []plancheck.PlanCheck{plannedOnly(planned)},
-					PostApplyPostRefresh: []plancheck.PlanCheck{plannedOnly(planned), driftCheck{want: c.drift, baseline: baseline}},
+					PostApplyPostRefresh: postRefresh,
 				},
 			},
 		}
@@ -288,10 +316,11 @@ func joinActions[S ~[]E, E ~string](actions S) string {
 // or fails unless what moved beyond baseline is exactly want.
 type driftCheck struct {
 	want, seen, baseline map[string][]string
+	previous             string
 }
 
 func (d driftCheck) CheckPlan(_ context.Context, req plancheck.CheckPlanRequest, resp *plancheck.CheckPlanResponse) {
-	got := driftOf(req.Plan, d.baseline)
+	got := driftOf(req.Plan, d.baseline, d.previous)
 	if d.seen != nil {
 		maps.Copy(d.seen, got)
 		return
@@ -306,22 +335,199 @@ func sameDrift(got, want map[string][]string) error {
 	return nil
 }
 
-// driftOf is the attributes, by address, a refresh in p moved, beyond baseline.
-func driftOf(p *tfjson.Plan, baseline map[string][]string) map[string][]string {
+func TestDriftOfDeletion(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name   string
+		before map[string]any
+		want   []string
+	}{
+		{name: "attributes", before: map[string]any{"uid": "old", "state": "active"}, want: []string{"state", "uid"}},
+		{name: "attribute free", before: map[string]any{}, want: []string{"(the object)"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			plan := &tfjson.Plan{ResourceDrift: []*tfjson.ResourceChange{{
+				Address: "k0rdent_kubernetes_cluster.test",
+				Change:  &tfjson.Change{Before: tc.before, After: nil},
+			}}}
+			got := driftOf(plan, nil, "")
+			if want := map[string][]string{"k0rdent_kubernetes_cluster.test": tc.want}; !maps.EqualFunc(got, want, slices.Equal) {
+				t.Errorf("deletion drift = %v, want %v", got, want)
+			}
+		})
+	}
+}
+
+func TestDriftOfDeletionEdges(t *testing.T) {
+	t.Parallel()
+	plan := func() *tfjson.Plan {
+		return &tfjson.Plan{ResourceDrift: []*tfjson.ResourceChange{{
+			Address: "k0rdent_kubernetes_cluster.test",
+			Change:  &tfjson.Change{Before: map[string]any{"uid": nil}, After: nil},
+		}}}
+	}
+	if got := driftOf(plan(), nil, ""); !slices.Equal(got["k0rdent_kubernetes_cluster.test"], []string{"(the object)"}) {
+		t.Errorf("null-only deletion drift = %v, want the object marker", got)
+	}
+	baseline := map[string][]string{"k0rdent_kubernetes_cluster.test": {"(the object)"}}
+	if got := driftOf(plan(), baseline, ""); len(got) != 0 {
+		t.Errorf("baseline-filtered deletion drift = %v, want none", got)
+	}
+}
+
+func TestUpgradeUIDDrift(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name, typ, previous string
+		before, after       map[string]any
+		want                []string
+	}{
+		{name: "allows a first UID", typ: networkType, previous: "0.1.0", before: map[string]any{}, after: map[string]any{"uid": "live"}},
+		{name: "reports a changed UID", typ: networkType, previous: "0.1.0", before: map[string]any{"uid": "old"}, after: map[string]any{"uid": "live"}, want: []string{"uid"}},
+		{name: "reports a lost UID", typ: networkType, previous: "0.1.0", before: map[string]any{"uid": "old"}, after: map[string]any{}, want: []string{"uid"}},
+		{name: "reports another attribute", typ: networkType, previous: "0.1.0", before: map[string]any{"mtu": 1500}, after: map[string]any{"mtu": 9000, "uid": "live"}, want: []string{"mtu"}},
+		{name: "reports another release", typ: networkType, previous: "0.2.0", before: map[string]any{}, after: map[string]any{"uid": "live"}, want: []string{"uid"}},
+		{name: "reports another type", typ: clusterType, previous: "0.1.0", before: map[string]any{}, after: map[string]any{"uid": "live"}, want: []string{"uid"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			addr := tc.typ + ".test"
+			want := map[string][]string{}
+			if tc.want != nil {
+				want[addr] = tc.want
+			}
+			plan := &tfjson.Plan{ResourceDrift: []*tfjson.ResourceChange{{
+				Address: addr, Type: tc.typ, Change: &tfjson.Change{Before: tc.before, After: tc.after},
+			}}}
+			if err := sameDrift(driftOf(plan, nil, tc.previous), want); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}
+
+func TestUpgradePoolMetadataDrift(t *testing.T) {
+	t.Parallel()
+
+	addr := clusterType + ".test"
+	labels := map[string]any{"workload": "training"}
+	taints := []any{map[string]any{"key": "dedicated", "effect": "NoSchedule"}}
+	for _, tc := range []struct {
+		name, previous string
+		before, after  map[string]any
+		extraPool      bool
+		baseline, want []string
+	}{
+		{name: "allows backfill", previous: "0.1.0", after: map[string]any{"labels": labels, "taints": taints}},
+		{name: "allows backfill from rc.2", previous: "0.1.0-rc.2", after: map[string]any{"labels": labels, "taints": taints}},
+		{name: "allows missing API fields", previous: "0.1.0", after: map[string]any{"labels": labels, "taints": nil}},
+		{name: "reports another release", previous: "0.1.1", after: map[string]any{"labels": labels, "taints": taints},
+			want: []string{`node_pool["workers"].labels`, `node_pool["workers"].taints`}},
+		{name: "reports count and name", previous: "0.1.0", after: map[string]any{"node_count": 2, "name": "renamed", "labels": labels},
+			want: []string{`node_pool["workers"].name`, `node_pool["workers"].node_count`}},
+		{name: "reports name beyond count baseline", previous: "0.1.0", after: map[string]any{"node_count": 2, "name": "renamed", "taints": taints},
+			baseline: []string{`node_pool["workers"].node_count`}, want: []string{`node_pool["workers"].name`}},
+		{name: "reports new pool", previous: "0.1.0", after: map[string]any{"labels": labels}, extraPool: true,
+			want: []string{`node_pool["extra"]`}},
+		{name: "reports published metadata changing", previous: "0.1.0", before: map[string]any{"labels": labels, "taints": taints},
+			after: map[string]any{"labels": map[string]any{"workload": "other"}, "taints": nil},
+			want:  []string{`node_pool["workers"].labels`, `node_pool["workers"].taints`}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			makePools := func(fields map[string]any) map[string]any {
+				workers := map[string]any{"node_count": 1, "name": "workers"}
+				maps.Copy(workers, fields)
+				return map[string]any{"workers": workers}
+			}
+			before, after := makePools(tc.before), makePools(tc.after)
+			if tc.extraPool {
+				after["extra"] = map[string]any{"labels": labels}
+			}
+			plan := &tfjson.Plan{ResourceDrift: []*tfjson.ResourceChange{{
+				Address: addr, Type: clusterType, Change: &tfjson.Change{
+					Before: map[string]any{"node_pool": before},
+					After:  map[string]any{"node_pool": after, "uid": "live"},
+				},
+			}}}
+			want := map[string][]string{addr: append(tc.want, "uid")}
+			if err := sameDrift(driftOf(plan, map[string][]string{addr: tc.baseline}, tc.previous), want); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}
+
+// driftOf reports refresh changes beyond the previous release's baseline.
+func driftOf(p *tfjson.Plan, baseline map[string][]string, previous string) map[string][]string {
 	got := map[string][]string{}
 	for _, rc := range p.ResourceDrift {
 		before, after := asObject(rc.Change.Before), asObject(rc.Change.After)
-		keys := maps.Clone(after)
-		maps.Copy(keys, before)
-		for k := range keys {
-			// Drift the previous release saw on its own state is the platform moving, not the upgrade.
-			if !reflect.DeepEqual(before[k], after[k]) && !slices.Contains(baseline[rc.Address], k) {
-				got[rc.Address] = append(got[rc.Address], k)
+		var changed []string
+		for _, k := range unionKeys(before, after) {
+			if reflect.DeepEqual(before[k], after[k]) {
+				continue
+			}
+			if k == "uid" && fillsUID(rc.Type, before, after, previous) {
+				continue
+			}
+			if rc.Type == clusterType && k == "node_pool" && before != nil && after != nil {
+				changed = append(changed, clusterPoolDrift(before[k], after[k], previous == "0.1.0" || previous == "0.1.0-rc.2")...)
+			} else {
+				changed = append(changed, k)
+			}
+		}
+		if len(changed) == 0 && after == nil {
+			changed = append(changed, "(the object)")
+		}
+		for _, field := range changed {
+			if !slices.Contains(baseline[rc.Address], field) {
+				got[rc.Address] = append(got[rc.Address], field)
 			}
 		}
 		slices.Sort(got[rc.Address])
 	}
 	return got
+}
+
+// fillsUID is whether a refresh read the UID of an object whose type stored
+// none in v0.1.0. A UID that changes or goes away is drift.
+func fillsUID(typ string, before, after map[string]any, previous string) bool {
+	added := []string{networkType, subnetType, securityGroupType, peeringType, fileStoreType, projectType, vpcBindingType}
+	uid, ok := after["uid"].(string)
+	return ok && uid != "" && previous == "0.1.0" && slices.Contains(added, typ) && before != nil && before["uid"] == nil
+}
+
+func clusterPoolDrift(before, after any, allowBackfill bool) []string {
+	oldPools, newPools := asObject(before), asObject(after)
+	if oldPools == nil || newPools == nil {
+		return []string{"node_pool"}
+	}
+	var changed []string
+	for _, id := range unionKeys(oldPools, newPools) {
+		pool := fmt.Sprintf("node_pool[%q]", id)
+		oldPool, hadPool := oldPools[id]
+		newPool, hasPool := newPools[id]
+		if hadPool && hasPool && reflect.DeepEqual(oldPool, newPool) {
+			continue
+		}
+		old, live := asObject(oldPool), asObject(newPool)
+		if old == nil || live == nil {
+			changed = append(changed, pool)
+			continue
+		}
+		for _, field := range unionKeys(old, live) {
+			// v0.1.0 never stored these computed fields. An API may omit either.
+			if allowBackfill && old[field] == nil && (field == "labels" || field == "taints") {
+				continue
+			}
+			if !reflect.DeepEqual(old[field], live[field]) {
+				changed = append(changed, pool+"."+field)
+			}
+		}
+	}
+	return changed
 }
 
 func asObject(v any) map[string]any {

@@ -29,6 +29,8 @@ const (
 // lifecycleScenarios is every trace. Each scenario names its own objects
 // (lc-<name>), so they run in parallel against the one stand-in.
 var lifecycleScenarios = []lifecycleScenario{
+	{"post-acceptance-deleting", rowKeep, traceAcceptedDeleting},
+	{"resume-updating", rowKeep, traceUpdatingResume},
 	{"keep-timeout", rowKeep, func(tr *lifecycleTrace) {
 		tr.config("slow, keep, create 2s", timeoutConfig("lc-keep-timeout", "2s", true))
 		tr.run("apply", "-auto-approve")
@@ -99,7 +101,6 @@ func TestAccLifecycle_Trace(t *testing.T) {
 		skipTest(t, "TF_ACC is not set")
 	}
 	fakeOnly(t, "the replay edits responses and drives the stand-in")
-	skipUnderOpenTofu(t, "the trace includes Terraform's CLI messages and saved plan format")
 	for _, sc := range lifecycleScenarios {
 		t.Run(sc.name, func(t *testing.T) {
 			t.Parallel()

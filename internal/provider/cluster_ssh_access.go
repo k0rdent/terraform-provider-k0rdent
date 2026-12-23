@@ -67,7 +67,7 @@ func unrecordedSSHAccessWarning(ctx context.Context, state tfsdk.State, plan tfs
 			"provider, so state has no record of the users its nodes were made with. The apply records the "+
 			"configured value and sends nothing, and the nodes keep whatever users they have.\n\nTo put "+
 			"these users on the nodes, replace the cluster: set `allow_replace = true`, run `terraform apply "+
-			"-replace` with its address, then remove `allow_replace`. That deletes it and creates it again.")
+			"-replace=<address>`, then remove `allow_replace`. That deletes it and creates it again.")
 }
 
 func clusterSSHAccessState(prior types.Set) types.Set {

@@ -159,7 +159,17 @@ func TestAccPlanKnown_SecurityGroupChangePlansOnlyWhatMoves(t *testing.T) {
 		ProtoV6ProviderFactories: protoV6,
 		CheckDestroy:             checkGone(securityGroupType, securityGroupPath),
 		Steps: []resource.TestStep{
-			{Config: three},
+			{
+				Config: three,
+				ConfigPlanChecks: resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{
+					known(securityGroupAddr, "owner_kind", knownvalue.Null()),
+					known(securityGroupAddr, "rule_count", knownvalue.Int64Exact(3)),
+				}},
+				Check: resource.ComposeAggregateTestCheckFunc(
+					resource.TestCheckNoResourceAttr(securityGroupAddr, "owner_kind"),
+					recordTestCheckResourceAttr(securityGroupAddr, "rule_count", "3"),
+				),
+			},
 			{
 				// A rename and one rule's port: the count stays known.
 				Config: renamedNewPort,
@@ -193,7 +203,13 @@ func TestAccPlanKnown_ClusterRenamePlansOnlyTheName(t *testing.T) {
 		ProtoV6ProviderFactories: protoV6,
 		CheckDestroy:             checkGone(clusterType, clusterPath),
 		Steps: []resource.TestStep{
-			{Config: clusterConfig(name, start)},
+			{
+				Config: clusterConfig(name, start),
+				ConfigPlanChecks: resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{
+					known(clusterAddr, "create_receipt_digest", knownvalue.Null()),
+				}},
+				Check: resource.TestCheckNoResourceAttr(clusterAddr, "create_receipt_digest"),
+			},
 			{
 				// An endpoint the platform hasn't given is planned unknown,
 				// so it can arrive late, and would move here too.
@@ -214,6 +230,37 @@ func TestAccPlanKnown_ClusterRenamePlansOnlyTheName(t *testing.T) {
 					unknownAfterApply(clusterAddr, "node_count"),
 					known(clusterAddr, "state", knownvalue.StringExact("active")),
 				),
+			},
+		},
+	})
+}
+
+func TestAccPlanKnown_StandaloneClusterRenamePlansOnlyTheName(t *testing.T) {
+	t.Parallel()
+	const name = "acc-known-standalone-cluster"
+	start := fmt.Sprintf(`
+resource %q "test" {
+  id           = %q
+  cluster_type = %q
+  display_name = "acceptance fake-standalone-control-plane"
+  node_pool = {
+    "control-plane" = { node_count = 1 }
+    "`+accWorkerPool+`"   = { node_count = 2 }
+  }
+}
+`, clusterType, name, clusterTypeRef)
+	accTest(t, resource.TestCase{
+		ProtoV6ProviderFactories: protoV6,
+		CheckDestroy:             checkGone(clusterType, clusterPath),
+		Steps: []resource.TestStep{
+			{Config: start},
+			{
+				Config: strings.Replace(start, "acceptance fake-standalone-control-plane", "renamed", 1),
+				ConfigPlanChecks: updates(clusterAddr,
+					expectOnly(clusterAddr, "display_name"),
+					known(clusterAddr, "cluster_ca_certificate", knownvalue.NotNull()),
+				),
+				Check: fromFake(clusterAddr, "cluster_ca_certificate", clusterPath, fakeCAOf),
 			},
 		},
 	})
@@ -401,7 +448,7 @@ func TestAccPlanKnown_WebhookSubscriptionPlansOnlyWhatMoves(t *testing.T) {
 				Config: rotated,
 				ConfigPlanChecks: updates(webhookAddr,
 					expectOnly(webhookAddr, "secret_wo_version", "secret_version", "is_active", "rotated_at",
-						"previous_secret_expires_at"),
+						"previous_secret_expires_at", "disabled_at"),
 					unknownAfterApply(webhookAddr, "secret_version"),
 				),
 				Check: recordTestCheckResourceAttr(webhookAddr, "secret_version", "2"),

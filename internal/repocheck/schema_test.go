@@ -88,7 +88,8 @@ func everyWaitingResourceHasTimeouts(except map[string]string) error {
 	}); err != nil {
 		return err
 	}
-	ep, ok := provider.New("test")().(fwprovider.ProviderWithEphemeralResources)
+	var instance fwprovider.Provider = provider.New("test")()
+	ep, ok := instance.(fwprovider.ProviderWithEphemeralResources)
 	if !ok {
 		return nil
 	}

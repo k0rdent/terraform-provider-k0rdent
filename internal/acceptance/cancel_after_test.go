@@ -54,12 +54,15 @@ func cancelAfterTimeout(t *testing.T, c *cliRun, name, config, settled string) {
 		t.Fatalf("the apply passed while the operation never settles:\n%s", out)
 	}
 	mustSay(t, "the timed-out apply", out, "which the platform then settles `failed`, or, from API v1.3.1, "+
-		"`active` with its old node counts after a scale it stopped before it changed the cluster")
+		"`active` with its old node counts after a scale stopped before any change. A partially joined "+
+		"scale-up settles `active` at the size that joined, and the next plan reads the node counts the platform retained")
 	mustSay(t, "the action", invokeByCLI(t, name), "Cancelled operation",
 		"is "+settled+", with nothing in flight",
 		"A cancelled create or upgrade leaves the cluster `failed`",
-		"so does a scale it can't confirm it stopped before it changed the cluster",
-		"a scale it stopped in time leaves the cluster `active` with its old node counts")
+		"A scale also settles `failed` if the platform can't confirm an active outcome",
+		"a scale stopped before any change leaves the cluster `active` with its old node counts",
+		"A partially joined scale-up removes the nodes that hadn't joined and leaves the cluster `active` at the size that had",
+		"The next plan reads the node counts the platform retained")
 	checkFakeStateNow(t, name, settled)
 }
 
@@ -130,11 +133,18 @@ func TestAccCluster_AfterACancelledScale(t *testing.T) {
 		t.Fatalf("the plan after the cancel was refused:\n%s", out)
 	}
 	mustSay(t, "the plan", out, "node_count = 1 -> 2", "0 to add, 1 to change, 0 to destroy")
+	var unchanged func(string)
+	if !realAPI {
+		unchanged = clusterWrites(t, clusterAPIPath(name))
+	}
 	out, ok = c.run("apply", "-auto-approve")
 	if ok {
 		t.Fatalf("the scale of a failed cluster passed:\n%s", out)
 	}
-	mustSay(t, "the apply", out, "409", "is not ACTIVE")
+	mustSay(t, "the apply", out, "Could not scale the cluster", "the cluster has not settled")
+	if unchanged != nil {
+		unchanged("scale after cancellation")
+	}
 
 	c.write(cancelledCluster(name, clusterTypeV2ID, stuck, 1))
 	out, _ = c.run("plan")
@@ -394,7 +404,7 @@ func TestAccCluster_ScaleCancelledFromOutsideTheApply(t *testing.T) {
 		t.Fatalf("the apply whose scale was cancelled passed:\n%s", out)
 	}
 	mustSay(t, "the apply", out, "The scale was cancelled", "with 1 node(s) in `gpu-workers` (requested 2)",
-		"Run a new plan to refresh the counts before retrying the scale.")
+		"The next plan shows any remaining change.")
 	if strings.Contains(out, "inconsistent result") {
 		t.Errorf("the apply left Terraform to report an inconsistent result:\n%s", out)
 	}

@@ -3,6 +3,7 @@ package provider
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -52,6 +53,7 @@ type scaleApply struct {
 	interruptAt string
 	stopAfter   int
 	interrupted bool
+	keptCreate  bool
 	commitLost  bool
 	skipped     bool
 	stops       bool
@@ -98,6 +100,9 @@ func (c scaleCase) applies(t *testing.T) []scaleApply {
 
 func (a *scaleApply) project(before, point scalePoint) bool {
 	switch {
+	case point.Action == "KeepInterruptedReplacement":
+		a.keptCreate = true
+		a.interrupt(before)
 	case point.Action == "Interrupt":
 		a.interrupt(before)
 	case point.Action == "Answer":
@@ -161,7 +166,7 @@ func TestGroupScaleModelReplay(t *testing.T) {
 		ran++
 		t.Run(c.Name, func(t *testing.T) {
 			if !slices.Contains(replayedScaleFamilies, c.Family) {
-				t.Skipf("the %s family is not replayed yet", c.Family)
+				t.Fatalf("no replay for the %s family", c.Family)
 			}
 			var actions []string
 			for _, p := range c.Trace {
@@ -176,22 +181,19 @@ func TestGroupScaleModelReplay(t *testing.T) {
 	}
 }
 
-// replayedScaleFamilies are the PoolScale families this replay drives: an
-// instance group scaled in place, refused or replaced, and a cluster scaled
-// in place or refused. The missing pool isn't: the fake has no cluster type
-// with a CPU pool and no GPU pool.
-var replayedScaleFamilies = []string{"group-add-and-grow", "group-drop-and-grow", "group-from-zero-refused",
+var replayedScaleFamilies = []string{"group-missing-pool", "group-add-and-grow", "group-drop-and-grow", "group-from-zero-refused",
 	"group-add-replacement", "group-mixed-replacement", "cluster-to-zero", "cluster-mixed-grow", "cluster-mixed-guard"}
 
 // scaleReplay drives one generated case against an instance group.
 type scaleReplay struct {
-	c          scaleCase
-	id         string
-	collection string
-	fake       *fakeserver.Fake
-	sender     *formalProxy
-	url        string
-	current    applied
+	c                      scaleCase
+	id                     string
+	collection             string
+	fake                   *fakeserver.Fake
+	sender                 *formalProxy
+	url                    string
+	current                applied
+	answeredReplacementUID string
 
 	mu          sync.Mutex
 	held        []formalRequest
@@ -204,6 +206,7 @@ type scaleReplay struct {
 	applying    bool
 	conflicted  bool
 	reads       int
+	heldRead    *formalReply
 	interrupted bool
 	err         error
 	calls       []string
@@ -233,6 +236,9 @@ func (r *scaleReplay) groupRun(t *testing.T, cpu, gpu int) *protocolRun {
 	}
 	if r.c.Trace[0].Scenario.Affected {
 		env[EnvVar("API_VERSION")] = "1.3.1-rc.4"
+	} else if r.collection == formalCollection {
+		// An unset version also guards growth. This scenario requires a known unaffected API.
+		env[EnvVar("API_VERSION")] = "1.4.0-dev.10"
 	}
 	p := &aiProvider{version: "test", lookupEnv: envMap(saEnv(env))}
 	values := map[string]tftypes.Value{
@@ -248,11 +254,20 @@ func (r *scaleReplay) groupRun(t *testing.T, cpu, gpu int) *protocolRun {
 	return newProtocolRunWithProvider(t, r.url, instanceGroupResourceSuffix, values, nil, p)
 }
 
+// The fake defines gpu-workers even at zero. Use a distinct ID when the
+// scenario requests a pool the cluster type does not define.
+func (r *scaleReplay) gpuPool() string {
+	if r.c.Family == "group-missing-pool" {
+		return "missing-gpu-workers"
+	}
+	return "gpu-workers"
+}
+
 func (r *scaleReplay) pools(t *testing.T, cpu, gpu int) tftypes.Value {
 	t.Helper()
 	sizes := map[string]attr.Value{"cpu-workers": types.Int64Value(int64(cpu))}
 	if gpu >= 0 {
-		sizes["gpu-workers"] = types.Int64Value(int64(gpu))
+		sizes[r.gpuPool()] = types.Int64Value(int64(gpu))
 	}
 	m := poolMap(t, sizes)
 	if r.collection == formalCollection {
@@ -269,7 +284,11 @@ func clusterPoolMap(t *testing.T, sizes map[string]attr.Value) types.Map {
 	t.Helper()
 	elems := map[string]attr.Value{}
 	for id, size := range sizes {
-		o, d := types.ObjectValue(clusterNodePoolObjectType().AttrTypes, map[string]attr.Value{nameNodeCount: size})
+		o, d := types.ObjectValue(clusterNodePoolObjectType().AttrTypes, map[string]attr.Value{
+			nameNodeCount: size,
+			"labels":      types.MapNull(types.StringType),
+			"taints":      types.ListNull(nodeTaintObjectType()),
+		})
 		if d.HasError() {
 			t.Fatal(d)
 		}
@@ -286,6 +305,7 @@ func (r *scaleReplay) run(t *testing.T) {
 	t.Helper()
 	r.seed(t)
 	s := r.c.Trace[0].Scenario
+	var keptUID string
 	for index, a := range r.c.applies(t) {
 		r.runApply(t, &a, r.groupRun(t, s.WantCPU, s.WantGPU))
 		if os.Getenv("FORMAL_SCALE_CALLS") != "" {
@@ -294,11 +314,15 @@ func (r *scaleReplay) run(t *testing.T) {
 		if err := r.check(t, a); err != nil {
 			t.Fatalf("apply %d: %v\ncalls: %s\ndiagnostics: %s", index+1, err, strings.Join(r.calls, "; "), protoDiagText(r.current.diags))
 		}
+		keptUID = r.followKeptReplacement(t, a, keptUID)
 		for _, step := range a.afterwards {
 			if err := r.platform(t.Context(), step); err != nil {
 				t.Fatalf("after apply %d, %s: %v", index+1, step.point.Action, err)
 			}
 		}
+	}
+	if keptUID != "" {
+		t.Fatalf("no subsequent apply finished the kept replacement UID %q", keptUID)
 	}
 	r.checkSettled(t)
 	if os.Getenv("FORMAL_SCALE_CALLS") != "" {
@@ -306,19 +330,39 @@ func (r *scaleReplay) run(t *testing.T) {
 	}
 }
 
+// followKeptReplacement checks the replacement UID an interrupted apply kept,
+// and that the apply finishing it resumed that same UID. It returns the UID
+// still waiting to be finished.
+func (r *scaleReplay) followKeptReplacement(t *testing.T, a scaleApply, keptUID string) string {
+	t.Helper()
+	if a.keptCreate {
+		keptUID = r.answeredReplacementUID
+		checkInterruptedReplacement(t, r.current, keptUID)
+	}
+	if keptUID != "" && a.end.Phase == "done" {
+		checkResumedReplacement(t, r.current, r.sender, keptUID)
+		return ""
+	}
+	return keptUID
+}
+
 // seed creates the group at the scenario's counts, and drops the GPU pool
 // from management when the scenario starts with it unmanaged.
 func (r *scaleReplay) seed(t *testing.T) {
 	t.Helper()
 	s := r.c.Trace[0].Scenario
-	run := r.groupRun(t, s.CPU, s.GPU)
+	gpu := s.GPU
+	if !s.Exists {
+		gpu = -1
+	}
+	run := r.groupRun(t, s.CPU, gpu)
 	null := tftypes.NewValue(run.obj, nil)
 	created := run.apply(t.Context(), null, run.plan(null, nil))
 	if errs := diagnosticErrors(created.diags); len(errs) != 0 || created.state.IsNull() {
 		t.Fatalf("seed instance group: %v", errs)
 	}
 	r.current = created
-	if !s.Managed {
+	if !s.Managed && s.Exists {
 		sparse := r.groupRun(t, s.CPU, -1)
 		dropped := sparse.apply(t.Context(), created.state, sparse.plan(created.state, created.private))
 		if errs := diagnosticErrors(dropped.diags); len(errs) != 0 {
@@ -347,7 +391,7 @@ func (r *scaleReplay) runApply(t *testing.T, a *scaleApply, run *protocolRun) {
 	r.mu.Lock()
 	r.apply, r.interrupt, r.writeIndex, r.pending = a, cancel, 0, slices.Clone(a.env)
 	r.wrote, r.reads, r.conflicted, r.interrupted, r.err, r.calls = false, 0, false, false, nil, nil
-	r.applying = false
+	r.applying, r.heldRead = false, nil
 	r.mu.Unlock()
 	defer func() {
 		r.mu.Lock()
@@ -469,7 +513,9 @@ func (r *scaleReplay) scripted(ctx context.Context, w http.ResponseWriter, call 
 		return
 	}
 	if !write {
-		r.reads++
+		if call.path == r.sender.path {
+			r.reads++
+		}
 		r.read(ctx, w, call)
 		return
 	}
@@ -507,7 +553,7 @@ func (r *scaleReplay) writeCall(ctx context.Context, w http.ResponseWriter, call
 	}
 	outcome := r.apply.writes[r.writeIndex]
 	r.writeIndex++
-	r.wrote, r.reads = true, 0
+	r.wrote, r.reads, r.heldRead = true, 0, nil
 	switch outcome {
 	case "hold":
 		r.held = append(r.held, call)
@@ -533,7 +579,15 @@ func (r *scaleReplay) writeCall(ctx context.Context, w http.ResponseWriter, call
 		w.WriteHeader(http.StatusGatewayTimeout)
 		return
 	}
-	writeReply(w, reply)
+	if call.method == http.MethodPost && reply.status == http.StatusCreated && r.apply.keptCreate {
+		var row formalRow
+		if err := json.Unmarshal(reply.body, &row); err != nil {
+			r.fail(w, err)
+			return
+		}
+		r.answeredReplacementUID = row.UID
+	}
+	r.err = errors.Join(r.err, writeReply(w, reply))
 }
 
 // resend serves a scale the provider sends again within one model step:
@@ -549,7 +603,7 @@ func (r *scaleReplay) resend(ctx context.Context, w http.ResponseWriter, call fo
 		return
 	}
 	r.conflicted = strings.HasSuffix(call.path, "/scale") && reply.status == http.StatusConflict
-	writeReply(w, reply)
+	r.err = errors.Join(r.err, writeReply(w, reply))
 }
 
 func (r *scaleReplay) forward(ctx context.Context, call formalRequest) (formalReply, error) {
@@ -561,29 +615,36 @@ func (r *scaleReplay) forward(ctx context.Context, call formalRequest) (formalRe
 	return reply, err
 }
 
-// read relays a read. While the model's FinishOperation is still due, the
-// group reads as updating, as on a platform slower than the fake, which
-// settles a scale after two reads of its own.
+// read repeats the fake's in-flight observation until FinishOperation.
+// A repeated observation leaves the execution, revision and pool counts
+// together and avoids advancing the fake before the model settles.
 func (r *scaleReplay) read(ctx context.Context, w http.ResponseWriter, call formalRequest) {
+	state, due := r.settleDue()
+	hold := call.path == r.sender.path && r.wrote && due && r.reads <= maxHeldReads
+	if hold && r.heldRead != nil {
+		r.noteStatus(r.heldRead.status)
+		r.err = errors.Join(r.err, writeReply(w, *r.heldRead))
+		return
+	}
 	reply, err := r.sender.send(ctx, call)
 	r.noteStatus(reply.status)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusBadGateway)
 		return
 	}
-	if state, due := r.settleDue(); r.wrote && due && r.reads <= maxHeldReads && reply.status == http.StatusOK {
-		var body map[string]json.RawMessage
-		if err = json.Unmarshal(reply.body, &body); err == nil {
-			body["state"] = json.RawMessage(`"` + state + `"`)
-			reply.body, err = json.Marshal(body)
-			reply.header.Set("Content-Length", fmt.Sprint(len(reply.body)))
-		}
-		if err != nil {
+	if hold && reply.status == http.StatusOK {
+		var body struct{ State string }
+		if err := json.Unmarshal(reply.body, &body); err != nil {
 			r.fail(w, err)
 			return
 		}
+		if body.State != state {
+			r.fail(w, fmt.Errorf("the fake reports %q before FinishOperation, the model expects %q", body.State, state))
+			return
+		}
+		r.heldRead = &reply
 	}
-	writeReply(w, reply)
+	r.err = errors.Join(r.err, writeReply(w, reply))
 }
 
 // settleDue reports the model's FinishOperation still due in this observe,
@@ -606,7 +667,7 @@ func (r *scaleReplay) relay(ctx context.Context, w http.ResponseWriter, call for
 		http.Error(w, err.Error(), http.StatusBadGateway)
 		return
 	}
-	writeReply(w, reply)
+	r.err = errors.Join(r.err, writeReply(w, reply))
 }
 
 func (r *scaleReplay) fail(w http.ResponseWriter, err error) {
@@ -675,7 +736,7 @@ func (r *scaleReplay) remoteOf(ctx context.Context) (string, error) {
 	if state == "updating" {
 		state = "scaling"
 	}
-	return fmt.Sprintf("%s %d/%d", state, row.count("cpu-workers"), row.count("gpu-workers")), nil
+	return fmt.Sprintf("%s %d/%d", state, row.count("cpu-workers"), row.count(r.gpuPool())), nil
 }
 
 func modelRemote(p scalePoint) string {
@@ -700,12 +761,16 @@ func (r *scaleReplay) awaitGroup(ctx context.Context, point scalePoint) error {
 	return fmt.Errorf("the fake stayed %q, the model wants %q", last, modelRemote(point))
 }
 
-func (r *scaleReplay) check(t *testing.T, a scaleApply) error {
-	t.Helper()
-	r.mu.Lock()
-	defer r.mu.Unlock()
+// interruptStops reports an interrupt that ends the apply with an error. An
+// interrupt that keeps the replacement create, loses the commit or comes
+// before the plan's first write leaves the apply without one.
+func (a scaleApply) interruptStops() bool {
+	return a.interrupted && !a.keptCreate && !a.commitLost && !a.skipped
+}
+
+func (r *scaleReplay) checkApply(a scaleApply) error {
 	errs := diagnosticErrors(r.current.diags)
-	stops := a.stops || (a.interrupted && !a.commitLost && !a.skipped)
+	stops := a.stops || a.interruptStops()
 	switch {
 	case r.err != nil:
 		return r.err
@@ -715,12 +780,24 @@ func (r *scaleReplay) check(t *testing.T, a scaleApply) error {
 		return fmt.Errorf("provider never reached the model's %s in %s", r.pending[0].point.Action, r.pending[0].phase)
 	case a.interruptAt != "" && !r.interrupted:
 		return fmt.Errorf("provider never reached the interruption in %s", a.interruptAt)
+	case !a.skipped && !r.c.Trace[0].Scenario.Exists && (len(errs) != 1 || !strings.Contains(errs[0], fmt.Sprintf("has no pool %q", r.gpuPool()))):
+		return fmt.Errorf("missing pool refusal expected, got %v", errs)
 	case stops && len(errs) == 0:
 		return fmt.Errorf("the model stops this apply, and the provider ended it without an error")
 	case !stops && len(errs) != 0:
 		return fmt.Errorf("the model ends %s, and the provider failed: %v", a.end.Phase, errs)
 	case r.admissions != a.remoteAt.Remote.Admissions:
 		return fmt.Errorf("the fake admitted %d writes, the model %d", r.admissions, a.remoteAt.Remote.Admissions)
+	}
+	return nil
+}
+
+func (r *scaleReplay) check(t *testing.T, a scaleApply) error {
+	t.Helper()
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if err := r.checkApply(a); err != nil {
+		return err
 	}
 	if a.end.Phase == "done" {
 		if err := r.checkProjection(t, a.end); err != nil {
@@ -749,7 +826,7 @@ func (r *scaleReplay) checkProjection(t *testing.T, end scalePoint) error {
 	if err := attrs[nameNodePool].As(&pools); err != nil {
 		return err
 	}
-	if _, managed := pools["gpu-workers"]; managed != end.Managed {
+	if _, managed := pools[r.gpuPool()]; managed != end.Managed {
 		return fmt.Errorf("state manages the GPU pool %v, the model %v", managed, end.Managed)
 	}
 	return nil

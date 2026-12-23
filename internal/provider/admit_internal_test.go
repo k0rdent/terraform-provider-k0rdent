@@ -3,7 +3,11 @@ package provider
 import (
 	"context"
 	"errors"
+	"go/ast"
+	"go/parser"
+	"go/token"
 	"net/http"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -59,6 +63,31 @@ func TestAwaitAdmittedReportsTheRefusalAtTimeout(t *testing.T) {
 	case stillRunning(err) || isWriteInFlight(err):
 		t.Errorf("a refused write reads as one that may still be running: %v", err)
 	}
+}
+
+func TestAdmitJudgeCommentDocumentsProvisionalFailure(t *testing.T) {
+	file, err := parser.ParseFile(token.NewFileSet(), "admit.go", nil, parser.ParseComments)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, decl := range file.Decls {
+		gen, ok := decl.(*ast.GenDecl)
+		if !ok || gen.Tok != token.TYPE {
+			continue
+		}
+		for _, spec := range gen.Specs {
+			named, ok := spec.(*ast.TypeSpec)
+			if !ok || named.Name.Name != "admitJudge" {
+				continue
+			}
+			comment := gen.Doc.Text()
+			if !strings.Contains(comment, "provisionalFailure") || !strings.Contains(comment, "other errors end the wait") {
+				t.Fatalf("admitJudge comment omits the provisionalFailure exception:\n%s", comment)
+			}
+			return
+		}
+	}
+	t.Fatal("admitJudge declaration not found")
 }
 
 // A provisional refusal that outlasts the timeout is reported the same way.

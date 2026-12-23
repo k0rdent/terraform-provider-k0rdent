@@ -76,7 +76,7 @@ func TestSDKWebhookRejectsAnUnusableSecretReply(t *testing.T) {
 	}
 }
 
-func TestSDKReadsAndMatchesWebhookSubscriptionSnapshots(t *testing.T) {
+func TestSDKReadsAndMatchesWebhookSubscriptions(t *testing.T) {
 	const oldID = "00000000-0000-4000-8000-000000000001"
 	const newID = "00000000-0000-4000-8000-000000000002"
 	const otherID = "00000000-0000-4000-8000-000000000003"
@@ -84,55 +84,35 @@ func TestSDKReadsAndMatchesWebhookSubscriptionSnapshots(t *testing.T) {
 	const oldRow = `{"id":"` + oldID + `","url":"` + endpoint + `","event_types":["io.k0rdent.workflow.cluster.create.v1"]}`
 	const newRow = `{"id":"` + newID + `","url":"` + endpoint + `","event_types":[]}`
 	const otherRow = `{"id":"` + otherID + `","url":"https://example.test/other"}`
-	bodies := []string{
-		`{"subscriptions":[` + oldRow + `]}`,
-		`{"subscriptions":[` + oldRow + `,{"url":"` + endpoint + `"},` + newRow + `,` + otherRow + `]}`,
-	}
+	body := `{"subscriptions":[` + oldRow + `,{"url":"` + endpoint + `"},` + newRow + `,` + otherRow + `]}`
 	client, err := sdk.New("https://example.test", k0rdent.WithTransport(transportFunc(func(req *http.Request) (*http.Response, error) {
-		if req.Method != http.MethodGet || len(bodies) == 0 {
+		if req.Method != http.MethodGet {
 			t.Fatalf("unexpected subscription read %s %s", req.Method, req.URL.Path)
 		}
-		body := bodies[0]
-		bodies = bodies[1:]
 		return sdkJSONReply(http.StatusOK, body), nil
 	})))
 	if err != nil {
 		t.Fatal(err)
 	}
-	before, err := client.ListWebhookSubscriptions(t.Context())
+	page, err := client.ListWebhookSubscriptions(t.Context())
 	if err != nil {
 		t.Fatal(err)
 	}
-	after, err := client.ListWebhookSubscriptions(t.Context())
-	if err != nil {
-		t.Fatal(err)
-	}
-	rows := after.Subscriptions.Identified()
+	rows := page.Subscriptions.Identified()
 	if len(rows) != 3 || rows[0].ID() != oldID || rows[1].ID() != newID || rows[2].ID() != otherID ||
-		len(after.Subscriptions) != 4 || after.Subscriptions[1].ID() != "" {
+		len(page.Subscriptions) != 4 || page.Subscriptions[1].ID() != "" {
 		t.Fatal("selecting identified rows changed the snapshot or its order")
 	}
 	old, found := rows.ByID(oldID)
 	if !found || old.EventTypeFilter() == nil || !slices.Equal(*old.EventTypeFilter(), []string{"io.k0rdent.workflow.cluster.create.v1"}) {
 		t.Fatal("lookup lost the explicit event filter")
 	}
-	created, found := after.Subscriptions.ByID(newID)
+	created, found := page.Subscriptions.ByID(newID)
 	if !found || created.EventTypeFilter() != nil || created.EventTypes == nil || rows[2].EventTypeFilter() != nil {
 		t.Fatal("an empty or omitted event filter should match every event")
 	}
-	if absent, found := after.Subscriptions.ByID(""); found || absent.ID() != "" {
+	if absent, found := page.Subscriptions.ByID(""); found || absent.ID() != "" {
 		t.Fatal("an unidentified row was returned as a match")
-	}
-	if id, found := after.Subscriptions.UniqueAdditionAtURL(before.Subscriptions, endpoint); !found || id != newID {
-		t.Fatalf("new subscription = %q, %v", id, found)
-	}
-	if _, found := after.Subscriptions.UniqueAdditionAtURL(nil, endpoint); found {
-		t.Fatal("an unreadable prior list cannot identify a new subscription")
-	}
-	ambiguous := slices.Clone(after.Subscriptions)
-	ambiguous[3].Url = new(endpoint)
-	if _, found := ambiguous.UniqueAdditionAtURL(before.Subscriptions, endpoint); found {
-		t.Fatal("two additions to one URL must stay ambiguous")
 	}
 }
 
@@ -273,4 +253,62 @@ func TestWebhookCreateKeepsTheRefusalForRecovery(t *testing.T) {
 		receipt.Value.SigningSecret != "" || receipt.RecoveryID != "" {
 		t.Fatalf("webhook refusal lost its answer or reported a successful receipt: %v, %v", response, err)
 	}
+}
+
+func TestLookupWebhookTwins(t *testing.T) {
+	const filtered = "https://hooks.example.test/filtered"
+	const allEvents = "https://hooks.example.test/all"
+	const ready = "io.k0rdent.cluster.ready.v1"
+	const deleted = "io.k0rdent.cluster.deleted.v1"
+	client := startSDKFake(t)
+	reader := webhook.FromClient(client.ClientInterface, behavior.RetryPolicy{})
+	filteredID := seedSDKWebhook(t, client, filtered, []string{ready, deleted})
+	allEventsID := seedSDKWebhook(t, client, allEvents, nil)
+
+	for _, tc := range []struct {
+		name, url, want string
+		events          []string
+	}{
+		{name: "same set in a different order", url: filtered, events: []string{deleted, ready, ready}, want: filteredID},
+		{name: "same URL with a different filter", url: filtered, events: []string{ready}},
+		{name: "same filter with a different URL", url: filtered + "/other", events: []string{ready, deleted}},
+		{name: "empty filter also matches the omitted filter", url: allEvents, events: []string{}, want: allEventsID},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := reader.ListWebhookSubscriptions(t.Context())
+			if err != nil {
+				t.Fatal(err)
+			}
+			snapshot := got.Value.Subscriptions
+			matches := snapshot.Matching(tc.url, tc.events)
+			if len(snapshot) != 2 {
+				t.Fatalf("the snapshot has %d rows, want both seeded subscriptions", len(snapshot))
+			}
+			if tc.want == "" {
+				if len(matches) != 0 {
+					t.Fatalf("found %d matches, want none", len(matches))
+				}
+				return
+			}
+			if len(matches) != 1 || matches[0].Id == nil || matches[0].Id.String() != tc.want {
+				t.Fatalf("matches = %+v, want the existing subscription %s", matches, tc.want)
+			}
+		})
+	}
+}
+
+func seedSDKWebhook(t *testing.T, client *k0rdent.ClientWithResponses, endpoint string, events []string) string {
+	t.Helper()
+	body := k0rdent.CreateWebhookSubscriptionJSONRequestBody{Url: endpoint}
+	if events != nil {
+		body.EventTypes = &events
+	}
+	resp, err := client.CreateWebhookSubscriptionWithResponse(t.Context(), body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resp.JSON201 == nil {
+		t.Fatalf("seed webhook answered HTTP %d", resp.StatusCode())
+	}
+	return resp.JSON201.Id.String()
 }

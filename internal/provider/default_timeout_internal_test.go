@@ -23,8 +23,8 @@ func TestEachOperationRunsUnderItsKindsDefaultTimeout(t *testing.T) {
 	const short, long = time.Hour, 4 * time.Hour
 	all := []string{"create", "resume", "delete"}
 	kinds := pendingKinds()
-	kinds["project"] = pendingKind{
-		build: func(m *Meta) resource.Resource { return &projectResource{meta: m} },
+	kinds["project"] = pendingKind{body: map[string]any{"id": "p1", "status": "active", "region": "test", "organizationId": "o1"},
+		build: func(m *Meta) resource.Resource { return withMeta(&projectResource{}, m) },
 		plan: func(*testing.T, resource.Resource) map[string]tftypes.Value {
 			return map[string]tftypes.Value{"id": str("p1"), "organization_id": str("o1"), "region": str("test")}
 		},
@@ -48,6 +48,9 @@ func TestEachOperationRunsUnderItsKindsDefaultTimeout(t *testing.T) {
 					active[name] = v
 				}
 				active["state"] = "active"
+				if active["uid"] == nil {
+					active["uid"] = "00000000-0000-4000-8000-00000000000d"
+				}
 				var deleted atomic.Bool
 				server := httptest.NewServer(withProjectHostingRegion(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 					switch {
@@ -60,6 +63,7 @@ func TestEachOperationRunsUnderItsKindsDefaultTimeout(t *testing.T) {
 						writeJSON(w, map[string]any{"error": map[string]any{"code": 404, "message": "not found"}})
 					case r.Method == http.MethodPost:
 						w.Header().Set("Content-Type", "application/json")
+						active["tags"] = postedTags(t, r)
 						w.WriteHeader(http.StatusCreated)
 						writeJSON(w, active)
 					default:
@@ -75,8 +79,18 @@ func TestEachOperationRunsUnderItsKindsDefaultTimeout(t *testing.T) {
 				r := k.build(&Meta{Client: client, Region: "test", Project: "test",
 					Wait: waitConfig{Timeout: short, Long: long, Interval: time.Microsecond}})
 
+				uid, ok := active["uid"].(string)
+				if !ok {
+					t.Fatal("expected a string resource UID")
+				}
 				start := time.Now()
-				diags := runOperation(t, r, k.plan(t, r), op)
+				values := k.plan(t, r)
+				if kind == "cluster" && op == "resume" {
+					// A read of nodePools [] stores an empty map in state.
+					values[nameNodePool] = tftypes.NewValue(tftypes.Map{ElementType: clusterPoolTFType()}, map[string]tftypes.Value{})
+					values[nameSecurityGroups] = stringList()
+				}
+				diags := runOperation(t, r, values, op, uid)
 				end := time.Now()
 				if diags.HasError() {
 					t.Fatalf("%s: %v", op, diags.Errors())
@@ -99,7 +113,7 @@ func TestEachOperationRunsUnderItsKindsDefaultTimeout(t *testing.T) {
 
 // runOperation runs op on r: a create from values, the resume of a create
 // state last read as `creating`, or a delete of values.
-func runOperation(t *testing.T, r resource.Resource, values map[string]tftypes.Value, op string) diag.Diagnostics {
+func runOperation(t *testing.T, r resource.Resource, values map[string]tftypes.Value, op, uid string) diag.Diagnostics {
 	t.Helper()
 	ctx := context.Background()
 	raw, s := testValue(t, r, values)
@@ -116,12 +130,13 @@ func runOperation(t *testing.T, r resource.Resource, values map[string]tftypes.V
 		planned, _ := testValue(t, r, with(values, map[string]tftypes.Value{
 			"state": tftypes.NewValue(tftypes.String, tftypes.UnknownValue)}))
 		resp := resource.UpdateResponse{State: tfsdk.State{Raw: raw, Schema: s.Schema}}
-		r.Update(ctx, resource.UpdateRequest{State: tfsdk.State{Raw: raw, Schema: s.Schema},
+		setHeldUID(t, &resp.Private, uid)
+		r.Update(ctx, resource.UpdateRequest{Private: resp.Private, State: tfsdk.State{Raw: raw, Schema: s.Schema},
 			Plan: tfsdk.Plan{Raw: planned, Schema: s.Schema}}, &resp)
 		return resp.Diagnostics
 	default:
 		resp := resource.DeleteResponse{State: tfsdk.State{Raw: raw, Schema: s.Schema}}
-		r.Delete(ctx, resource.DeleteRequest{State: tfsdk.State{Raw: raw, Schema: s.Schema}}, &resp)
+		r.Delete(ctx, heldDelete(t, resp.State, uid), &resp)
 		return resp.Diagnostics
 	}
 }

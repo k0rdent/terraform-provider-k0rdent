@@ -13,11 +13,8 @@ func heldObject(typeName, name, markers string) string {
 	return strings.Replace(taintedObject(typeName, name, markers), `create = "1s"`, `create = "5m"`, 1)
 }
 
-// A second configuration that names an id another state holds plans the same
-// create a tainted object does, and the provider can't tell them apart, so
-// the plan passes. Its warning has to say what applying really does there:
-// nothing is replaced, and the create fails with "already exists". The state
-// that holds the object is left alone.
+// A second configuration with the same ID and different inputs is allowed to
+// plan but cannot claim the other state's object.
 func TestAccCluster_SecondStateOverATakenIDIsWarnedAndFailsAtApply(t *testing.T) {
 	t.Parallel()
 	if runtime.GOOS == "windows" {
@@ -39,13 +36,13 @@ func TestAccCluster_SecondStateOverATakenIDIsWarnedAndFailsAtApply(t *testing.T)
 				}
 			})
 
-			other.write(heldObject(tc.typeName, tc.name, "held"))
+			other.write(heldObject(tc.typeName, tc.name, "different"))
 			out, ok := other.run("plan")
 			if !ok {
 				t.Fatalf("the second state's plan was refused:\n%s", out)
 			}
 			mustSay(t, "the second state's plan", out, "1 to add, 0 to change, 0 to destroy",
-				"applying this plan replaces it if this state holds it",
+				"Replacement can destroy the held object",
 				"If this state doesn't hold it", `the create fails with "already exists" and nothing is deleted`)
 
 			out, ok = other.run("apply", "-auto-approve")

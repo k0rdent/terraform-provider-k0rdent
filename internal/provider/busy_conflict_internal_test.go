@@ -40,6 +40,8 @@ type busyFake struct {
 	reason map[string]string
 	// writes counts the writes each path was sent.
 	writes map[string]int
+	// Record writes and missing reads so a retry can be checked against the preceding 404.
+	events []string
 	// created holds what an accepted create made, by its own path.
 	created map[string]map[string]any
 }
@@ -68,6 +70,7 @@ func (f *busyFake) handle(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	f.events = append(f.events, r.Method+" "+path)
 	f.writes[path]++
 	if f.refusals[path] > 0 {
 		f.refusals[path]--
@@ -88,7 +91,7 @@ func (f *busyFake) handle(w http.ResponseWriter, r *http.Request) {
 	switch {
 	case strings.HasSuffix(path, "/peerings") || strings.HasSuffix(path, "/subnets") ||
 		strings.HasSuffix(path, "/security-groups"):
-		made := map[string]any{"state": "active"}
+		made := map[string]any{"state": "active", "uid": "00000000-0000-4000-8000-0000000000dd"}
 		for k, v := range body {
 			made[k] = v
 		}
@@ -114,8 +117,13 @@ func (f *busyFake) read(w http.ResponseWriter, path string) {
 		f.answer(w, http.StatusOK, made)
 		return
 	}
+	if path == nearVPC && f.refusals[path] > 0 && f.extra[path]["uid"] == identityHeld && f.writes[path] == 0 {
+		f.answer(w, http.StatusOK, f.body(path, "active"))
+		return
+	}
 	states := f.reads[path]
 	if len(states) == 0 || states[0] == gone {
+		f.events = append(f.events, "404 "+path)
 		f.answer(w, http.StatusNotFound, map[string]any{"error": map[string]any{
 			"code": 404, "status": "NOT_FOUND", "message": "not found",
 			"details": []any{map[string]any{"reason": "NOT_FOUND"}},
@@ -172,7 +180,7 @@ func createPeering(t *testing.T, f *busyFake, remote string, timeout time.Durati
 
 func createPeeringWithMeta(t *testing.T, remote string, meta *Meta) resource.CreateResponse {
 	t.Helper()
-	r := &vpcPeeringResource{meta: meta}
+	r := withMeta(&vpcPeeringResource{}, meta)
 	raw, s := testValue(t, r, map[string]tftypes.Value{
 		"id": str("p1"), "vpc": str("near"), "region": str("test"), "project": str("test"),
 		"remote_vpc": str(remote),
@@ -240,9 +248,9 @@ func TestABindingRefusedJustBeforeTheVPCSettledIsSentAgain(t *testing.T) {
 	f := newBusyFake(t)
 	f.refusals[nearVPC] = 1
 	f.reads[nearVPC] = []string{"active"}
-	f.extra[nearVPC] = map[string]any{"securityGroups": []any{"g1"}}
+	f.extra[nearVPC] = map[string]any{"securityGroups": []any{"g1"}, "uid": "00000000-0000-4000-8000-0000000000aa"}
 
-	diags := attachToNear(t, &vpcSecurityGroupsResource{meta: testClusterMeta(t, f.serve().URL, time.Minute)})
+	diags := attachToNear(t, withMeta(&vpcSecurityGroupsResource{}, testClusterMeta(t, f.serve().URL, time.Minute)))
 	if diags.HasError() {
 		t.Fatalf("the binding failed on a refusal its VPC had already moved past: %v", diags.Errors())
 	}
@@ -327,13 +335,11 @@ func assertConflictReported(t *testing.T, diags diag.Diagnostics) {
 func TestABindingRefusedWhileTheVPCIsUpdatingIsSentAgain(t *testing.T) {
 	f := newBusyFake(t)
 	f.refusals[nearVPC] = 1
-	// The first read is the destroy's own, comparing the binding with state
-	// before it clears anything. The VPC is still rendering for that one and
-	// for the read after the refusal.
+	// The VPC is rendering when the first write is refused.
 	f.reads[nearVPC] = []string{"updating", "updating", "active"}
-	f.extra[nearVPC] = map[string]any{"securityGroups": []any{"g1"}}
+	f.extra[nearVPC] = map[string]any{"securityGroups": []any{"g1"}, "uid": "00000000-0000-4000-8000-0000000000aa"}
 
-	diags := attachToNear(t, &vpcSecurityGroupsResource{meta: testClusterMeta(t, f.serve().URL, time.Minute)})
+	diags := attachToNear(t, withMeta(&vpcSecurityGroupsResource{}, testClusterMeta(t, f.serve().URL, time.Minute)))
 	if diags.HasError() {
 		t.Fatalf("the binding failed on a refusal that waiting clears: %v", diags.Errors())
 	}
@@ -344,11 +350,38 @@ func TestABindingRefusedWhileTheVPCIsUpdatingIsSentAgain(t *testing.T) {
 
 // createSubnet is refused while its AddressPool isn't active.
 func TestASubnetRefusedWhileItsAddressPoolIsCreatingIsSentAgain(t *testing.T) {
+	for _, ref := range []string{poolPath, strings.Replace(poolPath, "/networking/", "/compute/", 1)} {
+		t.Run(ref, func(t *testing.T) {
+			f := newBusyFake(t)
+			f.refusals[subnets] = 1
+			f.reads[poolPath] = []string{"creating", "active"}
+
+			r := withMeta(&subnetResource{}, testClusterMeta(t, f.serve().URL, time.Minute))
+			raw, s := testValue(t, r, map[string]tftypes.Value{
+				"id": str("s1"), "network": str("n1"), "region": str("test"), "project": str("test"),
+				"address_pool":  str(ref),
+				"prefix_length": tftypes.NewValue(tftypes.Number, 24),
+			})
+			resp := resource.CreateResponse{State: tfsdk.State{Raw: tftypes.NewValue(raw.Type(), nil), Schema: s.Schema}}
+			r.Create(context.Background(), resource.CreateRequest{Plan: tfsdk.Plan{Raw: raw, Schema: s.Schema}}, &resp)
+			if resp.Diagnostics.HasError() {
+				t.Fatalf("the subnet failed on a refusal that waiting clears: %v", resp.Diagnostics.Errors())
+			}
+			if got := f.sent(subnets); got != 2 {
+				t.Errorf("the create was sent %d times, want 2", got)
+			}
+		})
+	}
+}
+
+func TestASubnetConflictDoesNotInventTheLookupToken(t *testing.T) {
 	f := newBusyFake(t)
 	f.refusals[subnets] = 1
-	f.reads[poolPath] = []string{"creating", "active"}
+	f.reason[subnets] = "CONFLICT_DUPLICATE"
+	f.reads[subnets+"/s1"] = []string{"active"}
+	f.extra[subnets+"/s1"] = map[string]any{"uid": "00000000-0000-4000-8000-000000000001"}
 
-	r := &subnetResource{meta: testClusterMeta(t, f.serve().URL, time.Minute)}
+	r := withMeta(&subnetResource{}, testClusterMeta(t, f.serve().URL, time.Minute))
 	raw, s := testValue(t, r, map[string]tftypes.Value{
 		"id": str("s1"), "network": str("n1"), "region": str("test"), "project": str("test"),
 		"address_pool":  str(poolPath),
@@ -356,11 +389,9 @@ func TestASubnetRefusedWhileItsAddressPoolIsCreatingIsSentAgain(t *testing.T) {
 	})
 	resp := resource.CreateResponse{State: tfsdk.State{Raw: tftypes.NewValue(raw.Type(), nil), Schema: s.Schema}}
 	r.Create(context.Background(), resource.CreateRequest{Plan: tfsdk.Plan{Raw: raw, Schema: s.Schema}}, &resp)
-	if resp.Diagnostics.HasError() {
-		t.Fatalf("the subnet failed on a refusal that waiting clears: %v", resp.Diagnostics.Errors())
-	}
-	if got := f.sent(subnets); got != 2 {
-		t.Errorf("the create was sent %d times, want 2", got)
+	assertRefusedWithImport(t, resp.Diagnostics, "terraform import <address> test/test/n1/s1")
+	if !resp.State.Raw.IsNull() {
+		t.Errorf("state was written for a subnet without this create's token: %v", resp.State.Raw)
 	}
 }
 
@@ -369,16 +400,17 @@ func TestASubnetRefusedWhileItsAddressPoolIsCreatingIsSentAgain(t *testing.T) {
 func TestASecurityGroupUpdateRefusedWhileItIsUpdatingIsSentAgain(t *testing.T) {
 	f := newBusyFake(t)
 	f.refusals[groupPath] = 1
-	f.reads[groupPath] = []string{"updating", "active"}
-	f.extra[groupPath] = map[string]any{"rules": map[string]any{"ingress": []any{}, "egress": []any{}}, "ownerKind": "tenant"}
+	f.reads[groupPath] = []string{"active", "active", "updating", "active"}
+	f.extra[groupPath] = map[string]any{"uid": identityHeld, "rules": map[string]any{"ingress": []any{}, "egress": []any{}}, "ownerKind": "tenant"}
 
-	r := &securityGroupResource{meta: testClusterMeta(t, f.serve().URL, time.Minute)}
+	r := withMeta(&securityGroupResource{}, testClusterMeta(t, f.serve().URL, time.Minute))
 	base := map[string]tftypes.Value{"id": str("g1"), "region": str("test"), "project": str("test")}
 	stateRaw, s := testValue(t, r, base)
 	// A change to send: an update that changes nothing sends nothing.
 	planRaw, _ := testValue(t, r, with(base, map[string]tftypes.Value{"display_name": str("renamed")}))
 	resp := resource.UpdateResponse{State: tfsdk.State{Raw: stateRaw, Schema: s.Schema}}
-	r.Update(context.Background(), resource.UpdateRequest{
+	setHeldUID(t, &resp.Private, identityHeld)
+	r.Update(context.Background(), resource.UpdateRequest{Private: resp.Private,
 		State: tfsdk.State{Raw: stateRaw, Schema: s.Schema},
 		Plan:  tfsdk.Plan{Raw: planRaw, Schema: s.Schema},
 	}, &resp)
@@ -639,18 +671,16 @@ func TestABusyRetryNeedsAWaitingDecision(t *testing.T) {
 func TestABindingDestroyWhileTheVPCIsUpdatingIsSentAgain(t *testing.T) {
 	f := newBusyFake(t)
 	f.refusals[nearVPC] = 1
-	// The first read is the destroy's own, comparing the binding with state
-	// before it clears anything. The VPC is still rendering for that one and
-	// for the read after the refusal.
+	// The VPC is rendering when the first write is refused.
 	f.reads[nearVPC] = []string{"updating", "updating", "active"}
-	f.extra[nearVPC] = map[string]any{"securityGroups": []any{"g1"}}
+	f.extra[nearVPC] = map[string]any{"securityGroups": []any{"g1"}, "uid": identityHeld}
 
-	r := &vpcSecurityGroupsResource{meta: testClusterMeta(t, f.serve().URL, time.Minute)}
+	r := withMeta(&vpcSecurityGroupsResource{}, testClusterMeta(t, f.serve().URL, time.Minute))
 	raw, s := testValue(t, r, map[string]tftypes.Value{
 		"vpc": str("near"), "region": str("test"), "project": str("test"),
 	})
 	resp := resource.DeleteResponse{State: tfsdk.State{Raw: raw, Schema: s.Schema}}
-	r.Delete(context.Background(), resource.DeleteRequest{State: tfsdk.State{Raw: raw, Schema: s.Schema}}, &resp)
+	r.Delete(context.Background(), heldDelete(t, resp.State, identityHeld), &resp)
 	if resp.Diagnostics.HasError() {
 		t.Fatalf("the destroy failed on a refusal that waiting clears: %v", resp.Diagnostics.Errors())
 	}
@@ -669,15 +699,37 @@ func TestASecurityGroupCreateWaitsForTheOldOneToFinishDeleting(t *testing.T) {
 	f.reads[groupPath] = []string{"deleting", "deleting", "deleting", gone}
 	f.extra[groupPath] = map[string]any{"rules": map[string]any{"ingress": []any{}, "egress": []any{}}}
 
-	r := &securityGroupResource{meta: testClusterMeta(t, f.serve().URL, time.Minute)}
+	r := withMeta(&securityGroupResource{}, testClusterMeta(t, f.serve().URL, time.Minute))
 	raw, s := testValue(t, r, map[string]tftypes.Value{"id": str("g1"), "region": str("test"), "project": str("test")})
 	resp := resource.CreateResponse{State: tfsdk.State{Raw: tftypes.NewValue(raw.Type(), nil), Schema: s.Schema}}
 	r.Create(context.Background(), resource.CreateRequest{Plan: tfsdk.Plan{Raw: raw, Schema: s.Schema}}, &resp)
 	if resp.Diagnostics.HasError() {
 		t.Fatalf("the create failed on a refusal that waiting clears: %v", resp.Diagnostics.Errors())
 	}
-	if got := f.sent(groupsPath); got != 2 {
-		t.Errorf("the create was sent %d times, want 2", got)
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	missing := "404 " + groupPath
+	write := "POST " + groupsPath
+	n := len(f.events)
+	if n < 3 || f.events[0] != write || f.events[n-1] != write || slices.ContainsFunc(f.events[1:n-1], func(event string) bool { return event != missing }) {
+		t.Errorf("want two creates separated by missing reads, got %v", f.events)
+	}
+}
+
+func TestASecurityGroupCreateStopsIfTheDeletingGroupBecomesActive(t *testing.T) {
+	f := newBusyFake(t)
+	f.refusals[groupsPath] = 1
+	f.reason[groupsPath] = "CONFLICT_DUPLICATE"
+	f.reads[groupPath] = []string{"deleting", "deleting", "active"}
+	f.extra[groupPath] = map[string]any{"rules": map[string]any{"ingress": []any{}, "egress": []any{}}}
+
+	r := withMeta(&securityGroupResource{}, testClusterMeta(t, f.serve().URL, time.Minute))
+	raw, s := testValue(t, r, map[string]tftypes.Value{"id": str("g1"), "region": str("test"), "project": str("test")})
+	resp := resource.CreateResponse{State: tfsdk.State{Raw: tftypes.NewValue(raw.Type(), nil), Schema: s.Schema}}
+	r.Create(context.Background(), resource.CreateRequest{Plan: tfsdk.Plan{Raw: raw, Schema: s.Schema}}, &resp)
+	assertRefusedWithImport(t, resp.Diagnostics, "terraform import <address> test/test/g1")
+	if got := f.sent(groupsPath); got != 1 {
+		t.Errorf("sent %d creates for an occupied name, want 1", got)
 	}
 }
 
@@ -690,7 +742,7 @@ func TestASecurityGroupCreateOnALiveDuplicateIsRefused(t *testing.T) {
 	f.reads[groupPath] = []string{"active"}
 	f.extra[groupPath] = map[string]any{"rules": map[string]any{"ingress": []any{}, "egress": []any{}}}
 
-	r := &securityGroupResource{meta: testClusterMeta(t, f.serve().URL, time.Minute)}
+	r := withMeta(&securityGroupResource{}, testClusterMeta(t, f.serve().URL, time.Minute))
 	raw, s := testValue(t, r, map[string]tftypes.Value{"id": str("g1"), "region": str("test"), "project": str("test")})
 	resp := resource.CreateResponse{State: tfsdk.State{Raw: tftypes.NewValue(raw.Type(), nil), Schema: s.Schema}}
 	r.Create(context.Background(), resource.CreateRequest{Plan: tfsdk.Plan{Raw: raw, Schema: s.Schema}}, &resp)

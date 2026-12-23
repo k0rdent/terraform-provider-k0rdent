@@ -5,6 +5,7 @@ import (
 	"go/ast"
 	"go/parser"
 	"go/token"
+	"strconv"
 	"strings"
 )
 
@@ -21,7 +22,8 @@ type declaration struct {
 	text                 strings.Builder
 	model                bool
 	names                []string
-	lines, depth         int
+	symbols              []namedBody
+	lines, depth, start  int
 }
 
 func parseSource(name string, raw []byte) ([]*declaration, int, error) {
@@ -36,6 +38,7 @@ func parseSource(name string, raw []byte) ([]*declaration, int, error) {
 		identities[set.PositionFor(decl.Pos(), false).Offset] = rewriteDeclarationIdentity(decl)
 	}
 	decls, comments := splitDeclarations(raw, code, text, identities)
+	attachSymbols(set, file, raw, decls)
 	return decls, comments, nil
 }
 
@@ -69,16 +72,116 @@ func rewriteDeclarationIdentity(decl ast.Decl) string {
 	}
 }
 
+type namedBody struct {
+	name, identity string
+	receiver       string
+	signature      []byte
+	body           []byte
+	literals       [][]byte
+}
+
+func attachSymbols(set *token.FileSet, file *ast.File, raw []byte, decls []*declaration) {
+	byLine := make(map[int]*declaration, len(decls))
+	for _, decl := range decls {
+		byLine[decl.start] = decl
+	}
+	anonymous := map[string]int{}
+	for _, node := range file.Decls {
+		if decl := byLine[set.PositionFor(node.Pos(), false).Line]; decl != nil {
+			tokenFile := set.File(node.Pos())
+			for _, symbol := range topLevelSymbols(tokenFile, raw, node) {
+				if symbol.name == "_" || symbol.name == "init" {
+					anonymous[symbol.name]++
+					symbol.identity = tokenFile.Name() + ":" + symbol.name + "#" + strconv.Itoa(anonymous[symbol.name])
+				}
+				decl.symbols = append(decl.symbols, symbol)
+			}
+		}
+	}
+}
+
+func topLevelSymbols(file *token.File, raw []byte, node ast.Decl) []namedBody {
+	var names []namedBody
+	switch decl := node.(type) {
+	case *ast.FuncDecl:
+		name := functionSymbol(decl)
+		if name == "" {
+			break
+		}
+		symbol := namedBody{name: name, identity: name}
+		if decl.Body != nil {
+			symbol.signature = raw[file.Offset(decl.Pos()):file.Offset(decl.Body.Pos())]
+			symbol.body = raw[file.Offset(decl.Body.Pos()):file.Offset(decl.Body.End())]
+			symbol.literals = literalBodies(file, raw, decl.Body)
+			if decl.Recv != nil && len(decl.Recv.List[0].Names) != 0 {
+				symbol.receiver = decl.Recv.List[0].Names[0].Name
+			}
+		}
+		return []namedBody{symbol}
+	case *ast.GenDecl:
+		for _, node := range decl.Specs {
+			switch spec := node.(type) {
+			case *ast.TypeSpec:
+				body := raw[file.Offset(spec.Name.End()):file.Offset(spec.End())]
+				names = append(names, namedBody{name: spec.Name.Name, identity: spec.Name.Name, body: body})
+			case *ast.ValueSpec:
+				names = append(names, valueSymbols(file, raw, spec)...)
+			}
+		}
+	}
+	return names
+}
+
+func valueSymbols(file *token.File, raw []byte, spec *ast.ValueSpec) []namedBody {
+	names := make([]namedBody, len(spec.Names))
+	for i, name := range spec.Names {
+		names[i] = namedBody{name: name.Name, identity: name.Name}
+	}
+	if len(names) > 1 && len(names) == len(spec.Values) {
+		for i, value := range spec.Values {
+			names[i].body = raw[file.Offset(value.Pos()):file.Offset(value.End())]
+			names[i].literals = literalBodies(file, raw, value)
+		}
+		return names
+	}
+	// A common type or multi-result expression contributes its body once.
+	names[0].body = raw[file.Offset(spec.Names[len(names)-1].End()):file.Offset(spec.End())]
+	names[0].literals = literalBodies(file, raw, spec)
+	return names
+}
+
+func literalBodies(file *token.File, raw []byte, node ast.Node) [][]byte {
+	var bodies [][]byte
+	for child := range ast.Preorder(node) {
+		if literal, ok := child.(*ast.FuncLit); ok {
+			bodies = append(bodies, raw[file.Offset(literal.Body.Pos()):file.Offset(literal.Body.End())])
+		}
+	}
+	return bodies
+}
+
+func functionSymbol(decl *ast.FuncDecl) string {
+	if decl.Recv == nil {
+		return decl.Name.Name
+	}
+	if len(decl.Recv.List) == 1 {
+		if recv := receiverTypeName(decl.Recv.List[0].Type); recv != "" {
+			return recv + "." + decl.Name.Name
+		}
+	}
+	return ""
+}
+
 func receiverTypeName(expr ast.Expr) string {
-	switch expr := ast.Unparen(expr).(type) {
+	switch receiver := ast.Unparen(expr).(type) {
 	case *ast.Ident:
-		return expr.Name
+		return receiver.Name
 	case *ast.StarExpr:
-		return receiverTypeName(expr.X)
+		return receiverTypeName(receiver.X)
 	case *ast.IndexExpr:
-		return receiverTypeName(expr.X)
+		return receiverTypeName(receiver.X)
 	case *ast.IndexListExpr:
-		return receiverTypeName(expr.X)
+		return receiverTypeName(receiver.X)
 	default:
 		return ""
 	}
@@ -133,12 +236,14 @@ func splitDeclarations(raw, code, text []byte, identities map[int]string) ([]*de
 	var decls []*declaration
 	var current *declaration
 	comments, offset := 0, 0
+	lineNumber := 0
 	for line := range strings.SplitSeq(string(code), "\n") {
+		lineNumber++
 		n := len(line)
 		if strings.TrimSpace(line) != "" {
 			lexical := string(text[:n])
 			if kind := newDeclaration(current, lexical); kind != "" {
-				current = &declaration{kind: kind, identity: identities[offset]}
+				current = &declaration{kind: kind, identity: identities[offset], start: lineNumber}
 				decls = append(decls, current)
 			}
 			current.addLine(line, lexical)

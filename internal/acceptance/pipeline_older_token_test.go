@@ -1,23 +1,21 @@
 package acceptance
 
 import (
-	"context"
 	"fmt"
 	"net/http"
 	"testing"
-	"time"
 )
 
 func TestAccPipeline_TokenToAnOlderCluster(t *testing.T) {
 	t.Parallel()
 	p := newPipelineRun(t, "older-token", false)
 	defer p.verifyBackend()
-	uid := p.create(true)
+	// The older token must be the one state actually holds. An external
+	// tag replacement would invalidate both the token and the receipt.
 	old := pipelineRandomHex(t, 32)
-	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
-	p.api(ctx, http.MethodPatch, p.path, map[string]map[string]string{"tags": {createTokenKey: old}},
-		http.StatusOK, http.StatusAccepted)
-	cancel()
+	p.addEnv("TF_VAR_create_token", old)
+	uid := p.create(true)
+	p.addEnv("TF_VAR_create_token", p.token)
 	if got := p.observe().Tags[createTokenKey]; got != old {
 		t.Fatalf("the fixture token = %q, want the older token", got)
 	}
@@ -32,7 +30,7 @@ func TestAccPipeline_TokenToAnOlderCluster(t *testing.T) {
 			patches = append(patches, write)
 		}
 	}
-	if len(patches) != 1 || patches[0].status != http.StatusOK && patches[0].status != http.StatusAccepted {
+	if len(patches) != 1 || patches[0].path != p.path || patches[0].status != http.StatusOK && patches[0].status != http.StatusAccepted {
 		t.Fatalf("retag PATCH answers = %+v, want one accepted answer", patches)
 	}
 	row := p.observe()

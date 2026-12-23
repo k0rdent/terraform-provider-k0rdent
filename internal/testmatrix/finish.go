@@ -22,6 +22,7 @@ type fact struct {
 	Object    string            `json:"object"`
 	Import    bool              `json:"import,omitempty"`
 	Read      bool              `json:"read,omitempty"`
+	Applied   bool              `json:"applied,omitempty"`
 	Config    map[string]string `json:"config,omitempty"`
 	Prior     bool              `json:"prior,omitempty"`
 	Imported  []string          `json:"imported,omitempty"`
@@ -33,12 +34,12 @@ type fact struct {
 func factsDir(file string) string { return file + ".facts" }
 
 type touch struct {
-	started        int64
-	dir            string
-	imported, read bool
-	configs        []map[string]string
-	plans          []fact
-	afterImport    bool
+	started                 int64
+	dir                     string
+	imported, read, applied bool
+	configs                 []map[string]string
+	plans                   []fact
+	afterImport             bool
 }
 
 func Finish(file string, complete bool) error {
@@ -106,6 +107,9 @@ func (t *touch) add(f fact) {
 		if f.Prior {
 			t.plans = append(t.plans, f)
 		}
+		if f.Applied {
+			t.applied = true
+		}
 	}
 }
 
@@ -117,7 +121,7 @@ func credits(byInstance map[string]*touch) []credit {
 	touches := slices.SortedFunc(maps.Values(byInstance), func(a, b *touch) int { return cmp.Compare(a.started, b.started) })
 	for _, t := range touches {
 		earlier := history[t.dir]
-		t.afterImport = t.imported || earlier.lastAfterImport && !t.read
+		t.afterImport = !t.applied && (t.imported || earlier.lastAfterImport && !t.read)
 		out = append(out, t.credits(earlier.configs)...)
 		history[t.dir] = earlier.followedBy(t)
 	}

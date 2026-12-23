@@ -5,7 +5,8 @@ subcategory: ""
 description: |-
   One ClusterType, including its node pools.
   The catalog list omits node pools. This data source gives the pool IDs, purposes and allowed node counts. Use the IDs as keys in the cluster's node_pool map.
-  It reads the ClusterType at its latest available version, the one a cluster created from self_link binds. Without an available version, the provider reads the latest version. status shows whether it's draft or deprecated. You can't create a cluster from that version's self_link. Platform API 1.3 reads every ClusterType at its latest version, whatever its status.
+  The provider reads the latest available version. If API 1.3 returns a newer draft or deprecated version, the provider checks the version history. When no version is available, the data source shows the latest version for inspection only.
+  The self_link points to the ClusterType. A cluster created from that link uses the latest available version at creation time. To select a specific version, use the version link from k0rdent_cluster_type_version.
 ---
 
 # k0rdent_cluster_type (Data Source)
@@ -14,7 +15,9 @@ One ClusterType, including its node pools.
 
 The catalog list omits node pools. This data source gives the pool IDs, purposes and allowed node counts. Use the IDs as keys in the cluster's `node_pool` map.
 
-It reads the ClusterType at its latest `available` version, the one a cluster created from `self_link` binds. Without an `available` version, the provider reads the latest version. `status` shows whether it's `draft` or `deprecated`. You can't create a cluster from that version's `self_link`. Platform API 1.3 reads every ClusterType at its latest version, whatever its status.
+The provider reads the latest `available` version. If API 1.3 returns a newer draft or deprecated version, the provider checks the version history. When no version is available, the data source shows the latest version for inspection only.
+
+The `self_link` points to the ClusterType. A cluster created from that link uses the latest available version at creation time. To select a specific version, use the version link from `k0rdent_cluster_type_version`.
 
 ## Example Usage
 
@@ -23,10 +26,14 @@ data "k0rdent_cluster_type" "gpu" {
   id = "gpu-training"
 }
 
-# Pass self_link to a cluster to bind it to this type.
-output "kubernetes_version" {
-  description = "Kubernetes version of the current cluster type."
-  value       = data.k0rdent_cluster_type.gpu.kubernetes_version
+output "cluster_settings" {
+  description = "Kubernetes settings from the current catalog entry."
+  value = {
+    kubernetes_version       = data.k0rdent_cluster_type.gpu.kubernetes_version
+    control_plane_type       = data.k0rdent_cluster_type.gpu.control_plane_type
+    k0s_network_provider     = data.k0rdent_cluster_type.gpu.k0s_network_provider
+    network_operator_profile = data.k0rdent_cluster_type.gpu.network_operator_profile
+  }
 }
 ```
 
@@ -43,9 +50,12 @@ output "kubernetes_version" {
 
 ### Read-Only
 
+- `control_plane_type` (String) Control plane topology. `hcp` runs in a management cluster and `standalone` uses dedicated nodes in the workload cluster. Null when omitted.
 - `description` (String) Free-form text describing it, for people to read, when one was set.
 - `display_name` (String) Human-readable name, for display only.
-- `kubernetes_version` (String) The k0s version of the version read, as `vX.Y.Z` or `vX.Y.Z+k0s.N`, which a cluster created from `self_link` is provisioned with. Null for a ClusterType that is not Kubernetes-flavoured. There is no catalogue of supported versions, this is the version this type gives you.
+- `k0s_network_provider` (String) Network provider (CNI) configured for k0s. Null when omitted.
+- `kubernetes_version` (String) The k0s version specified by the version read, as `vX.Y.Z` or `vX.Y.Z+k0s.N`. Null for a ClusterType that does not use Kubernetes.
+- `network_operator_profile` (String) Network operator profile for this version. Null when the version specifies no profile.
 - `node_pools` (Attributes List) Node pools defined at the version read. Sorted by `id`. (see [below for nested schema](#nestedatt--node_pools))
 - `self_link` (String) Reference to this ClusterType, for a cluster's `cluster_type`. Head-scoped: a cluster created from it binds the latest `available` version at create time. While the ClusterType has no `available` version, a create from it is refused.
 - `status` (String) Lifecycle status of the version read: `available`, or `draft` or `deprecated` for a ClusterType with no `available` version, which a cluster can't be created from.
@@ -58,11 +68,22 @@ Read-Only:
 
 - `display_name` (String) Optional display name.
 - `id` (String) Pool slug. This is the key a cluster's or instance group's `node_pool` map uses.
+- `labels` (Map of String) Kubernetes labels defined for this pool in the ClusterType version. Null if none are defined.
 - `machine_type` (String) Reference to the MachineType backing this pool. **Known gap.** A name only. A tenant can't read what hardware or image it is. The [hardcoded values](../guides/hardcoded-values.md) guide names the side that has to change.
 - `node_count_default` (Number) Count used when a cluster does not override this pool. Null means a cluster must supply one.
 - `node_count_max` (Number) Highest count this pool accepts. Null means unbounded.
 - `node_count_min` (Number) Lowest count this pool accepts. Null means no floor above zero.
 - `role` (String) `control-plane` or `worker`. Control-plane pools can't be scaled.
+- `taints` (Attributes List) Kubernetes taints defined for this pool in the ClusterType version. Null if none are defined. (see [below for nested schema](#nestedatt--node_pools--taints))
+
+<a id="nestedatt--node_pools--taints"></a>
+### Nested Schema for `node_pools.taints`
+
+Read-Only:
+
+- `effect` (String) What happens to pods that don't tolerate this taint: `NoSchedule`, `PreferNoSchedule` or `NoExecute`.
+- `key` (String) Kubernetes taint key defined for this pool in the ClusterType version.
+- `value` (String) Value associated with the taint key. Null when the taint has no value.
 
 ## Related
 

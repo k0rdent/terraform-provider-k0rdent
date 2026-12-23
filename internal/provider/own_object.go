@@ -8,10 +8,12 @@ import (
 
 	dsschema "github.com/hashicorp/terraform-plugin-framework/datasource/schema"
 	"github.com/hashicorp/terraform-plugin-framework/diag"
+	"github.com/hashicorp/terraform-plugin-framework/path"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/planmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/stringplanmodifier"
+	"github.com/hashicorp/terraform-plugin-framework/tfsdk"
 	"github.com/hashicorp/terraform-plugin-framework/types"
 	openapi_types "github.com/oapi-codegen/runtime/types"
 )
@@ -46,6 +48,11 @@ func heldUID(ctx context.Context, private privateState) string {
 type deleteIdentity struct {
 	id, uid string
 	binding bool
+}
+
+// identifies reports whether id and uid name the held object.
+func (d deleteIdentity) identifies(id, uid string) bool {
+	return id == d.id && uid == d.uid
 }
 
 func (d deleteIdentity) check(kind, observed string) error {
@@ -134,15 +141,153 @@ func addAnotherObjectAtDestroy(diags *diag.Diagnostics, kind, id, was, now strin
 	)
 }
 
-func refreshedOwnObject(ctx context.Context, held privateState, resp *resource.ReadResponse, kind, id, uid string) bool {
+// confirmRead compares what a refresh asked for with what the read named.
+// The receiver holds the unconfirmed create's identity. The body supplies named and uid.
+func (create unprovenCreateID) confirmRead(ctx context.Context, held privateState, resp *resource.ReadResponse, named, uid string) bool {
+	if _, unproven := unprovenCreate(ctx, held); unproven {
+		if named != create.id {
+			addUnprovenRead(&resp.Diagnostics, create, foundNamed(named),
+				"This refresh is what recovers it, and reading it back", "It is not taken over, and state is left as it is.")
+			return false
+		}
+		if uid != "" {
+			resp.Diagnostics.Append(unprovenCreateKey.clear(ctx, resp.Private)...)
+		}
+	}
 	if was, same := heldObject(ctx, held, uid); !same {
-		addAnotherObject(&resp.Diagnostics, kind, id, was, uid, true)
+		addAnotherObject(&resp.Diagnostics, create.kind, create.id, was, uid, true)
 		resp.State.RemoveResource(ctx)
-		droppedFor.Store(id, uid)
+		droppedFor.Store(create.id, uid)
 		return false
 	}
 	resp.Diagnostics.Append(recordUID(ctx, resp.Private, uid)...)
 	return true
+}
+
+// unprovenCreateKey holds the import ID of a create that kept its ID in state
+// with no UID, because nothing it read proved which object it made. The next
+// refresh, update or delete is that create's recovery, so like the create's read back
+// it needs a body that names the ID. An import holds no such record, so its
+// refresh binds what it reads, as before.
+var unprovenCreateKey = privateKey[string]{"unproven_create", "the unproven create"}
+
+type privateReadWriter interface {
+	privateState
+	privateWriter
+}
+
+// markUnprovenCreate records that a create left its ID in state with no UID.
+func markUnprovenCreate(ctx context.Context, state tfsdk.State, private privateReadWriter, importID func(id string) string) diag.Diagnostics {
+	if state.Raw.IsNull() || heldUID(ctx, private) != "" {
+		return nil
+	}
+	var id types.String
+	diags := state.GetAttribute(ctx, path.Root("id"), &id)
+	if diags.HasError() || id.ValueString() == "" {
+		return diags
+	}
+	return append(diags, unprovenCreateKey.set(ctx, private, importID(id.ValueString()))...)
+}
+
+// unprovenCreate is the import ID markUnprovenCreate recorded, while no UID is held.
+func unprovenCreate(ctx context.Context, held privateState) (string, bool) {
+	importID, marked := unprovenCreateKey.get(ctx, held)
+	return importID, marked && importID != "" && heldUID(ctx, held) == ""
+}
+
+// namedRead reads an object and gives the ID its body names, and whether it was found.
+type namedRead func(context.Context) (named, uid string, found bool, diags diag.Diagnostics)
+
+// unprovenCreateID is the generated identity a refresh, update or delete must
+// prove, and the import ID its private record keeps for the way out.
+type unprovenCreateID struct {
+	kind, resource, id, importID string
+}
+
+func newUnprovenCreateID(ctx context.Context, held privateState, kind, resource, id string) unprovenCreateID {
+	importID, _ := unprovenCreate(ctx, held)
+	return unprovenCreateID{kind: kind, resource: resource, id: id, importID: importID}
+}
+
+// unprovenSend is a delete or an update about to send to an unproven create's ID.
+type unprovenSend struct {
+	create           unprovenCreateID
+	reading, outcome string
+}
+
+// proven is false when the send must stop before anything goes out. For an
+// unproven create it reads the generated ID first. A body that names no ID or
+// another one stops it, and so does a failed read, since neither can show the
+// object is the one the create made.
+func (s unprovenSend) proven(ctx context.Context, held privateReadWriter, read namedRead, diags *diag.Diagnostics) bool {
+	_, unproven := unprovenCreate(ctx, held)
+	if !unproven {
+		return true
+	}
+	named, uid, found, readDiags := read(ctx)
+	diags.Append(readDiags...)
+	var finding string
+	switch {
+	case readDiags.HasError():
+		finding = "failed"
+	case !found:
+		finding = "answered 404"
+	case named != s.create.id:
+		finding = foundNamed(named)
+	case uid == "":
+		finding = "found one that names no UID"
+	default:
+		diags.Append(recordUID(ctx, held, uid)...)
+		diags.Append(unprovenCreateKey.clear(ctx, held)...)
+		return !diags.HasError()
+	}
+	addUnprovenRead(diags, s.create, finding, s.reading, s.outcome)
+	return false
+}
+
+// provenForDelete is false when a delete must stop before sending anything.
+// An absent object cannot establish a generated UID.
+func provenForDelete(ctx context.Context, held privateReadWriter, create unprovenCreateID, read namedRead, diags *diag.Diagnostics) bool {
+	return unprovenSend{create: create,
+		reading: "Reading it before the delete", outcome: "The destroy sent nothing to it, and the resource stays in state."}.
+		proven(ctx, held, read, diags)
+}
+
+// provenForUpdate is false when an update must stop before sending anything.
+// `terraform untaint` and an apply with -refresh=false reach it with no
+// refresh first. A 404 stops it too, since there's nothing to update.
+func provenForUpdate[M any](ctx context.Context, req resource.UpdateRequest, resp *resource.UpdateResponse,
+	create unprovenCreateID, read namedRead) bool {
+	if resp.Private == nil {
+		resp.Private = req.Private
+	}
+	send := unprovenSend{create: create,
+		reading: "Reading it before the update", outcome: "The update sent nothing to it, and state is left as it is."}
+	if send.proven(ctx, resp.Private, read, &resp.Diagnostics) {
+		return true
+	}
+	prior := decodeModel[M](ctx, req.State.Get, &resp.Diagnostics)
+	resp.Diagnostics.Append(resp.State.Set(ctx, &prior)...)
+	return false
+}
+
+func addUnprovenRead(diags *diag.Diagnostics, create unprovenCreateID, finding, reading, outcome string) {
+	diags.AddError(fmt.Sprintf("Could not confirm the %s %q is the one this configuration created", create.kind, create.id),
+		redactDiagnosticText(fmt.Sprintf("An earlier create for %s %q couldn't confirm which object it made, so "+
+			"state kept that ID with no UID. %s %s, so it can't show it's the one that create "+
+			"made. %s\n\n"+
+			"If it is the one this configuration describes, take it out of state and import it, %s:\n\n"+
+			"    terraform state rm <address>\n    terraform import <address> %s\n\n"+
+			"If it isn't, `terraform state rm <address>` alone drops it from state and sends nothing. "+
+			"A later create attempt can still fail with an ID conflict.",
+			create.kind, create.id, reading, finding, outcome, addressHint(ResourceName(create.resource)), create.importID)))
+}
+
+func foundNamed(named string) string {
+	if named == "" {
+		return "found one that names no ID"
+	}
+	return fmt.Sprintf("found one that names another ID, %q", named)
 }
 
 // Process-wide: Terraform runs a resource's refresh and plan in one process.
@@ -181,6 +326,20 @@ func uidAttribute(kind string) schema.StringAttribute {
 	}
 }
 
+func vpcUIDAttribute() schema.StringAttribute {
+	return schema.StringAttribute{
+		Computed: true,
+		MarkdownDescription: "The bound VPC's UID. The provider checks it before it changes or clears the binding, " +
+			"so a VPC that reuses the ID is left alone.",
+		PlanModifiers: []planmodifier.String{stringplanmodifier.UseNonNullStateForUnknown()},
+	}
+}
+
+func receiptDigestSchema(kind string) schema.StringAttribute {
+	return computedStringUseStateForUnknown(fmt.Sprintf("Digest of the %s's create receipt, null without one. "+
+		"The provider checks it before it deletes a tainted %s.", kind, kind))
+}
+
 func uidDataSourceAttribute(kind string) dsschema.StringAttribute {
-	return dsschema.StringAttribute{Computed: true, MarkdownDescription: uidDescription(kind)}
+	return computedString(uidDescription(kind))
 }

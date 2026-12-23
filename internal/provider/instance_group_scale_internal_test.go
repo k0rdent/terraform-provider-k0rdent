@@ -3,6 +3,7 @@ package provider
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -12,6 +13,7 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/hashicorp/terraform-plugin-framework/attr"
 	"github.com/hashicorp/terraform-plugin-framework/diag"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/tfsdk"
@@ -19,13 +21,24 @@ import (
 	"github.com/hashicorp/terraform-plugin-go/tftypes"
 
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent"
+	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent/instancegroup"
 )
 
+func (r *instanceGroupResource) scaleUp(ctx context.Context, target clusterTarget, held deleteIdentity, plan, state instanceGroupModel, previousReason *string) (groupScaleAttempt, diag.Diagnostics) {
+	var diags diag.Diagnostics
+	g := r.group(target, held)
+	scale := g.groupGrowthTargets(ctx, plan, state, previousReason, &diags)
+	if !diags.HasError() && scale.targets.Len() != 0 {
+		diags.Append(g.scaleOnce(ctx, scale.targets.ScaleUpRequest(), &scale)...)
+	}
+	return scale, diags
+}
+
 // groupServer answers the first `refusals` scales with status and body, every
-// later one with 200, and every read with a group in state.
+// later one with 200. Conflict reads show state. The next attempt sees recovery.
 func groupServer(t *testing.T, state string, refusals int32, status int, body string) (*httptest.Server, *atomic.Int32) {
 	t.Helper()
-	var posts atomic.Int32
+	var posts, reads atomic.Int32
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		if r.Method == http.MethodPost && posts.Add(1) <= refusals {
@@ -35,8 +48,12 @@ func groupServer(t *testing.T, state string, refusals int32, status int, body st
 			}
 			return
 		}
-		group := map[string]any{
-			"id": "g1", "clusterType": "/v1/regions/test/compute/cluster-types/t", "state": state,
+		live := state
+		if r.Method == http.MethodGet && (reads.Add(1) == 1 || state == "updating" && reads.Load()%2 == 1) {
+			live = "active"
+		}
+		group := map[string]any{"uid": heldUpdateUID,
+			"id": "g1", "clusterType": "/v1/regions/test/compute/cluster-types/t", "state": live,
 			"nodePools": []any{map[string]any{"nodePool": "workers", "desiredCount": 2}},
 		}
 		if err := json.NewEncoder(w).Encode(group); err != nil {
@@ -60,19 +77,35 @@ func scaleGroupWithin(t *testing.T, server *httptest.Server, timeout, window tim
 	return scaleGroupWithMeta(meta)
 }
 
+func scaleContext(ctx context.Context, r *instanceGroupResource, id, uid string) context.Context {
+	if uid == "" {
+		uid = heldUpdateUID
+	}
+	p := &objectPin{target: clusterTarget{region: "test", project: "test"}, id: id, uid: uid}
+	return withPermit(ctx, func(ctx context.Context) error {
+		return verifyLive(ctx, p, r.reader(p.target, p.id), func(group instancegroup.Group) error {
+			if observedSettlement(instanceGroupStates, group).outcome != settled {
+				return fmt.Errorf("group has not settled")
+			}
+			return nil
+		})
+	})
+}
+
 func scaleGroupWithMeta(meta *Meta) diag.Diagnostics {
 	return scaleGroupWithMetaAndUID(meta, "")
 }
 
 func scaleGroupWithMetaAndUID(meta *Meta, uid string) diag.Diagnostics {
-	r := &instanceGroupResource{meta: meta}
+	r := withMeta(&instanceGroupResource{}, meta)
 	var body k0rdent.InstanceGroupScaleRequest
 	pools := derefOrNil(body.NodePools)
 	entry := zeroElem(pools)
 	entry.NodePool, entry.Size = "workers", 3
 	pools = append(pools, entry)
 	body.NodePools = &pools
-	return r.scaleOnce(context.Background(), clusterTarget{region: "test", project: "test"}, "g1", uid, body)
+	g := r.group(clusterTarget{region: "test", project: "test"}, deleteIdentity{id: "g1", uid: uid})
+	return g.scaleOnce(scaleContext(context.Background(), r, "g1", uid), body, &groupScaleAttempt{})
 }
 
 func diagText(diags diag.Diagnostics) string {
@@ -107,32 +140,16 @@ func TestInstanceGroupScaleRetriesTheSettlingConflict(t *testing.T) {
 // takes the group's id. The resend first confirms the held uid again.
 func TestInstanceGroupScaleRechecksTheUIDBeforeAResend(t *testing.T) {
 	posts := 0
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		if r.Method == http.MethodPost {
-			posts++
-			if posts == 1 {
-				w.WriteHeader(http.StatusConflict)
-				if _, err := io.WriteString(w, settlingBody); err != nil {
-					t.Errorf("write: %v", err)
-				}
-				return
-			}
-		}
-		body := `{"id":"g1","clusterType":"/v1/regions/test/compute/cluster-types/t","uid":"` + otherUpdateUID +
-			`","state":"active","nodePools":[{"nodePool":"workers","desiredCount":2}]}`
-		if _, err := io.WriteString(w, body); err != nil {
-			t.Errorf("write: %v", err)
-		}
-	}))
+	server := scaleReplacementServer(t, &posts)
 	defer server.Close()
 
 	var body k0rdent.InstanceGroupScaleRequest
 	if err := json.Unmarshal([]byte(`{"nodePools":[{"nodePool":"workers","size":3}]}`), &body); err != nil {
 		t.Fatal(err)
 	}
-	r := &instanceGroupResource{meta: testClusterMeta(t, server.URL, time.Minute)}
-	diags := r.scaleOnce(context.Background(), clusterTarget{region: "test", project: "test"}, "g1", heldUpdateUID, body)
+	r := withMeta(&instanceGroupResource{}, testClusterMeta(t, server.URL, time.Minute))
+	g := r.group(clusterTarget{region: "test", project: "test"}, deleteIdentity{id: "g1", uid: heldUpdateUID})
+	diags := g.scaleOnce(scaleContext(context.Background(), r, "g1", heldUpdateUID), body, &groupScaleAttempt{})
 	if posts != 1 || !diags.HasError() {
 		t.Fatalf("posts=%d, diagnostics=%s, want the resend refused", posts, diagText(diags))
 	}
@@ -151,7 +168,7 @@ func refusedResendCheckHandler(t *testing.T, posts, reads *atomic.Int32) http.Ha
 			}
 			return
 		}
-		if reads.Add(1) > 1 {
+		if reads.Add(1) > 2 {
 			<-r.Context().Done()
 			return
 		}
@@ -198,14 +215,14 @@ type transientResendCheckCase struct {
 // read failure is retried, with a fresh read before the next scale request.
 func TestInstanceGroupScaleRetriesATransientResendCheck(t *testing.T) {
 	for _, tc := range []transientResendCheckCase{
-		{name: "404", code: http.StatusNotFound, wantPosts: 1, wantReads: 2, wantError: "disappeared"},
-		{name: "500", code: http.StatusInternalServerError, wantPosts: 1, wantReads: 2, wantError: "the infrastructure service did not answer"},
-		{name: "502", code: http.StatusBadGateway, wantPosts: 2, wantReads: 3},
-		{name: "504", code: http.StatusGatewayTimeout, wantPosts: 2, wantReads: 3},
-		{name: "403", code: http.StatusForbidden, wantPosts: 1, wantReads: 2, wantError: "the infrastructure service did not answer"},
-		{name: "429", code: http.StatusTooManyRequests, wantPosts: 1, wantReads: 2, wantError: "the infrastructure service did not answer"},
-		{name: "503", code: http.StatusServiceUnavailable, wantPosts: 2, wantReads: 3},
-		{name: "dropped connection", drop: true, wantPosts: 2, wantReads: 3},
+		{name: "404", code: http.StatusNotFound, wantPosts: 1, wantReads: 3, wantError: "disappeared"},
+		{name: "500", code: http.StatusInternalServerError, wantPosts: 1, wantReads: 3, wantError: "the infrastructure service did not answer"},
+		{name: "502", code: http.StatusBadGateway, wantPosts: 2, wantReads: 5},
+		{name: "504", code: http.StatusGatewayTimeout, wantPosts: 2, wantReads: 5},
+		{name: "403", code: http.StatusForbidden, wantPosts: 1, wantReads: 3, wantError: "the infrastructure service did not answer"},
+		{name: "429", code: http.StatusTooManyRequests, wantPosts: 1, wantReads: 3, wantError: "the infrastructure service did not answer"},
+		{name: "503", code: http.StatusServiceUnavailable, wantPosts: 2, wantReads: 5},
+		{name: "dropped connection", drop: true, wantPosts: 2, wantReads: 5},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			checkTransientResendCheck(t, tc)
@@ -226,7 +243,7 @@ func transientResendCheckMeta(t *testing.T, tc transientResendCheckCase) (*Meta,
 	server := httptest.NewServer(transientResendCheckHandler(t, tc, &posts, &reads))
 	t.Cleanup(server.Close)
 	client, err := k0rdent.NewClientWithResponses(server.URL, k0rdent.WithHTTPClient(doerFunc(func(req *http.Request) (*http.Response, error) {
-		if tc.drop && req.Method == http.MethodGet && reads.Load() == 1 {
+		if tc.drop && req.Method == http.MethodGet && reads.Load() == 2 {
 			reads.Add(1)
 			return nil, io.ErrUnexpectedEOF
 		}
@@ -251,10 +268,13 @@ func transientResendCheckHandler(t *testing.T, tc transientResendCheckCase, post
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		body := group
+		if posts.Load() == 0 && r.Method == http.MethodGet {
+			body = `{"id":"g1","uid":"` + heldUpdateUID + `","state":"active"}`
+		}
 		if r.Method == http.MethodPost && posts.Add(1) == 1 {
 			w.WriteHeader(http.StatusConflict)
 			body = settlingBody
-		} else if r.Method == http.MethodGet && reads.Add(1) == 2 && !tc.drop {
+		} else if r.Method == http.MethodGet && reads.Add(1) == 3 && !tc.drop {
 			w.WriteHeader(tc.code)
 			body = unconfirmed
 		}
@@ -292,10 +312,13 @@ func TestInstanceGroupScaleRetriesATransientConflictCheck(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		body := group
+		if posts.Load() == 0 && r.Method == http.MethodGet {
+			body = `{"id":"g1","uid":"` + heldUpdateUID + `","state":"active"}`
+		}
 		if r.Method == http.MethodPost && posts.Add(1) == 1 {
 			w.WriteHeader(http.StatusConflict)
 			body = settlingBody
-		} else if r.Method == http.MethodGet && reads.Add(1) == 1 {
+		} else if r.Method == http.MethodGet && reads.Add(1) == 2 {
 			w.WriteHeader(http.StatusServiceUnavailable)
 			body = unconfirmed
 		}
@@ -308,7 +331,7 @@ func TestInstanceGroupScaleRetriesATransientConflictCheck(t *testing.T) {
 	meta.Wait.Interval = time.Microsecond
 	meta.Wait.ProvisionalFailureWindow = time.Minute
 	diags := scaleGroupWithMetaAndUID(meta, heldUpdateUID)
-	if diags.HasError() || posts.Load() != 2 || reads.Load() != 2 {
+	if diags.HasError() || posts.Load() != 2 || reads.Load() != 4 {
 		t.Fatalf("posts=%d reads=%d diagnostics=%s, want an active group read before the resend",
 			posts.Load(), reads.Load(), diagText(diags))
 	}
@@ -337,6 +360,94 @@ func TestInstanceGroupScaleRetriesAnUnconfirmedPoolSize(t *testing.T) {
 	server, posts := groupServer(t, "active", 2, http.StatusServiceUnavailable, unconfirmed)
 	if diags := scaleGroup(t, server, time.Minute); diags.HasError() || posts.Load() != 3 {
 		t.Errorf("posts=%d diags=%s", posts.Load(), diagText(diags))
+	}
+}
+
+func TestInstanceGroupUpdateReportsAFailedScaleThatSettlesActive(t *testing.T) {
+	for _, tc := range []struct{ reason, message string }{
+		{"INSUFFICIENT_CAPACITY", "no GPU servers are available"},
+		{"TIMEOUT", "Host reservation timed out."},
+		{"CANCELLED", "Host reservation cancelled."},
+	} {
+		t.Run(tc.reason, func(t *testing.T) {
+			checkFailedGroupScale(t, tc.reason, tc.message)
+		})
+	}
+}
+
+func failedGroupScaleMeta(t *testing.T, reason, message string) *Meta {
+	t.Helper()
+	var scaled bool
+	meta := testClusterMeta(t, "http://localhost", time.Minute)
+	meta.Client = testHandlerClient(t, http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		if req.Method == http.MethodPost {
+			scaled = true
+		}
+		body := deletingGroupBody("active")
+		pools, ok := body["nodePools"].([]any)
+		if !ok || len(pools) == 0 {
+			t.Errorf("group fixture pools = %v", body["nodePools"])
+			return
+		}
+		pool, ok := pools[0].(map[string]any)
+		if !ok {
+			t.Errorf("group fixture pool = %T", pools[0])
+			return
+		}
+		body["nodePools"] = append(pools, map[string]any{
+			"nodePool": "services", "desiredCount": 4, "readyCount": 3, "notReadyCount": 1,
+		})
+		if scaled {
+			pool["desiredCount"], pool["readyCount"] = 3, 2
+			body["stateReason"], body["stateMessage"] = reason, message
+		}
+		if req.Method == http.MethodPost {
+			body["state"] = "updating"
+			delete(body, "stateReason")
+			delete(body, "stateMessage")
+		}
+		writeTestJSON(t, w, http.StatusOK, body)
+	}))
+	return meta
+}
+
+func checkFailedGroupScale(t *testing.T, reason, message string) {
+	t.Helper()
+	r := withMeta(&instanceGroupResource{}, failedGroupScaleMeta(t, reason, message))
+	stateValues := opsGroup("active")
+	stateValues["uid"] = str(identityHeld)
+	stateValues["node_pool"] = poolValue(t, r, map[string]int64{"hosts": 1, "services": 4})
+	stateRaw, s := testValue(t, r, stateValues)
+	planValues := opsGroup("")
+	planValues["node_pool"] = poolValue(t, r, map[string]int64{"hosts": 3, "services": 4})
+	planRaw, _ := testValue(t, r, planValues)
+	resp := resource.UpdateResponse{State: tfsdk.State{Raw: stateRaw, Schema: s.Schema}}
+	r.Update(t.Context(), resource.UpdateRequest{
+		State: tfsdk.State{Raw: stateRaw, Schema: s.Schema},
+		Plan:  tfsdk.Plan{Raw: planRaw, Schema: s.Schema},
+	}, &resp)
+
+	text := diagText(resp.Diagnostics)
+	if !resp.Diagnostics.HasError() {
+		t.Fatal("an active group with a failed scale and only two hosts produced no error")
+	}
+	for _, want := range []string{
+		"The instance group scale failed", reason, message,
+		"desired count", "outside Terraform", "refresh",
+	} {
+		if !strings.Contains(text, want) {
+			t.Errorf("scale diagnostic lacks %q:\n%s", want, text)
+		}
+	}
+	var got instanceGroupModel
+	if d := resp.State.Get(t.Context(), &got); d.HasError() {
+		t.Fatal(d)
+	}
+	want := poolMap(t, map[string]attr.Value{
+		"hosts": types.Int64Value(2), "services": types.Int64Value(4),
+	})
+	if !got.NodePool.Equal(want) {
+		t.Errorf("node_pool = %v, want %v", got.NodePool, want)
 	}
 }
 
@@ -371,6 +482,9 @@ func TestInstanceGroupScaleConfirmsARefusedSize(t *testing.T) {
 
 func checkRefusedGroupScale(t *testing.T, tc refusedGroupScaleCase) {
 	t.Helper()
+	if tc.expectedUID == "" {
+		tc.expectedUID = refusedScaleFixtureUID
+	}
 	const refusal = `{"error":{"code":422,"message":"the requested scale is invalid","requestId":"req-scale"}}`
 	var posts, reads int
 	meta := testClusterMeta(t, "http://localhost", time.Minute)
@@ -383,6 +497,9 @@ func checkRefusedGroupScale(t *testing.T, tc refusedGroupScaleCase) {
 			body = refusal
 		} else {
 			reads++
+			if posts == 0 {
+				body = `{"id":"g1","uid":"` + tc.expectedUID + `","state":"active"}`
+			}
 		}
 		if _, err := io.WriteString(w, body); err != nil {
 			t.Errorf("write scale fixture: %v", err)
@@ -396,13 +513,262 @@ func checkRefusedGroupScale(t *testing.T, tc refusedGroupScaleCase) {
 	if err := json.Unmarshal([]byte(request), &body); err != nil {
 		t.Fatal(err)
 	}
-	r := &instanceGroupResource{meta: meta}
-	diags := r.scaleOnce(t.Context(), clusterTarget{region: "test", project: "test"}, "g1", tc.expectedUID, body)
-	if posts != 1 || reads != 1 || diags.HasError() == tc.succeeded {
-		t.Fatalf("posts=%d reads=%d, want one of each, success=%t: %s", posts, reads, tc.succeeded, diagText(diags))
+	r := withMeta(&instanceGroupResource{}, meta)
+	g := r.group(clusterTarget{region: "test", project: "test"}, deleteIdentity{id: "g1", uid: tc.expectedUID})
+	diags := g.scaleOnce(scaleContext(t.Context(), r, "g1", tc.expectedUID), body, &groupScaleAttempt{})
+	if posts != 1 || reads != 2 || diags.HasError() == tc.succeeded {
+		t.Fatalf("posts=%d reads=%d, want one send and two reads, success=%t: %s", posts, reads, tc.succeeded, diagText(diags))
 	}
 	if !tc.succeeded && !strings.Contains(diagText(diags), "Request id: req-scale") {
 		t.Errorf("the refusal lost its request ID: %s", diagText(diags))
+	}
+}
+
+func runRefusedScaleUpdate(t *testing.T) (resource.UpdateResponse, int, int) {
+	const refusal = `{"error":{"code":422,"message":"the requested scale is invalid","requestId":"req-scale"}}`
+	var posts, reads int
+	meta := testClusterMeta(t, "http://localhost", time.Minute)
+	meta.Client = testHandlerClient(t, http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if req.Method == http.MethodPost {
+			posts++
+			w.WriteHeader(http.StatusUnprocessableEntity)
+			if _, err := io.WriteString(w, refusal); err != nil {
+				t.Errorf("write scale refusal: %v", err)
+			}
+			return
+		}
+		reads++
+		uid, size, notReady := heldUpdateUID, 2, 0
+		if posts > 0 {
+			uid, size, notReady = otherUpdateUID, 3, 1
+		}
+		body := fmt.Sprintf(`{"id":"g1","clusterType":"/v1/regions/test/compute/cluster-types/t","uid":%q,"state":"active",`+
+			`"nodePools":[{"nodePool":"workers","desiredCount":%d,"readyCount":%d,"notReadyCount":%d}]}`,
+			uid, size, size-notReady, notReady)
+		if _, err := io.WriteString(w, body); err != nil {
+			t.Errorf("write group: %v", err)
+		}
+	}))
+
+	r := withMeta(&instanceGroupResource{}, meta)
+	common := map[string]tftypes.Value{
+		"id": str("g1"), "region": str("test"), "project": str("test"),
+		"cluster_type": str("/v1/regions/test/compute/cluster-types/t"),
+		"uid":          str(heldUpdateUID), "state": str("active"),
+	}
+	withSize := func(size int64) map[string]tftypes.Value {
+		out := map[string]tftypes.Value{"node_pool": poolValue(t, r, map[string]int64{"workers": size})}
+		for k, v := range common {
+			out[k] = v
+		}
+		return out
+	}
+	stateRaw, s := testValue(t, r, withSize(2))
+	planRaw, _ := testValue(t, r, withSize(3))
+	state := tfsdk.State{Raw: stateRaw, Schema: s.Schema}
+	req := resource.UpdateRequest{State: state, Plan: tfsdk.Plan{Raw: planRaw, Schema: s.Schema}}
+	freshPrivate(t, &req.Private, nil)
+	if d := recordUID(t.Context(), req.Private, heldUpdateUID); d.HasError() {
+		t.Fatal(d)
+	}
+	resp := resource.UpdateResponse{State: state}
+	r.Update(t.Context(), req, &resp)
+	return resp, posts, reads
+}
+
+func TestInstanceGroupUpdateRejectsAnotherUIDAfterRefusedScale(t *testing.T) {
+	resp, posts, reads := runRefusedScaleUpdate(t)
+	if !resp.Diagnostics.HasError() {
+		t.Fatal("an update confirmed a refused scale on another UID")
+	}
+	if posts != 1 || reads != 4 {
+		t.Errorf("posts=%d reads=%d, want the update identity reads, one scale and its confirmation read", posts, reads)
+	}
+	if text := diagText(resp.Diagnostics); !strings.Contains(text, "Request id: req-scale") {
+		t.Errorf("the original scale refusal did not survive:\n%s", text)
+	}
+	var out instanceGroupModel
+	if d := resp.State.Get(t.Context(), &out); d.HasError() {
+		t.Fatal(d)
+	}
+	if out.UID.ValueString() != heldUpdateUID {
+		t.Errorf("uid = %q, want the held UID %q", out.UID.ValueString(), heldUpdateUID)
+	}
+}
+
+func TestInstanceGroupScaleDoesNotReportThePreviousFailure(t *testing.T) {
+	t.Run("on the first request", func(t *testing.T) { checkPreviousGroupScaleFailure(t, false, str(heldUpdateUID)) })
+	t.Run("after a busy refusal", func(t *testing.T) { checkPreviousGroupScaleFailure(t, true, str(heldUpdateUID)) })
+}
+
+func TestInstanceGroupScaleRetriesWithThePrivateUIDFromLegacyState(t *testing.T) {
+	// v0.1.0 stored the UID in private state only. Applying without refresh
+	// leaves the new uid attribute null during the scale.
+	checkPreviousGroupScaleFailure(t, true, tftypes.NewValue(tftypes.String, nil))
+}
+
+func groupWithPreviousScaleFailure(t *testing.T, retry bool) (*Meta, *int) {
+	t.Helper()
+	meta := testClusterMeta(t, "http://localhost", time.Minute)
+	size, posts := 2, 0
+	reason := "INSUFFICIENT_CAPACITY"
+	if retry {
+		reason = ""
+	}
+	meta.Client = testHandlerClient(t, http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		if req.Method == http.MethodPost {
+			posts++
+			if retry && posts == 1 {
+				// A previous operation fails before the provider can resend this scale.
+				reason = "INSUFFICIENT_CAPACITY"
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusConflict)
+				if _, err := io.WriteString(w, settlingBody); err != nil {
+					t.Errorf("write scale refusal: %v", err)
+				}
+				return
+			}
+			size = 3
+		}
+		var pools []map[string]any
+		if strings.Contains(req.URL.Path, "/instance-groups/") {
+			pools = []map[string]any{{"nodePool": "workers", "desiredCount": size, "readyCount": size, "notReadyCount": 0}}
+		}
+		writeTestJSON(t, w, http.StatusOK, map[string]any{
+			"id": "g1", "uid": heldUpdateUID, "clusterType": testPinnedRef,
+			"state": "active", "stateReason": reason, "nodePools": pools,
+		})
+	}))
+	return meta, &posts
+}
+
+func checkPreviousGroupScaleFailure(t *testing.T, retry bool, stateUID tftypes.Value) {
+	t.Helper()
+	meta, posts := groupWithPreviousScaleFailure(t, retry)
+	r := withMeta(&instanceGroupResource{}, meta)
+	values := func(n int64) map[string]tftypes.Value {
+		return map[string]tftypes.Value{
+			"id": str("g1"), "region": str("test"), "project": str("test"), "uid": stateUID,
+			"state": str("active"), "cluster_type": str(testPinnedRef),
+			"node_pool": poolValue(t, r, map[string]int64{"workers": n}),
+		}
+	}
+	stateRaw, s := testValue(t, r, values(2))
+	planRaw, _ := testValue(t, r, values(3))
+	state := tfsdk.State{Raw: stateRaw, Schema: s.Schema}
+	req := resource.UpdateRequest{State: state, Plan: tfsdk.Plan{Raw: planRaw, Schema: s.Schema}}
+	freshPrivate(t, &req.Private, nil)
+	if d := recordUID(t.Context(), req.Private, heldUpdateUID); d.HasError() {
+		t.Fatal(d)
+	}
+	resp := resource.UpdateResponse{State: state}
+	r.Update(t.Context(), req, &resp)
+	if resp.Diagnostics.HasError() {
+		t.Fatalf("the settled scale was reported as failed: %s", diagText(resp.Diagnostics))
+	}
+	wantPosts := 1
+	if retry {
+		wantPosts = 2
+	}
+	if *posts != wantPosts {
+		t.Errorf("scale posts = %d, want %d", *posts, wantPosts)
+	}
+	var got instanceGroupModel
+	if d := resp.State.Get(t.Context(), &got); d.HasError() {
+		t.Fatal(d)
+	}
+	want := poolMap(t, map[string]attr.Value{"workers": types.Int64Value(3)})
+	if !got.NodePool.Equal(want) {
+		t.Errorf("node_pool = %v, want %v", got.NodePool, want)
+	}
+}
+
+func TestInstanceGroupScaleOutcomeUsesTheSettledObservation(t *testing.T) {
+	t.Parallel()
+	var reads int
+	meta := testClusterMeta(t, "http://localhost", time.Minute)
+	meta.Client = testHandlerClient(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		reads++
+		if reads > 1 {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		if _, err := fmt.Fprintf(w, `{"id":"g1","uid":%q,"state":"active","stateReason":"INSUFFICIENT_CAPACITY",`+
+			`"stateMessage":"no hosts are available","clusterType":"/v1/regions/test/compute/cluster-types/t","nodePools":[]}`, heldUpdateUID); err != nil {
+			t.Errorf("write group: %v", err)
+		}
+	}))
+	r := withMeta(&instanceGroupResource{}, meta)
+	target := clusterTarget{region: "test", project: "test"}
+	_, diags := r.group(target, deleteIdentity{id: "g1", uid: heldUpdateUID}).settleAfterChange(t.Context(), groupScaleForTest(t))
+	if text := diagText(diags); !diags.HasError() || !strings.Contains(text, "INSUFFICIENT_CAPACITY") ||
+		!strings.Contains(text, "no hosts are available") {
+		t.Errorf("the settled group's scale failure was lost: %s", text)
+	}
+	if reads != 1 {
+		t.Errorf("got %d reads, want one settled observation", reads)
+	}
+}
+
+func groupScaleForTest(t *testing.T) groupScaleAttempt {
+	t.Helper()
+	targets, invalid := instancegroup.NewPoolTargets(map[string]int64{"workers": 3})
+	if invalid != nil {
+		t.Fatal(invalid)
+	}
+	return groupScaleAttempt{targets: targets, previousReason: new("")}
+}
+
+func TestInstanceGroupRepeatingAReasonReportsOnlyTheRequestedShortfall(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		held       int32
+		wantFailed bool
+	}{
+		{name: "shortfall on a sibling only", held: 3},
+		{name: "shortfall on the requested pool", held: 2, wantFailed: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			active, reason := k0rdent.InstanceGroupStateActive, k0rdent.StateReasonINSUFFICIENTCAPACITY
+			notReady, siblingHeld := int32(0), int32(1)
+			group := instancegroup.FromWire(k0rdent.InstanceGroup{Id: "g1", State: &active, StateReason: &reason,
+				NodePools: &[]k0rdent.NodePool{
+					{NodePool: "workers", DesiredCount: 3, ReadyCount: &tc.held, NotReadyCount: &notReady},
+					{NodePool: "sibling", DesiredCount: 2, ReadyCount: &siblingHeld, NotReadyCount: &notReady},
+				}})
+			scale := groupScaleForTest(t)
+			scale.previousReason = new(string(reason))
+			var diags diag.Diagnostics
+			addGroupScaleOutcomeError(&group, deleteIdentity{id: "g1"}, scale, &diags)
+			if diags.HasError() != tc.wantFailed {
+				t.Errorf("scale failed = %t, want %t: %s", diags.HasError(), tc.wantFailed, diagText(diags))
+			}
+		})
+	}
+}
+
+func TestInstanceGroupScaleOutcomeRequiresTheHeldUID(t *testing.T) {
+	const refusal = "RESERVATION_FAILED"
+	meta := testClusterMeta(t, "http://localhost", time.Minute)
+	meta.Client = testHandlerClient(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if _, err := fmt.Fprintf(w, `{"id":"g1","uid":%q,"state":"active","stateReason":%q,`+
+			`"clusterType":"/v1/regions/test/compute/cluster-types/t","nodePools":[]}`, otherUpdateUID, refusal); err != nil {
+			t.Errorf("write group: %v", err)
+		}
+	}))
+	r := withMeta(&instanceGroupResource{}, meta)
+	target := clusterTarget{region: "test", project: "test"}
+	scale := groupScaleForTest(t)
+	_, same := r.group(target, deleteIdentity{id: "g1", uid: otherUpdateUID}).settleAfterChange(t.Context(), scale)
+	failed, replaced := r.group(target, deleteIdentity{id: "g1", uid: heldUpdateUID}).settleAfterChange(t.Context(), scale)
+	if text := diagText(same); !same.HasError() || !strings.Contains(text, refusal) {
+		t.Errorf("the held group's scale outcome was lost: %s", text)
+	}
+	if text := diagText(replaced); failed != nil || !replaced.HasError() || !strings.Contains(text, "changed identity") || strings.Contains(text, refusal) {
+		t.Errorf("the replacement group's scale outcome was attributed to the held group: %s", text)
 	}
 }
 
@@ -433,6 +799,9 @@ func TestInstanceGroupScaleReportsTheConflictWhenTheReadHasNoState(t *testing.T)
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		body := `{"id":"g1","clusterType":"/v1/regions/test/compute/cluster-types/t","nodePools":[]}`
+		if posts.Load() == 0 && r.Method == http.MethodGet {
+			body = `{"id":"g1","uid":"` + heldUpdateUID + `","state":"active"}`
+		}
 		if r.Method == http.MethodPost && posts.Add(1) == 1 {
 			w.WriteHeader(http.StatusConflict)
 			body = settlingBody
@@ -456,9 +825,10 @@ func TestInstanceGroupScaleTimeoutReportsTheRefusal(t *testing.T) {
 	// lands in the wait and never inside a request.
 	meta := testClusterMeta(t, server.URL, 500*time.Millisecond)
 	meta.Wait.Interval = time.Hour
-	r := &instanceGroupResource{meta: meta}
+	r := withMeta(&instanceGroupResource{}, meta)
 	var body k0rdent.InstanceGroupScaleRequest
-	text := diagText(r.scaleOnce(context.Background(), clusterTarget{region: "test", project: "test"}, "g1", "", body))
+	g := r.group(clusterTarget{region: "test", project: "test"}, deleteIdentity{id: "g1"})
+	text := diagText(g.scaleOnce(scaleContext(context.Background(), r, "g1", heldUpdateUID), body, &groupScaleAttempt{}))
 	for _, want := range []string{"409", "still settling", "Request id: req-1", "update` timeout"} {
 		if !strings.Contains(text, want) {
 			t.Errorf("diagnostic lacks %q:\n%s", want, text)
@@ -518,7 +888,7 @@ func scaleRequestHeldAtDeadline(t *testing.T, posts *atomic.Int32) http.Handler 
 		w.Header().Set("Content-Type", "application/json")
 		if r.Method != http.MethodPost {
 			if err := json.NewEncoder(w).Encode(map[string]any{
-				"id": "g1", "clusterType": "/v1/regions/test/compute/cluster-types/t", "state": "active",
+				"id": "g1", "uid": heldUpdateUID, "clusterType": "/v1/regions/test/compute/cluster-types/t", "state": "active",
 			}); err != nil {
 				t.Errorf("write: %v", err)
 			}
@@ -584,8 +954,9 @@ func TestInstanceGroupPoolRefusalsSayWhatToDo(t *testing.T) {
 		"POOL_COUNT_MISMATCH":        "-refresh-only",
 		"POOL_EMPTY":                 "cannot grow an empty pool",
 		"POOL_HOSTS_NOT_PROVISIONED": "has not finished provisioning",
-		"RESERVATION_RELEASED":       "-replace",
-		"RESERVATION_DRIFTED":        "administrator",
+		"RESERVATION_RELEASED": "This instance group counts against organization limits, so the released pool cannot grow. " +
+			"Run `terraform apply -replace=<address>`",
+		"RESERVATION_DRIFTED": "administrator",
 	} {
 		t.Run(reason, func(t *testing.T) {
 			body := `{"error":{"code":409,"message":"refused","requestId":"req-1","details":[{"reason":"` +
@@ -658,7 +1029,7 @@ func planGrowthFrom(t *testing.T, state string, ready, notReady any, planned map
 	}))
 	defer server.Close()
 
-	r := &instanceGroupResource{meta: testClusterMeta(t, server.URL, time.Minute)}
+	r := withMeta(&instanceGroupResource{}, testClusterMeta(t, server.URL, time.Minute))
 	common := map[string]tftypes.Value{
 		"id": str("g1"), "region": str("test"), "project": str("test"),
 		"cluster_type": str("/v1/regions/test/compute/cluster-types/t"),
@@ -798,7 +1169,7 @@ func waitDeleted(t *testing.T, server *httptest.Server, window time.Duration) er
 	t.Helper()
 	meta := testClusterMeta(t, server.URL, time.Minute)
 	meta.Wait.ProvisionalFailureWindow = window
-	r := &instanceGroupResource{meta: meta}
+	r := withMeta(&instanceGroupResource{}, meta)
 	return instanceGroupStates.awaitDeleted(context.Background(), meta.Wait, "the instance group to finish deleting",
 		r.reader(clusterTarget{region: "test", project: "test"}, "g1"))
 }
@@ -842,7 +1213,7 @@ func TestInstanceGroupScaleEscapesPlatformPoolErrors(t *testing.T) {
 		}
 	}))
 	defer server.Close()
-	r := &instanceGroupResource{meta: testClusterMeta(t, server.URL, time.Minute)}
+	r := withMeta(&instanceGroupResource{}, testClusterMeta(t, server.URL, time.Minute))
 	pools := func(sizes map[string]int64) types.Map {
 		m := map[string]instanceGroupPoolModel{}
 		for id, size := range sizes {
@@ -856,7 +1227,8 @@ func TestInstanceGroupScaleEscapesPlatformPoolErrors(t *testing.T) {
 	}
 	plan := instanceGroupModel{NodePool: pools(map[string]int64{"workers": 2, "cpu-workers": 1})}
 	state := instanceGroupModel{NodePool: pools(map[string]int64{"workers": 2})}
-	scaled, diags := r.scaleUp(t.Context(), clusterTarget{region: "test", project: "test"}, "g1", plan, state)
+	scale, diags := r.scaleUp(t.Context(), clusterTarget{region: "test", project: "test"}, deleteIdentity{id: "g1"}, plan, state, nil)
+	scaled := scale.targets.Len() != 0
 	if scaled || !diags.HasError() {
 		t.Fatalf("scaled = %v, diagnostics = %v", scaled, diags)
 	}
@@ -871,7 +1243,7 @@ func TestInstanceGroupScaleEscapesPlatformPoolErrors(t *testing.T) {
 // a scale the platform answers with a 422.
 func TestInstanceGroupScaleRefusesAPoolTheGroupLacks(t *testing.T) {
 	server, posts := groupServer(t, "active", 0, http.StatusOK, "")
-	r := &instanceGroupResource{meta: testClusterMeta(t, server.URL, time.Minute)}
+	r := withMeta(&instanceGroupResource{}, testClusterMeta(t, server.URL, time.Minute))
 	pools := func(sizes map[string]int64) types.Map {
 		m := map[string]instanceGroupPoolModel{}
 		for id, size := range sizes {
@@ -885,10 +1257,40 @@ func TestInstanceGroupScaleRefusesAPoolTheGroupLacks(t *testing.T) {
 	}
 	plan := instanceGroupModel{NodePool: pools(map[string]int64{"workers": 2, "cpu-workers": 1})}
 	state := instanceGroupModel{NodePool: pools(map[string]int64{"workers": 2})}
-	scaled, diags := r.scaleUp(context.Background(), clusterTarget{region: "test", project: "test"}, "g1", plan, state)
+	scale, diags := r.scaleUp(context.Background(), clusterTarget{region: "test", project: "test"}, deleteIdentity{id: "g1"}, plan, state, nil)
+	scaled := scale.targets.Len() != 0
 	text := diagText(diags)
 	if scaled || posts.Load() != 0 || !diags.HasError() || !strings.Contains(text, `has no pool "cpu-workers"`) ||
 		!strings.Contains(text, `"workers"`) {
 		t.Errorf("scaled=%v posts=%d diags=%s", scaled, posts.Load(), text)
 	}
 }
+
+func scaleReplacementServer(t *testing.T, posts *int) *httptest.Server {
+	t.Helper()
+	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.Method == http.MethodPost {
+			(*posts)++
+			if *posts == 1 {
+				w.WriteHeader(http.StatusConflict)
+				if _, err := io.WriteString(w, settlingBody); err != nil {
+					t.Errorf("write: %v", err)
+				}
+				return
+			}
+		}
+		uid := otherUpdateUID
+		if *posts == 0 {
+			uid = heldUpdateUID
+		}
+		body := `{"id":"g1","clusterType":"/v1/regions/test/compute/cluster-types/t","uid":"` + uid +
+			`","state":"active","nodePools":[{"nodePool":"workers","desiredCount":2}]}`
+		if _, err := io.WriteString(w, body); err != nil {
+			t.Errorf("write: %v", err)
+		}
+	}))
+}
+
+// Infer the generated element type so its JSON tags cannot drift.
+func zeroElem[S ~[]E, E any](_ S) (zero E) { return }

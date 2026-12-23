@@ -5,43 +5,56 @@ import (
 	"fmt"
 
 	"github.com/hashicorp/terraform-plugin-framework/diag"
+	"github.com/hashicorp/terraform-plugin-framework/path"
+	"github.com/hashicorp/terraform-plugin-framework/resource"
+	"github.com/hashicorp/terraform-plugin-framework/tfsdk"
 	"github.com/hashicorp/terraform-plugin-framework/types"
 
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent"
+	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent/behavior"
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent/cluster"
 )
 
-func (r *clusterResource) projectAnswer(ctx context.Context, target clusterTarget, a clusterAnswer, prior clusterModel, phase string, action apiCall, waitVPC bool) (clusterModel, bool, diag.Diagnostics) {
+type clusterAnswerProjection struct {
+	phase   string
+	action  apiCall
+	waitVPC bool
+}
+
+func (r *clusterResource) projectAnswer(ctx context.Context, a clusterAnswer, prior clusterModel, projection clusterAnswerProjection, private privateWriter) (clusterModel, bool, diag.Diagnostics) {
 	var diags diag.Diagnostics
 	switch a.kind {
 	case clusterGone:
 		return clusterModel{}, false, nil
 	case clusterUnreadable:
-		addAPIError(&diags, action, a.response, a.raw, a.transport)
+		addAPIError(&diags, projection.action, a.response, a.raw, a.transport)
 		return clusterModel{}, false, diags
 	case clusterAnother, clusterNoUID:
-		diags.AddError("Could not confirm the cluster's identity", a.identityError(ctx, phase).Error())
+		diags.AddError("Could not confirm the cluster's identity", a.identityError(ctx, projection.phase).Error())
 		return clusterModel{}, true, diags
 	}
-	got, diags := r.model(ctx, target, *a.cluster, prior, waitVPC)
+	got, diags := r.model(ctx, clusterObservationAt{a.target, a.cluster}, prior, projection.waitVPC, private)
 	return got, true, diags
 }
 
-func (r *clusterResource) model(ctx context.Context, target clusterTarget, c cluster.Observation, prior clusterModel, waitVPC bool) (clusterModel, diag.Diagnostics) {
-	out, diags := clusterObservationStateFrom(ctx, c, prior, r.meta.defaultTags())
-	if resolved := out.ClusterTypeResolved.ValueString(); resolved != "" &&
-		prior.ClusterTypeResolved.ValueString() == resolved && !prior.KubernetesVersion.IsUnknown() && !prior.KubernetesVersion.IsNull() {
-		out.KubernetesVersion = prior.KubernetesVersion
-	} else {
-		out.KubernetesVersion = boundKubernetesVersion(ctx, r.meta, target.region, resolved, &diags)
+// clusterObservationAt pairs a cluster observation with the scope of its read.
+type clusterObservationAt struct {
+	target clusterTarget
+	value  *cluster.Observation
+}
+
+func (r *clusterResource) model(ctx context.Context, observation clusterObservationAt, prior clusterModel, waitVPC bool, private privateWriter) (clusterModel, diag.Diagnostics) {
+	target, c := observation.target, *observation.value
+	out, diags := r.heldClusterModel(ctx, c, prior, private)
+	if out.KubernetesVersion.IsNull() {
+		out.KubernetesVersion = boundKubernetesVersion(behavior.WithoutFinalAnswers(ctx), r.meta, target.region, out.ClusterTypeResolved.ValueString(), &diags)
 	}
-	out.failed.Reason, out.failed.Detail = reasonString(c.StateReason), clusterReadStates.detail(c)
-	out.VPC = types.StringNull()
 	if uid := out.UID.ValueString(); uid != "" {
-		out.uid = uid
 		var d diag.Diagnostics
 		if waitVPC && cluster.LifecycleState(c) == k0rdent.ClusterStateActive {
-			out.VPC, d = ownedVPCAfterCreate(ctx, r.meta, target, nameCluster, c.Id, k0rdent.VPCOwnerKindCluster, uid)
+			out.VPC, d = ownedVPCAfterCreate(ctx, ownedVPCLookup{
+				meta: r.meta, target: target, ownerKind: nameCluster, ownerID: c.Id, kind: k0rdent.VPCOwnerKindCluster, uid: uid,
+			})
 		} else {
 			out.VPC, d = ownedVPC(ctx, r.meta, target, k0rdent.VPCOwnerKindCluster, uid)
 		}
@@ -53,78 +66,60 @@ func (r *clusterResource) model(ctx context.Context, target clusterTarget, c clu
 	return out, diags
 }
 
-func ownedVPCAfterCreate(ctx context.Context, meta *Meta, target clusterTarget, ownerKind, ownerID string, kind k0rdent.VPCOwnerKind, uid string) (types.String, diag.Diagnostics) {
-	window := meta.Wait.OwnedVPCWindow
-	if window <= 0 {
-		return ownedVPC(ctx, meta, target, kind, uid)
+// heldClusterModel is what model projects from c alone, with no request: it
+// leaves `vpc` null, and `kubernetes_version` null unless prior already holds
+// it for the same bound version. A create that stops records from it when it
+// can't read those.
+func (r *clusterResource) heldClusterModel(ctx context.Context, c cluster.Observation, prior clusterModel, private privateWriter) (clusterModel, diag.Diagnostics) {
+	out, diags := clusterObservationStateFrom(ctx, c, prior, r.meta.defaultTags())
+	diags.Append(recordHostedControlPlane(ctx, private, c.ControlPlane)...)
+	out.KubernetesVersion = types.StringNull()
+	if resolved := out.ClusterTypeResolved.ValueString(); resolved != "" &&
+		prior.ClusterTypeResolved.ValueString() == resolved && !prior.KubernetesVersion.IsUnknown() && !prior.KubernetesVersion.IsNull() {
+		out.KubernetesVersion = prior.KubernetesVersion
 	}
-	window = min(window, DefaultOwnedVPCWindow)
-	ctx, cancel := context.WithTimeout(ctx, window)
-	defer cancel()
-
-	interval := meta.Wait.OwnedVPCInterval
-	if interval <= 0 {
-		interval = DefaultOwnedVPCInterval
-	}
-	interval = min(interval, DefaultOwnedVPCMaxInterval)
-
-	var diags diag.Diagnostics
-	var out types.String
-	for {
-		var d diag.Diagnostics
-		out, d = ownedVPC(ctx, meta, target, kind, uid)
-		if ctx.Err() == nil {
-			diags.Append(d...)
-			if d.HasError() || !out.IsNull() {
-				return out, diags
-			}
-		}
-		if sleepOrCancel(ctx, interval) != nil {
-			break
-		}
-		interval = min(interval*2, DefaultOwnedVPCMaxInterval)
-	}
-
-	diags.AddWarning(
-		fmt.Sprintf("The %s's VPC was not visible after create", ownerKind),
-		fmt.Sprintf("The %s %q settled, but its owned VPC was still not listed when the post-create "+
-			"wait ended. The %s is ready to use, and state keeps it with `vpc` null. Run apply again: "+
-			"it reads the VPC's id and creates anything that uses `vpc`.", ownerKind, ownerID, ownerKind),
-	)
-	return types.StringNull(), diags
-}
-
-func clusterStateFrom(ctx context.Context, c k0rdent.Cluster, prior clusterModel, defaults defaultTags) (clusterModel, diag.Diagnostics) {
-	return clusterObservationStateFrom(ctx, cluster.FromWire(c), prior, defaults)
+	out.failed.Reason, out.failed.Detail = reasonString(c.StateReason), clusterReadStates.detail(c)
+	out.VPC = types.StringNull()
+	out.uid = out.UID.ValueString()
+	return out, diags
 }
 
 func clusterObservationStateFrom(ctx context.Context, c cluster.Observation, prior clusterModel, defaults defaultTags) (clusterModel, diag.Diagnostics) {
-	tags, diags := tagAnswerOfRequired(c.Tags).forResource(prior.Tags)
-	md := prior.metadata().read(metadataAnswer{DisplayName: c.DisplayName, Description: c.Description, Tags: tags, Defaults: defaults})
+	md, diags := prior.metadata().readTagged(c.DisplayName, c.Description, tagAnswerOfRequired(c.Tags), defaults)
+	ca, caErr := clusterCACertificateOf(c.ControlPlane)
+	if caErr != nil {
+		diags.AddError("Invalid cluster CA certificate", caErr.Error())
+	}
 
 	out := clusterModel{
 		OnDestroyBusy:   prior.OnDestroyBusy,
 		OnFailed:        prior.OnFailed,
 		OnCreateTimeout: prior.OnCreateTimeout,
 
-		ID:              types.StringValue(c.Id),
-		Region:          prior.Region,
-		Timeouts:        prior.Timeouts,
-		SSHAccess:       clusterSSHAccessState(prior.SSHAccess),
-		SSHPublicKeysWO: types.MapNull(types.ListType{ElemType: types.StringType}),
-		CreateToken:     types.StringNull(),
-		AdoptOnly:       prior.AdoptOnly,
-		Project:         prior.Project,
-		DisplayName:     md.DisplayName,
-		Description:     md.Description,
-		Tags:            md.Tags,
-		TagsAll:         md.TagsAll,
-		SelfLink:        stringOrNull(c.SelfLink),
-		UID:             uidValue(c.Uid),
-		APIEndpoint:     apiEndpointOf(c.ControlPlane),
-		State:           enumOrNull(c.State),
+		ID:                  types.StringValue(c.Id),
+		Region:              prior.Region,
+		Timeouts:            prior.Timeouts,
+		SSHAccess:           clusterSSHAccessState(prior.SSHAccess),
+		SSHPublicKeysWO:     types.MapNull(types.ListType{ElemType: types.StringType}),
+		CreateToken:         types.StringNull(),
+		AdoptOnly:           prior.AdoptOnly,
+		Project:             prior.Project,
+		DisplayName:         md.DisplayName,
+		Description:         md.Description,
+		Tags:                md.Tags,
+		TagsAll:             md.TagsAll,
+		SelfLink:            stringOrNull(c.SelfLink),
+		UID:                 uidValue(c.Uid),
+		CreateReceiptDigest: prior.CreateReceiptDigest,
+		APIEndpoint:         apiEndpointOf(c.ControlPlane),
 
-		createToken: createTokenOf(presentMap(c.Tags)),
+		ClusterCACertificate: ca,
+
+		State:     enumOrNull(c.State),
+		NodeCount: types.Int64Null(),
+
+		createToken:      createTokenOf(presentMap(c.Tags)),
+		ownershipReceipt: ownershipReceipt(&c.Tags),
 	}
 	returned := deref(c.ClusterType)
 	out.ClusterTypeResolved = types.StringValue(returned)
@@ -146,34 +141,35 @@ func clusterObservationStateFrom(ctx context.Context, c cluster.Observation, pri
 		out.ClusterType = types.StringValue(returned)
 	}
 
-	settled := c.SettledSizes()
-	out.NodeCount = types.Int64Value(settled.Total)
-
-	keep := settled.ByID
-	if !prior.NodePool.IsNull() && !prior.NodePool.IsUnknown() {
-		known, d := clusterPoolSizes(ctx, prior.NodePool)
+	out.NodeCount = types.Int64Value(c.SettledSizes().Total)
+	settled := map[string]clusterNodePoolModel{}
+	for _, p := range c.NodePools {
+		pool, d := clusterNodePoolFromAPI(ctx, p)
 		diags.Append(d...)
-		keep = map[string]int64{}
-		for id := range known {
-			if count, ok := settled.ByID[id]; ok {
-				keep[id] = count
+		settled[p.Id] = pool
+	}
+
+	keep := settled
+	if !prior.NodePool.IsNull() && !prior.NodePool.IsUnknown() {
+		var known map[string]clusterNodePoolModel
+		diags.Append(prior.NodePool.ElementsAs(ctx, &known, false)...)
+		keep = map[string]clusterNodePoolModel{}
+		for id, priorPool := range known {
+			if pool, ok := settled[id]; ok {
+				keep[id] = pool
 			} else {
-				keep[id] = known[id]
+				keep[id] = clusterPoolWithoutUnknownMetadata(priorPool)
 				diags.AddWarning(
-					"A configured node pool is not on the cluster",
+					"The platform omitted a configured node pool",
 					fmt.Sprintf("`node_pool[%q]` is in the configuration for %q but the platform "+
-						"reports no pool with that id. Pool ids come from the bound ClusterType "+
+						"omitted that pool from its response. Check the pool ID against the bound ClusterType "+
 						"version.", id, out.ID.ValueString()),
 				)
 			}
 		}
 	}
 
-	pools := map[string]clusterNodePoolModel{}
-	for id, count := range keep {
-		pools[id] = clusterNodePoolModel{NodeCount: types.Int64Value(count)}
-	}
-	m, d := types.MapValueFrom(ctx, clusterNodePoolObjectType(), pools)
+	m, d := types.MapValueFrom(ctx, clusterNodePoolObjectType(), keep)
 	diags.Append(d...)
 	out.NodePool = m
 
@@ -183,4 +179,53 @@ func clusterObservationStateFrom(ctx context.Context, c cluster.Observation, pri
 	out.StorageCeilingGiB = storageCeilingFrom(c.Storage)
 
 	return out, diags
+}
+
+var deferredPoolMetadataKey = privateKey[bool]{"deferred_pool_metadata", "deferred cluster pool metadata"}
+
+// Refresh publishes the projected pool metadata and retires any deferral left
+// by an earlier refresh or a refused apply.
+func clearDeferredPoolMetadata(ctx context.Context, req resource.ReadRequest, resp *resource.ReadResponse) {
+	deferred, _ := deferredPoolMetadataKey.get(ctx, req.Private)
+	if deferred {
+		resp.Diagnostics.Append(deferredPoolMetadataKey.clear(ctx, resp.Private)...)
+	}
+}
+
+func retainLegacyPoolMetadata(ctx context.Context, prior, observed clusterModel, state *tfsdk.State, diags *diag.Diagnostics) bool {
+	match := clusterTypeRefEquivalent(boundRef(prior), boundRef(observed))
+	if match != refIdentical && match != refSameOrigin {
+		return false
+	}
+	// A sparse reply can still leave metadata to record on a later apply.
+	pending := false
+	previous := prior.NodePool.Elements()
+	for id, value := range observed.NodePool.Elements() {
+		before, managed := previous[id].(types.Object)
+		after, projected := value.(types.Object)
+		if !managed || !projected || !hasKnownValue(before) || !hasKnownValue(after) {
+			continue
+		}
+		old, live := before.Attributes(), after.Attributes()
+		pool := path.Root(nameNodePool).AtMapKey(id)
+		for _, name := range []string{nameLabels, nameTaints} {
+			if old[name].IsNull() {
+				pending = true
+				if !live[name].IsNull() {
+					diags.Append(state.SetAttribute(ctx, pool.AtName(name), old[name])...)
+				}
+			}
+		}
+	}
+	return pending
+}
+
+func clusterPoolWithoutUnknownMetadata(pool clusterNodePoolModel) clusterNodePoolModel {
+	if pool.Labels.IsUnknown() {
+		pool.Labels = types.MapNull(types.StringType)
+	}
+	if pool.Taints.IsUnknown() {
+		pool.Taints = types.ListNull(nodeTaintObjectType())
+	}
+	return pool
 }

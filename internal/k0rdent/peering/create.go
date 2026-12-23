@@ -58,17 +58,18 @@ func DecodeCreate(answer behavior.Response, local vpcref.Reference, requested k0
 		}
 		return row, nil
 	}
-	return k0rdent.VPCPeering{}, &CreateIdentityError{APIError: readError(answer, createOperation, message)}
+	return k0rdent.VPCPeering{}, &CreateIdentityError{APIError: k0rdent.NewAPIErrorWithMessage(answer.HTTP, answer.Body, createOperation, message)}
 }
 
 func checkCreateRemote(answer behavior.Response, local vpcref.Reference, requested string, reported *string) error {
-	if !conflictingRemoteVPC(local, requested, reported) {
+	if !RemoteVPCConflicts(local, requested, reported) {
 		return nil
 	}
-	return &CreateIdentityError{APIError: readError(answer, createOperation, "response identifies a peering with another remote VPC")}
+	return &CreateIdentityError{APIError: k0rdent.NewAPIErrorWithMessage(answer.HTTP, answer.Body, createOperation, "response identifies a peering with another remote VPC")}
 }
 
-func conflictingRemoteVPC(local vpcref.Reference, requested string, reported *string) bool {
+// RemoteVPCConflicts reports whether the response identifies a different remote VPC.
+func RemoteVPCConflicts(local vpcref.Reference, requested string, reported *string) bool {
 	if reported == nil || *reported == "" {
 		return false
 	}

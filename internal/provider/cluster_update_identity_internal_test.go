@@ -50,8 +50,8 @@ func TestHeldClusterPolicies(t *testing.T) {
 		{"service 404", identityHeld, "", clusterGone, stale, false, ""},
 		{"bare 404", identityHeld, "", clusterUnreadable, createRecord{}, false, "404"},
 		{"transport error", identityHeld, "", clusterUnreadable, createRecord{}, false, "unexpected EOF"},
-		{"unbound with UID", "", identityOther, clusterUnbound, createRecord{}, true, ""},
-		{"unbound without UID", "", "", clusterUnbound, createRecord{}, true, ""},
+		{"unbound with UID", "", identityOther, clusterUnbound, createRecord{}, false, "import"},
+		{"unbound without UID", "", "", clusterUnbound, createRecord{}, false, "import"},
 		{"matching mark", identityHeld, identityHeld, clusterSame, mark, true, ""},
 		{"stale mark", identityHeld, identityHeld, clusterSame, stale, false, "changed since the plan"},
 		{"another with mark", identityHeld, identityOther, clusterAnother, mark, false, "changed since the plan"},
@@ -99,7 +99,7 @@ func TestHeldClusterPolicies(t *testing.T) {
 				}
 			}))
 			t.Cleanup(server.Close)
-			r := &clusterResource{meta: testClusterMeta(t, server.URL, 5*time.Second)}
+			r := withMeta(&clusterResource{}, testClusterMeta(t, server.URL, 5*time.Second))
 			var attempts int
 			dropped := tc.name == "transport error"
 			if dropped {
@@ -129,7 +129,10 @@ func TestHeldClusterPolicies(t *testing.T) {
 			}
 			if !accepted {
 				attempts = 0
-				_, v := r.clusterCreateReadback(ctx, h, clusterModel{}, createEvidence(createRecord{}), createReadbackIntent{})
+				resp := &resource.CreateResponse{}
+				freshPrivate(t, &resp.Private, nil)
+				c := clusterCreate{r: r, resp: resp}
+				_, v := c.clusterCreateReadback(ctx, h, h.get(ctx), createEvidence(createRecord{}), createReadbackIntent{})
 				text := diagText(v.diagnostics)
 				if v.project || !v.diagnostics.HasError() || strings.Contains(text, "identity") != rejected ||
 					strings.Contains(text, "reading it answered 404") != (tc.kind == clusterGone) ||
@@ -159,7 +162,8 @@ func TestHeldClusterPolicies(t *testing.T) {
 			}
 			attempts = 0
 			var ds diag.Diagnostics
-			waits := r.startDelete(ctx, h, destroyCancels, true, tc.mark, &ds)
+			ctx = clusterDeleteContext(ctx, h, clusterPin(ctx, nil, h, clusterModel{}), tc.mark)
+			waits := (&clusterDelete{r: r, h: h, onBusy: destroyCancels, keep: true, mark: tc.mark, diags: &ds}).start(ctx)
 			mu.Lock()
 			defer mu.Unlock()
 			wantReads := 5
@@ -170,7 +174,10 @@ func TestHeldClusterPolicies(t *testing.T) {
 			} else if dropped {
 				wantReads = 0
 			}
-			if waits != tc.deletes || (writes == 1) != tc.deletes || reads != wantReads ||
+			if tc.deletes {
+				wantReads++
+			}
+			if waits != tc.deletes || writes > 1 || (writes == 1) != tc.deletes || reads != wantReads ||
 				(tc.destroyMessage == "" && len(ds) != 0) || !strings.Contains(diagText(ds), tc.destroyMessage) {
 				t.Errorf("%d reads, %d deletes, waits %t, diagnostics:\n%s", reads, writes, waits, diagText(ds))
 			}
@@ -245,7 +252,7 @@ func (p *identityAPI) server(t *testing.T) *httptest.Server {
 func (p *identityAPI) update(t *testing.T, state, plan map[string]tftypes.Value) resource.UpdateResponse {
 	t.Helper()
 	server := p.server(t)
-	r := &clusterResource{meta: testClusterMeta(t, server.URL, 5*time.Second)}
+	r := withMeta(&clusterResource{}, testClusterMeta(t, server.URL, 5*time.Second))
 	if p.retrying {
 		rt := noWaitRetry(testTransport(t))
 		client, err := k0rdent.New(server.URL, k0rdent.WithTransport(rt))
@@ -303,10 +310,33 @@ func TestUpdateReadFailureKeepsTheObservedRow(t *testing.T) {
 		if !resp.Diagnostics.HasError() || strings.Contains(text, "Value Conversion Error") {
 			t.Fatalf("read %d answering 403 gave:\n%s", failing, text)
 		}
+		if failing == 1 && (!strings.Contains(text, "Could not read the cluster before updating it") || len(p.writes()) != 0) {
+			t.Errorf("expected a failed preflight with no writes, got %v and %s", p.writes(), text)
+		}
 		got := recordedModel(t, resp)
 		if got.ID.ValueString() != "c1" || got.UID.ValueString() != identityHeld || got.DisplayName.ValueString() != "old" {
 			t.Errorf("read %d answering 403 recorded id %s, UID %s, display_name %s, want the observed row", failing, got.ID, got.UID, got.DisplayName)
 		}
+	}
+}
+
+// The preflight's one read is the only check before the metadata write.
+func TestUpdatePreflightRefusesAnotherUID(t *testing.T) {
+	t.Parallel()
+	p := &identityAPI{groups: []any{}, onGet: func(n int, body map[string]any) int {
+		if n == 1 {
+			body["uid"] = identityOther
+		}
+		return http.StatusOK
+	}}
+	resp := p.update(t,
+		map[string]tftypes.Value{"display_name": str("old"), "uid": str(identityHeld), "state": str("active")},
+		map[string]tftypes.Value{"display_name": str("new"), "uid": str(identityHeld), "state": str("active")})
+	if calls := p.writes(); len(calls) != 0 || !strings.Contains(diagText(resp.Diagnostics), "update preflight returned UID") {
+		t.Errorf("calls %v after the preflight read another UID:\n%s", calls, diagText(resp.Diagnostics))
+	}
+	if got := recordedModel(t, resp); got.DisplayName.ValueString() != "old" {
+		t.Errorf("refusal recorded display_name %s, want the observed \"old\"", got.DisplayName)
 	}
 }
 
@@ -326,8 +356,8 @@ func TestRefusalAfterAWriteSaysWhatWasSent(t *testing.T) {
 		{"security groups", map[string]tftypes.Value{"display_name": str("old"), "security_groups": stringList("a")},
 			map[string]tftypes.Value{"display_name": str("old"), "security_groups": stringList("b")},
 			1, "The security group update was sent. Nothing more was written. Plan again"},
-		{"storage", map[string]tftypes.Value{"display_name": str("old"), nameStorageCeilingGiB: tftypes.NewValue(tftypes.Number, 10)},
-			map[string]tftypes.Value{"display_name": str("old"), nameStorageCeilingGiB: tftypes.NewValue(tftypes.Number, 20)},
+		{"storage", map[string]tftypes.Value{"display_name": str("old"), "storage_ceiling_gib": tftypes.NewValue(tftypes.Number, 10)},
+			map[string]tftypes.Value{"display_name": str("old"), "storage_ceiling_gib": tftypes.NewValue(tftypes.Number, 20)},
 			1, "The storage raise was sent. Nothing more was written. Plan again"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -374,8 +404,8 @@ func TestReadErrorAfterAWriteSaysWhatWasSent(t *testing.T) {
 		{"metadata then groups", map[string]tftypes.Value{"display_name": str("old"), "security_groups": stringList("a")},
 			map[string]tftypes.Value{"display_name": str("new"), "security_groups": stringList("b")},
 			1, "The metadata update was sent. Nothing more was written. Plan again"},
-		{"storage wait", map[string]tftypes.Value{"display_name": str("old"), nameStorageCeilingGiB: tftypes.NewValue(tftypes.Number, 10)},
-			map[string]tftypes.Value{"display_name": str("old"), nameStorageCeilingGiB: tftypes.NewValue(tftypes.Number, 20)},
+		{"storage wait", map[string]tftypes.Value{"display_name": str("old"), "storage_ceiling_gib": tftypes.NewValue(tftypes.Number, 10)},
+			map[string]tftypes.Value{"display_name": str("old"), "storage_ceiling_gib": tftypes.NewValue(tftypes.Number, 20)},
 			1, "The storage raise was sent. Nothing more was written. Plan again"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -398,6 +428,12 @@ func TestReadErrorAfterAWriteSaysWhatWasSent(t *testing.T) {
 			text := strings.Join(strings.Fields(diagText(resp.Diagnostics)), " ")
 			if calls := p.writes(); len(calls) != 1 {
 				t.Fatalf("calls = %v, want one write", calls)
+			}
+			if strings.Contains(text, "before updating it") {
+				t.Errorf("read after the write reported as preflight: %s", text)
+			}
+			if tc.name == "metadata confirm" && !strings.Contains(text, "Could not confirm the cluster state") {
+				t.Errorf("missing confirmation failure: %s", text)
 			}
 			if !resp.Diagnostics.HasError() || strings.Count(text, tc.want) != 1 {
 				t.Errorf("the read error after the write says:\n%s", text)
@@ -545,7 +581,7 @@ func TestHeldDeleteResend(t *testing.T) {
 		{502, 2, "active", false, true, ""},
 		{504, 2, "failed", false, true, ""},
 		{0, 2, "active", false, true, ""},
-		{504, maxDeleteAsks, "active", true, false, ""},
+		{504, maxDeleteAsks, "active", true, false, wantDeleteRetryAdvice},
 		{503, 0, "active", true, false, "503"},
 	} {
 		t.Run(fmt.Sprintf("%d then %s, repeated %t", tc.status, tc.after, tc.always), func(t *testing.T) {
@@ -591,10 +627,12 @@ func TestHeldDeleteResend(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			r := &clusterResource{meta: &Meta{Client: client, Region: "test", Project: "test",
-				Wait: waitConfig{Timeout: 5 * time.Second, Interval: time.Millisecond}}}
+			r := withMeta(&clusterResource{}, &Meta{Client: client, Region: "test", Project: "test",
+				Wait: waitConfig{Timeout: 5 * time.Second, Interval: time.Millisecond}})
 			var diags diag.Diagnostics
-			waits := r.startDelete(context.Background(), heldTestCluster(r, identityHeld), destroyCancels, true, createRecord{}, &diags)
+			h := heldTestCluster(r, identityHeld)
+			ctx := clusterDeleteContext(t.Context(), h, clusterPin(t.Context(), nil, h, clusterModel{}), createRecord{})
+			waits := (&clusterDelete{r: r, h: h, onBusy: destroyCancels, keep: true, diags: &diags}).start(ctx)
 			mu.Lock()
 			defer mu.Unlock()
 			want := tc.deletes
@@ -613,6 +651,103 @@ func TestHeldDeleteResend(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+type lostReplacementDeleteFixture struct {
+	t       *testing.T
+	record  createRecord
+	mu      sync.Mutex
+	writes  []string
+	dropped bool
+	reread  bool
+}
+
+func (f *lostReplacementDeleteFixture) ServeHTTP(w http.ResponseWriter, req *http.Request) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	switch {
+	case req.Method == http.MethodPost && strings.HasSuffix(req.URL.Path, "/auth/token"):
+		writeTestJSON(f.t, w, http.StatusOK, map[string]any{"access_token": "t", "token_type": "Bearer", "expires_in": 900})
+	case req.Method == http.MethodGet && req.URL.Path == identityPath:
+		completed := f.record.CompletedAt
+		if f.dropped {
+			completed = completed.Add(time.Second)
+			f.reread = true
+		}
+		body := keptPlatformBody()
+		body["state"] = failedState
+		body["stateReason"] = "RESERVATION_FAILED"
+		body["operation"] = map[string]any{
+			"executionId": f.record.Execution, "status": "failed", "completedAt": completed,
+		}
+		writeTestJSON(f.t, w, http.StatusOK, body)
+	case req.Method == http.MethodGet:
+		writeTestJSON(f.t, w, http.StatusOK, map[string]any{"items": []any{}, "events": []any{}})
+	default:
+		f.writes = append(f.writes, req.Method+" "+req.URL.Path)
+		if req.Method != http.MethodDelete || req.URL.Path != identityPath || f.dropped {
+			writeTestError(f.t, w, http.StatusBadRequest, "unexpected write")
+			return
+		}
+		f.dropped = loseAnswer(f.t, w)
+	}
+}
+
+func TestSavedClusterReplacementRefusesDeleteResendAfterCompletionChanges(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	record := createRecord{UID: identityHeld, Execution: pendingExecution, CompletedAt: pendingCompleted}
+	fixture := &lostReplacementDeleteFixture{t: t, record: record}
+	server := httptest.NewServer(fixture)
+	t.Cleanup(server.Close)
+
+	run := newProtocolRun(t, server.URL, clusterResourceSuffix, map[string]tftypes.Value{
+		"id": str("c1"), "cluster_type": str("/v1/regions/test/compute/cluster-types/test"),
+		"display_name": str("old"), "node_pool": workersValue(1), onCreateTimeoutAttribute: str(createTimeoutKeeps),
+	}, nil)
+	prior, uidPrivate := failedClusterPrior(t, run)
+	var keys memPrivate
+	if decodeErr := json.Unmarshal(uidPrivate, &keys); decodeErr != nil {
+		t.Fatal(decodeErr)
+	}
+	if ds := record.save(ctx, keys); ds.HasError() {
+		t.Fatal(ds)
+	}
+	private, err := json.Marshal(keys)
+	if err != nil {
+		t.Fatal(err)
+	}
+	refreshed, refreshedPrivate := run.read(prior, private)
+	plan := run.plan(refreshed, refreshedPrivate)
+	if len(plan.replace) != 1 || plan.replace[0].String() != tftypes.NewAttributePath().WithAttributeName(nameState).String() {
+		t.Fatalf("replacement paths = %v, want only state", plan.replace)
+	}
+	fixture.mu.Lock()
+	writesBeforeApply := len(fixture.writes)
+	fixture.mu.Unlock()
+	if writesBeforeApply != 0 {
+		t.Fatalf("writes before apply = %d, want none", writesBeforeApply)
+	}
+
+	// Terraform begins a destroy-first replacement by applying a null planned state.
+	got := run.destroy(refreshed, plan.private)
+	fixture.mu.Lock()
+	if len(fixture.writes) != 1 || fixture.writes[0] != "DELETE "+identityPath || !fixture.dropped || !fixture.reread {
+		t.Errorf("writes = %v, reply lost = %t, changed completion read = %t; want one DELETE followed by a read of changed proof", fixture.writes, fixture.dropped, fixture.reread)
+	}
+	fixture.mu.Unlock()
+
+	errs := diagnosticErrors(got.diags)
+	if len(errs) != 1 || !strings.HasPrefix(errs[0], "Could not delete the cluster: ") {
+		t.Fatalf("expected one delete error, got %s", protoDiagText(got.diags))
+	}
+	containsAll(t, "the delete refusal", errs[0], "EOF", "the cluster stays in state", "make a new plan and apply it")
+	if !got.state.Equal(refreshed) || protocolPrivateUID(t, got.private) != identityHeld {
+		t.Fatal("the refused delete did not retain the original failed row and UID")
+	}
+	if proof := protocolCreateRecord(t, got.private); proof.UID != record.UID || proof.Execution != record.Execution || !proof.CompletedAt.Equal(record.CompletedAt) {
+		t.Errorf("retained create record = %+v, want UID, execution and completion from %+v", proof, record)
 	}
 }
 

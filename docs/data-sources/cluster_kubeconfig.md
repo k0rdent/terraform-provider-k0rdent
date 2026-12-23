@@ -5,7 +5,7 @@ subcategory: ""
 description: |-
   Deprecated: This data source stops working when the platform moves to API 1.4, which removes kubeconfig records. It's removed in v1.0.0. Move to the k0rdent_cluster_kubeconfig ephemeral resource's raw attribute for the kubeconfig now. For readiness, use state on the k0rdent_kubernetes_cluster resource or data source.
   Facts about a cluster's kubeconfig: which one, and whether it is usable. For the kubeconfig itself use the ephemeral resource of the same name.
-  The platform issues a cluster's kubeconfig shortly after the cluster becomes active. On an active cluster this waits up to two minutes for that, within the provider's operation_timeout. On a cluster still creating or updating, or failed, it fails at once rather than hold a plan for the length of a provisioning.
+  The platform issues a cluster's kubeconfig shortly after the cluster becomes active. On an active cluster, an empty kubeconfig list waits up to two minutes for issuance, within the provider's operation_timeout. A nonempty list ends the wait at once. With no id, the first active record is selected. If none is active, the data source returns the first record with a warning. If the list is empty and the cluster is still creating, updating, or failed, the data source fails at once. This keeps the plan from waiting for provisioning.
   Set cluster_id = <cluster>.id for a cluster created in the same apply. That reference makes Terraform wait for the create before reading. A depends_on on the cluster does the same for a cluster named some other way.
 ---
 
@@ -15,7 +15,7 @@ description: |-
 
 Facts about a cluster's kubeconfig: which one, and whether it is usable. For the kubeconfig itself use the ephemeral resource of the same name.
 
-The platform issues a cluster's kubeconfig shortly after the cluster becomes active. On an active cluster this waits up to two minutes for that, within the provider's `operation_timeout`. On a cluster still creating or updating, or `failed`, it fails at once rather than hold a plan for the length of a provisioning.
+The platform issues a cluster's kubeconfig shortly after the cluster becomes active. On an active cluster, an empty kubeconfig list waits up to two minutes for issuance, within the provider's `operation_timeout`. A nonempty list ends the wait at once. With no `id`, the first `active` record is selected. If none is active, the data source returns the first record with a warning. If the list is empty and the cluster is still creating, updating, or `failed`, the data source fails at once. This keeps the plan from waiting for provisioning.
 
 Set `cluster_id = <cluster>.id` for a cluster created in the same apply. That reference makes Terraform wait for the create before reading. A `depends_on` on the cluster does the same for a cluster named some other way.
 
@@ -51,7 +51,7 @@ output "kubeconfig_status" {
 
 ### Read-Only
 
-- `available` (Number) How many kubeconfig records the platform lists for this cluster, including earlier attempts that failed. One of them is usable.
+- `available` (Number) How many kubeconfig records the platform lists for this cluster, including earlier attempts that failed. Use `status` to check whether the selected record is active.
 - `issued_for` (String) Who the stored kubeconfig record names. The record grants nothing itself: the token in a kubeconfig is minted for whoever reads it.
 - `status` (String) Lifecycle status: `active` is usable, `failed` is terminal. The platform's list excludes `pending`, `revoking` and `revoked`.
 

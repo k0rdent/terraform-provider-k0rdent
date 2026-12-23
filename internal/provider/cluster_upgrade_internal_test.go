@@ -10,9 +10,11 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/hashicorp/terraform-plugin-framework/attr"
 	"github.com/hashicorp/terraform-plugin-framework/diag"
 	"github.com/hashicorp/terraform-plugin-framework/path"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
@@ -36,18 +38,20 @@ func verRef(n int) string { return upgradeTypeRef + "/versions/" + ver(n) }
 // otherwise for a version. Like the platform, it checks a scale against the
 // bound version's bounds and an upgrade against the target's.
 type upgradeAPI struct {
-	mu       sync.Mutex
-	bound    int
-	target   int
-	state    string
-	reads    int // reads while updating; the cluster settles on the second
-	workers  int
-	bounds   map[int][2]int  // min and max of the workers pool at a version
-	bmaas    map[int]bool    // versions with no Kubernetes configuration
-	failInto int             // an upgrade into this version settles failed
-	refuse   map[int]int     // status to answer an upgrade into this version with
-	bare404  *notFoundAnswer // when set, a refused 404 is answered with this instead
-	calls    []string        // "upgrade N" and "scale N", in order
+	mu        sync.Mutex
+	bound     int
+	target    int
+	execution string
+	state     string
+	reads     int // reads while updating; the cluster settles on the second
+	workers   int
+	bounds    map[int][2]int  // min and max of the workers pool at a version
+	gpuPool   bool            // the catalog includes a second pool with a zero default
+	bmaas     map[int]bool    // versions with no Kubernetes configuration
+	failInto  int             // an upgrade into this version settles failed
+	refuse    map[int]int     // status to answer an upgrade into this version with
+	bare404   *notFoundAnswer // when set, a refused 404 is answered with this instead
+	calls     []string        // "upgrade N" and "scale N", in order
 
 	goneAtRead int    // the cluster read with this number, from 1, and every later one answer 404
 	stuck      bool   // an accepted upgrade settles `active` without moving the version
@@ -97,6 +101,8 @@ type upgradeAPI struct {
 	// forbiddenAfterWrite answers every cluster read after the first upgrade
 	// or scale with a 403.
 	forbiddenAfterWrite bool
+	omitPoolsAt         int
+	decorateRead        func(bound int, body map[string]any)
 }
 
 // k8sAt is the Kubernetes version that version n carries.
@@ -131,7 +137,25 @@ func versionIndex(id string) int {
 	return 0
 }
 
+func (a *upgradeAPI) operation() map[string]any {
+	status := "succeeded"
+	switch a.state {
+	case "updating":
+		status = "running"
+	case "failed":
+		status = "failed"
+	}
+	return map[string]any{"executionId": a.execution, "status": status}
+}
+
 func (a *upgradeAPI) serve(t *testing.T) *httptest.Server {
+	t.Helper()
+	server := httptest.NewServer(a.handler(t))
+	t.Cleanup(server.Close)
+	return server
+}
+
+func (a *upgradeAPI) handler(t *testing.T) http.Handler {
 	t.Helper()
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /v1/regions/{r}/compute/cluster-types/gpu/versions", func(w http.ResponseWriter, _ *http.Request) {
@@ -161,9 +185,11 @@ func (a *upgradeAPI) serve(t *testing.T) *httptest.Server {
 			return
 		}
 		lo, hi := a.boundsAt(n)
-		body := map[string]any{"id": "gpu", "version": n, "nodePools": []any{
-			map[string]any{"id": "workers", "role": "worker", "nodeCountMin": lo, "nodeCountMax": hi},
-		}}
+		pools := []any{map[string]any{"id": "workers", "role": "worker", "nodeCountMin": lo, "nodeCountMax": hi}}
+		if a.gpuPool {
+			pools = append(pools, map[string]any{"id": "gpu", "role": "worker", "nodeCountDefault": 0})
+		}
+		body := map[string]any{"id": "gpu", "version": n, "nodePools": pools}
 		if !a.bmaas[n] {
 			body["k8s"] = map[string]any{"clusterTemplateName": "t", "clusterTemplateVersion": "v", "k0sVersion": k8sAt(n)}
 		}
@@ -197,8 +223,10 @@ func (a *upgradeAPI) serve(t *testing.T) *httptest.Server {
 			}
 		}
 		body := map[string]any{
-			"id": "c1", "clusterType": a.origin + verRef(a.bound), "state": a.state,
-			"nodePools": []any{map[string]any{"id": "workers", "nodeCount": a.workers}},
+			"id": "c1", "uid": identityHeld, "clusterType": a.origin + verRef(a.bound), "state": a.state,
+		}
+		if a.bound != a.omitPoolsAt {
+			body["nodePools"] = []any{map[string]any{"id": "workers", "nodeCount": a.workers}}
 		}
 		if a.state == "failed" {
 			body["stateMessage"] = "the upgrade did not reconcile"
@@ -208,6 +236,12 @@ func (a *upgradeAPI) serve(t *testing.T) *httptest.Server {
 		}
 		if a.ceiling > 0 {
 			body["storage"] = map[string]any{"ceilingGiB": a.ceiling}
+		}
+		if a.execution != "" {
+			body["operation"] = a.operation()
+		}
+		if a.decorateRead != nil {
+			a.decorateRead(a.bound, body)
 		}
 		writeJSON(w, body)
 	})
@@ -275,7 +309,8 @@ func (a *upgradeAPI) serve(t *testing.T) *httptest.Server {
 			status = http.StatusUnprocessableEntity
 		default:
 			a.state, a.target, a.upgrading = "updating", n, true
-			writeJSON(w, map[string]any{"id": "c1", "clusterType": verRef(a.bound), "state": a.state})
+			a.execution = fmt.Sprintf("upgrade-%d", len(a.calls))
+			writeJSON(w, map[string]any{"id": "c1", "clusterType": verRef(a.bound), "state": a.state, "operation": a.operation()})
 			return
 		}
 		if status == http.StatusNotFound && a.bare404 != nil {
@@ -316,15 +351,13 @@ func (a *upgradeAPI) serve(t *testing.T) *httptest.Server {
 	mux.HandleFunc("GET /v1/regions/{r}/projects/{p}/networking/vpcs", func(w http.ResponseWriter, _ *http.Request) {
 		writeJSON(w, map[string]any{"items": []any{}})
 	})
-	server := httptest.NewServer(mux)
-	t.Cleanup(server.Close)
-	return server
+	return mux
 }
 
 func workersValue(n int) tftypes.Value {
-	obj := tftypes.Object{AttributeTypes: map[string]tftypes.Type{"node_count": tftypes.Number}}
+	obj := clusterPoolTFType()
 	return tftypes.NewValue(tftypes.Map{ElementType: obj}, map[string]tftypes.Value{
-		"workers": tftypes.NewValue(obj, map[string]tftypes.Value{"node_count": tftypes.NewValue(tftypes.Number, n)}),
+		"workers": clusterPoolTFValue(n),
 	})
 }
 
@@ -335,9 +368,14 @@ func clusterValues(clusterType, resolved string, workers int, state string) map[
 	}
 	if resolved != "" {
 		v["cluster_type_resolved"] = str(resolved)
+	} else if state == "" {
+		// As in markClusterVersionUnknown, the upgrade will resolve the binding.
+		v["cluster_type_resolved"] = unknownString
+		v["kubernetes_version"] = unknownString
 	}
 	if state != "" {
 		v["state"] = str(state)
+		v["uid"] = str(identityHeld)
 	}
 	return v
 }
@@ -347,8 +385,9 @@ func clusterValues(clusterType, resolved string, workers int, state string) map[
 func runUpgrade(t *testing.T, api *upgradeAPI, target, workers int) resource.UpdateResponse {
 	t.Helper()
 	server := api.serve(t)
-	r := &clusterResource{meta: testClusterMeta(t, server.URL, time.Minute)}
-	stateRaw, s := testValue(t, r, clusterValues(verRef(api.bound), verRef(api.bound), api.workers, api.state))
+	r := withMeta(&clusterResource{}, testClusterMeta(t, server.URL, time.Minute))
+	prior := clusterValues(verRef(api.bound), verRef(api.bound), api.workers, api.state)
+	stateRaw, s := testValue(t, r, prior)
 	planRaw, _ := testValue(t, r, clusterValues(verRef(target), "", workers, ""))
 	resp := resource.UpdateResponse{State: tfsdk.State{Raw: planRaw, Schema: s.Schema}}
 	r.Update(context.Background(), resource.UpdateRequest{
@@ -365,6 +404,47 @@ func stateAttr(t *testing.T, s tfsdk.State, name string) string {
 		t.Fatalf("read %s: %v", name, d)
 	}
 	return v.ValueString()
+}
+
+func TestRefusedVersionPlanLeavesPoolMetadataOpenForRecovery(t *testing.T) {
+	r := &clusterResource{}
+	priorRaw, schema := testValue(t, r, clusterValues(verRef(1), verRef(1), 2, "failed"))
+	plannedRaw, _ := testValue(t, r, clusterValues(verRef(2), verRef(1), 2, "failed"))
+	prior := tfsdk.State{Raw: priorRaw, Schema: schema.Schema}
+	resp := resource.ModifyPlanResponse{Plan: tfsdk.Plan{Raw: plannedRaw, Schema: schema.Schema}}
+	r.planVersionChange(t.Context(), resource.ModifyPlanRequest{State: prior}, &resp, clusterVersionIntent{})
+	if resp.Diagnostics.HasError() || len(resp.Diagnostics.Warnings()) == 0 {
+		t.Fatalf("want a warning for the refused version change: %v", resp.Diagnostics)
+	}
+	for _, name := range []string{nameLabels, nameTaints} {
+		var planned attr.Value
+		if d := resp.Plan.GetAttribute(t.Context(), path.Root(nameNodePool).AtMapKey("workers").AtName(name), &planned); d.HasError() {
+			t.Fatal(d)
+		}
+		if !planned.IsUnknown() {
+			t.Errorf("%s = %v, want unknown so the cluster can recover and upgrade", name, planned)
+		}
+	}
+}
+
+func TestLegacyClusterPlansPoolMetadataWithoutRefresh(t *testing.T) {
+	ctx := t.Context()
+	r := &clusterResource{}
+	priorValues := clusterValues(verRef(1), verRef(1), 2, "active")
+	delete(priorValues, "uid")
+	prior, schema := testValue(t, r, priorValues)
+	plan := resource.ModifyPlanResponse{Plan: tfsdk.Plan{Raw: prior, Schema: schema.Schema}}
+	markClusterPoolMetadataUnknown(ctx, &plan)
+	keepManagedPoolMetadata(ctx, tfsdk.State{Raw: prior, Schema: schema.Schema}, &plan)
+	for _, name := range []string{nameLabels, nameTaints} {
+		var planned attr.Value
+		if d := plan.Plan.GetAttribute(ctx, path.Root(nameNodePool).AtMapKey("workers").AtName(name), &planned); d.HasError() {
+			t.Fatal(d)
+		}
+		if !planned.IsUnknown() {
+			t.Errorf("old state without a UID pinned %s to %v", name, planned)
+		}
+	}
 }
 
 func TestUpgradePath(t *testing.T) {
@@ -615,10 +695,15 @@ func TestAnUpgradeWaitsForABusyClusterFirst(t *testing.T) {
 	}
 }
 
-// A pool missing from prior state is compared with the count the platform
-// reports, not assumed to be growing: a request that mixes an increase with a
-// decrease is refused.
+// A saved pool with an unrecorded count uses the count the platform reports.
+// An increase and a decrease must be sent in separate requests.
 func TestScaleComparesWithThePlatformsCount(t *testing.T) {
+	t.Run("unrecorded count", func(t *testing.T) { checkScaleComparesWithThePlatformsCount(t, true) })
+	t.Run("absent from saved state", func(t *testing.T) { checkScaleComparesWithThePlatformsCount(t, false) })
+}
+
+func checkScaleComparesWithThePlatformsCount(t *testing.T, savedKey bool) {
+	t.Helper()
 	var mu sync.Mutex
 	var sent []string
 	counts := map[string]int{"workers": 2, "gpus": 1}
@@ -639,21 +724,18 @@ func TestScaleComparesWithThePlatformsCount(t *testing.T) {
 				counts[pool.Id] = pool.NodeCount
 			}
 		}
-		writeJSON(w, map[string]any{"id": "c1", "clusterType": upgradeTypeRef, "state": "active", "nodePools": []any{
+		writeJSON(w, map[string]any{"id": "c1", "uid": identityHeld, "clusterType": upgradeTypeRef, "state": "active", "nodePools": []any{
 			map[string]any{"id": "workers", "nodeCount": counts["workers"]},
 			map[string]any{"id": "gpus", "nodeCount": counts["gpus"]},
 		}})
 	}))
 	t.Cleanup(server.Close)
 
-	r := &clusterResource{meta: testClusterMeta(t, server.URL, time.Minute)}
-	obj := tftypes.Object{AttributeTypes: map[string]tftypes.Type{"node_count": tftypes.Number}}
-	pools := func(counts map[string]int) tftypes.Value {
-		m := map[string]tftypes.Value{}
-		for id, n := range counts {
-			m[id] = tftypes.NewValue(obj, map[string]tftypes.Value{"node_count": tftypes.NewValue(tftypes.Number, n)})
-		}
-		return tftypes.NewValue(tftypes.Map{ElementType: obj}, m)
+	r := withMeta(&clusterResource{}, testClusterMeta(t, server.URL, time.Minute))
+	pools := func(workers, gpus tftypes.Value) tftypes.Value {
+		return tftypes.NewValue(tftypes.Map{ElementType: clusterPoolTFType()}, map[string]tftypes.Value{
+			"workers": workers, "gpus": gpus,
+		})
 	}
 	base := func(p tftypes.Value) map[string]tftypes.Value {
 		return map[string]tftypes.Value{
@@ -661,18 +743,30 @@ func TestScaleComparesWithThePlatformsCount(t *testing.T) {
 			"cluster_type": str(upgradeTypeRef), "cluster_type_resolved": str(upgradeTypeRef), "node_pool": p,
 		}
 	}
-	stateRaw, s := testValue(t, r, base(pools(map[string]int{"gpus": 1})))
-	planRaw, _ := testValue(t, r, base(pools(map[string]int{"gpus": 3, "workers": 1})))
+	priorPools := map[string]tftypes.Value{"gpus": clusterPoolTFValue(1)}
+	if savedKey {
+		priorPools["workers"] = clusterPoolTFValueWithoutCount(t)
+	}
+	prior := base(tftypes.NewValue(tftypes.Map{ElementType: clusterPoolTFType()}, priorPools))
+	prior["uid"] = str(identityHeld)
+	stateRaw, s := testValue(t, r, prior)
+	planRaw, _ := testValue(t, r, base(pools(clusterPoolTFValue(1), clusterPoolTFValue(3))))
 	resp := resource.UpdateResponse{State: tfsdk.State{Raw: planRaw, Schema: s.Schema}}
 	r.Update(context.Background(), resource.UpdateRequest{
 		State: tfsdk.State{Raw: stateRaw, Schema: s.Schema},
 		Plan:  tfsdk.Plan{Raw: planRaw, Schema: s.Schema},
 	}, &resp)
+	mu.Lock()
+	defer mu.Unlock()
+	if !savedKey {
+		if got := diagText(resp.Diagnostics); !strings.Contains(got, `node pool "workers" changed since the plan`) || len(sent) != 0 {
+			t.Fatalf("update: %s, scale requests %v, want stale plan and zero writes", got, sent)
+		}
+		return
+	}
 	if resp.Diagnostics.HasError() {
 		t.Fatalf("update: %v", resp.Diagnostics.Errors())
 	}
-	mu.Lock()
-	defer mu.Unlock()
 	want := []string{`{"nodePools":[{"id":"gpus","nodeCount":3}]}`, `{"nodePools":[{"id":"workers","nodeCount":1}]}`}
 	if !slices.Equal(sent, want) {
 		t.Errorf("scale requests = %v, want %v", sent, want)
@@ -688,7 +782,7 @@ func planUpgrade(t *testing.T, meta *Meta, bound, target, state string) resource
 
 func planWith(t *testing.T, meta *Meta, prior, planned map[string]tftypes.Value) resource.ModifyPlanResponse {
 	t.Helper()
-	r := &clusterResource{meta: meta}
+	r := withMeta(&clusterResource{}, meta)
 	stateRaw, s := testValue(t, r, prior)
 	planRaw, _ := testValue(t, r, planned)
 	resp := resource.ModifyPlanResponse{Plan: tfsdk.Plan{Raw: planRaw, Schema: s.Schema}}
@@ -720,6 +814,24 @@ func TestPlanSaysHowManyStepsAnUpgradeTakes(t *testing.T) {
 	}
 	if !resolvedIsUnknown(t, resp) {
 		t.Error("cluster_type_resolved is planned known, so the apply would be inconsistent")
+	}
+}
+
+func TestUpgradePlanRejectsPoolCountOutsideFinalHopBounds(t *testing.T) {
+	api := &upgradeAPI{bound: 1, state: "active", workers: 2, bounds: map[int][2]int{
+		2: {1, 3},
+		4: {1, 2},
+	}}
+	resp := planWith(t, testClusterMeta(t, api.serve(t).URL, time.Minute),
+		clusterValues(verRef(1), verRef(1), 2, "active"), clusterValues(verRef(4), verRef(1), 3, "active"))
+	errs := resp.Diagnostics.Errors()
+	if len(errs) != 1 || !strings.Contains(errs[0].Detail(), "workers") || !strings.Contains(errs[0].Detail(), ver(4)) {
+		t.Fatalf("expected a pool count error for the final hop: %v", resp.Diagnostics)
+	}
+	api.mu.Lock()
+	defer api.mu.Unlock()
+	if len(api.calls) != 0 {
+		t.Errorf("planning sent writes: %v", api.calls)
 	}
 }
 
@@ -798,12 +910,12 @@ func TestApplyRefusesAVersionChangeBeforeAnyRequest(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			tc.api.ceiling = 100
 			server := tc.api.serve(t)
-			r := &clusterResource{meta: testClusterMeta(t, server.URL, time.Minute)}
+			r := withMeta(&clusterResource{}, testClusterMeta(t, server.URL, time.Minute))
 			prior := clusterValues(tc.bound, tc.bound, 2, tc.state)
-			prior[nameStorageCeilingGiB] = tftypes.NewValue(tftypes.Number, 100)
+			prior["storage_ceiling_gib"] = tftypes.NewValue(tftypes.Number, 100)
 			prior["display_name"] = str("before")
 			planned := clusterValues(tc.target, "", 3, "")
-			planned[nameStorageCeilingGiB] = tftypes.NewValue(tftypes.Number, 200)
+			planned["storage_ceiling_gib"] = tftypes.NewValue(tftypes.Number, 200)
 			planned["display_name"] = str("after")
 			stateRaw, s := testValue(t, r, prior)
 			planRaw, _ := testValue(t, r, planned)
@@ -866,7 +978,7 @@ func TestAKeptFailedClusterIsNotAskedToKeepIt(t *testing.T) {
 	}
 	saysKeep(t, "the warning", refusal, false)
 
-	r := &clusterResource{meta: meta}
+	r := withMeta(&clusterResource{}, meta)
 	stateRaw, s := testValue(t, r, prior)
 	planRaw, _ := testValue(t, r, planned)
 	update := resource.UpdateResponse{State: tfsdk.State{Raw: stateRaw, Schema: s.Schema}}
@@ -887,7 +999,7 @@ func TestACancelledFailedClusterIsNotAskedToKeepIt(t *testing.T) {
 	api := &upgradeAPI{bound: 2, state: "failed", workers: 2}
 	server := api.serve(t)
 	meta := testClusterMeta(t, server.URL, time.Minute)
-	r := &clusterResource{meta: meta}
+	r := withMeta(&clusterResource{}, meta)
 	stateRaw, s := testValue(t, r, clusterValues(verRef(2), verRef(2), 2, "failed"))
 	planRaw, _ := testValue(t, r, clusterValues(verRef(4), verRef(2), 2, "failed"))
 	req := resource.ModifyPlanRequest{
@@ -912,7 +1024,7 @@ func TestACancelledFailedClusterIsNotAskedToKeepIt(t *testing.T) {
 	}
 	saysKeep(t, "the warning", refusal, false)
 
-	cr := &clusterResource{meta: meta}
+	cr := withMeta(&clusterResource{}, meta)
 	stateRaw, s = testValue(t, cr, clusterValues(verRef(2), verRef(2), 2, "failed"))
 	planRaw, _ = testValue(t, cr, clusterValues(verRef(4), verRef(2), 2, "failed"))
 	update := resource.UpdateResponse{State: tfsdk.State{Raw: stateRaw, Schema: s.Schema}}
@@ -1025,11 +1137,12 @@ func mustUUID(t *testing.T, s string) openapi_types.UUID {
 func runUpgradeWithin(t *testing.T, api *upgradeAPI, target, workers int, timeout time.Duration) resource.UpdateResponse {
 	t.Helper()
 	server := api.serve(t)
-	r := &clusterResource{meta: testClusterMeta(t, server.URL, timeout)}
+	r := withMeta(&clusterResource{}, testClusterMeta(t, server.URL, timeout))
 	// A wait that never settles polls until its timeout, and at 1µs it
 	// would spin a CPU for all of it.
 	r.meta.Wait.Interval = 10 * time.Millisecond
-	stateRaw, s := testValue(t, r, clusterValues(verRef(api.bound), verRef(api.bound), api.workers, api.state))
+	prior := clusterValues(verRef(api.bound), verRef(api.bound), api.workers, api.state)
+	stateRaw, s := testValue(t, r, prior)
 	planRaw, _ := testValue(t, r, clusterValues(verRef(target), "", workers, ""))
 	resp := resource.UpdateResponse{State: tfsdk.State{Raw: planRaw, Schema: s.Schema}}
 	r.Update(context.Background(), resource.UpdateRequest{
@@ -1125,17 +1238,152 @@ func TestUpgradeAndScaleWaitErrorsSayWhatWasSent(t *testing.T) {
 	}
 }
 
+func clusterWriteContext(ctx context.Context, h heldCluster) context.Context {
+	u := &clusterUpdate{h: h}
+	return u.permit(ctx, &objectPin{target: h.target, id: h.id, uid: h.uid})
+}
+
+// Every upgrade read that records state, drives the next write or decides a
+// resend requires the held UID, read after read. Read 1 is the preflight wait,
+// and read 2 drives the step. The gate reads third. A refused step records read 4.
+// A 409 reads the cluster before sending the step again.
+type upgradeIdentityCase struct {
+	name    string
+	refuse  int
+	otherAt int
+	upgrade int
+}
+
+func TestUpgradeReadsRequireTheHeldUID(t *testing.T) {
+	t.Parallel()
+	const held, other = "00000000-0000-4000-8000-000000000009", "00000000-0000-4000-8000-000000000123"
+	for _, tc := range []upgradeIdentityCase{
+		{"pass", 0, 2, 0},
+		{"reached", http.StatusNotFound, 4, 1},
+		{"refused", http.StatusConflict, 4, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			checkUpgradeReadIdentity(t, tc, held, other)
+		})
+	}
+}
+
+func checkUpgradeReadIdentity(t *testing.T, tc upgradeIdentityCase, held, other string) {
+	t.Parallel()
+	api := &upgradeAPI{bound: 1, state: "active", workers: 2, uidAt: func(n int) string {
+		if n >= tc.otherAt {
+			return other
+		}
+		return held
+	}}
+	if tc.refuse != 0 {
+		api.refuse = map[int]int{2: tc.refuse}
+	}
+	server := api.serve(t)
+	r := withMeta(&clusterResource{}, testClusterMeta(t, server.URL, time.Minute))
+	stateRaw, s := testValue(t, r, clusterValues(verRef(1), verRef(1), 2, "active"))
+	planRaw, _ := testValue(t, r, clusterValues(verRef(2), "", 2, ""))
+	var plan clusterModel
+	if d := (tfsdk.Plan{Raw: planRaw, Schema: s.Schema}).Get(context.Background(), &plan); d.HasError() {
+		t.Fatal(d)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	st := tfsdk.State{Raw: stateRaw, Schema: s.Schema}
+	diags := r.upgrade(clusterWriteContext(ctx, heldTestCluster(r, held)), clusterRecording{h: heldTestCluster(r, held), plan: plan, state: &st, private: memPrivate{}}, nil)
+	var recorded clusterModel
+	if d := st.Get(context.Background(), &recorded); d.HasError() {
+		t.Fatal(d)
+	}
+	upgrades := 0
+	for _, c := range api.calls {
+		if strings.HasPrefix(c, "upgrade") {
+			upgrades++
+		}
+	}
+	if upgrades != tc.upgrade || recorded.UID.ValueString() == other ||
+		(tc.name == "pass") != strings.Contains(diagText(diags), "Could not confirm the cluster's identity") {
+		t.Errorf("calls %v, recorded UID %s, diagnostics:\n%s\nwant %d upgrade requests, no other UID recorded and an error",
+			api.calls, recorded.UID, diagText(diags), tc.upgrade)
+	}
+}
+
+// The scale failed before the version change. If its observation cannot be
+// projected, the upgrade's fallback read must still record the kept nodes.
+func TestUpgradeRecordsTheScaleAfterAVPCLookupFails(t *testing.T) {
+	t.Parallel()
+	var lookups atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		switch {
+		case req.Method == http.MethodPost:
+			writeTestJSON(t, w, http.StatusOK, map[string]any{
+				"id": "c1", "state": "updating",
+				"operation": map[string]string{"executionId": "scale-1", "status": "running"},
+			})
+		case strings.HasSuffix(req.URL.Path, "/networking/vpcs"):
+			if lookups.Add(1) == 1 {
+				writeTestJSON(t, w, http.StatusBadRequest, map[string]any{"error": map[string]any{"code": 400, "message": "VPC lookup failed"}})
+				return
+			}
+			writeTestJSON(t, w, http.StatusOK, map[string]any{"vpcs": []any{}, "totalCount": 0})
+		case strings.HasSuffix(req.URL.Path, "/runtime/events"):
+			writeTestJSON(t, w, http.StatusOK, map[string]any{"events": []any{}})
+		default:
+			reply := map[string]any{
+				"id": "c1", "uid": identityHeld, "state": "active",
+				"operation": map[string]string{"executionId": "scale-1", "status": "failed", "reason": "TIMEOUT"},
+				"nodePools": []map[string]any{{"id": "workers", "nodeCount": 2}},
+			}
+			if lookups.Load() > 0 {
+				reply["displayName"] = "after fallback"
+			}
+			writeTestJSON(t, w, http.StatusOK, reply)
+		}
+	}))
+	t.Cleanup(server.Close)
+	r := withMeta(&clusterResource{}, testClusterMeta(t, server.URL, time.Minute))
+	prior, schema := testValue(t, r, clusterValues(verRef(1), verRef(1), 1, "active"))
+	raw, _ := testValue(t, r, clusterValues(verRef(2), "", 3, ""))
+	var plan clusterModel
+	if d := (tfsdk.Plan{Raw: raw, Schema: schema.Schema}).Get(t.Context(), &plan); d.HasError() {
+		t.Fatal(d)
+	}
+	st := tfsdk.State{Raw: prior, Schema: schema.Schema}
+	step := upgradeStepPlan{
+		at:        map[string]int{"workers": 0},
+		have:      map[string]int{"workers": 1},
+		wantPools: map[string]int{"workers": 3},
+	}
+	h := heldTestCluster(r, identityHeld)
+	ctx := clusterWriteContext(t.Context(), h)
+	var diags diag.Diagnostics
+	reached, again := r.takeStep(ctx, clusterRecording{h: h, plan: plan, state: &st, private: memPrivate{}}, step, &upgradeBusy{}, &diags)
+	if text := diagText(diags); reached != "" || again || len(diags.Errors()) != 2 || !strings.Contains(text, "TIMEOUT") || !strings.Contains(text, "VPC lookup failed") {
+		t.Fatalf("want the upgrade to stop with both errors, got %q, %v: %s", reached, again, text)
+	}
+	var workers types.Int64
+	if d := st.GetAttribute(t.Context(), path.Root(nameNodePool).AtMapKey("workers").AtName(nameNodeCount), &workers); d.HasError() {
+		t.Fatal(d)
+	}
+	if workers.ValueInt64() != 2 {
+		t.Errorf("workers after fallback = %v, want 2", workers)
+	}
+	if got := stateAttr(t, st, "display_name"); got != "after fallback" {
+		t.Errorf("state did not record the fallback read, display_name = %q", got)
+	}
+}
+
 // An upgrade or a scale whose poll then reads another UID says it was sent.
 func TestUpgradeAndScaleRefusalsSayWhatWasSent(t *testing.T) {
 	t.Parallel()
 	const held, other = "00000000-0000-4000-8000-000000000009", "00000000-0000-4000-8000-000000000123"
 	t.Run("upgrade", func(t *testing.T) {
 		t.Parallel()
-		// Read 1 is the preflight wait, read 2 the pass, read 3 the poll after the upgrade.
+		// Read 1 is the preflight wait, read 2 the pass, read 3 the gate, read 4 the poll after the upgrade.
 		api := &upgradeAPI{bound: 1, state: "active", workers: 2, uidAt: func(n int) string {
-			return map[bool]string{true: other, false: held}[n >= 3]
+			return map[bool]string{true: other, false: held}[n >= 4]
 		}}
-		r := &clusterResource{meta: testClusterMeta(t, api.serve(t).URL, time.Minute)}
+		r := withMeta(&clusterResource{}, testClusterMeta(t, api.serve(t).URL, time.Minute))
 		stateRaw, s := testValue(t, r, clusterValues(verRef(1), verRef(1), 2, "active"))
 		planRaw, _ := testValue(t, r, clusterValues(verRef(2), "", 2, ""))
 		var plan clusterModel
@@ -1143,17 +1391,22 @@ func TestUpgradeAndScaleRefusalsSayWhatWasSent(t *testing.T) {
 			t.Fatal(d)
 		}
 		st := tfsdk.State{Raw: stateRaw, Schema: s.Schema}
-		diags := r.upgrade(trackSent(context.Background()), heldTestCluster(r, held), plan, &st)
+		diags := r.upgrade(clusterWriteContext(trackSent(context.Background()), heldTestCluster(r, held)), clusterRecording{h: heldTestCluster(r, held), plan: plan, state: &st, private: memPrivate{}}, nil)
 		if text := strings.Join(strings.Fields(diagText(diags)), " "); !strings.Contains(text, "The upgrade request was sent. Nothing more was written.") {
 			t.Errorf("calls %v, diagnostics:\n%s", api.calls, text)
 		}
 	})
 	t.Run("scale", func(t *testing.T) {
 		t.Parallel()
-		api := &upgradeAPI{bound: 1, state: "active", workers: 2, uidAt: func(int) string { return other }}
-		r := &clusterResource{meta: testClusterMeta(t, api.serve(t).URL, time.Minute)}
+		api := &upgradeAPI{bound: 1, state: "active", workers: 2, uidAt: func(n int) string {
+			if n == 1 {
+				return held
+			}
+			return other
+		}}
+		r := withMeta(&clusterResource{}, testClusterMeta(t, api.serve(t).URL, time.Minute))
 		up, _ := poolChanges(map[string]int{"workers": 3}, map[string]int{"workers": 2})
-		diags := r.scaleEach(trackSent(context.Background()), heldTestCluster(r, held), up)
+		_, diags := r.scaleEach(clusterWriteContext(trackSent(context.Background()), heldTestCluster(r, held)), heldTestCluster(r, held), up)
 		if text := strings.Join(strings.Fields(diagText(diags)), " "); !strings.Contains(text, "The scale request was sent. Nothing more was written.") {
 			t.Errorf("calls %v, diagnostics:\n%s", api.calls, text)
 		}

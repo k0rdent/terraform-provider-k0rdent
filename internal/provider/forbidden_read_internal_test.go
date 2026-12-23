@@ -77,7 +77,8 @@ func checkRefusedResourceRead(t *testing.T, r resource.Resource, meta *Meta, sta
 	raw, s := testValue(t, r, identityOf(t, r))
 	st := tfsdk.State{Raw: raw, Schema: s.Schema}
 	resp := resource.ReadResponse{State: st}
-	r.Read(context.Background(), resource.ReadRequest{State: st}, &resp)
+	setHeldUID(t, &resp.Private, identityHeld)
+	r.Read(context.Background(), resource.ReadRequest{Private: resp.Private, State: st}, &resp)
 
 	checkRefusedReadState(t, status, md.TypeName, resp)
 }

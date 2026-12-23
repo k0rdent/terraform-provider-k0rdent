@@ -25,9 +25,14 @@ const (
 // status other than 200 answers with refusal as the error's message.
 func peeringServer(t *testing.T, status int, back []map[string]any, refusal string) *httptest.Server {
 	t.Helper()
+	return peeringServerForRemote(t, peerRemote, status, back, refusal)
+}
+
+func peeringServerForRemote(t *testing.T, remote string, status int, back []map[string]any, refusal string) *httptest.Server {
+	t.Helper()
 	ours := map[string]any{
-		"id": "p1", "state": "active", "localVpc": peerLocal, "remoteVpc": peerRemote,
-		"selfLink": peerLocal + "/peerings/p1",
+		"id": "p1", "state": "active", "localVpc": peerLocal, "remoteVpc": remote,
+		"selfLink": peerLocal + "/peerings/p1", "uid": "00000000-0000-4000-8000-0000000000e1",
 	}
 	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
@@ -66,7 +71,7 @@ func createPeeringToward(t *testing.T, server *httptest.Server) diag.Diagnostics
 // createPeeringTo is createPeeringToward with the remote VPC named.
 func createPeeringTo(t *testing.T, server *httptest.Server, remote string) diag.Diagnostics {
 	t.Helper()
-	r := &vpcPeeringResource{meta: testClusterMeta(t, server.URL, time.Minute)}
+	r := withMeta(&vpcPeeringResource{}, testClusterMeta(t, server.URL, time.Minute))
 	planRaw, s := testValue(t, r, map[string]tftypes.Value{
 		"id": str("p1"), "vpc": str("vpc-a"), "remote_vpc": str(remote),
 		"region": str("test"), "project": str("test"),
@@ -209,7 +214,7 @@ func TestVPCPeeringCreateDoesNotReadOutsideItsScope(t *testing.T) {
 	} {
 		t.Run(remote, func(t *testing.T) {
 			// The server fails the test on any request to the remote VPC.
-			server := peeringServer(t, http.StatusOK, nil, "")
+			server := peeringServerForRemote(t, remote, http.StatusOK, nil, "")
 			defer server.Close()
 			got := warningText(createPeeringTo(t, server, remote))
 			if !strings.Contains(got, "out of band") || !strings.Contains(got, "outside") {

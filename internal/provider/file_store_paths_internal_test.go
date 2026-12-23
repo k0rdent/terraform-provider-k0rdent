@@ -66,17 +66,16 @@ func TestFileStoreDeleteRefusedInUseFollowsTheRead(t *testing.T) {
 		calls   string
 		refused bool
 	}{
-		"gone":                    {errorAnswer(http.StatusNotFound, ""), "GET DELETE GET", false},
-		"active, none attached":   {storeAnswer{http.StatusOK, fileStoreBody("active")}, "GET DELETE GET DELETE GET", false},
-		"active, one attached":    {storeAnswer{http.StatusOK, withConsumers("active", "10.0.0.31")}, "GET DELETE GET", true},
-		"the read did not answer": {errorAnswer(http.StatusInternalServerError, ""), "GET DELETE GET", true},
+		"gone":                    {errorAnswer(http.StatusNotFound, ""), "GET GET GET DELETE GET", false},
+		"active, none attached":   {storeAnswer{http.StatusOK, heldStoreBody("active")}, "GET GET GET DELETE GET GET GET DELETE GET", false},
+		"active, one attached":    {storeAnswer{http.StatusOK, withConsumers("active", "10.0.0.31")}, "GET GET GET DELETE GET", true},
+		"the read did not answer": {errorAnswer(http.StatusInternalServerError, ""), "GET GET GET DELETE GET", true},
 	} {
 		t.Run(name, func(t *testing.T) {
-			url, calls := scriptedStore(t,
-				storeAnswer{http.StatusOK, fileStoreBody("active")},
+			active := storeAnswer{http.StatusOK, heldStoreBody("active")}
+			url, calls := scriptedStore(t, active, active, active,
 				errorAnswer(http.StatusConflict, "CONFLICT_IN_USE"),
-				tc.read,
-				storeAnswer{status: http.StatusNoContent})
+				tc.read, active, active, storeAnswer{status: http.StatusNoContent})
 			resp := deleteFileStore(t, url, map[string]tftypes.Value{"state": str("active")})
 			if got := resp.Diagnostics.HasError(); got != tc.refused {
 				t.Errorf("refusal reported = %v, want %v: %v", got, tc.refused, resp.Diagnostics)
@@ -88,19 +87,20 @@ func TestFileStoreDeleteRefusedInUseFollowsTheRead(t *testing.T) {
 	}
 }
 
-// A store that goes while its detach settles is still sent the DELETE, and
-// the 404 to that is what ends the destroy.
+// Absence after a detach ends the destroy without a DELETE.
 func TestFileStoreDeleteGoesOnWhenTheStoreGoesMidDetach(t *testing.T) {
 	url, calls := scriptedStore(t,
 		storeAnswer{http.StatusOK, withConsumers("active", "10.0.0.31")},
-		storeAnswer{http.StatusOK, fileStoreBody("active")})
+		storeAnswer{http.StatusOK, withConsumers("active", "10.0.0.31")},
+		storeAnswer{http.StatusOK, withConsumers("active", "10.0.0.31")},
+		storeAnswer{http.StatusOK, heldStoreBody("active")})
 	resp := deleteFileStore(t, url, map[string]tftypes.Value{
 		"state": str("active"), "consumers": consumersValue(t, &fileStoreResource{}, "10.0.0.31"),
 	})
 	if resp.Diagnostics.HasError() {
 		t.Errorf("delete: %v", resp.Diagnostics.Errors())
 	}
-	if got, want := calls(), "GET PATCH GET DELETE"; got != want {
+	if got, want := calls(), "GET GET GET PATCH GET GET"; got != want {
 		t.Errorf("requests = %s, want %s", got, want)
 	}
 }
@@ -109,13 +109,17 @@ func TestFileStoreDeleteGoesOnWhenTheStoreGoesMidDetach(t *testing.T) {
 // PATCH: a destroy that fails afterwards leaves the grants as the last read
 // showed them.
 func TestFileStoreDestroyRecordsEachReadOfTheDetach(t *testing.T) {
-	revoking := fileStoreBody("active")
+	revoking := heldStoreBody("active")
 	revoking["reconciling"] = true
 	revoking["consumerStatus"] = []any{map[string]any{"ref": "10.0.0.31", "state": "deleting"}}
 	url, _ := scriptedStore(t,
 		storeAnswer{http.StatusOK, withConsumers("active", "10.0.0.31")},
+		storeAnswer{http.StatusOK, withConsumers("active", "10.0.0.31")},
+		storeAnswer{http.StatusOK, withConsumers("active", "10.0.0.31")},
 		storeAnswer{http.StatusOK, revoking},
-		storeAnswer{http.StatusOK, fileStoreBody("active")},
+		storeAnswer{http.StatusOK, heldStoreBody("active")},
+		storeAnswer{http.StatusOK, heldStoreBody("active")},
+		storeAnswer{http.StatusOK, heldStoreBody("active")},
 		errorAnswer(http.StatusForbidden, ""))
 	resp := deleteFileStore(t, url, map[string]tftypes.Value{
 		"state": str("active"), "consumers": consumersValue(t, &fileStoreResource{}, "10.0.0.31"),

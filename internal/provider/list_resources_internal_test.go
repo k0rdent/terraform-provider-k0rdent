@@ -40,7 +40,11 @@ func paged(t *testing.T, key string, offset bool, rows ...map[string]any) http.H
 			if q.Has("pageToken") || q.Has("pageSize") {
 				t.Errorf("%s: cursor paging on an offset list: %s", r.URL.Path, r.URL.RawQuery)
 			}
-			at, _ := strconv.Atoi(q.Get("offset")) //nolint:errcheck // absent reads as the first page
+			at, ok := pageIndex(t, q.Get("offset"))
+			if !ok {
+				http.Error(w, "invalid page index", http.StatusBadRequest)
+				return
+			}
 			page := []any{}
 			if at < len(rows) {
 				page = append(page, rows[at])
@@ -51,7 +55,11 @@ func paged(t *testing.T, key string, offset bool, rows ...map[string]any) http.H
 		if q.Has("offset") || q.Has("limit") {
 			t.Errorf("%s: offset paging on a cursor list: %s", r.URL.Path, r.URL.RawQuery)
 		}
-		at, _ := strconv.Atoi(q.Get("pageToken")) //nolint:errcheck // absent reads as the first page
+		at, ok := pageIndex(t, q.Get("pageToken"))
+		if !ok {
+			http.Error(w, "invalid page index", http.StatusBadRequest)
+			return
+		}
 		body := map[string]any{key: []any{}}
 		if at < len(rows) {
 			body[key] = []any{rows[at]}
@@ -61,6 +69,19 @@ func paged(t *testing.T, key string, offset bool, rows ...map[string]any) http.H
 		}
 		writeTestJSON(t, w, http.StatusOK, body)
 	}
+}
+
+func pageIndex(t *testing.T, value string) (int, bool) {
+	t.Helper()
+	if value == "" {
+		return 0, true
+	}
+	at, err := strconv.Atoi(value)
+	if err != nil || at < 0 {
+		t.Errorf("invalid page index %q", value)
+		return 0, false
+	}
+	return at, true
 }
 
 func listServer(t *testing.T, api string) (tfprotov6.ProviderServer, *tfprotov6.GetProviderSchemaResponse) {
@@ -134,7 +155,7 @@ func runList(t *testing.T, api, suffix string, set map[string]any, include bool,
 	ctx := context.Background()
 	server, schemas := listServer(t, api)
 	typeName := ResourceName(suffix)
-	lists, ok := server.(tfprotov6.ProviderServerWithListResource) //nolint:staticcheck // the only way terraform-plugin-go exposes it
+	lists, ok := server.(tfprotov6.ListResourceServer)
 	if !ok {
 		t.Fatal("the protocol server serves no list resources")
 	}
@@ -362,7 +383,7 @@ func TestEveryListResourceFindsWhatItsOperationReturns(t *testing.T) {
 func TestEveryResourceHasAListResource(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
-	p := New("test")()
+	var p fwprovider.Provider = New("test")()
 	var resources, lists []string
 	for _, f := range p.Resources(ctx) {
 		var md resource.MetadataResponse

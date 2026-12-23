@@ -1,6 +1,7 @@
 package provider
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"net/http"
@@ -45,7 +46,7 @@ func pendingKinds() map[string]pendingKind {
 	pool := tftypes.Object{AttributeTypes: map[string]tftypes.Type{"size": tftypes.Number}}
 	return map[string]pendingKind{
 		"cluster": {
-			build: func(m *Meta) resource.Resource { return &clusterResource{meta: m} },
+			build: func(m *Meta) resource.Resource { return withMeta(&clusterResource{}, m) },
 			plan:  scoped(map[string]tftypes.Value{"id": str("c1"), "cluster_type": str("/v1/regions/test/compute/cluster-types/test")}),
 			body: map[string]any{
 				"id": "c1", "clusterType": "/v1/regions/test/compute/cluster-types/test",
@@ -58,7 +59,9 @@ func pendingKinds() map[string]pendingKind {
 			idAttr: "id",
 		},
 		"instance group": {
-			build: func(m *Meta) resource.Resource { return &instanceGroupResource{meta: m} },
+			build: func(m *Meta) resource.Resource {
+				return withMeta(&instanceGroupResource{}, m)
+			},
 			plan: scoped(map[string]tftypes.Value{
 				"id":           str("g1"),
 				"cluster_type": str("/v1/regions/test/compute/cluster-types/test"),
@@ -74,13 +77,13 @@ func pendingKinds() map[string]pendingKind {
 			idAttr: "id",
 		},
 		"file store": {
-			build:  func(m *Meta) resource.Resource { return &fileStoreResource{meta: m} },
+			build:  func(m *Meta) resource.Resource { return withMeta(&fileStoreResource{}, m) },
 			plan:   func(*testing.T, resource.Resource) map[string]tftypes.Value { return fileStorePlan(nil) },
 			body:   fileStoreBody("creating"),
 			idAttr: "id",
 		},
 		"network": {
-			build: func(m *Meta) resource.Resource { return &networkResource{meta: m} },
+			build: func(m *Meta) resource.Resource { return withMeta(&networkResource{}, m) },
 			plan: func(t *testing.T, r resource.Resource) map[string]tftypes.Value {
 				return scoped(map[string]tftypes.Value{
 					"id":   str("n1"),
@@ -91,7 +94,7 @@ func pendingKinds() map[string]pendingKind {
 			idAttr: "id",
 		},
 		"subnet": {
-			build: func(m *Meta) resource.Resource { return &subnetResource{meta: m} },
+			build: func(m *Meta) resource.Resource { return withMeta(&subnetResource{}, m) },
 			plan: scoped(map[string]tftypes.Value{
 				"id": str("s1"), "network": str("n1"),
 				"address_pool":  str("/v1/regions/test/networking/address-pools/tenant"),
@@ -104,13 +107,19 @@ func pendingKinds() map[string]pendingKind {
 			idAttr: "id",
 		},
 		"security group": {
-			build:  func(m *Meta) resource.Resource { return &securityGroupResource{meta: m} },
-			plan:   scoped(map[string]tftypes.Value{"id": str("g1")}),
-			body:   map[string]any{"id": "g1", "state": "creating", "rules": map[string]any{"ingress": []any{}, "egress": []any{}}},
+			build: func(m *Meta) resource.Resource {
+				return withMeta(&securityGroupResource{}, m)
+			},
+			plan: func(t *testing.T, r resource.Resource) map[string]tftypes.Value {
+				return scoped(map[string]tftypes.Value{"id": str("g1"), "ingress": ruleList(t, r, "ingress", 1)})(t, r)
+			},
+			body: map[string]any{"id": "g1", "state": "creating", "rules": map[string]any{
+				"ingress": []any{map[string]any{"action": "permit", "protocol": "tcp", "sourcePrefix": "10.0.0.0/8",
+					"destinationPrefix": "0.0.0.0/0", "destinationPortRange": "22"}}, "egress": []any{}}},
 			idAttr: "id",
 		},
 		"VPC peering": {
-			build: func(m *Meta) resource.Resource { return &vpcPeeringResource{meta: m} },
+			build: func(m *Meta) resource.Resource { return withMeta(&vpcPeeringResource{}, m) },
 			plan: scoped(map[string]tftypes.Value{
 				"id": str("p1"), "vpc": str("near"),
 				"remote_vpc": str("/v1/regions/test/projects/other/networking/vpcs/far"),
@@ -121,7 +130,9 @@ func pendingKinds() map[string]pendingKind {
 		// The binding has no id of its own: the VPC it binds is what state
 		// has to carry for the next run to find it.
 		"VPC security group binding": {
-			build: func(m *Meta) resource.Resource { return &vpcSecurityGroupsResource{meta: m} },
+			build: func(m *Meta) resource.Resource {
+				return withMeta(&vpcSecurityGroupsResource{}, m)
+			},
 			plan: func(*testing.T, resource.Resource) map[string]tftypes.Value {
 				return map[string]tftypes.Value{
 					"vpc": str("v1"), "region": str("test"), "project": str("elsewhere"),
@@ -129,7 +140,7 @@ func pendingKinds() map[string]pendingKind {
 						[]tftypes.Value{str("g1")}),
 				}
 			},
-			body:   map[string]any{"id": "v1", "state": "updating", "securityGroups": []any{"g1"}},
+			body:   map[string]any{"id": "v1", "state": "updating", "securityGroups": []any{"g1"}, "uid": "00000000-0000-4000-8000-0000000000aa"},
 			idAttr: "vpc",
 		},
 	}
@@ -138,18 +149,23 @@ func pendingKinds() map[string]pendingKind {
 // pendingPlatform accepts every write and never lets anything settle. It
 // records every request, and interrupt, when set, is called on the first read,
 // the way Terraform cancels the context of an apply interrupted mid-wait.
+// pendingUID is the UID a pendingPlatform's create makes when a test doesn't set one.
+const pendingUID = "00000000-0000-4000-8000-00000000000f"
+
 type pendingPlatform struct {
 	mu        sync.Mutex
 	requests  []string
 	body      map[string]any
 	interrupt func()
-	// createdUID, when set, is the uid the create's answer names. No read
-	// names it.
+	// createdUID, when set, is the uid the create's answer names, and a read
+	// without readUID names it too when body has none. Unset, it's body's
+	// uid, or pendingUID.
 	createdUID string
 	// readUID, when set, makes the create answer 504 naming the id it was
 	// sent, and every read after it name readUID and carry the tags the
 	// create sent, its token among them.
 	readUID string
+	sentID  string
 	tags    any
 }
 
@@ -174,7 +190,7 @@ func (p *pendingPlatform) serve(t *testing.T) *httptest.Server {
 					t.Errorf("read create: %v", err)
 				}
 				p.mu.Lock()
-				p.tags = sent.Tags
+				p.sentID, p.tags = sent.ID, sent.Tags
 				p.mu.Unlock()
 				// Each kind's 504 names it under its own key. A kind with no
 				// key of its own reads it back as any 504.
@@ -188,6 +204,9 @@ func (p *pendingPlatform) serve(t *testing.T) *httptest.Server {
 				}
 				return
 			}
+			p.mu.Lock()
+			p.tags = postedTags(t, r)
+			p.mu.Unlock()
 			// The binding's POST answers 202, every create 201.
 			status := http.StatusCreated
 			if strings.Contains(r.URL.Path, "/networking/vpcs/") && !strings.Contains(r.URL.Path, "/peerings") {
@@ -200,20 +219,49 @@ func (p *pendingPlatform) serve(t *testing.T) *httptest.Server {
 			}
 		}
 		body := p.body
-		extra := map[string]any{}
+		p.mu.Lock()
+		extra := map[string]any{"tags": p.tags}
+		p.mu.Unlock()
+		// The platform names a create's UID in its answer and its reads. The
+		// binding creates nothing, so it has none.
+		created := cmp.Or(p.createdUID, pendingUID)
+		if own, ok := p.body["uid"].(string); ok && p.createdUID == "" {
+			created = own
+		}
+		binding := strings.Contains(r.URL.Path, "/networking/vpcs/") && !strings.Contains(r.URL.Path, "/peerings")
 		switch {
-		case r.Method == http.MethodPost && p.createdUID != "":
-			extra["uid"] = p.createdUID
+		case binding:
+		case r.Method == http.MethodPost:
+			extra["uid"] = created
 		case r.Method == http.MethodGet && p.readUID != "":
 			p.mu.Lock()
 			extra["uid"], extra["tags"] = p.readUID, p.tags
+			if p.sentID != "" {
+				extra["id"] = p.sentID
+				// What the 504 named reads back under the id the create sent, a generated one included.
+				if self, ok := p.body["selfLink"].(string); ok {
+					extra["selfLink"] = self[:strings.LastIndex(self, "/")+1] + p.sentID
+				}
+			}
 			p.mu.Unlock()
+		case r.Method == http.MethodGet && p.body["uid"] == nil:
+			extra["uid"] = created
 		}
 		if len(extra) > 0 {
 			for k, v := range p.body {
-				extra[k] = v
+				if _, updated := extra[k]; !updated {
+					extra[k] = v
+				}
 			}
 			body = extra
+		}
+		if r.Method == http.MethodGet && p.readUID != "" && !binding {
+			// What the 504 named reads back under the id the create sent, a generated one included.
+			id := r.URL.Path[strings.LastIndex(r.URL.Path, "/")+1:]
+			body["id"] = id
+			if self, ok := body["selfLink"].(string); ok {
+				body["selfLink"] = self[:strings.LastIndex(self, "/")+1] + id
+			}
 		}
 		if err := json.NewEncoder(w).Encode(body); err != nil {
 			t.Errorf("write: %v", err)
@@ -250,21 +298,13 @@ func TestAFailedWaitKeepsEveryKindInState(t *testing.T) {
 				r := k.build(testClusterMeta(t, platform.serve(t).URL, timeout))
 				planRaw, s := testValue(t, r, k.plan(t, r))
 				resp := resource.CreateResponse{State: tfsdk.State{Raw: tftypes.NewValue(planRaw.Type(), nil), Schema: s.Schema}}
+				freshPrivate(t, &resp.Private, nil)
 				r.Create(ctx, resource.CreateRequest{Plan: tfsdk.Plan{Raw: planRaw, Schema: s.Schema}}, &resp)
 
-				// An error, so no pipeline reads the object as ready, saying
-				// it's still being built and how to wait for it. The binding
-				// creates nothing, so it says it didn't settle.
-				if !resp.Diagnostics.HasError() {
-					t.Fatal("a create whose wait never ended reported success")
-				}
-				e := resp.Diagnostics.Errors()[0]
-				switch {
-				case strings.Contains(e.Summary(), "did not settle"):
-				case !strings.Contains(e.Summary(), "is still being created"):
-					t.Fatalf("the create failed before its wait: %s", e.Summary())
-				case !strings.Contains(e.Detail(), "terraform untaint <address>\n    terraform apply"):
-					t.Errorf("the error doesn't give the untaint and apply:\n%s", e.Detail())
+				if interrupted && kind != "VPC security group binding" {
+					checkInterruptedCreateKept(t, resp)
+				} else {
+					checkStoppedCreateFailed(t, resp)
 				}
 				if resp.State.Raw.IsNull() {
 					t.Fatalf("nothing was written to state, so the next run cannot find what was created: %v",
@@ -283,9 +323,47 @@ func TestAFailedWaitKeepsEveryKindInState(t *testing.T) {
 	}
 }
 
+// An error, so no pipeline reads the object as ready, saying it's still
+// being built and how to wait for it. The binding creates nothing, so it
+// says it didn't settle.
+func checkStoppedCreateFailed(t *testing.T, resp resource.CreateResponse) {
+	t.Helper()
+	if !resp.Diagnostics.HasError() {
+		t.Fatal("a create whose wait never ended reported success")
+	}
+	e := resp.Diagnostics.Errors()[0]
+	switch {
+	case strings.Contains(e.Summary(), "did not settle"):
+	case !strings.Contains(e.Summary(), "is still being created"):
+		t.Fatalf("the create failed before its wait: %s", e.Summary())
+	case !strings.Contains(e.Detail(), "terraform untaint <address>\n    terraform apply"):
+		t.Errorf("the error doesn't give the untaint and apply:\n%s", e.Detail())
+	}
+}
+
+// An interrupted create with a verified UID returns a warning, not an error,
+// so Terraform keeps the row untainted, and marks the create unsettled so the
+// next plan waits for the same object.
+func checkInterruptedCreateKept(t *testing.T, resp resource.CreateResponse) {
+	t.Helper()
+	if resp.Diagnostics.HasError() {
+		t.Fatalf("an interrupted create returned an error, so Terraform taints it: %v", resp.Diagnostics.Errors())
+	}
+	warnings := resp.Diagnostics.Warnings()
+	if len(warnings) == 0 || !strings.Contains(warnings[0].Summary(), "is still being created") ||
+		!strings.Contains(warnings[0].Detail(), "The run was interrupted while the") ||
+		!strings.Contains(warnings[0].Detail(), "State records it untainted") {
+		t.Errorf("the interrupted create doesn't warn that it's kept: %v", warnings)
+	}
+	if !createUnsettled(context.Background(), resp.Private) {
+		t.Error("the interrupted create isn't marked unsettled, so the next plan won't wait for it")
+	}
+}
+
 type createUIDCase struct {
 	name, created, read, held string
-	wantError                 bool
+	// wantError is a substring of the error the create reports, empty for none.
+	wantError string
 }
 
 func TestCreateKeepsTheUIDFromItsAnswer(t *testing.T) {
@@ -296,8 +374,13 @@ func TestCreateKeepsTheUIDFromItsAnswer(t *testing.T) {
 		k := kinds[kind]
 		for _, tc := range []createUIDCase{
 			{name: "matching readback", created: answered, read: answered, held: answered},
-			{name: "different readback", created: answered, read: other, held: answered, wantError: true},
-			{name: "UID learned from the readback", read: answered, held: answered},
+			{name: "different readback", created: answered, read: other, held: answered, wantError: "another object under that ID"},
+			// The answer proves which object the create made, and a read that names
+			// no UID can't show it's that one.
+			{name: "readback without a UID", created: answered, held: answered, wantError: "Could not confirm the new"},
+			// An answer without a UID proves nothing, and a configured id with
+			// no token to match leaves nothing else to prove it.
+			{name: "answer without a UID", read: answered, wantError: "already exists"},
 		} {
 			t.Run(kind+"/"+tc.name, func(t *testing.T) { checkCreateUID(t, k, tc) })
 		}
@@ -314,8 +397,9 @@ func checkCreateUID(t *testing.T, k pendingKind, tc createUIDCase) {
 	resp := resource.CreateResponse{State: tfsdk.State{Raw: tftypes.NewValue(raw.Type(), nil), Schema: schema.Schema}}
 	freshPrivate(t, &resp.Private, nil)
 	r.Create(ctx, resource.CreateRequest{Plan: tfsdk.Plan{Raw: raw, Schema: schema.Schema}}, &resp)
-	if resp.Diagnostics.HasError() != tc.wantError || (tc.wantError && !strings.Contains(diagText(resp.Diagnostics), "another object under that ID")) {
-		t.Errorf("create diagnostics = %s, want identity error: %t", diagText(resp.Diagnostics), tc.wantError)
+	wantError := tc.wantError != ""
+	if resp.Diagnostics.HasError() != wantError || (wantError && !strings.Contains(diagText(resp.Diagnostics), tc.wantError)) {
+		t.Errorf("create diagnostics = %s, want an error saying %q", diagText(resp.Diagnostics), tc.wantError)
 	}
 	if got := heldUID(ctx, resp.Private); got != tc.held {
 		t.Errorf("recorded UID = %q, want %q", got, tc.held)
@@ -324,13 +408,14 @@ func checkCreateUID(t *testing.T, k pendingKind, tc createUIDCase) {
 	if diags := resp.State.GetAttribute(ctx, path.Root("state"), &state); diags.HasError() {
 		t.Fatal(diagText(diags))
 	}
-	if active := state.ValueString() == "active"; active == tc.wantError {
-		t.Errorf("state = %s, want active: %t", state, !tc.wantError)
+	if active := state.ValueString() == "active"; active == wantError {
+		t.Errorf("state = %s, want active: %t", state, !wantError)
 	}
 }
 
 func createUIDFixture(t *testing.T, fixture map[string]any, tc createUIDCase) http.Handler {
 	t.Helper()
+	var tags map[string]any
 	return http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
 		body := make(map[string]any, len(fixture)+1)
 		for key, value := range fixture {
@@ -342,22 +427,27 @@ func createUIDFixture(t *testing.T, fixture map[string]any, tc createUIDCase) ht
 		switch req.Method {
 		case http.MethodPost:
 			if tc.created != "" {
+				tags = postedTags(t, req)
 				body["uid"] = tc.created
 			}
 			w.WriteHeader(http.StatusCreated)
 		case http.MethodGet:
-			body["uid"], body["state"] = tc.read, "active"
+			body["state"] = "active"
+			if tc.read != "" {
+				body["uid"] = tc.read
+			}
 		default:
 			t.Errorf("unexpected %s during create", req.Method)
 		}
+		body["tags"] = tags
 		if err := json.NewEncoder(w).Encode(body); err != nil {
 			t.Errorf("write create fixture: %v", err)
 		}
 	})
 }
 
-// A create whose wait fails keeps the uid of what it made, so the tainted row
-// stays bound to it. Without it, the next refresh would take whatever it found
+// A create whose wait fails keeps the uid of what it made, so the row, tainted
+// or kept, stays bound to it. Without it, the next refresh would take whatever it found
 // under the id, a cluster another tool made there after this one was deleted
 // included, and a destroy would delete that. The uid comes from the 201, or
 // from the kind's own read back after a 504, since that answer names none. A
@@ -395,11 +485,20 @@ func TestAFailedWaitRecordsTheUIDOfWhatTheCreateMade(t *testing.T) {
 					platform.interrupt, timeout = cancel, time.Minute
 				}
 				r := k.build(testClusterMeta(t, platform.serve(t).URL, timeout))
-				planRaw, s := testValue(t, r, k.plan(t, r))
+				values := k.plan(t, r)
+				// A 504 names no UID, so a kind whose configured id carries no
+				// token of this apply's is refused before any wait, and only a
+				// generated id proves what the 504 named.
+				if tc.read && (kind == "file store" || kind == "instance group" || kind == "subnet" || kind == "VPC peering") {
+					values["id"] = tftypes.NewValue(tftypes.String, nil)
+				}
+				planRaw, s := testValue(t, r, values)
 				resp := resource.CreateResponse{State: tfsdk.State{Raw: tftypes.NewValue(planRaw.Type(), nil), Schema: s.Schema}}
 				freshPrivate(t, &resp.Private, nil)
 				r.Create(ctx, resource.CreateRequest{Plan: tfsdk.Plan{Raw: planRaw, Schema: s.Schema}}, &resp)
-				if !resp.Diagnostics.HasError() {
+				if tc.interrupted {
+					checkInterruptedCreateKept(t, resp)
+				} else if !resp.Diagnostics.HasError() {
 					t.Fatal("a create whose wait never ended reported success")
 				}
 				if resp.State.Raw.IsNull() {

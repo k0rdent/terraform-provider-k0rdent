@@ -7,7 +7,7 @@ description: |-
   This is storage the platform allocates and the tenant mounts. Storage inside a cluster is a CSI concern and is driven through the cluster's kubeconfig, not here.
   capacity_gib is expand-only and share_type is fixed for the life of the store. The API won't delete a store while it lists consumers. The provider detaches all consumers first. It warns when it detaches consumers that aren't in the configuration. If destroy fails after detaching consumers, state records the detach because the consumers lost access. Another destroy continues the teardown. An apply grants access again. See the note on consumers.
   Requires region and project on the provider.
-  What replaces it. Changing id, project, region or share_type cannot be done in place and replaces the file store. A project is locked to one region, so a plan that changes region fails unless project changes with it, to a project in that region. allow_replace = true doesn't change that. A file store holds tenant data, and a replacement deletes the store and the data on it before an empty one is created. So a plan that would replace it fails and names the attribute, unless allow_replace = true is set on the resource. Everything else changes in place.
+  What replaces it. Changing id, project or share_type cannot be done in place and replaces the file store. Some changes to region replace it too. To change region, set project to a project in the new region. The provider rejects a known region mismatch at plan time. If it can't determine the project's region, the platform checks it at apply. allow_replace = true doesn't change that. A file store holds tenant data, and a replacement deletes the store and the data on it before an empty one is created. So a plan that would replace it fails and names the attribute, unless allow_replace = true is set on the resource. Everything else changes in place.
 ---
 
 # k0rdent_file_store (Resource)
@@ -20,29 +20,29 @@ This is storage the platform allocates and the tenant mounts. Storage *inside* a
 
 Requires `region` and `project` on the provider.
 
-**What replaces it.** Changing `id`, `project`, `region` or `share_type` cannot be done in place and replaces the file store. A project is locked to one region, so a plan that changes `region` fails unless `project` changes with it, to a project in that region. `allow_replace = true` doesn't change that. A file store holds tenant data, and a replacement deletes the store and the data on it before an empty one is created. So a plan that would replace it fails and names the attribute, unless `allow_replace = true` is set on the resource. Everything else changes in place.
+**What replaces it.** Changing `id`, `project` or `share_type` cannot be done in place and replaces the file store. Some changes to `region` replace it too. To change `region`, set `project` to a project in the new region. The provider rejects a known region mismatch at plan time. If it can't determine the project's region, the platform checks it at apply. `allow_replace = true` doesn't change that. A file store holds tenant data, and a replacement deletes the store and the data on it before an empty one is created. So a plan that would replace it fails and names the attribute, unless `allow_replace = true` is set on the resource. Everything else changes in place.
 
 ## Example Usage
 
 ```terraform
 # Share types differ between regions, so pick one by capability instead of
 # hardcoding its id.
-data "k0rdent_share_types" "available" {}
+data "k0rdent_share_types" "available" {
+  state = "active"
+}
 
 locals {
-  # The id of the share type whose `tier` capability is "performance". one()
-  # fails the plan unless exactly one matches.
-  fast = one([
+  performance_share_types = [
     for s in data.k0rdent_share_types.available.share_types :
-    s.id if lookup(s.capabilities, "tier", "") == "performance"
-  ])
+    s.id if lookup(coalesce(s.capabilities, {}), "tier", "") == "performance"
+  ]
 }
 
 # A store two hosts mount, keyed by address. Removing an entry detaches it.
 resource "k0rdent_file_store" "datasets" {
   id           = "training-datasets"
   display_name = "Training datasets"
-  share_type   = local.fast
+  share_type   = try(one(local.performance_share_types), null)
 
   # Can only grow. The plan refuses a lower value.
   capacity_gib = 4096
@@ -51,9 +51,17 @@ resource "k0rdent_file_store" "datasets" {
     "10.0.1.20" = { mount_path = "/mnt/datasets" }
     "10.0.1.21" = { mount_path = "/mnt/datasets" }
   }
+
+  lifecycle {
+    precondition {
+      condition     = length(local.performance_share_types) == 1
+      error_message = "Expected one active share type with tier = performance. Set share_type to the ID of an active class in this region."
+    }
+  }
 }
 
 # A store the hosts in an instance group mount, keyed by the group's id.
+# Use the hosts resource from the instance group example.
 # `network` says which fabric's addresses to grant.
 resource "k0rdent_file_store" "checkpoints" {
   id           = "training-checkpoints"
@@ -62,7 +70,7 @@ resource "k0rdent_file_store" "checkpoints" {
 
   consumers = {
     # Parentheses make the key an expression, not the literal text.
-    (k0rdent_instance_group.trainers.id) = {
+    (k0rdent_instance_group.hosts.id) = {
       type       = "instanceGroup"
       mount_path = "/mnt/checkpoints"
 
@@ -102,7 +110,9 @@ output "checkpoint_grants" {
 
 ### Optional
 
-- `allow_replace` (Boolean) Permit a plan that replaces this file store. By default or with `false`, the provider refuses a change that requires replacement. The plan names the attribute that would force it. Set it to `true` alongside the change to permit replacement. Remove the setting afterwards to restore the guard. The value must be known at plan time. Setting or removing it on its own changes Terraform state only.
+> **NOTE**: [Write-only arguments](https://developer.hashicorp.com/terraform/language/resources/ephemeral#write-only-arguments) are supported in Terraform 1.11 and later.
+
+- `allow_replace` (Boolean) Permit a plan that replaces this file store. By default or with `false`, the provider refuses a change that requires replacement. The plan names the attribute that would force it. Set it to `true` alongside the change to permit replacement. Remove the setting afterwards to restore the guard. To permit replacement, the value must be known when you plan. Setting or removing it on its own changes Terraform state only.
 - `consumers` (Attributes Map) Who may mount the store, keyed by `ref`: the address for an `ipAddress` entry, or the instance group's id for an `instanceGroup` entry. This is the desired set, replaced wholesale on every change. To attach a consumer, add an entry. To detach a consumer, remove its entry.
 
 An empty or absent map is a store mountable by nobody, which is the intended default.
@@ -112,11 +122,17 @@ Entries are resolved before the store is accepted. An `instanceGroup` entry fail
 The platform resolves an `instanceGroup` entry to addresses when it's sent. The platform resolves it again when the group's membership changes. When that repair is off or does not stick, `consumer_status` reports `GROUP_MEMBERSHIP_DRIFTED` and the next plan proposes sending the entry again. If the platform refuses that, the rest of the change is applied and plans stop proposing the re-send until its report changes. A group reported as `GROUP_NO_LONGER_GRANTABLE` is gone or now names a different group. Until its entry is removed, the plan warns, and an apply that changes the store in place fails without changing it. A replacement forced with `-replace` or `replace_triggered_by` deletes the store and creates the new one with the entry, so remove the entry first.
 
 A key taken from another resource's attribute that is not known until apply hides the whole map from the plan. Set the instance group's `id` in configuration so a reviewer can see who is granted access. **Constraints:** Map must contain at most 64 elements. (see [below for nested schema](#nestedatt--consumers))
+- `create_token` (String, [Write-only](https://developer.hashicorp.com/terraform/language/resources/ephemeral#write-only-arguments)) An optional token that links a retry to its first file store create. Use a new token for each new object across all states and workspaces, including after a destroy. Include `each.key` or `count.index` for repeated instances. Generate the token before the first apply. Save it with the object's configuration, for example in your pipeline's deployment record. Reuse that value on every retry. When `id` is omitted, the provider derives a stable `tf-` ID from the token and the configured scope. If a new create after state loss finds an existing file store under an explicit or derived ID, apply gives its import command. An accepted create already held in state can instead be untainted and resumed when its recorded evidence permits. Terraform keeps the token out of the plan and state. Use an ephemeral input variable for a saved plan. Adding a token to a resource already held in state keeps its existing ID. **Constraints:** Must contain at least one non-whitespace character. **Write-only:** Terraform sends it to the provider and never writes it to plan or state.
 - `description` (String) Free-form text describing it, for people to read.
 - `display_name` (String) Human-friendly name. Free text, not unique, not used for lookup.
-- `id` (String) Store name, and the id this resource is imported by. Omit it and the provider generates one, `tf-` and 16 hex digits. Either way the create names the store, so a repeat answers `409` rather than provisioning a second one. **Forces replacement** (needs `allow_replace = true`). **Constraints:** Must match `[a-z]([-a-z0-9]*[a-z0-9])?` for use in a request URL. Use lowercase letters, digits and hyphens. Start with a letter and end with a letter or digit. String length must be at most 63.
+- `id` (String) Store name, and the id this resource is imported by. Omit it and the provider generates one, `tf-` and 16 hex digits. With `create_token` the same project, region, and token derive the same ID on every retry. **Forces replacement** (needs `allow_replace = true`). **Constraints:** Must match `[a-z]([-a-z0-9]*[a-z0-9])?` for use in a request URL. Use lowercase letters, digits and hyphens. Start with a letter and end with a letter or digit. String length must be at most 63.
+- `on_create_timeout` (String) What a create does when its wait reaches `timeouts.create`. `taint`, the default when unset, returns an error, so Terraform taints the file store and plans its replacement. To keep it instead, run `terraform untaint <address>` before the next apply. With `keep`, an accepted create with a verified UID returns a warning instead. State records the file store untainted with its last observed `state`, normally `creating`. Nothing is cancelled or deleted. While the create is unfinished, the next plan proposes an in-place update whose apply waits for this same file store. Once it settles, that plan can be empty. A create the platform refuses or reports `failed`, or one without a verified UID, still returns an error.
+
+A verified UID comes from the create's answer or from a read back proving this create made the file store. A `create_token` claim proves it too, where the resource takes one. These are the proofs a finished create already needs.
+
+With `keep`, a timed-out apply exits 0. Use a `self.state == "active"` postcondition when a pipeline requires readiness. An interrupted wait is kept the same way whatever this is set to, for an accepted create with a verified UID. Terraform still exits nonzero with `execution halted`. This setting stays local and is never sent to the platform. **Constraints:** Value must be one of: ["taint" "keep"].
 - `project` (String) Project this resource belongs to. Defaults to the provider's `project`. It's part of the resource's API path, so a resource can't move between projects. **Forces replacement** (needs `allow_replace = true`). **Constraints:** Must match `[a-z]([-a-z0-9]*[a-z0-9])?` for use in a request URL. Use lowercase letters, digits and hyphens. Start with a letter and end with a letter or digit.
-- `region` (String) Region this resource lives in. Defaults to the provider's `region`. It's part of the resource's API path, so a resource can't move between regions. **Can force replacement** (needs `allow_replace = true`): when `project` changes with it, to a project in the new region. A change to `region` alone is refused, `allow_replace = true` or not. **Constraints:** Must match `[a-z]([-a-z0-9]*[a-z0-9])?` for use in a request URL. Use lowercase letters, digits and hyphens. Start with a letter and end with a letter or digit.
+- `region` (String) Region this resource lives in. Defaults to the provider's `region`. It's part of the resource's API path, so a resource can't move between regions. **Can force replacement** (needs `allow_replace = true`): when `project` changes with it, to a project in the new region. The provider rejects a known region mismatch at plan time, `allow_replace = true` or not. If the provider can't determine the project's region, the platform checks it at apply. **Constraints:** Must match `[a-z]([-a-z0-9]*[a-z0-9])?` for use in a request URL. Use lowercase letters, digits and hyphens. Start with a letter and end with a letter or digit.
 - `timeouts` (Block, Optional) How long each operation may take before it fails. Each operation left out defaults to the provider's `operation_timeout`. That timeout is `2h` unless the provider block or `K0RDENT_OPERATION_TIMEOUT` sets it. (see [below for nested schema](#nestedblock--timeouts))
 
 ### Read-Only
@@ -131,6 +147,7 @@ A key taken from another resource's attribute that is not known until apply hide
 - `preferred_export_location` (Attributes) The location a tenant host should mount: the one the platform marks preferred and not operator-only. Null until the store is active. The mount source is `<server>:<path>`. (see [below for nested schema](#nestedatt--preferred_export_location))
 - `self_link` (String) Platform-defined reference to this store.
 - `state` (String) Lifecycle state as last read from the platform.
+- `uid` (String) The platform's unique id for this file store, a UUID. Unlike `id`, it's never reused: another file store created later under the same `id` gets a different one. A refresh that finds another uid under `id` drops the file store from state with a warning rather than adopting the other one.
 
 <a id="nestedatt--consumers"></a>
 ### Nested Schema for `consumers`
@@ -211,11 +228,12 @@ The `timeouts` block sets how long each operation may take before it fails:
 
 Each default is the provider's `operation_timeout`, which is `2h` unless the provider block or `K0RDENT_OPERATION_TIMEOUT` sets it. An operation the block leaves out takes that value, so raising `operation_timeout` raises all of them at once. A value of zero or less is refused at plan time rather than read as no limit.
 
-A wait that runs out, or a run that is interrupted, stops nothing on the platform. A create that stops waiting fails, and Terraform taints the object: run `terraform untaint` on it and then `terraform apply`, which waits for the same object. A delete that stops waiting fails and stays in state, and the next `terraform destroy` waits for the same delete without sending another.
+A wait that runs out, or a run that is interrupted, stops nothing on the platform. An interrupted wait for an accepted create with a verified UID keeps the row untainted. So does a timeout with `on_create_timeout = "keep"`. If Terraform taints a retained create row, run `terraform untaint` before applying to keep it. Apply resumes while the create is unfinished. A busy wait can expire before acceptance. After an accepted delete, the next `terraform destroy` waits for the same delete without sending another.
 
 ```terraform
 resource "k0rdent_file_store" "example" {
-  # ...
+  share_type   = "general"
+  capacity_gib = 16384
 
   timeouts {
     create = "45m"

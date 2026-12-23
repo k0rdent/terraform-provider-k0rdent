@@ -1,4 +1,4 @@
-package provider_test
+package provider
 
 import (
 	"context"
@@ -6,23 +6,22 @@ import (
 	"strings"
 	"testing"
 
+	fwprovider "github.com/hashicorp/terraform-plugin-framework/provider"
+
 	aschema "github.com/hashicorp/terraform-plugin-framework/action/schema"
 	"github.com/hashicorp/terraform-plugin-framework/attr"
 	dschema "github.com/hashicorp/terraform-plugin-framework/datasource/schema"
 	eschema "github.com/hashicorp/terraform-plugin-framework/ephemeral/schema"
 	lschema "github.com/hashicorp/terraform-plugin-framework/list/schema"
-	fwprovider "github.com/hashicorp/terraform-plugin-framework/provider"
 	pschema "github.com/hashicorp/terraform-plugin-framework/provider/schema"
 	rschema "github.com/hashicorp/terraform-plugin-framework/resource/schema"
 	"github.com/hashicorp/terraform-plugin-framework/types"
-
-	"github.com/k0rdent/terraform-provider-k0rdent/internal/provider"
 )
 
 // The gate over everything the provider registers: its own block, every
 // resource, data source, ephemeral resource and action, at every depth.
 func TestNoSchemaCanCarryACredential(t *testing.T) {
-	findings, surfaces := provider.SchemaCredentialFindings(context.Background())
+	findings, surfaces := SchemaCredentialFindings(context.Background())
 	for _, f := range findings {
 		t.Error(f)
 	}
@@ -38,7 +37,7 @@ func TestNoSchemaCanCarryACredential(t *testing.T) {
 // inputs a credential could arrive through unchecked.
 func TestTheCredentialGateWalksEveryRegistration(t *testing.T) {
 	ctx := context.Background()
-	p := provider.New("count")()
+	var p fwprovider.Provider = New("count")()
 	want := 1 + len(p.Resources(ctx)) + len(p.DataSources(ctx))
 	if ep, ok := p.(fwprovider.ProviderWithEphemeralResources); ok {
 		want += len(ep.EphemeralResources(ctx))
@@ -49,7 +48,7 @@ func TestTheCredentialGateWalksEveryRegistration(t *testing.T) {
 	if ap, ok := p.(fwprovider.ProviderWithActions); ok {
 		want += len(ap.Actions(ctx))
 	}
-	if _, got := provider.SchemaCredentialFindings(ctx); got != want {
+	if _, got := SchemaCredentialFindings(ctx); got != want {
 		t.Fatalf("the gate walked %d schemas, and the provider registers %d", got, want)
 	}
 }
@@ -60,67 +59,67 @@ func TestTheCredentialGateWalksEveryRegistration(t *testing.T) {
 func TestTheCredentialGateRefusesWhatItShould(t *testing.T) {
 	for _, tc := range []struct {
 		name    string
-		surface provider.SchemaSurface
+		surface SchemaSurface
 		schema  any
 		want    string
 	}{
-		{"a resource's nested Sensitive attribute", provider.PersistedSurface, rschema.Schema{Attributes: map[string]rschema.Attribute{
+		{"a resource's nested Sensitive attribute", PersistedSurface, rschema.Schema{Attributes: map[string]rschema.Attribute{
 			"spec": rschema.SingleNestedAttribute{Optional: true, Attributes: map[string]rschema.Attribute{
 				"value": rschema.StringAttribute{Optional: true, Sensitive: true},
 			}},
 		}}, "spec.value is marked Sensitive"},
-		{"a Sensitive attribute in a list of objects", provider.PersistedSurface, rschema.Schema{Attributes: map[string]rschema.Attribute{
+		{"a Sensitive attribute in a list of objects", PersistedSurface, rschema.Schema{Attributes: map[string]rschema.Attribute{
 			"members": rschema.ListNestedAttribute{Optional: true, NestedObject: rschema.NestedAttributeObject{
 				Attributes: map[string]rschema.Attribute{"note": rschema.StringAttribute{Optional: true, Sensitive: true}},
 			}},
 		}}, "members.note is marked Sensitive"},
-		{"a credential inside a block", provider.PersistedSurface, rschema.Schema{Blocks: map[string]rschema.Block{
+		{"a credential inside a block", PersistedSurface, rschema.Schema{Blocks: map[string]rschema.Block{
 			"login": rschema.SingleNestedBlock{Attributes: map[string]rschema.Attribute{
 				"db_password": rschema.StringAttribute{Optional: true},
 			}},
 		}}, "login.db_password is named like a credential"},
-		{"a data source's access_token", provider.PersistedSurface, dschema.Schema{Attributes: map[string]dschema.Attribute{
+		{"a data source's access_token", PersistedSurface, dschema.Schema{Attributes: map[string]dschema.Attribute{
 			"access_token": dschema.StringAttribute{Computed: true},
 		}}, "access_token is named like a credential"},
-		{"an action's api_key, which a saved plan carries", provider.PersistedSurface, aschema.Schema{Attributes: map[string]aschema.Attribute{
+		{"an action's api_key, which a saved plan carries", PersistedSurface, aschema.Schema{Attributes: map[string]aschema.Attribute{
 			"api_key": aschema.StringAttribute{Optional: true},
 		}}, "api_key is named like a credential"},
-		{"a provider block's Sensitive attribute", provider.PersistedSurface, pschema.Schema{Attributes: map[string]pschema.Attribute{
+		{"a provider block's Sensitive attribute", PersistedSurface, pschema.Schema{Attributes: map[string]pschema.Attribute{
 			"endpoint": pschema.StringAttribute{Optional: true, Sensitive: true},
 		}}, "endpoint is marked Sensitive"},
-		{"a provider block's private key, even Sensitive", provider.PersistedSurface, pschema.Schema{Attributes: map[string]pschema.Attribute{
+		{"a provider block's private key, even Sensitive", PersistedSurface, pschema.Schema{Attributes: map[string]pschema.Attribute{
 			"ssh_private_key": pschema.StringAttribute{Optional: true, Sensitive: true},
 		}}, "ssh_private_key is named like a credential"},
-		{"an ephemeral password that isn't Sensitive", provider.EphemeralSurface, eschema.Schema{Attributes: map[string]eschema.Attribute{
+		{"an ephemeral password that isn't Sensitive", EphemeralSurface, eschema.Schema{Attributes: map[string]eschema.Attribute{
 			"db_password": eschema.StringAttribute{Computed: true},
 		}}, "db_password is named like a credential and isn't marked Sensitive"},
-		{"an ephemeral nested token that isn't Sensitive", provider.EphemeralSurface, eschema.Schema{Attributes: map[string]eschema.Attribute{
+		{"an ephemeral nested token that isn't Sensitive", EphemeralSurface, eschema.Schema{Attributes: map[string]eschema.Attribute{
 			"user": eschema.SingleNestedAttribute{Computed: true, Attributes: map[string]eschema.Attribute{
 				"bearerToken": eschema.StringAttribute{Computed: true},
 			}},
 		}}, "user.bearerToken is named like a credential and isn't marked Sensitive"},
-		{"a credential in an object attribute's type", provider.PersistedSurface, rschema.Schema{Attributes: map[string]rschema.Attribute{
+		{"a credential in an object attribute's type", PersistedSurface, rschema.Schema{Attributes: map[string]rschema.Attribute{
 			"login": rschema.ObjectAttribute{Optional: true, AttributeTypes: map[string]attr.Type{"access_token": types.StringType}},
 		}}, "login.access_token is named like a credential"},
-		{"a credential in a list of objects' element type", provider.PersistedSurface, rschema.Schema{Attributes: map[string]rschema.Attribute{
+		{"a credential in a list of objects' element type", PersistedSurface, rschema.Schema{Attributes: map[string]rschema.Attribute{
 			"users": rschema.ListAttribute{Optional: true, ElementType: types.ObjectType{AttrTypes: map[string]attr.Type{"password": types.StringType}}},
 		}}, "users.password is named like a credential"},
-		{"a credential deep in a map of sets of objects", provider.PersistedSurface, dschema.Schema{Attributes: map[string]dschema.Attribute{
+		{"a credential deep in a map of sets of objects", PersistedSurface, dschema.Schema{Attributes: map[string]dschema.Attribute{
 			"pools": dschema.MapAttribute{Computed: true, ElementType: types.SetType{ElemType: types.ObjectType{AttrTypes: map[string]attr.Type{
 				"spec": types.ObjectType{AttrTypes: map[string]attr.Type{"client_secret": types.StringType}},
 			}}}},
 		}}, "pools.spec.client_secret is named like a credential"},
-		{"a credential in an object attribute inside a nested attribute", provider.PersistedSurface, rschema.Schema{Attributes: map[string]rschema.Attribute{
+		{"a credential in an object attribute inside a nested attribute", PersistedSurface, rschema.Schema{Attributes: map[string]rschema.Attribute{
 			"spec": rschema.SingleNestedAttribute{Optional: true, Attributes: map[string]rschema.Attribute{
 				"settings": rschema.ObjectAttribute{Optional: true, AttributeTypes: map[string]attr.Type{"token": types.StringType}},
 			}},
 		}}, "spec.settings.token is named like a credential"},
-		{"an ephemeral object attribute's token that isn't Sensitive", provider.EphemeralSurface, eschema.Schema{Attributes: map[string]eschema.Attribute{
+		{"an ephemeral object attribute's token that isn't Sensitive", EphemeralSurface, eschema.Schema{Attributes: map[string]eschema.Attribute{
 			"session": eschema.ObjectAttribute{Computed: true, AttributeTypes: map[string]attr.Type{"token": types.StringType}},
 		}}, "session.token is named like a credential and isn't marked Sensitive"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			got := provider.CredentialViolations(tc.surface, tc.schema)
+			got := CredentialViolations(tc.surface, tc.schema)
 			found := false
 			for _, v := range got {
 				found = found || strings.HasPrefix(v, tc.want)
@@ -144,7 +143,7 @@ func TestTheCredentialGateLetsOrdinaryAttributesThrough(t *testing.T) {
 			"token": types.StringType,
 		}},
 	}}
-	if got := provider.CredentialViolations(provider.EphemeralSurface, ephemeral); len(got) > 0 {
+	if got := CredentialViolations(EphemeralSurface, ephemeral); len(got) > 0 {
 		t.Errorf("an ephemeral resource's Sensitive credentials were refused: %q", got)
 	}
 
@@ -155,7 +154,7 @@ func TestTheCredentialGateLetsOrdinaryAttributesThrough(t *testing.T) {
 		"author":             rschema.StringAttribute{Optional: true},
 		"key_name":           rschema.StringAttribute{Optional: true},
 	}}
-	if got := provider.CredentialViolations(provider.PersistedSurface, persisted); len(got) > 0 {
+	if got := CredentialViolations(PersistedSurface, persisted); len(got) > 0 {
 		t.Errorf("ordinary attributes were refused: %q", got)
 	}
 }
@@ -168,12 +167,12 @@ func TestOnlyClusterListCreateTokenProvenanceIsAllowed(t *testing.T) {
 		"create_token": lschema.StringAttribute{Optional: true},
 		"api_key":      lschema.StringAttribute{Optional: true},
 	}}
-	got := provider.ListResourceCredentialViolations(
-		provider.ResourceName("kubernetes_cluster"), schema)
+	got := ListResourceCredentialViolations(
+		ResourceName("kubernetes_cluster"), schema)
 	if len(got) != 1 || !strings.HasPrefix(got[0], "api_key") {
 		t.Errorf("cluster list violations = %v, want only api_key", got)
 	}
-	got = provider.ListResourceCredentialViolations(provider.ResourceName("network"), schema)
+	got = ListResourceCredentialViolations(ResourceName("network"), schema)
 	if len(got) != 2 {
 		t.Errorf("another resource's violations = %v, want both token names", got)
 	}
@@ -188,7 +187,7 @@ func TestEveryNameTheOldGateListedStillLooksLikeACredential(t *testing.T) {
 		"token", "api_key", "apikey", "client_secret", "secret",
 		"password", "credential", "credentials", "credentials_file", "auth",
 	} {
-		if !provider.LooksLikeCredential(name) {
+		if !LooksLikeCredential(name) {
 			t.Errorf("%q no longer looks like a credential", name)
 		}
 	}
@@ -218,7 +217,7 @@ func TestCredentialNamesAreTheOnesThatHoldOne(t *testing.T) {
 		"password_policy": false, "token_ttl": false, "secretName": false,
 		"key_name": false, "pkey": false, "ssh_public_keys": false, "author": false,
 	} {
-		if got := provider.LooksLikeCredential(name); got != want {
+		if got := LooksLikeCredential(name); got != want {
 			t.Errorf("LooksLikeCredential(%q) = %t, want %t", name, got, want)
 		}
 	}
@@ -234,22 +233,22 @@ func TestOnlyAComputedSensitiveEphemeralCredentialPasses(t *testing.T) {
 	t.Parallel()
 	type flags struct{ optional, required, computed, sensitive bool }
 	computed := flags{computed: true, sensitive: true}
-	schemaFor := func(kind, name string, f flags) (provider.SchemaSurface, any) {
+	schemaFor := func(kind, name string, f flags) (SchemaSurface, any) {
 		switch kind {
 		case "ephemeral resource":
-			return provider.EphemeralSurface, eschema.Schema{Attributes: map[string]eschema.Attribute{
+			return EphemeralSurface, eschema.Schema{Attributes: map[string]eschema.Attribute{
 				name: eschema.StringAttribute{Optional: f.optional, Required: f.required, Computed: f.computed, Sensitive: f.sensitive},
 			}}
 		case "data source":
-			return provider.PersistedSurface, dschema.Schema{Attributes: map[string]dschema.Attribute{
+			return PersistedSurface, dschema.Schema{Attributes: map[string]dschema.Attribute{
 				name: dschema.StringAttribute{Optional: f.optional, Required: f.required, Computed: f.computed, Sensitive: f.sensitive},
 			}}
 		case "resource":
-			return provider.PersistedSurface, rschema.Schema{Attributes: map[string]rschema.Attribute{
+			return PersistedSurface, rschema.Schema{Attributes: map[string]rschema.Attribute{
 				name: rschema.StringAttribute{Optional: f.optional, Required: f.required, Computed: f.computed, Sensitive: f.sensitive},
 			}}
 		default:
-			return provider.PersistedSurface, pschema.Schema{Attributes: map[string]pschema.Attribute{
+			return PersistedSurface, pschema.Schema{Attributes: map[string]pschema.Attribute{
 				name: pschema.StringAttribute{Optional: f.optional, Required: f.required, Sensitive: f.sensitive},
 			}}
 		}
@@ -280,7 +279,7 @@ func TestOnlyAComputedSensitiveEphemeralCredentialPasses(t *testing.T) {
 	}
 	for _, tc := range cases {
 		surface, schema := schemaFor(tc.kind, tc.name, tc.f)
-		got := provider.CredentialViolations(surface, schema)
+		got := CredentialViolations(surface, schema)
 		if refused := len(got) > 0; refused != tc.want {
 			t.Errorf("%s %s %+v: refused = %t, want %t (%q)", tc.kind, tc.name, tc.f, refused, tc.want, got)
 		}
@@ -293,7 +292,7 @@ func TestOnlyAComputedSensitiveEphemeralCredentialPasses(t *testing.T) {
 			"token": eschema.StringAttribute{Optional: true, Sensitive: true},
 		}},
 	}}
-	got := provider.CredentialViolations(provider.EphemeralSurface, nested)
+	got := CredentialViolations(EphemeralSurface, nested)
 	if !slices.ContainsFunc(got, func(v string) bool {
 		return strings.HasPrefix(v, "auth.token is named like a credential and a configuration can set it")
 	}) {
@@ -328,7 +327,7 @@ func TestOnlyAWriteOnlyCredentialPassesOnAResource(t *testing.T) {
 		{rschema.StringAttribute{Computed: true}, true},
 	} {
 		schema := rschema.Schema{Attributes: map[string]rschema.Attribute{"secret_wo": tc.attr}}
-		got := provider.CredentialViolations(provider.PersistedSurface, schema)
+		got := CredentialViolations(PersistedSurface, schema)
 		if refused := len(got) > 0; refused != tc.want {
 			t.Errorf("%+v: refused = %t, want %t (%q)", tc.attr, refused, tc.want, got)
 		}

@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	fwprovider "github.com/hashicorp/terraform-plugin-framework/provider"
+	"github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/tfsdk"
 	"github.com/hashicorp/terraform-plugin-go/tftypes"
 )
@@ -185,12 +186,13 @@ func TestConfigureFailsWithoutACredential(t *testing.T) {
 func TestConfigureRejectsUnknownAttributesByName(t *testing.T) {
 	t.Parallel()
 
-	for _, name := range []string{"endpoint", "region", "project"} {
+	_, schema := providerSchema(t)
+	for _, name := range []string{"endpoint", "region", "project", "adopt_only"} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 
 			_, resp := configure(t,
-				map[string]tftypes.Value{name: tftypes.NewValue(tftypes.String, tftypes.UnknownValue)},
+				map[string]tftypes.Value{name: tftypes.NewValue(schema.AttributeTypes[name], tftypes.UnknownValue)},
 				saEnv(nil),
 			)
 
@@ -410,10 +412,7 @@ func TestConfigureReadsTheProcessEnvironment(t *testing.T) {
 	t.Setenv(EnvVar(envClientSecret), "k0r_secret")
 	t.Setenv(EnvVar(envRegion), "us-texas-1")
 
-	p, ok := New("test")().(*aiProvider)
-	if !ok {
-		t.Fatal("New did not return the provider implementation")
-	}
+	p := New("test")()
 	if p.lookupEnv != nil {
 		t.Fatal("New installed a test environment hook")
 	}
@@ -504,6 +503,37 @@ func TestEveryRequestCarriesTheAppendedUserAgent(t *testing.T) {
 		}
 		if got := api.stringValue(t, &api.mintUserAgent); got != want {
 			t.Errorf("TF_APPEND_USER_AGENT %q: the mint's User-Agent = %q, want %q", appended, got, want)
+		}
+	}
+}
+
+func (r *resourceConfig) configForTest() *resourceConfig { return r }
+
+func withMeta[R interface{ configForTest() *resourceConfig }](r R, meta *Meta) R {
+	r.configForTest().meta = meta
+	return r
+}
+
+func TestEachResourceClearsInvalidConfiguration(t *testing.T) {
+	for _, newResource := range (&aiProvider{}).Resources(t.Context()) {
+		r := newResource()
+		configured, ok := r.(interface {
+			resource.ResourceWithConfigure
+			configForTest() *resourceConfig
+		})
+		if !ok {
+			t.Fatalf("%T does not expose its configuration to the test", r)
+		}
+		meta := &Meta{Region: "test"}
+		var resp resource.ConfigureResponse
+		configured.Configure(t.Context(), resource.ConfigureRequest{ProviderData: meta}, &resp)
+		if resp.Diagnostics.HasError() || configured.configForTest().meta != meta {
+			t.Errorf("%T lost the provider configuration", r)
+		}
+		var invalid resource.ConfigureResponse
+		configured.Configure(t.Context(), resource.ConfigureRequest{ProviderData: "invalid"}, &invalid)
+		if !invalid.Diagnostics.HasError() || configured.configForTest().meta != nil {
+			t.Errorf("%T must reject invalid data and clear its configuration", r)
 		}
 	}
 }

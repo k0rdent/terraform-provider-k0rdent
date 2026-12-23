@@ -1,0 +1,134 @@
+{{- if eq .Page "resources/kubernetes_cluster" -}}
+## Known platform limitations
+
+Change `node_count` to resize a worker pool. The platform chooses which machines to remove. A pool can shrink to zero if its ClusterType allows it. API v1.3.1 can reject a resize with HTTP 422 if the pool lacks a bound infrastructure reservation.
+
+### Partial updates
+
+The provider writes metadata before resizing pools. It sends increases and decreases in separate requests, increases first. A later refusal can leave a rename or an earlier increase in place. If a scale-up times out or someone cancels it, the cluster can return to `active` with only some of the requested nodes. When the provider confirms that outcome, it records the counts the platform kept. Run `terraform plan` again before retrying.
+
+### Growing a pool from zero
+
+The platform can omit an idle worker pool from the live cluster even when the ClusterType lists it. A missing count doesn't prove the pool is empty. Ask your operator to confirm the count and whether both compute and the workflow worker support growth from zero.
+
+Set `api_version` to the full deployed API version, including the patch number. Each provider alias can set its own version. `K0RDENT_API_VERSION` supplies the fallback. With provider v0.2.0, a worker pool can grow from zero on API v1.3.2-rc.1 and later supported 1.3.x builds. The guard applies on the 1.3 line before v1.3.2-rc.1, on v1.4.0 development builds before v1.4.0-dev.10, and when the version is missing or invalid.
+
+When you plan to grow a pool with the guard in effect, Terraform warns if the last read reports zero or omits the pool. Apply checks the live count and stops before sending the scale request if it can't confirm a positive count.
+
+Set a positive count when creating the cluster for each pool you'll need later on a guarded version. If you need capacity in a confirmed empty pool and must stay on that version, you can replace the whole cluster with a positive count for that pool. This destroys the cluster and its workloads.
+{{ end -}}
+{{- if .Timeouts }}
+## Timeouts
+
+The `timeouts` block sets how long each operation may take before it fails:
+
+{{ range .Timeouts -}}
+- `{{ .Name }}` (default `{{ .Default }}`). {{ .Description }}
+{{ end }}
+{{- if .Hardware }}
+A create or a delete builds or frees hardware, which can take more than 2 hours, so it defaults to `{{ .Defaults.LongDefault }}`. Every other default is the provider's `operation_timeout`, which is `{{ .Defaults.Default }}` unless the provider block or `{{ .Defaults.Env }}` sets it. Once it's set, it's every operation's default, these two included.{{ " " -}}
+{{- else }}
+Each default is the provider's `operation_timeout`, which is `{{ .Defaults.Default }}` unless the provider block or `{{ .Defaults.Env }}` sets it. An operation the block leaves out takes that value, so raising `operation_timeout` raises all of them at once.{{ " " -}}
+{{- end -}}
+A value of zero or less is refused at plan time rather than read as no limit.
+
+{{ if and (eq .Kind "resource") .CanCreate -}}
+{{ if eq .Page "resources/vpc_security_groups" -}}
+An accepted binding records its target list before the VPC finishes rendering it. Untaint only a tainted Create row before applying. A stopped Update needs no untaint. The next apply verifies the settled VPC and accepted list before submitting any later edit. Creating, updating, and deleting render states all resume this way.{{ " " -}}
+{{ else -}}
+A wait that runs out, or a run that is interrupted, stops nothing on the platform.{{ " " -}}
+{{ if or (eq .Page "resources/kubernetes_cluster") (eq .Page "resources/instance_group") (eq .Page "resources/network") (eq .Page "resources/subnet") (eq .Page "resources/security_group") (eq .Page "resources/vpc_peering") (eq .Page "resources/file_store") -}}
+An interrupted wait for an accepted create with a verified UID keeps the row untainted. So does a timeout with `on_create_timeout = "keep"`.{{ " " -}}
+{{ end -}}
+If Terraform taints a retained create row, run `terraform untaint` before applying to keep it. Apply resumes while the create is unfinished.{{ " " -}}
+{{ if eq .Page "resources/kubernetes_cluster" -}}
+An unsettled claim fails without a new row before transfer. Retry the original token after settlement.{{ " " -}}
+{{ else if or (eq .Page "resources/network") (eq .Page "resources/security_group") -}}
+If a claim saved no row, retry with the original token.{{ " " -}}
+{{ end -}}
+{{ end -}}
+A busy wait can expire before acceptance. After an accepted delete, the next `terraform destroy` waits for the same delete without sending another.
+
+{{ end -}}
+```terraform
+{{ .BlockType }} {{ printf "%q" .Name }} "example" {
+{{- if eq .Kind "action" }}
+  config {
+{{- end }}
+{{- if eq .Page "resources/kubernetes_cluster" }}
+  id           = "training-01"
+  cluster_type = "/v1/regions/us-texas-1/compute/cluster-types/gpu-training"
+{{- else if eq .Page "resources/instance_group" }}
+  id           = "training-01-hosts"
+  cluster_type = "/v1/regions/us-texas-1/compute/cluster-types/gpu-training"
+{{- else if eq .Page "resources/file_store" }}
+  share_type   = "general"
+  capacity_gib = 16384
+{{- else if eq .Page "resources/network" }}
+  evpn = { service_type = "l3vpn", vlan_id = "auto" }
+{{- else if eq .Page "resources/project" }}
+  organization_id = "org-ml-platform"
+{{- else if eq .Page "resources/security_group" }}
+  id = "office-access"
+{{- else if eq .Page "resources/subnet" }}
+  network       = "training-fabric"
+  address_pool  = {{ printf "%q" .AddressPool }}
+  prefix_length = 24
+{{- else if eq .Page "resources/vpc_peering" }}
+  vpc        = "vpc-training"
+  remote_vpc = "vpc-inference"
+{{- else if eq .Page "resources/vpc_security_groups" }}
+  vpc             = "vpc-training"
+  security_groups = ["office-access"]
+{{- else if eq .Page "actions/cluster_cancel_operation" }}
+    cluster_id = "training-01"
+{{- else if eq .Page "ephemeral-resources/cluster_kubeconfig" }}
+  cluster_id = "training-01"
+{{- else if eq .Page "actions/instance_power" }}
+    instance_id = "inst-0123456789abcdef0123456789abcdef"
+    action      = "powerOn"
+{{- end }}
+
+{{ .Indent }}timeouts {
+{{ range .Timeouts -}}
+{{ $.Indent }}  {{ printf "%-*s" $.Width .Name }} = "45m"
+{{ end -}}
+{{ .Indent }}}
+{{ if eq .Kind "action" }}  }
+{{ end -}}
+}
+```
+{{- end }}
+{{- if eq .Page "resources/kubernetes_cluster" }}
+
+### Measured run times
+
+Each timing comes from one run on real hardware with Terraform 1.15.5.
+Durations vary with how long the hardware takes to provision.
+
+- On 2026-12-12, cluster create on GB300 hardware took 1h52m. Provisioning
+  worker hosts took most of that time. The full core workflow (create, adopt,
+  destroy) took 2h58m. The upgrade stage's full case took about 1h39m.
+- Earlier production runs took about 60m to create a cluster and about 56m
+  to destroy one.
+{{- end }}
+{{- if .Links }}
+{{ if .Timeouts }}
+{{ end -}}
+## Related
+
+{{ range .Links -}}
+- [`{{ .Name }}`](../{{ .Page }}.md) {{ .Kind }}: {{ template "related-reason" .Why }}
+{{ end -}}
+{{ end -}}
+{{ define "related-reason" -}}
+{{ if eq . "read-existing" -}}reads one this configuration doesn't manage.
+{{- else if eq . "query" -}}finds every one, for `terraform query` to adopt.
+{{- else if eq . "adopt-type" -}}manages one, and is what each result is adopted as.
+{{- else if eq . "manage" -}}manages one.
+{{- else if eq . "list" -}}lists every one.
+{{- else if eq . "recovery" -}}finds one by exact id, or none, for adopt-only recovery.
+{{- else if eq . "read-id" -}}reads one by id.
+{{- else if eq . "adopt-only" -}}adopts what this finds, with `adopt_only`.
+{{- else -}}{{ . }}{{- end -}}
+{{ end -}}

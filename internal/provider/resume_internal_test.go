@@ -3,6 +3,7 @@ package provider
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"maps"
 	"net/http"
@@ -34,19 +35,20 @@ import (
 // and reads `creating` until settle is called, then `active`. A delete puts
 // it `deleting` until reap is called, then it's gone. A create's tags, the
 // create token among them, are kept and read back, as the platform does.
-// Every request is recorded, and interrupt, when set, is called on the next
-// read.
+// Every request is recorded. When interrupt is set, it runs on the next read
+// of an existing object after any reads specified by readsBeforeInterrupt.
 type slowPlatform struct {
-	t                *testing.T
-	id               string
-	body             map[string]any
-	mu               sync.Mutex
-	state            string // "" before the create and after the reap
-	requests         []string
-	interrupt        func()
-	createState      string
-	accessToken      string
-	conflictOnCreate bool
+	t                    *testing.T
+	id                   string
+	body                 map[string]any
+	mu                   sync.Mutex
+	state                string // "" before the create and after the reap
+	requests             []string
+	interrupt            func()
+	readsBeforeInterrupt int
+	createState          string
+	accessToken          string
+	conflictOnCreate     bool
 	// answer, when set, rewrites each answer's body before it's sent.
 	answer func(r *http.Request, body map[string]any)
 	// readFailure answers a read of the object with this status once set.
@@ -60,6 +62,19 @@ func (p *slowPlatform) set(state string) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	p.state = state
+}
+
+// A timed-out apply can return while its last HTTP request is still running.
+func (p *slowPlatform) setAnswer(answer func(*http.Request, map[string]any)) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.answer = answer
+}
+
+func (p *slowPlatform) setField(key string, value any) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.body[key] = value
 }
 
 func (p *slowPlatform) refuseRead(status ...int) {
@@ -89,11 +104,15 @@ func (p *slowPlatform) handler() http.Handler {
 		}
 		p.mu.Lock()
 		p.requests = append(p.requests, r.Method+" "+r.URL.Path)
-		var interrupt func()
-		if r.Method == http.MethodGet {
-			interrupt, p.interrupt = p.interrupt, nil
-		}
 		ours := strings.HasSuffix(r.URL.Path, "/"+p.id)
+		var interrupt func()
+		if r.Method == http.MethodGet && ours && p.state != "" {
+			if p.readsBeforeInterrupt == 0 {
+				interrupt, p.interrupt = p.interrupt, nil
+			} else {
+				p.readsBeforeInterrupt--
+			}
+		}
 		switch {
 		case r.Method == http.MethodPost && !strings.HasSuffix(r.URL.Path, "/cancel"):
 			if p.conflictOnCreate && p.state != "" {
@@ -111,6 +130,13 @@ func (p *slowPlatform) handler() http.Handler {
 			if json.NewDecoder(r.Body).Decode(&sent) == nil && sent.Tags != nil {
 				p.body["tags"] = sent.Tags
 			}
+		case r.Method == http.MethodPatch && ours && p.state != "":
+			var sent struct {
+				Tags map[string]any `json:"tags"`
+			}
+			if json.NewDecoder(r.Body).Decode(&sent) == nil && sent.Tags != nil {
+				p.body["tags"] = sent.Tags
+			}
 		case r.Method == http.MethodDelete && ours && p.state != "":
 			p.state = "deleting"
 		}
@@ -118,18 +144,24 @@ func (p *slowPlatform) handler() http.Handler {
 		if r.Method == http.MethodGet {
 			readFailure = p.readFailure
 		}
-		p.mu.Unlock()
-
-		if interrupt != nil && r.Method == http.MethodGet {
-			interrupt()
-		}
 		body := map[string]any{}
 		for k, v := range p.body {
 			body[k] = v
 		}
+		// Snapshot the hook with the body. Hooks can call methods that lock p.mu.
+		answer := p.answer
+		p.mu.Unlock()
+
+		if interrupt != nil {
+			interrupt()
+		}
 		body["state"] = state
-		if p.answer != nil {
-			p.answer(r, body)
+		// The platform names what a create made. The binding creates nothing.
+		if body["uid"] == nil && (!strings.Contains(r.URL.Path, "/networking/vpcs/") || strings.Contains(r.URL.Path, "/peerings")) {
+			body["uid"] = "00000000-0000-4000-8000-00000000000b"
+		}
+		if answer != nil {
+			answer(r, body)
 		}
 		switch {
 		case r.Method == http.MethodPost:
@@ -493,12 +525,12 @@ func containsAll(t *testing.T, what, text string, wants ...string) {
 	}
 }
 
-// The whole sequence a user sees when a create outlives its wait:
+// The whole sequence a user sees when a create outlives its timeout:
 //
 //   - the plan to create reads the id, finds nothing (404), and plans a create
-//   - the apply sends it and the wait stops, on its timeout or an interrupt:
-//     an error, so the run exits 1, with the object in state for Terraform to
-//     taint, naming the state it was in and the untaint and apply to run next
+//   - the apply sends it and the wait stops on its timeout: an error, so the
+//     run exits 1, with the object in state for Terraform to taint, naming the
+//     state it was in and the untaint and apply to run next
 //   - `terraform apply` without the untaint plans the tainted object's
 //     replacement as a create, which reads the id, finds it still `creating`,
 //     and is refused with the same advice, so nothing is destroyed
@@ -507,116 +539,96 @@ func containsAll(t *testing.T, what, text string, wants ...string) {
 //     and one create was sent in all
 func TestACreateThatStopsWaitingResumesAfterAnUntaint(t *testing.T) {
 	for kind := range hardwareKinds {
-		for _, interrupted := range []bool{false, true} {
-			mode := "times out"
-			if interrupted {
-				mode = "is interrupted"
+		t.Run(kind+" whose wait times out", func(t *testing.T) {
+			platform := hardwarePlatform(t, kind)
+			run := hardwareRun(t, kind, platform, nil, map[string]string{"create": "200ms", "update": "200ms"})
+			null := tftypes.NewValue(run.obj, nil)
+
+			create := run.plan(null, nil)
+			if n := platform.sent(http.MethodGet, "/"+platform.id); n == 0 {
+				t.Error("the plan to create didn't read the id first")
 			}
-			t.Run(kind+" whose wait "+mode, func(t *testing.T) {
-				platform := hardwarePlatform(t, kind)
-				run := hardwareRun(t, kind, platform, nil, map[string]string{"create": "200ms", "update": "200ms"})
-				null := tftypes.NewValue(run.obj, nil)
+			first := run.apply(context.Background(), null, create)
+			errs := strings.Join(diagnosticErrors(first.diags), "\n")
+			if errs == "" {
+				t.Fatal("a create still running succeeded, so a pipeline would read it as ready")
+			}
+			containsAll(t, "the create's error", errs, "is still being created",
+				"still be running", "tainted", "terraform untaint <address>\n    terraform apply",
+				"Don't run `terraform apply` first", "still `creating`", "`timeouts`")
+			if first.state.IsNull() {
+				t.Fatal("nothing went to state, so the next run can't find the object")
+			}
 
-				create := run.plan(null, nil)
-				if n := platform.sent(http.MethodGet, "/"+platform.id); n == 0 {
-					t.Error("the plan to create didn't read the id first")
-				}
-				// Terraform cancels the provider's context on Ctrl-C. Here it's
-				// on the wait's first read, after the platform took the create.
-				ctx, cancel := context.WithCancel(context.Background())
-				defer cancel()
-				if interrupted {
-					platform.mu.Lock()
-					platform.interrupt = cancel
-					platform.mu.Unlock()
-				}
-				first := run.apply(ctx, null, create)
-				errs := strings.Join(diagnosticErrors(first.diags), "\n")
-				if errs == "" {
-					t.Fatal("a create still running succeeded, so a pipeline would read it as ready")
-				}
-				containsAll(t, "the create's error", errs, "is still being created",
-					"still be running", "tainted", "terraform untaint <address>\n    terraform apply",
-					"Don't run `terraform apply` first")
-				if !interrupted {
-					// The interrupt lands on the first read, so only a timeout
-					// has a state to name.
-					containsAll(t, "the create's error", errs, "still `creating`", "`timeouts`")
-				}
-				if first.state.IsNull() {
-					t.Fatal("nothing went to state, so the next run can't find the object")
-				}
+			// The apply that forgot the untaint plans the replacement, which
+			// is also the plan `terraform destroy` refreshes with, so it
+			// passes, and warns before the approval that it can destroy the
+			// create, with the untaint that keeps it.
+			replace, refused := run.replanTainted()
+			if len(refused) > 0 {
+				t.Fatalf("the plan to replace the tainted %s was refused, so a destroy would be too: %v", kind, refused)
+			}
+			containsAll(t, "the replacing plan's warning", strings.Join(replace.warnings, "\n"),
+				"is still being created",
+				"terraform untaint <address>\n    terraform apply")
 
-				// The apply that forgot the untaint plans the replacement, which
-				// is also the plan `terraform destroy` refreshes with, so it
-				// passes, and warns before the approval that it cancels the
-				// create, with the untaint that keeps it.
-				replace, refused := run.replanTainted()
-				if len(refused) > 0 {
-					t.Fatalf("the plan to replace the tainted %s was refused, so a destroy would be too: %v", kind, refused)
-				}
-				containsAll(t, "the replacing plan's warning", strings.Join(replace.warnings, "\n"),
-					"is still being created: applying this plan cancels it if this state holds it",
-					"terraform untaint <address>\n    terraform apply")
+			// After the untaint, carry the proven identity through refresh and plan.
+			refreshed, proof := run.read(first.state, first.private)
+			if got := stateOf(t, refreshed); got != "creating" {
+				t.Errorf("the refresh reads %q, want creating", got)
+			}
+			resume := run.plan(refreshed, proof)
+			if len(resume.replace) > 0 {
+				t.Fatalf("the plan replaces the object over %v", resume.replace)
+			}
+			if got := stateOf(t, resume.state); got != "(known after apply)" {
+				t.Errorf("planned state = %s, want it known after apply, so the plan is an update", got)
+			}
 
-				// After the untaint. Private state isn't relied on: nil here.
-				refreshed, _ := run.read(first.state, nil)
-				if got := stateOf(t, refreshed); got != "creating" {
-					t.Errorf("the refresh reads %q, want creating", got)
-				}
-				resume := run.plan(refreshed, nil)
-				if len(resume.replace) > 0 {
-					t.Fatalf("the plan replaces the object over %v", resume.replace)
-				}
-				if got := stateOf(t, resume.state); got != "(known after apply)" {
-					t.Errorf("planned state = %s, want it known after apply, so the plan is an update", got)
-				}
+			platform.settle()
+			second := run.apply(context.Background(), refreshed, resume)
+			if errs := diagnosticErrors(second.diags); len(errs) > 0 {
+				t.Fatalf("the resumed apply failed: %v", errs)
+			}
+			if got := stateOf(t, second.state); got != "active" {
+				t.Errorf("state after the resumed apply = %q, want active", got)
+			}
+			conforms(t, resume.state, second.state)
 
-				platform.settle()
-				second := run.apply(context.Background(), refreshed, resume)
-				if errs := diagnosticErrors(second.diags); len(errs) > 0 {
-					t.Fatalf("the resumed apply failed: %v", errs)
-				}
-				if got := stateOf(t, second.state); got != "active" {
-					t.Errorf("state after the resumed apply = %q, want active", got)
-				}
-				conforms(t, resume.state, second.state)
-
-				settled, private := run.read(second.state, second.private)
-				if after := run.plan(settled, private); !after.state.Equal(settled) {
-					diffs, err := after.state.Diff(settled)
-					t.Errorf("the plan after the resume still has changes: %v %v", diffs, err)
-				}
-				if n := platform.sent(http.MethodPost, ""); n != 1 {
-					t.Errorf("%d creates sent, want one", n)
-				}
-				if n := platform.sent(http.MethodDelete, ""); n != 0 {
-					t.Errorf("%d deletes sent, want none", n)
-				}
-			})
-		}
+			settled, private := run.read(second.state, second.private)
+			if after := run.plan(settled, private); !after.state.Equal(settled) {
+				diffs, err := after.state.Diff(settled)
+				t.Errorf("the plan after the resume still has changes: %v %v", diffs, err)
+			}
+			if n := platform.sent(http.MethodPost, ""); n != 1 {
+				t.Errorf("%d creates sent, want one", n)
+			}
+			if n := platform.sent(http.MethodDelete, ""); n != 0 {
+				t.Errorf("%d deletes sent, want none", n)
+			}
+		})
 	}
 }
 
-// A CI cancel or a job timeout interrupts the run. With `on_create_timeout =
-// "keep"` or a `create_token`, the interrupted create is recorded untainted, as
-// a kept timeout is, so the next ordinary apply waits for the same cluster
-// instead of cancelling and deleting it. With neither, it's still an error,
-// and Terraform taints the cluster.
-func TestAnInterruptedCreateIsKeptWithAnOptIn(t *testing.T) {
+// A CI cancel or a job timeout interrupts the run. A create that recorded a
+// verified UID is kept untainted, as a kept timeout is, so the next ordinary
+// apply waits for the same object instead of cancelling and deleting it. That
+// holds by default, and with `on_create_timeout = "keep"` or a `create_token`.
+func TestAnInterruptedCreateIsKept(t *testing.T) {
 	for name, tc := range map[string]struct {
+		kind string
 		set  map[string]tftypes.Value
-		kept bool
 	}{
-		"keep": {set: map[string]tftypes.Value{
-			onCreateTimeoutAttribute: tftypes.NewValue(tftypes.String, createTimeoutKeeps)}, kept: true},
-		"create_token": {set: map[string]tftypes.Value{
-			createTokenAttribute: tftypes.NewValue(tftypes.String, "interrupt-token")}, kept: true},
-		"neither": {},
+		"keep": {kind: "cluster", set: map[string]tftypes.Value{
+			onCreateTimeoutAttribute: tftypes.NewValue(tftypes.String, createTimeoutKeeps)}},
+		"create_token": {kind: "cluster", set: map[string]tftypes.Value{
+			createTokenAttribute: tftypes.NewValue(tftypes.String, "interrupt-token")}},
+		"default":                {kind: "cluster"},
+		"instance group default": {kind: "instance group"},
 	} {
 		t.Run(name, func(t *testing.T) {
-			platform := hardwarePlatform(t, "cluster")
-			run := hardwareRun(t, "cluster", platform, tc.set, map[string]string{"create": "200ms", "update": "200ms"})
+			platform := hardwarePlatform(t, tc.kind)
+			run := hardwareRun(t, tc.kind, platform, tc.set, nil)
 			ctx, cancel := context.WithCancel(context.Background())
 			defer cancel()
 			null := tftypes.NewValue(run.obj, nil)
@@ -626,54 +638,212 @@ func TestAnInterruptedCreateIsKeptWithAnOptIn(t *testing.T) {
 			platform.mu.Unlock()
 
 			first := run.apply(ctx, null, planned)
-			if first.state.IsNull() {
-				t.Fatal("the interrupted create left no state")
-			}
-			errs := strings.Join(diagnosticErrors(first.diags), "\n")
-			if !tc.kept {
-				containsAll(t, "the interrupted create", errs, "the run was interrupted", "tainted", "terraform untaint")
-				return
-			}
-			if errs != "" {
-				t.Fatalf("the interrupted create returned an error, so Terraform taints it: %s", errs)
-			}
-			var warnings []string
-			for _, d := range first.diags {
-				warnings = append(warnings, d.Summary+": "+d.Detail)
-			}
-			containsAll(t, "the interrupted create's warning", strings.Join(warnings, "\n"),
-				"still being created", "The run was interrupted while the cluster was `creating`", "untainted")
-			if got := stateOf(t, first.state); got != "creating" {
-				t.Errorf("recorded state = %q, want creating", got)
-			}
+			checkInterruptedCreateAnswer(t, first, tc.kind)
 
-			refreshed, private := run.read(first.state, first.private)
-			resume := run.plan(refreshed, private)
-			if len(resume.replace) > 0 {
-				t.Fatalf("the next plan replaces the cluster over %v", resume.replace)
+			resumeInterruptedCreate(t, platform, run, first, tc.kind)
+		})
+	}
+}
+
+func checkInterruptedCreateAnswer(t *testing.T, first applied, kind string) {
+	t.Helper()
+	if first.state.IsNull() {
+		t.Fatal("the interrupted create left no state")
+	}
+	errs := strings.Join(diagnosticErrors(first.diags), "\n")
+	if errs != "" {
+		t.Fatalf("the interrupted create returned an error, so Terraform taints it: %s", errs)
+	}
+	var warnings []string
+	for _, d := range first.diags {
+		warnings = append(warnings, d.Summary+": "+d.Detail)
+	}
+	containsAll(t, "the interrupted create's warning", strings.Join(warnings, "\n"),
+		"still being created", "The run was interrupted while the "+kind+" was `creating`", "untainted")
+	if got := stateOf(t, first.state); got != "creating" {
+		t.Errorf("recorded state = %q, want creating", got)
+	}
+}
+
+func resumeInterruptedCreate(t *testing.T, platform *slowPlatform, run *protocolRun, first applied, kind string) {
+	t.Helper()
+	refreshed, private := run.read(first.state, first.private)
+	resume := run.plan(refreshed, private)
+	if len(resume.replace) > 0 {
+		t.Fatalf("the next plan replaces the %s over %v", kind, resume.replace)
+	}
+	if got := stateOf(t, resume.state); got != "(known after apply)" {
+		t.Errorf("planned state = %s, want it known after apply, so the plan is an update that waits", got)
+	}
+	platform.settle()
+	second := run.apply(context.Background(), refreshed, resume)
+	if errs := diagnosticErrors(second.diags); len(errs) > 0 {
+		t.Fatalf("the resumed apply failed: %v", errs)
+	}
+	if got := stateOf(t, second.state); got != "active" {
+		t.Errorf("state after the resumed apply = %q, want active", got)
+	}
+	if n := platform.sent(http.MethodPost, ""); n != 1 {
+		t.Errorf("%d creates sent, want one", n)
+	}
+	if n := platform.sent(http.MethodDelete, ""); n != 0 {
+		t.Errorf("%d deletes sent, want none", n)
+	}
+	if n := platform.sent(http.MethodPost, "/cancel"); n != 0 {
+		t.Errorf("%d cancels sent, want none", n)
+	}
+}
+
+// On Terraform 1.16 and 1.17 an interrupt can reach the provider before
+// Terraform marks its run stopped. A create that answers in that gap is taken
+// as final: the run ends `Apply complete!` with exit 0 and no `execution
+// halted`. So with `keep` or a `create_token`, the interrupted create's answer
+// must stand on its own. It holds the cluster and its UID with no error, and a
+// refresh and plan from it give the same update that waits as after a halted
+// run, not an empty plan or a replacement. StopProvider cancels the context of
+// every call in flight (terraform-plugin-go tf6server stoppableContext), which
+// this test does directly.
+func TestAnInterruptedCreateTakenAsFinalKeepsTheClusterAndPlansTheWait(t *testing.T) {
+	t.Parallel()
+	for name, set := range map[string]map[string]tftypes.Value{
+		"keep":         {onCreateTimeoutAttribute: str(createTimeoutKeeps)},
+		"create_token": {createTokenAttribute: str("interrupt-token")},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			platform := hardwarePlatform(t, "cluster")
+			uid, ok := platform.body["uid"].(string)
+			if !ok {
+				t.Fatal("the platform fixture has no UID")
 			}
-			if got := stateOf(t, resume.state); got != "(known after apply)" {
-				t.Errorf("planned state = %s, want it known after apply, so the plan is an update that waits", got)
-			}
-			platform.settle()
-			second := run.apply(context.Background(), refreshed, resume)
-			if errs := diagnosticErrors(second.diags); len(errs) > 0 {
-				t.Fatalf("the resumed apply failed: %v", errs)
-			}
-			if got := stateOf(t, second.state); got != "active" {
-				t.Errorf("state after the resumed apply = %q, want active", got)
-			}
+			// A long create timeout, so only the interrupt can end the wait.
+			run := hardwareRun(t, "cluster", platform, set, map[string]string{"create": "10m"})
+			answer := interruptedCreate(run, platform)
+			answerHoldsTheCluster(t, answer, uid)
+			nextPlanWaitsForTheCluster(t, run, answer, uid)
 			if n := platform.sent(http.MethodPost, ""); n != 1 {
 				t.Errorf("%d creates sent, want one", n)
 			}
-			if n := platform.sent(http.MethodDelete, ""); n != 0 {
-				t.Errorf("%d deletes sent, want none", n)
-			}
-			if n := platform.sent(http.MethodPost, "/cancel"); n != 0 {
-				t.Errorf("%d cancels sent, want none", n)
-			}
 		})
 	}
+}
+
+// keptInterrupt reports an interrupted create the provider kept: it returned
+// no error, so Terraform leaves the row untainted, and warned that the object
+// is still being created.
+func keptInterrupt(diags []*tfprotov6.Diagnostic) bool {
+	if len(diagnosticErrors(diags)) > 0 {
+		return false
+	}
+	for _, d := range diags {
+		if d.Severity == tfprotov6.DiagnosticSeverityWarning && strings.Contains(d.Summary, "is still being created") &&
+			strings.Contains(d.Detail, "The run was interrupted") && strings.Contains(d.Detail, "untainted") {
+			return true
+		}
+	}
+	return false
+}
+
+// interruptedCreate plans and applies a create whose context is cancelled at
+// its first read after the plan, as StopProvider cancels it.
+func interruptedCreate(run *protocolRun, platform *slowPlatform) applied {
+	run.t.Helper()
+	null := tftypes.NewValue(run.obj, nil)
+	planned := run.plan(null, nil)
+	return interruptedApply(run, platform, null, planned)
+}
+
+func interruptedApply(run *protocolRun, platform *slowPlatform, prior tftypes.Value, planned protoPlan) applied {
+	run.t.Helper()
+	return interruptApplyAfterReads(run, platform, prior, planned, 0)
+}
+
+func interruptApplyAfterReads(run *protocolRun, platform *slowPlatform, prior tftypes.Value, planned protoPlan, reads int) applied {
+	run.t.Helper()
+	inFlight, stopProvider := context.WithCancel(run.t.Context())
+	defer stopProvider()
+	platform.mu.Lock()
+	platform.interrupt = stopProvider
+	platform.readsBeforeInterrupt = reads
+	platform.mu.Unlock()
+	defer func() {
+		platform.mu.Lock()
+		platform.interrupt = nil
+		platform.readsBeforeInterrupt = 0
+		platform.mu.Unlock()
+	}()
+	return run.apply(inFlight, prior, planned)
+}
+
+// answerHoldsTheCluster checks an interrupted create's answer is one Terraform
+// can take as final: the cluster, its UID in state and private state, and no
+// error.
+func answerHoldsTheCluster(t *testing.T, answer applied, uid string) {
+	t.Helper()
+	if errs := diagnosticErrors(answer.diags); len(errs) > 0 {
+		t.Fatalf("the interrupted create answered with errors: %v", errs)
+	}
+	containsAll(t, "the interrupted create's diagnostics", protoDiagText(answer.diags), "The run was interrupted")
+	if answer.state.IsNull() {
+		t.Fatal("the interrupted create answered with no cluster")
+	}
+	if got := valueUID(t, answer.state); got != uid {
+		t.Errorf("the answer's uid = %q, want %q", got, uid)
+	}
+	if got := privateUID(t, answer.private); got != uid {
+		t.Errorf("the answer's private state holds uid %q, want %q", got, uid)
+	}
+	if got := stateOf(t, answer.state); got != creatingState {
+		t.Errorf("the answer's state = %q, want %q", got, creatingState)
+	}
+}
+
+// nextPlanWaitsForTheCluster refreshes and plans from the answer: the in-place
+// update that waits for the same cluster, with no replacement.
+func nextPlanWaitsForTheCluster(t *testing.T, run *protocolRun, answer applied, uid string) {
+	t.Helper()
+	refreshed, private := run.read(answer.state, answer.private)
+	if got := valueUID(t, refreshed); got != uid {
+		t.Errorf("the refresh's uid = %q, want %q", got, uid)
+	}
+	next := run.plan(refreshed, private)
+	if len(next.replace) > 0 {
+		t.Fatalf("the next plan replaces the cluster over %v", next.replace)
+	}
+	if got := stateOf(t, next.state); got != "(known after apply)" {
+		t.Errorf("the next plan's state = %s, want it known after apply: the update that waits", got)
+	}
+	if got := valueUID(t, next.state); got != uid {
+		t.Errorf("the next plan is for uid %q, want %q", got, uid)
+	}
+}
+
+// valueUID is a cluster value's uid attribute.
+func valueUID(t *testing.T, v tftypes.Value) string {
+	t.Helper()
+	var attrs map[string]tftypes.Value
+	if err := v.As(&attrs); err != nil {
+		t.Fatal(err)
+	}
+	var uid string
+	if err := attrs["uid"].As(&uid); err != nil {
+		t.Fatal(err)
+	}
+	return uid
+}
+
+// privateUID is the UID a response's private state holds for the next run.
+func privateUID(t *testing.T, private []byte) string {
+	t.Helper()
+	var keys map[string][]byte
+	if err := json.Unmarshal(private, &keys); err != nil {
+		t.Fatalf("private state isn't JSON: %v", err)
+	}
+	var uid string
+	if err := json.Unmarshal(keys["uid"], &uid); err != nil {
+		t.Fatalf("private state holds no uid: %v", err)
+	}
+	return uid
 }
 
 // `allow_replace = true` lets the replacement of a tainted object through, so
@@ -701,7 +871,7 @@ func TestThePlanToCreateReadsTheIDFirst(t *testing.T) {
 					t.Fatalf("an active instance group was refused: %v", errs)
 				}
 				containsAll(t, "the plan's warning", strings.Join(planned.warnings, "\n"),
-					"exists: applying this plan replaces it if this state holds it")
+					"already exists")
 				return
 			}
 			containsAll(t, "the refused plan", strings.Join(errs, "\n"), "already exists", "terraform import")
@@ -780,10 +950,10 @@ func TestAPlanSaysWhereTheObjectCameFrom(t *testing.T) {
 // provider's create token is refused in every one of them.
 func TestAPlanPassesATaintedCreateInEveryState(t *testing.T) {
 	for _, state := range []struct{ state, says string }{
-		{"creating", "is still being created: applying this plan cancels it if this state holds it"},
-		{"updating", "is still being updated: applying this plan cancels it if this state holds it"},
-		{"active", "exists: applying this plan replaces it if this state holds it"},
-		{"failed", "failed: applying this plan replaces it if this state holds it"},
+		{"creating", "is still being created"},
+		{"updating", "is still being updated"},
+		{"active", "already exists"},
+		{"failed", "as `failed`"},
 	} {
 		for _, tc := range []struct {
 			kind   string
@@ -795,30 +965,35 @@ func TestAPlanPassesATaintedCreateInEveryState(t *testing.T) {
 			{"instance group", nil, false},
 		} {
 			t.Run(fmt.Sprintf("%s %s with tags %v", state.state, tc.kind, tc.tags), func(t *testing.T) {
-				platform := hardwarePlatform(t, tc.kind)
-				if tc.tags != nil {
-					platform.body["tags"] = tc.tags
-				}
-				platform.set(state.state)
-				run := hardwareRun(t, tc.kind, platform, nil, nil)
-				planned, errs := run.replanTainted()
-				if tc.refuse {
-					containsAll(t, "the refused plan", strings.Join(errs, "\n"),
-						"carries no create token", "Nothing was sent: the plan was refused.",
-						"so it's refused too", "terraform untaint <address>\n    terraform destroy",
-						"`terraform destroy -refresh=false` skips that plan")
-					return
-				}
-				if len(errs) > 0 {
-					t.Fatalf("the plan was refused, so a destroy would be too: %v", errs)
-				}
-				warned := strings.Join(planned.warnings, "\n")
-				containsAll(t, "the plan's warning", warned, state.says)
-				if state.state != "failed" {
-					containsAll(t, "the plan's warning", warned, "terraform untaint <address>\n    terraform apply")
-				}
+				checkPlanOfTaintedCreate(t, state.state, state.says, tc.kind, tc.tags, tc.refuse)
 			})
 		}
+	}
+}
+
+func checkPlanOfTaintedCreate(t *testing.T, state, wantWarning, kind string, tags map[string]any, refuse bool) {
+	t.Helper()
+	platform := hardwarePlatform(t, kind)
+	if tags != nil {
+		platform.body["tags"] = tags
+	}
+	platform.set(state)
+	run := hardwareRun(t, kind, platform, nil, nil)
+	planned, errs := run.replanTainted()
+	if refuse {
+		containsAll(t, "the refused plan", strings.Join(errs, "\n"),
+			"carries no create token", "Nothing was sent: the plan was refused.",
+			"so it's refused too", "terraform untaint <address>\n    terraform destroy",
+			"verify its UID", "Skipping refresh can still destroy a held")
+		return
+	}
+	if len(errs) > 0 {
+		t.Fatalf("the plan was refused, so a destroy would be too: %v", errs)
+	}
+	warned := strings.Join(planned.warnings, "\n")
+	containsAll(t, "the plan's warning", warned, wantWarning)
+	if state != "failed" {
+		containsAll(t, "the plan's warning", warned, "terraform untaint <address>\n    terraform apply")
 	}
 }
 
@@ -851,7 +1026,7 @@ func TestAPlanPassesAFailedCreate(t *testing.T) {
 			t.Errorf("a failed %s with tags %v was refused: %v", tc.kind, tc.tags, errs)
 		default:
 			containsAll(t, tc.kind+"'s plan warning", strings.Join(planned.warnings, "\n"),
-				"applying this plan replaces it", "Its delete can fail", "run `terraform destroy` instead")
+				"Replacement can destroy the held object", "Its delete can fail", "run `terraform destroy` instead")
 		}
 	}
 }
@@ -901,6 +1076,85 @@ func TestAResumedCreateThatStopsAgainKeepsItsPlace(t *testing.T) {
 	if n := platform.sent(http.MethodPost, ""); n != 1 {
 		t.Errorf("%d creates sent, want one", n)
 	}
+}
+
+func TestClusterRotatesALegacyPendingReceiptWhenItSettles(t *testing.T) {
+	for _, when := range []string{"before planning", "after planning"} {
+		t.Run(when, func(t *testing.T) { checkKeptAdoptionRotation(t, when == "before planning") })
+	}
+}
+
+func checkKeptAdoptionRotation(t *testing.T, settleBeforePlan bool) {
+	const token, receipt = "resume-adopted-cluster", "previous-receipt"
+	platform := hardwarePlatform(t, "cluster")
+	platform.set("creating")
+	platform.body["tags"] = map[string]any{createTokenTag(): token, derivedOwnershipTag: receipt}
+	server := (claimAccessCase{}).server(t, platform.handler())
+	k := pendingKinds()["cluster"]
+	set := k.plan(t, k.build(&Meta{}))
+	set[createTokenAttribute] = str(token)
+	set[onCreateTimeoutAttribute] = str(createTimeoutKeeps)
+	set[adoptOnlyAttribute] = tftypes.NewValue(tftypes.Bool, true)
+	run := newProtocolRun(t, server.URL, clusterResourceSuffix, set, map[string]string{"create": "1s", "update": "5s"})
+	held, proof := importProtocolCluster(t, run, "test/elsewhere/c1")
+	adopted := run.apply(t.Context(), held, run.plan(held, proof))
+	if errs := diagnosticErrors(adopted.diags); len(errs) != 0 {
+		t.Fatalf("the adoption failed: %v", errs)
+	}
+	if got := stateOf(t, adopted.state); got != "creating" {
+		t.Fatalf("adopted state = %q, want creating", got)
+	}
+	if writes := platform.sent(http.MethodPatch, ""); writes != 0 {
+		t.Fatalf("sent %d receipt writes while the cluster was creating", writes)
+	}
+	privateKeys := map[string][]byte{}
+	if err := json.Unmarshal(adopted.private, &privateKeys); err != nil {
+		t.Fatal(err)
+	}
+	rotation := clusterReceiptRotation{Receipt: "rotated-receipt", TagDigest: tokenDigest(token)}
+	if diags := clusterReceiptRotationKey.set(t.Context(), memPrivate(privateKeys), rotation); diags.HasError() {
+		t.Fatal(diags)
+	}
+	rawPrivate, err := json.Marshal(privateKeys)
+	if err != nil {
+		t.Fatal(err)
+	}
+	adopted.private = rawPrivate
+	run.config = withValues(t, run.config, map[string]tftypes.Value{adoptOnlyAttribute: tftypes.NewValue(tftypes.Bool, false)})
+	if settleBeforePlan {
+		platform.settle()
+	}
+	refreshed, private := run.read(adopted.state, adopted.private)
+	resume := run.plan(refreshed, private)
+	if resume.state.Equal(refreshed) {
+		t.Fatal("the plan has no update to rotate the pending receipt")
+	}
+	var planValues map[string]tftypes.Value
+	if err := resume.state.As(&planValues); err != nil {
+		t.Fatal(err)
+	}
+	if digest := planValues["create_receipt_digest"]; digest.IsKnown() {
+		t.Fatalf("the rotation plans a known digest: %v", digest)
+	}
+	platform.settle()
+	settled := run.apply(t.Context(), refreshed, resume)
+	if errs := diagnosticErrors(settled.diags); len(errs) != 0 || stateOf(t, settled.state) != "active" {
+		t.Fatalf("the resumed apply did not record an active cluster: %v", errs)
+	}
+	conforms(t, resume.state, settled.state)
+	if got, ok := platformReceipt(platform); !ok || got == "" || got == nil || got == receipt {
+		t.Errorf("the resumed apply did not rotate the previous receipt: %v", got)
+	}
+	if writes := platform.sent(http.MethodPatch, ""); writes != 1 {
+		t.Errorf("sent %d receipt writes, want one", writes)
+	}
+}
+
+func platformReceipt(platform *slowPlatform) (any, bool) {
+	platform.mu.Lock()
+	defer platform.mu.Unlock()
+	tags, ok := platform.body["tags"].(map[string]any)
+	return tags[derivedOwnershipTag], ok
 }
 
 // A cluster's resumed update says what it waited for: a cluster last read
@@ -977,7 +1231,7 @@ func TestADeleteThatStopsWaitingResumesOnTheNextDestroy(t *testing.T) {
 				first := run.destroy(created.state, created.private)
 				errs := strings.Join(diagnosticErrors(first.diags), "\n")
 				for _, want := range []string{"did not finish deleting", "still `deleting`", "still be running",
-					"`terraform destroy` again", "sending another", "`timeouts`"} {
+					"Next: run `terraform destroy` again.", "sending another", "`timeouts`"} {
 					if !strings.Contains(errs, want) {
 						t.Errorf("the error does not say %q:\n%s", want, errs)
 					}
@@ -1034,6 +1288,11 @@ var resumableKinds = map[string]string{
 // `creating`, with a create timeout short enough to stop the first apply.
 func resumableRun(t *testing.T, kind string) (*slowPlatform, *protocolRun) {
 	t.Helper()
+	return resumableRunWithTimeouts(t, kind, map[string]string{"create": "100ms", "update": "100ms"})
+}
+
+func resumableRunWithTimeouts(t *testing.T, kind string, timeouts map[string]string) (*slowPlatform, *protocolRun) {
+	t.Helper()
 	k := pendingKinds()[kind]
 	body := maps.Clone(k.body)
 	if hw, ok := hardwareKinds[kind]; ok {
@@ -1050,46 +1309,151 @@ func resumableRun(t *testing.T, kind string) (*slowPlatform, *protocolRun) {
 		t.Fatal(err)
 	}
 	platform := &slowPlatform{t: t, id: id, body: body}
-	return platform, newProtocolRun(t, platform.serve().URL, resumableKinds[kind], set, map[string]string{"create": "100ms", "update": "100ms"})
+	return platform, newProtocolRun(t, platform.serve().URL, resumableKinds[kind], set, timeouts)
+}
+
+const (
+	networkRecoveryTestToken  = "network-recovery-token"
+	networkRecoveryTestOldUID = "00000000-0000-4000-8000-00000000000b"
+	networkRecoveryTestNewUID = "00000000-0000-4000-8000-00000000000c"
+)
+
+func TestNetworkRecoveryWaitsForDeletingObject(t *testing.T) {
+	t.Run("a deleted object is replaced and the new UID is recorded", checkNetworkDeletingReplacement)
+	t.Run("an interrupted deletion wait sends nothing and leaves state empty", checkNetworkDeletingInterruption)
+}
+
+func newNetworkDeletingRecoveryRun(t *testing.T) (*slowPlatform, *protocolRun, protoPlan, tftypes.Value) {
+	t.Helper()
+	platform, run := resumableRunWithTimeouts(t, "network", nil)
+	var values map[string]tftypes.Value
+	if err := run.config.As(&values); err != nil {
+		t.Fatal(err)
+	}
+	values[createTokenAttribute] = tftypes.NewValue(tftypes.String, networkRecoveryTestToken)
+	run.config = tftypes.NewValue(run.obj, values)
+	null := tftypes.NewValue(run.obj, nil)
+	planned := run.plan(null, nil)
+	platform.body["tags"] = map[string]any{createTokenTag(): networkRecoveryTestToken}
+	platform.body["uid"] = networkRecoveryTestOldUID
+	platform.set("deleting")
+	platform.mu.Lock()
+	platform.requests = nil
+	platform.mu.Unlock()
+	return platform, run, planned, null
+}
+
+func checkNetworkDeletingReplacement(t *testing.T) {
+	platform, run, planned, null := newNetworkDeletingRecoveryRun(t)
+	platform.setAnswer(func(r *http.Request, body map[string]any) {
+		switch {
+		case r.Method == http.MethodGet && body["state"] == "deleting":
+			platform.reap()
+		case r.Method == http.MethodPost:
+			platform.mu.Lock()
+			platform.body["uid"] = networkRecoveryTestNewUID
+			platform.state = "active"
+			platform.mu.Unlock()
+			body["uid"], body["state"] = networkRecoveryTestNewUID, "active"
+		}
+	})
+	got := run.apply(context.Background(), null, planned)
+	if errs := diagnosticErrors(got.diags); len(errs) > 0 {
+		t.Fatalf("the replacement create failed: %v", errs)
+	}
+	if n := platform.sent(http.MethodPost, ""); n != 1 {
+		t.Errorf("creates sent = %d, want one after the old object disappeared", n)
+	}
+	checkNetworkDeletingRequestOrder(t, platform)
+	if uid := protocolPrivateUID(t, got.private); uid != networkRecoveryTestNewUID {
+		t.Errorf("recorded UID = %q, want the replacement %q", uid, networkRecoveryTestNewUID)
+	}
+}
+
+func checkNetworkDeletingRequestOrder(t *testing.T, platform *slowPlatform) {
+	t.Helper()
+	platform.mu.Lock()
+	requests := append([]string(nil), platform.requests...)
+	platform.mu.Unlock()
+	if len(requests) < 3 || !strings.HasPrefix(requests[0], "GET ") ||
+		!strings.HasPrefix(requests[1], "GET ") || !strings.HasPrefix(requests[2], "POST ") {
+		t.Errorf("request order = %v, want the recovery read, a 404 read, then POST", requests)
+	}
+}
+
+func protocolPrivateUID(t *testing.T, raw []byte) string {
+	t.Helper()
+	var private map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &private); err != nil {
+		t.Fatalf("decode private state: %v", err)
+	}
+	var encoded []byte
+	if err := json.Unmarshal(private["uid"], &encoded); err != nil {
+		t.Fatalf("decode private UID value: %v", err)
+	}
+	var uid string
+	if err := json.Unmarshal(encoded, &uid); err != nil {
+		t.Fatalf("decode recorded UID: %v", err)
+	}
+	return uid
+}
+
+func checkNetworkDeletingInterruption(t *testing.T) {
+	platform, run, planned, null := newNetworkDeletingRecoveryRun(t)
+	// Let recovery identify the deleting object before interrupting its wait.
+	got := interruptApplyAfterReads(run, platform, null, planned, 1)
+	if n := platform.sent(http.MethodPost, ""); n != 0 {
+		t.Errorf("creates sent = %d, want none while the old object is deleting", n)
+	}
+	if !got.state.IsNull() {
+		t.Errorf("state = %v, want null while no replacement was created", got.state)
+	}
+	containsAll(t, "the deletion wait error", strings.Join(diagnosticErrors(got.diags), "\n"),
+		"did not finish deleting", "still be running")
 }
 
 // What holds for the hardware holds for every kind that waits on a create:
-// the wait times out with the untaint advice, and after the untaint the next
-// plan is an update that finishes the same object without a second create.
+// the interrupted wait keeps the row untainted, and the next plan is an update
+// that finishes the same object without a second create.
 func TestEveryKindThatWaitsResumesItsCreate(t *testing.T) {
 	for kind := range resumableKinds {
 		t.Run(kind, func(t *testing.T) {
-			platform, run := resumableRun(t, kind)
-			null := tftypes.NewValue(run.obj, nil)
-			first := run.apply(context.Background(), null, run.plan(null, nil))
-			containsAll(t, "the create's error", strings.Join(diagnosticErrors(first.diags), "\n"),
-				"is still being created", "terraform untaint <address>\n    terraform apply")
-			if first.state.IsNull() {
-				t.Fatal("nothing went to state, so the next run can't find the object")
-			}
-
-			// After `terraform untaint`, with no private state relied on.
-			refreshed, _ := run.read(first.state, nil)
-			resume := run.plan(refreshed, nil)
-			if len(resume.replace) > 0 {
-				t.Fatalf("the plan replaces the %s over %v", kind, resume.replace)
-			}
-			if resume.state.Equal(refreshed) {
-				t.Fatal("the plan has no changes, so nothing waits for the create")
-			}
-			platform.settle()
-			second := run.apply(context.Background(), refreshed, resume)
-			if errs := diagnosticErrors(second.diags); len(errs) > 0 {
-				t.Fatalf("the resumed apply failed: %v", errs)
-			}
-			conforms(t, resume.state, second.state)
-			if got := stateOf(t, second.state); got != "active" {
-				t.Errorf("state after the resumed apply = %q, want active", got)
-			}
-			if n := platform.sent(http.MethodPost, ""); n != 1 {
-				t.Errorf("%d creates sent, want one", n)
-			}
+			checkResumedCreate(t, kind)
 		})
+	}
+}
+
+func checkResumedCreate(t *testing.T, kind string) {
+	t.Helper()
+	platform, run := resumableRunWithTimeouts(t, kind, nil)
+	first := interruptedCreate(run, platform)
+	if !keptInterrupt(first.diags) {
+		t.Fatalf("the interrupted create wasn't kept untainted: %v", diagnosticErrors(first.diags))
+	}
+	if first.state.IsNull() {
+		t.Fatal("nothing went to state, so the next run can't find the object")
+	}
+
+	// The untainted row keeps the original proof.
+	refreshed, proof := run.read(first.state, first.private)
+	resume := run.plan(refreshed, proof)
+	if len(resume.replace) > 0 {
+		t.Fatalf("the plan replaces the %s over %v", kind, resume.replace)
+	}
+	if resume.state.Equal(refreshed) {
+		t.Fatal("the plan has no changes, so nothing waits for the create")
+	}
+	platform.settle()
+	second := run.apply(context.Background(), refreshed, resume)
+	if errs := diagnosticErrors(second.diags); len(errs) > 0 {
+		t.Fatalf("the resumed apply failed: %v", errs)
+	}
+	conforms(t, resume.state, second.state)
+	if got := stateOf(t, second.state); got != "active" {
+		t.Errorf("state after the resumed apply = %q, want active", got)
+	}
+	if n := platform.sent(http.MethodPost, ""); n != 1 {
+		t.Errorf("%d creates sent, want one", n)
 	}
 }
 
@@ -1100,11 +1464,10 @@ func TestEveryKindThatWaitsResumesItsCreate(t *testing.T) {
 func TestEveryKindSaysAResumedWaitThatLostThePlatformCouldNotFinish(t *testing.T) {
 	for kind := range resumableKinds {
 		t.Run(kind, func(t *testing.T) {
-			platform, run := resumableRun(t, kind)
-			null := tftypes.NewValue(run.obj, nil)
-			first := run.apply(context.Background(), null, run.plan(null, nil))
-			refreshed, _ := run.read(first.state, nil)
-			resume := run.plan(refreshed, nil)
+			platform, run := resumableRunWithTimeouts(t, kind, nil)
+			first := interruptedCreate(run, platform)
+			refreshed, proof := run.read(first.state, first.private)
+			resume := run.plan(refreshed, proof)
 			platform.refuseRead()
 			second := run.apply(context.Background(), refreshed, resume)
 			text := strings.Join(strings.Fields(strings.Join(diagnosticErrors(second.diags), "\n")), " ")
@@ -1125,14 +1488,14 @@ func TestAFileStoreAlreadyDeletingIsWaitedOut(t *testing.T) {
 	platform := &slowPlatform{t: t, id: "fs1", body: fileStoreBody("deleting")}
 	platform.set("deleting")
 	server := platform.serve()
-	r := &fileStoreResource{meta: testClusterMeta(t, server.URL, 100*time.Millisecond)}
+	r := withMeta(&fileStoreResource{}, testClusterMeta(t, server.URL, 100*time.Millisecond))
 	raw, s := testValue(t, r, fileStorePlan(nil))
 	st := tfsdk.State{Raw: raw, Schema: s.Schema}
 	resp := resource.DeleteResponse{State: st}
 	r.Delete(context.Background(), resource.DeleteRequest{State: st}, &resp)
 
 	text := detailOf(resp.Diagnostics)
-	for _, want := range []string{"did not finish deleting", "still `deleting`", "`terraform destroy` again"} {
+	for _, want := range []string{"did not finish deleting", "still `deleting`", "Next: run `terraform destroy` again."} {
 		if !strings.Contains(text, want) {
 			t.Errorf("the error does not say %q:\n%s", want, text)
 		}
@@ -1152,7 +1515,7 @@ func TestADeleteThePlatformEndedSaysWhatNext(t *testing.T) {
 	addDeleteWaitError(&refused, "cluster", ResourceName(clusterResourceSuffix), "The cluster did not finish deleting",
 		platformRefusal{"the platform reports the cluster as failed: reason INTERNAL"})
 	detail := refused.Errors()[0].Detail()
-	for _, want := range []string{"run `terraform destroy` again", "removed {", "destroy = false", ResourceName(clusterResourceSuffix) + ".example"} {
+	for _, want := range []string{"Next: run `terraform destroy` again, which asks the platform to delete it again.", "removed {", "destroy = false", ResourceName(clusterResourceSuffix) + ".example"} {
 		if !strings.Contains(detail, want) {
 			t.Errorf("the advice doesn't say %q:\n%s", want, detail)
 		}
@@ -1165,12 +1528,84 @@ func TestADeleteThePlatformEndedSaysWhatNext(t *testing.T) {
 	addDeleteWaitError(&running, "cluster", ResourceName(clusterResourceSuffix), "The cluster did not finish deleting",
 		fmt.Errorf("%w: %w", errWaitTimeout, provisionalFailure{err: platformRefusal{"failed"}}))
 	d := running.Errors()[0].Detail()
+	if !strings.Contains(d, "Next: run `terraform destroy` again.") {
+		t.Errorf("a delete still running doesn't say how to retry it:\n%s", d)
+	}
 	if strings.Contains(d, deleteRefusedAdvice) {
 		t.Errorf("a delete still running got the advice for one the platform ended:\n%s", d)
 	}
 	// Raising the timeout and applying can't help a tainted resource, whose
 	// replacement destroys with the old timeout, so the advice says so.
-	if !strings.Contains(strings.Join(strings.Fields(d), " "), "That doesn't work for a tainted cluster: apply replaces it") {
-		t.Errorf("the timeout advice doesn't cover a tainted cluster:\n%s", d)
+	const timeoutAdvice = " If a delete routinely takes this long, raise `delete` in the resource's `timeouts` block and apply before destroying, " +
+		"since a destroy reads its timeout from state. That doesn't work for a tainted cluster: apply replaces it, " +
+		"and the destroy half of that replacement still reads the old timeout."
+	const taintedRetry = "For a tainted cluster, run the same command again, using a fresh plan if you applied a saved plan."
+	if got := raiseDeleteTimeoutAdvice("a delete", "cluster"); got != timeoutAdvice {
+		t.Errorf("the exact timeout advice doesn't cover a tainted resource:\n got: %q\nwant: %q", got, timeoutAdvice)
+	}
+	if !strings.Contains(strings.Join(strings.Fields(d), " "), strings.TrimSpace(timeoutAdvice)+" "+taintedRetry) {
+		t.Errorf("the timeout advice doesn't cover destroy, replacement, removal and taint:\n%s", d)
+	}
+}
+
+func TestADeleteInterruptedWhileThePlatformDeletesSaysWhatNext(t *testing.T) {
+	var diags diag.Diagnostics
+	addDeleteWaitError(&diags, "subnet", ResourceName(subnetResourceSuffix), "The subnet did not finish deleting",
+		stoppedWaiting{what: "the subnet to finish deleting", interrupted: true})
+	detail := diags.Errors()[0].Detail()
+	if got := strings.Count(detail, "Next: run `terraform destroy` again."); got != 1 {
+		t.Errorf("the retry advice appears %d times, want once:\n%s", got, detail)
+	}
+	if !strings.Contains(detail, "It reads the subnet first") {
+		t.Errorf("the retry advice does not explain the first read:\n%s", detail)
+	}
+	if strings.Contains(detail, "raise `delete`") || strings.Contains(detail, "routinely takes this long") {
+		t.Errorf("an interrupted delete wait carries timeout advice:\n%s", detail)
+	}
+}
+
+// A stopped create wait keeps its row untainted only for a create that
+// verified its UID, and only when the run was interrupted or
+// `on_create_timeout` is `keep`. Anything else returns the error that taints.
+func TestAStoppedCreateIsKeptOnlyWithAVerifiedUID(t *testing.T) {
+	t.Parallel()
+	timeout := stoppedWaiting{what: "the network", last: creatingState}
+	interrupt := timeout
+	interrupt.interrupted = true
+	failing := interrupt
+	failing.failing = errors.New("the platform reports it failed")
+	for _, tc := range []struct {
+		name string
+		err  error
+		uid  string
+		keep bool
+		kept bool
+	}{
+		{name: "interrupted", err: interrupt, uid: "held", kept: true},
+		{name: "interrupted without a UID", err: interrupt},
+		{name: "interrupted while failing", err: failing, uid: "held"},
+		{name: "timed out", err: timeout, uid: "held"},
+		{name: "timed out under keep", err: timeout, uid: "held", keep: true, kept: true},
+		{name: "timed out under keep without a UID", err: timeout, keep: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			var diags diag.Diagnostics
+			failed := false
+			_, ok := finishCreateWait(tc.err, createStop{kind: "network", resourceName: "k0rdent_network", uid: tc.uid, keep: tc.keep},
+				func(error) { failed = true; diags.AddError("failed", "") }, createWaitReadback[struct{}]{}, &diags)
+			if ok {
+				t.Fatal("a stopped wait reported the create finished")
+			}
+			if diags.HasError() == tc.kept {
+				t.Fatalf("kept = %t, want %t: %v", !diags.HasError(), tc.kept, diags)
+			}
+			if !tc.kept && !failed && !strings.Contains(diagText(diags), "marks it tainted") {
+				t.Errorf("the error doesn't say the row is tainted: %s", diagText(diags))
+			}
+			if tc.kept && !strings.Contains(diagText(diags), "State records it untainted") {
+				t.Errorf("the warning doesn't say the row is untainted: %s", diagText(diags))
+			}
+		})
 	}
 }

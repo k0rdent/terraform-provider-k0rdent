@@ -1,7 +1,9 @@
 package provider
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
@@ -11,6 +13,7 @@ import (
 	"reflect"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -116,6 +119,28 @@ func TestAWriteOnlyKeyChangeIsFoundByFingerprint(t *testing.T) {
 				t.Errorf("changedSSHUsers = %v, want %v", got, tt.changed)
 			}
 		})
+	}
+}
+
+// A user already decided as changed isn't fingerprinted again: unknown keys
+// skip both comparisons, and a changed write-only key skips the inline one.
+// Each run allocates what the same call allocates with the skipped keys
+// absent, so the skipped comparisons did no work.
+func TestChangedSSHUsersStopsAtTheFirstChange(t *testing.T) {
+	held := map[string][]string{"ops": {keyAFP}}
+	keys := map[string][]string{"ops": {keyB}}
+	allocs := func(writeOnly, inline map[string][]string, allUnknown bool) float64 {
+		return testing.AllocsPerRun(50, func() {
+			if got := changedSSHUsers(held, writeOnly, inline, allUnknown); !slices.Equal(got, []string{"ops"}) {
+				t.Fatalf("changedSSHUsers = %v, want [ops]", got)
+			}
+		})
+	}
+	if got, want := allocs(keys, keys, true), allocs(nil, nil, true); got != want {
+		t.Errorf("unknown keys: %v allocations per run, want %v (no fingerprinting)", got, want)
+	}
+	if got, want := allocs(keys, keys, false), allocs(keys, nil, false); got != want {
+		t.Errorf("changed write-only key: %v allocations per run, want %v (inline keys not fingerprinted)", got, want)
 	}
 }
 
@@ -225,6 +250,16 @@ func woUsers() tftypes.Value {
 	return tftypes.NewValue(tftypes.Set{ElementType: sshUserTF}, []tftypes.Value{sshUserWith("ops", nil)})
 }
 
+func plannedWOUsers() tftypes.Value {
+	return tftypes.NewValue(tftypes.Set{ElementType: sshUserTF}, []tftypes.Value{tftypes.NewValue(sshUserTF, map[string]tftypes.Value{
+		"username":            str("ops"),
+		"ssh_public_keys":     tftypes.NewValue(tftypes.List{ElementType: tftypes.String}, nil),
+		"ssh_public_key_refs": tftypes.NewValue(tftypes.List{ElementType: tftypes.String}, tftypes.UnknownValue),
+		"sudo":                tftypes.NewValue(tftypes.String, nil),
+		"display_name":        tftypes.NewValue(tftypes.String, nil),
+	})})
+}
+
 // sshUserWith is a user with the given keys, null for none.
 func sshUserWith(name string, keys []tftypes.Value) tftypes.Value {
 	list := tftypes.NewValue(tftypes.List{ElementType: tftypes.String}, nil)
@@ -271,8 +306,8 @@ func TestAClusterCreateHoldsTheFingerprintsOfTheKeysItSent(t *testing.T) {
 		rest.ServeHTTP(w, r)
 	}))
 	t.Cleanup(server.Close)
-	r := &clusterResource{meta: testClusterMeta(t, server.URL, time.Minute)}
-	planRaw, s := testValue(t, r, existingCluster(map[string]tftypes.Value{"ssh_access": woUsers()}))
+	r := withMeta(&clusterResource{}, testClusterMeta(t, server.URL, time.Minute))
+	planRaw, s := testValue(t, r, existingCluster(map[string]tftypes.Value{"ssh_access": plannedWOUsers()}))
 	configRaw, _ := testValue(t, r, existingCluster(map[string]tftypes.Value{"ssh_access": woUsers(), "ssh_public_keys_wo": woKeys(keyA)}))
 	resp := resource.CreateResponse{State: tfsdk.State{Raw: tftypes.NewValue(planRaw.Type(), nil), Schema: s.Schema}}
 	freshPrivate(t, &resp.Private, nil)
@@ -307,22 +342,106 @@ func TestAClusterCreateHoldsTheFingerprintsOfTheKeysItSent(t *testing.T) {
 	}
 }
 
+func TestClusterRecoveredInTheSameApplyKeepsSentSSHFingerprints(t *testing.T) {
+	for _, durable := range []bool{false, true} {
+		name := "random token"
+		if durable {
+			name = "durable token"
+		}
+		t.Run(name, func(t *testing.T) { checkSSHAfterLostClusterCreate(t, durable) })
+	}
+}
+
+func checkSSHAfterLostClusterCreate(t *testing.T, durable bool) {
+	t.Helper()
+	const credential = "/v1/regions/test/projects/elsewhere/credentials/" + credA
+	platform := hardwarePlatform(t, "cluster")
+	platform.createState = "active"
+	api := &lostCreateSSHAPI{t: t, serve: platform.handler(), durable: durable, credential: credential}
+	server := httptest.NewServer(api)
+	t.Cleanup(server.Close)
+	fixture := pendingKinds()["cluster"]
+	set := fixture.plan(t, fixture.build(&Meta{}))
+	if durable {
+		set[createTokenAttribute] = str("recover-our-ssh-keys")
+	}
+	set[nameSSHAccess] = woUsers()
+	set[nameSSHPublicKeysWO] = woKeys(keyA)
+	run := newProtocolRun(t, server.URL, clusterResourceSuffix, set, map[string]string{"create": "5s", "update": "5s"})
+	null := tftypes.NewValue(run.obj, nil)
+	created := run.apply(t.Context(), null, run.plan(null, nil))
+	if errs := diagnosticErrors(created.diags); len(errs) != 0 || created.state.IsNull() {
+		t.Fatalf("the accepted create with a lost response could not be recovered: %v", errs)
+	}
+	if creates := platform.sent(http.MethodPost, ""); creates != 1 {
+		t.Fatalf("sent %d creates, want one", creates)
+	}
+	state, private := run.read(created.state, created.private)
+	if api.denied.Load() == 0 {
+		t.Fatal("the refresh did not exercise the denied credential metadata lookup")
+	}
+	next, errs := run.tryPlan(state, private)
+	if len(errs) != 0 || len(next.replace) != 0 || strings.Contains(strings.Join(next.warnings, "\n"), "SSH keys can't be checked") {
+		t.Fatalf("the next plan could not verify the keys that this apply sent: errors=%v, warnings=%v, replace=%v", errs, next.warnings, next.replace)
+	}
+	if !next.state.Equal(state) {
+		if errs := diagnosticErrors(run.apply(t.Context(), state, next).diags); len(errs) != 0 {
+			t.Fatalf("the next apply could not verify the keys that the create sent: %v", errs)
+		}
+	}
+	var saved map[string][]byte
+	if err := json.Unmarshal(created.private, &saved); err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Contains(saved["ssh_key_fingerprints"], []byte(keyAFP)) {
+		t.Error("the recovered create did not save the fingerprint of the key it sent")
+	}
+}
+
+type lostCreateSSHAPI struct {
+	t                *testing.T
+	serve            http.Handler
+	durable          bool
+	credential       string
+	sshReads, denied atomic.Int32
+}
+
+func (a *lostCreateSSHAPI) ServeHTTP(w http.ResponseWriter, req *http.Request) {
+	switch {
+	case req.Method == http.MethodPost && strings.HasSuffix(req.URL.Path, "/compute/clusters"):
+		a.serve.ServeHTTP(httptest.NewRecorder(), req)
+		conn, _, err := http.NewResponseController(w).Hijack()
+		if err != nil {
+			a.t.Errorf("drop the accepted create response: %v", err)
+			return
+		}
+		_ = conn.Close()
+	case strings.HasSuffix(req.URL.Path, "/ssh-access"):
+		user := map[string]any{"username": "ops"}
+		if a.sshReads.Add(1) == 1 && a.durable {
+			// A durable claim can compare inline keys on its first read.
+			user["sshPublicKeys"] = []string{keyA}
+		} else {
+			user["sshPublicKeyCredentials"] = []string{a.credential}
+		}
+		writeTestJSON(a.t, w, http.StatusOK, []any{user})
+	case req.URL.Path == a.credential:
+		a.denied.Add(1)
+		writeTestError(a.t, w, http.StatusForbidden, "credentials.metadata.read is required")
+	default:
+		a.serve.ServeHTTP(w, req)
+	}
+}
+
 // An instance group's create holds the fingerprints too.
 func TestAGroupCreateHoldsTheFingerprintsOfTheKeysItSent(t *testing.T) {
 	body := deletingGroupBody("active")
 	delete(body, "sshAccess")
 	platform := &pendingPlatform{body: body}
-	r := &instanceGroupResource{meta: testClusterMeta(t, platform.serve(t).URL, time.Minute)}
+	r := withMeta(&instanceGroupResource{}, testClusterMeta(t, platform.serve(t).URL, time.Minute))
 	// References planned unknown, as a real plan has them, and an answer that
 	// leaves them out: the apply can't end with them still unknown.
-	unknownRefs := tftypes.NewValue(tftypes.Set{ElementType: sshUserTF}, []tftypes.Value{tftypes.NewValue(sshUserTF, map[string]tftypes.Value{
-		"username":            str("ops"),
-		"ssh_public_keys":     tftypes.NewValue(tftypes.List{ElementType: tftypes.String}, nil),
-		"ssh_public_key_refs": tftypes.NewValue(tftypes.List{ElementType: tftypes.String}, tftypes.UnknownValue),
-		"sudo":                tftypes.NewValue(tftypes.String, nil),
-		"display_name":        tftypes.NewValue(tftypes.String, nil),
-	})})
-	planned := with(opsGroup("active"), map[string]tftypes.Value{"ssh_access": unknownRefs,
+	planned := with(opsGroup("active"), map[string]tftypes.Value{"ssh_access": plannedWOUsers(),
 		"state": tftypes.NewValue(tftypes.String, tftypes.UnknownValue)})
 	planRaw, s := testValue(t, r, planned)
 	configRaw, _ := testValue(t, r, with(planned, map[string]tftypes.Value{"ssh_public_keys_wo": woKeys(keyA)}))
@@ -352,32 +471,36 @@ func TestAChangedWriteOnlyKeyIsRefusedAsAReplacement(t *testing.T) {
 		r    resource.ResourceWithModifyPlan
 		base map[string]tftypes.Value
 	}{
-		{"cluster", &clusterResource{meta: testClusterMeta(t, "https://unused.invalid", time.Minute)}, existingCluster(nil)},
-		{"instance group", &instanceGroupResource{meta: testClusterMeta(t, "https://unused.invalid", time.Minute)}, opsGroup("active")},
+		{"cluster", withMeta(&clusterResource{}, testClusterMeta(t, "https://unused.invalid", time.Minute)), existingCluster(nil)},
+		{"instance group", withMeta(&instanceGroupResource{}, testClusterMeta(t, "https://unused.invalid", time.Minute)), opsGroup("active")},
 	} {
 		for key, refused := range map[string]bool{keyA: false, keyB: true} {
 			t.Run(fmt.Sprintf("%s/refused %v", rc.name, refused), func(t *testing.T) {
-				r := rc.r
-				stateRaw, s := testValue(t, r, with(rc.base, map[string]tftypes.Value{"ssh_access": woUsers()}))
-				configRaw, _ := testValue(t, r, with(rc.base, map[string]tftypes.Value{"ssh_access": woUsers(), "ssh_public_keys_wo": woKeys(key)}))
-				plan := tfsdk.Plan{Raw: stateRaw, Schema: s.Schema}
-				req := resource.ModifyPlanRequest{Config: tfsdk.Config{Raw: configRaw, Schema: s.Schema}, Plan: plan,
-					State: tfsdk.State{Raw: stateRaw, Schema: s.Schema}}
-				freshPrivate(t, &req.Private, nil)
-				if d := saveFingerprints(context.Background(), privateIn(t, req.Private), map[string][]string{"ops": {keyAFP}}); d.HasError() {
-					t.Fatal(d)
-				}
-				resp := resource.ModifyPlanResponse{Plan: plan}
-				r.ModifyPlan(context.Background(), req, &resp)
-				errs := resp.Diagnostics.Errors()
-				if got := len(errs) == 1 && strings.Contains(errs[0].Summary(), "would replace"); got != refused {
-					t.Fatalf("refused = %v, want %v: %v", got, refused, resp.Diagnostics)
-				}
-				if refused && !strings.Contains(errs[0].Detail(), "A configured SSH key, or a key reference, differs") {
-					t.Errorf("the refusal doesn't say a key differs:\n%s", errs[0].Detail())
-				}
+				checkWriteOnlyKeyReplacement(t, rc.r, rc.base, key, refused)
 			})
 		}
+	}
+}
+
+func checkWriteOnlyKeyReplacement(t *testing.T, r resource.ResourceWithModifyPlan, base map[string]tftypes.Value, key string, refused bool) {
+	t.Helper()
+	stateRaw, s := testValue(t, r, with(base, map[string]tftypes.Value{"ssh_access": woUsers()}))
+	configRaw, _ := testValue(t, r, with(base, map[string]tftypes.Value{"ssh_access": woUsers(), "ssh_public_keys_wo": woKeys(key)}))
+	plan := tfsdk.Plan{Raw: stateRaw, Schema: s.Schema}
+	req := resource.ModifyPlanRequest{Config: tfsdk.Config{Raw: configRaw, Schema: s.Schema}, Plan: plan,
+		State: tfsdk.State{Raw: stateRaw, Schema: s.Schema}}
+	freshPrivate(t, &req.Private, nil)
+	if d := saveFingerprints(context.Background(), privateIn(t, req.Private), map[string][]string{"ops": {keyAFP}}); d.HasError() {
+		t.Fatal(d)
+	}
+	resp := resource.ModifyPlanResponse{Plan: plan}
+	r.ModifyPlan(context.Background(), req, &resp)
+	errs := resp.Diagnostics.Errors()
+	if got := len(errs) == 1 && strings.Contains(errs[0].Summary(), "would replace"); got != refused {
+		t.Fatalf("refused = %v, want %v: %v", got, refused, resp.Diagnostics)
+	}
+	if refused && !strings.Contains(errs[0].Detail(), "A configured SSH key, or a key reference, differs") {
+		t.Errorf("the refusal doesn't say a key differs:\n%s", errs[0].Detail())
 	}
 }
 
@@ -444,6 +567,9 @@ func TestKeysTheCreateCantSendFailThePlan(t *testing.T) {
 			switch {
 			case diags.HasError():
 				got = diags.Errors()[0].Detail()
+				if !strings.Contains(got, "`terraform destroy -refresh=false`") {
+					t.Errorf("the error stops the destroy of a tainted object and doesn't say how to run it: %q", got)
+				}
 			case diags.WarningsCount() > 0:
 				got, warned = diags.Warnings()[0].Detail(), true
 			}
@@ -460,8 +586,8 @@ func TestBothResourcesCheckTheKeysOnACreate(t *testing.T) {
 		r    resource.ResourceWithModifyPlan
 		base map[string]tftypes.Value
 	}{
-		"cluster":        {&clusterResource{meta: testClusterMeta(t, "https://unused.invalid", time.Minute)}, existingCluster(nil)},
-		"instance group": {&instanceGroupResource{meta: testClusterMeta(t, "https://unused.invalid", time.Minute)}, opsGroup("active")},
+		"cluster":        {withMeta(&clusterResource{}, testClusterMeta(t, "https://unused.invalid", time.Minute)), existingCluster(nil)},
+		"instance group": {withMeta(&instanceGroupResource{}, testClusterMeta(t, "https://unused.invalid", time.Minute)), opsGroup("active")},
 	} {
 		t.Run(name, func(t *testing.T) {
 			raw, s := testValue(t, tt.r, with(tt.base, map[string]tftypes.Value{"ssh_access": woUsers()}))
@@ -483,8 +609,8 @@ func TestACreateWithoutSSHAccessPlansNoUsers(t *testing.T) {
 		r    resource.ResourceWithModifyPlan
 		base map[string]tftypes.Value
 	}{
-		"cluster":        {&clusterResource{meta: testClusterMeta(t, "https://unused.invalid", time.Minute)}, existingCluster(nil)},
-		"instance group": {&instanceGroupResource{meta: testClusterMeta(t, "https://unused.invalid", time.Minute)}, opsGroup("active")},
+		"cluster":        {withMeta(&clusterResource{}, testClusterMeta(t, "https://unused.invalid", time.Minute)), existingCluster(nil)},
+		"instance group": {withMeta(&instanceGroupResource{}, testClusterMeta(t, "https://unused.invalid", time.Minute)), opsGroup("active")},
 	} {
 		t.Run(name, func(t *testing.T) {
 			configRaw, s := testValue(t, tt.r, with(tt.base, map[string]tftypes.Value{"ssh_access": tftypes.NewValue(tftypes.Set{ElementType: sshUserTF}, nil)}))
@@ -544,9 +670,9 @@ func TestAFailedResourceWithSSHAccessLeftOutPlansNoChange(t *testing.T) {
 		r    resource.ResourceWithModifyPlan
 		base map[string]tftypes.Value
 	}{
-		"cluster": {&clusterResource{meta: testClusterMeta(t, "https://unused.invalid", time.Minute)}, with(existingCluster(nil), map[string]tftypes.Value{"state": str("failed"), "on_failed": str("keep"),
+		"cluster": {withMeta(&clusterResource{}, testClusterMeta(t, "https://unused.invalid", time.Minute)), with(existingCluster(nil), map[string]tftypes.Value{"state": str("failed"), "on_failed": str("keep"),
 			"tags_all": tftypes.NewValue(tftypes.Map{ElementType: tftypes.String}, map[string]tftypes.Value{})})},
-		"instance group": {&instanceGroupResource{meta: testClusterMeta(t, "https://unused.invalid", time.Minute)}, opsGroup("failed")},
+		"instance group": {withMeta(&instanceGroupResource{}, testClusterMeta(t, "https://unused.invalid", time.Minute)), opsGroup("failed")},
 	} {
 		t.Run(name, func(t *testing.T) {
 			stateRaw, s := testValue(t, tt.r, with(tt.base, map[string]tftypes.Value{"ssh_access": opsAccess()}))
@@ -745,7 +871,7 @@ func TestAClusterCreateKeepsItsUsersOverAnEmptyReadBack(t *testing.T) {
 		rest.ServeHTTP(w, r)
 	}))
 	t.Cleanup(server.Close)
-	r := &clusterResource{meta: testClusterMeta(t, server.URL, time.Minute)}
+	r := withMeta(&clusterResource{}, testClusterMeta(t, server.URL, time.Minute))
 	planRaw, s := testValue(t, r, existingCluster(map[string]tftypes.Value{"ssh_access": opsAccess()}))
 	resp := resource.CreateResponse{State: tfsdk.State{Raw: tftypes.NewValue(planRaw.Type(), nil), Schema: s.Schema}}
 	freshPrivate(t, &resp.Private, nil)
@@ -799,7 +925,7 @@ func TestKeysLeftOutKeepWhatStateHolds(t *testing.T) {
 // when `ssh_access` is left out: only the unknowns the framework marks for
 // that are reset.
 func TestUnknownDefaultTagsStillPlanAnUpdate(t *testing.T) {
-	r := &clusterResource{meta: testClusterMeta(t, "https://unused.invalid", time.Minute)}
+	r := withMeta(&clusterResource{}, testClusterMeta(t, "https://unused.invalid", time.Minute))
 	r.meta.DefaultTags = defaultTags{unknown: true}
 	base := with(existingCluster(nil), map[string]tftypes.Value{"state": str("active"), "on_failed": str("keep"),
 		"tags_all": tftypes.NewValue(tftypes.Map{ElementType: tftypes.String}, map[string]tftypes.Value{})})
@@ -877,4 +1003,31 @@ func privateIn(t *testing.T, p any) interface {
 		t.Fatal("private state can't be read and written")
 	}
 	return rw
+}
+
+func TestSSHApplyMatchesComputedReferencesByUsername(t *testing.T) {
+	user := func(name, display string, refs tftypes.Value) tftypes.Value {
+		return withValues(t, sshUserWith(name, nil), map[string]tftypes.Value{
+			nameDisplayName: str(display), nameSSHPublicKeyRefs: refs,
+		})
+	}
+	access := func(users ...tftypes.Value) tftypes.Value {
+		return tftypes.NewValue(tftypes.Set{ElementType: sshUserTF}, users)
+	}
+	refs := func(ref string) tftypes.Value {
+		return tftypes.NewValue(tftypes.List{ElementType: tftypes.String}, []tftypes.Value{str(ref)})
+	}
+	r := &clusterResource{}
+	planned, schema := testValue(t, r, existingCluster(map[string]tftypes.Value{
+		nameSSHAccess: access(user("ops", "planned", unknownList()), user("dev", "dev", unknownList())),
+	}))
+	read, _ := testValue(t, r, existingCluster(map[string]tftypes.Value{
+		nameSSHAccess: access(user("dev", "dev", refs("second")), user("ops", "outside", refs("first"))),
+	}))
+	resp := resource.CreateResponse{State: tfsdk.State{Raw: read, Schema: schema.Schema}}
+	preservePlannedValues(t.Context(), tfsdk.Plan{Raw: planned, Schema: schema.Schema}, &resp.State, &resp.Diagnostics)
+	want := access(user("ops", "planned", refs("first")), user("dev", "dev", refs("second")))
+	if got := recoveryValue(t, resp.State.Raw, nameSSHAccess); resp.Diagnostics.HasError() || !got.Equal(want) {
+		t.Fatalf("SSH access = %v, want %v: %v", got, want, resp.Diagnostics)
+	}
 }

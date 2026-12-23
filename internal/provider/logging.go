@@ -1,6 +1,7 @@
 package provider
 
 import (
+	"maps"
 	"net/http"
 	"time"
 
@@ -18,30 +19,23 @@ func (t loggingTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	}
 	ctx := req.Context()
 	started := time.Now()
-	tflog.Trace(ctx, "platform request", map[string]any{
+	fields := requestAttemptFields(map[string]any{
 		nameMethod: req.Method,
 		"path":     req.URL.Path,
-	})
+	}, req)
+	tflog.Trace(ctx, "platform request", maps.Clone(fields))
 
 	resp, err := t.base.RoundTrip(req)
-	elapsed := time.Since(started).Round(time.Millisecond)
+	observePlatformDeprecation(req, resp)
+	fields["duration"] = time.Since(started).Round(time.Millisecond).String()
 	if err != nil {
 		// Transport errors can wrap an upstream answer, so redaction applies.
-		tflog.Trace(ctx, "platform request failed before a response", map[string]any{
-			nameMethod: req.Method,
-			"path":     req.URL.Path,
-			"duration": elapsed.String(),
-			nameError:  redactDiagnosticText(err.Error()),
-		})
+		fields[nameError] = redactDiagnosticText(err.Error())
+		tflog.Trace(ctx, "platform request failed before a response", fields)
 		return nil, err
 	}
 
-	fields := map[string]any{
-		nameMethod: req.Method,
-		"path":     req.URL.Path,
-		nameStatus: resp.StatusCode,
-		"duration": elapsed.String(),
-	}
+	fields[nameStatus] = resp.StatusCode
 	if id := k0rdent.RequestIDFromHeader(resp.Header); id != "" {
 		fields["request_id"] = id
 	}
@@ -51,15 +45,30 @@ func (t loggingTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 }
 
 func withRequestID(fields map[string]any, resp *http.Response, body []byte) map[string]any {
+	// Storage counts the refused raise. Create counts the upcoming retry.
+	// Reserve attempt for the HTTP send that produced this response.
+	if lifecycle, ok := fields[nameAttempt]; ok {
+		fields["lifecycle_attempt"] = lifecycle
+		delete(fields, nameAttempt)
+	}
 	if resp == nil {
 		return fields
 	}
+	requestAttemptFields(fields, resp.Request)
 	id := k0rdent.RequestIDFromHeader(resp.Header)
 	if apiErr := apiErrorOf(resp, body); apiErr != nil && apiErr.RequestID != "" {
 		id = apiErr.RequestID
 	}
 	if id != "" {
 		fields["request_id"] = id
+	}
+	return fields
+}
+
+func requestAttemptFields(fields map[string]any, req *http.Request) map[string]any {
+	if attempt := k0rdent.RequestAttemptFrom(req); attempt.ID != "" {
+		fields["operation_id"] = attempt.ID
+		fields[nameAttempt] = attempt.Number
 	}
 	return fields
 }

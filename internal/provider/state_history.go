@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"strings"
 
 	"github.com/hashicorp/terraform-plugin-framework/diag"
@@ -61,12 +62,41 @@ var tagsAllAdded = stateStep{
 			tags = nil
 		}
 		all := make(map[string]any, len(tags))
-		for k, v := range tags {
-			all[k] = v
-		}
+		maps.Copy(all, tags)
 		state[tagsAllAttribute] = all
 		return nil
 	},
+}
+
+func withCreateToken(step stateStep) stateStep {
+	step.addedLater = map[string]string{createTokenAttribute: stateTypeString}
+	return step
+}
+
+// withOnCreateTimeout adds `on_create_timeout`, which a state from before it
+// reads as null, the `taint` it always had.
+func withOnCreateTimeout(step stateStep) stateStep {
+	added := maps.Clone(step.addedLater)
+	if added == nil {
+		added = map[string]string{}
+	}
+	added[onCreateTimeoutAttribute] = stateTypeString
+	step.addedLater = added
+	return step
+}
+
+// withOwnership adds the attributes a tainted object's delete checks. A state
+// from before them reads null until the next refresh fills them.
+func withOwnership(step stateStep, attributes ...string) stateStep {
+	added := maps.Clone(step.addedLater)
+	if added == nil {
+		added = map[string]string{}
+	}
+	for _, attribute := range append(attributes, "uid") {
+		added[attribute] = stateTypeString
+	}
+	step.addedLater = added
+	return step
 }
 
 // An added attribute goes in addedLater, not a new step: a raised version blocks downgrades.
@@ -91,11 +121,15 @@ var stateHistories = map[string]stateHistory{
 				"on_failed":                      stateTypeString,
 				"on_create_timeout":              stateTypeString,
 				"create_token":                   stateTypeString,
+				"create_receipt_digest":          stateTypeString,
 				"adopt_only":                     `"bool"`,
 				nameSSHPublicKeysWO:              `["map",["list","string"]]`,
 				"ssh_access.ssh_public_key_refs": `["list","string"]`,
+				"node_pool.labels":               `["map","string"]`,
+				"node_pool.taints":               `["list",["object",{"effect":"string","key":"string","value":"string"}]]`,
 				"uid":                            stateTypeString,
 				nameAPIEndpoint:                  stateTypeString,
+				nameClusterCACertificate:         stateTypeString,
 			},
 		}},
 		formerNames: []formerName{preReleaseName(clusterResourceSuffix)},
@@ -106,7 +140,9 @@ var stateHistories = map[string]stateHistory{
 			addedLater: map[string]string{
 				nameSSHPublicKeysWO:              `["map",["list","string"]]`,
 				"ssh_access.ssh_public_key_refs": `["list","string"]`,
+				nameGroupReleaseInstances:        `["map",["set","string"]]`,
 				"uid":                            stateTypeString,
+				onCreateTimeoutAttribute:         stateTypeString,
 			},
 		}},
 		formerNames: []formerName{preReleaseName(instanceGroupResourceSuffix)},
@@ -115,18 +151,22 @@ var stateHistories = map[string]stateHistory{
 		why:   tagsAllAdded.why,
 		apply: tagsAllAdded.apply,
 		addedLater: map[string]string{
-			createTokenAttribute: stateTypeString,
+			createTokenAttribute:     stateTypeString,
+			onCreateTimeoutAttribute: stateTypeString,
+			"uid":                    stateTypeString,
+			receiptDigestAttribute:   stateTypeString,
 		},
 	}}},
-	subnetResourceSuffix:            {steps: []stateStep{versionDeclared}},
-	securityGroupResourceSuffix:     {steps: []stateStep{versionDeclared, tagsAllAdded}},
-	vpcPeeringResourceSuffix:        {steps: []stateStep{versionDeclared, tagsAllAdded}},
-	vpcSecurityGroupsResourceSuffix: {steps: []stateStep{versionDeclared}},
-	fileStoreResourceSuffix:         {steps: []stateStep{versionDeclared}},
+	subnetResourceSuffix:            {steps: []stateStep{withOwnership(withOnCreateTimeout(withCreateToken(versionDeclared)))}},
+	securityGroupResourceSuffix:     {steps: []stateStep{versionDeclared, withOwnership(withOnCreateTimeout(withCreateToken(tagsAllAdded)), receiptDigestAttribute)}},
+	vpcPeeringResourceSuffix:        {steps: []stateStep{versionDeclared, withOwnership(withOnCreateTimeout(withCreateToken(tagsAllAdded)))}},
+	vpcSecurityGroupsResourceSuffix: {steps: []stateStep{withOwnership(versionDeclared)}},
+	fileStoreResourceSuffix:         {steps: []stateStep{withOwnership(withOnCreateTimeout(withCreateToken(versionDeclared)))}},
 	projectResourceSuffix: {steps: []stateStep{versionDeclared, {
 		why: "Adds `region`, the region the API locks a project to. A state " +
 			"from before it reads null there, and the refresh that follows the upgrade fills it from the " +
 			"project. A project the platform reports with no region keeps the null.",
+		addedLater: map[string]string{createTokenAttribute: stateTypeString, "uid": stateTypeString},
 	}}},
 	webhookSubscriptionResourceSuffix: {
 		steps: []stateStep{{

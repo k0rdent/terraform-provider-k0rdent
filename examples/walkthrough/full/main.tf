@@ -665,8 +665,9 @@ data "k0rdent_share_type" "chosen" {
 resource "k0rdent_file_store" "this" {
   count = var.build.file_store ? 1 : 0
 
-  # No id, so the provider generates one. A create interrupted with its
-  # request in flight is then kept in state, tainted, rather than left out.
+  # Derive the store ID from a token based on this walkthrough's unique
+  # prefix. Keep the prefix stable when retrying an interrupted create.
+  create_token = "${local.name}-file-store"
   project      = local.project
   display_name = local.display_name
   description  = local.description

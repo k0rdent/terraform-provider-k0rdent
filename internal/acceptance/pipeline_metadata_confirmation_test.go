@@ -42,7 +42,7 @@ func pipelineFailedResumeIdentity(t *testing.T, drift bool) {
 	defer p.editReads(nil)
 	out := p.refuseMetadata(metadataRetry, "foreign UID during resume", applyReads...)
 	if drift {
-		p.requireForeignRefusal(out, uid)
+		p.requireForeignRefusal(out, uid, "preflight")
 	}
 	p.requireMetadataState(uid, lifecycle, observed)
 	p.requireCreates(1)
@@ -71,7 +71,9 @@ func pipelineFailedResumeDrift(t *testing.T) {
 	p.apply(metadataRetry)
 	ok := p.metadataRead(http.StatusOK)
 	p.requireWrites(start, "same-UID drift", p.metadataPatch())
-	p.requireMetadataTraffic(start, "same-UID drift", ok, ok, p.metadataPatch(), ok, ok, ok)
+	// The stopped create must recover first. Preflight, the poll, projection
+	// and UID confirmation precede the final ownership check.
+	p.requireMetadataTraffic(start, "same-UID drift", ok, ok, ok, ok, ok, p.metadataPatch(), ok, ok, ok)
 	p.editReads(nil)
 	p.checkDisplay(uid, neverSettles)
 	p.requireCreates(1)
@@ -103,7 +105,7 @@ func pipelineUpdateTagIdentity(t *testing.T) {
 	})
 	defer p.editReads(nil)
 	out := p.refuseMetadata(label, "foreign UID at tag preflight", p.metadataRead(http.StatusOK))
-	p.requireForeignRefusal(out, uid)
+	p.requireForeignRefusal(out, uid, "preflight")
 	row := p.requireMetadataState(uid, "active", p.name)
 	if got := row.attributes.Tags["owner"]; got != "drifted" {
 		t.Fatalf("state tag owner = %q, want drifted", got)
@@ -131,13 +133,15 @@ func pipelineUpdateReadError(t *testing.T, nth int) {
 	if nth == 1 {
 		p.requireNoWrites(start, "refused metadata preflight")
 		p.requireMetadataTraffic(start, "refused metadata preflight", p.metadataRead(http.StatusForbidden))
-		mustNotSay(t, label, out, "The metadata update was sent")
+		mustSay(t, label, out, "read the cluster before updating it")
+		mustNotSay(t, label, out, "The metadata update was sent", "confirm the cluster state")
 	} else {
 		p.requireWrites(start, "refused metadata confirmation", p.metadataPatch())
-		p.requireMetadataTraffic(start, "refused metadata confirmation", p.metadataRead(http.StatusOK), p.metadataPatch(), p.metadataRead(http.StatusForbidden))
-		mustSay(t, label, out, metadataSentMessage)
+		p.requireMetadataTraffic(start, "refused metadata confirmation", p.metadataRead(http.StatusOK), p.metadataRead(http.StatusOK), p.metadataPatch(), p.metadataRead(http.StatusForbidden))
+		mustSay(t, label, out, metadataSentMessage, "confirm the cluster state")
+		mustNotSay(t, label, out, "read the cluster before updating it")
 	}
-	mustSay(t, label, out, "read the cluster before updating it", "403", "fixture: refused")
+	mustSay(t, label, out, "403", "fixture: refused")
 	mustNotSay(t, label, out, "Value Conversion Error", "always an error in the provider")
 	p.requireMetadataState(uid, "active", metadataDrift)
 	p.requireCreates(1)
@@ -164,7 +168,7 @@ func pipelineResumeConfirmRefusal(t *testing.T, status int) {
 	ok := p.metadataRead(http.StatusOK)
 	out := p.refuseMetadata(label, "refused metadata confirm", ok, ok, ok, p.metadataRead(status))
 	if status == http.StatusOK {
-		p.requireForeignRefusal(out, uid)
+		p.requireForeignRefusal(out, uid, "confirmation")
 	}
 	p.requireMetadataState(uid, "active", metadataObserved)
 	p.requireCreates(1)
@@ -177,8 +181,8 @@ func pipelineMetadataReadErrorAfterWrite(t *testing.T) {
 	p.editReads(showMetadataDisplay(metadataObserved))
 	const label = "metadata-read-error"
 	p.planHeldMetadata(label, uid, metadataObserved, p.name, 1)
-	p.editMetadataReads(3, http.StatusForbidden, func(n int, row map[string]any) {
-		if n == 1 {
+	p.editMetadataReads(4, http.StatusForbidden, func(n int, row map[string]any) {
+		if n <= 2 {
 			row["displayName"] = metadataObserved
 		}
 	})
@@ -186,7 +190,7 @@ func pipelineMetadataReadErrorAfterWrite(t *testing.T) {
 	start := p.recorder.mark()
 	out := p.applyExpect(label, 1)
 	ok := p.metadataRead(http.StatusOK)
-	p.requireMetadataTraffic(start, "metadata read error after write", ok, p.metadataPatch(), ok, p.metadataRead(http.StatusForbidden))
+	p.requireMetadataTraffic(start, "metadata read error after write", ok, ok, p.metadataPatch(), ok, p.metadataRead(http.StatusForbidden))
 	p.requireWrites(start, "metadata read error after write", p.metadataPatch())
 	mustSay(t, label, out, "The cluster did not settle after the change", "403", "fixture: refused")
 	flat := strings.Join(strings.Fields(strings.ReplaceAll(out, "│", " ")), " ")
@@ -276,9 +280,14 @@ func (p *pipelineRun) refuseMetadata(label, step string, reads ...pipelineReques
 	return out
 }
 
-func (p *pipelineRun) requireForeignRefusal(out, uid string) {
+func (p *pipelineRun) requireForeignRefusal(out, uid, phase string) {
 	p.t.Helper()
-	mustSay(p.t, "foreign UID refusal", out, "update preflight returned UID", pipelineForeignUID, uid)
+	mustSay(p.t, "foreign UID refusal", out, "update "+phase+" returned UID", pipelineForeignUID, uid)
+	if phase == "confirmation" {
+		mustNotSay(p.t, "foreign UID refusal", out, "update preflight returned UID")
+	} else {
+		mustNotSay(p.t, "foreign UID refusal", out, "update confirmation returned UID")
+	}
 }
 
 func (p *pipelineRun) requireForeignMetadataUID(uid string) {

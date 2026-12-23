@@ -3,11 +3,13 @@ package acceptance
 import (
 	"cmp"
 	"errors"
+	"fmt"
 	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -16,7 +18,48 @@ import (
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/testutil"
 )
 
-// TestAccWalkthrough_ApplyAndDestroy follows docs/walkthrough-hardware.md against the fake,
+// init resolves even development overrides. Serve the walkthrough binary
+// from a mirror during init and keep the override for validate.
+func prepareTofuNodes(t *testing.T, w *walkthroughDir, work string) {
+	t.Helper()
+	lock, err := os.ReadFile("testdata/nodes.tofu.lock.hcl")
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeFile(t, filepath.Join(w.dir, ".terraform.lock.hcl"), string(lock))
+
+	address := providerAddress(t)
+	bin := filepath.Join(work, "bin")
+	mirror := filepath.Join(work, "mirror")
+	dir := filepath.Join(mirror, address, pipelineProviderVersion, runtime.GOOS+"_"+runtime.GOARCH)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	name := "terraform-provider-" + provider.ProviderTypeName
+	if err := os.Link(filepath.Join(bin, name), filepath.Join(dir, name+"_v"+pipelineProviderVersion)); err != nil {
+		t.Fatal(err)
+	}
+	rc := filepath.Join(work, "nodes.tfrc")
+	w.env = append(slices.Clone(w.env), "TF_CLI_CONFIG_FILE="+rc)
+	writeFile(t, rc, fmt.Sprintf(`provider_installation {
+  dev_overrides {
+    %q = %q
+  }
+  filesystem_mirror {
+    path = %q
+    include = [%q]
+  }
+  direct {
+    include = [%q]
+  }
+}
+`, address, bin, mirror, address, openTofuRegistry+"/hashicorp/kubernetes"))
+	// OpenTofu requires a lock entry even for a local development build.
+	// Add only that build to the temporary copy of the signed provider lock.
+	w.run("providers", "lock", "-fs-mirror="+mirror, address)
+}
+
+// TestAccWalkthrough_ApplyAndDestroy follows docs/guides/walkthrough-hardware.md against the fake,
 // as make walkthrough-test does: source setup.sh, apply look/, then copy each
 // directory, fill in its terraform.tfvars, apply, plan again and destroy.
 // network/ runs again through walkthrough.sh, and full/ runs twice, as
@@ -75,6 +118,9 @@ func TestAccWalkthrough_ApplyAndDestroy(t *testing.T) { //nolint:paralleltest //
 	// kubeconfig's attributes, that breaks it.
 	step(t, "nodes", func(t *testing.T) {
 		w := copyWalkthrough(t, root, "nodes", work, env)
+		if underOpenTofu(t) {
+			prepareTofuNodes(t, &w, work)
+		}
 		w.run("init", "-input=false", "-backend=false", "-lockfile=readonly")
 		w.run("validate")
 	})
@@ -144,7 +190,7 @@ func matching(rules []string, match func(string, string) bool, s string) int {
 	return n
 }
 
-// walkthroughShell builds this tree where docs/build-from-source.md puts the
+// walkthroughShell builds this tree where docs/guides/build-from-source.md puts the
 // build and sources setup.sh as a reader does, in a shell that has another
 // landscape's settings, answering with the fake's endpoint and credential.
 // It returns the environment setup.sh leaves, and the answers.
@@ -284,7 +330,7 @@ func quickPath(t *testing.T, root, work string, env []string, answers, sshKey st
 	}
 	check(t, "setup printed its commands", regexp.MustCompile(`(?m)^\$ go build -o `).MatchString(out))
 	tfvars := func(dir string) string {
-		body, readErr := os.ReadFile(filepath.Join(wt, dir, "terraform.tfvars")) //nolint:gosec // the run folder setup made
+		body, readErr := os.ReadFile(filepath.Join(wt, dir, "terraform.tfvars"))
 		if readErr != nil {
 			t.Error(readErr)
 		}

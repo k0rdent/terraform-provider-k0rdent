@@ -1,6 +1,10 @@
 package provider
 
-import "strings"
+import (
+	"strings"
+
+	sdk "github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent/sdk/recovery"
+)
 
 const (
 	ProviderTypeName = "k0rdent"
@@ -24,6 +28,10 @@ func ResourceName(suffix string) string {
 	return ResourcePrefix() + suffix
 }
 
+func addressHint(resourceName string) string {
+	return "replacing <address> with this resource's address, such as " + resourceName + ".example"
+}
+
 func EnvPrefix() string {
 	return strings.ToUpper(strings.ReplaceAll(ProviderTypeName, "-", "_")) + "_"
 }
@@ -34,6 +42,7 @@ func EnvVar(suffix string) string {
 
 const (
 	envEndpoint         = "ENDPOINT"
+	envAPIVersion       = "API_VERSION"
 	envRegion           = "REGION"
 	envProject          = "PROJECT"
 	envOperationTimeout = "OPERATION_TIMEOUT"
@@ -51,8 +60,10 @@ const (
 	nameAttempt               = "attempt"
 	nameCapacityGiB           = "capacity_gib"
 	nameCluster               = "cluster"
+	nameClusterCACertificate  = "cluster_ca_certificate"
 	nameClusterID             = "cluster_id"
 	nameClusterType           = "cluster_type"
+	nameGroupReleaseInstances = "release_instances"
 	nameCreate                = "create"
 	nameCreatedAt             = "created_at"
 	nameCreatedBy             = "created_by"
@@ -63,17 +74,20 @@ const (
 	nameDisplayNameRegex      = "display_name_regex"
 	nameEgress                = "egress"
 	nameError                 = "error"
+	nameEVPNFabric            = "evpn"
 	nameExcludeRanges         = "exclude_ranges"
 	nameExecution             = "execution"
 	nameExecutionID           = "execution_id"
 	nameGateway               = "gateway"
 	nameHeadroom              = "headroom"
 	nameIncludePlatformOwned  = "include_platform_owned"
+	nameInfiniBandFabric      = "infiniband"
 	nameIngress               = "ingress"
 	nameInstanceGroup         = "instance_group"
 	nameIPVersion             = "ip_version"
 	nameIsActive              = "is_active"
 	nameKubernetesVersion     = "kubernetes_version"
+	nameCount                 = "count"
 	nameLimit                 = "limit"
 	nameMACAddress            = "mac_address"
 	nameMethod                = "method"
@@ -81,6 +95,7 @@ const (
 	nameNodeCount             = "node_count"
 	nameNodePool              = "node_pool"
 	nameNodePools             = "node_pools"
+	nameNVLinkFabric          = "nvlink"
 	nameOperation             = "operation"
 	nameOptions               = "options"
 	nameOrganizationID        = "organization_id"
@@ -108,23 +123,28 @@ const (
 	nameSSHPublicKeyRefs      = "ssh_public_key_refs"
 	nameSSHPublicKeys         = "ssh_public_keys"
 	nameSSHPublicKeysWO       = "ssh_public_keys_wo"
+	nameStorageCeiling        = "storage_ceiling_gib"
 	nameState                 = "state"
 	nameStateMessage          = "state_message"
 	nameStateReason           = "state_reason"
 	nameStatus                = "status"
-	nameStorageCeilingGiB     = "storage_ceiling_gib"
 	nameStore                 = "store"
 	nameSubnet                = "subnet"
 	nameTimeouts              = "timeouts"
 	nameUsername              = "username"
 	nameVersion               = "version"
 	nameAction                = "action"
-	operationCreateCluster    = "createCluster"
-	operationCreateSubnet     = "createSubnet"
-	operationCreateVPCPeering = "createVPCPeering"
-	schemeHTTPS               = "https"
-	stateDeleting             = "deleting"
-	stateTypeString           = `"string"`
+
+	operationCreateCluster       = "createCluster"
+	operationCreateInstanceGroup = "createInstanceGroup"
+	operationCreateSubnet        = "createSubnet"
+	operationCreateVPCPeering    = "createVPCPeering"
+
+	schemeHTTPS        = "https"
+	stateDeleting      = "deleting"
+	deletedState       = "deleted"
+	createTeardownSays = "the platform reports %s as %s, so it is being torn down and will not become active"
+	stateTypeString    = `"string"`
 )
 
 const (
@@ -167,47 +187,35 @@ const (
 	clusterDataSourceSuffix              = "kubernetes_cluster"
 	clusterResourceSuffix                = "kubernetes_cluster"
 	clusterTypeDataSourceSuffix          = "cluster_type"
+	clusterTypeVersionDataSourceSuffix   = "cluster_type_version"
 	clusterTypeVersionsDataSourceSuffix  = "cluster_type_versions"
-	fileStoreResourceSuffix              = "file_store"
+	fileStoreResourceSuffix              = sdk.KindFileStore
 	instanceDataSourceSuffix             = "instance"
 	instanceGroupDataSourceSuffix        = "instance_group"
+	instanceGroupKind                    = "instance group"
 	instanceGroupResourceSuffix          = "instance_group"
 	instancePowerActionSuffix            = "instance_power"
 	instancesDataSourceSuffix            = "instances"
 	kubeconfigDataSourceSuffix           = "cluster_kubeconfig"
-	networkResourceSuffix                = "network"
+	networkResourceSuffix                = sdk.KindNetwork
 	organizationsDataSourceSuffix        = "organizations"
 	projectDataSourceSuffix              = "project"
-	projectResourceSuffix                = "project"
+	projectResourceSuffix                = sdk.KindProject
 	projectsDataSourceSuffix             = "projects"
 	regionsDataSourceSuffix              = "regions"
-	securityGroupResourceSuffix          = "security_group"
+	securityGroupKind                    = "security group"
+	securityGroupResourceSuffix          = sdk.KindSecurityGroup
 	serviceAccountDataSourceSuffix       = "service_account"
 	serviceAccountsDataSourceSuffix      = "service_accounts"
 	shareTypesDataSourceSuffix           = "share_types"
-	subnetResourceSuffix                 = "subnet"
+	subnetResourceSuffix                 = sdk.KindSubnet
 	vpcDataSourceSuffix                  = "vpc"
-	vpcPeeringResourceSuffix             = "vpc_peering"
+	vpcPeeringResourceSuffix             = sdk.KindVPCPeering
 	vpcSecurityGroupsResourceSuffix      = "vpc_security_groups"
 	vpcsDataSourceSuffix                 = "vpcs"
 	webhookDeliveriesDataSourceSuffix    = "webhook_deliveries"
-	webhookSubscriptionDataSourceSuffix  = "webhook_subscription"
 	webhookSubscriptionResourceSuffix    = "webhook_subscription"
 	webhookSubscriptionsDataSourceSuffix = "webhook_subscriptions"
 )
 
 const deleteNonemptyAttribute = "delete_nonempty_projects"
-
-const tagsAllAttribute = "tags_all"
-
-func aKind(kind string) string {
-	if kind != "" && strings.ContainsRune("aeiou", rune(kind[0])) {
-		return "An " + kind
-	}
-	return "A " + kind
-}
-
-func aKindMidSentence(kind string) string {
-	s := aKind(kind)
-	return strings.ToLower(s[:1]) + s[1:]
-}

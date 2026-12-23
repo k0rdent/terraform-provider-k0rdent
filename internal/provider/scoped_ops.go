@@ -11,34 +11,36 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/diag"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/types"
+
+	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent/behavior"
 )
 
-type scopedOps[M scopedModel, B any] struct {
-	meta                *Meta
-	states              stateKind[B]
-	parent, example     string
-	reader              func(t clusterTarget, at M) stateRead[B]
-	read                func(ctx context.Context, t clusterTarget, at, prior M) (M, bool, diag.Diagnostics)
-	resumeRead          func(ctx context.Context, t clusterTarget, at, prior M) (M, bool, diag.Diagnostics)
-	ownedBy, ownedValue string
-	refused             func(ctx context.Context, t clusterTarget, at M, diags *diag.Diagnostics)
+// runCreate begins a Create in the planned scope and hands it to create.
+func (o scopedOps[M, B]) runCreate(ctx context.Context, req resource.CreateRequest, resp *resource.CreateResponse,
+	create func(context.Context, clusterTarget, M, resource.CreateRequest, *resource.CreateResponse)) {
+	defer preservePlannedValues(ctx, req.Plan, &resp.State, &resp.Diagnostics)
+	defer recordOwnership(ctx, resp.Private, &resp.State, &resp.Diagnostics)
+	defer recordOptIn(ctx, req.Plan, &resp.State, &resp.Diagnostics)
+	defer syncIdentity(ctx, o.meta, resp.Identity, &resp.Diagnostics, &resp.State)
+	var plan M
+	ctx, cancel, target, ok := o.begin(ctx, scopedOperation{get: req.Plan.Get, limit: timeouts.Value.Create}, &plan, &resp.Diagnostics)
+	if !ok {
+		return
+	}
+	defer cancel()
+	create(ctx, target, plan, req, resp)
 }
 
-type scopedModel interface {
-	scoped() scopedFields
+// scopedOperation is the Terraform operation a scoped call begins: where its
+// model comes from, and which of the resource's timeouts bounds it.
+type scopedOperation struct {
+	get   func(context.Context, any) diag.Diagnostics
+	limit func(timeouts.Value, context.Context, time.Duration) (time.Duration, diag.Diagnostics)
 }
 
-type scopedFields struct {
-	region, project types.String
-	id              string
-	uid             string
-	state           types.String
-	timeouts        timeouts.Value
-}
-
-func beginScoped[M scopedModel, B any](ctx context.Context, get func(context.Context, any) diag.Diagnostics,
-	limit func(timeouts.Value, context.Context, time.Duration) (time.Duration, diag.Diagnostics), diags *diag.Diagnostics,
-	meta *Meta, states stateKind[B], model *M) (context.Context, context.CancelFunc, clusterTarget, bool) {
+// begin decodes the model, resolves its scope and applies the operation's timeout.
+func (o scopedOps[M, B]) begin(ctx context.Context, op scopedOperation, model *M, diags *diag.Diagnostics) (context.Context, context.CancelFunc, clusterTarget, bool) {
+	get, limit, meta, states := op.get, op.limit, o.meta, o.states
 	diags.Append(get(ctx, model)...)
 	if diags.HasError() {
 		return ctx, nil, clusterTarget{}, false
@@ -58,37 +60,62 @@ func beginScoped[M scopedModel, B any](ctx context.Context, get func(context.Con
 	return ctx, cancel, target, true
 }
 
-func (o scopedOps[M, B]) prepareUpdate(ctx context.Context, req resource.UpdateRequest, resp *resource.UpdateResponse,
-	provisioning string) (plan, state M, target clusterTarget, ok bool) {
-	resp.Diagnostics.Append(req.Plan.Get(ctx, &plan)...)
-	resp.Diagnostics.Append(req.State.Get(ctx, &state)...)
+func (o scopedOps[M, B]) prepareUpdate(ctx context.Context, req resource.UpdateRequest, resp *resource.UpdateResponse) (plan, state M, target clusterTarget, ok bool) {
+	plan, state = decodeChange[M](ctx, req.Plan, req.State, &resp.Diagnostics)
 	if resp.Diagnostics.HasError() {
 		return plan, state, target, false
 	}
 	prior := state.scoped()
 	target, ok = resolveScope(o.meta, prior.region, prior.project, &resp.Diagnostics)
-	return plan, state, target, ok && !o.resume(ctx, target, plan, state, provisioning, req, resp)
+	if !ok {
+		return plan, state, target, false
+	}
+	resp.Diagnostics.Append(restoreUID(ctx, prior.uid, req.Private, resp.Private)...)
+	// The proof goes before the resume, which binds what it reads.
+	create := newUnprovenCreateID(ctx, req.Private, o.states.name, o.states.resource, prior.id)
+	if !provenForUpdate[M](ctx, req, resp, create, o.namedRead(target, state)) {
+		return plan, state, target, false
+	}
+	req.Private = resp.Private
+	pin := scopedPin(ctx, req.Private, target, prior)
+	if pin.uid == "" {
+		resp.Diagnostics.Append(resp.State.Set(ctx, &state)...)
+		resp.Diagnostics.Append(unsettledCreateKey.set(ctx, resp.Private, true)...)
+		resp.Diagnostics.AddError("Cannot confirm ownership", errMissingProof.Error())
+		return plan, state, target, false
+	}
+	ctx = watchPin(ctx, pin)
+	recovery := o.createResume(ctx, target, plan, state, req)
+	return plan, state, target, !recovery.resumeScoped(ctx, req, resp)
 }
 
 func (o scopedOps[M, B]) confirmUpdate(ctx context.Context, target clusterTarget, state M,
 	private privateState, diags *diag.Diagnostics) (M, bool) {
 	var current M
 	prior := state.scoped()
-	ok := confirmUpdateIdentity(ctx, private, o.states.name, prior.id, diags, func(ctx context.Context) (string, bool, diag.Diagnostics) {
+	ok := confirmUpdateIdentity(ctx, private, o.states.name, prior.id, diags, func(ctx context.Context) (string, string, bool, diag.Diagnostics) {
 		read, found, readDiags := o.read(ctx, target, state, state)
 		current = read
-		return current.scoped().uid, found, readDiags
+		return current.scoped().id, current.scoped().uid, found, readDiags
 	})
 	return current, ok
 }
 
+// namedRead reads the object the way a refresh does and gives the ID its body names.
+func (o scopedOps[M, B]) namedRead(target clusterTarget, state M) namedRead {
+	return func(ctx context.Context) (string, string, bool, diag.Diagnostics) {
+		read, found, diags := o.read(ctx, target, state, state)
+		return read.scoped().id, read.scoped().uid, found, diags
+	}
+}
+
 func confirmUpdateIdentity(ctx context.Context, private privateState, kind, id string, diags *diag.Diagnostics,
-	read func(context.Context) (string, bool, diag.Diagnostics)) bool {
+	read namedRead) bool {
 	held := heldUID(ctx, private)
 	if held == "" {
 		return true
 	}
-	observed, found, readDiags := read(ctx)
+	_, observed, found, readDiags := read(ctx)
 	diags.Append(readDiags...)
 	if diags.HasError() {
 		return false
@@ -115,18 +142,20 @@ func confirmUpdateIdentity(ctx context.Context, private privateState, kind, id s
 }
 
 func (o scopedOps[M, B]) updateWithoutWrite(ctx context.Context, req resource.UpdateRequest, resp *resource.UpdateResponse,
-	what, provisioning, settling string) {
-	plan, state, target, ok := o.prepareUpdate(ctx, req, resp, what)
+	provisioning, settling string) {
+	plan, state, target, ok := o.prepareUpdate(ctx, req, resp)
 	if !ok {
 		return
 	}
-	if state.scoped().state.ValueString() == creatingState {
-		if err := o.wait(ctx, target, state, what); err != nil {
+	prior := state.scoped()
+	ctx = watchPin(ctx, scopedPin(ctx, resp.Private, target, prior))
+	if prior.state.ValueString() == creatingState {
+		if err := o.wait(ctx, target, state, o.provisioning); err != nil {
 			addWaitError(&resp.Diagnostics, provisioning, err)
 			return
 		}
 	}
-	o.readBack(ctx, target, plan, state, what, settling, resp)
+	o.readBack(ctx, target, plan, state, o.provisioning, settling, resp)
 }
 
 func readObject[B any](ctx context.Context, kind string, get stateRead[B]) (*B, diag.Diagnostics) {
@@ -145,43 +174,31 @@ func readObject[B any](ctx context.Context, kind string, get stateRead[B]) (*B, 
 	return body, diags
 }
 
-func (o scopedOps[M, B]) Read(ctx context.Context, req resource.ReadRequest, resp *resource.ReadResponse) {
-	defer syncIdentity(ctx, o.meta, resp.Identity, &resp.Diagnostics, &resp.State, &req.State)
-	o.refresh(ctx, req, resp)
+// readNamed adapts a resource's typed read to the identity proof.
+func readNamed[T any](kind string, read stateRead[T], named func(T) (string, string)) namedRead {
+	return func(ctx context.Context) (string, string, bool, diag.Diagnostics) {
+		got, diags := readObject(ctx, kind, read)
+		if got == nil {
+			return "", "", false, diags
+		}
+		id, uid := named(*got)
+		return id, uid, true, diags
+	}
 }
 
-func (o scopedOps[M, B]) refresh(ctx context.Context, req resource.ReadRequest, resp *resource.ReadResponse) (prior, state M, kept bool) {
-	resp.Diagnostics.Append(req.State.Get(ctx, &prior)...)
-	if resp.Diagnostics.HasError() {
-		return prior, state, false
+func scopedDelete[M scopedModel](send func(context.Context, clusterTarget, M) (behavior.Response, error)) func(clusterTarget, M) func(context.Context) (*http.Response, []byte, error) {
+	return func(target clusterTarget, at M) func(context.Context) (*http.Response, []byte, error) {
+		return func(ctx context.Context) (*http.Response, []byte, error) {
+			return sdkHTTPResult(send(ctx, target, at))
+		}
 	}
-	p := prior.scoped()
-	target, ok := resolveScope(o.meta, p.region, p.project, &resp.Diagnostics)
-	if !ok {
-		return prior, state, false
-	}
-	state, found, diags := o.read(ctx, target, prior, prior)
-	resp.Diagnostics.Append(diags...)
-	if resp.Diagnostics.HasError() {
-		return prior, state, false
-	}
-	if !found {
-		resp.State.RemoveResource(ctx)
-		return prior, state, false
-	}
-	if !refreshedOwnObject(ctx, req.Private, resp, o.states.name, p.id, state.scoped().uid) {
-		return prior, state, false
-	}
-	resp.Diagnostics.Append(resp.State.Set(ctx, &state)...)
-	return prior, state, true
 }
 
 func (o scopedOps[M, B]) Delete(ctx context.Context, req resource.DeleteRequest, resp *resource.DeleteResponse,
 	deletePath func(t clusterTarget, at M) (string, error),
 	send func(t clusterTarget, at M) func(context.Context) (*http.Response, []byte, error)) {
 	defer syncIdentity(ctx, o.meta, resp.Identity, &resp.Diagnostics, &resp.State)
-	var state M
-	resp.Diagnostics.Append(req.State.Get(ctx, &state)...)
+	state := decodeModel[M](ctx, req.State.Get, &resp.Diagnostics)
 	if resp.Diagnostics.HasError() {
 		return
 	}
@@ -198,76 +215,106 @@ func (o scopedOps[M, B]) Delete(ctx context.Context, req resource.DeleteRequest,
 	if resp.Diagnostics.HasError() {
 		return
 	}
-	if claimedByReplacement(o.meta.claims, &resp.Diagnostics, o.states.name, s.id, func() (string, bool) {
-		return o.replacementDeleteUID(ctx, target, state, cmp.Or(heldUID(ctx, req.Private), s.uid), &resp.Diagnostics)
-	}) {
-		return
-	}
+	resp.Diagnostics.Append(restoreUID(ctx, s.uid, req.Private)...)
 	path, err := deletePath(target, state)
 	if err != nil {
 		addAPIError(&resp.Diagnostics, apiCall("delete the "+o.states.name), nil, nil, err)
 		return
 	}
+	create := newUnprovenCreateID(ctx, req.Private, o.states.name, o.states.resource, s.id)
+	if !provenForDelete(ctx, req.Private, create, o.namedRead(target, state), &resp.Diagnostics) {
+		return
+	}
 	identity := deleteIdentity{id: s.id, uid: cmp.Or(heldUID(ctx, req.Private), s.uid)}
-	if o.states.destroy(ctx, o.meta.Wait, path, send(target, state), o.reader(target, state), identity, &resp.Diagnostics) == deleteRefused &&
-		o.refused != nil {
+	guard, ok := o.guardDelete(ctx, identity, req.Private, &resp.Diagnostics)
+	if !ok {
+		return
+	}
+	owned := o.states.deleteTarget(identity, o.reader(target, state))
+	var superseded bool
+	if o.objectReceipt != nil {
+		held, _ := ownershipReceiptKey.get(ctx, req.Private)
+		owned.same = o.receiptCheck(identity, cmp.Or(receiptDigest(held), s.receiptDigest), &superseded, &resp.Diagnostics)
+	}
+	p := scopedPin(ctx, req.Private, target, s)
+	ctx = withPermit(ctx, func(ctx context.Context) error { return verifyLive(ctx, p, o.reader(target, state), allowDelete[B]) })
+	started := o.states.destroyTarget(ctx, o.meta.Wait, deleteRequest{path: path, send: send(target, state)}, owned, &resp.Diagnostics)
+	if started == deleteRefused && o.refused != nil {
 		o.refused(ctx, target, state, &resp.Diagnostics)
 	}
+	if !superseded && (started == deleteGone || started == deleteAccepted) {
+		guard.confirm(derivedIDScope{target, o.states.resource}, &resp.Diagnostics)
+	}
 }
 
-func (o scopedOps[M, B]) replacementDeleteUID(ctx context.Context, target clusterTarget, state M, uid string, diags *diag.Diagnostics) (string, bool) {
-	if uid != "" {
-		return uid, true
+func (o scopedOps[M, B]) receiptCheck(identity deleteIdentity, held string, superseded *bool, ds *diag.Diagnostics) func(B) error {
+	return func(current B) error {
+		if identity.uid == "" {
+			return errMissingProof
+		}
+		changed, err := receiptSuperseded(held, receiptDigest(o.objectReceipt(current)))
+		if !changed {
+			return err
+		}
+		if !*superseded {
+			ds.AddWarning("The replacement adopted the same object",
+				fmt.Sprintf("Another address now holds %q with a different create receipt. The provider dropped this copy from state and sent no delete. Use a new `create_token` to replace the object.", identity.id))
+		}
+		*superseded = true
+		return errDeleteTargetGone
 	}
-	current, found, readDiags := o.read(ctx, target, state, state)
-	if readDiags.HasError() {
-		diags.Append(readDiags...)
-		return "", false
-	}
-	if !found {
-		return "", true
-	}
-	return current.scoped().uid, true
 }
 
-func (o scopedOps[M, B]) resume(ctx context.Context, t clusterTarget, plan, state M, what string,
-	req resource.UpdateRequest, resp *resource.UpdateResponse) bool {
-	read := o.read
-	if o.resumeRead != nil {
-		read = o.resumeRead
+func (o scopedOps[M, B]) guardDelete(ctx context.Context, identity deleteIdentity,
+	private privateState, ds *diag.Diagnostics) (derivedDelete, bool) {
+	if !o.derivedDeletes {
+		return derivedDelete{}, true
 	}
-	return resumable[M]{
-		kind: o.states.name, resourceName: ResourceName(o.states.resource),
-		timeout: plan.scoped().timeouts.Create, fallback: o.states.timeout(o.meta.Wait),
-		wait: func(ctx context.Context) error { return o.wait(ctx, t, state, what) },
-		read: func(ctx context.Context) (M, bool, diag.Diagnostics) { return read(ctx, t, state, plan) },
-	}.resume(ctx, req, resp)
+	return checkDerivedDelete(ctx, o.meta, identity, private, ds)
 }
 
 func (o scopedOps[M, B]) readBack(ctx context.Context, t clusterTarget, plan, state M, what, summary string,
 	resp *resource.UpdateResponse) (M, bool) {
-	next, found, diags, err := settledRead(ctx, plan.scoped().state, o.states.settle,
-		func(ctx context.Context) (M, bool, diag.Diagnostics) { return o.read(ctx, t, state, plan) },
-		func(m M) types.String { return m.scoped().state },
-		func(ctx context.Context) error { return o.wait(ctx, t, state, what) })
-	resp.Diagnostics.Append(diags...)
-	if err != nil {
-		addWaitError(&resp.Diagnostics, summary, err)
+	next, ok := o.readBackModel(ctx, t, plan, state, what, summary, &resp.Diagnostics)
+	if ok {
+		resp.Diagnostics.Append(resp.State.Set(ctx, &next)...)
 	}
-	if resp.Diagnostics.HasError() {
+	return next, ok
+}
+
+func (o scopedOps[M, B]) readBackModel(ctx context.Context, t clusterTarget, plan, state M, what, summary string,
+	diagnostics *diag.Diagnostics) (M, bool) {
+	next, found, diags, err := settledRead(ctx, plan.scoped().state, o.states.settle,
+		func(ctx context.Context) (M, types.String, bool, diag.Diagnostics) {
+			m, found, ds := o.read(ctx, t, state, plan)
+			return m, m.scoped().state, found, ds
+		},
+		func(ctx context.Context) error { return o.wait(ctx, t, state, what) })
+	diagnostics.Append(diags...)
+	if err != nil {
+		addWaitError(diagnostics, summary, err)
+	}
+	if diagnostics.HasError() {
 		return next, false
 	}
 	if !found {
-		resp.Diagnostics.AddError(
+		diagnostics.AddError(
 			fmt.Sprintf("The %s disappeared during the update", o.states.name),
 			fmt.Sprintf("Reading %q after the change answered 404.", state.scoped().id),
 		)
 		return next, false
 	}
-	resp.Diagnostics.Append(resp.State.Set(ctx, &next)...)
 	return next, true
 }
 
 func (o scopedOps[M, B]) wait(ctx context.Context, t clusterTarget, at M, what string) error {
 	return o.states.awaitSettled(ctx, o.meta.Wait, what, o.reader(t, at))
+}
+
+// Only networks and instance groups support a metadata PATCH on an
+// already failed object. Require failure in state, preflight and the gate.
+func rememberFailedMetadata(ctx context.Context, prior, live scopedFields) {
+	if p := watchedPin(ctx); p != nil && p.updating {
+		p.keptFailure = prior.state.ValueString() == failedState && live.state.ValueString() == failedState
+	}
 }

@@ -22,6 +22,7 @@ import (
 
 	tfjson "github.com/hashicorp/terraform-json"
 
+	"github.com/k0rdent/terraform-provider-k0rdent/internal/execpath"
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent"
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/walkthrough"
 )
@@ -37,13 +38,47 @@ type server struct {
 	url string
 }
 
-func start(ctx context.Context, bin, log string, args ...string) (*server, error) {
-	cmd := exec.Command(bin, args...) //nolint:gosec // a tool this run built
+type fakeServerConfig struct {
+	secrets, reservedTypes       string
+	kindCatalog, emptyShareTypes bool
+}
+
+func (c fakeServerConfig) args() []string {
+	args := []string{"-secrets-file", c.secrets}
+	if c.kindCatalog {
+		args = append(args, "-kind-storage-exports", "-kind-catalog", "-reserved-cluster-types", c.reservedTypes)
+	}
+	if c.emptyShareTypes {
+		args = append(args, "-empty-share-types")
+	}
+	return args
+}
+
+func startFake(ctx context.Context, bin builtTool, log string, config fakeServerConfig) (*server, error) {
+	if err := execpath.CheckBuilt(bin.path); err != nil {
+		return nil, err
+	}
+	// #nosec G204 -- The harness builds the fake API in its run directory and CheckBuilt checks the absolute path and mode. fakeServerConfig supplies fixed flags with separate secrets path and catalog values.
+	cmd := exec.CommandContext(context.Background(), bin.path, config.args()...)
+	return superviseServer(ctx, log, cmd)
+}
+
+func startRecorder(ctx context.Context, bin builtTool, log, upstream, capture string) (*server, error) {
+	if err := execpath.CheckBuilt(bin.path); err != nil {
+		return nil, err
+	}
+	// #nosec G204 -- The harness builds the drift recorder and CheckBuilt checks the absolute path and mode. The upstream URL and capture path are values of fixed record flags.
+	cmd := exec.CommandContext(context.Background(), bin.path, "record", "-upstream", upstream, "-out", capture)
+	return superviseServer(ctx, log, cmd)
+}
+
+func superviseServer(ctx context.Context, log string, cmd *exec.Cmd) (*server, error) {
+	bin := cmd.Path
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
 		return nil, err
 	}
-	f, err := os.Create(log) //nolint:gosec // under the run's own directory
+	f, err := openRunFile(filepath.Dir(log), filepath.Base(log), os.O_CREATE|os.O_TRUNC|os.O_WRONLY)
 	if err != nil {
 		return nil, err
 	}
@@ -123,7 +158,10 @@ func fakeSecrets(path string) (map[string]string, error) {
 	return out, nil
 }
 
-type tools struct{ rc, fake, drift string }
+type tools struct {
+	rc          string
+	fake, drift builtTool
+}
 
 func buildTools(ctx context.Context, o *output, repo, work string) (tools, error) {
 	var t tools
@@ -524,7 +562,7 @@ func checkRun(ctx context.Context, o *output, repo string) error {
 	common := map[string]string{"TF_CLI_CONFIG_FILE": t.rc, "TF_IN_AUTOMATION": "1", "TF_VAR_ssh_public_key": strings.TrimSpace(string(pub))}
 
 	o.step("Fake drift: the lifecycle against the fake")
-	fake, err := start(ctx, t.fake, filepath.Join(work, "fake.log"), "-kind-storage-exports", "-kind-catalog", "-secrets-file", filepath.Join(work, "fake-secrets.env"))
+	fake, err := startFake(ctx, t.fake, filepath.Join(work, "fake.log"), fakeServerConfig{kindCatalog: true, reservedTypes: os.Getenv("REAL_API_FAKE_RESERVED_CLUSTER_TYPES"), secrets: filepath.Join(work, "fake-secrets.env")})
 	if err != nil {
 		return err
 	}
@@ -533,7 +571,7 @@ func checkRun(ctx context.Context, o *output, repo string) error {
 	if err != nil {
 		return err
 	}
-	rec, err := start(ctx, t.drift, filepath.Join(work, "fake.ndjson.log"), "record", "-upstream", fake.url, "-out", filepath.Join(work, "fake.ndjson"))
+	rec, err := startRecorder(ctx, t.drift, filepath.Join(work, "fake.ndjson.log"), fake.url, filepath.Join(work, "fake.ndjson"))
 	if err != nil {
 		return err
 	}
@@ -550,7 +588,7 @@ func checkRun(ctx context.Context, o *output, repo string) error {
 	}
 
 	o.step("Fake drift: the lifecycle against the real API")
-	recorder, err := start(ctx, t.drift, filepath.Join(work, "real.ndjson.log"), "record", "-upstream", s.endpoint, "-out", filepath.Join(work, "real.ndjson"))
+	recorder, err := startRecorder(ctx, t.drift, filepath.Join(work, "real.ndjson.log"), s.endpoint, filepath.Join(work, "real.ndjson"))
 	if err != nil {
 		return err
 	}
@@ -663,15 +701,24 @@ func (r kindRunner) terraform(name string, leg kindLeg, overrides []map[string]s
 		env: env(values, append(unset, envVar("API_KEY"))...), pace: leg.pace, inventory: leg.inventory}
 }
 
-func compare(ctx context.Context, drift, repo, work, landscape string, partial bool) (string, bool) {
+func compare(ctx context.Context, drift builtTool, repo, work, landscape string, partial bool) (string, bool) {
 	args := []string{"compare", "-landscape", landscape, "-spec", filepath.Join(repo, "internal", "k0rdent", "spec", "openapi.yaml"),
 		"-fake", filepath.Join(work, "fake.ndjson"), "-real", filepath.Join(work, "real.ndjson"), "-accepted", filepath.Join(repo, "ci", "fake-drift-accepted.json")}
 	if partial {
 		args = append([]string{"compare", "-partial"}, args[1:]...)
 	}
-	out, err := exec.CommandContext(ctx, drift, args...).CombinedOutput() //nolint:gosec // the tool this run built
+	if err := execpath.CheckBuilt(drift.path); err != nil {
+		return saveCompareOutput(work, nil, err)
+	}
+	// #nosec G204 -- The harness builds the drift tool and CheckBuilt checks its absolute path and mode. Compare uses fixed flags with landscape and paths in value positions.
+	cmd := exec.CommandContext(ctx, drift.path, args...)
+	out, err := cmd.CombinedOutput()
+	return saveCompareOutput(work, out, err)
+}
+
+func saveCompareOutput(work string, out []byte, err error) (string, bool) {
 	if werr := os.WriteFile(filepath.Join(work, "compare.txt"), out, 0o600); werr != nil {
-		out = fmt.Appendf(out, "\ncould not keep this in compare.txt: %v", werr)
+		return fmt.Sprintf("%s\ncould not save compare.txt: %v", out, werr), false
 	}
 	return string(out), err == nil
 }

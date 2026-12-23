@@ -3,12 +3,14 @@ package provider
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"reflect"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -21,6 +23,7 @@ import (
 	"github.com/hashicorp/terraform-plugin-go/tftypes"
 
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent"
+	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent/filestore"
 )
 
 func fileStoreBody(state string) map[string]any {
@@ -97,59 +100,134 @@ func runFileStoreUpdate(r *fileStoreResource, t *testing.T, state, plan map[stri
 	stateRaw, s := testValue(t, r, fileStorePlan(state))
 	planRaw, _ := testValue(t, r, fileStorePlan(plan))
 	resp := resource.UpdateResponse{State: tfsdk.State{Raw: stateRaw, Schema: s.Schema}}
-	r.Update(context.Background(), resource.UpdateRequest{
-		State: tfsdk.State{Raw: stateRaw, Schema: s.Schema},
-		Plan:  tfsdk.Plan{Raw: planRaw, Schema: s.Schema},
-	}, &resp)
+	req := resource.UpdateRequest{State: resp.State, Plan: tfsdk.Plan{Raw: planRaw, Schema: s.Schema}}
+	freshPrivate(t, &req.Private, nil)
+	pinStoreFixture(t, req.Private)
+	resp.Private = req.Private
+	r.Update(t.Context(), req, &resp)
 	return resp
 }
 
 func TestFileStoreCreateKeepsScopeWhenTheWaitFails(t *testing.T) {
 	server := failingCreate(t, fileStoreBody("failed"))
 	defer server.Close()
-	r := &fileStoreResource{meta: testClusterMeta(t, server.URL, time.Minute)}
+	r := withMeta(&fileStoreResource{}, testClusterMeta(t, server.URL, time.Minute))
 	assertCreateKeepsScope(t, r, fileStorePlan(nil), func(req resource.CreateRequest, resp *resource.CreateResponse) {
 		r.Create(context.Background(), req, resp)
 	})
 }
 
-// fileStoreCreate504 answers the create with a 504 and every read with an active store.
-func fileStoreCreate504(t *testing.T, details string, id tftypes.Value) resource.CreateResponse {
+func answerFileStoreCreate504(t *testing.T, w http.ResponseWriter, r *http.Request, details string) {
+	var sent struct {
+		ID string `json:"id"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&sent); err != nil {
+		t.Errorf("create body: %v", err)
+	}
+	w.WriteHeader(http.StatusGatewayTimeout)
+	named := strings.ReplaceAll(details, "%s", sent.ID)
+	if _, err := w.Write([]byte(`{"error":{"code":504,"message":"timed out","details":` + named + `}}`)); err != nil {
+		t.Errorf("write: %v", err)
+	}
+}
+
+// fileStoreCreate504 answers the create with a 504, reads before it with 404
+// and reads after it with an active store.
+func fileStoreCreate504(t *testing.T, details string, plan map[string]tftypes.Value) resource.CreateResponse {
 	t.Helper()
+	return fileStoreCreate504Reading(t, details, plan, nil)
+}
+
+// fileStoreCreate504Reading is fileStoreCreate504 with each read's body passed through shape.
+func fileStoreCreate504Reading(t *testing.T, details string, plan map[string]tftypes.Value, shape func(map[string]any)) resource.CreateResponse {
+	t.Helper()
+	var posted atomic.Bool
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
-		if r.Method == http.MethodPost {
-			w.WriteHeader(http.StatusGatewayTimeout)
-			if _, err := w.Write([]byte(`{"error":{"code":504,"message":"timed out","details":` + details + `}}`)); err != nil {
+		if r.Method != http.MethodPost && !posted.Load() {
+			w.WriteHeader(http.StatusNotFound)
+			if _, err := w.Write([]byte(`{"error":{"code":404,"message":"no such file store"}}`)); err != nil {
 				t.Errorf("write: %v", err)
 			}
 			return
 		}
+		if r.Method == http.MethodPost {
+			posted.Store(true)
+			answerFileStoreCreate504(t, w, r, details)
+			return
+		}
 		got := fileStoreBody("active")
-		got["id"] = r.URL.Path[strings.LastIndex(r.URL.Path, "/")+1:]
+		storeID := r.URL.Path[strings.LastIndex(r.URL.Path, "/")+1:]
+		got["id"] = storeID
+		got["selfLink"] = "/v1/regions/test/projects/elsewhere/storage/file-stores/" + storeID
+		got["uid"] = "00000000-0000-4000-8000-00000000000a"
+		if shape != nil {
+			shape(got)
+		}
 		if err := json.NewEncoder(w).Encode(got); err != nil {
 			t.Errorf("write: %v", err)
 		}
 	}))
 	t.Cleanup(server.Close)
-	r := &fileStoreResource{meta: testClusterMeta(t, server.URL, time.Minute)}
-	raw, s := testValue(t, r, fileStorePlan(map[string]tftypes.Value{"id": id}))
+	r := withMeta(&fileStoreResource{}, testClusterMeta(t, server.URL, time.Minute))
+	raw, s := testValue(t, r, fileStorePlan(plan))
 	resp := resource.CreateResponse{State: tfsdk.State{Raw: tftypes.NewValue(raw.Type(), nil), Schema: s.Schema}}
-	r.Create(context.Background(), resource.CreateRequest{Plan: tfsdk.Plan{Raw: raw, Schema: s.Schema}}, &resp)
+	r.Create(context.Background(), resource.CreateRequest{
+		Plan: tfsdk.Plan{Raw: raw, Schema: s.Schema}, Config: tfsdk.Config{Raw: raw, Schema: s.Schema},
+	}, &resp)
 	return resp
 }
 
 // The contract names the store a 504 committed. Dropping it leaves capacity
 // nothing tracks, and a retry with the same id answers CONFLICT_DUPLICATE.
+// The 504 names no UID, so the id this Create generated is what proves the
+// store read back under it is this one.
 func TestFileStoreCreate504IsRecordedAndWaitedOut(t *testing.T) {
-	resp := fileStoreCreate504(t, `[{"metadata":{"fileStoreId":"fs1"}}]`, str("fs1"))
+	resp := fileStoreCreate504(t, `[{"metadata":{"fileStoreId":"%s"}}]`, map[string]tftypes.Value{"id": tftypes.NewValue(tftypes.String, nil)})
 	if resp.Diagnostics.HasError() {
 		t.Fatalf("a committed store was reported as failed: %v", resp.Diagnostics.Errors())
 	}
 	var id types.String
 	resp.State.GetAttribute(context.Background(), path.Root("id"), &id)
-	if id.ValueString() != "fs1" {
-		t.Errorf("id in state = %s, want fs1", id)
+	if !strings.HasPrefix(id.ValueString(), generatedIDPrefix) {
+		t.Errorf("id in state = %s, want the generated one", id)
+	}
+}
+
+// A file store found under an id this create didn't generate has to be
+// imported, and a 504 naming the id names no UID either, so the store is not
+// taken over: the error gives the import instead.
+func TestFileStoreCreate504NamingAConfiguredIDGivesTheImport(t *testing.T) {
+	resp := fileStoreCreate504Reading(t, `[{"metadata":{"fileStoreId":"%s"}}]`, nil, func(map[string]any) {
+		t.Error("read the store after a 504 even though the configured ID cannot prove ownership")
+	})
+	if !resp.Diagnostics.HasError() || !strings.Contains(diagText(resp.Diagnostics), "terraform import <address> test/elsewhere/fs1") {
+		t.Fatalf("a 504 naming a configured store did not give the import: %v", resp.Diagnostics)
+	}
+	if text := diagText(resp.Diagnostics); !strings.Contains(text, "nothing a read finds under that ID") {
+		t.Errorf("missing reason the store cannot be identified after the 504: %s", text)
+	}
+	if !resp.State.Raw.IsNull() {
+		t.Errorf("state was written for a store this create can't show it made: %v", resp.State.Raw)
+	}
+}
+
+// A store under an ID derived from `create_token` still has to be imported,
+// so the error must not offer a retry with the same token: that retry ends at
+// the same import.
+func TestFileStoreCreate504NamingADerivedIDGivesOnlyTheImport(t *testing.T) {
+	resp := fileStoreCreate504(t, `[{"metadata":{"fileStoreId":"%s"}}]`, map[string]tftypes.Value{
+		"id": tftypes.NewValue(tftypes.String, nil), "create_token": str("run-1"),
+	})
+	text := diagText(resp.Diagnostics)
+	if !resp.Diagnostics.HasError() || !strings.Contains(text, "terraform import <address> test/elsewhere/") {
+		t.Fatalf("a 504 naming a derived store did not give the import: %v", resp.Diagnostics)
+	}
+	if strings.Contains(text, "create_token") {
+		t.Errorf("an import-only store was told to retry with its create_token: %s", text)
+	}
+	if !resp.State.Raw.IsNull() {
+		t.Errorf("state was written for a store this create can't show it made: %v", resp.State.Raw)
 	}
 }
 
@@ -157,7 +235,7 @@ func TestFileStoreCreate504IsRecordedAndWaitedOut(t *testing.T) {
 // no id configured that id is one this Create generated, which is proof
 // enough that the store found under it is this one.
 func TestFileStoreCreate504WithNoNameIsReadBackUnderTheGeneratedID(t *testing.T) {
-	resp := fileStoreCreate504(t, `[]`, tftypes.NewValue(tftypes.String, nil))
+	resp := fileStoreCreate504(t, `[]`, map[string]tftypes.Value{"id": tftypes.NewValue(tftypes.String, nil)})
 	if resp.Diagnostics.HasError() {
 		t.Fatalf("a store under the generated id was not taken up: %v", resp.Diagnostics.Errors())
 	}
@@ -168,11 +246,52 @@ func TestFileStoreCreate504WithNoNameIsReadBackUnderTheGeneratedID(t *testing.T)
 	}
 }
 
+// A store has no create token, so the generated id is its only proof, and only
+// a body whose `id` names it carries that proof. A read back that names no id
+// might be any store, even when its self link names the generated id, so it
+// isn't adopted, whether or not the 504 named the id: the create stops with the
+// import and writes nothing to state.
+func TestFileStoreCreate504RefusesAReadBackThatNamesNoID(t *testing.T) {
+	noIDNorLink := func(body map[string]any) {
+		delete(body, "id")
+		delete(body, "selfLink")
+		body["uid"] = "00000000-0000-4000-8000-0000000000dd"
+	}
+	onlyLink := func(body map[string]any) {
+		body["selfLink"] = fmt.Sprint("/v1/regions/test/projects/elsewhere/storage/file-stores/", body["id"])
+		delete(body, "id")
+		body["uid"] = "00000000-0000-4000-8000-0000000000dd"
+	}
+	for name, tc := range map[string]struct {
+		details string
+		shape   func(map[string]any)
+	}{
+		"504 names the id":                        {`[{"metadata":{"fileStoreId":"%s"}}]`, noIDNorLink},
+		"504 names none":                          {`[]`, noIDNorLink},
+		"504 names the id, read with only a link": {`[{"metadata":{"fileStoreId":"%s"}}]`, onlyLink},
+		"504 names none, read with only a link":   {`[]`, onlyLink},
+	} {
+		t.Run(name, func(t *testing.T) {
+			resp := fileStoreCreate504Reading(t, tc.details, map[string]tftypes.Value{"id": tftypes.NewValue(tftypes.String, nil)}, tc.shape)
+			if !resp.Diagnostics.HasError() || !resp.State.Raw.IsNull() {
+				t.Fatalf("a store read back without its id was adopted: state=%v, %v", resp.State.Raw, resp.Diagnostics)
+			}
+			text := diagText(resp.Diagnostics)
+			if want := "terraform import <address> test/elsewhere/" + generatedIDPrefix; !strings.Contains(text, want) {
+				t.Errorf("the error does not give the import: %v", resp.Diagnostics)
+			}
+			if !strings.Contains(text, "since the read names no ID") || strings.Contains(text, `another ID, ""`) {
+				t.Errorf("the error doesn't say the read names no ID: %v", resp.Diagnostics)
+			}
+		})
+	}
+}
+
 // A store with the configured id may already exist and belong to someone else.
 // Adopting it on an unnamed 504 would hand it to this configuration, and a
 // later destroy would delete it.
 func TestFileStoreCreate504AdoptsOnlyTheNamedStore(t *testing.T) {
-	resp := fileStoreCreate504(t, `[]`, str("fs1"))
+	resp := fileStoreCreate504(t, `[]`, nil)
 	if !resp.Diagnostics.HasError() {
 		t.Fatal("an unnamed 504 was taken as the configured store")
 	}
@@ -185,9 +304,9 @@ func TestFileStoreCreate504AdoptsOnlyTheNamedStore(t *testing.T) {
 // failed every apply after.
 func TestFileStoreUpdateClearsRemovedMetadata(t *testing.T) {
 	var rec patchRecorder
-	server := rec.server(t, fileStoreBody("active"))
+	server := rec.server(t, heldStoreBody("active"))
 	defer server.Close()
-	r := &fileStoreResource{meta: testClusterMeta(t, server.URL, time.Minute)}
+	r := withMeta(&fileStoreResource{}, testClusterMeta(t, server.URL, time.Minute))
 	runFileStoreUpdate(r, t, map[string]tftypes.Value{
 		"display_name": str("old"), "description": str("old"), "etag": str("e1"),
 	}, map[string]tftypes.Value{"etag": str("e1")})
@@ -208,7 +327,7 @@ func TestFileStoreUpdateLeavesUnchangedConsumersAlone(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			var rec patchRecorder
-			server := rec.server(t, fileStoreBody("active"))
+			server := rec.server(t, heldStoreBody("active"))
 			defer server.Close()
 			r.meta = testClusterMeta(t, server.URL, time.Minute)
 			runFileStoreUpdate(r, t,
@@ -226,7 +345,7 @@ func TestFileStoreUpdateLeavesUnchangedConsumersAlone(t *testing.T) {
 // A configuration that builds `consumers` from another resource's attributes
 // has an unknown set until apply. Reading it must not fail the plan.
 func TestFileStoreAcceptsUnknownConsumers(t *testing.T) {
-	r := &fileStoreResource{meta: testClusterMeta(t, "https://unused.invalid", time.Minute)}
+	r := withMeta(&fileStoreResource{}, testClusterMeta(t, "https://unused.invalid", time.Minute))
 	m, _ := consumerMapType(t, r)
 	unknown := tftypes.NewValue(m, tftypes.UnknownValue)
 
@@ -254,7 +373,7 @@ func TestFileStoreAcceptsUnknownConsumers(t *testing.T) {
 // `cond ? {...} : null` leaves a null entry in the map. It panicked the
 // provider, and skipping it would plan a consumer the platform never reports.
 func TestFileStoreRefusesANullConsumer(t *testing.T) {
-	r := &fileStoreResource{meta: testClusterMeta(t, "https://unused.invalid", time.Minute)}
+	r := withMeta(&fileStoreResource{}, testClusterMeta(t, "https://unused.invalid", time.Minute))
 	m, obj := consumerMapType(t, r)
 	consumers := tftypes.NewValue(m, map[string]tftypes.Value{"10.0.0.31": tftypes.NewValue(obj, nil)})
 
@@ -322,7 +441,8 @@ func (a *storeAPI) handler(t *testing.T) http.Handler {
 			writeBody(http.StatusNotFound, `{"error":{"code":404,"message":"no such file store"}}`)
 		case r.Method == http.MethodGet:
 			a.reads++
-			if err := json.NewEncoder(w).Encode(a.get(a.reads)); err != nil {
+			body := a.readHeldStore()
+			if err := json.NewEncoder(w).Encode(body); err != nil {
 				t.Errorf("write: %v", err)
 			}
 		case r.Method == http.MethodPatch:
@@ -336,16 +456,19 @@ func (a *storeAPI) handler(t *testing.T) http.Handler {
 
 func deleteFileStore(t *testing.T, url string, state map[string]tftypes.Value) resource.DeleteResponse {
 	t.Helper()
-	r := &fileStoreResource{meta: testClusterMeta(t, url, 2*time.Second)}
+	r := withMeta(&fileStoreResource{}, testClusterMeta(t, url, 2*time.Second))
 	raw, s := testValue(t, r, fileStorePlan(state))
 	st := tfsdk.State{Raw: raw, Schema: s.Schema}
 	resp := resource.DeleteResponse{State: st}
-	r.Delete(context.Background(), resource.DeleteRequest{State: st}, &resp)
+	req := resource.DeleteRequest{State: st}
+	freshPrivate(t, &req.Private, nil)
+	pinStoreFixture(t, req.Private)
+	r.Delete(t.Context(), req, &resp)
 	return resp
 }
 
 func withConsumers(state string, refs ...string) map[string]any {
-	body := fileStoreBody(state)
+	body := heldStoreBody(state)
 	consumers := []any{}
 	for _, ref := range refs {
 		consumers = append(consumers, map[string]any{"ref": ref})
@@ -393,7 +516,7 @@ func TestFileStoreDeleteDetachesFirstAndNeverForces(t *testing.T) {
 	if resp.Diagnostics.HasError() {
 		t.Fatalf("delete: %v", resp.Diagnostics.Errors())
 	}
-	if got := strings.Join(api.calls, " "); !strings.HasPrefix(got, "GET PATCH") || !strings.Contains(got, "DELETE") {
+	if got := strings.Join(api.calls, " "); got != "GET GET GET PATCH GET GET GET DELETE GET" {
 		t.Errorf("requests = %s, want the PATCH before the DELETE", got)
 	}
 	for _, q := range api.query {
@@ -522,6 +645,10 @@ func TestFileStoreDeleteReportsAPermanentRefusalAtOnce(t *testing.T) {
 func TestDetachConsumersProceedsWhenThePatchIs404(t *testing.T) {
 	var patched bool
 	api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet {
+			writeJSON(w, heldStoreBody("active"))
+			return
+		}
 		if r.Method == http.MethodPatch {
 			patched = true
 		}
@@ -532,10 +659,9 @@ func TestDetachConsumersProceedsWhenThePatchIs404(t *testing.T) {
 	}))
 	defer api.Close()
 
-	r := &fileStoreResource{meta: testClusterMeta(t, api.URL, 2*time.Second)}
-	var diags diag.Diagnostics
-	target := clusterTarget{region: "test", project: "test"}
-	proceed := r.detachConsumers(context.Background(), target, r.deleteTarget(target, deleteIdentity{id: "fs-1"}), 100, detachHooks{}, &diags)
+	r := withMeta(&fileStoreResource{}, testClusterMeta(t, api.URL, 2*time.Second))
+	target := clusterTarget{region: "test", project: "elsewhere"}
+	_, proceed, diags := r.detachConsumers(context.Background(), target, fileStoreStates.deleteTarget(deleteIdentity{id: "fs1", uid: heldUpdateUID}, r.reader(target, "fs1")), 100, nil)
 	if !patched {
 		t.Fatal("detachConsumers never sent the PATCH")
 	}
@@ -569,9 +695,9 @@ func statusValue(t *testing.T, r resource.Resource, ref, reason string) tftypes.
 // group the platform calls no longer grantable resolves whatever group its id names now.
 func TestFileStoreUpdateRefusesAnUngrantableGroup(t *testing.T) {
 	var rec patchRecorder
-	server := rec.server(t, fileStoreBody("active"))
+	server := rec.server(t, heldStoreBody("active"))
 	defer server.Close()
-	r := &fileStoreResource{meta: testClusterMeta(t, server.URL, time.Minute)}
+	r := withMeta(&fileStoreResource{}, testClusterMeta(t, server.URL, time.Minute))
 	resp := runFileStoreUpdate(r, t,
 		map[string]tftypes.Value{
 			"etag": str("e1"), "consumers": groupConsumerValue(t, r, "trainers"),
@@ -590,9 +716,9 @@ func TestFileStoreUpdateRefusesAnUngrantableGroup(t *testing.T) {
 // re-send, and a re-send carries every entry, the ungrantable one included.
 func TestFileStoreUpdateNeverResendsAnUngrantableGroup(t *testing.T) {
 	var rec patchRecorder
-	server := rec.server(t, fileStoreBody("active"))
+	server := rec.server(t, heldStoreBody("active"))
 	defer server.Close()
-	r := &fileStoreResource{meta: testClusterMeta(t, server.URL, time.Minute)}
+	r := withMeta(&fileStoreResource{}, testClusterMeta(t, server.URL, time.Minute))
 
 	consumers := twoGroupConsumers(t, r, "ig-a", "ig-b")
 	status := ungrantableAndDrifted(t, r, "ig-a", "ig-b")
@@ -615,9 +741,9 @@ func TestFileStoreUpdateNeverResendsAnUngrantableGroup(t *testing.T) {
 // refusal, so that update has to go through and send the rest without it.
 func TestFileStoreUpdateDropsARemovedUngrantableGroup(t *testing.T) {
 	var rec patchRecorder
-	server := rec.server(t, fileStoreBody("active"))
+	server := rec.server(t, heldStoreBody("active"))
 	defer server.Close()
-	r := &fileStoreResource{meta: testClusterMeta(t, server.URL, time.Minute)}
+	r := withMeta(&fileStoreResource{}, testClusterMeta(t, server.URL, time.Minute))
 
 	resp := runFileStoreUpdate(r, t,
 		map[string]tftypes.Value{
@@ -693,7 +819,7 @@ func mergeConsumers(t *testing.T, r resource.Resource, group string, refs ...str
 // A drifted group plans an update the user did not write, so every value the
 // re-send can move has to be unknown, or a changed one fails the apply.
 func TestFileStoreDriftPlansEveryServerValueUnknown(t *testing.T) {
-	r := &fileStoreResource{meta: testClusterMeta(t, "https://unused.invalid", time.Minute)}
+	r := withMeta(&fileStoreResource{}, testClusterMeta(t, "https://unused.invalid", time.Minute))
 	var s resource.SchemaResponse
 	r.Schema(context.Background(), resource.SchemaRequest{}, &s)
 	status := statusValue(t, r, "trainers", "GROUP_MEMBERSHIP_DRIFTED")
@@ -729,7 +855,7 @@ func TestFileStoreDriftPlansEveryServerValueUnknown(t *testing.T) {
 // another state than the one it holds. A known `state` in that plan would
 // fail the apply as an inconsistent result.
 func TestFileStoreDriftOnAnUnsettledStorePlansAnUnknownState(t *testing.T) {
-	r := &fileStoreResource{meta: testClusterMeta(t, "https://unused.invalid", time.Minute)}
+	r := withMeta(&fileStoreResource{}, testClusterMeta(t, "https://unused.invalid", time.Minute))
 	stateRaw, s := testValue(t, r, fileStorePlan(map[string]tftypes.Value{
 		"consumers":       groupConsumerValue(t, r, "trainers"),
 		"consumer_status": statusValue(t, r, "trainers", "GROUP_MEMBERSHIP_DRIFTED"),
@@ -760,8 +886,9 @@ func TestFileStoreExportLocationsIgnoreTheResponseOrder(t *testing.T) {
 	b := k0rdent.ExportLocation{Server: ptr("10.96.0.20"), Path: ptr("/exports/fs1"), Protocol: &nfs, Preferred: &yes}
 	read := func(order ...k0rdent.ExportLocation) fileStoreModel {
 		t.Helper()
-		got, diags := fileStoreStateFrom(context.Background(),
-			k0rdent.FileStore{Id: "fs1", ExportLocations: &order}, fileStoreModel{})
+		fs := decodeInto[filestore.FileStore](t, `{"id":"fs1"}`)
+		fs.ExportLocations = &order
+		got, diags := fileStoreState(context.Background(), fs, fileStoreModel{})
 		if diags.HasError() {
 			t.Fatal(diags.Errors())
 		}
@@ -780,14 +907,14 @@ func TestFileStoreExportLocationsIgnoreTheResponseOrder(t *testing.T) {
 // An entry with no ref has no key to live under. Keyed as "", two of them
 // would overwrite each other and one would shadow the other's state.
 func TestFileStoreStateSkipsAConsumerStatusWithNoRef(t *testing.T) {
-	var fs k0rdent.FileStore
+	var fs filestore.FileStore
 	if err := json.Unmarshal([]byte(`{"id":"fs1","consumerStatus":[
 		{"ref":"10.0.1.7","state":"active"},
 		{"state":"failed"},
 		{"ref":"","state":"creating"}]}`), &fs); err != nil {
 		t.Fatal(err)
 	}
-	got, diags := fileStoreStateFrom(context.Background(), fs, fileStoreModel{})
+	got, diags := fileStoreState(context.Background(), fs, fileStoreModel{})
 	if diags.HasError() {
 		t.Fatal(diags.Errors())
 	}
@@ -867,7 +994,7 @@ func updateWithPrivate(t *testing.T, url string, prior map[string]string) resour
 // change.
 func updateDrifted(t *testing.T, url string, prior map[string]string, capacity int) resource.UpdateResponse {
 	t.Helper()
-	r := &fileStoreResource{meta: testClusterMeta(t, url, 2*time.Second)}
+	r := withMeta(&fileStoreResource{}, testClusterMeta(t, url, 2*time.Second))
 	consumers := groupConsumerValue(t, r, "trainers")
 	status := driftedStatus(t, r, "trainers", "10.0.1.8", "10.0.1.7")
 	stateRaw, s := testValue(t, r, fileStorePlan(map[string]tftypes.Value{
@@ -884,6 +1011,8 @@ func updateDrifted(t *testing.T, url string, prior map[string]string, capacity i
 	// The framework hands the response a copy of the prior private state.
 	freshPrivate(t, &req.Private, prior)
 	freshPrivate(t, &resp.Private, prior)
+	pinStoreFixture(t, req.Private)
+	pinStoreFixture(t, resp.Private)
 	r.Update(context.Background(), req, &resp)
 	return resp
 }
@@ -1057,15 +1186,21 @@ func TestALowerCapacityOnAReplacementIsNoShrink(t *testing.T) {
 			if errs := diagnosticErrors(created.diags); len(errs) > 0 {
 				t.Fatalf("the create failed: %v", errs)
 			}
-			change := map[string]tftypes.Value{"capacity_gib": tftypes.NewValue(tftypes.Number, 50)}
+			change := map[string]tftypes.Value{
+				"capacity_gib":  tftypes.NewValue(tftypes.Number, 50),
+				"allow_replace": tftypes.NewValue(tftypes.Bool, true),
+			}
 			for k, v := range tc.also {
 				change[k] = v
 			}
 			run.config = withValues(t, run.config, change)
-			_, errs := run.tryPlan(created.state, created.private)
+			planned, errs := run.tryPlan(created.state, created.private)
 			shrink := strings.Contains(strings.Join(errs, "\n"), "A file store cannot be shrunk")
 			if shrink != tc.refused {
 				t.Errorf("refused as a shrink: %v, want %v. Errors: %v", shrink, tc.refused, errs)
+			}
+			if !tc.refused && (len(errs) != 0 || len(planned.replace) == 0) {
+				t.Errorf("replacement plan errors %v, RequiresReplace %v", errs, planned.replace)
 			}
 		})
 	}
@@ -1090,7 +1225,7 @@ func TestFileStoreCreateWarnsAboutAGrantThatFailed(t *testing.T) {
 	body["consumerStatus"] = []any{map[string]any{"ref": "10.0.1.7", "state": "failed"}}
 	server := failingCreate(t, body)
 	defer server.Close()
-	r := &fileStoreResource{meta: testClusterMeta(t, server.URL, time.Minute)}
+	r := withMeta(&fileStoreResource{}, testClusterMeta(t, server.URL, time.Minute))
 	raw, s := testValue(t, r, fileStorePlan(nil))
 	resp := resource.CreateResponse{State: tfsdk.State{Raw: tftypes.NewValue(raw.Type(), nil), Schema: s.Schema}}
 	r.Create(context.Background(), resource.CreateRequest{Plan: tfsdk.Plan{Raw: raw, Schema: s.Schema}}, &resp)
@@ -1112,6 +1247,7 @@ func TestFileStoreWarnsThatAnUngrantableGrantIsStillEnforced(t *testing.T) {
 func checkFileStoreUngrantableGrantWarning(t *testing.T, method string) {
 	t.Helper()
 	body := fileStoreBody("active")
+	body["uid"] = heldUpdateUID
 	body["consumerStatus"] = []any{map[string]any{
 		"ref": "trainers", "state": "failed", "stateReason": "GROUP_NO_LONGER_GRANTABLE",
 		"resolvedAddresses": []string{"10.0.1.7"},
@@ -1129,10 +1265,10 @@ func checkFileStoreUngrantableGrantWarning(t *testing.T, method string) {
 			t.Error(err)
 		}
 	}))
-	r := &fileStoreResource{meta: &Meta{
+	r := withMeta(&fileStoreResource{}, &Meta{
 		Client: client, Region: "test", Project: "test",
 		Wait: waitConfig{Timeout: time.Second, Interval: time.Microsecond},
-	}}
+	})
 	consumers := groupConsumerValue(t, r, "trainers")
 	diagnostics := writeFileStoreWithUngrantableConsumer(t, r, method, consumers)
 	if writes != 1 || diagnostics.HasError() {
@@ -1165,20 +1301,40 @@ func writeFileStoreWithUngrantableConsumer(
 // The detach sends an empty `consumers` list. A PATCH that left the field out
 // would leave every grant in place, and the delete would stay refused.
 func TestDetachConsumersSendsAnEmptyList(t *testing.T) {
-	api := &storeAPI{patch: func(w http.ResponseWriter) {
+	api := &storeAPI{get: func(int) map[string]any { return heldStoreBody("active") }, patch: func(w http.ResponseWriter) {
 		w.WriteHeader(http.StatusNotFound)
 		if _, err := w.Write([]byte(`{"error":{"code":404,"message":"no such file store"}}`)); err != nil {
 			t.Errorf("writing the error body: %v", err)
 		}
 	}}
-	r := &fileStoreResource{meta: testClusterMeta(t, api.serve(t).URL, 2*time.Second)}
-	var diags diag.Diagnostics
-	target := clusterTarget{region: "test", project: "test"}
-	r.detachConsumers(context.Background(), target, r.deleteTarget(target, deleteIdentity{id: "fs-1"}), 100, detachHooks{}, &diags)
+	r := withMeta(&fileStoreResource{}, testClusterMeta(t, api.serve(t).URL, 2*time.Second))
+	target := clusterTarget{region: "test", project: "elsewhere"}
+	r.detachConsumers(context.Background(), target, fileStoreStates.deleteTarget(deleteIdentity{id: "fs1", uid: heldUpdateUID}, r.reader(target, "fs1")), 100, nil)
 	if len(api.patches) != 1 {
 		t.Fatalf("%d PATCHes, want the detach", len(api.patches))
 	}
 	if sent, ok := api.patches[0]["consumers"].([]any); !ok || len(sent) != 0 {
 		t.Errorf("the detach sent consumers = %v, want an empty list", api.patches[0]["consumers"])
 	}
+}
+
+func pinStoreFixture(t *testing.T, private privateWriter) {
+	t.Helper()
+	if d := recordUID(t.Context(), private, heldUpdateUID); d.HasError() {
+		t.Fatal(d)
+	}
+}
+
+func heldStoreBody(state string) map[string]any {
+	body := fileStoreBody(state)
+	body["uid"] = heldUpdateUID
+	return body
+}
+
+func (a *storeAPI) readHeldStore() map[string]any {
+	body := a.get(a.reads)
+	if body != nil && body["uid"] == nil {
+		body["uid"] = heldUpdateUID
+	}
+	return body
 }

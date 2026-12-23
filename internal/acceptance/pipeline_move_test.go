@@ -17,7 +17,7 @@ func TestAccPipeline_MoveToTheKeyedAddress(t *testing.T) {
 	out, plan := p.plan("adopt", 0)
 	managed := pipelineManagedChanges(plan)
 	address := fmt.Sprintf("%s.test[%q]", clusterType, p.name)
-	if len(managed) != 1 || managed[0].PreviousAddress != clusterType+".test" || managed[0].Address != address ||
+	if len(managed) != 1 || managed[0].Change.Importing != nil || managed[0].PreviousAddress != clusterType+".test" || managed[0].Address != address ||
 		!managed[0].Change.Actions.NoOp() && !managed[0].Change.Actions.Update() {
 		t.Fatalf("the address move has the wrong managed change: %+v", managed)
 	}

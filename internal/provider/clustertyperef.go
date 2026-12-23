@@ -136,10 +136,17 @@ func clusterTypeCreateRef(ref string) string {
 var clusterTypeRefForm = stringCheck{
 	described: described("must be a ClusterType reference, " + clusterTypeRefFormText),
 	check: func(ref string) (string, string) {
+		control := hasControlCharacter(ref)
 		if p, parseable := clusterTypeSentPath(ref); parseable {
+			control = control || hasControlCharacter(p)
 			if _, ok := clusterTypeURIRegion(p); ok {
 				return "", ""
 			}
+		}
+		if control {
+			return "ClusterType reference contains a control character",
+				fmt.Sprintf("%q contains a control character. Remove it from the region, ClusterType id, or version. "+
+					"Use the `self_link` of the `%s` data source.", ref, ResourceName(clusterTypeDataSourceSuffix))
 		}
 		return "Not a ClusterType reference",
 			fmt.Sprintf("%q is not a ClusterType reference. A reference is %s. "+
@@ -215,4 +222,26 @@ func listVersions(ctx context.Context, m *Meta, region, typeID string, params *k
 		return nil, false
 	}
 	return page.Versions, true
+}
+
+func readHistoryVersion(ctx context.Context, m *Meta, region, clusterType string, version k0rdent.ClusterTypeVersion, diags *diag.Diagnostics) (template.ClusterType, bool) {
+	reader := m.clusterTypeScope().Client
+	got, err := reader.ReadHistorySnapshot(ctx, region, clusterType, version)
+	return reportVersionRead(got, err, diags)
+}
+
+func readVersion(ctx context.Context, m *Meta, region, clusterType string, ref template.SnapshotRef, diags *diag.Diagnostics) (template.ClusterType, bool) {
+	reader := m.clusterTypeScope().Client
+	got, err := reader.ReadVersionSnapshot(ctx, region, clusterType, ref)
+	return reportVersionRead(got, err, diags)
+}
+
+const versionReadMessage = "Could not read that version of the cluster type"
+
+func reportVersionRead(got template.ClusterType, err error, diags *diag.Diagnostics) (template.ClusterType, bool) {
+	if err != nil {
+		addWaitError(diags, versionReadMessage, err)
+		return template.ClusterType{}, false
+	}
+	return got, true
 }

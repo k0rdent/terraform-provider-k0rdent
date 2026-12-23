@@ -9,6 +9,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/google/uuid"
@@ -26,6 +27,7 @@ type ownedVPCWaitProvider struct {
 	window       time.Duration
 	interval     time.Duration
 	pollInterval time.Duration
+	handler      http.Handler
 }
 
 func (p *ownedVPCWaitProvider) Configure(ctx context.Context, req provider.ConfigureRequest, resp *provider.ConfigureResponse) {
@@ -49,17 +51,15 @@ func (p *ownedVPCWaitProvider) Configure(ctx context.Context, req provider.Confi
 	if p.interval > 0 {
 		meta.Wait.OwnedVPCInterval = p.interval
 	}
+	if p.handler != nil {
+		meta.Client = testHandlerClient(p.t, p.handler)
+	}
 }
 
 func ownedVPCClusterRun(t *testing.T, fake *fakeserver.Fake, id string, window time.Duration) *protocolRun {
 	t.Helper()
-	return ownedVPCClusterRunWithPolling(t, fake, id, window, 0)
-}
-
-func ownedVPCClusterRunWithPolling(t *testing.T, fake *fakeserver.Fake, id string, window, pollInterval time.Duration) *protocolRun {
-	t.Helper()
 	testProvider := &ownedVPCWaitProvider{
-		t: t, window: window, interval: 5 * time.Millisecond, pollInterval: pollInterval,
+		t: t, window: window, interval: 5 * time.Millisecond,
 		aiProvider: &aiProvider{version: "test", lookupEnv: envMap(saEnv(map[string]string{
 			EnvVar(envClientID): fake.Secrets["FAKE_CLIENT_ID"], EnvVar(envClientSecret): fake.Secrets["FAKE_CLIENT_SECRET"],
 		}))},
@@ -131,7 +131,7 @@ func fakeRequestCount(t *testing.T, fake *fakeserver.Fake, method, path string) 
 
 func TestClusterCreateWaitsForItsOwnedVPC(t *testing.T) {
 	fake := startLifecycleFake(t)
-	run := ownedVPCClusterRun(t, fake, "vpc-late", 40*time.Millisecond)
+	run := ownedVPCClusterRun(t, fake, "vpc-late", time.Minute)
 	created := createOwnedVPCCluster(t, run, fake, 2)
 
 	if len(created.diags) != 0 {
@@ -160,13 +160,150 @@ func TestClusterCreateWarnsWhenItsOwnedVPCStaysMissing(t *testing.T) {
 		t.Errorf("vpc = %q, want null while the owned-VPC list stays empty", *got)
 	}
 	text := protoDiagText(created.diags)
-	for _, want := range []string{"VPC", "`vpc` null", "ready to use", "Run apply again"} {
+	for _, want := range []string{"VPC", "`vpc` null", "ready to use", "Run apply again once the API lists the VPC"} {
 		if !strings.Contains(text, want) {
 			t.Errorf("warning does not contain %q:\n%s", want, text)
 		}
 	}
 	if got := ownedVPCListRequests(t, fake); got < 2 {
 		t.Errorf("owned-VPC lists = %d, want retries until the injected bound", got)
+	}
+}
+
+func TestClusterVPCWarningOmitsErrorFollowedBySuccessfulLists(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	var lists atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet || r.URL.Path != "/v1/regions/test/projects/test/networking/vpcs" {
+			t.Errorf("unexpected request %s %s", r.Method, r.URL.Path)
+			http.NotFound(w, r)
+			return
+		}
+		switch lists.Add(1) {
+		case 1:
+			writeTestJSON(t, w, http.StatusInternalServerError, map[string]any{"error": map[string]any{
+				"code": 500, "message": "first cluster VPC list failure",
+			}})
+		case 2:
+			writeTestJSON(t, w, http.StatusOK, map[string]any{"vpcs": []any{}})
+		default:
+			cancel()
+			<-r.Context().Done()
+		}
+	}))
+	t.Cleanup(server.Close)
+
+	meta := testClusterMeta(t, server.URL, time.Second)
+	meta.Wait.OwnedVPCWindow = time.Hour
+	meta.Wait.OwnedVPCInterval = time.Millisecond
+	uid := k0rdent.VPCClusterIDFilter(identityHeld)
+	out, diags := ownedVPCAfterCreate(ctx, ownedVPCLookup{meta: meta, target: clusterTarget{region: "test", project: "test"},
+		ownerKind: nameCluster, ownerID: "c1", kind: k0rdent.VPCOwnerKindCluster, uid: uid})
+	if diags.HasError() || !out.IsNull() || lists.Load() != 3 {
+		t.Fatalf("lists=%d vpc=%q error=%v; want three lists and a null VPC without an error", lists.Load(), out.ValueString(), diags.HasError())
+	}
+	want := `The cluster's VPC was not visible after create
+The cluster "c1" settled, but the post-create wait was interrupted before the VPC was listed. The cluster is ready to use, and state keeps it with ` + "`vpc`" + ` null. Run apply again to check for the VPC. Only once the API lists it can Terraform create resources that use ` + "`vpc`" + `. An empty list leaves it null.
+`
+	if text := diagText(diags); text != want {
+		t.Errorf("cluster diagnostics after successful empty lists:\n--- got ---\n%s--- want ---\n%s", text, want)
+	}
+}
+
+func TestClusterVPCWarningReportsLastCompletedList(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	var lists atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet || r.URL.Path != "/v1/regions/test/projects/test/networking/vpcs" {
+			t.Errorf("unexpected request %s %s", r.Method, r.URL.Path)
+			http.NotFound(w, r)
+			return
+		}
+		switch lists.Add(1) {
+		case 1:
+			writeTestJSON(t, w, http.StatusInternalServerError, map[string]any{"error": map[string]any{
+				"code": 500, "message": "first cluster VPC list failure",
+			}})
+		case 2:
+			writeTestJSON(t, w, http.StatusOK, map[string]any{"vpcs": []any{}})
+		default:
+			cancel()
+			<-r.Context().Done()
+		}
+	}))
+	t.Cleanup(server.Close)
+
+	meta := testClusterMeta(t, server.URL, time.Second)
+	meta.Wait.OwnedVPCWindow = time.Hour
+	meta.Wait.OwnedVPCInterval = time.Millisecond
+	uid := k0rdent.VPCClusterIDFilter(identityHeld)
+	out, diags := ownedVPCAfterCreate(ctx, ownedVPCLookup{meta: meta, target: clusterTarget{region: "test", project: "test"},
+		ownerKind: nameCluster, ownerID: "c1", kind: k0rdent.VPCOwnerKindCluster, uid: uid})
+	if diags.HasError() || !out.IsNull() || lists.Load() != 3 {
+		t.Fatalf("lists=%d vpc=%q error=%v; want three lists and a null VPC without an error", lists.Load(), out.ValueString(), diags.HasError())
+	}
+	want := `The cluster's VPC was not visible after create
+The cluster "c1" settled, but the post-create wait was interrupted before the VPC was listed. The cluster is ready to use, and state keeps it with ` + "`vpc`" + ` null. Run apply again to check for the VPC. Only once the API lists it can Terraform create resources that use ` + "`vpc`" + `. An empty list leaves it null.
+`
+	if text := diagText(diags); text != want {
+		t.Errorf("cluster diagnostics after the third list was cut off:\n--- got ---\n%s--- want ---\n%s", text, want)
+	}
+
+	t.Run("window end keeps the not-visible wording", testClusterVPCWarningWindowEnd)
+}
+
+type vpcListDeadline struct {
+	context.Context
+	done chan struct{}
+}
+
+func (c vpcListDeadline) Done() <-chan struct{} { return c.done }
+
+func (c vpcListDeadline) Err() error {
+	select {
+	case <-c.done:
+		return context.DeadlineExceeded
+	default:
+		return nil
+	}
+}
+
+func testClusterVPCWarningWindowEnd(t *testing.T) {
+	done := make(chan struct{})
+	ctx := vpcListDeadline{Context: t.Context(), done: done}
+	var lists atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet || r.URL.Path != "/v1/regions/test/projects/test/networking/vpcs" {
+			t.Errorf("unexpected request %s %s", r.Method, r.URL.Path)
+			http.NotFound(w, r)
+			return
+		}
+		switch lists.Add(1) {
+		case 1, 2:
+			writeTestJSON(t, w, http.StatusOK, map[string]any{"vpcs": []any{}})
+		default:
+			close(done)
+			<-r.Context().Done()
+		}
+	}))
+	t.Cleanup(server.Close)
+
+	meta := testClusterMeta(t, server.URL, time.Second)
+	meta.Wait.OwnedVPCWindow = time.Hour
+	meta.Wait.OwnedVPCInterval = time.Millisecond
+	uid := k0rdent.VPCClusterIDFilter(identityHeld)
+	out, diags := ownedVPCAfterCreate(ctx, ownedVPCLookup{meta: meta, target: clusterTarget{region: "test", project: "test"},
+		ownerKind: nameCluster, ownerID: "c1", kind: k0rdent.VPCOwnerKindCluster, uid: uid})
+	if diags.HasError() || !out.IsNull() || lists.Load() != 3 {
+		t.Fatalf("lists=%d vpc=%q error=%v; want a window ending on list three", lists.Load(), out.ValueString(), diags.HasError())
+	}
+	want := `The cluster's VPC was not visible after create
+The cluster "c1" settled, but no VPC was listed when the post-create wait ended. The cluster is ready to use, and state keeps it with ` + "`vpc`" + ` null. Run apply again once the API lists the VPC: it reads the VPC's id and creates anything that uses ` + "`vpc`" + `. An empty list leaves it null.
+`
+	if text := diagText(diags); text != want {
+		t.Errorf("cluster diagnostics after the window ended:\n--- got ---\n%s--- want ---\n%s", text, want)
 	}
 }
 
@@ -192,13 +329,13 @@ func TestClusterAdoptOnlyDoesNotWaitForItsOwnedVPC(t *testing.T) {
 
 	run := ownedVPCClusterRun(t, fake, id, 40*time.Millisecond)
 	configureAdoptOnlyOwnedVPCCluster(t, run)
-	null := tftypes.NewValue(run.obj, nil)
-	planned := run.plan(null, nil)
 	before := ownedVPCListRequests(t, fake)
 	if code := fakeserver.SetEmptyOwnedVPCLists(fake.URL, fake.Secrets["FAKE_OWNER_TOKEN"], 100); code != http.StatusNoContent {
 		t.Fatalf("arming empty adopt-only lists answered HTTP %d", code)
 	}
-	adopted := run.apply(t.Context(), null, planned)
+	held, proof := importProtocolCluster(t, run, formalRegion+"/"+formalProject+"/"+id)
+	planned := run.plan(held, proof)
+	adopted := run.apply(t.Context(), held, planned)
 	conforms(t, planned.state, adopted.state)
 
 	if errs := diagnosticErrors(adopted.diags); len(errs) != 0 {
@@ -216,45 +353,82 @@ func TestClusterAdoptOnlyDoesNotWaitForItsOwnedVPC(t *testing.T) {
 }
 
 func TestClusterCreateTokenAdoptionWaitsForItsOwnedVPC(t *testing.T) {
-	const id = "vpc-create-token-adoption"
-	fake := startLifecycleFake(t)
-	seedRun := ownedVPCClusterRun(t, fake, id, 40*time.Millisecond)
-	seed := createOwnedVPCCluster(t, seedRun, fake, 0)
-	if errs := diagnosticErrors(seed.diags); len(errs) != 0 {
-		t.Fatalf("seed create failed: %v", errs)
-	}
-	seedUID := stringFromState(t, seed.state, "uid")
-	if seedUID == nil || *seedUID == "" {
-		t.Fatal("seed create has no UID")
-	}
+	// Use a virtual clock so host scheduling and loopback I/O cannot consume
+	// the 40 ms budget before the VPC is listed.
+	synctest.Test(t, checkOwnedVPCAdoption)
+}
 
-	// The two empty replies and the matching reply cross real loopback HTTP.
-	// Leave room for the scheduler to delay either of the polls.
-	run := ownedVPCClusterRunWithPolling(t, fake, id, time.Second, 5*time.Minute)
+type adoptedVPCAPI struct {
+	t          *testing.T
+	cluster    http.Handler
+	uid, vpcID string
+	lists      int
+}
+
+func (a *adoptedVPCAPI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	switch {
+	case strings.HasSuffix(r.URL.Path, "/ssh-access"):
+		writeTestJSON(a.t, w, http.StatusOK, []any{})
+		return
+	case r.URL.Path != "/v1/regions/test/projects/elsewhere/networking/vpcs":
+		a.cluster.ServeHTTP(w, r)
+		return
+	}
+	if got := r.URL.Query().Get("clusterId"); r.Method != http.MethodGet || got != a.uid {
+		a.t.Errorf("VPC lookup = %s for %q, want GET for adopted UID %q", r.Method, got, a.uid)
+	}
+	a.lists++
+	rows := []any{}
+	if a.lists > 2 {
+		rows = append(rows, map[string]any{"id": a.vpcID, "state": "active"})
+	}
+	writeJSON(w, map[string]any{"vpcs": rows, "totalCount": len(rows)})
+}
+
+func checkOwnedVPCAdoption(t *testing.T) {
+	const token, vpcID = "owned-vpc-adoption", "vpc-c1"
+	const window = 40 * time.Millisecond
+	fixture := pendingKinds()["cluster"]
+	platform := hardwarePlatform(t, "cluster")
+	platform.settle()
+	platform.body["tags"] = map[string]string{createTokenTag(): token}
+	uid, ok := platform.body["uid"].(string)
+	if !ok || uid == "" {
+		t.Fatalf("hardware platform cluster uid = %#v, want a non-empty string", platform.body["uid"])
+	}
+	api := &adoptedVPCAPI{t: t, cluster: platform.handler(), uid: uid, vpcID: vpcID}
+	configured := &ownedVPCWaitProvider{
+		t: t, window: window, interval: 5 * time.Millisecond, pollInterval: 5 * time.Minute,
+		aiProvider: &aiProvider{version: "test", lookupEnv: envMap(saEnv(nil))},
+		handler:    api,
+	}
+	config := fixture.plan(t, fixture.build(&Meta{}))
+	config[createTokenAttribute] = str(token)
+	run := newProtocolRunWithProvider(t, "http://127.0.0.1", clusterResourceSuffix, config,
+		map[string]string{"create": "2s"}, configured)
 	null := tftypes.NewValue(run.obj, nil)
 	planned := run.plan(null, nil)
-	before := ownedVPCListRequests(t, fake)
-	beforeCreates := fakeRequestCount(t, fake, http.MethodPost, formalCollection)
-	if code := fakeserver.SetEmptyOwnedVPCLists(fake.URL, fake.Secrets["FAKE_OWNER_TOKEN"], 2); code != http.StatusNoContent {
-		t.Fatalf("arming empty adoption lists answered HTTP %d", code)
-	}
+	api.lists = 0
+	started := time.Now()
 	adopted := run.apply(t.Context(), null, planned)
-	conforms(t, planned.state, adopted.state)
-
 	if errs := diagnosticErrors(adopted.diags); len(errs) != 0 {
 		t.Fatalf("adoption failed: %v", errs)
 	}
-	if got := fakeRequestCount(t, fake, http.MethodPost, formalCollection); got != beforeCreates+1 {
-		t.Errorf("cluster creates during adoption = %d, want one create that the existing cluster refuses with 409", got-beforeCreates)
+	conforms(t, planned.state, adopted.state)
+	if got := platform.sent(http.MethodPost, "/compute/clusters"); got != 0 {
+		t.Errorf("cluster creates during adoption = %d, want none", got)
 	}
-	if got := stringFromState(t, adopted.state, "uid"); got == nil || *got != *seedUID {
-		t.Errorf("uid = %v, want the existing cluster's UID %q", got, *seedUID)
+	if got := stringFromState(t, adopted.state, "uid"); got == nil || *got != uid {
+		t.Errorf("uid = %v, want the existing cluster's UID %q", got, uid)
 	}
-	if got := ownedVPCFromState(t, adopted.state); got == nil || *got != "vpc-"+id {
-		t.Errorf("vpc = %v, want vpc-%s", got, id)
+	if got := ownedVPCFromState(t, adopted.state); got == nil || *got != vpcID {
+		t.Errorf("vpc = %v, want %s", got, vpcID)
 	}
-	if got := ownedVPCListRequests(t, fake); got != before+3 {
-		t.Errorf("owned-VPC lists during adoption = %d, want the two empty answers and one visible answer", got-before)
+	if api.lists != 3 {
+		t.Errorf("VPC lists = %d, want two empty answers and one visible answer", api.lists)
+	}
+	if elapsed := time.Since(started); elapsed <= 0 || elapsed >= window {
+		t.Errorf("VPC lookup took %s, want a retry within %s", elapsed, window)
 	}
 	if text := protoDiagText(adopted.diags); strings.Contains(text, "VPC was not visible") {
 		t.Errorf("adoption warned despite recording its VPC:\n%s", text)
@@ -277,16 +451,17 @@ func TestClusterReadbackWithNonActiveStateDoesNotWaitForItsOwnedVPC(t *testing.T
 	meta := testClusterMeta(t, server.URL, time.Second)
 	meta.Wait.OwnedVPCWindow = 30 * time.Millisecond
 	meta.Wait.OwnedVPCInterval = time.Millisecond
-	r := &clusterResource{meta: meta}
+	r := withMeta(&clusterResource{}, meta)
 	uid := uuid.MustParse(identityHeld)
 	target := clusterTarget{region: "test", project: "test"}
 	observed := cluster.FromWire(k0rdent.Cluster{
 		Id: "c1", Uid: &uid, State: ptr(k0rdent.ClusterStateFailed),
 	})
-	got, found, diags := r.projectAnswer(t.Context(), target, clusterAnswer{
+	got, found, diags := r.projectAnswer(t.Context(), clusterAnswer{
+		target:  target,
 		kind:    clusterSame,
 		cluster: &observed,
-	}, clusterModel{}, "readback", "read the cluster", true)
+	}, clusterModel{}, clusterAnswerProjection{phase: "readback", action: "read the cluster", waitVPC: true}, memPrivate{})
 
 	if !found {
 		t.Fatal("readback dropped the failed cluster")
@@ -304,7 +479,7 @@ func TestClusterReadbackWithNonActiveStateDoesNotWaitForItsOwnedVPC(t *testing.T
 
 func TestClusterReadDoesNotWaitForItsOwnedVPC(t *testing.T) {
 	fake := startLifecycleFake(t)
-	run := ownedVPCClusterRun(t, fake, "vpc-read-once", 30*time.Millisecond)
+	run := ownedVPCClusterRun(t, fake, "vpc-read-once", time.Minute)
 	created := createOwnedVPCCluster(t, run, fake, 0)
 	if got := ownedVPCFromState(t, created.state); got == nil {
 		t.Fatal("seed create has no VPC")

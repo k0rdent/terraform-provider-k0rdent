@@ -55,7 +55,7 @@ func TestDelete404IsIdempotent(t *testing.T) {
 	}))
 	defer server.Close()
 
-	r := &clusterResource{meta: testClusterMeta(t, server.URL, DefaultOperationTimeout)}
+	r := withMeta(&clusterResource{}, testClusterMeta(t, server.URL, DefaultOperationTimeout))
 	state := testClusterState(t, "already-gone", "/v1/regions/test/compute/cluster-types/test")
 	resp := resource.DeleteResponse{State: state}
 	r.Delete(context.Background(), resource.DeleteRequest{State: state}, &resp)
@@ -74,29 +74,37 @@ func TestPartialApplyStatePreservesID(t *testing.T) {
 	// every create, so this server answers with whatever id it was sent.
 	var mu sync.Mutex
 	sent := ""
+	var tags map[string]any
+	ctx := newTestDeadline(t)
+	polls := 0
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		switch r.Method {
 		case http.MethodPost:
 			var body struct {
-				ID string `json:"id"`
+				ID   string `json:"id"`
+				Tags map[string]any
 			}
 			if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 				t.Errorf("read create request: %v", err)
 			}
 			mu.Lock()
-			sent = body.ID
+			sent, tags = body.ID, body.Tags
 			mu.Unlock()
 			w.WriteHeader(http.StatusCreated)
-			if err := json.NewEncoder(w).Encode(map[string]string{"id": body.ID}); err != nil {
+			if err := json.NewEncoder(w).Encode(map[string]any{"tags": body.Tags, "id": body.ID, "uid": "00000000-0000-4000-8000-000000000001"}); err != nil {
 				t.Errorf("write create response: %v", err)
 			}
 		case http.MethodGet:
 			mu.Lock()
-			id := sent
+			id, proof := sent, tags
+			polls++
+			if polls == 2 {
+				ctx.expire()
+			}
 			mu.Unlock()
 			if err := json.NewEncoder(w).Encode(map[string]any{
-				"id": id, "clusterType": "/v1/regions/test/compute/cluster-types/test",
+				"tags": proof, "id": id, "clusterType": "/v1/regions/test/compute/cluster-types/test",
 				"nodePools": []any{}, "nodeCount": 0, "state": "creating", "securityGroups": []any{},
 				"selfLink":  "/v1/regions/test/projects/test/compute/clusters/" + id,
 				"uid":       "00000000-0000-4000-8000-000000000001",
@@ -112,14 +120,13 @@ func TestPartialApplyStatePreservesID(t *testing.T) {
 	defer server.Close()
 
 	plan := testClusterState(t, "", "/v1/regions/test/compute/cluster-types/test")
-	r := &clusterResource{meta: testClusterMeta(t, server.URL, time.Millisecond)}
+	r := withMeta(&clusterResource{}, testClusterMeta(t, server.URL, time.Hour))
 	resp := resource.CreateResponse{State: tfsdk.State{
 		Raw:    tftypes.NewValue(plan.Raw.Type(), nil),
 		Schema: plan.Schema,
 	}}
-	r.Create(context.Background(), resource.CreateRequest{Plan: tfsdk.Plan(plan)}, &resp)
-	// It fails when the deadline beats the POST, and warns when the wait is
-	// what runs out. Either way it must not pass in silence.
+	freshPrivate(t, &resp.Private, nil)
+	r.Create(ctx, resource.CreateRequest{Plan: tfsdk.Plan(plan)}, &resp)
 	if !resp.Diagnostics.HasError() && len(resp.Diagnostics.Warnings()) == 0 {
 		t.Fatal("a create that never settles said nothing")
 	}
@@ -131,14 +138,8 @@ func TestPartialApplyStatePreservesID(t *testing.T) {
 	want := sent
 	mu.Unlock()
 	got := recovered.ID.ValueString()
-	// The create can time out before the request reaches the server. The
-	// state still holds the id the provider generated for it, so the next
-	// run can find the cluster if the create did land.
-	if want == "" {
-		want = got
-		if !strings.HasPrefix(got, "tf-") {
-			t.Fatalf("partial apply state id = %q, want the generated id the create was about to send", got)
-		}
+	if !strings.HasPrefix(want, "tf-") || heldUID(context.Background(), resp.Private) != "00000000-0000-4000-8000-000000000001" {
+		t.Fatalf("missing generated ID or held UID after timeout: %q", want)
 	}
 	if got != want {
 		t.Fatalf("partial apply state id = %q, want the id the create sent, %q", got, want)
@@ -268,7 +269,7 @@ func TestAnUnknownStateStopsTheWait(t *testing.T) {
 	}))
 	defer server.Close()
 
-	r := &clusterResource{meta: testClusterMeta(t, server.URL, time.Hour)}
+	r := withMeta(&clusterResource{}, testClusterMeta(t, server.URL, time.Hour))
 	err := r.waitForSettled(context.Background(), clusterTarget{region: "test", project: "test"},
 		"odd", "the cluster to settle")
 	if err == nil {
@@ -319,8 +320,15 @@ func TestKubeconfigDiagnosticExplainsSizeRejection(t *testing.T) {
 
 func TestKubeconfigDiagnosticKeepsOversizedConflictContext(t *testing.T) {
 	err := readOversizedKubeconfig(t, http.StatusConflict, testTransport(t))
-	var diags diag.Diagnostics
-	addTypedAPIError(&diags, "download the kubeconfig", err)
+	var typed, wait diag.Diagnostics
+	addTypedAPIError(&typed, "download the kubeconfig", err)
+	addWaitError(&wait, "Could not download the kubeconfig", err)
+	t.Run("typed", func(t *testing.T) { checkOversizedConflict(t, typed) })
+	t.Run("wait", func(t *testing.T) { checkOversizedConflict(t, wait) })
+}
+
+func checkOversizedConflict(t *testing.T, diags diag.Diagnostics) {
+	t.Helper()
 	if len(diags) != 1 || !diags.HasError() {
 		t.Fatalf("oversized conflict diagnostics = %q, want one error", diagText(diags))
 	}
@@ -414,7 +422,7 @@ func TestAClusterThatRecoversFromFailedIsNotTainted(t *testing.T) {
 	meta := testClusterMeta(t, server.URL, time.Minute)
 	meta.Wait.Interval = time.Millisecond
 	meta.Wait.ProvisionalFailureWindow = time.Minute
-	r := &clusterResource{meta: meta}
+	r := withMeta(&clusterResource{}, meta)
 	if err := r.waitForSettled(context.Background(),
 		clusterTarget{region: "test", project: "test"}, "flaky", "the cluster to settle"); err != nil {
 		t.Fatalf("a recovered cluster was reported as failed: %v", err)
@@ -443,7 +451,7 @@ func TestAClusterThatStaysFailedIsReportedWellInsideTheTimeout(t *testing.T) {
 	meta := testClusterMeta(t, server.URL, time.Hour)
 	meta.Wait.Interval = time.Millisecond
 	meta.Wait.ProvisionalFailureWindow = 10 * time.Millisecond
-	r := &clusterResource{meta: meta}
+	r := withMeta(&clusterResource{}, meta)
 
 	err := r.waitForSettled(context.Background(),
 		clusterTarget{region: "test", project: "test"}, "doomed", "the cluster to settle")
@@ -527,8 +535,19 @@ func TestTheMintItselfRefusesARedirect(t *testing.T) {
 		t.Fatalf("new meta: %v", err)
 	}
 
-	if _, err := meta.Client.ListRegionsWithResponse(context.Background()); err == nil {
+	_, err = meta.Client.ListRegionsWithResponse(t.Context())
+	if err == nil {
 		t.Fatal("the mint followed a 307")
+	}
+	for _, raise := range mintErrorReporters(err) {
+		var diags diag.Diagnostics
+		raise(&diags)
+		detail := diags[0].Detail()
+		for _, want := range []string{"307 Temporary Redirect", elsewhere.URL, "Point the endpoint at the address the API is served on"} {
+			if !strings.Contains(detail, want) {
+				t.Errorf("mint redirect diagnostic missing %q: %s", want, detail)
+			}
+		}
 	}
 	if reachedElsewhere != 0 {
 		t.Fatalf("the credential reached the redirect target %d time(s)", reachedElsewhere)

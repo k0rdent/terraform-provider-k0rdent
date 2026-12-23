@@ -11,14 +11,6 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/types"
 )
 
-func configuredCreateToken(ctx context.Context, config tfsdk.Config, diags *diag.Diagnostics) types.String {
-	token := types.StringNull()
-	if config.Schema != nil && !config.Raw.IsNull() {
-		diags.Append(config.GetAttribute(ctx, path.Root(createTokenAttribute), &token)...)
-	}
-	return token
-}
-
 func (r createRecord) tokenTagStale(ctx context.Context, config tfsdk.Config) (string, bool) {
 	token := configuredCreateToken(ctx, config, &diag.Diagnostics{}).ValueString()
 	return token, token != "" && r.TagDigest != "" && r.TagDigest != tokenDigest(token)

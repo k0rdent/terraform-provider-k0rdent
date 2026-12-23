@@ -1,6 +1,7 @@
 package acceptance
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -411,7 +412,7 @@ func callFake(method, path string) (int, []byte, error) {
 }
 
 func (a acceptanceAPI) call(method, path string) (int, []byte, error) {
-	token, err := a.token()
+	token, err := a.token(context.Background())
 	if err != nil {
 		return 0, nil, err
 	}
@@ -500,6 +501,50 @@ removed {
 			},
 		},
 	})
+}
+
+func TestAccProject_ListFiltersAndPreservesLegacyRegion(t *testing.T) { //nolint:paralleltest // the organization catalog must stay stable across pages
+	fakeOnly(t, "it checks the projects in the fake's catalog")
+	kind := provider.ResourceName("projects")
+	addr := "data." + kind + ".selected"
+	accTest(t, resource.TestCase{
+		ProtoV6ProviderFactories: protoV6,
+		Steps: []resource.TestStep{{
+			Config: fmt.Sprintf(`
+data %q "selected" {
+  organization_id    = %q
+  display_name_regex = "^(Before regions|Example)$"
+  status             = "active"
+}
+`, kind, accOrg),
+			Check: resource.ComposeAggregateTestCheckFunc(
+				resource.TestCheckResourceAttr(addr, "ids.#", "2"),
+				resource.TestCheckResourceAttr(addr, "ids.0", "before-regions"),
+				resource.TestCheckResourceAttr(addr, "ids.1", "example"),
+				resource.TestCheckResourceAttr(addr, "projects.0.id", "before-regions"),
+				resource.TestCheckResourceAttr(addr, "projects.0.organization_id", accOrg),
+				resource.TestCheckNoResourceAttr(addr, "projects.0.region"),
+				resource.TestCheckResourceAttr(addr, "projects.1.id", "example"),
+				resource.TestCheckResourceAttr(addr, "projects.1.region", accRegion),
+			),
+		}},
+	})
+}
+
+// TestAccProject_RejectsAnIDWithAnExtraPathSegment checks that `terraform import` rejects a project ID with an extra path segment.
+func TestAccProject_RejectsAnIDWithAnExtraPathSegment(t *testing.T) {
+	fakeOnly(t, "it imports against the fake's organization")
+	t.Parallel()
+	c := newCLIRun(t)
+	c.write(projectConfig(accProject, "Demo", ""))
+	id := accOrg + "/" + accProject + "/extra"
+	out, code := c.runCode("import", projectAddr, id)
+	if code != 1 {
+		t.Fatalf("import of %q exited %d, want 1:\n%s", id, code, out)
+	}
+	mustSay(t, "invalid project import", out, "The import id is not in the expected form",
+		"needs `organization/project` or a project id", fmt.Sprintf("%q is neither", id))
+	requireNoManagedState(t, c)
 }
 
 // Every region says whether it hosts projects, and project_region_ids is the

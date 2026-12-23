@@ -124,7 +124,7 @@ func (d *shareTypesDataSource) Schema(_ context.Context, _ datasource.SchemaRequ
 			},
 		},
 	}
-	documentDataSourceSchema(&resp.Schema)
+	documentDataSourceSchema(&resp.Schema, &resp.Diagnostics)
 }
 
 func (d *shareTypesDataSource) Configure(_ context.Context, req datasource.ConfigureRequest, resp *datasource.ConfigureResponse) {
@@ -219,7 +219,7 @@ func (d *shareTypeDataSource) Schema(_ context.Context, _ datasource.SchemaReque
 			"ahead of time, or to pick by capability.",
 		Attributes: attrs,
 	}
-	documentDataSourceSchema(&resp.Schema)
+	documentDataSourceSchema(&resp.Schema, &resp.Diagnostics)
 }
 
 func (d *shareTypeDataSource) Configure(_ context.Context, req datasource.ConfigureRequest, resp *datasource.ConfigureResponse) {

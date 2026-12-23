@@ -267,7 +267,7 @@ func hardware(ctx context.Context, o *output, repo string) (err error) {
 		envVar("CLIENT_ID"): hw.clientID, envVar("CLIENT_SECRET"): hw.secret}, envVar("REGION"), envVar("PROJECT"), envVar("API_KEY"))
 
 	o.step("The fake: look/ and full-everything")
-	fake, err := start(ctx, t.fake, filepath.Join(hw.dir, "fake.log"), "-secrets-file", filepath.Join(hw.dir, "fake-secrets.env"))
+	fake, err := startFake(ctx, t.fake, filepath.Join(hw.dir, "fake.log"), fakeServerConfig{secrets: filepath.Join(hw.dir, "fake-secrets.env")})
 	if err != nil {
 		return err
 	}
@@ -276,7 +276,7 @@ func hardware(ctx context.Context, o *output, repo string) (err error) {
 	if err != nil {
 		return err
 	}
-	rec, err := start(ctx, t.drift, filepath.Join(hw.dir, "fake.ndjson.log"), "record", "-upstream", fake.url, "-out", filepath.Join(hw.dir, "fake.ndjson"))
+	rec, err := startRecorder(ctx, t.drift, filepath.Join(hw.dir, "fake.ndjson.log"), fake.url, filepath.Join(hw.dir, "fake.ndjson"))
 	if err != nil {
 		return err
 	}
@@ -294,7 +294,7 @@ func hardware(ctx context.Context, o *output, repo string) (err error) {
 	}
 
 	o.step("The landscape: look/ and full-everything on " + hw.host)
-	land, err := start(ctx, t.drift, filepath.Join(hw.dir, "real.ndjson.log"), "record", "-upstream", hw.endpoint, "-out", filepath.Join(hw.dir, "real.ndjson"))
+	land, err := startRecorder(ctx, t.drift, filepath.Join(hw.dir, "real.ndjson.log"), hw.endpoint, filepath.Join(hw.dir, "real.ndjson"))
 	if err != nil {
 		return err
 	}

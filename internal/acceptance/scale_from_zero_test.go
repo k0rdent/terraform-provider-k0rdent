@@ -8,6 +8,7 @@ import (
 	"net/url"
 	"os"
 	"os/exec"
+	"path"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -25,27 +26,36 @@ func TestAccPipeline_ScalesAnEmptyPoolUpAndBackToZero(t *testing.T) {
 	fixture := emptyPoolFixture(t)
 	c, grow, path, name := fixture.cli, fixture.grow, fixture.path, fixture.name
 	write := fixture.write
+	if !realAPI {
+		c.addEnv("K0RDENT_API_VERSION", "v1.3.2-rc.2")
+	}
 
 	want := write(0)
 	appliesSaved(t, c, "create", []string{"create"})
 	uid := assertCreateOutcome(t, c, name, "active", false)
 	platformPoolsAre(t, path, want)
 
-	if realAPI && provider.EmptyPoolScaleAffected(os.Getenv("K0RDENT_API_VERSION")) && !noReservations() {
+	if realAPI && provider.EmptyPoolScaleAffected(os.Getenv("K0RDENT_API_VERSION")) {
 		assertReservedEmptyPoolGuard(t, fixture, uid, want)
 		destroyEmptyPoolFixture(t, fixture)
 		return
 	}
-	steps := []int{2, 0}
+	steps := []int{1, 0}
 	if noReservations() {
 		t.Log(noReservationsScaleDown)
 		steps = steps[:1]
 	}
 	for _, n := range steps {
 		want = write(n)
-		appliesSaved(t, c, fmt.Sprintf("scale %s to %d", grow, n), []string{"update"})
+		plan := appliesSaved(t, c, fmt.Sprintf("scale %s to %d", grow, n), []string{"update"})
+		if strings.Contains(plan, "Cannot scale a cluster pool up from zero") || strings.Contains(plan, "Apply checks the live pool count") {
+			t.Fatalf("the saved plan warned about growth from zero:\n%s", plan)
+		}
 		assertClusterInstance(t, c, uid, "active", false)
 		platformPoolsAre(t, path, want)
+		if n == 1 {
+			t.Logf("scaled the empty pool %s from zero to one", grow)
+		}
 	}
 
 	destroyEmptyPoolFixture(t, fixture)
@@ -60,20 +70,13 @@ func destroyEmptyPoolFixture(t *testing.T, f emptyPoolCase) {
 
 func assertReservedEmptyPoolGuard(t *testing.T, f emptyPoolCase, uid string, want map[string]int) {
 	t.Helper()
-	trace := filepath.Join(f.cli.dir, "empty-pool-platform.log")
-	f.cli.addEnv("TF_LOG_PROVIDER", "TRACE")
-	f.cli.addEnv("TF_LOG_PATH", trace)
 	f.display = "change while growing"
 	f.write(2)
-	assertEmptyPoolRefusal(t, f, func(step string) {
-		if writes := tracedClusterWrites(t, trace, f.path); len(writes) != 0 {
-			t.Fatalf("%s sent cluster writes: %v", step, writes)
-		}
-	})
+	trace := assertEmptyPoolRefusal(t, f.cli, f.path, f.grow)
 	assertClusterInstance(t, f.cli, uid, "active", false)
 	platformPoolsAre(t, f.path, want)
 	t.Logf("empty-pool guard on %s warned and refused before any cluster write", f.grow)
-	if os.Getenv("ACC_REAL_PIPELINE_SCALE_PROBE") == "1" {
+	if os.Getenv("ACC_REAL_PIPELINE_SCALE_PROBE") == "1" && !noReservations() {
 		probeEmptyPoolOnKind(t, f, trace)
 	}
 }
@@ -85,7 +88,8 @@ func probeEmptyPoolOnKind(t *testing.T, f emptyPoolCase, trace string) {
 	if err != nil || gateway.Scheme != "http" || gateway.Hostname() != "localhost" || gateway.User != nil || !strings.HasPrefix(kube, "kind-") {
 		t.Fatal("the platform scale probe requires a disposable kind stack on localhost")
 	}
-	f.cli.addEnv("K0RDENT_API_VERSION", "")
+	// Only this disposable kind probe deliberately exercises the underlying scale failure.
+	f.cli.addEnv("K0RDENT_API_VERSION", "v1.4.0-dev.10")
 	f.display = "acceptance"
 	f.write(2)
 	const saved = "probe-empty-pool.tfplan"
@@ -145,12 +149,13 @@ func tracedClusterWrites(t *testing.T, trace, clusterPath string) []string {
 		t.Fatalf("read the Terraform provider request trace: %v", err)
 	}
 	var writes []string
+	collection := path.Dir(clusterPath)
 	seen := false
 	for _, line := range strings.Split(string(log), "\n") {
-		if !strings.Contains(line, "platform request:") || !strings.Contains(line, clusterPath) {
+		if !strings.Contains(line, "platform request:") || !strings.Contains(line, collection) {
 			continue
 		}
-		seen = true
+		seen = seen || strings.Contains(line, clusterPath) && strings.Contains(line, "method=GET")
 		for _, method := range []string{"POST", "PATCH", "PUT", "DELETE"} {
 			if strings.Contains(line, "method="+method) {
 				name := method
@@ -167,22 +172,40 @@ func tracedClusterWrites(t *testing.T, trace, clusterPath string) []string {
 	return writes
 }
 
-func assertEmptyPoolRefusal(t *testing.T, f emptyPoolCase, sentNothing func(string)) {
+func assertEmptyPoolRefusal(t *testing.T, c *cliRun, path, pool string, advice ...string) string {
 	t.Helper()
+	dir := t.TempDir()
+	c.addEnv("TF_LOG_PROVIDER", "TRACE")
+	trace := func(step string) string {
+		name := filepath.Join(dir, step+".log")
+		c.addEnv("TF_LOG_PATH", name)
+		return name
+	}
+	noWrites := func(log string) {
+		t.Helper()
+		if writes := tracedClusterWrites(t, log, path); len(writes) != 0 {
+			t.Fatalf("%s includes cluster writes: %v", filepath.Base(log), writes)
+		}
+	}
+	planLog := trace("plan")
 	const plan = "grow-empty-pool.tfplan"
-	out, code := f.cli.runCode("plan", "-detailed-exitcode", "-out="+plan)
+	out, code := c.runCode("plan", "-detailed-exitcode", "-out="+plan)
 	if code != 2 || !strings.Contains(out, "Warning: Cannot scale a cluster pool up from zero") {
 		t.Fatalf("the plan must warn and allow a saved update, got exit %d:\n%s", code, out)
 	}
-	mustSay(t, "the plan", out, f.grow, "platform can't scale", "at create", "recreate the pool")
-	sentNothing("the plan")
-	out, code = f.cli.runCode("apply", plan)
+	mustSay(t, "the plan", out, pool, "replace the whole cluster", "positive node count at create", "This destroys the cluster and its workloads", "Apply checks the live count", "If the platform reports zero or omits the pool, apply stops before changing the cluster")
+	mustSay(t, "the plan", out, advice...)
+	noWrites(planLog)
+	applyLog := trace("apply")
+	out, code = c.runCode("apply", plan)
 	if code != 1 {
 		t.Fatalf("the saved apply must refuse, got exit %d:\n%s", code, out)
 	}
-	mustSay(t, "the apply", out, "Error: Cannot scale a cluster pool up from zero", f.grow,
-		"platform can't scale", "at create", "recreate the pool", "before changing the cluster")
-	sentNothing("the apply")
+	mustSay(t, "the apply", out, "Error: Cannot scale a cluster pool up from zero", pool,
+		"replace the whole cluster", "positive node count at create", "This destroys the cluster and its workloads", "Apply refused before changing the cluster")
+	mustSay(t, "the apply", out, advice...)
+	noWrites(applyLog)
+	return applyLog
 }
 
 type emptyPoolCase struct {
@@ -237,12 +260,12 @@ resource %q "test" {
 const noReservationsScaleDown = "landscape gap no-hosts: the scale back to zero is left out, since the platform refuses a scale of a pool with nodes and no bound infrastructure reservation, which only a landscape with hosts binds"
 
 // appliesSaved plans into a file, fails unless the cluster's planned actions
-// are want, applies that file, and then, unless it destroyed, fails unless
-// the next plan is empty.
-func appliesSaved(t *testing.T, c *cliRun, step string, want []string, planArgs ...string) {
+// are want, applies that file, and unless it destroyed, requires an empty
+// follow-up plan. It returns the saved plan's output.
+func appliesSaved(t *testing.T, c *cliRun, step string, want []string, planArgs ...string) string {
 	t.Helper()
 	file := strings.ReplaceAll(step, " ", "-") + ".tfplan"
-	c.must(append([]string{"plan", "-out=" + file}, planArgs...)...)
+	output := c.must(append([]string{"plan", "-out=" + file}, planArgs...)...)
 	var got []string
 	for _, ch := range plannedChanges(t, c.must("show", "-json", file)) {
 		if ch.address == clusterType+".test" {
@@ -254,11 +277,12 @@ func appliesSaved(t *testing.T, c *cliRun, step string, want []string, planArgs 
 	}
 	c.must("apply", file)
 	if slices.Contains(planArgs, "-destroy") {
-		return
+		return output
 	}
 	if out, code := c.runCode("plan", "-detailed-exitcode"); code != 0 {
 		t.Fatalf("%s: the plan after it exited %d, want an empty plan:\n%s", step, code, out)
 	}
+	return output
 }
 
 // platformPoolsAre fails unless the platform's cluster at path has exactly

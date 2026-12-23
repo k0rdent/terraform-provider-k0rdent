@@ -94,7 +94,11 @@ func TestAccCluster_DestroyOfGoneClusterSucceeds(t *testing.T) {
 				t.Cleanup(func() { cancelAndRemoveFromFake(t, name) })
 				c.write(createOutcomeConfig(name, "acceptance", keepCreate))
 			}
-			c.must("apply", "-auto-approve")
+			if mode == "cancel-404" {
+				c.must("import", clusterType+".test", accRegion+"/"+accProject+"/"+name)
+			} else {
+				c.must("apply", "-auto-approve")
+			}
 			c.must("plan", "-destroy", "-out=gone.tfplan")
 			if mode == "gone-before-delete" {
 				cancelAndRemoveFromFake(t, name)

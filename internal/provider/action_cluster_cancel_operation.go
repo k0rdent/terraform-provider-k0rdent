@@ -64,16 +64,20 @@ func (a *clusterCancelOperationAction) Schema(ctx context.Context, _ action.Sche
 			"the `operation.executionId` the platform reports, or only the one `execution_id` names. The " +
 			"platform settles a cancelled create or upgrade `failed`, with `operation.status` `cancelled`. " +
 			"From API v1.3.1, a scale stopped before any change settles `active` with the old node counts. " +
-			"It reports `operation.status` as `cancelled`. It settles `failed` if the platform can't " +
-			"confirm that nothing changed. The action waits for the cluster to settle and reports each " +
+			"A partially joined scale-up removes the nodes that hadn't joined and settles `active` at the " +
+			"size that had. The next plan reads the node counts the platform retained. Both active outcomes " +
+			"report `operation.status` as `cancelled`. A scale settles `failed` if the platform can't confirm " +
+			"either active outcome. The action waits for the cluster to settle and reports each " +
 			"state it reads as progress. Whatever the operation was doing doesn't finish. A cancel can be " +
 			"accepted after the operation finishes or fails. The action then warns that nothing was " +
 			"cancelled.\n\nThe platform has no call to retry or resume a cancelled operation, and it neither " +
 			"scales nor upgrades a `failed` cluster. Its `tags`, `display_name` and `description` can still " +
 			"change. After a cancelled create, the platform tears down what it built, unless the cancel " +
-			"came after the cluster was ready. Terraform has the cluster tainted, so the next apply " +
-			"replaces it. A cancelled scale that settles `active` leaves the old node counts. The next plan " +
-			"proposes the scale again, and apply runs it. After one that settles `failed`, the platform " +
+			"came after the cluster was ready. A tainted row plans replacement. A kept or interrupted create with a verified UID can stay untainted and cancelled instead. " +
+			"After a cancelled scale that settles `active`, the next plan reads the node counts " +
+			"the platform retained and proposes any scale still needed. A scale stopped before any change " +
+			"keeps its old counts, while a partially joined scale-up keeps the count that joined. After one " +
+			"that settles `failed`, the platform " +
 			"records the old node count, though some new nodes may already be in the cluster. The next plan " +
 			"asks for the scale again, and its apply fails. To plan clean, set `node_count` to the count " +
 			"the plan shows the cluster has. After a cancelled upgrade, the platform records the old " +
@@ -83,12 +87,12 @@ func (a *clusterCancelOperationAction) Schema(ctx context.Context, _ action.Sche
 			"warns what it will cancel. Left unpinned, the invoke cancels whatever is running when it runs, " +
 			"which can be an operation that started after the plan. Set `execution_id` to cancel only the " +
 			"one the plan read.\n\nThe action succeeds with a warning if nothing is in flight. This includes " +
-			"an operation that finished or was cancelled before the request arrived. You can run the action " +
-			"twice. The action fails without cancelling if the cluster is missing or deleting. The platform " +
+			"an operation that finished or was cancelled before the request arrived. You can retry the same " +
+			"pinned `execution_id`. The action fails without cancelling if the cluster is missing or deleting. The platform " +
 			"can't cancel a delete. The action also fails if the current operation doesn't match `execution_id` " +
 			"or changes before the request arrives. A platform refusal fails the action unless it confirms " +
 			"there's nothing left to cancel. It never cancels an operation it didn't " +
-			"read or wasn't asked about. Run it again to cancel that one.",
+			"read or wasn't asked about. Pin `execution_id` to that operation before running it again.",
 		Attributes: map[string]schema.Attribute{
 			nameClusterID: schema.StringAttribute{
 				Required: true,
@@ -120,7 +124,7 @@ func (a *clusterCancelOperationAction) Schema(ctx context.Context, _ action.Sche
 			nameTimeouts: timeouts.Block(ctx),
 		},
 	}
-	documentActionSchema(&resp.Schema)
+	documentActionSchema(&resp.Schema, &resp.Diagnostics)
 }
 
 func (a *clusterCancelOperationAction) Configure(_ context.Context, req action.ConfigureRequest, resp *action.ConfigureResponse) {
@@ -168,8 +172,10 @@ func (a *clusterCancelOperationAction) ModifyPlan(ctx context.Context, req actio
 }
 
 const cancelledSettles = "A cancelled create or upgrade leaves the cluster `failed`, which the platform neither " +
-	"scales nor upgrades, and so does a scale it can't confirm it stopped before it changed the cluster. From " +
-	"API v1.3.1, a scale it stopped in time leaves the cluster `active` with its old node counts."
+	"scales nor upgrades. A scale also settles `failed` if the platform can't confirm an active outcome. From " +
+	"API v1.3.1, a scale stopped before any change leaves the cluster `active` with its old node counts. A " +
+	"partially joined scale-up removes the nodes that hadn't joined and leaves the cluster `active` at the size " +
+	"that had. The next plan reads the node counts the platform retained."
 
 func (a *clusterCancelOperationAction) Invoke(ctx context.Context, req action.InvokeRequest, resp *action.InvokeResponse) {
 	var data clusterCancelOperationModel
@@ -245,6 +251,17 @@ func (c cancelRun) cancel(ctx context.Context) {
 	}
 
 	c.say(ctx, "Cancelling operation %s.", now.execution)
+	// This explicit action targets an execution, independently of resource state.
+	ctx = withPermit(ctx, afterInitial(true, func(ctx context.Context) error {
+		again, err := readClusterNow(ctx, c.client, c.target, c.id)
+		if err != nil {
+			return err
+		}
+		if again.uid != now.uid || cancelStepFor(again, now.execution) != cancelSends {
+			return errMissingProof
+		}
+		return nil
+	}))
 	reply, resp, cause := cancelCluster(ctx, c.client, c.target, c.id, now.execution)
 	switch reply {
 	case clusterCancelUnanswered:
@@ -258,6 +275,10 @@ func (c cancelRun) cancel(ctx context.Context) {
 			"platform answered 404 and there's no operation left to cancel.", c.id))
 		return
 	}
+	c.reportCancelRefusal(ctx, now, reply, resp, cause)
+}
+
+func (c cancelRun) reportCancelRefusal(ctx context.Context, now clusterNow, reply clusterCancelReply, resp *http.Response, cause error) {
 	advice := c.refusalAdvice(now, resp)
 	if reply == clusterCancelConflict {
 		again, readErr := readClusterNow(ctx, c.client, c.target, c.id)
@@ -281,7 +302,8 @@ func (c cancelRun) cancel(ctx context.Context) {
 			advice = fmt.Sprintf("The cancel named `%s`, and cluster `%s` began another operation, `%s`, before "+
 				"it arrived. The platform cancels only the operation a request names, and this action cancels "+
 				"only the one it read, so `%s` is still running. Nothing was cancelled. To cancel `%s` too, "+
-				"invoke the action again.", now.execution, c.id, again.execution, again.execution, again.execution)
+				"explicitly set `execution_id = %q` before invoking the action again.",
+				now.execution, c.id, again.execution, again.execution, again.execution, again.execution)
 		}
 	}
 	addAdvisedError(c.diags, msgCancelOperationFailed, advice, cause)
@@ -312,8 +334,10 @@ func (c cancelRun) refusalAdvice(now clusterNow, resp *http.Response) string {
 func (c cancelRun) mayHaveLanded(now clusterNow) string {
 	return fmt.Sprintf("The cluster was `%s`, running `%s`. The cancel may have landed before the request "+
 		"failed. Read the cluster before invoking the action again: `operation.status` `cancelled` means it "+
-		"did, whether the cluster reads `failed` or, after a scale, `active`. Invoking again is safe either way, since an operation already cancelled "+
-		"ends in a warning, not another cancel.", now.state, now.execution)
+		"did, whether the cluster reads `failed` or, after a scale, `active`. Before invoking again, set "+
+		"`execution_id = %q` to retry only the original operation. An unpinned retry can cancel a newer "+
+		"operation. Retrying that pinned operation when it's already cancelled ends in a warning, not another cancel.",
+		now.state, now.execution, now.execution)
 }
 
 func (c cancelRun) decide(ctx context.Context, now clusterNow, want string) bool {
@@ -333,7 +357,7 @@ func (c cancelRun) decide(ctx context.Context, now clusterNow, want string) bool
 	case cancelOtherOperation:
 		c.fail(fmt.Sprintf("Cluster `%s` is `%s`, running operation `%s`, and this action was asked to cancel "+
 			"`%s`. It cancels only the operation it's asked about, so `%s` is still running. Nothing was "+
-			"cancelled. To cancel `%s`, set `execution_id` to it, or leave `execution_id` out.",
+			"cancelled. To cancel `%s`, set `execution_id` to it explicitly.",
 			c.id, now.state, now.execution, want, now.execution, now.execution))
 	case cancelNoExecution:
 		c.fail(fmt.Sprintf("Cluster `%s` is `%s`, and the platform cancels an operation only by the id in the "+

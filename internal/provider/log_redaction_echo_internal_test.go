@@ -35,8 +35,8 @@ func TestAPlanTimeReadLogsNoEchoedSecret(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	r := &clusterResource{meta: &Meta{Client: client, Region: "test", Project: "test",
-		Wait: waitConfig{Timeout: time.Second, Interval: time.Microsecond}}}
+	r := withMeta(&clusterResource{}, &Meta{Client: client, Region: "test", Project: "test",
+		Wait: waitConfig{Timeout: time.Second, Interval: time.Microsecond}})
 	st := testClusterState(t, "c1", "/v1/regions/test/compute/cluster-types/t")
 	var out bytes.Buffer
 	ctx := tflogtest.RootLogger(context.Background(), &out)

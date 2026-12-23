@@ -21,6 +21,7 @@ state:
     capacity_gib = 1024
     consumer_status = {}
     consumers = {}
+    create_token = null
     description = null
     display_name = "fresh"
     etag = "rev-2"
@@ -37,6 +38,7 @@ state:
     export_locations[1].protocol = "nfs"
     export_locations[1].server = "10.97.0.20"
     id = "lc-file-store-create-and-resume-fresh"
+    on_create_timeout = null
     preferred_export_location.options = "vers=4.1,hard"
     preferred_export_location.path = "/exports/lc-file-store-create-and-resume-fresh"
     preferred_export_location.protocol = "nfs"
@@ -49,6 +51,8 @@ state:
     timeouts.create = "2m"
     timeouts.delete = null
     timeouts.update = null
+    uid = "<uid-1>"
+    private ownership_digests = {"Token":"","Receipt":""}
     private uid = "<uid-1>"
     identity {"id":"lc-file-store-create-and-resume-fresh","project":"demo","region":"us-texas-1"}
 
@@ -87,32 +91,37 @@ output:
     |
     | Nothing was cancelled or deleted. The file store is in state, and Terraform marks it tainted because its create returned this error.
     |
-    | Next, to wait for this same file store, replacing <address> with this resource's address, such as k0rdent_file_store.example:
+    | To keep this same file store and wait if its create is unfinished, run these commands, replacing <address> with this resource's address, such as k0rdent_file_store.example:
     |
     |     terraform untaint <address>
     |     terraform apply
     |
-    | Don't run `terraform apply` first: Terraform would plan to destroy the file store, cancelling what the platform has built so far, and create it again. If a create routinely takes this long, raise `create` in the resource's `timeouts` block before applying.
+    | Don't run `terraform apply` first. Terraform plans to replace a tainted resource. Replacement can destroy the held object. A destroy-first plan attempts deletion first. A create-before-destroy plan can claim the existing object when supported, or refuse the create before deletion. If a create routinely takes this long, raise `create` in the resource's `timeouts` block before applying.
 state:
   k0rdent_file_store.test status="tainted"
     allow_replace = null
     capacity_gib = 1024
     consumer_status = null
     consumers = {}
+    create_token = null
     description = null
     display_name = "fake-creates-slowly"
     etag = null
     export_locations = null
     id = "lc-file-store-create-and-resume"
+    on_create_timeout = null
     preferred_export_location = null
     project = "demo"
     region = "us-texas-1"
     self_link = null
     share_type = "general"
-    state = null
+    state = "creating"
     timeouts.create = "1s"
     timeouts.delete = null
     timeouts.update = null
+    uid = "<uid-2>"
+    private create_unsettled = true
+    private ownership_digests = {"Token":"","Receipt":""}
     private uid = "<uid-2>"
     identity {"id":"lc-file-store-create-and-resume","project":"demo","region":"us-texas-1"}
 
@@ -126,20 +135,25 @@ state:
     capacity_gib = 1024
     consumer_status = null
     consumers = {}
+    create_token = null
     description = null
     display_name = "fake-creates-slowly"
     etag = null
     export_locations = null
     id = "lc-file-store-create-and-resume"
+    on_create_timeout = null
     preferred_export_location = null
     project = "demo"
     region = "us-texas-1"
     self_link = null
     share_type = "general"
-    state = null
+    state = "creating"
     timeouts.create = "1s"
     timeouts.delete = null
     timeouts.update = null
+    uid = "<uid-2>"
+    private create_unsettled = true
+    private ownership_digests = {"Token":"","Receipt":""}
     private uid = "<uid-2>"
     identity {"id":"lc-file-store-create-and-resume","project":"demo","region":"us-texas-1"}
 
@@ -153,27 +167,32 @@ output:
   Plan: 0 to add, 1 to change, 0 to destroy.
 plan:
   k0rdent_file_store.test [update]  replace=null
-    unknown: preferred_export_location state
+    unknown: consumer_status etag export_locations preferred_export_location state
 state:
   k0rdent_file_store.test status=""
     allow_replace = null
     capacity_gib = 1024
     consumer_status = null
     consumers = {}
+    create_token = null
     description = null
     display_name = "fake-creates-slowly"
     etag = null
     export_locations = null
     id = "lc-file-store-create-and-resume"
+    on_create_timeout = null
     preferred_export_location = null
     project = "demo"
     region = "us-texas-1"
     self_link = null
     share_type = "general"
-    state = null
+    state = "creating"
     timeouts.create = "1s"
     timeouts.delete = null
     timeouts.update = null
+    uid = "<uid-2>"
+    private create_unsettled = true
+    private ownership_digests = {"Token":"","Receipt":""}
     private uid = "<uid-2>"
     identity {"id":"lc-file-store-create-and-resume","project":"demo","region":"us-texas-1"}
 
@@ -194,11 +213,13 @@ state:
     capacity_gib = 1024
     consumer_status = {}
     consumers = {}
+    create_token = null
     description = null
     display_name = "fake-creates-slowly"
     etag = "rev-1"
     export_locations = []
     id = "lc-file-store-create-and-resume"
+    on_create_timeout = null
     preferred_export_location = null
     project = "demo"
     region = "us-texas-1"
@@ -208,6 +229,9 @@ state:
     timeouts.create = "1s"
     timeouts.delete = null
     timeouts.update = null
+    uid = "<uid-2>"
+    private create_unsettled = true
+    private ownership_digests = {"Token":"","Receipt":""}
     private uid = "<uid-2>"
     identity {"id":"lc-file-store-create-and-resume","project":"demo","region":"us-texas-1"}
 
@@ -222,18 +246,20 @@ output:
   Plan: 0 to add, 1 to change, 0 to destroy.
 plan:
   k0rdent_file_store.test [update]  replace=null
-    unknown: consumer_status export_locations preferred_export_location state
+    unknown: consumer_status etag export_locations preferred_export_location state
 state:
   k0rdent_file_store.test status=""
     allow_replace = null
     capacity_gib = 1024
     consumer_status = {}
     consumers = {}
+    create_token = null
     description = null
     display_name = "fake-creates-slowly"
     etag = "rev-1"
     export_locations = []
     id = "lc-file-store-create-and-resume"
+    on_create_timeout = null
     preferred_export_location = null
     project = "demo"
     region = "us-texas-1"
@@ -243,6 +269,9 @@ state:
     timeouts.create = "1s"
     timeouts.delete = null
     timeouts.update = null
+    uid = "<uid-2>"
+    private create_unsettled = true
+    private ownership_digests = {"Token":"","Receipt":""}
     private uid = "<uid-2>"
     identity {"id":"lc-file-store-create-and-resume","project":"demo","region":"us-texas-1"}
 
@@ -260,9 +289,10 @@ state:
     capacity_gib = 1024
     consumer_status = {}
     consumers = {}
+    create_token = null
     description = null
     display_name = "fake-creates-slowly"
-    etag = "rev-1"
+    etag = "rev-2"
     export_locations[0].admin_only = null
     export_locations[0].options = "vers=4.1,hard"
     export_locations[0].path = "/exports/lc-file-store-create-and-resume"
@@ -276,6 +306,7 @@ state:
     export_locations[1].protocol = "nfs"
     export_locations[1].server = "10.97.0.20"
     id = "lc-file-store-create-and-resume"
+    on_create_timeout = null
     preferred_export_location.options = "vers=4.1,hard"
     preferred_export_location.path = "/exports/lc-file-store-create-and-resume"
     preferred_export_location.protocol = "nfs"
@@ -288,6 +319,8 @@ state:
     timeouts.create = "2m"
     timeouts.delete = null
     timeouts.update = null
+    uid = "<uid-2>"
+    private ownership_digests = {"Token":"","Receipt":""}
     private uid = "<uid-2>"
     identity {"id":"lc-file-store-create-and-resume","project":"demo","region":"us-texas-1"}
 
@@ -296,7 +329,6 @@ exit 0
 requests:
   GET /v1/regions/us-texas-1/projects/demo/storage/file-stores/lc-file-store-create-and-resume -> 200
 output:
-  resource_drift k0rdent_file_store.test update
   Plan: 0 to add, 0 to change, 0 to destroy.
 plan:
   k0rdent_file_store.test [no-op]  replace=null
@@ -307,9 +339,10 @@ state:
     capacity_gib = 1024
     consumer_status = {}
     consumers = {}
+    create_token = null
     description = null
     display_name = "fake-creates-slowly"
-    etag = "rev-1"
+    etag = "rev-2"
     export_locations[0].admin_only = null
     export_locations[0].options = "vers=4.1,hard"
     export_locations[0].path = "/exports/lc-file-store-create-and-resume"
@@ -323,6 +356,7 @@ state:
     export_locations[1].protocol = "nfs"
     export_locations[1].server = "10.97.0.20"
     id = "lc-file-store-create-and-resume"
+    on_create_timeout = null
     preferred_export_location.options = "vers=4.1,hard"
     preferred_export_location.path = "/exports/lc-file-store-create-and-resume"
     preferred_export_location.protocol = "nfs"
@@ -335,6 +369,8 @@ state:
     timeouts.create = "2m"
     timeouts.delete = null
     timeouts.update = null
+    uid = "<uid-2>"
+    private ownership_digests = {"Token":"","Receipt":""}
     private uid = "<uid-2>"
     identity {"id":"lc-file-store-create-and-resume","project":"demo","region":"us-texas-1"}
 

@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"maps"
 	"net/http"
@@ -15,6 +16,8 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/diag"
 	"github.com/hashicorp/terraform-plugin-framework/providerserver"
 	"github.com/hashicorp/terraform-plugin-go/tfprotov6"
+
+	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent/cluster"
 )
 
 const (
@@ -126,7 +129,11 @@ func (a *deleteUIDAPI) serveRead(w http.ResponseWriter, _ *http.Request) {
 		writeTestError(a.t, w, http.StatusNotFound, "not found")
 		return
 	}
-	writeJSON(w, deleteObjectBody(view))
+	body := deleteObjectBody(view)
+	if a.c.suffix == vpcSecurityGroupsResourceSuffix {
+		body["securityGroups"] = []string{"held-group"}
+	}
+	writeJSON(w, body)
 }
 
 func (a *deleteUIDAPI) serveWrite(w http.ResponseWriter, _ *http.Request) {
@@ -158,6 +165,7 @@ func (a *deleteUIDAPI) serveList(w http.ResponseWriter, _ *http.Request) {
 	for _, key := range []string{"clusters", "instanceGroups", "vpcs", "networks", "securityGroups", "fileStores"} {
 		body[key] = items
 	}
+	body["totalCount"] = len(items)
 	writeJSON(w, body)
 }
 
@@ -622,10 +630,37 @@ func TestADestroyReports429WhenConfirmationIsCancelled(t *testing.T) {
 			path: "/widget", status: http.StatusTooManyRequests, err: context.Canceled}
 	}
 	var diags diag.Diagnostics
-	got := k.startDelete(ctx, quickWait, "/widget", apiCall("delete the widget"), send, target, &diags)
+	got := k.runDelete(quickWait, apiCall("delete the widget"), target, &diags).start(ctx, deleteRequest{path: "/widget", send: send})
 	text := diagText(diags)
 	if got != deleteFailed || !strings.Contains(text, "429 Too Many Requests") || !strings.Contains(text, "before running it") {
 		t.Errorf("known 429 refusal was replaced by generic cancellation: result=%d\n%s", got, text)
+	}
+}
+
+func TestADestroyStoppedAfterA429KeepsEarlierGatewayUncertainty(t *testing.T) {
+	for _, c := range deleteUIDCases() {
+		if c.write != http.MethodDelete {
+			continue
+		}
+		t.Run(c.name, func(t *testing.T) {
+			read := func(writes, _ int) deleteView {
+				if writes < 2 {
+					return deleteView{uid: heldDeleteUID, state: "active"}
+				}
+				return deleteView{fails: true}
+			}
+			answer := func(write int) int {
+				if write == 1 {
+					return http.StatusGatewayTimeout
+				}
+				return http.StatusTooManyRequests
+			}
+			run := c.destroy(t, read, answer)
+			run.checkKeptSaying(t, 2, "cannot say whether anything was deleted", "the read failed")
+			if strings.Contains(strings.Join(diagnosticErrors(run.resp.Diagnostics), "\n"), "so nothing was deleted") {
+				t.Error("the final 429 erased the earlier 504's uncertainty")
+			}
+		})
 	}
 }
 
@@ -635,7 +670,7 @@ func TestADestroyOfAnObjectWithoutAUIDSaysHowToGoOn(t *testing.T) {
 			noneRead := func(int, int) deleteView { return deleteView{uid: noUID, state: "active"} }
 			run := c.destroy(t, noneRead, always(http.StatusAccepted))
 			errs := strings.Join(diagnosticErrors(run.resp.Diagnostics), "\n")
-			want := []string{"came back without a uid", "terraform state rm"}
+			want := []string{"came back without a uid", "terraform state rm", "Next: run `terraform destroy` again"}
 			if c.write != http.MethodDelete {
 				want = append(want, "before returning it to its default security group")
 			}
@@ -689,6 +724,50 @@ func swappedAfterFirstRead(_, reads int) deleteView {
 		return deleteView{uid: heldDeleteUID, state: "active"}
 	}
 	return deleteView{uid: otherDeleteUID, state: "active"}
+}
+
+func TestAClusterDestroyChecksTheUIDImmediatelyBeforeDelete(t *testing.T) {
+	c := deleteUIDCase{
+		suffix:   clusterResourceSuffix,
+		path:     "/v1/regions/us-texas-1/projects/demo/compute/clusters/object",
+		write:    http.MethodDelete,
+		identity: map[string]string{"id": "object"},
+	}
+	run := c.destroy(t, func(writes, reads int) deleteView {
+		if writes != 0 {
+			return goneView
+		}
+		return swappedAfterFirstRead(writes, reads)
+	}, always(http.StatusAccepted))
+	run.checkLeftForAnother(t, 0)
+}
+
+func TestVerifyLiveChecksTheClusterUIDBeforeWriting(t *testing.T) {
+	// The normal cluster reader rejects a replacement before verifyLive sees it.
+	check := func(uid string) (bool, error) {
+		pin := &objectPin{id: "object", uid: heldDeleteUID}
+		read := func(context.Context) (*cluster.Observation, *http.Response, []byte, error) {
+			raw := fmt.Appendf(nil, `{"id":"object","uid":%q,"state":"active"}`, uid)
+			var c cluster.Observation
+			err := json.Unmarshal(raw, &c)
+			return &c, &http.Response{StatusCode: http.StatusOK}, raw, err
+		}
+		allowed := false
+		err := verifyLive(t.Context(), pin, read, func(cluster.Observation) error {
+			allowed = true
+			return nil
+		})
+		return allowed, err
+	}
+
+	if allowed, err := check(heldDeleteUID); err != nil || !allowed {
+		t.Errorf("matching UID: allowed=%t err=%v, want permission to write", allowed, err)
+	}
+	allowed, err := check(otherDeleteUID)
+	var mismatch pinUIDError
+	if !errors.As(err, &mismatch) || allowed {
+		t.Errorf("changed UID: allowed=%t err=%v, want pinUIDError without permission to write", allowed, err)
+	}
 }
 
 func TestAProjectDestroyChecksTheUIDAfterItsHoldingsCheck(t *testing.T) {

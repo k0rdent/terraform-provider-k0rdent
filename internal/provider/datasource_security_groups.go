@@ -29,15 +29,19 @@ const (
 	vpcPeeringsDataSourceSuffix             = "vpc_peerings"
 )
 
-func newSecurityGroupsDataSource() datasource.DataSource { return &securityGroupsDataSource{} }
-func newEffectiveSecurityGroupsDataSource() datasource.DataSource {
-	return &effectiveSecurityGroupsDataSource{}
+func newSecurityGroupsDataSource() datasource.DataSource {
+	return &securityGroupsDataSource{dataSourceBase: dataSourceBase{suffix: securityGroupsDataSourceSuffix}}
 }
-func newVPCPeeringsDataSource() datasource.DataSource { return &vpcPeeringsDataSource{} }
+func newEffectiveSecurityGroupsDataSource() datasource.DataSource {
+	return &effectiveSecurityGroupsDataSource{dataSourceBase: dataSourceBase{suffix: effectiveSecurityGroupsDataSourceSuffix}}
+}
+func newVPCPeeringsDataSource() datasource.DataSource {
+	return &vpcPeeringsDataSource{dataSourceBase: dataSourceBase{suffix: vpcPeeringsDataSourceSuffix}}
+}
 
-type securityGroupsDataSource struct{ meta *Meta }
-type effectiveSecurityGroupsDataSource struct{ meta *Meta }
-type vpcPeeringsDataSource struct{ meta *Meta }
+type securityGroupsDataSource struct{ dataSourceBase }
+type effectiveSecurityGroupsDataSource struct{ dataSourceBase }
+type vpcPeeringsDataSource struct{ dataSourceBase }
 
 type securityGroupReadFields struct {
 	RuleCount types.Int64  `tfsdk:"rule_count"`
@@ -111,10 +115,6 @@ type vpcPeeringsModel struct {
 	Peerings         []peeringSummaryModel `tfsdk:"peerings"`
 }
 
-func (d *securityGroupsDataSource) Metadata(_ context.Context, _ datasource.MetadataRequest, resp *datasource.MetadataResponse) {
-	resp.TypeName = ResourceName(securityGroupsDataSourceSuffix)
-}
-
 func (d *securityGroupsDataSource) Schema(_ context.Context, _ datasource.SchemaRequest, resp *datasource.SchemaResponse) {
 	resp.Schema = schema.Schema{
 		MarkdownDescription: "Every security group in a project, including the platform-owned " +
@@ -124,51 +124,34 @@ func (d *securityGroupsDataSource) Schema(_ context.Context, _ datasource.Schema
 		Attributes: map[string]schema.Attribute{
 			nameRegion:  dataSourceRegionAttribute(),
 			nameProject: dataSourceProjectAttribute(),
-			"only_tenant_owned": schema.BoolAttribute{
-				Optional: true,
-				MarkdownDescription: "Return only the groups with no `owner_kind`, which are the " +
-					"ones a `" + ResourceName(securityGroupResourceSuffix) + "` can manage. " +
-					"Filtered in the provider: the list operation takes no filter for it.",
-			},
+			"only_tenant_owned": optionalDataSourceBool("Return only the groups with no `owner_kind`, which are the " +
+				"ones a `" + ResourceName(securityGroupResourceSuffix) + "` can manage. " +
+				"Filtered in the provider: the list operation takes no filter for it."),
 			"tags":               tagsFilterAttribute("groups"),
 			nameDisplayNameRegex: displayNameRegexAttribute("groups"),
 			nameState:            stateFilterAttribute("groups", nameState, securityGroupStatesFilter, true),
-			nameSecurityGroups: schema.ListNestedAttribute{
-				Computed: true,
-				MarkdownDescription: "The groups, sorted by `id`, which is the group's name and never changes. The order survives an " +
-					"upstream reorder. Inserting a group shifts every later index. Drive dependent resources with " +
-					"`for_each`. An index such as `security_groups[0]` can point at another group later.",
-				NestedObject: schema.NestedAttributeObject{
-					Attributes: map[string]schema.Attribute{
-						"id":            schema.StringAttribute{Computed: true, MarkdownDescription: "The group's name."},
-						nameDisplayName: readDisplayNameAttribute(),
-						"tags":          listedTagsAttribute(),
-						nameRuleCount:   schema.Int64Attribute{Computed: true, MarkdownDescription: "Rules in the group, ingress plus egress."},
-						nameOwnerKind:   schema.StringAttribute{Computed: true, MarkdownDescription: "`vpc` on a platform-owned default group, null on a tenant's own."},
-						nameState:       readStateAttribute(),
-						nameSelfLink:    readSelfLinkAttribute(),
-					},
-				},
-			},
-			"ids": schema.ListAttribute{
-				Computed:    true,
-				ElementType: types.StringType,
-				MarkdownDescription: "Just the ids, for `for_each` and `contains`. Sorted by " +
-					"`id`, the same positions as `security_groups`.",
-			},
+			nameSecurityGroups: computedObjectList("The groups, sorted by `id`, which is the group's name and never changes. The order survives an "+
+				"upstream reorder. Inserting a group shifts every later index. Drive dependent resources with "+
+				"`for_each`. An index such as `security_groups[0]` can point at another group later.",
+				map[string]schema.Attribute{
+					"id":            computedString("The group's name."),
+					nameDisplayName: readDisplayNameAttribute(),
+					"tags":          listedTagsAttribute(),
+					nameRuleCount:   computedInt64("Rules in the group, ingress plus egress."),
+					nameOwnerKind:   computedString("`vpc` on a platform-owned default group, null on a tenant's own."),
+					nameState:       readStateAttribute(),
+					nameSelfLink:    readSelfLinkAttribute(),
+				}),
+			"ids": computedStringList("Just the ids, for `for_each` and `contains`. Sorted by " +
+				"`id`, the same positions as `security_groups`."),
 		},
 	}
-	documentDataSourceSchema(&resp.Schema)
-}
-
-func (d *securityGroupsDataSource) Configure(_ context.Context, req datasource.ConfigureRequest, resp *datasource.ConfigureResponse) {
-	d.meta = configureMeta(req.ProviderData, &resp.Diagnostics)
+	documentDataSourceSchema(&resp.Schema, &resp.Diagnostics)
 }
 
 func (d *securityGroupsDataSource) Read(ctx context.Context, req datasource.ReadRequest, resp *datasource.ReadResponse) {
 	var data securityGroupsModel
-	resp.Diagnostics.Append(req.Config.Get(ctx, &data)...)
-	if resp.Diagnostics.HasError() {
+	if !getDataSourceConfig(ctx, req.Config, &data, &resp.Diagnostics) {
 		return
 	}
 	target, ok := resolveScope(d.meta, data.Region, data.Project, &resp.Diagnostics)
@@ -218,19 +201,16 @@ func (d *securityGroupsDataSource) Read(ctx context.Context, req datasource.Read
 	resp.Diagnostics.Append(resp.State.Set(ctx, &data)...)
 }
 
-func (d *effectiveSecurityGroupsDataSource) Metadata(_ context.Context, _ datasource.MetadataRequest, resp *datasource.MetadataResponse) {
-	resp.TypeName = ResourceName(effectiveSecurityGroupsDataSourceSuffix)
-}
-
 func (d *effectiveSecurityGroupsDataSource) Schema(_ context.Context, _ datasource.SchemaRequest, resp *datasource.SchemaResponse) {
 	resp.Schema = schema.Schema{
-		MarkdownDescription: "The security groups that actually filter one object's interfaces, merged and in the order the " +
-			"fabric applies them.\n\nA `cluster` or `instance_group` read returns the merged set: the " +
-			"object's own binding plus the floor of every VPC created with it. A `vpc` read returns only " +
-			"that VPC's own binding, because the owner's groups filter traffic there too and are read from " +
-			"the owner.\n\nAn empty list for a VPC means nothing filters interfaces in it. An empty result is " +
-			"valid. Fabrics without security group support always return empty, because they can't enforce " +
-			"either binding.",
+		MarkdownDescription: "The desired security group configuration for one object's interfaces, merged and in the order " +
+			"the fabric is asked to apply it. The response describes desired configuration and doesn't prove current " +
+			"enforcement.\n\nA `cluster` or `instance_group` read returns the merged desired set: the object's own " +
+			"binding plus the floor of every VPC created with it. A `vpc` read returns a single block with that VPC's " +
+			"direct VPC binding only. Read the owner for inherited groups, which can also filter traffic on interfaces " +
+			"inside it.\n\nFor a `vpc` read, an empty list means no direct VPC binding. Cluster and instance_group " +
+			"results can include inherited owner groups. The response doesn't report current enforcement, and an " +
+			"empty result is valid.",
 		Attributes: map[string]schema.Attribute{
 			nameRegion:  dataSourceRegionAttribute(),
 			nameProject: dataSourceProjectAttribute(),
@@ -245,47 +225,28 @@ func (d *effectiveSecurityGroupsDataSource) Schema(_ context.Context, _ datasour
 				MarkdownDescription: "Id of the object to report on.",
 				Validators:          idValidators(),
 			},
-			"vpcs": schema.ListNestedAttribute{
-				Computed:            true,
-				MarkdownDescription: "One block per VPC the object's interfaces sit in, sorted by `id`.",
-				NestedObject: schema.NestedAttributeObject{
-					Attributes: map[string]schema.Attribute{
-						"id": schema.StringAttribute{Computed: true, MarkdownDescription: "The VPC's id."},
-						nameSecurityGroups: schema.ListNestedAttribute{
-							Computed: true,
-							MarkdownDescription: "The groups reaching interfaces in this VPC, " +
-								"owner-bound first and then the VPC's own, deduplicated. Order is " +
-								"precedence, so this is the one list here the provider does not " +
-								"sort: an earlier group wins over a later one.",
-							NestedObject: schema.NestedAttributeObject{
-								Attributes: map[string]schema.Attribute{
-									"id": schema.StringAttribute{Computed: true, MarkdownDescription: "The group's id."},
-									"source": schema.StringAttribute{
-										Computed: true,
-										MarkdownDescription: "What bound it: `cluster`, `instance_group` or `vpc`. " +
-											"This is how you tell a group you attached to the VPC from one the owner carries.",
-									},
-									"source_id":   schema.StringAttribute{Computed: true, MarkdownDescription: "Id of the object that bound it."},
-									nameRuleCount: schema.Int64Attribute{Computed: true, MarkdownDescription: "Rules in the group."},
-								},
-							},
-						},
-					},
-				},
-			},
+			"vpcs": computedObjectList("One block per VPC the object's interfaces sit in, sorted by `id`.", map[string]schema.Attribute{
+				"id": computedString("The VPC's id."),
+				nameSecurityGroups: computedObjectList("The desired groups for interfaces in this VPC, "+
+					"owner-bound first and then the VPC's own, deduplicated. Order is "+
+					"precedence, so this is the one list here the provider does not "+
+					"sort: an earlier group wins over a later one.",
+					map[string]schema.Attribute{
+						"id": computedString("The group's id."),
+						"source": computedString("What bound it: `cluster`, `instance_group` or `vpc`. " +
+							"This is how you tell a group you attached to the VPC from one the owner carries."),
+						"source_id":   computedString("Id of the object that bound it."),
+						nameRuleCount: computedInt64("Rules in the group."),
+					}),
+			}),
 		},
 	}
-	documentDataSourceSchema(&resp.Schema)
-}
-
-func (d *effectiveSecurityGroupsDataSource) Configure(_ context.Context, req datasource.ConfigureRequest, resp *datasource.ConfigureResponse) {
-	d.meta = configureMeta(req.ProviderData, &resp.Diagnostics)
+	documentDataSourceSchema(&resp.Schema, &resp.Diagnostics)
 }
 
 func (d *effectiveSecurityGroupsDataSource) Read(ctx context.Context, req datasource.ReadRequest, resp *datasource.ReadResponse) {
 	var data effectiveSecurityGroupsModel
-	resp.Diagnostics.Append(req.Config.Get(ctx, &data)...)
-	if resp.Diagnostics.HasError() {
+	if !getDataSourceConfig(ctx, req.Config, &data, &resp.Diagnostics) {
 		return
 	}
 	target, ok := resolveScope(d.meta, data.Region, data.Project, &resp.Diagnostics)
@@ -330,58 +291,37 @@ func (d *effectiveSecurityGroupsDataSource) Read(ctx context.Context, req dataso
 	resp.Diagnostics.Append(resp.State.Set(ctx, &data)...)
 }
 
-func (d *vpcPeeringsDataSource) Metadata(_ context.Context, _ datasource.MetadataRequest, resp *datasource.MetadataResponse) {
-	resp.TypeName = ResourceName(vpcPeeringsDataSourceSuffix)
-}
-
 func (d *vpcPeeringsDataSource) Schema(_ context.Context, _ datasource.SchemaRequest, resp *datasource.SchemaResponse) {
 	resp.Schema = schema.Schema{
 		MarkdownDescription: "Every peering declared under one VPC.\n\n**Only the ones this project created.** The remote " +
 			"project's peering does not appear in this list, even when it points to your VPC. The list " +
 			"can't confirm whether both sides exist.",
 		Attributes: map[string]schema.Attribute{
-			nameRegion:  dataSourceRegionAttribute(),
-			nameProject: dataSourceProjectAttribute(),
-			"vpc": schema.StringAttribute{
-				Required:            true,
-				MarkdownDescription: "Id of the local VPC whose peerings to read.",
-				Validators:          []validator.String{urlSafeIdentifier},
-			},
+			nameRegion:           dataSourceRegionAttribute(),
+			nameProject:          dataSourceProjectAttribute(),
+			"vpc":                requiredDataSourceID("Id of the local VPC whose peerings to read."),
 			"tags":               tagsFilterAttribute("peerings"),
 			nameDisplayNameRegex: displayNameRegexAttribute("peerings"),
 			nameState:            stateFilterAttribute("peerings", nameState, peeringStatesFilter, false),
-			"peerings": schema.ListNestedAttribute{
-				Computed: true,
-				MarkdownDescription: "The peerings, sorted by `id`, then `remote_vpc`. Stable " +
-					"under a reorder upstream but not under an insertion, so reach a peering " +
-					"with `for_each` rather than `peerings[0]`.",
-				NestedObject: schema.NestedAttributeObject{
-					Attributes: map[string]schema.Attribute{
-						"id":            schema.StringAttribute{Computed: true, MarkdownDescription: "The peering's name."},
-						nameDisplayName: readDisplayNameAttribute(),
-						"tags":          listedTagsAttribute(),
-						nameRemoteVPC:   schema.StringAttribute{Computed: true, MarkdownDescription: "Reference to the counterpart VPC."},
-						nameState: schema.StringAttribute{
-							Computed:            true,
-							MarkdownDescription: "State of this side only. `active` does not mean traffic flows.",
-						},
-						nameSelfLink: readSelfLinkAttribute(),
-					},
-				},
-			},
+			"peerings": computedObjectList("The peerings, sorted by `id`, then `remote_vpc`. Stable "+
+				"under a reorder upstream but not under an insertion, so reach a peering "+
+				"with `for_each` rather than `peerings[0]`.",
+				map[string]schema.Attribute{
+					"id":            computedString("The peering's name."),
+					nameDisplayName: readDisplayNameAttribute(),
+					"tags":          listedTagsAttribute(),
+					nameRemoteVPC:   computedString("Reference to the counterpart VPC."),
+					nameState:       computedString("State of this side only. `active` does not mean traffic flows."),
+					nameSelfLink:    readSelfLinkAttribute(),
+				}),
 		},
 	}
-	documentDataSourceSchema(&resp.Schema)
-}
-
-func (d *vpcPeeringsDataSource) Configure(_ context.Context, req datasource.ConfigureRequest, resp *datasource.ConfigureResponse) {
-	d.meta = configureMeta(req.ProviderData, &resp.Diagnostics)
+	documentDataSourceSchema(&resp.Schema, &resp.Diagnostics)
 }
 
 func (d *vpcPeeringsDataSource) Read(ctx context.Context, req datasource.ReadRequest, resp *datasource.ReadResponse) {
 	var data vpcPeeringsModel
-	resp.Diagnostics.Append(req.Config.Get(ctx, &data)...)
-	if resp.Diagnostics.HasError() {
+	if !getDataSourceConfig(ctx, req.Config, &data, &resp.Diagnostics) {
 		return
 	}
 	target, ok := resolveScope(d.meta, data.Region, data.Project, &resp.Diagnostics)

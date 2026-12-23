@@ -40,9 +40,9 @@ func readProjects(ctx context.Context, meta *Meta, params k0rdent.ListProjectsPa
 }
 
 // The project and organization APIs can answer one row per request. Allow
-// enough pages for that case and keep the same row budget for larger pages.
+// enough pages for that case and one probe for the end of the catalog.
 func projectCatalogPager() pager {
-	return pager{size: OffsetPageLimit, maxPages: maxCatalogRows, maxRows: maxCatalogRows}
+	return pager{size: OffsetPageLimit, maxPages: maxCatalogRows + 1, maxRows: maxCatalogRows}
 }
 
 func projectKey(p k0rdent.Project) string { return deref(p.OrganizationId) + "/" + deref(p.Id) }

@@ -15,7 +15,7 @@ import (
 func readAccounts(t *testing.T, routes map[string]http.HandlerFunc, set map[string]tftypes.Value) ([]serviceAccountView, datasource.ReadResponse) {
 	t.Helper()
 	api := listAPI(t, routes)
-	resp := readTestDataSource(t, &serviceAccountsDataSource{meta: testClusterMeta(t, api.URL, time.Minute)}, set)
+	resp := readTestDataSource(t, &serviceAccountsDataSource{dataSourceBase: dataSourceBase{meta: testClusterMeta(t, api.URL, time.Minute)}}, set)
 	var got serviceAccountsModel
 	resp.Diagnostics.Append(resp.State.Get(context.Background(), &got)...)
 	var views []serviceAccountView
@@ -28,7 +28,7 @@ func readAccounts(t *testing.T, routes map[string]http.HandlerFunc, set map[stri
 func readCredentials(t *testing.T, routes map[string]http.HandlerFunc, set map[string]tftypes.Value) ([]serviceAccountCredentialView, datasource.ReadResponse) {
 	t.Helper()
 	api := listAPI(t, routes)
-	resp := readTestDataSource(t, &serviceAccountCredentialsDataSource{meta: testClusterMeta(t, api.URL, time.Minute)}, set)
+	resp := readTestDataSource(t, &serviceAccountCredentialsDataSource{dataSourceBase: dataSourceBase{meta: testClusterMeta(t, api.URL, time.Minute)}}, set)
 	var got serviceAccountCredentialsModel
 	resp.Diagnostics.Append(resp.State.Get(context.Background(), &got)...)
 	var views []serviceAccountCredentialView
@@ -44,6 +44,42 @@ func ids[T any](rows []T, id func(T) string) []string {
 		out[i] = id(r)
 	}
 	return out
+}
+
+func TestServiceAccountsOverviewDescribesDefaultScopes(t *testing.T) {
+	for name, ds := range map[string]datasource.DataSource{
+		"accounts":    &serviceAccountsDataSource{},
+		"credentials": &serviceAccountCredentialsDataSource{},
+	} {
+		t.Run(name, func(t *testing.T) {
+			checkServiceAccountOverview(t, name, ds)
+		})
+	}
+}
+
+func checkServiceAccountOverview(t *testing.T, name string, ds datasource.DataSource) {
+	var resp datasource.SchemaResponse
+	ds.Schema(context.Background(), datasource.SchemaRequest{}, &resp)
+	text := resp.Schema.MarkdownDescription
+	for _, want := range []string{"organization and project scopes", "explicit folder ID"} {
+		if !strings.Contains(text, want) {
+			t.Errorf("overview does not name %q:\n%s", want, text)
+		}
+	}
+	if name == "credentials" {
+		checkCredentialsOverview(t, text)
+	}
+}
+
+func checkCredentialsOverview(t *testing.T, text string) {
+	for _, want := range []string{"When discovering accounts", "A known `service_account_id`", "without scope discovery"} {
+		if !strings.Contains(text, want) {
+			t.Errorf("credentials overview does not name %q:\n%s", want, text)
+		}
+	}
+	if strings.Contains(text, "Folder accounts require") {
+		t.Errorf("credentials overview makes the folder requirement unconditional:\n%s", text)
+	}
 }
 
 func TestServiceAccountsSearchTheOrganizationAndEveryProject(t *testing.T) {
@@ -96,6 +132,24 @@ func TestServiceAccountsAtOneScope(t *testing.T) {
 	}
 	if len(views) != 1 || views[0].ID.ValueString() != "sa-demo" {
 		t.Errorf("found %v, want sa-demo alone", views)
+	}
+}
+
+func TestServiceAccountsAtAnExplicitFolder(t *testing.T) {
+	t.Parallel()
+	views, resp := readAccounts(t, map[string]http.HandlerFunc{
+		"GET " + orgPath + "/iam/service-accounts": func(w http.ResponseWriter, r *http.Request) {
+			if q := r.URL.Query(); q.Get("scope") != "folder" || q.Get("scopeId") != "f1" {
+				t.Errorf("service accounts listed at %s, want folder/f1", r.URL.RawQuery)
+			}
+			paged(t, "serviceAccounts", true, map[string]any{"id": "sa-folder", "displayName": "Folder"})(w, r)
+		},
+	}, map[string]tftypes.Value{"organization_id": str("o1"), "scope": str("folder"), "scope_id": str("f1")})
+	if resp.Diagnostics.HasError() {
+		t.Fatalf("read: %v", resp.Diagnostics.Errors())
+	}
+	if len(views) != 1 || views[0].ID.ValueString() != "sa-folder" {
+		t.Errorf("found %v, want sa-folder alone", views)
 	}
 }
 

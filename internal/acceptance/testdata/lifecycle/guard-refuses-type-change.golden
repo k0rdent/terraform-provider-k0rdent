@@ -6,6 +6,7 @@
 exit 0
 requests:
   GET /v1/regions/global/projects?offset=0&limit=500&search=demo -> 200
+  GET /v1/regions/us-texas-1/compute/cluster-types/gpu-training/versions/<uid-1> -> 200
   GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-guard -> 404
   (repeated)
   POST /v1/regions/us-texas-1/projects/demo/compute/clusters -> 201 {"clusterType":"/v1/regions/us-texas-1/compute/cluster-types/gpu-training/versions/<uid-1>","displayName":"guard","id":"lc-guard","nodePools":[{"id":"gpu-workers","nodeCount":2}],"storage":{"ceilingGiB":100},"tags":{"terraform-provider-k0rdent/create-token":"<token-1>"}}
@@ -26,15 +27,25 @@ state:
     adopt_only = null
     allow_replace = null
     api_endpoint = "https://lc-guard.us-texas-1.k8s.example.invalid:6443"
+    cluster_ca_certificate = null
     cluster_type = "/v1/regions/us-texas-1/compute/cluster-types/gpu-training/versions/<uid-1>"
     cluster_type_resolved = "/v1/regions/us-texas-1/compute/cluster-types/gpu-training/versions/<uid-1>"
+    create_receipt_digest = null
     create_token = null
     description = null
     display_name = "guard"
     id = "lc-guard"
     kubernetes_version = "v1.35.1+k0s.0"
     node_count = 3
+    node_pool.gpu-workers.labels.accelerator = "gpu"
+    node_pool.gpu-workers.labels.node.kubernetes.io/gpu = "true"
     node_pool.gpu-workers.node_count = 2
+    node_pool.gpu-workers.taints[0].effect = "NoExecute"
+    node_pool.gpu-workers.taints[0].key = "accelerator"
+    node_pool.gpu-workers.taints[0].value = null
+    node_pool.gpu-workers.taints[1].effect = "NoSchedule"
+    node_pool.gpu-workers.taints[1].key = "gpu"
+    node_pool.gpu-workers.taints[1].value = "reserved"
     on_create_timeout = null
     on_destroy_busy = null
     on_failed = null
@@ -52,6 +63,10 @@ state:
     uid = "<uid-2>"
     vpc = "vpc-lc-guard"
     private cluster_create = {"uid":"<uid-2>","tagDigest":"<digest-1>"}
+    private cluster_unmanaged_pool_counts = {"control-plane":1}
+    private cluster_version_intent = {"pin":"/v1/regions/us-texas-1/compute/cluster-types/gpu-training/versions/<uid-1>"}
+    private hosted_control_plane = true
+    private ownership_digests = {"Token":"<digest-1>","Receipt":""}
     private ssh_access_recorded = true
     private ssh_key_fingerprints = {}
     private uid = "<uid-2>"
@@ -76,21 +91,31 @@ output:
     | Through version 3, one upgrade per version, each waited out before the next. If a step fails, the apply stops there and state records the version the cluster reached.
 plan:
   k0rdent_kubernetes_cluster.test [update]  replace=null
-    unknown: cluster_type_resolved node_count
+    unknown: cluster_type_resolved node_count node_pool.gpu-workers.labels node_pool.gpu-workers.taints
 state:
   k0rdent_kubernetes_cluster.test status=""
     adopt_only = null
     allow_replace = null
     api_endpoint = "https://lc-guard.us-texas-1.k8s.example.invalid:6443"
+    cluster_ca_certificate = null
     cluster_type = "/v1/regions/us-texas-1/compute/cluster-types/gpu-training/versions/<uid-1>"
     cluster_type_resolved = "/v1/regions/us-texas-1/compute/cluster-types/gpu-training/versions/<uid-1>"
+    create_receipt_digest = null
     create_token = null
     description = null
     display_name = "guard"
     id = "lc-guard"
     kubernetes_version = "v1.35.1+k0s.0"
     node_count = 3
+    node_pool.gpu-workers.labels.accelerator = "gpu"
+    node_pool.gpu-workers.labels.node.kubernetes.io/gpu = "true"
     node_pool.gpu-workers.node_count = 2
+    node_pool.gpu-workers.taints[0].effect = "NoExecute"
+    node_pool.gpu-workers.taints[0].key = "accelerator"
+    node_pool.gpu-workers.taints[0].value = null
+    node_pool.gpu-workers.taints[1].effect = "NoSchedule"
+    node_pool.gpu-workers.taints[1].key = "gpu"
+    node_pool.gpu-workers.taints[1].value = "reserved"
     on_create_timeout = null
     on_destroy_busy = null
     on_failed = null
@@ -108,6 +133,10 @@ state:
     uid = "<uid-2>"
     vpc = "vpc-lc-guard"
     private cluster_create = {"uid":"<uid-2>","tagDigest":"<digest-1>"}
+    private cluster_unmanaged_pool_counts = {"control-plane":1}
+    private cluster_version_intent = {"pin":"/v1/regions/us-texas-1/compute/cluster-types/gpu-training/versions/<uid-1>"}
+    private hosted_control_plane = true
+    private ownership_digests = {"Token":"<digest-1>","Receipt":""}
     private ssh_access_recorded = true
     private ssh_key_fingerprints = {}
     private uid = "<uid-2>"
@@ -133,6 +162,7 @@ requests:
   GET /v1/regions/us-texas-1/compute/cluster-types/gpu-training/versions -> 200
   GET /v1/regions/us-texas-1/compute/cluster-types/gpu-training/versions/<uid-1> -> 200
   GET /v1/regions/us-texas-1/compute/cluster-types/gpu-training/versions/<uid-3> -> 200
+  GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-guard -> 200
   POST /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-guard/upgrade -> 200 {"clusterTypeVersionId":"<uid-3>"}
   GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-guard -> 200
   GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-guard/runtime/events?limit=500 -> 200
@@ -155,15 +185,25 @@ state:
     adopt_only = null
     allow_replace = null
     api_endpoint = "https://lc-guard.us-texas-1.k8s.example.invalid:6443"
+    cluster_ca_certificate = null
     cluster_type = "/v1/regions/us-texas-1/compute/cluster-types/gpu-training/versions/<uid-3>"
     cluster_type_resolved = "/v1/regions/us-texas-1/compute/cluster-types/gpu-training/versions/<uid-3>"
+    create_receipt_digest = null
     create_token = null
     description = null
     display_name = "guard"
     id = "lc-guard"
     kubernetes_version = "v1.35.1+k0s.0"
     node_count = 3
+    node_pool.gpu-workers.labels.accelerator = "gpu"
+    node_pool.gpu-workers.labels.node.kubernetes.io/gpu = "true"
     node_pool.gpu-workers.node_count = 2
+    node_pool.gpu-workers.taints[0].effect = "NoExecute"
+    node_pool.gpu-workers.taints[0].key = "accelerator"
+    node_pool.gpu-workers.taints[0].value = null
+    node_pool.gpu-workers.taints[1].effect = "NoSchedule"
+    node_pool.gpu-workers.taints[1].key = "gpu"
+    node_pool.gpu-workers.taints[1].value = "reserved"
     on_create_timeout = null
     on_destroy_busy = null
     on_failed = null
@@ -181,6 +221,10 @@ state:
     uid = "<uid-2>"
     vpc = "vpc-lc-guard"
     private cluster_create = {"uid":"<uid-2>","tagDigest":"<digest-1>"}
+    private cluster_unmanaged_pool_counts = {"control-plane":1}
+    private cluster_version_intent = {"pin":"/v1/regions/us-texas-1/compute/cluster-types/gpu-training/versions/<uid-3>"}
+    private hosted_control_plane = true
+    private ownership_digests = {"Token":"<digest-1>","Receipt":""}
     private ssh_access_recorded = true
     private ssh_key_fingerprints = {}
     private uid = "<uid-2>"
@@ -197,7 +241,7 @@ requests:
 output:
   Plan: 0 to add, 0 to change, 0 to destroy.
   error [k0rdent_kubernetes_cluster.test] Changing `cluster_type` would replace this cluster
-    | `cluster_type` goes from "/v1/regions/us-texas-1/compute/cluster-types/gpu-training/versions/<uid-3>" to "/v1/regions/us-texas-1/compute/cluster-types/cpu-general". That cannot be done in place, so Terraform would destroy this cluster and create another. A cluster runs tenant workloads, and a replacement deletes it, its nodes and everything scheduled on them before a new, empty cluster is created.
+    | `cluster_type` goes from "/v1/regions/us-texas-1/compute/cluster-types/gpu-training/versions/<uid-3>" to "/v1/regions/us-texas-1/compute/cluster-types/cpu-general". That cannot be done in place, so Terraform would destroy this cluster and create another. Deleting the old cluster removes its nodes and workloads. Check whether the plan creates or destroys first.
     |
     | The plan is refused rather than making the replacement silently. To replace the cluster on purpose, add `allow_replace = true` to this resource and plan again. To keep it, put `cluster_type` back to its current value.
     |
@@ -208,15 +252,25 @@ state:
     adopt_only = null
     allow_replace = null
     api_endpoint = "https://lc-guard.us-texas-1.k8s.example.invalid:6443"
+    cluster_ca_certificate = null
     cluster_type = "/v1/regions/us-texas-1/compute/cluster-types/gpu-training/versions/<uid-3>"
     cluster_type_resolved = "/v1/regions/us-texas-1/compute/cluster-types/gpu-training/versions/<uid-3>"
+    create_receipt_digest = null
     create_token = null
     description = null
     display_name = "guard"
     id = "lc-guard"
     kubernetes_version = "v1.35.1+k0s.0"
     node_count = 3
+    node_pool.gpu-workers.labels.accelerator = "gpu"
+    node_pool.gpu-workers.labels.node.kubernetes.io/gpu = "true"
     node_pool.gpu-workers.node_count = 2
+    node_pool.gpu-workers.taints[0].effect = "NoExecute"
+    node_pool.gpu-workers.taints[0].key = "accelerator"
+    node_pool.gpu-workers.taints[0].value = null
+    node_pool.gpu-workers.taints[1].effect = "NoSchedule"
+    node_pool.gpu-workers.taints[1].key = "gpu"
+    node_pool.gpu-workers.taints[1].value = "reserved"
     on_create_timeout = null
     on_destroy_busy = null
     on_failed = null
@@ -234,6 +288,10 @@ state:
     uid = "<uid-2>"
     vpc = "vpc-lc-guard"
     private cluster_create = {"uid":"<uid-2>","tagDigest":"<digest-1>"}
+    private cluster_unmanaged_pool_counts = {"control-plane":1}
+    private cluster_version_intent = {"pin":"/v1/regions/us-texas-1/compute/cluster-types/gpu-training/versions/<uid-3>"}
+    private hosted_control_plane = true
+    private ownership_digests = {"Token":"<digest-1>","Receipt":""}
     private ssh_access_recorded = true
     private ssh_key_fingerprints = {}
     private uid = "<uid-2>"
@@ -250,7 +308,7 @@ requests:
 output:
   Plan: 0 to add, 0 to change, 0 to destroy.
   error [k0rdent_kubernetes_cluster.test] Changing `id` would replace this cluster
-    | `id` goes from "lc-guard" to "lc-guard-new-id". That cannot be done in place, so Terraform would destroy this cluster and create another. A cluster runs tenant workloads, and a replacement deletes it, its nodes and everything scheduled on them before a new, empty cluster is created.
+    | `id` goes from "lc-guard" to "lc-guard-new-id". That cannot be done in place, so Terraform would destroy this cluster and create another. Deleting the old cluster removes its nodes and workloads. Check whether the plan creates or destroys first.
     |
     | The plan is refused rather than making the replacement silently. To replace the cluster on purpose, add `allow_replace = true` to this resource and plan again. To keep it, put `id` back to its current value.
     |
@@ -261,15 +319,25 @@ state:
     adopt_only = null
     allow_replace = null
     api_endpoint = "https://lc-guard.us-texas-1.k8s.example.invalid:6443"
+    cluster_ca_certificate = null
     cluster_type = "/v1/regions/us-texas-1/compute/cluster-types/gpu-training/versions/<uid-3>"
     cluster_type_resolved = "/v1/regions/us-texas-1/compute/cluster-types/gpu-training/versions/<uid-3>"
+    create_receipt_digest = null
     create_token = null
     description = null
     display_name = "guard"
     id = "lc-guard"
     kubernetes_version = "v1.35.1+k0s.0"
     node_count = 3
+    node_pool.gpu-workers.labels.accelerator = "gpu"
+    node_pool.gpu-workers.labels.node.kubernetes.io/gpu = "true"
     node_pool.gpu-workers.node_count = 2
+    node_pool.gpu-workers.taints[0].effect = "NoExecute"
+    node_pool.gpu-workers.taints[0].key = "accelerator"
+    node_pool.gpu-workers.taints[0].value = null
+    node_pool.gpu-workers.taints[1].effect = "NoSchedule"
+    node_pool.gpu-workers.taints[1].key = "gpu"
+    node_pool.gpu-workers.taints[1].value = "reserved"
     on_create_timeout = null
     on_destroy_busy = null
     on_failed = null
@@ -287,6 +355,10 @@ state:
     uid = "<uid-2>"
     vpc = "vpc-lc-guard"
     private cluster_create = {"uid":"<uid-2>","tagDigest":"<digest-1>"}
+    private cluster_unmanaged_pool_counts = {"control-plane":1}
+    private cluster_version_intent = {"pin":"/v1/regions/us-texas-1/compute/cluster-types/gpu-training/versions/<uid-3>"}
+    private hosted_control_plane = true
+    private ownership_digests = {"Token":"<digest-1>","Receipt":""}
     private ssh_access_recorded = true
     private ssh_key_fingerprints = {}
     private uid = "<uid-2>"
@@ -300,27 +372,39 @@ requests:
   GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-guard -> 200
   GET /v1/regions/us-texas-1/projects/demo/networking/vpcs?offset=0&limit=500&clusterId=<uid-2> -> 200
   GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-guard/ssh-access -> 200
+  GET /v1/regions/us-texas-1/compute/cluster-types/cpu-general -> 200
   GET /v1/regions/global/projects?offset=0&limit=500&search=demo -> 200
+  GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-guard -> 200
 output:
   planned_change k0rdent_kubernetes_cluster.test replace cannot_update
   Plan: 1 to add, 0 to change, 1 to destroy.
 plan:
   k0rdent_kubernetes_cluster.test [delete create] replace_because_cannot_update replace=[["cluster_type"]]
-    unknown: api_endpoint cluster_type_resolved kubernetes_version node_count security_groups self_link state storage_ceiling_gib uid vpc
+    unknown: api_endpoint cluster_ca_certificate cluster_type_resolved kubernetes_version node_count node_pool.workers.labels node_pool.workers.taints self_link state uid vpc
 state:
   k0rdent_kubernetes_cluster.test status=""
     adopt_only = null
     allow_replace = null
     api_endpoint = "https://lc-guard.us-texas-1.k8s.example.invalid:6443"
+    cluster_ca_certificate = null
     cluster_type = "/v1/regions/us-texas-1/compute/cluster-types/gpu-training/versions/<uid-3>"
     cluster_type_resolved = "/v1/regions/us-texas-1/compute/cluster-types/gpu-training/versions/<uid-3>"
+    create_receipt_digest = null
     create_token = null
     description = null
     display_name = "guard"
     id = "lc-guard"
     kubernetes_version = "v1.35.1+k0s.0"
     node_count = 3
+    node_pool.gpu-workers.labels.accelerator = "gpu"
+    node_pool.gpu-workers.labels.node.kubernetes.io/gpu = "true"
     node_pool.gpu-workers.node_count = 2
+    node_pool.gpu-workers.taints[0].effect = "NoExecute"
+    node_pool.gpu-workers.taints[0].key = "accelerator"
+    node_pool.gpu-workers.taints[0].value = null
+    node_pool.gpu-workers.taints[1].effect = "NoSchedule"
+    node_pool.gpu-workers.taints[1].key = "gpu"
+    node_pool.gpu-workers.taints[1].value = "reserved"
     on_create_timeout = null
     on_destroy_busy = null
     on_failed = null
@@ -338,6 +422,10 @@ state:
     uid = "<uid-2>"
     vpc = "vpc-lc-guard"
     private cluster_create = {"uid":"<uid-2>","tagDigest":"<digest-1>"}
+    private cluster_unmanaged_pool_counts = {"control-plane":1}
+    private cluster_version_intent = {"pin":"/v1/regions/us-texas-1/compute/cluster-types/gpu-training/versions/<uid-3>"}
+    private hosted_control_plane = true
+    private ownership_digests = {"Token":"<digest-1>","Receipt":""}
     private ssh_access_recorded = true
     private ssh_key_fingerprints = {}
     private uid = "<uid-2>"
@@ -352,6 +440,7 @@ requests:
   GET /v1/regions/us-texas-1/projects/demo/networking/vpcs?offset=0&limit=500&clusterId=<uid-2> -> 200
   GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-guard/ssh-access -> 200
   GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-guard -> 200
+  (repeated)
   DELETE /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-guard -> 204
   GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-guard -> 200
   GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-guard/runtime/events?limit=500 -> 200

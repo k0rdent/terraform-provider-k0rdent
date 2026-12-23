@@ -2,12 +2,11 @@ package provider
 
 import (
 	"context"
-	"encoding/json"
 	"testing"
 
 	"github.com/hashicorp/terraform-plugin-framework/types"
 
-	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent"
+	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent/network"
 )
 
 // The platform leaves out a flag nobody set. The fabric treats an unset
@@ -69,14 +68,14 @@ func TestANetworkReadsAnAbsentFlagAsFalse(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			var n k0rdent.Network
-			if err := json.Unmarshal([]byte(tt.body), &n); err != nil {
-				t.Fatal(err)
-			}
+			n := decodeInto[network.Network](t, tt.body)
 			// An import's prior state: nothing configured to keep.
 			m, d := networkStateFrom(context.Background(), n, networkModel{Tags: types.MapNull(types.StringType)}, defaultTags{})
 			if d.HasError() {
 				t.Fatal(d)
+			}
+			if m.ID.ValueString() != n.ID {
+				t.Fatalf("network id = %s, want %s", m.ID, n.ID)
 			}
 			for name, got := range tt.got(m) {
 				if !got.Equal(tt.want[name]) {
