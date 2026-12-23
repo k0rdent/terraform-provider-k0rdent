@@ -30,7 +30,7 @@ const goJobs = "testacc testacc-opentofu build sonar-quality lint vulncheck vuln
 const lifecycleJobs = "cbd-recovery cbd-recovery-opentofu real-api-hardware against-fake formal plan-quality upgrade upgrade-tofu"
 const productJobs = goJobs + " " + lifecycleJobs + " real-api-record docs release-validation test-slow"
 const everyPRJob = wholeTreeJobs + " " + productJobs + " workflow-audit osv release-checkout test-sdk"
-const everyJob = everyPRJob
+const everyJob = everyPRJob + " openssf-scorecard"
 
 func requireExactJobs(t *testing.T, s selection, want string) {
 	t.Helper()
@@ -68,6 +68,7 @@ func TestPathGroups(t *testing.T) {
 			"docs/index.md", "docs/resources/kubernetes_cluster.md", "docs/data-sources/webhook_subscription.md",
 			"docs/actions/cluster_cancel_operation.md", "templates/_partials/related.tsv",
 			"examples/resources/project/resource.tf", "examples/demo/main.tf",
+			"examples/demo/review_gate.py", "examples/demo/review_gate",
 		}, selected: wholeTreeJobs + " docs test test-slow"},
 		{group: "formal", paths: []string{"formal/ClusterCreate.tla", "formal/README.md"}, selected: wholeTreeJobs + " formal"},
 		{group: "formal-go", paths: []string{"formal/drift/main.go", "formal/drift/main_test.go"}, selected: wholeTreeJobs + " " + goJobs + " formal"},
@@ -99,14 +100,14 @@ func TestPathGroups(t *testing.T) {
 		{group: "bench", paths: []string{"internal/tools/bench/budget.json"}, selected: wholeTreeJobs + " lint"},
 		{group: "provider-lines", paths: []string{"internal/tools/providerlines/testdata/budget.tsv"}, selected: wholeTreeJobs + " lint"},
 		{group: "lint-suppressions", paths: []string{"internal/tools/lintsuppressions/testdata/budget.tsv"}, selected: wholeTreeJobs + " gosec-budget"},
-		{group: "release", paths: []string{".goreleaser.yaml"}, selected: wholeTreeJobs + " release-validation", release: true},
+		{group: "release", paths: []string{".goreleaser.yaml"}, selected: wholeTreeJobs + " release-validation code-size", release: true},
 		{group: "release-tools", paths: []string{"internal/tools/release/artifacts.go", "internal/publictext/rules.go"},
 			selected: wholeTreeJobs + " " + goJobs + " release-validation", release: true},
 		{group: "kind-target", paths: []string{"internal/kindtarget/pipeline.go"},
 			selected: wholeTreeJobs + " " + goJobs + " " + lifecycleJobs + " docs release-validation", release: true},
 		{group: "release-checks", paths: []string{"internal/tools/doctor/main.go"}, selected: wholeTreeJobs + " " + goJobs + " release-validation"},
 		{group: "lint-config", paths: []string{".golangci.yml"}, selected: wholeTreeJobs + " lint gosec-budget test-slow"},
-
+		{group: "openssf-scorecard", paths: []string{"internal/tools/openssfscorecard/main.go"}, selected: wholeTreeJobs + " " + goJobs},
 		{group: "secrets-config", paths: []string{".gitleaks.toml"}, selected: wholeTreeJobs},
 		{group: "unknown", paths: []string{"new-file.xyz", "internal/unknown/README.md", "internal/newpkg/x.go", "ci-neighbor/file.txt"},
 			selected: everyPRJob, release: true},

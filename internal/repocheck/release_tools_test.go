@@ -174,6 +174,7 @@ func refuseChangedReleaseArchive(t *testing.T, dir, gate, mode, pattern string, 
 func TestReleaseSecretScan(t *testing.T) {
 	root := startReleaseToolTest(t)
 	t.Setenv("PUBLIC_TEXT_PRIVATE_WORDS", "zz-private-word-test")
+	t.Setenv("TMPDIR", t.TempDir())
 	dir := initReleaseFixture(t)
 	gate := buildRepoAuditFixture(t, root)
 	canBeClean := []int{0}
@@ -184,6 +185,7 @@ func TestReleaseSecretScan(t *testing.T) {
 	writeReleaseFixture(t, dir, "clean.go", "package x\n", 0o600)
 	gitInScratch(t, dir, "add", "-A")
 	expectReleaseTool(t, canBeClean, dir, gate, "secrets")
+	expectReleaseTool(t, canBeClean, dir, filepath.Join(root, "scripts", "hooks", "pre-commit"))
 
 	// The fixed synthetic values are split so the test source can be scanned.
 	hex := "b6cc8e3a" + "c7f89b1a" + "0ba8a772" + "e333b53d" + "c857f8b1" + "5d1df6c0" + "ab41b22a" + "4da72d39"
@@ -349,7 +351,7 @@ func TestAPIWalkthroughTargetUsesAPIOnlyMode(t *testing.T) {
 	if code != 0 {
 		t.Fatalf("dry run exited %d:\n%s", code, out)
 	}
-	for _, want := range []string{"WALKTHROUGH_API_ONLY=1", "TF_ACC=1", "AGAINST_FAKE=1", "go test ./internal/acceptance/"} {
+	for _, want := range []string{"WALKTHROUGH_API_ONLY=1", "TF_ACC=1", "AGAINST_FAKE=1", "go test ./internal/acceptance/ -tags=testmatrix"} {
 		if !strings.Contains(out, want) {
 			t.Errorf("dry run doesn't contain %q:\n%s", want, out)
 		}
@@ -369,7 +371,7 @@ func TestUpgradeTargetAlwaysRunsAcceptance(t *testing.T) {
 	if code != 0 {
 		t.Fatalf("dry run exited %d:\n%s", code, out)
 	}
-	for _, want := range []string{"TESTACC_HCL=0", "go test ./internal/acceptance/", "TestAccPipeline_UpgradeFromPreviousRelease"} {
+	for _, want := range []string{"TESTACC_HCL=0", "go test ./internal/acceptance/ -tags=testmatrix", "TestAccPipeline_UpgradeFromPreviousRelease"} {
 		if !strings.Contains(out, want) {
 			t.Errorf("dry run doesn't contain %q:\n%s", want, out)
 		}

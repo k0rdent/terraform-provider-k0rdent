@@ -396,8 +396,8 @@ var (
 	shellHashe = regexp.MustCompile(`^\s*#|\S\s+#(\s|$)`)
 )
 
-// docCommentProblems is each # comment in a shell block of the Markdown at
-// paths. Interactive zsh, the macOS default, doesn't treat # as a comment,
+// docCommentProblems reports # comments and invalid syntax in shell blocks of
+// the Markdown at paths. Interactive zsh, the macOS default, doesn't treat # as a comment,
 // so a pasted `cd ../cluster   # or ../cluster-own-project` fails with "cd:
 // too many arguments". docs/resources/ counts too: tfplugindocs writes it
 // from each resource's import.sh, so import.sh holds commands only.
@@ -414,17 +414,26 @@ func docCommentProblems(t *testing.T, root string, paths []string) []string {
 	return problems
 }
 
-// fileCommentProblems is each # comment in a shell block of one Markdown
-// file, named by path.
+// fileCommentProblems checks the shell blocks of one Markdown file, named by path.
 func fileCommentProblems(t *testing.T, file, path string) []string {
 	t.Helper()
-	f, err := os.Open(file) //nolint:gosec // a tracked page, or one make doc-commands FILES= names
+	f, err := os.Open(file)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer func() { _ = f.Close() }()
 	var problems []string
 	fence, shell := "", false
+	var block strings.Builder
+	blockStart := 0
+	checkSyntax := func() {
+		cmd := exec.Command("zsh", "-n")
+		cmd.Stdin = strings.NewReader(block.String())
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			problems = append(problems, fmt.Sprintf("::error file=%s,line=%d::shell block does not parse in zsh: %v\n%s", path, blockStart, err, out))
+		}
+	}
 	scanner := bufio.NewScanner(f)
 	scanner.Buffer(nil, 1<<20)
 	for n := 1; scanner.Scan(); n++ {
@@ -433,17 +442,30 @@ func fileCommentProblems(t *testing.T, file, path string) []string {
 			switch {
 			case fence == "":
 				fence, shell = m[1], slices.Contains([]string{"sh", "bash", "shell", "zsh"}, m[2])
-			case m[1][0] == fence[0] && len(m[1]) >= len(fence):
+				blockStart = n + 1
+				block.Reset()
+				continue
+			case m[1][0] == fence[0] && len(m[1]) >= len(fence) && strings.TrimSpace(line) == m[1]:
+				if shell {
+					checkSyntax()
+				}
 				fence, shell = "", false
+				continue
 			}
-			continue
 		}
-		if shell && shellHashe.MatchString(line) {
-			problems = append(problems, fmt.Sprintf("::error file=%s,line=%d::a # comment in a shell block breaks when pasted into zsh. Move it into the prose\n%s:%d: %s", path, n, path, n, line))
+		if shell {
+			block.WriteString(line)
+			block.WriteByte('\n')
+			if shellHashe.MatchString(line) {
+				problems = append(problems, fmt.Sprintf("::error file=%s,line=%d::a # comment in a shell block breaks when pasted into zsh. Move it into the prose\n%s:%d: %s", path, n, path, n, line))
+			}
 		}
 	}
 	if err := scanner.Err(); err != nil {
 		t.Fatalf("%s: %v", path, err)
+	}
+	if shell {
+		checkSyntax()
 	}
 	return problems
 }
@@ -490,6 +512,8 @@ func TestDocShellBlockCommentsAreRefused(t *testing.T) {
 		{"a comment on its own line", page("bash", "# Get a token"), true},
 		{"an indented comment", page("shell", "    # indented"), true},
 		{"a plain command", page("sh", "cd ../cluster"), false},
+		{"an unmatched quote", page("sh", `echo "unterminated`), true},
+		{"a fence-like line inside a quoted string", "Text.\n\n~~~sh\nvalue=\"before\n~~~text\nafter\"\n~~~\n", false},
 		{"a # that isn't a comment", page("sh", `echo "${#list[@]}" https://example.com/#anchor`), false},
 		{"a comment in a block that isn't shell", page("hcl", `prefix = "jdoe" # yours`), false},
 		{"a shell block shown inside another block", "Text.\n\n````md\n```sh\nls  # nested\n```\n````\n", false},

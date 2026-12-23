@@ -65,7 +65,9 @@ func TestEventMatrices(t *testing.T) {
 					t.Errorf("full mode omitted %s", job)
 				}
 			}
-
+			if jobs["openssf-scorecard"] != (event != "pull_request") {
+				t.Errorf("OpenSSF Scorecard selection = %t", jobs["openssf-scorecard"])
+			}
 		})
 	}
 }

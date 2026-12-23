@@ -1,6 +1,7 @@
 package main
 
 import (
+	"encoding/json"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -347,6 +348,36 @@ func TestRenderLeavesAPlaceholderUnlinked(t *testing.T) {
 	got := render([]Note{{Type: "bug", Body: "provider: Fix", Issue: "PENDING-changelog"}}, "0.2.0", "", repo)
 	if !strings.Contains(got, "* provider: Fix\n") {
 		t.Fatalf("got\n%s", got)
+	}
+}
+
+func TestCheckedInNotesNameOneCurrentAPIContract(t *testing.T) {
+	notes, problems := load("../../../.changelog", "k0rdent_")
+	if len(problems) > 0 {
+		t.Fatalf("checked-in notes: %v", problems)
+	}
+	raw, err := os.ReadFile("../../../internal/k0rdent/spec/SOURCE.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var source struct {
+		Contract struct {
+			ReleaseTag string `json:"releaseTag"`
+		} `json:"contract"`
+	}
+	if err := json.Unmarshal(raw, &source); err != nil {
+		t.Fatal(err)
+	}
+	const prefix = "provider: Built against API contract "
+	var contracts []string
+	for _, note := range notes {
+		if strings.HasPrefix(note.Body, prefix) {
+			contracts = append(contracts, note.Body)
+		}
+	}
+	want := prefix + source.Contract.ReleaseTag + "."
+	if len(contracts) != 1 || contracts[0] != want {
+		t.Fatalf("API contract notes = %v, want one equal to %q", contracts, want)
 	}
 }
 

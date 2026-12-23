@@ -40,11 +40,14 @@ const clockSkew = 10 * time.Minute
 
 // pinnedRelease is one release in the pin file: its checksums, the line
 // that says when the vendor released it, and the file lines it's on.
+type pinnedChecksum struct {
+	platform, sha string
+}
+
 type pinnedRelease struct {
 	tool, version string
 	released      time.Time
-	shas          []string
-	platformSHAs  map[string]string
+	shas          []pinnedChecksum
 	lines         []int
 }
 
@@ -68,21 +71,20 @@ func readPinnedReleases(raw []byte) ([]*pinnedRelease, []string) {
 		key := f[0] + " " + f[1]
 		r := byKey[key]
 		if r == nil {
-			r = &pinnedRelease{tool: f[0], version: f[1], platformSHAs: map[string]string{}}
+			r = &pinnedRelease{tool: f[0], version: f[1]}
 			byKey[key] = r
 			order = append(order, r)
 		}
 		r.lines = append(r.lines, n)
 		if f[2] != "released" {
-			if _, exists := r.platformSHAs[f[2]]; exists {
+			if slices.ContainsFunc(r.shas, func(sum pinnedChecksum) bool { return sum.platform == f[2] }) {
 				problems = append(problems, fmt.Sprintf("%s:%d: %s %s has a duplicate checksum for %s", pinFile, n, r.tool, r.version, f[2]))
 				continue
 			}
 			if !regexp.MustCompile(`^[0-9a-f]{64}$`).MatchString(f[3]) {
 				problems = append(problems, fmt.Sprintf("%s:%d isn't 'tool version platform sha256' or 'tool version released TIME'", pinFile, n))
 			}
-			r.shas = append(r.shas, f[3])
-			r.platformSHAs[f[2]] = f[3]
+			r.shas = append(r.shas, pinnedChecksum{platform: f[2], sha: f[3]})
 			continue
 		}
 		t, err := time.Parse(time.RFC3339, f[3])
@@ -106,11 +108,17 @@ func readPinnedReleases(raw []byte) ([]*pinnedRelease, []string) {
 	return order, problems
 }
 
+func repositoryGitCommand(dir string, args ...string) *exec.Cmd {
+	cmd := exec.Command("git", append([]string{"-C", dir}, args...)...)
+	cmd.Env = testutil.GitEnv()
+	return cmd
+}
+
 // lineCommitTimes is when each line of file was last committed in the
 // repository at dir, from git blame. A line not committed yet counts as
 // committed at now. A shallow clone can't say, so it's a problem.
 func lineCommitTimes(dir, file string, now time.Time) (map[int]time.Time, error) {
-	lines, err := lineCommits(dir, file, now)
+	lines, err := lineCommits(dir, "", file, now)
 	if err != nil {
 		return nil, err
 	}
@@ -121,21 +129,21 @@ func lineCommitTimes(dir, file string, now time.Time) (map[int]time.Time, error)
 	return times, nil
 }
 
-// lineCommits is lineCommitTimes with the commit of each line. A line not
-// committed yet has none.
-func lineCommits(dir, file string, now time.Time) (map[int]lineCommit, error) {
-	revParse := exec.Command("git", "-C", dir, "rev-parse", "--is-shallow-repository")
-	revParse.Env = testutil.GitEnv()
-	shallow, err := revParse.Output()
+// lineCommits is lineCommitTimes with the commit of each line, in the work
+// tree or, when rev is set, in that commit. A line not committed yet has none.
+func lineCommits(dir, rev, file string, now time.Time) (map[int]lineCommit, error) {
+	shallow, err := repositoryGitCommand(dir, "rev-parse", "--is-shallow-repository").Output()
 	if err != nil {
 		return nil, fmt.Errorf("git rev-parse: %w", err)
 	}
 	if strings.TrimSpace(string(shallow)) == "true" {
 		return nil, fmt.Errorf("the clone at %s is shallow, so git blame can't say when each pin was committed. Fetch the whole history", dir)
 	}
-	blame := exec.Command("git", "-C", dir, "blame", "--porcelain", "--", file)
-	blame.Env = testutil.GitEnv()
-	out, err := blame.Output()
+	args := []string{"blame", "--porcelain"}
+	if rev != "" {
+		args = append(args, rev)
+	}
+	out, err := repositoryGitCommand(dir, append(args, "--", file)...).Output()
 	if err != nil {
 		return nil, fmt.Errorf("git blame %s: %w", file, err)
 	}
@@ -226,21 +234,85 @@ func workflowAdoptions(dir string, releases []*pinnedRelease) (map[string]time.T
 		if r.tool != "terraform" && r.tool != "tofu" {
 			continue
 		}
-		log := exec.Command("git", "-C", dir, "log", "--reverse", "--format=%ct", "-S", strconv.Quote(r.version), "--", ".github/workflows")
-		log.Env = testutil.GitEnv()
-		out, err := log.Output()
+		pattern := r.tool + `_version:[[:space:]]*["']?` + regexp.QuoteMeta(r.version) + `["']?([[:space:]]*#.*)?$`
+		out, err := repositoryGitCommand(dir, "log", "--reverse", "--format=%H %ct", "-G", pattern, "--", ".github/workflows").Output()
 		if err != nil {
-			return nil, fmt.Errorf("git log -S %s: %w", r.version, err)
+			return nil, fmt.Errorf("git log -G %s: %w", pattern, err)
 		}
-		if first, _, _ := strings.Cut(strings.TrimSpace(string(out)), "\n"); first != "" {
-			secs, err := strconv.ParseInt(first, 10, 64)
+		for _, candidate := range strings.Split(strings.TrimSpace(string(out)), "\n") {
+			fields := strings.Fields(candidate)
+			if len(fields) != 2 {
+				continue
+			}
+			commit := fields[0]
+			files, err := repositoryGitCommand(dir, "ls-tree", "-r", "--name-only", commit, "--", ".github/workflows").Output()
 			if err != nil {
-				return nil, fmt.Errorf("git log time %q: %w", first, err)
+				return nil, fmt.Errorf("git ls-tree %s: %w", commit, err)
+			}
+			found := false
+			for _, name := range strings.Split(strings.TrimSpace(string(files)), "\n") {
+				if !strings.HasSuffix(name, ".yml") && !strings.HasSuffix(name, ".yaml") {
+					continue
+				}
+				raw, showErr := repositoryGitCommand(dir, "show", commit+":"+name).Output()
+				if showErr != nil {
+					return nil, fmt.Errorf("git show %s:%s: %w", commit, name, showErr)
+				}
+				found, err = workflowNamesVersion(raw, r.tool, r.version)
+				if err != nil {
+					return nil, fmt.Errorf("%s at %s: %w", name, commit, err)
+				}
+				if found {
+					break
+				}
+			}
+			if !found {
+				continue
+			}
+			secs, err := strconv.ParseInt(fields[1], 10, 64)
+			if err != nil {
+				return nil, fmt.Errorf("git log time %q: %w", fields[1], err)
 			}
 			adopted[r.tool+" "+r.version] = time.Unix(secs, 0).UTC()
+			break
 		}
 	}
 	return adopted, nil
+}
+
+func workflowNamesVersion(raw []byte, tool, version string) (bool, error) {
+	var doc yaml.Node
+	if err := yaml.Unmarshal(raw, &doc); err != nil {
+		return false, err
+	}
+	var valueNames func(*yaml.Node) bool
+	valueNames = func(node *yaml.Node) bool {
+		node = resolveYAMLAlias(node)
+		if node == nil {
+			return false
+		}
+		if node.Kind == yaml.ScalarNode {
+			return node.Value == version
+		}
+		return slices.ContainsFunc(node.Content, valueNames)
+	}
+	var walk func(*yaml.Node) bool
+	walk = func(node *yaml.Node) bool {
+		node = resolveYAMLAlias(node)
+		if node == nil {
+			return false
+		}
+		if node.Kind == yaml.MappingNode {
+			for i := 0; i+1 < len(node.Content); i += 2 {
+				key, value := node.Content[i], node.Content[i+1]
+				if (key.Value == tool || key.Value == tool+"_version") && valueNames(value) {
+					return true
+				}
+			}
+		}
+		return slices.ContainsFunc(node.Content, walk)
+	}
+	return walk(&doc), nil
 }
 
 // pinUses are the files that use each tool's pins, and how each names the
@@ -267,17 +339,20 @@ var pinUses = map[string]struct {
 var notDownloadPins = map[string]string{
 	pinFile:                                  "the pins themselves",
 	".github/public-text/hashed.txt":         "hashes of words the public-text gate refuses",
-	"formal/drift-lock.json":                 "hashes of this repository's own model and test files, which the formal drift check holds",
+	"ci/lifecycle-golden-refresh.tsv":        "hashes of the checked-in lifecycle fixtures, verified by TestLifecycleGoldenRefreshReasons",
 	"ci/zizmor/Cargo.lock":                   "zizmor's dependencies, which Cargo checks against the lock. zizmor's own crate is a pin",
 	"internal/apiaudit/data/visibility.json": "the k0rdent API contract's own digest",
 	"internal/k0rdent/client.gen.go":         "the k0rdent API contract's own digests, generated into the client",
 	"internal/k0rdent/contract.gen.go":       "the k0rdent API contract's own digests, generated into the client",
 	"internal/k0rdent/spec/SOURCE.json":      "the k0rdent API contract's own digests",
 	"internal/k0rdent/spec/openapi.yaml":     "the k0rdent API contract's own digests",
-	"ci/lifecycle-golden-refresh.tsv":        "hashes of the checked-in lifecycle fixtures",
 }
 
-var sha256Value = regexp.MustCompile(`(?:^|[^0-9a-f])([0-9a-f]{64})(?:[^0-9a-f]|$)`)
+var (
+	sha256Value      = regexp.MustCompile(`(?:^|[^0-9a-f])([0-9a-f]{64})(?:[^0-9a-f]|$)`)
+	syftChecksumCase = regexp.MustCompile(`(?ms)^syft_sha256\(\) \{\n(.*?)^\}`)
+	syftChecksumArm  = regexp.MustCompile(`(?m)^\s*([a-z0-9_]+)\) echo ([0-9a-f]{64}) ;;`)
+)
 
 // pinUseProblems holds the pin file to the files that use it: each use holds
 // its tool's version and every checksum, and every SHA-256 in a tracked file
@@ -287,8 +362,8 @@ func pinUseProblems(files map[string]string, releases []*pinnedRelease) []string
 	var problems []string
 	pinned := map[string]string{}
 	for _, r := range releases {
-		for _, sha := range r.shas {
-			pinned[sha] = r.tool
+		for _, sum := range r.shas {
+			pinned[sum.sha] = r.tool
 		}
 		use, ok := pinUses[r.tool]
 		if !ok {
@@ -302,9 +377,28 @@ func pinUseProblems(files map[string]string, releases []*pinnedRelease) []string
 			if !strings.Contains(text, fmt.Sprintf(use.version, r.version)) {
 				problems = append(problems, fmt.Sprintf("%s pins %s %s, and %s doesn't name that version", pinFile, r.tool, r.version, file))
 			}
-			for _, sha := range r.shas {
-				if !strings.Contains(text, sha) {
-					problems = append(problems, fmt.Sprintf("%s pins %s %s at %s, and %s doesn't hold that checksum", pinFile, r.tool, r.version, sha, file))
+			for _, sum := range r.shas {
+				if !strings.Contains(text, sum.sha) {
+					problems = append(problems, fmt.Sprintf("%s pins %s %s at %s, and %s doesn't hold that checksum", pinFile, r.tool, r.version, sum.sha, file))
+				}
+			}
+			if r.tool == "syft" && file == "scripts/install-syft.sh" {
+				arms := map[string]string{}
+				checksumCase := syftChecksumCase.FindStringSubmatch(text)
+				var body string
+				if len(checksumCase) > 1 {
+					body = checksumCase[1]
+				}
+				for _, match := range syftChecksumArm.FindAllStringSubmatch(body, -1) {
+					if _, repeated := arms[match[1]]; repeated {
+						problems = append(problems, fmt.Sprintf("%s repeats %s in %s %s's checksum case", file, match[1], r.tool, r.version))
+					}
+					arms[match[1]] = match[2]
+				}
+				for _, sum := range r.shas {
+					if got := arms[sum.platform]; got != sum.sha {
+						problems = append(problems, fmt.Sprintf("%s maps %s %s %s to %s, and %s pins %s for that platform", file, r.tool, r.version, sum.platform, got, pinFile, sum.sha))
+					}
 				}
 			}
 		}
@@ -328,21 +422,33 @@ func pinUseProblems(files map[string]string, releases []*pinnedRelease) []string
 
 var syftPlatformSHA = regexp.MustCompile(`(?m)^[\t ]*([a-z0-9_]+)\)[\t ]*(?:echo ([0-9a-f]{64}) ;;)?`)
 
+func syftChecksumBody(text string) string {
+	start := strings.Index(text, "syft_sha256() {")
+	if start < 0 {
+		return text
+	}
+	end := strings.Index(text[start:], "\n  esac")
+	if end < 0 {
+		return text
+	}
+	end += start + len("\n  esac")
+	return text[start:end]
+}
+
 func syftPlatformProblems(text, file string, release *pinnedRelease) []string {
 	assigned := map[string]string{}
 	var problems []string
-	for _, match := range syftPlatformSHA.FindAllStringSubmatch(text, -1) {
+	for _, match := range syftPlatformSHA.FindAllStringSubmatch(syftChecksumBody(text), -1) {
 		platform := match[1]
 		if _, exists := assigned[platform]; exists {
-			problems = append(problems, fmt.Sprintf("%s: duplicate platform arm %s", file, platform))
+			problems = append(problems, fmt.Sprintf("%s: duplicate platform arm %s (repeats %s)", file, platform, platform))
 			continue
 		}
 		assigned[platform] = match[2]
 	}
-	for _, platform := range slices.Sorted(maps.Keys(release.platformSHAs)) {
-		want := release.platformSHAs[platform]
-		if got := assigned[platform]; got != want {
-			problems = append(problems, fmt.Sprintf("%s: %s has SHA-256 %s, want %s", file, platform, got, want))
+	for _, sum := range release.shas {
+		if got := assigned[sum.platform]; got != sum.sha {
+			problems = append(problems, fmt.Sprintf("%s: %s has SHA-256 %s, want %s", file, sum.platform, got, sum.sha))
 		}
 	}
 	return problems
@@ -404,6 +510,10 @@ func TestPinnedDownloadsAreDatedRefuse(t *testing.T) {
 			"linux_amd64) echo dc630590c953347789d08f8ebf57c7d8094db89100785fcd94b1cddeac791804 ;;\n    linux_arm64) echo 0d6be741479eddd2c8644a288990c04f3df0d609bbc1599a005532a9dff63509 ;;",
 			"linux_amd64 has SHA-256"},
 		{"syft's version moved in its script only", "scripts/install-syft.sh", "SYFT_VERSION=1.42.3", "SYFT_VERSION=1.43.0", "doesn't name that version"},
+		{"swapped Darwin checksums", "scripts/install-syft.sh",
+			"darwin_amd64) echo c00d01b7c43504708c8922d643d1cbaefa62ca8876baa4d2c2cf4c3be43707a9 ;;\n    darwin_arm64) echo d71ee7db2be0fe2e96f679fd9d69ef04274cc86c8604707797080a21070b3f32 ;;",
+			"darwin_amd64) echo d71ee7db2be0fe2e96f679fd9d69ef04274cc86c8604707797080a21070b3f32 ;;\n    darwin_arm64) echo c00d01b7c43504708c8922d643d1cbaefa62ca8876baa4d2c2cf4c3be43707a9 ;;",
+			"darwin_amd64"},
 		{"a pinned checksum used in another file", "Makefile", "\nPROVIDER_NAME", "\n# f95aaa9016dd4e92c7d70691167a6d96dbb5d8acffd61eba1cb4335d364a7840\nPROVIDER_NAME", "but pinUses names [\".github/workflows/ci.yml\"]"},
 		{"a shorter cooldown", ".github/dependabot.yml", "default-days: 7", "default-days: 3", "3-day cooldown"},
 	} {
@@ -452,6 +562,32 @@ func TestPinnedDownloadsRejectDuplicatePlatforms(t *testing.T) {
 	})
 }
 
+func TestSyftChecksumArmsAreUniqueAndScoped(t *testing.T) {
+	t.Parallel()
+	files := trackedFileTexts(t, repoRoot(t))
+	releases, problems := readPinnedReleases([]byte(files[pinFile]))
+	if len(problems) > 0 {
+		t.Fatal(problems)
+	}
+	darwin := "darwin_amd64) echo c00d01b7c43504708c8922d643d1cbaefa62ca8876baa4d2c2cf4c3be43707a9 ;;"
+	t.Run("repeated platform", func(t *testing.T) {
+		edited := maps.Clone(files)
+		edited["scripts/install-syft.sh"] = strings.Replace(files["scripts/install-syft.sh"], darwin, darwin+"\n    "+darwin, 1)
+		problems := pinUseProblems(edited, releases)
+		if !slices.ContainsFunc(problems, func(p string) bool { return strings.Contains(p, "repeats darwin_amd64") }) {
+			t.Fatalf("a repeated platform arm passed: %q", problems)
+		}
+	})
+	t.Run("unrelated case", func(t *testing.T) {
+		edited := maps.Clone(files)
+		other := "other_sha256() {\n  case \"$1\" in\n    darwin_amd64) echo 0d6be741479eddd2c8644a288990c04f3df0d609bbc1599a005532a9dff63509 ;;\n  esac\n}\n\n"
+		edited["scripts/install-syft.sh"] = strings.Replace(files["scripts/install-syft.sh"], "die() {", other+"die() {", 1)
+		if problems := pinUseProblems(edited, releases); len(problems) > 0 {
+			t.Fatalf("an unrelated case changed the installer comparison: %q", problems)
+		}
+	})
+}
+
 // The age rule against a scratch repository: a pin committed six days and
 // 23 hours after its release is refused, one committed seven days after
 // passes, a later commit that moves a checksum counts as pinning again, and
@@ -486,7 +622,7 @@ func TestPinAgeRefusesAReleaseUnderAWeekOld(t *testing.T) {
 	}
 	check := func(what string, now time.Time, want string) {
 		t.Helper()
-		raw, err := os.ReadFile(filepath.Join(dir, pinFile)) //nolint:gosec // the scratch repository's pin file
+		raw, err := os.ReadFile(filepath.Join(dir, pinFile))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -554,6 +690,67 @@ func TestPinAgeRefusesAReleaseUnderAWeekOld(t *testing.T) {
 	}
 }
 
+func TestWorkflowAdoptionMatchesTheCLI(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	git := func(env []string, args ...string) {
+		t.Helper()
+		cmd := exec.Command("git", append([]string{"-C", dir, "-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false"}, args...)...)
+		cmd.Env = append(slices.DeleteFunc(slices.Clone(os.Environ()), func(value string) bool {
+			return strings.HasPrefix(value, "GIT_DIR=") || strings.HasPrefix(value, "GIT_WORK_TREE=") || strings.HasPrefix(value, "GIT_INDEX_FILE=")
+		}), env...)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %s: %v: %s", strings.Join(args, " "), err, out)
+		}
+	}
+	write := func(name, text string) {
+		t.Helper()
+		path := filepath.Join(dir, filepath.FromSlash(name))
+		if err := os.MkdirAll(filepath.Dir(path), 0o750); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte(text), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	commitAt := func(at time.Time) {
+		t.Helper()
+		stamp := at.Format(time.RFC3339)
+		git(nil, "add", "-A")
+		git([]string{"GIT_AUTHOR_DATE=" + stamp, "GIT_COMMITTER_DATE=" + stamp}, "commit", "-q", "-m", "workflow")
+	}
+	january := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	february := time.Date(2026, 2, 9, 0, 0, 0, 0, time.UTC)
+	released := time.Date(2026, 2, 1, 0, 0, 0, 0, time.UTC)
+	pinned := time.Date(2026, 2, 20, 0, 0, 0, 0, time.UTC)
+	git(nil, "init", "-q")
+	write(".github/workflows/ci.yml", "jobs:\n  test:\n    steps:\n      - uses: hashicorp/setup-terraform@v3\n        with:\n          terraform_version: \"1.11.4\"\n")
+	commitAt(january)
+	write(".github/workflows/ci.yml", "jobs:\n  test:\n    steps:\n      - uses: hashicorp/setup-terraform@v3\n        with:\n          terraform_version: \"1.12.0\"\n      - uses: opentofu/setup-opentofu@v1\n        with:\n          tofu_version: 1.11.4\n")
+	commitAt(february)
+	write(pinFile, "tofu 1.11.4 linux_amd64 "+strings.Repeat("a", 64)+"\ntofu 1.11.4 released "+released.Format(time.RFC3339)+"\n")
+	commitAt(pinned)
+
+	releases, problems := readPinnedReleases([]byte("tofu 1.11.4 linux_amd64 " + strings.Repeat("a", 64) + "\ntofu 1.11.4 released " + released.Format(time.RFC3339) + "\n"))
+	if len(problems) > 0 {
+		t.Fatal(problems)
+	}
+	adopted, err := workflowAdoptions(dir, releases)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !adopted["tofu 1.11.4"].Equal(february) {
+		t.Errorf("OpenTofu adoption is %s, want %s", adopted["tofu 1.11.4"], february)
+	}
+	committed, err := lineCommitTimes(dir, pinFile, pinned)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if problems := pinAgeProblems(releases, committed, pinned, adopted); len(problems) > 0 {
+		t.Errorf("the eight-day-old OpenTofu pin was refused: %q", problems)
+	}
+}
+
 var pinAge = flag.String("pin-age", "", `make pin-age-check: "check" reads git blame for when each pin was committed`)
 
 // make pin-age-check. It needs the history, so it runs where CI fetches all
@@ -563,7 +760,7 @@ func TestPinsWereAWeekOldWhenPinned(t *testing.T) {
 		t.Skip("not run: make pin-age-check runs it with -pin-age=check")
 	}
 	root := repoRoot(t)
-	raw, err := os.ReadFile(filepath.Join(root, pinFile)) //nolint:gosec // the repository's pin file
+	raw, err := os.ReadFile(filepath.Join(root, pinFile))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -598,6 +795,8 @@ func vendorReleaseTime(tool, version, digest string, get fetcher) (time.Time, er
 		u, field = "https://api.github.com/repos/opentofu/opentofu/releases/tags/v"+version, "published_at"
 	case "syft":
 		u, field = "https://api.github.com/repos/anchore/syft/releases/tags/v"+version, "published_at"
+	case "scorecard":
+		u, field = "https://api.github.com/repos/ossf/scorecard/releases/tags/v"+version, "published_at"
 	case "tla2tools":
 		u, field = "https://api.github.com/repos/tlaplus/tlaplus/releases/tags/v"+version, "published_at"
 	case "zizmor":
@@ -639,7 +838,7 @@ func pinDateProblems(releases []*pinnedRelease, get fetcher) []string {
 	for _, r := range releases {
 		digest := ""
 		if len(r.shas) > 0 {
-			digest = r.shas[0]
+			digest = r.shas[0].sha
 		}
 		vendor, err := vendorReleaseTime(r.tool, r.version, digest, get)
 		switch {
@@ -660,7 +859,7 @@ func TestPinnedReleaseDatesAreTheVendors(t *testing.T) {
 	if *pinDates != "check" {
 		t.Skip("not run: make pin-dates-check runs it with -pin-dates=check")
 	}
-	raw, err := os.ReadFile(filepath.Join(repoRoot(t), pinFile)) //nolint:gosec // the repository's pin file
+	raw, err := os.ReadFile(filepath.Join(repoRoot(t), pinFile))
 	if err != nil {
 		t.Fatal(err)
 	}

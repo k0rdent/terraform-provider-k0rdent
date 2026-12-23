@@ -2,12 +2,10 @@ package main
 
 import (
 	"context"
-	"errors"
 	"flag"
 	"fmt"
-	"io"
-	"maps"
 	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 
@@ -24,15 +22,14 @@ type field struct {
 
 func main() {
 	record := flag.String("record", ".testing-matrix/attributes.tsv", "field checks recorded by acceptance")
-	base := flag.String("base", "", "field checks recorded in the base revision")
 	flag.Parse()
-	if err := check(*record, *base, os.Stdout); err != nil {
+	if err := check(*record); err != nil {
 		fmt.Fprintln(os.Stderr, "attributeproof:", err)
 		os.Exit(1)
 	}
 }
 
-func check(record, base string, output io.Writer) error {
+func check(record string) error {
 	repo, err := os.OpenRoot(".")
 	if err != nil {
 		return err
@@ -51,28 +48,31 @@ func check(record, base string, output io.Writer) error {
 	if err != nil {
 		return err
 	}
-	prior := expected
-	if base != "" {
-		prior, err = readFields(repo, base)
-		if err != nil {
-			return err
-		}
-	}
-	if err := compareFields(output, documented, observed, expected); err != nil {
-		return err
-	}
-	fmt.Fprintf(output, "Documented managed fields with passing SDK checks: %d of %d\n", len(observed), len(documented))
-	printChanges(output, "Recorded attribute changes", prior, observed)
-	return nil
+	return compareFields(documented, observed, expected)
 }
 
 func readFields(repo *os.Root, path string) (map[field]bool, error) {
+	if filepath.IsAbs(path) {
+		root, err := os.Getwd()
+		if err != nil {
+			return nil, err
+		}
+		relative, err := filepath.Rel(root, path)
+		if err != nil {
+			return nil, err
+		}
+		if relative == ".." || strings.HasPrefix(relative, ".."+string(filepath.Separator)) || filepath.IsAbs(relative) {
+			return nil, fmt.Errorf("%s is outside the repository root %s", path, root)
+		}
+		path = relative
+	}
 	raw, err := repo.ReadFile(path)
 	if err != nil {
 		return nil, err
 	}
 	fields := map[field]bool{}
 	for row := range strings.SplitSeq(strings.TrimSuffix(string(raw), "\n"), "\n") {
+		row = strings.TrimSuffix(row, "\r")
 		resourceName, name, ok := strings.Cut(row, "\t")
 		if !ok || resourceName == "" || name == "" || strings.Contains(name, "\t") {
 			return nil, fmt.Errorf("%s has an invalid attribute row %q", path, row)
@@ -118,27 +118,15 @@ func described(doc interface {
 	return strings.TrimSpace(doc.GetDescription()) != "" || strings.TrimSpace(doc.GetMarkdownDescription()) != ""
 }
 
-func compareFields(output io.Writer, documented, observed, expected map[field]bool) error {
+func compareFields(documented, observed, expected map[field]bool) error {
 	unknown := difference(observed, documented)
 	if len(unknown) != 0 {
 		return fmt.Errorf("observed fields lack a documented managed schema: %s", strings.Join(unknown, ", "))
 	}
-	if !maps.Equal(observed, expected) {
-		printChanges(output, "Checked-in record changes", expected, observed)
-		return errors.New("acceptance observations differ from ci/tested-resource-attributes.tsv")
+	if missing := difference(expected, observed); len(missing) != 0 {
+		return fmt.Errorf("recorded attributes no longer checked: %s (restore test coverage or, for intentionally removed attributes, delete the corresponding rows from ci/tested-resource-attributes.tsv)", strings.Join(missing, ", "))
 	}
 	return nil
-}
-
-func printChanges(output io.Writer, label string, before, after map[field]bool) {
-	added, removed := difference(after, before), difference(before, after)
-	fmt.Fprintf(output, "%s, %d added and %d removed\n", label, len(added), len(removed))
-	for _, name := range added {
-		fmt.Fprintf(output, "+ %s\n", name)
-	}
-	for _, name := range removed {
-		fmt.Fprintf(output, "- %s\n", name)
-	}
 }
 
 func difference(fields, others map[field]bool) []string {

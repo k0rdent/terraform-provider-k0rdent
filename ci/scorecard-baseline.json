@@ -1,0 +1,98 @@
+{
+  "measured": "2026-12-15",
+  "scorecard": "v5.7.0",
+  "commit": "a36b6652c2b1da4ee8f23b5971c8d2746b3addb3",
+  "score": 7.4,
+  "checks": [
+    {
+      "name": "Binary-Artifacts",
+      "weight": 7.5,
+      "score": 10
+    },
+    {
+      "name": "Branch-Protection",
+      "weight": 7.5,
+      "score": 8
+    },
+    {
+      "name": "CI-Tests",
+      "weight": 2.5,
+      "score": 10
+    },
+    {
+      "name": "CII-Best-Practices",
+      "weight": 2.5,
+      "score": 0
+    },
+    {
+      "name": "Code-Review",
+      "weight": 7.5,
+      "score": 10
+    },
+    {
+      "name": "Contributors",
+      "weight": 2.5,
+      "score": 10
+    },
+    {
+      "name": "Dangerous-Workflow",
+      "weight": 10,
+      "score": 10
+    },
+    {
+      "name": "Dependency-Update-Tool",
+      "weight": 7.5,
+      "score": 10
+    },
+    {
+      "name": "Fuzzing",
+      "weight": 5,
+      "score": 0
+    },
+    {
+      "name": "License",
+      "weight": 2.5,
+      "score": 10
+    },
+    {
+      "name": "Maintained",
+      "weight": 7.5,
+      "score": 0
+    },
+    {
+      "name": "Packaging",
+      "weight": 5,
+      "score": -1
+    },
+    {
+      "name": "Pinned-Dependencies",
+      "weight": 5,
+      "score": 8
+    },
+    {
+      "name": "SAST",
+      "weight": 5,
+      "score": 0
+    },
+    {
+      "name": "Security-Policy",
+      "weight": 5,
+      "score": 10
+    },
+    {
+      "name": "Signed-Releases",
+      "weight": 7.5,
+      "score": 10
+    },
+    {
+      "name": "Token-Permissions",
+      "weight": 7.5,
+      "score": 10
+    },
+    {
+      "name": "Vulnerabilities",
+      "weight": 7.5,
+      "score": 5
+    }
+  ]
+}
