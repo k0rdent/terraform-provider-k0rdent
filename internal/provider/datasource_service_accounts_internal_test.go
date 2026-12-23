@@ -18,11 +18,7 @@ func readAccounts(t *testing.T, routes map[string]http.HandlerFunc, set map[stri
 	resp := readTestDataSource(t, &serviceAccountsDataSource{dataSourceBase: dataSourceBase{meta: testClusterMeta(t, api.URL, time.Minute)}}, set)
 	var got serviceAccountsModel
 	resp.Diagnostics.Append(resp.State.Get(context.Background(), &got)...)
-	var views []serviceAccountView
-	if !got.ServiceAccounts.IsNull() {
-		resp.Diagnostics.Append(got.ServiceAccounts.ElementsAs(context.Background(), &views, false)...)
-	}
-	return views, resp
+	return got.ServiceAccounts, resp
 }
 
 func readCredentials(t *testing.T, routes map[string]http.HandlerFunc, set map[string]tftypes.Value) ([]serviceAccountCredentialView, datasource.ReadResponse) {
@@ -31,11 +27,7 @@ func readCredentials(t *testing.T, routes map[string]http.HandlerFunc, set map[s
 	resp := readTestDataSource(t, &serviceAccountCredentialsDataSource{dataSourceBase: dataSourceBase{meta: testClusterMeta(t, api.URL, time.Minute)}}, set)
 	var got serviceAccountCredentialsModel
 	resp.Diagnostics.Append(resp.State.Get(context.Background(), &got)...)
-	var views []serviceAccountCredentialView
-	if !got.Issued.IsNull() {
-		resp.Diagnostics.Append(got.Issued.ElementsAs(context.Background(), &views, false)...)
-	}
-	return views, resp
+	return got.Issued, resp
 }
 
 func ids[T any](rows []T, id func(T) string) []string {

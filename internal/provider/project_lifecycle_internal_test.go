@@ -1516,7 +1516,7 @@ func TestProjectsListReadsPastAFullPageWithoutATotal(t *testing.T) {
 	defer server.Close()
 
 	ctx := context.Background()
-	ds := &projectsDataSource{meta: testClusterMeta(t, server.URL, time.Minute)}
+	ds := &projectsDataSource{dataSourceBase: dataSourceBase{meta: testClusterMeta(t, server.URL, time.Minute)}}
 	var s datasource.SchemaResponse
 	ds.Schema(ctx, datasource.SchemaRequest{}, &s)
 	typ, ok := s.Schema.Type().TerraformType(ctx).(tftypes.Object)

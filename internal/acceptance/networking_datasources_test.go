@@ -61,6 +61,39 @@ data %q "read" {
 	})
 }
 
+func TestAccNetworkingDataSources_InfiniBandNetworkProjectsItsPKey(t *testing.T) {
+	fakeOnly(t, "it uses the fake's writable InfiniBand fabric")
+	t.Parallel()
+	const name = "acc-ib-datasource"
+	accTest(t, resource.TestCase{
+		ProtoV6ProviderFactories: protoV6,
+		CheckDestroy:             checkGone(networkType, networkPath),
+		Steps: []resource.TestStep{{
+			Config: fmt.Sprintf(`
+resource %[1]q "test" {
+  id = %[2]q
+  infiniband = {
+    partition = "training"
+    pkey      = "0x10"
+  }
+}
+
+data %[1]q "read" {
+  id         = %[1]s.test.id
+  depends_on = [%[1]s.test]
+}
+`, networkType, name),
+			Check: resource.ComposeAggregateTestCheckFunc(
+				resource.TestCheckResourceAttr(networkDataAddr, "type", "infiniband"),
+				resource.TestCheckResourceAttr(networkDataAddr, "partition", "training"),
+				resource.TestCheckResourceAttr(networkDataAddr, "pkey", "0x10"),
+				resource.TestCheckNoResourceAttr(networkDataAddr, "vlan_id"),
+				resource.TestCheckNoResourceAttr(networkDataAddr, "mtu"),
+			),
+		}},
+	})
+}
+
 // vpcDefaultGroupConfig reads the default group of a cluster's VPC. The id is
 // random, so it comes off the VPC's binding, which holds only that group
 // until something else is bound.

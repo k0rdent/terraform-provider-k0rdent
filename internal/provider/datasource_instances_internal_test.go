@@ -80,7 +80,7 @@ func TestTheSingularReadsFailOnA404(t *testing.T) {
 	meta := testClusterMeta(t, server.URL, time.Minute)
 
 	for name, ds := range map[string]datasource.DataSource{
-		"organization": &organizationDataSource{meta: meta},
+		"organization": &organizationDataSource{dataSourceBase: dataSourceBase{meta: meta}},
 		"instance":     &instanceDataSource{dataSourceBase: dataSourceBase{meta: meta}},
 	} {
 		resp := readTestDataSource(t, ds, map[string]tftypes.Value{"id": str("missing")})
@@ -152,10 +152,7 @@ func TestInstancesKeepClusterUIDAcrossPages(t *testing.T) {
 	if diags := resp.State.Get(t.Context(), &got); diags.HasError() {
 		t.Fatal(diags.Errors())
 	}
-	var ids []string
-	if diags := got.IDs.ElementsAs(t.Context(), &ids, false); diags.HasError() {
-		t.Fatal(diags.Errors())
-	}
+	ids := got.IDs
 	if !slices.Equal(cursors, []string{"", "next"}) || !slices.Equal(ids, []string{"a", "b"}) || len(got.Instances) != 2 {
 		t.Fatalf("cursors %q, ids %q, want both pages and only the current cluster's hosts", cursors, ids)
 	}

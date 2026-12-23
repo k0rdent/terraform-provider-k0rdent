@@ -94,17 +94,16 @@ func checkWebhookLostCreateWarning(t *testing.T, endpoint, older, after string, 
 	source.Schema(ctx, datasource.SchemaRequest{}, &listSchema)
 	listed := datasource.ReadResponse{State: tfsdk.State{Schema: listSchema.Schema}}
 	data := webhookSubscriptionsModel{
-		URL:           types.StringValue(endpoint),
-		Subscriptions: types.ListNull(types.ObjectType{AttrTypes: webhookSubscriptionViewTypes()}),
+		URL: types.StringValue(endpoint),
 	}
 	if diags := listed.State.Set(ctx, &data); diags.HasError() {
 		t.Fatal(diags)
 	}
 	source.Read(ctx, datasource.ReadRequest{Config: tfsdk.Config(listed.State)}, &listed)
 	listed.Diagnostics.Append(listed.State.Get(ctx, &data)...)
-	if listed.Diagnostics.HasError() || len(data.Subscriptions.Elements()) != count {
+	if listed.Diagnostics.HasError() || len(data.Subscriptions) != count {
 		t.Fatalf("URL lookup found %d subscriptions, want %d: %s",
-			len(data.Subscriptions.Elements()), count, diagText(listed.Diagnostics))
+			len(data.Subscriptions), count, diagText(listed.Diagnostics))
 	}
 
 	warning := diagText(created.Diagnostics.Warnings())

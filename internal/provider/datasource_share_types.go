@@ -9,10 +9,10 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/datasource"
 	"github.com/hashicorp/terraform-plugin-framework/datasource/schema"
 	"github.com/hashicorp/terraform-plugin-framework/diag"
-	"github.com/hashicorp/terraform-plugin-framework/schema/validator"
 	"github.com/hashicorp/terraform-plugin-framework/types"
 
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent"
+	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent/behavior"
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent/filestore"
 )
 
@@ -23,15 +23,15 @@ var (
 	_ datasource.DataSourceWithConfigure = (*shareTypeDataSource)(nil)
 )
 
-const (
-	shareTypeDataSourceSuffix = "share_type"
-)
+func newShareTypesDataSource() datasource.DataSource {
+	return &shareTypesDataSource{dataSourceBase: dataSourceBase{suffix: shareTypesDataSourceSuffix}}
+}
+func newShareTypeDataSource() datasource.DataSource {
+	return &shareTypeDataSource{dataSourceBase: dataSourceBase{suffix: nameShareType}}
+}
 
-func newShareTypesDataSource() datasource.DataSource { return &shareTypesDataSource{} }
-func newShareTypeDataSource() datasource.DataSource  { return &shareTypeDataSource{} }
-
-type shareTypesDataSource struct{ meta *Meta }
-type shareTypeDataSource struct{ meta *Meta }
+type shareTypesDataSource struct{ dataSourceBase }
+type shareTypeDataSource struct{ dataSourceBase }
 
 type shareTypeEntryModel struct {
 	ID             types.String `tfsdk:"id"`
@@ -47,7 +47,7 @@ type shareTypesModel struct {
 	DisplayNameRegex types.String          `tfsdk:"display_name_regex"`
 	State            types.String          `tfsdk:"state"`
 	ShareTypes       []shareTypeEntryModel `tfsdk:"share_types"`
-	IDs              types.List            `tfsdk:"ids"`
+	IDs              []string              `tfsdk:"ids"`
 }
 
 type shareTypeModel struct {
@@ -57,45 +57,22 @@ type shareTypeModel struct {
 
 func shareTypeEntryAttributes() map[string]schema.Attribute {
 	return map[string]schema.Attribute{
-		"id": schema.StringAttribute{
-			Computed: true,
-			MarkdownDescription: "The class id, and the value a file store sets as its " +
-				"`share_type`. Named by capability, for example `general` or `high-speed`, never " +
-				"after a vendor, product or array. Stable: an id is not reused for a different " +
-				"capability.",
-		},
-		nameDisplayName: schema.StringAttribute{
-			Computed:            true,
-			MarkdownDescription: "Human-friendly name, suitable for a picker.",
-		},
-		"capabilities": schema.MapAttribute{
-			Computed:    true,
-			ElementType: types.StringType,
-			MarkdownDescription: "Capability facts about the class as flat key/value pairs, for " +
-				"example `protocol = \"nfs\"` or `tier = \"performance\"`.\n\n" +
-				"The set of keys is not fixed, so read the ones you know and ignore the rest. " +
-				"Values are drawn from a capability vocabulary only: the backing hardware cannot " +
-				"be inferred from this map and must not be guessed at.",
-		},
-		"max_capacity_gib": schema.Int64Attribute{
-			Computed: true,
-			MarkdownDescription: "The largest `capacity_gib` one store can be given from this class. " +
-				"Null when the class sets no ceiling of its own.",
-		},
-		nameState: schema.StringAttribute{
-			Computed: true,
-			MarkdownDescription: "The class's lifecycle state. Only an `active` class can be " +
-				"provisioned from.",
-		},
-		nameSelfLink: schema.StringAttribute{
-			Computed:            true,
-			MarkdownDescription: "Platform-defined reference to this class.",
-		},
+		"id": computedString("The class id, and the value a file store sets as its " +
+			"`share_type`. Named by capability, for example `general` or `high-speed`, never " +
+			"after a vendor, product or array. Stable: an id is not reused for a different " +
+			"capability."),
+		nameDisplayName: computedString("Human-friendly name, suitable for a picker."),
+		"capabilities": computedStringMap("Capability facts about the class as flat key/value pairs, for " +
+			"example `protocol = \"nfs\"` or `tier = \"performance\"`.\n\n" +
+			"The set of keys is not fixed, so read the ones you know and ignore the rest. " +
+			"Values are drawn from a capability vocabulary only: the backing hardware cannot " +
+			"be inferred from this map and must not be guessed at."),
+		"max_capacity_gib": computedInt64("The largest `capacity_gib` one store can be given from this class. " +
+			"Null when the class sets no ceiling of its own."),
+		nameState: computedString("The class's lifecycle state. Only an `active` class can be " +
+			"provisioned from."),
+		nameSelfLink: computedString("Platform-defined reference to this class."),
 	}
-}
-
-func (d *shareTypesDataSource) Metadata(_ context.Context, _ datasource.MetadataRequest, resp *datasource.MetadataResponse) {
-	resp.TypeName = ResourceName(shareTypesDataSourceSuffix)
 }
 
 func (d *shareTypesDataSource) Schema(_ context.Context, _ datasource.SchemaRequest, resp *datasource.SchemaResponse) {
@@ -110,31 +87,18 @@ func (d *shareTypesDataSource) Schema(_ context.Context, _ datasource.SchemaRequ
 			nameRegion:           dataSourceRegionAttribute(),
 			nameDisplayNameRegex: displayNameRegexAttribute("classes"),
 			nameState:            stateFilterAttribute("classes", nameState, shareTypeStatesFilter, false),
-			"share_types": schema.ListNestedAttribute{
-				Computed: true,
-				MarkdownDescription: "The classes. Sorted by `id`.\n\nThe order survives a catalog reorder. Adding a class shifts " +
-					"indexes for any classes that sort after it. Prefer `for_each` over `[0]`.",
-				NestedObject: schema.NestedAttributeObject{Attributes: shareTypeEntryAttributes()},
-			},
-			"ids": schema.ListAttribute{
-				Computed:    true,
-				ElementType: types.StringType,
-				MarkdownDescription: "Just the ids, for `for_each` and `contains`. Sorted by `id` " +
-					"alongside `share_types`, so `ids[i]` is the id of `share_types[i]`.",
-			},
+			"share_types": computedObjectList("The classes. Sorted by `id`.\n\nThe order survives a catalog reorder. Adding a class shifts "+
+				"indexes for any classes that sort after it. Prefer `for_each` over `[0]`.", shareTypeEntryAttributes()),
+			"ids": computedStringList("Just the ids, for `for_each` and `contains`. Sorted by `id` " +
+				"alongside `share_types`, so `ids[i]` is the id of `share_types[i]`."),
 		},
 	}
 	documentDataSourceSchema(&resp.Schema, &resp.Diagnostics)
 }
 
-func (d *shareTypesDataSource) Configure(_ context.Context, req datasource.ConfigureRequest, resp *datasource.ConfigureResponse) {
-	d.meta = configureMeta(req.ProviderData, &resp.Diagnostics)
-}
-
 func (d *shareTypesDataSource) Read(ctx context.Context, req datasource.ReadRequest, resp *datasource.ReadResponse) {
 	var data shareTypesModel
-	resp.Diagnostics.Append(req.Config.Get(ctx, &data)...)
-	if resp.Diagnostics.HasError() {
+	if !getDataSourceConfig(ctx, req.Config, &data, &resp.Diagnostics) {
 		return
 	}
 	region, ok := resolveRegion(d.meta, data.Region, &resp.Diagnostics)
@@ -158,25 +122,15 @@ func (d *shareTypesDataSource) Read(ctx context.Context, req datasource.ReadRequ
 	}
 
 	data.Region = types.StringValue(region)
-	data.ShareTypes = []shareTypeEntryModel{}
-	for _, st := range shareTypes {
-		if !filter.keeps(filterSubject{displayName: st.DisplayName, state: stateString(st.State)}) {
-			continue
-		}
-		entry, d := shareTypeEntryFrom(ctx, st)
-		resp.Diagnostics.Append(d...)
-		if resp.Diagnostics.HasError() {
-			return
-		}
-		data.ShareTypes = append(data.ShareTypes, entry)
-	}
-
-	list, diags := listedIDs(ctx, data.ShareTypes, func(st shareTypeEntryModel) types.String { return st.ID })
+	data.ShareTypes, diags = keptEntries(ctx, filter, shareTypes, func(st k0rdent.ShareType) filterSubject {
+		return filterSubject{displayName: st.DisplayName, state: stateString(st.State)}
+	}, shareTypeEntryFrom)
 	resp.Diagnostics.Append(diags...)
 	if resp.Diagnostics.HasError() {
 		return
 	}
-	data.IDs = list
+
+	data.IDs = listedIDs(data.ShareTypes, func(st shareTypeEntryModel) types.String { return st.ID })
 
 	resp.Diagnostics.Append(resp.State.Set(ctx, &data)...)
 }
@@ -188,26 +142,40 @@ func (m *Meta) shareTypeScope() shareTypeScope {
 }
 
 func listShareTypes(ctx context.Context, meta *Meta, region string) ([]k0rdent.ShareType, diag.Diagnostics) {
-	var diags diag.Diagnostics
+	const noun = "storage share types"
 	scope := meta.shareTypeScope()
-	shareTypes, _ := listByToken(&diags, "storage share types", func(token *string, size *int) (page[k0rdent.ShareType], error) {
-		got, err := scope.Client.ListShareTypes(ctx, region, &k0rdent.ListShareTypesParams{PageToken: token, PageSize: size})
-		return page[k0rdent.ShareType]{items: rowsOf(got.ShareTypes), next: got.NextPageToken}, err
-	})
-	return shareTypes, diags
-}
-
-func (d *shareTypeDataSource) Metadata(_ context.Context, _ datasource.MetadataRequest, resp *datasource.MetadataResponse) {
-	resp.TypeName = ResourceName(shareTypeDataSourceSuffix)
+	// Unreadable classes count toward the total but leave holes in the page.
+	// Advance by the applied limit even when the whole page is empty.
+	paging := behavior.Paging{Limit: new(int32(catalogPageSize))}
+	includeTotal := new(true)
+	pages := 0
+	fetch := func(ctx context.Context, pos behavior.Paging) (behavior.Page[k0rdent.ShareType], error) {
+		if pages == maxCatalogPages {
+			return behavior.Page[k0rdent.ShareType]{}, errListDidNotEnd{noun: noun, maxPages: maxCatalogPages}
+		}
+		pages++
+		got, err := scope.Client.ListShareTypes(ctx, region, &k0rdent.ListShareTypesParams{
+			Offset: pos.Offset, Limit: pos.Limit, IncludeTotal: includeTotal,
+		})
+		return behavior.Page[k0rdent.ShareType]{
+			Items: derefOrNil(got.ShareTypes), Offset: got.Offset, Limit: got.Limit, Total: got.TotalCount, NextToken: got.NextPageToken,
+		}, err
+	}
+	var rows []k0rdent.ShareType
+	for row, err := range behavior.PageItemsByLimit(ctx, paging, includeTotal, fetch) {
+		if err != nil {
+			var diags diag.Diagnostics
+			addListError(&diags, noun, err)
+			return nil, diags
+		}
+		rows = append(rows, row)
+	}
+	return rows, nil
 }
 
 func (d *shareTypeDataSource) Schema(_ context.Context, _ datasource.SchemaRequest, resp *datasource.SchemaResponse) {
 	attrs := shareTypeEntryAttributes()
-	attrs["id"] = schema.StringAttribute{
-		Required:            true,
-		MarkdownDescription: "The class id, for example `general` or `high-speed`.",
-		Validators:          []validator.String{urlSafeIdentifier},
-	}
+	attrs["id"] = requiredDataSourceID("The class id, for example `general` or `high-speed`.")
 	attrs[nameRegion] = dataSourceRegionAttribute()
 
 	resp.Schema = schema.Schema{
@@ -222,14 +190,9 @@ func (d *shareTypeDataSource) Schema(_ context.Context, _ datasource.SchemaReque
 	documentDataSourceSchema(&resp.Schema, &resp.Diagnostics)
 }
 
-func (d *shareTypeDataSource) Configure(_ context.Context, req datasource.ConfigureRequest, resp *datasource.ConfigureResponse) {
-	d.meta = configureMeta(req.ProviderData, &resp.Diagnostics)
-}
-
 func (d *shareTypeDataSource) Read(ctx context.Context, req datasource.ReadRequest, resp *datasource.ReadResponse) {
 	var data shareTypeModel
-	resp.Diagnostics.Append(req.Config.Get(ctx, &data)...)
-	if resp.Diagnostics.HasError() {
+	if !getDataSourceConfig(ctx, req.Config, &data, &resp.Diagnostics) {
 		return
 	}
 	region, ok := resolveRegion(d.meta, data.Region, &resp.Diagnostics)

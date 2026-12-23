@@ -15,18 +15,16 @@ var (
 
 const organizationDataSourceSuffix = "organization"
 
-func newOrganizationDataSource() datasource.DataSource { return &organizationDataSource{} }
+func newOrganizationDataSource() datasource.DataSource {
+	return &organizationDataSource{dataSourceBase: dataSourceBase{suffix: organizationDataSourceSuffix}}
+}
 
-type organizationDataSource struct{ meta *Meta }
+type organizationDataSource struct{ dataSourceBase }
 
 type organizationDataSourceModel struct {
 	organizationEntryModel
 
 	CreatedAt types.String `tfsdk:"created_at"`
-}
-
-func (d *organizationDataSource) Metadata(_ context.Context, _ datasource.MetadataRequest, resp *datasource.MetadataResponse) {
-	resp.TypeName = ResourceName(organizationDataSourceSuffix)
 }
 
 func (d *organizationDataSource) Schema(_ context.Context, _ datasource.SchemaRequest, resp *datasource.SchemaResponse) {
@@ -46,45 +44,22 @@ func (d *organizationDataSource) Schema(_ context.Context, _ datasource.SchemaRe
 				MarkdownDescription: "The organization's id.",
 				Validators:          idValidators(),
 			},
-			nameDisplayName: schema.StringAttribute{
-				Computed:            true,
-				MarkdownDescription: "Human-friendly name. Null for an organization created before the platform required one.",
-			},
-			nameDescription: schema.StringAttribute{
-				Computed: true,
-				MarkdownDescription: "Free-form text describing it, for people to read. Null for an " +
-					"organization created before the platform required a description.",
-			},
-			nameStatus: schema.StringAttribute{
-				Computed: true,
-				MarkdownDescription: "Lifecycle status. `active` is usable. The platform can hold an organization in `suspended` or " +
-					"`disabled`. Creation reports `provisioning` or `failed`. `deleting` means the platform " +
-					"accepted a teardown.",
-			},
-			nameCreatedAt: schema.StringAttribute{
-				Computed:            true,
-				MarkdownDescription: "When the organization was created, as RFC 3339.",
-			},
-			nameSelfLink: schema.StringAttribute{
-				Computed:            true,
-				MarkdownDescription: "Platform-defined reference to this organization.",
-			},
+			nameDisplayName: computedString("Human-friendly name. Null for an organization created before the platform required one."),
+			nameDescription: computedString("Free-form text describing it, for people to read. Null for an " +
+				"organization created before the platform required a description."),
+			nameStatus: computedString("Lifecycle status. `active` is usable. The platform can hold an organization in `suspended` or " +
+				"`disabled`. Creation reports `provisioning` or `failed`. `deleting` means the platform " +
+				"accepted a teardown."),
+			nameCreatedAt: computedString("When the organization was created, as RFC 3339."),
+			nameSelfLink:  computedString("Platform-defined reference to this organization."),
 		},
 	}
 	documentDataSourceSchema(&resp.Schema, &resp.Diagnostics)
 }
 
-func (d *organizationDataSource) Configure(_ context.Context, req datasource.ConfigureRequest, resp *datasource.ConfigureResponse) {
-	d.meta = configureMeta(req.ProviderData, &resp.Diagnostics)
-}
-
 func (d *organizationDataSource) Read(ctx context.Context, req datasource.ReadRequest, resp *datasource.ReadResponse) {
 	var data organizationDataSourceModel
-	resp.Diagnostics.Append(req.Config.Get(ctx, &data)...)
-	if resp.Diagnostics.HasError() {
-		return
-	}
-	if !providerConfigured(d.meta, &resp.Diagnostics) {
+	if !getDataSourceConfig(ctx, req.Config, &data, &resp.Diagnostics) || !providerConfigured(d.meta, &resp.Diagnostics) {
 		return
 	}
 

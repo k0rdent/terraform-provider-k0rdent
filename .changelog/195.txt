@@ -1,0 +1,7 @@
+```release-note:bug
+data-source/k0rdent_share_type: Reject replies that identify a different share type or region
+```
+
+```release-note:bug
+data-source/k0rdent_share_types: Reject list replies with share types from a different region
+```

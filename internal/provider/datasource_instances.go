@@ -46,7 +46,7 @@ type instancesModel struct {
 	NodePool      types.String         `tfsdk:"node_pool"`
 	State         types.String         `tfsdk:"state"`
 	Instances     []instanceEntryModel `tfsdk:"instances"`
-	IDs           types.List           `tfsdk:"ids"`
+	IDs           []string             `tfsdk:"ids"`
 }
 
 type instanceEntryModel struct {
@@ -137,9 +137,9 @@ func instanceEntryOf(in instance.Observation) instanceEntryModel {
 		NetworkInterfaces: []instanceInterfaceModel{},
 		Inventory:         instanceInventoryOf(in.Inventory),
 	}
-	for _, nic := range rowsOf(in.NetworkConfiguration) {
+	for _, nic := range derefOrNil(in.NetworkConfiguration) {
 		ips := []types.String{}
-		for _, ip := range rowsOf(nic.IpAddresses) {
+		for _, ip := range derefOrNil(nic.IpAddresses) {
 			ips = append(ips, types.StringValue(ip))
 		}
 		e.NetworkInterfaces = append(e.NetworkInterfaces, instanceInterfaceModel{
@@ -239,12 +239,7 @@ func (d *instancesDataSource) Read(ctx context.Context, req datasource.ReadReque
 	data.Project = types.StringValue(target.project)
 	data.Instances = entries
 
-	list, diags := listedIDs(ctx, data.Instances, func(in instanceEntryModel) types.String { return in.ID })
-	resp.Diagnostics.Append(diags...)
-	if resp.Diagnostics.HasError() {
-		return
-	}
-	data.IDs = list
+	data.IDs = listedIDs(data.Instances, func(in instanceEntryModel) types.String { return in.ID })
 
 	resp.Diagnostics.Append(resp.State.Set(ctx, &data)...)
 }

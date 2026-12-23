@@ -16,6 +16,7 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/attr"
 	"github.com/hashicorp/terraform-plugin-framework/datasource"
 	"github.com/hashicorp/terraform-plugin-framework/datasource/schema"
+	"github.com/hashicorp/terraform-plugin-framework/diag"
 	"github.com/hashicorp/terraform-plugin-framework/path"
 	"github.com/hashicorp/terraform-plugin-framework/schema/validator"
 	"github.com/hashicorp/terraform-plugin-framework/tfsdk"
@@ -85,6 +86,45 @@ func TestTheFilterKeepsOnlyWhatMatchesEveryPart(t *testing.T) {
 		if got := tc.filter.keeps(tc.in); got != tc.keep {
 			t.Errorf("%s: keeps = %v, want %v", tc.name, got, tc.keep)
 		}
+	}
+}
+
+// The catalog reads project only the rows the filter keeps, in order, read an
+// empty result as an empty list, and stop at the first row they can't project.
+func TestKeptEntriesProjectWhatTheFilterKeeps(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	rows := []string{"prod-a", "lab-b", "prod-c"}
+	byName := func(name string) filterSubject { return filterSubject{displayName: &name} }
+	project := func(_ context.Context, name string) (string, diag.Diagnostics) {
+		return strings.ToUpper(name), nil
+	}
+
+	got, diags := keptEntries(ctx, objectFilter{displayName: regexp.MustCompile("^prod-")}, rows, byName, project)
+	if diags.HasError() || strings.Join(got, ",") != "PROD-A,PROD-C" {
+		t.Errorf("kept %q (%v), want PROD-A,PROD-C", got, diags)
+	}
+
+	got, diags = keptEntries(ctx, objectFilter{displayName: regexp.MustCompile("^none")}, rows, byName, project)
+	if diags.HasError() || got == nil || len(got) != 0 {
+		t.Errorf("a filter that keeps nothing gave %#v (%v), want an empty list", got, diags)
+	}
+
+	var projected []string
+	failing := func(_ context.Context, name string) (string, diag.Diagnostics) {
+		projected = append(projected, name)
+		var d diag.Diagnostics
+		if name == "lab-b" {
+			d.AddError("unreadable row", name)
+		}
+		return name, d
+	}
+	if got, diags := keptEntries(ctx, objectFilter{}, rows, byName, failing); !diags.HasError() || got != nil {
+		t.Errorf("a failed projection gave %q (%v), want the error and no rows", got, diags)
+	}
+	if strings.Join(projected, ",") != "prod-a,lab-b" {
+		t.Errorf("projected %q, want it to stop after lab-b", projected)
 	}
 }
 
@@ -208,7 +248,7 @@ func TestTheNetworksFilterAfterReadingEveryPage(t *testing.T) {
 	}))
 	t.Cleanup(server.Close)
 
-	resp := readTestDataSource(t, &networksDataSource{meta: testClusterMeta(t, server.URL, time.Minute)},
+	resp := readTestDataSource(t, &networksDataSource{dataSourceBase: dataSourceBase{meta: testClusterMeta(t, server.URL, time.Minute)}},
 		map[string]tftypes.Value{
 			"tags":               tfTags(map[string]string{"env": "prod"}),
 			"display_name_regex": str("^prod-"),
@@ -222,8 +262,7 @@ func TestTheNetworksFilterAfterReadingEveryPage(t *testing.T) {
 	if len(got.Networks) != 1 || got.Networks[0].ID.ValueString() != "d" {
 		t.Fatalf("kept %v, want only d", got.Networks)
 	}
-	var ids []string
-	resp.Diagnostics.Append(got.IDs.ElementsAs(context.Background(), &ids, false)...)
+	ids := got.IDs
 	if len(ids) != 1 || ids[0] != "d" {
 		t.Errorf("ids = %v, want [d] at the same positions as networks", ids)
 	}
@@ -287,7 +326,9 @@ func TestAStateTheListTakesReachesThePlatform(t *testing.T) {
 				map[string]any{"id": "a", "organizationId": "o", "status": "active"},
 				map[string]any{"id": "b", "organizationId": "o", "status": "suspended"},
 			}},
-			ds: func(m *Meta) datasource.DataSource { return &projectsDataSource{meta: m} },
+			ds: func(m *Meta) datasource.DataSource {
+				return &projectsDataSource{dataSourceBase: dataSourceBase{meta: m}}
+			},
 			count: func(_ *testing.T, resp datasource.ReadResponse) int {
 				var got projectsModel
 				resp.Diagnostics.Append(resp.State.Get(context.Background(), &got)...)
@@ -402,8 +443,7 @@ func TestTheSubscriptionsFilterOnIsActive(t *testing.T) {
 		}
 		var got webhookSubscriptionsModel
 		resp.Diagnostics.Append(resp.State.Get(context.Background(), &got)...)
-		var views []webhookSubscriptionView
-		resp.Diagnostics.Append(got.Subscriptions.ElementsAs(context.Background(), &views, false)...)
+		views := got.Subscriptions
 		if len(views) != 1 || views[0].URL.ValueString() != want {
 			t.Errorf("is_active = %v kept %v, want only %s", flag, views, want)
 		}
@@ -421,7 +461,9 @@ func TestEveryListReportsNoTagsAsNull(t *testing.T) {
 				map[string]any{"id": "a", "type": "evpn", "tags": map[string]any{}},
 				map[string]any{"id": "b", "type": "evpn", "tags": token},
 			},
-			ds: func(m *Meta) datasource.DataSource { return &networksDataSource{meta: m} },
+			ds: func(m *Meta) datasource.DataSource {
+				return &networksDataSource{dataSourceBase: dataSourceBase{meta: m}}
+			},
 			tags: func(_ *testing.T, resp datasource.ReadResponse) []types.Map {
 				var got networksModel
 				resp.Diagnostics.Append(resp.State.Get(context.Background(), &got)...)
@@ -438,7 +480,9 @@ func TestEveryListReportsNoTagsAsNull(t *testing.T) {
 				map[string]any{"id": "a", "prefixLength": 24, "tags": map[string]any{}},
 				map[string]any{"id": "b", "prefixLength": 24, "tags": token},
 			},
-			ds:  func(m *Meta) datasource.DataSource { return &subnetsDataSource{meta: m} },
+			ds: func(m *Meta) datasource.DataSource {
+				return &subnetsDataSource{dataSourceBase: dataSourceBase{meta: m}}
+			},
 			set: map[string]tftypes.Value{"network": str("n")},
 			tags: func(_ *testing.T, resp datasource.ReadResponse) []types.Map {
 				var got subnetsModel
