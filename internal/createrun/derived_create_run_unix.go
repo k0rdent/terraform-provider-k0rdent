@@ -122,16 +122,27 @@ func verifyCreateDataDir(root *os.Root, path string, info fs.FileInfo, leaf bool
 	if !info.IsDir() {
 		return "", fmt.Errorf("%q must be a real directory", filepath.Join("/", path))
 	}
+	if !createDataModeAllowed(info, uid, leaf) {
+		return "", fmt.Errorf("%q: %w", filepath.Join("/", path), errSharedCreatePath)
+	}
+	problem, err := createDataDirACLProblem(root, path, info)
+	if err != nil {
+		return "", err
+	}
+	if problem != "" {
+		return "", fmt.Errorf("%q %s: %w", filepath.Join("/", path), problem, errSharedCreatePath)
+	}
+	return path, nil
+}
+
+func createDataModeAllowed(info fs.FileInfo, uid int, leaf bool) bool {
 	owned := uid == createRunUID()
 	writable := info.Mode().Perm()&0o022 != 0
 	sticky := info.Mode()&os.ModeSticky != 0
 	if !owned && uid != 0 || writable && (!sticky || leaf) {
-		return "", fmt.Errorf("%q: %w", filepath.Join("/", path), errSharedCreatePath)
+		return false
 	}
-	if leaf && !owned {
-		return "", fmt.Errorf("%q: %w", filepath.Join("/", path), errSharedCreatePath)
-	}
-	return path, nil
+	return !leaf || owned
 }
 
 // createRunUID is the user that must own reservation directories. Tests

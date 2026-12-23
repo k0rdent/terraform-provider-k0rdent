@@ -4,8 +4,11 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -579,6 +582,111 @@ func TestAuthTransportClosesTheUnsentBodyWhenTheMintFails(t *testing.T) {
 		t.Fatalf("failed mint left the body open: closed = %v, response = %v, error = %v", body.closed, reply, err)
 	}
 }
+
+// A write answered 401 goes back to the caller so a resend passes its checks.
+// The rejected bearer is still dropped for the next request.
+func TestAuthTransportReturnsAWrites401WithoutResending(t *testing.T) {
+	for _, method := range []string{http.MethodPost, http.MethodPut, http.MethodPatch, http.MethodDelete} {
+		t.Run(method, func(t *testing.T) {
+			var sends int
+			var dropped []string
+			transport := &authTransport{
+				base: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+					sends++
+					return &http.Response{StatusCode: http.StatusUnauthorized, Body: http.NoBody, Request: req}, nil
+				}),
+				origin: &url.URL{Scheme: "https", Host: "example.test"},
+				token:  func(context.Context) (string, error) { return "stale", nil },
+				reject: func(token string) { dropped = append(dropped, token) },
+			}
+			req, err := http.NewRequestWithContext(t.Context(), method, "https://example.test/resource",
+				strings.NewReader(`{"example":"value"}`))
+			if err != nil {
+				t.Fatal(err)
+			}
+			resp, err := transport.RoundTrip(req)
+			if err != nil || resp.StatusCode != http.StatusUnauthorized {
+				t.Fatalf("RoundTrip = %v, %v, want the 401", resp, err)
+			}
+			if sends != 1 || !slices.Equal(dropped, []string{"stale"}) {
+				t.Errorf("sends = %d, dropped = %q, want one send and the stale bearer dropped", sends, dropped)
+			}
+		})
+	}
+}
+
+func TestTokenCacheRefreshesAfterWallClockJump(t *testing.T) {
+	now := time.Now()
+	mints := 0
+	cache := newTokenCache(NewAPIKeyCredential("test-key", nil), 0,
+		func(context.Context, MintTokenJSONBody) (*MintTokenResult, error) {
+			mints++
+			return &MintTokenResult{
+				tokenResponseFields: tokenResponseFields{AccessToken: "test-token", TokenType: TokenResponseTokenTypeBearer},
+				ExpiresIn:           60,
+			}, nil
+		})
+	cache.clock = func() time.Time { return now }
+	if _, err := cache.get(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if deadline := now.Round(0).Add(time.Minute); cache.refreshAt != deadline {
+		t.Error("refresh deadline must contain only wall time")
+	}
+	now = now.Round(0).Add(2 * time.Minute)
+	if _, err := cache.get(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if mints != 2 {
+		t.Errorf("mints = %d, want 2 after the wall clock jumped", mints)
+	}
+}
+
+// A gateway's 401 means the write never reached the service, and it's still
+// returned: the object may have changed since the caller checked it.
+func TestAuthTransportWrite401Envelopes(t *testing.T) {
+	for name, body := range map[string]string{
+		"gateway": `{"code":"UNAUTHENTICATED","message":"bearer rejected"}`,
+		"service": `{"error":{"code":401,"message":"access refused"}}`,
+	} {
+		for _, method := range []string{http.MethodPost, http.MethodPut, http.MethodPatch, http.MethodDelete} {
+			t.Run(name+"/"+method, func(t *testing.T) { checkWrite401IsReturned(t, method, body) })
+		}
+	}
+}
+
+func checkWrite401IsReturned(t *testing.T, method, body string) {
+	t.Helper()
+	sends, rejections := 0, 0
+	req, err := http.NewRequestWithContext(t.Context(), method, "https://example.test/resource", strings.NewReader(`{"example":"value"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	transport := &authTransport{
+		origin: req.URL,
+		token:  func(context.Context) (string, error) { return "stale", nil },
+		reject: func(string) { rejections++ },
+		base: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			sends++
+			return &http.Response{StatusCode: http.StatusUnauthorized, Body: io.NopCloser(strings.NewReader(body)), Request: req}, nil
+		}),
+	}
+	resp, err := transport.RoundTrip(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if sends != 1 || rejections != 1 || resp.StatusCode != http.StatusUnauthorized {
+		t.Errorf("sends = %d, rejections = %d, status = %d, want one of each and the 401", sends, rejections, resp.StatusCode)
+	}
+	if raw, err := io.ReadAll(resp.Body); err != nil || string(raw) != body {
+		t.Errorf("returned 401 body = %q, %v, want %q", raw, err, body)
+	}
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(req *http.Request) (*http.Response, error) { return f(req) }
 
 type requestBody struct {
 	*strings.Reader

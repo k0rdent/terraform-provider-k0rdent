@@ -66,7 +66,7 @@ func (r *vpcSecurityGroupsResource) Delete(ctx context.Context, req resource.Del
 	}
 
 	if identity.uid == "" {
-		resp.Diagnostics.AddError("Cannot confirm the VPC binding", errMissingProof.Error())
+		resp.Diagnostics.AddError("Cannot confirm the VPC binding", errMissingHeldUID(scopedImportID(target)("<vpc>"), "vpc").Error())
 		return
 	}
 	owned := vpcStates.deleteTarget(identity, r.bindingReader(target, vpc))

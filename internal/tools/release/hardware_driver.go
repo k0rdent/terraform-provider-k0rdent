@@ -183,11 +183,25 @@ func hardwareGit(c *exec.Cmd) (string, error) {
 	if err := execpath.Pin(c); err != nil {
 		return "", fmt.Errorf("read release checkout: %w", err)
 	}
+	c.Env = releaseCheckoutGitEnv(c.Environ())
 	raw, err := c.Output()
 	if err != nil {
 		return "", fmt.Errorf("read release checkout: %w", err)
 	}
 	return strings.TrimSpace(string(raw)), nil
+}
+
+// Release proof commands resolve objects from their checkout directory.
+func releaseCheckoutGitEnv(environment []string) []string {
+	return slices.DeleteFunc(environment, func(entry string) bool {
+		name, _, _ := strings.Cut(entry, "=")
+		switch name {
+		case "GIT_DIR", "GIT_COMMON_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE",
+			"GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_NAMESPACE":
+			return true
+		}
+		return false
+	})
 }
 
 func requireUnusedProof(directory, basename string) error {

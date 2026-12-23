@@ -285,8 +285,8 @@ func releaseSigningToolProblems(w workflowFiles, report reportFunc) {
 		return
 	}
 	for _, s := range steps {
-		if s.line == validated && (validated < cleanup || !strings.Contains(s.text, "gnupg-public") || !strings.Contains(s.text, "--import docs/signing-key.asc")) {
-			report("release-dispatch.yml:%d must validate signatures with the committed public key after secret keyring cleanup", s.line)
+		if s.line == validated && (validated < cleanup || !strings.Contains(s.text, `GNUPGHOME="$(mktemp -d "$RUNNER_TEMP/gnupg-public.`) || !strings.Contains(s.text, "--import docs/signing-key.asc")) {
+			report("release-dispatch.yml:%d must validate signatures with the committed public key in a new mktemp -d keyring after secret keyring cleanup", s.line)
 		}
 	}
 }
@@ -821,8 +821,9 @@ func TestWorkflowActionsRefuse(t *testing.T) {
 		// The setting only in a comment, which YAML ignores.
 		{"persist-credentials: false only in a comment", []workflowEdit{{"workflows/nightly.yml", `\n(\s+)persist-credentials: false\n`, "\n${1}fetch-depth: 0  # persist-credentials: false\n"}}, "keeps its credentials"},
 		{"a signing job that keeps its keyring", []workflowEdit{{"workflows/release-dispatch.yml", `rm -rf "\$RUNNER_TEMP/gnupg"`, "true"}}, "removes $RUNNER_TEMP/gnupg"},
-		{"artifact validation beside the secret key", []workflowEdit{{"workflows/release-dispatch.yml", `(?s)(      - name: Remove the passphrase file\n)(.*?)(      - name: Validate signed release artifacts\n.*?"\$RUNNER_TEMP/release-check" artifacts "\$RUNNER_TEMP/approved/dist"\n)`, "${3}${1}${2}"}}, "must validate signatures with the committed public key after secret keyring cleanup"},
+		{"artifact validation beside the secret key", []workflowEdit{{"workflows/release-dispatch.yml", `(?s)(      - name: Remove the passphrase file\n)(.*?)(      - name: Validate signed release artifacts\n.*?"\$RUNNER_TEMP/release-check" artifacts "\$RUNNER_TEMP/approved/dist"\n)`, "${3}${1}${2}"}}, "must validate signatures with the committed public key in a new mktemp -d keyring after secret keyring cleanup"},
 		// The directory removed, with gpg-agent left running and holding the key.
+		{"artifact validation in a keyring that may already exist", []workflowEdit{{"workflows/release-dispatch.yml", `GNUPGHOME="\$\(mktemp -d "\$RUNNER_TEMP/gnupg-public\.XXXXXXXX"\)"`, `GNUPGHOME="$$RUNNER_TEMP/gnupg-public"; install -d -m 700 "$$GNUPGHOME"`}}, "must validate signatures with the committed public key in a new mktemp -d keyring after secret keyring cleanup"},
 		{"a signing job that leaves gpg-agent running", []workflowEdit{{"workflows/release-dispatch.yml", `\n[^\n]*gpgconf --homedir "\$RUNNER_TEMP/gnupg" --kill[^\n]*`, ""}}, "stops gpg-agent"},
 		// The cleanup step moved below the upload, which runs with the key
 		// still there.

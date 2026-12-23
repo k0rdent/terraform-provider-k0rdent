@@ -259,6 +259,7 @@ command ignores saved Go settings. Each named test must report a pass.
    hardware, the hardware record is missing and this check fails, even when the
    dispatch accepts the wait.
 
+   The hardware gate reads Git from the working directory, ignoring `GIT_DIR` and `GIT_WORK_TREE`.
    `make real-api-stack` builds the kind stack. [Set up the stack](TESTING.md#set-up-the-stack)
    in TESTING.md has the steps and the access it needs.
 

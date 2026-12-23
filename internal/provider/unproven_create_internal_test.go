@@ -242,6 +242,7 @@ func runUnconfirmedCreate(t *testing.T, kind unprovenKind) (resource.Resource, *
 	if held := heldUID(t.Context(), resp.Private); held != "" {
 		t.Fatalf("the unconfirmed create holds uid %q", held)
 	}
+	hidesUnprovenID(t, diagText(resp.Diagnostics), platform.sent[0])
 	return r, platform, resp
 }
 
@@ -332,7 +333,11 @@ func checkRefusedRefresh(t *testing.T, kind unprovenKind, created resource.Creat
 		t.Errorf("the refused refresh recorded uid %q", held)
 	}
 	containsAll(t, "the refusal", diagText(resp.Diagnostics), "names no ID",
-		"terraform state rm <address>", "terraform import <address> "+kind.importPrefix+id)
+		"terraform state rm <address>", "terraform import <address> "+kind.importPrefix+"<generated-id>")
+	if detail := diagText(resp.Diagnostics); !hasReimportSteps(detail, kind.importPrefix+"<generated-id>") {
+		t.Errorf("recovery commands are missing or out of order: %s", detail)
+	}
+	hidesUnprovenID(t, diagText(resp.Diagnostics), id)
 }
 
 // A body that names the ID without a UID can't be bound, so the create's
@@ -410,7 +415,8 @@ func checkUnprovenDelete(t *testing.T, kind unprovenKind, shape string) {
 	}
 	checkRefusedUnprovenState(t, created.State, resp.State, resp.Diagnostics)
 	containsAll(t, "the refusal", diagText(resp.Diagnostics), "names no ID", "sent nothing",
-		"terraform state rm <address>", "terraform import <address> "+kind.importPrefix+id)
+		"terraform state rm <address>", "terraform import <address> "+kind.importPrefix+"<generated-id>")
+	hidesUnprovenID(t, diagText(resp.Diagnostics), id)
 }
 
 // A delete whose proof read fails can't prove the object, so it sends nothing
@@ -430,7 +436,8 @@ func TestReviewDeleteProofReadErrorSendsNothing(t *testing.T) {
 				t.Fatalf("the refused delete didn't keep the row: state=%v, %v", resp.State.Raw, resp.Diagnostics)
 			}
 			containsAll(t, "the refusal", diagText(resp.Diagnostics), "Reading it before the delete failed",
-				"sent nothing", "terraform state rm <address>", "terraform import <address> "+kind.importPrefix+id)
+				"sent nothing", "terraform state rm <address>", "terraform import <address> "+kind.importPrefix+"<generated-id>")
+			hidesUnprovenID(t, diagText(resp.Diagnostics), id)
 		})
 	}
 }
@@ -475,7 +482,8 @@ func checkUnprovenUpdate(t *testing.T, kind unprovenKind, shape string) {
 		proofReadFails:        "failed",
 	}
 	containsAll(t, "the refusal", diagText(resp.Diagnostics), "Reading it before the update "+found[shape],
-		"The update sent nothing", "terraform state rm <address>", "terraform import <address> "+kind.importPrefix+id)
+		"The update sent nothing", "terraform state rm <address>", "terraform import <address> "+kind.importPrefix+"<generated-id>")
+	hidesUnprovenID(t, diagText(resp.Diagnostics), id)
 }
 
 // A refresh that reads a body naming the ID without a UID while the object is
@@ -569,5 +577,18 @@ func checkUnprovenResume(t *testing.T, base unprovenKind, shape string) {
 		t.Errorf("the refused resume changed the record or held uid %q", heldUID(t.Context(), resp.Private))
 	}
 	containsAll(t, "the refusal", diagText(resp.Diagnostics), "Reading it before the update found one that names no ID",
-		"The update sent nothing", "terraform state rm <address>", "terraform import <address> "+resume.kind.importPrefix+id)
+		"The update sent nothing", "terraform state rm <address>", "terraform import <address> "+resume.kind.importPrefix+"<generated-id>")
+	hidesUnprovenID(t, diagText(resp.Diagnostics), id)
+}
+
+// hidesUnprovenID fails when a diagnostic prints the generated ID no UID proves:
+// anyone who read it could create an object under it before the next refresh.
+func hidesUnprovenID(t *testing.T, text, id string) {
+	t.Helper()
+	if strings.Contains(text, id) {
+		t.Errorf("the diagnostic prints the unproven id %q:\n%s", id, text)
+	}
+	if !strings.Contains(text, "`terraform state show <address>` gives it") {
+		t.Errorf("the diagnostic doesn't say where to find the id:\n%s", text)
+	}
 }

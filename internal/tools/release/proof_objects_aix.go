@@ -27,6 +27,7 @@ func proofGit(dir string, cmd *exec.Cmd) ([]byte, error) {
 		return nil, err
 	}
 	cmd.Dir = dir
+	cmd.Env = releaseCheckoutGitEnv(cmd.Environ())
 	return cmd.Output()
 }
 

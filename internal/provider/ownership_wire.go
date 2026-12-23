@@ -33,6 +33,9 @@ func (w wireOwner) checkRoute(resp *http.Response) error {
 	return nil
 }
 
+// The parent segments of a project-scoped selfLink.
+const regionsSegment, projectsSegment = "regions", "projects"
+
 func (w wireOwner) scope(t clusterTarget, id string) error {
 	if conflicts(w.Region, t.region) || conflicts(w.RegionID, t.region) || conflicts(w.Project, t.project) || conflicts(w.ProjectID, t.project) {
 		return errors.New("the returned region or project conflicts with the requested scope")
@@ -49,11 +52,26 @@ func (w wireOwner) scope(t clusterTarget, id string) error {
 		return errors.New("the selfLink names another ID")
 	}
 	for i, part := range parts[:len(parts)-1] {
-		if part == "regions" && conflicts(parts[i+1], t.region) || part == "projects" && conflicts(parts[i+1], t.project) {
+		if part == regionsSegment && conflicts(parts[i+1], t.region) || part == projectsSegment && conflicts(parts[i+1], t.project) {
 			return errors.New("the selfLink names another region or project")
 		}
 	}
+	if t.region != "" && t.project != "" && !namesScope(parts[:len(parts)-1], t) {
+		return errors.New("the selfLink does not name the requested region and project")
+	}
 	return nil
+}
+
+// namesScope reports whether a project-scoped selfLink's parent path holds
+// regions/<region>/projects/<project>. A selfLink that omits either one can't
+// show the object is in the requested scope.
+func namesScope(parents []string, t clusterTarget) bool {
+	for i := 0; i+3 < len(parents); i++ {
+		if parents[i] == regionsSegment && parents[i+1] == t.region && parents[i+2] == projectsSegment && parents[i+3] == t.project {
+			return true
+		}
+	}
+	return false
 }
 
 type tagProof struct{ Token, Receipt string }

@@ -18,9 +18,8 @@ tag. On a 404, it returns `Found: false` without an error.
 
 ```go
 key := recovery.CreateKey{
-    ID:      recovery.DeriveCreateID(project, region, recovery.KindNetwork, token),
-    Token:   token,
-    Derived: true,
+    ID:    recovery.DeriveCreateID(project, region, recovery.KindNetwork, token),
+    Token: token,
 }
 receipt, err := recovery.CreateOrAdopt(ctx, key, true,
     func(ctx context.Context) (k0rdent.NetworkEVPN, recovery.CreateIdentity, int, error) {
@@ -35,7 +34,9 @@ return saveNetwork(receipt.Object)
 
 With preflight enabled, the matching read avoids another POST. With preflight
 disabled, the SDK sends the create and uses the read to resolve a 409. Inspect
-a refusal with `errors.As` and `*recovery.OwnershipError`. For an untagged resource,
-derive the ID the same way and leave the tag token empty in the `CreateKey`
-and observed identity. The caller handles any settings changes after recovery.
+a refusal with `errors.As` and `*recovery.OwnershipError`. Only the create token
+proves ownership, so an untagged resource can't be recovered this way: a
+`CreateKey` without a token owns nothing, even under a derived ID, and the
+lookup's object is refused with an `OwnershipError`. Import an untagged object
+explicitly instead. The caller handles any settings changes after recovery.
 Give every intended object its own durable token and reuse it for retries.
