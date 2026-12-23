@@ -16,6 +16,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/k0rdent/terraform-provider-k0rdent/internal/execpath"
+
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/cliout"
 )
 
@@ -25,15 +27,17 @@ const (
 )
 
 type hardwareReleaseDriver struct {
-	do        env
-	directory string
-	cliDir    string
-	progress  hardwareProgress
-	report    io.Writer
-	steps     []releaseStep
-	pipeline  []string
-	current   releaseStep
-	started   time.Time
+	do           env
+	directory    string
+	cliDir       string
+	progress     hardwareProgress
+	report       io.Writer
+	steps        []releaseStep
+	pipeline     []string
+	scopeProject scopeProjectRunner
+	current      releaseStep
+	upgradeNote  string
+	started      time.Time
 }
 
 type hardwareProgress struct {
@@ -70,8 +74,13 @@ func startHardwareRelease(ctx context.Context, e env, report io.Writer) error {
 		return err
 	}
 	driver.steps = hardwareReleaseSteps(clis)
-	driver.pipeline, err = releasePipelineCases()
-	if err != nil {
+	if e[hardwareOverrideFile] != "" {
+		return driver.finalizeOverride()
+	}
+	if err := driver.prepareScopeProject(ctx, false); err != nil {
+		return err
+	}
+	if _, err := releasePipelineCases(); err != nil {
 		return err
 	}
 	if err := driver.confirmCLIs(ctx, clis); err != nil {
@@ -83,13 +92,14 @@ func startHardwareRelease(ctx context.Context, e env, report io.Writer) error {
 	if err := driver.preservePreviousHardwareProof(e["FROM"]); err != nil {
 		return err
 	}
+	fmt.Fprintln(driver.report, "Failed-create recovery requires the separate kind.json receipt.")
 	if err := runHardwareRelease(ctx, driver.steps, driver.progress.Receipt.Steps, e["FROM"], driver.run, driver.record); err != nil {
 		return err
 	}
-	if err := verifyReceiptSteps(proofHardware, driver.progress.Receipt.Steps, driver.steps, true); err != nil {
+	if err := verifyHardwareReceipt(driver.progress.Receipt, driver.steps, "", "", true); err != nil {
 		return err
 	}
-	return writeHardwareJSON(filepath.Join(driver.directory, hardwareProofFile), driver.progress.Receipt)
+	return writeReleaseReceipt(driver.directory, driver.progress.Receipt)
 }
 
 func (d *hardwareReleaseDriver) preservePreviousHardwareProof(from string) error {
@@ -101,7 +111,7 @@ func (d *hardwareReleaseDriver) preservePreviousHardwareProof(from string) error
 	if err != nil {
 		return err
 	}
-	if from == "" || !slices.ContainsFunc(d.progress.Receipt.Steps, qualifiesForHardwareWait) {
+	if (from == "" && d.do[hardwareOverrideFile] == "") || !slices.ContainsFunc(d.progress.Receipt.Steps, qualifiesForHardwareWait) {
 		return requireUnusedProof(d.directory, hardwareProofFile)
 	}
 	if _, resumeErr := hardwareResumeIndex(d.steps, from, d.progress.Receipt.Steps); resumeErr != nil {
@@ -115,11 +125,9 @@ func (d *hardwareReleaseDriver) preservePreviousHardwareProof(from string) error
 }
 
 func newHardwareReleaseDriver(e env, report io.Writer) (*hardwareReleaseDriver, error) {
-	endpoint, err := url.Parse(e["K0RDENT_ENDPOINT"])
-	if err != nil || endpoint.Scheme != httpsScheme || endpoint.Hostname() == "" || endpoint.User != nil ||
-		endpoint.RawQuery != "" || endpoint.ForceQuery || endpoint.Fragment != "" ||
-		strings.EqualFold(endpoint.Hostname(), loopbackHostname) || net.ParseIP(endpoint.Hostname()).IsLoopback() {
-		return nil, errors.New("set K0RDENT_ENDPOINT to the HTTPS hardware API origin")
+	endpoint, err := hardwareAPIOrigin(e["K0RDENT_ENDPOINT"])
+	if err != nil {
+		return nil, err
 	}
 	if e["REAL_API_CONFIRM"] != endpoint.Host {
 		return nil, errors.New("set REAL_API_CONFIRM to the exact hardware endpoint host")
@@ -135,10 +143,11 @@ func newHardwareReleaseDriver(e env, report io.Writer) (*hardwareReleaseDriver, 
 	if strings.HasPrefix(e["REAL_API_KUBE_CONTEXT"], "kind-") {
 		return nil, errors.New("use a hardware API observation context for release hardware checks")
 	}
-	if scopeErr := requirePipelineScopeProject(e); scopeErr != nil {
-		return nil, scopeErr
-	}
 	outputDir, cliDir, tree, err := releaseRunInputs(e, proofHardware)
+	if err != nil {
+		return nil, err
+	}
+	receipt, err := newReleaseReceipt(e, proofHardware, tree)
 	if err != nil {
 		return nil, err
 	}
@@ -148,18 +157,32 @@ func newHardwareReleaseDriver(e env, report io.Writer) (*hardwareReleaseDriver, 
 		e["REAL_API_CLUSTER_TYPE"], e["ACC_REAL_CLUSTER_TYPE"], e["ACC_REAL_WORKER_POOL"],
 		e["ACC_REAL_PIPELINE_NODE_POOL"], e["ACC_REAL_PIPELINE_FAILED_CREATE_POOL"],
 		e["ACC_REAL_PIPELINE_FAILED_CREATE_BLOCKER"], e["REAL_API_LANDSCAPE"], e["LIVE_CLUSTER_TYPE"],
+		e["LIVE_WORKERS"], e["TF_VAR_cluster_type_id"], e["ACC_REAL_PIPELINE_SCALE_BASE_POOL"],
 		e[pipelineScopeProject],
 	}, "\x00")))
 	return &hardwareReleaseDriver{
 		do: e, directory: outputDir, cliDir: cliDir, report: report,
-		progress: hardwareProgress{Scope: fmt.Sprintf("%x", scope), Receipt: releaseReceipt{
-			Version: treeReceiptVersion, Environment: proofHardware, Tree: tree,
-		}},
+		progress: hardwareProgress{Scope: fmt.Sprintf("%x", scope), Receipt: receipt},
 	}, nil
 }
 
-func hardwareGit(args ...string) (string, error) {
-	c := exec.Command("git", args...) //nolint:gosec // the callers pass fixed Git subcommands
+func hardwareAPIOrigin(raw string) (*url.URL, error) {
+	endpoint, err := url.Parse(raw)
+	if err != nil || endpoint.Scheme != httpsScheme || endpoint.Hostname() == "" || endpoint.User != nil ||
+		endpoint.RawQuery != "" || endpoint.ForceQuery || endpoint.Fragment != "" ||
+		strings.EqualFold(endpoint.Hostname(), loopbackHostname) || net.ParseIP(endpoint.Hostname()).IsLoopback() {
+		return nil, errors.New("set K0RDENT_ENDPOINT to the HTTPS hardware API origin")
+	}
+	return endpoint, nil
+}
+
+func hardwareGit(c *exec.Cmd) (string, error) {
+	if err := execpath.CheckGitOperation(c.Args[1:]); err != nil {
+		return "", err
+	}
+	if err := execpath.Pin(c); err != nil {
+		return "", fmt.Errorf("read release checkout: %w", err)
+	}
 	raw, err := c.Output()
 	if err != nil {
 		return "", fmt.Errorf("read release checkout: %w", err)
@@ -180,15 +203,20 @@ func requireUnusedProof(directory, basename string) error {
 }
 
 func (d *hardwareReleaseDriver) restoreProgress(from string) error {
-	file := filepath.Join(d.directory, hardwareProgressFile)
-	body, err := os.ReadFile(file) //nolint:gosec // the operator's release proof directory
-	if errors.Is(err, os.ErrNotExist) && from == "" {
+	root, err := os.OpenRoot(d.directory)
+	if err != nil {
+		return fmt.Errorf("open hardware proof directory: %w", err)
+	}
+	defer root.Close()
+	body, err := root.ReadFile(hardwareProgressFile)
+	newRun := from == "" && d.do[hardwareOverrideFile] == ""
+	if errors.Is(err, os.ErrNotExist) && newRun {
 		return nil
 	}
 	if err != nil {
 		return fmt.Errorf("read previous hardware progress: %w", err)
 	}
-	if from == "" {
+	if newRun {
 		return errors.New("this proof directory contains a previous run. Set FROM to resume it or choose a new directory")
 	}
 	var progress hardwareProgress
@@ -205,6 +233,9 @@ func (d *hardwareReleaseDriver) restoreProgress(from string) error {
 	if tree != d.progress.Receipt.Tree {
 		return errors.New("the previous hardware progress belongs to a different tree")
 	}
+	if progress.Receipt.GoVersion != d.progress.Receipt.GoVersion {
+		return errors.New("the previous hardware progress used a different Go version")
+	}
 	d.progress.Receipt.Steps = progress.Receipt.Steps
 	return nil
 }
@@ -214,28 +245,43 @@ func (d *hardwareReleaseDriver) binary(cli string) string {
 	return filepath.Join(d.cliDir, engine+"_"+version, engine)
 }
 
+func releaseCLIVersionLine(cli string) string {
+	engine, version, _ := strings.Cut(cli, "/")
+	if engine == "tofu" {
+		return "OpenTofu v" + version
+	}
+	return "Terraform v" + version
+}
+
 func (d *hardwareReleaseDriver) confirmCLIs(ctx context.Context, clis []string) error {
 	for _, cli := range clis {
-		engine, version, _ := strings.Cut(cli, "/")
-		label := "Terraform"
-		if engine == "tofu" {
-			label = "OpenTofu"
+		path, err := execpath.Resolve(d.binary(cli))
+		if err != nil {
+			return fmt.Errorf("check CLI %s: %w", cli, err)
 		}
-		cmd := exec.CommandContext(ctx, d.binary(cli), "version") //nolint:gosec // the operator's pinned CLI binaries
-		cmd.Env = d.do.List()
-		output, err := cmd.Output()
+		output, err := pinnedCLIVersion(ctx, path, d.do)
 		if err != nil {
 			return fmt.Errorf("check CLI %s: %w", cli, err)
 		}
 		line, _, _ := strings.Cut(string(output), "\n")
-		if strings.TrimSpace(line) != label+" v"+version {
+		if strings.TrimSpace(line) != releaseCLIVersionLine(cli) {
 			return fmt.Errorf("CLI %s did not report its required version", cli)
 		}
 	}
 	return nil
 }
 
+func pinnedCLIVersion(ctx context.Context, path string, e env) ([]byte, error) {
+	cmd := exec.CommandContext(ctx, path, "version")
+	cmd.Env = e.List()
+	return cmd.Output()
+}
+
 func (d *hardwareReleaseDriver) record(row releaseProofRow, cause error) error {
+	if row.Step == stepUpgrade && row.Status == proofPassed && d.upgradeNote != "" {
+		row.Reason = d.upgradeNote
+		fmt.Fprintln(d.report, row.Reason)
+	}
 	results := &d.progress.Receipt.Steps
 	index := slices.IndexFunc(*results, func(old releaseProofRow) bool { return old.releaseStep == row.releaseStep })
 	if index < 0 {
@@ -257,8 +303,8 @@ func (d *hardwareReleaseDriver) record(row releaseProofRow, cause error) error {
 		if errors.Is(cause, errHardwareStorageUnavailable) {
 			entry.Failure = "platform storage"
 		}
-		if errors.Is(cause, errHardwareWalkthroughSize) {
-			entry.Failure = "walkthrough configuration"
+		if errors.Is(cause, errHardwareScaleMinimum) {
+			entry.Failure = "platform cluster type"
 		}
 	}
 	entry.Decision = d.tierDecision(row.releaseStep)

@@ -718,6 +718,89 @@ jobs:
   # A stopped create_before_destroy replacement with a fixed create_token,
   # on the newest CLI versions for pull requests. Full CI also tests the
   # Terraform version used in the release dispatcher's recovery check.
+  cbd-recovery:
+    name: "verify: CBD recovery under Terraform ${{ matrix.terraform }}"
+    runs-on: ubuntu-latest
+    needs: changes
+    if: needs.changes.result == 'success' && fromJSON(needs.changes.outputs.jobs)['cbd-recovery']
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        terraform: ["1.15.5", "1.17.3"]
+        exclude: ${{ fromJSON(needs.changes.outputs.exclude)['cbd-recovery'] }}
+    env:
+      VERIFIED_CLI_DIR: ${{ github.workspace }}/.tools/cli/terraform-${{ matrix.terraform }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          ref: ${{ inputs.release_sha || github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e  # v7.0.0
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          cache: false
+      - uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830  # v4.3.0
+        id: go-cache
+        if: inputs.release_sha == '' && (github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref == 'refs/heads/main'))
+        with:
+          path: *go-cache-paths
+          key: *go-cache-key
+          restore-keys: *go-cache-prefix
+      - name: Install the pinned Terraform
+        env:
+          TERRAFORM_VERSION: ${{ matrix.terraform }}
+        run: make install-cli
+      - name: a stopped create_before_destroy replacement keeps its object
+        run: make test-fake-cbd-recovery
+      - uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830  # v4.3.0
+        if: inputs.release_sha == '' && github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.go-cache.outputs.cache-hit != 'true'
+        with:
+          path: *go-cache-paths
+          key: *go-cache-key
+
+
+  cbd-recovery-opentofu:
+    name: "verify: CBD recovery under OpenTofu ${{ matrix.tofu }}"
+    runs-on: ubuntu-latest
+    needs: changes
+    if: needs.changes.result == 'success' && fromJSON(needs.changes.outputs.jobs)['cbd-recovery-opentofu']
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        tofu: ["1.13.11"]
+    env:
+      VERIFIED_CLI_DIR: ${{ github.workspace }}/.tools/cli/tofu-${{ matrix.tofu }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          ref: ${{ inputs.release_sha || github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e  # v7.0.0
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          cache: false
+      - uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830  # v4.3.0
+        id: go-cache
+        if: inputs.release_sha == '' && (github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref == 'refs/heads/main'))
+        with:
+          path: *go-cache-paths
+          key: *go-cache-key
+          restore-keys: *go-cache-prefix
+      - name: Install the pinned OpenTofu
+        env:
+          TOFU_VERSION: ${{ matrix.tofu }}
+        run: make install-cli
+      - name: a stopped create_before_destroy replacement keeps its object
+        run: make test-fake-cbd-recovery TF_BIN=tofu
+      - uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830  # v4.3.0
+        if: inputs.release_sha == '' && github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.go-cache.outputs.cache-hit != 'true'
+        with:
+          path: *go-cache-paths
+          key: *go-cache-key
+
+
   sonar-quality:
     name: "quality: SonarQube quality"
     runs-on: ubuntu-latest
@@ -1468,6 +1551,8 @@ jobs:
       - test-sdk
       - testacc
       - testacc-opentofu
+      - cbd-recovery
+      - cbd-recovery-opentofu
       - sonar-quality
       - lint
       - code-size

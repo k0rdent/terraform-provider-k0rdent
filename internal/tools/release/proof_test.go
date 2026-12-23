@@ -25,11 +25,14 @@ const proofWorkflowFixture = `jobs:
 `
 
 type proofRecordFixture struct {
+	GoVersion   string             `json:"go_version,omitempty"`
 	Version     int                `json:"version"`
 	Environment string             `json:"environment"`
 	Commit      string             `json:"commit,omitempty"`
 	Tree        string             `json:"tree,omitempty"`
+	Record      string             `json:"record,omitempty"`
 	Steps       []proofStepFixture `json:"steps"`
+	Override    json.RawMessage    `json:"override,omitempty"`
 }
 
 type proofStepFixture struct {
@@ -44,11 +47,11 @@ type proofStepFixture struct {
 func proofFixtures() (proofRecordFixture, proofRecordFixture) {
 	kind := proofRecordFixture{Version: 1, Environment: "kind", Commit: proofCommitFixture}
 	hardware := proofRecordFixture{Version: 1, Environment: "hardware", Commit: proofCommitFixture}
-	for _, step := range []string{"preflight", "upgrade", "pipeline"} {
+	for _, step := range []string{"preflight", "pipeline-core", "upgrade", "pipeline-recovery", "pipeline-scale", "pipeline-tokens"} {
 		hardware.Steps = append(hardware.Steps, proofStepFixture{CLI: "terraform/1.15.5", Step: step, Status: "passed"})
 	}
 	for _, cli := range []string{"terraform/1.15.5", "terraform/1.16.7", "terraform/1.17.2", "tofu/1.12.13", "tofu/1.13.11"} {
-		for _, step := range []string{"verify", "upgrade", "pipeline"} {
+		for _, step := range []string{"verify", "upgrade", "pipeline", "TestAccPipeline_CreateFails/adopt-destroy", "TestAccPipeline_CreateFails/replace-destroy"} {
 			kind.Steps = append(kind.Steps, proofStepFixture{CLI: cli, Step: step, Status: "passed"})
 		}
 		if cli != "terraform/1.15.5" {
@@ -88,7 +91,15 @@ func proveReleaseWithEnv(t *testing.T, workflow string, kind, hardware proofReco
 		}
 		return data
 	}
-	args := []string{"proof", proofCommitFixture, write("ci.yml", []byte(workflow)),
+	commit := testGit(t, ".", "rev-parse", "HEAD")
+	pin := "go" + testGit(t, ".", "show", commit+":.go-release-version")
+	for _, r := range []*proofRecordFixture{&kind, &hardware} {
+		if r.Commit == proofCommitFixture {
+			r.Commit = commit
+		}
+		r.GoVersion = pin
+	}
+	args := []string{"proof", commit, write("ci.yml", []byte(workflow)),
 		write("kind.json", encode(kind)), write("hardware.json", encode(hardware))}
 	var stdout, stderr bytes.Buffer
 	code := run(args, e, &stdout, &stderr)
@@ -103,15 +114,16 @@ func TestReleaseProofRequiresKindAndAnExplicitHardwareDecision(t *testing.T) {
 		markWaiting        bool
 		removeKind         bool
 		e                  env
-		want               string
+		want, reason       string
 	}{
-		{"waiting with approval", stepRest, "failed", true, false, approved, ""},
-		{"waiting without approval", stepRest, "failed", true, false, env{}, "requires a release decision"},
-		{"kind still required", stepRest, "failed", true, true, approved, "kind receipt is missing required step"},
-		{"provider failure", stepRest, "failed", false, false, approved, "has status"},
-		{"Tier 2 must pass", stepSmoke, "failed", true, false, approved, "cannot defer"},
-		{"sweep must pass", stepSweep, "failed", true, false, approved, "cannot defer"},
-		{"skipping is not a hardware observation", stepRest, "skipped", true, false, approved, "cannot defer"},
+		{"waiting with approval", stepRest, "failed", true, false, approved, "", ""},
+		{"waiting with approval and no reason", stepRest, "failed", true, false, approved, "cannot defer", " "},
+		{"waiting without approval", stepRest, "failed", true, false, env{}, "requires a release decision", ""},
+		{"kind still required", stepRest, "failed", true, true, approved, "kind receipt is missing required step", ""},
+		{"provider failure", stepRest, "failed", false, false, approved, "has status", ""},
+		{"Tier 2 must pass", stepSmoke, "failed", true, false, approved, "cannot defer", ""},
+		{"sweep must pass", stepSweep, "failed", true, false, approved, "cannot defer", ""},
+		{"skipping is not a hardware observation", stepRest, "skipped", true, false, approved, "cannot defer", ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
@@ -119,6 +131,9 @@ func TestReleaseProofRequiresKindAndAnExplicitHardwareDecision(t *testing.T) {
 			index := slices.IndexFunc(hardware.Steps, func(s proofStepFixture) bool { return s.Step == tc.step })
 			row := &hardware.Steps[index]
 			row.Status, row.WaitingForHardware, row.Reason = tc.status, tc.markWaiting, "The API reported too few free nodes."
+			if tc.reason != "" {
+				row.Reason = tc.reason
+			}
 			if tc.removeKind {
 				kind.Steps = kind.Steps[1:]
 			}
@@ -176,15 +191,17 @@ func TestReleaseProofRefusesInvalidReceipts(t *testing.T) {
 			}
 		}, `hardware receipt step terraform/1.15.5 upgrade has status "skipped"`},
 		{"required smoke skipped for capacity", func(_ *proofRecordFixture, hardware *proofRecordFixture) {
-			hardware.Steps[3].Status = "skipped"
-			hardware.Steps[3].Reason = "capacity"
+			firstSmoke := slices.IndexFunc(hardware.Steps, func(row proofStepFixture) bool { return row.Step == "smoke" })
+			hardware.Steps[firstSmoke].Status = "skipped"
+			hardware.Steps[firstSmoke].Reason = "capacity"
 		}, `hardware receipt step terraform/1.16.7 smoke has status "skipped"`},
 		{"third tier storage failed", func(_ *proofRecordFixture, hardware *proofRecordFixture) {
 			hardware.Steps[len(hardware.Steps)-3].Status = "failed"
 		}, `hardware receipt step terraform/1.15.5 storage has status "failed"`},
 		{"second tier started before first tier passed", func(_ *proofRecordFixture, hardware *proofRecordFixture) {
-			hardware.Steps[2], hardware.Steps[3] = hardware.Steps[3], hardware.Steps[2]
-		}, "hardware receipt has terraform/1.16.7 smoke before terraform/1.15.5 pipeline"},
+			firstSmoke := slices.IndexFunc(hardware.Steps, func(row proofStepFixture) bool { return row.Step == "smoke" })
+			hardware.Steps[firstSmoke-1], hardware.Steps[firstSmoke] = hardware.Steps[firstSmoke], hardware.Steps[firstSmoke-1]
+		}, "hardware receipt has terraform/1.16.7 smoke before terraform/1.15.5 pipeline-tokens"},
 		{"sweep ran before the final smoke", func(_ *proofRecordFixture, hardware *proofRecordFixture) {
 			last := len(hardware.Steps) - 1
 			hardware.Steps[last-1], hardware.Steps[last] = hardware.Steps[last], hardware.Steps[last-1]

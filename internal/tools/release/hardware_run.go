@@ -98,6 +98,9 @@ func performHardwareStep(ctx context.Context, step releaseStep, action hardwareA
 		if hardwareTier(step) == 3 && (errors.Is(err, errHardwareCapacityInsufficient) || errors.Is(err, errHardwareStorageUnavailable)) {
 			row.WaitingForHardware, row.Reason = true, err.Error()
 		}
+		if errors.Is(err, errHardwareScaleMinimum) {
+			row.Reason = err.Error()
+		}
 		return row, fmt.Errorf("%s: %w", stageName(step), err)
 	}
 	return row, nil

@@ -8,6 +8,7 @@ import (
 	"io"
 	"os"
 	"regexp"
+	"runtime"
 	"slices"
 	"strings"
 
@@ -19,6 +20,7 @@ const proofPassed = "passed"
 const proofFailed = "failed"
 const mixedPoolPlatformAsk = 22
 const treeReceiptVersion = 2
+const sourceReceiptVersion = 3
 
 const (
 	stepPreflight = "preflight"
@@ -33,11 +35,41 @@ const (
 )
 
 type releaseReceipt struct {
+	GoVersion   string            `json:"go_version"`
 	Version     int               `json:"version"`
 	Environment string            `json:"environment"`
 	Commit      string            `json:"commit,omitempty"`
 	Tree        string            `json:"tree,omitempty"`
+	Source      string            `json:"source,omitempty"`
+	Record      string            `json:"record,omitempty"`
 	Steps       []releaseProofRow `json:"steps"`
+	Override    *hardwareOverride `json:"override,omitempty"`
+}
+
+func (r releaseReceipt) checkGoVersion(dir, rev string) error {
+	raw, err := proofBlob(dir, rev, ".go-release-version")
+	if err != nil {
+		return fmt.Errorf("read release Go version: %w", err)
+	}
+	pin := strings.TrimSpace(string(raw))
+	if !cliPatchVersion.MatchString(pin) || r.GoVersion != "go"+pin {
+		return fmt.Errorf("release Go version %q does not match .go-release-version %q", r.GoVersion, pin)
+	}
+	return nil
+}
+
+func newReleaseReceipt(e env, environment, tree string) (releaseReceipt, error) {
+	source, err := sourceTree("", tree)
+	if err != nil {
+		return releaseReceipt{}, fmt.Errorf("the tested tree %w", err)
+	}
+	r := releaseReceipt{Version: sourceReceiptVersion, Environment: environment, Tree: tree, Source: source, GoVersion: runtime.Version()}
+	if err := r.checkGoVersion("", tree); err != nil {
+		return releaseReceipt{}, err
+	}
+	// Use the runner's exact toolchain for the provider builds it starts.
+	e["GOTOOLCHAIN"] = r.GoVersion
+	return r, nil
 }
 
 type releaseStep struct {
@@ -62,17 +94,21 @@ func verifyProofCommand(args []string, e env, stdout, stderr *cliout.Writer) int
 	}
 	receipts := map[string]string{"kind": args[2], proofHardware: args[3]}
 	read := func(environment string) ([]byte, error) {
-		return os.ReadFile(receipts[environment]) //nolint:gosec // the caller supplies each receipt path
+		return os.ReadFile(receipts[environment])
 	}
 	clis, err := requiredReleaseCLIs(args[1])
+	var notes string
 	if err == nil {
-		err = verifyReleaseProof(args[0], "", clis, read, e[acceptWaitingHardware] == "1")
+		notes, err = verifyReleaseProof(args[0], "", e["RELEASE_TAG"], clis, read, e[acceptWaitingHardware] == "1")
 	}
 	if err != nil {
 		stderr.Printf("release proof: %v\n", err)
 		return 1
 	}
 	stdout.Printf("Kind and hardware receipts cover commit %s.\n", args[0])
+	if notes != "" {
+		stdout.Printf("%s", notes)
+	}
 	return 0
 }
 
@@ -81,14 +117,28 @@ var cliPatchVersion = regexp.MustCompile(`^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|
 
 type proofReceiptReader func(environment string) ([]byte, error)
 
-func verifyReleaseProof(commit, dir string, clis []string, read proofReceiptReader, acceptWait bool) error {
+func verifyReleaseProof(commit, dir, tag string, clis []string, read proofReceiptReader, acceptWait bool) (string, error) {
 	if !proofCommit.MatchString(commit) {
-		return errors.New("expected the full tag commit SHA")
+		return "", errors.New("expected the full tag commit SHA")
 	}
-	if err := verifyReleaseReceipt(read, dir, "kind", commit, kindReleaseSteps(clis), false); err != nil {
-		return err
+	kind, err := readReleaseReceipt(read, dir, "kind", commit)
+	if err != nil {
+		return "", err
 	}
-	return verifyReleaseReceipt(read, dir, proofHardware, commit, hardwareReleaseSteps(clis), acceptWait)
+	if kind.Override != nil {
+		return "", errors.New("kind receipts cannot contain a hardware override")
+	}
+	if stepsErr := verifyReceiptSteps("kind", kind.Steps, kindReleaseSteps(clis), false); stepsErr != nil {
+		return "", stepsErr
+	}
+	hardware, err := readReleaseReceipt(read, dir, proofHardware, commit)
+	if err != nil {
+		return "", err
+	}
+	if err := verifyHardwareReceipt(hardware, hardwareReleaseSteps(clis), tag, dir, acceptWait); err != nil {
+		return "", err
+	}
+	return hardware.Override.releaseNotes(), nil
 }
 
 var workflowHeaders = regexp.MustCompile(`(?m)^([a-zA-Z0-9_-]+):[^\r\n]*`)
@@ -97,7 +147,7 @@ var workflowJobOptionHeaders = regexp.MustCompile(`(?m)^    ([a-zA-Z0-9_-]+):[^\
 var workflowStrategyHeaders = regexp.MustCompile(`(?m)^      ([a-zA-Z0-9_-]+):[^\r\n]*`)
 
 func requiredReleaseCLIs(path string) ([]string, error) {
-	body, err := os.ReadFile(path) //nolint:gosec // the caller selects the trusted CI workflow
+	body, err := cliout.ReadSelectedFile(path)
 	if err != nil {
 		return nil, fmt.Errorf("read the CI workflow: %w", err)
 	}
@@ -190,7 +240,7 @@ func unquoteVersion(value string) string {
 	return value
 }
 
-func kindReleaseSteps(clis []string) []releaseStep {
+func kindRunSteps(clis []string) []releaseStep {
 	var steps []releaseStep
 	for _, cli := range clis {
 		for _, name := range []string{"verify", stepUpgrade, stepPipeline} {
@@ -200,9 +250,25 @@ func kindReleaseSteps(clis []string) []releaseStep {
 	return steps
 }
 
+func kindFailedCreateSteps(cli string) []releaseStep {
+	var steps []releaseStep
+	for _, name := range failedCreateCases {
+		steps = append(steps, releaseStep{cli, name})
+	}
+	return steps
+}
+
+func kindReleaseSteps(clis []string) []releaseStep {
+	steps := kindRunSteps(clis)
+	for _, cli := range clis {
+		steps = append(steps, kindFailedCreateSteps(cli)...)
+	}
+	return steps
+}
+
 func hardwareReleaseSteps(clis []string) []releaseStep {
 	var steps []releaseStep
-	for _, name := range []string{stepPreflight, stepUpgrade, stepPipeline} {
+	for _, name := range tierOneHardwareStages {
 		steps = append(steps, releaseStep{hardwareTerraform, name})
 	}
 	for _, name := range []string{stepSmoke, stepPipeline} {
@@ -218,31 +284,33 @@ func hardwareReleaseSteps(clis []string) []releaseStep {
 	return steps
 }
 
-func verifyReleaseReceipt(read proofReceiptReader, dir, environment, commit string, required []releaseStep, acceptWait bool) error {
+func readReleaseReceipt(read proofReceiptReader, dir, environment, commit string) (releaseReceipt, error) {
 	raw, err := read(environment)
 	if err != nil {
-		return fmt.Errorf("read %s receipt: %w", environment, err)
+		return releaseReceipt{}, fmt.Errorf("read %s receipt: %w", environment, err)
 	}
 	record, err := decodeReleaseReceipt(raw)
 	if err != nil {
-		return fmt.Errorf("decode %s receipt: %w", environment, err)
+		return releaseReceipt{}, fmt.Errorf("decode %s receipt: %w", environment, err)
 	}
 	if record.Environment != environment {
-		return fmt.Errorf("%s receipt describes environment %q", environment, record.Environment)
+		return releaseReceipt{}, fmt.Errorf("%s receipt describes environment %q", environment, record.Environment)
 	}
 	if err := record.verifySource(dir, commit); err != nil {
-		return fmt.Errorf("%s receipt %w", environment, err)
+		return releaseReceipt{}, fmt.Errorf("%s receipt %w", environment, err)
 	}
-	if err := verifyReceiptSteps(environment, record.Steps, required, acceptWait); err != nil {
-		return err
+	if err := record.checkGoVersion(dir, commit); err != nil {
+		return releaseReceipt{}, fmt.Errorf("%s receipt %w", environment, err)
 	}
-	if environment == proofHardware {
-		return verifyHardwareReceiptOrder(record.Steps, required)
-	}
-	return nil
+	return record, nil
 }
 
+// verifySource holds versions 1 and 2 to the exact tested tree. They can't
+// show that a changed tree differs only in the records.
 func (r releaseReceipt) verifySource(dir, commit string) error {
+	if r.Version < sourceReceiptVersion && (r.Source != "" || r.Record != "") {
+		return fmt.Errorf("has version 3 fields in version %d", r.Version)
+	}
 	if r.Version == 1 && r.Tree == "" && r.Commit == commit {
 		return nil
 	}
@@ -253,6 +321,9 @@ func (r releaseReceipt) verifySource(dir, commit string) error {
 	expected, err := releaseTree(dir, commit)
 	if err != nil {
 		return fmt.Errorf("cannot compare with the tagged tree: %w", err)
+	}
+	if r.Version == sourceReceiptVersion {
+		return r.verifyRecordCommit(dir, expected)
 	}
 	if actual != expected {
 		return fmt.Errorf("is for tree %s, want %s", actual, expected)
@@ -271,9 +342,9 @@ func (r releaseReceipt) testedTree(dir string) (string, error) {
 			return "", fmt.Errorf("is for commit %s, whose tree could not be read: %w", r.Commit, err)
 		}
 		return tested, nil
-	case treeReceiptVersion:
+	case treeReceiptVersion, sourceReceiptVersion:
 		if r.Commit != "" || !proofCommit.MatchString(r.Tree) {
-			return "", errors.New("needs a full tested tree SHA in version 2")
+			return "", fmt.Errorf("needs a full tested tree SHA in version %d", r.Version)
 		}
 		return r.Tree, nil
 	default:
@@ -295,15 +366,20 @@ func verifyHardwareReceiptOrder(rows []releaseProofRow, required []releaseStep) 
 
 func decodeReleaseReceipt(data []byte) (releaseReceipt, error) {
 	var record releaseReceipt
+	err := decodeProofJSON(data, &record)
+	return record, err
+}
+
+func decodeProofJSON(data []byte, value any) error {
 	decoder := json.NewDecoder(bytes.NewReader(data))
 	decoder.DisallowUnknownFields()
-	if err := decoder.Decode(&record); err != nil {
-		return record, err
+	if err := decoder.Decode(value); err != nil {
+		return err
 	}
 	if err := decoder.Decode(new(json.RawMessage)); !errors.Is(err, io.EOF) {
-		return record, errors.New("expected a single JSON receipt")
+		return errors.New("expected a single JSON value")
 	}
-	return record, nil
+	return nil
 }
 
 func verifyReceiptSteps(environment string, rows []releaseProofRow, required []releaseStep, acceptWait bool) error {

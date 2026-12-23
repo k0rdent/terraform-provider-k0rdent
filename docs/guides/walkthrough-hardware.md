@@ -522,7 +522,8 @@ terraform {
 
   required_providers {
     k0rdent = {
-      source = "k0rdent/k0rdent"
+      source  = "k0rdent/k0rdent"
+      version = "~> 0.2.0"
     }
   }
 }
@@ -676,7 +677,8 @@ terraform {
 
   required_providers {
     k0rdent = {
-      source = "k0rdent/k0rdent"
+      source  = "k0rdent/k0rdent"
+      version = "~> 0.2.0"
     }
   }
 }
@@ -782,7 +784,8 @@ terraform {
 
   required_providers {
     k0rdent = {
-      source = "k0rdent/k0rdent"
+      source  = "k0rdent/k0rdent"
+      version = "~> 0.2.0"
     }
   }
 }
@@ -2247,7 +2250,8 @@ terraform {
 
   required_providers {
     k0rdent = {
-      source = "k0rdent/k0rdent"
+      source  = "k0rdent/k0rdent"
+      version = "~> 0.2.0"
     }
   }
 }
@@ -2692,7 +2696,8 @@ terraform {
 
   required_providers {
     k0rdent = {
-      source = "k0rdent/k0rdent"
+      source  = "k0rdent/k0rdent"
+      version = "~> 0.2.0"
     }
   }
 }
@@ -2948,7 +2953,8 @@ terraform {
 
   required_providers {
     k0rdent = {
-      source = "k0rdent/k0rdent"
+      source  = "k0rdent/k0rdent"
+      version = "~> 0.2.0"
     }
     kubernetes = {
       source  = "hashicorp/kubernetes"
@@ -3039,9 +3045,9 @@ project = "" # the cluster's project. In cluster-own-project/ it's <prefix>-walk
 # shell history, a .tf file or a plan. Source it again to change any of them.
 #
 # Needs: a provider build. In a run folder from walkthrough.sh setup, or one
-# made by hand as docs/walkthrough-hardware.md shows, that's the build in the
+# made by hand as docs/guides/walkthrough-hardware.md shows, that's the build in the
 # folder's terraform.rc, one level up from this file. Otherwise it's the one
-# docs/build-from-source.md makes. It says which build it points Terraform at,
+# docs/guides/build-from-source.md makes. It says which build it points Terraform at,
 # and what TF_CLI_CONFIG_FILE was if that changes it.
 #
 # Status: 0 with the environment set. 1 with a message on stderr when there is
@@ -3062,7 +3068,7 @@ k0rdent_setup() {
     rc_file="${XDG_CACHE_HOME:-$HOME/.cache}/k0rdent-dev/terraform.rc"
   fi
   if [[ ! -f "$rc_file" ]]; then
-    printf 'No provider build at %s. Follow docs/walkthrough-hardware.md step 1 first.\n' "$rc_file" >&2
+    printf 'No provider build at %s. Follow docs/guides/walkthrough-hardware.md step 1 first.\n' "$rc_file" >&2
     return 1
   fi
   if [[ -n "${TF_CLI_CONFIG_FILE:-}" && "$TF_CLI_CONFIG_FILE" != "$rc_file" ]]; then
@@ -3118,7 +3124,7 @@ fi
 ```text
 #!/usr/bin/env bash
 #
-# The quick path through docs/walkthrough-hardware.md. It runs the same
+# The quick path through docs/guides/walkthrough-hardware.md. It runs the same
 # commands the page shows, and prints each one first, so you can follow along
 # or do it by hand next time.
 #
@@ -3180,7 +3186,7 @@ setup() {
   say "cd $run_dir/provider"
   cd "$run_dir/provider"
   run go build -o "$run_dir/bin/terraform-provider-k0rdent" . ||
-    stop "The build failed. docs/build-from-source.md has what to check."
+    stop "The build failed. docs/guides/build-from-source.md has what to check."
   run cp -R examples/walkthrough "$run_dir/walkthrough"
 
   printf '\nWriting %s, which points Terraform at the build in bin/.\n' "$run_dir/terraform.rc" >&2
@@ -3218,7 +3224,7 @@ ready() {
   elif command -v tofu >/dev/null 2>&1; then
     tf=tofu
   else
-    stop "Neither terraform nor tofu is on PATH. See docs/support-matrix.md."
+    stop "Neither terraform nor tofu is on PATH. See docs/guides/support-matrix.md."
   fi
 
   if grep -Eq '^prefix *= *""' "$here/$1/terraform.tfvars" 2>/dev/null; then

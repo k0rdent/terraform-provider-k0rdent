@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -18,7 +19,7 @@ type proofCommitCase struct {
 
 func syntheticProofCommit(t *testing.T, edit func(*proofRecordFixture, *proofRecordFixture), extra bool) proofCommitCase {
 	t.Helper()
-	return syntheticProofCommitVersion(t, treeReceiptVersion, edit, extra)
+	return syntheticProofCommitVersion(t, 2, edit, extra)
 }
 
 func syntheticProofCommitVersion(t *testing.T, version int, edit func(*proofRecordFixture, *proofRecordFixture), extra bool) proofCommitCase {
@@ -32,12 +33,17 @@ func syntheticProofCommitVersion(t *testing.T, version int, edit func(*proofReco
 	if err := os.WriteFile(workflow, []byte(proofWorkflowFixture), 0o600); err != nil {
 		t.Fatal(err)
 	}
+	if err := os.WriteFile(filepath.Join(dir, ".go-release-version"), []byte("1.27.5\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	writeOverrideTestRules(t, dir)
 	testGit(t, dir, "add", ".")
 	testGit(t, dir, "commit", "-qm", "Provider source")
 	base := testGit(t, dir, "rev-parse", "HEAD")
 	kind, hardware := proofFixtures()
+	kind.GoVersion, hardware.GoVersion = "go1.27.5", "go1.27.5"
 	kind.Commit, hardware.Commit = base, base
-	if version == treeReceiptVersion {
+	if version == 2 {
 		tree := testGit(t, dir, "rev-parse", "HEAD^{tree}")
 		kind.Version, hardware.Version = version, version
 		kind.Commit, hardware.Commit = "", ""
@@ -74,6 +80,11 @@ func syntheticProofCommitVersion(t *testing.T, version int, edit func(*proofReco
 
 func (c proofCommitCase) verify(t *testing.T, verified bool, signer string) (int, string) {
 	t.Helper()
+	return c.verifyWithEnv(t, verified, signer, env{})
+}
+
+func (c proofCommitCase) verifyWithEnv(t *testing.T, verified bool, signer string, fixtureEnv env) (int, string) {
+	t.Helper()
 	var out, errOut bytes.Buffer
 	repo := "example/provider"
 	query := func(args ...string) ([]byte, error) {
@@ -88,7 +99,8 @@ func (c proofCommitCase) verify(t *testing.T, verified bool, signer string) (int
 		return []byte(fmt.Sprintf(`{"sha":%q,"author":{"login":%q},"committer":{"login":%q},"commit":{"verification":{"verified":%t,"reason":%q}}}`,
 			c.evidence, signer, signer, verified, reason)), nil
 	}
-	fixtureEnv := env{"GITHUB_REPOSITORY": repo, "GITHUB_ACTOR": "release-operator"}
+	fixtureEnv["GITHUB_REPOSITORY"] = repo
+	fixtureEnv["GITHUB_ACTOR"] = "release-operator"
 	code := verifyProofCommitCommand([]string{c.commit, c.evidence}, fixtureEnv, c.dir, query,
 		cliout.New(&out), cliout.New(&errOut))
 	return code, out.String() + errOut.String()
@@ -106,6 +118,24 @@ func TestReleaseProofCommitRefusesMissingKindStep(t *testing.T) {
 	if code, output := missing.verify(t, true, "release-operator"); code != 1 ||
 		!strings.Contains(output, "kind receipt is missing required step terraform/1.15.5 verify") {
 		t.Fatalf("missing signed proof step returned %d\n%s", code, output)
+	}
+}
+
+func TestReleaseProofCommitRequiresBothKindFailedCreateCases(t *testing.T) {
+	t.Parallel()
+	for _, variant := range []string{"adopt-destroy", "replace-destroy"} {
+		t.Run(variant, func(t *testing.T) {
+			name := "TestAccPipeline_CreateFails/" + variant
+			fixture := syntheticProofCommit(t, func(kind, _ *proofRecordFixture) {
+				kind.Steps = slices.DeleteFunc(kind.Steps, func(step proofStepFixture) bool {
+					return step.CLI == hardwareTerraform && step.Step == name
+				})
+			}, false)
+			code, output := fixture.verify(t, true, "release-operator")
+			if code != 1 || !strings.Contains(output, "kind receipt is missing required step "+hardwareTerraform+" "+name) {
+				t.Fatalf("missing signed kind case %s returned %d\n%s", name, code, output)
+			}
+		})
 	}
 }
 
@@ -128,8 +158,8 @@ func TestReleaseProofCommitUsesTheTestedTree(t *testing.T) {
 		version int
 		changed bool
 	}{
-		{"tree receipt on a replacement commit", treeReceiptVersion, false},
-		{"tree receipt on changed source", treeReceiptVersion, true},
+		{"tree receipt on a replacement commit", 2, false},
+		{"tree receipt on changed source", 2, true},
 		{"legacy commit receipt on a replacement commit", 1, false},
 		{"legacy commit receipt on changed source", 1, true},
 	} {
@@ -214,4 +244,14 @@ func TestReleaseProofCommitRefusesUntrustedEvidence(t *testing.T) {
 			t.Fatalf("invalid proof commit returned %d\n%s", code, output)
 		}
 	})
+}
+
+func TestReleaseProofRequiresTheTaggedGoVersion(t *testing.T) {
+	for _, v := range []string{"", "go1.26.12", "go1.27.5"} {
+		fixture := syntheticProofCommit(t, func(kind, hardware *proofRecordFixture) { kind.GoVersion = v; hardware.GoVersion = v }, false)
+		code, out := fixture.verify(t, true, "release-operator")
+		if v == "go1.27.5" && code != 0 || v != "go1.27.5" && (code == 0 || !strings.Contains(out, "Go version")) {
+			t.Errorf("Go %q: status %d, %s", v, code, out)
+		}
+	}
 }

@@ -12,9 +12,9 @@
 # shell history, a .tf file or a plan. Source it again to change any of them.
 #
 # Needs: a provider build. In a run folder from walkthrough.sh setup, or one
-# made by hand as docs/walkthrough-hardware.md shows, that's the build in the
+# made by hand as docs/guides/walkthrough-hardware.md shows, that's the build in the
 # folder's terraform.rc, one level up from this file. Otherwise it's the one
-# docs/build-from-source.md makes. It says which build it points Terraform at,
+# docs/guides/build-from-source.md makes. It says which build it points Terraform at,
 # and what TF_CLI_CONFIG_FILE was if that changes it.
 #
 # Status: 0 with the environment set. 1 with a message on stderr when there is
@@ -35,7 +35,7 @@ k0rdent_setup() {
     rc_file="${XDG_CACHE_HOME:-$HOME/.cache}/k0rdent-dev/terraform.rc"
   fi
   if [[ ! -f "$rc_file" ]]; then
-    printf 'No provider build at %s. Follow docs/walkthrough-hardware.md step 1 first.\n' "$rc_file" >&2
+    printf 'No provider build at %s. Follow docs/guides/walkthrough-hardware.md step 1 first.\n' "$rc_file" >&2
     return 1
   fi
   if [[ -n "${TF_CLI_CONFIG_FILE:-}" && "$TF_CLI_CONFIG_FILE" != "$rc_file" ]]; then

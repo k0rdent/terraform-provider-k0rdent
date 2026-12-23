@@ -38,6 +38,7 @@ func TestEventMatrices(t *testing.T) {
 			}{
 				"testacc":          {"terraform", []any{"1.17.3"}, []any{"1.16.7", "1.17.3", "1.15.5"}},
 				"upgrade":          {"terraform", []any{"1.17.3"}, []any{"1.16.7", "1.17.3", "1.15.5"}},
+				"cbd-recovery":     {"terraform", []any{"1.17.3"}, []any{"1.15.5", "1.17.3"}},
 				"testacc-opentofu": {"tofu", []any{"1.13.11"}, []any{"1.12.13", "1.13.11"}},
 				"formal":           {"seed", []any{float64(55)}, []any{float64(55), float64(7), float64(13)}},
 				"plan-quality":     {"command", []any{"terraform", "tofu"}, []any{"terraform", "tofu"}},

@@ -1,8 +1,11 @@
 package repocheck
 
 import (
+	"crypto/sha256"
+	"encoding/json"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"regexp"
 	"strings"
@@ -21,11 +24,11 @@ var (
 )
 
 // validateReleasePublishing keeps the GitHub Release, which the registries
-// download from, behind the same checks as the signing. goreleaser makes a
-// draft, and the signing job publishes it only after validating the
+// download from, behind the same checks as the signing. The signing job
+// creates or refreshes a draft and publishes it only after validating the
 // artifacts and checking the draft holds them. That job is the only one in
 // any workflow that can write contents. Two nightly jobs write issues only,
-// and CodeQL's analyze job writes security events only.
+// and CodeQL's analyze job writes security events.
 func validateReleasePublishing(workflows map[string]string, goreleaser string) error {
 	if err := validateDraftRelease(goreleaser); err != nil {
 		return err
@@ -127,7 +130,7 @@ func validateDraftPublishJob(workflow string) error {
 	if !ok {
 		return fmt.Errorf("%s has no %s job", releaseWorkflow, releaseSigningJob)
 	}
-	validate := strings.Index(job, "- name: Validate release artifact layout")
+	validate := strings.Index(job, "- name: Validate signed release artifacts")
 	check := strings.Index(job, "- name: Check the draft holds the validated files")
 	publish := strings.Index(job, "-F draft=false")
 	switch {
@@ -177,6 +180,129 @@ func releasePublishingInputs(t *testing.T) (map[string]string, string) {
 		t.Fatal(err)
 	}
 	return releaseSigningTestWorkflows(t), string(raw)
+}
+
+func TestDraftReleaseRequiresSBOMAssets(t *testing.T) {
+	workflow, err := os.ReadFile(filepath.Join(repoRoot(t), ".github/workflows/release-dispatch.yml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, afterStep, found := strings.Cut(string(workflow), "- name: Check the draft holds the validated files")
+	if !found {
+		t.Fatal("release workflow has no draft check")
+	}
+	_, afterRun, found := strings.Cut(afterStep, "        run: |\n")
+	if !found {
+		t.Fatal("draft check has no run block")
+	}
+	var script strings.Builder
+	for _, line := range strings.Split(afterRun, "\n") {
+		if line != "" && !strings.HasPrefix(line, "          ") {
+			break
+		}
+		script.WriteString(strings.TrimPrefix(line, "          "))
+		script.WriteByte('\n')
+	}
+
+	const base = "terraform-provider-k0rdent_0.2.0"
+	var archives []string
+	for _, platform := range []string{"darwin_amd64", "darwin_arm64", "linux_amd64", "linux_arm64", "windows_amd64"} {
+		archives = append(archives, base+"_"+platform+".zip")
+	}
+	all := append([]string{}, archives...)
+	for _, archive := range archives {
+		all = append(all, archive+".sbom.json", archive+".sbom.json.sig")
+	}
+	all = append(all, base+"_manifest.json", base+"_SHA256SUMS", base+"_SHA256SUMS.sig")
+	if len(all) != 18 {
+		t.Fatalf("fixture has %d files, want 18", len(all))
+	}
+	withoutSBOMs := append([]string{}, archives...)
+	withoutSBOMs = append(withoutSBOMs, base+"_manifest.json", base+"_SHA256SUMS", base+"_SHA256SUMS.sig")
+
+	run := func(t *testing.T, draftNames []string) (string, error) {
+		t.Helper()
+		directory := t.TempDir()
+		runner := filepath.Join(directory, "runner")
+		dist := filepath.Join(runner, "approved", "dist")
+		for _, path := range []string{dist, runner, filepath.Join(directory, "bin")} {
+			if err := os.MkdirAll(path, 0o700); err != nil {
+				t.Fatal(err)
+			}
+		}
+		digests := make(map[string]string)
+		for _, name := range all {
+			content := []byte(name + "\n")
+			if err := os.WriteFile(filepath.Join(dist, name), content, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			digests[name] = fmt.Sprintf("%x", sha256.Sum256(content))
+		}
+		type asset struct {
+			Name   string `json:"name"`
+			Digest string `json:"digest"`
+		}
+		draft := struct {
+			ID     int     `json:"id"`
+			Assets []asset `json:"assets"`
+		}{ID: 123}
+		for _, name := range draftNames {
+			draft.Assets = append(draft.Assets, asset{Name: name, Digest: "sha256:" + digests[name]})
+		}
+		rawDraft, err := json.Marshal(draft)
+		if err != nil {
+			t.Fatal(err)
+		}
+		draftPath := filepath.Join(directory, "draft-response.json")
+		if draftErr := os.WriteFile(draftPath, rawDraft, 0o600); draftErr != nil {
+			t.Fatal(err)
+		}
+		gh := filepath.Join(directory, "bin", "gh")
+		if ghErr := os.WriteFile(gh, []byte("#!/bin/sh\ncat \"$DRAFT_JSON\"\n"), 0o700); ghErr != nil {
+			t.Fatal(err)
+		}
+		cmd := exec.Command("bash", "-c", script.String())
+		cmd.Dir = directory
+		cmd.Env = append(os.Environ(),
+			"PATH="+filepath.Join(directory, "bin")+":"+os.Getenv("PATH"),
+			"DRAFT_JSON="+draftPath,
+			"GITHUB_OUTPUT="+filepath.Join(directory, "github-output"),
+			"GITHUB_REPOSITORY=example/provider",
+			"RELEASE_TAG=v0.2.0",
+			"RUNNER_TEMP="+runner,
+		)
+		out, err := cmd.CombinedOutput()
+		return string(out), err
+	}
+
+	t.Run("missing SBOMs", func(t *testing.T) {
+		out, err := run(t, withoutSBOMs)
+		if err == nil || !strings.Contains(out, ".sbom.json") {
+			t.Fatalf("draft without SBOMs returned %v, want a missing SBOM error:\n%s", err, out)
+		}
+	})
+	t.Run("complete", func(t *testing.T) {
+		out, err := run(t, all)
+		if err != nil {
+			t.Fatalf("complete draft failed: %v\n%s", err, out)
+		}
+	})
+}
+
+func TestGoReleaserChecksumCommentMatchesArtifacts(t *testing.T) {
+	raw, err := os.ReadFile(filepath.Join(repoRoot(t), ".goreleaser.yaml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	text := strings.Join(strings.Fields(strings.ReplaceAll(string(raw), "#", "")), " ")
+	if strings.Contains(text, "five archives and nothing else") {
+		t.Error("checksum comment excludes the SBOMs and registry manifest")
+	}
+	for _, want := range []string{"detached signatures", "five release archives, their five SBOMs and the registry manifest"} {
+		if !strings.Contains(text, want) {
+			t.Errorf("checksum comment is missing %q", want)
+		}
+	}
 }
 
 // The one release guard that isn't a workflow: the README's dev_overrides
@@ -234,7 +360,7 @@ func TestReleasePublishingRejectsRegressions(t *testing.T) {
 		{"CodeQL analysis on a private repository", replace("codeql.yml", "    if: ${{ !github.event.repository.private }}\n", ""), `grants "security-events: write" outside`},
 		{"pull_request_target", replace("changelog.yml", "  pull_request:\n", "  pull_request_target:\n"), "pull_request_target"},
 		{"never published", replace("release-dispatch.yml", "-F draft=false", "-F draft=true"), "never publishes"},
-		{"published before validation", replace("release-dispatch.yml", "- name: Validate release artifact layout", "- name: Validate later"), "before validating"},
+		{"published before validation", replace("release-dispatch.yml", "- name: Validate signed release artifacts", "- name: Validate later"), "before validating"},
 		{"published without the draft check", replace("release-dispatch.yml", "- name: Check the draft holds the validated files", "- name: Look at the draft"), "without checking the draft"},
 		{"draft not compared", replace("release-dispatch.yml", "sha256sum --check --strict", "true"), "doesn't compare the draft's files"},
 		{"candidates marked pre-release", replace(".goreleaser.yaml", "  draft: true\n", "  draft: true\n  prerelease: auto\n"), "registry.terraform.io ignores a release marked pre-release"},

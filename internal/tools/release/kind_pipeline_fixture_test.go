@@ -23,12 +23,54 @@ func TestKindFixtureRequiresExplicitLoopbackAndKind(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			_, err := readKindFixtureTarget(env{"K0RDENT_ENDPOINT": tc.gateway, "REAL_API_KUBE_CONTEXT": tc.kube,
-				"K0RDENT_REGION": "local", "K0RDENT_PROJECT": "fixture-project"})
-			if err == nil || !strings.Contains(err.Error(), tc.want) {
-				t.Fatalf("target error = %v, want %s", err, tc.want)
+			e := env{"K0RDENT_ENDPOINT": tc.gateway, "REAL_API_KUBE_CONTEXT": tc.kube,
+				"K0RDENT_REGION": "local", "K0RDENT_PROJECT": "fixture-project"}
+			for _, args := range [][]string{{"run", "manifest.json", "/bin/sh"},
+				{kindFixtureWalkthrough, "manifest.json", "/bin/sh"}, {"killed-update", "manifest.json", "/bin/sh"},
+				{"cleanup", "manifest.json"}} {
+				err := runKindPipelineFixture(t.Context(), args, e, &bytes.Buffer{})
+				if err == nil || !strings.Contains(err.Error(), tc.want) {
+					t.Fatalf("%s target error = %v, want %s", args[0], err, tc.want)
+				}
 			}
 		})
+	}
+	for _, args := range [][]string{{kindFixtureWalkthrough, "manifest.json"},
+		{kindFixtureWalkthrough, "manifest.json", "/bin/sh", "/bin/sh"}} {
+		if err := runKindPipelineFixture(t.Context(), args, nil, &bytes.Buffer{}); err == nil || !strings.HasPrefix(err.Error(), "usage:") {
+			t.Fatalf("walkthrough accepted %d CLIs: %v", len(args)-2, err)
+		}
+	}
+}
+
+func TestKindKilledUpdateUsesWalkthroughTopology(t *testing.T) {
+	t.Parallel()
+	for _, mode := range []string{kindFixtureWalkthrough, kindPipelineFixtureMode("TestAccPipeline_KilledUpdate")} {
+		fixture := kindPipelineFixture{mode: mode}
+		if got := fixture.hostCount(); got != 3 {
+			t.Errorf("%s fixture seeds %d hosts, want three", mode, got)
+		}
+		body := fixture.clusterTypeBody()
+		k8s, ok := body["k8s"].(map[string]any)
+		if !ok {
+			t.Fatalf("%s cluster type has no Kubernetes configuration", mode)
+		}
+		control, ok := k8s["controlPlane"].(map[string]any)
+		if !ok || control["type"] != "standalone" || control["replicas"] != 1 {
+			t.Errorf("%s control plane = %v, want one standalone replica", mode, control)
+		}
+		pools, ok := body["nodePools"].([]map[string]any)
+		if !ok || len(pools) != 2 {
+			t.Fatalf("%s pools = %v, want one control-plane pool and one GPU pool", mode, pools)
+		}
+		cp, gpu := pools[0], pools[1]
+		if cp["id"] != "control-plane" || cp["role"] != "control-plane" || cp["nodeCountDefault"] != 1 {
+			t.Errorf("%s control-plane pool = %v, want one node", mode, cp)
+		}
+		if gpu["id"] != "gpu-worker" || gpu["role"] != "worker" || gpu["nodeCountMin"] != 0 ||
+			gpu["nodeCountDefault"] != 2 || gpu["nodeCountMax"] != 2 {
+			t.Errorf("%s GPU pool = %v, want two nodes with bounds zero through two", mode, gpu)
+		}
 	}
 }
 
@@ -174,7 +216,7 @@ func TestKindFixtureUsesAnAlreadyAvailableCatalogVersion(t *testing.T) {
 	fixture := kindPipelineFixture{kindFixtureHTTP: newKindFixtureHTTP(), kindPipelineManifest: kindPipelineManifest{
 		Target: kindFixtureTarget{Gateway: gateway.URL, Region: "local"}, Seed: "1234abcd",
 	}}
-	if err := fixture.ensureClusterTypeVersion(t.Context()); err != nil {
+	if err := fixture.ensureClusterTypeVersions(t.Context(), 1); err != nil {
 		t.Fatal(err)
 	}
 }

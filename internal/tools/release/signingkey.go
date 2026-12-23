@@ -38,7 +38,10 @@ func remind(dueFile string, e env, gh gh, stdout *cliout.Writer) error {
 		return err
 	}
 	number := managedRotationIssue(issues)
-	due := readDue(dueFile)
+	due, err := readDue(dueFile)
+	if err != nil {
+		return err
+	}
 	if len(due) == 0 {
 		if e["RESULT"] == "success" && number != "" {
 			_, closeErr := gh("issue", "close", number, "--comment", "Rotated: the signing key check finds nothing due. "+e["RUN_URL"])
@@ -120,12 +123,15 @@ func pointToRotationIssue(gh gh, repo string, issues []labeledIssue, number stri
 		if other == number {
 			continue
 		}
-		out, err := gh("api", "repos/"+repo+"/issues/"+other+"/comments?per_page=100")
+		out, err := gh("api", "--paginate", "repos/"+repo+"/issues/"+other+"/comments?per_page=100")
 		if err != nil {
 			return err
 		}
+		if strings.TrimSpace(string(out)) == "" {
+			return fmt.Errorf("reading #%s's comments: empty response", other)
+		}
 		var comments []issueComment
-		if err := json.Unmarshal(out, &comments); err != nil {
+		if err := decodePages(out, &comments); err != nil {
 			return fmt.Errorf("reading #%s's comments: %w", other, err)
 		}
 		if slices.ContainsFunc(comments, func(c issueComment) bool {
@@ -140,16 +146,18 @@ func pointToRotationIssue(gh gh, repo string, issues []labeledIssue, number stri
 	return nil
 }
 
-func readDue(dueFile string) []string {
+func readDue(dueFile string) ([]string, error) {
+	raw, err := os.ReadFile(filepath.Clean(dueFile))
+	if err != nil {
+		return nil, fmt.Errorf("read the signing key due file: %w", err)
+	}
 	var due []string
-	if raw, err := os.ReadFile(dueFile); err == nil { //nolint:gosec // the file the caller names
-		for _, line := range strings.Split(string(raw), "\n") {
-			if strings.TrimSpace(line) != "" {
-				due = append(due, line)
-			}
+	for _, line := range strings.Split(string(raw), "\n") {
+		if strings.TrimSpace(line) != "" {
+			due = append(due, line)
 		}
 	}
-	return due
+	return due, nil
 }
 
 func rotationIssue(due []string, runURL string) (title, body string) {

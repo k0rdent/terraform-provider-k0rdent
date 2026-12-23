@@ -2,7 +2,9 @@ package main
 
 import (
 	"bufio"
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -15,30 +17,24 @@ import (
 	"strings"
 	"time"
 
+	"github.com/k0rdent/terraform-provider-k0rdent/internal/execpath"
+
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/provider"
+	"github.com/k0rdent/terraform-provider-k0rdent/internal/realapi"
 )
 
 const (
 	loopbackHostname          = "localhost"
 	kindFixtureCleanupTimeout = 5 * time.Minute
+	kindFixtureRun            = "run"
+	kindFixtureKilledUpdate   = "killed-update"
+	pipelineKilledUpdate      = pipelineTestPrefix + "KilledUpdate"
 )
 
 func startKindRelease(ctx context.Context, e env, report io.Writer) error {
-	endpoint, err := url.Parse(e["K0RDENT_ENDPOINT"])
-	if err != nil || !kindGatewayEndpoint(endpoint) {
-		return errors.New("release-candidate kind checks require a loopback API endpoint")
-	}
-	if !strings.HasPrefix(e["REAL_API_KUBE_CONTEXT"], "kind-") {
-		return errors.New("set REAL_API_KUBE_CONTEXT to the local kind context")
-	}
-	if e["ACC_REAL_CLUSTER_TYPE"] == "" || e["ACC_REAL_WORKER_POOL"] == "" {
-		return errors.New("set ACC_REAL_CLUSTER_TYPE and ACC_REAL_WORKER_POOL for the kind pipeline")
-	}
-	if strings.Contains(" "+e["REAL_API_WALKTHROUGH_GAPS"]+" ", " no-file-store ") {
-		return errors.New("seed the file-store catalog with make test-kind-stack before the release-candidate checks")
-	}
-	if scopeErr := requirePipelineScopeProject(e); scopeErr != nil {
-		return scopeErr
+	host, err := kindReleasePreflight(e)
+	if err != nil {
+		return err
 	}
 	directory, cliDir, tree, err := releaseRunInputs(e, "kind")
 	if err != nil {
@@ -57,17 +53,47 @@ func startKindRelease(ctx context.Context, e env, report io.Writer) error {
 		return proofErr
 	}
 	driver := hardwareReleaseDriver{do: e, directory: directory, cliDir: cliDir, report: report}
+	if scopeErr := driver.prepareScopeProject(ctx, true); scopeErr != nil {
+		return scopeErr
+	}
 	driver.pipeline, err = releasePipelineCases()
 	if err != nil {
 		return err
 	}
-	if err := driver.confirmCLIs(ctx, clis); err != nil {
+	if cliErr := driver.confirmCLIs(ctx, clis); cliErr != nil {
+		return cliErr
+	}
+	steps := kindRunSteps(clis)
+	receipt, err := newReleaseReceipt(e, "kind", tree)
+	if err != nil {
 		return err
 	}
-	steps := kindReleaseSteps(clis)
-	receipt := releaseReceipt{Version: treeReceiptVersion, Environment: "kind", Tree: tree}
+	if err := runKindReleaseSteps(ctx, &driver, host, steps, &receipt); err != nil {
+		return err
+	}
+	return writeReleaseReceipt(directory, receipt)
+}
+
+func kindReleasePreflight(e env) (string, error) {
+	endpoint, err := url.Parse(e["K0RDENT_ENDPOINT"])
+	if err != nil || !kindGatewayEndpoint(endpoint) {
+		return "", errors.New("release-candidate kind checks require a loopback API endpoint")
+	}
+	if !strings.HasPrefix(e["REAL_API_KUBE_CONTEXT"], "kind-") {
+		return "", errors.New("set REAL_API_KUBE_CONTEXT to the local kind context")
+	}
+	if e["ACC_REAL_CLUSTER_TYPE"] == "" || e["ACC_REAL_WORKER_POOL"] == "" {
+		return "", errors.New("set ACC_REAL_CLUSTER_TYPE and ACC_REAL_WORKER_POOL for the kind pipeline")
+	}
+	if strings.Contains(" "+e["REAL_API_WALKTHROUGH_GAPS"]+" ", " no-file-store ") {
+		return "", errors.New("seed the file-store catalog with make test-kind-stack before the release-candidate checks")
+	}
+	return endpoint.Host, nil
+}
+
+func runKindReleaseSteps(ctx context.Context, driver *hardwareReleaseDriver, host string, steps []releaseStep, receipt *releaseReceipt) error {
 	for _, step := range steps {
-		waits, err := runKindReleaseStep(ctx, &driver, endpoint.Host, step)
+		waits, err := runKindReleaseStep(ctx, driver, host, step)
 		if err != nil {
 			return fmt.Errorf("kind %s %s: %w", step.CLI, step.Step, err)
 		}
@@ -77,8 +103,14 @@ func startKindRelease(ctx context.Context, e env, report io.Writer) error {
 			row.Reason = "The guard refused before a cluster write. The separate kind probe reproduced the platform's INTERNAL failure."
 		}
 		receipt.Steps = append(receipt.Steps, row)
+		// A passed pipeline has checked both cases in the reservation fixture log.
+		if step.Step == stepPipeline {
+			for _, failedCreate := range kindFailedCreateSteps(step.CLI) {
+				receipt.Steps = append(receipt.Steps, releaseProofRow{releaseStep: failedCreate, Status: proofPassed})
+			}
+		}
 	}
-	return writeHardwareJSON(filepath.Join(directory, "kind.json"), receipt)
+	return nil
 }
 
 func kindGatewayEndpoint(endpoint *url.URL) bool {
@@ -98,12 +130,14 @@ func kindFixtureLocalHost(host string) bool {
 	return host == loopbackHostname || host == "127.0.0.1" || host == "::1"
 }
 
+const terraformBinaryArgument = "TF_BIN="
+
 func runKindReleaseStep(ctx context.Context, driver *hardwareReleaseDriver, host string, step releaseStep) (bool, error) {
 	var args []string
 	binary := driver.binary(step.CLI)
 	switch step.Step {
 	case "verify":
-		args = []string{"test-kind-verify", "real-api-record-release-check"}
+		return false, runKindVerify(ctx, driver, step, binary)
 	case stepUpgrade:
 		args = []string{"test-kind-upgrade", "UPGRADE_CLIS=" + binary, "UPGRADE_KEEP=1", "DIRS=", releaseUpgradeTestFlags}
 	case stepPipeline:
@@ -111,43 +145,102 @@ func runKindReleaseStep(ctx context.Context, driver *hardwareReleaseDriver, host
 	default:
 		return false, fmt.Errorf("unexpected kind stage %q", step.Step)
 	}
-	return false, driver.runMake(ctx, step, append(args, "TF_BIN="+binary), nil)
+	return false, driver.runMake(ctx, step, append(args, terraformBinaryArgument+binary), nil)
+}
+
+func runKindVerify(ctx context.Context, driver *hardwareReleaseDriver, step releaseStep, binary string) error {
+	const recordPath = "ci/real-api/record.json"
+	previous, err := os.ReadFile(recordPath)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	started := time.Now().Truncate(time.Second)
+	if _, err = runKindReservations(ctx, driver, step, binary, kindFixtureWalkthrough, nil); err != nil {
+		return err
+	}
+	current, err := os.ReadFile(recordPath)
+	if err != nil {
+		return err
+	}
+	var record realapi.Record
+	if err = json.Unmarshal(current, &record); err != nil {
+		return fmt.Errorf("read the kind walkthrough record: %w", err)
+	}
+	ran, err := time.Parse(time.RFC3339, record.Ran)
+	if bytes.Equal(previous, current) || err != nil || ran.Before(started) || ran.After(time.Now()) {
+		return errors.New("the kind walkthrough did not write a fresh real-api record")
+	}
+	if want := releaseCLIVersionLine(step.CLI); record.Terraform != want {
+		return fmt.Errorf("kind walkthrough recorded CLI %q, want %q", record.Terraform, want)
+	}
+	if err = driver.runMake(ctx, step, []string{"real-api-record-kind-release-check", terraformBinaryArgument + binary}, nil); err != nil {
+		return err
+	}
+	checked, err := os.ReadFile(recordPath)
+	if err != nil {
+		return err
+	}
+	if !bytes.Equal(current, checked) {
+		return errors.New("the kind walkthrough record changed during the release check")
+	}
+	return nil
 }
 
 func runKindPipeline(ctx context.Context, driver *hardwareReleaseDriver, host string, step releaseStep, binary string) (bool, error) {
-	var ordinary, reserved []string
+	cases := make(map[string][]string)
 	for _, name := range driver.pipeline {
-		if kindNeedsReservations(name) {
-			reserved = append(reserved, name)
-		} else {
-			ordinary = append(ordinary, name)
-		}
+		mode := kindPipelineFixtureMode(name)
+		cases[mode] = append(cases[mode], name)
 	}
-	common := []string{"ACC_REAL_CONFIRM=" + host, "TF_BIN=" + binary}
-	normalArgs := append([]string{"test-kind-pipeline", pipelineAcceptanceSelector(ordinary)}, common...)
-	if err := driver.runMake(ctx, step, normalArgs, ordinary); err != nil {
+	if err := runKindOrdinaryPipeline(ctx, driver, host, step, binary, cases[""]); err != nil {
 		return false, err
 	}
-	return runKindPipelineReservations(ctx, driver, step, binary, reserved)
+	if _, err := runKindReservations(ctx, driver, step, binary, kindFixtureKilledUpdate, cases[kindFixtureKilledUpdate]); err != nil {
+		return false, err
+	}
+	return runKindReservations(ctx, driver, step, binary, kindFixtureRun, cases[kindFixtureRun])
 }
 
-func runKindPipelineReservations(ctx context.Context, driver *hardwareReleaseDriver, step releaseStep, binary string, required []string) (_ bool, err error) {
+func runKindOrdinaryPipeline(ctx context.Context, driver *hardwareReleaseDriver, host string, step releaseStep, binary string, cases []string) error {
+	args := []string{"test-kind-pipeline", pipelineAcceptanceSelector(cases), "ACC_REAL_CONFIRM=" + host, terraformBinaryArgument + binary}
+	return driver.withScopeProject(ctx, step, cases, true, func(d *hardwareReleaseDriver) error {
+		return d.runMake(ctx, step, args, cases)
+	})
+}
+
+func runKindReservations(ctx context.Context, driver *hardwareReleaseDriver, step releaseStep, binary, mode string, required []string) (_ bool, err error) {
 	directory, err := os.MkdirTemp(driver.directory, hardwareLogPrefix(step)+"-reservations-*")
 	if err != nil {
 		return false, err
 	}
-	file, err := os.Create(filepath.Join(directory, "pipeline.log"))
+	stage := step.Step
+	if mode != kindFixtureRun {
+		stage = mode
+	}
+	logName := stage + ".log"
+	logs, err := os.OpenRoot(directory)
 	if err != nil {
-		return false, err
+		return false, releaseOpenError(directory, logName, err)
+	}
+	defer logs.Close()
+	file, err := logs.OpenFile(logName, os.O_CREATE|os.O_EXCL|os.O_RDWR, 0o600)
+	if err != nil {
+		return false, releaseOpenError(directory, logName, err)
 	}
 	defer func() { err = errors.Join(err, file.Close()) }()
-	fmt.Fprintf(driver.report, "kind pipeline with reservations on %s. Log %s\n", step.CLI, file.Name())
-	args := []string{"run", filepath.Join(directory, "manifest.json"), binary}
+	fmt.Fprintf(driver.report, "kind %s with reservations on %s. Log %s\n", stage, step.CLI, file.Name())
+	args := []string{mode, filepath.Join(directory, "manifest.json"), binary}
 	if err := runKindPipelineFixtureCommand(ctx, args, driver.do, file); err != nil {
 		return false, err
 	}
-	if err := verifyReleaseTestFile(step.Step, file, required); err != nil {
+	if mode == kindFixtureWalkthrough {
+		return false, nil
+	}
+	if err := driver.verifyReleaseTestFile(step.Step, file, required); err != nil {
 		return false, err
+	}
+	if mode != kindFixtureRun {
+		return false, nil
 	}
 	if _, err := file.Seek(0, io.SeekStart); err != nil {
 		return false, err
@@ -182,9 +275,16 @@ func kindEmptyPoolEvidence(log io.Reader) (bool, error) {
 	return affected, nil
 }
 
-func kindNeedsReservations(name string) bool {
+func kindPipelineFixtureMode(name string) string {
 	test, _, _ := strings.Cut(name, "/")
-	return test == pipelineFailedCreate || test == "TestAccPipeline_ScalesAnEmptyPoolUpAndBackToZero"
+	switch test {
+	case pipelineKilledUpdate:
+		return kindFixtureKilledUpdate
+	case pipelineFailedCreate, pipelineTestPrefix + "ScalesAnEmptyPoolUpAndBackToZero":
+		return kindFixtureRun
+	default:
+		return ""
+	}
 }
 
 func pipelineAcceptanceSelector(cases []string) string {
@@ -194,7 +294,7 @@ func pipelineAcceptanceSelector(cases []string) string {
 		names = append(names, test)
 	}
 	slices.Sort(names)
-	return "RUN=^(" + strings.Join(slices.Compact(names), "|") + ")$$"
+	return "RUN=^(" + strings.Join(slices.Compact(names), "|") + `)\z`
 }
 
 func releaseRunInputs(e env, environment string) (dir, cliDir, tree string, err error) {
@@ -223,7 +323,7 @@ func releaseRunInputs(e env, environment string) (dir, cliDir, tree string, err 
 	if environment == proofHardware {
 		skip = ":(exclude)ci/real-api/hardware-record.json"
 	}
-	dirty, err := hardwareGit("status", "--porcelain", "--untracked-files=normal", "--", ".", skip)
+	dirty, err := hardwareGit(exec.Command("git", "status", "--porcelain", "--untracked-files=normal", "--", ".", skip))
 	if err != nil {
 		return "", "", "", err
 	}
@@ -234,7 +334,7 @@ func releaseRunInputs(e env, environment string) (dir, cliDir, tree string, err 
 }
 
 func validateReleaseProofDirectory(dir string) error {
-	root, err := hardwareGit("rev-parse", "--show-toplevel")
+	root, err := hardwareGit(exec.Command("git", "rev-parse", "--show-toplevel"))
 	if err != nil {
 		return err
 	}
@@ -255,7 +355,8 @@ func validateReleaseProofDirectory(dir string) error {
 		return err
 	}
 	invalid := errors.New("RELEASE_PROOF_DIR inside the source checkout must be Git-ignored and contain no tracked files. Use a Git-ignored proof directory or a path outside the checkout")
-	tracked, err := hardwareGit("ls-files", "--", ":(literal)"+filepath.ToSlash(relative))
+	// #nosec G204 -- hardwareGit pins the selected Git path to an absolute regular file and checks the operation. The proof-directory path is a literal pathspec after --.
+	tracked, err := hardwareGit(exec.Command("git", "ls-files", "--", ":(literal)"+filepath.ToSlash(relative)))
 	if err != nil {
 		return err
 	}
@@ -266,7 +367,8 @@ func validateReleaseProofDirectory(dir string) error {
 	if ignorePath != "." {
 		ignorePath += string(filepath.Separator)
 	}
-	ignored, ignoreErr := hardwareGit("check-ignore", "--", ignorePath)
+	// #nosec G204 -- hardwareGit pins the selected Git path to an absolute regular file and checks the operation. The proof-directory path is one operand after --.
+	ignored, ignoreErr := hardwareGit(exec.Command("git", "check-ignore", "--", ignorePath))
 	if ignoreErr != nil || ignored == "" {
 		return invalid
 	}
@@ -354,14 +456,26 @@ func runKindPipelineFixtureCommand(ctx context.Context, args []string, e env, ou
 	}
 	defer func() { err = errors.Join(err, os.RemoveAll(dir)) }()
 	binary := filepath.Join(dir, "kind-fixture.test")
-	build := exec.CommandContext(ctx, "go", "test", "-c", "-o", binary, "./internal/tools/release")
-	build.Env = e.List()
-	build.Stdout, build.Stderr = out, out
-	if err := build.Run(); err != nil {
+	buildArgs, err := (execpath.GoBuild{Output: binary, Package: "./internal/tools/release", TestBinary: true}).Args()
+	if err != nil {
 		return fmt.Errorf("build the local kind fixture: %w", err)
 	}
-	testArgs := []string{"-test.run", "^TestRunLocalKindFixture$", "-test.v", "-test.timeout=60m", "-local-kind-fixture", "--"}
-	run := exec.Command(binary, append(testArgs, args...)...)
+	// #nosec G204 -- GoBuild.Args checks the fixed kind test package and yields an absolute private build output. Pin checks the selected Go path is an absolute regular file.
+	build := exec.CommandContext(ctx, "go", buildArgs...)
+	if err := execpath.Pin(build); err != nil {
+		return fmt.Errorf("build the local kind fixture: %w", err)
+	}
+	build.Env = e.List()
+	build.Stdout, build.Stderr = out, out
+	if buildErr := build.Run(); buildErr != nil {
+		return fmt.Errorf("build the local kind fixture: %w", buildErr)
+	}
+	if err := execpath.CheckBuilt(binary); err != nil {
+		return fmt.Errorf("locate the built kind fixture: %w", err)
+	}
+	runArgs := append([]string{"-test.run", "^TestRunLocalKindFixture$", "-test.v", "-test.timeout=60m", "-local-kind-fixture", "--"}, args...)
+	// #nosec G204 -- This function builds the kind test binary and CheckBuilt checks its absolute path and mode. The test selector is fixed and fixture operands follow --.
+	run := exec.CommandContext(context.Background(), binary, runArgs...)
 	run.Env = e.List()
 	run.Stdout, run.Stderr = out, out
 	return runHardwareProcess(ctx, run, hardwareInterruptGrace+kindFixtureCleanupTimeout)

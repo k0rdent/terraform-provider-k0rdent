@@ -31,6 +31,12 @@ func releaseDist(t *testing.T, version string) string {
 	if err := os.WriteFile(filepath.Join(root, "terraform-registry-manifest.json"), []byte(testManifest), 0o600); err != nil {
 		t.Fatal(err)
 	}
+	testGit(t, root, "init", "-q")
+	for _, name := range []string{"CHANGELOG.md", "LICENSE", "README.md"} {
+		must(t, os.WriteFile(filepath.Join(root, name), []byte(name), 0o600))
+	}
+	testGit(t, root, "add", "CHANGELOG.md", "LICENSE", "README.md")
+	testGit(t, root, "commit", "-qm", "Release documents")
 	var sums []string
 	add := func(name string, body []byte) {
 		if err := os.WriteFile(filepath.Join(dist, name), body, 0o600); err != nil {
@@ -42,7 +48,7 @@ func releaseDist(t *testing.T, version string) string {
 	for _, platform := range releasePlatforms {
 		binary := providerName + "_v" + version + platform.binarySuffix
 		name := fmt.Sprintf("%s_%s_%s.zip", providerName, version, platform.name)
-		add(name, zipOf(t, binary, "README.md"))
+		add(name, zipOf(t, binary, "CHANGELOG.md", "LICENSE", "README.md"))
 		add(name+".sbom.json", []byte("{}"))
 	}
 	add(providerName+"_"+version+"_manifest.json", []byte(testManifest))
@@ -80,7 +86,7 @@ func must(t *testing.T, err error) {
 
 func readFile(t *testing.T, path string) []byte {
 	t.Helper()
-	raw, err := os.ReadFile(path) //nolint:gosec // the test's own file
+	raw, err := os.ReadFile(path)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -98,14 +104,14 @@ func validateArtifactsIn(t *testing.T, dist string, e env) error {
 func rewriteSums(t *testing.T, dist, version string, extra ...string) {
 	t.Helper()
 	path := filepath.Join(dist, providerName+"_"+version+"_SHA256SUMS")
-	raw, err := os.ReadFile(path) //nolint:gosec // the test's own file
+	raw, err := os.ReadFile(path)
 	if err != nil {
 		t.Fatal(err)
 	}
 	var lines []string
 	for _, line := range append(strings.Split(strings.TrimSpace(string(raw)), "\n"), extra...) {
 		name := strings.Fields(line)[len(strings.Fields(line))-1]
-		body, err := os.ReadFile(filepath.Join(dist, name)) //nolint:gosec // the test's own file
+		body, err := os.ReadFile(filepath.Join(dist, name))
 		if err != nil {
 			continue
 		}
@@ -151,6 +157,28 @@ func TestReleaseArtifacts(t *testing.T) {
 		{"an archive without its binary", unsigned, func(t *testing.T, dist string) {
 			must(t, os.WriteFile(filepath.Join(dist, zipName("linux_amd64")), zipOf(t, "README.md"), 0o600))
 		}, "does not contain " + providerName + "_v1.2.3"},
+		{"an additional provider member", unsigned, func(t *testing.T, dist string) {
+			raw := zipOf(t, providerName+"_v1.2.3", "terraform-provider-a")
+			must(t, os.WriteFile(filepath.Join(dist, zipName("linux_amd64")), raw, 0o600))
+			rewriteSums(t, dist, "1.2.3")
+		}, `unexpected archive member "terraform-provider-a"`},
+		{"an executable readme", unsigned, func(t *testing.T, dist string) {
+			var raw bytes.Buffer
+			archive := zip.NewWriter(&raw)
+			binary, err := archive.Create(providerName + "_v1.2.3")
+			must(t, err)
+			_, err = binary.Write([]byte("provider fixture"))
+			must(t, err)
+			header := &zip.FileHeader{Name: "README.md"}
+			header.SetMode(0o755)
+			readme, err := archive.CreateHeader(header)
+			must(t, err)
+			_, err = readme.Write([]byte("readme fixture"))
+			must(t, err)
+			must(t, archive.Close())
+			must(t, os.WriteFile(filepath.Join(dist, zipName("linux_amd64")), raw.Bytes(), 0o600))
+			rewriteSums(t, dist, "1.2.3")
+		}, "README.md is not a non-executable regular file"},
 		{"an archive declaring an oversized provider", unsigned, func(t *testing.T, dist string) {
 			var raw bytes.Buffer
 			archive := zip.NewWriter(&raw)
@@ -167,7 +195,7 @@ func TestReleaseArtifacts(t *testing.T) {
 		}, "uncompressed bytes"},
 		{"a windows binary without .exe", unsigned, func(t *testing.T, dist string) {
 			must(t, os.WriteFile(filepath.Join(dist, zipName("windows_amd64")), zipOf(t, providerName+"_v1.2.3"), 0o600))
-		}, "does not contain " + providerName + "_v1.2.3.exe"},
+		}, `unexpected archive member "terraform-provider-k0rdent_v1.2.3"`},
 		{"another version than expected", env{"REQUIRE_SIGNATURE": "false", "EXPECTED_VERSION": "1.2.4"}, nil, "archives have version 1.2.3, expected 1.2.4"},
 		{"a manifest that isn't the committed one", unsigned, func(t *testing.T, dist string) {
 			must(t, os.WriteFile(filepath.Join(dist, providerName+"_1.2.3_manifest.json"), []byte("{}"), 0o600))
@@ -177,14 +205,19 @@ func TestReleaseArtifacts(t *testing.T) {
 			must(t, os.WriteFile(filepath.Join(dist, providerName+"_1.2.2_SHA256SUMS"), nil, 0o600))
 		}, "expected only " + providerName + "_1.2.3_SHA256SUMS"},
 		{"an archive that doesn't match its checksum", unsigned, func(t *testing.T, dist string) {
-			must(t, os.WriteFile(filepath.Join(dist, zipName("linux_amd64")), zipOf(t, providerName+"_v1.2.3", "extra"), 0o600))
+			must(t, os.WriteFile(filepath.Join(dist, zipName("linux_amd64")), zipOf(t, providerName+"_v1.2.3"), 0o600))
 		}, "don't match their checksum"},
 		{"an SBOM that doesn't match its checksum", unsigned, func(t *testing.T, dist string) {
 			must(t, os.WriteFile(filepath.Join(dist, zipName("darwin_arm64")+".sbom.json"), []byte(`{"altered":true}`), 0o600))
 		}, "don't match their checksum"},
+		{"a checksum without its mode delimiter", unsigned, func(t *testing.T, dist string) {
+			path := filepath.Join(dist, providerName+"_1.2.3_SHA256SUMS")
+			raw := strings.Replace(string(readFile(t, path)), "  ", " ", 1)
+			must(t, os.WriteFile(path, []byte(raw), 0o600))
+		}, "SHA256SUMS:1: improperly formatted"},
 		{"an SBOM outside the checksums", unsigned, func(t *testing.T, dist string) {
 			path := filepath.Join(dist, providerName+"_1.2.3_SHA256SUMS")
-			raw, err := os.ReadFile(path) //nolint:gosec // the test's own file
+			raw, err := os.ReadFile(path)
 			must(t, err)
 			lines := slices.DeleteFunc(strings.Split(string(raw), "\n"), func(l string) bool { return strings.HasSuffix(l, "darwin_amd64.zip.sbom.json") })
 			must(t, os.WriteFile(path, []byte(strings.Join(lines, "\n")), 0o600))
@@ -207,6 +240,45 @@ func TestReleaseArtifacts(t *testing.T) {
 			err := validateArtifactsIn(t, dist, c.e)
 			if err == nil || !strings.Contains(err.Error(), c.want) {
 				t.Fatalf("error %v, want one saying %q", err, c.want)
+			}
+		})
+	}
+}
+
+func TestReleaseArtifactsCheckTaggedDocuments(t *testing.T) {
+	t.Parallel()
+	for _, name := range []string{"CHANGELOG.md", "LICENSE", "README.md"} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			dist := releaseDist(t, "1.2.3")
+			root := filepath.Dir(dist)
+			e := env{"REQUIRE_SIGNATURE": "false", "TAG_COMMIT": testGit(t, root, "rev-parse", "HEAD")}
+			// The workflow checkout can be newer than the release commit.
+			changed := []byte(name)
+			changed[0] ^= 1
+			must(t, os.WriteFile(filepath.Join(root, name), changed, 0o600))
+			testGit(t, root, "commit", "-qam", "Update document")
+			must(t, validateArtifactsIn(t, dist, e))
+
+			const archive = providerName + "_1.2.3_linux_amd64.zip"
+			var raw bytes.Buffer
+			w := zip.NewWriter(&raw)
+			for _, member := range []string{layoutBinary, "CHANGELOG.md", "LICENSE", "README.md"} {
+				f, err := w.Create(member)
+				must(t, err)
+				body := []byte(member)
+				if member == name {
+					body = changed
+				}
+				_, err = f.Write(body)
+				must(t, err)
+			}
+			must(t, w.Close())
+			must(t, os.WriteFile(filepath.Join(dist, archive), raw.Bytes(), 0o600))
+			rewriteSums(t, dist, "1.2.3")
+			err := validateArtifactsIn(t, dist, e)
+			if err == nil || !strings.Contains(err.Error(), archive+": "+name+" differs") {
+				t.Fatalf("expected a mismatch for %s in %s, got %v", name, archive, err)
 			}
 		})
 	}
@@ -240,6 +312,18 @@ func TestReleaseArtifactsRejectCorruptProvider(t *testing.T) {
 	err = validateArtifactsIn(t, dist, env{"REQUIRE_SIGNATURE": "false"})
 	if err == nil || !strings.Contains(err.Error(), "checksum error") {
 		t.Fatalf("error %v, want corrupt provider checksum error", err)
+	}
+}
+
+func TestReleaseChecksumEntriesRejectMalformedLine(t *testing.T) {
+	t.Parallel()
+	expected := []string{"archive.zip", "archive.zip.sbom.json"}
+	raw := strings.Repeat("0", 64) + "  archive.zip\n" +
+		strings.Repeat("1", 64) + "  archive.zip.sbom.json\nmalformed\n"
+
+	_, err := releaseChecksumEntries([]byte(raw), "release_SHA256SUMS", expected)
+	if err == nil || !strings.Contains(err.Error(), "release_SHA256SUMS:3") {
+		t.Fatalf("error %v, want the manifest name and malformed line number", err)
 	}
 }
 

@@ -4,18 +4,21 @@ For maintainers: how to cut a signed release, and the repository settings it
 needs. [docs/release-signing.md](docs/release-signing.md) says what each
 control protects.
 
-The flow:
-
-1. Push a signed tag on `main`, or on the version's release branch.
-2. Dispatch `release-dispatch.yml` from `main`.
-3. A job with no secrets checks the tag, builds and scans each release binary,
-   and records their SHA-256 hashes.
+1. Push a signed tag on `main` or the version's release branch. Create the
+   signed proof commit with the tag commit as its parent.
+2. Dispatch `release-dispatch.yml` from `main` with the tag and proof commit.
+3. The workflow validates the release evidence, builds and scans each release
+   binary, checks the unsigned packages against the scanned binaries, and runs
+   recovery tests.
 4. A second maintainer approves the `release-signing` environment.
-5. The signing job rebuilds the provider, signs and checks the release, and
-   uploads it to a draft GitHub Release.
-6. The same job checks its binaries against the scanned builds' hashes and
-   checks the draft holds exactly the checked files, then publishes it. The
-   Terraform and OpenTofu registries read the published release.
+5. The signing job checks the approved payload's digest, signs it, verifies
+   the signatures, and uploads the files to a draft GitHub Release.
+6. The signing job checks the draft's files and their digests, then publishes
+   it. The Terraform and OpenTofu registries read the published release.
+
+The recovery jobs run `make install-cli` from the `main` checkout. The
+target verifies the archive's pinned SHA-256 before unpacking the CLI. The
+jobs run the tagged tests with that binary's absolute path.
 
 The commands below use this shorthand for the repository's API path:
 
@@ -61,12 +64,13 @@ Three `release-signing` environment secrets:
 
 | Secret | Value |
 | --- | --- |
-| `TERRAFORM_PROVIDER_GPG_PRIVATE_KEY` | The ASCII-armored secret key, from `gpg --armor --export-secret-keys <fingerprint>` |
+| `TERRAFORM_PROVIDER_GPG_PRIVATE_KEY` | Only the newest signing subkey, from `gpg --armor --export-secret-subkeys '<signing-subkey-fingerprint>!'` |
 | `TERRAFORM_PROVIDER_GPG_KEY_FINGERPRINT` | The primary key's 40-hex-digit fingerprint, no spaces |
 | `TERRAFORM_PROVIDER_GPG_PASSPHRASE` | The key's passphrase |
 
-The key must be RSA or DSA, since the registry rejects ECC. `gpg
---full-generate-key` offers ECC by default, so pick "RSA and RSA", 4096 bits.
+Keep the primary secret key offline. Use an RSA or DSA signing subkey
+and keep the primary fingerprint in the fingerprint secret. Run
+[Check release signing](docs/release-signing.md) after updating the secrets.
 
 Set each one like this, reading the value from a file:
 
@@ -142,6 +146,41 @@ branch, `release-vMAJOR.MINOR.x`, so `main` can take new work meanwhile.
   first. A tag that ends up reachable from `main` only through such a merge
   is checked as a release-branch tag, not as a `main` one.
 
+## Check API deprecations locally
+
+In a checkout of the commit you plan to tag, run this from the repository
+root with Bash, `jq`, and the Go version in `.go-release-version`. The
+unsigned build job runs the same command on the validated tag commit. The
+command ignores saved Go settings. Each named test must report a pass.
+
+```bash
+(
+  set -euo pipefail
+  checks=$(mktemp)
+  trap 'rm -f "$checks"' EXIT
+  go_status=0
+  GOENV=off GOFLAGS='' GOTOOLCHAIN=local GOWORK=off go test -count=1 -json \
+    -run '^Test(DeprecationInventory(DetectsChanges)?|DeprecatedAPIUses(DetectsNewConsumers|RequireMappingDecisions|TrackPagingByOperation)?)$' \
+    ./internal/k0rdent/spec ./internal/repocheck >"$checks" || go_status=$?
+  cat "$checks" >&2
+  if (( go_status != 0 )); then exit "$go_status"; fi
+  jq -ers --arg module github.com/k0rdent/terraform-provider-k0rdent '
+    map(select(.Action == "pass" and .Test != null) | [.Package, .Test]) as $passed
+    | [
+        [$module + "/internal/k0rdent/spec", "TestDeprecationInventory"],
+        [$module + "/internal/k0rdent/spec", "TestDeprecationInventoryDetectsChanges"],
+        [$module + "/internal/repocheck", "TestDeprecatedAPIUses"],
+        [$module + "/internal/repocheck", "TestDeprecatedAPIUsesDetectsNewConsumers"],
+        [$module + "/internal/repocheck", "TestDeprecatedAPIUsesRequireMappingDecisions"],
+        [$module + "/internal/repocheck", "TestDeprecatedAPIUsesTrackPagingByOperation"]
+      ] - $passed
+    | if length == 0 then true
+      else error("Required API deprecation checks did not pass: \(.)")
+      end
+  ' "$checks"
+)
+```
+
 ## Cut a release
 
 `VERSION` is the version without the leading `v`, for example `0.1.0`.
@@ -160,7 +199,7 @@ branch, `release-vMAJOR.MINOR.x`, so `main` can take new work meanwhile.
 
    ```sh
    git switch --detach origin/release-v0.1.x
-   make changelog VERSION="$VERSION" CHANGELOG_DATE=YYYY-MM-DD
+   CHANGELOG_PR_MAP=../public-prs.txt make changelog VERSION="$VERSION" CHANGELOG_DATE=YYYY-MM-DD
    ```
 
    Then, like any fix, `main` first:
@@ -168,11 +207,15 @@ branch, `release-vMAJOR.MINOR.x`, so `main` can take new work meanwhile.
    - Open a pull request to `main` that adds that section under the preamble,
      above the previous release, and deletes the `.changelog/<number>.txt`
      files it used. Keep `.changelog/README.md`, and keep any entry the
-     release branch doesn't have.
+     release branch doesn't have. Keep an Unreleased section for the next
+     version. Run `make docs` and include the regenerated Registry release
+     notes in the same pull request.
    - Backport it to the release branch with `git cherry-pick -x`, so both
      branches carry the same section and neither renders those entries again.
    - A new major also needs a migration in `docs/public-compatibility.md` for
-     each BREAKING CHANGES line.
+     each BREAKING CHANGES line. Check the Registry upgrade guide before
+     cutting the release. For each removal, confirm that the warning shipped
+     at least one minor release and 90 days earlier.
    - First final release only: rename the hand-written `## [Unreleased]`
      section to `## [VERSION] - YYYY-MM-DD, recorded before .changelog/` and
      keep its text. It replaces the `[0.1.0] - planned, not published`
@@ -186,21 +229,62 @@ branch, `release-vMAJOR.MINOR.x`, so `main` can take new work meanwhile.
    ```
 
    `release-validate` builds an unsigned snapshot and checks its files.
+   Run the [API deprecation checks](#check-api-deprecations-locally) on the
+   same commit.
 
-   Then run `make real-api-check` on that commit, against a kind stack
-   running the API version `ci/real-api/api-version` names, and merge the
-   `ci/real-api/record.json` it writes. "Validate release tag" refuses a tag
-   whose code the record doesn't cover. `make real-api-stack` builds the
-   stack. [Set up the stack](TESTING.md#set-up-the-stack) in TESTING.md has
-   the steps and the access it needs.
+   Run `make testing-matrix` with Terraform 1.17.3 and commit the regenerated
+   record, page and gap list. Run `make testing-matrix-check` to verify the page.
+   Release CI also compares the record and page with a fresh acceptance run.
 
-   Then check an upgrade by hand, since CI doesn't. State written by the
+   Then run the kind and hardware release checks once, in this order.
+   [Release testing](TESTING.md#release-checks) has their settings.
+
+   1. Merge everything else that ships, including the changelog and the testing
+      matrix. Merge nothing else into the branch until the tag exists.
+   2. Check out that commit twice, once for each run. The two runs can overlap.
+      Each needs its own `RELEASE_PROOF_DIR`.
+   3. Run `make test-kind-release` against a kind stack running the API version
+      `ci/real-api/api-version` names. It writes `kind.json` and
+      `ci/real-api/record.json`.
+   4. Run `make test-hardware-release` against a landscape running that same API
+      version. It writes `hardware.json`, and its `rest` step writes
+      `ci/real-api/hardware-record.json`.
+   5. Merge one pull request that contains only those two records, exactly as
+      the runs wrote them. The receipts still cover the merged commit. The
+      dispatcher refuses an edited record and any other difference from the
+      tested tree.
+   6. Run `make real-api-record-release-check` on the merged commit, then tag it.
+
+   The kind record leaves some resource kinds to hardware. If `rest` waits for
+   hardware, the hardware record is missing and this check fails, even when the
+   dispatch accepts the wait.
+
+   `make real-api-stack` builds the kind stack. [Set up the stack](TESTING.md#set-up-the-stack)
+   in TESTING.md has the steps and the access it needs.
+
+   For v0.2.0, verify zero-to-one GPU worker growth with the reserved kind
+   pipeline fixture on API v1.3.2-rc.1. This is the first 1.3.x build that
+   supports growth from zero. The fixture expects growth and a return to zero
+   on fixed builds. On affected builds it expects a plan warning, an apply
+   refusal before any write and the separate platform failure probe.
+   [Release testing](TESTING.md#release-checks) covers the fixture.
+
+   The kind and hardware release runners create and destroy a temporary
+   `k0rdent_project` for the token-scope case. Set
+   `ACC_REAL_TOKEN_SCOPE_PROJECT` to reuse an authorized project in the same
+   region. [Release testing](TESTING.md#release-checks) covers preflight and
+   recovery after an interrupted run.
+
+   CI runs the `upgrade` and `upgrade-tofu` jobs in
+   [ci.yml](.github/workflows/ci.yml) against the fake. See
+   [TESTING.md](TESTING.md) for the automated checks. To repeat the check
+   manually, use the same previous release. State written by the
    previous release, installed from the registry, must plan empty under the
    candidate with the previous release's configuration. Build the candidate
    into a filesystem mirror, and write one CLI configuration for each source:
 
    ```sh
-   PREVIOUS=0.1.0-rc.1
+   PREVIOUS=0.1.0
    WORK="$(mktemp -d)"
    git archive "v$PREVIOUS" examples/walkthrough | tar -x -C "$WORK"
    PLATFORM="$(go env GOOS)_$(go env GOARCH)"
@@ -222,12 +306,12 @@ branch, `release-vMAJOR.MINOR.x`, so `main` can take new work meanwhile.
    ```
 
    Then in each directory under `$WORK/examples/walkthrough`, with the
-   variables [docs/walkthrough-hardware.md](docs/walkthrough-hardware.md)
+   variables [docs/guides/walkthrough-hardware.md](docs/guides/walkthrough-hardware.md)
    gives, against a deployment you can create test objects on or the fake from
    `make demo-up`:
 
    1. Pin the previous release: add `version = "<PREVIOUS>"`, such as
-      `version = "0.1.0-rc.1"`, under
+      `version = "0.1.0"`, under
       `source = "k0rdent/k0rdent"` in `main.tf`. Create its objects:
 
       ```sh
@@ -273,7 +357,9 @@ branch, `release-vMAJOR.MINOR.x`, so `main` can take new work meanwhile.
 5. **Commit the proof, then dispatch from `main`.** The kind and hardware
    receipts go under `ci/real-api/release-proof/` in a signed commit whose
    only parent is the tag commit, on a branch other than `main`. TESTING.md
-   says how the receipts are made. Then find the run:
+   says how the receipts are made. GitHub must verify the resulting signature
+   with reason `valid`, and the release dispatcher must be both the commit's
+   author and committer. Then find the run:
 
    ```sh
    git switch -c "release-proof-v$VERSION" "v$VERSION" && \
@@ -322,7 +408,8 @@ branch, `release-vMAJOR.MINOR.x`, so `main` can take new work meanwhile.
    check from the repository root:
 
    ```sh
-   EXPECTED_VERSION="$VERSION" GPG_KEY_FINGERPRINT=<fingerprint> go run ./internal/tools/release artifacts "release-v$VERSION"
+   commit="$(git rev-parse --verify "refs/tags/v$VERSION^{commit}")" &&
+   TAG_COMMIT="$commit" EXPECTED_VERSION="$VERSION" GPG_KEY_FINGERPRINT="<fingerprint>" go run ./internal/tools/release artifacts "release-v$VERSION"
    ```
 
    Then check GitHub's attestation. It exits 1 with "No attestations for
@@ -361,13 +448,30 @@ branch, `release-vMAJOR.MINOR.x`, so `main` can take new work meanwhile.
    skips that cache: a `content-length` there larger than a plain GET's means
    the version is in and only the cache is behind.
 
-10. **Check it installs.** Never replace a published file. Check
-    `terraform init` and `tofu init` install it on a clean machine, a
-    candidate with an exact `version`. See
-    [docs/distribution.md](docs/distribution.md) and
-    [docs/install.md](docs/install.md).
+10. **Check it installs.** Once both registries list the version, put
+    Terraform and OpenTofu on PATH and run the following from the checkout.
+    Set `VERSION` to the exact release or candidate without a leading `v`.
 
-11. **Write the release notes** in the GitHub release's body. The job
+    ```sh
+    go run ./internal/tools/release registry-install "$VERSION"
+    ```
+
+    Save both PASS lines with the release checks. Each CLI runs `init` in
+    a fresh directory with direct installation and checks the lock file
+    against its own registry and the requested version. Never replace a
+    published file. See
+    [docs/guides/distribution.md](docs/guides/distribution.md) and
+    [docs/guides/install.md](docs/guides/install.md).
+
+11. **Check the published documentation.** Select the exact provider tag at
+    [Terraform Registry](https://registry.terraform.io/providers/k0rdent/k0rdent/)
+    and [OpenTofu Registry](https://search.opentofu.org/provider/k0rdent/k0rdent/).
+    On each site, open the overview, the release notes and the upgrade guide
+    for the tag. Check the sidebar groups, example code blocks and links to
+    resources and guides. Record both versioned page URLs with the release
+    checks. If the tag has yet to appear, wait for indexing and check again.
+
+12. **Write the release notes** in the GitHub release's body. The job
     publishes it empty. Say:
 
     - the k0rdent API version it was tested against, such as "the k0rdent API
