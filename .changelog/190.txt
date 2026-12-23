@@ -15,7 +15,7 @@ provider: Preserve the resource ID when cancellation follows a fully read create
 ```
 
 ```release-note:note
-provider: Built against API contract v1.3.2-rc.2.
+provider: Built against API contract v1.3.2.
 ```
 
 ```release-note:bug

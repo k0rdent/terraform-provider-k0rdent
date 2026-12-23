@@ -1,11 +1,11 @@
 {
-  "preparedSHA256": "895fc220967fdb8012535c8afe925fecb0b0d0fbf1294c347f1ba6a50088df19",
-  "providerSpecSHA256": "eddf99b332dac222a2573efeced8c911f6aaa832d59c1642d6d99ebce9482299",
+  "preparedSHA256": "f73714afa2567710a744b8223ece5945b660c3de590eda0aced9796df38d6dec",
+  "providerSpecSHA256": "95d1db43515485b077a4c110477476bb39e38efddc67df11cc5399a471bdfa14",
   "contract": {
-    "releaseTag": "v1.3.2-rc.2",
-    "sourceCommit": "19eacff7b26e391f3fad2a285fbc44793d855cb4",
-    "sha256": "d1a11681986df2b0a35bbbf0de117429d7dc50191daad530ebaedf1512a3ecd2",
-    "provenance": "Built from the tagged source with make api-bundle while the release asset was unavailable. The published openapi.yaml asset later matched the build byte for byte and matched the GitHub release SHA-256."
+    "releaseTag": "v1.3.2",
+    "sourceCommit": "6d37caa68c4b6d2b0b3608cf50ee7e3187f6f130",
+    "sha256": "da66441fadc184f804f5fc4c74f36cab3f2c25cffe14ef5efa68f3d92a28a67a",
+    "provenance": "OpenAPI bundle from the tagged API source."
   },
   "operations": 78,
   "paths": 55,

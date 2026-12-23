@@ -2916,7 +2916,7 @@
   }
  },
  "source": {
-  "releaseTag": "v1.3.2-rc.2",
-  "sha256": "d1a11681986df2b0a35bbbf0de117429d7dc50191daad530ebaedf1512a3ecd2"
+  "releaseTag": "v1.3.2",
+  "sha256": "da66441fadc184f804f5fc4c74f36cab3f2c25cffe14ef5efa68f3d92a28a67a"
  }
 }

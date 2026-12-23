@@ -46,9 +46,9 @@ Some features need a minimum Terraform version, from its changelog:
 
 | Provider version | Platform release tested on hardware | API target | CLI versions tested on hardware |
 | --- | --- | --- | --- |
-| 0.2.0 | Pending release evidence | v1.3.2-rc.2 | Pending release evidence |
+| 0.2.0 | Pending release evidence | v1.3.2 | Pending release evidence |
 
-- API v1.3.2-rc.2 is the v0.2.0 target. The client is generated from API v1.3.2-rc.2.
+- The client is generated from API v1.3.2.
 - API v1.3.1 remains supported. The provider refuses to grow empty worker pools on that API.
 - CI checks which API version was used to compare the simulator with the platform.
 - The contract version and the provider version change separately.
