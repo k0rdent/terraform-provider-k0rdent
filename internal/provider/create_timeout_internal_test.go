@@ -18,7 +18,6 @@ import (
 	"github.com/hashicorp/terraform-plugin-go/tftypes"
 )
 
-// sentDeadline is one request and the deadline it was sent under.
 type sentDeadline struct {
 	request string
 	at      time.Time

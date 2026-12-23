@@ -251,7 +251,7 @@ resource "terraform_data" "scope" {
 	})
 }
 
-// The suite asks for two rows a page, so the nine cluster types the fake
+// The suite asks for two rows a page, so the ten cluster types the fake
 // lists by default are five pages. The fake answers a request without `offset` with its first two
 // and no token, as the real list answers with its first page, so a provider
 // that read that page would report two.
@@ -265,10 +265,10 @@ func TestAccComputeDataSources_ClusterTypesDataSourceReadsEveryPage(t *testing.T
 		Steps: []resource.TestStep{{
 			Config: fmt.Sprintf("data %q \"all\" {}\n", clusterTypesType),
 			Check: resource.ComposeAggregateTestCheckFunc(
-				recordTestCheckResourceAttr(clusterTypesAddr, "cluster_types.#", "9"),
+				recordTestCheckResourceAttr(clusterTypesAddr, "cluster_types.#", "10"),
 				recordTestCheckResourceAttr(clusterTypesAddr, "cluster_types.0.id", "cpu-general"),
-				recordTestCheckResourceAttr(clusterTypesAddr, "cluster_types.7.id", accClusterType),
-				recordTestCheckResourceAttr(clusterTypesAddr, "cluster_types.8.id", "mixed-cpu-gpu"),
+				recordTestCheckResourceAttr(clusterTypesAddr, "cluster_types.8.id", accClusterType),
+				recordTestCheckResourceAttr(clusterTypesAddr, "cluster_types.9.id", "mixed-cpu-gpu"),
 			),
 		}},
 	})

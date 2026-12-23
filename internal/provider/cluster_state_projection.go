@@ -142,12 +142,8 @@ func clusterObservationStateFrom(ctx context.Context, c cluster.Observation, pri
 	}
 
 	out.NodeCount = types.Int64Value(c.SettledSizes().Total)
-	settled := map[string]clusterNodePoolModel{}
-	for _, p := range c.NodePools {
-		pool, d := clusterNodePoolFromAPI(ctx, p)
-		diags.Append(d...)
-		settled[p.Id] = pool
-	}
+	settled, d := reportedNodePools(ctx, c)
+	diags.Append(d...)
 
 	keep := settled
 	if !prior.NodePool.IsNull() && !prior.NodePool.IsUnknown() {
@@ -156,7 +152,12 @@ func clusterObservationStateFrom(ctx context.Context, c cluster.Observation, pri
 		keep = map[string]clusterNodePoolModel{}
 		for id, priorPool := range known {
 			if pool, ok := settled[id]; ok {
-				keep[id] = pool
+				// `taints` reads the platform's set only where the configuration
+				// wrote it, so a change made elsewhere is drift there alone.
+				if hasKnownValue(priorPool.Taints) {
+					pool.Taints = nullToEmptyList(pool.EffectiveTaints)
+				}
+				keep[id] = samePoolMetadataForm(ctx, pool, priorPool)
 			} else {
 				keep[id] = clusterPoolWithoutUnknownMetadata(priorPool)
 				diags.AddWarning(
@@ -179,6 +180,20 @@ func clusterObservationStateFrom(ctx context.Context, c cluster.Observation, pri
 	out.StorageCeilingGiB = storageCeilingFrom(c.Storage)
 
 	return out, diags
+}
+
+// reportedNodePools is each pool c reports, by ID, as `node_pool` holds one.
+// It reads nothing else of c, so another field the provider can't decode
+// doesn't cost the pools their sets.
+func reportedNodePools(ctx context.Context, c cluster.Observation) (map[string]clusterNodePoolModel, diag.Diagnostics) {
+	var diags diag.Diagnostics
+	pools := map[string]clusterNodePoolModel{}
+	for _, p := range c.NodePools {
+		pool, d := clusterNodePoolFromAPI(ctx, p)
+		diags.Append(d...)
+		pools[p.Id] = pool
+	}
+	return pools, diags
 }
 
 var deferredPoolMetadataKey = privateKey[bool]{"deferred_pool_metadata", "deferred cluster pool metadata"}
@@ -208,7 +223,7 @@ func retainLegacyPoolMetadata(ctx context.Context, prior, observed clusterModel,
 		}
 		old, live := before.Attributes(), after.Attributes()
 		pool := path.Root(nameNodePool).AtMapKey(id)
-		for _, name := range []string{nameLabels, nameTaints} {
+		for _, name := range []string{nameLabels, nameEffectiveTaints} {
 			if old[name].IsNull() {
 				pending = true
 				if !live[name].IsNull() {
@@ -223,6 +238,9 @@ func retainLegacyPoolMetadata(ctx context.Context, prior, observed clusterModel,
 func clusterPoolWithoutUnknownMetadata(pool clusterNodePoolModel) clusterNodePoolModel {
 	if pool.Labels.IsUnknown() {
 		pool.Labels = types.MapNull(types.StringType)
+	}
+	if pool.EffectiveTaints.IsUnknown() {
+		pool.EffectiveTaints = types.ListNull(nodeTaintObjectType())
 	}
 	if pool.Taints.IsUnknown() {
 		pool.Taints = types.ListNull(nodeTaintObjectType())

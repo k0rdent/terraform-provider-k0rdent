@@ -169,7 +169,6 @@ func mentionGraph(c checkedPackage) map[types.Object][]types.Object {
 	return mentions
 }
 
-// mustLookup answers the package-level object called name, or stops the test.
 func mustLookup(t *testing.T, c checkedPackage, name string) types.Object {
 	t.Helper()
 	obj := c.pkg.Scope().Lookup(name)
@@ -214,7 +213,6 @@ func addDeclarationBodies(c checkedPackage, bodies map[types.Object]ast.Node, de
 	return nil
 }
 
-// addValueBodies adds each value a var or const spec declares to bodies.
 func addValueBodies(c checkedPackage, bodies map[types.Object]ast.Node, spec ast.Spec) {
 	vs, ok := spec.(*ast.ValueSpec)
 	if !ok {
@@ -687,7 +685,6 @@ func structElement(t *types.Struct, lit *ast.CompositeLit, elt ast.Expr) types.T
 	return nil
 }
 
-// fieldNamed answers the type of t's field key names, or nil.
 func fieldNamed(t *types.Struct, key ast.Expr) types.Type {
 	k, ok := key.(*ast.Ident)
 	if !ok {
@@ -701,7 +698,6 @@ func fieldNamed(t *types.Struct, key ast.Expr) types.Type {
 	return nil
 }
 
-// writesPlan says whether lhs is a whole tfsdk.Plan or its Raw.
 func writesPlan(info *types.Info, lhs ast.Expr) bool {
 	if isNamed(info.TypeOf(lhs), frameworkState, "Plan") {
 		return true
@@ -724,7 +720,6 @@ func localDefinitions(c checkedPackage) map[types.Object]ast.Node {
 	return defs
 }
 
-// recordDefinition adds to defs each variable n defines.
 func recordDefinition(info *types.Info, defs map[types.Object]ast.Node, n ast.Node) {
 	switch n := n.(type) {
 	case *ast.AssignStmt:
@@ -875,7 +870,6 @@ func rangedElement(info *types.Info, elt ast.Expr, isKey bool, field string) ast
 	return v
 }
 
-// literalField finds the named field of a struct literal, positional or keyed.
 func literalField(info *types.Info, e ast.Expr, field string) ast.Expr {
 	lit, ok := ast.Unparen(e).(*ast.CompositeLit)
 	if !ok {
@@ -899,7 +893,6 @@ func literalField(info *types.Info, e ast.Expr, field string) ast.Expr {
 	return e
 }
 
-// isRequiresReplace says whether e is a ModifyPlan response's RequiresReplace.
 func isRequiresReplace(info *types.Info, e ast.Expr) bool {
 	sel, ok := ast.Unparen(e).(*ast.SelectorExpr)
 	return ok && sel.Sel.Name == "RequiresReplace" && isNamed(info.TypeOf(sel.X), frameworkResource, "ModifyPlanResponse")
@@ -945,7 +938,6 @@ func requiresReplaceUses(c checkedPackage, defs map[types.Object]ast.Node, body 
 	return s.added, s.problems
 }
 
-// requiresReplaceScan follows one body's uses of RequiresReplace.
 type requiresReplaceScan struct {
 	c        checkedPackage
 	defs     map[types.Object]ast.Node
@@ -1010,7 +1002,6 @@ func (s *requiresReplaceScan) assigned(n *ast.AssignStmt, i int, lhs ast.Expr) {
 	}
 }
 
-// appended records the attribute names each path appended to the list names.
 func (s *requiresReplaceScan) appended(paths []ast.Expr) {
 	for _, arg := range paths {
 		names, ok := pathRoots(s.c.info, s.defs, arg)

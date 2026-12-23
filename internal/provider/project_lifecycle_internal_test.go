@@ -208,15 +208,11 @@ func deleteProject(t *testing.T, api *projectAPI) resource.DeleteResponse {
 	return deleteProjectWith(t, api, false)
 }
 
-// deleteProjectWith runs the destroy with the provider block's
-// delete_nonempty_projects set to allow.
 func deleteProjectWith(t *testing.T, api *projectAPI, allow bool) resource.DeleteResponse {
 	t.Helper()
 	return deleteProjectTuned(t, api, func(meta *Meta) { meta.DeleteNonemptyProjects = allow })
 }
 
-// deleteProjectTuned runs the destroy with a test meta that tune changes
-// first.
 func deleteProjectTuned(t *testing.T, api *projectAPI, tune func(*Meta)) resource.DeleteResponse {
 	t.Helper()
 	return deleteProjectStateTuned(t, api, map[string]tftypes.Value{"region": str("test")}, tune)
@@ -1118,8 +1114,6 @@ func TestProjectDeleteDoesntCallAVPCALeftoverWhenItsOwnersListFailed(t *testing.
 	}
 }
 
-// lists counts the lists of one collection the project holds that api
-// answered.
 func (a *projectAPI) lists(collection string) int {
 	a.mu.Lock()
 	defer a.mu.Unlock()
@@ -1159,13 +1153,10 @@ func orphanedVPC(shown int, after func(vpc map[string]any) (int, map[string]any)
 	return api
 }
 
-// vpcGone answers a list of VPCs without the VPC.
 func vpcGone(map[string]any) (int, map[string]any) {
 	return http.StatusOK, holdsBody("vpcs", []any{})
 }
 
-// leftoverWait sets the wait for the platform's leftovers to window, listing
-// every interval.
 func leftoverWait(window, interval time.Duration) func(*Meta) {
 	return func(meta *Meta) {
 		meta.Wait.LeftoverWindow, meta.Wait.Interval = window, interval

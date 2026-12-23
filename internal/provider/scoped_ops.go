@@ -15,7 +15,6 @@ import (
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent/behavior"
 )
 
-// runCreate begins a Create in the planned scope and hands it to create.
 func (o scopedOps[M, B]) runCreate(ctx context.Context, req resource.CreateRequest, resp *resource.CreateResponse,
 	create func(context.Context, clusterTarget, M, resource.CreateRequest, *resource.CreateResponse)) {
 	defer preservePlannedValues(ctx, req.Plan, &resp.State, &resp.Diagnostics)
@@ -38,7 +37,6 @@ type scopedOperation struct {
 	limit func(timeouts.Value, context.Context, time.Duration) (time.Duration, diag.Diagnostics)
 }
 
-// begin decodes the model, resolves its scope and applies the operation's timeout.
 func (o scopedOps[M, B]) begin(ctx context.Context, op scopedOperation, model *M, diags *diag.Diagnostics) (context.Context, context.CancelFunc, clusterTarget, bool) {
 	get, limit, meta, states := op.get, op.limit, o.meta, o.states
 	diags.Append(get(ctx, model)...)
@@ -174,7 +172,6 @@ func readObject[B any](ctx context.Context, kind string, get stateRead[B]) (*B, 
 	return body, diags
 }
 
-// readNamed adapts a resource's typed read to the identity proof.
 func readNamed[T any](kind string, read stateRead[T], named func(T) (string, string)) namedRead {
 	return func(ctx context.Context) (string, string, bool, diag.Diagnostics) {
 		got, diags := readObject(ctx, kind, read)

@@ -19,15 +19,12 @@ type heldAnswer[T any] struct {
 	uid string
 }
 
-// answeredWith holds a create's answer, or a lookup's, when it names a UID and
-// was read without error.
 func (h *heldAnswer[T]) answeredWith(body *T, uid string, err error) {
 	if body != nil && err == nil && uid != "" {
 		h.last, h.uid = body, uid
 	}
 }
 
-// through is read, holding each answer it gives.
 func (h *heldAnswer[T]) through(read stateRead[T]) stateRead[T] {
 	if h == nil {
 		return read

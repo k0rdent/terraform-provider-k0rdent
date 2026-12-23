@@ -68,7 +68,7 @@ func assertOmittedWorkersMetadata(t *testing.T, state tftypes.Value) {
 	if got := attrs[nameNodeCount]; !got.Equal(tftypes.NewValue(tftypes.Number, 2)) {
 		t.Errorf("node_count = %v, want the planned 2", got)
 	}
-	for _, name := range []string{nameLabels, nameTaints} {
+	for _, name := range []string{nameLabels, nameTaints, nameEffectiveTaints} {
 		if got := attrs[name]; !got.IsKnown() || !got.IsNull() {
 			t.Errorf("%s = %v, want a known null", name, got)
 		}

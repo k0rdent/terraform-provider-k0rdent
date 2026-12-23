@@ -144,8 +144,12 @@ func TestHardwareRestFitsLiveBudget(t *testing.T) {
 			d.do["REAL_API_CAPACITY_POOLS"] = tc.pools
 			d.do["REAL_API_NODE_BUDGET"] = tc.cap
 			preflight := releaseStep{hardwareTerraform, stepPreflight}
-			if err := d.run(t.Context(), preflight); err != nil {
-				t.Fatalf("preflight: %v", err)
+			preflightErr := d.run(t.Context(), preflight)
+			if tc.refusal == "" && preflightErr != nil {
+				t.Fatalf("preflight: %v", preflightErr)
+			}
+			if tc.refusal != "" && (!errors.Is(preflightErr, errHardwareCapacityInsufficient) || !strings.Contains(preflightErr.Error(), tc.refusal)) {
+				t.Fatalf("preflight = %v, want a capacity refusal containing %q", preflightErr, tc.refusal)
 			}
 			rest := releaseStep{hardwareTerraform, stepRest}
 			row, err := performHardwareStep(t.Context(), rest, d.run)
@@ -158,16 +162,24 @@ func TestHardwareRestFitsLiveBudget(t *testing.T) {
 				if err == nil || !strings.Contains(err.Error(), tc.refusal) || !qualifiesForHardwareWait(row) {
 					t.Fatalf("rest = %+v, %v, want a hardware wait containing %q", row, err, tc.refusal)
 				}
-				t.Logf("preflight passed; %v (waiting for hardware)", err)
+				t.Logf("preflight refused before make: %v", preflightErr)
 			}
-			wantCalls := "live-preflight\n"
-			if tc.refusal == "" {
-				wantCalls += "real-api-check-hardware\n"
-			}
-			if calls := string(readFile(t, d.do["CALLS"])); calls != wantCalls {
-				t.Fatalf("called make targets %q, want %q", calls, wantCalls)
-			}
+			checkRestMakeCalls(t, d.do["CALLS"], tc.refusal)
+
 		})
+	}
+}
+
+func checkRestMakeCalls(t *testing.T, path, refusal string) {
+	t.Helper()
+	if refusal != "" {
+		if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("make ran despite the capacity refusal: %v", err)
+		}
+		return
+	}
+	if calls := string(readFile(t, path)); calls != "live-preflight\nreal-api-check-hardware\n" {
+		t.Fatalf("called make targets %q", calls)
 	}
 }
 

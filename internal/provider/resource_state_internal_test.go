@@ -22,9 +22,10 @@ const (
 func testClusterPriorState() clusterModel {
 	pool, _ := types.MapValueFrom(context.Background(), clusterNodePoolObjectType(),
 		map[string]clusterNodePoolModel{"gpu-workers": {
-			NodeCount: types.Int64Value(2),
-			Labels:    types.MapNull(types.StringType),
-			Taints:    types.ListNull(nodeTaintObjectType()),
+			NodeCount:       types.Int64Value(2),
+			Labels:          types.MapNull(types.StringType),
+			Taints:          types.ListNull(nodeTaintObjectType()),
+			EffectiveTaints: types.ListNull(nodeTaintObjectType()),
 		}})
 	return clusterModel{
 		ID:          types.StringValue("tf-demo"),
@@ -247,9 +248,12 @@ func TestClusterStateFromReadsPoolLabelsAndTaints(t *testing.T) {
 	if !acceleratorOK || !roleOK || accelerator.ValueString() != "gpu" || role.ValueString() != "true" {
 		t.Errorf("labels = %v, want both API labels", labels)
 	}
-	taints, ok := pool.Attributes()["taints"].(types.List)
+	if written := pool.Attributes()[nameTaints]; !written.IsNull() {
+		t.Errorf("taints = %v, want null: the configuration never wrote them", written)
+	}
+	taints, ok := pool.Attributes()[nameEffectiveTaints].(types.List)
 	if !ok || taints.IsNull() {
-		t.Fatalf("taints = %v, want the API list", pool.Attributes()["taints"])
+		t.Fatalf("effective_taints = %v, want the API list", pool.Attributes()[nameEffectiveTaints])
 	}
 	var entries []struct {
 		Key    types.String `tfsdk:"key"`
@@ -282,9 +286,9 @@ func TestClusterStateFromReadsEmptyPoolMetadataAsNull(t *testing.T) {
 				t.Fatal("gpu-workers is not an object")
 			}
 			labels, labelsOK := pool.Attributes()["labels"].(types.Map)
-			taints, taintsOK := pool.Attributes()["taints"].(types.List)
+			taints, taintsOK := pool.Attributes()[nameEffectiveTaints].(types.List)
 			if !labelsOK || !labels.IsNull() || !taintsOK || !taints.IsNull() {
-				t.Errorf("labels = %v, taints = %v, want both null", pool.Attributes()["labels"], pool.Attributes()["taints"])
+				t.Errorf("labels = %v, effective_taints = %v, want both null", pool.Attributes()["labels"], pool.Attributes()[nameEffectiveTaints])
 			}
 		})
 	}

@@ -66,7 +66,6 @@ type cancelAPI struct {
 	// afterCancel is the state an accepted cancel leaves, `failed` when
 	// empty, as the contract settles it. "gone" leaves no cluster at all.
 	afterCancel string
-	// cancelDelay holds every cancel this long before it's answered.
 	cancelDelay time.Duration
 	// onRefused, when set, runs each time a request is refused as busy.
 	onRefused func()

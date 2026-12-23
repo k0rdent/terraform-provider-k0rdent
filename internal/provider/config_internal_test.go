@@ -376,7 +376,6 @@ func TestTheProviderRestatesNoAPIPath(t *testing.T) {
 	if err != nil {
 		t.Fatalf("glob: %v", err)
 	}
-	// Only the constants defined for the purpose may spell a path out.
 	allowed := []string{
 		"regionsOperation =", "exampleClusterTypeRef =",
 		"clusterTypeRefFormText =", "clusterTypeRefRegionsPrefix =",

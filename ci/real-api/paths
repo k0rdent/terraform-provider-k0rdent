@@ -24,8 +24,14 @@ fake internal/realapi/capture.go
 fake internal/realapi/coverage.go
 fake internal/realapi/cli.go
 fake internal/realapi/hardware.go
+fake internal/realapi/hardware_walkthrough.go
 fake internal/realapi/inventory.go
 fake internal/realapi/kubernetes.go
+fake internal/realapi/pool_check.tf
+fake internal/realapi/pool_layout.go
+fake internal/realapi/pool_metadata.go
+fake internal/realapi/pool_nodes.go
+fake internal/realapi/pool_override.tf
 fake internal/realapi/live_results.go
 fake internal/realapi/record.go
 fake internal/realapi/process_unix.go

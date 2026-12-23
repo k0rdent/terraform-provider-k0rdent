@@ -13,19 +13,13 @@ import (
 
 func (u *clusterUpdate) admitChange(ctx context.Context, private privateState) bool {
 	resp := u.resp
-	refusalCtx, refusalCancel := withTimeout(ctx, u.plan.Timeouts.Update, u.r.meta.Wait.Timeout, &resp.Diagnostics)
-	defer refusalCancel()
-	if resp.Diagnostics.HasError() {
-		return false
-	}
-
 	if from, to, lowered := storageLowered(u.plan, u.state); lowered {
 		addLoweredCeilingError(&resp.Diagnostics, from, to)
 		return false
 	}
-	return u.admitSavedScale(refusalCtx) &&
-		!u.refuseEmptyPoolScale(refusalCtx, &resp.Diagnostics) &&
-		!u.r.refuseVersionChange(refusalCtx, u.h, u.plan, u.state, private, &resp.Diagnostics)
+	return u.admitPoolMetadata(ctx) && u.admitSavedScale(ctx) &&
+		!u.refuseEmptyPoolScale(ctx, &resp.Diagnostics) &&
+		!u.r.refuseVersionChange(ctx, u.h, u.plan, u.state, private, &resp.Diagnostics)
 }
 
 const staleSavedClusterScale = "The saved cluster scale plan is stale"
@@ -129,8 +123,6 @@ func (u *clusterUpdate) checkRecoveryEdit(ctx context.Context) bool {
 	return !d.HasError()
 }
 
-// keptCountDrifted reports a pool whose plan kept the prior node count
-// while the live count moved away from it.
 func keptCountDrifted(before, count, live int64) bool {
 	return before == count && live != count
 }

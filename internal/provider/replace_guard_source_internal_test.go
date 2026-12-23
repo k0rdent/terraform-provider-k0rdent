@@ -44,8 +44,6 @@ func TestEveryReplacementPlannedInCodeIsGuarded(t *testing.T) {
 // resource, because the paths they add are region and project.
 var scopeReplacements = map[string]bool{"modifyScopePlan": true, "*projectResource.planRegion": true}
 
-// exemptResourceTypes is the Go type name of each registered resource listed in
-// replacedWithoutAsking.
 func exemptResourceTypes() map[string]bool {
 	out := map[string]bool{}
 	for _, newResource := range New("test")().Resources(context.Background()) {

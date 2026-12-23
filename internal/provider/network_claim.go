@@ -131,15 +131,12 @@ func (c *claimFabric) checkInfiniBand(want, have networkIBModel) {
 	c.choose(nameInfiniBandFabric, "ip_over_ib", want.IPOverIB, have.IPOverIB)
 }
 
-// choose lists a value the platform reports for a setting the configuration
-// leaves to it.
 func (c *claimFabric) choose(fabric, name string, want, have attr.Value) {
 	if leftOut(want) && !leftOut(have) {
 		c.chosen = append(c.chosen, fabric+"."+name+" = "+have.String())
 	}
 }
 
-// platformVLAN reports whether the create lets the platform pick the VLAN.
 func platformVLAN(v types.String) bool { return leftOut(v) || v.ValueString() == "auto" }
 
 func shownFabricValue(v attr.Value) string {
@@ -228,8 +225,6 @@ func (v networkView) createProof(key createKey, id string) string {
 	return createTokenOf(v.Tags)
 }
 
-// evpnVLANMatches reports a VLAN the platform picks, or the configured VLAN
-// the platform resolved.
 func evpnVLANMatches(want, have networkEVPNModel) bool {
 	return platformVLAN(want.VlanID) || want.VlanID.Equal(have.VlanIDResolved)
 }

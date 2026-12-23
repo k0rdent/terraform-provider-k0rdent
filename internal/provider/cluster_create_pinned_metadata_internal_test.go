@@ -31,7 +31,6 @@ func TestClusterCreatePinnedPoolMetadata(t *testing.T) {
 			set[nameNodePool] = workersValue(1)
 			run := newProtocolRun(t, url, clusterResourceSuffix, set, nil)
 			null := tftypes.NewValue(run.obj, nil)
-			// Each independent plan should read the pin exactly once.
 			fixture.plan(t, run, null)
 			run = newProtocolRun(t, url, clusterResourceSuffix, set, nil)
 			plan := fixture.plan(t, run, null)
@@ -65,7 +64,7 @@ func TestClusterCreatePoolMetadataRetriesAfter503(t *testing.T) {
 	null := tftypes.NewValue(run.obj, nil)
 
 	first := run.plan(null, nil)
-	checkSparseWorkerMetadata(t, first.state, []string{nameLabels, nameTaints})
+	checkSparseWorkerMetadata(t, first.state, []string{nameLabels, nameEffectiveTaints})
 	if reads := fixture.pinReads.Load(); reads != 1 {
 		t.Errorf("first plan made %d catalog reads, want 1", reads)
 	}
@@ -123,7 +122,7 @@ func checkPlannedWorkerMetadata(t *testing.T, state tftypes.Value) {
 		t.Errorf("planned labels = %s, want %s", labels, want)
 	}
 	var taints []tftypes.Value
-	if err := recoveryValue(t, workers, nameTaints).As(&taints); err != nil {
+	if err := recoveryValue(t, workers, nameEffectiveTaints).As(&taints); err != nil {
 		t.Fatalf("reading planned taints: %v", err)
 	}
 	if len(taints) != 1 {

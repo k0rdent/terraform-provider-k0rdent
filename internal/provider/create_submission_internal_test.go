@@ -13,7 +13,6 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/types"
 )
 
-// submissionAnswer is a create answer with a status and a JSON error body.
 func submissionAnswer(status int, body string) createAnswer {
 	return createAnswer{
 		resp: &http.Response{

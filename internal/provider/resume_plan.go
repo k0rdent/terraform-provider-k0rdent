@@ -89,8 +89,6 @@ const createTeardownSummary = "The unfinished create is being torn down"
 const createTeardownAdvice = "To finish the delete, run `terraform destroy`. It waits for the delete that's already under way " +
 	"and doesn't send another. To create the object again, run `terraform apply` after reading it answers 404."
 
-// keptByResume reports an attribute a resume keeps from state: one every
-// resume keeps, or one the resource asks to keep.
 func keptByResume(name string, keep []string) bool {
 	return keptThroughResume[name] || slices.Contains(keep, name)
 }

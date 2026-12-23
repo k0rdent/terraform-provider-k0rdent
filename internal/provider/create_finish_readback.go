@@ -45,9 +45,6 @@ func (r waitReadback[M]) cut(ctx context.Context, uid string) bool {
 	return got.uid == uid && !adverseSettlement(got.settlement)
 }
 
-// rulesOutCut reports a read the create can't treat as cut: it found the
-// object gone, the create's pin refused its answer, it had no pin to check
-// that answer, or it received a complete error answer.
 func (r waitReadback[M]) rulesOutCut() bool {
 	return r.gone || r.refused || r.unpinned || r.answered
 }
@@ -64,8 +61,6 @@ func (r waitReadback[M]) keepAdvice(create convergingCreate, waitErr error) diag
 	return diags
 }
 
-// adverseSettlement reports a settlement that shows the object failing or
-// going away.
 func adverseSettlement(s createSettlement) bool {
 	return s.name == failedState || goingAway(s.name) || s.outcome == failsProvisionally || s.outcome == failsTerminally
 }
@@ -133,8 +128,6 @@ func (f createFinish[M]) recordHeld(ctx context.Context, projected M, recording 
 
 const newObjectUnconfirmed = "Could not confirm the new "
 
-// reportSettlement reports a final read's teardown or failure, and whether
-// it showed one.
 func (f createFinish[M]) reportSettlement(create convergingCreate, current createSettlement, diags *diag.Diagnostics) bool {
 	switch {
 	case goingAway(current.name):

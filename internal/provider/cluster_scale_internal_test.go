@@ -94,9 +94,10 @@ func emptyPoolScaleUpdate(t *testing.T, configured string) (*clusterUpdate, *ato
 	pools := func(count int64) types.Map {
 		value, diags := types.MapValueFrom(context.Background(), clusterNodePoolObjectType(),
 			map[string]clusterNodePoolModel{"workers": {
-				NodeCount: types.Int64Value(count),
-				Labels:    types.MapNull(types.StringType),
-				Taints:    types.ListNull(nodeTaintObjectType()),
+				NodeCount:       types.Int64Value(count),
+				Labels:          types.MapNull(types.StringType),
+				Taints:          types.ListNull(nodeTaintObjectType()),
+				EffectiveTaints: types.ListNull(nodeTaintObjectType()),
 			}})
 		if diags.HasError() {
 			t.Fatalf("build node pools: %v", diags.Errors())

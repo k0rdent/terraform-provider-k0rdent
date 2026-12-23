@@ -37,8 +37,6 @@ func durableCreateTokenAttribute(name string, adoptsExisting bool) schema.String
 	}
 }
 
-// withRecoveryText adds what recovering an interrupted create updates,
-// refuses and warns about.
 func withRecoveryText(a schema.StringAttribute, text string) schema.StringAttribute {
 	a.MarkdownDescription += "\n\n" + text
 	return a

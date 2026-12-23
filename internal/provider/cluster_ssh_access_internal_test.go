@@ -312,7 +312,6 @@ func TestNoSSHUsersEitherWayReplacesNothing(t *testing.T) {
 	}
 }
 
-// sshUser is one `ssh_access` entry with the given keys and sudo.
 func sshUser(name string, sudo tftypes.Value, keys ...string) tftypes.Value {
 	vals := make([]tftypes.Value, 0, len(keys))
 	for _, k := range keys {

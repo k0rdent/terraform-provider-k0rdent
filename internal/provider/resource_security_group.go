@@ -197,8 +197,6 @@ func (r *securityGroupResource) read(ctx context.Context, target clusterTarget, 
 	return r.readSecurityGroup(ctx, securityGroupReader(r.meta, target, id), prior)
 }
 
-// waitForSettled waits for the security group, holding each answer in held
-// when it isn't nil.
 func (r *securityGroupResource) waitForSettled(ctx context.Context, target clusterTarget, id, what string, held *heldAnswer[securitygroup.Group]) error {
 	return securityGroupStates.awaitSettled(ctx, r.meta.Wait, what, held.through(securityGroupReader(r.meta, target, id)))
 }

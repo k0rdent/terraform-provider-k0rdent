@@ -62,9 +62,7 @@ func finishPlan(t *testing.T) tfsdk.Plan {
 type finishCase struct {
 	// answers are what each send gets, in order. The last repeats.
 	answers []createAnswer
-	// lookup is what reading the id back finds.
-	lookup createLookup
-	// waitErr is what the wait returns.
+	lookup  createLookup
 	waitErr error
 	// readFound is false for a read back that answers 404.
 	readFound bool

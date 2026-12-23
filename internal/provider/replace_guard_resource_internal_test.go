@@ -25,8 +25,7 @@ import (
 // stubResource is a tenant-state resource the tests below guard the way the
 // six real ones do, with the shared steps. It records the work it does.
 type stubResource struct {
-	t *testing.T
-	// calls names each method called, in order.
+	t     *testing.T
 	calls []string
 	// replaceInPlan is a path the stub's ModifyPlan marks as a replacement,
 	// the way scope.go marks a moved region.
@@ -303,7 +302,6 @@ func TestTheGuardRefusesAReplacementTheResourceDoesntKnowAbout(t *testing.T) {
 	if permitted.Diagnostics.HasError() {
 		t.Errorf("refused with the opt-in: %q", errorSummaries(permitted.Diagnostics))
 	}
-	// The resource's plan is kept, and the opt-in is planned as configured.
 	var state types.String
 	permitted.Plan.GetAttribute(context.Background(), path.Root("state"), &state)
 	if !state.IsUnknown() {

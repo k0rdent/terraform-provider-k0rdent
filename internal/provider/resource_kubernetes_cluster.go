@@ -40,6 +40,7 @@ func (r *clusterResource) ModifyPlan(ctx context.Context, req resource.ModifyPla
 	ctx = withClusterPlanRead(ctx)
 	ctx = withPoolCatalogPlanRead(ctx)
 	defer guardPlan(ctx, r, clusterTenantState, req, resp)
+	defer r.planConfiguredPoolMetadata(ctx, req, resp)
 	modifyScopePlan(ctx, r.meta, req, resp)
 	planExplicitID(ctx, req, resp, r.meta, clusterResourceSuffix)
 	notePendingVPCOwner(ctx, r.meta, req, resp)
@@ -49,6 +50,7 @@ func (r *clusterResource) ModifyPlan(ctx context.Context, req resource.ModifyPla
 	}
 	planUnconfiguredClusterMetadata(ctx, req, resp)
 	planClusterCreateDefaults(ctx, req, resp)
+	planTaintsRemovedWithNodePool(ctx, req, resp)
 	refuseClusterTypeRegionMove(ctx, resp.Plan, &resp.Diagnostics, nameCluster)
 	// The order of these calls and the no-op check matters: docs/design/cluster-resource.md.
 	planNoChangeOverUnreadAttributes(req, resp)
@@ -68,7 +70,7 @@ func (r *clusterResource) ModifyPlan(ctx context.Context, req resource.ModifyPla
 	_, pendingReceipt := clusterReceiptRotationKey.get(ctx, req.Private)
 	if req.State.Raw.IsNull() || req.Plan.Raw.IsNull() {
 		if req.State.Raw.IsNull() && !resp.Plan.Raw.IsNull() {
-			r.planCreatePoolMetadata(ctx, resp)
+			r.planCreatePoolMetadata(ctx, req.Config, resp)
 			planNewClusterReceipt(ctx, req.Config, resp, pendingReceipt)
 		}
 		return
@@ -80,7 +82,7 @@ func (r *clusterResource) ModifyPlan(ctx context.Context, req resource.ModifyPla
 	// resp.Plan, not req.Plan: the scope has just been resolved into it.
 	if sameButOptIn(resp.Plan.Raw, req.State.Raw) && !pendingReceipt {
 		warnClusterVersionDrift(ctx, req, resp, intent)
-		return // no-op
+		return
 	}
 	planSettledState(ctx, clusterStates.settle, req, resp)
 	planClusterReceipt(ctx, req, resp, pendingReceipt)

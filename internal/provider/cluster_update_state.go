@@ -4,7 +4,9 @@ import (
 	"context"
 	"errors"
 
+	"github.com/hashicorp/terraform-plugin-framework/path"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
+	"github.com/hashicorp/terraform-plugin-framework/types"
 
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent"
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent/cluster"
@@ -35,9 +37,21 @@ type clusterUpdate struct {
 	metadataChanged, queued, leftFailed bool
 	metadataOnly                        bool
 	claim                               *clusterCreateObservation
+
+	// poolMetadata is the labels and taints this update planned to write,
+	// poolMetadataBase the sets the plan saw, and live the cluster the last
+	// confirmation read.
+	poolMetadata, poolMetadataBase map[string]poolMetadata
+	live                           cluster.Observation
+	// introducedPoolSets is the sets admission dropped for pools the upgrade
+	// adds, which the first version listing each pool on the route it read
+	// already gives it. The upgrade checks them again against the route each
+	// step takes.
+	introducedPoolSets map[string]poolMetadata
 }
 
 type clusterMetadataPatchKey struct{}
+type clusterPoolMetadataPatchKey struct{}
 type clusterScaleBaseKey struct{}
 
 // ownershipSettled reports an update that neither confirms nor claims the
@@ -49,6 +63,10 @@ func (u *clusterUpdate) ownershipSettled() bool {
 // recoveryWrites reports whether resuming the create also sends an edit or a retag.
 func (u *clusterUpdate) recoveryWrites() bool {
 	return u.mixed || u.retag
+}
+
+func (u *clusterUpdate) resumesCreate() bool {
+	return u.unconfirmed || u.state.State.ValueString() == creatingState || u.record.pending() && u.state.State.ValueString() == failedState
 }
 
 func (u *clusterUpdate) confirm(ctx context.Context) bool {
@@ -105,8 +123,11 @@ func (u *clusterUpdate) withResendCheck(ctx context.Context) context.Context {
 }
 
 func (u *clusterUpdate) readConfirmed(ctx context.Context, initial bool) bool {
+	return u.acceptConfirmation(ctx, u.h.get(ctx), initial)
+}
+
+func (u *clusterUpdate) acceptConfirmation(ctx context.Context, answer clusterAnswer, initial bool) bool {
 	resp := u.resp
-	answer := u.h.get(ctx)
 	if u.claimToken != "" && !confirmClusterClaim(ctx, u.h, answer, u.claimToken, &resp.Diagnostics) {
 		return false
 	}
@@ -133,7 +154,7 @@ func (u *clusterUpdate) readConfirmed(ctx context.Context, initial bool) bool {
 		addClusterIdentityError(ctx, &resp.Diagnostics)
 		return false
 	}
-	u.confirmation = answer.snapshot()
+	u.confirmation, u.live = answer.snapshot(), *answer.cluster
 	u.observed, u.remoteToken = got, got.createToken
 	return true
 }
@@ -208,6 +229,26 @@ func securityGroupsChanged(plan, state clusterModel) bool {
 		return false
 	}
 	return !plan.SecurityGroups.Equal(state.SecurityGroups)
+}
+
+// forgetUnconfigured drops the planned values of the settings the
+// configuration leaves out. The plan carries them over from prior state, so
+// against a live read they would look like edits.
+func (u *clusterUpdate) forgetUnconfigured(ctx context.Context) {
+	config := u.req.Config
+	if config.Raw.Type() == nil || config.Raw.IsNull() {
+		return
+	}
+	var groups types.List
+	var ceiling types.Int64
+	u.resp.Diagnostics.Append(config.GetAttribute(ctx, path.Root(nameSecurityGroups), &groups)...)
+	u.resp.Diagnostics.Append(config.GetAttribute(ctx, path.Root(nameStorageCeiling), &ceiling)...)
+	if groups.IsNull() {
+		u.plan.SecurityGroups = types.ListUnknown(types.StringType)
+	}
+	if ceiling.IsNull() {
+		u.plan.StorageCeilingGiB = types.Int64Unknown()
+	}
 }
 
 func onlyProviderSettingsChanged(plan, state clusterModel) bool {

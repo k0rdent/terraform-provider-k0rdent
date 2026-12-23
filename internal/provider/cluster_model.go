@@ -149,17 +149,19 @@ func executionOf(c *cluster.Observation) string {
 }
 
 const (
-	nameLabels      = "labels"
-	nameTaints      = "taints"
-	nameTaintKey    = "key"
-	nameTaintValue  = "value"
-	nameTaintEffect = "effect"
+	nameLabels          = "labels"
+	nameTaints          = "taints"
+	nameEffectiveTaints = "effective_taints"
+	nameTaintKey        = "key"
+	nameTaintValue      = "value"
+	nameTaintEffect     = "effect"
 )
 
 type clusterNodePoolModel struct {
-	NodeCount types.Int64 `tfsdk:"node_count"`
-	Labels    types.Map   `tfsdk:"labels"`
-	Taints    types.List  `tfsdk:"taints"`
+	NodeCount       types.Int64 `tfsdk:"node_count"`
+	Labels          types.Map   `tfsdk:"labels"`
+	Taints          types.List  `tfsdk:"taints"`
+	EffectiveTaints types.List  `tfsdk:"effective_taints"`
 }
 
 type nodeTaintModel struct {
@@ -178,9 +180,10 @@ func nodeTaintObjectType() types.ObjectType {
 
 func clusterNodePoolObjectType() types.ObjectType {
 	return types.ObjectType{AttrTypes: map[string]attr.Type{
-		nameNodeCount: types.Int64Type,
-		nameLabels:    types.MapType{ElemType: types.StringType},
-		nameTaints:    types.ListType{ElemType: nodeTaintObjectType()},
+		nameNodeCount:       types.Int64Type,
+		nameLabels:          types.MapType{ElemType: types.StringType},
+		nameTaints:          types.ListType{ElemType: nodeTaintObjectType()},
+		nameEffectiveTaints: types.ListType{ElemType: nodeTaintObjectType()},
 	}}
 }
 
@@ -191,6 +194,8 @@ func nodeLabelsFromAPI(labels *k0rdent.NodeLabels) map[string]string {
 	return map[string]string(*labels)
 }
 
+// nodeTaintsFromAPI reads taints as the platform reports them. An empty value
+// is the same taint as one with none, so both read as null.
 func nodeTaintsFromAPI(taints *[]k0rdent.NodeTaint) []nodeTaintModel {
 	if taints == nil || len(*taints) == 0 {
 		return nil
@@ -199,7 +204,7 @@ func nodeTaintsFromAPI(taints *[]k0rdent.NodeTaint) []nodeTaintModel {
 	for _, taint := range *taints {
 		out = append(out, nodeTaintModel{
 			Key:    types.StringValue(taint.Key),
-			Value:  stringOrNull(taint.Value),
+			Value:  textOrNull(taint.Value),
 			Effect: types.StringValue(string(taint.Effect)),
 		})
 	}
@@ -208,9 +213,10 @@ func nodeTaintsFromAPI(taints *[]k0rdent.NodeTaint) []nodeTaintModel {
 
 func clusterNodePoolFromAPI(ctx context.Context, pool cluster.Pool) (clusterNodePoolModel, diag.Diagnostics) {
 	out := clusterNodePoolModel{
-		NodeCount: types.Int64Value(pool.NodeCount),
-		Labels:    types.MapNull(types.StringType),
-		Taints:    types.ListNull(nodeTaintObjectType()),
+		NodeCount:       types.Int64Value(pool.NodeCount),
+		Labels:          types.MapNull(types.StringType),
+		Taints:          types.ListNull(nodeTaintObjectType()),
+		EffectiveTaints: types.ListNull(nodeTaintObjectType()),
 	}
 	var diags diag.Diagnostics
 	if labels := nodeLabelsFromAPI(pool.Labels); labels != nil {
@@ -220,7 +226,7 @@ func clusterNodePoolFromAPI(ctx context.Context, pool cluster.Pool) (clusterNode
 	}
 	if taints := nodeTaintsFromAPI(pool.Taints); taints != nil {
 		var d diag.Diagnostics
-		out.Taints, d = types.ListValueFrom(ctx, nodeTaintObjectType(), taints)
+		out.EffectiveTaints, d = types.ListValueFrom(ctx, nodeTaintObjectType(), taints)
 		diags.Append(d...)
 	}
 	return out, diags

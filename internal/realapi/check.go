@@ -42,8 +42,8 @@ type server struct {
 }
 
 type fakeServerConfig struct {
-	secrets, reservedTypes       string
-	kindCatalog, emptyShareTypes bool
+	secrets, reservedTypes                      string
+	kindCatalog, emptyShareTypes, workloadNodes bool
 }
 
 func (c fakeServerConfig) args() []string {
@@ -53,6 +53,9 @@ func (c fakeServerConfig) args() []string {
 	}
 	if c.emptyShareTypes {
 		args = append(args, "-empty-share-types")
+	}
+	if c.workloadNodes {
+		args = append(args, "-workload-nodes")
 	}
 	return args
 }
@@ -324,7 +327,11 @@ const (
 	hwReal   side = "hw-real"
 )
 
-const fullEverything = "full-everything"
+const (
+	fullEverything          = "full-everything"
+	kindPoolMetadataTypeEnv = "REAL_API_POOL_METADATA_CLUSTER_TYPE"
+	fakePoolMetadataType    = "walkthrough-two-workers"
+)
 
 func walkthroughs(ctx context.Context, r *tfRun, repo string, sd side, hw *hwRun) error {
 	job := walkthroughRun{runner: r, examples: filepath.Join(repo, "examples", "walkthrough"), mode: sd, hw: hw}
@@ -344,10 +351,14 @@ func walkthroughs(ctx context.Context, r *tfRun, repo string, sd side, hw *hwRun
 			return err
 		}
 	}
-	if job.keep {
-		return nil
+	var poolErr error
+	if job.hardware() {
+		poolErr = job.runHardwareMetadata(ctx)
 	}
-	return r.destroyAndCheck(ctx, "look-destroy", job.look, job.pick.Region, job.pick.Project, "")
+	if job.keep || errors.Is(poolErr, errStopped) {
+		return poolErr
+	}
+	return errors.Join(poolErr, r.destroyAndCheck(ctx, "look-destroy", job.look, job.pick.Region, job.pick.Project, ""))
 }
 
 type walkthroughRun struct {
@@ -414,28 +425,35 @@ func (w walkthroughRun) run(ctx context.Context, name string) error {
 	f := walkthrough.Reader(name, w.prefix, w.key, w.pick)
 	if w.hardware() {
 		w.hw.switches(&f, w.mode)
+		if err := w.configureHardwareBaseline(dir, &f); err != nil {
+			return err
+		}
 	} else if err := kindGaps(&f, dir, name, w.mode); err != nil {
 		r.failStep(name+"-gaps", err)
 		return nil
+	}
+	if name == fullEverything && !w.hardware() {
+		return w.runKindMetadata(ctx, dir, f)
 	}
 	if err := f.Fill(name, dir); err != nil {
 		r.failStep(name+"-tfvars", err)
 		return nil
 	}
 	err := r.applyAndReplan(ctx, name, dir)
-	if errors.Is(err, errStopped) {
-		return err
+	if err == nil && w.hw != nil && !w.hw.on("cluster") && w.hw.on("instance_group") && w.hw.groupGrows {
+		err = r.growAndReplan(ctx, name, dir, w.hw)
 	}
-	if w.hw != nil && !w.hw.on("cluster") && w.hw.on("instance_group") {
-		err = errors.Join(err, r.growAndReplan(ctx, name, dir, w.hw))
-	}
+	return w.finishWalkthrough(ctx, name, dir, err)
+}
+
+func (w walkthroughRun) finishWalkthrough(ctx context.Context, name, dir string, err error) error {
 	if errors.Is(err, errStopped) || ctx.Err() != nil {
 		return errStopped
 	}
 	if w.keep {
 		return err
 	}
-	return errors.Join(err, r.destroyWalkthrough(ctx, name, dir, w.pick, w.prefix))
+	return errors.Join(err, w.runner.destroyWalkthrough(ctx, name, dir, w.pick, w.prefix))
 }
 
 func (r *tfRun) failStep(step string, err error) {

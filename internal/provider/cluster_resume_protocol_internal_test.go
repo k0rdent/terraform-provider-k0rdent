@@ -170,7 +170,6 @@ func (k keptRun) run(t *testing.T, p *keptPlatform) keptResult {
 	return keptResult{plan: plan, applied: got, record: record}
 }
 
-// protoDiagText is a protocol response's diagnostics, one per line.
 func protoDiagText(diags []*tfprotov6.Diagnostic) string {
 	var b strings.Builder
 	for _, d := range diags {
@@ -179,7 +178,6 @@ func protoDiagText(diags []*tfprotov6.Diagnostic) string {
 	return b.String()
 }
 
-// protoStateOf is a cluster value's lifecycle state, and "" none.
 func protoStateOf(t *testing.T, v tftypes.Value) string {
 	t.Helper()
 	var attrs map[string]tftypes.Value
@@ -216,9 +214,10 @@ func TestClusterResumeRecordsMetadataForTheNewlyListedPool(t *testing.T) {
 	poolMap := tftypes.NewValue(tftypes.Map{ElementType: poolType}, map[string]tftypes.Value{
 		"workers": clusterPoolTFValue(1),
 		"accelerators": tftypes.NewValue(poolType, map[string]tftypes.Value{
-			nameNodeCount: tftypes.NewValue(tftypes.Number, 2),
-			nameLabels:    tftypes.NewValue(poolType.AttributeTypes[nameLabels], tftypes.UnknownValue),
-			nameTaints:    tftypes.NewValue(poolType.AttributeTypes[nameTaints], tftypes.UnknownValue),
+			nameNodeCount:       tftypes.NewValue(tftypes.Number, 2),
+			nameLabels:          tftypes.NewValue(poolType.AttributeTypes[nameLabels], tftypes.UnknownValue),
+			nameTaints:          tftypes.NewValue(poolType.AttributeTypes[nameTaints], nil),
+			nameEffectiveTaints: tftypes.NewValue(poolType.AttributeTypes[nameEffectiveTaints], tftypes.UnknownValue),
 		}),
 	})
 	attrs := clusterValues(testHeadRef, testPinnedRef, 1, "")
@@ -237,7 +236,7 @@ func TestClusterResumeRecordsMetadataForTheNewlyListedPool(t *testing.T) {
 		t.Fatal(d)
 	}
 	u.observed = u.state
-	u.sendNothing(ctx, ctx, resumable[clusterModel]{
+	u.sendNothing(ctx, resumable[clusterModel]{
 		kind: nameCluster, fallback: time.Minute, wait: func(context.Context) error { return nil },
 		timeout: func(_ context.Context, fallback time.Duration) (time.Duration, diag.Diagnostics) {
 			return fallback, nil
@@ -248,7 +247,7 @@ func TestClusterResumeRecordsMetadataForTheNewlyListedPool(t *testing.T) {
 		t.Fatalf("resume wrote unresolved state: %v, %v", resp.Diagnostics, resp.State.Raw)
 	}
 	pool := tftypes.NewAttributePath().WithAttributeName(nameNodePool).WithElementKeyString("accelerators")
-	for _, name := range []string{nameLabels, nameTaints} {
+	for _, name := range []string{nameLabels, nameEffectiveTaints} {
 		value, _, err := tftypes.WalkAttributePath(resp.State.Raw, pool.WithAttributeName(name))
 		if got, ok := value.(tftypes.Value); err != nil || !ok || got.IsNull() {
 			t.Errorf("resumed pool %s = %v, want metadata from the settled read: %v", name, value, err)
@@ -259,7 +258,7 @@ func TestClusterResumeRecordsMetadataForTheNewlyListedPool(t *testing.T) {
 
 func checkResumedAccelerators(t *testing.T, state tftypes.Value, pool *tftypes.AttributePath) {
 	t.Helper()
-	taint := pool.WithAttributeName(nameTaints).WithElementKeyInt(0)
+	taint := pool.WithAttributeName(nameEffectiveTaints).WithElementKeyInt(0)
 	for at, want := range map[*tftypes.AttributePath]string{
 		pool.WithAttributeName(nameLabels).WithElementKeyString("workload"): "training",
 		taint.WithAttributeName("key"):                                      "workload",
@@ -445,7 +444,6 @@ func TestAFailedCreateFoundAtTheConfirmIsRecordedAndNothingIsWritten(t *testing.
 	}
 }
 
-// noLifecycleState answers a read of the cluster with no lifecycle state.
 func noLifecycleState(body map[string]any) { delete(body, "state") }
 
 func creatingUnderItsCreate(body map[string]any) {

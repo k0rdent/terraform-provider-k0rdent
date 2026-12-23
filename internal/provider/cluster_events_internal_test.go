@@ -130,7 +130,6 @@ func TestAFailedUpgradeQuotesTheRuntimeEvents(t *testing.T) {
 			t.Errorf("diagnostic says %q:\n%s", unwanted, detail)
 		}
 	}
-	// The advice still closes the diagnostic, after the lines it explains.
 	if strings.Index(detail, "line 1195") > strings.Index(detail, "does not retry") {
 		t.Errorf("the event lines come after the advice:\n%s", detail)
 	}

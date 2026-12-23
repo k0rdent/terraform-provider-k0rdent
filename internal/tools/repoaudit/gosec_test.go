@@ -11,9 +11,10 @@ import (
 
 func TestGosecRejectsNativeLoadErrors(t *testing.T) {
 	t.Parallel()
-	raw := []byte(`{"Golang errors":{"fixture":[{"error":"could not load package"}]},"Issues":[{"rule_id":"G306"}],"Stats":{"files":1}}`)
-	if _, err := decodeGosecReport(raw, 1); err == nil || !strings.Contains(err.Error(), "incomplete") {
-		t.Fatalf("expected an incomplete scan error, got %v", err)
+	raw := []byte(`{"Golang errors":{"a.go":[{"error":"could not load package"},{"error":"later error"}],"b.go":[{"error":"missing type"}],"empty.go":[]},"Issues":[{"rule_id":"G306"}],"Stats":{"files":1}}`)
+	const want = "native report is incomplete (1 files, 3 error groups)\na.go: could not load package\nb.go: missing type\nempty.go: no error details"
+	if _, err := decodeGosecReport(raw, 1); err == nil || err.Error() != want {
+		t.Fatalf("error = %v, want %q", err, want)
 	}
 }
 

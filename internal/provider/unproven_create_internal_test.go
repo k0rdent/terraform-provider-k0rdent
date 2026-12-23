@@ -213,7 +213,6 @@ func (p *unprovenPlatform) readAs(shape string) {
 	p.deleted = shape == answersNotFound
 }
 
-// sends is how many deletes and writes reached the object.
 func (p *unprovenPlatform) sends() (deletes, writes int) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -263,7 +262,6 @@ func heldMarker(t *testing.T, private privateState) string {
 	return string(raw)
 }
 
-// checkUnprovenShapes runs one proof case for each kind and read-back shape.
 func checkUnprovenShapes(t *testing.T, kinds []unprovenKind, shapes []string,
 	check func(t *testing.T, kind unprovenKind, shape string)) {
 	t.Helper()

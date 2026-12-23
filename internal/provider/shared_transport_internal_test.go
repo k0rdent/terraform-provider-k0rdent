@@ -329,11 +329,8 @@ func sharedTransportSelector(n *ast.SelectorExpr, httpName string) string {
 	return ""
 }
 
-// noTransport is why an http.Client built with no Transport is flagged.
 const noTransport = "builds an http.Client with no Transport, which falls back to http.DefaultTransport"
 
-// setsTransport says whether a client literal sets Transport to something
-// other than nil.
 func setsTransport(lit *ast.CompositeLit) bool {
 	for _, elt := range lit.Elts {
 		kv, ok := elt.(*ast.KeyValueExpr)
@@ -353,8 +350,6 @@ func isBuiltinNew(call *ast.CallExpr) bool {
 	return ok && id.Name == "new" && len(call.Args) == 1
 }
 
-// passesOption says whether a call passes k0rdent.<option>(...) as one of its
-// own arguments.
 func passesOption(call *ast.CallExpr, k0rdentName, option string) bool {
 	for _, arg := range call.Args {
 		inner, ok := arg.(*ast.CallExpr)

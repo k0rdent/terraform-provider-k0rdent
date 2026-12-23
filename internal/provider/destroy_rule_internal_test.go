@@ -435,8 +435,6 @@ func isClientStruct(t types.Type) bool {
 	return ok
 }
 
-// isEmptyListLiteral says whether e is a slice literal with nothing in it,
-// or a pointer to one.
 func isEmptyListLiteral(info *types.Info, e ast.Expr) bool {
 	e = ast.Unparen(e)
 	if u, ok := e.(*ast.UnaryExpr); ok && u.Op == token.AND {

@@ -51,7 +51,6 @@ type deleteIdentity struct {
 	binding bool
 }
 
-// identifies reports whether id and uid name the held object.
 func (d deleteIdentity) identifies(id, uid string) bool {
 	return id == d.id && uid == d.uid
 }
@@ -177,7 +176,6 @@ type privateReadWriter interface {
 	privateWriter
 }
 
-// markUnprovenCreate records that a create left its ID in state with no UID.
 func markUnprovenCreate(ctx context.Context, state tfsdk.State, private privateReadWriter, importID func(id string) string) diag.Diagnostics {
 	if state.Raw.IsNull() || heldUID(ctx, private) != "" {
 		return nil
@@ -190,13 +188,11 @@ func markUnprovenCreate(ctx context.Context, state tfsdk.State, private privateR
 	return append(diags, unprovenCreateKey.set(ctx, private, importID(id.ValueString()))...)
 }
 
-// unprovenCreate is the import ID markUnprovenCreate recorded, while no UID is held.
 func unprovenCreate(ctx context.Context, held privateState) (string, bool) {
 	importID, marked := unprovenCreateKey.get(ctx, held)
 	return importID, marked && importID != "" && heldUID(ctx, held) == ""
 }
 
-// namedRead reads an object and gives the ID its body names, and whether it was found.
 type namedRead func(context.Context) (named, uid string, found bool, diags diag.Diagnostics)
 
 // unprovenCreateID is the generated identity a refresh, update or delete must
@@ -210,7 +206,6 @@ func newUnprovenCreateID(ctx context.Context, held privateState, kind, resource,
 	return unprovenCreateID{kind: kind, resource: resource, id: id, importID: importID}
 }
 
-// unprovenSend is a delete or an update about to send to an unproven create's ID.
 type unprovenSend struct {
 	create           unprovenCreateID
 	reading, outcome string
@@ -284,8 +279,6 @@ func addUnprovenRead(diags *diag.Diagnostics, create unprovenCreateID, finding, 
 			create.id)+" "+unprovenIDWhereabouts))
 }
 
-// unprovenIDPlaceholder stands in for a generated ID that no UID proves yet.
-// Rewritten diagnostics omit the ID and tell the user where to find it.
 const unprovenIDPlaceholder = "<generated-id>"
 
 const unprovenIDWhereabouts = "This message shows " + unprovenIDPlaceholder + " in place of the ID, since it " +
@@ -295,8 +288,6 @@ const keptUnprovenIDAdvice = "State records the generated ID so that the next ru
 	"creating another. Terraform marks it tainted: if the next plan finds it and proposes to " +
 	"replace it, `terraform untaint` keeps it as it is. " + unprovenIDWhereabouts
 
-// hideUnprovenID rewrites the diagnostics of a create that kept its generated
-// ID with no UID, so none prints the ID, and says where to find it.
 func hideUnprovenID(diags diag.Diagnostics, id string) diag.Diagnostics {
 	var out diag.Diagnostics
 	for _, d := range diags {
@@ -320,7 +311,6 @@ func hideUnprovenID(diags diag.Diagnostics, id string) diag.Diagnostics {
 	return out
 }
 
-// withoutUnprovenID replaces every occurrence of id in text, request URLs included.
 func withoutUnprovenID(text, id string) string {
 	if id == "" {
 		return text

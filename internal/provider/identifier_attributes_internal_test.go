@@ -57,6 +57,7 @@ var notAnIdentifier = map[string]string{
 	"pkey":                   "an InfiniBand partition key, sent in a request body",
 	"action":                 "a value from a fixed list, sent in a request body",
 	"protocol":               "a value from a fixed list, sent in a request body",
+	"effect":                 "a taint effect from a fixed list, sent in a request body",
 	"name":                   "a rule's name, sent in a request body",
 	"source_prefix":          "a CIDR, sent in a request body",
 	"destination_prefix":     "a CIDR, sent in a request body",
@@ -147,8 +148,6 @@ func identifierSurfaces(t *testing.T) []identifierSurface {
 	return out
 }
 
-// configurableStrings calls fn for every attribute a configuration can set
-// that holds a string or a list or set of them, at any depth.
 func configurableStrings(v reflect.Value, prefix string, fn func(path string, a any)) {
 	for _, method := range []string{"GetAttributes", "GetBlocks"} {
 		get := v.MethodByName(method)

@@ -25,7 +25,6 @@ import (
 // request gets the answer its contract documents. Once a read says `deleting`,
 // subsequent reads return 404.
 type resentDeleteAPI struct {
-	// body is the resource as a read returns it in the given state.
 	body func(state string) map[string]any
 	// refusal is how the resent DELETE is refused: a 409, or for a kind
 	// whose contract answers a repeated delete with 204, that.
@@ -112,7 +111,7 @@ func (a *resentDeleteAPI) serveGet(t *testing.T, w http.ResponseWriter) {
 	}
 	writeTestJSON(t, w, http.StatusOK, body)
 	if observed == "deleting" {
-		a.state = "" // gone on the next read
+		a.state = ""
 	}
 }
 

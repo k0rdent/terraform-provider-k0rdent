@@ -134,8 +134,6 @@ func TestTheWideningWarningFiresOnEveryPlanThatTakesTheBindingOff(t *testing.T) 
 	})
 }
 
-// wideningWarning is the summary and detail of the warning that the VPC's
-// filter changes, or empty.
 func wideningWarning(diags diag.Diagnostics) string {
 	for _, d := range diags.Warnings() {
 		if strings.Contains(d.Summary(), "changes the VPC's filter") {
@@ -908,7 +906,6 @@ func attachToNear(t *testing.T, r *vpcSecurityGroupsResource) diag.Diagnostics {
 	return attachG1(t, r, "near")
 }
 
-// attachG1 runs apply as a create of a binding of g1 on vpc does.
 func attachG1(t *testing.T, r *vpcSecurityGroupsResource, vpc string) diag.Diagnostics {
 	t.Helper()
 	g1 := tftypes.NewValue(tftypes.List{ElementType: tftypes.String}, []tftypes.Value{str("g1")})

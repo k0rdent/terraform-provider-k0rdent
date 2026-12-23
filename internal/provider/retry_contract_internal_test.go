@@ -9,7 +9,6 @@ import (
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent"
 )
 
-// genericConflict is the contract's shared 409.
 const genericConflict = "#/components/responses/Conflict"
 
 // regionMismatchConflict is the 409 v1.3.0-dev.4 puts on project-scoped routes

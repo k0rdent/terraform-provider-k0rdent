@@ -330,6 +330,7 @@ var fakeMarkers = []struct{ marker, means string }{
 	{"gpu-minlower", "a cluster type the fake seeds"},
 	{"gpu-minraise", "a cluster type the fake seeds"},
 	{"gpu-poolgrow", "a cluster type the fake seeds"},
+	{"gpu-poolgrow-skip", "a cluster type the fake seeds"},
 	{"gpu-preview", "a cluster type the fake seeds"},
 	{"gpu-single", "a cluster type the fake seeds"},
 	{"11111111-1111-1111-1111-111111111111", "a cluster type version the fake seeds"},

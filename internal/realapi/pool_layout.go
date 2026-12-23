@@ -1,0 +1,174 @@
+package realapi
+
+import (
+	"cmp"
+	"fmt"
+	"slices"
+
+	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent"
+)
+
+type PoolWalkthroughLayout struct {
+	Primary, Secondary             string
+	Initial, Second, SecondMinimum int
+	Grown                          int
+	Baseline, Create, Grow         int64
+	Skip, GrowSkip                 string
+}
+
+func (l PoolWalkthroughLayout) Peak() int64 { return max(l.Baseline, l.Create, l.Grow) }
+
+func poolMinimum(p k0rdent.ClusterTypeNodePool) int {
+	if p.NodeCountMin == nil {
+		return 0
+	}
+	return int(*p.NodeCountMin)
+}
+
+func poolDefault(p k0rdent.ClusterTypeNodePool) int {
+	if p.NodeCountDefault == nil {
+		return poolMinimum(p)
+	}
+	return int(*p.NodeCountDefault)
+}
+
+func poolFits(p k0rdent.ClusterTypeNodePool, n int) bool {
+	return p.NodeCountMax == nil || int(*p.NodeCountMax) >= n
+}
+
+// baselinePools mirrors the published walkthrough's initial apply. On types
+// without a usable worker, the hardware overlay puts the host in a usable
+// catalog pool and leaves the cluster's pools at their defaults.
+func baselinePools(pools []k0rdent.ClusterTypeNodePool) (map[string]int, string) {
+	counts := make(map[string]int, len(pools))
+	var firstWorker, host string
+	for _, p := range pools {
+		counts[p.Id] = poolDefault(p)
+		if p.Role != k0rdent.NodePoolRoleWorker {
+			continue
+		}
+		if firstWorker == "" || poolMinimum(p) > 0 {
+			counts[p.Id] = poolMinimum(p)
+		}
+		if firstWorker == "" {
+			firstWorker = p.Id
+		}
+		if host == "" && poolFits(p, 1) {
+			host = p.Id
+		}
+	}
+	if host == "" {
+		for _, p := range pools {
+			if poolFits(p, 1) {
+				return counts, p.Id
+			}
+		}
+	}
+	return counts, host
+}
+
+func baselinePeak(pools []k0rdent.ClusterTypeNodePool, counts map[string]int, host string, cluster, hosts bool) int64 {
+	var total int64
+	for _, p := range pools {
+		if cluster {
+			total += int64(counts[p.Id])
+		}
+		if hosts {
+			total += int64(hostPoolCount(p, host))
+		}
+	}
+	return total
+}
+
+func hostPoolCount(p k0rdent.ClusterTypeNodePool, host string) int {
+	if p.Id == host {
+		return max(1, poolMinimum(p))
+	}
+	return poolDefault(p)
+}
+
+// PlanPoolWalkthrough computes the peak of separate baseline and metadata
+// applies. Growth releases any extra node in the second pool first.
+func PlanPoolWalkthrough(pools []k0rdent.ClusterTypeNodePool, cluster, hosts bool, budget int64) PoolWalkthroughLayout {
+	pools = sortedPools(pools)
+	counts, host := baselinePools(pools)
+	layout := PoolWalkthroughLayout{Baseline: baselinePeak(pools, counts, host, cluster, hosts)}
+	if !cluster {
+		layout.Skip = "cluster build is off"
+		if hosts && groupCanGrow(pools, host) {
+			layout.Baseline++
+		}
+		return layout
+	}
+	base := baselinePeak(pools, counts, host, true, false)
+	choosePrimary(&layout, pools, counts, base, budget)
+	if layout.Primary == "" {
+		layout.Skip = "no worker-role pool can run a node within its bounds and project quota"
+		return layout
+	}
+	chooseSecondary(&layout, pools, counts, budget)
+	return layout
+}
+
+func groupCanGrow(pools []k0rdent.ClusterTypeNodePool, host string) bool {
+	for _, p := range pools {
+		if p.Id == host {
+			return poolFits(p, hostPoolCount(p, host)+1)
+		}
+	}
+	return false
+}
+
+func choosePrimary(l *PoolWalkthroughLayout, pools []k0rdent.ClusterTypeNodePool, counts map[string]int, base, budget int64) {
+	for _, p := range pools {
+		if p.Role != k0rdent.NodePoolRoleWorker {
+			continue
+		}
+		initial := max(1, counts[p.Id])
+		create := base + int64(initial-counts[p.Id])
+		if !poolFits(p, initial) || create > budget {
+			continue
+		}
+		if l.Primary == "" {
+			setPrimary(l, p.Id, initial, create)
+		}
+		if poolFits(p, initial+1) && create+1 <= budget {
+			setPrimary(l, p.Id, initial, create)
+			l.Grown, l.Grow, l.GrowSkip = initial+1, create+1, ""
+			return
+		}
+	}
+}
+
+func setPrimary(l *PoolWalkthroughLayout, id string, initial int, create int64) {
+	l.Primary, l.Initial, l.Create = id, initial, create
+	l.GrowSkip = fmt.Sprintf("worker pool %s cannot grow within its bounds and project quota", id)
+}
+
+func chooseSecondary(l *PoolWalkthroughLayout, pools []k0rdent.ClusterTypeNodePool, counts map[string]int, budget int64) {
+	for _, p := range pools {
+		if p.Role != k0rdent.NodePoolRoleWorker || p.Id == l.Primary {
+			continue
+		}
+		initial := max(1, counts[p.Id])
+		create := l.Create + int64(initial-counts[p.Id])
+		if !poolFits(p, initial) || create > budget {
+			continue
+		}
+		l.Secondary, l.Second, l.SecondMinimum, l.Create = p.Id, initial, counts[p.Id], create
+		return
+	}
+}
+
+func sortedPools(pools []k0rdent.ClusterTypeNodePool) []k0rdent.ClusterTypeNodePool {
+	return slices.SortedFunc(slices.Values(pools), func(a, b k0rdent.ClusterTypeNodePool) int { return cmp.Compare(a.Id, b.Id) })
+}
+
+func baselineNeedsFallback(pools []k0rdent.ClusterTypeNodePool, host string) bool {
+	for _, p := range pools {
+		if p.Role == k0rdent.NodePoolRoleWorker {
+			return p.Id != host
+		}
+	}
+	return true
+}

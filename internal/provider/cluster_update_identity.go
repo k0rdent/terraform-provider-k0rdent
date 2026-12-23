@@ -88,9 +88,9 @@ func (h heldCluster) classifyAnswer(a clusterAnswer) clusterAnswer {
 	case a.cluster != nil:
 		a.uid = uidOf(a.cluster.Uid)
 		switch {
-		case h.uid == "":
+		case a.held == "":
 			a.kind = clusterUnbound
-		case a.uid == h.uid:
+		case a.uid == a.held:
 			a.kind = clusterSame
 		case a.uid == "":
 			a.kind = clusterNoUID
@@ -218,7 +218,6 @@ func noteSent(ctx context.Context, what string) {
 	}
 }
 
-// wroteSomething reports whether this update has sent any write.
 func wroteSomething(ctx context.Context) bool {
 	sent, ok := ctx.Value(sentKey{}).(*[]string)
 	return ok && sent != nil && len(*sent) != 0
@@ -244,7 +243,6 @@ type clusterIdentityError struct {
 	written               string
 }
 
-// returnedNoUID reports a read that named no UID and differed in no field.
 func (e *clusterIdentityError) returnedNoUID() bool {
 	return e.answered == "" && e.field == ""
 }

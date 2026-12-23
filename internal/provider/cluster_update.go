@@ -10,30 +10,30 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/types"
 )
 
-func (r *clusterResource) admitUpdate(ctx context.Context, req *resource.UpdateRequest, resp *resource.UpdateResponse) (u *clusterUpdate, _ context.Context, admitted bool) {
+func (r *clusterResource) prepareUpdate(ctx context.Context, req *resource.UpdateRequest, resp *resource.UpdateResponse) (*clusterUpdate, context.Context) {
 	plan, state := decodeChange[clusterModel](ctx, req.Plan, req.State, &resp.Diagnostics)
 	if resp.Diagnostics.HasError() {
-		return nil, ctx, false
+		return nil, ctx
 	}
 	target, ok := resolveScope(r.meta, state.Region, state.Project, &resp.Diagnostics)
 	if !ok {
-		return nil, ctx, false
+		return nil, ctx
 	}
 	if createUnsettled(ctx, req.Private) && state.State.ValueString() == stateDeleting {
 		refuseCreateTeardown(&resp.Diagnostics)
-		return nil, ctx, false
+		return nil, ctx
 	}
 	held := cmp.Or(heldUID(ctx, req.Private), state.UID.ValueString())
 	h := heldCluster{r.meta.Client, target, state.ID.ValueString(), held}
 	if plan.AdoptOnly.ValueBool() {
 		h.confirmAdoption(ctx, req, resp, plan, state)
-		return nil, ctx, false
+		return nil, ctx
 	}
 	if refuseUncheckedKeys(ctx, req.Private, &resp.Diagnostics) {
-		return nil, ctx, false
+		return nil, ctx
 	}
 	record := loadCreateRecord(ctx, req.Private, held)
-	u = &clusterUpdate{
+	u := &clusterUpdate{
 		r: r, req: req, resp: resp,
 		h:    h,
 		plan: plan, prior: state, state: state, observed: state,
@@ -48,12 +48,13 @@ func (r *clusterResource) admitUpdate(ctx context.Context, req *resource.UpdateR
 	if intent.keeps(plan.ClusterType.ValueString(), state.ClusterTypeResolved.ValueString()) {
 		u.plan.ClusterType = state.ClusterTypeResolved
 	}
+	u.forgetUnconfigured(ctx)
 	u.token, u.retag = record.tokenTagStale(ctx, req.Config)
 	if u.retag && u.plan.TagsAll.IsUnknown() {
 		var d diag.Diagnostics
 		u.plan.TagsAll, d = r.meta.defaultTags().merge(ctx, u.plan.Tags)
 		if resp.Diagnostics.Append(d...); resp.Diagnostics.HasError() {
-			return u, ctx, false
+			return u, ctx
 		}
 	}
 	if u.busySettingOnly(ctx) {
@@ -62,12 +63,12 @@ func (r *clusterResource) admitUpdate(ctx context.Context, req *resource.UpdateR
 			next.NodePool = state.NodePool
 		}
 		resp.Diagnostics.Append(resp.State.Set(ctx, &next)...)
-		return nil, ctx, false
+		return nil, ctx
 	}
 	p := clusterPin(ctx, req.Private, u.h, state)
 	ctx = u.permit(watchPin(ctx, p), p)
 	ctx = u.withResendCheck(ctx)
-	return u, ctx, u.preflight(ctx) && u.admitChange(ctx, req.Private)
+	return u, ctx
 }
 
 func (u *clusterUpdate) preflight(ctx context.Context) bool {
@@ -100,28 +101,80 @@ func (r *clusterResource) Update(ctx context.Context, req resource.UpdateRequest
 	}
 	ctx = trackSent(ctx)
 	defer sentBeforeError(ctx, &resp.Diagnostics)
-	u, confirmCtx, admitted := r.admitUpdate(ctx, &req, resp)
+	u, confirmCtx := r.prepareUpdate(ctx, &req, resp)
 	if u == nil {
 		return
 	}
-	ctx = confirmCtx
 	defer func() {
 		if u.createSucceeded {
-			resp.Diagnostics.Append(u.record.saveSuccess(ctx, resp.Private)...)
+			resp.Diagnostics.Append(u.record.saveSuccess(confirmCtx, resp.Private)...)
 		} else if u.record != u.loaded {
-			resp.Diagnostics.Append(u.record.save(ctx, resp.Private)...)
+			resp.Diagnostics.Append(u.record.save(confirmCtx, resp.Private)...)
 		}
 	}()
-	deferred, _ := deferredPoolMetadataKey.get(ctx, req.Private)
+	deferred, _ := deferredPoolMetadataKey.get(confirmCtx, req.Private)
 	// A saved plan can skip the refresh that marks a v0.1.0 row.
-	if deferred || (u.prior.UID.ValueString() == "" && heldUID(ctx, req.Private) != "" && !explicitImport(ctx, req.Private)) {
-		defer u.keepPoolMetadataOnRefusal(ctx, deferred)
+	if deferred || (u.prior.UID.ValueString() == "" && heldUID(confirmCtx, req.Private) != "" && !explicitImport(confirmCtx, req.Private)) {
+		defer u.keepPoolMetadataOnRefusal(confirmCtx, deferred)
 	}
-	if !admitted {
+	u.executeUpdate(confirmCtx)
+}
+
+func (u *clusterUpdate) executeUpdate(ctx context.Context) {
+	if u.resp.Diagnostics.HasError() || !u.loadPoolMetadata(ctx) {
 		return
 	}
-	resumed, done := u.finishPending(ctx)
-	if done || !u.checkRecoveryEdit(ctx) {
+	if u.resumesCreate() {
+		u.recoverThenUpdate(ctx)
+		return
+	}
+	ctx, cancel := u.updateContext(ctx)
+	defer cancel()
+	if u.resp.Diagnostics.HasError() || !u.preflight(ctx) || !u.admitChange(ctx, u.req.Private) {
+		return
+	}
+	if resumed, done := u.finishPending(ctx, func() context.Context { return ctx }); !done {
+		u.dispatchUpdate(ctx, resumed)
+	}
+}
+
+// A pending create keeps its create timeout. Once the cluster reads active,
+// admission and the remaining edit checks share the update deadline.
+func (u *clusterUpdate) recoverThenUpdate(recoveryCtx context.Context) {
+	if !u.preflight(recoveryCtx) {
+		return
+	}
+	var ctx context.Context
+	var cancel context.CancelFunc
+	editContext := func() context.Context {
+		if ctx == nil {
+			ctx, cancel = u.updateContext(recoveryCtx)
+		}
+		return ctx
+	}
+	defer func() {
+		if cancel != nil {
+			cancel()
+		}
+	}()
+	admissionCtx := recoveryCtx
+	if u.state.State.ValueString() == settledState {
+		admissionCtx = editContext()
+	}
+	if u.resp.Diagnostics.HasError() || !u.admitChange(admissionCtx, u.req.Private) {
+		return
+	}
+	if resumed, done := u.finishPending(recoveryCtx, editContext); !done {
+		dispatchCtx := editContext()
+		if !u.resp.Diagnostics.HasError() {
+			u.dispatchUpdate(dispatchCtx, resumed)
+		}
+	}
+}
+
+func (u *clusterUpdate) dispatchUpdate(ctx context.Context, resumed resumable[clusterModel]) {
+	resp := u.resp
+	if !u.checkRecoveryEdit(ctx) {
 		return
 	}
 	u.finishReceiptRotation(ctx, &u.state, &resp.Diagnostics)
@@ -130,30 +183,29 @@ func (r *clusterResource) Update(ctx context.Context, req resource.UpdateRequest
 	}
 	u.observed.ownershipReceipt = u.state.ownershipReceipt
 
-	outer := ctx
-	ctx, cancel := withTimeout(ctx, u.plan.Timeouts.Update, r.meta.Wait.Timeout, &resp.Diagnostics)
-	defer cancel()
-	if resp.Diagnostics.HasError() {
-		return
-	}
-	if u.write(ctx, outer, resumed) {
+	if u.write(ctx, resumed) {
 		u.readback(ctx)
 	}
 }
 
-func (u *clusterUpdate) write(ctx, outer context.Context, resumed resumable[clusterModel]) bool {
+// updateContext starts the single budget for preflight, admission and writes.
+func (u *clusterUpdate) updateContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	return withTimeout(ctx, u.plan.Timeouts.Update, u.r.meta.Wait.Timeout, &u.resp.Diagnostics)
+}
+
+func (u *clusterUpdate) write(ctx context.Context, resumed resumable[clusterModel]) bool {
 	if !u.writeChanges(ctx) {
 		return false
 	}
 	if !u.queued && !u.metadataChanged {
-		u.sendNothing(ctx, outer, resumed)
+		u.sendNothing(ctx, resumed)
 		return false
 	}
 	return u.awaitWrites(ctx)
 }
 
-func (u *clusterUpdate) sendNothing(ctx, outer context.Context, resumed resumable[clusterModel]) {
-	if u.plan.OnDestroyBusy.Equal(u.state.OnDestroyBusy) && resumed.finish(outer, *u.req, u.resp) {
+func (u *clusterUpdate) sendNothing(ctx context.Context, resumed resumable[clusterModel]) {
+	if u.plan.OnDestroyBusy.Equal(u.state.OnDestroyBusy) && resumed.finish(ctx, *u.req, u.resp) {
 		return
 	}
 	// Adopting a pool at its current count still needs its computed metadata.
@@ -168,6 +220,12 @@ func (u *clusterUpdate) sendNothing(ctx, outer context.Context, resumed resumabl
 	}
 	next := planOverPrior(u.plan, u.state)
 	u.resp.Diagnostics.Append(u.resp.State.Set(ctx, &next)...)
+	// Leaving a pool out of `node_pool` sends nothing but makes it unmanaged.
+	// Record that from this apply's read, as refresh would, or the next
+	// refresh changes only private state and a refresh-only plan exits 2.
+	if u.live.NodePools != nil && !u.resp.Diagnostics.HasError() {
+		u.resp.Diagnostics.Append(recordUnmanagedPoolCounts(ctx, u.resp.Private, next, &u.live)...)
+	}
 }
 
 func (u *clusterUpdate) readback(ctx context.Context) {

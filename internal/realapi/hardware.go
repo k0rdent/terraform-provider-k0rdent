@@ -34,16 +34,20 @@ var hwSwitchResources = map[string][]string{
 }
 
 type hwRun struct {
-	o                                       *output
-	id, dir, results, lock                  string
-	endpoint, host, clientID, secret        string
-	region, project, clusterType            string
-	label, api, apiSource, want, fake, code string
-	off, onSwitches                         []string
-	noShareTypes                            bool
-	start                                   time.Time
-	recordSays                              string
-	r                                       *tfRun
+	o                                          *output
+	id, dir, results, lock                     string
+	endpoint, host, clientID, secret           string
+	region, project, clusterType               string
+	label, api, apiSource, want, fake, code    string
+	off, onSwitches                            []string
+	noShareTypes                               bool
+	start                                      time.Time
+	recordSays                                 string
+	poolUpdateFailure                          string
+	layout                                     PoolWalkthroughLayout
+	hostPool                                   string
+	baselineFallback, groupGrows, noWorkerPool bool
+	r                                          *tfRun
 }
 
 const (
@@ -134,44 +138,11 @@ var (
 
 func newHardwareRun(ctx context.Context, o *output, repo string, bin execpath.TerraformCLI) (*hwRun, error) {
 	hw := &hwRun{o: o, endpoint: getenv("ENDPOINT")}
-	if hw.endpoint == "" {
-		return nil, fail("%s is not set. It is the landscape's gateway, such as https://api.example.com", envVar("ENDPOINT"))
+	if err := hw.readTarget(); err != nil {
+		return nil, err
 	}
-	hw.host = host(hw.endpoint)
-	if loopbackHosts.MatchString(hw.host) && os.Getenv("REAL_API_HARDWARE_TEST_LOOPBACK") != "1" {
-		return nil, fail("%s is %s, on this machine. Hardware mode runs against a landscape with hardware. For a kind stack, run make real-api-check", envVar("ENDPOINT"), hw.endpoint)
-	}
-	if !encrypted(hw.endpoint) {
-		return nil, fail("%s is %s. Use https: the credential goes in the body of the token request", envVar("ENDPOINT"), hw.endpoint)
-	}
-	switch confirm := os.Getenv("REAL_API_CONFIRM"); {
-	case confirm == "":
-		return nil, fail("make real-api-check-hardware creates real clusters and hosts on %s, for hours.\n\n   Confirm the landscape by naming its host:\n\n       REAL_API_CONFIRM=%s make real-api-check-hardware", hw.host, hw.host)
-	case confirm != hw.host:
-		return nil, fail("REAL_API_CONFIRM is %q, and %s's host is %q. They have to match", confirm, envVar("ENDPOINT"), hw.host)
-	}
-	for _, s := range []string{"REGION", "PROJECT", "CLIENT_ID", "CLIENT_SECRET"} {
-		if getenv(s) == "" {
-			return nil, fail("%s is not set. TESTING.md lists what make real-api-check-hardware needs", envVar(s))
-		}
-	}
-	hw.region, hw.project, hw.clientID, hw.secret = getenv("REGION"), getenv("PROJECT"), getenv("CLIENT_ID"), getenv("CLIENT_SECRET")
-	if hw.clusterType = os.Getenv("REAL_API_CLUSTER_TYPE"); hw.clusterType == "" {
-		return nil, fail("REAL_API_CLUSTER_TYPE is not set. It is a cluster type id in %s with a worker pool and hardware free for a control plane, its workers and one host", hw.region)
-	}
-	hw.off = strings.Fields(os.Getenv("REAL_API_BUILD_OFF"))
-	for _, s := range hw.off {
-		if !slices.Contains(hwBuildOn, s) {
-			return nil, fail("REAL_API_BUILD_OFF names %s. The switches this run turns on are: %s", s, strings.Join(hwBuildOn, " "))
-		}
-	}
-	for _, s := range hwBuildOn {
-		if !slices.Contains(hw.off, s) {
-			hw.onSwitches = append(hw.onSwitches, s)
-		}
-	}
-	if !hw.on("cluster") && hw.on("vpc_peering") {
-		return nil, errors.New("REAL_API_BUILD_OFF names cluster but not vpc_peering, and a peering needs the cluster's VPC. Turn vpc_peering off too")
+	if err := hw.readSwitches(); err != nil {
+		return nil, err
 	}
 	// hashicorp/terraform#39287: 1.16.0 to 1.16.4 can empty the state on one interrupt.
 	if v := cliVersion(bin); crashingTF.MatchString(v) {
@@ -194,6 +165,53 @@ func newHardwareRun(ctx context.Context, o *output, repo string, bin execpath.Te
 	return hw, err
 }
 
+func (hw *hwRun) readTarget() error {
+	if hw.endpoint == "" {
+		return fail("%s is not set. It is the landscape's gateway, such as https://api.example.com", envVar("ENDPOINT"))
+	}
+	hw.host = host(hw.endpoint)
+	if loopbackHosts.MatchString(hw.host) && os.Getenv("REAL_API_HARDWARE_TEST_LOOPBACK") != "1" {
+		return fail("%s is %s, on this machine. Hardware mode runs against a landscape with hardware. For a kind stack, run make real-api-check", envVar("ENDPOINT"), hw.endpoint)
+	}
+	if !encrypted(hw.endpoint) {
+		return fail("%s is %s. Use https: the credential goes in the body of the token request", envVar("ENDPOINT"), hw.endpoint)
+	}
+	switch confirm := os.Getenv("REAL_API_CONFIRM"); {
+	case confirm == "":
+		return fail("make real-api-check-hardware creates real clusters and hosts on %s, for hours.\n\n   Confirm the landscape by naming its host:\n\n       REAL_API_CONFIRM=%s make real-api-check-hardware", hw.host, hw.host)
+	case confirm != hw.host:
+		return fail("REAL_API_CONFIRM is %q, and %s's host is %q. They have to match", confirm, envVar("ENDPOINT"), hw.host)
+	}
+	for _, s := range []string{"REGION", "PROJECT", "CLIENT_ID", "CLIENT_SECRET"} {
+		if getenv(s) == "" {
+			return fail("%s is not set. TESTING.md lists what make real-api-check-hardware needs", envVar(s))
+		}
+	}
+	hw.region, hw.project, hw.clientID, hw.secret = getenv("REGION"), getenv("PROJECT"), getenv("CLIENT_ID"), getenv("CLIENT_SECRET")
+	if hw.clusterType = os.Getenv("REAL_API_CLUSTER_TYPE"); hw.clusterType == "" {
+		return fail("REAL_API_CLUSTER_TYPE is not set. It is a cluster type id in %s with hardware free for the walkthrough", hw.region)
+	}
+	return nil
+}
+
+func (hw *hwRun) readSwitches() error {
+	hw.off = strings.Fields(os.Getenv("REAL_API_BUILD_OFF"))
+	for _, s := range hw.off {
+		if !slices.Contains(hwBuildOn, s) {
+			return fail("REAL_API_BUILD_OFF names %s. The switches this run turns on are: %s", s, strings.Join(hwBuildOn, " "))
+		}
+	}
+	for _, s := range hwBuildOn {
+		if !slices.Contains(hw.off, s) {
+			hw.onSwitches = append(hw.onSwitches, s)
+		}
+	}
+	if !hw.on("cluster") && hw.on("vpc_peering") {
+		return errors.New("REAL_API_BUILD_OFF names cluster but not vpc_peering, and a peering needs the cluster's VPC. Turn vpc_peering off too")
+	}
+	return nil
+}
+
 func hardware(ctx context.Context, o *output, repo string) (err error) {
 	if err = need("go"); err != nil {
 		return err
@@ -206,67 +224,68 @@ func hardware(ctx context.Context, o *output, repo string) (err error) {
 	if err != nil {
 		return err
 	}
-	hw.start = time.Now()
-	hw.id = fmt.Sprintf("rapi-hw-%d", time.Now().Unix()%1000000)
-	if err = privateDir(filepath.Join(repo, realAPIDir)); err != nil {
+	defer hw.unlock()
+	pace, err := hw.setup(repo, bin)
+	if err != nil {
 		return err
 	}
-	hw.dir = filepath.Join(repo, realAPIDir, "hardware", hw.id)
-	if err = os.MkdirAll(hw.dir, 0o700); err != nil {
-		return fail("could not make %s: %v", hw.dir, err)
-	}
-	hw.lock = filepath.Join(repo, realAPIDir, "hardware", hw.host+".lock")
-	if err = os.Mkdir(hw.lock, 0o700); err != nil {
-		return fail("another hardware run against %s holds %s (pid %s). If none is running, remove the directory", hw.host, hw.lock, strings.TrimSpace(readText(filepath.Join(hw.lock, "pid"))))
-	}
-	defer func() {
+	return hw.execute(ctx, repo, bin, pace)
+}
+
+func (hw *hwRun) unlock() {
+	if hw.lock != "" {
 		_ = os.Remove(filepath.Join(hw.lock, "pid"))
 		_ = os.Remove(hw.lock)
-	}()
-	if err = os.WriteFile(filepath.Join(hw.lock, "pid"), []byte(strconv.Itoa(os.Getpid())+"\n"), 0o600); err != nil {
-		return err
+	}
+}
+
+func (hw *hwRun) setup(repo string, bin execpath.TerraformCLI) (time.Duration, error) {
+	hw.start = time.Now()
+	hw.id = fmt.Sprintf("rapi-hw-%d", time.Now().Unix()%1000000)
+	if err := privateDir(filepath.Join(repo, realAPIDir)); err != nil {
+		return 0, err
+	}
+	hw.dir = filepath.Join(repo, realAPIDir, "hardware", hw.id)
+	if err := os.MkdirAll(hw.dir, 0o700); err != nil {
+		return 0, fail("could not make %s: %v", hw.dir, err)
+	}
+	lock := filepath.Join(repo, realAPIDir, "hardware", hw.host+".lock")
+	if err := os.Mkdir(lock, 0o700); err != nil {
+		return 0, fail("another hardware run against %s holds %s (pid %s). If none is running, remove the directory", hw.host, lock, strings.TrimSpace(readText(filepath.Join(lock, "pid"))))
+	}
+	hw.lock = lock
+	if err := os.WriteFile(filepath.Join(hw.lock, "pid"), []byte(strconv.Itoa(os.Getpid())+"\n"), 0o600); err != nil {
+		return 0, err
 	}
 	hw.results = filepath.Join(hw.dir, "results.txt")
 	hw.recordSays = "no record written: the run didn't finish"
-	err = os.WriteFile(hw.results, fmt.Appendf(nil, "k0rdent AI Terraform provider: real-API check on hardware\nrun:          %s\ndate:         %s\nlandscape:    %s (%s)\napi version:  %s, %s. The provider tracks %s\nwhere:        region %s, project %s, cluster type %s\nswitches on:  %s\n\n",
-		hw.id, now(), hw.label, hw.host, hw.api, hw.apiSource, hw.want, hw.region, hw.project, hw.clusterType, strings.Join(hw.onSwitches, " ")), 0o600)
+	if err := os.WriteFile(hw.results, fmt.Appendf(nil, "k0rdent AI Terraform provider: real-API check on hardware\nrun:          %s\ndate:         %s\nlandscape:    %s (%s)\napi version:  %s, %s. The provider tracks %s\nwhere:        region %s, project %s, cluster type %s\nswitches on:  %s\n\n",
+		hw.id, now(), hw.label, hw.host, hw.api, hw.apiSource, hw.want, hw.region, hw.project, hw.clusterType, strings.Join(hw.onSwitches, " ")), 0o600); err != nil {
+		return 0, err
+	}
 
-	o.say("%s", o.bold("k0rdent AI Terraform provider: real-API check on hardware"))
-	o.warn("this creates real clusters and hosts on %s and destroys them again. It takes hours.", hw.host)
-	o.note("run %s, results in %s", hw.id, hw.results)
+	hw.o.say("%s", hw.o.bold("k0rdent AI Terraform provider: real-API check on hardware"))
+	hw.o.warn("this creates real clusters and hosts on %s and destroys them again. It takes hours.", hw.host)
+	hw.o.note("run %s, results in %s", hw.id, hw.results)
 	if hw.api != hw.want {
-		o.warn("the landscape runs API %s, and %s says %s. The record says both.", hw.api, apiVersionFile, hw.want)
+		hw.o.warn("the landscape runs API %s, and %s says %s. The record says both.", hw.api, apiVersionFile, hw.want)
 	}
 	heartbeat, err := seconds("REAL_API_HEARTBEAT", 300)
 	if err != nil {
-		return err
+		return 0, err
 	}
 	pace, err := seconds("REAL_API_MINT_PACE", 7)
 	if err != nil {
-		return err
+		return 0, err
 	}
-	hw.r = &tfRun{o: o, bin: bin, results: hw.results, heartbeat: heartbeat, ownGroup: true}
+	hw.r = &tfRun{o: hw.o, bin: bin, results: hw.results, heartbeat: heartbeat, ownGroup: true}
+	return pace, nil
+}
+
+func (hw *hwRun) execute(ctx context.Context, repo string, bin execpath.TerraformCLI, pace time.Duration) (err error) {
+	o := hw.o
 	var servers []*server
-	defer func() {
-		for _, s := range servers {
-			s.stop()
-		}
-		hw.cleanup(ctx)
-		hw.summary()
-		if sig := stoppedBy(ctx); sig != nil {
-			err = sig
-		}
-		status := 0
-		if err != nil {
-			status = 1
-			if s, ok := err.(signalled); ok {
-				status = int(s)
-			}
-		}
-		if werr := os.WriteFile(filepath.Join(hw.dir, "exit"), fmt.Appendf(nil, "%d\n", status), 0o600); werr != nil {
-			o.warn("could not write the exit status: %v", werr)
-		}
-	}()
+	defer func() { hw.finish(ctx, servers, &err) }()
 
 	if err = hw.preflight(ctx); err != nil {
 		return err
@@ -282,7 +301,7 @@ func hardware(ctx context.Context, o *output, repo string) (err error) {
 
 	o.step("The fake: look/ and full-everything")
 	fake, err := startFake(ctx, t.fake, filepath.Join(hw.dir, "fake.log"), fakeServerConfig{
-		secrets: filepath.Join(hw.dir, "fake-secrets.env"), emptyShareTypes: hw.noShareTypes,
+		secrets: filepath.Join(hw.dir, "fake-secrets.env"), emptyShareTypes: hw.noShareTypes, workloadNodes: true,
 	})
 	if err != nil {
 		return err
@@ -305,22 +324,49 @@ func hardware(ctx context.Context, o *output, repo string) (err error) {
 			envVar("CLIENT_ID"): id, envVar("CLIENT_SECRET"): secret}, unset...)
 		return &r
 	}
-	if err = walkthroughs(ctx, side("fake", rec.url, secrets["FAKE_CLIENT_ID"], secrets["FAKE_CLIENT_SECRET"], 0), repo, hwFake, hw); err != nil {
-		return err
+	fakeErr := walkthroughs(ctx, side("fake", rec.url, secrets["FAKE_CLIENT_ID"], secrets["FAKE_CLIENT_SECRET"], 0), repo, hwFake, hw)
+	if errors.Is(fakeErr, errStopped) {
+		return fakeErr
 	}
-
 	o.step("The landscape: look/ and full-everything on " + hw.host)
 	land, err := startRecorder(ctx, t.drift, filepath.Join(hw.dir, "real.ndjson.log"), hw.endpoint, filepath.Join(hw.dir, "real.ndjson"))
 	if err != nil {
-		return err
+		return errors.Join(fakeErr, err)
 	}
 	servers = append(servers, land)
-	if err := walkthroughs(ctx, side("real", land.url, hw.clientID, hw.secret, pace), repo, hwReal, hw); err != nil {
+	realErr := walkthroughs(ctx, side("real", land.url, hw.clientID, hw.secret, pace), repo, hwReal, hw)
+	if err := errors.Join(fakeErr, realErr); err != nil {
 		return err
 	}
+	return hw.compareAndRecord(ctx, repo, t.drift, bin)
+}
+
+func (hw *hwRun) finish(ctx context.Context, servers []*server, err *error) {
+	for _, s := range servers {
+		s.stop()
+	}
+	hw.cleanup(ctx)
+	hw.summary()
+	if sig := stoppedBy(ctx); sig != nil {
+		*err = sig
+	}
+	status := 0
+	if *err != nil {
+		status = 1
+		if s, ok := (*err).(signalled); ok {
+			status = int(s)
+		}
+	}
+	if werr := os.WriteFile(filepath.Join(hw.dir, "exit"), fmt.Appendf(nil, "%d\n", status), 0o600); werr != nil {
+		hw.o.warn("could not write the exit status: %v", werr)
+	}
+}
+
+func (hw *hwRun) compareAndRecord(ctx context.Context, repo string, drift builtTool, bin execpath.TerraformCLI) error {
+	o := hw.o
 
 	o.step("Fake drift: compare")
-	compared, ok := compare(ctx, t.drift, repo, hw.dir, "hardware", true)
+	compared, ok := compare(ctx, drift, repo, hw.dir, "hardware", true)
 	if ok {
 		o.good("%s", firstLine(compared, comparedMarker))
 		hw.r.result("PASS", stepFakeDrift, firstLine(compared, comparedMarker))
@@ -334,9 +380,14 @@ func hardware(ctx context.Context, o *output, repo string) (err error) {
 		return errors.New(hw.recordSays)
 	}
 	if !hardwareStepsPassed(o, hw.dir, hw.results) {
-		hw.recordSays = "no record written: a step failed. " + hwRecordFile + " is unchanged"
+		reason := cmp.Or(hw.poolUpdateFailure, "a step failed")
+		hw.recordSays = "no record written: " + reason + ". " + hwRecordFile + " is unchanged"
 		return errors.New(hw.recordSays)
 	}
+	return hw.writeRecord(repo, bin)
+}
+
+func (hw *hwRun) recordBuild() map[string]string {
 	build := map[string]string{}
 	for _, s := range hw.onSwitches {
 		build[s] = "on"
@@ -350,11 +401,23 @@ func hardware(ctx context.Context, o *output, repo string) (err error) {
 	if hw.noShareTypes {
 		build["file_store"] = "off, zero share types"
 	}
+	if hw.layout.Skip != "" {
+		build["pool_metadata"] = "skipped, " + hw.layout.Skip
+	} else {
+		build["pool_metadata"] = "on"
+		if hw.layout.GrowSkip != "" {
+			build["pool_metadata_growth"] = "skipped, " + hw.layout.GrowSkip
+		}
+	}
+	return build
+}
+
+func (hw *hwRun) writeRecord(repo string, bin execpath.TerraformCLI) error {
 	covered := hw.covered()
 	if err := mergeHardwareRecord(repo, hwRecordFile, HardwareRecord{
 		Landscape: hw.label, APIVersion: hw.api, APIVersionSource: hw.apiSource, ProviderTracks: hw.want, Fake: hw.fake, Code: hw.code,
 		Terraform: cliVersion(bin), Steps: orderedSteps{{"walkthroughs", "PASS"}, {stepFakeDrift, "PASS"}}, Took: took(time.Since(hw.start)),
-	}, HardwareRun{ID: hw.id, Ran: now(), Build: build, Covered: covered}); err != nil {
+	}, HardwareRun{ID: hw.id, Ran: now(), Build: hw.recordBuild(), Covered: covered}); err != nil {
 		return fail("could not write %s: %v", hwRecordFile, err)
 	}
 	hw.recordSays = "wrote " + hwRecordFile + ". Commit it."
@@ -370,9 +433,9 @@ func hardwareStepsPassed(o *output, dir, results string) bool {
 }
 
 func (hw *hwRun) covered() []string {
-	raw := []byte(readText(filepath.Join(hw.dir, "real", "full-everything-apply.log")))
-	out := []string{}
-	for _, m := range createdLine.FindAllStringSubmatch(string(raw), -1) {
+	raw := readText(filepath.Join(hw.dir, "real", "full-everything-apply.log"))
+	var out []string
+	for _, m := range createdLine.FindAllStringSubmatch(raw, -1) {
 		out = append(out, m[1])
 	}
 	return slices.Compact(slices.Sorted(slices.Values(out)))
@@ -385,80 +448,15 @@ func (hw *hwRun) preflight(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	region := hw.region
-	list := func(what, key string, call func(context.Context) (*http.Response, error)) ([]map[string]any, error) {
-		body, gerr := get(ctx, call)
-		var r []map[string]any
-		if gerr == nil {
-			r, gerr = rows(body, key)
-		}
-		if gerr != nil {
-			return nil, fail("%s: %v", what, gerr)
-		}
-		return r, nil
-	}
-	find := func(rows []map[string]any, conds ...string) []string {
-		var ids []string
-	rows:
-		for _, r := range rows {
-			for _, c := range conds {
-				k, want, _ := strings.Cut(c, "=")
-				have := field(r, k)
-				if p, ok := strings.CutSuffix(want, "*"); (ok && !strings.HasPrefix(have, p)) || (!ok && have != want) {
-					continue rows
-				}
-			}
-			ids = append(ids, cmp.Or(field(r, "id"), field(r, "versionId")))
-		}
-		return ids
-	}
-	regions, err := list("could not list the regions", "regions", func(ctx context.Context) (*http.Response, error) { return api.ListRegions(ctx) })
-	if err != nil {
-		return fail("the credential got no token from %s, or %v", hw.endpoint, err)
-	}
-	o.good("the credential gets a token")
-	if len(find(regions, "id="+hw.region)) == 0 {
-		return fail("the landscape serves no region %s", hw.region)
-	}
-	o.good("region %s", hw.region)
-	limit := k0rdent.Limit(100)
-	clusters, err := list("could not list the clusters in project "+hw.project+". Check the project id, and that the credential has compute-admin there", "clusters",
-		func(ctx context.Context) (*http.Response, error) {
-			return api.ListClusters(ctx, region, hw.project, &k0rdent.ListClustersParams{Limit: &limit})
-		})
-	if err != nil {
+	if err := hw.preflightTarget(ctx, api); err != nil {
 		return err
 	}
-	o.good("project %s", hw.project)
-	if left := find(clusters, "id=rapi-hw-*"); len(left) > 0 {
-		o.warn("clusters an earlier hardware run left in %s: %s", hw.project, strings.Join(left, " "))
-	}
-	versions, err := list("could not read cluster type "+hw.clusterType+"'s versions in "+hw.region, "versions",
-		func(ctx context.Context) (*http.Response, error) {
-			return api.ListClusterTypeVersions(ctx, region, hw.clusterType, nil)
-		})
-	if err != nil {
+	if err := hw.preflightWalkthrough(ctx, api); err != nil {
 		return err
 	}
-	if len(find(versions, "status=available")) == 0 {
-		return fail("cluster type %s has no available version in %s", hw.clusterType, hw.region)
-	}
-	o.good("cluster type %s has an available version", hw.clusterType)
 	if hw.on("network") {
-		pools, err := list("could not list the address pools", "addressPools", func(ctx context.Context) (*http.Response, error) { return api.ListAddressPools(ctx, region, nil) })
-		if err != nil {
+		if err := hw.preflightNetwork(ctx, api); err != nil {
 			return err
-		}
-		if pool := os.Getenv("REAL_API_ADDRESS_POOL"); pool != "" {
-			if len(find(pools, "id="+pool, filterActive)) == 0 {
-				return fail("no active address pool %s in %s", pool, hw.region)
-			}
-			o.good("address pool %s is active", pool)
-		} else {
-			if len(find(pools, filterActive, "routable=false")) == 0 {
-				return fail("no active address pool that isn't routable in %s, for the subnets. Name one in REAL_API_ADDRESS_POOL", hw.region)
-			}
-			o.good("an active address pool that isn't routable")
 		}
 	}
 	if hw.on("file_store") {
@@ -473,10 +471,94 @@ func (hw *hwRun) preflight(ctx context.Context) error {
 		}
 	}
 	o.good("this run creates: %s", strings.Join(slices.Compact(slices.Sorted(slices.Values(creates))), " "))
-	if !hw.on("cluster") {
+	if !hw.on("cluster") && hw.on("instance_group") && hw.groupGrows {
 		o.note("no cluster: the instance group runs alone, and grows by one host before the destroy")
 	}
 	hw.r.result("PASS", "preflight", "")
+	return nil
+}
+
+func preflightList(ctx context.Context, what, key string, call func(context.Context) (*http.Response, error)) ([]map[string]any, error) {
+	body, gerr := get(ctx, call)
+	var r []map[string]any
+	if gerr == nil {
+		r, gerr = rows(body, key)
+	}
+	if gerr != nil {
+		return nil, fail("%s: %v", what, gerr)
+	}
+	return r, nil
+}
+
+func preflightFind(rows []map[string]any, conds ...string) []string {
+	var ids []string
+rows:
+	for _, r := range rows {
+		for _, c := range conds {
+			k, want, _ := strings.Cut(c, "=")
+			have := field(r, k)
+			if p, ok := strings.CutSuffix(want, "*"); (ok && !strings.HasPrefix(have, p)) || (!ok && have != want) {
+				continue rows
+			}
+		}
+		ids = append(ids, cmp.Or(field(r, "id"), field(r, "versionId")))
+	}
+	return ids
+}
+func (hw *hwRun) preflightTarget(ctx context.Context, api *k0rdent.ClientWithResponses) error {
+	o := hw.o
+	regions, err := preflightList(ctx, "could not list the regions", "regions", func(ctx context.Context) (*http.Response, error) { return api.ListRegions(ctx) })
+	if err != nil {
+		return fail("the credential got no token from %s, or %v", hw.endpoint, err)
+	}
+	o.good("the credential gets a token")
+	if len(preflightFind(regions, "id="+hw.region)) == 0 {
+		return fail("the landscape serves no region %s", hw.region)
+	}
+	o.good("region %s", hw.region)
+	limit := k0rdent.Limit(100)
+	clusters, err := preflightList(ctx, "could not list the clusters in project "+hw.project+". Check the project id, and that the credential has compute-admin there", "clusters",
+		func(ctx context.Context) (*http.Response, error) {
+			return api.ListClusters(ctx, hw.region, hw.project, &k0rdent.ListClustersParams{Limit: &limit})
+		})
+	if err != nil {
+		return err
+	}
+	o.good("project %s", hw.project)
+	if left := preflightFind(clusters, "id=rapi-hw-*"); len(left) > 0 {
+		o.warn("clusters an earlier hardware run left in %s: %s", hw.project, strings.Join(left, " "))
+	}
+	versions, err := preflightList(ctx, "could not read cluster type "+hw.clusterType+"'s versions in "+hw.region, "versions",
+		func(ctx context.Context) (*http.Response, error) {
+			return api.ListClusterTypeVersions(ctx, hw.region, hw.clusterType, nil)
+		})
+	if err != nil {
+		return err
+	}
+	if len(preflightFind(versions, "status=available")) == 0 {
+		return fail("cluster type %s has no available version in %s", hw.clusterType, hw.region)
+	}
+	o.good("cluster type %s has an available version", hw.clusterType)
+	return nil
+}
+
+func (hw *hwRun) preflightNetwork(ctx context.Context, api *k0rdent.ClientWithResponses) error {
+	o := hw.o
+	pools, err := preflightList(ctx, "could not list the address pools", "addressPools", func(ctx context.Context) (*http.Response, error) { return api.ListAddressPools(ctx, hw.region, nil) })
+	if err != nil {
+		return err
+	}
+	if pool := os.Getenv("REAL_API_ADDRESS_POOL"); pool != "" {
+		if len(preflightFind(pools, "id="+pool, filterActive)) == 0 {
+			return fail("no active address pool %s in %s", pool, hw.region)
+		}
+		o.good("address pool %s is active", pool)
+	} else {
+		if len(preflightFind(pools, filterActive, "routable=false")) == 0 {
+			return fail("no active address pool that isn't routable in %s, for the subnets. Name one in REAL_API_ADDRESS_POOL", hw.region)
+		}
+		o.good("an active address pool that isn't routable")
+	}
 	return nil
 }
 
@@ -503,7 +585,7 @@ func (hw *hwRun) preflightShareTypes(ctx context.Context, api *k0rdent.ClientWit
 }
 
 func (hw *hwRun) sides() []string {
-	return []string{filepath.Join(hw.dir, "real", "full-everything"), filepath.Join(hw.dir, "real", "look")}
+	return []string{filepath.Join(hw.dir, "real", hardwareMetadataDir), filepath.Join(hw.dir, "real", fullEverything), filepath.Join(hw.dir, "real", "look")}
 }
 
 // A state that cannot be read counts as holding something, so its destroy is not skipped.
@@ -578,6 +660,17 @@ func (hw *hwRun) summary() {
 		o.note("fake drift: %s", firstLine(string(c), comparedMarker))
 	}
 	o.note("%s", hw.recordSays)
+	state := hw.summaryState()
+	crashed := hw.summaryCrashes()
+	landscape := hw.summaryLandscape()
+	if !state && !crashed && !landscape {
+		o.note("nothing left on %s from this run, in state or on the landscape", hw.host)
+	}
+	o.note("Results: %s", hw.results)
+}
+
+func (hw *hwRun) summaryState() bool {
+	o := hw.o
 	anyLeft := false
 	for _, d := range hw.sides() {
 		if hw.r == nil || !hw.holds(d) {
@@ -591,6 +684,11 @@ func (hw *hwRun) summary() {
 		o.warn("remove it with your landscape's variables set, as for this run:")
 		o.warn("  cd %s && TF_CLI_CONFIG_FILE=%s %s destroy", d, filepath.Join(hw.dir, "terraform.rc"), hw.r.bin.Path())
 	}
+	return anyLeft
+}
+
+func (hw *hwRun) summaryCrashes() bool {
+	o := hw.o
 	logs, err := filepath.Glob(filepath.Join(hw.dir, "real", "*.log"))
 	if err != nil {
 		o.warn("could not list the logs: %v", err)
@@ -602,9 +700,15 @@ func (hw *hwRun) summary() {
 		}
 	}
 	if len(crashed) > 0 {
-		anyLeft = true
+
 		o.warn("Terraform crashed in %s. Its state may miss what it made.", strings.Join(crashed, " "))
 	}
+	return len(crashed) > 0
+}
+
+func (hw *hwRun) summaryLandscape() bool {
+	o := hw.o
+	anyLeft := false
 	// State can miss what the platform made, after a crash or a kill, so ask the landscape too.
 	left, unread := hw.landscapeLeft()
 	if len(unread) > 0 {
@@ -622,10 +726,7 @@ func (hw *hwRun) summary() {
 		}
 		o.warn("anything no state above holds has to go in the console or through the API")
 	}
-	if !anyLeft {
-		o.note("nothing left on %s from this run, in state or on the landscape", hw.host)
-	}
-	o.note("Results: %s", hw.results)
+	return anyLeft
 }
 
 func (hw *hwRun) held(m jsonModule) {

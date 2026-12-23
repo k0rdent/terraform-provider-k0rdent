@@ -46,7 +46,8 @@ func TestPlanCreatePoolMetadata(t *testing.T) {
 	nullTaints := types.ListNull(nodeTaintObjectType())
 	for _, tc := range []poolMetadataCase{
 		{"pin", verRef(2), gpu, labels, taints, 1},
-		{"head", upgradeTypeRef, gpu, labels, taints, 1},
+		// A create not pinned to a version may bind to a newer one.
+		{"head", upgradeTypeRef, gpu, unknownLabels, unknownTaints, 1},
 		{"missing fields", verRef(2), map[string]any{"id": "workers"}, unknownLabels, unknownTaints, 1},
 		{"empty fields", verRef(2), map[string]any{"id": "workers", "labels": nil, "taints": []any{}}, nullLabels, nullTaints, 1},
 		{"missing pool", verRef(2), map[string]any{"id": "other"}, unknownLabels, unknownTaints, 1},
@@ -57,21 +58,75 @@ func TestPlanCreatePoolMetadata(t *testing.T) {
 	}
 }
 
+// A catalog pool without labels or taints plans none on an API from
+// v1.3.2-rc.2, which leaves out only an empty set. An earlier or undeclared
+// version leaves them unknown. A create token may claim an existing cluster,
+// which keeps its own sets, so both stay unknown whatever the catalog says.
+func TestPlanCreatePoolMetadataFromThePinnedCatalog(t *testing.T) {
+	ctx := t.Context()
+	nullLabels, unknownLabels := types.MapNull(types.StringType), types.MapUnknown(types.StringType)
+	nullTaints, unknownTaints := types.ListNull(nodeTaintObjectType()), types.ListUnknown(nodeTaintObjectType())
+	gpuLabels := types.MapValueMust(types.StringType, map[string]attr.Value{"accelerator": types.StringValue("gpu")})
+	gpuTaints, diags := types.ListValueFrom(ctx, nodeTaintObjectType(), []nodeTaintModel{
+		{Key: types.StringValue("gpu"), Effect: types.StringValue("NoSchedule"), Value: types.StringNull()},
+	})
+	if diags.HasError() {
+		t.Fatal(diags.Errors())
+	}
+	for _, tc := range []struct {
+		name, version, token string
+		sets                 bool
+		labels               types.Map
+		taints               types.List
+	}{
+		{"reports pool sets", "v1.3.2-rc.2", "", false, nullLabels, nullTaints},
+		{"later", "v1.4.0", "", false, nullLabels, nullTaints},
+		{"earlier", "v1.3.1", "", false, unknownLabels, unknownTaints},
+		{"undeclared", "", "", false, unknownLabels, unknownTaints},
+		{"may claim", "v1.3.2-rc.2", "token", false, unknownLabels, unknownTaints},
+		{"catalog sets", "v1.3.2-rc.2", "", true, gpuLabels, gpuTaints},
+		{"catalog sets, earlier", "v1.3.1", "", true, gpuLabels, gpuTaints},
+		{"catalog sets, may claim", "v1.3.2-rc.2", "token", true, unknownLabels, unknownTaints},
+		{"catalog sets, may claim, earlier", "v1.3.1", "token", true, unknownLabels, unknownTaints},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			source := map[string]any{"id": "workers"}
+			if tc.sets {
+				source["labels"] = map[string]string{"accelerator": "gpu"}
+				source["taints"] = []map[string]string{{"key": "gpu", "effect": "NoSchedule"}}
+			}
+			pool := poolMetadataCase{ref: verRef(2), source: source, wantLabels: tc.labels, wantTaints: tc.taints, reads: 1}
+			pool.checkPlanAt(ctx, t, tc.version, tc.token)
+		})
+	}
+}
+
 func (tc poolMetadataCase) checkPlan(ctx context.Context, t *testing.T) {
+	t.Helper()
+	tc.checkPlanAt(ctx, t, "", "")
+}
+
+func (tc poolMetadataCase) checkPlanAt(ctx context.Context, t *testing.T, version, token string) {
 	t.Helper()
 	reads := 0
 	client := testHandlerClient(t, http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
 		reads++
 		tc.serveCatalog(t, w, req)
 	}))
-	r := withMeta(&clusterResource{}, &Meta{Client: client})
+	r := withMeta(&clusterResource{}, &Meta{Client: client, apiVersion: version})
 	raw, schema := testValue(t, r, clusterValues(tc.ref, "", 2, ""))
 	resp := resource.ModifyPlanResponse{Plan: tfsdk.Plan{Raw: raw, Schema: schema.Schema}}
+	configured := clusterValues(tc.ref, "", 2, "")
+	if token != "" {
+		configured[createTokenAttribute] = str(token)
+	}
+	configRaw, _ := testValue(t, r, configured)
+	config := tfsdk.Config{Raw: configRaw, Schema: schema.Schema}
 	markClusterPoolMetadataUnknown(ctx, &resp)
-	r.planCreatePoolMetadata(ctx, &resp)
+	r.planCreatePoolMetadata(ctx, config, &resp)
 	if !tc.wantLabels.IsUnknown() && !tc.wantTaints.IsUnknown() {
 		// A second pass with known metadata needs no catalog read.
-		r.planCreatePoolMetadata(ctx, &resp)
+		r.planCreatePoolMetadata(ctx, config, &resp)
 	}
 	var got clusterNodePoolModel
 	resp.Diagnostics.Append(resp.Plan.GetAttribute(ctx, path.Root(nameNodePool).AtMapKey("workers"), &got)...)
@@ -81,8 +136,8 @@ func (tc poolMetadataCase) checkPlan(ctx context.Context, t *testing.T) {
 	if reads != tc.reads {
 		t.Errorf("catalog reads = %d, want %d", reads, tc.reads)
 	}
-	if !got.Labels.Equal(tc.wantLabels) || !got.Taints.Equal(tc.wantTaints) {
-		t.Errorf("labels = %s, taints = %s, want %s and %s", got.Labels, got.Taints, tc.wantLabels, tc.wantTaints)
+	if !got.Labels.Equal(tc.wantLabels) || !got.EffectiveTaints.Equal(tc.wantTaints) || !got.Taints.IsNull() {
+		t.Errorf("labels = %s, effective_taints = %s, taints = %s, want %s, %s and a null taints", got.Labels, got.EffectiveTaints, got.Taints, tc.wantLabels, tc.wantTaints)
 	}
 }
 

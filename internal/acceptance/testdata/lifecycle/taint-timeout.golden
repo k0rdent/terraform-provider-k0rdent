@@ -51,15 +51,16 @@ state:
     id = "lc-taint-timeout"
     kubernetes_version = null
     node_count = null
+    node_pool.gpu-workers.effective_taints[0].effect = "NoExecute"
+    node_pool.gpu-workers.effective_taints[0].key = "accelerator"
+    node_pool.gpu-workers.effective_taints[0].value = null
+    node_pool.gpu-workers.effective_taints[1].effect = "NoSchedule"
+    node_pool.gpu-workers.effective_taints[1].key = "gpu"
+    node_pool.gpu-workers.effective_taints[1].value = "reserved"
     node_pool.gpu-workers.labels.accelerator = "gpu"
     node_pool.gpu-workers.labels.node.kubernetes.io/gpu = "true"
     node_pool.gpu-workers.node_count = 2
-    node_pool.gpu-workers.taints[0].effect = "NoExecute"
-    node_pool.gpu-workers.taints[0].key = "accelerator"
-    node_pool.gpu-workers.taints[0].value = null
-    node_pool.gpu-workers.taints[1].effect = "NoSchedule"
-    node_pool.gpu-workers.taints[1].key = "gpu"
-    node_pool.gpu-workers.taints[1].value = "reserved"
+    node_pool.gpu-workers.taints = null
     on_create_timeout = null
     on_destroy_busy = null
     on_failed = null
@@ -112,7 +113,7 @@ output:
     |     terraform import <address> us-texas-1/demo/lc-taint-timeout
 plan:
   k0rdent_kubernetes_cluster.test [delete create] replace_because_tainted replace=null
-    unknown: api_endpoint cluster_ca_certificate cluster_type_resolved kubernetes_version node_count self_link state uid vpc
+    unknown: api_endpoint cluster_ca_certificate cluster_type_resolved kubernetes_version node_count node_pool.gpu-workers.effective_taints node_pool.gpu-workers.labels self_link state uid vpc
 state:
   k0rdent_kubernetes_cluster.test status="tainted"
     adopt_only = null
@@ -128,15 +129,16 @@ state:
     id = "lc-taint-timeout"
     kubernetes_version = null
     node_count = null
+    node_pool.gpu-workers.effective_taints[0].effect = "NoExecute"
+    node_pool.gpu-workers.effective_taints[0].key = "accelerator"
+    node_pool.gpu-workers.effective_taints[0].value = null
+    node_pool.gpu-workers.effective_taints[1].effect = "NoSchedule"
+    node_pool.gpu-workers.effective_taints[1].key = "gpu"
+    node_pool.gpu-workers.effective_taints[1].value = "reserved"
     node_pool.gpu-workers.labels.accelerator = "gpu"
     node_pool.gpu-workers.labels.node.kubernetes.io/gpu = "true"
     node_pool.gpu-workers.node_count = 2
-    node_pool.gpu-workers.taints[0].effect = "NoExecute"
-    node_pool.gpu-workers.taints[0].key = "accelerator"
-    node_pool.gpu-workers.taints[0].value = null
-    node_pool.gpu-workers.taints[1].effect = "NoSchedule"
-    node_pool.gpu-workers.taints[1].key = "gpu"
-    node_pool.gpu-workers.taints[1].value = "reserved"
+    node_pool.gpu-workers.taints = null
     on_create_timeout = null
     on_destroy_busy = null
     on_failed = null

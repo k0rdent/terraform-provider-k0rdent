@@ -22,7 +22,10 @@ func bindingMoves(ctx context.Context, plan tfsdk.Plan, state tfsdk.State, inten
 	return change != refUnchanged && !intent.keeps(configured.ValueString(), prior.ClusterTypeResolved.ValueString())
 }
 
-func (r *clusterResource) upgrade(ctx context.Context, recording clusterRecording, added []savedPoolCount) diag.Diagnostics {
+// upgrade moves the cluster to the planned version one step at a time,
+// reading the route again before each. introduced is the sets admission
+// dropped for pools the upgrade adds, which each step's route must still give.
+func (r *clusterResource) upgrade(ctx context.Context, recording clusterRecording, added []savedPoolCount, introduced map[string]poolMetadata) diag.Diagnostics {
 	h, plan := recording.h, recording.plan
 	var diags diag.Diagnostics
 	want := plan.ClusterType.ValueString()
@@ -48,7 +51,7 @@ func (r *clusterResource) upgrade(ctx context.Context, recording clusterRecordin
 		}
 
 		rt, at, ok := r.replan(ctx, h.target, want, bound, have, wantPools, &diags)
-		if !ok {
+		if !ok || !routeGivesIntroducedSets(rt, introduced, &diags) {
 			return diags
 		}
 		step := upgradeStepPlan{bound: bound, route: rt, at: at, have: have, wantPools: wantPools}
@@ -60,6 +63,7 @@ func (r *clusterResource) upgrade(ctx context.Context, recording clusterRecordin
 		if reached == "" {
 			return diags
 		}
+		recording.completedStepTo(rt.catalogs[1])
 		ctx = withReachedUpgradeVersion(ctx, reached)
 	}
 }
@@ -82,7 +86,7 @@ func (r *clusterResource) recordPass(ctx context.Context, recording clusterRecor
 			return "", nil, false
 		}
 	}
-	reached, found, d := r.projectAnswer(ctx, answer, recordedOver(ctx, recording.plan, st), clusterAnswerProjection{phase: "upgrade readback", action: opReadCluster}, recording.private)
+	reached, found, d := r.projectAnswer(ctx, answer, recording.over(ctx, answer.cluster), clusterAnswerProjection{phase: "upgrade readback", action: opReadCluster}, recording.private)
 	diags.Append(d...)
 	if diags.HasError() {
 		return "", nil, false

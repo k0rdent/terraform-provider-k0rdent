@@ -4,13 +4,17 @@ import (
 	"context"
 )
 
-func (u *clusterUpdate) stopOnChangedSettlement(ctx context.Context, resumed resumable[clusterModel]) bool {
-	if !u.confirm(ctx) {
+func (u *clusterUpdate) stopOnChangedSettlement(ctx context.Context, editContext func() context.Context, resumed resumable[clusterModel]) bool {
+	checkCtx := ctx
+	if resumed.observationOnly || u.state.State.ValueString() == settledState {
+		checkCtx = editContext()
+	}
+	if u.resp.Diagnostics.HasError() || !u.confirm(checkCtx) {
 		return true
 	}
 	switch u.state.State.ValueString() {
 	case settledState:
-		if !u.admitChange(ctx, u.req.Private) {
+		if !u.admitChange(checkCtx, u.req.Private) {
 			return true
 		}
 		if resumed.observationOnly {
@@ -40,7 +44,7 @@ func (u *clusterUpdate) stopOnChangedSettlement(ctx context.Context, resumed res
 	return true
 }
 
-func (u *clusterUpdate) stopAfterRecovery(ctx context.Context, resumed *resumable[clusterModel], classified bool) bool {
+func (u *clusterUpdate) stopAfterRecovery(ctx context.Context, editContext func() context.Context, resumed *resumable[clusterModel], classified bool) bool {
 	resp := u.resp
 	if resp.Diagnostics.HasError() || !resumed.observationOnly {
 		return true
@@ -50,7 +54,8 @@ func (u *clusterUpdate) stopAfterRecovery(ctx context.Context, resumed *resumabl
 	}
 	retained := u.observed.State.ValueString() == failedState && !waitsOnFailed(u.plan.OnFailed, u.observed.failed)
 	u.recordObserved(ctx)
-	if !u.confirm(ctx) || !u.admitChange(ctx, u.req.Private) {
+	editCtx := editContext()
+	if resp.Diagnostics.HasError() || !u.confirm(editCtx) || !u.admitChange(editCtx, u.req.Private) {
 		return true
 	}
 	if classified {

@@ -65,7 +65,7 @@ func TestPriorStateCompute(t *testing.T) {
 					t.Errorf("SSH change hidden: %v", g.SSHAccess)
 				}
 				var taints []nodeTaintModel
-				if ds := pool.Taints.ElementsAs(ctx, &taints, false); ds.HasError() || len(taints) != 1 || taints[0].Key.ValueString() != "new" || stringElements(pool.Labels)["role"] != "new" || pool.NodeCount.ValueInt64() != 4 {
+				if ds := pool.EffectiveTaints.ElementsAs(ctx, &taints, false); ds.HasError() || len(taints) != 1 || taints[0].Key.ValueString() != "new" || stringElements(pool.Labels)["role"] != "new" || pool.NodeCount.ValueInt64() != 4 {
 					t.Errorf("pool change hidden: %v", pool)
 				}
 				var hosts map[string]instanceGroupPoolModel

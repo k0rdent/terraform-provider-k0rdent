@@ -9,6 +9,8 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/attr"
 	"github.com/hashicorp/terraform-plugin-framework/diag"
 	"github.com/hashicorp/terraform-plugin-framework/path"
+	"github.com/hashicorp/terraform-plugin-framework/tfsdk"
+	"github.com/hashicorp/terraform-plugin-framework/types"
 )
 
 // keptFillReserveMax caps the end of a kept create's budget that its wait
@@ -39,6 +41,12 @@ type clusterCreateRecovery struct {
 	waitErr         error
 }
 
+// kept reports a create whose cluster is kept when it stops unsettled: under
+// `on_create_timeout = "keep"`, or after an interrupt.
+func (r clusterCreateRecovery) kept(ctx context.Context) bool {
+	return r.keep || waitInterrupted(r.waitErr) || interruptedRun(ctx)
+}
+
 // recordKeptCluster records, for a create kept without becoming ready, what
 // a refresh projects from the last answer that proved the cluster: the
 // fields read from that answer, and the Kubernetes version and VPC a refresh
@@ -50,10 +58,14 @@ type clusterCreateRecovery struct {
 // null for the next refresh, as does any field whose lookup fails, with a
 // warning that names them. That includes a readback the run interrupted
 // after the wait saw `active`, which records the unmanaged pool counts from
-// that active read.
+// that active read. A create that stops without being kept records only its
+// pool sets, with recordTaintedPoolSets.
 func (c clusterCreate) recordKeptCluster(ctx context.Context, target clusterTarget, recovery clusterCreateRecovery, v createVerdict, record *createRecord) {
-	kept := recovery.keep || waitInterrupted(recovery.waitErr) || interruptedRun(ctx)
-	if !kept || v.clear || v.project {
+	if v.clear || v.project {
+		return
+	}
+	if !recovery.kept(ctx) {
+		c.recordTaintedPoolSets(ctx)
 		return
 	}
 	if v.diagnostics.HasError() || v.unresolved && ctx.Err() == nil {
@@ -86,6 +98,7 @@ func (c clusterCreate) recordKeptCluster(ctx context.Context, target clusterTarg
 	} {
 		resp.Diagnostics.Append(resp.State.SetAttribute(ctx, path.Root(name), value)...)
 	}
+	resp.Diagnostics.Append(recordReadPoolSets(ctx, c.model, *out, &resp.State)...)
 	if v.unresolved && out.State.ValueString() == settledState && observed.held != nil {
 		// A readback the run interrupted after the wait read the cluster
 		// `active`: that read already gives the unmanaged pools' counts a
@@ -94,6 +107,55 @@ func (c clusterCreate) recordKeptCluster(ctx context.Context, target clusterTarg
 	}
 	resp.Diagnostics.Append(recordFailed(ctx, resp.Private, out.State.ValueString(), out.failed)...)
 	record.observeTag(out.uid, out.createToken)
+}
+
+// recordTaintedPoolSets records, for a create that stops without being kept,
+// such as one that reaches its default timeout, the pool sets the plan left
+// unknown as the last answer that proved the cluster reports them: the
+// readback's, or else the wait's. The row is tainted, and the next refresh
+// would read the same sets. Nothing is sent, since the deadline may have
+// passed, and without such an answer the sets stay null. The wait's answer
+// gives its pools alone, so they're recorded even when another of its
+// fields, such as a CA certificate that doesn't decode, can't be.
+func (c clusterCreate) recordTaintedPoolSets(ctx context.Context) {
+	out := c.observed.projected
+	if out == nil {
+		if c.observed.held == nil {
+			return
+		}
+		reported, diags := reportedNodePools(ctx, *c.observed.held)
+		pools, d := types.MapValueFrom(ctx, clusterNodePoolObjectType(), reported)
+		if diags.Append(d...); diags.HasError() {
+			return
+		}
+		out = &clusterModel{NodePool: pools}
+	}
+	c.resp.Diagnostics.Append(recordReadPoolSets(ctx, c.model, *out, &c.resp.State)...)
+}
+
+// recordReadPoolSets records, for each pool whose `labels` or
+// `effective_taints` the plan left unknown, the set the answer reports. A
+// create that may bind to a later version or claim an existing cluster plans
+// them unknown, and a refresh reads them from the cluster.
+func recordReadPoolSets(ctx context.Context, planned, read clusterModel, state *tfsdk.State) diag.Diagnostics {
+	var diags diag.Diagnostics
+	if !hasKnownValue(planned.NodePool) || !hasKnownValue(read.NodePool) {
+		return diags
+	}
+	reported := read.NodePool.Elements()
+	for id, value := range planned.NodePool.Elements() {
+		pool, isPlanned := value.(types.Object)
+		got, isRead := reported[id].(types.Object)
+		if !isPlanned || !isRead || !hasKnownValue(pool) || !hasKnownValue(got) {
+			continue
+		}
+		for _, name := range []string{nameLabels, nameEffectiveTaints} {
+			if pool.Attributes()[name].IsUnknown() {
+				diags.Append(state.SetAttribute(ctx, path.Root(nameNodePool).AtMapKey(id).AtName(name), got.Attributes()[name])...)
+			}
+		}
+	}
+	return diags
 }
 
 // warnKeptReadsFailed warns when the reads a kept cluster create makes inside

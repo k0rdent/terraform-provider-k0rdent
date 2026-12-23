@@ -260,7 +260,6 @@ func plannedWOUsers() tftypes.Value {
 	})})
 }
 
-// sshUserWith is a user with the given keys, null for none.
 func sshUserWith(name string, keys []tftypes.Value) tftypes.Value {
 	list := tftypes.NewValue(tftypes.List{ElementType: tftypes.String}, nil)
 	if keys != nil {

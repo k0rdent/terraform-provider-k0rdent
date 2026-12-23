@@ -146,8 +146,6 @@ func projectFileStore(ctx context.Context, got filestore.FileStore, prior fileSt
 	return out, diags
 }
 
-// waitForSettled waits for the file store, holding each answer in held when
-// it isn't nil.
 func (r *fileStoreResource) waitForSettled(ctx context.Context, target clusterTarget, id, what string, held *heldAnswer[filestore.FileStore]) error {
 	return fileStoreStates.awaitSettled(ctx, r.meta.Wait, what, held.through(r.reader(target, id)))
 }

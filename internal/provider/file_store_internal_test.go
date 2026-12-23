@@ -45,7 +45,6 @@ func fileStorePlan(extra map[string]tftypes.Value) map[string]tftypes.Value {
 	return v
 }
 
-// consumerMapType is the `consumers` map as the schema declares it.
 func consumerMapType(t *testing.T, r resource.Resource) (tftypes.Map, tftypes.Object) {
 	t.Helper()
 	var s resource.SchemaResponse
@@ -61,7 +60,6 @@ func consumerMapType(t *testing.T, r resource.Resource) (tftypes.Map, tftypes.Ob
 	return m, obj
 }
 
-// consumersValue builds a `consumers` map with one ipAddress entry per ref.
 func consumersValue(t *testing.T, r resource.Resource, refs ...string) tftypes.Value {
 	t.Helper()
 	m, obj := consumerMapType(t, r)
@@ -77,7 +75,6 @@ func consumersValue(t *testing.T, r resource.Resource, refs ...string) tftypes.V
 	return tftypes.NewValue(m, elems)
 }
 
-// groupConsumerValue builds a `consumers` map with one instanceGroup entry.
 func groupConsumerValue(t *testing.T, r resource.Resource, group string) tftypes.Value {
 	t.Helper()
 	m, obj := consumerMapType(t, r)
@@ -138,7 +135,6 @@ func fileStoreCreate504(t *testing.T, details string, plan map[string]tftypes.Va
 	return fileStoreCreate504Reading(t, details, plan, nil)
 }
 
-// fileStoreCreate504Reading is fileStoreCreate504 with each read's body passed through shape.
 func fileStoreCreate504Reading(t *testing.T, details string, plan map[string]tftypes.Value, shape func(map[string]any)) resource.CreateResponse {
 	t.Helper()
 	var posted atomic.Bool
@@ -670,7 +666,6 @@ func TestDetachConsumersProceedsWhenThePatchIs404(t *testing.T) {
 	}
 }
 
-// statusValue builds a `consumer_status` map with one failed entry.
 func statusValue(t *testing.T, r resource.Resource, ref, reason string) tftypes.Value {
 	t.Helper()
 	var s resource.SchemaResponse
@@ -767,8 +762,6 @@ func TestFileStoreUpdateDropsARemovedUngrantableGroup(t *testing.T) {
 	}
 }
 
-// ungrantableAndDrifted is a `consumer_status` with one group the platform
-// calls no longer grantable and one whose membership drifted.
 func ungrantableAndDrifted(t *testing.T, r resource.Resource, ungrantable, drifted string) tftypes.Value {
 	t.Helper()
 	status := statusValue(t, r, ungrantable, "GROUP_NO_LONGER_GRANTABLE")
@@ -784,7 +777,6 @@ func ungrantableAndDrifted(t *testing.T, r resource.Resource, ungrantable, drift
 	return tftypes.NewValue(status.Type(), entries)
 }
 
-// twoGroupConsumers is two instanceGroup entries in one map.
 func twoGroupConsumers(t *testing.T, r resource.Resource, a, b string) tftypes.Value {
 	t.Helper()
 	m, _ := consumerMapType(t, r)
@@ -799,7 +791,6 @@ func twoGroupConsumers(t *testing.T, r resource.Resource, a, b string) tftypes.V
 	return tftypes.NewValue(m, elems)
 }
 
-// mergeConsumers is a group entry plus address entries in one map.
 func mergeConsumers(t *testing.T, r resource.Resource, group string, refs ...string) tftypes.Value {
 	t.Helper()
 	m, _ := consumerMapType(t, r)
@@ -945,7 +936,6 @@ func freshPrivate[T any](t *testing.T, field *T, marker map[string]string) {
 	}
 }
 
-// refusedIn is the refusal memory a response leaves in private state.
 func refusedIn(t *testing.T, private any) refusedResends {
 	t.Helper()
 	p, ok := private.(privateState)
@@ -1105,7 +1095,6 @@ func TestFileStoreUpdateSendsNothingMoreWhenTheResendWasTheWholeChange(t *testin
 	api := &storeAPI{
 		get: func(int) map[string]any { return fileStoreBody("active") },
 	}
-	// The platform refuses the re-send and accepts anything without it.
 	api.patch = func(w http.ResponseWriter) {
 		if _, resend := api.patches[len(api.patches)-1]["consumers"]; resend {
 			unprocessable(t, w)

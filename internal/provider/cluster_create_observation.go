@@ -31,18 +31,15 @@ type clusterCreateObservation struct {
 	adoptedReceipt              string
 	durableToken                bool
 	sshAccess, verifiedSSH      *[]k0rdent.SshUser
+	// poolMetadata is the labels and taints the create asked for, which a
+	// claim reconciles as an update would.
+	poolMetadata map[string]poolMetadata
 }
 
-// waitReadsMustProveIdentity reports whether a read during the create wait
-// has to show it is this create's cluster: proof was asked for, this run sent
-// the create, or the create token is durable.
 func (o *clusterCreateObservation) waitReadsMustProveIdentity() bool {
 	return o.needsProof || o.sentCreate || o.durableToken
 }
 
-// requiresProofAfterWaitError reports whether a create wait that ended in an
-// error must prove the cluster's identity before anything is recorded: proof
-// was asked for, or a create token was configured.
 func (o *clusterCreateObservation) requiresProofAfterWaitError() bool {
 	return o.needsProof || o.token != ""
 }
@@ -56,15 +53,7 @@ func (o *clusterCreateObservation) proves(c cluster.Observation) bool {
 }
 
 func (o *clusterCreateObservation) seeObservation(c cluster.Observation) {
-	if uid := uidOf(c.Uid); o.uid == "" && o.proves(c) {
-		o.uid = uid
-		o.adoptedReceipt = ownershipReceipt(&c.Tags)
-		// An ID-only reply could name a previous create with the same durable
-		// token. Only this request's receipt distinguishes it from a claim.
-		if o.sentCreate && uid != "" {
-			o.createdHere = !o.durableToken || o.adoptedReceipt == o.receipt
-		}
-	}
+	o.adoptObservedIdentity(c)
 	o.sawBinding = o.sawBinding || deref(c.ClusterType) != ""
 	o.latest = snapshotOfCluster(c)
 	if o.uid != "" && uidOf(c.Uid) == o.uid && o.proves(c) {
@@ -79,6 +68,18 @@ func (o *clusterCreateObservation) seeObservation(c cluster.Observation) {
 	if state := stateString(c.State); state != "" {
 		o.state = state
 		o.sawActive = o.sawActive || state == string(k0rdent.ClusterStateActive)
+	}
+}
+
+func (o *clusterCreateObservation) adoptObservedIdentity(c cluster.Observation) {
+	if uid := uidOf(c.Uid); o.uid == "" && o.proves(c) {
+		o.uid = uid
+		o.adoptedReceipt = ownershipReceipt(&c.Tags)
+		// An ID-only reply could name a previous create with the same durable
+		// token. Only this request's receipt distinguishes it from a claim.
+		if o.sentCreate && uid != "" {
+			o.createdHere = !o.durableToken || o.adoptedReceipt == o.receipt
+		}
 	}
 }
 
