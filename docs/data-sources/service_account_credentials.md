@@ -70,4 +70,4 @@ Read-Only:
 
 ## Related
 
-- [`k0rdent_service_accounts`](../data-sources/service_accounts.md) data source: lists the accounts whose `id` `service_account_id` takes.
+- [`k0rdent_service_accounts`](service_accounts.md) data source: lists the accounts whose `id` `service_account_id` takes.

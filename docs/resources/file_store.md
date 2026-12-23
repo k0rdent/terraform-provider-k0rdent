@@ -248,7 +248,7 @@ resource "k0rdent_file_store" "example" {
 - [`k0rdent_file_store`](../data-sources/file_store.md) data source: reads one this configuration doesn't manage.
 - [`k0rdent_file_store`](../list-resources/file_store.md) list resource: finds every one, for `terraform query` to adopt.
 - [`k0rdent_share_types`](../data-sources/share_types.md) data source: lists the classes `share_type` takes.
-- [`k0rdent_instance_group`](../resources/instance_group.md) resource: a consumer that grants the group's hosts.
+- [`k0rdent_instance_group`](instance_group.md) resource: a consumer that grants the group's hosts.
 - [`k0rdent_instances`](../data-sources/instances.md) data source: reads the addresses a narrower grant names.
 
 ## Import

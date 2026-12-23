@@ -15,6 +15,12 @@ The record holds two hashes, because it vouches for two things.
 
 `CheckRecord` for a release names the resources only kind ran and those a hardware record covers, but doesn't fail on them. The release decides. `mergeHardwareRecord` keeps the union of runs on the same code and API under an explicit deployment label, because a deployment whose quota fits only part of the walkthrough runs it in pieces. Records under the generic `hardware` label don't merge.
 
+The release report counts hardware coverage only when the code and API version
+match the release. If the record lists steps, both the walkthroughs and the
+drift check must pass. Repeating a run ID replaces its previous coverage.
+The report uses the combined resource lists from individual runs. For older
+records without those lists, it uses the saved total.
+
 ## Kind stack and deployment gaps
 
 A kind stack allocates no subnet from a pool, runs no storage service and has no host for an instance group. `kindGaps` changes the copied walkthroughs for each gap `REAL_API_WALKTHROUGH_GAPS` names, and fails when the line it changes has moved.
@@ -25,7 +31,7 @@ A kind stack allocates no subnet from a pool, runs no storage service and has no
 
 Gaps that turn a resource off change both sides' copies. Otherwise the fake records requests the stack never got and the compare reads them as drift.
 
-The check compares with `-landscape kind`, and hardware mode with `-partial -landscape hardware`, so an accepted line for the other deployment is neither matched nor stale. Hardware mode covers only a slice of the operations, so an unseen accepted line is listed, not failed. The kind run keeps the list current.
+The kind check runs a full comparison with `-landscape kind`. It fails on unused exceptions that apply to kind. Hardware runs use `-partial -landscape hardware`. They report unused entries in `compare.txt` for review. Both modes reject unexcused differences and fail if they cannot write the comparison. Only a hardware run can show whether a hardware-only exception still applies.
 
 A skipped step proves nothing, so a `SKIP` in `.live/results.txt` fails the check.
 
@@ -47,7 +53,8 @@ Hardware mode runs look/ and full-everything on a deployment with hardware to co
 ## make live
 
 - The create pins the oldest cluster type version, because the unversioned reference binds the latest and leaves nothing to upgrade to. The upgrade then pins the newest, which must update in place and never replace, and moves to the unversioned reference.
-- The pool starts as low as the cluster type allows, usually zero, since growing from zero needs no node reservation. `LIVE_WORKERS=1` or more tests the reservation path. A deployment that needs a reservation to resize a pool with nodes, or a kind stack with no inventory, makes the scale step a skip, not a failure.
+- The pool starts as low as the cluster type allows. The [API contract](../../internal/k0rdent/spec/openapi.yaml#L869) lists a missing infrastructure reservation as a reason for HTTP 422. The compute service can admit growth from zero before the first reservation exists. Whether the workflow can finish depends on the [deployed version](../guides/apply-lifecycle.md). To test a pool with existing nodes, set `LIVE_WORKERS=1` or higher.
+- The runner skips scaling only when the platform reports HTTP 422 because the existing nodes have no reservation. A skip leaves scaling unverified. An empty pool that fails to grow fails the step.
 - Import resolves the project the way the provider block does, so the id names its region and project. While the import step has the cluster out of state, cleanup imports it back first or the destroy can't find it.
 - `writeKeptVars` saves a kept cluster's final variables so a later command doesn't plan it back to its starting size, type or version.
 - `removeState` deletes state files after a destroy, so a later command can't read or destroy objects that no longer exist.

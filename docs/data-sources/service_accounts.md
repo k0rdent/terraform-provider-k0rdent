@@ -73,6 +73,6 @@ Read-Only:
 
 ## Related
 
-- [`k0rdent_service_account`](../data-sources/service_account.md) data source: reads one by id.
-- [`k0rdent_roles`](../data-sources/roles.md) data source: explains the role ids in each account's `roles`.
-- [`k0rdent_service_account_credentials`](../data-sources/service_account_credentials.md) data source: lists each account's credentials and when each expires.
+- [`k0rdent_service_account`](service_account.md) data source: reads one by id.
+- [`k0rdent_roles`](roles.md) data source: explains the role ids in each account's `roles`.
+- [`k0rdent_service_account_credentials`](service_account_credentials.md) data source: lists each account's credentials and when each expires.

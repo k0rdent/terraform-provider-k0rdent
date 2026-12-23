@@ -62,5 +62,5 @@ output "deployer_client_id" {
 
 ## Related
 
-- [`k0rdent_service_accounts`](../data-sources/service_accounts.md) data source: lists every one.
-- [`k0rdent_service_account_credentials`](../data-sources/service_account_credentials.md) data source: lists the account's credentials and when each expires.
+- [`k0rdent_service_accounts`](service_accounts.md) data source: lists every one.
+- [`k0rdent_service_account_credentials`](service_account_credentials.md) data source: lists the account's credentials and when each expires.

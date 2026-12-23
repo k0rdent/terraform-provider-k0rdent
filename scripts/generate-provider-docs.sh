@@ -47,9 +47,8 @@ EOF
 sed "s#${registry_host}/hashicorp/#registry.terraform.io/hashicorp/#g" \
   "$tmp/providers-schema.json" > "$tmp/rendered-providers-schema.json"
 
-"$tfplugindocs" generate \
-  --provider-name "$provider_name" \
-  --rendered-provider-name "$provider_name" \
-  --providers-schema "$tmp/rendered-providers-schema.json"
-
+schema_args=(--provider-name "$provider_name"
+  --providers-schema "$tmp/rendered-providers-schema.json")
+go run ./internal/tools/docsections -tfplugindocs "$tfplugindocs" -- "${schema_args[@]}" --rendered-provider-name "$provider_name"
 go run ./internal/tools/docsections -docs docs
+"$tfplugindocs" validate "${schema_args[@]}" --allowed-guide-subcategories "Getting started,Operations,Reference,Releases,Walkthroughs"

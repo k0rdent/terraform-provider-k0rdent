@@ -133,8 +133,8 @@ resource "k0rdent_vpc_security_groups" "example" {
 ## Related
 
 - [`k0rdent_vpc_security_groups`](../list-resources/vpc_security_groups.md) list resource: finds every one, for `terraform query` to adopt.
-- [`k0rdent_security_group`](../resources/security_group.md) resource: defines a group `security_groups` lists.
-- [`k0rdent_instance_group`](../resources/instance_group.md) resource: brings a VPC of its own, named by its `vpc`.
+- [`k0rdent_security_group`](security_group.md) resource: defines a group `security_groups` lists.
+- [`k0rdent_instance_group`](instance_group.md) resource: brings a VPC of its own, named by its `vpc`.
 - [`k0rdent_vpcs`](../data-sources/vpcs.md) data source: lists the VPCs `vpc` takes.
 - [`k0rdent_effective_security_groups`](../data-sources/effective_security_groups.md) data source: reports the direct VPC bindings desired for the VPC's interfaces.
 

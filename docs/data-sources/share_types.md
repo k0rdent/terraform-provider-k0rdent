@@ -68,5 +68,5 @@ The set of keys is not fixed, so read the ones you know and ignore the rest. Val
 
 ## Related
 
-- [`k0rdent_share_type`](../data-sources/share_type.md) data source: reads one by id.
+- [`k0rdent_share_type`](share_type.md) data source: reads one by id.
 - [`k0rdent_file_store`](../resources/file_store.md) resource: takes a class's id in `share_type`.

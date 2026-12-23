@@ -307,10 +307,10 @@ Durations vary with how long the hardware takes to provision.
 - [`k0rdent_cluster_type`](../data-sources/cluster_type.md) data source: reads one ClusterType, whose `self_link` `cluster_type` takes.
 - [`k0rdent_cluster_type_version`](../data-sources/cluster_type_version.md) data source: reads one version, whose `self_link` pins the cluster to it.
 - [`k0rdent_cluster_type_versions`](../data-sources/cluster_type_versions.md) data source: lists the versions a cluster can be pinned to or upgraded through.
-- [`k0rdent_security_group`](../resources/security_group.md) resource: defines a group `security_groups` lists.
+- [`k0rdent_security_group`](security_group.md) resource: defines a group `security_groups` lists.
 - [`k0rdent_cluster_kubeconfig`](../ephemeral-resources/cluster_kubeconfig.md) ephemeral resource: fetches the credential for the cluster's API without writing it to state.
 - [`k0rdent_effective_security_groups`](../data-sources/effective_security_groups.md) data source: reports the desired security group bindings for the cluster's interfaces.
-- [`k0rdent_vpc_peering`](../resources/vpc_peering.md) resource: peers the cluster's VPC with another.
+- [`k0rdent_vpc_peering`](vpc_peering.md) resource: peers the cluster's VPC with another.
 - [`k0rdent_cluster_cancel_operation`](../actions/cluster_cancel_operation.md) action: cancels the operation the cluster is running, and keeps the cluster.
 
 ## Import

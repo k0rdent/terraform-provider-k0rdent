@@ -1,0 +1,87 @@
+# Published registry.terraform.io/k0rdent/k0rdent v0.1.0, using Terraform v1.15.8.
+# Run these commands and use inventory.txt as the body of this fixture.
+# schema_dir=$(mktemp -d)
+# cd "$schema_dir"
+# cat > main.tf <<'EOF_CONFIG'
+# terraform {
+#   required_providers {
+#     k0rdent = {
+#       source  = "k0rdent/k0rdent"
+#       version = "0.1.0"
+#     }
+#   }
+# }
+# EOF_CONFIG
+# terraform init -backend=false -input=false -no-color > init.log
+# terraform providers schema -json > schema.json
+# jq -er '
+#   .provider_schemas["registry.terraform.io/k0rdent/k0rdent"] |
+#   {
+#     action: .action_schemas,
+#     "data-source": .data_source_schemas,
+#     "ephemeral-resource": .ephemeral_resource_schemas,
+#     "list-resource": .list_resource_schemas,
+#     resource: .resource_schemas
+#   } |
+#   [to_entries[] | .key as $kind | .value | keys[] | "\($kind)/\(.)"] | sort[]
+# ' schema.json > inventory.txt
+action/k0rdent_cluster_cancel_operation
+data-source/k0rdent_address_pool
+data-source/k0rdent_address_pools
+data-source/k0rdent_cluster_kubeconfig
+data-source/k0rdent_cluster_type
+data-source/k0rdent_cluster_type_version
+data-source/k0rdent_cluster_type_versions
+data-source/k0rdent_cluster_types
+data-source/k0rdent_effective_security_groups
+data-source/k0rdent_file_store
+data-source/k0rdent_instance
+data-source/k0rdent_instance_group
+data-source/k0rdent_instances
+data-source/k0rdent_kubernetes_cluster
+data-source/k0rdent_network
+data-source/k0rdent_networks
+data-source/k0rdent_organization
+data-source/k0rdent_organizations
+data-source/k0rdent_project
+data-source/k0rdent_project_quota
+data-source/k0rdent_projects
+data-source/k0rdent_regions
+data-source/k0rdent_roles
+data-source/k0rdent_security_group
+data-source/k0rdent_security_groups
+data-source/k0rdent_service_account
+data-source/k0rdent_service_account_credentials
+data-source/k0rdent_service_accounts
+data-source/k0rdent_share_type
+data-source/k0rdent_share_types
+data-source/k0rdent_subnet
+data-source/k0rdent_subnets
+data-source/k0rdent_tenant_quota
+data-source/k0rdent_vpc
+data-source/k0rdent_vpc_peering
+data-source/k0rdent_vpc_peerings
+data-source/k0rdent_vpcs
+data-source/k0rdent_webhook_subscription
+data-source/k0rdent_webhook_subscriptions
+ephemeral-resource/k0rdent_cluster_kubeconfig
+list-resource/k0rdent_file_store
+list-resource/k0rdent_instance_group
+list-resource/k0rdent_kubernetes_cluster
+list-resource/k0rdent_network
+list-resource/k0rdent_project
+list-resource/k0rdent_security_group
+list-resource/k0rdent_subnet
+list-resource/k0rdent_vpc_peering
+list-resource/k0rdent_vpc_security_groups
+list-resource/k0rdent_webhook_subscription
+resource/k0rdent_file_store
+resource/k0rdent_instance_group
+resource/k0rdent_kubernetes_cluster
+resource/k0rdent_network
+resource/k0rdent_project
+resource/k0rdent_security_group
+resource/k0rdent_subnet
+resource/k0rdent_vpc_peering
+resource/k0rdent_vpc_security_groups
+resource/k0rdent_webhook_subscription

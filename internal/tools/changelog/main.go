@@ -1,24 +1,28 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
-	"errors"
 	"flag"
 	"fmt"
+	"io/fs"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"regexp"
 	"slices"
-	"strconv"
 	"strings"
 	"time"
+
+	"github.com/go-git/go-git/v5"
+
+	"github.com/k0rdent/terraform-provider-k0rdent/internal/gitread"
 )
 
 type Note struct {
 	Type  string
 	Body  string
 	Issue string
+	PR    string
 }
 
 const noChangelogLabel = "no-changelog-needed"
@@ -165,7 +169,12 @@ func notAnEntry(name string) bool {
 }
 
 func load(dir, prefix string) ([]Note, []string) {
-	entries, err := os.ReadDir(dir)
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		return nil, []string{fmt.Sprintf("can't read %s: %v", dir, err)}
+	}
+	defer root.Close()
+	entries, err := fs.ReadDir(root.FS(), ".")
 	if err != nil {
 		return nil, []string{fmt.Sprintf("can't read %s: %v", dir, err)}
 	}
@@ -180,7 +189,7 @@ func load(dir, prefix string) ([]Note, []string) {
 			problems = append(problems, fmt.Sprintf("%s: an entry is named for its pull request, such as 123.txt", name))
 			continue
 		}
-		body, err := os.ReadFile(filepath.Join(dir, name)) //nolint:gosec // a file in the entries directory
+		body, err := root.ReadFile(name)
 		if err != nil {
 			problems = append(problems, fmt.Sprintf("%s: %v", name, err))
 			continue
@@ -203,27 +212,107 @@ type change struct {
 }
 
 func diffChanges(repoDir, base, dir string) ([]change, error) {
-	if err := exec.Command("git", "-C", repoDir, "rev-parse", "--verify", "-q", "HEAD^2").Run(); err == nil {
-		if err := exec.Command("git", "-C", repoDir, "cat-file", "-e", base+"^{commit}").Run(); err != nil {
-			return nil, fmt.Errorf("git diff against %s: not a commit in this repository", base)
-		}
-		base = "HEAD^1"
-	}
-	out, err := exec.Command("git", "-C", repoDir, "diff", "--name-status", "--no-renames", "-z",
-		base+"...HEAD", "--", dir).Output()
+	repo, err := gitread.Open(repoDir)
 	if err != nil {
-		var exit *exec.ExitError
-		if errors.As(err, &exit) {
-			return nil, fmt.Errorf("git diff against %s: %v: %s", base, err, strings.TrimSpace(string(exit.Stderr)))
-		}
 		return nil, fmt.Errorf("git diff against %s: %w", base, err)
 	}
-	fields := strings.Split(strings.TrimSuffix(string(out), "\x00"), "\x00")
+	head, err := gitread.Commit(repo, "HEAD")
+	if err != nil {
+		return nil, fmt.Errorf("git diff against %s: %w", base, err)
+	}
+	start, err := gitread.Commit(repo, base)
+	if err != nil {
+		return nil, fmt.Errorf("git diff against %s: not a commit in this repository: %w", base, err)
+	}
+	if _, parentErr := head.Parent(1); parentErr == nil {
+		base = "HEAD^1"
+		start, err = head.Parent(0)
+		if err != nil {
+			return nil, fmt.Errorf("git diff against %s: %w", base, err)
+		}
+	}
+	bases, err := head.MergeBase(start)
+	if err != nil {
+		return nil, fmt.Errorf("git diff against %s: %w", base, err)
+	}
+	if len(bases) == 0 {
+		return nil, fmt.Errorf("git diff against %s: no merge base", base)
+	}
+	paths, err := gitread.Changes(context.Background(), bases[0], head)
+	if err != nil {
+		return nil, fmt.Errorf("git diff against %s: %w", base, err)
+	}
+	prefix, err := changelogPrefix(repo, repoDir, dir)
+	if err != nil {
+		return nil, fmt.Errorf("git diff against %s: %w", base, err)
+	}
 	var changes []change
-	for i := 0; i+1 < len(fields); i += 2 {
-		changes = append(changes, change{status: fields[i][0], name: filepath.Base(fields[i+1])})
+	for _, path := range paths {
+		if prefix == "." || path.Path == prefix || strings.HasPrefix(path.Path, prefix+"/") {
+			changes = append(changes, change{status: changelogStatus(path), name: filepath.Base(path.Path)})
+		}
 	}
 	return changes, nil
+}
+
+func changelogPrefix(repo *git.Repository, repoDir, dir string) (string, error) {
+	if dir == "" {
+		return "", fmt.Errorf("empty path for changelog entries")
+	}
+	base, err := filepath.Abs(repoDir)
+	if err != nil {
+		return "", err
+	}
+	base, err = filepath.EvalSymlinks(base)
+	if err != nil {
+		return "", err
+	}
+	target := dir
+	if !filepath.IsAbs(dir) {
+		target = filepath.Join(base, dir)
+	}
+	root := base
+	if worktree := os.Getenv("GIT_WORK_TREE"); worktree != "" {
+		root = worktree
+		if !filepath.IsAbs(root) {
+			root = filepath.Join(base, root)
+		}
+	} else if tree, treeErr := repo.Worktree(); treeErr == nil {
+		root = tree.Filesystem.Root()
+	}
+	root, err = filepath.EvalSymlinks(root)
+	if err != nil {
+		return "", err
+	}
+	prefix, err := filepath.Rel(root, target)
+	if err != nil {
+		return "", err
+	}
+	if !filepath.IsLocal(prefix) {
+		// A directory such as /var on macOS can also spell a path in the worktree.
+		if parent, parentErr := filepath.EvalSymlinks(filepath.Dir(target)); parentErr == nil {
+			target = filepath.Join(parent, filepath.Base(target))
+			prefix, err = filepath.Rel(root, target)
+		}
+		if err != nil || !filepath.IsLocal(prefix) {
+			return "", fmt.Errorf("%q is outside repository at %q", target, root)
+		}
+	}
+	return filepath.ToSlash(prefix), nil
+}
+
+func changelogStatus(path gitread.Change) byte {
+	switch {
+	case path.Before.Name == "":
+		return 'A'
+	case path.After.Name == "":
+		return 'D'
+	case path.Before.Mode.IsRegular() != path.After.Mode.IsRegular() ||
+		!path.Before.Mode.IsRegular() && path.Before.Mode != path.After.Mode:
+		return 'T'
+	default:
+		return 'M'
+	}
 }
 
 func prCheck(pr string, prLabels []string, changes []change) []string {
@@ -314,10 +403,39 @@ func render(notes []Note, version, date, repo string) string {
 	return b.String()
 }
 
+// A note can move to a different pull request when changes are regrouped.
+func linkNotes(notes []Note, mapping string, release bool) error {
+	refs := make(map[string]string)
+	for i, line := range strings.Split(mapping, "\n") {
+		fields := strings.Fields(line)
+		if len(fields) == 0 {
+			continue
+		}
+		if len(fields) != 2 || !prNumber.MatchString(fields[1]) || refs[fields[0]] != "" {
+			return fmt.Errorf("invalid or duplicate pull request mapping on line %d", i+1)
+		}
+		refs[fields[0]] = fields[1]
+	}
+	used := make(map[string]bool)
+	for i, n := range notes {
+		notes[i].PR = refs[n.Issue]
+		if release && notes[i].PR == "" {
+			return fmt.Errorf("missing public pull request for %s.txt in CHANGELOG_PR_MAP", n.Issue)
+		}
+		used[n.Issue] = true
+	}
+	for key := range refs {
+		if !used[key] {
+			return fmt.Errorf("no entry for mapped note %s.txt", key)
+		}
+	}
+	return nil
+}
+
 func line(n Note, repo string) string {
-	ref := " (" + n.Issue + ")"
-	if _, err := strconv.Atoi(n.Issue); err == nil {
-		ref = fmt.Sprintf(" ([#%s](%s/pull/%s))", n.Issue, repo, n.Issue)
+	ref := ""
+	if n.PR != "" {
+		ref = fmt.Sprintf(" ([#%s](%s/pull/%s))", n.PR, repo, n.PR)
 	}
 	switch label := featureLabels[n.Type]; {
 	case n.Type == typeNewGuide:
@@ -326,6 +444,15 @@ func line(n Note, repo string) string {
 		return "* **" + label + ":** `" + n.Body + "`" + ref
 	}
 	return "* " + n.Body + ref
+}
+
+func readFile(path string) ([]byte, error) {
+	root, err := os.OpenRoot(filepath.Dir(path))
+	if err != nil {
+		return nil, err
+	}
+	defer root.Close()
+	return root.ReadFile(filepath.Base(path))
 }
 
 func main() {
@@ -374,6 +501,17 @@ func main() {
 	}
 	notes, problems := load(*dir, *prefix)
 	failOn(problems, "fix the entries before rendering them")
+	var mapping []byte
+	if path := os.Getenv("CHANGELOG_PR_MAP"); path != "" {
+		raw, err := readFile(path)
+		if err != nil {
+			fail(err.Error())
+		}
+		mapping = raw
+	}
+	if err := linkNotes(notes, string(mapping), *date != ""); err != nil {
+		fail(err.Error())
+	}
 	fmt.Print(render(notes, *version, *date, *repo))
 }
 

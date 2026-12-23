@@ -1,14 +1,25 @@
+---
+page_title: "Running the provider against the local fake"
+subcategory: "Walkthroughs"
+description: |-
+  Try the provider against a simulated control plane.
+---
+
 # Running the provider against the local fake
 
-The demo runs the real provider against a control plane simulated on
-loopback. Its result applies to what the fake models. For tests that talk to
-the real API, see [TESTING.md](../TESTING.md#make-real-api-check).
+The demo runs the provider against a control plane simulated on loopback.
+To check a real deployment, follow the [hardware walkthrough](walkthrough-hardware.md)
+or the [API walkthrough](walkthrough-api.md).
 
-Run `make demo` to apply, re-plan, scale, import and destroy a demo cluster.
-See the [demo commands](../TESTING.md#make-demo) for keeping the fake running,
-opening a shell in a runner that stops background jobs and setting up a second
-shell. Go and Terraform or OpenTofu need to be installed. The first build may
-need network access to populate the Go module cache.
+From a writable copy of the source, run `make demo` to apply, re-plan, scale,
+import and destroy a demo cluster. Install Go and Terraform or OpenTofu
+first. The first build may need network access for Go modules.
+See [building from source](build-from-source.md#build-it) for the source files.
+
+Use `DEMO_KEEP=1 make demo` to leave the fake running. Run
+`make demo-env` to print the environment setup for a second shell,
+`make demo-session` to open a shell tied to the fake, and
+`make demo-down` to stop a fake you kept running.
 
 | Variable | Purpose |
 | --- | --- |

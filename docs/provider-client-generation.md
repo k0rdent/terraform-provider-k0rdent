@@ -18,13 +18,27 @@ Patterns that Go cannot compile directly are marked where they are used.
 
 ## Operation subset
 
-`make client-sync` runs `internal/tools/clientspec` against the prepared public
-contract in the upstream checkout's `go/` directory. The tool retains the requested
+`internal/tools/clientspec` runs against the public contract prepared from the
+pinned API release asset. The tool retains the requested
 operations, path metadata, tags, schemes and transitively referenced
-components. The client can compile calls only to the operations in that
-subset. A later generation pass records the API contract from
-`internal/k0rdent/spec/SOURCE.json` in the Go client. `make client-check`
-verifies the generated outputs. When `CLIENTS_GO` points to the upstream checkout's `go/`
+components. The filter corrects the HTTP 415 description for `mintToken`
+only when its response references the shared `UnsupportedMediaType` response
+and its request body declares both `application/json` and
+`application/x-www-form-urlencoded`. The corrected response names both media
+types and keeps the shared error body schema. The client can compile calls
+only to the operations in the subset. A later generation pass records the API
+contract from `internal/k0rdent/spec/SOURCE.json` in the Go client.
+`make client-check` verifies the generated outputs.
+
+`contract` identifies the release asset by its tag, source commit and SHA-256.
+`preparedSHA256` hashes the prepared public contract. A release uses the
+checked-in provider subset and generated client. `make client-check` verifies
+the generated files.
+
+`clientspec` records `providerSpecSHA256` for the filtered
+`internal/k0rdent/spec/openapi.yaml`. The offline
+`TestProviderSpecMatchesSourceChecksum` checks those bytes against the
+recorded digest. When `CLIENTS_GO` points to the upstream checkout's `go/`
 directory, `make client-sync` also records the source commit and spec path.
 
 ## Operation visibility inventory

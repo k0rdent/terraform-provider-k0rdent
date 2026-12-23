@@ -45,7 +45,7 @@ func TestAPIOnlyModeRejectsReal(t *testing.T) {
 }
 
 func TestAPIWalkthroughStopsAfterCreateConflict(t *testing.T) {
-	page, err := os.ReadFile("../../docs/walkthrough-api.md")
+	page, err := os.ReadFile("../../docs/guides/walkthrough-api.md")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -105,7 +105,7 @@ esac
 	}
 }
 
-// TestAccWalkthrough_PublicAPIRequests runs the sh blocks docs/walkthrough-api.md shows
+// TestAccWalkthrough_PublicAPIRequests runs the sh blocks docs/guides/walkthrough-api.md shows
 // against the fake, as make walkthrough-api-test does, in bash and, when it's
 // installed, zsh: once in the page's order, and once with the cancel after
 // step 3 and step 4 waiting it out, in place of step 5. kubectl is a
@@ -115,7 +115,7 @@ func TestAccWalkthrough_PublicAPIRequests(t *testing.T) { //nolint:paralleltest 
 	if !againstFake(t) {
 		return
 	}
-	page, err := os.ReadFile("../../docs/walkthrough-api.md")
+	page, err := os.ReadFile("../../docs/guides/walkthrough-api.md")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -137,7 +137,7 @@ func TestAccWalkthrough_PublicAPIRequests(t *testing.T) { //nolint:paralleltest 
 		"kubectl": "#!/bin/sh\necho \"kubectl $*\"\n",
 		"mktemp":  "#!/bin/sh\numask 077\np=\"$TMPDIR/kubeconfig.$$\"\n: > \"$p\" || exit 1\nprintf '%s\\n' \"$p\"\n",
 	} {
-		if err = os.WriteFile(filepath.Join(bin, name), []byte(body), 0o700); err != nil { //nolint:gosec // a stand-in on this test's PATH
+		if err = os.WriteFile(filepath.Join(bin, name), []byte(body), 0o700); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -164,7 +164,7 @@ func TestAccWalkthrough_PublicAPIRequests(t *testing.T) { //nolint:paralleltest 
 				// A wait loop that never ends would hang the run.
 				ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 				defer cancel()
-				cmd := exec.CommandContext(ctx, shell, script) //nolint:gosec // the page's own commands
+				cmd := exec.CommandContext(ctx, shell, script)
 				var out bytes.Buffer
 				cmd.Dir, cmd.Env, cmd.Stdout, cmd.Stderr = work, env, &out, &out
 				if err := cmd.Run(); err != nil {
@@ -176,7 +176,7 @@ func TestAccWalkthrough_PublicAPIRequests(t *testing.T) { //nolint:paralleltest 
 			})
 		}
 	}
-	if args, err := os.ReadFile(argv); err != nil || bytes.Contains(args, []byte(secret)) || bytes.Contains(args, []byte("fake-access-token")) { //nolint:gosec // this test's own log
+	if args, err := os.ReadFile(argv); err != nil || bytes.Contains(args, []byte(secret)) || bytes.Contains(args, []byte("fake-access-token")) {
 		t.Fatalf("the page hands curl the client secret or the token as an argument, or curl never ran: %v", err)
 	}
 }
@@ -198,7 +198,7 @@ func saysInOrder(out string, says []string) error {
 // wording fails, naming what to update.
 func TestAPIWalkthroughPaths(t *testing.T) {
 	t.Parallel()
-	page, err := os.ReadFile("../../docs/walkthrough-api.md")
+	page, err := os.ReadFile("../../docs/guides/walkthrough-api.md")
 	if err != nil {
 		t.Fatal(err)
 	}

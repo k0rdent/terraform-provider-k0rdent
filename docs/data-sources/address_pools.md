@@ -86,5 +86,5 @@ Read-Only:
 
 ## Related
 
-- [`k0rdent_address_pool`](../data-sources/address_pool.md) data source: reads one by id.
+- [`k0rdent_address_pool`](address_pool.md) data source: reads one by id.
 - [`k0rdent_subnet`](../resources/subnet.md) resource: takes a pool's `self_link` in `address_pool`.

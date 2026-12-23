@@ -1,6 +1,6 @@
 ---
 page_title: "Importing an existing estate"
-subcategory: ""
+subcategory: "Operations"
 description: |-
   Adopting resources built through the console or the API, and what cannot be
   imported.
@@ -14,24 +14,38 @@ ownership, so you can keep using the API alongside it.
 
 ## Retry an interrupted create
 
-When a runner stops before it saves state, run `terraform plan` again with
-the same configuration. A Kubernetes cluster or network recovers without an
-import when its configuration set `create_token` before the first apply.
-Apply records the existing resource if the token matches exactly and the
-platform returns its UID. Keep the same token, `id`, `region` and `project`
-on every retry.
+Set `create_token` before the first apply to make recovery possible later.
+If a runner then stops before it saves state, run `terraform plan` again
+with the same configuration and token. A cluster needs its original `id`
+and `create_token` on retry. Networks and security groups can also recover
+without import with the original token, using an explicit or derived ID.
+An explicit `id` without durable create proof needs import.
+Subnets, VPC peerings, file stores, and projects require import when an
+interrupted create leaves an existing object. Their derived IDs still let
+the provider find that object and give its import command.
+An already failed cluster needs `on_create_timeout = "keep"` on a normal
+retry before the provider can record it. A retry without it refuses the
+cluster before writing state.
 
-Without a `create_token`, every create sends a random token, so a retry
-can't match it. A retry with an explicit `id` then fails with "already
-exists" and gives the import command. Subnets, security groups and VPC
-peerings have no `create_token`, so their retries with an explicit `id` take
-that path.
+Give each object a different `create_token` across all states and
+workspaces. Include a deployment identifier when reusing a module, and
+`each.key` with `for_each` or `count.index` with `count`. See
+[Recover a create after a lost runner](#recover-a-create-after-a-lost-runner).
 
-If the plan lists a replacement, apply deletes the existing resource and
-creates another. Instance groups, file stores and projects can't hold create
-tokens. If a retry plans a create for one of those resources and its `id` is
-already in use, the plan gives the import command. Check which state manages
-the resource before importing it.
+If the plan lists a replacement, it obeys the resource's lifecycle settings.
+By default, apply deletes the existing resource before creating another.
+The `lifecycle` block's `create_before_destroy = true` setting reverses that
+order when the replacement has a distinct destination ID. For a file store,
+either order deletes the old store's data.
+For a derived ID, change `create_token` before replacing the object, for
+example by adding a revision. Use a new token with either replacement order.
+An instance group has no durable `create_token`. If a plan finds an object
+with the same ID and cannot establish ownership, follow its import guidance.
+A VPC peering plan also checks for the same `remote_vpc` direction
+under `vpc`, including when its planned `id` is unknown. The plan can't check
+whether another VPC already uses the same `id`, because the API has no
+project-wide peering list, so apply then fails with a conflict. Check which
+state manages the resource before importing it.
 
 ## Three ways to import
 
@@ -53,12 +67,12 @@ import {
 - Some resources need more. A subnet adds `network`, a peering adds `vpc`, a
   security group binding takes only `vpc`, and a project takes
   `organization_id` and `id`. Each resource's page lists its identity.
-- Under OpenTofu, write only literal values in `identity`, or `each.key`
-  with `for_each`. OpenTofu 1.12 and 1.13 evaluate other `identity` references
-  without waiting for their values. A data source reference fails the plan with
-  `Invalid import identity argument`. OpenTofu can read a variable before it's
-  set. For a value from a data source or a variable, use `id` in place
-  of `identity`.
+- In OpenTofu 1.12 and 1.13, use literals in `identity` or pass values
+  through the import block's `for_each`. The [recovery module](#recover-a-cluster-after-a-lost-runner)
+  uses `each.key` for the cluster ID and reads the region and project from
+  `each.value`. OpenTofu can evaluate a direct reference to a variable or
+  data source before its value is available. If the plan reports
+  `Invalid import identity argument`, use a string `id` instead.
 
 On Terraform 1.5 and later, an `import` block can take a string id:
 
@@ -209,33 +223,107 @@ Edit it down rather than writing from scratch.
   own, cluster types, machine types, address pools, servers and reservations.
   See the known limitations page.
 
-## Recover a network after a lost runner
+## Recover a create after a lost runner
 
-If a network's values differ from the plan, a retry refuses to record
-the network even when its `create_token` matches. The error shows the
-platform's values as HCL. Set those values in your configuration and
-apply again. If you no longer have the original token, import the
-network with `terraform import <address> <region>/<project>/<id>`.
+Generate a unique token for each object before the first apply. Save it with
+that object's configuration in a durable place, such as the pipeline record
+that stores the deployment's inputs. A token generated by `random_uuid` and
+stored only in Terraform state is lost with that state. Preserve the same
+token for every retry.
+
+If two instances derive the same ID on the same endpoint in one Terraform
+or OpenTofu run, the provider reports the resource type and shared ID.
+Terraform can report the duplicate while planning if both aliased providers are
+still running. In OpenTofu, a duplicate that passes planning is refused only at
+apply. Plan-time refusal depends on whether the provider processes overlap.
+During apply, providers launched by the same CLI share a reservation. If that store
+can't open, every derived create is refused, including across aliases. The error names
+the cause instead of silently using process-local reservations. Give each instance its own token,
+for example by including `each.key` or `count.index`.
+
+Keep the original `create_token`, scope and parent when retrying an interrupted
+network, subnet, security group, VPC peering, file store or project create. If
+you omitted `id`, the provider derives the same ID from those configuration
+inputs on every retry. A network or security group needs an exact match of
+the platform's create-token tag and a platform UID to recover without import.
+For a subnet, VPC peering, file store, or project, apply refuses the existing
+object and gives its import command. The platform cannot update tags on an
+existing subnet or VPC peering, and file stores and projects have no tag field.
+If the create response is lost but the apply is still running, it can recover
+an object under the random ID it generated for that request once the platform
+returns the object's UID.
+
+A network or security group recovery applies supported edits in place before
+saving state. Restore changed create-only settings and retry. When neither
+`id` nor `create_token` was set, locate the original object and import it
+before applying again.
+
+An NVLink network bound to a `partition` the configuration leaves out isn't
+adopted, nor is an InfiniBand network with no `partition` whose PKey reads back
+different from the configured `pkey`. The apply fails with "already exists"
+and records nothing. Import that object instead. The `nico` backend ignores a
+requested PKey but requires `partition`, so with `partition` set a different
+PKey is adopted and the apply warns with it. A setting the API gives no
+default, such as an EVPN network's `mtu` or `dns_servers`, is adopted as the
+platform reports it, and the apply warns with its value.
+
+If an active webhook subscription with the same URL and event types is outside
+Terraform state, confirm it belongs to this configuration before importing its
+UUID. After an interrupted create, the provider can recover the subscription
+only if the accepted response supplied its UUID. Otherwise, verify the
+subscription and import it before applying again. To replace a subscription
+Terraform already manages, see the
+[webhook resource guide](../resources/webhook_subscription.md).
 
 ## Recover a cluster after a lost runner
 
-If a runner dies after the platform accepts a create and before Terraform
-saves state, a normal apply with the same `create_token` adopts the cluster on
-its next readback. If the platform changed one of the cluster's configured
-values since then, that apply records nothing and changes nothing on the
-cluster. Recording the platform's values would taint the row, since they differ
-from the plan, and the next plan would replace the cluster. The apply's error
-gives each platform value as HCL. Set the configuration to those values and
-apply again. [What happens during an apply](apply-lifecycle.md) explains how retry works.
+A runner can die after the platform accepts a create and before Terraform saves
+state. [What happens during an apply](apply-lifecycle.md) explains why a retry
+can adopt the same cluster. Apply again with the same `create_token`. The
+provider checks the original token, scope and applicable claim inputs, and
+verifies the returned UID across reads. A token cannot identify a lost UID.
+A settled claim transfers its create receipt before returning success. Before transfer, an unsettled claim leaves no new state row. Retry after settlement.
+After a possible transfer, verify the retained UID and proposed receipt first. Supported edits follow recovery.
+If you changed a create-only setting
+such as `ssh_access` or chose a different ClusterType, restore the original
+setting and apply again.
+A configuration that leaves out `security_groups`, `ssh_access` or
+`storage_ceiling_gib` asks for none, so a cluster that has some isn't adopted.
+The apply fails with "already exists" and records nothing. So does a cluster
+on a platform without the SSH access listing. Import that cluster instead.
+An already failed cluster needs `on_create_timeout = "keep"` on a normal
+retry before the provider can record it. To record a failed cluster only before
+teardown, set `adopt_only = true` and use the flow below.
 A delete flow can adopt before destroy without creating an
 absent cluster, with no query commands, extra workspaces, import commands or
-state edits. Put this module around the managed resource:
+state edits.
+
+**Module requirement.** Each create token must belong to exactly one state
+in one backend and workspace. Generate the token outside Terraform before
+the first create. Keep one state per cluster and reuse that token only for
+that cluster in its original state. Import reads the live UID and receipt.
+It cannot tell whether another state already holds them. If two states
+use the same token for the same cluster, both states can delete the cluster.
+
+This module uses import identities and requires Terraform 1.12 or later
+or OpenTofu 1.12 or later. If you already configure the provider, add the
+`adopt_only` setting to that block. Keep the provider block in place even
+if the resource is removed. Use this provider configuration for every
+managed resource in the recovery state. Terraform routes changes for other
+providers and aliases to those configurations, outside this guard.
 
 ```hcl
 terraform {
   required_providers {
-    k0rdent = { source = "k0rdent/k0rdent" }
+    k0rdent = {
+      source  = "k0rdent/k0rdent"
+      version = "~> 0.2.0"
+    }
   }
+}
+
+provider "k0rdent" {
+  adopt_only = var.adopt_only
 }
 
 variable "adopt_only" {
@@ -300,7 +388,7 @@ resource "k0rdent_kubernetes_cluster" "test" {
   adopt_only        = var.adopt_only
   create_token      = var.create_token
   on_create_timeout = "keep"
-  display_name      = "acceptance"
+  display_name      = var.adopt_only ? null : "acceptance"
   node_pool = {
     "gpu-workers" = { node_count = 2 }
   }
@@ -318,9 +406,14 @@ resource "k0rdent_kubernetes_cluster" "test" {
 
 `on_create_timeout = "keep"` lets the provider record the UID and the last
 observed state without taint. The postcondition fails a normal apply if the
-cluster isn't active and lets the adopt apply record it before teardown.
+cluster isn't active. It allows explicit import of a failed cluster before teardown.
 
-If an existing configuration managed the cluster without `for_each`, add this `moved` block once, using the cluster id as the key:
+When upgrading from v0.1.0, first apply the original singleton resource
+with `adopt_only = false`, `on_create_timeout = "keep"` and the new
+`create_token`. This normal update writes the token to the existing UID.
+Then switch to the keyed resource in the same state. For each singleton
+address, include a `moved` block with the original address and the literal
+cluster ID as the key. Update references to the keyed address too.
 
 ```hcl
 moved {
@@ -329,81 +422,44 @@ moved {
 }
 ```
 
-Keep `on_create_timeout = "keep"` on the resource from the first create.
-Terraform refuses an adopt-only plan without `keep`. Set `adopt_only = true`,
-keep the same cluster id, token, region and project, then apply once before
-the normal destroy:
+Set `on_create_timeout = "keep"` from the first create. Enabling it later
+does not clear an existing taint. A replacement could delete the cluster
+before a direct create fails. The provider rejects that plan.
 
-```bash
-terraform init
-terraform plan -out=adopt.tfplan
-terraform apply adopt.tfplan
-terraform plan -destroy -out=destroy.tfplan
-terraform apply destroy.tfplan
-```
+Unattended recovery requires a backend or runner controller that automatically
+reclaims a dead runner's lock after confirming the runner has stopped.
+Keep locking enabled and use the original backend, workspace, ID, region,
+project and ephemeral token.
+
+For the adoption plan and apply, set `adopt_only = true`. The variable
+controls both the cluster and the provider. The cluster checks ownership
+and keeps the observed values. The provider rejects any create, delete or
+replacement at plan time, including a delete when a key disappears from
+`for_each` or the resource block is removed. Terraform sends no resource
+configuration for a delete, so the provider uses its own setting.
+
+For the separate destroy run after successful adoption, set
+`adopt_only = false` on the destroy plan itself. No intervening apply is
+needed. A destroy with adoption enabled also fails if it would delete
+anything.
 
 The lookup returns at most one cluster. No match means both `for_each` maps
-are empty, so the apply creates nothing and records no managed cluster. An
-exact token match in the configured region and project is adopted whatever its UID.
-The import records that UID and sends no create request. The adopt apply records the cluster's current state without changing it or
-waiting for its operation to settle. The plan keeps the observed values and
-names any configured differences in warnings. For example, pinning an earlier `cluster_type` version doesn't
-block the delete flow. If Terraform can't retain an unset platform value
-because the configuration sets that attribute, omit the attribute for the
-adopt apply. A same-named cluster with a missing or different token fails
-the plan after its import read and before a state write. The recorded UID
-guards the subsequent destroy, which can cancel a create that's still running.
+are empty. With empty state the apply does nothing. If state still holds
+a live cluster at an omitted address, the plan fails instead of deleting it.
+The provider looks up the cluster by ID in the configured region and project.
+It requires an exact create token match and records the returned UID and
+ownership evidence through the import block. A same-named cluster with a
+missing or different token fails adoption. The adopt-only apply sends no
+platform writes and skips the wait for a failed or still-creating cluster.
+Before each cancel or delete, the provider reads the cluster again and
+checks its ID, recorded UID, region, project, token and create receipt.
+The pipeline needs no manual steps. Destroy cancels a create that's still
+running before removing the cluster.
 
-A run interrupted while the create waits, such as by a CI cancel or a job
-timeout, saves the cluster untainted when `create_token` is set. Terraform
-still ends that run with `execution halted`. The next normal apply waits for
-the same cluster. An adopt-only apply records it without waiting.
-
-If the create has a cluster UID and a wait or readback fails, `keep` records
-that UID untainted and warns. A readback that answers another UID or none
-warns the same way, records no failure, and an adopt-only apply that meets
-one does too. The postcondition fails the normal apply. If the
-last read was `active`, the warning reports it and Terraform leaves `state`
-unset until a refresh confirms readiness. If the lifecycle state is still
-unavailable, the next saved plan waits for the recorded UID and its apply
-requires a confirmed state. A refusal before the create is accepted still
-fails with a provider error.
-
-When the platform fails a create, `keep` leaves the cluster untainted with
-its UID and `state = "failed"`. The provider warns with the platform reason
-and message, and the postcondition fails the normal apply. If the create waited
-through the provisional failure window, the next plan checks the UID, create
-execution and `completedAt`. It replaces the cluster only if all three still
-match and the cluster reports `failed`. A saved retry rechecks those values
-before deleting. If any changed, plan again. If the cluster recovered to
-`active`, the next plan is empty. A create kept after a timeout or unconfirmed
-read can fail later. The next plan proposes an in-place update. Apply waits for
-the cluster to stay `failed` through the failure window, measured from the
-operation's `completedAt`. It then warns and records the failed create. The
-following plan calls for replacement. An apply whose
-`timeouts.create` ends first deletes nothing, and a same-configuration plan
-tries again, so a create timeout shorter than the window still converges. A later completion time prevents
-replacement even when the execution ID is unchanged. A missing execution ID
-or completion time follows `on_failed`, and
-`on_failed = "keep"` prevents automatic replacement. An adopt-only apply records a `failed` cluster
-without writing to it, including a token match after a runner died before
-saving state. The destroy then deletes that UID.
-
-Without `keep`, a failed create returns an error even when `create_token` is
-set. Terraform taints the row and keeps its UID and `failed` state. A normal
-retry plans to replace it. To remove it without creating again, plan a destroy
-directly. A no-write adopt apply needs an untainted row or no prior state.
-Turning on `keep` after a failure doesn't clear an existing taint. Don't apply
-an adopt-only plan that lists a replacement. Terraform hides taint from the
-provider and would delete the cluster before the provider can adopt it.
-
-With no prior state, as when a runner died before saving it, the adopt plan
-compares each configured value with the platform's. Terraform would taint a
-created row whose result differs from its plan, so a difference fails the
-plan. The error gives each attribute's platform value as HCL. Set the
-configuration to the values the error names. Don't remove `adopt_only`. A
-plain create without state adopts the same cluster, and its apply refuses to
-record it the same way. A cluster that's absent fails the plan the same way.
+The adopt-only plan keeps observed values and warns when configured inputs
+differ. For example, pinning an earlier `cluster_type` version still allows
+adoption. When adapting the module, leave any optional attribute that the
+platform doesn't report unset during adoption.
 
 If provenance changes between a saved plan and its apply, the import completes
 before the apply refuses it. No create or delete is sent. The failed apply
@@ -416,6 +472,79 @@ never enters plan or state. Keep it outside those files and use the same
 value when applying the saved plan. Setting `adopt_only` back to `false`
 keeps the same resource address, so it doesn't replace the adopted cluster
 and ordinary creates still work.
+
+## Retry a cluster create after a timeout
+
+If a run is interrupted while waiting for an accepted create with a verified
+UID, state keeps that UID without taint, with or without a `create_token`.
+After a timeout, `on_create_timeout = "keep"` does the same. Without it, a
+timeout taints the row, even with a token. Terraform can exit with
+`execution halted` even when it saves state.
+A refused create or an unsettled claim can leave no state row. An unfinished
+claim saves no new row before transfer.
+Retry that claim with the original token after settlement.
+
+If the platform returns HTTP 201 but the receipt is unreadable, the platform
+has accepted the create. The provider looks up the cluster by ID. If that
+lookup returns 404, the provider stops without sending another create.
+Check the cluster in the same project and region before retrying. A 404
+at this point does not rule out a cluster that appears later.
+
+If the first request gets no response, a retry can return 409 because the
+first request succeeded. A conflict alone does not prove ownership. With
+`keep`, the provider can retain the original UID after it verifies the
+create token, any required ownership receipt and an active cluster with
+that UID. If the final read returns another UID, the create returns the
+identity error under any `on_create_timeout`, even when the run is then
+interrupted. With a durable `create_token`, state records no cluster, and
+the next apply reads the ID first and claims the cluster only if it carries
+that token. Without one, state keeps the verified UID and Terraform taints
+the row. The error says how to keep it.
+
+For an accepted create, `keep` can retain a verified UID after an unreadable response.
+Without a durable token, the provider can keep the UID from the create response.
+A readback that answers no UID warns and records no failure. One that
+answers another UID returns the identity error, as above. After a sparse create response, conflicting identity leaves no new row.
+A final 404 clears the row with or without a durable token. A full response and a matching poll can preserve the original UID on a later mismatch. Check the platform before retrying. If the last observation was `active`, the provider leaves
+`state` unset until refresh confirms readiness. While the create remains
+unsettled, a saved plan schedules an in-place update. Apply waits on the
+recorded UID. Use an active-state postcondition to fail a normal apply
+until the cluster is ready. With an existing untainted row, an adopt-only apply can skip that wait.
+
+A create kept after a timeout or unconfirmed read can fail later.
+While evidence is pending, a normal `on_failed = "wait"` plan schedules an
+in-place update for a non-cancelled failed create. Apply waits through the
+failure window measured from `completedAt`, then warns and records a
+confirmed failure. If the timeout ends first, nothing is deleted.
+Once recorded, the next normal plan can immediately propose replacement
+only if the original non-cancelled execution, UID, operation completion time
+and `failed` state still match. A saved retry rechecks them before deleting.
+Missing execution ID or completion time means ordinary recovery without
+automatic replacement. Cancellation, `on_failed = "keep"` and adopt-only
+plans prevent automatic replacement.
+
+If a retry claims a cluster after a lost runner and finds that its create
+failed, it can retain the UID and report the failure. Automatic replacement
+requires proof linking the operation to the original create request. Check the recovered UID before using a normal destroy plan
+to remove that cluster. Once deletion succeeds, a separate apply can
+create a cluster with the same configuration.
+
+If the cluster reports `active` and its original create execution reports
+`succeeded`, the provider stops treating that execution as pending.
+A later `failed` response for the same execution cannot justify automatic
+replacement. Check the cluster UID and operation history before retrying.
+An `active` response alone does not confirm which operation succeeded.
+
+An active cluster with no remaining changes or ownership work needs no
+update. A legacy pending receipt can require another apply to rotate it
+even on a failed or cancelled cluster. Rotation waits while updating.
+
+Without `keep`, a failed create returns an error even when `create_token` is
+set. Terraform taints the row and keeps its UID and `failed` state. A normal
+retry plans to replace it. To remove it without creating again, plan a destroy
+directly. The adopt-only flow uses a row without taint. Set `keep` before
+the first create to retain that row on failure. An adopt-only plan refuses
+a tainted replacement even if you enable `keep` later.
 
 ## Adopt many at once
 
@@ -462,21 +591,29 @@ Options on each `list` block:
 
 Each list resource's page lists its filters.
 
-On older Terraform, write one `import` block per resource. `for_each` adopts
-several at once:
+To import several clusters without `terraform query`, use the same map
+for the resource and the import. Each key is a cluster ID in the provider's
+region and project. Replace the example values with the cluster type
+links for your existing clusters. Check the plan for replacements before
+you apply.
 
 ```hcl
 locals {
-  clusters = ["ml-training", "ml-inference"]
+  clusters = {
+    ml-training  = "/v1/regions/us-texas-1/compute/cluster-types/gpu-training"
+    ml-inference = "/v1/regions/us-texas-1/compute/cluster-types/gpu-inference"
+  }
+}
+
+resource "k0rdent_kubernetes_cluster" "adopted" {
+  for_each     = local.clusters
+  id           = each.key
+  cluster_type = each.value
 }
 
 import {
-  # One import per cluster id. Each id becomes the instance key and the
-  # identity's id, and region and project come from the provider.
-  for_each = toset(local.clusters)
+  for_each = local.clusters
   to       = k0rdent_kubernetes_cluster.adopted[each.key]
-  identity = {
-    id = each.key
-  }
+  id       = each.key
 }
 ```

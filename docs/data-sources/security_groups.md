@@ -60,5 +60,5 @@ Read-Only:
 
 ## Related
 
-- [`k0rdent_security_group`](../data-sources/security_group.md) data source: reads one by id.
-- [`k0rdent_effective_security_groups`](../data-sources/effective_security_groups.md) data source: reports the merged desired security group bindings for the queried object kind.
+- [`k0rdent_security_group`](security_group.md) data source: reads one by id.
+- [`k0rdent_effective_security_groups`](effective_security_groups.md) data source: reports the merged desired security group bindings for the queried object kind.

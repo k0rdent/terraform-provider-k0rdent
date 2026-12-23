@@ -77,5 +77,5 @@ output "reserved_ranges" {
 
 ## Related
 
-- [`k0rdent_address_pools`](../data-sources/address_pools.md) data source: lists every one.
+- [`k0rdent_address_pools`](address_pools.md) data source: lists every one.
 - [`k0rdent_subnet`](../resources/subnet.md) resource: takes the pool's `self_link` in `address_pool`.

@@ -22,13 +22,13 @@ var answersToAResentDelete = map[string]bool{"204": true, "409": true}
 // notRetriedLead opens the paragraph that names what isn't retried.
 const notRetriedLead = "Nothing else is retried"
 
-// everyRetriedStatusIsDocumented holds the "Behaviour under load" section of
+// everyRetriedStatusIsDocumented holds the "Behavior under load" section of
 // the page at doc to retriedStatuses, which reads them from the
 // retry code, both ways. Every retried status is named in it. A status the
 // "Nothing else is retried" paragraph names isn't retried. Any other status
 // it names is retried, or is an answer to a resent DELETE.
 func everyRetriedStatusIsDocumented(page, doc string) error {
-	const heading = "## Behaviour under load"
+	const heading = "## Behavior under load"
 	_, section, found := strings.Cut(page, heading)
 	if !found {
 		return fmt.Errorf("%s has no %q section", doc, heading)
@@ -79,7 +79,7 @@ func checkRetryParagraphs(section, doc string, retried map[string]bool) (map[str
 }
 
 // retriedStatuses is every status some request is retried on, in order, read
-// from retryable itself so docs/known-limitations.md is held to what the
+// from retryable itself so docs/guides/known-limitations.md is held to what the
 // provider does. A DELETE isn't asked about: destroy_rule_internal_test.go
 // keeps it to the destroy path.
 func retriedStatuses() []int {
@@ -97,15 +97,15 @@ func retriedStatuses() []int {
 }
 
 func TestEveryRetriedStatusIsDocumented(t *testing.T) {
-	full := "## Behaviour under load\n\nA 429, a 503, and a 502 or 504 are waited out.\n\n## Next\n"
+	full := "## Behavior under load\n\nA 429, a 503, and a 502 or 504 are waited out.\n\n## Next\n"
 	if err := everyRetriedStatusIsDocumented(
-		full, "docs/known-limitations.md"); err != nil {
+		full, "docs/guides/known-limitations.md"); err != nil {
 		t.Fatalf("refused: %v", err)
 	}
 	// The number has to be in the section, not anywhere on the page.
-	short := "## Behaviour under load\n\nA 429 is waited out.\n\n## Next\n503 502 504\n"
+	short := "## Behavior under load\n\nA 429 is waited out.\n\n## Next\n503 502 504\n"
 	err := everyRetriedStatusIsDocumented(
-		short, "docs/known-limitations.md")
+		short, "docs/guides/known-limitations.md")
 	if err == nil || !strings.Contains(err.Error(), "502, 503, 504") {
 		t.Fatalf("err = %v", err)
 	}
@@ -125,7 +125,7 @@ func TestADocumentedRetryTheProviderDoesntMakeFails(t *testing.T) {
 			"\n\nNothing else is retried, deliberately. A 401 or a 500 is reported.", ""},
 	} {
 		t.Run(name, func(t *testing.T) {
-			err := everyRetriedStatusIsDocumented("## Behaviour under load\n\n"+tc.section+"\n\n## Next\n", "docs/known-limitations.md")
+			err := everyRetriedStatusIsDocumented("## Behavior under load\n\n"+tc.section+"\n\n## Next\n", "docs/guides/known-limitations.md")
 			switch {
 			case tc.want == "" && err != nil:
 				t.Fatalf("refused: %v", err)
@@ -137,7 +137,7 @@ func TestADocumentedRetryTheProviderDoesntMakeFails(t *testing.T) {
 }
 
 func TestTheRepositorysRetriesAreDocumented(t *testing.T) {
-	const doc = "docs/known-limitations.md"
+	const doc = "docs/guides/known-limitations.md"
 	page, err := os.ReadFile(filepath.Join("..", "..", doc))
 	if err != nil {
 		t.Fatal(err)
