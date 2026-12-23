@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"maps"
 	"net/http"
 	"net/url"
@@ -29,6 +30,7 @@ import (
 	"github.com/hashicorp/terraform-plugin-testing/helper/resource"
 	"golang.org/x/mod/semver"
 
+	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent"
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/provider"
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/realapi"
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/testutil"
@@ -47,10 +49,13 @@ const (
 
 var previousSource = provider.RegistryNamespace + "/" + provider.ProviderTypeName
 
+var upgradeStackCheck = realapi.StackCheck
+
 // upgradeRun is what every case of one upgrade test shares.
 type upgradeRun struct {
 	previous, landscape, walkthrough string
 	dirs                             []string
+	omitted                          map[string]string
 	vars                             func(dir string) tfvars
 	// chosen is PREVIOUS naming the release, partial DIRS naming the
 	// directories, and keep UPGRADE_KEEP=1 keeping the working directories.
@@ -68,6 +73,10 @@ func setUpUpgrade(t *testing.T) (upgradeRun, bool) {
 		// Not a skip, which would leave make testacc's matrix record unfinished.
 		t.Log("not run: UPGRADE_TEST=1 and TF_ACC=1 run it, as make upgrade-test does")
 		return upgradeRun{}, false
+	}
+	if os.Getenv("ACC_REAL_CONFIRM") != "" && os.Getenv("UPGRADE_REAL") != "1" {
+		t.Fatal("ACC_REAL_CONFIRM is set, so the upgrade would inherit the real acceptance endpoint. " +
+			"Use UPGRADE_REAL=1 and UPGRADE_REAL_CONFIRM with make upgrade-test-real, or clear ACC_REAL_CONFIRM for make upgrade-test")
 	}
 	up := upgradeRun{landscape: landscapeFake}
 	if os.Getenv("UPGRADE_REAL") == "1" {
@@ -91,6 +100,7 @@ func setUpUpgrade(t *testing.T) (upgradeRun, bool) {
 		}
 		up.dirs, up.partial = want, true
 	}
+	up.omitted = up.coverageExceptions(t)
 	look := copyWalkthrough(t, up.walkthrough, "look", t.TempDir(), nil)
 	look.run("init", "-input=false")
 	pick := pickLook(look)
@@ -102,7 +112,7 @@ func setUpUpgrade(t *testing.T) (upgradeRun, bool) {
 		prefix = "up-tofu"
 	}
 	up.vars = func(dir string) tfvars {
-		f := landscapeTfvars(readerTfvars(dir, prefix, sshKey, pick), dir, up.landscape)
+		f := up.landscapeTfvars(readerTfvars(dir, prefix, sshKey, pick), dir)
 		// 0.1.0-rc.1 and rc.2 read the project quota before own_project creates the project, which the API answers 404.
 		if dir == "full-everything" && (up.previous == "0.1.0-rc.1" || up.previous == "0.1.0-rc.2") {
 			f.Settings["quota_checks"] = false
@@ -110,6 +120,65 @@ func setUpUpgrade(t *testing.T) (upgradeRun, bool) {
 		return f
 	}
 	return up, true
+}
+
+func TestUpgradeRejectsInheritedRealMode(t *testing.T) {
+	if os.Getenv("UPGRADE_INHERITED_REAL_CHILD") == "1" {
+		t.Setenv("TF_ACC", "1")
+		t.Setenv("UPGRADE_TEST", "1")
+		t.Setenv("UPGRADE_REAL", "")
+		t.Setenv("ACC_REAL_CONFIRM", "inherited-real-run")
+		t.Setenv("PREVIOUS", "not-a-release")
+		setUpUpgrade(t)
+		return
+	}
+
+	t.Parallel()
+
+	cmd := exec.Command(os.Args[0], "-test.run=^TestUpgradeRejectsInheritedRealMode$")
+	cmd.Env = append(quietEnviron(), "UPGRADE_INHERITED_REAL_CHILD=1", "TF_ACC=1", "UPGRADE_TEST=1", "ACC_REAL_CONFIRM=inherited-real-run")
+	out, err := cmd.CombinedOutput()
+	var exited *exec.ExitError
+	if !errors.As(err, &exited) || exited.ExitCode() != 1 {
+		t.Fatalf("inherited real mode setup exited without a refusal: %v\n%s", err, out)
+	}
+	for _, want := range []string{"ACC_REAL_CONFIRM", "UPGRADE_REAL=1"} {
+		if !strings.Contains(string(out), want) {
+			t.Errorf("inherited real mode refusal doesn't contain %q:\n%s", want, out)
+		}
+	}
+	if strings.Contains(string(out), "PREVIOUS is") {
+		t.Errorf("release selection ran before the inherited real mode refusal:\n%s", out)
+	}
+
+	makefile, err := os.ReadFile("../../Makefile")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(makefile), "testacc \\\n\t    ACC_REAL_CONFIRM=") {
+		t.Error("the ordinary upgrade-test target doesn't pass ACC_REAL_CONFIRM= as a recursive Make command-line assignment")
+	}
+}
+
+// coverageExceptions keeps a missing storage catalog local to this run.
+// Only the hardware walkthrough turns on file_store against a real API.
+func (up upgradeRun) coverageExceptions(t *testing.T) map[string]string {
+	t.Helper()
+	omitted := maps.Clone(notUpgraded[up.landscape])
+	if up.landscape != landscapeHardware || !slices.Contains(up.dirs, "full-everything") {
+		return omitted
+	}
+	region := os.Getenv(provider.EnvVar("REGION"))
+	body := landscapeRead(t, "/v1/regions/"+url.PathEscape(region)+"/storage/share-types?offset=0&limit=1&includeTotal=true", http.StatusOK)
+	var page k0rdent.ShareTypePage
+	if err := json.Unmarshal(body, &page); err != nil {
+		t.Fatalf("reading the share types in %s: %v", region, err)
+	}
+	if realapi.EmptyShareTypeCatalog(page) {
+		omitted[fileStoreType] = realapi.UpgradeStorageSkip
+		t.Log(realapi.UpgradeStorageSkip)
+	}
+	return omitted
 }
 
 // realLandscape is the landscape endpoint names. Off this machine it has to
@@ -174,20 +243,20 @@ func useRealEndpoint(t *testing.T) string {
 	// for another: on hardware by hardware mode's rule, on kind from the
 	// stack's images.
 	if landscape == landscapeHardware {
-		api, source, err := realapi.LandscapeAPIVersion()
+		api, source, err := realapi.LandscapeAPIVersion(t.Context())
 		if err != nil {
 			t.Fatal(err)
 		}
-		logUpgradeAPI(t, landscape, api, source)
+		configureUpgradeAPI(t, landscape, api, source)
 	}
 	if landscape == landscapeKind {
 		var out bytes.Buffer
-		api, err := realapi.StackCheck(context.Background(), &out, "../..")
+		api, err := upgradeStackCheck(context.Background(), &out, "../..")
 		if err != nil {
 			t.Fatalf("the kind stack isn't ready to upgrade from. REAL_API_FRESH=1 make real-api-stack rebuilds it clean, "+
 				"and the env file it writes goes in this run's environment: %v\n%s", err, out.String())
 		}
-		logUpgradeAPI(t, landscape, api, "read from the API's images")
+		configureUpgradeAPI(t, landscape, api, "read from the API's images")
 		// cluster-own-project's project needs organizations-admin, so the walkthroughs run as the organization's account.
 		t.Setenv(provider.EnvVar("CLIENT_ID"), os.Getenv("REAL_API_ORG_CLIENT_ID"))
 		t.Setenv(provider.EnvVar("CLIENT_SECRET"), os.Getenv("REAL_API_ORG_CLIENT_SECRET"))
@@ -205,7 +274,7 @@ func useRealEndpoint(t *testing.T) string {
 	paced := filepath.Join(t.TempDir(), "paced")
 	script := fmt.Sprintf("#!/bin/sh\ncase \"$1\" in plan|apply|destroy|refresh|import) sleep %s ;; esac\nexec '%s' \"$@\"\n",
 		pace, os.Getenv("TF_ACC_TERRAFORM_PATH"))
-	if err := os.WriteFile(paced, []byte(script), 0o700); err != nil { //nolint:gosec // the CLI under test, paced
+	if err := os.WriteFile(paced, []byte(script), 0o700); err != nil {
 		t.Fatal(err)
 	}
 	t.Setenv("TF_ACC_TERRAFORM_PATH", paced)
@@ -214,7 +283,8 @@ func useRealEndpoint(t *testing.T) string {
 }
 
 // landscapeTfvars is f with what the landscape can't serve switched off.
-func landscapeTfvars(f tfvars, dir, landscape string) tfvars {
+func (up upgradeRun) landscapeTfvars(f tfvars, dir string) tfvars {
+	landscape := up.landscape
 	f.Settings = map[string]any{}
 	if landscape == landscapeHardware {
 		// What the runner named, not what look/ listed first: on a shared landscape that's someone else's.
@@ -225,6 +295,9 @@ func landscapeTfvars(f tfvars, dir, landscape string) tfvars {
 		}
 	}
 	switch {
+	case dir == changedWalkthrough && landscape == landscapeFake:
+		// Exercise the saved refusal even if look/ lists a type with a positive minimum first.
+		f.Values["cluster_type"] = "gpu-training"
 	case dir == "full-everything" && landscape == landscapeFake:
 		// The previous release can't create an instance group on a type with a pool full/ doesn't name.
 		f.Values["cluster_type"] = "gpu-single"
@@ -234,6 +307,9 @@ func landscapeTfvars(f tfvars, dir, landscape string) tfvars {
 	case strings.HasPrefix(dir, "full") && landscape == landscapeHardware:
 		// No address serves the webhook, and a project needs organizations-admin, which the landscape's account doesn't carry.
 		f.Build = map[string]bool{"webhook": false, "own_project": false}
+		if up.omitted[fileStoreType] != "" {
+			f.Build["file_store"] = false
+		}
 	}
 	return f
 }
@@ -254,6 +330,25 @@ func (up upgradeRun) workDir(t *testing.T) string {
 	}
 	t.Logf("UPGRADE_KEEP=1: the working directory is %s", dir)
 	return dir
+}
+
+func (up upgradeRun) runWalkthroughs(t *testing.T, cover func(*tfjson.State)) int {
+	t.Helper()
+	ran := 0
+	// Walkthrough lists and outputs read resources across the landscape.
+	for _, dir := range up.dirs {
+		passed := t.Run("walkthrough/"+dir, func(t *testing.T) {
+			up.walkthroughCase(t, dir, cover)
+			if !t.Skipped() {
+				ran++
+			}
+		})
+		// Run returns after cleanup. A failure can leave resources behind.
+		if !passed && up.landscape != landscapeFake {
+			break
+		}
+	}
+	return ran
 }
 
 // walkthroughCase runs one walkthrough directory as the removed script did,
@@ -312,8 +407,123 @@ func (up upgradeRun) walkthroughCase(t *testing.T, dir string, cover func(*tfjso
 		t.Error(acceptErr)
 	}
 	if dir == changedWalkthrough && planErr == nil && len(found) == 0 && !t.Failed() {
-		t.Run("then this build scales it, sets a create token and adopts it from fresh state", func(t *testing.T) {
-			changeAfterUpgrade(t, w)
+		t.Run("then this build checks scaling, sets a create token and moves it to a keyed address", func(t *testing.T) {
+			changeAfterUpgrade(t, w, up.landscape == landscapeFake)
+		})
+	}
+}
+
+func TestUpgradeWalkthroughStopsAfterFailure(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		skipTest(t, "the CLI stub uses /bin/sh")
+	}
+	const child = "UPGRADE_WALKTHROUGH_TEST_LANDSCAPE"
+	if landscape := os.Getenv(child); landscape != "" {
+		root := t.TempDir()
+		stub := filepath.Join(root, "terraform")
+		const script = `#!/bin/sh
+set -eu
+dir=${PWD##*/}
+test -f main.tf
+printf '%s %s\n' "$dir" "$1" >> "$UPGRADE_WALKTHROUGH_CALLS"
+object="$UPGRADE_WALKTHROUGH_OBJECTS/up-$dir"
+if [ "$1" = apply ]; then
+  : > "$object"
+fi
+if [ "$dir" = first ] && [ "$1" = "$UPGRADE_WALKTHROUGH_FAIL" ]; then
+  echo "fixture $dir $1 failed" >&2
+  exit 23
+fi
+case "$1" in
+  init|apply|plan) ;;
+  show) printf '%s\n' '{"format_version":"1.0","prior_state":{"format_version":"1.0","values":{"root_module":{}}}}' ;;
+  destroy) rm -f "$object" ;;
+  *) exit 99 ;;
+esac
+`
+		if err := os.WriteFile(stub, []byte(script), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("TF_ACC_TERRAFORM_PATH", stub)
+		t.Setenv("UPGRADE_INIT_TIMEOUT", "")
+		up := upgradeRun{
+			previous: "0.1.0", landscape: landscape, walkthrough: root,
+			dirs: []string{"first", "second"}, vars: func(string) tfvars { return tfvars{} },
+		}
+		for _, dir := range up.dirs {
+			path := filepath.Join(up.walkthrough, dir)
+			if err := os.Mkdir(path, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			writeFile(t, filepath.Join(path, "main.tf"), `version = "0.1.0"`)
+		}
+		up.runWalkthroughs(t, func(*tfjson.State) {})
+		return
+	}
+
+	t.Parallel()
+	for _, tc := range []struct {
+		landscape, fail string
+		wantSecond      bool
+	}{
+		{landscapeHardware, "destroy", false},
+		{landscapeKind, "destroy", false},
+		{landscapeKind, "apply", false},
+		{landscapeKind, "none", true},
+		{landscapeFake, "destroy", true},
+	} {
+		t.Run(tc.landscape+"/"+tc.fail, func(t *testing.T) {
+			t.Parallel()
+			calls := filepath.Join(t.TempDir(), "calls")
+			objects := t.TempDir()
+			cmd := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^TestUpgradeWalkthroughStopsAfterFailure$", "-test.v")
+			cmd.Env = append(quietEnviron(), "TF_ACC=", child+"="+tc.landscape, "UPGRADE_WALKTHROUGH_FAIL="+tc.fail,
+				"UPGRADE_WALKTHROUGH_CALLS="+calls, "UPGRADE_WALKTHROUGH_OBJECTS="+objects)
+			out, err := cmd.CombinedOutput()
+			if tc.fail == "none" {
+				if err != nil {
+					t.Fatalf("walkthroughs with successful cleanup failed: %v\n%s", err, out)
+				}
+			} else {
+				var exited *exec.ExitError
+				if !errors.As(err, &exited) || exited.ExitCode() != 1 {
+					t.Fatalf("walkthrough test exit = %v, want exit 1\n%s", err, out)
+				}
+				want := "exit status 23: fixture first " + tc.fail + " failed"
+				if !strings.Contains(string(out), want) {
+					t.Errorf("missing CLI failure %q\n%s", want, out)
+				}
+			}
+			trace, err := os.ReadFile(calls)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, call := range []string{"first apply\n", "first destroy\n"} {
+				if !strings.Contains(string(trace), call) {
+					t.Errorf("missing CLI call %q in %q", call, trace)
+				}
+			}
+			if tc.wantSecond {
+				if !strings.Contains(string(trace), "second apply\n") || !strings.Contains(string(trace), "second destroy\n") {
+					t.Errorf("the second walkthrough did not apply and destroy on %s\n%s", tc.landscape, trace)
+				}
+			} else if strings.Contains(string(trace), "second ") {
+				t.Errorf("the second walkthrough started on %s after the first failed\n%s", tc.landscape, trace)
+			}
+			entries, err := os.ReadDir(objects)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var remaining, wantRemaining []string
+			for _, entry := range entries {
+				remaining = append(remaining, entry.Name())
+			}
+			if tc.fail == "destroy" {
+				wantRemaining = []string{"up-first"}
+			}
+			if !slices.Equal(remaining, wantRemaining) {
+				t.Errorf("remaining fixture objects = %v, want %v", remaining, wantRemaining)
+			}
 		})
 	}
 }
@@ -363,6 +573,52 @@ func retry(t *testing.T, what string, try func() error) {
 	}
 }
 
+func upgradeArchive(version string) string {
+	return fmt.Sprintf("terraform-provider-%s_%s_%s_%s.zip", provider.ProviderTypeName, version, runtime.GOOS, runtime.GOARCH)
+}
+
+func upgradeCachePath(version string) string {
+	dir := os.Getenv("UPGRADE_CACHE_DIR")
+	if dir == "" {
+		root, err := os.UserCacheDir()
+		if err != nil {
+			return ""
+		}
+		dir = filepath.Join(root, "k0rdent", "upgrades")
+	}
+	return filepath.Join(dir, upgradeArchive(version))
+}
+
+// Check the bytes that will be copied, even on a warm cache.
+func lockedArchive(path, version string) []byte {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return nil
+	}
+	_, hashes, err := readUpgradeLock(filepath.Join("testdata", "upgrade-locks", "v"+version+".lock.hcl"), "registry.terraform.io")
+	if err != nil || !slices.Contains(hashes, fmt.Sprintf("zh:%x", sha256.Sum256(raw))) {
+		return nil
+	}
+	return raw
+}
+
+func saveUpgradeArchive(path string, raw []byte) error {
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return err
+	}
+	f, err := os.CreateTemp(dir, ".archive-*")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(f.Name())
+	_, err = f.Write(raw)
+	if err = errors.Join(err, f.Close()); err != nil {
+		return err
+	}
+	return os.Rename(f.Name(), path)
+}
+
 // mirrorRelease verifies the previous release against its checked-in lock,
 // builds the candidate beside it, and returns the filesystem mirror config.
 func mirrorRelease(t *testing.T, previous string) string {
@@ -380,29 +636,92 @@ func mirrorRelease(t *testing.T, previous string) string {
 	}
 	writeFile(t, filepath.Join(dir, ".terraform.lock.hcl"), lock)
 	writeFile(t, filepath.Join(dir, "main.tf"), requirePrevious(previous))
-	retry(t, "mirroring "+previous, func() error {
-		_, err := tryCLI(dir, "providers", "mirror", "-platform="+runtime.GOOS+"_"+runtime.GOARCH, mirror)
-		return err
-	})
+	cache := upgradeCachePath(previous)
+	archive := filepath.Join(mirror, host, previousSource, upgradeArchive(previous))
+	cached := lockedArchive(cache, previous)
+	if cached != nil {
+		if err := saveUpgradeArchive(archive, cached); err != nil {
+			t.Fatal(err)
+		}
+	} else {
+		retry(t, "mirroring "+previous, func() error {
+			_, err := tryCLI(dir, "providers", "mirror", "-platform="+runtime.GOOS+"_"+runtime.GOARCH, mirror)
+			return err
+		})
+	}
 	rc := filepath.Join(dir, "mirror.tfrc")
 	writeFile(t, rc, fmt.Sprintf("provider_installation {\n  filesystem_mirror {\n    path = %q\n  }\n}\n", mirror))
 	env := environWithout("TF_CLI_CONFIG_FILE", "TF_CLI_ARGS", "TF_CLI_ARGS_init", "TF_DATA_DIR",
 		"TF_PLUGIN_CACHE_DIR", "TF_PLUGIN_CACHE_MAY_BREAK_DEPENDENCY_LOCK_FILE")
 	env = append(env, "TF_CLI_CONFIG_FILE="+rc)
-	if _, _, err := execIn(env, dir, "", os.Getenv("TF_ACC_TERRAFORM_PATH"), "init", "-input=false", "-lockfile=readonly", "-no-color"); err != nil {
+	verification := walkthroughDir{t: t, name: "verify " + previous, dir: dir, env: env}
+	if _, err := verification.try("init", "-input=false", "-lockfile=readonly"); err != nil {
 		t.Fatalf("verify the v%s upgrade archive against %s: %v", previous, lockPath, err)
 	}
 	t.Logf("verified the v%s upgrade archive against %s", previous, lockPath)
+	if cache != "" && cached == nil {
+		if raw := lockedArchive(archive, previous); raw != nil {
+			if err := saveUpgradeArchive(cache, raw); err != nil {
+				t.Logf("cache upgrade archive: %v", err)
+			}
+		}
+	}
 	bin := filepath.Join(mirror, host, previousSource, candidateVersion, runtime.GOOS+"_"+runtime.GOARCH,
 		"terraform-provider-"+provider.ProviderTypeName+"_v"+candidateVersion)
 	buildProvider(t, candidateVersion, bin)
 	return rc
 }
 
+func TestMirrorVerificationRetriesReadOnlyInit(t *testing.T) {
+	dir := t.TempDir()
+	calls := filepath.Join(dir, "calls")
+	shim := filepath.Join(dir, "terraform")
+	script := fmt.Sprintf(`#!/bin/sh
+printf '%%s\n' "$*" >> %[1]q
+if test "$1" = version; then
+  echo 'Terraform v1.5.0'
+  exit 0
+fi
+if test "$1" = providers; then
+  for mirror do :; done
+  mkdir -p "$mirror/registry.terraform.io/k0rdent/k0rdent/0.0.0-upgrade-candidate/$(go env GOOS)_$(go env GOARCH)"
+  exit 0
+fi
+count=$(grep -c '^init ' %[1]q)
+if test "$count" -eq 1; then
+  echo transient-verification-failure >&2
+  exit 1
+fi
+exit 0
+`, calls)
+	if err := os.WriteFile(shim, []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("TF_ACC_TERRAFORM_PATH", shim)
+	t.Setenv("UPGRADE_INIT_TIMEOUT", "1")
+	t.Setenv("INIT_CALLS", calls)
+	t.Setenv("UPGRADE_CACHE_DIR", t.TempDir())
+
+	mirrorRelease(t, "0.1.0")
+	raw, err := os.ReadFile(calls)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Logf("CLI calls:\n%s", raw)
+	if got := strings.Count(string(raw), "init -input=false -lockfile=readonly -no-color"); got != 2 {
+		t.Fatalf("read-only verification init calls = %d, want 2:\n%s", got, raw)
+	}
+}
+
 func upgradeLockForCLI(path, host string) (string, error) {
+	lock, _, err := readUpgradeLock(path, host)
+	return lock, err
+}
+
+func readUpgradeLock(path, host string) (string, []string, error) {
 	lock, err := os.ReadFile(path)
 	if err != nil {
-		return "", err
+		return "", nil, err
 	}
 	var config struct {
 		Provider struct {
@@ -412,19 +731,19 @@ func upgradeLockForCLI(path, host string) (string, error) {
 		} `hcl:"provider,block"`
 	}
 	if err := hclsimple.Decode(path, lock, nil, &config); err != nil {
-		return "", err
+		return "", nil, err
 	}
 	source := "registry.terraform.io/" + previousSource
 	if config.Provider.Source != source || len(config.Provider.Hashes) == 0 {
-		return "", fmt.Errorf("%s must lock %s with archive hashes", path, source)
+		return "", nil, fmt.Errorf("%s must lock %s with archive hashes", path, source)
 	}
 	for _, hash := range config.Provider.Hashes {
 		digest, archive := strings.CutPrefix(hash, "zh:")
 		if _, err := hex.DecodeString(digest); !archive || len(digest) != sha256.Size*2 || err != nil {
-			return "", fmt.Errorf("%s: expected a zh: SHA-256 archive hash, got %q", path, hash)
+			return "", nil, fmt.Errorf("%s: expected a zh: SHA-256 archive hash, got %q", path, hash)
 		}
 	}
-	return strings.Replace(string(lock), strconv.Quote(source), strconv.Quote(host+"/"+previousSource), 1), nil
+	return strings.Replace(string(lock), strconv.Quote(source), strconv.Quote(host+"/"+previousSource), 1), config.Provider.Hashes, nil
 }
 
 func TestUpgradeLockRequiresArchiveHashes(t *testing.T) {
@@ -444,16 +763,16 @@ func TestUpgradeLockRequiresArchiveHashes(t *testing.T) {
 	}
 }
 
-// logUpgradeAPI says which API this run upgrades against.
-func logUpgradeAPI(t *testing.T, landscape, api, source string) {
+// configureUpgradeAPI gives the provider the same API version the run records.
+func configureUpgradeAPI(t *testing.T, landscape, api, source string) {
 	t.Helper()
+	t.Setenv(provider.EnvVar("API_VERSION"), api)
 	t.Logf("upgrading against API %s, %s, on %s", api, source, landscape)
 }
 
-// previousRelease is the release PREVIOUS names, which a registry has to
-// serve, and chosen is true. Without it, it's the newest release CHANGELOG.md
-// dates that both registries serve. Only the newest may be missing from them,
-// since the release pull request dates its heading before it's published.
+// previousRelease returns PREVIOUS when set, otherwise the newest dated
+// release available in the cache or on both registries. Only the newest
+// release may be missing because its heading is dated before publication.
 func previousRelease(t *testing.T) (v string, chosen bool) {
 	t.Helper()
 	if named := os.Getenv("PREVIOUS"); named != "" {
@@ -664,6 +983,9 @@ func TestPreviousTakesAReleaseOrACandidate(t *testing.T) {
 
 func served(t *testing.T, host, version string) bool {
 	t.Helper()
+	if lockedArchive(upgradeCachePath(version), version) != nil {
+		return true
+	}
 	var list struct{ Versions []struct{ Version string } }
 	retry(t, "listing what "+host+" serves", func() error {
 		resp, err := (&http.Client{Timeout: 30 * time.Second, Transport: provider.NewPlatformTransport()}).Get("https://" + host + "/v1/providers/" + previousSource + "/versions")
@@ -741,6 +1063,62 @@ func dropSubnetPoolCheck(t *testing.T, body string) string {
 	return body[:i] + body[j:]
 }
 
+func TestRealUpgradeRefusesDirtyKindStackBeforeBuilding(t *testing.T) {
+	const child = "K0RDENT_TEST_UPGRADE_DIRTY_STACK"
+	if os.Getenv(child) == "1" {
+		upgradeStackCheck = func(_ context.Context, _ io.Writer, _ string) (string, error) {
+			return "", errors.New("fixture: dirty stack")
+		}
+		realEnv = map[string]string{
+			provider.EnvVar("ENDPOINT"):      "http://localhost:14000",
+			provider.EnvVar("CLIENT_ID"):     "upgrade-client",
+			provider.EnvVar("CLIENT_SECRET"): "upgrade-secret",
+			provider.EnvVar("REGION"):        "region-one",
+			provider.EnvVar("PROJECT"):       "project-one",
+			provider.EnvVar("POLL_INTERVAL"): "1ms",
+		}
+		t.Setenv("REAL_API_ORG_CLIENT_ID", "org-client")
+		t.Setenv("REAL_API_ORG_CLIENT_SECRET", "org-secret")
+		t.Setenv("TF_ACC", "1")
+		t.Setenv("UPGRADE_TEST", "1")
+		t.Setenv("UPGRADE_REAL", "1")
+		t.Setenv("PREVIOUS", "0.1")
+		setUpUpgrade(t)
+		return
+	}
+
+	dir := t.TempDir()
+	bin := filepath.Join(dir, "bin")
+	if err := os.Mkdir(bin, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	calls := filepath.Join(dir, "calls")
+	for _, name := range []string{"go", "terraform", "tofu"} {
+		shim := "#!/bin/sh\nprintf '%s\\n' \"${0##*/}\" >> \"$UPGRADE_PREFLIGHT_CALLS\"\nexit 99\n"
+		if err := os.WriteFile(filepath.Join(bin, name), []byte(shim), 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Close the executable fixture before parallel tests can fork.
+	t.Parallel()
+	cmd := exec.Command(os.Args[0], "-test.run=^TestRealUpgradeRefusesDirtyKindStackBeforeBuilding$", "-test.v")
+	cmd.Env = append(quietEnviron(), child+"=1", "TF_ACC=", "ACC_REAL_CONFIRM=", "PREVIOUS=", "UPGRADE_PREFLIGHT_CALLS="+calls,
+		"TF_ACC_TERRAFORM_PATH="+filepath.Join(bin, "terraform"), "PATH="+bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	out, err := cmd.CombinedOutput()
+	var exited *exec.ExitError
+	if !errors.As(err, &exited) || exited.ExitCode() != 1 {
+		t.Fatalf("dirty stack setup exited without the expected refusal: %v\n%s", err, out)
+	}
+	for _, want := range []string{"the kind stack isn't ready to upgrade from", "fixture: dirty stack"} {
+		if !strings.Contains(string(out), want) {
+			t.Errorf("dirty stack refusal doesn't contain %q:\n%s", want, out)
+		}
+	}
+	if raw, readErr := os.ReadFile(calls); !os.IsNotExist(readErr) {
+		t.Errorf("provider mirror, build or Terraform started before the stack refusal: %s, read error %v", raw, readErr)
+	}
+}
+
 // Off this machine, a run needs https and the host named, so it can't build
 // on a landscape by accident.
 func TestTheRealUpgradeRefusesALandscapeItWasntToldOf(t *testing.T) {
@@ -757,6 +1135,97 @@ func TestTheRealUpgradeRefusesALandscapeItWasntToldOf(t *testing.T) {
 		got, err := realLandscape(c.endpoint, c.confirm)
 		if got != c.want || (c.refusal == "") != (err == nil) || (err != nil && !strings.Contains(err.Error(), c.refusal)) {
 			t.Errorf("realLandscape(%q, %q) = %q, %v, want %q refusing with %q", c.endpoint, c.confirm, got, err, c.want, c.refusal)
+		}
+	}
+}
+
+func TestUpgradeSkipsOnlyFileStoreWithZeroShareTypes(t *testing.T) {
+	t.Setenv(provider.EnvVar("REGION"), "east")
+	t.Setenv(provider.EnvVar("ENDPOINT"), "http://upgrade.invalid")
+	original := harnessHTTP
+	t.Cleanup(func() { harnessHTTP = original })
+	for _, tc := range []struct {
+		name, catalog string
+		skip          bool
+	}{
+		{"empty", `{"totalCount":0,"shareTypes":[]}`, true},
+		{"omitted empty list", `{"totalCount":0}`, true},
+		{"available", `{"totalCount":1,"shareTypes":[{"id":"fast"}]}`, false},
+		{"missing count", `{"shareTypes":[]}`, false},
+		{"incomplete", `{"totalCount":1,"shareTypes":[]}`, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			harnessHTTP = &http.Client{Transport: capacityRoundTrip(func(r *http.Request) (*http.Response, error) {
+				switch r.Method + " " + r.URL.Path {
+				case "POST /v1/regions/global/auth/token":
+					return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(`{"access_token":"test"}`))}, nil
+				case "GET /v1/regions/east/storage/share-types":
+					return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(tc.catalog))}, nil
+				default:
+					return nil, fmt.Errorf("unexpected upgrade request: %s", r.URL)
+				}
+			})}
+			const dir = "full-everything"
+			up := upgradeRun{landscape: landscapeHardware, dirs: []string{dir}}
+			up.omitted = up.coverageExceptions(t)
+			f := up.landscapeTfvars(readerTfvars(dir, "test", "key", lookPicks{}), dir)
+			if skipped := up.omitted[fileStoreType] == realapi.UpgradeStorageSkip; skipped != tc.skip {
+				t.Errorf("coverage exceptions: %v, want file store skipped = %t", up.omitted, tc.skip)
+			}
+			want := map[string]bool{"webhook": false, "own_project": false}
+			if tc.skip {
+				want["file_store"] = false
+			}
+			if !f.Everything || !maps.Equal(f.Build, want) {
+				t.Errorf("full-everything switches = %v, want only %v off", f.Build, want)
+			}
+		})
+	}
+}
+
+func TestUpgradeReusesOnlyLockedArchives(t *testing.T) {
+	dir := t.TempDir()
+	t.Chdir(dir)
+	t.Setenv("UPGRADE_CACHE_DIR", filepath.Join(dir, "cache"))
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	t.Setenv("TF_ACC_TERRAFORM_PATH", filepath.Join(dir, "terraform"))
+	if err := os.MkdirAll("testdata/upgrade-locks", 0o700); err != nil {
+		t.Fatal(err)
+	}
+	//lintignore:AT004 // This string is a dependency lock file, not a Terraform configuration.
+	writeFile(t, "testdata/upgrade-locks/v0.1.0.lock.hcl", fmt.Sprintf(`provider "registry.terraform.io/k0rdent/k0rdent" {
+ hashes = ["zh:%x"]
+}`, sha256.Sum256([]byte("archive"))))
+	zip := "terraform-provider-k0rdent_0.1.0_" + runtime.GOOS + "_" + runtime.GOARCH + ".zip"
+	calls := filepath.Join(dir, "calls")
+	for name, body := range map[string]string{
+		"go": "exit 0",
+		"terraform": fmt.Sprintf(`
+echo "$1" >> %q
+host=registry.terraform.io
+if grep -q registry.opentofu.org .terraform.lock.hcl; then host=registry.opentofu.org; fi
+case "$1" in
+ version) echo 'Terraform v1.15.5' ;;
+ providers)
+   for mirror do :; done
+   dest="$mirror/$host/k0rdent/k0rdent"
+   mkdir -p "$dest"
+   printf archive > "$dest/%s" ;;
+ init) test "$(cat mirror/$host/k0rdent/k0rdent/%s)" = archive ;;
+esac`, calls, zip, zip),
+	} {
+		if err := os.WriteFile(name, []byte("#!/bin/sh\n"+body+"\n"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for i, want := range []int{1, 1, 2} {
+		if i == 2 {
+			writeFile(t, filepath.Join(dir, "cache", zip), "corrupt")
+		}
+		mirrorRelease(t, "0.1.0")
+		raw, err := os.ReadFile(calls)
+		if err != nil || strings.Count(string(raw), "providers\n") != want || strings.Count(string(raw), "init\n") != i+1 {
+			t.Fatalf("run %d: want %d downloads, got %s (%v)", i+1, want, raw, err)
 		}
 	}
 }

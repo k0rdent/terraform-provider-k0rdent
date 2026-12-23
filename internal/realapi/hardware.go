@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"cmp"
 	"context"
+
 	"errors"
 	"fmt"
 	"maps"
@@ -15,6 +16,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/k0rdent/terraform-provider-k0rdent/internal/execpath"
 
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent"
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/walkthrough"
@@ -37,6 +40,7 @@ type hwRun struct {
 	region, project, clusterType            string
 	label, api, apiSource, want, fake, code string
 	off, onSwitches                         []string
+	noShareTypes                            bool
 	start                                   time.Time
 	recordSays                              string
 	r                                       *tfRun
@@ -91,10 +95,20 @@ func (hw *hwRun) grow(r *tfRun, dir string) error {
 	return errors.New("no instance group with a pool in state")
 }
 
-func LandscapeAPIVersion() (version, source string, err error) {
+// EmptyShareTypeCatalog checks the first offset page. The API can omit the
+// collection, so require an explicit zero total and no contradictory rows.
+func EmptyShareTypeCatalog(page k0rdent.ShareTypePage) bool {
+	return page.TotalCount != nil && *page.TotalCount == 0 &&
+		(page.ShareTypes == nil || len(*page.ShareTypes) == 0) &&
+		(page.Offset == nil || *page.Offset == 0) && (page.NextPageToken == nil || *page.NextPageToken == "")
+}
+
+const UpgradeStorageSkip = "full-everything skipped file_store because the region reports zero share types"
+
+func LandscapeAPIVersion(ctx context.Context) (version, source string, err error) {
 	stated, kube := os.Getenv("REAL_API_VERSION"), os.Getenv("REAL_API_KUBE_CONTEXT")
 	if kube != "" {
-		read, err := stackAPIVersion(kube)
+		read, err := stackAPIVersion(ctx, kube)
 		if err != nil {
 			return "", "", err
 		}
@@ -118,7 +132,7 @@ var (
 	resultLine    = regexp.MustCompile(`^(PASS|FAIL|STOP|SKIP) `)
 )
 
-func newHardwareRun(o *output, repo, bin string) (*hwRun, error) {
+func newHardwareRun(ctx context.Context, o *output, repo string, bin execpath.TerraformCLI) (*hwRun, error) {
 	hw := &hwRun{o: o, endpoint: getenv("ENDPOINT")}
 	if hw.endpoint == "" {
 		return nil, fail("%s is not set. It is the landscape's gateway, such as https://api.example.com", envVar("ENDPOINT"))
@@ -167,7 +181,7 @@ func newHardwareRun(o *output, repo, bin string) (*hwRun, error) {
 		return nil, fail("REAL_API_LANDSCAPE is %q. It goes in a public record, so it's a short label such as lab-a, never a host name: lower-case letters, digits and hyphens", hw.label)
 	}
 	var err error
-	if hw.api, hw.apiSource, err = LandscapeAPIVersion(); err != nil {
+	if hw.api, hw.apiSource, err = LandscapeAPIVersion(ctx); err != nil {
 		return nil, err
 	}
 	if hw.want, err = WantAPIVersion(repo); err != nil {
@@ -181,14 +195,14 @@ func newHardwareRun(o *output, repo, bin string) (*hwRun, error) {
 }
 
 func hardware(ctx context.Context, o *output, repo string) (err error) {
-	if err = need("go", "ssh-keygen"); err != nil {
+	if err = need("go"); err != nil {
 		return err
 	}
 	bin, err := terraformBin()
 	if err != nil {
 		return err
 	}
-	hw, err := newHardwareRun(o, repo, bin)
+	hw, err := newHardwareRun(ctx, o, repo, bin)
 	if err != nil {
 		return err
 	}
@@ -267,7 +281,9 @@ func hardware(ctx context.Context, o *output, repo string) (err error) {
 		envVar("CLIENT_ID"): hw.clientID, envVar("CLIENT_SECRET"): hw.secret}, envVar("REGION"), envVar("PROJECT"), envVar("API_KEY"))
 
 	o.step("The fake: look/ and full-everything")
-	fake, err := startFake(ctx, t.fake, filepath.Join(hw.dir, "fake.log"), fakeServerConfig{secrets: filepath.Join(hw.dir, "fake-secrets.env")})
+	fake, err := startFake(ctx, t.fake, filepath.Join(hw.dir, "fake.log"), fakeServerConfig{
+		secrets: filepath.Join(hw.dir, "fake-secrets.env"), emptyShareTypes: hw.noShareTypes,
+	})
 	if err != nil {
 		return err
 	}
@@ -331,8 +347,11 @@ func hardware(ctx context.Context, o *output, repo string) (err error) {
 	for _, s := range hw.off {
 		build[s] = "off for this run"
 	}
+	if hw.noShareTypes {
+		build["file_store"] = "off, zero share types"
+	}
 	covered := hw.covered()
-	if err := mergeHardwareRecord(filepath.Join(repo, hwRecordFile), HardwareRecord{
+	if err := mergeHardwareRecord(repo, hwRecordFile, HardwareRecord{
 		Landscape: hw.label, APIVersion: hw.api, APIVersionSource: hw.apiSource, ProviderTracks: hw.want, Fake: hw.fake, Code: hw.code,
 		Terraform: cliVersion(bin), Steps: orderedSteps{{"walkthroughs", "PASS"}, {stepFakeDrift, "PASS"}}, Took: took(time.Since(hw.start)),
 	}, HardwareRun{ID: hw.id, Ran: now(), Build: build, Covered: covered}); err != nil {
@@ -425,16 +444,6 @@ func (hw *hwRun) preflight(ctx context.Context) error {
 		return fail("cluster type %s has no available version in %s", hw.clusterType, hw.region)
 	}
 	o.good("cluster type %s has an available version", hw.clusterType)
-	var creates []string
-	for _, s := range hw.onSwitches {
-		for _, r := range hwSwitchResources[s] {
-			creates = append(creates, resourceName(r))
-		}
-	}
-	o.good("this run creates: %s", strings.Join(slices.Compact(slices.Sorted(slices.Values(creates))), " "))
-	if !hw.on("cluster") {
-		o.note("no cluster: the instance group runs alone, and grows by one host before the destroy")
-	}
 	if hw.on("network") {
 		pools, err := list("could not list the address pools", "addressPools", func(ctx context.Context) (*http.Response, error) { return api.ListAddressPools(ctx, region, nil) })
 		if err != nil {
@@ -453,17 +462,44 @@ func (hw *hwRun) preflight(ctx context.Context) error {
 		}
 	}
 	if hw.on("file_store") {
-		types, err := list("could not list the share types", "shareTypes", func(ctx context.Context) (*http.Response, error) { return api.ListShareTypes(ctx, region, nil) })
-		if err != nil {
+		if err := hw.preflightShareTypes(ctx, api); err != nil {
 			return err
 		}
-		if len(find(types, filterActive)) == 0 {
-			return fail("no active share type in %s for the file store. Turn it off with REAL_API_BUILD_OFF=file_store, and the record says so", hw.region)
+	}
+	var creates []string
+	for _, s := range hw.onSwitches {
+		for _, r := range hwSwitchResources[s] {
+			creates = append(creates, resourceName(r))
 		}
-		o.good("an active share type")
+	}
+	o.good("this run creates: %s", strings.Join(slices.Compact(slices.Sorted(slices.Values(creates))), " "))
+	if !hw.on("cluster") {
+		o.note("no cluster: the instance group runs alone, and grows by one host before the destroy")
 	}
 	hw.r.result("PASS", "preflight", "")
 	return nil
+}
+
+func (hw *hwRun) preflightShareTypes(ctx context.Context, api *k0rdent.ClientWithResponses) error {
+	params := k0rdent.ListShareTypesParams{IncludeTotal: new(true), Limit: new(k0rdent.Limit(100)), Offset: new(k0rdent.Offset)}
+	types, err := api.ListShareTypesWithResponse(ctx, hw.region, &params)
+	if err != nil || types.JSON200 == nil {
+		return fail("could not read the storage share types in %s", hw.region)
+	}
+	page := *types.JSON200
+	if EmptyShareTypeCatalog(page) {
+		hw.noShareTypes = true
+		hw.onSwitches = slices.DeleteFunc(hw.onSwitches, func(name string) bool { return name == "file_store" })
+		hw.o.note("%s", UpgradeStorageSkip)
+		return nil
+	}
+	if page.ShareTypes != nil && slices.ContainsFunc(*page.ShareTypes, func(share k0rdent.ShareType) bool {
+		return share.State != nil && *share.State == k0rdent.ShareTypeStateActive
+	}) {
+		hw.o.good("an active share type")
+		return nil
+	}
+	return fail("no active share type in %s for the file store. Turn it off with REAL_API_BUILD_OFF=file_store, and the record says so", hw.region)
 }
 
 func (hw *hwRun) sides() []string {
@@ -475,7 +511,7 @@ func (hw *hwRun) holds(dir string) bool {
 	if _, err := os.Stat(filepath.Join(dir, "terraform.tfstate")); err != nil {
 		return false
 	}
-	out, err := hw.r.output(dir, "state", "list")
+	out, err := hw.r.output(dir, tfAction{operation: tfStateLS})
 	if err != nil {
 		return true
 	}
@@ -485,6 +521,15 @@ func (hw *hwRun) holds(dir string) bool {
 		}
 	}
 	return false
+}
+
+// Retry only a single explicit busy refusal. A generic conflict can mean
+// another resource still depends on this one.
+func transientDestroyConflict(log string) bool {
+	_, detail, ok := strings.Cut(log, "Error:")
+	return ok && !strings.Contains(detail, "Error:") &&
+		strings.Contains(detail, "The platform answered 409 Conflict.") &&
+		strings.Contains(strings.Join(strings.Fields(strings.ToLower(detail)), " "), "retry shortly")
 }
 
 func (hw *hwRun) cleanup(ctx context.Context) {
@@ -500,10 +545,22 @@ func (hw *hwRun) cleanup(ctx context.Context) {
 		rel := strings.TrimPrefix(d, hw.dir+"/")
 		hw.o.say("%s[%s]%s cleanup: destroying what %s still holds. Log: %s-cleanup.log", hw.o.dim, time.Now().Format("15:04:05"), hw.o.rset, rel, d)
 		r.dir, r.results = filepath.Dir(d), ""
-		if r.step(context.WithoutCancel(ctx), filepath.Base(d)+"-cleanup", d, "destroy", flagAutoApprove, flagNoInput) == nil {
+		cleanup := context.WithoutCancel(ctx)
+		name := filepath.Base(d) + "-cleanup"
+		err := r.step(cleanup, name, d, tfAction{operation: tfDestroy})
+		log := d + "-cleanup.log"
+		if err != nil && transientDestroyConflict(readText(log)) && hw.holds(d) {
+			retry, cancel := context.WithTimeout(cleanup, 10*time.Minute)
+			if sleep(retry, 5*time.Second) == nil {
+				log = d + "-cleanup-retry.log"
+				err = r.step(retry, name+"-retry", d, tfAction{operation: tfDestroy})
+			}
+			cancel()
+		}
+		if err == nil && !hw.holds(d) {
 			hw.r.result("PASS", "cleanup "+rel, "")
 		} else {
-			hw.r.result("FAIL", "cleanup "+rel, d+"-cleanup.log")
+			hw.r.result("FAIL", "cleanup "+rel, log)
 		}
 	}
 }
@@ -532,7 +589,7 @@ func (hw *hwRun) summary() {
 			hw.held(s.Values.RootModule)
 		}
 		o.warn("remove it with your landscape's variables set, as for this run:")
-		o.warn("  cd %s && TF_CLI_CONFIG_FILE=%s %s destroy", d, filepath.Join(hw.dir, "terraform.rc"), hw.r.bin)
+		o.warn("  cd %s && TF_CLI_CONFIG_FILE=%s %s destroy", d, filepath.Join(hw.dir, "terraform.rc"), hw.r.bin.Path())
 	}
 	logs, err := filepath.Glob(filepath.Join(hw.dir, "real", "*.log"))
 	if err != nil {

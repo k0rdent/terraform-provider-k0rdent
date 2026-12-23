@@ -213,24 +213,15 @@ func TestAccPipeline_UpgradeFromPreviousRelease(t *testing.T) {
 			})
 		}
 	})
-	// One at a time, as on a landscape, and since the walkthrough's lists and
-	// outputs read everything there.
-	for _, d := range up.dirs {
-		t.Run("walkthrough/"+d, func(t *testing.T) {
-			up.walkthroughCase(t, d, func(state *tfjson.State) {
-				mu.Lock()
-				defer mu.Unlock()
-				for _, r := range state.Values.RootModule.Resources {
-					if r.Mode == "managed" && strings.HasSuffix(r.ProviderName, "/"+provider.ProviderTypeName) {
-						covered[r.Type] = true
-					}
-				}
-			})
-			if !t.Skipped() {
-				ran++
+	ran += up.runWalkthroughs(t, func(state *tfjson.State) {
+		mu.Lock()
+		defer mu.Unlock()
+		for _, r := range state.Values.RootModule.Resources {
+			if r.Mode == "managed" && strings.HasSuffix(r.ProviderName, "/"+provider.ProviderTypeName) {
+				covered[r.Type] = true
 			}
-		})
-	}
+		}
+	})
 	if up.partial {
 		t.Log("coverage not checked: DIRS runs only some directories")
 		return
@@ -240,7 +231,7 @@ func TestAccPipeline_UpgradeFromPreviousRelease(t *testing.T) {
 		return
 	}
 	for _, typ := range previousReleaseTypes(t, up.previous) {
-		why, listed := notUpgraded[up.landscape][typ]
+		why, listed := up.omitted[typ]
 		switch {
 		case !covered[typ] && !listed:
 			t.Errorf("%s %s registers %s, and no upgrade case puts it in state on %s", provider.ProviderTypeName, up.previous, typ, up.landscape)

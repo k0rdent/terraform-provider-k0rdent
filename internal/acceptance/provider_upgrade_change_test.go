@@ -4,18 +4,27 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"net/http"
+	"net/http/httptest"
+	"net/http/httputil"
+	"net/url"
 	"os"
+	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	tfjson "github.com/hashicorp/terraform-json"
 
+	"github.com/k0rdent/terraform-provider-k0rdent/internal/apiaudit"
+	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent"
+	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent/fake"
+	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent/sdk"
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/provider"
-
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/testwait"
 )
 
@@ -46,11 +55,10 @@ const (
 	walkthroughDisplayName = "  display_name = \"${var.prefix} walkthrough\"\n"
 )
 
-// changeAfterUpgrade is the rest of the release rule, on the cluster
-// walkthrough the previous release built: this build scales its worker pool
-// by one, adds on_create_timeout = "keep" and a write-only create token, then
-// adopts and destroys it from fresh state. Each step applies a saved plan.
-func changeAfterUpgrade(t *testing.T, w walkthroughDir) {
+// changeAfterUpgrade checks scaling with a saved plan on the previous
+// release's cluster, sets on_create_timeout = "keep" and a write-only create
+// token, then moves and destroys the cluster in the original state.
+func changeAfterUpgrade(t *testing.T, w walkthroughDir, checkImport bool) {
 	w.t = t
 	addr := clusterType + ".walkthrough"
 	before := upgradedCluster(t, w, addr)
@@ -72,13 +80,11 @@ func changeAfterUpgrade(t *testing.T, w walkthroughDir) {
 	}
 	pool := before.pools[0]
 
-	w.edit("main.tf", replaceOnce(walkthroughPoolCount, walkthroughPoolCount+" + 1"))
-	w.appliesSaved("scale", addr, "update")
-	if got, err := poolCounts(landscapeRead(t, path, http.StatusOK)); err != nil || got[pool] != pools[pool]+1 {
-		t.Fatalf("after the scale the platform's pool %s has %d nodes, want %d: %v", pool, got[pool], pools[pool]+1, err)
+	nodes, ok := pools[pool]
+	if !ok {
+		t.Fatalf("the platform did not report pool %s on cluster %s", pool, before.id)
 	}
-	w.sameUID(addr, made.UID)
-	t.Logf("scaled pool %s of cluster %s, uid %s, from %d to %d nodes", pool, before.id, made.UID, pools[pool], pools[pool]+1)
+	pools[pool] = w.scaleAfterUpgrade(addr, path, pool, made.UID, nodes)
 
 	w.edit("main.tf", func(s string) (string, error) {
 		s, err := replaceOnce(walkthroughDisplayName,
@@ -89,7 +95,11 @@ func changeAfterUpgrade(t *testing.T, w walkthroughDir) {
 	var tagged struct {
 		Tags map[string]string `json:"tags"`
 	}
-	if err := json.Unmarshal(landscapeRead(t, path, http.StatusOK), &tagged); err != nil {
+	read = landscapeRead(t, path, http.StatusOK)
+	if got, err := poolCounts(read); err != nil || !maps.Equal(got, pools) {
+		t.Fatalf("setting the token changed pool sizes: got %v, want %v: %v", got, pools, err)
+	}
+	if err := json.Unmarshal(read, &tagged); err != nil {
 		t.Fatal(err)
 	}
 	if got := tagged.Tags[createTokenKey]; got != upgradeCreateToken {
@@ -102,7 +112,186 @@ func changeAfterUpgrade(t *testing.T, w walkthroughDir) {
 		t.Error("the write-only create token is in state")
 	}
 
-	adoptAfterUpgrade(t, before, made.UID, path, pool, pools[pool]+1)
+	if checkImport {
+		t.Run("import the original UID into an empty backend", func(t *testing.T) {
+			checkUpgradeImport(t, before, made.UID, path, pool, pools[pool])
+		})
+	}
+	adoptAfterUpgrade(t, w, before.id, made.UID, path, pool, pools[pool])
+}
+
+// scaleAfterUpgrade returns the size to keep when setting the token and adopting.
+func (w walkthroughDir) scaleAfterUpgrade(addr, path, pool, uid string, nodes int) int {
+	w.t.Helper()
+	const grow = walkthroughPoolCount + " + 1"
+	w.edit("main.tf", replaceOnce(walkthroughPoolCount, grow))
+	api := getenv(w.env, provider.EnvVar("API_VERSION"))
+	if nodes == 0 && provider.EmptyPoolScaleAffected(api) {
+		c := &cliRun{t: w.t, terraform: terraformForMigration(w.t), dir: w.dir,
+			env: slices.Clone(w.env), rc: getenv(w.env, "TF_CLI_CONFIG_FILE")}
+		checkUpgradeRefusal(w.t, c, path, pool, uid)
+		w.edit("main.tf", replaceOnce(grow, walkthroughPoolCount))
+		return nodes
+	}
+	w.appliesSaved("scale", addr, "update")
+	if got, err := poolCounts(landscapeRead(w.t, path, http.StatusOK)); err != nil || got[pool] != nodes+1 {
+		w.t.Fatalf("after the scale the platform's pool %s has %d nodes, want %d: %v", pool, got[pool], nodes+1, err)
+	}
+	w.sameUID(addr, uid)
+	w.t.Logf("scaled pool %s of %s, uid %s, from %d to %d nodes", pool, addr, uid, nodes, nodes+1)
+	return nodes + 1
+}
+
+func checkUpgradeRefusal(t *testing.T, c *cliRun, path, pool, uid string) {
+	t.Helper()
+	assertEmptyPoolRefusal(t, c, path, pool)
+	read := landscapeRead(t, path, http.StatusOK)
+	var cluster struct {
+		UID string `json:"uid"`
+	}
+	if err := json.Unmarshal(read, &cluster); err != nil || cluster.UID != uid {
+		t.Fatalf("after the refusal got UID %q, want %q: %v", cluster.UID, uid, err)
+	}
+	pools, err := poolCounts(read)
+	if n, ok := pools[pool]; err != nil || !ok || n != 0 {
+		t.Fatalf("after the refusal got pools %v, want %s at zero: %v", pools, pool, err)
+	}
+	t.Logf("saved apply refused without writes, UID %s still has zero nodes in %s", uid, pool)
+}
+
+func TestUpgradeLeavesGuardedPoolEmpty(t *testing.T) {
+	const (
+		name = "upgrade-empty"
+		pool = "gpu-workers"
+		ref  = "/v1/regions/us-texas-1/compute/cluster-types/gpu-training"
+		path = "/v1/regions/us-texas-1/projects/demo/compute/clusters/" + name
+	)
+	dir := t.TempDir()
+	configureUpgradeAPI(t, landscapeFake, "v1.3.1", "test")
+	cli := upgradeCLI(t, dir)
+	api, uid := seedUpgradeCluster(t, name, ref, pool)
+	checked := serveReadOnlyUpgrade(t, api, dir, path)
+	rc := filepath.Join(dir, "terraformrc")
+	writeFile(t, rc, devOverridesRC(t, builtProvider(t)))
+	t.Setenv("TF_CLI_CONFIG_FILE", rc)
+	c := &cliRun{t: t, dir: dir, terraform: cli, rc: rc}
+	c.write(fmt.Sprintf(`
+locals {
+  workers = { node_count_min = 0 }
+}
+
+resource %q "test" {
+  id           = %q
+  cluster_type = %q
+  node_pool    = { %q = { %s } }
+}
+`, clusterType, name, ref, pool, walkthroughPoolCount))
+	addr := clusterType + ".test"
+	c.must("import", addr, name)
+	assertClusterInstance(t, c, uid, "active", false)
+	main := filepath.Join(dir, "main.tf")
+	before, err := os.ReadFile(main)
+	if err != nil {
+		t.Fatal(err)
+	}
+	w := walkthroughDir{t: t, dir: dir, env: upgradeEnv(changedWalkthrough)}
+	if got := w.scaleAfterUpgrade(addr, path, pool, uid, 0); got != 0 {
+		t.Fatalf("adoption would request %d nodes, want zero", got)
+	}
+	if !checked.Load() {
+		t.Fatal("the upgrade did not check the cluster after the saved apply")
+	}
+	assertClusterInstance(t, c, uid, "active", false)
+	if got, err := os.ReadFile(main); err != nil || !bytes.Equal(got, before) {
+		t.Fatalf("pool configuration before setting the token: %q, %v", got, err)
+	}
+}
+
+func upgradeCLI(t *testing.T, dir string) string {
+	t.Helper()
+	cli := filepath.Join(dir, "cli")
+	t.Setenv("UPGRADE_CLI", terraformForMigration(t))
+	const script = `#!/bin/sh
+set -eu
+test "$K0RDENT_API_VERSION" = v1.3.1
+case "$1" in
+plan)
+  test "$2" = -detailed-exitcode
+  test "$3" = -out=grow-empty-pool.tfplan ;;
+apply)
+  test "$2" = grow-empty-pool.tfplan
+  test -s "$2"
+  touch applying ;;
+esac
+exec "$UPGRADE_CLI" "$@"
+`
+	if err := os.WriteFile(cli, []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("TF_ACC_TERRAFORM_PATH", cli)
+	return cli
+}
+
+func seedUpgradeCluster(t *testing.T, name, ref, pool string) (*fake.Transport, string) {
+	t.Helper()
+	api, err := fake.New(fake.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	id, secret := api.ServiceAccount()
+	client, err := sdk.New(api.Endpoint(), k0rdent.WithTransport(api),
+		k0rdent.WithCredential(k0rdent.NewServiceAccountCredential(id, secret, nil)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	const region, project = "us-texas-1", "demo"
+	req := sdk.NewNamedClusterCreateRequest(name, ref)
+	req.NodePools = []sdk.ClusterNodePoolCreateRequest{{ID: pool, NodeCount: new(int64)}}
+	if _, err = client.CreateCluster(t.Context(), region, project, req); err != nil {
+		t.Fatal(err)
+	}
+	cluster, err := client.WaitForCluster(t.Context(), region, project, name, time.Millisecond)
+	if err != nil || cluster.Uid == nil {
+		t.Fatalf("waiting for the original cluster and UID: %v", err)
+	}
+	if n, ok := cluster.SettledSizes().ByID[pool]; !ok || n != 0 {
+		t.Fatalf("expected an empty %s pool, got %v", pool, cluster.NodePools)
+	}
+	t.Setenv(provider.EnvVar("CLIENT_ID"), id)
+	t.Setenv(provider.EnvVar("CLIENT_SECRET"), secret)
+	t.Setenv(provider.EnvVar("REGION"), region)
+	t.Setenv(provider.EnvVar("PROJECT"), project)
+	return api, cluster.Uid.String()
+}
+
+// Only the harness reads the cluster to check its UID and pool after the saved apply.
+func serveReadOnlyUpgrade(t *testing.T, api *fake.Transport, dir, path string) *atomic.Bool {
+	t.Helper()
+	target, err := url.Parse(api.Endpoint())
+	if err != nil {
+		t.Fatal(err)
+	}
+	proxy := httputil.ReverseProxy{Transport: api, Rewrite: func(r *httputil.ProxyRequest) {
+		r.SetURL(target)
+		r.Out.Host = target.Host
+	}}
+	var checked atomic.Bool
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.Contains(r.URL.Path, "/compute/clusters") && r.Method != http.MethodGet {
+			t.Errorf("unexpected cluster write: %s %s", r.Method, r.URL.Path)
+			http.Error(w, "cluster writes forbidden", http.StatusMethodNotAllowed)
+			return
+		}
+		if r.URL.Path == path && r.UserAgent() == apiaudit.HarnessUserAgent {
+			if _, err := os.Stat(filepath.Join(dir, "applying")); err == nil {
+				checked.Store(true)
+			}
+		}
+		proxy.ServeHTTP(w, r)
+	}))
+	t.Cleanup(server.Close)
+	t.Setenv(provider.EnvVar("ENDPOINT"), server.URL)
+	return &checked
 }
 
 // replaceOnce is an edit that replaces old with replacement, and fails unless

@@ -43,7 +43,7 @@ func (d *hardwareReleaseDriver) run(ctx context.Context, step releaseStep) error
 		command = []string{"upgrade-test-real", "UPGRADE_CLIS=" + d.binary(step.CLI),
 			"UPGRADE_REAL_CONFIRM=" + d.do["REAL_API_CONFIRM"], "UPGRADE_KEEP=1", "DIRS=", releaseUpgradeTestFlags}
 	case stepPipeline:
-		version, _, err := realapi.LandscapeAPIVersion()
+		version, _, err := realapi.LandscapeAPIVersion(ctx)
 		if err != nil {
 			return err
 		}

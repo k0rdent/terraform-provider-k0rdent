@@ -72,7 +72,7 @@ func TestCaptureLiveFixtures(t *testing.T) {
 		if mode := info.Mode().Perm(); mode != 0o600 {
 			t.Errorf("%s mode = %04o, want 0600", name, mode)
 		}
-		raw, err := os.ReadFile(path) //nolint:gosec // the test's own fixture
+		raw, err := os.ReadFile(path)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -86,7 +86,7 @@ func TestCaptureLiveFixtures(t *testing.T) {
 			t.Fatalf("%s isn't JSON: %v", name, err)
 		}
 	}
-	raw, err := os.ReadFile(filepath.Join(dir, "regions.json")) //nolint:gosec // the test's own fixture
+	raw, err := os.ReadFile(filepath.Join(dir, "regions.json"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -118,6 +118,10 @@ func TestFixtureDirRejectsLink(t *testing.T) {
 	parent := t.TempDir()
 	target := filepath.Join(parent, "target")
 	if err := os.Mkdir(target, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	// Set the starting mode explicitly because the process umask can restrict Mkdir.
+	if err := os.Chmod(target, 0o755); err != nil {
 		t.Fatal(err)
 	}
 	link := filepath.Join(parent, "fixtures")

@@ -8,6 +8,11 @@ documentation, `verify:` covers behavior against the specification, and
 How to run each test, and what a pass does and doesn't prove. Run every
 `make` from the repository root.
 
+Unit and acceptance builds use `-tags=testmatrix` to include the test recorder
+and its planned private token guard. Default builds and release builds omit
+those hooks. Use the same tag when running the root or acceptance package
+directly, for example `go test -tags=testmatrix . -count=1`.
+
 ## Test commands
 
 The target name identifies the test environment and the operation. The existing
@@ -18,19 +23,22 @@ See [CI path selection](#ci-path-selection) for how PRs select jobs.
 | --- | --- | --- | --- | --- | --- |
 | `make check` | Local and CI | Formatting, lint, provider checks and repository gates pass | Varies by local caches | No platform credential | PRs that select it, and every push and nightly run |
 | `make vulncheck-binary` | Local, CI and release | Release binaries contain no reachable known vulnerabilities | Varies by local caches | No platform credential | PRs that select it, and every push and nightly run, plus before release signing |
-| `make test-unit` | Local and CI | Unit tests pass with the race detector | 4.1 in CI | No platform credential | Every PR |
+| `make test-unit` | Local and CI | Unit tests pass with the race detector | 4.1 in CI | No platform credential | PRs that select the affected packages, and every full run |
 | `make test-fake-lifecycle` | Loopback fake API | Resource lifecycles and the testing matrix agree | 10.9 to 16.2 per CLI in CI | No platform credential | PRs that select it, and every push and nightly run |
 | `make test-fake-plan-quality` | Loopback fake API | No refresh-only changes and unknown values stay inside the budget | 1.4 to 1.6 per CLI in CI | No platform credential | PRs that select it, and every push and nightly run |
 | `make test-fake-walkthrough`, `make test-fake-walkthrough-api`, `make test-fake-configuration` | Loopback fake API | Terraform and API examples, authentication and error paths work | 1.7 for the combined CI job | No platform credential | PRs that select it, and every push and nightly run |
 | `make public-text-check` | Local and CI | Checks public text | 0.6 in CI | No platform credential | Every PR |
-| `make comment-ratchet` | Local and CI | Checks SDK Godoc coverage and reports provider and SDK comment counts | Included in build | No platform credential | PRs that select it, and every push and nightly run |
+| `make comment-ratchet` | Local and CI | Reports provider and SDK comment counts and provider comment density | Included in build | No platform credential | PRs that select it, and every push and nightly run |
+| `make sdk-godoc-check` | Local and CI | Requires SDK Godoc coverage | Included in build | No platform credential | PRs that select it, and every push and nightly run |
 | [SonarQube](#sonarqube) | CI | Open findings match the reviewed list and duplicated lines stay at or below 0.1% | 4.1 in CI | No platform credential | PRs that select it, and every push and nightly run |
+| OpenSSF Scorecard | CI | Measures repository security and blocks a release if a score falls below the baseline | Varies | GitHub read token | Pushes to main, nightly, and other full runs including release |
 | CodeQL | Standalone GitHub workflow on the public repository | CodeQL analyzes the Go source and reports code scanning findings | Varies | No platform credential | PRs targeting `main`, pushes to `main`, and weekly |
 | `make demo`, `make test-fake-drift` | Loopback fake API | The examples work and applied resources stay drift-free | Varies by CLI | No platform credential | Nightly |
 | `make test-fake-pipeline` | Loopback fake API | Retries, interruption and recovery work, including injected failures | Included in fake acceptance | No platform credential | PRs that select it, and every push and nightly run |
 | `make test-fake-upgrade` | Loopback fake API | Prior published state plans without unexpected actions | 1.1 to 1.6 per CLI in CI | No platform credential | PRs that select it, and every push and nightly run |
+| `make test-fake-cbd-recovery` | Loopback fake API | A stopped `create_before_destroy` replacement with a fixed `create_token` keeps its object | CI timing pending | No platform credential | PRs that select it, and every push and nightly run. The release runs the same cases itself |
 | `make test-kind-stack` | Local kind | The pinned API is available in mock mode | 6 on a cold stack, 1 on a warm stack | Package-read credentials to pull private images | Release candidate setup |
-| `make test-kind-release` | Local kind | API parity, empty upgrade plans and pipeline recovery | Whole-run time pending. One prior-state upgrade took 2.2 on Terraform 1.15.5 | Local stack credentials | Release candidate |
+| `make test-kind-release` | Local kind | API parity, empty upgrade plans and pipeline recovery | Whole-run time pending. One prior-state upgrade took 2.2 minutes on Terraform 1.15.5 | Local stack credentials | Release candidate |
 | `make test-hardware-release` | Confirmed landscape | Pipeline, upgrades and lifecycle across the ordered hardware tiers | Historical minimum 3,168 total | Service-account credentials and explicit host confirmation | Before release |
 
 CodeQL runs independently of the aggregate `CI` check.
@@ -75,15 +83,46 @@ scope test checks that a matching token cannot claim a resource in that project.
   `REAL_API_ORGANIZATION_ID` and `REAL_API_CAPACITY_POOLS`. Use values such
   as `provider/machine_type=3` for the pools and set
   `REAL_API_KUBE_CONTEXT` to the corresponding platform's observation context.
-  The preflight needs `curl` for the read-only capacity query.
+  The preflight needs `curl` for the read-only capacity query. The release
+  uses the project's enforced `node_count` headroom as its budget before each
+  step. Set `REAL_API_NODE_BUDGET` to lower that budget. If the project has no
+  enforced node quota, set `REAL_API_NODE_BUDGET` to the node count the project
+  owner agreed to. The minimum budget is two nodes.
+  The declared capacity pool counts must together cover each step's peak,
+  and each named pool must have its declared count free. For a walkthrough
+  that needs four nodes in one pool, use `provider/machine_type=4`.
   Set `ACC_REAL_PIPELINE_NODE_POOL` to the requested worker counts for the
   pipeline's cluster type, for example `{"workers":{"node_count":1}}` for a
   one-node minimum. The tests run serially. The release defaults are two
   hours to create and two hours to wait for a cluster to settle.
-  `make test-hardware-release` checks quota and
-  free capacity, then runs the pinned Terraform upgrade and pipeline, smokes
-  the other CLIs, and exercises their pipelines, storage and the remaining
-  landscape checks. It sweeps on success and after a failed step. The
+  `make test-hardware-release` checks quota and free capacity first. On
+  Terraform 1.15.5 it then runs these stages in order:
+
+  1. Core workflow (`pipeline-core`) exercises init, plan, apply, adoption
+     and destroy.
+  2. State upgrade (`upgrade`) uses state written by v0.1.0.
+  3. Recovery and interruption (`pipeline-recovery`) exercises runner loss,
+     retries, an interrupted update, unanswered writes and delete during create.
+  4. Scale (`pipeline-scale`) grows an empty pool to one node and scales it back to zero.
+     The worker pool named by `ACC_REAL_WORKER_POOL` must allow zero nodes.
+     The runner checks its minimum before starting the acceptance test.
+     On API v1.3.2-rc.1 and later 1.3.x builds the test requires growth without
+     an empty-pool warning. On affected APIs it checks the warning and verifies
+     that apply refuses before writing to the cluster.
+  5. Tokens and refusals (`pipeline-tokens`) checks token scope, state moves,
+     reused names and safe refusals.
+
+  The journal and receipt record each stage separately. The runner then
+  smokes the other CLIs, runs their pipelines, and checks storage and the
+  remaining landscape workflows. If the region reports zero share types,
+  `storage` waits for hardware and `rest` runs full-everything with file
+  stores off. The copied hardware inventory walkthrough uses the preflight's
+  empty catalog for that region. The upgrade omits file stores when its counted catalog
+  reports zero share types. If a Tier 3 step needs more nodes than the
+  budget, its journal row records the need and waits for hardware.
+  Failed-create adoption and replacement are proven with the seeded hosts
+  on kind and recorded in `kind.json`.
+  The runner sweeps on success and after a failed step. The
   full walkthrough needs room for its cluster and instance group together.
   Under a three-node budget, a type with one control-plane node and an
   empty worker pool for the cluster can leave two nodes for the group.
@@ -92,20 +131,89 @@ scope test checks that a matching token cannot claim a resource in that project.
   For a step on another CLI, qualify it as `smoke:tofu/1.13.11` or
   `pipeline:terraform/1.17.2`. The journal names measured Tier 3 hardware
   failures and the checks waiting to be rerun. Tiers 1 and 2 and the final
-  sweep must pass on hardware. A provider failure blocks release.
+  sweep must pass on hardware. A provider failure blocks release. An explicit
+  override entry can excuse an individual step only if the release notes name
+  it. The sweep always has to pass.
 
 To supply the release dispatcher with proof, add the two generated receipts
 under `ci/real-api/release-proof/` in a signed commit whose only parent is
 the tagged release commit. Keep that proof commit on a separate branch. Pass
 its hash as `proof_commit` to **Dispatch signed provider release**. The
 dispatcher checks the proof signature and compares the receipt trees with
-the tagged tree. It verifies the required CLI versions and steps before
+the tagged tree. Each receipt records the Go toolchain used for the provider
+builds. The dispatcher compares it with the tagged `.go-release-version`
+and verifies the required CLI versions and steps before
 building release artifacts.
+
+The dispatcher also runs the CBD recovery test itself. Nothing is signed or
+published unless its five gate cases pass. The jobs come from `main`, so the
+tag's `ci.yml` and Makefile can't change what they check. Each case replaces
+a cluster or a network that has a fixed `create_token` under
+`create_before_destroy`. The cases stop an apply after the create or
+interrupt a cluster claim. The next apply must keep the object and its UID,
+send it no DELETE, and warn that the replacement adopted it.
+
+Jobs `cbd-cases-terraform` and `cbd-cases-tofu` each install one CLI with
+`main`'s pinned installer: Terraform 1.15.5 or OpenTofu 1.13.11. Each then
+checks out the validated tag commit by SHA, runs the whole test with
+`go test`, and uploads only the log. `verify-cbd-recovery` never checks out
+the tag. It builds a checker from `main` and fetches each log by artifact ID.
+The checker refuses a log whose digest isn't the one its upload reported. It
+then needs the five cases to pass under their exact names. It refuses any
+failure, any skip, and any case Go renamed with a `#NN` suffix. The jobs can
+only read, and none of them gets a release secret. Repocheck holds all three
+jobs' shape and keeps the pins equal to the `cbd-recovery` CI jobs. Those
+jobs run `make test-fake-cbd-recovery` for earlier feedback on pull requests
+and pushes.
+
+The gate catches regressions and accidental breakage. It can't stop a hostile
+change to the tag's test code. That code runs before the upload, so it could
+print passing results or rewrite its own log. Code review guards against that,
+as it guards against deleting the test.
 
 When a Tier 3 check is waiting for hardware, rerun it after capacity returns.
 If the release needs to go ahead first, the release operator can set
 `accept_tier_3_hardware_wait` in the dispatch. The dispatcher still requires
 passing kind proof for all five CLIs on the tagged tree.
+
+To approve a partial hardware run after its sweep passes, write a JSON
+approval for the intended release. Include every failed or unrun step and
+give a public reason for each. Keep names and logins out of the entry.
+
+```json
+{
+  "release": "v0.2.0",
+  "steps": [
+    {
+      "cli": "terraform/1.15.5",
+      "step": "pipeline-scale",
+      "reason": "The lab window closed before the scale check."
+    }
+  ]
+}
+```
+
+Use the original run's configuration and proof directory. Leave `FROM` unset
+and run `make test-hardware-release RELEASE_TAG=v0.2.0 HARDWARE_OVERRIDE_FILE=/path/to/approval.json`.
+This finalizes the saved progress without rerunning tests. The signed proof
+commit records approval. The dispatcher matches it to the validated release
+tag and includes each overridden step and reason in the published release notes.
+
+## SDK verification
+
+Run `make sdk-gates TREE=HEAD` to print the checks for a candidate.
+Use a clean detached worktree for that commit. Set `BASE` to the full
+commit ID of the comparison snapshot agreed for the release. Record both
+IDs so another reviewer can repeat the comparison. The API version comes
+from `ci/real-api/api-version` in the candidate checkout.
+
+Run the same scorecard checks on the base and candidate and compare each
+reported measure. For each changed SDK behavior, run the new regression
+test on the candidate, temporarily restore the previous behavior, and
+confirm the test fails for the expected reason. Restore the fix and rerun
+the test. For a validation check, also try an invalid input and confirm
+the diagnostic identifies it. Save the commands and results with the
+scorecards. Keep the lifecycle traces unchanged.
 
 ## Set up
 
@@ -161,29 +269,263 @@ None of these prove the real API behaves like the fake.
   the signing job compares its own binaries with those hashes before publishing.
   Findings fail both modes. Security exceptions permit early adoption of a
   fixed version and don't suppress current findings.
+- `make zizmor`, which `make check` runs, builds zizmor with Cargo under your
+  user cache directory. Cargo looks for configuration in every directory
+  above its build, so the build refuses to start when that directory or any
+  directory above it is writable by its group or by other users, is owned by
+  anyone but you or root (an owner can change the mode whenever they like),
+  or has an access control list that lets anyone but you add, change or
+  delete what's in it. A `.cargo` directory in any of them, and the
+  configuration files in it, get the same checks. On macOS the lists are read
+  with `ls -lde`, and the deny entries macOS puts on home directories pass. On
+  Linux the POSIX lists are read from their extended attributes, ignoring the
+  mask. When the path goes through a symlink, the
+  directories above the link and those above its target both count, since
+  whoever can write the one that holds the link can point it somewhere else.
+  It also refuses a cache directory that's a symlink or a file, and stops
+  when there's no user cache directory at all. The error names the
+  directory and the check it failed. To build somewhere else, create a
+  directory only you can write, with parents only you or root can write, and
+  set `ZIZMOR_CACHE_DIR` to its absolute path, as in
+  `ZIZMOR_CACHE_DIR=/path/to/dir make check`. That directory and its parents
+  get the same checks. Each run's build tree goes under it, with a Cargo home
+  the runs share. A run holds a lock on its tree, so when one is killed
+  before it can clean up, the next run finds the lock free and removes the
+  tree. A tree whose lock isn't a plain file it can open stays where it is,
+  and each run prints a warning naming it so you can remove it by hand.
 
 ### CI path selection
 
 On a pull request, CI compares the target base with GitHub's merge commit.
-Each changed path can select several jobs. Ordinary docs run the docs and
-whole-tree checks. Examples and pages used by runtime tests also select the
-jobs that consume them. SDK changes run provider acceptance under all five
-CLI versions. Go files at the repository root select the provider checks and
-both unsigned release builds. Changes to formal Go files run the formal and
-Go checks.
+Ordinary documentation changes run docs and basic repository checks. Examples
+and documents used as test inputs also select the jobs that use them. Provider
+changes run provider and demo unit tests and acceptance. SDK changes also run
+the SDK unit suite. Files at the repository root that build the provider also
+select its checks and both unsigned release builds.
 
-Changes to CI, scripts, shared checks or Go module files run every job.
-Paths that match no rule and `.go` files under `internal/` outside
-`internal/tools/` that match only the generic Go rule run every job and
-enable both unsigned release builds. Elsewhere, files that match only the
-generic Go rule select the Go checks and the jobs that run on every PR.
-Pushes, manual runs and the nightly schedule also run every job, including
-both unsigned release builds. The final CI check requires every selected
-job to pass.
+Changes to workflows, shared test inputs or Go module files select every
+pull request job. Unclassified paths take the same route. Pull request jobs
+use Terraform 1.17.3, OpenTofu 1.13.11 and formal seed 55.
 
-To add an input, update the rule in `internal/tools/cipaths/main.go` and add
-a case to `TestPathGroups`. For a new job, update the classifier's job list,
-the job condition and the final CI job's dependencies in the workflow.
+Pushes to `main` and `release-v*`, the nightly schedule, manual CI dispatch
+and release dispatch run every job. Full CI runs the supported CLI matrices,
+formal seeds 55, 7 and 13, plan quality on both CLIs, the complexity limit and
+all audit checks. Code size and comment counts are reports. The final CI job
+requires every selected job to succeed. A failed or skipped selected job
+fails CI. Tests check that every pull request job and matrix entry also runs
+in full CI.
+
+Release dispatch passes the validated tag's commit SHA to the reusable CI
+workflow. The release checks use that commit. Signing and publishing wait
+for the full run and the existing release checks to succeed.
+
+To add an input, update `internal/tools/cipaths/main.go` and `TestPathGroups`.
+For a new job, update the classifier, its workflow condition and the final
+CI job's dependencies.
+
+### OpenSSF Scorecard
+
+Full CI runs Scorecard on pushes to `main` and on the nightly schedule, which
+covers each week. Scorecard measures the repository and its default branch.
+The action runs on the default branch, including during release dispatch.
+Other full runs use the same version of the Scorecard CLI because the action
+requires the default branch. CI saves the JSON result as an artifact.
+
+A release requires an overall score and each check score at least as high as
+the committed `ci/scorecard-baseline.json`. Missing results, missing checks
+and a pending baseline block the release. To record the first baseline, use
+the JSON artifact from a successful full CI run on `main`, or measure the
+repository with the matching Scorecard CLI and a read-only GitHub token.
+
+### `make zizmor`
+
+`make zizmor` audits the workflows with zizmor built from the pinned crate.
+`make zizmor-test` proves that audit can still fail. A local run reuses a
+saved build only when it meets Cargo's own freshness checks. The key
+covers the crate pin, `ci/zizmor/Cargo.lock`,
+`ci/zizmor/rust-toolchain.toml` and the build inputs below.
+
+Run `make zizmor-clean` after changing inputs Cargo doesn't track. These
+include native tools a build script runs, such as `ar` or CMake, tools the
+linker calls, SDK contents and other files a build script reads without
+declaring them. The command removes saved builds and keeps the shared
+Cargo home. If you set `ZIZMOR_CACHE_DIR` for the build, use the same
+setting for cleanup. The next `make zizmor` builds from scratch.
+
+The build refuses directories, Cargo configuration files and cache entries
+that other local users can write. It trusts your environment, including
+`PATH`, your Rust toolchain and the Cargo configuration files you own.
+When the build runs under your home directory, Cargo can still use settings
+such as `SDKROOT` in the `[env]` table of `~/.cargo/config.toml`.
+
+- The saved builds live in `zizmor-reuse` in your user cache directory. That's
+  `~/Library/Caches` on macOS and `$XDG_CACHE_HOME` or `~/.cache` on Linux.
+  It sits beside `zizmor-cargo-home`, so moving that cache directory, such as
+  with `ZIZMOR_CACHE_DIR`, moves the saved builds too.
+- The v7 reuse key hashes the name and value of every variable the build
+  keeps from your environment. It keeps `PATH`, `HOME`, the rustup home
+  and download settings, and network settings for Cargo, certificates and
+  proxies. It drops `USER`, `LOGNAME`, `LANG`, `LC_ALL`, `TERM`,
+  `CARGO_TERM_COLOR`, `RUSTFLAGS`, `RUSTC`, `CARGO_PROFILE_*` and `CC`.
+- Cargo and the version checks share the same environment. The key includes
+  the shared `CARGO_HOME` path. It records the layout of the private tree
+  so each run can use a fresh directory. Both `CARGO_TARGET_DIR` and
+  `CARGO_BUILD_BUILD_DIR` point to `target` in that tree, and `TMPDIR`
+  points to `tmp` there.
+- The key includes `cargo -V`, `rustc -vV`, rustup's `settings.toml` and
+  the resolved paths and contents of both executables. With rustup proxies,
+  it covers the proxies and the programs rustup selects in the build directory.
+- The key hashes the resolved paths and contents of configured linkers and
+  the default `cc` on `PATH`. It checks both because a linker setting can
+  apply to only one target.
+- Under the `lib` directory of `rustc --print sysroot`, the key records
+  each file's relative path, size and modification time. This covers compiler
+  libraries and the target standard library. Replacing a file while keeping
+  all three values the same won't change the key.
+- On macOS the key includes the SDK path and version from `xcrun`. Both
+  queries use Cargo's configured `SDKROOT` and keep their lookup cache
+  in the checked Cargo home. The build drops an inherited `SDKROOT`.
+- The audit skips both lookup and saving when the lock names a non-registry
+  dependency or an active Cargo `[source.*]` table sets `replace-with`,
+  `directory`, `local-registry` or `git`. Cargo builds every time so edits to
+  vendored packages take effect even when the lock still names crates.io.
+- For lock file sources that start with `registry+` or `sparse+`, Cargo builds
+  from files it extracted under `registry/src` in the shared Cargo home.
+  Before lookup, the audit checks who can write there and hashes the file
+  paths and contents for the packages in the lock. When Cargo extracts more
+  packages, the audit includes them before saving the build.
+- The reuse key includes the paths and contents of `config.toml` and `config`
+  in the Cargo home and in each `.cargo` directory from the build directory
+  up to the root. Cargo prefers `config` when both exist, but the audit checks
+  both files. The key also includes the resolved paths and contents of
+  programs the configuration names, such as compiler wrappers and target
+  linkers. A top-level `include` in any of these files stops the run
+  before it builds or reuses zizmor. Remove the include or set
+  `ZIZMOR_CACHE_DIR` to a private directory where Cargo won't read that file.
+- A saved build that another user owns, or that its group or other users can
+  write, is built again and never run.
+- When reuse is possible, two runs at once build zizmor once. The second
+  waits for the first, then reuses its build.
+- A saved build whose SHA-256 doesn't match its record is built again and
+  never run.
+- The run stops when another user could write `zizmor-reuse` or a directory
+  above it.
+- A fresh CI runner has no saved build, so each CI job still builds zizmor
+  once.
+
+### Go structure ratchet
+
+`make measure` reports long parameter lists, complex Boolean expressions and
+files with high cognitive complexity by product. It uses the Go rules and
+inclusive thresholds from [Qlty v0.677.0](ci/measure/README.md).
+`make measure-check` rejects changes in gated Qlty totals. When a total falls,
+copy that row's `total` and `per_kloc` from `measure-out/results.tsv` into
+`ci/measure/baseline.tsv` and commit the lower ceiling. Run
+`make measure-baseline` at the default revision when the measurement method
+changes.
+
+### Code-size ratchet
+
+For v0.2.0, `make weighted-crud-check`, `make code-size-ratchet`, and
+`make comment-ratchet` report their measurements in CI and in `make check`.
+The reports show the current values and their references. Exceeding a
+reference prints a warning. Errors that prevent a measurement or
+comparison fail the command. The scorecard rows are informational.
+The separate SDK Godoc check still requires full coverage.
+
+`make weighted-crud-check` uses the frozen line census to report total
+weighted CRUD and weighted CRUD per managed resource. The CI lint job
+also lists exact moves and reclassifications against the pull request base.
+It warns about moves to uncounted files and reports when reclassified
+lines would put the result over a weighted CRUD ceiling.
+
+`make code-size-ratchet` compares the three product measures with
+`ci/code-size.tsv`. The total handwritten Go lines in the provider and in
+the SDK are informational. These figures are line equivalents. The census
+counts AST operations and operands, including assignment destinations,
+bindings, and literal elements. Grouping statements and inlining a computed
+value preserve the units for those operations. Source layout, tests,
+generated source, and comments do not contribute. The command divides the
+units by a fixed scale of 54,975 units per 15,237 raw CRUD lines.
+Both revisions use this scale. JSON contains the unscaled measurements and
+`unitsPerLine`. The summary prints lines per tested attribute from
+`ci/tested-resource-attributes.tsv`.
+The provider measurement follows typed Go calls from Terraform framework
+entry points. Lifecycle methods and the existing metadata, configuration,
+action, and list entry points contribute CRUD reachability. Schema,
+validation, and plan methods have separate roots. The analysis follows
+imports within this module, including calls through the SDK. Syntax
+units inside reachable function, method, and closure bodies outside the
+SDK get the managed-resource fraction of their distinct reaching roots.
+Signatures contribute to file totals. A return contributes a control
+operation and the expressions it evaluates.
+Other lifecycle and non-CRUD roots contribute to the denominator. SSA and
+variable type analysis resolve calls. The graph follows methods exposed by
+interfaces passed to library code. It traces `errors.Is` and `errors.As`
+through their `Is`, `As`, and `Unwrap` contracts. For known standard library
+entry points that accept `any`, it follows the typed formatting and codec
+contracts on values, collection elements, and exported fields the library
+can visit. That includes values visible in local SSA flows through interface
+slots. For unresolved calls,
+class hierarchy analysis can add possible managed CRUD reach. Only
+precisely resolved paths from other roots can reduce that managed share.
+
+The source inventory covers regular Go files in this checkout outside
+hidden directories, `vendor`, `testdata`, `node_modules`, and nested Go
+modules. The declaration review also inspects test files in those inventoried
+directories. The census loads all release targets from `.goreleaser.yaml`
+with `CGO_ENABLED=0` and the configured build flags and tags. A function
+built on several targets contributes once with the union of its reaching
+roots. R4 reports provider imports from excluded paths. With `BASE`, the
+base exclusions and an unchanged or smaller set of head exclusions are
+marked `existing on base`. A newly excluded file in the head produces a
+warning. The totals omit the excluded source, including source in local
+module replacements outside the checkout. The baseline writer refuses to
+record those partial totals. Versioned dependencies and the standard
+library supply types for analysis.
+
+- **R1.** The report flags growth above the baseline or a baseline increase
+  without a matching review row in `ci/code-size-raises.tsv`.
+- **R2.** The report suggests a lower baseline when a measure falls by more
+  than half a line. Run `make code-size-write` to update the baseline.
+- **R3.** The report flags a drop in weighted CRUD alongside an increase
+  in SDK client lines.
+- **R4.** The report flags a drop alongside a lifecycle golden change. It
+  also lists declarations that move out of CRUD, lose managed CRUD share,
+  or become generated code. The comparison uses unchanged bodies and
+  overlapping four-token windows to find moves, including moves into
+  methods or function literals.
+- **R5.** The report flags removed provider or SDK tests without a matching
+  entry in `ci/tests-removed.tsv`.
+- **R6.** The probe warns if a managed resource never sends the expected
+  Create, Update or Delete request, or drops the refusal from its
+  diagnostics. A subnet or peering update can fail on the read that settles it.
+
+Run `make code-size-ratchet BASE=origin/main` to compare the working tree with
+the merge base of `HEAD` and `origin/main`. CI checks out the pull request
+head and uses the target branch SHA from the event. The summary identifies
+the merge base and shows its measurements alongside the checked-in rows.
+R1 and R2 gaps that were at least as large on the base are marked
+`existing on base`. A new or wider gap produces a warning. R1 also
+reports unreviewed growth within a stale ceiling.
+Without `BASE`, the command reports the current measures, R1 and R2
+comparisons to the checked-in rows, and excluded imports. The CI job also
+runs the R6 probe. To run the probe locally, use
+`go test -count=1 -v ./internal/provider -run '^TestManagedCRUDReportsAPICallRefusals$'`.
+
+Known review gaps remain.
+
+- A call through `reflect.Value.MethodByName` can hide a new helper from
+  both the CRUD count and R4. The report may count only the call site.
+  R4 can still detect a move when the original body survives.
+- The graph follows interface values and supported standard-library
+  contracts. It can miss callbacks through other opaque library code.
+- R4 can report a move even when a change only adds code. Common
+  four-token sequences in new Go files can match the existing CRUD body.
+- Excluded local imports are reported and their code stays outside the
+  totals.
+- R5 tracks test names. It cannot tell whether a retained test still checks
+  the same behavior or whether the `caught-by` ledger entry catches the fault.
 
 ### SonarQube
 
@@ -215,6 +557,9 @@ set. The tests for matching issues run without a SonarQube service.
 module. CI uses the same command. It reports the native total and fails on
 findings beyond these reviewed locations.
 
+- AT003 matches six existing test names. The walkthrough target selects the
+  GPU example by its exact name. The canonical testing matrix uses the other
+  five names to identify file-store coverage.
 - AT004 matches seven diagnostic or schema strings in `apierr.go`,
   `cluster_create_timeout.go`, `cluster_upgrade.go`, `provider.go`,
   `resource_instance_group.go`, and twice in `resource_project.go`. Their
@@ -258,9 +603,10 @@ matches each reviewed unused declaration by file and diagnostic.
 Real Terraform against the fake, one lifecycle per resource. Each case checks
 its resources are gone after the destroy. CI runs the same acceptance suite.
 
-`make testacc-hcl` also checks the HCL the tests write for Terraform. The first
-Terraform entry in the CI matrix uses this target. It checks authored fixtures
-after the suite runs, including configurations assembled dynamically in Go.
+`make testacc-hcl` also checks the HCL the tests write for Terraform. The
+Terraform 1.17.3 acceptance leg runs this check on pull requests and in full
+CI. It checks authored fixtures after the suite runs, including configurations
+assembled dynamically in Go.
 Terraform Plugin Testing appends its own import blocks, which the target
 identifies separately.
 
@@ -282,8 +628,8 @@ identifies separately.
 | --- | --- |
 | The cancel and power action tests, and the three that cancel a cluster with the action | OpenTofu has no actions or `apply -invoke` |
 | `TestAccQuery_GeneratesConfigThatPlansClean` | OpenTofu has no `query` command or list resources |
-| `TestAccKubeconfig_EphemeralKubeconfigInTheSameRun` | OpenTofu checks an ephemeral resource's postconditions at plan, before it opens |
-| `TestAccKubeconfig_EphemeralKubeconfigDependsOnDoesNotDeferTheOpen` | It records a Terraform behaviour that OpenTofu doesn't share |
+| `TestAccGeneratedCreate_DeletesImportedHandoff/same-state` | OpenTofu has no `state_key` for sharing state between test runs |
+| `TestAccKubeconfig_EphemeralKubeconfigDependsOnDoesNotDeferTheOpen` | It records a Terraform behavior that OpenTofu doesn't share |
 
 - `TestAccImport_TenManagedResources` for `k0rdent_file_store` expects OpenTofu's error at the
   generated-configuration step. OpenTofu 1.12 and 1.13 write a map key like
@@ -310,15 +656,18 @@ Terraform releases are coming out. Dependabot can't filter by date, so it
 holds every HashiCorp update. This policy can, so it tests no Terraform
 release from 2026-12-05 on, and still moves to an older one, such as
 1.17.3. Lifting the hold lets both this policy and `make cli-pin` take
-later releases. The
-`testacc` job's matrix in `.github/workflows/ci.yml` holds the Terraform
-versions, and the `testacc-opentofu` job's matrix the OpenTofu ones. Every
-other job runs the newest.
+later releases. Full CI runs Terraform 1.16.7, 1.17.3 and 1.15.5 in
+`testacc`, and OpenTofu 1.12.13 and 1.13.11 in `testacc-opentofu`. Pull
+requests run only the newest of each. Terraform upgrade tests use the same
+matrix as Terraform acceptance. Full CI runs recovery on Terraform 1.15.5
+and 1.17.3. Pull requests run recovery on 1.17.3. OpenTofu upgrade and
+recovery use 1.13.11 in both modes.
 
-The Terraform 1.15.5 job also reports changes to the documented managed fields
-exercised by passing SDK attribute assertions. The record contains resource
-types and top-level field names. To reproduce it locally, run
-`make testacc TESTACC_ATTRIBUTE_RECORD=1` with Terraform 1.15.5, then run
+The newest Terraform acceptance leg reports changes to the documented
+managed fields exercised by passing SDK attribute assertions. Full CI also
+checks them on Terraform 1.15.5. The record contains resource types and
+top-level field names. To reproduce it locally, run
+`make testacc TESTACC_ATTRIBUTE_RECORD=1` with Terraform 1.17.3, then run
 `go run ./internal/tools/attributeproof`. The check compares observed fields
 with `ci/tested-resource-attributes.tsv`. Review and update that file when an
 intentional schema or test change changes the set.
@@ -328,26 +677,28 @@ intentional schema or test change changes the set.
   It reads both projects' release records, and its log says when each newer
   release qualifies or which hold keeps it out. Pin each new version with
   `make cli-pin`, then move that CLI's versions in `.github/workflows/` in one
-  pull request: the matrix to the versions the check names, every other job
-  to the newest. For example, Terraform 1.17.3, released 2026-12-02,
-  qualifies on 2026-12-09 and moves the matrix from 1.17.2 to 1.17.3.
+  pull request. Update the full matrices, the pull request pins in
+  `internal/tools/cipaths/matrices.go` and the jobs that use the newest
+  version. For example, Terraform 1.17.3 qualified on 2026-12-09,
+  a week after it was released.
 - `make cli-releases-check-test` runs the policy offline against release
   records written in the test: the week's edge, a hold, the refused releases
   and the oldest supported Terraform.
-- A new minor also changes the versions in `docs/support-matrix.md` and
+- A new minor also changes the versions in `docs/guides/support-matrix.md` and
   `templates/guides/getting-started.md.tmpl`.
 - `make workflow-actions-test` holds the newest two entries to adjacent
   minors, permits one older pinned Terraform line, and refuses any additional
   version. It also requires a matrix check name that shows its version and a
   job outside the matrix to use the newest release.
 
-Every job installs its CLI with `.github/actions/install-cli`, never with
-`hashicorp/setup-terraform` or `opentofu/setup-opentofu`. Those take the
-archive on the release's own signature, and HashiCorp's signing keys were
-reported leaked on 2026-12-05, so a replaced archive could carry a valid one.
-`install-cli` checks the archive against the SHA-256 pinned in
-`ci/pinned-downloads.txt` before unpacking it, and fails unless the CLI later
-steps find on `PATH` is the one it unpacked.
+Every job installs its CLI with `make install-cli` and sets either
+`TERRAFORM_VERSION` or `TOFU_VERSION` in the step's environment. The target
+checks the archive against the SHA-256 in `ci/pinned-downloads.txt` before
+unpacking the binary and printing its version. The workflow tests check that
+CI passes the installed directory to Make and that release recovery uses the
+installed binary by absolute path.
+Terraform and OpenTofu pins use `major.minor.patch` with no leading zeroes in
+any version number.
 
 Moving a pin starts with its checksums. This writes the release's lines into
 `ci/pinned-downloads.txt`, with where they came from and when the release
@@ -476,19 +827,26 @@ release Go pin all use this format.
 A module can cover a requirement only when the entry names its exact
 module, version, and expiry and its own `go.mod` requires that version.
 Each expiry ends no later than seven days after that target was released.
-Remove targets at expiry, and keep any remaining targets in the row. A row
-with an expired target fails while any of its targets is under seven days
-old. Once every target in the row reaches its normal seven-day date, the
+Remove targets at expiry, and keep any remaining targets in the row. If the
+primary expires first, a required target can move to a row of its own with
+the same expiry, advisory, and reason. A row with an expired target fails
+while any of its targets is under seven days old. Once every target in the
+row reaches its normal seven-day date, the
 expired row stops causing a failure and only warns. The warning names the
 row and says "expired, safe to delete". The row then approves nothing, but
 the pinning-commit checks still apply, so a pin committed after the expiry
 still fails. The
 check uses the pinning commit once the normal wait has passed. If a later
 commit deletes the row after the wait, reviewers can still find the entry
-in the pinning commit even when the final diff has no row. The check
-compares the version with the pin in the target branch's merge base and
-the pinning commit's parent. Vendor holds and vulnerability scans still
-apply.
+in the pinning commit even when the final diff has no row. That commit's
+copy of the file must pass as a whole, as of that commit. A problem in any
+row means it approves nothing. The check compares the version with the pin
+in the target branch's merge base and in each parent of the pinning commit.
+A pin's own override error, such as a failing copy in its pinning commit,
+never cancels a security exception. The exception admits the pin as if no
+override existed. A problem in a row of today's file still fails the check
+on its own, with or without an exception. Vendor holds and vulnerability
+scans still apply.
 
 #### Security exceptions
 
@@ -581,7 +939,7 @@ and destroys.
 
 - The fake pins an unversioned cluster type, returns relative paths and adds
   node pools. A clean re-plan exercises these behaviors.
-- Each of those behaviours is described in
+- Each of those behaviors is described in
   `docs/design/fake-api-behavior.md`.
 
 | Command | What it does |
@@ -623,8 +981,8 @@ rule port must plan one update in place with zero unknown values.
 
 ### `make walkthrough-test` and `make walkthrough-api-test`
 
-Follow [docs/walkthrough-hardware.md](docs/walkthrough-hardware.md) and
-[docs/walkthrough-api.md](docs/walkthrough-api.md) against the fake. A page
+Follow [docs/guides/walkthrough-hardware.md](docs/guides/walkthrough-hardware.md) and
+[docs/guides/walkthrough-api.md](docs/guides/walkthrough-api.md) against the fake. A page
 that no longer matches its directories or commands fails here.
 
 - `TestAccWalkthrough_ApplyAndDestroy` sources `setup.sh` as a reader does and applies
@@ -640,7 +998,7 @@ that no longer matches its directories or commands fails here.
   a switch for every named build override. The all-on run enables every
   switch before applying explicit overrides. A run restricted to selected
   switches leaves unnamed switches off. A directory without that file needs
-  no input file. The cluster's own API server is required by `nodes/`, so
+  no input file only when no build override is requested. Any build override requires the file. The cluster's own API server is required by `nodes/`, so
   it stays out of the directory loop that applies against the fake.
 - `TestAccWalkthrough_PublicAPIRequests` runs the page's `sh` blocks in bash and zsh, in
   the page's order and with a cancel in place of step 5. curl is wrapped, and
@@ -677,23 +1035,29 @@ process on loopback with basic auth.
 | Leave a cluster that reused the old name alone | `TestAccPipeline_LeaveAReusedNameAlone` |
 | Apply a saved destroy after the name is reused, clear state and leave the replacement alone | `TestAccPipeline_SavedDestroyLeavesAReusedName` |
 | Destroy the recorded cluster when its configured version would be refused on upgrade | `TestAccPipeline_DeleteWithARefusedVersion` |
-| Skip destroy when adopt-only finds no cluster | `TestAccPipeline_SkipDestroyWhenNoClusterExists` |
+| Apply a no-op saved destroy when adopt-only finds no cluster | `TestAccPipeline_SkipDestroyWhenNoClusterExists` |
 | Adopt and destroy a cluster that is still creating | `TestAccPipeline_DeleteWhileCreating` |
 | Adopt and destroy a failed cluster, or retry with identical inputs before adopting and destroying the replacement | `TestAccPipeline_CreateFails` |
 | From empty HTTP state, run the import guide's module to adopt a failed or still-creating cluster without a platform write, then destroy the same UID through a saved plan | `TestAccPipeline_RecoverFailedClusterFromEmptyState` |
 | Move a singleton cluster to a keyed address without replacement or a platform write | `TestAccPipeline_MoveToTheKeyedAddress` |
 | Refuse a second HTTP state's create on an occupied ID and leave the first state and cluster unchanged | `TestAccPipeline_TakenIDSecondState` |
 | Set and clear ordinary tags through saved plans, preserve the create token and UID, and get an empty re-plan after each change | `TestAccPipeline_TagChangesKeepTheCreateToken` |
-| Scale an empty GPU pool through saved plans without changing the CPU pool or cluster UID. On affected API versions, require the plan warning and pre-write apply refusal. The disposable kind fixture records the separate platform probe under platform ask 22. | `TestAccPipeline_ScalesAnEmptyPoolUpAndBackToZero` |
+| Scale a GPU pool from zero to one and back through saved plans while preserving the CPU pool count and cluster UID. The fake success case sets `K0RDENT_API_VERSION=v1.3.2-rc.2`. The reserved kind fixture requires growth from API v1.3.2-rc.1 on the 1.3 line. On affected versions it requires the plan warning and pre-write apply refusal and records the separate platform failure probe. | `TestAccPipeline_ScalesAnEmptyPoolUpAndBackToZero` |
 | Finish a saved rename and scale update after runner loss without resending the accepted rename | `TestAccPipeline_KilledUpdate` |
 | Replay the same saved apply when a DELETE or PATCH did not reach the platform | `TestAccPipeline_UnansweredWrite` |
 | Set the configured token on an existing cluster, then adopt the same UID from fresh state | `TestAccPipeline_TokenToAnOlderCluster` |
-| Upgrade state written by the previous release, scale and set its create token, then adopt and destroy the same UID from a fresh HTTP backend | `TestAccPipeline_UpgradeFromPreviousRelease` |
+| Upgrade state written by the previous release, check scaling and set its create token, then move the singleton to its keyed address and destroy the same UID in the original state | `TestAccPipeline_UpgradeFromPreviousRelease` |
 
-With Terraform on Unix, `make testacc` also runs
-`TestAccInstanceGroup_RecoversAnInterruptedReplacement` against the local fake.
-It holds the replacement create until after the apply exits, then checks that
-the retry plan shows the import command and that importing keeps the new UID.
+On Unix, `make testacc` runs
+`TestAccInstanceGroup_RefusesInterruptedReplacementWithoutToken` with Terraform
+and OpenTofu against the local fake. The test holds the replacement create
+until the runner exits. OpenTofu can retain the old binding. The test checks
+the original UID if that happens and runs the next plan without editing state.
+
+With either value of `allow_replace`, the plan must propose a single create
+and show the import command. The retry must receive a 409 without updating
+or deleting the group. After explicit import, apply must preserve the new UID
+and the next plan must show no changes.
 
 - The repository check requires a named pipeline acceptance test for each
   step and a row for every pipeline acceptance test.
@@ -701,14 +1065,16 @@ the retry plan shows the import command and that importing keeps the new UID.
   [`make upgrade-test`](#make-upgrade-test) or
   [`make upgrade-test-real`](#make-upgrade-test-real).
 - The kind and hardware release runners check the indexed pipeline cases
-  against the API. Some cases need reservations. The scale case uses the
+  against the API. The empty-state recovery test runs on the fake, which
+  seeds both cluster states on demand. Some live cases need reservations. The scale case uses the
   configured worker pool and scales down when reservations are available.
   See [`make testacc-real`](#make-testacc-real) for setup.
 - The real token scope case checks that a different ID or project cannot adopt
   the cluster and that a regional cluster type mismatch fails at plan. Its
   project check needs a second authorized project in the same region.
-- The two real failed-create cases use a separate capacity blocker with the
-  same cluster type and node pools. `ACC_REAL_PIPELINE_NODE_POOL` can override
+- On kind, the two failed-create cases use a separate capacity blocker with
+  the same cluster type and node pools. `make testacc-pipeline-real` excludes
+  these cases. `ACC_REAL_PIPELINE_NODE_POOL` can override
   the catalog pool minima. `ACC_REAL_PIPELINE_FAILED_CREATE_POOL` takes a pool
   map such as `{"worker":{"node_count":8}}` and runs only adopt and destroy.
   Don't explicitly enable `ACC_REAL_PIPELINE_FAILED_CREATE_BLOCKER` with that
@@ -723,11 +1089,18 @@ under each CLI in `UPGRADE_CLIS`, `terraform tofu` by default. It needs the
 network and the release tags, so `make testacc` stays offline and leaves it
 off.
 
-- The previous release is the newest one `CHANGELOG.md` dates that both
-  registries serve. Only the newest may be missing from them, since the
+On the fake, the upgrade target also applies a display name change without
+refreshing state from v0.1.0. It checks that the GPU pool keeps its label
+and taint. The real API target omits this case because it uses the fake
+pool's metadata.
+
+- The previous release is the newest one `CHANGELOG.md` dates that the cache
+  or both registries can supply. Only the newest may be missing from them, since the
   release pull request dates it before it's published.
-- The mirror command selects the locked version and downloads the archive,
-  with three tries. Read-only `init` checks the archive hashes before any case
+- The test reuses the version and platform archive under
+  `k0rdent/upgrades` in the user cache directory (override with
+  `UPGRADE_CACHE_DIR`) only when its SHA-256 matches the checked-in lock.
+  Otherwise the mirror command downloads the archive with three tries. Read-only `init` checks the archive hashes before any case
   runs. Every case installs from that mirror, with this tree's build beside
   the checked release.
 - The cases are each resource's acceptance configuration and every
@@ -736,7 +1109,17 @@ off.
   The walkthrough runs one directory at a time, with the values a reader
   picks from `look/`, and with the commands the removed script ran: the
   previous release applies and plans, then this build runs `show -json` on
-  the old state, plans and destroys. Four of them sign in.
+  the old state, plans and destroys.
+- After an empty plan in `cluster/`, this build requests one more worker.
+  For a pool at zero on the API 1.3 line before v1.3.2-rc.1,
+  on affected v1.4.0 development builds, or with a missing or invalid API
+  version, the plan must warn and the saved apply must refuse. The 1.3 line
+  supports growth from API v1.3.2-rc.1 onward.
+  The test checks for zero cluster writes, the original UID and an empty pool
+  before reverting the change. It then sets a create token, moves the
+  cluster to its keyed address in the same state and repeats the refusal check
+  before destroy. A separate test imports a cluster and checks the same saved
+  plan and apply with Terraform against a local read-only fixture.
 - A case fails on a planned change, a changed output, a data source read
   left to apply, drift it doesn't list, and old state `show -json` under
   this build can't read: a schema version or an attribute this build
@@ -747,12 +1130,15 @@ off.
   case's state, or be in `notUpgraded` with a reason for that landscape.
 - A walkthrough case is destroyed with whichever release last installed, so
   the previous release destroys what this build can't plan.
-- `PREVIOUS=0.1.0-rc.2` upgrades from that release instead, which both
-  registries still have to serve. Accepted findings from other releases
+- `PREVIOUS=0.1.0-rc.2` selects that release from the same cache or
+  registries. Accepted findings from other releases
   aren't read, so read such a run, don't gate on it.
 - `DIRS="look cluster"` runs only those walkthrough directories, without the
   acceptance configurations, and skips the coverage check.
   `UPGRADE_KEEP=1` keeps each case's working directory and says where.
+- Every `init`, including mirror verification, gets three attempts with a
+  90-second deadline each. `UPGRADE_INIT_TIMEOUT` changes that per-attempt
+  deadline in seconds.
 - In `make upgrade-test-real`, each command that signs in waits
   `UPGRADE_PACE` seconds first.
 
@@ -813,6 +1199,9 @@ landscape:
   its project needs `organizations-admin`, which the landscape's service
   account doesn't carry, and `full/`'s `webhook` and `own_project` switches
   go off, for the same reasons the hardware check turns them off.
+  When the region reports zero share types, `full-everything` also leaves
+  `file_store` off. The run logs why and still checks coverage for every
+  other supported resource.
   `REAL_API_CLUSTER_TYPE` names the cluster type to build and
   `REAL_API_ADDRESS_POOL` the pool to take subnets from, since on a shared
   landscape the first one `look/` lists may be someone else's.
@@ -824,9 +1213,9 @@ Either way, the run says at the start which API version it meets and where
 that came from, so an upgrade result never reads as proof for another API
 version.
 
-The resource types a landscape's switches leave out are in `notUpgraded`
-for that landscape. A landscape's credential gets ten token mints a minute,
-so the run waits `UPGRADE_PACE` seconds, 7 by default, before each
+The test adds any file store exception for this run to a copy of the
+landscape's `notUpgraded` list. A landscape's credential gets ten token
+mints a minute, so the run waits `UPGRADE_PACE` seconds, 7 by default, before each
 Terraform command that signs in. A run takes hours. `UPGRADE_CLIS`,
 `PREVIOUS`, `DIRS` and `UPGRADE_KEEP` work as in `make upgrade-test`.
 
@@ -845,9 +1234,9 @@ history:
 
 ```sh
 export K0RDENT_ENDPOINT=https://api.example.com
-export K0RDENT_REGION=<region id>
-export K0RDENT_PROJECT=<project id>
-export K0RDENT_CLIENT_ID=<client id>
+export K0RDENT_REGION="<region id>"
+export K0RDENT_PROJECT="<project id>"
+export K0RDENT_CLIENT_ID="<client id>"
 printf 'client secret: ' >&2
 read -rs K0RDENT_CLIENT_SECRET && export K0RDENT_CLIENT_SECRET && echo >&2
 ```
@@ -873,7 +1262,7 @@ LIVE_CONFIRM=api.example.com make live
 
 The same steps as `make demo`, against the real API.
 
-- Always tries a destroy on the way out, after a failure or ctrl-C too.
+- Tries a destroy on the way out, after a failure or ctrl-C too. Automatic cleanup stops when recovery can't prove the original cluster UID. It names the scoped import ID and the preserved state instead of suggesting a destroy against an unverified workspace.
 - Writes a PASS, FAIL or SKIP line per step to `.live/results.txt`.
 - Waits between token requests, since they're rate limited. Raise
   `LIVE_MINT_PACE` if you still get a 429.
@@ -922,18 +1311,22 @@ It runs:
 - `fakedrift compare` on the two recordings
 - `make live` against the stack
 
-Each difference `fakedrift` finds is either fixed in the fake or listed in
-`ci/fake-drift-accepted.json` with a reason. A listed difference that no
-longer turns up fails the check too, so the list can't go stale.
+`fakedrift record` accepts only loopback Host values and requires a new output
+file for each recording. `fakedrift compare` escapes control characters in
+field names when it prints differences.
 
-An entry may name a landscape, `kind` or `hardware`: the one whose real
-recording shows the difference. Without one it applies to every landscape.
-`fakedrift compare` takes the landscape it's judging, `-landscape kind` from
-`make real-api-check` and `-landscape hardware` from
-[`make real-api-check-hardware`](#make-real-api-check-hardware), and an entry
-for another landscape is neither matched nor stale: the kind record keeps
-the kind lines current and the hardware run the hardware ones, because a
-difference one landscape's recording shows is judged only where it shows.
+Fix discrepancies in the fake or explain each exception in
+`ci/fake-drift-accepted.json`. Scope an exception to `kind` or `hardware`
+when only that environment produces the difference. An entry without a
+scope applies to both.
+
+The full kind comparison fails if it finds an unexplained difference or
+an unused exception that applies to kind. The
+[hardware comparison](#make-real-api-check-hardware) runs with `-partial`.
+It rejects unexplained differences and lists unused exceptions in
+`compare.txt`. Check those entries against the operations the run covered.
+A passing kind run cannot establish whether a hardware-only exception is
+still needed.
 
 On versions that cannot grow an empty pool, the check provisions the kind
 reservation fixture automatically. It creates the live cluster with one
@@ -975,15 +1368,15 @@ You need:
   GitHub organization. Ask a platform maintainer for the repository and for
   access to it.
 - Docker, kind, kubectl and helm, as well as what [Set up](#set-up)
-  installs. The API source's `go.work` names the Go it builds with, 1.27.4 at
-  v1.3.1-rc.4. An older Go downloads that version the first time, as Go does
-  by default.
+  installs. The API source's `go.work` at tag v1.3.2-rc.2 declares `go 1.27.4`.
+  With automatic toolchain selection, an older Go downloads that version on
+  first use.
 
 1. Check out the API's source at the version `ci/real-api/api-version` names,
    and point the setup at it:
 
    ```sh
-   export REAL_API_SOURCE=<path to the API source>
+   export REAL_API_SOURCE="<path to the API source>"
    git -C "$REAL_API_SOURCE" fetch --tags
    git -C "$REAL_API_SOURCE" checkout "$(cat ci/real-api/api-version)"
    ```
@@ -1057,7 +1450,7 @@ For a stack built another way, set the variables yourself:
 | `K0RDENT_REGION` | A region the stack serves |
 | `K0RDENT_PROJECT` | A project to build in |
 | `K0RDENT_CLIENT_ID`, `K0RDENT_CLIENT_SECRET` | A service account scoped to that project, with `compute-admin` and `credentials-admin`, so an import can check SSH keys |
-| `REAL_API_ORG_CLIENT_ID`, `REAL_API_ORG_CLIENT_SECRET` | A service account scoped to the organization, with `compute-admin`, `organizations-admin` and `iam-viewer`, for the walkthroughs, as `docs/walkthrough-hardware.md` lists them |
+| `REAL_API_ORG_CLIENT_ID`, `REAL_API_ORG_CLIENT_SECRET` | A service account scoped to the organization, with `compute-admin`, `organizations-admin` and `iam-viewer`, for the walkthroughs, as `docs/guides/walkthrough-hardware.md` lists them |
 | `REAL_API_CLUSTER_TYPE` | A cluster type in the region with a worker pool and two or more `available` versions. `make live` uses it too, and a skipped step fails the check |
 | `REAL_API_WALKTHROUGH_GAPS` | What the stack can't do that a walkthrough asks for. `subnet-cidr`: the stack answers a subnet's CIDR without allocating it from the pool, so `full/` doesn't check it. `no-file-store`: no storage service, so `full-everything` leaves `file_store` off. `no-hosts`: no server for an instance group's host, so `full-everything` leaves `instance_group` and `vpc_peering` off. A separate check uses two zero-host clusters to create one side of a peering, verify both re-plans and audit inventory after destroy. The built-in kind stack uses `subnet-cidr no-hosts`. A storage-free stack can skip file stores with `no-file-store`, which leaves the run short of the release record's managed-resource coverage floor. The record lists each gap. Default none |
 | `REAL_API_KUBE_CONTEXT` | The stack's kube context. The API version is read from its images. Default `kind-k0rdent-rc5` |
@@ -1110,11 +1503,18 @@ landscape's label, the API version and where it came from, the code hash, the
 build switches and the resources covered. A record names each run that wrote it
 and what that run covered. Runs on the same code and API merge only under an
 explicit deployment label, so a landscape run in pieces still covers it all
-together. Records under the generic `hardware` label never merge. `go run
-./internal/tools/realapi
-verify-release` prints the union. When it doesn't cover the release's code, or a
-resource kind can't run isn't in it, the release check says so plainly, such as
-`kind only, no hardware for: k0rdent_file_store`.
+together. Records under the generic `hardware` label never merge.
+`make real-api-record-kind-release-check` checks the exact source tree and
+reports any missing hardware coverage during the kind rehearsal.
+`make real-api-record-release-check` and the release workflow require hardware
+coverage for every resource kind omitted from the kind run. They fail with a
+list of the missing kinds, for example `kind only, no hardware for: k0rdent_file_store`.
+
+The release report counts hardware coverage only when the code and API version
+match the release. If the record lists steps, both the walkthroughs and the
+drift check must pass. Repeating a run ID replaces its previous coverage.
+The report uses the combined resource lists from individual runs. For older
+records without those lists, it uses the saved total.
 
 | Variable | Value |
 | --- | --- |
@@ -1174,8 +1574,8 @@ variables name instead of the fake. `ACC_REAL_CONFIRM` has to name the
 endpoint's host:
 
 ```sh
-ACC_REAL_CONFIRM=api.example.com ACC_REAL_CLUSTER_TYPE=<cluster type id> \
-  ACC_REAL_WORKER_POOL=<its worker pool> make testacc-real
+ACC_REAL_CONFIRM=api.example.com ACC_REAL_CLUSTER_TYPE="<cluster type id>" \
+  ACC_REAL_WORKER_POOL="<its worker pool>" make testacc-real
 ```
 
 | Variable | What it is |
@@ -1223,7 +1623,7 @@ Deletes every object whose id starts with `acc-`, children first, in the
 configured project and in every `acc-` project.
 
 ```sh
-SWEEP_CONFIRM=api.example.com make sweep SWEEP_REGION=<region id>
+SWEEP_CONFIRM=api.example.com make sweep SWEEP_REGION="<region id>"
 ```
 
 - Uses the provider's endpoint, project and credential variables.
@@ -1276,7 +1676,7 @@ Five rules keep the suite fast to run and easy to trust:
   negated. Two tests can run the same lines and check different things, so
   matching coverage doesn't make a test redundant.
 
-## Looks like a failure, isn't
+## Expected output that looks like a failure
 
 - **"Provider development overrides are in effect"** on every command. The
   local build is in use, as intended.
@@ -1284,8 +1684,15 @@ Five rules keep the suite fast to run and easy to trust:
   install.
 - **An empty cluster-type list in `make live-preflight`.** A pass. See
   [Seed a cluster type](#seed-a-cluster-type).
-- **`apply ... 0 worker(s)` in `make live`.** Intended. Growing an empty pool
-  needs no extra hardware.
+- **`apply ... 0 worker(s)` in `make live`.** The default worker count is
+  zero. The provider refuses to grow an empty pool on API v1.3.1. Growth
+  works from API v1.3.2-rc.1 onward on the 1.3 line. See
+  [scaling limits](docs/guides/apply-lifecycle.md).
+- **`SKIP scale` in `make live`.** With `LIVE_WORKERS=1`, the runner tries
+  to grow the pool from one worker to two. API v1.3.1 requires a bound
+  infrastructure reservation for this change. Setting the worker count
+  does not create a reservation. A skipped scale step prevents
+  `make real-api-check` from writing a passing record.
 - **An ephemeral kubeconfig failing with `not found: cluster` at plan.** Pass
   `cluster_id = <cluster>.state != null ? <cluster>.id : null` so Terraform
   waits for the cluster. `depends_on` doesn't.
@@ -1302,6 +1709,9 @@ Five rules keep the suite fast to run and easy to trust:
 | `API endpoint includes a version segment` | Drop the `/v1` |
 | `Ambiguous credentials` | Unset either the API key or the service account |
 | `make check` fails only on lint | Run `make lint-install` |
+| `make zizmor` reuses a build after a native tool, SDK file or build script input changed | Run `make zizmor-clean` with the same `ZIZMOR_CACHE_DIR` setting, then run `make zizmor` again |
+| `make zizmor` says a directory is writable by its group or other users | Fix that directory's mode, or set `ZIZMOR_CACHE_DIR` to a private directory. See [`make check`](#make-check) |
+| `make zizmor` says a directory has an access control list that lets someone write it | Remove that entry (`chmod -a` on macOS, `setfacl -x` on Linux), or set `ZIZMOR_CACHE_DIR` to a private directory |
 
 ## Reporting a result
 
