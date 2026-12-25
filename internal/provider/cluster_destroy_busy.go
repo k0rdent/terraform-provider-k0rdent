@@ -76,8 +76,8 @@ func awaitTimedOutAdvice(state string, keep bool) string {
 		"was deleted and the cluster stays in state. Run the destroy again to keep waiting, raise "+
 		"`timeouts.delete`, or set `on_destroy_busy = \"cancel\"` and apply before destroying to cancel "+
 		"the operation instead. That apply sends nothing and doesn't wait.%s To "+
-		"cancel the operation and keep the cluster, invoke the `%s` action.", state,
-		busyUntaintAdvice(keep), ResourceName(clusterCancelOperationActionSuffix))
+		"cancel the operation and keep the cluster, invoke the `%s` action, %s.", state,
+		busyUntaintAdvice(keep), ResourceName(clusterCancelOperationActionSuffix), actionsNeedTerraform)
 }
 
 func busyUntaintAdvice(keep bool) string {

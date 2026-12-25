@@ -48,4 +48,4 @@ Organization is absent from the top-level provider schema. Project requests addr
 
 Requiring scope at configure time would block discovery. Inferring credential precedence would make the actor depend on ambient configuration. Caching across provider instances would let stale reads survive a new run.
 
-Governed code: [config.go](../../internal/provider/config.go), [provider.go](../../internal/provider/provider.go), [scope.go](../../internal/provider/scope.go), and [webhook_list_memo.go](../../internal/provider/webhook_list_memo.go).
+Governed code: [config.go](../../internal/provider/config.go), [endpoint.go](../../internal/provider/endpoint.go), [provider.go](../../internal/provider/provider.go), [scope.go](../../internal/provider/scope.go), and [webhook_list_memo.go](../../internal/provider/webhook_list_memo.go).

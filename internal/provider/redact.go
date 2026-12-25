@@ -29,6 +29,7 @@ func redactProtocolDiagnostics(diagnostics []*tfprotov6.Diagnostic) {
 		if d == nil {
 			continue
 		}
+		hideSSHKeys(d)
 		d.Summary = escapeControl(k0rdent.RedactDiagnosticText(d.Summary))
 		d.Detail = escapeControl(k0rdent.RedactDiagnosticText(d.Detail))
 	}

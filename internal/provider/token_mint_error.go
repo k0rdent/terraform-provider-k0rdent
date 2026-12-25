@@ -1,8 +1,11 @@
 package provider
 
 import (
+	"context"
+	"crypto/tls"
 	"errors"
 	"fmt"
+	"net"
 	"net/http"
 	"strings"
 
@@ -20,12 +23,16 @@ func addMintError(diags *diag.Diagnostics, summary string, err error) bool {
 	if !errors.Is(err, k0rdent.ErrTokenMint) {
 		return false
 	}
-	const mintAdvice = "Check the configured endpoint and try again. If it keeps failing, report the token endpoint error to the platform team."
 	noToken := summary + noTokenCause
 	refused := summary + refusedCredentialCause
-	var apiErr *k0rdent.APIError
-	if !errors.As(err, &apiErr) {
-		diags.AddError(noToken, withoutInlineRequestID(err)+"\n\n"+mintAdvice+errorRequestIDs(err))
+	apiErr, _ := errors.AsType[*k0rdent.APIError](err)
+	if errors.Is(err, context.Canceled) {
+		diags.AddError(summary+" because the run was interrupted",
+			"The run stopped while the provider was waiting for an access token."+errorRequestIDs(err))
+		return true
+	}
+	if mintUnanswered(err) {
+		diags.AddError(noToken, withoutInlineRequestID(err)+"\n\n"+unansweredMintAdvice(err)+errorRequestIDs(err))
 		return true
 	}
 	switch apiErr.StatusCode {
@@ -52,6 +59,43 @@ func addMintError(diags *diag.Diagnostics, summary string, err error) bool {
 		diags.AddError(noToken, apiErrorDetailNext(apiErr, advice))
 	}
 	return true
+}
+
+const mintAdvice = "Check the configured endpoint and try again. If it keeps failing, report the token endpoint error to the platform team."
+
+// mintUnanswered reports a token request that got no answer. Typed clients wrap
+// that in an APIError without a status.
+func mintUnanswered(err error) bool {
+	apiErr, ok := errors.AsType[*k0rdent.APIError](err)
+	return errors.Is(err, k0rdent.ErrTokenMint) && (!ok || apiErr.StatusCode == 0)
+}
+
+// unansweredMintAdvice is the next step after a token request that got no answer,
+// or "" when the run was interrupted or there was an answer.
+func unansweredMintAdvice(err error) string {
+	if !mintUnanswered(err) || errors.Is(err, context.Canceled) {
+		return ""
+	}
+	_, untrusted := errors.AsType[*tls.CertificateVerificationError](err)
+	network, ok := errors.AsType[*net.OpError](err)
+	toProxy := ok && network.Op == "proxyconnect"
+	if refused, ok := errors.AsType[*proxyRefusal](err); ok {
+		return refused.advice()
+	}
+	switch {
+	case toProxy && untrusted:
+		return "This machine can't verify the proxy's certificate. Check the address in HTTPS_PROXY. If the " +
+			"certificate comes from a private certificate authority, add that authority to this machine's " +
+			"trusted certificates."
+	case toProxy:
+		return "The provider couldn't connect to the proxy. Check the address in HTTPS_PROXY, and that the proxy " +
+			"is running. If the endpoint doesn't need the proxy, add its host to NO_PROXY."
+	case untrusted:
+		return "This machine can't verify the endpoint's certificate. Check the host name in the configured " +
+			"endpoint. If the certificate comes from a private certificate authority, or a proxy replaces it, add " +
+			"that authority to this machine's trusted certificates."
+	}
+	return mintAdvice
 }
 
 const mintsPerMinute = 10

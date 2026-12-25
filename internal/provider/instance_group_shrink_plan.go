@@ -75,6 +75,12 @@ func (g heldGroup) planNewNamedRelease(ctx context.Context, resp *resource.Modif
 		addWaitError(&resp.Diagnostics, "Could not read the instance group to plan a named release", err)
 		return false
 	}
+	if current == nil {
+		resp.Diagnostics.AddError(fmt.Sprintf("The instance group %q is gone", held.id),
+			"State holds it, but the platform answers 404 for it, so there are no instances to release. Nothing was sent. "+
+				"Run `terraform plan` again without `-refresh=false`. Its refresh drops the row from state and plans a new instance group.")
+		return false
+	}
 	if _, shrinks := retainedPoolChanges(release.want, current.DesiredPoolSizes()); !shrinks {
 		return false
 	}

@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
+	"strings"
 	"time"
 
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent"
@@ -15,7 +17,35 @@ import (
 // Use a separate pool so closing the shared idle connections cannot abort provider requests.
 // Loopback endpoints, the only ones allowed over http, never go through a proxy.
 func NewPlatformTransport() *http.Transport {
-	return k0rdent.NewPlatformTransport(http.DefaultTransport)
+	transport := k0rdent.NewPlatformTransport(http.DefaultTransport)
+	transport.OnProxyConnectResponse = func(_ context.Context, _ *url.URL, _ *http.Request, answer *http.Response) error {
+		if answer.StatusCode == http.StatusOK {
+			return nil
+		}
+		return &proxyRefusal{status: answer.StatusCode}
+	}
+	return transport
+}
+
+// proxyRefusal is a proxy's answer in place of a connection to the endpoint.
+// net/http reports only the status text, which reads as the endpoint's own.
+type proxyRefusal struct{ status int }
+
+func (e *proxyRefusal) Error() string {
+	return strings.TrimSpace(fmt.Sprintf("the proxy answered %d %s", e.status, http.StatusText(e.status)))
+}
+
+func (e *proxyRefusal) advice() string {
+	switch {
+	case e.status == http.StatusProxyAuthRequired:
+		return "The proxy needs a user name and password, or doesn't accept the ones it got. Check them in " +
+			"HTTPS_PROXY. If the endpoint doesn't need the proxy, add its host to NO_PROXY."
+	case e.status >= http.StatusInternalServerError:
+		return "The proxy is running but couldn't reach the endpoint. Check the host name in the configured " +
+			"endpoint, and that the proxy can reach it. If the endpoint doesn't need the proxy, add its host to NO_PROXY."
+	}
+	return "The proxy is running but refused to connect to the endpoint. Check that the proxy's rules allow the " +
+		"endpoint's host. If the endpoint doesn't need the proxy, add its host to NO_PROXY."
 }
 
 func errNoBase(wrapper string) error {

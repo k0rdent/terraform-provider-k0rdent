@@ -2,7 +2,6 @@ package provider
 
 import (
 	"fmt"
-	"regexp"
 
 	"github.com/hashicorp/terraform-plugin-framework-validators/listvalidator"
 	"github.com/hashicorp/terraform-plugin-framework-validators/stringvalidator"
@@ -12,11 +11,6 @@ import (
 
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent"
 )
-
-var sshUsernamePattern = regexp.MustCompile(k0rdent.SshUserUsernamePattern)
-
-// The platform trims stored keys, so a padded key would read back changed.
-var sshKeyPattern = regexp.MustCompile(`^\S(.*\S)?$`)
 
 var (
 	sshUsernameDescription = "Linux username to provision on every host. Must match " +
@@ -44,9 +38,7 @@ func sshUserNestedObject() schema.NestedAttributeObject {
 			nameUsername: schema.StringAttribute{
 				Required:            true,
 				MarkdownDescription: sshUsernameDescription,
-				Validators: []validator.String{stringvalidator.RegexMatches(sshUsernamePattern,
-					"start with a lowercase letter or `_`. Then use up to 31 lowercase "+
-						"letters, digits, `_` or `-`")},
+				Validators:          []validator.String{sshUsername},
 			},
 			nameSSHPublicKeys: schema.ListAttribute{
 				Optional:            true,
@@ -54,17 +46,15 @@ func sshUserNestedObject() schema.NestedAttributeObject {
 				ElementType:         types.StringType,
 				MarkdownDescription: sshPublicKeysDescription,
 				Validators: []validator.List{
-					describedList{listvalidator.SizeBetween(k0rdent.SshUserSshPublicKeysMinItems, k0rdent.SshUserSshPublicKeysMaxItems),
+					describedList{sshUserList{listvalidator.SizeBetween(k0rdent.SshUserSshPublicKeysMinItems, k0rdent.SshUserSshPublicKeysMaxItems), nameSSHPublicKeys},
 						fmt.Sprintf("must hold from %d to %d keys",
 							k0rdent.SshUserSshPublicKeysMinItems, k0rdent.SshUserSshPublicKeysMaxItems)},
-					describedList{listvalidator.ValueStringsAre(
-						stringvalidator.RegexMatches(sshKeyPattern,
-							"must be one line with no whitespace at either end, so read a key from a file "+
-								"with trimspace(file(...))"),
-						stringvalidator.LengthAtMost(k0rdent.SshUserSshPublicKeysItemMaxLength),
-					), fmt.Sprintf("each key must be one line with no whitespace at either end, and at "+
-						"most %d characters long. Read one from a file with `trimspace(file(...))`",
-						k0rdent.SshUserSshPublicKeysItemMaxLength)},
+					sshUserItems{
+						described(fmt.Sprintf("each key must be one line with no whitespace at either end, and at "+
+							"most %d characters long. Read one from a file with `trimspace(file(...))`",
+							k0rdent.SshUserSshPublicKeysItemMaxLength)),
+						nameSSHPublicKeys, "key", sshPublicKeyProblem,
+					},
 				},
 			},
 			nameSSHPublicKeyRefs: schema.ListAttribute{
@@ -73,25 +63,25 @@ func sshUserNestedObject() schema.NestedAttributeObject {
 				ElementType:         types.StringType,
 				MarkdownDescription: sshCredentialsDescription,
 				Validators: []validator.List{
-					describedList{listvalidator.SizeBetween(k0rdent.SshUserSshPublicKeyCredentialsMinItems, k0rdent.SshUserSshPublicKeyCredentialsMaxItems),
+					describedList{sshUserList{listvalidator.SizeBetween(k0rdent.SshUserSshPublicKeyCredentialsMinItems, k0rdent.SshUserSshPublicKeyCredentialsMaxItems), nameSSHPublicKeyRefs},
 						fmt.Sprintf("must hold from %d to %d references",
 							k0rdent.SshUserSshPublicKeyCredentialsMinItems, k0rdent.SshUserSshPublicKeyCredentialsMaxItems)},
-					describedList{listvalidator.ValueStringsAre(stringvalidator.RegexMatches(
-						regexp.MustCompile(k0rdent.SshUserSshPublicKeyCredentialsItemPattern),
-						"must be the self-link of an ssh_public_key credential, as an import reads it")),
+					sshUserItems{
 						"each reference must be the self-link of an `ssh_public_key` credential in this " +
-							"project, as an import reads it"},
+							"project, as an import reads it",
+						nameSSHPublicKeyRefs, "reference", sshKeyReferenceProblem,
+					},
 				},
 			},
 			"sudo": schema.StringAttribute{
 				Optional:            true,
 				MarkdownDescription: sshSudoDescription,
-				Validators:          []validator.String{stringvalidator.LengthAtMost(k0rdent.SshUserSudoMaxLength)},
+				Validators:          []validator.String{sshUserString{stringvalidator.LengthAtMost(k0rdent.SshUserSudoMaxLength), "sudo"}},
 			},
 			nameDisplayName: schema.StringAttribute{
 				Optional:            true,
 				MarkdownDescription: sshDisplayNameDescription,
-				Validators:          []validator.String{stringvalidator.LengthAtMost(k0rdent.SshUserDisplayNameMaxLength)},
+				Validators:          []validator.String{sshUserString{stringvalidator.LengthAtMost(k0rdent.SshUserDisplayNameMaxLength), nameDisplayName}},
 			},
 		},
 	}
@@ -102,6 +92,7 @@ func sshPublicKeysWOAttribute() schema.MapAttribute {
 		Optional:    true,
 		WriteOnly:   true,
 		ElementType: types.ListType{ElemType: types.StringType},
+		Validators:  []validator.Map{sshWriteOnlyKeys{"each key must be a public key"}},
 		MarkdownDescription: "Public keys for the users in `ssh_access`, by username, sent on the create and never stored. " +
 			"Requires Terraform 1.11 or OpenTofu 1.11 or later. For an import that plans no changes, use " +
 			"this in place of the user's `ssh_public_keys`. The platform reports key references only. State " +
