@@ -41,7 +41,25 @@ func reimportSteps(importID, idAttribute string) string {
 		idAttribute, importID)
 }
 
+// A handoff holds the object for one write, from its ownership read to its
+// answer, so no other address of this CLI run can write to it in between.
+type handoffKey struct{}
+type handoff func(context.Context) (release func(), err error)
+
+func takeHandoff(ctx context.Context) (release func(), err error) {
+	if take, ok := ctx.Value(handoffKey{}).(handoff); ok {
+		return take(ctx)
+	}
+	return func() { /* Nothing is held. */ }, nil
+}
+
 func managedWrite[T any](ctx context.Context, send func(context.Context) (T, error)) (T, error) {
+	release, err := takeHandoff(ctx)
+	if err != nil {
+		var zero T
+		return zero, err
+	}
+	defer release()
 	if err := ownershipGate(ctx); err != nil {
 		var zero T
 		return zero, err

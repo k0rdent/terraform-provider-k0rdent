@@ -114,7 +114,9 @@ func preflightLayoutReply(path, workers string, quota int) string {
 
 func TestPublishedWalkthroughHasNoHarnessSwitches(t *testing.T) {
 	for _, path := range []string{"examples/walkthrough/full/main.tf", "examples/walkthrough/full/outputs.tf",
-		"examples/walkthrough/full/variables.tf", "docs/guides/walkthrough-hardware.md", "templates/guides/walkthrough-hardware.md.tmpl"} {
+		"examples/walkthrough/full/variables.tf",
+		"docs/guides/walkthrough-hardware-full.md", "templates/guides/walkthrough-hardware-full.md.tmpl",
+		"docs/guides/walkthrough-hardware-full-reference.md", "templates/guides/walkthrough-hardware-full-reference.md.tmpl"} {
 		body := readText(filepath.Join("../..", path))
 		if body == "" || strings.Contains(body, "pool_metadata") || strings.Contains(body, "pool_check_") {
 			t.Errorf("%s missing or exposes a pool metadata harness switch", path)

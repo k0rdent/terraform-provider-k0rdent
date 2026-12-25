@@ -43,6 +43,19 @@ func (s derivedIDScope) derive(token string) string {
 	return sdk.DeriveCreateID(s.target.project, s.target.region, s.resourceType, token)
 }
 
+// explicitID is a configured ID whose create token lets a create adopt the
+// object that already has it. Only clusters, networks and security groups do.
+type explicitID struct {
+	scope derivedIDScope
+	id    string
+}
+
+// slot qualifies the ID, because another project or resource type can use the
+// same one for a different object.
+func (e explicitID) slot() string {
+	return fmt.Sprintf("%s/%s/%s/%s", e.scope.resourceType, e.scope.target.region, e.scope.target.project, e.id)
+}
+
 type heldCreateID struct {
 	scope        derivedIDScope
 	endpoint, id string

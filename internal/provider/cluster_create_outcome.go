@@ -200,6 +200,7 @@ func (c clusterCreate) transferClaimedReceipt(ctx context.Context, h heldCluster
 			return stateString(got.State) == failedState && c.claim(h).confirmInputs(ctx, got, &v.diagnostics)
 		}
 		ctx = context.WithValue(ctx, transferKey{}, &observed.transferSent)
+		ctx = withHandoff(ctx, c.r.meta, derivedIDScope{h.target, clusterResourceSuffix}, h.id)
 		h.rotateClusterReceipt(ctx, observed.adoptedReceipt, rotation, verify, &v.diagnostics)
 		if !v.diagnostics.HasError() {
 			recordClusterOwnership(ctx, &resp.State, resp.Private, rotation.Receipt, &v.diagnostics)

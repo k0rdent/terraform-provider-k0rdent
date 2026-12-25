@@ -172,6 +172,7 @@ func TestDocsChangesRunTheTestsThatReadThem(t *testing.T) {
 	}
 	reads := docsReads(t, repo)
 	for _, known := range []docsRead{
+		{"internal/repocheck", "TestWorkerPoolGuideMatchesApply", "docs/guides/worker-pool-metadata.md"},
 		{"internal/acceptance", "TestEveryUnimportableSurfaceIsNamed", "docs/guides/import.md"},
 		{"internal/acceptance", "TestReplacementRulesNameEveryDocumentedAttribute", "docs/resources"},
 		{"internal/acceptance", "TestAccWalkthrough_PublicAPIRequests", "docs/guides/walkthrough-api.md"},

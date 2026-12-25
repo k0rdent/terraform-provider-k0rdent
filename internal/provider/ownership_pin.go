@@ -83,6 +83,12 @@ func (p *objectPin) importTarget() string {
 	return strings.Replace(format, "<id>", cmp.Or(p.id, "<id>"), 1)
 }
 
+// claimable reports whether another address could have claimed the object. A
+// claim needs the object's create token, so one that never had a token has
+// only this owner, and its delete needs no shared store. State from earlier
+// releases doesn't say whether there was one, so it counts as claimable.
+func (p *objectPin) claimable() bool { return p.learnToken || p.proof != tagProof{} }
+
 func (p *objectPin) match(w wireOwner) error {
 	switch {
 	case p.id == "" || p.uid == "":

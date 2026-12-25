@@ -391,7 +391,8 @@ func (p *aiProvider) DataSources(_ context.Context) []func() datasource.DataSour
 
 func newMeta(s Settings, userAgent string) (*Meta, error) {
 	mismatch := &regionMismatchTransport{}
-	client, err := k0rdent.New(s.Endpoint,
+	endpoint := canonicalEndpoint(s.Endpoint)
+	client, err := k0rdent.New(endpoint,
 		k0rdent.WithCredential(s.Credential.build()),
 		// Keep rate limiting outside request logging so each retry is logged.
 		k0rdent.WithTransport(mismatch),
@@ -407,7 +408,7 @@ func newMeta(s Settings, userAgent string) (*Meta, error) {
 	mismatch.next = retry
 	meta := &Meta{
 		Client:                 client,
-		Endpoint:               s.Endpoint,
+		Endpoint:               endpoint,
 		apiVersion:             s.apiVersion,
 		Region:                 s.Region,
 		Project:                s.Project,

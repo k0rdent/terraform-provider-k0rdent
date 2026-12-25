@@ -125,6 +125,7 @@ func (u *clusterUpdate) finishReceiptRotation(ctx context.Context, model *cluste
 		return
 	}
 	held, _ := ownershipReceiptKey.get(ctx, u.resp.Private)
+	ctx = withHandoff(ctx, u.r.meta, derivedIDScope{u.h.target, clusterResourceSuffix}, u.h.id)
 	u.h.rotateClusterReceipt(ctx, held, rotation, nil, ds)
 	if ds.HasError() {
 		return

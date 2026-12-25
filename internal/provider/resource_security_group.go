@@ -102,6 +102,7 @@ func (r *securityGroupResource) createScoped(ctx context.Context, target cluster
 	}
 	finish.ownership = func(got securityGroupModel) (string, string) { return got.createToken, got.receipt }
 	finish.adoptReceipt = func(ctx context.Context, made createdAs, receipt string, ds *diag.Diagnostics) {
+		ctx = withHandoff(ctx, r.meta, derivedIDScope{target, securityGroupResourceSuffix}, made.id)
 		read := claimedSecurityGroup(r.meta, target, made, key)
 		tag := ownershipReceiptTag[securitygroup.Group, any]{tags: func(g *securitygroup.Group) *map[string]any { return presentMap(g.Tags) }, value: any(receipt)}
 		tag.rotate(ctx, securityGroupKind, read,
