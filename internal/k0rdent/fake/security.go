@@ -34,6 +34,7 @@ type fakeSecurityGroup struct {
 	ownerID     string // the owning VPC's uid, beside ownerKind
 	state       string
 	reads       int
+	render      fabricRender
 }
 
 func (s *state) listSecurityGroups(w http.ResponseWriter, r *http.Request) {
@@ -136,6 +137,7 @@ func (s *state) updateSecurityGroup(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	g.state, g.reads = "updating", 0
+	g.render.begin(g.id)
 	writeJSON(w, http.StatusOK, securityGroupJSON(o, g))
 }
 

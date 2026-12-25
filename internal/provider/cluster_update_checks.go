@@ -2,6 +2,7 @@ package provider
 
 import (
 	"context"
+	"errors"
 	"fmt"
 
 	"github.com/hashicorp/terraform-plugin-framework/diag"
@@ -9,6 +10,7 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/types"
 
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent"
+	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent/cluster"
 )
 
 func (u *clusterUpdate) admitChange(ctx context.Context, private privateState) bool {
@@ -125,4 +127,39 @@ func (u *clusterUpdate) checkRecoveryEdit(ctx context.Context) bool {
 
 func keptCountDrifted(before, count, live int64) bool {
 	return before == count && live != count
+}
+
+// confirmGroupsRepair compares the live cluster with the failed one the plan
+// read, before any group list goes out.
+func (u *clusterUpdate) confirmGroupsRepair() bool {
+	if u.claim != nil || u.prior.State.ValueString() != failedState || !u.resendGroups && !u.changesSecurityGroups() {
+		return true
+	}
+	diags, live := &u.resp.Diagnostics, u.observed.SecurityGroups
+	active := u.confirmation.state == k0rdent.ClusterStateActive
+	switch {
+	case active && live.Equal(u.groupsToSend()):
+		u.resendGroups = false // Somebody else repaired it with the same list.
+	case !live.Equal(u.prior.SecurityGroups):
+		addStaleRepair(diags, nameCluster, u.h.id)
+		return false
+	case active:
+		u.resendGroups = false
+	case u.confirmation.state == k0rdent.ClusterStateFailed && !u.confirmation.failedIn(u.groupsExecution):
+		u.addUnknownFailure()
+		return false
+	}
+	return true
+}
+
+// allowGroupsWrite is the write permit's share of confirmGroupsRepair.
+func (u *clusterUpdate) allowGroupsWrite(ctx context.Context, got cluster.Observation, now clusterNow) (bool, error) {
+	if ctx.Value(clusterGroupsPatchKey{}) != true || u.claim != nil || u.prior.State.ValueString() != failedState {
+		return false, nil
+	}
+	held, diags := types.ListValueFrom(ctx, types.StringType, got.SecurityGroups)
+	if diags.HasError() || !held.Equal(u.observed.SecurityGroups) {
+		return false, errors.New("something else changed the cluster's security groups. Nothing was sent. Plan again")
+	}
+	return now.failedIn(u.groupsExecution), nil
 }

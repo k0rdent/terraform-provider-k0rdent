@@ -46,26 +46,35 @@ func (u *clusterUpdate) writeMetadata(ctx context.Context, md metadataFields) bo
 	confirmedUnclaimed := !u.unconfirmed && u.claim == nil
 	u.metadataOnly = confirmedUnclaimed && !u.retag && u.claimReceipt == "" && onlyProviderSettingsChanged(u.plan, u.prior)
 	ctx = context.WithValue(ctx, clusterMetadataPatchKey{}, md)
+	if u.retag {
+		u.resp.Diagnostics.Append(nextTokenKey.set(ctx, u.resp.Private, receiptDigest(u.token))...)
+	}
 	updated, sent := u.patch(ctx, "update the cluster", "metadata update", k0rdent.ClusterUpdateRequest{
 		DisplayName: md.DisplayName,
 		Description: md.Description,
 		Tags:        md.Tags,
 	})
 	if sent {
-		if p := watchedPin(ctx); p != nil {
-			if u.claim != nil {
-				p.proof.Receipt = receiptDigest(u.claimReceipt)
-			}
-			if u.retag {
-				p.proof.Token = receiptDigest(u.token)
-			}
-		}
+		u.pinSentTags(watchedPin(ctx))
 	}
 	u.metadataOnly = u.metadataOnly && updated != nil
 	u.leftFailed = u.state.State.ValueString() == string(k0rdent.ClusterStateFailed) &&
 		updated != nil && updated.State != nil &&
 		*updated.State == k0rdent.ClusterStateFailed
 	return sent
+}
+
+// pinSentTags makes later checks expect the ownership tags this update sent.
+func (u *clusterUpdate) pinSentTags(p *objectPin) {
+	if p == nil {
+		return
+	}
+	if u.claim != nil {
+		p.proof.Receipt = receiptDigest(u.claimReceipt)
+	}
+	if u.retag {
+		p.proof.Token = receiptDigest(u.token)
+	}
 }
 
 func (u *clusterUpdate) metadataTags(ctx context.Context, tags *map[string]string) (*map[string]string, bool) {
@@ -110,6 +119,9 @@ func (u *clusterUpdate) tagsToRetag(ctx context.Context, tags *map[string]string
 // changesSecurityGroups compares the plan with the state it was made from as
 // well as the live list, so a list that moved after the plan isn't sent back.
 func (u *clusterUpdate) changesSecurityGroups() bool {
+	if u.resendGroups {
+		return true
+	}
 	if u.hasSavedPlanBase() && u.plan.SecurityGroups.Equal(u.prior.SecurityGroups) {
 		return false
 	}
@@ -125,18 +137,24 @@ func (u *clusterUpdate) writeSecurityGroups(ctx context.Context) bool {
 		return false
 	}
 	u.queued = true
-	groups, diags := optionalStringList(ctx, u.plan.SecurityGroups)
+	groups, diags := optionalStringList(ctx, u.groupsToSend())
 	if u.resp.Diagnostics.Append(diags...); u.resp.Diagnostics.HasError() {
 		return false
 	}
-	if _, sent := u.patch(ctx, "change the cluster's security groups", "security group update",
+	before, heldBefore := u.confirmation, u.observed.SecurityGroups
+	patchCtx := context.WithValue(ctx, clusterGroupsPatchKey{}, true)
+	if _, sent := u.patch(patchCtx, "change the cluster's security groups", "security group update",
 		k0rdent.ClusterUpdateRequest{SecurityGroups: groups}); !sent {
+		u.recordUnansweredGroups(ctx, before, heldBefore)
 		return false
 	}
 	if err := u.r.waitForCluster(ctx, u.h, "the cluster to apply its security groups", u.afterWrites(u.updateReader("security group poll"))); err != nil {
 		addClusterWaitError(&u.resp.Diagnostics, "The cluster did not settle after its security groups changed",
 			changeKeepsRunning, err)
+		return false
 	}
+	u.resendGroups = false
+	u.resp.Diagnostics.Append(clusterGroupsExecutionKey.clear(ctx, u.resp.Private)...)
 	return !u.resp.Diagnostics.HasError()
 }
 
@@ -150,6 +168,11 @@ func (u *clusterUpdate) patch(ctx context.Context, what apiCall, sent string, bo
 		return nil, false
 	}
 	noteSent(ctx, sent)
+	if execution := snapshotOfCluster(*updated).execution; ctx.Value(clusterGroupsPatchKey{}) == true && execution != "" {
+		// Recorded before the wait, so a stopped apply still leaves it.
+		u.groupsExecution = execution
+		u.resp.Diagnostics.Append(clusterGroupsExecutionKey.set(ctx, u.resp.Private, execution)...)
+	}
 	if statusOf(httpResp) == http.StatusAccepted {
 		return nil, true
 	}

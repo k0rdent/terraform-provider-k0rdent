@@ -311,8 +311,9 @@ replacement can delete it or take it over.
 
 Replacing a tainted object is refused too if its row has a
 `create_token_digest`. State from an earlier version has none until the first
-refresh. Before that, a tainted replacement deletes the object without checking
-its token.
+refresh. That refresh records whatever token the object holds at the time. If another
+deployment wrote its token to a tainted object before then, a replacement can
+still delete that object, so check who owns it first.
 
 First check that no other deployment manages the object. If one does, leave the
 object alone and remove it from this state with `terraform state rm <address>`.

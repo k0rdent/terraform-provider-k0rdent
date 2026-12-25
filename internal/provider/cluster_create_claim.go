@@ -168,7 +168,11 @@ func (u *clusterUpdate) allowUpdateWrite(ctx context.Context, got cluster.Observ
 	// A synchronous metadata PATCH can run alongside a resize.
 	// The identity and ownership checks still apply.
 	concurrent := u.metadataOnly && string(now.state) == updatingState
-	if !concurrent && string(now.state) != settledState && !u.keptFailure(now) {
+	repairs, err := u.allowGroupsWrite(ctx, got, now)
+	if err != nil {
+		return err
+	}
+	if !concurrent && !repairs && string(now.state) != settledState && !u.keptFailure(now) {
 		return errors.New("the cluster has not settled. No further change was sent")
 	}
 	if err := u.checkWriteBase(ctx, got); err != nil {

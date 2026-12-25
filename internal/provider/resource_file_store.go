@@ -103,7 +103,10 @@ func (r *fileStoreResource) createScoped(ctx context.Context, target clusterTarg
 }
 
 func (r *fileStoreResource) Read(ctx context.Context, req resource.ReadRequest, resp *resource.ReadResponse) {
-	r.ops().Read(ctx, req, resp)
+	state, kept := r.ops().Read(ctx, req, resp)
+	if kept {
+		resp.Diagnostics.Append(recordStoppedChange(ctx, resp.Private, state)...)
+	}
 }
 
 type fileStoreOps = scopedOps[fileStoreModel, filestore.FileStore]
@@ -114,6 +117,7 @@ func (r *fileStoreResource) ops() fileStoreOps {
 		reader: func(t clusterTarget, at fileStoreModel) stateRead[filestore.FileStore] {
 			return r.reader(t, at.ID.ValueString())
 		},
+		takesUpdate: filestore.FileStore.ChangeStopped,
 		read: func(ctx context.Context, t clusterTarget, at, prior fileStoreModel) (fileStoreModel, bool, diag.Diagnostics) {
 			return r.read(ctx, t, at.ID.ValueString(), prior)
 		},
@@ -142,6 +146,7 @@ func (r *fileStoreResource) read(ctx context.Context, target clusterTarget, id s
 func projectFileStore(ctx context.Context, got filestore.FileStore, prior fileStoreModel) (fileStoreModel, diag.Diagnostics) {
 	out, diags := fileStoreState(ctx, got, prior)
 	out.settlement = observedSettlement(fileStoreStates, got)
+	out.undelivered = got.Undelivered()
 	out.UID = uidValue(got.Uid)
 	return out, diags
 }
@@ -204,9 +209,14 @@ var fileStoreStates = stateKind[filestore.FileStore]{
 }
 
 func fileStoreApplied(fs filestore.FileStore) (bool, error) {
-	if fs.LastChangeFailed() {
-		return false, fmt.Errorf("a change to the file store failed, and the store stays active%s",
-			stateDetail(fs.StateMessage, stateString(fs.StateReason)))
+	if fs.ChangeStopped() {
+		if fs.LastChangeFailed() {
+			return false, fmt.Errorf("a change to the file store failed, and the store stays active%s",
+				stateDetail(fs.StateMessage, stateString(fs.StateReason)))
+		}
+		if !fs.ConsumersSettled() {
+			return false, fmt.Errorf("a change to the file store's consumers failed, and the store stays active%s", unsettledGrants(fs))
+		}
 	}
 	return fs.ConsumersSettled(), nil
 }
@@ -352,15 +362,9 @@ func grantableIPv4(ref string) bool {
 }
 
 func settledStore(got filestore.FileStore) error {
-	// An expansion failure can keep reconciling true permanently. Only
-	// detach may proceed after that terminal result on an active store.
-	if stateString(got.State) == settledState && got.LastChangeFailed() {
-		got.Reconciling = nil
-		if got.ConsumersSettled() {
-			return nil
-		}
-	}
-	if observedSettlement(fileStoreStates, got).outcome != settled {
+	// A failed change can keep reconciling true for good, and the detach's own
+	// PATCH is what starts the unfinished work again.
+	if !got.ChangeStopped() && observedSettlement(fileStoreStates, got).outcome != settled {
 		return errors.New("the file store has not settled. Wait before detaching consumers")
 	}
 	return nil

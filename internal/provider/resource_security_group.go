@@ -2,6 +2,7 @@ package provider
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"strings"
@@ -148,9 +149,17 @@ func (r *securityGroupResource) Delete(ctx context.Context, req resource.DeleteR
 func (r *securityGroupResource) ops() scopedOps[securityGroupModel, securitygroup.Group] {
 	return scopedOps[securityGroupModel, securitygroup.Group]{
 		derivedDeletes: true,
-		stateTags:      func(m securityGroupModel) (string, string) { return m.createToken, m.receipt },
-		objectReceipt:  func(g securitygroup.Group) string { return ownershipReceipt(presentMap(g.Tags)) },
-		meta:           r.meta, states: securityGroupStates, provisioning: securityGroupApply,
+		// UpdateSecurityGroup takes `active` and `failed`.
+		takesUpdate: func(g securitygroup.Group) bool { return stateString(g.State) == failedState },
+		staleRepair: func(prior securityGroupModel, g securitygroup.Group) error {
+			if got, _ := r.projectSecurityGroup(&g, prior); !rulesRequest(got).Equal(rulesRequest(prior)) {
+				return errStaleRules
+			}
+			return nil
+		},
+		stateTags:     func(m securityGroupModel) (string, string) { return m.createToken, m.receipt },
+		objectReceipt: func(g securitygroup.Group) string { return ownershipReceipt(presentMap(g.Tags)) },
+		meta:          r.meta, states: securityGroupStates, provisioning: securityGroupApply,
 		ownedBy: nameOwnerKind, ownedValue: string(k0rdent.SecurityGroupOwnerKindVpc),
 		reader: func(t clusterTarget, at securityGroupModel) stateRead[securitygroup.Group] {
 			return securityGroupReader(r.meta, t, at.ID.ValueString())
@@ -163,6 +172,8 @@ func (r *securityGroupResource) ops() scopedOps[securityGroupModel, securitygrou
 		},
 	}
 }
+
+var errStaleRules = errors.New("something else changed the rules after the plan. Nothing was sent. Plan again")
 
 func (r *securityGroupResource) nameTheHolders(ctx context.Context, target clusterTarget, id string, diags *diag.Diagnostics) {
 	got, err := r.meta.networkScope().Client.ListSecurityGroupAttachments(ctx, target.region, target.project, id)
@@ -215,7 +226,12 @@ func (r *securityGroupResource) Update(ctx context.Context, req resource.UpdateR
 	ctx, target, id := update.ctx, update.target, update.prior.ID.ValueString()
 	// An omitted `rules` keeps the platform's rules, so it's always sent.
 	rules := rulesRequest(update.plan)
-	if update.changed || !rules.Equal(rulesRequest(update.prior)) {
+	repairing := update.observed.State.ValueString() == failedState
+	if update.prior.State.ValueString() == failedState && !rulesRequest(update.observed).Equal(rulesRequest(update.prior)) {
+		addStaleRepair(&resp.Diagnostics, securityGroupKind, id)
+		return
+	}
+	if update.changed || repairing || !rules.Equal(rulesRequest(update.prior)) {
 		change := securityGroupUpdate{metadata: update.metadata, rules: rules, read: securityGroupReader(r.meta, target, id)}
 		if !change.prepareTags(ctx, update.prior, req.Private, &resp.Diagnostics) {
 			return

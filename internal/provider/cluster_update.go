@@ -48,6 +48,9 @@ func (r *clusterResource) prepareUpdate(ctx context.Context, req *resource.Updat
 	if intent.keeps(plan.ClusterType.ValueString(), state.ClusterTypeResolved.ValueString()) {
 		u.plan.ClusterType = state.ClusterTypeResolved
 	}
+	u.groupsExecution, _ = clusterGroupsExecutionKey.get(ctx, req.Private)
+	u.resendGroups = repairsGroups(ctx, req.Private, state.State, plan.OnFailed)
+	u.mixed = u.mixed || u.resendGroups
 	u.forgetUnconfigured(ctx)
 	if !u.planTokenTag(ctx) {
 		return u, ctx
@@ -84,7 +87,7 @@ func (u *clusterUpdate) preflight(ctx context.Context) bool {
 	if u.state.State.ValueString() == creatingState && !u.unconfirmed && !u.retag && !u.mixed {
 		return true
 	}
-	if metadataMayChange || !onlyProviderSettingsChanged(u.plan, u.state) || u.unconfirmed || u.retag {
+	if metadataMayChange || u.resendGroups || !onlyProviderSettingsChanged(u.plan, u.state) || u.unconfirmed || u.retag {
 		if !u.readConfirmed(ctx, true) {
 			if u.unconfirmed {
 				u.resp.Diagnostics.AddError("Could not finish waiting for the cluster's create", "The confirmation read failed. Plan again with the same configuration after checking ownership.")
@@ -267,6 +270,7 @@ func (u *clusterUpdate) readback(ctx context.Context) {
 		return
 	}
 	pinCreate(ctx, resp.Private, next.uid, next.createToken, next.ownershipReceipt, &resp.Diagnostics)
+	resp.Diagnostics.Append(nextTokenKey.clear(ctx, resp.Private)...)
 	u.record.observeTag(next.uid, next.createToken)
 	resp.Diagnostics.Append(resp.State.Set(ctx, &next)...)
 	if !resp.Diagnostics.HasError() {

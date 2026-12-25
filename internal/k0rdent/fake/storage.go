@@ -25,6 +25,11 @@ const consumerUngrantableMarker = "fake-ungrantable"
 
 const expansionFailsMarker = "fake-expansion-fails"
 
+// The two markers below fail one change and let the next accepted update repair it.
+const expansionFailsOnceMarker = "fake-expansion-fails-once"
+
+const revokeFailsOnceMarker = "fake-revoke-fails-once"
+
 const updateSettlingMarker = "fake-update-settling"
 
 func storageError(w http.ResponseWriter, status int, reason, message string) {
@@ -130,6 +135,8 @@ type fakeConsumerStatus struct {
 	reads       int
 	narrowed    bool
 	networkType string
+	refused     bool // the backend will refuse this revocation
+	stopped     bool // it did, and the entry stays `deleting` until the next update
 }
 
 type fakeFileStore struct {
@@ -143,6 +150,7 @@ type fakeFileStore struct {
 	statuses       []*fakeConsumerStatus // a superset of consumers, keyed by ref
 	createStatuses []*fakeConsumerStatus
 	operation      *fakeOperation
+	changing       bool // operation is a change to the active store, not its create
 	rev            int
 	seq            int // creation order, for the newest-first list
 	createdAt      time.Time
@@ -153,6 +161,9 @@ type fakeFileStore struct {
 	expanding    bool
 	expandReads  int
 	expandFailed bool
+	delivered    int64 // the capacity of the last expansion that landed
+
+	failedOnce bool // a once-only failure marker was spent
 
 	refusedBusy     bool
 	refusedSettling bool
@@ -173,8 +184,50 @@ func advanceFileStore(_ *objects, fs *fakeFileStore) (bool, error) {
 	return false, nil
 }
 
+// beginChange starts the operation of a change to an active store, whether an
+// update or the platform's own repair of a grant asked for it.
+func (fs *fakeFileStore) beginChange() {
+	if fs.operation != nil && fs.operation.status == "running" {
+		return
+	}
+	fs.createStatuses = nil
+	fs.changing = true
+	fs.operation = &fakeOperation{executionID: newUUID(), status: "running", startedAt: time.Now().UTC().Format(time.RFC3339Nano)}
+}
+
+// finishChange settles that operation. The settle moves the etag.
+func (fs *fakeFileStore) finishChange() {
+	if !fs.changing || fs.state != "active" || fs.expanding || fs.applying() {
+		return
+	}
+	fs.changing = false
+	fs.rev++
+	fs.operation.completedAt = time.Now().UTC().Format(time.RFC3339Nano)
+	fs.operation.status = "succeeded"
+	if fs.stopped() {
+		fs.operation.status = "failed"
+	}
+}
+
+// stopped reports a failed change that only another update starts again.
+func (fs *fakeFileStore) stopped() bool {
+	return fs.expandFailed || slices.ContainsFunc(fs.statuses, func(cs *fakeConsumerStatus) bool { return cs.stopped })
+}
+
+// resume starts everything a failed change left undone, as any accepted update does.
+func (fs *fakeFileStore) resume() {
+	if fs.expandFailed {
+		fs.expanding, fs.expandReads, fs.expandFailed = true, 0, false
+	}
+	for _, cs := range fs.statuses {
+		if cs.stopped {
+			cs.stopped, cs.reads = false, 0
+		}
+	}
+}
+
 func (fs *fakeFileStore) finishCreate() {
-	if fs.operation == nil || fs.operation.status != "running" || fs.state == "creating" ||
+	if fs.changing || fs.operation == nil || fs.operation.status != "running" || fs.state == "creating" ||
 		(fs.state == "active" && applyingStatuses(fs.createStatuses)) {
 		return
 	}
@@ -198,7 +251,7 @@ func (fs *fakeFileStore) etag() string { return fmt.Sprintf("rev-%d", fs.rev) }
 
 // Still true on a failed store, as the schema says. A drifted consumer doesn't hold it.
 func (fs *fakeFileStore) reconciling() bool {
-	if fs.state != "active" || fs.expanding || fs.expandFailed {
+	if fs.state != "active" || fs.expanding || fs.stopped() {
 		return true
 	}
 	return fs.applying()
@@ -210,7 +263,7 @@ func (fs *fakeFileStore) applying() bool {
 
 func applyingStatuses(statuses []*fakeConsumerStatus) bool {
 	for _, cs := range statuses {
-		if cs.state == "creating" || cs.state == "deleting" {
+		if cs.state == "creating" || cs.state == "deleting" && !cs.stopped {
 			return true
 		}
 	}
@@ -318,7 +371,7 @@ func (s *state) createFileStore(w http.ResponseWriter, r *http.Request) {
 		consumers: consumers, statuses: statuses, createStatuses: cloneConsumerStatuses(statuses),
 		operation: &fakeOperation{executionID: newUUID(), status: "running", startedAt: now.Format(time.RFC3339Nano)},
 		rev:       1, seq: s.seq, createdAt: now, updatedAt: now,
-		state: "creating",
+		state: "creating", delivered: body.CapacityGiB,
 	}
 	fileStoreKind.put(o, "", id, fs)
 
@@ -344,15 +397,34 @@ func (s *state) fileStoreAbsoluteLinkHarness(w http.ResponseWriter, r *http.Requ
 func observeFileStore(o *objects, fs *fakeFileStore) {
 	fs.statuses = advanceStatuses(fs.statuses)
 	fs.createStatuses = advanceStatuses(fs.createStatuses)
-	o.sweepGroupGrants(fs)
+	if o.sweepGroupGrants(fs) {
+		fs.beginChange()
+	}
 	fs.finishCreate()
+	if fs.expanding {
+		// An expansion asked for during the create's own operation outlives it.
+		fs.beginChange()
+	}
 	if fs.expanding {
 		fs.expandReads++
 		if fs.expandReads > settleAfter+2 {
 			fs.expanding = false
-			fs.expandFailed = nameCarries(fs.displayName, expansionFailsMarker)
+			fs.expandFailed = fs.capacityGiB > fs.delivered && fs.failsExpansion()
+			if !fs.expandFailed {
+				fs.delivered = fs.capacityGiB
+			}
 		}
 	}
+	fs.finishChange()
+}
+
+func (fs *fakeFileStore) failsExpansion() bool {
+	if !nameCarries(fs.displayName, expansionFailsOnceMarker) {
+		return nameCarries(fs.displayName, expansionFailsMarker)
+	}
+	fails := !fs.failedOnce
+	fs.failedOnce = true
+	return fails
 }
 
 type fileStorePatch struct {
@@ -399,12 +471,17 @@ func (s *state) updateFileStore(w http.ResponseWriter, r *http.Request) {
 
 	fs.displayName = patchString(fs.displayName, body.DisplayName)
 	fs.description = patchString(fs.description, body.Description)
+	fs.resume()
 	if body.CapacityGiB != nil {
 		fs.applyCapacity(*body.CapacityGiB)
 	}
 	if body.Consumers != nil {
 		fs.consumers = consumers
 		fs.statuses = mergeConsumerStatuses(fs.statuses, statuses)
+		fs.refuseRevocationOnce()
+	}
+	if fs.expanding || fs.applying() {
+		fs.beginChange()
 	}
 	fs.rev++
 	fs.updatedAt = time.Now().UTC()
@@ -440,6 +517,17 @@ func (fs *fakeFileStore) admitPatch(w http.ResponseWriter, body fileStorePatch) 
 	return true
 }
 
+func (fs *fakeFileStore) refuseRevocationOnce() {
+	if fs.failedOnce || !nameCarries(fs.displayName, revokeFailsOnceMarker) {
+		return
+	}
+	for _, cs := range fs.statuses {
+		if cs.state == "deleting" {
+			cs.refused, fs.failedOnce = true, true
+		}
+	}
+}
+
 func (fs *fakeFileStore) applyCapacity(capacity int64) {
 	if capacity > fs.capacityGiB {
 		fs.expanding, fs.expandReads, fs.expandFailed = true, 0, false
@@ -448,7 +536,8 @@ func (fs *fakeFileStore) applyCapacity(capacity int64) {
 }
 
 func (s *state) checkFileStoreExpansion(w http.ResponseWriter, fs *fakeFileStore, capacity int64) bool {
-	if capacity < fs.capacityGiB {
+	reverts := fs.expandFailed && capacity >= fs.delivered
+	if capacity < fs.capacityGiB && !reverts {
 		storageError(w, http.StatusConflict, "CONFLICT_IMMUTABLE",
 			fmt.Sprintf("capacity is expand-only: %d is below the store's current %d", capacity, fs.capacityGiB))
 		return false
@@ -524,7 +613,7 @@ func (s *state) deleteFileStore(w http.ResponseWriter, r *http.Request) {
 				len(fs.consumers)))
 		return
 	}
-	// Not reconciling(): a failed expansion keeps that true and isn't being applied.
+	// Not reconciling(): a failed change keeps that true and isn't being applied.
 	if fs.state == "active" && (fs.expanding || fs.applying()) {
 		storageError(w, http.StatusConflict, "CONFLICT_IN_USE",
 			"a change to the store is still being applied; wait until reconciling is false and retry")
@@ -713,10 +802,12 @@ func groupNetworkRefusal(network fakeConsumerNetwork) string {
 	}
 }
 
-func (o *objects) sweepGroupGrants(fs *fakeFileStore) {
+// sweepGroupGrants reports whether it started a repair.
+func (o *objects) sweepGroupGrants(fs *fakeFileStore) bool {
 	if fs.state != "active" {
-		return
+		return false
 	}
+	repairing := false
 	for _, cs := range fs.statuses {
 		group, ok := o.groups[at{id: cs.ref}]
 		if !ok || cs.state != "active" || cs.narrowed {
@@ -724,7 +815,9 @@ func (o *objects) sweepGroupGrants(fs *fakeFileStore) {
 		}
 		observation := observeGroupMembers(o.instancesOf(group), cs.networkType)
 		cs.updateMembership(observation)
+		repairing = repairing || cs.state == "creating"
 	}
+	return repairing
 }
 
 func (cs *fakeConsumerStatus) updateMembership(observation groupMembers) {
@@ -806,6 +899,11 @@ func advanceStatuses(statuses []*fakeConsumerStatus) []*fakeConsumerStatus {
 	for _, cs := range statuses {
 		cs.reads++
 		if cs.reads > settleAfter+2 {
+			if cs.state == "deleting" && (cs.refused || cs.stopped) {
+				cs.refused, cs.stopped = false, true
+				kept = append(kept, cs)
+				continue
+			}
 			if cs.state == "deleting" {
 				continue
 			}
@@ -934,6 +1032,11 @@ func (fs *fakeFileStore) consumerStatus() []fileStoreConsumerState {
 			entry.StateReason = cs.reason
 			entry.StateMessage = "(ref: fake-execution-1)"
 			entry.StatusReason = strings.ToLower(cs.reason) + " (ref: fake-execution-1)"
+		}
+		if cs.stopped {
+			entry.StateReason = "STORAGE_ERROR"
+			entry.StateMessage = "(ref: fake-execution-2)"
+			entry.StatusReason = "storage_error (ref: fake-execution-2)"
 		}
 		statuses = append(statuses, entry)
 	}
