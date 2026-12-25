@@ -3,6 +3,7 @@ package provider
 import (
 	"cmp"
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"time"
@@ -275,6 +276,9 @@ func (o scopedOps[M, B]) receiptCheck(identity deleteIdentity, target clusterTar
 			return errMissingHeldUID(o.importIDFormat(target), "id")
 		}
 		changed, err := receiptSuperseded(held, receiptDigest(o.objectReceipt(current)))
+		if errors.Is(err, errMissingCreateReceipt) {
+			return (&objectPin{target: target, id: identity.id, importID: o.importIDFormat(target)}).missingReceipt()
+		}
 		if !changed {
 			return err
 		}

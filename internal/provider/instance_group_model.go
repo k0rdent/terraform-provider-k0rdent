@@ -77,7 +77,7 @@ const waitForGroupSettlement = "the instance group to settle"
 const groupSettlementFailed = "The instance group did not settle after the change"
 
 func (m instanceGroupModel) scoped() scopedFields {
-	return scopedFields{m.Region, m.Project, m.ID.ValueString(), cmp.Or(m.uid, m.UID.ValueString()), m.State, m.Timeouts, m.settlement, ""}
+	return scopedFields{m.Region, m.Project, m.ID.ValueString(), cmp.Or(m.uid, m.UID.ValueString()), m.State, m.Timeouts, m.settlement, "", ""}
 }
 
 type instanceGroupReadMode uint8

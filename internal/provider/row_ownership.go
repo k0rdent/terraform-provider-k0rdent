@@ -11,7 +11,24 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/types"
 )
 
-const receiptDigestAttribute = "create_receipt_digest"
+const (
+	receiptDigestAttribute = "create_receipt_digest"
+	tokenDigestAttribute   = "create_token_digest"
+)
+
+// recordTokenDigest copies the token digest from private data into the row. An
+// object known to have no token gets the digest of an empty one. Null means
+// nothing was recorded, so a delete binds the token it reads, as v0.1.0 rows do.
+func recordTokenDigest(ctx context.Context, private privateState, state *tfsdk.State, diags *diag.Diagnostics) {
+	if state.Raw.IsNull() || state.Schema.GetAttributes()[tokenDigestAttribute] == nil {
+		return
+	}
+	proof, recorded := tagsKey.get(ctx, private)
+	if !recorded {
+		return
+	}
+	diags.Append(state.SetAttribute(ctx, path.Root(tokenDigestAttribute), cmp.Or(proof.Token, tokenDigest("")))...)
+}
 
 // Terraform plans the replacement of a tainted object with no prior private
 // data, so Delete gets the attributes alone. recordOwnership copies what
@@ -24,6 +41,7 @@ func recordOwnership(ctx context.Context, private privateState, state *tfsdk.Sta
 	if uid := heldUID(ctx, private); uid != "" && attributes["uid"] != nil {
 		diags.Append(state.SetAttribute(ctx, path.Root("uid"), uid)...)
 	}
+	recordTokenDigest(ctx, private, state, diags)
 	if attributes[receiptDigestAttribute] == nil {
 		return
 	}
@@ -34,8 +52,10 @@ func recordOwnership(ctx context.Context, private privateState, state *tfsdk.Sta
 	}
 }
 
-// A failed update leaves the prior row as it was.
+// A failed update leaves the prior row as it was. The state it did record can
+// still have lost the token digest, which private data keeps.
 func recordUpdatedOwnership(ctx context.Context, resp *resource.UpdateResponse) {
+	recordTokenDigest(ctx, resp.Private, &resp.State, &resp.Diagnostics)
 	if !resp.Diagnostics.HasError() {
 		recordOwnership(ctx, resp.Private, &resp.State, &resp.Diagnostics)
 	}

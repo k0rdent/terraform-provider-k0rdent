@@ -37,6 +37,9 @@ type scopedFields struct {
 	settlement      createSettlement
 	// receiptDigest is empty for a kind with no tag to carry a receipt.
 	receiptDigest string
+	// tokenDigest is empty for a kind with no create token tag, and for a
+	// row that never recorded one.
+	tokenDigest string
 }
 
 // Keep the wire verdict with the projected model. A later GET can have a

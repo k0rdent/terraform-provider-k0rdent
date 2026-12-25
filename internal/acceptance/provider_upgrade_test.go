@@ -2,6 +2,7 @@ package acceptance
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"fmt"
 	"maps"
@@ -379,6 +380,9 @@ func TestUpgradeUIDDrift(t *testing.T) {
 		{name: "reports a lost UID", typ: networkType, previous: "0.1.0", before: map[string]any{"uid": "old"}, after: map[string]any{}, want: []string{"uid"}},
 		{name: "reports another attribute", typ: networkType, previous: "0.1.0", before: map[string]any{"mtu": 1500}, after: map[string]any{"mtu": 9000, "uid": "live"}, want: []string{"mtu"}},
 		{name: "reports another release", typ: networkType, previous: "0.2.0", before: map[string]any{}, after: map[string]any{"uid": "live"}, want: []string{"uid"}},
+		{name: "allows a first token digest", typ: networkType, previous: "0.1.0", before: map[string]any{}, after: map[string]any{tokenDigestAttr: strings.Repeat("a", 64)}},
+		{name: "reports a changed token digest", typ: networkType, previous: "0.1.0", before: map[string]any{tokenDigestAttr: "old"}, after: map[string]any{tokenDigestAttr: strings.Repeat("a", 64)}, want: []string{tokenDigestAttr}},
+		{name: "reports a token digest of another kind", typ: subnetType, previous: "0.1.0", before: map[string]any{}, after: map[string]any{tokenDigestAttr: strings.Repeat("a", 64)}, want: []string{tokenDigestAttr}},
 		{name: "reports another type", typ: clusterType, previous: "0.1.0", before: map[string]any{}, after: map[string]any{"uid": "live"}, want: []string{"uid"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -463,7 +467,7 @@ func driftOf(p *tfjson.Plan, baseline map[string][]string, previous string) map[
 			if reflect.DeepEqual(before[k], after[k]) {
 				continue
 			}
-			if k == "uid" && fillsUID(rc.Type, before, after, previous) {
+			if k == "uid" && fillsUID(rc.Type, before, after, previous) || k == tokenDigestAttr && fillsTokenDigest(rc.Type, before, after, previous) {
 				continue
 			}
 			if rc.Type == clusterType && k == "node_pool" && before != nil && after != nil {
@@ -625,4 +629,12 @@ func TestUpgradeFindingsMatchWhatTheCaseAccepts(t *testing.T) {
 	if _, err := acceptedFor([]accepted{{from: "0.1.0", finding: findingPlan}}, "0.1.0", false); err == nil {
 		t.Error("an entry without a reason passed")
 	}
+}
+
+// fillsTokenDigest reports the first refresh of a v0.1.0 row recording the
+// digest of the create token it finds.
+func fillsTokenDigest(typ string, before, after map[string]any, previous string) bool {
+	added := []string{clusterType, networkType, securityGroupType}
+	digest, ok := after[tokenDigestAttr].(string)
+	return ok && len(digest) == sha256.Size*2 && previous == "0.1.0" && slices.Contains(added, typ) && before != nil && before[tokenDigestAttr] == nil
 }

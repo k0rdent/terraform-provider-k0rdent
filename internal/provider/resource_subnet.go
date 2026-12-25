@@ -332,7 +332,7 @@ func (r *subnetResource) ops() scopedOps[subnetModel, network.Subnet] {
 }
 
 func (m subnetModel) scoped() scopedFields {
-	return scopedFields{m.Region, m.Project, m.ID.ValueString(), m.UID.ValueString(), m.State, m.Timeouts, m.settlement, ""}
+	return scopedFields{m.Region, m.Project, m.ID.ValueString(), m.UID.ValueString(), m.State, m.Timeouts, m.settlement, "", ""}
 }
 
 func (r *subnetResource) read(ctx context.Context, target clusterTarget, networkID, id string, prior subnetModel) (subnetModel, bool, diag.Diagnostics) {
