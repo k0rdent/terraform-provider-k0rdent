@@ -63,12 +63,16 @@ proves each refusal still fires. CI runs it.
    refuses a new major until the dispatch sets `allow_major`, counting only
    releases this workflow published. A tag that was never released doesn't
    count.
-4. A required reviewer approves. Only then does the signing job get the key,
-   check out that commit and build.
-5. The job checks the five archives carry the tag's version, that
+4. Jobs with no secrets run full CI on that commit, build the unsigned
+   archives, scan and check the binaries, and run the recovery cases.
+5. Once they all pass, a required reviewer approves. Only then does the
+   signing job get the key. It doesn't build. It downloads the checked files,
+   refuses them if their digest changed, and signs `SHA256SUMS` and the SBOMs.
+6. The job checks the five archives carry the tag's version, that
    `SHA256SUMS` covers exactly those archives, their SBOMs and the registry
    manifest, and that its signature verifies. Then it uploads them as a workflow
-   artifact.
+   artifact and to a draft GitHub release, compares the draft's digests with
+   the checked files, and publishes the release.
 
 ## Check the key
 
@@ -135,11 +139,11 @@ standard library and local packages only. The other release checks use
 third-party Go modules, so jobs running those checks need those module
 sources available when they build the tool.
 
-While the release job holds the imported secret key, it checks the key with
-`gpg` and runs `make release`. That target installs and runs the pinned
-goreleaser, which runs the pinned syft and calls `gpg` to sign the checksums
-and SBOMs. The job then removes the passphrase, stops `gpg-agent` and removes
-the secret keyring. No artifact validation runs beside the secret key.
+The unsigned build job runs the pinned goreleaser and syft, with no secret.
+While the signing job holds the imported secret key, it runs only `gpg`, to
+check the key and to sign the checksums and SBOMs. The job then removes the
+passphrase, stops `gpg-agent` and removes the secret keyring. No build or
+artifact validation runs beside the secret key.
 After cleanup, the artifact validator imports `docs/signing-key.asc` into a
 separate public-only keyring and verifies the signatures there.
 
