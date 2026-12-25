@@ -65,6 +65,15 @@ func lockCreateFile(file *os.File) error {
 	return lockCreateFileEx(file, windows.LOCKFILE_EXCLUSIVE_LOCK)
 }
 
+// tryLockCreateFile takes the exclusive lock only if it's free.
+func tryLockCreateFile(file *os.File) (bool, error) {
+	err := lockCreateFileEx(file, windows.LOCKFILE_EXCLUSIVE_LOCK|windows.LOCKFILE_FAIL_IMMEDIATELY)
+	if errors.Is(err, windows.ERROR_LOCK_VIOLATION) {
+		return false, nil
+	}
+	return err == nil, err
+}
+
 // createFileLocked reports whether another handle holds the exclusive lock.
 // Without LOCKFILE_EXCLUSIVE_LOCK, LockFileEx takes a shared lock, which lets
 // any number of checks pass at once.

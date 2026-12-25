@@ -134,7 +134,9 @@ func TestADestroyForgetsAPlatformOwnedObject(t *testing.T) {
 	}
 }
 
-func TestLegacyGeneratedNetworkDeleteDoesNotOpenReservations(t *testing.T) {
+// The lock a delete takes is best effort, so a store that can't open never
+// blocks a destroy.
+func TestLegacyGeneratedNetworkDeleteNeedsNoReservationStore(t *testing.T) {
 	const id = "tf-0123456789abcdef"
 	var deleted atomic.Bool
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
@@ -150,9 +152,7 @@ func TestLegacyGeneratedNetworkDeleteDoesNotOpenReservations(t *testing.T) {
 		}
 	}))
 	t.Cleanup(server.Close)
-	opens := 0
 	cli := newForCLI("test", func() (*createrun.Run, error) {
-		opens++
 		return nil, errors.New("reservation store unavailable")
 	})
 	meta := testClusterMeta(t, server.URL, time.Minute)
@@ -160,7 +160,7 @@ func TestLegacyGeneratedNetworkDeleteDoesNotOpenReservations(t *testing.T) {
 	state := testNetworkState(t, id)
 	resp := resource.DeleteResponse{State: state}
 	withMeta(&networkResource{}, meta).Delete(t.Context(), heldDelete(t, state, identityHeld), &resp)
-	if resp.Diagnostics.HasError() || !deleted.Load() || opens != 0 {
-		t.Fatalf("legacy destroy: DELETE=%v, opens=%d, diagnostics=%v", deleted.Load(), opens, resp.Diagnostics)
+	if resp.Diagnostics.HasError() || !deleted.Load() {
+		t.Fatalf("legacy destroy: DELETE=%v, diagnostics=%v", deleted.Load(), resp.Diagnostics)
 	}
 }

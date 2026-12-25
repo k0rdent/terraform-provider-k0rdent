@@ -145,6 +145,9 @@ func (r *clusterResource) Delete(ctx context.Context, req resource.DeleteRequest
 	digest := cmp.Or(receiptDigest(receipt), state.CreateReceiptDigest.ValueString())
 	p := clusterPin(ctx, req.Private, h, state)
 	ctx = clusterDeleteContext(ctx, h, p, record)
+	if p.claimable() {
+		ctx = withHandoff(ctx, r.meta, derivedIDScope{target, clusterResourceSuffix}, h.id)
+	}
 	d := &clusterDelete{r: r, h: h, onBusy: destroyBusyOf(state.OnDestroyBusy), keep: record.recoversUnattended(state.OnCreateTimeout),
 		mark: record, digest: digest, diags: &resp.Diagnostics}
 	d.destroy(ctx)

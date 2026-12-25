@@ -12,19 +12,6 @@ import (
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/createrun"
 )
 
-// explicitID is a configured ID whose create token lets a create adopt the
-// object that already has it. Only clusters, networks and security groups do.
-type explicitID struct {
-	scope derivedIDScope
-	id    string
-}
-
-// slot qualifies the ID, because another project or resource type can use the
-// same one for a different object.
-func (e explicitID) slot() string {
-	return fmt.Sprintf("%s/%s/%s/%s", e.scope.resourceType, e.scope.target.region, e.scope.target.project, e.id)
-}
-
 func explicitIDIn(ctx context.Context, meta *Meta, resourceType string, get func(context.Context, path.Path, any) diag.Diagnostics) (explicitID, bool) {
 	var id, region, project types.String
 	if get(ctx, path.Root("id"), &id).HasError() || get(ctx, path.Root(nameRegion), &region).HasError() ||
