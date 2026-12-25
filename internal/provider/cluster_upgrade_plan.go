@@ -51,7 +51,7 @@ func (r *clusterResource) planVersionChange(ctx context.Context, req resource.Mo
 	if change == refRefused {
 		var onFailed types.String
 		resp.Diagnostics.Append(resp.Plan.GetAttribute(ctx, path.Root(onFailedAttribute), &onFailed)...)
-		waits := waitsOnFailed(onFailed, lastFailed(ctx, req.Private))
+		waits := advisesKeep(ctx, req.Private, onFailed)
 		resp.Diagnostics.AddAttributeWarning(attr, versionRefusal, redactDiagnosticText(refusal+refusedAtApply(bound, waits)))
 		return
 	}

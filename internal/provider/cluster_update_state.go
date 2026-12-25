@@ -36,6 +36,8 @@ type clusterUpdate struct {
 
 	metadataChanged, queued, leftFailed bool
 	metadataOnly                        bool
+	resendGroups                        bool // The last group change failed, and the plan sends the list again.
+	groupsExecution                     string
 	claim                               *clusterCreateObservation
 
 	// poolMetadata is the labels and taints this update planned to write,

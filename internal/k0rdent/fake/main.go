@@ -373,6 +373,7 @@ type cluster struct {
 	tags           map[string]string
 	tagsSent       bool // whether the create or update carried a `tags` key at all
 	securityGroups []string
+	render         fabricRender
 	pools          map[string]int
 	targets        map[string]int // in-flight scale targets
 	state          string
@@ -1579,7 +1580,9 @@ func (s *state) getCluster(w http.ResponseWriter, r *http.Request) {
 	body := s.clusterBody(region, c, true)
 	if r.URL.Query().Get("includeStages") == "true" && c.op != nil {
 		op := c.op.json()
-		op["progress"], op["stages"] = c.op.progress()
+		if len(c.op.stages) > 0 {
+			op["progress"], op["stages"] = c.op.progress()
+		}
 		body["operation"] = op
 	}
 	writeJSON(w, http.StatusOK, body)
@@ -1710,7 +1713,9 @@ func (s *state) patchClusterGroups(w http.ResponseWriter, region string, o *obje
 		return
 	}
 	c.securityGroups = groups
-	c.beginUpdate("applying security groups", "rendering-network-bundles")
+	c.render.begin(groups...)
+	// The platform maps no stages for a group change.
+	c.beginUpdate("applying security groups")
 	writeJSON(w, http.StatusAccepted, s.clusterBody(region, c, false))
 }
 
@@ -1982,6 +1987,11 @@ func (o *objects) settleClusterRead(c *cluster) error {
 		return c.settleScale(o)
 	case c.state == "updating" && c.metadataTargets != nil:
 		return c.settlePoolMetadata(o)
+	case c.state == "updating" && c.render.failing:
+		c.render.failing, c.render.failed = false, true
+		c.state = "failed"
+		c.stateReason, c.stateMessage = "INTERNAL", "the security group render did not land"
+		return c.finish("failed")
 	case c.state == "creating" || c.state == "updating":
 		return c.complete(o)
 	}

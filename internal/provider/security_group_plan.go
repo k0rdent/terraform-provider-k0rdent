@@ -9,6 +9,7 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/diag"
 	"github.com/hashicorp/terraform-plugin-framework/path"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
+	"github.com/hashicorp/terraform-plugin-framework/tfsdk"
 	"github.com/hashicorp/terraform-plugin-framework/types"
 
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent"
@@ -166,5 +167,9 @@ func (r *securityGroupResource) ModifyPlan(ctx context.Context, req resource.Mod
 		keep, _ = resumeTagFields(ctx, req, resp)
 	}
 	planResume(ctx, req, resp, keep...)
+	if _, platform := platformOwner(ctx, nameOwnerKind, owned, req.State); !platform {
+		id, _ := knownPlanString(ctx, tfsdk.Plan(req.State), "id")
+		planRepair(ctx, req, resp, securityGroupKind, id, keep...)
+	}
 	planSettledState(ctx, securityGroupStates.settle, req, resp)
 }

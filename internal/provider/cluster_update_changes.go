@@ -15,6 +15,14 @@ func (u *clusterUpdate) writeChanges(ctx context.Context) bool {
 	}
 	u.metadataChanged = metadataChanged || u.retag || u.claimReceipt != ""
 
+	if !u.confirmGroupsRepair() {
+		return false
+	}
+	// The platform takes a group change on a failed cluster, and applying it
+	// brings the cluster back. Every other write here needs it active.
+	if u.state.State.ValueString() == failedState && u.changesSecurityGroups() && (!u.writeSecurityGroups(ctx) || !u.confirm(ctx)) {
+		return false
+	}
 	if !u.writeMetadata(ctx, md) {
 		return false
 	}

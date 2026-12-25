@@ -54,7 +54,7 @@ func (r *fileStoreResource) Schema(ctx context.Context, _ resource.SchemaRequest
 			nameCapacityGiB: schema.Int64Attribute{
 				Required: true,
 				MarkdownDescription: "Declared capacity in binary gibibytes. **Expand-only**: Raise the capacity to grow the store. " +
-					"The plan refuses a decrease. To release capacity, create a smaller store and migrate the data.\n" +
+					"The plan refuses a decrease, except back to the size before an expansion that failed. To release capacity, create a smaller store and migrate the data.\n" +
 					"\n**Not enforced as a quota.** The storage behind this API does not currently cap consumption " +
 					"at this figure, so it is a declaration for planning and accounting.",
 				Validators: []validator.Int64{int64validator.Between(

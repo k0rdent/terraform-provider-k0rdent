@@ -63,8 +63,19 @@ doesn't manage a subnet's tags.
   grant settles `failed` with `GROUP_NO_LONGER_GRANTABLE`.
 - A file store display name carrying `fake-expansion-fails` fails the next
   expansion while the store stays `active`, which the contract says a waiter
-  must treat as terminal. `fake-update-settling` refuses the first update
+  must treat as terminal. Any later update starts the expansion again.
+  `fake-expansion-fails-once` lets that second attempt succeed.
+  `fake-revoke-fails-once` does the same for the first consumer taken off:
+  the entry stays `deleting` with a reason, `reconciling` stays true and the
+  store carries no reason of its own. `fake-update-settling` refuses the first update
   with `CONFLICT_IN_USE` and takes the same update sent again.
+
+- A security group id carrying `fake-render-fails-once`
+  (`render_failures.go`) fails the first render of a change to that group,
+  and the first one that binds it to a VPC or a cluster. The object settles
+  `failed` with the change committed, and takes the next write.
+- The platform's own repair of a grant, like any change it settles, moves the
+  file store's etag when it settles.
 
 ## Cancel
 
@@ -149,7 +160,9 @@ requests wait concurrently and a benchmark charges for extra requests.
 
 - Every 409 and 422 carries its reason under `details[].reason`, not at the
   top level (`storageError`).
-- Capacity is expand-only. A lower value is a 409 `CONFLICT_IMMUTABLE`,
+- Capacity is expand-only, except back to the last size that landed after an
+  expansion that failed. A lower value is a 409 `CONFLICT_IMMUTABLE`. API
+  v1.3.2 is looser and takes any size its measured usage allows,
   although the backend doesn't enforce capacity as a quota. A raise shows in
   `capacityGiB` at once while the backing storage catches up.
 - An update is checked in this order: `shareType` present (409

@@ -60,6 +60,13 @@ func waitsOnFailed(onFailed types.String, f failedRead) bool {
 	return onFailed.ValueString() != failedKept && f.waits()
 }
 
+// advisesKeep reports whether `on_failed = "keep"` helps. It would turn the
+// repair of a failed group change off.
+func advisesKeep(ctx context.Context, private privateState, onFailed types.String) bool {
+	_, groups := clusterGroupsExecutionKey.get(ctx, private)
+	return !groups && waitsOnFailed(onFailed, lastFailed(ctx, private))
+}
+
 func planClusterWait(ctx context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse, state string) {
 	keep, _ := resumeTagFields(ctx, req, resp, nameDisplayName, nameDescription, "tags")
 	planWaitOn(ctx, req, resp, state, keep...)
@@ -102,6 +109,9 @@ func (r *clusterResource) planClusterRecovery(ctx context.Context, req resource.
 	resp.Diagnostics.Append(req.State.GetAttribute(ctx, path.Root("id"), &id)...)
 	resp.Diagnostics.Append(resp.Plan.GetAttribute(ctx, path.Root(onFailedAttribute), &onFailed)...)
 	if resp.Diagnostics.HasError() {
+		return
+	}
+	if r.planGroupsRepair(ctx, req, resp, id.ValueString(), onFailed) {
 		return
 	}
 	failure := lastFailed(ctx, req.Private)
@@ -218,4 +228,32 @@ func clusterWaitsOutFailed(on bool) func(context.Context, string, privateState) 
 	return func(ctx context.Context, was string, private privateState) bool {
 		return was == failedState && lastFailed(ctx, private).waits()
 	}
+}
+
+// repairsGroups reports a failed cluster whose groups the plan sends again.
+// `on_failed = "keep"` plans no recovery, and a cancelled change stays cancelled.
+func repairsGroups(ctx context.Context, private privateState, state, onFailed types.String) bool {
+	execution, _ := clusterGroupsExecutionKey.get(ctx, private)
+	return execution != "" && state.ValueString() == failedState && onFailed.ValueString() != failedKept && lastFailed(ctx, private).waits()
+}
+
+func (r *clusterResource) planGroupsRepair(ctx context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse, id string, onFailed types.String) bool {
+	if execution, _ := clusterGroupsExecutionKey.get(ctx, req.Private); execution == "" || onFailed.ValueString() == failedKept {
+		return false
+	}
+	var configured, held types.List
+	resp.Diagnostics.Append(req.Config.GetAttribute(ctx, path.Root(nameSecurityGroups), &configured)...)
+	resp.Diagnostics.Append(req.State.GetAttribute(ctx, path.Root(nameSecurityGroups), &held)...)
+	if resp.Diagnostics.HasError() {
+		return true
+	}
+	if !lastFailed(ctx, req.Private).waits() {
+		if configured.IsNull() || configured.Equal(held) {
+			warnGroupsCancelled(&resp.Diagnostics, id)
+		}
+		return true
+	}
+	warnGroupsRepair(&resp.Diagnostics, id, held, configured)
+	planClusterWait(ctx, req, resp, failedState)
+	return true
 }
