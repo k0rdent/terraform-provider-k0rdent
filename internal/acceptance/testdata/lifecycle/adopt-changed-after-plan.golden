@@ -53,6 +53,7 @@ state:
     cluster_type_resolved = "/v1/regions/us-texas-1/compute/cluster-types/gpu-training/versions/<uid-1>"
     create_receipt_digest = null
     create_token = null
+    create_token_digest = "<digest-1>"
     description = null
     display_name = "acceptance"
     id = "lc-adopt-changed"
@@ -104,7 +105,20 @@ requests:
 output:
   Plan: 0 to add, 0 to change, 0 to destroy.
   warning [k0rdent_kubernetes_cluster.test["lc-adopt-changed"]] Cluster create token or receipt changed
-    | State retains the original UID and ownership evidence. Verify the owner before changing this cluster.
+    | The "terraform-provider-k0rdent/create-token" and "terraform-provider-k0rdent/create-receipt" tags on "lc-adopt-changed" no longer hold what state recorded. State keeps its earlier values, so this plan doesn't show other changes made to the object. To see them, compare `terraform state show <address>` with the object on the platform. An update in place is refused until state records the new tags. Don't replace the object until you know who owns it, because a replacement can delete it or take it over. Another deployment may own the object now, so check before you import or delete it. If one does, leave the object alone and remove it from this state with `terraform state rm <address>`.
+    |
+    | If Terraform calls the object deposed, that command also removes the row of the object that replaced it. When nothing else uses the deposed object, delete it outside Terraform and apply again instead. When another deployment owns it, run the command, then import the replacement by its own ID.
+    |
+    | To keep managing an object that isn't deposed, import it again. If the configuration sets `adopt_only = true`, remove it before the import. First, note the `id` and any scope fields needed for the import ID:
+    |
+    |     terraform state show <address>
+    |
+    | Verify that the live object is the one this configuration describes before removing the state entry. Replace the placeholders in the import ID with the values you noted.
+    |
+    |     terraform state rm <address>
+    |     terraform import <address> us-texas-1/demo/lc-adopt-changed
+    |
+    | Make a new plan before retrying. To delete it instead, import it first and then run `terraform destroy`.
   error [k0rdent_kubernetes_cluster.test["lc-adopt-changed"]] A cluster named "lc-adopt-changed" has different provenance
     | The platform reports cluster "lc-adopt-changed" as `active`, and its create token differs. `adopt_only = true` requires an exact `create_token` match in the configured region and project, so it won't be adopted. No create or delete was sent. This check ran after the import. A failed plan saves no managed row. A failed saved-plan apply leaves the imported row for the old UID in state. With that row present, the next plain plan leaves it in place and refuses the changed provenance, and `terraform destroy` refuses it too and sends no delete or cancel. To finish an interrupted run of this configuration, pass the original `create_token`. Otherwise choose another `id`.
 state:
@@ -128,6 +142,7 @@ state:
     cluster_type_resolved = "/v1/regions/us-texas-1/compute/cluster-types/gpu-training/versions/<uid-1>"
     create_receipt_digest = null
     create_token = null
+    create_token_digest = "<digest-1>"
     description = null
     display_name = "acceptance"
     id = "lc-adopt-changed"
