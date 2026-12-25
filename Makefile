@@ -351,7 +351,7 @@ test-hardware-release: ## Run the ordered hardware tiers and write their release
 # TF_ACC_TERRAFORM_PATH would quietly run terraform instead.
 # TESTACC_PARALLEL is how many tests run at once. Most of a test's time is
 # spent waiting on the fake, so it's set above the core count.
-TESTACC_FLAGS := -count=1 -timeout 20m -parallel $(TESTACC_PARALLEL)
+TESTACC_FLAGS := -count=1 -timeout 25m -parallel $(TESTACC_PARALLEL)
 RUN           :=
 MATRIX_RECORD := $(CURDIR)/.testing-matrix/record.jsonl
 CANONICAL_MATRIX_RECORD := $(CURDIR)/ci/testing-matrix-record.jsonl

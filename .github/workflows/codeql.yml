@@ -16,9 +16,17 @@ jobs:
   analyze:
     # CodeQL runs on the public repository, and a private copy without Code Security skips it.
     if: ${{ !github.event.repository.private }}
-    name: "security: CodeQL Go"
+    name: "security: CodeQL ${{ matrix.language }}"
     runs-on: ubuntu-latest
     timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - language: go
+            build-mode: autobuild
+          - language: actions
+            build-mode: none
     permissions:
       actions: read
       contents: read
@@ -30,9 +38,9 @@ jobs:
       - name: Initialize CodeQL
         uses: github/codeql-action/init@915412ff23e8b7659517e607487dbeae018f2934  # v4.39.5
         with:
-          languages: go
-          build-mode: autobuild
+          languages: ${{ matrix.language }}
+          build-mode: ${{ matrix.build-mode }}
       - name: Perform CodeQL analysis
         uses: github/codeql-action/analyze@915412ff23e8b7659517e607487dbeae018f2934  # v4.39.5
         with:
-          category: "/language:go"
+          category: "/language:${{ matrix.language }}"
