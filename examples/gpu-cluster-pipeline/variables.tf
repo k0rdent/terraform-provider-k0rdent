@@ -49,14 +49,14 @@ variable "system_pool_id" {
 variable "worker_pools" {
   type = map(object({
     node_count = number
-    labels     = optional(map(string), {})
-    taints = optional(set(object({
+    labels     = optional(map(string))
+    taints = optional(list(object({
       key    = string
       value  = optional(string)
       effect = string
-    })), [])
+    })))
   }))
-  description = "Counts and expected preset scheduling metadata for every worker pool, keyed by pool ID."
+  description = "Node count, labels and taints for every worker pool, keyed by pool ID. Leave labels or taints out to keep the ClusterType's defaults."
   nullable    = false
 
   validation {

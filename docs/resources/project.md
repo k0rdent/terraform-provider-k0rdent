@@ -115,7 +115,7 @@ resource "k0rdent_project" "example" {
   organization_id = "org-ml-platform"
 
   timeouts {
-    delete = "45m"
+    delete = "2h"
   }
 }
 ```

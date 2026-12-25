@@ -92,7 +92,7 @@ action "k0rdent_instance_power" "example" {
     action      = "powerOn"
 
     timeouts {
-      invoke = "45m"
+      invoke = "2h"
     }
   }
 }

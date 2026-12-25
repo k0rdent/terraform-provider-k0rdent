@@ -63,10 +63,11 @@ func (r *networkResource) Schema(ctx context.Context, _ resource.SchemaRequest, 
 						Validators:          []validator.String{oneOfEnum(k0rdent.NetworkCreateRequestEVPNEvpnTypeValues())},
 					},
 					"mtu": schema.Int64Attribute{
-						Optional:            true,
-						Computed:            true,
-						MarkdownDescription: "Maximum transmission unit. The platform applies its own when unset.",
-						PlanModifiers:       []planmodifier.Int64{int64planmodifier.UseStateForUnknown()},
+						Optional: true,
+						Computed: true,
+						MarkdownDescription: "Maximum transmission unit. The platform applies its own when unset. " +
+							"Removing it from configuration keeps the current value.",
+						PlanModifiers: []planmodifier.Int64{int64planmodifier.UseStateForUnknown()},
 						Validators: []validator.Int64{int64validator.Between(
 							k0rdent.NetworkCreateRequestEVPNMtuMinimum, k0rdent.NetworkCreateRequestEVPNMtuMaximum)},
 					},
@@ -84,14 +85,15 @@ func (r *networkResource) Schema(ctx context.Context, _ resource.SchemaRequest, 
 						Computed:    true,
 						ElementType: types.StringType,
 						MarkdownDescription: "Resolver addresses, in order. A List rather than a Set " +
-							"because resolver order is significant.",
+							"because resolver order is significant. Removing it from configuration keeps the current servers.",
 						PlanModifiers: []planmodifier.List{listplanmodifier.UseStateForUnknown()},
 					},
 					"vlan_id": schema.StringAttribute{
 						Optional: true,
 						Computed: true,
 						MarkdownDescription: "VLAN id as a string, e.g. `\"100\"`, or `\"auto\"` to let " +
-							"the platform allocate one. The API doesn't report the id it allocates.",
+							"the platform allocate one. The API doesn't report the id it allocates. " +
+							"Removing it from configuration keeps the current id.",
 						PlanModifiers: []planmodifier.String{stringplanmodifier.UseStateForUnknown(), autoKeepsAllocated{"Keeps the allocated VLAN id in state when configuration asks for \"auto\"."}},
 						Validators:    []validator.String{evpnVLANID},
 					},
