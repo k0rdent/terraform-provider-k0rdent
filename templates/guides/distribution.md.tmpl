@@ -29,8 +29,8 @@ curl -s https://registry.opentofu.org/v1/providers/k0rdent/k0rdent/versions | jq
 - `SHA256SUMS`, its GPG signature, and the registry manifest
 - A signed SPDX SBOM per archive
 
-Check the [support matrix](support-matrix.md) for the API contract and platform
-versions tested on hardware. See the [release notes](release-notes.md) for version-specific
+Check the [support matrix](support-matrix.md) for the API contract and how
+each version is tested on hardware. See the [release notes](release-notes.md) for version-specific
 upgrade notes and known issues.
 
 Check the [signing key and release checksums](release-verification.md).

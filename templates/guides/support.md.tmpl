@@ -15,7 +15,7 @@ quota, connectivity and hardware.
 
 The [support matrix](support-matrix.md) lists the Terraform and OpenTofu
 versions exercised in CI, feature minimums, the pinned API contract and
-hardware qualification. The 0.2 series is the current release line for
+how each version is tested on hardware. The 0.2 series is the current release line for
 this documentation. Fixes go into the latest release. The 0.x series
 has no long-term support branch.
 
