@@ -5,7 +5,7 @@ CONSTANTS Plant, DurableReplacement
 ASSUME /\ Plant \in {"none", "orphan", "double-delete", "convergence", "skip-guard",
                      "skip-replacement", "trust-carried", "skip-warning", "early-metadata",
                      "warn-as-zero", "write-adoption", "trust-omission", "trust-preflight", "ignore-direction",
-                     "credit-foreign-short", "skip-catalog", "keep-unanswered"}
+                     "grow-by-difference", "skip-catalog", "keep-unanswered"}
        /\ DurableReplacement \in BOOLEAN
 
 \* A negative demand denotes a pool omitted from the new sparse configuration.
@@ -39,10 +39,10 @@ MetadataEdit(kind, busy) ==
      metadata |-> busy, resultCPU |-> 0]
 
 \* The original growth answer is lost. The resend is refused, and a read
-\* sees either the target or a short result with the indicated execution ID.
-RefusedGrowth(execution) ==
+\* sees either the target or a short result, whoever's growth it was.
+RefusedGrowth(result) ==
     Scenario("group", 1, 1, 3, 1, TRUE, TRUE, FALSE) @@
-        ("confirmed" :> TRUE @@ "refusedGrowth" :> execution)
+        ("confirmed" :> TRUE @@ "refusedGrowth" :> result)
 
 \* Plan validation sees only known inputs. A replacement checks the full
 \* create configuration, while an in-place update checks changed overrides.
@@ -69,8 +69,7 @@ Scenarios == {
     CatalogCase("group", "existing-create", "outside-bounds", 1),
     CatalogCase("group", "existing-update", "unchanged", 1),
     CatalogCase("group", "fresh-create", "unknown", 1),
-    RefusedGrowth("target"), RefusedGrowth("recorded"),
-    RefusedGrowth("foreign"), RefusedGrowth("missing"),
+    RefusedGrowth("target"), RefusedGrowth("short"),
     MetadataEdit("cluster", TRUE), MetadataEdit("group", TRUE),
     MetadataEdit("cluster", FALSE), MetadataEdit("group", FALSE),
     SparseResize("positive"),
@@ -141,8 +140,7 @@ ChecksDispatch == "dispatchRead" \in DOMAIN scenario
 LosesCount == IF ChecksDispatch THEN scenario.dispatchRead \in {"zero", "omitted"} ELSE FALSE
 Reverses == IF ChecksDispatch THEN scenario.dispatchRead = "reversed" ELSE FALSE
 RefusedResend == "refusedGrowth" \in DOMAIN scenario
-ForeignShort == IF RefusedResend THEN scenario.refusedGrowth \in {"foreign", "missing"} ELSE FALSE
-SafeRefusal == CatalogOutcome(scenario) = "refuse" \/ Reverses \/ LosesCount \/ MissingPool \/ GroupEmptyRefusal \/ MixedGuard \/ NeedsProof \/ ForeignShort
+SafeRefusal == CatalogOutcome(scenario) = "refuse" \/ Reverses \/ LosesCount \/ MissingPool \/ GroupEmptyRefusal \/ MixedGuard \/ NeedsProof
 Matches == remote.cpu = scenario.wantCPU /\ remote.gpu = TargetGPU
 Max(a, b) == IF a > b THEN a ELSE b
 \* This model covers count-only group changes. The provider sends grown pools only
@@ -242,35 +240,52 @@ LoseAnswer ==
     /\ lostOwnership' = (lostOwnership \/ intent = "create")
     /\ UNCHANGED <<scenario, intent, late, recovery, written, managed, answered>>
 
+\* The platform takes an absolute size and refuses one that isn't above the
+\* hosts it holds. The fault treats each request as hosts to add instead.
+Grown ==
+    CASE Plant = "grow-by-difference" ->
+             [remote EXCEPT !.cpu = @ + scenario.wantCPU - scenario.cpu, !.admissions = @ + 1]
+      [] remote.cpu < scenario.wantCPU ->
+             [remote EXCEPT !.cpu = scenario.wantCPU, !.admissions = @ + 1]
+      [] OTHER -> remote
+
+\* The request whose answer is lost stays on its way. DeliverLate can hand it
+\* to the platform at any later step, even after the growth that replaced it.
 LoseGrowthAnswer ==
     /\ phase = "growth-answer"
     /\ phase' = "growth-resend"
     /\ written' = TRUE
-    /\ UNCHANGED <<remote, scenario, intent, late, recovery, managed, lostOwnership, answered>>
+    /\ late' = "growth"
+    /\ UNCHANGED <<remote, scenario, intent, recovery, managed, lostOwnership, answered>>
 
 RefuseGrowthResend ==
     /\ phase = "growth-resend"
     /\ phase' = "growth-readback"
-    /\ remote' = [remote EXCEPT !.cpu = IF scenario.refusedGrowth = "target" THEN 3 ELSE 2]
+    /\ remote' = [remote EXCEPT !.cpu = Max(@, IF scenario.refusedGrowth = "target" THEN 3 ELSE 2)]
     /\ recovery' = TRUE
     /\ UNCHANGED <<scenario, intent, late, written, managed, lostOwnership, answered>>
 
 ReadRefusedGrowth ==
     /\ phase = "growth-readback"
-    /\ phase' = CASE Matches -> "done"
-                   [] scenario.refusedGrowth = "recorded" \/ Plant = "credit-foreign-short" -> "growth-correction"
-                   [] OTHER -> "refused"
+    /\ phase' = IF Matches THEN "done" ELSE "refused"
     /\ UNCHANGED <<remote, scenario, intent, late, recovery, written, managed, lostOwnership, answered>>
 
+\* The next apply decides from the hosts the pool holds. It sets the desired
+\* count to that number, which adds none, then sends the target again.
 RetryRefusedGrowth ==
     /\ RefusedResend /\ phase = "refused"
-    /\ phase' = "growth-readback"
+    /\ phase' = "growth-correction"
     /\ UNCHANGED <<remote, scenario, intent, late, recovery, written, managed, lostOwnership, answered>>
 
 CorrectRefusedGrowth ==
     /\ phase = "growth-correction"
+    /\ phase' = "growth-send"
+    /\ UNCHANGED <<remote, scenario, intent, late, recovery, written, managed, lostOwnership, answered>>
+
+GrowRemaining ==
+    /\ phase = "growth-send"
     /\ phase' = "done"
-    /\ remote' = [remote EXCEPT !.cpu = scenario.wantCPU, !.admissions = @ + 2]
+    /\ remote' = Grown
     /\ UNCHANGED <<scenario, intent, late, recovery, written, managed, lostOwnership, answered>>
 
 \* The synchronous receipt may already report someone else's resize. It
@@ -330,7 +345,7 @@ Reapply ==
 
 DeliverLate ==
     /\ late # "none"
-    /\ remote' \in {remote, Admitted(late)}
+    /\ remote' \in {remote, IF late = "growth" THEN Grown ELSE Admitted(late)}
     /\ late' = "none"
     /\ UNCHANGED <<phase, scenario, intent, recovery, written, managed, lostOwnership, answered>>
 
@@ -351,22 +366,22 @@ FinishDelete ==
 
 ClientStep == Plan \/ Preflight \/ Admission \/ DispatchRead \/ Dispatch \/ Answer \/ Observe \/ Commit
     \/ MetadataReceipt \/ MetadataReadback
-    \/ LoseGrowthAnswer \/ RefuseGrowthResend \/ ReadRefusedGrowth \/ CorrectRefusedGrowth
+    \/ LoseGrowthAnswer \/ RefuseGrowthResend \/ ReadRefusedGrowth \/ RetryRefusedGrowth \/ CorrectRefusedGrowth \/ GrowRemaining
 Next == ClientStep \/ LoseAnswer \/ Interrupt \/ KeepInterruptedReplacement \/ Reapply
-    \/ DeliverLate \/ FinishOperation \/ FinishDelete \/ RetryRefusedGrowth
+    \/ DeliverLate \/ FinishOperation \/ FinishDelete
 Spec == Init /\ [][Next]_vars /\ WF_vars(ClientStep) /\ WF_vars(FinishOperation) /\ WF_vars(FinishDelete)
 
 TypeOK ==
     /\ phase \in {"plan", "warned", "conditional", "preflight", "admission", "reread", "send", "wire", "observe", "commit",
-                  "stopped", "done", "refused", "plan-only", "metadata-readback", "growth-answer", "growth-resend", "growth-readback", "growth-correction"}
+                  "stopped", "done", "refused", "plan-only", "metadata-readback", "growth-answer", "growth-resend", "growth-readback", "growth-correction", "growth-send"}
     /\ remote \in [state : {"active", "scaling", "deleting", "absent", "creating"},
-                   uid : 0..2, cpu : 0..3, gpu : 0..2, admissions : 0..3, deletes : 0..2]
+                   uid : 0..2, cpu : 0..7, gpu : 0..2, admissions : 0..3, deletes : 0..2]
     /\ IF MetadataOnly /\ phase = "done"
        THEN /\ [scenario EXCEPT !.resultCPU = 0] \in Scenarios
             /\ scenario.resultCPU \in 0..2
        ELSE scenario \in Scenarios
     /\ intent \in {"none", "delete", "create", "scale", "refuse", "metadata"}
-    /\ late \in {"none", "delete", "create", "scale"}
+    /\ late \in {"none", "delete", "create", "scale", "growth"}
     /\ recovery \in BOOLEAN /\ written \in BOOLEAN /\ managed \in BOOLEAN
     /\ lostOwnership \in BOOLEAN /\ answered \in BOOLEAN
 
@@ -375,7 +390,7 @@ NoOrphan == /\ remote.state = "absent" => remote.cpu = 0 /\ remote.gpu = 0
 NoDoubleDelete == remote.deletes <= 1
 NoWriteAfterReversal == Reverses => ~written /\ remote.admissions = 0
 NoWriteAfterCountLoss == LosesCount => ~written /\ remote.admissions = 0
-NoWriteAfterForeignShort == ForeignShort => remote.admissions = 0
+NoGrowthPastTarget == RefusedResend => remote.cpu <= scenario.wantCPU
 NoWriteAfterCatalogRefusal == CatalogOutcome(scenario) = "refuse" =>
     ~written /\ remote.admissions = 0 /\ remote.deletes = 0
 ExistingCreatePlanOnly == CatalogOutcome(scenario) = "warn" =>

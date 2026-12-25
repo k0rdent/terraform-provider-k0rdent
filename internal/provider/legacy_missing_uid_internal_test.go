@@ -72,9 +72,9 @@ func hasReimportSteps(diagnostic, importID string) bool {
 	return show >= 0 && show < remove && remove < load && load < destroy
 }
 
-func TestScaleResendRequiresAStateUID(t *testing.T) {
+func TestScaleRequiresAStateUID(t *testing.T) {
 	group := heldGroup{}
-	if err := group.confirmScaleResend(t.Context(), 2, &groupScaleAttempt{}); err == nil {
-		t.Fatal("authorised a scale resend without a UID from state")
+	if err := group.permitScale(t.Context(), &groupScaleAttempt{}); err == nil {
+		t.Fatal("authorised a scale without a UID from state")
 	}
 }

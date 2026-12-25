@@ -111,12 +111,11 @@ This destroys what runs on those hosts. Wait until the `k0rdent_instances`
 data source reports each one as `not_provisioned`.
 
 Review the plan for the hosts it will release. A count decrease without
-enough matching hosts still requires replacement. Apply growth and shrink in
-separate runs.
+enough matching hosts still requires replacement. One apply can release hosts
+from a pool and grow another. It releases first.
 
-If a scale is interrupted, retry after the group settles. The provider checks
-the saved pool and host evidence before continuing a named release or
-correcting a short pool ahead of sibling growth. The singular and plural
+If a scale or release fails or is interrupted, apply again. The provider waits
+for a running operation, then sends only what's left. The singular and plural
 instance data sources also expose the hardware inventory returned by the API.
 
 ## New plan warnings

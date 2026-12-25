@@ -37,8 +37,8 @@ ENHANCEMENTS:
 * resource/k0rdent_kubernetes_cluster: Add an optional write-only `create_token` for recovering an interrupted create. A retry can recover a settled cluster when the original ID, token and create inputs match. Add `on_create_timeout = "keep"` to retain a verified create in state without taint when the wait times out.
 * resource/k0rdent_kubernetes_cluster: Read the cluster's `uid`, `api_endpoint` and `cluster_ca_certificate` when the platform reports them. Read worker pool `labels` and `taints` from the bound ClusterType version.
 * data-source/k0rdent_kubernetes_cluster: Read `uid`, `api_endpoint` and `cluster_ca_certificate`.
-* resource/k0rdent_instance_group: Read the group's `uid` and report when a pool's desired size needs correction after a failed scale.
-* resource/k0rdent_instance_group: Set `release_instances` to release named hosts when reducing a pool's count. A retry verifies the recorded members before completing a release or recovering an interrupted scale.
+* resource/k0rdent_instance_group: Read the group's `uid`. If a scale adds only some of its hosts, apply again. The provider sets the pool's desired size to the hosts it holds, then grows from there.
+* resource/k0rdent_instance_group: Set `release_instances` to release named hosts when reducing a pool's count. After a lost answer, an interrupted apply or a failed release, apply again. The provider waits for an operation that's still running, then sends only what's left.
 * data-source/k0rdent_instance: Expose the platform's hardware inventory in the singular and plural instance data sources.
 * data-source/k0rdent_instance_group: Read the group's `uid`.
 * provider: Networks, security groups, subnets, VPC peerings, file stores and projects derive a repeatable ID from an optional `create_token` when `id` is unset. Use a fresh token when replacing a resource whose ID was derived this way.
