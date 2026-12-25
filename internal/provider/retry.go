@@ -26,6 +26,14 @@ func newRateLimitTransport(base http.RoundTripper) rateLimitTransport {
 	}
 }
 
+type noResendKey struct{}
+
+// withoutResend gives each request under ctx one attempt. A token request
+// keeps its retries, since other operations can be waiting on it.
+func withoutResend(ctx context.Context) context.Context {
+	return context.WithValue(ctx, noResendKey{}, true)
+}
+
 func (t rateLimitTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	if t.base == nil {
 		return nil, errNoBase("retry layer")
@@ -58,6 +66,10 @@ func (t rateLimitTransport) roundTrip(req *http.Request) (*http.Response, error)
 		if err := t.awaitMintHold(ctx, req); err != nil {
 			return nil, err
 		}
+	}
+
+	if ctx.Value(noResendKey{}) != nil && operation != mintTokenOperation {
+		t.retries = 0
 	}
 
 	var earlier []string

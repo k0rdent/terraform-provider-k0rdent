@@ -114,7 +114,7 @@ func TestReasonGuidanceExactWording(t *testing.T) {
 		"CONFLICT_BACKEND_CAPACITY_EXCEEDED": "The storage behind this share type has no capacity left. Choose another `share_type` or a smaller `capacity_gib`, or report it with the time of the failure and any operation or request IDs shown below.",
 		"CONFLICT_CAPACITY_BELOW_USAGE":      "The new `capacity_gib` is below what the store already holds. Set it at or above the store's usage, or free space first.",
 		"CONFLICT_IMMUTABLE":                 "The platform won't change this field in place. Put it back to the value in state, or replace the resource with `terraform apply -replace=ADDRESS`.",
-		"QUOTA_EXCEEDED":                     "Ask for less, free usage elsewhere, or have the binding limit raised. Applying again unchanged gets the same answer.",
+		"QUOTA_EXCEEDED":                     "Quota from a delete or a shrink can take a short while to come back, so if something was just deleted or shrunk, apply again. Otherwise ask for less, free usage elsewhere, or have the binding limit raised.",
 		"QUOTA_UNASSIGNED":                   "The organization has no quota profile, and the platform requires one. An operator has to assign it. Applying again won't help until then.",
 	}
 	for reason, expected := range want {
@@ -578,6 +578,26 @@ func TestNetworkCreateRefusalKeepsSpecificAdvice(t *testing.T) {
 	other.Operation = "listNetworks"
 	if detail := apiErrorDetail(other); !strings.Contains(detail, "Apply again later") || strings.Contains(detail, "Check the network list") {
 		t.Errorf("list operation advice changed:\n%s", detail)
+	}
+}
+
+// An unchanged configuration has nothing to apply after a refused destroy, so
+// a call only a destroy sends says to repeat the command that sent it.
+func TestAServerFailureNamesTheCommandToRepeat(t *testing.T) {
+	t.Parallel()
+	const apply, repeat = "Apply again later.", "Run the same command again later."
+	for operation, want := range map[string]string{
+		"deleteCluster": repeat, "deleteInstanceGroup": repeat, "deleteProjectInOrg": repeat, "cancelCluster": repeat,
+		"createCluster": apply, "scaleCluster": apply,
+	} {
+		for _, status := range []int{http.StatusInternalServerError, http.StatusServiceUnavailable} {
+			response, body := refusal(t, status, "", "temporarily unavailable", false)
+			apiErr := k0rdent.NewAPIErrorForOperation(response, body, operation)
+			detail := apiErrorDetail(apiErr)
+			if !strings.Contains(detail, want) || strings.Contains(detail, apply) != (want == apply) {
+				t.Errorf("%s answered %d, want %q in:\n%s", operation, status, want, detail)
+			}
+		}
 	}
 }
 

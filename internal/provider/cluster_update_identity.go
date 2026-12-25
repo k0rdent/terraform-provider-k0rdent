@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/hashicorp/terraform-plugin-framework/diag"
 
@@ -164,6 +165,25 @@ func readPlannedCluster(ctx context.Context, h heldCluster) clusterAnswer {
 		*read = clusterPlanRead{h, h.get(ctx)}
 	}
 	return read.answer
+}
+
+const warningReadLimit = 5 * time.Second
+
+// readClusterForWarning reads a cluster for a plan that needs the answer only
+// for a warning. It gets one short attempt, and a failure isn't kept, so a
+// later check in the same plan still does its own full read.
+func readClusterForWarning(ctx context.Context, h heldCluster) clusterAnswer {
+	read, ok := ctx.Value(clusterPlanReadKey{}).(*clusterPlanRead)
+	if ok && read.cluster == h {
+		return read.answer
+	}
+	ctx, cancel := context.WithTimeout(withoutResend(ctx), warningReadLimit)
+	defer cancel()
+	a := h.get(ctx)
+	if ok && a.accepted() {
+		*read = clusterPlanRead{h, a}
+	}
+	return a
 }
 
 type clusterNowRead func(context.Context) (clusterNow, error)
