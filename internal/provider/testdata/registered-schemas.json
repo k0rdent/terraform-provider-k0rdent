@@ -12384,6 +12384,25 @@
           ],
           "WriteOnly": true
         },
+        "create_token_digest": {
+          "Computed": true,
+          "DeprecationMessage": "",
+          "Description": "",
+          "Kind": "StringAttribute",
+          "MarkdownDescription": "Digest of the create token recorded for the cluster, never the token itself. It's null in state from an earlier version until a refresh fills it. The provider checks it before it deletes a tainted cluster.",
+          "Optional": false,
+          "PlanModifiers": [
+            {
+              "Description": "Once set, the value of this attribute in state will not change.",
+              "MarkdownDescription": "Once set, the value of this attribute in state will not change."
+            }
+          ],
+          "Required": false,
+          "Sensitive": false,
+          "Type": "basetypes.StringType",
+          "Validators": [],
+          "WriteOnly": false
+        },
         "description": {
           "Computed": true,
           "DeprecationMessage": "",
@@ -13235,7 +13254,7 @@
       "Description": "",
       "Kind": "Schema",
       "MarkdownDescription": "A Kubernetes cluster, created from a ClusterType in a project.\n\nRequires `region` and `project`, on the provider block or on this resource. Create, scale and destroy run asynchronously. The resource waits for each to settle, up to its `timeouts` block. Create and delete default to `3h`, the rest to the provider's `operation_timeout`.\n\nA timeout or interruption stops the wait. The operation can keep running. An interrupted wait for an accepted create with a verified UID keeps the row untainted by default. The next apply waits for the same cluster. A timeout taints a retained create row by default. Verify its UID before running `terraform untaint \u003caddress\u003e` to keep it. For an accepted create with a verified UID, `on_create_timeout = \"keep\"` preserves the row without taint after a timeout too. An unsettled claim leaves no new row before transfer. A later refusal can retain the UID and proposed receipt. Retry with the original token after settlement. Apply waits for an unfinished create when the plan schedules recovery. A refresh reporting `failed` follows `on_failed`. An unsuccessful GET cannot confirm failure. Use an active-state postcondition to require readiness.\n\nA token cannot prove the original UID after state loss. Anyone with tag access can copy it. Adoption checks the scope, token and returned UID. Without a held row, `adopt_only` requires explicit import. Check for another owner first. A regular claim also checks settings and transfers the receipt before success. A mismatch can require import. Without a durable token, a new random token can also fail proof and produce import advice. Check the replacement order before approval. A destroy-first replacement can delete the cluster and its workloads. A create-before-destroy replacement can claim the cluster or fail before deletion. A destroy that stops waiting leaves the cluster in state. After an accepted delete, the next `terraform destroy` waits for the same delete. A busy wait can expire before acceptance. A killed run can leave a cluster building without a state row. Check the platform before retrying. With the same durable `create_token` on the next apply, the provider checks the cluster again and can still refuse it.\n\nA failed create retained with [`on_create_timeout = \"keep\"`](#optional) is an exception to the provider's replacement guard. It can plan replacement without `allow_replace` when the failure policy allows it. The original non-cancelled execution, UID, completion time and failed state must still match. Terraform's own `-replace` and taint-driven replacement are outside that guard.\n\nThe platform deletes a cluster once its operation stops. If the cluster is `creating` or `updating`, destroy can request cancellation by default or wait under `on_destroy_busy`. The operation can finish before cancellation, and either path can time out. If the last refresh saw an operation, a plan that destroys the cluster warns before approval. So does a plan that replaces an untainted cluster. Cancellation stops the operation. A cancelled upgrade leaves the cluster `failed`. A plan that replaces a tainted cluster warns from the platform's read, since Terraform doesn't show the provider the tainted one. Only destroy requests cancellation automatically. This includes the destroy in a replacement. Set `on_destroy_busy = \"wait\"` to wait for the work to finish. To cancel it and keep the cluster, invoke the `k0rdent_cluster_cancel_operation` action.\n\n**What replaces it.** Changing `id` or `project` cannot be done in place and replaces the cluster. Some changes to `cluster_type`, `region` or `ssh_access` replace it too. `cluster_type`: only a different ClusterType can replace the cluster. A new version of the same ClusterType upgrades in place or is refused. `ssh_access`: replaced when it changes, unless state has no record of the nodes' users. To change `region`, set `project` to a project in the new region. The provider rejects a known region mismatch at plan time. If it can't determine the project's region, the platform checks it at apply. `allow_replace = true` doesn't change that. Deleting the old cluster removes its nodes and workloads. Check whether the plan creates or destroys first. So a plan that would replace it fails and names the attribute, unless `allow_replace = true` is set on the resource. Everything else changes in place.",
-      "Type": "types.ObjectType[\"adopt_only\":basetypes.BoolType, \"allow_replace\":basetypes.BoolType, \"api_endpoint\":basetypes.StringType, \"cluster_ca_certificate\":basetypes.StringType, \"cluster_type\":basetypes.StringType, \"cluster_type_resolved\":basetypes.StringType, \"create_receipt_digest\":basetypes.StringType, \"create_token\":basetypes.StringType, \"description\":basetypes.StringType, \"display_name\":basetypes.StringType, \"id\":basetypes.StringType, \"kubernetes_version\":basetypes.StringType, \"node_count\":basetypes.Int64Type, \"node_pool\":types.MapType[types.ObjectType[\"effective_taints\":types.ListType[types.ObjectType[\"effect\":basetypes.StringType, \"key\":basetypes.StringType, \"value\":basetypes.StringType]], \"labels\":types.MapType[basetypes.StringType], \"node_count\":basetypes.Int64Type, \"taints\":types.ListType[types.ObjectType[\"effect\":basetypes.StringType, \"key\":basetypes.StringType, \"value\":basetypes.StringType]]]], \"on_create_timeout\":basetypes.StringType, \"on_destroy_busy\":basetypes.StringType, \"on_failed\":basetypes.StringType, \"project\":basetypes.StringType, \"region\":basetypes.StringType, \"security_groups\":types.ListType[basetypes.StringType], \"self_link\":basetypes.StringType, \"ssh_access\":types.SetType[types.ObjectType[\"display_name\":basetypes.StringType, \"ssh_public_key_refs\":types.ListType[basetypes.StringType], \"ssh_public_keys\":types.ListType[basetypes.StringType], \"sudo\":basetypes.StringType, \"username\":basetypes.StringType]], \"ssh_public_keys_wo\":types.MapType[types.ListType[basetypes.StringType]], \"state\":basetypes.StringType, \"storage_ceiling_gib\":basetypes.Int64Type, \"tags\":types.MapType[basetypes.StringType], \"tags_all\":types.MapType[basetypes.StringType], \"timeouts\":timeouts.Type, \"uid\":basetypes.StringType, \"vpc\":basetypes.StringType]",
+      "Type": "types.ObjectType[\"adopt_only\":basetypes.BoolType, \"allow_replace\":basetypes.BoolType, \"api_endpoint\":basetypes.StringType, \"cluster_ca_certificate\":basetypes.StringType, \"cluster_type\":basetypes.StringType, \"cluster_type_resolved\":basetypes.StringType, \"create_receipt_digest\":basetypes.StringType, \"create_token\":basetypes.StringType, \"create_token_digest\":basetypes.StringType, \"description\":basetypes.StringType, \"display_name\":basetypes.StringType, \"id\":basetypes.StringType, \"kubernetes_version\":basetypes.StringType, \"node_count\":basetypes.Int64Type, \"node_pool\":types.MapType[types.ObjectType[\"effective_taints\":types.ListType[types.ObjectType[\"effect\":basetypes.StringType, \"key\":basetypes.StringType, \"value\":basetypes.StringType]], \"labels\":types.MapType[basetypes.StringType], \"node_count\":basetypes.Int64Type, \"taints\":types.ListType[types.ObjectType[\"effect\":basetypes.StringType, \"key\":basetypes.StringType, \"value\":basetypes.StringType]]]], \"on_create_timeout\":basetypes.StringType, \"on_destroy_busy\":basetypes.StringType, \"on_failed\":basetypes.StringType, \"project\":basetypes.StringType, \"region\":basetypes.StringType, \"security_groups\":types.ListType[basetypes.StringType], \"self_link\":basetypes.StringType, \"ssh_access\":types.SetType[types.ObjectType[\"display_name\":basetypes.StringType, \"ssh_public_key_refs\":types.ListType[basetypes.StringType], \"ssh_public_keys\":types.ListType[basetypes.StringType], \"sudo\":basetypes.StringType, \"username\":basetypes.StringType]], \"ssh_public_keys_wo\":types.MapType[types.ListType[basetypes.StringType]], \"state\":basetypes.StringType, \"storage_ceiling_gib\":basetypes.Int64Type, \"tags\":types.MapType[basetypes.StringType], \"tags_all\":types.MapType[basetypes.StringType], \"timeouts\":timeouts.Type, \"uid\":basetypes.StringType, \"vpc\":basetypes.StringType]",
       "Version": 6
     },
     "k0rdent_network": {
@@ -13310,6 +13329,25 @@
             }
           ],
           "WriteOnly": true
+        },
+        "create_token_digest": {
+          "Computed": true,
+          "DeprecationMessage": "",
+          "Description": "",
+          "Kind": "StringAttribute",
+          "MarkdownDescription": "Digest of the create token recorded for the network, never the token itself. It's null in state from an earlier version until a refresh fills it. The provider checks it before it deletes a tainted network.",
+          "Optional": false,
+          "PlanModifiers": [
+            {
+              "Description": "Once set, the value of this attribute in state will not change.",
+              "MarkdownDescription": "Once set, the value of this attribute in state will not change."
+            }
+          ],
+          "Required": false,
+          "Sensitive": false,
+          "Type": "basetypes.StringType",
+          "Validators": [],
+          "WriteOnly": false
         },
         "description": {
           "Computed": false,
@@ -13964,7 +14002,7 @@
       "Description": "",
       "Kind": "Schema",
       "MarkdownDescription": "A tenant fabric network: an Ethernet (EVPN), InfiniBand or NVLink segment that subnets are allocated inside.\n\nExactly one of `evpn`, `infiniband` or `nvlink` must be set, and it is the one that decides the network's `type`. You can change `display_name`, `description` and `tags` in place. Other changes replace the network because the API can't update a fabric.\n\nNetworks created by a cluster are not managed here. They carry a `cluster_id`, and the tenant API answers `409` to any write against them.\n\nRequires `region` and `project` on the provider.\n\n**What replaces it.** Changing `id`, `nvlink` or `project` cannot be done in place and replaces the network. Some changes to `evpn`, `infiniband` or `region` replace it too. `evpn`: replaces the network unless the only difference is a `vlan_id` the allocated id satisfies. `infiniband`: replaces the network, except for a `pkey` an import could not record. To change `region`, set `project` to a project in the new region. The provider rejects a known region mismatch at plan time. If it can't determine the project's region, the platform checks it at apply. `allow_replace = true` doesn't change that. A network carries the subnets and interfaces tenant workloads attach to, and a replacement deletes it and allocates a new fabric segment. So a plan that would replace it fails and names the attribute, unless `allow_replace = true` is set on the resource. Everything else changes in place.",
-      "Type": "types.ObjectType[\"allow_replace\":basetypes.BoolType, \"cluster_id\":basetypes.StringType, \"create_receipt_digest\":basetypes.StringType, \"create_token\":basetypes.StringType, \"description\":basetypes.StringType, \"display_name\":basetypes.StringType, \"evpn\":types.ObjectType[\"dhcp_enabled\":basetypes.BoolType, \"dns_servers\":types.ListType[basetypes.StringType], \"mtu\":basetypes.Int64Type, \"service_type\":basetypes.StringType, \"vlan_id\":basetypes.StringType, \"vlan_id_resolved\":basetypes.StringType], \"id\":basetypes.StringType, \"infiniband\":types.ObjectType[\"index0\":basetypes.BoolType, \"ip_over_ib\":basetypes.BoolType, \"partition\":basetypes.StringType, \"pkey\":basetypes.StringType, \"pkey_allocated\":basetypes.StringType], \"nvlink\":types.ObjectType[\"partition\":basetypes.StringType], \"on_create_timeout\":basetypes.StringType, \"project\":basetypes.StringType, \"region\":basetypes.StringType, \"self_link\":basetypes.StringType, \"state\":basetypes.StringType, \"tags\":types.MapType[basetypes.StringType], \"tags_all\":types.MapType[basetypes.StringType], \"timeouts\":timeouts.Type, \"type\":basetypes.StringType, \"uid\":basetypes.StringType, \"vpc\":basetypes.StringType]",
+      "Type": "types.ObjectType[\"allow_replace\":basetypes.BoolType, \"cluster_id\":basetypes.StringType, \"create_receipt_digest\":basetypes.StringType, \"create_token\":basetypes.StringType, \"create_token_digest\":basetypes.StringType, \"description\":basetypes.StringType, \"display_name\":basetypes.StringType, \"evpn\":types.ObjectType[\"dhcp_enabled\":basetypes.BoolType, \"dns_servers\":types.ListType[basetypes.StringType], \"mtu\":basetypes.Int64Type, \"service_type\":basetypes.StringType, \"vlan_id\":basetypes.StringType, \"vlan_id_resolved\":basetypes.StringType], \"id\":basetypes.StringType, \"infiniband\":types.ObjectType[\"index0\":basetypes.BoolType, \"ip_over_ib\":basetypes.BoolType, \"partition\":basetypes.StringType, \"pkey\":basetypes.StringType, \"pkey_allocated\":basetypes.StringType], \"nvlink\":types.ObjectType[\"partition\":basetypes.StringType], \"on_create_timeout\":basetypes.StringType, \"project\":basetypes.StringType, \"region\":basetypes.StringType, \"self_link\":basetypes.StringType, \"state\":basetypes.StringType, \"tags\":types.MapType[basetypes.StringType], \"tags_all\":types.MapType[basetypes.StringType], \"timeouts\":timeouts.Type, \"type\":basetypes.StringType, \"uid\":basetypes.StringType, \"vpc\":basetypes.StringType]",
       "Version": 2
     },
     "k0rdent_project": {
@@ -14250,6 +14288,25 @@
             }
           ],
           "WriteOnly": true
+        },
+        "create_token_digest": {
+          "Computed": true,
+          "DeprecationMessage": "",
+          "Description": "",
+          "Kind": "StringAttribute",
+          "MarkdownDescription": "Digest of the create token recorded for the security group, never the token itself. It's null in state from an earlier version until a refresh fills it. The provider checks it before it deletes a tainted security group.",
+          "Optional": false,
+          "PlanModifiers": [
+            {
+              "Description": "Once set, the value of this attribute in state will not change.",
+              "MarkdownDescription": "Once set, the value of this attribute in state will not change."
+            }
+          ],
+          "Required": false,
+          "Sensitive": false,
+          "Type": "basetypes.StringType",
+          "Validators": [],
+          "WriteOnly": false
         },
         "description": {
           "Computed": false,
@@ -14875,7 +14932,7 @@
       "Description": "",
       "Kind": "Schema",
       "MarkdownDescription": "A named, ordered set of CIDR filter rules, applied to the instances of whatever it is attached to.\n\nThis is the platform's nearest thing to an address allowlist. It filters node interfaces, not the Kubernetes API endpoint, and there is no allowlist for that endpoint on the public API today.\n\nRules are evaluated first-match in list order, and ingress and egress are independent. Only a VPC on the `nico` fabric backend can carry security groups.\n\nThe platform adds no rules to a group. On the `nico` fabric, traffic that no rule permits is denied, in both directions. Rules the operator sets for the site are checked before the group's, so a site permit or deny wins over the group. Replies to a connection a node opened through a stateful egress rule are let back in. A change can take up to a few minutes to reach the nodes, and the cluster's Kubernetes API address isn't filtered at all.\n\nThe platform refuses to delete a group that is still attached, for example through a cluster's `security_groups`. Terraform deletes the group before it updates the cluster, so removing both in one apply fails with `409`. Detach the group in one apply and delete it in the next. Or set `create_before_destroy = true` in the group's `lifecycle` block and apply that before you remove the group and its reference together.\n\nRequires `region` and `project` on the provider.\n\n**What replaces it.** Changing `id` or `project` cannot be done in place and replaces the security group. Some changes to `region` replace it too. To change `region`, set `project` to a project in the new region. The provider rejects a known region mismatch at plan time. If it can't determine the project's region, the platform checks it at apply. Everything else changes in place.",
-      "Type": "types.ObjectType[\"create_receipt_digest\":basetypes.StringType, \"create_token\":basetypes.StringType, \"description\":basetypes.StringType, \"display_name\":basetypes.StringType, \"egress\":types.ListType[types.ObjectType[\"action\":basetypes.StringType, \"destination_port_range\":basetypes.StringType, \"destination_prefix\":basetypes.StringType, \"name\":basetypes.StringType, \"protocol\":basetypes.StringType, \"source_port_range\":basetypes.StringType, \"source_prefix\":basetypes.StringType]], \"id\":basetypes.StringType, \"ingress\":types.ListType[types.ObjectType[\"action\":basetypes.StringType, \"destination_port_range\":basetypes.StringType, \"destination_prefix\":basetypes.StringType, \"name\":basetypes.StringType, \"protocol\":basetypes.StringType, \"source_port_range\":basetypes.StringType, \"source_prefix\":basetypes.StringType]], \"on_create_timeout\":basetypes.StringType, \"owner_kind\":basetypes.StringType, \"project\":basetypes.StringType, \"region\":basetypes.StringType, \"rule_count\":basetypes.Int64Type, \"self_link\":basetypes.StringType, \"state\":basetypes.StringType, \"tags\":types.MapType[basetypes.StringType], \"tags_all\":types.MapType[basetypes.StringType], \"timeouts\":timeouts.Type, \"uid\":basetypes.StringType]",
+      "Type": "types.ObjectType[\"create_receipt_digest\":basetypes.StringType, \"create_token\":basetypes.StringType, \"create_token_digest\":basetypes.StringType, \"description\":basetypes.StringType, \"display_name\":basetypes.StringType, \"egress\":types.ListType[types.ObjectType[\"action\":basetypes.StringType, \"destination_port_range\":basetypes.StringType, \"destination_prefix\":basetypes.StringType, \"name\":basetypes.StringType, \"protocol\":basetypes.StringType, \"source_port_range\":basetypes.StringType, \"source_prefix\":basetypes.StringType]], \"id\":basetypes.StringType, \"ingress\":types.ListType[types.ObjectType[\"action\":basetypes.StringType, \"destination_port_range\":basetypes.StringType, \"destination_prefix\":basetypes.StringType, \"name\":basetypes.StringType, \"protocol\":basetypes.StringType, \"source_port_range\":basetypes.StringType, \"source_prefix\":basetypes.StringType]], \"on_create_timeout\":basetypes.StringType, \"owner_kind\":basetypes.StringType, \"project\":basetypes.StringType, \"region\":basetypes.StringType, \"rule_count\":basetypes.Int64Type, \"self_link\":basetypes.StringType, \"state\":basetypes.StringType, \"tags\":types.MapType[basetypes.StringType], \"tags_all\":types.MapType[basetypes.StringType], \"timeouts\":timeouts.Type, \"uid\":basetypes.StringType]",
       "Version": 2
     },
     "k0rdent_subnet": {

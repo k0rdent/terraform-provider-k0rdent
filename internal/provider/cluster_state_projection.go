@@ -111,6 +111,7 @@ func clusterObservationStateFrom(ctx context.Context, c cluster.Observation, pri
 		SelfLink:            stringOrNull(c.SelfLink),
 		UID:                 uidValue(c.Uid),
 		CreateReceiptDigest: prior.CreateReceiptDigest,
+		CreateTokenDigest:   knownOrNull(prior.CreateTokenDigest),
 		APIEndpoint:         apiEndpointOf(c.ControlPlane),
 
 		ClusterCACertificate: ca,

@@ -140,6 +140,7 @@ With `keep`, a timed-out apply exits 0. Use a `self.state == "active"` postcondi
 ### Read-Only
 
 - `create_receipt_digest` (String) Digest of the security group's create receipt, null without one. The provider checks it before it deletes a tainted security group.
+- `create_token_digest` (String) Digest of the create token recorded for the security group, never the token itself. It's null in state from an earlier version until a refresh fills it. The provider checks it before it deletes a tainted security group.
 - `owner_kind` (String) Set to `vpc` when the platform owns this group rather than the tenant: a VPC's DEFAULT group. Such a group cannot be modified or deleted, so a value here means this resource cannot manage what it is pointed at.
 - `rule_count` (Number) Rules in the group, ingress plus egress, as the platform counts them. A write is refused when it would push this above 256.
 - `self_link` (String) Platform-defined reference to this group.

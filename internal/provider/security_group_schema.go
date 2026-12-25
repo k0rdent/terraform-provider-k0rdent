@@ -125,6 +125,7 @@ func (r *securityGroupResource) Schema(ctx context.Context, _ resource.SchemaReq
 			nameState:              computedResourceString(descLifecycleState),
 			"uid":                  uidAttribute(securityGroupStates.name),
 			receiptDigestAttribute: receiptDigestSchema(securityGroupStates.name),
+			tokenDigestAttribute:   tokenDigestSchema(securityGroupStates.name),
 			nameSelfLink:           computedStringUseStateForUnknown("Platform-defined reference to this group."),
 		},
 	}

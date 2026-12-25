@@ -95,6 +95,7 @@ With `keep`, a timed-out apply exits 0. Use a `self.state == "active"` postcondi
 
 - `cluster_id` (String) UID of the cluster that provisioned this network. Present only on networks the cluster lifecycle owns, which cannot be written through this resource. A value here on an imported network means the import was a mistake.
 - `create_receipt_digest` (String) Digest of the network's create receipt, null without one. The provider checks it before it deletes a tainted network.
+- `create_token_digest` (String) Digest of the create token recorded for the network, never the token itself. It's null in state from an earlier version until a refresh fills it. The provider checks it before it deletes a tainted network.
 - `self_link` (String) Platform-defined reference to this network.
 - `state` (String) Lifecycle state as last read from the platform.
 - `tags_all` (Map of String) All tags the platform holds for this resource. The provider merges `default_tags` with the resource's `tags`. The resource value wins if both set the same key. Known at plan whenever both are, so the plan shows the result. The provider's create token never appears here.

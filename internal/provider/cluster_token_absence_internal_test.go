@@ -97,7 +97,7 @@ func TestClusterTokenAppearsAfterRecordedAbsence(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	legacyState, learned := r.read(state, legacy)
+	legacyState, learned := r.read(withoutTokenDigest(t, state), legacy)
 	if legacyState.IsNull() {
 		t.Fatal("refresh dropped the legacy cluster")
 	}

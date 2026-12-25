@@ -21,6 +21,7 @@ func planCreateTokenTag(ctx context.Context, req resource.ModifyPlanRequest, res
 		return
 	}
 	resp.Diagnostics.Append(resp.Plan.SetAttribute(ctx, path.Root(tagsAllAttribute), types.MapUnknown(types.StringType))...)
+	resp.Diagnostics.Append(resp.Plan.SetAttribute(ctx, path.Root(tokenDigestAttribute), types.StringUnknown())...)
 	resp.Diagnostics.AddWarning("The cluster's create token tag will be written",
 		fmt.Sprintf("`create_token` is set, and the cluster's `%s` tag holds another token, as a cluster made "+
 			"before the token was configured does. Applying writes the configured token to that tag on the "+

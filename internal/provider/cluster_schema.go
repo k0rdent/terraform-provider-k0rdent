@@ -67,6 +67,7 @@ func (r *clusterResource) Schema(ctx context.Context, _ resource.SchemaRequest, 
 				"A destroy then removes only the state entry, and the other cluster stays."),
 			"create_receipt_digest": computedResourceString("Digest of the cluster's create receipt. Terraform retains this computed value " +
 				"so replacement can verify ownership before deleting the recorded cluster."),
+			tokenDigestAttribute: tokenDigestSchema(nameCluster),
 			nameClusterType: schema.StringAttribute{
 				Required: true,
 				MarkdownDescription: "Reference to the ClusterType to create this cluster from, as returned in a cluster type's " +

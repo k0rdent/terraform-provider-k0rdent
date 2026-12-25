@@ -164,6 +164,16 @@ func holdsUID(k taintedKind) bool { return k.typ != webhookType }
 // private data alone.
 func dropOwnershipAttributes(t *testing.T, c *cliRun, address string) {
 	t.Helper()
+	editStateRow(t, c, address, func(row map[string]json.RawMessage) {
+		delete(row, "uid")
+		delete(row, "create_receipt_digest")
+		delete(row, "create_token_digest")
+	})
+}
+
+// editStateRow rewrites the attributes of one row in the local state file.
+func editStateRow(t *testing.T, c *cliRun, address string, edit func(attributes map[string]json.RawMessage)) {
+	t.Helper()
 	file := filepath.Join(c.dir, "terraform.tfstate")
 	raw, err := os.ReadFile(file) //nolint:gosec // The test's own directory.
 	if err != nil {
@@ -198,8 +208,7 @@ func dropOwnershipAttributes(t *testing.T, c *cliRun, address string) {
 		decode(row["instances"], &instances)
 		var attributes map[string]json.RawMessage
 		decode(instances[0]["attributes"], &attributes)
-		delete(attributes, "uid")
-		delete(attributes, "create_receipt_digest")
+		edit(attributes)
 		instances[0]["attributes"] = encode(attributes)
 		row["instances"] = encode(instances)
 	}

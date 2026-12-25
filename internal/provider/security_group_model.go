@@ -19,6 +19,7 @@ type securityGroupResource struct {
 type securityGroupModel struct {
 	UID                 types.String `tfsdk:"uid"`
 	CreateReceiptDigest types.String `tfsdk:"create_receipt_digest"`
+	CreateTokenDigest   types.String `tfsdk:"create_token_digest"`
 	settlement          createSettlement
 	ID                  types.String   `tfsdk:"id"`
 	CreateToken         types.String   `tfsdk:"create_token"`
@@ -66,7 +67,7 @@ func securityGroupCreateToken(found *securitygroup.Group, id string) string {
 }
 
 func (m securityGroupModel) scoped() scopedFields {
-	return scopedFields{m.Region, m.Project, m.ID.ValueString(), m.UID.ValueString(), m.State, m.Timeouts, m.settlement, m.CreateReceiptDigest.ValueString()}
+	return scopedFields{m.Region, m.Project, m.ID.ValueString(), m.UID.ValueString(), m.State, m.Timeouts, m.settlement, m.CreateReceiptDigest.ValueString(), m.CreateTokenDigest.ValueString()}
 }
 
 func (r *securityGroupResource) readSecurityGroup(ctx context.Context, read stateRead[securitygroup.Group], prior securityGroupModel) (securityGroupModel, bool, diag.Diagnostics) {
@@ -84,6 +85,7 @@ func (r *securityGroupResource) projectSecurityGroup(got *securitygroup.Group, p
 	out.settlement = observedSettlement(securityGroupStates, *got)
 	out.UID = uidValue(got.Uid)
 	out.CreateReceiptDigest = knownOrNull(prior.CreateReceiptDigest)
+	out.CreateTokenDigest = knownOrNull(prior.CreateTokenDigest)
 	out.createToken = securityGroupCreateToken(got, got.Id)
 	out.receipt = ownershipReceipt(presentMap(got.Tags))
 	return out, diags
