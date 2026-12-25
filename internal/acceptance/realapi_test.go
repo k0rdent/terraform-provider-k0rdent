@@ -739,7 +739,7 @@ func requestRealToken(ctx context.Context, payload []byte) (string, error) {
 func cacheRealToken(resp *http.Response) (string, error) {
 	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode != http.StatusOK {
-		return "", fmt.Errorf("the token request answered %d", resp.StatusCode)
+		return "", &unexpectedAnswer{request: "the token request", status: resp.StatusCode, want: []int{http.StatusOK}}
 	}
 	var minted struct {
 		AccessToken string `json:"access_token"`
