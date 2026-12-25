@@ -90,7 +90,7 @@ state:
     storage_ceiling_gib = null
     tags = null
     tags_all = {}
-    timeouts.create = "10m"
+    timeouts.create = "3h"
     timeouts.delete = null
     timeouts.update = null
     uid = "<uid-2>"
