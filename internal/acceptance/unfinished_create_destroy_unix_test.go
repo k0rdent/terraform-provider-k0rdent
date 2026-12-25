@@ -115,7 +115,7 @@ func (h *heldTeardown) sent() []string {
 func destroyKeptCreate(t *testing.T, tc interruptedPostCase, byTimeout bool) (*cliRun, *heldTeardown, string) {
 	t.Helper()
 	p := holdPost(t, tc)
-	p.signal()
+	p.signal(syscall.SIGINT)
 	p.stopsWithin(time.Second)
 	close(p.gate.release)
 	<-p.done

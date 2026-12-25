@@ -37,6 +37,9 @@ func run(args []string, serve providerServe, opts providerserver.ServeOpts) (err
 		return parseErr
 	}
 	opts.Debug = debug
+	if !debug {
+		surviveSIGTERM()
+	}
 	factory, closeStore := provider.NewForCLI(version)
 	defer func() {
 		if closeErr := closeStore(); closeErr != nil {
