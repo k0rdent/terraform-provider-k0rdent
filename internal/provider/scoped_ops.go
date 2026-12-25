@@ -235,7 +235,7 @@ func (o scopedOps[M, B]) Delete(ctx context.Context, req resource.DeleteRequest,
 	}
 	p := scopedPin(ctx, req.Private, target, s)
 	p.importID = o.importIDFormat(target)
-	ctx = withPermit(ctx, func(ctx context.Context) error { return verifyLive(ctx, p, o.reader(target, state), allowDelete[B]) })
+	ctx = o.deleteContext(ctx, target, state, p, owned)
 	started := o.states.destroyTarget(ctx, o.meta.Wait, deleteRequest{path: path, send: send(target, state)}, owned, &resp.Diagnostics)
 	if started == deleteRefused && o.refused != nil {
 		o.refused(ctx, target, state, &resp.Diagnostics)
@@ -243,6 +243,30 @@ func (o scopedOps[M, B]) Delete(ctx context.Context, req resource.DeleteRequest,
 	if !superseded && (started == deleteGone || started == deleteAccepted) {
 		guard.confirm(derivedIDScope{target, o.states.resource}, &resp.Diagnostics)
 	}
+}
+
+// deleteContext confirms the object right before each send. One that another
+// address can claim is also held until the platform answers.
+func (o scopedOps[M, B]) deleteContext(ctx context.Context, target clusterTarget, state M, p *objectPin, owned deleteTarget[B]) context.Context {
+	ctx = withPermit(ctx, func(ctx context.Context) error {
+		err := verifyLive(ctx, p, o.reader(target, state), allowDelete[B])
+		if err == nil || owned.same == nil {
+			return err
+		}
+		// A claim that went first leaves this address nothing to delete. After
+		// a lost answer the object may be going away, so the error stands.
+		if _, lost := lostDeleteAnswers(ctx, false); lost {
+			return err
+		}
+		if _, gone, readErr := owned.current(ctx); readErr == nil && gone {
+			return errDeleteTargetGone
+		}
+		return err
+	})
+	if o.objectReceipt == nil || !p.claimable() {
+		return ctx
+	}
+	return withHandoff(ctx, o.meta, derivedIDScope{target, o.states.resource}, p.id)
 }
 
 func (o scopedOps[M, B]) receiptCheck(identity deleteIdentity, target clusterTarget, held string, superseded *bool, ds *diag.Diagnostics) func(B) error {

@@ -107,6 +107,7 @@ func (r *networkResource) createScoped(ctx context.Context, target clusterTarget
 	}
 	finish.ownership = func(got networkModel) (string, string) { return got.createToken, got.receipt }
 	finish.adoptReceipt = func(ctx context.Context, made createdAs, receipt string, ds *diag.Diagnostics) {
+		ctx = withHandoff(ctx, r.meta, derivedIDScope{target, networkResourceSuffix}, made.id)
 		tag := ownershipReceiptTag[network.Network, string]{tags: func(n *network.Network) *map[string]string { return networkIdentity(n).Tags }, value: receipt}
 		tag.rotate(ctx, nameNetwork, r.claimedNetwork(target, made, key),
 			func(ctx context.Context, tags *map[string]string) (*network.Network, *http.Response, []byte, error) {

@@ -171,6 +171,15 @@ func lockCreateFile(file *os.File) error {
 	return flockCreateFile(file, syscall.LOCK_EX)
 }
 
+// tryLockCreateFile takes the exclusive lock only if it's free.
+func tryLockCreateFile(file *os.File) (bool, error) {
+	err := flockCreateFile(file, syscall.LOCK_EX|syscall.LOCK_NB)
+	if errors.Is(err, syscall.EWOULDBLOCK) {
+		return false, nil
+	}
+	return err == nil, err
+}
+
 // createFileLocked reports whether another descriptor holds the exclusive
 // lock. The shared lock it takes lets any number of checks pass at once.
 func createFileLocked(file *os.File) (bool, error) {
