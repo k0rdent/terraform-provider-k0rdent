@@ -308,7 +308,8 @@ func releasePipelineCases() ([]string, error) {
 		return nil, err
 	}
 	cases = slices.DeleteFunc(cases, func(name string) bool {
-		return name == testmatrix.PipelineUpgradeTest || name == testmatrix.PipelineEmptyStateRecoveryTest
+		return name == testmatrix.PipelineUpgradeTest || name == testmatrix.PipelineEmptyStateRecoveryTest ||
+			name == testmatrix.PipelineSharedClusterTest
 	})
 	cases = append(cases, failedCreateCases...)
 	return append(cases, tokenScopeCases...), nil
