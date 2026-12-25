@@ -154,14 +154,7 @@ func (r *instanceGroupResource) Read(ctx context.Context, req resource.ReadReque
 	if !kept {
 		return
 	}
-	held := deleteIdentity{id: state.ID.ValueString(), uid: state.UID.ValueString()}
-	r.refreshGroupGrowth(ctx, held, state.observedGroup, resp)
-	if receipt, ok := groupShrinkKey.get(ctx, resp.Private); ok {
-		target, valid := resolveScope(r.meta, state.Region, state.Project, &resp.Diagnostics)
-		if valid {
-			r.group(target, held).refreshNamedGroupShrink(ctx, state.observedGroup, receipt, resp)
-		}
-	}
+	warnSurplusHosts(state.observedGroup, state.NodePool.Elements(), &resp.Diagnostics)
 	resp.Diagnostics.Append(recordReleased(ctx, resp.Private, state.SSHAccessHeld)...)
 	resp.Diagnostics.Append(holdKeysInState(ctx, resp.Private, state.SSHAccess)...)
 	resp.Diagnostics.Append(holdPlatformFingerprints(ctx, r.meta, resp.Private, state.SSHAccess, prior.SSHAccess.IsNull())...)

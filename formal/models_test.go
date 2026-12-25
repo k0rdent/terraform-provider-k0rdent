@@ -253,7 +253,7 @@ func modelChecks(t *testing.T) []modelCheck {
 		{"PoolScale-trust-omission", poolModel, planted(t, poolModel, "trust-omission"), tlcInvariantExit, "Invariant GuardBeforeWrites is violated."},
 		{"PoolScale-trust-preflight", poolModel, planted(t, poolModel, "trust-preflight"), tlcInvariantExit, "Invariant NoWriteAfterCountLoss is violated."},
 		{"PoolScale-ignore-direction", poolModel, planted(t, poolModel, "ignore-direction"), tlcInvariantExit, "Invariant NoWriteAfterReversal is violated."},
-		{"PoolScale-credit-foreign-short", poolModel, planted(t, poolModel, "credit-foreign-short"), tlcInvariantExit, "Invariant NoWriteAfterForeignShort is violated."},
+		{"PoolScale-grow-by-difference", poolModel, planted(t, poolModel, "grow-by-difference"), tlcInvariantExit, "Invariant NoGrowthPastTarget is violated."},
 		{"PoolScale-skip-replacement", poolModel, planted(t, poolModel, "skip-replacement"), tlcInvariantExit, "Invariant ScaleOnlyGrows is violated."},
 		{"PoolScale-skip-catalog", poolModel, planted(t, poolModel, "skip-catalog"), tlcInvariantExit, "Invariant NoWriteAfterCatalogRefusal is violated."},
 		{"PoolScale-keep-unanswered", poolModel, planted(t, poolModel, "keep-unanswered"), tlcInvariantExit, "Invariant KeptReplacementAnswered is violated."},

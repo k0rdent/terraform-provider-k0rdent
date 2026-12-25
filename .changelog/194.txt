@@ -139,7 +139,7 @@ resource/k0rdent_kubernetes_cluster: Refuse recovery by create token when any no
 ```
 
 ```release-note:enhancement
-resource/k0rdent_instance_group: Set `release_instances` to release named hosts when reducing a pool's count. A retry verifies the recorded members before completing a release or recovering an interrupted scale.
+resource/k0rdent_instance_group: Set `release_instances` to release named hosts when reducing a pool's count. After a lost answer, an interrupted apply or a failed release, apply again. The provider waits for an operation that's still running, then sends only what's left.
 ```
 
 ```release-note:enhancement
@@ -311,7 +311,7 @@ resource/k0rdent_kubernetes_cluster: Report why a scale failed when the cluster 
 ```
 
 ```release-note:enhancement
-resource/k0rdent_instance_group: Report why a scale failed and warn on the next plan when the desired size still needs correction
+resource/k0rdent_instance_group: Report why a scale failed. If it added only some of its hosts, apply again to finish it
 ```
 
 ```release-note:bug

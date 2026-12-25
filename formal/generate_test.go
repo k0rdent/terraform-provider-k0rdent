@@ -849,7 +849,7 @@ func modelCases(model string, m machine, rng *rand.Rand, project func([]step) ([
 // Keep the extra TLC cases out of the seeded draw. The import & carried
 // resize fixtures cover refusals. TestEmptyPoolScaleGuardWithSparseState
 // covers adoption, zero & omission. Refused growth resends have their own
-// provider protocol tests because the replay can't represent execution IDs.
+// provider protocol tests because the replay can't refuse a resend.
 func projectScaleReplay(m *machine) error {
 	m.initial = slices.DeleteFunc(m.initial, func(id string) bool {
 		return field(m.states[id], "scenario", "confirmed") != nil ||

@@ -226,6 +226,7 @@ func instanceGroupPoolSizes(group instancegroup.Group, plannedSizes map[string]i
 		if size, planned := plannedSizes[pool.Pool]; planned && size == pool.Desired {
 			continue
 		}
+		// warnSurplusHosts reports hosts above the desired size.
 		sizes[pool.Pool] = min(pool.Desired, pool.Held)
 	}
 	return sizes
