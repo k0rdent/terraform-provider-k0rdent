@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"context"
 	"fmt"
+	"slices"
 	"strings"
 
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/realapi"
@@ -119,13 +120,15 @@ func (d *hardwareReleaseDriver) runHardwarePipelineCases(ctx context.Context, st
 	if step.Step == stepPipeline {
 		return d.runMake(ctx, step, append(args, pipelineAcceptanceSelector(cases)), cases)
 	}
-	for _, name := range cases {
-		fmt.Fprintf(d.report, "Run %s on %s.\n", name, step.CLI)
-		if err := d.runMake(ctx, step, append(args, pipelineCaseSelector(name)), []string{name}); err != nil {
-			return fmt.Errorf("%s: %w", name, err)
-		}
+	lanes, err := d.pipelineLanes(ctx)
+	if err != nil {
+		return err
 	}
-	return nil
+	shared := *d
+	shared.report = &lockedWriter{w: d.report}
+	return shared.runCases(ctx, step, cases, lanes, func(name string) error {
+		return shared.runMake(ctx, step, append(slices.Clone(args), pipelineCaseSelector(name)), []string{name})
+	})
 }
 
 func pipelineCaseSelector(name string) string {
