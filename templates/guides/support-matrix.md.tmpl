@@ -7,7 +7,7 @@ description: |-
 
 # Support matrix
 
-What CI tests and which platform releases have been tested on hardware.
+What CI tests, and the platform API each provider version targets.
 
 ## Terraform and OpenTofu
 
@@ -44,20 +44,27 @@ Some features need a minimum Terraform version, from its changelog:
 
 ## The k0rdent platform
 
-| Provider version | Platform release tested on hardware | API target | CLI versions tested on hardware |
-| --- | --- | --- | --- |
-| 0.2.0 | Pending release evidence | v1.3.2 | Pending release evidence |
+| Provider version | API target |
+| --- | --- |
+| 0.2.0 | v1.3.2 |
 
 - The client is generated from API v1.3.2.
 - API v1.3.1 remains supported. The provider refuses to grow empty worker pools on that API.
 - CI checks which API version was used to compare the simulator with the platform.
 - The contract version and the provider version change separately.
 
-The API contract identifies what the client was built against. Hardware
-qualification remains pending until a run records the deployed build, CLI
-version, authenticated readiness and teardown. See
-[ClusterType upgrades](cluster-type-upgrades.md) for an operation whose
-availability depends on the deployed build.
+From 0.2.0 on, the release process tests each version against platforms
+running its API target, in a local stack and on hardware. Every Terraform and
+OpenTofu version in the acceptance suite above runs the pipeline checks on both.
+On hardware, only Terraform 1.15.5 also runs the state upgrade, storage and
+walkthrough checks. The release workflow refuses to publish
+a version without signed records of both runs. The version's GitHub release
+notes name any hardware check that was waived or is still waiting for hardware.
+
+The API contract identifies what the client was built against. A deployment on
+that API can still lack an operation. See
+[ClusterType upgrades](cluster-type-upgrades.md) for one whose availability
+depends on the deployed build.
 
 ## Version mismatches
 
