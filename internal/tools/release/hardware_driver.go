@@ -43,6 +43,8 @@ type hardwareReleaseDriver struct {
 type hardwareProgress struct {
 	Scope   string         `json:"scope"`
 	Receipt releaseReceipt `json:"receipt"`
+	// Cases holds the passed cases of each stage that hasn't passed yet.
+	Cases map[string][]string `json:"cases,omitempty"`
 }
 
 type hardwareJournalEntry struct {
@@ -162,7 +164,7 @@ func newHardwareReleaseDriver(e env, report io.Writer) (*hardwareReleaseDriver, 
 	}, "\x00")))
 	return &hardwareReleaseDriver{
 		do: e, directory: outputDir, cliDir: cliDir, report: report,
-		progress: hardwareProgress{Scope: fmt.Sprintf("%x", scope), Receipt: receipt},
+		progress: hardwareProgress{Scope: fmt.Sprintf("%x", scope), Receipt: receipt, Cases: map[string][]string{}},
 	}, nil
 }
 
@@ -251,6 +253,9 @@ func (d *hardwareReleaseDriver) restoreProgress(from string) error {
 		return errors.New("the previous hardware progress used a different Go version")
 	}
 	d.progress.Receipt.Steps = progress.Receipt.Steps
+	if progress.Cases != nil {
+		d.progress.Cases = progress.Cases
+	}
 	return nil
 }
 
