@@ -273,7 +273,8 @@ func raiseDeleteTimeoutAdvice(what, kind string) string {
 	return fmt.Sprintf(" If %s routinely takes this long, raise `delete` in the resource's `timeouts` "+
 		"block and apply before destroying, since a destroy reads its timeout from state. That doesn't work "+
 		"for a tainted %s: apply replaces it, and the destroy half of that replacement still reads the old "+
-		"timeout.", what, kind)
+		"timeout. Nor does it work while the platform deletes a %s that never finished creating: that apply is "+
+		"refused, so run `terraform destroy` again instead.", what, kind, kind)
 }
 
 func taintedDeleteRetry(kind string) string {

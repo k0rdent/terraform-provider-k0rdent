@@ -9,7 +9,6 @@ import (
 	"strings"
 	"sync"
 	"time"
-	"unicode"
 
 	"github.com/hashicorp/terraform-plugin-framework/diag"
 
@@ -226,12 +225,6 @@ func resolveBool(attr, envSuffix string, block *bool, raw string, diags *diag.Di
 	return v
 }
 
-var apiVersionSegment = regexp.MustCompile(`^v[0-9]+$`)
-
-func hasControlCharacter(value string) bool {
-	return strings.ContainsFunc(value, unicode.IsControl)
-}
-
 func validateEndpoint(endpoint string) diag.Diagnostics {
 	var diags diag.Diagnostics
 
@@ -246,6 +239,23 @@ func validateEndpoint(endpoint string) diag.Diagnostics {
 				problem, endpoint, DefaultEndpoint, EnvVar(envEndpoint),
 			),
 		)
+	}
+
+	// The other messages quote the endpoint. A malformed one can hold a password
+	// that url.Parse doesn't find, so any @ is refused before them.
+	if strings.Contains(endpoint, "@") {
+		diags.AddError(
+			"The API endpoint has a user name or password in it",
+			fmt.Sprintf(
+				"The endpoint contains an `@`, which separates a user name or password from the host. The value "+
+					"isn't shown here, because it can hold a password.\n\n"+
+					"Give the scheme and host only, for example %q, with the `endpoint` attribute in the "+
+					"provider block or the %s environment variable. The provider signs in with %s and %s. If the `@` "+
+					"belongs to a base path, write it as `%%40`.",
+				DefaultEndpoint, EnvVar(envEndpoint), EnvVar(envClientID), EnvVar(envClientSecret),
+			),
+		)
+		return diags
 	}
 
 	u, err := url.Parse(endpoint)
@@ -302,27 +312,6 @@ func validateEndpoint(endpoint string) diag.Diagnostics {
 	}
 
 	return diags
-}
-
-// canonicalEndpoint gives one spelling to endpoints that reach the same API,
-// so provider aliases share reservations and locks.
-func canonicalEndpoint(endpoint string) string {
-	u, err := url.Parse(endpoint)
-	if err != nil {
-		return endpoint
-	}
-	u.Host = strings.ToLower(u.Host)
-	defaultPort := map[string]string{"http": ":80", schemeHTTPS: ":443"}[u.Scheme]
-	u.Host = strings.TrimSuffix(u.Host, defaultPort)
-	return strings.TrimRight(u.String(), "/")
-}
-
-func endpointIsLoopback(endpoint string) bool {
-	u, err := url.Parse(endpoint)
-	if err != nil || u.Host == "" {
-		return false
-	}
-	return k0rdent.IsLoopbackHost(u.Hostname())
 }
 
 var pathSegment = regexp.MustCompile(`^[a-z]([-a-z0-9]*[a-z0-9])?$`)
