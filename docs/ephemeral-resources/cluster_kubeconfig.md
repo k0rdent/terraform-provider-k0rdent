@@ -156,7 +156,7 @@ ephemeral "k0rdent_cluster_kubeconfig" "example" {
   cluster_id = "training-01"
 
   timeouts {
-    open = "45m"
+    open = "2h"
   }
 }
 ```

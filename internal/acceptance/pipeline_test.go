@@ -471,7 +471,7 @@ func pipelineModuleConfig(plain bool) string {
 	poolStart := strings.Index(config, "  node_pool = {")
 	poolEnd := strings.Index(config[poolStart:], "\n  }\n  timeouts {")
 	config = config[:poolStart] + "  node_pool         = var.node_pool\n" + config[poolStart+poolEnd+5:]
-	config = strings.Replace(config, `create = "10m"`, "create = var.create_timeout", 1)
+	config = strings.Replace(config, `create = "3h"`, "create = var.create_timeout", 1)
 	if plain {
 		begin := strings.Index(config, "data "+strconv.Quote(clusterType+"s"))
 		end := strings.Index(config[begin:], "resource "+strconv.Quote(clusterType))

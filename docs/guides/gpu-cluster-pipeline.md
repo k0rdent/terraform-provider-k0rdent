@@ -82,10 +82,15 @@ later 1.3.x builds. On affected deployments, start a GPU pool you plan to use
 later at a positive count within its bounds.
 [Scale from zero](../resources/kubernetes_cluster.md#known-platform-limitations)
 
-For each entry, copy the complete preset `labels` map and `taints` set from
-the pinned version. Omit either field if the catalog has none. For a taint
-without a value, omit `value`. Omit `endpoint` to use the provider's usual
-endpoint resolution. Credentials go in the environment.
+Set `labels` and `taints` to replace the pool's whole default set. Omit either
+field when you create the cluster to keep the ClusterType's defaults. If you
+set `taints` and omit them later, the pool loses its taints. Setting either
+field needs API v1.3.2-rc.2 or later. Keys can have a DNS prefix, such as `example.com/pool`, or none, such
+as `dedicated`. For a taint without a value, omit `value`.
+[Worker pool labels and taints](worker-pool-metadata.md)
+
+Omit `endpoint` to use the provider's usual endpoint resolution. Credentials go
+in the environment.
 
 ## Plan and create
 
@@ -103,9 +108,9 @@ terraform apply
 ```
 
 The plan fails if a worker pool is missing, a pool ID is unknown, a count is
-outside its bounds or the expected labels or taints differ from the catalog.
-Terraform sends each worker pool's count. The platform uses its defaults
-for the control plane.
+outside its bounds or the platform doesn't accept a label or taint. Terraform
+sends each worker pool's count, and the labels and taints you set. The
+platform uses its defaults for the control plane.
 
 The apply exposes the cluster's `uid`, `api_endpoint` and
 `cluster_ca_certificate`. The CA is PEM when the platform supplies it. A
@@ -117,7 +122,7 @@ In API v1.3.1, `getCluster` reports the control-plane endpoint when available.
 
 ## Schedule workloads
 
-The platform registers workers with their pool's preset labels and taints.
+The platform registers workers with their pool's labels and taints.
 Worker labels require a ClusterTemplate built with the `cluster-nico` chart
 0.11.2 or later. Use those labels in a Pod's `nodeSelector` to choose a pool,
 and add tolerations for the taints on that pool. A toleration permits
@@ -137,14 +142,13 @@ tolerations:
 ```
 
 Request the GPU resource advertised by the cluster in the container's
-resource limits. For system workloads, select the system pool's preset label
+resource limits. For system workloads, select the system pool's label
 and `kubernetes.io/arch: amd64`. Tolerate any applicable system pool taints.
 Check that the expected GPU resource appears in the worker nodes' capacity
 before scheduling GPU workloads. Ask the platform operator which GPU setup
 the selected image provides.
 
-The example checks your inputs against the pinned catalog. Check the Kubernetes
-Nodes themselves to see their current labels and taints. On API v1.3.2,
+Check the Kubernetes Nodes themselves to see their current labels and taints. On API v1.3.2,
 Terraform refresh reads each worker pool's own labels and taints. When Terraform
 creates a cluster, the API copies the ClusterType defaults into each pool.
 Upgrades keep the pool's own values. On API v1.3.1, refresh reads the worker pool
@@ -230,14 +234,6 @@ locals {
     if var.worker_pools[id].node_count < coalesce(pool.node_count_min, 0) ||
     (pool.node_count_max == null ? false : var.worker_pools[id].node_count > pool.node_count_max)
   ]
-  mismatched_labels = [
-    for id, pool in local.named_workers : id
-    if tomap(coalesce(pool.labels, {})) != var.worker_pools[id].labels
-  ]
-  mismatched_taints = [
-    for id, pool in local.named_workers : id
-    if toset(coalesce(pool.taints, [])) != var.worker_pools[id].taints
-  ]
 }
 
 resource "k0rdent_kubernetes_cluster" "pipeline" {
@@ -245,7 +241,12 @@ resource "k0rdent_kubernetes_cluster" "pipeline" {
   cluster_type = data.k0rdent_cluster_type_version.pinned.self_link
 
   node_pool = {
-    for id, pool in var.worker_pools : id => { node_count = pool.node_count }
+    for id, pool in var.worker_pools : id => {
+      node_count = pool.node_count
+      # Null keeps the ClusterType's defaults. The provider checks the rest.
+      labels = pool.labels
+      taints = pool.taints
+    }
   }
 
   lifecycle {
@@ -264,14 +265,6 @@ resource "k0rdent_kubernetes_cluster" "pipeline" {
     precondition {
       condition     = length(local.out_of_bounds) == 0
       error_message = "Use counts within the pinned ClusterType version's bounds. Check pools: ${join(", ", local.out_of_bounds)}."
-    }
-    precondition {
-      condition     = length(local.mismatched_labels) == 0
-      error_message = "Expected labels must match the platform presets. Check pools: ${join(", ", local.mismatched_labels)}."
-    }
-    precondition {
-      condition     = length(local.mismatched_taints) == 0
-      error_message = "Expected taints must match the platform presets. Check pools: ${join(", ", local.mismatched_taints)}."
     }
   }
 }
@@ -350,14 +343,14 @@ variable "system_pool_id" {
 variable "worker_pools" {
   type = map(object({
     node_count = number
-    labels     = optional(map(string), {})
-    taints = optional(set(object({
+    labels     = optional(map(string))
+    taints = optional(list(object({
       key    = string
       value  = optional(string)
       effect = string
-    })), [])
+    })))
   }))
-  description = "Counts and expected preset scheduling metadata for every worker pool, keyed by pool ID."
+  description = "Node count, labels and taints for every worker pool, keyed by pool ID. Leave labels or taints out to keep the ClusterType's defaults."
   nullable    = false
 
   validation {

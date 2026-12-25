@@ -63,7 +63,8 @@ func (r *clusterResource) Schema(ctx context.Context, _ resource.SchemaRequest, 
 			nameRegion:  regionAttribute(),
 			nameProject: projectAttribute(),
 			"id":        hardwareIDAttribute("Cluster"),
-			"uid":       uidAttribute(nameCluster),
+			"uid": uidAttributeWithRefresh(nameCluster, "warns and keeps the original one in state. "+
+				"A destroy then removes only the state entry, and the other cluster stays."),
 			"create_receipt_digest": computedResourceString("Digest of the cluster's create receipt. Terraform retains this computed value " +
 				"so replacement can verify ownership before deleting the recorded cluster."),
 			nameClusterType: schema.StringAttribute{

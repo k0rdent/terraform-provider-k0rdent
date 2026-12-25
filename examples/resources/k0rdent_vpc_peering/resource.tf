@@ -24,8 +24,9 @@ resource "k0rdent_vpc_peering" "to_inference" {
 
   display_name = "Training to inference"
 
-  # Set only at creation, like the provider's `default_tags` here. Later
-  # changes are ignored, with a warning in the plan.
+  # Set only at creation. Changing these later replaces the peering. Later
+  # changes to the provider's `default_tags` don't reach it, and the plan
+  # warns.
   tags = {
     team = "ml-platform"
   }

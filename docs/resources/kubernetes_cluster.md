@@ -63,10 +63,6 @@ resource "k0rdent_kubernetes_cluster" "training" {
   ssh_public_keys_wo = {
     ops = [trimspace(var.ops_public_key)]
   }
-
-  timeouts {
-    create = "45m"
-  }
 }
 
 # Pinned to a version. Change `version_id` to a later one to upgrade in place.
@@ -230,7 +226,7 @@ It can be raised in place and never lowered: a lower value is refused at plan ti
 - `self_link` (String) Platform-defined reference to this cluster.
 - `state` (String) Lifecycle state as last read. This resource waits for a settled state, so it is normally `active`. If the platform reports `failed`, the plan warns with the platform's reason. It plans an update that waits for recovery unless `on_failed` is `keep` or a cancelled operation left it `failed`. A failed create retained with [`on_create_timeout = "keep"`](#optional) is an exception to the provider's replacement guard. It can plan replacement without `allow_replace` when the failure policy allows it. The original non-cancelled execution, UID, completion time and failed state must still match.
 - `tags_all` (Map of String) All tags the platform holds for this resource. The provider merges `default_tags` with the resource's `tags`. The resource value wins if both set the same key. Known at plan whenever both are, so the plan shows the result. The provider's create token never appears here.
-- `uid` (String) The platform's unique id for this cluster, a UUID. Unlike `id`, it's never reused: another cluster created later under the same `id` gets a different one. A refresh that finds another uid under `id` drops the cluster from state with a warning rather than adopting the other one.
+- `uid` (String) The platform's unique id for this cluster, a UUID. Unlike `id`, it's never reused: another cluster created later under the same `id` gets a different one. A refresh that finds another uid under `id` warns and keeps the original one in state. A destroy then removes only the state entry, and the other cluster stays.
 - `vpc` (String) Id of the VPC this cluster brought with it. Name the VPC through this attribute. When a new cluster with `adopt_only = false` reaches `active`, the provider waits for the platform to list the VPC. It waits up to 2 minutes, within the create timeout. If it still isn't listed, the apply keeps the cluster with this attribute null and warns. If you rerun `terraform apply` after an interrupted create and the cluster is already `active`, the provider can skip the wait. In that case, `vpc` can stay null without a warning. A later refresh reads the ID once the API lists the VPC. A data source can leave the ID unknown at plan time. This attribute stays known during an update, so dependent peerings and security group bindings avoid replacement. A peering takes it as `vpc`, and a peering in this project that points at it takes it as `remote_vpc`.
 
 <a id="nestedatt--node_pool"></a>
@@ -337,9 +333,9 @@ resource "k0rdent_kubernetes_cluster" "example" {
   cluster_type = "/v1/regions/us-texas-1/compute/cluster-types/gpu-training"
 
   timeouts {
-    create = "45m"
-    update = "45m"
-    delete = "45m"
+    create = "3h"
+    update = "2h"
+    delete = "3h"
   }
 }
 ```
@@ -354,6 +350,10 @@ Durations vary with how long the hardware takes to provision.
   destroy) took 2h58m. The upgrade stage's full case took about 1h39m.
 - Earlier production runs took about 60m to create a cluster and about 56m
   to destroy one.
+
+In other hardware runs, a control plane alone took 29 to 57 minutes. A
+cluster with one worker usually took just under 2 hours, and once 2h35m. Keep
+`timeouts.create` above the longest time you expect.
 
 ## Related
 

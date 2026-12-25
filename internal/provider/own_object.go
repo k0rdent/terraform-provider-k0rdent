@@ -353,11 +353,14 @@ func uidDescription(kind string) string {
 }
 
 func uidAttribute(kind string) schema.StringAttribute {
+	return uidAttributeWithRefresh(kind, fmt.Sprintf("drops the %s from state with a warning rather than adopting the other one.", kind))
+}
+
+func uidAttributeWithRefresh(kind, refresh string) schema.StringAttribute {
 	return schema.StringAttribute{
-		Computed: true,
-		MarkdownDescription: uidDescription(kind) + fmt.Sprintf(" A refresh that finds another uid under `id` "+
-			"drops the %s from state with a warning rather than adopting the other one.", kind),
-		PlanModifiers: []planmodifier.String{stringplanmodifier.UseNonNullStateForUnknown()},
+		Computed:            true,
+		MarkdownDescription: uidDescription(kind) + " A refresh that finds another uid under `id` " + refresh,
+		PlanModifiers:       []planmodifier.String{stringplanmodifier.UseNonNullStateForUnknown()},
 	}
 }
 

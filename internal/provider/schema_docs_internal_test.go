@@ -519,10 +519,10 @@ func checkDocumentedTimeoutDefaults(t *testing.T, page, got string, s schemadocs
 		foundExample := false
 		for _, line := range strings.Split(got, "\n") {
 			fields := strings.Fields(line)
-			foundExample = foundExample || len(fields) == 3 && fields[0] == op.name && fields[1] == "=" && fields[2] == `"45m"`
+			foundExample = foundExample || len(fields) == 3 && fields[0] == op.name && fields[1] == "=" && fields[2] == strconv.Quote(schemaprose.ShortDuration(def))
 		}
 		if !foundExample {
-			t.Errorf("%s: timeout example doesn't set %q", page, op.name)
+			t.Errorf("%s: timeout example doesn't set %q to its default, %s", page, op.name, schemaprose.ShortDuration(def))
 		}
 	}
 }
