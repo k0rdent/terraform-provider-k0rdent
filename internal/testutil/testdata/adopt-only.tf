@@ -78,7 +78,7 @@ resource "k0rdent_kubernetes_cluster" "test" {
     "gpu-workers" = { node_count = 2 }
   }
   timeouts {
-    create = "10m"
+    create = "3h"
   }
   lifecycle {
     postcondition {

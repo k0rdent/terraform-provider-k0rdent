@@ -1,7 +1,7 @@
 # The demo configuration. `make demo` runs Terraform against this directory,
 # pointed at a local fake control plane.
 #
-# Edit this file. Change `worker_nodes`, add a tag or rename the cluster, then
+# Edit this file. Change `worker_nodes` or add a tag, then
 # run `terraform plan` and `terraform apply` here. `make demo-up` leaves the
 # fake running between runs.
 
@@ -122,7 +122,7 @@ variable "project" {
 
 variable "cluster_name" {
   type        = string
-  description = "Cluster id. Edit this and re-apply to see a replacement plan."
+  description = "Cluster id. Changing it would replace the cluster and the instance group, so the plan is refused unless both set `allow_replace = true`."
   default     = "tf-demo"
 }
 

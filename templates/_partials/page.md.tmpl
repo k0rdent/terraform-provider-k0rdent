@@ -65,6 +65,15 @@ A busy wait can expire before acceptance. After an accepted delete, the next `te
 {{- else if eq .Page "resources/instance_group" }}
   id           = "training-01-hosts"
   cluster_type = "/v1/regions/us-texas-1/compute/cluster-types/gpu-training"
+
+  ssh_access = [{
+    username        = "ops"
+    ssh_public_keys = [trimspace(file("ops.pub"))]
+  }]
+
+  node_pool = {
+    gpu-workers = { size = 4 }
+  }
 {{- else if eq .Page "resources/file_store" }}
   share_type   = "general"
   capacity_gib = 16384
@@ -95,7 +104,7 @@ A busy wait can expire before acceptance. After an accepted delete, the next `te
 
 {{ .Indent }}timeouts {
 {{ range .Timeouts -}}
-{{ $.Indent }}  {{ printf "%-*s" $.Width .Name }} = "45m"
+{{ $.Indent }}  {{ printf "%-*s" $.Width .Name }} = "{{ .Default }}"
 {{ end -}}
 {{ .Indent }}}
 {{ if eq .Kind "action" }}  }
@@ -115,6 +124,10 @@ Durations vary with how long the hardware takes to provision.
   destroy) took 2h58m. The upgrade stage's full case took about 1h39m.
 - Earlier production runs took about 60m to create a cluster and about 56m
   to destroy one.
+
+In other hardware runs, a control plane alone took 29 to 57 minutes. A
+cluster with one worker usually took just under 2 hours, and once 2h35m. Keep
+`timeouts.create` above the longest time you expect.
 {{- end }}
 {{- if .Links }}
 {{ if .Timeouts }}

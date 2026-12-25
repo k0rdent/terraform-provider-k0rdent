@@ -82,8 +82,8 @@ func (a *clusterCancelOperationAction) Schema(ctx context.Context, _ action.Sche
 			"asks for the scale again, and its apply fails. To plan clean, set `node_count` to the count " +
 			"the plan shows the cluster has. After a cancelled upgrade, the platform records the old " +
 			"version, though the cluster may already run the new one. A plan whose `cluster_type` names the " +
-			"new version fails, and so does `terraform destroy`, which plans first. To plan clean, set " +
-			"`cluster_type` to the version the error names.\n\nA plan that invokes it reads the cluster and " +
+			"new version warns, and its apply fails. `terraform destroy` still works. To plan clean, set " +
+			"`cluster_type` to the version the warning names.\n\nA plan that invokes it reads the cluster and " +
 			"warns what it will cancel. Left unpinned, the invoke cancels whatever is running when it runs, " +
 			"which can be an operation that started after the plan. Set `execution_id` to cancel only the " +
 			"one the plan read.\n\nThe action succeeds with a warning if nothing is in flight. This includes " +

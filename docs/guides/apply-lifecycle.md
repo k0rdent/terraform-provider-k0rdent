@@ -130,8 +130,11 @@ one of the proofs it already trusts for a create that finishes:
   kept the same way.
 - **A second interrupt or SIGTERM arrived before Terraform finished stopping.**
   Terraform exits at once, so an object can be left with no row at any of
-  these points. OpenTofu 1.13.11 can need a third. GNU `timeout` sends two
-  SIGTERMs, so run `timeout --foreground`, which sends one.
+  these points. OpenTofu 1.13.11 can need a third. GNU `timeout`
+  directly in front of `terraform` sends it two SIGTERMs, so add
+  `--foreground`, which sends one. Leave `--foreground` off when `timeout`
+  runs a script, because then only the script gets the signal and Terraform
+  keeps running.
 - **The run was interrupted before the provider verified a UID**, and no
   answer arrived in those 5 seconds. Nothing ties a row to this create, so
   the provider either records none or returns the error that taints it. The
@@ -280,6 +283,10 @@ The provider records a create receipt for some clusters, networks and
 security groups. If the platform stops returning a receipt that Terraform
 recorded, the provider refuses to delete the object and keeps it in state.
 A missing receipt alone cannot show that another deployment took ownership.
+
+Applying with provider v0.1.0 also removes the receipt. If that happened after
+a rollback, follow
+[Roll back to v0.1.0 with create tokens](upgrade-to-1-0.md#roll-back-to-v010-with-create-tokens).
 
 Check the object's UID and ownership with the platform operator. If the
 platform reports the original receipt again, run a fresh destroy plan and

@@ -62,7 +62,8 @@ func (r *instanceGroupResource) Schema(ctx context.Context, _ resource.SchemaReq
 				MarkdownDescription: "Instance IDs to release in place, keyed by node pool ID. Lower each affected pool's " +
 					"`node_pool` size in the same plan by the number of named hosts still present. " +
 					"The IDs must be known at plan time. The plan lists the exact releases and ignores IDs that already left the group. " +
-					"Deprovision the selected hosts before applying. Apply shrink and growth separately. " +
+					"Deprovision the selected hosts before applying, with the platform API's instance group `deprovision` operation. " +
+					"The provider has no operation for that. Apply shrink and growth separately. " +
 					"A decrease that names no remaining hosts requires guarded replacement.",
 			},
 			nameNodePool: schema.MapNestedAttribute{

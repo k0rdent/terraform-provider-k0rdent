@@ -123,9 +123,9 @@ resource "k0rdent_vpc_security_groups" "example" {
   security_groups = ["office-access"]
 
   timeouts {
-    create = "45m"
-    update = "45m"
-    delete = "45m"
+    create = "2h"
+    update = "2h"
+    delete = "2h"
   }
 }
 ```
