@@ -968,6 +968,7 @@ process on loopback with basic auth.
 | Finish a saved rename and scale update after runner loss without resending the accepted rename | `TestAccPipeline_KilledUpdate` |
 | Replay the same saved apply when a DELETE or PATCH did not reach the platform | `TestAccPipeline_UnansweredWrite` |
 | Set the configured token on an existing cluster, then adopt the same UID from fresh state | `TestAccPipeline_TokenToAnOlderCluster` |
+| Run the checks that leave a cluster alone on one shared cluster, to find bugs early on hardware. It isn't release proof | `TestAccPipeline_SharedCluster` |
 | Upgrade state written by the previous release, check scaling and set its create token, then move the singleton to its keyed address and destroy the same UID in the original state | `TestAccPipeline_UpgradeFromPreviousRelease` |
 
 On Unix, `make testacc` runs
