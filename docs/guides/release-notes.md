@@ -7,7 +7,11 @@ description: |-
 
 # Release notes
 
-## 0.2.0 (Unreleased)
+## [Unreleased]
+
+No changes yet.
+
+## 0.2.0 (December 28, 2026)
 
 BREAKING CHANGES:
 
@@ -17,6 +21,7 @@ BREAKING CHANGES:
 
 NOTES:
 
+* provider: Require TLS 1.2 or later for platform API and cluster relay connections. The provider rejects server certificates with RSA keys below 2048 bits or ECDSA keys below 256 bits.
 * provider: Warn when a platform API operation advertises a deprecation or sunset date in its HTTP response.
 * provider: Document pre-1.0 version constraints and publish the [0.2 upgrade guide](upgrade-to-0-2.md), examples, support and release verification on the registries.
 * provider: Check the live object's identity and ownership before writes and write retries. If the provider can't verify ownership, check the object and explicitly import it before retrying.
@@ -35,12 +40,16 @@ ENHANCEMENTS:
 
 * provider: Set `api_version` per provider alias, with `K0RDENT_API_VERSION` as the fallback.
 * resource/k0rdent_kubernetes_cluster: Add an optional write-only `create_token` for recovering an interrupted create. A retry can recover a settled cluster when the original ID, token and create inputs match. Add `on_create_timeout = "keep"` to retain a verified create in state without taint when the wait times out.
-* resource/k0rdent_kubernetes_cluster: Read the cluster's `uid`, `api_endpoint` and `cluster_ca_certificate` when the platform reports them. Read worker pool `labels` and `taints` from the bound ClusterType version.
+* resource/k0rdent_kubernetes_cluster: Read the cluster's `uid`, `api_endpoint` and `cluster_ca_certificate` when the platform reports them.
+* resource/k0rdent_kubernetes_cluster: Set a worker pool's `node_pool.labels` and `node_pool.taints` at create and change them in place. Leave them out to keep the platform's set. The new read-only `node_pool.effective_taints` reports the pool's whole set of taints, including ClusterType defaults. This needs API v1.3.2-rc.2 or later.
 * data-source/k0rdent_kubernetes_cluster: Read `uid`, `api_endpoint` and `cluster_ca_certificate`.
 * resource/k0rdent_instance_group: Read the group's `uid`. If a scale adds only some of its hosts, apply again. The provider sets the pool's desired size to the hosts it holds, then grows from there.
 * resource/k0rdent_instance_group: Set `release_instances` to release named hosts when reducing a pool's count. After a lost answer, an interrupted apply or a failed release, apply again. The provider waits for an operation that's still running, then sends only what's left.
 * data-source/k0rdent_instance: Expose the platform's hardware inventory in the singular and plural instance data sources.
 * data-source/k0rdent_instance_group: Read the group's `uid`.
+* data-source/k0rdent_instance: Read `last_power_action_error`, the reported reason the latest machine power operation failed. The plural instance data source also exposes it.
+* provider: Read `uid` on networks, subnets, security groups, VPC peerings, file stores, projects and VPC security group bindings.
+* provider: Set `on_create_timeout = "keep"` on instance groups, networks, subnets, security groups, VPC peerings and file stores to keep a timed-out create in state without taint. The next apply waits for the same object. The default stays `taint`.
 * provider: Networks, security groups, subnets, VPC peerings, file stores and projects derive a repeatable ID from an optional `create_token` when `id` is unset. Use a fresh token when replacing a resource whose ID was derived this way.
 * resource/k0rdent_webhook_subscription: Read `disabled_at` when the platform turns off a subscription after delivery failures. The singular and plural webhook subscription data sources also expose it.
 * resource/k0rdent_security_group: Warn on every plan when a rule permits all protocols from any source to any destination.
@@ -64,6 +73,7 @@ BUG FIXES:
 * provider: Fix the advice after a read fails while a create, a claim or a VPC security group binding waits, for example on an HTTP 500. The error said to apply again, which replaced the tainted object. It now gives the `terraform untaint` steps that keep it.
 * provider: Fix `terraform destroy` failing at plan when an earlier destroy of an unfinished create was interrupted or timed out. It now waits for the delete already under way. An apply still refuses without a write.
 * resource/k0rdent_kubernetes_cluster, resource/k0rdent_network and resource/k0rdent_security_group: Fix a second address with the same `id` and `create_token` adopting the object another address in state holds. Removing the second address then deleted the object. The provider now refuses the second address before it sends a write.
+* resource/k0rdent_kubernetes_cluster, resource/k0rdent_network and resource/k0rdent_security_group: Fix renaming an object that has a `create_token` without a `moved` block sometimes deleting it. The old address's delete and the new address's claim now take turns, and a delete that waited for a claim removes its old address from state and sends nothing.
 * provider: Keep one operation's short deadline or cancellation from failing other operations that wait on the same token request or webhook subscription list.
 * resource/k0rdent_webhook_subscription: Recover an interrupted create only by the UUID from its accepted response. Verify and import the subscription when the response didn't identify it.
 * provider: Keep the last verified identity and progress of an interrupted create so a later apply can resume it. Stop if the live object has a different UID, and report when the object has entered teardown.
@@ -82,12 +92,23 @@ BUG FIXES:
 * resource/k0rdent_vpc_peering: Expose the observed peering state and warn about failed peerings in the resource and singular data source.
 * resource/k0rdent_vpc_security_groups: Remember the accepted security group list when a wait is interrupted. Verify the settled list before the next edit and report differences without resending the earlier write.
 * data-source/k0rdent_webhook_deliveries: Read past repeated deliveries and warn if repeated cursors or a lack of progress leave the result short.
+* provider: Keep an object in state when a cancelled pipeline sends SIGTERM to the whole process group during its create. The next apply takes the object over instead of failing because it already exists.
+* provider: Refuse a user name or password in `endpoint` or `K0RDENT_ENDPOINT`. An endpoint with an `@` in it is refused.
+* provider: Refuse a private key given where `ssh_access` or `ssh_public_keys_wo` takes a public key, and never print the refused key.
+* resource/k0rdent_kubernetes_cluster, resource/k0rdent_network and resource/k0rdent_security_group: Show other changes made outside Terraform after something replaces the object's tags. The plan hid them when the provider's own create token tag was gone.
+* resource/k0rdent_kubernetes_cluster, resource/k0rdent_network and resource/k0rdent_security_group: Refuse to replace a tainted object whose create token tag no longer matches the recorded one. The new computed `create_token_digest` holds a digest of that token. After an upgrade, a refresh fills it.
+* resource/k0rdent_vpc_security_groups: Change or destroy a binding whose last change failed to apply. Both were refused, so a destroy left the cluster running. The next plan now sends the binding again instead of showing no changes.
+* resource/k0rdent_security_group: Change a group whose last rule change failed to apply. The next plan now sends the rules again instead of showing no changes.
+* resource/k0rdent_file_store: Change a store after a failed expansion or a failed consumer removal, and destroy it after a failed removal. After a failed expansion, `capacity_gib` can go back to the size before it. The next plan now sends the change again. A change or destroy sent while the platform repairs a grant by itself waits for it.
+* resource/k0rdent_kubernetes_cluster: Change `security_groups` on a cluster whose last group change, sent by Terraform, failed. The next plan now sends the groups again, unless `on_failed` is `keep` or the change was cancelled. If state has no record of that change, for example after a killed apply, an import or a change made outside Terraform, the apply refuses and gives the API request that finishes it.
+* resource/k0rdent_security_group: Fix the create failing with "Provider produced inconsistent result after apply" when a rule's `name` is empty, a prefix isn't in canonical form, such as `2001:DB8::/32`, or a port has leading zeros.
+* resource/k0rdent_kubernetes_cluster and resource/k0rdent_instance_group: Fix the create failing with "Provider produced inconsistent result after apply" when `sudo` or `display_name` in `ssh_access` is empty.
 
 DOCUMENTATION:
 
 * provider: Add [upgrade steps for 0.1.x](apply-lifecycle.md#upgrading-from-01x) and document how to recover an interrupted create or replace a resource.
 * resource/k0rdent_kubernetes_cluster: Show the [recovery module](import.md#recover-a-cluster-after-a-lost-runner) for importing before an unattended destroy.
-* provider: Record the pinned API in the [support matrix](support-matrix.md) and mark release hardware testing as pending.
+* provider: Record the pinned API in the [support matrix](support-matrix.md).
 
 ## 0.1.0 (November 6, 2026)
 
