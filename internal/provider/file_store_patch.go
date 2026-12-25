@@ -7,7 +7,6 @@ import (
 	"net/http"
 
 	"github.com/hashicorp/terraform-plugin-framework/diag"
-	"github.com/hashicorp/terraform-plugin-framework/types"
 	"github.com/hashicorp/terraform-plugin-log/tflog"
 
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent"
@@ -111,22 +110,28 @@ func grantsRefusedBy(store *filestore.FileStore, configured []string) diag.Diagn
 }
 
 func etagAfterWait(ctx context.Context, fresh *filestore.FileStore, prior fileStoreModel, sent *string) *string {
-	if fresh == nil || fresh.Etag == nil || sent == nil {
+	if fresh == nil {
 		return sent
 	}
-	var diags diag.Diagnostics
-	consumers := fileStoreConsumersFrom(ctx, *fresh, prior.Consumers, &diags)
+	now, diags := fileStoreState(ctx, *fresh, prior)
 	if diags.HasError() {
 		return sent
 	}
-	if !answeredString(fresh.DisplayName, prior.DisplayName).Equal(prior.DisplayName) ||
-		!answeredString(fresh.Description, prior.Description).Equal(prior.Description) ||
-		!types.Int64Value(fresh.CapacityGiB).Equal(prior.CapacityGiB) || !consumers.Equal(prior.Consumers) {
-		tflog.Info(ctx, "the file store changed while the update waited for it, so the update keeps the "+
-			"etag state holds and the platform can refuse it as a concurrent edit", map[string]any{nameStore: fresh.Id})
+	return etagOver(ctx, now, prior, sent)
+}
+
+// etagOver takes the newer etag unless a field an update writes has changed.
+func etagOver(ctx context.Context, now, prior fileStoreModel, sent *string) *string {
+	if sent == nil || now.Etag.ValueString() == "" {
 		return sent
 	}
-	return fresh.Etag
+	if !now.DisplayName.Equal(prior.DisplayName) || !now.Description.Equal(prior.Description) ||
+		!now.CapacityGiB.Equal(prior.CapacityGiB) || !now.Consumers.Equal(prior.Consumers) {
+		tflog.Info(ctx, "the file store changed since the plan read it, so the update keeps the "+
+			"etag state holds and the platform can refuse it as a concurrent edit", map[string]any{nameStore: now.ID.ValueString()})
+		return sent
+	}
+	return now.Etag.ValueStringPointer()
 }
 
 func (r *fileStoreResource) patchWithoutResend(ctx context.Context, p *fileStorePatch, refused sdkHTTPAnswer, diags *diag.Diagnostics) bool {

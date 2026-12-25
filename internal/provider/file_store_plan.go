@@ -154,7 +154,7 @@ func (r *fileStoreResource) ModifyPlan(ctx context.Context, req resource.ModifyP
 		return
 	}
 
-	replacing, allowed := planFileStoreReplacement(ctx, resp, plan, state)
+	replacing, allowed := planFileStoreReplacement(ctx, req.Private, resp, plan, state)
 	if !allowed {
 		return
 	}
@@ -169,7 +169,11 @@ func (r *fileStoreResource) ModifyPlan(ctx context.Context, req resource.ModifyP
 		return
 	}
 
-	if len(verdicts.resend) > 0 {
+	repairing := !replacing && stoppedChange(ctx, req.Private)
+	if repairing {
+		warnFileStoreRepair(ctx, req.Private, plan, state, &resp.Diagnostics)
+	}
+	if len(verdicts.resend) > 0 || repairing {
 		resp.Diagnostics.Append(resp.Plan.SetAttribute(ctx, path.Root("etag"), types.StringUnknown())...)
 		resp.Diagnostics.Append(resp.Plan.SetAttribute(ctx, path.Root("consumer_status"),
 			types.MapUnknown(fileStoreConsumerStatusType()))...)
@@ -180,15 +184,27 @@ func (r *fileStoreResource) ModifyPlan(ctx context.Context, req resource.ModifyP
 	} else if sameButOptIn(req.Plan.Raw, req.State.Raw) {
 		return
 	}
-	// After the re-send above, so it sees that as a change.
+	// After the re-send or repair above, so it sees that as a change.
 	planSettledState(ctx, fileStoreStates.settle, req, resp)
 }
 
-func planFileStoreReplacement(ctx context.Context, resp *resource.ModifyPlanResponse, plan, state fileStoreModel) (replacing, allowed bool) {
+func warnFileStoreRepair(ctx context.Context, private privateState, plan, state fileStoreModel, diags *diag.Diagnostics) {
+	warnRepairPlanned(diags, fileStoreKind, state.ID.ValueString())
+	if from, known := expansionStoppedFrom(ctx, private, state, diags); known && plan.CapacityGiB.Equal(state.CapacityGiB) {
+		diags.AddAttributeWarning(path.Root(nameCapacityGiB), "The file store's expansion hasn't landed",
+			fmt.Sprintf("The store grew from %d GiB in name only. If the expansion keeps failing, set `capacity_gib` back to %d.", from, from))
+	}
+}
+
+func planFileStoreReplacement(ctx context.Context, private privateState, resp *resource.ModifyPlanResponse, plan, state fileStoreModel) (replacing, allowed bool) {
 	replacing = len(resp.RequiresReplace) > 0 || !plan.ShareType.Equal(state.ShareType) ||
 		(!plan.ID.IsUnknown() && !plan.ID.Equal(state.ID))
 	if replacing {
 		warnOnDestroyingABoundStore(ctx, state, &resp.Diagnostics)
+	} else if lowered(state.CapacityGiB, plan.CapacityGiB) && stoppedChange(ctx, private) {
+		// Terraform plans before a destroy too, and only the platform's failure
+		// put the larger size in state. So the apply refuses what it can't prove.
+		return false, true
 	} else if lowered(state.CapacityGiB, plan.CapacityGiB) {
 		resp.Diagnostics.AddAttributeError(path.Root(nameCapacityGiB),
 			"A file store cannot be shrunk",

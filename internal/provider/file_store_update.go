@@ -3,13 +3,11 @@ package provider
 import (
 	"context"
 	"fmt"
-	"net/http"
 
 	"github.com/hashicorp/terraform-plugin-framework/diag"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent"
-	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent/filestore"
 )
 
 func (r *fileStoreResource) Update(ctx context.Context, req resource.UpdateRequest, resp *resource.UpdateResponse) {
@@ -49,6 +47,7 @@ func (r *fileStoreResource) Update(ctx context.Context, req resource.UpdateReque
 	}, "The file store disappeared during the update",
 		fmt.Sprintf("Reading %q after the change answered 404.", state.ID.ValueString()), &resp.Diagnostics)
 	if ok {
+		resp.Diagnostics.Append(recordStoppedChange(ctx, resp.Private, next)...)
 		resp.Diagnostics.Append(resp.State.Set(ctx, &next)...)
 		warnOnConsumerFailures(ctx, next, &resp.Diagnostics)
 	}
@@ -61,6 +60,12 @@ func (r *fileStoreResource) writeFileStoreUpdate(update scopedUpdate[fileStoreMo
 	if !ok {
 		return false, false
 	}
+	repairing := stoppedChange(ctx, priorPrivate)
+	from, to := state.CapacityGiB.ValueInt64(), plan.CapacityGiB.ValueInt64()
+	if earlier, known := expansionStoppedFrom(ctx, priorPrivate, state, ds); to < from && (!known || to < earlier) {
+		addUnknownExpansion(ds, state.ID.ValueString(), from, to)
+		return false, false
+	}
 	id := state.ID.ValueString()
 	patch := fileStorePatch{
 		target: target, id: id, grants: grants, prior: state, private: nextPrivate,
@@ -70,7 +75,7 @@ func (r *fileStoreResource) writeFileStoreUpdate(update scopedUpdate[fileStoreMo
 		return false, false
 	}
 	capacityChanged := !plan.CapacityGiB.Equal(state.CapacityGiB)
-	patch.restChanged = update.changed || capacityChanged
+	patch.restChanged = update.changed || capacityChanged || repairing
 	if !grants.sends() && !patch.restChanged {
 		return false, false
 	}
@@ -78,32 +83,15 @@ func (r *fileStoreResource) writeFileStoreUpdate(update scopedUpdate[fileStoreMo
 	if ds.HasError() {
 		return false, false
 	}
-	if update.observed.State.ValueString() == creatingState || state.State.ValueString() == creatingState && !update.observed.Etag.Equal(state.Etag) {
-		if err := r.awaitStoreUpdate(ctx, &patch); err != nil {
-			addWaitError(ds, "The file store did not settle before the change", err)
-			return false, false
-		}
-	}
+	// The platform moves the etag whenever it settles something itself, such as
+	// a create or its own repair of a grant.
+	patch.body.Etag = etagOver(ctx, update.observed, state, patch.body.Etag)
+	// Recorded first, so a lost answer still leaves the earlier size.
+	ds.Append(recordUndeliveredFrom(ctx, priorPrivate, nextPrivate, from, to)...)
 	applied := r.patch(ctx, &patch, ds)
 	// Grants and capacity changes still need a readiness check, even if
 	// the reply looks active. A metadata-only PATCH can finish synchronously.
-	return true, applied && (patch.body.Consumers != nil || capacityChanged || !patch.settled)
-}
-
-// An import may have captured the provisioning ETag. A confirmed busy
-// store must settle before PATCH, just as it must after a busy refusal.
-func (r *fileStoreResource) awaitStoreUpdate(ctx context.Context, patch *fileStorePatch) error {
-	read := r.reader(patch.target, patch.id)
-	var latest *filestore.FileStore
-	err := fileStoreStates.awaitSettled(ctx, r.meta.Wait, fileStoreProvisioning, func(ctx context.Context) (*filestore.FileStore, *http.Response, []byte, error) {
-		got, resp, raw, err := read(ctx)
-		latest = got
-		return got, resp, raw, err
-	})
-	if err == nil {
-		patch.body.Etag = etagAfterWait(ctx, latest, patch.prior, patch.body.Etag)
-	}
-	return err
+	return true, applied && (patch.body.Consumers != nil || capacityChanged || repairing || !patch.settled)
 }
 
 func updateRequest(ctx context.Context, plan, state fileStoreModel, md metadataFields, sendConsumers bool, diags *diag.Diagnostics) k0rdent.FileStoreUpdateRequest {

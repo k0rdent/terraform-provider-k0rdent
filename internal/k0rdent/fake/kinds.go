@@ -78,6 +78,10 @@ var (
 		name:     "vpc",
 		children: childRule{onlyWhile: "active", refuse: inUse},
 		rows:     func(o *objects) table[*fakeVPC] { return o.vpcs },
+		advance: func(_ *objects, v *fakeVPC) (bool, error) {
+			v.render.settle(&v.state, &v.reads, nil)
+			return false, nil
+		},
 	}
 
 	securityGroupKind = &kind[*fakeSecurityGroup]{
@@ -88,7 +92,11 @@ var (
 		deletableWhile:  []string{"active", "failed"},
 		deletingAgainOK: true,
 		rows:            func(o *objects) table[*fakeSecurityGroup] { return o.groupsSec },
-		duplicate:       alreadyExists("security group", ""),
+		advance: func(_ *objects, g *fakeSecurityGroup) (bool, error) {
+			g.render.settle(&g.state, &g.reads, g.displayName)
+			return false, nil
+		},
+		duplicate: alreadyExists("security group", ""),
 	}
 
 	peeringKind = &kind[*fakePeering]{

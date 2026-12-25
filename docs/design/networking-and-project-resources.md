@@ -66,6 +66,12 @@ is a guard that must stay. The code is in `internal/provider`.
   per-rule resource would race with itself.
 - An omitted `rules` keeps the platform's current rules and empty lists clear
   them, so both lists are sent with every change.
+- A `failed` group takes a PATCH, which is how a change that didn't render is
+  repaired. The group reads back with the new rules while they aren't in
+  force, so a refresh that reads `failed` plans an update that sends them
+  again. The apply refuses if the rules changed since the plan, so it can't
+  put older ones back. A VPC's binding works the same way, and its destroy
+  takes a `failed` VPC too.
 - A group still applying an earlier change refuses a PATCH. The PATCH is the
   whole desired state, so it's resent once the group settles.
 - `sourcePortRange` on an `icmp` rule is a 422, so `ValidateConfig` rejects it

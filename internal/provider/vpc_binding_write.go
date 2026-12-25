@@ -64,7 +64,13 @@ func (r *vpcSecurityGroupsResource) sendBinding(ctx context.Context, at bindingV
 	busy := newBusyRetry("setVPCSecurityGroups", r.meta.Wait, dep)
 	write, answer, waitErr := sendSDKUntilSettled(ctx, busy, func(ctx context.Context) (vpcapi.BindingWrite, behavior.Response, error) {
 		if verify != nil {
-			if err := verify(ctx); err != nil {
+			err := verify(ctx)
+			if errors.Is(err, errVPCRendering) {
+				if err = busy.awaitLeaving(ctx, dep); err == nil {
+					err = verify(ctx)
+				}
+			}
+			if err != nil {
 				return vpcapi.BindingWrite{}, behavior.Response{}, err
 			}
 			ctx = confirmBeforeResend(ctx, verify)
@@ -101,6 +107,18 @@ type changedBindingError struct {
 
 func (e changedBindingError) Error() string {
 	return fmt.Sprintf("the VPC holds %s, not the binding %s this resource last read", groupList(e.live), groupList(e.held))
+}
+
+func sameBinding(lastRead []string) func(vpcapi.BindingObservation) error {
+	if lastRead == nil {
+		return nil
+	}
+	return func(current vpcapi.BindingObservation) error {
+		if !slices.Equal(current.Groups, lastRead) {
+			return changedBindingError{live: current.Groups, held: lastRead}
+		}
+		return nil
+	}
 }
 
 func warnChangedBinding(diags *diag.Diagnostics, vpc string, live, lastRead []string) {
