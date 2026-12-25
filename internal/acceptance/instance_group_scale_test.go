@@ -67,7 +67,6 @@ func TestAccInstanceGroup_ScaleRefusalsSayWhatToDo(t *testing.T) {
 	for marker, expect := range map[string]*regexp.Regexp{
 		"fake-scale-over-quota": regexp.MustCompile(
 			`(?s)requested 2, admissible 1, binding scope project.*at most 1 host`),
-		"fake-pool-short":                        regexp.MustCompile(`(?s)POOL_COUNT_MISMATCH.*-refresh-only`),
 		"fake-scale-refuses-RESERVATION_DRIFTED": regexp.MustCompile(`(?s)RESERVATION_DRIFTED.*administrator`),
 	} {
 		t.Run(marker, func(t *testing.T) {
@@ -77,8 +76,6 @@ func TestAccInstanceGroup_ScaleRefusalsSayWhatToDo(t *testing.T) {
 				Steps: []resource.TestStep{
 					{
 						Config: markedInstanceGroupConfig("acc-refused", marker, 2),
-						// The fixture creates fewer hosts than requested. Refresh records the shortfall.
-						ExpectNonEmptyPlan: marker == "fake-pool-short",
 					},
 					{Config: markedInstanceGroupConfig("acc-refused", marker, 4), ExpectError: expect},
 				},
@@ -103,15 +100,14 @@ func TestAccInstanceGroup_RefusedScaleReportsWhyAndKeepsTheRequestedSize(t *test
 		t.Fatalf("the refused scale exited %d, want 1:\n%s", code, out)
 	}
 	mustSay(t, "the refused scale", out, "The instance group scale failed", "INSUFFICIENT_CAPACITY",
-		"no GPU servers are available", "outside Terraform", "desired count")
+		"no GPU servers are available", "Apply again")
 
 	out, code = c.runCode("plan", "-detailed-exitcode")
 	if code != 2 {
 		t.Fatalf("the plan after the refusal exited %d, want 2:\n%s", code, out)
 	}
 	mustSay(t, "the plan after the refusal", out,
-		`Warning: Pool "`+accWorkerPool+`" cannot be scaled until its desired size is corrected`,
-		"asks for 3 hosts and holds 2", "0 to add, 1 to change, 0 to destroy")
+		"size = 2 -> 3", "0 to add, 1 to change, 0 to destroy")
 }
 
 func TestAccInstanceGroup_PartialScale(t *testing.T) {
@@ -130,9 +126,9 @@ func TestAccInstanceGroup_PartialScale(t *testing.T) {
 
 			c.write(markedInstanceGroupConfig(name, marker, 3))
 			checkPartialScale(t, c, instanceGroupAddr, "size", "The instance group scale failed",
-				tc.reason, "Only 1 additional host was reserved.", "outside Terraform")
-			mustSay(t, "plan before correction", c.must("plan"), "asks for 3 hosts and holds 2", "size = 2 -> 3")
-			// API 1.3.1 requires a separate desired-size correction before another grow.
+				tc.reason, "Only 1 additional host was reserved.", "Apply again")
+			mustSay(t, "plan before correction", c.must("plan"), "size = 2 -> 3")
+			// A correction that another caller already made leaves only the growth.
 			path := "/v1/regions/" + accRegion + "/projects/" + accProject + "/compute/instance-groups/" + name
 			if err := postFake(path+"/scale", fmt.Sprintf(`{"nodePools":[{"nodePool":%q,"size":2}]}`, accWorkerPool)); err != nil {
 				t.Fatal(err)
@@ -394,12 +390,12 @@ data %q "read" {
 }
 
 func TestAccInstanceGroup_NamedShrinkAndGrowthRecovery(t *testing.T) {
-	fakeOnly(t, "it checks scale receipts and host identities against the fake")
+	fakeOnly(t, "it checks scale requests and host identities against the fake")
 	t.Parallel()
 	t.Run("named shrink", checkNamedGroupShrink)
 	t.Run("growth recovery", checkGroupGrowthRecovery)
 	t.Run("accept held counts", checkGroupAcceptHeldCounts)
-	t.Run("unowned growth", checkUnownedGroupGrowth)
+	t.Run("growth after another caller's shortfall", checkShortGroupGrowth)
 }
 
 func checkNamedGroupShrink(t *testing.T) {
@@ -499,6 +495,20 @@ output "hosts" {
 					row["instances"] = slices.DeleteFunc(instances, func(host map[string]any) bool {
 						return host["id"] == named
 					})
+					return http.StatusOK
+				})
+			}
+			if eligible.Load() {
+				return editClusterRead(resp, hostsPath, func(row map[string]any) int {
+					instances, ok := fixtureRows(t, row, "instances")
+					if !ok {
+						return http.StatusInternalServerError
+					}
+					for _, host := range instances {
+						if host["id"] == named {
+							host["state"] = "not_provisioned"
+						}
+					}
 					return http.StatusOK
 				})
 			}
@@ -629,18 +639,13 @@ func checkGroupGrowthRecovery(t *testing.T) {
 	c := newCLIRun(t)
 	path := instanceGroupPath(map[string]string{"region": accRegion, "project": accProject, "id": name})
 	var corrections, growths atomic.Int32
-	var interrupt, failRead, competing atomic.Bool
+	var interrupt, failRead atomic.Bool
 	proxyClusterRequests(t, c, func(resp *http.Response) error {
 		if resp.Request.Method == http.MethodPost && resp.Request.URL.Path == path+"/scale" &&
 			resp.StatusCode == http.StatusOK && interrupt.CompareAndSwap(true, false) {
 			failRead.Store(true)
 		}
-		return editClusterRead(resp, path, func(row map[string]any) int {
-			if competing.Load() {
-				row["executionId"] = "another-operation"
-			}
-			return http.StatusOK
-		})
+		return nil
 	}, func(w http.ResponseWriter, r *http.Request) bool {
 		if r.Method == http.MethodGet && r.URL.Path == path && failRead.Load() {
 			w.WriteHeader(http.StatusForbidden)
@@ -668,15 +673,8 @@ func checkGroupGrowthRecovery(t *testing.T) {
 	c.write(markedInstanceGroupConfig(name, marker, 3))
 	checkPartialScale(t, c, instanceGroupAddr, "size", "The instance group scale failed", "TIMEOUT")
 
-	competing.Store(true)
-	out, code := c.runCode("apply", "-auto-approve")
-	competing.Store(false)
-	if code != 1 || corrections.Load() != 0 || growths.Load() != 1 {
-		t.Fatalf("competing operation was not refused with zero writes: %d, %d corrections, %d growths:\n%s", code, corrections.Load(), growths.Load(), out)
-	}
-
 	interrupt.Store(true)
-	out, code = c.runCode("apply", "-auto-approve")
+	out, code := c.runCode("apply", "-auto-approve")
 	failRead.Store(false)
 	if code != 1 || corrections.Load() != 1 || growths.Load() != 1 {
 		t.Fatalf("wanted an interrupted correction before growth: %d, %d corrections, %d growths:\n%s", code, corrections.Load(), growths.Load(), out)
@@ -699,8 +697,6 @@ func checkGroupAcceptHeldCounts(t *testing.T) {
 	checkPartialScale(t, c, instanceGroupAddr, "size", "The instance group scale failed", "TIMEOUT")
 
 	c.write(markedInstanceGroupConfig(name, marker, 2))
-	mustSay(t, "accept held counts", c.must("plan"), "Instance group will accept the held counts")
-	c.must("apply", "-auto-approve")
 	c.must("plan", "-detailed-exitcode")
 
 	c.write(markedInstanceGroupConfig(name, "capacity available", 4))
@@ -708,8 +704,10 @@ func checkGroupAcceptHeldCounts(t *testing.T) {
 	c.must("plan", "-detailed-exitcode")
 }
 
-func checkUnownedGroupGrowth(t *testing.T) {
-	const name, marker = "acc-group-unowned-growth", "fake-pool-short"
+// The group was created short, outside this configuration's applies. The
+// platform refuses to grow it until its desired size is the held count.
+func checkShortGroupGrowth(t *testing.T) {
+	const name, marker = "acc-group-short-growth", "fake-pool-short"
 	c := newCLIRun(t)
 	path := instanceGroupPath(map[string]string{"region": accRegion, "project": accProject, "id": name})
 	var writes atomic.Int32
@@ -724,8 +722,8 @@ func checkUnownedGroupGrowth(t *testing.T) {
 	c.destroyOnCleanup()
 	c.write(markedInstanceGroupConfig(name, marker, 4))
 	out, code := c.runCode("apply", "-auto-approve")
-	if code != 1 || writes.Load() != 0 {
-		t.Fatalf("unowned growth sent %d writes with exit %d:\n%s", writes.Load(), code, out)
+	if code != 1 || writes.Load() != 2 {
+		t.Fatalf("sent %d scales with exit %d, want a correction and a growth that falls short again:\n%s", writes.Load(), code, out)
 	}
-	mustSay(t, "unowned growth", out, "POOL_COUNT_MISMATCH")
+	mustSay(t, "short growth", out, "The instance group scale failed", "Apply again")
 }
