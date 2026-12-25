@@ -81,6 +81,26 @@ func TestExchangeDoesNotRetryAPostLabeledAsARead(t *testing.T) {
 	})
 }
 
+func TestExchangeRetriesAReadOnlyAfterATransientStatus(t *testing.T) {
+	for status, want := range map[int]int{
+		http.StatusTooManyRequests: 2, http.StatusBadGateway: 2, http.StatusServiceUnavailable: 2, http.StatusGatewayTimeout: 2,
+		http.StatusInternalServerError: 1, http.StatusNotImplemented: 1, http.StatusNotFound: 1, http.StatusConflict: 1, http.StatusRequestTimeout: 1,
+	} {
+		synctest.Test(t, func(t *testing.T) {
+			attempts := 0
+			_, err := behavior.Exchange(t.Context(), behavior.RetryPolicy{Retries: 1, AttemptTimeout: time.Second}, http.MethodGet, "read",
+				func(context.Context) (*http.Response, error) {
+					attempts++
+					return &http.Response{StatusCode: status, Body: http.NoBody}, nil
+				})
+			var apiErr *k0rdent.APIError
+			if attempts != want || !errors.As(err, &apiErr) || apiErr.StatusCode != status {
+				t.Errorf("a read answered %d was sent %d times and returned %v, want %d times and that status", status, attempts, err, want)
+			}
+		})
+	}
+}
+
 func TestExchangeNeverRetriesCredentialDownload(t *testing.T) {
 	for _, method := range []string{http.MethodGet, http.MethodHead, http.MethodPost, http.MethodPatch, http.MethodPut, http.MethodDelete} {
 		t.Run(method, func(t *testing.T) {
