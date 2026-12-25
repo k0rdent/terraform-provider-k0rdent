@@ -7,24 +7,33 @@ import (
 
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/types"
+
+	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent/securitygroup"
 )
 
-func TestKeepPortSpelling(t *testing.T) {
+func TestKeepSpelling(t *testing.T) {
 	s := types.StringValue
+	ports, prefix := securitygroup.NormalizePortRange, securitygroup.NormalizePrefix
 	tests := []struct {
+		normalize  func(string) string
 		prior, got types.String
 		want       types.String
 	}{
-		{s("80-80"), s("80"), s("80-80")},
-		{s("80"), s("80"), s("80")},
-		{s("80-81"), s("80-81"), s("80-81")},
-		{s("80-80"), s("443"), s("443")},
-		{types.StringNull(), s("80"), s("80")},
-		{s("-"), types.StringNull(), types.StringNull()},
+		{ports, s("80-80"), s("80"), s("80-80")},
+		{ports, s("80"), s("80"), s("80")},
+		{ports, s("80-81"), s("80-81"), s("80-81")},
+		{ports, s("0080-00081"), s("80-81"), s("0080-00081")},
+		{ports, s("80-80"), s("443"), s("443")},
+		{ports, types.StringNull(), s("80"), s("80")},
+		{ports, s("-"), types.StringNull(), types.StringNull()},
+		{prefix, s("2001:DB8:0::/32"), s("2001:db8::/32"), s("2001:DB8:0::/32")},
+		{prefix, s("2001:DB8::/32"), s("2001:db8::/33"), s("2001:db8::/33")},
+		{prefix, s("10.0.0.0/8"), s("10.0.0.0/8"), s("10.0.0.0/8")},
+		{prefix, types.StringNull(), s("2001:db8::/32"), s("2001:db8::/32")},
 	}
 	for _, tt := range tests {
-		if got := keepPortSpelling(tt.prior, tt.got); !got.Equal(tt.want) {
-			t.Errorf("keepPortSpelling(%s, %s) = %s, want %s", tt.prior, tt.got, got, tt.want)
+		if got := keepSpelling(tt.prior, tt.got, tt.normalize); !got.Equal(tt.want) {
+			t.Errorf("keepSpelling(%s, %s) = %s, want %s", tt.prior, tt.got, got, tt.want)
 		}
 	}
 }
