@@ -32,6 +32,7 @@ state:
     cluster_type_resolved = "/v1/regions/us-texas-1/compute/cluster-types/gpu-training/versions/<uid-1>"
     create_receipt_digest = null
     create_token = null
+    create_token_digest = "<digest-1>"
     description = null
     display_name = "guard"
     id = "lc-guard"
@@ -103,6 +104,7 @@ state:
     cluster_type_resolved = "/v1/regions/us-texas-1/compute/cluster-types/gpu-training/versions/<uid-1>"
     create_receipt_digest = null
     create_token = null
+    create_token_digest = "<digest-1>"
     description = null
     display_name = "guard"
     id = "lc-guard"
@@ -192,6 +194,7 @@ state:
     cluster_type_resolved = "/v1/regions/us-texas-1/compute/cluster-types/gpu-training/versions/<uid-3>"
     create_receipt_digest = null
     create_token = null
+    create_token_digest = "<digest-1>"
     description = null
     display_name = "guard"
     id = "lc-guard"
@@ -260,6 +263,7 @@ state:
     cluster_type_resolved = "/v1/regions/us-texas-1/compute/cluster-types/gpu-training/versions/<uid-3>"
     create_receipt_digest = null
     create_token = null
+    create_token_digest = "<digest-1>"
     description = null
     display_name = "guard"
     id = "lc-guard"
@@ -328,6 +332,7 @@ state:
     cluster_type_resolved = "/v1/regions/us-texas-1/compute/cluster-types/gpu-training/versions/<uid-3>"
     create_receipt_digest = null
     create_token = null
+    create_token_digest = "<digest-1>"
     description = null
     display_name = "guard"
     id = "lc-guard"
@@ -385,7 +390,7 @@ output:
   Plan: 1 to add, 0 to change, 1 to destroy.
 plan:
   k0rdent_kubernetes_cluster.test [delete create] replace_because_cannot_update replace=[["cluster_type"]]
-    unknown: api_endpoint cluster_ca_certificate cluster_type_resolved kubernetes_version node_count node_pool.workers.effective_taints node_pool.workers.labels self_link state uid vpc
+    unknown: api_endpoint cluster_ca_certificate cluster_type_resolved create_token_digest kubernetes_version node_count node_pool.workers.effective_taints node_pool.workers.labels self_link state uid vpc
 state:
   k0rdent_kubernetes_cluster.test status=""
     adopt_only = null
@@ -396,6 +401,7 @@ state:
     cluster_type_resolved = "/v1/regions/us-texas-1/compute/cluster-types/gpu-training/versions/<uid-3>"
     create_receipt_digest = null
     create_token = null
+    create_token_digest = "<digest-1>"
     description = null
     display_name = "guard"
     id = "lc-guard"
