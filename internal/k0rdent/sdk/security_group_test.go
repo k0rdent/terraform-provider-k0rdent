@@ -330,13 +330,23 @@ func TestSDKSecurityGroupRulesMatchEquivalentPortSpellingsInOrder(t *testing.T) 
 	if rules.Equal(sdk.SecurityGroupRules{Ingress: []k0rdent.SecurityGroupRule{deny, permit}}) {
 		t.Fatal("reordering first-match rules compared equal")
 	}
+	ipv6 := permit
+	ipv6.SourcePrefix = "2001:db8::/32"
+	spelled := ipv6
+	// The API stores an empty name as none and answers a prefix in one form.
+	spelled.Name, spelled.SourcePrefix, spelled.DestinationPortRange = new(""), "2001:DB8:0::/32", new("0080")
+	if !(sdk.SecurityGroupRules{Ingress: []k0rdent.SecurityGroupRule{ipv6}}).Equal(
+		sdk.SecurityGroupRules{Ingress: []k0rdent.SecurityGroupRule{spelled}}) {
+		t.Fatal("two spellings of one rule compared different")
+	}
 	for _, tc := range []struct {
 		name   string
 		change func(*k0rdent.SecurityGroupRule)
 	}{
 		{"omitted port", func(r *k0rdent.SecurityGroupRule) { r.DestinationPortRange = nil }},
 		{"different range", func(r *k0rdent.SecurityGroupRule) { r.DestinationPortRange = new("80-81") }},
-		{"explicit empty name", func(r *k0rdent.SecurityGroupRule) { r.Name = new("") }},
+		{"name", func(r *k0rdent.SecurityGroupRule) { r.Name = new("ssh") }},
+		{"different prefix", func(r *k0rdent.SecurityGroupRule) { r.SourcePrefix = "192.0.2.0/25" }},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			changed := sdk.SecurityGroupRules{Ingress: slices.Clone(group.Rules.Ingress)}

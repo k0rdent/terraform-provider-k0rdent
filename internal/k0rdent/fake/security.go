@@ -3,7 +3,9 @@ package fake
 import (
 	"fmt"
 	"net/http"
+	"net/netip"
 	"slices"
+	"strconv"
 	"strings"
 
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent"
@@ -53,8 +55,8 @@ type securityGroupFields struct {
 
 func (body securityGroupFields) applyRules(g *fakeSecurityGroup) {
 	g.ingress, g.egress = body.Rules.Ingress, body.Rules.Egress
-	normalizePorts(g.ingress)
-	normalizePorts(g.egress)
+	normalizeRules(g.ingress)
+	normalizeRules(g.egress)
 }
 
 func (s *state) createSecurityGroup(w http.ResponseWriter, r *http.Request) {
@@ -356,15 +358,36 @@ func (s *state) getProjectQuota(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, quotaView(p.org, id))
 }
 
-func normalizePorts(rules []fakeRule) {
+// normalizeRules stores rules as the platform does: an empty name as none, and
+// prefixes and ports as typed values that read back in one spelling. It shares
+// no code with the client, so a client that gets a spelling wrong fails here.
+func normalizeRules(rules []fakeRule) {
 	for i := range rules {
-		for _, p := range []**string{&rules[i].SourcePortRange, &rules[i].DestinationPortRange} {
-			input := orZero(*p)
-			if normalized := securitygroup.NormalizePortRange(input); normalized != input {
-				*p = new(normalized)
+		rule := &rules[i]
+		rule.Name = nilIfEmpty(rule.Name)
+		for _, p := range []*string{&rule.SourcePrefix, &rule.DestinationPrefix} {
+			if prefix, err := netip.ParsePrefix(*p); err == nil {
+				*p = prefix.String()
 			}
 		}
+		rule.SourcePortRange = storedPorts(rule.SourcePortRange)
+		rule.DestinationPortRange = storedPorts(rule.DestinationPortRange)
 	}
+}
+
+func storedPorts(ports *string) *string {
+	if ports == nil {
+		return nil
+	}
+	var bounds []string
+	for bound := range strings.SplitSeq(*ports, "-") {
+		n, err := strconv.Atoi(bound)
+		if err != nil {
+			return ports
+		}
+		bounds = append(bounds, strconv.Itoa(n))
+	}
+	return new(strings.Join(slices.Compact(bounds), "-"))
 }
 
 func (s *state) listSecurityGroupsEffective(w http.ResponseWriter, r *http.Request) {

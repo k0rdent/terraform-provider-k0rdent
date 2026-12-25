@@ -3020,6 +3020,8 @@ func (o *objects) keysAsCredentials(users []sshUser) []sshUser {
 			refs = append(refs, ref)
 		}
 		out[i].SSHPublicKeys, out[i].SSHPublicKeyCredentials = nil, refs
+		// The platform stores an empty sudo or display name as none.
+		out[i].Sudo, out[i].DisplayName = nilIfEmpty(out[i].Sudo), nilIfEmpty(out[i].DisplayName)
 	}
 	return out
 }

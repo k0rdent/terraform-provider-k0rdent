@@ -62,8 +62,14 @@ func keysMoved(ctx context.Context, state, plan types.Set, writeOnly, madeWith m
 
 func sameSSHUserForKeyMove(held, planned sshUserModel, checked bool) bool {
 	blocked := !checked && planned.Credentials.IsUnknown()
-	return held.Sudo.Equal(planned.Sudo) && held.DisplayName.Equal(planned.DisplayName) &&
+	return sameText(held.Sudo, planned.Sudo) && sameText(held.DisplayName, planned.DisplayName) &&
 		(blocked || !planned.Credentials.IsUnknown() && held.Credentials.Equal(planned.Credentials))
+}
+
+// sameText treats null and "" as one value, as the platform does: it stores
+// neither and answers without the field.
+func sameText(a, b types.String) bool {
+	return !a.IsUnknown() && !b.IsUnknown() && a.ValueString() == b.ValueString()
 }
 
 func sshKeysMatchMove(ctx context.Context, held, planned sshUserModel, writeOnly, madeWith map[string][]string, diags *diag.Diagnostics) bool {

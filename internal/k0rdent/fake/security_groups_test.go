@@ -52,6 +52,20 @@ func TestARulesPortsAreStoredNormalized(t *testing.T) {
 	}
 }
 
+// An empty name is stored as none, and prefixes and ports read back in the one
+// spelling of their value.
+func TestARulesOtherSpellingsAreStoredNormalized(t *testing.T) {
+	s := newState()
+	code, out := call(t, s.createSecurityGroup, http.MethodPost, "", `{"rules":{"ingress":[
+		{"name":"","protocol":"tcp","action":"permit","sourcePrefix":"2001:DB8:0::/32","destinationPrefix":"0::/0","sourcePortRange":"0080","destinationPortRange":"01-0002"}],
+		"egress":[]}}`)
+	const want = `{"egress":[],"ingress":[{"action":"permit","destinationPortRange":"1-2","destinationPrefix":"::/0",` +
+		`"protocol":"tcp","sourcePortRange":"80","sourcePrefix":"2001:db8::/32"}]}`
+	if got := jsonOf(t, out["rules"]); code != http.StatusCreated || got != want {
+		t.Errorf("%d %s\nwant 201 %s", code, got, want)
+	}
+}
+
 func effectiveQuery(t *testing.T, s *state, kind, id string) (int, map[string]any) {
 	t.Helper()
 	req := httptest.NewRequest(http.MethodGet, "/?objectKind="+kind+"&objectId="+id, nil)
