@@ -126,7 +126,7 @@ func (r *fileStoreResource) ops() fileStoreOps {
 }
 
 func (m fileStoreModel) scoped() scopedFields {
-	return scopedFields{m.Region, m.Project, m.ID.ValueString(), m.UID.ValueString(), m.State, m.Timeouts, m.settlement, ""}
+	return scopedFields{m.Region, m.Project, m.ID.ValueString(), m.UID.ValueString(), m.State, m.Timeouts, m.settlement, "", ""}
 }
 
 func (r *fileStoreResource) read(ctx context.Context, target clusterTarget, id string, prior fileStoreModel) (fileStoreModel, bool, diag.Diagnostics) {

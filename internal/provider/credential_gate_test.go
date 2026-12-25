@@ -84,6 +84,9 @@ func TestTheCredentialGateRefusesWhatItShould(t *testing.T) {
 		{"an action's api_key, which a saved plan carries", PersistedSurface, aschema.Schema{Attributes: map[string]aschema.Attribute{
 			"api_key": aschema.StringAttribute{Optional: true},
 		}}, "api_key is named like a credential"},
+		{"a create token digest that a configuration can set", PersistedSurface, rschema.Schema{Attributes: map[string]rschema.Attribute{
+			tokenDigestAttribute: rschema.StringAttribute{Optional: true, Computed: true},
+		}}, tokenDigestAttribute + " is named like a credential"},
 		{"a provider block's Sensitive attribute", PersistedSurface, pschema.Schema{Attributes: map[string]pschema.Attribute{
 			"endpoint": pschema.StringAttribute{Optional: true, Sensitive: true},
 		}}, "endpoint is marked Sensitive"},

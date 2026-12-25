@@ -158,7 +158,7 @@ func (r *networkResource) ops() scopedOps[networkModel, networkView] {
 }
 
 func (m networkModel) scoped() scopedFields {
-	return scopedFields{m.Region, m.Project, m.ID.ValueString(), m.UID.ValueString(), m.State, m.Timeouts, m.settlement, m.CreateReceiptDigest.ValueString()}
+	return scopedFields{m.Region, m.Project, m.ID.ValueString(), m.UID.ValueString(), m.State, m.Timeouts, m.settlement, m.CreateReceiptDigest.ValueString(), m.CreateTokenDigest.ValueString()}
 }
 
 func (r *networkResource) read(ctx context.Context, target clusterTarget, id string, prior networkModel) (networkModel, bool, diag.Diagnostics) {

@@ -297,6 +297,50 @@ provider reads a different nonempty receipt during cleanup, it drops the
 old copy from state without deleting the object. Confirm that the intended
 deployment still manages the live object.
 
+### When something else replaces an object's tags
+
+The provider keeps its create token in a tag on each cluster, network and
+security group. The platform replaces the whole tag map when a client sends
+tags, so a script that leaves that tag out removes it.
+
+If the UID still matches, refresh records what the platform reports and warns
+that the tag is gone. The plan then shows every change made outside Terraform.
+An update in place is refused, because the provider can't confirm that this
+state owns the object. Don't replace the object until you know who owns it. A
+replacement can delete it or take it over.
+
+Replacing a tainted object is refused too if its row has a
+`create_token_digest`. State from an earlier version has none until the first
+refresh. Before that, a tainted replacement deletes the object without checking
+its token.
+
+First check that no other deployment manages the object. If one does, leave the
+object alone and remove it from this state with `terraform state rm <address>`.
+Otherwise record the new tags with a fresh import. If a cluster's configuration
+sets `adopt_only = true`, remove that first. Use the object's own address and
+the import ID that the message names, as in this example:
+
+```shell
+terraform state rm k0rdent_security_group.web
+terraform import k0rdent_security_group.web us-texas-1/demo/web
+terraform plan
+```
+
+The next apply repairs the changes and the tags.
+
+Don't start with these steps if Terraform calls the object deposed, as it does
+when `create_before_destroy` made a replacement and couldn't delete the old
+object. `terraform state rm` also removes the replacement's row. If nothing
+else uses the old object, delete it outside Terraform and apply again. If
+another deployment owns it, remove the rows, then import the replacement by its
+own ID.
+
+If the object carries another create token or receipt, or only its receipt is
+gone, another deployment may have claimed it. State keeps its earlier values
+and the plan doesn't show other changes to the object. The warning says so. To
+see them, compare `terraform state show <address>` with the object on the
+platform.
+
 ### Check dependent resources before you resume a create
 
 If you resume creating a network, file store or instance group without
