@@ -31,7 +31,7 @@ See [CI path selection](#ci-path-selection) for how PRs select jobs.
 | `make sdk-godoc-check` | Local and CI | Requires SDK Godoc coverage | Included in build | No platform credential | PRs that select it, and every push and nightly run |
 | [SonarQube](#sonarqube) | CI | Open findings match the reviewed list and duplicated lines stay at or below 0.1% | 4.1 in CI | No platform credential | PRs that select it, and every push and nightly run |
 | OpenSSF Scorecard | CI | Measures repository security and blocks a release if a score falls below the baseline | Varies | GitHub read token | Pushes to main, nightly, and other full runs including release |
-| CodeQL | Standalone GitHub workflow on the public repository | CodeQL analyzes the Go source and reports code scanning findings | Varies | No platform credential | PRs targeting `main`, pushes to `main`, and weekly |
+| CodeQL | Standalone GitHub workflow on the public repository | CodeQL analyzes the Go source and the GitHub workflows, and reports code scanning findings | Varies | No platform credential | PRs targeting `main`, pushes to `main`, and weekly |
 | `make demo`, `make test-fake-drift` | Loopback fake API | The examples work and applied resources stay drift-free | Varies by CLI | No platform credential | Nightly |
 | `make test-fake-pipeline` | Loopback fake API | Retries, interruption and recovery work, including injected failures | Included in fake acceptance | No platform credential | PRs that select it, and every push and nightly run |
 | `make test-fake-upgrade` | Loopback fake API | Prior published state plans without unexpected actions | 1.1 to 1.6 per CLI in CI | No platform credential | PRs that select it, and every push and nightly run |

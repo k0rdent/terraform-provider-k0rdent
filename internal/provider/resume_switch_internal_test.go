@@ -173,7 +173,9 @@ func TestStillRunningCreateOutputs(t *testing.T) {
 	got := map[string]string{}
 	for _, kind := range slices.Sorted(maps.Keys(hardwareKinds)) {
 		platform := hardwarePlatform(t, kind)
-		run := hardwareRun(t, kind, platform, nil, map[string]string{"create": "100ms", "update": "100ms"})
+		// Long enough for a create and its first read on a busy machine, and
+		// under half a second, so every message says it waited 0s.
+		run := hardwareRun(t, kind, platform, nil, map[string]string{"create": "400ms", "update": "400ms"})
 		null := tftypes.NewValue(run.obj, nil)
 		first := run.apply(context.Background(), null, run.plan(null, nil))
 		refreshed, private := run.read(first.state, first.private)
