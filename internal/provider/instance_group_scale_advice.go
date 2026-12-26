@@ -55,10 +55,9 @@ func scaleAdvice(err error, blocked string) string {
 }
 
 func quotaAdvice(refusals []quotaRefusal) string {
-	const unchanged = " Applying again unchanged gets the same answer."
 	if len(refusals) == 0 {
-		return "The scale does not fit the quota. Grow the pools by less, free capacity, or have the limit raised." +
-			unchanged
+		return "The scale does not fit the quota. Grow the pools by less, free capacity, or have the limit raised. " +
+			quotaReturnsLate
 	}
 	tightest := refusals[0]
 	for _, q := range refusals[1:] {
@@ -73,12 +72,12 @@ func quotaAdvice(refusals []quotaRefusal) string {
 	const increases = "Requested and admissible are increases summed across the pools this apply grows, " +
 		"not target sizes. "
 	if tightest.Admissible <= 0 {
-		return increases + "No increase fits: " + room + unchanged
+		return increases + "No increase fits: " + room + " " + quotaReturnsLate
 	}
 	hosts := "hosts"
 	if tightest.Admissible == 1 {
 		hosts = "host"
 	}
 	return increases + fmt.Sprintf("Grow them by at most %d %s in total, or %s", tightest.Admissible, hosts, room) +
-		unchanged
+		" " + quotaReturnsLate
 }

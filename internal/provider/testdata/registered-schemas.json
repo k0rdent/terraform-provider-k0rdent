@@ -12087,13 +12087,18 @@
           "DeprecationMessage": "",
           "Description": "",
           "Kind": "MapAttribute",
-          "MarkdownDescription": "Public keys for the users in `ssh_access`, by username, sent on the create and never stored. Requires Terraform 1.11 or OpenTofu 1.11 or later. For an import that plans no changes, use this in place of the user's `ssh_public_keys`. The platform reports key references only. State keeps them as `ssh_public_key_refs`. A changed key is found by its fingerprint and planned as a change to `ssh_access`. After a create the provider checks against the keys it sent. After an import it reads each key's fingerprint from the platform, which needs `credentials.metadata.read` bound in the project. Without it, the plan warns and the apply stops: it never plans no change over keys it can't check. **Write-only:** Terraform sends it to the provider and never writes it to plan or state.",
+          "MarkdownDescription": "Public keys for the users in `ssh_access`, by username, sent on the create and never stored. Requires Terraform 1.11 or OpenTofu 1.11 or later. For an import that plans no changes, use this in place of the user's `ssh_public_keys`. The platform reports key references only. State keeps them as `ssh_public_key_refs`. A changed key is found by its fingerprint and planned as a change to `ssh_access`. After a create the provider checks against the keys it sent. After an import it reads each key's fingerprint from the platform, which needs `credentials.metadata.read` bound in the project. Without it, the plan warns and the apply stops: it never plans no change over keys it can't check. **Constraints:** Each key must be a public key. **Write-only:** Terraform sends it to the provider and never writes it to plan or state.",
           "Optional": true,
           "PlanModifiers": [],
           "Required": false,
           "Sensitive": false,
           "Type": "types.MapType[types.ListType[basetypes.StringType]]",
-          "Validators": [],
+          "Validators": [
+            {
+              "Description": "each key must be a public key",
+              "MarkdownDescription": "each key must be a public key"
+            }
+          ],
           "WriteOnly": true
         },
         "state": {
@@ -13018,13 +13023,18 @@
           "DeprecationMessage": "",
           "Description": "",
           "Kind": "MapAttribute",
-          "MarkdownDescription": "Public keys for the users in `ssh_access`, by username, sent on the create and never stored. Requires Terraform 1.11 or OpenTofu 1.11 or later. For an import that plans no changes, use this in place of the user's `ssh_public_keys`. The platform reports key references only. State keeps them as `ssh_public_key_refs`. A changed key is found by its fingerprint and planned as a change to `ssh_access`. After a create the provider checks against the keys it sent. After an import it reads each key's fingerprint from the platform, which needs `credentials.metadata.read` bound in the project. Without it, the plan warns and the apply stops: it never plans no change over keys it can't check. **Write-only:** Terraform sends it to the provider and never writes it to plan or state.",
+          "MarkdownDescription": "Public keys for the users in `ssh_access`, by username, sent on the create and never stored. Requires Terraform 1.11 or OpenTofu 1.11 or later. For an import that plans no changes, use this in place of the user's `ssh_public_keys`. The platform reports key references only. State keeps them as `ssh_public_key_refs`. A changed key is found by its fingerprint and planned as a change to `ssh_access`. After a create the provider checks against the keys it sent. After an import it reads each key's fingerprint from the platform, which needs `credentials.metadata.read` bound in the project. Without it, the plan warns and the apply stops: it never plans no change over keys it can't check. **Constraints:** Each key must be a public key. **Write-only:** Terraform sends it to the provider and never writes it to plan or state.",
           "Optional": true,
           "PlanModifiers": [],
           "Required": false,
           "Sensitive": false,
           "Type": "types.MapType[types.ListType[basetypes.StringType]]",
-          "Validators": [],
+          "Validators": [
+            {
+              "Description": "each key must be a public key",
+              "MarkdownDescription": "each key must be a public key"
+            }
+          ],
           "WriteOnly": true
         },
         "state": {

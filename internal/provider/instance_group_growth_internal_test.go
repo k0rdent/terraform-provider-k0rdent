@@ -599,3 +599,29 @@ func (f *interruptedGrowthTransport) interruptGrowthCorrection(t *testing.T, cli
 	}
 	return first
 }
+
+// A plan without a refresh can name a release for a group that's gone. It has
+// nothing to release and can't become a create, so it stops and says what does.
+func TestInstanceGroupNamedReleaseOfAGoneGroupIsRefused(t *testing.T) {
+	f := newNamedShrinkPlatform("")
+	gone := false
+	run := groupRecoveryProtocol(t, retryTransportFunc(func(req *http.Request) (*http.Response, error) {
+		if gone {
+			w := httptest.NewRecorder()
+			writeTestError(t, w, http.StatusNotFound, "not found")
+			return w.Result(), nil
+		}
+		return f.roundTrip(t, req)
+	}), time.Second)
+	initial := run(3)
+	prior, private := initial.read(initial.config, nil)
+	gone = true
+	_, errs := run(2, namedShrinkNamed).tryPlan(prior, private)
+	if len(errs) != 1 {
+		t.Fatalf("errors %v, want one", errs)
+	}
+	containsAll(t, "the refusal", errs[0], `The instance group "pig" is gone`, "without `-refresh=false`", "plans a new instance group")
+	if f.calls != 0 {
+		t.Errorf("the plan sent %d writes", f.calls)
+	}
+}

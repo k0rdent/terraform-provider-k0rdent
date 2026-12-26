@@ -193,8 +193,14 @@ func (c convergingCreate) provesDerivedID(id, observedToken string) bool {
 }
 
 func (c convergingCreate) addNotOurs(diags *diag.Diagnostics, id string, l createLookup, why string, a createAnswer) {
+	summary := fmt.Sprintf("%s named %q already exists", aKind(c.kind), id)
 	var detail string
-	if c.requireImport {
+	if l.state == stateDeleting {
+		summary = fmt.Sprintf("The %s %q is still being deleted", c.kind, id)
+		detail = fmt.Sprintf("The create for %s %q %s. The platform reports the existing one as `deleting`, and its id "+
+			"stays taken until that finishes. Nothing is recorded in state. Wait until reading it answers 404, then "+
+			"apply again, or choose another `id`.", c.kind, id, why)
+	} else if c.requireImport {
 		detail = "The existing object has to be imported before this configuration can manage it.\n\n" +
 			createRecoveryAdvice(c.kind, c.resourceName, c.importID(id), false)
 		if _, cannot := c.provenance(id, l); cannot != "" {
@@ -215,7 +221,7 @@ func (c convergingCreate) addNotOurs(diags *diag.Diagnostics, id string, l creat
 	if errors.As(k0rdent.CheckResponse(a.resp, a.body), &apiErr) {
 		detail += "\n\n" + apiErrorDetailGuided(apiErr, false)
 	}
-	diags.AddError(fmt.Sprintf("%s named %q already exists", aKind(c.kind), id), redactDiagnosticText(detail))
+	diags.AddError(summary, redactDiagnosticText(detail))
 }
 
 func recordUnconfirmed(ctx context.Context, plan tfsdk.Plan, state *tfsdk.State, id string) diag.Diagnostics {
@@ -248,6 +254,9 @@ func (c convergingCreate) addUnconfirmed(diags *diag.Diagnostics, sendErr error,
 	if l != nil {
 		detail += fmt.Sprintf("\n\nReading %q back to see whether it landed failed too: %s",
 			c.key.id, lookupErrorText(*l))
+	}
+	if advice := unansweredMintAdvice(sendErr); advice != "" {
+		detail += "\n\n" + advice
 	}
 	if c.requireImport && !c.key.generated {
 		detail += fmt.Sprintf("\n\nNothing is recorded in state. Check the original scope and parent. If a new create finds the object, verify ownership and import it with `terraform import <address> %s`. A retry cannot adopt it by token.", c.importID(c.key.id))

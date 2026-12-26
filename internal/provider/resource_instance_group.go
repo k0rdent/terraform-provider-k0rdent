@@ -99,7 +99,9 @@ func (r *instanceGroupResource) createScoped(ctx context.Context, target cluster
 	create.lookup = func(ctx context.Context, id string) createLookup {
 		return held.lookup(ctx, r.reader(target, id), func(found *instancegroup.Group) createLookup {
 			// A generated ID is the group's only proof, so the body must name that ID.
-			return namedCreateLookup(found.Id, uidOf(found.Uid))
+			lookup := namedCreateLookup(found.Id, uidOf(found.Uid))
+			lookup.state = stateString(found.State)
+			return lookup
 		})
 	}
 	create.timeoutID = timeoutMetadataID("instanceGroupId")

@@ -1532,7 +1532,9 @@ func TestADeleteThePlatformEndedSaysWhatNext(t *testing.T) {
 	// replacement destroys with the old timeout, so the advice says so.
 	const timeoutAdvice = " If a delete routinely takes this long, raise `delete` in the resource's `timeouts` block and apply before destroying, " +
 		"since a destroy reads its timeout from state. That doesn't work for a tainted cluster: apply replaces it, " +
-		"and the destroy half of that replacement still reads the old timeout."
+		"and the destroy half of that replacement still reads the old timeout. " +
+		"Nor does it work while the platform deletes a cluster that never finished creating: that apply is refused, " +
+		"so run `terraform destroy` again instead."
 	const taintedRetry = "For a tainted cluster, run the same command again, using a fresh plan if you applied a saved plan."
 	if got := raiseDeleteTimeoutAdvice("a delete", "cluster"); got != timeoutAdvice {
 		t.Errorf("the exact timeout advice doesn't cover a tainted resource:\n got: %q\nwant: %q", got, timeoutAdvice)

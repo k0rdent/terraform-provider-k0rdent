@@ -18,6 +18,7 @@ import (
 
 	"github.com/hashicorp/terraform-plugin-framework/attr"
 	"github.com/hashicorp/terraform-plugin-framework/diag"
+	"github.com/hashicorp/terraform-plugin-framework/path"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/tfsdk"
 	"github.com/hashicorp/terraform-plugin-framework/types"
@@ -1149,4 +1150,135 @@ func (a *briefForbiddenScaleAPI) serveCluster(w http.ResponseWriter) {
 	}
 	writeTestJSON(a.t, w, http.StatusOK, map[string]any{"id": "c1", "uid": identityHeld, "state": state,
 		"clusterType": "/v1/regions/test/compute/cluster-types/test"})
+}
+
+// State records the settled count, so a pool set back to it during a scale
+// plans no change. The plan warns, or the scale would finish unseen.
+func TestAPlanWarnsAboutAScaleItLeavesRunning(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		state      string
+		target     any
+		configured int
+		warns      bool
+	}{
+		{name: "set back to the settled count", state: "updating", target: 3, configured: 2, warns: true},
+		{name: "set to the target", state: "updating", target: 3, configured: 3},
+		{name: "updating without a scale", state: "updating", configured: 2},
+		{name: "target already held", state: "updating", target: 2, configured: 2},
+		{name: "settled", state: "active", target: 3, configured: 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r, api, req := versionDriftFixture(t, verRef(2))
+			api.bound, api.state = 2, tc.state
+			api.decorateRead = func(_ int, body map[string]any) {
+				pool := map[string]any{"id": "workers", "nodeCount": 2}
+				if tc.target != nil {
+					pool["targetNodeCount"] = tc.target
+				}
+				body["state"], body["nodePools"] = tc.state, []any{pool}
+			}
+			refreshed := resource.ReadResponse{State: req.State, Private: req.Private}
+			r.Read(t.Context(), req, &refreshed)
+			raw, schema := testValue(t, r, clusterValues(verRef(2), verRef(2), tc.configured, tc.state))
+			configured := tfsdk.State{Raw: raw, Schema: schema.Schema}
+			var pools types.Map
+			plan := tfsdk.Plan(refreshed.State)
+			diags := configured.GetAttribute(t.Context(), path.Root(nameNodePool), &pools)
+			if tc.configured != 2 {
+				diags.Append(plan.SetAttribute(t.Context(), path.Root(nameNodePool), pools)...)
+			}
+			if diags.Append(refreshed.Diagnostics...); diags.HasError() {
+				t.Fatal(diags)
+			}
+			resp := resource.ModifyPlanResponse{Plan: plan, Private: refreshed.Private}
+			r.ModifyPlan(t.Context(), resource.ModifyPlanRequest{
+				Config: tfsdk.Config(plan), Plan: plan, State: refreshed.State, Private: refreshed.Private,
+			}, &resp)
+			if resp.Diagnostics.HasError() || len(api.calls) != 0 {
+				t.Fatalf("plan: %v, writes %v", resp.Diagnostics, api.calls)
+			}
+			const summary = `Pool "workers" is still being scaled`
+			if got := hasWarning(resp.Diagnostics, summary); got != tc.warns {
+				t.Fatalf("warns = %t, want %t: %v", got, tc.warns, resp.Diagnostics)
+			}
+			if tc.warns {
+				containsAll(t, "the warning", diagText(resp.Diagnostics), "from 2 to 3 nodes",
+					"Unless this plan replaces the cluster", ResourceName(clusterCancelOperationActionSuffix)+"` action, which needs Terraform 1.14 or later")
+				if !resp.Plan.Raw.Equal(refreshed.State.Raw) {
+					t.Error("the warning changed the plan")
+				}
+			}
+		})
+	}
+}
+
+// updatingClusterPlan plans an unchanged count for a cluster state holds as
+// updating, after change edits the planned values.
+func updatingClusterPlan(t *testing.T, wire http.RoundTripper, change map[string]tftypes.Value) resource.ModifyPlanResponse {
+	t.Helper()
+	client, err := k0rdent.New("https://api.example.test", k0rdent.WithTransport(wire))
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := withMeta(&clusterResource{}, &Meta{Client: client, Region: "test", Project: "test", Wait: waitConfig{Timeout: time.Second, Interval: time.Microsecond}})
+	values := clusterValues(verRef(2), verRef(2), 2, "updating")
+	raw, schema := testValue(t, r, values)
+	for name, value := range change {
+		values[name] = value
+	}
+	planned, _ := testValue(t, r, values)
+	plan := tfsdk.Plan{Raw: planned, Schema: schema.Schema}
+	req := resource.ModifyPlanRequest{Config: tfsdk.Config(plan), Plan: plan, State: tfsdk.State{Raw: raw, Schema: schema.Schema}}
+	setHeldUID(t, &req.Private, identityHeld)
+	if ds := recordSSHAccess(t.Context(), req.Private); ds.HasError() {
+		t.Fatal(ds)
+	}
+	resp := resource.ModifyPlanResponse{Plan: plan, Private: req.Private}
+	r.ModifyPlan(t.Context(), req, &resp)
+	return resp
+}
+
+// The read behind the scale warning can't hold up a plan that needs nothing
+// else from the platform.
+func TestTheScaleWarningReadsOnceAndBriefly(t *testing.T) {
+	for _, status := range []int{http.StatusServiceUnavailable, http.StatusTooManyRequests} {
+		reads := 0
+		wire := newRateLimitTransport(retryTransportFunc(func(req *http.Request) (*http.Response, error) {
+			reads++
+			if deadline, ok := req.Context().Deadline(); !ok || time.Until(deadline) > 10*time.Second {
+				t.Errorf("read %d has no short limit", reads)
+			}
+			w := httptest.NewRecorder()
+			writeTestError(t, w, status, "not now")
+			return w.Result(), nil
+		}))
+		wire.sleep = func(context.Context, time.Duration) error { return nil }
+		resp := updatingClusterPlan(t, wire, nil)
+		if len(resp.Diagnostics) != 0 || reads != 1 {
+			t.Errorf("%d: %d reads, want 1, and diagnostics %v, want none", status, reads, resp.Diagnostics)
+		}
+	}
+}
+
+// A replacement ends the scale with the cluster.
+func TestAReplacementDoesNotWarnAboutARunningScale(t *testing.T) {
+	wire := retryTransportFunc(func(req *http.Request) (*http.Response, error) {
+		w := httptest.NewRecorder()
+		if strings.HasSuffix(req.URL.Path, "/clusters/c1") {
+			writeTestJSON(t, w, http.StatusOK, map[string]any{"id": "c1", "uid": identityHeld, "state": "updating", "clusterType": verRef(2),
+				"nodePools": []any{map[string]any{"id": "workers", "nodeCount": 2, "targetNodeCount": 3}}})
+		} else {
+			writeTestError(t, w, http.StatusNotFound, "not found")
+		}
+		return w.Result(), nil
+	})
+	const summary = `Pool "workers" is still being scaled`
+	if resp := updatingClusterPlan(t, wire, nil); !hasWarning(resp.Diagnostics, summary) {
+		t.Fatalf("an unchanged plan doesn't warn: %v", resp.Diagnostics)
+	}
+	replace := map[string]tftypes.Value{nameSSHAccess: opsWith(tftypes.NewValue(tftypes.String, nil), "ssh-ed25519 AAAA ops"), allowReplaceAttribute: tftypes.NewValue(tftypes.Bool, true)}
+	if resp := updatingClusterPlan(t, wire, replace); hasWarning(resp.Diagnostics, summary) {
+		t.Errorf("a replacement warns: %v", resp.Diagnostics)
+	}
 }

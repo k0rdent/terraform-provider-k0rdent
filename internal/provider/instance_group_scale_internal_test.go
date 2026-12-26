@@ -916,20 +916,20 @@ func TestInstanceGroupQuotaRefusalWithoutAScope(t *testing.T) {
 		"details":[{"reason":"QUOTA_EXCEEDED","metadata":{"dimension":"node_count","requested":2,"admissible":0}}]}}`
 	server, _ := groupServer(t, "active", 100, http.StatusConflict, body)
 	text := diagText(scaleGroup(t, server, time.Minute))
-	for _, unwanted := range []string{"binding scope .", "the  limit", "at most 0", "under the limit"} {
+	for _, unwanted := range []string{"binding scope .", "the  limit", "gets the same answer", "at most 0", "under the limit"} {
 		if strings.Contains(text, unwanted) {
 			t.Errorf("diagnostic has %q:\n%s", unwanted, text)
 		}
 	}
-	for _, want := range []string{"requested 2, admissible 0", "No increase fits"} {
+	for _, want := range []string{"requested 2, admissible 0", "No increase fits", "if something was just deleted or shrunk, apply again."} {
 		if !strings.Contains(text, want) {
 			t.Errorf("diagnostic lacks %q:\n%s", want, text)
 		}
 	}
 }
 
-// Retrying a quota refusal unchanged gets the same answer, so it is reported
-// at once, with the numbers needed to fit.
+// A quota refusal is reported at once, with the numbers needed to fit and what
+// to do when a delete or a shrink has just freed quota.
 func TestInstanceGroupQuotaRefusalNamesTheNumbers(t *testing.T) {
 	server, posts := groupServer(t, "active", 100, http.StatusConflict, overQuotaBody)
 	diags := scaleGroup(t, server, time.Minute)
@@ -940,6 +940,7 @@ func TestInstanceGroupQuotaRefusalNamesTheNumbers(t *testing.T) {
 	for _, want := range []string{
 		"node_count", "requested 3", "admissible 1", "binding scope project",
 		"project demo: limit 4, used 3, headroom 1", "at most 1 host", "Request id: req-1",
+		"if something was just deleted or shrunk, apply again.",
 	} {
 		if !strings.Contains(text, want) {
 			t.Errorf("diagnostic lacks %q:\n%s", want, text)
