@@ -1,6 +1,7 @@
 package securitygroup
 
 import (
+	"net/netip"
 	"slices"
 	"strconv"
 	"strings"
@@ -8,17 +9,36 @@ import (
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent"
 )
 
-// NormalizePortRange collapses a range with identical bounds to the single
-// port spelling used by the API. It leaves other spellings as supplied.
+// NormalizePortRange returns the spelling the API answers for a port or range:
+// no leading zeros, and one port for a range with identical bounds. A value
+// that isn't a port or range is returned as supplied.
 func NormalizePortRange(value string) string {
 	low, high, isRange := strings.Cut(value, "-")
-	if !isRange || low != high || len(low) > 5 {
+	first, err := strconv.ParseUint(low, 10, 16)
+	if err != nil {
 		return value
 	}
-	if _, err := strconv.ParseUint(low, 10, 16); err != nil {
+	last := first
+	if isRange {
+		if last, err = strconv.ParseUint(high, 10, 16); err != nil {
+			return value
+		}
+	}
+	if first == last {
+		return strconv.FormatUint(first, 10)
+	}
+	return strconv.FormatUint(first, 10) + "-" + strconv.FormatUint(last, 10)
+}
+
+// NormalizePrefix returns the spelling the API answers for a CIDR prefix, such
+// as 2001:db8::/32 for 2001:DB8:0::/32. A value that isn't a prefix is
+// returned as supplied.
+func NormalizePrefix(value string) string {
+	prefix, err := netip.ParsePrefix(value)
+	if err != nil {
 		return value
 	}
-	return low
+	return prefix.String()
 }
 
 // SupportsPortRanges reports whether the protocol accepts a port range instead
@@ -28,16 +48,25 @@ func SupportsPortRanges(protocol k0rdent.SecurityGroupRuleProtocol) bool {
 }
 
 // Equal reports whether both directions have the same rules in evaluation
-// order. The API treats a repeated port bound and a single port as equivalent.
+// order. Spellings of a prefix or port range that the API stores as one value
+// are equal, and so are an empty name and none.
 func (r Rules) Equal(other Rules) bool {
 	return slices.EqualFunc(r.Ingress, other.Ingress, equalRule) && slices.EqualFunc(r.Egress, other.Egress, equalRule)
 }
 
 func equalRule(a, b k0rdent.SecurityGroupRule) bool {
 	return a.Action == b.Action && a.Protocol == b.Protocol &&
-		a.SourcePrefix == b.SourcePrefix && a.DestinationPrefix == b.DestinationPrefix &&
-		(a.Name == b.Name || (a.Name != nil && b.Name != nil && *a.Name == *b.Name)) &&
+		NormalizePrefix(a.SourcePrefix) == NormalizePrefix(b.SourcePrefix) &&
+		NormalizePrefix(a.DestinationPrefix) == NormalizePrefix(b.DestinationPrefix) &&
+		nameOf(a) == nameOf(b) &&
 		equalPortRange(a.SourcePortRange, b.SourcePortRange) && equalPortRange(a.DestinationPortRange, b.DestinationPortRange)
+}
+
+func nameOf(rule k0rdent.SecurityGroupRule) string {
+	if rule.Name == nil {
+		return ""
+	}
+	return *rule.Name
 }
 
 func equalPortRange(a, b *string) bool {
