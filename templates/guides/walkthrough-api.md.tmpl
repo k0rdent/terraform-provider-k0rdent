@@ -100,11 +100,16 @@ date -u
 r=$(api -X POST -H 'Content-Type: application/json' --data-binary "$BODY" "$P")
 printf '%s\n' "$r" | sed '$s/^/HTTP /'
 code=$(printf '%s\n' "$r" | tail -1)
-[ "$code" = 201 ] || { echo "create was not accepted; stop before the wait and delete steps" >&2; exit 1; }
+[ "$code" = 201 ] || {
+  echo "create was not accepted. Skip the wait and delete steps" >&2
+  [[ $- == *i* ]] || exit 1
+}
 ```
 
 `201` means the create was accepted. Anything else prints the platform's
-error above the code and stops the script before the wait and delete steps.
+error above the code. If the steps run as a script, it stops there. If you
+paste them, your shell stays open. Skip steps 4 to 7, since the name can
+belong to a cluster you didn't create.
 Note the time.
 
 ## 4. Wait for it to be active

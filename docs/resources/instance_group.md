@@ -103,7 +103,7 @@ A verified UID comes from the create's answer or from a read back proving this c
 With `keep`, a timed-out apply exits 0. Use a `self.state == "active"` postcondition when a pipeline requires readiness. An interrupted wait is kept the same way whatever this is set to, for an accepted create with a verified UID. Terraform still exits nonzero with `execution halted`. This setting stays local and is never sent to the platform. **Constraints:** Value must be one of: ["taint" "keep"].
 - `project` (String) Project this resource belongs to. Defaults to the provider's `project`. It's part of the resource's API path, so a resource can't move between projects. **Forces replacement** (needs `allow_replace = true`). **Constraints:** Must match `[a-z]([-a-z0-9]*[a-z0-9])?` for use in a request URL. Use lowercase letters, digits and hyphens. Start with a letter and end with a letter or digit.
 - `region` (String) Region this resource lives in. Defaults to the provider's `region`. It's part of the resource's API path, so a resource can't move between regions. **Can force replacement** (needs `allow_replace = true`): when `project` changes with it, to a project in the new region. The provider rejects a known region mismatch at plan time, `allow_replace = true` or not. If the provider can't determine the project's region, the platform checks it at apply. **Constraints:** Must match `[a-z]([-a-z0-9]*[a-z0-9])?` for use in a request URL. Use lowercase letters, digits and hyphens. Start with a letter and end with a letter or digit.
-- `release_instances` (Map of Set of String) Instance IDs to release in place, keyed by node pool ID. Lower each affected pool's `node_pool` size in the same plan by the number of named hosts still present. The IDs must be known at plan time. The plan lists the exact releases and ignores IDs that already left the group. Deprovision the selected hosts before applying. Apply shrink and growth separately. A decrease that names no remaining hosts requires guarded replacement.
+- `release_instances` (Map of Set of String) Instance IDs to release in place, keyed by node pool ID. Lower each affected pool's `node_pool` size in the same plan by the number of named hosts still present. The IDs must be known at plan time. The plan lists the exact releases and ignores IDs that already left the group. Deprovision the selected hosts before applying, with the platform API's instance group `deprovision` operation. The provider has no operation for that. Apply shrink and growth separately. A decrease that names no remaining hosts requires guarded replacement.
 - `ssh_access` (Attributes Set) Linux users written onto every host in the group when it is provisioned, each with the public keys allowed to log in as that user. Up to 32 users. Only public keys go here. The contract says the platform never stores or generates a private key.
 
 Set it on a create. A group with no SSH keys can fail with `INVALID_CONFIGURATION`. A user's keys can go in `ssh_public_keys_wo` in place of its `ssh_public_keys`, so an import with the same configuration plans clean.
@@ -169,10 +169,19 @@ resource "k0rdent_instance_group" "example" {
   id           = "training-01-hosts"
   cluster_type = "/v1/regions/us-texas-1/compute/cluster-types/gpu-training"
 
+  ssh_access = [{
+    username        = "ops"
+    ssh_public_keys = [trimspace(file("ops.pub"))]
+  }]
+
+  node_pool = {
+    gpu-workers = { size = 4 }
+  }
+
   timeouts {
-    create = "45m"
-    update = "45m"
-    delete = "45m"
+    create = "3h"
+    update = "2h"
+    delete = "3h"
   }
 }
 ```

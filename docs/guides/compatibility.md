@@ -276,11 +276,26 @@ locals {
 
 ```hcl
 locals {
-  # After. headroom is null when nothing limits the dimension, so coalesce()
-  # falls back to 8.
-  requested_nodes = min(8, coalesce(data.k0rdent_tenant_quota.org.dimensions["node_count"].headroom, 8))
+  # After
+  requested_nodes = 8
+}
+
+check "node_quota" {
+  assert {
+    # Compares with the limit only, so it misses nodes other clusters use.
+    # Control-plane nodes count toward the quota too. A null limit passes.
+    condition = alltrue([
+      for scope in try(data.k0rdent_tenant_quota.org.dimensions["node_count"].scopes, []) :
+      local.requested_nodes <= coalesce(scope.limit, local.requested_nodes)
+    ])
+    error_message = "The node quota is below ${local.requested_nodes}."
+  }
 }
 ```
+
+Don't compute a node count from `headroom`. It leaves out the nodes the
+cluster already uses, so the next apply can remove running workers. The
+"Before" expression has the same problem. Compare the count with the limit.
 
 Usage is in `dimensions["<name>"].scopes[*].used`, and is null when the
 platform doesn't enforce that dimension.

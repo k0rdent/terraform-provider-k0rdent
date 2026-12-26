@@ -216,6 +216,7 @@ state leaves the object on the platform.
   creates every object again and a destroy finds nothing to destroy. If that
   file is 0 bytes, copy `terraform.tfstate.backup` over it before you run
   anything else, then plan and [import](import.md) any object the backup misses.
+  A first apply leaves no backup, so import every object it created.
 - With `id` set and no durable `create_token`, the next apply can fail with
   "already exists" and give an import command when it identifies a candidate.
   A new random token can also fail proof and produce that advice.
