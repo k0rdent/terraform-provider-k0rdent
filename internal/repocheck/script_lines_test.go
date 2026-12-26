@@ -76,7 +76,7 @@ func TestRealUpgradeUsesRealAcceptanceTimeout(t *testing.T) {
 	}{
 		{name: "real default", target: "upgrade-test-real", timeout: "6h"},
 		{name: "real override", target: "upgrade-test-real", timeout: "9h", args: []string{"TESTACC_REAL_TIMEOUT=9h"}},
-		{name: "fake", target: "upgrade-test", timeout: "20m"},
+		{name: "fake", target: "upgrade-test", timeout: "25m"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			args := append([]string{"-n", "--no-print-directory", tc.target, "UPGRADE_CLIS=terraform", "UPGRADE_KEEP=1"}, tc.args...)
