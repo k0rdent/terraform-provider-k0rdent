@@ -28,6 +28,7 @@ var clusterReplacedKey = privateKey[bool]{"cluster_replaced", "the cluster UID m
 
 func (r *clusterResource) Read(ctx context.Context, req resource.ReadRequest, resp *resource.ReadResponse) {
 	defer recordOptIn(ctx, req.State, &resp.State, &resp.Diagnostics)
+	defer recordTokenDigest(ctx, resp.Private, &resp.State, &resp.Diagnostics)
 	defer syncIdentity(ctx, r.meta, resp.Identity, &resp.Diagnostics, &resp.State, &req.State)
 	prior := decodeModel[clusterModel](ctx, req.State.Get, &resp.Diagnostics)
 	if resp.Diagnostics.HasError() {
@@ -50,7 +51,8 @@ func (r *clusterResource) Read(ctx context.Context, req resource.ReadRequest, re
 	if !refresh.acceptAnswer(ctx, a, record) {
 		return
 	}
-	if !refresh.refreshClusterPin(ctx, a, importing) {
+	recorded, owned := refresh.refreshClusterPin(ctx, a, importing)
+	if !recorded {
 		return
 	}
 	state, diags := r.model(ctx, clusterObservationAt{a.target, a.cluster}, prior, false, resp.Private)
@@ -59,6 +61,10 @@ func (r *clusterResource) Read(ctx context.Context, req resource.ReadRequest, re
 	}
 	refresh.refreshVersionIntent(ctx, &state)
 	refresh.keepReadReceipt(ctx, &state)
+	if importing {
+		// A list read has no private data to copy the digest from.
+		state.CreateTokenDigest = types.StringValue(tokenDigest(state.createToken))
+	}
 	resp.Diagnostics.Append(recordUID(ctx, resp.Private, a.uid)...)
 	if prior.ClusterType.IsNull() {
 		state.ClusterType = importedClusterTypeRef(ctx, r.meta, target.region, state.ClusterType)
@@ -87,8 +93,11 @@ func (r *clusterResource) Read(ctx context.Context, req resource.ReadRequest, re
 		resp.Diagnostics.Append(recordSSHAccess(ctx, resp.Private)...)
 	}
 	resp.Diagnostics.Append(recordFailed(ctx, resp.Private, state.State.ValueString(), state.failed)...)
-	recordClusterRefreshMarker(ctx, req.Private, resp, state.State.ValueString())
-	if resp.Private != nil && a.uid != "" {
+	if owned {
+		refreshGroupsExecution(ctx, req, resp, a.snapshot())
+		recordClusterRefreshMarker(ctx, req.Private, resp, state.State.ValueString())
+	}
+	if owned && resp.Private != nil && a.uid != "" {
 		resp.Diagnostics.Append(record.saveRead(ctx, req.Private, resp.Private, a.snapshot(), state.createToken)...)
 	}
 	resp.Diagnostics.Append(resp.State.Set(ctx, &state)...)

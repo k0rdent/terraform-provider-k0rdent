@@ -353,11 +353,14 @@ func uidDescription(kind string) string {
 }
 
 func uidAttribute(kind string) schema.StringAttribute {
+	return uidAttributeWithRefresh(kind, fmt.Sprintf("drops the %s from state with a warning rather than adopting the other one.", kind))
+}
+
+func uidAttributeWithRefresh(kind, refresh string) schema.StringAttribute {
 	return schema.StringAttribute{
-		Computed: true,
-		MarkdownDescription: uidDescription(kind) + fmt.Sprintf(" A refresh that finds another uid under `id` "+
-			"drops the %s from state with a warning rather than adopting the other one.", kind),
-		PlanModifiers: []planmodifier.String{stringplanmodifier.UseNonNullStateForUnknown()},
+		Computed:            true,
+		MarkdownDescription: uidDescription(kind) + " A refresh that finds another uid under `id` " + refresh,
+		PlanModifiers:       []planmodifier.String{stringplanmodifier.UseNonNullStateForUnknown()},
 	}
 }
 
@@ -372,6 +375,12 @@ func vpcUIDAttribute() schema.StringAttribute {
 
 func receiptDigestSchema(kind string) schema.StringAttribute {
 	return computedStringUseStateForUnknown(fmt.Sprintf("Digest of the %s's create receipt, null without one. "+
+		"The provider checks it before it deletes a tainted %s.", kind, kind))
+}
+
+func tokenDigestSchema(kind string) schema.StringAttribute {
+	return computedStringUseStateForUnknown(fmt.Sprintf("Digest of the create token recorded for the %s, never the token itself. "+
+		"It's null in state from an earlier version until a refresh fills it. "+
 		"The provider checks it before it deletes a tainted %s.", kind, kind))
 }
 

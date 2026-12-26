@@ -20,6 +20,7 @@ type capacityBlocker struct {
 	now               func() time.Time
 	sleep             func(time.Duration)
 	api               capacityAPI
+	logf              func(string, ...any)
 }
 
 type capacityOwnershipError struct{ reason string }
@@ -85,11 +86,16 @@ func (b *capacityBlocker) create(ctx context.Context, payload any) error {
 		b.note(row)
 	}
 	deadline := b.now().Add(b.window)
+	outage := readOutage{logf: b.logf, sleep: b.sleep}
 	for b.now().Before(deadline) {
 		row, err := b.read(ctx, deadline)
 		if err != nil {
-			return fmt.Errorf("capacity blocker %s: %w", b.description(), err)
+			if stop := outage.ride(ctx, "GET "+b.path, err); stop != nil {
+				return fmt.Errorf("capacity blocker %s: %w", b.description(), stop)
+			}
+			continue
 		}
+		outage.misses = 0
 		if row != nil && row.State == "failed" {
 			return fmt.Errorf("capacity blocker failed to create: %s", b.description())
 		}

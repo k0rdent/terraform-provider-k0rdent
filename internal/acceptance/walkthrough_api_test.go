@@ -103,6 +103,21 @@ esac
 	if log, readErr := os.ReadFile(requests); readErr != nil || bytes.Contains(log, []byte("-X DELETE")) {
 		t.Errorf("the script sent DELETE after its create was refused: %v\n%s", readErr, log)
 	}
+
+	// A reader pastes the blocks, so a refused create can't close their shell.
+	const refusal = "|| exit 1\n}\n"
+	steps, _, found := strings.Cut(paths["lifecycle"], refusal)
+	if !found {
+		t.Fatalf("step 3 no longer ends with %q", refusal)
+	}
+	pasted := filepath.Join(work, "pasted.sh")
+	writeFile(t, pasted, steps+refusal+"echo shell still open\n")
+	interactive := exec.CommandContext(ctx, "bash", "--noprofile", "--norc", "-i", pasted)
+	interactive.Dir, interactive.Env = work, cmd.Env
+	out, err = interactive.CombinedOutput()
+	if err != nil || !bytes.Contains(out, []byte("create was not accepted")) || !bytes.Contains(out, []byte("shell still open")) {
+		t.Errorf("a refused create closed an interactive shell: %v\n%s", err, out)
+	}
 }
 
 // TestAccWalkthrough_PublicAPIRequests runs the sh blocks docs/guides/walkthrough-api.md shows

@@ -34,6 +34,7 @@ func networkStateFrom(ctx context.Context, n network.Network, prior networkModel
 		SelfLink:            stringOrNull(view.SelfLink),
 		UID:                 uidValue(view.UID),
 		CreateReceiptDigest: knownOrNull(prior.CreateReceiptDigest),
+		CreateTokenDigest:   knownOrNull(prior.CreateTokenDigest),
 		createToken:         createTokenOf(view.Tags),
 		receipt:             ownershipReceipt(view.Tags),
 		VPC:                 stringOrNull(view.VPC),

@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"strings"
 
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent"
 )
@@ -14,7 +15,7 @@ func scaleAdvice(err error, blocked string) string {
 	switch {
 	case isWriteInFlight(err):
 		return "The timeout ran out while a scale request was on its way, so the platform may have " +
-			"admitted it. Run `terraform apply -refresh-only` before applying again."
+			"admitted it. Apply again: the provider waits for a scale that's still running, then sends only what's missing."
 	case e == nil:
 		return ""
 	case e.StatusCode == http.StatusServiceUnavailable:
@@ -31,10 +32,9 @@ func scaleAdvice(err error, blocked string) string {
 	case e.HasReason("QUOTA_EXCEEDED"):
 		return quotaAdvice(quotaRefusals(e))
 	case e.HasReason("POOL_COUNT_MISMATCH"):
-		return "A pool's desired size disagrees with the hosts it holds, usually after a scale that " +
-			"failed, and the platform will not scale it until that is corrected. The message above names " +
-			"the number it holds. The correction is a scale naming exactly that number, which provisions " +
-			"nothing. Send this correction outside Terraform, run `terraform apply -refresh-only`, then apply again."
+		return "The number of hosts in a pool changed after the provider read it, so the platform didn't scale it. " +
+			"The message above names the number it holds. Apply again: the provider sets the desired size to that number, " +
+			"which provisions nothing, then grows from there."
 	case e.HasReason("POOL_EMPTY"):
 		return "The platform cannot grow an empty pool when it has no initialized reservation to extend. " +
 			"This pool holds no hosts. Replacing the group with " +
@@ -43,6 +43,8 @@ func scaleAdvice(err error, blocked string) string {
 		return "A host in the pool has not finished provisioning, and the platform scales a pool only " +
 			"once every host it holds has. Apply again when it finishes. A host that cannot recover has to " +
 			"be removed from the pool's reservation first."
+	case e.HasReason("RESERVATION_RELEASED") && strings.Contains(e.Message, "counts reset to 0. Scale the pool up"):
+		return "The platform cleared the pool, so it can grow again. Apply again."
 	case e.HasReason("RESERVATION_RELEASED"):
 		return "This instance group counts against organization limits, so the released pool cannot grow. " +
 			"Run `terraform apply -replace=<address>` with the instance group's resource address to provision a new group."
@@ -55,10 +57,9 @@ func scaleAdvice(err error, blocked string) string {
 }
 
 func quotaAdvice(refusals []quotaRefusal) string {
-	const unchanged = " Applying again unchanged gets the same answer."
 	if len(refusals) == 0 {
-		return "The scale does not fit the quota. Grow the pools by less, free capacity, or have the limit raised." +
-			unchanged
+		return "The scale does not fit the quota. Grow the pools by less, free capacity, or have the limit raised. " +
+			quotaReturnsLate
 	}
 	tightest := refusals[0]
 	for _, q := range refusals[1:] {
@@ -73,12 +74,12 @@ func quotaAdvice(refusals []quotaRefusal) string {
 	const increases = "Requested and admissible are increases summed across the pools this apply grows, " +
 		"not target sizes. "
 	if tightest.Admissible <= 0 {
-		return increases + "No increase fits: " + room + unchanged
+		return increases + "No increase fits: " + room + " " + quotaReturnsLate
 	}
 	hosts := "hosts"
 	if tightest.Admissible == 1 {
 		hosts = "host"
 	}
 	return increases + fmt.Sprintf("Grow them by at most %d %s in total, or %s", tightest.Admissible, hosts, room) +
-		unchanged
+		" " + quotaReturnsLate
 }

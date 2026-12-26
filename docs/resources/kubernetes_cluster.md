@@ -63,10 +63,6 @@ resource "k0rdent_kubernetes_cluster" "training" {
   ssh_public_keys_wo = {
     ops = [trimspace(var.ops_public_key)]
   }
-
-  timeouts {
-    create = "45m"
-  }
 }
 
 # Pinned to a version. Change `version_id` to a later one to upgrade in place.
@@ -212,7 +208,7 @@ These groups filter the machines' network interfaces, not the Kubernetes API add
 A refresh reads the users the platform reports, so an import fills this in and a difference from the configuration shows in the plan. Where the platform doesn't report them, state keeps what the provider sent.
 
 **Changing it replaces the cluster**, because the platform won't change a running cluster's users. Left out, it's read from the platform and changes nothing, so an import without it plans clean. `[]` asks for no users. A user's keys can go in `ssh_public_keys_wo` in place of its `ssh_public_keys`, so an import with the same configuration plans clean too. The platform may omit users for an imported cluster or one created by an earlier provider version. A change records the new configuration without replacing the cluster. The existing users stay on the nodes, and the plan warns. To put new users on such a cluster's nodes, set `allow_replace = true`, run `terraform apply -replace=<address>`, then remove `allow_replace`. **Can force replacement** (needs `allow_replace = true`): replaced when it changes, unless state has no record of the nodes' users. **Constraints:** Set must contain at most 32 elements. (see [below for nested schema](#nestedatt--ssh_access))
-- `ssh_public_keys_wo` (Map of List of String, [Write-only](https://developer.hashicorp.com/terraform/language/resources/ephemeral#write-only-arguments)) Public keys for the users in `ssh_access`, by username, sent on the create and never stored. Requires Terraform 1.11 or OpenTofu 1.11 or later. For an import that plans no changes, use this in place of the user's `ssh_public_keys`. The platform reports key references only. State keeps them as `ssh_public_key_refs`. A changed key is found by its fingerprint and planned as a change to `ssh_access`. After a create the provider checks against the keys it sent. After an import it reads each key's fingerprint from the platform, which needs `credentials.metadata.read` bound in the project. Without it, the plan warns and the apply stops: it never plans no change over keys it can't check. **Write-only:** Terraform sends it to the provider and never writes it to plan or state.
+- `ssh_public_keys_wo` (Map of List of String, [Write-only](https://developer.hashicorp.com/terraform/language/resources/ephemeral#write-only-arguments)) Public keys for the users in `ssh_access`, by username, sent on the create and never stored. Requires Terraform 1.11 or OpenTofu 1.11 or later. For an import that plans no changes, use this in place of the user's `ssh_public_keys`. The platform reports key references only. State keeps them as `ssh_public_key_refs`. A changed key is found by its fingerprint and planned as a change to `ssh_access`. After a create the provider checks against the keys it sent. After an import it reads each key's fingerprint from the platform, which needs `credentials.metadata.read` bound in the project. Without it, the plan warns and the apply stops: it never plans no change over keys it can't check. **Constraints:** Each key must be a public key. **Write-only:** Terraform sends it to the provider and never writes it to plan or state.
 - `storage_ceiling_gib` (Number) Storage the cluster declares, in GiB. It's charged against the organization's and the project's `storage_gib` quota, and isn't enforced on the storage array. From 1 to 1048576.
 
 It can be raised in place and never lowered: a lower value is refused at plan time, since the platform refuses it too. Left out, the cluster keeps whatever ceiling it has, and removing it from configuration doesn't clear it. The provider sends an increase once the cluster is `active`. If the API refuses it while the cluster or its quota accounting settles, the provider retries after the cluster settles. A raise past a quota is refused with the amount that would be admitted. **Constraints:** Value must be between 1 and 1048576.
@@ -225,12 +221,13 @@ It can be raised in place and never lowered: a lower value is refused at plan ti
 - `cluster_ca_certificate` (String) PEM-encoded certificate bundle for the cluster's API server, ready for the `cluster_ca_certificate` of the kubernetes and helm providers with no `base64decode`. Only PEM CERTIFICATE blocks that parse as X.509 are kept. A nonempty bundle without one is an error. Null while the endpoint is absent during early provisioning or the platform hasn't returned a bundle. Hosted control plane clusters have no CA here. For those clusters, use the `cluster_ca_certificate` output of the `k0rdent_cluster_kubeconfig` ephemeral resource. Refresh reads the bundle from the platform. A bundle that arrives after create or changes later updates state without planning a cluster change.
 - `cluster_type_resolved` (String) The `clusterType` value the platform returned, verbatim. The platform's value can differ from `cluster_type`. It can resolve an unversioned reference to a pinned `/versions/{id}` reference or return a path for an absolute URL. This attribute exists so that resolution is visible in state rather than hidden by the provider's comparison.
 - `create_receipt_digest` (String) Digest of the cluster's create receipt. Terraform retains this computed value so replacement can verify ownership before deleting the recorded cluster.
+- `create_token_digest` (String) Digest of the create token recorded for the cluster, never the token itself. It's null in state from an earlier version until a refresh fills it. The provider checks it before it deletes a tainted cluster.
 - `kubernetes_version` (String) The Kubernetes version the bound ClusterType version carries, such as `v1.35.1+k0s.0`, read from that version's `k8s.k0sVersion`. The Kubernetes version is read only. The platform chooses it from the ClusterType version. Change it by pinning `cluster_type` to a later version. A plan that upgrades shows the version the upgrade reaches. This is the bound version. During an upgrade, the `k0rdent_kubernetes_cluster` data source's `control_plane_version` reports what the control plane currently runs. Null when the bound version carries no Kubernetes configuration, or the platform no longer finds it.
 - `node_count` (Number) Total nodes across every pool the cluster has, as reported by the platform.
 - `self_link` (String) Platform-defined reference to this cluster.
 - `state` (String) Lifecycle state as last read. This resource waits for a settled state, so it is normally `active`. If the platform reports `failed`, the plan warns with the platform's reason. It plans an update that waits for recovery unless `on_failed` is `keep` or a cancelled operation left it `failed`. A failed create retained with [`on_create_timeout = "keep"`](#optional) is an exception to the provider's replacement guard. It can plan replacement without `allow_replace` when the failure policy allows it. The original non-cancelled execution, UID, completion time and failed state must still match.
 - `tags_all` (Map of String) All tags the platform holds for this resource. The provider merges `default_tags` with the resource's `tags`. The resource value wins if both set the same key. Known at plan whenever both are, so the plan shows the result. The provider's create token never appears here.
-- `uid` (String) The platform's unique id for this cluster, a UUID. Unlike `id`, it's never reused: another cluster created later under the same `id` gets a different one. A refresh that finds another uid under `id` drops the cluster from state with a warning rather than adopting the other one.
+- `uid` (String) The platform's unique id for this cluster, a UUID. Unlike `id`, it's never reused: another cluster created later under the same `id` gets a different one. A refresh that finds another uid under `id` warns and keeps the original one in state. A destroy then removes only the state entry, and the other cluster stays.
 - `vpc` (String) Id of the VPC this cluster brought with it. Name the VPC through this attribute. When a new cluster with `adopt_only = false` reaches `active`, the provider waits for the platform to list the VPC. It waits up to 2 minutes, within the create timeout. If it still isn't listed, the apply keeps the cluster with this attribute null and warns. If you rerun `terraform apply` after an interrupted create and the cluster is already `active`, the provider can skip the wait. In that case, `vpc` can stay null without a warning. A later refresh reads the ID once the API lists the VPC. A data source can leave the ID unknown at plan time. This attribute stays known during an update, so dependent peerings and security group bindings avoid replacement. A peering takes it as `vpc`, and a peering in this project that points at it takes it as `remote_vpc`.
 
 <a id="nestedatt--node_pool"></a>
@@ -337,9 +334,9 @@ resource "k0rdent_kubernetes_cluster" "example" {
   cluster_type = "/v1/regions/us-texas-1/compute/cluster-types/gpu-training"
 
   timeouts {
-    create = "45m"
-    update = "45m"
-    delete = "45m"
+    create = "3h"
+    update = "2h"
+    delete = "3h"
   }
 }
 ```
@@ -354,6 +351,10 @@ Durations vary with how long the hardware takes to provision.
   destroy) took 2h58m. The upgrade stage's full case took about 1h39m.
 - Earlier production runs took about 60m to create a cluster and about 56m
   to destroy one.
+
+In other hardware runs, a control plane alone took 29 to 57 minutes. A
+cluster with one worker usually took just under 2 hours, and once 2h35m. Keep
+`timeouts.create` above the longest time you expect.
 
 ## Related
 

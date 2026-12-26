@@ -55,6 +55,7 @@ func validatePipelineGroups(index []string) error {
 		testmatrix.PipelineUpgradeTest:            stepUpgrade,
 		pipelineFailedCreate:                      "kind failed-create recovery",
 		testmatrix.PipelineEmptyStateRecoveryTest: "local fake empty-state recovery",
+		testmatrix.PipelineSharedClusterTest:      "early hardware bug finding",
 	}
 	for _, stage := range tierOneHardwareStages {
 		for _, name := range hardwarePipelineGroups[stage] {

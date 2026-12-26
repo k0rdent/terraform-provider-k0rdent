@@ -157,6 +157,39 @@ func (f FileStore) LastChangeFailed() bool {
 		hasText(f.StateReason) || hasText(f.StateMessage) || hasText(f.StatusReason)
 }
 
+// ChangeStopped reports whether the platform gave up on a change to an active
+// store. Nothing works on the store then, and waiting doesn't help. The next
+// accepted update starts the change again. A revocation that fails can leave
+// no reason on the store itself, only on its operation and the consumer.
+func (f FileStore) ChangeStopped() bool {
+	if f.State == nil || *f.State != k0rdent.FileStoreStateActive || f.operationReads(k0rdent.OperationStatusRunning) {
+		return false
+	}
+	return f.operationReads(k0rdent.OperationStatusFailed) || f.LastChangeFailed() || f.ConsumerStatus.revokeFailed()
+}
+
+// An operation reads running for as long as the platform works on the store.
+func (f FileStore) operationReads(status k0rdent.OperationStatus) bool {
+	return f.Operation != nil && f.Operation.Status != nil && *f.Operation.Status == status
+}
+
+func (statuses ConsumerStatuses) revokeFailed() bool {
+	for _, status := range statuses {
+		if status.State != nil && *status.State == k0rdent.FileStoreConsumerStatusStateDeleting &&
+			(hasText(status.StateReason) || hasText(status.StatusReason)) {
+			return true
+		}
+	}
+	return false
+}
+
+// Undelivered reports whether a stopped change left the store short of what
+// was asked for, other than by a grant that settled as failed.
+func (f FileStore) Undelivered() bool {
+	return f.ChangeStopped() && valueOr(f.Reconciling, false) &&
+		(f.LastChangeFailed() || !f.ConsumersSettled())
+}
+
 func hasText[T ~string](value *T) bool {
 	return value != nil && *value != ""
 }
@@ -176,6 +209,8 @@ func (f FileStore) ConsumersSettled() bool {
 			grantFailed = true
 		}
 	}
+	// A change under way can still establish the failed grant.
+	grantFailed = grantFailed && !f.operationReads(k0rdent.OperationStatusRunning)
 	return grantFailed || f.Reconciling == nil || !*f.Reconciling
 }
 

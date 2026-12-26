@@ -31,6 +31,12 @@ func TestEveryCancelExplanationNamesTheAction(t *testing.T) {
 			t.Errorf("%s doesn't name %s:\n%s", tc.where, name, tc.text)
 		}
 	}
+	// OpenTofu runs this provider and has no actions.
+	for _, advice := range []string{awaitTimedOutAdvice("updating", false), changeKeepsRunning} {
+		if !strings.Contains(advice, "`"+name+"` action, which needs Terraform 1.14 or later") {
+			t.Errorf("the advice doesn't say what the action needs:\n%s", advice)
+		}
+	}
 	for _, tc := range []struct{ where, text string }{
 		{"the cluster's description", cluster.Schema.MarkdownDescription},
 		{"the action's description", act.Schema.MarkdownDescription},

@@ -12,6 +12,10 @@ const PipelineTestPrefix = "TestAccPipeline_"
 const PipelineUpgradeTest = PipelineTestPrefix + "UpgradeFromPreviousRelease"
 const PipelineEmptyStateRecoveryTest = PipelineTestPrefix + "RecoverFailedClusterFromEmptyState"
 
+// PipelineSharedClusterTest repeats other cases' checks on one cluster, to find
+// bugs early on hardware. The release runs those cases, so it leaves this out.
+const PipelineSharedClusterTest = PipelineTestPrefix + "SharedCluster"
+
 var pipelineRow = regexp.MustCompile("^[|][ \t]*([^|]+?)[ \t]*[|][ \t]*\x60(" + PipelineTestPrefix + "[[:alnum:]_]+)\x60[ \t]*[|]$")
 
 // PipelineTests reads the acceptance cases in the workflow coverage table.

@@ -52,6 +52,17 @@ func TestAGroupsSSHAccessReadsBackSortedByUsername(t *testing.T) {
 	}
 }
 
+// An empty sudo or display name is stored as none and left out of the answer.
+func TestAnEmptySSHUserFieldIsNotAnswered(t *testing.T) {
+	s := newState()
+	code, out := in(t, s.createInstanceGroup, http.MethodPost, "r", "p", nil,
+		groupWithSSH(`[{"username":"ops","sshPublicKeys":["abe"],"sudo":"","displayName":""}]`))
+	want := "[map[sshPublicKeyCredentials:[" + credentialRef(scope{"r", "p"}, "abe") + "] username:ops]]"
+	if got := fmt.Sprint(out["sshAccess"]); code != http.StatusCreated || got != want {
+		t.Errorf("%d %s, want 201 %s", code, got, want)
+	}
+}
+
 // v1.3.0-dev.4 makes sshAccess required on a read: `[]` when the group has
 // none, never left out.
 func TestAGroupCreatedWithoutSSHAccessEchoesNone(t *testing.T) {

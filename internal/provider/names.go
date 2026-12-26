@@ -219,3 +219,6 @@ const (
 )
 
 const deleteNonemptyAttribute = "delete_nonempty_projects"
+
+// OpenTofu has no actions, so advice that names one says what it needs.
+const actionsNeedTerraform = "which needs Terraform 1.14 or later"

@@ -14,54 +14,72 @@ import (
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent/instancegroup"
 )
 
-// A lifecycle 409 is waited out. A 503 is tolerated only for the provisional window, since some never clear.
+type groupScaleAttempt struct {
+	targets        instancegroup.PoolTargets
+	fits           func(*instancegroup.Group) error // checks the live group before each send
+	previousReason *string
+	blocked        string // the state that refused the scale
+}
+
 func (g heldGroup) scaleOnce(ctx context.Context, body k0rdent.InstanceGroupScaleRequest, scale *groupScaleAttempt) diag.Diagnostics {
 	var diags diag.Diagnostics
+	if err := g.sendScale(ctx, body, scale); err != nil {
+		addAdvisedError(&diags, "Could not scale the instance group", scaleAdvice(err, scale.blocked), err)
+	}
+	return diags
+}
 
+// sendScale sends body once the platform admits it. A lifecycle 409 is waited
+// out. A 503 is tolerated only for the provisional window, since some never clear.
+func (g heldGroup) sendScale(ctx context.Context, body k0rdent.InstanceGroupScaleRequest, scale *groupScaleAttempt) error {
 	ctx = k0rdent.WithRequestOperation(ctx, "scaleInstanceGroup")
+	ctx = withPermit(ctx, func(ctx context.Context) error { return g.permitScale(ctx, scale) })
 	var admitted bool
-	blocked, attempt := "", 0
-	err := awaitAdmitted(ctx, g.r.meta.Wait, "the instance group to admit the scale",
+	return awaitAdmitted(ctx, g.r.meta.Wait, "the instance group to admit the scale",
 		func(ctx context.Context) (*http.Response, []byte, error) {
-			attempt++
-			// The mandatory write permit verifies ownership on every send.
-			// An explicit held UID also lets the resend refresh its scale observation.
-			if g.held.uid != "" {
-				if err := g.confirmScaleResend(ctx, attempt, scale); err != nil {
-					return nil, nil, sendRefused{err}
-				}
-			}
-			result, sendErr := g.sendGroupScaleRequest(ctx, body, scale)
-			scale.refused = !result.Decoded() && (statusOf(result.Answer.HTTP) == http.StatusConflict ||
-				statusOf(result.Answer.HTTP) == http.StatusUnprocessableEntity)
+			result, sendErr := managedWrite(ctx, func(ctx context.Context) (behavior.Result[instancegroup.Group], error) {
+				return g.r.meta.instanceGroupScope().Client.ScaleInstanceGroup(ctx, g.target.region, g.target.project, g.held.id, body)
+			})
 			admitted = result.Decoded()
-			if admitted {
-				scale.accepted = &result.Value
-			}
 			return sdkHTTPResult(result.Answer, sendErr)
 		},
 		func(ctx context.Context, resp *http.Response, raw []byte) (bool, *k0rdent.APIError, error) {
 			if admitted {
 				return true, nil, nil
 			}
-			return g.checkGroupScaleAdmission(ctx, body, scale, groupScaleReply{response: resp, raw: raw}, &blocked)
+			return g.checkGroupScaleAdmission(ctx, body, scale, groupScaleReply{response: resp, raw: raw})
 		})
-	if err == nil {
-		return diags
-	}
-	addAdvisedError(&diags, "Could not scale the instance group", scaleAdvice(err, blocked), err)
-	return diags
 }
 
-func (g heldGroup) sendGroupScaleRequest(ctx context.Context, body k0rdent.InstanceGroupScaleRequest, scale *groupScaleAttempt) (behavior.Result[instancegroup.Group], error) {
-	return managedWrite(ctx, func(ctx context.Context) (behavior.Result[instancegroup.Group], error) {
-		if scale.recordRequest != nil {
-			if err := scale.recordRequest(ctx); err != nil {
-				return behavior.Result[instancegroup.Group]{}, err
-			}
+// permitScale runs before every send. Another group can take over the ID, and
+// another operation can change the pools, while the provider waits to send.
+func (g heldGroup) permitScale(ctx context.Context, scale *groupScaleAttempt) error {
+	if g.held.uid == "" {
+		return sendRefused{errMissingHeldUID(scopedImportID(g.target)("<id>"), "id")}
+	}
+	group, err := g.r.readGroupForScale(ctx, g.target, g.held.id)
+	switch {
+	case err != nil:
+		return sendRefused{err}
+	case group == nil:
+		return sendRefused{fmt.Errorf("the instance group %q disappeared before the scale", g.held.id)}
+	case group.Id != g.held.id:
+		return sendRefused{fmt.Errorf("the platform answered with instance group %q", group.Id)}
+	}
+	if moved := g.held.check(instanceGroupKind, uidOf(group.Uid)); moved != nil {
+		return sendRefused{fmt.Errorf("the instance group changed identity before the scale: %w", moved)}
+	}
+	if groupIs(group, k0rdent.InstanceGroupStateUpdating) {
+		return sendRefused{errAdmissionBusy}
+	}
+	// A competing operation may have settled between a refusal and this send.
+	scale.previousReason = new(reasonString(group.StateReason))
+	if scale.fits != nil {
+		if err := scale.fits(group); err != nil {
+			return sendRefused{err}
 		}
-		return g.r.meta.instanceGroupScope().Client.ScaleInstanceGroup(ctx, g.target.region, g.target.project, g.held.id, body)
-	})
+	}
+	return nil
 }
 
 type groupScaleReply struct {
@@ -69,22 +87,20 @@ type groupScaleReply struct {
 	raw      []byte
 }
 
-func (g heldGroup) checkGroupScaleAdmission(ctx context.Context, body k0rdent.InstanceGroupScaleRequest, scale *groupScaleAttempt, answer groupScaleReply, blocked *string) (bool, *k0rdent.APIError, error) {
+func (g heldGroup) checkGroupScaleAdmission(ctx context.Context, body k0rdent.InstanceGroupScaleRequest, scale *groupScaleAttempt, answer groupScaleReply) (bool, *k0rdent.APIError, error) {
 	var refusal *k0rdent.APIError
 	if !errors.As(k0rdent.CheckResponse(answer.response, answer.raw), &refusal) {
 		return false, nil, answeredWithout(answer.response, instanceGroupKind)
 	}
 	switch {
-	case continueRetriedGroupScale(scale, refusal):
-		return true, nil, nil
-	case !scale.strict && refusal.StatusCode == http.StatusUnprocessableEntity && g.confirmedGroupScale(ctx, body):
+	case refusal.StatusCode == http.StatusUnprocessableEntity && g.confirmedGroupScale(ctx, body):
 		return true, nil, nil
 	case refusal.StatusCode == http.StatusServiceUnavailable:
 		logScaleRetry(ctx, g.held.id, refusal)
 		return false, refusal, provisionalFailure{err: refusal}
 	case isLifecycleConflict(refusal):
 		var err error
-		*blocked, err = g.checkGroupScaleConflict(ctx, refusal)
+		scale.blocked, err = g.checkGroupScaleConflict(ctx, refusal)
 		if err != nil {
 			return false, nil, err
 		}
@@ -93,39 +109,6 @@ func (g heldGroup) checkGroupScaleAdmission(ctx context.Context, body k0rdent.In
 	}
 	logScaleRetry(ctx, g.held.id, refusal)
 	return false, refusal, nil
-}
-
-// A refused resend ends admission retries. Settlement saves the refusal
-// before reading the result, including when the read is interrupted.
-func continueRetriedGroupScale(scale *groupScaleAttempt, refusal *k0rdent.APIError) bool {
-	if !scale.strict || scale.receipt.Stage != scaleRequested ||
-		(refusal.StatusCode != http.StatusConflict && refusal.StatusCode != http.StatusUnprocessableEntity) {
-		return false
-	}
-	scale.receipt.ResendRefused = true
-	return true
-}
-
-func (g heldGroup) confirmScaleResend(ctx context.Context, attempt int, scale *groupScaleAttempt) error {
-	if g.held.uid == "" {
-		return errMissingHeldUID(scopedImportID(g.target)("<id>"), "id")
-	}
-	if attempt == 1 {
-		return nil
-	}
-	group, err := g.r.readGroupForScale(ctx, g.target, g.held.id)
-	if err != nil {
-		return err
-	}
-	if group == nil {
-		return fmt.Errorf("the instance group %q disappeared before the scale resend", g.held.id)
-	}
-	if moved := g.held.check(instanceGroupKind, uidOf(group.Uid)); moved != nil {
-		return fmt.Errorf("the instance group changed identity before the scale resend: %w", moved)
-	}
-	// A competing operation may have settled between the refusal and resend.
-	scale.previousReason = new(reasonString(group.StateReason))
-	return nil
 }
 
 func (g heldGroup) checkGroupScaleConflict(ctx context.Context, refusal *k0rdent.APIError) (string, error) {

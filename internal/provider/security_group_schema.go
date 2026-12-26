@@ -77,6 +77,11 @@ func (r *securityGroupResource) Schema(ctx context.Context, _ resource.SchemaReq
 			"a connection a node opened through a stateful egress rule are let back in. A change " +
 			"can take up to a few minutes to reach the nodes, and the cluster's Kubernetes API " +
 			"address isn't filtered at all.\n\n" +
+			"The platform refuses to delete a group that is still attached, for example through a cluster's " +
+			"`security_groups`. Terraform deletes the group before it updates the cluster, so removing both " +
+			"in one apply fails with `409`. Detach the group in one apply and delete it in the next. Or set " +
+			"`create_before_destroy = true` in the group's `lifecycle` block and apply that before you remove " +
+			"the group and its reference together.\n\n" +
 			"Requires `region` and `project` on the provider.",
 		Blocks: map[string]schema.Block{
 			nameTimeouts: createUpdateDeleteTimeouts(ctx),
@@ -120,6 +125,7 @@ func (r *securityGroupResource) Schema(ctx context.Context, _ resource.SchemaReq
 			nameState:              computedResourceString(descLifecycleState),
 			"uid":                  uidAttribute(securityGroupStates.name),
 			receiptDigestAttribute: receiptDigestSchema(securityGroupStates.name),
+			tokenDigestAttribute:   tokenDigestSchema(securityGroupStates.name),
 			nameSelfLink:           computedStringUseStateForUnknown("Platform-defined reference to this group."),
 		},
 	}

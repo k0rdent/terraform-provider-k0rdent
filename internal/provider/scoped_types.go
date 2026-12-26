@@ -22,6 +22,14 @@ type scopedOps[M scopedModel, B any] struct {
 	stateTags           func(M) (string, string)
 	objectReceipt       func(B) string
 	refused             func(ctx context.Context, t clusterTarget, at M, diags *diag.Diagnostics)
+
+	// takesUpdate reports a failed change that the platform's own state guard
+	// lets the next update repair. A kind that sets it also waits for a change
+	// that's still running before it writes.
+	takesUpdate func(B) bool
+	// staleRepair refuses to repair an object that no longer holds the settings
+	// whose change failed. File stores have an etag for this.
+	staleRepair func(prior M, body B) error
 }
 
 type scopedModel interface {
@@ -37,6 +45,9 @@ type scopedFields struct {
 	settlement      createSettlement
 	// receiptDigest is empty for a kind with no tag to carry a receipt.
 	receiptDigest string
+	// tokenDigest is empty for a kind with no create token tag, and for a
+	// row that never recorded one.
+	tokenDigest string
 }
 
 // Keep the wire verdict with the projected model. A later GET can have a

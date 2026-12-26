@@ -61,17 +61,22 @@ func (o scopedOps[M, B]) refresh(ctx context.Context, req resource.ReadRequest, 
 	if createUnsettled(ctx, req.Private) {
 		o.refreshUnsettled(ctx, read.settlement, resp)
 	}
-	recordScopedRefresh(ctx, resp, state, p.id, importing)
+	o.recordRefresh(ctx, resp, state, p.id, importing)
 	return prior, state, true
 }
 
-func recordScopedRefresh[M scopedModel](ctx context.Context, resp *resource.ReadResponse, state M, priorID string, importing bool) {
+func (o scopedOps[M, B]) recordRefresh(ctx context.Context, resp *resource.ReadResponse, state M, priorID string, importing bool) {
 	read := state.scoped()
 	resp.Diagnostics.Append(resp.State.Set(ctx, &state)...)
 	// An explicit import supplies the ID on a sparse read. Writes still
 	// require a fresh response naming both the ID and the UID.
 	if importing && read.id == "" {
 		resp.Diagnostics.Append(resp.State.SetAttribute(ctx, path.Root("id"), priorID)...)
+	}
+	// A list read has no private data for recordOwnership to copy from.
+	if importing && o.stateTags != nil {
+		token, _ := o.stateTags(state)
+		resp.Diagnostics.Append(resp.State.SetAttribute(ctx, path.Root(tokenDigestAttribute), tokenDigest(token))...)
 	}
 }
 
@@ -125,8 +130,15 @@ func (o scopedOps[M, B]) checkRefreshTags(ctx context.Context, req resource.Read
 	pin := scopedPin(ctx, req.Private, clusterTarget{}, s)
 
 	if pin.uid != "" && pin.uid == read.uid && pin.matchTags(proof) != nil {
-		resp.Diagnostics.AddWarning("The create token or receipt changed", "State retains its original ownership evidence. Check the current owner before planning any changes.")
-		resp.Diagnostics.Append(resp.State.Set(ctx, &prior)...)
+		pin.importID = o.importIDFormat(clusterTarget{region: s.region.ValueString(), project: s.project.ValueString()})
+		recorded := prior
+		if pin.onlyLostTags(proof) {
+			recorded = state
+		}
+		pin.warnTagsChanged(&resp.Diagnostics, "The create token or receipt changed", proof)
+		// Private state stays as it was, so every write still needs the
+		// original evidence.
+		resp.Diagnostics.Append(resp.State.Set(ctx, &recorded)...)
 		return false
 	}
 	if pin.uid != "" && pin.uid == read.uid {

@@ -237,11 +237,14 @@ func defersOptIn(c checkedPackage, body *ast.BlockStmt) bool {
 }
 
 func callsScopedOptIn(c checkedPackage, stmt ast.Stmt, method string, helpers map[*types.Func]string) bool {
-	expr, ok := stmt.(*ast.ExprStmt)
-	if !ok {
-		return false
+	var expr ast.Expr
+	switch s := stmt.(type) {
+	case *ast.ExprStmt:
+		expr = s.X
+	case *ast.AssignStmt:
+		expr = s.Rhs[0]
 	}
-	call, ok := expr.X.(*ast.CallExpr)
+	call, ok := expr.(*ast.CallExpr)
 	if !ok {
 		return false
 	}

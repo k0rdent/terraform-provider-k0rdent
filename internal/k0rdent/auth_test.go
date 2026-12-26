@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -486,6 +487,51 @@ func TestAuthTransportReturnsTheSecond401(t *testing.T) {
 	if mints, reads := f.mints.Load(), f.reads.Load(); mints != 2 || reads != 2 {
 		t.Errorf("mints = %d, reads = %d, want one retry after the first 401", mints, reads)
 	}
+}
+
+// The second token was refused too, so the next operation has to mint another.
+func TestAuthTransportDropsTheTokenOfTheSecond401(t *testing.T) {
+	f := &fakeAPI{readStatus: func(bearer string) int {
+		if bearer == "Bearer token-1" || bearer == "Bearer token-2" {
+			return http.StatusUnauthorized
+		}
+		return http.StatusOK
+	}}
+	c := testClient(t, f.server(t))
+	for i, want := range []int{http.StatusUnauthorized, http.StatusOK} {
+		r, err := c.ListClusterTypesWithResponse(t.Context(), "us-texas-1", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if r.StatusCode() != want {
+			t.Errorf("read %d answered %d, want %d", i+1, r.StatusCode(), want)
+		}
+	}
+	if mints, reads := f.mints.Load(), f.reads.Load(); mints != 3 || reads != 3 {
+		t.Errorf("mints = %d, reads = %d, want 3 of each", mints, reads)
+	}
+}
+
+// A slow request can bring its 401 after another one renewed the token.
+func TestTokenCacheKeepsItsTokenAfterALate401(t *testing.T) {
+	mints := 0
+	cache := newTokenCache(NewAPIKeyCredential("key", nil), DefaultRefreshSkew, func(context.Context, MintTokenJSONBody) (*MintTokenResult, error) {
+		mints++
+		minted := mintedTokenFixture(900)
+		minted.AccessToken = "token-" + strconv.Itoa(mints)
+		return minted, nil
+	})
+	get := func(want string) {
+		t.Helper()
+		if token, err := cache.get(t.Context()); err != nil || token != want {
+			t.Fatalf("token = %q, %v, want %q", token, err, want)
+		}
+	}
+	get("token-1")
+	cache.reject("token-1")
+	get("token-2")
+	cache.reject("token-1")
+	get("token-2")
 }
 
 func TestAuthTransport_MintFailureSurfaces(t *testing.T) {

@@ -255,6 +255,7 @@ func (s *state) routesWith(mux *http.ServeMux, authorized func(http.HandlerFunc)
 	mux.HandleFunc("PATCH /v1/regions/{region}/projects/{project}/compute/instance-groups/{id}", authorized(s.updateInstanceGroup))
 	mux.HandleFunc("DELETE /v1/regions/{region}/projects/{project}/compute/instance-groups/{id}", authorized(s.deleteInstanceGroup))
 	mux.HandleFunc("POST /v1/regions/{region}/projects/{project}/compute/instance-groups/{id}/scale", authorized(s.scaleInstanceGroup))
+	mux.HandleFunc("POST /v1/regions/{region}/projects/{project}/compute/instance-groups/{id}/deprovision", authorized(s.deprovisionInstances))
 	mux.HandleFunc("GET /v1/regions/{region}/projects/{project}/compute/instances", authorized(s.listInstances))
 	mux.HandleFunc("GET /v1/regions/{region}/projects/{project}/compute/instances/{id}", authorized(s.getInstance))
 	mux.HandleFunc("POST /v1/regions/{region}/projects/{project}/compute/instances/{id}/{action}", authorized(s.executeInstancePowerAction))
@@ -373,6 +374,7 @@ type cluster struct {
 	tags           map[string]string
 	tagsSent       bool // whether the create or update carried a `tags` key at all
 	securityGroups []string
+	render         fabricRender
 	pools          map[string]int
 	targets        map[string]int // in-flight scale targets
 	state          string
@@ -470,6 +472,11 @@ type instanceGroup struct {
 	rollback string
 	kept     string
 	unfired  []string
+
+	poolSlots      map[string]poolAllocation
+	hosts          map[string]string // state by instance id, for the hosts that run nothing
+	leaving        []fakeInstance    // hosts the release in flight hands back
+	recheckMembers bool              // the settled group's row is written once more
 }
 
 type state struct {
@@ -1579,7 +1586,9 @@ func (s *state) getCluster(w http.ResponseWriter, r *http.Request) {
 	body := s.clusterBody(region, c, true)
 	if r.URL.Query().Get("includeStages") == "true" && c.op != nil {
 		op := c.op.json()
-		op["progress"], op["stages"] = c.op.progress()
+		if len(c.op.stages) > 0 {
+			op["progress"], op["stages"] = c.op.progress()
+		}
 		body["operation"] = op
 	}
 	writeJSON(w, http.StatusOK, body)
@@ -1710,7 +1719,9 @@ func (s *state) patchClusterGroups(w http.ResponseWriter, region string, o *obje
 		return
 	}
 	c.securityGroups = groups
-	c.beginUpdate("applying security groups", "rendering-network-bundles")
+	c.render.begin(groups...)
+	// The platform maps no stages for a group change.
+	c.beginUpdate("applying security groups")
 	writeJSON(w, http.StatusAccepted, s.clusterBody(region, c, false))
 }
 
@@ -1982,6 +1993,11 @@ func (o *objects) settleClusterRead(c *cluster) error {
 		return c.settleScale(o)
 	case c.state == "updating" && c.metadataTargets != nil:
 		return c.settlePoolMetadata(o)
+	case c.state == "updating" && c.render.failing:
+		c.render.failing, c.render.failed = false, true
+		c.state = "failed"
+		c.stateReason, c.stateMessage = "INTERNAL", "the security group render did not land"
+		return c.finish("failed")
 	case c.state == "creating" || c.state == "updating":
 		return c.complete(o)
 	}
@@ -2498,11 +2514,20 @@ func (s *state) getInstanceGroup(w http.ResponseWriter, r *http.Request) {
 	serveObject(s, w, r, instanceGroupKind, groupBody)
 }
 
-func advanceGroup(_ *objects, g *instanceGroup) (bool, error) {
+// Every write to the group's row moves its updatedAt, the ones that change
+// nothing a read shows included.
+func advanceGroup(o *objects, g *instanceGroup) (bool, error) {
 	if g.state == "active" {
+		if g.recheckMembers {
+			g.recheckMembers = false
+			g.revision++
+		}
 		return false, nil
 	}
 	if !settlingRead(g.state, g.displayName, &g.reads) {
+		if g.state != "failed" {
+			g.revision++ // The API moves the operation's deadline while it runs.
+		}
 		return false, nil
 	}
 	switch {
@@ -2525,6 +2550,7 @@ func advanceGroup(_ *objects, g *instanceGroup) (bool, error) {
 		g.state = "active"
 		g.stateReason, g.stateMessage = "", ""
 		g.provision()
+		g.settleHosts(o)
 	}
 	g.revision++
 	return false, nil
@@ -2754,9 +2780,14 @@ func (s *state) scaleInstanceGroup(w http.ResponseWriter, r *http.Request) {
 	project, id := r.PathValue("project"), r.PathValue("id")
 
 	var body struct {
-		NodePools []groupScalePool `json:"nodePools"`
+		NodePools         []groupScalePool `json:"nodePools"`
+		InstancesToDelete []string         `json:"instancesToDelete"`
 	}
 	if !decode(w, r, &body) {
+		return
+	}
+	if (len(body.NodePools) == 0) == (len(body.InstancesToDelete) == 0) {
+		apiError(w, http.StatusUnprocessableEntity, "INVALID_ARGUMENT", "supply exactly one of nodePools and instancesToDelete")
 		return
 	}
 
@@ -2784,6 +2815,13 @@ func (s *state) scaleInstanceGroup(w http.ResponseWriter, r *http.Request) {
 		message := "node pool cannot be scaled: " + m[1]
 		errorEnvelope(w, http.StatusConflict, "", message,
 			[]any{map[string]any{"reason": m[1], "message": message}})
+		return
+	}
+
+	if len(body.InstancesToDelete) > 0 {
+		if g.releaseInstances(w, o, body.InstancesToDelete) {
+			writeJSON(w, http.StatusOK, groupBody(o, g))
+		}
 		return
 	}
 
@@ -2837,11 +2875,7 @@ func (s *state) scaleInstanceGroup(w http.ResponseWriter, r *http.Request) {
 		g.provisioning = append(g.provisioning, pool)
 	}
 	g.progressed = true
-	g.run()
-	g.stateReason, g.stateMessage = "", ""
-	g.state = "updating"
-	g.reads = 0
-	g.refusals = 0
+	g.startUpdate()
 	writeJSON(w, http.StatusOK, groupBody(o, g))
 }
 
@@ -2863,7 +2897,7 @@ func (g *instanceGroup) groupScaleTargets(w http.ResponseWriter, requests []grou
 			errorEnvelope(w, http.StatusConflict, "", message,
 				[]any{map[string]any{"reason": "POOL_COUNT_MISMATCH", "message": message}})
 			return nil, nil, 0, false
-		case held == 0 && want.Size > 0:
+		case held == 0 && want.Size > 0 && g.poolSlots[want.NodePool].next == 0:
 			message := fmt.Sprintf("node pool %q holds no hosts and cannot be scaled", want.NodePool)
 			errorEnvelope(w, http.StatusConflict, "", message,
 				[]any{map[string]any{"reason": "POOL_EMPTY", "message": message}})
@@ -2923,7 +2957,7 @@ func groupBody(o *objects, g *instanceGroup) map[string]any {
 	region := o.scope.region
 	pools := make([]any, 0, len(g.pools))
 	for _, id := range sortedMapKeys(g.pools) {
-		pools = append(pools, groupPoolBody(region, g, id))
+		pools = append(pools, groupPoolBody(o, g, id))
 	}
 	body := map[string]any{
 		"id":             g.id,
@@ -2948,14 +2982,16 @@ func groupBody(o *objects, g *instanceGroup) map[string]any {
 	return body
 }
 
-func groupPoolBody(region string, g *instanceGroup, id string) map[string]any {
+func groupPoolBody(o *objects, g *instanceGroup, id string) map[string]any {
+	region := o.scope.region
 	pool := map[string]any{
 		"nodePool": id, "desiredCount": g.pools[id],
 		"id":          g.instanceOwner().poolUID(scope{region, g.project}, id),
 		"machineType": regionPath(region) + "/compute/machine-types/fake-" + id,
 	}
 	if held, ok := g.held[id]; ok {
-		pool["readyCount"], pool["notReadyCount"] = held, 0
+		idle := g.idleHosts(o, id)
+		pool["readyCount"], pool["notReadyCount"] = held-idle, idle
 		if id == g.kept && g.state == "failed" {
 			pool["readyCount"], pool["notReadyCount"] = 0, held
 		}
@@ -3020,6 +3056,8 @@ func (o *objects) keysAsCredentials(users []sshUser) []sshUser {
 			refs = append(refs, ref)
 		}
 		out[i].SSHPublicKeys, out[i].SSHPublicKeyCredentials = nil, refs
+		// The platform stores an empty sudo or display name as none.
+		out[i].Sudo, out[i].DisplayName = nilIfEmpty(out[i].Sudo), nilIfEmpty(out[i].DisplayName)
 	}
 	return out
 }

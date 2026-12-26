@@ -24,14 +24,15 @@ import (
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent/instancegroup"
 )
 
-func (r *instanceGroupResource) scaleUp(ctx context.Context, target clusterTarget, held deleteIdentity, plan, state instanceGroupModel, previousReason *string) (groupScaleAttempt, diag.Diagnostics) {
-	var diags diag.Diagnostics
-	g := r.group(target, held)
-	scale := g.groupGrowthTargets(ctx, plan, state, previousReason, &diags)
-	if !diags.HasError() && scale.targets.Len() != 0 {
-		diags.Append(g.scaleOnce(ctx, scale.targets.ScaleUpRequest(), &scale)...)
-	}
-	return scale, diags
+// scaleUp runs the part of an update that sizes the pools.
+func (r *instanceGroupResource) scaleUp(ctx context.Context, target clusterTarget, held deleteIdentity, plan, state instanceGroupModel) diag.Diagnostics {
+	var resp resource.UpdateResponse
+	plan.ReleaseInstances = types.MapNull(types.SetType{ElemType: types.StringType})
+	groupUpdate{
+		scopedUpdate: scopedUpdate[instanceGroupModel]{ctx: ctx, plan: plan, prior: state, target: target},
+		group:        r.group(target, held), resp: &resp,
+	}.updateGroupSizeAndMetadata()
+	return resp.Diagnostics
 }
 
 // groupServer answers the first `refusals` scales with status and body, every
@@ -54,7 +55,7 @@ func groupServer(t *testing.T, state string, refusals int32, status int, body st
 		}
 		group := map[string]any{"uid": heldUpdateUID,
 			"id": "g1", "clusterType": "/v1/regions/test/compute/cluster-types/t", "state": live,
-			"nodePools": []any{map[string]any{"nodePool": "workers", "desiredCount": 2}},
+			"nodePools": []any{map[string]any{"nodePool": "workers", "desiredCount": 2, "readyCount": 2, "notReadyCount": 0}},
 		}
 		if err := json.NewEncoder(w).Encode(group); err != nil {
 			t.Errorf("write: %v", err)
@@ -77,23 +78,8 @@ func scaleGroupWithin(t *testing.T, server *httptest.Server, timeout, window tim
 	return scaleGroupWithMeta(meta)
 }
 
-func scaleContext(ctx context.Context, r *instanceGroupResource, id, uid string) context.Context {
-	if uid == "" {
-		uid = heldUpdateUID
-	}
-	p := &objectPin{target: clusterTarget{region: "test", project: "test"}, id: id, uid: uid}
-	return withPermit(ctx, func(ctx context.Context) error {
-		return verifyLive(ctx, p, r.reader(p.target, p.id), func(group instancegroup.Group) error {
-			if observedSettlement(instanceGroupStates, group).outcome != settled {
-				return fmt.Errorf("group has not settled")
-			}
-			return nil
-		})
-	})
-}
-
 func scaleGroupWithMeta(meta *Meta) diag.Diagnostics {
-	return scaleGroupWithMetaAndUID(meta, "")
+	return scaleGroupWithMetaAndUID(meta, heldUpdateUID)
 }
 
 func scaleGroupWithMetaAndUID(meta *Meta, uid string) diag.Diagnostics {
@@ -105,7 +91,7 @@ func scaleGroupWithMetaAndUID(meta *Meta, uid string) diag.Diagnostics {
 	pools = append(pools, entry)
 	body.NodePools = &pools
 	g := r.group(clusterTarget{region: "test", project: "test"}, deleteIdentity{id: "g1", uid: uid})
-	return g.scaleOnce(scaleContext(context.Background(), r, "g1", uid), body, &groupScaleAttempt{})
+	return g.scaleOnce(context.Background(), body, &groupScaleAttempt{})
 }
 
 func diagText(diags diag.Diagnostics) string {
@@ -149,7 +135,7 @@ func TestInstanceGroupScaleRechecksTheUIDBeforeAResend(t *testing.T) {
 	}
 	r := withMeta(&instanceGroupResource{}, testClusterMeta(t, server.URL, time.Minute))
 	g := r.group(clusterTarget{region: "test", project: "test"}, deleteIdentity{id: "g1", uid: heldUpdateUID})
-	diags := g.scaleOnce(scaleContext(context.Background(), r, "g1", heldUpdateUID), body, &groupScaleAttempt{})
+	diags := g.scaleOnce(context.Background(), body, &groupScaleAttempt{})
 	if posts != 1 || !diags.HasError() {
 		t.Fatalf("posts=%d, diagnostics=%s, want the resend refused", posts, diagText(diags))
 	}
@@ -217,12 +203,12 @@ func TestInstanceGroupScaleRetriesATransientResendCheck(t *testing.T) {
 	for _, tc := range []transientResendCheckCase{
 		{name: "404", code: http.StatusNotFound, wantPosts: 1, wantReads: 3, wantError: "disappeared"},
 		{name: "500", code: http.StatusInternalServerError, wantPosts: 1, wantReads: 3, wantError: "the infrastructure service did not answer"},
-		{name: "502", code: http.StatusBadGateway, wantPosts: 2, wantReads: 5},
-		{name: "504", code: http.StatusGatewayTimeout, wantPosts: 2, wantReads: 5},
+		{name: "502", code: http.StatusBadGateway, wantPosts: 2, wantReads: 4},
+		{name: "504", code: http.StatusGatewayTimeout, wantPosts: 2, wantReads: 4},
 		{name: "403", code: http.StatusForbidden, wantPosts: 1, wantReads: 3, wantError: "the infrastructure service did not answer"},
 		{name: "429", code: http.StatusTooManyRequests, wantPosts: 1, wantReads: 3, wantError: "the infrastructure service did not answer"},
-		{name: "503", code: http.StatusServiceUnavailable, wantPosts: 2, wantReads: 5},
-		{name: "dropped connection", drop: true, wantPosts: 2, wantReads: 5},
+		{name: "503", code: http.StatusServiceUnavailable, wantPosts: 2, wantReads: 4},
+		{name: "dropped connection", drop: true, wantPosts: 2, wantReads: 4},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			checkTransientResendCheck(t, tc)
@@ -331,7 +317,7 @@ func TestInstanceGroupScaleRetriesATransientConflictCheck(t *testing.T) {
 	meta.Wait.Interval = time.Microsecond
 	meta.Wait.ProvisionalFailureWindow = time.Minute
 	diags := scaleGroupWithMetaAndUID(meta, heldUpdateUID)
-	if diags.HasError() || posts.Load() != 2 || reads.Load() != 4 {
+	if diags.HasError() || posts.Load() != 2 || reads.Load() != 3 {
 		t.Fatalf("posts=%d reads=%d diagnostics=%s, want an active group read before the resend",
 			posts.Load(), reads.Load(), diagText(diags))
 	}
@@ -433,7 +419,7 @@ func checkFailedGroupScale(t *testing.T, reason, message string) {
 	}
 	for _, want := range []string{
 		"The instance group scale failed", reason, message,
-		"desired count", "outside Terraform", "refresh",
+		"Apply again", "size to the number it holds",
 	} {
 		if !strings.Contains(text, want) {
 			t.Errorf("scale diagnostic lacks %q:\n%s", want, text)
@@ -515,7 +501,7 @@ func checkRefusedGroupScale(t *testing.T, tc refusedGroupScaleCase) {
 	}
 	r := withMeta(&instanceGroupResource{}, meta)
 	g := r.group(clusterTarget{region: "test", project: "test"}, deleteIdentity{id: "g1", uid: tc.expectedUID})
-	diags := g.scaleOnce(scaleContext(t.Context(), r, "g1", tc.expectedUID), body, &groupScaleAttempt{})
+	diags := g.scaleOnce(t.Context(), body, &groupScaleAttempt{})
 	if posts != 1 || reads != 2 || diags.HasError() == tc.succeeded {
 		t.Fatalf("posts=%d reads=%d, want one send and two reads, success=%t: %s", posts, reads, tc.succeeded, diagText(diags))
 	}
@@ -827,8 +813,8 @@ func TestInstanceGroupScaleTimeoutReportsTheRefusal(t *testing.T) {
 	meta.Wait.Interval = time.Hour
 	r := withMeta(&instanceGroupResource{}, meta)
 	var body k0rdent.InstanceGroupScaleRequest
-	g := r.group(clusterTarget{region: "test", project: "test"}, deleteIdentity{id: "g1"})
-	text := diagText(g.scaleOnce(scaleContext(context.Background(), r, "g1", heldUpdateUID), body, &groupScaleAttempt{}))
+	g := r.group(clusterTarget{region: "test", project: "test"}, deleteIdentity{id: "g1", uid: heldUpdateUID})
+	text := diagText(g.scaleOnce(context.Background(), body, &groupScaleAttempt{}))
 	for _, want := range []string{"409", "still settling", "Request id: req-1", "update` timeout"} {
 		if !strings.Contains(text, want) {
 			t.Errorf("diagnostic lacks %q:\n%s", want, text)
@@ -876,7 +862,7 @@ func TestInstanceGroupScaleCutOffMidRequestMayHaveLanded(t *testing.T) {
 		if got := posts.Load(); got != 2 {
 			t.Fatalf("scale sent %d requests, want the refusal then a retry held in flight", got)
 		}
-		if strings.Contains(text, "Nothing was scaled") || !strings.Contains(text, "-refresh-only") ||
+		if strings.Contains(text, "Nothing was scaled") || !strings.Contains(text, "Apply again") ||
 			!strings.Contains(text, "may have") {
 			t.Errorf("diagnostic:\n%s", text)
 		}
@@ -916,20 +902,20 @@ func TestInstanceGroupQuotaRefusalWithoutAScope(t *testing.T) {
 		"details":[{"reason":"QUOTA_EXCEEDED","metadata":{"dimension":"node_count","requested":2,"admissible":0}}]}}`
 	server, _ := groupServer(t, "active", 100, http.StatusConflict, body)
 	text := diagText(scaleGroup(t, server, time.Minute))
-	for _, unwanted := range []string{"binding scope .", "the  limit", "at most 0", "under the limit"} {
+	for _, unwanted := range []string{"binding scope .", "the  limit", "gets the same answer", "at most 0", "under the limit"} {
 		if strings.Contains(text, unwanted) {
 			t.Errorf("diagnostic has %q:\n%s", unwanted, text)
 		}
 	}
-	for _, want := range []string{"requested 2, admissible 0", "No increase fits"} {
+	for _, want := range []string{"requested 2, admissible 0", "No increase fits", "if something was just deleted or shrunk, apply again."} {
 		if !strings.Contains(text, want) {
 			t.Errorf("diagnostic lacks %q:\n%s", want, text)
 		}
 	}
 }
 
-// Retrying a quota refusal unchanged gets the same answer, so it is reported
-// at once, with the numbers needed to fit.
+// A quota refusal is reported at once, with the numbers needed to fit and what
+// to do when a delete or a shrink has just freed quota.
 func TestInstanceGroupQuotaRefusalNamesTheNumbers(t *testing.T) {
 	server, posts := groupServer(t, "active", 100, http.StatusConflict, overQuotaBody)
 	diags := scaleGroup(t, server, time.Minute)
@@ -940,6 +926,7 @@ func TestInstanceGroupQuotaRefusalNamesTheNumbers(t *testing.T) {
 	for _, want := range []string{
 		"node_count", "requested 3", "admissible 1", "binding scope project",
 		"project demo: limit 4, used 3, headroom 1", "at most 1 host", "Request id: req-1",
+		"if something was just deleted or shrunk, apply again.",
 	} {
 		if !strings.Contains(text, want) {
 			t.Errorf("diagnostic lacks %q:\n%s", want, text)
@@ -951,7 +938,7 @@ func TestInstanceGroupQuotaRefusalNamesTheNumbers(t *testing.T) {
 // retrying the same request.
 func TestInstanceGroupPoolRefusalsSayWhatToDo(t *testing.T) {
 	for reason, advice := range map[string]string{
-		"POOL_COUNT_MISMATCH":        "-refresh-only",
+		"POOL_COUNT_MISMATCH":        "Apply again",
 		"POOL_EMPTY":                 "cannot grow an empty pool",
 		"POOL_HOSTS_NOT_PROVISIONED": "has not finished provisioning",
 		"RESERVATION_RELEASED": "This instance group counts against organization limits, so the released pool cannot grow. " +
@@ -993,143 +980,6 @@ func poolValue(t *testing.T, r resource.Resource, sizes map[string]int64) tftype
 		elems[id] = tftypes.NewValue(pool, map[string]tftypes.Value{"size": tftypes.NewValue(tftypes.Number, size)})
 	}
 	return tftypes.NewValue(m, elems)
-}
-
-// planGrowth runs ModifyPlan for a group that grows workers from 6 to 8, against
-// a platform reporting the given counts for it.
-func planGrowth(t *testing.T, ready, notReady any) diag.Diagnostics {
-	t.Helper()
-	return planGrowthOf(t, "active", ready, notReady, nil)
-}
-
-// planGrowthOf is planGrowth for a group in state, with planned values that
-// differ from state other than the pool size.
-func planGrowthOf(t *testing.T, state string, ready, notReady any, planned map[string]tftypes.Value) diag.Diagnostics {
-	t.Helper()
-	return planGrowthFrom(t, state, ready, notReady, planned, nil)
-}
-
-// planGrowthFrom is planGrowthOf with more pools in state than the plan names,
-// as an import of a sparse configuration leaves.
-func planGrowthFrom(t *testing.T, state string, ready, notReady any, planned map[string]tftypes.Value, unnamed map[string]int64) diag.Diagnostics {
-	t.Helper()
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		pool := map[string]any{"nodePool": "workers", "desiredCount": 6}
-		if ready != nil {
-			pool["readyCount"], pool["notReadyCount"] = ready, notReady
-		}
-		w.Header().Set("Content-Type", "application/json")
-		if err := json.NewEncoder(w).Encode(map[string]any{
-			"id": "g1", "clusterType": "/v1/regions/test/compute/cluster-types/t", "state": state,
-			"nodePools": []any{pool},
-		}); err != nil {
-			t.Errorf("write: %v", err)
-		}
-	}))
-	defer server.Close()
-
-	r := withMeta(&instanceGroupResource{}, testClusterMeta(t, server.URL, time.Minute))
-	common := map[string]tftypes.Value{
-		"id": str("g1"), "region": str("test"), "project": str("test"),
-		"cluster_type": str("/v1/regions/test/compute/cluster-types/t"),
-	}
-	with := func(size int64) map[string]tftypes.Value {
-		out := map[string]tftypes.Value{"node_pool": poolValue(t, r, map[string]int64{"workers": size})}
-		for k, v := range common {
-			out[k] = v
-		}
-		return out
-	}
-	prior := with(6)
-	if len(unnamed) > 0 {
-		pools := map[string]int64{"workers": 6}
-		for id, size := range unnamed {
-			pools[id] = size
-		}
-		prior["node_pool"] = poolValue(t, r, pools)
-	}
-	stateRaw, s := testValue(t, r, prior)
-	plan := with(8)
-	for k, v := range planned {
-		plan[k] = v
-	}
-	planRaw, _ := testValue(t, r, plan)
-	resp := resource.ModifyPlanResponse{Plan: tfsdk.Plan{Raw: planRaw, Schema: s.Schema}}
-	r.ModifyPlan(context.Background(), resource.ModifyPlanRequest{
-		Config: tfsdk.Config{Raw: planRaw, Schema: s.Schema},
-		Plan:   tfsdk.Plan{Raw: planRaw, Schema: s.Schema},
-		State:  tfsdk.State{Raw: stateRaw, Schema: s.Schema},
-	}, &resp)
-	return resp.Diagnostics
-}
-
-// A pool whose desired size and held hosts disagree is refused any scale, so a
-// plan that grows it is told before the apply fails.
-func TestInstanceGroupPlanWarnsWhenAGrownPoolHasDiverged(t *testing.T) {
-	diags := planGrowth(t, 3, 1)
-	text := diagText(diags)
-	if diags.HasError() || diags.WarningsCount() != 1 ||
-		!strings.Contains(text, "asks for 6") || !strings.Contains(text, "holds 4") {
-		t.Errorf("diags=%s", text)
-	}
-}
-
-// After an import, state holds every pool the platform created, and a
-// configuration that names fewer still scales the ones it grows. So it still
-// warns.
-func TestInstanceGroupPlanWarnsWithAPoolLeftOut(t *testing.T) {
-	diags := planGrowthFrom(t, "active", 3, 1, nil, map[string]int64{"control-plane": 1})
-	if text := diagText(diags); diags.HasError() || diags.WarningsCount() != 1 || !strings.Contains(text, "asks for 6") {
-		t.Errorf("diags=%s", text)
-	}
-}
-
-// Agreeing counts, or counts the platform could not read, are not a warning.
-func TestInstanceGroupPlanDoesNotWarnWithoutADivergence(t *testing.T) {
-	for name, counts := range map[string][2]any{"agree": {5, 1}, "absent": {nil, nil}} {
-		t.Run(name, func(t *testing.T) {
-			if diags := planGrowth(t, counts[0], counts[1]); len(diags) != 0 {
-				t.Errorf("diags=%s", diagText(diags))
-			}
-		})
-	}
-}
-
-func TestInstanceGroupPlanDoesNotWarnWhenAnotherPoolShrinks(t *testing.T) {
-	group := &instanceGroupResource{}
-	plan := map[string]tftypes.Value{
-		"node_pool":     poolValue(t, group, map[string]int64{"workers": 8, "control-plane": 1}),
-		"allow_replace": tftypes.NewValue(tftypes.Bool, true),
-	}
-	diags := planGrowthFrom(t, "active", 3, 1, plan, map[string]int64{"control-plane": 2})
-	if len(diags) != 0 {
-		t.Errorf("a replacement plan reported a scale warning: %s", diagText(diags))
-	}
-}
-
-// While a scale is in flight desiredCount is already the new target and the
-// hosts are still arriving, which is not a divergence.
-func TestInstanceGroupPlanDoesNotWarnWhileTheGroupIsBusy(t *testing.T) {
-	for _, state := range []string{"updating", "creating"} {
-		if diags := planGrowthOf(t, state, 3, 1, nil); len(diags) != 0 {
-			t.Errorf("%s: diags=%s", state, diagText(diags))
-		}
-	}
-}
-
-// A plan that replaces the group never sends the scale the warning is about.
-// Each one permits the replacement: refused, it is an error and not a warning.
-func TestInstanceGroupPlanDoesNotWarnOnAReplacement(t *testing.T) {
-	allow := tftypes.NewValue(tftypes.Bool, true)
-	for name, planned := range map[string]map[string]tftypes.Value{
-		"cluster_type": {"cluster_type": str("/v1/regions/test/compute/cluster-types/other"), "allow_replace": allow},
-		"id":           {"id": str("g2"), "allow_replace": allow},
-		"project":      {"project": str("elsewhere"), "allow_replace": allow},
-	} {
-		if diags := planGrowthOf(t, "active", 3, 1, planned); len(diags) != 0 {
-			t.Errorf("%s: diags=%s", name, diagText(diags))
-		}
-	}
 }
 
 // deleteServer accepts a delete and then answers reads in the order given,
@@ -1226,10 +1076,9 @@ func TestInstanceGroupScaleEscapesPlatformPoolErrors(t *testing.T) {
 	}
 	plan := instanceGroupModel{NodePool: pools(map[string]int64{"workers": 2, "cpu-workers": 1})}
 	state := instanceGroupModel{NodePool: pools(map[string]int64{"workers": 2})}
-	scale, diags := r.scaleUp(t.Context(), clusterTarget{region: "test", project: "test"}, deleteIdentity{id: "g1"}, plan, state, nil)
-	scaled := scale.targets.Len() != 0
-	if scaled || !diags.HasError() {
-		t.Fatalf("scaled = %v, diagnostics = %v", scaled, diags)
+	diags := r.scaleUp(t.Context(), clusterTarget{region: "test", project: "test"}, deleteIdentity{id: "g1", uid: heldUpdateUID}, plan, state)
+	if !diags.HasError() {
+		t.Fatalf("diagnostics = %v", diags)
 	}
 	assertNoControlRunes(t, diags)
 	if text := diagText(diags); !strings.Contains(text, `\x1b[31mred`) {
@@ -1256,12 +1105,11 @@ func TestInstanceGroupScaleRefusesAPoolTheGroupLacks(t *testing.T) {
 	}
 	plan := instanceGroupModel{NodePool: pools(map[string]int64{"workers": 2, "cpu-workers": 1})}
 	state := instanceGroupModel{NodePool: pools(map[string]int64{"workers": 2})}
-	scale, diags := r.scaleUp(context.Background(), clusterTarget{region: "test", project: "test"}, deleteIdentity{id: "g1"}, plan, state, nil)
-	scaled := scale.targets.Len() != 0
+	diags := r.scaleUp(context.Background(), clusterTarget{region: "test", project: "test"}, deleteIdentity{id: "g1", uid: heldUpdateUID}, plan, state)
 	text := diagText(diags)
-	if scaled || posts.Load() != 0 || !diags.HasError() || !strings.Contains(text, `has no pool "cpu-workers"`) ||
+	if posts.Load() != 0 || !diags.HasError() || !strings.Contains(text, `has no pool "cpu-workers"`) ||
 		!strings.Contains(text, `"workers"`) {
-		t.Errorf("scaled=%v posts=%d diags=%s", scaled, posts.Load(), text)
+		t.Errorf("posts=%d diags=%s", posts.Load(), text)
 	}
 }
 

@@ -101,14 +101,35 @@ a supported upgrade. For state last refreshed by v0.1.0, see
 
 To shrink an existing group in place, lower the affected `node_pool` counts
 and set `release_instances` to the corresponding pool IDs and exact live
-instance IDs. The IDs must be known at plan time. Review the plan for the
-hosts it will release. A count decrease without enough matching hosts still
-requires replacement. Apply growth and shrink in separate runs.
+instance IDs. The IDs must be known at plan time.
 
-If a scale is interrupted, retry after the group settles. The provider checks
-the saved pool and host evidence before continuing a named release or
-correcting a short pool ahead of sibling growth. The singular and plural
+Deprovision those hosts first. The platform refuses to release a host unless
+its instance is `not_provisioned`. The provider has no operation for this.
+Send the instance IDs in `instances` to the platform API operation
+`POST /v1/regions/{region}/projects/{project}/compute/instance-groups/{id}/deprovision`.
+This destroys what runs on those hosts. Wait until the `k0rdent_instances`
+data source reports each one as `not_provisioned`.
+
+Review the plan for the hosts it will release. A count decrease without
+enough matching hosts still requires replacement. One apply can release hosts
+from a pool and grow another. It releases first.
+
+If a scale or release fails or is interrupted, apply again. The provider waits
+for a running operation, then sends only what's left. The singular and plural
 instance data sources also expose the hardware inventory returned by the API.
+
+## New plan warnings
+
+These warnings can appear with a configuration that v0.1.0 planned without
+them. They don't change the plan or stop an apply.
+
+- "Unrestricted security group rule": a rule permits all protocols from any
+  source to any destination. It appears on every plan until you limit the
+  rule's prefixes or protocol.
+- "A retry after an interrupted create can create a second object": a new
+  network, subnet, security group, VPC peering, file store or project sets
+  neither `id` nor `create_token`. Set one of them to make a retry safe.
+  Existing objects don't get this warning.
 
 ## Network warnings
 

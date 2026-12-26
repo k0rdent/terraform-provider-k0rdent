@@ -99,7 +99,9 @@ func (r *instanceGroupResource) createScoped(ctx context.Context, target cluster
 	create.lookup = func(ctx context.Context, id string) createLookup {
 		return held.lookup(ctx, r.reader(target, id), func(found *instancegroup.Group) createLookup {
 			// A generated ID is the group's only proof, so the body must name that ID.
-			return namedCreateLookup(found.Id, uidOf(found.Uid))
+			lookup := namedCreateLookup(found.Id, uidOf(found.Uid))
+			lookup.state = stateString(found.State)
+			return lookup
 		})
 	}
 	create.timeoutID = timeoutMetadataID("instanceGroupId")
@@ -152,14 +154,7 @@ func (r *instanceGroupResource) Read(ctx context.Context, req resource.ReadReque
 	if !kept {
 		return
 	}
-	held := deleteIdentity{id: state.ID.ValueString(), uid: state.UID.ValueString()}
-	r.refreshGroupGrowth(ctx, held, state.observedGroup, resp)
-	if receipt, ok := groupShrinkKey.get(ctx, resp.Private); ok {
-		target, valid := resolveScope(r.meta, state.Region, state.Project, &resp.Diagnostics)
-		if valid {
-			r.group(target, held).refreshNamedGroupShrink(ctx, state.observedGroup, receipt, resp)
-		}
-	}
+	warnSurplusHosts(state.observedGroup, state.NodePool.Elements(), &resp.Diagnostics)
 	resp.Diagnostics.Append(recordReleased(ctx, resp.Private, state.SSHAccessHeld)...)
 	resp.Diagnostics.Append(holdKeysInState(ctx, resp.Private, state.SSHAccess)...)
 	resp.Diagnostics.Append(holdPlatformFingerprints(ctx, r.meta, resp.Private, state.SSHAccess, prior.SSHAccess.IsNull())...)

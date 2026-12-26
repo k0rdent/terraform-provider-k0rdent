@@ -27,7 +27,6 @@ func TestDeprecatedAPIUses(t *testing.T) {
 		"template/catalog.go Select ListClusterTypesParams.IncludeDeprecated",
 		"template/catalog.go Select ListClusterTypesParams.IncludeDeprecated",
 		// The configuration digest excludes the legacy operation status.
-		"provider/instance_group_scale_observation.go groupScaleConfig InstanceGroup.StatusReason",
 		// The download endpoint omits issuance status and failure details.
 		"kubeconfig/reader.go ListKubeconfigs k0rdent.ListKubeconfigs",
 		"provider/datasource_cluster_kubeconfig.go readKubeconfigList kubeconfig.ListKubeconfigs",
@@ -81,7 +80,7 @@ func reviewedPagingUses() []string {
 	record("filestore/share_type_catalog.go ListShareTypes", "ShareTypes", 1, 1, 1)
 	record("provider/datasource_share_types.go listShareTypes", "ShareTypes", 0, 0, 1)
 	// Named release verifies every host through the same cursor pager as the catalog.
-	record("provider/instance_group_hosts.go listGroupHosts", "Instances", 0, 1, 0)
+	record("provider/instance_group_hosts.go presentHosts", "Instances", 0, 1, 0)
 	// Project deletion refuses inventory responses that return a cursor
 	// after an offset request.
 	record("provider/project_holding_pages.go listProjectClusters", "Clusters", 0, 0, 1)

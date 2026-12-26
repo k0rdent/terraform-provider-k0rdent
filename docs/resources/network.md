@@ -95,6 +95,7 @@ With `keep`, a timed-out apply exits 0. Use a `self.state == "active"` postcondi
 
 - `cluster_id` (String) UID of the cluster that provisioned this network. Present only on networks the cluster lifecycle owns, which cannot be written through this resource. A value here on an imported network means the import was a mistake.
 - `create_receipt_digest` (String) Digest of the network's create receipt, null without one. The provider checks it before it deletes a tainted network.
+- `create_token_digest` (String) Digest of the create token recorded for the network, never the token itself. It's null in state from an earlier version until a refresh fills it. The provider checks it before it deletes a tainted network.
 - `self_link` (String) Platform-defined reference to this network.
 - `state` (String) Lifecycle state as last read from the platform.
 - `tags_all` (Map of String) All tags the platform holds for this resource. The provider merges `default_tags` with the resource's `tags`. The resource value wins if both set the same key. Known at plan whenever both are, so the plan shows the result. The provider's create token never appears here.
@@ -112,9 +113,9 @@ Required:
 Optional:
 
 - `dhcp_enabled` (Boolean) Whether DHCP serves addresses on this network. When the platform reports no value, as for a network created without one, state holds `false`, the fabric's default. Defaults to `false`.
-- `dns_servers` (List of String) Resolver addresses, in order. A List rather than a Set because resolver order is significant.
-- `mtu` (Number) Maximum transmission unit. The platform applies its own when unset. **Constraints:** Value must be between 68 and 65535.
-- `vlan_id` (String) VLAN id as a string, e.g. `"100"`, or `"auto"` to let the platform allocate one. The API doesn't report the id it allocates. **Constraints:** Use "auto" or a VLAN number from 1 to 4094 with no leading zero.
+- `dns_servers` (List of String) Resolver addresses, in order. A List rather than a Set because resolver order is significant. Removing it from configuration keeps the current servers.
+- `mtu` (Number) Maximum transmission unit. The platform applies its own when unset. Removing it from configuration keeps the current value. **Constraints:** Value must be between 68 and 65535.
+- `vlan_id` (String) VLAN id as a string, e.g. `"100"`, or `"auto"` to let the platform allocate one. The API doesn't report the id it allocates. Removing it from configuration keeps the current id. **Constraints:** Use "auto" or a VLAN number from 1 to 4094 with no leading zero.
 
 Read-Only:
 
@@ -170,9 +171,9 @@ resource "k0rdent_network" "example" {
   evpn = { service_type = "l3vpn", vlan_id = "auto" }
 
   timeouts {
-    create = "45m"
-    update = "45m"
-    delete = "45m"
+    create = "2h"
+    update = "2h"
+    delete = "2h"
   }
 }
 ```

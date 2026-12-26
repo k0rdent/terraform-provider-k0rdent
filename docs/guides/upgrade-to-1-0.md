@@ -55,6 +55,32 @@ terraform state push -force before-upgrade.tfstate
 terraform plan
 ```
 
+### Roll back to v0.1.0 with create tokens
+
+Provider v0.2.0 tags a cluster, network or security group that it creates
+with a `create_token`. The tag is a create receipt, named
+`terraform-provider-k0rdent/create-receipt`. After a rollback, the v0.1.0
+plan removes that tag. If you expect to return to v0.2.0, don't apply that
+change.
+
+If you applied it and then return to v0.2.0, the plan shows no changes and
+warns that the create token or receipt changed. Destroy and update refuse
+those objects because the receipt is missing. The objects and their state
+entries stay in place. A refresh doesn't clear the refusal.
+
+To keep managing the objects with v0.2.0, remove each one from state and
+import it again at the same address. For example, for a cluster:
+
+```sh
+terraform state rm k0rdent_kubernetes_cluster.training
+terraform import k0rdent_kubernetes_cluster.training training-01
+terraform plan
+```
+
+Check that the plan shows no replacement before applying. To delete the
+objects instead, run `terraform destroy` with v0.1.0 before you return to
+v0.2.0.
+
 Pinning an older provider cannot restore an operation the platform has
 retired. Check the deployed API version when deciding whether to downgrade.
 

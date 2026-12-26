@@ -106,7 +106,8 @@ one of the proofs it already trusts for a create that finishes:
 - a claim by a durable `create_token`, as the next section describes
 
 - **The run was interrupted**, by Ctrl-C, a CI cancel or SIGTERM, after the
-  provider verified the UID. The create returns a warning, not an error, so
+  provider verified the UID. It doesn't matter whether the signal reaches only
+  Terraform or its whole process group. The create returns a warning, not an error, so
   Terraform keeps the row untainted with its UID and `state = "creating"`, or
   the last state it read. Terraform still exits nonzero with
   `execution halted`. While the create is unfinished, the next plan proposes
@@ -126,8 +127,14 @@ one of the proofs it already trusts for a create that finishes:
 - **The run was interrupted while the platform was answering the create.**
   The provider waits up to 5 seconds for the answer to the request it already
   sent, and sends no other create. If that answer names the UID, the row is
-  kept the same way. A second interrupt stops Terraform at once, so the object
-  can be left with no row. OpenTofu 1.13.11 can need a third.
+  kept the same way.
+- **A second interrupt or SIGTERM arrived before Terraform finished stopping.**
+  Terraform exits at once, so an object can be left with no row at any of
+  these points. OpenTofu 1.13.11 can need a third. GNU `timeout`
+  directly in front of `terraform` sends it two SIGTERMs, so add
+  `--foreground`, which sends one. Leave `--foreground` off when `timeout`
+  runs a script, because then only the script gets the signal and Terraform
+  keeps running.
 - **The run was interrupted before the provider verified a UID**, and no
   answer arrived in those 5 seconds. Nothing ties a row to this create, so
   the provider either records none or returns the error that taints it. The
@@ -277,6 +284,10 @@ security groups. If the platform stops returning a receipt that Terraform
 recorded, the provider refuses to delete the object and keeps it in state.
 A missing receipt alone cannot show that another deployment took ownership.
 
+Applying with provider v0.1.0 also removes the receipt. If that happened after
+a rollback, follow
+[Roll back to v0.1.0 with create tokens](upgrade-to-1-0.md#roll-back-to-v010-with-create-tokens).
+
 Check the object's UID and ownership with the platform operator. If the
 platform reports the original receipt again, run a fresh destroy plan and
 review it before applying. A saved plan can become stale after a transfer.
@@ -285,6 +296,51 @@ A replacement can claim the same object and write a new receipt. If the
 provider reads a different nonempty receipt during cleanup, it drops the
 old copy from state without deleting the object. Confirm that the intended
 deployment still manages the live object.
+
+### When something else replaces an object's tags
+
+The provider keeps its create token in a tag on each cluster, network and
+security group. The platform replaces the whole tag map when a client sends
+tags, so a script that leaves that tag out removes it.
+
+If the UID still matches, refresh records what the platform reports and warns
+that the tag is gone. The plan then shows every change made outside Terraform.
+An update in place is refused, because the provider can't confirm that this
+state owns the object. Don't replace the object until you know who owns it. A
+replacement can delete it or take it over.
+
+Replacing a tainted object is refused too if its row has a
+`create_token_digest`. State from an earlier version has none until the first
+refresh. That refresh records whatever token the object holds at the time. If another
+deployment wrote its token to a tainted object before then, a replacement can
+still delete that object, so check who owns it first.
+
+First check that no other deployment manages the object. If one does, leave the
+object alone and remove it from this state with `terraform state rm <address>`.
+Otherwise record the new tags with a fresh import. If a cluster's configuration
+sets `adopt_only = true`, remove that first. Use the object's own address and
+the import ID that the message names, as in this example:
+
+```shell
+terraform state rm k0rdent_security_group.web
+terraform import k0rdent_security_group.web us-texas-1/demo/web
+terraform plan
+```
+
+The next apply repairs the changes and the tags.
+
+Don't start with these steps if Terraform calls the object deposed, as it does
+when `create_before_destroy` made a replacement and couldn't delete the old
+object. `terraform state rm` also removes the replacement's row. If nothing
+else uses the old object, delete it outside Terraform and apply again. If
+another deployment owns it, remove the rows, then import the replacement by its
+own ID.
+
+If the object carries another create token or receipt, or only its receipt is
+gone, another deployment may have claimed it. State keeps its earlier values
+and the plan doesn't show other changes to the object. The warning says so. To
+see them, compare `terraform state show <address>` with the object on the
+platform.
 
 ### Check dependent resources before you resume a create
 

@@ -69,9 +69,12 @@ func (r pipelineRequest) String() string {
 }
 
 type pipelineRecorder struct {
-	endpoint       string
-	mu             sync.Mutex
-	rows           []pipelineRequest
+	endpoint string
+	mu       sync.Mutex
+	rows     []pipelineRequest
+	// refusedSeeds counts the fixture's own creates the quota refused, which
+	// made no cluster and aren't the provider's.
+	refusedSeeds   int
 	requestFixture *pipelineRequest
 	responseGate   *pipelineResponseGate
 	responseEdit   func(*http.Response) error
@@ -243,6 +246,28 @@ func (r *pipelineRecorder) createCount() int {
 		}
 	}
 	return count
+}
+
+// deletedCluster is whether the platform accepted a cluster delete from this
+// run, by the provider or by the harness.
+func (r *pipelineRecorder) deletedCluster() bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return slices.ContainsFunc(r.rows, func(row pipelineRequest) bool {
+		return row.method == http.MethodDelete && pipelineClusterPath(row.path) && row.status >= 200 && row.status < 300 && !row.fixture
+	})
+}
+
+func (r *pipelineRecorder) countRefusedSeed() {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.refusedSeeds++
+}
+
+func (r *pipelineRecorder) refusedSeedCount() int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.refusedSeeds
 }
 
 func pipelineClusterCollection(path string) bool {
@@ -471,7 +496,7 @@ func pipelineModuleConfig(plain bool) string {
 	poolStart := strings.Index(config, "  node_pool = {")
 	poolEnd := strings.Index(config[poolStart:], "\n  }\n  timeouts {")
 	config = config[:poolStart] + "  node_pool         = var.node_pool\n" + config[poolStart+poolEnd+5:]
-	config = strings.Replace(config, `create = "10m"`, "create = var.create_timeout", 1)
+	config = strings.Replace(config, `create = "3h"`, "create = var.create_timeout", 1)
 	if plain {
 		begin := strings.Index(config, "data "+strconv.Quote(clusterType+"s"))
 		end := strings.Index(config[begin:], "resource "+strconv.Quote(clusterType))
@@ -838,7 +863,7 @@ func (p *pipelineRun) planDestroy(label, uid string) {
 
 func (p *pipelineRun) requireCreates(want int) {
 	p.t.Helper()
-	if got := p.recorder.createCount(); got != want {
+	if got := p.recorder.createCount() - p.recorder.refusedSeedCount(); got != want {
 		p.t.Fatalf("cluster create requests = %d, want %d", got, want)
 	}
 }
@@ -878,52 +903,70 @@ func (c *pipelineCluster) nodesIn(pool string) int {
 	return -1
 }
 
+// api sends one request and returns its expected answer. It sends a read
+// again through a short outage. It never sends a write twice.
 func (p *pipelineRun) api(ctx context.Context, method, path string, payload any, expected ...int) (int, []byte) {
 	p.t.Helper()
 	if deadline, ok := ctx.Deadline(); ok && time.Now().After(deadline) {
 		p.t.Fatalf("no time remains for %s %s", method, path)
 	}
+	outage := readOutage{logf: p.t.Logf}
+	for {
+		status, raw, err := p.send(ctx, method, path, payload, expected)
+		if err == nil {
+			return status, raw
+		}
+		if method != http.MethodGet {
+			p.t.Fatal(err)
+		}
+		if stop := outage.ride(ctx, method+" "+path, err); stop != nil {
+			p.t.Fatal(stop)
+		}
+	}
+}
+
+func (p *pipelineRun) send(ctx context.Context, method, path string, payload any, expected []int) (int, []byte, error) {
 	mint := p.mintToken
 	if mint == nil {
 		mint = pipelineToken
 	}
 	token, err := mint(ctx)
 	if err != nil {
-		p.t.Fatal(err)
+		return 0, nil, err
 	}
 	var body io.Reader
 	if payload != nil {
 		encoded, marshalErr := json.Marshal(payload)
 		if marshalErr != nil {
-			p.t.Fatal(marshalErr)
+			return 0, nil, marshalErr
 		}
 		body = bytes.NewReader(encoded)
 	}
 	req, err := http.NewRequestWithContext(ctx, method, p.recorder.endpoint+path, body)
 	if err != nil {
-		p.t.Fatal(err)
+		return 0, nil, err
 	}
 	req.Header.Set("Authorization", "Bearer "+token)
 	req.Header.Set("Content-Type", "application/json")
 	resp, err := cmp.Or(p.client, harnessHTTP).Do(req)
 	if err != nil {
-		p.t.Fatal(err)
+		return 0, nil, err
 	}
 	defer func() { _ = resp.Body.Close() }()
 	raw, err := io.ReadAll(resp.Body)
 	if err != nil {
-		p.t.Fatal(err)
+		return 0, nil, &droppedBody{err}
 	}
 	if !slices.Contains(expected, resp.StatusCode) {
-		p.t.Fatalf("%s %s answered %d, want %v: %s", method, path, resp.StatusCode, expected, raw)
+		return 0, nil, &unexpectedAnswer{request: method + " " + path, status: resp.StatusCode, want: expected, body: raw}
 	}
 	if method == http.MethodGet && resp.StatusCode >= 200 && resp.StatusCode < 300 {
 		var object map[string]json.RawMessage
 		if json.Unmarshal(raw, &object) != nil || object == nil {
-			p.t.Fatalf("GET %s answered %d without a JSON object: %s", path, resp.StatusCode, raw)
+			return 0, nil, fmt.Errorf("GET %s answered %d without a JSON object: %s", path, resp.StatusCode, raw)
 		}
 	}
-	return resp.StatusCode, raw
+	return resp.StatusCode, raw, nil
 }
 
 func pipelineToken(ctx context.Context) (string, error) {
@@ -1107,10 +1150,7 @@ func (p *pipelineRun) seedInState(token, display, state string) string {
 	if token != "" {
 		payload["tags"] = map[string]string{createTokenKey: token, receiptTag: pipelineRandomHex(p.t, 16)}
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
-	_, raw := p.api(ctx, http.MethodPost, clusterCollection, payload,
-		http.StatusOK, http.StatusCreated, http.StatusAccepted)
-	cancel()
+	raw := p.sendSeed(payload, seedQuotaWait, seedQuotaPause)
 	if len(raw) != 0 {
 		var created pipelineCluster
 		if err := json.Unmarshal(raw, &created); err != nil {
@@ -1123,6 +1163,48 @@ func (p *pipelineRun) seedInState(token, display, state string) string {
 	row := p.wait(state)
 	p.owned[row.UID] = true
 	return row.UID
+}
+
+// The platform frees a deleted cluster's quota shortly after its 404, so a
+// fixture that follows a delete can be refused until then.
+const (
+	seedQuotaWait  = 5 * time.Minute
+	seedQuotaPause = 5 * time.Second
+)
+
+// sendSeed sends the fixture's create. If this run has deleted a cluster, it
+// sends the create again while the quota refuses it, for at most limit. Any
+// other refusal, or one with no delete before it, fails the test at once.
+func (p *pipelineRun) sendSeed(payload map[string]any, limit, pause time.Duration) []byte {
+	p.t.Helper()
+	deadline := time.Now().Add(limit)
+	for {
+		ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+		status, raw := p.api(ctx, http.MethodPost, clusterCollection, payload,
+			http.StatusOK, http.StatusCreated, http.StatusAccepted, http.StatusConflict)
+		cancel()
+		if status != http.StatusConflict {
+			return raw
+		}
+		if !refusedForQuota(raw) || !p.recorder.deletedCluster() {
+			p.t.Fatalf("the fixture create answered 409: %s", raw)
+		}
+		if time.Now().Add(pause).After(deadline) {
+			p.t.Fatalf("the quota still refused the fixture create %s after this run deleted a cluster, the fixture create answered 409: %s", limit, raw)
+		}
+		p.recorder.countRefusedSeed()
+		p.t.Logf("the quota refused the fixture create after a delete by this run, sending it again in %s", pause)
+		<-time.After(pause)
+	}
+}
+
+func refusedForQuota(raw []byte) bool {
+	var refusal struct {
+		Error struct {
+			Reason string `json:"reason"`
+		} `json:"error"`
+	}
+	return json.Unmarshal(raw, &refusal) == nil && refusal.Error.Reason == "QUOTA_EXCEEDED"
 }
 
 // wait observes a lifecycle state, or absence when want is empty, without

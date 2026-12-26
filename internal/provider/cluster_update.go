@@ -48,14 +48,12 @@ func (r *clusterResource) prepareUpdate(ctx context.Context, req *resource.Updat
 	if intent.keeps(plan.ClusterType.ValueString(), state.ClusterTypeResolved.ValueString()) {
 		u.plan.ClusterType = state.ClusterTypeResolved
 	}
+	u.groupsExecution, _ = clusterGroupsExecutionKey.get(ctx, req.Private)
+	u.resendGroups = repairsGroups(ctx, req.Private, state.State, plan.OnFailed)
+	u.mixed = u.mixed || u.resendGroups
 	u.forgetUnconfigured(ctx)
-	u.token, u.retag = record.tokenTagStale(ctx, req.Config)
-	if u.retag && u.plan.TagsAll.IsUnknown() {
-		var d diag.Diagnostics
-		u.plan.TagsAll, d = r.meta.defaultTags().merge(ctx, u.plan.Tags)
-		if resp.Diagnostics.Append(d...); resp.Diagnostics.HasError() {
-			return u, ctx
-		}
+	if !u.planTokenTag(ctx) {
+		return u, ctx
 	}
 	if u.busySettingOnly(ctx) {
 		next := planOverPrior(plan, state)
@@ -71,12 +69,25 @@ func (r *clusterResource) prepareUpdate(ctx context.Context, req *resource.Updat
 	return u, ctx
 }
 
+// planTokenTag judges whether the update has to write its create token's tag,
+// and works out the tags that go with it.
+func (u *clusterUpdate) planTokenTag(ctx context.Context) bool {
+	u.token, u.retag = u.record.tokenTagStale(ctx, u.req.Config)
+	if !u.retag || !u.plan.TagsAll.IsUnknown() {
+		return true
+	}
+	var diags diag.Diagnostics
+	u.plan.TagsAll, diags = u.r.meta.defaultTags().merge(ctx, u.plan.Tags)
+	u.resp.Diagnostics.Append(diags...)
+	return !u.resp.Diagnostics.HasError()
+}
+
 func (u *clusterUpdate) preflight(ctx context.Context) bool {
 	_, metadataMayChange, _ := u.plan.metadata().patch(ctx, u.state.metadata())
 	if u.state.State.ValueString() == creatingState && !u.unconfirmed && !u.retag && !u.mixed {
 		return true
 	}
-	if metadataMayChange || !onlyProviderSettingsChanged(u.plan, u.state) || u.unconfirmed || u.retag {
+	if metadataMayChange || u.resendGroups || !onlyProviderSettingsChanged(u.plan, u.state) || u.unconfirmed || u.retag {
 		if !u.readConfirmed(ctx, true) {
 			if u.unconfirmed {
 				u.resp.Diagnostics.AddError("Could not finish waiting for the cluster's create", "The confirmation read failed. Plan again with the same configuration after checking ownership.")
@@ -96,6 +107,7 @@ func (r *clusterResource) Update(ctx context.Context, req resource.UpdateRequest
 	}()
 	defer preservePlannedValues(ctx, req.Plan, &resp.State, &resp.Diagnostics)
 	defer recordUpdatedOptIn(ctx, r.meta, req, resp)
+	defer recordTokenDigest(ctx, resp.Private, &resp.State, &resp.Diagnostics)
 	if onlyOptIn(req) {
 		return
 	}
@@ -258,6 +270,7 @@ func (u *clusterUpdate) readback(ctx context.Context) {
 		return
 	}
 	pinCreate(ctx, resp.Private, next.uid, next.createToken, next.ownershipReceipt, &resp.Diagnostics)
+	resp.Diagnostics.Append(nextTokenKey.clear(ctx, resp.Private)...)
 	u.record.observeTag(next.uid, next.createToken)
 	resp.Diagnostics.Append(resp.State.Set(ctx, &next)...)
 	if !resp.Diagnostics.HasError() {

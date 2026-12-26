@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"slices"
 	"strings"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
@@ -75,7 +76,8 @@ type interruptedPost struct {
 	c        *cliRun
 	recorder *pipelineRecorder
 	gate     *pipelineResponseGate
-	signal   func()
+	pid      int
+	signal   func(syscall.Signal)
 	done     <-chan string
 }
 
@@ -93,26 +95,42 @@ func holdPost(t *testing.T, tc interruptedPostCase) interruptedPost {
 	}
 	p.c.write(tc.parent + tc.config)
 	p.gate = p.recorder.holdAcceptedWrite(t, http.MethodPost, tc.collection)
-	cmd := p.c.command("apply", "-auto-approve", "-no-color")
-	p.signal = func() {
-		if err := cmd.Process.Signal(syscall.SIGINT); err != nil {
-			t.Errorf("interrupt: %v", err)
-		}
-	}
-	done := make(chan string, 1)
-	go func() {
-		out, err := cmd.CombinedOutput()
-		done <- fmt.Sprintf("%s\n%v", out, err)
-	}()
-	p.done = done
+	p.start(t)
 	select {
 	case <-p.gate.accepted:
-	case out := <-done:
+	case out := <-p.done:
 		t.Fatalf("the apply ended before its create was sent:\n%s", out)
 	case <-time.After(time.Minute):
 		t.Fatal("the create was never sent")
 	}
 	return p
+}
+
+// start applies in a process group of its own. A terminal's Ctrl-C, timeout(1)
+// and systemd all signal the whole group, so the provider gets the signal too.
+func (p *interruptedPost) start(t *testing.T) {
+	t.Helper()
+	cmd := p.c.command("apply", "-auto-approve", "-no-color")
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	var out strings.Builder
+	cmd.Stdout, cmd.Stderr = &out, &out
+	// A provider that outlives a killed CLI keeps the output open.
+	cmd.WaitDelay = time.Second
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	p.pid = cmd.Process.Pid
+	p.signal = func(sig syscall.Signal) {
+		if err := syscall.Kill(-p.pid, sig); err != nil {
+			t.Errorf("%s to the apply's process group: %v", sig, err)
+		}
+	}
+	done := make(chan string, 1)
+	go func() {
+		err := cmd.Wait()
+		done <- fmt.Sprintf("%s\n%v", out.String(), err)
+	}()
+	p.done = done
 }
 
 // stopsWithin gives the interrupt time to reach the provider, and reports
@@ -136,35 +154,136 @@ func (p interruptedPost) rows(t *testing.T) []string {
 	return strings.Fields(p.c.must("state", "list"))
 }
 
-// One Ctrl-C while the platform's answer to a create is on its way. The answer
-// names the object's UID, so the row is kept and the next apply finishes it.
+// One Ctrl-C or SIGTERM to the run while the platform's answer to a create is
+// on its way. The answer names the object's UID, so the row is kept and the
+// next apply finishes it.
 func TestAccCreate_InterruptedPostKeepsTheAnsweredObject(t *testing.T) {
 	fakeOnly(t, "it holds the fake's answer to a create")
 	t.Parallel()
-	for _, tc := range interruptedPostCases("kept") {
-		t.Run(tc.name, func(t *testing.T) {
+	for tag, sig := range map[string]syscall.Signal{"kept": syscall.SIGINT, "term": syscall.SIGTERM} {
+		for _, tc := range interruptedPostCases(tag) {
+			t.Run(tag+"/"+tc.name, func(t *testing.T) {
+				t.Parallel()
+				p := holdPost(t, tc)
+				p.signal(sig)
+				p.stopsWithin(time.Second)
+				close(p.gate.release)
+				p.requireRecovered(t, <-p.done, tc)
+			})
+		}
+	}
+}
+
+// One SIGTERM to the run while several creates wait for the platform. Each
+// has its UID, so every row is kept and the next apply finishes them all.
+func TestAccCreate_SIGTERMKeepsEveryWaitingCreate(t *testing.T) {
+	fakeOnly(t, "it holds the fake's objects in creating")
+	t.Parallel()
+	var cases []interruptedPostCase
+	config := ""
+	for _, tc := range interruptedPostCases("waiting") {
+		if tc.name == "cluster" || tc.name == "instance-group" || tc.name == "file-store" {
+			cases = append(cases, tc)
+			config += tc.config
+		}
+	}
+	p := interruptedPost{c: newCLIRun(t), recorder: newPipelineRecorder(t, endpoint)}
+	p.c.addEnv(provider.EnvVar("ENDPOINT"), p.recorder.endpoint)
+	for _, tc := range cases {
+		t.Cleanup(func() { tc.cleanup(t) })
+	}
+	p.c.write(config)
+	waiting := make(chan string, 1024)
+	p.recorder.setResponseEdit(func(resp *http.Response) error {
+		for _, tc := range cases {
+			if pipelineResponseIs(resp, http.MethodGet, tc.api, http.StatusOK) {
+				waiting <- tc.api
+				return editPipelineResponseBody(resp, func(row map[string]any) { row["state"] = "creating" })
+			}
+		}
+		return nil
+	})
+	p.start(t)
+	seen := map[string]bool{}
+	for len(seen) < len(cases) {
+		select {
+		case api := <-waiting:
+			seen[api] = true
+		case out := <-p.done:
+			t.Fatalf("the apply ended before every create waited:\n%s", out)
+		}
+	}
+	p.signal(syscall.SIGTERM)
+	out := <-p.done
+	p.recorder.setResponseEdit(nil)
+	p.requireRecovered(t, out, cases...)
+}
+
+// requireRecovered checks that the stopped apply recorded every object, that
+// the next one finishes them without another create, and that they destroy.
+func (p interruptedPost) requireRecovered(t *testing.T, out string, cases ...interruptedPostCase) {
+	t.Helper()
+	uids := map[string]string{}
+	rows := p.rows(t)
+	for _, tc := range cases {
+		uids[tc.api] = liveFakeUID(t, tc.api)
+		if !slices.Contains(rows, tc.address) {
+			t.Fatalf("one signal during the create left %s with no state row:\n%s", tc.api, out)
+		}
+		requireUntaintedUID(t, p.c, tc.address, uids[tc.api])
+	}
+	p.c.must("apply", "-auto-approve")
+	for _, tc := range cases {
+		if got := liveFakeUID(t, tc.api); got != uids[tc.api] {
+			t.Errorf("the next apply left UID %s, want %s", got, uids[tc.api])
+		}
+		if n := p.creates(tc.collection); n != 1 {
+			t.Errorf("sent %d creates to %s, want 1", n, tc.collection)
+		}
+	}
+	if out, code := p.c.runCode("plan", "-detailed-exitcode"); code != 0 {
+		t.Errorf("the plan after recovery exited %d:\n%s", code, out)
+	}
+	p.c.must("destroy", "-auto-approve")
+	for _, tc := range cases {
+		if status, _, err := readFakeStore(tc.api); err != nil || status != http.StatusNotFound {
+			t.Errorf("%s is still on the platform after the destroy: %d %v", tc.api, status, err)
+		}
+	}
+}
+
+// A killed CLI can't end its provider, which has to end by itself, also after
+// a SIGTERM it ignored.
+func TestAccCreate_ProviderEndsWithAKilledCLI(t *testing.T) {
+	fakeOnly(t, "it holds the fake's answer to a create")
+	t.Parallel()
+	for _, tag := range []string{"killed", "sigterm-killed"} {
+		t.Run(tag, func(t *testing.T) {
 			t.Parallel()
-			p := holdPost(t, tc)
-			p.signal()
-			p.stopsWithin(time.Second)
-			close(p.gate.release)
-			out := <-p.done
-			uid := liveFakeUID(t, tc.api)
-			if !slices.Contains(p.rows(t), tc.address) {
-				t.Fatalf("one interrupt during the create left %s with no state row:\n%s", tc.api, out)
+			p := holdPost(t, interruptedPostCases(tag)[0])
+			release := sync.OnceFunc(func() { close(p.gate.release) })
+			defer release()
+			t.Cleanup(func() {
+				if err := killInterruptedReplacementProcessGroup(p.pid); err != nil {
+					t.Error(err)
+				}
+			})
+			if members, err := interruptedReplacementProcessGroupPIDs(p.pid); err != nil || len(members) < 2 {
+				t.Fatalf("the apply's process group is %v, want the CLI and its provider: %v", members, err)
 			}
-			requireUntaintedUID(t, p.c, tc.address, uid)
-			p.c.must("apply", "-auto-approve")
-			if got := liveFakeUID(t, tc.api); got != uid {
-				t.Errorf("the next apply left UID %s, want %s", got, uid)
+			if tag == "sigterm-killed" {
+				p.signal(syscall.SIGTERM)
 			}
-			if n := p.creates(tc.collection); n != 1 {
-				t.Errorf("sent %d creates, want 1", n)
+			if err := syscall.Kill(p.pid, syscall.SIGKILL); err != nil {
+				t.Fatal(err)
 			}
-			if out, code := p.c.runCode("plan", "-detailed-exitcode"); code != 0 {
-				t.Errorf("the plan after recovery exited %d:\n%s", code, out)
+			<-p.done
+			if tag == "killed" {
+				// Without a signal, the provider still waits a few seconds for the
+				// answer to the create it sent.
+				release()
 			}
-			p.c.must("destroy", "-auto-approve")
+			requireInterruptedReplacementProcessGroupGone(t, p.pid, interruptedReplacementProcessGroupPIDs)
 		})
 	}
 }
@@ -221,7 +340,7 @@ func TestAccCreate_InterruptedPostStopsWithoutAnAnswer(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			p := holdPost(t, tc)
-			p.signal()
+			p.signal(syscall.SIGINT)
 			interrupted := time.Now()
 			out := <-p.done
 			took := time.Since(interrupted)
@@ -246,14 +365,14 @@ func TestAccCreate_SecondInterruptStopsAtOnce(t *testing.T) {
 	t.Parallel()
 	tc := interruptedPostCases("twice")[0]
 	p := holdPost(t, tc)
-	p.signal()
+	p.signal(syscall.SIGINT)
 	if p.stopsWithin(500 * time.Millisecond) {
 		t.Fatal("the first interrupt didn't wait for the answer")
 	}
-	p.signal()
+	p.signal(syscall.SIGINT)
 	again := time.Now()
 	if underOpenTofu(t) && !p.stopsWithin(time.Second) {
-		p.signal()
+		p.signal(syscall.SIGINT)
 		again = time.Now()
 	}
 	out := <-p.done
@@ -274,7 +393,7 @@ func TestAccCreate_InterruptedPostKeepsTheWebhookSubscription(t *testing.T) {
 		config: webhookWithoutSecret("acc-post-kept", "  secret_wo = \"0123456789abcdef0123456789abcdef\"\n  secret_wo_version = 1\n"),
 	})
 	p.c.destroyOnCleanup()
-	p.signal()
+	p.signal(syscall.SIGINT)
 	p.stopsWithin(time.Second)
 	close(p.gate.release)
 	out := <-p.done

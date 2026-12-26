@@ -10,6 +10,8 @@ import (
 
 func clusterPin(ctx context.Context, private privateState, h heldCluster, state clusterModel) *objectPin {
 	p := heldPin(ctx, private, h.target, h.id, h.uid)
+	p.canAdoptOnly = true
+	p.nextToken, _ = nextTokenKey.get(ctx, private)
 	if p.learnToken {
 		record := loadCreateRecord(ctx, private, h.uid)
 		p.learnToken = record.TagDigest == ""
@@ -19,25 +21,37 @@ func clusterPin(ctx context.Context, private privateState, h heldCluster, state 
 		if p.proof.Receipt == "" {
 			p.proof.Receipt = state.CreateReceiptDigest.ValueString()
 		}
+		p.recallToken(state.CreateTokenDigest.ValueString())
 	}
 	return p
 }
 
-func (c clusterRefresh) refreshClusterPin(ctx context.Context, a clusterAnswer, importing bool) bool {
+// refreshClusterPin reports whether to record the answer, and whether its tags
+// still match the ownership evidence. A mismatch leaves that evidence as it was.
+func (c clusterRefresh) refreshClusterPin(ctx context.Context, a clusterAnswer, importing bool) (record, owned bool) {
 	h, prior, req, resp := c.h, c.prior, c.req, c.resp
 	token, receipt := createTokenOf(&a.cluster.Tags), ownershipReceipt(&a.cluster.Tags)
 	if a.uid == "" || a.cluster.Id != h.id {
 		resp.Diagnostics.AddError("Cannot confirm the cluster ID and UID", errMissingProof.Error())
-		return false
+		return false, false
 	}
-	if !importing && clusterPin(ctx, req.Private, h, prior).matchTags(proofFor(token, receipt)) != nil {
-		resp.Diagnostics.AddWarning("Cluster create token or receipt changed", "State retains the original UID and ownership evidence. Verify the owner before changing this cluster.")
-		resp.Diagnostics.Append(resp.State.Set(ctx, &prior)...)
-		return false
+	if !importing {
+		proof, pin := proofFor(token, receipt), clusterPin(ctx, req.Private, h, prior)
+		if pin.matchTags(proof) != nil {
+			pin.warnTagsChanged(&resp.Diagnostics, "Cluster create token or receipt changed", proof)
+			if pin.onlyLostTags(proof) {
+				return true, false
+			}
+			resp.Diagnostics.Append(resp.State.Set(ctx, &prior)...)
+			return false, false
+		}
 	}
 	pinCreate(ctx, resp.Private, a.uid, token, receipt, &resp.Diagnostics)
+	if next, waiting := nextTokenKey.get(ctx, req.Private); waiting && (importing || next == receiptDigest(token)) {
+		resp.Diagnostics.Append(nextTokenKey.clear(ctx, resp.Private)...)
+	}
 	resp.Diagnostics.Append(importingKey.clear(ctx, resp.Private)...)
-	return !resp.Diagnostics.HasError()
+	return !resp.Diagnostics.HasError(), true
 }
 
 // Core can hide the old row during replacement. A read-only create cannot

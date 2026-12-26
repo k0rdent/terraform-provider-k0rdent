@@ -69,6 +69,7 @@ type fakeVPC struct {
 	defaultGroup   string
 	state          string
 	reads          int
+	render         fabricRender
 }
 
 const vpcsSegment = "/networking/vpcs/"
@@ -255,6 +256,13 @@ func refusePlatformWrite(w http.ResponseWriter, clusterID, message string) bool 
 }
 
 func ptr[T any](v T) *T { return &v }
+
+func nilIfEmpty(p *string) *string {
+	if orZero(p) == "" {
+		return nil
+	}
+	return p
+}
 
 func orZero[T any](p *T) T {
 	if p == nil {
@@ -679,6 +687,9 @@ func vpcJSON(o *objects, v *fakeVPC) map[string]any {
 	out["securityGroups"] = groups
 	out["systemTags"] = map[string]string{}
 	out["ufoCrName"] = ufoCRName(v.id)
+	if v.state == "failed" {
+		out["stateMessage"] = "the security group render did not land"
+	}
 	return out
 }
 
@@ -962,6 +973,7 @@ func (s *state) setVPCSecurityGroups(w http.ResponseWriter, r *http.Request) {
 		target.securityGroups = []string{target.defaultGroup}
 	}
 	target.state, target.reads = "updating", 0
+	target.render.begin(target.securityGroups...)
 
 	writeJSON(w, http.StatusAccepted, vpcJSON(o, target))
 }

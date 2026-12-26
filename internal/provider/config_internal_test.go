@@ -614,6 +614,31 @@ func TestCleartextIsRejectedExceptToLoopback(t *testing.T) {
 	}
 }
 
+func TestEndpointRefusesAPasswordWithoutPrintingIt(t *testing.T) {
+	t.Parallel()
+
+	const password = "made-up-pa55"
+	for _, endpoint := range []string{
+		"https://someone:" + password + "@api.k0rdent.example",
+		"https://someone:" + password + "@api.k0rdent.example/v1",
+		"https://someone:" + password + "@api.k0rdent.example?region=x",
+		"https://" + password + "@api.k0rdent.example",
+		"http://someone:" + password + "@api.k0rdent.example",
+		"https://someone:" + password + "%zz@api.k0rdent.example",
+		"https://someone:12/" + password + "@api.k0rdent.example/v1",
+		"someone:" + password + "@api.k0rdent.example",
+		"https://someone:" + password + "@api.k0rdent.example/base\t",
+	} {
+		text := diagText(validateEndpoint(endpoint))
+		if !strings.Contains(text, "has a user name or password in it") {
+			t.Errorf("validateEndpoint(%q) = %q, want it refused for its password", endpoint, text)
+		}
+		if strings.Contains(text, password) || strings.Contains(text, "someone") {
+			t.Errorf("validateEndpoint(%q) prints it: %q", endpoint, text)
+		}
+	}
+}
+
 func TestEndpointRefusesControlCharacters(t *testing.T) {
 	t.Parallel()
 

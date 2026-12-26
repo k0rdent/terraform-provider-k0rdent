@@ -96,6 +96,7 @@ func (r *vpcSecurityGroupsResource) ModifyPlan(ctx context.Context, req resource
 			return
 		}
 	}
+	planRepair(ctx, req, resp, bindingKind, prior.VPC.ValueString())
 	planSettledState(ctx, vpcStates.settle, req, resp)
 }
 

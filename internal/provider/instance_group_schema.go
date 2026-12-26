@@ -62,7 +62,11 @@ func (r *instanceGroupResource) Schema(ctx context.Context, _ resource.SchemaReq
 				MarkdownDescription: "Instance IDs to release in place, keyed by node pool ID. Lower each affected pool's " +
 					"`node_pool` size in the same plan by the number of named hosts still present. " +
 					"The IDs must be known at plan time. The plan lists the exact releases and ignores IDs that already left the group. " +
-					"Deprovision the selected hosts before applying. Apply shrink and growth separately. " +
+					"Deprovision the selected hosts before applying, with the platform API's instance group `deprovision` operation. " +
+					"The provider has no operation for that. " +
+					"If a release fails, apply again. The plan names the hosts the group still holds. " +
+					"If an apply ends without an answer to a release, apply the same names again before naming other hosts. " +
+					"The first request can still arrive and release its hosts too. " +
 					"A decrease that names no remaining hosts requires guarded replacement.",
 			},
 			nameNodePool: schema.MapNestedAttribute{
@@ -77,7 +81,7 @@ func (r *instanceGroupResource) Schema(ctx context.Context, _ resource.SchemaReq
 					"` data source's `node_pools` lists them all.\n\nGrowing a pool scales in place. A count-only decrease " +
 					"requires guarded replacement because the API's scale-down request needs specific instance IDs. " +
 					"Set `release_instances` on this resource to " +
-					"release specific deprovisioned hosts in place. Apply shrink and growth separately. " +
+					"release specific deprovisioned hosts in place. " +
 					"The plan compares a newly listed " +
 					"pool with its size on the platform. An unchanged size sends nothing. A larger size scales the " +
 					"pool, and a smaller size requires a named shrink or replacement. A pool the group doesn't have fails the plan. " +
@@ -88,9 +92,9 @@ func (r *instanceGroupResource) Schema(ctx context.Context, _ resource.SchemaReq
 					"every pool, so a configuration that names fewer plans an update that drops the rest from " +
 					"state.\n\nA scale waits, within the `update` timeout, while another operation on the group " +
 					"finishes or its quota accounting settles. The platform can't scale a pool when its desired " +
-					"size differs from the hosts it holds. After partial growth, retry with the same target so the provider " +
-					"can verify the recorded operation, reconcile the held count, and resume growth. To keep the hosts already held, " +
-					"set the size to the held count. The apply reconciles the desired count and retires the growth receipt." +
+					"size differs from the hosts it holds. If a scale adds only some of its hosts, apply again. The " +
+					"provider sets the desired size to the number held, which provisions nothing, then grows from there. To keep the " +
+					"hosts already held, set the size to that number." +
 					knownGap("The platform exposes the machine type by name only. "+
 						"To choose a pool for its hardware, write the pool ID as a literal."),
 				NestedObject: schema.NestedAttributeObject{

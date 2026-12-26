@@ -37,6 +37,7 @@ state:
     cluster_type_resolved = "/v1/regions/us-texas-1/compute/cluster-types/gpu-training/versions/<uid-1>"
     create_receipt_digest = null
     create_token = null
+    create_token_digest = "<digest-1>"
     description = null
     display_name = "fake-create-fails"
     id = "lc-failure-after-active-read"
@@ -106,6 +107,7 @@ state:
     cluster_type_resolved = "/v1/regions/us-texas-1/compute/cluster-types/gpu-training/versions/<uid-1>"
     create_receipt_digest = null
     create_token = null
+    create_token_digest = "<digest-1>"
     description = null
     display_name = "fake-create-fails"
     id = "lc-failure-after-active-read"

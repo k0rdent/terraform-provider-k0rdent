@@ -34,11 +34,15 @@ var reasonGuidance = map[string]string{
 		"Set it at or above the store's usage, or free space first.",
 	"CONFLICT_IMMUTABLE": "The platform won't change this field in place. Put it back to the value in " +
 		"state, or replace the resource with `terraform apply -replace=ADDRESS`.",
-	"QUOTA_EXCEEDED": "Ask for less, free usage elsewhere, or have the binding limit raised. Applying " +
-		"again unchanged gets the same answer.",
+	"QUOTA_EXCEEDED": quotaReturnsLate + " Otherwise ask for less, free usage elsewhere, or have the binding limit raised.",
 	"QUOTA_UNASSIGNED": "The organization has no quota profile, and the platform requires one. An " +
 		"operator has to assign it. Applying again won't help until then.",
 }
+
+// quotaReturnsLate covers a create or a scale sent right after a delete or a
+// shrink, which can reach the platform before the quota is released.
+const quotaReturnsLate = "Quota from a delete or a shrink can take a short while to come back, so if something " +
+	"was just deleted or shrunk, apply again."
 
 // invalidArgumentGuidance adds the contract's ClusterType checks to the
 // generic field correction for the two creates that take node pools.
@@ -217,6 +221,15 @@ func lookupScope(apiErr *k0rdent.APIError) string {
 // tainted row drops it, because that apply would replace the object.
 const applyAgainLater = "Apply again later. "
 
+// repeatLater is that advice for the calls a destroy sends. Applying an
+// unchanged configuration wouldn't delete anything, and a destroy, a
+// replacement or a removed block each has its own command to repeat.
+const repeatLater = "Run the same command again later. "
+
+func sentByDestroy(operation string) bool {
+	return strings.HasPrefix(operation, "delete") || operation == "cancelCluster"
+}
+
 func refusalFallbackAdvice(apiErr *k0rdent.APIError) string {
 	for _, kind := range platformBuiltKinds {
 		if strings.Contains(apiErr.Message, kind) {
@@ -245,7 +258,11 @@ func refusalFallbackAdvice(apiErr *k0rdent.APIError) string {
 			"Import an existing network only if you can confirm it belongs to this configuration. " +
 			"If the create outcome is unclear, report it to the platform team with " + reportDetails
 	case apiErr.StatusCode >= http.StatusInternalServerError:
-		return "The platform returned a server error. " + applyAgainLater + "If it keeps failing, " +
+		retry := applyAgainLater
+		if sentByDestroy(apiErr.Operation) {
+			retry = repeatLater
+		}
+		return "The platform returned a server error. " + retry + "If it keeps failing, " +
 			"report it to the platform team with " + reportDetails
 	default:
 		return ""

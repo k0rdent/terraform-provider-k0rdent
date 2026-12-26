@@ -126,8 +126,8 @@ resource "k0rdent_subnet" "example" {
   prefix_length = 24
 
   timeouts {
-    create = "45m"
-    delete = "45m"
+    create = "2h"
+    delete = "2h"
   }
 }
 ```

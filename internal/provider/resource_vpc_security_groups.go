@@ -82,7 +82,7 @@ func (r *vpcSecurityGroupsResource) Read(ctx context.Context, req resource.ReadR
 }
 
 func (m vpcSecurityGroupsModel) scoped() scopedFields {
-	return scopedFields{m.Region, m.Project, m.VPC.ValueString(), m.UID.ValueString(), m.State, m.Timeouts, createSettlement{}, ""}
+	return scopedFields{m.Region, m.Project, m.VPC.ValueString(), m.UID.ValueString(), m.State, m.Timeouts, createSettlement{}, "", ""}
 }
 
 type vpcBindingScope struct{ Client *vpcapi.BindingWatch }
@@ -164,12 +164,20 @@ func verifyBinding(owned deleteTarget[vpcapi.BindingObservation]) writePermit {
 			return errDeleteTargetGone
 		case err != nil:
 			return err
-		case row == nil || stateString(row.State) != settledState:
+		case row != nil && vpcapi.BindingPhaseOf(stateString(row.State)) == vpcapi.BindingRendering:
+			return errVPCRendering
+		case row == nil || !takesBinding(stateString(row.State)):
 			return errors.New("cannot confirm a settled VPC with the recorded ID and UID")
 		}
 		return nil
 	}
 }
+
+var errVPCRendering = errors.New("another security group change to the VPC is still being applied")
+
+// takesBinding is SetVPCSecurityGroups' own guard. A binding that failed to
+// render is repaired by the next one.
+func takesBinding(state string) bool { return state == settledState || state == failedState }
 
 const bindingRenderWait = "the VPC's security group binding to be rendered"
 
@@ -234,7 +242,7 @@ func checkBindingWriteTarget(target clusterTarget, vpc string, watch *vpcapi.Bin
 		if err != nil {
 			return err
 		}
-		if row == nil || !watch.HasUID() || row.Id != vpc || stateString(row.State) != settledState {
+		if row == nil || !watch.HasUID() || row.Id != vpc || !takesBinding(stateString(row.State)) {
 			return errors.New("cannot confirm a settled VPC with the recorded ID and UID")
 		}
 		return checkWire(ctx, target, vpc, answer.Body, answer.HTTP)

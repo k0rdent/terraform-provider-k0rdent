@@ -49,7 +49,7 @@ func (r *clusterResource) refuseVersionChange(ctx context.Context, h heldCluster
 	if refusal == "" {
 		return false
 	}
-	waits := change == refRefused && waitsOnFailed(plan.OnFailed, lastFailed(ctx, private))
+	waits := change == refRefused && advisesKeep(ctx, private, plan.OnFailed)
 	diags.AddAttributeError(path.Root(nameClusterType), versionRefusal, redactDiagnosticText(refusal+sentNothing(bound, waits)))
 	return true
 }

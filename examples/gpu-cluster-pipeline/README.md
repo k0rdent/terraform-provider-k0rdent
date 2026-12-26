@@ -74,10 +74,15 @@ later 1.3.x builds. On affected deployments, start a GPU pool you plan to use
 later at a positive count within its bounds.
 [Scale from zero](../../docs/resources/kubernetes_cluster.md#known-platform-limitations)
 
-For each entry, copy the complete preset `labels` map and `taints` set from
-the pinned version. Omit either field if the catalog has none. For a taint
-without a value, omit `value`. Omit `endpoint` to use the provider's usual
-endpoint resolution. Credentials go in the environment.
+Set `labels` and `taints` to replace the pool's whole default set. Omit either
+field when you create the cluster to keep the ClusterType's defaults. If you
+set `taints` and omit them later, the pool loses its taints. Setting either
+field needs API v1.3.2-rc.2 or later. Keys can have a DNS prefix, such as `example.com/pool`, or none, such
+as `dedicated`. For a taint without a value, omit `value`.
+[Worker pool labels and taints](../../docs/guides/worker-pool-metadata.md)
+
+Omit `endpoint` to use the provider's usual endpoint resolution. Credentials go
+in the environment.
 
 ## Plan and create
 
@@ -95,9 +100,9 @@ terraform apply
 ```
 
 The plan fails if a worker pool is missing, a pool ID is unknown, a count is
-outside its bounds or the expected labels or taints differ from the catalog.
-Terraform sends each worker pool's count. The platform uses its defaults
-for the control plane.
+outside its bounds or the platform doesn't accept a label or taint. Terraform
+sends each worker pool's count, and the labels and taints you set. The
+platform uses its defaults for the control plane.
 
 The apply exposes the cluster's `uid`, `api_endpoint` and
 `cluster_ca_certificate`. The CA is PEM when the platform supplies it. A
@@ -109,7 +114,7 @@ In API v1.3.1, `getCluster` reports the control-plane endpoint when available.
 
 ## Schedule workloads
 
-The platform registers workers with their pool's preset labels and taints.
+The platform registers workers with their pool's labels and taints.
 Worker labels require a ClusterTemplate built with the `cluster-nico` chart
 0.11.2 or later. Use those labels in a Pod's `nodeSelector` to choose a pool,
 and add tolerations for the taints on that pool. A toleration permits
@@ -129,17 +134,19 @@ tolerations:
 ```
 
 Request the GPU resource advertised by the cluster in the container's
-resource limits. For system workloads, select the system pool's preset label
+resource limits. For system workloads, select the system pool's label
 and `kubernetes.io/arch: amd64`. Tolerate any applicable system pool taints.
 Check that the expected GPU resource appears in the worker nodes' capacity
 before scheduling GPU workloads. Ask the platform operator which GPU setup
 the selected image provides.
 
-API v1.3.1 limits these read-only presets to worker pools. The example
-checks your inputs against the pinned catalog. Check the Kubernetes Nodes
-themselves to see their current labels and taints. Terraform refresh reads
-the presets the platform reports, including for clusters created with an
-older provider. A preset remains null if the platform omits it for that pool.
+Check the Kubernetes Nodes themselves to see their current labels and taints. On API v1.3.2,
+Terraform refresh reads each worker pool's own labels and taints. When Terraform
+creates a cluster, the API copies the ClusterType defaults into each pool.
+Upgrades keep the pool's own values. On API v1.3.1, refresh reads the worker pool
+labels and taints from the bound ClusterType version, so an upgrade can change
+them. If the API reports a pool without labels or taints, the corresponding
+attribute is null.
 
 Instance and pool IDs identify infrastructure inventory. The API doesn't
 map them to Kubernetes Node UIDs.

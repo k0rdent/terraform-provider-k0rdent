@@ -146,6 +146,16 @@ terraform -chdir=examples/live output scorecard
 terraform -chdir=examples/live output project
 ```
 
+To scale the worker pool, export the `worker_nodes` value the scorecard gives
+and apply again. The next steps then use the same value. The API version lets
+the provider grow a pool that starts at zero.
+
+```sh
+export K0RDENT_API_VERSION=v1.3.2
+export TF_VAR_worker_nodes=2
+terraform -chdir=examples/live apply -auto-approve
+```
+
 ## 5. Plan again
 
 ```sh
