@@ -100,7 +100,8 @@ under `RELEASE_PROOF_DIR`.
   that needs four nodes in one pool, use `provider/machine_type=4`.
   Set `ACC_REAL_PIPELINE_NODE_POOL` to the requested worker counts for the
   pipeline's cluster type, for example `{"workers":{"node_count":1}}` for a
-  one-node minimum. The tests run serially. The release defaults are two
+  one-node minimum. The tests run serially, unless `REAL_API_PIPELINE_LANES`
+  names how many one-cluster tests may run at once. The release defaults are two
   hours to create and two hours to wait for a cluster to settle.
   `make test-hardware-release` checks quota and free capacity first. On
   Terraform 1.15.5 it then runs these stages in order:
@@ -135,6 +136,7 @@ under `RELEASE_PROOF_DIR`.
   peering and file store before it starts its separate pool metadata check.
 - The hardware results journal records the outcome and tier for each step.
   Set `FROM` to the failed step to resume with the same Git tree and landscape.
+  Pipeline cases that passed before the failure aren't run again.
   For a step on another CLI, qualify it as `smoke:tofu/1.13.11` or
   `pipeline:terraform/1.17.2`. The journal names measured Tier 3 hardware
   failures and the checks waiting to be rerun. Tiers 1 and 2 and the final
