@@ -1,6 +1,7 @@
 package provider
 
 import (
+	"cmp"
 	"context"
 
 	"github.com/hashicorp/terraform-plugin-framework-timeouts/resource/timeouts"
@@ -53,10 +54,7 @@ func (r *vpcSecurityGroupsResource) apply(ctx context.Context, op scopedOperatio
 	vpc := plan.VPC.ValueString()
 	at := bindingVPC{target: target, id: vpc}
 	startWatch := func() (*vpcapi.BindingWatch, string) {
-		held := heldUID(ctx, previous)
-		if held == "" {
-			held = heldUID(ctx, private)
-		}
+		held := cmp.Or(heldUID(ctx, previous), heldUID(ctx, private))
 		return r.bindingWatchForWrite(ctx, at, held, prior != nil, diags), held
 	}
 	if pending, _ := bindingRenderKey.get(ctx, private); pending {
@@ -77,7 +75,12 @@ func (r *vpcSecurityGroupsResource) apply(ctx context.Context, op scopedOperatio
 	if watch == nil {
 		return
 	}
-	sent, token := r.submitBinding(ctx, at, groups, watch)
+	repairs, ds := repairedBinding(ctx, prior)
+	diags.Append(ds...)
+	if diags.HasError() {
+		return
+	}
+	sent, token := r.submitBinding(ctx, at, groups, repairs, watch)
 	if !checkBindingWrite(diags, action, at, sent, uidOf(watch.UID())) {
 		return
 	}
@@ -137,4 +140,13 @@ func (r *vpcSecurityGroupsResource) finishBindingApply(ctx context.Context, plan
 	if !diags.HasError() {
 		diags.Append(clearBindingRender(ctx, private)...)
 	}
+}
+
+// repairedBinding is the list a failed binding was left with. A repair sends
+// it again, so the VPC must still hold it.
+func repairedBinding(ctx context.Context, prior *vpcSecurityGroupsModel) ([]string, diag.Diagnostics) {
+	if prior == nil || prior.State.ValueString() != failedState {
+		return nil, nil
+	}
+	return lastReadBinding(ctx, *prior)
 }

@@ -47,12 +47,14 @@ func (r *vpcSecurityGroupsResource) resumeBindingRender(ctx context.Context, pla
 }
 
 func (r *vpcSecurityGroupsResource) submitBinding(ctx context.Context, at bindingVPC,
-	groups []string, watch *vpcapi.BindingWatch) (bindingSubmission, string) {
+	groups, repairs []string, watch *vpcapi.BindingWatch) (bindingSubmission, string) {
 	target, vpc := at.target, at.id
 	var verify func(context.Context) error
 	if watch.HasUID() {
 		identity := deleteIdentity{id: vpc, uid: uidOf(watch.UID())}
-		verify = verifyBinding(vpcStates.deleteTarget(identity, r.bindingReader(target, vpc)))
+		owned := vpcStates.deleteTarget(identity, r.bindingReader(target, vpc))
+		owned.same = sameBinding(repairs)
+		verify = verifyBinding(owned)
 	}
 	// Held from the write to its record, so an older instance's destroy sees both or neither.
 	ledger := vpcBindingsOf(r.meta)
@@ -70,6 +72,11 @@ func checkBindingWrite(diags *diag.Diagnostics, action apiCall, at bindingVPC, s
 	err := sent.answer.err
 	if sent.accepted && (sent.receiptUID != nil || sent.groups != nil) {
 		err = (deleteIdentity{id: vpc, uid: expectedUID}).check("VPC", uidOf(sent.receiptUID))
+	}
+	var stale changedBindingError
+	if errors.As(err, &stale) {
+		addStaleRepair(diags, vpcStates.name, vpc)
+		return false
 	}
 	var changed anotherObject
 	if errors.As(err, &changed) || errors.Is(err, errDeleteTargetGone) {

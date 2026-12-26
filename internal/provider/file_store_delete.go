@@ -196,14 +196,14 @@ func checkFileStoreDeleteConflict(ctx context.Context, owned deleteTarget[filest
 
 func (r *fileStoreResource) awaitDeletable(ctx context.Context, owned deleteTarget[filestore.FileStore]) (*filestore.FileStore, error) {
 	var live *filestore.FileStore
-	err := waitFor(ctx, r.meta.Wait, "the file store to finish provisioning before it is deleted", func(ctx context.Context) (bool, error) {
+	err := waitFor(ctx, r.meta.Wait, "the file store to settle before it is deleted", func(ctx context.Context) (bool, error) {
 		var gone bool
 		var err error
 		live, gone, err = owned.current(ctx)
 		if live == nil {
 			return gone, err
 		}
-		return stateString(live.State) != string(k0rdent.FileStoreStateCreating), nil
+		return observedSettlement(fileStoreStates, *live).outcome != keepWaiting, nil
 	})
 	return live, err
 }

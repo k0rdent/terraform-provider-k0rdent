@@ -103,7 +103,7 @@ output "checkpoint_grants" {
 
 ### Required
 
-- `capacity_gib` (Number) Declared capacity in binary gibibytes. **Expand-only**: Raise the capacity to grow the store. The plan refuses a decrease. To release capacity, create a smaller store and migrate the data.
+- `capacity_gib` (Number) Declared capacity in binary gibibytes. **Expand-only**: Raise the capacity to grow the store. The plan refuses a decrease, except back to the size before an expansion that failed. To release capacity, create a smaller store and migrate the data.
 
 **Not enforced as a quota.** The storage behind this API does not currently cap consumption at this figure, so it is a declaration for planning and accounting. **Constraints:** Value must be between 1 and 1048576.
 - `share_type` (String) Capability class to provision from, as listed by `k0rdent_share_types`. Named by capability, for example `general` or `high-speed`, never after a vendor or an array. Immutable: moving a store between classes is a data migration, so changing this replaces the store. **Forces replacement** (needs `allow_replace = true`). **Constraints:** Must match `[a-z]([-a-z0-9]*[a-z0-9])?` for use in a request URL. Use lowercase letters, digits and hyphens. Start with a letter and end with a letter or digit. String length must be at most 63.
