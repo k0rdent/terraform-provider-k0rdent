@@ -100,6 +100,7 @@ func TestAccCluster_TwoSavedPlans(t *testing.T) {
 		scales(1)
 		patches(0)
 	})
+	t.Run("imported during a scale", checkImportDuringScale)
 	t.Run("overlapping description", func(t *testing.T) {
 		checkOverlappingClusterPlans(t, "acc-saved-plans-description", http.MethodPatch, "",
 			savedPlanChange{"first", 2}, savedPlanChange{"second", 2}, "description")
@@ -109,6 +110,74 @@ func TestAccCluster_TwoSavedPlans(t *testing.T) {
 			savedPlanChange{"base", 3}, savedPlanChange{"base", 4}, accWorkerPool)
 	})
 	t.Run("independently added pool", checkSavedPlanPoolAddition)
+}
+
+// Another configuration, which leaves the pools out, imports the cluster and
+// changes its description in one apply while the first one scales it.
+func checkImportDuringScale(t *testing.T) {
+	t.Helper()
+	const name = "acc-import-during-scale"
+	path := clusterAPIPath(name)
+	a, b := newCLIRun(t), newCLIRun(t)
+	t.Cleanup(func() { cancelAndRemoveFromFake(t, name) })
+	b.addEnv(provider.EnvVar("CLIENT_ID"), fakeProjectCredential.clientID)
+	b.addEnv(provider.EnvVar("CLIENT_SECRET"), fakeProjectCredential.clientSecret)
+	a.write(savedPlanConfig(name, "acceptance", "base", 2))
+	a.must("apply", "-auto-approve")
+	uid := fakeUID(t, path)
+	setSavedPlanDisplay(t, path, neverSettles)
+	a.write(savedPlanConfig(name, neverSettles, "base", 3))
+	b.write(fmt.Sprintf(`
+import {
+  to = %s
+  id = %q
+}
+
+resource %q "test" {
+  id           = %q
+  cluster_type = %q
+  display_name = %q
+  description  = "edited"
+}
+`, clusterAddr, name, clusterType, name, clusterTypeRef, neverSettles))
+
+	scales := countRequests(t, http.MethodPost, path+"/scale")
+	patches := countRequests(t, http.MethodPatch, path)
+	started, finished := make(chan struct{}, 1), make(chan struct{})
+	proxyCluster(t, a, func(resp *http.Response) error {
+		if resp.Request.Method == http.MethodPost && resp.Request.URL.Path == path+"/scale" && resp.StatusCode == http.StatusOK {
+			started <- struct{}{}
+		}
+		return nil
+	})
+	var output []byte
+	var applyErr error
+	go func() {
+		defer close(finished)
+		output, applyErr = a.command("apply", "-no-color", "-auto-approve").CombinedOutput()
+	}()
+	select {
+	case <-started:
+	case <-finished:
+		t.Fatalf("scale exited before acceptance: %v\n%s", applyErr, output)
+	}
+	checkFakeStateNow(t, name, "updating")
+	out, code := b.runCode("apply", "-auto-approve")
+	checkFakeStateNow(t, name, "updating")
+	patches(1)
+	setSavedPlanDisplay(t, path, "acceptance")
+	<-finished
+	t.Logf("import and edit exited %d:\n%s\nscale: %v\n%s", code, out, applyErr, output)
+	if code != 0 || applyErr != nil {
+		t.Fatal("both applies must succeed")
+	}
+	scales(1)
+	checkSavedPlanCluster(t, a, uid, "base", 3)
+	a.write(savedPlanConfig(name, "acceptance", "edited", 3))
+	a.must("apply", "-refresh-only", "-auto-approve")
+	if out, code := a.runCode("plan", "-detailed-exitcode"); code != 0 {
+		t.Fatalf("converged plan exited %d:\n%s", code, out)
+	}
 }
 
 func checkSavedPlanPoolAddition(t *testing.T) {

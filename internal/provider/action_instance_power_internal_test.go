@@ -322,6 +322,12 @@ func TestPowerActionOwnershipFlip(t *testing.T) {
 			checkPowerFlip(t, "plan", field, nil)
 		})
 	}
+	for field, replacement := range map[string]string{"hostname": "srv-gpu-2", "state": "deprovisioning"} {
+		t.Run("429/changed/"+field, func(t *testing.T) {
+			t.Parallel()
+			checkPowerFlip(t, "429", field, replacement)
+		})
+	}
 	for _, field := range []string{"reservationUuid", "instanceGroupUuid", "clusterUuid"} {
 		t.Run("429/"+field, func(t *testing.T) {
 			t.Parallel()
