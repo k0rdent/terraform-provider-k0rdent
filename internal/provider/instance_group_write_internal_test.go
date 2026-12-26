@@ -119,11 +119,7 @@ func TestInstanceGroupScaleUsesRepresentablePoolSizes(t *testing.T) {
 			}
 			plan, state := instanceGroupModel{NodePool: pools(tc.size)}, instanceGroupModel{NodePool: pools(1)}
 			const uid = "00000000-0000-4000-8000-0000000000e3"
-			scale, diags := r.scaleUp(scaleContext(t.Context(), r, "pig", uid), clusterTarget{region: "test", project: "test"}, deleteIdentity{id: "pig", uid: uid}, plan, state, nil)
-			scaled := scale.targets.Len() != 0
-			if scaled != tc.want {
-				t.Errorf("scaled = %v, want %v", scaled, tc.want)
-			}
+			diags := r.scaleUp(t.Context(), clusterTarget{region: "test", project: "test"}, deleteIdentity{id: "pig", uid: uid}, plan, state)
 			checkGroupSizeFixture(t, tc.size, tc.want, sent, diags)
 		})
 	}
@@ -132,6 +128,7 @@ func TestInstanceGroupScaleUsesRepresentablePoolSizes(t *testing.T) {
 func groupSizeFixture(t *testing.T) (*instanceGroupResource, <-chan int64) {
 	t.Helper()
 	sent := make(chan int64, 4)
+	size := int64(1)
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		if req.Method == http.MethodPost {
@@ -143,13 +140,15 @@ func groupSizeFixture(t *testing.T) (*instanceGroupResource, <-chan int64) {
 				http.Error(w, "invalid fixture request", http.StatusBadRequest)
 				return
 			}
-			sent <- body.NodePools[0].Size
+			size = body.NodePools[0].Size
+			sent <- size
 			if strings.HasSuffix(req.URL.Path, "/instance-groups") {
 				w.WriteHeader(http.StatusCreated)
 			}
 		}
 		group := deletingGroupBody("active")
 		group["uid"] = "00000000-0000-4000-8000-0000000000e3"
+		group["nodePools"] = []any{map[string]any{"nodePool": "hosts", "desiredCount": size, "readyCount": size, "notReadyCount": 0}}
 		if err := json.NewEncoder(w).Encode(group); err != nil {
 			t.Errorf("writing test group: %v", err)
 		}

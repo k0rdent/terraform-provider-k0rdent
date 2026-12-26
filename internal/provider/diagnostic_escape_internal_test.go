@@ -126,8 +126,8 @@ func TestPoolAndFingerprintReadErrorsAreEscaped(t *testing.T) {
 			return value
 		}
 		r := withMeta(&instanceGroupResource{}, &Meta{Client: client})
-		_, diags := r.scaleUp(context.Background(), clusterTarget{region: "test", project: "test"}, deleteIdentity{id: "g1"},
-			instanceGroupModel{NodePool: pools("workers", "added")}, instanceGroupModel{NodePool: pools("workers")}, nil)
+		diags := r.scaleUp(context.Background(), clusterTarget{region: "test", project: "test"}, deleteIdentity{id: "g1", uid: heldUpdateUID},
+			instanceGroupModel{NodePool: pools("workers", "added")}, instanceGroupModel{NodePool: pools("workers")})
 		assertNoControlRunes(t, diags)
 	})
 

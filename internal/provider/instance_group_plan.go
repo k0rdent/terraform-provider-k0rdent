@@ -2,7 +2,6 @@ package provider
 
 import (
 	"context"
-	"fmt"
 
 	"github.com/hashicorp/terraform-plugin-framework/path"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
@@ -34,8 +33,7 @@ func (r *instanceGroupResource) ModifyPlan(ctx context.Context, req resource.Mod
 	planResumeWithLink(ctx, req, resp)
 	replaceOnChangedKeys(ctx, req, resp)
 	planSettledState(ctx, instanceGroupStates.settle, req, resp)
-	r.planGroupGrowthRecovery(ctx, req, resp)
-	if r.planNamedGroupShrink(ctx, req, resp, release) {
+	if r.planGroupRelease(ctx, req, resp, release) {
 		r.planGroupPoolCounts(ctx, req, resp, nil)
 		return
 	}
@@ -44,7 +42,6 @@ func (r *instanceGroupResource) ModifyPlan(ctx context.Context, req resource.Mod
 	}
 	r.planRetainedPoolReplacement(ctx, req, resp)
 	held := r.planAddedPools(ctx, req, resp)
-	r.warnDivergedPools(ctx, req, resp)
 	r.planGroupPoolCounts(ctx, req, resp, held)
 }
 
@@ -59,7 +56,7 @@ func (r *instanceGroupResource) planAddedPools(ctx context.Context, req resource
 	if len(added) == 0 {
 		return nil
 	}
-	state, target, ok := existingGroupForPoolPlan(ctx, req.State, resp.Plan, r.meta)
+	state, target, ok := existingGroupForPoolPlan(ctx, req, resp.Plan, r.meta)
 	if !ok {
 		return nil
 	}
@@ -92,44 +89,4 @@ func groupPoolAttributes(ctx context.Context, plan tfsdk.Plan, state tfsdk.State
 		return planned, prior, false
 	}
 	return planned, prior, true
-}
-
-func (r *instanceGroupResource) warnDivergedPools(ctx context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse) {
-	planned, prior, known := groupPoolAttributes(ctx, resp.Plan, req.State)
-	if !known {
-		return
-	}
-	want, have, diags := groupPoolCounts(ctx, planned, prior)
-	if diags.HasError() {
-		return
-	}
-	grown, shrank := retainedPoolChanges(want, have)
-	if shrank || len(grown) == 0 {
-		return
-	}
-
-	state, target, ok := existingGroupForPoolPlan(ctx, req.State, resp.Plan, r.meta)
-	if !ok {
-		return
-	}
-	// Advisory only: the apply reports a failed read or a refused scale itself.
-	got, answer, raw, err := r.reader(target, state.ID.ValueString())(ctx)
-	if err != nil || got == nil || got.NodePools == nil {
-		tflog.Debug(ctx, "could not read the instance group's pools before planning a scale",
-			withRequestID(map[string]any{nameInstanceGroup: state.ID.ValueString()}, answer, raw))
-		return
-	}
-	for _, pool := range got.PoolSizeMismatches() {
-		if _, growing := grown[pool.Pool]; !growing {
-			continue
-		}
-		resp.Diagnostics.AddAttributeWarning(path.Root(nameNodePool).AtMapKey(pool.Pool),
-			fmt.Sprintf("Pool %q cannot be scaled until its desired size is corrected", pool.Pool),
-			fmt.Sprintf("The platform says this pool asks for %d hosts and holds %d, usually after a scale "+
-				"that could not find hosts. It refuses to scale a pool in that state (POOL_COUNT_MISMATCH), "+
-				"so it requires a correction to %d, which records the held count without provisioning hosts. "+
-				"The provider can correct partial growth when this state recorded the operation and verifies the "+
-				"same target and settled count. For an unverified operation, confirm and send the correction "+
-				"outside Terraform, run `terraform apply -refresh-only`, then plan again.", pool.Desired, pool.Held, pool.Held))
-	}
 }
