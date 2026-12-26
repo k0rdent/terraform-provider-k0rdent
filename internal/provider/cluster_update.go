@@ -49,13 +49,8 @@ func (r *clusterResource) prepareUpdate(ctx context.Context, req *resource.Updat
 		u.plan.ClusterType = state.ClusterTypeResolved
 	}
 	u.forgetUnconfigured(ctx)
-	u.token, u.retag = record.tokenTagStale(ctx, req.Config)
-	if u.retag && u.plan.TagsAll.IsUnknown() {
-		var d diag.Diagnostics
-		u.plan.TagsAll, d = r.meta.defaultTags().merge(ctx, u.plan.Tags)
-		if resp.Diagnostics.Append(d...); resp.Diagnostics.HasError() {
-			return u, ctx
-		}
+	if !u.planTokenTag(ctx) {
+		return u, ctx
 	}
 	if u.busySettingOnly(ctx) {
 		next := planOverPrior(plan, state)
@@ -69,6 +64,19 @@ func (r *clusterResource) prepareUpdate(ctx context.Context, req *resource.Updat
 	ctx = u.permit(watchPin(ctx, p), p)
 	ctx = u.withResendCheck(ctx)
 	return u, ctx
+}
+
+// planTokenTag judges whether the update has to write its create token's tag,
+// and works out the tags that go with it.
+func (u *clusterUpdate) planTokenTag(ctx context.Context) bool {
+	u.token, u.retag = u.record.tokenTagStale(ctx, u.req.Config)
+	if !u.retag || !u.plan.TagsAll.IsUnknown() {
+		return true
+	}
+	var diags diag.Diagnostics
+	u.plan.TagsAll, diags = u.r.meta.defaultTags().merge(ctx, u.plan.Tags)
+	u.resp.Diagnostics.Append(diags...)
+	return !u.resp.Diagnostics.HasError()
 }
 
 func (u *clusterUpdate) preflight(ctx context.Context) bool {
@@ -96,6 +104,7 @@ func (r *clusterResource) Update(ctx context.Context, req resource.UpdateRequest
 	}()
 	defer preservePlannedValues(ctx, req.Plan, &resp.State, &resp.Diagnostics)
 	defer recordUpdatedOptIn(ctx, r.meta, req, resp)
+	defer recordTokenDigest(ctx, resp.Private, &resp.State, &resp.Diagnostics)
 	if onlyOptIn(req) {
 		return
 	}

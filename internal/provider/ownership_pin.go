@@ -29,6 +29,9 @@ type objectPin struct {
 	learnToken  bool
 	updating    bool
 	keptFailure bool
+	// canAdoptOnly is set for a cluster, whose adopt_only also refuses an
+	// object with another token, even after an import.
+	canAdoptOnly bool
 	// refusals counts the answers for this object that checkWire refused:
 	// another identity, scope or receipt. A create's final read that one
 	// refused received another object, which an interrupt mustn't hide.
@@ -55,7 +58,19 @@ func heldPin(ctx context.Context, p privateState, t clusterTarget, id, uid strin
 func scopedPin(ctx context.Context, p privateState, t clusterTarget, s scopedFields) *objectPin {
 	pin := heldPin(ctx, p, t, s.id, s.uid)
 	pin.proof.Receipt = cmp.Or(pin.proof.Receipt, s.receiptDigest)
+	pin.recallToken(s.tokenDigest)
 	return pin
+}
+
+// recallToken takes the token digest from the row when private data has none.
+func (p *objectPin) recallToken(digest string) {
+	if !p.learnToken || digest == "" {
+		return
+	}
+	p.learnToken = false
+	if digest != tokenDigest("") {
+		p.proof.Token = digest
+	}
 }
 
 // Earlier releases stored only the UID. Bind the first token (including
@@ -63,7 +78,7 @@ func scopedPin(ctx context.Context, p privateState, t clusterTarget, s scopedFie
 // transfer, even for an owner that never had a receipt.
 func (p *objectPin) matchTags(got tagProof) error {
 	if got.Receipt != p.proof.Receipt {
-		return errors.New("the create receipt changed. Verify ownership before retrying")
+		return p.receiptFailure(got.Receipt)
 	}
 	if p.learnToken {
 		p.proof.Token = got.Token
@@ -71,10 +86,64 @@ func (p *objectPin) matchTags(got tagProof) error {
 	}
 	if got.Token != p.proof.Token {
 		return fmt.Errorf("the create token changed. The object's %q tag no longer holds the value state recorded. "+
-			"Something outside this state may have replaced the object's tags, or may own the object now. "+
-			"Retrying gives the same error until state records the new value. %s", createTokenTag(), reimportSteps(p.importTarget(), "id"))
+			"Something outside this state may have replaced the object's tags. "+
+			"Retrying gives the same error until state records the new value. %s", createTokenTag(), p.recoverySteps())
 	}
 	return nil
+}
+
+func (p *objectPin) receiptFailure(got string) error {
+	if got == "" {
+		return p.missingReceipt()
+	}
+	return fmt.Errorf("the create receipt changed. The object's %q tag holds another value than state recorded. %s",
+		derivedOwnershipTag, p.recoverySteps())
+}
+
+func (p *objectPin) missingReceipt() error {
+	return fmt.Errorf("%w. The object's %q tag is gone. Something outside this state may have replaced the object's tags. "+
+		"Retrying gives the same error until the platform reports the original tag or state records the change. %s",
+		errMissingCreateReceipt, derivedOwnershipTag, p.recoverySteps())
+}
+
+// recoverySteps follows a statement of what changed. The provider can't see
+// whether the row is deposed, so the text covers both.
+func (p *objectPin) recoverySteps() string {
+	adoptOnly := ""
+	if p.canAdoptOnly {
+		adoptOnly = "If the configuration sets `adopt_only = true`, remove it before the import. "
+	}
+	return fmt.Sprintf("Another deployment may own the object now, so check before you import or delete it. "+
+		"If one does, leave the object alone and remove it from this state with `terraform state rm <address>`.\n\n"+
+		"If Terraform calls the object deposed, that command also removes the row of the object that replaced it. "+
+		"When nothing else uses the deposed object, delete it outside Terraform and apply again instead. "+
+		"When another deployment owns it, run the command, then import the replacement by its own ID.\n\n"+
+		"To keep managing an object that isn't deposed, import it again. %s%s", adoptOnly, reimportSteps(p.importTarget(), "id"))
+}
+
+// onlyLostTags reports whether the object merely lost ownership tags, its
+// create token among them. A claim needs the live token to match, so nothing
+// planned from what was read can take such an object over. With any token still
+// on it, a replacement could claim it back from another deployment.
+func (p *objectPin) onlyLostTags(got tagProof) bool {
+	return got.Token == "" && (got.Receipt == "" || got.Receipt == p.proof.Receipt)
+}
+
+func (p *objectPin) warnTagsChanged(ds *diag.Diagnostics, summary string, got tagProof) {
+	// A replacement is left out of the promise: the same create token can
+	// take the object back.
+	const refusal = "An update in place is refused until state records the new tags. " +
+		"Don't replace the object until you know who owns it, because a replacement can delete it or take it over. "
+	if p.onlyLostTags(got) {
+		ds.AddWarning(summary, fmt.Sprintf("%q has the UID state recorded, but its %q tag is gone. "+
+			"Something outside this state may have replaced the object's tags. "+
+			"The plan shows what the platform reports. %s%s", p.id, createTokenTag(), refusal, p.recoverySteps()))
+		return
+	}
+	ds.AddWarning(summary, fmt.Sprintf("The %q and %q tags on %q no longer hold what state recorded. "+
+		"State keeps its earlier values, so this plan doesn't show other changes made to the object. "+
+		"To see them, compare `terraform state show <address>` with the object on the platform. %s%s",
+		createTokenTag(), derivedOwnershipTag, p.id, refusal, p.recoverySteps()))
 }
 
 // importTarget is the import ID, with a placeholder where the row has no ID.

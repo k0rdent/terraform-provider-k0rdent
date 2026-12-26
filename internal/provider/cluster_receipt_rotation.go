@@ -98,6 +98,7 @@ func planClusterReceipt(ctx context.Context, req resource.ModifyPlanRequest, res
 	}
 	if pending {
 		resp.Diagnostics.Append(resp.Plan.SetAttribute(ctx, at, types.StringUnknown())...)
+		resp.Diagnostics.Append(resp.Plan.SetAttribute(ctx, path.Root(tokenDigestAttribute), types.StringUnknown())...)
 		if clusterReceiptCanRotate(priorState(ctx, req.State)) {
 			resp.Diagnostics.Append(resp.Plan.SetAttribute(ctx, path.Root(nameState), types.StringUnknown())...)
 		}

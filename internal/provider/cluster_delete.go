@@ -40,6 +40,9 @@ func (d *clusterDelete) observe(_ context.Context, a clusterAnswer) (clusterNow,
 	}
 	if a.accepted() {
 		changed, err := receiptSuperseded(d.digest, receiptDigest(ownershipReceipt(&a.cluster.Tags)))
+		if errors.Is(err, errMissingCreateReceipt) {
+			err = (&objectPin{target: d.h.target, id: d.h.id, canAdoptOnly: true}).missingReceipt()
+		}
 		if changed || err != nil {
 			d.superseded = changed
 			return clusterNow{}, err

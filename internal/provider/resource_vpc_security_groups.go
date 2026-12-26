@@ -82,7 +82,7 @@ func (r *vpcSecurityGroupsResource) Read(ctx context.Context, req resource.ReadR
 }
 
 func (m vpcSecurityGroupsModel) scoped() scopedFields {
-	return scopedFields{m.Region, m.Project, m.VPC.ValueString(), m.UID.ValueString(), m.State, m.Timeouts, createSettlement{}, ""}
+	return scopedFields{m.Region, m.Project, m.VPC.ValueString(), m.UID.ValueString(), m.State, m.Timeouts, createSettlement{}, "", ""}
 }
 
 type vpcBindingScope struct{ Client *vpcapi.BindingWatch }

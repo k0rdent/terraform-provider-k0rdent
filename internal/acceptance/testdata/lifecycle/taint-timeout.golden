@@ -46,6 +46,7 @@ state:
     cluster_type_resolved = null
     create_receipt_digest = null
     create_token = null
+    create_token_digest = "<digest-1>"
     description = null
     display_name = "fake-creates-slowly"
     id = "lc-taint-timeout"
@@ -113,7 +114,7 @@ output:
     |     terraform import <address> us-texas-1/demo/lc-taint-timeout
 plan:
   k0rdent_kubernetes_cluster.test [delete create] replace_because_tainted replace=null
-    unknown: api_endpoint cluster_ca_certificate cluster_type_resolved kubernetes_version node_count node_pool.gpu-workers.effective_taints node_pool.gpu-workers.labels self_link state uid vpc
+    unknown: api_endpoint cluster_ca_certificate cluster_type_resolved create_token_digest kubernetes_version node_count node_pool.gpu-workers.effective_taints node_pool.gpu-workers.labels self_link state uid vpc
 state:
   k0rdent_kubernetes_cluster.test status="tainted"
     adopt_only = null
@@ -124,6 +125,7 @@ state:
     cluster_type_resolved = null
     create_receipt_digest = null
     create_token = null
+    create_token_digest = "<digest-1>"
     description = null
     display_name = "fake-creates-slowly"
     id = "lc-taint-timeout"

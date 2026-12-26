@@ -29,6 +29,7 @@ state:
     cluster_type_resolved = null
     create_receipt_digest = null
     create_token = null
+    create_token_digest = "<digest-1>"
     description = null
     display_name = "fake-creates-slowly"
     id = "lc-post-acceptance-deleting"

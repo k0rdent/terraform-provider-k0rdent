@@ -20,6 +20,7 @@ state:
     allow_replace = null
     cluster_id = null
     create_receipt_digest = null
+    create_token_digest = "<digest-1>"
     description = null
     display_name = "fresh"
     evpn.dhcp_enabled = false
@@ -93,6 +94,7 @@ state:
     allow_replace = null
     cluster_id = null
     create_receipt_digest = null
+    create_token_digest = "<digest-2>"
     description = null
     display_name = "fake-creates-slowly"
     evpn.dhcp_enabled = false
@@ -131,6 +133,7 @@ state:
     allow_replace = null
     cluster_id = null
     create_receipt_digest = null
+    create_token_digest = "<digest-2>"
     description = null
     display_name = "fake-creates-slowly"
     evpn.dhcp_enabled = false
@@ -170,12 +173,13 @@ output:
   Plan: 0 to add, 1 to change, 0 to destroy.
 plan:
   k0rdent_network.test [update]  replace=null
-    unknown: cluster_id create_receipt_digest evpn.vlan_id_resolved state vpc
+    unknown: cluster_id create_receipt_digest create_token_digest evpn.vlan_id_resolved state vpc
 state:
   k0rdent_network.test status=""
     allow_replace = null
     cluster_id = null
     create_receipt_digest = null
+    create_token_digest = "<digest-2>"
     description = null
     display_name = "fake-creates-slowly"
     evpn.dhcp_enabled = false
@@ -221,6 +225,7 @@ state:
     allow_replace = null
     cluster_id = null
     create_receipt_digest = null
+    create_token_digest = "<digest-2>"
     description = null
     display_name = "fake-creates-slowly"
     evpn.dhcp_enabled = false
@@ -261,12 +266,13 @@ output:
   Plan: 0 to add, 1 to change, 0 to destroy.
 plan:
   k0rdent_network.test [update]  replace=null
-    unknown: cluster_id create_receipt_digest evpn.vlan_id_resolved state vpc
+    unknown: cluster_id create_receipt_digest create_token_digest evpn.vlan_id_resolved state vpc
 state:
   k0rdent_network.test status=""
     allow_replace = null
     cluster_id = null
     create_receipt_digest = null
+    create_token_digest = "<digest-2>"
     description = null
     display_name = "fake-creates-slowly"
     evpn.dhcp_enabled = false
@@ -309,6 +315,7 @@ state:
     allow_replace = null
     cluster_id = null
     create_receipt_digest = null
+    create_token_digest = "<digest-2>"
     description = null
     display_name = "fake-creates-slowly"
     evpn.dhcp_enabled = false
@@ -351,6 +358,7 @@ state:
     allow_replace = null
     cluster_id = null
     create_receipt_digest = null
+    create_token_digest = "<digest-2>"
     description = null
     display_name = "fake-creates-slowly"
     evpn.dhcp_enabled = false

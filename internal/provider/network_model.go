@@ -26,6 +26,7 @@ type networkModel struct {
 	ID                  types.String        `tfsdk:"id"`
 	UID                 types.String        `tfsdk:"uid"`
 	CreateReceiptDigest types.String        `tfsdk:"create_receipt_digest"`
+	CreateTokenDigest   types.String        `tfsdk:"create_token_digest"`
 	Region              types.String        `tfsdk:"region"`
 	Project             types.String        `tfsdk:"project"`
 	CreateToken         types.String        `tfsdk:"create_token"`

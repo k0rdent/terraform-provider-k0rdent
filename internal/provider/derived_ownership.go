@@ -14,7 +14,7 @@ const derivedOwnershipTag = "terraform-provider-k0rdent/create-receipt"
 
 var ownershipReceiptKey = privateKey[string]{"derived_ownership_receipt", "the object's create receipt"}
 
-var errMissingCreateReceipt = errors.New("the platform no longer reports the recorded create receipt. Verify ownership and plan again before deleting")
+var errMissingCreateReceipt = errors.New("the platform no longer reports the recorded create receipt")
 
 // A replacement writes a new receipt. Losing the old one alone cannot confirm a handoff.
 func receiptSuperseded(held, current string) (bool, error) {
