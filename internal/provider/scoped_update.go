@@ -112,3 +112,16 @@ func (o scopedOps[M, B]) awaitRunningChange(ctx context.Context, target clusterT
 	}
 	return o.confirmUpdate(ctx, target, prior, private, diags)
 }
+
+func readTagUpdateTarget[B any](ctx context.Context, kind, id string, read stateRead[B], diags *diag.Diagnostics) *B {
+	current, readDiags := readObject(ctx, kind, read)
+	diags.Append(readDiags...)
+	if diags.HasError() {
+		return nil
+	}
+	if current == nil {
+		diags.AddError(fmt.Sprintf("The %s disappeared before the update", kind), fmt.Sprintf(
+			"Reading %q before updating its tags answered 404. No update was sent. Run a fresh plan to reconcile state.", id))
+	}
+	return current
+}

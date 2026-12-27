@@ -209,18 +209,3 @@ func (r *webhookSubscriptionResource) IdentitySchema(_ context.Context, _ resour
 		},
 	}}
 }
-
-// The platform uses the subscription UUID itself as the immutable identity.
-// This endpoint only lists subscriptions. Never use the shared memo here.
-func (r *webhookSubscriptionResource) webhookPermit(ctx context.Context, state webhookSubscriptionModel) context.Context {
-	return withPermit(ctx, func(ctx context.Context) error {
-		rows, d := listWebhookSubscriptions(ctx, r.meta)
-		if d.HasError() {
-			return webhookListError{d}
-		}
-		if _, ok := rows.ByID(state.ID.ValueString()); !ok {
-			return errDeleteTargetGone
-		}
-		return nil
-	})
-}

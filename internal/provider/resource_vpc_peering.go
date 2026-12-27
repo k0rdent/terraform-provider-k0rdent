@@ -40,18 +40,6 @@ func vpcPeeringResourceWith(defaults *providerDefaults) func() resource.Resource
 	}
 }
 
-func peeringFieldsFrom(row k0rdent.VPCPeering) peeringReadFields {
-	return peeringReadFields{
-		RemoteVPC: stringOrNull(row.RemoteVpc),
-		State:     enumOrNull(row.State),
-		SelfLink:  stringOrNull(row.SelfLink),
-	}
-}
-
-func (m vpcPeeringModel) metadata() tenantMetadata {
-	return taggedMetadata(m.DisplayName, m.Description, m.Tags, m.TagsAll)
-}
-
 func (r *vpcPeeringResource) Schema(ctx context.Context, _ resource.SchemaRequest, resp *resource.SchemaResponse) {
 	replaceString := []planmodifier.String{stringplanmodifier.RequiresReplace()}
 
@@ -403,50 +391,4 @@ func vpcPeeringReader(meta *Meta, target clusterTarget, vpc, id string) stateRea
 	return checkedRead(target, id, sdkHTTPReader(func(ctx context.Context) (*k0rdent.VPCPeering, behavior.Response, error) {
 		return meta.peeringScope().Client.GetVPCPeering(ctx, local, id)
 	}))
-}
-
-var vpcPeeringStates = stateKind[k0rdent.VPCPeering]{
-	name:     vpcPeeringKind,
-	resource: vpcPeeringResourceSuffix,
-	uid:      func(p k0rdent.VPCPeering) string { return uidOf(p.Uid) },
-	subject:  "this side of the peering",
-	deleting: string(k0rdent.VPCPeeringStateDeleting),
-	busy:     []string{string(k0rdent.VPCPeeringStateCreating)},
-	state: func(p k0rdent.VPCPeering) (string, bool) {
-		value := stateString(p.State)
-		return value, value != ""
-	},
-	detail: func(p k0rdent.VPCPeering) string { return stateDetail(p.StateMessage, "") },
-	settle: networkSettleTable(
-		k0rdent.VPCPeeringStateActive, k0rdent.VPCPeeringStateCreating,
-		k0rdent.VPCPeeringStateDeleting, k0rdent.VPCPeeringStateFailed,
-	),
-	delete: networkDeleteTable(
-		failsTerminally, k0rdent.VPCPeeringStateActive, k0rdent.VPCPeeringStateCreating,
-		k0rdent.VPCPeeringStateDeleting, k0rdent.VPCPeeringStateFailed,
-	),
-}
-
-func vpcPeeringStateFrom(p k0rdent.VPCPeering, vpc string, prior vpcPeeringModel, defaults defaultTags) (vpcPeeringModel, diag.Diagnostics) {
-	md, diags := prior.metadata().readTagged(p.DisplayName, p.Description, tagAnswerOf(p.Tags), defaults)
-
-	out := vpcPeeringModel{
-		ID:                types.StringValue(deref(p.Id)),
-		CreateToken:       types.StringNull(),
-		Region:            prior.Region,
-		Project:           prior.Project,
-		Timeouts:          prior.Timeouts,
-		OnCreateTimeout:   prior.OnCreateTimeout,
-		VPC:               types.StringValue(vpc),
-		LocalVPC:          stringOrNull(p.LocalVpc),
-		peeringReadFields: peeringFieldsFrom(p),
-		DisplayName:       md.DisplayName,
-		Description:       md.Description,
-		Tags:              md.Tags,
-		TagsAll:           md.TagsAll,
-		UID:               uidValue(p.Uid),
-		stateMessage:      deref(p.StateMessage),
-	}
-
-	return out, diags
 }

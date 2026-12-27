@@ -2,8 +2,6 @@ package provider
 
 import (
 	"context"
-	"crypto/rand"
-	"encoding/hex"
 	"errors"
 	"fmt"
 	"sync"
@@ -15,32 +13,12 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/types"
 
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/createrun"
-	sdk "github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent/sdk/recovery"
 )
 
 const generatedIDPrefix = "tf-"
 
-func randomHex(n int) (string, error) {
-	b := make([]byte, n)
-	if _, err := rand.Read(b); err != nil {
-		return "", err
-	}
-	return hex.EncodeToString(b), nil
-}
-
 type derivedCreateSlot struct {
 	endpoint, id string
-}
-
-// derivedIDScope is the region, project (or organization), and resource type
-// that qualify a derived ID on a platform endpoint.
-type derivedIDScope struct {
-	target       clusterTarget
-	resourceType string
-}
-
-func (s derivedIDScope) derive(token string) string {
-	return sdk.DeriveCreateID(s.target.project, s.target.region, s.resourceType, token)
 }
 
 // explicitID is a configured ID whose create token lets a create adopt the

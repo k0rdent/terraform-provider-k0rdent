@@ -2,7 +2,8 @@ package provider
 
 import (
 	"cmp"
-	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"fmt"
 	"maps"
 
@@ -99,23 +100,29 @@ func keepCreateToken(tags *map[string]string, token string) *map[string]string {
 	return copyWithCreateToken(tags, token, token)
 }
 
-func readTagUpdateTarget[B any](ctx context.Context, kind, id string, read stateRead[B], diags *diag.Diagnostics) *B {
-	current, readDiags := readObject(ctx, kind, read)
-	diags.Append(readDiags...)
-	if diags.HasError() {
-		return nil
-	}
-	if current == nil {
-		diags.AddError(fmt.Sprintf("The %s disappeared before the update", kind), fmt.Sprintf(
-			"Reading %q before updating its tags answered 404. No update was sent. Run a fresh plan to reconcile state.", id))
-	}
-	return current
-}
-
 func checkedCreateKey(id types.String, tags bool, kind string, diags *diag.Diagnostics) (createKey, bool) {
 	key, err := newCreateKey(id, tags)
 	if err != nil {
 		addCreateKeyError(diags, kind, err)
 	}
 	return key, err == nil
+}
+
+func randomHex(n int) (string, error) {
+	b := make([]byte, n)
+	if _, err := rand.Read(b); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(b), nil
+}
+
+// derivedIDScope is the region, project (or organization), and resource type
+// that qualify a derived ID on a platform endpoint.
+type derivedIDScope struct {
+	target       clusterTarget
+	resourceType string
+}
+
+func (s derivedIDScope) derive(token string) string {
+	return sdk.DeriveCreateID(s.target.project, s.target.region, s.resourceType, token)
 }

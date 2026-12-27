@@ -18,12 +18,6 @@ import (
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent/addresspool"
 )
 
-type addressPoolScope struct{ Client addresspool.Operations }
-
-func (m *Meta) addressPoolScope() addressPoolScope {
-	return addressPoolScope{Client: addresspool.Operations{Wire: m.Client.ClientInterface}}
-}
-
 func addressPoolReader(meta *Meta, region, id string) stateRead[k0rdent.AddressPool] {
 	return func(ctx context.Context) (*k0rdent.AddressPool, *http.Response, []byte, error) {
 		pool, answer, err := meta.addressPoolScope().Client.GetAddressPool(ctx, region, id)

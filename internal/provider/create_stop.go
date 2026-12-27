@@ -1,7 +1,6 @@
 package provider
 
 import (
-	"context"
 	"errors"
 	"fmt"
 
@@ -64,10 +63,6 @@ func keepsOnTimeout(onCreateTimeout types.String) bool {
 
 func keepsStoppedCreate(err error, uid string, keep bool) bool {
 	return uid != "" && stillRunning(err) && !failedWhenStopped(err) && (keep || waitInterrupted(err))
-}
-
-func interruptedRun(ctx context.Context) bool {
-	return ctx.Err() != nil && !errors.Is(ctx.Err(), context.DeadlineExceeded)
 }
 
 // keptReadbackWarning is the warning a create returns when the run is

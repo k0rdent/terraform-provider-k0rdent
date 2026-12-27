@@ -131,3 +131,11 @@ type createFinish[M scopedModel] struct {
 	// that stops: the failure it showed, and what a kept row records.
 	held heldCreate[M]
 }
+
+func (f createFinish[M]) heldAnswer(ctx context.Context, uid string) (M, answerFailure, bool) {
+	if f.held == nil {
+		var none M
+		return none, answerFailure{}, false
+	}
+	return f.held(ctx, uid)
+}

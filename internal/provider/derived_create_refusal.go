@@ -12,9 +12,6 @@ import (
 
 const heldDerivedIDSummary = "The create token derives an ID already held in state"
 
-const refusedDestroyAdvice = "`terraform destroy` plans this configuration first, so it's refused too. " +
-	"To destroy without changing the configuration, run `terraform destroy -refresh=false`."
-
 // plannedDerivedIDKey is the ID a create was planned with. Terraform hands a
 // replacement's planned private data to its delete, so a delete that finds
 // its own ID here would be followed by a create of the same ID. A plain

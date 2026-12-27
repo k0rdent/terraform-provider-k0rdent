@@ -48,10 +48,6 @@ func (m fileStoreModel) metadata() tenantMetadata {
 	return textMetadata(m.DisplayName, m.Description)
 }
 
-func (r *fileStoreResource) Create(ctx context.Context, req resource.CreateRequest, resp *resource.CreateResponse) {
-	r.ops().runCreate(ctx, req, resp, r.createScoped)
-}
-
 func (r *fileStoreResource) createScoped(ctx context.Context, target clusterTarget, plan fileStoreModel, req resource.CreateRequest, resp *resource.CreateResponse) {
 	key, ok := scopedCreateKey(ctx, req.Config, plan.ID, scopedCreateTarget{meta: r.meta, target: target, resourceType: fileStoreResourceSuffix}, &resp.Diagnostics)
 	if !ok {

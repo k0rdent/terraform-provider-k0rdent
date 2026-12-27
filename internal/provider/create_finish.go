@@ -143,14 +143,6 @@ func (f createFinish[M]) recordStopped(ctx context.Context, create convergingCre
 	}
 }
 
-func (f createFinish[M]) heldAnswer(ctx context.Context, uid string) (M, answerFailure, bool) {
-	if f.held == nil {
-		var none M
-		return none, answerFailure{}, false
-	}
-	return f.held(ctx, uid)
-}
-
 func (f createFinish[M]) readyAfterCreate(ctx context.Context, create convergingCreate, bound M, private privateWriter, diags *diag.Diagnostics) bool {
 	// Only the projected read can establish readiness, including grants
 	// and the far side of a peering. A prior successful poll can be stale.

@@ -9,6 +9,7 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/diag"
 
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent"
+	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent/addresspool"
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent/behavior"
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent/cluster"
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent/filestore"
@@ -271,4 +272,10 @@ func parentGone(d diag.Diagnostics) bool {
 		}
 	}
 	return true
+}
+
+type addressPoolScope struct{ Client addresspool.Operations }
+
+func (m *Meta) addressPoolScope() addressPoolScope {
+	return addressPoolScope{Client: addresspool.Operations{Wire: m.Client.ClientInterface}}
 }

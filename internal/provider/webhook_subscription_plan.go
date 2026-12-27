@@ -117,18 +117,6 @@ func (r *webhookSubscriptionResource) replaceDisabled(ctx context.Context, state
 			"receives the events first, or the new subscription gets turned off too. %s", id, history))
 }
 
-// Either overlap setting drops the parked secret, so the setting isn't read.
-func parkedSecretDropped(previousUntil types.String, _ types.Bool, now time.Time) (string, bool) {
-	if previousUntil.IsNull() || previousUntil.IsUnknown() {
-		return "", false
-	}
-	until, err := time.Parse(time.RFC3339, previousUntil.ValueString())
-	if err != nil || !until.After(now) {
-		return "", false
-	}
-	return previousUntil.ValueString(), true
-}
-
 func rotates(prior, planned types.Int64) bool {
 	return !planned.IsNull() && !planned.IsUnknown() && !planned.Equal(prior)
 }

@@ -90,10 +90,6 @@ type existing struct {
 	keeps bool
 }
 
-const importRecoveryTaintCaveat = "Terraform hides taint from this lookup, so the provider can't tell an object " +
-	"this state holds tainted from a create from empty state. If this state holds it tainted, Terraform plans " +
-	"to replace it. If this state doesn't hold it, applying fails with \"already exists\" and deletes nothing.\n\n"
-
 func (e existing) warnImportRecovery(diags *diag.Diagnostics, importID string, durableToken bool) {
 	diags.AddAttributeWarning(path.Root("id"), fmt.Sprintf("The %s %q already exists", e.kind, e.id),
 		redactDiagnosticText(importRecoveryTaintCaveat+
