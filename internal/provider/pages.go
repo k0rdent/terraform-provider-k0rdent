@@ -91,11 +91,16 @@ func limitOffsetRows[T any](maxRows int, noun string, fetch func(offset, limit i
 	bound := errListDidNotEnd{noun: noun, maxRows: maxRows}
 	return func(offset, limit int32) (page[T], error) {
 		remaining := maxRows - int(offset)
-		if remaining <= 0 {
+		if remaining < 0 {
 			return page[T]{}, bound
 		}
+		if remaining == 0 {
+			limit = 1
+		}
 		got, err := fetch(offset, limit)
-		if err == nil && len(got.items) > remaining {
+		count := len(got.items)
+		totalExceedsBudget := got.total != nil && *got.total > int64(maxRows)
+		if err == nil && (count > remaining || count == remaining && totalExceedsBudget) {
 			return page[T]{}, bound
 		}
 		return got, err
@@ -129,20 +134,6 @@ func catalogLimitError(err, limitErr error, noun string, maxPages int) error {
 	return err
 }
 
-func firstOfEach[T any](items []T, key func(T) string) []T {
-	seen := make(map[string]bool, len(items))
-	out := items[:0:0]
-	for _, item := range items {
-		k := key(item)
-		if k != "" && seen[k] {
-			continue
-		}
-		seen[k] = true
-		out = append(out, item)
-	}
-	return out
-}
-
 func byToken[T any](p pager, noun string, fetch func(token *string, size *int) (page[T], error)) ([]T, error) {
 	var (
 		all   []T
@@ -162,15 +153,6 @@ func byToken[T any](p pager, noun string, fetch func(token *string, size *int) (
 		token = got.next
 	}
 	return nil, errListDidNotEnd{noun: noun, maxPages: p.maxPages}
-}
-
-func byOffset[T any](p pager, noun string, fetch func(offset, limit int32) (page[T], error)) ([]T, error) {
-	items, err := behavior.ReadOffsetPages(p.size, p.maxPages, offsetPageFetcher(fetch))
-	return items, catalogLimitError(err, behavior.ErrOffsetPageLimit, noun, p.maxPages)
-}
-
-func offsetPageNumber(n int64) (int32, error) {
-	return behavior.OffsetPageNumber(n)
 }
 
 type errListDidNotSettle struct {
@@ -213,6 +195,14 @@ type pageRefusal struct{ summary, detail string }
 
 func (r pageRefusal) Error() string { return r.detail }
 
+// An unverified list can be retried after create while retaining its diagnostic.
+type unverifiedListDiagnostic struct{ diag.Diagnostic }
+
+func (d unverifiedListDiagnostic) Equal(other diag.Diagnostic) bool {
+	list, ok := other.(unverifiedListDiagnostic)
+	return ok && d.Diagnostic.Equal(list.Diagnostic)
+}
+
 func addListError(diags *diag.Diagnostics, noun string, err error) {
 	var (
 		refusal   pageRefusal
@@ -228,7 +218,8 @@ func addListError(diags *diag.Diagnostics, noun string, err error) {
 	case errors.As(err, &unended):
 		diags.AddError(fmt.Sprintf("The list of %s did not end", noun), unended.Error())
 	case errors.As(err, &unsettled):
-		diags.AddError(fmt.Sprintf("The list of %s could not be verified", noun), unsettled.Error())
+		diags.Append(unverifiedListDiagnostic{diag.NewErrorDiagnostic(
+			fmt.Sprintf("The list of %s could not be verified", noun), unsettled.Error())})
 	default:
 		addTypedAPIError(diags, apiCall("list the "+noun), err)
 	}

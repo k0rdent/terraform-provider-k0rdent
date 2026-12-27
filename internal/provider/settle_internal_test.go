@@ -16,6 +16,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/hashicorp/terraform-plugin-framework/diag"
@@ -214,8 +215,9 @@ func TestDestroyWaitsForTheDeleteItStarted(t *testing.T) {
 		return read(ctx)
 	}
 	var diags diag.Diagnostics
-	got := deletingWidgets().destroy(context.Background(), quickWait, "", answers(http.StatusAccepted, &sends),
-		counting, deleteIdentity{}, &diags)
+	k := deletingWidgets()
+	got := k.destroyTarget(context.Background(), quickWait, deleteRequest{send: answers(http.StatusAccepted, &sends)},
+		k.deleteTarget(deleteIdentity{}, counting), &diags)
 	if got != deleteAccepted || sends != 1 || diags.HasError() {
 		t.Fatalf("destroy = %d, sends %d, diags %v", got, sends, diags)
 	}
@@ -230,14 +232,54 @@ func TestDestroyReportsARefusalWithoutWaiting(t *testing.T) {
 	active := widgetIn("active")
 	sends := 0
 	var diags diag.Diagnostics
-	got := deletingWidgets().destroy(context.Background(), quickWait, "", answers(http.StatusConflict, &sends),
-		reads(&active), deleteIdentity{}, &diags)
+	k := deletingWidgets()
+	got := k.destroyTarget(context.Background(), quickWait, deleteRequest{send: answers(http.StatusConflict, &sends)},
+		k.deleteTarget(deleteIdentity{}, reads(&active)), &diags)
 	if got != deleteRefused || sends != 1 || len(diags.Errors()) != 1 {
 		t.Fatalf("destroy = %d, sends %d, diags %v", got, sends, diags)
 	}
 	if summary := diags.Errors()[0].Summary(); strings.Contains(summary, "did not finish deleting") {
 		t.Errorf("a refused delete reads as a wait: %q", summary)
 	}
+}
+
+func TestDestroyJittersRepeatedBusyWaits(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		k := deletingWidgets()
+		k.busy = []string{"updating"}
+		cfg := waitConfig{Timeout: 2 * time.Minute, Interval: 20 * time.Second}
+		busy, active := widgetIn("updating"), widgetIn("active")
+		// Each wait sees the operation finish on the first poll. After the
+		// last refusal even the initial read sees active, so stop retrying.
+		read := reads(&busy, &active, &busy, &active, &busy, &active, &busy, &active, &active)
+		var polls, sends int
+		target := k.deleteTarget(deleteIdentity{}, func(ctx context.Context) (*widget, *http.Response, []byte, error) {
+			polls++
+			return read(ctx)
+		})
+		ceilings := []time.Duration{0, cfg.Interval, 2 * cfg.Interval, time.Minute}
+		last := time.Now()
+		jittered := false
+		send := func(context.Context) (*http.Response, []byte, error) {
+			if sends >= len(ceilings) {
+				t.Fatal("resent after an active read")
+			}
+			pause, limit := time.Since(last), ceilings[sends]
+			if pause > limit {
+				t.Fatalf("pause before delete %d = %s, want at most %s", sends+1, pause, limit)
+			}
+			jittered = jittered || (pause > 0 && pause < limit)
+			last = time.Now()
+			sends++
+			body := strings.ReplaceAll(conflictV14(conflictInUse), "req-1", fmt.Sprintf("refusal-%d", sends))
+			return answer(http.StatusConflict, "", body), []byte(body), nil
+		}
+		var diags diag.Diagnostics
+		got := k.runDelete(cfg, "delete the widget", target, &diags).start(t.Context(), deleteRequest{path: "/widget", send: send})
+		if !jittered || sends != 4 || polls != 9 || got != deleteRefused || !strings.Contains(diagText(diags), "refusal-4") {
+			t.Fatalf("jittered=%t sends=%d reads=%d result=%d: %s", jittered, sends, polls, got, diagText(diags))
+		}
+	})
 }
 
 func TestDestroyReturnsDeleteConflictWhenFollowUpReadFails(t *testing.T) {
@@ -260,8 +302,8 @@ func TestDestroyReturnsDeleteConflictWhenFollowUpReadFails(t *testing.T) {
 		return resp, raw, err
 	}
 	var diags diag.Diagnostics
-	got := deletingWidgets().startDelete(context.Background(), quickWait, "/widgets/w", apiCall("delete the widget"),
-		send, target, &diags)
+	got := deletingWidgets().runDelete(quickWait, apiCall("delete the widget"), target, &diags).
+		start(context.Background(), deleteRequest{path: "/widgets/w", send: send})
 	text := diagText(diags)
 	if got != deleteRefused || sends != 1 || !strings.Contains(text, "409 Conflict") {
 		t.Errorf("follow-up read hid the delete conflict: result=%d sends=%d\n%s", got, sends, text)
@@ -276,8 +318,8 @@ func TestStartDeleteRecordsItsTargetPath(t *testing.T) {
 	target := deletingWidgets().deleteTarget(deleteIdentity{}, reads(&active))
 	srv := newScriptedServer(t, reply{status: http.StatusBadGateway}, reply{status: http.StatusInternalServerError})
 	var diags diag.Diagnostics
-	got := deletingWidgets().startDelete(context.Background(), quickWait, "/widgets/w", apiCall("delete the widget"),
-		scriptedWidgetSend(t, srv.URL+"/widgets/w"), target, &diags)
+	got := deletingWidgets().runDelete(quickWait, apiCall("delete the widget"), target, &diags).
+		start(context.Background(), deleteRequest{path: "/widgets/w", send: scriptedWidgetSend(t, srv.URL+"/widgets/w")})
 	text := diagText(diags)
 	if got != deleteFailed || srv.calls() != 2 ||
 		!strings.Contains(text, "The platform didn't say whether it took the delete") || !strings.Contains(text, "502 Bad Gateway") {
@@ -317,7 +359,8 @@ func TestDeleteMintFailure(t *testing.T) {
 	var diags diag.Diagnostics
 	addUnansweredDelete(&diags, "widget", fmt.Errorf(`Delete "http://x/widgets/w": %w: %w`, k0rdent.ErrTokenMint, io.EOF))
 	want := "Could not delete the widget because the provider couldn't get an access token\n" +
-		"Delete \"http://x/widgets/w\": mint access token: EOF\n"
+		"Delete \"http://x/widgets/w\": mint access token: EOF\n\n" +
+		"Check the configured endpoint and try again. If it keeps failing, report the token endpoint error to the platform team.\n"
 	if got := diagText(diags); got != want {
 		t.Errorf("diagnostic text = %q, want %q", got, want)
 	}
@@ -327,7 +370,9 @@ func TestStoppedDeleteUsesTheCommandThatAskedForIt(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 	var diags diag.Diagnostics
-	deletingWidgets().reportStoppedBeforeWait(ctx, quickWait, time.Now(), &diags)
+	run := deletingWidgets().runDelete(quickWait, "", deleteTarget[widget]{}, &diags)
+	run.started = time.Now()
+	run.reportStoppedBeforeWait(ctx, false)
 	text := diagText(diags)
 	want := "The destroy stopped before the platform answered it, so the widget may or may not be deleting, " +
 		"and it stays in state. " + retryDeleteCommandAdvice
@@ -366,8 +411,8 @@ func TestDestroyKeepsEarlierLostDeleteWhenConflictFollowUpReadFails(t *testing.T
 		return resp, raw, errors.Join(err, readErr)
 	}
 	var diags diag.Diagnostics
-	got := deletingWidgets().startDelete(context.Background(), quickWait, "/widgets/w", apiCall("delete the widget"),
-		send, target, &diags)
+	got := deletingWidgets().runDelete(quickWait, apiCall("delete the widget"), target, &diags).
+		start(context.Background(), deleteRequest{path: "/widgets/w", send: send})
 	text := diagText(diags)
 	if got != deleteFailed || srv.calls() != 2 || reads != 3 {
 		t.Errorf("result=%d DELETEs=%d reads=%d, want failure after two DELETEs and three reads", got, srv.calls(), reads)
@@ -389,8 +434,9 @@ func TestDestroyReportsAFailedDeleteInTheKindsWords(t *testing.T) {
 	active, failed := widgetIn("active"), widgetIn("failed")
 	sends := 0
 	var diags diag.Diagnostics
-	deletingWidgets().destroy(context.Background(), quickWait, "", answers(http.StatusAccepted, &sends),
-		reads(&active, &failed), deleteIdentity{}, &diags)
+	k := deletingWidgets()
+	k.destroyTarget(context.Background(), quickWait, deleteRequest{send: answers(http.StatusAccepted, &sends)},
+		k.deleteTarget(deleteIdentity{}, reads(&active, &failed)), &diags)
 	text := diagText(diags)
 	for _, want := range []string{"The widget did not finish deleting", deleteRefusedAdvice, ResourceName("widget")} {
 		if !strings.Contains(text, want) {
@@ -559,18 +605,19 @@ type lostDeleteWant struct {
 // a list repeat its last entry. A read with nothing scripted finds the object
 // active.
 type lostDeleteCase struct {
-	name       string
-	deletes    []scriptedDelete
-	pre        []scriptedRead
-	final      []scriptedRead
-	onBusy     string
-	cancel     int
-	advice     string
-	heldAdvice string
-	firstLine  string
-	exactText  string
-	want       lostDeleteWant
-	heldWant   *lostDeleteWant
+	name              string
+	deletes           []scriptedDelete
+	pre               []scriptedRead
+	final             []scriptedRead
+	onBusy            string
+	cancel            int
+	advice            string
+	heldAdvice        string
+	firstLine         string
+	exactText         string
+	correlationMethod string
+	want              lostDeleteWant
+	heldWant          *lostDeleteWant
 }
 
 func (c lostDeleteCase) wanted(held bool) lostDeleteWant {
@@ -581,15 +628,31 @@ func (c lostDeleteCase) wanted(held bool) lostDeleteWant {
 }
 
 type deleteScript struct {
-	mu      sync.Mutex
-	deletes []scriptedDelete
-	sent    int
-	pre     []scriptedRead
-	final   []scriptedRead
+	mu         sync.Mutex
+	deletes    []scriptedDelete
+	sent       int
+	pre        []scriptedRead
+	final      []scriptedRead
+	requestIDs map[string]string
 }
 
 func newDeleteScript(c lostDeleteCase) *deleteScript {
-	return &deleteScript{deletes: c.deletes, pre: slices.Clone(c.pre), final: slices.Clone(c.final)}
+	return &deleteScript{
+		deletes: c.deletes, pre: slices.Clone(c.pre), final: slices.Clone(c.final),
+		requestIDs: make(map[string]string),
+	}
+}
+
+func (s *deleteScript) recordRequest(r *http.Request) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.requestIDs[r.Method] = r.Header.Get(k0rdent.ClientRequestIDHeader)
+}
+
+func (s *deleteScript) lastRequestID(method string) string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.requestIDs[method]
 }
 
 func (s *deleteScript) answerDelete(t *testing.T, w http.ResponseWriter) {
@@ -712,8 +775,16 @@ func checkLostDeleteText(t *testing.T, c lostDeleteCase, text string) {
 
 func checkLostDelete(t *testing.T, c lostDeleteCase, kind string, held bool, s *deleteScript, got deleteOutcome, text string) {
 	t.Helper()
-	checkLostDeleteText(t, c, text)
 	want := c.wanted(held)
+	if c.correlationMethod != "" {
+		id := s.lastRequestID(c.correlationMethod)
+		if id == "" {
+			t.Fatalf("no operation ID sent with %s", c.correlationMethod)
+		}
+		c.exactText = strings.ReplaceAll(c.exactText, "<operation-id>", id)
+		want.text = strings.ReplaceAll(want.text, "<operation-id>", id)
+	}
+	checkLostDeleteText(t, c, text)
 	sent := s.sentCount()
 	if got != want.outcome || sent != want.deletes {
 		t.Fatalf("outcome %d after %d DELETEs, want %d after %d:\n%s", got, sent, want.outcome, want.deletes, text)
@@ -776,8 +847,9 @@ func TestLostDeleteAdvice(t *testing.T) {
 			firstLine: `The request did not complete: Delete "http://x": EOF; earlier attempts had unknown outcomes: 502 Bad Gateway, EOF, EOF, EOF, EOF, EOF`,
 			want:      lostDeleteWant{deleteMayHaveLanded, 7, ""}},
 		{name: "drop,500", deletes: []scriptedDelete{dropped, answered(500)},
-			exactText: "Could not delete the widget\n500 Internal Server Error: delete answer; earlier attempts had unknown outcomes: EOF\n\nRequest id: req-123\n\n" + lostDeleteAdvice("widget") + "\n",
-			want:      lostDeleteWant{deleteMayHaveLanded, 2, ""}},
+			correlationMethod: http.MethodDelete,
+			exactText:         "Could not delete the widget\n500 Internal Server Error: delete answer; earlier attempts had unknown outcomes: EOF\n\nOperation id: <operation-id> (attempt 2)\n\nRequest id: req-123\n\n" + lostDeleteAdvice("widget") + "\n",
+			want:              lostDeleteWant{deleteMayHaveLanded, 2, ""}},
 		{name: "502 forever", deletes: []scriptedDelete{answered(502)},
 			want: lostDeleteWant{deleteMayHaveLanded, 7, ""}},
 		{name: "502,409 then active (gives up)", deletes: []scriptedDelete{answered(502), answered(409)}, final: []scriptedRead{readsIn("active")},
@@ -787,7 +859,8 @@ func TestLostDeleteAdvice(t *testing.T) {
 		{name: "502,409 then gone", deletes: []scriptedDelete{answered(502), answered(409)}, final: []scriptedRead{readGone},
 			want: lostDeleteWant{deleteFoundGone, 2, ""}},
 		{name: "409 alone then failed read", deletes: []scriptedDelete{answered(409)}, final: []scriptedRead{readFails},
-			want: lostDeleteWant{deleteErred, 1, "Could not delete the widget\nThe platform answered 409 Conflict.\n\ndelete answer\n\nRequest id: req-123\n"}},
+			correlationMethod: http.MethodDelete,
+			want:              lostDeleteWant{deleteErred, 1, "Could not delete the widget\nThe platform answered 409 Conflict.\n\ndelete answer\n\nOperation id: <operation-id> (attempt 1)\n\nRequest id: req-123\n"}},
 		{name: "502,409 then deleting forever (timeout)", deletes: []scriptedDelete{answered(502), answered(409)}, final: []scriptedRead{readsIn("deleting")},
 			want: lostDeleteWant{deleteMayHaveLanded, 2, ""}},
 		{name: "502,202 then deleting forever (timeout)", deletes: []scriptedDelete{answered(502), answered(202)}, final: []scriptedRead{readsIn("deleting")},
@@ -807,9 +880,11 @@ func TestLostDeleteAdvice(t *testing.T) {
 		{name: "502,409inuse then busy then failed read", deletes: []scriptedDelete{answered(502), inUse}, final: []scriptedRead{readsIn("updating"), readFails},
 			want: lostDeleteWant{deleteMayHaveLanded, 2, ""}},
 		{name: "409 alone then active", deletes: []scriptedDelete{answered(409)}, final: []scriptedRead{readsIn("active")},
-			want: lostDeleteWant{deleteErred, 1, "Could not delete the widget\nThe platform answered 409 Conflict.\n\ndelete answer\n\nRequest id: req-123\n"}},
+			correlationMethod: http.MethodDelete,
+			want:              lostDeleteWant{deleteErred, 1, "Could not delete the widget\nThe platform answered 409 Conflict.\n\ndelete answer\n\nOperation id: <operation-id> (attempt 1)\n\nRequest id: req-123\n"}},
 		{name: "500 alone", deletes: []scriptedDelete{answered(500)},
-			want: lostDeleteWant{deleteErred, 1, "Could not delete the widget\nThe platform answered 500 Internal Server Error.\n\ndelete answer\n\nThe platform failed, not the configuration. Apply again later. If it keeps failing, report it to the platform team with the request id.\n\nRequest id: req-123\n"}},
+			correlationMethod: http.MethodDelete,
+			want:              lostDeleteWant{deleteErred, 1, "Could not delete the widget\nThe platform answered 500 Internal Server Error.\n\ndelete answer\n\nThe platform returned a server error. Apply again later. If it keeps failing, report it to the platform team with the time of the failure and any operation or request IDs shown below.\n\nOperation id: <operation-id> (attempt 1)\n\nRequest id: req-123\n"}},
 		{name: "202 then failed", deletes: []scriptedDelete{answered(202)}, final: []scriptedRead{readsIn("failed")},
 			want: lostDeleteWant{deleteErred, 1, "The widget did not finish deleting\nthe platform reports this widget as \"failed\" after the delete was accepted\n\nThe platform ended this delete without deleting it, and the widget stays in state. Next: run `terraform destroy` again, which asks the platform to delete it again.\n\nIf that fails the same way, the platform can't finish deleting it. Pass the details above to whoever runs the landscape. To stop managing the widget until then, without editing state by hand, delete its block from the configuration and add this one, replacing <address> with this resource's address, such as k0rdent_widget.example:\n\n    removed {\n      from = <address>\n      lifecycle {\n        destroy = false\n      }\n    }\n\nThen `terraform apply`. Terraform forgets the widget and leaves it on the platform, and the plan shows that before anything happens. This needs Terraform 1.7 or later.\n"}},
 		{name: "502,202 then failed", deletes: []scriptedDelete{answered(502), answered(202)}, final: []scriptedRead{readsIn("failed")},
@@ -841,7 +916,8 @@ func TestLostDeleteAdvice(t *testing.T) {
 }
 
 func runScriptedWidgetDestroy(t *testing.T, s *deleteScript, held bool) (deleteOutcome, string) {
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		s.recordRequest(req)
 		s.answerDelete(t, w)
 	}))
 	t.Cleanup(srv.Close)
@@ -858,7 +934,8 @@ func runScriptedWidgetDestroy(t *testing.T, s *deleteScript, held bool) (deleteO
 		identity.uid = heldDeleteUID
 	}
 	var diags diag.Diagnostics
-	result := k.destroy(context.Background(), quickWait, "", scriptedWidgetSend(t, srv.URL), s.readWidget, identity, &diags)
+	result := k.destroyTarget(context.Background(), quickWait, deleteRequest{send: scriptedWidgetSend(t, srv.URL)},
+		k.deleteTarget(identity, s.readWidget), &diags)
 	text := strings.ReplaceAll(diagText(diags), srv.URL, "http://x")
 	return outcomeOf(diags, result), text
 }

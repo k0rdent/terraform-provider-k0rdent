@@ -2,13 +2,15 @@ package provider
 
 import (
 	"context"
-	"encoding/json"
 	"testing"
 
 	"github.com/hashicorp/terraform-plugin-framework/attr"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/objectplanmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/planmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/types"
+	"github.com/hashicorp/terraform-plugin-go/tftypes"
+
+	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent/network"
 )
 
 var evpnTypes = map[string]attr.Type{
@@ -30,17 +32,7 @@ func evpnObject(t *testing.T, vlan, resolved, mtu attr.Value) types.Object {
 }
 
 func TestEVPNAutoKeepsConfiguredVLANOnConcreteReadback(t *testing.T) {
-	n := evpnNetwork(t, nil)
-	v, err := n.AsNetworkEVPN()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := json.Unmarshal([]byte(`{"vlan":{"id":"4001"}}`), &v); err != nil {
-		t.Fatal(err)
-	}
-	if err := n.FromNetworkEVPN(v); err != nil {
-		t.Fatal(err)
-	}
+	n := decodeInto[network.Network](t, `{"id":"n","type":"evpn","evpn":{"type":"l3vpn"},"vlan":{"id":"4001"}}`)
 	prior := networkModel{
 		Tags: types.MapNull(types.StringType),
 		EVPN: &networkEVPNModel{VlanID: types.StringValue("auto")},
@@ -51,6 +43,25 @@ func TestEVPNAutoKeepsConfiguredVLANOnConcreteReadback(t *testing.T) {
 	}
 	if got.EVPN == nil || got.EVPN.VlanID.ValueString() != "auto" || got.EVPN.VlanIDResolved.ValueString() != "4001" {
 		t.Errorf("EVPN readback = %+v, want configured auto and resolved 4001", got.EVPN)
+	}
+}
+
+func TestNetworkResumePlansTheUnresolvedVLAN(t *testing.T) {
+	t.Parallel()
+	r := &networkResource{}
+	cfg := pendingKinds()["network"].plan(t, r)
+	cfg[nameEVPNFabric] = nestedValue(t, r, nameEVPNFabric, map[string]tftypes.Value{
+		"service_type": str("l3vpn"), "vlan_id": str("auto"), "dhcp_enabled": tftypes.NewValue(tftypes.Bool, false),
+	})
+	run := newProtocolRun(t, "http://127.0.0.1", networkResourceSuffix, cfg, nil)
+	prior := withValues(t, run.config, map[string]tftypes.Value{nameState: str(creatingState)})
+	plan := run.plan(prior, nil)
+	var evpn map[string]tftypes.Value
+	if err := recoveryValue(t, plan.state, nameEVPNFabric).As(&evpn); err != nil {
+		t.Fatal(err)
+	}
+	if got := evpn["vlan_id_resolved"]; got.IsKnown() {
+		t.Errorf("planned resolved VLAN = %s, want unknown", got)
 	}
 }
 

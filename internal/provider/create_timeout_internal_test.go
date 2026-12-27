@@ -85,10 +85,10 @@ func TestACreateRunsUnderItsOperationTimeout(t *testing.T) {
 			if err != nil {
 				t.Fatalf("new test client: %v", err)
 			}
-			r := &clusterResource{meta: &Meta{
+			r := withMeta(&clusterResource{}, &Meta{
 				Client: client, Region: "test", Project: "test",
 				Wait: waitConfig{Timeout: operationTimeout, Long: tc.long, Interval: time.Microsecond},
-			}}
+			})
 
 			values := clusterValues(verRef(1), "", 2, "")
 			if tc.create != "" {

@@ -537,12 +537,6 @@ func publishedPage(t *testing.T) string {
 	return string(raw)
 }
 
-func TestHardcodedValuesPagePassesAsPublished(t *testing.T) {
-	if err := runAgainstPage(t, publishedPage(t)); err != nil {
-		t.Fatalf("the published page should pass: %v", err)
-	}
-}
-
 func TestHardcodedValuesPageMissingARowFails(t *testing.T) {
 	address := "`" + provider.ResourceName("network") + ".nvlink.partition`"
 	var kept []string

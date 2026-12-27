@@ -156,7 +156,7 @@ func (d *webhookDeliveriesDataSource) Schema(_ context.Context, _ datasource.Sch
 			},
 		},
 	}
-	documentDataSourceSchema(&resp.Schema)
+	documentDataSourceSchema(&resp.Schema, &resp.Diagnostics)
 }
 
 func (d *webhookDeliveriesDataSource) Configure(_ context.Context, req datasource.ConfigureRequest, resp *datasource.ConfigureResponse) {
@@ -170,7 +170,7 @@ func (d *webhookDeliveriesDataSource) Read(ctx context.Context, req datasource.R
 		return
 	}
 	id := data.SubscriptionID.ValueString()
-	_, found, diags := findWebhookSubscription(ctx, d.meta, id)
+	subscription, found, diags := findWebhookSubscription(ctx, d.meta, id)
 	resp.Diagnostics.Append(diags...)
 	if resp.Diagnostics.HasError() {
 		return
@@ -180,16 +180,11 @@ func (d *webhookDeliveriesDataSource) Read(ctx context.Context, req datasource.R
 			fmt.Sprintf("The subscriptions this credential's organization has don't include %q.", id))
 		return
 	}
-	subscription, err := uuid.Parse(id)
-	if err != nil {
-		resp.Diagnostics.AddAttributeError(path.Root("subscription_id"), "Not a subscription id", err.Error())
-		return
-	}
 	want := webhookDeliveriesDefault
 	if !data.Limit.IsNull() {
 		want = int(data.Limit.ValueInt64())
 	}
-	rows, ok := d.newest(ctx, subscription, want, &resp.Diagnostics)
+	rows, ok := d.newest(ctx, *subscription.Id, want, &resp.Diagnostics)
 	if !ok {
 		return
 	}

@@ -128,7 +128,7 @@ provider "helm" {
 
 - `client_certificate` (String) The current context's client certificate, PEM-encoded, for the `client_certificate` of the kubernetes and helm providers. Null unless the kubeconfig authenticates with a client certificate. The platform's kubeconfig carries a token instead. Null with `relay`, which presents the certificate itself.
 - `client_key` (String, Sensitive) The private key of `client_certificate`, PEM-encoded, for the `client_key` of the kubernetes and helm providers. Null whenever `client_certificate` is. **Sensitive:** Terraform hides it in output, and an ephemeral resource's values are never written to plan or state.
-- `cluster_ca_certificate` (String) The cluster's CA certificate, PEM-encoded and ready for the `cluster_ca_certificate` of the kubernetes and helm providers, with no `base64decode`. Null when the kubeconfig carries no CA, and then those providers trust the system roots. Null too whenever `host` is. With `relay`, the certificate authority made for the relay.
+- `cluster_ca_certificate` (String) The cluster's CA certificate, PEM-encoded and ready for the `cluster_ca_certificate` of the kubernetes and helm providers, with no `base64decode`. Only PEM CERTIFICATE blocks that parse as X.509 are kept. A nonempty bundle without one is an error. Null when the kubeconfig carries no CA, and then those providers trust the system roots. Null too whenever `host` is. With `relay`, the certificate authority made for the relay.
 - `host` (String) The API server URL of the kubeconfig's current context, for the `host` of the kubernetes and helm providers. Null whenever there's no credential to go with it. When the value is null, those providers fall back to `KUBE_HOST` and other `KUBE_*` variables. Require a non-null value in a postcondition to prevent a connection to another cluster. With `relay`, the relay's `https://127.0.0.1:<port>`, which works only on this machine.
 - `raw` (String, Sensitive) The kubeconfig YAML. With `relay`, a kubeconfig for the relay. It keeps the platform's cluster, context and user names, for `kubectl` and `helm` in `local-exec`. **Sensitive:** Terraform hides it in output, and an ephemeral resource's values are never written to plan or state.
 - `token` (String, Sensitive) The bearer token of the current context's user, for the `token` of the kubernetes and helm providers. This is the credential the platform mints, so it carries the same short lifetime. With `relay`, the relay's secret instead, which works until the run ends. Null when the user carries none. **Sensitive:** Terraform hides it in output, and an ephemeral resource's values are never written to plan or state.
@@ -150,7 +150,7 @@ Each default is the provider's `operation_timeout`, which is `2h` unless the pro
 
 ```terraform
 ephemeral "k0rdent_cluster_kubeconfig" "example" {
-  # ...
+  cluster_id = "training-01"
 
   timeouts {
     open = "45m"

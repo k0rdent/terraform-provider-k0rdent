@@ -1,18 +1,98 @@
 package acceptance
 
 import (
+	"bytes"
 	"crypto/rand"
 	"crypto/subtle"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
+
+	"github.com/hashicorp/terraform-plugin-go/tfprotov6"
+
+	"github.com/k0rdent/terraform-provider-k0rdent/internal/testmatrix"
 )
+
+func TestPipelineTokenChecksPrivateData(t *testing.T) {
+	const token = "synthetic-create-token-21"
+	private, err := json.Marshal(map[string][]byte{"cluster_create": []byte(`{"token":"` + token + `"}`)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	encoded := base64.StdEncoding.EncodeToString(private)
+	found, err := pipelineStatePrivateToken(encoded, token)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !found {
+		t.Error("base64 provider-private state token wasn't detected")
+	}
+	response := &tfprotov6.PlanResourceChangeResponse{PlannedPrivate: private}
+	if plannedErr := testmatrix.PlannedPrivateToken(response, token); plannedErr == nil {
+		t.Error("planned provider-private token wasn't rejected before apply")
+	} else if bytes.Contains([]byte(plannedErr.Error()), []byte(token)) {
+		t.Errorf("planned-private finding repeated the token: %v", err)
+	}
+	if os.Getenv("K0RDENT_TEST_PIPELINE_PRIVATE_STATE_FIXTURE") == "1" {
+		dir := t.TempDir()
+		stub := filepath.Join(dir, "terraform")
+		if writeErr := os.WriteFile(stub, []byte("#!/bin/sh\nprintf '%s\\n' \"$PIPELINE_STATE_FIXTURE\"\n"), 0o700); writeErr != nil {
+			t.Fatal(err)
+		}
+		state := fmt.Sprintf(`{"version":4,"resources":[{"mode":"managed","type":"k0rdent_kubernetes_cluster","name":"test","instances":[{"index_key":"fixture","status":"ready","attributes":{"uid":"fixture","state":"active"},"private":%q}]}]}`, base64.StdEncoding.EncodeToString(private))
+		t.Setenv("PIPELINE_STATE_FIXTURE", state)
+		p := &pipelineRun{cliRun: &cliRun{t: t, terraform: stub, dir: dir}, token: token}
+		p.state()
+		return
+	}
+
+	t.Parallel()
+	cmd := exec.Command(os.Args[0], "-test.run=^TestPipelineTokenChecksPrivateData$")
+	cmd.Env = append(quietEnviron(), "TF_ACC=", "K0RDENT_TEST_PIPELINE_PRIVATE_STATE_FIXTURE=1")
+	out, err := cmd.CombinedOutput()
+	if err == nil {
+		t.Fatal("the state reader accepted a synthetic provider-private token")
+	}
+	if !bytes.Contains(out, []byte("provider-private state")) {
+		t.Fatalf("the state reader failed for the wrong reason: %v\n%s", err, out)
+	}
+}
+
+func pipelineStatePrivateToken(encoded, token string) (bool, error) {
+	raw, err := base64.StdEncoding.DecodeString(encoded)
+	if err != nil {
+		return false, fmt.Errorf("decoding provider-private state: %w", err)
+	}
+	return pipelinePrivateToken(raw, token)
+}
+
+func pipelinePrivateToken(raw []byte, token string) (bool, error) {
+	if token == "" || len(raw) == 0 {
+		return false, nil
+	}
+	var private map[string][]byte
+	if err := json.Unmarshal(raw, &private); err != nil {
+		return false, fmt.Errorf("decoding provider-private values: %w", err)
+	}
+	for _, value := range private {
+		if bytes.Contains(value, []byte(token)) {
+			return true, nil
+		}
+	}
+	return false, nil
+}
 
 type pipelineStateBackend struct {
 	server   *httptest.Server
@@ -162,19 +242,56 @@ func (p *pipelineRun) savedBackendState() string {
 	return body
 }
 
-func (b *pipelineStateBackend) methodCounts(path string) map[string]int {
+func (b *pipelineStateBackend) methodLog(path string) []string {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	counts := map[string]int{}
-	for _, method := range b.methods[path] {
-		counts[method]++
+	return slices.Clone(b.methods[path])
+}
+
+// The CLI may read before taking the lock. Require a read inside it too.
+func lockedStateAccess(methods []string) bool {
+	var locked, read bool
+	for _, method := range methods {
+		switch method {
+		case "LOCK":
+			if locked {
+				return false
+			}
+			locked, read = true, false
+		case "UNLOCK":
+			if !locked || !read {
+				return false
+			}
+			locked = false
+		case http.MethodGet:
+			read = read || locked
+		case http.MethodPost, http.MethodDelete:
+			if !locked {
+				return false
+			}
+		}
 	}
-	return counts
+	return read && !locked
+}
+
+func TestPipelineLockedStateAccess(t *testing.T) {
+	t.Parallel()
+	for methods, want := range map[string]bool{
+		"GET LOCK GET POST UNLOCK": true,
+		"LOCK GET UNLOCK":          true,
+		"GET LOCK UNLOCK":          false,
+		"LOCK GET":                 false,
+		"LOCK GET UNLOCK POST":     false,
+		"UNLOCK GET LOCK":          false,
+	} {
+		if got := lockedStateAccess(strings.Fields(methods)); got != want {
+			t.Errorf("%s: locked = %t, want %t", methods, got, want)
+		}
+	}
 }
 
 func TestPipelineStateBackendRejectsUnsafeRequests(t *testing.T) {
 	t.Parallel()
-	b := newPipelineStateBackend(t)
 	for _, tc := range []struct {
 		name     string
 		password string
@@ -190,6 +307,7 @@ func TestPipelineStateBackendRejectsUnsafeRequests(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
+			b := newPipelineStateBackend(t)
 			req, err := http.NewRequest(http.MethodGet, b.server.URL+"/state", nil)
 			if err != nil {
 				t.Fatal(err)
@@ -262,4 +380,12 @@ func (b *pipelineStateBackend) requestPath(t *testing.T, method, path, body, pas
 		t.Fatal(err)
 	}
 	return resp.StatusCode, string(raw)
+}
+
+func (b *pipelineStateBackend) methodCounts(path string) map[string]int {
+	counts := map[string]int{}
+	for _, method := range b.methodLog(path) {
+		counts[method]++
+	}
+	return counts
 }

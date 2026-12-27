@@ -20,16 +20,17 @@ import (
 // cluster read. The kubeconfig is withheld for `withheld` reads, as the
 // platform does while it issues one after the cluster becomes active.
 type kubeconfigPlatform struct {
-	withheld     int
-	clusterState string // "" answers 404 for the cluster
-	kubeStatus   int    // when non-zero, every kubeconfig read answers this
-	clusterHangs bool   // the cluster read answers only once the caller gives up
-	noState      bool   // the cluster read omits `state`
-	issueFailed  bool   // the list reports a `failed` issuance
-	gateway404   bool   // the kubeconfig read is a gateway 404: no route
-	plain404     bool   // the kubeconfig read is a text/plain 404 from a router
-	bodyHangs    bool   // the kubeconfig body stalls until the caller gives up
-	secondPage   bool   // the list's first page is empty and points at a second
+	withheld       int
+	metadataStatus int
+	clusterState   string // "" answers 404 for the cluster
+	kubeStatus     int    // when non-zero, every kubeconfig read answers this
+	clusterHangs   bool   // the cluster read answers only once the caller gives up
+	noState        bool   // the cluster read omits `state`
+	issueFailed    bool   // the list reports a `failed` issuance
+	gateway404     bool   // the kubeconfig read is a gateway 404: no route
+	plain404       bool   // the kubeconfig read is a text/plain 404 from a router
+	bodyHangs      bool   // the kubeconfig body stalls until the caller gives up
+	secondPage     bool   // the list's first page is empty and points at a second
 
 	contentType      string
 	body             string // the kubeconfig served, when not testKubeconfig
@@ -40,9 +41,10 @@ type kubeconfigPlatform struct {
 	// window is the provisional failure window, a minute when zero.
 	window time.Duration
 
-	kubeReads    atomic.Int32
-	listReads    atomic.Int32
-	clusterReads atomic.Int32
+	kubeReads        atomic.Int32
+	listReads        atomic.Int32
+	metadataRequests atomic.Int32
+	clusterReads     atomic.Int32
 }
 
 const testKubeconfig = "apiVersion: v1\nkind: Config\nusers:\n- user:\n    token: not-a-real-token\n"
@@ -94,6 +96,11 @@ func (p *kubeconfigPlatform) serve(t *testing.T) *httptest.Server {
 				}
 			}
 		case strings.HasSuffix(path, "/kubeconfigs"):
+			p.metadataRequests.Add(1)
+			if p.metadataStatus != 0 {
+				writeTestError(t, w, p.metadataStatus, "metadata request failed")
+				return
+			}
 			if p.secondPage && r.URL.Query().Get("pageToken") == "" {
 				writeTestJSON(t, w, http.StatusOK, map[string]any{"kubeconfigs": []any{}, "nextPageToken": "p2", "total": 1})
 				return
@@ -456,24 +463,14 @@ func TestTheMetadataGivesUpOnAnActiveClusterAfterTheWindow(t *testing.T) {
 	}
 }
 
-// A `failed` entry does not end the wait, because the list also keeps earlier
-// attempts and hides a pending one. It does explain the failure.
-func TestAFailedIssuanceIsReportedWithItsReason(t *testing.T) {
+func TestKubeconfigMetadataPreservesFailureReasons(t *testing.T) {
 	t.Parallel()
-	p := &kubeconfigPlatform{withheld: 1 << 30, clusterState: "active", issueFailed: true, window: 50 * time.Millisecond}
-	_, diags := openTestKubeconfig(t, p, time.Hour)
-	if got := detailOf(diags); !strings.Contains(got, "the identity service refused the descriptor") {
-		t.Fatalf("diagnostic does not carry the failure reason:\n%s", got)
-	}
-}
-
-// The reason is read from every page, not the first.
-func TestAFailedIssuanceOnALaterPageIsReportedWithItsReason(t *testing.T) {
-	t.Parallel()
-	p := &kubeconfigPlatform{withheld: 1 << 30, clusterState: "active", issueFailed: true, secondPage: true, window: 50 * time.Millisecond}
-	_, diags := openTestKubeconfig(t, p, time.Hour)
-	if got := detailOf(diags); !strings.Contains(got, "the identity service refused the descriptor") {
-		t.Fatalf("diagnostic does not carry the failure reason:\n%s", got)
+	for _, second := range []bool{false, true} {
+		p := &kubeconfigPlatform{clusterState: "active", issueFailed: true, secondPage: second}
+		items, diags := listKubeconfigs(t.Context(), p.meta(t, time.Minute), clusterTarget{region: "test", project: "test"}, "c1")
+		if diags.HasError() || len(items) != 1 || items[0].FailureReason == nil || *items[0].FailureReason != "the identity service refused the descriptor" {
+			t.Fatalf("second page %t: missing failure reason in metadata: %s", second, detailOf(diags))
+		}
 	}
 }
 
@@ -544,5 +541,54 @@ func TestTheTimeoutAdviceFitsTheSurface(t *testing.T) {
 	got = detailOf(diags)
 	if !strings.Contains(got, "`operation_timeout`") || strings.Contains(got, "`timeouts") {
 		t.Errorf("data source advice is wrong:\n%s", got)
+	}
+}
+
+func TestKubeconfigDownloadNeedsNoMetadata(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name     string
+		withheld int
+	}{
+		{"ready", 0}, {"after two retries", 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := &kubeconfigPlatform{withheld: tc.withheld, clusterState: "active", issueFailed: true, secondPage: true}
+			got, diags := openTestKubeconfig(t, p, time.Minute)
+			if n := p.metadataRequests.Load(); n != 0 {
+				t.Errorf("download sent %d requests to the retired metadata endpoint", n)
+			}
+			if diags.HasError() || got != testKubeconfig || int(p.kubeReads.Load()) != tc.withheld+1 {
+				t.Fatalf("unexpected download after %d attempts: %s", p.kubeReads.Load(), detailOf(diags))
+			}
+		})
+	}
+}
+
+func TestUnavailableKubeconfigNeedsNoMetadata(t *testing.T) {
+	t.Parallel()
+	p := &kubeconfigPlatform{withheld: 1 << 30, clusterState: "active", issueFailed: true, secondPage: true, window: 100 * time.Millisecond}
+	_, diags := openTestKubeconfig(t, p, time.Minute)
+	if n := p.metadataRequests.Load(); n != 0 {
+		t.Errorf("download sent %d requests to the retired metadata endpoint", n)
+	}
+	if !diags.HasError() || !strings.Contains(detailOf(diags), "has not issued it a kubeconfig") || p.kubeReads.Load() < 1 {
+		t.Fatalf("expected an issuance error after a download attempt, got %s", detailOf(diags))
+	}
+}
+
+func TestKubeconfigMetadataMigrationAdvice(t *testing.T) {
+	t.Parallel()
+	for _, status := range []int{http.StatusNotFound, http.StatusGone, http.StatusForbidden} {
+		p := &kubeconfigPlatform{metadataStatus: status}
+		diags := readTestKubeconfigs(t, p)
+		if !diags.HasError() || !strings.Contains(detailOf(diags), "req-123") || p.kubeReads.Load() != 0 || p.metadataRequests.Load() != 1 {
+			t.Fatalf("status %d: expected a single failed metadata request, got %s", status, detailOf(diags))
+		}
+		for _, want := range []string{"ephemeral resource", "raw", "cluster state", "issued_for"} {
+			if strings.Contains(detailOf(diags), want) != (status != http.StatusForbidden) {
+				t.Errorf("status %d: unexpected migration advice for %q in %s", status, want, detailOf(diags))
+			}
+		}
 	}
 }

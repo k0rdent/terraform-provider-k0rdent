@@ -7,7 +7,6 @@ import (
 
 	"github.com/hashicorp/terraform-plugin-framework/diag"
 	"github.com/hashicorp/terraform-plugin-framework/path"
-	"github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema"
 	"github.com/hashicorp/terraform-plugin-framework/schema/validator"
 	"github.com/hashicorp/terraform-plugin-framework/tfsdk"
@@ -39,140 +38,19 @@ func projectAttribute() schema.StringAttribute {
 	}
 }
 
-type scopeOutcome struct {
-	Value   types.String
-	Write   bool
-	Replace bool
-}
-
-func resolveScopeValue(config, state types.String, deflt string, planIsNull, stateIsNull bool) scopeOutcome {
-	if planIsNull || config.IsUnknown() {
-		return scopeOutcome{}
-	}
-
-	resolved := config
-	if config.IsNull() && deflt == "" {
-		return scopeOutcome{}
-	}
-	if config.IsNull() {
-		resolved = types.StringValue(deflt)
-	}
-
-	out := scopeOutcome{Value: resolved, Write: true}
-
-	if stateIsNull || state.IsNull() || state.IsUnknown() {
-		return out
-	}
-
-	out.Replace = !resolved.Equal(state)
-	return out
-}
-
-func setImportedScope(ctx context.Context, meta *Meta, region, project string, state *tfsdk.State, diags *diag.Diagnostics) {
-	if meta != nil {
-		region = cmp.Or(region, meta.Region)
-		project = cmp.Or(project, meta.Project)
-	}
-	if region != "" {
-		diags.Append(state.SetAttribute(ctx, path.Root(nameRegion), region)...)
-	}
-	if project != "" {
-		diags.Append(state.SetAttribute(ctx, path.Root(nameProject), project)...)
-	}
-}
-
-// Before the wait: a tainted row without its scope refreshes elsewhere and is dropped.
-func setCreatedScope(ctx context.Context, target clusterTarget, state *tfsdk.State, diags *diag.Diagnostics) {
-	diags.Append(state.SetAttribute(ctx, path.Root(nameRegion), target.region)...)
-	diags.Append(state.SetAttribute(ctx, path.Root(nameProject), target.project)...)
-}
-
-func warnScopeMoves(diags *diag.Diagnostics, attr, stored, resolved string) {
-	diags.AddWarning(
-		"Repeat the scope in the resource block",
-		fmt.Sprintf("This resource is in %s %q, but its configuration doesn't set %s, so the "+
-			"provider block's %q applies and the plan destroys and recreates it there. "+
-			"To keep it where it is, add to its configuration:\n\n    %s = %q",
-			attr, stored, attr, resolved, attr, stored),
-	)
-}
-
-func modifyScopePlan(ctx context.Context, meta *Meta, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse) {
-	if req.Plan.Raw.IsNull() || meta == nil {
-		return
-	}
-
-	for _, attr := range []struct {
-		name  string
-		deflt string
-	}{
-		{nameRegion, meta.Region},
-		{nameProject, meta.Project},
-	} {
-		p := path.Root(attr.name)
-		field, ok := plannedScopeField(ctx, req, p, attr.deflt, &resp.Diagnostics)
-		if !ok {
-			return
-		}
-		if !field.outcome.Write {
-			continue
-		}
-		resp.Diagnostics.Append(resp.Plan.SetAttribute(ctx, p, field.outcome.Value)...)
-		if resp.Diagnostics.HasError() {
-			return
-		}
-		if !field.outcome.Replace {
-			continue
-		}
-		resp.RequiresReplace = append(resp.RequiresReplace, p)
-		if field.usesDefault {
-			warnScopeMoves(&resp.Diagnostics, attr.name, field.prior.ValueString(), field.outcome.Value.ValueString())
-		}
-	}
-	if req.State.Raw.IsNull() || len(resp.RequiresReplace) > 0 {
-		checkPlannedScope(ctx, meta, resp.Plan, &resp.Diagnostics)
-	}
-}
-
-type scopePlanField struct {
-	outcome     scopeOutcome
-	prior       types.String
-	usesDefault bool
-}
-
-func plannedScopeField(ctx context.Context, req resource.ModifyPlanRequest, p path.Path, fallback string, diags *diag.Diagnostics) (scopePlanField, bool) {
-	var config, state types.String
-	if req.Config.GetAttribute(ctx, p, &config).HasError() {
-		return scopePlanField{}, true
-	}
-	noState := req.State.Raw.IsNull()
-	if !noState {
-		diags.Append(req.State.GetAttribute(ctx, p, &state)...)
-		if diags.HasError() {
-			return scopePlanField{}, false
-		}
-	}
-	return scopePlanField{
-		outcome:     resolveScopeValue(config, state, fallback, false, noState),
-		prior:       state,
-		usesDefault: config.IsNull(),
-	}, true
-}
-
-func checkPlannedScope(ctx context.Context, meta *Meta, plan tfsdk.Plan, diags *diag.Diagnostics) {
-	var region, project types.String
-	if plan.GetAttribute(ctx, path.Root(nameRegion), &region).HasError() ||
-		plan.GetAttribute(ctx, path.Root(nameProject), &project).HasError() {
-		return
-	}
-	if !region.IsUnknown() && !project.IsUnknown() {
-		checkRegionMatchesProject(ctx, meta, region.ValueString(), project.ValueString(), diags)
-	}
-}
-
 type clusterTarget struct {
 	region  k0rdent.RegionPathParam
 	project k0rdent.ProjectPathParam
+}
+
+func scopedImportID(target clusterTarget) func(string) string {
+	return func(id string) string { return target.region + "/" + target.project + "/" + id }
+}
+
+func nestedScopedImportID(target clusterTarget, parent string) func(string) string {
+	return func(id string) string {
+		return target.region + "/" + target.project + "/" + parent + "/" + id
+	}
 }
 
 func resolveScope(meta *Meta, region, project types.String, diags *diag.Diagnostics) (clusterTarget, bool) {
@@ -265,4 +143,23 @@ func remoteVPCURI(target clusterTarget, remote string) string {
 func remoteVPCTarget(local clusterTarget, remote string) (clusterTarget, string, bool) {
 	ref, ok := vpcref.ResolveReference(local.region, local.project, remote)
 	return clusterTarget{region: ref.Region, project: ref.Project}, ref.ID, ok
+}
+
+func setImportedScope(ctx context.Context, meta *Meta, region, project string, state *tfsdk.State, diags *diag.Diagnostics) {
+	if meta != nil {
+		region = cmp.Or(region, meta.Region)
+		project = cmp.Or(project, meta.Project)
+	}
+	if region != "" {
+		diags.Append(state.SetAttribute(ctx, path.Root(nameRegion), region)...)
+	}
+	if project != "" {
+		diags.Append(state.SetAttribute(ctx, path.Root(nameProject), project)...)
+	}
+}
+
+// Before the wait: a tainted row without its scope refreshes elsewhere and is dropped.
+func setCreatedScope(ctx context.Context, target clusterTarget, state *tfsdk.State, diags *diag.Diagnostics) {
+	diags.Append(state.SetAttribute(ctx, path.Root(nameRegion), target.region)...)
+	diags.Append(state.SetAttribute(ctx, path.Root(nameProject), target.project)...)
 }

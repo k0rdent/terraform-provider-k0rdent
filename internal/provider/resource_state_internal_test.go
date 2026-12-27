@@ -9,6 +9,7 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/types"
 
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent"
+	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent/cluster/template"
 )
 
 func ptr[T any](v T) *T { return &v }
@@ -20,7 +21,11 @@ const (
 
 func testClusterPriorState() clusterModel {
 	pool, _ := types.MapValueFrom(context.Background(), clusterNodePoolObjectType(),
-		map[string]clusterNodePoolModel{"gpu-workers": {NodeCount: types.Int64Value(2)}})
+		map[string]clusterNodePoolModel{"gpu-workers": {
+			NodeCount: types.Int64Value(2),
+			Labels:    types.MapNull(types.StringType),
+			Taints:    types.ListNull(nodeTaintObjectType()),
+		}})
 	return clusterModel{
 		ID:          types.StringValue("tf-demo"),
 		ClusterType: types.StringValue(testHeadRef),
@@ -215,6 +220,110 @@ func TestClusterStateFromWarnsWhenARequiredClusterTypeIsMissing(t *testing.T) {
 	}
 }
 
+func TestClusterStateFromReadsPoolLabelsAndTaints(t *testing.T) {
+	got, diags := clusterStateFrom(context.Background(), decodeInto[k0rdent.Cluster](t, `{
+		"id":"tf-demo","nodePools":[{
+			"id":"gpu-workers","nodeCount":3,
+			"labels":{"accelerator":"gpu","node.kubernetes.io/gpu":"true"},
+			"taints":[
+				{"key":"gpu","value":"reserved","effect":"NoSchedule"},
+				{"key":"accelerator","effect":"NoExecute"}
+			]
+		}]
+	}`), testClusterPriorState(), defaultTags{})
+	if diags.HasError() {
+		t.Fatal(diags)
+	}
+	pool, ok := got.NodePool.Elements()["gpu-workers"].(types.Object)
+	if !ok {
+		t.Fatal("gpu-workers is not an object")
+	}
+	labels, ok := pool.Attributes()["labels"].(types.Map)
+	if !ok || labels.IsNull() {
+		t.Fatalf("labels = %v, want both API labels", pool.Attributes()["labels"])
+	}
+	accelerator, acceleratorOK := labels.Elements()["accelerator"].(types.String)
+	role, roleOK := labels.Elements()["node.kubernetes.io/gpu"].(types.String)
+	if !acceleratorOK || !roleOK || accelerator.ValueString() != "gpu" || role.ValueString() != "true" {
+		t.Errorf("labels = %v, want both API labels", labels)
+	}
+	taints, ok := pool.Attributes()["taints"].(types.List)
+	if !ok || taints.IsNull() {
+		t.Fatalf("taints = %v, want the API list", pool.Attributes()["taints"])
+	}
+	var entries []struct {
+		Key    types.String `tfsdk:"key"`
+		Value  types.String `tfsdk:"value"`
+		Effect types.String `tfsdk:"effect"`
+	}
+	if diags := taints.ElementsAs(context.Background(), &entries, false); diags.HasError() {
+		t.Fatal(diags)
+	}
+	if len(entries) != 2 || entries[0].Key.ValueString() != "gpu" || entries[0].Value.ValueString() != "reserved" ||
+		entries[0].Effect.ValueString() != "NoSchedule" || entries[1].Key.ValueString() != "accelerator" ||
+		!entries[1].Value.IsNull() || entries[1].Effect.ValueString() != "NoExecute" {
+		t.Errorf("taints = %+v, want both entries and a null omitted value", entries)
+	}
+}
+
+func TestClusterStateFromReadsEmptyPoolMetadataAsNull(t *testing.T) {
+	for name, body := range map[string]string{
+		"absent": `{"id":"tf-demo","nodePools":[{"id":"gpu-workers","nodeCount":2}]}`,
+		"empty":  `{"id":"tf-demo","nodePools":[{"id":"gpu-workers","nodeCount":2,"labels":{},"taints":[]}]}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			got, diags := clusterStateFrom(context.Background(), decodeInto[k0rdent.Cluster](t, body),
+				testClusterPriorState(), defaultTags{})
+			if diags.HasError() {
+				t.Fatal(diags)
+			}
+			pool, ok := got.NodePool.Elements()["gpu-workers"].(types.Object)
+			if !ok {
+				t.Fatal("gpu-workers is not an object")
+			}
+			labels, labelsOK := pool.Attributes()["labels"].(types.Map)
+			taints, taintsOK := pool.Attributes()["taints"].(types.List)
+			if !labelsOK || !labels.IsNull() || !taintsOK || !taints.IsNull() {
+				t.Errorf("labels = %v, taints = %v, want both null", pool.Attributes()["labels"], pool.Attributes()["taints"])
+			}
+		})
+	}
+}
+
+func TestClusterTypeStateReadsPoolLabelsAndTaints(t *testing.T) {
+	data := clusterTypeDetailsFrom(decodeInto[template.ClusterType](t, `{
+		"id":"gpu","displayName":"GPU","status":"available","nodePools":[{
+			"id":"workers","role":"worker","machineType":"mt","networkAttachment":{},
+			"labels":{"accelerator":"gpu"},
+			"taints":[{"key":"gpu","value":"reserved","effect":"NoSchedule"},{"key":"accelerator","effect":"NoExecute"}]
+		}]
+	}`))
+	pool := data.NodePools[0]
+	if pool.Labels["accelerator"] != "gpu" {
+		t.Errorf("labels = %v, want the API labels", pool.Labels)
+	}
+	if len(pool.Taints) != 2 || pool.Taints[0].Key.ValueString() != "gpu" ||
+		pool.Taints[0].Value.ValueString() != "reserved" || pool.Taints[0].Effect.ValueString() != "NoSchedule" ||
+		pool.Taints[1].Key.ValueString() != "accelerator" || !pool.Taints[1].Value.IsNull() ||
+		pool.Taints[1].Effect.ValueString() != "NoExecute" {
+		t.Errorf("taints = %+v, want both entries and a null omitted value", pool.Taints)
+	}
+}
+
+func TestClusterTypeStateReadsEmptyPoolMetadataAsNull(t *testing.T) {
+	for name, body := range map[string]string{
+		"absent": `{"id":"gpu","displayName":"GPU","status":"available","nodePools":[{"id":"workers","role":"worker","machineType":"mt","networkAttachment":{}}]}`,
+		"empty":  `{"id":"gpu","displayName":"GPU","status":"available","nodePools":[{"id":"workers","role":"worker","machineType":"mt","networkAttachment":{},"labels":{},"taints":[]}]}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			data := clusterTypeDetailsFrom(decodeInto[template.ClusterType](t, body))
+			if data.NodePools[0].Labels != nil || data.NodePools[0].Taints != nil {
+				t.Errorf("labels = %v, taints = %v, want both null", data.NodePools[0].Labels, data.NodePools[0].Taints)
+			}
+		})
+	}
+}
+
 // The pools array is optional in the response. Reading its absence as "no
 // pools" would plan to destroy every one of them.
 func TestInstanceGroupStateFromKeepsPoolsThePlatformOmitted(t *testing.T) {
@@ -235,23 +344,57 @@ func TestInstanceGroupStateFromKeepsPoolsThePlatformOmitted(t *testing.T) {
 	}
 }
 
-// `desiredCount` is the requested size under its response name. The live
-// counts beside it must not reach the resource, or every refresh drifts.
-func TestInstanceGroupStateFromReadsTheDesiredCount(t *testing.T) {
+func TestInstanceGroupStateUsesLiveCountsWhenSettled(t *testing.T) {
 	t.Parallel()
 
 	ready, notReady := int32(2), int32(1)
-	pools := []k0rdent.NodePool{{NodePool: "gpu-workers", DesiredCount: 4, ReadyCount: &ready, NotReadyCount: &notReady}}
+	for _, tc := range []struct {
+		name     string
+		state    k0rdent.InstanceGroupState
+		notReady *int32
+		want     int64
+	}{
+		{"settled", k0rdent.InstanceGroupStateActive, &notReady, 3},
+		{"updating", k0rdent.InstanceGroupStateUpdating, &notReady, 4},
+		{"live counts incomplete", k0rdent.InstanceGroupStateActive, nil, 4},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			pools := []k0rdent.NodePool{{NodePool: "gpu-workers", DesiredCount: 4, ReadyCount: &ready, NotReadyCount: tc.notReady}}
+			got, diags := instanceGroupStateFrom(t.Context(),
+				k0rdent.InstanceGroup{Id: "hosts", ClusterType: testPinnedRef, State: &tc.state, NodePools: &pools},
+				instanceGroupModel{ClusterType: types.StringValue(testHeadRef)})
+			if diags.HasError() {
+				t.Fatal(diags.Errors())
+			}
+			var read map[string]instanceGroupPoolModel
+			if d := got.NodePool.ElementsAs(t.Context(), &read, false); d.HasError() {
+				t.Fatal(d.Errors())
+			}
+			if n := read["gpu-workers"].Size.ValueInt64(); n != tc.want {
+				t.Errorf("size = %d, want %d", n, tc.want)
+			}
+		})
+	}
+}
+
+func TestGroupReadAfterFailedScale(t *testing.T) {
+	t.Parallel()
+
+	active := k0rdent.InstanceGroupStateActive
+	reason := k0rdent.StateReasonINSUFFICIENTCAPACITY
+	ready, notReady := int32(2), int32(0)
+	pools := []k0rdent.NodePool{{NodePool: "gpu-workers", DesiredCount: 3, ReadyCount: &ready, NotReadyCount: &notReady}}
 	got, diags := instanceGroupStateFrom(context.Background(),
-		k0rdent.InstanceGroup{Id: "hosts", ClusterType: testPinnedRef, NodePools: &pools},
+		k0rdent.InstanceGroup{Id: "hosts", ClusterType: testPinnedRef, State: &active, StateReason: &reason, NodePools: &pools},
 		instanceGroupModel{ClusterType: types.StringValue(testHeadRef)})
 	if diags.HasError() {
 		t.Fatal(diags.Errors())
 	}
 	var read map[string]instanceGroupPoolModel
 	got.NodePool.ElementsAs(context.Background(), &read, false)
-	if n := read["gpu-workers"].Size.ValueInt64(); n != 4 {
-		t.Errorf("size = %d, want the desired 4, not a live count", n)
+	if n := read["gpu-workers"].Size.ValueInt64(); n != 2 {
+		t.Errorf("size = %d, want the 2 hosts held after the refused scale to 3", n)
 	}
 }
 
@@ -555,5 +698,12 @@ func TestInstanceGroupStateFromAdoptsTheSSHEchoOnImport(t *testing.T) {
 	}
 	if n := len(got.SSHAccess.Elements()); n != 2 {
 		t.Errorf("ssh_access has %d users, want the 2 echoed", n)
+	}
+}
+
+func TestMissingCatalogSettingsAreNull(t *testing.T) {
+	data := clusterTypeDetailsFrom(decodeInto[template.ClusterType](t, `{"k8s":{"k0sVersion":"v1.35.1"}}`))
+	if !data.ControlPlaneType.IsNull() || !data.K0sNetworkProvider.IsNull() || !data.NetworkOperatorProfile.IsNull() {
+		t.Errorf("missing settings returned %s, %s, %s", data.ControlPlaneType, data.K0sNetworkProvider, data.NetworkOperatorProfile)
 	}
 }

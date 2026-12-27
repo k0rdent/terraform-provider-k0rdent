@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"reflect"
@@ -23,6 +24,7 @@ import (
 	"github.com/hashicorp/terraform-plugin-go/tftypes"
 
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent"
+	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent/behavior"
 )
 
 // hostile carries what a terminal acts on rather than prints: a bare ESC, an
@@ -123,9 +125,9 @@ func TestPoolAndFingerprintReadErrorsAreEscaped(t *testing.T) {
 			}
 			return value
 		}
-		r := &instanceGroupResource{meta: &Meta{Client: client}}
-		_, diags := r.scaleUp(context.Background(), clusterTarget{region: "test", project: "test"}, "g1",
-			instanceGroupModel{NodePool: pools("workers", "added")}, instanceGroupModel{NodePool: pools("workers")})
+		r := withMeta(&instanceGroupResource{}, &Meta{Client: client})
+		_, diags := r.scaleUp(context.Background(), clusterTarget{region: "test", project: "test"}, deleteIdentity{id: "g1"},
+			instanceGroupModel{NodePool: pools("workers", "added")}, instanceGroupModel{NodePool: pools("workers")}, nil)
 		assertNoControlRunes(t, diags)
 	})
 
@@ -146,11 +148,24 @@ func TestAClusterStateMessageIsEscaped(t *testing.T) {
 	assertNoControlRunes(t, diags)
 }
 
-func TestAKubeconfigFailureReasonIsEscaped(t *testing.T) {
+func TestKubeconfigDownloadIgnoresEarlierIssuanceFailures(t *testing.T) {
 	t.Parallel()
 	p := &kubeconfigPlatform{withheld: 1 << 30, clusterState: "active", issueFailed: true,
 		failureReason: hostile, window: 50 * time.Millisecond}
 	_, diags := openTestKubeconfig(t, p, time.Hour)
+	if p.metadataRequests.Load() != 0 || !diags.HasError() {
+		t.Fatal("expected a download error without reading issuance records")
+	}
+	detail := detailOf(diags)
+	if !strings.Contains(detail, "has not issued it a kubeconfig") || strings.ContainsAny(detail, "\x1b\x07") || strings.Contains(detail, `\x1b`) {
+		t.Fatalf("expected only the current download failure, got %q", detail)
+	}
+}
+
+func TestKubeconfigDiagnosticEscapesReportedDetail(t *testing.T) {
+	t.Parallel()
+	var diags diag.Diagnostics
+	addKubeconfigError(&diags, "Download failed", kubeconfigFailure{summary: "Download failed", detail: hostile})
 	assertNoControlRunes(t, diags)
 }
 
@@ -236,11 +251,55 @@ func TestASuccessfulAnswerIsNeverQuoted(t *testing.T) {
 	}
 }
 
+func TestSDKDecodeDiagnosticsOmitSuccessfulResponseValues(t *testing.T) {
+	type credential struct {
+		ExpiresAt time.Time `json:"expires_at"`
+	}
+	const private = "fixture-private-credential-value"
+	result, err := behavior.Receive[credential](t.Context(), behavior.RetryPolicy{}, http.MethodGet, "readCredential",
+		http.StatusOK, func(context.Context) (*http.Response, error) {
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Status:     "200 OK",
+				Header:     http.Header{"Content-Type": {"application/json"}, "X-Request-Id": {"credential-request"}},
+				Body:       io.NopCloser(strings.NewReader(`{"expires_at":"` + private + `"}`)),
+			}, nil
+		})
+	if result.Decoded() || err == nil {
+		t.Fatal("the credential response decoded")
+	}
+
+	const what apiCall = "read the credential"
+	var typed, bridged diag.Diagnostics
+	addTypedAPIError(&typed, what, err)
+	_, response, body, cause := sdkResult(result, err)
+	addAPIError(&bridged, what, response, body, cause)
+	for _, tc := range []struct {
+		diags         diag.Diagnostics
+		summary, text string
+	}{
+		{typed, "Could not read the credential", "response JSON could not be decoded"},
+		{bridged, "Unexpected response when asked to read the credential", "The body isn't shown"},
+	} {
+		problems := tc.diags.Errors()
+		if len(problems) != 1 || problems[0].Summary() != tc.summary {
+			t.Errorf("expected diagnostic summary %q", tc.summary)
+			continue
+		}
+		detail := problems[0].Detail()
+		if !strings.Contains(detail, tc.text) || !strings.Contains(detail, "200 OK") ||
+			!strings.Contains(detail, "credential-request") || strings.Contains(detail, private) ||
+			strings.Contains(detail, "expires_at") || strings.Contains(detail, "cannot parse") {
+			t.Errorf("diagnostic %q lost safe context or exposed parser data", tc.summary)
+		}
+	}
+}
+
 // Text the platform writes, a display name, a tag key, a kubeconfig's CA
 // path, reaches the terminal through these builders, so an escape sequence in
 // it has to arrive escaped.
 func TestPlatformTextReachesWarningsEscaped(t *testing.T) {
-	const esc = "\x1b]0;pwn\x07"
+	const esc = "\x1b]0;pwn\x07\x7f\u0085"
 	tags, _ := types.MapValueFrom(context.Background(), types.StringType, map[string]string{"k" + esc: "v"})
 	kubeconfig := "apiVersion: v1\nkind: Config\ncurrent-context: c\ncontexts:\n- name: c\n  context: {cluster: x, user: u}\n" +
 		"clusters:\n- name: x\n  cluster: {server: \"https://h\", certificate-authority: \"/x\\e]0;pwn\\a\"}\n" +
@@ -251,7 +310,8 @@ func TestPlatformTextReachesWarningsEscaped(t *testing.T) {
 		"describeTags key":           describeTags(tags),
 		"kubeconfig CA file warning": strings.Join(warnings, "\n"),
 	} {
-		if text == "" || strings.ContainsAny(text, "\x1b\x07") {
+		unexpectedControl := func(r rune) bool { return unicode.IsControl(r) && r != '\n' && r != '\t' }
+		if text == "" || strings.ContainsFunc(text, unexpectedControl) {
 			t.Errorf("%s: %q", name, text)
 		}
 	}
@@ -278,10 +338,11 @@ func TestAListResultNameStaysOneEscapedLine(t *testing.T) {
 	}{
 		{ptr("web\nWarning: fake"), "c1"},
 		{ptr("a\tb"), "c1"},
+		{ptr("a\x7f\u0085b"), "c1"},
 		{nil, "c\n1"},
 		{ptr("ok"), "c\x1b]0;pwn\x07"},
 	} {
-		if got := displayName(c.display, c.id); strings.ContainsAny(got, "\n\t\x1b\x07") {
+		if got := displayName(c.display, c.id); strings.ContainsFunc(got, unicode.IsControl) {
 			t.Errorf("displayName(%v, %q) = %q", deref(c.display), c.id, got)
 		}
 	}
@@ -297,6 +358,17 @@ func freshProviderDiagnosticSecrets(t *testing.T) {
 	t.Cleanup(k0rdent.ResetDiagnosticSecrets)
 }
 
+// The provider declares no state store, so Terraform never sends a state store
+// RPC and the diagnostic boundary has none to wrap. A provider that gains one
+// fails here until the boundary wraps tfprotov6.StateStoreServer again.
+func TestTheProviderDeclaresNoStateStore(t *testing.T) {
+	server := providerserver.NewProtocol6(New("test")())()
+	schema, err := server.GetProviderSchema(context.Background(), &tfprotov6.GetProviderSchemaRequest{})
+	if err != nil || len(schema.StateStoreSchemas) > 0 {
+		t.Fatalf("the provider declares state stores %v (%v): the boundary must wrap tfprotov6.StateStoreServer", schema.StateStoreSchemas, err)
+	}
+}
+
 func TestProtocolBoundaryOverridesEveryDiagnosticRPC(t *testing.T) {
 	frameworkServer := providerserver.NewProtocol6(New("test")())()
 	server := diagnosticProtocolWrapper(frameworkServer)
@@ -307,7 +379,6 @@ func TestProtocolBoundaryOverridesEveryDiagnosticRPC(t *testing.T) {
 		reflect.TypeFor[tfprotov6.ProviderServer](),
 		reflect.TypeFor[tfprotov6.ListResourceServer](),
 		reflect.TypeFor[tfprotov6.ActionServer](),
-		reflect.TypeFor[tfprotov6.StateStoreServer](),
 	}
 	rpcs := map[string]reflect.Method{}
 	for _, iface := range interfaces {
@@ -606,16 +677,19 @@ func TestProtocolBoundaryKeepsClusterIDEqualToCreateToken(t *testing.T) {
 	const id = "lc-kill-token"
 	platform := hardwarePlatform(t, "cluster")
 	platform.id = id
-	run := diagnosticProtocolRun(t, platform, map[string]tftypes.Value{
+	values := map[string]tftypes.Value{
 		"id":                     str(id),
 		adoptOnlyAttribute:       tftypes.NewValue(tftypes.Bool, true),
 		createTokenAttribute:     str(id),
 		onCreateTimeoutAttribute: str(createTimeoutKeeps),
-	}, saEnv(nil))
+	}
+	run := newProtocolRunWithProviderWrapper(t, "http://127.0.0.1", clusterResourceSuffix, values, nil,
+		&protocolHandlerProvider{
+			aiProvider: &aiProvider{version: "test", lookupEnv: envMap(saEnv(nil))}, handler: platform.handler(), t: t,
+		}, diagnosticProtocolWrapper)
 	null := tftypes.NewValue(run.obj, nil)
-	// The adopt plan reads the absent cluster and refuses it before apply.
-	_, errs := run.tryPlan(null, nil)
-	text := strings.Join(errs, "\n")
+	got := run.apply(context.Background(), null, run.legacyAdoptCreatePlan())
+	text := protocolDiagnosticText(got.diags)
 	if !strings.Contains(text, `No cluster "`+id+`"`) || strings.Contains(text, `No cluster "[REDACTED]"`) {
 		t.Fatalf("the adopt diagnostic hides the cluster id: %q", text)
 	}

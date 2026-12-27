@@ -167,7 +167,16 @@ func TestAccDefaultTags_Basic(t *testing.T) {
 				// was before default_tags, so it's drift and the apply
 				// removes it.
 				PreConfig: func() {
-					if err := patchFake(path, `{"tags": {"env": "dev", "team": "ml", "added": "by-hand"}}`); err != nil {
+					tags := fakeTags(t, path)
+					if tags[createTokenKey] == "" {
+						t.Fatal("the held network has no create token")
+					}
+					tags["added"] = "by-hand"
+					body, err := json.Marshal(map[string]map[string]string{"tags": tags})
+					if err != nil {
+						t.Fatal(err)
+					}
+					if err := patchFake(path, string(body)); err != nil {
 						t.Fatal(err)
 					}
 				},

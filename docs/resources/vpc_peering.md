@@ -8,7 +8,7 @@ description: |-
   A peering outlives the VPC it points at. If the remote VPC's owning cluster is deleted, this object survives, still active, naming a VPC that is gone, carrying no traffic. The platform will not remove it on the strength of another project's delete. Destroying it, or destroying the owner of the local VPC, is what clears it.
   A cluster or instance group can take vpc or remote_vpc with it during destroy. If the plan sees the owner deleting or failed after teardown, it warns for each peering it would create on that VPC. If the VPC is still gone when the apply runs, the apply fails with an error naming the VPC. Running terraform destroy finishes the teardown.
   Requires region and project on the provider.
-  What replaces it. Changing description, display_name, id, project, region or vpc cannot be done in place and replaces the peering. Some changes to remote_vpc or tags replace it too, and the others are made in place. remote_vpc: replaces the peering unless the new value names the same VPC. tags: changes to the effective tags replace the resource. You can move an unchanged tag between the resource and the provider's default_tags without replacing it. A project is locked to one region, so a plan that changes region fails unless project changes with it, to a project in that region. Everything else changes in place.
+  What replaces it. Changing description, display_name, id, project or vpc cannot be done in place and replaces the peering. Some changes to region, remote_vpc or tags replace it too. remote_vpc: replaces the peering unless the new value names the same VPC. tags: changes to the effective tags replace the resource. You can move an unchanged tag between the resource and the provider's default_tags without replacing it. To change region, set project to a project in the new region. The provider rejects a known region mismatch at plan time. If it can't determine the project's region, the platform checks it at apply. Everything else changes in place.
 ---
 
 # k0rdent_vpc_peering (Resource)
@@ -23,7 +23,7 @@ A cluster or instance group can take `vpc` or `remote_vpc` with it during destro
 
 Requires `region` and `project` on the provider.
 
-**What replaces it.** Changing `description`, `display_name`, `id`, `project`, `region` or `vpc` cannot be done in place and replaces the peering. Some changes to `remote_vpc` or `tags` replace it too, and the others are made in place. `remote_vpc`: replaces the peering unless the new value names the same VPC. `tags`: changes to the effective tags replace the resource. You can move an unchanged tag between the resource and the provider's `default_tags` without replacing it. A project is locked to one region, so a plan that changes `region` fails unless `project` changes with it, to a project in that region. Everything else changes in place.
+**What replaces it.** Changing `description`, `display_name`, `id`, `project` or `vpc` cannot be done in place and replaces the peering. Some changes to `region`, `remote_vpc` or `tags` replace it too. `remote_vpc`: replaces the peering unless the new value names the same VPC. `tags`: changes to the effective tags replace the resource. You can move an unchanged tag between the resource and the provider's `default_tags` without replacing it. To change `region`, set `project` to a project in the new region. The provider rejects a known region mismatch at plan time. If it can't determine the project's region, the platform checks it at apply. Everything else changes in place.
 
 ## Example Usage
 
@@ -76,12 +76,20 @@ It must be an `active` VPC in the same region, and not the local one. It may be 
 
 ### Optional
 
+> **NOTE**: [Write-only arguments](https://developer.hashicorp.com/terraform/language/resources/ephemeral#write-only-arguments) are supported in Terraform 1.11 and later.
+
+- `create_token` (String, [Write-only](https://developer.hashicorp.com/terraform/language/resources/ephemeral#write-only-arguments)) An optional token that links a retry to its first VPC peering create. Use a new token for each new object across all states and workspaces, including after a destroy. Include `each.key` or `count.index` for repeated instances. Generate the token before the first apply. Save it with the object's configuration, for example in your pipeline's deployment record. Reuse that value on every retry. When `id` is omitted, the provider derives a stable `tf-` ID from the token and the configured scope. If a new create after state loss finds an existing VPC peering under an explicit or derived ID, apply gives its import command. An accepted create already held in state can instead be untainted and resumed when its recorded evidence permits. Terraform keeps the token out of the plan and state. Use an ephemeral input variable for a saved plan. Adding a token to a resource already held in state keeps its existing ID. **Constraints:** Must contain at least one non-whitespace character. **Write-only:** Terraform sends it to the provider and never writes it to plan or state.
 - `description` (String) Free-form text describing it, for people to read. **Forces replacement**.
 - `display_name` (String) Human-friendly name. The API has no update for a peering, so even this can't change in place. **Forces replacement**.
-- `id` (String) Peering name, unique within the project. Omit it to generate an ID from `tf-` and 16 hex digits. The provider can use that ID to look up a create whose reply was lost. **Forces replacement**. **Constraints:** Must match `[a-z]([-a-z0-9]*[a-z0-9])?` for use in a request URL. Use lowercase letters, digits and hyphens. Start with a letter and end with a letter or digit. String length must be at most 63.
+- `id` (String) Peering name, unique within the project. Omit it to generate an ID from `tf-` and 16 hex digits. With `create_token`, the same token and scope generate the same ID on a retry under the same `vpc`. Without it, each create uses a new random ID. **Forces replacement**. **Constraints:** Must match `[a-z]([-a-z0-9]*[a-z0-9])?` for use in a request URL. Use lowercase letters, digits and hyphens. Start with a letter and end with a letter or digit. String length must be at most 63.
+- `on_create_timeout` (String) What a create does when its wait reaches `timeouts.create`. `taint`, the default when unset, returns an error, so Terraform taints the VPC peering and plans its replacement. To keep it instead, run `terraform untaint <address>` before the next apply. With `keep`, an accepted create with a verified UID returns a warning instead. State records the VPC peering untainted with its last observed `state`, normally `creating`. Nothing is cancelled or deleted. While the create is unfinished, the next plan proposes an in-place update whose apply waits for this same VPC peering. Once it settles, that plan can be empty. A create the platform refuses or reports `failed`, or one without a verified UID, still returns an error.
+
+A verified UID comes from the create's answer or from a read back proving this create made the VPC peering. A `create_token` claim proves it too, where the resource takes one. These are the proofs a finished create already needs.
+
+With `keep`, a timed-out apply exits 0. Use a `self.state == "active"` postcondition when a pipeline requires readiness. An interrupted wait is kept the same way whatever this is set to, for an accepted create with a verified UID. Terraform still exits nonzero with `execution halted`. This setting stays local and is never sent to the platform. **Constraints:** Value must be one of: ["taint" "keep"].
 - `project` (String) Project this resource belongs to. Defaults to the provider's `project`. It's part of the resource's API path, so a resource can't move between projects. **Forces replacement**. **Constraints:** Must match `[a-z]([-a-z0-9]*[a-z0-9])?` for use in a request URL. Use lowercase letters, digits and hyphens. Start with a letter and end with a letter or digit.
-- `region` (String) Region this resource lives in. Defaults to the provider's `region`. It's part of the resource's API path, so a resource can't move between regions. **Can force replacement**: when `project` changes with it, to a project in the new region. A change to `region` alone is refused. **Constraints:** Must match `[a-z]([-a-z0-9]*[a-z0-9])?` for use in a request URL. Use lowercase letters, digits and hyphens. Start with a letter and end with a letter or digit.
-- `tags` (Map of String) User-defined labels, settable only at creation. **Can force replacement**: changes to the effective tags replace the resource. You can move an unchanged tag between the resource and the provider's `default_tags` without replacing it. **Constraints:** The key `terraform-provider-k0rdent/create-token` is the provider's own.
+- `region` (String) Region this resource lives in. Defaults to the provider's `region`. It's part of the resource's API path, so a resource can't move between regions. **Can force replacement**: when `project` changes with it, to a project in the new region. The provider rejects a known region mismatch at plan time. If the provider can't determine the project's region, the platform checks it at apply. **Constraints:** Must match `[a-z]([-a-z0-9]*[a-z0-9])?` for use in a request URL. Use lowercase letters, digits and hyphens. Start with a letter and end with a letter or digit.
+- `tags` (Map of String) User-defined labels, settable only at creation. **Can force replacement**: changes to the effective tags replace the resource. You can move an unchanged tag between the resource and the provider's `default_tags` without replacing it. **Constraints:** The provider reserves `terraform-provider-k0rdent/create-token` and `terraform-provider-k0rdent/create-receipt`. No value is null.
 - `timeouts` (Block, Optional) How long each operation may take before it fails. Each operation left out defaults to the provider's `operation_timeout`. That timeout is `2h` unless the provider block or `K0RDENT_OPERATION_TIMEOUT` sets it. (see [below for nested schema](#nestedblock--timeouts))
 
 ### Read-Only
@@ -90,6 +98,7 @@ It must be an `active` VPC in the same region, and not the local one. It may be 
 - `self_link` (String) Platform-defined reference to this peering.
 - `state` (String) Lifecycle state **of this side only**. `active` means this declaration is applied on the fabric. It says nothing about whether the counterpart has been declared or whether traffic flows.
 - `tags_all` (Map of String) All tags the platform holds for this resource. The provider merges `default_tags` with the resource's `tags`. The resource value wins if both set the same key. Known at plan whenever both are, so the plan shows the result. The provider's create token never appears here. The API sets VPC peering tags only at creation. A change to `default_tags` reaches new peerings. The plan warns that existing peerings keep their tags.
+- `uid` (String) The platform's unique id for this VPC peering, a UUID. Unlike `id`, it's never reused: another VPC peering created later under the same `id` gets a different one. A refresh that finds another uid under `id` drops the VPC peering from state with a warning rather than adopting the other one.
 
 <a id="nestedblock--timeouts"></a>
 ### Nested Schema for `timeouts`
@@ -108,11 +117,12 @@ The `timeouts` block sets how long each operation may take before it fails:
 
 Each default is the provider's `operation_timeout`, which is `2h` unless the provider block or `K0RDENT_OPERATION_TIMEOUT` sets it. An operation the block leaves out takes that value, so raising `operation_timeout` raises all of them at once. A value of zero or less is refused at plan time rather than read as no limit.
 
-A wait that runs out, or a run that is interrupted, stops nothing on the platform. A create that stops waiting fails, and Terraform taints the object: run `terraform untaint` on it and then `terraform apply`, which waits for the same object. A delete that stops waiting fails and stays in state, and the next `terraform destroy` waits for the same delete without sending another.
+A wait that runs out, or a run that is interrupted, stops nothing on the platform. An interrupted wait for an accepted create with a verified UID keeps the row untainted. So does a timeout with `on_create_timeout = "keep"`. If Terraform taints a retained create row, run `terraform untaint` before applying to keep it. Apply resumes while the create is unfinished. A busy wait can expire before acceptance. After an accepted delete, the next `terraform destroy` waits for the same delete without sending another.
 
 ```terraform
 resource "k0rdent_vpc_peering" "example" {
-  # ...
+  vpc        = "vpc-training"
+  remote_vpc = "vpc-inference"
 
   timeouts {
     create = "45m"
@@ -169,6 +179,12 @@ In Terraform v1.5.0 and later, the [`import` block](https://developer.hashicorp.
 # Takes every id form `terraform import` does. A peering is addressed under
 # its local VPC. The first command below names that VPC, the second names the
 # scope too.
+#
+# If a retry plans a create, the plan lists peerings under `vpc` and warns
+# when one has the planned ID or the same `remote_vpc` direction. It checks
+# direction even when the planned ID is unknown. No match or a failed list
+# leaves the plan unchanged. Terraform plans to replace a peering this state
+# holds tainted.
 import {
   to = k0rdent_vpc_peering.example
   id = "us-texas-1/cp-production/vpc-training/to-inference"

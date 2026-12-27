@@ -10,10 +10,10 @@ description: |-
   A replacement destroys the old binding, so it does either of these to the old VPC. The plan warns about a destroy, and about a replacement that a change to vpc, region or project causes. It can't warn about one forced by -replace or replace_triggered_by, because Terraform decides those without asking the provider.
   A destroy only clears the binding this resource holds. Destroy first reads the VPC. It compares the groups and their order with the last read. If the list differs or another binding wrote it in this apply, destroy leaves the VPC alone. It warns and removes the old binding from state. create_before_destroy works on the same VPC because the new binding writes first. Destroy leaves that binding in place even when the group list is identical, as with -replace. It also means a destroy doesn't undo a binding that another configuration or the console set since the last refresh. Writes to the same VPC from this apply wait for the destroy's read and write to finish. A change from anywhere else that lands between them is still overwritten, because the platform has no conditional write for a binding.
   A cluster or instance group can take the VPC with it during destroy. A later plan warns for a binding it would write if the owner is deleting or failed after teardown. If the VPC is still gone when the apply runs, the apply fails with an error naming the VPC. Running terraform destroy finishes the teardown.
-  These groups are applied after the owning cluster or instance group's own groups, so an interface inside this VPC filters on the owner's groups first. A group attached to both is applied once, at the owner's position. Writing here re-renders the owner's network bundles, which is why the owner goes transitional for a moment.
+  These groups are applied after the owning cluster or instance group's own groups, so an interface inside this VPC filters on the owner's groups first. A group attached to both is applied once, at the owner's position. Writing here re-renders the owner's network bundles, so the VPC enters updating during rendering and the owner remains in its current state.
   Only a VPC on the nico fabric backend can carry security groups. Read backend from the k0rdent_vpc data source first. A live VPC always has state, so state == null marks a held read after an interrupted destroy. A precondition on backend needs state == null || to let that read pass. If another expression can't use the held values, terraform destroy -refresh=false finishes the teardown.
   Requires region and project on the provider.
-  What replaces it. Changing project, region or vpc cannot be done in place and replaces the binding. A project is locked to one region, so a plan that changes region fails unless project changes with it, to a project in that region. Everything else changes in place.
+  What replaces it. Changing project or vpc cannot be done in place and replaces the binding. Some changes to region replace it too. To change region, set project to a project in the new region. The provider rejects a known region mismatch at plan time. If it can't determine the project's region, the platform checks it at apply. Everything else changes in place.
 ---
 
 # k0rdent_vpc_security_groups (Resource)
@@ -32,13 +32,13 @@ A destroy only clears the binding this resource holds. Destroy first reads the V
 
 A cluster or instance group can take the VPC with it during destroy. A later plan warns for a binding it would write if the owner is deleting or failed after teardown. If the VPC is still gone when the apply runs, the apply fails with an error naming the VPC. Running `terraform destroy` finishes the teardown.
 
-These groups are applied *after* the owning cluster or instance group's own groups, so an interface inside this VPC filters on the owner's groups first. A group attached to both is applied once, at the owner's position. Writing here re-renders the owner's network bundles, which is why the owner goes transitional for a moment.
+These groups are applied *after* the owning cluster or instance group's own groups, so an interface inside this VPC filters on the owner's groups first. A group attached to both is applied once, at the owner's position. Writing here re-renders the owner's network bundles, so the VPC enters `updating` during rendering and the owner remains in its current state.
 
 Only a VPC on the `nico` fabric backend can carry security groups. Read `backend` from the `k0rdent_vpc` data source first. A live VPC always has `state`, so `state == null` marks a held read after an interrupted destroy. A precondition on `backend` needs `state == null ||` to let that read pass. If another expression can't use the held values, `terraform destroy -refresh=false` finishes the teardown.
 
 Requires `region` and `project` on the provider.
 
-**What replaces it.** Changing `project`, `region` or `vpc` cannot be done in place and replaces the binding. A project is locked to one region, so a plan that changes `region` fails unless `project` changes with it, to a project in that region. Everything else changes in place.
+**What replaces it.** Changing `project` or `vpc` cannot be done in place and replaces the binding. Some changes to `region` replace it too. To change `region`, set `project` to a project in the new region. The provider rejects a known region mismatch at plan time. If it can't determine the project's region, the platform checks it at apply. Everything else changes in place.
 
 ## Example Usage
 
@@ -87,13 +87,14 @@ An empty list is accepted and means *reinstate the default group*, not *attach n
 ### Optional
 
 - `project` (String) Project this resource belongs to. Defaults to the provider's `project`. It's part of the resource's API path, so a resource can't move between projects. **Forces replacement**. **Constraints:** Must match `[a-z]([-a-z0-9]*[a-z0-9])?` for use in a request URL. Use lowercase letters, digits and hyphens. Start with a letter and end with a letter or digit.
-- `region` (String) Region this resource lives in. Defaults to the provider's `region`. It's part of the resource's API path, so a resource can't move between regions. **Can force replacement**: when `project` changes with it, to a project in the new region. A change to `region` alone is refused. **Constraints:** Must match `[a-z]([-a-z0-9]*[a-z0-9])?` for use in a request URL. Use lowercase letters, digits and hyphens. Start with a letter and end with a letter or digit.
+- `region` (String) Region this resource lives in. Defaults to the provider's `region`. It's part of the resource's API path, so a resource can't move between regions. **Can force replacement**: when `project` changes with it, to a project in the new region. The provider rejects a known region mismatch at plan time. If the provider can't determine the project's region, the platform checks it at apply. **Constraints:** Must match `[a-z]([-a-z0-9]*[a-z0-9])?` for use in a request URL. Use lowercase letters, digits and hyphens. Start with a letter and end with a letter or digit.
 - `timeouts` (Block, Optional) How long each operation may take before it fails. Each operation left out defaults to the provider's `operation_timeout`. That timeout is `2h` unless the provider block or `K0RDENT_OPERATION_TIMEOUT` sets it. (see [below for nested schema](#nestedblock--timeouts))
 
 ### Read-Only
 
 - `attached` (List of String) What the platform reports as attached after the write. This differs from `security_groups` when the list sent was empty, because the default group is then reported here explicitly.
 - `state` (String) The VPC's lifecycle state as last read. `updating` means the platform accepted the binding and is rendering it onto the owner's network bundles. `attached` shows the target list. The fabric may still enforce the previous list.
+- `uid` (String) The bound VPC's UID. The provider checks it before it changes or clears the binding, so a VPC that reuses the ID is left alone.
 
 <a id="nestedblock--timeouts"></a>
 ### Nested Schema for `timeouts`
@@ -114,11 +115,12 @@ The `timeouts` block sets how long each operation may take before it fails:
 
 Each default is the provider's `operation_timeout`, which is `2h` unless the provider block or `K0RDENT_OPERATION_TIMEOUT` sets it. An operation the block leaves out takes that value, so raising `operation_timeout` raises all of them at once. A value of zero or less is refused at plan time rather than read as no limit.
 
-A wait that runs out, or a run that is interrupted, stops nothing on the platform. A create that stops waiting fails, and Terraform taints the object: run `terraform untaint` on it and then `terraform apply`, which waits for the same object. A delete that stops waiting fails and stays in state, and the next `terraform destroy` waits for the same delete without sending another.
+An accepted binding records its target list before the VPC finishes rendering it. Untaint only a tainted Create row before applying. A stopped Update needs no untaint. The next apply verifies the settled VPC and accepted list before submitting any later edit. Creating, updating, and deleting render states all resume this way. A busy wait can expire before acceptance. After an accepted delete, the next `terraform destroy` waits for the same delete without sending another.
 
 ```terraform
 resource "k0rdent_vpc_security_groups" "example" {
-  # ...
+  vpc             = "vpc-training"
+  security_groups = ["office-access"]
 
   timeouts {
     create = "45m"
@@ -134,7 +136,7 @@ resource "k0rdent_vpc_security_groups" "example" {
 - [`k0rdent_security_group`](../resources/security_group.md) resource: defines a group `security_groups` lists.
 - [`k0rdent_instance_group`](../resources/instance_group.md) resource: brings a VPC of its own, named by its `vpc`.
 - [`k0rdent_vpcs`](../data-sources/vpcs.md) data source: lists the VPCs `vpc` takes.
-- [`k0rdent_effective_security_groups`](../data-sources/effective_security_groups.md) data source: reports what actually filters a VPC's interfaces.
+- [`k0rdent_effective_security_groups`](../data-sources/effective_security_groups.md) data source: reports the direct VPC bindings desired for the VPC's interfaces.
 
 ## Import
 

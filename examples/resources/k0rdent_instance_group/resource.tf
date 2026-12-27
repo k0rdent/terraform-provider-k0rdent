@@ -1,3 +1,20 @@
+variable "ops_public_key" {
+  description = "SSH public key for the ops user, in authorized_keys format."
+  type        = string
+}
+
+variable "worker_count" {
+  description = "Set this to 3 when releasing one of the original four workers."
+  type        = number
+  default     = 4
+}
+
+variable "worker_ids_to_release" {
+  description = "Provide the IDs of the deprovisioned workers to release in the same plan that lowers worker_count."
+  type        = set(string)
+  default     = []
+}
+
 data "k0rdent_cluster_type" "gpu" {
   id = "gpu-training"
 }
@@ -9,8 +26,12 @@ resource "k0rdent_instance_group" "hosts" {
 
   node_pool = {
     gpu-workers = {
-      size = 4
+      size = var.worker_count
     }
+  }
+
+  release_instances = {
+    gpu-workers = var.worker_ids_to_release
   }
 
   # Set when hosts are built. Changing it replaces the group, which
@@ -24,6 +45,6 @@ resource "k0rdent_instance_group" "hosts" {
   # Write-only, so never stored, and an import plans clean. Needs Terraform
   # 1.11 or later.
   ssh_public_keys_wo = {
-    ops = [trimspace(file("~/.ssh/id_ed25519.pub"))]
+    ops = [trimspace(var.ops_public_key)]
   }
 }

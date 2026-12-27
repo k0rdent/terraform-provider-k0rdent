@@ -35,7 +35,7 @@ func TestAClusterCreateSendsItsSSHAccess(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			var g groupsServer
 			server := g.start(t)
-			r := &clusterResource{meta: testClusterMeta(t, server.URL, time.Minute)}
+			r := withMeta(&clusterResource{}, testClusterMeta(t, server.URL, time.Minute))
 			planRaw, s := testValue(t, r, existingCluster(map[string]tftypes.Value{"ssh_access": tt.planned}))
 			resp := resource.CreateResponse{State: tfsdk.State{Raw: tftypes.NewValue(planRaw.Type(), nil), Schema: s.Schema}}
 			freshPrivate(t, &resp.Private, nil)
@@ -116,7 +116,7 @@ func TestAnUnrecordedSSHAccessChangeWarns(t *testing.T) {
 				t.Fatalf("warned = %v, want %v: %v", got, tt.warn, diags)
 			}
 			if tt.warn && !strings.Contains(diags.Warnings()[0].Detail(), "set `allow_replace = true`, run "+
-				"`terraform apply -replace` with its address, then remove `allow_replace`") {
+				"`terraform apply -replace=<address>`, then remove `allow_replace`") {
 				t.Errorf("the warning doesn't say how to put the users on the nodes:\n%s", diags.Warnings()[0].Detail())
 			}
 		})
@@ -128,7 +128,7 @@ func TestAnUnrecordedSSHAccessChangeWarns(t *testing.T) {
 func TestTheSSHAccessDescriptionGivesTheReplacement(t *testing.T) {
 	var s resource.SchemaResponse
 	(&clusterResource{}).Schema(context.Background(), resource.SchemaRequest{}, &s)
-	const want = "set `allow_replace = true`, run `terraform apply -replace`, then remove `allow_replace`"
+	const want = "set `allow_replace = true`, run `terraform apply -replace=<address>`, then remove `allow_replace`"
 	if got := s.Schema.Attributes["ssh_access"].GetMarkdownDescription(); !strings.Contains(got, want) {
 		t.Errorf("the ssh_access description doesn't say %q:\n%s", want, got)
 	}
@@ -160,8 +160,9 @@ func sshAccessAPI(t *testing.T, answer http.HandlerFunc) string {
 	t.Helper()
 	const cluster = "/v1/regions/test/projects/test/compute/clusters/c1"
 	mux := http.NewServeMux()
+	mux.HandleFunc("GET /v1/regions/test/projects/test/networking/vpcs", func(w http.ResponseWriter, _ *http.Request) { writeJSON(w, map[string]any{"items": []any{}}) })
 	mux.HandleFunc("GET "+cluster, func(w http.ResponseWriter, _ *http.Request) {
-		writeJSON(w, map[string]any{"id": "c1", "state": "active", "clusterType": "/v1/regions/test/compute/cluster-types/test"})
+		writeJSON(w, map[string]any{"id": "c1", "uid": identityHeld, "state": "active", "clusterType": "/v1/regions/test/compute/cluster-types/test"})
 	})
 	if answer != nil {
 		mux.HandleFunc("GET "+cluster+"/ssh-access", answer)
@@ -185,8 +186,8 @@ func answerJSON(t *testing.T, status int, body string) http.HandlerFunc {
 // the API at url, and returns the read and whether it recorded the users.
 func readCluster(t *testing.T, url string, prior tftypes.Value) (resource.ReadResponse, bool) {
 	t.Helper()
-	r := &clusterResource{meta: testClusterMeta(t, url, time.Minute)}
-	raw, s := testValue(t, r, existingCluster(map[string]tftypes.Value{"ssh_access": prior}))
+	r := withMeta(&clusterResource{}, testClusterMeta(t, url, time.Minute))
+	raw, s := testValue(t, r, existingCluster(map[string]tftypes.Value{"uid": str(identityHeld), "ssh_access": prior}))
 	st := tfsdk.State{Raw: raw, Schema: s.Schema}
 	resp := resource.ReadResponse{State: st}
 	freshPrivate(t, &resp.Private, nil)
@@ -251,25 +252,30 @@ func TestAClusterReadKeepsItsSSHAccessWhenThePlatformDoesNotReportIt(t *testing.
 		"a body that's wrong": {answerJSON(t, http.StatusOK, `{"users":[]}`), true},
 	} {
 		t.Run(name, func(t *testing.T) {
-			resp, recorded := readCluster(t, sshAccessAPI(t, tt.answer), opsAccess())
-			if resp.Diagnostics.HasError() {
-				t.Fatalf("read failed: %v", resp.Diagnostics)
-			}
-			if got := resp.Diagnostics.WarningsCount() > 0; got != tt.warn {
-				t.Errorf("warned = %v, want %v: %v", got, tt.warn, resp.Diagnostics)
-			}
-			if tt.warn && !strings.Contains(resp.Diagnostics.Warnings()[0].Detail(), "State keeps") {
-				t.Errorf("the warning doesn't say state keeps its users:\n%s", resp.Diagnostics.Warnings()[0].Detail())
-			}
-			var got types.Set
-			resp.Diagnostics.Append(resp.State.GetAttribute(context.Background(), path.Root("ssh_access"), &got)...)
-			if want := setOf(t, opsAccess()); !got.Equal(want) {
-				t.Errorf("ssh_access = %v, want it kept from state", got)
-			}
-			if recorded {
-				t.Error("users the platform didn't report were recorded")
-			}
+			checkOmittedClusterSSHAccess(t, tt.answer, tt.warn)
 		})
+	}
+}
+
+func checkOmittedClusterSSHAccess(t *testing.T, answer http.HandlerFunc, warn bool) {
+	t.Helper()
+	resp, recorded := readCluster(t, sshAccessAPI(t, answer), opsAccess())
+	if resp.Diagnostics.HasError() {
+		t.Fatalf("read failed: %v", resp.Diagnostics)
+	}
+	if got := resp.Diagnostics.WarningsCount() > 0; got != warn {
+		t.Errorf("warned = %v, want %v: %v", got, warn, resp.Diagnostics)
+	}
+	if warn && !strings.Contains(resp.Diagnostics.Warnings()[0].Detail(), "State keeps") {
+		t.Errorf("the warning doesn't say state keeps its users:\n%s", resp.Diagnostics.Warnings()[0].Detail())
+	}
+	var got types.Set
+	resp.Diagnostics.Append(resp.State.GetAttribute(context.Background(), path.Root("ssh_access"), &got)...)
+	if want := setOf(t, opsAccess()); !got.Equal(want) {
+		t.Errorf("ssh_access = %v, want it kept from state", got)
+	}
+	if recorded {
+		t.Error("users the platform didn't report were recorded")
 	}
 }
 

@@ -2,6 +2,7 @@ package provider
 
 import (
 	"context"
+	"os"
 	"slices"
 	"strings"
 	"testing"
@@ -105,36 +106,85 @@ func TestReplacingAttributesPerResource(t *testing.T) {
 	}
 }
 
+func TestProjectRecoveryTextNamesTheOriginalScope(t *testing.T) {
+	text := schemaOf(t, &projectResource{}).MarkdownDescription
+	checkProjectSchemaRecovery(t, text)
+	checkProjectRecoveryAdvice(t, text)
+	checkProjectRecoveryDocs(t)
+}
+
+func checkProjectSchemaRecovery(t *testing.T, text string) {
+	for _, want := range []string{"old project's ID", "original organization", "original region"} {
+		if !strings.Contains(text, want) {
+			t.Errorf("project replacement text does not name %q:\n%s", want, text)
+		}
+	}
+	if strings.Contains(text, "Reusing the ID restores access to them") {
+		t.Errorf("project replacement text promises access without the original region:\n%s", text)
+	}
+}
+
+func checkProjectRecoveryAdvice(t *testing.T, text string) {
+	for _, want := range []string{"original organization and region", "project created again with that id"} {
+		if !strings.Contains(projectKeeps("old-project"), want) {
+			t.Errorf("project recovery text does not contain %q: %s", want, projectKeeps("old-project"))
+		}
+	}
+	for name, advice := range map[string]string{
+		"project schema": text, "replacement guard": projectTenantState.loses, "delete warning": projectKeeps("old-project"),
+	} {
+		if !strings.Contains(advice, "legacy project") || !strings.Contains(advice, "own region") {
+			t.Errorf("%s does not explain recovery for a legacy project's individually scoped holdings: %s", name, advice)
+		}
+	}
+}
+
+func checkProjectRecoveryDocs(t *testing.T) {
+	for _, name := range []string{"../../docs/index.md", "../../docs/resources/project.md"} {
+		page, err := os.ReadFile(name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(string(page), "legacy project") || !strings.Contains(string(page), "own region") {
+			t.Errorf("%s does not explain legacy recovery scope", name)
+		}
+	}
+}
+
 // Every tenant-state resource takes the opt-in, and nothing else does: an
 // opt-in on a resource the guard does not cover would promise a refusal that
 // never comes.
 func TestOnlyTenantStateResourcesTakeTheOptIn(t *testing.T) {
 	p := New("test")()
 	for _, newResource := range p.Resources(context.Background()) {
-		r := newResource()
-		var meta resource.MetadataResponse
-		r.Metadata(context.Background(), resource.MetadataRequest{ProviderTypeName: ProviderTypeName}, &meta)
-		suffix := strings.TrimPrefix(meta.TypeName, ResourcePrefix())
-		s := schemaOf(t, r)
-		a, has := s.Attributes[allowReplaceAttribute]
-		_, tenant := tenantStateResources[suffix]
-		switch {
-		case tenant && !has:
-			t.Errorf("%s holds tenant state and has no %s", suffix, allowReplaceAttribute)
-		case !tenant && has:
-			t.Errorf("%s holds no tenant state and has %s", suffix, allowReplaceAttribute)
-		case has:
-			if b, ok := a.(schema.BoolAttribute); !ok || !b.Optional || b.Computed || b.Default != nil {
-				t.Errorf("%s.%s must be an optional bool with no default, so leaving it out keeps state null", suffix, allowReplaceAttribute)
-			}
+		checkTenantOptIn(t, newResource())
+	}
+}
+
+func checkTenantOptIn(t *testing.T, r resource.Resource) {
+	t.Helper()
+	var meta resource.MetadataResponse
+	r.Metadata(context.Background(), resource.MetadataRequest{ProviderTypeName: ProviderTypeName}, &meta)
+	suffix := strings.TrimPrefix(meta.TypeName, ResourcePrefix())
+	s := schemaOf(t, r)
+	a, has := s.Attributes[allowReplaceAttribute]
+	_, tenant := tenantStateResources[suffix]
+	switch {
+	case tenant && !has:
+		t.Errorf("%s holds tenant state and has no %s", suffix, allowReplaceAttribute)
+	case !tenant && has:
+		t.Errorf("%s holds no tenant state and has %s", suffix, allowReplaceAttribute)
+	case has:
+		if b, ok := a.(schema.BoolAttribute); !ok || !b.Optional || b.Computed || b.Default != nil {
+			t.Errorf("%s.%s must be an optional bool with no default, so leaving it out keeps state null", suffix, allowReplaceAttribute)
 		}
-		if tenant {
-			if _, ok := r.(resource.ResourceWithModifyPlan); !ok {
-				t.Errorf("%s has no ModifyPlan to run the guard from", suffix)
-			}
-			if !strings.Contains(s.MarkdownDescription, "`allow_replace = true`") {
-				t.Errorf("%s's description does not say how to permit a replacement", suffix)
-			}
+	}
+	if tenant {
+		if _, ok := r.(resource.ResourceWithModifyPlan); !ok {
+			t.Errorf("%s has no ModifyPlan to run the guard from", suffix)
+		}
+		if !strings.Contains(s.MarkdownDescription, "`allow_replace = true`") {
+			t.Errorf("%s's description does not say how to permit a replacement", suffix)
 		}
 	}
 }
@@ -334,7 +384,7 @@ func TestInPlaceChangesAreNotRefused(t *testing.T) {
 // A moved region or project is decided in ModifyPlan rather than by a schema
 // modifier, so the guard reads it from the response.
 func TestAScopeMoveIsRefused(t *testing.T) {
-	r := &subnetResource{meta: &Meta{Region: "test", Project: "test"}}
+	r := withMeta(&subnetResource{}, &Meta{Region: "test", Project: "test"})
 	prior := map[string]tftypes.Value{"id": str("s1"), "network": str("n1"), "region": str("test"), "project": str("test")}
 	resp := planOf(t, r, prior, with(prior, map[string]tftypes.Value{"project": str("elsewhere")}))
 	if got := errorSummaries(resp.Diagnostics); len(got) != 1 || got[0] != "Changing `project` would replace this subnet" {

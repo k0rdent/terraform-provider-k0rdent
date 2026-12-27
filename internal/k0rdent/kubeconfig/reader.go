@@ -44,7 +44,8 @@ type Reader struct {
 // requireTotal is set.
 func (r Reader) ListKubeconfigs(ctx context.Context, region, project, clusterID string, params *k0rdent.ListKubeconfigsParams, requireTotal bool, edits ...k0rdent.RequestEditorFn) (Page, error) {
 	answer, err := behavior.Send(ctx, r.Policy, http.MethodGet, listOperation, func(ctx context.Context) (*http.Response, error) {
-		return r.Wire.ListKubeconfigs(ctx, region, project, clusterID, params, edits...) //nolint:staticcheck // The credential download does not return this metadata.
+		//lint:ignore SA1019 k0rdent.ClientInterface.ListKubeconfigs. Remove when the v1.0.0 schema drops the kubeconfig metadata data source.
+		return r.Wire.ListKubeconfigs(ctx, region, project, clusterID, params, edits...) //nolint:staticcheck // SA1019 k0rdent.ClientInterface.ListKubeconfigs. Remove when the v1.0.0 schema drops the kubeconfig metadata data source.
 	})
 	if err != nil {
 		return Page{}, err
@@ -74,14 +75,12 @@ func kubeconfigLinkLeavesScope(link, region, project, clusterID string) bool {
 }
 
 func listFailure(answer behavior.Response, message string) *k0rdent.APIError {
-	failure := k0rdent.NewAPIErrorForOperation(answer.HTTP, nil, listOperation)
-	failure.Message = message
-	return failure
+	return k0rdent.NewAPIErrorWithMessage(answer.HTTP, answer.Body, listOperation, message)
 }
 
 // GetClusterKubeconfig downloads one cluster's kubeconfig, reading at most one
-// MiB. An empty body, an unexpected content type, or a plain-text body that is
-// not a kubeconfig is refused.
+// MiB. Plain text and other unrecognized content types must parse as a
+// kubeconfig document.
 func (r Reader) GetClusterKubeconfig(ctx context.Context, region, project, clusterID string, edits ...k0rdent.RequestEditorFn) ([]byte, error) {
 	answer, err := behavior.SendWithBodyLimit(ctx, r.Policy, http.MethodGet, downloadOperation, MaxDownloadBytes, func(ctx context.Context) (*http.Response, error) {
 		return r.Wire.GetClusterKubeconfig(ctx, region, project, clusterID, edits...)
@@ -90,23 +89,19 @@ func (r Reader) GetClusterKubeconfig(ctx context.Context, region, project, clust
 		return nil, err
 	}
 	mediaType, _, parseErr := mime.ParseMediaType(answer.HTTP.Header.Get("Content-Type"))
-	accepted := []string{"application/octet-stream", "application/yaml", "application/x-yaml", "text/yaml", "text/x-yaml", "text/plain"}
+	accepted := []string{"application/octet-stream", "application/yaml", "application/x-yaml", "text/yaml", "text/x-yaml"}
 	var problem string
 	switch {
 	case answer.HTTP.StatusCode != http.StatusOK:
 		problem = "expected HTTP 200 for the kubeconfig download"
 	case len(answer.Body) == 0:
 		problem = "the kubeconfig download was empty"
-	case parseErr != nil || !slices.Contains(accepted, mediaType):
-		problem = "the kubeconfig response has an unexpected content type"
-	case mediaType == "text/plain" && !isKubeconfigDocument(answer.Body):
-		problem = "the plain-text response isn't a kubeconfig document"
+	case (parseErr != nil || !slices.Contains(accepted, mediaType)) && !isKubeconfigDocument(answer.Body):
+		problem = "the response isn't a kubeconfig document"
 	default:
 		return answer.Body, nil
 	}
-	failure := k0rdent.NewAPIErrorForOperation(answer.HTTP, nil, downloadOperation)
-	failure.Message = problem
-	return nil, failure
+	return nil, k0rdent.NewAPIErrorWithMessage(answer.HTTP, nil, downloadOperation, problem)
 }
 
 func isKubeconfigDocument(body []byte) bool {

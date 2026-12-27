@@ -196,7 +196,7 @@ resource "terraform_data" "cancel" {
 					checkFakeState(name, "active"),
 					checkFakeOperation(name, "succeeded"),
 					func(*terraform.State) error {
-						reads, cancels := providerRequestsSince(t, mark, clusterAPIPath(name))
+						reads, cancels := providerRequestsSince(t, fakeLogPath, mark, clusterAPIPath(name))
 						if reads == 0 {
 							return fmt.Errorf("the provider never read %s, so the action never ran", name)
 						}
@@ -231,9 +231,9 @@ func fakeLogSize(t *testing.T) int64 {
 // providerRequestsSince counts the provider's reads of the cluster at path,
 // and its cancels of it, in the fake's log from offset on. The harness's own
 // requests carry its user agent and aren't counted.
-func providerRequestsSince(t *testing.T, offset int64, path string) (reads, cancels int) {
+func providerRequestsSince(t *testing.T, logPath string, offset int64, path string) (reads, cancels int) {
 	t.Helper()
-	body, err := os.ReadFile(fakeLogPath)
+	body, err := os.ReadFile(logPath)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -380,22 +380,21 @@ action %[3]q "stop" {
 
 // The count the idle test rests on: only the provider's own requests to that
 // cluster count, from the offset on, so an action that never ran reads zero.
-func TestProviderRequestsSinceCountsOnlyTheProvidersLaterRequests(t *testing.T) { //nolint:paralleltest // it swaps fakeLogPath
-	saved := fakeLogPath
-	t.Cleanup(func() { fakeLogPath = saved })
-	fakeLogPath = filepath.Join(t.TempDir(), "fake.log")
+func TestProviderRequestsSinceCountsOnlyTheProvidersLaterRequests(t *testing.T) {
+	t.Parallel()
+	logPath := filepath.Join(t.TempDir(), "fake.log")
 	path := clusterAPIPath("acc-cancel-idle")
 	before := "2026/10/12 12:00:00 GET " + path + ` ua="terraform-provider-k0rdent/acc" auth=present` + "\n"
-	writeFile(t, fakeLogPath, before+
+	writeFile(t, logPath, before+
 		"2026/10/12 12:00:01 GET "+path+` ua="`+apiaudit.HarnessUserAgent+`" auth=present`+"\n"+
 		"2026/10/12 12:00:02 GET "+path+"-other"+` ua="terraform-provider-k0rdent/acc" auth=present`+"\n")
-	if reads, cancels := providerRequestsSince(t, int64(len(before)), path); reads != 0 || cancels != 0 {
+	if reads, cancels := providerRequestsSince(t, logPath, int64(len(before)), path); reads != 0 || cancels != 0 {
 		t.Errorf("counted %d reads and %d cancels in a log with none of the provider's after the mark", reads, cancels)
 	}
-	writeFile(t, fakeLogPath, before+
+	writeFile(t, logPath, before+
 		"2026/10/12 12:00:03 GET "+path+` ua="terraform-provider-k0rdent/acc" auth=present`+"\n"+
 		"2026/10/12 12:00:04 POST "+path+`/cancel ua="terraform-provider-k0rdent/acc" auth=present`+"\n")
-	if reads, cancels := providerRequestsSince(t, int64(len(before)), path); reads != 1 || cancels != 1 {
+	if reads, cancels := providerRequestsSince(t, logPath, int64(len(before)), path); reads != 1 || cancels != 1 {
 		t.Errorf("counted %d reads and %d cancels, want 1 and 1", reads, cancels)
 	}
 }

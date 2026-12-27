@@ -472,7 +472,7 @@ func writeDemoCleanupFiles(t *testing.T, dir string, count int) {
 
 func waitForDemoRemoval(t *testing.T, path string) {
 	t.Helper()
-	if !testwait.Within(t.Context(), 10*time.Second, 100*time.Microsecond, func() bool {
+	if !testwait.Within(t.Context(), 10*time.Second, 100*time.Microsecond, func(context.Context) bool {
 		_, err := os.Stat(path)
 		if err != nil && !os.IsNotExist(err) {
 			t.Fatal(err)

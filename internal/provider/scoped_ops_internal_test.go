@@ -36,7 +36,7 @@ func TestAnUpdateThatFindsTheObjectGoneSaysSo(t *testing.T) {
 			}
 			run.config = withOperationTimeout(t, run.config, "delete", "1h")
 			update := run.plan(created.state, created.private)
-			platform.reap()
+			goneDuringUpdate(platform, kind)
 			got := run.apply(context.Background(), created.state, update)
 			containsAll(t, "the update's error", strings.Join(diagnosticErrors(got.diags), "\n"),
 				"The "+kind+" disappeared during the update", "after the change answered 404")
@@ -44,6 +44,23 @@ func TestAnUpdateThatFindsTheObjectGoneSaysSo(t *testing.T) {
 				t.Errorf("state after the missing-object update = %v, want the complete created state %v", got.state, created.state)
 			}
 		})
+	}
+}
+
+// goneDuringUpdate deletes the object out of band. A kind whose update reads
+// the object it holds before changing it finds it there, and it's gone from
+// then on. A subnet or VPC peering is gone before its update starts.
+func goneDuringUpdate(platform *slowPlatform, kind string) {
+	if kind == "subnet" || kind == "VPC peering" {
+		platform.answer = nil
+		platform.reap()
+		return
+	}
+	var reads atomic.Int32
+	platform.answer = func(r *http.Request, _ map[string]any) {
+		if r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/"+platform.id) && reads.Add(1) == 1 {
+			platform.reap()
+		}
 	}
 }
 
@@ -129,6 +146,9 @@ func checkScopedUpdateUID(t *testing.T, kind string, tc updateUIDCase) {
 	platform, run := resumableRun(t, kind)
 	platform.createState = "active"
 	platform.body["uid"] = heldUpdateUID
+	if kind == "network" {
+		run.config = withValues(t, run.config, map[string]tftypes.Value{createTokenAttribute: str("held-token")})
+	}
 	run.config = withOperationTimeout(t, run.config, "create", "30s")
 	null := tftypes.NewValue(run.obj, nil)
 	created := run.apply(context.Background(), null, run.plan(null, nil))
@@ -143,7 +163,7 @@ func checkScopedUpdateUID(t *testing.T, kind string, tc updateUIDCase) {
 	attrs["display_name"] = str("after")
 	if kind == "network" {
 		attrs["tags"] = tftypes.NewValue(attrs["tags"].Type(), map[string]tftypes.Value{"team": str("after")})
-		platform.body["tags"] = map[string]any{createTokenTag(): "held-token"}
+
 	}
 	run.config = tftypes.NewValue(run.config.Type(), attrs)
 	run.config = withOperationTimeout(t, run.config, "update", "30s")
@@ -164,8 +184,8 @@ func checkScopedUpdateUID(t *testing.T, kind string, tc updateUIDCase) {
 	}
 	got := run.apply(context.Background(), created.state, update)
 	checkUpdateUIDResult(t, got.diags, platform.sent(http.MethodPatch, "")-before, tc)
-	if kind == "network" && tc.wantWrite && readsAtWrite != 1 {
-		t.Errorf("tagged update read the network %d times before its write, want once", readsAtWrite)
+	if kind == "network" && tc.wantWrite && readsAtWrite != 2 {
+		t.Errorf("tagged update read the network %d times before its write, want preflight and final check", readsAtWrite)
 	}
 }
 
@@ -199,7 +219,7 @@ func checkProjectUpdateUID(t *testing.T, tc updateUIDCase) {
 		t.Fatal(d)
 	}
 	resp := resource.UpdateResponse{State: state}
-	r := &projectResource{meta: testClusterMeta(t, server.URL, time.Minute)}
+	r := withMeta(&projectResource{}, testClusterMeta(t, server.URL, time.Minute))
 	r.Update(context.Background(), req, &resp)
 	writes := 0
 	if api.patched != nil {
@@ -224,7 +244,7 @@ func TestVPCBindingKeepsHeldUID(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			server, posts := bindingUIDServer(t, tc.changes)
-			r := &vpcSecurityGroupsResource{meta: testClusterMeta(t, server.URL, time.Minute)}
+			r := withMeta(&vpcSecurityGroupsResource{}, testClusterMeta(t, server.URL, time.Minute))
 			raw, schema := testValue(t, r, bindingValues("v1", "original"))
 			plan, _ := testValue(t, r, bindingValues("v1", "planned"))
 			state := tfsdk.State{Raw: raw, Schema: schema.Schema}
@@ -278,7 +298,7 @@ func checkConflictThenDestroy(t *testing.T, liveUID, diagnostic string) {
 	}))
 	t.Cleanup(server.Close)
 
-	r := &vpcSecurityGroupsResource{meta: testClusterMeta(t, server.URL, time.Minute)}
+	r := withMeta(&vpcSecurityGroupsResource{}, testClusterMeta(t, server.URL, time.Minute))
 	raw, schema := testValue(t, r, bindingValues("v1", "original", "floor"))
 	plan, _ := testValue(t, r, bindingValues("v1", "planned"))
 	state := tfsdk.State{Raw: raw, Schema: schema.Schema}
@@ -349,7 +369,7 @@ func checkVPCBindingUpdateUID(t *testing.T, tc updateUIDCase) {
 		platform.ServeHTTP(w, r)
 	}))
 	defer server.Close()
-	r := &vpcSecurityGroupsResource{meta: testClusterMeta(t, server.URL, time.Minute)}
+	r := withMeta(&vpcSecurityGroupsResource{}, testClusterMeta(t, server.URL, time.Minute))
 	raw, s := testValue(t, r, bindingValues("v1", "g1"))
 	state := tfsdk.State{Raw: raw, Schema: s.Schema}
 	req := resource.UpdateRequest{State: state, Plan: tfsdk.Plan{Raw: raw, Schema: s.Schema}}
@@ -390,15 +410,15 @@ func TestSecurityGroupDeleteConflictSurvivesFollowUpReadFailure(t *testing.T) {
 			c = each
 		}
 	}
-	t.Run("immediate", func(t *testing.T) { checkSecurityGroupDeleteConflict(t, c, 2) })
-	t.Run("while busy", func(t *testing.T) { checkSecurityGroupDeleteConflict(t, c, 3) })
+	t.Run("immediate", func(t *testing.T) { checkSecurityGroupDeleteConflict(t, c, 3) })
+	t.Run("while busy", func(t *testing.T) { checkSecurityGroupDeleteConflict(t, c, 4) })
 }
 
 func checkSecurityGroupDeleteConflict(t *testing.T, c deleteUIDCase, failureRead int) {
 	t.Helper()
 	read := func(_, reads int) deleteView {
 		switch {
-		case reads == 1:
+		case reads <= 2:
 			return deleteView{uid: heldDeleteUID, state: "active"}
 		case reads < failureRead:
 			return deleteView{uid: heldDeleteUID, state: c.busy}
@@ -457,15 +477,15 @@ func TestARefusedDeleteGetsTheKindsOwnExplanation(t *testing.T) {
 		case r.Method == http.MethodDelete:
 			writeTestError(t, w, http.StatusConflict, "in use")
 		default:
-			writeJSON(w, map[string]any{"id": "sg", "state": "active"})
+			writeJSON(w, map[string]any{"id": "sg", "uid": identityHeld, "state": "active"})
 		}
 	}))
 	defer server.Close()
-	r := &securityGroupResource{meta: testClusterMeta(t, server.URL, time.Minute)}
+	r := withMeta(&securityGroupResource{}, testClusterMeta(t, server.URL, time.Minute))
 	raw, s := testValue(t, r, map[string]tftypes.Value{"id": str("sg"), "region": str("test"), "project": str("test")})
 	state := tfsdk.State{Raw: raw, Schema: s.Schema}
 	resp := resource.DeleteResponse{State: state}
-	r.Delete(context.Background(), resource.DeleteRequest{State: state}, &resp)
+	r.Delete(context.Background(), heldDelete(t, state, identityHeld), &resp)
 
 	if !resp.Diagnostics.HasError() {
 		t.Fatal("a 409 to the delete was not reported")

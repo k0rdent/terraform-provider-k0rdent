@@ -48,7 +48,7 @@ func TestAGroupThatFailsAfterCreateSaysWhy(t *testing.T) {
 			body := deletingGroupBody("failed")
 			body["stateReason"], body["stateMessage"] = tc.reason, sentence+tc.message
 			platform := &pendingPlatform{body: body}
-			r := &instanceGroupResource{meta: testClusterMeta(t, platform.serve(t).URL, time.Minute)}
+			r := withMeta(&instanceGroupResource{}, testClusterMeta(t, platform.serve(t).URL, time.Minute))
 			planRaw, s := testValue(t, r, with(opsGroup("active"), map[string]tftypes.Value{
 				"ssh_access": tc.access, "state": tftypes.NewValue(tftypes.String, tftypes.UnknownValue),
 			}))
@@ -118,7 +118,9 @@ func TestInstanceGroupScaleUsesRepresentablePoolSizes(t *testing.T) {
 				return m
 			}
 			plan, state := instanceGroupModel{NodePool: pools(tc.size)}, instanceGroupModel{NodePool: pools(1)}
-			scaled, diags := r.scaleUp(t.Context(), clusterTarget{region: "test", project: "test"}, "pig", plan, state)
+			const uid = "00000000-0000-4000-8000-0000000000e3"
+			scale, diags := r.scaleUp(scaleContext(t.Context(), r, "pig", uid), clusterTarget{region: "test", project: "test"}, deleteIdentity{id: "pig", uid: uid}, plan, state, nil)
+			scaled := scale.targets.Len() != 0
 			if scaled != tc.want {
 				t.Errorf("scaled = %v, want %v", scaled, tc.want)
 			}
@@ -146,12 +148,14 @@ func groupSizeFixture(t *testing.T) (*instanceGroupResource, <-chan int64) {
 				w.WriteHeader(http.StatusCreated)
 			}
 		}
-		if err := json.NewEncoder(w).Encode(deletingGroupBody("active")); err != nil {
+		group := deletingGroupBody("active")
+		group["uid"] = "00000000-0000-4000-8000-0000000000e3"
+		if err := json.NewEncoder(w).Encode(group); err != nil {
 			t.Errorf("writing test group: %v", err)
 		}
 	}))
 	t.Cleanup(server.Close)
-	return &instanceGroupResource{meta: testClusterMeta(t, server.URL, time.Minute)}, sent
+	return withMeta(&instanceGroupResource{}, testClusterMeta(t, server.URL, time.Minute)), sent
 }
 
 func checkGroupSizeFixture(t *testing.T, size int64, want bool, sent <-chan int64, diags diag.Diagnostics) {
@@ -175,7 +179,7 @@ func checkGroupSizeFixture(t *testing.T, size int64, want bool, sent <-chan int6
 // refuses it too, without saying that `node_pool` is the field to fill in.
 func TestAGroupCreateThatNamesNoPoolIsRefusedBeforeItIsSent(t *testing.T) {
 	platform := &pendingPlatform{body: deletingGroupBody("active")}
-	r := &instanceGroupResource{meta: testClusterMeta(t, platform.serve(t).URL, time.Minute)}
+	r := withMeta(&instanceGroupResource{}, testClusterMeta(t, platform.serve(t).URL, time.Minute))
 	pool := tftypes.Object{AttributeTypes: map[string]tftypes.Type{"size": tftypes.Number}}
 	planRaw, s := testValue(t, r, with(opsGroup("active"), map[string]tftypes.Value{
 		"node_pool": tftypes.NewValue(tftypes.Map{ElementType: pool}, nil),

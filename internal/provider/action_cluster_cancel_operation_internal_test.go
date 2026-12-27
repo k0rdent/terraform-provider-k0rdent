@@ -3,6 +3,7 @@ package provider
 import (
 	"context"
 	"net/http"
+	"os"
 	"strings"
 	"sync"
 	"testing"
@@ -148,10 +149,13 @@ func TestCancelActionLeavesAnOperationItWasNotAskedToCancel(t *testing.T) {
 		t.Errorf("the cluster is %s, want it still updating", api.state)
 	}
 	said := got.said()
-	for _, want := range []string{"op-7", "op-8", "updating", "Nothing was cancelled"} {
+	for _, want := range []string{"op-7", "op-8", "updating", "Nothing was cancelled", "set `execution_id` to it explicitly"} {
 		if !strings.Contains(said, want) {
 			t.Errorf("the error never said %q:\n%s", want, said)
 		}
+	}
+	if strings.Contains(said, "leave `execution_id` out") {
+		t.Errorf("the pinned mismatch still recommends dropping the pin:\n%s", said)
 	}
 }
 
@@ -205,16 +209,16 @@ func TestCancelActionWhenTheOperationFinishesFirst(t *testing.T) {
 // one was never asked about, so it isn't chased the way a destroy chases it:
 // the action stops and names it.
 func TestCancelActionDoesNotChaseANewOperation(t *testing.T) {
-	api := &cancelAPI{state: "updating", moves: 1}
+	api := &cancelAPI{state: "updating", execution: "op-first", moves: 1}
 	got := api.invoke(t, nil, time.Minute)
 	if !got.diags.HasError() {
 		t.Fatal("a cancel refused for a stale operation reported success")
 	}
-	if got := strings.Join(api.sent, " "); got != "e1" {
-		t.Errorf("cancels named %q, want only e1", got)
+	if got := strings.Join(api.sent, " "); got != "op-first" {
+		t.Errorf("cancels named %q, want only op-first", got)
 	}
 	said := got.said()
-	for _, want := range []string{"e1", "e2", "409", "again"} {
+	for _, want := range []string{"op-first", "e2", "409", `explicitly set ` + "`execution_id = \"e2\"`"} {
 		if !strings.Contains(said, want) {
 			t.Errorf("the error never said %q:\n%s", want, said)
 		}
@@ -224,16 +228,19 @@ func TestCancelActionDoesNotChaseANewOperation(t *testing.T) {
 // A refusal the action can't settle by reading again is the platform's answer,
 // with its status and request id.
 func TestCancelActionReportsARefusedCancel(t *testing.T) {
-	api := &cancelAPI{state: "creating", cancelStatus: http.StatusGatewayTimeout}
+	api := &cancelAPI{state: "creating", execution: "op-first", cancelStatus: http.StatusGatewayTimeout}
 	got := api.invoke(t, nil, time.Minute)
 	if !got.diags.HasError() {
 		t.Fatal("a refused cancel reported success")
 	}
 	said := got.said()
-	for _, want := range []string{"504", "req-cancel-1", "creating"} {
+	for _, want := range []string{"504", "req-cancel-1", "creating", `execution_id = "op-first"`} {
 		if !strings.Contains(said, want) {
 			t.Errorf("the error never said %q:\n%s", want, said)
 		}
+	}
+	if strings.Contains(said, "Invoking again is safe either way") {
+		t.Errorf("the error calls an unpinned retry safe:\n%s", said)
 	}
 }
 
@@ -349,6 +356,32 @@ func TestPlanningTheCancelSaysWhatItWillStop(t *testing.T) {
 	}
 }
 
+func TestCancelPlanWarningDescribesPartialScaleUp(t *testing.T) {
+	api := &cancelAPI{state: "updating", execution: "op-first"}
+	server := api.serve(t)
+	act := &clusterCancelOperationAction{meta: testClusterMeta(t, server.URL, time.Minute)}
+	cfg := actionConfig(t, act, map[string]tftypes.Value{"cluster_id": str("c1")})
+	var resp action.ModifyPlanResponse
+	act.ModifyPlan(context.Background(), action.ModifyPlanRequest{Config: cfg}, &resp)
+	said := invoked{diags: resp.Diagnostics}.said()
+	containsAll(t, "cancel plan warning", said,
+		"scale stopped before any change", "old node counts", "partially joined scale-up",
+		"hadn't joined", "next plan reads the node counts the platform retained")
+}
+
+func TestCancelDocumentationDescribesPartialScaleUp(t *testing.T) {
+	body, err := os.ReadFile("../../docs/actions/cluster_cancel_operation.md")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{"scale stopped before any change", "old node counts", "partially joined scale-up",
+		"hadn't joined", "next plan reads the node counts the platform retained"} {
+		if !strings.Contains(string(body), want) {
+			t.Errorf("generated cancel documentation does not say %q", want)
+		}
+	}
+}
+
 // A cluster id that isn't known until apply, such as one a resource in the
 // same run creates, leaves the plan nothing to read, so it sends nothing.
 func TestPlanningTheCancelOfAnUnknownClusterReadsNothing(t *testing.T) {
@@ -409,23 +442,28 @@ func TestCancelActionRefusalAdviceFitsTheStatus(t *testing.T) {
 		{http.StatusGatewayTimeout, []string{"may have landed", "Read the cluster", "already cancelled"}, []string{"as it was"}},
 	} {
 		t.Run(http.StatusText(tc.status), func(t *testing.T) {
-			api := &cancelAPI{state: "creating", cancelStatus: tc.status}
-			got := api.invoke(t, nil, time.Minute)
-			if !got.diags.HasError() {
-				t.Fatal("a refused cancel reported success")
-			}
-			said := got.said()
-			for _, w := range tc.want {
-				if !strings.Contains(said, w) {
-					t.Errorf("the error never said %q:\n%s", w, said)
-				}
-			}
-			for _, w := range tc.not {
-				if strings.Contains(said, w) {
-					t.Errorf("the error said %q:\n%s", w, said)
-				}
-			}
+			checkCancelRefusalAdvice(t, tc.status, tc.want, tc.not)
 		})
+	}
+}
+
+func checkCancelRefusalAdvice(t *testing.T, status int, want, forbidden []string) {
+	t.Helper()
+	api := &cancelAPI{state: "creating", cancelStatus: status}
+	got := api.invoke(t, nil, time.Minute)
+	if !got.diags.HasError() {
+		t.Fatal("a refused cancel reported success")
+	}
+	said := got.said()
+	for _, w := range want {
+		if !strings.Contains(said, w) {
+			t.Errorf("the error never said %q:\n%s", w, said)
+		}
+	}
+	for _, w := range forbidden {
+		if strings.Contains(said, w) {
+			t.Errorf("the error said %q:\n%s", w, said)
+		}
 	}
 }
 
@@ -489,18 +527,20 @@ func TestCancelActionSaysWhereTheClusterWentAfterTheCancel(t *testing.T) {
 // The action says how an accepted cancel ended, from the operation the
 // settled cluster reports. Only `cancelled` says it cancelled anything, and
 // every other end succeeds with a warning that says what happened instead.
+type cancelEndedCase struct {
+	name     string
+	after    clusterNow
+	progress string
+	warning  string // "" for none
+}
+
 func TestTheCancelActionSaysHowTheCancelEnded(t *testing.T) {
 	was := clusterNow{found: true, state: k0rdent.ClusterStateCreating, execution: "e1",
 		status: k0rdent.OperationStatusRunning}
 	settled := func(state k0rdent.ClusterState, execution string, status k0rdent.OperationStatus) clusterNow {
 		return clusterNow{found: true, state: state, execution: execution, status: status}
 	}
-	for _, tc := range []struct {
-		name     string
-		after    clusterNow
-		progress string
-		warning  string // "" for none
-	}{
+	for _, tc := range []cancelEndedCase{
 		{"cancelled", settled(k0rdent.ClusterStateFailed, "e1", k0rdent.OperationStatusCancelled),
 			"Cancelled operation e1. Cluster c1 is failed, with nothing in flight.", ""},
 		{"finished anyway", settled(k0rdent.ClusterStateActive, "e1", k0rdent.OperationStatusSucceeded),
@@ -509,28 +549,36 @@ func TestTheCancelActionSaysHowTheCancelEnded(t *testing.T) {
 			"Operation e1 failed before the cancel took effect. Cluster c1 is failed.", "reads `failed`"},
 		{"another operation", settled(k0rdent.ClusterStateActive, "e2", k0rdent.OperationStatusSucceeded),
 			"Cluster c1 is active.", "operation `e2` reading `succeeded`"},
+		{"another cancelled operation", settled(k0rdent.ClusterStateFailed, "e2", k0rdent.OperationStatusCancelled),
+			"Cluster c1 is failed.", "operation `e2` reading `cancelled`"},
+		{"cancelled without the original id", settled(k0rdent.ClusterStateFailed, "", k0rdent.OperationStatusCancelled),
+			"Cluster c1 is failed.", "named no operation"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			var diags diag.Diagnostics
-			var said []string
-			run := cancelRun{id: "c1", diags: &diags,
-				send: func(e action.InvokeProgressEvent) { said = append(said, e.Message) }}
-			run.ended(context.Background(), was, tc.after)
-			if len(said) != 1 || said[0] != tc.progress {
-				t.Errorf("progress = %q, want %q", said, tc.progress)
-			}
-			if diags.HasError() {
-				t.Fatalf("an accepted cancel failed the action: %v", diags)
-			}
-			switch {
-			case tc.warning == "" && len(diags.Warnings()) > 0:
-				t.Errorf("warned on a cancel that landed: %v", diags.Warnings())
-			case tc.warning != "" && (len(diags.Warnings()) != 1 || !strings.Contains(diags.Warnings()[0].Detail(), tc.warning)):
-				t.Errorf("the warning doesn't say %q: %v", tc.warning, diags.Warnings())
-			case tc.warning != "" && tc.name != "another operation" &&
-				!strings.Contains(diags.Warnings()[0].Detail(), "Nothing was cancelled"):
-				t.Errorf("the warning doesn't say nothing was cancelled: %v", diags.Warnings())
-			}
+			checkCancelEnded(t, was, tc)
 		})
+	}
+}
+
+func checkCancelEnded(t *testing.T, was clusterNow, tc cancelEndedCase) {
+	var diags diag.Diagnostics
+	var said []string
+	run := cancelRun{id: "c1", diags: &diags,
+		send: func(e action.InvokeProgressEvent) { said = append(said, e.Message) }}
+	run.ended(context.Background(), was, tc.after)
+	if len(said) != 1 || said[0] != tc.progress {
+		t.Errorf("progress = %q, want %q", said, tc.progress)
+	}
+	if diags.HasError() {
+		t.Fatalf("an accepted cancel failed the action: %v", diags)
+	}
+	switch {
+	case tc.warning == "" && len(diags.Warnings()) > 0:
+		t.Errorf("warned on a cancel that landed: %v", diags.Warnings())
+	case tc.warning != "" && (len(diags.Warnings()) != 1 || !strings.Contains(diags.Warnings()[0].Detail(), tc.warning)):
+		t.Errorf("the warning doesn't say %q: %v", tc.warning, diags.Warnings())
+	case (tc.name == "finished anyway" || tc.name == "failed first") &&
+		!strings.Contains(diags.Warnings()[0].Detail(), "Nothing was cancelled"):
+		t.Errorf("the warning doesn't say nothing was cancelled: %v", diags.Warnings())
 	}
 }

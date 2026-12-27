@@ -1,19 +1,17 @@
 package acceptance
 
 import (
-	"fmt"
 	"net/http"
-	"path/filepath"
-	"strings"
+	"sync/atomic"
 	"testing"
 
-	"github.com/k0rdent/terraform-provider-k0rdent/internal/provider"
+	tfjson "github.com/hashicorp/terraform-json"
 )
 
 func pipelineCreateOmittedUID(t *testing.T) {
 	p := newPipelineRun(t, "create-omit", false)
 	defer p.verifyBackend()
-	out, code, _ := p.applyWithOmittedUID(1)
+	out, code, _ := p.applyWithOmittedUID("")
 	platform := p.observe()
 	p.owned[platform.UID] = true
 	p.requireActiveStateRejected(platform.UID)
@@ -26,10 +24,23 @@ func pipelineCreateOmittedUID(t *testing.T) {
 func pipelineAdoptOmittedUID(t *testing.T) {
 	p := newPipelineRun(t, "adopt-omit", false)
 	defer p.verifyBackend()
-	uid := p.seedDirectAdoption()
-	out, code, start := p.applyWithOmittedUID(2)
-	mustSay(t, "omitted UID adoption refusal", out, "Nothing was adopted. Plan again")
-	p.checkFailedApply("omitted-uid-initial", out, code, 1)
+	uid := p.seed(p.token)
+	p.addEnv("TF_VAR_adopt_only", "true")
+	start := p.recorder.mark()
+	var omitted atomic.Bool
+	p.editReads(func(row map[string]any) int {
+		if row["uid"] == uid {
+			delete(row, "uid")
+			omitted.Store(true)
+		}
+		return http.StatusOK
+	})
+	out, _ := p.plan("omitted-uid-import", 1)
+	p.editReads(nil)
+	if !omitted.Load() {
+		t.Fatal("the import never read the seeded UID")
+	}
+	mustSay(t, "omitted UID import refusal", out, "Cannot import a cluster without a matching ID and UID")
 	p.requireNoManagedState()
 	p.requireNoWrites(start, "omitted UID adoption")
 	p.requireNoRuntimeReads(start)
@@ -44,19 +55,16 @@ func pipelineAdoptOmittedUID(t *testing.T) {
 func pipelineAdoptReadbackOmittedUID(t *testing.T) {
 	p := newPipelineRun(t, "adopt-readback-omit", false)
 	defer p.verifyBackend()
-	uid := p.seedDirectAdoption()
-	out, code, start := p.applyWithOmittedUID(4)
-	mustSay(t, "omitted UID adopt readback", out, "Warning: Could not confirm the cluster after create", "Could not confirm the cluster's identity")
-	p.checkFailedApply("omitted-uid-initial", out, code, 0)
-	p.checkHeldUID(uid, true)
+	uid := p.seed(p.token)
+	p.addEnv("TF_VAR_adopt_only", "true")
+	out, code, start := p.applyWithOmittedUID(uid)
+	mustSay(t, "omitted UID adopt readback", out, "Could not confirm the cluster's identity", "Nothing was written", "Plan again")
+	p.checkFailedApply("omitted-uid-initial", out, code, 1)
+	// Core commits the import before attempting the adoption update.
+	p.checkState(uid, "active", true)
 	if got := p.observe().UID; got != uid {
 		t.Fatalf("adopt readback changed the platform UID from %s to %s", uid, got)
 	}
-	_, plan := p.plan("omitted-uid-adopt-again", 0)
-	if actions := pipelineActions(plan); len(actions) > 1 || len(actions) == 1 && actions[0] != "update" {
-		t.Fatalf("adopt plan after a readback refusal didn't keep the cluster: %v", actions)
-	}
-	p.failedKeyedChange(plan)
 	p.requireNoWrites(start, "omitted UID adopt readback")
 	p.requireNoRuntimeReads(start)
 	p.requireCreates(1)
@@ -64,40 +72,49 @@ func pipelineAdoptReadbackOmittedUID(t *testing.T) {
 	p.require404()
 }
 
-func (p *pipelineRun) seedDirectAdoption() string {
-	p.t.Helper()
-	// Use the resource's adopt-only Create path rather than the guide's import
-	// block. Keep the same keyed address as the other pipeline cases.
-	resource := fmt.Sprintf("resource %q \"test\" {\n", clusterType)
-	config := strings.Replace(pipelineModuleConfig(true), resource,
-		resource+"  for_each          = toset([var.cluster_id])\n", 1)
-	config += fmt.Sprintf("\nprovider %q {\n  endpoint = %q\n}\n", provider.ProviderTypeName, p.recorder.endpoint)
-	writeFile(p.t, filepath.Join(p.dir, "main.tf"), config)
-	uid := p.seed(p.token)
-	p.addEnv("TF_VAR_adopt_only", "true")
-	return uid
+// Require the saved import plan to identify the original cluster.
+func requireAdoptionImport(t *testing.T, plan *tfjson.Plan, address, uid string) {
+	t.Helper()
+	changes := pipelineManagedChanges(plan)
+	if len(changes) != 1 || changes[0].Address != address {
+		t.Fatalf("expected a single managed change for %s", address)
+	}
+	change := changes[0].Change
+	before, ok := change.Before.(map[string]any)
+	if change.Importing == nil || !change.Actions.Update() || !ok || uid == "" || before["uid"] != uid {
+		t.Fatalf("expected an import of UID %q and an adoption update at %s", uid, address)
+	}
 }
 
-func (p *pipelineRun) applyWithOmittedUID(first int) (string, int, int) {
+func (p *pipelineRun) applyWithOmittedUID(adoptUID string) (string, int, int) {
 	p.t.Helper()
 	start := p.recorder.mark()
 	_, plan := p.plan("omitted-uid-initial", 0)
-	p.failedKeyedChange(plan)
-	reads, omissions := 0, 0
+	if adoptUID != "" {
+		requireAdoptionImport(p.t, plan, p.keyedAddress(), adoptUID)
+		p.requireNoManagedState()
+	} else {
+		p.failedKeyedChange(plan)
+	}
+	var reads, omissions atomic.Int32
 	p.editReads(func(row map[string]any) int {
-		reads++
-		if reads >= first {
-			delete(row, "uid")
-			omissions++
+		n := reads.Add(1)
+		if adoptUID != "" && (n != 2 || row["uid"] != adoptUID || row["state"] != "active") {
+			return http.StatusOK
 		}
+		delete(row, "uid")
+		omissions.Add(1)
 		return http.StatusOK
 	})
 	out, code := p.runUnthrottled(func() {}, "apply", "-input=false", "omitted-uid-initial.tfplan")
 	p.editReads(nil)
-	if omissions == 0 {
-		p.t.Fatalf("omitted UID fixture never fired in %d reads (starts at %d)", reads, first)
+	if adoptUID != "" && reads.Load() != 2 {
+		p.t.Fatalf("adoption apply made %d successful cluster reads, want two reads", reads.Load())
 	}
-	p.t.Logf("omitted UID fixture: %d of %d reads, starting at read %d", omissions, reads, first)
+	if omissions.Load() == 0 {
+		p.t.Fatal("omitted UID fixture never fired")
+	}
+	p.t.Logf("omitted UID on %d reads", omissions.Load())
 	return out, code, start
 }
 

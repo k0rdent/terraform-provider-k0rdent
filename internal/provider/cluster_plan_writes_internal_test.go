@@ -80,37 +80,42 @@ func TestClusterPlanWriteGuardRejectsReassignedAttribute(t *testing.T) {
 		"address alias":           `alias := &name; *alias = "id"`,
 	} {
 		t.Run(name, func(t *testing.T) {
-			fset := token.NewFileSet()
-			file, err := parser.ParseFile(fset, "fixture.go", `package fixture
+			checkReassignedAttribute(t, reassignment)
+		})
+	}
+}
+
+func checkReassignedAttribute(t *testing.T, reassignment string) {
+	t.Helper()
+	fset := token.NewFileSet()
+	file, err := parser.ParseFile(fset, "fixture.go", `package fixture
 func use(string) {}
 func f() {
 	name := "node_count"
 	`+reassignment+`
 	use(name)
 }`, 0)
-			if err != nil {
-				t.Fatal(err)
-			}
-			info := destroyRuleTypeInfo()
-			pkg, err := new(types.Config).Check("fixture", fset, []*ast.File{file}, info)
-			if err != nil {
-				t.Fatal(err)
-			}
-			c := checkedPackage{fset: fset, files: []*ast.File{file}, info: info, pkg: pkg}
-			var call *ast.CallExpr
-			ast.Inspect(file, func(n ast.Node) bool {
-				if candidate, ok := n.(*ast.CallExpr); ok {
-					call = candidate
-				}
-				return true
-			})
-			if call == nil {
-				t.Fatal("the fixture has no attribute use")
-			}
-			if names, ok := attributeNames(info, localDefinitions(c), call.Args[0]); ok {
-				t.Fatalf("a reassigned attribute resolved to its initial value %v", names)
-			}
-		})
+	if err != nil {
+		t.Fatal(err)
+	}
+	info := destroyRuleTypeInfo()
+	pkg, err := new(types.Config).Check("fixture", fset, []*ast.File{file}, info)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := checkedPackage{fset: fset, files: []*ast.File{file}, info: info, pkg: pkg}
+	var call *ast.CallExpr
+	ast.Inspect(file, func(n ast.Node) bool {
+		if candidate, ok := n.(*ast.CallExpr); ok {
+			call = candidate
+		}
+		return true
+	})
+	if call == nil {
+		t.Fatal("the fixture has no attribute use")
+	}
+	if names, ok := attributeNames(info, localDefinitions(c), call.Args[0]); ok {
+		t.Fatalf("a reassigned attribute resolved to its initial value %v", names)
 	}
 }
 
@@ -706,8 +711,8 @@ func writesPlan(info *types.Info, lhs ast.Expr) bool {
 }
 
 // localDefinitions maps each variable to the expression it was defined from: a
-// `:=` or `var` right-hand side, or the range statement that binds it. A later
-// plain assignment clears the definition so path resolution fails closed.
+// `:=` or `var` right-hand side, or the range statement that binds it.
+// A later plain assignment clears the definition so path resolution fails closed.
 func localDefinitions(c checkedPackage) map[types.Object]ast.Node {
 	defs := map[types.Object]ast.Node{}
 	for _, file := range c.files {

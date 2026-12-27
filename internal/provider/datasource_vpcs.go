@@ -173,7 +173,7 @@ func (d *vpcsDataSource) Schema(_ context.Context, _ datasource.SchemaRequest, r
 			},
 		},
 	}
-	documentDataSourceSchema(&resp.Schema)
+	documentDataSourceSchema(&resp.Schema, &resp.Diagnostics)
 }
 
 func (d *vpcsDataSource) Configure(_ context.Context, req datasource.ConfigureRequest, resp *datasource.ConfigureResponse) {
@@ -263,7 +263,7 @@ func (d *vpcDataSource) Schema(_ context.Context, _ datasource.SchemaRequest, re
 			"required `id`.",
 		Attributes: attrs,
 	}
-	documentDataSourceSchema(&resp.Schema)
+	documentDataSourceSchema(&resp.Schema, &resp.Diagnostics)
 }
 
 func (d *vpcDataSource) Configure(_ context.Context, req datasource.ConfigureRequest, resp *datasource.ConfigureResponse) {

@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -278,7 +279,10 @@ func (r *destroyReplay) scripted(ctx context.Context, w http.ResponseWriter, cal
 }
 
 // phasesOf names the model phases a provider call leaves: the platform steps
-// the model takes in those phases happen before it.
+// the model takes in those phases happen before it. Every write follows the
+// ownership gate's read (ownership_gate.go#managedWrite). After a refused
+// DELETE and its confirming read, a GET before the model's cancel is that
+// gate read: the provider is still in the cancel phase, not waiting.
 func (r *destroyReplay) phasesOf(call formalRequest) []string {
 	switch {
 	case call.method == http.MethodDelete:
@@ -291,6 +295,8 @@ func (r *destroyReplay) phasesOf(call formalRequest) []string {
 		return []string{"wait-delete"}
 	case (r.lastWrite == "lost" || r.lastWrite == "refused") && r.gets == 0:
 		return []string{"confirm", "confirm-lost"}
+	case r.lastWrite == "refused" && r.cancels < r.stage.cancels:
+		return []string{"cancel"}
 	case r.lastWrite == "lost" || r.lastWrite == "admitted":
 		return []string{"wait-delete"}
 	default:
@@ -360,7 +366,7 @@ func (r *destroyReplay) deleteCall(ctx context.Context, w http.ResponseWriter, c
 	if reply.status < 300 {
 		r.lastWrite = "admitted"
 	}
-	writeReply(w, reply)
+	r.err = errors.Join(r.err, writeReply(w, reply))
 }
 
 // forwardDelete sends a DELETE to the fake and counts it against the cluster
@@ -379,7 +385,7 @@ func (r *destroyReplay) relay(ctx context.Context, w http.ResponseWriter, call f
 		http.Error(w, err.Error(), http.StatusBadGateway)
 		return
 	}
-	writeReply(w, reply)
+	r.err = errors.Join(r.err, writeReply(w, reply))
 }
 
 // loseAnswer loses a DELETE's answer three ways in turn: a 504, a 502 and a
@@ -397,12 +403,13 @@ func (r *destroyReplay) loseAnswer(w http.ResponseWriter) {
 	}
 }
 
-func writeReply(w http.ResponseWriter, reply formalReply) {
+func writeReply(w http.ResponseWriter, reply formalReply) error {
 	for header, values := range reply.header {
 		w.Header()[header] = values
 	}
 	w.WriteHeader(reply.status)
-	_, _ = w.Write(reply.body) //nolint:errcheck // The provider sees a short body as a transport error.
+	_, err := w.Write(reply.body)
+	return err
 }
 
 func (r *destroyReplay) fail(w http.ResponseWriter, err error) {
@@ -743,6 +750,9 @@ func (k destroyReplayKind) run(t *testing.T, endpoint string, fake *fakeserver.F
 	}
 	if k.id != "" {
 		values["id"] = str(k.id)
+	}
+	if k.suffix == securityGroupResourceSuffix {
+		values["ingress"] = ruleList(t, &securityGroupResource{}, "ingress", 1)
 	}
 	for name, v := range k.config {
 		values[name] = v

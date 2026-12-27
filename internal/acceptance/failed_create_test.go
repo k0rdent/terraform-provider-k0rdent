@@ -48,7 +48,7 @@ func TestAccCluster_FailedCreateReplacesTheRecordedUID(t *testing.T) { //nolint:
 			if tc.keep {
 				mustSay(t, "kept create", out, "Warning: The platform failed the cluster create", "Error: Resource postcondition failed")
 			} else {
-				mustSay(t, "tainted create", out, "Error: The cluster did not become active", "The next apply plans to replace it")
+				mustSay(t, "tainted create", out, "Error: The cluster did not become active", "To keep the current row, run `terraform untaint <address>` before applying")
 			}
 			uid := assertCreateOutcome(t, c, name, "failed", !tc.keep)
 			c.write(importedFailed(name, name, settings))
@@ -90,7 +90,8 @@ func TestAccCluster_KeptCreateReadbackFailureDoesNotReplace(t *testing.T) {
 	if code != 1 {
 		t.Fatalf("create failed at readback exited %d:\n%s", code, out)
 	}
-	mustSay(t, "failed readback", out, "Warning: The platform failed the cluster create", "Error: Resource postcondition failed",
+	mustNotSay(t, "failure after activation", out, "The platform failed the cluster create")
+	mustSay(t, "failed readback", out, "Warning: The cluster reported failure after becoming active", "Error: Resource postcondition failed",
 		"INSUFFICIENT_CAPACITY", "apply again later", "Request id: capacity-readback-cluster")
 	assertCreateOutcome(t, c, name, "failed", false)
 	mustNotSay(t, "plan after failed readback", c.must("plan"), "1 to destroy", "must be replaced")

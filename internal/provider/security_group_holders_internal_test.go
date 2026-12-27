@@ -35,7 +35,7 @@ func TestAGroupHeldByAFailedClusterSaysWhatNext(t *testing.T) {
 			server := httptest.NewServer(mux)
 			t.Cleanup(server.Close)
 
-			r := &securityGroupResource{meta: testClusterMeta(t, server.URL, time.Minute)}
+			r := withMeta(&securityGroupResource{}, testClusterMeta(t, server.URL, time.Minute))
 			var diags diag.Diagnostics
 			r.nameTheHolders(context.Background(), clusterTarget{region: "test", project: "test"}, "sg", &diags)
 			if diags.WarningsCount() != 1 {

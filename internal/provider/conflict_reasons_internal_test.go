@@ -10,6 +10,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/hashicorp/terraform-plugin-framework/resource"
@@ -293,7 +294,9 @@ type groupCreatePlatform struct {
 }
 
 func (p *groupCreatePlatform) serve(t *testing.T) *httptest.Server {
-	group, err := json.Marshal(deletingGroupBody("active"))
+	made := deletingGroupBody("active")
+	made["uid"] = "00000000-0000-4000-8000-0000000000dd"
+	group, err := json.Marshal(made)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -324,7 +327,7 @@ func (p *groupCreatePlatform) serve(t *testing.T) *httptest.Server {
 
 func createGroup(t *testing.T, p *groupCreatePlatform) (resource.CreateResponse, int) {
 	t.Helper()
-	r := &instanceGroupResource{meta: testClusterMeta(t, p.serve(t).URL, time.Minute)}
+	r := withMeta(&instanceGroupResource{}, testClusterMeta(t, p.serve(t).URL, time.Minute))
 	planRaw, s := testValue(t, r, with(opsGroup("active"), map[string]tftypes.Value{
 		"state": tftypes.NewValue(tftypes.String, tftypes.UnknownValue),
 	}))
@@ -399,6 +402,55 @@ func TestACreateThatLostARaceIsNotSentAgainWhenTheReadFails(t *testing.T) {
 	}
 }
 
+// Exercise the resource entry points so dropping either resource's wait
+// configuration cannot silently fall back to the default poll interval.
+func TestCreateRetriesUseConfiguredPollInterval(t *testing.T) {
+	for _, kind := range []string{"cluster", "instance group"} {
+		t.Run(kind, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				const interval = 7 * time.Millisecond
+				var posts []time.Time
+				client := testHandlerClient(t, http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+					if req.Method == http.MethodGet {
+						writeTestError(t, w, http.StatusNotFound, "not found")
+						return
+					}
+					posts = append(posts, time.Now())
+					w.Header().Set("Content-Type", "application/json")
+					w.WriteHeader(http.StatusConflict)
+					if _, err := w.Write([]byte(conflictV14(conflictVersion))); err != nil {
+						t.Error(err)
+					}
+				}))
+				meta := &Meta{Client: client, Region: "test", Project: "test",
+					Wait: waitConfig{Timeout: time.Minute, Interval: interval}}
+				var r resource.Resource
+				var plan tfsdk.Plan
+				if kind == "cluster" {
+					r = withMeta(&clusterResource{}, meta)
+					plan = tfsdk.Plan(testClusterState(t, "c1", "/v1/regions/test/compute/cluster-types/test"))
+				} else {
+					r = withMeta(&instanceGroupResource{}, meta)
+					raw, s := testValue(t, r, with(opsGroup("active"), map[string]tftypes.Value{
+						"state": tftypes.NewValue(tftypes.String, tftypes.UnknownValue),
+					}))
+					plan = tfsdk.Plan{Raw: raw, Schema: s.Schema}
+				}
+				resp := resource.CreateResponse{State: tfsdk.State{Raw: tftypes.NewValue(plan.Raw.Type(), nil), Schema: plan.Schema}}
+				freshPrivate(t, &resp.Private, nil)
+				r.Create(t.Context(), resource.CreateRequest{Plan: plan}, &resp)
+				if len(posts) != 3 || !resp.Diagnostics.HasError() || !strings.Contains(diagText(resp.Diagnostics), conflictVersion) {
+					t.Fatalf("posts=%d, want three refused attempts: %s", len(posts), diagText(resp.Diagnostics))
+				}
+				first, second := posts[1].Sub(posts[0]), posts[2].Sub(posts[1])
+				if first > interval || second > 2*interval || first+second == 0 {
+					t.Errorf("retry pauses %s, %s exceed %s, %s or both missing", first, second, interval, 2*interval)
+				}
+			})
+		})
+	}
+}
+
 // raceCreate is a converging create whose first `refuse` sends lose a race,
 // with the pauses between sends recorded rather than slept.
 func raceCreate(refuse int, sleepErr error) (convergingCreate, *int, *[]time.Duration) {
@@ -412,7 +464,7 @@ func raceCreate(refuse int, sleepErr error) (convergingCreate, *int, *[]time.Dur
 				body := conflictV14("CONFLICT_VERSION")
 				return createAnswer{resp: answer(http.StatusConflict, "", body), body: []byte(body)}
 			}
-			return createAnswer{resp: answer(http.StatusCreated, "", "{}")}
+			return answerCreated("c1")
 		},
 		lookup:    func(context.Context, string) createLookup { return createLookup{} },
 		retryOn:   []string{conflictVersion},

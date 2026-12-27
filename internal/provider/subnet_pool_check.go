@@ -89,10 +89,31 @@ func subnetAllocationChanged(ctx context.Context, state tfsdk.State, pool types.
 		state.GetAttribute(ctx, path.Root(namePrefixLength), &priorLength).HasError() {
 		return false
 	}
-	return !priorPool.Equal(pool) || !priorLength.Equal(length)
+	return !priorLength.Equal(length) || !sameSubnetPool(ctx, state, priorPool, pool)
+}
+
+func sameSubnetPool(ctx context.Context, state tfsdk.State, prior, planned types.String) bool {
+	if prior.Equal(planned) {
+		return true
+	}
+	if prior.IsNull() {
+		// Cluster-provisioned subnets omit addressPool. The first configured
+		// value records it in state without allocating a new subnet.
+		_, owned := platformOwner(ctx, nameClusterID, "", state)
+		return owned
+	}
+	var region types.String
+	if state.GetAttribute(ctx, path.Root(nameRegion), &region).HasError() {
+		return false
+	}
+	oldRegion, oldID, oldOK := addressPoolRef(prior.ValueString(), region)
+	newRegion, newID, newOK := addressPoolRef(planned.ValueString(), region)
+	return oldOK && newOK && oldRegion == newRegion && oldID == newID
 }
 
 func addressPoolRef(ref string, region types.String) (string, string, bool) {
+	// Older state can name the same regional pool under compute.
+	ref = strings.Replace(ref, "/compute/address-pools/", "/networking/address-pools/", 1)
 	if p, ok := addresspool.ParseReference(ref); ok {
 		// A URI's segments arrive unescaped, and both go into a request path.
 		if !pathSegment.MatchString(p.Region) || !pathSegment.MatchString(p.ID) {
@@ -111,10 +132,11 @@ func subnetPoolProblems(id string, pool k0rdent.AddressPool, length int64) diag.
 	at := path.Root(namePrefixLength)
 	minLen, maxLen := pool.MinPrefixLength, pool.MaxPrefixLength
 	if (minLen != nil && length < int64(*minLen)) || (maxLen != nil && length > int64(*maxLen)) {
+		gives, advice := poolRange(minLen, maxLen)
 		diags.AddAttributeError(at, "The subnet's prefix_length is outside its address pool's range",
 			redactDiagnosticText(fmt.Sprintf("Address pool %q gives %s, and `prefix_length` is %d. Set "+
 				"`prefix_length` %s, or choose an `address_pool` whose range includes /%d.",
-				id, poolRange(minLen, maxLen), length, poolRangeAdvice(minLen, maxLen), length)))
+				id, gives, length, advice, length)))
 		return diags
 	}
 	largest, ok := largestBlock(pool.Prefixes)
@@ -141,24 +163,14 @@ func largestBlock(prefixes []string) (int, bool) {
 	return best, found
 }
 
-func poolRange(minLen, maxLen *int32) string {
+// poolRange says which subnet sizes a pool gives, and how to set prefix_length to fit them.
+func poolRange(minLen, maxLen *int32) (gives, advice string) {
 	switch {
 	case minLen != nil && maxLen != nil:
-		return fmt.Sprintf("subnets from /%d to /%d", *minLen, *maxLen)
+		return fmt.Sprintf("subnets from /%d to /%d", *minLen, *maxLen), fmt.Sprintf("between %d and %d", *minLen, *maxLen)
 	case minLen != nil:
-		return fmt.Sprintf("subnets of /%d or smaller", *minLen)
+		return fmt.Sprintf("subnets of /%d or smaller", *minLen), fmt.Sprintf("to %d or more", *minLen)
 	default:
-		return fmt.Sprintf("subnets of /%d or larger", *maxLen)
-	}
-}
-
-func poolRangeAdvice(minLen, maxLen *int32) string {
-	switch {
-	case minLen != nil && maxLen != nil:
-		return fmt.Sprintf("between %d and %d", *minLen, *maxLen)
-	case minLen != nil:
-		return fmt.Sprintf("to %d or more", *minLen)
-	default:
-		return fmt.Sprintf("to %d or less", *maxLen)
+		return fmt.Sprintf("subnets of /%d or larger", *maxLen), fmt.Sprintf("to %d or less", *maxLen)
 	}
 }

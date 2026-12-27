@@ -71,7 +71,7 @@ func (d *organizationDataSource) Schema(_ context.Context, _ datasource.SchemaRe
 			},
 		},
 	}
-	documentDataSourceSchema(&resp.Schema)
+	documentDataSourceSchema(&resp.Schema, &resp.Diagnostics)
 }
 
 func (d *organizationDataSource) Configure(_ context.Context, req datasource.ConfigureRequest, resp *datasource.ConfigureResponse) {

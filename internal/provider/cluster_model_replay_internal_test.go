@@ -31,7 +31,11 @@ const (
 type formalPoint struct {
 	Action, Phase                  string
 	Held, Outstanding, ReadbackUID int
-	Remote                         struct {
+	Plan                           struct {
+		PoolsMatch bool
+		FollowUp   string
+	}
+	Remote struct {
 		State string
 		UID   int
 		Tag   bool
@@ -50,14 +54,17 @@ type formalPost struct {
 }
 
 type formalStage struct {
-	posts                 []formalPost
-	beforeRead            map[int][]formalPoint
-	between               []formalPoint
-	requests              []formalExchange
-	end                   formalPoint
-	interruption          string
-	interruptAfterPosts   int
-	provisional, wrongUID bool
+	posts                    []formalPost
+	beforeRead               map[int][]formalPoint
+	between                  []formalPoint
+	requests                 []formalExchange
+	end                      formalPoint
+	interruption             string
+	interruptAfterPosts      int
+	provisional              bool
+	readbackFault            int
+	destroyTainted, reusedID bool
+	claim                    bool // a lookup takes the object, so the apply may rotate its receipt
 }
 
 // stages projects model actions onto provider HTTP calls and environment
@@ -65,15 +72,25 @@ type formalStage struct {
 func (c formalCase) stages(t *testing.T) []formalStage {
 	t.Helper()
 	stages := []formalStage{newFormalStage()}
+	stages[0].end = c.Trace[0]
 	for i, point := range c.Trace[1:] {
 		before := c.Trace[i]
 		stage := &stages[len(stages)-1]
-		stage.end = point
-		if point.Action == "Reapply" {
-			stage.end = before
+		if point.Action == "Reapply" || point.Action == "ReapplyRejectedReadback" {
 			stages = append(stages, newFormalStage())
 			continue
 		}
+		if point.Action == "DestroyTainted" {
+			next := newFormalStage()
+			next.destroyTainted, next.reusedID = true, before.Remote.UID == 0
+			next.end = point
+			stages = append(stages, next)
+			continue
+		}
+		if point.Action == "ReuseTaintedID" {
+			continue // The ID changes between apply and replacement.
+		}
+		stage.end = point
 		if !stage.project(before, point) {
 			t.Fatalf("no protocol projection for %s", point.Action)
 		}
@@ -88,6 +105,11 @@ func newFormalStage() formalStage { return formalStage{beforeRead: make(map[int]
 func (s *formalStage) project(before, point formalPoint) bool {
 	switch point.Action {
 	case "Send":
+		// A resend's ownership gate confirms absence after the model's Lookup
+		// and before Send. The first POST has no gate read.
+		if len(s.posts) > 0 {
+			s.requests = append(s.requests, formalExchange{method: http.MethodGet, status: http.StatusNotFound})
+		}
 		s.posts = append(s.posts, formalPost{})
 		s.requests = append(s.requests, formalExchange{method: http.MethodPost})
 	case "Receive", "LoseAnswer":
@@ -102,14 +124,22 @@ func (s *formalStage) project(before, point formalPoint) bool {
 		s.deliverLate(before, point)
 	case "CancelOperation", "PlatformProgress":
 		s.platformStep(before, point)
-	case "Lookup":
+	case "LookupFirst", "Lookup":
 		status := http.StatusOK
 		if before.Remote.State == "absent" {
 			status = http.StatusNotFound
 		}
 		s.requests = append(s.requests, formalExchange{method: http.MethodGet, status: status})
+		s.claim = s.claim || point.Phase == "waiting"
 	case "ReadbackIdentity":
-		s.wrongUID = point.ReadbackUID != point.Remote.UID
+		switch point.ReadbackUID {
+		case 3: // ClusterCreate.OtherUID
+			s.readbackFault = http.StatusOK
+		case 4: // ClusterCreate.Gone
+			s.readbackFault = http.StatusNotFound
+		case 5: // ClusterCreate.Forbidden
+			s.readbackFault = http.StatusForbidden
+		}
 	case "ObserveReady", "ConfirmReady", "RejectReadback", "KeepCancelled", "RecordFailure":
 	default:
 		return false
@@ -207,24 +237,25 @@ type formalExchange struct {
 }
 
 type formalProxy struct {
-	mu             sync.Mutex
-	fake           *fakeserver.Fake
-	path           string
-	pending        []formalRequest
-	admittedAuth   string
-	admissions     []formalRow
-	exchanges      []formalExchange
-	current        *formalStage
-	interrupt      context.CancelFunc
-	postIndex      int
-	exchangeStart  int
-	interrupted    bool
-	sawActive      bool
-	servedWrongUID bool
-	calm           bool // pass every call through, for the next plain apply
-	calmDeletes    int  // DELETEs on the cluster sent while calm
-	err            error
-	plant          bool
+	mu                  sync.Mutex
+	fake                *fakeserver.Fake
+	path                string
+	pending             []formalRequest
+	admittedAuth        string
+	admissions          []formalRow
+	exchanges           []formalExchange
+	current             *formalStage
+	interrupt           context.CancelFunc
+	postIndex           int
+	exchangeStart       int
+	interrupted         bool
+	sawActive           bool
+	servedReadbackFault bool
+	rotated             bool // the stage's claim sent its receipt PATCH
+	calm                bool // pass every call through, for the next plain apply
+	calmDeletes         int  // DELETEs on the cluster sent while calm
+	err                 error
+	plant               bool
 }
 
 func (p *formalProxy) send(ctx context.Context, request formalRequest) (formalReply, error) {
@@ -395,6 +426,8 @@ func (p *formalProxy) handle(req *http.Request) (formalReply, bool, error) {
 		return reply, false, sendErr
 	case req.Method == http.MethodPost && req.URL.Path == formalCollection && p.current != nil:
 		return p.scriptedPost(req.Context(), sent)
+	case req.Method == http.MethodPatch && req.URL.Path == p.path && p.current != nil && p.current.claim:
+		return p.rotateReceipt(req.Context(), sent)
 	case req.URL.Path == p.path && req.Method != http.MethodGet:
 		return formalReply{}, false, fmt.Errorf("unexpected %s on cluster", req.Method)
 	case req.URL.Path != p.path || p.current == nil:
@@ -420,6 +453,40 @@ func (p *formalProxy) scriptedPost(ctx context.Context, sent formalRequest) (for
 	return p.sendPost(ctx, sent, post)
 }
 
+// rotateReceipt forwards the one write a claim makes: the metadata PATCH that
+// gives the claimed cluster this apply's create receipt (ADR 4). The model has
+// no receipt or metadata, so the PATCH must change nothing else: any display
+// name or description it sends is the one the platform holds, and its tags
+// keep this configuration's create token. A stage sends it at most once.
+func (p *formalProxy) rotateReceipt(ctx context.Context, sent formalRequest) (formalReply, bool, error) {
+	var body, held map[string]json.RawMessage
+	if err := json.Unmarshal(sent.body, &body); err != nil {
+		return formalReply{}, false, err
+	}
+	stored, err := p.send(ctx, formalRequest{http.MethodGet, "/_harness/store" + p.path, p.ownerHeader(), nil})
+	if err == nil {
+		err = json.Unmarshal(stored.body, &held)
+	}
+	if err != nil {
+		return formalReply{}, false, err
+	}
+	for key, value := range body {
+		if key != "tags" && (key != "displayName" && key != "description" || !bytes.Equal(value, held[key])) {
+			return formalReply{}, false, fmt.Errorf("claim PATCH changed %s: %s", key, sent.body)
+		}
+	}
+	var tags map[string]string
+	if err = json.Unmarshal(body["tags"], &tags); err != nil || tags[createTokenTag()] != formalToken || tags[derivedOwnershipTag] == "" {
+		return formalReply{}, false, fmt.Errorf("claim PATCH dropped the create token or carries no receipt: %s", sent.body)
+	}
+	if p.rotated {
+		return formalReply{}, false, fmt.Errorf("claim rotated the receipt twice")
+	}
+	p.rotated = true
+	reply, err := p.forward(ctx, sent, "receipt")
+	return reply, false, err
+}
+
 func (p *formalProxy) poll(ctx context.Context, sent formalRequest) (formalReply, bool, error) {
 	for _, point := range p.current.beforeRead[p.postIndex] {
 		if err := p.platform(ctx, point); err != nil {
@@ -436,22 +503,29 @@ func (p *formalProxy) poll(ctx context.Context, sent formalRequest) (formalReply
 		return formalReply{}, true, nil
 	}
 	reply, err := p.forward(ctx, sent, "poll")
-	if err == nil && p.current.wrongUID && reply.status == http.StatusOK {
-		err = p.serveWrongUID(&reply)
+	if err == nil && p.current.readbackFault != 0 && reply.status == http.StatusOK {
+		err = p.faultReadback(&reply)
 	}
 	return reply, false, err
 }
 
-// serveWrongUID swaps the UID in the first read after one that saw the
-// cluster active.
-func (p *formalProxy) serveWrongUID(reply *formalReply) error {
-	var err error
-	if p.sawActive && !p.servedWrongUID {
-		p.servedWrongUID = true
-		err = wrongReadbackUID(reply)
+// faultReadback supplies the model's answer on the first read after the poll
+// that observed readiness. It leaves the underlying fake row alone.
+func (p *formalProxy) faultReadback(reply *formalReply) error {
+	if !p.sawActive || p.servedReadbackFault {
+		p.sawActive = p.sawActive || p.exchanges[len(p.exchanges)-1].row.State == "active"
+		return nil
 	}
-	p.sawActive = p.sawActive || p.exchanges[len(p.exchanges)-1].row.State == "active"
-	return err
+	p.servedReadbackFault = true
+	if p.current.readbackFault == http.StatusOK {
+		return wrongReadbackUID(reply)
+	}
+	reply.status = p.current.readbackFault
+	reply.body = fmt.Appendf(nil, "{\"error\":{\"code\":%d,\"message\":\"model final readback refusal\",\"requestId\":\"formal-replay\"}}", reply.status)
+	reply.header.Set("Content-Length", fmt.Sprint(len(reply.body)))
+	exchange := &p.exchanges[len(p.exchanges)-1]
+	exchange.status, exchange.row = reply.status, formalRow{}
+	return nil
 }
 
 // formalClient has a connection pool of its own, apart from the one
@@ -525,7 +599,7 @@ func TestClusterCreateModelReplay(t *testing.T) {
 		t.Fatalf("read model replay: %v", err)
 	}
 	dir := t.TempDir()
-	bin, err := fakeserver.Build(dir, nil)
+	bin, err := providerFakeBin()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -557,21 +631,36 @@ func TestClusterCreateModelReplay(t *testing.T) {
 
 func (c formalCase) replay(t *testing.T, endpoint, id string, p *formalProxy) {
 	t.Helper()
-	newRun := formalClusterRun(t, endpoint, id, p, formalDisplay(c.Family))
-	run := newRun(formalToken)
-	null := tftypes.NewValue(run.obj, nil)
+	newRun := func(match bool) func(string) *protocolRun {
+		return formalClusterRun(t, endpoint, id, p, formalDisplay(c.Family), match)
+	}
+	token := formalToken
+	if c.Trace[0].Plan.FollowUp == "tokenless" {
+		token = ""
+	}
+	null := tftypes.NewValue(newRun(true)(token).obj, nil)
 	var seed applied
 	if c.Trace[0].Remote.State == "active" {
-		foreign := newRun(formalForeign)
+		foreign := newRun(true)(formalForeign)
 		seed = foreign.apply(t.Context(), null, foreign.plan(null, nil))
 		if errs := diagnosticErrors(seed.diags); len(errs) != 0 || protoStateOf(t, seed.state) != "active" {
 			t.Fatalf("seed foreign cluster: %v", errs)
 		}
 	}
-	current := applied{state: null}
+	current := c.replayStages(t, p, newRun, token, applied{state: null})
+	if end := c.Trace[len(c.Trace)-1].Phase; token != "" && createStops[end] {
+		// The fake keys lasting faults on the display name. The calm run
+		// drops the fault marker to simulate the fault clearing.
+		p.nextPlainApply(t, formalClusterRun(t, endpoint, id, p, formalDisplay(""), true), current, end, seed)
+	}
+}
+
+func (c formalCase) replayStages(t *testing.T, p *formalProxy, newRun func(bool) func(string) *protocolRun, token string, current applied) applied {
+	t.Helper()
 	for index, stage := range c.stages(t) {
-		if index > 0 {
-			run = newRun(formalToken)
+		run := newRun(stage.end.Plan.PoolsMatch)(token)
+		if stage.destroyTainted {
+			current = p.replaceTainted(t, newRun(true), run, current, stage.reusedID)
 		}
 		current = p.runStage(t, run, current, stage)
 		if err := p.checkStage(t, current, stage); err != nil {
@@ -581,11 +670,7 @@ func (c formalCase) replay(t *testing.T, endpoint, id string, p *formalProxy) {
 			checkFailurePlansReplacement(t, run, current)
 		}
 	}
-	if end := c.Trace[len(c.Trace)-1].Phase; createStops[end] {
-		// The fake keys a lasting fault on the display name, so the calm run
-		// leaves the marker out: the fault has cleared, as the rule assumes.
-		p.nextPlainApply(t, formalClusterRun(t, endpoint, id, p, formalDisplay("")), current, end, seed)
-	}
+	return current
 }
 
 func formalDisplay(family string) string {
@@ -601,19 +686,75 @@ func formalDisplay(family string) string {
 	return display
 }
 
-func formalClusterRun(t *testing.T, endpoint, id string, p *formalProxy, display string) func(token string) *protocolRun {
+func formalClusterRun(t *testing.T, endpoint, id string, p *formalProxy, display string, match bool) func(token string) *protocolRun {
 	t.Helper()
 	return func(token string) *protocolRun {
 		values := map[string]tftypes.Value{
 			"id": str(id), "project": str(formalProject), "region": str(formalRegion),
 			"cluster_type": str("/v1/regions/" + formalRegion + "/compute/cluster-types/gpu-training"),
-			"display_name": str(display), createTokenAttribute: str(token), onCreateTimeoutAttribute: str(createTimeoutKeeps),
+			"display_name": str(display), onCreateTimeoutAttribute: str(createTimeoutKeeps),
 		}
+		if token != "" {
+			values[createTokenAttribute] = str(token)
+		}
+		// A claim refuses another count for a named pool. It accepts a pool left
+		// out at its default count, so the model's different pools name one.
+		workers := 2
+		if !match {
+			workers = 3
+		}
+		values[nameNodePool] = tftypes.NewValue(tftypes.Map{ElementType: clusterPoolTFType()}, map[string]tftypes.Value{
+			"control-plane": clusterPoolTFValue(1),
+			"gpu-workers":   clusterPoolTFValue(workers),
+		})
 		provider := &aiProvider{version: "test", lookupEnv: envMap(saEnv(map[string]string{
 			EnvVar(envClientID): p.fake.Secrets["FAKE_CLIENT_ID"], EnvVar(envClientSecret): p.fake.Secrets["FAKE_CLIENT_SECRET"],
 		}))}
 		return newProtocolRunWithProvider(t, endpoint, clusterResourceSuffix, values, map[string]string{"create": "4s"}, provider)
 	}
+}
+
+// replaceTainted runs the destroy half of a destroy-first replacement with
+// the UID and private state the failed apply returned. In the name reuse
+// trace a different actor takes the ID before the modeled destroy.
+func (p *formalProxy) replaceTainted(t *testing.T, newRun func(string) *protocolRun, run *protocolRun, prior applied, reused bool) applied {
+	t.Helper()
+	p.mu.Lock()
+	p.calm = true
+	p.mu.Unlock()
+	var foreignUID string
+	if reused {
+		if gone := run.destroy(prior.state, prior.private); !gone.state.IsNull() || len(diagnosticErrors(gone.diags)) != 0 {
+			t.Fatalf("the other actor could not remove the fixture: %s", protoDiagText(gone.diags))
+		}
+		foreign := newRun(formalForeign)
+		null := tftypes.NewValue(foreign.obj, nil)
+		seed := foreign.apply(t.Context(), null, foreign.plan(null, nil))
+		if seed.state.IsNull() || len(diagnosticErrors(seed.diags)) != 0 {
+			t.Fatalf("the other actor could not take the ID: %s", protoDiagText(seed.diags))
+		}
+		foreignUID = valueUID(t, seed.state)
+	}
+	p.mu.Lock()
+	p.calmDeletes = 0
+	p.mu.Unlock()
+	gone := run.destroy(prior.state, prior.private)
+	if !gone.state.IsNull() || len(diagnosticErrors(gone.diags)) != 0 {
+		t.Fatalf("destroy-first replacement did not clear the row: %s", protoDiagText(gone.diags))
+	}
+	p.mu.Lock()
+	deletes := p.calmDeletes
+	p.calm = false
+	p.mu.Unlock()
+	wantDeletes := 1
+	if reused {
+		wantDeletes = 0
+	}
+	row, err := p.inspect(t.Context())
+	if err != nil || deletes != wantDeletes || row.UID != foreignUID {
+		t.Fatalf("replacement destroy sent %d DELETEs and left UID %q, want %d and %q: %v", deletes, row.UID, wantDeletes, foreignUID, err)
+	}
+	return gone
 }
 
 func checkFailurePlansReplacement(t *testing.T, run *protocolRun, current applied) {
@@ -651,7 +792,7 @@ func (p *formalProxy) runStage(t *testing.T, run *protocolRun, current applied, 
 	defer cancel()
 	p.mu.Lock()
 	p.current, p.interrupt, p.postIndex, p.interrupted, p.err = nil, cancel, 0, false, nil
-	p.sawActive, p.servedWrongUID = false, false
+	p.sawActive, p.servedReadbackFault, p.rotated = false, false, false
 	p.exchangeStart = len(p.exchanges)
 	if !prior.IsNull() {
 		p.current = &stage
@@ -693,7 +834,7 @@ func (p *formalProxy) checkStage(t *testing.T, result applied, stage formalStage
 	if p.postIndex != len(stage.posts) {
 		return fmt.Errorf("provider sent %d creates, model wanted %d", p.postIndex, len(stage.posts))
 	}
-	if len(stage.beforeRead) != 0 || stage.wrongUID && !p.servedWrongUID {
+	if len(stage.beforeRead) != 0 || stage.readbackFault != 0 && !p.servedReadbackFault {
 		return fmt.Errorf("provider did not reach the scheduled read fault")
 	}
 	if err := p.checkRequests(stage.requests); err != nil {
@@ -704,8 +845,12 @@ func (p *formalProxy) checkStage(t *testing.T, result applied, stage formalStage
 			return err
 		}
 	}
-	if len(p.admissions) != stage.end.Remote.UID {
-		return fmt.Errorf("NoDuplicate/admission: fake admitted %d creates, model wanted %d", len(p.admissions), stage.end.Remote.UID)
+	admissions := stage.end.Remote.UID
+	if stage.reusedID {
+		admissions = 1 // The original admission preceded the foreign fixture.
+	}
+	if len(p.admissions) != admissions {
+		return fmt.Errorf("NoDuplicate/admission: fake admitted %d creates, model wanted %d", len(p.admissions), admissions)
 	}
 	if len(p.pending) != stage.end.Outstanding {
 		return fmt.Errorf("proxy held %d requests, model wanted %d", len(p.pending), stage.end.Outstanding)
@@ -713,7 +858,7 @@ func (p *formalProxy) checkStage(t *testing.T, result applied, stage formalStage
 	if !result.state.IsNull() != (stage.end.Held != 0) {
 		return fmt.Errorf("state presence differs from the model's held UID %d", stage.end.Held)
 	}
-	if len(p.admissions) == 1 && p.admissions[0].Tags[createTokenTag()] != formalToken && stage.end.Held == 0 {
+	if stage.end.Remote.UID == 1 && stage.end.Held == 0 && p.admissions[0].Tags[createTokenTag()] != formalToken {
 		return fmt.Errorf("NoOrphan: admitted cluster has neither a held UID nor the durable tag")
 	}
 	return p.checkOutcome(t, result, stage)
@@ -724,7 +869,7 @@ func (p *formalProxy) checkRequests(wanted []formalExchange) error {
 		if len(wanted) == 0 {
 			break
 		}
-		if got.stage == "late" || got.stage == "expired" || got.stage == "cancel" {
+		if got.stage == "late" || got.stage == "expired" || got.stage == "cancel" || got.stage == "receipt" {
 			continue
 		}
 		next := wanted[0]
@@ -746,7 +891,7 @@ func (p *formalProxy) checkOutcome(t *testing.T, result applied, stage formalSta
 		return err
 	}
 	if stage.end.Held != 0 {
-		if err := p.checkHeld(t, result, want); err != nil {
+		if err := p.checkHeld(t, result, stage.end); err != nil {
 			return err
 		}
 	}
@@ -759,19 +904,37 @@ func (p *formalProxy) checkOutcome(t *testing.T, result applied, stage formalSta
 func checkTerminalDiagnostics(want string, result applied) error {
 	errs := diagnosticErrors(result.diags)
 	switch want {
+	case "pool-refused":
+		if !strings.Contains(strings.Join(errs, "\n"), "its `node_pool` IDs or counts differ") {
+			return fmt.Errorf("the model refused different pools but provider diagnostics were %v", errs)
+		}
 	case "refused", "exhausted":
 		if len(errs) == 0 {
 			return fmt.Errorf("model ended %s but provider diagnostics succeeded", want)
 		}
-	case "done", "kept", "failed", "stopped", "identity-unconfirmed":
+	case "readback-forbidden":
+		text := protoDiagText(result.diags)
+		if len(errs) != 0 || !strings.Contains(text, "Could not confirm the cluster after create") || !strings.Contains(text, "403 Forbidden") {
+			return fmt.Errorf("the final 403 should retain the row with its warning, got %s", text)
+		}
+	case "readback-gone", "identity-unconfirmed", "tainted":
+		return checkIdentityReadbackDiagnostic(want, errs)
+	case "done", "kept", "failed", "stopped":
 		if len(errs) != 0 {
 			return fmt.Errorf("model ended %s but provider rejected: %v", want, errs)
 		}
 	default:
 		return fmt.Errorf("model ended at nonterminal phase %s", want)
 	}
-	if want == "identity-unconfirmed" && !strings.Contains(protoDiagText(result.diags), "Could not confirm the cluster after create") {
-		return fmt.Errorf("the mismatched readback was not reported as unconfirmed")
+	return nil
+}
+
+func checkIdentityReadbackDiagnostic(phase string, errs []string) error {
+	if len(errs) != 1 || !strings.Contains(errs[0], "Could not confirm the cluster's identity") {
+		return fmt.Errorf("%s gave %v, want only the identity error", phase, errs)
+	}
+	if phase == "tainted" && !strings.Contains(errs[0], "terraform untaint") {
+		return fmt.Errorf("the tainted row should report how to keep it, got %v", errs)
 	}
 	return nil
 }
@@ -784,6 +947,14 @@ func (p *formalProxy) checkPlatformOutcome(t *testing.T, stage formalStage) erro
 		return err
 	}
 	if want == "exhausted" && row.UID == "" {
+		return nil
+	}
+	if want == "pool-refused" {
+		admitted := p.admissions[0]
+		if row.UID != admitted.UID || row.Tags[createTokenTag()] != formalToken ||
+			row.Tags[derivedOwnershipTag] != admitted.Tags[derivedOwnershipTag] || p.rotated {
+			return fmt.Errorf("pool refusal changed the admitted cluster or its receipt")
+		}
 		return nil
 	}
 	if want == "refused" && (row.UID == "" || row.Tags[createTokenTag()] != formalForeign) {
@@ -807,21 +978,41 @@ func (p *formalProxy) sawProvisional() bool {
 	return false
 }
 
-func (p *formalProxy) checkHeld(t *testing.T, result applied, phase string) error {
+func (p *formalProxy) checkHeld(t *testing.T, result applied, end formalPoint) error {
 	t.Helper()
-	var attrs map[string]tftypes.Value
-	if err := result.state.As(&attrs); err != nil {
-		return err
+	phase := end.Phase
+	uid := valueUID(t, result.state)
+	if want := p.admissions[end.Held-1].UID; uid != want {
+		return fmt.Errorf("Terraform held UID %q, expected admitted UID %q", uid, want)
 	}
-	var uid string
-	if err := attrs["uid"].As(&uid); err != nil {
-		return err
+	if protocolPrivateUID(t, result.private) != uid {
+		return fmt.Errorf("private state did not hold UID %q", uid)
 	}
-	if uid != p.admissions[0].UID {
-		return fmt.Errorf("Terraform held UID %q, expected admitted UID %q", uid, p.admissions[0].UID)
+	if end.Plan.FollowUp != "tokenless" && end.Plan.FollowUp != "replacement" {
+		if err := checkHeldCreateRecord(result.private, phase, uid); err != nil {
+			return err
+		}
 	}
+	switch phase {
+	case "failed":
+		// The failure is in the private record. Refresh projects it.
+		return nil
+	case "tainted", "readback-forbidden":
+		if r3Marker(t, result.private) != (phase == "readback-forbidden") {
+			return fmt.Errorf("unexpected unfinished-create marker for %s", phase)
+		}
+	}
+	state := protoStateOf(t, result.state)
+	wanted := map[string]string{"done": "active", "kept": "failed", "stopped": "creating"}[phase]
+	if state != wanted {
+		return fmt.Errorf("Terraform state %q, model phase %s wanted %q", state, phase, wanted)
+	}
+	return nil
+}
+
+func checkHeldCreateRecord(encoded []byte, phase, uid string) error {
 	var private map[string][]byte
-	if err := json.Unmarshal(result.private, &private); err != nil {
+	if err := json.Unmarshal(encoded, &private); err != nil {
 		return err
 	}
 	var record createRecord
@@ -831,18 +1022,8 @@ func (p *formalProxy) checkHeld(t *testing.T, result applied, phase string) erro
 	if record.UID != uid || !record.TokenSent {
 		return fmt.Errorf("the create record did not hold the durable UID")
 	}
-	if phase == "failed" {
-		if !record.failed() {
-			return fmt.Errorf("the retained record did not classify the failed create")
-		}
-		// RecordFailure is the private failure evidence. The next refresh
-		// projects the remote lifecycle state for a replacement plan.
-		return nil
-	}
-	state := protoStateOf(t, result.state)
-	wanted := map[string]string{"done": "active", "kept": "failed", "stopped": "creating"}[phase]
-	if state != wanted {
-		return fmt.Errorf("Terraform state %q, model phase %s wanted %q", state, phase, wanted)
+	if phase == "failed" && !record.failed() {
+		return fmt.Errorf("the retained record did not classify the failed create")
 	}
 	return nil
 }
@@ -906,17 +1087,23 @@ func (p *formalProxy) checkConverged(t *testing.T, run *protocolRun, result appl
 }
 
 // nameReuse is the rule for an identity-unconfirmed stop: name
-// reuse without adoption or deletion of the replacement cluster. Another
-// tool's cluster takes the ID. From the stop's state a plain apply refuses,
-// and a plain destroy completes with a warning and sends no DELETE. Neither
-// takes its UID into state or deletes it. Once it's gone, the next apply
-// creates ours.
-func (p *formalProxy) nameReuse(t *testing.T, newRun func(string) *protocolRun, current applied) {
+// reuse without adoption or deletion of the replacement cluster. A stop that
+// left no row (RejectedReadbackOwnership's held = 0) is first claimed by the
+// next plain apply, through the create token, with no manual step. Another
+// tool's cluster then takes the ID. From the stop's state a plain apply
+// refuses, and a plain destroy of a row the stop kept completes with a
+// warning and sends no DELETE. Neither takes its UID into state or deletes
+// it. Once it's gone, the next apply creates ours.
+func (p *formalProxy) nameReuse(t *testing.T, newRun func(string) *protocolRun, stop applied) {
 	t.Helper()
 	p.mu.Lock()
 	p.calm, p.current = true, nil
 	p.mu.Unlock()
-	if gone := newRun(formalToken).destroy(current.state, current.private); len(diagnosticErrors(gone.diags)) != 0 {
+	ours := stop
+	if stop.state.IsNull() {
+		ours = p.claimAfterRejection(t, newRun(formalToken))
+	}
+	if gone := newRun(formalToken).destroy(ours.state, ours.private); len(diagnosticErrors(gone.diags)) != 0 {
 		t.Fatalf("removing our cluster to set up the reuse: %s", protoDiagText(gone.diags))
 	}
 	foreignRun := newRun(formalForeign)
@@ -927,24 +1114,47 @@ func (p *formalProxy) nameReuse(t *testing.T, newRun func(string) *protocolRun, 
 		t.Fatalf("another tool reusing the name: %v %s", err, protoDiagText(foreign.diags))
 	}
 	run := newRun(formalToken)
-	prior, private := run.read(current.state, current.private)
+	prior, private := stop.state, stop.private
+	if !prior.IsNull() {
+		prior, private = run.read(prior, private)
+	}
 	applyResult := plainApply(t, run, prior, private)
 	p.checkLeftAlone(t, "plain apply", applyResult, theirs.UID, true)
-	p.mu.Lock()
-	p.calmDeletes = 0
-	p.mu.Unlock()
-	destroyResult := newRun(formalToken).destroy(current.state, current.private)
-	p.checkLeftAlone(t, "plain destroy", destroyResult, theirs.UID, false)
-	p.checkDestroyLeftIt(t, destroyResult)
+	after := stop
+	if !stop.state.IsNull() {
+		p.mu.Lock()
+		p.calmDeletes = 0
+		p.mu.Unlock()
+		after = newRun(formalToken).destroy(stop.state, stop.private)
+		p.checkLeftAlone(t, "plain destroy", after, theirs.UID, false)
+		p.checkDestroyLeftIt(t, after)
+	}
 	if gone := foreignRun.destroy(foreign.state, foreign.private); len(diagnosticErrors(gone.diags)) != 0 {
 		t.Fatalf("the other tool removing its cluster: %s", protoDiagText(gone.diags))
 	}
 	again := newRun(formalToken)
-	result := plainApply(t, again, applyResult.state, applyResult.private)
+	result := plainApply(t, again, after.state, after.private)
 	if errs := diagnosticErrors(result.diags); len(errs) != 0 || result.state.IsNull() {
 		t.Fatalf("after the other tool's cluster was removed, the next plain apply didn't reach the goal: %v", errs)
 	}
 	p.checkConverged(t, again, result, "identity-unconfirmed")
+}
+
+// claimAfterRejection is the next plain apply after a rejected readback left
+// no row: the create token claims the admitted cluster, and state holds its
+// UID with nothing left to change.
+func (p *formalProxy) claimAfterRejection(t *testing.T, run *protocolRun) applied {
+	t.Helper()
+	null := tftypes.NewValue(run.obj, nil)
+	claimed := plainApply(t, run, null, nil)
+	if errs := diagnosticErrors(claimed.diags); len(errs) != 0 || claimed.state.IsNull() {
+		t.Fatalf("after the rejected readback, the next plain apply didn't claim the cluster: %v\n%s", errs, protoDiagText(claimed.diags))
+	}
+	if uid := valueUID(t, claimed.state); uid != p.admissions[0].UID {
+		t.Fatalf("the claim after the rejected readback holds UID %q, want the admitted %q", uid, p.admissions[0].UID)
+	}
+	p.checkConverged(t, run, claimed, "identity-unconfirmed")
+	return claimed
 }
 
 // checkLeftAlone fails unless the other tool's cluster is still there with

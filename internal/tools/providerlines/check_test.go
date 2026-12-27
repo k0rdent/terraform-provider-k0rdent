@@ -2,13 +2,15 @@ package main
 
 import (
 	"bytes"
+	"io"
+	"io/fs"
 	"math"
 	"strings"
 	"testing"
 	"testing/fstest"
 )
 
-func TestWeightedCRUDEnforcesBothCeilings(t *testing.T) {
+func TestWeightedCRUDReportsBothCeilings(t *testing.T) {
 	t.Parallel()
 	aboveTotal := math.Nextafter(weightedCRUDLimit, math.Inf(1))
 	for name, test := range map[string]struct {
@@ -27,17 +29,40 @@ func TestWeightedCRUDEnforcesBothCeilings(t *testing.T) {
 			var out bytes.Buffer
 			current := report{Managed: test.managed, WeightedCRUD: test.total, WeightedCRUDPerResource: test.ratio}
 			err := checkCRUD(&out, current)
-			if test.want == "" {
-				if err != nil {
-					t.Fatalf("at both ceilings: %v", err)
+			if test.managed == 0 {
+				if err == nil || err.Error() != test.want {
+					t.Fatalf("missing resource pages: got %v, want %q", err, test.want)
 				}
-				if got := out.String(); !strings.Contains(got, "10 managed resources") || !strings.Contains(got, "Current | Ceiling") {
-					t.Fatalf("summary omits resource count or ceilings: %s", got)
-				}
-			} else if err == nil || !strings.HasPrefix(err.Error(), test.want) || strings.Contains(err.Error(), "\n") {
-				t.Fatalf("wanted just %q, got %v", test.want, err)
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			got := out.String()
+			if !strings.Contains(got, "Current | Ceiling") {
+				t.Fatalf("summary omits ceilings: %s", got)
+			}
+			if test.want == "" && strings.Contains(got, "warning:") ||
+				test.want != "" && !strings.Contains(got, "warning: "+test.want) {
+				t.Fatalf("wanted warning %q, got %s", test.want, got)
 			}
 		})
+	}
+}
+
+func TestCodeSizeReportsWeightedCRUDAndTestedAttributes(t *testing.T) {
+	t.Parallel()
+	var out bytes.Buffer
+	result := report{Managed: 10, WeightedCRUD: 3160.75, RawCRUD: 6310, TestedAttributes: 85, SDKClientLines: 8570, SDKFakeLines: 8039}
+	if err := printCodeSize(&out, result, sizes{3160.75, 8570, 8039}); err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{"10 managed resources", "| Weighted CRUD lines | 3160.75 | 3160.75 |",
+		"| SDK client lines | 8570 | 8570 |", "| SDK fake lines | 8039 | 8039 |",
+		"Informational: 37.19 weighted CRUD lines and 74.24 raw CRUD lines per tested attribute"} {
+		if !strings.Contains(out.String(), want) {
+			t.Errorf("missing %q in %s", want, out.String())
+		}
 	}
 }
 
@@ -62,10 +87,7 @@ func TestRewriteComparisonCatchesAFunctionMovedIntoTests(t *testing.T) {
 		"docs/resources/widgets.md": baseline["docs/resources/widgets.md"],
 	}
 	var out bytes.Buffer
-	err := checkRewrite(&out, baseline, candidate)
-	if err == nil || !strings.Contains(err.Error(), "moved to uncounted Go files") {
-		t.Fatalf("wanted a move failure, got %v\n%s", err, out.String())
-	}
+	requireRewriteWarning(t, &out, baseline, candidate, "R4: CRUD declaration moved to uncounted Go files")
 	for _, want := range []string{"resource_widgets.go:Read", "widget_helper_test.go:readForTest",
 		`"tests": 2`, `"apiClient": 2`, `"generated": 2`, `"tools": 2`, `"totalCodeLines": 10`} {
 		if !strings.Contains(out.String(), want) {
@@ -73,8 +95,9 @@ func TestRewriteComparisonCatchesAFunctionMovedIntoTests(t *testing.T) {
 		}
 	}
 	candidate["internal/provider/resource_widgets.go"] = baseline["internal/provider/resource_widgets.go"]
-	if err := checkRewrite(&out, baseline, candidate); err != nil {
-		t.Fatalf("a test helper may copy CRUD code that stays counted: %v", err)
+	out.Reset()
+	if err := checkRewrite(&out, io.Discard, baseline, candidate); err != nil {
+		t.Fatalf("a test helper may copy CRUD code that stays counted: %v\n%s", err, &out)
 	}
 }
 
@@ -97,10 +120,7 @@ func TestRewriteComparisonCatchesAFunctionMovedIntoSDK(t *testing.T) {
 		"docs/resources/widgets.md": baseline["docs/resources/widgets.md"],
 	}
 	var out bytes.Buffer
-	err := checkRewrite(&out, baseline, candidate)
-	if err == nil || !strings.Contains(err.Error(), "moved to uncounted Go files") {
-		t.Fatalf("wanted an SDK move failure, got %v\n%s", err, out.String())
-	}
+	requireRewriteWarning(t, &out, baseline, candidate, "R4: CRUD declaration moved to uncounted Go files")
 	for _, want := range []string{"pages.go:firstOfEach", "offset.go:firstOfEach", `"movedCRUD": [`, `"apiClient": 2`} {
 		if !strings.Contains(out.String(), want) {
 			t.Errorf("SDK move report omits %q:\n%s", want, out.String())
@@ -126,7 +146,7 @@ func TestRewriteComparisonUsesDeclarationIdentityForMoves(t *testing.T) {
 		"docs/resources/widgets.md": baseline["docs/resources/widgets.md"],
 	}
 	var out bytes.Buffer
-	if err := checkRewrite(&out, baseline, changed); err != nil {
+	if err := checkRewrite(&out, io.Discard, baseline, changed); err != nil {
 		t.Fatalf("an unrelated helper was confused with the changed Read method: %v\n%s", err, out.String())
 	}
 
@@ -137,9 +157,7 @@ func TestRewriteComparisonUsesDeclarationIdentityForMoves(t *testing.T) {
 		},
 		"docs/resources/widgets.md": baseline["docs/resources/widgets.md"],
 	}
-	if err := checkRewrite(&out, baseline, moved); err == nil {
-		t.Fatal("an unchanged Read method moved into a test file was not reported")
-	}
+	requireRewriteWarning(t, &out, baseline, moved, "widget_helper_test.go:Read")
 }
 
 func TestMovesAcrossBuildTargets(t *testing.T) {
@@ -159,10 +177,7 @@ func TestMovesAcrossBuildTargets(t *testing.T) {
 		docs:   base[docs],
 	}
 	var out bytes.Buffer
-	if err := checkRewrite(&out, base, candidate); err == nil ||
-		!strings.Contains(out.String(), linux+":Read") || !strings.Contains(out.String(), helper+":Read") {
-		t.Fatalf("the Darwin declaration masked the Linux move: %v\n%s", err, &out)
-	}
+	requireRewriteWarning(t, &out, base, candidate, linux+":Read to "+helper+":Read")
 }
 
 func TestRewriteComparisonCatchesAMovedVariable(t *testing.T) {
@@ -181,9 +196,7 @@ func TestRewriteComparisonCatchesAMovedVariable(t *testing.T) {
 		"docs/resources/widgets.md": baseline["docs/resources/widgets.md"],
 	}
 	var out bytes.Buffer
-	if err := checkRewrite(&out, baseline, candidate); err == nil {
-		t.Fatalf("a counted variable moved into a support file was not reported:\n%s", out.String())
-	}
+	requireRewriteWarning(t, &out, baseline, candidate, "config.go:var.widgetCache")
 }
 
 func TestRewriteComparisonCatchesMovedMultiNameVariable(t *testing.T) {
@@ -200,10 +213,7 @@ func TestRewriteComparisonCatchesMovedMultiNameVariable(t *testing.T) {
 		support:  {Data: []byte("package provider\n" + cache)},
 	}
 	var out bytes.Buffer
-	err := checkRewrite(&out, baseline, candidate)
-	if err == nil || !strings.Contains(err.Error(), "moved to uncounted Go files") {
-		t.Fatalf("wanted a move failure, got %v\n%s", err, out.String())
-	}
+	requireRewriteWarning(t, &out, baseline, candidate, "R4: CRUD declaration moved to uncounted Go files")
 	for _, path := range []string{resource, support} {
 		if label := path + ":var.widgetKey,widgetValue"; !strings.Contains(out.String(), label) {
 			t.Errorf("move report omitted %q\n%s", label, out.String())
@@ -237,12 +247,31 @@ func Create() {
 		"docs/resources/widgets.md": baseline["docs/resources/widgets.md"],
 	}
 	var out bytes.Buffer
-	if err := checkRewrite(&out, baseline, candidate); err != nil {
-		t.Fatalf("an unchanged declaration in the same file was reported as a move: %v\n%s", err, out.String())
-	}
+	requireRewriteWarning(t, &out, baseline, candidate, "R4: CRUD declaration reclassified in place: "+resource+":rotates")
 	for _, want := range []string{`"movedCRUD": []`, `"reclassifiedCRUD": [`, resource + ":rotates"} {
 		if !strings.Contains(out.String(), want) {
 			t.Errorf("reclassification report omits %q:\n%s", want, out.String())
 		}
 	}
+}
+
+func requireRewriteWarning(t *testing.T, out *bytes.Buffer, base, candidate fs.FS, text string) {
+	t.Helper()
+	out.Reset()
+	var warnings strings.Builder
+	if err := checkRewrite(out, &warnings, base, candidate); err != nil {
+		t.Fatalf("expected the CRUD move report to succeed, got %v", err)
+	}
+	result, err := compareRewrite(base, candidate)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := "warning: 1 CRUD declaration(s) moved to uncounted Go files\n"
+	if strings.Contains(text, "reclassified in place") {
+		want = ""
+	}
+	if warnings.String() != want {
+		t.Errorf("warnings = %q, want %q", warnings.String(), want)
+	}
+	requireSizeFinding(t, result.findings(), "warning: R4:", text)
 }

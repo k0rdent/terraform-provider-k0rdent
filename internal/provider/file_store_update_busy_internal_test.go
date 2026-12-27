@@ -30,9 +30,18 @@ type busyStore struct {
 
 func newBusyStore(t *testing.T, creating int) *busyStore {
 	b := &busyStore{creating: creating, settlesAs: fileStoreBody("active")}
-	b.api = &storeAPI{get: b.read}
+	// The store becomes busy between the final active read and PATCH.
+	b.api = &storeAPI{get: func(n int) map[string]any {
+		if len(b.api.patches) == 0 && creating > 0 {
+			return fileStoreBody("active")
+		}
+		return b.read(n)
+	}}
 	b.api.patch = func(w http.ResponseWriter) {
 		sent := b.api.patches[len(b.api.patches)-1]
+		if len(b.api.patches) == 1 && b.creating > 0 {
+			b.creating += b.api.reads
+		}
 		now := b.read(b.api.reads)
 		switch {
 		case now["state"] != "active":
@@ -94,7 +103,7 @@ func updateBusyStore(t *testing.T, b *busyStore, timeout time.Duration) (*fileSt
 
 func updateBusyStoreWithMeta(t *testing.T, meta *Meta) (*fileStoreResource, []string) {
 	t.Helper()
-	r := &fileStoreResource{meta: meta}
+	r := withMeta(&fileStoreResource{}, meta)
 	resp := runFileStoreUpdate(r, t, map[string]tftypes.Value{
 		"etag": str("e1"), "state": str("creating"),
 	}, map[string]tftypes.Value{"etag": str("e1"), "description": str("later")})
@@ -187,6 +196,15 @@ func TestFileStoreUpdateDoesNotWaitOnADeletingStore(t *testing.T) {
 	b := newBusyStore(t, 0)
 	b.api.get = func(int) map[string]any { return fileStoreBody("deleting") }
 	_, errs := updateBusyStore(t, b, time.Minute)
+	if len(errs) == 0 || len(b.api.etags()) != 0 {
+		t.Fatalf("known teardown: errors %v, writes %v", errs, b.api.etags())
+	}
+}
+
+func TestFileStoreDeletionRacingWithPatch(t *testing.T) {
+	b := newBusyStore(t, 1)
+	b.settlesAs = fileStoreBody("deleting")
+	_, errs := updateBusyStore(t, b, time.Minute)
 	if len(errs) == 0 {
 		t.Fatal("an update of a store being deleted reported success")
 	}
@@ -207,7 +225,7 @@ func TestFileStoreUpdateWaitsThenSettlesARefusedResendAsBefore(t *testing.T) {
 	settled := b.api.patch
 	b.api.patch = func(w http.ResponseWriter) {
 		sent := b.api.patches[len(b.api.patches)-1]
-		if _, resend := sent["consumers"]; resend && b.read(b.api.reads)["state"] == "active" {
+		if _, resend := sent["consumers"]; resend && len(b.api.patches) > 1 && b.read(b.api.reads)["state"] == "active" {
 			unprocessable(t, w)
 			return
 		}
@@ -276,5 +294,42 @@ func checkFileStoreDetachRetry(t *testing.T, refusals, wantPatches int, fails bo
 	}
 	if deleted := len(api.query) > 0; deleted == fails {
 		t.Errorf("%d refusals: DELETE sent %v", refusals, deleted)
+	}
+}
+
+func TestFileStoreCreatingAtPreflight(t *testing.T) {
+	b := newBusyStore(t, 4)
+	b.api.get = b.read
+	// This time the store is already busy at preflight. There is no
+	// refused PATCH, and the first write must use the settled ETag.
+	b.api.patch = func(w http.ResponseWriter) {
+		if b.api.reads < b.creating {
+			t.Error("PATCH while creating")
+		}
+		writeJSON(w, b.read(b.api.reads))
+	}
+	if _, errs := updateBusyStore(t, b, time.Minute); len(errs) > 0 {
+		t.Fatalf("update: %v", errs)
+	}
+	if got := b.api.etags(); len(got) != 1 || got[0] != "e2" {
+		t.Fatalf("PATCH etags %v, want only e2", got)
+	}
+}
+
+func TestFileStoreDetachAfterTerminalExpansionFailure(t *testing.T) {
+	api := &storeAPI{remove: accepted}
+	api.get = func(int) map[string]any {
+		out := fileStoreBody("active")
+		if len(api.patches) == 0 {
+			out = withConsumers("active", "10.0.0.31")
+		}
+		out["stateReason"] = "STORAGE_ERROR"
+		out["reconciling"] = true
+		return out
+	}
+	api.patch = func(w http.ResponseWriter) { writeJSON(w, api.get(0)) }
+	resp := deleteFileStore(t, api.serve(t).URL, map[string]tftypes.Value{"state": str("active")})
+	if resp.Diagnostics.HasError() || len(api.patches) != 1 || !strings.Contains(strings.Join(api.calls, " "), "PATCH GET GET GET DELETE") {
+		t.Fatalf("cleanup: %v, requests %v", resp.Diagnostics, api.calls)
 	}
 }

@@ -83,6 +83,42 @@ func TestClusterTypeRefFormRefusesWhatTheCreateRefuses(t *testing.T) {
 	}
 }
 
+func TestClusterTypeRefFormRefusesControlCharacters(t *testing.T) {
+	t.Parallel()
+
+	const prefix = "/v1/regions/"
+	const middle = "/compute/cluster-types/"
+	tests := []struct {
+		name  string
+		value string
+	}{
+		{"encoded NUL in the region", prefix + "us-texas-1%00" + middle + "gpu-training"},
+		{"encoded newline in the region", prefix + "us-texas-1%0a" + middle + "gpu-training"},
+		{"encoded DEL in the region", prefix + "us-texas-1%7f" + middle + "gpu-training"},
+		{"a literal tab in the region", prefix + "us-texas-1\t" + middle + "gpu-training"},
+		{"encoded NUL in the slug", prefix + "us-texas-1" + middle + "gpu-training%00"},
+		{"encoded newline in the slug", prefix + "us-texas-1" + middle + "gpu-training%0a"},
+		{"encoded DEL in the slug", prefix + "us-texas-1" + middle + "gpu-training%7f"},
+		{"a literal tab in the slug", prefix + "us-texas-1" + middle + "gpu-training\t"},
+		{"encoded NUL in the version", prefix + "us-texas-1" + middle + "gpu-training/versions/3%00"},
+		{"encoded newline in the version", prefix + "us-texas-1" + middle + "gpu-training/versions/3%0a"},
+		{"encoded DEL in the version", prefix + "us-texas-1" + middle + "gpu-training/versions/3%7f"},
+		{"a literal tab in the version", prefix + "us-texas-1" + middle + "gpu-training/versions/3\t"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got := runStringValidator(clusterTypeRefForm, types.StringValue(tc.value))
+			if len(got) != 1 || got[0] != "ClusterType reference contains a control character" {
+				t.Fatalf("got %v, want the control character refusal", got)
+			}
+			detail := runStringValidatorDetail(clusterTypeRefForm, types.StringValue(tc.value))
+			if !strings.Contains(detail, "control character") {
+				t.Errorf("detail %q doesn't name the control character", detail)
+			}
+		})
+	}
+}
+
 // A value both validators could refuse says so once. The form is the deeper
 // problem, so it's the form's message, not the version's.
 func TestASloppyVersionsSegmentIsReportedOnce(t *testing.T) {

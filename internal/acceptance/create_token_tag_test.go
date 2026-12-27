@@ -29,14 +29,17 @@ func TestAccCluster_OlderClusterTakesTheConfiguredTokenTag(t *testing.T) {
 			if mode == "held" {
 				c.addEnv("TF_VAR_cluster_id", name)
 				c.addEnv("TF_VAR_create_token", token)
-				config = strings.Replace(adoptOnlyConfig(), "  create_token      = var.create_token\n", userTags, 1) + defaults
+				config = strings.Replace(adoptOnlyConfig(), "  create_token      = var.create_token\n", userTags, 1)
+				config = strings.Replace(config, "  adopt_only = var.adopt_only", `  default_tags = { env = "prod" }
+  adopt_only = var.adopt_only`, 1)
 				tokenLine = "  create_token = var.create_token\n"
 				writeConfig = func(config string) { writeFile(t, filepath.Join(c.dir, "main.tf"), config) }
 			}
 			writeConfig(string(hclwrite.Format([]byte(config))))
 			c.must("apply", "-auto-approve")
 			uid := assertCreateOutcome(t, c, name, "active", false)
-			if old := fakeTags(t, path)[createTokenKey]; old == "" || old == token {
+			old := fakeTags(t, path)[createTokenKey]
+			if old == "" || old == token {
 				t.Fatalf("the fixture's token tag = %q, want a per-call token", old)
 			}
 			if mode == "unheld" {
@@ -52,7 +55,7 @@ func TestAccCluster_OlderClusterTakesTheConfiguredTokenTag(t *testing.T) {
 				if err := patchFake(path, fmt.Sprintf(`{"tags":{"owner":"team-a","env":"prod",%q:%q}}`, createTokenKey, token)); err != nil {
 					t.Fatal(err)
 				}
-				wantPatches = 0
+				wantPatches, wantCode = 0, 1
 			case "replacement":
 				wantToken, wantPatches, wantCode = "their-token", 0, 1
 				uid = replaceSeededCluster(t, name, wantToken)
@@ -77,6 +80,20 @@ func TestAccCluster_OlderClusterTakesTheConfiguredTokenTag(t *testing.T) {
 				t.Fatalf("platform tags = %v, want owner, env and create token", tags)
 			}
 			assertClusterInstance(t, c, uid, "active", false)
+			if mode == "matches-at-apply" {
+				mustSay(t, "stale token plan", out, "the create token changed")
+				// Restore the held tag and exercise the authorized update too.
+				if err := patchFake(path, fmt.Sprintf(`{"tags":{"owner":"team-a","env":"prod",%q:%q}}`, createTokenKey, old)); err != nil {
+					t.Fatal(err)
+				}
+				retry := countRequests(t, http.MethodPatch, path)
+				c.must("apply", "-auto-approve")
+				retry(1)
+				assertClusterInstance(t, c, uid, "active", false)
+				if fakeTags(t, path)[createTokenKey] != token {
+					t.Fatal("retry did not write the configured token")
+				}
+			}
 			c.must("plan", "-detailed-exitcode")
 			if mode == "held" {
 				c.must("state", "rm", fmt.Sprintf("%s.test[%q]", clusterType, name))
@@ -118,6 +135,9 @@ func pushLegacyClusterState(t *testing.T, c *cliRun, remove ...string) {
 			t.Fatal(err)
 		}
 		for _, key := range remove {
+			if _, ok := private[key]; !ok {
+				t.Fatalf("refresh did not write %s before the legacy state conversion", key)
+			}
 			delete(private, key)
 		}
 		instance["private"] = mustJSON(t, []byte(mustJSON(t, private)))

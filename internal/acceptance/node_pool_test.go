@@ -7,14 +7,16 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
-	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/hashicorp/terraform-plugin-testing/helper/resource"
+	"github.com/hashicorp/terraform-plugin-testing/knownvalue"
 	"github.com/hashicorp/terraform-plugin-testing/plancheck"
+	"github.com/hashicorp/terraform-plugin-testing/tfjsonpath"
 
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/testwait"
 )
@@ -56,8 +58,23 @@ resource %q "test" {
 func TestAccCluster_EmptyPoolScaleWarnsAndRefusesBeforeWrite(t *testing.T) {
 	fakeOnly(t, countsServed)
 	t.Parallel()
-	f := emptyPoolFixtureFor(t, "acc-scale-from-zero-guard")
-	f.cli.addEnv("K0RDENT_API_VERSION", "v1.3.1-rc.4")
+	for _, tc := range []struct{ name, version, reason string }{
+		{"affected", "v1.3.1", "platform can't scale"},
+		{"early", "v1.3.0", "platform can't scale"},
+		{"dev", "v1.4.0-dev.4", "platform can't scale"},
+		{"missing", "", "K0RDENT_API_VERSION"},
+		{"invalid", "invalid", "K0RDENT_API_VERSION"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := emptyPoolFixtureFor(t, "acc-scale-guard-"+tc.name)
+			f.cli.addEnv("K0RDENT_API_VERSION", tc.version)
+			checkEmptyPoolGuard(t, f, tc.reason)
+		})
+	}
+}
+
+func checkEmptyPoolGuard(t *testing.T, f emptyPoolCase, reason string) {
+	t.Helper()
 	f.write(0)
 	appliesSaved(t, f.cli, "create", []string{"create"})
 	uid := assertCreateOutcome(t, f.cli, f.name, "active", false)
@@ -65,15 +82,8 @@ func TestAccCluster_EmptyPoolScaleWarnsAndRefusesBeforeWrite(t *testing.T) {
 	want := f.write(2)
 	want[f.grow] = 0
 	sentNothing := clusterWrites(t, f.path)
-	trace := filepath.Join(f.cli.dir, "empty-pool-platform.log")
-	f.cli.addEnv("TF_LOG_PROVIDER", "TRACE")
-	f.cli.addEnv("TF_LOG_PATH", trace)
-	assertEmptyPoolRefusal(t, f, func(step string) {
-		sentNothing(step)
-		if writes := tracedClusterWrites(t, trace, f.path); len(writes) != 0 {
-			t.Fatalf("%s sent cluster writes: %v", step, writes)
-		}
-	})
+	assertEmptyPoolRefusal(t, f.cli, f.path, f.grow, reason)
+	sentNothing("the plan and saved apply")
 	assertClusterInstance(t, f.cli, uid, "active", false)
 	platformPoolsAre(t, f.path, want)
 	f.others["cpu-workers"] = 2
@@ -81,6 +91,45 @@ func TestAccCluster_EmptyPoolScaleWarnsAndRefusesBeforeWrite(t *testing.T) {
 	appliesSaved(t, f.cli, "grow the nonempty companion", []string{"update"})
 	platformPoolsAre(t, f.path, want)
 	destroyEmptyPoolFixture(t, f)
+}
+
+func TestAccCluster_AddsAnExistingPoolWithMetadata(t *testing.T) {
+	fakeOnly(t, "it checks the labels and taints the fake seeds")
+	t.Parallel()
+	config := func(name, pools string) string {
+		return fmt.Sprintf(`
+resource %q "test" {
+  id           = %q
+  cluster_type = %q
+  node_pool = {
+    "control-plane" = { node_count = 1 }
+%s
+  }
+}
+`, clusterType, name, clusterTypeRef, pools)
+	}
+	for name, count := range map[string]int{"adopt": 2, "grow": 3} {
+		t.Run(name, func(t *testing.T) {
+			id := "acc-add-pool-" + name
+			withWorkers := config(id, fmt.Sprintf(`    %-15q = { node_count = %d }`, accWorkerPool, count))
+			accTest(t, resource.TestCase{
+				ProtoV6ProviderFactories: protoV6,
+				CheckDestroy:             checkGone(clusterType, clusterPath),
+				Steps: []resource.TestStep{
+					{Config: config(id, "")},
+					{
+						Config:           withWorkers,
+						ConfigPlanChecks: inPlace(),
+						Check: resource.ComposeAggregateTestCheckFunc(
+							resource.TestCheckResourceAttr(clusterAddr, "node_pool."+accWorkerPool+".labels.accelerator", "gpu"),
+							resource.TestCheckResourceAttr(clusterAddr, "node_pool."+accWorkerPool+".taints.1.value", "reserved"),
+						),
+					},
+					{Config: withWorkers, PlanOnly: true},
+				},
+			})
+		})
+	}
 }
 
 // A configured pool scaled behind Terraform's back is drift, and the plan has
@@ -175,6 +224,112 @@ func TestScaleDriftWaitRequiresRequestedActiveCount(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestAccCluster_NodePoolLabelsAndTaintsPlanEmpty(t *testing.T) {
+	fakeOnly(t, "it checks the labels and taints the fake seeds")
+	t.Parallel()
+	const name = "acc-pool-metadata"
+	importID := accRegion + "/" + accProject + "/" + name
+	config := fmt.Sprintf(`
+resource %q "test" {
+  id           = %q
+  cluster_type = %q
+  node_pool = {
+    "control-plane" = { node_count = 1 }
+    %-15q = { node_count = 2 }
+  }
+}
+`, clusterType, name, clusterTypeRef, accWorkerPool)
+	workers := tfjsonpath.New("node_pool").AtMapKey(accWorkerPool)
+	accTest(t, resource.TestCase{
+		ProtoV6ProviderFactories: protoV6,
+		CheckDestroy:             checkGone(clusterType, clusterPath),
+		Steps: []resource.TestStep{
+			{
+				Config: config,
+				ConfigPlanChecks: resource.ConfigPlanChecks{
+					PreApply: []plancheck.PlanCheck{
+						plancheck.ExpectKnownValue(clusterAddr, workers.AtMapKey("labels"), knownvalue.MapExact(map[string]knownvalue.Check{
+							"accelerator":            knownvalue.StringExact("gpu"),
+							"node.kubernetes.io/gpu": knownvalue.StringExact("true"),
+						})),
+						plancheck.ExpectKnownValue(clusterAddr, workers.AtMapKey("taints"), knownvalue.ListExact([]knownvalue.Check{
+							knownvalue.ObjectExact(map[string]knownvalue.Check{
+								"key": knownvalue.StringExact("accelerator"), "effect": knownvalue.StringExact("NoExecute"), "value": knownvalue.Null(),
+							}),
+							knownvalue.ObjectExact(map[string]knownvalue.Check{
+								"key": knownvalue.StringExact("gpu"), "effect": knownvalue.StringExact("NoSchedule"), "value": knownvalue.StringExact("reserved"),
+							}),
+						})),
+					},
+					PostApplyPostRefresh: []plancheck.PlanCheck{plancheck.ExpectEmptyPlan()},
+				},
+				Check: resource.ComposeAggregateTestCheckFunc(
+					recordTestCheckResourceAttr(clusterAddr, "node_pool."+accWorkerPool+".labels.%", "2"),
+					recordTestCheckResourceAttr(clusterAddr, "node_pool."+accWorkerPool+".labels.accelerator", "gpu"),
+					recordTestCheckResourceAttr(clusterAddr, "node_pool."+accWorkerPool+".labels.node.kubernetes.io/gpu", "true"),
+					recordTestCheckResourceAttr(clusterAddr, "node_pool."+accWorkerPool+".taints.#", "2"),
+					recordTestCheckResourceAttr(clusterAddr, "node_pool."+accWorkerPool+".taints.0.key", "accelerator"),
+					recordTestCheckResourceAttr(clusterAddr, "node_pool."+accWorkerPool+".taints.0.effect", "NoExecute"),
+					resource.TestCheckNoResourceAttr(clusterAddr, "node_pool."+accWorkerPool+".taints.0.value"),
+					recordTestCheckResourceAttr(clusterAddr, "node_pool."+accWorkerPool+".taints.1.key", "gpu"),
+					recordTestCheckResourceAttr(clusterAddr, "node_pool."+accWorkerPool+".taints.1.value", "reserved"),
+					recordTestCheckResourceAttr(clusterAddr, "node_pool."+accWorkerPool+".taints.1.effect", "NoSchedule"),
+					resource.TestCheckNoResourceAttr(clusterAddr, "node_pool.control-plane.labels"),
+					resource.TestCheckNoResourceAttr(clusterAddr, "node_pool.control-plane.taints"),
+				),
+			},
+			{Config: config, PlanOnly: true},
+			{RefreshState: true},
+			{Config: config, PlanOnly: true},
+			{
+				Config:            config,
+				ResourceName:      clusterAddr,
+				ImportState:       true,
+				ImportStateId:     importID,
+				ImportStateVerify: true,
+			},
+			{
+				Config:          beforeSDKImport(config),
+				ResourceName:    clusterAddr,
+				ImportState:     true,
+				ImportStateId:   importID,
+				ImportStateKind: resource.ImportBlockWithID,
+			},
+		},
+	})
+}
+
+func markedClusterConfig(name, marker string, count int) string {
+	return fmt.Sprintf(`
+resource %q "test" {
+  id           = %q
+  cluster_type = %q
+  display_name = "acceptance %s"
+  node_pool = {
+    "`+accWorkerPool+`" = { node_count = %d }
+  }
+}
+`, clusterType, name, clusterTypeRef, marker, count)
+}
+
+func TestAccCluster_RefusedScaleReportsTheOperationAndLeavesTheCount(t *testing.T) {
+	fakeOnly(t, "it drives the fake's refused scale outcome")
+	t.Parallel()
+	const name, marker = "acc-refused-scale", "fake-scale-refused-unchanged"
+	accTest(t, resource.TestCase{
+		ProtoV6ProviderFactories: protoV6,
+		CheckDestroy:             checkGone(clusterType, clusterPath),
+		Steps: []resource.TestStep{
+			{Config: markedClusterConfig(name, marker, 2)},
+			{
+				Config:      markedClusterConfig(name, marker, 3),
+				ExpectError: regexp.MustCompile(`(?s)The\s+scale\s+was\s+refused.*INSUFFICIENT_CAPACITY.*no\s+GPU\s+servers\s+are\s+available.*2\s+node\(s\).*requested\s+3.*The\s+next\s+plan\s+shows\s+any\s+remaining\s+change`),
+			},
+			{Config: markedClusterConfig(name, marker, 3), PlanOnly: true, ExpectNonEmptyPlan: true},
+		},
+	})
 }
 
 // scaleClusterOutOfBand scales through the API and waits for it to settle, so

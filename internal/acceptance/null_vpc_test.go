@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -61,9 +62,8 @@ resource %q "second" {
 		peeringType, name, ownerType, remote)
 }
 
-// nullVPCWrites are writes a plain apply makes again after the owner's VPC
-// is gone: a peering that names it as remote_vpc from a live VPC, and a
-// security group binding on it.
+// nullVPCWrites adds a peering from a live VPC toward the released VPC and
+// a security group binding on the released VPC.
 func nullVPCWrites(ownerType, name, liveVPC string) string {
 	return fmt.Sprintf(`
 resource %q "toward" {
@@ -153,7 +153,8 @@ func dropFakeVPC(t *testing.T, name string) {
 // An interrupted destroy can leave an owner deleting after the platform has
 // removed its VPC. A plain retry must still evaluate the configuration's data
 // source and peerings, finish the owner's delete, and leave nothing.
-func TestAccCluster_DestroyRetryAfterTheOwnedVPCIsGone(t *testing.T) { //nolint:paralleltest // it interrupts a destroy through the real CLI
+func TestAccCluster_DestroyRetryAfterTheOwnedVPCIsGone(t *testing.T) {
+	t.Parallel()
 	fakeOnly(t, countsServed)
 	if runtime.GOOS == "windows" {
 		skipTest(t, "the CLI sequence runs on unix")
@@ -232,20 +233,24 @@ func TestAccCluster_DestroyRetryAfterTheOwnedVPCIsGone(t *testing.T) { //nolint:
 			mustSay(t, "the plain apply", applied,
 				fmt.Sprintf(`Error: Could not create the VPC peering because VPC %q doesn't exist`, "vpc-"+name),
 				fmt.Sprintf(`Error: Could not attach the security groups to the VPC because VPC %q doesn't exist`, "vpc-"+name),
-				"The platform answered 404 Not Found.", "The platform answered 422 Unprocessable Entity.",
-				advice+" `vpc`.", advice+" `remote_vpc`.")
-			if n := countSaid(applied, advice); n != 4 {
-				t.Errorf("the apply gave the advice %d times, want 4:\n%s", n, applied)
+				"The platform answered 404 Not Found.", advice+" `vpc`.",
+				"Error: Remote VPC not found", "with "+peeringType+".toward",
+				fmt.Sprintf("VPC %q does not exist in project %q of region %q. If its owner's teardown started, "+
+					"run `terraform destroy` to finish it.", "vpc-"+name, accProject, accRegion))
+			if n := countSaid(applied, advice); n != 3 {
+				t.Errorf("the apply gave the local VPC advice %d times, want 3:\n%s", n, applied)
 			}
 			// The service's 404 for a VPC under a write, as v1.3.0 answers it.
 			if n := countSaid(applied, "Detail reasons: NOT_FOUND"); n != 3 {
 				t.Errorf("the apply quoted NOT_FOUND %d times, want 3:\n%s", n, applied)
 			}
-			// The writes the apply already makes, one each, and nothing more.
+			// Apply's final plan checks the remote VPC again. It refuses the
+			// inbound peering before sending a POST. The local writes each
+			// receive a 404 from the platform.
 			for _, sent := range []struct {
 				counter *requestCounter
 				want    int
-			}{{peerings, 2}, {toward, 1}, {binding, 1}} {
+			}{{peerings, 2}, {toward, 0}, {binding, 1}} {
 				if got, err := fakeServed(http.MethodPost, sent.counter.path); err != nil || got-sent.counter.before != sent.want {
 					t.Errorf("POST %s sent %d, want %d (%v)", sent.counter.path, got-sent.counter.before, sent.want, err)
 				}
@@ -416,7 +421,8 @@ output "default_ingress" {
 
 // The documented reads of a held VPC must also finish a destroy. Each case
 // applies the owner and documented read together before the interrupt.
-func TestAccCluster_DestroyRetryAfterTheOwnedVPCIsGoneDocumentedReads(t *testing.T) { //nolint:paralleltest // it interrupts a destroy through the real CLI
+func TestAccCluster_DestroyRetryAfterTheOwnedVPCIsGoneDocumentedReads(t *testing.T) {
+	t.Parallel()
 	fakeOnly(t, "it removes a VPC behind the provider's back through the fake's harness")
 	if runtime.GOOS == "windows" {
 		skipTest(t, "the CLI sequence runs on unix")
@@ -507,7 +513,8 @@ resource %q "b" {
 
 // A literal VPC id can be read before or after its owner during a destroy
 // retry. The direct error and the owner-first held read must both name recovery.
-func TestAccCluster_DestroyRetryAfterLiteralVPCReadNamesRecovery(t *testing.T) { //nolint:paralleltest // it interrupts a destroy through the real CLI
+func TestAccCluster_DestroyRetryAfterLiteralVPCReadNamesRecovery(t *testing.T) {
+	t.Parallel()
 	fakeOnly(t, "it removes a VPC behind the provider's back through the fake's harness")
 	if runtime.GOOS == "windows" {
 		skipTest(t, "the CLI sequence runs on unix")
@@ -535,7 +542,7 @@ func TestAccCluster_DestroyRetryAfterLiteralVPCReadNamesRecovery(t *testing.T) {
 					}
 				})
 
-				body, err := os.ReadFile(filepath.Join("..", "..", filepath.FromSlash(example.path))) //nolint:gosec // A checked-in example.
+				body, err := os.ReadFile(filepath.Join("..", "..", filepath.FromSlash(example.path)))
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -596,6 +603,39 @@ resource %q "shared" {
 	}
 }
 
+func ownerState(ctx context.Context, read func(context.Context, string) (int, []byte, error), path string) (any, error) {
+	_, body, err := read(ctx, path)
+	if err != nil {
+		return nil, err
+	}
+	var got map[string]any
+	if err := json.Unmarshal(body, &got); err != nil {
+		return nil, err
+	}
+	return got["state"], nil
+}
+
+func waitForFailedOwner(ctx context.Context, read func(context.Context, string) (int, []byte, error), path string) (any, error) {
+	var state any
+	var readErr error
+	testwait.Within(ctx, 2*time.Minute, 20*time.Millisecond, func(ctx context.Context) bool {
+		state, readErr = ownerState(ctx, read, path)
+		return readErr == nil && state == "failed"
+	})
+	return state, readErr
+}
+
+func TestReviewOwnerStatePollKeepsReadError(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	read := interruptedPollingFixture(t, http.MethodGet, cancel)
+	state, err := waitForFailedOwner(ctx, read, "/owner")
+	if !errors.Is(err, context.Canceled) {
+		t.Errorf("owner state = %v, read error = %v, want context.Canceled", state, err)
+	}
+}
+
 // A failed first teardown releases the same networking values as a delete in
 // flight and finishes.
 func TestAccCluster_FailedDestroyRetryAfterTheOwnedVPCIsGone(t *testing.T) {
@@ -625,14 +665,14 @@ func TestAccCluster_FailedDestroyRetryAfterTheOwnedVPCIsGone(t *testing.T) {
 			if code, _, err := callFake(http.MethodDelete, ownerPath); err != nil || code != http.StatusNoContent {
 				t.Fatalf("starting the teardown answered %d: %v", code, err)
 			}
-			var state any
-			if !testwait.Within(t.Context(), 2*time.Minute, 20*time.Millisecond, func() bool {
-				state = fakeObject(t, ownerPath)["state"]
-				return state == "failed"
-			}) {
-				t.Fatalf("owner state = %v, want failed", state)
+			state, readErr := waitForFailedOwner(t.Context(), readFakeContext, ownerPath)
+			if readErr != nil || state != "failed" {
+				t.Fatalf("owner state = %v, read error = %v, want failed", state, readErr)
 			}
 			dropFakeVPC(t, name)
+			prefix := vpcAPIPath(accProject, "vpc-"+name) + "/peerings/" + name
+			suiteOrphans.keep(t, "dropping the VPC leaves its peering rows unreachable in the fake",
+				prefix+"-first", prefix+"-second")
 
 			planned, ok := c.run("plan")
 			if !ok {
@@ -734,7 +774,7 @@ func TestAccCluster_WalkthroughFullDestroyRetryAfterTheOwnedVPCIsGone(t *testing
 	ownerPath := clusterAPIPath(name)
 	c := newCLIRun(t)
 	for _, file := range []string{"main.tf", "outputs.tf", "variables.tf"} {
-		body, err := os.ReadFile(filepath.Join("..", "..", "examples", "walkthrough", "full", file)) //nolint:gosec // A checked-in example.
+		body, err := os.ReadFile(filepath.Join("..", "..", "examples", "walkthrough", "full", file))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -824,7 +864,7 @@ func nullVPCDeletingOwner(t *testing.T, owner nullVPCOwner, extraConfig string) 
 func nullVPCSetOwnerVPCNull(t *testing.T, c *cliRun, owner nullVPCOwner) {
 	t.Helper()
 	statePath := filepath.Join(c.dir, "terraform.tfstate")
-	raw, err := os.ReadFile(statePath) //nolint:gosec // Test state in its temporary directory.
+	raw, err := os.ReadFile(statePath)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -882,7 +922,8 @@ func mustJSON(t *testing.T, v any) json.RawMessage {
 
 // This is a regression test for destroy without refresh, not proof of the
 // owner-side hold. It also covers state from before the hold, with vpc null.
-func TestAccCluster_DestroyReleasedVPCWithoutRefresh(t *testing.T) { //nolint:paralleltest // this drives and interrupts the CLI
+func TestAccCluster_DestroyReleasedVPCWithoutRefresh(t *testing.T) {
+	t.Parallel()
 	fakeOnly(t, "it removes a VPC behind the provider's back through the fake's harness")
 	for i, owner := range nullVPCOwners {
 		t.Run(owner.ownerType, func(t *testing.T) {
@@ -933,5 +974,53 @@ func TestAccCluster_DestroyReleasedVPCWithoutRefresh(t *testing.T) { //nolint:pa
 				t.Fatalf("state is not empty after destroy without refresh:\n%s", listed)
 			}
 		})
+	}
+}
+
+func interruptedPollingFixture(t *testing.T, stopAt string, cancel context.CancelFunc) func(context.Context, string) (int, []byte, error) {
+	t.Helper()
+	client := &http.Client{Transport: capacityRoundTrip(func(r *http.Request) (*http.Response, error) {
+		if r.Body != nil {
+			defer r.Body.Close()
+		}
+		if r.Method == stopAt {
+			cancel()
+			if !errors.Is(r.Context().Err(), context.Canceled) {
+				t.Fatalf("%s %s did not receive the polling context", r.Method, r.URL.Path)
+			}
+			return nil, r.Context().Err()
+		}
+		if r.Method != http.MethodPost {
+			t.Fatalf("unexpected polling request: %s %s", r.Method, r.URL.Path)
+		}
+		w := httptest.NewRecorder()
+		w.Header().Set("Content-Type", "application/json")
+		if _, err := w.WriteString(`{"access_token":"token"}`); err != nil {
+			t.Fatal(err)
+		}
+		return w.Result(), nil
+	})}
+	return isolatedAcceptanceAPI("http://polling.test", client).readContext
+}
+
+func TestReviewPollingContextReachesTokenMint(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	read := interruptedPollingFixture(t, http.MethodPost, cancel)
+	_, _, err := read(ctx, "/owner")
+	if !errors.Is(err, context.Canceled) {
+		t.Errorf("token mint error = %v, want context.Canceled", err)
+	}
+}
+
+func TestReviewPollingContextReachesOwnerState(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	read := interruptedPollingFixture(t, http.MethodGet, cancel)
+	_, err := ownerState(ctx, read, "/owner")
+	if !errors.Is(err, context.Canceled) {
+		t.Errorf("owner-state read error = %v, want context.Canceled", err)
 	}
 }

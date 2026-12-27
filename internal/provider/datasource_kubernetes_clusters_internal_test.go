@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/hashicorp/terraform-plugin-framework/types"
 	"github.com/hashicorp/terraform-plugin-go/tftypes"
 )
 
@@ -25,6 +26,9 @@ func TestClusterCandidatesDataSourceReturnsEmptyOrOne(t *testing.T) {
 				"id": id, "uid": "00000000-0000-4000-8000-000000000001",
 				"state": id,
 				"tags":  map[string]string{createTokenTag(): "upstream-provenance-not-read"},
+				"controlPlane": map[string]any{"endpoint": map[string]any{
+					"url": "https://cluster.example:6443", "caCertificate": testClusterCAPEM,
+				}},
 			})
 		}
 	}))
@@ -45,7 +49,7 @@ func TestClusterCandidatesDataSourceReturnsEmptyOrOne(t *testing.T) {
 			if tc.filter != "" {
 				config["state"] = str(tc.filter)
 			}
-			resp := readTestDataSource(t, &clusterCandidatesDataSource{meta: testClusterMeta(t, server.URL, time.Minute)}, config)
+			resp := readTestDataSource(t, &clusterCandidatesDataSource{dataSourceBase: dataSourceBase{meta: testClusterMeta(t, server.URL, time.Minute)}}, config)
 			if resp.Diagnostics.HasError() {
 				t.Fatalf("read: %v", resp.Diagnostics.Errors())
 			}
@@ -54,9 +58,19 @@ func TestClusterCandidatesDataSourceReturnsEmptyOrOne(t *testing.T) {
 			if len(got.Clusters) != tc.want {
 				t.Fatalf("clusters = %v, want length %d", got.Clusters, tc.want)
 			}
+			checkClusterCandidateCAs(t, got.Clusters)
 			if raw := resp.State.Raw.String(); strings.Contains(raw, "upstream-provenance-not-read") {
 				t.Fatalf("the lookup recorded platform tags: %s", raw)
 			}
 		})
+	}
+}
+
+func checkClusterCandidateCAs(t *testing.T, clusters []clusterCandidateDataModel) {
+	t.Helper()
+	for _, cluster := range clusters {
+		if !cluster.ClusterCACertificate.Equal(types.StringValue(testClusterCAPEM)) {
+			t.Errorf("cluster CA = %s, want the PEM bundle", cluster.ClusterCACertificate)
+		}
 	}
 }

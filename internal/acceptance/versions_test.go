@@ -86,6 +86,47 @@ data %q "history" {
 	})
 }
 
+func TestAccClusterCatalog_NodePoolLabelsAndTaints(t *testing.T) {
+	fakeOnly(t, "it checks the labels and taints the fake seeds")
+	t.Parallel()
+	clusterTypeDS := provider.ResourceName("cluster_type")
+	headAddr := "data." + clusterTypeDS + ".head"
+	config := fmt.Sprintf(`
+data %q "head" {
+  id = %q
+}
+
+data %q "pinned" {
+  cluster_type = %q
+  version_id   = %q
+}
+`, clusterTypeDS, accClusterType, versionType, accClusterType, accClusterTypeV2ID)
+	var checks []resource.TestCheckFunc
+	for _, addr := range []string{headAddr, versionAddr} {
+		checks = append(checks,
+			recordTestCheckResourceAttr(addr, "node_pools.1.labels.%", "2"),
+			recordTestCheckResourceAttr(addr, "node_pools.1.labels.accelerator", "gpu"),
+			recordTestCheckResourceAttr(addr, "node_pools.1.labels.node.kubernetes.io/gpu", "true"),
+			recordTestCheckResourceAttr(addr, "node_pools.1.taints.#", "2"),
+			recordTestCheckResourceAttr(addr, "node_pools.1.taints.0.key", "accelerator"),
+			recordTestCheckResourceAttr(addr, "node_pools.1.taints.0.effect", "NoExecute"),
+			resource.TestCheckNoResourceAttr(addr, "node_pools.1.taints.0.value"),
+			recordTestCheckResourceAttr(addr, "node_pools.1.taints.1.key", "gpu"),
+			recordTestCheckResourceAttr(addr, "node_pools.1.taints.1.value", "reserved"),
+			recordTestCheckResourceAttr(addr, "node_pools.1.taints.1.effect", "NoSchedule"),
+			resource.TestCheckNoResourceAttr(addr, "node_pools.0.labels"),
+			resource.TestCheckNoResourceAttr(addr, "node_pools.0.taints"),
+		)
+	}
+	accTest(t, resource.TestCase{
+		ProtoV6ProviderFactories: protoV6,
+		Steps: []resource.TestStep{
+			{Config: config, Check: resource.ComposeAggregateTestCheckFunc(checks...)},
+			{Config: config, PlanOnly: true},
+		},
+	})
+}
+
 // The platform answers 422 rather than an empty list, so the plan is where this
 // belongs. Without the validator it is a failed apply.
 func TestAccClusterCatalog_ClusterTypeVersionsRejectsAnUnknownStatus(t *testing.T) {
@@ -194,5 +235,48 @@ data %q "pinned" {
 			Config:      config,
 			ExpectError: regexp.MustCompile(`Not a version id`),
 		}},
+	})
+}
+
+func TestAccClusterCatalog_SelectExactVersion(t *testing.T) {
+	fakeOnly(t, "it compares two versions of the fake's training type")
+	t.Parallel()
+	head := provider.ResourceName("cluster_type")
+	config := fmt.Sprintf(`
+data %[1]q "head" {
+  id = %[2]q
+}
+
+data %[3]q "history" {
+  cluster_type       = %[2]q
+  status             = "available"
+  display_name_regex = "^GPU training"
+  version            = 2
+}
+
+data %[4]q "pinned" {
+  cluster_type = data.%[3]s.history.cluster_type
+  version_id   = one(data.%[3]s.history.versions).version_id
+}
+`, head, accClusterType, versionsType, versionType)
+	accTest(t, resource.TestCase{
+		ProtoV6ProviderFactories: protoV6,
+		Steps: []resource.TestStep{
+			{Config: config, Check: resource.ComposeAggregateTestCheckFunc(
+				recordTestCheckResourceAttr(versionsAddr, "versions.#", "1"),
+				recordTestCheckResourceAttr(versionAddr, "version_id", accClusterTypeV2ID),
+				recordTestCheckResourceAttr("data."+head+".head", "network_operator_profile", "fabric-v3"),
+				recordTestCheckResourceAttr(versionAddr, "network_operator_profile", "fabric-v2"),
+				recordTestCheckResourceAttr(versionAddr, "control_plane_type", "standalone"),
+				recordTestCheckResourceAttr(versionAddr, "k0s_network_provider", "calico"),
+				recordTestCheckResourceAttr(versionAddr, "node_pools.1.id", accWorkerPool),
+				recordTestCheckResourceAttr(versionAddr, "node_pools.1.role", "worker"),
+				recordTestCheckResourceAttr(versionAddr, "node_pools.1.machine_type", "/v1/regions/"+accRegion+"/compute/machine-types/fake-"+accWorkerPool),
+				recordTestCheckResourceAttr(versionAddr, "node_pools.1.node_count_min", "0"),
+				recordTestCheckResourceAttr(versionAddr, "node_pools.1.node_count_default", "2"),
+				recordTestCheckResourceAttr(versionAddr, "node_pools.1.node_count_max", "16"),
+			)},
+			{Config: config, PlanOnly: true},
+		},
 	})
 }

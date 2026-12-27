@@ -33,7 +33,7 @@ var cliIsOpenTofu = sync.OnceValues(func() (bool, error) {
 		}
 		bin = found
 	}
-	cmd := exec.Command(bin, "version") //nolint:gosec // the CLI under test
+	cmd := exec.Command(bin, "version")
 	cmd.Env = append(quietEnviron(), "CHECKPOINT_DISABLE=1")
 	out, err := cmd.Output()
 	if err != nil {
@@ -102,17 +102,12 @@ const (
 	// `terraform query` and list resources are Terraform 1.14 features.
 	openTofuHasNoQuery = "OpenTofu has no query command or list resources"
 
+	openTofuHasNoTestStateKey = "OpenTofu has no state_key for sharing state between test runs"
+
 	// The test records that Terraform opens an ephemeral resource at plan
 	// even under depends_on. OpenTofu defers the open, so the error the test
 	// expects never comes.
 	openTofuDefersTheOpen = "OpenTofu defers an ephemeral open under depends_on, and the test records that Terraform doesn't"
-
-	// The test checks the kubeconfig in a postcondition during the apply
-	// that creates the cluster. OpenTofu evaluates an ephemeral resource's
-	// postconditions at plan while its open is deferred, with cluster_id
-	// null, and doesn't open an ephemeral resource nothing refers to during
-	// that apply.
-	openTofuChecksAnUnopenedEphemeral = "OpenTofu evaluates an unopened ephemeral resource's postconditions at plan, with its arguments null"
 )
 
 // providerAddress is the address `k0rdent/k0rdent` resolves to under the CLI

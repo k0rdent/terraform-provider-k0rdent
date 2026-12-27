@@ -19,13 +19,14 @@ import (
 )
 
 // One Ctrl-C while several creates wait, through the real CLI. Every create
-// answers the interrupt at once with its object and an error, so Terraform
+// answers the interrupt at once with its object and a warning, so Terraform
 // writes them to state together. Terraform 1.16.0 to 1.16.4 can crash there
 // and leave the state file empty (hashicorp/terraform#39283), which the
 // interrupt makes likely rather than rare. So:
 //
-//  1. the apply stops without a crash
-//  2. state holds every cluster the platform accepted, each tainted
+//  1. the apply stops without a crash, and still exits nonzero
+//  2. state holds every cluster the platform accepted, each untainted and
+//     `creating`, since each create verified its UID
 //  3. `terraform destroy` removes them all
 func TestAccLifecycle_OneInterruptKeepsEveryCreateInState(t *testing.T) {
 	t.Parallel()
@@ -62,10 +63,10 @@ resource %q "test" {
 		t.Fatal(err)
 	}
 	accepted := 0
-	if !testwait.Within(t.Context(), 2*time.Minute, 100*time.Millisecond, func() bool {
+	if !testwait.Within(t.Context(), 2*time.Minute, 100*time.Millisecond, func(ctx context.Context) bool {
 		accepted = 0
 		for _, name := range names {
-			if status, _, err := readFake(clusterAPIPath(name)); err == nil && status == http.StatusOK {
+			if status, _, err := readFakeContext(ctx, clusterAPIPath(name)); err == nil && status == http.StatusOK {
 				accepted++
 			}
 		}
@@ -86,7 +87,8 @@ resource %q "test" {
 			t.Fatalf("the interrupted apply says %q:\n%s", crash, out.String())
 		}
 	}
-	mustSay(t, "the interrupted apply", out.String(), "is still being created", "the run was interrupted")
+	mustSay(t, "the interrupted apply", out.String(), "is still being created",
+		"The run was interrupted while the cluster was", "State records it untainted")
 
 	pulled, ok := c.run("state", "pull")
 	if !ok {
@@ -98,7 +100,8 @@ resource %q "test" {
 			Instances  []struct {
 				Status     string `json:"status"`
 				Attributes struct {
-					ID string `json:"id"`
+					ID    string `json:"id"`
+					State string `json:"state"`
 				} `json:"attributes"`
 			} `json:"instances"`
 		} `json:"resources"`
@@ -106,21 +109,23 @@ resource %q "test" {
 	if err := json.Unmarshal([]byte(pulled), &state); err != nil {
 		t.Fatalf("state after the interrupt isn't JSON: %v\n%s", err, pulled)
 	}
-	kept := map[string]string{}
+	type row struct{ status, state string }
+	kept := map[string]row{}
 	for _, r := range state.Resources {
 		if r.Mode != "managed" || r.Type != clusterType {
 			continue
 		}
 		for _, i := range r.Instances {
-			kept[i.Attributes.ID] = i.Status
+			kept[i.Attributes.ID] = row{i.Status, i.Attributes.State}
 		}
 	}
 	for _, name := range names {
-		switch status, ok := kept[name]; {
+		switch got, ok := kept[name]; {
 		case !ok:
 			t.Errorf("%s was accepted by the platform but isn't in state", name)
-		case status != "tainted":
-			t.Errorf("%s is in state as %q, not tainted, though its create never finished", name, status)
+		case got.status != "" || got.state != "creating":
+			t.Errorf("%s is in state as %q with state %q, want untainted and creating, so the next apply waits for it",
+				name, got.status, got.state)
 		}
 	}
 	if t.Failed() {
@@ -140,9 +145,9 @@ resource %q "test" {
 	}
 }
 
-// A run killed once the create is accepted, as `kill -9` or a lost CI runner
-// stops it, saves nothing: Terraform writes a create's state only when Create
-// returns. So, through the real CLI:
+// A run killed after the create is accepted saves nothing. A retry without
+// `create_token` can't prove that it owns the cluster, so it must import it.
+// Through the real CLI:
 //
 //  1. `terraform apply` is killed while it waits, and there's no state
 //  2. `terraform destroy` finds nothing to destroy and leaves the cluster
@@ -151,7 +156,7 @@ resource %q "test" {
 //  4. `terraform apply` fails with "already exists", names the interrupted
 //     apply, and gives the import
 //  5. that import takes the cluster back, and `terraform destroy` removes it
-func TestAccLifecycle_KilledCreateIsTakenBackByTheImportItsErrorGives(t *testing.T) {
+func TestAccLifecycle_KilledCreateWithoutTokenCanBeImported(t *testing.T) {
 	t.Parallel()
 	if runtime.GOOS == "windows" {
 		skipTest(t, "the CLI sequence runs on unix")
@@ -170,7 +175,6 @@ func TestAccLifecycle_KilledCreateIsTakenBackByTheImportItsErrorGives(t *testing
 	}
 	mustSay(t, "the destroy", out, "No objects need to be destroyed")
 	checkFakeStateNow(t, name, "creating")
-
 	out, ok = c.run("plan")
 	if !ok {
 		t.Fatalf("the plan over the killed run's cluster was refused:\n%s", out)
@@ -186,9 +190,8 @@ func TestAccLifecycle_KilledCreateIsTakenBackByTheImportItsErrorGives(t *testing
 	if ok {
 		t.Fatalf("the apply over the killed run's cluster passed:\n%s", out)
 	}
-	mustSay(t, "the apply", out, "already exists", "an apply stopped before it could save state",
-		"terraform import <address> "+accRegion+"/"+accProject+"/"+name,
-		"only when `create_token` was set before the first apply")
+	mustSay(t, "the apply", out, "already exists", "A killed process or lost CI runner may have stopped an apply before it saved state.",
+		"terraform import <address> "+accRegion+"/"+accProject+"/"+name)
 
 	importID := regexp.MustCompile(`terraform import <address> (\S+)`).FindStringSubmatch(
 		strings.Join(strings.Fields(strings.ReplaceAll(out, "│", " ")), " "))
@@ -315,6 +318,7 @@ func cancelAndRemoveClusterFromFakeWith(t *testing.T, api acceptanceAPI, path, e
 			return true, 0
 		}
 		// The fake advances cancellation on reads. DELETE alone can't settle it.
+		// UID-bound cleanup reads at the start of the next attempt.
 		if expectedUID == "" {
 			if _, _, err := api.read(path); err != nil {
 				t.Errorf("reading %s during cleanup: %v", path, err)
@@ -342,10 +346,14 @@ func seedUIDStillHeld(api acceptanceAPI, path, uid string) (held, confirmed bool
 // removeFromFake deletes a cluster a test left on the fake, if it's there.
 func removeFromFake(t *testing.T, name string) {
 	t.Helper()
+	if !realAPI {
+		cancelAndRemoveFromFake(t, name)
+		return
+	}
 	status, body, err := callFake(http.MethodDelete, clusterAPIPath(name))
 	// A real cluster refuses a delete with a 409 while it's still being
 	// created, and nothing else would remove it.
-	if realAPI && err == nil && status == http.StatusConflict {
+	if err == nil && status == http.StatusConflict {
 		ctx, cancel := context.WithTimeout(context.WithoutCancel(t.Context()), 3*time.Minute)
 		defer cancel()
 		testwait.Retry(ctx, 36, 5*time.Second, func(_ int) (bool, time.Duration) {

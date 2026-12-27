@@ -14,7 +14,6 @@ import (
 	"github.com/hashicorp/terraform-plugin-go/tfprotov6/tf6server"
 
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/provider"
-	"github.com/k0rdent/terraform-provider-k0rdent/internal/testmatrix"
 )
 
 // version is overridden at release time via -ldflags.
@@ -27,41 +26,43 @@ func main() {
 	}
 }
 
-func run(args []string, serve providerServe, opts providerserver.ServeOpts) error {
+func run(args []string, serve providerServe, opts providerserver.ServeOpts) (err error) {
 	var debug bool
 	flags := flag.NewFlagSet("k0rdent", flag.ContinueOnError)
 	flags.BoolVar(&debug, "debug", false, "run the provider with support for debuggers like delve")
-	if err := flags.Parse(args); err != nil {
-		if errors.Is(err, flag.ErrHelp) {
+	if parseErr := flags.Parse(args); parseErr != nil {
+		if errors.Is(parseErr, flag.ErrHelp) {
 			return nil
 		}
-		return err
+		return parseErr
 	}
 	opts.Debug = debug
+	factory, closeStore := provider.NewForCLI(version)
+	defer func() {
+		if closeErr := closeStore(); closeErr != nil {
+			err = errors.Join(err, closeErr)
+		}
+	}()
 
-	if file := os.Getenv(testmatrix.RecordEnv); file != "" {
-		return testmatrix.Serve(opts.Address, provider.New(version), file, os.Getenv(testmatrix.TestEnv), debug)
+	if handled, testErr := serveTestMatrix(opts.Address, factory, debug); handled {
+		return testErr
 	}
 
 	var serverOpts []tf6server.ServeOpt
 	if opts.Debug {
 		serverOpts = append(serverOpts, tf6server.WithManagedDebug())
 	}
-	return serveProvider(opts, serve, serverOpts...)
-}
+	server := func() tfprotov6.ProviderServer {
+		return provider.WrapProtocolServer(providerserver.NewProtocol6(factory())())
+	}
 
-type providerServe func(string, func() tfprotov6.ProviderServer, ...tf6server.ServeOpt) error
-
-func serveProvider(opts providerserver.ServeOpts, serve providerServe, serverOpts ...tf6server.ServeOpt) error {
 	if err := validateProviderServeOpts(opts); err != nil {
 		return err
 	}
-	return serve(opts.Address, providerServerFactory, serverOpts...)
+	return serve(opts.Address, server, serverOpts...)
 }
 
-func providerServerFactory() tfprotov6.ProviderServer {
-	return provider.WrapProtocolServer(providerserver.NewProtocol6(provider.New(version)())())
-}
+type providerServe func(string, func() tfprotov6.ProviderServer, ...tf6server.ServeOpt) error
 
 func validateProviderServeOpts(opts providerserver.ServeOpts) error {
 	if opts.Address == "" {

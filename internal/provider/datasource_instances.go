@@ -3,8 +3,12 @@ package provider
 import (
 	"context"
 
+	"github.com/google/uuid"
+	"github.com/hashicorp/terraform-plugin-framework-validators/datasourcevalidator"
+	"github.com/hashicorp/terraform-plugin-framework-validators/stringvalidator"
 	"github.com/hashicorp/terraform-plugin-framework/datasource"
 	"github.com/hashicorp/terraform-plugin-framework/datasource/schema"
+	"github.com/hashicorp/terraform-plugin-framework/path"
 	"github.com/hashicorp/terraform-plugin-framework/schema/validator"
 	"github.com/hashicorp/terraform-plugin-framework/types"
 
@@ -13,15 +17,18 @@ import (
 )
 
 var (
-	_ datasource.DataSource              = (*instancesDataSource)(nil)
-	_ datasource.DataSourceWithConfigure = (*instancesDataSource)(nil)
+	_ datasource.DataSource                     = (*instancesDataSource)(nil)
+	_ datasource.DataSourceWithConfigure        = (*instancesDataSource)(nil)
+	_ datasource.DataSourceWithConfigValidators = (*instancesDataSource)(nil)
 )
 
 const instancePageSize = 200
 
-func newInstancesDataSource() datasource.DataSource { return &instancesDataSource{} }
+func newInstancesDataSource() datasource.DataSource {
+	return &instancesDataSource{dataSourceBase: dataSourceBase{suffix: instancesDataSourceSuffix}}
+}
 
-type instancesDataSource struct{ meta *Meta }
+type instancesDataSource struct{ dataSourceBase }
 
 type instanceScope struct {
 	Client instance.Operations
@@ -32,6 +39,7 @@ func (m *Meta) instanceScope() instanceScope {
 }
 
 type instancesModel struct {
+	ClusterUID    types.String         `tfsdk:"cluster_uid"`
 	Region        types.String         `tfsdk:"region"`
 	Project       types.String         `tfsdk:"project"`
 	InstanceGroup types.String         `tfsdk:"instance_group"`
@@ -42,6 +50,8 @@ type instancesModel struct {
 }
 
 type instanceEntryModel struct {
+	ClusterUID        types.String             `tfsdk:"cluster_uid"`
+	NodePoolUID       types.String             `tfsdk:"node_pool_uid"`
 	ID                types.String             `tfsdk:"id"`
 	UID               types.String             `tfsdk:"uid"`
 	InstanceGroup     types.String             `tfsdk:"instance_group"`
@@ -55,6 +65,7 @@ type instanceEntryModel struct {
 	CreatedAt         types.String             `tfsdk:"created_at"`
 	SelfLink          types.String             `tfsdk:"self_link"`
 	NetworkInterfaces []instanceInterfaceModel `tfsdk:"network_interfaces"`
+	Inventory         *instanceInventoryModel  `tfsdk:"inventory"`
 }
 
 type instanceInterfaceModel struct {
@@ -66,92 +77,44 @@ type instanceInterfaceModel struct {
 
 func instanceAttributes() map[string]schema.Attribute {
 	return map[string]schema.Attribute{
-		"uid": schema.StringAttribute{
-			Computed:            true,
-			MarkdownDescription: "The same identity as `id`, in UUID form.",
-		},
-		nameInstanceGroup: schema.StringAttribute{
-			Computed: true,
-			MarkdownDescription: "Id of the instance group that holds this host, the value a " +
-				"file store grant's `ref` takes.",
-		},
-		nameNodePool: schema.StringAttribute{
-			Computed:            true,
-			MarkdownDescription: "The group's node pool this host was provisioned into.",
-		},
-		"server_slug": schema.StringAttribute{
-			Computed:            true,
-			MarkdownDescription: "The host's registered name.",
-		},
-		"hostname": schema.StringAttribute{
-			Computed:            true,
-			MarkdownDescription: "The host's effective hostname right now. Usually `server_slug`.",
-		},
-		nameState: schema.StringAttribute{
-			Computed: true,
-			MarkdownDescription: "Lifecycle state, read from the host on every request: " +
-				"`not_provisioned`, `provisioning`, `running`, `deprovisioning`, `deleting`, " +
-				"`degraded` or `unknown`.",
-		},
-		nameStateMessage: schema.StringAttribute{
-			Computed:            true,
-			MarkdownDescription: "Why the instance is in `state`. Null while `running`.",
-		},
-		"health": schema.StringAttribute{
-			Computed: true,
-			MarkdownDescription: "Host health as the infrastructure service observes it: " +
-				"`healthy`, `degraded`, `unhealthy` or `unknown`. Separate from `state`: a " +
-				"`running` host can be `unhealthy`.",
-		},
-		"last_power_action_error": schema.StringAttribute{
-			Computed: true,
-			MarkdownDescription: "The reported reason the most recent machine power operation failed, when a failure is " +
-				"known. It can cover an action from `" +
-				ResourceName(instancePowerActionSuffix) +
-				"`, a direct operator action or an operator reset of the BMC. So a failure here can be one this " +
-				"configuration never asked for. Null when the outcome is unknown or the operation succeeded. " +
-				"The platform doesn't report success. Separate from `state`.",
-		},
-		nameCreatedAt: schema.StringAttribute{
-			Computed:            true,
-			MarkdownDescription: "When the instance was created, as RFC 3339.",
-		},
-		nameSelfLink: schema.StringAttribute{
-			Computed:            true,
-			MarkdownDescription: "Platform-defined reference to this instance.",
-		},
-		"network_interfaces": schema.ListNestedAttribute{
-			Computed: true,
-			MarkdownDescription: "The host's runtime network interfaces, as the infrastructure " +
-				"service reports them now. Empty until the host is provisioned. An Ethernet " +
-				"interface carries `mac_address` and an InfiniBand one carries `guid`, the two " +
-				"values a `" + ResourceName(fileStoreResourceSuffix) + "` grant's " +
-				"`consumers.network` takes to narrow it to one interface.",
-			NestedObject: schema.NestedAttributeObject{
-				Attributes: map[string]schema.Attribute{
-					"type": schema.StringAttribute{
-						Computed:            true,
-						MarkdownDescription: "`ethernet` or `infiniband`.",
-					},
-					nameMACAddress: schema.StringAttribute{
-						Computed: true,
-						MarkdownDescription: "Hardware address of an Ethernet interface, in the " +
-							"colon-separated form a file store grant's `mac_address` takes. Null " +
-							"on InfiniBand.",
-					},
-					"guid": schema.StringAttribute{
-						Computed: true,
-						MarkdownDescription: "GUID of an InfiniBand interface, in the `0x`-prefixed " +
-							"form a file store grant's `guid` takes. Null on Ethernet.",
-					},
-					"ip_addresses": schema.ListAttribute{
-						Computed:            true,
-						ElementType:         types.StringType,
-						MarkdownDescription: "Addresses assigned to the interface now.",
-					},
-				},
-			},
-		},
+		"inventory":     instanceInventoryAttribute(),
+		"uid":           computedString("The same identity as `id`, in UUID form."),
+		"cluster_uid":   computedString("UUID of the owning cluster. Null for an instance group host."),
+		"node_pool_uid": computedString("UUID of this owner's node pool. Null when the platform omits it. Pool names can repeat across owners."),
+		nameInstanceGroup: computedString("Id of the instance group that holds this host, the value a " +
+			"file store grant's `ref` takes. Null for a cluster host."),
+		nameNodePool:  computedString("ID of the node pool in the owning cluster or instance group."),
+		"server_slug": computedString("The host's registered name."),
+		"hostname":    computedString("The host's effective hostname right now. Usually `server_slug`."),
+		nameState: computedString("Lifecycle state, read from the host on every request: " +
+			"`not_provisioned`, `provisioning`, `running`, `deprovisioning`, `deleting`, " +
+			"`degraded` or `unknown`."),
+		nameStateMessage: computedString("Why the instance is in `state`. Null while `running`."),
+		"health": computedString("Host health as the infrastructure service observes it: " +
+			"`healthy`, `degraded`, `unhealthy` or `unknown`. Separate from `state`: a " +
+			"`running` host can be `unhealthy`."),
+		"last_power_action_error": computedString("The reported reason the most recent machine power operation failed, when a failure is " +
+			"known. It can cover an action from `" +
+			ResourceName(instancePowerActionSuffix) +
+			"`, a direct operator action or an operator reset of the BMC. So a failure here can be one this " +
+			"configuration never asked for. Null when the outcome is unknown or the operation succeeded. " +
+			"The platform doesn't report success. Separate from `state`."),
+		nameCreatedAt: computedString("When the instance was created, as RFC 3339."),
+		nameSelfLink:  computedString("Platform-defined reference to this instance."),
+		"network_interfaces": computedObjectList("The host's runtime network interfaces, as the infrastructure "+
+			"service reports them now. Empty until the host is provisioned. An Ethernet "+
+			"interface carries `mac_address` and an InfiniBand one carries `guid`, the two "+
+			"values a `"+ResourceName(fileStoreResourceSuffix)+"` grant's "+
+			"`consumers.network` takes to narrow it to one interface.",
+			map[string]schema.Attribute{
+				"type": computedString("`ethernet` or `infiniband`."),
+				nameMACAddress: computedString("Hardware address of an Ethernet interface, in the " +
+					"colon-separated form a file store grant's `mac_address` takes. Null " +
+					"on InfiniBand."),
+				"guid": computedString("GUID of an InfiniBand interface, in the `0x`-prefixed " +
+					"form a file store grant's `guid` takes. Null on Ethernet."),
+				"ip_addresses": computedStringList("Addresses assigned to the interface now."),
+			}),
 	}
 }
 
@@ -159,6 +122,8 @@ func instanceEntryOf(in instance.Observation) instanceEntryModel {
 	e := instanceEntryModel{
 		ID:                stringOrNull(in.Id),
 		UID:               uidValue(in.Uid),
+		ClusterUID:        uidValue(in.ClusterUuid),
+		NodePoolUID:       uidValue(in.NodePoolUuid),
 		InstanceGroup:     stringOrNull(in.InstanceGroupId),
 		NodePool:          stringOrNull(in.NodePool),
 		ServerSlug:        stringOrNull(in.ServerSlug),
@@ -170,6 +135,7 @@ func instanceEntryOf(in instance.Observation) instanceEntryModel {
 		CreatedAt:         timeOrNull(in.CreatedAt),
 		SelfLink:          stringOrNull(in.SelfLink),
 		NetworkInterfaces: []instanceInterfaceModel{},
+		Inventory:         instanceInventoryOf(in.Inventory),
 	}
 	for _, nic := range rowsOf(in.NetworkConfiguration) {
 		ips := []types.String{}
@@ -186,37 +152,30 @@ func instanceEntryOf(in instance.Observation) instanceEntryModel {
 	return e
 }
 
-func (d *instancesDataSource) Metadata(_ context.Context, _ datasource.MetadataRequest, resp *datasource.MetadataResponse) {
-	resp.TypeName = ResourceName(instancesDataSourceSuffix)
-}
-
 func (d *instancesDataSource) Schema(_ context.Context, _ datasource.SchemaRequest, resp *datasource.SchemaResponse) {
 	entry := instanceAttributes()
-	entry["id"] = schema.StringAttribute{
-		Computed:            true,
-		MarkdownDescription: "The instance id.",
-	}
+	entry["id"] = computedString("The instance id.")
 	resp.Schema = schema.Schema{
-		MarkdownDescription: "Every instance in a project: the hosts its instance groups hold.\n\n" +
-			"An instance is created with its group or when the group is scaled, so there is no " +
-			"resource for one. This is how a configuration reads a host's interfaces, whose " +
+		MarkdownDescription: "Hosts in a project's clusters and instance groups.\n\n" +
+			"Set `cluster_uid` to select one cluster even if its ID gets reused. Each host's `node_pool` and " +
+			"`node_pool_uid` identify its pool. The platform doesn't guarantee that `hostname` matches a Kubernetes Node name.\n\n" +
+			"For instance groups, a host's " +
 			"`mac_address` or `guid` narrows a `" + ResourceName(fileStoreResourceSuffix) + "` " +
 			"grant to one interface.",
 		Attributes: map[string]schema.Attribute{
 			nameRegion:  dataSourceRegionAttribute(),
 			nameProject: dataSourceProjectAttribute(),
-			nameInstanceGroup: schema.StringAttribute{
+			"cluster_uid": schema.StringAttribute{
 				Optional:            true,
-				MarkdownDescription: "Only return the hosts of the instance group with this id. Filtered by the platform.",
-				Validators:          []validator.String{urlSafeIdentifier},
+				MarkdownDescription: "Return only hosts owned by the cluster with this UUID. Use the cluster's `uid`. Each host has one owner, so omit `instance_group`.",
+				Validators: []validator.String{
+					stringvalidator.RegexMatches(uuidPattern, "must be a cluster UUID"),
+				},
 			},
-			nameNodePool: schema.StringAttribute{
-				Optional: true,
-				MarkdownDescription: "Only return the hosts provisioned into a node pool with this name. " +
-					"Pool names come from the ClusterType, so on its own this matches that pool in " +
-					"every group: set `instance_group` too for one group's pool. Filtered by the platform.",
-				Validators: []validator.String{urlSafeIdentifier},
-			},
+			nameInstanceGroup: optionalDataSourceID("Only return the hosts of the instance group with this id. Filtered by the platform."),
+			nameNodePool: optionalDataSourceID("Only return the hosts provisioned into a node pool with this name. " +
+				"Pool names come from the ClusterType, so on its own this matches that pool in " +
+				"every cluster and group. Set `cluster_uid` or `instance_group` to select one owner's pool."),
 			nameState: func() schema.StringAttribute {
 				a := stateFilterAttribute("hosts", nameState, instanceStatesFilter, true)
 				a.MarkdownDescription += " `deleted` returns the records the platform keeps for deleted instances. The platform enables " +
@@ -224,31 +183,24 @@ func (d *instancesDataSource) Schema(_ context.Context, _ datasource.SchemaReque
 					"reaped, so a long-lived group can return many."
 				return a
 			}(),
-			"instances": schema.ListNestedAttribute{
-				Computed: true,
-				MarkdownDescription: "The instances, sorted by `id`. That order is stable across reads " +
-					"but not across a scale, so reach an element with `for_each` rather than " +
-					"`instances[0]`.",
-				NestedObject: schema.NestedAttributeObject{Attributes: entry},
-			},
-			"ids": schema.ListAttribute{
-				Computed:            true,
-				ElementType:         types.StringType,
-				MarkdownDescription: "Just the ids, for `for_each` and `contains`. Sorted by `id`, at the same positions as `instances`.",
-			},
+			"instances": computedObjectList("The instances, sorted by `id`. That order is stable across reads "+
+				"but not across a scale, so reach an element with `for_each` rather than "+
+				"`instances[0]`.", entry),
+			"ids": computedStringList("Just the ids, for `for_each` and `contains`. Sorted by `id`, at the same positions as `instances`."),
 		},
 	}
-	documentDataSourceSchema(&resp.Schema)
+	documentDataSourceSchema(&resp.Schema, &resp.Diagnostics)
 }
 
-func (d *instancesDataSource) Configure(_ context.Context, req datasource.ConfigureRequest, resp *datasource.ConfigureResponse) {
-	d.meta = configureMeta(req.ProviderData, &resp.Diagnostics)
+func (d *instancesDataSource) ConfigValidators(context.Context) []datasource.ConfigValidator {
+	return []datasource.ConfigValidator{
+		datasourcevalidator.Conflicting(path.MatchRoot("cluster_uid"), path.MatchRoot(nameInstanceGroup)),
+	}
 }
 
 func (d *instancesDataSource) Read(ctx context.Context, req datasource.ReadRequest, resp *datasource.ReadResponse) {
 	var data instancesModel
-	resp.Diagnostics.Append(req.Config.Get(ctx, &data)...)
-	if resp.Diagnostics.HasError() {
+	if !getDataSourceConfig(ctx, req.Config, &data, &resp.Diagnostics) {
 		return
 	}
 	target, ok := resolveScope(d.meta, data.Region, data.Project, &resp.Diagnostics)
@@ -261,6 +213,15 @@ func (d *instancesDataSource) Read(ctx context.Context, req datasource.ReadReque
 		InstanceGroup: optionalString(data.InstanceGroup),
 		NodePool:      optionalString(data.NodePool),
 		State:         data.State.ValueString(),
+	}
+
+	if raw, ok := known(data.ClusterUID); ok {
+		uid, err := uuid.Parse(raw)
+		if err != nil {
+			resp.Diagnostics.AddAttributeError(path.Root("cluster_uid"), "Invalid cluster UID", "Use the UUID from the cluster's `uid` attribute.")
+			return
+		}
+		filter.ClusterUID = &uid
 	}
 
 	scope := d.meta.instanceScope()

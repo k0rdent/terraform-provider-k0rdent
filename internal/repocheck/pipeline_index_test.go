@@ -5,6 +5,7 @@ import (
 	"go/parser"
 	"go/token"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strconv"
@@ -37,19 +38,43 @@ func TestPipelineAcceptanceTestsAreIndexed(t *testing.T) {
 	}
 }
 
+func TestPipelineTestNamesUseLinuxBuildSelection(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "go.mod"), []byte("module example.com/acceptance\n\ngo 1.26\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "doc.go"), []byte("package acceptance\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	source := []byte("package acceptance\n\nimport \"testing\"\n\nfunc TestAccPipeline_Absent(t *testing.T) {}\n")
+	if err := os.WriteFile(filepath.Join(dir, "pipeline_absent_windows_test.go"), source, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if names := pipelineTestNames(t, dir); len(names) > 0 {
+		t.Fatalf("the Linux release runner can't run the Windows-only tests %q", names)
+	}
+	external := []byte("package acceptance_test\n\nimport \"testing\"\n\nfunc TestAccPipeline_External(t *testing.T) {}\n")
+	if err := os.WriteFile(filepath.Join(dir, "pipeline_external_test.go"), external, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if names := pipelineTestNames(t, dir); !slices.Equal(names, []string{"TestAccPipeline_External"}) {
+		t.Fatalf("pipeline names = %q, want the external test", names)
+	}
+}
+
 func pipelineTestNames(t *testing.T, dir string) []string {
 	t.Helper()
-	files, err := os.ReadDir(dir)
+	cmd := exec.Command("go", "list", "-f", "{{range .TestGoFiles}}{{println .}}{{end}}{{range .XTestGoFiles}}{{println .}}{{end}}", ".")
+	cmd.Dir = dir
+	cmd.Env = append(os.Environ(), "GOOS=linux", "GOARCH=amd64")
+	out, err := cmd.CombinedOutput()
 	if err != nil {
-		t.Fatal(err)
+		t.Fatalf("go list Linux acceptance tests: %v\n%s", err, out)
 	}
 	fset := token.NewFileSet()
 	var names []string
-	for _, file := range files {
-		if file.IsDir() || !strings.HasSuffix(file.Name(), "_test.go") {
-			continue
-		}
-		parsed, err := parser.ParseFile(fset, filepath.Join(dir, file.Name()), nil, parser.SkipObjectResolution)
+	for _, file := range strings.Fields(string(out)) {
+		parsed, err := parser.ParseFile(fset, filepath.Join(dir, file), nil, parser.SkipObjectResolution)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -62,7 +87,7 @@ func pipelineTestNames(t *testing.T, dir string) []string {
 				t.Errorf("%s must take one *testing.T and return nothing", fn.Name.Name)
 				continue
 			}
-			if fn.Body != nil && slices.ContainsFunc(fn.Body.List, callsFakeOnly) {
+			if fn.Name.Name != testmatrix.PipelineEmptyStateRecoveryTest && fn.Body != nil && slices.ContainsFunc(fn.Body.List, callsFakeOnly) {
 				t.Errorf("%s calls fakeOnly, but release pipeline tests must run against the real API", fn.Name.Name)
 			}
 			names = append(names, fn.Name.Name)

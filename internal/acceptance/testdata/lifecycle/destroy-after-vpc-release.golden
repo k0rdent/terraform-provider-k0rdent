@@ -6,6 +6,7 @@
 exit 0
 requests:
   GET /v1/regions/global/projects?offset=0&limit=500&search=demo -> 200
+  GET /v1/regions/us-texas-1/compute/cluster-types/gpu-training -> 200
   GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-destroy-after-vpc-release -> 404
   (repeated)
   POST /v1/regions/us-texas-1/projects/demo/compute/clusters -> 201 {"clusterType":"/v1/regions/us-texas-1/compute/cluster-types/gpu-training","displayName":"fake-deletes-slowly","id":"lc-destroy-after-vpc-release","nodePools":[{"id":"gpu-workers","nodeCount":2}],"tags":{"terraform-provider-k0rdent/create-token":"<token-1>"}}
@@ -40,15 +41,25 @@ state:
     adopt_only = null
     allow_replace = null
     api_endpoint = "https://lc-destroy-after-vpc-release.us-texas-1.k8s.example.invalid:6443"
+    cluster_ca_certificate = null
     cluster_type = "/v1/regions/us-texas-1/compute/cluster-types/gpu-training"
     cluster_type_resolved = "/v1/regions/us-texas-1/compute/cluster-types/gpu-training/versions/<uid-1>"
+    create_receipt_digest = null
     create_token = null
     description = null
     display_name = "fake-deletes-slowly"
     id = "lc-destroy-after-vpc-release"
     kubernetes_version = "v1.35.1+k0s.0"
     node_count = 3
+    node_pool.gpu-workers.labels.accelerator = "gpu"
+    node_pool.gpu-workers.labels.node.kubernetes.io/gpu = "true"
     node_pool.gpu-workers.node_count = 2
+    node_pool.gpu-workers.taints[0].effect = "NoExecute"
+    node_pool.gpu-workers.taints[0].key = "accelerator"
+    node_pool.gpu-workers.taints[0].value = null
+    node_pool.gpu-workers.taints[1].effect = "NoSchedule"
+    node_pool.gpu-workers.taints[1].key = "gpu"
+    node_pool.gpu-workers.taints[1].value = "reserved"
     on_create_timeout = null
     on_destroy_busy = null
     on_failed = null
@@ -68,6 +79,10 @@ state:
     uid = "<uid-2>"
     vpc = "vpc-lc-destroy-after-vpc-release"
     private cluster_create = {"uid":"<uid-2>","tagDigest":"<digest-1>"}
+    private cluster_unmanaged_pool_counts = {"control-plane":1}
+    private cluster_version_intent = {"pin":"/v1/regions/us-texas-1/compute/cluster-types/gpu-training"}
+    private hosted_control_plane = true
+    private ownership_digests = {"Token":"<digest-1>","Receipt":""}
     private ssh_access_recorded = true
     private ssh_key_fingerprints = {}
     private uid = "<uid-2>"
@@ -81,6 +96,7 @@ requests:
   GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-destroy-after-vpc-release/ssh-access -> 200
   GET /v1/regions/us-texas-1/projects/demo/networking/vpcs/vpc-lc-destroy-after-vpc-release -> 200
   GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-destroy-after-vpc-release -> 200
+  (repeated)
   DELETE /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-destroy-after-vpc-release -> 204
   GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-destroy-after-vpc-release -> 200
   GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-destroy-after-vpc-release/runtime/events?limit=500 -> 200
@@ -104,15 +120,25 @@ state:
     adopt_only = null
     allow_replace = null
     api_endpoint = "https://lc-destroy-after-vpc-release.us-texas-1.k8s.example.invalid:6443"
+    cluster_ca_certificate = null
     cluster_type = "/v1/regions/us-texas-1/compute/cluster-types/gpu-training"
     cluster_type_resolved = "/v1/regions/us-texas-1/compute/cluster-types/gpu-training/versions/<uid-1>"
+    create_receipt_digest = null
     create_token = null
     description = null
     display_name = "fake-deletes-slowly"
     id = "lc-destroy-after-vpc-release"
     kubernetes_version = "v1.35.1+k0s.0"
     node_count = 3
+    node_pool.gpu-workers.labels.accelerator = "gpu"
+    node_pool.gpu-workers.labels.node.kubernetes.io/gpu = "true"
     node_pool.gpu-workers.node_count = 2
+    node_pool.gpu-workers.taints[0].effect = "NoExecute"
+    node_pool.gpu-workers.taints[0].key = "accelerator"
+    node_pool.gpu-workers.taints[0].value = null
+    node_pool.gpu-workers.taints[1].effect = "NoSchedule"
+    node_pool.gpu-workers.taints[1].key = "gpu"
+    node_pool.gpu-workers.taints[1].value = "reserved"
     on_create_timeout = null
     on_destroy_busy = null
     on_failed = null
@@ -132,6 +158,10 @@ state:
     uid = "<uid-2>"
     vpc = "vpc-lc-destroy-after-vpc-release"
     private cluster_create = {"uid":"<uid-2>","tagDigest":"<digest-1>"}
+    private cluster_unmanaged_pool_counts = {"control-plane":1}
+    private cluster_version_intent = {"pin":"/v1/regions/us-texas-1/compute/cluster-types/gpu-training"}
+    private hosted_control_plane = true
+    private ownership_digests = {"Token":"<digest-1>","Receipt":""}
     private ssh_access_recorded = true
     private ssh_key_fingerprints = {}
     private uid = "<uid-2>"
@@ -158,21 +188,31 @@ plan:
   k0rdent_kubernetes_cluster.test [no-op]  replace=null
     unknown:
   k0rdent_vpc_security_groups.binding [create]  replace=null
-    unknown: attached state
+    unknown: attached state uid
 state:
   k0rdent_kubernetes_cluster.test status=""
     adopt_only = null
     allow_replace = null
     api_endpoint = "https://lc-destroy-after-vpc-release.us-texas-1.k8s.example.invalid:6443"
+    cluster_ca_certificate = null
     cluster_type = "/v1/regions/us-texas-1/compute/cluster-types/gpu-training"
     cluster_type_resolved = "/v1/regions/us-texas-1/compute/cluster-types/gpu-training/versions/<uid-1>"
+    create_receipt_digest = null
     create_token = null
     description = null
     display_name = "fake-deletes-slowly"
     id = "lc-destroy-after-vpc-release"
     kubernetes_version = "v1.35.1+k0s.0"
     node_count = 3
+    node_pool.gpu-workers.labels.accelerator = "gpu"
+    node_pool.gpu-workers.labels.node.kubernetes.io/gpu = "true"
     node_pool.gpu-workers.node_count = 2
+    node_pool.gpu-workers.taints[0].effect = "NoExecute"
+    node_pool.gpu-workers.taints[0].key = "accelerator"
+    node_pool.gpu-workers.taints[0].value = null
+    node_pool.gpu-workers.taints[1].effect = "NoSchedule"
+    node_pool.gpu-workers.taints[1].key = "gpu"
+    node_pool.gpu-workers.taints[1].value = "reserved"
     on_create_timeout = null
     on_destroy_busy = null
     on_failed = null
@@ -192,6 +232,10 @@ state:
     uid = "<uid-2>"
     vpc = "vpc-lc-destroy-after-vpc-release"
     private cluster_create = {"uid":"<uid-2>","tagDigest":"<digest-1>"}
+    private cluster_unmanaged_pool_counts = {"control-plane":1}
+    private cluster_version_intent = {"pin":"/v1/regions/us-texas-1/compute/cluster-types/gpu-training"}
+    private hosted_control_plane = true
+    private ownership_digests = {"Token":"<digest-1>","Receipt":""}
     private ssh_access_recorded = true
     private ssh_key_fingerprints = {}
     private uid = "<uid-2>"
@@ -213,21 +257,33 @@ output:
     |
     | VPC "vpc-lc-destroy-after-vpc-release" doesn't exist in project "demo" of region "us-texas-1". If its owner's teardown started, run `terraform destroy` to finish it. Otherwise check the VPC id in `vpc`.
     |
+    | Operation id: <operation-1> (attempt 1)
+    |
     | Request id: fake-request-id
 state:
   k0rdent_kubernetes_cluster.test status=""
     adopt_only = null
     allow_replace = null
     api_endpoint = "https://lc-destroy-after-vpc-release.us-texas-1.k8s.example.invalid:6443"
+    cluster_ca_certificate = null
     cluster_type = "/v1/regions/us-texas-1/compute/cluster-types/gpu-training"
     cluster_type_resolved = "/v1/regions/us-texas-1/compute/cluster-types/gpu-training/versions/<uid-1>"
+    create_receipt_digest = null
     create_token = null
     description = null
     display_name = "fake-deletes-slowly"
     id = "lc-destroy-after-vpc-release"
     kubernetes_version = "v1.35.1+k0s.0"
     node_count = 3
+    node_pool.gpu-workers.labels.accelerator = "gpu"
+    node_pool.gpu-workers.labels.node.kubernetes.io/gpu = "true"
     node_pool.gpu-workers.node_count = 2
+    node_pool.gpu-workers.taints[0].effect = "NoExecute"
+    node_pool.gpu-workers.taints[0].key = "accelerator"
+    node_pool.gpu-workers.taints[0].value = null
+    node_pool.gpu-workers.taints[1].effect = "NoSchedule"
+    node_pool.gpu-workers.taints[1].key = "gpu"
+    node_pool.gpu-workers.taints[1].value = "reserved"
     on_create_timeout = null
     on_destroy_busy = null
     on_failed = null
@@ -247,6 +303,9 @@ state:
     uid = "<uid-2>"
     vpc = "vpc-lc-destroy-after-vpc-release"
     private cluster_create = {"uid":"<uid-2>","tagDigest":"<digest-1>"}
+    private cluster_version_intent = {"pin":"/v1/regions/us-texas-1/compute/cluster-types/gpu-training"}
+    private hosted_control_plane = true
+    private ownership_digests = {"Token":"<digest-1>","Receipt":""}
     private ssh_access_recorded = true
     private ssh_key_fingerprints = {}
     private uid = "<uid-2>"
@@ -273,15 +332,25 @@ state:
     adopt_only = null
     allow_replace = null
     api_endpoint = "https://lc-destroy-after-vpc-release.us-texas-1.k8s.example.invalid:6443"
+    cluster_ca_certificate = null
     cluster_type = "/v1/regions/us-texas-1/compute/cluster-types/gpu-training"
     cluster_type_resolved = "/v1/regions/us-texas-1/compute/cluster-types/gpu-training/versions/<uid-1>"
+    create_receipt_digest = null
     create_token = null
     description = null
     display_name = "fake-deletes-slowly"
     id = "lc-destroy-after-vpc-release"
     kubernetes_version = "v1.35.1+k0s.0"
     node_count = 3
+    node_pool.gpu-workers.labels.accelerator = "gpu"
+    node_pool.gpu-workers.labels.node.kubernetes.io/gpu = "true"
     node_pool.gpu-workers.node_count = 2
+    node_pool.gpu-workers.taints[0].effect = "NoExecute"
+    node_pool.gpu-workers.taints[0].key = "accelerator"
+    node_pool.gpu-workers.taints[0].value = null
+    node_pool.gpu-workers.taints[1].effect = "NoSchedule"
+    node_pool.gpu-workers.taints[1].key = "gpu"
+    node_pool.gpu-workers.taints[1].value = "reserved"
     on_create_timeout = null
     on_destroy_busy = null
     on_failed = null
@@ -301,6 +370,9 @@ state:
     uid = "<uid-2>"
     vpc = "vpc-lc-destroy-after-vpc-release"
     private cluster_create = {"uid":"<uid-2>","tagDigest":"<digest-1>"}
+    private cluster_version_intent = {"pin":"/v1/regions/us-texas-1/compute/cluster-types/gpu-training"}
+    private hosted_control_plane = true
+    private ownership_digests = {"Token":"<digest-1>","Receipt":""}
     private ssh_access_recorded = true
     private ssh_key_fingerprints = {}
     private uid = "<uid-2>"
@@ -323,15 +395,25 @@ state:
     adopt_only = null
     allow_replace = null
     api_endpoint = "https://lc-destroy-after-vpc-release.us-texas-1.k8s.example.invalid:6443"
+    cluster_ca_certificate = null
     cluster_type = "/v1/regions/us-texas-1/compute/cluster-types/gpu-training"
     cluster_type_resolved = "/v1/regions/us-texas-1/compute/cluster-types/gpu-training/versions/<uid-1>"
+    create_receipt_digest = null
     create_token = null
     description = null
     display_name = "fake-deletes-slowly"
     id = "lc-destroy-after-vpc-release"
     kubernetes_version = "v1.35.1+k0s.0"
     node_count = 3
+    node_pool.gpu-workers.labels.accelerator = "gpu"
+    node_pool.gpu-workers.labels.node.kubernetes.io/gpu = "true"
     node_pool.gpu-workers.node_count = 2
+    node_pool.gpu-workers.taints[0].effect = "NoExecute"
+    node_pool.gpu-workers.taints[0].key = "accelerator"
+    node_pool.gpu-workers.taints[0].value = null
+    node_pool.gpu-workers.taints[1].effect = "NoSchedule"
+    node_pool.gpu-workers.taints[1].key = "gpu"
+    node_pool.gpu-workers.taints[1].value = "reserved"
     on_create_timeout = null
     on_destroy_busy = null
     on_failed = null
@@ -351,6 +433,9 @@ state:
     uid = "<uid-2>"
     vpc = "vpc-lc-destroy-after-vpc-release"
     private cluster_create = {"uid":"<uid-2>","tagDigest":"<digest-1>"}
+    private cluster_version_intent = {"pin":"/v1/regions/us-texas-1/compute/cluster-types/gpu-training"}
+    private hosted_control_plane = true
+    private ownership_digests = {"Token":"<digest-1>","Receipt":""}
     private ssh_access_recorded = true
     private ssh_key_fingerprints = {}
     private uid = "<uid-2>"

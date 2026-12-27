@@ -15,9 +15,9 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/provider"
 	"github.com/hashicorp/terraform-plugin-framework/provider/schema"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
-	"github.com/hashicorp/terraform-plugin-framework/schema/validator"
 	"github.com/hashicorp/terraform-plugin-framework/types"
 
+	"github.com/k0rdent/terraform-provider-k0rdent/internal/createrun"
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent"
 )
 
@@ -35,6 +35,7 @@ type aiProvider struct {
 
 	defaults     *providerDefaults
 	defaultsOnce sync.Once
+	derivedIDs   derivedCreateIDs
 }
 
 func (p *aiProvider) sharedDefaults() *providerDefaults {
@@ -49,10 +50,47 @@ func (p *aiProvider) getenv() func(string) string {
 	return os.Getenv
 }
 
-func New(version string) func() provider.Provider {
-	return func() provider.Provider {
+func New(version string) func() *aiProvider {
+	return func() *aiProvider {
 		return &aiProvider{version: version}
 	}
+}
+
+// NewForCLI shares derived create reservations among the providers started by
+// one Terraform or OpenTofu process.
+func NewForCLI(version string) (func() provider.Provider, func() error) {
+	return cliReservationStore(version, createrun.Open)
+}
+
+// Cache a successful open only. Derived creates stop if the shared store
+// is unavailable, and the next operation can retry.
+func cliReservationStore(version string, open func() (*createrun.Run, error)) (func() provider.Provider, func() error) {
+	var mu sync.Mutex
+	var store *createrun.Run
+	run := func() (*createrun.Run, error) {
+		mu.Lock()
+		defer mu.Unlock()
+		if store != nil {
+			return store, nil
+		}
+		r, err := open()
+		if err == nil && r != nil {
+			store = r
+		}
+		return r, err
+	}
+	return func() provider.Provider {
+			p := New(version)()
+			p.derivedIDs.run = run
+			return p
+		}, func() error {
+			mu.Lock()
+			defer mu.Unlock()
+			if store == nil {
+				return nil
+			}
+			return store.Close()
+		}
 }
 
 func (p *aiProvider) Metadata(_ context.Context, _ provider.MetadataRequest, resp *provider.MetadataResponse) {
@@ -68,19 +106,29 @@ func fallsBack(suffix, def string) string {
 	return clause
 }
 
-func (p *aiProvider) Schema(_ context.Context, _ provider.SchemaRequest, resp *provider.SchemaResponse) {
+func (p *aiProvider) Schema(ctx context.Context, _ provider.SchemaRequest, resp *provider.SchemaResponse) {
 	resp.Schema = schema.Schema{
 		MarkdownDescription: "Manages k0rdent AI infrastructure through the k0rdent AI API.\n\n" +
-			"Set credentials in the environment. The provider block can't take them. See the authentication " +
-			"guide for service account setup.\n\n" +
 			"A few values still have to be written as literals, because no read a tenant " +
 			"credential can make supplies them. The [hardcoded values](" + HardcodedValuesIndexLink +
 			") guide names each known gap and the side that has to change.",
 		Attributes: map[string]schema.Attribute{
+			adoptOnlyAttribute: schema.BoolAttribute{
+				Optional: true,
+				MarkdownDescription: "Refuse creates, replacements and deletes for every resource using this provider configuration, " +
+					"including instances missing from configuration. Defaults to `false`. Use the same plan-time variable " +
+					"for this setting and the cluster's `adopt_only`. Set it to `false` for intentional destroy.",
+			},
 			"endpoint": schema.StringAttribute{
 				Optional: true,
 				MarkdownDescription: "Base URL of the k0rdent AI API, for example `" + DefaultEndpoint + "`. " +
 					fallsBack(envEndpoint, DefaultEndpoint) + ". This default comes from the API contract. The default hasn't been verified against a deployment.",
+			},
+			"api_version": schema.StringAttribute{
+				Optional: true,
+				MarkdownDescription: "Deployed API version used for version-specific platform behavior, for example `v1.4.0`. " +
+					"Set it on each provider alias that targets an installation running a different version. " +
+					fallsBack(envAPIVersion, "") + ".",
 			},
 			nameRegion: schema.StringAttribute{
 				Optional: true,
@@ -110,10 +158,9 @@ func (p *aiProvider) Schema(_ context.Context, _ provider.SchemaRequest, resp *p
 					".\n\nWhen unset, cluster and instance group creates and deletes wait up to `" +
 					shortDuration(DefaultLongOperationTimeout) +
 					"`. Building or freeing hardware can take more than 2 hours. Set, it applies to those too.\n\nA " +
-					"wait that runs out stops nothing on the platform. On the tainted recovery path a create that stops waiting fails and " +
-					"Terraform taints it: `terraform untaint` and then `terraform apply` wait for it. With `on_create_timeout = \"keep\"`, " +
-					"a stopped create wait returns a warning with the last observed lifecycle state, normally `creating`, so readiness requires an active-state postcondition. A delete that " +
-					"stops waiting stays in state, and the next `terraform destroy` waits for it.",
+					"wait that runs out stops nothing on the platform. An interrupted create with a verified UID keeps its row untainted by default, and the next apply waits for it. A create that times out taints a retained row by default. To keep a tainted row, verify its UID and run `terraform untaint <address>` before applying. A claim with no new row needs a retry with the original token. " +
+					"With `on_create_timeout = \"keep\"`, an accepted create can also retain its UID and last observed lifecycle state, normally `creating`, after a timeout without taint. " +
+					"An empty plan does not prove readiness. A cancelled cluster or an ordinary update can have an empty plan. Create recovery ends when the object is ready and no ownership work remains, or when the create reaches a terminal state. An active store can still be reconciling grants. Use an active-state postcondition to require cluster readiness. After an accepted delete, the next `terraform destroy` waits for that deletion. A busy wait can expire before acceptance.",
 			},
 			defaultTagsAttribute: schema.MapAttribute{
 				Optional:    true,
@@ -125,10 +172,8 @@ func (p *aiProvider) Schema(_ context.Context, _ provider.SchemaRequest, resp *p
 					"group keeps its tags and the plan warns. A value that isn't known until apply is allowed. The " +
 					"plan leaves `tags_all` unknown. It plans updates for clusters and for networks and security " +
 					"groups that the platform doesn't own. Apply sends an update only if the resolved tags differ. " +
-					"A VPC peering plans nothing. The key `" +
-					createTokenTag() +
-					"` is the provider's own and is refused.",
-				Validators: []validator.Map{reservedTags},
+					"A VPC peering plans nothing. " + reservedTags.MarkdownDescription(ctx) + " No value is null.",
+				Validators: tagValidators(),
 			},
 			deleteNonemptyAttribute: schema.BoolAttribute{
 				Optional: true,
@@ -143,7 +188,9 @@ func (p *aiProvider) Schema(_ context.Context, _ provider.SchemaRequest, resp *p
 					"create that graph edge. Missing graph dependencies can also leave objects for this refusal to name." +
 					"\n\nIt exists because deleting a project doesn't delete what it holds. The API keeps " +
 					"a deleted project's objects under its ID, and they still count against quota. Creating a " +
-					"project with the same ID restores access to those objects. Set it to `true` to delete the " +
+					"project with the same ID in the original organization and region restores access to those " +
+					"objects. For a legacy project with no assigned region, recreate it with that ID in the original " +
+					"organization and recover each holding in its own region. Set it to `true` to delete the " +
 					"project anyway. The destroy then names what's left in a warning and carries on.\n\nIt's read " +
 					"when the destroy runs, so it can be set in the same run as the destroy, without an apply first.",
 			},
@@ -194,6 +241,8 @@ func (p *aiProvider) Configure(ctx context.Context, req provider.ConfigureReques
 		return
 	}
 	p.sharedDefaults().store(meta.DefaultTags)
+	meta.derivedIDs = &p.derivedIDs
+	meta.adoptOnly = block.AdoptOnly.ValueBool()
 
 	resp.ResourceData = meta
 	resp.DataSourceData = meta
@@ -203,7 +252,9 @@ func (p *aiProvider) Configure(ctx context.Context, req provider.ConfigureReques
 }
 
 type providerBlock struct {
+	AdoptOnly        types.Bool   `tfsdk:"adopt_only"`
 	Endpoint         types.String `tfsdk:"endpoint"`
+	APIVersion       types.String `tfsdk:"api_version"`
 	Region           types.String `tfsdk:"region"`
 	Project          types.String `tfsdk:"project"`
 	OperationTimeout types.String `tfsdk:"operation_timeout"`
@@ -232,17 +283,24 @@ func (b providerBlock) values(diags *diag.Diagnostics) (blockValues, bool) {
 	}
 
 	bad := unknown("endpoint", envEndpoint, b.Endpoint)
+	bad = unknown("api_version", envAPIVersion, b.APIVersion) || bad
 	bad = unknown(nameRegion, envRegion, b.Region) || bad
 	bad = unknown(nameProject, envProject, b.Project) || bad
 	bad = unknown("operation_timeout", envOperationTimeout, b.OperationTimeout) || bad
 	bad = unknown("poll_interval", envPollInterval, b.PollInterval) || bad
 	bad = unknown(deleteNonemptyAttribute, envDeleteNonempty, b.DeleteNonemptyProjects) || bad
+	if b.AdoptOnly.IsUnknown() {
+		diags.AddAttributeError(path.Root(adoptOnlyAttribute), "Unknown provider configuration value",
+			"Set `adopt_only` to a value known at plan time so the provider can check every planned create and delete.")
+		bad = true
+	}
 	if bad {
 		return blockValues{}, false
 	}
 
 	return blockValues{
 		Endpoint:         b.Endpoint.ValueString(),
+		APIVersion:       b.APIVersion.ValueString(),
 		Region:           b.Region.ValueString(),
 		Project:          b.Project.ValueString(),
 		OperationTimeout: b.OperationTimeout.ValueString(),
@@ -340,7 +398,9 @@ func newMeta(s Settings, userAgent string) (*Meta, error) {
 	if err != nil {
 		return nil, err
 	}
-	retry := newRateLimitTransport(loggingTransport{base: k0rdent.NewCredentialTransport(NewPlatformTransport())})
+	retry := newRateLimitTransport(loggingTransport{base: createAnswerTransport{
+		base: k0rdent.NewCredentialTransport(NewPlatformTransport()), grace: createAnswerGrace,
+	}})
 	retry.stampWith(client)
 	mismatch.next = retry
 	meta := &Meta{
@@ -350,7 +410,6 @@ func newMeta(s Settings, userAgent string) (*Meta, error) {
 		Region:                 s.Region,
 		Project:                s.Project,
 		DeleteNonemptyProjects: s.DeleteNonemptyProjects,
-		claims:                 &replacementClaims{},
 		Wait: waitConfig{
 			Timeout:                  s.OperationTimeout,
 			Long:                     s.LongOperationTimeout,

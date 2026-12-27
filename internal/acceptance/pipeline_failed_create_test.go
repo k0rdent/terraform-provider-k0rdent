@@ -51,7 +51,7 @@ func TestAccPipeline_CreateFails(t *testing.T) { //nolint:paralleltest // real c
 		{"failed-resume-drift-foreign-uid", func(t *testing.T) { pipelineFailedResumeIdentity(t, true) }},
 		{"update-tag-identity", pipelineUpdateTagIdentity},
 		{"update-preflight-403", func(t *testing.T) { pipelineUpdateReadError(t, 1) }},
-		{"update-post-write-403", func(t *testing.T) { pipelineUpdateReadError(t, 2) }},
+		{"update-post-write-403", func(t *testing.T) { pipelineUpdateReadError(t, 3) }},
 		{"resume-confirm-foreign-uid", func(t *testing.T) { pipelineResumeConfirmRefusal(t, http.StatusOK) }},
 		{"resume-confirm-404", func(t *testing.T) { pipelineResumeConfirmRefusal(t, http.StatusNotFound) }},
 		{"metadata-read-error-after-write", pipelineMetadataReadErrorAfterWrite},
@@ -138,7 +138,7 @@ func (p *pipelineRun) replaceFailed(failed *pipelineCluster) string {
 	p.waitForKindCapacity()
 	start := p.recorder.mark()
 	p.planFailedReplacement("replace", failed)
-	out, code := p.runUnthrottled(func() {}, "apply", "-input=false", "replace.tfplan")
+	out, code := p.runUnthrottled(func() { p.planFailedReplacement("replace", failed) }, "apply", "-input=false", "replace.tfplan")
 	p.requireReplacementOrder(start)
 	p.checkFailedApply("replace", out, code, 0)
 	row := p.observe()

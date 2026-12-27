@@ -2,6 +2,7 @@ package provider_test
 
 import (
 	"context"
+	"os"
 	"strings"
 	"testing"
 
@@ -51,8 +52,34 @@ func TestSchemaIsValid(t *testing.T) {
 	}
 }
 
-// Every attribute is optional, because each one has an environment-variable
-// fallback and the two that do not have a default are optional by design.
+func TestOperationTimeoutDocumentsTheClusterKeepException(t *testing.T) {
+	t.Parallel()
+
+	var resp fwprovider.SchemaResponse
+	newProvider(t).Schema(context.Background(), fwprovider.SchemaRequest{}, &resp)
+	text := resp.Schema.Attributes["operation_timeout"].GetMarkdownDescription()
+	for _, want := range []string{"An interrupted create with a verified UID keeps its row untainted by default", "A create that times out taints a retained row by default.", "`on_create_timeout = \"keep\"`", "without taint", "ready and no ownership work remains",
+		"After an accepted delete, the next `terraform destroy` waits for that deletion. A busy wait can expire before acceptance."} {
+		if !strings.Contains(text, want) {
+			t.Errorf("operation_timeout description does not contain %q:\n%s", want, text)
+		}
+	}
+	if strings.Contains(text, "A create that stops waiting fails and Terraform taints it") {
+		t.Errorf("operation_timeout description makes every stopped create tainted:\n%s", text)
+	}
+	page, err := os.ReadFile("../../docs/index.md")
+	if err != nil {
+		t.Fatal(err)
+	}
+	rendered := string(page)
+	for _, want := range []string{"An interrupted create with a verified UID keeps its row untainted by default", "A create that times out taints a retained row by default.", "`on_create_timeout = \"keep\"`", "without taint", "ready and no ownership work remains",
+		"After an accepted delete, the next `terraform destroy` waits for that deletion. A busy wait can expire before acceptance."} {
+		if !strings.Contains(rendered, want) {
+			t.Errorf("checked-in provider page does not contain %q", want)
+		}
+	}
+}
+
 // A required attribute here would break `terraform plan` for anyone
 // configuring the provider entirely from the environment, which is the
 // supported pipeline shape.
@@ -64,7 +91,7 @@ func TestEveryAttributeIsOptional(t *testing.T) {
 
 	for name, attr := range resp.Schema.Attributes {
 		if attr.IsRequired() {
-			t.Errorf("attribute %q is required; every attribute has an environment fallback", name)
+			t.Errorf("attribute %q is required", name)
 		}
 		if !attr.IsOptional() {
 			t.Errorf("attribute %q is neither required nor optional, so it cannot be set", name)
@@ -83,9 +110,9 @@ func TestSchemaExposesExactlyTheTargetingAttributes(t *testing.T) {
 	newProvider(t).Schema(context.Background(), fwprovider.SchemaRequest{}, &resp)
 
 	want := map[string]bool{
-		"endpoint": true, "region": true, "project": true,
+		"endpoint": true, "api_version": true, "region": true, "project": true,
 		"operation_timeout": true, "poll_interval": true, "default_tags": true,
-		"delete_nonempty_projects": true,
+		"delete_nonempty_projects": true, "adopt_only": true,
 	}
 	for name := range resp.Schema.Attributes {
 		if !want[name] {
@@ -148,7 +175,7 @@ func TestThereIsNoOrganizationAttribute(t *testing.T) {
 	}
 }
 
-// Every registered name is non-empty, starts with the provider's prefix, and
+// Every registered name starts with the provider's prefix, has a suffix, and
 // is registered once per kind.
 func TestEveryRegisteredNameIsPrefixedAndUnique(t *testing.T) {
 	t.Parallel()
@@ -197,6 +224,10 @@ func assertPrefixedUniqueName(t *testing.T, kind string, index int, name, prefix
 	}
 	if !strings.HasPrefix(name, prefix) {
 		t.Errorf("%s %q does not start with the provider's prefix %q", kind, name, prefix)
+		return
+	}
+	if name == prefix {
+		t.Errorf("%s %d reports type name %q without a suffix", kind, index, name)
 		return
 	}
 	if seen[name] {

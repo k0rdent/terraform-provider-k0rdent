@@ -2,22 +2,53 @@ package provider
 
 import (
 	"context"
+	"errors"
 
 	"github.com/hashicorp/terraform-plugin-framework/resource"
+
+	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent"
+	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent/cluster"
 )
 
 type clusterUpdate struct {
-	r                  *clusterResource
-	req                *resource.UpdateRequest
-	resp               *resource.UpdateResponse
-	h                  heldCluster
-	plan               clusterModel
-	state, observed    clusterModel
-	record, loaded     createRecord
-	unconfirmed, retag bool
-	token, remoteToken string
+	r                        *clusterResource
+	req                      *resource.UpdateRequest
+	resp                     *resource.UpdateResponse
+	h                        heldCluster
+	plan                     clusterModel
+	prior, state, observed   clusterModel
+	record, loaded           createRecord
+	confirmation             clusterNow
+	confirmedPoolCounts      map[string]int64
+	savedPoolIDs             []string
+	addedPools, removedPools []savedPoolCount
+	unmanagedPoolCountsKnown bool
+	upgradePools             *upgradePoolBase
+	sawBinding               bool
+	createSucceeded          bool
+	successExecution         string
+	unconfirmed, retag       bool
+	mixed                    bool // The original plan includes an edit in addition to the wait.
+	token, remoteToken       string
+	claimToken, claimReceipt string
 
 	metadataChanged, queued, leftFailed bool
+	metadataOnly                        bool
+	claim                               *clusterCreateObservation
+}
+
+type clusterMetadataPatchKey struct{}
+type clusterScaleBaseKey struct{}
+
+// ownershipSettled reports an update that neither confirms nor claims the
+// cluster, and doesn't rewrite its ownership tags or receipt.
+func (u *clusterUpdate) ownershipSettled() bool {
+	return !u.unconfirmed && !u.retag && u.claim == nil && u.claimReceipt == ""
+}
+
+// recoveryWrites reports whether resuming the create also sends an edit or a retag.
+func (u *clusterUpdate) recoveryWrites() bool {
+	return u.mixed || u.retag
 }
 
 func (u *clusterUpdate) confirm(ctx context.Context) bool {
@@ -30,13 +61,68 @@ func (u *clusterUpdate) confirm(ctx context.Context) bool {
 
 func (u *clusterUpdate) recordObserved(ctx context.Context) {
 	u.state = clusterUpdateSettings(u.plan, u.observed)
-	u.resp.Diagnostics.Append(u.req.State.Set(ctx, &u.state)...)
+	if u.req != nil {
+		u.resp.Diagnostics.Append(u.req.State.Set(ctx, &u.state)...)
+	}
 	u.resp.Diagnostics.Append(u.resp.State.Set(ctx, clusterUpdateResult(u.plan, u.state))...)
+}
+
+func (u *clusterUpdate) keepPoolMetadataOnRefusal(ctx context.Context, deferred bool) {
+	resp := u.resp
+	wrote := wroteSomething(ctx)
+	if !resp.Diagnostics.HasError() || wrote || resp.State.Raw.IsNull() {
+		return
+	}
+	var state clusterModel
+	diags := resp.State.Get(ctx, &state)
+	resp.Diagnostics.Append(diags...)
+	if diags.HasError() {
+		return
+	}
+	// Admission uses the live observation. Restore deferred fields in the response.
+	if !deferred && state.UID.ValueString() != heldUID(ctx, u.req.Private) {
+		return
+	}
+	pending := retainLegacyPoolMetadata(ctx, u.prior, state, &resp.State, &resp.Diagnostics)
+	if pending && !deferred {
+		resp.Diagnostics.Append(deferredPoolMetadataKey.set(ctx, resp.Private, true)...)
+	} else if deferred && !pending {
+		resp.Diagnostics.Append(deferredPoolMetadataKey.clear(ctx, resp.Private)...)
+	}
+}
+
+func (u *clusterUpdate) withResendCheck(ctx context.Context) context.Context {
+	read := u.h.nowReader(func(ctx context.Context, a clusterAnswer) (clusterNow, error) {
+		if a.kind == clusterAnother || a.kind == clusterNoUID {
+			return clusterNow{}, a.identityError(ctx, "read before a resend")
+		}
+		if u.claimToken != "" && a.kind == clusterSame && !a.matchesClaim(u.h, u.claimToken) {
+			return clusterNow{}, errors.New("the cluster no longer matches the claimed ID and create token")
+		}
+		return a.snapshot(), nil
+	})
+	return u.h.withResendConfirm(ctx, read, "the cluster is gone")
 }
 
 func (u *clusterUpdate) readConfirmed(ctx context.Context, initial bool) bool {
 	resp := u.resp
-	got, found, ds := u.r.projectAnswer(ctx, u.h.target, u.h.get(ctx), u.state, "update preflight", "read the cluster before updating it", false)
+	answer := u.h.get(ctx)
+	if u.claimToken != "" && !confirmClusterClaim(ctx, u.h, answer, u.claimToken, &resp.Diagnostics) {
+		return false
+	}
+	// A later VPC lookup can fail even when the cluster already confirmed success.
+	u.observeRecoveryAnswer(answer)
+	if initial && answer.kind == clusterSame {
+		if err := u.versionBase().check(deref(answer.cluster.ClusterType)); err != nil {
+			addStaleClusterBinding(&resp.Diagnostics, err)
+			return false
+		}
+	}
+	projection := clusterAnswerProjection{phase: "update confirmation", action: "confirm the cluster state"}
+	if initial {
+		projection = clusterAnswerProjection{phase: "update preflight", action: "read the cluster before updating it"}
+	}
+	got, found, ds := u.r.projectAnswer(ctx, answer, u.state, projection, u.resp.Private)
 	if resp.Diagnostics.Append(ds...); resp.Diagnostics.HasError() {
 		if initial {
 			resp.Diagnostics.Append(resp.State.Set(ctx, clusterUpdateResult(u.plan, u.state))...)
@@ -47,6 +133,109 @@ func (u *clusterUpdate) readConfirmed(ctx context.Context, initial bool) bool {
 		addClusterIdentityError(ctx, &resp.Diagnostics)
 		return false
 	}
+	u.confirmation = answer.snapshot()
 	u.observed, u.remoteToken = got, got.createToken
 	return true
+}
+
+type clusterVersionBaseKey struct{}
+type clusterUpgradeRequestKey struct{}
+
+var errClusterUpgradeSatisfied = errors.New("the cluster already has the planned binding")
+
+type clusterVersionBase struct {
+	prior, target, reached string
+}
+
+func (u *clusterUpdate) versionBase() clusterVersionBase {
+	if u.unconfirmed {
+		return clusterVersionBase{}
+	}
+	base := clusterVersionBase{prior: u.prior.ClusterTypeResolved.ValueString()}
+	target := u.plan.ClusterType.ValueString()
+	if sameClusterType(target, base.prior) && clusterTypeRefEquivalent(target, base.prior) == refMismatch {
+		base.target = target
+	}
+	return base
+}
+
+func (b clusterVersionBase) atTarget(live string) bool {
+	return b.target != "" && clusterTypeRefEquivalent(b.target, live) != refMismatch
+}
+
+func (b clusterVersionBase) check(live string) error {
+	expected := b.prior
+	// Between steps, the base follows the binding confirmed by this apply's upgrade wait.
+	if b.reached != "" {
+		expected = b.reached
+	}
+	if expected == "" || live == "" || clusterTypeRefEquivalent(expected, live) != refMismatch || b.atTarget(live) {
+		return nil
+	}
+	return staleClusterBinding{expected: expected, live: live}
+}
+
+// Binding history survives an omitted response. Pool membership must
+// come only from the latest read of the same cluster.
+func (u *clusterUpdate) observeRecoveryAnswer(a clusterAnswer) {
+	if a.kind != clusterSame {
+		return
+	}
+	u.createSucceeded = u.createSucceeded || a.snapshot().confirmsCreate(u.record.UID, u.successExecution)
+	u.sawBinding = u.sawBinding || deref(a.cluster.ClusterType) != ""
+	u.confirmedPoolCounts = a.cluster.SettledSizes().ByID
+}
+
+func (u *clusterUpdate) admitUpgradePoolBase(ctx context.Context, want, prior map[string]int64) error {
+	base := &upgradePoolBase{counts: make(map[string]int64), ids: u.savedPoolIDs, initialRef: boundRef(u.state)}
+	if checkSavedPoolPresence(base.ids, u.confirmedPoolCounts) != nil {
+		u.observeRecoveryAnswer(u.h.get(ctx))
+	}
+	for _, id := range base.ids {
+		base.counts[id] = prior[id]
+		current, present := u.confirmedPoolCounts[id]
+		if target, planned := want[id]; present && planned && current == target {
+			// The saved plan can be replayed after a scale already settled.
+			base.counts[id] = current
+		}
+	}
+	u.upgradePools = base
+	return base.check(u.confirmedPoolCounts, scaleCheck{})
+}
+
+func securityGroupsChanged(plan, state clusterModel) bool {
+	if plan.SecurityGroups.IsNull() || plan.SecurityGroups.IsUnknown() {
+		return false
+	}
+	return !plan.SecurityGroups.Equal(state.SecurityGroups)
+}
+
+func onlyProviderSettingsChanged(plan, state clusterModel) bool {
+	change, _ := classifyRefChange(plan.ClusterType.ValueString(), boundRef(state),
+		k0rdent.ClusterState(state.State.ValueString()))
+	return change == refUnchanged && plan.NodePool.Equal(state.NodePool) &&
+		!securityGroupsChanged(plan, state) && !storageRaised(plan, state)
+}
+
+// Only a wait that follows a write this update sent keeps polling through a brief unexplained 403.
+func (u *clusterUpdate) afterWrites(read stateRead[cluster.Observation]) stateRead[cluster.Observation] {
+	if !u.queued && !u.metadataChanged {
+		return read
+	}
+	return afterAcceptedWrite(u.r.meta.Wait, read)
+}
+
+func (u *clusterUpdate) updateReader(phase string) stateRead[cluster.Observation] {
+	if u.claimToken == "" {
+		return u.h.reader(phase)
+	}
+	watch := clusterCreateObservation{uid: u.h.uid, token: u.claimToken, durableToken: true, createdHere: true, receipt: u.claimReceipt}
+	return watch.read(u.h)
+}
+
+type savedPoolCount struct {
+	id                string
+	count             int64
+	known             bool
+	unmanagedBaseline int64
 }

@@ -1,0 +1,300 @@
+//go:build unix
+
+package acceptance
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"slices"
+	"strings"
+	"syscall"
+	"testing"
+	"time"
+
+	"github.com/k0rdent/terraform-provider-k0rdent/internal/provider"
+	"github.com/k0rdent/terraform-provider-k0rdent/internal/testwait"
+)
+
+type interruptedPostCase struct {
+	name, address, api, collection, parent, config string
+	cleanup                                        func(*testing.T)
+}
+
+// interruptedPostCases is one create of each kind under an ID the
+// configuration sets, with no create token to find it by later.
+func interruptedPostCases(tag string) []interruptedPostCase {
+	cluster := "acc-post-" + tag
+	cases := []interruptedPostCase{{
+		cleanup: func(t *testing.T) { cancelAndRemoveFromFake(t, cluster) },
+		name:    "cluster", address: clusterAddr, api: clusterAPIPath(cluster), collection: clusterCollection,
+		config: claimClusterConfig("test", cluster, createsSlowly, 2, ""),
+	}}
+	group := "acc-post-" + tag + "-group"
+	groups := generatedProjectPath + accProject + "/compute/instance-groups"
+	cases = append(cases, interruptedPostCase{name: "instance-group", address: instanceGroupType + ".test",
+		api: groups + "/" + group, collection: groups, config: instanceGroupConfig(group, 1),
+		cleanup: func(t *testing.T) { removeSettledFixture(t, groups+"/"+group) }})
+	for _, tc := range generatedCreateCases() {
+		// Each run needs a parent of its own.
+		rename := func(s string) string { return strings.ReplaceAll(s, "acc-derived-", "acc-post-"+tag+"-") }
+		id := "acc-post-" + tag + "-" + tc.name
+		collection := rename(tc.collection)
+		api, parent := collection+"/"+id, rename(tc.parentID)
+		cleanup := func(t *testing.T) {
+			removeSettledFixture(t, api)
+			switch {
+			case tc.resource == peeringType:
+				cancelAndRemoveFromFake(t, parent)
+			case parent != "":
+				removeSettledFixture(t, parent)
+			}
+		}
+		cases = append(cases, interruptedPostCase{
+			name: tc.name, address: tc.resource + ".test", api: api, collection: collection, parent: rename(tc.parent),
+			cleanup: cleanup,
+			config:  generatedCreateConfig(tc.resource, id, fmt.Sprintf("  id = %q\n", id)+rename(tc.fields), false),
+		})
+	}
+	return cases
+}
+
+// removeSettledFixture deletes api once reads show it finished creating, since
+// the platform refuses to delete some kinds before that.
+func removeSettledFixture(t *testing.T, api string) {
+	t.Helper()
+	testwait.Retry(context.Background(), 20, 0, func(int) (bool, time.Duration) {
+		_, body, err := readFake(api)
+		return err != nil || !strings.Contains(string(body), `"state":"creating"`), 0
+	})
+	removeGeneratedCreateFixture(t, api)
+}
+
+type interruptedPost struct {
+	c        *cliRun
+	recorder *pipelineRecorder
+	gate     *pipelineResponseGate
+	signal   func()
+	done     <-chan string
+}
+
+// holdPost applies tc until the platform has made the object and its answer
+// is held.
+func holdPost(t *testing.T, tc interruptedPostCase) interruptedPost {
+	t.Helper()
+	c := newCLIRun(t) // It skips without TF_ACC, when there's nothing to clean up.
+	t.Cleanup(func() { tc.cleanup(t) })
+	p := interruptedPost{c: c, recorder: newPipelineRecorder(t, endpoint)}
+	p.c.addEnv(provider.EnvVar("ENDPOINT"), p.recorder.endpoint)
+	if tc.parent != "" {
+		p.c.write(tc.parent)
+		p.c.must("apply", "-auto-approve")
+	}
+	p.c.write(tc.parent + tc.config)
+	p.gate = p.recorder.holdAcceptedWrite(t, http.MethodPost, tc.collection)
+	cmd := p.c.command("apply", "-auto-approve", "-no-color")
+	p.signal = func() {
+		if err := cmd.Process.Signal(syscall.SIGINT); err != nil {
+			t.Errorf("interrupt: %v", err)
+		}
+	}
+	done := make(chan string, 1)
+	go func() {
+		out, err := cmd.CombinedOutput()
+		done <- fmt.Sprintf("%s\n%v", out, err)
+	}()
+	p.done = done
+	select {
+	case <-p.gate.accepted:
+	case out := <-done:
+		t.Fatalf("the apply ended before its create was sent:\n%s", out)
+	case <-time.After(time.Minute):
+		t.Fatal("the create was never sent")
+	}
+	return p
+}
+
+// stopsWithin gives the interrupt time to reach the provider, and reports
+// whether the apply ended in it.
+func (p interruptedPost) stopsWithin(limit time.Duration) bool {
+	return testwait.Within(context.Background(), limit, 20*time.Millisecond, func(context.Context) bool { return len(p.done) > 0 })
+}
+
+func (p interruptedPost) creates(collection string) int {
+	count := 0
+	for _, row := range p.recorder.snapshot() {
+		if row.method == http.MethodPost && row.path == collection {
+			count++
+		}
+	}
+	return count
+}
+
+func (p interruptedPost) rows(t *testing.T) []string {
+	t.Helper()
+	return strings.Fields(p.c.must("state", "list"))
+}
+
+// One Ctrl-C while the platform's answer to a create is on its way. The answer
+// names the object's UID, so the row is kept and the next apply finishes it.
+func TestAccCreate_InterruptedPostKeepsTheAnsweredObject(t *testing.T) {
+	fakeOnly(t, "it holds the fake's answer to a create")
+	t.Parallel()
+	for _, tc := range interruptedPostCases("kept") {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			p := holdPost(t, tc)
+			p.signal()
+			p.stopsWithin(time.Second)
+			close(p.gate.release)
+			out := <-p.done
+			uid := liveFakeUID(t, tc.api)
+			if !slices.Contains(p.rows(t), tc.address) {
+				t.Fatalf("one interrupt during the create left %s with no state row:\n%s", tc.api, out)
+			}
+			requireUntaintedUID(t, p.c, tc.address, uid)
+			p.c.must("apply", "-auto-approve")
+			if got := liveFakeUID(t, tc.api); got != uid {
+				t.Errorf("the next apply left UID %s, want %s", got, uid)
+			}
+			if n := p.creates(tc.collection); n != 1 {
+				t.Errorf("sent %d creates, want 1", n)
+			}
+			if out, code := p.c.runCode("plan", "-detailed-exitcode"); code != 0 {
+				t.Errorf("the plan after recovery exited %d:\n%s", code, out)
+			}
+			p.c.must("destroy", "-auto-approve")
+		})
+	}
+}
+
+func requireUntaintedUID(t *testing.T, c *cliRun, address, uid string) {
+	t.Helper()
+	var state struct {
+		Resources []struct {
+			Type, Name string
+			Instances  []struct {
+				Status     string
+				Attributes struct{ UID string }
+				// Private is a JSON object of base64 values.
+				Private []byte
+			}
+		}
+	}
+	if err := json.Unmarshal([]byte(c.must("state", "pull")), &state); err != nil {
+		t.Fatal(err)
+	}
+	for _, r := range state.Resources {
+		if r.Type+"."+r.Name != address {
+			continue
+		}
+		row := r.Instances[0]
+		if row.Status == "tainted" {
+			t.Errorf("%s is tainted", address)
+		}
+		held := row.Attributes.UID == uid
+		var private map[string][]byte
+		if len(row.Private) > 0 {
+			if err := json.Unmarshal(row.Private, &private); err != nil {
+				t.Fatal(err)
+			}
+		}
+		for _, value := range private {
+			held = held || strings.Contains(string(value), uid)
+		}
+		if !held {
+			t.Errorf("%s doesn't record UID %s", address, uid)
+		}
+	}
+}
+
+// The wait for the answer is short, and running out of it changes nothing: the
+// apply records no row, says how to check, and sends no other create.
+func TestAccCreate_InterruptedPostStopsWithoutAnAnswer(t *testing.T) {
+	fakeOnly(t, "it holds the fake's answer to a create")
+	t.Parallel()
+	for _, tc := range interruptedPostCases("silent") {
+		if tc.name != "cluster" && tc.name != "network" {
+			continue
+		}
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			p := holdPost(t, tc)
+			p.signal()
+			interrupted := time.Now()
+			out := <-p.done
+			took := time.Since(interrupted)
+			close(p.gate.release)
+			if took > 7*time.Second {
+				t.Errorf("the apply took %s to stop. A CI cancel allows 7.5 seconds", took)
+			}
+			mustSay(t, "interrupted apply", out, "Could not confirm the "+tc.name+" was created", "Nothing is recorded in state")
+			requireNoManagedState(t, p.c)
+			if n := p.creates(tc.collection); n != 1 {
+				t.Errorf("sent %d creates, want 1", n)
+			}
+		})
+	}
+}
+
+// A second Ctrl-C doesn't wait for the answer. OpenTofu 1.13 starts another
+// reader of its interrupts in apply, which takes one of the first two, so it
+// stops on the third.
+func TestAccCreate_SecondInterruptStopsAtOnce(t *testing.T) {
+	fakeOnly(t, "it holds the fake's answer to a create")
+	t.Parallel()
+	tc := interruptedPostCases("twice")[0]
+	p := holdPost(t, tc)
+	p.signal()
+	if p.stopsWithin(500 * time.Millisecond) {
+		t.Fatal("the first interrupt didn't wait for the answer")
+	}
+	p.signal()
+	again := time.Now()
+	if underOpenTofu(t) && !p.stopsWithin(time.Second) {
+		p.signal()
+		again = time.Now()
+	}
+	out := <-p.done
+	close(p.gate.release)
+	if took := time.Since(again); took > 2*time.Second {
+		t.Errorf("the last interrupt took %s to stop the apply:\n%s", took, out)
+	}
+}
+
+// The platform picks a subscription's ID, so only the answer to its create
+// can name it. State holds no UID for one either.
+func TestAccCreate_InterruptedPostKeepsTheWebhookSubscription(t *testing.T) {
+	fakeOnly(t, "it holds the fake's answer to a create")
+	t.Parallel()
+	address := webhookType + ".test"
+	p := holdPost(t, interruptedPostCase{
+		cleanup: func(*testing.T) {}, name: "webhook-subscription", address: address, collection: generatedWebhooks,
+		config: webhookWithoutSecret("acc-post-kept", "  secret_wo = \"0123456789abcdef0123456789abcdef\"\n  secret_wo_version = 1\n"),
+	})
+	p.c.destroyOnCleanup()
+	p.signal()
+	p.stopsWithin(time.Second)
+	close(p.gate.release)
+	out := <-p.done
+	if !slices.Contains(p.rows(t), address) {
+		t.Fatalf("one interrupt during the create left the subscription with no state row:\n%s", out)
+	}
+	made := p.c.cliInstance(address)
+	if made.Status == "tainted" {
+		t.Errorf("the interrupt tainted the subscription, so the next apply would replace it:\n%s", out)
+	}
+	if status, body, err := readFake(generatedWebhooks); err != nil || status != http.StatusOK || !strings.Contains(string(body), made.Attributes.ID) {
+		t.Errorf("the platform doesn't list %q: %d %v", made.Attributes.ID, status, err)
+	}
+	p.c.must("apply", "-auto-approve")
+	if got := p.c.cliInstance(address).Attributes.ID; got != made.Attributes.ID {
+		t.Errorf("the next apply left ID %s, want %s", got, made.Attributes.ID)
+	}
+	if n := p.creates(generatedWebhooks); n != 1 {
+		t.Errorf("sent %d creates, want 1", n)
+	}
+	p.c.must("plan", "-detailed-exitcode")
+	p.c.must("destroy", "-auto-approve")
+}

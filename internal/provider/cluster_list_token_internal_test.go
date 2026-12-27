@@ -52,7 +52,7 @@ func TestAClusterListMatchesIDScopeAndCreateToken(t *testing.T) {
 
 func TestClusterQueryRejectsBlankTokens(t *testing.T) {
 	server, schemas := listServer(t, "http://127.0.0.1")
-	lists, ok := server.(tfprotov6.ProviderServerWithListResource) //nolint:staticcheck // the protocol's list-resource interface
+	lists, ok := server.(tfprotov6.ListResourceServer)
 	if !ok {
 		t.Fatal("the protocol server serves no list resources")
 	}

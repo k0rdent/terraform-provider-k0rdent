@@ -15,7 +15,7 @@ import (
 )
 
 type clusterResource struct {
-	meta *Meta
+	resourceConfig
 	scopedResource[clusterModel, k0rdent.Cluster]
 }
 
@@ -26,6 +26,7 @@ type clusterModel struct {
 
 	ID                  types.String   `tfsdk:"id"`
 	UID                 types.String   `tfsdk:"uid"`
+	CreateReceiptDigest types.String   `tfsdk:"create_receipt_digest"`
 	Region              types.String   `tfsdk:"region"`
 	Project             types.String   `tfsdk:"project"`
 	ClusterType         types.String   `tfsdk:"cluster_type"`
@@ -50,9 +51,10 @@ type clusterModel struct {
 	Timeouts            timeouts.Value `tfsdk:"timeouts"`
 	AllowReplace        types.Bool     `tfsdk:"allow_replace"`
 
-	uid         string
-	failed      failedRead
-	createToken string
+	ClusterCACertificate types.String `tfsdk:"cluster_ca_certificate"`
+
+	uid, createToken, ownershipReceipt string
+	failed                             failedRead
 }
 
 type failedRead struct {
@@ -90,8 +92,6 @@ func snapshotOfCluster(c cluster.Observation) clusterNow {
 	return out
 }
 
-var clusterResumeMetadata = []string{nameDisplayName, nameDescription, "tags"}
-
 func (m clusterModel) scoped() scopedFields {
 	return scopedFields{
 		region: m.Region, project: m.Project, id: m.ID.ValueString(), uid: m.uid,
@@ -100,7 +100,7 @@ func (m clusterModel) scoped() scopedFields {
 }
 
 func (f failedRead) waits() bool {
-	return f.Reason != string(k0rdent.StateReasonCANCELLED)
+	return !cluster.IsFinalFailure(k0rdent.StateReason(f.Reason))
 }
 
 func clusterPoolsFromModel(ctx context.Context, m types.Map) (map[string]int, diag.Diagnostics) {
@@ -148,21 +148,91 @@ func executionOf(c *cluster.Observation) string {
 	return *c.Operation.ExecutionId
 }
 
+const (
+	nameLabels      = "labels"
+	nameTaints      = "taints"
+	nameTaintKey    = "key"
+	nameTaintValue  = "value"
+	nameTaintEffect = "effect"
+)
+
 type clusterNodePoolModel struct {
 	NodeCount types.Int64 `tfsdk:"node_count"`
+	Labels    types.Map   `tfsdk:"labels"`
+	Taints    types.List  `tfsdk:"taints"`
+}
+
+type nodeTaintModel struct {
+	Key    types.String `tfsdk:"key"`
+	Value  types.String `tfsdk:"value"`
+	Effect types.String `tfsdk:"effect"`
+}
+
+func nodeTaintObjectType() types.ObjectType {
+	return types.ObjectType{AttrTypes: map[string]attr.Type{
+		nameTaintKey:    types.StringType,
+		nameTaintValue:  types.StringType,
+		nameTaintEffect: types.StringType,
+	}}
 }
 
 func clusterNodePoolObjectType() types.ObjectType {
 	return types.ObjectType{AttrTypes: map[string]attr.Type{
 		nameNodeCount: types.Int64Type,
+		nameLabels:    types.MapType{ElemType: types.StringType},
+		nameTaints:    types.ListType{ElemType: nodeTaintObjectType()},
 	}}
 }
 
-func (m clusterModel) metadata() tenantMetadata {
-	return tenantMetadata{
-		DisplayName: m.DisplayName,
-		Description: m.Description,
-		Tags:        m.Tags,
-		TagsAll:     m.TagsAll,
+func nodeLabelsFromAPI(labels *k0rdent.NodeLabels) map[string]string {
+	if labels == nil || len(*labels) == 0 {
+		return nil
 	}
+	return map[string]string(*labels)
+}
+
+func nodeTaintsFromAPI(taints *[]k0rdent.NodeTaint) []nodeTaintModel {
+	if taints == nil || len(*taints) == 0 {
+		return nil
+	}
+	out := make([]nodeTaintModel, 0, len(*taints))
+	for _, taint := range *taints {
+		out = append(out, nodeTaintModel{
+			Key:    types.StringValue(taint.Key),
+			Value:  stringOrNull(taint.Value),
+			Effect: types.StringValue(string(taint.Effect)),
+		})
+	}
+	return out
+}
+
+func clusterNodePoolFromAPI(ctx context.Context, pool cluster.Pool) (clusterNodePoolModel, diag.Diagnostics) {
+	out := clusterNodePoolModel{
+		NodeCount: types.Int64Value(pool.NodeCount),
+		Labels:    types.MapNull(types.StringType),
+		Taints:    types.ListNull(nodeTaintObjectType()),
+	}
+	var diags diag.Diagnostics
+	if labels := nodeLabelsFromAPI(pool.Labels); labels != nil {
+		var d diag.Diagnostics
+		out.Labels, d = types.MapValueFrom(ctx, types.StringType, labels)
+		diags.Append(d...)
+	}
+	if taints := nodeTaintsFromAPI(pool.Taints); taints != nil {
+		var d diag.Diagnostics
+		out.Taints, d = types.ListValueFrom(ctx, nodeTaintObjectType(), taints)
+		diags.Append(d...)
+	}
+	return out, diags
+}
+
+func (m clusterModel) metadata() tenantMetadata {
+	return taggedMetadata(m.DisplayName, m.Description, m.Tags, m.TagsAll)
+}
+
+func boundRef(m clusterModel) string {
+	if v := m.ClusterTypeResolved.ValueString(); v != "" {
+		return v
+	}
+	return m.ClusterType.ValueString()
 }

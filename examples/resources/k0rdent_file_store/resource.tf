@@ -1,21 +1,21 @@
 # Share types differ between regions, so pick one by capability instead of
 # hardcoding its id.
-data "k0rdent_share_types" "available" {}
+data "k0rdent_share_types" "available" {
+  state = "active"
+}
 
 locals {
-  # The id of the share type whose `tier` capability is "performance". one()
-  # fails the plan unless exactly one matches.
-  fast = one([
+  performance_share_types = [
     for s in data.k0rdent_share_types.available.share_types :
-    s.id if lookup(s.capabilities, "tier", "") == "performance"
-  ])
+    s.id if lookup(coalesce(s.capabilities, {}), "tier", "") == "performance"
+  ]
 }
 
 # A store two hosts mount, keyed by address. Removing an entry detaches it.
 resource "k0rdent_file_store" "datasets" {
   id           = "training-datasets"
   display_name = "Training datasets"
-  share_type   = local.fast
+  share_type   = try(one(local.performance_share_types), null)
 
   # Can only grow. The plan refuses a lower value.
   capacity_gib = 4096
@@ -24,9 +24,17 @@ resource "k0rdent_file_store" "datasets" {
     "10.0.1.20" = { mount_path = "/mnt/datasets" }
     "10.0.1.21" = { mount_path = "/mnt/datasets" }
   }
+
+  lifecycle {
+    precondition {
+      condition     = length(local.performance_share_types) == 1
+      error_message = "Expected one active share type with tier = performance. Set share_type to the ID of an active class in this region."
+    }
+  }
 }
 
 # A store the hosts in an instance group mount, keyed by the group's id.
+# Use the hosts resource from the instance group example.
 # `network` says which fabric's addresses to grant.
 resource "k0rdent_file_store" "checkpoints" {
   id           = "training-checkpoints"
@@ -35,7 +43,7 @@ resource "k0rdent_file_store" "checkpoints" {
 
   consumers = {
     # Parentheses make the key an expression, not the literal text.
-    (k0rdent_instance_group.trainers.id) = {
+    (k0rdent_instance_group.hosts.id) = {
       type       = "instanceGroup"
       mount_path = "/mnt/checkpoints"
 

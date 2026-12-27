@@ -19,6 +19,7 @@ state:
   k0rdent_network.test status=""
     allow_replace = null
     cluster_id = null
+    create_receipt_digest = null
     description = null
     display_name = "fresh"
     evpn.dhcp_enabled = false
@@ -30,6 +31,7 @@ state:
     id = "lc-network-create-and-resume-fresh"
     infiniband = null
     nvlink = null
+    on_create_timeout = null
     project = "demo"
     region = "us-texas-1"
     self_link = "/v1/regions/us-texas-1/projects/demo/networking/networks/lc-network-create-and-resume-fresh"
@@ -40,7 +42,9 @@ state:
     timeouts.delete = null
     timeouts.update = null
     type = "evpn"
+    uid = "<uid-1>"
     vpc = null
+    private ownership_digests = {"Token":"<digest-1>","Receipt":""}
     private uid = "<uid-1>"
     identity {"id":"lc-network-create-and-resume-fresh","project":"demo","region":"us-texas-1"}
 
@@ -78,16 +82,17 @@ output:
     |
     | Nothing was cancelled or deleted. The network is in state, and Terraform marks it tainted because its create returned this error.
     |
-    | Next, to wait for this same network, replacing <address> with this resource's address, such as k0rdent_network.example:
+    | To keep this same network and wait if its create is unfinished, run these commands, replacing <address> with this resource's address, such as k0rdent_network.example:
     |
     |     terraform untaint <address>
     |     terraform apply
     |
-    | Don't run `terraform apply` first: Terraform would plan to destroy the network, cancelling what the platform has built so far, and create it again. If a create routinely takes this long, raise `create` in the resource's `timeouts` block before applying.
+    | Don't run `terraform apply` first. Terraform plans to replace a tainted resource. Replacement can destroy the held object. A destroy-first plan attempts deletion first. A create-before-destroy plan can claim the existing object when supported, or refuse the create before deletion. A busy network delete waits and can time out. If a create routinely takes this long, raise `create` in the resource's `timeouts` block before applying.
 state:
   k0rdent_network.test status="tainted"
     allow_replace = null
     cluster_id = null
+    create_receipt_digest = null
     description = null
     display_name = "fake-creates-slowly"
     evpn.dhcp_enabled = false
@@ -99,17 +104,21 @@ state:
     id = "lc-network-create-and-resume"
     infiniband = null
     nvlink = null
+    on_create_timeout = null
     project = "demo"
     region = "us-texas-1"
     self_link = null
-    state = null
+    state = "creating"
     tags.team = "ml"
     tags_all.team = "ml"
     timeouts.create = "1s"
     timeouts.delete = null
     timeouts.update = null
     type = "evpn"
+    uid = "<uid-2>"
     vpc = null
+    private create_unsettled = true
+    private ownership_digests = {"Token":"<digest-2>","Receipt":""}
     private uid = "<uid-2>"
     identity {"id":"lc-network-create-and-resume","project":"demo","region":"us-texas-1"}
 
@@ -121,6 +130,7 @@ state:
   k0rdent_network.test status=""
     allow_replace = null
     cluster_id = null
+    create_receipt_digest = null
     description = null
     display_name = "fake-creates-slowly"
     evpn.dhcp_enabled = false
@@ -132,17 +142,21 @@ state:
     id = "lc-network-create-and-resume"
     infiniband = null
     nvlink = null
+    on_create_timeout = null
     project = "demo"
     region = "us-texas-1"
     self_link = null
-    state = null
+    state = "creating"
     tags.team = "ml"
     tags_all.team = "ml"
     timeouts.create = "1s"
     timeouts.delete = null
     timeouts.update = null
     type = "evpn"
+    uid = "<uid-2>"
     vpc = null
+    private create_unsettled = true
+    private ownership_digests = {"Token":"<digest-2>","Receipt":""}
     private uid = "<uid-2>"
     identity {"id":"lc-network-create-and-resume","project":"demo","region":"us-texas-1"}
 
@@ -156,11 +170,12 @@ output:
   Plan: 0 to add, 1 to change, 0 to destroy.
 plan:
   k0rdent_network.test [update]  replace=null
-    unknown: cluster_id state vpc
+    unknown: cluster_id create_receipt_digest evpn.vlan_id_resolved state vpc
 state:
   k0rdent_network.test status=""
     allow_replace = null
     cluster_id = null
+    create_receipt_digest = null
     description = null
     display_name = "fake-creates-slowly"
     evpn.dhcp_enabled = false
@@ -172,17 +187,21 @@ state:
     id = "lc-network-create-and-resume"
     infiniband = null
     nvlink = null
+    on_create_timeout = null
     project = "demo"
     region = "us-texas-1"
     self_link = null
-    state = null
+    state = "creating"
     tags.team = "ml"
     tags_all.team = "ml"
     timeouts.create = "1s"
     timeouts.delete = null
     timeouts.update = null
     type = "evpn"
+    uid = "<uid-2>"
     vpc = null
+    private create_unsettled = true
+    private ownership_digests = {"Token":"<digest-2>","Receipt":""}
     private uid = "<uid-2>"
     identity {"id":"lc-network-create-and-resume","project":"demo","region":"us-texas-1"}
 
@@ -201,6 +220,7 @@ state:
   k0rdent_network.test status=""
     allow_replace = null
     cluster_id = null
+    create_receipt_digest = null
     description = null
     display_name = "fake-creates-slowly"
     evpn.dhcp_enabled = false
@@ -212,6 +232,7 @@ state:
     id = "lc-network-create-and-resume"
     infiniband = null
     nvlink = null
+    on_create_timeout = null
     project = "demo"
     region = "us-texas-1"
     self_link = "/v1/regions/us-texas-1/projects/demo/networking/networks/lc-network-create-and-resume"
@@ -222,7 +243,10 @@ state:
     timeouts.delete = null
     timeouts.update = null
     type = "evpn"
+    uid = "<uid-2>"
     vpc = null
+    private create_unsettled = true
+    private ownership_digests = {"Token":"<digest-2>","Receipt":""}
     private uid = "<uid-2>"
     identity {"id":"lc-network-create-and-resume","project":"demo","region":"us-texas-1"}
 
@@ -237,11 +261,12 @@ output:
   Plan: 0 to add, 1 to change, 0 to destroy.
 plan:
   k0rdent_network.test [update]  replace=null
-    unknown: cluster_id evpn.vlan_id_resolved state vpc
+    unknown: cluster_id create_receipt_digest evpn.vlan_id_resolved state vpc
 state:
   k0rdent_network.test status=""
     allow_replace = null
     cluster_id = null
+    create_receipt_digest = null
     description = null
     display_name = "fake-creates-slowly"
     evpn.dhcp_enabled = false
@@ -253,6 +278,7 @@ state:
     id = "lc-network-create-and-resume"
     infiniband = null
     nvlink = null
+    on_create_timeout = null
     project = "demo"
     region = "us-texas-1"
     self_link = "/v1/regions/us-texas-1/projects/demo/networking/networks/lc-network-create-and-resume"
@@ -263,7 +289,10 @@ state:
     timeouts.delete = null
     timeouts.update = null
     type = "evpn"
+    uid = "<uid-2>"
     vpc = null
+    private create_unsettled = true
+    private ownership_digests = {"Token":"<digest-2>","Receipt":""}
     private uid = "<uid-2>"
     identity {"id":"lc-network-create-and-resume","project":"demo","region":"us-texas-1"}
 
@@ -279,6 +308,7 @@ state:
   k0rdent_network.test status=""
     allow_replace = null
     cluster_id = null
+    create_receipt_digest = null
     description = null
     display_name = "fake-creates-slowly"
     evpn.dhcp_enabled = false
@@ -290,6 +320,7 @@ state:
     id = "lc-network-create-and-resume"
     infiniband = null
     nvlink = null
+    on_create_timeout = null
     project = "demo"
     region = "us-texas-1"
     self_link = "/v1/regions/us-texas-1/projects/demo/networking/networks/lc-network-create-and-resume"
@@ -300,7 +331,9 @@ state:
     timeouts.delete = null
     timeouts.update = null
     type = "evpn"
+    uid = "<uid-2>"
     vpc = null
+    private ownership_digests = {"Token":"<digest-2>","Receipt":""}
     private uid = "<uid-2>"
     identity {"id":"lc-network-create-and-resume","project":"demo","region":"us-texas-1"}
 
@@ -317,6 +350,7 @@ state:
   k0rdent_network.test status=""
     allow_replace = null
     cluster_id = null
+    create_receipt_digest = null
     description = null
     display_name = "fake-creates-slowly"
     evpn.dhcp_enabled = false
@@ -328,6 +362,7 @@ state:
     id = "lc-network-create-and-resume"
     infiniband = null
     nvlink = null
+    on_create_timeout = null
     project = "demo"
     region = "us-texas-1"
     self_link = "/v1/regions/us-texas-1/projects/demo/networking/networks/lc-network-create-and-resume"
@@ -338,7 +373,9 @@ state:
     timeouts.delete = null
     timeouts.update = null
     type = "evpn"
+    uid = "<uid-2>"
     vpc = null
+    private ownership_digests = {"Token":"<digest-2>","Receipt":""}
     private uid = "<uid-2>"
     identity {"id":"lc-network-create-and-resume","project":"demo","region":"us-texas-1"}
 

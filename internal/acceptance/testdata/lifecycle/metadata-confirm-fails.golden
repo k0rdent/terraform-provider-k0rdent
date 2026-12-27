@@ -6,6 +6,7 @@
 exit 0
 requests:
   GET /v1/regions/global/projects?offset=0&limit=500&search=demo -> 200
+  GET /v1/regions/us-texas-1/compute/cluster-types/gpu-training -> 200
   GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-metadata-confirm-fails -> 404
   (repeated)
   POST /v1/regions/us-texas-1/projects/demo/compute/clusters -> 201 {"clusterType":"/v1/regions/us-texas-1/compute/cluster-types/gpu-training","displayName":"observed","id":"lc-metadata-confirm-fails","nodePools":[{"id":"control-plane","nodeCount":1},{"id":"gpu-workers","nodeCount":2}],"tags":{"terraform-provider-k0rdent/create-token":"<token-1>"}}
@@ -26,16 +27,28 @@ state:
     adopt_only = null
     allow_replace = null
     api_endpoint = "https://lc-metadata-confirm-fails.us-texas-1.k8s.example.invalid:6443"
+    cluster_ca_certificate = null
     cluster_type = "/v1/regions/us-texas-1/compute/cluster-types/gpu-training"
     cluster_type_resolved = "/v1/regions/us-texas-1/compute/cluster-types/gpu-training/versions/<uid-1>"
+    create_receipt_digest = null
     create_token = null
     description = null
     display_name = "observed"
     id = "lc-metadata-confirm-fails"
     kubernetes_version = "v1.35.1+k0s.0"
     node_count = 3
+    node_pool.control-plane.labels = null
     node_pool.control-plane.node_count = 1
+    node_pool.control-plane.taints = null
+    node_pool.gpu-workers.labels.accelerator = "gpu"
+    node_pool.gpu-workers.labels.node.kubernetes.io/gpu = "true"
     node_pool.gpu-workers.node_count = 2
+    node_pool.gpu-workers.taints[0].effect = "NoExecute"
+    node_pool.gpu-workers.taints[0].key = "accelerator"
+    node_pool.gpu-workers.taints[0].value = null
+    node_pool.gpu-workers.taints[1].effect = "NoSchedule"
+    node_pool.gpu-workers.taints[1].key = "gpu"
+    node_pool.gpu-workers.taints[1].value = "reserved"
     on_create_timeout = null
     on_destroy_busy = null
     on_failed = null
@@ -53,6 +66,10 @@ state:
     uid = "<uid-2>"
     vpc = "vpc-lc-metadata-confirm-fails"
     private cluster_create = {"uid":"<uid-2>","tagDigest":"<digest-1>"}
+    private cluster_unmanaged_pool_counts = {}
+    private cluster_version_intent = {"pin":"/v1/regions/us-texas-1/compute/cluster-types/gpu-training"}
+    private hosted_control_plane = true
+    private ownership_digests = {"Token":"<digest-1>","Receipt":""}
     private ssh_access_recorded = true
     private ssh_key_fingerprints = {}
     private uid = "<uid-2>"
@@ -77,16 +94,28 @@ state:
     adopt_only = null
     allow_replace = null
     api_endpoint = "https://lc-metadata-confirm-fails.us-texas-1.k8s.example.invalid:6443"
+    cluster_ca_certificate = null
     cluster_type = "/v1/regions/us-texas-1/compute/cluster-types/gpu-training"
     cluster_type_resolved = "/v1/regions/us-texas-1/compute/cluster-types/gpu-training/versions/<uid-1>"
+    create_receipt_digest = null
     create_token = null
     description = null
     display_name = "observed"
     id = "lc-metadata-confirm-fails"
     kubernetes_version = "v1.35.1+k0s.0"
     node_count = 3
+    node_pool.control-plane.labels = null
     node_pool.control-plane.node_count = 1
+    node_pool.control-plane.taints = null
+    node_pool.gpu-workers.labels.accelerator = "gpu"
+    node_pool.gpu-workers.labels.node.kubernetes.io/gpu = "true"
     node_pool.gpu-workers.node_count = 2
+    node_pool.gpu-workers.taints[0].effect = "NoExecute"
+    node_pool.gpu-workers.taints[0].key = "accelerator"
+    node_pool.gpu-workers.taints[0].value = null
+    node_pool.gpu-workers.taints[1].effect = "NoSchedule"
+    node_pool.gpu-workers.taints[1].key = "gpu"
+    node_pool.gpu-workers.taints[1].value = "reserved"
     on_create_timeout = null
     on_destroy_busy = null
     on_failed = null
@@ -104,6 +133,10 @@ state:
     uid = "<uid-2>"
     vpc = "vpc-lc-metadata-confirm-fails"
     private cluster_create = {"uid":"<uid-2>","tagDigest":"<digest-1>"}
+    private cluster_unmanaged_pool_counts = {}
+    private cluster_version_intent = {"pin":"/v1/regions/us-texas-1/compute/cluster-types/gpu-training"}
+    private hosted_control_plane = true
+    private ownership_digests = {"Token":"<digest-1>","Receipt":""}
     private ssh_access_recorded = true
     private ssh_key_fingerprints = {}
     private uid = "<uid-2>"
@@ -115,12 +148,17 @@ exit 1
 requests:
   GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-metadata-confirm-fails -> 200
   GET /v1/regions/us-texas-1/projects/demo/networking/vpcs?offset=0&limit=500&clusterId=<uid-2> -> 200
+  GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-metadata-confirm-fails -> 200
   PATCH /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-metadata-confirm-fails -> 200 {"displayName":"planned"}
   GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-metadata-confirm-fails -> 403
 output:
   planned_change k0rdent_kubernetes_cluster.test update
-  error [k0rdent_kubernetes_cluster.test] Could not read the cluster before updating it
+  error [k0rdent_kubernetes_cluster.test] Could not confirm the cluster state
     | The platform answered 403 Forbidden.
+    |
+    | Operation id: <operation-1> (attempt 1)
+    |
+    | Request id: unavailable
   warning [k0rdent_kubernetes_cluster.test] Part of the update was sent
     | The metadata update was sent. Nothing more was written. Plan again.
 state:
@@ -128,16 +166,28 @@ state:
     adopt_only = null
     allow_replace = null
     api_endpoint = "https://lc-metadata-confirm-fails.us-texas-1.k8s.example.invalid:6443"
+    cluster_ca_certificate = null
     cluster_type = "/v1/regions/us-texas-1/compute/cluster-types/gpu-training"
     cluster_type_resolved = "/v1/regions/us-texas-1/compute/cluster-types/gpu-training/versions/<uid-1>"
+    create_receipt_digest = null
     create_token = null
     description = null
     display_name = "observed"
     id = "lc-metadata-confirm-fails"
     kubernetes_version = "v1.35.1+k0s.0"
     node_count = 3
+    node_pool.control-plane.labels = null
     node_pool.control-plane.node_count = 1
+    node_pool.control-plane.taints = null
+    node_pool.gpu-workers.labels.accelerator = "gpu"
+    node_pool.gpu-workers.labels.node.kubernetes.io/gpu = "true"
     node_pool.gpu-workers.node_count = 2
+    node_pool.gpu-workers.taints[0].effect = "NoExecute"
+    node_pool.gpu-workers.taints[0].key = "accelerator"
+    node_pool.gpu-workers.taints[0].value = null
+    node_pool.gpu-workers.taints[1].effect = "NoSchedule"
+    node_pool.gpu-workers.taints[1].key = "gpu"
+    node_pool.gpu-workers.taints[1].value = "reserved"
     on_create_timeout = null
     on_destroy_busy = null
     on_failed = null
@@ -155,6 +205,10 @@ state:
     uid = "<uid-2>"
     vpc = "vpc-lc-metadata-confirm-fails"
     private cluster_create = {"uid":"<uid-2>","tagDigest":"<digest-1>"}
+    private cluster_unmanaged_pool_counts = {}
+    private cluster_version_intent = {"pin":"/v1/regions/us-texas-1/compute/cluster-types/gpu-training"}
+    private hosted_control_plane = true
+    private ownership_digests = {"Token":"<digest-1>","Receipt":""}
     private ssh_access_recorded = true
     private ssh_key_fingerprints = {}
     private uid = "<uid-2>"
@@ -167,6 +221,7 @@ requests:
   GET /v1/regions/us-texas-1/projects/demo/networking/vpcs?offset=0&limit=500&clusterId=<uid-2> -> 200
   GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-metadata-confirm-fails/ssh-access -> 200
   GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-metadata-confirm-fails -> 200
+  (repeated)
   DELETE /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-metadata-confirm-fails -> 204
   GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-metadata-confirm-fails -> 200
   GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-metadata-confirm-fails/runtime/events?limit=500 -> 200

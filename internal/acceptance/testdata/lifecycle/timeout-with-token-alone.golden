@@ -6,9 +6,10 @@
 exit 1
 requests:
   GET /v1/regions/global/projects?offset=0&limit=500&search=demo -> 200
+  GET /v1/regions/us-texas-1/compute/cluster-types/gpu-training -> 200
   GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-token-timeout -> 404
   (repeated)
-  POST /v1/regions/us-texas-1/projects/demo/compute/clusters -> 201 {"clusterType":"/v1/regions/us-texas-1/compute/cluster-types/gpu-training","displayName":"fake-never-settles","id":"lc-token-timeout","nodePools":[{"id":"control-plane","nodeCount":1},{"id":"gpu-workers","nodeCount":2}],"tags":{"terraform-provider-k0rdent/create-token":"trace-timeout-token"}}
+  POST /v1/regions/us-texas-1/projects/demo/compute/clusters -> 201 {"clusterType":"/v1/regions/us-texas-1/compute/cluster-types/gpu-training","displayName":"fake-never-settles","id":"lc-token-timeout","nodePools":[{"id":"control-plane","nodeCount":1},{"id":"gpu-workers","nodeCount":2}],"tags":{"terraform-provider-k0rdent/create-receipt":"<token-1>","terraform-provider-k0rdent/create-token":"trace-timeout-token"}}
   GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-token-timeout -> 200
   GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-token-timeout/runtime/events?limit=500 -> 200
   GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-token-timeout -> 200
@@ -25,32 +26,44 @@ output:
     |
     | The platform's execution id for this operation is <execution-1>. Quote it to whoever runs the landscape.
     |
-    | Nothing was cancelled or deleted. Terraform taints the cluster, so the next apply replaces it. `on_destroy_busy` controls whether that destroy cancels the operation or waits for it. Set `on_create_timeout = "keep"` to keep a timed-out create untainted and wait for the same cluster on the next apply. Raise `timeouts.create` if this happens often.
+    | Nothing was cancelled or deleted. Terraform taints the cluster. Replacement can destroy the held object. A destroy-first plan attempts deletion first. A create-before-destroy plan can claim the existing object when supported, or refuse the create before deletion. A busy cluster delete can request cancellation or wait under `on_destroy_busy`. Either can time out. To keep this current row, run `terraform untaint <address>` before applying. For future timeouts, set `on_create_timeout = "keep"`. Raise `timeouts.create` if this happens often.
 state:
   k0rdent_kubernetes_cluster.test status="tainted"
     adopt_only = null
     allow_replace = null
     api_endpoint = null
+    cluster_ca_certificate = null
     cluster_type = "/v1/regions/us-texas-1/compute/cluster-types/gpu-training"
     cluster_type_resolved = null
+    create_receipt_digest = "<digest-1>"
     create_token = null
     description = null
     display_name = "fake-never-settles"
     id = "lc-token-timeout"
     kubernetes_version = null
     node_count = null
+    node_pool.control-plane.labels = null
     node_pool.control-plane.node_count = 1
+    node_pool.control-plane.taints = null
+    node_pool.gpu-workers.labels.accelerator = "gpu"
+    node_pool.gpu-workers.labels.node.kubernetes.io/gpu = "true"
     node_pool.gpu-workers.node_count = 2
+    node_pool.gpu-workers.taints[0].effect = "NoExecute"
+    node_pool.gpu-workers.taints[0].key = "accelerator"
+    node_pool.gpu-workers.taints[0].value = null
+    node_pool.gpu-workers.taints[1].effect = "NoSchedule"
+    node_pool.gpu-workers.taints[1].key = "gpu"
+    node_pool.gpu-workers.taints[1].value = "reserved"
     on_create_timeout = null
     on_destroy_busy = null
     on_failed = null
     project = "demo"
     region = "us-texas-1"
-    security_groups = null
+    security_groups = []
     self_link = null
     ssh_access = null
     ssh_public_keys_wo = null
-    state = null
+    state = "creating"
     storage_ceiling_gib = null
     tags = null
     tags_all = {}
@@ -60,6 +73,9 @@ state:
     uid = "<uid-1>"
     vpc = null
     private cluster_create = {"uid":"<uid-1>","tokenSent":true}
+    private create_unsettled = true
+    private derived_ownership_receipt = "<token-1>"
+    private ownership_digests = {"Token":"<digest-2>","Receipt":"<digest-1>"}
     private ssh_access_recorded = true
     private ssh_key_fingerprints = {}
     private uid = "<uid-1>"
@@ -73,41 +89,54 @@ requests:
   GET /v1/regions/us-texas-1/projects/demo/networking/vpcs?offset=0&limit=500&clusterId=<uid-1> -> 200
   GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-token-timeout/ssh-access -> 200
   GET /v1/regions/global/projects?offset=0&limit=500&search=demo -> 200
+  GET /v1/regions/us-texas-1/compute/cluster-types/gpu-training -> 200
   GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-token-timeout -> 200
 output:
   resource_drift k0rdent_kubernetes_cluster.test update
   planned_change k0rdent_kubernetes_cluster.test replace tainted
   Plan: 1 to add, 0 to change, 1 to destroy.
   warning [k0rdent_kubernetes_cluster.test] The cluster "lc-token-timeout" matches the configured create token
-    | The platform reports cluster "lc-token-timeout" as `creating`. Its create token equals the `create_token` this configuration supplied. If this plan lists a create for it, applying sends a create request. If the platform answers 409 and the token still matches, the provider adopts the cluster, records its UID and waits for it. An already failed cluster requires `on_create_timeout = "keep"`. If it lists a replace, applying starts with a delete of the cluster held in state. If the delete succeeds, it sends a create request. A busy delete cancels the running operation by default. With `on_destroy_busy = "wait"`, it waits for the operation to finish instead of cancelling it.
+    | The platform reports cluster "lc-token-timeout" as `creating`. Its create token equals the `create_token` this configuration supplied. If this plan lists a create for it and the token still matches, the provider adopts the cluster without sending a create request, records its UID and waits for it. A settled claim transfers its receipt before success and applies planned changes in place. An unsettled claim fails retryably with no new state row. Applying refuses a different ClusterType or changed `ssh_access` before any update. It refuses, with import advice when available, unexpected security groups, SSH users, or storage. A platform without the SSH access listing needs import instead. The usual update refusals still apply. An already failed cluster requires `on_create_timeout = "keep"`. If it lists a replace, check the order. Replacement can destroy the held object. A destroy-first plan attempts deletion first. A create-before-destroy plan can claim the existing object when supported, or refuse the create before deletion. A busy cluster delete can request cancellation or wait under `on_destroy_busy`. Either can time out. If this state holds a tainted row you want to keep, verify its UID and untaint it before applying. Changing the timeout policy does not clear an earlier taint.
 plan:
   k0rdent_kubernetes_cluster.test [delete create] replace_because_tainted replace=null
-    unknown: api_endpoint cluster_type_resolved kubernetes_version node_count security_groups self_link state storage_ceiling_gib uid vpc
+    unknown: api_endpoint cluster_ca_certificate cluster_type_resolved create_receipt_digest kubernetes_version node_count node_pool.control-plane.labels node_pool.control-plane.taints self_link state uid vpc
 state:
   k0rdent_kubernetes_cluster.test status="tainted"
     adopt_only = null
     allow_replace = null
     api_endpoint = null
+    cluster_ca_certificate = null
     cluster_type = "/v1/regions/us-texas-1/compute/cluster-types/gpu-training"
     cluster_type_resolved = null
+    create_receipt_digest = "<digest-1>"
     create_token = null
     description = null
     display_name = "fake-never-settles"
     id = "lc-token-timeout"
     kubernetes_version = null
     node_count = null
+    node_pool.control-plane.labels = null
     node_pool.control-plane.node_count = 1
+    node_pool.control-plane.taints = null
+    node_pool.gpu-workers.labels.accelerator = "gpu"
+    node_pool.gpu-workers.labels.node.kubernetes.io/gpu = "true"
     node_pool.gpu-workers.node_count = 2
+    node_pool.gpu-workers.taints[0].effect = "NoExecute"
+    node_pool.gpu-workers.taints[0].key = "accelerator"
+    node_pool.gpu-workers.taints[0].value = null
+    node_pool.gpu-workers.taints[1].effect = "NoSchedule"
+    node_pool.gpu-workers.taints[1].key = "gpu"
+    node_pool.gpu-workers.taints[1].value = "reserved"
     on_create_timeout = null
     on_destroy_busy = null
     on_failed = null
     project = "demo"
     region = "us-texas-1"
-    security_groups = null
+    security_groups = []
     self_link = null
     ssh_access = null
     ssh_public_keys_wo = null
-    state = null
+    state = "creating"
     storage_ceiling_gib = null
     tags = null
     tags_all = {}
@@ -117,6 +146,9 @@ state:
     uid = "<uid-1>"
     vpc = null
     private cluster_create = {"uid":"<uid-1>","tokenSent":true}
+    private create_unsettled = true
+    private derived_ownership_receipt = "<token-1>"
+    private ownership_digests = {"Token":"<digest-2>","Receipt":"<digest-1>"}
     private ssh_access_recorded = true
     private ssh_key_fingerprints = {}
     private uid = "<uid-1>"
@@ -130,10 +162,12 @@ requests:
   GET /v1/regions/us-texas-1/projects/demo/networking/vpcs?offset=0&limit=500&clusterId=<uid-1> -> 200
   GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-token-timeout/ssh-access -> 200
   GET /v1/regions/global/projects?offset=0&limit=500&search=demo -> 200
+  GET /v1/regions/us-texas-1/compute/cluster-types/gpu-training -> 200
   GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-token-timeout -> 200
   (repeated)
   DELETE /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-token-timeout -> 409
   GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-token-timeout -> 200
+  (repeated)
   POST /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-token-timeout/cancel -> 202 {"executionId":"<execution-1>"}
   GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-token-timeout -> 200
   (repeated)

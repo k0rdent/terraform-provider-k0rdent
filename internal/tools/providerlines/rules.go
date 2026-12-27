@@ -1,6 +1,8 @@
 package main
 
 import (
+	"go/parser"
+	"go/token"
 	"path"
 	"regexp"
 	"strings"
@@ -14,7 +16,7 @@ const (
 )
 
 var (
-	generated   = rx(`(?m)^// Code generated .* DO NOT EDIT\.?\s*$`)
+	generated   = rx(`^// Code generated .* DO NOT EDIT\.?\s*$`)
 	supportDir  = rx(`(^|/)(docsections|fakeapi|fakedrift|testmatrix|apiaudit|statebackend|testutil|acctest|vpcsweeper|acceptance|tmpl|testsupport|testtemplate|teste2e|testmux|tools|cmd|scripts|hack|repocheck|devtf|auth|k0rdent)/`)
 	supportFile = rx(`schema_docs|docsections|docgen|gen_docs|(^|_)testing\.go$|^sweep\w*\.go$|` +
 		`^(credential_gate|deprecation|main|provider|config|auth|auth_method|client|transport|token_source|access_token_source|` +
@@ -53,9 +55,31 @@ var fileRules = []bucketRule{
 	{crud, rx(`apierr|error|pages|list_calls|metadata|kubeconfig|relay`)},
 }
 
+func providerSource(name string) bool {
+	return strings.HasPrefix(name, "internal/provider/") && strings.HasSuffix(name, ".go") && !strings.HasSuffix(name, "_test.go")
+}
+
 // Every path-level bucket is excluded from CRUD and from owning shared code.
 func isSupport(name string, raw []byte) bool {
 	return supportDir.MatchString(name) || supportFile.MatchString(path.Base(name)) || serve.Match(raw)
+}
+
+func isGenerated(raw []byte) bool {
+	file, err := parser.ParseFile(token.NewFileSet(), "", raw, parser.ParseComments|parser.PackageClauseOnly)
+	if err != nil {
+		return false
+	}
+	for _, group := range file.Comments {
+		if group.Pos() >= file.Package {
+			break
+		}
+		for _, comment := range group.List {
+			if generated.MatchString(comment.Text) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func (d *declaration) bucket(fallback byte) byte {

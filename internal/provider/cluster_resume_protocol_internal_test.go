@@ -9,7 +9,11 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
+	"github.com/hashicorp/terraform-plugin-framework/diag"
+	"github.com/hashicorp/terraform-plugin-framework/resource"
+	"github.com/hashicorp/terraform-plugin-framework/tfsdk"
 	"github.com/hashicorp/terraform-plugin-go/tfprotov6"
 	"github.com/hashicorp/terraform-plugin-go/tftypes"
 )
@@ -20,10 +24,11 @@ import (
 // empty list, and writes are recorded and answered with the cluster as the
 // latest read left it.
 type keptPlatform struct {
-	mu     sync.Mutex
-	reads  []func(body map[string]any)
-	gets   int
-	writes []string
+	mu           sync.Mutex
+	reads        []func(body map[string]any)
+	readFailures map[int]int // HTTP status by one-based cluster GET number.
+	gets         int
+	writes       []string
 }
 
 func keptPlatformBody() map[string]any {
@@ -54,6 +59,10 @@ func (p *keptPlatform) server(t *testing.T) *httptest.Server {
 			writeTestJSON(t, w, http.StatusOK, map[string]any{"access_token": "t", "token_type": "Bearer", "expires_in": 900})
 		case r.Method == http.MethodGet && r.URL.Path == identityPath:
 			p.gets++
+			if status, fails := p.readFailures[p.gets]; fails {
+				writeTestError(t, w, status, "fixture: cluster read failed")
+				return
+			}
 			writeTestJSON(t, w, http.StatusOK, p.body())
 		case r.Method == http.MethodGet:
 			writeTestJSON(t, w, http.StatusOK, map[string]any{"items": []any{}, "events": []any{}})
@@ -187,6 +196,82 @@ func protoStateOf(t *testing.T, v tftypes.Value) string {
 	return *state
 }
 
+func TestClusterResumeRecordsMetadataForTheNewlyListedPool(t *testing.T) {
+	ctx := t.Context()
+	p := &keptPlatform{reads: []func(map[string]any){func(body map[string]any) {
+		// The plan omits the name. Only the pool metadata changes during this wait.
+		delete(body, "displayName")
+		body["clusterType"] = testPinnedRef
+		body["nodePools"] = []any{
+			map[string]any{"id": "workers", "nodeCount": 1},
+			map[string]any{
+				"id": "accelerators", "nodeCount": 2, "labels": map[string]string{"workload": "training"},
+				"taints": []map[string]string{{"key": "workload", "effect": "NoSchedule"}},
+			},
+		}
+	}}}
+	r := withMeta(&clusterResource{}, testClusterMeta(t, p.server(t).URL, time.Minute))
+	priorRaw, schema := testValue(t, r, clusterValues(testHeadRef, testPinnedRef, 1, creatingState))
+	poolType := clusterPoolTFType()
+	poolMap := tftypes.NewValue(tftypes.Map{ElementType: poolType}, map[string]tftypes.Value{
+		"workers": clusterPoolTFValue(1),
+		"accelerators": tftypes.NewValue(poolType, map[string]tftypes.Value{
+			nameNodeCount: tftypes.NewValue(tftypes.Number, 2),
+			nameLabels:    tftypes.NewValue(poolType.AttributeTypes[nameLabels], tftypes.UnknownValue),
+			nameTaints:    tftypes.NewValue(poolType.AttributeTypes[nameTaints], tftypes.UnknownValue),
+		}),
+	})
+	attrs := clusterValues(testHeadRef, testPinnedRef, 1, "")
+	attrs[nameState] = tftypes.NewValue(tftypes.String, tftypes.UnknownValue)
+	attrs[nameNodePool] = poolMap
+	attrs[nameSecurityGroups] = stringList()
+	planRaw, _ := testValue(t, r, attrs)
+	prior := tfsdk.State{Raw: priorRaw, Schema: schema.Schema}
+	req := resource.UpdateRequest{State: prior, Plan: tfsdk.Plan{Raw: planRaw, Schema: schema.Schema}}
+	resp := resource.UpdateResponse{State: prior}
+	u := clusterUpdate{r: r, req: &req, resp: &resp, h: heldTestCluster(r, identityHeld)}
+	if d := prior.Get(ctx, &u.state); d.HasError() {
+		t.Fatal(d)
+	}
+	if d := req.Plan.Get(ctx, &u.plan); d.HasError() {
+		t.Fatal(d)
+	}
+	u.observed = u.state
+	u.sendNothing(ctx, ctx, resumable[clusterModel]{
+		kind: nameCluster, fallback: time.Minute, wait: func(context.Context) error { return nil },
+		timeout: func(_ context.Context, fallback time.Duration) (time.Duration, diag.Diagnostics) {
+			return fallback, nil
+		},
+		read: u.resumeRead,
+	})
+	if resp.Diagnostics.HasError() || !resp.State.Raw.IsFullyKnown() {
+		t.Fatalf("resume wrote unresolved state: %v, %v", resp.Diagnostics, resp.State.Raw)
+	}
+	pool := tftypes.NewAttributePath().WithAttributeName(nameNodePool).WithElementKeyString("accelerators")
+	for _, name := range []string{nameLabels, nameTaints} {
+		value, _, err := tftypes.WalkAttributePath(resp.State.Raw, pool.WithAttributeName(name))
+		if got, ok := value.(tftypes.Value); err != nil || !ok || got.IsNull() {
+			t.Errorf("resumed pool %s = %v, want metadata from the settled read: %v", name, value, err)
+		}
+	}
+	checkResumedAccelerators(t, resp.State.Raw, pool)
+}
+
+func checkResumedAccelerators(t *testing.T, state tftypes.Value, pool *tftypes.AttributePath) {
+	t.Helper()
+	taint := pool.WithAttributeName(nameTaints).WithElementKeyInt(0)
+	for at, want := range map[*tftypes.AttributePath]string{
+		pool.WithAttributeName(nameLabels).WithElementKeyString("workload"): "training",
+		taint.WithAttributeName("key"):                                      "workload",
+		taint.WithAttributeName("effect"):                                   "NoSchedule",
+	} {
+		v, _, err := tftypes.WalkAttributePath(state, at)
+		if got, ok := v.(tftypes.Value); err != nil || !ok || !got.Equal(str(want)) {
+			t.Errorf("resumed pool %s = %v, want %q, error %v", at, v, want, err)
+		}
+	}
+}
+
 func TestLegacyCreateRecordRecovery(t *testing.T) {
 	t.Parallel()
 	encode := func(value any) []byte {
@@ -249,7 +334,7 @@ func TestLegacyCreateRecordRecovery(t *testing.T) {
 		{"earlier partial migration", createRecord{UID: identityHeld, TokenSent: true, TagDigest: digest}, legacyFailure()},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			p := &keptPlatform{reads: []func(map[string]any){failedUnderItsCreate}}
+			p := &keptPlatform{reads: []func(map[string]any){failedWithLegacyToken}}
 			got := keptRun{state: failedState, record: tc.record, legacy: tc.legacy, planOnly: true}.run(t, p)
 			if len(got.plan.replace) != 1 || got.plan.replace[0].String() != `AttributeName("state")` {
 				t.Errorf("replacement paths = %v, want only state", got.plan.replace)
@@ -258,13 +343,18 @@ func TestLegacyCreateRecordRecovery(t *testing.T) {
 	}
 }
 
+func failedWithLegacyToken(body map[string]any) {
+	failedUnderItsCreate(body)
+	body["tags"] = map[string]any{createTokenTag(): "durable-token"}
+}
+
 func TestLegacyPendingRecord(t *testing.T) {
 	t.Parallel()
 	raw, err := json.Marshal(map[string]any{"uid": identityHeld, "execution": pendingExecution})
 	if err != nil {
 		t.Fatal(err)
 	}
-	p := &keptPlatform{reads: []func(map[string]any){failedUnderItsCreate}}
+	p := &keptPlatform{reads: []func(map[string]any){failedWithLegacyToken}}
 	got := keptRun{
 		state:    failedState,
 		record:   createRecord{UID: identityHeld, TagDigest: tokenDigest("durable-token")},
@@ -316,7 +406,7 @@ func TestAUIDOnlyCreateRecordIsNotWrittenWithoutLegacyKeys(t *testing.T) {
 
 // A kept cluster whose own create is pending, with a plan that resumes it and
 // writes the configured create token tag. The update's first read finds it
-// `deleting` under another name, so there's nothing to wait for yet, and the
+// `active` under another name, so there's nothing to wait for yet, and the
 // confirm read finds it `failed` under its own create with the planned name
 // back. That failure is the create's: the apply records it in the create
 // record, warns once, and writes nothing to a cluster whose create failed.
@@ -330,7 +420,7 @@ func TestAFailedCreateFoundAtTheConfirmIsRecordedAndNothingIsWritten(t *testing.
 		},
 		// The update's first read.
 		func(body map[string]any) {
-			body["state"], body["displayName"] = "deleting", "new"
+			body["state"], body["displayName"] = "active", "new"
 		},
 		failedUnderItsCreate,
 	}}
@@ -412,7 +502,8 @@ func TestAResumedWaitThatReadsAnotherClusterStopsOnItsIdentity(t *testing.T) {
 	got := keptRun{state: creatingState, record: createRecord{UID: identityHeld, Execution: pendingExecution}}.run(t, p)
 	text := protoDiagText(got.applied.diags)
 	if errs := diagnosticErrors(got.applied.diags); len(errs) != 1 ||
-		!strings.Contains(text, "Could not confirm the cluster's identity: Nothing was written. Plan again.") {
+		!strings.Contains(text, "Could not confirm the cluster's identity: Nothing was written. Plan again.") ||
+		strings.Contains(text, failedCreateSummary) {
 		t.Fatalf("want the one identity error, diagnostics:\n%s", text)
 	}
 	if len(p.sent()) != 0 {
@@ -583,5 +674,25 @@ func TestAResumeOfAPlanThatOnlyResumesEndsTheUpdate(t *testing.T) {
 	}
 	if s := protoStateOf(t, got.applied.state); p.gets != 4 || s != "active" {
 		t.Errorf("%d reads and recorded state %q, want 4 and active: the update went on past the resume's readback", p.gets, s)
+	}
+}
+
+// Teardown at the update preflight ends the resume even if a later
+// observation would have suggested a recoverable create failure.
+func TestKeptClusterRefusesDeletingPreflight(t *testing.T) {
+	t.Parallel()
+	p := &keptPlatform{reads: []func(map[string]any){
+		creatingUnderItsCreate,
+		func(body map[string]any) { body["state"], body["displayName"] = "deleting", "new" },
+		failedUnderItsCreate,
+	}}
+	got := keptRun{
+		state:  creatingState,
+		record: createRecord{UID: identityHeld, Execution: pendingExecution, TokenSent: true},
+		base:   map[string]tftypes.Value{createTokenAttribute: str("tok-a")},
+	}.run(t, p)
+	checkTeardown(t, got.applied)
+	if p.gets != 2 || len(p.sent()) != 0 {
+		t.Errorf("read %d times and sent %v after teardown", p.gets, p.sent())
 	}
 }

@@ -35,6 +35,9 @@ var endpoint string
 // see which requests the provider sent.
 var fakeLogPath string
 
+// Isolated catalogs share the same binary and request audits as the main fake.
+var fakeOptions fakeserver.Options
+
 // fakeOwnerToken is the fake's owner token for this run. It reads the fake's
 // own store, which the provider's credentials can't.
 var fakeOwnerToken string
@@ -93,6 +96,11 @@ func TestMain(m *testing.M) {
 		os.Exit(1)
 	}
 	if realAPIRequested() {
+		if os.Getenv("UPGRADE_TEST") != "" && os.Getenv("UPGRADE_REAL") != "1" {
+			fmt.Fprintln(os.Stderr, "acceptance: ACC_REAL_CONFIRM is set, so the upgrade would inherit the real acceptance endpoint. "+
+				"Use UPGRADE_REAL=1 and UPGRADE_REAL_CONFIRM with make upgrade-test-real, or clear ACC_REAL_CONFIRM for make upgrade-test")
+			os.Exit(1)
+		}
 		if err := configureRealAPI(); err != nil {
 			fmt.Fprintln(os.Stderr, "acceptance:", err)
 			os.Exit(1)
@@ -159,8 +167,8 @@ func run(m *testing.M) (int, error) {
 	defer func() { _ = fakeLog.Close() }()
 	// The fake makes this run's credentials and writes them here, 0600, inside
 	// the 0700 scratch directory. Nothing else accepts them.
-	fake, err := fakeserver.Start(fakeserver.Options{Bin: bin, SecretsFile: filepath.Join(scratch, "fake-secrets.env"),
-		URLFile: filepath.Join(scratch, "fake-url"), Log: io.MultiWriter(os.Stderr, fakeLog), Owned: true})
+	fakeOptions = fakeserver.Options{Bin: bin, Log: io.MultiWriter(os.Stderr, fakeLog), Owned: true}
+	fake, err := startAcceptanceFake(scratch)
 	if err != nil {
 		return 0, err
 	}
@@ -217,17 +225,29 @@ func run(m *testing.M) (int, error) {
 		// harness rather than a quiet pass.
 		if info, serr := os.Stat(fakeLogPath); serr == nil && info.Size() > 0 {
 			fmt.Fprintln(os.Stderr, "acceptance: the fake served requests but no log was searchable")
-			return 1, nil
+			code = 1
+		} else {
+			fmt.Fprintln(os.Stderr, "acceptance: gate S4 had nothing to search, no acceptance test ran")
 		}
-		fmt.Fprintln(os.Stderr, "acceptance: gate S4 had nothing to search, no acceptance test ran")
 	default:
 		fmt.Fprintln(os.Stderr, "acceptance:", gateErr)
-		return 1, nil
+		code = 1
 	}
 	if !providerSentOnlyPublicRequests(fakeLogPath) {
-		return 1, nil
+		code = 1
+	}
+	if err := suiteOrphans.check(fake); err != nil {
+		fmt.Fprintln(os.Stderr, "acceptance:", err)
+		code = 1
 	}
 	return code, nil
+}
+
+func startAcceptanceFake(dir string) (*fakeserver.Fake, error) {
+	options := fakeOptions
+	options.SecretsFile = filepath.Join(dir, "fake-secrets.env")
+	options.URLFile = filepath.Join(dir, "fake-url")
+	return fakeserver.Start(options)
 }
 
 func setUpTerraformForMode(scratch string, apiOnly bool) (string, error) {
@@ -270,7 +290,7 @@ func setUpTerraform(scratch string) (string, error) {
 // that, as opposed to a lint rule that only says how the code was meant to be
 // written. It covers what this suite drove and no other code path.
 func providerSentOnlyPublicRequests(fakeLogPath string) bool {
-	body, err := os.ReadFile(fakeLogPath) //nolint:gosec // a path this harness made
+	body, err := os.ReadFile(fakeLogPath)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "acceptance: could not read the fake's log:", err)
 		return false
@@ -301,25 +321,30 @@ func auditVerdict(audit apiaudit.RequestAudit) bool {
 	return true
 }
 
-// secretNeedles lists the test credentials gate S4 searches for in logs.
-// Fixed prefixes identify the fake's credentials across runs.
-// The fake kubeconfig carries its token through the ephemeral resource protocol.
-func secretNeedles() []string {
-	return []string{
-		os.Getenv(provider.EnvVar("CLIENT_SECRET")),
-		os.Getenv(provider.EnvVar("API_KEY")),
-		"fake-access-token", // the prefix of the bearer the fake mints
-		"not-a-real-token",  // the credential inside the fake's kubeconfig
-		"k0r_fake_secret_",  // the prefix of the fake's client secrets
-		"k0r_fake_api_key_", // the prefix of the fake's API key
+// secretNeedles are the values gate S4 searches for. `not-a-real-token` is the
+// only one with a producer today: it is the kubeconfig body, which crosses the
+// plugin protocol through the ephemeral resource. The others are kept as a
+// tripwire for the day a logging transport or a wider fake log gives them one.
+// The fake makes its secrets for each run, behind fixed prefixes, so the
+// prefixes find one whichever run wrote it.
+type secretNeedle struct{ kind, value string }
+
+func secretNeedles() []secretNeedle {
+	return []secretNeedle{
+		{"client secret", os.Getenv(provider.EnvVar("CLIENT_SECRET"))},
+		{"API key", os.Getenv(provider.EnvVar("API_KEY"))},
+		{"bearer token", "fake-access-token"},         // the prefix of the bearer the fake mints
+		{"kubeconfig credential", "not-a-real-token"}, // the credential inside the fake's kubeconfig
+		{"client secret", "k0r_fake_secret_"},         // the prefix of the fake's client secrets
+		{"API key", "k0r_fake_api_key_"},              // the prefix of the fake's API key
 		// Every webhook signing secret this suite configures. Write-only
 		// means Terraform never stores one, and this is where a log would
 		// show it had.
-		webhookSecretPrefix,
+		{"webhook signing secret", webhookSecretPrefix},
 		// The prefix of every secret a service account credential is issued.
 		// The provider seals it before state sees it, and nothing should ever
 		// write it down in the clear.
-		os.Getenv(fakeCredentialMarkerEnv),
+		{"service account secret", os.Getenv(fakeCredentialMarkerEnv)},
 	}
 }
 
@@ -346,11 +371,11 @@ func assertNoSecretInLog(paths ...string) error {
 		}
 		scanned++
 		for _, secret := range secretNeedles() {
-			if secret == "" {
+			if secret.value == "" {
 				continue
 			}
-			if bytes.Contains(body, []byte(secret)) {
-				return fmt.Errorf("a credential appears in %s", path)
+			if bytes.Contains(body, []byte(secret.value)) {
+				return fmt.Errorf("the %s appears in %s", secret.kind, path)
 			}
 		}
 		if bytes.Contains(body, []byte("Authorization: Bearer ")) {
@@ -447,8 +472,15 @@ func TestGateS4CanFail(t *testing.T) {
 		err := assertNoSecretInLog(path)
 		if err == nil {
 			t.Errorf("gate S4 passed a log containing %q", needle)
-		} else if strings.Contains(err.Error(), needle) {
-			t.Errorf("gate S4 repeated the matched credential in %q", err)
+		} else {
+			if strings.Contains(err.Error(), needle) {
+				t.Errorf("gate S4 repeated the matched credential in its error: %v", err)
+			}
+			for _, configured := range []string{"planted-client-secret", "planted-api-key"} {
+				if strings.Contains(err.Error(), configured) {
+					t.Errorf("gate S4 exposed configured credential %q: %v", configured, err)
+				}
+			}
 		}
 	}
 

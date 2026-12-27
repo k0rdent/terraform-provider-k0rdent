@@ -14,6 +14,30 @@ import (
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/testwait"
 )
 
+func TestAccCluster_PlanKeepsTheOriginalUIDUnderAReusedID(t *testing.T) { //nolint:paralleltest // Counts creates on the shared fake.
+	fakeOnly(t, countsServed)
+	const name = "acc-reused-id-plan"
+	c := newCLIRun(t)
+	c.write(importedFailed(name, "acceptance", ""))
+	c.must("apply", "-auto-approve")
+	path := clusterAPIPath(name)
+	original := fakeUID(t, path)
+	replacement := replaceSeededCluster(t, name, "")
+	unchanged := clusterWrites(t, path)
+	creates := countRequests(t, http.MethodPost, clusterCollection)
+	out := c.must("plan", "-detailed-exitcode")
+	mustSay(t, "plain plan", out, "No changes", "State keeps the original UID", original, replacement)
+	out = c.must("destroy", "-auto-approve")
+	mustSay(t, "plain destroy", out, fmt.Sprintf("Warning: The cluster %q is another cluster now", name),
+		original, replacement, "sent nothing to it")
+	requireNoManagedState(t, c)
+	unchanged("plan and destroy")
+	creates(0)
+	if got := fakeUID(t, path); got != replacement {
+		t.Fatalf("replacement UID = %q, want %q", got, replacement)
+	}
+}
+
 // A create that stops waiting leaves its row tainted, and the platform can
 // still finish the cluster. If that cluster is then deleted outside Terraform
 // and another tool makes one under the same id, the row must not take the new
@@ -25,15 +49,9 @@ import (
 //  2. the platform finishes it, it's deleted outside Terraform, and another
 //     tool makes a cluster under the id, which gets a new uid and settles
 //     `active`
-//  3. `terraform plan` refreshes and removes the cluster from state with a
-//     warning naming both uids. The configuration still has the name, so it
-//     plans a create, and warns that another cluster has the name rather
-//     than refusing. Nothing is sent
-//  4. destroy: `terraform destroy`, whose refresh plan is that same plan,
-//     finishes, sends nothing and leaves state empty. Or apply: `terraform
-//     apply` plans again in a new provider process, which refuses and sends
-//     nothing, and saves state without the cluster. The next `terraform
-//     destroy` is refused too, and `terraform destroy -refresh=false` finishes
+//  3. plan keeps the tainted row and warns about both UIDs
+//  4. destroy removes only the row. A replacement apply also removes the row,
+//     then refuses the create. Neither path writes to the platform.
 //  5. the other tool's cluster is still there
 func TestAccCluster_DestroyLeavesAClusterMadeUnderAReusedID(t *testing.T) { //nolint:paralleltest // it counts every create the fake serves
 	fakeOnly(t, countsServed)
@@ -105,34 +123,31 @@ func TestAccCluster_DestroyLeavesAClusterMadeUnderAReusedID(t *testing.T) { //no
 				t.Errorf("the plan was refused:\n%s", out)
 			}
 			mustSay(t, "the plan", out, another, ours, theirs, holds, "`terraform destroy` finishes",
-				"`terraform apply` is refused when it plans again, and sends nothing", "1 to add")
+				"`terraform apply` is refused when it plans again, and sends nothing", "1 to add, 0 to change, 1 to destroy", "State keeps the original UID")
 			sentNothing("the plan")
 
 			if first == "apply" {
-				// The apply plans again in a new provider process, which has no
-				// record, so it's refused, and saves state without the cluster.
+				// The new provider process refuses the create after Delete drops the old row.
 				out, ok = c.run("apply", "-auto-approve")
 				if ok {
 					t.Fatalf("the apply passed:\n%s", out)
 				}
-				mustSay(t, "the apply", out, holds, "Nothing was sent: the plan was refused.")
+				mustSay(t, "the apply", out, holds, another, ours, theirs, "sent nothing to it", "Nothing was sent: the plan was refused.")
 				sentNothing("the apply")
-				out, ok = c.run("destroy", "-auto-approve")
-				if ok {
-					t.Errorf("the destroy after the apply passed:\n%s", out)
-				}
-				mustSay(t, "the destroy after the apply", out, "Nothing was sent: the plan was refused.")
-				sentNothing("the destroy after the apply")
-				out, ok = c.run("destroy", "-auto-approve", "-refresh=false")
-			} else {
-				out, ok = c.run("destroy", "-auto-approve")
+				requireNoManagedState(t, c)
 			}
+			out, ok = c.run("destroy", "-auto-approve")
 			if !ok {
 				t.Fatalf("the destroy failed:\n%s", out)
 			}
-			// Terraform doesn't print the warnings of the plan a destroy refreshes
-			// with. The plan above shows them.
-			mustSay(t, "the destroy", out, "Destroy complete! Resources: 0 destroyed.")
+			if first == "destroy" {
+				mustSay(t, "the destroy", out, "Warning: "+another, ours, theirs, "sent nothing to it", "1 destroyed")
+				if strings.Contains(out, "will cancel the operation") {
+					t.Errorf("destroy warned about cancelling the old cluster's operation:\n%s", out)
+				}
+			} else {
+				mustSay(t, "the destroy after the apply", out, "0 destroyed")
+			}
 			sentNothing("the destroy")
 			if listed, ok := c.run("state", "list"); !ok || strings.TrimSpace(listed) != "" {
 				t.Errorf("state isn't empty after the destroy:\n%s", listed)

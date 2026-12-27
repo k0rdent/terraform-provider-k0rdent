@@ -79,7 +79,7 @@ const poolURI = "/v1/regions/us-texas-1/networking/address-pools/"
 // /length. A nil prior is a create.
 func planSubnet(t *testing.T, meta *Meta, poolRef, length tftypes.Value, prior map[string]tftypes.Value) resource.ModifyPlanResponse {
 	t.Helper()
-	r := &subnetResource{meta: meta}
+	r := withMeta(&subnetResource{}, meta)
 	set := map[string]tftypes.Value{"id": str("s"), "network": str("n"), "region": str("us-texas-1"),
 		"project": str("p"), "address_pool": poolRef, "prefix_length": length}
 	configRaw, s := testValue(t, r, set)
@@ -103,6 +103,7 @@ func TestASubnetItsPoolCannotGiveIsRefusedAtPlan(t *testing.T) {
 		"small":    pool("small", 8, 30, "10.1.0.0/26", "10.2.0.0/27"),
 		"unbound":  pool("unbound", 0, 0, "10.0.0.0/8"),
 		"only-min": pool("only-min", 20, 0, "10.0.0.0/8"),
+		"only-max": pool("only-max", 0, 24, "10.0.0.0/8"),
 	}}
 	tests := []struct {
 		name   string
@@ -120,6 +121,7 @@ func TestASubnetItsPoolCannotGiveIsRefusedAtPlan(t *testing.T) {
 		{"a bound the read leaves out isn't checked", "unbound", 30, nil},
 		{"a prefix still bounds a pool with no range", "unbound", 4, []string{"larger than any prefix", "a /8"}},
 		{"a lone minimum", "only-min", 16, []string{"/20 or smaller", "to 20 or more"}},
+		{"a lone maximum", "only-max", 28, []string{"/24 or larger", "to 24 or less"}},
 		{"a pool that can't be read is left to the platform", "missing", 24, nil},
 		{"a bare id in the subnet's region", "tenant", 12, []string{"between 16 and 28"}},
 	}

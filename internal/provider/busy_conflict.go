@@ -21,7 +21,7 @@ var busyReasons = map[string][]string{
 	"updateSecurityGroup":     {conflictInUse},
 	"createSecurityGroup":     {"CONFLICT_DUPLICATE"},
 	// Quota causes answer CONFLICT_STATE.
-	"updateFileStore": {conflictInUse, conflictState},
+	operationUpdateFileStore: {conflictInUse, conflictState},
 }
 
 type dependency struct {
@@ -92,7 +92,7 @@ func (b *busyRetry) afterConflict(ctx context.Context, resp *http.Response, body
 
 	b.refusals++
 	if b.refusals > 1 {
-		if err := b.sleep(ctx, b.jitter(b.backoff(b.refusals-2))); err != nil {
+		if err := b.sleep(ctx, b.jitter(backoffCeiling(b.cfg, b.refusals-2, b.backoffCap))); err != nil {
 			return false, fmt.Errorf("%s kept refusing while %s was mid-change, and the wait "+
 				"before sending again ended: %w", b.operation, dep.name, err)
 		}
@@ -117,7 +117,7 @@ func (b *busyRetry) resendOnceSettled(ctx context.Context, dep *dependency, resp
 		return false, nil
 	}
 	b.resentSettled = true
-	if err := b.sleep(ctx, b.jitter(b.backoff(0))); err != nil {
+	if err := b.sleep(ctx, b.jitter(backoffCeiling(b.cfg, 0, b.backoffCap))); err != nil {
 		return false, fmt.Errorf("%s refused while %s read %q, and the wait before sending once "+
 			"more ended: %w", b.operation, dep.name, settledState, err)
 	}
@@ -168,22 +168,20 @@ func (b *busyRetry) awaitLeaving(ctx context.Context, dep dependency) error {
 	})
 }
 
-func (b *busyRetry) backoff(n int) time.Duration {
-	return backoffCeiling(b.cfg, n, b.backoffCap)
-}
-
 func (b *busyRetry) sendUntilSettled(ctx context.Context, send func(context.Context) (*http.Response, []byte, error)) error {
+	if b != nil {
+		ctx = k0rdent.WithRequestOperation(ctx, b.operation)
+	}
 	for {
 		resp, body, err := send(ctx)
 		if err == nil {
 			again, waitErr := b.afterConflict(ctx, resp, body)
-			if waitErr != nil {
-				return waitErr
-			}
 			if again {
 				continue
 			}
+			return waitErr
 		}
+		// The caller handles the send error. This loop reports a wait error.
 		return nil
 	}
 }
@@ -192,6 +190,6 @@ func (b *busyRetry) report(diags *diag.Diagnostics, what apiCall, resp *http.Res
 	var refused diag.Diagnostics
 	addAPIError(&refused, what, resp, body, nil)
 	for _, d := range refused.Errors() {
-		diags.AddError(d.Summary(), d.Detail()+"\n\n"+redactDiagnosticText(waitErr.Error()+requestIDLine(requestIDIn(waitErr))))
+		diags.AddError(d.Summary(), d.Detail()+"\n\n"+redactDiagnosticText(waitErr.Error()+errorRequestIDs(waitErr)))
 	}
 }

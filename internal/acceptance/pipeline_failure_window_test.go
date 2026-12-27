@@ -43,7 +43,7 @@ func pipelineShortTimeoutLateFailure(t *testing.T, omitExecution bool) {
 func (p *pipelineRun) checkInsideFailureWindow(clock *pipelineFailureClock, failed *pipelineCluster) {
 	p.t.Helper()
 	out := p.planTimedFailureWait("short-inside", failed.UID)
-	mustSay(p.t, "inside-window plan", out, "the next plan replaces the cluster")
+	mustSay(p.t, "inside-window plan", out, "The next normal plan can replace it if the failure policy allows replacement.", "The original non-cancelled execution, UID, completion time and failed state must still match.")
 	start := p.recorder.mark()
 	began := time.Now()
 	out = p.applyExpect("short-inside", 1)

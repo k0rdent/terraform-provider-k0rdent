@@ -3,12 +3,14 @@ package acceptance
 import (
 	"encoding/json"
 	"fmt"
+	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"regexp"
 	"runtime"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/hashicorp/hcl/v2/hclwrite"
@@ -114,6 +116,11 @@ func newCLIRunWithConfig(t *testing.T, config func() string) *cliRun {
 	return c
 }
 
+// formatHCL aligns a configuration that a test builds from parts.
+func formatHCL(config string) string {
+	return string(hclwrite.Format([]byte(config)))
+}
+
 func (c *cliRun) write(config string) {
 	c.t.Helper()
 	writeFile(c.t, filepath.Join(c.dir, "main.tf"), fmt.Sprintf(
@@ -174,8 +181,15 @@ func (c *cliRun) command(args ...string) *exec.Cmd {
 	cmd.Dir = c.dir
 	cmd.Env = append(quietEnviron(), "TF_CLI_CONFIG_FILE="+c.rc, "TF_IN_AUTOMATION=1", "TF_INPUT=0",
 		"CHECKPOINT_DISABLE=1")
+	if realAPI {
+		rawTerraformCommands.Add(1)
+		cmd.Env = append(cmd.Env, "TF_LOG=TRACE", "TF_LOG_PATH="+os.Getenv("TF_ACC_LOG_PATH"))
+	}
 	cmd.Env = append(cmd.Env, matrixTestEnv(c.t)...)
 	cmd.Env = append(cmd.Env, c.env...)
+	if realAPI {
+		recordRealCommandLog(c.t, cmd.Env)
+	}
 	return cmd
 }
 
@@ -190,6 +204,25 @@ func mustSay(t *testing.T, step, out string, wants ...string) {
 	}
 }
 
+// Count only requests from this CLI workspace. Concurrent tests create
+// other objects on the same collection.
+func checkSingleCreate(t *testing.T, c *cliRun, collection string) func() {
+	t.Helper()
+	var creates atomic.Int32
+	proxyClusterRequests(t, c, nil, func(_ http.ResponseWriter, req *http.Request) bool {
+		if req.Method == http.MethodPost && req.URL.Path == collection {
+			creates.Add(1)
+		}
+		return false
+	})
+	return func() {
+		t.Helper()
+		if n := creates.Load(); n != 1 {
+			t.Errorf("workspace sent %d POSTs to %s, want one", n, collection)
+		}
+	}
+}
+
 // The whole sequence a user sees when a cluster's or an instance group's
 // create outlives its timeout, through the real CLI:
 //
@@ -200,8 +233,13 @@ func mustSay(t *testing.T, step, out string, wants ...string) {
 //  3. `terraform untaint` and an apply with `timeouts.create` raised, as the
 //     error suggests, waits for the same object and finishes it
 //
+// With `on_create_timeout = "keep"`, every resource whose create waits skips
+// the untaint: the apply that times out exits 0 with a warning and leaves the
+// row untainted and `creating`, and the next apply waits for the same UID.
+//
 // One create is sent in all, and the destroy at the end cleans up.
-func TestAccLifecycle_CreateThatTimesOutIsWaitedForAfterAnUntaint(t *testing.T) { //nolint:paralleltest // it counts every create the fake serves
+func TestAccLifecycle_CreateThatTimesOutIsWaitedForAfterAnUntaint(t *testing.T) {
+	t.Parallel()
 	fakeOnly(t, countsServed)
 	if runtime.GOOS == "windows" {
 		skipTest(t, "the CLI sequence runs on unix")
@@ -213,10 +251,10 @@ func TestAccLifecycle_CreateThatTimesOutIsWaitedForAfterAnUntaint(t *testing.T) 
 		{instanceGroupType, "acc-untaint-group", "/v1/regions/" + accRegion + "/projects/" + accProject + "/compute/instance-groups"},
 	} {
 		t.Run(tc.typeName, func(t *testing.T) {
+			t.Parallel()
 			c := newCLIRun(t)
 			addr := tc.typeName + ".test"
-			creates := &requestCounter{method: "POST", path: tc.path}
-			creates.start(t)()
+			checkCreates := checkSingleCreate(t, c, tc.path)
 
 			c.write(slowObject(tc.typeName, tc.name, createsSlowly, `create = "1s"`))
 			out, ok := c.run("apply", "-auto-approve")
@@ -236,7 +274,7 @@ func TestAccLifecycle_CreateThatTimesOutIsWaitedForAfterAnUntaint(t *testing.T) 
 				t.Fatalf("the plan without the untaint was refused, so a destroy would be too:\n%s", out)
 			}
 			mustSay(t, "the plan without the untaint", out, taintedReplaced(t),
-				"is still being created: applying this plan cancels it if this state holds it",
+				"is still being created", "destroy-first", "create-before-destroy",
 				"terraform untaint <address> terraform apply")
 
 			if untainted, done := c.run("untaint", addr); !done {
@@ -253,9 +291,30 @@ func TestAccLifecycle_CreateThatTimesOutIsWaitedForAfterAnUntaint(t *testing.T) 
 			}
 			out, _ = c.run("plan", "-detailed-exitcode")
 			mustSay(t, "the plan after", out, "No changes.")
-			if err := creates.once()(nil); err != nil {
-				t.Error(err)
+			checkCreates()
+		})
+	}
+	for kind, w := range waitingCreates() {
+		t.Run("keep/"+kind, func(t *testing.T) {
+			t.Parallel()
+			name := "acc-keep-" + strings.ReplaceAll(kind, "_", "-")
+			c := newCLIRun(t)
+			checkCreates := startWaitingCreate(t, c, w, name)
+			c.write(w.config(name, createsSlowly, `"1s"`, keepCreate))
+			out := c.must("apply", "-auto-approve")
+			// Under `keep`, a cluster's wait stops before the timeout, keeping
+			// the rest to read what a refresh records, and says so.
+			stopped := "The create timeout expired with the"
+			if w.typeName == clusterType {
+				stopped = "The wait ended shortly before `timeouts.create` with the cluster"
 			}
+			mustSay(t, "the apply that timed out", out, "is still being created", stopped,
+				"State records it untainted", "apply waits for this same")
+			uid := requireKeptRow(t, c, w, name, "the timeout")
+			requireKeptRefresh(t, c, w, name, "timeout", kind)
+			c.write(w.config(name, createsSlowly, `"2m"`, keepCreate))
+			requireResumed(t, c, w, uid)
+			checkCreates()
 		})
 	}
 }
@@ -311,7 +370,7 @@ func TestAccLifecycle_ClusterWaitsForCreatingImport(t *testing.T) {
 			config := fmt.Sprintf("resource %q \"test\" {\n  id           = %q\n  cluster_type = %q\n"+
 				"  display_name = %q\n  %s\n  timeouts {\n    create = \"2m\"\n    update = \"1s\"\n  }\n}\n",
 				clusterType, tc.name, clusterTypeRef+tc.ref, createsSlowly, tc.lines)
-			config = string(hclwrite.Format([]byte(config)))
+			config = formatHCL(config)
 			if tc.defaults != "" {
 				config += withDefaultTags(tc.defaults)
 			}
@@ -343,6 +402,7 @@ func TestAccLifecycle_ClusterWaitsForCreatingImport(t *testing.T) {
 //     built
 //  3. `terraform destroy` runs without an untaint and leaves state empty
 func TestAccLifecycle_DestroyRunsPastACreateThePlatformFailed(t *testing.T) {
+	t.Parallel()
 	fakeOnly(t, countsServed)
 	if runtime.GOOS == "windows" {
 		skipTest(t, "the CLI sequence runs on unix")
@@ -354,9 +414,9 @@ func TestAccLifecycle_DestroyRunsPastACreateThePlatformFailed(t *testing.T) {
 		{instanceGroupType, "acc-failed-group", "/v1/regions/" + accRegion + "/projects/" + accProject + "/compute/instance-groups"},
 	} {
 		t.Run(tc.typeName, func(t *testing.T) {
+			t.Parallel()
 			c := newCLIRun(t)
-			creates := &requestCounter{method: "POST", path: tc.path}
-			creates.start(t)()
+			checkCreates := checkSingleCreate(t, c, tc.path)
 
 			c.write(slowObject(tc.typeName, tc.name, createFails, `create = "5m"`))
 			out, ok := c.run("apply", "-auto-approve")
@@ -373,7 +433,7 @@ func TestAccLifecycle_DestroyRunsPastACreateThePlatformFailed(t *testing.T) {
 				t.Fatalf("the plan after the failed create was refused:\n%s", out)
 			}
 			mustSay(t, "the plan", out, taintedReplaced(t), "1 to add, 0 to change, 1 to destroy",
-				"failed: applying this plan replaces it if this state holds it", "run `terraform destroy` instead")
+				"as `failed`.", "Replacement can destroy the held object", "run `terraform destroy` instead")
 
 			out, ok = c.run("destroy", "-auto-approve")
 			if !ok {
@@ -383,9 +443,7 @@ func TestAccLifecycle_DestroyRunsPastACreateThePlatformFailed(t *testing.T) {
 			if listed, ok := c.run("state", "list"); !ok || strings.TrimSpace(listed) != "" {
 				t.Errorf("state isn't empty after the destroy:\n%s", listed)
 			}
-			if err := creates.once()(nil); err != nil {
-				t.Error(err)
-			}
+			checkCreates()
 		})
 	}
 }

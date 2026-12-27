@@ -59,11 +59,10 @@ func opsGroup(state string) map[string]tftypes.Value {
 }
 
 // deletingGroupBody is the body dev.4 answered for an instance group straight
-// after its DELETE (a capture not in this repo), less the uid, so the
-// read doesn't go on to list the group's VPC.
+// after its DELETE (a capture not in this repo), with a stable test UID.
 func deletingGroupBody(state string) map[string]any {
 	return map[string]any{
-		"id":          "pig",
+		"id": "pig", "uid": identityHeld,
 		"selfLink":    "/v1/regions/test/projects/test/compute/instance-groups/pig",
 		"clusterType": "/v1/regions/test/compute/cluster-types/r22-igt/versions/1",
 		"nodePools": []any{map[string]any{
@@ -83,21 +82,25 @@ func deletingGroupBody(state string) map[string]any {
 // refresh before `terraform destroy` both run.
 func refreshThenPlan(t *testing.T, body map[string]any, applied, configured map[string]tftypes.Value) (resource.ReadResponse, resource.ModifyPlanResponse) {
 	t.Helper()
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		if req.URL.Path == "/v1/regions/test/projects/test/networking/vpcs" {
+			writeJSON(w, map[string]any{"items": []any{}})
+			return
+		}
 		w.Header().Set("Content-Type", "application/json")
 		if err := json.NewEncoder(w).Encode(body); err != nil {
 			t.Errorf("write: %v", err)
 		}
 	}))
 	defer server.Close()
-	r := &instanceGroupResource{meta: testClusterMeta(t, server.URL, time.Minute)}
+	r := withMeta(&instanceGroupResource{}, testClusterMeta(t, server.URL, time.Minute))
 
 	raw, s := testValue(t, r, applied)
 	prior := tfsdk.State{Raw: raw, Schema: s.Schema}
 	req := resource.ReadRequest{State: prior}
 	read := resource.ReadResponse{State: prior}
-	freshPrivate(t, &req.Private, nil)
-	freshPrivate(t, &read.Private, nil)
+	setHeldUID(t, &req.Private, identityHeld)
+	read.Private = req.Private
 	r.Read(context.Background(), req, &read)
 	if read.Diagnostics.HasError() {
 		t.Fatalf("read: %v", read.Diagnostics)

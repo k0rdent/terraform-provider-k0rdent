@@ -48,6 +48,27 @@ func (r *clusterResource) explainFailure(ctx context.Context, target clusterTarg
 	return withRuntimeEvents{err: err, quoted: quoted}
 }
 
+// explainFailureWithin is explainFailure for a create, whose lookup stays
+// inside budget, its `timeouts.create` context. It keeps that context's
+// cancellation and its deadline when that comes first, still capped at a
+// minute, and it reads nothing once budget is done.
+func (r *clusterResource) explainFailureWithin(budget context.Context, target clusterTarget, id string, err error) error {
+	if budget.Err() != nil {
+		tflog.Debug(budget, "the create's time is spent or the run was interrupted, so the failure is reported without the runtime event log",
+			map[string]any{nameCluster: id})
+		return err
+	}
+	readCtx, cancel := context.WithTimeout(budget, time.Minute)
+	defer cancel()
+	quoted, readErr := r.runtimeEvents(readCtx, target, id)
+	if readErr != nil {
+		tflog.Debug(budget, "the runtime event log could not be read, so the failure is reported without it",
+			map[string]any{nameCluster: id, nameError: redactDiagnosticText(readErr.Error())})
+		return err
+	}
+	return withRuntimeEvents{err: err, quoted: quoted}
+}
+
 type runtimeEventScope struct{ Client cluster.RuntimeEventReader }
 
 func (m *Meta) runtimeEventScope() runtimeEventScope {
@@ -121,6 +142,8 @@ type eventFollower struct {
 	after  *string
 	last   *k0rdent.ClusterRuntimeEvent
 	off    bool
+	// budget, for a create, bounds the failure's event lookup.
+	budget context.Context
 }
 
 func (f *eventFollower) poll(ctx context.Context) {

@@ -2,6 +2,7 @@ package provider
 
 import (
 	"context"
+	"strings"
 
 	"github.com/hashicorp/terraform-plugin-framework-timeouts/resource/timeouts"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
@@ -37,6 +38,25 @@ func (s scopedResource[M, B]) IdentitySchema(_ context.Context, _ resource.Ident
 }
 
 func (s scopedResource[M, B]) ImportState(ctx context.Context, req resource.ImportStateRequest, resp *resource.ImportStateResponse) {
+	resp.Diagnostics.Append(importingKey.set(ctx, resp.Private, true)...)
 	o := s.kind()
 	importScoped(ctx, o.meta, importForm{ResourceName(o.states.resource), "id", o.parent, o.example}, req, resp)
+	if o.objectReceipt == nil || o.meta == nil || resp.Diagnostics.HasError() {
+		return
+	}
+	var state M
+	resp.Diagnostics.Append(resp.State.Get(ctx, &state)...)
+	at := state.scoped()
+	if resp.Diagnostics.HasError() || !strings.HasPrefix(at.id, generatedIDPrefix) {
+		return
+	}
+	target, ok := resolveScope(o.meta, at.region, at.project, &resp.Diagnostics)
+	if !ok {
+		return
+	}
+	current, diags := readObject(ctx, o.states.name, o.reader(target, state))
+	resp.Diagnostics.Append(diags...)
+	if current != nil {
+		recordOwnershipReceipt(ctx, resp.Private, o.objectReceipt(*current), &resp.Diagnostics)
+	}
 }

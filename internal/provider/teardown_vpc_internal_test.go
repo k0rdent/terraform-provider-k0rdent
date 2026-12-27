@@ -4,9 +4,12 @@ import (
 	"context"
 	"fmt"
 	"maps"
+	"net/http"
+	"net/http/httptest"
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/hashicorp/terraform-plugin-framework/diag"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
@@ -113,11 +116,14 @@ func goneVPCWarnings(t *testing.T, diags diag.Diagnostics) []string {
 
 func TestWarnHeldVPCWrite(t *testing.T) {
 	t.Parallel()
+	server := httptest.NewServer(http.NotFoundHandler())
+	t.Cleanup(server.Close)
+	client := testClusterMeta(t, server.URL, time.Minute).Client
 	target := clusterTarget{region: "us-texas-1", project: "demo"}
-	meta := &Meta{}
+	meta := &Meta{Client: client}
 	vpcTeardownOf(meta).record(target, "vpc-gone", true)
 	vpcTeardownOf(meta).record(clusterTarget{region: "us-texas-1", project: "other"}, "vpc-elsewhere", true)
-	defaulted := &Meta{Region: target.region, Project: target.project}
+	defaulted := &Meta{Client: client, Region: target.region, Project: target.project}
 	vpcTeardownOf(defaulted).record(target, "vpc-gone", true)
 	peering := func(vpc, remote string) map[string]tftypes.Value {
 		return map[string]tftypes.Value{"region": str(target.region), "project": str(target.project),
@@ -131,28 +137,28 @@ func TestWarnHeldVPCWrite(t *testing.T) {
 		prior, planned map[string]tftypes.Value
 		want           []string
 	}{
-		{"a peering created under the gone VPC", &vpcPeeringResource{meta: meta},
+		{"a peering created under the gone VPC", withMeta(&vpcPeeringResource{}, meta),
 			nil, peering("vpc-gone", "vpc-live"), []string{"vpc"}},
-		{"a peering created toward it by id", &vpcPeeringResource{meta: meta},
+		{"a peering created toward it by id", withMeta(&vpcPeeringResource{}, meta),
 			nil, peering("vpc-live", "vpc-gone"), []string{"remote_vpc"}},
-		{"a peering created toward it by self_link", &vpcPeeringResource{meta: meta},
+		{"a peering created toward it by self_link", withMeta(&vpcPeeringResource{}, meta),
 			nil, peering("vpc-live", "/v1/regions/us-texas-1/projects/demo/networking/vpcs/vpc-gone"),
 			[]string{"remote_vpc"}},
-		{"a peering toward a gone VPC in another project", &vpcPeeringResource{meta: meta},
+		{"a peering toward a gone VPC in another project", withMeta(&vpcPeeringResource{}, meta),
 			nil, peering("vpc-live", "/v1/regions/us-texas-1/projects/other/networking/vpcs/vpc-elsewhere"),
 			[]string{"remote_vpc"}},
-		{"a binding created on it", &vpcSecurityGroupsResource{meta: meta}, nil, binding, []string{"vpc"}},
-		{"a peering created on it whose scope the provider fills in", &vpcPeeringResource{meta: defaulted},
+		{"a binding created on it", withMeta(&vpcSecurityGroupsResource{}, meta), nil, binding, []string{"vpc"}},
+		{"a peering created on it whose scope the provider fills in", withMeta(&vpcPeeringResource{}, defaulted),
 			nil, unscoped(peering("vpc-live", "vpc-gone")), []string{"remote_vpc"}},
-		{"a peering on live VPCs", &vpcPeeringResource{meta: meta}, nil, peering("vpc-live", "vpc-other"), nil},
-		{"the same id in another project", &vpcPeeringResource{meta: meta},
+		{"a peering on live VPCs", withMeta(&vpcPeeringResource{}, meta), nil, peering("vpc-live", "vpc-other"), nil},
+		{"the same id in another project", withMeta(&vpcPeeringResource{}, meta),
 			nil, peering("vpc-live", "/v1/regions/us-texas-1/projects/other/networking/vpcs/vpc-gone"), nil},
-		{"an unchanged peering", &vpcPeeringResource{meta: meta},
+		{"an unchanged peering", withMeta(&vpcPeeringResource{}, meta),
 			peering("vpc-gone", "vpc-live"), peering("vpc-gone", "vpc-live"), nil},
-		{"an unchanged peering whose scope the provider fills in", &vpcPeeringResource{meta: defaulted},
+		{"an unchanged peering whose scope the provider fills in", withMeta(&vpcPeeringResource{}, defaulted),
 			peering("vpc-live", "vpc-gone"), unscoped(peering("vpc-live", "vpc-gone")), nil},
-		{"a destroy", &vpcPeeringResource{meta: meta}, peering("vpc-gone", "vpc-live"), nil, nil},
-		{"a run that saw no teardown", &vpcPeeringResource{meta: &Meta{}}, nil, peering("vpc-gone", "vpc-live"), nil},
+		{"a destroy", withMeta(&vpcPeeringResource{}, meta), peering("vpc-gone", "vpc-live"), nil, nil},
+		{"a run that saw no teardown", withMeta(&vpcPeeringResource{}, &Meta{Client: client}), nil, peering("vpc-gone", "vpc-live"), nil},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -238,8 +244,10 @@ type missingVPCErrorCase struct {
 func checkMissingVPCError(t *testing.T, target clusterTarget, tc missingVPCErrorCase) {
 	t.Helper()
 	var diags diag.Diagnostics
-	handled := addMissingVPCError(&diags, "create the VPC peering", target,
-		answer(tc.status, "", tc.body), []byte(tc.body), "vpc-gone", tc.remote)
+	const what = "create the VPC peering"
+	refusal := apiErrorOf(answer(tc.status, "", tc.body), []byte(tc.body))
+	handled := localVPC.addMissingVPCError(&diags, what, target, refusal, "vpc-gone") ||
+		remoteVPC.addMissingVPCError(&diags, what, target, refusal, tc.remote)
 	if handled == tc.wantUnhandled {
 		t.Fatalf("handled = %v, diagnostics %v", handled, diags)
 	}

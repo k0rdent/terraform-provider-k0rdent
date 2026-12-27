@@ -9,10 +9,9 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/schema/validator"
 
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent"
+	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent/cluster"
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent/filestore"
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent/instancegroup"
-	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent/network"
-	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent/securitygroup"
 )
 
 func listSpecs() []listSpec {
@@ -29,9 +28,6 @@ func listSpecs() []listSpec {
 		webhookSubscriptionListSpec(),
 	}
 }
-
-const goingAwayNote = "An object being deleted is left out: adopting it plans against something " +
-	"about to be gone."
 
 func clusterListSpec() listSpec {
 	return listSpec{
@@ -63,18 +59,15 @@ func clusterListSpec() listSpec {
 			if !ok {
 				return nil
 			}
-			wantedID, scoped := known(config.str("id", diags))
-			token, provenance := known(config.str("create_token", diags))
-			var out []listedObject
-			for _, c := range rows {
-				candidateToken := createTokenOf(presentMap(c.Tags))
-				if c.Id == "" || goingAway(stateString(c.State)) || (scoped && c.Id != wantedID) ||
-					(provenance && (token == "" || candidateToken == "" || candidateToken != token)) {
-					continue
-				}
-				out = append(out, listedObject{scopedIdentity(target, "id", c.Id), displayName(c.DisplayName, c.Id)})
-			}
-			return out
+			var filter clusterListFilter
+			filter.wantedID, filter.scoped = known(config.str("id", diags))
+			filter.token, filter.provenance = known(config.str("create_token", diags))
+			return appendVisibleRows(nil, rows, func(c cluster.Observation) listRow {
+				return listRow{id: c.Id, display: c.DisplayName, state: stateString(c.State),
+					excluded: filter.excludes(c.Id, createTokenOf(presentMap(c.Tags)))}
+			}, func(id string) map[string]string {
+				return scopedIdentity(target, "id", id)
+			})
 		},
 	}
 }
@@ -91,239 +84,6 @@ func instanceGroupListSpec() listSpec {
 	}
 }
 
-type listScopedFetch[T any] func(context.Context, *Meta, clusterTarget, *diag.Diagnostics) ([]T, bool)
-
-func listScopedRows[T any](rows listScopedFetch[T], project func(T) listRow) func(context.Context, *Meta, listConfig, *diag.Diagnostics) []listedObject {
-	return listScopedCatalog(rows, false, func(row T, _ bool, _ *diag.Diagnostics) listRow {
-		return project(row)
-	})
-}
-
-func listScopedOwnedRows[T any](rows listScopedFetch[T], project func(T, bool, *diag.Diagnostics) listRow) func(context.Context, *Meta, listConfig, *diag.Diagnostics) []listedObject {
-	return listScopedCatalog(rows, true, project)
-}
-
-func listScopedCatalog[T any](rows listScopedFetch[T], ownershipFilter bool,
-	project func(T, bool, *diag.Diagnostics) listRow) func(context.Context, *Meta, listConfig, *diag.Diagnostics) []listedObject {
-	return func(ctx context.Context, meta *Meta, config listConfig, diags *diag.Diagnostics) []listedObject {
-		target, ok := listScope(meta, config, diags)
-		owned := false
-		if ownershipFilter {
-			owned = config.flag(nameIncludePlatformOwned, diags)
-		}
-		if !ok || diags.HasError() {
-			return nil
-		}
-		found, ok := rows(ctx, meta, target, diags)
-		if !ok {
-			return nil
-		}
-		return appendVisibleRows(nil, found, func(row T) listRow {
-			return project(row, owned, diags)
-		}, func(id string) map[string]string {
-			return scopedIdentity(target, "id", id)
-		})
-	}
-}
-
-func networkListSpec() listSpec {
-	return listSpec{
-		suffix:      networkResourceSuffix,
-		newResource: newNetworkResource,
-		description: "Every network in a project that a tenant made. " + goingAwayNote,
-		attributes: scopedAttributes(map[string]listschema.Attribute{
-			nameIncludePlatformOwned: listPlatformOwnedAttribute("networks", nameClusterID),
-		}),
-		find: listScopedOwnedRows(listNetworks, func(view catalogNetwork, owned bool, diags *diag.Diagnostics) listRow {
-			if view.Err != nil {
-				diags.AddWarning("A network in this project was left out", redactDiagnosticText(networkCatalogError(view.Err).Error()))
-				return listRow{}
-			}
-			return listRow{id: view.ID, display: view.DisplayName, state: view.State,
-				excluded: view.ClusterID != nil && !owned}
-		}),
-	}
-}
-
-func subnetListSpec() listSpec {
-	return listSpec{
-		suffix:      subnetResourceSuffix,
-		newResource: newSubnetResource,
-		description: "Every subnet a tenant made, on one network or on every network in a project. " +
-			goingAwayNote,
-		attributes: scopedAttributes(map[string]listschema.Attribute{
-			nameNetwork: listschema.StringAttribute{
-				Optional:            true,
-				MarkdownDescription: "Network to search. Left out, every network in the project is searched.",
-				Validators:          idValidators(),
-			},
-			nameIncludePlatformOwned: listPlatformOwnedAttribute("subnets", nameClusterID),
-		}),
-		find: func(ctx context.Context, meta *Meta, config listConfig, diags *diag.Diagnostics) []listedObject {
-			target, scoped := listScope(meta, config, diags)
-			owned := config.flag(nameIncludePlatformOwned, diags)
-			networkID, named := known(config.str(nameNetwork, diags))
-			if !scoped || diags.HasError() {
-				return nil
-			}
-			return listChildren(listParent{target: target, name: networkID, named: named, key: nameNetwork, noun: nameNetwork}, diags,
-				func() ([]string, bool) { return subnetNetworkIDs(ctx, meta, target, diags) },
-				func(parent string, d *diag.Diagnostics) ([]network.Subnet, bool) {
-					return listSubnets(ctx, meta, target, parent, d)
-				},
-				func(s network.Subnet) listRow {
-					return listRow{id: deref(s.Id), display: s.DisplayName, state: stateString(s.State),
-						excluded: s.ClusterId != nil && !owned}
-				})
-		},
-	}
-}
-
-func subnetNetworkIDs(ctx context.Context, meta *Meta, target clusterTarget, diags *diag.Diagnostics) ([]string, bool) {
-	rows, ok := listNetworks(ctx, meta, target, diags)
-	if !ok {
-		return nil, false
-	}
-	var ids []string
-	for _, view := range rows {
-		if view.Err == nil && view.ID != "" && !goingAway(view.State) {
-			ids = append(ids, view.ID)
-		}
-	}
-	return ids, true
-}
-
-type listParent struct {
-	target          clusterTarget
-	name, key, noun string
-	named           bool
-}
-
-type listRow struct {
-	id, state string
-	display   *string
-	excluded  bool
-}
-
-func (r listRow) visible() bool {
-	return r.id != "" && !goingAway(r.state) && !r.excluded
-}
-
-func appendVisibleRows[T any](out []listedObject, rows []T, project func(T) listRow, identity func(string) map[string]string) []listedObject {
-	for _, item := range rows {
-		row := project(item)
-		if row.visible() {
-			out = append(out, listedObject{identity(row.id), displayName(row.display, row.id)})
-		}
-	}
-	return out
-}
-
-func listChildren[T any](parent listParent, diags *diag.Diagnostics,
-	discover func() ([]string, bool), children func(string, *diag.Diagnostics) ([]T, bool),
-	row func(T) listRow) []listedObject {
-	parents := []string{parent.name}
-	if !parent.named {
-		var ok bool
-		parents, ok = discover()
-		if !ok {
-			return nil
-		}
-	}
-	var out []listedObject
-	found := underEach(parents, parent.noun, !parent.named, diags, func(id string, d *diag.Diagnostics) bool {
-		children, ok := children(id, d)
-		out = appendVisibleRows(out, children, row, func(child string) map[string]string {
-			return scopedIdentity(parent.target, "id", child, parent.key, id)
-		})
-		return ok
-	})
-	if !found {
-		return nil
-	}
-	return out
-}
-
-func securityGroupListSpec() listSpec {
-	return listSpec{
-		suffix:      securityGroupResourceSuffix,
-		newResource: newSecurityGroupResource,
-		description: "Every security group in a project that a tenant made. " + goingAwayNote,
-		attributes: scopedAttributes(map[string]listschema.Attribute{
-			nameIncludePlatformOwned: listPlatformOwnedAttribute("security groups, each VPC's default,", nameOwnerKind),
-		}),
-		find: listScopedOwnedRows(listSecurityGroupsForAdoption, func(g securitygroup.Group, owned bool, _ *diag.Diagnostics) listRow {
-			return listRow{id: g.Id, display: g.DisplayName, state: stateString(g.State),
-				excluded: !g.IsTenantOwned() && !owned}
-		}),
-	}
-}
-
-func listSecurityGroupsForAdoption(ctx context.Context, meta *Meta, target clusterTarget, diags *diag.Diagnostics) ([]securitygroup.Group, bool) {
-	return listSecurityGroups(ctx, meta, target, k0rdent.ListSecurityGroupsParams{}, diags)
-}
-
-func peeringVPCIDs(ctx context.Context, meta *Meta, target clusterTarget, diags *diag.Diagnostics) ([]string, bool) {
-	ids, stable, err := vpcCatalog(meta, target).BindingIDs(ctx, vpcCatalogLimits())
-	return reportOffsetCatalog(diags, "VPCs", ids, stable, err)
-}
-
-func vpcPeeringListSpec() listSpec {
-	return listSpec{
-		suffix:      vpcPeeringResourceSuffix,
-		newResource: vpcPeeringResourceWith(nil),
-		description: "Every peering on one VPC, or on every VPC in a project. " + goingAwayNote,
-		attributes: scopedAttributes(map[string]listschema.Attribute{
-			"vpc": listschema.StringAttribute{
-				Optional:            true,
-				MarkdownDescription: "VPC to search. Left out, every VPC in the project is searched.",
-				Validators:          idValidators(),
-			},
-		}),
-		find: func(ctx context.Context, meta *Meta, config listConfig, diags *diag.Diagnostics) []listedObject {
-			target, scoped := listScope(meta, config, diags)
-			vpc, named := known(config.str("vpc", diags))
-			if !scoped || diags.HasError() {
-				return nil
-			}
-			return listChildren(listParent{target: target, name: vpc, named: named, key: "vpc", noun: "VPC"}, diags,
-				func() ([]string, bool) { return peeringVPCIDs(ctx, meta, target, diags) },
-				func(parent string, d *diag.Diagnostics) ([]k0rdent.VPCPeering, bool) {
-					return listVPCPeerings(ctx, meta, target, parent, d)
-				},
-				func(p k0rdent.VPCPeering) listRow {
-					return listRow{id: deref(p.Id), display: p.DisplayName, state: stateString(p.State)}
-				})
-		},
-	}
-}
-
-func vpcSecurityGroupsListSpec() listSpec {
-	return listSpec{
-		suffix:      vpcSecurityGroupsResourceSuffix,
-		newResource: newVPCSecurityGroupsResource,
-		description: "The security group binding of every VPC in a project. Every VPC has one, so this " +
-			"finds one per VPC. On a `nico` VPC it holds the VPC's default group until something " +
-			"else is bound, and on any other backend it's empty. " + goingAwayNote,
-		attributes: scopedAttributes(nil),
-		find: func(ctx context.Context, meta *Meta, config listConfig, diags *diag.Diagnostics) []listedObject {
-			target, ok := listScope(meta, config, diags)
-			if !ok {
-				return nil
-			}
-			rows, ok := listVPCBindings(ctx, meta, target, diags)
-			if !ok {
-				return nil
-			}
-			out := make([]listedObject, 0, len(rows))
-			for _, v := range rows {
-				out = append(out, listedObject{scopedIdentity(target, "vpc", v.VPC), displayName(v.DisplayName, v.VPC)})
-			}
-			return out
-		},
-	}
-}
-
 func fileStoreListSpec() listSpec {
 	return listSpec{
 		suffix:      fileStoreResourceSuffix,
@@ -336,15 +96,6 @@ func fileStoreListSpec() listSpec {
 	}
 }
 
-func listOrganizationAttribute(required bool, what string) listschema.StringAttribute {
-	return listschema.StringAttribute{
-		Required:            required,
-		Optional:            !required,
-		MarkdownDescription: "Organization to search. " + what,
-		Validators:          idValidators(),
-	}
-}
-
 func projectListSpec() listSpec {
 	return listSpec{
 		suffix:      projectResourceSuffix,
@@ -352,8 +103,11 @@ func projectListSpec() listSpec {
 		description: "Every project the provider's credential can see, in one organization or in all " +
 			"of them. " + goingAwayNote,
 		attributes: map[string]listschema.Attribute{
-			nameOrganizationID: listOrganizationAttribute(false,
-				"Left out, every organization the credential can see is searched."),
+			nameOrganizationID: listschema.StringAttribute{
+				Optional:            true,
+				MarkdownDescription: "Organization to search. Left out, every organization the credential can see is searched.",
+				Validators:          idValidators(),
+			},
 		},
 		find: func(ctx context.Context, meta *Meta, config listConfig, diags *diag.Diagnostics) []listedObject {
 			var params k0rdent.ListProjectsParams
@@ -385,9 +139,9 @@ func webhookSubscriptionListSpec() listSpec {
 	return listSpec{
 		suffix:      webhookSubscriptionResourceSuffix,
 		newResource: newWebhookSubscriptionResource,
-		description: "Every webhook subscription the provider's credential can see. Each is shown by its id, never " +
-			"its URL, since a receiver's URL can carry a token: `url` is in the object `include_resource` " +
-			"returns, and in state once adopted, as it always was. An imported subscription has no signing " +
+		description: "Every webhook subscription the provider's credential can see. The list shows each subscription by ID " +
+			"and omits its URL because the URL can carry a token. As before, the `url` remains in the object `include_resource` " +
+			"returns and in state after adoption. An imported subscription has no signing " +
 			"secret in state. The platform returns the secret only when it's set. See the import guide for " +
 			"what a plan does when you set one.",
 		attributes: map[string]listschema.Attribute{},
@@ -414,4 +168,23 @@ func listResources() []func() list.ListResource {
 		out = append(out, func() list.ListResource { return &listResource{spec: spec} })
 	}
 	return out
+}
+
+// clusterListFilter narrows the cluster list to the configured id and create
+// token. scoped and provenance say whether each was configured.
+type clusterListFilter struct {
+	wantedID, token    string
+	scoped, provenance bool
+}
+
+// excludes reports a row with a different id than the configured one, or
+// whose create token doesn't prove it is the configured create.
+func (f clusterListFilter) excludes(id, candidateToken string) bool {
+	return (f.scoped && id != f.wantedID) || (f.provenance && unprovenToken(f.token, candidateToken))
+}
+
+// unprovenToken reports a candidate whose create token doesn't prove it is
+// the wanted cluster: either token is missing, or the two differ.
+func unprovenToken(want, candidate string) bool {
+	return want == "" || candidate == "" || candidate != want
 }

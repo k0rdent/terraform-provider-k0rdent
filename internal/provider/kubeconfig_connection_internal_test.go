@@ -3,6 +3,7 @@ package provider
 import (
 	"context"
 	"encoding/base64"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -15,12 +16,19 @@ import (
 )
 
 const (
-	testCAPEM   = "-----BEGIN CERTIFICATE-----\nNOT-A-REAL-CA\n-----END CERTIFICATE-----\n"
+	testCAPEM   = testClusterCAPEM
 	testCertPEM = "-----BEGIN CERTIFICATE-----\nNOT-A-REAL-CERT\n-----END CERTIFICATE-----\n"
 	testKeyPEM  = "-----BEGIN PRIVATE KEY-----\nNOT-A-REAL-KEY\n-----END PRIVATE KEY-----\n"
 )
 
 func b64(s string) string { return base64.StdEncoding.EncodeToString([]byte(s)) }
+
+func TestOpenRelayParameterLimit(t *testing.T) {
+	var resource clusterKubeconfigEphemeral
+	if n := reflect.TypeOf(resource.openRelay).NumIn(); n > 7 {
+		t.Errorf("openRelay has %d parameters, want at most 7", n)
+	}
+}
 
 // twoContexts is a kubeconfig with two clusters and two users, listed so that
 // the one current-context names is second. Taking the first entry of each
@@ -233,7 +241,6 @@ users:
 			if len(warnings) != 1 || !strings.Contains(warnings[0], tc.says) {
 				t.Errorf("warnings %q, want one saying %q", warnings, tc.says)
 			}
-			// The warning says what to do instead, not only what's wrong.
 			if !strings.Contains(warnings[0], "`raw`") {
 				t.Errorf("warning doesn't point at raw: %q", warnings[0])
 			}

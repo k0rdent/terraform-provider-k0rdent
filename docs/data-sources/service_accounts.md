@@ -3,20 +3,23 @@
 page_title: "k0rdent_service_accounts Data Source - k0rdent"
 subcategory: ""
 description: |-
-  Every service account in an organization, or at one scope in it.
+  Service accounts at organization and project scopes, or at one explicitly selected scope.
+  By default, the organization's own accounts and those of every discovered project are searched. Folder accounts require an explicit folder ID through scope = "folder" and scope_id.
   Use it to see which accounts exist, what roles each holds, and whether it's still active. The provider can read service accounts. It uses client_credentials, and the platform refuses that login for creating an account or credential.
 ---
 
 # k0rdent_service_accounts (Data Source)
 
-Every service account in an organization, or at one scope in it.
+Service accounts at organization and project scopes, or at one explicitly selected scope.
+
+By default, the organization's own accounts and those of every discovered project are searched. Folder accounts require an explicit folder ID through `scope = "folder"` and `scope_id`.
 
 Use it to see which accounts exist, what roles each holds, and whether it's still `active`. The provider can read service accounts. It uses `client_credentials`, and the platform refuses that login for creating an account or credential.
 
 ## Example Usage
 
 ```terraform
-# Every service account in an organization, and the roles each holds.
+# Service accounts in an organization and its projects, and the roles each holds.
 
 data "k0rdent_service_accounts" "all" {
   organization_id = "org-ml-platform"

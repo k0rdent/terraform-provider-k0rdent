@@ -17,7 +17,7 @@ var (
 	_ datasource.DataSourceWithConfigure = (*clusterCandidatesDataSource)(nil)
 )
 
-type clusterCandidatesDataSource struct{ meta *Meta }
+type clusterCandidatesDataSource struct{ dataSourceBase }
 
 type clusterCandidatesDataSourceModel struct {
 	ID       types.String                `tfsdk:"id"`
@@ -28,17 +28,16 @@ type clusterCandidatesDataSourceModel struct {
 }
 
 type clusterCandidateDataModel struct {
-	ID      types.String `tfsdk:"id"`
-	UID     types.String `tfsdk:"uid"`
-	State   types.String `tfsdk:"state"`
-	Region  types.String `tfsdk:"region"`
-	Project types.String `tfsdk:"project"`
+	ID                   types.String `tfsdk:"id"`
+	UID                  types.String `tfsdk:"uid"`
+	State                types.String `tfsdk:"state"`
+	Region               types.String `tfsdk:"region"`
+	Project              types.String `tfsdk:"project"`
+	ClusterCACertificate types.String `tfsdk:"cluster_ca_certificate"`
 }
 
-func newClusterCandidatesDataSource() datasource.DataSource { return &clusterCandidatesDataSource{} }
-
-func (d *clusterCandidatesDataSource) Metadata(_ context.Context, _ datasource.MetadataRequest, resp *datasource.MetadataResponse) {
-	resp.TypeName = ResourceName(clusterDataSourceSuffix + "s")
+func newClusterCandidatesDataSource() datasource.DataSource {
+	return &clusterCandidatesDataSource{dataSourceBase: dataSourceBase{suffix: clusterDataSourceSuffix + "s"}}
 }
 
 func (d *clusterCandidatesDataSource) Schema(_ context.Context, _ datasource.SchemaRequest, resp *datasource.SchemaResponse) {
@@ -48,11 +47,7 @@ func (d *clusterCandidatesDataSource) Schema(_ context.Context, _ datasource.Sch
 			"`for_each` blocks skip adoption when the cluster doesn't exist. Provenance stays on the managed resource's " +
 			"write-only `create_token`, so this read never receives or stores that token.",
 		Attributes: map[string]schema.Attribute{
-			"id": schema.StringAttribute{
-				Required:            true,
-				MarkdownDescription: "The cluster's exact id.",
-				Validators:          []validator.String{urlSafeIdentifier},
-			},
+			"id": requiredDataSourceID("The cluster's exact id."),
 			nameState: schema.StringAttribute{
 				Optional: true,
 				MarkdownDescription: "Return the cluster only when its `state` is this value. Filtered in the " +
@@ -61,41 +56,22 @@ func (d *clusterCandidatesDataSource) Schema(_ context.Context, _ datasource.Sch
 			},
 			nameRegion:  dataSourceRegionAttribute(),
 			nameProject: dataSourceProjectAttribute(),
-			"clusters": schema.ListNestedAttribute{
-				Computed:            true,
-				MarkdownDescription: "The matching cluster, or an empty list when nothing exists under this id.",
-				NestedObject: schema.NestedAttributeObject{
-					Attributes: map[string]schema.Attribute{
-						"id": schema.StringAttribute{
-							Computed:            true,
-							MarkdownDescription: "The cluster's exact id.",
-						},
-						"uid":     uidDataSourceAttribute(nameCluster),
-						nameState: readStateAttribute(),
-						nameRegion: schema.StringAttribute{
-							Computed:            true,
-							MarkdownDescription: "The region the cluster was read in.",
-						},
-						nameProject: schema.StringAttribute{
-							Computed:            true,
-							MarkdownDescription: "The project the cluster was read in.",
-						},
-					},
-				},
-			},
+			"clusters": computedObjectList("The matching cluster, or an empty list when nothing exists under this id.", map[string]schema.Attribute{
+				"id":                     computedString("The cluster's exact id."),
+				"uid":                    uidDataSourceAttribute(nameCluster),
+				nameState:                readStateAttribute(),
+				nameClusterCACertificate: computedString(clusterCACertificateDescription()),
+				nameRegion:               computedString("The region the cluster was read in."),
+				nameProject:              computedString("The project the cluster was read in."),
+			}),
 		},
 	}
-	documentDataSourceSchema(&resp.Schema)
-}
-
-func (d *clusterCandidatesDataSource) Configure(_ context.Context, req datasource.ConfigureRequest, resp *datasource.ConfigureResponse) {
-	d.meta = configureMeta(req.ProviderData, &resp.Diagnostics)
+	documentDataSourceSchema(&resp.Schema, &resp.Diagnostics)
 }
 
 func (d *clusterCandidatesDataSource) Read(ctx context.Context, req datasource.ReadRequest, resp *datasource.ReadResponse) {
 	var data clusterCandidatesDataSourceModel
-	resp.Diagnostics.Append(req.Config.Get(ctx, &data)...)
-	if resp.Diagnostics.HasError() {
+	if !getDataSourceConfig(ctx, req.Config, &data, &resp.Diagnostics) {
 		return
 	}
 	target, ok := resolveScope(d.meta, data.Region, data.Project, &resp.Diagnostics)
@@ -111,10 +87,16 @@ func (d *clusterCandidatesDataSource) Read(ctx context.Context, req datasource.R
 	if a.cluster != nil {
 		state := stateString(a.cluster.State)
 		if !goingAway(state) && (data.State.IsNull() || data.State.ValueString() == state) {
+			ca, caErr := clusterCACertificateOf(a.cluster.ControlPlane)
+			if caErr != nil {
+				resp.Diagnostics.AddError("Invalid cluster CA certificate", caErr.Error())
+			}
 			data.Clusters = append(data.Clusters, clusterCandidateDataModel{
 				ID: types.StringValue(data.ID.ValueString()), UID: uidValue(a.cluster.Uid),
-				State:  types.StringValue(state),
-				Region: types.StringValue(target.region), Project: types.StringValue(target.project),
+				State:                types.StringValue(state),
+				Region:               types.StringValue(target.region),
+				Project:              types.StringValue(target.project),
+				ClusterCACertificate: ca,
 			})
 		}
 	}

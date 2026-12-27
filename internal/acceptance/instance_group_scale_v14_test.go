@@ -59,7 +59,7 @@ func TestAccInstanceGroup_TheFakesV14MarkerChangesTheRefusalsShape(t *testing.T)
 			if code, out := sendFake(t, http.MethodPost, path[:strings.LastIndex(path, "/")], create); code != http.StatusCreated {
 				t.Fatalf("create: %d %s", code, out)
 			}
-			t.Cleanup(func() { sendFake(t, http.MethodDelete, path, "") })
+			t.Cleanup(func() { deleteFakeFixture(t, path) })
 			// Still creating, so the scale is refused for the operation in flight.
 			code, out := sendFake(t, http.MethodPost, path+"/scale", `{"nodePools":[{"nodePool":"`+accWorkerPool+`","size":2}]}`)
 			var refusal struct {

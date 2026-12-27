@@ -128,7 +128,11 @@ func tracePartialChange(tr *lifecycleTrace) {
 }
 
 func lifecycleOtherType(config string) string {
-	return strings.Replace(config, clusterTypeRef, "/v1/regions/us-texas-1/compute/cluster-types/cpu-general", 1)
+	config = strings.Replace(config, clusterTypeRef, "/v1/regions/us-texas-1/compute/cluster-types/cpu-general", 1)
+	// Keep this fixture focused on the replacement guard. Use the pool
+	// declared by cpu-general so the opted-in replacement can plan.
+	config = strings.Replace(config, "    \"control-plane\" = { node_count = 1 }\n", "", 1)
+	return strings.Replace(config, `"`+accWorkerPool+`"   =`, "workers =", 1)
 }
 
 func traceGuardTypeChange(tr *lifecycleTrace) {
@@ -186,4 +190,36 @@ resource "terraform_data" "pending" { input = true }
 	tr.expect(1, "plan", "-out=tainted.tfplan")
 	tr.expect(0, "untaint", clusterType+".test")
 	tr.expect(0, "destroy", "-auto-approve")
+}
+
+// Rewrite only a successful GET. The POST and the preflight 404s go through
+// unchanged, so teardown cannot be mistaken for a wait before submission.
+func observeLifecycle(tr *lifecycleTrace, name, state string) {
+	tr.setEdit(func(resp *http.Response) error {
+		return editClusterRead(resp, clusterAPIPath(name), func(row map[string]any) int {
+			row["state"] = state
+			return http.StatusOK
+		})
+	})
+}
+
+func traceAcceptedDeleting(tr *lifecycleTrace) {
+	name := "lc-" + tr.name
+	tr.t.Cleanup(func() { cancelAndRemoveFromFake(tr.t, name) })
+	tr.config("slow, keep, create 2s", timeoutConfig(name, "2s", true))
+	observeLifecycle(tr, name, "deleting")
+	tr.expect(1, "apply", "-auto-approve")
+}
+
+func traceUpdatingResume(tr *lifecycleTrace) {
+	name := "lc-" + tr.name
+	tr.t.Cleanup(func() { cancelAndRemoveFromFake(tr.t, name) })
+	tr.config("slow, keep, create 2s", timeoutConfig(name, "2s", true))
+	tr.expect(1, "apply", "-auto-approve")
+	observeLifecycle(tr, name, "updating")
+	tr.expect(0, "plan", "-out=wait.tfplan")
+	tr.setEdit(nil)
+	awaitFakeState(tr.t, clusterAPIPath(name), "active")
+	tr.expect(0, "apply", "wait.tfplan")
+	tr.expect(0, "plan", "-detailed-exitcode")
 }

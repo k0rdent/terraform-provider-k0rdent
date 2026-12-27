@@ -9,12 +9,62 @@ import (
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent/cluster"
 )
 
+// waitForCreatedCluster waits for this create's cluster from start.
+func (r *clusterResource) waitForCreatedCluster(ctx context.Context, start clusterWaitStart, h heldCluster, observed *clusterCreateObservation) error {
+	read := observed.read(h)
+	if observed.createdHere && observed.sentCreate && !observed.lostReply && h.uid != "" {
+		read = afterAcceptedWrite(r.meta.Wait, read)
+	}
+	_, err := r.settleCluster(ctx, h, clusterSettlement{"the cluster to finish creating", read, clusterReadStates}, start)
+	return err
+}
+
 func (r *clusterResource) waitForCluster(ctx context.Context, h heldCluster, what string, read stateRead[cluster.Observation]) error {
-	events := &eventFollower{r: r, target: h.target, id: h.id}
+	return r.pollCluster(ctx, h, what, read, clusterReadStates)
+}
+
+func (r *clusterResource) pollCluster(ctx context.Context, h heldCluster, what string, read stateRead[cluster.Observation], states stateKind[cluster.Observation]) error {
+	_, err := r.observeClusterSettlement(ctx, h, what, read, states)
+	return err
+}
+
+func (r *clusterResource) observeClusterSettlement(ctx context.Context, h heldCluster, what string, read stateRead[cluster.Observation], states stateKind[cluster.Observation]) (*cluster.Observation, error) {
+	return r.settleCluster(ctx, h, clusterSettlement{what, read, states}, clusterWaitStart{})
+}
+
+// clusterWaitStart is what a create's wait starts from. answered is the last
+// verified answer before it, the create's own response or the read that
+// proved its UID, whose failure a wait stopped before its first read still
+// reports. budget is the create's own `timeouts.create` context. It bounds
+// the failure's event lookup, which then never runs past that timeout, nor
+// after an interrupt. reserved marks a wait that ends before budget does,
+// at the reserve keptFillReserve holds back.
+type clusterWaitStart struct {
+	answered *cluster.Observation
+	budget   context.Context
+	reserved bool
+}
+
+// waitStart is where this create's wait starts, inside budget, its
+// `timeouts.create` context. Under `keep` with a deadline, the wait ends at
+// keptFillReserve's reserve.
+func (o *clusterCreateObservation) waitStart(budget context.Context, keep bool) clusterWaitStart {
+	_, bounded := budget.Deadline()
+	return clusterWaitStart{answered: o.lifecycle, budget: budget, reserved: keep && bounded}
+}
+
+type clusterSettlement struct {
+	what   string
+	read   stateRead[cluster.Observation]
+	states stateKind[cluster.Observation]
+}
+
+func (r *clusterResource) settleCluster(ctx context.Context, h heldCluster, wait clusterSettlement, start clusterWaitStart) (*cluster.Observation, error) {
+	events := &eventFollower{r: r, target: h.target, id: h.id, budget: start.budget}
 	var failed bool
 	var execution, reason string
-	err := clusterReadStates.awaitSettled(ctx, r.meta.Wait, what, func(ctx context.Context) (*cluster.Observation, *http.Response, []byte, error) {
-		body, resp, raw, err := read(ctx)
+	observation, err := wait.states.awaitObservation(ctx, r.meta.Wait, wait.what, func(ctx context.Context) (*cluster.Observation, *http.Response, []byte, error) {
+		body, resp, raw, err := wait.read(ctx)
 		if body != nil {
 			failed = body.State != nil && *body.State == k0rdent.ClusterStateFailed
 			execution, reason = executionOf(body), reasonString(body.StateReason)
@@ -22,18 +72,27 @@ func (r *clusterResource) waitForCluster(ctx context.Context, h heldCluster, wha
 		events.poll(ctx)
 		return body, resp, raw, err
 	})
-	err = r.explainWait(ctx, h.target, h.id, err, failed, execution, events)
-	if failed && (refusedByPlatform(err) || failedWhenStopped(err)) {
-		return failedClusterWait{error: err, reason: reason}
+	if start.reserved {
+		err = withReserve(err)
 	}
-	return err
+	if a := start.answered; a != nil {
+		if shown := wait.states.failureIn(*a); shown.appliesTo(err) {
+			err, failed = shown.carriedInto(err), a.State != nil && *a.State == k0rdent.ClusterStateFailed
+			execution, reason = executionOf(a), reasonString(a.StateReason)
+		}
+	}
+	err = events.explainWait(ctx, err, failed, execution)
+	if failed && (refusedByPlatform(err) || failedWhenStopped(err)) {
+		return observation, failedClusterWait{error: err, reason: reason}
+	}
+	return observation, err
 }
 
 func (r *clusterResource) waitForDeleted(ctx context.Context, h heldCluster) error {
 	events := &eventFollower{r: r, target: h.target, id: h.id}
 	var failed bool
 	var execution string
-	err := clusterReadStates.awaitDeleted(ctx, r.meta.Wait, "the cluster to finish deleting", func(ctx context.Context) (*cluster.Observation, *http.Response, []byte, error) {
+	err := clusterReadStates.awaitDeleted(ctx, r.meta.Wait, "the cluster to finish deleting", afterAcceptedWrite(r.meta.Wait, func(ctx context.Context) (*cluster.Observation, *http.Response, []byte, error) {
 		a := h.get(ctx)
 		switch a.kind {
 		case clusterAnother:
@@ -46,18 +105,22 @@ func (r *clusterResource) waitForDeleted(ctx context.Context, h heldCluster) err
 		}
 		events.poll(ctx)
 		return a.cluster, a.response, a.raw, a.transport
-	})
-	return r.explainWait(ctx, h.target, h.id, err, failed, execution, events)
+	}))
+	return events.explainWait(ctx, err, failed, execution)
 }
 
-func (r *clusterResource) explainWait(ctx context.Context, target clusterTarget, id string, err error, failed bool, execution string, events *eventFollower) error {
+// explainWait adds what the followed cluster's events and failure say to the
+// error that ended a wait on it.
+func (f *eventFollower) explainWait(ctx context.Context, err error, failed bool, execution string) error {
 	switch {
 	case err == nil:
 		return nil
+	case failed && f.budget != nil:
+		err = f.r.explainFailureWithin(f.budget, f.target, f.id, err)
 	case failed:
-		err = r.explainFailure(ctx, target, id, err)
+		err = f.r.explainFailure(ctx, f.target, f.id, err)
 	case errors.Is(err, errWaitTimeout):
-		err = events.explainTimeout(err)
+		err = f.explainTimeout(err)
 	default:
 		return err
 	}

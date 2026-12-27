@@ -19,6 +19,7 @@ k0rdent_instance_group	ssh_access
 k0rdent_instance_group	state
 k0rdent_instance_group	uid
 k0rdent_kubernetes_cluster	api_endpoint
+k0rdent_kubernetes_cluster	cluster_ca_certificate
 k0rdent_kubernetes_cluster	cluster_type
 k0rdent_kubernetes_cluster	cluster_type_resolved
 k0rdent_kubernetes_cluster	display_name

@@ -35,3 +35,21 @@ data "k0rdent_instances" "trainers_running" {
   instance_group = k0rdent_instance_group.trainers.id
   state          = "running"
 }
+
+# Use the cluster UID to distinguish clusters that reused an ID.
+data "k0rdent_instances" "workers" {
+  cluster_uid = k0rdent_kubernetes_cluster.training.uid
+  node_pool   = "gpu-workers"
+  state       = "running"
+}
+
+output "worker_inventory" {
+  description = "Running hosts in the selected pool, keyed by instance ID."
+  value = {
+    for host in data.k0rdent_instances.workers.instances : host.id => {
+      server_slug   = host.server_slug
+      node_pool     = host.node_pool
+      node_pool_uid = host.node_pool_uid
+    }
+  }
+}

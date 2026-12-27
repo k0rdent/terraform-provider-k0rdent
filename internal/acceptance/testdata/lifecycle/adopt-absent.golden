@@ -8,8 +8,8 @@ requests:
   GET /v1/regions/global/projects?offset=0&limit=500&search=demo -> 200
   GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-adopt-absent -> 404
 output:
-  error [k0rdent_kubernetes_cluster.test] No cluster to adopt
-    | No cluster "lc-adopt-absent" exists in the configured region and project. Nothing was created or recorded. Use `k0rdent_kubernetes_clusters` for the resource's `for_each` so absence plans no instance. See the recovery guide.
+  error [k0rdent_kubernetes_cluster.test] Adopt-only cannot create or replace a cluster
+    | The platform returned 404 for cluster "lc-adopt-absent". Check the region, project and cluster ID. Follow the import guide to build a map keyed by cluster ID from `k0rdent_kubernetes_clusters`. Use that map for `for_each` in both the import and resource blocks. No create or delete was sent.
 state:
   (no state)
 

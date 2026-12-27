@@ -3,15 +3,15 @@
 page_title: "k0rdent_instance Data Source - k0rdent"
 subcategory: ""
 description: |-
-  One instance, a host an instance group holds, read by id.
-  A deleted instance is an error here, as the platform answers 410 for it. Its network_interfaces carry the mac_address or guid that narrows a k0rdent_file_store grant to one interface.
+  One host in a cluster or instance group, read by ID.
+  Read the host's returned hardware details in inventory. A deleted instance is an error here, as the platform answers 410 for it. Its network_interfaces carry the mac_address or guid that narrows a k0rdent_file_store grant to one interface.
 ---
 
 # k0rdent_instance (Data Source)
 
-One instance, a host an instance group holds, read by id.
+One host in a cluster or instance group, read by ID.
 
-A deleted instance is an error here, as the platform answers 410 for it. Its `network_interfaces` carry the `mac_address` or `guid` that narrows a `k0rdent_file_store` grant to one interface.
+Read the host's returned hardware details in `inventory`. A deleted instance is an error here, as the platform answers 410 for it. Its `network_interfaces` carry the `mac_address` or `guid` that narrows a `k0rdent_file_store` grant to one interface.
 
 ## Example Usage
 
@@ -42,18 +42,103 @@ output "infiniband_guids" {
 
 ### Read-Only
 
+- `cluster_uid` (String) UUID of the owning cluster. Null for an instance group host.
 - `created_at` (String) When the instance was created, as RFC 3339.
 - `health` (String) Host health as the infrastructure service observes it: `healthy`, `degraded`, `unhealthy` or `unknown`. Separate from `state`: a `running` host can be `unhealthy`.
 - `hostname` (String) The host's effective hostname right now. Usually `server_slug`.
-- `instance_group` (String) Id of the instance group that holds this host, the value a file store grant's `ref` takes.
+- `instance_group` (String) Id of the instance group that holds this host, the value a file store grant's `ref` takes. Null for a cluster host.
+- `inventory` (Attributes) Hardware reported by the host's latest inventory snapshot. Null when omitted by the API. An empty snapshot has all fields null. Individual fields are null when omitted. (see [below for nested schema](#nestedatt--inventory))
 - `last_power_action_error` (String) The reported reason the most recent machine power operation failed, when a failure is known. It can cover an action from `k0rdent_instance_power`, a direct operator action or an operator reset of the BMC. So a failure here can be one this configuration never asked for. Null when the outcome is unknown or the operation succeeded. The platform doesn't report success. Separate from `state`.
 - `network_interfaces` (Attributes List) The host's runtime network interfaces, as the infrastructure service reports them now. Empty until the host is provisioned. An Ethernet interface carries `mac_address` and an InfiniBand one carries `guid`, the two values a `k0rdent_file_store` grant's `consumers.network` takes to narrow it to one interface. (see [below for nested schema](#nestedatt--network_interfaces))
-- `node_pool` (String) The group's node pool this host was provisioned into.
+- `node_pool` (String) ID of the node pool in the owning cluster or instance group.
+- `node_pool_uid` (String) UUID of this owner's node pool. Null when the platform omits it. Pool names can repeat across owners.
 - `self_link` (String) Platform-defined reference to this instance.
 - `server_slug` (String) The host's registered name.
 - `state` (String) Lifecycle state, read from the host on every request: `not_provisioned`, `provisioning`, `running`, `deprovisioning`, `deleting`, `degraded` or `unknown`.
 - `state_message` (String) Why the instance is in `state`. Null while `running`.
 - `uid` (String) The same identity as `id`, in UUID form.
+
+<a id="nestedatt--inventory"></a>
+### Nested Schema for `inventory`
+
+Read-Only:
+
+- `cpu` (Attributes) Processor inventory, including socket and core counts. (see [below for nested schema](#nestedatt--inventory--cpu))
+- `gpu` (Attributes) Installed GPUs, when reported. (see [below for nested schema](#nestedatt--inventory--gpu))
+- `internal_storage` (Attributes) Storage installed in the host. (see [below for nested schema](#nestedatt--inventory--internal_storage))
+- `nics` (Attributes) Data-plane network interface counts. (see [below for nested schema](#nestedatt--inventory--nics))
+- `pci_devices_layout` (Attributes List) Per-slot network device layout. Null when omitted, empty when the API reports an empty list. (see [below for nested schema](#nestedatt--inventory--pci_devices_layout))
+- `ram` (Attributes) Host memory inventory, including installed capacity. (see [below for nested schema](#nestedatt--inventory--ram))
+
+<a id="nestedatt--inventory--cpu"></a>
+### Nested Schema for `inventory.cpu`
+
+Read-Only:
+
+- `cores` (Number) Total physical cores across all sockets.
+- `frequency_mhz` (Number) Base clock frequency in MHz.
+- `model` (String) CPU model name reported by the host.
+- `sockets` (Number) Populated CPU sockets.
+- `vendor` (String) CPU vendor string reported by the host.
+
+
+<a id="nestedatt--inventory--gpu"></a>
+### Nested Schema for `inventory.gpu`
+
+Read-Only:
+
+- `count` (Number) Number of GPUs.
+- `family` (String) GPU family or architecture.
+- `model` (String) GPU model name reported by the host.
+- `vendor` (String) GPU vendor string reported by the host.
+- `vram_gib` (Number) Memory per GPU in GiB.
+
+
+<a id="nestedatt--inventory--internal_storage"></a>
+### Nested Schema for `inventory.internal_storage`
+
+Read-Only:
+
+- `boot_device_size_gib` (Number) Boot device capacity in GiB.
+- `nvme_device_size_gib` (Number) Capacity per NVMe device in GiB.
+- `nvme_devices` (Number) Number of NVMe devices.
+
+
+<a id="nestedatt--inventory--nics"></a>
+### Nested Schema for `inventory.nics`
+
+Read-Only:
+
+- `ethernet` (Number) Number of Ethernet interfaces.
+- `infiniband` (Number) Number of InfiniBand interfaces.
+
+
+<a id="nestedatt--inventory--pci_devices_layout"></a>
+### Nested Schema for `inventory.pci_devices_layout`
+
+Read-Only:
+
+- `description` (String) Device description reported for this PCI slot.
+- `device` (String) Device identifier reported for this PCI slot.
+- `device_category` (String) Device class, such as Ethernet or InfiniBand.
+- `guid` (String) Reported InfiniBand GUID.
+- `is_dpu` (Boolean) Whether the inventory identifies this as a DPU port.
+- `is_primary_dpu` (Boolean) Whether the inventory identifies this as the primary DPU port.
+- `mac_address` (String) Reported Ethernet MAC address.
+- `numa_node` (Number) NUMA node number.
+- `path` (String) Kernel device path.
+- `slot` (String) PCI slot in domain:bus:device.function form.
+- `vendor` (String) Device vendor reported for this PCI slot.
+
+
+<a id="nestedatt--inventory--ram"></a>
+### Nested Schema for `inventory.ram`
+
+Read-Only:
+
+- `total_gib` (Number) Total installed memory in GiB.
+
+
 
 <a id="nestedatt--network_interfaces"></a>
 ### Nested Schema for `network_interfaces`

@@ -1,12 +1,15 @@
 package provider
 
 import (
+	"context"
 	"encoding/json"
+	"strings"
 	"testing"
 
+	"github.com/hashicorp/terraform-plugin-framework/datasource"
 	"github.com/hashicorp/terraform-plugin-framework/types"
 
-	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent"
+	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent/cluster"
 )
 
 func decodeInto[T any](t *testing.T, body string) T {
@@ -21,7 +24,7 @@ func decodeInto[T any](t *testing.T, body string) T {
 func filledCluster(t *testing.T, body string) clusterDataSourceModel {
 	t.Helper()
 	var data clusterDataSourceModel
-	if diags := data.fill(decodeInto[k0rdent.Cluster](t, body)); diags.HasError() {
+	if diags := data.fillObserved(decodeInto[cluster.Observation](t, body)); diags.HasError() {
 		t.Fatal(diags)
 	}
 	return data
@@ -123,6 +126,17 @@ func TestClusterDataLeavesWhatIsAbsentNull(t *testing.T) {
 	} {
 		if !v.IsNull() {
 			t.Errorf("%s is %v, want null", name, v)
+		}
+	}
+}
+
+func TestClusterDataStateReasonCoversARefusedScale(t *testing.T) {
+	var resp datasource.SchemaResponse
+	(&clusterDataSource{}).Schema(context.Background(), datasource.SchemaRequest{}, &resp)
+	description := resp.Schema.Attributes[nameStateReason].GetMarkdownDescription()
+	for _, want := range []string{"active", "refused scale"} {
+		if !strings.Contains(description, want) {
+			t.Errorf("state_reason description lacks %q:\n%s", want, description)
 		}
 	}
 }

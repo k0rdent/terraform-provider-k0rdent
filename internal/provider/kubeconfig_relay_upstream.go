@@ -2,160 +2,216 @@ package provider
 
 import (
 	"context"
-	"crypto/ecdsa"
-	"crypto/elliptic"
-	"crypto/rand"
 	"crypto/tls"
 	"crypto/x509"
-	"crypto/x509/pkix"
-	"encoding/hex"
-	"encoding/pem"
+	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"fmt"
-	"log"
-	"net"
 	"net/http"
-	"net/http/httputil"
+	"net/url"
+	"slices"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/hashicorp/terraform-plugin-log/tflog"
+
+	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent"
+	"github.com/k0rdent/terraform-provider-k0rdent/internal/tlsconfig"
 )
 
-func startKubeconfigRelay(ctx context.Context, first kubeconfigConnection, fetch relayFetch, fetchTimeout time.Duration) (*kubeconfigRelay, error) {
-	return startKubeconfigRelayAt(ctx, first, fetch, fetchTimeout, time.Now)
+func (r *kubeconfigRelay) upstream(ctx context.Context, rejected *relayUpstream) (*relayUpstream, error) {
+	refused := rejected != nil
+	for {
+		r.mu.Lock()
+		if err := r.ctx.Err(); err != nil {
+			r.mu.Unlock()
+			return nil, err
+		}
+		up, now, flight := r.up, r.now(), r.flight
+		mustRefresh := refused || up.expired(now)
+		due := !up.refreshAt.IsZero() && !now.Before(up.refreshAt)
+		var err error
+		switch {
+		case flight != nil && mustRefresh:
+			r.mu.Unlock()
+			select {
+			case <-flight:
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+			continue
+		case up.canReuse(rejected, flight != nil, due):
+		case refused && up.afterRejection && now.Sub(up.fetched) < relayFreshFor:
+			up, err = nil, errRelayRejected
+		case now.Sub(r.lastFetch) < up.fetchGap:
+			up, err = r.upstreamDuringFetchGap(up, mustRefresh, refused)
+		default:
+			done := make(chan struct{})
+			r.flight = done
+			r.mu.Unlock()
+			go r.refresh(up, refused, done)
+			continue
+		}
+		if err == nil {
+			up.uses.Add(1)
+		}
+		r.mu.Unlock()
+		return up, err
+	}
 }
 
-func startKubeconfigRelayAt(ctx context.Context, first kubeconfigConnection, fetch relayFetch, fetchTimeout time.Duration,
-	now func() time.Time) (*kubeconfigRelay, error) {
-	r := &kubeconfigRelay{fetch: fetch, fetchTimeout: fetchTimeout, now: now}
-	up, err := r.newUpstream(first, nil, false)
+func (u *relayUpstream) canReuse(rejected *relayUpstream, fetching, due bool) bool {
+	return fetching || rejected != nil && rejected != u || rejected == nil && !due
+}
+
+// upstreamDuringFetchGap runs under the relay lock.
+func (r *kubeconfigRelay) upstreamDuringFetchGap(up *relayUpstream, mustRefresh, refused bool) (*relayUpstream, error) {
+	switch {
+	case r.fetchErr != nil && mustRefresh:
+		return nil, r.fetchErr
+	case refused:
+		return nil, errRelayRejected
+	default:
+		return up, nil
+	}
+}
+
+// A shared fetch outlives the request that triggered it.
+func (r *kubeconfigRelay) refresh(prev *relayUpstream, afterRejection bool, done chan struct{}) {
+	why := "the token is due to expire"
+	if afterRejection {
+		why = "the cluster refused the token"
+	}
+	ctx, cancel := context.WithTimeout(r.ctx, r.fetchTimeout)
+	defer cancel()
+	conn, err := r.fetch(ctx)
+	var next *relayUpstream
+	if err == nil {
+		next, err = r.newUpstream(conn, prev, afterRejection)
+	}
+
+	r.mu.Lock()
+	defer func() {
+		r.flight, r.lastFetch = nil, r.now()
+		close(done)
+		r.mu.Unlock()
+	}()
+	if r.ctx.Err() != nil {
+		if next != nil && next.transport != prev.transport {
+			next.transport.CloseIdleConnections()
+		}
+		return
+	}
 	if err != nil {
+		r.fetchErr = fmt.Errorf("the kubeconfig relay could not fetch a new kubeconfig, which it "+
+			"needed because %s: %w", why, err)
+		tflog.Warn(r.ctx, "kubeconfig relay could not fetch a new kubeconfig", map[string]any{
+			nameReason: why,
+			nameError:  redactDiagnosticText(err.Error()),
+		})
+		return
+	}
+	if next.transport != prev.transport {
+		prev.transport.CloseIdleConnections()
+	}
+	k0rdent.RegisterDiagnosticSecret(next.conn.Token)
+	r.up, r.fetchErr = next, nil
+	releaseRelayUpstream(prev)
+	tflog.Debug(r.ctx, "kubeconfig relay fetched a new kubeconfig", map[string]any{
+		nameReason:   why,
+		"expires_in": durationOrUnknown(next.expires, next.fetched),
+	})
+}
+
+func durationOrUnknown(expires, from time.Time) string {
+	if expires.IsZero() {
+		return "unknown"
+	}
+	return expires.Sub(from).Round(time.Second).String()
+}
+
+func (r *kubeconfigRelay) newUpstream(conn kubeconfigConnection, prev *relayUpstream, afterRejection bool) (*relayUpstream, error) {
+	if conn.Token == "" {
+		return nil, errors.New("the kubeconfig carries no token")
+	}
+	u, err := url.Parse(conn.Host)
+	if err != nil || u.Scheme != schemeHTTPS || u.Host == "" {
+		return nil, errors.New("the kubeconfig's server is not an https URL")
+	}
+	up := &relayUpstream{conn: conn, url: u, fetched: r.now(), afterRejection: afterRejection, fetchGap: relayMaxFetchGap}
+	if prev != nil && sameConnection(prev.conn, conn) {
+		up.transport = prev.transport
+	} else if up.transport, err = relayUpstreamTransport(conn); err != nil {
 		return nil, err
 	}
-	r.up = up
+	if exp := tokenExpiry(conn.Token); exp.After(up.fetched) {
+		up.expires = exp
+		quarter := exp.Sub(up.fetched) / 4
+		up.fetchGap = min(relayMaxFetchGap, quarter)
+		up.refreshAt = exp.Add(-min(relayMaxMargin, quarter))
+	}
+	return up, nil
+}
 
-	caPEM, cert, err := relayCertificates()
-	if err != nil {
-		return nil, fmt.Errorf("could not make the relay's certificate: %w", err)
-	}
-	r.caPEM = caPEM
-	secret := make([]byte, 32)
-	if _, err = rand.Read(secret); err != nil {
-		return nil, fmt.Errorf("could not make the relay's secret: %w", err)
-	}
-	r.secret = hex.EncodeToString(secret)
+func sameConnection(a, b kubeconfigConnection) bool {
+	a.Token, b.Token = "", ""
+	return a == b
+}
 
-	// Exec, attach and port-forward need HTTP/1.1 upgrades.
-	ln, err := tls.Listen("tcp", "127.0.0.1:0", &tls.Config{
-		Certificates: []tls.Certificate{cert},
-		MinVersion:   tls.VersionTLS12,
-		NextProtos:   []string{"http/1.1"},
-	})
-	if err != nil {
-		return nil, fmt.Errorf("could not listen on the loopback address: %w", err)
-	}
-	r.host = "https://" + ln.Addr().String()
-	r.ctx, r.cancel = context.WithCancel(context.WithoutCancel(ctx))
-
-	proxy := &httputil.ReverseProxy{
-		Rewrite: func(*httputil.ProxyRequest) {
-			// Rewrite suppresses forwarding headers. The transport sets the upstream URL and token.
-		},
-		Transport:     relayTransport{r},
-		FlushInterval: -1,
-		ErrorHandler:  r.proxyError,
-		ErrorLog:      log.New(relayLogWriter{r}, "", 0),
-	}
-	r.srv = &http.Server{
-		Handler:           r.guard(proxy),
-		ReadHeaderTimeout: 30 * time.Second,
-		IdleTimeout:       90 * time.Second,
-		BaseContext:       func(net.Listener) context.Context { return r.ctx },
-		ErrorLog:          log.New(relayLogWriter{r}, "", 0),
-	}
-	go func() {
-		if err := r.srv.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
-			tflog.Warn(r.ctx, "kubeconfig relay stopped serving", map[string]any{nameError: redactDiagnosticText(err.Error())})
+func relayUpstreamTransport(conn kubeconfigConnection) (*http.Transport, error) {
+	cfg := tlsconfig.New(nil)
+	cfg.ServerName = conn.TLSServerName
+	if conn.ClusterCACertificate != "" {
+		pool := x509.NewCertPool()
+		if !pool.AppendCertsFromPEM([]byte(conn.ClusterCACertificate)) {
+			return nil, errors.New("the kubeconfig's certificate authority is not a PEM certificate")
 		}
-	}()
-	tflog.Debug(r.ctx, "kubeconfig relay started", map[string]any{"address": ln.Addr().String()})
-	return r, nil
+		cfg.RootCAs = pool
+	}
+	if conn.ClientCertificate != "" && conn.ClientKey != "" {
+		pair, err := tls.X509KeyPair([]byte(conn.ClientCertificate), []byte(conn.ClientKey))
+		if err != nil {
+			return nil, errors.New("the kubeconfig's client certificate and key are not a PEM pair")
+		}
+		cfg.Certificates = []tls.Certificate{pair}
+	}
+	proxy := k0rdent.SkipProxyForLoopback(http.ProxyFromEnvironment)
+	if conn.ProxyURL != "" {
+		u, err := url.Parse(conn.ProxyURL)
+		if err != nil || u.Host == "" || !slices.Contains([]string{"http", schemeHTTPS, "socks5", "socks5h"}, u.Scheme) {
+			return nil, errors.New("the kubeconfig's proxy-url is not an http, https or socks5 URL")
+		}
+		proxy = http.ProxyURL(u)
+	}
+	return &http.Transport{
+		Proxy:               proxy,
+		TLSClientConfig:     cfg,
+		TLSHandshakeTimeout: 10 * time.Second,
+		MaxIdleConnsPerHost: 16,
+		IdleConnTimeout:     90 * time.Second,
+	}, nil
 }
 
-func (l relayLogWriter) Write(p []byte) (int, error) {
-	tflog.Debug(l.r.ctx, "kubeconfig relay: "+strings.TrimSpace(string(p)))
-	return len(p), nil
-}
-
-func relayCertificates() (string, tls.Certificate, error) {
-	now := time.Now()
-	caKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+// JWT expiry only schedules refresh. The upstream server authenticates the token.
+func tokenExpiry(token string) time.Time {
+	parts := strings.Split(token, ".")
+	if len(parts) != 3 {
+		return time.Time{}
+	}
+	payload, err := base64.RawURLEncoding.DecodeString(strings.TrimRight(parts[1], "="))
 	if err != nil {
-		return "", tls.Certificate{}, err
+		return time.Time{}
 	}
-	ca := &x509.Certificate{
-		Subject:               pkix.Name{CommonName: "k0rdent kubeconfig relay CA"},
-		NotBefore:             now.Add(-time.Minute),
-		NotAfter:              now.Add(7 * 24 * time.Hour),
-		KeyUsage:              x509.KeyUsageCertSign,
-		IsCA:                  true,
-		BasicConstraintsValid: true,
-		MaxPathLenZero:        true,
+	var claims struct {
+		Exp json.Number `json:"exp"`
 	}
-	caDER, err := x509.CreateCertificate(rand.Reader, ca, ca, &caKey.PublicKey, caKey)
-	if err != nil {
-		return "", tls.Certificate{}, err
+	if json.Unmarshal(payload, &claims) != nil {
+		return time.Time{}
 	}
-	caCert, err := x509.ParseCertificate(caDER)
-	if err != nil {
-		return "", tls.Certificate{}, err
+	exp, err := claims.Exp.Float64()
+	if err != nil || exp <= 0 {
+		return time.Time{}
 	}
-	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
-	if err != nil {
-		return "", tls.Certificate{}, err
-	}
-	leaf := &x509.Certificate{
-		Subject:     pkix.Name{CommonName: "127.0.0.1"},
-		NotBefore:   now.Add(-time.Minute),
-		NotAfter:    now.Add(7 * 24 * time.Hour),
-		IPAddresses: []net.IP{net.IPv4(127, 0, 0, 1)},
-		KeyUsage:    x509.KeyUsageDigitalSignature,
-		ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
-	}
-	leafDER, err := x509.CreateCertificate(rand.Reader, leaf, caCert, &key.PublicKey, caKey)
-	if err != nil {
-		return "", tls.Certificate{}, err
-	}
-	caPEM := string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: caDER}))
-	return caPEM, tls.Certificate{Certificate: [][]byte{leafDER}, PrivateKey: key}, nil
-}
-
-type relayRegistry struct {
-	mu   sync.Mutex
-	open map[string]*kubeconfigRelay
-}
-
-func (g *relayRegistry) add(r *kubeconfigRelay) (string, error) {
-	b := make([]byte, 16)
-	if _, err := rand.Read(b); err != nil {
-		return "", err
-	}
-	id := hex.EncodeToString(b)
-	g.mu.Lock()
-	defer g.mu.Unlock()
-	if g.open == nil {
-		g.open = map[string]*kubeconfigRelay{}
-	}
-	g.open[id] = r
-	return id, nil
-}
-
-func (g *relayRegistry) remove(id string) *kubeconfigRelay {
-	g.mu.Lock()
-	defer g.mu.Unlock()
-	r := g.open[id]
-	delete(g.open, id)
-	return r
+	return time.Unix(int64(exp), 0)
 }

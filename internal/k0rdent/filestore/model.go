@@ -103,7 +103,7 @@ func (requests ConsumerRequests) Replacement() *[]k0rdent.Consumer {
 			MountPath:   request.MountPath,
 		}
 		if network := request.Network; network != nil {
-			consumer.Network = allocate(consumer.Network)
+			consumer.Network = k0rdent.Allocate(consumer.Network)
 			consumer.Network.Type = network.Type
 			consumer.Network.MacAddress = network.MACAddress
 			consumer.Network.Guid = network.GUID
@@ -111,8 +111,6 @@ func (requests ConsumerRequests) Replacement() *[]k0rdent.Consumer {
 	}
 	return &consumers
 }
-
-func allocate[T any](_ *T) *T { return new(T) }
 
 // ConsumerGrants fills omitted type and access level with the platform defaults.
 func (f FileStore) ConsumerGrants() iter.Seq[ConsumerGrant] {

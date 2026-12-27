@@ -16,24 +16,30 @@ The difference from `k0rdent_cluster_type` is that this reads a named version ra
 ## Example Usage
 
 ```terraform
-# One version of a ClusterType: its Kubernetes version, status and node pools.
-data "k0rdent_cluster_type_version" "known_good" {
+# Copy the version_id from k0rdent_cluster_type_versions.
+data "k0rdent_cluster_type_version" "training" {
   cluster_type = "gpu-training"
   version_id   = "22222222-2222-2222-2222-222222222222"
-}
 
-# Warn if the version is no longer `available`, so it can't back a new
-# cluster.
-check "still_available" {
-  assert {
-    condition     = data.k0rdent_cluster_type_version.known_good.status == "available"
-    error_message = "ClusterType version ${data.k0rdent_cluster_type_version.known_good.version} is ${data.k0rdent_cluster_type_version.known_good.status}, so it cannot back a new cluster."
+  lifecycle {
+    postcondition {
+      condition     = self.status == "available"
+      error_message = "Choose an available version before creating a cluster."
+    }
   }
 }
 
-output "pool_ids" {
-  description = "Node pool IDs in this cluster type version."
-  value       = [for p in data.k0rdent_cluster_type_version.known_good.node_pools : p.id]
+output "worker_pools" {
+  description = "Every worker pool in the pinned version, keyed by pool ID."
+  value = {
+    for pool in data.k0rdent_cluster_type_version.training.node_pools : pool.id => {
+      role               = pool.role
+      machine_type       = pool.machine_type
+      node_count_min     = pool.node_count_min
+      node_count_default = pool.node_count_default
+      node_count_max     = pool.node_count_max
+    } if pool.role == "worker"
+  }
 }
 ```
 
@@ -51,9 +57,12 @@ output "pool_ids" {
 
 ### Read-Only
 
+- `control_plane_type` (String) Control plane topology. `hcp` runs in a management cluster and `standalone` uses dedicated nodes in the workload cluster. Null when omitted.
 - `description` (String) Free-form text describing it, for people to read, when one was set.
 - `display_name` (String) Human-readable name, for display only.
+- `k0s_network_provider` (String) Network provider (CNI) configured for k0s. Null when omitted.
 - `kubernetes_version` (String) The k0s version this version provisions, as `vX.Y.Z`. Null for a ClusterType that is not Kubernetes-flavoured.
+- `network_operator_profile` (String) Network operator profile for this version. Null when the version specifies no profile.
 - `node_pools` (Attributes List) Node pools as they were defined at this version. Sorted by `id`. (see [below for nested schema](#nestedatt--node_pools))
 - `self_link` (String) Version-scoped reference, for a cluster's `cluster_type`. This is the pinned form.
 - `status` (String) Lifecycle status of this version. A `deprecated` or `draft` version cannot back a new cluster, and this is the attribute to assert on before pinning to one.
@@ -66,11 +75,22 @@ Read-Only:
 
 - `display_name` (String) Optional display name.
 - `id` (String) Pool slug. This is the key a cluster's or instance group's `node_pool` map uses.
+- `labels` (Map of String) Kubernetes labels defined for this pool in the ClusterType version. Null if none are defined.
 - `machine_type` (String) Reference to the MachineType backing this pool. **Known gap.** A name only. A tenant can't read what hardware or image it is. The [hardcoded values](../guides/hardcoded-values.md) guide names the side that has to change.
 - `node_count_default` (Number) Count used when a cluster does not override this pool. Null means a cluster must supply one.
 - `node_count_max` (Number) Highest count this pool accepts. Null means unbounded.
 - `node_count_min` (Number) Lowest count this pool accepts. Null means no floor above zero.
 - `role` (String) `control-plane` or `worker`. Control-plane pools can't be scaled.
+- `taints` (Attributes List) Kubernetes taints defined for this pool in the ClusterType version. Null if none are defined. (see [below for nested schema](#nestedatt--node_pools--taints))
+
+<a id="nestedatt--node_pools--taints"></a>
+### Nested Schema for `node_pools.taints`
+
+Read-Only:
+
+- `effect` (String) What happens to pods that don't tolerate this taint: `NoSchedule`, `PreferNoSchedule` or `NoExecute`.
+- `key` (String) Kubernetes taint key defined for this pool in the ClusterType version.
+- `value` (String) Value associated with the taint key. Null when the taint has no value.
 
 ## Related
 

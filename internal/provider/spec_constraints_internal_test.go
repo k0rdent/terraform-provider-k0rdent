@@ -137,12 +137,12 @@ var specBindings = func() map[string]specBinding {
 	each([]string{"createCluster", "scaleCluster"}, "body.nodePools[].nodeCount", onResource(cluster, "node_pool.node_count", asValue))
 	for _, loc := range []string{"body.nodePools[].labels", "body.nodePools[].labels{}", "body.nodePools[].taints",
 		"body.nodePools[].taints[].key", "body.nodePools[].taints[].value", "body.nodePools[].taints[].effect"} {
-		each([]string{"createCluster", "updateCluster"}, loc, notConfigurable("the provider does not send pool labels or taints"))
+		each([]string{"createCluster", "updateCluster"}, loc, notConfigurable("pool labels and taints are computed from the API response"))
 	}
 	b["updateCluster body.nodePools"] = notConfigurable("the provider sends node counts through scaleCluster and omits nodePools from cluster PATCHes")
 	b["updateCluster body.nodePools[].id"] = b["updateCluster body.nodePools"]
 	b["scaleCluster body.nodePools"] = notConfigurable("the provider scales only when a pool it manages changes, so the list it sends always has one")
-	each([]string{"createCluster", "updateCluster"}, "body.storage.ceilingGiB", onResource(cluster, nameStorageCeilingGiB, asValue))
+	each([]string{"createCluster", "updateCluster"}, "body.storage.ceilingGiB", onResource(cluster, "storage_ceiling_gib", asValue))
 	each([]string{"createCluster", "updateCluster"}, "body.securityGroups", onResource(cluster, "security_groups", asSize))
 	each([]string{"createCluster", "updateCluster"}, "body.securityGroups[]", onResource(cluster, "security_groups", asElement))
 	b["cancelCluster body.executionId"] = notConfigurable("the provider sends the execution id the cluster's " +
@@ -265,6 +265,7 @@ var specBindings = func() map[string]specBinding {
 
 	// Data sources: path and query parameters a configuration fills in.
 	b["getClusterTypeVersion path:versionId"] = onDataSource(clusterTypeVersionDataSourceSuffix, "version_id", asValue)
+	b["listInstances query:clusterUuid"] = onDataSource(instancesDataSourceSuffix, "cluster_uid", asValue)
 	b["getInstance path:id"] = onDataSource(instanceDataSourceSuffix, "id", asValue)
 	b["getOrganization path:id"] = onDataSource(organizationDataSourceSuffix, "id", asValue)
 	b["listClusterTypeVersions query:status"] = onDataSource(clusterTypeVersionsDataSourceSuffix, "status", asValue)
@@ -284,7 +285,7 @@ var specBindings = func() map[string]specBinding {
 		"listClusters query:search", "listFileStores query:state", "listInstances query:instanceGroupUuid", "listInstances query:nodePoolUuid",
 		"listInstances query:reservationUuid", "listInstances query:instanceId[]", "listInstances query:inStates[]",
 		"listVPCs query:owner", "listVPCs query:ownerId", "listVPCs query:ownerKind",
-		"listInstances query:clusterUuid", "listProjects query:region",
+		"listProjects query:region",
 	} {
 		b[loc] = notConfigurable(notSent)
 	}
@@ -320,7 +321,7 @@ func providerOperations(t *testing.T) []string {
 		if strings.HasSuffix(f, "_test.go") {
 			continue
 		}
-		raw, err := os.ReadFile(f) //nolint:gosec // a file in this package
+		raw, err := os.ReadFile(f)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -354,13 +355,17 @@ func specDocument(t *testing.T) map[string]any {
 // asMap and asList read a decoded YAML node as the shape it should have, and
 // as empty when it hasn't.
 func asMap(v any) map[string]any {
-	m, _ := v.(map[string]any) //nolint:errcheck // a node of another shape reads as empty
-	return m
+	if m, ok := v.(map[string]any); ok {
+		return m
+	}
+	return nil
 }
 
 func asList(v any) []any {
-	l, _ := v.([]any) //nolint:errcheck // as asMap
-	return l
+	if l, ok := v.([]any); ok {
+		return l
+	}
+	return nil
 }
 
 // resolve follows $ref until it reaches a schema.

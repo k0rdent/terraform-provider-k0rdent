@@ -94,6 +94,7 @@ resource %[1]q "kept" {
   id           = "acc-filter-sg-kept"
   display_name = "web-kept"
   tags         = { suite = "acc-filters-sg" }
+`+denyIngress+`
 }
 
 # Fails only the tags filter.
@@ -101,6 +102,7 @@ resource %[1]q "other_tag" {
   id           = "acc-filter-sg-other-tag"
   display_name = "web-other-tag"
   tags         = { suite = "acc-filters-sg-other" }
+`+denyIngress+`
 }
 
 # Fails only the regex.
@@ -108,6 +110,7 @@ resource %[1]q "other_name" {
   id           = "acc-filter-sg-other-name"
   display_name = "db-other-name"
   tags         = { suite = "acc-filters-sg" }
+`+denyIngress+`
 }
 
 data %[2]q "mine" {
@@ -350,4 +353,40 @@ func TestAccDataSourceFilters_DataSourceFiltersAreCheckedAtPlan(t *testing.T) {
 			})
 		})
 	}
+}
+
+func TestAccDataSourceFilters_InstancesByClusterUID(t *testing.T) {
+	fakeOnly(t, "it checks cluster hosts from the fake's training type")
+	t.Parallel()
+	config := clusterConfig("acc-filter-cluster", 2) + fmt.Sprintf(`
+data %[1]q "workers" {
+  cluster_uid = %[2]s.uid
+  node_pool   = %[3]q
+  state       = "running"
+}
+
+data %[4]q "worker" {
+  id = data.%[1]s.workers.ids[0]
+}
+`, instancesType, clusterAddr, accWorkerPool, instanceType)
+	list, one := "data."+instancesType+".workers", "data."+instanceType+".worker"
+	accTest(t, resource.TestCase{
+		ProtoV6ProviderFactories: protoV6,
+		CheckDestroy:             checkGone(clusterType, clusterPath),
+		Steps: []resource.TestStep{
+			{Config: config, Check: resource.ComposeAggregateTestCheckFunc(
+				recordTestCheckResourceAttr(list, "instances.#", "2"),
+				recordTestCheckResourceAttr(list, "ids.#", "2"),
+				recordTestCheckResourceAttrPair(list, "instances.0.cluster_uid", clusterAddr, "uid"),
+				recordTestCheckResourceAttrPair(list, "instances.1.cluster_uid", clusterAddr, "uid"),
+				recordTestCheckResourceAttr(list, "instances.0.node_pool", accWorkerPool),
+				recordTestCheckResourceAttrSet(list, "instances.0.node_pool_uid"),
+				recordTestCheckResourceAttrPair(list, "instances.0.node_pool_uid", list, "instances.1.node_pool_uid"),
+				resource.TestCheckNoResourceAttr(list, "instances.0.instance_group"),
+				recordTestCheckResourceAttrPair(one, "node_pool_uid", list, "instances.0.node_pool_uid"),
+				recordTestCheckResourceAttrPair(one, "cluster_uid", clusterAddr, "uid"),
+			)},
+			{Config: config, PlanOnly: true},
+		},
+	})
 }

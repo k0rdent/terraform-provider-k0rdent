@@ -62,7 +62,7 @@ func misclassifyStillRunning(t *testing.T, fn string) string {
 	t.Helper()
 	fset := token.NewFileSet()
 	file, body := funcBodyFile(t, fset, fn)
-	src, err := os.ReadFile(file) //nolint:gosec // a file of this package
+	src, err := os.ReadFile(file)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -155,7 +155,7 @@ func runStillRunningOutputs(t *testing.T, overlay string) map[string]string {
 	if b, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("go %s: %v\n%s", strings.Join(args, " "), err, b)
 	}
-	b, err := os.ReadFile(out) //nolint:gosec // our own temp file
+	b, err := os.ReadFile(out)
 	if err != nil {
 		t.Fatal(err)
 	}

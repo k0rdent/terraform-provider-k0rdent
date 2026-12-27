@@ -50,12 +50,15 @@ func (d *clusterKubeconfigDataSource) Schema(_ context.Context, _ datasource.Sch
 			"` ephemeral resource's `raw` attribute for the kubeconfig now. For readiness, use `state` on " +
 			"the `" +
 			ResourceName(clusterResourceSuffix) +
-			"` resource or data source.\n\nFacts about a cluster's kubeconfig: which one, and whether it is " +
+			"` resource or data source.\n\n" +
+			"Facts about a cluster's kubeconfig: which one, and whether it is " +
 			"usable. For the kubeconfig itself use the ephemeral resource of the same name.\n\nThe platform " +
-			"issues a cluster's kubeconfig shortly after the cluster becomes active. On an active cluster " +
-			"this waits up to two minutes for that, within the provider's `operation_timeout`. On a cluster " +
-			"still creating or updating, or `failed`, it fails at once rather than hold a plan for the " +
-			"length of a provisioning.\n\nSet `cluster_id = <cluster>.id` for a cluster created in the same " +
+			"issues a cluster's kubeconfig shortly after the cluster becomes active. On an active cluster, " +
+			"an empty kubeconfig list waits up to two minutes for issuance, within the provider's " +
+			"`operation_timeout`. A nonempty list ends the wait at once. With no `id`, the first `active` " +
+			"record is selected. If none is active, the data source returns the first record with a warning. " +
+			"If the list is empty and the cluster is still creating, updating, or `failed`, the data source fails at once. " +
+			"This keeps the plan from waiting for provisioning.\n\nSet `cluster_id = <cluster>.id` for a cluster created in the same " +
 			"apply. That reference makes Terraform wait for the create before reading. A `depends_on` on " +
 			"the cluster does the same for a cluster named some other way.",
 		Attributes: map[string]schema.Attribute{
@@ -94,11 +97,11 @@ func (d *clusterKubeconfigDataSource) Schema(_ context.Context, _ datasource.Sch
 			"available": schema.Int64Attribute{
 				Computed: true,
 				MarkdownDescription: "How many kubeconfig records the platform lists for this cluster, " +
-					"including earlier attempts that failed. One of them is usable.",
+					"including earlier attempts that failed. Use `status` to check whether the selected record is active.",
 			},
 		},
 	}
-	documentDataSourceSchema(&resp.Schema)
+	documentDataSourceSchema(&resp.Schema, &resp.Diagnostics)
 }
 
 func (d *clusterKubeconfigDataSource) Configure(_ context.Context, req datasource.ConfigureRequest, resp *datasource.ConfigureResponse) {
@@ -137,6 +140,20 @@ func (d *clusterKubeconfigDataSource) Read(ctx context.Context, req datasource.R
 	resp.Diagnostics.Append(resp.State.Set(ctx, &data)...)
 }
 
+func metadataReadError(err error) error {
+	failure, ok := errors.AsType[*k0rdent.APIError](err)
+	if !ok || (failure.StatusCode != http.StatusNotFound && failure.StatusCode != http.StatusGone) {
+		return err
+	}
+	return kubeconfigFailure{
+		summary: "Could not read kubeconfig metadata",
+		detail: "Check the cluster ID, project and region. If the platform no longer serves kubeconfig records, remove the k0rdent_cluster_kubeconfig data source. " +
+			"For the kubeconfig, read raw from the k0rdent_cluster_kubeconfig ephemeral resource. For readiness, check the cluster state on k0rdent_kubernetes_cluster. " +
+			"There is no replacement for id, issued_for, status or available.",
+		api: failure,
+	}
+}
+
 func listKubeconfigs(ctx context.Context, meta *Meta, target clusterTarget, clusterID string) (kubeconfig.MetadataList, diag.Diagnostics) {
 	var diags diag.Diagnostics
 	var items kubeconfig.MetadataList
@@ -145,7 +162,7 @@ func listKubeconfigs(ctx context.Context, meta *Meta, target clusterTarget, clus
 	err := waitFor(ctx, cfg, fmt.Sprintf("the kubeconfig of cluster %q", clusterID), func(ctx context.Context) (bool, error) {
 		listed, err := readKubeconfigList(ctx, meta, target, clusterID)
 		if err != nil {
-			return false, unlessDeadline(ctx, err)
+			return false, unlessDeadline(ctx, metadataReadError(err))
 		}
 		// The metadata list omits pending issuance, so an empty list can still mean pending.
 		if len(listed) > 0 {
@@ -242,7 +259,7 @@ func kubeconfigIsComing(ctx context.Context, meta *Meta, target clusterTarget, c
 	}
 	switch kubeconfigOutlookFor(state) {
 	case kubeconfigIssuing:
-		return provisionalFailure{err: notIssued(ctx, meta, target, clusterID, waitForProvisioning)}
+		return provisionalFailure{err: notIssued(clusterID)}
 	case kubeconfigAfterProvisioning:
 		if waitForProvisioning {
 			return nil
@@ -265,25 +282,11 @@ func kubeconfigIsComing(ctx context.Context, meta *Meta, target clusterTarget, c
 	}
 }
 
-// An older failed issue can coexist with a pending issue the list cannot show.
-func notIssued(ctx context.Context, meta *Meta, target clusterTarget, clusterID string, readReason bool) error {
-	failure := kubeconfigFailure{
+func notIssued(clusterID string) error {
+	return kubeconfigFailure{
 		summary: "The platform has not issued the cluster a kubeconfig",
-		detail: fmt.Sprintf("cluster %q is active and the platform has not issued it a kubeconfig. "+
-			"It issues one when a cluster settles, and does not retry a failed issue until the "+
-			"cluster's next lifecycle change.", clusterID),
+		detail:  fmt.Sprintf("cluster %q is active and the platform has not issued it a kubeconfig. Retry the download later.", clusterID),
 	}
-	if !readReason {
-		return failure
-	}
-	listed, err := readKubeconfigList(ctx, meta, target, clusterID)
-	if err != nil {
-		return failure
-	}
-	if reason := listed.FirstFailureReason(); reason != "" {
-		failure.detail += fmt.Sprintf(" The last issue failed: %s.", reason)
-	}
-	return failure
 }
 
 type kubeconfigScope struct{ Client kubeconfig.Reader }

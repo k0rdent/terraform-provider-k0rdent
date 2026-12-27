@@ -141,7 +141,7 @@ func TestFileStoreReadCountsOnlyTheServicesNotFound(t *testing.T) {
 	for _, a := range notFoundAnswers {
 		t.Run(a.name, func(t *testing.T) {
 			server, _ := answering404(t, a)
-			r := &fileStoreResource{meta: testClusterMeta(t, server.URL, 2*time.Second)}
+			r := withMeta(&fileStoreResource{}, testClusterMeta(t, server.URL, 2*time.Second))
 			raw, s := testValue(t, r, fileStorePlan(map[string]tftypes.Value{"state": str("active")}))
 			st := tfsdk.State{Raw: raw, Schema: s.Schema}
 			resp := resource.ReadResponse{State: st}
@@ -167,7 +167,7 @@ func TestNetworkReadCountsOnlyTheServicesNotFound(t *testing.T) {
 			meta := testClusterMeta(t, server.URL, time.Minute)
 			st := testNetworkState(t, "net")
 			resp := resource.ReadResponse{State: st}
-			(&networkResource{meta: meta}).Read(context.Background(), resource.ReadRequest{State: st}, &resp)
+			(withMeta(&networkResource{}, meta)).Read(context.Background(), resource.ReadRequest{State: st}, &resp)
 			a.judgeRead(t, resp)
 		})
 	}

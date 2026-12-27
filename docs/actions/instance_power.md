@@ -87,7 +87,8 @@ Each default is the provider's `operation_timeout`, which is `2h` unless the pro
 ```terraform
 action "k0rdent_instance_power" "example" {
   config {
-    # ...
+    instance_id = "inst-0123456789abcdef0123456789abcdef"
+    action      = "powerOn"
 
     timeouts {
       invoke = "45m"

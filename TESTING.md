@@ -680,6 +680,7 @@ process on loopback with basic auth.
 | Skip destroy when adopt-only finds no cluster | `TestAccPipeline_SkipDestroyWhenNoClusterExists` |
 | Adopt and destroy a cluster that is still creating | `TestAccPipeline_DeleteWhileCreating` |
 | Adopt and destroy a failed cluster, or retry with identical inputs before adopting and destroying the replacement | `TestAccPipeline_CreateFails` |
+| From empty HTTP state, run the import guide's module to adopt a failed or still-creating cluster without a platform write, then destroy the same UID through a saved plan | `TestAccPipeline_RecoverFailedClusterFromEmptyState` |
 | Move a singleton cluster to a keyed address without replacement or a platform write | `TestAccPipeline_MoveToTheKeyedAddress` |
 | Refuse a second HTTP state's create on an occupied ID and leave the first state and cluster unchanged | `TestAccPipeline_TakenIDSecondState` |
 | Set and clear ordinary tags through saved plans, preserve the create token and UID, and get an empty re-plan after each change | `TestAccPipeline_TagChangesKeepTheCreateToken` |
@@ -933,6 +934,14 @@ recording shows the difference. Without one it applies to every landscape.
 for another landscape is neither matched nor stale: the kind record keeps
 the kind lines current and the hardware run the hardware ones, because a
 difference one landscape's recording shows is judged only where it shows.
+
+On versions that cannot grow an empty pool, the check provisions the kind
+reservation fixture automatically. It creates the live cluster with one
+worker, adds a second worker using the reserved capacity, and requires a clean
+plan after scaling. The fixture also enables reservations for the matching
+fake catalog types. For a walkthrough with a fixture you already prepared,
+set `REAL_API_FAKE_RESERVED_CLUSTER_TYPES` to the corresponding fake catalog
+IDs and point `TF_VAR_cluster_type_id` and `LIVE_WORKERS` at that fixture.
 
 When every step passes, the check writes `ci/real-api/record.json`. Commit it
 with the change. It lists the managed resource types observed in Terraform

@@ -47,7 +47,7 @@ func pipelineTimeoutThenFailed(t *testing.T) {
 	p.checkState(failed.UID, "creating", true)
 	p.requireCreateProvenance(p.pipelineCreateRecord(), failed.UID, fixture.execution)
 	out := p.planTimedFailureWait("timeout-failed-wait", failed.UID)
-	mustSay(t, "timeout failure wait plan", out, "the next plan replaces the cluster")
+	mustSay(t, "timeout failure wait plan", out, "The next normal plan can replace it if the failure policy allows replacement.", "The original non-cancelled execution, UID, completion time and failed state must still match.")
 	p.applyTimedFailureWait("timeout-failed-wait", failed)
 
 	p.requireFailedInputs(config, vars)

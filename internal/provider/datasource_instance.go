@@ -15,18 +15,16 @@ var (
 	_ datasource.DataSourceWithConfigure = (*instanceDataSource)(nil)
 )
 
-func newInstanceDataSource() datasource.DataSource { return &instanceDataSource{} }
+func newInstanceDataSource() datasource.DataSource {
+	return &instanceDataSource{dataSourceBase: dataSourceBase{suffix: instanceDataSourceSuffix}}
+}
 
-type instanceDataSource struct{ meta *Meta }
+type instanceDataSource struct{ dataSourceBase }
 
 type instanceDataSourceModel struct {
 	Region  types.String `tfsdk:"region"`
 	Project types.String `tfsdk:"project"`
 	instanceEntryModel
-}
-
-func (d *instanceDataSource) Metadata(_ context.Context, _ datasource.MetadataRequest, resp *datasource.MetadataResponse) {
-	resp.TypeName = ResourceName(instanceDataSourceSuffix)
 }
 
 func (d *instanceDataSource) Schema(_ context.Context, _ datasource.SchemaRequest, resp *datasource.SchemaResponse) {
@@ -41,23 +39,19 @@ func (d *instanceDataSource) Schema(_ context.Context, _ datasource.SchemaReques
 	attrs[nameRegion] = dataSourceRegionAttribute()
 	attrs[nameProject] = dataSourceProjectAttribute()
 	resp.Schema = schema.Schema{
-		MarkdownDescription: "One instance, a host an instance group holds, read by id.\n\n" +
+		MarkdownDescription: "One host in a cluster or instance group, read by ID.\n\n" +
+			"Read the host's returned hardware details in `inventory`. " +
 			"A deleted instance is an error here, as the platform answers 410 for it. Its " +
 			"`network_interfaces` carry the `mac_address` or `guid` that narrows a `" +
 			ResourceName(fileStoreResourceSuffix) + "` grant to one interface.",
 		Attributes: attrs,
 	}
-	documentDataSourceSchema(&resp.Schema)
-}
-
-func (d *instanceDataSource) Configure(_ context.Context, req datasource.ConfigureRequest, resp *datasource.ConfigureResponse) {
-	d.meta = configureMeta(req.ProviderData, &resp.Diagnostics)
+	documentDataSourceSchema(&resp.Schema, &resp.Diagnostics)
 }
 
 func (d *instanceDataSource) Read(ctx context.Context, req datasource.ReadRequest, resp *datasource.ReadResponse) {
 	var data instanceDataSourceModel
-	resp.Diagnostics.Append(req.Config.Get(ctx, &data)...)
-	if resp.Diagnostics.HasError() {
+	if !getDataSourceConfig(ctx, req.Config, &data, &resp.Diagnostics) {
 		return
 	}
 	target, ok := resolveScope(d.meta, data.Region, data.Project, &resp.Diagnostics)

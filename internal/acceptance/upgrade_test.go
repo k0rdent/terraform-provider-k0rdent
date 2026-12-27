@@ -2,6 +2,8 @@ package acceptance
 
 import (
 	"fmt"
+	"os"
+	"path/filepath"
 	"regexp"
 	"runtime"
 	"strings"
@@ -48,6 +50,165 @@ func inPlace() resource.ConfigPlanChecks {
 	return resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{
 		plancheck.ExpectResourceAction(clusterAddr, plancheck.ResourceActionUpdate),
 	}}
+}
+
+func TestAccCluster_UpgradeKeepsNodePoolLabelsAndTaints(t *testing.T) {
+	fakeOnly(t, "it upgrades through versions with different pool metadata")
+	t.Parallel()
+	const name = "acc-upgrade-pool-metadata"
+	from := boundsVersion("gpu-chain", "dddddddd", 2)
+	to := boundsVersion("gpu-chain", "dddddddd", 3)
+	accTest(t, resource.TestCase{
+		ProtoV6ProviderFactories: protoV6,
+		CheckDestroy:             checkGone(clusterType, clusterPath),
+		Steps: []resource.TestStep{
+			{
+				Config: poolConfig(name, from, 1),
+				Check: resource.ComposeAggregateTestCheckFunc(
+					resource.TestCheckResourceAttr(clusterAddr, "node_pool.workers.labels.accelerator", "gpu"),
+					resource.TestCheckNoResourceAttr(clusterAddr, "node_pool.workers.labels.workload"),
+					recordTestCheckResourceAttr(clusterAddr, "node_pool.workers.taints.0.effect", "PreferNoSchedule"),
+				),
+			},
+			{
+				Config: poolConfig(name, to, 1),
+				ConfigPlanChecks: resource.ConfigPlanChecks{
+					PreApply:             inPlace().PreApply,
+					PostApplyPostRefresh: []plancheck.PlanCheck{plancheck.ExpectEmptyPlan()},
+				},
+				Check: resource.ComposeAggregateTestCheckFunc(
+					recordTestCheckResourceAttr(clusterAddr, "cluster_type_resolved", to),
+					resource.TestCheckResourceAttr(clusterAddr, "node_pool.workers.labels.accelerator", "gpu"),
+					resource.TestCheckNoResourceAttr(clusterAddr, "node_pool.workers.labels.workload"),
+					recordTestCheckResourceAttr(clusterAddr, "node_pool.workers.taints.0.effect", "PreferNoSchedule"),
+				),
+			},
+			{Config: poolConfig(name, to, 1), PlanOnly: true},
+		},
+	})
+}
+
+func TestAccCluster_UpgradeOnV131ChangesNodePoolLabelsAndTaints(t *testing.T) {
+	fakeOnly(t, "it upgrades through versions with different pool metadata")
+	t.Parallel()
+	const name = "acc-upgrade-v131"
+	config := func(version string) string {
+		return strings.Replace(poolConfig(name, version, 1), "  cluster_type", "  display_name = \"fake-api-v131\"\n  cluster_type", 1)
+	}
+	from := boundsVersion("gpu-chain", "dddddddd", 2)
+	to := boundsVersion("gpu-chain", "dddddddd", 3)
+	accTest(t, resource.TestCase{
+		ProtoV6ProviderFactories: protoV6,
+		CheckDestroy:             checkGone(clusterType, clusterPath),
+		Steps: []resource.TestStep{
+			{
+				Config: config(from),
+				Check: resource.ComposeAggregateTestCheckFunc(
+					resource.TestCheckNoResourceAttr(clusterAddr, "node_pool.workers.labels.workload"),
+					recordTestCheckResourceAttr(clusterAddr, "node_pool.workers.taints.0.effect", "PreferNoSchedule"),
+				),
+			},
+			{
+				Config:           config(to),
+				ConfigPlanChecks: inPlace(),
+				Check: resource.ComposeAggregateTestCheckFunc(
+					recordTestCheckResourceAttr(clusterAddr, "cluster_type_resolved", to),
+					recordTestCheckResourceAttr(clusterAddr, "node_pool.workers.labels.workload", "training"),
+					recordTestCheckResourceAttr(clusterAddr, "node_pool.workers.taints.0.effect", "NoSchedule"),
+				),
+			},
+			{Config: config(to), PlanOnly: true},
+		},
+	})
+}
+
+func TestAccCluster_UpgradeFromV010KeepsPoolMetadataWithoutRefresh(t *testing.T) {
+	if os.Getenv("UPGRADE_TEST") == "" || os.Getenv("TF_ACC") == "" {
+		t.Log("not run: UPGRADE_TEST=1 and TF_ACC=1 run the previous-release test")
+		return
+	}
+	fakeOnly(t, "uses the fake GPU pool's labels and taints")
+	t.Setenv("TF_CLI_CONFIG_FILE", mirrorRelease(t, "0.1.0"))
+	t.Setenv("TF_PLUGIN_CACHE_DIR", "")
+	dir := t.TempDir()
+	w := walkthroughDir{t: t, name: t.Name(), dir: dir}
+	main := filepath.Join(dir, "main.tf")
+	config := clusterConfig("acc-prev-metadata-no-refresh", 2)
+	writeFile(t, main, requirePrevious("0.1.0")+config)
+	w.run("init", "-input=false")
+	w.run("apply", "-auto-approve", "-input=false")
+	t.Cleanup(func() {
+		if out, err := w.try("destroy", "-auto-approve", "-input=false"); err != nil {
+			t.Errorf("destroy: %v\n%s", err, out)
+		}
+	})
+
+	changed := strings.Replace(config, `display_name = "acceptance"`, `display_name = "after upgrade"`, 1)
+	writeFile(t, main, requirePrevious(candidateVersion)+changed)
+	w.run("init", "-upgrade", "-input=false")
+	w.run("apply", "-refresh=false", "-auto-approve", "-input=false")
+	state := w.run("state", "show", clusterAddr)
+	for _, value := range []string{"accelerator", "NoSchedule"} {
+		if !strings.Contains(state, value) {
+			t.Errorf("upgraded pool state is missing %q:\n%s", value, state)
+		}
+	}
+}
+
+func TestAccCluster_UpgradeFromV010AfterExternalAdvance(t *testing.T) {
+	if os.Getenv("UPGRADE_TEST") == "" || os.Getenv("TF_ACC") == "" {
+		t.Log("not run: UPGRADE_TEST=1 and TF_ACC=1 run the previous-release test")
+		return
+	}
+	fakeOnly(t, countsServed)
+	t.Setenv("TF_CLI_CONFIG_FILE", mirrorRelease(t, "0.1.0"))
+	t.Setenv("TF_PLUGIN_CACHE_DIR", "")
+	w := walkthroughDir{t: t, name: t.Name(), dir: t.TempDir()}
+	main := filepath.Join(w.dir, "main.tf")
+	const name = "acc-prev-external-advance"
+	path := clusterAPIPath(name)
+	config := inferenceConfig(name, 2, 2)
+	writeFile(t, main, requirePrevious("0.1.0")+config)
+	w.run("init", "-input=false")
+	w.run("apply", "-auto-approve", "-input=false")
+	t.Cleanup(func() {
+		if out, err := w.try("destroy", "-auto-approve", "-input=false"); err != nil {
+			t.Errorf("destroy: %v\n%s", err, out)
+		}
+	})
+	if err := postFake(path+"/upgrade", `{}`); err != nil {
+		t.Fatal(err)
+	}
+	awaitFakeState(t, path, "active")
+	w.run("apply", "-refresh-only", "-auto-approve", "-input=false")
+	state := w.run("state", "show", clusterAddr)
+	for _, attr := range []string{"cluster_type", "cluster_type_resolved"} {
+		if !regexp.MustCompile(fmt.Sprintf(`(?m)^\s*%s\s*= %q$`, attr, inferenceVersion(4))).MatchString(state) {
+			t.Fatalf("v0.1.0 did not write version 4 to %s:\n%s", attr, state)
+		}
+	}
+
+	noWrites := clusterWrites(t, path)
+	writeFile(t, main, requirePrevious(candidateVersion)+config)
+	if out, err := w.try("init", "-upgrade", "-input=false"); err != nil {
+		t.Fatalf("init candidate: %v\n%s", err, out)
+	}
+	out := w.run("plan", "-out=drift.plan", "-input=false")
+	mustSay(t, "unchanged declaration", out, "Warning: Cluster version advanced outside Terraform")
+	mustNotSay(t, "unchanged declaration", out, versionRefused, "would replace this cluster")
+	if out, err := w.try("apply", "drift.plan"); err != nil {
+		t.Fatalf("record declaration: %v\n%s", err, out)
+	}
+	out = w.run("plan", "-detailed-exitcode", "-input=false")
+	mustSay(t, "recorded declaration", out, "No changes.", "Warning: Cluster version advanced outside Terraform")
+
+	writeFile(t, main, requirePrevious(candidateVersion)+inferenceConfig(name, 1, 2))
+	refused, err := w.try("apply", "-auto-approve", "-input=false")
+	if err == nil {
+		t.Errorf("explicit downgrade applied:\n%s", refused)
+	}
+	mustSay(t, "explicit downgrade", string(refused), "Error: "+versionRefused, "forward-only")
+	noWrites("legacy reconciliation and refused downgrade")
 }
 
 // v1 to v4 is two upgrades, v2 then v4, skipping the draft, in one apply. Going

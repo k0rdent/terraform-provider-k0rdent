@@ -15,6 +15,9 @@ import (
 	"github.com/hashicorp/hcl/v2"
 	"github.com/hashicorp/hcl/v2/hclsyntax"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
+
+	"github.com/k0rdent/terraform-provider-k0rdent/internal/provider/schemawalk"
+	"github.com/k0rdent/terraform-provider-k0rdent/internal/tools/schemadocs"
 )
 
 // The examples are what a reader copies, and the registry page renders them
@@ -34,12 +37,12 @@ var metaArguments = map[string]bool{
 
 func TestEveryExampleMatchesItsSchema(t *testing.T) {
 	ctx := context.Background()
-	schemas := map[string]docSurface{}
-	for _, s := range docSurfaces(ctx) {
-		if s.page == "" {
+	schemas := map[string]schemadocs.Surface{}
+	for _, s := range schemadocs.Surfaces(ctx, New("docs")()) {
+		if s.Page == "" {
 			continue
 		}
-		schemas[blockType(s.kind)+" "+s.name] = s
+		schemas[blockType(s.Kind)+" "+s.Name] = s
 	}
 	identities := identitySchemas(ctx)
 
@@ -69,7 +72,7 @@ func TestEveryExampleMatchesItsSchema(t *testing.T) {
 }
 
 type exampleSchemaCheck struct {
-	schemas    map[string]docSurface
+	schemas    map[string]schemadocs.Surface
 	identities map[string]map[string]bool
 	checked    map[string]bool
 	files      int
@@ -77,7 +80,7 @@ type exampleSchemaCheck struct {
 
 func (c *exampleSchemaCheck) file(t *testing.T, path string) error {
 	t.Helper()
-	src, err := os.ReadFile(path) //nolint:gosec // an example in this repository
+	src, err := os.ReadFile(path)
 	if err != nil {
 		return err
 	}
@@ -137,12 +140,12 @@ func (c *exampleSchemaCheck) registeredBlock(t *testing.T, path string, b *hclsy
 		checkActionExample(t, where, b, s)
 		return
 	}
-	for _, problem := range checkBody(b.Body, s.attributes, s.blocks, true) {
+	for _, problem := range checkBody(b.Body, s.Attributes, s.Blocks, true) {
 		t.Errorf("%s%s", where, problem)
 	}
 }
 
-func checkActionExample(t *testing.T, where string, b *hclsyntax.Block, s docSurface) {
+func checkActionExample(t *testing.T, where string, b *hclsyntax.Block, s schemadocs.Surface) {
 	t.Helper()
 	// An action's arguments go in its `config` block. Everything
 	// else in the action block is Terraform's.
@@ -156,7 +159,7 @@ func checkActionExample(t *testing.T, where string, b *hclsyntax.Block, s docSur
 		t.Errorf("%s: has no config block", where)
 		return
 	}
-	for _, problem := range checkBody(config, s.attributes, s.blocks, false) {
+	for _, problem := range checkBody(config, s.Attributes, s.Blocks, false) {
 		t.Errorf("%s%s", where, problem)
 	}
 }
@@ -168,19 +171,19 @@ func TestEveryImportableResourceShowsHowToImport(t *testing.T) {
 	ctx := context.Background()
 	identities := identitySchemas(ctx)
 	n := 0
-	for _, s := range docSurfaces(ctx) {
-		if s.kind != "resource" || !s.importable {
+	for _, s := range schemadocs.Surfaces(ctx, New("docs")()) {
+		if s.Kind != "resource" || !s.Importable {
 			continue
 		}
 		n++
-		dir := filepath.Join(examplesDir, "resources", s.name)
+		dir := filepath.Join(examplesDir, "resources", s.Name)
 		want := []string{"import.sh", "import-by-string-id.tf"}
-		if _, ok := identities[s.name]; ok {
+		if _, ok := identities[s.Name]; ok {
 			want = append(want, "import-by-identity.tf")
 		}
 		for _, f := range want {
 			if _, err := os.Stat(filepath.Join(dir, f)); err != nil {
-				t.Errorf("%s imports, and has no %s", s.name, filepath.Join(dir, f))
+				t.Errorf("%s imports, and has no %s", s.Name, filepath.Join(dir, f))
 			}
 		}
 	}
@@ -212,7 +215,7 @@ var listArguments = map[string]bool{
 // checkList checks a `list` block in a .tfquery.hcl file: the type is
 // registered, its own arguments are Terraform's, and its `config` block
 // matches the list resource's schema.
-func checkList(b *hclsyntax.Block, schemas map[string]docSurface) []string {
+func checkList(b *hclsyntax.Block, schemas map[string]schemadocs.Surface) []string {
 	s, ok := schemas["list "+b.Labels[0]]
 	if !ok {
 		return []string{" is not a registered list resource"}
@@ -231,12 +234,12 @@ func checkList(b *hclsyntax.Block, schemas map[string]docSurface) []string {
 			out = append(out, fmt.Sprintf(": has a %q block, which a list block doesn't take", c.Type))
 			continue
 		}
-		for _, p := range checkBody(c.Body, s.attributes, s.blocks, false) {
+		for _, p := range checkBody(c.Body, s.Attributes, s.Blocks, false) {
 			out = append(out, ".config"+p)
 		}
 	}
 	if len(b.Body.Blocks) == 0 {
-		out = append(out, missingRequired(&hclsyntax.Body{}, s.attributes)...)
+		out = append(out, missingRequired(&hclsyntax.Body{}, s.Attributes)...)
 	}
 	return out
 }
@@ -450,7 +453,7 @@ func requiredNames(attrs reflect.Value) []string {
 	}
 	var out []string
 	for _, k := range attrs.MapKeys() {
-		if boolField(concrete(attrs.MapIndex(k)), "Required") {
+		if boolField(schemawalk.Concrete(attrs.MapIndex(k)), "Required") {
 			out = append(out, k.String())
 		}
 	}
@@ -483,7 +486,7 @@ func lookup(m reflect.Value, name string) reflect.Value {
 	if !m.IsValid() || m.Kind() != reflect.Map || m.IsNil() {
 		return reflect.Value{}
 	}
-	return concrete(m.MapIndex(reflect.ValueOf(name)))
+	return schemawalk.Concrete(m.MapIndex(reflect.ValueOf(name)))
 }
 
 // nestedOf returns the attribute and block maps inside a nested attribute or
@@ -500,25 +503,21 @@ func nestedOf(v reflect.Value) (attrs, blocks reflect.Value) {
 // reader that the two go together, so the page links that one under Related.
 func TestEveryPageLinksWhatItsExamplesUse(t *testing.T) {
 	ctx := context.Background()
-	registered := map[string]docSurface{}
-	for _, s := range docSurfaces(ctx) {
-		if s.page != "" {
-			registered[s.page] = s
-		}
-	}
+	registered := schemadocs.RegisteredPages(ctx, New("docs")())
+	extra := relatedPagesForTest(t)
 	files := map[string]string{
 		"resource": "resource*.tf", "data source": "data-source*.tf", "ephemeral resource": "ephemeral-resource*.tf",
 		"list resource": "list-resource*.tfquery.hcl", "action": "action*.tf",
 	}
 	for page, s := range registered {
 		dir, _, _ := strings.Cut(page, "/")
-		matches, err := filepath.Glob(filepath.Join(examplesDir, dir, s.name, files[s.kind]))
+		matches, err := filepath.Glob(filepath.Join(examplesDir, dir, s.Name, files[s.Kind]))
 		if err != nil {
 			t.Fatal(err)
 		}
 		linked := map[string]bool{}
-		for _, l := range relatedLinks(page, registered) {
-			linked[l.page] = true
+		for _, l := range schemadocs.RelatedLinks(page, registered, extra[page]) {
+			linked[l.Page] = true
 		}
 		for _, file := range matches {
 			checkExampleLinks(t, file, page, registered, linked)
@@ -526,9 +525,9 @@ func TestEveryPageLinksWhatItsExamplesUse(t *testing.T) {
 	}
 }
 
-func checkExampleLinks(t *testing.T, file, page string, registered map[string]docSurface, linked map[string]bool) {
+func checkExampleLinks(t *testing.T, file, page string, registered map[string]schemadocs.Surface, linked map[string]bool) {
 	t.Helper()
-	src, err := os.ReadFile(file) //nolint:gosec // an example in this repository
+	src, err := os.ReadFile(file)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -542,7 +541,7 @@ func checkExampleLinks(t *testing.T, file, page string, registered map[string]do
 // referencedPages finds the surfaces an example refers to by address:
 // data.<prefix>x.name, ephemeral.<prefix>x.name, action.<prefix>x.name and
 // <prefix>x.name.
-func referencedPages(src string, registered map[string]docSurface) []string {
+func referencedPages(src string, registered map[string]schemadocs.Surface) []string {
 	ref := regexp.MustCompile(`\b(data\.|ephemeral\.|action\.)?(` + regexp.QuoteMeta(ResourcePrefix()) + `[a-z0-9_]+)\.[a-z_]`)
 	seen := map[string]bool{}
 	var out []string

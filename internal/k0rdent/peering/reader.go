@@ -30,10 +30,10 @@ func (r Reader) GetVPCPeering(ctx context.Context, local vpcref.Reference, id st
 		return nil, behavior.Response{}, err
 	}
 	if reported := row.Id; reported != nil && *reported != "" && *reported != id {
-		return nil, behavior.Response{}, readError(answer, operation, "response identifies a different VPC peering")
+		return nil, behavior.Response{}, k0rdent.NewAPIErrorWithMessage(answer.HTTP, answer.Body, operation, "response identifies a different VPC peering")
 	}
 	if !belongsTo(row, local) {
-		return nil, behavior.Response{}, readError(answer, operation, "response identifies a peering on another local VPC")
+		return nil, behavior.Response{}, k0rdent.NewAPIErrorWithMessage(answer.HTTP, answer.Body, operation, "response identifies a peering on another local VPC")
 	}
 	return &row, answer, nil
 }
@@ -52,7 +52,7 @@ func (r Reader) ListPage(ctx context.Context, local vpcref.Reference, params *k0
 	}
 	for _, row := range page.Peerings {
 		if !belongsTo(row, local) {
-			return k0rdent.VPCPeeringPage{}, behavior.Response{}, readError(answer, ListOperation, "response identifies a peering on another local VPC")
+			return k0rdent.VPCPeeringPage{}, behavior.Response{}, k0rdent.NewAPIErrorWithMessage(answer.HTTP, answer.Body, ListOperation, "response identifies a peering on another local VPC")
 		}
 	}
 	return page, answer, nil
@@ -71,10 +71,4 @@ func belongsTo(row k0rdent.VPCPeering, local vpcref.Reference) bool {
 		}
 	}
 	return true
-}
-
-func readError(answer behavior.Response, operation, message string) *k0rdent.APIError {
-	failure := k0rdent.NewAPIErrorForOperation(answer.HTTP, answer.Body, operation)
-	failure.Message = message
-	return failure
 }

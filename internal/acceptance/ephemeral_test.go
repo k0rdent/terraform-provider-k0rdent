@@ -23,18 +23,11 @@ import (
 // The fake answers 404 for the first reads after the cluster is active, as the
 // platform does while it issues the kubeconfig, so this also proves the wait.
 //
-// The postcondition is what checks the value. It runs inside Terraform when the
-// ephemeral opens, so the kubeconfig is never written to state, a file or the
-// trace log that gate S4 searches. `raw` is sensitive, so a failing condition
-// prints that it is, not what it holds. Asserting on the cluster's id rather
-// than on the shape alone catches a kubeconfig for the wrong cluster too.
-//
-// The second postcondition is the hand-off a kubernetes provider takes: the
-// fake's server for this cluster and its token, and no CA, because the fake's
-// kubeconfig carries none.
+// A provisioner consumes the ephemeral result during apply on both CLIs.
+// Only the outcome of the check reaches the shell. The kubeconfig stays
+// out of state, command arguments and files.
 func TestAccKubeconfig_EphemeralKubeconfigInTheSameRun(t *testing.T) {
 	t.Parallel()
-	skipUnderOpenTofu(t, openTofuChecksAnUnopenedEphemeral)
 	kubeconfigType := provider.ResourceName("cluster_kubeconfig")
 	cfg := fmt.Sprintf(`
 resource %q "eph" {
@@ -46,24 +39,18 @@ resource %q "eph" {
 ephemeral %q "eph" {
   # depends_on doesn't defer an ephemeral open (Terraform 1.16.3), so gate on state.
   cluster_id = %[4]s.eph.state != null ? %[4]s.eph.id : null
+}
 
-  lifecycle {
-    postcondition {
-      condition = (
-        try(yamldecode(self.raw).kind, "") == "Config" &&
-        try(yamldecode(self.raw)["current-context"], "") == self.cluster_id
-      )
-      error_message = "The opened kubeconfig is not a Config whose current context is the new cluster."
-    }
-    postcondition {
-      condition = (
-        self.host == "https://${self.cluster_id}.fake.invalid:6443" &&
-        self.token != null &&
-        self.cluster_ca_certificate == null &&
-        self.client_certificate == null
-      )
-      error_message = "The parsed connection is not the new cluster's server and token."
-    }
+resource "terraform_data" "handoff" {
+  provisioner "local-exec" {
+    command = (
+      try(yamldecode(ephemeral.%[3]s.eph.raw).kind, "") == "Config" &&
+      try(yamldecode(ephemeral.%[3]s.eph.raw)["current-context"], "") == %[4]s.eph.id &&
+      ephemeral.%[3]s.eph.host == "https://${%[4]s.eph.id}.fake.invalid:6443" &&
+      ephemeral.%[3]s.eph.token != null &&
+      ephemeral.%[3]s.eph.cluster_ca_certificate == null &&
+      ephemeral.%[3]s.eph.client_certificate == null
+    ) ? "exit 0" : "exit 1"
   }
 }
 `, clusterType, clusterTypeRef, kubeconfigType, clusterType)
@@ -162,7 +149,7 @@ ephemeral %q "unissued" {
 		CheckDestroy:             checkGone(clusterType, clusterPath),
 		Steps: []resource.TestStep{{
 			Config:      cfg,
-			ExpectError: regexp.MustCompile(`(?s)has not issued it a\s+kubeconfig.*the\s+fake\s+refused\s+to\s+issue`),
+			ExpectError: regexp.MustCompile(`(?s)cluster "acc-eph-unissued" is active and the platform has not issued it a\s+kubeconfig\. Retry the download later\.`),
 		}},
 	})
 }

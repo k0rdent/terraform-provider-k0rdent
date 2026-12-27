@@ -53,8 +53,8 @@ Read-Only:
 - `description` (String) Free-form text describing it, for people to read, when one was set.
 - `display_name` (String) Human-readable name, for display only.
 - `id` (String) The ClusterType's id, its slug in the region's catalog.
-- `self_link` (String) Reference to this ClusterType, suitable for a cluster's `cluster_type`. Head-scoped, so it binds whatever the current version is.
-- `status` (String) Lifecycle status of the latest version: `available`, `draft` or `deprecated`.
+- `self_link` (String) Reference to this ClusterType, suitable for a cluster's `cluster_type`. Head-scoped, so a create binds the latest `available` version.
+- `status` (String) Lifecycle status of the version reported by the API: `available`, `draft` or `deprecated`.
 - `version` (Number) Sequential version number, for display.
 
 ## Related

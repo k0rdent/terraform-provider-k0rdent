@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"regexp"
 	"strings"
 	"testing"
 
@@ -46,10 +47,12 @@ func TestEveryKnownReasonSaysWhatToDo(t *testing.T) {
 		{"CONFLICT_BACKEND_CAPACITY_EXCEEDED", "no sellable capacity", 409, false, "another `share_type`"},
 		{"CONFLICT_CAPACITY_BELOW_USAGE", "capacity below usage", 409, true, "at or above the store's usage"},
 		{"CONFLICT_IMMUTABLE", "field is immutable", 409, true, "terraform apply -replace"},
+		{"INVALID_ARGUMENT", "node pool count is outside its bounds", 422, true, "Check the field named"},
+		{"CONFLICT_SHARE_TYPE_MISMATCH", "another share type is present", 409, true, "Set `share_type` to match them"},
 		{"QUOTA_EXCEEDED", "quota exceeded", 409, true, "have the binding limit raised"},
 		{"QUOTA_UNASSIGNED", "no quota profile", 409, false, "An operator has to assign it"},
 		{"PROJECT_REGION_MISMATCH", "project is in another region", 409, false, "Set `region` to the project's region"},
-		{"", "upstream unavailable", 503, false, "The platform failed, not the configuration"},
+		{"", "upstream unavailable", 503, false, "The platform returned a server error"},
 	}
 	for _, tt := range tests {
 		t.Run(fmt.Sprintf("%s %d", tt.reason, tt.status), func(t *testing.T) {
@@ -93,12 +96,198 @@ func checkKnownReasonGuidance(t *testing.T, tt knownReasonCase) {
 func TestEveryGuidanceEntryIsTested(t *testing.T) {
 	tested := map[string]bool{"NON_INTERACTIVE_PRINCIPAL": true, "INSUFFICIENT_CAPACITY": true,
 		"CONFLICT_BACKEND_CAPACITY_EXCEEDED": true, "CONFLICT_CAPACITY_BELOW_USAGE": true,
-		"CONFLICT_IMMUTABLE": true, "QUOTA_EXCEEDED": true, "QUOTA_UNASSIGNED": true}
+		"CONFLICT_IMMUTABLE": true, "INVALID_ARGUMENT": true, "CONFLICT_SHARE_TYPE_MISMATCH": true,
+		"QUOTA_EXCEEDED": true, "QUOTA_UNASSIGNED": true}
 	for reason := range reasonGuidance {
 		if !tested[reason] {
 			t.Errorf("reason %s has guidance and no case in TestEveryKnownReasonSaysWhatToDo", reason)
 		}
 	}
+}
+
+func TestReasonGuidanceExactWording(t *testing.T) {
+	want := map[string]string{
+		"INVALID_ARGUMENT":                   "Check the field named in the platform's message. Correct it in the Terraform configuration, then run a new plan. If the message names no setting you control, report it to the platform team with the time of the failure and any operation or request IDs shown below.",
+		"CONFLICT_SHARE_TYPE_MISMATCH":       "Check the `share_type` of the project's existing file stores in this region. Set `share_type` to match them, or choose another project or region. If a conflicting store is being removed, wait for its removal before applying again.",
+		"NON_INTERACTIVE_PRINCIPAL":          "The platform lets only a person create credentials or change access policies, and the provider signs in as a service account. Make this change as a person in the console, or take it out of this configuration.",
+		"INSUFFICIENT_CAPACITY":              "The platform has no room for what was asked. For a subnet, the pool has no free block that size: ask for a smaller one with a larger `prefix_length`, or choose another `address_pool`. A routable pool also holds cluster VIPs, so a non-routable pool is the usual fix. For compute, choose another size or region, or apply again later.",
+		"CONFLICT_BACKEND_CAPACITY_EXCEEDED": "The storage behind this share type has no capacity left. Choose another `share_type` or a smaller `capacity_gib`, or report it with the time of the failure and any operation or request IDs shown below.",
+		"CONFLICT_CAPACITY_BELOW_USAGE":      "The new `capacity_gib` is below what the store already holds. Set it at or above the store's usage, or free space first.",
+		"CONFLICT_IMMUTABLE":                 "The platform won't change this field in place. Put it back to the value in state, or replace the resource with `terraform apply -replace=ADDRESS`.",
+		"QUOTA_EXCEEDED":                     "Ask for less, free usage elsewhere, or have the binding limit raised. Applying again unchanged gets the same answer.",
+		"QUOTA_UNASSIGNED":                   "The organization has no quota profile, and the platform requires one. An operator has to assign it. Applying again won't help until then.",
+	}
+	for reason, expected := range want {
+		t.Run(reason, func(t *testing.T) {
+			if got := reasonGuidance[reason]; got != expected {
+				t.Errorf("guidance:\n%s\nwant:\n%s", got, expected)
+			}
+		})
+	}
+	if len(reasonGuidance) != len(want) {
+		t.Errorf("reasonGuidance has %d entries, exact wording test has %d", len(reasonGuidance), len(want))
+	}
+}
+
+func TestInvalidArgumentGuidanceByOperation(t *testing.T) {
+	tests := map[string]string{
+		operationCreateCluster: "Check each `node_pool` id and `node_count` against `data.k0rdent_cluster_type.node_pools`. Keep each count within `node_count_min` and `node_count_max`, and check `node_count_default` for an omitted pool. Check that `status` is `available`, since the platform refuses a deprecated cluster type. Correct the configuration, then run a new plan.",
+		"createInstanceGroup":  "Check each `node_pool` id and `size` against `data.k0rdent_cluster_type.node_pools`. Keep each size within `node_count_min` and `node_count_max`. Check that `status` is `available`, since the platform refuses a deprecated cluster type. Correct the configuration, then run a new plan.",
+	}
+	for operation, want := range tests {
+		t.Run(operation, func(t *testing.T) {
+			resp, body := refusal(t, http.StatusUnprocessableEntity, "INVALID_ARGUMENT", "invalid node pool", true)
+			apiErr := k0rdent.NewAPIErrorForOperation(resp, body, operation)
+			if got := guidanceFor(apiErr); got != want {
+				t.Errorf("guidance:\n%s\nwant:\n%s", got, want)
+			}
+			if detail := apiErrorDetail(apiErr); !strings.Contains(detail, want) {
+				t.Errorf("diagnostic lost the operation-specific guidance:\n%s", detail)
+			}
+		})
+	}
+}
+
+// contractReasonGuidanceWaivers says why a contract reason needs no generic
+// entry in reasonGuidance. Reachable operations with their own advice name it.
+var contractReasonGuidanceWaivers = map[string]string{
+	"ADMISSION_LIMIT_REACHED":                    "Operator Control Platform scaling and break-fix catalog writes use this reason. The provider calls neither.",
+	"CONFIRMATION_REQUIRED":                      "Only credential revoke and rotate return this reason, and the provider never calls those operations.",
+	"CONFLICT_DUPLICATE":                         "Create paths already add import or adoption guidance for the configured ID and create token.",
+	"CONFLICT_IN_USE":                            "Busy conflict handling retries settling dependencies and keeps operation-specific advice when a retry ends.",
+	"CONFLICT_STATE":                             "The shared detail describes cancelBreakFixReport. Supported operations report the live state and the specific API refusal.",
+	"CONFLICT_VERSION":                           "Create and scale paths retry this lost write race and keep their own recovery advice.",
+	"DISALLOWED_TEMPLATE_ACTION":                 "Only invitation email template operations return this reason, and the provider never calls them.",
+	"DOMAIN_NOT_OWNED":                           "Only organization invitation operations return this reason, and the provider never calls them.",
+	"HCPCONFIG_NOT_ACCEPTED":                     "Only operator Control Platform operations return this reason, and the provider never calls them.",
+	"HOST_CLUSTER_TYPE_UNSUITABLE":               "Only operator Control Platform create returns this reason, and the provider never calls it.",
+	"HOST_NOT_CONNECTED":                         "Only operator ClusterType updates return this reason, and the provider never calls them.",
+	"IDENTITY_MISMATCH":                          "Only the interactive sign-in callback returns this reason, and the provider never calls it.",
+	"INSTANCES_NOT_DEPROVISIONED":                "The platform message already gives a separate next step for each named instance state.",
+	"INVALID_DISCOVERY_URL":                      "Only identity provider create and update return this reason, and the provider never calls them.",
+	"INVALID_EMAIL_TEMPLATE":                     "Only invitation email template operations return this reason, and the provider never calls them.",
+	"INVALID_ENCODING":                           "Only invitation email template operations return this reason, and the provider never calls them.",
+	"MISSING_REQUIRED_VARIABLE":                  "Only invitation email template operations return this reason, and the provider never calls them.",
+	"NODES_HOLD_ETCD_VOLUMES":                    "Only operator backing Cluster scaling returns this reason, and the provider never calls it.",
+	"NOT_FOUND":                                  "The shared detail describes createMaintenanceEvent. Supported lookups report the resource context and the platform response.",
+	"NOT_IMPLEMENTED":                            "The contract says the deployment can't verify scale-down hosts, so no configuration change can add that platform capability.",
+	"OPERATOR_PROJECT_NOT_CONFIGURED":            "Only operator Control Platform operations return this reason, and the provider never calls them.",
+	"POOL_COUNT_MISMATCH":                        "The platform message already names the exact size that confirms the reservation count.",
+	"POOL_EMPTY":                                 "The contract gives no request that grows an empty pool. A size zero confirmation is the only accepted correction.",
+	"POOL_HOSTS_NOT_PROVISIONED":                 "The contract says growth waits for provisioning. Only an unrecoverable host needs the existing scale-down path.",
+	"POWER_ACTION_IN_FLIGHT":                     "instancePowerAction gives the guard interval and says when to invoke again.",
+	"POWER_ACTION_UNSUPPORTED":                   "instancePowerAction already explains that this machine has no power control.",
+	"POWER_TARGET_UNIDENTIFIED":                  "instancePowerAction already says to invoke again after the platform learns the hardware identity.",
+	"POWER_TARGET_UNREACHABLE":                   "instancePowerAction already says which instance state fields to read.",
+	"PRINCIPAL_TYPE_COLLISION":                   "Only organization invitation operations return this reason, and the provider never calls them.",
+	"QUOTA_DIMENSION_NOT_CHARGED":                "Only quota enforcement updates return this reason, and the provider never calls them.",
+	"QUOTA_ENFORCEMENT_ACKNOWLEDGEMENT_REQUIRED": "Only quota enforcement updates return this reason, and the provider never calls them.",
+	"RENDER_ERROR":                               "Only invitation email template operations return this reason, and the provider never calls them.",
+	"RESERVATION_DRIFTED":                        "instancePowerAction has specific advice. For scale, the contract requires service reconciliation or an administrator, with no configuration edit that guarantees either.",
+	"RESERVATION_ID_CONFLICT":                    "Only infrastructure reservation operations return this reason, and the provider never calls them.",
+	"RESERVATION_ID_COUNT_MISMATCH":              "Only infrastructure reservation operations return this reason, and the provider never calls them.",
+	"RESERVATION_NOT_READY":                      "Only infrastructure reservation operations use this reason. The provider never calls them.",
+	"RESERVATION_RELEASED":                       "The next step depends on quota accounting and the intended pool size, so generic advice can't choose between re-reserving and creating another group.",
+	"RESERVATION_REQUEST_EXPIRED":                "Only infrastructure reservation operations return this reason, and the provider never calls them.",
+	"STORAGE_BACKEND_MISSING":                    "The class names no live storage backend. The contract doesn't establish that another class has one, so generic advice can't safely prescribe a change.",
+	"STORAGE_BACKEND_OUT_OF_SERVICE":             "The backend is out of service. The contract doesn't establish that another class is healthy, so generic advice can't safely prescribe a change.",
+	"STORAGE_PLACEMENT_NOT_APPLIED":              "The class is inactive or its placement wasn't applied. The contract doesn't establish another valid class, so generic advice can't safely prescribe a change.",
+	"TEMPLATE_PARSE_ERROR":                       "Only invitation email template operations return this reason, and the provider never calls them.",
+	"TEMPLATE_TOO_LARGE":                         "Only invitation email template operations return this reason, and the provider never calls them.",
+	"TOO_FEW_NODES":                              "Only operator Control Platform scaling returns this reason, and the provider never calls it.",
+	"TOO_MANY_VIOLATIONS":                        "Only invitation email template operations return this reason, and the provider never calls them.",
+	"UNKNOWN_VARIABLE":                           "Only invitation email template operations return this reason, and the provider never calls them.",
+}
+
+var contractReasonPattern = regexp.MustCompile("`([A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+)`")
+
+func TestEveryContractReasonHasGuidanceOrAWaiver(t *testing.T) {
+	reasons := contractErrorReasons(t)
+	for reason := range reasons {
+		resp, body := refusal(t, http.StatusConflict, reason, "contract refusal", false)
+		if got := guidanceFor(k0rdent.NewAPIError(resp, body)); got != "" {
+			continue
+		}
+		if contractReasonGuidanceWaivers[reason] == "" {
+			t.Errorf("%s has no guidance or written waiver", reason)
+		}
+	}
+	for reason := range contractReasonGuidanceWaivers {
+		if !reasons[reason] {
+			t.Errorf("%s has a stale waiver because the contract no longer defines it", reason)
+		}
+	}
+}
+
+// contractErrorReasons reads reason tokens from every error response and from
+// the Error and ErrorDetail catalogs. The contract uses backticks for these
+// machine-readable classes.
+func contractErrorReasons(t *testing.T) map[string]bool {
+	t.Helper()
+	reasons := map[string]bool{}
+	for _, description := range contractErrorDescriptions(t, specDocument(t)) {
+		for _, match := range contractReasonPattern.FindAllStringSubmatch(description, -1) {
+			reasons[match[1]] = true
+		}
+	}
+	if len(reasons) == 0 {
+		t.Fatal("the contract yielded no error reasons")
+	}
+	return reasons
+}
+
+// contractErrorDescriptions collects every description that can name an
+// error reason: 4xx and 5xx responses, shared responses, and the Error schemas.
+func contractErrorDescriptions(t *testing.T, doc map[string]any) []string {
+	t.Helper()
+	components := asMap(doc["components"])
+	shared := asMap(components["responses"])
+	var descriptions []string
+	for pathName, path := range asMap(doc["paths"]) {
+		for method, operation := range asMap(path) {
+			for status, response := range asMap(asMap(operation)["responses"]) {
+				if len(status) == 3 && (status[0] == '4' || status[0] == '5') {
+					location := fmt.Sprintf("%s %s response %s", method, pathName, status)
+					descriptions = append(descriptions, operationErrorDescription(t, location, response, shared))
+				}
+			}
+		}
+	}
+	for name, response := range shared {
+		descriptions = append(descriptions, contractErrorDescription(t, "shared response "+name, response))
+	}
+	schemas := asMap(components["schemas"])
+	for _, name := range []string{"Error", "ErrorDetail"} {
+		descriptions = append(descriptions, contractErrorDescription(t, "schema "+name, schemas[name]))
+	}
+	errorObject := asMap(asMap(schemas["Error"])["properties"])["error"]
+	reason := asMap(asMap(errorObject)["properties"])["reason"]
+	return append(descriptions, contractErrorDescription(t, "Error.error.reason", reason))
+}
+
+func operationErrorDescription(t *testing.T, location string, node any, shared map[string]any) string {
+	t.Helper()
+	response := asMap(node)
+	if value, exists := response["$ref"]; exists {
+		ref, ok := value.(string)
+		name, local := strings.CutPrefix(ref, "#/components/responses/")
+		if !ok || !local || shared[name] == nil {
+			t.Fatalf("%s references an unknown shared response: %v", location, value)
+		}
+		if _, described := response["description"]; !described {
+			return "" // Shared response descriptions are collected once below the paths.
+		}
+	}
+	return contractErrorDescription(t, location, node)
+}
+
+func contractErrorDescription(t *testing.T, location string, node any) string {
+	t.Helper()
+	text, ok := asMap(node)["description"].(string)
+	if !ok {
+		t.Fatalf("%s has no string description in the API contract", location)
+	}
+	return text
 }
 
 // A bare 403 names the role and its scope for operations with guidance.
@@ -172,6 +361,49 @@ func TestAForbiddenCallSaysWhichRoleItNeeds(t *testing.T) {
 	for _, other := range []string{"listClusters", ""} {
 		if got := guidanceFor(forbidden(other, "")); got != "" {
 			t.Errorf("a 403 on %q got guidance: %s", other, got)
+		}
+	}
+}
+
+func TestLookupAdviceFollowsTheScopeAndKeepsSpecificReasons(t *testing.T) {
+	for _, tc := range []struct {
+		operation, scope string
+	}{
+		{"getCluster", "region and project"},
+		{"getProjectInOrg", "organization"},
+		{"listWebhookSubscriptions", "account"},
+	} {
+		t.Run(tc.operation, func(t *testing.T) {
+			checkLookupAdvice(t, tc.operation, tc.scope)
+		})
+	}
+}
+
+func checkLookupAdvice(t *testing.T, operation, scope string) {
+	t.Helper()
+	resp, body := refusal(t, http.StatusBadRequest, "", "lookup refused", false)
+	next := guidanceFor(k0rdent.NewAPIErrorForOperation(resp, body, operation))
+	if operation == "listWebhookSubscriptions" {
+		checkRoleNextStep(t, next, []string{"account", "report the request ID"}, 2)
+		if strings.Contains(strings.ToLower(next), "resource id") {
+			t.Errorf("a list request takes no resource ID: %s", next)
+		}
+	} else {
+		checkRoleNextStep(t, next, []string{"Verify the resource ID", scope, "If the ID is correct, report the request ID"}, 2)
+	}
+
+	resp, body = refusal(t, http.StatusForbidden, "", "forbidden", false)
+	next = guidanceFor(k0rdent.NewAPIErrorForOperation(resp, body, operation))
+	permission := "read permission"
+	if operation == "getProjectInOrg" {
+		permission = "organizations-viewer or compute-viewer"
+	}
+	checkRoleNextStep(t, next, []string{permission, scope}, 2)
+
+	for _, status := range []int{http.StatusBadRequest, http.StatusForbidden} {
+		resp, body = refusal(t, status, "QUOTA_EXCEEDED", "quota exceeded", true)
+		if got := guidanceFor(k0rdent.NewAPIErrorForOperation(resp, body, operation)); got != reasonGuidance["QUOTA_EXCEEDED"] {
+			t.Errorf("%d lost the specific detail reason: %s", status, got)
 		}
 	}
 }
@@ -330,7 +562,7 @@ func TestNetworkCreateRefusalKeepsSpecificAdvice(t *testing.T) {
 	response, body := refusal(t, http.StatusBadRequest, "", "The VPCPrefix was refused", false)
 	apiErr := k0rdent.NewAPIError(response, body)
 	apiErr.Operation = "createNetwork"
-	if detail := apiErrorDetail(apiErr); !strings.Contains(detail, reportIt) || strings.Contains(detail, "Check the network settings") {
+	if detail := apiErrorDetail(apiErr); !strings.Contains(detail, "Report it to the platform team with the time of the failure and any operation or request IDs shown below.") || strings.Contains(detail, "Check the network settings") {
 		t.Errorf("platform-managed dependency advice changed:\n%s", detail)
 	}
 
@@ -346,5 +578,22 @@ func TestNetworkCreateRefusalKeepsSpecificAdvice(t *testing.T) {
 	other.Operation = "listNetworks"
 	if detail := apiErrorDetail(other); !strings.Contains(detail, "Apply again later") || strings.Contains(detail, "Check the network list") {
 		t.Errorf("list operation advice changed:\n%s", detail)
+	}
+}
+
+func TestServerFailureAdviceUsesAvailableIDs(t *testing.T) {
+	for _, tc := range []struct{ request, operation, want string }{
+		{"req-1", "op-1", "Operation id: op-1 (attempt 1)\n\nRequest id: req-1"},
+		{"req-1", "", "Request id: req-1"},
+		{"", "op-1", "Operation id: op-1 (attempt 1)\n\nRequest id: unavailable"},
+		{"", "", ""},
+	} {
+		e := &k0rdent.APIError{StatusCode: http.StatusInternalServerError, Status: "500 Internal Server Error", RequestID: tc.request}
+		e.Attempt.ID, e.Attempt.Number = tc.operation, 1
+		detail := apiErrorDetail(e)
+		_, ids, found := strings.Cut(detail, "the time of the failure and any operation or request IDs shown below.")
+		if !found || strings.TrimSpace(ids) != tc.want {
+			t.Errorf("request %q, operation %q yielded %q, want recovery advice followed by %q", tc.request, tc.operation, detail, tc.want)
+		}
 	}
 }

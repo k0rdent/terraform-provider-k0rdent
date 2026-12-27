@@ -1,14 +1,22 @@
 package provider
 
 import (
+	"context"
+
 	"github.com/hashicorp/terraform-plugin-framework-timeouts/resource/timeouts"
+	"github.com/hashicorp/terraform-plugin-framework/attr"
+	"github.com/hashicorp/terraform-plugin-framework/diag"
 	"github.com/hashicorp/terraform-plugin-framework/types"
+	"github.com/hashicorp/terraform-plugin-framework/types/basetypes"
 )
 
 type fileStoreModel struct {
+	UID         types.String `tfsdk:"uid"`
+	settlement  createSettlement
 	ID          types.String `tfsdk:"id"`
 	Region      types.String `tfsdk:"region"`
 	Project     types.String `tfsdk:"project"`
+	CreateToken types.String `tfsdk:"create_token"`
 	ShareType   types.String `tfsdk:"share_type"`
 	CapacityGiB types.Int64  `tfsdk:"capacity_gib"`
 	DisplayName types.String `tfsdk:"display_name"`
@@ -25,9 +33,8 @@ type fileStoreModel struct {
 	Etag            types.String   `tfsdk:"etag"`
 	SelfLink        types.String   `tfsdk:"self_link"`
 	Timeouts        timeouts.Value `tfsdk:"timeouts"`
+	OnCreateTimeout types.String   `tfsdk:"on_create_timeout"`
 	AllowReplace    types.Bool     `tfsdk:"allow_replace"`
-
-	uid string
 }
 
 type fileStoreConsumerModel struct {
@@ -61,4 +68,59 @@ type fileStoreExportLocationModel struct {
 type keyedConsumer struct {
 	ref string
 	fileStoreConsumerModel
+}
+
+func fileStoreConsumerType() attr.Type {
+	return types.ObjectType{AttrTypes: map[string]attr.Type{
+		"type":         types.StringType,
+		"access_level": types.StringType,
+		"mount_path":   types.StringType,
+		nameNetwork: types.ObjectType{AttrTypes: map[string]attr.Type{
+			"type":         types.StringType,
+			nameMACAddress: types.StringType,
+			"guid":         types.StringType,
+		}},
+	}}
+}
+
+func consumersOf(ctx context.Context, m types.Map, diags *diag.Diagnostics) []keyedConsumer {
+	if m.IsNull() || m.IsUnknown() {
+		return nil
+	}
+	elems := m.Elements()
+	out := make([]keyedConsumer, 0, len(elems))
+	for _, ref := range sortedKeys(elems) {
+		obj, ok := elems[ref].(types.Object)
+		if !ok || obj.IsNull() || obj.IsUnknown() || obj.Attributes()[nameNetwork].IsUnknown() {
+			continue
+		}
+		c := keyedConsumer{ref: ref}
+		diags.Append(obj.As(ctx, &c.fileStoreConsumerModel, basetypes.ObjectAsOptions{})...)
+		out = append(out, c)
+	}
+	return out
+}
+
+func fileStoreConsumerStatusType() types.ObjectType {
+	return types.ObjectType{AttrTypes: map[string]attr.Type{
+		nameState:             types.StringType,
+		nameStateReason:       types.StringType,
+		nameResolvedAddresses: types.SetType{ElemType: types.StringType},
+	}}
+}
+
+func preferredExportType() types.ObjectType {
+	return types.ObjectType{AttrTypes: map[string]attr.Type{
+		"path":       types.StringType,
+		nameServer:   types.StringType,
+		nameProtocol: types.StringType,
+		nameOptions:  types.StringType,
+	}}
+}
+
+func fileStoreExportLocationType() attr.Type {
+	location := preferredExportType()
+	location.AttrTypes[namePreferred] = types.BoolType
+	location.AttrTypes[nameAdminOnly] = types.BoolType
+	return location
 }

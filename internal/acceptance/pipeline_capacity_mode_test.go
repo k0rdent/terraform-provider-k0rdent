@@ -12,6 +12,9 @@ import (
 	"syscall"
 	"testing"
 	"time"
+
+	"github.com/k0rdent/terraform-provider-k0rdent/internal/kindtarget"
+	"github.com/k0rdent/terraform-provider-k0rdent/internal/provider"
 )
 
 const (
@@ -24,10 +27,35 @@ type failedCreateMode struct {
 	blocker bool
 }
 
+func TestFailedCreateModesSkipHardware(t *testing.T) {
+	saved, record := realAPI, matrixFile
+	realAPI = true
+	// This exercises a guard in isolation, outside the acceptance matrix.
+	matrixFile = ""
+	t.Cleanup(func() {
+		realAPI, matrixFile = saved, record
+	})
+	t.Setenv(provider.EnvVar("ENDPOINT"), "https://hardware.invalid")
+	t.Setenv("REAL_API_KUBE_CONTEXT", "kind-preview")
+	t.Setenv(failedCreateBlockerEnv, "1")
+	t.Setenv(failedCreatePoolEnv, "")
+	reached := false
+	t.Run("failed-create", func(t *testing.T) {
+		_ = failedCreateModes(t)
+		reached = true
+	})
+	if reached {
+		t.Fatal("failed-create mode was available against a hardware endpoint")
+	}
+}
+
 func failedCreateModes(t *testing.T) failedCreateMode {
 	t.Helper()
 	if !realAPI {
 		return failedCreateMode{}
+	}
+	if !kindtarget.IsLocalPipeline(os.Getenv(provider.EnvVar("ENDPOINT")), os.Getenv("REAL_API_KUBE_CONTEXT")) {
+		skipTest(t, "failed-create recovery requires a local kind stack")
 	}
 	mode, err := parseFailedCreateMode(os.Getenv(failedCreatePoolEnv), os.Getenv(failedCreateBlockerEnv))
 	if err != nil {

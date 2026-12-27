@@ -22,7 +22,7 @@ func releasedInputs[T any](k stateKind[T], body T) bool {
 }
 
 func heldThroughTeardown[V attr.Value](released, blank bool, read, prior V) (value V, held bool) {
-	if released && blank && !prior.IsNull() && !prior.IsUnknown() && !prior.Equal(read) {
+	if released && blank && hasKnownValue(prior) && !prior.Equal(read) {
 		return prior, true
 	}
 	return read, false
@@ -134,22 +134,17 @@ func remoteVPCMissing(refusal *k0rdent.APIError, id string) bool {
 		strings.Contains(refusal.Message, fmt.Sprintf("remoteVpc %q not found", id))
 }
 
-func addMissingVPCError(diags *diag.Diagnostics, what apiCall, target clusterTarget,
-	resp *http.Response, body []byte, local, remote string) bool {
-	refusal, named := apiErrorOf(resp, body), []string{local, remote}
-	for i, ref := range []vpcReference{localVPC, remoteVPC} {
-		at, id, ok := ref.resolve(target, named[i])
-		if !ok || id == "" || refusal == nil || !ref.missing(refusal, id) {
-			continue
-		}
-		addDiagnosticHiding(diags, "", fmt.Sprintf("Could not %s because VPC %q doesn't exist", what, id),
-			apiErrorDetailNext(refusal, fmt.Sprintf("VPC %q doesn't exist in project %q of "+
-				"region %q. If its owner's teardown started, run `terraform destroy` to finish it. "+
-				"Otherwise check the VPC id in `%s`.",
-				id, at.project, at.region, ref.attribute)), diag.SeverityError)
-		return true
+func (ref vpcReference) addMissingVPCError(diags *diag.Diagnostics, what apiCall, target clusterTarget, refusal *k0rdent.APIError, named string) bool {
+	at, id, ok := ref.resolve(target, named)
+	if !ok || id == "" || refusal == nil || !ref.missing(refusal, id) {
+		return false
 	}
-	return false
+	addDiagnosticHiding(diags, "", fmt.Sprintf("Could not %s because VPC %q doesn't exist", what, id),
+		apiErrorDetailNext(refusal, fmt.Sprintf("VPC %q doesn't exist in project %q of "+
+			"region %q. If its owner's teardown started, run `terraform destroy` to finish it. "+
+			"Otherwise check the VPC id in `%s`.",
+			id, at.project, at.region, ref.attribute)), diag.SeverityError)
+	return true
 }
 
 func vpcTeardownOf(m *Meta) *vpcTeardownMemo { return &m.caches.vpcTeardown }

@@ -6,18 +6,22 @@ import (
 )
 
 func Until(ctx context.Context, interval time.Duration, ready func() bool) bool {
+	return until(ctx, interval, func(context.Context) bool { return ready() })
+}
+
+func Within(ctx context.Context, limit, interval time.Duration, ready func(context.Context) bool) bool {
+	ctx, cancel := context.WithTimeout(ctx, limit)
+	defer cancel()
+	return until(ctx, interval, ready)
+}
+
+func until(ctx context.Context, interval time.Duration, ready func(context.Context) bool) bool {
 	for delay := time.Duration(0); pause(ctx, delay); delay = interval {
-		if ready() {
+		if ready(ctx) && ctx.Err() == nil {
 			return true
 		}
 	}
 	return false
-}
-
-func Within(ctx context.Context, limit, interval time.Duration, ready func() bool) bool {
-	ctx, cancel := context.WithTimeout(ctx, limit)
-	defer cancel()
-	return Until(ctx, interval, ready)
 }
 
 func Retry(ctx context.Context, attempts int, initialDelay time.Duration, check func(attempt int) (bool, time.Duration)) bool {

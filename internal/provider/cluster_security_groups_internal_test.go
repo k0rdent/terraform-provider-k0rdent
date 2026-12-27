@@ -27,9 +27,10 @@ import (
 // `securityGroups` with 202 as the platform does, and a POST with 201. Reads
 // always find the cluster active.
 type groupsServer struct {
-	mu      sync.Mutex
-	sent    []map[string]any
-	current []any
+	mu          sync.Mutex
+	sent        []map[string]any
+	current     []any
+	displayName string
 }
 
 func (g *groupsServer) start(t *testing.T) *httptest.Server {
@@ -41,6 +42,9 @@ func (g *groupsServer) start(t *testing.T) *httptest.Server {
 		"uid":       "00000000-0000-4000-8000-000000000009",
 		"createdAt": "2026-09-22T00:00:00Z", "updatedAt": "2026-09-22T00:00:00Z",
 		"health": map[string]string{"state": "unknown"},
+	}
+	if g.displayName != "" {
+		cluster["displayName"] = g.displayName
 	}
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		status := http.StatusOK
@@ -55,6 +59,12 @@ func (g *groupsServer) start(t *testing.T) *httptest.Server {
 			}
 			g.mu.Lock()
 			g.sent = append(g.sent, body)
+			if tags, ok := body["tags"]; ok {
+				cluster["tags"] = tags
+			}
+			if displayName, ok := body["displayName"]; ok {
+				cluster["displayName"] = displayName
+			}
 			if groups, ok := body["securityGroups"].([]any); ok {
 				g.current = groups
 			}
@@ -119,6 +129,11 @@ func existingCluster(set map[string]tftypes.Value) map[string]tftypes.Value {
 func runClusterUpdate(t *testing.T, state, plan map[string]tftypes.Value) []map[string]any {
 	t.Helper()
 	var g groupsServer
+	if displayName, ok := state["display_name"]; ok {
+		if err := displayName.As(&g.displayName); err != nil {
+			t.Fatal(err)
+		}
+	}
 	if configured, ok := state["security_groups"]; ok && configured.IsKnown() && !configured.IsNull() {
 		var values []tftypes.Value
 		if err := configured.As(&values); err != nil {
@@ -135,8 +150,10 @@ func runClusterUpdate(t *testing.T, state, plan map[string]tftypes.Value) []map[
 		g.current = []any{}
 	}
 	server := g.start(t)
-	r := &clusterResource{meta: testClusterMeta(t, server.URL, time.Minute)}
-	stateRaw, s := testValue(t, r, existingCluster(state))
+	r := withMeta(&clusterResource{}, testClusterMeta(t, server.URL, time.Minute))
+	prior := existingCluster(state)
+	prior["uid"] = str(identityHeld)
+	stateRaw, s := testValue(t, r, prior)
 	planRaw, _ := testValue(t, r, existingCluster(plan))
 
 	resp := resource.UpdateResponse{State: tfsdk.State{Raw: stateRaw, Schema: s.Schema}}
@@ -246,7 +263,7 @@ func TestClusterCreateSendsOnlyAListWithEntries(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			var g groupsServer
 			server := g.start(t)
-			r := &clusterResource{meta: testClusterMeta(t, server.URL, time.Minute)}
+			r := withMeta(&clusterResource{}, testClusterMeta(t, server.URL, time.Minute))
 			planRaw, s := testValue(t, r, existingCluster(map[string]tftypes.Value{
 				"id": str("c1"), "security_groups": tt.planned,
 			}))

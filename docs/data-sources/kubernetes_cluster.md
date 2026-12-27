@@ -6,7 +6,6 @@ description: |-
   One Kubernetes cluster, read rather than managed.
   Use it to reference a cluster another configuration owns, without taking ownership of it. The data source reports health, control plane state, the platform's state message and the current operation. The k0rdent_kubernetes_cluster resource omits these observations so changes don't appear as drift.
   An upgrade in progress shows as upgrade_target_version_id, with its phase and start time under operation.
-  It does not return the control plane's CA certificate yet. The k0rdent_cluster_kubeconfig ephemeral resource carries it.
 ---
 
 # k0rdent_kubernetes_cluster (Data Source)
@@ -16,8 +15,6 @@ One Kubernetes cluster, read rather than managed.
 Use it to reference a cluster another configuration owns, without taking ownership of it. The data source reports health, control plane state, the platform's state message and the current operation. The `k0rdent_kubernetes_cluster` resource omits these observations so changes don't appear as drift.
 
 An upgrade in progress shows as `upgrade_target_version_id`, with its phase and start time under `operation`.
-
-It does not return the control plane's CA certificate yet. The `k0rdent_cluster_kubeconfig` ephemeral resource carries it.
 
 ## Example Usage
 
@@ -62,10 +59,16 @@ check "cluster_is_up" {
   }
 }
 
-# The API server URL. For the CA certificate, use the ephemeral kubeconfig.
+# The API server URL and its PEM CA bundle. The bundle is null on hosted
+# control planes and until the platform reports one.
 output "api_endpoint" {
   description = "Kubernetes API address reported by the cluster."
   value       = data.k0rdent_kubernetes_cluster.training.api_endpoint
+}
+
+output "cluster_ca_certificate" {
+  description = "PEM certificate bundle for the cluster's API server."
+  value       = data.k0rdent_kubernetes_cluster.training.cluster_ca_certificate
 }
 ```
 
@@ -83,7 +86,8 @@ output "api_endpoint" {
 
 ### Read-Only
 
-- `api_endpoint` (String) URL of the Kubernetes API server. Null until the control plane has one. The certificate to trust it with isn't returned here: the `k0rdent_cluster_kubeconfig` ephemeral resource carries it.
+- `api_endpoint` (String) URL of the Kubernetes API server. Null until the control plane has one. `cluster_ca_certificate` carries the CA bundle when the platform reports one.
+- `cluster_ca_certificate` (String) PEM-encoded certificate bundle for the cluster's API server, ready for the `cluster_ca_certificate` of the kubernetes and helm providers with no `base64decode`. Only PEM CERTIFICATE blocks that parse as X.509 are kept. A nonempty bundle without one is an error. Null while the endpoint is absent during early provisioning or the platform hasn't returned a bundle. Hosted control plane clusters have no CA here. For those clusters, use the `cluster_ca_certificate` output of the `k0rdent_cluster_kubeconfig` ephemeral resource.
 - `cluster_type` (String) The ClusterType version this cluster is bound to, as the platform reports it. Normally the pinned `/versions/{id}` form even where an unversioned reference was supplied at creation.
 - `cluster_type_name` (String) Display name of the bound ClusterType version, as of binding.
 - `control_plane_desired_replicas` (Number) Control plane replicas the hosted control plane's spec asks for. Null whenever `control_plane_state` is.
@@ -104,7 +108,7 @@ output "api_endpoint" {
 - `self_link` (String) Platform-defined reference to this cluster.
 - `state` (String) Lifecycle state. `active` is settled and usable.
 - `state_message` (String) The platform's own explanation of the current state. Null when there is nothing to explain.
-- `state_reason` (String) Machine-readable cause of a `failed` state, such as `INSUFFICIENT_CAPACITY`. Stable enough to branch on, unlike `state_message`. Null when no failure is recorded.
+- `state_reason` (String) Machine-readable cause of the last recorded failure, such as `INSUFFICIENT_CAPACITY`. Stable enough to branch on, unlike `state_message`. Also set on a cluster that settled back to `active` after a refused scale. Null when no failure is recorded.
 - `tags` (Map of String) User-defined labels, as key-value pairs.
 - `uid` (String) The platform's unique id for this cluster, a UUID. Unlike `id`, it's never reused: another cluster created later under the same `id` gets a different one.
 - `upgrade_target_version_id` (String) Id of the ClusterType version an upgrade in flight is moving to. Null when no upgrade is in flight. On success, `cluster_type` moves to this version. On failure, the target clears and `cluster_type` stays at the prior version.

@@ -3,9 +3,6 @@ package provider
 import (
 	"context"
 	"fmt"
-	"reflect"
-	"slices"
-	"strings"
 
 	"github.com/hashicorp/terraform-plugin-framework/attr"
 	"github.com/hashicorp/terraform-plugin-framework/diag"
@@ -15,14 +12,7 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/planmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/tfsdk"
 	"github.com/hashicorp/terraform-plugin-framework/types"
-	"github.com/hashicorp/terraform-plugin-go/tftypes"
 )
-
-type tenantState struct {
-	noun        string
-	loses       string
-	letsThrough func(ctx context.Context, p path.Path, private privateState) bool
-}
 
 var (
 	instanceGroupTenantState = tenantState{noun: "instance group",
@@ -41,153 +31,10 @@ var (
 	projectTenantState = tenantState{noun: nameProject,
 		loses: "A project contains the tenant's clusters, networks, subnets and API keys. A replacement " +
 			"deletes it and creates another. Objects stay under the old project's ID and count against " +
-			"quota. A different ID leaves them there. Reusing the ID restores access to them."}
+			"quota. A different ID leaves them there. Reusing the ID in the original organization and " +
+			"original region restores access to them. For a legacy project with no assigned region, recreate " +
+			"it with that ID in the original organization and recover each holding in its own region."}
 )
-
-func allowReplaceSchemaAttribute(what tenantState) schema.BoolAttribute {
-	return schema.BoolAttribute{
-		Optional: true,
-		MarkdownDescription: fmt.Sprintf("Permit a plan that replaces this %s. By default or with `false`, "+
-			"the provider refuses a change that requires replacement. The plan names the attribute that would "+
-			"force it. Set it to `true` alongside the change to permit replacement. Remove the setting afterwards "+
-			"to restore the guard. The value must be known at plan time. Setting or removing it on its own "+
-			"changes Terraform state only.", what.noun),
-	}
-}
-
-func declareReplacementGuard(s *schema.Schema, what tenantState) {
-	s.MarkdownDescription += replacementParagraph(*s, what)
-	s.Attributes[allowReplaceAttribute] = allowReplaceSchemaAttribute(what)
-	documentResourceSchema(s)
-}
-
-func describeReplacement(s *schema.Schema, noun string) {
-	s.MarkdownDescription += replacementParagraph(*s, tenantState{noun: noun})
-	documentResourceSchema(s)
-}
-
-func replacementParagraph(s schema.Schema, what tenantState) string {
-	var always, sometimes, conditions []string
-	for _, name := range ReplacingAttributes(s) {
-		when, conditional := "", false
-		if name != nameRegion && name != nameProject {
-			var mode replacementMode
-			when, mode = replacementCondition(context.Background(), reflect.ValueOf(attributeAt(s, name)))
-			conditional = mode == replacesSometimes
-		}
-		if !conditional {
-			always = append(always, name)
-			continue
-		}
-		sometimes = append(sometimes, name)
-		conditions = append(conditions, fmt.Sprintf("`%s`: %s.", name, when))
-	}
-	out := "\n\n**What replaces it.**"
-	if len(always) > 0 {
-		out += fmt.Sprintf(" Changing %s cannot be done in place and replaces the %s.", orList(always), what.noun)
-	}
-	if len(sometimes) > 0 {
-		out += fmt.Sprintf(" Some changes to %s replace it too, and the others are made in place. %s",
-			orList(sometimes), strings.Join(conditions, " "))
-	}
-	if _, inProject := s.Attributes[nameProject]; inProject && slices.Contains(always, nameRegion) {
-		out += " A project is locked to one region, so a plan that changes `region` fails unless `project` " +
-			"changes with it, to a project in that region."
-		if what.loses != "" {
-			out += fmt.Sprintf(" `%s = true` doesn't change that.", allowReplaceAttribute)
-		}
-	}
-	if what.loses == "" {
-		return out + " Everything else changes in place."
-	}
-	return out + fmt.Sprintf(" %s So a plan that would replace it fails and names the attribute, "+
-		"unless `%s = true` is set on the resource. Everything else changes in place.",
-		what.loses, allowReplaceAttribute)
-}
-
-func orList(names []string) string {
-	quoted := make([]string, len(names))
-	for i, name := range names {
-		quoted[i] = "`" + name + "`"
-	}
-	if n := len(quoted); n > 1 {
-		return strings.Join(quoted[:n-1], ", ") + " or " + quoted[n-1]
-	}
-	return quoted[0]
-}
-
-func attributeAt(s schema.Schema, name string) schema.Attribute {
-	parts := strings.Split(name, ".")
-	a := s.Attributes[parts[0]]
-	for _, p := range parts[1:] {
-		nested, ok := a.(schema.SingleNestedAttribute)
-		if !ok {
-			return nil
-		}
-		a = nested.Attributes[p]
-	}
-	return a
-}
-
-func ReplacingAttributes(s schema.Schema) []string {
-	var out []string
-	for _, scope := range []string{nameRegion, nameProject} {
-		if _, ok := s.Attributes[scope]; ok {
-			out = append(out, scope)
-		}
-	}
-	var walk func(attrs map[string]schema.Attribute, parent string)
-	walk = func(attrs map[string]schema.Attribute, parent string) {
-		for name, a := range attrs {
-			if len(replacementModifiers(a)) > 0 {
-				out = append(out, parent+name)
-			}
-			if nested, ok := a.(schema.SingleNestedAttribute); ok {
-				walk(nested.Attributes, parent+name+".")
-			}
-		}
-	}
-	walk(s.Attributes, "")
-	slices.Sort(out)
-	return out
-}
-
-func replacementModifiers(a schema.Attribute) []any {
-	var all []any
-	switch a := a.(type) {
-	case schema.StringAttribute:
-		all = anySlice(a.PlanModifiers)
-	case schema.Int64Attribute:
-		all = anySlice(a.PlanModifiers)
-	case schema.BoolAttribute:
-		all = anySlice(a.PlanModifiers)
-	case schema.ListAttribute:
-		all = anySlice(a.PlanModifiers)
-	case schema.ListNestedAttribute:
-		all = anySlice(a.PlanModifiers)
-	case schema.SetAttribute:
-		all = anySlice(a.PlanModifiers)
-	case schema.SetNestedAttribute:
-		all = anySlice(a.PlanModifiers)
-	case schema.MapAttribute:
-		all = anySlice(a.PlanModifiers)
-	case schema.MapNestedAttribute:
-		all = anySlice(a.PlanModifiers)
-	case schema.ObjectAttribute:
-		all = anySlice(a.PlanModifiers)
-	case schema.SingleNestedAttribute:
-		all = anySlice(a.PlanModifiers)
-	}
-	return slices.DeleteFunc(all, func(m any) bool { return !IsReplacementModifier(m) })
-}
-
-func anySlice[M any](mods []M) []any {
-	out := make([]any, len(mods))
-	for i, m := range mods {
-		out[i] = m
-	}
-	return out
-}
 
 func replacementAllowed(ctx context.Context, config tfsdk.Config) bool {
 	var allow types.Bool
@@ -388,7 +235,7 @@ func probeWith[V attr.Value](in probeInput, p path.Path, run func(config, plan, 
 func onlyReferencesUnknown(from, to attr.Value) bool {
 	f, okFrom := from.(types.Set)
 	t, okTo := to.(types.Set)
-	if !okFrom || !okTo || f.IsNull() || t.IsNull() || f.IsUnknown() || t.IsUnknown() {
+	if !okFrom || !okTo || !hasKnownValue(f) || !hasKnownValue(t) {
 		return from.Equal(to)
 	}
 	strip := func(s types.Set) (types.Set, bool) {
@@ -405,49 +252,4 @@ func onlyReferencesUnknown(from, to attr.Value) bool {
 	fs, ok1 := strip(f)
 	ts, ok2 := strip(t)
 	return ok1 && ok2 && fs.Equal(ts)
-}
-
-func refusePlatformOwned(ctx context.Context, attribute, owned string, sent []string, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse) {
-	if req.State.Raw.IsNull() || req.Plan.Raw.IsNull() {
-		return
-	}
-	value, ok := platformOwner(ctx, attribute, owned, req.State)
-	if !ok {
-		return
-	}
-	replacing, known := plannedReplacements(ctx, req, resp)
-	var changed []string
-	for _, r := range replacing {
-		changed = append(changed, "`"+r.path.String()+"`")
-	}
-	var plan, prior map[string]tftypes.Value
-	readable := known && resp.Plan.Raw.As(&plan) == nil && req.State.Raw.As(&prior) == nil
-	for _, name := range sent {
-		if readable && !plan[name].Equal(prior[name]) {
-			changed = append(changed, "`"+name+"`")
-		}
-	}
-	if readable && len(changed) == 0 {
-		return
-	}
-	what, undo := "it", "undo the change"
-	switch n := len(changed); {
-	case n == 1:
-		what, undo = changed[0], "undo that change"
-	case n > 1:
-		what, undo = strings.Join(changed[:n-1], ", ")+" and "+changed[n-1], "undo those changes"
-	}
-	resp.Diagnostics.AddError(
-		"This object is owned by the platform, not by the tenant",
-		fmt.Sprintf("`%s` is %q, which means the platform provisioned this object and the tenant "+
-			"API rejects any write to it. This plan would change %s, so the plan is refused and "+
-			"nothing's changed.\n\n"+
-			"To keep managing it here, %s in the configuration. To stop managing it, "+
-			"remove its block from the configuration and run `terraform state rm` with its address.\n\n"+
-			"`terraform destroy` plans first, so while the change is in the configuration it fails "+
-			"here too. If you're destroying the whole configuration, run `terraform destroy "+
-			"-refresh=false` instead. It removes this object from state, leaves it on the platform, "+
-			"and destroys the rest as usual.",
-			attribute, value, what, undo),
-	)
 }

@@ -4,13 +4,13 @@ import (
 	"context"
 	"testing"
 
-	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent"
+	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent/instancegroup"
 )
 
 func filledInstanceGroup(t *testing.T, body string) instanceGroupDataSourceModel {
 	t.Helper()
 	var data instanceGroupDataSourceModel
-	if diags := data.fill(context.Background(), decodeInto[k0rdent.InstanceGroup](t, body)); diags.HasError() {
+	if diags := data.fillGroup(context.Background(), decodeInto[instancegroup.Group](t, body)); diags.HasError() {
 		t.Fatal(diags.Errors())
 	}
 	return data
@@ -40,6 +40,9 @@ func TestInstanceGroupDataReadsTheStableReason(t *testing.T) {
 func TestInstanceGroupDataLeavesWhatIsAbsentNull(t *testing.T) {
 	data := filledInstanceGroup(t, `{"id":"g","clusterType":"/ct","securityGroups":[]}`)
 
+	if data.SecGroups == nil {
+		t.Error("security_groups did not read back as an empty list")
+	}
 	if !data.StateReason.IsNull() || !data.ProgressUpdatedAt.IsNull() || !data.ExecutionID.IsNull() {
 		t.Errorf("state_reason %s, progress_updated_at %s, execution_id %s: want all null",
 			data.StateReason, data.ProgressUpdatedAt, data.ExecutionID)

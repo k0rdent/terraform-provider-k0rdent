@@ -63,28 +63,28 @@ func (rows Subscriptions) ByID(id string) (Subscription, bool) {
 	return Subscription{}, false
 }
 
-// UniqueAdditionAtURL identifies a single subscription for the endpoint with
-// an ID absent from the prior snapshot. A nil prior snapshot cannot prove it is new.
-func (rows Subscriptions) UniqueAdditionAtURL(before Subscriptions, endpoint string) (string, bool) {
-	if before == nil {
-		return "", false
-	}
-	known := make(map[string]bool, len(before))
-	for _, row := range before {
-		known[row.ID()] = true
-	}
-	var added string
+// Matching returns rows with the exact endpoint and event set. An empty
+// or omitted filter selects every event.
+func (rows Subscriptions) Matching(endpoint string, events []string) Subscriptions {
+	want := eventSet(events)
+	var matches Subscriptions
 	for _, row := range rows {
-		id := row.ID()
-		if id == "" || known[id] || row.Url == nil || *row.Url != endpoint {
+		if row.Url == nil || *row.Url != endpoint {
 			continue
 		}
-		if added != "" {
-			return "", false
+		var filter []string
+		if row.EventTypes != nil {
+			filter = *row.EventTypes
 		}
-		added = id
+		if slices.Equal(eventSet(filter), want) {
+			matches = append(matches, row)
+		}
 	}
-	return added, added != ""
+	return matches
+}
+
+func eventSet(events []string) []string {
+	return slices.Compact(slices.Sorted(slices.Values(events)))
 }
 
 type subscriptionPageFields k0rdent.WebhookSubscriptionPage

@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"net/http/httputil"
 	"net/url"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -21,6 +22,8 @@ import (
 	"github.com/hashicorp/terraform-plugin-go/tftypes"
 
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/fakeserver"
+	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent"
+	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent/instancegroup"
 )
 
 func poolMap(t *testing.T, sizes map[string]attr.Value) types.Map {
@@ -42,6 +45,31 @@ func poolMap(t *testing.T, sizes map[string]attr.Value) types.Map {
 		t.Fatal(d)
 	}
 	return m
+}
+
+func TestInstanceGroupScaleDownDescriptionMatchesTheAPI(t *testing.T) {
+	page, err := os.ReadFile("../../docs/resources/instance_group.md")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for source, text := range map[string]string{
+		"node_pool description": schemaOf(t, &instanceGroupResource{}).Attributes[nameNodePool].GetMarkdownDescription(),
+		"instance group docs":   string(page),
+	} {
+		for _, want := range []string{
+			"count-only decrease requires guarded replacement", "scale-down request needs specific instance IDs",
+			"`release_instances`", "deprovisioned hosts",
+		} {
+			if !strings.Contains(text, want) {
+				t.Errorf("%s does not contain %q", source, want)
+			}
+		}
+		for _, unwanted := range []string{"scale up only", "409 CONFLICT_IMMUTABLE"} {
+			if strings.Contains(text, unwanted) {
+				t.Errorf("%s retains the incorrect API claim %q", source, unwanted)
+			}
+		}
+	}
 }
 
 // A size known only at apply, such as one read from another resource, may be
@@ -80,6 +108,40 @@ func TestInstanceGroupPoolsReplace(t *testing.T) {
 				t.Errorf("RequiresReplace = %v, want %v", resp.RequiresReplace, tt.want)
 			}
 		})
+	}
+}
+
+func TestInstanceGroupPlanKeepsAGroupWithHostsLeaving(t *testing.T) {
+	ctx := t.Context()
+	active := k0rdent.InstanceGroupStateActive
+	ready, leaving := int32(2), int32(1)
+	pools := []k0rdent.NodePool{{NodePool: "workers", DesiredCount: 2, ReadyCount: &ready, NotReadyCount: &leaving}}
+	config := poolMap(t, map[string]attr.Value{"workers": types.Int64Value(2)})
+	refreshed, diags := instanceGroupStateFrom(ctx, k0rdent.InstanceGroup{State: &active, NodePools: &pools}, instanceGroupModel{NodePool: config})
+	if diags.HasError() {
+		t.Fatal(diags)
+	}
+	raw := tftypes.NewValue(tftypes.String, "set")
+	var resp mapplanmodifier.RequiresReplaceIfFuncResponse
+	instanceGroupPoolsRequireReplace(ctx, planmodifier.MapRequest{
+		State: tfsdk.State{Raw: raw}, Plan: tfsdk.Plan{Raw: raw},
+		StateValue: refreshed.NodePool, ConfigValue: config, PlanValue: config,
+	}, &resp)
+	if resp.Diagnostics.HasError() || resp.RequiresReplace {
+		t.Fatalf("hosts leaving the configured pool planned a replacement: %v", resp.Diagnostics)
+	}
+}
+
+func TestInstanceGroupPoolShortfallPreservesTheAppliedSize(t *testing.T) {
+	active := k0rdent.InstanceGroupStateActive
+	ready, notReady := int32(1), int32(0)
+	pools := []k0rdent.NodePool{{NodePool: "workers", DesiredCount: 2, ReadyCount: &ready, NotReadyCount: &notReady}}
+	group := instancegroup.FromWire(k0rdent.InstanceGroup{State: &active, NodePools: &pools})
+	if size := instanceGroupPoolSizes(group, map[string]int64{"workers": 2})["workers"]; size != 2 {
+		t.Errorf("apply size = %d, want the planned size of 2", size)
+	}
+	if size := instanceGroupPoolSizes(group, nil)["workers"]; size != 1 {
+		t.Errorf("refresh size = %d, want the held size of 1", size)
 	}
 }
 
@@ -235,7 +297,7 @@ func replacementGroupRun(t *testing.T, fake *fakeserver.Fake, endpoint, id strin
 func startReplacementFake(t *testing.T) *fakeserver.Fake {
 	t.Helper()
 	dir := t.TempDir()
-	bin, err := fakeserver.Build(dir, nil)
+	bin, err := providerFakeBin()
 	if err != nil {
 		t.Fatal(err)
 	}

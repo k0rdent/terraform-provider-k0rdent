@@ -121,7 +121,8 @@ func TestTheKubernetesVersionWhenTheBindingSaysNone(t *testing.T) {
 func refresh(t *testing.T, api *upgradeAPI, prior map[string]tftypes.Value) resource.ReadResponse {
 	t.Helper()
 	server := api.serve(t)
-	r := &clusterResource{meta: testClusterMeta(t, server.URL, time.Minute)}
+	r := withMeta(&clusterResource{}, testClusterMeta(t, server.URL, time.Minute))
+	prior["uid"] = str(identityHeld)
 	raw, s := testValue(t, r, prior)
 	resp := resource.ReadResponse{State: tfsdk.State{Raw: raw, Schema: s.Schema}}
 	r.Read(context.Background(), resource.ReadRequest{State: tfsdk.State{Raw: raw, Schema: s.Schema}}, &resp)
@@ -179,7 +180,7 @@ func TestAFailedStepSurvivesAClusterTypeReadThatFails(t *testing.T) {
 // The data source reads the same version the resource does.
 func TestTheClusterDataSourceReportsTheKubernetesVersion(t *testing.T) {
 	server := (&upgradeAPI{bound: 4, state: "active", workers: 2}).serve(t)
-	d := &clusterDataSource{meta: testClusterMeta(t, server.URL, time.Minute)}
+	d := &clusterDataSource{dataSourceBase: dataSourceBase{meta: testClusterMeta(t, server.URL, time.Minute)}}
 	var s datasource.SchemaResponse
 	d.Schema(context.Background(), datasource.SchemaRequest{}, &s)
 	object, ok := s.Schema.Type().TerraformType(context.Background()).(tftypes.Object)

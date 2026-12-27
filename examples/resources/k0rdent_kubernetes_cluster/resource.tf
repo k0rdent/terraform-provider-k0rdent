@@ -1,3 +1,8 @@
+variable "ops_public_key" {
+  description = "SSH public key for the ops user, in authorized_keys format."
+  type        = string
+}
+
 data "k0rdent_cluster_type" "gpu" {
   id = "gpu-training"
 }
@@ -29,7 +34,7 @@ resource "k0rdent_kubernetes_cluster" "training" {
   # Write-only, so never stored, and an import plans clean. Needs Terraform
   # 1.11 or later.
   ssh_public_keys_wo = {
-    ops = [trimspace(file("~/.ssh/id_ed25519.pub"))]
+    ops = [trimspace(var.ops_public_key)]
   }
 
   timeouts {

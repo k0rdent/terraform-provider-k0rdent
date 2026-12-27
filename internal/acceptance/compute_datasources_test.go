@@ -2,6 +2,7 @@ package acceptance
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -43,7 +44,7 @@ func postFakeWith(api acceptanceAPI, path, body string) error {
 }
 
 func (a acceptanceAPI) post(path, body string) (*http.Response, error) {
-	token, err := a.token()
+	token, err := a.token(context.Background())
 	if err != nil {
 		return nil, err
 	}
@@ -104,6 +105,7 @@ func TestAccComputeDataSources_ClusterDataSourceSeesAnUpgradeInFlight(t *testing
 					recordTestCheckResourceAttr(clusterDataAddr, "control_plane_desired_replicas", "3"),
 					recordTestCheckResourceAttr(clusterDataAddr, "control_plane_ready_replicas", "3"),
 					recordTestCheckResourceAttr(clusterDataAddr, "control_plane_version", "v1.35.1+k0s.0"),
+					resource.TestCheckNoResourceAttr(clusterDataAddr, "cluster_ca_certificate"),
 					recordTestCheckResourceAttr(clusterDataAddr, "operation.status", "succeeded"),
 					recordTestCheckResourceAttr(clusterDataAddr, "operation.percent_complete", "100"),
 					operationFollowsItsStart(clusterDataAddr),

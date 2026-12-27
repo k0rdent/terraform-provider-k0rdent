@@ -15,6 +15,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/hashicorp/terraform-plugin-log/tflogtest"
@@ -318,22 +319,41 @@ func TestRateLimitRetriesNothingButATooManyRequests(t *testing.T) {
 
 // Ctrl-C during a throttled apply has to be honoured.
 func TestRateLimitStopsWaitingWhenTheRunIsCancelled(t *testing.T) {
-	srv := newScriptedServer(t, reply{status: 429}, reply{status: 200})
-	rt := newRateLimitTransport(testTransport(t))
-	rt.jitter = func(time.Duration) time.Duration { return time.Hour }
-	ctx, cancel := context.WithCancel(context.Background())
-	time.AfterFunc(50*time.Millisecond, cancel)
+	synctest.Test(t, func(t *testing.T) {
+		calls := 0
+		rt := newRateLimitTransport(retryTransportFunc(func(_ *http.Request) (*http.Response, error) {
+			calls++
+			w := httptest.NewRecorder()
+			writeTestError(t, w, http.StatusTooManyRequests, "rate limited")
+			return w.Result(), nil
+		}))
+		rt.jitter = func(time.Duration) time.Duration { return time.Minute }
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		rt.sleep = cancelOnRetryWait(t, rt.sleep, cancel)
 
-	start := time.Now()
-	_, err := send(ctx, t, rt, http.MethodGet, srv.URL, "")
-	if !errors.Is(err, context.Canceled) {
-		t.Errorf("error %v, want context.Canceled", err)
-	}
-	if time.Since(start) > 5*time.Second {
-		t.Errorf("took %v to notice the cancel", time.Since(start))
-	}
-	if srv.calls() != 1 {
-		t.Errorf("%d calls, want 1", srv.calls())
+		start := time.Now()
+		_, err := send(ctx, t, rt, http.MethodGet, "http://retry.test", "")
+		if !errors.Is(err, context.Canceled) {
+			t.Errorf("error %v, want context.Canceled", err)
+		}
+		if elapsed := time.Since(start); elapsed != 0 {
+			t.Errorf("took %s to notice the cancel", elapsed)
+		}
+		if calls != 1 {
+			t.Errorf("%d calls, want 1", calls)
+		}
+	})
+}
+
+func cancelOnRetryWait(t *testing.T, sleep func(context.Context, time.Duration) error, cancel context.CancelFunc) func(context.Context, time.Duration) error {
+	t.Helper()
+	return func(ctx context.Context, wait time.Duration) error {
+		cancel()
+		if !errors.Is(ctx.Err(), context.Canceled) {
+			t.Fatal("the retry wait did not receive the run's cancellation")
+		}
+		return sleep(ctx, wait)
 	}
 }
 
@@ -537,7 +557,8 @@ func TestWhich503sAreRetried(t *testing.T) {
 		{"scaleCluster", false},
 		// The instance group resource waits this one out itself.
 		{"scaleInstanceGroup", false},
-		{"mintToken", false},
+		// A mint only issues a token. The contract calls its 503 a transient failure.
+		{"mintToken", true},
 		{"updateNetwork", false},
 	}
 	for _, c := range cases {
@@ -623,6 +644,48 @@ type trackedBody struct {
 }
 
 func (b *trackedBody) Close() error { *b.closed = true; return nil }
+
+func TestRateLimitWaitsShareOneBudget(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var sends int
+		refusal := &closeTracking{status: http.StatusTooManyRequests, retryAfter: "120"}
+		rt := newRateLimitTransport(retryTransportFunc(func(req *http.Request) (*http.Response, error) {
+			sends++
+			return refusal.RoundTrip(req)
+		}))
+		rt.jitter = func(time.Duration) time.Duration { return 0 }
+
+		started := time.Now()
+		resp, err := send(t.Context(), t, rt, http.MethodGet, "https://api.example/v1/regions", "")
+		if err == nil || !strings.Contains(err.Error(), "req-9") || resp != nil {
+			t.Errorf("got response %v, error %v, want the platform refusal with its request ID", resp, err)
+		}
+		if elapsed := time.Since(started); sends != 3 || elapsed != 4*time.Minute {
+			t.Errorf("sent %d requests over %s, want 3 over 4m before refusing the wait beyond the budget", sends, elapsed)
+		}
+	})
+}
+
+func TestRateLimitDrainsOnlyTheDiagnosticPrefix(t *testing.T) {
+	const prefix = 64 << 10
+	source := &io.LimitedReader{R: strings.NewReader(strings.Repeat("x", 2*prefix)), N: 2 * prefix}
+	var closed bool
+	var sends int
+	rt := noWaitRetry(retryTransportFunc(func(_ *http.Request) (*http.Response, error) {
+		sends++
+		if sends == 1 {
+			return &http.Response{StatusCode: http.StatusTooManyRequests, Body: &trackedBody{Reader: source, closed: &closed}}, nil
+		}
+		return &http.Response{StatusCode: http.StatusOK, Body: http.NoBody}, nil
+	}))
+	resp, err := send(t.Context(), t, rt, http.MethodGet, "https://api.example/v1/regions", "")
+	if err != nil || resp.StatusCode != http.StatusOK || sends != 2 {
+		t.Fatalf("retry result = %v, %v after %d sends, want 200 on the second response", resp, err, sends)
+	}
+	if source.N != prefix || !closed {
+		t.Errorf("retry left %d bytes unread and closed = %v, want %d and true", source.N, closed, prefix)
+	}
+}
 
 // A refused wait hands back no response for the caller to close, so the
 // transport has to close it, or the connection under it is never reused.
@@ -1000,6 +1063,221 @@ type orderedTransport struct {
 func (t orderedTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	*t.order = append(*t.order, "send")
 	return t.base.RoundTrip(req)
+}
+
+type retryTransportFunc func(*http.Request) (*http.Response, error)
+
+func (f retryTransportFunc) RoundTrip(req *http.Request) (*http.Response, error) { return f(req) }
+
+func gatewayAnswer() *http.Response {
+	return &http.Response{StatusCode: http.StatusGatewayTimeout, Status: "504 Gateway Timeout",
+		Header: make(http.Header), Body: io.NopCloser(strings.NewReader(`{}`))}
+}
+
+func TestExpiredTokenMintCannotConfirmAnUnsentDelete(t *testing.T) {
+	for _, c := range []struct {
+		name   string
+		status int
+		err    error
+	}{
+		{"bad gateway", http.StatusBadGateway, nil},
+		{"gateway timeout", http.StatusGatewayTimeout, nil},
+		{"dropped connection", 0, io.ErrUnexpectedEOF},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) { checkExpiredMintDelete(t, &failingMintAPI{status: c.status, err: c.err}) })
+		})
+	}
+}
+
+type failingMintAPI struct {
+	status         int
+	err            error
+	mints, deletes int
+}
+
+func (a *failingMintAPI) RoundTrip(req *http.Request) (*http.Response, error) {
+	status, body := http.StatusOK, "{}"
+	operation, _ := k0rdent.OperationIDFromContext(req.Context())
+	switch {
+	case operation == mintTokenOperation:
+		_ = req.Body.Close()
+		a.mints++
+		switch {
+		case a.mints == 1:
+			body = `{"access_token":"test-ephemeral-token","token_type":"Bearer","expires_in":1}`
+		case a.mints <= 7:
+			status = http.StatusTooManyRequests
+		case a.err != nil:
+			return nil, a.err
+		default:
+			status = a.status
+		}
+	case req.Method == http.MethodDelete:
+		a.deletes++
+	}
+	return &http.Response{StatusCode: status, Status: http.StatusText(status),
+		Header: http.Header{"Content-Type": {"application/json"}}, Body: io.NopCloser(strings.NewReader(body))}, nil
+}
+
+func checkExpiredMintDelete(t *testing.T, api *failingMintAPI) {
+	confirms := 0
+	client, err := k0rdent.New("https://example.invalid",
+		k0rdent.WithCredential(k0rdent.NewAPIKeyCredential("test-api-key", nil)), k0rdent.WithTransport(noWaitRetry(api)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	read := func(ctx context.Context) error {
+		resp, err := client.GetNetwork(ctx, "region", "project", "network")
+		if err != nil {
+			return err
+		}
+		return resp.Body.Close()
+	}
+	if err := read(t.Context()); err != nil {
+		t.Fatalf("prime the token cache: %v", err)
+	}
+	<-time.After(time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	ctx = confirmBeforeAnyResend(ctx, func(ctx context.Context) error {
+		confirms++
+		return read(ctx)
+	})
+	history, ok := ctx.Value(resendUnansweredKey{}).(*resendHistory)
+	if !ok {
+		t.Fatal("missing delete retry history")
+	}
+	if _, err := client.DeleteNetwork(ctx, "region", "project", "network"); !errors.Is(err, k0rdent.ErrTokenMint) {
+		t.Errorf("delete error = %v, want the mint failure", err)
+	}
+	if ctx.Err() != nil || api.mints != 8 || api.deletes != 0 || confirms != 0 || history.unanswered {
+		t.Errorf("delete context = %v, mints = %d, sends = %d, confirms = %d, unanswered = %t; want an immediate mint error after 7 attempts",
+			ctx.Err(), api.mints, api.deletes, confirms, history.unanswered)
+	}
+}
+
+func TestReviewFinalDeleteReadClearsConfirmationState(t *testing.T) {
+	var reads, confirmations int
+	var finalOnRead, historyOnRead bool
+	rt := noWaitRetry(retryTransportFunc(func(req *http.Request) (*http.Response, error) {
+		if req.Method == http.MethodGet {
+			reads++
+			_, finalOnRead = req.Context().Value(confirmUnansweredDeleteKey{}).(func(context.Context) error)
+			_, historyOnRead = req.Context().Value(resendUnansweredKey{}).(*resendHistory)
+		}
+		return gatewayAnswer(), nil
+	}))
+	rt.retries = 0
+	ctx := confirmBeforeAnyResend(context.Background(), func(ctx context.Context) error {
+		confirmations++
+		if confirmations > 1 {
+			return errDeleteTargetGone
+		}
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://test.invalid", nil)
+		if err != nil {
+			return err
+		}
+		_, err = rt.RoundTrip(req)
+		return err
+	})
+	req, err := http.NewRequestWithContext(ctx, http.MethodDelete, "http://test.invalid", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := rt.RoundTrip(req); err != nil {
+		t.Error(err)
+	}
+	if confirmations != 1 || reads != 1 || finalOnRead || historyOnRead {
+		t.Errorf("confirmations=%d reads=%d finalOnRead=%v historyOnRead=%v; want one confirmation with cleared read state",
+			confirmations, reads, finalOnRead, historyOnRead)
+	}
+}
+
+func TestHeldWriteConfirmationReadClearsConfirmationState(t *testing.T) {
+	var reads, confirmations int
+	rt := noWaitRetry(retryTransportFunc(func(req *http.Request) (*http.Response, error) {
+		if req.Method == http.MethodGet {
+			reads++
+		}
+		return gatewayAnswer(), nil
+	}))
+	rt.retries = 1
+	ctx := confirmBeforeAnyResend(context.Background(), func(ctx context.Context) error {
+		confirmations++
+		if confirmations > 1 {
+			return errDeleteTargetGone
+		}
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://test.invalid", nil)
+		if err != nil {
+			return err
+		}
+		_, err = rt.RoundTrip(req)
+		return err
+	})
+	history, ok := ctx.Value(resendUnansweredKey{}).(*resendHistory)
+	if !ok {
+		t.Fatal("no resend history")
+	}
+	if err := confirmHeldWrite(ctx); err != nil {
+		t.Errorf("held-write confirmation returned %v", err)
+	}
+	if confirmations != 1 || reads != 2 || history.unanswered {
+		t.Errorf("confirmations=%d reads=%d deleteUnanswered=%v; want one confirmation and two reads without marking the DELETE unanswered",
+			confirmations, reads, history.unanswered)
+	}
+}
+
+func TestDeleteResendReadClearsConfirmationState(t *testing.T) {
+	var reads, confirmations int
+	var finalOnRead, historyOnRead bool
+	rt := noWaitRetry(retryTransportFunc(func(req *http.Request) (*http.Response, error) {
+		if req.Method == http.MethodGet {
+			reads++
+			_, hasFinal := req.Context().Value(confirmUnansweredDeleteKey{}).(func(context.Context) error)
+			_, hasHistory := req.Context().Value(resendUnansweredKey{}).(*resendHistory)
+			finalOnRead = finalOnRead || hasFinal
+			historyOnRead = historyOnRead || hasHistory
+		}
+		return gatewayAnswer(), nil
+	}))
+	rt.retries = 1
+	ctx := confirmBeforeAnyResend(context.Background(), func(ctx context.Context) error {
+		confirmations++
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://test.invalid", nil)
+		if err != nil {
+			return err
+		}
+		_, err = rt.RoundTrip(req)
+		return err
+	})
+	if _, err := send(ctx, t, rt, http.MethodDelete, "http://test.invalid", ""); err != nil {
+		t.Error(err)
+	}
+	if confirmations != 2 || reads != 4 || finalOnRead || historyOnRead {
+		t.Errorf("confirmations=%d reads=%d finalOnRead=%v historyOnRead=%v; want two confirmations and four reads with cleared state",
+			confirmations, reads, finalOnRead, historyOnRead)
+	}
+}
+
+func TestReviewDeleteReconcilesWhenBackoffExceedsDeadline(t *testing.T) {
+	confirmations := 0
+	rt := noWaitRetry(retryTransportFunc(func(*http.Request) (*http.Response, error) {
+		return gatewayAnswer(), nil
+	}))
+	rt.retries = 1
+	rt.backoffBase = time.Hour
+	rt.jitter = func(d time.Duration) time.Duration { return d }
+	ctx, cancel := context.WithTimeout(context.Background(), time.Millisecond)
+	defer cancel()
+	ctx = confirmBeforeAnyResend(ctx, func(context.Context) error {
+		confirmations++
+		return errDeleteTargetGone
+	})
+	_, err := send(ctx, t, rt, http.MethodDelete, "http://test.invalid", "")
+	if !errors.Is(err, errDeleteTargetGone) || confirmations != 1 {
+		t.Errorf("error=%v confirmations=%d, want reconciliation when the backoff cannot fit the deadline", err, confirmations)
+	}
 }
 
 // droppingTransport drops the first connection before any answer.

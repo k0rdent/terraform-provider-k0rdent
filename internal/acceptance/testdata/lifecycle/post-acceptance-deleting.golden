@@ -1,0 +1,69 @@
+# row: keep timeout, interrupt with token, hard kill
+
+== config slow, keep, create 2s
+
+== terraform apply -auto-approve
+exit 1
+requests:
+  GET /v1/regions/global/projects?offset=0&limit=500&search=demo -> 200
+  GET /v1/regions/us-texas-1/compute/cluster-types/gpu-training -> 200
+  GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-post-acceptance-deleting -> 404
+  (repeated)
+  POST /v1/regions/us-texas-1/projects/demo/compute/clusters -> 201 {"clusterType":"/v1/regions/us-texas-1/compute/cluster-types/gpu-training","displayName":"fake-creates-slowly","id":"lc-post-acceptance-deleting","nodePools":[{"id":"gpu-workers","nodeCount":2}],"tags":{"terraform-provider-k0rdent/create-token":"<token-1>"}}
+  GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-post-acceptance-deleting -> 200
+  GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-post-acceptance-deleting/runtime/events?limit=500 -> 200
+output:
+  planned_change k0rdent_kubernetes_cluster.test create
+  Plan: 1 to add, 0 to change, 0 to destroy.
+  error [k0rdent_kubernetes_cluster.test] The unfinished cluster create is being torn down
+    | The platform reports the cluster as "deleting". Don't send another delete. Plan again after the cluster answers 404.
+  error [] Resource postcondition failed
+    | The cluster is not active.
+state:
+  k0rdent_kubernetes_cluster.test status="tainted"
+    adopt_only = null
+    allow_replace = null
+    api_endpoint = null
+    cluster_ca_certificate = null
+    cluster_type = "/v1/regions/us-texas-1/compute/cluster-types/gpu-training"
+    cluster_type_resolved = null
+    create_receipt_digest = null
+    create_token = null
+    description = null
+    display_name = "fake-creates-slowly"
+    id = "lc-post-acceptance-deleting"
+    kubernetes_version = null
+    node_count = null
+    node_pool.gpu-workers.labels.accelerator = "gpu"
+    node_pool.gpu-workers.labels.node.kubernetes.io/gpu = "true"
+    node_pool.gpu-workers.node_count = 2
+    node_pool.gpu-workers.taints[0].effect = "NoExecute"
+    node_pool.gpu-workers.taints[0].key = "accelerator"
+    node_pool.gpu-workers.taints[0].value = null
+    node_pool.gpu-workers.taints[1].effect = "NoSchedule"
+    node_pool.gpu-workers.taints[1].key = "gpu"
+    node_pool.gpu-workers.taints[1].value = "reserved"
+    on_create_timeout = "keep"
+    on_destroy_busy = null
+    on_failed = null
+    project = "demo"
+    region = "us-texas-1"
+    security_groups = []
+    self_link = null
+    ssh_access = null
+    ssh_public_keys_wo = null
+    state = "deleting"
+    storage_ceiling_gib = null
+    tags = null
+    tags_all = {}
+    timeouts.create = "2s"
+    timeouts.delete = null
+    timeouts.update = null
+    uid = "<uid-1>"
+    vpc = null
+    private cluster_create = {"uid":"<uid-1>","execution":"<execution-1>"}
+    private ownership_digests = {"Token":"<digest-1>","Receipt":""}
+    private ssh_access_recorded = true
+    private ssh_key_fingerprints = {}
+    private uid = "<uid-1>"
+    identity {"id":"lc-post-acceptance-deleting","project":"demo","region":"us-texas-1"}

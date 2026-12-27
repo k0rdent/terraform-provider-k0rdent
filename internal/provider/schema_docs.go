@@ -5,107 +5,19 @@ import (
 	"reflect"
 	"strconv"
 	"strings"
-	"time"
 	"unicode"
 
-	"github.com/hashicorp/terraform-plugin-framework-timeouts/resource/timeouts"
 	aschema "github.com/hashicorp/terraform-plugin-framework/action/schema"
 	dschema "github.com/hashicorp/terraform-plugin-framework/datasource/schema"
+	"github.com/hashicorp/terraform-plugin-framework/diag"
 	eschema "github.com/hashicorp/terraform-plugin-framework/ephemeral/schema"
 	lschema "github.com/hashicorp/terraform-plugin-framework/list/schema"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/defaults"
-	"github.com/hashicorp/terraform-plugin-framework/schema/validator"
+
+	"github.com/k0rdent/terraform-provider-k0rdent/internal/provider/schemaprose"
+	"github.com/k0rdent/terraform-provider-k0rdent/internal/provider/schemawalk"
 )
-
-const (
-	forcesReplacementMarker   = "**Forces replacement**"
-	canForceReplacementMarker = "**Can force replacement**"
-
-	// RequiresReplaceIf uses its own description. RequiresReplace uses this one.
-	requiresReplaceDescription    = "If the value of this attribute changes, Terraform will destroy and recreate the resource."
-	descOperationTimeoutSetSuffix = "` sets it."
-)
-
-// ModifyPlan handles replacement of top-level region and project (scope.go).
-type scopeRole int
-
-const (
-	notScope scopeRole = iota
-	scopeReplaces
-	regionInProject
-)
-
-func scopeOf(attrs reflect.Value, path string, resource bool) scopeRole {
-	switch {
-	case !resource || (path != nameRegion && path != nameProject):
-		return notScope
-	case path == nameRegion && attrs.MapIndex(reflect.ValueOf(nameProject)).IsValid():
-		return regionInProject
-	default:
-		return scopeReplaces
-	}
-}
-
-// Framework maps hold struct values in interfaces. Updating a description needs a copy.
-func walkSchema(m reflect.Value, prefix string, visit func(string, reflect.Value) reflect.Value) {
-	if !m.IsValid() {
-		return
-	}
-	for it := m.MapRange(); it.Next(); {
-		v := concrete(it.Value())
-		if !v.IsValid() {
-			continue
-		}
-		path := prefix + it.Key().String()
-		if edited := visit(path, v); edited.IsValid() {
-			m.SetMapIndex(it.Key(), edited)
-		}
-		for _, nested := range nestedMaps(v) {
-			walkSchema(nested, path+".", visit)
-		}
-	}
-}
-
-func concrete(v reflect.Value) reflect.Value {
-	for v.IsValid() && (v.Kind() == reflect.Interface || v.Kind() == reflect.Pointer) {
-		v = v.Elem()
-	}
-	if v.Kind() != reflect.Struct {
-		return reflect.Value{}
-	}
-	return v
-}
-
-func nestedMaps(v reflect.Value) []reflect.Value {
-	var out []reflect.Value
-	for _, holder := range []reflect.Value{v, v.FieldByName("NestedObject")} {
-		if !holder.IsValid() {
-			continue
-		}
-		for _, name := range []string{"Attributes", "Blocks"} {
-			if m := holder.FieldByName(name); m.IsValid() {
-				out = append(out, m)
-			}
-		}
-	}
-	return out
-}
-
-func listField(v reflect.Value, name string) []any {
-	if !v.IsValid() {
-		return nil
-	}
-	f := v.FieldByName(name)
-	if !f.IsValid() {
-		return nil
-	}
-	out := make([]any, f.Len())
-	for i := range out {
-		out[i] = f.Index(i).Interface()
-	}
-	return out
-}
 
 type describer interface {
 	MarkdownDescription(context.Context) string
@@ -155,41 +67,50 @@ func defaultValue(ctx context.Context, v reflect.Value) (string, bool) {
 type factWriter struct {
 	kind    string
 	guarded bool
+	diags   *diag.Diagnostics
 }
 
-func documentResourceSchema(s *schema.Schema) {
+func documentResourceSchema(s *schema.Schema, diags *diag.Diagnostics) {
 	_, guarded := s.Attributes[allowReplaceAttribute]
-	factWriter{kind: nameResource, guarded: guarded}.document(s.Attributes, s.Blocks)
+	factWriter{diags: diags, kind: nameResource, guarded: guarded}.document(s.Attributes, s.Blocks)
 }
 
-func documentDataSourceSchema(s *dschema.Schema) {
-	factWriter{}.document(s.Attributes, s.Blocks)
+func documentDataSourceSchema(s *dschema.Schema, diags *diag.Diagnostics) {
+	factWriter{diags: diags}.document(s.Attributes, s.Blocks)
 }
 
-func documentListSchema(s *lschema.Schema) {
-	factWriter{}.document(s.Attributes, s.Blocks)
+func documentListSchema(s *lschema.Schema, diags *diag.Diagnostics) {
+	factWriter{diags: diags}.document(s.Attributes, s.Blocks)
 }
 
-func documentEphemeralSchema(s *eschema.Schema) {
-	factWriter{kind: "ephemeral resource"}.document(s.Attributes, s.Blocks)
+func documentEphemeralSchema(s *eschema.Schema, diags *diag.Diagnostics) {
+	factWriter{diags: diags, kind: "ephemeral resource"}.document(s.Attributes, s.Blocks)
 }
 
-func documentActionSchema(s *aschema.Schema) {
-	factWriter{kind: nameAction}.document(s.Attributes, s.Blocks)
+func documentActionSchema(s *aschema.Schema, diags *diag.Diagnostics) {
+	factWriter{diags: diags, kind: nameAction}.document(s.Attributes, s.Blocks)
 }
 
 func (w factWriter) document(attributes, blocks any) {
 	attrs, blks := reflect.ValueOf(attributes), reflect.ValueOf(blocks)
 	if w.kind != "" {
-		describeTimeouts(blks)
+		describeTimeouts(blks, w.render)
 	}
 	ctx := context.Background()
-	walkSchema(attrs, "", func(path string, v reflect.Value) reflect.Value {
+	schemawalk.Walk(attrs, "", func(path string, v reflect.Value) reflect.Value {
 		return withFacts(v, w.facts(ctx, v, scopeOf(attrs, path, w.kind == nameResource)))
 	})
-	walkSchema(blks, "", func(_ string, v reflect.Value) reflect.Value {
+	schemawalk.Walk(blks, "", func(_ string, v reflect.Value) reflect.Value {
 		return withFacts(v, w.facts(ctx, v, notScope))
 	})
+}
+
+func (w factWriter) render(name string, data any) string {
+	text, err := schemaprose.Render(name, data)
+	if err != nil {
+		w.diags.AddError("Cannot render schema description", err.Error())
+	}
+	return text
 }
 
 func (w factWriter) facts(ctx context.Context, v reflect.Value, scope scopeRole) []string {
@@ -198,7 +119,7 @@ func (w factWriter) facts(ctx context.Context, v reflect.Value, scope scopeRole)
 		out = append(out, s)
 	}
 	if def, ok := defaultValue(ctx, v); ok {
-		out = append(out, "Defaults to "+def+".")
+		out = append(out, w.render("default", def))
 	}
 	if limits := validatorDescriptions(ctx, v); len(limits) > 0 {
 		for i, limit := range limits {
@@ -208,7 +129,7 @@ func (w factWriter) facts(ctx context.Context, v reflect.Value, scope scopeRole)
 			}
 			limits[i] = strings.TrimSuffix(string(r), ".") + "."
 		}
-		out = append(out, "**Constraints:** "+strings.Join(limits, " "))
+		out = append(out, w.render("constraints", strings.Join(limits, " ")))
 	}
 	a, ok := v.Interface().(interface {
 		IsSensitive() bool
@@ -218,43 +139,36 @@ func (w factWriter) facts(ctx context.Context, v reflect.Value, scope scopeRole)
 		return out
 	}
 	if a.IsSensitive() {
+		name := "sensitive"
 		if w.kind == "ephemeral resource" {
-			out = append(out, "**Sensitive:** Terraform hides it in output, and an ephemeral "+
-				"resource's values are never written to plan or state.")
-		} else {
-			out = append(out, "**Sensitive:** Terraform hides it in plan and apply output, but "+
-				"it's still written to state.")
+			name = "ephemeral-sensitive"
 		}
+		out = append(out, w.render(name, nil))
 	}
 	if a.IsWriteOnly() {
-		out = append(out, "**Write-only:** Terraform sends it to the provider and never writes "+
-			"it to plan or state.")
+		out = append(out, w.render("write-only", nil))
 	}
 	return out
 }
 
 func (w factWriter) replacementSentence(ctx context.Context, v reflect.Value, scope scopeRole) string {
-	guard := ""
-	if w.guarded {
-		guard = " (needs `" + allowReplaceAttribute + " = true`)"
-	}
+	data := struct {
+		Guarded                 bool
+		AllowReplace, Condition string
+	}{Guarded: w.guarded, AllowReplace: allowReplaceAttribute}
 	switch scope {
 	case scopeReplaces:
-		return forcesReplacementMarker + guard + "."
+		return w.render("replace", data)
 	case regionInProject:
-		alone := "A change to `region` alone is refused"
-		if w.guarded {
-			alone += ", `" + allowReplaceAttribute + " = true` or not"
-		}
-		return canForceReplacementMarker + guard + ": when `project` changes with it, to a project in " +
-			"the new region. " + alone + "."
+		return w.render("region-in-project", data)
 	}
 	when, mode := replacementCondition(ctx, v)
 	switch mode {
 	case replacesAlways:
-		return forcesReplacementMarker + guard + "."
+		return w.render("replace", data)
 	case replacesSometimes:
-		return canForceReplacementMarker + guard + ": " + when + "."
+		data.Condition = when
+		return w.render("conditional-replace", data)
 	default:
 		return ""
 	}
@@ -311,89 +225,4 @@ func withFacts(v reflect.Value, facts []string) reflect.Value {
 	out.Set(v)
 	out.FieldByName(field).SetString(strings.TrimRight(f.String(), " ") + suffix)
 	return out
-}
-
-var timeoutOperations = map[string]string{
-	nameCreate: "Bounds the whole create, including the wait until the platform reports it ready.",
-	"read":     "Bounds the whole read.",
-	"update":   "Bounds the whole update, including the wait until the platform settles.",
-	nameDelete: "Bounds the whole destroy, including the wait until the platform reports it gone.",
-	"open":     "Bounds opening it, including the wait while the cluster is creating or updating.",
-	"invoke":   "Bounds the whole invocation, including any wait until the platform settles.",
-}
-
-func timeoutBlock(blocks reflect.Value) reflect.Value {
-	if !blocks.IsValid() {
-		return reflect.Value{}
-	}
-	return concrete(blocks.MapIndex(reflect.ValueOf(nameTimeouts)))
-}
-
-func describeTimeouts(blocks reflect.Value) {
-	block := timeoutBlock(blocks)
-	if !block.IsValid() {
-		return
-	}
-	hardware, hasHardwareTimeouts := block.Interface().(hardwareTimeoutBlock)
-	if hasHardwareTimeouts {
-		block = reflect.ValueOf(hardware.Block)
-	}
-	attrs := block.FieldByName("Attributes")
-	for it := attrs.MapRange(); it.Next(); {
-		name := it.Key().String()
-		long := hasHardwareTimeouts && (name == nameCreate || name == nameDelete)
-		describeTimeout(name, attrs, it.Key(), concrete(it.Value()), long)
-	}
-	which := "Each operation left out defaults"
-	if hasHardwareTimeouts {
-		which = "By default, `create` and `delete` each wait up to `" + shortDuration(DefaultLongOperationTimeout) +
-			"`. Every other operation defaults"
-	}
-	out := reflect.New(block.Type()).Elem()
-	out.Set(block)
-	out.FieldByName("MarkdownDescription").SetString("How long each operation may take before it fails. " + which +
-		" to the provider's `operation_timeout`. That timeout is `" + shortDuration(DefaultOperationTimeout) +
-		"` unless the provider block or `" + EnvVar(envOperationTimeout) + descOperationTimeoutSetSuffix)
-	blocks.SetMapIndex(reflect.ValueOf(nameTimeouts), out)
-}
-
-func describeTimeout(name string, attrs, key, attr reflect.Value, long bool) {
-	out := reflect.New(attr.Type()).Elem()
-	out.Set(attr)
-	field := out.FieldByName("MarkdownDescription")
-	sentence := "Left out, it defaults to the provider's `operation_timeout`, which is `" +
-		shortDuration(DefaultOperationTimeout) + "` unless the provider block or `" +
-		EnvVar(envOperationTimeout) + descOperationTimeoutSetSuffix
-	if long {
-		sentence = longTimeoutDefaultSentence()
-	}
-	field.SetString(strings.TrimSpace(timeoutOperations[name] + " " + sentence))
-	// The library accepts negative durations, which withTimeout would treat as the default.
-	out.FieldByName("Validators").Set(reflect.ValueOf([]validator.String{positiveDuration}))
-	attrs.SetMapIndex(key, out)
-}
-
-func longTimeoutDefaultSentence() string {
-	return "Left out, it defaults to `" + shortDuration(DefaultLongOperationTimeout) +
-		"`, or to the provider's `operation_timeout` once the provider block or `" +
-		EnvVar(envOperationTimeout) + descOperationTimeoutSetSuffix
-}
-
-type hardwareTimeoutBlock struct{ schema.Block }
-
-// Building or freeing hardware can outlast the default operation timeout.
-func hardwareTimeouts(ctx context.Context) schema.Block {
-	return hardwareTimeoutBlock{timeouts.Block(ctx, timeouts.Opts{Create: true, Update: true, Delete: true})}
-}
-
-// Use 30m rather than Go's 30m0s.
-func shortDuration(d time.Duration) string {
-	s := d.String()
-	if strings.HasSuffix(s, "m0s") {
-		s = strings.TrimSuffix(s, "0s")
-	}
-	if strings.HasSuffix(s, "h0m") {
-		s = strings.TrimSuffix(s, "0m")
-	}
-	return s
 }

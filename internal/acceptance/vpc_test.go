@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/hashicorp/hcl/v2/hclwrite"
+	"github.com/hashicorp/terraform-plugin-go/tfprotov6"
 	"github.com/hashicorp/terraform-plugin-testing/helper/resource"
 	"github.com/hashicorp/terraform-plugin-testing/plancheck"
 	"github.com/hashicorp/terraform-plugin-testing/terraform"
@@ -250,6 +251,47 @@ func TestAccVPC_SecurityGroupsEmptyMeansDefault(t *testing.T) {
 	})
 }
 
+func TestAccVPC_BindingDestroyAfterItsOwnerIsGone(t *testing.T) {
+	fakeOnly(t, "it checks writes to a VPC whose owner was destroyed in another workspace")
+	t.Parallel()
+	const cluster, group = "acc-binding-gone-vpc", "acc-binding-gone-group"
+	project := ownProject(t, "acc-binding-gone-project")
+	owner := newCLIRun(t)
+	owner.write(inProject(project, vpcOwnerConfig(cluster)))
+	owner.destroyOnCleanup()
+	owner.must("apply", "-auto-approve")
+	vpc, err := clusterVPC(project, cluster)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	binding := newCLIRun(t)
+	binding.write(inProject(project, securityGroupConfig(group, false)+fmt.Sprintf(`
+resource %q "test" {
+  vpc             = %q
+  security_groups = [%s.test.id]
+}
+`, vpcBindingType, vpc, securityGroupType)))
+	binding.destroyOnCleanup()
+	binding.must("apply", "-auto-approve")
+	mustSay(t, "binding state before owner destroy", binding.must("state", "show", vpcBindingAddr), vpc, group)
+
+	owner.must("destroy", "-auto-approve")
+	path := "/v1/regions/" + accRegion + "/projects/" + project + "/networking/vpcs/" + vpc
+	if status, _, readErr := readFake(path); readErr != nil || status != http.StatusNotFound {
+		t.Fatalf("VPC read after owner destroy answered %d: %v", status, readErr)
+	}
+	before, err := fakeServed(http.MethodPost, path)
+	if err != nil || before != 1 {
+		t.Fatalf("binding apply sent %d writes to the VPC, want 1: %v", before, err)
+	}
+	binding.must("destroy", "-auto-approve", "-refresh=false")
+	requireNoManagedState(t, binding)
+	if after, err := fakeServed(http.MethodPost, path); err != nil || after != before {
+		t.Fatalf("binding destroy sent %d writes to the missing VPC: %v", after-before, err)
+	}
+}
+
 // A binding changed outside Terraform has to produce a plan.
 //
 // Someone swaps a VPC's security groups in the console and the plan has to
@@ -469,19 +511,25 @@ func awaitVPCSettledWith(api acceptanceAPI, project, vpc string) error {
 
 // mintFakeToken mints a bearer with the provider's credential. In a real-API
 // run it's the harness's kept token, see mintRealToken.
-func mintFakeToken() (string, error) {
-	return mintFakeTokenWith(currentAcceptanceAPI(), os.Getenv(provider.EnvVar("CLIENT_ID")), os.Getenv(provider.EnvVar("CLIENT_SECRET")))
+func mintFakeToken() (string, error) { return mintFakeTokenContext(context.Background()) }
+
+func mintFakeTokenContext(ctx context.Context) (string, error) {
+	return mintFakeTokenWith(ctx, currentAcceptanceAPI(), os.Getenv(provider.EnvVar("CLIENT_ID")), os.Getenv(provider.EnvVar("CLIENT_SECRET")))
 }
 
-func mintFakeTokenWith(api acceptanceAPI, clientID, clientSecret string) (string, error) {
+func mintFakeTokenWith(ctx context.Context, api acceptanceAPI, clientID, clientSecret string) (string, error) {
 	if api.real {
-		return mintRealToken()
+		return mintRealTokenContext(ctx)
 	}
 	payload := []byte(fmt.Sprintf(
 		`{"grant_type":"client_credentials","client_id":%q,"client_secret":%q}`, clientID, clientSecret))
 
-	resp, err := api.client.Post(api.endpoint+"/v1/regions/global/auth/token",
-		"application/json", bytes.NewReader(payload))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, api.endpoint+"/v1/regions/global/auth/token", bytes.NewReader(payload))
+	if err != nil {
+		return "", err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := api.client.Do(req)
 	if err != nil {
 		return "", err
 	}
@@ -594,6 +642,58 @@ func TestAccVPC_PeeringTimeoutsChangeInPlace(t *testing.T) {
 			{Config: withTimeouts, PlanOnly: true},
 		},
 	})
+}
+
+func TestAccVPC_PeeringCreateWarnsAfterUpdatedObjectDisappears(t *testing.T) {
+	t.Parallel()
+	fakeOnly(t, "it deletes and creates peerings directly against the fake")
+	const owner, id, otherID = "acc-peer-refresh-owner", "acc-peer-refresh", "acc-peer-refresh-existing"
+	const vpc = "vpc-" + owner
+	remote := "/v1/regions/" + accRegion + "/projects/other/networking/vpcs/vpc-inference"
+	collection := "/v1/regions/" + accRegion + "/projects/" + accProject + "/networking/vpcs/" + vpc + "/peerings"
+	c := newCLIRunWithConfig(t, func() string { return pipelineFastMirror.rc(t) })
+	base := peeringConfig(owner, id, remote)
+	c.write(base)
+	c.must("init", "-input=false")
+	c.must("apply", "-auto-approve")
+	c.destroyOnCleanup()
+
+	withTimeout := strings.Replace(base, "remote_vpc", "timeouts {\n    create = \"30m\"\n  }\n  remote_vpc", 1)
+	c.write(string(hclwrite.Format([]byte(withTimeout))))
+	mustSay(t, "timeout update", c.must("apply", "-auto-approve"), "0 added, 1 changed, 0 destroyed")
+	deletePeeringOutOfBand(t, collection+"/"+id)
+	if err := postFake(collection, fmt.Sprintf(`{"id":%q,"remoteVpc":%q}`, otherID, remote)); err != nil {
+		t.Fatal(err)
+	}
+	otherPath := collection + "/" + otherID
+	t.Cleanup(func() { deletePeeringOutOfBand(t, otherPath) })
+	waitForPeeringOutOfBand(t, otherPath, http.StatusOK, `"state":"active"`)
+
+	mustSay(t, "create plan after refresh", c.must("plan"),
+		"1 to add, 0 to change, 0 to destroy",
+		fmt.Sprintf(`The VPC peering %q already declares`, otherID),
+		"terraform import <address> "+scopedImport(vpc)+"/"+otherID)
+}
+
+func deletePeeringOutOfBand(t *testing.T, path string) {
+	t.Helper()
+	if status, _, err := callFake(http.MethodDelete, path); err != nil || status != http.StatusNoContent {
+		t.Fatalf("deleting %s out of band: HTTP %d, %v", path, status, err)
+	}
+	waitForPeeringOutOfBand(t, path, http.StatusNotFound, "")
+}
+
+func waitForPeeringOutOfBand(t *testing.T, path string, wantStatus int, bodyContains string) {
+	t.Helper()
+	if !testwait.Within(context.Background(), 10*time.Second, 10*time.Millisecond, func(context.Context) bool {
+		status, body, err := callFake(http.MethodGet, path)
+		if err != nil || (status != http.StatusNotFound && status != http.StatusOK) {
+			t.Fatalf("reading %s out of band: HTTP %d, %v", path, status, err)
+		}
+		return status == wantStatus && strings.Contains(string(body), bodyContains)
+	}) {
+		t.Fatalf("GET %s never returned HTTP %d with %q", path, wantStatus, bodyContains)
+	}
 }
 
 // The API has no update for a peering, so a description added to one is
@@ -861,4 +961,76 @@ func checkVPCHolds(project, vpc string, want ...string) resource.TestCheckFunc {
 		}
 		return nil
 	}
+}
+
+func TestAccVPC_PeeringMissingRemote(t *testing.T) {
+	t.Parallel()
+	fakeOnly(t, countsServed)
+	const cluster, group = "acc-plan-near", "acc-plan-far"
+	c := newCLIRun(t)
+	local := vpcOwnerConfig(cluster)
+	c.write(local)
+	c.destroyOnCleanup()
+	t.Cleanup(func() { c.write(local) })
+	c.must("apply", "-auto-approve")
+
+	t.Run("missing", func(t *testing.T) {
+		const missing = "vpc-acc-never-created"
+		c.write(peeringConfig(cluster, "acc-plan-peer", missing))
+		out, code := c.runCode("plan", "-detailed-exitcode")
+		if code != 1 || !strings.Contains(out, missing) || !regexp.MustCompile("(?i)not found|does not exist|no such|could not find|cannot find").MatchString(out) {
+			t.Errorf("expected a plan error naming the missing remote, got exit %d:\n%s", code, out)
+		}
+	})
+	// The owner is being created in this plan. Both its computed VPC and
+	// the literal id with an explicit dependency must be allowed.
+	for _, remote := range []string{instanceGroupType + ".test.vpc", fmt.Sprintf("%q", "vpc-"+group)} {
+		t.Run(remote, func(_ *testing.T) {
+			c.write(local + instanceGroupConfig(group, 1) + fmt.Sprintf(`
+resource %q "test" {
+  id         = "acc-plan-peer"
+  vpc        = "vpc-%s"
+  remote_vpc = %s
+  depends_on = [%s.test]
+}
+`, peeringType, cluster, remote, instanceGroupType))
+			c.must("plan")
+		})
+	}
+}
+
+// Reuse even the protocol server across CLI commands. Only the first plan
+// has an owner that could create the literal remote VPC.
+func TestAccVPC_PendingOwnerIsScopedToOnePlan(t *testing.T) {
+	t.Parallel()
+	fakeOnly(t, "the remote VPC must be absent")
+	server, err := protoV6[provider.ProviderTypeName]()
+	if err != nil {
+		t.Fatal(err)
+	}
+	const group = "acc-pending-remote"
+	const peer = `
+resource %q "test" {
+  id         = "acc-pending-peer"
+  vpc        = "vpc-acc-pending-local"
+  remote_vpc = "vpc-%s"%s
+}
+`
+	accTest(t, resource.TestCase{
+		ProtoV6ProviderFactories: map[string]func() (tfprotov6.ProviderServer, error){
+			provider.ProviderTypeName: func() (tfprotov6.ProviderServer, error) { return server, nil },
+		},
+		Steps: []resource.TestStep{
+			{
+				Config:             instanceGroupConfig(group, 1) + fmt.Sprintf(peer, peeringType, group, "\n  depends_on = ["+instanceGroupType+".test]"),
+				PlanOnly:           true,
+				ExpectNonEmptyPlan: true,
+			},
+			{
+				Config:      fmt.Sprintf(peer, peeringType, group, ""),
+				PlanOnly:    true,
+				ExpectError: regexp.MustCompile("(?s)Remote VPC not found.*vpc-" + group),
+			},
+		},
+	})
 }

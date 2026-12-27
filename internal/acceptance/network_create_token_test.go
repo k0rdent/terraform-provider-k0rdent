@@ -46,11 +46,7 @@ func TestAccNetwork_CreateResumesOnlyWithItsToken(t *testing.T) { //nolint:paral
 	if err := postFake(collection, body); err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() {
-		if status, result := sendFake(t, http.MethodDelete, api, ""); status != http.StatusNoContent && status != http.StatusNotFound {
-			t.Errorf("remove fixture network: HTTP %d %s", status, result)
-		}
-	})
+	t.Cleanup(func() { deleteFakeFixture(t, api) })
 	uid := fakeUID(t, api)
 	noCreates := countRequests(t, http.MethodPost, collection)
 	config := strings.Replace(evpnConfig(name, "acceptance"), `  display_name`, `  create_token = var.create_token
@@ -66,8 +62,8 @@ variable "create_token" {
 	if code != 1 {
 		t.Fatalf("a second configuration with another token exited %d:\n%s", code, out)
 	}
-	mustSay(t, "refusing a network held under another token", out, "already exists", "does not exactly match")
-	mustNotSay(t, "refusing a network held under another token", out, "terraform import")
+	mustSay(t, "refusing a network held under another token", out, "already exists", "does not exactly match",
+		"terraform import <address> "+accRegion+"/"+accProject+"/"+name)
 	requireNoManagedState(t, c)
 	noCreates(0)
 

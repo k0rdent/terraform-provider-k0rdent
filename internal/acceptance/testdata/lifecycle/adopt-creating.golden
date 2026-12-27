@@ -29,6 +29,7 @@ state:
 exit 0
 requests:
   GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-adopt-creating -> 200
+  (repeated)
 output:
   planned_change k0rdent_kubernetes_cluster.test["lc-adopt-creating"] update
   warning [k0rdent_kubernetes_cluster.test["lc-adopt-creating"]] Adopt-only keeps the platform value for display_name
@@ -38,6 +39,7 @@ output:
   Apply complete! Resources: 1 imported, 0 added, 1 changed, 0 destroyed.
 state:
   data.k0rdent_kubernetes_clusters.recovery[0] status=""
+    clusters[0].cluster_ca_certificate = null
     clusters[0].id = "lc-adopt-creating"
     clusters[0].project = "demo"
     clusters[0].region = "us-texas-1"
@@ -51,16 +53,28 @@ state:
     adopt_only = true
     allow_replace = null
     api_endpoint = null
+    cluster_ca_certificate = null
     cluster_type = "/v1/regions/us-texas-1/compute/cluster-types/gpu-training"
     cluster_type_resolved = "/v1/regions/us-texas-1/compute/cluster-types/gpu-training/versions/<uid-1>"
+    create_receipt_digest = null
     create_token = null
     description = null
     display_name = "fake-never-settles"
     id = "lc-adopt-creating"
     kubernetes_version = "v1.35.1+k0s.0"
     node_count = 3
+    node_pool.control-plane.labels = null
     node_pool.control-plane.node_count = 1
+    node_pool.control-plane.taints = null
+    node_pool.gpu-workers.labels.accelerator = "gpu"
+    node_pool.gpu-workers.labels.node.kubernetes.io/gpu = "true"
     node_pool.gpu-workers.node_count = 2
+    node_pool.gpu-workers.taints[0].effect = "NoExecute"
+    node_pool.gpu-workers.taints[0].key = "accelerator"
+    node_pool.gpu-workers.taints[0].value = null
+    node_pool.gpu-workers.taints[1].effect = "NoSchedule"
+    node_pool.gpu-workers.taints[1].key = "gpu"
+    node_pool.gpu-workers.taints[1].value = "reserved"
     on_create_timeout = "keep"
     on_destroy_busy = null
     on_failed = null
@@ -80,6 +94,8 @@ state:
     uid = "<uid-2>"
     vpc = "vpc-lc-adopt-creating"
     private cluster_create = {"uid":"<uid-2>","tagDigest":"<digest-1>"}
+    private cluster_version_intent = {"pin":"/v1/regions/us-texas-1/compute/cluster-types/gpu-training"}
+    private ownership_digests = {"Token":"<digest-1>","Receipt":""}
     private ssh_access_recorded = true
     private uid = "<uid-2>"
     identity {"id":"lc-adopt-creating","project":"demo","region":"us-texas-1"}

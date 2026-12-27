@@ -19,10 +19,8 @@ func DecodeListPage(answer behavior.Response) (k0rdent.VPCPeeringPage, error) {
 	if err != nil || page.Peerings != nil {
 		return page, err
 	}
-	failure := k0rdent.NewAPIError(answer.HTTP, answer.Body)
-	failure.Operation = ListOperation
-	failure.Message = "response is missing required array peerings"
-	return k0rdent.VPCPeeringPage{}, failure
+	return k0rdent.VPCPeeringPage{}, k0rdent.NewAPIErrorWithMessage(answer.HTTP, answer.Body, ListOperation,
+		"response is missing required array peerings")
 }
 
 // ListItems walks the peering pages under a local VPC and yields one row at a

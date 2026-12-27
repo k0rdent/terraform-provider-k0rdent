@@ -31,9 +31,19 @@ var failedCreateReplacementPath = path.Root(nameState)
 
 type createVerdict struct {
 	clear, project, resume, replace bool
-	state                           string
-	failedAt                        time.Time
-	diagnostics                     diag.Diagnostics
+	unresolved                      bool
+	// readCut reports a final read the run's interrupt cut short with
+	// nothing adverse received. See clusterCreateObservation.cutReadback.
+	readCut bool
+	// rejected reports a final read that received another object under the
+	// held ID. See rejectedReadback.
+	rejected bool
+	// failedRead reports a wait or final read that ended in a read error, so
+	// nothing shows the cluster failed.
+	failedRead  bool
+	state       string
+	failedAt    time.Time
+	diagnostics diag.Diagnostics
 }
 
 type createEvidence createRecord
@@ -105,6 +115,9 @@ func (e stoppedCreateWait) snapshot() clusterNow { return e.latest }
 type confirmedCreateReadback struct {
 	now          clusterNow
 	tokenMatched bool
+	// another reports an answer naming another object under the held ID:
+	// another UID, or a body the identity checks refused.
+	another bool
 }
 
 func (e confirmedCreateReadback) kind(record createRecord) createEventKind {
@@ -155,84 +168,29 @@ type createTransition struct {
 	finding createFinding
 }
 
-type createTransitionKey struct {
-	evidence createFinding
-	event    createEventKind
-}
-
-var createTransitions = [createEventKindCount][4]createTransition{
-	createEventUnknown: {
-		{keepCreateRecord, createIdentityUnconfirmed},
-		{keepCreateRecord, createIdentityUnconfirmed},
-		{keepCreateRecord, createIdentityUnconfirmed},
-		{keepCreateRecord, createIdentityUnconfirmed},
-	},
-	createEventAccepted: {
-		{acceptCreateRecord, createFromEvidence},
-		{acceptCreateRecord, createFromEvidence},
-		{acceptCreateRecord, createFromEvidence},
-		{acceptCreateRecord, createFromEvidence},
-	},
-	createEventClaimed: {
-		{bindCreateRecord, createFromEvidence},
-		{bindCreateRecord, createFromEvidence},
-		{bindCreateRecord, createFromEvidence},
-		{bindCreateRecord, createFromEvidence},
-	},
-	createEventObserved: {
-		{bindCreateRecord, createFromEvidence},
-		{bindCreateRecord, createFromEvidence},
-		{bindCreateRecord, createFromEvidence},
-		{bindCreateRecord, createFromEvidence},
-	},
-	createEventActive: {
-		{activateCreateRecord, createActive},
-		{activateCreateRecord, createActive},
-		{activateCreateRecord, createActive},
-		{activateCreateRecord, createActive},
-	},
-	createEventCreating: {
-		{learnCreateRecord, createFromEvidence},
-		{learnCreateRecord, createFromEvidence},
-		{learnCreateRecord, createFromEvidence},
-		{learnCreateRecord, createFromEvidence},
-	},
-	createEventStopped: {
-		{keepCreateRecord, createFromEvidence},
-		{keepCreateRecord, createFromEvidence},
-		{keepCreateRecord, createFromEvidence},
-		{keepCreateRecord, createFromEvidence},
-	},
-	createEventFailed: {
-		{keepCreateRecord, createFromEvidence},
-		{keepCreateRecord, createFromEvidence},
-		{keepCreateRecord, createFromEvidence},
-		{keepCreateRecord, createFromEvidence},
-	},
-	createEventFailureWindowOpen: {
-		{keepCreateRecord, createFailureWindowOpen},
-		{keepCreateRecord, createFailureWindowOpen},
-		{keepCreateRecord, createFailureWindowOpen},
-		{keepCreateRecord, createFailureWindowOpen},
-	},
-	createEventFailureProven: {
-		{completeCreateRecord, createProvenFailed},
-		{completeCreateRecord, createProvenFailed},
-		{completeCreateRecord, createProvenFailed},
-		{completeCreateRecord, createProvenFailed},
-	},
+var createTransitions = [createEventKindCount]createTransition{
+	createEventUnknown:           {keepCreateRecord, createIdentityUnconfirmed},
+	createEventAccepted:          {acceptCreateRecord, createFromEvidence},
+	createEventClaimed:           {bindCreateRecord, createFromEvidence},
+	createEventObserved:          {bindCreateRecord, createFromEvidence},
+	createEventActive:            {activateCreateRecord, createActive},
+	createEventCreating:          {learnCreateRecord, createFromEvidence},
+	createEventStopped:           {keepCreateRecord, createFromEvidence},
+	createEventFailed:            {keepCreateRecord, createFromEvidence},
+	createEventFailureWindowOpen: {keepCreateRecord, createFailureWindowOpen},
+	createEventFailureProven:     {completeCreateRecord, createProvenFailed},
 }
 
 func advance(prior createEvidence, event createEvent) evidenceResult {
 	record := createRecord(prior)
-	key := createTransitionKey{evidence: createEvidenceFinding(record), event: event.kind(record)}
-	transition := createTransitions[key.event][key.evidence]
+	kind := event.kind(record)
+	transition := createTransitions[kind]
 	record = transition.record(record, event.snapshot())
 	finding := transition.finding
 	if finding == createFromEvidence {
 		finding = createEvidenceFinding(record)
 	}
-	return evidenceResult{record: record, finding: finding, event: key.event}
+	return evidenceResult{record: record, finding: finding, event: kind}
 }
 
 func createUIDMatches(record createRecord, uid string) bool {
@@ -244,14 +202,10 @@ type observationCreateKey struct {
 }
 
 var observationCreateKinds = map[observationCreateKey]createEventKind{
-	{identified: false, active: false, creating: false}: createEventUnknown,
-	{identified: false, active: false, creating: true}:  createEventUnknown,
-	{identified: false, active: true, creating: false}:  createEventUnknown,
-	{identified: false, active: true, creating: true}:   createEventUnknown,
-	{identified: true, active: false, creating: false}:  createEventObserved,
-	{identified: true, active: false, creating: true}:   createEventCreating,
-	{identified: true, active: true, creating: false}:   createEventActive,
-	{identified: true, active: true, creating: true}:    createEventActive,
+	{identified: true, active: false, creating: false}: createEventObserved,
+	{identified: true, active: false, creating: true}:  createEventCreating,
+	{identified: true, active: true, creating: false}:  createEventActive,
+	{identified: true, active: true, creating: true}:   createEventActive,
 }
 
 func observationCreateKind(record createRecord, now clusterNow, tokenMatched, learnExecution bool) createEventKind {
@@ -304,10 +258,15 @@ func createEvidenceFinding(record createRecord) createFinding {
 	}
 }
 
-func claimedCreateVerdict(adopt, created, token, keep bool, state string) (v createVerdict) {
-	if !adopt && !created && token && !keep && state == failedState {
+// claimedCreateVerdict refuses a regular create (not adopt_only) that sent no
+// create of its own and found, by its durable create token, a cluster that has
+// already failed, unless the configuration keeps failed clusters.
+func claimedCreateVerdict(adopt, created, durableToken, keep bool, state string) (v createVerdict) {
+	regularTokenClaim := !adopt && !created && durableToken
+	if regularTokenClaim && !keep && state == failedState {
 		v.diagnostics.AddError("The cluster matching the create token is already failed",
-			"Nothing was recorded or deleted. Set `on_create_timeout = \"keep\"` to retain it on a normal apply. Also set `adopt_only = true` to record it before destroying it.")
+			"Nothing was recorded or deleted. Set `on_create_timeout = \"keep\"` to retain it on a normal apply. "+
+				"For teardown with `adopt_only = true`, also check for another owner. If none exists, use explicit import before destroying the cluster.")
 	}
 	return v
 }
@@ -325,6 +284,9 @@ const (
 	initialCreateStoppedKept
 	initialCreateStoppedTainted
 	initialCreateStoppedRunning
+	// initialCreateStoppedResumable keeps an interrupted create only when
+	// its UID was verified. Without one, the row is tainted as before.
+	initialCreateStoppedResumable
 )
 
 type initialCreateStopKey struct {
@@ -332,84 +294,148 @@ type initialCreateStopKey struct {
 }
 
 var initialCreateStopKinds = map[initialCreateStopKey]initialCreateStopKind{
-	{stopped: false, keep: false, token: false, interrupted: false}: initialCreateNotStopped,
-	{stopped: false, keep: false, token: false, interrupted: true}:  initialCreateNotStopped,
-	{stopped: false, keep: false, token: true, interrupted: false}:  initialCreateNotStopped,
-	{stopped: false, keep: false, token: true, interrupted: true}:   initialCreateNotStopped,
-	{stopped: false, keep: true, token: false, interrupted: false}:  initialCreateNotStopped,
-	{stopped: false, keep: true, token: false, interrupted: true}:   initialCreateNotStopped,
-	{stopped: false, keep: true, token: true, interrupted: false}:   initialCreateNotStopped,
-	{stopped: false, keep: true, token: true, interrupted: true}:    initialCreateNotStopped,
-	{stopped: true, keep: false, token: false, interrupted: false}:  initialCreateStoppedRunning,
-	{stopped: true, keep: false, token: false, interrupted: true}:   initialCreateStoppedRunning,
-	{stopped: true, keep: false, token: true, interrupted: false}:   initialCreateStoppedTainted,
-	{stopped: true, keep: false, token: true, interrupted: true}:    initialCreateStoppedKept,
-	{stopped: true, keep: true, token: false, interrupted: false}:   initialCreateStoppedKept,
-	{stopped: true, keep: true, token: false, interrupted: true}:    initialCreateStoppedKept,
-	{stopped: true, keep: true, token: true, interrupted: false}:    initialCreateStoppedKept,
-	{stopped: true, keep: true, token: true, interrupted: true}:     initialCreateStoppedKept,
+	{stopped: true, keep: false, token: false, interrupted: false}: initialCreateStoppedRunning,
+	{stopped: true, keep: false, token: false, interrupted: true}:  initialCreateStoppedResumable,
+	{stopped: true, keep: false, token: true, interrupted: false}:  initialCreateStoppedTainted,
+	{stopped: true, keep: false, token: true, interrupted: true}:   initialCreateStoppedKept,
+	{stopped: true, keep: true, token: false, interrupted: false}:  initialCreateStoppedKept,
+	{stopped: true, keep: true, token: false, interrupted: true}:   initialCreateStoppedKept,
+	{stopped: true, keep: true, token: true, interrupted: false}:   initialCreateStoppedKept,
+	{stopped: true, keep: true, token: true, interrupted: true}:    initialCreateStoppedKept,
 }
 
 func initialCreateVerdict(event stoppedCreateWait, advanced evidenceResult, keep, token, created bool, state string) (v createVerdict) {
 	var identity *clusterIdentityError
 	stopped := initialCreateStopKinds[initialCreateStopKey{stillRunning(event.err), keep, token, waitInterrupted(event.err)}]
 	switch {
+	case state == stateDeleting || state == deletedState:
+		return tearingDownCluster(state)
 	case failedCreateEvents[advanced.event]:
 		return failedCreateVerdict(event, advanced, keep, created, created && advanced.finding == createProvenFailed)
 	case advanced.record.UID == "" && errors.As(event.err, &identity):
 		v.clear = true
 		addAdvisedError(&v.diagnostics, "Could not confirm the cluster's identity",
-			"State records no cluster. The next plan with the same configuration finds this create's cluster by its create token.", event.err)
-	case stopped == initialCreateStoppedKept:
+			"State records no cluster. The next plan with the same configuration checks the create token again and can still refuse adoption.", event.err)
+	case stopped == initialCreateStoppedKept, stopped == initialCreateStoppedResumable && advanced.record.UID != "":
 		last, warning := stoppedCreateWarning(event.err)
 		return createVerdict{state: last, diagnostics: diag.Diagnostics{warning}}
 	case stopped == initialCreateStoppedTainted:
 		v.diagnostics.AddError("The cluster is still being created", waitErrorDetail(event.err)+
-			"\n\nNothing was cancelled or deleted. Terraform taints the cluster, so the next apply replaces it. `on_destroy_busy` controls whether that destroy cancels the operation or waits for it. "+
-			"Set `on_create_timeout = \"keep\"` to keep a timed-out create untainted and wait for the same cluster on the next apply. Raise `timeouts.create` if this happens often.")
-	case stopped == initialCreateStoppedRunning:
+			"\n\nNothing was cancelled or deleted. Terraform taints the cluster. "+replacementRisk(nameCluster)+" "+
+			"To keep this current row, run `terraform untaint <address>` before applying. For future timeouts, set `on_create_timeout = \"keep\"`. Raise `timeouts.create` if this happens often.")
+	case stopped == initialCreateStoppedRunning, stopped == initialCreateStoppedResumable:
 		addCreateStillRunning(&v.diagnostics, nameCluster, ResourceName(clusterResourceSuffix), event.err, true)
 	default:
 		var diagnostics diag.Diagnostics
 		addWaitError(&diagnostics, clusterCreateWaitSummary, event.err)
-		return uncertainCreate(advanced.record.UID, state, keep, diagnostics)
+		v = uncertainCreate(advanced.record.UID, state, keep, diagnostics)
+		v.failedRead = state != failedState && !errors.As(event.err, &identity) && failedReadOf(event.err)
 	}
 	return v
 }
 
 type createReadbackIntent struct {
-	state                string
-	keep, adopt, created bool
+	verifiedSSH                     *[]k0rdent.SshUser
+	state                           string
+	keep, adopt, created, succeeded bool
+	durableToken                    bool
 }
 
-func readbackVerdict(id string, intent createReadbackIntent, failure failedRead, resp *http.Response, diagnostics diag.Diagnostics, event confirmedCreateReadback, advanced evidenceResult) createVerdict {
-	uid := advanced.record.UID
+func readbackVerdict(id string, received receivedReadback, diagnostics diag.Diagnostics) createVerdict {
+	intent, event := received.intent, received.event
+	uid := received.advanced.record.UID
 	if diagnostics.HasError() {
-		return uncertainCreate(uid, intent.state, intent.keep, diagnostics)
+		// A teardown or failure the GET received for this create's cluster
+		// decides it, even when a read after the GET, such as the VPC
+		// lookup, failed or was cut by an interrupt.
+		if v, ok := received.verdict(); ok && event.now.uid != "" && event.now.uid == uid {
+			return v
+		}
+		if event.another {
+			return rejectedReadback(diagnostics, intent.durableToken)
+		}
+		v := uncertainCreate(uid, intent.state, intent.keep, diagnostics)
+		v.failedRead = true
+		return v
 	}
 	diagnostics = slices.Clone(diagnostics)
+	if v, ok := received.verdict(); ok && event.now.found {
+		return v
+	}
 	switch {
 	case !event.now.found:
 		diagnostics.AddError("The new cluster could not be read back", fmt.Sprintf("`createCluster` reported %q as created but reading it answered 404.", id))
 	case intent.adopt || event.now.state == k0rdent.ClusterStateActive:
 		return createVerdict{project: true, diagnostics: diagnostics}
-	case event.now.state == k0rdent.ClusterStateFailed:
-		err := fmt.Errorf("the cluster reads `failed`%s", failure.Detail)
-		err = withCapacityRecovery(err, clusterResourceSuffix, failure.Reason, resp)
-		failed := failedClusterWait{error: err, reason: failure.Reason}
-		stopped := stoppedCreateWait{err: failed, latest: event.now}
-		return failedCreateVerdict(stopped, advanced, intent.keep, intent.created, false)
 	default:
 		diagnostics.AddError(clusterCreateWaitSummary, fmt.Sprintf("The cluster readback reports %q.", event.now.state))
 	}
 	return uncertainCreate(uid, intent.state, intent.keep, diagnostics)
 }
 
+// receivedReadback is what a create's final cluster GET received.
+type receivedReadback struct {
+	intent   createReadbackIntent
+	failure  failedRead
+	resp     *http.Response
+	event    confirmedCreateReadback
+	advanced evidenceResult
+}
+
+// verdict is the verdict a teardown or failure the GET received gives a
+// created cluster, and whether it showed one. An adopted cluster has neither.
+func (r receivedReadback) verdict() (createVerdict, bool) {
+	now := r.event.now
+	switch {
+	case r.intent.adopt || !now.found:
+		return createVerdict{}, false
+	case now.state == k0rdent.ClusterStateDeleting || now.state == k0rdent.ClusterStateDeleted:
+		return tearingDownCluster(string(now.state)), true
+	case now.state == k0rdent.ClusterStateFailed:
+		err := fmt.Errorf("the cluster reads `failed`%s", r.failure.Detail)
+		err = withCapacityRecovery(err, clusterResourceSuffix, r.failure.Reason, r.resp)
+		failed := failedClusterWait{error: err, reason: r.failure.Reason}
+		stopped := stoppedCreateWait{err: failed, latest: now, sawActive: r.intent.succeeded}
+		return failedCreateVerdict(stopped, r.advanced, r.intent.keep, r.intent.created, false), true
+	}
+	return createVerdict{}, false
+}
+
+func tearingDownCluster(state string) (v createVerdict) {
+	v.state = state
+	v.diagnostics.AddError("The unfinished cluster create is being torn down", fmt.Sprintf("The platform reports the cluster as %q. Don't send another delete. Plan again after the cluster answers 404.", state))
+	return v
+}
+
+// rejectedReadback is the verdict of a final read that received another
+// object under the held ID (ClusterCreate RejectReadback). It's the identity
+// error under every `on_create_timeout`, and whether or not the run was
+// interrupted: the answer arrived in full, so nothing about the cluster is
+// unsettled. With a durable create token the row is cleared, since the next
+// apply reads the ID first and claims the cluster only by that token, as a
+// claim's rejection already does. A kept row would be tainted, and its
+// replacement could delete this create's cluster. Without a durable token
+// nothing could claim the cluster again, so the row keeps its ID and UID for
+// Terraform to taint, and the error says how to keep it.
+func rejectedReadback(diagnostics diag.Diagnostics, durableToken bool) createVerdict {
+	v := createVerdict{rejected: true, clear: durableToken}
+	advice := rejectedReadbackKeepsUID
+	if durableToken {
+		advice = "Terraform " + rejectedReadbackClears
+	}
+	v.diagnostics = withErrorsAdvised(diagnostics, func(diag.Diagnostic) bool { return true }, advice)
+	return v
+}
+
+var rejectedReadbackKeepsUID = "State keeps the UID this create verified, and Terraform marks the cluster tainted. " +
+	"If a refresh reads that UID under the ID again, the cluster is this create's. " +
+	untaintAdvice(nameCluster, ResourceName(clusterResourceSuffix))
+
 func uncertainCreate(uid, state string, keep bool, diagnostics diag.Diagnostics) createVerdict {
 	if !keep || uid == "" {
 		return createVerdict{diagnostics: diagnostics}
 	}
-	v := createVerdict{state: state}
+	v := createVerdict{state: state, unresolved: true}
 	last := "The platform hasn't reported a lifecycle state."
 	if state != "" {
 		last = fmt.Sprintf("The last observed lifecycle state was `%s`.", state)
@@ -441,20 +467,22 @@ func failedCreateVerdict(event stoppedCreateWait, advanced evidenceResult, keep,
 	_ = errors.As(event.err, &failed)
 	v.state = failedState
 	if !keep || advanced.record.UID == "" {
-		addAdvisedError(&v.diagnostics, clusterCreateWaitSummary, "Nothing was deleted. Terraform marks the cluster tainted. The next apply plans to replace it. To only remove it, run `terraform destroy`.", event.err)
+		addAdvisedError(&v.diagnostics, clusterCreateWaitSummary, "Nothing was deleted. Terraform marks the cluster tainted. A replacement can destroy it. To keep the current row, run `terraform untaint <address>` before applying. To only remove it, run `terraform destroy`.", event.err)
 		return v
 	}
-	next := "The next normal apply can wait for it again if it still reads `failed`."
+	next := "The next normal apply can wait again if the cluster remains failed and `on_failed` allows recovery. Automatic replacement requires proof of the original non-cancelled create failure, including the UID, execution ID and completion time."
 	switch {
 	case failed.reason == string(k0rdent.StateReasonCANCELLED):
 		next = "The next plan keeps it as cancelled."
 	case proven:
 		v.failedAt = advanced.record.CompletedAt
-		next = "The next plan replaces it if the same create operation still reads `failed`, unless `on_failed` is `keep` or the plan is adopt-only."
+		next = "The next normal plan can replace it only if the original non-cancelled execution, UID, completion time and `failed` state still match and `on_failed` allows replacement."
 	}
 	summary := failedCreateSummary
 	if !created {
 		summary = "The adopted cluster is failed"
+	} else if event.sawActive {
+		summary = "The cluster reported failure after becoming active"
 	}
 	v.diagnostics.AddWarning(summary, waitErrorDetail(event.err)+"\n\nState records the cluster untainted. Nothing was deleted. "+next+createFailurePostcondition)
 	return v
@@ -475,23 +503,18 @@ func resumedFailureVerdict(event stoppedCreateWait, advanced evidenceResult, new
 		}
 		v.diagnostics.AddError(failedCreateSummary, waitErrorDetail(failed)+"\n\n"+
 			fmt.Sprintf("The provider hasn't recorded a failed create: %s. The cluster must stay `failed` for %s after the operation completed. Nothing was deleted. "+
-				"Plan again with the same configuration. After that window, apply records the failure without waiting, and the plan after it replaces the cluster.", stopped, shortDuration(window)))
+				"Plan again with the same configuration. After that window, apply records the failure without waiting. A later plan replaces only while the original execution, UID, completion time, and `failed` state still match.", stopped, shortDuration(window)))
 	case advanced.finding == createProvenFailed:
 		_ = errors.As(event.err, &failed)
 		v.failedAt = advanced.record.CompletedAt
 		v.diagnostics.AddWarning(failedCreateSummary, waitErrorDetail(failed)+"\n\nState records the cluster untainted with its UID and failed create operation. "+
-			"Nothing was deleted. The next same-configuration plan replaces it."+createFailurePostcondition)
+			"Nothing was deleted. The next same-configuration plan replaces only while that create evidence still matches."+createFailurePostcondition)
 	}
 	return v
 }
 
 var clusterTenantState = tenantState{noun: nameCluster,
-	loses: "A cluster runs tenant workloads, and a replacement deletes it, its nodes and " +
-		"everything scheduled on them before a new, empty cluster is created.",
+	loses: "Deleting the old cluster removes its nodes and workloads. Check whether the plan creates or destroys first.",
 	letsThrough: func(ctx context.Context, p path.Path, private privateState) bool {
 		return p.Equal(failedCreateReplacementPath) && loadCreateRecord(ctx, private, heldUID(ctx, private)).failed()
 	}}
-
-func addClusterIdentityError(ctx context.Context, diags *diag.Diagnostics) {
-	diags.AddError("Could not confirm the cluster's identity", writtenSoFar(ctx)+" Plan again.")
-}

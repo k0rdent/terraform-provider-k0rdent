@@ -4,12 +4,53 @@ import (
 	"context"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
+	"github.com/hashicorp/terraform-plugin-framework/resource"
+	"github.com/hashicorp/terraform-plugin-framework/tfsdk"
 	"github.com/hashicorp/terraform-plugin-go/tfprotov6"
 	"github.com/hashicorp/terraform-plugin-go/tftypes"
 )
+
+func TestSubnetCreateRequiresImportEvenWhenTheSettingsMatch(t *testing.T) {
+	t.Parallel()
+	const token = "subnet claim token"
+	const pool = "/v1/regions/test/networking/address-pools/tenant"
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		if req.Method == http.MethodPost {
+			writeTestError(t, w, http.StatusConflict, "subnet already exists")
+			return
+		}
+		if req.Method != http.MethodGet {
+			t.Errorf("claim sent %s, want reads only", req.Method)
+			http.Error(w, "unexpected write", http.StatusMethodNotAllowed)
+			return
+		}
+		writeJSON(w, map[string]any{
+			"id": "pods", "uid": heldDeleteUID, "state": "active", "addressPool": pool,
+			"prefixLength": 24, "tags": map[string]string{createTokenTag(): token},
+		})
+	}))
+	t.Cleanup(server.Close)
+	r := withMeta(&subnetResource{}, testClusterMeta(t, server.URL, time.Minute))
+	raw, s := testValue(t, r, map[string]tftypes.Value{
+		"id": str("pods"), nameNetwork: str("fabric"), nameAddressPool: str(pool),
+		namePrefixLength: tftypes.NewValue(tftypes.Number, 24), createTokenAttribute: str(token),
+	})
+	resp := resource.CreateResponse{State: tfsdk.State{Raw: tftypes.NewValue(raw.Type(), nil), Schema: s.Schema}}
+	r.Create(t.Context(), resource.CreateRequest{Plan: tfsdk.Plan{Raw: raw, Schema: s.Schema},
+		Config: tfsdk.Config{Raw: raw, Schema: s.Schema}}, &resp)
+	errs := resp.Diagnostics.Errors()
+	if len(errs) != 1 || !resp.State.Raw.IsNull() {
+		t.Fatalf("refused subnet claim saved state or did not give one error: %v", resp.Diagnostics)
+	}
+	if !strings.Contains(errs[0].Detail(), "terraform import <address> test/test/fabric/pods") {
+		t.Fatalf("subnet create did not give import advice: %v", errs)
+	}
+}
 
 // `allocate_gateway` is never echoed, so an import has to work it out. A
 // populated `gateway` proves it was true. An empty one proves it was false

@@ -6,7 +6,6 @@ import (
 	"slices"
 	"strings"
 
-	"github.com/hashicorp/terraform-plugin-framework/types"
 	"go.yaml.in/yaml/v3"
 
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent"
@@ -26,53 +25,27 @@ type kubeconfigConnection struct {
 type kubeconfigNames struct{ context, cluster, user, namespace string }
 
 func relayKubeconfig(names kubeconfigNames, host, caPEM, secret string) (string, error) {
-	type namedCluster struct {
-		Name    string `yaml:"name"`
-		Cluster struct {
-			Server string `yaml:"server"`
-			CAData string `yaml:"certificate-authority-data"`
-		} `yaml:"cluster"`
-	}
-	type namedContext struct {
-		Name    string `yaml:"name"`
-		Context struct {
-			Cluster   string `yaml:"cluster"`
-			User      string `yaml:"user"`
-			Namespace string `yaml:"namespace,omitempty"`
-		} `yaml:"context"`
-	}
-	type namedUser struct {
-		Name string `yaml:"name"`
-		User struct {
-			Token string `yaml:"token"`
-		} `yaml:"user"`
-	}
-	var file struct {
-		APIVersion     string         `yaml:"apiVersion"`
-		Kind           string         `yaml:"kind"`
-		Clusters       []namedCluster `yaml:"clusters"`
-		Contexts       []namedContext `yaml:"contexts"`
-		Users          []namedUser    `yaml:"users"`
-		CurrentContext string         `yaml:"current-context"`
-	}
-	file.APIVersion, file.Kind, file.CurrentContext = "v1", "Config", names.context
-	var c namedCluster
-	c.Name, c.Cluster.Server = names.cluster, host
-	c.Cluster.CAData = base64.StdEncoding.EncodeToString([]byte(caPEM))
-	var x namedContext
-	x.Name, x.Context.Cluster, x.Context.User, x.Context.Namespace = names.context, names.cluster, names.user, names.namespace
-	var u namedUser
-	u.Name, u.User.Token = names.user, secret
-	file.Clusters, file.Contexts, file.Users = []namedCluster{c}, []namedContext{x}, []namedUser{u}
-	out, err := yaml.Marshal(file)
+	x := namedKubeContext{Name: names.context}
+	x.Context.Cluster, x.Context.User, x.Context.Namespace = names.cluster, names.user, names.namespace
+	out, err := yaml.Marshal(kubeconfigFile{
+		APIVersion: "v1", Kind: "Config", CurrentContext: names.context,
+		Clusters: []namedKubeCluster{{Name: names.cluster, Cluster: kubeCluster{
+			Server: host, CAData: base64.StdEncoding.EncodeToString([]byte(caPEM))}}},
+		Contexts: []namedKubeContext{x},
+		Users:    []namedKubeUser{{Name: names.user, User: kubeconfigUser{Token: secret}}},
+	})
 	return string(out), err
 }
 
+// kubeconfigFile reads a platform kubeconfig and writes the relay's. Optional
+// fields are omitted when empty, so the relay's file holds only what it sets.
 type kubeconfigFile struct {
-	CurrentContext string             `yaml:"current-context"`
+	APIVersion     string             `yaml:"apiVersion"`
+	Kind           string             `yaml:"kind"`
 	Clusters       []namedKubeCluster `yaml:"clusters"`
 	Contexts       []namedKubeContext `yaml:"contexts"`
 	Users          []namedKubeUser    `yaml:"users"`
+	CurrentContext string             `yaml:"current-context"`
 }
 
 type namedKubeCluster struct {
@@ -83,10 +56,10 @@ type namedKubeCluster struct {
 type kubeCluster struct {
 	Server                string `yaml:"server"`
 	CAData                string `yaml:"certificate-authority-data"`
-	CAFile                string `yaml:"certificate-authority"`
-	InsecureSkipTLSVerify bool   `yaml:"insecure-skip-tls-verify"`
-	TLSServerName         string `yaml:"tls-server-name"`
-	ProxyURL              string `yaml:"proxy-url"`
+	CAFile                string `yaml:"certificate-authority,omitempty"`
+	InsecureSkipTLSVerify bool   `yaml:"insecure-skip-tls-verify,omitempty"`
+	TLSServerName         string `yaml:"tls-server-name,omitempty"`
+	ProxyURL              string `yaml:"proxy-url,omitempty"`
 }
 
 type namedKubeContext struct {
@@ -94,7 +67,7 @@ type namedKubeContext struct {
 	Context struct {
 		Cluster   string `yaml:"cluster"`
 		User      string `yaml:"user"`
-		Namespace string `yaml:"namespace"`
+		Namespace string `yaml:"namespace,omitempty"`
 	} `yaml:"context"`
 }
 
@@ -105,16 +78,16 @@ type namedKubeUser struct {
 
 type kubeconfigUser struct {
 	Token          string    `yaml:"token"`
-	TokenFile      string    `yaml:"tokenFile"`
-	ClientCertData string    `yaml:"client-certificate-data"`
-	ClientCertFile string    `yaml:"client-certificate"`
-	ClientKeyData  string    `yaml:"client-key-data"`
-	ClientKeyFile  string    `yaml:"client-key"`
-	Username       string    `yaml:"username"`
-	Exec           *struct{} `yaml:"exec"`
+	TokenFile      string    `yaml:"tokenFile,omitempty"`
+	ClientCertData string    `yaml:"client-certificate-data,omitempty"`
+	ClientCertFile string    `yaml:"client-certificate,omitempty"`
+	ClientKeyData  string    `yaml:"client-key-data,omitempty"`
+	ClientKeyFile  string    `yaml:"client-key,omitempty"`
+	Username       string    `yaml:"username,omitempty"`
+	Exec           *struct{} `yaml:"exec,omitempty"`
 	AuthProvider   *struct {
 		Name string `yaml:"name"`
-	} `yaml:"auth-provider"`
+	} `yaml:"auth-provider,omitempty"`
 }
 
 func parseKubeconfigDetails(raw string, relay bool) (kubeconfigConnection, []string, kubeconfigNames) {
@@ -174,7 +147,9 @@ func (file kubeconfigFile) connection(names kubeconfigNames, relay bool) (kubeco
 	// Returning a host alone could pair it with a caller's environment credential. See ADR 7.
 	user := file.Users[userIndex].User
 	conn := kubeconfigConnection{Host: cluster.Server, Token: user.Token}
-	k0rdent.RegisterDiagnosticSecret(conn.Token)
+	if !relay {
+		k0rdent.RegisterDiagnosticSecret(conn.Token)
+	}
 	if user.ClientCertData != "" && user.ClientKeyData != "" {
 		cert, certErr := base64.StdEncoding.DecodeString(user.ClientCertData)
 		key, keyErr := base64.StdEncoding.DecodeString(user.ClientKeyData)
@@ -274,11 +249,4 @@ func unusableKubeconfig(why string) (kubeconfigConnection, []string) {
 		"postcondition on this block stops the run. `raw` holds the kubeconfig as the platform sent " +
 		"it. A user that authenticates with an exec plugin can be wired from it, through `yamldecode`, " +
 		"into the kubernetes and helm providers' own `exec` block."}
-}
-
-func emptyAsNull(s string) types.String {
-	if s == "" {
-		return types.StringNull()
-	}
-	return types.StringValue(s)
 }

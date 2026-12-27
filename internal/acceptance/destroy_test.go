@@ -1,6 +1,7 @@
 package acceptance
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -188,18 +189,18 @@ type acceptanceAPI struct {
 	client      *http.Client
 	real        bool
 	clusterType string
-	token       func() (string, error)
+	token       func(context.Context) (string, error)
 }
 
 func currentAcceptanceAPI() acceptanceAPI {
 	return acceptanceAPI{
-		endpoint: endpoint, client: harnessHTTP, real: realAPI, clusterType: clusterTypeRef, token: mintFakeToken,
+		endpoint: endpoint, client: harnessHTTP, real: realAPI, clusterType: clusterTypeRef, token: mintFakeTokenContext,
 	}
 }
 
 func isolatedAcceptanceAPI(endpoint string, client *http.Client) acceptanceAPI {
 	api := acceptanceAPI{endpoint: endpoint, client: client, clusterType: clusterTypeRef}
-	api.token = func() (string, error) { return mintFakeTokenWith(api, "", "") }
+	api.token = func(ctx context.Context) (string, error) { return mintFakeTokenWith(ctx, api, "", "") }
 	return api
 }
 
@@ -207,12 +208,20 @@ func readFake(path string) (int, []byte, error) {
 	return currentAcceptanceAPI().read(path)
 }
 
+func readFakeContext(ctx context.Context, path string) (int, []byte, error) {
+	return currentAcceptanceAPI().readContext(ctx, path)
+}
+
 func (a acceptanceAPI) read(path string) (int, []byte, error) {
-	token, err := a.token()
+	return a.readContext(context.Background(), path)
+}
+
+func (a acceptanceAPI) readContext(ctx context.Context, path string) (int, []byte, error) {
+	token, err := a.token(ctx)
 	if err != nil {
 		return 0, nil, err
 	}
-	return a.get(path, token)
+	return a.get(ctx, path, token)
 }
 
 // readFakeStore reads an API path from the fake's own store, past the bearer
@@ -227,11 +236,11 @@ func readFakeStore(path string) (int, []byte, error) {
 }
 
 func getFake(path, bearer string) (int, []byte, error) {
-	return currentAcceptanceAPI().get(path, bearer)
+	return currentAcceptanceAPI().get(context.Background(), path, bearer)
 }
 
-func (a acceptanceAPI) get(path, bearer string) (int, []byte, error) {
-	req, err := http.NewRequest(http.MethodGet, a.endpoint+path, nil)
+func (a acceptanceAPI) get(ctx context.Context, path, bearer string) (int, []byte, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, a.endpoint+path, nil)
 	if err != nil {
 		return 0, nil, err
 	}

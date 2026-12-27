@@ -3,6 +3,7 @@ package provider
 import (
 	"context"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -10,7 +11,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/hashicorp/terraform-plugin-framework/datasource"
+	dschema "github.com/hashicorp/terraform-plugin-framework/datasource/schema"
 	"github.com/hashicorp/terraform-plugin-framework/diag"
+	fwprovider "github.com/hashicorp/terraform-plugin-framework/provider"
 
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent"
 )
@@ -111,6 +115,40 @@ func TestUnreadableMintResponsesKeepTheCauseInDiagnostics(t *testing.T) {
 	}
 }
 
+func TestTruncatedMintResponseExplainsTheReadFailure(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v1/regions/global/auth/token" {
+			t.Errorf("unexpected request to %s", r.URL.Path)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("X-Kong-Request-Id", "rid-mint")
+		w.Header().Set("Content-Length", "200")
+		if _, err := io.WriteString(w, `{"access_token":"partial-private-token`); err != nil {
+			t.Errorf("writing the partial mint response: %v", err)
+		}
+	}))
+	defer srv.Close()
+	client, err := k0rdent.New(srv.URL,
+		k0rdent.WithCredential(k0rdent.NewServiceAccountCredential("sa", "secret", nil)),
+		k0rdent.WithTransport(testTransport(t)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = client.ListRegionsWithResponse(t.Context())
+	if err == nil {
+		t.Fatal("mint accepted a truncated response")
+	}
+	const summary = "Could not create the cluster because the provider couldn't get an access token"
+	for _, raise := range mintErrorReporters(err) {
+		var diags diag.Diagnostics
+		raise(&diags)
+		checkMintRefusal(t, summary, "could not read the token response: unexpected EOF", "partial-private-token", diags)
+		if !strings.Contains(diags[0].Detail(), "If it keeps failing") {
+			t.Errorf("mint read diagnostic missing advice: %s", diags[0].Detail())
+		}
+	}
+}
+
 func TestUnreadableMintResponsesOmitDecodeValues(t *testing.T) {
 	for _, c := range []struct {
 		name, body, private string
@@ -197,12 +235,13 @@ func TestAnOperationsOwn401IsNotBlamedOnTheMint(t *testing.T) {
 // mintThrottled is a platform whose token endpoint always answers 429, with
 // retryAfter as its Retry-After when it isn't empty, behind the provider's
 // own retrying transport. It counts the token requests.
-func mintThrottled(t *testing.T, retryAfter string) (*k0rdent.ClientWithResponses, *atomic.Int32) {
+func mintThrottled(t *testing.T, retryAfter string) (*k0rdent.ClientWithResponses, *mintThrottleRequests) {
 	t.Helper()
-	var mints atomic.Int32
+	var requests mintThrottleRequests
 	mux := http.NewServeMux()
-	mux.HandleFunc("POST /v1/regions/global/auth/token", func(w http.ResponseWriter, _ *http.Request) {
-		mints.Add(1)
+	mux.HandleFunc("POST /v1/regions/global/auth/token", func(w http.ResponseWriter, r *http.Request) {
+		requests.operationID.Store(r.Header.Get(k0rdent.ClientRequestIDHeader))
+		requests.count.Add(1)
 		if retryAfter != "" {
 			w.Header().Set("Retry-After", retryAfter)
 		}
@@ -220,7 +259,12 @@ func mintThrottled(t *testing.T, retryAfter string) (*k0rdent.ClientWithResponse
 	if err != nil {
 		t.Fatal(err)
 	}
-	return client, &mints
+	return client, &requests
+}
+
+type mintThrottleRequests struct {
+	count       atomic.Int32
+	operationID atomic.Value
 }
 
 // A 429 on the token request has to say how long the platform asked to wait,
@@ -247,7 +291,7 @@ func TestA429OnTheTokenRequestNamesTheWaitAndTheNextStep(t *testing.T) {
 		want, wantNot    []string
 	}{
 		{name: "a wait longer than the provider takes", retryAfter: "600", wantMints: 1,
-			want: []string{"The platform asked for a wait of 10m0s, longer than the 5m0s this provider waits at most.",
+			want: []string{"The platform asked for a wait of 10m0s, longer than the 5m0s left before this operation's deadline.",
 				perCredential, perBlock, honourWait, ownCredential, sourceFailures, checkCredentials},
 			wantNot: []string{perAddress, perCommand, again}},
 		{name: "a wait longer than the deadline", retryAfter: "45", deadline: 10 * time.Second, wantMints: 1,
@@ -263,7 +307,7 @@ func TestA429OnTheTokenRequestNamesTheWaitAndTheNextStep(t *testing.T) {
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
-			client, mints := mintThrottled(t, c.retryAfter)
+			client, requests := mintThrottled(t, c.retryAfter)
 			ctx := context.Background()
 			if c.deadline > 0 {
 				var cancel context.CancelFunc
@@ -274,13 +318,12 @@ func TestA429OnTheTokenRequestNamesTheWaitAndTheNextStep(t *testing.T) {
 			if err == nil {
 				t.Fatal("the read succeeded despite the token request failing")
 			}
-			if got := mints.Load(); got != c.wantMints {
-				t.Errorf("%d token requests, want %d", got, c.wantMints)
-			}
+			id := requests.checkAttempts(t, c.wantMints)
 			for _, raise := range mintErrorReporters(err) {
 				var diags diag.Diagnostics
 				raise(&diags)
 				checkMintThrottle(t, c.want, c.wantNot, diags)
+				assertCorrelationDetail(t, diags, id, "rid-mint", int(c.wantMints))
 			}
 		})
 	}
@@ -317,4 +360,48 @@ func mintErrorReporters(err error) []func(*diag.Diagnostics) {
 		func(d *diag.Diagnostics) { addWaitError(d, "Could not create the cluster", err) },
 		func(d *diag.Diagnostics) { addAdvisedError(d, "Could not create the cluster", "Run it again.", err) },
 	}
+}
+
+type credentialGateTestProvider struct{ fwprovider.Provider }
+
+func (p credentialGateTestProvider) DataSources(context.Context) []func() datasource.DataSource {
+	return []func() datasource.DataSource{func() datasource.DataSource { return credentialGateTestDataSource{} }}
+}
+
+type credentialGateTestDataSource struct{}
+
+func (credentialGateTestDataSource) Metadata(_ context.Context, _ datasource.MetadataRequest, resp *datasource.MetadataResponse) {
+	resp.TypeName = "k0rdent_credential_gate_probe"
+}
+
+func (credentialGateTestDataSource) Schema(_ context.Context, _ datasource.SchemaRequest, resp *datasource.SchemaResponse) {
+	resp.Schema = dschema.Schema{Attributes: map[string]dschema.Attribute{
+		"access_token": dschema.StringAttribute{Computed: true},
+	}}
+}
+
+func (credentialGateTestDataSource) Read(context.Context, datasource.ReadRequest, *datasource.ReadResponse) {
+}
+
+func TestCredentialGateInspectsRegisteredDataSource(t *testing.T) {
+	probe := credentialGateTestProvider{Provider: New("credential-gate-test")()}
+	findings, _ := schemaCredentialFindings(context.Background(), probe)
+	for _, finding := range findings {
+		if strings.Contains(finding, "data source k0rdent_credential_gate_probe") && strings.Contains(finding, "access_token") {
+			return
+		}
+	}
+	t.Errorf("findings = %q, want the registered data source's access_token", findings)
+}
+
+func (r *mintThrottleRequests) checkAttempts(t *testing.T, want int32) string {
+	t.Helper()
+	if got := r.count.Load(); got != want {
+		t.Errorf("%d token requests, want %d", got, want)
+	}
+	id, ok := r.operationID.Load().(string)
+	if !ok || id == "" {
+		t.Error("missing token request operation ID")
+	}
+	return id
 }

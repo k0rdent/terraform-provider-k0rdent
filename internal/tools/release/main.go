@@ -41,6 +41,8 @@ func subcommand(args []string, e env, stdout, stderr *cliout.Writer) int {
 		return runReleaseCheck(args, e, stdout, stderr, startHardwareRelease)
 	case "kind":
 		return runReleaseCheck(args, e, stdout, stderr, startKindRelease)
+	case "kind-api-check":
+		return runReleaseCheck(args, e, stdout, stderr, runKindAPICheck)
 	case "kind-pipeline-fixture":
 		return runReleaseCheckCommand(args[0], e, stdout, stderr, func(ctx context.Context, e env, out io.Writer) error {
 			return runKindPipelineFixtureCommand(ctx, args[1:], e, out)

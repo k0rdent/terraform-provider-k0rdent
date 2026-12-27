@@ -94,7 +94,7 @@ func TestStartBoundsSilentHelperAndCancellation(t *testing.T) {
 		dir := t.TempDir()
 		bin, pid := filepath.Join(dir, "silent"), filepath.Join(dir, "pid")
 		script := fmt.Sprintf("#!/bin/sh\nprintf '%%d\\n' $$ > %q\nexec /bin/sleep %d\n", pid, seconds)
-		if err := os.WriteFile(bin, []byte(script), 0o700); err != nil { //nolint:gosec // a silent helper stub
+		if err := os.WriteFile(bin, []byte(script), 0o700); err != nil {
 			t.Fatal(err)
 		}
 		return bin, pid
@@ -102,7 +102,7 @@ func TestStartBoundsSilentHelperAndCancellation(t *testing.T) {
 	t.Run("startup deadline", func(t *testing.T) {
 		bin, pid := helper(12)
 		began := time.Now()
-		server, err := start(context.Background(), bin, filepath.Join(t.TempDir(), "helper.log"))
+		server, err := superviseServer(context.Background(), filepath.Join(t.TempDir(), "helper.log"), exec.Command(bin))
 		if server != nil {
 			server.stop()
 		}
@@ -122,10 +122,10 @@ func TestStartBoundsSilentHelperAndCancellation(t *testing.T) {
 		done := make(chan result, 1)
 		log := filepath.Join(t.TempDir(), "helper.log")
 		go func() {
-			server, err := start(ctx, bin, log)
+			server, err := superviseServer(ctx, log, exec.Command(bin))
 			done <- result{server: server, err: err}
 		}()
-		if !testwait.Within(t.Context(), 10*time.Second, time.Millisecond, func() bool {
+		if !testwait.Within(t.Context(), 10*time.Second, time.Millisecond, func(context.Context) bool {
 			raw, err := os.ReadFile(pid)
 			if err != nil {
 				return false
@@ -153,7 +153,7 @@ func TestStartValidatesHelperAnnouncement(t *testing.T) {
 	dir := t.TempDir()
 	bin := filepath.Join(dir, "helper")
 	script := "#!/bin/sh\nprintf '%d\\n' $$ > \"$1\"\nprintf '%s\\n' \"$2\"\nexec /bin/sleep 20\n"
-	if err := os.WriteFile(bin, []byte(script), 0o700); err != nil { //nolint:gosec // a local helper stub
+	if err := os.WriteFile(bin, []byte(script), 0o700); err != nil {
 		t.Fatal(err)
 	}
 	for _, tc := range []struct {
@@ -168,7 +168,7 @@ func TestStartValidatesHelperAnnouncement(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			pid := filepath.Join(dir, tc.name+".pid")
-			s, err := start(t.Context(), bin, filepath.Join(dir, tc.name+".log"), pid, tc.announcement)
+			s, err := superviseServer(t.Context(), filepath.Join(dir, tc.name+".log"), exec.Command(bin, pid, tc.announcement))
 			if s != nil {
 				t.Cleanup(s.stop)
 			}

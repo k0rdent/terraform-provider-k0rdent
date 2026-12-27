@@ -5,7 +5,6 @@ import (
 	"context"
 	"fmt"
 	"io"
-	"net"
 	"net/http"
 	"time"
 
@@ -14,26 +13,9 @@ import (
 )
 
 // Use a separate pool so closing the shared idle connections cannot abort provider requests.
+// Loopback endpoints, the only ones allowed over http, never go through a proxy.
 func NewPlatformTransport() *http.Transport {
-	if base, ok := http.DefaultTransport.(*http.Transport); ok {
-		return base.Clone()
-	}
-	return goDefaultTransport()
-}
-
-func goDefaultTransport() *http.Transport {
-	return &http.Transport{
-		Proxy: http.ProxyFromEnvironment,
-		DialContext: (&net.Dialer{
-			Timeout:   30 * time.Second,
-			KeepAlive: 30 * time.Second,
-		}).DialContext,
-		ForceAttemptHTTP2:     true,
-		MaxIdleConns:          100,
-		IdleConnTimeout:       90 * time.Second,
-		TLSHandshakeTimeout:   10 * time.Second,
-		ExpectContinueTimeout: 1 * time.Second,
-	}
+	return k0rdent.NewPlatformTransport(http.DefaultTransport)
 }
 
 func errNoBase(wrapper string) error {
@@ -67,14 +49,8 @@ func (t *regionMismatchTransport) annotate(req *http.Request, resp *http.Respons
 		// Let the credential reader detect and report its own limit.
 		readLimit = kubeconfig.MaxDownloadBytes + 1
 	}
-	body, readErr := io.ReadAll(io.LimitReader(resp.Body, readLimit))
-	_ = resp.Body.Close()
-	if readErr != nil {
-		resp.Body = io.NopCloser(io.MultiReader(bytes.NewReader(body), failingReader{readErr}))
-		return resp
-	}
-	resp.Body = io.NopCloser(bytes.NewReader(body))
-	if isKubeconfigDownload && len(body) > kubeconfig.MaxDownloadBytes {
+	body, complete := peekMismatchBody(resp, readLimit)
+	if !complete {
 		return resp
 	}
 	if !k0rdent.NewAPIError(resp, body).HasReason(regionMismatch) {
@@ -89,12 +65,55 @@ func (t *regionMismatchTransport) annotate(req *http.Request, resp *http.Respons
 	return resp
 }
 
+func peekMismatchBody(resp *http.Response, limit int64) ([]byte, bool) {
+	body, readErr := io.ReadAll(io.LimitReader(resp.Body, limit))
+	switch {
+	case readErr != nil:
+		_ = resp.Body.Close()
+		resp.Body = io.NopCloser(io.MultiReader(bytes.NewReader(body), failingReader{readErr}))
+	case int64(len(body)) == limit:
+		resp.Body = struct {
+			io.Reader
+			io.Closer
+		}{io.MultiReader(bytes.NewReader(body), resp.Body), resp.Body}
+	default:
+		_ = resp.Body.Close()
+		resp.Body = io.NopCloser(bytes.NewReader(body))
+		return body, true
+	}
+	return nil, false
+}
+
 func (t *regionMismatchTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	resp, err := t.next.RoundTrip(req)
 	if err != nil {
 		return resp, err
 	}
 	return t.annotate(req, resp), nil
+}
+
+// createAnswerTransport sits under the retry layer, so only the one HTTP send
+// outlives an interrupt. The token request, retries, backoff and lookups still
+// stop at once.
+type createAnswerTransport struct {
+	base  http.RoundTripper
+	grace time.Duration
+}
+
+func (t createAnswerTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	ctx := req.Context()
+	operation, _ := k0rdent.OperationIDFromContext(ctx)
+	if marked, ok := ctx.Value(createAnswerKey{}).(string); !ok || marked != operation || ctx.Err() != nil {
+		return t.base.RoundTrip(req)
+	}
+	ctx, release := outliveInterrupt(ctx, t.grace)
+	resp, err := t.base.RoundTrip(req.WithContext(ctx))
+	if err != nil || resp == nil || resp.Body == nil {
+		release()
+		return resp, err
+	}
+	resp.Body = &cancelOnClose{ReadCloser: resp.Body, cancel: release}
+	return resp, nil
 }
 
 type failingReader struct{ err error }

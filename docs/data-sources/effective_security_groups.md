@@ -3,33 +3,34 @@
 page_title: "k0rdent_effective_security_groups Data Source - k0rdent"
 subcategory: ""
 description: |-
-  The security groups that actually filter one object's interfaces, merged and in the order the fabric applies them.
-  A cluster or instance_group read returns the merged set: the object's own binding plus the floor of every VPC created with it. A vpc read returns only that VPC's own binding, because the owner's groups filter traffic there too and are read from the owner.
-  An empty list for a VPC means nothing filters interfaces in it. An empty result is valid. Fabrics without security group support always return empty, because they can't enforce either binding.
+  The desired security group configuration for one object's interfaces, merged and in the order the fabric is asked to apply it. The response describes desired configuration and doesn't prove current enforcement.
+  A cluster or instance_group read returns the merged desired set: the object's own binding plus the floor of every VPC created with it. A vpc read returns a single block with that VPC's direct VPC binding only. Read the owner for inherited groups, which can also filter traffic on interfaces inside it.
+  For a vpc read, an empty list means no direct VPC binding. Cluster and instance_group results can include inherited owner groups. The response doesn't report current enforcement, and an empty result is valid.
 ---
 
 # k0rdent_effective_security_groups (Data Source)
 
-The security groups that actually filter one object's interfaces, merged and in the order the fabric applies them.
+The desired security group configuration for one object's interfaces, merged and in the order the fabric is asked to apply it. The response describes desired configuration and doesn't prove current enforcement.
 
-A `cluster` or `instance_group` read returns the merged set: the object's own binding plus the floor of every VPC created with it. A `vpc` read returns only that VPC's own binding, because the owner's groups filter traffic there too and are read from the owner.
+A `cluster` or `instance_group` read returns the merged desired set: the object's own binding plus the floor of every VPC created with it. A `vpc` read returns a single block with that VPC's direct VPC binding only. Read the owner for inherited groups, which can also filter traffic on interfaces inside it.
 
-An empty list for a VPC means nothing filters interfaces in it. An empty result is valid. Fabrics without security group support always return empty, because they can't enforce either binding.
+For a `vpc` read, an empty list means no direct VPC binding. Cluster and instance_group results can include inherited owner groups. The response doesn't report current enforcement, and an empty result is valid.
 
 ## Example Usage
 
 ```terraform
-# Every security group that applies to the cluster, its own and its VPCs',
-# in the order they apply.
+# The cluster's merged desired security groups, its own and its VPCs',
+# in the order the fabric is asked to apply them.
 data "k0rdent_effective_security_groups" "training" {
   object_kind = "cluster"
   object_id   = k0rdent_kubernetes_cluster.training.id
 }
 
-# For each VPC id, the groups that apply and where each was bound. An empty
-# list means nothing filters that VPC, which is normal on some fabrics.
-output "what_actually_filters_it" {
-  description = "Security groups that apply to the VPC and how they are attached."
+# For each VPC id, the merged desired groups and where each was bound.
+# For a vpc query, an empty list means no direct binding on that VPC.
+# Cluster and instance_group queries can include inherited owner groups.
+output "desired_group_bindings" {
+  description = "Merged desired security groups for each VPC and where each was bound."
   value = {
     for v in data.k0rdent_effective_security_groups.training.vpcs :
     v.id => [for g in v.security_groups : "${g.id} (bound by ${g.source} ${g.source_id})"]
@@ -60,7 +61,7 @@ output "what_actually_filters_it" {
 Read-Only:
 
 - `id` (String) The VPC's id.
-- `security_groups` (Attributes List) The groups reaching interfaces in this VPC, owner-bound first and then the VPC's own, deduplicated. Order is precedence, so this is the one list here the provider does not sort: an earlier group wins over a later one. (see [below for nested schema](#nestedatt--vpcs--security_groups))
+- `security_groups` (Attributes List) The desired groups for interfaces in this VPC, owner-bound first and then the VPC's own, deduplicated. Order is precedence, so this is the one list here the provider does not sort: an earlier group wins over a later one. (see [below for nested schema](#nestedatt--vpcs--security_groups))
 
 <a id="nestedatt--vpcs--security_groups"></a>
 ### Nested Schema for `vpcs.security_groups`

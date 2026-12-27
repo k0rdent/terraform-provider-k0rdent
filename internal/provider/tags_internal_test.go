@@ -22,6 +22,8 @@ import (
 	"github.com/hashicorp/terraform-plugin-go/tftypes"
 
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent"
+	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent/network"
+	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent/securitygroup"
 )
 
 // tagMap is a known map of strings, or a null one for nil.
@@ -291,10 +293,8 @@ func TestEveryTaggedKindKeepsTheTokenOutOfTagsAll(t *testing.T) {
 	answer := map[string]string{"owner": "pipeline", createTokenTag(): "t0k3n"}
 	want := map[string]string{"owner": "pipeline"}
 
-	net := k0rdent.Network{}
-	if err := net.FromNetworkNVLink(k0rdent.NetworkNVLink{Id: ptr("n1"), Tags: &answer, Type: k0rdent.NetworkNVLinkTypeNvlink}); err != nil {
-		t.Fatal(err)
-	}
+	net := decodeInto[network.Network](t, `{"id":"n1","type":"nvlink"}`)
+	net.Tags = &answer
 	n, diags := networkStateFrom(ctx, net, networkModel{}, defaults)
 	if diags.HasError() {
 		t.Fatal(diags)
@@ -302,7 +302,9 @@ func TestEveryTaggedKindKeepsTheTokenOutOfTagsAll(t *testing.T) {
 	wantTags(t, "network tags_all", n.TagsAll, want)
 
 	freeform := map[string]any{"owner": "pipeline", createTokenTag(): "t0k3n"}
-	g, diags := securityGroupStateFrom(k0rdent.SecurityGroup{Id: "g1", Tags: freeform}, securityGroupModel{}, defaults)
+	var group securitygroup.Group
+	group.Id, group.Tags = "g1", freeform
+	g, diags := securityGroupState(group, securityGroupModel{}, defaults)
 	if diags.HasError() {
 		t.Fatal(diags)
 	}
@@ -548,9 +550,9 @@ func TestADefaultsChangeAlonePlansTheNewTagsAll(t *testing.T) {
 		r     resource.Resource
 		extra map[string]tftypes.Value
 	}{
-		{"network", &networkResource{meta: taggedMeta(map[string]string{"owner": "new"})}, nil},
-		{"security group", &securityGroupResource{meta: taggedMeta(map[string]string{"owner": "new"})}, nil},
-		{"cluster", &clusterResource{meta: taggedMeta(map[string]string{"owner": "new"})},
+		{"network", withMeta(&networkResource{}, taggedMeta(map[string]string{"owner": "new"})), nil},
+		{"security group", withMeta(&securityGroupResource{}, taggedMeta(map[string]string{"owner": "new"})), nil},
+		{"cluster", withMeta(&clusterResource{}, taggedMeta(map[string]string{"owner": "new"})),
 			with(clusterValues(verRef(1), verRef(1), 2, "active"),
 				// The prior values below win over these, so the reference has to
 				// name the region they carry: a cluster type from another region
@@ -558,33 +560,37 @@ func TestADefaultsChangeAlonePlansTheNewTagsAll(t *testing.T) {
 				map[string]tftypes.Value{"cluster_type": str(strings.Replace(verRef(1), "/test/", "/r/", 1))})},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			before := with(tc.extra, prior)
-			resp := planOf(t, tc.r, before, before)
-			if resp.Diagnostics.HasError() {
-				t.Fatalf("plan failed: %v", resp.Diagnostics)
-			}
-			wantTags(t, "tags_all", plannedTagsAll(t, resp), want)
-			if len(resp.RequiresReplace) > 0 {
-				t.Errorf("a defaults change replaces: %v", resp.RequiresReplace)
-			}
-			// The update waits out what the PATCH moves, so a settled state
-			// comes back as it was.
-			var moved types.String
-			resp.Plan.GetAttribute(context.Background(), path.Root("state"), &moved)
-			if moved.ValueString() != "active" {
-				t.Errorf("state = %v, want \"active\": the update settles it", moved)
-			}
-
-			same := planOf(t, tc.r, with(before, map[string]tftypes.Value{tagsAllAttribute: tfTags(want)}),
-				with(before, map[string]tftypes.Value{tagsAllAttribute: tfTags(want)}))
-			if same.Diagnostics.HasError() {
-				t.Fatal(same.Diagnostics)
-			}
-			same.Plan.GetAttribute(context.Background(), path.Root("state"), &moved)
-			if moved.IsUnknown() {
-				t.Error("with the defaults unchanged, state went unknown, so the plan isn't empty")
-			}
+			checkDefaultsOnlyTagPlan(t, tc.r, with(tc.extra, prior), want)
 		})
+	}
+}
+
+func checkDefaultsOnlyTagPlan(t *testing.T, r resource.Resource, before map[string]tftypes.Value, want map[string]string) {
+	t.Helper()
+	resp := planOf(t, r, before, before)
+	if resp.Diagnostics.HasError() {
+		t.Fatalf("plan failed: %v", resp.Diagnostics)
+	}
+	wantTags(t, "tags_all", plannedTagsAll(t, resp), want)
+	if len(resp.RequiresReplace) > 0 {
+		t.Errorf("a defaults change replaces: %v", resp.RequiresReplace)
+	}
+	// The update waits out what the PATCH moves, so a settled state
+	// comes back as it was.
+	var moved types.String
+	resp.Plan.GetAttribute(context.Background(), path.Root("state"), &moved)
+	if moved.ValueString() != "active" {
+		t.Errorf("state = %v, want \"active\": the update settles it", moved)
+	}
+
+	same := planOf(t, r, with(before, map[string]tftypes.Value{tagsAllAttribute: tfTags(want)}),
+		with(before, map[string]tftypes.Value{tagsAllAttribute: tfTags(want)}))
+	if same.Diagnostics.HasError() {
+		t.Fatal(same.Diagnostics)
+	}
+	same.Plan.GetAttribute(context.Background(), path.Root("state"), &moved)
+	if moved.IsUnknown() {
+		t.Error("with the defaults unchanged, state went unknown, so the plan isn't empty")
 	}
 }
 
@@ -592,7 +598,7 @@ func TestADefaultsChangeAlonePlansTheNewTagsAll(t *testing.T) {
 // tags it has, and the plan says so with a warning rather than replacing it.
 // A peering being replaced anyway is created with the new merge.
 func TestAPeeringKeepsItsTagsUnlessReplaced(t *testing.T) {
-	r := &vpcPeeringResource{meta: taggedMeta(map[string]string{"owner": "new"})}
+	r := withMeta(&vpcPeeringResource{}, taggedMeta(map[string]string{"owner": "new"}))
 	prior := map[string]tftypes.Value{
 		"id": str("p1"), "region": str("r"), "project": str("p"), "vpc": str("v"), "remote_vpc": str("/remote"),
 		"tags":           tfTags(nil),
@@ -613,7 +619,7 @@ func TestAPeeringKeepsItsTagsUnlessReplaced(t *testing.T) {
 	}
 	wantTags(t, "tags_all", plannedTagsAll(t, replaced), map[string]string{"owner": "new"})
 
-	matching := &vpcPeeringResource{meta: taggedMeta(map[string]string{"owner": "old"})}
+	matching := withMeta(&vpcPeeringResource{}, taggedMeta(map[string]string{"owner": "old"}))
 	if quiet := planOf(t, matching, prior, prior); len(quiet.Diagnostics) > 0 {
 		t.Errorf("diagnostics with the defaults unchanged: %v", quiet.Diagnostics)
 	}
@@ -628,9 +634,9 @@ func TestTagsAllTheDefaultsDontReachIsHeld(t *testing.T) {
 		r     resource.Resource
 		prior map[string]tftypes.Value
 	}{
-		{"a VPC peering", &vpcPeeringResource{meta: taggedMeta(map[string]string{"owner": "new"})},
+		{"a VPC peering", withMeta(&vpcPeeringResource{}, taggedMeta(map[string]string{"owner": "new"})),
 			map[string]tftypes.Value{"vpc": str("v"), "remote_vpc": str("/remote")}},
-		{"a platform-owned network", &networkResource{meta: taggedMeta(map[string]string{"owner": "new"})},
+		{"a platform-owned network", withMeta(&networkResource{}, taggedMeta(map[string]string{"owner": "new"})),
 			map[string]tftypes.Value{"cluster_id": str("c1")}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -682,27 +688,47 @@ func TestConfigureReadsDefaultTags(t *testing.T) {
 }
 
 func TestASecurityGroupTagUpdateKeepsTheCreateToken(t *testing.T) {
+	checkGroupTagUpdate(t, map[string]string{"team": "old"}, map[string]string{"team": "new"})
+}
+
+func TestSecurityGroupTagUpdateProtectsOwnership(t *testing.T) {
+	t.Run("omitted from plan", func(t *testing.T) {
+		checkGroupTagUpdate(t, map[string]string{
+			"team": "old", createTokenTag(): "prior-token", derivedOwnershipTag: "prior-receipt",
+		}, map[string]string{"team": "new"})
+	})
+	t.Run("supplied by plan", func(t *testing.T) {
+		checkGroupTagUpdate(t, map[string]string{"team": "old"}, map[string]string{
+			"team": "new", createTokenTag(): "planned-token", derivedOwnershipTag: "planned-receipt",
+		})
+	})
+}
+
+func checkGroupTagUpdate(t *testing.T, prior, planned map[string]string) {
+	t.Helper()
 	var rec patchRecorder
 	server := rec.server(t, map[string]any{
-		"id": "g1", "state": "active", "ruleCount": 0, "ownerKind": "tenant",
-		"tags":  map[string]any{"team": "old", createTokenTag(): "derived-create-token"},
+		"id": "g1", "uid": identityHeld, "state": "active", "ruleCount": 0, "ownerKind": "tenant",
+		"tags":  map[string]any{"team": "old", createTokenTag(): "derived-create-token", derivedOwnershipTag: "live-receipt"},
 		"rules": map[string]any{"ingress": []any{}, "egress": []any{}},
 	})
 	defer server.Close()
 
-	r := &securityGroupResource{meta: testClusterMeta(t, server.URL, time.Minute)}
+	r := withMeta(&securityGroupResource{}, testClusterMeta(t, server.URL, time.Minute))
 	state := map[string]tftypes.Value{
 		"id": str("g1"), "region": str("test"), "project": str("test"), "state": str("active"),
-		"tags":           tfTags(map[string]string{"team": "old"}),
-		tagsAllAttribute: tfTags(map[string]string{"team": "old"}),
+		"tags":           tfTags(prior),
+		tagsAllAttribute: tfTags(prior),
 	}
 	stateRaw, s := testValue(t, r, state)
 	planRaw, _ := testValue(t, r, with(state, map[string]tftypes.Value{
-		"tags":           tfTags(map[string]string{"team": "new"}),
-		tagsAllAttribute: tfTags(map[string]string{"team": "new"}),
+		"tags":           tfTags(planned),
+		tagsAllAttribute: tfTags(planned),
 	}))
 	resp := resource.UpdateResponse{State: tfsdk.State{Raw: stateRaw, Schema: s.Schema}}
-	r.Update(context.Background(), resource.UpdateRequest{
+	setHeldUID(t, &resp.Private, identityHeld)
+	recordOwnershipReceipt(t.Context(), resp.Private, "live-receipt", &resp.Diagnostics)
+	r.Update(context.Background(), resource.UpdateRequest{Private: resp.Private,
 		State: tfsdk.State{Raw: stateRaw, Schema: s.Schema},
 		Plan:  tfsdk.Plan{Raw: planRaw, Schema: s.Schema},
 	}, &resp)
@@ -718,6 +744,9 @@ func TestASecurityGroupTagUpdateKeepsTheCreateToken(t *testing.T) {
 	}
 	if got := tags[createTokenTag()]; got != "derived-create-token" {
 		t.Errorf("PATCH create token = %v, want %q; body = %v", got, "derived-create-token", rec.sent)
+	}
+	if got := tags[derivedOwnershipTag]; got != "live-receipt" {
+		t.Errorf("PATCH receipt = %v, want live-receipt; body = %v", got, rec.sent)
 	}
 	if got := tags["team"]; got != "new" {
 		t.Errorf("PATCH team tag = %v, want new; body = %v", got, rec.sent)
@@ -779,13 +808,13 @@ func TestASecurityGroupTagUpdateRefusesAnIdentityChangeOnTheTagRead(t *testing.T
 func TestASecurityGroupUpdateThatChangesNothingSendsNothing(t *testing.T) {
 	var rec patchRecorder
 	server := rec.server(t, map[string]any{
-		"id": "g1", "state": "active", "ruleCount": 0, "ownerKind": "tenant",
+		"id": "g1", "uid": identityHeld, "state": "active", "ruleCount": 0, "ownerKind": "tenant",
 		"tags":  map[string]any{"team": "ml", "owner": "pipeline"},
 		"rules": map[string]any{"ingress": []any{}, "egress": []any{}},
 	})
 	defer server.Close()
 
-	r := &securityGroupResource{meta: testClusterMeta(t, server.URL, time.Minute)}
+	r := withMeta(&securityGroupResource{}, testClusterMeta(t, server.URL, time.Minute))
 	state := map[string]tftypes.Value{
 		"id": str("g1"), "region": str("test"), "project": str("test"), "state": str("active"),
 		"tags":           tfTags(map[string]string{"team": "ml"}),
@@ -796,7 +825,8 @@ func TestASecurityGroupUpdateThatChangesNothingSendsNothing(t *testing.T) {
 		"state": tftypes.NewValue(tftypes.String, tftypes.UnknownValue),
 	}))
 	resp := resource.UpdateResponse{State: tfsdk.State{Raw: stateRaw, Schema: s.Schema}}
-	r.Update(context.Background(), resource.UpdateRequest{
+	setHeldUID(t, &resp.Private, identityHeld)
+	r.Update(context.Background(), resource.UpdateRequest{Private: resp.Private,
 		State: tfsdk.State{Raw: stateRaw, Schema: s.Schema},
 		Plan:  tfsdk.Plan{Raw: planRaw, Schema: s.Schema},
 	}, &resp)
@@ -811,7 +841,8 @@ func TestASecurityGroupUpdateThatChangesNothingSendsNothing(t *testing.T) {
 	rec.sent = nil
 	ruled := with(state, map[string]tftypes.Value{"ingress": ingressValue(t, s)})
 	planRaw, _ = testValue(t, r, ruled)
-	r.Update(context.Background(), resource.UpdateRequest{
+	setHeldUID(t, &resp.Private, identityHeld)
+	r.Update(context.Background(), resource.UpdateRequest{Private: resp.Private,
 		State: tfsdk.State{Raw: stateRaw, Schema: s.Schema},
 		Plan:  tfsdk.Plan{Raw: planRaw, Schema: s.Schema},
 	}, &resp)
@@ -894,5 +925,27 @@ func TestATagAnswerReadsTheSameWhateverItsShape(t *testing.T) {
 				t.Errorf("the filter sees the create token")
 			}
 		})
+	}
+}
+
+// Configuration can't carry the reserved key past validation, but a value
+// unknown at plan time skips that check. Either way the create sends its own
+// token, and an update keeps the observed one.
+func TestAConfiguredTagCannotReplaceTheCreateToken(t *testing.T) {
+	configured := map[string]string{"team": "ml", createTokenTag(): "X-foreign"}
+	want := map[string]string{"team": "ml", createTokenTag(): "t0k3n"}
+	if sent := (createKey{id: "c1", token: "t0k3n"}).tagged(&configured); sent == nil || !reflect.DeepEqual(*sent, want) {
+		t.Errorf("create sent %v, want %v", sent, want)
+	}
+	if kept := keepCreateToken(&configured, "t0k3n"); kept == nil || !reflect.DeepEqual(*kept, want) {
+		t.Errorf("update sent %v, want %v", kept, want)
+	}
+	freeform := map[string]any{"team": "ml", createTokenTag(): "X-foreign"}
+	sent := (createKey{id: "sg1", token: "t0k3n"}).taggedFreeform(&freeform)
+	if sent == nil || (*sent)[createTokenTag()] != "t0k3n" || (*sent)["team"] != "ml" {
+		t.Errorf("security group create sent %v, want the token and the team tag", sent)
+	}
+	if configured[createTokenTag()] != "X-foreign" || freeform[createTokenTag()] != "X-foreign" {
+		t.Error("tagging changed the configured map")
 	}
 }

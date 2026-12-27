@@ -31,9 +31,9 @@ func TestAccPipeline_RecoverAfterRunnerLoss(t *testing.T) {
 	recovery := p.freshWorkingDirectory()
 	out, plan := recovery.plan("recover", 0)
 	recovery.requireActions("recovery", plan, "create")
-	mustSay(t, "recovery plan", out, "applying sends a create request", "answers 409", "adopts the cluster")
+	mustSay(t, "recovery plan", out, "without sending a create request", "adopts the cluster")
 	applied := recovery.apply("recover")
-	mustSay(t, "recovery apply", applied, "answered 409", "its create token matches")
+	mustSay(t, "recovery apply", applied, "before sending a create", "its create token matches")
 	afterRecovery := p.recorder.mark()
 
 	recovery.checkState(uid, "active", true)
@@ -151,7 +151,7 @@ func (c *cliRun) signalAfterCoreFirst(accepted <-chan struct{}, signal func(*exe
 
 func requireProcessGone(t *testing.T, pid int, role string) {
 	t.Helper()
-	if !testwait.Within(t.Context(), 5*time.Second, 10*time.Millisecond, func() bool {
+	if !testwait.Within(t.Context(), 5*time.Second, 10*time.Millisecond, func(context.Context) bool {
 		running, err := pipelineProcessRunning(pid)
 		if err != nil {
 			t.Errorf("checking the %s process %d: %v", role, pid, err)
@@ -185,11 +185,25 @@ func (p *pipelineRun) requireSingleLiveCluster(uid string) {
 	// skip this row when a parallel test deletes an earlier row between pages.
 	row := p.read(ctx)
 	var matches []string
-	if row != nil {
+	if pipelineLiveCluster(row) {
 		matches = append(matches, row.UID)
 	}
 	if len(matches) != 1 || matches[0] != uid {
 		p.t.Fatalf("live clusters with the original name have UIDs %v, want only %s", matches, uid)
+	}
+}
+
+func pipelineLiveCluster(row *pipelineCluster) bool {
+	return row != nil && row.State != "deleted"
+}
+
+func TestPipelineLiveClusterExcludesTombstone(t *testing.T) {
+	t.Parallel()
+	if pipelineLiveCluster(&pipelineCluster{UID: "fixture", State: "deleted"}) {
+		t.Error("a deleted tombstone counted as a live cluster")
+	}
+	if !pipelineLiveCluster(&pipelineCluster{UID: "fixture", State: "active"}) {
+		t.Error("an active cluster wasn't counted as live")
 	}
 }
 
@@ -201,16 +215,11 @@ func (p *pipelineRun) requireCreateResponses() {
 			statuses = append(statuses, row.status)
 		}
 	}
-	if len(statuses) != 2 {
-		p.t.Fatalf("cluster create requests = %d, want 2", len(statuses))
+	if len(statuses) != 1 {
+		p.t.Fatalf("cluster create requests = %d, want 1", len(statuses))
 	}
 	if statuses[0] < 200 || statuses[0] >= 300 {
 		p.t.Fatalf("first cluster create response = %d, want an accepted response", statuses[0])
-	}
-	for _, status := range statuses[1:] {
-		if status != http.StatusConflict {
-			p.t.Fatalf("cluster create response codes = %v, want one accepted response followed only by 409", statuses)
-		}
 	}
 	p.t.Logf("cluster create response codes: %v", statuses)
 }

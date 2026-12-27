@@ -2,7 +2,10 @@ package filestore
 
 import (
 	"context"
+	"errors"
 	"net/http"
+
+	"github.com/oapi-codegen/nullable"
 
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent"
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent/behavior"
@@ -37,21 +40,42 @@ func (c ShareTypeCatalog) GetShareType(ctx context.Context, region, id string, e
 	return row, nil
 }
 
-// ListShareTypes reads one page in the caller's paging style. An omitted
-// collection is allowed by the contract.
+// ListShareTypes reads one page in the caller's paging style and refuses a
+// continuation cursor on an offset request. The collection may be omitted.
 func (c ShareTypeCatalog) ListShareTypes(ctx context.Context, region string, params *k0rdent.ListShareTypesParams, edits ...k0rdent.RequestEditorFn) (k0rdent.ShareTypePage, error) {
 	const operation = "listShareTypes"
+	query := valueOr(params, k0rdent.ListShareTypesParams{})
+	if (query.Offset != nil || query.Limit != nil || query.IncludeTotal != nil) && (query.PageToken != nil || query.PageSize != nil) {
+		return k0rdent.ShareTypePage{}, k0rdent.NewRequestError(operation, errors.New("share type paging options mix cursor and offset parameters"))
+	}
 	answer, err := behavior.Send(ctx, c.Policy, http.MethodGet, operation, func(ctx context.Context) (*http.Response, error) {
 		return c.Wire.ListShareTypes(ctx, region, params, edits...)
 	})
 	if err != nil {
 		return k0rdent.ShareTypePage{}, err
 	}
-	page, err := behavior.Decode[k0rdent.ShareTypePage](answer, operation, http.StatusOK)
-	if err != nil || page.ShareTypes == nil {
-		return page, err
+	// Track explicit null separately from an omitted collection.
+	decoded, err := behavior.Decode[struct {
+		k0rdent.ShareTypePage
+		Collection nullable.Nullable[[]k0rdent.ShareType] `json:"shareTypes,omitempty"`
+	}](answer, operation, http.StatusOK)
+	if err != nil {
+		return k0rdent.ShareTypePage{}, err
 	}
-	for _, row := range *page.ShareTypes {
+	page := decoded.ShareTypePage
+	paging := behavior.Paging{Offset: query.Offset, Limit: query.Limit}
+	paged := behavior.Page[k0rdent.ShareType]{NextToken: page.NextPageToken}
+	if problem := paged.PagingProblem(paging, query.IncludeTotal); problem != "" {
+		return k0rdent.ShareTypePage{}, k0rdent.NewAPIErrorWithMessage(answer.HTTP, answer.Body, operation, problem)
+	}
+	if decoded.Collection.IsNull() {
+		return k0rdent.ShareTypePage{}, k0rdent.NewAPIErrorWithMessage(answer.HTTP, answer.Body, operation, "response shareTypes must be an array")
+	}
+	rows, err := decoded.Collection.Get()
+	if err == nil {
+		page.ShareTypes = &rows
+	}
+	for _, row := range rows {
 		if err := checkShareType(row, answer, operation, region, ""); err != nil {
 			return k0rdent.ShareTypePage{}, err
 		}
@@ -62,21 +86,15 @@ func (c ShareTypeCatalog) ListShareTypes(ctx context.Context, region string, par
 func checkShareType(row k0rdent.ShareType, answer behavior.Response, operation, region, expectedID string) error {
 	switch {
 	case row.Id == nil || *row.Id == "":
-		return shareTypeError(answer, operation, "response contains a share type without an ID")
+		return k0rdent.NewAPIErrorWithMessage(answer.HTTP, answer.Body, operation, "response contains a share type without an ID")
 	case expectedID != "" && *row.Id != expectedID:
-		return shareTypeError(answer, operation, "response identifies a different share type")
+		return k0rdent.NewAPIErrorWithMessage(answer.HTTP, answer.Body, operation, "response identifies a different share type")
 	case row.SelfLink == nil:
 		return nil
 	}
 	link, known := shareTypeRoute.Params(*row.SelfLink)
 	if known && (link["region"] != region || link["id"] != *row.Id) {
-		return shareTypeError(answer, operation, "share type self link disagrees with its region or ID")
+		return k0rdent.NewAPIErrorWithMessage(answer.HTTP, answer.Body, operation, "share type self link disagrees with its region or ID")
 	}
 	return nil
-}
-
-func shareTypeError(answer behavior.Response, operation, message string) *k0rdent.APIError {
-	failure := k0rdent.NewAPIErrorForOperation(answer.HTTP, answer.Body, operation)
-	failure.Message = message
-	return failure
 }

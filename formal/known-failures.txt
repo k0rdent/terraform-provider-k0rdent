@@ -7,8 +7,8 @@
 
 [every seed]
 # A replacement whose create answer was lost needs import, at any timing:
-TestInstanceGroupReplacementTimingReplay/late-admission: next apply could not recover the replacement UID
-TestInstanceGroupReplacementTimingReplay/admitted-reply-dropped: next apply could not recover the replacement UID
+TestInstanceGroupReplacementTimingReplay/late-admission: replacement requires import after a verified 409 conflict for UID
+TestInstanceGroupReplacementTimingReplay/admitted-reply-dropped: replacement requires import after a verified 409 conflict for UID
 
 [seed 55]
 # An instance-group replacement admitted after interruption needs import. The model

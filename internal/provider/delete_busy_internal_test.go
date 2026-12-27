@@ -18,6 +18,10 @@ import (
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent"
 )
 
+const wantDeleteRetryAdvice = "Next: run the command that asked for this delete again: `terraform apply` " +
+	"if it came from removing or replacing the resource, otherwise `terraform destroy`. " +
+	"If that command applied a saved plan, make a new plan and apply it."
+
 // busyDeleteAPI is one resource running an operation, as an apply stopped
 // mid-create or another run's update leaves it. It reads busy for busyReads
 // reads, then `active`. A DELETE while it's busy is refused with a 409
@@ -39,9 +43,9 @@ type busyDeleteAPI struct {
 	// that already finished.
 	settlesTo string
 	gone      bool
-	// hangs is the method the API never answers, so the destroy's timeout
-	// runs out in that request.
+	// hangs is the method the API holds until its request context ends.
 	hangs string
+	stop  context.CancelFunc
 
 	mu      sync.Mutex
 	state   string
@@ -58,6 +62,9 @@ func (a *busyDeleteAPI) serve(t *testing.T) *httptest.Server {
 	}
 	server := httptest.NewServer(withProjectHostingRegion(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method == a.hangs {
+			if a.stop != nil {
+				a.stop()
+			}
 			<-r.Context().Done()
 			return
 		}
@@ -124,11 +131,15 @@ func busyKinds() []busyKind {
 	network := func(s string) map[string]any {
 		return map[string]any{"id": "x1", "type": "evpn", "state": s, "evpn": map[string]any{"type": "l3vpn"}}
 	}
-	subnet := func(m *Meta) resource.Resource { return &subnetResource{meta: m} }
-	group := func(m *Meta) resource.Resource { return &securityGroupResource{meta: m} }
-	peering := func(m *Meta) resource.Resource { return &vpcPeeringResource{meta: m} }
-	net := func(m *Meta) resource.Resource { return &networkResource{meta: m} }
-	instances := func(m *Meta) resource.Resource { return &instanceGroupResource{meta: m} }
+	subnet := func(m *Meta) resource.Resource { return withMeta(&subnetResource{}, m) }
+	group := func(m *Meta) resource.Resource {
+		return withMeta(&securityGroupResource{}, m)
+	}
+	peering := func(m *Meta) resource.Resource { return withMeta(&vpcPeeringResource{}, m) }
+	net := func(m *Meta) resource.Resource { return withMeta(&networkResource{}, m) }
+	instances := func(m *Meta) resource.Resource {
+		return withMeta(&instanceGroupResource{}, m)
+	}
 	return []busyKind{
 		{"subnet", "creating", stateBody("state"), map[string]tftypes.Value{"network": str("n1")}, subnet},
 		{"security group", "creating", stateBody("state"), nil, group},
@@ -150,7 +161,7 @@ func destroyBusy(t *testing.T, k busyKind, api *busyDeleteAPI, timeout time.Dura
 // destroyBusyIn is destroyBusy under ctx, which an interrupt cancels.
 func destroyBusyIn(ctx context.Context, t *testing.T, k busyKind, api *busyDeleteAPI, timeout time.Duration) diag.Diagnostics {
 	t.Helper()
-	api.body = k.body
+	api.body = func(state string) map[string]any { b := k.body(state); b["uid"] = identityHeld; return b }
 	api.busy = k.busy
 	meta := resendingMeta(t, api.serve(t).URL)
 	meta.Wait.Timeout = timeout
@@ -165,7 +176,7 @@ func destroyBusyIn(ctx context.Context, t *testing.T, k busyKind, api *busyDelet
 	raw, s := testValue(t, r, set)
 	st := tfsdk.State{Raw: raw, Schema: s.Schema}
 	resp := resource.DeleteResponse{State: st}
-	r.Delete(ctx, resource.DeleteRequest{State: st}, &resp)
+	r.Delete(ctx, heldDelete(t, st, identityHeld), &resp)
 	return resp.Diagnostics
 }
 
@@ -235,9 +246,10 @@ func TestADestroyThatOutwaitsItsTimeoutSaysToRunItAgain(t *testing.T) {
 				"It was still `" + k.busy + "` at the last read",
 				"The platform doesn't delete the " + k.name + " while it's ",
 				"Nothing was deleted",
-				"run `terraform destroy` again",
+				"Next: run `terraform destroy` again, which waits for the same operation",
+				"run the same command again, using a fresh plan if you applied a saved plan.",
 				"raise `delete` in the resource's `timeouts` block",
-				"That doesn't work for a tainted " + k.name + ": apply replaces it",
+				"since a destroy reads its timeout from state",
 			} {
 				if !strings.Contains(strings.Join(strings.Fields(text), " "), want) {
 					t.Errorf("the diagnostic doesn't say %q:\n%s", want, text)
@@ -245,6 +257,9 @@ func TestADestroyThatOutwaitsItsTimeoutSaysToRunItAgain(t *testing.T) {
 			}
 			// The states it names include the one this row is in.
 			flat := strings.Join(strings.Fields(text), " ")
+			if got := strings.Count(flat, "Next: run `terraform destroy` again"); got != 1 {
+				t.Errorf("the retry advice appears %d times, want once:\n%s", got, text)
+			}
 			named := regexp.MustCompile("while it's ([^,]*), so the destroy waited").FindStringSubmatch(flat)
 			if named == nil || !strings.Contains(named[1], "`"+k.busy+"`") {
 				t.Errorf("the diagnostic doesn't name `%s` as a state the platform won't delete in:\n%s", k.busy, text)
@@ -264,10 +279,12 @@ func TestADestroyTimedOutBeforeItsWaitSaysToRunItAgain(t *testing.T) {
 	kinds := append(busyKinds(),
 		busyKind{name: "instance group", body: func(s string) map[string]any {
 			return map[string]any{"id": "x1", "clusterType": "/v1/regions/test/compute/cluster-types/t", "state": s}
-		}, build: func(m *Meta) resource.Resource { return &instanceGroupResource{meta: m} }},
+		}, build: func(m *Meta) resource.Resource {
+			return withMeta(&instanceGroupResource{}, m)
+		}},
 		busyKind{name: "project", body: stateBody("status"),
 			set:   map[string]tftypes.Value{"organization_id": str("org-1"), "region": str("test")},
-			build: func(m *Meta) resource.Resource { return &projectResource{meta: m} }},
+			build: func(m *Meta) resource.Resource { return withMeta(&projectResource{}, m) }},
 	)
 	seen := map[string]bool{}
 	for _, hangs := range []string{http.MethodGet, http.MethodDelete} {
@@ -290,7 +307,7 @@ func TestADestroyTimedOutBeforeItsWaitSaysToRunItAgain(t *testing.T) {
 				for _, want := range []string{
 					"The " + k.name + " did not finish deleting",
 					"for the " + k.name + " to be deleted, which is as long as the timeout allows",
-					retryDeleteCommandAdvice,
+					wantDeleteRetryAdvice,
 					"raise `delete` in the resource's `timeouts` block",
 					"the destroy half of that replacement still reads the old timeout",
 				} {
@@ -305,6 +322,17 @@ func TestADestroyTimedOutBeforeItsWaitSaysToRunItAgain(t *testing.T) {
 				if strings.Contains(text, "Run `terraform destroy` again instead") || strings.Contains(text, "Run the same command again instead") {
 					t.Errorf("the diagnostic names a command that could be wrong for a replacement:\n%s", text)
 				}
+				if got := strings.Count(text, wantDeleteRetryAdvice); got != 1 {
+					t.Errorf("the retry advice appears %d times, want once:\n%s", got, text)
+				}
+				if hangs == http.MethodGet && (k.name == "network" || k.name == "security group") {
+					api.mu.Lock()
+					deletes := api.deletes
+					api.mu.Unlock()
+					if deletes != 0 || !strings.Contains(text, "This destroy sent no delete") {
+						t.Errorf("target check timed out before a delete, got %d DELETEs and:\n%s", deletes, text)
+					}
+				}
 			})
 		}
 	}
@@ -315,17 +343,15 @@ func TestADestroyTimedOutBeforeItsWaitSaysToRunItAgain(t *testing.T) {
 func TestADestroyInterruptedBeforeItsWaitSaysToRunItAgain(t *testing.T) {
 	t.Parallel()
 	k := busyKinds()[0]
-	api := &busyDeleteAPI{hangs: http.MethodGet}
-	api.state = "active"
-	ctx, cancel := context.WithCancel(context.Background())
+	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
-	time.AfterFunc(200*time.Millisecond, cancel)
+	api := &busyDeleteAPI{hangs: http.MethodGet, stop: cancel, state: "active"}
 	diags := destroyBusyIn(ctx, t, k, api, time.Minute)
 	text := strings.Join(strings.Fields(diagText(diags)), " ")
 	for _, want := range []string{
 		"The subnet did not finish deleting",
 		"the run was interrupted after",
-		retryDeleteCommandAdvice,
+		wantDeleteRetryAdvice,
 	} {
 		if !strings.Contains(text, want) {
 			t.Errorf("the diagnostic doesn't say %q:\n%s", want, text)
@@ -343,7 +369,7 @@ func TestADestroyInterruptedAfterA429KeepsTheAnswer(t *testing.T) {
 	t.Parallel()
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method == http.MethodGet {
-			writeTestJSON(t, w, http.StatusOK, map[string]any{"id": "x1", "state": "active"})
+			writeTestJSON(t, w, http.StatusOK, map[string]any{"id": "x1", "uid": identityHeld, "state": "active"})
 			return
 		}
 		w.Header().Set("Retry-After", "5")
@@ -352,19 +378,20 @@ func TestADestroyInterruptedAfterA429KeepsTheAnswer(t *testing.T) {
 		}})
 	}))
 	t.Cleanup(server.Close)
-	client, err := k0rdent.New(server.URL, k0rdent.WithTransport(newRateLimitTransport(testTransport(t))))
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	transport := newRateLimitTransport(testTransport(t))
+	transport.sleep = cancelOnRetryWait(t, transport.sleep, cancel)
+	client, err := k0rdent.New(server.URL, k0rdent.WithTransport(transport))
 	if err != nil {
 		t.Fatalf("new test client: %v", err)
 	}
-	r := &subnetResource{meta: &Meta{Client: client, Region: "test", Project: "test",
-		Wait: waitConfig{Timeout: time.Minute, Interval: 10 * time.Millisecond}}}
+	r := withMeta(&subnetResource{}, &Meta{Client: client, Region: "test", Project: "test",
+		Wait: waitConfig{Timeout: time.Minute, Interval: 10 * time.Millisecond}})
 	raw, s := testValue(t, r, map[string]tftypes.Value{"id": str("x1"), "network": str("n1")})
 	st := tfsdk.State{Raw: raw, Schema: s.Schema}
 	resp := resource.DeleteResponse{State: st}
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	time.AfterFunc(300*time.Millisecond, cancel)
-	r.Delete(ctx, resource.DeleteRequest{State: st}, &resp)
+	r.Delete(ctx, heldDelete(t, st, identityHeld), &resp)
 
 	text := strings.Join(strings.Fields(diagText(resp.Diagnostics)), " ")
 	for _, want := range []string{"Could not delete the subnet", "429", "Request id: req-429"} {
@@ -422,5 +449,23 @@ func TestADestroyWaitingOutAnOperationSendsNothingOnceTheResourceGoes(t *testing
 				}
 			})
 		}
+	}
+}
+
+func heldDelete(t *testing.T, state tfsdk.State, uid string) resource.DeleteRequest {
+	t.Helper()
+	req := resource.DeleteRequest{State: state}
+	setHeldUID(t, &req.Private, uid)
+	return req
+}
+func setHeldUID[T any](t *testing.T, field *T, uid string) {
+	t.Helper()
+	freshPrivate(t, field, nil)
+	writer, ok := any(*field).(privateWriter)
+	if !ok {
+		t.Fatal("private state must implement privateWriter")
+	}
+	if ds := recordUID(t.Context(), writer, uid); ds.HasError() {
+		t.Fatal(ds)
 	}
 }

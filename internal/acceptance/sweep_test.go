@@ -177,7 +177,7 @@ func sweepRunFor(region string) (*sweepRun, error) {
 	}
 	// No Terraform runs a sweep, so it names no Terraform version. A pipeline
 	// that names itself in TF_APPEND_USER_AGENT is named here too.
-	meta, err := provider.MetaFromEnvironment(provider.UserAgent("sweep", "", os.Getenv("TF_APPEND_USER_AGENT")))
+	meta, err := sweepMeta(context.Background())
 	if err != nil {
 		return nil, fmt.Errorf("the provider's environment doesn't configure a client: %w", err)
 	}
@@ -297,7 +297,7 @@ func (r *sweepRun) rows(key string, style paging, fetch pageFetch) ([]sweepRow, 
 			}
 			token = next.NextPageToken
 		case byOffset:
-			offset += int32(len(rows)) //nolint:gosec // a page is at most sweepPageSize rows
+			offset += int32(len(rows))
 			if len(rows) == 0 || (next.TotalCount != nil && offset >= *next.TotalCount) ||
 				(next.TotalCount == nil && len(rows) < sweepPageSize) {
 				return all, nil

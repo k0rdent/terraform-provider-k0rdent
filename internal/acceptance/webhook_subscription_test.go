@@ -1,6 +1,7 @@
 package acceptance
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -14,6 +15,7 @@ import (
 	"github.com/hashicorp/hcl/v2/hclwrite"
 	"github.com/hashicorp/terraform-plugin-testing/config"
 	"github.com/hashicorp/terraform-plugin-testing/helper/resource"
+	"github.com/hashicorp/terraform-plugin-testing/knownvalue"
 	"github.com/hashicorp/terraform-plugin-testing/plancheck"
 	"github.com/hashicorp/terraform-plugin-testing/terraform"
 	"github.com/hashicorp/terraform-plugin-testing/tfjsonpath"
@@ -190,6 +192,124 @@ func checkNoSecretInState(secrets ...string) resource.TestCheckFunc {
 // checkWebhookGone is the CheckDestroy for a subscription.
 var checkWebhookGone = checkGone(webhookType, webhookPath)
 
+// importedWebhookTimestamps checks that an import read the rotation timestamps
+// into the before side of the adopted resource's planned change.
+type importedWebhookTimestamps struct {
+	address                            string
+	rotatedAt, previousSecretExpiresAt *string
+}
+
+func (want importedWebhookTimestamps) CheckPlan(_ context.Context, req plancheck.CheckPlanRequest, resp *plancheck.CheckPlanResponse) {
+	for _, rc := range req.Plan.ResourceChanges {
+		if rc.Address != want.address {
+			continue
+		}
+		before, ok := rc.Change.Before.(map[string]any)
+		if !ok {
+			resp.Error = fmt.Errorf("%s has before state %T, want an object", want.address, rc.Change.Before)
+			return
+		}
+		for _, attribute := range []struct {
+			name string
+			want *string
+		}{
+			{name: "rotated_at", want: want.rotatedAt},
+			{name: "previous_secret_expires_at", want: want.previousSecretExpiresAt},
+		} {
+			got := before[attribute.name]
+			if got == nil {
+				resp.Error = fmt.Errorf("%s imported %s is null, want %q", want.address, attribute.name, *attribute.want)
+				return
+			}
+			if got != *attribute.want {
+				resp.Error = fmt.Errorf("%s imported %s %v, want %q", want.address, attribute.name, got, *attribute.want)
+				return
+			}
+		}
+		return
+	}
+	resp.Error = fmt.Errorf("%s is not in the plan", want.address)
+}
+
+// testAccWebhookImportRotated uses its own TestCase, and therefore its own
+// working directory. Ending at the import keeps a later non-refresh plan from
+// attributing configured secrets to this import.
+func testAccWebhookImportRotated(t *testing.T) {
+	t.Helper()
+	url := webhookURL("import-rotated")
+	events := []string{"io.k0rdent.cluster.ready.v1", "io.k0rdent.cluster.failed.v1"}
+	first, second := webhookSecret("import-first"), webhookSecret("import-second")
+	var id, rotatedAt, previousSecretExpiresAt string
+	recordTimestamp := func(attribute string, into *string) resource.TestCheckFunc {
+		return recordTestCheckResourceAttrWith(webhookAddr, attribute, func(got string) error {
+			if got == "" {
+				return fmt.Errorf("%s is empty after rotation", attribute)
+			}
+			*into = got
+			return nil
+		})
+	}
+	adoptedAddr := webhookType + ".adopted"
+	adoptedWithoutSecret := strings.Replace(webhookConfig(url, events, 0, `  lifecycle {
+    precondition {
+      condition     = var.adopted_id != ""
+      error_message = "adopted_id is empty."
+    }
+  }
+`), `"test"`, `"adopted"`, 1)
+	importRotated := adoptedWithoutSecret + fmt.Sprintf(`
+variable "adopted_id" {
+  type = string
+}
+removed {
+  from = %[1]s.test
+  lifecycle { destroy = false }
+}
+import {
+  to = %[1]s.adopted
+  id = var.adopted_id
+}
+`, webhookType)
+
+	accTest(t, resource.TestCase{
+		ProtoV6ProviderFactories: protoV6,
+		CheckDestroy:             checkWebhookGone,
+		Steps: []resource.TestStep{
+			{
+				Config:          webhookConfig(url, events, 1, ""),
+				ConfigVariables: webhookVars(first),
+				Check: func(s *terraform.State) error {
+					id = s.RootModule().Resources[webhookAddr].Primary.ID
+					return nil
+				},
+			},
+			{
+				Config:          webhookConfig(url, events, 2, ""),
+				ConfigVariables: webhookVars(second),
+				Check: resource.ComposeAggregateTestCheckFunc(
+					recordTestCheckResourceAttrWith(webhookAddr, "id", sameAs(&id)),
+					recordTimestamp("rotated_at", &rotatedAt),
+					recordTimestamp("previous_secret_expires_at", &previousSecretExpiresAt),
+				),
+			},
+			{
+				Config:             importRotated,
+				PlanOnly:           true,
+				ExpectNonEmptyPlan: true,
+				ConfigVariables: config.Variables{
+					"adopted_id": lazyString{&id},
+				},
+				ConfigPlanChecks: resource.ConfigPlanChecks{PostApplyPreRefresh: []plancheck.PlanCheck{
+					plancheck.ExpectResourceAction(adoptedAddr, plancheck.ResourceActionNoop),
+					importedWebhookTimestamps{
+						address: adoptedAddr, rotatedAt: &rotatedAt, previousSecretExpiresAt: &previousSecretExpiresAt,
+					},
+				}},
+			},
+		},
+	})
+}
+
 // The lifecycle, and the reason the resource exists in this shape: a new
 // secret is a rotation of the same subscription, never a replacement.
 //
@@ -212,6 +332,11 @@ func TestAccWebhook_Subscription(t *testing.T) {
 			{
 				Config:          webhookConfig(url, events, 1, ""),
 				ConfigVariables: webhookVars(first),
+				ConfigPlanChecks: resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{
+					known(webhookAddr, "secret_version", knownvalue.Int64Exact(1)),
+					known(webhookAddr, "rotated_at", knownvalue.Null()),
+					known(webhookAddr, "previous_secret_expires_at", knownvalue.Null()),
+				}},
 				Check: resource.ComposeAggregateTestCheckFunc(
 					resource.TestMatchResourceAttr(webhookAddr, "id", uuidPattern),
 					recordTestCheckResourceAttr(webhookAddr, "url", url),
@@ -226,6 +351,7 @@ func TestAccWebhook_Subscription(t *testing.T) {
 					recordTestCheckResourceAttr(webhookAddr, "rotation_overlap", "true"),
 					recordTestCheckResourceAttrSet(webhookAddr, "created_at"),
 					resource.TestCheckNoResourceAttr(webhookAddr, "rotated_at"),
+					resource.TestCheckNoResourceAttr(webhookAddr, "previous_secret_expires_at"),
 					checkSigning(first, ""),
 					checkNoSecretInState(first),
 					func(s *terraform.State) error {
@@ -243,6 +369,9 @@ func TestAccWebhook_Subscription(t *testing.T) {
 				ConfigVariables: webhookVars(second),
 				ConfigPlanChecks: resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{
 					plancheck.ExpectResourceAction(webhookAddr, plancheck.ResourceActionUpdate),
+					unknownAfterApply(webhookAddr, "secret_version"),
+					unknownAfterApply(webhookAddr, "rotated_at"),
+					unknownAfterApply(webhookAddr, "previous_secret_expires_at"),
 				}},
 				Check: resource.ComposeAggregateTestCheckFunc(
 					recordTestCheckResourceAttrWith(webhookAddr, "id", sameAs(&id)),
@@ -303,6 +432,7 @@ func TestAccWebhook_Subscription(t *testing.T) {
 			{Config: webhookConfig(url, events[:1], 3, ""), ConfigVariables: webhookVars(third), PlanOnly: true},
 		},
 	})
+	testAccWebhookImportRotated(t)
 }
 
 // A configuration can let go of the secret, which sends nothing and leaves
@@ -469,9 +599,6 @@ func TestAccWebhook_SubscriptionRefusesAtPlan(t *testing.T) {
 		},
 		"credentials in the url": {
 			webhookConfig("https://user:pass@acc-hooks.example.test/x", nil, 0, ""), nil, regexp.MustCompile(`password`),
-		},
-		"a new subscription with no secret": {
-			webhookConfig(url, nil, 0, ""), nil, regexp.MustCompile(`Terraform 1\.11`),
 		},
 		"an empty filter": {
 			webhookConfig(url, []string{}, 0, ""), nil, regexp.MustCompile(`every event`),
@@ -929,6 +1056,64 @@ func TestAccWebhook_PendingCreateRetryKeepsAcceptedID(t *testing.T) {
 	}
 }
 
+func TestAccWebhook_RecoveredCreateRetryKeepsAcceptedID(t *testing.T) {
+	t.Parallel()
+	fakeOnly(t, "it changes an accepted create reply and delays listing the subscription")
+	if runtime.GOOS == "windows" {
+		skipTest(t, "the CLI sequence runs on unix")
+	}
+	const collection = "/v1/regions/global/notifications/webhooks"
+	tr := newLifecycleTrace(t, "recovered-webhook-create")
+	var posts atomic.Int64
+	var visible atomic.Bool
+	tr.setEdit(func(resp *http.Response) error {
+		if resp.Request.URL.Path != collection || resp.Request.Method != http.MethodPost || resp.StatusCode != http.StatusCreated {
+			return nil
+		}
+		posts.Add(1)
+		body := resp.Body
+		defer body.Close()
+		var row map[string]any
+		if err := json.NewDecoder(body).Decode(&row); err != nil {
+			return err
+		}
+		return rewriteResponse(resp, http.StatusCreated, map[string]any{"id": row["id"], "created_at": "unreadable"})
+	})
+	tr.setIntercept(func(req *http.Request) func(http.ResponseWriter, *http.Request) {
+		if req.URL.Path != collection || req.Method != http.MethodGet || posts.Load() == 0 || visible.Load() {
+			return nil
+		}
+		return func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			if _, err := w.Write([]byte(`{"subscriptions":[]}`)); err != nil {
+				t.Error(err)
+			}
+		}
+	})
+	c := tr.c
+	c.write(webhookConfigFixedSecret(webhookURL("recovered-create-cli"), nil, "recovered-create-cli"))
+	c.destroyOnCleanup()
+	t.Cleanup(func() { visible.Store(true) })
+
+	out, ok := c.run("apply", "-auto-approve")
+	if !ok {
+		t.Errorf("the accepted create failed:\n%s", out)
+	} else {
+		instance := c.cliInstance(webhookAddr)
+		pending := c.privateState(webhookAddr)["webhook_pending_create"]
+		if id := instance.Attributes.ID; id == "" || string(pending) != fmt.Sprintf("%q", id) {
+			t.Errorf("state id = %q and pending id = %s", id, pending)
+		}
+	}
+	out, ok = c.run("apply", "-auto-approve")
+	if got := posts.Load(); got != 1 {
+		t.Errorf("the two applies sent %d accepted creates, want 1", got)
+	}
+	if !ok || !strings.Contains(out, "No changes.") {
+		t.Errorf("the next apply did not keep the accepted subscription:\n%s", out)
+	}
+}
+
 // The same through the CLI, which is the only place the plan's warning shows:
 // a test step can't see warnings. The plan says the platform turned the
 // subscription off and that the replacement gets a new id, the apply replaces
@@ -1059,3 +1244,27 @@ func differentFrom(old *string) resource.CheckResourceAttrWithFunc {
 type lazyString struct{ value *string }
 
 func (v lazyString) MarshalJSON() ([]byte, error) { return json.Marshal(*v.value) }
+
+func TestAccWebhook_ListBadRequest(t *testing.T) {
+	t.Parallel()
+	fakeOnly(t, "the fake refuses a subscription list without a reason")
+	c := newCLIRun(t)
+	proxyClusterRequests(t, c, nil, func(w http.ResponseWriter, r *http.Request) bool {
+		if r.Method != http.MethodGet || r.URL.Path != "/v1/regions/global/notifications/webhooks" {
+			return false
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusBadRequest)
+		if _, err := w.Write([]byte(`{"error":{"code":400,"message":"list refused","requestId":"req-list"}}`)); err != nil {
+			t.Errorf("writing test response: %v", err)
+		}
+		return true
+	})
+	c.write(fmt.Sprintf(`data %q "all" {}`, webhooksDataType))
+	out, code := c.runCode("plan")
+	message := strings.Join(strings.Fields(out), " ")
+	if code != 1 || !strings.Contains(message, "list refused") || !strings.Contains(message, "account") ||
+		!strings.Contains(message, "report the request ID") || strings.Contains(message, "resource ID") {
+		t.Fatalf("wanted account guidance for the rejected list, got exit %d:\n%s", code, out)
+	}
+}

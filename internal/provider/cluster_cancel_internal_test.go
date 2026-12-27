@@ -21,6 +21,7 @@ import (
 	"github.com/hashicorp/terraform-plugin-go/tftypes"
 
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent"
+	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent/cluster"
 )
 
 // cancelAPI is one cluster that follows the contract's delete and cancel
@@ -152,6 +153,10 @@ func (a *cancelAPI) handler(t *testing.T) http.Handler {
 			}
 		}
 		body := map[string]any{"id": "c1", "state": a.state}
+		if a.onRefused != nil {
+			body["clusterType"] = verRef(1)
+			body["nodePools"] = []any{map[string]any{"id": "workers", "nodeCount": 2}}
+		}
 		if a.uid != "" {
 			body["uid"] = a.uid
 		}
@@ -242,11 +247,18 @@ func (a *cancelAPI) handler(t *testing.T) http.Handler {
 	// A refresh asks for the SSH users. A landscape without the route keeps
 	// what state holds.
 	mux.HandleFunc("GET /v1/regions/test/projects/test/compute/clusters/c1/ssh-access", http.NotFound)
+	mux.HandleFunc("GET /v1/regions/test/projects/test/networking/vpcs", func(w http.ResponseWriter, _ *http.Request) { writeJSON(w, map[string]any{"items": []any{}}) })
 	// Anything else, including an update, is answered as busy.
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
 		a.mu.Lock()
 		a.calls = append(a.calls, r.Method+" "+r.URL.Path)
 		onRefused := a.onRefused
+		if r.Method != http.MethodPatch {
+			onRefused = nil
+		}
+		if onRefused != nil {
+			a.state = "updating"
+		} // Busy race after admission.
 		a.mu.Unlock()
 		if onRefused != nil {
 			onRefused()
@@ -271,8 +283,12 @@ func (a *cancelAPI) destroy(t *testing.T) resource.DeleteResponse {
 
 func (a *cancelAPI) destroyWithMeta(t *testing.T, meta *Meta) resource.DeleteResponse {
 	t.Helper()
-	r := &clusterResource{meta: meta}
+	r := withMeta(&clusterResource{}, meta)
+	if a.uid == "" && a.held == "" {
+		a.uid, a.held = identityHeld, identityHeld
+	}
 	values := clusterValues(verRef(1), verRef(1), 2, "creating")
+	delete(values, "uid") // The fixture supplies its own private UID, including absence.
 	if a.onBusy != "" {
 		values[onDestroyBusyAttribute] = str(a.onBusy)
 	}
@@ -387,7 +403,7 @@ func TestDestroyNamesAMissingOperationRatherThanSendingNoID(t *testing.T) {
 	}
 	e := resp.Diagnostics.Errors()[0]
 	text := e.Summary() + "\n" + e.Detail()
-	for _, want := range []string{"operation.executionId", "creating", "run again"} {
+	for _, want := range []string{"operation.executionId", "creating", "the destroy can be run again"} {
 		if !strings.Contains(text, want) {
 			t.Errorf("diagnostic does not say %q:\n%s", want, text)
 		}
@@ -501,14 +517,15 @@ func TestDestroyStopsWhenTheCancelIsRefused(t *testing.T) {
 // Cancelling is a destroy's decision and nothing else's. A refresh, a plan and
 // an update all meet a cluster mid-operation and must leave it running.
 func TestOnlyADestroyCancels(t *testing.T) {
+	// Use an ordinary busy update. A creating row resumes before any PATCH.
 	// The update's deadline passes once the platform has refused it as busy,
 	// not after 50ms, which a loaded machine could spend before the update
 	// was even sent. Then the test would pass without reaching the busy path.
 	ctx := newTestDeadline(t)
-	api := &cancelAPI{state: "creating", onRefused: ctx.expire}
+	api := &cancelAPI{state: "active", uid: identityHeld, onRefused: ctx.expire}
 	server := api.serve(t)
-	r := &clusterResource{meta: testClusterMeta(t, server.URL, time.Hour)}
-	stateRaw, s := testValue(t, r, clusterValues(verRef(1), verRef(1), 2, "creating"))
+	r := withMeta(&clusterResource{}, testClusterMeta(t, server.URL, time.Hour))
+	stateRaw, s := testValue(t, r, clusterValues(verRef(1), verRef(1), 2, "updating"))
 	st := tfsdk.State{Raw: stateRaw, Schema: s.Schema}
 
 	var read resource.ReadResponse
@@ -534,8 +551,8 @@ func TestOnlyADestroyCancels(t *testing.T) {
 	if !strings.Contains(got, "PATCH") {
 		t.Errorf("calls = %q, want the update sent and refused as busy", got)
 	}
-	if api.state != "creating" {
-		t.Errorf("the cluster is %s, want it still creating", api.state)
+	if api.state != "updating" {
+		t.Errorf("the cluster is %s, want it still updating", api.state)
 	}
 }
 
@@ -564,7 +581,7 @@ func TestATimedOutWaitSaysTheOperationKeepsRunning(t *testing.T) {
 			tags = body.Tags
 			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(http.StatusCreated)
-			_, _ = fmt.Fprint(w, `{"id":"c1","state":"creating"}`)
+			_, _ = fmt.Fprintf(w, `{"id":"c1","uid":%q,"state":"creating"}`, identityHeld)
 			return
 		}
 		if reads.Add(1) == 2 {
@@ -574,7 +591,7 @@ func TestATimedOutWaitSaysTheOperationKeepsRunning(t *testing.T) {
 	}))
 	t.Cleanup(server.Close)
 
-	r := &clusterResource{meta: testClusterMeta(t, server.URL, time.Hour)}
+	r := withMeta(&clusterResource{}, testClusterMeta(t, server.URL, time.Hour))
 	planRaw, s := testValue(t, r, clusterValues(verRef(1), "", 2, ""))
 	resp := resource.CreateResponse{State: tfsdk.State{Raw: planRaw, Schema: s.Schema}}
 	r.Create(ctx, resource.CreateRequest{Plan: tfsdk.Plan{Raw: planRaw, Schema: s.Schema}}, &resp)
@@ -616,7 +633,7 @@ func TestOnlyATimeoutSaysTheOperationKeepsRunning(t *testing.T) {
 // its replacement when replace is set.
 func planDestroyOf(t *testing.T, prior string, replace bool) resource.ModifyPlanResponse {
 	t.Helper()
-	r := &clusterResource{meta: testClusterMeta(t, "https://unused.invalid", time.Minute)}
+	r := withMeta(&clusterResource{}, testClusterMeta(t, "https://unused.invalid", time.Minute))
 	stateRaw, s := testValue(t, r, clusterValues(verRef(1), verRef(1), 2, prior))
 	st := tfsdk.State{Raw: stateRaw, Schema: s.Schema}
 	planRaw := tftypes.NewValue(stateRaw.Type(), nil)
@@ -690,7 +707,7 @@ func TestDestroyWaitsForTheOperationWhenAsked(t *testing.T) {
 
 // `cancel`, written out, is what an unset `on_destroy_busy` already does.
 func TestDestroyCancelsWhenToldToCancel(t *testing.T) {
-	api := &cancelAPI{state: "updating", onBusy: destroyCancels, settlesAfter: 3}
+	api := &cancelAPI{state: "updating", onBusy: destroyCancels, settlesAfter: 5}
 	resp := api.destroy(t)
 	if resp.Diagnostics.HasError() {
 		t.Fatalf("destroy: %v", resp.Diagnostics.Errors())
@@ -705,7 +722,7 @@ func TestDestroyCancelsWhenToldToCancel(t *testing.T) {
 // delete timeout allows, rather than giving up after the three refusals a
 // cancelling destroy allows itself.
 func TestDestroyThatWaitsWaitsOutEachNewOperation(t *testing.T) {
-	api := &cancelAPI{state: "updating", onBusy: destroyWaits, settlesAfter: 2, restarts: 3}
+	api := &cancelAPI{state: "updating", onBusy: destroyWaits, settlesAfter: 3, restarts: 3}
 	resp := api.destroy(t)
 	if resp.Diagnostics.HasError() {
 		t.Fatalf("destroy: %v", resp.Diagnostics.Errors())
@@ -784,6 +801,23 @@ func TestPlanWarnsAboutTheDestroyItWillDo(t *testing.T) {
 	}
 }
 
+func TestBusyDestroyWarningExplainsStateTiming(t *testing.T) {
+	r := &clusterResource{}
+	raw, s := testValue(t, r, clusterValues(verRef(1), verRef(1), 2, "updating"))
+	var diags diag.Diagnostics
+	warnOnBusyDestroy(context.Background(), tfsdk.State{Raw: raw, Schema: s.Schema}, createRecord{}, &diags)
+
+	const retry = "If the destroy then fails, running it again deletes the `failed` cluster."
+	const stateTiming = "To let the operation finish, wait until the cluster reads `active` and plan again, or set `on_destroy_busy = \"wait\"` and apply it " +
+		"before destroying. That apply sends nothing and doesn't wait."
+	text := diagText(diags)
+	for _, want := range []string{retry, stateTiming} {
+		if !strings.Contains(text, want) {
+			t.Errorf("warning doesn't cover cancel and wait recovery; want %q in:\n%s", want, text)
+		}
+	}
+}
+
 // A create whose wait times out records `on_destroy_busy` for a later destroy.
 func TestATimedOutCreateKeepsTheDestroySettings(t *testing.T) {
 	// Only the second poll expires the deadline. Both reads confirm the UID
@@ -792,21 +826,23 @@ func TestATimedOutCreateKeepsTheDestroySettings(t *testing.T) {
 	var reads atomic.Int32
 	mux := http.NewServeMux()
 	const clusters = "/v1/regions/test/projects/test/compute/clusters"
-	mux.HandleFunc("POST "+clusters, func(w http.ResponseWriter, _ *http.Request) {
+	var tags map[string]any
+	mux.HandleFunc("POST "+clusters, func(w http.ResponseWriter, req *http.Request) {
+		tags = postedTags(t, req)
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusCreated)
-		_, _ = fmt.Fprintf(w, `{"id":"c1","uid":%q,"state":"creating"}`, identityHeld)
+		writeJSON(w, map[string]any{"id": "c1", "uid": identityHeld, "state": "creating", "tags": tags})
 	})
 	mux.HandleFunc("GET "+clusters+"/c1", func(w http.ResponseWriter, _ *http.Request) {
 		if reads.Add(1) == 2 {
 			ctx.expire()
 		}
-		writeJSON(w, map[string]any{"id": "c1", "uid": identityHeld, "state": "creating"})
+		writeJSON(w, map[string]any{"id": "c1", "uid": identityHeld, "state": "creating", "tags": tags})
 	})
 	server := resettingServer(t, mux)
 	t.Cleanup(server.Close)
 
-	r := &clusterResource{meta: testClusterMeta(t, server.URL, time.Hour)}
+	r := withMeta(&clusterResource{}, testClusterMeta(t, server.URL, time.Hour))
 	values := clusterValues(verRef(1), "", 2, "")
 	values[onDestroyBusyAttribute] = str(destroyWaits)
 	planRaw, s := testValue(t, r, values)
@@ -841,7 +877,7 @@ func TestATimeoutBeforeTheCreateAnswerRecordsNothing(t *testing.T) {
 	}))
 	t.Cleanup(server.Close)
 
-	r := &clusterResource{meta: testClusterMeta(t, server.URL, time.Hour)}
+	r := withMeta(&clusterResource{}, testClusterMeta(t, server.URL, time.Hour))
 	planRaw, s := testValue(t, r, clusterValues(verRef(1), "", 2, ""))
 	nullRaw := tftypes.NewValue(planRaw.Type(), nil)
 	resp := resource.CreateResponse{State: tfsdk.State{Raw: nullRaw, Schema: s.Schema}}
@@ -853,7 +889,7 @@ func TestATimeoutBeforeTheCreateAnswerRecordsNothing(t *testing.T) {
 		t.Errorf("id in state = %q, want nothing recorded", stateAttr(t, resp.State, "id"))
 	}
 	text := diagText(resp.Diagnostics)
-	for _, want := range []string{"got no answer", "Nothing is recorded in state", `"c1" was set in configuration`, "`create_token` was set before the first apply"} {
+	for _, want := range []string{"got no answer", "Nothing is recorded in state", "next run's create answers 409 and gives the import command"} {
 		if !strings.Contains(text, want) {
 			t.Errorf("diagnostic does not say %q:\n%s", want, text)
 		}
@@ -876,7 +912,7 @@ func TestChangingOnlyProviderSettingsOnABusyClusterSendsNothing(t *testing.T) {
 	}))
 	t.Cleanup(server.Close)
 
-	r := &clusterResource{meta: testClusterMeta(t, server.URL, 200*time.Millisecond)}
+	r := withMeta(&clusterResource{}, testClusterMeta(t, server.URL, 200*time.Millisecond))
 	stateValues := clusterValues(verRef(1), verRef(1), 2, "updating")
 	stateValues[onDestroyBusyAttribute] = str(destroyWaits)
 	stateRaw, s := testValue(t, r, stateValues)
@@ -887,7 +923,6 @@ func TestChangingOnlyProviderSettingsOnABusyClusterSendsNothing(t *testing.T) {
 	planRaw, _ := testValue(t, r, planValues)
 
 	resp := resource.UpdateResponse{State: tfsdk.State{Raw: planRaw, Schema: s.Schema}}
-	started := time.Now()
 	r.Update(context.Background(), resource.UpdateRequest{
 		State: tfsdk.State{Raw: stateRaw, Schema: s.Schema},
 		Plan:  tfsdk.Plan{Raw: planRaw, Schema: s.Schema},
@@ -895,9 +930,8 @@ func TestChangingOnlyProviderSettingsOnABusyClusterSendsNothing(t *testing.T) {
 	if resp.Diagnostics.HasError() {
 		t.Fatalf("Update: %v", resp.Diagnostics.Errors())
 	}
-	if elapsed := time.Since(started); elapsed > 100*time.Millisecond {
-		t.Errorf("the update took %s, so it waited on the cluster", elapsed)
-	}
+	// Every wait polls immediately. Count reads as well as writes so a
+	// slow test runner cannot look like a wait for the cluster.
 	mu.Lock()
 	defer mu.Unlock()
 	if len(calls) != 0 {
@@ -922,7 +956,7 @@ func TestAnUpdateThatSendsNothingRecordsThePlan(t *testing.T) {
 	}))
 	t.Cleanup(server.Close)
 
-	r := &clusterResource{meta: testClusterMeta(t, server.URL, time.Minute)}
+	r := withMeta(&clusterResource{}, testClusterMeta(t, server.URL, time.Minute))
 	stateRaw, s := testValue(t, r, clusterValues(upgradeTypeRef, verRef(1), 2, "active"))
 	planValues := clusterValues(verRef(1), verRef(1), 2, "")
 	planValues["state"] = tftypes.NewValue(tftypes.String, tftypes.UnknownValue)
@@ -964,16 +998,14 @@ func TestNarrowingNodePoolOnACreatingClusterWaitsAndSendsNothing(t *testing.T) {
 		if reads++; reads > 3 {
 			state = "active"
 		}
-		writeJSON(w, map[string]any{"id": "c1", "state": state})
+		writeJSON(w, map[string]any{"id": "c1", "uid": identityHeld, "state": state})
 	}))
 	t.Cleanup(server.Close)
 
-	obj := tftypes.Object{AttributeTypes: map[string]tftypes.Type{"node_count": tftypes.Number}}
-	pool := func(n int) tftypes.Value {
-		return tftypes.NewValue(obj, map[string]tftypes.Value{"node_count": tftypes.NewValue(tftypes.Number, n)})
-	}
+	obj := clusterPoolTFType()
+	pool := clusterPoolTFValue
 
-	r := &clusterResource{meta: testClusterMeta(t, server.URL, 10*time.Second)}
+	r := withMeta(&clusterResource{}, testClusterMeta(t, server.URL, 10*time.Second))
 	stateValues := clusterValues(verRef(1), verRef(1), 1, "creating")
 	stateValues["node_pool"] = tftypes.NewValue(tftypes.Map{ElementType: obj},
 		map[string]tftypes.Value{"control-plane": pool(1), "workers": pool(1)})
@@ -1063,10 +1095,10 @@ func TestDestroySendsNothingToAnotherClusterUnderTheID(t *testing.T) {
 		calls string
 	}{
 		{"at the first read", &cancelAPI{state: "active", replacedOnRead: 1}, ""},
-		{"after a refused delete, before the cancel", &cancelAPI{state: "creating", replacedOnRead: 2}, "delete"},
-		{"after a cancel refused for a stale operation", &cancelAPI{state: "creating", moves: 1, replacedOnRead: 3}, "delete cancel"},
-		{"while waiting for the cancel to settle", &cancelAPI{state: "creating", replacedOnRead: 3}, "delete cancel"},
-		{"while waiting for the operation to finish", &cancelAPI{state: "updating", onBusy: destroyWaits, replacedOnRead: 3}, "delete"},
+		{"after a refused delete, before the cancel", &cancelAPI{state: "creating", replacedOnRead: 3}, "delete"},
+		{"after a cancel refused for a stale operation", &cancelAPI{state: "creating", moves: 1, replacedOnRead: 5}, "delete cancel"},
+		{"while waiting for the cancel to settle", &cancelAPI{state: "creating", replacedOnRead: 5}, "delete cancel"},
+		{"while waiting for the operation to finish", &cancelAPI{state: "updating", onBusy: destroyWaits, replacedOnRead: 4}, "delete"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			api := tc.api
@@ -1107,7 +1139,7 @@ func TestDestroySendsNothingUncheckedWhenTheReadFails(t *testing.T) {
 	const ours = "00000000-0000-4000-8000-0000000000aa"
 	for _, tc := range []struct{ name, held, calls string }{
 		{"uid recorded", ours, ""},
-		{"none recorded", "", "delete"},
+		{"none recorded", "", ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			api := &cancelAPI{state: "active", uid: ours, held: tc.held, readsFail: true}
@@ -1116,6 +1148,9 @@ func TestDestroySendsNothingUncheckedWhenTheReadFails(t *testing.T) {
 				t.Errorf("calls = %q, want %q", got, tc.calls)
 			}
 			if tc.held == "" {
+				if !resp.Diagnostics.HasError() {
+					t.Error("missing ownership did not stop destroy")
+				}
 				return
 			}
 			errs := resp.Diagnostics.Errors()
@@ -1152,6 +1187,7 @@ func TestDestroyStopsWhenCancelWaitFindsAbsence(t *testing.T) {
 		onBusy      string
 	}{
 		{name: "cancel response then 404", afterCancel: "gone"},
+		{name: "cancel gate sees 404", goneRead: 4},
 		{name: "busy wait then 404", goneRead: 3, onBusy: destroyWaits},
 		{name: "another UID before a resend", goneRead: 3, onBusy: destroyWaits},
 	} {
@@ -1177,14 +1213,18 @@ func TestDestroyStopsWhenCancelWaitFindsAbsence(t *testing.T) {
 	}
 }
 
-// A row holding the uid of the cluster it reads is destroyed as before, and
-// so is a row holding none, which can't tell the clusters apart.
+// A row holding the uid of the cluster it reads is destroyed as before, but
+// a row holding none must stop before the first mutation.
 func TestDestroyDeletesTheClusterItHolds(t *testing.T) {
 	const ours = "00000000-0000-4000-8000-0000000000aa"
 	for _, tc := range []struct{ name, held string }{{"same uid", ours}, {"none recorded", ""}} {
 		t.Run(tc.name, func(t *testing.T) {
 			api := &cancelAPI{state: "creating", uid: ours, held: tc.held}
 			resp := api.destroy(t)
+			if tc.held == "" {
+				checkUnboundCluster(t, api, resp)
+				return
+			}
 			if resp.Diagnostics.HasError() {
 				t.Fatalf("destroy: %v", resp.Diagnostics.Errors())
 			}
@@ -1244,7 +1284,7 @@ func TestReplacementDeleteSucceedsWhenTheClusterIsGone(t *testing.T) {
 	const held = "00000000-0000-4000-8000-000000000009"
 	api := &cancelAPI{state: "", held: held, uid: held}
 	server := api.serve(t)
-	r := &clusterResource{meta: testClusterMeta(t, server.URL, time.Minute)}
+	r := withMeta(&clusterResource{}, testClusterMeta(t, server.URL, time.Minute))
 	raw, s := testValue(t, r, clusterValues(verRef(1), verRef(1), 2, "failed"))
 	st := tfsdk.State{Raw: raw, Schema: s.Schema}
 	req := resource.DeleteRequest{State: st}
@@ -1302,7 +1342,7 @@ func TestAScaleIsReportedCancelledOnlyWhenItsOperationWas(t *testing.T) {
 		{"ID-less response and another operation cancelled", "", settled("scale-2", k0rdent.OperationStatusCancelled), false},
 	} {
 		var diags diag.Diagnostics
-		addScaleOutcomeError(&diags, tc.execution, body, tc.after)
+		addObservedScaleOutcomeError(&diags, tc.execution, body, cluster.FromWire(tc.after))
 		if diags.HasError() != tc.cancelled {
 			t.Errorf("%s: reported cancelled %v, want %v: %v", tc.name, diags.HasError(), tc.cancelled, diags)
 		}
@@ -1322,6 +1362,10 @@ func TestAClusterDestroyThatLostADeleteAnswerSaysSo(t *testing.T) {
 			want:       lostDeleteWant{deleteMayHaveLanded, 7, ""},
 			heldAdvice: repeatedClusterDeleteAdvice("active"),
 			heldWant:   &lostDeleteWant{deleteMayHaveLanded, 3, ""}},
+		{name: "drop forever", deletes: []scriptedDelete{dropped},
+			firstLine:  `Delete "HOST/v1/regions/test/projects/test/compute/clusters/c1": EOF`,
+			heldAdvice: repeatedClusterDeleteAdvice("active"),
+			heldWant:   &lostDeleteWant{deleteMayHaveLanded, 3, ""}},
 		{name: "502,409 then active (asks again until gives up)", deletes: []scriptedDelete{answered(502), answered(409)}, final: []scriptedRead{readsIn("active")},
 			want:     lostDeleteWant{deleteMayHaveLanded, 4, ""},
 			heldWant: &lostDeleteWant{deleteMayHaveLanded, 3, ""}},
@@ -1330,7 +1374,8 @@ func TestAClusterDestroyThatLostADeleteAnswerSaysSo(t *testing.T) {
 		{name: "502,409 then gone", deletes: []scriptedDelete{answered(502), answered(409)}, final: []scriptedRead{readGone},
 			want: lostDeleteWant{deleteSucceeded, 2, ""}},
 		{name: "409 alone then failed read", deletes: []scriptedDelete{answered(409)}, final: []scriptedRead{readFails},
-			want: lostDeleteWant{deleteErred, 1, "Could not read the cluster after the platform refused to delete it\nThe platform answered 500 Internal Server Error.\n\nfollow-up read failed\n\nThe platform failed, not the configuration. Apply again later. If it keeps failing, report it to the platform team with the request id.\n\nRequest id: req-123\n"}},
+			correlationMethod: http.MethodGet,
+			want:              lostDeleteWant{deleteErred, 1, "Could not read the cluster after the platform refused to delete it\nThe platform answered 500 Internal Server Error.\n\nfollow-up read failed\n\nThe platform returned a server error. Apply again later. If it keeps failing, report it to the platform team with the time of the failure and any operation or request IDs shown below.\n\nOperation id: <operation-id> (attempt 1)\n\nRequest id: req-123\n"}},
 		{name: "502,409 then deleting forever (timeout)", deletes: []scriptedDelete{answered(502), answered(409)}, final: []scriptedRead{readsIn("deleting")},
 			want: lostDeleteWant{deleteMayHaveLanded, 2, ""}},
 		{name: "502,202 then deleting forever (timeout)", deletes: []scriptedDelete{answered(502), answered(202)}, final: []scriptedRead{readsIn("deleting")},
@@ -1338,11 +1383,13 @@ func TestAClusterDestroyThatLostADeleteAnswerSaysSo(t *testing.T) {
 		{name: "202 then deleting forever (timeout)", deletes: []scriptedDelete{answered(202)}, final: []scriptedRead{readsIn("deleting")},
 			want: lostDeleteWant{deleteErred, 1, "The cluster did not finish deleting\ntimed out waiting for the operation to settle: waited 1s for the cluster to finish deleting, which is as long as the timeout allows. It was still `deleting` at the last read. The operation may still be running on the platform: the provider never cancels one because it stopped waiting, so read the resource again before assuming it failed. Raise the resource's `timeouts` block, or `operation_timeout` in the provider block, or set K0RDENT_OPERATION_TIMEOUT, if this is normal for your landscape\n\nThe cluster stays in state while the platform carries on deleting it. Next: run `terraform destroy` again. It reads the cluster first and waits for this same delete rather than sending another. If a delete routinely takes this long, raise `delete` in the resource's `timeouts` block and apply before destroying, since a destroy reads its timeout from state. That doesn't work for a tainted cluster: apply replaces it, and the destroy half of that replacement still reads the old timeout. For a tainted cluster, run the same command again, using a fresh plan if you applied a saved plan.\n"}},
 		{name: "202 then wait read drops", deletes: []scriptedDelete{answered(202)}, final: []scriptedRead{readsIn("deleting"), readDrops},
-			want: lostDeleteWant{deleteErred, 1, "The cluster did not finish deleting\nGet \"HOST/v1/regions/test/projects/test/compute/clusters/c1\": EOF\n"}},
+			correlationMethod: http.MethodGet,
+			want:              lostDeleteWant{deleteErred, 1, "The cluster did not finish deleting\nGet \"HOST/v1/regions/test/projects/test/compute/clusters/c1\": EOF\n\nOperation id: <operation-id> (attempt 7)\n\nRequest id: unavailable\n"}},
 		{name: "preread drops", deletes: []scriptedDelete{answered(202)}, pre: []scriptedRead{readDrops},
-			want:     lostDeleteWant{deleteErred, 1, "The cluster did not finish deleting\nthe platform reports the cluster as \"active\" after the delete was accepted\n\nThe platform ended this delete without deleting it, and the cluster stays in state. Next: run `terraform destroy` again, which asks the platform to delete it again.\n\nIf that fails the same way, the platform can't finish deleting it. Pass the details above to whoever runs the landscape. To stop managing the cluster until then, without editing state by hand, delete its block from the configuration and add this one, replacing <address> with this resource's address, such as k0rdent_kubernetes_cluster.example:\n\n    removed {\n      from = <address>\n      lifecycle {\n        destroy = false\n      }\n    }\n\nThen `terraform apply`. Terraform forgets the cluster and leaves it on the platform, and the plan shows that before anything happens. This needs Terraform 1.7 or later.\n"},
-			heldWant: &lostDeleteWant{deleteErred, 0, "Could not read the cluster before deleting it\nGet \"HOST/v1/regions/test/projects/test/compute/clusters/c1\": EOF\n"}},
-		{name: "502 then confirm read fails", deletes: []scriptedDelete{answered(502), answered(202)}, pre: []scriptedRead{readsIn("active"), readFails},
+			correlationMethod: http.MethodGet,
+			want:              lostDeleteWant{deleteErred, 1, "The cluster did not finish deleting\nthe platform reports the cluster as \"active\" after the delete was accepted\n\nThe platform ended this delete without deleting it, and the cluster stays in state. Next: run `terraform destroy` again, which asks the platform to delete it again.\n\nIf that fails the same way, the platform can't finish deleting it. Pass the details above to whoever runs the landscape. To stop managing the cluster until then, without editing state by hand, delete its block from the configuration and add this one, replacing <address> with this resource's address, such as k0rdent_kubernetes_cluster.example:\n\n    removed {\n      from = <address>\n      lifecycle {\n        destroy = false\n      }\n    }\n\nThen `terraform apply`. Terraform forgets the cluster and leaves it on the platform, and the plan shows that before anything happens. This needs Terraform 1.7 or later.\n"},
+			heldWant:          &lostDeleteWant{deleteErred, 0, "Could not read the cluster before deleting it\nGet \"HOST/v1/regions/test/projects/test/compute/clusters/c1\": EOF\n\nOperation id: <operation-id> (attempt 7)\n\nRequest id: unavailable\n"}},
+		{name: "502 then confirm read fails", deletes: []scriptedDelete{answered(502), answered(202)}, pre: []scriptedRead{readsIn("active"), readsIn("active"), readFails},
 			want:     lostDeleteWant{deleteMayHaveLanded, 2, ""},
 			heldWant: &lostDeleteWant{deleteMayHaveLanded, 1, ""}},
 		{name: "502,409 then updating no exec (cancel)", deletes: []scriptedDelete{answered(502), answered(409)}, final: []scriptedRead{readsIn("updating")},
@@ -1354,9 +1401,11 @@ func TestAClusterDestroyThatLostADeleteAnswerSaysSo(t *testing.T) {
 		{name: "502,409 then unknown state", deletes: []scriptedDelete{answered(502), answered(409)}, final: []scriptedRead{readsIn("weird")},
 			want: lostDeleteWant{deleteMayHaveLanded, 2, ""}},
 		{name: "409 alone then active", deletes: []scriptedDelete{answered(409)}, final: []scriptedRead{readsIn("active")},
-			want: lostDeleteWant{deleteErred, 3, "Could not delete the cluster\nThe platform answered 409 Conflict.\n\ndelete answer\n\nRequest id: req-123\n"}},
+			correlationMethod: http.MethodDelete,
+			want:              lostDeleteWant{deleteErred, 3, "Could not delete the cluster\nThe platform answered 409 Conflict.\n\ndelete answer\n\nOperation id: <operation-id> (attempt 3)\n\nRequest id: req-123\n"}},
 		{name: "500 alone", deletes: []scriptedDelete{answered(500)},
-			want: lostDeleteWant{deleteErred, 1, "Could not delete the cluster\nThe platform answered 500 Internal Server Error.\n\ndelete answer\n\nThe platform failed, not the configuration. Apply again later. If it keeps failing, report it to the platform team with the request id.\n\nRequest id: req-123\n"}},
+			correlationMethod: http.MethodDelete,
+			want:              lostDeleteWant{deleteErred, 1, "Could not delete the cluster\nThe platform answered 500 Internal Server Error.\n\ndelete answer\n\nThe platform returned a server error. Apply again later. If it keeps failing, report it to the platform team with the time of the failure and any operation or request IDs shown below.\n\nOperation id: <operation-id> (attempt 1)\n\nRequest id: req-123\n"}},
 		{name: "502,409 then another", deletes: []scriptedDelete{answered(502), answered(409)}, final: []scriptedRead{readsAnother},
 			want:     lostDeleteWant{deleteMayHaveLanded, 4, ""},
 			heldWant: &lostDeleteWant{deleteFoundAnother, 2, "The cluster \"c1\" is another cluster now\nThis state's cluster \"c1\" has uid 00000000-0000-4000-8000-000000000009. The platform's cluster under that id has uid 00000000-0000-4000-8000-000000000123, so the one this state was for was deleted, and another was created under the same id. The destroy sent nothing to it and dropped this state's cluster, so the other one is still there.\n"}},
@@ -1378,7 +1427,7 @@ func TestAClusterDestroyThatLostADeleteAnswerSaysSo(t *testing.T) {
 			want: lostDeleteWant{deleteSucceeded, 2, ""}},
 		{name: "drop,202 then gone", deletes: []scriptedDelete{dropped, answered(202)}, final: []scriptedRead{readGone},
 			want: lostDeleteWant{deleteSucceeded, 2, ""}},
-		{name: "502 then confirm read deleting then timeout", deletes: []scriptedDelete{answered(502), answered(202)}, pre: []scriptedRead{readsIn("active"), readsIn("deleting")}, final: []scriptedRead{readsIn("deleting")},
+		{name: "502 then confirm read deleting then timeout", deletes: []scriptedDelete{answered(502), answered(202)}, pre: []scriptedRead{readsIn("active"), readsIn("active"), readsIn("deleting")}, final: []scriptedRead{readsIn("deleting")},
 			want:     lostDeleteWant{deleteMayHaveLanded, 2, ""},
 			heldWant: &lostDeleteWant{deleteMayHaveLanded, 1, ""}},
 	} {
@@ -1386,14 +1435,47 @@ func TestAClusterDestroyThatLostADeleteAnswerSaysSo(t *testing.T) {
 			t.Run(fmt.Sprintf("%s/held UID %t", c.name, held), func(t *testing.T) {
 				s := newDeleteScript(c)
 				got, text := runScriptedClusterDestroy(t, c, s, held)
+				if !held && c.name != "preread deleting then timeout" {
+					if s.sentCount() != 0 || got != deleteErred || !strings.Contains(text, "import") {
+						t.Fatalf("unbound destroy: %d deletes, outcome %v: %s", s.sentCount(), got, text)
+					}
+					return
+				}
 				checkLostDelete(t, c, "cluster", held, s, got, text)
 			})
 		}
 	}
 }
 
+func TestClusterDeleteRecoveryNamesWhenToRetryDestroy(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	r := withMeta(&clusterResource{}, &Meta{Wait: waitConfig{Interval: time.Millisecond}})
+	var cancelled diag.Diagnostics
+	r.awaitDestroyCancel(ctx, func(context.Context) (clusterNow, error) { return clusterNow{}, context.Canceled },
+		clusterNow{execution: "operation-1"}, &cancelled)
+
+	for name, pair := range map[string][2]string{
+		"cancel wait":    {diagText(cancelled), "Run `terraform destroy` again"},
+		"cancel refused": {destroyCancelAdvice(clusterNow{state: "updating"}, clusterNow{}), "the destroy can be run again"},
+		"cancel moved": {destroyCancelAdvice(clusterNow{state: "updating", execution: "operation-1"},
+			clusterNow{state: "updating", execution: "operation-2"}), "then run the destroy again"},
+		"busy timeout": {awaitTimedOutAdvice("updating", false), "Run the destroy again to keep waiting"},
+	} {
+		if got := strings.Count(pair[0], pair[1]); got != 1 {
+			t.Errorf("%s contains %q %d times, want once:\n%s", name, pair[1], got, pair[0])
+		}
+	}
+	const stateTiming = "set `on_destroy_busy = \"cancel\"` and apply before destroying to cancel the operation instead. " +
+		"That apply sends nothing and doesn't wait."
+	if text := awaitTimedOutAdvice("updating", false); !strings.Contains(text, stateTiming) {
+		t.Errorf("busy timeout advice doesn't explain when the setting reaches state:\n%s", text)
+	}
+}
+
 func runScriptedClusterDestroy(t *testing.T, c lostDeleteCase, s *deleteScript, held bool) (deleteOutcome, string) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		s.recordRequest(r)
 		answerScriptedCluster(t, c, s, w, r)
 	}))
 	t.Cleanup(server.Close)
@@ -1401,13 +1483,15 @@ func runScriptedClusterDestroy(t *testing.T, c lostDeleteCase, s *deleteScript, 
 	if err != nil {
 		t.Fatal(err)
 	}
-	r := &clusterResource{meta: &Meta{Client: client, Region: "test", Project: "test", Wait: quickWait}}
+	r := withMeta(&clusterResource{}, &Meta{Client: client, Region: "test", Project: "test", Wait: quickWait})
 	uid := ""
 	if held {
 		uid = identityHeld
 	}
 	var diags diag.Diagnostics
-	r.destroy(context.Background(), heldTestCluster(r, uid), cmp.Or(c.onBusy, destroyCancels), false, createRecord{}, &diags)
+	h := heldTestCluster(r, uid)
+	ctx := clusterDeleteContext(t.Context(), h, clusterPin(t.Context(), nil, h, clusterModel{}), createRecord{})
+	(&clusterDelete{r: r, h: h, onBusy: cmp.Or(c.onBusy, destroyCancels), diags: &diags}).destroy(ctx)
 	return outcomeOf(diags, deleteAccepted), strings.ReplaceAll(diagText(diags), server.URL, "HOST")
 }
 
@@ -1445,4 +1529,11 @@ func scriptedClusterBody(next scriptedRead) map[string]any {
 		body["operation"] = map[string]any{"executionId": next.execution}
 	}
 	return body
+}
+
+func checkUnboundCluster(t *testing.T, api *cancelAPI, resp resource.DeleteResponse) {
+	t.Helper()
+	if !resp.Diagnostics.HasError() || !strings.Contains(diagText(resp.Diagnostics), "import") || api.callList() != "" || api.state != "creating" {
+		t.Fatalf("unbound destroy: %v %v", api.calls, resp.Diagnostics)
+	}
 }

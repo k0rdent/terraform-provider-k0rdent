@@ -8,6 +8,7 @@ import (
 	"strings"
 	"testing"
 
+	tfjson "github.com/hashicorp/terraform-json"
 	"github.com/hashicorp/terraform-plugin-testing/helper/resource"
 	"github.com/hashicorp/terraform-plugin-testing/plancheck"
 	"github.com/hashicorp/terraform-plugin-testing/terraform"
@@ -24,9 +25,11 @@ var (
 	shareTypeAddr  = "data." + shareTypeType + ".one"
 )
 
-// fileStoreConfig is the store as one address consumer, parameterised on the
-// three things every test below varies.
 func fileStoreConfig(name, displayName string, capacity int, consumers string) string {
+	return fileStoreConfigWithConsumerArgs(name, displayName, capacity, "  consumers = "+consumers)
+}
+
+func fileStoreConfigWithConsumerArgs(name, displayName string, capacity int, consumerArgs string) string {
 	return fmt.Sprintf(`
 resource %q "test" {
   id           = %q
@@ -34,9 +37,9 @@ resource %q "test" {
   share_type   = "general"
   capacity_gib = %d
 
-  consumers = %s
+%s
 }
-`, fileStoreType, name, displayName, capacity, consumers)
+`, fileStoreType, name, displayName, capacity, consumerArgs)
 }
 
 const oneConsumer = `{
@@ -691,4 +694,48 @@ func TestAccStorage_FileStoreAnUnrelatedRefusalDoesNotSuppressDrift(t *testing.T
 			{Config: config(3, 512), PlanOnly: true},
 		},
 	})
+}
+
+func TestAccStorage_FileStoreImportedWhileCreatingPlansCleanAfterApply(t *testing.T) {
+	t.Parallel()
+	fakeOnly(t, countsServed)
+	const name = "acc-store-import-exports"
+	c := newCLIRun(t)
+	root := "/v1/regions/" + accRegion + "/projects/" + accProject + "/storage/file-stores"
+	if err := postFake(root, fmt.Sprintf(`{"id":%q,"displayName":%q,"shareType":"general","capacityGiB":10}`, name, createsSlowly)); err != nil {
+		t.Fatal(err)
+	}
+	config := fileStoreConfigWithConsumerArgs(name, createsSlowly, 10, "")
+	c.write(adopt(config, fileStoreType, name))
+	c.destroyOnCleanup()
+	c.must("plan", "-out=resume.tfplan")
+	raw, err := c.command("show", "-json", "resume.tfplan").Output()
+	if err != nil {
+		t.Fatal(err)
+	}
+	changes := parsePlan(t, string(raw)).ResourceChanges
+	if len(changes) != 1 || changes[0].Address != fileStoreAddr || !changes[0].Change.Actions.Update() ||
+		resumePlanObject(t, changes[0].Change.Before)["state"] != "creating" {
+		t.Fatalf("expected an update to an imported creating store, got %+v", changes)
+	}
+	c.must("apply", "resume.tfplan")
+	// Inspect the saved state before a refresh can supply missing exports.
+	var state tfjson.State
+	if err := json.Unmarshal([]byte(c.must("show", "-json")), &state); err != nil {
+		t.Fatal(err)
+	}
+	if state.Values == nil || state.Values.RootModule == nil || len(state.Values.RootModule.Resources) != 1 {
+		t.Fatal("expected one imported store")
+	}
+	got := state.Values.RootModule.Resources[0].AttributeValues
+	exports, exportsOK := got["export_locations"].([]any)
+	preferred, preferredOK := got["preferred_export_location"].(map[string]any)
+	if !exportsOK || !preferredOK || got["state"] != "active" || len(exports) != 2 || preferred["server"] != "10.96.0.20" || preferred["path"] != "/exports/"+name {
+		t.Errorf("first apply: state=%v, export_locations=%v, preferred=%v", got["state"], exports, preferred)
+	}
+	if sent, err := fakeServed("PATCH", root+"/"+name); err != nil || sent != 0 {
+		t.Errorf("pure resume sent %d PATCH requests: %v", sent, err)
+	}
+	c.write(config)
+	c.must("plan", "-detailed-exitcode")
 }

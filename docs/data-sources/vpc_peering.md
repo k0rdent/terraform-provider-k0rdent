@@ -51,7 +51,7 @@ check "peering_is_up" {
 - `local_vpc` (String) The VPC this peering is defined on.
 - `remote_vpc` (String) The VPC on the other side.
 - `self_link` (String) Platform-defined reference to this object.
-- `state` (String) Lifecycle state. `active` means traffic is carried.
+- `state` (String) Lifecycle state of this side. `active` reports the platform's declaration. Verify actual connectivity on the platform.
 - `state_message` (String) The platform's own explanation of the state.
 - `tags` (Map of String) User-defined labels, as key-value pairs.
 

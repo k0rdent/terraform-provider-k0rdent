@@ -15,7 +15,7 @@ This covers the platform behaviors and contract rules behind the shared resource
 ## Waiting
 
 - The API answers before the change is done (`createCluster` answers `201` with `state: creating`). Waiting lives in the provider, not the client, because a client waiter collapses a `404` to nil, which in Terraform means destroy and recreate.
-- `waitFor` never retries a failed probe. A rejected mint spends one of ten per minute, a revoked credential answers the same `401` as an expired one, and a `409` mid-change means something real.
+- `waitFor` never retries a failed probe. The transport has already retried what can clear, token mints included. A rejected mint spends one of ten per minute, a revoked credential answers the same `401` as an expired one, and a `409` mid-change means something real.
 - `waitFor` adds the provider default deadline only when the context has none. The caller may have set the resource's own `timeouts`, which can exceed `operation_timeout`.
 
 ### Provisional failures

@@ -7,6 +7,7 @@ exit 0
 requests:
   GET /v1/regions/global/projects?offset=0&limit=500&search=demo -> 200
   GET /v1/regions/us-texas-1/projects/demo/compute/instance-groups/lc-instance-group-create-and-resume-fresh -> 404
+  GET /v1/regions/us-texas-1/compute/cluster-types/gpu-training -> 200
   (repeated)
   POST /v1/regions/us-texas-1/projects/demo/compute/instance-groups -> 201 {"clusterType":"/v1/regions/us-texas-1/compute/cluster-types/gpu-training","displayName":"fresh","id":"lc-instance-group-create-and-resume-fresh","nodePools":[{"nodePool":"gpu-workers","size":1}]}
   GET /v1/regions/us-texas-1/projects/demo/compute/instance-groups/lc-instance-group-create-and-resume-fresh -> 200
@@ -25,8 +26,10 @@ state:
     display_name = "fresh"
     id = "lc-instance-group-create-and-resume-fresh"
     node_pool.gpu-workers.size = 1
+    on_create_timeout = null
     project = "demo"
     region = "us-texas-1"
+    release_instances = null
     self_link = "/v1/regions/us-texas-1/projects/demo/compute/instance-groups/lc-instance-group-create-and-resume-fresh"
     ssh_access = null
     ssh_public_keys_wo = null
@@ -36,6 +39,7 @@ state:
     timeouts.update = null
     uid = "<uid-1>"
     vpc = "vpc-lc-instance-group-create-and-resume-fresh"
+    private ownership_digests = {"Token":"","Receipt":""}
     private ssh_key_fingerprints = {}
     private uid = "<uid-1>"
     identity {"id":"lc-instance-group-create-and-resume-fresh","project":"demo","region":"us-texas-1"}
@@ -46,6 +50,7 @@ requests:
   GET /v1/regions/us-texas-1/projects/demo/compute/instance-groups/lc-instance-group-create-and-resume-fresh -> 200
   GET /v1/regions/us-texas-1/projects/demo/networking/vpcs?offset=0&limit=500&instanceGroupId=<uid-1> -> 200
   GET /v1/regions/us-texas-1/projects/demo/compute/instance-groups/lc-instance-group-create-and-resume-fresh -> 200
+  (repeated)
   DELETE /v1/regions/us-texas-1/projects/demo/compute/instance-groups/lc-instance-group-create-and-resume-fresh -> 204
   GET /v1/regions/us-texas-1/projects/demo/compute/instance-groups/lc-instance-group-create-and-resume-fresh -> 200
   GET /v1/regions/us-texas-1/projects/demo/compute/instance-groups/lc-instance-group-create-and-resume-fresh -> 404
@@ -63,6 +68,7 @@ exit 1
 requests:
   GET /v1/regions/global/projects?offset=0&limit=500&search=demo -> 200
   GET /v1/regions/us-texas-1/projects/demo/compute/instance-groups/lc-instance-group-create-and-resume -> 404
+  GET /v1/regions/us-texas-1/compute/cluster-types/gpu-training -> 200
   (repeated)
   POST /v1/regions/us-texas-1/projects/demo/compute/instance-groups -> 201 {"clusterType":"/v1/regions/us-texas-1/compute/cluster-types/gpu-training","displayName":"fake-creates-slowly","id":"lc-instance-group-create-and-resume","nodePools":[{"nodePool":"gpu-workers","size":1}]}
   GET /v1/regions/us-texas-1/projects/demo/compute/instance-groups/lc-instance-group-create-and-resume -> 200
@@ -75,12 +81,12 @@ output:
     |
     | Nothing was cancelled or deleted. The instance group is in state, and Terraform marks it tainted because its create returned this error.
     |
-    | Next, to wait for this same instance group, replacing <address> with this resource's address, such as k0rdent_instance_group.example:
+    | To keep this same instance group and wait if its create is unfinished, run these commands, replacing <address> with this resource's address, such as k0rdent_instance_group.example:
     |
     |     terraform untaint <address>
     |     terraform apply
     |
-    | Don't run `terraform apply` first: Terraform would plan to destroy the instance group, cancelling what the platform has built so far, and create it again. If a create routinely takes this long, raise `create` in the resource's `timeouts` block before applying.
+    | Don't run `terraform apply` first. Terraform plans to replace a tainted resource. Replacement can destroy the held object. A destroy-first plan attempts deletion first. A create-before-destroy plan can claim the existing object when supported, or refuse the create before deletion. If a create routinely takes this long, raise `create` in the resource's `timeouts` block before applying.
 state:
   k0rdent_instance_group.test status="tainted"
     allow_replace = null
@@ -90,17 +96,21 @@ state:
     display_name = "fake-creates-slowly"
     id = "lc-instance-group-create-and-resume"
     node_pool.gpu-workers.size = 1
+    on_create_timeout = null
     project = "demo"
     region = "us-texas-1"
+    release_instances = null
     self_link = null
     ssh_access = null
     ssh_public_keys_wo = null
-    state = null
+    state = "creating"
     timeouts.create = "1s"
     timeouts.delete = null
     timeouts.update = null
-    uid = null
+    uid = "<uid-3>"
     vpc = null
+    private create_unsettled = true
+    private ownership_digests = {"Token":"","Receipt":""}
     private ssh_key_fingerprints = {}
     private uid = "<uid-3>"
     identity {"id":"lc-instance-group-create-and-resume","project":"demo","region":"us-texas-1"}
@@ -118,17 +128,21 @@ state:
     display_name = "fake-creates-slowly"
     id = "lc-instance-group-create-and-resume"
     node_pool.gpu-workers.size = 1
+    on_create_timeout = null
     project = "demo"
     region = "us-texas-1"
+    release_instances = null
     self_link = null
     ssh_access = null
     ssh_public_keys_wo = null
-    state = null
+    state = "creating"
     timeouts.create = "1s"
     timeouts.delete = null
     timeouts.update = null
-    uid = null
+    uid = "<uid-3>"
     vpc = null
+    private create_unsettled = true
+    private ownership_digests = {"Token":"","Receipt":""}
     private ssh_key_fingerprints = {}
     private uid = "<uid-3>"
     identity {"id":"lc-instance-group-create-and-resume","project":"demo","region":"us-texas-1"}
@@ -144,7 +158,7 @@ output:
   Plan: 0 to add, 1 to change, 0 to destroy.
 plan:
   k0rdent_instance_group.test [update]  replace=null
-    unknown: state
+    unknown: state vpc
 state:
   k0rdent_instance_group.test status=""
     allow_replace = null
@@ -154,17 +168,21 @@ state:
     display_name = "fake-creates-slowly"
     id = "lc-instance-group-create-and-resume"
     node_pool.gpu-workers.size = 1
+    on_create_timeout = null
     project = "demo"
     region = "us-texas-1"
+    release_instances = null
     self_link = null
     ssh_access = null
     ssh_public_keys_wo = null
-    state = null
+    state = "creating"
     timeouts.create = "1s"
     timeouts.delete = null
     timeouts.update = null
-    uid = null
+    uid = "<uid-3>"
     vpc = null
+    private create_unsettled = true
+    private ownership_digests = {"Token":"","Receipt":""}
     private ssh_key_fingerprints = {}
     private uid = "<uid-3>"
     identity {"id":"lc-instance-group-create-and-resume","project":"demo","region":"us-texas-1"}
@@ -189,8 +207,10 @@ state:
     display_name = "fake-creates-slowly"
     id = "lc-instance-group-create-and-resume"
     node_pool.gpu-workers.size = 1
+    on_create_timeout = null
     project = "demo"
     region = "us-texas-1"
+    release_instances = null
     self_link = "/v1/regions/us-texas-1/projects/demo/compute/instance-groups/lc-instance-group-create-and-resume"
     ssh_access = null
     ssh_public_keys_wo = null
@@ -200,6 +220,8 @@ state:
     timeouts.update = null
     uid = "<uid-3>"
     vpc = "vpc-lc-instance-group-create-and-resume"
+    private create_unsettled = true
+    private ownership_digests = {"Token":"","Receipt":""}
     private ssh_key_fingerprints = {}
     private uid = "<uid-3>"
     identity {"id":"lc-instance-group-create-and-resume","project":"demo","region":"us-texas-1"}
@@ -216,7 +238,7 @@ output:
   Plan: 0 to add, 1 to change, 0 to destroy.
 plan:
   k0rdent_instance_group.test [update]  replace=null
-    unknown: state
+    unknown: state vpc
 state:
   k0rdent_instance_group.test status=""
     allow_replace = null
@@ -226,8 +248,10 @@ state:
     display_name = "fake-creates-slowly"
     id = "lc-instance-group-create-and-resume"
     node_pool.gpu-workers.size = 1
+    on_create_timeout = null
     project = "demo"
     region = "us-texas-1"
+    release_instances = null
     self_link = "/v1/regions/us-texas-1/projects/demo/compute/instance-groups/lc-instance-group-create-and-resume"
     ssh_access = null
     ssh_public_keys_wo = null
@@ -237,6 +261,8 @@ state:
     timeouts.update = null
     uid = "<uid-3>"
     vpc = "vpc-lc-instance-group-create-and-resume"
+    private create_unsettled = true
+    private ownership_digests = {"Token":"","Receipt":""}
     private ssh_key_fingerprints = {}
     private uid = "<uid-3>"
     identity {"id":"lc-instance-group-create-and-resume","project":"demo","region":"us-texas-1"}
@@ -259,8 +285,10 @@ state:
     display_name = "fake-creates-slowly"
     id = "lc-instance-group-create-and-resume"
     node_pool.gpu-workers.size = 1
+    on_create_timeout = null
     project = "demo"
     region = "us-texas-1"
+    release_instances = null
     self_link = "/v1/regions/us-texas-1/projects/demo/compute/instance-groups/lc-instance-group-create-and-resume"
     ssh_access = null
     ssh_public_keys_wo = null
@@ -270,6 +298,7 @@ state:
     timeouts.update = null
     uid = "<uid-3>"
     vpc = "vpc-lc-instance-group-create-and-resume"
+    private ownership_digests = {"Token":"","Receipt":""}
     private ssh_key_fingerprints = {}
     private uid = "<uid-3>"
     identity {"id":"lc-instance-group-create-and-resume","project":"demo","region":"us-texas-1"}
@@ -293,8 +322,10 @@ state:
     display_name = "fake-creates-slowly"
     id = "lc-instance-group-create-and-resume"
     node_pool.gpu-workers.size = 1
+    on_create_timeout = null
     project = "demo"
     region = "us-texas-1"
+    release_instances = null
     self_link = "/v1/regions/us-texas-1/projects/demo/compute/instance-groups/lc-instance-group-create-and-resume"
     ssh_access = null
     ssh_public_keys_wo = null
@@ -304,6 +335,7 @@ state:
     timeouts.update = null
     uid = "<uid-3>"
     vpc = "vpc-lc-instance-group-create-and-resume"
+    private ownership_digests = {"Token":"","Receipt":""}
     private ssh_key_fingerprints = {}
     private uid = "<uid-3>"
     identity {"id":"lc-instance-group-create-and-resume","project":"demo","region":"us-texas-1"}
@@ -314,6 +346,7 @@ requests:
   GET /v1/regions/us-texas-1/projects/demo/compute/instance-groups/lc-instance-group-create-and-resume -> 200
   GET /v1/regions/us-texas-1/projects/demo/networking/vpcs?offset=0&limit=500&instanceGroupId=<uid-3> -> 200
   GET /v1/regions/us-texas-1/projects/demo/compute/instance-groups/lc-instance-group-create-and-resume -> 200
+  (repeated)
   DELETE /v1/regions/us-texas-1/projects/demo/compute/instance-groups/lc-instance-group-create-and-resume -> 204
   GET /v1/regions/us-texas-1/projects/demo/compute/instance-groups/lc-instance-group-create-and-resume -> 200
   GET /v1/regions/us-texas-1/projects/demo/compute/instance-groups/lc-instance-group-create-and-resume -> 404

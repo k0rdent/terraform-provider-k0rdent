@@ -25,7 +25,7 @@ type createGuard interface {
 }
 
 func recordOptIn(ctx context.Context, from attributeGetter, state *tfsdk.State, diags *diag.Diagnostics) {
-	if state.Raw.IsNull() {
+	if state.Raw.IsNull() || state.Schema.GetAttributes()[allowReplaceAttribute] == nil {
 		return
 	}
 	var allow types.Bool
@@ -33,7 +33,9 @@ func recordOptIn(ctx context.Context, from attributeGetter, state *tfsdk.State, 
 	diags.Append(state.SetAttribute(ctx, path.Root(allowReplaceAttribute), allow)...)
 }
 
-func recordUpdatedOptIn(ctx context.Context, req resource.UpdateRequest, resp *resource.UpdateResponse) {
+// Record the replacement choice before syncing identity so both reflect the final state.
+func recordUpdatedOptIn(ctx context.Context, meta *Meta, req resource.UpdateRequest, resp *resource.UpdateResponse) {
+	defer syncIdentity(ctx, meta, resp.Identity, &resp.Diagnostics, &resp.State)
 	var from attributeGetter = req.Plan
 	if resp.Diagnostics.HasError() {
 		from = req.State
@@ -63,4 +65,26 @@ func sameButOptIn(a, b tftypes.Value) bool {
 
 type attributeGetter interface {
 	GetAttribute(ctx context.Context, p path.Path, target interface{}) diag.Diagnostics
+}
+
+// A delete has no resource config, even when a different instance is being
+// imported in the same plan. Use the current provider configuration, never
+// the previous row or the order in which Core visits the resources.
+func (m *Meta) guardAdoptionPlan(ctx context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse) {
+	if m == nil || !m.adoptOnly || resp.Diagnostics.HasError() {
+		return
+	}
+	if resp.Plan.Raw.IsNull() {
+		resp.Diagnostics.AddError("Adopt-only cannot delete a resource",
+			"The provider has `adopt_only = true`. This also protects instances missing from configuration. For intentional teardown, set it to false on the separate destroy run.")
+		return
+	}
+	// The framework adds attribute replacement paths after ModifyPlan.
+	// Check the same modifiers as the ordinary replacement guard, even
+	// with allow_replace. Core also plans forced replacements as creates.
+	replacing, known := plannedReplacements(ctx, req, resp)
+	if req.State.Raw.IsNull() || !known || len(replacing) != 0 {
+		resp.Diagnostics.AddError("Adopt-only cannot create or replace a resource",
+			"The provider has `adopt_only = true`. Adoption requires an existing state row or an import block.")
+	}
 }

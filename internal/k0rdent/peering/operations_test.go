@@ -68,13 +68,12 @@ func TestPeeringWriteAnswer(t *testing.T) {
 		name, method, operation, body string
 		status                        int
 		keepAnswer                    bool
-		warnRemote                    bool
 	}{
-		{"unreadable receipt", http.MethodPost, "createVPCPeering", "{", http.StatusCreated, false, false},
-		{"wrong local VPC", http.MethodPost, "createVPCPeering", `{"id":"peer","localVpc":"other"}`, http.StatusCreated, false, false},
-		{"wrong remote VPC", http.MethodPost, "createVPCPeering", `{"id":"peer","localVpc":"local","remoteVpc":"other"}`, http.StatusCreated, true, true},
-		{"received create failure", http.MethodPost, "createVPCPeering", "{", http.StatusServiceUnavailable, true, false},
-		{"received delete failure", http.MethodDelete, "deleteVPCPeering", "{", http.StatusServiceUnavailable, true, false},
+		{"unreadable receipt", http.MethodPost, "createVPCPeering", "{", http.StatusCreated, false},
+		{"wrong local VPC", http.MethodPost, "createVPCPeering", `{"id":"peer","localVpc":"other"}`, http.StatusCreated, false},
+		{"wrong remote VPC", http.MethodPost, "createVPCPeering", `{"id":"peer","localVpc":"local","remoteVpc":"other"}`, http.StatusCreated, false},
+		{"received create failure", http.MethodPost, "createVPCPeering", "{", http.StatusServiceUnavailable, true},
+		{"received delete failure", http.MethodDelete, "deleteVPCPeering", "{", http.StatusServiceUnavailable, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
@@ -100,12 +99,7 @@ func TestPeeringWriteAnswer(t *testing.T) {
 			if tc.method == http.MethodPost {
 				var receipt peering.CreateReceipt
 				receipt, err = client.CreateVPCPeering(t.Context(), "r", "p", "local", k0rdent.VPCPeeringCreateRequest{RemoteVpc: "remote"})
-				if tc.warnRemote {
-					if err != nil || receipt.ID != "peer" {
-						t.Fatalf("remote discrepancy discarded the receipt: %+v, %v", receipt, err)
-					}
-					err = receipt.RemoteWarning
-				} else if receipt.ID != "" || receipt.UID != nil || receipt.RemoteWarning != nil {
+				if receipt.ID != "" || receipt.UID != nil {
 					t.Errorf("unexpected create identity in %+v", receipt)
 				}
 				answer = receipt.Answer
@@ -120,6 +114,36 @@ func TestPeeringWriteAnswer(t *testing.T) {
 			}
 			if calls != 1 || (answer.HTTP != nil) != tc.keepAnswer {
 				t.Errorf("calls = %d, complete answer = %v, want one call and answer = %v", calls, answer.HTTP != nil, tc.keepAnswer)
+			}
+		})
+	}
+}
+
+func TestPeeringUsesJSONMediaType(t *testing.T) {
+	for _, tc := range []struct {
+		mediaType, wantID string
+	}{
+		{"Application/JSON; charset=utf-8", "peer"},
+		{"application/vnd.k0rdent+json", "peer"},
+		{"text/json", ""},
+	} {
+		t.Run(tc.mediaType, func(t *testing.T) {
+			const body = `{"id":"peer","localVpc":"local","remoteVpc":"remote"}`
+			wire, err := k0rdent.NewClient("https://api.example.test", k0rdent.WithHTTPClient(peeringHTTPDoer(
+				func(*http.Request) (*http.Response, error) {
+					return &http.Response{
+						StatusCode: http.StatusCreated,
+						Header:     http.Header{"Content-Type": {tc.mediaType}},
+						Body:       io.NopCloser(strings.NewReader(body)),
+					}, nil
+				})))
+			if err != nil {
+				t.Fatal(err)
+			}
+			client := peering.FromClient(wire, behavior.RetryPolicy{})
+			got, err := client.CreateVPCPeering(t.Context(), "r", "p", "local", k0rdent.VPCPeeringCreateRequest{RemoteVpc: "remote"})
+			if err != nil || got.ID != tc.wantID || string(got.Answer.Body) != body {
+				t.Fatalf("receipt = %+v, error = %v, want ID %q and the original answer", got, err, tc.wantID)
 			}
 		})
 	}

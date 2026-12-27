@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/hashicorp/terraform-plugin-framework/diag"
+	"github.com/hashicorp/terraform-plugin-framework/types"
 )
 
 // submissionAnswer is a create answer with a status and a JSON error body.
@@ -37,6 +38,80 @@ func submissionCreate(answer createAnswer, lookup createLookup) (*convergingCrea
 	return c, &sends, &reads
 }
 
+func TestExplicitIDsUseARandomTokenPerCreate(t *testing.T) {
+	first, second := explicitIDCreateKeys(t)
+	t.Run("independent empty states get different tokens", func(t *testing.T) {
+		if first.token == second.token {
+			t.Errorf("two independent creates share token %q", first.token)
+		}
+	})
+	t.Run("a conflict cannot adopt another create's object", func(t *testing.T) {
+		checkExplicitIDConflictRefusal(t, first, second)
+	})
+	t.Run("retries keep their own token", func(t *testing.T) {
+		checkExplicitIDRetryToken(t, first)
+	})
+}
+
+func explicitIDCreateKeys(t *testing.T) (createKey, createKey) {
+	t.Helper()
+	configured := types.StringValue("cluster-from-config")
+	first, err := newCreateKey(configured, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	second, err := newCreateKey(configured, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return first, second
+}
+
+func checkExplicitIDConflictRefusal(t *testing.T, first, second createKey) {
+	t.Helper()
+	sends := 0
+	c := convergingCreate{
+		key: second, kind: "cluster", what: "create the cluster", resourceName: "k0rdent_kubernetes_cluster",
+		importID: func(id string) string { return id },
+		send: func(context.Context) createAnswer {
+			sends++
+			return submissionAnswer(http.StatusConflict, idTaken)
+		},
+		lookup: func(context.Context, string) createLookup {
+			return createLookup{found: true, token: first.token, uid: "first-create-uid"}
+		},
+	}
+	outcome, made, diags := c.run(context.Background())
+	if outcome != createFailed || made.id != "" || made.uid != "" || sends != 1 {
+		t.Errorf("outcome %v, made %+v, sends %d, want one refused send and empty state", outcome, made, sends)
+	}
+	if !diags.HasError() {
+		t.Error("adopting another create's object reported no error")
+	}
+}
+
+func checkExplicitIDRetryToken(t *testing.T, key createKey) {
+	t.Helper()
+	api := newClusterAPI(t)
+	api.answer = func(n int, id string, w http.ResponseWriter) bool {
+		if n != 1 {
+			return false
+		}
+		api.hidden[id] = true
+		return loseAnswer(t, w)
+	}
+	resp := createCluster(t, api.serve(), key.id, key.token)
+	if resp.Diagnostics.HasError() {
+		t.Errorf("the retry was not recorded: %v", summaries(resp.Diagnostics))
+	}
+	if len(api.sent) != 2 || stateID(t, resp.State) != key.id {
+		t.Errorf("sends %d, recorded id %q, want two sends under %q", len(api.sent), stateID(t, resp.State), key.id)
+	}
+	if len(api.sentTokens) != 2 || api.sentTokens[0] == "" || api.sentTokens[0] != api.sentTokens[1] || api.sentTokens[0] != key.token {
+		t.Errorf("production create bodies did not carry the same create token on both requests")
+	}
+}
+
 func summaries(diags diag.Diagnostics) []string {
 	var out []string
 	for _, d := range diags {
@@ -48,13 +123,34 @@ func summaries(diags diag.Diagnostics) []string {
 // A lost answer whose id keeps reading as absent is sent createAttempts times
 // in all, then reported, with nothing to record.
 func TestALostAnswerIsSentAtMostCreateAttemptsTimes(t *testing.T) {
-	c, sends, _ := submissionCreate(createAnswer{err: errors.New("connection reset")}, createLookup{})
+	c, sends, reads := submissionCreate(createAnswer{err: errors.New("connection reset")}, createLookup{})
 	outcome, made, diags := c.run(context.Background())
 	if outcome != createFailed || made.id != "" || !diags.HasError() {
 		t.Errorf("outcome %v, made %+v, diags %v, want a failure with nothing made", outcome, made, summaries(diags))
 	}
 	if *sends != createAttempts {
 		t.Errorf("creates sent = %d, want %d", *sends, createAttempts)
+	}
+	if *reads != createAttempts {
+		t.Errorf("readbacks = %d, want one after each of %d lost answers", *reads, createAttempts)
+	}
+}
+
+func TestASecondLostAnswerIsReadBack(t *testing.T) {
+	c, sends, reads := submissionCreate(createAnswer{err: errors.New("connection reset")}, createLookup{})
+	c.lookup = func(context.Context, string) createLookup {
+		*reads++
+		if *reads == 2 {
+			return createLookup{found: true, token: "t", uid: "created-on-second-send"}
+		}
+		return createLookup{}
+	}
+	outcome, made, diags := c.run(context.Background())
+	if outcome != createDone || made.uid != "created-on-second-send" || diags.HasError() {
+		t.Errorf("outcome %v, made %+v, diags %v, want the second send recovered", outcome, made, summaries(diags))
+	}
+	if *sends != 2 || *reads != 2 {
+		t.Errorf("sends %d, readbacks %d, want two of each", *sends, *reads)
 	}
 }
 
@@ -132,6 +228,36 @@ func TestARefusalTheKindExplainsIsReportedOnce(t *testing.T) {
 }
 
 const idTaken = `{"error":{"code":409,"message":"cluster already exists in project"}}`
+
+func TestAnSDKCreateConflictWithAnAbsentIDReadsItOnce(t *testing.T) {
+	c, sends, reads := submissionCreate(submissionAnswer(http.StatusConflict, idTaken), createLookup{})
+	c.useSDK = true
+	c.key.durableToken = true
+	outcome, _, ds := c.run(t.Context())
+	if outcome != createFailed || !ds.HasError() || *sends != 1 || *reads != 1 {
+		t.Errorf("conflict gave outcome %v, diagnostics %v, %d sends and %d reads; want one send, one lookup and a refusal",
+			outcome, ds, *sends, *reads)
+	}
+}
+
+// A durable token proves which apply made an object, but only its UID binds
+// that proof to one object. A token-matched 409 without a UID is refused.
+func TestA409WithAMatchingDurableTokenRequiresAUID(t *testing.T) {
+	c, sends, _ := submissionCreate(
+		submissionAnswer(http.StatusConflict, conflictV14("CONFLICT_DUPLICATE")),
+		createLookup{found: true, token: "t"})
+	c.key.durableToken = true
+	outcome, made, diags := c.run(context.Background())
+	if outcome != createFailed || made.id != "" || made.uid != "" {
+		t.Fatalf("outcome %v, made %+v, want a refusal with nothing adopted", outcome, made)
+	}
+	if *sends != 1 {
+		t.Errorf("creates sent = %d, want 1", *sends)
+	}
+	if errs := diags.Errors(); len(errs) != 1 || !strings.Contains(errs[0].Detail(), "returned no UID") {
+		t.Errorf("errors = %v, want the missing-UID refusal", errs)
+	}
+}
 
 // A 409 on an object this create can show it made is adopted at once. busy
 // waits out a refusal that made nothing, and this create landed, so what it

@@ -28,6 +28,14 @@ const (
 	noSuchServiceAccount = "No such service account"
 )
 
+type networkScope struct {
+	Client network.Client
+}
+
+func (m *Meta) networkScope() networkScope {
+	return networkScope{Client: network.FromClient(m.Client.ClientInterface, behavior.RetryPolicy{})}
+}
+
 func listSubnets(ctx context.Context, meta *Meta, target clusterTarget, networkID string, diags *diag.Diagnostics) ([]network.Subnet, bool) {
 	return listByOffset(diags, "subnets", func(s network.Subnet) string { return deref(s.Id) },
 		func(offset, limit int32) (page[network.Subnet], error) {
@@ -44,9 +52,9 @@ func listSubnets(ctx context.Context, meta *Meta, target clusterTarget, networkI
 }
 
 func securityGroupReader(meta *Meta, target clusterTarget, id string) stateRead[securitygroup.Group] {
-	return func(ctx context.Context) (*securitygroup.Group, *http.Response, []byte, error) {
+	return checkedRead(target, id, func(ctx context.Context) (*securitygroup.Group, *http.Response, []byte, error) {
 		return readJSON200(meta.networkScope().Client.GetSecurityGroup(ctx, target.region, target.project, id))
-	}
+	})
 }
 
 func listSecurityGroups(ctx context.Context, meta *Meta, target clusterTarget, params k0rdent.ListSecurityGroupsParams, diags *diag.Diagnostics) ([]securitygroup.Group, bool) {
@@ -66,7 +74,7 @@ func (m *Meta) vpcScope() vpcScope {
 
 func vpcReader(meta *Meta, target clusterTarget, id string) stateRead[k0rdent.VPC] {
 	return sdkHTTPReader(func(ctx context.Context) (*k0rdent.VPC, behavior.Response, error) {
-		return meta.vpcScope().Client.GetVPC(ctx, target.region, target.project, id, vpcapi.ReadOptions{RequireGroups: true})
+		return meta.vpcScope().Client.GetVPC(ctx, target.region, target.project, id, vpcapi.ReadOptions{})
 	})
 }
 

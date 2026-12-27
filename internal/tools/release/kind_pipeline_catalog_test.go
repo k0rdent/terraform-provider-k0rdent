@@ -9,6 +9,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -55,6 +56,7 @@ type kindPipelineFixture struct {
 	out                 io.Writer
 	createdMachineTypes map[string]bool
 	runNonce            string
+	mode                string
 }
 
 type kindPipelinePool struct {
@@ -62,15 +64,21 @@ type kindPipelinePool struct {
 	cpu, memory, count int
 }
 
-func kindPipelinePools() []kindPipelinePool {
+func kindPipelinePools(mode string) []kindPipelinePool {
+	control := kindPipelinePool{name: "control-plane", role: "control-plane", cpu: 473, memory: 7351, count: 3}
+	gpu := kindPipelinePool{name: kindFixtureGPU, role: "worker", cpu: 479, memory: 7357, count: 2}
+	if mode == kindFixtureWalkthrough {
+		control.count = 1
+		return []kindPipelinePool{control, gpu}
+	}
 	return []kindPipelinePool{
-		{name: "control-plane", role: "control-plane", cpu: 473, memory: 7351, count: 3},
+		control,
 		{name: "cpu-worker", role: "worker", cpu: 478, memory: 7355, count: 1},
-		{name: kindFixtureGPU, role: "worker", cpu: 479, memory: 7357, count: 2},
+		gpu,
 	}
 }
 
-var runLocalKindFixture = flag.Bool("local-kind-fixture", false, "run or clean up the isolated kind fixture")
+var runLocalKindFixture = flag.Bool("local-kind-fixture", false, "exercise or clean up the isolated kind fixture")
 
 func TestRunLocalKindFixture(t *testing.T) {
 	if !*runLocalKindFixture {
@@ -84,9 +92,17 @@ func TestRunLocalKindFixture(t *testing.T) {
 }
 
 func runKindPipelineFixture(ctx context.Context, args []string, e env, out io.Writer) error {
-	if len(args) < 2 || (args[0] != "run" && args[0] != kindFixtureCleanup) || (len(args) == 2 && args[0] == "run") ||
-		(len(args) > 2 && args[0] == kindFixtureCleanup) {
-		return errors.New("usage: release kind-pipeline-fixture run MANIFEST CLI... | cleanup MANIFEST")
+	usage := errors.New("usage: release kind-pipeline-fixture run MANIFEST CLI... | walkthrough MANIFEST CLI | cleanup MANIFEST")
+	if len(args) < 2 {
+		return usage
+	}
+	mode := args[0]
+	switch {
+	case mode == "run" && len(args) >= 3:
+	case (mode == kindFixtureWalkthrough) && len(args) == 3:
+	case mode == kindFixtureCleanup && len(args) == 2:
+	default:
+		return usage
 	}
 	target, err := readKindFixtureTarget(e)
 	if err != nil {
@@ -109,8 +125,8 @@ func runKindPipelineFixture(ctx context.Context, args []string, e env, out io.Wr
 	}
 	e["K0RDENT_API_VERSION"] = version
 	e["ACC_REAL_PIPELINE_SCALE_PROBE"] = "1"
-	fixture := kindPipelineFixture{kindFixtureHTTP: newKindFixtureHTTP(), env: e, out: out}
-	if args[0] == kindFixtureCleanup {
+	fixture := kindPipelineFixture{kindFixtureHTTP: newKindFixtureHTTP(), env: e, out: out, mode: mode}
+	if mode == kindFixtureCleanup {
 		return fixture.cleanupFromManifest(ctx, target, args[1])
 	}
 	return fixture.exercise(ctx, target, args[1], clis)
@@ -146,13 +162,25 @@ func (f *kindPipelineFixture) exercise(ctx context.Context, target kindFixtureTa
 		return err
 	}
 	fmt.Fprintf(f.out, "kind fixture manifest is %s\n", path)
+	waitForCapacity := false
 	defer func() {
 		cleanup, cancel := context.WithTimeout(context.Background(), kindFixtureCleanupTimeout)
 		defer cancel()
+		if waitForCapacity {
+			if err := f.signin(cleanup, target); err != nil {
+				runErr = errors.Join(runErr, err)
+			} else {
+				runErr = errors.Join(runErr, f.waitServers(cleanup))
+			}
+		}
 		runErr = errors.Join(runErr, f.remove(cleanup, true))
 	}()
 	if err := f.publish(ctx); err != nil {
 		return err
+	}
+	waitForCapacity = f.mode == kindFixtureWalkthrough
+	if f.mode == kindFixtureWalkthrough {
+		return f.runWalkthrough(ctx, clis[0])
 	}
 	for _, cli := range clis {
 		if err := f.runCases(ctx, cli); err != nil {
@@ -201,7 +229,7 @@ func (f *kindPipelineFixture) publish(ctx context.Context) error {
 		return err
 	}
 	f.runNonce = hex.EncodeToString(nonce)
-	for i, p := range kindPipelinePools() {
+	for i, p := range kindPipelinePools(f.mode) {
 		name := f.machineType(p)
 		selector := map[string]any{"cpuCoresMin": p.cpu, "cpuCoresMax": p.cpu, "memoryGibMin": p.memory, "memoryGibMax": p.memory,
 			"tags": map[string][]string{kindFixtureTag: {f.Seed}, kindFixtureRunTag: {f.runNonce}}}
@@ -258,7 +286,7 @@ func (f *kindPipelineFixture) publish(ctx context.Context) error {
 	if err := f.post(ctx, "/compute/cluster-types", f.clusterTypeBody()); err != nil {
 		return err
 	}
-	return f.ensureClusterTypeVersion(ctx)
+	return f.ensureClusterTypeVersions(ctx, 1)
 }
 
 func (f kindPipelineFixture) ownsMachineType(ctx context.Context, name string) bool {
@@ -275,6 +303,10 @@ func (f kindPipelineFixture) ownsMachineType(ctx context.Context, name string) b
 }
 
 func (f kindPipelineFixture) ensureClusterTypeVersion(ctx context.Context) error {
+	return f.ensureClusterTypeVersions(ctx, 1)
+}
+
+func (f kindPipelineFixture) ensureClusterTypeVersions(ctx context.Context, minimum int) error {
 	versions := "/compute/cluster-types/" + f.clusterType() + "/versions"
 	available := func() (bool, error) {
 		var list struct {
@@ -284,12 +316,13 @@ func (f kindPipelineFixture) ensureClusterTypeVersion(ctx context.Context) error
 		if err != nil || code != http.StatusOK {
 			return false, fmt.Errorf("reading the fixture's cluster type versions returned HTTP %d: %v", code, err)
 		}
+		ids := make(map[string]struct{})
 		for _, version := range list.Versions {
 			if version.VersionID != "" && version.Status == kindFixtureAvailable {
-				return true, nil
+				ids[version.VersionID] = struct{}{}
 			}
 		}
-		return false, nil
+		return len(ids) >= minimum, nil
 	}
 	if ready, err := available(); err != nil || ready {
 		return err
@@ -301,7 +334,7 @@ func (f kindPipelineFixture) ensureClusterTypeVersion(ctx context.Context) error
 		ready, err := available()
 		return err == nil && ready, time.Second
 	}) {
-		return errors.New("the fixture cluster type did not publish an available version")
+		return fmt.Errorf("the fixture cluster type did not publish %d available version(s)", minimum)
 	}
 	return nil
 }
@@ -312,13 +345,16 @@ func (f kindPipelineFixture) clusterTypeBody() map[string]any {
 	}}}
 	pools := make([]map[string]any, 0, 3)
 	region := "/v1/regions/" + f.Target.Region
-	for _, p := range kindPipelinePools() {
+	var replicas int
+	for _, p := range kindPipelinePools(f.mode) {
 		pool := map[string]any{"id": p.name, "role": p.role, "machineType": region + kindFixtureMachineTypesPath + "/" + f.machineType(p),
 			"nodeCountDefault": p.count, "networkAttachment": attachment}
-		if p.name == kindFixtureGPU {
+		switch p.name {
+		case "control-plane":
+			replicas = p.count
+		case kindFixtureGPU:
 			pool["nodeCountMin"], pool["nodeCountMax"] = 0, 2
-		}
-		if p.name == "cpu-worker" {
+		case "cpu-worker":
 			pool["nodeCountMin"], pool["nodeCountMax"] = 1, 1
 		}
 		pools = append(pools, pool)
@@ -327,7 +363,7 @@ func (f kindPipelineFixture) clusterTypeBody() map[string]any {
 		"id": f.clusterType(), fixtureDisplayName: "Pipeline reservation fixture",
 		"k8s": map[string]any{"k0sNetworkProvider": "calico", "k0sVersion": "v1.36.1+k0s.0", "podCidrs": []string{"10.0.0.0/17"},
 			"serviceCidrs": []string{"10.96.0.0/12"}, "clusterTemplateName": "tmpl-v1", "clusterTemplateVersion": "v1", "services": []any{},
-			"controlPlane": map[string]any{"type": "standalone", "replicas": 3, "bootstrapConfig": map[string]any{}, "opConfig": map[string]any{}},
+			"controlPlane": map[string]any{"type": "standalone", "replicas": replicas, "bootstrapConfig": map[string]any{}, "opConfig": map[string]any{}},
 			"workers":      map[string]any{"defaults": map[string]any{}}},
 		"nodePools": pools,
 		"networkSchema": map[string]any{
@@ -397,9 +433,17 @@ func (f kindPipelineFixture) servers(ctx context.Context) ([]kindPipelineServer,
 	return servers, nil
 }
 
+func (f kindPipelineFixture) hostCount() int {
+	count := 0
+	for _, pool := range kindPipelinePools(f.mode) {
+		count += pool.count
+	}
+	return count
+}
+
 func (f kindPipelineFixture) serversReady(ctx context.Context) (bool, error) {
 	rows, err := f.servers(ctx)
-	if err != nil || len(rows) != 6 {
+	if err != nil || len(rows) != f.hostCount() {
 		return false, err
 	}
 	for _, s := range rows {
@@ -418,7 +462,7 @@ func (f kindPipelineFixture) waitServers(ctx context.Context) error {
 		return ready || err != nil && !errors.Is(err, errKindFixtureTransient), time.Second
 	})
 	if !ok {
-		return errors.New("six synthetic fixture servers did not become claimable")
+		return fmt.Errorf("%d synthetic fixture servers did not become claimable", f.hostCount())
 	}
 	return failure
 }
@@ -449,7 +493,7 @@ func (f kindPipelineFixture) remove(ctx context.Context, deferCatalogRetention b
 		}
 		failures = append(failures, f.deleteOwned(ctx, "/infrastructure/servers/"+s.ID, deferCatalogRetention))
 	}
-	for _, pool := range kindPipelinePools() {
+	for _, pool := range kindPipelinePools(f.mode) {
 		name := f.machineType(pool)
 		if f.createdMachineTypes != nil && !f.createdMachineTypes[name] {
 			continue
@@ -518,4 +562,30 @@ func (f kindPipelineFixture) runCases(ctx context.Context, cli string) error {
 		}
 	}
 	return nil
+}
+
+func (f kindPipelineFixture) runWalkthrough(ctx context.Context, cli string) error {
+	if err := f.ensureClusterTypeVersions(ctx, 2); err != nil {
+		return err
+	}
+	gateway, err := url.Parse(f.Target.Gateway)
+	if err != nil {
+		return err
+	}
+	makeEnv := maps.Clone(f.env)
+	for _, name := range []string{"MAKEFLAGS", "MFLAGS", "GNUMAKEFLAGS"} {
+		delete(makeEnv, name)
+	}
+	makeEnv["LIVE_CONFIRM"] = gateway.Host
+	makeEnv["TF_VAR_cluster_type_id"] = f.clusterType()
+	makeEnv["REAL_API_FAKE_RESERVED_CLUSTER_TYPES"] = "cpu-general,gpu-chain"
+	makeEnv["LIVE_WORKERS"] = "1"
+	makeEnv["LIVE_UPGRADE"] = "1"
+	makeEnv["LIVE_KEEP"] = "0"
+	makeEnv["LIVE_CLUSTER"] = "tf-reserved-" + f.Seed
+	makeEnv["TF_BIN"] = cli
+	cmd := exec.Command("go", "run", "./internal/tools/realapi", "run")
+	cmd.Env = makeEnv.List()
+	cmd.Stdout, cmd.Stderr = f.out, f.out
+	return runHardwareProcess(ctx, cmd, hardwareInterruptGrace)
 }

@@ -82,12 +82,14 @@ func TestEveryCursorListSendsTheCursorOn(t *testing.T) {
 		size            int
 	}{
 		{name: "instances", key: "instances", size: instancePageSize,
-			ds: func(m *Meta) datasource.DataSource { return &instancesDataSource{meta: m} }},
+			ds: func(m *Meta) datasource.DataSource {
+				return &instancesDataSource{dataSourceBase: dataSourceBase{meta: m}}
+			}},
 		{name: "peerings", key: "peerings",
-			ds:  func(m *Meta) datasource.DataSource { return &vpcPeeringsDataSource{meta: m} },
+			ds: func(m *Meta) datasource.DataSource {
+				return &vpcPeeringsDataSource{dataSourceBase: dataSourceBase{meta: m}}
+			},
 			set: map[string]tftypes.Value{"vpc": str("v")}},
-		{name: "share_types", key: "shareTypes",
-			ds: func(m *Meta) datasource.DataSource { return &shareTypesDataSource{meta: m} }},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -186,20 +188,32 @@ var offsetCallers = []struct {
 	set             map[string]tftypes.Value
 }{
 	{name: "networks", key: "networks", kind: "evpn",
-		ds: func(m *Meta) datasource.DataSource { return &networksDataSource{meta: m} }},
+		ds: func(m *Meta) datasource.DataSource {
+			return &networksDataSource{meta: m}
+		}},
 	{name: "subnets", key: "subnets",
-		ds:  func(m *Meta) datasource.DataSource { return &subnetsDataSource{meta: m} },
+		ds: func(m *Meta) datasource.DataSource {
+			return &subnetsDataSource{meta: m}
+		},
 		set: map[string]tftypes.Value{"network": str("n")}},
 	{name: "security_groups", key: "securityGroups",
-		ds: func(m *Meta) datasource.DataSource { return &securityGroupsDataSource{meta: m} }},
+		ds: func(m *Meta) datasource.DataSource {
+			return &securityGroupsDataSource{dataSourceBase: dataSourceBase{meta: m}}
+		}},
 	{name: "vpcs", key: "vpcs",
 		ds: func(m *Meta) datasource.DataSource { return &vpcsDataSource{meta: m} }},
 	{name: "address_pools", key: "addressPools",
-		ds: func(m *Meta) datasource.DataSource { return &addressPoolsDataSource{meta: m} }},
+		ds: func(m *Meta) datasource.DataSource {
+			return &addressPoolsDataSource{meta: m}
+		}},
 	{name: "organizations", key: "organizations",
-		ds: func(m *Meta) datasource.DataSource { return &organizationsDataSource{meta: m} }},
+		ds: func(m *Meta) datasource.DataSource {
+			return &organizationsDataSource{meta: m}
+		}},
 	{name: "cluster_types", key: "clusterTypes",
-		ds: func(m *Meta) datasource.DataSource { return &clusterTypesDataSource{meta: m} }},
+		ds: func(m *Meta) datasource.DataSource {
+			return &clusterTypesDataSource{dataSourceBase: dataSourceBase{meta: m}}
+		}},
 }
 
 func TestOrganizationListReadsOneRowResponsesPastFortyPages(t *testing.T) {
@@ -230,6 +244,50 @@ func TestOrganizationListReadsOneRowResponsesPastFortyPages(t *testing.T) {
 	if calls != total {
 		t.Errorf("%d calls, want one for each of %d rows", calls, total)
 	}
+}
+
+func TestOrganizationListAtTheRowLimitWithoutATotal(t *testing.T) {
+	const limit = 20_000
+	organizations := make([]map[string]string, limit+1)
+	for i := range organizations {
+		organizations[i] = map[string]string{"id": fmt.Sprintf("org-%05d", i)}
+	}
+	read := func(t *testing.T, count int) (types.List, datasource.ReadResponse) {
+		t.Helper()
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			q := r.URL.Query()
+			offset, offsetErr := strconv.Atoi(q.Get("offset"))
+			size, sizeErr := strconv.Atoi(q.Get("limit"))
+			if offsetErr != nil || sizeErr != nil || offset < 0 || offset > count || size < 1 {
+				t.Errorf("unexpected paging parameters %v", q)
+				http.Error(w, "invalid page", http.StatusBadRequest)
+				return
+			}
+			rows := organizations[offset:min(offset+size, count)]
+			writeTestJSON(t, w, http.StatusOK, map[string]any{"organizations": rows})
+		}))
+		t.Cleanup(server.Close)
+		resp := readTestDataSource(t, &organizationsDataSource{meta: testClusterMeta(t, server.URL, time.Minute)}, nil)
+		var rows types.List
+		if diags := resp.State.GetAttribute(t.Context(), path.Root("organizations"), &rows); diags.HasError() {
+			t.Fatal(diags.Errors())
+		}
+		return rows, resp
+	}
+
+	t.Run("exact fill", func(t *testing.T) {
+		rows, resp := read(t, limit)
+		if got := len(rows.Elements()); got != limit || resp.Diagnostics.HasError() {
+			t.Fatalf("read %d organizations with %v, want all %d", got, resp.Diagnostics, limit)
+		}
+	})
+	t.Run("one extra row", func(t *testing.T) {
+		rows, resp := read(t, limit+1)
+		errs := resp.Diagnostics.Errors()
+		if !rows.IsNull() || len(errs) == 0 || !strings.Contains(errs[0].Detail(), "after 20000 rows") {
+			t.Fatalf("read %d organizations with %v, want a row limit error and no organizations", len(rows.Elements()), errs)
+		}
+	})
 }
 
 func TestEveryOffsetListSendsOffsetAndLimit(t *testing.T) {

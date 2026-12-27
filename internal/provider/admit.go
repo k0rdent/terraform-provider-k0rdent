@@ -8,16 +8,28 @@ import (
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent"
 )
 
-// A refusal returned with a nil error is waited out. An error ends the wait.
+// A refusal returned with a nil error is waited out. A provisionalFailure keeps polling within its provisional window, while other errors end the wait.
 type admitJudge func(ctx context.Context, resp *http.Response, body []byte) (admitted bool, refusal *k0rdent.APIError, err error)
+
+// A scale request never inherits permission to edit failed metadata.
+type admissionKey struct{}
+
+var errAdmissionBusy = errors.New("the operation is still in progress")
 
 func awaitAdmitted(ctx context.Context, cfg waitConfig, what string,
 	send func(context.Context) (*http.Response, []byte, error), judge admitJudge,
 ) error {
+	ctx = context.WithValue(ctx, admissionKey{}, true)
 	var last *k0rdent.APIError
 	inFlight := false
 	err := waitFor(ctx, cfg, what, func(ctx context.Context) (bool, error) {
 		resp, body, err := send(ctx)
+		// The live owner is busy. Poll the gate under the existing
+		// deadline. A failed identity check always ends admission.
+		if errors.Is(err, errAdmissionBusy) {
+			inFlight = false
+			return false, nil
+		}
 		var refused sendRefused
 		inFlight = err != nil && ctx.Err() != nil && !errors.As(err, &refused)
 		if err != nil {

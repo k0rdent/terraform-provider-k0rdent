@@ -16,6 +16,7 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/types"
 
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent"
+	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent/behavior"
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent/iam"
 )
 
@@ -32,14 +33,16 @@ const (
 	serviceAccountCredentialsDataSourceSuffix = "service_account_credentials"
 )
 
-func newServiceAccountsDataSource() datasource.DataSource { return &serviceAccountsDataSource{} }
-
-func newServiceAccountCredentialsDataSource() datasource.DataSource {
-	return &serviceAccountCredentialsDataSource{}
+func newServiceAccountsDataSource() datasource.DataSource {
+	return &serviceAccountsDataSource{dataSourceBase: dataSourceBase{suffix: serviceAccountsDataSourceSuffix}}
 }
 
-type serviceAccountsDataSource struct{ meta *Meta }
-type serviceAccountCredentialsDataSource struct{ meta *Meta }
+func newServiceAccountCredentialsDataSource() datasource.DataSource {
+	return &serviceAccountCredentialsDataSource{dataSourceBase: dataSourceBase{suffix: serviceAccountCredentialsDataSourceSuffix}}
+}
+
+type serviceAccountsDataSource struct{ dataSourceBase }
+type serviceAccountCredentialsDataSource struct{ dataSourceBase }
 
 func serviceAccountScopeAttributes() map[string]schema.Attribute {
 	return map[string]schema.Attribute{
@@ -112,7 +115,7 @@ func serviceAccountsIn(ctx context.Context, meta *Meta, org string, scope, scope
 	if !ok {
 		return nil, false
 	}
-	out = firstOfEach(out, func(sa iam.ServiceAccount) string { return sa.Id })
+	out = behavior.FirstOfEach(out, func(sa iam.ServiceAccount) string { return sa.Id })
 	out = slices.DeleteFunc(out, func(sa iam.ServiceAccount) bool { return sa.Id == "" })
 	slices.SortFunc(out, func(a, b iam.ServiceAccount) int { return strings.Compare(a.Id, b.Id) })
 	return out, true
@@ -177,24 +180,19 @@ func serviceAccountViewFrom(ctx context.Context, sa iam.ServiceAccount) (service
 
 func serviceAccountViewAttributes() map[string]schema.Attribute {
 	return map[string]schema.Attribute{
-		"id": schema.StringAttribute{Computed: true,
-			MarkdownDescription: "The service account's id, which `" + ResourceName(serviceAccountDataSourceSuffix) + "` reads one by."},
-		nameDisplayName: schema.StringAttribute{Computed: true, MarkdownDescription: "Human-friendly name the account is shown under."},
-		nameDescription: schema.StringAttribute{Computed: true, MarkdownDescription: "What the account is for, if anyone said."},
-		nameScope: schema.StringAttribute{Computed: true,
-			MarkdownDescription: "The level its roles apply at: `organization`, `folder` or `project`."},
-		nameScopeID: schema.StringAttribute{Computed: true, MarkdownDescription: "The organization, folder or project `scope` names."},
-		nameRoles: schema.SetAttribute{Computed: true, ElementType: types.StringType,
-			MarkdownDescription: "Role slugs bound to the account at its scope."},
-		nameStatus: schema.StringAttribute{Computed: true,
-			MarkdownDescription: "`active`, or `disabled`, in which case no credential of it mints a token."},
-		"client_id": schema.StringAttribute{Computed: true, MarkdownDescription: "The OAuth2 client id the account authenticates with."},
-		"active_credential_count": schema.Int64Attribute{Computed: true,
-			MarkdownDescription: "Credentials that haven't expired, of the five an account can hold."},
-		nameCreatedBy: schema.StringAttribute{Computed: true, MarkdownDescription: descCreatedBy},
-		nameCreatedAt: schema.StringAttribute{Computed: true, MarkdownDescription: descCreatedAt},
-		"updated_at":  schema.StringAttribute{Computed: true, MarkdownDescription: "When it last changed, as RFC 3339."},
-		nameSelfLink:  schema.StringAttribute{Computed: true, MarkdownDescription: "Platform-defined reference to this service account."},
+		"id":                      computedString("The service account's id, which `" + ResourceName(serviceAccountDataSourceSuffix) + "` reads one by."),
+		nameDisplayName:           computedString("Human-friendly name the account is shown under."),
+		nameDescription:           computedString("What the account is for, if anyone said."),
+		nameScope:                 computedString("The level its roles apply at: `organization`, `folder` or `project`."),
+		nameScopeID:               computedString("The organization, folder or project `scope` names."),
+		nameRoles:                 computedStringSet("Role slugs bound to the account at its scope."),
+		nameStatus:                computedString("`active`, or `disabled`, in which case no credential of it mints a token."),
+		"client_id":               computedString("The OAuth2 client id the account authenticates with."),
+		"active_credential_count": computedInt64("Credentials that haven't expired, of the five an account can hold."),
+		nameCreatedBy:             computedString(descCreatedBy),
+		nameCreatedAt:             computedString(descCreatedAt),
+		"updated_at":              computedString("When it last changed, as RFC 3339."),
+		nameSelfLink:              computedString("Platform-defined reference to this service account."),
 	}
 }
 
@@ -207,37 +205,26 @@ type serviceAccountsModel struct {
 	ServiceAccounts  types.List   `tfsdk:"service_accounts"`
 }
 
-func (d *serviceAccountsDataSource) Metadata(_ context.Context, _ datasource.MetadataRequest, resp *datasource.MetadataResponse) {
-	resp.TypeName = ResourceName(serviceAccountsDataSourceSuffix)
-}
-
 func (d *serviceAccountsDataSource) Schema(_ context.Context, _ datasource.SchemaRequest, resp *datasource.SchemaResponse) {
 	attrs := serviceAccountScopeAttributes()
 	attrs[nameStatus] = stateFilterAttribute("accounts", nameStatus, enumStrings(k0rdent.ServiceAccountStatusValues()...), false)
 	attrs[nameDisplayNameRegex] = displayNameRegexAttribute("accounts")
-	attrs["service_accounts"] = schema.ListNestedAttribute{
-		Computed:            true,
-		MarkdownDescription: "The accounts, in id order.",
-		NestedObject:        schema.NestedAttributeObject{Attributes: serviceAccountViewAttributes()},
-	}
+	attrs["service_accounts"] = computedObjectList("The accounts, in id order.", serviceAccountViewAttributes())
 	resp.Schema = schema.Schema{
-		MarkdownDescription: "Every service account in an organization, or at one scope in it.\n\nUse it to see which accounts " +
+		MarkdownDescription: "Service accounts at organization and project scopes, or at one explicitly selected scope.\n\n" +
+			"By default, the organization's own accounts and those of every discovered project are searched. Folder " +
+			"accounts require an explicit folder ID through `scope = \"folder\"` and `scope_id`.\n\nUse it to see which accounts " +
 			"exist, what roles each holds, and whether it's still `active`. The provider can read service " +
 			"accounts. It uses `client_credentials`, and the platform refuses that login for creating an " +
 			"account or credential.",
 		Attributes: attrs,
 	}
-	documentDataSourceSchema(&resp.Schema)
-}
-
-func (d *serviceAccountsDataSource) Configure(_ context.Context, req datasource.ConfigureRequest, resp *datasource.ConfigureResponse) {
-	d.meta = configureMeta(req.ProviderData, &resp.Diagnostics)
+	documentDataSourceSchema(&resp.Schema, &resp.Diagnostics)
 }
 
 func (d *serviceAccountsDataSource) ValidateConfig(ctx context.Context, req datasource.ValidateConfigRequest, resp *datasource.ValidateConfigResponse) {
 	var data serviceAccountsModel
-	resp.Diagnostics.Append(req.Config.Get(ctx, &data)...)
-	if resp.Diagnostics.HasError() {
+	if !getDataSourceConfig(ctx, req.Config, &data, &resp.Diagnostics) {
 		return
 	}
 	validateServiceAccountScope(data.Scope, data.ScopeID, &resp.Diagnostics)
@@ -245,8 +232,7 @@ func (d *serviceAccountsDataSource) ValidateConfig(ctx context.Context, req data
 
 func (d *serviceAccountsDataSource) Read(ctx context.Context, req datasource.ReadRequest, resp *datasource.ReadResponse) {
 	var data serviceAccountsModel
-	resp.Diagnostics.Append(req.Config.Get(ctx, &data)...)
-	if resp.Diagnostics.HasError() || !providerConfigured(d.meta, &resp.Diagnostics) {
+	if !getDataSourceConfig(ctx, req.Config, &data, &resp.Diagnostics) || !providerConfigured(d.meta, &resp.Diagnostics) {
 		return
 	}
 	filter, diags := readObjectFilter(ctx, types.MapNull(types.StringType), data.DisplayNameRegex, data.Status)
@@ -305,19 +291,16 @@ func serviceAccountCredentialViewFrom(account string, c k0rdent.ServiceAccountCr
 
 func serviceAccountCredentialViewAttributes() map[string]schema.Attribute {
 	return map[string]schema.Attribute{
-		"id": schema.StringAttribute{Computed: true,
-			MarkdownDescription: "The credential's id, which the platform assigns. It names the credential in the platform's audit log."},
-		"service_account_id": schema.StringAttribute{Computed: true, MarkdownDescription: "The service account it belongs to."},
-		nameStatus: schema.StringAttribute{Computed: true,
-			MarkdownDescription: "`active` or `expired`. The platform marks a credential `expired` a little after " +
-				"`expires_at` passes, so read `expires_at` for the exact moment it stops working."},
-		nameCreatedBy: schema.StringAttribute{Computed: true, MarkdownDescription: descCreatedBy},
-		nameCreatedAt: schema.StringAttribute{Computed: true, MarkdownDescription: descCreatedAt},
-		"expires_at":  schema.StringAttribute{Computed: true, MarkdownDescription: "When it stops authenticating, as RFC 3339."},
-		"last_used_at": schema.StringAttribute{Computed: true,
-			MarkdownDescription: "When it last minted a token, as RFC 3339. Null if it never has."},
-		"last_used_ip": schema.StringAttribute{Computed: true, MarkdownDescription: "The address it was last used from."},
-		nameSelfLink:   schema.StringAttribute{Computed: true, MarkdownDescription: "Platform-defined reference to this credential."},
+		"id":                 computedString("The credential's id, which the platform assigns. It names the credential in the platform's audit log."),
+		"service_account_id": computedString("The service account it belongs to."),
+		nameStatus: computedString("`active` or `expired`. The platform marks a credential `expired` a little after " +
+			"`expires_at` passes, so read `expires_at` for the exact moment it stops working."),
+		nameCreatedBy:  computedString(descCreatedBy),
+		nameCreatedAt:  computedString(descCreatedAt),
+		"expires_at":   computedString("When it stops authenticating, as RFC 3339."),
+		"last_used_at": computedString("When it last minted a token, as RFC 3339. Null if it never has."),
+		"last_used_ip": computedString("The address it was last used from."),
+		nameSelfLink:   computedString("Platform-defined reference to this credential."),
 	}
 }
 
@@ -328,10 +311,6 @@ type serviceAccountCredentialsModel struct {
 	ServiceAccountID types.String `tfsdk:"service_account_id"`
 	Status           types.String `tfsdk:"status"`
 	Issued           types.List   `tfsdk:"issued"`
-}
-
-func (d *serviceAccountCredentialsDataSource) Metadata(_ context.Context, _ datasource.MetadataRequest, resp *datasource.MetadataResponse) {
-	resp.TypeName = ResourceName(serviceAccountCredentialsDataSourceSuffix)
 }
 
 func (d *serviceAccountCredentialsDataSource) Schema(_ context.Context, _ datasource.SchemaRequest, resp *datasource.SchemaResponse) {
@@ -347,31 +326,24 @@ func (d *serviceAccountCredentialsDataSource) Schema(_ context.Context, _ dataso
 		"every credential but the `expired` ones: expiry is final, and they authenticate nothing. " +
 		filteredInProvider
 	attrs[nameStatus] = status
-	attrs["issued"] = schema.ListNestedAttribute{
-		Computed: true,
-		MarkdownDescription: "Each credential issued, by account then id: when it expires and when it was " +
-			"last used. No secret is here or anywhere else: the platform hands a credential's secret out " +
-			"once, to whoever creates it.",
-		NestedObject: schema.NestedAttributeObject{Attributes: serviceAccountCredentialViewAttributes()},
-	}
+	attrs["issued"] = computedObjectList("Each credential issued, by account then id: when it expires and when it was "+
+		"last used. No secret is here or anywhere else: the platform hands a credential's secret out "+
+		"once, to whoever creates it.", serviceAccountCredentialViewAttributes())
 	resp.Schema = schema.Schema{
-		MarkdownDescription: "The credentials of one service account, or of every account in an organization, " +
-			"with when each expires.\n\n" +
+		MarkdownDescription: "The credentials of one service account, or of accounts at organization and project scopes, " +
+			"with when each expires. When discovering accounts, folder accounts require an explicit folder ID through " +
+			"`scope = \"folder\"` and `scope_id`. A known `service_account_id` reads that account directly, without " +
+			"scope discovery.\n\n" +
 			"Use it to warn before a pipeline's credential lapses. The provider reads credentials and " +
 			"doesn't issue them: the platform refuses that to a `client_credentials` login.",
 		Attributes: attrs,
 	}
-	documentDataSourceSchema(&resp.Schema)
-}
-
-func (d *serviceAccountCredentialsDataSource) Configure(_ context.Context, req datasource.ConfigureRequest, resp *datasource.ConfigureResponse) {
-	d.meta = configureMeta(req.ProviderData, &resp.Diagnostics)
+	documentDataSourceSchema(&resp.Schema, &resp.Diagnostics)
 }
 
 func (d *serviceAccountCredentialsDataSource) ValidateConfig(ctx context.Context, req datasource.ValidateConfigRequest, resp *datasource.ValidateConfigResponse) {
 	var data serviceAccountCredentialsModel
-	resp.Diagnostics.Append(req.Config.Get(ctx, &data)...)
-	if resp.Diagnostics.HasError() {
+	if !getDataSourceConfig(ctx, req.Config, &data, &resp.Diagnostics) {
 		return
 	}
 	validateServiceAccountScope(data.Scope, data.ScopeID, &resp.Diagnostics)
@@ -384,8 +356,7 @@ func (d *serviceAccountCredentialsDataSource) ValidateConfig(ctx context.Context
 
 func (d *serviceAccountCredentialsDataSource) Read(ctx context.Context, req datasource.ReadRequest, resp *datasource.ReadResponse) {
 	var data serviceAccountCredentialsModel
-	resp.Diagnostics.Append(req.Config.Get(ctx, &data)...)
-	if resp.Diagnostics.HasError() || !providerConfigured(d.meta, &resp.Diagnostics) {
+	if !getDataSourceConfig(ctx, req.Config, &data, &resp.Diagnostics) || !providerConfigured(d.meta, &resp.Diagnostics) {
 		return
 	}
 	org := data.OrganizationID.ValueString()

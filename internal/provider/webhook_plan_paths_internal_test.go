@@ -101,7 +101,7 @@ func TestAWebhookPlanSaysOneThingOnItsAttribute(t *testing.T) {
 		"turned off and moved with no secret": {webhookPlanInputs{version: none, off: true, moved: true},
 			"Error at secret_wo: A new subscription needs a signing secret\n", "Terraform 1.11", left},
 		"a create with no secret": {webhookPlanInputs{version: none, created: true},
-			"Error at secret_wo: A new subscription needs a signing secret\n", "Terraform 1.11", left},
+			"Warning at secret_wo: A new subscription needs a signing secret\n", "Terraform 1.11", "replaces [], moved true"},
 		"turned off, with a version only the apply knows and no secret": {webhookPlanInputs{version: unknown, off: true},
 			"Error at secret_wo_version: secret_wo_version needs secret_wo\n", "Set both, or remove both.", left},
 	} {

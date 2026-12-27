@@ -2,9 +2,13 @@ package acceptance
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"maps"
 	"net/http"
+	"os"
+	"os/exec"
+	"path/filepath"
 	"runtime"
 	"slices"
 	"strings"
@@ -95,7 +99,6 @@ egress {
 				id = defaultGroupID(t, tc.cluster)
 				held["description"] = fmt.Sprintf("%q", storedDescription(t, id))
 			}
-			held["id"] = fmt.Sprintf("%q", id)
 			path := "/v1/regions/" + accRegion + "/projects/" + accProject + "/networking/" + tc.under + id
 			config := func(e edit, extra string) string {
 				set, blocks := maps.Clone(held), tc.blocks
@@ -118,6 +121,24 @@ egress {
 			}
 			writes := countWrites(t, path)
 
+			// A forced replacement must not turn an import into a new tenant
+			// object when Core plans the create without the prior state.
+			c.write(config(edit{}, tc.noSend))
+			addr := tc.resourceType + ".adopted"
+			switch tc.kind {
+			case "security group":
+				mustSay(t, "imported default group", c.must("state", "show", addr), "owner_kind", `"vpc"`)
+			case "subnet":
+				mustSay(t, "imported subnet", c.must("state", "show", addr), "cluster_id", fmt.Sprintf("%q", tc.cluster))
+			}
+			replaced, replaceCode := c.runCode("apply", "-auto-approve", "-replace="+addr)
+			if replaceCode != 1 || strings.Contains(replaced, "Stopped tracking") {
+				t.Fatalf("replacement without id exited %d, want refusal before apply:\n%s", replaceCode, replaced)
+			}
+			mustSay(t, "replacement without id", replaced, "owned by the platform", id)
+			mustSay(t, "retained import", c.must("state", "show", addr), id)
+			held["id"] = fmt.Sprintf("%q", id)
+
 			c.write(config(edit{}, tc.noSend))
 			if out, ok := c.run("apply", "-auto-approve"); !ok || strings.Contains(out, "owned by the platform") ||
 				strings.Contains(out, "the platform owns") {
@@ -127,8 +148,7 @@ egress {
 				t.Errorf("the plan after it exited %d, want 0:\n%s", code, out)
 			}
 
-			addr := tc.resourceType + ".adopted"
-			replaced, replaceCode := c.runCode("apply", "-auto-approve", "-replace="+addr)
+			replaced, replaceCode = c.runCode("apply", "-auto-approve", "-replace="+addr)
 			if replaceCode != 1 || strings.Contains(replaced, "Stopped tracking") {
 				t.Errorf("terraform apply -replace exited %d, want 1 with nothing applied:\n%s", replaceCode, replaced)
 			}
@@ -237,10 +257,63 @@ func storedDescription(t *testing.T, id string) string {
 	return g.Description
 }
 
+func TestPlatformOwnedNetworkRealModeSkipsBeforeApply(t *testing.T) {
+	t.Parallel()
+	if os.Getenv("PLATFORM_OWNED_REAL_CHILD") == "1" {
+		realAPI = true
+		TestAccPlatformOwned_NetworkNotInStateFailsAtPlan(t)
+		return
+	}
+	cmd := exec.Command(os.Args[0], "-test.run=^TestPlatformOwnedNetworkRealModeSkipsBeforeApply$", "-test.v")
+	cmd.Env = append(quietEnviron(), "PLATFORM_OWNED_REAL_CHILD=1")
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("real-mode platform-owned network test didn't skip before setup: %v\n%s", err, out)
+	}
+	if !strings.Contains(string(out), "fake only: the platform names its own VPC") {
+		t.Fatalf("real-mode platform-owned network test skipped for the wrong reason or ran setup:\n%s", out)
+	}
+}
+
+func TestPlatformOwnedCleanupFailure(t *testing.T) {
+	if os.Getenv("PLATFORM_OWNED_CLEANUP_CHILD") == "1" {
+		c := &cliRun{t: t, terraform: os.Getenv("PLATFORM_OWNED_STUB"), dir: t.TempDir()}
+		platformOwnedCleanup(t, c)
+		return
+	}
+	dir := t.TempDir()
+	stub := filepath.Join(dir, "terraform")
+	body := "#!/bin/sh\nprintf '%s\\n' \"$*\" > \"$PLATFORM_OWNED_CALLS\"\nexit 23\n"
+	if err := os.WriteFile(stub, []byte(body), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	// Close the executable fixture before parallel tests can fork.
+	t.Parallel()
+	calls := filepath.Join(dir, "calls")
+	cmd := exec.Command(os.Args[0], "-test.run=^TestPlatformOwnedCleanupFailure$", "-test.v")
+	cmd.Env = append(quietEnviron(), "PLATFORM_OWNED_CLEANUP_CHILD=1", "PLATFORM_OWNED_STUB="+stub, "PLATFORM_OWNED_CALLS="+calls)
+	out, err := cmd.CombinedOutput()
+	var exited *exec.ExitError
+	if !errors.As(err, &exited) || exited.ExitCode() != 1 {
+		t.Fatalf("cleanup destroy failure didn't fail the test: %v\n%s", err, out)
+	}
+	if !strings.Contains(string(out), "cleanup destroy exited 23") {
+		t.Errorf("cleanup failure doesn't report the destroy exit code:\n%s", out)
+	}
+	raw, err := os.ReadFile(calls)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := strings.TrimSpace(string(raw)); got != "destroy -auto-approve -refresh=false -no-color" {
+		t.Errorf("cleanup command = %q", got)
+	}
+}
+
 // A configuration that names a network the platform made for a cluster,
 // without importing it, fails at plan with the import to run. `terraform
 // destroy` runs that plan first and fails too, and `-refresh=false` skips it.
 func TestAccPlatformOwned_NetworkNotInStateFailsAtPlan(t *testing.T) {
+	fakeOnly(t, "the platform names its own VPC")
 	t.Parallel()
 	if runtime.GOOS == "windows" {
 		skipTest(t, "the CLI sequence runs on unix")
@@ -252,7 +325,7 @@ func TestAccPlatformOwned_NetworkNotInStateFailsAtPlan(t *testing.T) {
 	if out, ok := c.run("apply", "-auto-approve"); !ok {
 		t.Fatalf("the cluster's create failed:\n%s", out)
 	}
-	t.Cleanup(func() { c.run("destroy", "-auto-approve", "-refresh=false") })
+	t.Cleanup(func() { platformOwnedCleanup(t, c) })
 	c.write(clusterConfig(cluster, 1) + fmt.Sprintf(`
 resource %q "adopted" {
   id   = %q
@@ -276,4 +349,12 @@ resource %q "adopted" {
 		t.Fatalf("terraform destroy -refresh=false exited %d, want 0:\n%s", code, out)
 	}
 	mustSay(t, "terraform destroy -refresh=false", out, "Destroy complete! Resources: 1 destroyed.")
+}
+
+func platformOwnedCleanup(t *testing.T, c *cliRun) {
+	t.Helper()
+	out, code := c.runCode("destroy", "-auto-approve", "-refresh=false")
+	if code != 0 {
+		t.Fatalf("cleanup destroy exited %d, want 0:\n%s", code, out)
+	}
 }

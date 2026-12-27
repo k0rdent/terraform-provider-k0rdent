@@ -10,6 +10,7 @@ import (
 
 const PipelineTestPrefix = "TestAccPipeline_"
 const PipelineUpgradeTest = PipelineTestPrefix + "UpgradeFromPreviousRelease"
+const PipelineEmptyStateRecoveryTest = PipelineTestPrefix + "RecoverFailedClusterFromEmptyState"
 
 var pipelineRow = regexp.MustCompile("^[|][ \t]*([^|]+?)[ \t]*[|][ \t]*\x60(" + PipelineTestPrefix + "[[:alnum:]_]+)\x60[ \t]*[|]$")
 

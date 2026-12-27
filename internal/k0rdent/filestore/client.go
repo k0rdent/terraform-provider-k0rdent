@@ -2,6 +2,7 @@ package filestore
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"net/http"
 
@@ -62,12 +63,11 @@ func (w *StoreWatch) confirmIdentity(store *FileStore, answer behavior.Response)
 	if store.Uid != nil && store.Uid.String() == w.uid {
 		return nil
 	}
-	failure := k0rdent.NewAPIErrorForOperation(answer.HTTP, answer.Body, getFileStoreOperation)
-	failure.Message = "response reports a different file store UID"
+	message := "response reports a different file store UID"
 	if store.Uid == nil {
-		failure.Message = "response did not confirm the file store UID"
+		message = "response did not confirm the file store UID"
 	}
-	return failure
+	return k0rdent.NewAPIErrorWithMessage(answer.HTTP, answer.Body, getFileStoreOperation, message)
 }
 
 // GetFileStore preserves the HTTP answer so callers can distinguish a service 404 from a gateway error.
@@ -97,19 +97,14 @@ func (c Client) readFileStore(ctx context.Context, region, project, id string, e
 	if err != nil {
 		return nil, answer, err
 	}
-	linkID := id
-	if store.Id == id {
-		// Older readbacks can carry stale links. The named reply already identified the store.
-		linkID = ""
-	}
-	if (store.Id != "" && store.Id != id) || !fileStoreLinkMatches(store.SelfLink, region, project, linkID) {
+	if !fileStoreMatches(store, region, project, id) {
 		return nil, behavior.Response{}, fileStoreScopeError(answer, getFileStoreOperation)
 	}
 	return &store, answer, nil
 }
 
 // ListFileStores reads one page and refuses a reply whose rows sit outside the
-// named region and project or whose paging metadata does not match the request.
+// named region and project or whose cursor answers an offset request.
 func (c Client) ListFileStores(ctx context.Context, region, project string, params *k0rdent.ListFileStoresParams, edits ...k0rdent.RequestEditorFn) (Page, error) {
 	const operation = "listFileStores"
 	answer, err := behavior.Send(ctx, c.Policy, http.MethodGet, operation, func(ctx context.Context) (*http.Response, error) {
@@ -123,12 +118,18 @@ func (c Client) ListFileStores(ctx context.Context, region, project string, para
 		return Page{}, err
 	}
 	query := valueOr(params, k0rdent.ListFileStoresParams{})
-	paging := pagingOf(query)
-	paged := page.pagingPage(paging.PageToken != nil || paging.PageSize != nil)
-	if problem := paged.PagingProblem(paging, query.IncludeTotal); problem != "" {
-		failure := k0rdent.NewAPIErrorForOperation(answer.HTTP, answer.Body, operation)
-		failure.Message = problem
-		return Page{}, failure
+	paged := page.pagingPage()
+	if problem := paged.PagingProblem(pagingOf(query), query.IncludeTotal); problem != "" {
+		return Page{}, k0rdent.NewAPIErrorWithMessage(answer.HTTP, answer.Body, operation, problem)
+	}
+	if page.FileStores == nil && valueOr(query.IncludeTotal, false) {
+		// The counted page may omit fileStores, but its array is never nullable.
+		var fields struct {
+			FileStores json.RawMessage `json:"fileStores"`
+		}
+		if err := json.Unmarshal(answer.Body, &fields); err != nil || fields.FileStores != nil {
+			return Page{}, k0rdent.NewAPIErrorWithMessage(answer.HTTP, answer.Body, operation, "response contains a null fileStores array")
+		}
 	}
 	for _, store := range paged.Items {
 		if !fileStoreMatches(store, region, project, "") {
@@ -157,9 +158,8 @@ func fileStoreLinkMatches(selfLink *string, region, project, id string) bool {
 }
 
 func fileStoreScopeError(answer behavior.Response, operation string) *k0rdent.APIError {
-	failure := k0rdent.NewAPIErrorForOperation(answer.HTTP, answer.Body, operation)
-	failure.Message = "response identifies a different file store or scope"
-	return failure
+	return k0rdent.NewAPIErrorWithMessage(answer.HTTP, answer.Body, operation,
+		"response identifies a different file store or scope")
 }
 
 type writeScopeError struct{ *k0rdent.APIError }

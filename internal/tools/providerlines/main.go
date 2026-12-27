@@ -1,11 +1,12 @@
-// Command providerlines measures CRUD lines using the frozen provider census.
+// Command providerlines measures CRUD lines and their managed-resource share.
 // Pass an extracted repository tree as the only argument. The JSON report
 // includes the source files and their ownership shares for parity checks. Use
-// -check to print and enforce the two weighted ceilings.
+// -ratchet to compare product size against a checked-in baseline.
 package main
 
 import (
 	"cmp"
+	"context"
 	"encoding/json"
 	"flag"
 	"fmt"
@@ -20,10 +21,19 @@ type report struct {
 	Managed                 int          `json:"managedResources"`
 	Code                    int          `json:"code"`
 	Comments                int          `json:"comments"`
+	ProviderLines           int          `json:"providerLines"`
+	SDKClientLines          int          `json:"sdkClientLines"`
+	SDKFakeLines            int          `json:"sdkFakeLines"`
+	TestedAttributes        int          `json:"testedAttributes"`
 	RawCRUD                 int          `json:"rawCRUD"`
 	WeightedCRUD            float64      `json:"weightedCRUD"`
 	WeightedCRUDPerResource float64      `json:"weightedCRUDPerResource"`
+	UnitsPerLine            float64      `json:"unitsPerLine,omitempty"`
 	Files                   []sourceFile `json:"files"`
+	ScopeWarning            string       `json:"scopeWarning,omitempty"`
+	uncoveredImports        []string
+	legacyFiles             []sourceFile
+	reached                 map[string][]reachableBody
 }
 
 type sourceFile struct {
@@ -35,39 +45,66 @@ type sourceFile struct {
 	WeightedCRUD     float64 `json:"weightedCRUD"`
 	dir, text        string
 	support          bool
+	generated        bool
 	seed             int
+	majority         byte
 	crudDeclarations []int
 	crudIdentities   map[string]bool
+	symbols          map[string]providerSymbol
 	names, receivers []string
 }
 
 func main() {
-	check := flag.Bool("check", false, "report and enforce weighted CRUD ceilings")
-	compare := flag.String("compare-from", "", "report source lines and check for CRUD code moved outside the census")
+	check := flag.Bool("check", false, "report weighted CRUD against both ceilings")
+	compare := flag.String("compare-from", "", "audit exact moves out of the legacy CRUD buckets")
+	ratchet := flag.String("ratchet", "", "report code-size measurements and findings against this baseline")
+	base := flag.String("base", "", "revision whose merge base with HEAD starts the comparison")
+	write := flag.String("write", "", "write current measurements to this baseline")
 	flag.Parse()
-	if flag.NArg() != 1 || (*check && *compare != "") {
-		fmt.Fprintln(os.Stderr, "usage: providerlines [-check | -compare-from baseline-directory] repository-directory")
+	if flag.NArg() != 1 || !validMode(*check, *compare, *ratchet, *base, *write) {
+		fmt.Fprintln(os.Stderr, "usage: providerlines [-check | -compare-from tree | -ratchet baseline [-base revision] | -write baseline] repository-directory")
 		os.Exit(2)
 	}
-	tree := os.DirFS(flag.Arg(0))
-	if *compare != "" {
-		if err := checkRewrite(os.Stdout, os.DirFS(*compare), tree); err != nil {
-			fmt.Fprintln(os.Stderr, "providerlines:", err)
-			os.Exit(1)
-		}
-		return
-	}
-	result, err := measure(tree)
-	if err == nil {
-		if *check {
+	var err error
+	if *check {
+		var result report
+		result, err = frozenCensus(os.DirFS(flag.Arg(0)))
+		if err == nil {
 			err = checkCRUD(os.Stdout, result)
-		} else {
-			err = json.NewEncoder(os.Stdout).Encode(result)
 		}
+	} else {
+		err = runMeasurement(flag.Arg(0), *compare, *ratchet, *base, *write)
 	}
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "providerlines:", err)
 		os.Exit(1)
+	}
+}
+
+func validMode(check bool, compare, ratchet, base, write string) bool {
+	if base != "" && ratchet == "" {
+		return false
+	}
+	modes := slices.DeleteFunc([]string{compare, ratchet, write}, func(s string) bool { return s == "" })
+	return len(modes) == 0 || (!check && len(modes) == 1)
+}
+
+func runMeasurement(dir, compare, ratchet, base, write string) error {
+	if compare != "" {
+		return checkRewrite(os.Stdout, os.Stderr, os.DirFS(compare), os.DirFS(dir))
+	}
+	ctx := context.Background()
+	result, err := measureRepository(ctx, dir)
+	if err != nil {
+		return err
+	}
+	switch {
+	case ratchet != "":
+		return checkCodeSize(ctx, os.Stdout, dir, ratchet, base, result)
+	case write != "":
+		return writeCodeSize(dir, write, result)
+	default:
+		return json.NewEncoder(os.Stdout).Encode(result)
 	}
 }
 
@@ -80,22 +117,28 @@ func measure(tree fs.FS) (report, error) {
 	if err != nil {
 		return report{}, err
 	}
-	if len(files) == 0 {
+	result := totals(files, managed)
+	if len(result.Files) == 0 {
 		return report{}, fmt.Errorf("no handwritten Go source found")
 	}
-	return totals(files, managed), nil
+	result.TestedAttributes, err = testedAttributes(tree)
+	return result, err
 }
 
 func sourcePaths(tree fs.FS) ([]string, error) {
+	return goPaths(tree, censusDirectory, true)
+}
+
+func goPaths(tree fs.FS, directory func(fs.FS, string) error, regularOnly bool) ([]string, error) {
 	var paths []string
 	err := fs.WalkDir(tree, ".", func(name string, entry fs.DirEntry, err error) error {
 		if err != nil {
 			return err
 		}
-		if name != "." && entry.IsDir() && !keepDir(entry.Name()) {
-			return fs.SkipDir
+		if entry.IsDir() {
+			return directory(tree, name)
 		}
-		if !entry.IsDir() && strings.HasSuffix(name, ".go") && !strings.HasSuffix(name, "_test.go") {
+		if (!regularOnly || entry.Type().IsRegular()) && strings.HasSuffix(name, ".go") && !strings.HasSuffix(name, "_test.go") {
 			paths = append(paths, name)
 		}
 		return nil
@@ -121,9 +164,6 @@ func collectFiles(tree fs.FS) ([]sourceFile, error) {
 		if err != nil {
 			return nil, err
 		}
-		if generated.Match(raw[:min(len(raw), 4096)]) {
-			continue
-		}
 		file, err := classifyFile(name, raw)
 		if err != nil {
 			return nil, err
@@ -142,34 +182,46 @@ func classifyFile(name string, raw []byte) (sourceFile, error) {
 	if err != nil {
 		return sourceFile{}, err
 	}
-	file := sourceFile{dir: path.Dir(name), support: isSupport(name, raw), seed: unseeded}
+	generated := isGenerated(raw)
+	file := sourceFile{dir: path.Dir(name), support: generated || isSupport(name, raw), generated: generated, seed: unseeded}
 	file.Path, file.Comments = name, comments
+	base := path.Base(name)
+	fallback := firstBucket(fileRules, base)
+	legacyProvider := providerSource(name) && !file.support
+	file.symbols = make(map[string]providerSymbol)
+	for _, decl := range decls {
+		file.recordSymbols(decl, legacyProvider && decl.legacyCRUD(fallback))
+		file.Code += decl.lines
+	}
 	if !file.support {
-		base := path.Base(name)
 		file.seed = ownerSeed(base)
 		file.crudIdentities = make(map[string]bool)
-		for _, decl := range crudByDeclaration(decls, firstBucket(fileRules, base)) {
+		measured, majority := crudByDeclaration(decls, fallback)
+		file.majority = majority
+		var text strings.Builder
+		for _, decl := range measured {
 			file.crudDeclarations = append(file.crudDeclarations, decl.lines)
 			file.RawCRUD += decl.lines
+			file.names = append(file.names, decl.names...)
 			if decl.identity != "" {
 				file.crudIdentities[decl.identity] = true
 			}
+			if decl.receiver != "" {
+				file.receivers = append(file.receivers, decl.receiver)
+			}
+			text.WriteString(decl.text.String())
 		}
+		file.text = text.String()
 	}
-	var text strings.Builder
-	for _, d := range decls {
-		file.Code += d.lines
-		file.names = append(file.names, d.names...)
-		if d.receiver != "" {
-			file.receivers = append(file.receivers, d.receiver)
-		}
-		text.WriteString(d.text.String())
-	}
-	file.text = text.String()
 	return file, nil
 }
 
-func crudByDeclaration(decls []*declaration, fallback byte) []*declaration {
+func (d *declaration) legacyCRUD(fallback byte) bool {
+	bucket := d.bucket(fallback)
+	return bucket == crud || bucket == 0 && fallback == crud
+}
+
+func crudByDeclaration(decls []*declaration, fallback byte) ([]*declaration, byte) {
 	buckets := make([]byte, len(decls))
 	var placed [9]int
 	for i, d := range decls {
@@ -191,7 +243,7 @@ func crudByDeclaration(decls []*declaration, fallback byte) []*declaration {
 			measured = append(measured, decls[i])
 		}
 	}
-	return measured
+	return measured, major
 }
 
 func managedResources(tree fs.FS) (int, error) {
@@ -229,7 +281,15 @@ func countPages(tree fs.FS, dir string) (int, error) {
 }
 
 func totals(files []sourceFile, managed int) report {
-	result := report{Managed: managed, Files: files}
+	result := report{Managed: managed}
+	result.legacyFiles = slices.Clone(files)
+	for _, file := range files {
+		if providerSource(file.Path) && !file.generated {
+			result.ProviderLines += file.Code
+		}
+	}
+	files = slices.DeleteFunc(files, func(file sourceFile) bool { return file.generated })
+	result.Files = files
 	allocations := allocate(files)
 	for i := range files {
 		file := &files[i]
@@ -242,6 +302,12 @@ func totals(files []sourceFile, managed int) report {
 		result.Code += file.Code
 		result.Comments += file.Comments
 		result.RawCRUD += file.RawCRUD
+		switch sdkLineScope(file.Path) {
+		case sdkClient:
+			result.SDKClientLines += file.Code
+		case sdkFake:
+			result.SDKFakeLines += file.Code
+		}
 	}
 	if managed > 0 {
 		result.WeightedCRUDPerResource = result.WeightedCRUD / float64(managed)

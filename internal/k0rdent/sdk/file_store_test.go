@@ -52,9 +52,10 @@ func TestAllShareTypesUsesCursorPagingByDefault(t *testing.T) {
 
 func TestAllShareTypesAdvancesByThePageLimit(t *testing.T) {
 	pages := []struct{ offset, body string }{
-		{"0", `{"offset":0,"limit":2,"totalCount":5,"shareTypes":[{"id":"archive"}]}`},
-		{"2", `{"offset":2,"limit":2,"totalCount":5,"shareTypes":[]}`},
-		{"4", `{"offset":4,"limit":2,"totalCount":5,"shareTypes":[{"id":"high-speed"}]}`},
+		{"0", `{"offset":0,"limit":2,"totalCount":7,"shareTypes":[{"id":"archive"}]}`},
+		{"2", `{"offset":2,"limit":2,"totalCount":7,"shareTypes":[]}`},
+		{"4", `{"offset":4,"limit":2,"totalCount":7}`},
+		{"6", `{"offset":6,"limit":2,"totalCount":7,"shareTypes":[{"id":"high-speed"}]}`},
 	}
 	calls := 0
 	client, err := sdk.New("https://example.test", k0rdent.WithTransport(transportFunc(func(req *http.Request) (*http.Response, error) {
@@ -92,6 +93,10 @@ func TestAllShareTypesReportsAnUnknownOffsetTotal(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	page, err := client.ListShareTypes(t.Context(), "us-texas-1", &k0rdent.ListShareTypesParams{Offset: new(int32(0)), IncludeTotal: new(false)})
+	if err != nil || page.TotalCount != nil || page.ShareTypes == nil || len(*page.ShareTypes) != 1 {
+		t.Fatalf("single share type page = %+v, %v without a total", page, err)
+	}
 	var failures []error
 	for row, err := range client.AllShareTypes(t.Context(), "us-texas-1", &k0rdent.ListShareTypesParams{IncludeTotal: new(false)}) {
 		if err == nil || row.Id != nil {
@@ -110,9 +115,11 @@ func TestShareTypeCatalogAgainstTheFakeContract(t *testing.T) {
 		t.Fatal(err)
 	}
 	id, secret := server.ServiceAccount()
-	client, err := sdk.New(server.Endpoint(),
+	options := []k0rdent.Option{
 		k0rdent.WithTransport(spectest.CheckedTransport(t, server.Endpoint(), server.RoundTrip, nil)),
-		k0rdent.WithCredential(k0rdent.NewServiceAccountCredential(id, secret, nil)))
+		k0rdent.WithCredential(k0rdent.NewServiceAccountCredential(id, secret, nil)),
+	}
+	client, err := sdk.New(server.Endpoint(), options...)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -133,7 +140,15 @@ func TestShareTypeCatalogAgainstTheFakeContract(t *testing.T) {
 	if err != nil || row.Id == nil || *row.Id != "high-speed" || row.MaxCapacityGiB == nil || *row.MaxCapacityGiB != 8192 {
 		t.Fatalf("share type detail returned %+v, %v", row, err)
 	}
-	_, err = client.ListShareTypes(t.Context(), region, &k0rdent.ListShareTypesParams{Offset: new(int32(0)), PageSize: new(1)})
+	wire, err := k0rdent.New(server.Endpoint(), options...)
+	if err != nil {
+		t.Fatal(err)
+	}
+	answer, err := wire.ListShareTypesWithResponse(t.Context(), region, &k0rdent.ListShareTypesParams{Offset: new(int32(0)), PageSize: new(1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = k0rdent.CheckResponse(answer.HTTPResult())
 	var apiErr *k0rdent.APIError
 	if !errors.As(err, &apiErr) || apiErr.StatusCode != http.StatusUnprocessableEntity {
 		t.Fatalf("mixed paging styles returned %v", err)
@@ -609,6 +624,7 @@ func TestFileStoreReadsRejectConflictingScope(t *testing.T) {
 	}{
 		{name: "different ID", body: `{"id":"other"}`},
 		{name: "different ID in the only reported identity", body: `{"selfLink":"/v1/regions/region/projects/project/storage/file-stores/other"}`},
+		{name: "same ID with a self link naming another store", body: `{"id":"export","selfLink":"/v1/regions/region/projects/project/storage/file-stores/other"}`},
 		{name: "different project", body: `{"id":"export","selfLink":"/v1/regions/region/projects/other/storage/file-stores/export"}`},
 		{name: "different list ID in self link", body: `{"fileStores":[{"id":"export","selfLink":"/v1/regions/region/projects/project/storage/file-stores/other"}]}`, wantList: true},
 		{name: "different list region", body: `{"fileStores":[{"id":"local"},{"id":"export","selfLink":"/v1/regions/other/projects/project/storage/file-stores/export"}],"nextPageToken":"more"}`, wantList: true},

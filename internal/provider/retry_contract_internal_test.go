@@ -85,6 +85,44 @@ func pinnedContract(t *testing.T) (map[string]contractOperation, string) {
 
 var foldSpace = regexp.MustCompile(`\s+`)
 
+var documented503Decisions = map[string]post503Decision{
+	operationCreateVPCPeering: {
+		says:    "NOTHING was written: no peering was created, so unlike the `504` below this is safe to retry as-is.",
+		resends: true,
+	},
+	"createFileStore": {
+		says:    "nothing was written, retry.",
+		resends: true,
+	},
+	operationUpdateFileStore: {
+		says:    "nothing was changed, retry.",
+		resends: true,
+	},
+	"updateCluster": {
+		says:    "nothing was changed, retry.",
+		resends: true,
+	},
+	operationCreateCluster: {
+		says: "A dependency is unavailable; retry later.",
+		refused: "the contract doesn't say nothing was written, and one of its causes, a placement " +
+			"lookup that isn't configured, never clears, so a resend could only wait it out",
+	},
+	"scaleInstanceGroup": {
+		says: "Nothing is written. Retry",
+		refused: "the service also answers 503 there for causes that never clear, so the instance " +
+			"group resource retries it itself for a short window, and a retry here as well would " +
+			"multiply that window",
+	},
+}
+
+type post503Decision struct {
+	says string
+
+	resends bool
+
+	refused string
+}
+
 // The list of POSTs and PATCHes whose 503 is waited out is prose turned into
 // code, and the contract carries no mark that could generate it. So every
 // direction it could drift in fails here instead.
@@ -106,23 +144,23 @@ func TestEveryPostAndPatch503IsDecided(t *testing.T) {
 		if op.method != http.MethodPost && op.method != http.MethodPatch || op.own503 == "" {
 			continue
 		}
-		if _, ok := post503Decisions[id]; !ok {
-			t.Errorf("%s %s (%s) describes a 503 of its own and post503Decisions has no decision on it. "+
+		if _, ok := documented503Decisions[id]; !ok {
+			t.Errorf("%s %s (%s) describes a 503 of its own and documented503Decisions has no decision on it. "+
 				"Read its description, then add it as resent or refused, with the sentence that decides it:\n%s",
 				op.method, op.path, id, op.own503)
 		}
 	}
 
-	for id, d := range post503Decisions {
+	for id, d := range documented503Decisions {
 		op, ok := ops[id]
 		switch {
 		case !ok:
-			t.Errorf("post503Decisions decides %s, which the contract no longer has", id)
+			t.Errorf("documented503Decisions decides %s, which the contract no longer has", id)
 			continue
 		case op.method != http.MethodPost && op.method != http.MethodPatch:
-			t.Errorf("post503Decisions decides %s, which is a %s: the method rule decides those", id, op.method)
+			t.Errorf("documented503Decisions decides %s, which is a %s: the method rule decides those", id, op.method)
 		case op.own503 == "":
-			t.Errorf("post503Decisions decides %s, which no longer describes a 503 of its own", id)
+			t.Errorf("documented503Decisions decides %s, which no longer describes a 503 of its own", id)
 		case !strings.Contains(foldSpace.ReplaceAllString(op.own503, " "), d.says):
 			t.Errorf("%s's 503 no longer says %q, which is what its decision stands on. It says:\n%s",
 				id, d.says, op.own503)
@@ -130,6 +168,21 @@ func TestEveryPostAndPatch503IsDecided(t *testing.T) {
 		if d.resends == (d.refused != "") {
 			t.Errorf("%s: a decision either resends or says why it refuses, and this one does %s",
 				id, map[bool]string{true: "both", false: "neither"}[d.resends])
+		}
+	}
+}
+
+func TestUnavailableWritePolicyMatchesTheContract(t *testing.T) {
+	ops, _ := pinnedContract(t)
+	for id, op := range ops {
+		if op.method != http.MethodPost && op.method != http.MethodPatch {
+			continue
+		}
+		// A token request isn't a write, so its 503 needs no word that nothing was written.
+		want := documented503Decisions[id].resends || id == mintTokenOperation
+		_, retry := retryable(op.method, id, http.StatusServiceUnavailable)
+		if retry != want {
+			t.Errorf("%s %s (%s) retry = %t, want %t from the contract decision", op.method, op.path, id, retry, want)
 		}
 	}
 }

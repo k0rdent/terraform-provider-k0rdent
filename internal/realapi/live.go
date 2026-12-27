@@ -337,6 +337,39 @@ func withFlags(args []string) []string {
 	return append(append(append([]string{}, args[:n]...), flags...), args[n:]...)
 }
 
+// A platform refusal for an existing pool can leave scaling untested.
+// A reservation mentioned elsewhere in a failed apply cannot justify a skip.
+func scaleNeedsReservation(workers int, log string) bool {
+	if workers <= 0 {
+		return false
+	}
+	text := strings.Join(strings.Fields(strings.ReplaceAll(log, "│", " ")), " ")
+	if strings.Count(text, "Error:") != 1 || strings.Contains(text, "Part of the update was sent") {
+		return false
+	}
+	// Keep the guards above global, but take the status and reason only
+	// from the scale diagnostic. Plain output has no closing box.
+	var lines []string
+	inScale := false
+	for _, line := range strings.Split(log, "\n") {
+		line = strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(line), "│"))
+		if !inScale {
+			inScale = line == "Error: Could not scale the cluster"
+			continue
+		}
+		if strings.HasPrefix(line, "Warning:") || strings.HasPrefix(line, "╵") || strings.HasPrefix(line, "╷") {
+			break
+		}
+		lines = append(lines, strings.Fields(line)...)
+	}
+	detail := strings.Join(lines, " ")
+	if !strings.Contains(detail, "The platform answered 422 ") {
+		return false
+	}
+	message := fmt.Sprintf("has no reservation and %d existing node(s); scale-up without a reservation is only supported when the pool has zero nodes", workers)
+	return strings.Contains(detail, message)
+}
+
 func (l *live) toFile(ctx context.Context, name, workers string, args ...string) (int, string) {
 	path, f, err := l.openCommandLog(name)
 	if err != nil {
@@ -598,7 +631,6 @@ func (l *live) lifecycle(ctx context.Context, c liveConfig, bin string, keep boo
 	scaled := strconv.Itoa(n + 1)
 	o.note("worker pool %s to %s nodes", l.workers, scaled)
 	code, scaleLog := l.toFile(ctx, "scale.txt", scaled, "apply", flagAutoApprove)
-	raw := []byte(readText(scaleLog))
 	switch {
 	case code == 0:
 		if replan := l.clusterTF(ctx, io.Discard, scaled, "plan", flagDetailedExitcode); replan != 0 {
@@ -607,9 +639,9 @@ func (l *live) lifecycle(ctx context.Context, c liveConfig, bin string, keep boo
 		o.good("scaled, and the plan is still clean")
 		l.record("PASS", "scale", fmt.Sprintf("%s to %s, re-plan exit 0", l.workers, scaled))
 		l.workers = scaled
-	case bytes.Contains(bytes.ToLower(raw), []byte("reservation")):
+	case scaleNeedsReservation(n, readText(scaleLog)):
 		o.warn("SKIPPED: the platform requires a node reservation to resize this pool. Full output: %s", scaleLog)
-		o.note("that is an inventory limit of this landscape, not a provider result.")
+		o.note("The platform reported no reservation for the existing nodes. This run did not verify scaling.")
 		l.record("SKIP", "scale", "platform requires a node reservation")
 	default:
 		for _, e := range firstErrors(scaleLog, 3) {

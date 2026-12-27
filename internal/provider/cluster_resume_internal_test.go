@@ -35,7 +35,7 @@ func updatePending(t *testing.T, p *identityAPI, changes map[string]tftypes.Valu
 		"node_pool": workersValue(1)}
 	plan := with(with(state, map[string]tftypes.Value{"state": tftypes.NewValue(tftypes.String, tftypes.UnknownValue)}), changes)
 	server := p.server(t)
-	r := &clusterResource{meta: testClusterMeta(t, server.URL, 5*time.Second)}
+	r := withMeta(&clusterResource{}, testClusterMeta(t, server.URL, 5*time.Second))
 	stateRaw, s := testValue(t, r, existingCluster(state))
 	planRaw, _ := testValue(t, r, existingCluster(plan))
 	req := resource.UpdateRequest{
@@ -108,8 +108,8 @@ func TestAPendingFailedClusterIsResumedBeforeAMixedUpdate(t *testing.T) {
 	if calls := p.writes(); len(calls) != 1 || !strings.Contains(calls[0], `"displayName":"new"`) {
 		t.Fatalf("writes %v, want the one metadata PATCH:\n%s", calls, text)
 	}
-	if strings.Count(text, failedCreateSummary) != 1 || patched != 4 {
-		t.Errorf("the PATCH went after read %d, want after the preflight, the resume poll and its confirm, diagnostics:\n%s", patched-1, text)
+	if strings.Count(text, failedCreateSummary) != 1 || patched != 5 {
+		t.Errorf("the PATCH went after read %d, want after the preflight, the resume poll, its confirm and the write gate, diagnostics:\n%s", patched-1, text)
 	}
 	if !record.failed() || !record.CompletedAt.Equal(pendingCompleted) {
 		t.Errorf("create record %+v, want the failure recorded", record)
