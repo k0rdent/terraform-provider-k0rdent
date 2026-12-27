@@ -86,8 +86,8 @@ func instanceInventoryAttribute() schema.SingleNestedAttribute {
 				"nvme_devices":         computedInt64("Number of NVMe devices."),
 			}),
 			"nics": computedObject("Data-plane network interface counts.", map[string]schema.Attribute{
-				"ethernet":   computedInt64("Number of Ethernet interfaces."),
-				"infiniband": computedInt64("Number of InfiniBand interfaces."),
+				"ethernet":           computedInt64("Number of Ethernet interfaces."),
+				nameInfiniBandFabric: computedInt64("Number of InfiniBand interfaces."),
 			}),
 			"pci_devices_layout": computedObjectList("Per-slot network device layout. Null when omitted, empty when the API reports an empty list.", map[string]schema.Attribute{
 				"description":     computedString("Device description reported for this PCI slot."),

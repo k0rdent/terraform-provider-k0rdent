@@ -3,19 +3,15 @@ package provider
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"net/http"
 	"strings"
 	"testing"
 
-	"github.com/hashicorp/terraform-plugin-framework/diag"
 	"github.com/hashicorp/terraform-plugin-go/tftypes"
-
-	"github.com/k0rdent/terraform-provider-k0rdent/internal/createrun"
 )
 
 func TestNamedTimeoutRequiresContinuousIdentity(t *testing.T) {
-	for _, scenario := range []string{"403", "missingID", "wrongID", "tagAfter", "all404"} {
+	for _, scenario := range []string{"403", "missingID", "wrongID", "tagBefore", "uidAfter", "all404"} {
 		t.Run(scenario, func(t *testing.T) {
 			namedTimeoutCase(t, scenario)
 		})
@@ -37,22 +33,24 @@ func editNamedLookup(t *testing.T, p *slowPlatform, w http.ResponseWriter, n int
 		delete(p.body, "id")
 	case "wrongID":
 		p.body["id"] = "wrong"
+	case "tagBefore":
+		p.body["tags"] = map[string]string{createTokenTag(): "different"}
 	case "tagAfter":
 		if n > 2 {
 			p.body["tags"] = map[string]string{createTokenTag(): "different"}
+		}
+	case "uidAfter":
+		if n > 2 {
+			p.body["uid"] = otherDeleteUID
 		}
 	}
 	return false
 }
 
-func namedTimeoutHandler(t *testing.T, p *slowPlatform, scenario string, later *bool, cancel context.CancelFunc) http.Handler {
+func namedTimeoutHandler(t *testing.T, p *slowPlatform, scenario string, cancel context.CancelFunc) http.Handler {
 	posted := false
 	respondToLookup := namedLookupResponder(t, p, scenario, cancel)
 	handler := http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
-		if *later {
-			p.handler().ServeHTTP(w, req)
-			return
-		}
 		if req.Method == "POST" {
 			posted = true
 			tags := postedTags(t, req)
@@ -87,33 +85,42 @@ func namedLookupResponder(t *testing.T, p *slowPlatform, scenario string, cancel
 	}
 }
 
+// The lookup after a named 504 proves the cluster by its token, once. A token
+// that changes after that doesn't take the cluster away from the create.
+func TestNamedTimeoutGoesByTheUIDOnceProven(t *testing.T) {
+	p, made := applyNamedTimeout(t, "tagAfter")
+	p.mu.Lock()
+	uid := p.body["uid"]
+	p.mu.Unlock()
+	if errs := diagnosticErrors(made.diags); len(errs) != 0 || made.state.IsNull() {
+		t.Fatalf("the create lost its own cluster: %v", errs)
+	}
+	if got := privateUID(t, made.private); got != uid {
+		t.Errorf("recorded UID %q, want %q", got, uid)
+	}
+}
+
 func namedTimeoutCase(t *testing.T, scenario string) {
-	p := hardwarePlatform(t, "cluster")
-	k := pendingKinds()["cluster"]
-	cfg := k.plan(t, k.build(&Meta{}))
-	later := false
-	ctx, cancel := context.WithCancel(t.Context())
-	defer cancel()
-	handler := namedTimeoutHandler(t, p, scenario, &later, cancel)
-	r := newProtocolRunWithProvider(t, "http://127.0.0.1", clusterResourceSuffix, cfg, nil, &protocolHandlerProvider{aiProvider: &aiProvider{version: "test", lookupEnv: envMap(saEnv(nil))}, handler: handler, t: t})
-	null := tftypes.NewValue(r.obj, nil)
-	first := r.apply(ctx, null, r.plan(null, nil))
+	p, first := applyNamedTimeout(t, scenario)
 	if len(diagnosticErrors(first.diags)) == 0 || !first.state.IsNull() {
 		t.Errorf("unproved cluster retained or accepted: %v %s", first.state, protoDiagText(first.diags))
-	}
-	if !first.state.IsNull() {
-		later = true
-		p.settle()
-		p.body["uid"] = otherDeleteUID
-		p.body["tags"] = map[string]string{createTokenTag(): "different"}
-		s, pr := r.read(first.state, first.private)
-		if !s.IsNull() {
-			r.destroy(s, pr)
-		}
 	}
 	if p.sent("DELETE", "")+p.sent("PATCH", "") != 0 {
 		t.Error("wrote to an unproved cluster")
 	}
+}
+
+func applyNamedTimeout(t *testing.T, scenario string) (*slowPlatform, applied) {
+	t.Helper()
+	p := hardwarePlatform(t, "cluster")
+	k := pendingKinds()["cluster"]
+	cfg := k.plan(t, k.build(&Meta{}))
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	handler := namedTimeoutHandler(t, p, scenario, cancel)
+	r := newProtocolRunWithProvider(t, "http://127.0.0.1", clusterResourceSuffix, cfg, nil, &protocolHandlerProvider{aiProvider: &aiProvider{version: "test", lookupEnv: envMap(saEnv(nil))}, handler: handler, t: t})
+	null := tftypes.NewValue(r.obj, nil)
+	return p, r.apply(ctx, null, r.plan(null, nil))
 }
 
 func recoveryValue(t *testing.T, s tftypes.Value, key string) tftypes.Value {
@@ -207,7 +214,11 @@ func TestKeptClusterRecovery(t *testing.T) {
 
 func keptRecoveryCase(t *testing.T, scenario string) {
 	p := hardwarePlatform(t, "cluster")
-	r := hardwareRun(t, "cluster", p, map[string]tftypes.Value{onCreateTimeoutAttribute: str("keep")}, nil)
+	settings := map[string]tftypes.Value{onCreateTimeoutAttribute: str("keep")}
+	if scenario == "cancel" {
+		settings[onFailedAttribute] = str(failedKept) // Otherwise the apply fails, and the next plan replaces the cluster.
+	}
+	r := hardwareRun(t, "cluster", p, settings, nil)
 	first := startKeptRecovery(t, p, r, scenario)
 	if scenario == "teardown" {
 		checkTeardown(t, first)
@@ -395,26 +406,6 @@ func checkBindingTarget(t *testing.T, p *slowPlatform, r *protocolRun, scenario 
 	}
 }
 
-func TestExplicitDeleteWithoutReservationStore(t *testing.T) {
-	open := func() (*createrun.Run, error) { return nil, errors.New("cannot open") }
-	p, isCLI := newForCLI("test", open)().(*aiProvider)
-	if !isCLI {
-		t.Fatal("unexpected CLI provider")
-	}
-	meta := &Meta{Endpoint: "https://api.example.test", derivedIDs: &p.derivedIDs}
-	var ds diag.Diagnostics
-	_, ok := checkDerivedDelete(t.Context(), meta, deleteIdentity{id: "tf-manual", uid: "uid"}, nil, &ds)
-	if !ok || ds.HasError() {
-		t.Errorf("explicit delete blocked: %v", ds)
-	}
-	req := heldDelete(t, testNetworkState(t, "tf-8538d29c4c35d37a"), "uid")
-	ds.Append(derivedReceiptKey.set(t.Context(), req.Private, "receipt")...)
-	_, ok = checkDerivedDelete(t.Context(), meta, deleteIdentity{id: "tf-8538d29c4c35d37a", uid: "uid"}, req.Private, &ds)
-	if ok || !ds.HasError() || !strings.Contains(ds.Errors()[0].Detail(), "retry") {
-		t.Error("a recorded derived create receipt needs retry advice")
-	}
-}
-
 func TestUnverifiedResumeKeepsIdentityAndRetry(t *testing.T) {
 	for _, which := range []string{"last403", "uid", "split403", "splitUID", "unmarked", "missing", "failure"} {
 		t.Run(which, func(t *testing.T) {
@@ -503,15 +494,28 @@ func checkNetworkRetry(t *testing.T, p *slowPlatform, r *protocolRun, which stri
 	}
 }
 
-func TestFailedTransferRechecksAccess(t *testing.T) {
+// A failed cluster takes no changes, so its takeover sends none. The apply
+// fails over it and saves no row. With `on_failed = "keep"` it's recorded, and
+// the next refresh reads what the cluster has.
+func TestFailedTakeoverSendsNothing(t *testing.T) {
+	for _, onFailed := range []string{"", failedKept} {
+		t.Run("on_failed="+onFailed, func(t *testing.T) { checkFailedTakeover(t, onFailed) })
+	}
+}
+
+func checkFailedTakeover(t *testing.T, onFailed string) {
+	t.Helper()
 	p := hardwarePlatform(t, "cluster")
 	p.set("failed")
-	p.body["tags"] = map[string]string{createTokenTag(): "token", derivedOwnershipTag: "old"}
+	p.body["tags"] = map[string]string{createTokenTag(): "token"}
 	server := (claimAccessCase{}).server(t, p.handler())
 	k := pendingKinds()["cluster"]
 	cfg := k.plan(t, k.build(&Meta{}))
 	cfg[createTokenAttribute] = str("token")
 	cfg[onCreateTimeoutAttribute] = str("keep")
+	if onFailed != "" {
+		cfg[onFailedAttribute] = str(onFailed)
+	}
 	r := newProtocolRunWithProvider(t, "http://127.0.0.1", clusterResourceSuffix, cfg, nil, &protocolHandlerProvider{aiProvider: &aiProvider{version: "test", lookupEnv: envMap(saEnv(nil))}, handler: server.Config.Handler, t: t})
 	null := tftypes.NewValue(r.obj, nil)
 	pl := r.plan(null, nil)
@@ -526,29 +530,26 @@ func TestFailedTransferRechecksAccess(t *testing.T) {
 		}
 	}
 	got := r.apply(t.Context(), null, pl)
-	if !got.state.IsNull() || len(diagnosticErrors(got.diags)) == 0 || p.sent("PATCH", "") != 0 {
-		t.Errorf("claimed changed access: %s", protoDiagText(got.diags))
+	if n := p.sent("PATCH", ""); n != 0 {
+		t.Errorf("the takeover sent %d changes to a failed cluster", n)
 	}
-}
-
-func TestCLIRequiresSharedReservations(t *testing.T) {
-	open := func() (*createrun.Run, error) { return nil, nil }
-	for i := 0; i < 2; i++ {
-		p, isCLI := newForCLI("test", open)().(*aiProvider)
-		if !isCLI {
-			t.Fatal("unexpected CLI provider")
+	if onFailed == "" {
+		if len(diagnosticErrors(got.diags)) == 0 || !got.state.IsNull() {
+			t.Errorf("want an error and no row: %s", protoDiagText(got.diags))
 		}
-		meta := &Meta{Endpoint: "https://api.example.test", derivedIDs: &p.derivedIDs}
-		var ds diag.Diagnostics
-		_, ok := reserveCreatingDerivedID(meta, networkResourceSuffix, "tf-same", &ds)
-		if ok || !ds.HasError() {
-			t.Error("CLI allowed an unshared reservation")
-		}
+		return
+	}
+	if len(diagnosticErrors(got.diags)) != 0 || stateOf(t, got.state) != failedState {
+		t.Fatalf("want the failed cluster in state: %s", protoDiagText(got.diags))
+	}
+	fresh, _ := r.read(got.state, got.private)
+	if groups := recoveryValue(t, fresh, "security_groups"); !groups.Equal(tftypes.NewValue(tftypes.List{ElementType: tftypes.String}, []tftypes.Value{str("unexpected")})) {
+		t.Errorf("state records security groups %v, not the cluster's", groups)
 	}
 }
 
 func TestSparseClusterOwnership(t *testing.T) {
-	for _, scenario := range []string{"fullReceipt", "sameRequest", "otherReceipt", "named504", "realClaim", "failedEcho"} {
+	for _, scenario := range []string{"fullAnswer", "sameRequest", "answerWithoutUID", "named504", "realClaim", "failedEcho"} {
 		t.Run(scenario, func(t *testing.T) {
 			sparseOwnershipCase(t, scenario)
 		})
@@ -575,7 +576,6 @@ func sparseOwnershipCase(t *testing.T, scenario string) {
 			t.Fatal(first.diags)
 		}
 	}
-	old, _ := platformReceipt(p)
 	if scenario == "realClaim" {
 		p.set("creating")
 	}
@@ -594,7 +594,7 @@ func sparseOwnershipCase(t *testing.T, scenario string) {
 	} else {
 		got = r2.apply(t.Context(), null, pl)
 	}
-	checkSparseClaim(t, p, r, scenario, first, got, old)
+	checkSparseClaim(t, scenario, first, got)
 }
 
 func sparsePost(t *testing.T, p *slowPlatform, w http.ResponseWriter, req *http.Request, scenario string) {
@@ -611,7 +611,7 @@ func sparsePost(t *testing.T, p *slowPlatform, w http.ResponseWriter, req *http.
 		return
 	}
 	w.WriteHeader(201)
-	if scenario == "fullReceipt" {
+	if scenario == "fullAnswer" {
 		writeJSON(w, map[string]any{"id": "c1", "uid": p.body["uid"]})
 		return
 	}
@@ -642,15 +642,18 @@ func sparseHandler(t *testing.T, p *slowPlatform, next http.Handler, scenario st
 	return handler
 }
 
-func checkSparseClaim(t *testing.T, p *slowPlatform, r *protocolRun, scenario string, first applied, got applied, old any) {
-	curr, _ := platformReceipt(p)
+func checkSparseClaim(t *testing.T, scenario string, first, got applied) {
 	text := protoDiagText(got.diags)
 	switch scenario {
 	case "sameRequest":
 		if got.state.IsNull() || len(diagnosticErrors(got.diags)) != 0 || !r3Marker(t, got.private) || stateOf(t, got.state) != "creating" {
 			t.Errorf("lost accepted POST: %s", text)
 		}
-	case "failedEcho", "realClaim":
+	case "failedEcho":
+		if len(diagnosticErrors(got.diags)) == 0 || !got.state.IsNull() || !strings.Contains(text, "The cluster this apply found has failed") {
+			t.Errorf("expected an error over the failed cluster and no row: %s", text)
+		}
+	case "realClaim":
 		if !got.state.IsNull() || len(diagnosticErrors(got.diags)) == 0 || strings.Contains(text, "State records it untainted") {
 			t.Errorf("expected refusal without retention advice: %s", text)
 		}
@@ -658,13 +661,8 @@ func checkSparseClaim(t *testing.T, p *slowPlatform, r *protocolRun, scenario st
 		if got.state.IsNull() || len(diagnosticErrors(got.diags)) != 0 {
 			t.Fatalf("claim failed: %s", text)
 		}
-		if curr == nil || curr == old {
-			t.Error("receipt not transferred")
-		}
-		p.settle()
-		r.destroy(first.state, first.private)
-		if p.sent("DELETE", "") != 0 {
-			t.Error("old row deleted replacement")
+		if uid := protocolPrivateUID(t, got.private); uid != protocolPrivateUID(t, first.private) {
+			t.Errorf("the row is bound to %q, not to the cluster the create found", uid)
 		}
 	}
 }

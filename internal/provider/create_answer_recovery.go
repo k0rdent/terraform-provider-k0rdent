@@ -21,9 +21,9 @@ func (s *createSubmission) recoverUnidentifiedReceipt(ctx context.Context, a cre
 	if l.err == nil {
 		l = c.lookup(ctx, id)
 	}
-	why, missing := "answered without a resource UID", "resource UID in the create receipt"
+	why, missing := "answered without a resource UID", "resource UID in the create's answer"
 	if a.uid != "" {
-		why, missing = "answered without the resource ID", "resource ID in the create receipt"
+		why, missing = "answered without the resource ID", "resource ID in the create's answer"
 	}
 	if l.found && !l.failed() && l.uid != "" {
 		// Apply the same ownership rule as for a lost create answer.
@@ -41,8 +41,6 @@ func (s *createSubmission) recoverUnidentifiedReceipt(ctx context.Context, a cre
 func (s *createSubmission) reportUnidentifiedReceipt(l createLookup, why string) (createEnd, bool) {
 	c := s.c
 	id := c.key.id
-	// A generated ID names nothing anyone else made, so keep it for the next apply to read back.
-	keep := c.key.generated && !c.key.durableToken && !l.found
 	detail := fmt.Sprintf("The create for %s %q %s.", c.kind, id, why)
 	switch {
 	case l.failed():
@@ -52,21 +50,9 @@ func (s *createSubmission) reportUnidentifiedReceipt(l createLookup, why string)
 	default:
 		detail += " The platform accepted the request but the lookup found no object. The provider did not send another create."
 	}
-	if keep {
-		detail += " " + keptUnprovenIDAdvice
-		s.diags.AddError(fmt.Sprintf("Could not confirm the %s was created", c.kind), redactDiagnosticText(detail))
-		return ended(c.unconfirmed(s.diags))
-	}
 	detail += " Nothing is recorded in state.\n\n"
-	if c.requireImport && c.key.derived {
-		detail += "The token can only locate the object. Verify ownership before importing it. "
-	}
-	detail += createRecoveryAdvice(c.kind, c.resourceName, c.importID(id), c.key.durableToken && !c.requireImport)
+	detail += fmt.Sprintf("Look for %s. %s", c.at(id), adoptAdvice(c.kind, l.uid, c.key.durableToken))
 	s.diags.AddError(fmt.Sprintf("Could not confirm the %s was created", c.kind), redactDiagnosticText(detail))
-	if l.found {
-		// Refused like claim's read without a UID; an unread create may still land, so it keeps its reservation.
-		return s.refused()
-	}
 	return s.failed()
 }
 
@@ -74,12 +60,12 @@ func (s *createSubmission) lostAnswer(ctx context.Context, a createAnswer) (crea
 	c := s.c
 	if ctx.Err() != nil {
 		c.addUnconfirmed(&s.diags, a.err, nil)
-		return ended(c.unconfirmed(s.diags))
+		return s.failed()
 	}
 	l := c.lookup(ctx, c.key.id)
 	if l.failed() {
 		c.addUnconfirmed(&s.diags, a.err, &l)
-		return ended(c.unconfirmed(s.diags))
+		return s.failed()
 	}
 	if l.found {
 		return ended(s.claim(l, "lost its answer", a))
@@ -105,8 +91,8 @@ func (s *createSubmission) conflict(ctx context.Context, a createAnswer, l creat
 	case l.failed():
 		addAPIError(&s.diags, c.what, a.resp, a.body, nil)
 		addLookupError(&s.diags, c.kind, c.key.id, l)
-		return s.refused()
-	case l.found && s.proofAfterSend(l, a) != "":
+		return s.failed()
+	case l.found && c.proof(c.key.id, l) != "":
 		return ended(s.claim(l, createConflictWhy, a))
 	case !l.found && c.lostRace(a) && s.raced+1 < createAttempts:
 		return s.resendAfterRace(ctx, a)
@@ -117,7 +103,7 @@ func (s *createSubmission) conflict(ctx context.Context, a createAnswer, l creat
 		return createEnd{}, false
 	case waitErr != nil:
 		c.busy.report(&s.diags, c.what, a.resp, a.body, waitErr)
-		return s.refused()
+		return s.failed()
 	case l.found:
 		return ended(s.claim(l, createConflictWhy, a))
 	}
@@ -125,7 +111,7 @@ func (s *createSubmission) conflict(ctx context.Context, a createAnswer, l creat
 		c.conflictAdvice(ctx, &s.diags)
 	}
 	addAPIError(&s.diags, c.what, a.resp, a.body, nil)
-	return s.refused()
+	return s.failed()
 }
 
 func (s *createSubmission) resendAfterRace(ctx context.Context, a createAnswer) (createEnd, bool) {
@@ -152,7 +138,7 @@ func (s *createSubmission) gateway(ctx context.Context, a createAnswer, status i
 	addAPIError(&s.diags, c.what, a.resp, a.body, nil)
 	if l.failed() {
 		addLookupError(&s.diags, c.kind, c.key.id, l)
-		return ended(c.unconfirmed(s.diags))
+		return s.failed()
 	}
 	return s.failed()
 }
@@ -160,25 +146,26 @@ func (s *createSubmission) gateway(ctx context.Context, a createAnswer, status i
 // A 504 that names the ID names no UID, so like an ID-only receipt it binds
 // only what a read proves is this create's. A read before the wait may not
 // find it yet; createFinish then reads it again after the wait (proveAfterWait).
+// The ID is the one the create sent, so with a durable token the object can
+// still be an earlier run's.
 func (s *createSubmission) namedTimeout(ctx context.Context, a createAnswer, status int, named string) (createEnd, bool) {
 	c := s.c
 	if named != c.key.id {
-		c.addNamedAnother(&s.diags, status, named)
+		c.addNamedAnother(&s.diags, status, named, "")
 		return s.failed()
 	}
 	why := fmt.Sprintf("answered %d naming it as created", status)
 	if !c.canProve() {
 		c.addUnprovable(&s.diags, why)
-		return s.refused()
+		return s.failed()
 	}
-	made := createdAs{id: named}
+	made := createdAs{id: named, claimed: c.key.durableToken}
 	if l := c.lookup(ctx, named); l.found {
-		if s.proofAfterSend(l, a) == "" {
+		if c.proof(named, l) == "" {
 			c.addNotOurs(&s.diags, named, l, why, a)
-			return s.refused()
+			return s.failed()
 		}
 		made.uid = l.uid
-		made.claimed = c.key.durableToken && c.key.ownershipReceipt() != "" && l.receipt != c.key.ownershipReceipt()
 	}
 	s.diags.AddWarning(
 		fmt.Sprintf("The %s was created, and its workflow was slow to start", c.kind),

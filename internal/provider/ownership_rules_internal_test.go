@@ -1,0 +1,229 @@
+package provider
+
+import (
+	"context"
+	"net/http"
+	"strings"
+	"sync/atomic"
+	"testing"
+
+	"github.com/k0rdent/terraform-provider-k0rdent/internal/ownership"
+)
+
+// The table starts each command with a refresh and lets it finish. These are
+// the moments it can't show: something changes after the plan, no refresh
+// runs, or the run is stopped halfway.
+
+// ruleKind is a kind with what a configuration needs to take its object over.
+type ruleKind struct {
+	kind  string
+	proof ownership.Proof
+	// open is a change that an update of the object makes. Without one, the API
+	// can't change the kind.
+	open map[string]any
+	// writes is what the change sends.
+	writes string
+	// fixed are other values of the settings that no update can change.
+	fixed map[string]any
+	// moved are such settings that the platform shows, for one that no
+	// configuration here can have.
+	moved map[string]any
+}
+
+func ruleKinds() []ruleKind {
+	renamed := map[string]any{nameDisplayName: "renamed"}
+	return []ruleKind{
+		{
+			kind: ownership.InstanceGroup, proof: ownership.UIDProof, writes: "scale",
+			open: map[string]any{nameNodePool: map[string]any{"gpu-workers": map[string]any{"size": 2}}},
+			fixed: map[string]any{
+				nameClusterType: ownedRegionPath + "/compute/cluster-types/another",
+				nameSSHAccess:   []any{map[string]any{"username": "root", "ssh_public_keys": []any{otherUserKey}}},
+			},
+		},
+		{
+			kind: ownership.FileStore, proof: ownership.DerivedProof, open: map[string]any{"capacity_gib": 2048}, writes: updates,
+			fixed: map[string]any{"share_type": "another"},
+		},
+		{
+			kind: ownership.Webhook, proof: ownership.UIDProof,
+			open: map[string]any{"secret_wo_version": 2}, writes: "rotate",
+		},
+		{
+			kind: ownership.Project, proof: ownership.DerivedProof, open: renamed, writes: updates,
+			moved: map[string]any{nameRegion: "us-other-1"},
+		},
+		{
+			kind: ownership.VPCPeering, proof: ownership.TokenProof,
+			fixed: map[string]any{
+				nameRemoteVPC: ownedRegionPath + "/projects/other/networking/vpcs/another", nameDisplayName: "renamed",
+				nameDescription: "another", "tags": map[string]any{"team": "another"},
+			},
+		},
+	}
+}
+
+const (
+	updates      = "update"
+	otherUserKey = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+)
+
+func eachRuleKind(t *testing.T, run func(t *testing.T, k ruleKind)) {
+	t.Helper()
+	for _, k := range ruleKinds() {
+		t.Run(k.kind, func(t *testing.T) {
+			t.Parallel()
+			run(t, k)
+		})
+	}
+}
+
+// takeAway deletes the live object the way somebody else would.
+func (w *ownedWorld) takeAway() {
+	w.t.Helper()
+	at := w.path()
+	if w.cell.Kind.Name == ownership.Webhook {
+		at = w.kind.collection + "/" + w.liveUID()
+	}
+	w.p.must(http.MethodDelete, at, nil)
+	if w.cell.Kind.Name != ownership.Webhook {
+		w.p.await(at, "")
+	}
+}
+
+// putAnother makes another object like the last one the provider created.
+func (w *ownedWorld) putAnother() {
+	w.t.Helper()
+	w.p.must(http.MethodPost, w.p.posted.path, w.p.posted.body)
+	if w.cell.Kind.Settles {
+		w.p.await(w.path(), settledState)
+	}
+}
+
+// sendsNothing checks that a command left the live object alone.
+func (w *ownedWorld) sendsNothing(uid string) {
+	w.t.Helper()
+	if got := w.sent(); got != "" {
+		w.t.Errorf("sent %q for an object that isn't this row's", got)
+	}
+	w.keeps(uid)
+}
+
+// Rule 2: a row belongs to one UID, and every write and delete checks it.
+func TestOwnershipRule_ARowNeverWritesToAnotherObject(t *testing.T) {
+	t.Parallel()
+	replaced := func(w *ownedWorld) string {
+		w.takeAway()
+		w.putAnother()
+		return w.liveUID()
+	}
+	eachRuleKind(t, func(t *testing.T, k ruleKind) {
+		t.Run("destroy without a refresh", func(t *testing.T) {
+			t.Parallel()
+			w := start(t, k.kind, ownership.ReadyRow, ownership.Ready, ownership.NoProof)
+			w.skipRefresh = true
+			another := replaced(w)
+			done := w.core().destroy(t.Context(), w.row)
+			if done.row != nil {
+				t.Errorf("the row for an object that's gone is still there: %q %q", done.planErrs, done.applyErrs)
+			}
+			w.sendsNothing(another)
+		})
+		if k.open == nil {
+			return
+		}
+		t.Run("change after the plan", func(t *testing.T) {
+			t.Parallel()
+			w := start(t, k.kind, ownership.ReadyRow, ownership.Ready, ownership.NoProof)
+			w.set(k.open)
+			another := ""
+			w.between = func() { another = replaced(w) }
+			if done := w.apply(); len(done.planErrs) > 0 || len(done.applyErrs) == 0 {
+				t.Errorf("want an error of the apply, got %q %q", done.planErrs, done.applyErrs)
+			}
+			w.sendsNothing(another)
+		})
+	})
+}
+
+// Rule 3: an object that nobody showed to be ours gets no write, also when it
+// comes after a plan that found the name free.
+func TestOwnershipRule_ACreateLeavesALaterObjectAlone(t *testing.T) {
+	t.Parallel()
+	eachRuleKind(t, func(t *testing.T, k ruleKind) {
+		w := start(t, k.kind, ownership.NoRow, ownership.Ready, ownership.NoProof)
+		w.takeAway()
+		w.between = w.putAnother
+		done := w.apply()
+		if len(done.planErrs) > 0 || len(done.applyErrs) == 0 || done.row != nil {
+			t.Errorf("want an error of the apply and no row, got %q %q %+v", done.planErrs, done.applyErrs, done.row)
+		}
+		uid := w.liveUID()
+		containsAll(t, "the error", strings.Join(done.applyErrs, "\n"), adoptLine(uid))
+		w.sendsNothing(uid)
+	})
+}
+
+// openTakeover is an apply with an empty state over an object of an earlier
+// run, with a change that hasn't reached it.
+func (k ruleKind) openTakeover(t *testing.T) *ownedWorld {
+	t.Helper()
+	w := start(t, k.kind, ownership.NoRow, ownership.Ready, k.proof)
+	w.set(k.open)
+	return w
+}
+
+// stopBefore runs the takeover and stops it before one of its requests after
+// the plan. The first is 1, and 0 stops none. It returns how many there were,
+// and which of them was the last to read the object. What a create reads after
+// that is only for its warnings.
+func (w *ownedWorld) stopBefore(request int32) (done coreRun, requests, last int32) {
+	w.t.Helper()
+	ctx, stop := context.WithCancel(w.t.Context())
+	defer stop()
+	var count, object atomic.Int32
+	w.between = func() {
+		w.p.gate = func(path string) {
+			n := count.Add(1)
+			if path == w.readPath() {
+				object.Store(n)
+			}
+			if n == request {
+				stop()
+				w.p.refuseReadsOf("/") // An answer could still win over the stop.
+			}
+		}
+	}
+	done = w.core().apply(ctx, nil)
+	w.between, w.p.gate = nil, nil
+	w.p.allowReads()
+	return done, count.Load(), object.Load()
+}
+
+// Rule 4: a takeover saves a row only when it's finished. Whatever stops it,
+// the next plain apply takes the same object over and sends what's still open.
+func TestOwnershipRule_AnAdoptOnlyProviderSendsNothing(t *testing.T) {
+	t.Parallel()
+	refuses := func(t *testing.T, w *ownedWorld, done coreRun, row *coreRow, says string) {
+		t.Helper()
+		if len(done.planErrs) != 1 || done.row != row {
+			t.Errorf("want one error of the plan and the row from before, got %q and %+v", done.planErrs, done.row)
+		}
+		containsAll(t, "the refusal", strings.Join(done.planErrs, "\n"), says)
+		w.sendsNothing(w.uid)
+	}
+	eachRuleKind(t, func(t *testing.T, k ruleKind) {
+		t.Run("create", func(t *testing.T) {
+			t.Parallel()
+			w := start(t, k.kind, ownership.NoRow, ownership.Absent, ownership.NoProof)
+			w.adoptOnly = true
+			refuses(t, w, w.core().apply(t.Context(), nil), nil, "Adopt-only cannot create or replace a resource")
+		})
+		t.Run("delete", func(t *testing.T) {
+			t.Parallel()
+			w := start(t, k.kind, ownership.ReadyRow, ownership.Ready, ownership.NoProof)
+			w.adoptOnly, w.skipRefresh = true, true
+			refuses(t, w, w.core().destroy(t.Context(), w.row), w.row, "Adopt-only cannot delete a resource")
+		})
+	})
+}

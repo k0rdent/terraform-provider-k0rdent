@@ -129,7 +129,7 @@ func TestAccReplacement_ClusterReplacementNeedsThePermission(t *testing.T) {
 	})
 }
 
-// With the id left to the platform it is computed, and Terraform marks it
+// With the id left to the create token it is computed, and Terraform marks it
 // unknown on any update before the plan modifiers put the prior value back.
 // The id's RequiresReplace sees that unknown first, so a guard that trusted it
 // would refuse every in-place change to such a network. A cluster and an
@@ -139,6 +139,7 @@ func TestAccReplacement_NetworkWithAGeneratedIDChangesInPlace(t *testing.T) {
 	config := func(displayName string) string {
 		return fmt.Sprintf(`
 resource %q "test" {
+  create_token = "acc-replacement-in-place"
   display_name = %q
   evpn = {
     service_type = "l3vpn"

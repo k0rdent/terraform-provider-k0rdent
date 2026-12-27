@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"maps"
 	"net/http"
+	"path"
 	"runtime"
 	"strings"
 	"testing"
@@ -88,8 +89,27 @@ func (k tagDriftKind) changeOutside(t *testing.T, tags map[string]string) {
 	}
 }
 
-// Replacing an object's tags drops the provider's own. The plan has to show
-// every other change, and the steps in the refusal have to end in a repair.
+// repaired checks that an apply undid an outside change on the row's object. Only
+// a cluster gets its create token back. The other kinds write it when they
+// create the object.
+func (k tagDriftKind) repaired(t *testing.T, uid, configured string, changed map[string]string) {
+	t.Helper()
+	want := map[string]string{"team": "ml"}
+	token := changed[createTokenKey]
+	if k.typ == clusterType && configured != "" {
+		token = configured
+	}
+	if token != "" {
+		want[createTokenKey] = token
+	}
+	if got := fakeTags(t, k.path); !maps.Equal(got, want) || fakeUID(t, k.path) != uid {
+		t.Errorf("the repair left tags %v on uid %s, want %v on %s", got, fakeUID(t, k.path), want, uid)
+	}
+}
+
+// Replacing an object's tags drops the provider's own. The row still has the
+// object's UID, so the plan shows every change and the apply undoes them. Another
+// object with the same tags under that name doesn't get a write.
 func TestAccTagDrift_ShowsOtherChanges(t *testing.T) {
 	t.Parallel()
 	fakeOnly(t, countsServed)
@@ -97,119 +117,83 @@ func TestAccTagDrift_ShowsOtherChanges(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 			eachTagDriftKind(t, "acc-drift-"+name[:3], token, func(t *testing.T, c *cliRun, k tagDriftKind) {
-				uid := fakeUID(t, k.path)
-				k.changeOutside(t, map[string]string{"team": "ui"})
+				uid, outside := fakeUID(t, k.path), map[string]string{"team": "ui"}
+				k.changeOutside(t, outside)
 				unchanged := clusterWrites(t, k.path)
-
 				out, code := c.runCode("plan", "-detailed-exitcode")
 				if code != 2 {
 					t.Fatalf("the plan exited %d and hid the change:\n%s", code, out)
 				}
-				mustSay(t, "the plan", out, k.shown, `"ui" -> "ml"`, "An update in place is refused", "Another deployment may own the object")
-				importStep := "terraform import <address> " + scopedImport(k.id)
-				for _, verb := range []string{"apply", "destroy"} {
-					out, ok := c.run(verb, "-auto-approve")
-					if ok {
-						t.Fatalf("%s wrote to an object with no ownership tags:\n%s", verb, out)
-					}
-					mustSay(t, verb, out, "may have replaced the object's tags", "terraform state rm <address>", importStep)
-					unchanged(verb)
-				}
+				mustSay(t, "the plan", out, k.shown, `"ui" -> "ml"`)
+				unchanged("the plan")
 
-				c.must("state", "rm", k.address())
-				c.must("import", k.address(), scopedImport(k.id))
 				c.must("apply", "-auto-approve")
-				if out, code := c.runCode("plan", "-detailed-exitcode"); code != 0 {
-					t.Errorf("the repaired object still plans a change, exit %d:\n%s", code, out)
-				}
-				if tags := fakeTags(t, k.path); tags["team"] != "ml" || fakeUID(t, k.path) != uid {
-					t.Errorf("the apply after the import didn't repair the same object: %v", tags)
-				}
-				c.must("destroy", "-auto-approve")
-				if status, _, err := readFake(k.path); err != nil || status != http.StatusNotFound {
-					t.Errorf("the destroy left the object: %d %v", status, err)
-				}
+				c.step("plan after the repair", 0, "No changes", "plan", "-detailed-exitcode")
+				k.repaired(t, uid, token, outside)
+				c.deletesOnce(k.path)
+
+				c.must("apply", "-auto-approve")
+				c.leavesRemade(k.typ, k.path, outside)
 			})
 		})
 	}
 }
 
-// Each way the ownership tags can stop matching still stops every write.
+// Whatever happens to the ownership tags, the row's object is the one with its
+// UID, and only that one gets a write.
 func TestAccTagDrift_SendsNoWriteWithoutProof(t *testing.T) {
 	t.Parallel()
 	fakeOnly(t, countsServed)
 	const durable = "acc-proof-token"
 	for _, tc := range []struct {
 		name string
-		// token is the configured create_token, or empty for a generated one.
+		// token is the configured create_token, or empty for a random one.
 		token string
 		edit  func(tags map[string]string)
-		// shown is whether the plan can show the other change. An object that
-		// still has a token may be another deployment's.
-		shown bool
-		// dropped is whether a destroy drops the row and leaves the object.
-		dropped bool
+		// matches is whether the edit leaves the configured token, which is
+		// proof enough to take another object over. No receipt is written, so
+		// rc-gone changes no ownership tag and drifts in its other field only.
+		matches bool
 	}{
-		{name: "tk-gone", token: durable, edit: func(tags map[string]string) { delete(tags, createTokenKey) }, shown: true},
+		{name: "tk-gone", token: durable, edit: func(tags map[string]string) { delete(tags, createTokenKey) }},
 		{name: "tk-other", token: durable, edit: func(tags map[string]string) { tags[createTokenKey] = "another" }},
 		{name: "gen-other", edit: func(tags map[string]string) { tags[createTokenKey] = "another" }},
-		{name: "rc-gone", token: durable, edit: func(tags map[string]string) { delete(tags, receiptTag) }},
-		{name: "rc-other", token: durable, edit: func(tags map[string]string) { tags[receiptTag] = "another" }, dropped: true},
+		{name: "rc-gone", token: durable, edit: func(tags map[string]string) { delete(tags, receiptTag) }, matches: true},
+		{name: "rc-other", token: durable, edit: func(tags map[string]string) { tags[receiptTag] = "another" }, matches: true},
 		{name: "both-other", token: durable, edit: func(tags map[string]string) {
 			tags[createTokenKey], tags[receiptTag] = "another", "another"
-		}, dropped: true},
+		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			eachTagDriftKind(t, "acc-"+tc.name, tc.token, func(t *testing.T, c *cliRun, k tagDriftKind) {
 				original := fakeTags(t, k.path)
-				if original[createTokenKey] == "" || (original[receiptTag] == "") != (tc.token == "") {
+				token := original[createTokenKey]
+				if token == "" || tc.token != "" && token != tc.token || original[receiptTag] != "" {
 					t.Fatalf("the create left other ownership tags: %v", original)
 				}
-				tags := maps.Clone(original)
+				uid, tags := fakeUID(t, k.path), maps.Clone(original)
 				tc.edit(tags)
 				k.changeOutside(t, tags)
-				unchanged := clusterWrites(t, k.path)
+				c.step("plan the repair", 2, k.shown, "plan", "-detailed-exitcode")
+				c.must("apply", "-auto-approve")
+				c.step("plan after the repair", 0, "No changes", "plan", "-detailed-exitcode")
+				k.repaired(t, uid, tc.token, tags)
 
-				out, code := c.runCode("plan", "-detailed-exitcode")
-				if tc.shown {
-					if code != 2 {
-						t.Errorf("the plan exited %d and hid the change:\n%s", code, out)
-					}
-					mustSay(t, "the plan", out, k.shown)
-				} else {
-					if code != 0 {
-						t.Errorf("the plan proposes to undo what may be another deployment's change, exit %d:\n%s", code, out)
-					}
-					mustSay(t, "the plan", out, "doesn't show other changes", "Another deployment may own the object", "terraform state show <address>")
+				k.changeOutside(t, tags)
+				c.deletesOnce(k.path, "-refresh=false")
+				if !tc.matches {
+					c.must("apply", "-auto-approve")
+					c.leavesRemade(k.typ, k.path, tags)
 				}
-				// With nothing planned the apply sends nothing and passes.
-				if out, ok := c.run("apply", "-auto-approve"); ok == tc.shown {
-					t.Errorf("apply succeeded = %t:\n%s", ok, out)
-				}
-				unchanged("apply")
-				c.must("apply", "-refresh-only", "-auto-approve")
-				if out, ok := c.run("destroy", "-auto-approve"); ok != tc.dropped {
-					t.Errorf("destroy succeeded = %t:\n%s", ok, out)
-				}
-				unchanged("destroy")
-
-				// The recorded evidence survived, so the original tags are
-				// enough to destroy the object again.
-				if err := patchFake(k.path, string(mustJSON(t, map[string]any{"tags": original}))); err != nil {
-					t.Fatal(err)
-				}
-				if tc.dropped {
-					c.must("import", k.address(), scopedImport(k.id))
-				}
-				c.must("destroy", "-auto-approve")
 			})
 		})
 	}
 }
 
-// `state rm` also drops the row of the object that replaced a deposed one, so
-// the message gives other steps for that. Both have to end in a clean destroy.
+// A create_before_destroy replacement deletes its old object by the UID, though
+// that one lost its ownership tags. If another object has the old name by then,
+// the delete leaves it alone.
 func TestAccTagDrift_DeposedObject(t *testing.T) {
 	t.Parallel()
 	fakeOnly(t, countsServed)
@@ -225,45 +209,32 @@ func TestAccTagDrift_DeposedObject(t *testing.T) {
 				}
 				c.write(inLast(config, lifecycle))
 				c.must("apply", "-auto-approve")
-				k.changeOutside(t, map[string]string{"team": "ui"})
-				unchanged := clusterWrites(t, k.path)
+				tags := map[string]string{"team": "ui"}
+				k.changeOutside(t, tags)
 				c.write(inLast(strings.Replace(config, k.id, next, 1), lifecycle))
-				out, ok := c.run("apply", "-auto-approve")
-				if ok {
-					t.Fatalf("the replacement deleted an object with no ownership tags:\n%s", out)
-				}
-				mustSay(t, "the refusal", out, "calls the object deposed", "delete it outside Terraform and apply again",
-					"import the replacement by its own ID")
-				unchanged("the refused delete")
-
 				if owned {
-					c.must("state", "rm", k.address())
-					c.must("import", k.address(), scopedImport(next))
+					remadeOutside(t, k.typ, k.path, tags)
+					create := http.MethodPost + " " + path.Dir(k.path)
+					c.leavesAfter([]string{create}, k.path, 0, "sent nothing to it", "apply", "-auto-approve", "-refresh=false")
 				} else {
-					removeInterruptedReplacementFromFake(t, k.path)
+					deletes := countRequests(t, http.MethodDelete, k.path)
+					c.step("replace the object", 0, "1 added, 0 changed, 1 destroyed", "apply", "-auto-approve")
+					deletes(1)
+					awaitFakeGone(t, k.path)
 				}
-				c.must("apply", "-auto-approve")
-				if out, code := c.runCode("plan", "-detailed-exitcode"); code != 0 {
-					t.Errorf("the replacement still plans a change, exit %d:\n%s", code, out)
-				}
-				c.must("destroy", "-auto-approve")
+				c.step("plan after the replacement", 0, "No changes", "plan", "-detailed-exitcode")
 				nextPath := strings.TrimSuffix(k.path, k.id) + next
-				if status, _, err := readFake(nextPath); err != nil || status != http.StatusNotFound {
-					t.Errorf("the destroy left the replacement: %d %v", status, err)
+				if got := c.heldUID(k.address()); got != fakeUID(t, nextPath) {
+					t.Errorf("state holds uid %q, not the replacement's", got)
 				}
-				if owned {
-					if status, _, err := readFake(k.path); err != nil || status != http.StatusOK {
-						t.Errorf("the object owned elsewhere is gone: %d %v", status, err)
-					}
-					removeInterruptedReplacementFromFake(t, k.path)
-				}
+				c.deletesOnce(nextPath)
 			})
 		})
 	}
 }
 
-// An adopt-only cluster is refused after the import too, so the message says to
-// remove the setting first.
+// With `adopt_only` the UID of the row is enough, so a cluster that lost its
+// tags is kept as it is. The next ordinary plan shows the lost tags.
 func TestAccTagDrift_AdoptOnly(t *testing.T) {
 	t.Parallel()
 	fakeOnly(t, countsServed)
@@ -273,15 +244,15 @@ func TestAccTagDrift_AdoptOnly(t *testing.T) {
 	c.write(formatHCL(config))
 	c.must("apply", "-auto-approve")
 	k.changeOutside(t, map[string]string{"team": "ui"})
-	c.write(inLast(config, "  adopt_only = true\n  on_create_timeout = \"keep\"\n"))
-	out, ok := c.run("plan")
-	if ok {
-		t.Fatalf("adopt_only accepted a cluster with no create token:\n%s", out)
+	uid, tags := fakeUID(t, k.path), fakeTags(t, k.path)
+	c.write(inLast(config, "  adopt_only = true\n"))
+	c.must("apply", "-auto-approve")
+	if got := c.cliInstance(k.address()).Attributes.UID; got != uid || !maps.Equal(fakeTags(t, k.path), tags) {
+		t.Errorf("the adopt-only apply left UID %q in the row and the tags %v, want %q and %v", got, fakeTags(t, k.path), uid, tags)
 	}
-	mustSay(t, "the plan", out, "sets `adopt_only = true`, remove it before the import")
 	c.write(formatHCL(config))
-	c.must("state", "rm", k.address())
-	c.must("import", k.address(), scopedImport(k.id))
+	mustSay(t, "the plan", c.must("plan"), "0 to add, 1 to change, 0 to destroy")
 	c.must("apply", "-auto-approve")
 	c.must("destroy", "-auto-approve")
+	awaitFakeGone(t, k.path)
 }

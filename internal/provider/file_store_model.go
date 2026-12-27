@@ -14,10 +14,12 @@ type fileStoreModel struct {
 	UID         types.String `tfsdk:"uid"`
 	settlement  createSettlement
 	undelivered bool
+	stopped     bool
 	ID          types.String `tfsdk:"id"`
 	Region      types.String `tfsdk:"region"`
 	Project     types.String `tfsdk:"project"`
 	CreateToken types.String `tfsdk:"create_token"`
+
 	ShareType   types.String `tfsdk:"share_type"`
 	CapacityGiB types.Int64  `tfsdk:"capacity_gib"`
 	DisplayName types.String `tfsdk:"display_name"`

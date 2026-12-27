@@ -4,23 +4,19 @@ import (
 	"context"
 	"net/http"
 	"net/http/httptest"
-	"strconv"
 	"strings"
-	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/hashicorp/terraform-plugin-framework-timeouts/resource/timeouts"
 	"github.com/hashicorp/terraform-plugin-framework/attr"
-	"github.com/hashicorp/terraform-plugin-framework/diag"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/tfsdk"
 	"github.com/hashicorp/terraform-plugin-framework/types"
 	"github.com/hashicorp/terraform-plugin-go/tfprotov6"
 	"github.com/hashicorp/terraform-plugin-go/tftypes"
 
-	"github.com/k0rdent/terraform-provider-k0rdent/internal/createrun"
 	sdk "github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent/sdk/recovery"
 )
 
@@ -101,7 +97,7 @@ func TestFailedDerivedNetworkCanRecreateAfterDelete(t *testing.T) {
 }
 
 func TestRejectedDerivedNetworkCanRecreate(t *testing.T) {
-	t.Setenv("TF_DATA_DIR", t.TempDir())
+	t.Parallel()
 	const token = "reuse-token-after-rejected-network-create"
 	id := sdk.DeriveCreateID("elsewhere", "test", networkResourceSuffix, token)
 	kind := pendingKinds()["network"]
@@ -121,22 +117,7 @@ func TestRejectedDerivedNetworkCanRecreate(t *testing.T) {
 		handler.ServeHTTP(w, r)
 	}))
 	t.Cleanup(server.Close)
-	openRun := sync.OnceValues(func() (*createrun.Run, error) {
-		store, err := createrun.Open()
-		if store != nil {
-			t.Cleanup(func() {
-				if closeErr := store.Close(); closeErr != nil {
-					t.Error(closeErr)
-				}
-			})
-		}
-		return store, err
-	})
-	provider := &aiProvider{
-		version: "test", lookupEnv: envMap(saEnv(nil)),
-		derivedIDs: derivedCreateIDs{run: openRun},
-	}
-	run := newProtocolRunWithProvider(t, server.URL, networkResourceSuffix, config, nil, provider)
+	run := newProtocolRun(t, server.URL, networkResourceSuffix, config, nil)
 	null := tftypes.NewValue(run.obj, nil)
 	first := run.apply(t.Context(), null, run.plan(null, nil))
 	if errs := diagnosticErrors(first.diags); len(errs) == 0 || !first.state.IsNull() || posts.Load() != 1 {
@@ -178,7 +159,7 @@ func TestNetworkClaimWithInvalidUpdateTimeoutHasNoRetryAdvice(t *testing.T) {
 		createdAs{id: id, uid: heldDeleteUID, claimed: true}, createKey{id: id, token: token, durableToken: true}, plan)
 	printed := diagText(diags)
 	if !diags.HasError() || !strings.Contains(printed, "Timeout Cannot Be Parsed") ||
-		strings.Contains(printed, "Apply again with the same create token.") {
+		strings.Contains(printed, "Apply again with the same create token") {
 		t.Fatalf("wanted the timeout error without retry advice, got:\n%s", printed)
 	}
 }
@@ -263,6 +244,10 @@ func checkNetworkCreateRefusesWithoutIdentity(t *testing.T, receipt string) {
 				t.Errorf("write: %v", err)
 			}
 		case http.MethodGet:
+			if posts == 0 {
+				writeTestError(t, w, http.StatusNotFound, "network not found")
+				return
+			}
 			reads++
 			if _, err := w.Write([]byte(`{"id":"n1","uid":"00000000-0000-4000-8000-000000000001","type":"evpn","state":"active","evpn":{"type":"l3vpn"}}`)); err != nil {
 				t.Errorf("write: %v", err)
@@ -285,37 +270,9 @@ func checkNetworkCreateRefusesWithoutIdentity(t *testing.T, receipt string) {
 	}
 	resp := resource.CreateResponse{State: tfsdk.State{Schema: schema.Schema}}
 	r.Create(t.Context(), req, &resp)
-	assertRefusedWithImport(t, resp.Diagnostics, "terraform import <address> test/elsewhere/n1")
+	assertRefusedWithAdopt(t, resp.Diagnostics, "00000000-0000-4000-8000-000000000001")
 	if !resp.State.Raw.IsNull() || posts != 1 || reads != 1 {
 		t.Fatalf("create left state %v after %d writes and %d reads", resp.State.Raw, posts, reads)
-	}
-}
-
-func TestScopedCreateKeyRefusesSecondDerivedID(t *testing.T) {
-	t.Parallel()
-	meta := &Meta{derivedIDs: &derivedCreateIDs{}}
-	r := withMeta(&networkResource{}, meta)
-	raw, schema := testValue(t, r, map[string]tftypes.Value{createTokenAttribute: str("shared-token")})
-	config := tfsdk.Config{Raw: raw, Schema: schema.Schema}
-	target := clusterTarget{region: "region", project: "project"}
-	var ds diag.Diagnostics
-	first, ok := scopedCreateKey(t.Context(), config, types.StringUnknown(), scopedCreateTarget{meta: meta, target: target, resourceType: networkResourceSuffix, tagged: true}, &ds)
-	if !ok || !first.derived || ds.HasError() {
-		t.Fatalf("first create key = %+v, diagnostics = %v", first, ds)
-	}
-	second, ok := scopedCreateKey(t.Context(), config, types.StringValue(first.id), scopedCreateTarget{meta: meta, target: target, resourceType: networkResourceSuffix, tagged: true}, &ds)
-	if ok || second.id != "" || !ds.HasError() {
-		t.Fatalf("duplicate create key = %+v, diagnostics = %v", second, ds)
-	}
-	diagnostic := diagText(ds)
-	for _, want := range []string{
-		"Duplicate create token for " + ResourceName(networkResourceSuffix),
-		"Another instance in this configuration derives the same ID, " + strconv.Quote(first.id) + ", from the same `create_token`",
-		"Make `create_token` unique per instance", "`each.key`", "`count.index`",
-	} {
-		if !strings.Contains(diagnostic, want) {
-			t.Errorf("duplicate create diagnostic does not contain %q:\n%s", want, diagnostic)
-		}
 	}
 }
 
@@ -332,7 +289,7 @@ func TestDebugProviderReconfiguresBeforeReplanningADerivedCreate(t *testing.T) {
 	run := newProtocolRunWithProvider(t, endpoint, networkResourceSuffix, config, nil, New("debug")())
 	null := tftypes.NewValue(run.obj, nil)
 	first := run.plan(null, nil)
-	if _, errs := run.tryPlan(null, nil); !strings.Contains(strings.Join(errs, "\n"), "Duplicate create token") {
+	if _, errs := run.tryPlanBeside(null, nil); !strings.Contains(strings.Join(errs, "\n"), "Duplicate create token") {
 		t.Fatalf("planning two addresses in one configuration gave %v, want a duplicate token refusal", errs)
 	}
 
@@ -350,20 +307,5 @@ func TestDebugProviderReconfiguresBeforeReplanningADerivedCreate(t *testing.T) {
 	second := run.plan(null, nil)
 	if !second.state.Equal(first.state) {
 		t.Errorf("replan changed the proposed state from %v to %v", first.state, second.state)
-	}
-}
-
-func TestDerivedCreateConfirmationFailureWarnsAfterSavingState(t *testing.T) {
-	t.Parallel()
-	meta := &Meta{derivedIDs: &derivedCreateIDs{}}
-	var ds diag.Diagnostics
-	pending, ok := reserveCreatingDerivedID(meta, networkResourceSuffix, "tf-test", &ds)
-	if !ok {
-		t.Fatalf("could not reserve the create: %v", ds)
-	}
-	pending.release(&ds)
-	pending.confirm("saved-uid", &ds)
-	if ds.HasError() || len(ds.Warnings()) != 1 || ds.Warnings()[0].Summary() != "Could not record the derived create" {
-		t.Errorf("confirming the saved object after the reservation was lost returned %v, want a warning", ds)
 	}
 }

@@ -17,21 +17,18 @@ func TestRecoveryNetworkEcho(t *testing.T) {
 	if f.state.IsNull() || len(diagnosticErrors(f.diags)) != 0 {
 		t.Fatal(f.diags)
 	}
-	old := p.body["tags"]
-	p.answer = func(req *http.Request, b map[string]any) {
-		if req.Method == "DELETE" {
-			p.reap()
-		}
+	p.setField("displayName", "before the takeover")
+	r.config = withValues(t, r.config, map[string]tftypes.Value{nameDisplayName: str("wanted")})
+	p.setAnswer(func(req *http.Request, b map[string]any) {
 		if req.Method == "PATCH" {
-			p.body["tags"] = old
 			b["uid"] = otherDeleteUID
 		}
-	}
+	})
 	g := r.apply(t.Context(), null, r.plan(null, nil))
-	if !g.state.IsNull() || len(diagnosticErrors(g.diags)) == 0 {
-		t.Error("recorded a PATCH echo")
+	if !g.state.IsNull() || len(diagnosticErrors(g.diags)) == 0 || p.sent("PATCH", "") != 1 {
+		t.Errorf("recorded a PATCH echo after %d changes", p.sent("PATCH", ""))
 	}
-	checkReplacementCleanup(t, p, r, f, g)
+	checkNothingDeleted(t, p)
 }
 
 func TestRecoverySG(t *testing.T) {
@@ -54,28 +51,27 @@ func checkRecoverySG(t *testing.T, mode string) {
 	if f.state.IsNull() || len(diagnosticErrors(f.diags)) != 0 {
 		t.Fatal(f.diags)
 	}
-	old := p.body["tags"]
-	p.answer = func(req *http.Request, b map[string]any) {
-		if req.Method == "DELETE" {
-			p.reap()
-		}
+	if mode == "echo" {
+		p.setField("displayName", "before the takeover")
+		r.config = withValues(t, r.config, map[string]tftypes.Value{nameDisplayName: str("wanted")})
+	}
+	p.setAnswer(func(req *http.Request, b map[string]any) {
 		if mode == "echo" && req.Method == "PATCH" {
-			p.body["tags"] = old
 			b["uid"] = otherDeleteUID
 		}
-	}
+	})
 	pl := r.plan(null, nil)
 	timeout.enabled = true
 	g := r.apply(t.Context(), null, pl)
 	timeout.enabled = false
 	if mode == "named504" {
-		if g.state.IsNull() || len(diagnosticErrors(g.diags)) != 0 || p.sent("PATCH", "") != 1 {
-			t.Errorf("expected one transfer: %s", protoDiagText(g.diags))
+		if g.state.IsNull() || len(diagnosticErrors(g.diags)) != 0 || p.sent("PATCH", "") != 0 {
+			t.Errorf("want the group in state and no change sent: %s", protoDiagText(g.diags))
 		}
 	} else if !g.state.IsNull() || len(diagnosticErrors(g.diags)) == 0 {
 		t.Error("recorded an unverified claim")
 	}
-	checkReplacementCleanup(t, p, r, f, g)
+	checkNothingDeleted(t, p)
 }
 
 type groupTimeout struct {
@@ -109,12 +105,9 @@ func (g *groupTimeout) serve(w http.ResponseWriter, req *http.Request) {
 	g.platform.handler().ServeHTTP(w, req)
 }
 
-func checkReplacementCleanup(t *testing.T, p *slowPlatform, r *protocolRun, f, g applied) {
+func checkNothingDeleted(t *testing.T, p *slowPlatform) {
 	t.Helper()
-	if !g.state.IsNull() && len(diagnosticErrors(g.diags)) == 0 {
-		r.destroy(f.state, f.private)
-	}
-	if p.sent("DELETE", "") != 0 {
-		t.Error("cleanup deleted the replacement")
+	if n := p.sent("DELETE", ""); n != 0 {
+		t.Errorf("sent %d deletes, want none", n)
 	}
 }

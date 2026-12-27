@@ -24,38 +24,39 @@ type clusterModel struct {
 	OnFailed        types.String `tfsdk:"on_failed"`
 	OnCreateTimeout types.String `tfsdk:"on_create_timeout"`
 
-	ID                  types.String   `tfsdk:"id"`
-	UID                 types.String   `tfsdk:"uid"`
-	CreateReceiptDigest types.String   `tfsdk:"create_receipt_digest"`
-	CreateTokenDigest   types.String   `tfsdk:"create_token_digest"`
-	Region              types.String   `tfsdk:"region"`
-	Project             types.String   `tfsdk:"project"`
-	ClusterType         types.String   `tfsdk:"cluster_type"`
-	ClusterTypeResolved types.String   `tfsdk:"cluster_type_resolved"`
-	KubernetesVersion   types.String   `tfsdk:"kubernetes_version"`
-	DisplayName         types.String   `tfsdk:"display_name"`
-	Description         types.String   `tfsdk:"description"`
-	Tags                types.Map      `tfsdk:"tags"`
-	TagsAll             types.Map      `tfsdk:"tags_all"`
-	NodePool            types.Map      `tfsdk:"node_pool"`
-	NodeCount           types.Int64    `tfsdk:"node_count"`
-	State               types.String   `tfsdk:"state"`
-	SelfLink            types.String   `tfsdk:"self_link"`
-	APIEndpoint         types.String   `tfsdk:"api_endpoint"`
-	VPC                 types.String   `tfsdk:"vpc"`
-	SecurityGroups      types.List     `tfsdk:"security_groups"`
-	StorageCeilingGiB   types.Int64    `tfsdk:"storage_ceiling_gib"`
-	SSHAccess           types.Set      `tfsdk:"ssh_access"`
-	SSHPublicKeysWO     types.Map      `tfsdk:"ssh_public_keys_wo"`
-	CreateToken         types.String   `tfsdk:"create_token"`
-	AdoptOnly           types.Bool     `tfsdk:"adopt_only"`
-	Timeouts            timeouts.Value `tfsdk:"timeouts"`
-	AllowReplace        types.Bool     `tfsdk:"allow_replace"`
+	ID                types.String `tfsdk:"id"`
+	UID               types.String `tfsdk:"uid"`
+	CreateTokenDigest types.String `tfsdk:"create_token_digest"`
+
+	Region              types.String `tfsdk:"region"`
+	Project             types.String `tfsdk:"project"`
+	ClusterType         types.String `tfsdk:"cluster_type"`
+	ClusterTypeResolved types.String `tfsdk:"cluster_type_resolved"`
+	KubernetesVersion   types.String `tfsdk:"kubernetes_version"`
+	DisplayName         types.String `tfsdk:"display_name"`
+	Description         types.String `tfsdk:"description"`
+	Tags                types.Map    `tfsdk:"tags"`
+	TagsAll             types.Map    `tfsdk:"tags_all"`
+	NodePool            types.Map    `tfsdk:"node_pool"`
+	NodeCount           types.Int64  `tfsdk:"node_count"`
+	State               types.String `tfsdk:"state"`
+	SelfLink            types.String `tfsdk:"self_link"`
+	APIEndpoint         types.String `tfsdk:"api_endpoint"`
+	VPC                 types.String `tfsdk:"vpc"`
+	SecurityGroups      types.List   `tfsdk:"security_groups"`
+	StorageCeilingGiB   types.Int64  `tfsdk:"storage_ceiling_gib"`
+	SSHAccess           types.Set    `tfsdk:"ssh_access"`
+	SSHPublicKeysWO     types.Map    `tfsdk:"ssh_public_keys_wo"`
+	CreateToken         types.String `tfsdk:"create_token"`
+
+	AdoptOnly    types.Bool     `tfsdk:"adopt_only"`
+	Timeouts     timeouts.Value `tfsdk:"timeouts"`
+	AllowReplace types.Bool     `tfsdk:"allow_replace"`
 
 	ClusterCACertificate types.String `tfsdk:"cluster_ca_certificate"`
 
-	uid, createToken, ownershipReceipt string
-	failed                             failedRead
+	uid, createToken string
+	failed           failedRead
 }
 
 type failedRead struct {
@@ -73,6 +74,15 @@ type clusterNow struct {
 	// another is the uid of a different cluster now under this id.
 	another string
 }
+
+// endedFailed reports a failed cluster whose last operation failed or was
+// cancelled, and when.
+func (now clusterNow) endedFailed() bool {
+	ended := now.status == k0rdent.OperationStatusFailed || now.cancelled()
+	return now.state == k0rdent.ClusterStateFailed && ended && now.execution != "" && !now.completed.IsZero()
+}
+
+func (now clusterNow) cancelled() bool { return now.status == k0rdent.OperationStatusCancelled }
 
 func snapshotOfCluster(c cluster.Observation) clusterNow {
 	out := clusterNow{found: true, uid: uidOf(c.Uid), reason: reasonString(c.StateReason)}

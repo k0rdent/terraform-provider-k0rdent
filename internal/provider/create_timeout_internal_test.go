@@ -61,7 +61,7 @@ func TestACreateRunsUnderItsOperationTimeout(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var tags map[string]string
-			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			server := httptest.NewServer(absentUntilCreated(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				w.Header().Set("Content-Type", "application/json")
 				if r.Method == http.MethodPost {
 					var body struct {
@@ -76,7 +76,7 @@ func TestACreateRunsUnderItsOperationTimeout(t *testing.T) {
 					return
 				}
 				writeJSON(w, map[string]any{"id": "c1", "uid": identityHeld, "state": "active", "tags": tags})
-			}))
+			})))
 			t.Cleanup(server.Close)
 
 			seen := &deadlineRecorder{base: testTransport(t)}

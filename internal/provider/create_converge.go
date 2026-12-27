@@ -11,25 +11,16 @@ import (
 )
 
 func (c convergingCreate) run(ctx context.Context) (createOutcome, createdAs, diag.Diagnostics) {
-	outcome, made, diags := c.converge(ctx)
-	if outcome == createUnconfirmed {
-		// State keeps the ID with no UID, so no diagnostic may print it.
-		diags = hideUnprovenID(diags, made.id)
-	}
-	return outcome, made, diags
-}
-
-func (c convergingCreate) converge(ctx context.Context) (createOutcome, createdAs, diag.Diagnostics) {
 	ctx = k0rdent.WithRequestOperation(withPermit(ctx, createPermit(c)), c.operation)
 	ctx = awaitsCreateAnswer(ctx, c.operation)
 	s := &createSubmission{c: c}
-	if c.useSDK && c.key.durableToken {
-		return s.runWithSDK(ctx)
-	}
 	if c.lookupBeforeSend {
 		if end, ok := s.recoverExisting(ctx); ok {
 			return end.outcome, end.made, s.diags
 		}
+	}
+	if c.useSDK && c.key.durableToken {
+		return s.runWithSDK(ctx)
 	}
 	for {
 		if end, ok := s.answer(ctx, c.send(ctx)); ok {
@@ -38,37 +29,10 @@ func (c convergingCreate) converge(ctx context.Context) (createOutcome, createdA
 	}
 }
 
-func (s *createSubmission) recoverExisting(ctx context.Context) (createEnd, bool) {
-	c := s.c
-	id := c.key.id
-	l := c.lookup(ctx, id)
-	switch {
-	case l.failed():
-		s.diags.AddError(fmt.Sprintf("Could not check whether the %s already exists", c.kind),
-			redactDiagnosticText(fmt.Sprintf("Reading %q before create failed. Nothing was sent. %s", id, lookupErrorText(l))))
-		return s.refused()
-	case !l.found:
-		return createEnd{}, false
-	case c.proof(id, l) == "":
-		c.addNotOurs(&s.diags, id, l, "was stopped before sending it", createAnswer{})
-		return s.refused()
-	case refuseAdoptionWithoutUID(&s.diags, c.kind, l.uid):
-		return s.refused()
-	case c.waitDeleting != nil && l.state == stateDeleting:
-		if err := c.waitDeleting(ctx, id); err != nil {
-			addWaitError(&s.diags, fmt.Sprintf("The %s did not finish deleting before create", c.kind), err)
-			return s.refused()
-		}
-		return createEnd{}, false
-	default:
-		return createEnd{outcome: createDone, made: createdAs{id: id, uid: l.uid, claimed: true}}, true
-	}
-}
-
 func (k stateKind[B]) newCreate(operation string, key createKey, importID func(string) string) convergingCreate {
 	return convergingCreate{
 		operation: operation, key: key, importID: importID,
-		lookupBeforeSend: key.durableToken,
+		lookupBeforeSend: true,
 		kind:             k.name, resourceName: ResourceName(k.resource), what: apiCall("create the " + k.name),
 	}
 }

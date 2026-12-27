@@ -76,18 +76,42 @@ func (u *clusterUpdate) recordUnansweredGroups(ctx context.Context, before clust
 // addUnknownFailure refuses groups for a cluster whose failure this state
 // can't name, and says how to finish a group change without the provider.
 func (u *clusterUpdate) addUnknownFailure() {
-	request := k0rdent.Operations["updateCluster"].Route().Path(map[string]string{
-		"region": u.h.target.region, "project": u.h.target.project, "id": u.h.id,
-	})
 	u.resp.Diagnostics.AddError("The provider can't tell that a security group change is what failed", redactDiagnosticText(fmt.Sprintf(
 		"%q is `failed`, and this state records no failed `security_groups` change for it. That happens when the change was made "+
 			"outside Terraform, by an apply that was killed, before a provider upgrade, or before an import. The platform reports a failed "+
 			"cluster `active` after any group change, even if a create or an upgrade is what failed, so nothing was sent.\n\n"+
 			"If a group change is what failed, the cluster doesn't need to be replaced. Send the list again through the API: "+
-			"PATCH %s with the body {\"securityGroups\": [%s]}. Plan again once the "+
+			"%s. Plan again once the "+
 			"cluster is `active`.\n\nIf something else failed, take the `security_groups` change out of the configuration. "+
 			"The next plan says what can be done about that failure.",
-		u.h.id, request, quotedList(u.groupsToSend()))))
+		u.h.id, groupsRequest(u.h.target, u.h.id, u.groupsToSend()))))
+}
+
+func groupsRequest(target clusterTarget, id string, groups types.List) string {
+	path := k0rdent.Operations["updateCluster"].Route().Path(map[string]string{
+		"region": target.region, "project": target.project, "id": id,
+	})
+	return fmt.Sprintf("PATCH %s with the body {\"securityGroups\": [%s]}", path, quotedList(groups))
+}
+
+// unknownFailureAdvice goes before the advice to replace a failed cluster whose
+// failure this state can't name. It gives the list the platform holds, which is
+// the one that failed. A cluster that holds no groups gets the advice only when
+// its configuration sets `security_groups`.
+func unknownFailureAdvice(target clusterTarget, id string, configured bool, held types.List) string {
+	if !configured && len(held.Elements()) == 0 {
+		return ""
+	}
+	return fmt.Sprintf("If a `security_groups` change is what failed, the cluster doesn't need to be replaced. Send the list again "+
+		"through the API: %s. Plan again once the cluster is `active`. Don't send it if something else failed, because the "+
+		"platform reports a failed cluster `active` after any group change. ", groupsRequest(target, id, held))
+}
+
+func (u *clusterUpdate) unknownFailureAdvice() string {
+	if ownCreateFailure(u.record, u.confirmation, false) {
+		return ""
+	}
+	return unknownFailureAdvice(u.h.target, u.h.id, !u.plan.SecurityGroups.IsUnknown(), u.observed.SecurityGroups)
 }
 
 func quotedList(list types.List) string {

@@ -15,22 +15,6 @@ import (
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent/filestore"
 )
 
-func (r *fileStoreResource) provenDeletePath(ctx context.Context, private privateReadWriter, target clusterTarget, id string,
-	diags *diag.Diagnostics) (string, bool) {
-	path, err := deleteRequestPath(k0rdent.NewDeleteFileStoreRequest(deleteRequestOrigin(r.meta.Endpoint), target.region, target.project, id,
-		&k0rdent.DeleteFileStoreParams{}))
-	if err != nil {
-		addAPIError(diags, "delete the file store", nil, nil, err)
-		return "", false
-	}
-	read := readNamed(fileStoreKind, r.reader(target, id), func(fs filestore.FileStore) (string, string) { return fs.Id, uidOf(fs.Uid) })
-	create := newUnprovenCreateID(ctx, private, fileStoreKind, fileStoreResourceSuffix, id)
-	if !provenForDelete(ctx, private, create, read, diags) {
-		return "", false
-	}
-	return path, true
-}
-
 func (r *fileStoreResource) Delete(ctx context.Context, req resource.DeleteRequest, resp *resource.DeleteResponse) {
 	defer syncIdentity(ctx, r.meta, resp.Identity, &resp.Diagnostics, &resp.State)
 	defer recordOptIn(ctx, req.State, &resp.State, &resp.Diagnostics)
@@ -40,24 +24,22 @@ func (r *fileStoreResource) Delete(ctx context.Context, req resource.DeleteReque
 		return
 	}
 	defer cancel()
+	if r.names().stops(ctx, req, &resp.Diagnostics) {
+		return
+	}
 	id := state.ID.ValueString()
 	resp.Diagnostics.Append(restoreUID(ctx, state.UID.ValueString(), req.Private)...)
-	path, proven := r.provenDeletePath(ctx, req.Private, target, id, &resp.Diagnostics)
-	if !proven {
+	path, err := deleteRequestPath(k0rdent.NewDeleteFileStoreRequest(deleteRequestOrigin(r.meta.Endpoint), target.region, target.project, id,
+		&k0rdent.DeleteFileStoreParams{}))
+	if err != nil {
+		addAPIError(&resp.Diagnostics, "delete the file store", nil, nil, err)
 		return
 	}
 	ctx = watchDeleteAnswers(ctx, path)
 	identity := deleteIdentity{id: id, uid: heldUID(ctx, req.Private)}
-	if r.names().stops(ctx, req, &resp.Diagnostics) {
-		return
-	}
 	done, ours := r.meta.startDelete(ctx, fileStoreStates.name, identity, req, resp)
 	defer done()
 	if !ours {
-		return
-	}
-	guard, ok := checkDerivedDelete(ctx, r.meta, identity, req.Private, &resp.Diagnostics)
-	if !ok {
 		return
 	}
 	p := heldPin(ctx, req.Private, target, id, identity.uid)
@@ -65,7 +47,6 @@ func (r *fileStoreResource) Delete(ctx context.Context, req resource.DeleteReque
 		return verifyLive(ctx, p, r.reader(target, id), allowDelete[filestore.FileStore])
 	})
 	r.deleteOwned(ctx, target, state, identity, resp)
-	guard.confirm(derivedIDScope{target, fileStoreResourceSuffix}, &resp.Diagnostics)
 }
 
 func (r *fileStoreResource) deleteOwned(ctx context.Context, target clusterTarget, state fileStoreModel, identity deleteIdentity, resp *resource.DeleteResponse) {

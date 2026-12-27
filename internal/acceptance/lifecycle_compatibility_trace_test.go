@@ -3,8 +3,10 @@ package acceptance
 import (
 	"archive/zip"
 	"bytes"
+	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
+	"fmt"
 	"go/ast"
 	"go/format"
 	"go/parser"
@@ -115,7 +117,7 @@ func traceLegacyToken(tr *lifecycleTrace) {
 	tr.writeState()
 	tr.expect(0, "apply", "-refresh-only", "-auto-approve")
 	assertClusterInstance(tr.t, tr.c, uid, "active", false)
-	pushLegacyClusterState(tr.t, tr.c, "cluster_create", "ownership_digests")
+	pushLegacyClusterState(tr.t, tr.c, "cluster_create")
 	tr.note("older Terraform row with a private UID and no create record")
 	tr.writeState()
 
@@ -132,23 +134,46 @@ variable "create_token" {
 	tr.checkTokenArtifacts(token, "retag.tfplan")
 	tr.expect(0, "apply", "retag.tfplan")
 	tr.checkTokenArtifacts(token, "retag.tfplan")
+	tr.keepsTheToken(path, token)
 
 	tr.config("edit user tags with the token still set", strings.Replace(tokenConfig, "team-a", "team-b", 1))
 	tr.savePlanForTokenAudit("retag-team-b.tfplan")
 	tr.checkTokenArtifacts(token, "retag-team-b.tfplan")
 	tr.expect(0, "apply", "-auto-approve")
 	tr.checkTokenArtifacts(token, "retag-team-b.tfplan")
+	tr.keepsTheToken(path, token)
 	tr.config("remove the token setting and edit user tags again", strings.Replace(config, "team-a", "team-c", 1))
 	tr.savePlanForTokenAudit("retag-team-c.tfplan")
 	tr.checkTokenArtifacts(token, "retag-team-c.tfplan")
 	tr.expect(0, "apply", "-auto-approve")
 	tr.checkTokenArtifacts(token, "retag-team-c.tfplan")
+	tr.keepsTheToken(path, token)
 	platformTags := fakeTags(tr.t, path)
 	if platformTags[createTokenKey] != token || platformTags["owner"] != "team-c" {
 		tr.t.Error("the platform didn't retain the reserved token tag alongside the updated user tag")
 	}
 	tr.note("verified the reserved token tag remains and state and plan contain no raw token")
 	tr.expect(0, "destroy", "-auto-approve")
+}
+
+// keepsTheToken checks that the cluster has the token, that the row records its
+// digest, and that no receipt is recorded beside it.
+func (tr *lifecycleTrace) keepsTheToken(path, token string) {
+	tr.t.Helper()
+	if held := fakeTags(tr.t, path)[createTokenKey]; held != token {
+		tr.t.Errorf("the cluster's token tag is %q, want %q", held, token)
+	}
+	private := tr.c.privateState(clusterType + ".test")
+	var record struct {
+		TagDigest string `json:"tagDigest"`
+	}
+	err := json.Unmarshal(private["cluster_create"], &record)
+	if want := fmt.Sprintf("%x", sha256.Sum256([]byte(token))); err != nil || record.TagDigest != want {
+		tr.t.Errorf("the row records token digest %q, want %q (%v)", record.TagDigest, want, err)
+	}
+	if digests, found := private["ownership_digests"]; found {
+		tr.t.Errorf("the row records ownership_digests %s, want none", digests)
+	}
 }
 
 // It runs outside the trace, whose golden records these edits as

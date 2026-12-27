@@ -17,6 +17,7 @@ import (
 	"github.com/hashicorp/terraform-plugin-go/tftypes"
 
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent"
+	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent/cluster"
 )
 
 // The plan's warning on a cluster read `failed` ends with the advice to set
@@ -110,7 +111,7 @@ func TestUnattendedRecoveryAdvisesNoManualCommand(t *testing.T) {
 	}
 	var replacing, refused diag.Diagnostics
 	existing{kind: "cluster", resourceName: ResourceName(clusterResourceSuffix), id: "c1", state: "active", tagged: true,
-		keeps: true}.refuse(&refused)
+		keeps: true}.warnUnownedReplacement(&refused)
 	existing{kind: "cluster", resourceName: ResourceName(clusterResourceSuffix), id: "c1", state: "creating", tagged: true,
 		keeps: true}.warnReplacing(&replacing)
 	for name, text := range map[string]string{
@@ -143,15 +144,13 @@ func checkEmptyStateRefusalText(t *testing.T, keeps bool) {
 	t.Helper()
 	var diags diag.Diagnostics
 	existing{kind: "cluster", resourceName: ResourceName(clusterResourceSuffix), id: "c1", state: "active",
-		tagged: true, keeps: keeps}.refuse(&diags)
+		tagged: true, keeps: keeps, live: createLookup{found: true, uid: heldDeleteUID}}.warnUnownedReplacement(&diags)
 	text := diagText(diags)
-	containsAll(t, "the existing-object refusal", text, "If this state already holds it")
+	containsAll(t, "the existing-object warning", text, "If this state doesn't hold it", "deletes nothing")
 	if !strings.Contains(strings.ToLower(text), "choose another `id`") {
 		t.Errorf("the refusal doesn't offer another id:\n%s", text)
 	}
-	if !keeps {
-		containsAll(t, "the unmanaged-object advice", text, "terraform import <address>")
-	}
+	containsAll(t, "the unmanaged-object advice", text, adoptLine(heldDeleteUID))
 	for _, wrong := range []string{
 		"Choose another `id`, or set `allow_replace = true`",
 		"Otherwise choose another `id`. To replace it on purpose",
@@ -178,8 +177,11 @@ func checkNullStateCannotAdoptWithReplaceOptIn(t *testing.T) {
 		t.Errorf("apply state null = %t, diagnostics = %v, want a refused create with empty state",
 			got.state.IsNull(), diagnosticErrors(got.diags))
 	}
-	if n := platform.sent(http.MethodPost, ""); n != 1 {
-		t.Errorf("creates sent = %d, want one refused create and no adoption", n)
+	if text := strings.Join(diagnosticErrors(got.diags), "\n"); !strings.Contains(text, adoptUIDAttribute) {
+		t.Errorf("the refusal doesn't say how to take the cluster over:\n%s", text)
+	}
+	if n := platform.sent(http.MethodPost, ""); n != 0 {
+		t.Errorf("creates sent = %d, want none and no adoption", n)
 	}
 }
 
@@ -253,8 +255,8 @@ func TestATokenCreatedClusterGetsNoManualAdviceAtEachStep(t *testing.T) {
 }
 
 // A derived token recovers a replacement only when that object carries the
-// token this state recorded. Otherwise the next apply cannot adopt it by itself.
-func TestADerivedTokenCreatedClusterReplacedWithoutTokenAdvisesImport(t *testing.T) {
+// token this state recorded. Otherwise the plan names the UID to take it over by.
+func TestADerivedTokenCreatedClusterReplacedWithoutTokenAdvisesAdoptUID(t *testing.T) {
 	t.Parallel()
 	platform := hardwarePlatform(t, "cluster")
 	platform.createState = "active"
@@ -270,18 +272,13 @@ func TestADerivedTokenCreatedClusterReplacedWithoutTokenAdvisesImport(t *testing
 
 	platform.body["uid"] = identityOther
 	platform.body["tags"] = map[string]any{}
-	read, err := run.ps.ReadResource(context.Background(), &tfprotov6.ReadResourceRequest{
-		TypeName: run.typeName, CurrentState: run.dynamic(created.state), Private: created.private,
-	})
-	if err != nil {
-		t.Fatal(err)
+	refreshed, _ := run.read(created.state, created.private)
+	if !refreshed.IsNull() {
+		t.Fatalf("the refresh kept the row over an untagged replacement: %v", refreshed)
 	}
-	var refresh string
-	for _, d := range read.Diagnostics {
-		refresh += d.Summary + ": " + d.Detail + "\n"
-	}
-	if !strings.Contains(refresh, "another cluster now") || !strings.Contains(refresh, "import it") {
-		t.Errorf("the refresh that found an untagged replacement says:\n%s", refresh)
+	planned := strings.Join(run.plan(null, nil).warnings, "\n")
+	if !strings.Contains(planned, adoptLine(identityOther)) {
+		t.Errorf("the plan after an untagged replacement says:\n%s", planned)
 	}
 }
 
@@ -316,6 +313,22 @@ func TestATokenCreatedClusterDestroyTimeoutAdvisesNoUntaint(t *testing.T) {
 		text := diagText(resp.Diagnostics)
 		if !strings.Contains(text, "did not finish before the destroy timed out") || strings.Contains(text, "terraform untaint") == marked {
 			t.Errorf("token mark %t, the destroy says:\n%s", marked, text)
+		}
+	}
+}
+
+// With `on_failed = "keep"`, applying again waits for nothing, so the refusal
+// never offers it. A failure the plan didn't read needs a new plan.
+func TestAKeptFailureIsNeverWaitedOn(t *testing.T) {
+	pools := types.MapNull(clusterNodePoolObjectType())
+	const waits = "Plan and apply the same configuration to wait again"
+	live := *decodeAs[cluster.Observation](t, map[string]any{"id": "c1", "state": failedState})
+	for policy, kept := range map[string]bool{failedKept: true, failedWaits: false} {
+		u := &clusterUpdate{record: createRecord{UID: "u", Execution: "create"}, state: clusterModel{NodePool: pools}, plan: clusterModel{NodePool: pools,
+			OnFailed: types.StringValue(policy), OnCreateTimeout: types.StringValue(createTimeoutKeeps)}}
+		text := u.failedWriteRefusal(live).Error()
+		if strings.Contains(text, waits) == kept || strings.Contains(text, "It changed since the plan, so plan again.") != kept {
+			t.Errorf("on_failed = %q: %s", policy, text)
 		}
 	}
 }

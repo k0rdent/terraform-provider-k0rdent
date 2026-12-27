@@ -51,7 +51,8 @@ type instanceGroupModel struct {
 	VPC             types.String   `tfsdk:"vpc"`
 	Timeouts        timeouts.Value `tfsdk:"timeouts"`
 	OnCreateTimeout types.String   `tfsdk:"on_create_timeout"`
-	AllowReplace    types.Bool     `tfsdk:"allow_replace"`
+
+	AllowReplace types.Bool `tfsdk:"allow_replace"`
 
 	uid           string
 	stateReason   string
@@ -77,7 +78,7 @@ const waitForGroupSettlement = "the instance group to settle"
 const groupSettlementFailed = "The instance group did not settle after the change"
 
 func (m instanceGroupModel) scoped() scopedFields {
-	return scopedFields{m.Region, m.Project, m.ID.ValueString(), cmp.Or(m.uid, m.UID.ValueString()), m.State, m.Timeouts, m.settlement, "", ""}
+	return scopedFields{m.Region, m.Project, m.ID.ValueString(), cmp.Or(m.uid, m.UID.ValueString()), m.State, m.Timeouts, m.settlement}
 }
 
 type instanceGroupReadMode uint8

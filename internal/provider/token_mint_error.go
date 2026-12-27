@@ -76,7 +76,8 @@ func unansweredMintAdvice(err error) string {
 	if !mintUnanswered(err) || errors.Is(err, context.Canceled) {
 		return ""
 	}
-	_, untrusted := errors.AsType[*tls.CertificateVerificationError](err)
+	var certificate *tls.CertificateVerificationError
+	untrusted := errors.As(err, &certificate)
 	network, ok := errors.AsType[*net.OpError](err)
 	toProxy := ok && network.Op == "proxyconnect"
 	if refused, ok := errors.AsType[*proxyRefusal](err); ok {

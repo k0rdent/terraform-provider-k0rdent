@@ -19,26 +19,33 @@ func (u *securityGroupUpdate) prepareTags(ctx context.Context, prior securityGro
 		return true
 	}
 	id := prior.ID.ValueString()
-	var tags struct{ Tags map[string]any }
-	current := readTagUpdateTarget(ctx, securityGroupKind, id, func(ctx context.Context) (*securitygroup.Group, *http.Response, []byte, error) {
-		group, resp, raw, err := u.read(ctx)
-		if err == nil && group != nil {
-			// The client decodes freeform numbers as float64. Read the original
-			// representation before sending this map back, including nested values.
-			decoder := json.NewDecoder(bytes.NewReader(raw))
-			decoder.UseNumber()
-			err = decoder.Decode(&tags)
-		}
-		return group, resp, raw, err
-	}, diags)
+	var tags map[string]any
+	current := readTagUpdateTarget(ctx, securityGroupKind, id, withExactTags(u.read, &tags), diags)
 	if current == nil || !confirmUpdateIdentity(ctx, private, securityGroupKind, id, diags,
 		func(context.Context) (string, string, bool, diag.Diagnostics) {
 			return current.Id, uidOf(current.Uid), true, nil
 		}) {
 		return false
 	}
-	u.tags = mergeGroupTags(tags.Tags, stringElements(prior.metadata().sent()), *u.metadata.Tags)
+	u.tags = mergeGroupTags(tags, stringElements(prior.metadata().sent()), *u.metadata.Tags)
 	return true
+}
+
+// withExactTags also puts the tags of each answer into tags. The client decodes
+// freeform numbers as float64. This is the original representation, nested
+// values included, because an update sends the map back.
+func withExactTags(read stateRead[securitygroup.Group], tags *map[string]any) stateRead[securitygroup.Group] {
+	return func(ctx context.Context) (*securitygroup.Group, *http.Response, []byte, error) {
+		group, resp, raw, err := read(ctx)
+		if err == nil && group != nil {
+			var answer struct{ Tags map[string]any }
+			decoder := json.NewDecoder(bytes.NewReader(raw))
+			decoder.UseNumber()
+			err = decoder.Decode(&answer)
+			*tags = answer.Tags
+		}
+		return group, resp, raw, err
+	}
 }
 
 // PATCH replaces the whole map. Apply only the planned edits to the last
@@ -64,16 +71,17 @@ func mergeGroupTags(current map[string]any, prior, planned map[string]string) *m
 type securityGroupUpdate struct {
 	tags     *map[string]any
 	metadata metadataFields
-	rules    securitygroup.Rules
-	read     stateRead[securitygroup.Group]
-	claimed  bool
+	// rules replaces both directions. Nil keeps the ones the group has.
+	rules   *securitygroup.Rules
+	read    stateRead[securitygroup.Group]
+	claimed bool
 }
 
 func (r *securityGroupResource) patchSecurityGroup(ctx context.Context, target clusterTarget, id string, update securityGroupUpdate, diags *diag.Diagnostics) *securitygroup.Group {
 	md, rules, read, claimed := update.metadata, update.rules, update.read, update.claimed
 	busy := newBusyRetry("updateSecurityGroup", r.meta.Wait, dependsOn(fmt.Sprintf("the security group %q", id),
 		read, securityGroupStates.state, string(k0rdent.SecurityGroupStateCreating), string(k0rdent.SecurityGroupStateUpdating)))
-	body := securitygroup.UpdateRequest{Rules: &rules}
+	body := securitygroup.UpdateRequest{Rules: rules}
 	body.DisplayName, body.Description = md.DisplayName, md.Description
 	body.Tags = update.tags
 	var updated network.Response[securitygroup.Group]

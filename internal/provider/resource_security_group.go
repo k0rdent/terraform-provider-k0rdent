@@ -35,22 +35,23 @@ func (r *securityGroupResource) Create(ctx context.Context, req resource.CreateR
 	r.ops().runCreate(ctx, req, resp, r.createScoped)
 }
 
+func (r *securityGroupResource) createPlace(target clusterTarget) scopedCreateTarget {
+	return scopedCreateTarget{
+		target: target, resourceType: securityGroupResourceSuffix, tagged: true, meta: r.meta, kind: securityGroupKind,
+	}
+}
+
 func (r *securityGroupResource) createScoped(ctx context.Context, target clusterTarget, plan securityGroupModel, req resource.CreateRequest, resp *resource.CreateResponse) {
 	md, diags := plan.metadata().create(ctx)
 	resp.Diagnostics.Append(diags...)
 	if resp.Diagnostics.HasError() {
 		return
 	}
-	scope := scopedCreateTarget{meta: r.meta, target: target, resourceType: securityGroupResourceSuffix, tagged: true}
+	scope := r.createPlace(target)
 	key, ok := scopedCreateKey(ctx, req.Config, plan.ID, scope, &resp.Diagnostics)
 	if !ok {
 		return
 	}
-	settle, ok := reserveExplicitCreate(ctx, scope, key, resp)
-	if !ok {
-		return
-	}
-	defer settle()
 
 	rules := rulesRequest(plan)
 	body := securitygroup.CreateRequest{Rules: &rules}
@@ -59,14 +60,12 @@ func (r *securityGroupResource) createScoped(ctx context.Context, target cluster
 	body.Tags = freeformTags(md.Tags)
 	importID := scopedImportID(target)
 	body.Tags = key.taggedFreeform(body.Tags)
-	if receipt := key.ownershipReceipt(); receipt != "" {
-		body.Tags = withOwnershipReceipt(body.Tags, any(receipt))
-	}
 	held := &heldAnswer[securitygroup.Group]{}
 	create := securityGroupStates.newCreate("createSecurityGroup", key, importID)
+	create.place = scope
 	create.useSDK = true
 	create.waitDeleting = func(ctx context.Context, id string) error {
-		return waitForDeletion(ctx, r.meta.Wait, "the security group to finish deleting", securityGroupReader(r.meta, target, id))
+		return securityGroupStates.awaitNameFree(ctx, r.meta.Wait, securityGroupReader(r.meta, target, id))
 	}
 	create.send = func(ctx context.Context) createAnswer {
 		response, err := managedWrite(ctx, func(ctx context.Context) (network.Response[securitygroup.Group], error) {
@@ -82,10 +81,14 @@ func (r *securityGroupResource) createScoped(ctx context.Context, target cluster
 	}
 	create.lookup = func(ctx context.Context, id string) createLookup {
 		return held.lookup(ctx, securityGroupReader(r.meta, target, id), func(found *securitygroup.Group) createLookup {
-			return createLookup{
+			l := createLookup{
 				token: securityGroupCreateToken(found, id), uid: uidOf(found.Uid),
-				state: stateString(found.State), receipt: ownershipReceipt(presentMap(found.Tags)),
+				state: stateString(found.State), ownedBy: nameOwnerKind,
 			}
+			if found.IsVPCDefault() {
+				l.owner = string(k0rdent.SecurityGroupOwnerKindVpc)
+			}
+			return l
 		})
 	}
 	create.timeoutID = timeoutMetadataID("securityGroupId")
@@ -98,31 +101,21 @@ func (r *securityGroupResource) createScoped(ctx context.Context, target cluster
 	finish.held = heldCreateOf(held, securityGroupStates, func(_ context.Context, got securitygroup.Group) (securityGroupModel, diag.Diagnostics) {
 		return r.projectSecurityGroup(&got, plan)
 	})
-	finish.claim = func(ctx context.Context, made createdAs) (securityGroupModel, diag.Diagnostics) {
-		return r.reconcileSecurityGroupClaim(ctx, target, made.id, key.token, plan, claimedSecurityGroup(r.meta, target, made, key))
+	finish.claimWait = func(ctx context.Context, made createdAs) error {
+		return securityGroupStates.awaitSettled(ctx, r.meta.Wait, securityGroupApply, held.through(claimedSecurityGroup(r.meta, target, made, key)))
 	}
-	finish.ownership = func(got securityGroupModel) (string, string) { return got.createToken, got.receipt }
-	finish.adoptReceipt = func(ctx context.Context, made createdAs, receipt string, ds *diag.Diagnostics) {
-		ctx = withHandoff(ctx, r.meta, derivedIDScope{target, securityGroupResourceSuffix}, made.id)
-		read := claimedSecurityGroup(r.meta, target, made, key)
-		tag := ownershipReceiptTag[securitygroup.Group, any]{tags: func(g *securitygroup.Group) *map[string]any { return presentMap(g.Tags) }, value: any(receipt)}
-		tag.rotate(ctx, securityGroupKind, read,
-			func(ctx context.Context, tags *map[string]any) (*securitygroup.Group, *http.Response, []byte, error) {
-				body := securitygroup.UpdateRequest{}
-				body.Tags = tags
-				return readJSON200(managedWrite(ctx, func(ctx context.Context) (network.Response[securitygroup.Group], error) {
-					return r.meta.networkScope().Client.UpdateSecurityGroup(ctx, target.region, target.project, made.id, body)
-				}))
-			}, ds)
-		// A tag-only PATCH also starts reconciliation. The receipt is
-		// pinned now, so every poll must still identify the new owner.
-		if !ds.HasError() {
-			if err := securityGroupStates.awaitSettled(ctx, r.meta.Wait, securityGroupChange, read); err != nil {
-				addWaitError(ds, securityGroupSettleFailure, err)
-			}
+	finish.claim = func(ctx context.Context, made createdAs) diag.Diagnostics {
+		_, ds := r.reconcileSecurityGroupClaim(ctx, target, made.id, key.configuredToken(), plan, claimedSecurityGroup(r.meta, target, made, key))
+		return ds
+	}
+	finish.claimed = func(ctx context.Context, made createdAs) (securityGroupModel, diag.Diagnostics, diag.Diagnostics) {
+		got, _, failed := r.readSecurityGroup(ctx, claimedSecurityGroup(r.meta, target, made, key), plan)
+		if failed.HasError() {
+			return got, nil, failed
 		}
+		return got, securityGroupClaimDiffers(ctx, plan, got), failed
 	}
-	finish.run(ctx, create, createRecordingOf(req, resp))
+	finish.run(ctx, create, createRecordingOf(r.meta, req, resp))
 }
 
 func (r *securityGroupResource) Read(ctx context.Context, req resource.ReadRequest, resp *resource.ReadResponse) {
@@ -148,8 +141,6 @@ func (r *securityGroupResource) Delete(ctx context.Context, req resource.DeleteR
 
 func (r *securityGroupResource) ops() scopedOps[securityGroupModel, securitygroup.Group] {
 	return scopedOps[securityGroupModel, securitygroup.Group]{
-		stops:          r.names().stops,
-		derivedDeletes: true,
 		// UpdateSecurityGroup takes `active` and `failed`.
 		takesUpdate: func(g securitygroup.Group) bool { return stateString(g.State) == failedState },
 		staleRepair: func(prior securityGroupModel, g securitygroup.Group) error {
@@ -158,9 +149,7 @@ func (r *securityGroupResource) ops() scopedOps[securityGroupModel, securitygrou
 			}
 			return nil
 		},
-		stateTags:     func(m securityGroupModel) (string, string) { return m.createToken, m.receipt },
-		objectReceipt: func(g securitygroup.Group) string { return ownershipReceipt(presentMap(g.Tags)) },
-		meta:          r.meta, states: securityGroupStates, provisioning: securityGroupApply,
+		meta: r.meta, states: securityGroupStates, provisioning: securityGroupApply, stops: r.names().stops,
 		ownedBy: nameOwnerKind, ownedValue: string(k0rdent.SecurityGroupOwnerKindVpc),
 		reader: func(t clusterTarget, at securityGroupModel) stateRead[securitygroup.Group] {
 			return securityGroupReader(r.meta, t, at.ID.ValueString())
@@ -218,6 +207,9 @@ func (r *securityGroupResource) Update(ctx context.Context, req resource.UpdateR
 	defer preservePlannedValues(ctx, req.Plan, &resp.State, &resp.Diagnostics)
 	defer recordUpdatedOwnership(ctx, resp)
 	defer syncIdentity(ctx, r.meta, resp.Identity, &resp.Diagnostics, &resp.State)
+	if onlyLocalWhileDeleting(ctx, req) {
+		return
+	}
 	o := r.ops()
 	update, ok := beginScopedUpdate(ctx, o, req, resp)
 	if !ok {
@@ -233,7 +225,7 @@ func (r *securityGroupResource) Update(ctx context.Context, req resource.UpdateR
 		return
 	}
 	if update.changed || repairing || !rules.Equal(rulesRequest(update.prior)) {
-		change := securityGroupUpdate{metadata: update.metadata, rules: rules, read: securityGroupReader(r.meta, target, id)}
+		change := securityGroupUpdate{metadata: update.metadata, rules: &rules, read: securityGroupReader(r.meta, target, id)}
 		if !change.prepareTags(ctx, update.prior, req.Private, &resp.Diagnostics) {
 			return
 		}

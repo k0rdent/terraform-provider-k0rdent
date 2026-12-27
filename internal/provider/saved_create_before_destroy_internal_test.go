@@ -5,17 +5,18 @@ import (
 	"maps"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"github.com/hashicorp/terraform-plugin-go/tftypes"
 )
 
-// A saved create-before-destroy plan claims the object under its derived ID.
-// The tainted old row has no private data, so its UID and receipt digest must
-// be enough to leave the newly claimed object alone. The new row must remain
-// able to destroy it.
+// A tainted object that is replaced with create_before_destroy keeps its token
+// and ID, and the plan can't see the old row. The new row takes over the object
+// that the old row then deletes. The next apply has to notice and create it
+// again.
 func TestSavedCreateBeforeDestroyClaimLifecycle(t *testing.T) {
-	for _, kind := range []string{scopedReceiptNetwork, "security group"} {
+	for _, kind := range []string{tagLossNetwork, "security group"} {
 		t.Run(kind, func(t *testing.T) {
 			k := pendingKinds()[kind]
 			config := k.plan(t, k.build(&Meta{}))
@@ -27,7 +28,7 @@ func TestSavedCreateBeforeDestroyClaimLifecycle(t *testing.T) {
 
 			body := maps.Clone(k.body)
 			collection := "security-groups"
-			if kind == scopedReceiptNetwork {
+			if kind == tagLossNetwork {
 				collection = "networks"
 			}
 			body["id"] = id
@@ -49,13 +50,12 @@ func TestSavedCreateBeforeDestroyClaimLifecycle(t *testing.T) {
 				t.Fatalf("initial create: %s", protoDiagText(created.diags))
 			}
 			oldUID := recoveryValue(t, created.state, "uid")
-			oldDigest := recoveryValue(t, created.state, receiptDigestAttribute)
-			if !oldUID.IsKnown() || oldUID.IsNull() || !oldDigest.IsKnown() || oldDigest.IsNull() {
-				t.Fatal("initial create didn't record its UID and create receipt digest")
+			if !oldUID.IsKnown() || oldUID.IsNull() {
+				t.Fatal("initial create didn't record its UID")
 			}
 
-			// A fresh provider has no held-row or reservation evidence from the
-			// process that saved this create plan.
+			// A fresh provider knows nothing of the process that saved this
+			// create plan.
 			saved := secondRun.plan(null, nil)
 			claimed := secondRun.apply(context.Background(), null, saved)
 			if errs := diagnosticErrors(claimed.diags); len(errs) != 0 || claimed.state.IsNull() {
@@ -64,33 +64,49 @@ func TestSavedCreateBeforeDestroyClaimLifecycle(t *testing.T) {
 			if got := recoveryValue(t, claimed.state, "uid"); !got.Equal(oldUID) {
 				t.Errorf("claim changed the UID from %v to %v", oldUID, got)
 			}
-			newDigest := recoveryValue(t, claimed.state, receiptDigestAttribute)
-			if !newDigest.IsKnown() || newDigest.IsNull() {
-				t.Fatal("claim didn't record a create receipt digest")
-			}
-			if newDigest.Equal(oldDigest) {
-				t.Error("claim retained the old create receipt digest")
-			}
 			if posts := platform.sent(http.MethodPost, ""); posts != 1 {
 				t.Errorf("claim sent another create: total POSTs = %d, want 1", posts)
 			}
 
 			// Terraform gives the delete half of a tainted replacement no prior
-			// private data. Its old state attributes still identify the old receipt.
-			deposed := firstRun.destroy(created.state, nil)
+			// private data. The UID in its old state is the object's, and this
+			// process has just taken that object over for the new row.
+			deposed := secondRun.destroy(created.state, nil)
 			if errs := diagnosticErrors(deposed.diags); len(errs) != 0 || !deposed.state.IsNull() {
 				t.Fatalf("old-row cleanup: %s", protoDiagText(deposed.diags))
 			}
 			if deletes := platform.sent(http.MethodDelete, ""); deletes != 0 {
-				t.Fatalf("old-row cleanup sent %d DELETEs, want 0", deletes)
+				t.Fatalf("old-row cleanup sent %d DELETEs, want none", deletes)
+			}
+			containsAll(t, "the old row's delete", strings.Join(warningsOf(deposed.diags), "\n"), "The replacement adopted the same object", id)
+
+			// The object lives, and the next plan has nothing to do.
+			thirdRun := newProtocolRun(t, server.URL, scope.resourceType, config, nil)
+			kept, private := thirdRun.read(claimed.state, claimed.private)
+			if got := recoveryValue(t, kept, "uid"); !got.Equal(oldUID) {
+				t.Fatalf("the refresh after the cleanup found the UID %v, want %v", got, oldUID)
+			}
+			if next := thirdRun.plan(kept, private); !next.state.Equal(kept) || len(next.replace) != 0 {
+				t.Errorf("the next plan isn't empty: %v, replaces %v", next.state, next.replace)
 			}
 
-			removed := secondRun.destroy(claimed.state, claimed.private)
-			if errs := diagnosticErrors(removed.diags); len(errs) != 0 || !removed.state.IsNull() {
-				t.Fatalf("destroy after claim: %s", protoDiagText(removed.diags))
+			// The new row still deletes the object, and another create makes a new one.
+			gone := thirdRun.destroy(kept, private)
+			if errs := diagnosticErrors(gone.diags); len(errs) != 0 || !gone.state.IsNull() {
+				t.Fatalf("destroy: %s", protoDiagText(gone.diags))
 			}
 			if deletes := platform.sent(http.MethodDelete, ""); deletes != 1 {
-				t.Errorf("destroy after claim sent %d DELETEs, want 1", deletes)
+				t.Fatalf("destroy sent %d DELETEs, want 1", deletes)
+			}
+			if after, _ := thirdRun.read(kept, private); !after.IsNull() {
+				t.Fatal("the refresh kept a row for the deleted object")
+			}
+			again := thirdRun.apply(t.Context(), null, thirdRun.plan(null, nil))
+			if errs := diagnosticErrors(again.diags); len(errs) != 0 || again.state.IsNull() {
+				t.Fatalf("the next apply: %s", protoDiagText(again.diags))
+			}
+			if posts := platform.sent(http.MethodPost, ""); posts != 2 {
+				t.Errorf("the next apply left %d creates in total, want 2", posts)
 			}
 		})
 	}

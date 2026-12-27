@@ -648,7 +648,7 @@ func checkPreviousGroupScaleFailure(t *testing.T, retry bool, stateUID tftypes.V
 	if d := recordUID(t.Context(), req.Private, heldUpdateUID); d.HasError() {
 		t.Fatal(d)
 	}
-	resp := resource.UpdateResponse{State: state}
+	resp := resource.UpdateResponse{State: state, Private: req.Private}
 	r.Update(t.Context(), req, &resp)
 	if resp.Diagnostics.HasError() {
 		t.Fatalf("the settled scale was reported as failed: %s", diagText(resp.Diagnostics))

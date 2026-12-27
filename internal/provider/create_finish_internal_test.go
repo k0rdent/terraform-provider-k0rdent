@@ -1,6 +1,7 @@
 package provider
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"net/http"
@@ -91,52 +92,66 @@ func answerCreated(id string) createAnswer {
 	return createAnswer{resp: &http.Response{StatusCode: http.StatusCreated, Status: "201 Created"}, id: id, uid: createdUID}
 }
 
-func TestCreateFinishConfirmsOwnershipBeforeSavingAnAdoptedObject(t *testing.T) {
-	for _, name := range []string{"rotation succeeds", "rotation fails"} {
-		t.Run(name, func(t *testing.T) { checkAdoptedReceiptBeforeSave(t, name == "rotation fails") })
+func TestATakeoverSavesNothingBeforeItFinishes(t *testing.T) {
+	for _, stop := range []string{"", "the object doesn't settle", "a change is refused", "the last read finds nothing", "the last read fails", "the last read shows another setting"} {
+		t.Run(cmp.Or(stop, "finished"), func(t *testing.T) { checkTakeoverBeforeSave(t, stop) })
 	}
 }
 
-func checkAdoptedReceiptBeforeSave(t *testing.T, fails bool) {
+func checkTakeoverBeforeSave(t *testing.T, stop string) {
 	const id, token, uid = "tf-recovered", "original-token", "original-uid"
 	plan := finishPlan(t)
 	state := tfsdk.State{Schema: plan.Schema, Raw: tftypes.NewValue(plan.Raw.Type(), nil)}
 	private := memPrivate{}
 	var diags diag.Diagnostics
-	meta := &Meta{derivedIDs: &derivedCreateIDs{}}
-	pending, reserved := reserveCreatingDerivedID(meta, networkResourceSuffix, id, &diags)
-	if !reserved || pending.receipt == "" {
-		t.Fatalf("could not reserve the derived ID: %v", diags)
-	}
-	adoptReceipt := func(_ context.Context, _ createdAs, receipt string, ds *diag.Diagnostics) {
-		if !state.Raw.IsNull() || len(private) != 0 || receipt != pending.receipt {
-			t.Errorf("state or private data was saved before confirming the receipt")
-		}
-		if fails {
-			ds.AddError("Receipt rotation failed", "The platform refused the change.")
+	unsaved := func(when string) {
+		if !state.Raw.IsNull() || len(private) != 0 {
+			t.Errorf("state or private data was saved before %s", when)
 		}
 	}
 	_, ok := createFinish[finishModel]{
-		claim: func(context.Context, createdAs) (finishModel, diag.Diagnostics) {
-			return finishModel{ID: types.StringValue(id), uid: uid}, nil
+		claimWait: func(context.Context, createdAs) error {
+			unsaved("the object settled")
+			if stop == "the object doesn't settle" {
+				return stoppedWaiting{last: creatingState}
+			}
+			return nil
 		},
-		adoptReceipt: adoptReceipt,
-		read: func(context.Context, string) (finishModel, bool, diag.Diagnostics) {
-			return finishModel{ID: types.StringValue(id), uid: uid}, true, nil
+		claim: func(context.Context, createdAs) diag.Diagnostics {
+			unsaved("the open changes were sent")
+			var ds diag.Diagnostics
+			if stop == "a change is refused" {
+				ds.AddError("Refused", "The platform refused the change.")
+			}
+			return ds
+		},
+		claimed: func(context.Context, createdAs) (finishModel, diag.Diagnostics, diag.Diagnostics) {
+			unsaved("the last read")
+			var differs, failed diag.Diagnostics
+			switch stop {
+			case "the last read finds nothing":
+				failed.AddError("Gone", "The platform answered 404.")
+			case "the last read fails":
+				failed.AddError("Unreadable", "The platform answered 500.")
+			case "the last read shows another setting":
+				differs.AddError("Different", "The platform reports another name.")
+			}
+			return finishModel{ID: types.StringValue(id), uid: uid}, differs, failed
 		},
 	}.run(t.Context(), convergingCreate{
-		key:  createKey{id: id, token: token, derived: true, durableToken: true, reservation: pending},
+		key:  createKey{id: id, token: token, derived: true, durableToken: true},
 		kind: "thing", lookupBeforeSend: true,
+		importID: func(id string) string { return id },
 		lookup: func(context.Context, string) createLookup {
 			return createLookup{found: true, uid: uid, token: token}
 		},
 	}, createRecording{plan: plan, state: &state, private: private, diags: &diags})
-	if ok == fails || diags.HasError() != fails || state.Raw.IsNull() != fails {
+	stopped := stop != ""
+	if ok == stopped || diags.HasError() != stopped || state.Raw.IsNull() != stopped {
 		t.Fatalf("ok=%t, state null=%t, diagnostics=%v", ok, state.Raw.IsNull(), diags)
 	}
-	got, exists := ownershipReceiptKey.get(t.Context(), private)
-	if exists == fails || !fails && got != pending.receipt {
-		t.Errorf("saved receipt = %q, present=%t, rotation failed=%t", got, exists, fails)
+	if held := heldUID(t.Context(), private); (held == uid) == stopped {
+		t.Errorf("saved UID = %q with stopped = %t", held, stopped)
 	}
 }
 

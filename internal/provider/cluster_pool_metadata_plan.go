@@ -50,7 +50,7 @@ func keepConfiguredPoolMetadata(ctx context.Context, config tfsdk.Config, resp *
 // An adopt-only apply sends nothing and records its plan, so that plan keeps
 // each pool's sets as the last read recorded them.
 func (r *clusterResource) planConfiguredPoolMetadata(ctx context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse) {
-	if resp.Diagnostics.HasError() || req.Config.Raw.IsNull() || resp.Plan.Raw.IsNull() || isAdoptOnly(ctx, req.Config) {
+	if resp.Diagnostics.HasError() || req.Config.Raw.IsNull() || resp.Plan.Raw.IsNull() {
 		return
 	}
 	keepConfiguredPoolMetadata(ctx, req.Config, resp)

@@ -28,3 +28,15 @@ func planCreateTokenTag(ctx context.Context, req resource.ModifyPlanRequest, res
 			"cluster with the UID state holds, so an adopt-only recovery with this token finds it. The tags "+
 			"are sent with it, so `tags_all` shows as known after apply.", createTokenTag()))
 }
+
+// recordTokenDigest copies the digest of the token the cluster holds from
+// private data into the row. Null means no read or write has shown it, as in
+// state from v0.1.0 before its first refresh.
+func recordTokenDigest(ctx context.Context, private privateState, state *tfsdk.State, diags *diag.Diagnostics) {
+	if state.Raw.IsNull() {
+		return
+	}
+	if digest := loadCreateRecord(ctx, private, heldUID(ctx, private)).TagDigest; digest != "" {
+		diags.Append(state.SetAttribute(ctx, path.Root(tokenDigestAttribute), digest)...)
+	}
+}

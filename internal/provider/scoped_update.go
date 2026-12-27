@@ -33,7 +33,7 @@ func beginScopedUpdate[M interface {
 	if !ok {
 		return scopedUpdate[M]{}, false
 	}
-	p := scopedPin(ctx, resp.Private, target, prior.scoped())
+	p := heldPin(ctx, resp.Private, target, prior.scoped().id, prior.scoped().uid)
 	p.updating = true
 	ctx = watchPin(ctx, p)
 	ctx = withPermit(ctx, func(ctx context.Context) error {

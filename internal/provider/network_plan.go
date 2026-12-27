@@ -60,35 +60,19 @@ func fabricBlocksIn(ctx context.Context, read func(context.Context, path.Path, a
 }
 
 func (r *networkResource) ModifyPlan(ctx context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse) {
-	defer r.names().plan(ctx, req, resp, seenCreate{})
 	defer r.meta.guardAdoptionPlan(ctx, req, resp)
 	defer guardPlan(ctx, r, networkTenantState, req, resp)
 	modifyScopePlan(ctx, r.meta, req, resp)
-	_, derived := planScopedDerivedCreateID(ctx, req, resp, r.meta, networkResourceSuffix)
-	planOneAddress(ctx, req, resp, r.meta, projectScoped(networkResourceSuffix))
-	planExplicitID(ctx, req, resp, r.meta, networkResourceSuffix)
+	_, derived := planScopedID(ctx, req, resp, r.meta, projectScoped(networkResourceSuffix))
 	planTagsAllOwned(ctx, r.meta, nameNetwork, nameClusterID, "", req, resp)
 	refusePlatformOwned(ctx, nameClusterID, "", []string{nameDisplayName, nameDescription, "tags"}, req, resp)
 	kind := ownedKind{
-		kind: nameNetwork, resourceName: ResourceName(networkResourceSuffix), attribute: nameClusterID, configuredToken: true,
-		derivedID: derived,
-		matchingTokenAdvice: "Apply adopts the network if the create token still matches and updates its display name, description and tags. " +
+		kind: nameNetwork, attribute: nameClusterID, derivedID: derived,
+		takes: "Apply adopts the network if the create token, or the UID in `adopt_uid`, still matches. It updates the display name, description and tags that the configuration sets. " +
 			"Apply refuses changes to `evpn`, `infiniband` or `nvlink` that require replacement before making any updates.",
 	}
-	refuseOwnedCreate(ctx, r.meta, kind, func(ctx context.Context, target clusterTarget, id string) ownedCreate {
-		view, _, _, err := r.reader(target, id)(ctx)
-		if err != nil || view == nil {
-			return ownedCreate{}
-		}
-		found := ownedCreate{
-			found: true, importID: scopedImportID(target)(id), state: view.State,
-			token: view.createProof(createKey{id: id, durableToken: true}, id),
-		}
-		if stateString(view.ClusterID) != "" {
-			found.owner, found.platformOwned = *view.ClusterID, true
-		}
-		return found
-	}, req, resp)
+	names := r.names()
+	names.plan(ctx, req, resp, warnOwnedCreate(ctx, r.meta, kind, names.under(""), req, resp))
 	if resp.Diagnostics.HasError() {
 		return
 	}

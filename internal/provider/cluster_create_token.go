@@ -57,17 +57,20 @@ func createTokenSchemaAttribute() schema.StringAttribute {
 			"it before the first apply and pass the same value on every retry. The provider sends it in its " +
 			"own `terraform-provider-k0rdent/create-token` tag instead of making a per-call random token. " +
 			"If a runner dies after acceptance, the next apply looks up the configured `id` in the same `region` and `project`. " +
-			"Adoption requires the original token and scope, a consistent returned UID and applicable claim checks. A token cannot prove the original UID after state loss. A retry requires the same count in each node pool you name. A pool you leave out must have the default count from the cluster's ClusterType version. A pool mismatch requires import. A successful regular claim verifies the new receipt on the live cluster. " +
-			"Cleanup of an older copy with the superseded receipt then leaves that cluster in place. A missing or different token is refused, with import advice when recovery can identify an import candidate. " +
-			"Without `create_token`, a new random token can also fail proof and produce import advice. Empty or whitespace-only strings are refused.\n\n" +
-			"An interrupted wait for an accepted create with a verified UID records the last confirmed state without taint, with or without a token. An unsettled claim fails without a new row before transfer. Retry with the original token after settlement. `on_create_timeout = \"keep\"` does the same for a timeout. " +
+			"If the cluster there has this token, the apply takes it over. It waits until the cluster is ready and sends the changes that are still open, such as node counts, version or tags. It saves the row last. " +
+			"It removes nodes only if the plan showed that in `takeover_shrink`. A setting that's fixed once the cluster exists has to match, and one you leave out stays as it is. " +
+			"If anything stops the takeover, no row is saved, and the next apply tries again. The exception is a cluster whose create failed. " +
+			"The apply records it and fails, and the next plan proposes a replacement. With `create_before_destroy` that finds the same failed cluster again, so remove that setting first. " +
+			"A cluster with another token, or with none, isn't taken over by this token. The message says what to do, which can be the `adopt_uid` line. " +
+			"A token cannot prove the original UID after state loss. Without `create_token`, only `adopt_uid` can take over a cluster that exists. Empty or whitespace-only strings are refused.\n\n" +
+			"An interrupted wait for an accepted create with a verified UID records the last confirmed state without taint, with or without a token. `on_create_timeout = \"keep\"` does the same for a timeout. " +
 			"Apply waits when the plan schedules recovery. With unchanged inputs, an active cluster with no ownership work can have an empty plan. " +
 			"A `failed` refresh follows `on_failed`. A failed create can taint a retained row unless `keep` applies. " +
-			"After state loss, check for another owner before using `adopt_only`. If none exists, use explicit import even for a matching `failed` cluster.\n\n" +
+			"After state loss, an apply with `adopt_only` records the cluster that has this token, even a `failed` one, and sends nothing.\n\n" +
 			"The token links a retry to its first create. It isn't a secret credential because the platform returns the tag on reads. " +
 			"Use a new token for each new cluster, including after a destroy. Recovery checks only settings the platform returns. " +
 			"It can't check create-only settings such as the API-server audit policy. Terraform passes the token to Create without writing it to plan or state. " +
-			"Use an ephemeral input variable for saved plans. Adding a token to an existing cluster plans an update that writes the tag on the recorded UID. " +
+			"Use an ephemeral input variable for saved plans. Adding a token to an existing cluster plans an update that writes the tag on the recorded UID, after every other change. " +
 			"Other tags stay as they are. Removing the attribute affects only future creates. Never sent except in that tag.",
 	}
 }

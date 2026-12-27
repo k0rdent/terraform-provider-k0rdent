@@ -36,10 +36,11 @@ func (r *fileStoreResource) Schema(ctx context.Context, _ resource.SchemaRequest
 			nameRegion:               regionAttribute(),
 			nameProject:              projectAttribute(),
 			onCreateTimeoutAttribute: onCreateTimeoutSchemaAttributeFor("file store"),
+
 			"id": derivableIDAttribute("Store name, and the id this resource is imported by. " +
 				"Set it, or set `create_token` and the provider derives it. " +
 				"The same project, region, and token derive the same ID on every retry."),
-			createTokenAttribute: durableCreateTokenAttribute(fileStoreKind, false),
+			createTokenAttribute: durableCreateTokenAttribute(fileStoreKind),
 			nameShareType: schema.StringAttribute{
 				Required: true,
 				MarkdownDescription: "Capability class to provision from, as listed by `" +

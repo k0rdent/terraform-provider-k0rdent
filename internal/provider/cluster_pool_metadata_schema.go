@@ -168,7 +168,7 @@ func nodeLabelsAttribute() schema.MapAttribute {
 		},
 		MarkdownDescription: "Kubernetes labels this worker pool's nodes register with. " +
 			"Left out, the provider sends none and reads the pool's labels without planning a change. " +
-			"A new cluster's pool then takes its ClusterType's defaults, and a cluster a `create_token` claims keeps its own. " +
+			"A new cluster's pool then takes its ClusterType's defaults, and a cluster that the apply takes over keeps its own. " +
 			"Set, Terraform owns the pool's whole set, and `{}` removes them all. " +
 			"Removing the argument leaves the labels as they are. " +
 			"A change is made in place. " +
@@ -186,7 +186,7 @@ func nodeTaintsAttribute() schema.ListNestedAttribute {
 		},
 		MarkdownDescription: "Kubernetes taints this worker pool's nodes register with. " +
 			"Left out, the provider sends none and the pool keeps the taints it has, which `effective_taints` reports. " +
-			"A new cluster's pool then takes its ClusterType's defaults, and a cluster a `create_token` claims keeps its own. " +
+			"A new cluster's pool then takes its ClusterType's defaults, and a cluster that the apply takes over keeps its own. " +
 			"Set, Terraform owns the pool's whole set, and `[]` removes them all. " +
 			"Removing the argument after setting it removes them all too, and so does removing the pool's entry or the whole `node_pool`. " +
 			"Import leaves it null. " +

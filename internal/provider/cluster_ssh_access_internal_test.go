@@ -33,7 +33,7 @@ func TestAClusterCreateSendsItsSSHAccess(t *testing.T) {
 		"unset":    {tftypes.NewValue(tftypes.Set{ElementType: sshUserTF}, nil), nil},
 	} {
 		t.Run(name, func(t *testing.T) {
-			var g groupsServer
+			g := groupsServer{absent: true}
 			server := g.start(t)
 			r := withMeta(&clusterResource{}, testClusterMeta(t, server.URL, time.Minute))
 			planRaw, s := testValue(t, r, existingCluster(map[string]tftypes.Value{"ssh_access": tt.planned}))

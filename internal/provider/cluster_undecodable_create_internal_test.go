@@ -66,7 +66,7 @@ func checkUnverifiedClusterAbsent(t *testing.T, got applied) {
 	if err := json.Unmarshal(got.private, &keys); err != nil {
 		t.Fatal(err)
 	}
-	for _, key := range []string{"uid", createRecordKey.name, tagsKey.name, ownershipReceiptKey.name} {
+	for _, key := range []string{"uid", createRecordKey.name} {
 		if len(keys[key]) != 0 {
 			t.Errorf("unverified cluster left private ownership evidence in %q", key)
 		}

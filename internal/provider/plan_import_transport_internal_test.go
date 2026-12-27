@@ -76,12 +76,14 @@ func newDroppedPlanImportRead(t *testing.T, pathSuffix string) (string, *atomic.
 			w.WriteHeader(http.StatusNotFound)
 			return
 		}
-		if req.Method != http.MethodGet || !strings.HasSuffix(req.URL.Path, pathSuffix) {
+		// The list beside the name is dropped too, and is no reason for a diagnostic either.
+		named := strings.HasSuffix(req.URL.Path, pathSuffix)
+		if req.Method != http.MethodGet || !named && !strings.HasSuffix(req.URL.Path+"/existing", pathSuffix) {
 			t.Errorf("unexpected request: %s %s", req.Method, req.URL.Path)
 			http.NotFound(w, req)
 			return
 		}
-		dropped.Store(true)
+		dropped.CompareAndSwap(false, named)
 		var err error
 		dropConnection(w, &err)
 		if err != nil {

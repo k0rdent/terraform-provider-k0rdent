@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"context"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/hashicorp/terraform-plugin-framework-timeouts/resource/timeouts"
@@ -15,11 +16,8 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/schema/validator"
 	"github.com/hashicorp/terraform-plugin-framework/tfsdk"
 	"github.com/hashicorp/terraform-plugin-framework/types"
-)
 
-const (
-	failedWaits = "wait"
-	failedKept  = "keep"
+	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent/cluster"
 )
 
 func onFailedSchemaAttribute() schema.StringAttribute {
@@ -27,17 +25,18 @@ func onFailedSchemaAttribute() schema.StringAttribute {
 		Optional:   true,
 		Validators: []validator.String{stringvalidator.OneOf(failedWaits, failedKept)},
 		MarkdownDescription: "What a plan does with a cluster the platform reports `failed`. `wait` is the default. " +
-			"A kept create can plan replacement only when its original execution failed without cancellation. " +
+			"If the create is what failed or was cancelled, the next plan after the failure window proposes a replacement. A cancelled create has no window. " +
+			"The proof is the create's execution in state, or the stages of the cluster's last operation. " +
 			"Replacement requires the same UID, execution, operation completion time, and `failed` state on the next check. " +
-			"Otherwise `wait` plans an update and warns with the platform's reason. Apply waits up to " + shortDuration(DefaultProvisionalFailureWindow) +
+			"Without proof, `wait` plans an update and warns with the platform's reason. Apply waits up to " + shortDuration(DefaultProvisionalFailureWindow) +
 			" for the cluster to return to `active`. It fails without deleting the cluster if recovery takes longer. " +
 			"The window starts when the operation that failed the cluster completes, using the platform's clock. " +
-			"For pending evidence of a kept create, apply waits through that window and can record the failure. Once recorded, the next normal plan can propose replacement immediately if the evidence still matches. " +
-			"Missing execution ID or completion time means ordinary recovery. If `timeouts.create` ends first, nothing is deleted. Use `keep` to retain a failed cluster. The plan warns and proposes no recovery change. The platform doesn't scale or upgrade a `failed` cluster. " +
-			"You can still change `tags`, `display_name` and `description`. With either value, changing the ClusterType version fails before apply changes the cluster. " +
+			"An apply that runs while the window is open waits for its end, and then fails if the cluster hasn't recovered. " +
+			"Missing execution ID or completion time means ordinary recovery. If `timeouts.create` ends first, nothing is deleted. Use `keep` to retain a failed cluster. The plan warns and proposes no recovery change. If Terraform tainted the cluster, set `keep` first and then run `terraform untaint <address>`. With `wait`, the next plan can replace the cluster also after the untaint. The platform doesn't scale or upgrade a `failed` cluster. " +
+			"You can still change `tags`, `display_name` and `description`. With either value, changing the ClusterType version fails before apply changes the cluster. The one exception is a `security_groups` change that failed and that the plan sends again: the upgrade follows once the cluster is `active`. " +
 			"Set `cluster_type` back to the version in `cluster_type_resolved`. The plan only warns, so `terraform destroy` still works. " +
 			"A different execution or completion time, or missing evidence, prevents replacement. An adopt-only plan doesn't replace a failed create. " +
-			"A cluster left `failed` by cancellation, including the `" + ResourceName(clusterCancelOperationActionSuffix) + "` action or a cancelled create, needs no recovery either way. A legacy pending receipt can still require an additional apply to PATCH the receipt on an active, failed or cancelled cluster. Rotation waits while updating.\n\nNever sent to the platform.",
+			"A cluster left `failed` by a cancelled change, including by the `" + ResourceName(clusterCancelOperationActionSuffix) + "` action, needs no recovery either way.\n\nNever sent to the platform.",
 	}
 }
 
@@ -121,7 +120,8 @@ func (r *clusterResource) planClusterRecovery(ctx context.Context, req resource.
 	}
 	var onCreateTimeout types.String
 	resp.Diagnostics.Append(resp.Plan.GetAttribute(ctx, path.Root(onCreateTimeoutAttribute), &onCreateTimeout)...)
-	policy := failedCreatePlanPolicy{onFailed: onFailed, onCreateTimeout: onCreateTimeout, window: window, wait: wait}
+	policy := failedCreatePlanPolicy{onFailed: onFailed, onCreateTimeout: onCreateTimeout, window: window, wait: wait,
+		groupsAdvice: r.plannedGroupsAdvice(ctx, req, resp, id.ValueString())}
 	v := policy.planCreateVerdict(id.ValueString(), remoteDetail, failure, event, record)
 	resp.Diagnostics.Append(v.diagnostics...)
 	if v.replace {
@@ -154,6 +154,7 @@ type failedCreatePlanPolicy struct {
 	onFailed, onCreateTimeout types.String
 	window                    time.Duration
 	wait                      time.Duration // The window, cut short by the resource's own timeouts.
+	groupsAdvice              string
 }
 
 // failedRecoveryLimit is the timeout that stops an apply's wait for a failed
@@ -191,21 +192,19 @@ func (policy failedCreatePlanPolicy) planCreateVerdict(id, remoteDetail string, 
 	switch {
 	case !failure.waits():
 		summary += " after a cancel"
-		what = "That's what cancelling its operation leaves, so no recovery is planned. A pending receipt can still require an in-place update. " + limits
+		what = "That's what cancelling its operation leaves, so no recovery is planned. " + limits
 	case kept:
-		what = "`on_failed` is `keep`, so no recovery is planned. A pending receipt can still require an in-place update. " + limits
+		what = "`on_failed` is `keep`, so no recovery is planned. " + limits
 	case createFailed:
 		what = fmt.Sprintf("The create operation failed. The platform can still bring it back to `active`. The plan updates it. `terraform apply` waits until it recovers or stays `failed` for %s after its operation completed. "+
-			"If it stays `failed` that long, apply records the failure without deleting the cluster. "+
-			"The next normal plan can replace it if the failure policy allows replacement. "+
-			"The original non-cancelled execution, UID, completion time and failed state must still match. "+
+			"If it stays `failed` that long, the apply fails, and the next plan replaces the cluster while it's still `failed`. "+
 			"If the create timeout ends first, nothing is deleted and the next plan tries again.", shortDuration(policy.window))
 	default:
 		what = fmt.Sprintf("The provider couldn't confirm that the original create operation failed. The platform can still bring it back to `active`. The plan updates it. `terraform apply` waits up to %s for it to recover. If it doesn't, the apply fails and nothing is deleted.", shortDuration(policy.wait))
 	}
 	detail := fmt.Sprintf("The platform reports the cluster `failed`%s. %s", failure.Detail, what)
 	if !createFailed && v.resume {
-		detail += " " + failedAdvice(advanced.record.recoversUnattended(policy.onCreateTimeout))
+		detail += " " + policy.groupsAdvice + failedAdvice(advanced.record.recoversUnattended(policy.onCreateTimeout))
 	}
 	if v.resume {
 		detail += " To skip recovery, set `on_failed = \"keep\"`."
@@ -219,6 +218,38 @@ func failedAdvice(keepsCreates bool) string {
 		return "The provider plans no replacement without proof that this cluster's own create failed. Plan and apply the same configuration to wait again, or run `terraform destroy`."
 	}
 	return replaceAdvice(nameCluster, ResourceName(clusterResourceSuffix))
+}
+
+// failedWriteRefusal is why a write stops at a failed cluster, with the
+// platform's reason and the ways on.
+func (u *clusterUpdate) failedWriteRefusal(live cluster.Observation) error {
+	kept := u.plan.OnFailed.ValueString() == failedKept
+	return fmt.Errorf("the cluster has not settled. It's `failed`%s. No further change was sent. %s %s%s",
+		clusterReadStates.detail(live), u.changesOnAFailedCluster(kept), u.unknownFailureAdvice(),
+		failedAdvice(!kept && u.record.recoversUnattended(u.plan.OnCreateTimeout)))
+}
+
+// changesOnAFailedCluster says how to change the settings a failed cluster
+// still takes, and which planned change is in the way.
+func (u *clusterUpdate) changesOnAFailedCluster(kept bool) string {
+	var refused []string
+	if !u.plan.NodePool.Equal(u.state.NodePool) {
+		refused = append(refused, "`"+nameNodePool+"`")
+	}
+	if storageRaised(u.plan, u.state) {
+		refused = append(refused, "`"+nameStorageCeiling+"`")
+	}
+	const taken = "To change its `tags`, `display_name`, `description` or `create_token` as it is, "
+	takeOut := "take the change to " + strings.Join(refused, " and ") + " out of the configuration"
+	switch {
+	case kept && len(refused) == 0:
+		return "It changed since the plan, so plan again."
+	case kept:
+		return "`on_failed` is `keep`, but a failed cluster takes no change to " + strings.Join(refused, " or ") + ". " + taken + takeOut + "."
+	case len(refused) == 0:
+		return taken + "set `on_failed = \"keep\"`."
+	}
+	return taken + "set `on_failed = \"keep\"` and " + takeOut + "."
 }
 
 func clusterWaitsOutFailed(on bool) func(context.Context, string, privateState) bool {
@@ -235,6 +266,17 @@ func clusterWaitsOutFailed(on bool) func(context.Context, string, privateState) 
 func repairsGroups(ctx context.Context, private privateState, state, onFailed types.String) bool {
 	execution, _ := clusterGroupsExecutionKey.get(ctx, private)
 	return execution != "" && state.ValueString() == failedState && onFailed.ValueString() != failedKept && lastFailed(ctx, private).waits()
+}
+
+func (r *clusterResource) plannedGroupsAdvice(ctx context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse, id string) string {
+	target, _, ok := plannedTarget(ctx, r.meta, tfsdk.Plan(req.State))
+	if !ok {
+		return ""
+	}
+	var configured, held types.List
+	resp.Diagnostics.Append(req.Config.GetAttribute(ctx, path.Root(nameSecurityGroups), &configured)...)
+	resp.Diagnostics.Append(req.State.GetAttribute(ctx, path.Root(nameSecurityGroups), &held)...)
+	return unknownFailureAdvice(target, id, !configured.IsNull(), held)
 }
 
 func (r *clusterResource) planGroupsRepair(ctx context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse, id string, onFailed types.String) bool {

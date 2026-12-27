@@ -47,7 +47,8 @@ func (r *projectResource) Schema(ctx context.Context, _ resource.SchemaRequest, 
 			"id": derivableIDAttribute("Project id, the value the provider block's `project` takes. Unique inside its organization. " +
 				"Set it, or set `create_token` and the provider derives it " +
 				"from that token, the organization, and the project's region. The ID is known after apply if the token is unknown at plan time."),
-			createTokenAttribute: durableCreateTokenAttribute(nameProject, false),
+			createTokenAttribute: durableCreateTokenAttribute(nameProject),
+
 			nameOrganizationID: schema.StringAttribute{
 				Required: true,
 				MarkdownDescription: "The organization to create the project in. A project cannot be " +

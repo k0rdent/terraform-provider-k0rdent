@@ -12,7 +12,6 @@ import (
 
 	"github.com/hashicorp/terraform-plugin-framework/diag"
 
-	"github.com/k0rdent/terraform-provider-k0rdent/internal/createrun"
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent"
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent/behavior"
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent/cluster/template"
@@ -430,12 +429,6 @@ func resolveCredential(env func(string) string) (CredentialSource, diag.Diagnost
 	}
 }
 
-type derivedCreateIDs struct {
-	prior, creating sync.Map
-	handoffs        sync.Map
-	run             func() (*createrun.Run, error)
-}
-
 type Meta struct {
 	Client     *k0rdent.ClientWithResponses
 	apiVersion string
@@ -458,13 +451,10 @@ type Meta struct {
 
 	poolCatalogs memo[string, template.ClusterType]
 
-	caches            familyCaches
-	derivedIDs        *derivedCreateIDs
-	plannedDerivedIDs sync.Map
-	heldPlans         heldPlans
+	caches     familyCaches
+	plannedIDs plannedIDs
+	takeovers  *takeovers
 
-	plannedIDs             plannedIDs
-	takeovers              *takeovers
 	DeleteNonemptyProjects bool
 }
 
@@ -504,11 +494,11 @@ func (m *Meta) RequireProject() (string, diag.Diagnostics) {
 }
 
 type familyCaches struct {
-	vpcTeardown      vpcTeardownMemo
-	pendingVPCOwners sync.Map // clusterTarget scopes with a planned owner create
-
-	heldSizes   sync.Map // pools and sizes of the subnets in state, as subnetNeeds gives them
-	vpcBindings bindingLedger
+	vpcTeardown       vpcTeardownMemo
+	pendingVPCOwners  sync.Map // clusterTarget scopes with a planned owner create
+	missingRemoteVPCs sync.Map // URIs of remote VPCs that a plan of a create didn't find
+	heldSizes         sync.Map // pools and sizes of the subnets in state, as subnetNeeds gives them
+	vpcBindings       bindingLedger
 
 	webhookList webhookListMemo
 

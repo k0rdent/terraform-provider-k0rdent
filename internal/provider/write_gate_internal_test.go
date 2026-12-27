@@ -4,13 +4,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"strings"
-	"sync"
 	"testing"
-	"time"
-
-	"github.com/hashicorp/terraform-plugin-framework/diag"
-	"github.com/hashicorp/terraform-plugin-framework/resource"
-	"github.com/hashicorp/terraform-plugin-framework/types"
 
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent/cluster"
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent/instancegroup"
@@ -90,6 +84,10 @@ func TestAnUpdateIsSentOnlyToASettledCluster(t *testing.T) {
 		if (err == nil) != tc.sent || err != nil && !strings.Contains(err.Error(), "has not settled") {
 			t.Errorf("a write to a cluster in %q, metadata only %t: %v, want sent %t", tc.state, tc.metadataOnly, err, tc.sent)
 		}
+		if advice := "It's `" + tc.state + "`. No further change was sent. Apply again once the cluster is `active`"; err != nil &&
+			tc.state != failedState && !strings.Contains(err.Error(), advice) {
+			t.Errorf("the refusal in %q gives no next step: %v", tc.state, err)
+		}
 	}
 }
 
@@ -120,56 +118,5 @@ func TestAWebhookCreateNeverTakesAnIDListedBeforeIt(t *testing.T) {
 	}
 	if pending, _ := webhookPendingCreateKey.get(t.Context(), resp.Private); pending != "" {
 		t.Errorf("the other subscription %q is recorded as a pending create", pending)
-	}
-}
-
-// A rename's delete and a pending receipt change can reach one cluster at the
-// same time, so the change waits for its turn before it writes.
-func TestAReceiptRotationTakesTurnsWithOtherAddresses(t *testing.T) {
-	t.Parallel()
-	const token = "rotated-token"
-	var mu sync.Mutex
-	patches, tags := 0, map[string]any{createTokenTag(): token, derivedOwnershipTag: "old"}
-	client := testHandlerClient(t, http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
-		mu.Lock()
-		defer mu.Unlock()
-		if req.Method == http.MethodPatch {
-			patches++
-			var sent struct{ Tags map[string]any }
-			if err := json.NewDecoder(req.Body).Decode(&sent); err != nil {
-				t.Error(err)
-			}
-			tags = sent.Tags
-		}
-		writeJSON(w, map[string]any{"id": "c1", "uid": identityHeld, "state": "active", "tags": tags,
-			"selfLink": "/v1/regions/test/projects/test/compute/clusters/c1"})
-	}))
-	r := withMeta(&clusterResource{}, &Meta{Client: client, derivedIDs: &derivedCreateIDs{},
-		Endpoint: "https://api.example.test", Wait: waitConfig{Timeout: 100 * time.Millisecond, Interval: time.Microsecond}})
-	h := heldTestCluster(r, identityHeld)
-	rotate := func() diag.Diagnostics {
-		resp := &resource.UpdateResponse{State: testClusterState(t, "c1", "t")}
-		freshPrivate(t, &resp.Private, nil)
-		ds := clusterReceiptRotationKey.set(t.Context(), resp.Private, clusterReceiptRotation{Receipt: "new", TagDigest: tokenDigest(token)})
-		ds.Append(ownershipReceiptKey.set(t.Context(), resp.Private, "old")...)
-		if ds.HasError() {
-			t.Fatal(ds)
-		}
-		u := &clusterUpdate{r: r, h: h, resp: resp}
-		u.finishReceiptRotation(t.Context(), &clusterModel{State: types.StringValue("active")}, &ds)
-		return ds
-	}
-
-	release, err := takeHandoff(withHandoff(t.Context(), r.meta, derivedIDScope{h.target, clusterResourceSuffix}, h.id))
-	if err != nil {
-		t.Fatal(err)
-	}
-	ds := rotate()
-	release()
-	if patches != 0 || !strings.Contains(diagText(ds), errHandoffWait.Error()) {
-		t.Fatalf("sent %d changes while another address was writing: %s", patches, diagText(ds))
-	}
-	if ds := rotate(); ds.HasError() || patches != 1 || tags[derivedOwnershipTag] != "new" {
-		t.Errorf("after the other address finished, %d changes sent, receipt %v: %s", patches, tags[derivedOwnershipTag], diagText(ds))
 	}
 }

@@ -17,29 +17,36 @@ type securityGroupResource struct {
 }
 
 type securityGroupModel struct {
-	UID                 types.String `tfsdk:"uid"`
-	CreateReceiptDigest types.String `tfsdk:"create_receipt_digest"`
-	CreateTokenDigest   types.String `tfsdk:"create_token_digest"`
-	settlement          createSettlement
-	ID                  types.String   `tfsdk:"id"`
-	CreateToken         types.String   `tfsdk:"create_token"`
-	Region              types.String   `tfsdk:"region"`
-	Project             types.String   `tfsdk:"project"`
-	DisplayName         types.String   `tfsdk:"display_name"`
-	Description         types.String   `tfsdk:"description"`
-	Tags                types.Map      `tfsdk:"tags"`
-	TagsAll             types.Map      `tfsdk:"tags_all"`
-	Ingress             []ruleModel    `tfsdk:"ingress"`
-	Egress              []ruleModel    `tfsdk:"egress"`
-	Timeouts            timeouts.Value `tfsdk:"timeouts"`
-	OnCreateTimeout     types.String   `tfsdk:"on_create_timeout"`
+	UID         types.String `tfsdk:"uid"`
+	settlement  createSettlement
+	ID          types.String `tfsdk:"id"`
+	CreateToken types.String `tfsdk:"create_token"`
+
+	Region          types.String   `tfsdk:"region"`
+	Project         types.String   `tfsdk:"project"`
+	DisplayName     types.String   `tfsdk:"display_name"`
+	Description     types.String   `tfsdk:"description"`
+	Tags            types.Map      `tfsdk:"tags"`
+	TagsAll         types.Map      `tfsdk:"tags_all"`
+	Ingress         []ruleModel    `tfsdk:"ingress"`
+	Egress          []ruleModel    `tfsdk:"egress"`
+	Timeouts        timeouts.Value `tfsdk:"timeouts"`
+	OnCreateTimeout types.String   `tfsdk:"on_create_timeout"`
 	securityGroupReadFields
 
-	receipt, createToken string
+	createToken string
+	// liveTags are the string tags of the group that was read.
+	liveTags types.Map
 }
 
 func (m securityGroupModel) metadata() tenantMetadata {
 	return taggedMetadata(m.DisplayName, m.Description, m.Tags, m.TagsAll)
+}
+
+// liveMetadata is what the platform has. If none of the group's tags is a
+// string, metadata() shows the configured tags in their place.
+func (m securityGroupModel) liveMetadata() tenantMetadata {
+	return taggedMetadata(m.DisplayName, m.Description, m.liveTags, m.liveTags)
 }
 
 type ruleModel struct {
@@ -55,7 +62,8 @@ type ruleModel struct {
 const (
 	securityGroupSettleFailure = "The security group did not settle after the change"
 	securityGroupRecoveryText  = "Recovering the security group updates `display_name`, `description`, `tags` and " +
-		"the `ingress` and `egress` rules to the configuration. Recovery fails if the platform doesn't report those " +
+		"the `ingress` and `egress` rules to the configuration. What the configuration leaves out stays, including the " +
+		"rules of a direction without blocks, and the next plan shows its removal. Recovery fails if the platform doesn't report those " +
 		"values as planned afterward. The plan refuses a VPC's default group, which the platform owns."
 )
 
@@ -67,7 +75,7 @@ func securityGroupCreateToken(found *securitygroup.Group, id string) string {
 }
 
 func (m securityGroupModel) scoped() scopedFields {
-	return scopedFields{m.Region, m.Project, m.ID.ValueString(), m.UID.ValueString(), m.State, m.Timeouts, m.settlement, m.CreateReceiptDigest.ValueString(), m.CreateTokenDigest.ValueString()}
+	return scopedFields{m.Region, m.Project, m.ID.ValueString(), m.UID.ValueString(), m.State, m.Timeouts, m.settlement}
 }
 
 func (r *securityGroupResource) readSecurityGroup(ctx context.Context, read stateRead[securitygroup.Group], prior securityGroupModel) (securityGroupModel, bool, diag.Diagnostics) {
@@ -84,10 +92,8 @@ func (r *securityGroupResource) projectSecurityGroup(got *securitygroup.Group, p
 	out, diags := securityGroupState(*got, prior, r.meta.defaultTags())
 	out.settlement = observedSettlement(securityGroupStates, *got)
 	out.UID = uidValue(got.Uid)
-	out.CreateReceiptDigest = knownOrNull(prior.CreateReceiptDigest)
-	out.CreateTokenDigest = knownOrNull(prior.CreateTokenDigest)
 	out.createToken = securityGroupCreateToken(got, got.Id)
-	out.receipt = ownershipReceipt(presentMap(got.Tags))
+	out.liveTags = types.MapValueMust(types.StringType, mapElements(tagAnswerOfRequired(got.Tags).tags))
 	return out, diags
 }
 
@@ -144,12 +150,13 @@ func securityGroupState(g securitygroup.Group, prior securityGroupModel, default
 	}
 
 	return securityGroupModel{
-		ID:                      types.StringValue(g.Id),
-		CreateToken:             types.StringNull(),
-		Region:                  prior.Region,
-		Project:                 prior.Project,
-		Timeouts:                prior.Timeouts,
-		OnCreateTimeout:         prior.OnCreateTimeout,
+		ID:              types.StringValue(g.Id),
+		CreateToken:     types.StringNull(),
+		Region:          prior.Region,
+		Project:         prior.Project,
+		Timeouts:        prior.Timeouts,
+		OnCreateTimeout: prior.OnCreateTimeout,
+
 		DisplayName:             md.DisplayName,
 		Description:             md.Description,
 		Tags:                    md.Tags,

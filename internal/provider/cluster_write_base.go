@@ -11,6 +11,9 @@ import (
 )
 
 func (u *clusterUpdate) checkWriteBase(ctx context.Context, live cluster.Observation) error {
+	if tags, ok := ctx.Value(clusterTokenPatchKey{}).(map[string]string); ok {
+		return checkTokenBase(live, tags)
+	}
 	version, upgrading := ctx.Value(clusterVersionBaseKey{}).(clusterVersionBase)
 	if !upgrading {
 		version = u.versionBase()
@@ -107,12 +110,20 @@ func (u *clusterUpdate) checkMetadataBase(ctx context.Context, live cluster.Obse
 		if diags.HasError() {
 			return errors.New("could not read the saved tags. Plan again before changing tags")
 		}
-		// Compare tenant tags only. The ownership permit checks the provider's
-		// receipt and token independently.
+		// Compare tenant tags only. The provider's own tag isn't the user's to change.
 		got := tagAnswerOfRequired(live.Tags).tags
 		if !maps.Equal(got, tagAnswerOf(before).tags) && !maps.Equal(got, tagAnswerOf(md.Tags).tags) {
 			return staleClusterField("tags")
 		}
+	}
+	return nil
+}
+
+// checkTokenBase refuses the token write when the cluster's other tags moved
+// since the read it was built from, because a tag write replaces them all.
+func checkTokenBase(live cluster.Observation, tags map[string]string) error {
+	if !maps.Equal(tagAnswerOfRequired(live.Tags).tags, tagAnswerOfRequired(tags).tags) {
+		return staleClusterField("tags")
 	}
 	return nil
 }

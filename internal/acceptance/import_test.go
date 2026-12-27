@@ -10,6 +10,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/hashicorp/hcl/v2"
 	"github.com/hashicorp/hcl/v2/hclwrite"
 	fwresource "github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-testing/config"
@@ -114,17 +115,40 @@ func (c importCase) identityHCL() string {
 
 func (c importCase) adoption() string {
 	adoption := fmt.Sprintf(`
-removed {
-  from = %s.test
-  lifecycle { destroy = false }
-}
 import {
   to = %s.adopted
   identity = {
 %s  }
 }
-`, c.resourceType, c.resourceType, c.identityHCL())
-	return c.adopted() + string(hclwrite.Format([]byte(adoption)))
+`, c.resourceType, c.identityHCL())
+	return c.adopted() + c.removed() + string(hclwrite.Format([]byte(adoption)))
+}
+
+// removed drops the row of the resource under test and leaves its object.
+func (c importCase) removed() string {
+	return string(hclwrite.Format(fmt.Appendf(nil, `
+removed {
+  from = %s.test
+  lifecycle { destroy = false }
+}
+`, c.resourceType)))
+}
+
+// letGo is the configuration without the resource under test. A step that
+// generates configuration keeps the row it had and imports the object to a new
+// address, and two rows can't hold one object.
+func (c importCase) letGo(t *testing.T) string {
+	t.Helper()
+	file, diags := hclwrite.ParseConfig([]byte(c.imported()), "main.tf", hcl.InitialPos)
+	if diags.HasErrors() {
+		t.Fatal(diags)
+	}
+	block := file.Body().FirstMatchingBlock("resource", []string{c.resourceType, "test"})
+	if block == nil {
+		t.Fatalf("no %s in:\n%s", c.addr(), c.imported())
+	}
+	file.Body().RemoveBlock(block)
+	return string(file.Bytes()) + c.removed()
 }
 
 func (c importCase) run(t *testing.T) {
@@ -184,7 +208,7 @@ func (c importCase) run(t *testing.T) {
 	}
 
 	generate := resource.TestStep{
-		Config:            beforeSDKImport(c.imported()),
+		Config:            beforeSDKImport(c.letGo(t)),
 		ResourceName:      c.addr(),
 		ImportState:       true,
 		ImportStateIdFunc: importID,

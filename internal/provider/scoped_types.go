@@ -19,13 +19,9 @@ type scopedOps[M scopedModel, B any] struct {
 	resumeRead          func(ctx context.Context, t clusterTarget, at, prior M) (M, bool, diag.Diagnostics)
 	afterCreateRead     func(ctx context.Context, t clusterTarget, got M) diag.Diagnostics
 	ownedBy, ownedValue string
-	derivedDeletes      bool
-	stateTags           func(M) (string, string)
-	objectReceipt       func(B) string
+	refused             func(ctx context.Context, t clusterTarget, at M, diags *diag.Diagnostics)
 	// stops reports a replacement that must not delete, see nameView.
 	stops func(ctx context.Context, req resource.DeleteRequest, diags *diag.Diagnostics) bool
-
-	refused func(ctx context.Context, t clusterTarget, at M, diags *diag.Diagnostics)
 
 	// takesUpdate reports a failed change that the platform's own state guard
 	// lets the next update repair. A kind that sets it also waits for a change
@@ -34,6 +30,9 @@ type scopedOps[M scopedModel, B any] struct {
 	// staleRepair refuses to repair an object that no longer holds the settings
 	// whose change failed. File stores have an etag for this.
 	staleRepair func(prior M, body B) error
+	// sameFailure reports whether a failed object still shows that its create is
+	// what failed. It's nil for a kind whose state says that by itself.
+	sameFailure func(ctx context.Context, private privateState, body B) bool
 }
 
 type scopedModel interface {
@@ -47,11 +46,6 @@ type scopedFields struct {
 	state           types.String
 	timeouts        timeouts.Value
 	settlement      createSettlement
-	// receiptDigest is empty for a kind with no tag to carry a receipt.
-	receiptDigest string
-	// tokenDigest is empty for a kind with no create token tag, and for a
-	// row that never recorded one.
-	tokenDigest string
 }
 
 // Keep the wire verdict with the projected model. A later GET can have a

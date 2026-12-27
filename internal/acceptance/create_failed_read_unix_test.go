@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -60,15 +61,15 @@ func failedReadKeepsTheObject(t *testing.T, tc interruptedPostCase, skip int32) 
 	if ok {
 		t.Fatalf("the create passed although a read failed:\n%s", out)
 	}
-	before := c.cliInstance(tc.address)
-	if before.Status != "tainted" {
+	if before := c.cliInstance(tc.address); before.Status != "tainted" {
 		t.Fatalf("instance = %+v, want it tainted", before)
 	}
+	uid := c.holds(tc.address, tc.api)
 	requireKeepAdvice(t, out)
 	c.must("untaint", tc.address)
 	c.must("apply", "-auto-approve")
-	if after := c.cliInstance(tc.address); after.Attributes.UID != before.Attributes.UID || after.Status == "tainted" {
-		t.Errorf("instance = %+v after the advised steps, want the same object %s", after, before.Attributes.UID)
+	if rows := c.rowsAt(tc.address); !slices.Equal(rows, []heldRow{{uid: uid}}) || c.holds(tc.address, tc.api) != uid {
+		t.Errorf("state holds %+v after the advised steps, want the same object %s", rows, uid)
 	}
 }
 
@@ -92,53 +93,21 @@ func requireKeepAdvice(t *testing.T, out string) {
 	}
 }
 
-// A claim records the object after its receipt change was sent. A read that
-// fails then taints the row, and the advised steps keep the object.
+// A read that fails after a takeover's write ends the apply without a row, so
+// there's nothing to untaint. The next plain apply takes the same object over.
 func TestAccCreate_FailedReadKeepsAClaimedObject(t *testing.T) {
 	fakeOnly(t, "it changes the fake's answer to a read")
 	t.Parallel()
 	eachAdoptingKind(t, func(t *testing.T, k adoptingKind) {
-		tainted := 0
-		for failing := int32(1); failing <= 4; failing++ {
-			c := newCLIRun(t)
-			id := fmt.Sprintf("acc-claim-read-%s-%d", k.name, failing)
-			var claiming, patched atomic.Bool
-			var reads atomic.Int32
-			proxyClusterRequests(t, c, nil, func(w http.ResponseWriter, r *http.Request) bool {
-				if r.URL.Path != k.collection+"/"+id || !claiming.Load() {
-					return false
-				}
-				if r.Method == http.MethodPatch {
-					patched.Store(true)
-				}
-				if r.Method != http.MethodGet || !patched.Load() || reads.Add(1) != failing {
-					return false
-				}
-				answerServerError(t, w)
-				return true
-			})
-			c.destroyOnCleanup() // It runs before the proxy closes.
-			address := k.resource + ".a"
-			writeAliased(c, k.block("a", id, ""))
-			c.must("apply", "-auto-approve")
-			before := c.cliInstance(address).Attributes.UID
-			c.must("state", "rm", address)
-			claiming.Store(true)
-			out, ok := c.run("apply", "-auto-approve")
-			claiming.Store(false)
-			if ok || len(k.addresses(c)) == 0 || c.cliInstance(address).Status != "tainted" {
-				continue // The claim finished, or it kept no row to replace.
-			}
-			tainted++
-			requireKeepAdvice(t, out)
-			c.must("untaint", address)
-			c.must("apply", "-auto-approve")
-			if after := c.cliInstance(address); after.Attributes.UID != before || after.Status == "tainted" {
-				t.Errorf("read %d: instance = %+v after the advised steps, want the same object %s", failing, after, before)
-			}
+		// The run without a fault shows how many reads there are. Each of them then
+		// has to stop a run.
+		reads := claimWithAFailedRead(t, k, 0)
+		t.Logf("a takeover reads the object %d times after its write", reads)
+		if reads < k.claimReads || reads > 10 {
+			t.Errorf("the takeover read the object %d times after its write, want %d: while it waits, after it, and before the row is saved", reads, k.claimReads)
 		}
-		if tainted == 0 {
-			t.Error("no failed read tainted a claimed object")
+		for failing := range reads {
+			claimWithAFailedRead(t, k, failing+1)
 		}
 		for _, fault := range []string{"deleting", "failed", "another UID"} {
 			t.Run(fault, func(t *testing.T) { lostClaimGetsNoKeepAdvice(t, k, fault) })
@@ -146,12 +115,83 @@ func TestAccCreate_FailedReadKeepsAClaimedObject(t *testing.T) {
 	})
 }
 
-// Reads after the receipt change show an object that isn't worth keeping.
+// claimWithAFailedRead fails one read after the platform has answered the
+// takeover's write, and the takeover ends there without a row. With 0 none fails,
+// and it finishes. It returns how many of these reads there were.
+func claimWithAFailedRead(t *testing.T, k adoptingKind, failing int32) int32 {
+	t.Helper()
+	c := newCLIRun(t)
+	id := fmt.Sprintf("acc-claim-read-%s-%d", k.name, failing)
+	object, address := k.collection+"/"+id, k.resource+".a"
+	var claiming, patched atomic.Bool
+	var reads, failed atomic.Int32
+	proxyClusterRequests(t, c, func(resp *http.Response) error {
+		if claiming.Load() && resp.Request.Method == http.MethodPatch && resp.Request.URL.Path == object && resp.StatusCode/100 == 2 {
+			patched.Store(true)
+		}
+		return nil
+	}, func(w http.ResponseWriter, r *http.Request) bool {
+		if r.URL.Path != object || !claiming.Load() || r.Method != http.MethodGet || !patched.Load() || reads.Add(1) != failing {
+			return false
+		}
+		answerServerError(t, w)
+		failed.Add(1)
+		return true
+	})
+	c.destroyOnCleanup() // It runs before the proxy closes.
+	writeAliased(c, k.block("a", id, ""))
+	c.must("apply", "-auto-approve")
+	uid := c.holds(address, object)
+	c.must("state", "rm", address)
+	writeAliased(c, k.block("a", id, claimEditedTags)) // A takeover writes only what differs.
+	claiming.Store(true)
+	out, code := c.runCode("apply", "-auto-approve")
+	claiming.Store(false)
+	faults := min(failing, 1)
+	if !patched.Load() || failed.Load() != faults || code != int(faults) {
+		t.Fatalf("the takeover exited %d after a write (%t) and %d reads, %d of them failed, want %d for read %d:\n%s",
+			code, patched.Load(), reads.Load(), failed.Load(), faults, failing, out)
+	}
+	if faults == 0 {
+		tookOver(t, c, k, id, uid)
+		return reads.Load()
+	}
+	if rows := c.rowsAt(address); len(rows) != 0 || strings.Contains(out, "terraform untaint") {
+		t.Errorf("read %d: the stopped takeover left rows %+v:\n%s", failing, rows, out)
+	}
+	takesOverAgain(t, c, k, id, uid)
+	return reads.Load()
+}
+
+// tookOver checks that the takeover has its row, untainted, for the object that
+// was there, and that it made the edit.
+func tookOver(t *testing.T, c *cliRun, k adoptingKind, id, uid string) {
+	t.Helper()
+	object, address := k.collection+"/"+id, k.resource+".a"
+	if rows := c.rowsAt(address); !slices.Equal(rows, []heldRow{{uid: uid}}) || c.holds(address, object) != uid {
+		t.Errorf("state holds %+v after the takeover, want the same object %s", rows, uid)
+	}
+	if tags, found := platformRow(t, object)["tags"].(map[string]any); !found || tags["team"] != "edited" {
+		t.Errorf("the takeover left the tags %v, want the edit", tags)
+	}
+	requireOneObject(t, c, k, id)
+}
+
+// takesOverAgain is the plain apply after a takeover that stopped. It takes the
+// same object over, untainted.
+func takesOverAgain(t *testing.T, c *cliRun, k adoptingKind, id, uid string) {
+	t.Helper()
+	c.must("apply", "-auto-approve")
+	tookOver(t, c, k, id, uid)
+}
+
+// Reads after a takeover's write show an object that isn't worth keeping.
 func lostClaimGetsNoKeepAdvice(t *testing.T, k adoptingKind, fault string) {
 	c := newCLIRun(t)
 	id := "acc-claim-lost-" + k.name + "-" + strings.ToLower(fault[:3])
 	api := k.collection + "/" + id
 	var claiming, patched atomic.Bool
+	var forged atomic.Int32
 	proxyClusterRequests(t, c, func(resp *http.Response) error {
 		if resp.Request.URL.Path != api || !claiming.Load() {
 			return nil
@@ -163,21 +203,32 @@ func lostClaimGetsNoKeepAdvice(t *testing.T, k adoptingKind, fault string) {
 		if !patched.Load() || !pipelineResponseIs(resp, http.MethodGet, api, http.StatusOK) {
 			return nil
 		}
-		return editPipelineResponseBody(resp, func(row map[string]any) { loseObject(row, fault) })
+		if err := editPipelineResponseBody(resp, func(row map[string]any) { loseObject(row, fault) }); err != nil {
+			return err
+		}
+		forged.Add(1)
+		return nil
 	}, nil)
 	c.destroyOnCleanup()
 	writeAliased(c, k.block("a", id, ""))
 	c.must("apply", "-auto-approve")
+	uid := c.holds(k.resource+".a", api)
 	c.must("state", "rm", k.resource+".a")
+	writeAliased(c, k.block("a", id, claimEditedTags))
 	claiming.Store(true)
 	out, ok := c.run("apply", "-auto-approve")
 	claiming.Store(false)
-	if ok || !patched.Load() {
-		t.Fatalf("the claim passed, or sent no receipt change (%t):\n%s", patched.Load(), out)
+	if ok || !patched.Load() || forged.Load() == 0 {
+		t.Fatalf("the claim passed, sent no write (%t) or never read %s (%d reads):\n%s", patched.Load(), fault, forged.Load(), out)
 	}
 	if strings.Contains(out, "terraform untaint") {
 		t.Errorf("the error gives steps to keep an object that reads %s:\n%s", fault, out)
 	}
+	if rows := c.rowsAt(k.resource + ".a"); len(rows) != 0 {
+		t.Errorf("the stopped takeover left rows %+v:\n%s", rows, out)
+	}
+	// The platform's own object never changed, so a plain apply takes it over.
+	takesOverAgain(t, c, k, id, uid)
 }
 
 func loseObject(row map[string]any, fault string) {

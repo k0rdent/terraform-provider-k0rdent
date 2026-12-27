@@ -261,7 +261,7 @@ func TestPlatformOwnedNetworkRealModeSkipsBeforeApply(t *testing.T) {
 	t.Parallel()
 	if os.Getenv("PLATFORM_OWNED_REAL_CHILD") == "1" {
 		realAPI = true
-		TestAccPlatformOwned_NetworkNotInStateFailsAtPlan(t)
+		TestAccPlatformOwned_NetworkNotInStateIsRefused(t)
 		return
 	}
 	cmd := exec.Command(os.Args[0], "-test.run=^TestPlatformOwnedNetworkRealModeSkipsBeforeApply$", "-test.v")
@@ -310,9 +310,9 @@ func TestPlatformOwnedCleanupFailure(t *testing.T) {
 }
 
 // A configuration that names a network the platform made for a cluster,
-// without importing it, fails at plan with the import to run. `terraform
-// destroy` runs that plan first and fails too, and `-refresh=false` skips it.
-func TestAccPlatformOwned_NetworkNotInStateFailsAtPlan(t *testing.T) {
+// without importing it, warns at plan. The apply fails with the import to run and
+// sends nothing. `terraform destroy` still works, with and without a refresh.
+func TestAccPlatformOwned_NetworkNotInStateIsRefused(t *testing.T) {
 	fakeOnly(t, "the platform names its own VPC")
 	t.Parallel()
 	if runtime.GOOS == "windows" {
@@ -321,34 +321,37 @@ func TestAccPlatformOwned_NetworkNotInStateFailsAtPlan(t *testing.T) {
 	const cluster = "acc-owned-unheld"
 	id := "vpc-" + cluster + "-net"
 	c := newCLIRun(t)
-	c.write(clusterConfig(cluster, 1))
-	if out, ok := c.run("apply", "-auto-approve"); !ok {
-		t.Fatalf("the cluster's create failed:\n%s", out)
-	}
+	network := "/v1/regions/" + accRegion + "/projects/" + accProject + "/networking/networks/" + id
+	neverSent := c.sendsNothingTo(network)
 	t.Cleanup(func() { platformOwnedCleanup(t, c) })
-	c.write(clusterConfig(cluster, 1) + fmt.Sprintf(`
+	named := clusterConfig(cluster, 1) + fmt.Sprintf(`
 resource %q "adopted" {
   id   = %q
   evpn = { service_type = "l2vpn", vlan_id = "4002" }
 }
-`, networkType, id))
-	refusal := []string{fmt.Sprintf("Error: The network %q is owned by the platform", id),
-		"terraform import <address> " + accRegion + "/" + accProject + "/" + id}
-	out, code := c.runCode("plan")
-	if code != 1 {
-		t.Errorf("the plan exited %d, want 1:\n%s", code, out)
+`, networkType, id)
+	owned := fmt.Sprintf("The network %q is owned by the platform", id)
+	advice := "terraform import <address> " + accRegion + "/" + accProject + "/" + id
+	for _, refresh := range []string{"-refresh=true", "-refresh=false"} {
+		c.write(clusterConfig(cluster, 1))
+		c.must("apply", "-auto-approve")
+		writes := countWrites(t, network)
+		sentNothing := c.sendsNothingTo(network)
+		c.write(named)
+		c.step("plan over the platform's network", 0, "Warning: "+owned, "plan", refresh)
+		out, code := c.runCode("apply", "-auto-approve", refresh)
+		if code != 1 {
+			t.Errorf("the apply %s exited %d, want 1:\n%s", refresh, code, out)
+		}
+		mustSay(t, "the apply "+refresh, out, "Error: "+owned, advice)
+		if n := countWrites(t, network); n != writes {
+			t.Errorf("the apply %s sent %d writes to the network, want none", refresh, n-writes)
+		}
+		sentNothing("the plan and the apply " + refresh)
+		c.step("destroy "+refresh, 0, "Destroy complete! Resources: 1 destroyed.", "destroy", "-auto-approve", refresh)
+		requireNoManagedState(t, c)
 	}
-	mustSay(t, "the plan", out, refusal...)
-	out, code = c.runCode("destroy", "-auto-approve")
-	if code != 1 {
-		t.Errorf("terraform destroy exited %d, want 1:\n%s", code, out)
-	}
-	mustSay(t, "terraform destroy", out, refusal...)
-	out, code = c.runCode("destroy", "-auto-approve", "-refresh=false")
-	if code != 0 {
-		t.Fatalf("terraform destroy -refresh=false exited %d, want 0:\n%s", code, out)
-	}
-	mustSay(t, "terraform destroy -refresh=false", out, "Destroy complete! Resources: 1 destroyed.")
+	neverSent("the whole sequence, with both clusters and their destroys,")
 }
 
 func platformOwnedCleanup(t *testing.T, c *cliRun) {

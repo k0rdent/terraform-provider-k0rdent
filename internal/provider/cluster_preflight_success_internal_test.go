@@ -69,10 +69,10 @@ func checkPreflightVerdict(t *testing.T, got keptResult, status string) {
 	text := protoDiagText(got.applied.diags)
 	errs := diagnosticErrors(got.applied.diags)
 	warned := strings.Contains(text, failedCreateSummary)
-	claimed := strings.Contains(text, "with its UID and failed create operation")
+	claimed := strings.Contains(text, "State records the failure")
 	if status == "running" {
-		if len(errs) != 0 || !warned || !claimed {
-			t.Errorf("expected a warning that apply recorded the failed create, got %s", text)
+		if len(errs) != 1 || !warned || !claimed {
+			t.Errorf("expected an error that apply recorded the failed create, got %s", text)
 		}
 		if got.record.Execution != pendingExecution || !got.record.CompletedAt.Equal(pendingCompleted) {
 			t.Errorf("expected the original failure evidence, got %+v", got.record)

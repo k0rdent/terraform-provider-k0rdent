@@ -15,7 +15,7 @@ func TestReplacementWarningsExplainBothOrders(t *testing.T) {
 		e := existing{kind: kind, id: "one", state: creatingState, tagged: true}
 		warnings := []func(*diag.Diagnostics){e.warnReplacing, e.warnUnownedReplacement}
 		if kind == nameCluster {
-			warnings = append(warnings, func(ds *diag.Diagnostics) { e.warnTokenMatch(ds, false) })
+			warnings = append(warnings, e.warnTokenMatch)
 		}
 		for _, warn := range warnings {
 			var ds diag.Diagnostics
@@ -37,20 +37,30 @@ func TestUnprovedConfiguredStopGivesNoUntaint(t *testing.T) {
 	plan := finishPlan(t)
 	st := tfsdk.State{Schema: plan.Schema}
 	f := createFinish[finishModel]{wait: func(_ context.Context, _ string) error { return stoppedWaiting{last: creatingState} }}
-	f.finish(t.Context(), convergingCreate{kind: "subnet", resourceName: "subnet", importID: func(id string) string { return "r/p/n/" + id }}, createDone, createdAs{id: "one"}, createRecording{plan: plan, state: &st, private: memPrivate{}, diags: &ds})
+	f.finish(t.Context(), convergingCreate{kind: "subnet", resourceName: "subnet", importID: func(id string) string { return "r/p/n/" + id }}, createdAs{id: "one"}, createRecording{plan: plan, state: &st, private: memPrivate{}, diags: &ds})
 	if !ds.HasError() || !st.Raw.IsNull() || strings.Contains(diagText(ds), "untaint") || !strings.Contains(diagText(ds), "No state") {
 		t.Errorf("null row got retained-row advice: %s", diagText(ds))
 	}
 }
 
-func TestDerivedImportOnlyRecoveryUsesScope(t *testing.T) {
-	for _, prefix := range []string{"org/", "r/p/network/"} {
-		c := convergingCreate{kind: "project", key: createKey{id: "tf-id", derived: true, durableToken: true}, requireImport: true, importID: func(id string) string { return prefix + id }}
+// A create whose answer and read are both lost gives the next step that works:
+// the token finds a derived ID again, and a configured ID without a token ends
+// at `adopt_uid`.
+func TestAnUnconfirmedCreateSaysHowTheNextRunFindsIt(t *testing.T) {
+	for name, tc := range map[string]struct {
+		key           createKey
+		says, silence string
+	}{
+		"derived ID":    {createKey{id: "tf-id", derived: true, durableToken: true}, "Plan again with the same", "import"},
+		"configured ID": {createKey{id: "mine"}, "gives the `adopt_uid` line", createTokenAttribute},
+	} {
+		c := convergingCreate{kind: nameProject, key: tc.key, importID: func(id string) string { return "org/" + id }}
 		var ds diag.Diagnostics
 		c.addUnconfirmed(&ds, errors.New("lost"), &createLookup{err: errors.New("unreadable")})
-		containsAll(t, "import", diagText(ds), "Nothing is recorded", "terraform import <address> "+prefix+"tf-id")
-		if strings.Contains(diagText(ds), "next apply can recover") {
-			t.Error(diagText(ds))
+		text := diagText(ds)
+		containsAll(t, name, text, "Nothing is recorded", tc.key.id, tc.says)
+		if strings.Contains(text, tc.silence) {
+			t.Errorf("%s: the error mentions %q: %s", name, tc.silence, text)
 		}
 	}
 }

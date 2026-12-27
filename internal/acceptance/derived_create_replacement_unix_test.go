@@ -15,7 +15,9 @@ import (
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/provider"
 )
 
-func TestAccGeneratedCreate_PlansInGroupWritableDirectory(t *testing.T) {
+// The provider keeps no files of its own, so who else can write to the working
+// directory or to TF_DATA_DIR makes no difference.
+func TestAccGeneratedCreate_WorksInGroupWritableDirectory(t *testing.T) {
 	fakeOnly(t, "it creates and deletes a derived-ID network against the fake")
 	t.Parallel()
 	c := newCLIRun(t)
@@ -26,25 +28,12 @@ func TestAccGeneratedCreate_PlansInGroupWritableDirectory(t *testing.T) {
 	c.addEnv("TF_DATA_DIR", "relative-cli-data")
 	c.addEnv("TF_VAR_create_token", token)
 	c.write(generatedCreateConfig(networkType, token, generatedNetworkFabric, true))
-	out, code := c.runCode("plan")
-	if code != 1 {
-		t.Fatalf("plan with shared parents exited %d, want 1:\n%s", code, out)
-	}
-	mustSay(t, "derived create plan", out, "Could not reserve the derived create ID", "Set TF_DATA_DIR", "protected parent directories")
-	requireNoManagedState(t, c)
-
-	data := t.TempDir()
-	c.addEnv("TF_DATA_DIR", data)
 	c.destroyOnCleanup()
+	c.must("plan")
 	c.must("apply", "-auto-approve")
-	c.addEnv("TF_DATA_DIR", "relative-cli-data")
-	defer c.addEnv("TF_DATA_DIR", data)
-	out, code = c.runCode("destroy", "-auto-approve")
-	if code != 1 {
-		t.Fatalf("destroy with shared parents exited %d, want 1:\n%s", code, out)
-	}
-	mustSay(t, "derived delete", out, "Could not check the derived create before deleting", "Set TF_DATA_DIR", "protected parent directories")
-	c.must("state", "show", networkAddr)
+	c.must("plan", "-detailed-exitcode")
+	c.must("destroy", "-auto-approve")
+	requireNoManagedState(t, c)
 }
 
 func TestAccGeneratedCreate_RefusesSameTokenReplacement(t *testing.T) {
@@ -66,6 +55,8 @@ func TestAccGeneratedCreate_RefusesSameTokenReplacement(t *testing.T) {
 	}
 }
 
+// Terraform doesn't tell the provider about a taint, so that replacement can't be
+// refused. It takes the same object over and writes nothing.
 func TestAccGeneratedCreate_RefusesSameTokenForOtherReplacementTriggers(t *testing.T) {
 	fakeOnly(t, "it checks the original fake object survives a refused replacement")
 	t.Parallel()
@@ -115,18 +106,21 @@ func checkSameTokenReplacement(t *testing.T, tc generatedCreateCase, mode string
 	switch mode {
 	case "taint":
 		c.must("taint", address)
-		t.Cleanup(func() { c.must("untaint", address) })
 	case "triggered":
 		c.write(tc.parent + strings.Replace(cfg, fmt.Sprintf(trigger, "original"), fmt.Sprintf(trigger, "changed"), 1))
 		t.Cleanup(func() { c.write(tc.parent + cfg) })
 	default:
 		args = append(args, "-replace="+address)
 	}
-	out, code := c.runCode(args...)
-	if code != 1 {
-		t.Errorf("replacement exited %d, want 1:\n%s", code, out)
+	want, says := 1, []string{"Change `create_token`", "destroy-first"}
+	if mode == "taint" {
+		want, says = 0, []string{"The replacement adopted the same object"}
 	}
-	mustSay(t, "replacement refusal", out, "Change `create_token`", "destroy-first")
+	out, code := c.runCode(args...)
+	if code != want {
+		t.Errorf("replacement exited %d, want %d:\n%s", code, want, out)
+	}
+	mustSay(t, "replacement", out, says...)
 	requireGeneratedCreatePosts(t, recorder, tc.collection, http.StatusCreated)
 	for _, request := range recorder.snapshot() {
 		if request.method == http.MethodDelete && request.path == api {
@@ -136,81 +130,55 @@ func checkSameTokenReplacement(t *testing.T, tc generatedCreateCase, mode string
 	if got := fakeUID(t, api); got != uid {
 		t.Errorf("replacement changed UID from %q to %q", uid, got)
 	}
-	mustSay(t, "state after refusal", c.must("state", "show", "-no-color", address), id)
+	mustSay(t, "state after the replacement", c.must("state", "show", "-no-color", address), id)
+	if mode == "taint" {
+		c.step("plan after the takeover", 0, "No changes", "plan", "-detailed-exitcode")
+	}
 }
 
-func TestAccGeneratedCreate_RefusesSharedTokenAcrossProviderAliases(t *testing.T) {
-	fakeOnly(t, "it checks a rejected pair of aliases sends no creates")
+func TestAccGeneratedCreate_RefusesSharedTokenAcrossAddresses(t *testing.T) {
+	fakeOnly(t, "it checks a rejected pair of addresses sends no creates")
 	t.Parallel()
 	for _, tc := range generatedCreateCases() {
 		if tc.resource != networkType && tc.resource != fileStoreType {
 			continue
 		}
-		for _, variant := range []string{"independent", "ordered", "ordered-temporary"} {
+		for _, variant := range []string{"independent", "ordered"} {
 			t.Run(tc.name+"/"+variant, func(t *testing.T) {
 				t.Parallel()
-				checkSharedTokenAliases(t, tc, variant)
+				checkSharedTokenAddresses(t, tc, variant)
 			})
 		}
 	}
 }
 
-func checkSharedTokenAliases(t *testing.T, tc generatedCreateCase, variant string) {
+func checkSharedTokenAddresses(t *testing.T, tc generatedCreateCase, variant string) {
 	t.Helper()
 	c := newCLIRun(t)
-	marker := "acc-shared-alias-" + tc.name + "-" + variant
+	marker := "acc-shared-address-" + tc.name + "-" + variant
 	c.addEnv("TF_VAR_create_token", marker)
-	recorder, admitted := recordGeneratedCreates(t, c, tc.collection)
+	recorder, _ := recordGeneratedCreates(t, c, tc.collection)
 	fields := tc.fields
-	if variant == "ordered-temporary" {
-		if err := os.Chmod(c.dir, 0o775); err != nil {
-			t.Fatal(err)
-		}
-		c.addEnv("TF_DATA_DIR", t.TempDir())
-	}
-	if strings.HasPrefix(variant, "ordered") {
+	if variant == "ordered" {
 		fields += "  depends_on = [" + tc.resource + ".a]\n"
 	}
-	config := claimTokenVariable + fmt.Sprintf(`provider %[1]q {}
-provider %[1]q {
-  alias = "b"
-}
-resource %[2]q "a" {
-  display_name = "%[3]s-a"
-%[4]s%[5]s}
-resource %[2]q "b" {
-  provider = %[1]s.b
-  display_name = "%[3]s-b"
-%[4]s%[6]s}
-`, provider.ProviderTypeName, tc.resource, marker, claimTokenInput, tc.fields, fields)
+	config := claimTokenVariable + fmt.Sprintf(`resource %[1]q "a" {
+  display_name = "%[2]s-a"
+%[3]s%[4]s}
+resource %[1]q "b" {
+  display_name = "%[2]s-b"
+%[3]s%[5]s}
+`, tc.resource, marker, claimTokenInput, tc.fields, fields)
 	c.write(string(hclwrite.Format([]byte(config))))
-	out, code := c.runCode("plan", "-no-color")
-	if code != 0 {
-		mustSay(t, "plan duplicate token refusal", out, "Duplicate create token")
+	for _, args := range [][]string{{"plan", "-no-color"}, {"apply", "-auto-approve", "-no-color"}} {
+		out, code := c.runCode(args...)
+		if code != 1 {
+			t.Errorf("%s exited %d, want 1:\n%s", args[0], code, out)
+		}
+		mustSay(t, args[0], out, "Duplicate create token")
 	}
-	t.Logf("plan exit = %d", code)
 	requireGeneratedCreatePosts(t, recorder, tc.collection)
-	out, code = c.runCode("apply", "-auto-approve", "-no-color")
-	if code != 1 {
-		t.Errorf("apply exited %d, want 1:\n%s", code, out)
-	}
-	mustSay(t, "apply duplicate token refusal", out, "Duplicate create token")
-	admitted.recorder.mu.Lock()
-	creates := len(admitted.ids)
-	admitted.recorder.mu.Unlock()
-	if creates == 0 {
-		requireGeneratedCreatePosts(t, recorder, tc.collection)
-		requireNoManagedState(t, c)
-		return
-	}
-	requireGeneratedCreatePosts(t, recorder, tc.collection, http.StatusCreated)
-	c.destroyOnCleanup()
-	id := admitted.id(t)
-	list := strings.Fields(c.must("state", "list"))
-	if len(list) != 1 || list[0] != tc.resource+".a" && list[0] != tc.resource+".b" {
-		t.Fatalf("state contains %v, want exactly one of the two addresses", list)
-	}
-	mustSay(t, "state after duplicate refusal", c.must("state", "show", "-no-color", list[0]), id)
+	requireNoManagedState(t, c)
 }
 
 func applyReplacementParent(tc generatedCreateCase, c *cliRun, mode string) generatedCreateCase {
@@ -233,24 +201,34 @@ func TestAccGeneratedCreate_KeepsTheAdoptedObjectWhenRefreshIsSkipped(t *testing
 		for _, mode := range []string{"apply", "saved-plan"} {
 			t.Run(tc.name+"/"+mode, func(t *testing.T) {
 				t.Parallel()
-				checkTaintedReplacementWithoutRefresh(t, tc, mode)
+				checkTaintedReplacement(t, tc, mode, "-refresh=false", "")
+			})
+			t.Run(tc.name+"/"+mode+"/refreshed", func(t *testing.T) {
+				t.Parallel()
+				checkTaintedReplacement(t, tc, mode, "-refresh=true", "")
 			})
 		}
 	}
 }
 
-func checkTaintedReplacementWithoutRefresh(t *testing.T, tc generatedCreateCase, mode string) {
+// checkTaintedReplacement replaces a tainted object with create_before_destroy
+// and the same token, in one apply. The create takes the object over, so the
+// delete of the old row has to leave it alone.
+func checkTaintedReplacement(t *testing.T, tc generatedCreateCase, mode, refresh, id string) {
 	t.Helper()
 	c := newCLIRun(t)
-	tc = applyReplacementParent(tc, c, "no-refresh-"+mode)
-	marker := "acc-derived-no-refresh-" + tc.name + "-" + mode
+	run := mode + strings.TrimPrefix(refresh, "-refresh=")
+	tc = applyReplacementParent(tc, c, "replaced-"+run)
+	marker := "acc-derived-replaced-" + tc.name + "-" + run
 	c.addEnv("TF_VAR_create_token", marker)
 	recorder, admitted := recordGeneratedCreates(t, c, tc.collection)
 	fields := tc.fields + "  lifecycle {\n    create_before_destroy = true\n  }\n"
 	c.write(tc.parent + generatedCreateConfig(tc.resource, marker, fields, true))
 	c.destroyOnCleanup()
 	c.must("apply", "-auto-approve")
-	id := admitted.id(t)
+	if id == "" {
+		id = admitted.id(t)
+	}
 	api := tc.collection + "/" + id
 	uid := fakeUID(t, api)
 	address := tc.resource + ".test"
@@ -259,25 +237,20 @@ func checkTaintedReplacementWithoutRefresh(t *testing.T, tc generatedCreateCase,
 	var out, planned string
 	var code int
 	if mode == "saved-plan" {
-		planned = c.must("plan", "-refresh=false", "-out=replacement.tfplan", "-no-color")
+		planned = c.must("plan", refresh, "-out=replacement.tfplan", "-no-color")
 		out, code = c.runCode("apply", "-no-color", "replacement.tfplan")
 	} else {
-		out, code = c.runCode("apply", "-auto-approve", "-refresh=false", "-no-color")
+		out, code = c.runCode("apply", "-auto-approve", refresh, "-no-color")
 		planned = out
 	}
-	if tc.adoptsExisting {
-		if code != 0 {
-			t.Fatalf("replacing with the same token exited %d:\n%s", code, out)
-		}
-		mustSay(t, "deposed delete skipped", out, "The replacement adopted the same object", "new `create_token`")
-	} else {
-		if code != 1 {
-			t.Fatalf("replacing an import-only resource with the same token exited %d:\n%s", code, out)
-		}
-		mustSay(t, "existing replacement requires import", out, "already exists", "terraform import <address> "+tc.generatedImportID(id))
+	if code != 0 {
+		t.Fatalf("replacing with the same token exited %d:\n%s", code, out)
 	}
-	mustSay(t, "plan to replace the tainted object", planned,
-		"An object already exists at the derived ID", "change `create_token` instead")
+	mustSay(t, "deposed delete skipped", out, "The replacement adopted the same object", "new `create_token`")
+	if tc.resource != clusterType {
+		mustSay(t, "plan to replace the tainted object", planned,
+			"An object already exists at the derived ID", "change `create_token` instead")
+	}
 	requireGeneratedCreatePosts(t, recorder, tc.collection, http.StatusCreated)
 	for _, request := range recorder.snapshot() {
 		if request.method == http.MethodDelete && request.path == api {
@@ -292,9 +265,7 @@ func checkTaintedReplacementWithoutRefresh(t *testing.T, tc generatedCreateCase,
 		t.Error("replacement kept a deposed copy in state")
 	}
 
-	if !tc.adoptsExisting {
-		c.must("untaint", address)
-	}
+	c.must("plan", "-detailed-exitcode", "-no-color")
 	c.must("destroy", "-auto-approve", "-no-color")
 	status, _, err := readFake(api)
 	if status != http.StatusNotFound || err != nil {

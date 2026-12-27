@@ -30,13 +30,16 @@ func (w *clusterIntentRun) defaults(t *testing.T, tags tftypes.Value) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	resp, err := w.r.ps.ConfigureProvider(t.Context(), &tfprotov6.ConfigureProviderRequest{Config: &dv})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if errs := diagnosticErrors(resp.Diagnostics); len(errs) != 0 {
-		t.Fatal(errs)
-	}
+	w.r.configureWith(func() {
+		t.Helper()
+		resp, err := w.r.ps.ConfigureProvider(t.Context(), &tfprotov6.ConfigureProviderRequest{Config: &dv})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if errs := diagnosticErrors(resp.Diagnostics); len(errs) != 0 {
+			t.Fatal(errs)
+		}
+	})
 }
 
 func intentTags(owner string) tftypes.Value {
@@ -193,6 +196,7 @@ func TestClusterRecoveryCancellationKeepsOriginalIntent(t *testing.T) {
 	for _, tc := range []struct{ name, owner string }{{"unchanged", ""}, {"temporary tag drift", "server"}} {
 		t.Run(tc.name, func(t *testing.T) {
 			w := startClusterIntent(t)
+			w.r.config = withValues(t, w.r.config, map[string]tftypes.Value{onFailedAttribute: str(failedKept)})
 			plan := w.plan(t, intentTags("pipeline"))
 			got := w.recover(t, plan, tc.owner, "failed", 0)
 			if errs := diagnosticErrors(got.diags); len(errs) != 0 {

@@ -126,19 +126,15 @@ func (r *fileStoreResource) validateConsumerNetwork(n fileStoreConsumerNetworkMo
 }
 
 func (r *fileStoreResource) ModifyPlan(ctx context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse) {
-	defer r.names().plan(ctx, req, resp, seenCreate{})
 	defer r.meta.guardAdoptionPlan(ctx, req, resp)
-	defer guardPlan(ctx, r, fileStoreTenantState, req, resp)
+	defer func() { r.names().plan(ctx, req, resp, guardPlan(ctx, r, fileStoreTenantState, req, resp)) }()
 	modifyScopePlan(ctx, r.meta, req, resp)
 	if resp.Diagnostics.HasError() {
 		return
 	}
 
-	target, derived := planScopedDerivedCreateID(ctx, req, resp, r.meta, fileStoreResourceSuffix)
-	planOneAddress(ctx, req, resp, r.meta, projectScoped(fileStoreResourceSuffix))
-	if derived != "" && r.meta != nil && !r.meta.heldPlans.reuses(derived) {
-		warnIfDerivedCreateExists(ctx, &resp.Diagnostics, derived, r.reader(target, derived))
-	}
+	// Only a create leaves a store `failed`.
+	planScopedID(ctx, req, resp, r.meta, projectScoped(fileStoreResourceSuffix))
 	if req.State.Raw.IsNull() {
 		return
 	}

@@ -277,14 +277,13 @@ func readClusterNow(ctx context.Context, client *k0rdent.ClientWithResponses, ta
 
 // clusterDelete is one cluster destroy: the cluster it holds, how it treats
 // a busy cluster, whether it keeps an unattended failure, the create record,
-// the receipt digest it expects, and where it reports.
+// and where it reports.
 type clusterDelete struct {
 	r      *clusterResource
 	h      heldCluster
 	onBusy string
 	keep   bool
 	mark   createRecord
-	digest string
 	diags  *diag.Diagnostics
 	read   clusterNowRead
 
@@ -292,6 +291,5 @@ type clusterDelete struct {
 	cancelled    bool
 	refused      behavior.Response
 	another      string
-	superseded   bool
 	gone         bool
 }

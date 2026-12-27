@@ -31,7 +31,7 @@ func TestRequestCorrelationSpansTransportAndReadRetries(t *testing.T) {
 			attempt := checkedRequestAttempt(t, req)
 			if strings.HasSuffix(req.URL.Path, "/auth/token") {
 				mintID = attempt.ID
-				return correlationReply(http.StatusOK, "mint", `{"access_token":"fixture","token_type":"Bearer","expires_in":3600}`), nil
+				return correlationReply(http.StatusOK, "mint", `{"access_token":"correlation-access-token","token_type":"Bearer","expires_in":3600}`), nil
 			}
 			sent = append(sent, attempt)
 			return correlationReply(replies[len(sent)-1], fmt.Sprintf("platform-%d", len(sent)), `{}`), nil
@@ -101,7 +101,7 @@ func TestSubmitFieldDiagnosticsUseExactPaths(t *testing.T) {
 			var id string
 			client := correlationTestClient(t, func(req *http.Request) (*http.Response, error) {
 				if strings.HasSuffix(req.URL.Path, "/auth/token") {
-					return correlationReply(http.StatusOK, "mint", `{"access_token":"fixture","token_type":"Bearer","expires_in":3600}`), nil
+					return correlationReply(http.StatusOK, "mint", `{"access_token":"correlation-access-token","token_type":"Bearer","expires_in":3600}`), nil
 				}
 				id = req.Header.Get("X-Request-ID")
 				return correlationReply(tc.status, "write-id", tc.body), nil
@@ -133,7 +133,7 @@ func correlationTestClient(t *testing.T, base retryTransportFunc) *k0rdent.Clien
 	retry := noWaitRetry(loggingTransport{base: base})
 	retry.retries = 1
 	client, err := k0rdent.New("https://example.test", k0rdent.WithTransport(retry),
-		k0rdent.WithCredential(k0rdent.NewAPIKeyCredential("fixture", nil)))
+		k0rdent.WithCredential(k0rdent.NewAPIKeyCredential("correlation-api-key", nil)))
 	if err != nil {
 		t.Fatal(err)
 	}

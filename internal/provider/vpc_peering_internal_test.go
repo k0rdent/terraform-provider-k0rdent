@@ -2,6 +2,7 @@ package provider
 
 import (
 	"context"
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -32,9 +33,18 @@ func peeringPlan(t *testing.T, r resource.Resource, id tftypes.Value) (tfsdk.Pla
 	return tfsdk.Plan{Raw: raw, Schema: s.Schema}, s
 }
 
-func TestPeeringCreateRequiresImportEvenWhenTheSettingsMatch(t *testing.T) {
+// Matching settings alone aren't proof. A peering is taken over on its exact
+// token, and one with another token is refused.
+func TestPeeringCreateTakesOverOnlyItsOwnToken(t *testing.T) {
 	t.Parallel()
 	const token = "peering claim token"
+	for name, carried := range map[string]string{"its token": token, "another token": "another create"} {
+		t.Run(name, func(t *testing.T) { checkPeeringClaim(t, token, carried) })
+	}
+}
+
+func checkPeeringClaim(t *testing.T, token, carried string) {
+	t.Parallel()
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
 		if req.Method == http.MethodPost {
 			writeTestError(t, w, http.StatusConflict, "VPC peering already exists")
@@ -47,7 +57,7 @@ func TestPeeringCreateRequiresImportEvenWhenTheSettingsMatch(t *testing.T) {
 		}
 		body := peeringBody("active")
 		body["uid"] = heldDeleteUID
-		body["tags"] = map[string]string{createTokenTag(): token}
+		body["tags"] = map[string]string{createTokenTag(): carried}
 		writeJSON(w, body)
 	}))
 	t.Cleanup(server.Close)
@@ -58,52 +68,57 @@ func TestPeeringCreateRequiresImportEvenWhenTheSettingsMatch(t *testing.T) {
 		t.Fatal(ds)
 	}
 	resp := resource.CreateResponse{State: tfsdk.State{Raw: tftypes.NewValue(plan.Raw.Type(), nil), Schema: s.Schema}}
+	freshPrivate(t, &resp.Private, nil)
 	r.Create(t.Context(), resource.CreateRequest{Plan: plan, Config: tfsdk.Config(plan)}, &resp)
+	if carried == token {
+		if resp.Diagnostics.HasError() || stateID(t, resp.State) != "p1" || heldUID(t.Context(), resp.Private) != heldDeleteUID {
+			t.Fatalf("the peering with this token wasn't taken over: %v", resp.Diagnostics)
+		}
+		return
+	}
 	errs := resp.Diagnostics.Errors()
 	if len(errs) != 1 || !resp.State.Raw.IsNull() {
 		t.Fatalf("refused peering claim saved state or did not give one error: %v", resp.Diagnostics)
 	}
-	if !strings.Contains(errs[0].Detail(), "terraform import <address> test/elsewhere/near/p1") {
-		t.Fatalf("peering create did not give import advice: %v", errs)
+	if detail := errs[0].Detail(); !strings.Contains(detail, "Set `create_token` back") || strings.Contains(detail, adoptLine(heldDeleteUID)) {
+		t.Fatalf("peering create did not say that only the original token helps: %v", errs)
 	}
 }
 
-func TestPeeringReadAfterA504RecoversOnlyItsGeneratedID(t *testing.T) {
-	for _, c := range []struct {
-		name, importID string
-		id             tftypes.Value
-	}{
-		{"explicit ID", "test/elsewhere/near/p1", str("p1")},
-		{"generated ID", "test/elsewhere/near/" + generatedIDPrefix, tftypes.NewValue(tftypes.String, nil)},
-	} {
-		t.Run(c.name, func(t *testing.T) {
-			resp := createPeeringAfterA504(t, c.id)
-			if c.name == "generated ID" {
-				assertGeneratedPeeringRecovered(t, resp)
-				return
-			}
-			assertRefusedWithImport(t, resp.Diagnostics, "terraform import <address> "+c.importID)
-			if !resp.State.Raw.IsNull() {
-				t.Errorf("the refused create saved state: %v", resp.State.Raw)
-			}
-		})
-	}
+func TestPeeringReadAfterA504RecoversOnlyItsOwnToken(t *testing.T) {
+	t.Run("this create's token", func(t *testing.T) {
+		resp := createPeeringAfterA504(t, true)
+		if resp.Diagnostics.HasError() || resp.State.Raw.IsNull() || stateID(t, resp.State) != "p1" {
+			t.Fatalf("the peering this apply made was not recovered: %v", resp.Diagnostics)
+		}
+	})
+	t.Run("no token", func(t *testing.T) {
+		resp := createPeeringAfterA504(t, false)
+		assertRefusedWithAdopt(t, resp.Diagnostics, heldDeleteUID)
+		if !resp.State.Raw.IsNull() {
+			t.Errorf("the refused create saved state: %v", resp.State.Raw)
+		}
+	})
 }
 
-func assertGeneratedPeeringRecovered(t *testing.T, resp resource.CreateResponse) {
+// createPeeringAfterA504 creates a peering whose create answers 504. The read
+// finds one under its ID, with the tags the create sent only when own is true.
+func createPeeringAfterA504(t *testing.T, own bool) resource.CreateResponse {
 	t.Helper()
-	if resp.Diagnostics.HasError() || resp.State.Raw.IsNull() {
-		t.Fatalf("the peering generated in this apply was not recovered: %v", resp.Diagnostics)
-	}
-	if id := stateID(t, resp.State); !strings.HasPrefix(id, generatedIDPrefix) {
-		t.Errorf("recovered ID = %q, want a generated ID", id)
-	}
-}
-
-func createPeeringAfterA504(t *testing.T, id tftypes.Value) resource.CreateResponse {
-	t.Helper()
+	var sent atomic.Value
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet && sent.Load() == nil {
+			writeTestError(t, w, http.StatusNotFound, "peering not found")
+			return
+		}
 		if r.Method == http.MethodPost {
+			var body struct {
+				Tags map[string]string `json:"tags"`
+			}
+			if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+				t.Errorf("create body: %v", err)
+			}
+			sent.Store(body.Tags)
 			writeTestError(t, w, http.StatusGatewayTimeout, "workflow not dispatched")
 			return
 		}
@@ -111,18 +126,32 @@ func createPeeringAfterA504(t *testing.T, id tftypes.Value) resource.CreateRespo
 		got["id"] = r.URL.Path[strings.LastIndex(r.URL.Path, "/")+1:]
 		got["uid"] = heldDeleteUID
 		got["selfLink"] = r.URL.Path
+		if own {
+			got["tags"] = sent.Load()
+		}
 		writeJSON(w, got)
 	}))
 	t.Cleanup(server.Close)
 	r := withMeta(&vpcPeeringResource{}, testClusterMeta(t, server.URL, time.Minute))
-	plan, schema := peeringPlan(t, r, id)
+	plan, schema := peeringPlan(t, r, str("p1"))
 	resp := resource.CreateResponse{State: tfsdk.State{Raw: tftypes.NewValue(plan.Raw.Type(), nil), Schema: schema.Schema}}
 	r.Create(t.Context(), resource.CreateRequest{Plan: plan}, &resp)
 	return resp
 }
 
+// The plan reads the peerings once and says one thing: what an apply will do
+// with the one under the derived ID.
 func TestPeeringPlanChecksADerivedIDOnce(t *testing.T) {
 	const token = "peering retry"
+	for name, tc := range map[string]struct{ carried, says, silence string }{
+		"its token": {token, "will try to adopt", "    adopt_uid = "},
+		"no token":  {"", "    adopt_uid = ", "will try to adopt"},
+	} {
+		t.Run(name, func(t *testing.T) { checkDerivedPeeringPlan(t, token, tc.carried, tc.says, tc.silence) })
+	}
+}
+
+func checkDerivedPeeringPlan(t *testing.T, token, carried, says, silence string) {
 	id := sdk.DeriveCreateID("elsewhere", "test", vpcPeeringResourceSuffix, token)
 	var requests atomic.Int32
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -133,6 +162,9 @@ func TestPeeringPlanChecksADerivedIDOnce(t *testing.T) {
 		requests.Add(1)
 		got := peeringBody("active")
 		got["id"], got["uid"] = id, heldDeleteUID
+		if carried != "" {
+			got["tags"] = map[string]string{createTokenTag(): carried}
+		}
 		if strings.HasSuffix(r.URL.Path, "/peerings") {
 			writeJSON(w, map[string]any{"peerings": []any{got}})
 			return
@@ -148,11 +180,11 @@ func TestPeeringPlanChecksADerivedIDOnce(t *testing.T) {
 	state := tfsdk.State{Raw: tftypes.NewValue(plan.Raw.Type(), nil), Schema: s.Schema}
 	resp := resource.ModifyPlanResponse{Plan: plan}
 	r.ModifyPlan(t.Context(), resource.ModifyPlanRequest{Plan: plan, Config: tfsdk.Config(plan), State: state}, &resp)
-	if requests.Load() != 1 || resp.Diagnostics.HasError() || resp.Diagnostics.WarningsCount() != 1 {
-		t.Fatalf("the plan made %d peering reads with diagnostics %v, want one read and one warning", requests.Load(), resp.Diagnostics)
+	if requests.Load() != 1 || resp.Diagnostics.HasError() {
+		t.Fatalf("the plan made %d peering reads with diagnostics %v, want one read and no error", requests.Load(), resp.Diagnostics)
 	}
-	if !strings.Contains(resp.Diagnostics.Warnings()[0].Detail(), "import") {
-		t.Fatalf("the warning omits import advice: %v", resp.Diagnostics)
+	if text := diagText(resp.Diagnostics); strings.Count(text, says) != 1 || strings.Contains(text, silence) {
+		t.Fatalf("want %q once and no %q: %v", says, silence, resp.Diagnostics)
 	}
 }
 

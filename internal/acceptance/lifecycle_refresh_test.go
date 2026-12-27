@@ -11,11 +11,24 @@ import (
 	"path/filepath"
 	"runtime"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 )
 
 const refreshPlan = "refresh-only.tfplan"
+
+// refreshEnds are the steps whose refresh-only plan has something to report by
+// design, because an `adopt_only` apply sends nothing. Each has to report exactly
+// that. After every other step a refresh-only plan has to be clean.
+var refreshEnds = map[string]func(*testing.T, *lifecycleTrace, map[string]refreshChange){
+	"adopt-absent/1":             dropsTheEmptyRow,
+	"adopt-absent/4":             dropsTheEmptyRow,
+	"adopt-changed-after-plan/2": dropsTheEmptyRow,
+	"kill-then-token-adopts/3":   dropsTheEmptyRow,
+	"adopt-failed/2":             showsThePlatformsName(createFails),
+	"adopt-creating/2":           showsThePlatformsName(neverSettles),
+}
 
 // Each apply gets its own assertion so an expected failure leaves the rest
 // of the scenario, its cleanup, and the golden comparison active.
@@ -23,27 +36,100 @@ func (tr *lifecycleTrace) checkRefreshOnly(apply []string) {
 	tr.t.Helper()
 	tr.t.Run(fmt.Sprintf("refresh-after-step-%d", tr.step), func(t *testing.T) {
 		args := []string{"plan", "-refresh-only", "-detailed-exitcode", "-input=false", "-no-color", "-out=" + refreshPlan}
+		end, want := refreshEnds[fmt.Sprintf("%s/%d", tr.name, tr.step)], 0
+		if end != nil {
+			want = 2
+		}
 		out, err := tr.refreshOnlyOutput(args)
-		if err == nil {
+		code := refreshExit(err)
+		if code == 0 && want == 0 {
 			return
 		}
-		code := -1
-		var exit *exec.ExitError
-		if errors.As(err, &exit) {
-			code = exit.ExitCode()
-		}
 		if code == 2 {
-			changes, inspectErr := refreshStateChanges(filepath.Join(tr.c.dir, refreshPlan))
-			t.Logf("refresh-only state changes: %v (inspection: %v)", changes, inspectErr)
-			if inspectErr == nil {
-				if bug := expectedRefreshFailure(tr.name, tr.step, changes, string(out)); bug != "" {
-					t.Skipf("step %d (%s): %s (exit 2)\n%s", tr.step, tr.configLabel, bug, out)
-				}
+			diff, inspectErr := refreshStateDiff(filepath.Join(tr.c.dir, refreshPlan))
+			t.Logf("refresh-only state changes: %v (inspection: %v)", slices.Sorted(maps.Keys(diff)), inspectErr)
+			if inspectErr == nil && end != nil {
+				end(t, tr, diff)
+				tr.settlesOnACopy(t)
+				return
+			}
+			if inspectErr == nil && len(diff) == 0 && comparesDataSourceText(tr.name, tr.step, string(out)) {
+				t.Skipf("step %d (%s): Terraform exits 2 without a change, because it compares the stored JSON of a data source byte by byte\n%s",
+					tr.step, tr.configLabel, out)
 			}
 		}
-		t.Errorf("step %d (%s), after terraform %s: terraform %s exited %d, want 0 (%v)\n%s",
-			tr.step, tr.configLabel, strings.Join(apply, " "), strings.Join(args, " "), code, err, out)
+		t.Errorf("step %d (%s), after terraform %s: terraform %s exited %d, want %d (%v)\n%s",
+			tr.step, tr.configLabel, strings.Join(apply, " "), strings.Join(args, " "), code, want, err, out)
 	})
+}
+
+// refreshExit is a command's exit code, and -1 if it never ran to its end.
+func refreshExit(err error) int {
+	var exit *exec.ExitError
+	switch {
+	case err == nil:
+		return 0
+	case errors.As(err, &exit):
+		return exit.ExitCode()
+	}
+	return -1
+}
+
+var refreshedRow = "managed." + clusterType + ".test."
+
+// dropsTheEmptyRow wants the row that `adopt_only` saved without a cluster to go,
+// as a whole, and nothing else to change.
+func dropsTheEmptyRow(t *testing.T, _ *lifecycleTrace, diff map[string]refreshChange) {
+	t.Helper()
+	for field, change := range diff {
+		if !strings.HasPrefix(field, refreshedRow) || change.after != nil {
+			t.Errorf("the refresh changes %s from %s to %s, want only the empty row gone", field, change.before, change.after)
+		}
+	}
+	if diff[refreshedRow+"schema_version"].before == nil {
+		t.Error("the refresh keeps the empty row")
+	}
+	for _, field := range []string{"attributes.uid", "private.uid"} {
+		if held := diff[refreshedRow+field].before; held != nil {
+			t.Errorf("the refresh drops a row that has a cluster, %s = %s", field, held)
+		}
+	}
+}
+
+// showsThePlatformsName wants `display_name` to be the only change, from the
+// configured name to the platform's own, which the apply must have left alone.
+func showsThePlatformsName(name string) func(*testing.T, *lifecycleTrace, map[string]refreshChange) {
+	return func(t *testing.T, tr *lifecycleTrace, diff map[string]refreshChange) {
+		t.Helper()
+		field := refreshedRow + "attributes.display_name"
+		if got := diff[field]; len(diff) != 1 || string(got.before) != `"acceptance"` || string(got.after) != strconv.Quote(name) {
+			t.Errorf("the refresh changes %v, %s from %s to %s, want that field alone, from \"acceptance\" to %q",
+				slices.Sorted(maps.Keys(diff)), field, got.before, got.after, name)
+		}
+		if live := platformRow(t, clusterAPIPath("lc-"+tr.name))["displayName"]; live != name {
+			t.Errorf("the platform's display name is %v, want %q", live, name)
+		}
+	}
+}
+
+// settlesOnACopy applies the refresh to a copy of the state, and plans it again.
+// Nothing may be left to report. The scenario goes on from the state it had.
+func (tr *lifecycleTrace) settlesOnACopy(t *testing.T) {
+	t.Helper()
+	const file = "refreshed.tfstate"
+	state, err := tr.command("state", "pull").Output()
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeFile(t, filepath.Join(tr.c.dir, file), string(state))
+	for _, args := range [][]string{
+		{"apply", "-refresh-only", "-auto-approve", "-input=false", "-no-color", "-state=" + file},
+		{"plan", "-refresh-only", "-detailed-exitcode", "-input=false", "-no-color", "-state=" + file},
+	} {
+		if out, err := tr.refreshOnlyOutput(args); err != nil {
+			t.Errorf("terraform %s: %v\n%s", strings.Join(args, " "), err, out)
+		}
+	}
 }
 
 // refreshEditScenarios are the scenarios whose response edit stays on for
@@ -52,13 +138,15 @@ func (tr *lifecycleTrace) checkRefreshOnly(apply []string) {
 // which the stand-in can't give. The apply and the refresh both read that
 // platform, so dropping the edit would make the refresh read another one.
 // Every other scenario's edit is dropped, so the refresh reads the stand-in
-// as it is. With every edit dropped, only cancelled-create-failure's refresh
-// changes, and only in the private `failed_read` its edit sets. A kept edit
+// as it is. With every edit dropped, only the refreshes of these change, and
+// only in the private `failed_read` and `cluster_create`. A kept edit
 // hides changes only in the fields it rewrites, and
 // TestAccLifecycle_RefreshKeepsDriftOutsideAnEdit shows drift in any other
 // field still fails the check.
 var refreshEditScenarios = map[string]string{
-	"cancelled-create-failure": "every failed read reports the create `CANCELLED`",
+	"cancelled-create-failure":   "every failed read reports the create `CANCELLED`",
+	"failure-without-completion": "no failed read has the time at which the create ended",
+	"failure-without-execution":  "no failed read names the execution that failed",
 }
 
 // The refresh plan stays outside the golden trace and runs without the
@@ -82,31 +170,24 @@ func (tr *lifecycleTrace) refreshOnlyOutput(args []string) ([]byte, error) {
 	return tr.command(args...).CombinedOutput()
 }
 
-func expectedRefreshFailure(scenario string, step int, changes []string, output string) string {
-	const noChanges = "No changes. Your infrastructure still matches the configuration."
-	if strings.Contains(output, noChanges) {
-		switch {
-		case step == 3 && scenario == "adopt-absent",
-			step == 2 && (scenario == "adopt-creating" || scenario == "adopt-failed"),
-			step == 1 && scenario == "destroy-after-vpc-release":
-			// Terraform v1.17.1 decides Applyable in internal/terraform/context_plan.go:966
-			// using ManagedResourcesEqual, which compares data resources too
-			// (internal/states/state_equal.go:78-84). The raw AttrsJSON comparison
-			// (internal/states/instance_object_src.go:197) treats compact refresh JSON
-			// and indented state JSON as unequal. backend_plan.go:149 and
-			// command/plan.go:142 turn Applyable into exit 2.
-			// Repro with only data "terraform_remote_state" "local", backend = "local",
-			// and config = { path = "empty.tfstate" }, where empty.tfstate contains
-			// {"version":4,"terraform_version":"1.17.1","serial":1,"lineage":"repro","outputs":{},"resources":[]}.
-			// After init and apply, plan -refresh-only -detailed-exitcode prints
-			// "No changes" and exits 2. Compacting terraform.tfstate's JSON
-			// whitespace before planning changes the exit code to 0.
-			if len(changes) == 0 {
-				return "Terraform reports a dirty refresh-only plan with identical stored resources and outputs"
-			}
-		}
-	}
-	return ""
+// comparesDataSourceText is the one step where Terraform exits 2 and OpenTofu
+// doesn't, although nothing differs.
+//
+// Terraform v1.17.1 decides Applyable in internal/terraform/context_plan.go:966
+// using ManagedResourcesEqual, which compares data resources too
+// (internal/states/state_equal.go:78-84). The raw AttrsJSON comparison
+// (internal/states/instance_object_src.go:197) treats compact refresh JSON
+// and indented state JSON as unequal. backend_plan.go:149 and
+// command/plan.go:142 turn Applyable into exit 2.
+// Repro with only data "terraform_remote_state" "local", backend = "local",
+// and config = { path = "empty.tfstate" }, where empty.tfstate contains
+// {"version":4,"terraform_version":"1.17.1","serial":1,"lineage":"repro","outputs":{},"resources":[]}.
+// After init and apply, plan -refresh-only -detailed-exitcode prints
+// "No changes" and exits 2. Compacting terraform.tfstate's JSON
+// whitespace before planning changes the exit code to 0.
+func comparesDataSourceText(scenario string, step int, output string) bool {
+	return scenario == "destroy-after-vpc-release" && step == 1 &&
+		strings.Contains(output, "No changes. Your infrastructure still matches the configuration.")
 }
 
 // A refresh-only exit 2 can concern private state that the CLI does not

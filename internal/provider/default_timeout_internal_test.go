@@ -52,7 +52,7 @@ func TestEachOperationRunsUnderItsKindsDefaultTimeout(t *testing.T) {
 					active["uid"] = "00000000-0000-4000-8000-00000000000d"
 				}
 				var deleted atomic.Bool
-				server := httptest.NewServer(withProjectHostingRegion(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				platform := http.Handler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 					switch {
 					case r.Method == http.MethodDelete:
 						deleted.Store(true)
@@ -69,7 +69,11 @@ func TestEachOperationRunsUnderItsKindsDefaultTimeout(t *testing.T) {
 					default:
 						writeJSON(w, active)
 					}
-				})))
+				}))
+				if op == "create" {
+					platform = absentUntilCreated(t, platform)
+				}
+				server := httptest.NewServer(withProjectHostingRegion(platform))
 				t.Cleanup(server.Close)
 				seen := &deadlineRecorder{base: testTransport(t)}
 				client, err := k0rdent.New(server.URL, k0rdent.WithTransport(seen))

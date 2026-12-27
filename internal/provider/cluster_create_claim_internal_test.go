@@ -12,33 +12,35 @@ import (
 	"github.com/hashicorp/terraform-plugin-go/tftypes"
 )
 
-// Someone in the project who copies the operator's create token can make the
-// cluster first, with access settings of their own. A configuration that
-// leaves security groups, SSH users or the storage ceiling to the platform
-// asks for none, so a cluster carrying any is refused rather than claimed, and
-// nothing reaches state. One whose SSH users can't be listed is refused too.
-func TestClusterClaimRefusesAccessTheConfigLeavesOut(t *testing.T) {
+// A cluster can have security groups, SSH users or storage that the
+// configuration leaves out, since its first apply or because someone changed
+// it. A takeover sends nothing for them, and state shows them after the next
+// refresh, as for any other row.
+func TestClusterTakeoverShowsWhatTheConfigLeavesOut(t *testing.T) {
 	for _, tc := range []claimAccessCase{
-		{name: "nothing-planted", claims: true},
+		{name: "nothing-planted"},
 		{name: "security-groups", plant: func(body map[string]any) { body["securityGroups"] = []any{"sg-planted-open"} },
-			says: "`security_groups`"},
+			attribute: nameSecurityGroups, shows: "sg-planted-open"},
 		{name: "storage-ceiling", plant: func(body map[string]any) { body["storage"] = map[string]any{"ceilingGiB": 500} },
-			says: "`storage_ceiling_gib`"},
-		{name: "ssh-user", listing: `[{"username":"planted","sudo":"ALL=(ALL) NOPASSWD:ALL"}]`, says: "`ssh_access`"},
-		{name: "ssh-listing-missing", status: http.StatusNotFound, listing: `{"code":"not_found","message":"no such route"}`,
-			says: "recovered by import"},
+			attribute: nameStorageCeiling, shows: "500"},
+		{name: "ssh-user", listing: `[{"username":"planted","sudo":"ALL=(ALL) NOPASSWD:ALL"}]`, attribute: nameSSHAccess, shows: "planted"},
+		{name: "ssh-listing-missing", status: http.StatusNotFound, listing: `{"code":"not_found","message":"no such route"}`},
 	} {
 		t.Run(tc.name, tc.check)
 	}
 }
 
-func TestClusterClaimRefusesDifferentPools(t *testing.T) {
+// A pool the configuration leaves out stays. One with another count is a change
+// that's still open, so the takeover asks for the count and saves no row while
+// the platform keeps the old one.
+func TestClusterTakeoverComparesConfiguredPools(t *testing.T) {
 	for _, tc := range []struct {
 		name  string
 		pools []any
+		scale bool
 	}{
-		{"extra pool", []any{map[string]any{"id": "workers", "nodeCount": 1}, map[string]any{"id": "extra", "nodeCount": 2}}},
-		{"different count", []any{map[string]any{"id": "workers", "nodeCount": 2}}},
+		{"extra pool", []any{map[string]any{"id": "workers", "nodeCount": 1}, map[string]any{"id": "extra", "nodeCount": 2}}, false},
+		{"different count", []any{map[string]any{"id": "workers", "nodeCount": 2}}, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			p := hardwarePlatform(t, "cluster")
@@ -53,17 +55,20 @@ func TestClusterClaimRefusesDifferentPools(t *testing.T) {
 			run := newProtocolRun(t, server.URL, clusterResourceSuffix, set, nil)
 			null := tftypes.NewValue(run.obj, nil)
 			got := run.apply(t.Context(), null, run.plan(null, nil))
-			if !got.state.IsNull() {
-				t.Errorf("the cluster with %s was recorded in state: %v", tc.name, got.state)
+			errs := diagnosticErrors(got.diags)
+			if got.state.IsNull() != tc.scale || (len(errs) != 0) != tc.scale {
+				t.Errorf("row saved = %t with errors %q, want %t", !got.state.IsNull(), errs, !tc.scale)
 			}
-			containsAll(t, "pool mismatch", strings.Join(diagnosticErrors(got.diags), "\n"),
-				`A cluster named "c1" already exists`, "node_pool", "terraform import")
 			p.mu.Lock()
 			defer p.mu.Unlock()
+			var sent []string
 			for _, request := range p.requests {
 				if !strings.HasPrefix(request, http.MethodGet+" ") {
-					t.Errorf("the refused claim sent %s", request)
+					sent = append(sent, request)
 				}
+			}
+			if scaled := len(sent) == 1 && strings.Contains(sent[0], "scale"); scaled != tc.scale || !tc.scale && len(sent) != 0 {
+				t.Errorf("the takeover sent %q, want one scale = %t", sent, tc.scale)
 			}
 		})
 	}
@@ -71,10 +76,11 @@ func TestClusterClaimRefusesDifferentPools(t *testing.T) {
 
 // The cluster is bound to version 1, whose control-plane pool defaults to 1.
 // The ClusterType's current version is 2, where the default is 3.
-func TestClusterClaimAcceptsOnlyTheBoundVersionsDefaultPools(t *testing.T) {
+// Pools beyond the configured ones never stop a takeover, whatever the version's
+// defaults are. A configured pool or version that differs is an open change.
+func TestClusterTakeoverIgnoresPoolsTheConfigLeavesOut(t *testing.T) {
 	pool := func(id string, count int) any { return map[string]any{"id": id, "nodeCount": count} }
 	workers := pool("workers", 1)
-	const differ, unread = "its `node_pool` IDs or counts differ", "couldn't be read to check their default counts"
 	for _, tc := range []struct {
 		name, pin, bound string
 		pools            []any
@@ -83,21 +89,21 @@ func TestClusterClaimAcceptsOnlyTheBoundVersionsDefaultPools(t *testing.T) {
 		{name: "default count", pools: []any{workers, pool("control-plane", 1)}},
 		{name: "pinned to the bound version", pin: verRef(1), pools: []any{workers, pool("control-plane", 1)}},
 		{name: "zero default", pools: []any{workers, pool("spare", 0)}},
-		{name: "another count", pools: []any{workers, pool("control-plane", 2)}, says: differ},
-		{name: "the current version's default", pools: []any{workers, pool("control-plane", 3)}, says: differ},
-		{name: "no default", pools: []any{workers, pool("sized", 1)}, says: differ},
-		{name: "not in the type", pools: []any{workers, pool("extra", 1)}, says: differ},
-		{name: "one of two differs", pools: []any{workers, pool("control-plane", 1), pool("spare", 1)}, says: differ},
-		{name: "named count differs", pools: []any{pool("workers", 2), pool("control-plane", 1)}, says: differ},
-		{name: "named pool missing", pools: []any{pool("control-plane", 1)}, says: differ},
-		{name: "pinned to another version", pin: verRef(2), pools: []any{workers, pool("control-plane", 1)}, says: differ},
-		{name: "unreadable version", bound: verRef(9), pools: []any{workers, pool("control-plane", 1)}, says: unread},
-		{name: "binding without a version", bound: upgradeTypeRef, pools: []any{workers, pool("control-plane", 3)}, says: unread},
+		{name: "another count", pools: []any{workers, pool("control-plane", 2)}},
+		{name: "the current version's default", pools: []any{workers, pool("control-plane", 3)}},
+		{name: "no default", pools: []any{workers, pool("sized", 1)}},
+		{name: "not in the type", pools: []any{workers, pool("extra", 1)}},
+		{name: "one of two differs", pools: []any{workers, pool("control-plane", 1), pool("spare", 1)}},
+		{name: "named count differs", pools: []any{pool("workers", 2), pool("control-plane", 1)}, says: "Could not scale the cluster"},
+		{name: "named pool missing", pools: []any{pool("control-plane", 1)}, says: "Cannot confirm the live pool count"},
+		{name: "pinned to another version", pin: verRef(2), pools: []any{workers, pool("control-plane", 1)}, says: "Could not list the cluster type's versions"},
+		{name: "unreadable version", bound: verRef(9), pools: []any{workers, pool("control-plane", 1)}},
+		{name: "binding without a version", bound: upgradeTypeRef, pools: []any{workers, pool("control-plane", 3)}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			p := hardwarePlatform(t, "cluster")
 			p.body["uid"] = identityHeld
-			p.body["tags"] = map[string]string{createTokenTag(): "operator-token", derivedOwnershipTag: "original"}
+			p.body["tags"] = map[string]string{createTokenTag(): "operator-token"}
 			p.body["clusterType"] = cmp.Or(tc.bound, verRef(1))
 			p.body["nodePools"] = tc.pools
 			p.settle()
@@ -124,23 +130,15 @@ func TestClusterClaimAcceptsOnlyTheBoundVersionsDefaultPools(t *testing.T) {
 					t.Fatalf("the cluster this configuration makes was not claimed: %v", errs)
 				}
 				conforms(t, planned.state, got.state)
-				if p.sent(http.MethodPost, "/clusters") != 0 || p.sent(http.MethodPatch, "/c1") != 1 {
-					t.Error("want one receipt transfer and no create")
+				if p.sent(http.MethodPost, "/clusters") != 0 || p.sent(http.MethodPatch, "/c1") != 0 {
+					t.Error("the takeover sent a create or a change with no setting open")
 				}
 				return
 			}
 			if !got.state.IsNull() {
-				t.Errorf("the refused cluster was recorded in state: %v", got.state)
+				t.Errorf("a takeover that stopped was recorded in state: %v", got.state)
 			}
-			containsAll(t, "pool refusal", strings.Join(errs, "\n"),
-				`A cluster named "c1" already exists`, tc.says, "nothing is recorded", "terraform import")
-			p.mu.Lock()
-			defer p.mu.Unlock()
-			for _, request := range p.requests {
-				if !strings.HasPrefix(request, http.MethodGet+" ") {
-					t.Errorf("the refused claim sent %s", request)
-				}
-			}
+			containsAll(t, "open change", strings.Join(errs, "\n"), tc.says)
 		})
 	}
 }
@@ -159,12 +157,18 @@ type claimAccessCase struct {
 	plant   func(body map[string]any)
 	status  int
 	listing string
-	claims  bool
-	says    string
+	// attribute shows what was planted after the next refresh.
+	attribute, shows string
 }
 
 func (tc claimAccessCase) server(t *testing.T, inner http.Handler) *httptest.Server {
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	server := httptest.NewServer(tc.handler(t, inner))
+	t.Cleanup(server.Close)
+	return server
+}
+
+func (tc claimAccessCase) handler(t *testing.T, inner http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodGet || !strings.HasSuffix(r.URL.Path, "/c1/ssh-access") {
 			inner.ServeHTTP(w, r)
 			return
@@ -174,9 +178,7 @@ func (tc claimAccessCase) server(t *testing.T, inner http.Handler) *httptest.Ser
 		if _, err := io.WriteString(w, cmp.Or(tc.listing, `[]`)); err != nil {
 			t.Error(err)
 		}
-	}))
-	t.Cleanup(server.Close)
-	return server
+	})
 }
 
 func (tc claimAccessCase) check(t *testing.T) {
@@ -193,103 +195,90 @@ func (tc claimAccessCase) check(t *testing.T) {
 	run := newProtocolRun(t, server.URL, clusterResourceSuffix, set, nil)
 	null := tftypes.NewValue(run.obj, nil)
 	planned := run.plan(null, nil)
-	if digest := recoveryValue(t, planned.state, "create_receipt_digest"); digest.IsKnown() {
-		t.Errorf("a token-based claim plans a known digest: %v", digest)
-	}
 	got := run.apply(context.Background(), null, planned)
 	if n := platform.sent(http.MethodPost, "/clusters"); n != 0 {
 		t.Fatalf("sent %d creates, want none", n)
 	}
-	errs := diagnosticErrors(got.diags)
-	if tc.claims {
-		if len(errs) != 0 || got.state.IsNull() {
-			t.Fatalf("a cluster carrying nothing extra was not claimed: %v", errs)
-		}
-		conforms(t, planned.state, got.state)
+	if n := platform.sent(http.MethodPatch, "") + platform.sent(http.MethodDelete, ""); n != 0 {
+		t.Errorf("sent %d changes, want none: %v", n, platform.requests)
+	}
+	if errs := diagnosticErrors(got.diags); len(errs) != 0 || got.state.IsNull() {
+		t.Fatalf("the cluster was not taken over: %v", errs)
+	}
+	conforms(t, planned.state, got.state)
+	if tc.attribute == "" {
 		return
 	}
-	if !got.state.IsNull() {
-		t.Fatalf("a cluster with a planted %s was claimed into state", tc.name)
-	}
-	if len(errs) != 1 || !strings.Contains(errs[0], `A cluster named "c1" already exists`) ||
-		!strings.Contains(errs[0], tc.says) || !strings.Contains(errs[0], "terraform import") {
-		t.Fatalf("want one already-exists refusal naming %s with import advice, got %q", tc.says, errs)
+	refreshed, _ := run.read(got.state, got.private)
+	if shown := recoveryValue(t, refreshed, tc.attribute); !strings.Contains(shown.String(), tc.shows) {
+		t.Errorf("`%s` in state is %s, want it to show %q", tc.attribute, shown, tc.shows)
 	}
 }
 
-func TestClusterCreateReceiptDigestPlan(t *testing.T) {
-	const attr = "create_receipt_digest"
-	nullDigest := tftypes.NewValue(tftypes.String, nil)
-	for _, tc := range []struct {
-		name        string
-		token, want tftypes.Value
-	}{
-		{"tokenless", nullDigest, nullDigest},
-		{"durable token", str("new-receipt-token"), unknownString},
-		{"unknown token", unknownString, unknownString},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			platform := hardwarePlatform(t, "cluster")
-			run := hardwareRun(t, "cluster", platform, map[string]tftypes.Value{createTokenAttribute: tc.token}, nil)
-			null := tftypes.NewValue(run.obj, nil)
-			planned := run.plan(null, nil)
-			if got := recoveryValue(t, planned.state, attr); !got.Equal(tc.want) {
-				t.Errorf("planned %s = %v, want %v", attr, got, tc.want)
-			}
-		})
-	}
-}
-
-func TestClusterMetadataPlanKeepsItsCreateReceiptDigest(t *testing.T) {
-	const attr = "create_receipt_digest"
-	platform := hardwarePlatform(t, "cluster")
-	platform.createState = "active"
-	run := hardwareRun(t, "cluster", platform, map[string]tftypes.Value{
-		createTokenAttribute: str("cluster-receipt-plan"),
-	}, nil)
-	null := tftypes.NewValue(run.obj, nil)
-	created := run.apply(t.Context(), null, run.plan(null, nil))
-	if errs := diagnosticErrors(created.diags); len(errs) != 0 {
-		t.Fatalf("create: %v", errs)
-	}
-	prior := stringFromState(t, created.state, attr)
-	if prior == nil || *prior == "" {
-		t.Fatal("the created cluster has no receipt digest")
-	}
-
-	run.config = withValues(t, run.config, map[string]tftypes.Value{"display_name": str("renamed")})
-	update := run.plan(created.state, created.private)
-	if len(update.replace) != 0 || update.state.Equal(created.state) {
-		t.Fatalf("the rename should plan an in-place update, got replacements %v", update.replace)
-	}
-	var planned map[string]tftypes.Value
-	if err := update.state.As(&planned); err != nil {
-		t.Fatal(err)
-	}
-	if got := planned[attr]; !got.Equal(str(*prior)) {
-		t.Errorf("the rename plans %s = %v, want the prior digest", attr, got)
-	}
-
-	run.config = withValues(t, run.config, map[string]tftypes.Value{
-		"id": str("c2"), allowReplaceAttribute: tftypes.NewValue(tftypes.Bool, true),
-		createTokenAttribute: tftypes.NewValue(tftypes.String, nil),
-	})
-	replacement := run.plan(created.state, created.private)
-	if len(replacement.replace) == 0 {
-		t.Fatal("the changed ID should require replacement")
-	}
-	if got := recoveryValue(t, replacement.state, attr); got.IsKnown() && !got.IsNull() {
-		t.Errorf("the replacement plans the old digest: %v", got)
-	}
-}
-
+// A refused takeover keeps its own reason. Applying again changes nothing, so
+// the error doesn't ask for it.
 func TestClaimRefusalKeepsStorageDiagnostic(t *testing.T) {
 	v := createVerdict{clear: true}
 	addLoweredCeilingError(&v.diagnostics, 100, 50)
-	r := clusterResource{}
-	r.finishTransfer(t.Context(), heldCluster{}, &clusterCreateObservation{}, &v, nil)
+	v = finishTakeover(t.Context(), v, nil)
 	text := diagText(v.diagnostics)
-	if !v.clear || !strings.Contains(text, "The storage ceiling can't be lowered") || !strings.Contains(text, "No transfer was sent") || strings.Contains(text, "Apply again with the same create token") {
+	if !v.clear || !strings.Contains(text, "The storage ceiling can't be lowered") || strings.Contains(text, "Apply again with the same create token") {
 		t.Fatal(text)
 	}
+}
+
+// A takeover may lower a pool only from the count it read when it found the
+// cluster. Here somebody resizes the pool right before the takeover's last
+// read, so the lower count isn't sent and no row is saved.
+func TestClusterTakeoverKeepsAPoolResizedInTheMeantime(t *testing.T) {
+	reads, text := takeOverPoolOfTwo(t, 0)
+	if reads < 2 {
+		t.Fatalf("the takeover sent its scale after %d reads and said %q", reads, text)
+	}
+	sentAfter, text := takeOverPoolOfTwo(t, reads)
+	if sentAfter != 0 {
+		t.Errorf("the takeover sent a scale after somebody resized the pool")
+	}
+	containsAll(t, "refusal", text, `node pool "workers" changed since the plan`)
+}
+
+// takeOverPoolOfTwo takes over a cluster with two workers where the
+// configuration asks for one. From read number resizedAt on, the cluster has
+// four. It returns how many reads came before the scale, or 0 if none was sent,
+// and the errors. The fake never finishes a scale, so no row is saved either way.
+func takeOverPoolOfTwo(t *testing.T, resizedAt int) (int, string) {
+	t.Helper()
+	p := hardwarePlatform(t, "cluster")
+	p.body["tags"] = map[string]string{createTokenTag(): "operator-token"}
+	p.body["nodePools"] = []any{map[string]any{"id": "workers", "nodeCount": 2}}
+	p.settle()
+	server := (claimAccessCase{}).server(t, p.handler())
+	k := pendingKinds()["cluster"]
+	set := k.plan(t, k.build(&Meta{}))
+	set[createTokenAttribute] = str("operator-token")
+	set[nameNodePool] = workersValue(1)
+	run := newProtocolRun(t, server.URL, clusterResourceSuffix, set, nil)
+	null := tftypes.NewValue(run.obj, nil)
+	planned := run.plan(null, nil)
+	reads, before := 0, 0
+	p.setAnswer(func(r *http.Request, body map[string]any) {
+		p.mu.Lock()
+		defer p.mu.Unlock()
+		switch {
+		case strings.HasSuffix(r.URL.Path, "/scale"):
+			before = reads
+		case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/"+p.id):
+			reads++
+			if resizedAt > 0 && reads >= resizedAt {
+				body["nodePools"] = []any{map[string]any{"id": "workers", "nodeCount": 4}}
+			}
+		}
+	})
+	got := run.apply(t.Context(), null, planned)
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if !got.state.IsNull() {
+		t.Errorf("an unfinished takeover saved a row: %v", got.state)
+	}
+	return before, strings.Join(diagnosticErrors(got.diags), "\n")
 }

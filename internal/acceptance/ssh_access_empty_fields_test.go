@@ -77,6 +77,9 @@ resource %q "test" {
 			c.must("apply", "-auto-approve")
 			requireNoChanges(t, c, "the create")
 			uid := c.heldUID(tc.address)
+			if uid == "" {
+				t.Fatal("the create recorded no UID")
+			}
 
 			c.write(formatHCL(config("ALL=(ALL) ALL", `display_name = ""`)))
 			if out, code := c.runCode("plan"); code == 0 || !refusal("ssh_access", tc.noun).MatchString(out) {

@@ -26,11 +26,10 @@ func (a createAnswer) conflicted() bool {
 }
 
 type createLookup struct {
-	receipt string
-	found   bool
-	token   string
-	uid     string
-	state   string
+	found bool
+	token string
+	uid   string
+	state string
 	// owner is what the platform made the object for, and ownedBy the attribute
 	// that shows it. Both are empty for a tenant's object.
 	owner, ownedBy string
@@ -48,16 +47,25 @@ func (l createLookup) failed() bool { return l.err != nil || l.resp != nil }
 
 func (l createLookup) absent() bool { return !l.found && !l.failed() }
 
+// seenCreate is what a plan found under the name of a create.
+type seenCreate struct {
+	key createKey
+	// undecided is set while `create_token` or `adopt_uid` isn't known.
+	undecided bool
+	live      createLookup
+	importID  string
+}
+
 type createOutcome int
 
 const (
 	createFailed createOutcome = iota
 	createDone
-	createUnconfirmed
 )
 
 type createdAs struct {
 	id, uid string
+	// claimed is set for an object that an earlier run can have made.
 	claimed bool
 }
 
@@ -71,16 +79,17 @@ type convergingCreate struct {
 	send             func(ctx context.Context) createAnswer
 	lookup           func(ctx context.Context, id string) createLookup
 	lookupBeforeSend bool
-	useSDK           bool
-	requireImport    bool
-	waitDeleting     func(ctx context.Context, id string) error
-	timeoutID        func(resp *http.Response, body []byte) string
-	busy             *busyRetry
-	retryOn          []string
-	retryWait        waitConfig
-	sleep            func(context.Context, time.Duration) error
-	refused          func(diags *diag.Diagnostics, resp *http.Response, body []byte) bool
-	conflictAdvice   func(ctx context.Context, diags *diag.Diagnostics)
+	// place finds what v0.1.0 left beside a free name.
+	place          scopedCreateTarget
+	useSDK         bool
+	waitDeleting   func(ctx context.Context, id string) error
+	timeoutID      func(resp *http.Response, body []byte) string
+	busy           *busyRetry
+	retryOn        []string
+	retryWait      waitConfig
+	sleep          func(context.Context, time.Duration) error
+	refused        func(diags *diag.Diagnostics, resp *http.Response, body []byte) bool
+	conflictAdvice func(ctx context.Context, diags *diag.Diagnostics)
 }
 
 type createSubmission struct {
@@ -102,14 +111,6 @@ func (s *createSubmission) failed() (createEnd, bool) {
 	return createEnd{outcome: createFailed}, true
 }
 
-func (s *createSubmission) refused() (createEnd, bool) {
-	// A previous POST with a lost answer can still have created the object.
-	if s.lost == 0 {
-		s.c.key.reservation.release(&s.diags)
-	}
-	return s.failed()
-}
-
 func refuseAdoptionWithoutUID(diags *diag.Diagnostics, kind, uid string) bool {
 	if uid != "" {
 		return false
@@ -126,9 +127,20 @@ type createFinish[M scopedModel] struct {
 	waitSummary          string
 	reportWait           func(diags *diag.Diagnostics, summary string, err error)
 	read                 func(ctx context.Context, id string) (state M, found bool, diags diag.Diagnostics)
-	claim                func(ctx context.Context, made createdAs) (state M, diags diag.Diagnostics)
-	ownership            func(M) (token, receipt string)
-	adoptReceipt         func(context.Context, createdAs, string, *diag.Diagnostics)
+	// claimWait waits until an object that an earlier run created is settled,
+	// and claim then sends it the open changes. claim is nil for a kind that
+	// can't be changed. Both check its ID, UID and token.
+	claimWait func(ctx context.Context, made createdAs) error
+	claim     func(ctx context.Context, made createdAs) diag.Diagnostics
+	// repairs reports an object whose last change stopped, which only claim can
+	// finish. It's nil for a kind that shows no such change.
+	repairs func(state M) bool
+	// claimed reads that object once more, also by its ID, UID and token.
+	// differs says what the configuration has differently.
+	claimed func(ctx context.Context, made createdAs) (state M, differs, failed diag.Diagnostics)
+	// createFailed reports whether a failed object shows that its create is what
+	// failed. It's nil for a kind that never shows it.
+	createFailed func(state M) bool
 	// keepOnTimeout is `on_create_timeout = "keep"`: a create whose wait
 	// times out keeps its row untainted, as an interrupted one does.
 	keepOnTimeout bool
@@ -145,11 +157,14 @@ func (f createFinish[M]) heldAnswer(ctx context.Context, uid string) (M, answerF
 	return f.held(ctx, uid)
 }
 
-// seenCreate is what a plan found under the name of a create.
-type seenCreate struct {
-	key createKey
-	// undecided is set while `create_token` or `adopt_uid` isn't known.
-	undecided bool
-	live      createLookup
-	importID  string
+// scopedCreateTarget is where a create goes, and which kind it makes.
+type scopedCreateTarget struct {
+	target       clusterTarget
+	resourceType string
+	tagged       bool
+
+	meta *Meta
+	kind string
+	// parent is the network or VPC that contains the kind, "" for the others.
+	parent string
 }

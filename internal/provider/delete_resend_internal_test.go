@@ -220,7 +220,6 @@ func checkResentDelete(t *testing.T, kind resentDeleteKind, refusal int) {
 // object active permits a resend, whose answer also leads to a wait for 404.
 func TestReceiptProtectedDeleteWaitsAfterA504(t *testing.T) {
 	const uid = "00000000-0000-4000-8000-00000000000a"
-	const receipt = "explicit-create-receipt"
 	for _, kind := range []struct {
 		name  string
 		build func(*Meta) resource.Resource
@@ -242,10 +241,10 @@ func TestReceiptProtectedDeleteWaitsAfterA504(t *testing.T) {
 		} {
 			t.Run(kind.name+"/"+tc.name, func(t *testing.T) {
 				api := &resentDeleteAPI{
-					body:    receiptProtectedBody(kind.name == "network", uid, receipt),
+					body:    heldBody(kind.name == "network", uid),
 					refusal: http.StatusNoContent, state: "active", staleReadback: tc.staleReadback, visibleAtGate: tc.visibleAtGate,
 				}
-				got := deleteWithReceipt(t, kind.build(resendingMeta(t, api.serve(t).URL)), api, uid, receipt)
+				got := deleteHeld(t, kind.build(resendingMeta(t, api.serve(t).URL)), api, uid)
 				t.Logf("requests: %v", got)
 				if !slices.Equal(got, tc.want) {
 					t.Errorf("requests = %v, want %v", got, tc.want)
@@ -255,10 +254,9 @@ func TestReceiptProtectedDeleteWaitsAfterA504(t *testing.T) {
 	}
 }
 
-func receiptProtectedBody(network bool, uid, receipt string) func(string) map[string]any {
+func heldBody(network bool, uid string) func(string) map[string]any {
 	return func(state string) map[string]any {
-		body := map[string]any{"id": "x1", "uid": uid, "state": state,
-			"tags": map[string]string{derivedOwnershipTag: receipt}}
+		body := map[string]any{"id": "x1", "uid": uid, "state": state}
 		if network {
 			body["type"], body["evpn"] = "evpn", map[string]any{"type": "l3vpn"}
 		}
@@ -266,7 +264,7 @@ func receiptProtectedBody(network bool, uid, receipt string) func(string) map[st
 	}
 }
 
-func deleteWithReceipt(t *testing.T, r resource.Resource, api *resentDeleteAPI, uid, receipt string) []string {
+func deleteHeld(t *testing.T, r resource.Resource, api *resentDeleteAPI, uid string) []string {
 	t.Helper()
 	raw, schema := testValue(t, r, map[string]tftypes.Value{"id": str("x1")})
 	state := tfsdk.State{Raw: raw, Schema: schema.Schema}
@@ -274,10 +272,6 @@ func deleteWithReceipt(t *testing.T, r resource.Resource, api *resentDeleteAPI, 
 	freshPrivate(t, &resp.Private, nil)
 	if ds := recordUID(t.Context(), resp.Private, uid); ds.HasError() {
 		t.Fatal(ds)
-	}
-	recordOwnershipReceipt(t.Context(), resp.Private, receipt, &resp.Diagnostics)
-	if resp.Diagnostics.HasError() {
-		t.Fatal(resp.Diagnostics)
 	}
 	r.Delete(t.Context(), resource.DeleteRequest{State: state, Private: resp.Private}, &resp)
 	if resp.Diagnostics.HasError() {

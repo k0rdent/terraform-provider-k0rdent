@@ -11,12 +11,11 @@ import (
 )
 
 func (r *instanceGroupResource) ModifyPlan(ctx context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse) {
-	defer r.names().plan(ctx, req, resp, seenCreate{})
 	defer r.meta.guardAdoptionPlan(ctx, req, resp)
-	defer guardPlan(ctx, r, instanceGroupTenantState, req, resp)
+	defer func() { r.names().plan(ctx, req, resp, guardPlan(ctx, r, instanceGroupTenantState, req, resp)) }()
 	modifyScopePlan(ctx, r.meta, req, resp)
-	planOneAddress(ctx, req, resp, r.meta, projectScoped(instanceGroupResourceSuffix))
 	notePendingVPCOwner(ctx, r.meta, req, resp)
+	planOneAddress(ctx, req, resp, r.meta, projectScoped(instanceGroupResourceSuffix))
 	if resp.Diagnostics.HasError() {
 		return
 	}

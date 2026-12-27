@@ -93,6 +93,35 @@ func (m tenantMetadata) patch(ctx context.Context, state tenantMetadata) (metada
 	return out, changed, diags
 }
 
+// takeover is the patch for a live object that a create takes over. A field the
+// configuration leaves out isn't sent, because nothing says it should be empty.
+// The provider's default tags count as configured: they go out beside the tags
+// the object has, and replace the value of one it has under the same key.
+func (m tenantMetadata) takeover(ctx context.Context, live tenantMetadata) (metadataFields, bool, diag.Diagnostics) {
+	noName, noDescription, noTags := leftOut(m.DisplayName), leftOut(m.Description), leftOut(m.Tags)
+	if noName {
+		m.DisplayName = live.DisplayName
+	}
+	if noDescription {
+		m.Description = live.Description
+	}
+	if noTags {
+		all := overlay(stringElements(live.sent()), stringElements(m.TagsAll))
+		m.Tags, m.TagsAll = live.Tags, types.MapValueMust(types.StringType, mapElements(all))
+	}
+	out, changed, diags := m.patch(ctx, live)
+	if noName {
+		out.DisplayName = nil
+	}
+	if noDescription {
+		out.Description = nil
+	}
+	if noTags && sameTags(m.sent(), live.sent()) {
+		out.Tags = nil
+	}
+	return out, changed, diags
+}
+
 func (m tenantMetadata) readTagged(displayName, description *string, answer tagAnswer, defaults defaultTags) (tenantMetadata, diag.Diagnostics) {
 	tags, diags := answer.forResource(m.Tags)
 	return m.read(metadataAnswer{

@@ -23,9 +23,6 @@ func (s *createSubmission) answer(ctx context.Context, a createAnswer) (createEn
 		if s.c.refused == nil || !s.c.refused(&s.diags, a.resp, a.body) {
 			addAPIError(&s.diags, s.c.what, a.resp, a.body, nil)
 		}
-		if status/100 == 4 && status != http.StatusRequestTimeout {
-			return s.refused()
-		}
 		return s.failed()
 	}
 }
@@ -33,7 +30,7 @@ func (s *createSubmission) answer(ctx context.Context, a createAnswer) (createEn
 func (s *createSubmission) accepted(ctx context.Context, a createAnswer) (createEnd, bool) {
 	c := s.c
 	if a.id != "" && a.id != c.key.id {
-		c.addNamedAnother(&s.diags, statusOf(a.resp), a.id)
+		c.addNamedAnother(&s.diags, statusOf(a.resp), a.id, a.uid)
 		return s.failed()
 	}
 	// Without both the ID and the UID the answer doesn't say which object it made.

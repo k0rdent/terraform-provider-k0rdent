@@ -1,7 +1,6 @@
 package provider
 
 import (
-	"cmp"
 	"crypto/rand"
 	"encoding/hex"
 	"errors"
@@ -18,7 +17,6 @@ import (
 
 type createKey struct {
 	id           string
-	generated    bool
 	derived      bool
 	token        string
 	durableToken bool
@@ -26,23 +24,25 @@ type createKey struct {
 	// plan sets it, since an apply always has a token for such a kind.
 	hasTags bool
 	// adoptUID is `adopt_uid`, the one existing object this create may take over.
-	adoptUID        string
-	reservation     pendingDerivedCreate
-	explicitReceipt string
-}
-
-// identifies reports whether a row can name the created object: by its UID, or
-// by a generated ID that no other object has.
-func (k createKey) identifies(uid string) bool {
-	return uid != "" || k.generated
-}
-
-func (k createKey) ownershipReceipt() string {
-	return cmp.Or(k.explicitReceipt, k.reservation.receipt)
+	adoptUID string
 }
 
 func (k createKey) sdkKey() sdk.CreateKey {
 	return sdk.CreateKey{ID: k.id, Token: k.token}
+}
+
+// randomTokenPrefix tells a token this version made up from one v0.1.0 did,
+// which is 32 hex digits alone. See legacyToken. It proves an object within one
+// create call only, and no state keeps it.
+const randomTokenPrefix = "v2-"
+
+// configuredToken is `create_token`, or "" for a token this create made up. A
+// takeover never writes that one to an object of an earlier run.
+func (k createKey) configuredToken() string {
+	if !k.durableToken {
+		return ""
+	}
+	return k.token
 }
 
 func (k createKey) tagged(tags *map[string]string) *map[string]string {
@@ -80,11 +80,6 @@ func keepCreateToken(tags *map[string]string, token string) *map[string]string {
 	}
 	return copyWithCreateToken(tags, token, token)
 }
-
-// randomTokenPrefix tells a token this version made up from one v0.1.0 did,
-// which is 32 hex digits alone. See legacyToken. It proves an object within one
-// create call only, and no state keeps it.
-const randomTokenPrefix = "v2-"
 
 // newCreateKey names a create. It never makes up an ID, because a retry after
 // a stopped run couldn't find an object under a random one.
@@ -125,6 +120,12 @@ func checkedCreateKey(id types.String, tags bool, kind string, diags *diag.Diagn
 	return key, err == nil
 }
 
+const (
+	unnamedCreateSummary = "This create needs an `id` or a `create_token`"
+	unnamedCreateReason  = "Without either, the next run couldn't find the object again if this one stops before it saves state."
+	unnamedCreateFix     = "Set `id`, or set `create_token` and the provider derives the ID from it."
+)
+
 // derivedIDScope is the region, project (or organization), and resource type
 // that qualify a derived ID on a platform endpoint.
 type derivedIDScope struct {
@@ -135,12 +136,6 @@ type derivedIDScope struct {
 func (s derivedIDScope) derive(token string) string {
 	return sdk.DeriveCreateID(s.target.project, s.target.region, s.resourceType, token)
 }
-
-const (
-	unnamedCreateSummary = "This create needs an `id` or a `create_token`"
-	unnamedCreateReason  = "Without either, the next run couldn't find the object again if this one stops before it saves state."
-	unnamedCreateFix     = "Set `id`, or set `create_token` and the provider derives the ID from it."
-)
 
 // legacyToken is the only form v0.1.0 gives a create token.
 var legacyToken = regexp.MustCompile(`^[0-9a-f]{32}$`)

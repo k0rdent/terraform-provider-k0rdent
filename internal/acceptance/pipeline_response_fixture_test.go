@@ -41,13 +41,7 @@ func (r *pipelineRecorder) editAndRecord(resp *http.Response) (*pipelineResponse
 	}
 	row := r.rows[index]
 	gate := r.responseGate
-	if gate != nil && gate.after != "" {
-		if row.path == gate.after && row.method == http.MethodGet && row.status == http.StatusOK {
-			gate.after = ""
-		}
-		return nil, nil
-	}
-	if gate == nil || gate.method != row.method || gate.path != row.path || row.status < 200 || row.status >= 300 {
+	if gate == nil || !gate.matches(row) {
 		return nil, nil
 	}
 	r.responseGate = nil
@@ -153,4 +147,21 @@ func pipelineString(value any) string {
 		return text
 	}
 	return ""
+}
+
+func (gate *pipelineResponseGate) matches(row pipelineRequest) bool {
+	if gate.after != "" {
+		if row.path == gate.after && row.method == http.MethodGet && row.status == http.StatusOK {
+			gate.after = ""
+		}
+		return false
+	}
+	if gate.method != "" && gate.method != row.method || gate.path != row.path || row.status < 200 || row.status >= 300 {
+		return false
+	}
+	if gate.skip > 0 {
+		gate.skip--
+		return false
+	}
+	return true
 }

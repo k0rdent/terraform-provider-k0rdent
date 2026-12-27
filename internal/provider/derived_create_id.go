@@ -19,13 +19,9 @@ import (
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent"
 )
 
-func durableCreateTokenAttribute(name string, adoptsExisting bool) schema.StringAttribute {
-	recovery := "If a new create after state loss finds an existing " + name + " under an explicit or derived ID, apply gives its import command. " +
-		"An accepted create already held in state can instead be untainted and resumed when its recorded evidence permits."
-	if adoptsExisting {
-		recovery = "If a new create after state loss finds an existing " + name + ", the original token can recover it without import. " +
-			"The provider checks the returned UID consistently, along with scope, the exact token and applicable claim inputs. A token alone cannot identify the original UID. A successful adoption verifies the new receipt on a fresh read. Cleanup skips a copy with a superseded receipt."
-	}
+func durableCreateTokenAttribute(name string) schema.StringAttribute {
+	const recovery = "If state is lost, apply again with the same token. The provider finds the object the token names, " +
+		"sends the changes that are still open and records it, without an import. It refuses an object whose fixed settings differ."
 	return schema.StringAttribute{
 		Optional: true, WriteOnly: true,
 		Validators: []validator.String{createTokenNonBlankValidator()},
@@ -42,38 +38,6 @@ func withRecoveryText(a schema.StringAttribute, text string) schema.StringAttrib
 	return a
 }
 
-func planDerivedCreateID(ctx context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse, meta *Meta, scope derivedIDScope) string {
-	target := scope.target
-	if !req.State.Raw.IsNull() || resp.Plan.Raw.IsNull() || target.region == "" || target.project == "" {
-		return ""
-	}
-	var id types.String
-	resp.Diagnostics.Append(req.Config.GetAttribute(ctx, path.Root("id"), &id)...)
-	if resp.Diagnostics.HasError() || !id.IsNull() {
-		return ""
-	}
-	token := configuredCreateToken(ctx, req.Config, &resp.Diagnostics)
-	if !resp.Diagnostics.HasError() && token.ValueString() != "" {
-		derived := scope.derive(token.ValueString())
-		if planHeldDerivedID(ctx, req, resp, meta, scope, derived) {
-			resp.Diagnostics.Append(plannedDerivedIDKey.set(ctx, resp.Private, derived)...)
-			resp.Diagnostics.Append(resp.Plan.SetAttribute(ctx, path.Root("id"), types.StringValue(derived))...)
-			if !resp.Diagnostics.HasError() {
-				return derived
-			}
-		}
-	}
-	return ""
-}
-
-func planScopedDerivedCreateID(ctx context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse, meta *Meta, resourceType string) (clusterTarget, string) {
-	planHeldRow(ctx, req, resp, meta, resourceType)
-	if target, _, ok := plannedTargetWithUnknownID(ctx, meta, resp.Plan, true); ok {
-		return target, planDerivedCreateID(ctx, req, resp, meta, derivedIDScope{target, resourceType})
-	}
-	return clusterTarget{}, ""
-}
-
 func matchesDerivedPlanID(ctx context.Context, config tfsdk.Config, target clusterTarget, resourceType, plannedID string) bool {
 	var id types.String
 	if config.GetAttribute(ctx, path.Root("id"), &id).HasError() || !id.IsNull() {
@@ -84,15 +48,15 @@ func matchesDerivedPlanID(ctx context.Context, config tfsdk.Config, target clust
 	return !ds.HasError() && token != "" && plannedID == (derivedIDScope{target, resourceType}).derive(token)
 }
 
-type scopedCreateTarget struct {
-	meta         *Meta
-	target       clusterTarget
-	resourceType string
-	tagged       bool
+func scopedCreateKey(ctx context.Context, config tfsdk.Config, plannedID types.String, scope scopedCreateTarget, ds *diag.Diagnostics) (createKey, bool) {
+	adopt := configuredAdoptUID(ctx, config, ds)
+	key, ok := tokenCreateKey(ctx, config, plannedID, scope, ds)
+	key.adoptUID = adopt.ValueString()
+	return key, ok && !ds.HasError()
 }
 
-func scopedCreateKey(ctx context.Context, config tfsdk.Config, plannedID types.String, scope scopedCreateTarget, ds *diag.Diagnostics) (createKey, bool) {
-	meta, target, resourceType, tagged := scope.meta, scope.target, scope.resourceType, scope.tagged
+func tokenCreateKey(ctx context.Context, config tfsdk.Config, plannedID types.String, scope scopedCreateTarget, ds *diag.Diagnostics) (createKey, bool) {
+	target, resourceType, tagged := scope.target, scope.resourceType, scope.tagged
 	token := configuredCreateToken(ctx, config, ds)
 	if ds.HasError() {
 		return createKey{}, false
@@ -115,19 +79,12 @@ func scopedCreateKey(ctx context.Context, config tfsdk.Config, plannedID types.S
 	}
 	derivedScope := derivedIDScope{target, resourceType}
 	id := derivedScope.derive(token.ValueString())
-	if refuseHeldDerivedCreateID(meta, derivedScope, id, ds) {
-		return createKey{}, false
-	}
 	if planned := plannedID.ValueString(); planned != "" && planned != id {
 		ds.AddAttributeError(path.Root(createTokenAttribute), "The create token derives a different ID from the saved plan",
 			"Apply with the original token and scope, or make a fresh plan. No create request was sent.")
 		return createKey{}, false
 	}
-	reservation, ok := reserveCreatingDerivedID(meta, resourceType, id, ds)
-	if !ok {
-		return createKey{}, false
-	}
-	key := createKey{id: id, derived: true, durableToken: true, reservation: reservation}
+	key := createKey{id: id, derived: true, durableToken: true}
 	if tagged {
 		key.token = token.ValueString()
 	}
@@ -144,12 +101,7 @@ func explicitTokenCreateKey(id types.String, token, resourceType string, tagged 
 	if !tagged {
 		return checkedCreateKey(id, false, kind, ds)
 	}
-	receipt, err := randomHex(16)
-	if err != nil {
-		ds.AddError("Could not make a create receipt", "The system's random source could not supply a receipt for this "+kind+". No create request was sent. "+err.Error())
-		return createKey{}, false
-	}
-	return createKey{id: id.ValueString(), token: token, durableToken: true, explicitReceipt: receipt}, true
+	return createKey{id: id.ValueString(), token: token, durableToken: true}, true
 }
 
 func claimedCreateReader[T any](read stateRead[T], key createKey, made createdAs, identity func(*T) (id, uid, remoteToken string)) stateRead[T] {
@@ -168,11 +120,9 @@ func claimedCreateReader[T any](read stateRead[T], key createKey, made createdAs
 	}
 }
 
-func addClaimProvisionError(ds *diag.Diagnostics, kind, resourceName, importID, summary string, err error) {
+func addClaimProvisionError(ds *diag.Diagnostics, kind, summary string, err error) {
 	if refusedByPlatform(err) || failedWhenStopped(err) {
-		advice := fmt.Sprintf("No state was recorded. To manage or remove the failed %s, import it, %s:\n\n    terraform import <address> %s",
-			kind, addressHint(resourceName), importID)
-		addAdvisedError(ds, summary, advice, err)
+		addAdvisedError(ds, summary, fmt.Sprintf("No state was recorded, and the %s wasn't changed or deleted.", kind), err)
 		return
 	}
 	addWaitError(ds, summary, err)
@@ -196,4 +146,38 @@ func warnClaimOnPlatformError(ds *diag.Diagnostics, response *http.Response, err
 	case stillRunning(err), waitInterrupted(err), errors.As(err, &transport):
 		warnClaimRetry(ds)
 	}
+}
+
+func planDerivedCreateID(ctx context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse, scope derivedIDScope) string {
+	target := scope.target
+	if !req.State.Raw.IsNull() || resp.Plan.Raw.IsNull() || target.region == "" || target.project == "" {
+		return ""
+	}
+	var id types.String
+	resp.Diagnostics.Append(req.Config.GetAttribute(ctx, path.Root("id"), &id)...)
+	if resp.Diagnostics.HasError() || !id.IsNull() {
+		return ""
+	}
+	token := configuredCreateToken(ctx, req.Config, &resp.Diagnostics)
+	if resp.Diagnostics.HasError() || token.ValueString() == "" {
+		return ""
+	}
+	derived := scope.derive(token.ValueString())
+	resp.Diagnostics.Append(resp.Plan.SetAttribute(ctx, path.Root("id"), types.StringValue(derived))...)
+	if resp.Diagnostics.HasError() {
+		return ""
+	}
+	return derived
+}
+
+// planScopedID derives the ID of a create that leaves it out, and refuses a
+// plan that gives one ID to two addresses.
+func planScopedID(ctx context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse, meta *Meta, kind addressedKind) (clusterTarget, string) {
+	target, _, ok := plannedTargetWithUnknownID(ctx, meta, resp.Plan, true)
+	derived := ""
+	if ok {
+		derived = planDerivedCreateID(ctx, req, resp, derivedIDScope{target, kind.resourceType})
+	}
+	planOneAddress(ctx, req, resp, meta, kind)
+	return target, derived
 }

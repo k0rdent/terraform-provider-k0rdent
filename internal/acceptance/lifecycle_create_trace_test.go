@@ -57,16 +57,23 @@ func traceLostCreate(tr *lifecycleTrace) {
 	tr.setIntercept(nil)
 	requireNoManagedState(tr.t, tr.c)
 	awaitFakeState(tr.t, path, "active")
+	uid := fakeUID(tr.t, path)
 
 	tr.config("wrong token, original scope", config("wrong-trace-token", ""))
 	tr.expect(1, "apply", "-auto-approve")
+	// That project has no such cluster, so `adopt_only` records an empty row.
 	tr.config("correct token, wrong project", config(token, "  project = \"example\"\n  adopt_only = true\n"))
-	tr.expect(1, "apply", "-auto-approve")
+	tr.expect(0, "apply", "-auto-approve")
+	if rows := tr.c.rowsAt(clusterType + ".test"); len(rows) != 1 || rows[0] != (heldRow{}) {
+		tr.t.Errorf("adopt_only in a project without the cluster left %+v, want one empty row", rows)
+	}
 
 	tr.config("correct token and scope", config(token, ""))
 	tr.expect(0, "plan", "-out=claim.tfplan")
 	tr.expect(0, "apply", "claim.tfplan")
-	assertCreateOutcome(tr.t, tr.c, name, "active", false)
+	if got := assertCreateOutcome(tr.t, tr.c, name, "active", false); got != uid {
+		tr.t.Errorf("the claim ended with cluster %s, want the lost one, %s", got, uid)
+	}
 	tr.expect(0, "destroy", "-auto-approve")
 }
 
@@ -75,27 +82,27 @@ func traceAdoptConfig(tr *lifecycleTrace, name, token string) string {
 	tr.c.addEnv("TF_VAR_cluster_id", name)
 	tr.c.addEnv("TF_VAR_create_token", token)
 	_, variables, _ := strings.Cut(adoptOnlyConfig(), "\nvariable ")
-	return "\nvariable " + variables + adopteeCountOutput
+	return "\nvariable " + variables
 }
 
 func traceAdoptAbsent(tr *lifecycleTrace) {
 	const name = "lc-adopt-absent"
 	tr.config("direct adopt-only create with no cluster", importedFailed(name, "lc",
-		"  create_token = \"trace-lookup-token\"\n  on_create_timeout = \"keep\"\n  adopt_only = true\n"))
-	tr.expect(1, "apply", "-auto-approve")
-	tr.config("lookup over absent name", traceAdoptConfig(tr, name, "trace-lookup-token"))
+		"  create_token = \"trace-lookup-token\"\n  adopt_only = true\n"))
+	tr.expect(0, "apply", "-auto-approve")
+	tr.expect(0, "destroy", "-auto-approve")
+	tr.config("the guide's module over an absent name", traceAdoptConfig(tr, name, "trace-lookup-token"))
 	tr.expect(0, "plan", "-out=adopt.tfplan")
 	tr.expect(0, "apply", "adopt.tfplan")
-	requireAdopteeCount(tr.t, tr.c, "0")
-	tr.note("lookup returned zero clusters")
+	tr.expect(0, "plan", "-destroy", "-out=destroy.tfplan")
+	tr.expect(0, "apply", "destroy.tfplan")
+	requireNoManagedState(tr.t, tr.c)
 }
 
 func traceAdoptState(tr *lifecycleTrace, state, marker string) {
 	name, token := "lc-"+tr.name, "trace-adopt-token"
 	uid := seedCluster(tr.t, clusterCollection, name, marker, token, state)
-	// Exercise the warning for an explicitly configured, differing name.
-	config := strings.Replace(traceAdoptConfig(tr, name, token), `var.adopt_only ? null : "acceptance"`, `"acceptance"`, 1)
-	tr.config("adopt a "+state+" cluster with a different display name", config)
+	tr.config("adopt a "+state+" cluster with a different display name", traceAdoptConfig(tr, name, token))
 	tr.expect(0, "plan", "-out=adopt.tfplan")
 	tr.expect(0, "apply", "adopt.tfplan")
 	if got := tr.c.cliInstance(clusterType + ".test").Attributes.UID; got != uid {
@@ -106,14 +113,14 @@ func traceAdoptState(tr *lifecycleTrace, state, marker string) {
 func traceStaleAdopt(tr *lifecycleTrace) {
 	const name, token = "lc-adopt-changed", "trace-adopt-before"
 	seedCluster(tr.t, clusterCollection, name, "acceptance", token, "active")
-	tr.config("adopt with an import block", traceAdoptConfig(tr, name, token))
+	tr.config("adopt a cluster by its token", traceAdoptConfig(tr, name, token))
 	tr.expect(0, "plan", "-out=adopt.tfplan")
 	tr.note("the platform's token tag changed after the plan")
 	if err := patchFake(clusterAPIPath(name), fmt.Sprintf(`{"tags":{%q:"trace-adopt-after"}}`, createTokenKey)); err != nil {
 		tr.t.Fatal(err)
 	}
-	tr.expect(1, "apply", "adopt.tfplan")
-	tr.expect(1, "plan")
+	tr.expect(0, "apply", "adopt.tfplan")
+	tr.expect(0, "plan")
 }
 
 func traceDelayedFailure(tr *lifecycleTrace) {
@@ -205,5 +212,8 @@ func traceUnprovedFailure(tr *lifecycleTrace, change string) {
 	}
 	tr.expect(0, "plan", "-out=next.tfplan")
 	tr.setEdit(nil)
+	// The unedited reads prove the failed create once the window is over, and the
+	// destroy then plans a replacement first, with three more reads.
+	awaitFailureWindow(tr.t, path)
 	tr.expect(0, "destroy", "-auto-approve")
 }

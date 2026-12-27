@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"strings"
 
 	"github.com/hashicorp/terraform-plugin-framework/diag"
 
@@ -31,6 +32,37 @@ func lookupErrorText(l createLookup) string {
 		return err.Error()
 	}
 	return fmt.Sprintf("the platform answered %s", l.resp.Status) + diagnosticRequestIDs(k0rdent.RequestAttemptFrom(l.resp.Request), k0rdent.RequestIDFromHeader(l.resp.Header))
+}
+
+const unreadCreateAdvice = "Once the platform allows this read, apply again with the same configuration."
+
+// addUnread reports that the read before a create failed, so nothing was sent.
+// If a role is missing, it names the one that the create needs.
+func (c convergingCreate) addUnread(ds *diag.Diagnostics, id string, l createLookup) {
+	summary := fmt.Sprintf("Could not check whether the %s already exists", c.kind)
+	err := lookupError(l)
+	var noToken diag.Diagnostics
+	if addMintError(&noToken, summary, err) {
+		addDiagnosticsHiding(ds, "", noToken)
+		return
+	}
+	why := lookupErrorText(l)
+	if apiErr, ok := errors.AsType[*k0rdent.APIError](err); ok && apiErr.StatusCode == http.StatusForbidden {
+		next := guidanceFor(apiErr)
+		if role := forbiddenGuidance[c.operation]; role != "" && lacksRole(apiErr) {
+			next = role
+		}
+		why = apiErrorDetailNext(apiErr, strings.TrimPrefix(next+"\n\n"+unreadCreateAdvice, "\n\n"))
+	}
+	ds.AddError(summary, redactDiagnosticText(fmt.Sprintf("Reading %q before create failed. Nothing was sent. %s", id, why)))
+}
+
+// lookupError is the error of a lookup that failed.
+func lookupError(l createLookup) error {
+	if l.err != nil {
+		return l.err
+	}
+	return responseError(l.resp, l.body)
 }
 
 type json201Response[T any] interface {
@@ -95,12 +127,4 @@ func timeoutMetadataID(key string) func(*http.Response, []byte) string {
 		}
 		return ""
 	}
-}
-
-// lookupError is the error of a lookup that failed.
-func lookupError(l createLookup) error {
-	if l.err != nil {
-		return l.err
-	}
-	return responseError(l.resp, l.body)
 }

@@ -30,6 +30,9 @@ func TestAccCreateBeforeDestroy_UnchangedReplacementKeepsTheObject(t *testing.T)
 			if token {
 				modes = append(modes, "taint", "triggered")
 			}
+			if token && tc.parent == "" {
+				modes = append(modes, "dependent-fails"+unpaired)
+			}
 			for _, mode := range modes {
 				name := fmt.Sprintf("%s/%s/%s", tc.name, map[bool]string{false: "no-token", true: "fixed-token"}[token], mode)
 				t.Run(name, func(t *testing.T) {
@@ -40,6 +43,9 @@ func TestAccCreateBeforeDestroy_UnchangedReplacementKeepsTheObject(t *testing.T)
 		}
 	}
 }
+
+// unpaired marks a recovery whose refresh reads the two rows as they come.
+const unpaired = "-unpaired"
 
 type cbdReplacementCase struct {
 	generatedCreateCase
@@ -54,152 +60,247 @@ func cbdReplacementCases() []cbdReplacementCase {
 	return out
 }
 
+// untagged reports a kind without tags. There a create token proves only the ID
+// that comes from it, and these tests configure the ID.
+func (tc cbdReplacementCase) untagged() bool {
+	return tc.resource == fileStoreType || tc.resource == projectType
+}
+
+// cbdRun is one object under create_before_destroy, with its requests recorded.
+type cbdRun struct {
+	*cliRun
+	recorder           *pipelineRecorder
+	id, api, address   string
+	uid, mode          string
+	ordinary           bool // The next refresh isn't told how to order its reads.
+	config             func(trigger, input string) string
+	marker, dependents string
+}
+
 func checkUnchangedCBDReplacement(t *testing.T, tc cbdReplacementCase, token bool, mode string) {
+	t.Helper()
+	r := newCBDRun(t, tc, token, mode)
+	r.write(r.config("original", ""))
+	r.destroyOnCleanup()
+	r.must("apply", "-auto-approve")
+	r.uid = liveFakeUID(t, r.api)
+	switch {
+	case r.dependents == "":
+		r.replaces()
+	case !token:
+		r.refusesWithoutProof()
+	case tc.untagged():
+		r.refusesWithoutProof()
+		r.write(r.config("original", "  "+adoptLine(r.uid)+"\n"))
+		r.keepsTheTakenObject()
+	case tc.parent != "":
+		r.takesItBack()
+		r.losesTheTakenObject()
+	default:
+		r.keepsTheTakenObject()
+	}
+	t.Log("CBD empty plan", t.Name())
+}
+
+func newCBDRun(t *testing.T, tc cbdReplacementCase, token bool, mode string) *cbdRun {
 	t.Helper()
 	c := newCLIRun(t)
 	short := map[bool]string{false: "n", true: "t"}[token] + mode[:2]
+	mode, ordinary := strings.CutSuffix(mode, unpaired)
+	if ordinary {
+		short += "u"
+	}
 	id := "acc-cbd-" + strings.ReplaceAll(tc.name, "security-group", "sg") + "-" + short
 	parentMode := "cbd-" + short
 	if tc.parent != "" {
 		parentMode += "-" + tc.name
 	}
 	tc.generatedCreateCase = applyReplacementParent(tc.generatedCreateCase, c, parentMode)
-	recorder := newPipelineRecorder(t, endpoint)
-	c.addEnv(provider.EnvVar("ENDPOINT"), recorder.endpoint)
-	var variable, input string
+	r := &cbdRun{cliRun: c, recorder: newPipelineRecorder(t, endpoint), id: id, api: tc.collection + "/" + id,
+		address: tc.resource + ".test", mode: mode, ordinary: ordinary, marker: filepath.Join(c.dir, "fail-now")}
+	c.addEnv(provider.EnvVar("ENDPOINT"), r.recorder.endpoint)
+	var variable, tokenInput string
 	if token {
-		variable, input = claimTokenVariable, claimTokenInput
+		variable, tokenInput = claimTokenVariable, claimTokenInput
 		c.addEnv("TF_VAR_create_token", id+"-token")
 	}
 	lifecycle := "  lifecycle {\n    create_before_destroy = true\n"
-	if mode == "triggered" {
+	trigger := ""
+	switch mode {
+	case "triggered":
 		lifecycle += "    replace_triggered_by = [terraform_data.trigger]\n"
+		trigger = "\nresource \"terraform_data\" \"trigger\" { input = %q }\n"
+	case "dependent-fails":
+		r.dependents = cbdDependent(tc.resource, fmt.Sprintf("if [ -f %q ]; then exit 1; fi", r.marker))
+	case "sigint":
+		r.dependents = cbdDependent(tc.resource, fmt.Sprintf("if [ -f %q ]; then kill -INT $PPID; sleep 5; fi", r.marker))
 	}
 	lifecycle += "  }\n"
-	const trigger = "\nresource \"terraform_data\" \"trigger\" { input = %q }\n"
-	marker := filepath.Join(c.dir, "fail-now")
-	dependent := ""
-	switch mode {
-	case "dependent-fails":
-		dependent = cbdDependent(tc.resource, fmt.Sprintf("if [ -f %q ]; then exit 1; fi", marker))
-	case "sigint":
-		dependent = cbdDependent(tc.resource, fmt.Sprintf("if [ -f %q ]; then kill -INT $PPID; sleep 5; fi", marker))
-	}
-
-	api := tc.collection + "/" + id
-	var body string
 	if tc.cluster {
-		api = clusterAPIPath(id)
-		body = claimClusterConfig("test", id, "acceptance", 1, input+lifecycle)
 		t.Cleanup(func() { cancelAndRemoveFromFake(t, id) })
 	} else {
-		body = generatedCreateConfig(tc.resource, id, input+fmt.Sprintf("  id = %q\n", id)+tc.fields+lifecycle, false)
-		t.Cleanup(func() { removeGeneratedCreateFixture(t, api) })
+		t.Cleanup(func() { removeGeneratedCreateFixture(t, r.api) })
 	}
-	config := func(trig string) string {
-		cfg := tc.parent + variable + body + dependent
-		if mode == "triggered" {
-			cfg += fmt.Sprintf(trigger, trig)
+	r.config = func(changed, input string) string {
+		body := claimClusterConfig("test", id, "acceptance", 1, tokenInput+input+lifecycle)
+		if !tc.cluster {
+			body = generatedCreateConfig(tc.resource, id, tokenInput+input+fmt.Sprintf("  id = %q\n", id)+tc.fields+lifecycle, false)
+		}
+		cfg := tc.parent + variable + body + r.dependents
+		if trigger != "" {
+			cfg += fmt.Sprintf(trigger, changed)
 		}
 		return cfg
 	}
-	c.write(config("original"))
-	c.destroyOnCleanup()
-	c.must("apply", "-auto-approve")
-	uid := liveFakeUID(t, api)
-	address := tc.resource + ".test"
+	return r
+}
 
-	args := []string{"apply", "-auto-approve", "-no-color"}
-	switch mode {
+// replaces runs the whole replacement in one apply. The create may be refused,
+// but nothing may be written.
+func (r *cbdRun) replaces() {
+	r.t.Helper()
+	args := []string{"apply", "-auto-approve"}
+	switch r.mode {
 	case "taint":
-		c.must("taint", address)
+		r.must("taint", r.address)
 	case "triggered":
-		c.write(config("changed"))
+		r.write(r.config("changed", ""))
 	case "saved-plan":
-		c.must("plan", "-no-color", "-out=replacement.tfplan", "-replace="+address)
-		args = []string{"apply", "-no-color", "replacement.tfplan"}
-	case "dependent-fails", "sigint":
-		writeFile(t, marker, "x")
-		args = append(args, "-replace="+address)
+		r.must("plan", "-out=replacement.tfplan", "-replace="+r.address)
+		args = []string{"apply", "replacement.tfplan"}
 	default:
-		args = append(args, "-replace="+address)
+		args = append(args, "-replace="+r.address)
 	}
-	gated := token && dependent != "" && (tc.cluster || tc.name == "network")
-	var original string
-	if gated {
-		original = liveReceipt(t, api)
-		checkCBDRows(t, c, address, id, uid, original, "")
+	mark := r.recorder.mark()
+	out, code := r.runCode(args...)
+	r.t.Logf("the replacement exited %d", code)
+	if got := liveFakeUID(r.t, r.api); got != r.uid {
+		r.t.Fatalf("after the replacement %s reads UID %q, want the original %q (exit %d):\n%s", r.api, got, r.uid, code, out)
 	}
-	mark := recorder.mark()
-	out, code := c.runCode(args...)
-	if gated {
-		if code == 0 {
-			t.Fatal("the dependent did not stop replacement")
-		}
-		if mode == "sigint" {
-			requireCBDInterrupt(t, out)
-		} else {
-			mustSay(t, "dependent failure", out, "local-exec")
-		}
-		current := liveReceipt(t, api)
-		if current == original {
-			t.Fatal("the successful claim did not rotate its receipt")
-		}
-		checkCBDRows(t, c, address, id, uid, current, original)
+	if r.mode == "taint" && code != 0 {
+		r.must("untaint", r.address)
 	}
-	if dependent != "" {
-		t.Logf("CBD181 %s token=%v mode=%s: first apply exit=%d deposed=%v outcome=%q", tc.name, token, mode, code,
-			strings.Contains(c.must("state", "pull"), `"deposed":`), cbdOutcome(out))
-		if err := os.Remove(marker); err != nil {
-			t.Fatal(err)
-		}
-		out, code = c.runCode("apply", "-auto-approve", "-no-color")
-		if code != 0 {
-			t.Fatalf("the follow-up after the stopped replacement exited %d:\n%s", code, out)
-		}
-	}
-	var deletes []int
-	for _, row := range recorder.snapshot()[mark:] {
-		if row.method == http.MethodDelete && row.path == api {
-			deletes = append(deletes, row.status)
-		}
-	}
-	t.Logf("CBD181 %s token=%v mode=%s: exit=%d deletes=%v outcome=%q", tc.name, token, mode, code, deletes, cbdOutcome(out))
+	r.settles(mark, out)
+}
 
-	if len(deletes) != 0 {
-		t.Errorf("the replacement sent DELETE %s with statuses %v, want none (exit %d):\n%s", api, deletes, code, out)
+// stops replaces the object while the dependent resource stops the apply.
+func (r *cbdRun) stops() (string, int) {
+	r.t.Helper()
+	writeFile(r.t, r.marker, "x")
+	out, code := r.runCode("apply", "-auto-approve", "-replace="+r.address)
+	if err := os.Remove(r.marker); err != nil {
+		r.t.Fatal(err)
 	}
-	if token && dependent != "" && (tc.cluster || tc.adoptsExisting) {
-		mustSay(t, "the apply after the stopped replacement", out, "The replacement adopted the same")
+	return out, code
+}
+
+// refusesWithoutProof replaces an object that nothing shows to be the
+// configuration's own. The create is refused, the old row stays current, and
+// the next apply has nothing left to replace.
+func (r *cbdRun) refusesWithoutProof() {
+	r.t.Helper()
+	mark := r.recorder.mark()
+	out, code := r.stops()
+	if code != 1 {
+		r.t.Fatalf("a replacement without a proof exited %d, want 1:\n%s", code, out)
 	}
-	if got := liveFakeUID(t, api); got != uid {
-		t.Fatalf("after the replacement %s reads UID %q, want the original %q (exit %d, DELETEs %v):\n%s", api, got, uid, code, deletes, out)
+	mustSay(r.t, "a replacement without a proof", out, "already exists", adoptLine(r.uid))
+	if marks := cbdMarks(r.t, r.cliRun, r.address, r.id, r.uid, false); marks[false] != "" {
+		r.t.Fatalf("the refused replacement took the object over:\n%s", out)
 	}
-	if mode == "taint" && code != 0 {
-		c.must("untaint", address)
+	r.settles(mark, r.must("apply", "-auto-approve"))
+}
+
+// stopsAfterTheTakeover replaces an object that the configuration can prove. The
+// new row takes it over, and the apply stops before the old copy's delete. Both
+// rows stay, and the new one owns the object. It returns that row's mark.
+func (r *cbdRun) stopsAfterTheTakeover() string {
+	r.t.Helper()
+	before := cbdMarks(r.t, r.cliRun, r.address, r.id, r.uid, false)
+	mark := r.recorder.mark()
+	out, code := r.stops()
+	if code == 0 {
+		r.t.Fatal("the dependent did not stop replacement")
 	}
-	state := c.must("state", "pull")
-	if strings.Contains(state, `"deposed":`) {
-		t.Errorf("state keeps a deposed copy after the replacement:\n%s", out)
+	if r.mode == "sigint" {
+		requireCBDInterrupt(r.t, out)
+	} else {
+		mustSay(r.t, "dependent failure", out, "local-exec")
 	}
-	mustSay(t, "state after the replacement", c.must("state", "show", "-no-color", address), id)
-	if held := c.heldUID(address); held != "" && held != uid {
-		t.Errorf("state holds UID %q, want %q", held, uid)
+	checkCBDRequests(r.t, r.recorder.snapshot()[mark:], r.api)
+	after := cbdMarks(r.t, r.cliRun, r.address, r.id, r.uid, false, true)
+	if after[true] != before[false] || after[false] <= after[true] {
+		r.t.Fatalf("the new row has mark %q and the old copy %q, which had %q before:\n%s", after[false], after[true], before[false], out)
 	}
-	// A later apply and plan must leave the object alone too.
-	out, code = c.runCode("apply", "-auto-approve", "-no-color")
-	if code != 0 {
-		t.Fatalf("the last follow-up exited %d:\n%s", code, out)
+	return after[false]
+}
+
+// keepsTheTakenObject runs the next apply after a stopped replacement. Its new
+// provider process has to leave the object to the row that took it over. Unless
+// it's an ordinary run, the two rows are refreshed side by side, so the old one is
+// sure to see the new one.
+func (r *cbdRun) keepsTheTakenObject() {
+	r.t.Helper()
+	taken := r.stopsAfterTheTakeover()
+	mark := r.recorder.mark()
+	paired := func() {}
+	if !r.ordinary {
+		paired = r.recorder.pairReads(r.t, r.api)
 	}
-	c.must("plan", "-detailed-exitcode", "-no-color")
-	if got := liveFakeUID(t, api); got != uid {
-		t.Fatalf("the apply after the replacement left %s reading UID %q, want %q (exit %d):\n%s", api, got, uid, code, out)
+	out := r.must("apply", "-auto-approve")
+	paired()
+	mustSay(r.t, "the apply after the stopped replacement", out, "The replacement adopted the same")
+	r.settles(mark, out)
+	if marks := cbdMarks(r.t, r.cliRun, r.address, r.id, r.uid, false); marks[false] != taken {
+		r.t.Errorf("the row that's left has mark %q, want %q of the one that took the object over", marks[false], taken)
 	}
-	if gated {
-		checkCBDRows(t, c, address, id, uid, liveReceipt(t, api), "")
-		checkCBDRequests(t, recorder.snapshot()[mark:], api)
-		t.Log("CBD empty plan", t.Name())
+}
+
+// takesItBack is the way out that the plan names for a kind under a parent. The
+// new row waits for its parent, so the old copy is planned without it and its
+// delete would go out. See checkUnseenRow.
+func (r *cbdRun) takesItBack() {
+	r.t.Helper()
+	r.stopsAfterTheTakeover()
+	mark := r.recorder.mark()
+	mustSay(r.t, "the plan after the stopped replacement", r.must("plan"),
+		"This plan can delete an object that another row keeps", r.uid, "terraform state rm", "the same `create_token`")
+	r.must("state", "rm", r.address)
+	r.settles(mark, r.must("apply", "-auto-approve"))
+}
+
+// losesTheTakenObject runs the next apply against that warning. The delete goes
+// out once, and the apply after it creates the object again.
+func (r *cbdRun) losesTheTakenObject() {
+	r.t.Helper()
+	r.stopsAfterTheTakeover()
+	mark := r.recorder.mark()
+	out := r.must("apply", "-auto-approve")
+	deletes := 0
+	for _, row := range r.recorder.snapshot()[mark:] {
+		if row.method == http.MethodDelete && row.path == r.api {
+			deletes++
+		}
 	}
+	checkUnseenRow(r.t, r.cliRun, r.address, r.api, r.uid, out, deletes)
+}
+
+// settles checks that one row is left with the original object, that a later
+// apply and plan leave it alone too, and that nothing was written since mark.
+func (r *cbdRun) settles(mark int, out string) {
+	r.t.Helper()
+	if got := liveFakeUID(r.t, r.api); got != r.uid {
+		r.t.Fatalf("after the replacement %s reads UID %q, want the original %q:\n%s", r.api, got, r.uid, out)
+	}
+	mustSay(r.t, "state after the replacement", r.must("state", "show", r.address), r.id)
+	cbdMarks(r.t, r.cliRun, r.address, r.id, r.uid, false)
+	out = r.must("apply", "-auto-approve")
+	r.must("plan", "-detailed-exitcode")
+	if got := liveFakeUID(r.t, r.api); got != r.uid {
+		r.t.Fatalf("the apply after the replacement left %s reading UID %q, want %q:\n%s", r.api, got, r.uid, out)
+	}
+	cbdMarks(r.t, r.cliRun, r.address, r.id, r.uid, false)
+	checkCBDRequests(r.t, r.recorder.snapshot()[mark:], r.api)
 }
 
 func checkInterruptedCBDClaim(t *testing.T) {
@@ -226,16 +327,16 @@ func checkInterruptedCBDClaim(t *testing.T) {
 	api := clusterAPIPath(id)
 	uid := liveFakeUID(t, api)
 	address := clusterType + ".test"
-	original := liveReceipt(t, api)
-	checkCBDRows(t, c, address, id, uid, original, "")
+	cbdMarks(t, c, address, id, uid, false)
 	mustSay(t, "kept create", out, "The cluster is still being created")
+	// From here on only the interrupt may end a create.
+	c.write(claimTokenVariable + strings.Replace(body, `create = "1s"`, `create = "10m"`, 1))
 	c.must("plan", "-no-color", "-out=replacement.tfplan", "-replace="+address)
 
 	mark := recorder.mark()
-	// The first cluster read after the successful SSH access check is
-	// the wait poll. A lookup or confirmation must never open this gate.
-	gate := recorder.holdAcceptedWrite(t, http.MethodGet, api)
-	gate.after = api + "/ssh-access"
+	// The provider reads the events only while it waits for the cluster. A
+	// lookup or confirmation must never open this gate.
+	gate := recorder.holdAcceptedWrite(t, http.MethodGet, api+"/runtime/events")
 	recorder.setResponseEdit(func(resp *http.Response) error {
 		return editClusterRead(resp, api, func(row map[string]any) int {
 			row["state"] = "creating"
@@ -249,26 +350,27 @@ func checkInterruptedCBDClaim(t *testing.T) {
 		close(gate.release)
 		<-coreExited
 	}), "apply", "-input=false", "-no-color", "replacement.tfplan")
+	recorder.disarmResponseGate()
 	if err == nil {
 		t.Fatalf("the interrupted replacement succeeded:\n%s", out)
 	}
 	requireCBDInterrupt(t, out)
 	recorder.setResponseEdit(nil)
-	if liveReceipt(t, api) != original || liveFakeUID(t, api) != uid {
+	if liveFakeUID(t, api) != uid {
 		t.Fatal("interruption changed the original object")
 	}
 	// A failed Create with null state can restore the old current row.
 	// If Core kept it deposed instead, the next apply sees an empty address.
 	retry := []string{"apply", "-auto-approve", "-no-color"}
-	if strings.Contains(c.must("state", "pull"), `"deposed":`) {
-		checkCBDRows(t, c, address, id, uid, "", original)
-	} else {
-		checkCBDRows(t, c, address, id, uid, original, "")
+	deposed := strings.Contains(c.must("state", "pull"), `"deposed":`)
+	if !deposed {
 		retry = append(retry, "-replace="+address)
+	}
+	if marks := cbdMarks(t, c, address, id, uid, deposed); marks[deposed] != "" {
+		t.Fatal("the interrupted takeover left a mark in the old row")
 	}
 	checkCBDRequests(t, recorder.snapshot()[mark:], api)
 	awaitFakeState(t, api, "active")
-	c.write(claimTokenVariable + strings.Replace(body, `create = "1s"`, `create = "10m"`, 1))
 	out, code = c.runCode(retry...)
 	if code != 0 {
 		t.Fatalf("the retry after the interrupted claim exited %d:\n%s", code, out)
@@ -277,11 +379,9 @@ func checkInterruptedCBDClaim(t *testing.T) {
 	if got := liveFakeUID(t, api); got != uid {
 		t.Fatalf("the converged replacement changed the UID to %q, want %q", got, uid)
 	}
-	current := liveReceipt(t, api)
-	if current == original {
-		t.Fatal("retry failed to transfer the receipt")
+	if marks := cbdMarks(t, c, address, id, uid, false); marks[false] == "" {
+		t.Fatal("the retry left the old row, want the one that takes the object over")
 	}
-	checkCBDRows(t, c, address, id, uid, current, "")
 	checkCBDRequests(t, recorder.snapshot()[mark:], api)
 	t.Log("CBD empty plan", t.Name())
 }
@@ -293,27 +393,22 @@ func requireCBDInterrupt(t *testing.T, out string) {
 	}
 }
 
+// checkCBDRequests fails on any write to the object or its collection. A
+// replacement that keeps its object needs none.
 func checkCBDRequests(t *testing.T, rows []pipelineRequest, api string) {
 	t.Helper()
 	for _, row := range rows {
-		if row.method == http.MethodDelete && row.path == api || row.method == http.MethodPost && row.path == api+"/cancel" {
-			t.Fatalf("destructive replacement request: %+v", row)
+		if writesTo(row.method, row.path, api) {
+			t.Fatalf("a replacement that keeps its object sent %v", row)
 		}
 	}
 }
 
-func liveReceipt(t *testing.T, api string) string {
-	t.Helper()
-	status, body, err := readFakeStore(api)
-	var got struct{ Tags map[string]string }
-	const key = "terraform-provider-k0rdent/create-receipt"
-	if err != nil || status != http.StatusOK || json.Unmarshal(body, &got) != nil || got.Tags[key] == "" {
-		t.Fatalf("missing live receipt for %s", api)
-	}
-	return got.Tags[key]
-}
-
-func checkCBDRows(t *testing.T, c *cliRun, address, id, uid, current, old string) {
+// cbdMarks checks that state holds these rows at the address and no other, false
+// for the current one and true for the deposed copy, each with the object's ID
+// and UID. It returns their takeover marks, "" for a row that took nothing over.
+// Of two rows with one object, the greater mark owns it.
+func cbdMarks(t *testing.T, c *cliRun, address, id, uid string, deposed ...bool) map[bool]string {
 	t.Helper()
 	var state struct {
 		Resources []struct {
@@ -328,31 +423,29 @@ func checkCBDRows(t *testing.T, c *cliRun, address, id, uid, current, old string
 	if err := json.Unmarshal([]byte(c.must("state", "pull")), &state); err != nil {
 		t.Fatal(err)
 	}
-	want := map[bool]string{}
-	if current != "" {
-		want[false] = current
-	}
-	if old != "" {
-		want[true] = old
-	}
+	marks, rows := map[bool]string{}, 0
 	for _, resource := range state.Resources {
 		if resource.Type+"."+resource.Name != address {
 			continue
 		}
 		for _, row := range resource.Instances {
-			deposed := row.Deposed != ""
-			var keys map[string][]byte
-			var held, receipt string
-			if row.Attributes.ID != id || json.Unmarshal(row.Private, &keys) != nil || json.Unmarshal(keys["uid"], &held) != nil || held != uid ||
-				json.Unmarshal(keys["derived_ownership_receipt"], &receipt) != nil || receipt == "" || receipt != want[deposed] {
-				t.Fatalf("unexpected identity or receipt at %s (deposed=%t)", address, deposed)
+			rows++
+			held, mark := privateText(t, row.Private, "uid"), privateText(t, row.Private, "taken_over")
+			if row.Attributes.ID != id || held != uid {
+				t.Fatalf("%s (deposed=%t) holds ID %q and UID %q, want %q and %q", address, row.Deposed != "", row.Attributes.ID, held, id, uid)
 			}
-			delete(want, deposed)
+			marks[row.Deposed != ""] = mark
 		}
 	}
-	if len(want) != 0 {
-		t.Fatalf("missing %d expected rows for %s", len(want), address)
+	for _, want := range deposed {
+		if _, found := marks[want]; !found {
+			t.Fatalf("state holds no row with deposed=%t at %s", want, address)
+		}
 	}
+	if rows != len(deposed) {
+		t.Fatalf("state holds %d rows at %s, want %d", rows, address, len(deposed))
+	}
+	return marks
 }
 
 func cbdDependent(resource, command string) string {
@@ -385,23 +478,6 @@ func liveFakeUID(t *testing.T, api string) string {
 		t.Fatalf("%s is being deleted: %s", api, body)
 	}
 	return got.UID
-}
-
-func cbdOutcome(out string) string {
-	var seen []string
-	for _, line := range []string{
-		"The replacement adopted the same",
-		"already exists",
-		"matches the original create token",
-		"its create token matches",
-		"The create token derives an ID already held in state",
-		"Apply complete!",
-	} {
-		if strings.Contains(out, line) {
-			seen = append(seen, line)
-		}
-	}
-	return strings.Join(seen, " | ")
 }
 
 func hasCBDInterrupt(out string) bool {

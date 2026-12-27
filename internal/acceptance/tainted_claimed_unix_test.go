@@ -59,9 +59,9 @@ func mustNotHoldToken(t *testing.T, c *cliRun, token string) {
 	}
 }
 
-// Terraform plans a tainted replacement with no private data, so the delete
-// has only the row's attributes to show that another deployment has put its
-// own token on the object.
+// The row's UID says which tainted object a replacement deletes, whatever token
+// that one has by then. Another deployment's object under the name stays, though
+// Terraform plans the replacement with no private data.
 func TestAccTaintedReplacement_LeavesAnotherTokensObject(t *testing.T) {
 	t.Parallel()
 	fakeOnly(t, countsServed)
@@ -80,42 +80,32 @@ func TestAccTaintedReplacement_LeavesAnotherTokensObject(t *testing.T) {
 					c.write(inLast(strings.Replace(k.config, `create = "1s"`, `create = "60s"`, 1), "  allow_replace = true\n"))
 					c.must("apply", "-auto-approve")
 				}
-				uid := fakeUID(t, k.path)
 				tags := maps.Clone(fakeTags(t, k.path))
 				mustNotHoldToken(t, c, tags[createTokenKey])
 				tc.edit(tags)
-				k.changeOutside(t, tags)
-				unchanged := clusterWrites(t, k.path)
-				c.must("taint", k.address())
 				for _, refresh := range []string{"-refresh=true", "-refresh=false"} {
-					out, ok := c.run("apply", "-auto-approve", refresh)
-					if ok {
-						t.Fatalf("the replacement %s deleted an object with another token:\n%s", refresh, out)
-					}
-					mustSay(t, "the refusal", out, "the create token changed", "terraform import <address> "+scopedImport(k.id))
-					unchanged("the replacement " + refresh)
+					k.changeOutside(t, tags)
+					c.must("taint", k.address())
+					c.replacesOnce(k.address(), k.path, "apply", "-auto-approve", refresh)
+					c.step("plan after the replacement", 0, "No changes", "plan", "-detailed-exitcode")
 				}
-				if fakeUID(t, k.path) != uid {
-					t.Fatal("the object was replaced")
+				for _, refresh := range []string{"-refresh=true", "-refresh=false"} {
+					c.must("taint", k.address())
+					remadeOutside(t, k.typ, k.path, tags)
+					c.leaves(k.path, 1, "already exists", "apply", "-auto-approve", refresh)
+					requireNoManagedState(t, c)
+					removeInterruptedReplacementFromFake(t, k.path)
+					c.must("apply", "-auto-approve")
 				}
-
-				// The steps in the refusal end in a clean row.
-				c.must("state", "rm", k.address())
-				c.must("import", k.address(), scopedImport(k.id))
-				c.must("apply", "-auto-approve")
-				c.must("taint", k.address())
-				c.must("apply", "-auto-approve")
-				if fakeUID(t, k.path) == uid {
-					t.Error("the imported object wasn't replaced")
-				}
-				c.must("destroy", "-auto-approve")
+				c.deletesOnce(k.path)
 			})
 		})
 	}
 }
 
-// A row from before the digest can't show which token it had. Its plans stay
-// empty, a refresh fills the digest, and without one the replacement works.
+// A cluster row from before the digest can't show which token it had. Its plans
+// stay empty, a refresh fills the digest, and without one the replacement works.
+// The other kinds have no digest.
 func TestAccTaintedReplacement_RowWithoutTheTokenDigest(t *testing.T) {
 	t.Parallel()
 	fakeOnly(t, countsServed)
@@ -135,16 +125,12 @@ func TestAccTaintedReplacement_RowWithoutTheTokenDigest(t *testing.T) {
 			}
 		}
 		c.must("apply", "-refresh-only", "-auto-approve")
-		if got := rowTokenDigest(t, c, k.address()); recorded == "" || got != recorded {
+		if got := rowTokenDigest(t, c, k.address()); (recorded != "") != (k.typ == clusterType) || got != recorded {
 			t.Errorf("the refresh recorded digest %q, want %q", got, recorded)
 		}
 		drop()
-		uid := fakeUID(t, k.path)
 		c.must("taint", k.address())
-		c.must("apply", "-auto-approve", "-refresh=false")
-		if fakeUID(t, k.path) == uid {
-			t.Error("the replacement kept the tainted object")
-		}
-		c.must("destroy", "-auto-approve")
+		c.replacesOnce(k.address(), k.path, "apply", "-auto-approve", "-refresh=false")
+		c.deletesOnce(k.path)
 	})
 }

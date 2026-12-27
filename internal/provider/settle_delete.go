@@ -78,9 +78,6 @@ func (d deleteAttempt[T]) start(ctx context.Context, request deleteRequest) dele
 		}
 
 		resp, raw, err := request.send(d.target.withDeleteConfirmation(ctx))
-		if errors.Is(err, errHandoffWait) {
-			return d.reportFailedRead(ctx, err, conflict)
-		}
 		next, refused, done := d.resolveDeleteAnswer(ctx, resp, raw, err)
 		if done {
 			return next
@@ -125,6 +122,9 @@ func (d deleteAttempt[T]) resolveDeleteAnswer(ctx context.Context, resp *http.Re
 ) (next deleteStart, conflict deleteConflict, done bool) {
 	k, diags := d.kind, d.diags
 	var another anotherObject
+	if replaced, found := replacedObject(err, k.name); found {
+		err = replaced
+	}
 	switch {
 	case errors.Is(err, errDeleteRefused):
 		return deleteFailed, deleteConflict{}, true
@@ -369,13 +369,6 @@ func removedBlockAdvice(kind, resourceName string) string {
 		"    }\n\n"+
 		"Then `terraform apply`. Terraform forgets the %s and leaves it on the platform, and the plan "+
 		"shows that before anything happens. This needs Terraform 1.7 or later.", kind, addressHint(resourceName), kind)
-}
-
-func waitForDeletion[T any](ctx context.Context, cfg waitConfig, what string, read stateRead[T]) error {
-	return waitFor(ctx, cfg, what, func(ctx context.Context) (bool, error) {
-		_, gone, err := readWhileDeleting(ctx, read)
-		return gone, err
-	})
 }
 
 // awaitNameFree waits until an object that a create found being deleted is gone,

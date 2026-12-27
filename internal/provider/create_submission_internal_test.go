@@ -23,12 +23,12 @@ func submissionAnswer(status int, body string) createAnswer {
 	}
 }
 
-// submissionCreate is a cluster create under a generated id whose sends all
+// submissionCreate is a cluster create with a token whose sends all
 // get answer and whose reads all get lookup. It counts both.
 func submissionCreate(answer createAnswer, lookup createLookup) (*convergingCreate, *int, *int) {
 	sends, reads := 0, 0
 	c := &convergingCreate{
-		key:  createKey{id: generatedIDPrefix + "0123456789abcdef", generated: true, token: "t"},
+		key:  createKey{id: "tf-0123456789abcdef", token: "t"},
 		kind: "cluster", what: "create the cluster", resourceName: "k0rdent_kubernetes_cluster",
 		importID: func(id string) string { return id },
 		send:     func(context.Context) createAnswer { sends++; return answer },
@@ -154,15 +154,15 @@ func TestASecondLostAnswerIsReadBack(t *testing.T) {
 }
 
 // A send cut short by the run's own interrupt isn't read back, since the read
-// would fail the same way. A generated id is left unconfirmed, and the error
-// doesn't claim a read was tried.
+// would fail the same way. Nothing is recorded, and the error doesn't claim a
+// read was tried.
 func TestAnInterruptedCreateIsNotReadBack(t *testing.T) {
 	c, sends, reads := submissionCreate(createAnswer{err: context.Canceled}, createLookup{})
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 	outcome, made, diags := c.run(ctx)
-	if outcome != createUnconfirmed || made.id != c.key.id {
-		t.Errorf("outcome %v, made %+v, want unconfirmed under %q", outcome, made, c.key.id)
+	if outcome != createFailed || made != (createdAs{}) || !diags.HasError() {
+		t.Errorf("outcome %v, made %+v, diags %v, want an error and nothing recorded", outcome, made, summaries(diags))
 	}
 	if *sends != 1 || *reads != 0 {
 		t.Errorf("sends %d, reads %d, want one send and no read", *sends, *reads)
@@ -191,16 +191,15 @@ func TestA409WhoseReadBackFailsReportsBoth(t *testing.T) {
 	}
 }
 
-// A gateway error whose read back fails leaves a generated id unconfirmed, so
-// the next run reads it back rather than creating another.
-func TestAGatewayErrorWhoseReadBackFailsLeavesAGeneratedIDUnconfirmed(t *testing.T) {
+// A gateway error whose read back fails records nothing. The next run sends the
+// same ID, so it finds the object rather than creating another.
+func TestAGatewayErrorWhoseReadBackFailsRecordsNothing(t *testing.T) {
 	c, sends, _ := submissionCreate(
 		submissionAnswer(http.StatusBadGateway, `{"error":{"code":502,"message":"bad gateway"}}`),
 		createLookup{err: errors.New("read timed out")})
 	outcome, made, diags := c.run(context.Background())
-	if outcome != createUnconfirmed || made.id != c.key.id || *sends != 1 {
-		t.Errorf("outcome %v, made %+v, sends %d, want one send left unconfirmed under %q",
-			outcome, made, *sends, c.key.id)
+	if outcome != createFailed || made != (createdAs{}) || *sends != 1 {
+		t.Errorf("outcome %v, made %+v, sends %d, want one send and nothing recorded", outcome, made, *sends)
 	}
 	if !diags.HasError() {
 		t.Error("an unconfirmed create reported no error")
@@ -283,32 +282,33 @@ func TestA409OnThisCreatesOwnObjectIsAdoptedWithoutWaiting(t *testing.T) {
 }
 
 // A kind that carries a create token is shown to be this create's by the
-// token alone. A generated id doesn't stand in for it, so an object found
-// under that id without the token is refused, and the refusal says what it
-// lacks.
-func TestAGeneratedIDDoesNotStandInForTheCreateToken(t *testing.T) {
+// token alone. The ID derived from it doesn't stand in for it, so an object
+// found under that ID without the token is refused, and the refusal says what
+// it lacks.
+func TestADerivedIDDoesNotStandInForTheCreateToken(t *testing.T) {
 	c, _, _ := submissionCreate(submissionAnswer(http.StatusConflict, idTaken), createLookup{found: true, uid: "u1"})
+	c.key.derived, c.key.durableToken = true, true
 	outcome, made, diags := c.run(context.Background())
 	if outcome != createFailed || made.id != "" {
 		t.Fatalf("outcome %v, made %+v, want a refusal with nothing made", outcome, made)
 	}
-	const why = "since it carries no create token from this apply, so it is not taken over."
+	const why = "since it carries no create token, so it cannot exactly match the `create_token` this configuration supplied, so it is not taken over."
 	if errs := diags.Errors(); len(errs) != 1 || !strings.Contains(errs[0].Detail(), why) {
 		t.Errorf("errors = %v, want one that says %q", errs, why)
 	}
 }
 
-// A kind with no tags is shown to be this create's by its generated id, and
-// the warning on adopting it says so.
-func TestA409UnderAGeneratedIDIsAdoptedAndSaysWhy(t *testing.T) {
+// A kind with no tags is shown to be this create's by its derived ID, and the
+// warning on adopting it says so.
+func TestA409UnderADerivedIDIsAdoptedAndSaysWhy(t *testing.T) {
 	c, _, _ := submissionCreate(submissionAnswer(http.StatusConflict, idTaken), createLookup{found: true, uid: "u1"})
-	c.key.token = ""
+	c.key = createKey{id: c.key.id, derived: true, durableToken: true}
 	outcome, made, diags := c.run(context.Background())
 	if outcome != createDone || made.uid != "u1" || diags.HasError() {
-		t.Fatalf("outcome %v, made %+v, diags %v, want the generated id adopted", outcome, made, summaries(diags))
+		t.Fatalf("outcome %v, made %+v, diags %v, want the derived id adopted", outcome, made, summaries(diags))
 	}
 	const want = `The create for cluster "tf-0123456789abcdef" answered 409. Reading it back found it, and ` +
-		"its id is the random one this apply generated, so this apply carries on with it rather than creating another."
+		"its id is the one derived from the configured create token and scope, so this apply carries on with it rather than creating another."
 	if warned := diags.Warnings(); len(warned) != 1 || warned[0].Detail() != want {
 		t.Errorf("warnings = %v, want one that says:\n%s", warned, want)
 	}

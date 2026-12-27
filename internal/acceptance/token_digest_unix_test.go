@@ -8,8 +8,9 @@ import (
 	"testing"
 )
 
-// The digest follows the object's tag through an import, a move, and a token
-// added, changed and removed later, with an empty plan after each.
+// A cluster's digest follows its tag through an import, a move, and a token
+// added, changed and removed later, with an empty plan after each. The other
+// kinds write the token only at their create and record no digest.
 func TestAccTokenDigest_FollowsTheTag(t *testing.T) {
 	t.Parallel()
 	fakeOnly(t, countsServed)
@@ -24,9 +25,12 @@ func TestAccTokenDigest_FollowsTheTag(t *testing.T) {
 			if out, code := c.runCode("plan", "-detailed-exitcode"); code != 0 {
 				t.Errorf("%s: the next plan isn't empty, exit %d:\n%s", step, code, out)
 			}
-			digest, token := rowTokenDigest(t, c, address), fakeTags(t, k.path)[createTokenKey]
-			if digest != fmt.Sprintf("%x", sha256.Sum256([]byte(token))) {
-				t.Errorf("%s: the row holds digest %q, not the one for the object's token", step, digest)
+			want := ""
+			if k.typ == clusterType {
+				want = fmt.Sprintf("%x", sha256.Sum256([]byte(fakeTags(t, k.path)[createTokenKey])))
+			}
+			if digest := rowTokenDigest(t, c, address); digest != want {
+				t.Errorf("%s: the row holds digest %q, want %q for the object's token", step, digest, want)
 			}
 		}
 		settled("create")
@@ -56,12 +60,12 @@ func TestAccTokenDigest_FollowsTheTag(t *testing.T) {
 		tags := maps.Clone(fakeTags(t, k.path))
 		tags[createTokenKey] = "another"
 		k.changeOutside(t, tags)
-		unchanged := clusterWrites(t, k.path)
 		c.must("taint", address)
-		if out, ok := c.run("apply", "-auto-approve"); ok {
-			t.Errorf("the moved row's replacement deleted an object with another token:\n%s", out)
-		}
-		unchanged("the moved row's replacement")
-		removeInterruptedReplacementFromFake(t, k.path)
+		c.replacesOnce(address, k.path, "apply", "-auto-approve")
+		settled("replacement")
+		c.must("taint", address)
+		remadeOutside(t, k.typ, k.path, tags)
+		c.leaves(k.path, 1, "already exists", "apply", "-auto-approve", "-refresh=false")
+		requireNoManagedState(t, c)
 	})
 }

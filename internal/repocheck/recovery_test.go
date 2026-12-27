@@ -7,7 +7,7 @@ import (
 
 func TestRecoveryDocumentsOwnershipAndReadiness(t *testing.T) {
 	root := repoRoot(t)
-	requirePageText(t, root, "templates/guides/import.md.tmpl", "pending receipt", "completion time", "before applying", "Missing execution ID")
+	requirePageText(t, root, "templates/guides/import.md.tmpl", "saves the row last", "completion time", "before applying", "Missing execution ID")
 	requirePageText(t, root, "templates/guides/apply-lifecycle.md.tmpl", "held in state", "fresh token", "import")
 	requirePageText(t, root, "internal/provider/provider.go", "ready", "ownership work", "active-state postcondition")
 }
@@ -30,7 +30,7 @@ func TestClusterRecoveryOverview(t *testing.T) {
 	}
 	for _, rule := range []string{
 		"A token cannot prove the original UID", "Only destroy requests cancellation automatically",
-		"A destroy-first replacement", "A create-before-destroy replacement", "An unsettled claim leaves no new row",
+		"A destroy-first replacement", "A create-before-destroy replacement", "finds the cluster of an earlier run and can't finish it saves no row",
 		"An interrupted wait for an accepted create with a verified UID keeps the row untainted by default",
 		"A timeout taints a retained create row by default",
 	} {
@@ -43,7 +43,7 @@ func TestClusterRecoveryOverview(t *testing.T) {
 func TestRecoveryNeedsMoreThanAnEmptyPlan(t *testing.T) {
 	root := repoRoot(t)
 	requirePageText(t, root, "docs/index.md", "An empty plan does not prove readiness", "untaint", "tainted row")
-	requirePageText(t, root, "docs/resources/kubernetes_cluster.md", "Pending execution evidence alone does not schedule a wait", "A refused claim leaves no new row")
+	requirePageText(t, root, "docs/resources/kubernetes_cluster.md", "Pending execution evidence alone does not schedule a wait", "finds the cluster of an earlier run and can't finish it saves no row")
 	requirePageText(t, root, "docs/design/shared-lifecycle.md", "An empty plan does not prove readiness", "no new row")
 }
 

@@ -288,7 +288,7 @@ func woKeys(keys ...string) tftypes.Value {
 // platform made from the keys, read back after the create.
 func TestAClusterCreateHoldsTheFingerprintsOfTheKeysItSent(t *testing.T) {
 	const ref = "/v1/regions/test/projects/test/credentials/mcred-01jabcdefghjkmnpqrstvwxyz0"
-	var g groupsServer
+	g := groupsServer{absent: true}
 	cluster, err := url.Parse(g.start(t).URL)
 	if err != nil {
 		t.Fatal(err)
@@ -351,12 +351,22 @@ func TestClusterRecoveredInTheSameApplyKeepsSentSSHFingerprints(t *testing.T) {
 	}
 }
 
-func checkSSHAfterLostClusterCreate(t *testing.T, durable bool) {
+// The platform refused this run's create, so an earlier run made the cluster.
+// Keys that can't be compared could be others then.
+func TestAClusterOfAnEarlierRunNeedsComparableSSHKeys(t *testing.T) {
+	_, _, created := createWithUnclearSSH(t, true, true)
+	text := strings.Join(diagnosticErrors(created.diags), "\n")
+	if !created.state.IsNull() || !strings.Contains(text, "SSH users or keys differ") {
+		t.Errorf("the takeover recorded keys it couldn't compare: %s", text)
+	}
+}
+
+func createWithUnclearSSH(t *testing.T, durable, conflict bool) (*lostCreateSSHAPI, *protocolRun, applied) {
 	t.Helper()
 	const credential = "/v1/regions/test/projects/elsewhere/credentials/" + credA
 	platform := hardwarePlatform(t, "cluster")
 	platform.createState = "active"
-	api := &lostCreateSSHAPI{t: t, serve: platform.handler(), durable: durable, credential: credential}
+	api := &lostCreateSSHAPI{t: t, serve: platform.handler(), durable: durable, conflict: conflict, credential: credential}
 	server := httptest.NewServer(api)
 	t.Cleanup(server.Close)
 	fixture := pendingKinds()["cluster"]
@@ -369,11 +379,17 @@ func checkSSHAfterLostClusterCreate(t *testing.T, durable bool) {
 	run := newProtocolRun(t, server.URL, clusterResourceSuffix, set, map[string]string{"create": "5s", "update": "5s"})
 	null := tftypes.NewValue(run.obj, nil)
 	created := run.apply(t.Context(), null, run.plan(null, nil))
-	if errs := diagnosticErrors(created.diags); len(errs) != 0 || created.state.IsNull() {
-		t.Fatalf("the accepted create with a lost response could not be recovered: %v", errs)
-	}
 	if creates := platform.sent(http.MethodPost, ""); creates != 1 {
 		t.Fatalf("sent %d creates, want one", creates)
+	}
+	return api, run, created
+}
+
+func checkSSHAfterLostClusterCreate(t *testing.T, durable bool) {
+	t.Helper()
+	api, run, created := createWithUnclearSSH(t, durable, false)
+	if errs := diagnosticErrors(created.diags); len(errs) != 0 || created.state.IsNull() {
+		t.Fatalf("the accepted create with a lost response could not be recovered: %v", errs)
 	}
 	state, private := run.read(created.state, created.private)
 	if api.denied.Load() == 0 {
@@ -401,6 +417,7 @@ type lostCreateSSHAPI struct {
 	t                *testing.T
 	serve            http.Handler
 	durable          bool
+	conflict         bool
 	credential       string
 	sshReads, denied atomic.Int32
 }
@@ -409,6 +426,10 @@ func (a *lostCreateSSHAPI) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 	switch {
 	case req.Method == http.MethodPost && strings.HasSuffix(req.URL.Path, "/compute/clusters"):
 		a.serve.ServeHTTP(httptest.NewRecorder(), req)
+		if a.conflict {
+			writeTestError(a.t, w, http.StatusConflict, "already exists")
+			return
+		}
 		conn, _, err := http.NewResponseController(w).Hijack()
 		if err != nil {
 			a.t.Errorf("drop the accepted create response: %v", err)
@@ -662,16 +683,20 @@ func TestAPlanThatOnlyMarkedLeftOutAttributesUnknownIsNoChange(t *testing.T) {
 }
 
 // Both resources plan a group or cluster left `failed`, with `ssh_access`
-// left out, as no change: a cluster with `on_failed = "keep"`, which asks for
-// that.
+// left out, without a change to the users. A cluster with `on_failed = "keep"`
+// plans nothing at all, which that setting asks for. A group plans the update
+// that reads its state again, and nothing else.
 func TestAFailedResourceWithSSHAccessLeftOutPlansNoChange(t *testing.T) {
 	for name, tt := range map[string]struct {
 		r    resource.ResourceWithModifyPlan
 		base map[string]tftypes.Value
+		// state is what the plan has for it.
+		state any
 	}{
 		"cluster": {withMeta(&clusterResource{}, testClusterMeta(t, "https://unused.invalid", time.Minute)), with(existingCluster(nil), map[string]tftypes.Value{"state": str("failed"), "on_failed": str("keep"),
-			"tags_all": tftypes.NewValue(tftypes.Map{ElementType: tftypes.String}, map[string]tftypes.Value{})})},
-		"instance group": {withMeta(&instanceGroupResource{}, testClusterMeta(t, "https://unused.invalid", time.Minute)), opsGroup("failed")},
+			"tags_all": tftypes.NewValue(tftypes.Map{ElementType: tftypes.String}, map[string]tftypes.Value{})}), "failed"},
+		"instance group": {withMeta(&instanceGroupResource{}, testClusterMeta(t, "https://unused.invalid", time.Minute)), opsGroup("failed"),
+			tftypes.UnknownValue},
 	} {
 		t.Run(name, func(t *testing.T) {
 			stateRaw, s := testValue(t, tt.r, with(tt.base, map[string]tftypes.Value{"ssh_access": opsAccess()}))
@@ -682,8 +707,10 @@ func TestAFailedResourceWithSSHAccessLeftOutPlansNoChange(t *testing.T) {
 			resp := resource.ModifyPlanResponse{Plan: plan}
 			tt.r.ModifyPlan(context.Background(), resource.ModifyPlanRequest{Config: tfsdk.Config{Raw: configRaw, Schema: s.Schema},
 				Plan: plan, State: tfsdk.State{Raw: stateRaw, Schema: s.Schema}}, &resp)
-			if !resp.Plan.Raw.Equal(stateRaw) {
-				diffs, err := stateRaw.Diff(resp.Plan.Raw)
+			wantRaw, _ := testValue(t, tt.r, with(tt.base, map[string]tftypes.Value{"ssh_access": opsAccess(),
+				"state": tftypes.NewValue(tftypes.String, tt.state)}))
+			if resp.Diagnostics.HasError() || !resp.Plan.Raw.Equal(wantRaw) {
+				diffs, err := wantRaw.Diff(resp.Plan.Raw)
 				t.Errorf("planned a change: %v %v (%v)", diffs, err, resp.Diagnostics)
 			}
 		})
@@ -853,7 +880,7 @@ func TestARefreshHoldsTheKeysStateHolds(t *testing.T) {
 // A read right after a cluster create that answers no users, racing the
 // platform, keeps the users the create sent.
 func TestAClusterCreateKeepsItsUsersOverAnEmptyReadBack(t *testing.T) {
-	var g groupsServer
+	g := groupsServer{absent: true}
 	cluster, err := url.Parse(g.start(t).URL)
 	if err != nil {
 		t.Fatal(err)

@@ -17,10 +17,11 @@ type subnetResource struct {
 }
 
 type subnetModel struct {
-	UID             types.String `tfsdk:"uid"`
-	settlement      createSettlement
-	ID              types.String   `tfsdk:"id"`
-	CreateToken     types.String   `tfsdk:"create_token"`
+	UID         types.String `tfsdk:"uid"`
+	settlement  createSettlement
+	ID          types.String `tfsdk:"id"`
+	CreateToken types.String `tfsdk:"create_token"`
+
 	Region          types.String   `tfsdk:"region"`
 	Project         types.String   `tfsdk:"project"`
 	Network         types.String   `tfsdk:"network"`
@@ -42,7 +43,7 @@ type subnetModel struct {
 }
 
 func (m subnetModel) scoped() scopedFields {
-	return scopedFields{m.Region, m.Project, m.ID.ValueString(), m.UID.ValueString(), m.State, m.Timeouts, m.settlement, "", ""}
+	return scopedFields{m.Region, m.Project, m.ID.ValueString(), m.UID.ValueString(), m.State, m.Timeouts, m.settlement}
 }
 
 var subnetStates = stateKind[network.Subnet]{
@@ -79,6 +80,7 @@ func subnetState(ctx context.Context, s network.Subnet, networkID string, prior 
 		Project:         prior.Project,
 		Timeouts:        prior.Timeouts,
 		OnCreateTimeout: prior.OnCreateTimeout,
+
 		Network:         types.StringValue(networkID),
 		PrefixLength:    observed.PrefixLength,
 		AllocateGateway: prior.AllocateGateway,

@@ -42,6 +42,7 @@ var notAnIdentifier = map[string]string{
 	"cluster_type":           "on a resource, a reference that may be a self-link with slashes, parsed before any part of it is used. The catalog data sources take a bare id, and are checked",
 	"remote_vpc":             "a reference that may be a self-link, sent in a request body",
 	"address_pool":           "a reference that may be a self-link, sent in a request body",
+	"adopt_uid":              "compared with the UID a read reports. A webhook subscription's is parsed as a UUID before any request carries it",
 	"version_id":             "a UUID, which the client takes as a UUID, so it can't carry a path character",
 	"access_level":           "a value from a fixed list, sent in a request body",
 	"mount_path":             "a filesystem path, sent in a request body",

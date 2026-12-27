@@ -232,6 +232,10 @@ func assertLegacyPoolNoChange(t *testing.T, run *protocolRun, state tftypes.Valu
 	proposed = withValues(t, proposed, map[string]tftypes.Value{
 		nameNodePool: withValues(t, pools, map[string]tftypes.Value{"workers": workers}),
 	})
+	if run.planned {
+		run.configure()
+	}
+	run.planned = true
 	plan, err := run.ps.PlanResourceChange(t.Context(), &tfprotov6.PlanResourceChangeRequest{
 		TypeName: run.typeName, PriorState: run.dynamic(state), ProposedNewState: run.dynamic(proposed),
 		Config: run.dynamic(run.config), PriorPrivate: private,

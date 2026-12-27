@@ -31,6 +31,8 @@ type groupsServer struct {
 	sent        []map[string]any
 	current     []any
 	displayName string
+	// absent is set until the create is sent.
+	absent bool
 }
 
 func (g *groupsServer) start(t *testing.T) *httptest.Server {
@@ -48,6 +50,14 @@ func (g *groupsServer) start(t *testing.T) *httptest.Server {
 	}
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		status := http.StatusOK
+		g.mu.Lock()
+		absent := g.absent && r.Method == http.MethodGet
+		g.absent = g.absent && r.Method != http.MethodPost
+		g.mu.Unlock()
+		if absent {
+			writeTestError(t, w, http.StatusNotFound, "cluster not found")
+			return
+		}
 		if r.Method == http.MethodPatch || r.Method == http.MethodPost {
 			raw, err := io.ReadAll(r.Body)
 			if err != nil {
@@ -261,7 +271,7 @@ func TestClusterCreateSendsOnlyAListWithEntries(t *testing.T) {
 		"unset":                {unknownList(), nil},
 	} {
 		t.Run(name, func(t *testing.T) {
-			var g groupsServer
+			g := groupsServer{absent: true}
 			server := g.start(t)
 			r := withMeta(&clusterResource{}, testClusterMeta(t, server.URL, time.Minute))
 			planRaw, s := testValue(t, r, existingCluster(map[string]tftypes.Value{

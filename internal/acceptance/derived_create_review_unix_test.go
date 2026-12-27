@@ -17,7 +17,11 @@ import (
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/provider"
 )
 
-func TestAccGeneratedCreate_FailedClaimRecommendsImport(t *testing.T) {
+// An apply that finds the object of an earlier run failed exits 1 and sends
+// nothing. Only a file store shows that its create is what failed, so it gets a
+// tainted row and the next apply replaces it. The others get no row, and once
+// they work the next apply takes them over.
+func TestAccGeneratedCreate_FailedTakeoverFailsTheApply(t *testing.T) {
 	fakeOnly(t, "it makes the first admitted create report a terminal failure")
 	t.Parallel()
 	for _, tc := range generatedCreateCases() {
@@ -29,7 +33,7 @@ func TestAccGeneratedCreate_FailedClaimRecommendsImport(t *testing.T) {
 			c := newCLIRun(t)
 			if tc.parent != "" {
 				original := tc.parentID[strings.LastIndex(tc.parentID, "/")+1:]
-				unique := strings.ReplaceAll(original, "acc-derived-", "acc-failed-claim-")
+				unique := strings.ReplaceAll(original, "acc-derived-", "acc-failed-takeover-")
 				rename := strings.NewReplacer(original, unique)
 				tc.parent = rename.Replace(tc.parent)
 				tc.parentID = rename.Replace(tc.parentID)
@@ -45,7 +49,7 @@ func TestAccGeneratedCreate_FailedClaimRecommendsImport(t *testing.T) {
 					}
 				})
 			}
-			marker := "acc-failed-derived-claim-" + tc.name
+			marker := "acc-failed-derived-takeover-" + tc.name
 			c.addEnv("TF_VAR_create_token", marker)
 			recorder, admitted := recordGeneratedCreates(t, c, tc.collection)
 			c.write(tc.parent + generatedCreateConfig(tc.resource, marker, tc.fields, true))
@@ -64,29 +68,34 @@ func TestAccGeneratedCreate_FailedClaimRecommendsImport(t *testing.T) {
 				}
 				return editPipelineResponseBody(resp, func(row map[string]any) { row["state"] = "failed" })
 			})
-			for range 2 {
-				out, code := c.runCode("apply", "-auto-approve", "-no-color")
-				if code != 1 {
-					t.Fatalf("terminal claim exited %d, want 1:\n%s", code, out)
-				}
-				if strings.Contains(out, "Apply again with the same create token") {
-					t.Errorf("terminal claim offered an ineffective retry:\n%s", out)
-				}
-				importID := accRegion + "/" + accProject + "/" + id
-				if tc.parent != "" {
-					parent := strings.Split(tc.collection, "/")
-					importID = accRegion + "/" + accProject + "/" + parent[len(parent)-2] + "/" + id
-				}
-				mustSay(t, "failed claim", out, "terraform import <address> "+importID)
+			out, code := c.runCode("apply", "-auto-approve", "-no-color")
+			if code != 1 {
+				t.Fatalf("taking over a failed object exited %d, want 1:\n%s", code, out)
 			}
 			requireGeneratedCreatePosts(t, recorder, tc.collection, http.StatusCreated)
 			if got := fakeUID(t, api); got != uid {
-				t.Errorf("failed claim changed UID from %q to %q", uid, got)
+				t.Errorf("the takeover changed the UID from %q to %q", uid, got)
 			}
-			list, _ := c.runCode("state", "list")
-			if slices.Contains(strings.Fields(list), tc.resource+".test") {
-				t.Errorf("failed claim entered state:\n%s", list)
+			proven := tc.resource == fileStoreType
+			if proven {
+				mustSay(t, "failed takeover", out, "create failed", id, "the next plan replaces it")
+				if row := c.cliInstance(tc.resource + ".test"); row.Attributes.UID != uid || row.Status != "tainted" {
+					t.Errorf("state holds UID %q with status %q, want %q tainted", row.Attributes.UID, row.Status, uid)
+				}
+			} else {
+				mustSay(t, "failed takeover", out, "this apply found has failed", id, "No state was recorded")
+				if rows := c.must("state", "list"); strings.Contains(rows, tc.resource+".") {
+					t.Errorf("the failed object got a row:\n%s", rows)
+				}
 			}
+
+			recorder.setResponseEdit(nil)
+			c.must("apply", "-auto-approve")
+			row := c.cliInstance(tc.resource + ".test")
+			if row.Status == "tainted" || row.Attributes.UID != fakeUID(t, api) || (row.Attributes.UID == uid) == proven {
+				t.Errorf("the next apply left UID %q with status %q, first UID %q, want a replacement: %t", row.Attributes.UID, row.Status, uid, proven)
+			}
+			c.must("destroy", "-auto-approve")
 		})
 	}
 }
@@ -114,7 +123,7 @@ func TestAccGeneratedCreate_RefusesSharedTokenAcrossInstances(t *testing.T) {
 					t.Fatalf("%s with a shared create token exited %d, want 1:\n%s", args[0], code, out)
 				}
 				mustSay(t, args[0], out, "Duplicate create token for "+tc.resource,
-					fmt.Sprintf("Another instance in this configuration derives the same ID, %q, from the same `create_token`", id),
+					fmt.Sprintf("Another instance in this configuration or state has the same ID, %q, which comes from this `create_token`", id),
 					"unique per instance", "`each.key`", "`count.index`", "with "+tc.resource+".test[")
 			}
 			requireGeneratedCreatePosts(t, recorder, tc.collection)

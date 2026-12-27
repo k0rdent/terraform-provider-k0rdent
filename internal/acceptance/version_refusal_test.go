@@ -87,10 +87,11 @@ func (c *cliRun) runUnthrottled(again func(), args ...string) (string, int) {
 
 // clusterWrites counts every write the provider can send a cluster, from
 // the moment they're started.
-func clusterWrites(t *testing.T, path string, receiptPatches ...int) func(step string) {
+func clusterWrites(t *testing.T, path string, patches ...int) func(step string) {
 	t.Helper()
 	writes := []*requestCounter{
 		{method: http.MethodPatch, path: path},
+		{method: http.MethodPut, path: path},
 		{method: http.MethodPost, path: path + "/scale"},
 		{method: http.MethodPost, path: path + "/upgrade"},
 		{method: http.MethodPost, path: path + "/cancel"},
@@ -103,8 +104,8 @@ func clusterWrites(t *testing.T, path string, receiptPatches ...int) func(step s
 		t.Helper()
 		for _, w := range writes {
 			want := 0
-			if w.method == http.MethodPatch && len(receiptPatches) != 0 {
-				want = receiptPatches[0]
+			if w.method == http.MethodPatch && len(patches) != 0 {
+				want = patches[0]
 			}
 			if n, err := fakeServed(w.method, w.path); err != nil || n-w.before != want {
 				t.Errorf("%s sent %d %s %s, want %d: %v", step, n-w.before, w.method, w.path, want, err)

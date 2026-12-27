@@ -13,10 +13,10 @@ import (
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent/cluster"
 )
 
-func (r *clusterResource) refuseExisting(ctx context.Context, plan tfsdk.Plan, config tfsdk.Config, diags *diag.Diagnostics) {
-	allowReplace := replacementAllowed(ctx, config)
-	var checked diag.Diagnostics
-	r.checkExistingCreate(ctx, plan, config, allowReplace, &checked)
+// refuseExisting returns nothing seen. ModifyPlan asked found before, because
+// nothing may write private data once an upgrade is classified.
+func (r *clusterResource) refuseExisting(ctx context.Context, plan tfsdk.Plan, config tfsdk.Config, diags *diag.Diagnostics) seenCreate {
+	r.checkExistingCreate(ctx, plan, config, diags)
 	if target, id, ok := plannedTarget(ctx, r.meta, plan); ok {
 		answer := readPlannedCluster(ctx, heldCluster{client: r.meta.Client, target: target, id: id})
 		check := poolBoundsPlan{meta: r.meta, plan: plan, config: config, countAttr: nameNodeCount}
@@ -27,105 +27,7 @@ func (r *clusterResource) refuseExisting(ctx context.Context, plan tfsdk.Plan, c
 			check.warnExistingCreatePoolCounts(ctx, diags)
 		}
 	}
-	if !allowReplace {
-		diags.Append(checked...)
-		return
-	}
-	appendAsWarnings(diags, checked)
-}
-
-func (r *clusterResource) checkExistingCreate(ctx context.Context, plan tfsdk.Plan, config tfsdk.Config, allowReplace bool, diags *diag.Diagnostics) {
-	configuredToken := configuredCreateToken(ctx, config, diags)
-	if diags.HasError() {
-		return
-	}
-	var adoptOnly types.Bool
-	var onCreate types.String
-	diags.Append(plan.GetAttribute(ctx, path.Root(adoptOnlyAttribute), &adoptOnly)...)
-	diags.Append(plan.GetAttribute(ctx, path.Root(onCreateTimeoutAttribute), &onCreate)...)
-	if diags.HasError() {
-		return
-	}
-	var a clusterAnswer
-	found, ok := readPlanned(ctx, r.meta, plan, nameCluster, clusterResourceSuffix, func(target clusterTarget, id string) (string, bool, error) {
-		a = readPlannedCluster(ctx, heldCluster{client: r.meta.Client, target: target, id: id})
-		if !a.accepted() {
-			return "", false, a.transport
-		}
-		return stateString(a.cluster.State), true, nil
-	})
-	if !ok {
-		return
-	}
-	id, token := found.id, createTokenOf(presentMap(a.cluster.Tags))
-	found.tagged, found.keeps = true, onCreate.ValueString() == createTimeoutKeeps
-	if configuredToken.IsUnknown() {
-		diags.AddAttributeWarning(path.Root("id"), fmt.Sprintf("The create token for cluster %q isn't known at plan time", id),
-			"If this plan lists a create for it, applying requires the original token before it can adopt. If it lists a replace, check the order. "+found.replacementAdvice())
-		return
-	}
-	if matchesCreateToken(configuredToken.ValueString(), token) {
-		found.warnTokenMatch(diags, adoptOnly.ValueBool())
-		return
-	}
-	if adoptOnly.ValueBool() {
-		found.refuseAdopt(diags, token, false)
-		return
-	}
-	if token == "" && a.uid != "" && wasDropped(id, a.uid) {
-		found.warnReusedID(diags, configuredToken.IsNull())
-		return
-	}
-	if !configuredToken.IsNull() {
-		if token == "" {
-			found.refuseTokenMismatch(diags)
-		} else {
-			found.warnTokenMismatch(diags)
-		}
-		return
-	}
-	if token != "" {
-		found.warnReplacing(diags)
-		return
-	}
-	warnOrRefuseUnowned(found, allowReplace, diags)
-}
-
-func warnOrRefuseUnowned(found existing, allowReplace bool, diags *diag.Diagnostics) {
-	if allowReplace {
-		found.warnUnownedReplacement(diags)
-		return
-	}
-	found.refuse(diags)
-}
-
-func reportClusterReplacement(h heldCluster, prior clusterModel, record createRecord, a clusterAnswer, ds *diag.Diagnostics) {
-	importAdvice := !record.recoversUnattended(prior.OnCreateTimeout) ||
-		record.TokenSent && !record.matchesToken(createTokenOf(presentMap(a.cluster.Tags)))
-	detail := fmt.Sprintf(replacedObjectDetail, nameCluster, h.id, h.uid, nameCluster, a.uid) +
-		"State keeps the original UID. Terraform won't change or delete the other cluster."
-	if importAdvice && !prior.AdoptOnly.ValueBool() {
-		detail += " To manage the other cluster, remove the old row from state and import it."
-	}
-	ds.AddWarning(fmt.Sprintf("The cluster %q is another cluster now", h.id), detail)
-}
-
-func (h heldCluster) confirmAdoption(ctx context.Context, req *resource.UpdateRequest, resp *resource.UpdateResponse, plan, state clusterModel) {
-	ctx = watchPin(ctx, clusterPin(ctx, req.Private, h, state))
-	token := configuredCreateToken(ctx, req.Config, &resp.Diagnostics)
-	live := h.get(ctx)
-	if !confirmClusterClaim(ctx, h, live, token.ValueString(), &resp.Diagnostics) {
-		resp.Diagnostics.Append(resp.State.Set(ctx, &state)...)
-		return
-	}
-	record := loadCreateRecord(ctx, req.Private, h.uid)
-	if live.snapshot().confirmsCreate(h.uid, record.executionForSuccess(ctx, req.Private)) {
-		resp.Diagnostics.Append(record.saveSuccess(ctx, resp.Private)...)
-	}
-	if stateString(live.cluster.State) == failedState {
-		resp.Diagnostics.AddWarning("The adopted cluster is failed", "No create request was sent. Check the failed operation before using this cluster.")
-	}
-	resp.Diagnostics.Append(resp.State.Set(ctx, planOverPrior(plan, state))...)
+	return seenCreate{}
 }
 
 func (r *clusterResource) names() nameView {
@@ -155,7 +57,7 @@ func (r *clusterResource) refusesTakeover(ctx context.Context, p *plannedCreate,
 		have, err := r.meta.sshAccessScope().Client.ListClusterSshAccess(ctx, at.region, at.project, at.id)
 		same := sshAccessRouteMissing(err)
 		if err == nil {
-			same = r.claimSSHMatches(ctx, have, users)
+			same, _ = r.claimSSHMatches(ctx, have, users)
 		}
 		settings = append(settings, fixedSetting{path.Root(nameSSHAccess), same})
 	}
@@ -227,4 +129,103 @@ func (r *clusterResource) takeoverSettings(ctx context.Context, at plannedID, go
 		access = r.liveUsers(ctx, have)
 	}
 	return []any{got.ClusterType, storageCeilingOf(got).ValueInt64(), got.SettledSizes().ByID, access}, nil
+}
+
+// found is the cluster under a create's name. guardPlan warns about it later,
+// from the same read.
+func (r *clusterResource) found(ctx context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse) (seen seenCreate) {
+	target, id, ok := plannedTarget(ctx, r.meta, resp.Plan)
+	if !ok || !isCreatePlan(req, resp) || resp.Diagnostics.HasError() {
+		return seen
+	}
+	a := readPlannedCluster(ctx, heldCluster{client: r.meta.Client, target: target, id: id})
+	if !a.accepted() || goingAway(stateString(a.cluster.State)) {
+		return seen
+	}
+	key, known := plannedKey(ctx, req.Config, id, false, true, &resp.Diagnostics)
+	live := a.lookup()
+	live.object = a.cluster
+	return seenCreate{key: key, undecided: !known, live: live, importID: scopedImportID(target)(id)}
+}
+
+func (r *clusterResource) checkExistingCreate(ctx context.Context, plan tfsdk.Plan, config tfsdk.Config, diags *diag.Diagnostics) {
+	configuredToken := configuredCreateToken(ctx, config, diags)
+	if diags.HasError() {
+		return
+	}
+	var onCreate types.String
+	diags.Append(plan.GetAttribute(ctx, path.Root(onCreateTimeoutAttribute), &onCreate)...)
+	if diags.HasError() {
+		return
+	}
+	var a clusterAnswer
+	found, ok := readPlanned(ctx, r.meta, plan, nameCluster, clusterResourceSuffix, func(target clusterTarget, id string) (string, bool, error) {
+		a = readPlannedCluster(ctx, heldCluster{client: r.meta.Client, target: target, id: id})
+		if !a.accepted() {
+			return "", false, a.transport
+		}
+		return stateString(a.cluster.State), true, nil
+	})
+	if !ok {
+		return
+	}
+	id, token := found.id, createTokenOf(presentMap(a.cluster.Tags))
+	found.tagged, found.keeps = true, onCreate.ValueString() == createTimeoutKeeps
+	if configuredToken.IsUnknown() {
+		diags.AddAttributeWarning(path.Root("id"), fmt.Sprintf("The create token for cluster %q isn't known at plan time", id),
+			"If this plan lists a create for it, the apply takes the cluster over only if `create_token` turns out to be the cluster's own, or if `adopt_uid` is its UID and the cluster has no other token. If it lists a replace, check the order. "+found.replacementAdvice())
+		return
+	}
+	key, known := plannedKey(ctx, config, id, false, true, diags)
+	if !known {
+		return
+	}
+	found.key, found.live = key, createLookup{found: true, uid: a.uid, token: token, state: found.state}
+	switch ours := key.proves(id, found.live) != ""; {
+	case ours && found.state == failedState:
+		foundObject{kind: nameCluster, key: key, live: found.live}.warn(diags)
+	case ours:
+		found.warnTokenMatch(diags)
+	case token == "" && a.uid != "" && wasDropped(id, a.uid):
+		found.warnReusedID(diags)
+	case !configuredToken.IsNull():
+		found.warnTokenMismatch(diags)
+	case token != "":
+		found.warnReplacing(diags)
+	default:
+		found.warnUnownedReplacement(diags)
+	}
+}
+
+// reportClusterReplacement says why a refresh drops the row, and remembers the
+// other cluster for the plan.
+func reportClusterReplacement(h heldCluster, a clusterAnswer, ds *diag.Diagnostics) {
+	addAnotherObject(ds, nameCluster, h.id, h.uid, a.uid)
+	droppedFor.Store(foundInstead{h.id, a.uid}, h.uid)
+}
+
+func (h heldCluster) confirmAdoption(ctx context.Context, req *resource.UpdateRequest, resp *resource.UpdateResponse, plan, state clusterModel) {
+	ctx = watchPin(ctx, heldPin(ctx, req.Private, h.target, h.id, h.uid))
+	live := h.get(ctx)
+	if live.kind != clusterSame {
+		if live.kind == clusterUnreadable {
+			addAPIError(&resp.Diagnostics, opReadCluster, live.response, live.raw, live.transport)
+		} else {
+			addClusterIdentityError(ctx, &resp.Diagnostics)
+		}
+		resp.Diagnostics.Append(resp.State.Set(ctx, &state)...)
+		return
+	}
+	resp.Diagnostics.Append(restoreUID(ctx, h.uid, resp.Private)...)
+	record := loadCreateRecord(ctx, req.Private, h.uid)
+	record.observeTag(h.uid, createTokenOf(presentMap(live.cluster.Tags)))
+	if live.snapshot().confirmsCreate(h.uid, record.executionForSuccess(ctx, req.Private)) {
+		resp.Diagnostics.Append(record.saveSuccess(ctx, resp.Private)...)
+	} else {
+		resp.Diagnostics.Append(record.save(ctx, resp.Private)...)
+	}
+	if stateString(live.cluster.State) == failedState {
+		resp.Diagnostics.AddWarning("The adopted cluster is failed", "No create request was sent. Check the failed operation before using this cluster.")
+	}
+	resp.Diagnostics.Append(resp.State.Set(ctx, planOverPrior(plan, state))...)
 }

@@ -60,7 +60,7 @@ func TestPlanCreatePoolMetadata(t *testing.T) {
 
 // A catalog pool without labels or taints plans none on an API from
 // v1.3.2-rc.2, which leaves out only an empty set. An earlier or undeclared
-// version leaves them unknown. A create token may claim an existing cluster,
+// version leaves them unknown. `create_token` or `adopt_uid` may claim a cluster,
 // which keeps its own sets, so both stay unknown whatever the catalog says.
 func TestPlanCreatePoolMetadataFromThePinnedCatalog(t *testing.T) {
 	ctx := t.Context()
@@ -74,7 +74,7 @@ func TestPlanCreatePoolMetadataFromThePinnedCatalog(t *testing.T) {
 		t.Fatal(diags.Errors())
 	}
 	for _, tc := range []struct {
-		name, version, token string
+		name, version, proof string
 		sets                 bool
 		labels               types.Map
 		taints               types.List
@@ -83,11 +83,13 @@ func TestPlanCreatePoolMetadataFromThePinnedCatalog(t *testing.T) {
 		{"later", "v1.4.0", "", false, nullLabels, nullTaints},
 		{"earlier", "v1.3.1", "", false, unknownLabels, unknownTaints},
 		{"undeclared", "", "", false, unknownLabels, unknownTaints},
-		{"may claim", "v1.3.2-rc.2", "token", false, unknownLabels, unknownTaints},
+		{"may claim", "v1.3.2-rc.2", createTokenAttribute, false, unknownLabels, unknownTaints},
 		{"catalog sets", "v1.3.2-rc.2", "", true, gpuLabels, gpuTaints},
 		{"catalog sets, earlier", "v1.3.1", "", true, gpuLabels, gpuTaints},
-		{"catalog sets, may claim", "v1.3.2-rc.2", "token", true, unknownLabels, unknownTaints},
-		{"catalog sets, may claim, earlier", "v1.3.1", "token", true, unknownLabels, unknownTaints},
+		{"catalog sets, may claim", "v1.3.2-rc.2", createTokenAttribute, true, unknownLabels, unknownTaints},
+		{"catalog sets, may claim, earlier", "v1.3.1", createTokenAttribute, true, unknownLabels, unknownTaints},
+		{"may claim by UID", "v1.3.2-rc.2", adoptUIDAttribute, false, unknownLabels, unknownTaints},
+		{"catalog sets, may claim by UID", "v1.3.2-rc.2", adoptUIDAttribute, true, unknownLabels, unknownTaints},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			source := map[string]any{"id": "workers"}
@@ -96,7 +98,7 @@ func TestPlanCreatePoolMetadataFromThePinnedCatalog(t *testing.T) {
 				source["taints"] = []map[string]string{{"key": "gpu", "effect": "NoSchedule"}}
 			}
 			pool := poolMetadataCase{ref: verRef(2), source: source, wantLabels: tc.labels, wantTaints: tc.taints, reads: 1}
-			pool.checkPlanAt(ctx, t, tc.version, tc.token)
+			pool.checkPlanAt(ctx, t, tc.version, tc.proof)
 		})
 	}
 }
@@ -106,7 +108,7 @@ func (tc poolMetadataCase) checkPlan(ctx context.Context, t *testing.T) {
 	tc.checkPlanAt(ctx, t, "", "")
 }
 
-func (tc poolMetadataCase) checkPlanAt(ctx context.Context, t *testing.T, version, token string) {
+func (tc poolMetadataCase) checkPlanAt(ctx context.Context, t *testing.T, version, proof string) {
 	t.Helper()
 	reads := 0
 	client := testHandlerClient(t, http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
@@ -117,8 +119,8 @@ func (tc poolMetadataCase) checkPlanAt(ctx context.Context, t *testing.T, versio
 	raw, schema := testValue(t, r, clusterValues(tc.ref, "", 2, ""))
 	resp := resource.ModifyPlanResponse{Plan: tfsdk.Plan{Raw: raw, Schema: schema.Schema}}
 	configured := clusterValues(tc.ref, "", 2, "")
-	if token != "" {
-		configured[createTokenAttribute] = str(token)
+	if proof != "" {
+		configured[proof] = str("proof")
 	}
 	configRaw, _ := testValue(t, r, configured)
 	config := tfsdk.Config{Raw: configRaw, Schema: schema.Schema}

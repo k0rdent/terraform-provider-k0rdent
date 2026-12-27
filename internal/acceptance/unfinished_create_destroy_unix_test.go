@@ -11,6 +11,7 @@ import (
 	"io"
 	"net/http"
 	"os/exec"
+	"slices"
 	"strings"
 	"sync"
 	"syscall"
@@ -36,6 +37,7 @@ type heldTeardown struct {
 	mu       sync.Mutex
 	body     []byte
 	released bool
+	held     int // Reads answered with body.
 	writes   []string
 }
 
@@ -91,6 +93,7 @@ func (h *heldTeardown) answer(w http.ResponseWriter, r *http.Request) bool {
 	if h.body == nil || h.released || r.Method != http.MethodGet || r.URL.Path != h.path {
 		return false
 	}
+	h.held++
 	w.Header().Set("Content-Type", "application/json")
 	if _, err := w.Write(h.body); err != nil {
 		h.t.Errorf("write the held answer for %s: %v", h.path, err)
@@ -102,6 +105,12 @@ func (h *heldTeardown) release() {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	h.released = true
+}
+
+func (h *heldTeardown) heldReads() int {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.held
 }
 
 func (h *heldTeardown) sent() []string {
@@ -118,8 +127,11 @@ func destroyKeptCreate(t *testing.T, tc interruptedPostCase, byTimeout bool) (*c
 	p.signal(syscall.SIGINT)
 	p.stopsWithin(time.Second)
 	close(p.gate.release)
-	<-p.done
+	out := <-p.done
 	c, uid := p.c, liveFakeUID(t, tc.api)
+	if !slices.Contains(p.rows(t), tc.address) {
+		t.Fatalf("the interrupted create left %s with no state row:\n%s", tc.api, out)
+	}
 	requireUntaintedUID(t, c, tc.address, uid)
 
 	h := holdTeardown(t, c, tc)
@@ -152,6 +164,47 @@ func destroyKeptCreate(t *testing.T, tc interruptedPostCase, byTimeout bool) (*c
 	}
 	requireUntaintedUID(t, c, tc.address, uid)
 	return c, h, uid
+}
+
+// finishesTheDelete destroys while the platform still reports the object as
+// deleting, and lets the object go once the destroy waits for it. The destroy may
+// not send another delete, and has to end well.
+//
+// Terraform says "Destroying..." before the provider reads anything. So the object
+// stays until the destroy has read it twice after that. A delete that it sends goes
+// out after the first of these reads.
+func (h *heldTeardown) finishesTheDelete(c *cliRun, args ...string) {
+	h.t.Helper()
+	before := h.sent()
+	cmd := c.command(append([]string{"destroy", "-auto-approve", "-no-color"}, args...)...)
+	out := &onText{text: "Destroying...", seen: make(chan struct{})}
+	cmd.Stdout, cmd.Stderr = out, out
+	if err := cmd.Start(); err != nil {
+		h.t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	go func() { done <- cmd.Wait() }()
+	select {
+	case <-out.seen:
+	case err := <-done:
+		h.t.Fatalf("the second destroy stopped before its delete: %v\n%s", err, out.buf.String())
+	}
+	reads := h.heldReads()
+	if !testwait.Within(h.t.Context(), time.Minute, 5*time.Millisecond, func(context.Context) bool {
+		return h.heldReads() >= reads+2 || len(done) != 0
+	}) || h.heldReads() < reads+2 {
+		h.t.Errorf("the second destroy read the object %d times while it was deleting, want 2", h.heldReads()-reads)
+	}
+	h.release()
+	if err := <-done; err != nil {
+		h.t.Fatalf("the second destroy: %v\n%s", err, out.buf.String())
+	}
+	if after := h.sent(); len(after) != len(before) {
+		h.t.Errorf("the second destroy sent %v", after[len(before):])
+	}
+	if status, body, err := readFakeStore(h.path); err != nil || status != http.StatusNotFound {
+		h.t.Errorf("the object is still there: HTTP %d, %v\n%s", status, err, body)
+	}
 }
 
 // waitFor starts cmd and returns once ready closes.
@@ -197,31 +250,7 @@ func TestAccLifecycle_DestroyResumesAfterAnUnfinishedCreate(t *testing.T) {
 			t.Run(name+"/"+tc.name, func(t *testing.T) {
 				t.Parallel()
 				c, h, _ := destroyKeptCreate(t, tc, byTimeout)
-				before := h.sent()
-
-				cmd := c.command("destroy", "-target="+tc.address, "-auto-approve", "-no-color")
-				out := &onText{text: "Destroying...", seen: make(chan struct{})}
-				cmd.Stdout, cmd.Stderr = out, out
-				if err := cmd.Start(); err != nil {
-					t.Fatal(err)
-				}
-				done := make(chan error, 1)
-				go func() { done <- cmd.Wait() }()
-				select {
-				case <-out.seen:
-				case err := <-done:
-					t.Fatalf("the second destroy stopped before its delete: %v\n%s", err, out.buf.String())
-				}
-				h.release()
-				if err := <-done; err != nil {
-					t.Fatalf("the second destroy: %v\n%s", err, out.buf.String())
-				}
-				if after := h.sent(); len(after) != len(before) {
-					t.Errorf("the second destroy sent %v", after[len(before):])
-				}
-				if status, body, err := readFakeStore(tc.api); err != nil || status != http.StatusNotFound {
-					t.Errorf("the object is still there: HTTP %d, %v\n%s", status, err, body)
-				}
+				h.finishesTheDelete(c, "-target="+tc.address)
 				c.must("destroy", "-auto-approve")
 				requireNoManagedState(t, c)
 			})
@@ -230,14 +259,15 @@ func TestAccLifecycle_DestroyResumesAfterAnUnfinishedCreate(t *testing.T) {
 }
 
 // An apply can't finish a create the platform is deleting. It says so without
-// a write, whether or not the configuration changed too.
+// a write, whether or not the configuration changed too. Only `adopt_only` can
+// still be recorded, because it sends nothing.
 func TestAccLifecycle_ApplyRefusesAnUnfinishedCreateBeingDeleted(t *testing.T) {
 	fakeOnly(t, "it holds the fake's answers to a create and a delete")
 	t.Parallel()
 	const describe = "  description = \"edited\"\n"
 	edits := map[string][]string{
 		"network": {describe}, "security-group": {describe}, "file-store": {describe}, "instance-group": {describe},
-		"cluster": {describe, "  on_destroy_busy = \"wait\"\n", "  adopt_only = true\n  on_create_timeout = \"keep\"\n"},
+		"cluster": {describe, "  on_destroy_busy = \"wait\"\n"},
 	}
 	for _, tc := range interruptedPostCases("refuse") {
 		if tc.name == "project" {
@@ -283,15 +313,39 @@ func TestAccLifecycle_ApplyRefusesAnUnfinishedCreateBeingDeleted(t *testing.T) {
 				mustSay(t, "apply", out, "Error: "+createTeardownSummary, "Nothing was written", "run `terraform destroy`")
 				requireUntaintedUID(t, c, tc.address, uid)
 			}
-			c.write(tc.parent + tc.config)
+			if tc.name == "cluster" {
+				recordsTheTeardown(t, c, tc, uid)
+			} else {
+				c.write(tc.parent + tc.config)
+			}
 			if after := h.sent(); len(after) != len(before) {
 				t.Errorf("the applies sent %v", after[len(before):])
 			}
-			h.release()
-			c.must("destroy", "-auto-approve")
+			h.finishesTheDelete(c)
 			requireNoManagedState(t, c)
 		})
 	}
+}
+
+// recordsTheTeardown applies `adopt_only` to a cluster that's being deleted, as a
+// cleanup job does before it destroys. The apply ends well, keeps the row, and has
+// to say that the cluster is going away. Its configuration stays for the destroy.
+func recordsTheTeardown(t *testing.T, c *cliRun, tc interruptedPostCase, uid string) {
+	t.Helper()
+	c.write(tc.parent + withLines(tc.config, "  adopt_only = true\n  on_create_timeout = \"keep\"\n"))
+	out, code := c.runCode("plan", "-detailed-exitcode")
+	if code != 2 {
+		t.Errorf("the adopt-only plan exited %d, want 2:\n%s", code, out)
+	}
+	mustSay(t, "adopt-only plan", out, createTeardownSummary, "run `terraform destroy`")
+	out, code = c.runCode("apply", "-auto-approve")
+	if code != 0 {
+		t.Errorf("the adopt-only apply exited %d, want 0:\n%s", code, out)
+	}
+	mustSay(t, "adopt-only apply", out, "Warning: "+createTeardownSummary, "The platform reports `deleting`",
+		"run `terraform destroy`", "0 added, 1 changed, 0 destroyed")
+	mustNotSay(t, "adopt-only apply", out, "An apply fails")
+	requireUntaintedUID(t, c, tc.address, uid)
 }
 
 // withLines adds lines to the end of the configuration's last block.

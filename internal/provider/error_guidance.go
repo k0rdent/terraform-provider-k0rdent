@@ -57,6 +57,11 @@ var invalidArgumentGuidance = map[string]string{
 		"configuration, then run a new plan.",
 }
 
+// A store that can't grow keeps its data only in the same share type, so this
+// leaves out the general advice to choose another.
+const storeCantGrowGuidance = "The storage behind this store has no capacity left for that size. Set a smaller `capacity_gib`, " +
+	"or report it with " + reportDetails
+
 // conflictStateGuidance is the next step for a create the platform refused
 // with CONFLICT_STATE (API v1.4): something the create needs isn't in a state
 // that allows it, which sending the create again doesn't change.
@@ -150,13 +155,10 @@ func guidanceFor(apiErr *k0rdent.APIError) string {
 	if guidance := unauthorizedGuidance(apiErr); guidance != "" {
 		return guidance
 	}
-	// A 403 with a reason is a refusal of its own kind, guided above or not
-	// at all. Without one, it's the missing role.
 	switch operation := apiErr.Operation; {
 	case apiErr.StatusCode == http.StatusConflict && apiErr.HasReason(conflictState) && conflictStateGuidance[operation] != "":
 		return conflictStateGuidance[operation]
-	case apiErr.StatusCode == http.StatusForbidden && apiErr.Reason == "" && len(apiErr.DetailReasons()) == 0 &&
-		forbiddenGuidance[operation] != "":
+	case lacksRole(apiErr) && forbiddenGuidance[operation] != "":
 		return forbiddenGuidance[operation]
 	case apiErr.HasReason(regionMismatch):
 		// The transport's lookup, when it ran, already named the region.
@@ -172,11 +174,20 @@ func guidanceFor(apiErr *k0rdent.APIError) string {
 	return refusalFallbackAdvice(apiErr)
 }
 
+// lacksRole reports a 403 without a reason. One with a reason is a refusal of
+// its own kind.
+func lacksRole(apiErr *k0rdent.APIError) bool {
+	return apiErr.StatusCode == http.StatusForbidden && apiErr.Reason == "" && len(apiErr.DetailReasons()) == 0
+}
+
 func guidanceForReason(apiErr *k0rdent.APIError) (string, bool) {
 	reasons := append([]string{apiErr.Reason}, apiErr.DetailReasons()...)
 	for _, r := range reasons {
 		if r == "INVALID_ARGUMENT" && invalidArgumentGuidance[apiErr.Operation] != "" {
 			return invalidArgumentGuidance[apiErr.Operation], true
+		}
+		if r == "CONFLICT_BACKEND_CAPACITY_EXCEEDED" && apiErr.Operation == operationUpdateFileStore {
+			return storeCantGrowGuidance, true
 		}
 		if g, ok := reasonGuidance[r]; ok {
 			return g, true
@@ -237,16 +248,8 @@ func refusalFallbackAdvice(apiErr *k0rdent.APIError) string {
 				"configuration sets it, so the platform has to fix it. Report it to the platform team with %s", kind, reportDetails)
 		}
 	}
-	if scope := lookupScope(apiErr); scope != "" && apiErr.Reason == "" && len(apiErr.DetailReasons()) == 0 {
-		switch apiErr.StatusCode {
-		case http.StatusForbidden:
-			return "Check that the provider's credential has read permission in " + scope + "."
-		case http.StatusBadRequest:
-			if apiErr.Operation == "listWebhookSubscriptions" {
-				return "Check that the provider's credential is for the intended account. If it is, report the request ID to the platform team."
-			}
-			return "Verify the resource ID in " + scope + ". If the ID is correct, report the request ID to the platform team."
-		}
+	if advice := lookupRefusalAdvice(apiErr); advice != "" {
+		return advice
 	}
 	switch {
 	case apiErr.Operation == operationCreateNetwork && apiErr.StatusCode == http.StatusBadRequest && apiErr.Envelope == k0rdent.EnvelopeContract:
@@ -255,7 +258,7 @@ func refusalFallbackAdvice(apiErr *k0rdent.APIError) string {
 			"If the message names no setting you control, report it to the platform team with " + reportDetails
 	case apiErr.Operation == operationCreateNetwork && apiErr.StatusCode >= http.StatusInternalServerError:
 		return "Wait for the network service to recover, then check the network list for the configured region and project before applying again. " +
-			"Import an existing network only if you can confirm it belongs to this configuration. " +
+			"Take an existing network over with `adopt_uid` only if you can confirm it belongs to this configuration. " +
 			"If the create outcome is unclear, report it to the platform team with " + reportDetails
 	case apiErr.StatusCode >= http.StatusInternalServerError:
 		retry := applyAgainLater
@@ -267,6 +270,25 @@ func refusalFallbackAdvice(apiErr *k0rdent.APIError) string {
 	default:
 		return ""
 	}
+}
+
+// lookupRefusalAdvice is the next step after a read or a list that the platform
+// refused without a reason, or "" for any other error.
+func lookupRefusalAdvice(apiErr *k0rdent.APIError) string {
+	scope := lookupScope(apiErr)
+	if scope == "" || apiErr.Reason != "" || len(apiErr.DetailReasons()) != 0 {
+		return ""
+	}
+	switch apiErr.StatusCode {
+	case http.StatusForbidden:
+		return "Check that the provider's credential has read permission in " + scope + "."
+	case http.StatusBadRequest:
+		if apiErr.Operation == "listWebhookSubscriptions" {
+			return "Check that the provider's credential is for the intended account. If it is, report the request ID to the platform team."
+		}
+		return "Verify the resource ID in " + scope + ". If the ID is correct, report the request ID to the platform team."
+	}
+	return ""
 }
 
 // conflictInUse is the refusal a dependency mid-change answers with on every

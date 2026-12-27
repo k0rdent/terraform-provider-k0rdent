@@ -13,7 +13,15 @@ import (
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent/project"
 )
 
+func (r *projectResource) createPlace(target clusterTarget) scopedCreateTarget {
+	return scopedCreateTarget{
+		target: target, resourceType: projectResourceSuffix, meta: r.meta, kind: nameProject,
+	}
+}
+
 func (r *projectResource) Create(ctx context.Context, req resource.CreateRequest, resp *resource.CreateResponse) {
+	defer r.meta.endTakeover(ctx, resp)
+	defer preservePlannedValues(ctx, req.Plan, &resp.State, &resp.Diagnostics)
 	defer recordOptIn(ctx, req.Plan, &resp.State, &resp.Diagnostics)
 	defer recordOwnership(ctx, resp.Private, &resp.State, &resp.Diagnostics)
 	defer syncIdentity(ctx, r.meta, resp.Identity, &resp.Diagnostics, &resp.State)
@@ -24,7 +32,8 @@ func (r *projectResource) Create(ctx context.Context, req resource.CreateRequest
 
 	org := plan.OrganizationID.ValueString()
 	target := clusterTarget{region: plan.Region.ValueString(), project: org}
-	key, ok := scopedCreateKey(ctx, req.Config, plan.ID, scopedCreateTarget{meta: r.meta, target: target, resourceType: projectResourceSuffix}, &resp.Diagnostics)
+	place := r.createPlace(target)
+	key, ok := scopedCreateKey(ctx, req.Config, plan.ID, place, &resp.Diagnostics)
 	if !ok {
 		return
 	}
@@ -38,16 +47,21 @@ func (r *projectResource) Create(ctx context.Context, req resource.CreateRequest
 	importID := func(id string) string { return org + "/" + id }
 	var got *k0rdent.Project
 	create := projectStates.newCreate(operationCreateProjectInOrg, key, importID)
-	create.requireImport = true
+	create.place = place
+	create.waitDeleting = func(ctx context.Context, id string) error {
+		return projectStates.awaitNameFree(ctx, r.meta.Wait, r.reader(org, id))
+	}
 	create.send = func(ctx context.Context) (answer createAnswer) {
-		answer, got = r.sendProjectCreate(ctx, org, body, key.generated)
+		answer, got = r.sendProjectCreate(ctx, org, body, key.derived)
 		return answer
 	}
 	create.lookup = func(ctx context.Context, id string) createLookup {
 		return lookupCreate(ctx, r.reader(org, id), func(found *k0rdent.Project) createLookup {
 			got = found
-			// A generated ID is the project's only proof, so the body must name that ID.
-			return namedCreateLookup(projectIdentity(*found))
+			// The ID is the project's only proof, so the body must name it.
+			l := namedCreateLookup(projectIdentity(*found))
+			l.state = stateString(found.Status)
+			return l
 		})
 	}
 	outcome, made, diags := create.run(ctx)
@@ -55,26 +69,24 @@ func (r *projectResource) Create(ctx context.Context, req resource.CreateRequest
 	switch {
 	case outcome == createFailed:
 		return
-	case outcome == createUnconfirmed || got == nil:
+	case got == nil:
 		resp.Diagnostics.Append(recordUnconfirmed(ctx, req.Plan, &resp.State, made.id)...)
 		resp.Diagnostics.Append(recordUID(ctx, resp.Private, made.uid)...)
-		key.reservation.record(ctx, resp.Private, &resp.Diagnostics)
-		resp.Diagnostics.Append(markUnprovenCreate(ctx, resp.State, resp.Private, importID)...)
-		if outcome == createDone {
-			resp.Diagnostics.AddError("The new project could not be read",
-				fmt.Sprintf("`createProjectInOrg` answered %q without a project body.", made.id))
-		}
+		resp.Diagnostics.AddError("The new project could not be read",
+			fmt.Sprintf("`createProjectInOrg` answered %q without a project body.", made.id))
+		return
+	}
+	if made.claimed {
+		resp.Diagnostics.AddError("The project already exists", "Import the project before changing it.")
 		return
 	}
 	out := projectStateFrom(*got, plan)
 	resp.Diagnostics.Append(resp.State.Set(ctx, &out)...)
 	resp.Diagnostics.Append(recordUID(ctx, resp.Private, out.UID.ValueString())...)
-	key.reservation.record(ctx, resp.Private, &resp.Diagnostics)
-	key.reservation.confirm(out.UID.ValueString(), &resp.Diagnostics)
 	warnProjectInherits(ctx, r.meta, out.Region.ValueString(), out.ID.ValueString(), org, &resp.Diagnostics)
 }
 
-func (r *projectResource) sendProjectCreate(ctx context.Context, org string, body k0rdent.ProjectCreateRequest, generated bool) (createAnswer, *k0rdent.Project) {
+func (r *projectResource) sendProjectCreate(ctx context.Context, org string, body k0rdent.ProjectCreateRequest, derived bool) (createAnswer, *k0rdent.Project) {
 	receipt, sendErr := managedWrite(ctx, func(ctx context.Context) (project.Receipt, error) {
 		return r.meta.projectScope().Client.CreateProjectInOrg(ctx, org, body)
 	})
@@ -87,32 +99,35 @@ func (r *projectResource) sendProjectCreate(ctx context.Context, org string, bod
 		return answer, nil
 	}
 	if sendErr != nil || answer.id == "" || answer.uid == "" {
-		missing := answeredWithout(receipt.Answer.HTTP, "confirmed project ID and UID in the create receipt")
-		if generated {
-			// The id is one this create generated, so reading it back can prove the project is this one.
-			return createAnswer{resp: response, body: raw, err: missing}, nil
+		if derived {
+			return answer, nil
 		}
+		missing := answeredWithout(receipt.Answer.HTTP, "confirmed project ID and UID in the create's answer")
 		return createAnswer{rejected: fmt.Errorf(
-			"%w. Check whether the project exists. If it belongs to this configuration, import it using %q before retrying",
-			missing, org+"/"+deref(body.Id))}, nil
+			"%w. Check whether project %q exists. If it belongs to this configuration, %s", missing, org+"/"+deref(body.Id), takeOverAdvice(answer.uid))}, nil
 	}
 	return answer, &receipt.Project
 }
 
-func (r *projectResource) refuseExisting(ctx context.Context, plan tfsdk.Plan, config tfsdk.Config, diags *diag.Diagnostics) {
+func (r *projectResource) refuseExisting(ctx context.Context, plan tfsdk.Plan, config tfsdk.Config, diags *diag.Diagnostics) (seen seenCreate) {
 	id, knownID := knownPlanString(ctx, plan, "id")
 	org, knownOrg := knownPlanString(ctx, plan, nameOrganizationID)
 	if !knownID || !knownOrg || r.meta == nil || r.meta.Client == nil {
-		return
-	}
-	if region, ok := knownPlanString(ctx, plan, nameRegion); ok &&
-		matchesDerivedPlanID(ctx, config, clusterTarget{region: region, project: org}, projectResourceSuffix, id) {
-		return
+		return seen
 	}
 	got, _, _, err := r.reader(org, id)(ctx)
-	if err != nil || got == nil || stateString(got.Status) == projectStates.deleting {
-		return
+	if err != nil || got == nil || goingAway(stateString(got.Status)) {
+		return seen
 	}
-	existing{kind: nameProject, resourceName: ResourceName(projectResourceSuffix), id: id}.warnImportRecovery(
-		diags, org+"/"+id, false)
+	region, _ := knownPlanString(ctx, plan, nameRegion)
+	derived := matchesDerivedPlanID(ctx, config, clusterTarget{region: region, project: org}, projectResourceSuffix, id)
+	live := namedCreateLookup(projectIdentity(*got))
+	live.found, live.state, live.object = true, stateString(got.Status), got
+	key, known := plannedKey(ctx, config, id, derived, false, diags)
+	seen = seenCreate{key: key, undecided: !known, live: live, importID: org + "/" + id}
+	if known {
+		foundObject{kind: nameProject, key: key, live: live, importID: seen.importID,
+			takes: "Apply adopts the project and updates its display name and description."}.warn(diags)
+	}
+	return seen
 }

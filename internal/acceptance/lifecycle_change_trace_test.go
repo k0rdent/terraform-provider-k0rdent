@@ -187,7 +187,9 @@ resource "terraform_data" "pending" { input = true }
 	tr.expect(1, "plan", "-out=refused.tfplan")
 	tr.config("same type, explicitly tainted", importedFailed(name, "observed", ""))
 	tr.expect(0, "taint", clusterType+".test")
-	tr.expect(1, "plan", "-out=tainted.tfplan")
+	// The row belongs to a UID, so its cluster can be replaced without a token.
+	tr.expect(0, "plan", "-out=tainted.tfplan")
+	mustSay(tr.t, "tainted plan", tr.c.must("show", "tainted.tfplan"), clusterType+".test is tainted, so", "must be replaced", "1 to add, 0 to change, 1 to destroy")
 	tr.expect(0, "untaint", clusterType+".test")
 	tr.expect(0, "destroy", "-auto-approve")
 }

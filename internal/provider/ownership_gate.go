@@ -26,8 +26,12 @@ func ownershipGate(ctx context.Context) error {
 
 var errMissingProof = errors.New("state cannot prove ownership. Verify the object and explicitly import it before retrying")
 
+// errMissingHeldUID covers a row that nothing ties to its object. A refresh
+// has already tried to recover one that v0.1.0 left, as legacyRows does.
 func errMissingHeldUID(importID, idAttribute string) error {
-	return errors.New("state contains no UID. " + reimportSteps(importID, idAttribute))
+	return errors.New("state contains no UID, so nothing proves which object it belongs to. " +
+		"A refresh records the UID for a row that provider v0.1.0 left this way, unless the live object contradicts the row. " +
+		"If the live object is yours, import it again.\n\n" + reimportSteps(importID, idAttribute))
 }
 
 func reimportSteps(importID, idAttribute string) string {
@@ -41,25 +45,7 @@ func reimportSteps(importID, idAttribute string) string {
 		idAttribute, importID)
 }
 
-// A handoff holds the object for one write, from its ownership read to its
-// answer, so no other address of this CLI run can write to it in between.
-type handoffKey struct{}
-type handoff func(context.Context) (release func(), err error)
-
-func takeHandoff(ctx context.Context) (release func(), err error) {
-	if take, ok := ctx.Value(handoffKey{}).(handoff); ok {
-		return take(ctx)
-	}
-	return func() { /* Nothing is held. */ }, nil
-}
-
 func managedWrite[T any](ctx context.Context, send func(context.Context) (T, error)) (T, error) {
-	release, err := takeHandoff(ctx)
-	if err != nil {
-		var zero T
-		return zero, err
-	}
-	defer release()
 	if err := ownershipGate(ctx); err != nil {
 		var zero T
 		return zero, err

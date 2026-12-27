@@ -10,14 +10,11 @@ import (
 	"time"
 
 	"github.com/hashicorp/terraform-plugin-framework/attr"
-	"github.com/hashicorp/terraform-plugin-framework/diag"
 	"github.com/hashicorp/terraform-plugin-framework/path"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/tfsdk"
 	"github.com/hashicorp/terraform-plugin-framework/types"
 	"github.com/hashicorp/terraform-plugin-go/tftypes"
-
-	sdk "github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent/sdk/recovery"
 )
 
 const (
@@ -35,9 +32,6 @@ type receiptKind struct {
 	// tags is the field the kind carries a create token in, empty for a kind
 	// without tags.
 	tags string
-	// randomProof is a kind whose generated id is its only proof, since its
-	// create sends no token without a `create_token`.
-	randomProof bool
 	// durable is a kind with a `create_token` attribute.
 	durable bool
 	suffix  string
@@ -68,15 +62,15 @@ func receiptKinds(t *testing.T) []receiptKind {
 				"prefix_length": tftypes.NewValue(tftypes.Number, 24),
 			},
 			object: map[string]any{"prefixLength": 24, "addressPool": "/v1/regions/test/networking/address-pools/tenant"},
-			tags:   "tags", randomProof: true, durable: true, suffix: subnetResourceSuffix},
+			tags:   "tags", durable: true, suffix: subnetResourceSuffix},
 		{name: "VPC peering", make: func(m *Meta) resource.Resource { return withMeta(&vpcPeeringResource{}, m) },
 			options: map[string]tftypes.Value{"vpc": str("near"), "remote_vpc": str("far")},
-			object:  map[string]any{"localVpc": "near", "remoteVpc": "far"}, tags: "tags", randomProof: true,
+			object:  map[string]any{"localVpc": "near", "remoteVpc": "far"}, tags: "tags",
 			durable: true, suffix: vpcPeeringResourceSuffix},
 		{name: "file store", make: func(m *Meta) resource.Resource { return withMeta(&fileStoreResource{}, m) },
-			options:     map[string]tftypes.Value{"share_type": str("nfs"), "capacity_gib": tftypes.NewValue(tftypes.Number, 100)},
-			object:      map[string]any{"shareType": "nfs", "capacityGiB": 100, "etag": "e1", "reconciling": false},
-			randomProof: true, durable: true, suffix: fileStoreResourceSuffix},
+			options: map[string]tftypes.Value{"share_type": str("nfs"), "capacity_gib": tftypes.NewValue(tftypes.Number, 100)},
+			object:  map[string]any{"shareType": "nfs", "capacityGiB": 100, "etag": "e1", "reconciling": false},
+			durable: true, suffix: fileStoreResourceSuffix},
 		{name: "instance group", make: func(m *Meta) resource.Resource {
 			return withMeta(&instanceGroupResource{}, m)
 		},
@@ -124,11 +118,11 @@ func (p *receiptPlatform) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 			p.t.Errorf("write: %v", err)
 		}
 	case http.MethodGet:
-		p.reads++
 		// A create token's read before the create finds nothing, so what
 		// reads back afterwards arrived between that read and the create.
 		status, object := http.StatusNotFound, map[string]any(nil)
 		if p.posts > 0 {
+			p.reads++
 			status, object = p.readback(p.reads, id, p.sent)
 		}
 		w.Header().Set("Content-Type", "application/json")
@@ -165,10 +159,8 @@ func (k receiptKind) activeAs(id, uid string, tags map[string]any) map[string]an
 type receiptResult struct {
 	// stored is any row in state, adopted a row that took what the read found.
 	stored, adopted bool
-	// reserved is a derived id the run still holds after the create.
-	reserved     bool
-	errors       string
-	posts, reads int
+	errors          string
+	posts, reads    int
 }
 
 func (k receiptKind) create(t *testing.T, id tftypes.Value, token string, p *receiptPlatform) receiptResult {
@@ -179,8 +171,6 @@ func (k receiptKind) create(t *testing.T, id tftypes.Value, token string, p *rec
 	meta := testClusterMeta(t, server.URL, time.Minute)
 	values := map[string]tftypes.Value{"id": id, "region": str("test"), "project": str("elsewhere")}
 	if token != "" {
-		// The run reserves the id a create token derives, as the CLI does.
-		meta.derivedIDs = &derivedCreateIDs{}
 		values[createTokenAttribute] = str(token)
 	}
 	r := k.make(meta)
@@ -202,11 +192,6 @@ func (k receiptKind) create(t *testing.T, id tftypes.Value, token string, p *rec
 		errs += d.Summary() + ": " + d.Detail() + "\n"
 	}
 	got := receiptResult{stored: !resp.State.Raw.IsNull(), errors: errs, posts: p.posts, reads: p.reads}
-	if token != "" {
-		var ds diag.Diagnostics
-		_, free := reserveCreatingDerivedID(meta, k.suffix, sdk.DeriveCreateID("elsewhere", "test", k.suffix, token), &ds)
-		got.reserved = !free
-	}
 	if got.stored {
 		var state types.String
 		resp.Diagnostics.Append(resp.State.GetAttribute(t.Context(), path.Root(nameState), &state)...)
@@ -235,7 +220,7 @@ func TestCreateReceiptWithoutUIDDoesNotAdoptAPlantedObject(t *testing.T) {
 	for _, kind := range receiptKinds(t) {
 		for _, shape := range receiptShapes {
 			for _, id := range receiptIDs {
-				if nothingPlantableUnder(kind, id.id, id.token) {
+				if nothingPlantableUnder(kind, id.token) {
 					continue
 				}
 				for _, plant := range plantedOwners {
@@ -258,10 +243,10 @@ var plantedOwners = []struct {
 	{"another token", map[string]any{"owner": "someone-else", createTokenTag(): "0123456789abcdef0123456789abcdef"}},
 }
 
-// A random id the provider generated is the proof of a kind that sends no
-// token, so nothing can be planted under it.
-func nothingPlantableUnder(kind receiptKind, id tftypes.Value, token string) bool {
-	return id.IsNull() && token == "" && (kind.tags == "" || kind.randomProof) || token != "" && !kind.durable
+// The ID its `create_token` derives is the proof of a kind without tags, so
+// nothing can be planted under it.
+func nothingPlantableUnder(kind receiptKind, token string) bool {
+	return token != "" && (kind.tags == "" || !kind.durable)
 }
 
 func checkPlantedReceiptRefused(t *testing.T, kind receiptKind, answer func(id string) string, id tftypes.Value, token string, tags map[string]any) {
@@ -272,27 +257,24 @@ func checkPlantedReceiptRefused(t *testing.T, kind receiptKind, answer func(id s
 			return http.StatusOK, kind.activeAs(id, plantedUID, tags)
 		},
 	})
-	// What the run reserved for the create is released, since the
-	// create made nothing this state can show it holds.
-	if got.stored || got.reserved || got.errors == "" || got.posts != 1 {
-		t.Fatalf("stored=%t, reserved=%t after %d creates and %d reads, errors:\n%s",
-			got.stored, got.reserved, got.posts, got.reads, got.errors)
+	if got.stored || got.errors == "" || got.posts != 1 {
+		t.Fatalf("stored=%t after %d creates and %d reads, errors:\n%s", got.stored, got.posts, got.reads, got.errors)
 	}
 }
 
 // The cluster create goes through the same success path with its own reads.
 func TestClusterCreateReceiptWithoutUIDDoesNotAdoptAPlantedObject(t *testing.T) {
 	t.Parallel()
-	for _, id := range []string{"planned", ""} {
+	for name, token := range map[string][]string{"configured id": nil, "create_token": {"durable-token"}} {
 		for _, shape := range receiptShapes {
-			t.Run(shape.name+"/"+map[bool]string{true: "generated id", false: "configured id"}[id == ""], func(t *testing.T) {
-				checkClusterPlantedReceiptRefused(t, id, shape.answer)
+			t.Run(shape.name+"/"+name, func(t *testing.T) {
+				checkClusterPlantedReceiptRefused(t, token, shape.answer)
 			})
 		}
 	}
 }
 
-func checkClusterPlantedReceiptRefused(t *testing.T, id string, receipt func(id string) string) {
+func checkClusterPlantedReceiptRefused(t *testing.T, token []string, receipt func(id string) string) {
 	t.Parallel()
 	api := newClusterAPI(t)
 	api.answer = func(_ int, id string, w http.ResponseWriter) bool {
@@ -308,7 +290,7 @@ func checkClusterPlantedReceiptRefused(t *testing.T, id string, receipt func(id 
 		}
 		return true
 	}
-	resp := createCluster(t, api.serve(), id)
+	resp := createCluster(t, api.serve(), "planned", token...)
 	api.mu.Lock()
 	defer api.mu.Unlock()
 	if stored := !resp.State.Raw.IsNull(); stored || !resp.Diagnostics.HasError() || len(api.sent) != 1 {
@@ -338,25 +320,36 @@ func TestCreateReadbackWithoutUIDIsNotAdopted(t *testing.T) {
 }
 
 // A create whose answer names no UID still recovers what it made when the read
-// proves it: a generated id, or a create token the object carries. After a
+// proves it: a derived ID, or a create token the object carries. After a
 // first read answers 404, the fixed ID lets the resend claim or create it in
 // the same apply.
 func TestCreateReceiptWithoutUIDRecoversItsOwnObject(t *testing.T) {
 	t.Parallel()
 	for _, kind := range receiptKinds(t) {
-		for _, firstMissing := range []bool{false, true} {
-			name := kind.name
-			if firstMissing {
-				name += "/first read 404"
+		for _, id := range receiptIDs {
+			if !kind.proves(id.token) {
+				continue
 			}
-			t.Run(name, func(t *testing.T) { checkOwnObjectRecovered(t, kind, firstMissing) })
+			for _, firstMissing := range []bool{false, true} {
+				name := kind.name + "/" + id.name
+				if firstMissing {
+					name += "/first read 404"
+				}
+				t.Run(name, func(t *testing.T) { checkOwnObjectRecovered(t, kind, id.id, id.token, firstMissing) })
+			}
 		}
 	}
 }
 
-func checkOwnObjectRecovered(t *testing.T, kind receiptKind, firstMissing bool) {
+// proves is whether a create leaves something a read can prove: the token in
+// its tags, or for a kind without tags the ID its `create_token` derives.
+func (k receiptKind) proves(token string) bool {
+	return k.tags != "" || k.durable && token != ""
+}
+
+func checkOwnObjectRecovered(t *testing.T, kind receiptKind, id tftypes.Value, token string, firstMissing bool) {
 	t.Parallel()
-	got := kind.create(t, tftypes.NewValue(tftypes.String, nil), "", &receiptPlatform{
+	got := kind.create(t, id, token, &receiptPlatform{
 		receipt: func(id string) (int, string) { return http.StatusCreated, `{"id":"` + id + `"}` },
 		readback: func(read int, id string, sent map[string]any) (int, map[string]any) {
 			// Both the recovery lookup and the fresh resend check must see absence.
@@ -376,25 +369,23 @@ func checkOwnObjectRecovered(t *testing.T, kind receiptKind, firstMissing bool) 
 }
 
 // receiptIDs are the ways a create names its object: an id set in
-// configuration, one it generates, or one a `create_token` derives.
+// configuration, or one a `create_token` derives.
 var receiptIDs = []struct {
 	name, token string
 	id          tftypes.Value
 }{
 	{"configured id", "", str("planned")},
-	{"generated id", "", tftypes.NewValue(tftypes.String, nil)},
 	{"create_token", "durable-token", tftypes.NewValue(tftypes.String, nil)},
 }
 
 // A lost answer's read that proves the object is this create's still has to
 // name its UID, whatever proved it: nothing is recorded, not even a row the
-// wait refuses later, and a derived id's reservation is released.
+// wait refuses later.
 func TestALostAnswerReadbackWithoutUIDRecordsNothing(t *testing.T) {
 	t.Parallel()
 	for _, kind := range receiptKinds(t) {
 		for _, id := range receiptIDs {
-			// Only a kind that sends its own token can prove a configured id.
-			if id.token == "" && !id.id.IsNull() && (kind.tags == "" || kind.randomProof) || id.token != "" && !kind.durable {
+			if id.token != "" && !kind.durable {
 				continue
 			}
 			// An ID-only 201 reads back through recoverUnidentifiedReceipt, a
@@ -421,16 +412,15 @@ func checkUIDLessReadbackRecordsNothing(t *testing.T, kind receiptKind, id tftyp
 			return http.StatusOK, kind.activeAs(id, "", sent)
 		},
 	})
-	if got.stored || got.reserved || got.errors == "" || got.posts != 1 {
-		t.Fatalf("stored=%t reserved=%t after %d creates and %d reads, errors:\n%s",
-			got.stored, got.reserved, got.posts, got.reads, got.errors)
+	if got.stored || got.errors == "" || got.posts != 1 {
+		t.Fatalf("stored=%t after %d creates and %d reads, errors:\n%s", got.stored, got.posts, got.reads, got.errors)
 	}
 }
 
 // A security group with a `create_token` goes through the SDK's create-or-adopt.
 // The SDK won't adopt what carries the token without a UID (CreateKey.Owns), so
-// sdkRefusal must report it as a read without a UID, not take it, and release
-// the derived id. sdkAttempt's own check behind it is unreachable while Owns holds.
+// sdkRefusal must report it as a read without a UID, not take it.
+// sdkAttempt's own check behind it is unreachable while Owns holds.
 func TestAnSDKAdoptionWithoutUIDIsRefused(t *testing.T) {
 	t.Parallel()
 	kind := receiptKinds(t)[1]
@@ -442,9 +432,8 @@ func TestAnSDKAdoptionWithoutUIDIsRefused(t *testing.T) {
 			return http.StatusOK, kind.activeAs(id, "", sent)
 		},
 	})
-	if got.stored || got.reserved || !strings.Contains(got.errors, "returned no UID") || got.posts != 1 {
-		t.Fatalf("stored=%t reserved=%t after %d creates and %d reads, errors:\n%s",
-			got.stored, got.reserved, got.posts, got.reads, got.errors)
+	if got.stored || !strings.Contains(got.errors, "returned no UID") || got.posts != 1 {
+		t.Fatalf("stored=%t after %d creates and %d reads, errors:\n%s", got.stored, got.posts, got.reads, got.errors)
 	}
 }
 
@@ -456,8 +445,8 @@ func namedTimeoutReceipt(key string) func(id string) (int, string) {
 }
 
 // A 504 naming the ID names no UID, so it binds only an object a read proves
-// is this create's: the token it sent, the ID it generated, or the ID its
-// `create_token` derives where that kind recovers without import. The read may
+// is this create's: the token it sent, or for a kind without tags the ID its
+// `create_token` derives. The read may
 // answer 404 until the slow workflow makes the object, so a read after the
 // wait counts too.
 func TestA504NamingTheIDBindsOnlyAProvenObject(t *testing.T) {
@@ -507,23 +496,18 @@ func run504Cases(t *testing.T, kind receiptKind, key string) {
 		if id.token != "" && !kind.durable {
 			continue
 		}
-		generated := id.id.IsNull() && id.token == ""
-		// Only the security group sends its own token, and recovers a
-		// `create_token` without import; any kind proves a generated id.
-		provable := generated || kind.name == "security group"
 		for _, read := range timeoutReadbacks {
-			// An object under a generated id is this create's whatever it carries.
-			if generated && kind.name != "security group" && strings.HasPrefix(read.name, "planted") {
+			if nothingPlantableUnder(kind, id.token) && strings.HasPrefix(read.name, "planted") {
 				continue
 			}
 			t.Run(strings.Join([]string{kind.name, id.name, read.name}, "/"), func(t *testing.T) {
-				check504Binding(t, kind, key, id.id, id.token, read, provable, generated)
+				check504Binding(t, kind, key, id.id, id.token, read)
 			})
 		}
 	}
 }
 
-func check504Binding(t *testing.T, kind receiptKind, key string, id tftypes.Value, token string, read timeoutReadback, provable, generated bool) {
+func check504Binding(t *testing.T, kind receiptKind, key string, id tftypes.Value, token string, read timeoutReadback) {
 	t.Parallel()
 	var mu sync.Mutex
 	afterCreate := 0
@@ -537,22 +521,16 @@ func check504Binding(t *testing.T, kind receiptKind, key string, id tftypes.Valu
 			return read.read(kind, n, id, sent)
 		},
 	})
-	if read.own && provable {
+	if read.own && kind.proves(token) {
 		if !got.adopted || got.errors != "" || got.posts != 1 {
 			t.Fatalf("own object not recovered: adopted=%t after %d creates and %d reads, errors:\n%s",
 				got.adopted, got.posts, got.reads, got.errors)
 		}
 		return
 	}
-	// A read that answers for another id is a failed read to a kind whose
-	// reader checks identity, not an ownership refusal: a generated id may
-	// stay in state, unbound, for the next apply to read back, and a
-	// derived id keeps its reservation as any unresolved create does.
-	another := read.name == "another id"
-	stored := got.stored && (!generated || !another)
-	if stored || got.adopted || got.reserved && !another || got.errors == "" || got.posts != 1 {
-		t.Fatalf("stored=%t adopted=%t reserved=%t after %d creates and %d reads, errors:\n%s",
-			got.stored, got.adopted, got.reserved, got.posts, got.reads, got.errors)
+	if got.stored || got.adopted || got.errors == "" || got.posts != 1 {
+		t.Fatalf("stored=%t adopted=%t after %d creates and %d reads, errors:\n%s",
+			got.stored, got.adopted, got.posts, got.reads, got.errors)
 	}
 }
 

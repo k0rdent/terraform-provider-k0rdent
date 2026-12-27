@@ -174,6 +174,19 @@ func dropOwnershipAttributes(t *testing.T, c *cliRun, address string) {
 // editStateRow rewrites the attributes of one row in the local state file.
 func editStateRow(t *testing.T, c *cliRun, address string, edit func(attributes map[string]json.RawMessage)) {
 	t.Helper()
+	editStateInstance(t, c, address, func(instance map[string]json.RawMessage) {
+		var attributes map[string]json.RawMessage
+		if err := json.Unmarshal(instance["attributes"], &attributes); err != nil {
+			t.Fatal(err)
+		}
+		edit(attributes)
+		instance["attributes"] = mustJSON(t, attributes)
+	})
+}
+
+// editStateInstance rewrites one row in the local state file.
+func editStateInstance(t *testing.T, c *cliRun, address string, edit func(instance map[string]json.RawMessage)) {
+	t.Helper()
 	file := filepath.Join(c.dir, "terraform.tfstate")
 	raw, err := os.ReadFile(file) //nolint:gosec // The test's own directory.
 	if err != nil {
@@ -206,10 +219,7 @@ func editStateRow(t *testing.T, c *cliRun, address string, edit func(attributes 
 		}
 		var instances []map[string]json.RawMessage
 		decode(row["instances"], &instances)
-		var attributes map[string]json.RawMessage
-		decode(instances[0]["attributes"], &attributes)
-		edit(attributes)
-		instances[0]["attributes"] = encode(attributes)
+		edit(instances[0])
 		row["instances"] = encode(instances)
 	}
 	state["resources"] = encode(resources)
@@ -232,9 +242,9 @@ func TestAccTaintedReplacement_RowWithoutTheUIDAttribute(t *testing.T) {
 	})
 }
 
-// With no refresh there is nothing to confirm the object with, so the apply
-// has to stop, and its steps have to work.
-func TestAccTaintedReplacement_LostUIDIsRefusedThenImported(t *testing.T) {
+// Terraform gives a tainted row's delete no private data. With no UID in the row
+// either, the apply has to stop, and its advice has to work.
+func TestAccTaintedReplacement_LostUIDNeedsARefresh(t *testing.T) {
 	t.Parallel()
 	eachTaintedKind(t, "acc-tl", holdsUID, func(t *testing.T, c *cliRun, k taintedKind) {
 		c.must("apply", "-auto-approve")
@@ -244,18 +254,12 @@ func TestAccTaintedReplacement_LostUIDIsRefusedThenImported(t *testing.T) {
 		if ok {
 			t.Fatalf("the replacement deleted an object no UID confirms:\n%s", out)
 		}
-		mustSay(t, "the refusal", out, "terraform state rm <address>", "terraform import <address>")
-		if out, ok = c.run("destroy", "-auto-approve"); ok {
-			t.Fatalf("the destroy deleted an object no UID confirms:\n%s", out)
-		}
+		mustSay(t, "the refusal", out, "Run the command again without `-refresh=false`")
 		if k.path != "" {
 			if status, _, err := readFake(k.path); err != nil || status != http.StatusOK {
-				t.Errorf("the object is gone after the refusals: %d %v", status, err)
+				t.Errorf("the object is gone after the refusal: %d %v", status, err)
 			}
 		}
-		c.must("state", "rm", k.address())
-		c.must("import", k.address(), k.importID)
-		c.must("taint", k.address())
 		c.must("apply", "-auto-approve")
 		c.must("destroy", "-auto-approve")
 	})
@@ -402,24 +406,35 @@ func derivedConfig(k taintedKind) string {
 	return inLast(token.ReplaceAllString(config, ""), fmt.Sprintf("  create_token = %q\n", derivedToken))
 }
 
-// An ID derived from the create token would be the same for the new object, so
-// the plan asks for a new token.
+// A replacement under the same create token deletes the tainted object and makes
+// a new one with the same derived ID. A new token gives the new object another ID.
 func TestAccTaintedReplacement_DerivedID(t *testing.T) {
 	t.Parallel()
 	eachTaintedKind(t, "acc-tg", derivesID, func(t *testing.T, c *cliRun, k taintedKind) {
 		config := derivedConfig(k)
 		c.write(config)
 		c.must("apply", "-auto-approve")
+		first := c.cliInstance(k.address()).Attributes
 		c.must("taint", k.address())
-		out, ok := c.run("apply", "-auto-approve")
-		if ok {
-			t.Fatalf("the replacement reused a derived ID:\n%s", out)
+		c.step("replace under the same token", 0, "1 added, 0 changed, 1 destroyed", "apply", "-auto-approve")
+		same := c.cliInstance(k.address()).Attributes
+		object := path.Dir(k.path) + "/"
+		if same.ID != first.ID || same.UID == first.UID || fakeUID(t, object+first.ID) != same.UID {
+			t.Errorf("the replacement holds %s with uid %s, and it was %s with uid %s", same.ID, same.UID, first.ID, first.UID)
 		}
-		mustSay(t, "the refusal", out, "Change `create_token`")
+		c.step("plan after the replacement", 0, "No changes", "plan", "-detailed-exitcode")
+
+		c.must("taint", k.address())
 		c.write(strings.Replace(config, "acc-tg-token", "acc-tg-second", 1))
 		c.must("apply", "-auto-approve")
+		other := c.cliInstance(k.address()).Attributes
+		if other.ID == first.ID || fakeUID(t, object+other.ID) != other.UID {
+			t.Errorf("the second token gave %s with uid %s", other.ID, other.UID)
+		}
+		awaitFakeGone(t, object+first.ID)
 		c.must("taint", k.address())
 		c.must("destroy", "-auto-approve")
+		awaitFakeGone(t, object+other.ID)
 	})
 }
 

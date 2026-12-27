@@ -13,7 +13,7 @@ func (u *clusterUpdate) writeChanges(ctx context.Context) bool {
 	if u.resp.Diagnostics.HasError() {
 		return false
 	}
-	u.metadataChanged = metadataChanged || u.retag || u.claimReceipt != ""
+	u.metadataChanged = metadataChanged || u.retag
 
 	if !u.awaitStoppedOperation(ctx) || !u.confirmGroupsRepair() {
 		return false
@@ -96,7 +96,7 @@ func (u *clusterUpdate) poolsThePlanAdds() map[string]bool {
 
 func (u *clusterUpdate) updateStates() stateKind[cluster.Observation] {
 	states := clusterReadStates
-	if u.metadataOnly && !u.queued && !u.leftFailed {
+	if u.metadataOnly && !u.queued && !u.leftFailed && !u.retag {
 		states.settle = states.settle.afterMetadata()
 	}
 	return states

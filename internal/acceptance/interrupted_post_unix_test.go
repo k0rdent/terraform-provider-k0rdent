@@ -108,9 +108,14 @@ func holdPost(t *testing.T, tc interruptedPostCase) interruptedPost {
 
 // start applies in a process group of its own. A terminal's Ctrl-C, timeout(1)
 // and systemd all signal the whole group, so the provider gets the signal too.
-func (p *interruptedPost) start(t *testing.T) {
+// With a saved plan it applies that one.
+func (p *interruptedPost) start(t *testing.T, saved ...string) {
 	t.Helper()
-	cmd := p.c.command("apply", "-auto-approve", "-no-color")
+	args := []string{"apply", "-auto-approve", "-no-color"}
+	if len(saved) != 0 {
+		args = append([]string{"apply", "-input=false", "-no-color"}, saved...)
+	}
+	cmd := p.c.command(args...)
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	var out strings.Builder
 	cmd.Stdout, cmd.Stderr = &out, &out

@@ -645,8 +645,8 @@ var (
 	traceTime = regexp.MustCompile(`\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d+)?(Z|[+-]\d{2}:\d{2})`)
 	// A SHA-256 digest, such as of a per-call create token.
 	traceDigest = regexp.MustCompile(`\b[0-9a-f]{64}\b`)
-	// The per-call create token, 16 random bytes in hex.
-	traceToken = regexp.MustCompile(`\b[0-9a-f]{32}\b`)
+	// The per-call create token, 16 random bytes in hex after its prefix.
+	traceToken = regexp.MustCompile(`\b(v2-)?[0-9a-f]{32}\b`)
 	// The stand-in's execution IDs, numbered across every object it holds.
 	traceExecution   = regexp.MustCompile(`\b[a-z0-9-]+-op-\d+\b`)
 	traceVPCGroup    = regexp.MustCompile(`-[0-9a-f]{8}-default\b`)

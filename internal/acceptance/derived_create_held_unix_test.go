@@ -23,15 +23,13 @@ func writeAliased(c *cliRun, bodies ...string) {
 }
 
 // An earlier apply holds the network at address a. A second address that
-// reuses its token derives the same ID, so it must not adopt that network. A
-// saved plan warns. The single provider can also refuse it.
+// reuses its token derives the same ID, so it must not take that network over.
 func TestAccGeneratedCreate_RefusesATokenHeldAtAnotherAddress(t *testing.T) {
 	fakeOnly(t, "it reuses a token held in state against the fake")
 	t.Parallel()
-	for _, tc := range []struct{ name, alias, extra string }{
-		{name: "same-provider"},
-		{name: "alias", alias: "b"},
-		{name: "alias-after-the-read", alias: "b", extra: "  depends_on = [" + networkType + ".a]\n"},
+	for _, tc := range []struct{ name, extra string }{
+		{name: "independent"},
+		{name: "after-the-read", extra: "  depends_on = [" + networkType + ".a]\n"},
 	} {
 		for _, saved := range []bool{false, true} {
 			t.Run(fmt.Sprintf("%s/saved-plan=%t", tc.name, saved), func(t *testing.T) {
@@ -43,20 +41,14 @@ func TestAccGeneratedCreate_RefusesATokenHeldAtAnotherAddress(t *testing.T) {
 				c.destroyOnCleanup()
 				c.must("apply", "-auto-approve")
 
-				writeAliased(c, first, heldNetwork("b", tc.alias, token, tc.extra))
+				writeAliased(c, first, heldNetwork("b", "", token, tc.extra))
 				args := []string{"apply", "-auto-approve", "-no-color"}
 				if saved {
 					args = []string{"plan", "-out=held.tfplan", "-no-color"}
 				}
 				out, code := c.runCode(args...)
-				refused := code == 1 && (strings.Contains(out, "Duplicate create token") || strings.Contains(out, "already held in state"))
-				warned := saved && code == 0 && strings.Contains(out, "Warning: The create token is already used by an object in state")
-				if !refused && !warned {
-					t.Errorf("reusing a held token exited %d without a refusal or a saved plan's warning:\n%s", code, out)
-				}
-				if tc.alias != "" && !saved {
-					c.must("destroy", "-auto-approve")
-					return
+				if code != 1 || !strings.Contains(out, "Duplicate create token") && !strings.Contains(out, "Two addresses use the same ID") {
+					t.Errorf("reusing a held token exited %d without a refusal:\n%s", code, out)
 				}
 				if list := strings.Fields(c.must("state", "list")); len(list) != 1 {
 					t.Errorf("state holds %v, want one address for the one network", list)

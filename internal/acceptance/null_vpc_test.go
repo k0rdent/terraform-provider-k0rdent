@@ -237,20 +237,24 @@ func TestAccCluster_DestroyRetryAfterTheOwnedVPCIsGone(t *testing.T) {
 				"Error: Remote VPC not found", "with "+peeringType+".toward",
 				fmt.Sprintf("VPC %q does not exist in project %q of region %q. If its owner's teardown started, "+
 					"run `terraform destroy` to finish it.", "vpc-"+name, accProject, accRegion))
-			if n := countSaid(applied, advice); n != 3 {
-				t.Errorf("the apply gave the local VPC advice %d times, want 3:\n%s", n, applied)
+			// The binding reads its VPC first, so its error also says that
+			// nothing was sent.
+			unsent := advice + " `vpc`. Nothing was sent."
+			if n, m := countSaid(applied, advice), countSaid(applied, unsent); n != 3 || m != 1 {
+				t.Errorf("the apply gave the local VPC advice %d times, %d of them with nothing sent, want 3 and 1:\n%s", n, m, applied)
 			}
-			// The service's 404 for a VPC under a write, as v1.3.0 answers it.
-			if n := countSaid(applied, "Detail reasons: NOT_FOUND"); n != 3 {
-				t.Errorf("the apply quoted NOT_FOUND %d times, want 3:\n%s", n, applied)
+			// The service's 404 for a VPC under a write, as v1.3.0 answers it. The
+			// binding reads its VPC first and sends nothing.
+			if n := countSaid(applied, "Detail reasons: NOT_FOUND"); n != 2 {
+				t.Errorf("the apply quoted NOT_FOUND %d times, want 2:\n%s", n, applied)
 			}
-			// Apply's final plan checks the remote VPC again. It refuses the
-			// inbound peering before sending a POST. The local writes each
-			// receive a 404 from the platform.
+			// Apply's final plan checks the remote VPC again, and the create
+			// refuses the inbound peering before sending a POST. The local
+			// peerings each receive a 404 from the platform.
 			for _, sent := range []struct {
 				counter *requestCounter
 				want    int
-			}{{peerings, 2}, {toward, 0}, {binding, 1}} {
+			}{{peerings, 2}, {toward, 0}, {binding, 0}} {
 				if got, err := fakeServed(http.MethodPost, sent.counter.path); err != nil || got-sent.counter.before != sent.want {
 					t.Errorf("POST %s sent %d, want %d (%v)", sent.counter.path, got-sent.counter.before, sent.want, err)
 				}

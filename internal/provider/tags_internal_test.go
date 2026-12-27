@@ -546,12 +546,12 @@ func TestADefaultsChangeAlonePlansTheNewTagsAll(t *testing.T) {
 	want := map[string]string{"team": "ml", "owner": "new"}
 	for _, tc := range []struct {
 		name  string
-		r     resource.Resource
+		build func(*Meta) resource.Resource
 		extra map[string]tftypes.Value
 	}{
-		{"network", withMeta(&networkResource{}, taggedMeta(map[string]string{"owner": "new"})), nil},
-		{"security group", withMeta(&securityGroupResource{}, taggedMeta(map[string]string{"owner": "new"})), nil},
-		{"cluster", withMeta(&clusterResource{}, taggedMeta(map[string]string{"owner": "new"})),
+		{"network", func(m *Meta) resource.Resource { return withMeta(&networkResource{}, m) }, nil},
+		{"security group", func(m *Meta) resource.Resource { return withMeta(&securityGroupResource{}, m) }, nil},
+		{"cluster", func(m *Meta) resource.Resource { return withMeta(&clusterResource{}, m) },
 			with(clusterValues(verRef(1), verRef(1), 2, "active"),
 				// The prior values below win over these, so the reference has to
 				// name the region they carry: a cluster type from another region
@@ -559,14 +559,15 @@ func TestADefaultsChangeAlonePlansTheNewTagsAll(t *testing.T) {
 				map[string]tftypes.Value{"cluster_type": str(strings.Replace(verRef(1), "/test/", "/r/", 1))})},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			checkDefaultsOnlyTagPlan(t, tc.r, with(tc.extra, prior), want)
+			checkDefaultsOnlyTagPlan(t, tc.build, with(tc.extra, prior), want)
 		})
 	}
 }
 
-func checkDefaultsOnlyTagPlan(t *testing.T, r resource.Resource, before map[string]tftypes.Value, want map[string]string) {
+func checkDefaultsOnlyTagPlan(t *testing.T, build func(*Meta) resource.Resource, before map[string]tftypes.Value, want map[string]string) {
 	t.Helper()
-	resp := planOf(t, r, before, before)
+	meta := func() *Meta { return taggedMeta(map[string]string{"owner": "new"}) }
+	resp := planOf(t, build(meta()), before, before)
 	if resp.Diagnostics.HasError() {
 		t.Fatalf("plan failed: %v", resp.Diagnostics)
 	}
@@ -582,7 +583,7 @@ func checkDefaultsOnlyTagPlan(t *testing.T, r resource.Resource, before map[stri
 		t.Errorf("state = %v, want \"active\": the update settles it", moved)
 	}
 
-	same := planOf(t, r, with(before, map[string]tftypes.Value{tagsAllAttribute: tfTags(want)}),
+	same := planOf(t, build(meta()), with(before, map[string]tftypes.Value{tagsAllAttribute: tfTags(want)}),
 		with(before, map[string]tftypes.Value{tagsAllAttribute: tfTags(want)}))
 	if same.Diagnostics.HasError() {
 		t.Fatal(same.Diagnostics)
@@ -693,12 +694,12 @@ func TestASecurityGroupTagUpdateKeepsTheCreateToken(t *testing.T) {
 func TestSecurityGroupTagUpdateProtectsOwnership(t *testing.T) {
 	t.Run("omitted from plan", func(t *testing.T) {
 		checkGroupTagUpdate(t, map[string]string{
-			"team": "old", createTokenTag(): "prior-token", derivedOwnershipTag: "prior-receipt",
+			"team": "old", createTokenTag(): "prior-token",
 		}, map[string]string{"team": "new"})
 	})
 	t.Run("supplied by plan", func(t *testing.T) {
 		checkGroupTagUpdate(t, map[string]string{"team": "old"}, map[string]string{
-			"team": "new", createTokenTag(): "planned-token", derivedOwnershipTag: "planned-receipt",
+			"team": "new", createTokenTag(): "planned-token",
 		})
 	})
 }
@@ -708,7 +709,7 @@ func checkGroupTagUpdate(t *testing.T, prior, planned map[string]string) {
 	var rec patchRecorder
 	server := rec.server(t, map[string]any{
 		"id": "g1", "uid": identityHeld, "state": "active", "ruleCount": 0, "ownerKind": "tenant",
-		"tags":  map[string]any{"team": "old", createTokenTag(): "derived-create-token", derivedOwnershipTag: "live-receipt"},
+		"tags":  map[string]any{"team": "old", createTokenTag(): "derived-create-token"},
 		"rules": map[string]any{"ingress": []any{}, "egress": []any{}},
 	})
 	defer server.Close()
@@ -726,7 +727,6 @@ func checkGroupTagUpdate(t *testing.T, prior, planned map[string]string) {
 	}))
 	resp := resource.UpdateResponse{State: tfsdk.State{Raw: stateRaw, Schema: s.Schema}}
 	setHeldUID(t, &resp.Private, identityHeld)
-	recordOwnershipReceipt(t.Context(), resp.Private, "live-receipt", &resp.Diagnostics)
 	r.Update(context.Background(), resource.UpdateRequest{Private: resp.Private,
 		State: tfsdk.State{Raw: stateRaw, Schema: s.Schema},
 		Plan:  tfsdk.Plan{Raw: planRaw, Schema: s.Schema},
@@ -743,9 +743,6 @@ func checkGroupTagUpdate(t *testing.T, prior, planned map[string]string) {
 	}
 	if got := tags[createTokenTag()]; got != "derived-create-token" {
 		t.Errorf("PATCH create token = %v, want %q; body = %v", got, "derived-create-token", rec.sent)
-	}
-	if got := tags[derivedOwnershipTag]; got != "live-receipt" {
-		t.Errorf("PATCH receipt = %v, want live-receipt; body = %v", got, rec.sent)
 	}
 	if got := tags["team"]; got != "new" {
 		t.Errorf("PATCH team tag = %v, want new; body = %v", got, rec.sent)
@@ -923,6 +920,33 @@ func TestATagAnswerReadsTheSameWhateverItsShape(t *testing.T) {
 				t.Errorf("the filter sees the create token")
 			}
 		})
+	}
+}
+
+// A peering keeps its tags for good. So a takeover may only pass over what the
+// provider's defaults would change, and never a tag that nothing here names.
+func TestOnlyTheDefaultTagsDiffer(t *testing.T) {
+	t.Parallel()
+	type tags = map[string]string
+	defaults := defaultTags{tags: tags{"team": "new"}}
+	for _, tc := range []struct {
+		name      string
+		defaults  defaultTags
+		held, own tags
+		want      bool
+	}{
+		{"the same", defaults, tags{"team": "new", "app": "web"}, tags{"app": "web"}, true},
+		{"an older default value", defaults, tags{"team": "old", "app": "web"}, tags{"app": "web"}, true},
+		{"no default tag yet", defaults, tags{"app": "web"}, tags{"app": "web"}, true},
+		{"a missing tag of the resource", defaults, tags{"team": "new"}, tags{"app": "web"}, false},
+		{"another value of the resource's tag", defaults, tags{"app": "api"}, tags{"app": "web"}, false},
+		{"a tag that nothing names", defaults, tags{"app": "web", "owner": "them"}, tags{"app": "web"}, false},
+		{"a default that the resource overrides", defaults, tags{"team": "old"}, tags{"team": "mine"}, false},
+		{"unknown defaults", defaultTags{unknown: true}, tags{"app": "web"}, tags{"app": "web"}, false},
+	} {
+		if got := tc.defaults.onlyTheyDiffer(tc.held, tc.own); got != tc.want {
+			t.Errorf("%s: got %t, want %t", tc.name, got, tc.want)
+		}
 	}
 }
 

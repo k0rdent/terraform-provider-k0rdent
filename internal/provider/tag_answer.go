@@ -17,7 +17,7 @@ type tagAnswer struct {
 }
 
 func isOwnershipTag(key string) bool {
-	return key == createTokenTag() || key == derivedOwnershipTag
+	return key == createTokenTag()
 }
 
 func tagAnswerOf[V any](tags *map[string]V) tagAnswer {

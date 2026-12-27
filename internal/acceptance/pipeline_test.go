@@ -29,6 +29,7 @@ import (
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/provider"
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/testmatrix"
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/testutil"
+	"github.com/k0rdent/terraform-provider-k0rdent/internal/testwait"
 )
 
 type pipelineRun struct {
@@ -76,15 +77,148 @@ type pipelineRecorder struct {
 	// made no cluster and aren't the provider's.
 	refusedSeeds   int
 	requestFixture *pipelineRequest
+	pair           *pipelineReadPair
 	responseGate   *pipelineResponseGate
 	responseEdit   func(*http.Response) error
 	firstCreate    *pipelineCreateRewrite
 }
 
+// pipelineReadPair is two reads of a path at the same time. The first is held
+// until the second has come. If its caller gives up before that, the next read is
+// the first one again.
+type pipelineReadPair struct {
+	path  string
+	first *http.Request // The read that's held, if there is one.
+	both  chan struct{}
+	limit time.Duration
+}
+
+// pairReads pairs the next two reads of path. The function it returns fails the
+// test if they didn't come at the same time.
+func (r *pipelineRecorder) pairReads(t *testing.T, path string) (paired func()) {
+	t.Helper()
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	pair := &pipelineReadPair{path: path, both: make(chan struct{}), limit: 10 * time.Second}
+	r.pair = pair
+	return func() {
+		t.Helper()
+		select {
+		case <-pair.both:
+		default:
+			t.Errorf("%s had no two reads at the same time", path)
+		}
+	}
+}
+
+func (r *pipelineRecorder) waitForPair(req *http.Request) {
+	r.mu.Lock()
+	pair := r.pair
+	if pair == nil || req.Method != http.MethodGet || req.URL.Path != pair.path {
+		r.mu.Unlock()
+		return
+	}
+	if first := pair.first; first != nil && first.Context().Err() == nil {
+		r.pair = nil
+		close(pair.both)
+		r.mu.Unlock()
+		return
+	}
+	pair.first = req
+	r.mu.Unlock()
+	expired := false
+	select {
+	case <-pair.both:
+		return
+	case <-req.Context().Done():
+	case <-time.After(pair.limit):
+		expired = true
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if pair.first != req {
+		return // Its caller had gone, and another read is held now.
+	}
+	pair.first = nil
+	if expired {
+		r.pair = nil // The second read never came, and one that comes later is no pair.
+	}
+}
+
+// A first read whose caller has gone is no half of a pair, even before the gate
+// has noticed.
+func TestPairedReadsAreBothAlive(t *testing.T) {
+	t.Parallel()
+	gone, stop := context.WithCancel(t.Context())
+	stop()
+	read := httptest.NewRequestWithContext(gone, http.MethodGet, "/one", nil)
+	pair := &pipelineReadPair{path: "/one", first: read, both: make(chan struct{}), limit: time.Minute}
+	(&pipelineRecorder{pair: pair}).waitForPair(read.WithContext(gone))
+	select {
+	case <-pair.both:
+		t.Error("a read that was given up counts as half of a pair")
+	default:
+	}
+}
+
+// Two reads that follow each other are no pair.
+func TestPairedReadsOverlap(t *testing.T) {
+	t.Parallel()
+	for name, tc := range map[string]struct {
+		limit  time.Duration
+		cancel bool // The first read's caller gives up.
+		want   bool
+	}{
+		"at the same time": {limit: time.Minute, want: true},
+		"given up":         {limit: time.Minute, cancel: true},
+		"timed out":        {limit: time.Millisecond},
+	} {
+		pair := &pipelineReadPair{path: "/one", both: make(chan struct{}), limit: tc.limit}
+		r := &pipelineRecorder{pair: pair}
+		ctx, cancel := context.WithCancel(t.Context())
+		read := httptest.NewRequestWithContext(ctx, http.MethodGet, "/one", nil)
+		first := make(chan struct{})
+		go func() {
+			defer close(first)
+			r.waitForPair(read)
+		}()
+		if tc.cancel {
+			cancel()
+		}
+		if !tc.want {
+			<-first
+		} else if !testwait.Within(t.Context(), time.Minute, time.Millisecond, func(context.Context) bool {
+			r.mu.Lock()
+			defer r.mu.Unlock()
+			return pair.first != nil
+		}) {
+			t.Fatal("the first read isn't held")
+		}
+		// The second caller gives up at once, so it isn't held as a new first one.
+		gone, stop := context.WithCancel(t.Context())
+		stop()
+		r.waitForPair(read.WithContext(gone))
+		overlapped := false
+		select {
+		case <-pair.both:
+			overlapped = true
+		default:
+		}
+		if cancel(); overlapped != tc.want {
+			t.Errorf("%s: the two reads count as a pair: %t, want %t", name, overlapped, tc.want)
+		}
+		<-first
+	}
+}
+
 type pipelineResponseGate struct {
-	after    string
+	after string
+	// skip lets that many matching answers through first. An empty method
+	// matches all of them.
+	skip     int
 	method   string
 	path     string
+	uid      string
 	accepted chan struct{}
 	release  chan struct{}
 }
@@ -107,6 +241,7 @@ func newPipelineRecorder(t *testing.T, upstreamURL string) *pipelineRecorder {
 			return
 		}
 		req = recorder.recordIncoming(req)
+		recorder.waitForPair(req)
 		if fixture := recorder.takeFixture(req); fixture != nil {
 			fixture.answer(w)
 			return
@@ -216,6 +351,14 @@ func (r *pipelineRecorder) holdAcceptedWrite(t *testing.T, method, path string) 
 		method: method, path: path, accepted: make(chan struct{}), release: make(chan struct{}),
 	}
 	return r.responseGate
+}
+
+// disarmResponseGate drops a gate that no answer opened, so that the commands
+// of the cleanup don't wait at it.
+func (r *pipelineRecorder) disarmResponseGate() {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.responseGate = nil
 }
 
 func (r *pipelineRecorder) mark() int {
@@ -1315,5 +1458,18 @@ func (p *pipelineRun) removeCleanupUID(ctx context.Context, uid string) {
 			return
 		case <-time.After(p.deletePollInterval()):
 		}
+	}
+}
+
+// requireAdoptionPlan checks the planned change of an `adopt_only` apply. With
+// no row it's a create, and its plan has to name the cluster it records.
+func requireAdoptionPlan(t *testing.T, out string, change *tfjson.ResourceChange, held bool, uid string) {
+	t.Helper()
+	actions := change.Change.Actions
+	if change.Change.Importing != nil || held && !actions.NoOp() && !actions.Update() || !held && !actions.Create() {
+		t.Fatalf("the adoption of %s plans %v, importing %v", change.Address, actions, change.Change.Importing)
+	}
+	if !held {
+		mustSay(t, "adoption plan", out, "The apply only records cluster", "it sends nothing", uid)
 	}
 }

@@ -645,8 +645,11 @@ func TestRootGone(t *testing.T) {
 	})
 }
 
+var adoptUIDLine = regexp.MustCompile(`    adopt_uid = "([^"]+)"`)
+
 // Replay the same create after losing the entire state response. A provider
-// may recover the same object or require import. It cannot create a second.
+// may recover the same object, or refuse it with the line that takes it over.
+// It cannot create a second.
 func TestRootRecovery(t *testing.T) {
 	eachManaged(t, checkRootRecovery)
 }
@@ -656,13 +659,7 @@ func checkRootRecovery(t *testing.T, a *rootCase) {
 	s := a.seed()
 	a.fault(rootFault{})
 	null := tftypes.NewValue(a.obj, nil)
-	p, errs := a.tryPlan(null, nil)
-	if len(errs) > 0 {
-		if !strings.Contains(strings.ToLower(strings.Join(errs, " ")), "import") {
-			t.Errorf("no recovery route: %v", errs)
-		}
-		return
-	}
+	p := a.plan(null, nil)
 	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
 	defer cancel()
 	got := a.apply(ctx, null, p)
@@ -674,18 +671,24 @@ func checkRootRecovery(t *testing.T, a *rootCase) {
 		t.Error("accepted a second write")
 	}
 	if errs := diagnosticErrors(got.diags); len(errs) > 0 {
-		if !strings.Contains(strings.ToLower(strings.Join(errs, " ")), "import") {
-			t.Errorf("no recovery route: %v", errs)
-		}
 		if !got.state.IsNull() {
 			t.Error("refusal bound the existing object")
 		}
-	} else {
-		if a.importID(got) != a.importID(s) {
-			t.Fatal("created a second object")
+		line := adoptUIDLine.FindStringSubmatch(strings.Join(errs, "\n"))
+		if line == nil {
+			t.Fatalf("no recovery route: %v", errs)
 		}
-		conforms(t, p.state, got.state)
+		updateRefusalConfig(t, a.protocolRun, map[string]tftypes.Value{adoptUIDAttribute: str(line[1])})
+		p = a.plan(null, nil)
+		got = a.apply(t.Context(), null, p)
+		if errs := diagnosticErrors(got.diags); len(errs) > 0 {
+			t.Fatalf("the line from the refusal didn't take the object over: %v", errs)
+		}
 	}
+	if a.importID(got) != a.importID(s) {
+		t.Fatal("created a second object")
+	}
+	conforms(t, p.state, got.state)
 }
 
 // An identity change may be refused, or planned as a replacement.

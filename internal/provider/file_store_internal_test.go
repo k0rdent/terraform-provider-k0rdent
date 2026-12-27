@@ -24,6 +24,7 @@ import (
 
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent"
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent/filestore"
+	sdk "github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent/sdk/recovery"
 )
 
 func fileStoreBody(state string) map[string]any {
@@ -174,31 +175,42 @@ func fileStoreCreate504Reading(t *testing.T, details string, plan map[string]tft
 	return resp
 }
 
-// The contract names the store a 504 committed. Dropping it leaves capacity
-// nothing tracks, and a retry with the same id answers CONFLICT_DUPLICATE.
-// The 504 names no UID, so the id this Create generated is what proves the
-// store read back under it is this one.
-func TestFileStoreCreate504IsRecordedAndWaitedOut(t *testing.T) {
-	resp := fileStoreCreate504(t, `[{"metadata":{"fileStoreId":"%s"}}]`, map[string]tftypes.Value{"id": tftypes.NewValue(tftypes.String, nil)})
-	if resp.Diagnostics.HasError() {
-		t.Fatalf("a committed store was reported as failed: %v", resp.Diagnostics.Errors())
-	}
-	var id types.String
-	resp.State.GetAttribute(context.Background(), path.Root("id"), &id)
-	if !strings.HasPrefix(id.ValueString(), generatedIDPrefix) {
-		t.Errorf("id in state = %s, want the generated one", id)
+const store504Token = "run-1"
+
+// derivedStorePlan leaves the ID out, so the token derives it.
+func derivedStorePlan() map[string]tftypes.Value {
+	return map[string]tftypes.Value{"id": tftypes.NewValue(tftypes.String, nil), createTokenAttribute: str(store504Token)}
+}
+
+func assertDerivedStore(t *testing.T, resp resource.CreateResponse) {
+	t.Helper()
+	want := sdk.DeriveCreateID("elsewhere", "test", fileStoreResourceSuffix, store504Token)
+	if got := stateID(t, resp.State); got != want {
+		t.Errorf("id in state = %s, want the derived %s", got, want)
 	}
 }
 
-// A file store found under an id this create didn't generate has to be
-// imported, and a 504 naming the id names no UID either, so the store is not
-// taken over: the error gives the import instead.
-func TestFileStoreCreate504NamingAConfiguredIDGivesTheImport(t *testing.T) {
+// The contract names the store a 504 committed. Dropping it leaves capacity
+// nothing tracks, and a retry with the same id answers CONFLICT_DUPLICATE.
+// The 504 names no UID, so the id the token derives is what proves the store
+// read back under it is this one.
+func TestFileStoreCreate504IsRecordedAndWaitedOut(t *testing.T) {
+	resp := fileStoreCreate504(t, `[{"metadata":{"fileStoreId":"%s"}}]`, derivedStorePlan())
+	if resp.Diagnostics.HasError() {
+		t.Fatalf("a committed store was reported as failed: %v", resp.Diagnostics.Errors())
+	}
+	assertDerivedStore(t, resp)
+}
+
+// Nothing proves a file store found under an id that no token derives, and a 504
+// naming the id names no UID either, so the store is not taken over: the error
+// points at `adopt_uid` instead.
+func TestFileStoreCreate504NamingAConfiguredIDPointsAtAdoptUID(t *testing.T) {
 	resp := fileStoreCreate504Reading(t, `[{"metadata":{"fileStoreId":"%s"}}]`, nil, func(map[string]any) {
 		t.Error("read the store after a 504 even though the configured ID cannot prove ownership")
 	})
-	if !resp.Diagnostics.HasError() || !strings.Contains(diagText(resp.Diagnostics), "terraform import <address> test/elsewhere/fs1") {
-		t.Fatalf("a 504 naming a configured store did not give the import: %v", resp.Diagnostics)
+	if !resp.Diagnostics.HasError() || !strings.Contains(diagText(resp.Diagnostics), "`adopt_uid` set to its UID") {
+		t.Fatalf("a 504 naming a configured store did not point at `adopt_uid`: %v", resp.Diagnostics)
 	}
 	if text := diagText(resp.Diagnostics); !strings.Contains(text, "nothing a read finds under that ID") {
 		t.Errorf("missing reason the store cannot be identified after the 504: %s", text)
@@ -208,19 +220,17 @@ func TestFileStoreCreate504NamingAConfiguredIDGivesTheImport(t *testing.T) {
 	}
 }
 
-// A store under an ID derived from `create_token` still has to be imported,
-// so the error must not offer a retry with the same token: that retry ends at
-// the same import.
-func TestFileStoreCreate504NamingADerivedIDGivesOnlyTheImport(t *testing.T) {
-	resp := fileStoreCreate504(t, `[{"metadata":{"fileStoreId":"%s"}}]`, map[string]tftypes.Value{
-		"id": tftypes.NewValue(tftypes.String, nil), "create_token": str("run-1"),
-	})
+// A `create_token` proves nothing for a store under a configured ID, since the
+// store can't show the token. The error must not offer a retry with the same
+// token: that retry ends at the same refusal.
+func TestFileStoreCreate504NamingAConfiguredIDDoesNotOfferTheToken(t *testing.T) {
+	resp := fileStoreCreate504(t, `[{"metadata":{"fileStoreId":"%s"}}]`, map[string]tftypes.Value{createTokenAttribute: str(store504Token)})
 	text := diagText(resp.Diagnostics)
-	if !resp.Diagnostics.HasError() || !strings.Contains(text, "terraform import <address> test/elsewhere/") {
-		t.Fatalf("a 504 naming a derived store did not give the import: %v", resp.Diagnostics)
+	if !resp.Diagnostics.HasError() || !strings.Contains(text, "`adopt_uid` set to its UID") {
+		t.Fatalf("a 504 naming a configured store did not point at `adopt_uid`: %v", resp.Diagnostics)
 	}
 	if strings.Contains(text, "create_token") {
-		t.Errorf("an import-only store was told to retry with its create_token: %s", text)
+		t.Errorf("a store that only `adopt_uid` can prove was told to retry with its create_token: %s", text)
 	}
 	if !resp.State.Raw.IsNull() {
 		t.Errorf("state was written for a store this create can't show it made: %v", resp.State.Raw)
@@ -228,25 +238,21 @@ func TestFileStoreCreate504NamingADerivedIDGivesOnlyTheImport(t *testing.T) {
 }
 
 // A 504 that names no store is read back under the id the provider sent. With
-// no id configured that id is one this Create generated, which is proof
+// no id configured that id is the one the token derives, which is proof
 // enough that the store found under it is this one.
-func TestFileStoreCreate504WithNoNameIsReadBackUnderTheGeneratedID(t *testing.T) {
-	resp := fileStoreCreate504(t, `[]`, map[string]tftypes.Value{"id": tftypes.NewValue(tftypes.String, nil)})
+func TestFileStoreCreate504WithNoNameIsReadBackUnderTheDerivedID(t *testing.T) {
+	resp := fileStoreCreate504(t, `[]`, derivedStorePlan())
 	if resp.Diagnostics.HasError() {
-		t.Fatalf("a store under the generated id was not taken up: %v", resp.Diagnostics.Errors())
+		t.Fatalf("a store under the derived id was not taken up: %v", resp.Diagnostics.Errors())
 	}
-	var id types.String
-	resp.State.GetAttribute(context.Background(), path.Root("id"), &id)
-	if !strings.HasPrefix(id.ValueString(), generatedIDPrefix) {
-		t.Errorf("id in state = %s, want the generated one", id)
-	}
+	assertDerivedStore(t, resp)
 }
 
-// A store has no create token, so the generated id is its only proof, and only
+// A store has no tags to show a token in, so the derived id is its only proof, and only
 // a body whose `id` names it carries that proof. A read back that names no id
-// might be any store, even when its self link names the generated id, so it
-// isn't adopted, whether or not the 504 named the id: the create stops with the
-// import and writes nothing to state.
+// might be any store, even when its self link names the derived id, so it
+// isn't adopted, whether or not the 504 named the id: the create stops, writes
+// nothing to state, and doesn't offer `adopt_uid`, which needs the ID too.
 func TestFileStoreCreate504RefusesAReadBackThatNamesNoID(t *testing.T) {
 	noIDNorLink := func(body map[string]any) {
 		delete(body, "id")
@@ -268,13 +274,13 @@ func TestFileStoreCreate504RefusesAReadBackThatNamesNoID(t *testing.T) {
 		"504 names none, read with only a link":   {`[]`, onlyLink},
 	} {
 		t.Run(name, func(t *testing.T) {
-			resp := fileStoreCreate504Reading(t, tc.details, map[string]tftypes.Value{"id": tftypes.NewValue(tftypes.String, nil)}, tc.shape)
+			resp := fileStoreCreate504Reading(t, tc.details, derivedStorePlan(), tc.shape)
 			if !resp.Diagnostics.HasError() || !resp.State.Raw.IsNull() {
 				t.Fatalf("a store read back without its id was adopted: state=%v, %v", resp.State.Raw, resp.Diagnostics)
 			}
 			text := diagText(resp.Diagnostics)
-			if want := "terraform import <address> test/elsewhere/" + generatedIDPrefix; !strings.Contains(text, want) {
-				t.Errorf("the error does not give the import: %v", resp.Diagnostics)
+			if !strings.Contains(text, unnamedReadAdvice) || strings.Contains(text, adoptUIDAttribute) {
+				t.Errorf("the error does not give the next step for such a read: %v", resp.Diagnostics)
 			}
 			if !strings.Contains(text, "since the read names no ID") || strings.Contains(text, `another ID, ""`) {
 				t.Errorf("the error doesn't say the read names no ID: %v", resp.Diagnostics)
@@ -1243,6 +1249,10 @@ func checkFileStoreUngrantableGrantWarning(t *testing.T, method string) {
 	}}
 	writes := 0
 	client := testHandlerClient(t, http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		if method == http.MethodPost && req.Method == http.MethodGet && writes == 0 {
+			writeTestError(t, w, http.StatusNotFound, "file store not found")
+			return
+		}
 		w.Header().Set("Content-Type", "application/json")
 		if req.Method == method {
 			writes++

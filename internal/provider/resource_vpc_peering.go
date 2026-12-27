@@ -65,7 +65,8 @@ func (r *vpcPeeringResource) Schema(ctx context.Context, _ resource.SchemaReques
 			"The same token and scope derive the same ID on a retry under the same `vpc`.",
 		map[string]schema.Attribute{
 			onCreateTimeoutAttribute: onCreateTimeoutSchemaAttributeFor("VPC peering"),
-			createTokenAttribute:     durableCreateTokenAttribute(vpcPeeringKind, false),
+
+			createTokenAttribute: durableCreateTokenAttribute(vpcPeeringKind),
 			"vpc": schema.StringAttribute{
 				Required: true,
 				MarkdownDescription: "Id of the local VPC this peering is declared under. Find it " +
@@ -96,17 +97,18 @@ func (r *vpcPeeringResource) Schema(ctx context.Context, _ resource.SchemaReques
 			nameDisplayName: metadataStringAttribute("Human-friendly name. The API has no update for a peering, so even this can't change in place.", replaceString...),
 			nameDescription: metadataStringAttribute(descFreeForm, replaceString...),
 			"tags": schema.MapAttribute{
-				Optional:            true,
-				ElementType:         types.StringType,
-				MarkdownDescription: "User-defined labels, settable only at creation.",
-				PlanModifiers:       []planmodifier.Map{replaceTagsIfTheyChange(r.defaults)},
-				Validators:          tagValidators(),
+				Optional:    true,
+				ElementType: types.StringType,
+				MarkdownDescription: "User-defined labels, settable only at creation. Terraform owns the whole map. " +
+					"If a tag is set another way, the next apply replaces the peering to remove it.",
+				PlanModifiers: []planmodifier.Map{replaceTagsIfTheyChange(r.defaults)},
+				Validators:    tagValidators(),
 			},
 			tagsAllAttribute: tagsAllSchemaAttribute(" The API sets VPC peering tags only at creation. A change to `" +
 				defaultTagsAttribute +
 				"` reaches new peerings. The plan warns that existing peerings keep their tags."),
 
-			"local_vpc": computedStringUseStateForUnknown("URI of the local VPC, as the platform resolved it from `vpc`. " +
+			nameLocalVPC: computedStringUseStateForUnknown("URI of the local VPC, as the platform resolved it from `vpc`. " +
 				"Always in this resource's own project."),
 			nameState: computedResourceString("Lifecycle state **of this side only**. `active` means this " +
 				"declaration is applied on the fabric. It says nothing about whether the " +
@@ -118,14 +120,12 @@ func (r *vpcPeeringResource) Schema(ctx context.Context, _ resource.SchemaReques
 }
 
 func (r *vpcPeeringResource) ModifyPlan(ctx context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse) {
-	defer r.names().plan(ctx, req, resp, seenCreate{})
 	defer r.meta.guardAdoptionPlan(ctx, req, resp)
 	modifyScopePlan(ctx, r.meta, req, resp)
-	_, derived := planScopedDerivedCreateID(ctx, req, resp, r.meta, vpcPeeringResourceSuffix)
-	planOneAddress(ctx, req, resp, r.meta, nestedUnder("vpc", vpcPeeringResourceSuffix))
+	_, derived := planScopedID(ctx, req, resp, r.meta, nestedUnder("vpc", vpcPeeringResourceSuffix))
 	warnHeldVPCWrite(ctx, r.meta, req, resp, localVPC, remoteVPC)
 	planTagsAllAtCreation(ctx, r.meta, vpcPeeringKind, req, resp)
-	r.planCreateConflict(ctx, req, resp, derived)
+	r.names().plan(ctx, req, resp, r.planCreateConflict(ctx, req, resp, derived))
 	if resp.Diagnostics.HasError() {
 		return
 	}
@@ -148,6 +148,16 @@ func (r *vpcPeeringResource) Create(ctx context.Context, req resource.CreateRequ
 	r.ops().runCreate(ctx, req, resp, r.createScoped)
 }
 
+// createPlace lists the peerings to the same remote VPC. One to another VPC
+// can't be what this create would make again.
+func (r *vpcPeeringResource) createPlace(target clusterTarget, plan vpcPeeringModel) scopedCreateTarget {
+	vpc, remote := plan.VPC.ValueString(), plan.RemoteVPC.ValueString()
+	return scopedCreateTarget{
+		target: target, resourceType: vpcPeeringResourceSuffix, tagged: true, meta: r.meta, kind: vpcPeeringKind,
+		parent: vpc + "/" + remote,
+	}
+}
+
 func (r *vpcPeeringResource) createScoped(ctx context.Context, target clusterTarget, plan vpcPeeringModel, req resource.CreateRequest, resp *resource.CreateResponse) {
 	md, diags := plan.metadata().create(ctx)
 	resp.Diagnostics.Append(diags...)
@@ -155,8 +165,13 @@ func (r *vpcPeeringResource) createScoped(ctx context.Context, target clusterTar
 		return
 	}
 
-	key, ok := scopedCreateKey(ctx, req.Config, plan.ID, scopedCreateTarget{meta: r.meta, target: target, resourceType: vpcPeeringResourceSuffix}, &resp.Diagnostics)
+	place := r.createPlace(target, plan)
+	key, ok := scopedCreateKey(ctx, req.Config, plan.ID, place, &resp.Diagnostics)
 	if !ok {
+		return
+	}
+
+	if r.refuseMissingRemoteVPC(ctx, target, plan.RemoteVPC.ValueString(), &resp.Diagnostics) {
 		return
 	}
 
@@ -167,12 +182,15 @@ func (r *vpcPeeringResource) createScoped(ctx context.Context, target clusterTar
 		RemoteVpc:   remote,
 		DisplayName: md.DisplayName,
 		Description: md.Description,
-		Tags:        md.Tags,
+		Tags:        key.tagged(md.Tags),
 	}
 	importID := nestedScopedImportID(target, vpc)
 	held := &heldAnswer[k0rdent.VPCPeering]{}
 	create := vpcPeeringStates.newCreate(operationCreateVPCPeering, key, importID)
-	create.requireImport = true
+	create.place = place
+	create.waitDeleting = func(ctx context.Context, id string) error {
+		return vpcPeeringStates.awaitNameFree(ctx, r.meta.Wait, vpcPeeringReader(r.meta, target, vpc, id))
+	}
 	create.send = func(ctx context.Context) createAnswer {
 		receipt, err := managedWrite(ctx, func(ctx context.Context) (peering.CreateReceipt, error) {
 			return r.meta.peeringScope().Client.CreateVPCPeering(ctx, target.region, target.project, vpc, body)
@@ -189,13 +207,13 @@ func (r *vpcPeeringResource) createScoped(ctx context.Context, target clusterTar
 	}
 	create.lookup = func(ctx context.Context, id string) createLookup {
 		return held.lookup(ctx, vpcPeeringReader(r.meta, target, vpc, id), func(found *k0rdent.VPCPeering) createLookup {
-			return createLookup{uid: uidOf(found.Uid)}
+			return createLookup{token: createTokenOf(found.Tags), uid: uidOf(found.Uid), state: stateString(found.State)}
 		})
 	}
 	create.conflictAdvice = func(ctx context.Context, diags *diag.Diagnostics) {
 		found := findVPCPeeringConflict(ctx, r.meta, target, vpcPeeringQuery{vpc: vpc, id: key.id, remote: plan.RemoteVPC.ValueString(), remoteKnown: true}, replacedPeering{})
 		if found.advise != nil {
-			found.advise(diags, found.id, found.importID, true)
+			found.advise(diags, key, found, true)
 		}
 	}
 	create.busy = newBusyRetry(create.operation, r.meta.Wait, r.dependencies(target, vpc, remote)...)
@@ -215,7 +233,7 @@ func (r *vpcPeeringResource) createScoped(ctx context.Context, target clusterTar
 		out.settlement = observedSettlement(vpcPeeringStates, got)
 		return out, diags
 	})
-	created, ok := finish.run(ctx, create, createRecordingOf(req, resp))
+	created, ok := finish.run(ctx, create, createRecordingOf(r.meta, req, resp))
 	local := vpcref.Reference{Region: target.region, Project: target.project, ID: vpc}
 	if peering.RemoteVPCConflicts(local, remote, optionalString(created.RemoteVPC)) {
 		resp.Diagnostics.AddError("The new VPC peering points to another remote VPC",
@@ -294,6 +312,9 @@ func (r *vpcPeeringResource) Update(ctx context.Context, req resource.UpdateRequ
 	defer recordUpdatedOwnership(ctx, resp)
 	defer syncIdentity(ctx, r.meta, resp.Identity, &resp.Diagnostics, &resp.State)
 	resp.Diagnostics.Append(peeringPlannedFromStateKey.clear(ctx, resp.Private)...)
+	if onlyLocalWhileDeleting(ctx, req) {
+		return
+	}
 	r.ops().updateWithoutWrite(ctx, req, resp,
 		"The VPC peering did not finish provisioning", "The VPC peering did not settle")
 }
@@ -310,9 +331,7 @@ func (r *vpcPeeringResource) Delete(ctx context.Context, req resource.DeleteRequ
 
 func (r *vpcPeeringResource) ops() scopedOps[vpcPeeringModel, k0rdent.VPCPeering] {
 	return scopedOps[vpcPeeringModel, k0rdent.VPCPeering]{
-		stops:          r.names().stops,
-		derivedDeletes: true,
-		meta:           r.meta, states: vpcPeeringStates, provisioning: "this side of the peering to be applied", parent: "vpc", example: "vpc-training/to-inference",
+		meta: r.meta, states: vpcPeeringStates, provisioning: "this side of the peering to be applied", parent: "vpc", example: "vpc-training/to-inference", stops: r.names().stops,
 		reader: func(t clusterTarget, at vpcPeeringModel) stateRead[k0rdent.VPCPeering] {
 			return vpcPeeringReader(r.meta, t, at.VPC.ValueString(), at.ID.ValueString())
 		},
@@ -328,7 +347,7 @@ func (r *vpcPeeringResource) ops() scopedOps[vpcPeeringModel, k0rdent.VPCPeering
 }
 
 func (m vpcPeeringModel) scoped() scopedFields {
-	return scopedFields{m.Region, m.Project, m.ID.ValueString(), m.UID.ValueString(), m.State, m.Timeouts, m.settlement, "", ""}
+	return scopedFields{m.Region, m.Project, m.ID.ValueString(), m.UID.ValueString(), m.State, m.Timeouts, m.settlement}
 }
 
 func (r *vpcPeeringResource) read(ctx context.Context, target clusterTarget, vpc, id string, prior vpcPeeringModel) (vpcPeeringModel, bool, diag.Diagnostics) {
@@ -386,8 +405,29 @@ var remoteVPCReference = stringCheck{
 }
 
 func (r *vpcPeeringResource) waitForSettled(ctx context.Context, target clusterTarget, vpc, id string, held *heldAnswer[k0rdent.VPCPeering]) error {
-	read := held.through(vpcPeeringReader(r.meta, target, vpc, id))
+	return r.awaitPeering(ctx, held.through(vpcPeeringReader(r.meta, target, vpc, id)))
+}
+
+func (r *vpcPeeringResource) awaitPeering(ctx context.Context, read stateRead[k0rdent.VPCPeering]) error {
 	return vpcPeeringStates.awaitSettled(ctx, r.meta.Wait, "this side of the peering to be applied", read)
+}
+
+// keepsTags reports whether the peering can keep its tags, because the next plan
+// wouldn't replace it for them. If a default tag has another value than the
+// peering, that takes a plan that saw the peering and left `tags_all` unknown.
+func (r *vpcPeeringResource) keepsTags(plan, have vpcPeeringModel) bool {
+	defaults := r.meta.defaultTags()
+	return !tagsChangeReplaces(have.Tags, have.TagsAll, plan.Tags, defaults) ||
+		plan.TagsAll.IsUnknown() && defaults.onlyTheyDiffer(stringElements(have.TagsAll), stringElements(plan.Tags))
+}
+
+func vpcPeeringFixedSettings(target clusterTarget, plan vpcPeeringModel, got k0rdent.VPCPeering, keepsTags bool) []fixedSetting {
+	return []fixedSetting{
+		{path.Root(nameRemoteVPC), sameRemoteVPC(target, plan.RemoteVPC.ValueString(), deref(got.RemoteVpc))},
+		{path.Root(nameDisplayName), sameAsConfigured(plan.DisplayName, got.DisplayName)},
+		{path.Root(nameDescription), sameAsConfigured(plan.Description, got.Description)},
+		{path.Root("tags"), keepsTags},
+	}
 }
 
 func vpcPeeringReader(meta *Meta, target clusterTarget, vpc, id string) stateRead[k0rdent.VPCPeering] {
@@ -431,22 +471,4 @@ func (r *vpcPeeringResource) refusesTakeover(ctx context.Context, p *plannedCrea
 
 func peeringTakeoverSettings(_ context.Context, _ plannedID, got *k0rdent.VPCPeering, _ bool) (any, error) {
 	return []any{got.RemoteVpc, got.DisplayName, got.Description, got.Tags}, nil
-}
-
-func vpcPeeringFixedSettings(target clusterTarget, plan vpcPeeringModel, got k0rdent.VPCPeering, keepsTags bool) []fixedSetting {
-	return []fixedSetting{
-		{path.Root(nameRemoteVPC), sameRemoteVPC(target, plan.RemoteVPC.ValueString(), deref(got.RemoteVpc))},
-		{path.Root(nameDisplayName), sameAsConfigured(plan.DisplayName, got.DisplayName)},
-		{path.Root(nameDescription), sameAsConfigured(plan.Description, got.Description)},
-		{path.Root("tags"), keepsTags},
-	}
-}
-
-// keepsTags reports whether the peering can keep its tags, because the next plan
-// wouldn't replace it for them. If a default tag has another value than the
-// peering, that takes a plan that saw the peering and left `tags_all` unknown.
-func (r *vpcPeeringResource) keepsTags(plan, have vpcPeeringModel) bool {
-	defaults := r.meta.defaultTags()
-	return !tagsChangeReplaces(have.Tags, have.TagsAll, plan.Tags, defaults) ||
-		plan.TagsAll.IsUnknown() && defaults.onlyTheyDiffer(stringElements(have.TagsAll), stringElements(plan.Tags))
 }

@@ -13,10 +13,11 @@ type createRecording struct {
 	state   *tfsdk.State
 	private privateWriter
 	diags   *diag.Diagnostics
+	taken   *takeovers
 }
 
-func createRecordingOf(req resource.CreateRequest, resp *resource.CreateResponse) createRecording {
-	return createRecording{plan: req.Plan, state: &resp.State, private: resp.Private, diags: &resp.Diagnostics}
+func createRecordingOf(meta *Meta, req resource.CreateRequest, resp *resource.CreateResponse) createRecording {
+	return createRecording{plan: req.Plan, state: &resp.State, private: resp.Private, diags: &resp.Diagnostics, taken: meta.takeovers}
 }
 
 func saveCreatedState[M scopedModel](ctx context.Context, got M, state *tfsdk.State, private privateWriter, diags *diag.Diagnostics) {

@@ -118,9 +118,12 @@ func TestAccCluster_RejectedReadbackFollowUp(t *testing.T) {
 			t.Logf("next plan exit=%d: %s; POST=%d DELETE=%d", planCode, rejectedReadbackVerdictLines(out), post.Load(), deleteCount.Load())
 			switch tc.next {
 			case "no-token":
-				if planCode != 1 || !strings.Contains(out, "different provenance") {
-					t.Fatalf("unexpected plan refusal:\n%s", out)
+				// It has the name and no token, so nothing shows whose it is. The
+				// plan warns, and the apply below is refused.
+				if planCode != 2 || !strings.Contains(out, "1 to add, 0 to change") {
+					t.Fatalf("unexpected plan:\n%s", out)
 				}
+				mustSay(t, "the plan without a token", out, "has no create token", "applying refuses to adopt it")
 			default:
 				if planCode != 2 || !strings.Contains(out, "1 to add, 0 to change") {
 					t.Fatalf("unexpected plan:\n%s", out)
@@ -141,7 +144,7 @@ func TestAccCluster_RejectedReadbackFollowUp(t *testing.T) {
 			}
 			switch {
 			case tc.token && tc.next == "same":
-				assertOutcome(0, 0, 0, 1, true)
+				assertOutcome(0, 0, 0, 0, true)
 				assertClusterInstance(t, c, original, "active", false)
 				c.must("destroy", "-auto-approve")
 				if deleteCount.Load() != 1 {
@@ -151,12 +154,14 @@ func TestAccCluster_RejectedReadbackFollowUp(t *testing.T) {
 				requireNoManagedState(t, c)
 			case tc.next == "no-token" || tc.next == "wrong-token":
 				assertOutcome(1, 0, 0, 0, tc.next == "no-token")
+				mustSay(t, "the refused apply", out, "already exists", "it is not taken over")
 				requireNoManagedState(t, c)
 			case tc.next == "same-token-new-uid":
-				assertOutcome(0, 0, 0, 1, false)
+				assertOutcome(0, 0, 0, 0, false)
 				assertClusterInstance(t, c, after, "active", false)
 			case tc.next == "404-through-create":
-				assertOutcome(0, 1, 0, 1, true)
+				assertOutcome(0, 1, 0, 0, true)
+				assertClusterInstance(t, c, original, "active", false)
 			case tc.next == "unproven-404":
 				assertOutcome(1, 0, 0, 0, true)
 			case tc.next == "gone":
@@ -165,7 +170,9 @@ func TestAccCluster_RejectedReadbackFollowUp(t *testing.T) {
 				assertOutcome(0, 1, 1, 0, false)
 				assertClusterInstance(t, c, after, "active", false)
 			case tc.next == "foreign":
-				assertOutcome(1, 1, 0, 0, true)
+				assertOutcome(1, 0, 0, 0, true)
+				mustSay(t, "the refused apply", out, "is another cluster now", "already exists", "it is not taken over")
+				requireNoManagedState(t, c)
 			}
 		})
 	}

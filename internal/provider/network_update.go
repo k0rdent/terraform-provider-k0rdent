@@ -53,11 +53,7 @@ func (r *networkResource) keepNetworkOwnershipTags(ctx context.Context, target c
 			return false
 		}
 		observed.createToken = createTokenOf(view.Tags)
-		observed.receipt = ownershipReceipt(view.Tags)
 	}
 	md.Tags = keepCreateToken(md.Tags, observed.createToken)
-	if observed.receipt != "" {
-		md.Tags = withOwnershipReceipt(md.Tags, observed.receipt)
-	}
 	return true
 }

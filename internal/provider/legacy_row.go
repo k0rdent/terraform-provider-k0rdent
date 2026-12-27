@@ -10,7 +10,13 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/diag"
 )
 
-// inFirstRelease lists what stateHistories adds later that v0.1.0 already had.
+var (
+	// noUIDKey goes from a plan that sees the row's private data to its delete:
+	// from the plan of a destroy, or of a replacement of an empty row. A tainted
+	// row's delete doesn't get one.
+	noUIDKey = privateKey[bool]{"no_uid", "the plan's word that no UID was recorded"}
+)
+
 var inFirstRelease = []string{nameSSHPublicKeysWO, "on_failed"}
 
 // rawPrivate reads the private data of a protocol request, which the framework

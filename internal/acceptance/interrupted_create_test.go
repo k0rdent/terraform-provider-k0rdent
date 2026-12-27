@@ -9,7 +9,6 @@ import (
 	"net/http"
 	"os"
 	"os/exec"
-	"regexp"
 	"runtime"
 	"strings"
 	"testing"
@@ -152,10 +151,13 @@ resource %q "test" {
 //  1. `terraform apply` is killed while it waits, and there's no state
 //  2. `terraform destroy` finds nothing to destroy and leaves the cluster
 //  3. `terraform plan` warns that applying replaces nothing, and gives the
-//     import the apply's error gives, for when no other state manages it
+//     `adopt_uid` line the apply's error gives, for when no other state
+//     manages it
 //  4. `terraform apply` fails with "already exists", names the interrupted
-//     apply, and gives the import
-//  5. that import takes the cluster back, and `terraform destroy` removes it
+//     apply, and gives the line
+//  5. an import takes the cluster back too, and lets it go again
+//  6. the line takes the same cluster over without a create, the next plan is
+//     empty, and `terraform destroy` removes it
 func TestAccLifecycle_KilledCreateWithoutTokenCanBeImported(t *testing.T) {
 	t.Parallel()
 	if runtime.GOOS == "windows" {
@@ -163,11 +165,14 @@ func TestAccLifecycle_KilledCreateWithoutTokenCanBeImported(t *testing.T) {
 	}
 	const name = "acc-killed-create"
 	c := newCLIRun(t)
-	c.write(slowObject(clusterType, name, createsSlowly, `create = "10m"`))
+	config := slowObject(clusterType, name, createsSlowly, `create = "10m"`)
+	c.write(config)
 	t.Cleanup(func() { removeFromFake(t, name) })
 
+	oneCreate := checkSingleCreate(t, c, projectAPIPath("/compute/clusters"))
 	killAfterAcceptedCreate(t, c, name, os.Kill)
 	checkFakeStateNow(t, name, "creating")
+	uid := fakeUID(t, clusterAPIPath(name))
 
 	out, ok := c.run("destroy", "-auto-approve")
 	if !ok {
@@ -183,26 +188,31 @@ func TestAccLifecycle_KilledCreateWithoutTokenCanBeImported(t *testing.T) {
 	// another state manages leaves two states managing it.
 	mustSay(t, "the plan", out, "1 to add, 0 to change, 0 to destroy", "If this state doesn't hold it",
 		`the create fails with "already exists" and nothing is deleted. If another configuration or `+
-			"workspace manages it, choose another `id` for this one. If none does, import it",
-		"terraform import <address> "+accRegion+"/"+accProject+"/"+name)
+			"workspace manages it, choose another `id` for this one. If none does, take it over with this line in the resource",
+		adoptLine(uid))
 
 	out, ok = c.run("apply", "-auto-approve")
 	if ok {
 		t.Fatalf("the apply over the killed run's cluster passed:\n%s", out)
 	}
 	mustSay(t, "the apply", out, "already exists", "A killed process or lost CI runner may have stopped an apply before it saved state.",
-		"terraform import <address> "+accRegion+"/"+accProject+"/"+name)
+		"take it over with this line in the resource", adoptLine(uid))
+	requireNoManagedState(t, c)
 
-	importID := regexp.MustCompile(`terraform import <address> (\S+)`).FindStringSubmatch(
-		strings.Join(strings.Fields(strings.ReplaceAll(out, "│", " ")), " "))
-	if importID == nil {
-		t.Fatalf("no import command in:\n%s", out)
+	c.step("import the cluster", 0, "", "import", clusterType+".test", accRegion+"/"+accProject+"/"+name)
+	if held := c.heldUID(clusterType + ".test"); held != uid {
+		t.Errorf("the import recorded uid %q, want %q", held, uid)
 	}
-	if out, ok := c.run("import", clusterType+".test", importID[1]); !ok {
-		t.Fatalf("the import the error gives failed:\n%s", out)
+	c.must("state", "rm", clusterType+".test")
+	c.write(strings.Replace(config, "  timeouts {", "  "+adoptLine(uid)+"\n  timeouts {", 1))
+	c.step("follow the advice", 0, "1 added, 0 changed, 0 destroyed", "apply", "-auto-approve")
+	if held := c.heldUID(clusterType + ".test"); held != uid {
+		t.Errorf("the takeover recorded uid %q, want %q", held, uid)
 	}
+	c.step("plan after the takeover", 0, "No changes.", "plan", "-detailed-exitcode")
+	oneCreate()
 	if out, ok := c.run("destroy", "-auto-approve"); !ok {
-		t.Fatalf("the destroy after the import failed:\n%s", out)
+		t.Fatalf("the destroy after the takeover failed:\n%s", out)
 	}
 	status, _, err := readFake(clusterAPIPath(name))
 	if err != nil {
@@ -213,11 +223,10 @@ func TestAccLifecycle_KilledCreateWithoutTokenCanBeImported(t *testing.T) {
 	}
 }
 
-// A cluster made outside Terraform, imported, then tainted by hand: the
-// destroy's refresh plan plans its replacement and is refused, since it
-// carries no create token. The refusal says to untaint first, and doing that
-// lets the destroy remove it.
-func TestAccLifecycle_TaintedImportIsDestroyedTheWayItsRefusalSays(t *testing.T) {
+// A cluster made outside Terraform, imported, then tainted by hand. It carries
+// no create token, but its row has its UID, so a destroy removes it, and only
+// it: another cluster under the name stays, and only the row goes.
+func TestAccLifecycle_TaintedImportIsDestroyedByItsUID(t *testing.T) {
 	fakeOnly(t, "it makes a cluster out of band at a version only the fake seeds")
 	t.Parallel()
 	if runtime.GOOS == "windows" {
@@ -225,36 +234,33 @@ func TestAccLifecycle_TaintedImportIsDestroyedTheWayItsRefusalSays(t *testing.T)
 	}
 	const name = "acc-tainted-import"
 	c := newCLIRun(t)
-	if err := postFake("/v1/regions/"+accRegion+"/projects/"+accProject+"/compute/clusters", fmt.Sprintf(
-		`{"id":%q,"clusterType":%q,"displayName":"made elsewhere"}`, name, clusterTypeV2)); err != nil {
-		t.Fatal(err)
-	}
+	object, addr := clusterAPIPath(name), clusterType+".test"
 	t.Cleanup(func() { removeFromFake(t, name) })
 	c.write(taintedObject(clusterType, name, "made elsewhere"))
-	addr := clusterType + ".test"
-	if out, ok := c.run("import", addr, name); !ok {
-		t.Fatalf("import failed:\n%s", out)
-	}
-	if out, ok := c.run("taint", addr); !ok {
-		t.Fatalf("taint failed:\n%s", out)
+	importTainted := func() {
+		t.Helper()
+		if err := postFake(projectAPIPath("/compute/clusters"), fmt.Sprintf(
+			`{"id":%q,"clusterType":%q,"displayName":"made elsewhere"}`, name, clusterTypeV2)); err != nil {
+			t.Fatal(err)
+		}
+		awaitFakeState(t, object, "active")
+		c.must("import", addr, name)
+		c.must("taint", addr)
 	}
 
-	out, ok := c.run("destroy", "-auto-approve")
-	if ok {
-		t.Fatalf("the destroy of a tainted cluster without a token passed:\n%s", out)
+	importTainted()
+	out, code := c.runCode("plan")
+	if code != 0 {
+		t.Fatalf("the plan of a tainted cluster without a token exited %d:\n%s", code, out)
 	}
-	mustSay(t, "the refused destroy", out, "carries no create token", "so it's refused too",
-		"terraform untaint <address> terraform destroy")
+	mustSay(t, "the plan", out, taintedReplaced(t), "1 to add, 0 to change, 1 to destroy",
+		"already exists",
+		"carries no create token", "To keep a tainted row, verify its UID and run `terraform untaint <address>` before applying again.")
+	c.leavesRemade(clusterType, object, nil)
 
-	if out, ok := c.run("untaint", addr); !ok {
-		t.Fatalf("untaint failed:\n%s", out)
-	}
-	if out, ok := c.run("destroy", "-auto-approve"); !ok {
-		t.Fatalf("the destroy the refusal advises failed:\n%s", out)
-	}
-	if listed, ok := c.run("state", "list"); !ok || strings.TrimSpace(listed) != "" {
-		t.Errorf("state isn't empty after the destroy:\n%s", listed)
-	}
+	importTainted()
+	c.deletesOnce(object)
+	requireNoManagedState(t, c)
 }
 
 // cancelAndRemoveFromFake cancels the create of a cluster a failed test left

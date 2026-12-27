@@ -38,16 +38,6 @@ func (d *clusterDelete) observe(_ context.Context, a clusterAnswer) (clusterNow,
 		d.gone = true
 		return clusterNow{}, nil
 	}
-	if a.accepted() {
-		changed, err := receiptSuperseded(d.digest, receiptDigest(ownershipReceipt(&a.cluster.Tags)))
-		if errors.Is(err, errMissingCreateReceipt) {
-			err = (&objectPin{target: d.h.target, id: d.h.id, canAdoptOnly: true}).missingReceipt()
-		}
-		if changed || err != nil {
-			d.superseded = changed
-			return clusterNow{}, err
-		}
-	}
 	now := a.snapshot()
 	if d.mark.failed() && (a.kind != clusterSame || !d.mark.matchesOperation(now)) {
 		return clusterNow{}, errors.New("the cluster changed since the plan. Plan again before deleting it")
@@ -66,16 +56,12 @@ func (d *clusterDelete) reportAnother() {
 	if d.another != "" {
 		addAnotherObjectAtDestroy(d.diags, nameCluster, d.h.id, d.h.uid, d.another)
 	}
-	if d.superseded {
-		d.diags.AddWarning("The replacement adopted the same cluster",
-			fmt.Sprintf("Another address now holds %q with a different create receipt. The provider dropped this copy from state and sent no delete. Use a new cluster ID for create-before-destroy.", d.h.id))
-	}
 }
 
 func (d *clusterDelete) preread(ctx context.Context) deleteNext {
 	now, err := d.read(ctx)
 	switch {
-	case err != nil && (d.h.uid != "" || errors.Is(err, errMissingCreateReceipt)):
+	case err != nil && d.h.uid != "":
 		addWaitError(d.diags, "Could not read the cluster before deleting it", err)
 		return deleteNextStop
 	case err != nil:
@@ -92,7 +78,7 @@ func (d *clusterDelete) preread(ctx context.Context) deleteNext {
 
 func (d *clusterDelete) ask(ctx context.Context) bool {
 	for d.asked < maxDeleteAsks {
-		if d.another != "" || d.gone || d.superseded {
+		if d.another != "" || d.gone {
 			return false
 		}
 		if next := d.send(ctx); next != deleteNextAsk {
@@ -117,15 +103,6 @@ func (d *clusterDelete) send(ctx context.Context) deleteNext {
 		return deleteNextWait
 	}
 	if errors.Is(sendErr, errDeleteTargetGone) {
-		return deleteNextStop
-	}
-	if d.superseded {
-		return deleteNextStop
-	}
-	if errors.Is(sendErr, errHandoffWait) {
-		reportDeleteOutcome(ctx, d.diags, nameCluster, sendErr, func() {
-			addAdvisedError(d.diags, summaryClusterNotDeleted, "The cluster stays in state. "+deleteCommandAdvice, sendErr)
-		})
 		return deleteNextStop
 	}
 	resp, raw, err := sdkHTTPResult(answer, sendErr)

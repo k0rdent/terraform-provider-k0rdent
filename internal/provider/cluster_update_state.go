@@ -32,7 +32,7 @@ type clusterUpdate struct {
 	unconfirmed, retag       bool
 	mixed                    bool // The original plan includes an edit in addition to the wait.
 	token, remoteToken       string
-	claimToken, claimReceipt string
+	claimToken               string
 
 	metadataChanged, queued, leftFailed bool
 	metadataOnly                        bool
@@ -58,12 +58,13 @@ type clusterUpdate struct {
 
 type clusterMetadataPatchKey struct{}
 type clusterPoolMetadataPatchKey struct{}
-type clusterScaleBaseKey struct{}
+type clusterTokenPatchKey struct{}
 
 // ownershipSettled reports an update that neither confirms nor claims the
-// cluster, and doesn't rewrite its ownership tags or receipt.
+// cluster. A new create token doesn't count, because it goes out after every
+// other change.
 func (u *clusterUpdate) ownershipSettled() bool {
-	return !u.unconfirmed && !u.retag && u.claim == nil && u.claimReceipt == ""
+	return !u.unconfirmed && u.claim == nil
 }
 
 // recoveryWrites reports whether resuming the create also sends an edit or a retag.
@@ -73,6 +74,24 @@ func (u *clusterUpdate) recoveryWrites() bool {
 
 func (u *clusterUpdate) resumesCreate() bool {
 	return u.unconfirmed || u.state.State.ValueString() == creatingState || u.record.pending() && u.state.State.ValueString() == failedState
+}
+
+// settleRetag drops the token write when the cluster already holds the token,
+// as after an apply that was killed once it had written it. The token is
+// recorded at once, so a check that refuses the update later still leaves a
+// state that the next plan can refresh.
+func (u *clusterUpdate) settleRetag(live string) {
+	if !u.retag || live != u.token {
+		return
+	}
+	u.retag = false
+	u.recordToken()
+}
+
+// recordToken remembers which token the cluster holds, so the next plan
+// doesn't write it again.
+func (u *clusterUpdate) recordToken() {
+	u.record.observeTag(u.h.uid, u.token)
 }
 
 func (u *clusterUpdate) confirm(ctx context.Context) bool {
@@ -120,7 +139,7 @@ func (u *clusterUpdate) withResendCheck(ctx context.Context) context.Context {
 		if a.kind == clusterAnother || a.kind == clusterNoUID {
 			return clusterNow{}, a.identityError(ctx, "read before a resend")
 		}
-		if u.claimToken != "" && a.kind == clusterSame && !a.matchesClaim(u.h, u.claimToken) {
+		if u.claim != nil && a.kind == clusterSame && !a.matchesClaim(u.h, u.claimToken) {
 			return clusterNow{}, errors.New("the cluster no longer matches the claimed ID and create token")
 		}
 		return a.snapshot(), nil
@@ -134,12 +153,14 @@ func (u *clusterUpdate) readConfirmed(ctx context.Context, initial bool) bool {
 
 func (u *clusterUpdate) acceptConfirmation(ctx context.Context, answer clusterAnswer, initial bool) bool {
 	resp := u.resp
-	if u.claimToken != "" && !confirmClusterClaim(ctx, u.h, answer, u.claimToken, &resp.Diagnostics) {
+	if u.claim != nil && !confirmClusterClaim(ctx, u.h, answer, u.claimToken, &resp.Diagnostics) {
 		return false
 	}
 	// A later VPC lookup can fail even when the cluster already confirmed success.
 	u.observeRecoveryAnswer(answer)
 	if initial && answer.kind == clusterSame {
+		// An earlier run can have written the token without recording it.
+		u.settleRetag(createTokenOf(&answer.cluster.Tags))
 		if err := u.versionBase().check(ctx, *answer.cluster); err != nil {
 			addStaleClusterBinding(&resp.Diagnostics, err)
 			return false
@@ -299,10 +320,10 @@ func (u *clusterUpdate) afterWrites(read stateRead[cluster.Observation]) stateRe
 }
 
 func (u *clusterUpdate) updateReader(phase string) stateRead[cluster.Observation] {
-	if u.claimToken == "" {
+	if u.claim == nil {
 		return u.h.reader(phase)
 	}
-	watch := clusterCreateObservation{uid: u.h.uid, token: u.claimToken, durableToken: true, createdHere: true, receipt: u.claimReceipt}
+	watch := clusterCreateObservation{uid: u.h.uid, token: u.claimToken, durableToken: true}
 	return watch.read(u.h)
 }
 

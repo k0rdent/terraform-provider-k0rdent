@@ -241,7 +241,7 @@ output:
   planned_change k0rdent_kubernetes_cluster.test update
   Plan: 0 to add, 1 to change, 0 to destroy.
   warning [k0rdent_kubernetes_cluster.test] The cluster's create token tag will be written
-    | `create_token` is set, and the cluster's `terraform-provider-k0rdent/create-token` tag holds another token, as a cluster made before the token was configured does. Applying writes the configured token to that tag on the cluster with the UID state holds, so an adopt-only recovery with this token finds it. The tags are sent with it, so `tags_all` shows as known after apply.
+    | `create_token` is set, and the cluster's `terraform-provider-k0rdent/create-token` tag holds another token, as a cluster made before the token was configured does. Applying writes the configured token to that tag on the cluster with the UID state holds, after every other change, so an adopt-only recovery with this token finds it. The tags are sent with it, so `tags_all` shows as known after apply.
 plan:
   k0rdent_kubernetes_cluster.test [update]  replace=null
     unknown: create_token_digest node_count tags_all
@@ -303,17 +303,19 @@ requests:
   GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-legacy -> 200
   GET /v1/regions/us-texas-1/projects/demo/networking/vpcs?offset=0&limit=500&clusterId=<uid-2> -> 200
   GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-legacy -> 200
-  PATCH /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-legacy -> 200 {"displayName":"legacy","tags":{"owner":"team-a","terraform-provider-k0rdent/create-token":"trace-legacy-token-fixture"}}
+  PATCH /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-legacy -> 200 {"tags":{"owner":"team-a"}}
   GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-legacy -> 200
   GET /v1/regions/us-texas-1/projects/demo/networking/vpcs?offset=0&limit=500&clusterId=<uid-2> -> 200
   GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-legacy -> 200
   GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-legacy/runtime/events?limit=500 -> 200
   GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-legacy -> 200
   GET /v1/regions/us-texas-1/projects/demo/networking/vpcs?offset=0&limit=500&clusterId=<uid-2> -> 200
+  GET /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-legacy -> 200
+  PATCH /v1/regions/us-texas-1/projects/demo/compute/clusters/lc-legacy -> 200 {"tags":{"owner":"team-a","terraform-provider-k0rdent/create-token":"trace-legacy-token-fixture"}}
 output:
   planned_change k0rdent_kubernetes_cluster.test update
   warning [k0rdent_kubernetes_cluster.test] The cluster's create token tag will be written
-    | `create_token` is set, and the cluster's `terraform-provider-k0rdent/create-token` tag holds another token, as a cluster made before the token was configured does. Applying writes the configured token to that tag on the cluster with the UID state holds, so an adopt-only recovery with this token finds it. The tags are sent with it, so `tags_all` shows as known after apply.
+    | `create_token` is set, and the cluster's `terraform-provider-k0rdent/create-token` tag holds another token, as a cluster made before the token was configured does. Applying writes the configured token to that tag on the cluster with the UID state holds, after every other change, so an adopt-only recovery with this token finds it. The tags are sent with it, so `tags_all` shows as known after apply.
   Apply complete! Resources: 0 added, 1 changed, 0 destroyed.
 state:
   k0rdent_kubernetes_cluster.test status=""

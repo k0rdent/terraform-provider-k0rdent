@@ -82,7 +82,7 @@ func TestInstanceGroupCreateUsesRepresentablePoolSizes(t *testing.T) {
 		{"above maximum", math.MaxInt32 + 1, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			r, sent := groupSizeFixture(t)
+			r, sent := groupSizeFixture(t, false)
 			values := opsGroup("active")
 			poolType := tftypes.Object{AttributeTypes: map[string]tftypes.Type{"size": tftypes.Number}}
 			values["node_pool"] = tftypes.NewValue(tftypes.Map{ElementType: poolType}, map[string]tftypes.Value{
@@ -108,7 +108,7 @@ func TestInstanceGroupScaleUsesRepresentablePoolSizes(t *testing.T) {
 		{"above maximum", math.MaxInt32 + 1, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			r, sent := groupSizeFixture(t)
+			r, sent := groupSizeFixture(t, true)
 			pools := func(size int64) types.Map {
 				m, diags := types.MapValueFrom(t.Context(), instanceGroupPoolObjectType(),
 					map[string]instanceGroupPoolModel{"hosts": {Size: types.Int64Value(size)}})
@@ -125,11 +125,19 @@ func TestInstanceGroupScaleUsesRepresentablePoolSizes(t *testing.T) {
 	}
 }
 
-func groupSizeFixture(t *testing.T) (*instanceGroupResource, <-chan int64) {
+// groupSizeFixture answers for one group, which is there from the start when
+// held is set, and otherwise from its create on.
+func groupSizeFixture(t *testing.T, held bool) (*instanceGroupResource, <-chan int64) {
 	t.Helper()
 	sent := make(chan int64, 4)
 	size := int64(1)
+	created := false
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		if req.Method == http.MethodGet && !created && !held {
+			writeTestError(t, w, http.StatusNotFound, "group not found")
+			return
+		}
+		created = true
 		w.Header().Set("Content-Type", "application/json")
 		if req.Method == http.MethodPost {
 			var body struct {

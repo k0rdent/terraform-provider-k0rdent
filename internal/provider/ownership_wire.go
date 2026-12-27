@@ -14,10 +14,6 @@ type wireOwner struct {
 	Tags                                                                                   map[string]any
 }
 
-func (w wireOwner) proof() tagProof {
-	return proofFor(createTokenOfFreeform(&w.Tags), ownershipReceipt(&w.Tags))
-}
-
 func conflicts(actual, want string) bool { return actual != "" && want != "" && actual != want }
 
 // The resolved GET route also identifies the collection and any parent
@@ -75,12 +71,6 @@ func namesScope(parents []string, t clusterTarget) bool {
 		}
 	}
 	return false
-}
-
-type tagProof struct{ Token, Receipt string }
-
-func proofFor(token, receipt string) tagProof {
-	return tagProof{receiptDigest(token), receiptDigest(receipt)}
 }
 
 func createTokenTag() string {

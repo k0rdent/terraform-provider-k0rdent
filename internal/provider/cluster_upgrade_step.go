@@ -134,14 +134,13 @@ func (r *clusterResource) recordReached(ctx context.Context, recording clusterRe
 	return reached.State.ValueString() == string(k0rdent.ClusterStateFailed)
 }
 
-// Readbacks use the recorded binding, Kubernetes version and receipt digest.
+// Readbacks use the recorded binding and Kubernetes version.
 func recordedOver(ctx context.Context, plan clusterModel, st *tfsdk.State) clusterModel {
 	var recorded clusterModel
 	if st.Get(ctx, &recorded).HasError() {
 		return plan
 	}
 	plan.ClusterTypeResolved, plan.KubernetesVersion = recorded.ClusterTypeResolved, recorded.KubernetesVersion
-	plan.CreateReceiptDigest = recorded.CreateReceiptDigest
 	return plan
 }
 

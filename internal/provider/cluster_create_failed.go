@@ -37,9 +37,14 @@ type createVerdict struct {
 	rejected bool
 	// failedRead reports a wait or final read that ended in a read error, so
 	// nothing shows the cluster failed.
-	failedRead  bool
-	state       string
+	failedRead bool
+	state      string
+	// failure is what the platform says about a failed cluster.
+	failure string
+	// failedAt is set once the create provably failed, and cancelled if a
+	// cancel ended it.
 	failedAt    time.Time
+	cancelled   bool
 	diagnostics diag.Diagnostics
 }
 
@@ -220,7 +225,8 @@ func bindCreateRecord(record createRecord, now clusterNow) createRecord {
 func acceptCreateRecord(record createRecord, now clusterNow) createRecord {
 	record.UID = now.uid
 	if !record.failed() || record.Execution != now.execution {
-		record.Execution, record.CompletedAt = now.execution, time.Time{}
+		record.forget()
+		record.Execution = now.execution
 	}
 	return record
 }
@@ -237,7 +243,7 @@ func activateCreateRecord(record createRecord, now clusterNow) createRecord {
 }
 
 func completeCreateRecord(record createRecord, now clusterNow) createRecord {
-	record.CompletedAt = now.completed
+	record.end(now)
 	return record
 }
 
@@ -252,19 +258,6 @@ func createEvidenceFinding(record createRecord) createFinding {
 	default:
 		return createNoEvidence
 	}
-}
-
-// claimedCreateVerdict refuses a regular create (not adopt_only) that sent no
-// create of its own and found, by its durable create token, a cluster that has
-// already failed, unless the configuration keeps failed clusters.
-func claimedCreateVerdict(adopt, created, durableToken, keep bool, state string) (v createVerdict) {
-	regularTokenClaim := !adopt && !created && durableToken
-	if regularTokenClaim && !keep && state == failedState {
-		v.diagnostics.AddError("The cluster matching the create token is already failed",
-			"Nothing was recorded or deleted. Set `on_create_timeout = \"keep\"` to retain it on a normal apply. "+
-				"For teardown with `adopt_only = true`, also check for another owner. If none exists, use explicit import before destroying the cluster.")
-	}
-	return v
 }
 
 var failedCreateEvents = [createEventKindCount]bool{
@@ -331,10 +324,10 @@ func initialCreateVerdict(event stoppedCreateWait, advanced evidenceResult, keep
 }
 
 type createReadbackIntent struct {
-	verifiedSSH                     *[]k0rdent.SshUser
-	state                           string
-	keep, adopt, created, succeeded bool
-	durableToken                    bool
+	verifiedSSH              *[]k0rdent.SshUser
+	state                    string
+	keep, created, succeeded bool
+	durableToken             bool
 }
 
 func readbackVerdict(id string, received receivedReadback, diagnostics diag.Diagnostics) createVerdict {
@@ -361,7 +354,7 @@ func readbackVerdict(id string, received receivedReadback, diagnostics diag.Diag
 	switch {
 	case !event.now.found:
 		diagnostics.AddError("The new cluster could not be read back", fmt.Sprintf("`createCluster` reported %q as created but reading it answered 404.", id))
-	case intent.adopt || event.now.state == k0rdent.ClusterStateActive:
+	case event.now.state == k0rdent.ClusterStateActive:
 		return createVerdict{project: true, diagnostics: diagnostics}
 	default:
 		diagnostics.AddError(clusterCreateWaitSummary, fmt.Sprintf("The cluster readback reports %q.", event.now.state))
@@ -380,7 +373,7 @@ type receivedReadback struct {
 func (r receivedReadback) verdict() (createVerdict, bool) {
 	now := r.event.now
 	switch {
-	case r.intent.adopt || !now.found:
+	case !now.found:
 		return createVerdict{}, false
 	case now.state == k0rdent.ClusterStateDeleting || now.state == k0rdent.ClusterStateDeleted:
 		return tearingDownCluster(string(now.state)), true
@@ -448,28 +441,30 @@ func ownCreateFailure(record createRecord, latest clusterNow, sawActive bool) bo
 	if !record.pending() || sawActive {
 		return false
 	}
-	record.CompletedAt = latest.completed
+	record.end(latest)
 	return record.matches(latest)
 }
 
 const failedCreateSummary = "The platform failed the cluster create"
+
+// failedCreateReplaced is what follows a create that provably failed.
+const failedCreateReplaced = "State records the failure, and the next plan replaces the cluster while it's still `failed`. " +
+	"Nothing was changed or deleted. To keep the cluster as it is, set `on_failed = \"keep\"`."
+
 const createFailurePostcondition = " Use a `self.state == \"active\"` postcondition to fail the run when the cluster isn't ready."
 
 func failedCreateVerdict(event stoppedCreateWait, advanced evidenceResult, keep, created, proven bool) (v createVerdict) {
-	var failed failedClusterWait
-	_ = errors.As(event.err, &failed)
-	v.state = failedState
-	if !keep || advanced.record.UID == "" {
-		addAdvisedError(&v.diagnostics, clusterCreateWaitSummary, "Nothing was deleted. Terraform marks the cluster tainted. A replacement can destroy it. To keep the current row, run `terraform untaint <address>` before applying. To only remove it, run `terraform destroy`.", event.err)
+	v.state, v.failure = failedState, waitErrorDetail(event.err)
+	// A takeover keeps a failed cluster whatever `on_create_timeout` says, since
+	// this run didn't create it. The next plan decides whether to replace it.
+	if created && !keep || advanced.record.UID == "" {
+		addAdvisedError(&v.diagnostics, clusterCreateWaitSummary, "Nothing was deleted. Terraform marks the cluster tainted. A replacement can destroy it. To keep the cluster, set `on_failed = \"keep\"` and run `terraform untaint <address>` before applying. To only remove it, run `terraform destroy`.", event.err)
 		return v
 	}
-	next := "The next normal apply can wait again if the cluster remains failed and `on_failed` allows recovery. Automatic replacement requires proof of the original non-cancelled create failure, including the UID, execution ID and completion time."
-	switch {
-	case failed.reason == string(k0rdent.StateReasonCANCELLED):
-		next = "The next plan keeps it as cancelled."
-	case proven:
-		v.failedAt = advanced.record.CompletedAt
-		next = "The next normal plan can replace it only if the original non-cancelled execution, UID, completion time and `failed` state still match and `on_failed` allows replacement."
+	next := "The next normal apply can wait again if the cluster remains failed and `on_failed` allows recovery. Automatic replacement requires proof that the create failed, including the UID, execution ID and completion time."
+	if proven {
+		v.failedAt, v.cancelled = advanced.record.CompletedAt, advanced.record.Cancelled
+		next = "The next plan replaces the cluster while it's still `failed`, unless `on_failed` is `keep`."
 	}
 	summary := failedCreateSummary
 	if !created {
@@ -481,12 +476,21 @@ func failedCreateVerdict(event stoppedCreateWait, advanced evidenceResult, keep,
 	return v
 }
 
-func resumedFailureVerdict(event stoppedCreateWait, advanced evidenceResult, newlyProven bool, sent string, window time.Duration) (v createVerdict) {
+// resumedFailure is what the verdict on a resumed create needs besides the
+// evidence.
+type resumedFailure struct {
+	sent   string
+	window time.Duration
+	// kept is `on_failed = "keep"`, which records a failed cluster as it is.
+	kept bool
+}
+
+func resumedFailureVerdict(event stoppedCreateWait, advanced evidenceResult, newlyProven bool, how resumedFailure) (v createVerdict) {
 	var failed failedClusterWait
 	switch {
 	case advanced.finding == createIdentityUnconfirmed:
 		addAdvisedError(&v.diagnostics, "The cluster was deleted while its create was waited for",
-			sent+" Plan again with the same configuration: once the platform answers 404 for the cluster, the plan creates it again.", event.err)
+			how.sent+" Plan again with the same configuration: once the platform answers 404 for the cluster, the plan creates it again.", event.err)
 	case advanced.finding == createProvenFailed && !newlyProven:
 	case advanced.finding == createFailureWindowOpen:
 		_ = errors.As(event.err, &failed)
@@ -496,12 +500,16 @@ func resumedFailureVerdict(event stoppedCreateWait, advanced evidenceResult, new
 		}
 		v.diagnostics.AddError(failedCreateSummary, waitErrorDetail(failed)+"\n\n"+
 			fmt.Sprintf("The provider hasn't recorded a failed create: %s. The cluster must stay `failed` for %s after the operation completed. Nothing was deleted. "+
-				"Plan again with the same configuration. After that window, apply records the failure without waiting. A later plan replaces only while the original execution, UID, completion time, and `failed` state still match.", stopped, shortDuration(window)))
+				"Plan again with the same configuration. After that window, the plan replaces the cluster if it's still `failed`.", stopped, shortDuration(how.window)))
 	case advanced.finding == createProvenFailed:
 		_ = errors.As(event.err, &failed)
 		v.failedAt = advanced.record.CompletedAt
-		v.diagnostics.AddWarning(failedCreateSummary, waitErrorDetail(failed)+"\n\nState records the cluster untainted with its UID and failed create operation. "+
-			"Nothing was deleted. The next same-configuration plan replaces only while that create evidence still matches."+createFailurePostcondition)
+		if how.kept {
+			v.diagnostics.AddWarning(failedCreateSummary, waitErrorDetail(failed)+
+				"\n\n`on_failed` is `keep`, so state records the cluster as it is. Nothing was deleted."+createFailurePostcondition)
+			return v
+		}
+		v.diagnostics.AddError(failedCreateSummary, waitErrorDetail(failed)+"\n\n"+failedCreateReplaced)
 	}
 	return v
 }

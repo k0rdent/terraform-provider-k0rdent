@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"reflect"
 	"runtime"
 	"strings"
 	"testing"
@@ -133,9 +134,9 @@ func TestAccCluster_DestroyRunsPastATaintedCreateInEveryState(t *testing.T) {
 	}
 }
 
-// A cluster in someone else's hands, made with no create token, is still
-// refused at plan in every state, and so is the destroy that would replace
-// nothing: the configuration doesn't hold it, so nothing is destroyed.
+// A cluster in someone else's hands, made with no create token, is refused
+// before anything is sent. The plan warns, so the destroy that would destroy
+// nothing passes: the configuration doesn't hold the cluster.
 func TestAccCluster_PlanToCreateOverAClusterMadeElsewhereIsRefused(t *testing.T) {
 	fakeOnly(t, "it makes a cluster out of band at a version only the fake seeds")
 	t.Parallel()
@@ -145,6 +146,7 @@ func TestAccCluster_PlanToCreateOverAClusterMadeElsewhereIsRefused(t *testing.T)
 	const name = "acc-made-elsewhere"
 	c := newCLIRun(t)
 	path := "/v1/regions/" + accRegion + "/projects/" + accProject + "/compute/clusters"
+	creates := countCreates(t, c, path)
 	if err := postFake(path, fmt.Sprintf(`{"id":%q,"clusterType":%q,"displayName":%q}`,
 		name, clusterTypeV2, neverSettles)); err != nil {
 		t.Fatal(err)
@@ -159,15 +161,29 @@ func TestAccCluster_PlanToCreateOverAClusterMadeElsewhereIsRefused(t *testing.T)
 		}
 	})
 	c.write(taintedObject(clusterType, name, neverSettles))
-	out, ok := c.run("plan")
-	if ok {
-		t.Fatalf("the plan to create over a cluster made elsewhere passed:\n%s", out)
+	object := path + "/" + name
+	before, unchanged := platformRow(t, object), clusterWrites(t, object)
+	plan, code := c.runCode("plan", "-out=create.tfplan")
+	if code != 0 {
+		t.Fatalf("the plan to create over a cluster made elsewhere exited %d:\n%s", code, plan)
 	}
-	mustSay(t, "the refused plan", out, "is still being created", "carries no create token",
-		"terraform untaint <address>", "terraform import", "Nothing was sent: the plan was refused.")
+	mustSay(t, "the plan", plan, "1 to add, 0 to change, 0 to destroy", "Warning: The cluster",
+		"is still being created", "carries no create token", "terraform untaint <address>",
+		`If this state doesn't hold it, applying refuses the create with "already exists" and deletes nothing.`)
+	refused, code := c.runCode("apply", "create.tfplan")
+	if code != 1 {
+		t.Fatalf("the apply over a cluster made elsewhere exited %d:\n%s", code, refused)
+	}
+	mustSay(t, "the refused apply", refused, "already exists", "was stopped before sending it",
+		"it is not taken over", "take it over with this line in the resource", adoptLine(fakeUID(t, object)))
 	// No token doesn't mean no apply made it: an imported cluster has none.
-	if strings.Contains(out, "wasn't made by a") {
-		t.Errorf("the refusal claims no Terraform apply made it:\n%s", out)
+	mustNotSay(t, "the plan and the refusal", plan+refused, "wasn't made by a")
+	requireNoManagedState(t, c)
+	c.step("destroy nothing", 0, "0 destroyed", "destroy", "-auto-approve")
+	creates(0)
+	unchanged("the plan, the apply and the destroy")
+	if after := platformRow(t, object); !reflect.DeepEqual(after, before) {
+		t.Errorf("another configuration's cluster changed from %v to %v", before, after)
 	}
 }
 

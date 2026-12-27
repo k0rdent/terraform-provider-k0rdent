@@ -13,8 +13,8 @@ func TestOwnershipText(t *testing.T) {
 	t.Run("N", func(t *testing.T) {
 		var schema resource.SchemaResponse
 		(&clusterResource{}).Schema(t.Context(), resource.SchemaRequest{}, &schema)
-		requireOwnershipWords(t, schema.Schema.MarkdownDescription, "A refresh reporting", "accepted delete", "busy wait", "explicit import")
-		requireOwnershipWords(t, onCreateTimeoutSchemaAttribute().MarkdownDescription, "with or without a durable token", "execution proof", "before transfer")
+		requireOwnershipWords(t, schema.Schema.MarkdownDescription, "A refresh reporting", "accepted delete", "busy wait", "Check for another owner first")
+		requireOwnershipWords(t, onCreateTimeoutSchemaAttribute().MarkdownDescription, "with or without a durable token", "execution proof", "saves no row")
 	})
 	t.Run("O", func(t *testing.T) {
 		var d diag.Diagnostics
@@ -23,8 +23,8 @@ func TestOwnershipText(t *testing.T) {
 	})
 	t.Run("P", func(t *testing.T) {
 		var d diag.Diagnostics
-		e.refuse(&d)
-		refusePlatformOwnedCreate(&d, ownedKind{kind: nameNetwork}, "n", ownedCreate{})
+		e.warnUnownedReplacement(&d)
+		foundObject{kind: nameNetwork, key: createKey{id: "n"}, live: createLookup{found: true, owner: "c1"}}.warn(&d)
 		for _, item := range d {
 			if strings.Contains(item.Detail(), "destroy -refresh=false") {
 				t.Error(item.Detail())

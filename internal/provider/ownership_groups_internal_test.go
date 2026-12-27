@@ -2,6 +2,7 @@ package provider
 
 import (
 	"maps"
+	"net/http"
 	"slices"
 	"strings"
 	"testing"
@@ -92,6 +93,169 @@ func (w *ownedWorld) tearsDown() {
 	}
 	if uid := w.liveUID(); uid != "" {
 		w.t.Fatalf("the teardown left %s behind", uid)
+	}
+}
+
+// A replacement was stopped after the platform took the new cluster and before
+// Terraform saved it, so state still holds the old one.
+func TestOwnershipGroup_StoppedReplacement(t *testing.T) {
+	t.Parallel()
+	for _, row := range []ownership.Row{ownership.UnfinishedRow, ownership.TaintedRow} {
+		t.Run("retry over an "+string(row), func(t *testing.T) {
+			t.Parallel()
+			w := start(t, ownership.Cluster, row, ownership.Another, ownership.TokenProof)
+			uid := w.uid
+			w.applies()
+			w.keeps(uid)
+			w.settled()
+		})
+		t.Run("teardown over an "+string(row), func(t *testing.T) {
+			t.Parallel()
+			start(t, ownership.Cluster, row, ownership.Another, ownership.TokenProof).tearsDown()
+		})
+	}
+}
+
+func TestOwnershipGroup_FailedCluster(t *testing.T) {
+	t.Parallel()
+	for _, row := range []ownership.Row{ownership.UnfinishedRow, ownership.NoRow} {
+		t.Run("retry over "+string(row), func(t *testing.T) {
+			t.Parallel()
+			w := start(t, ownership.Cluster, row, ownership.FailedCreate, ownership.TokenProof)
+			uid := w.uid
+			if row == ownership.NoRow {
+				// This apply fails and records the cluster, which the next one replaces.
+				if done := w.apply(); !done.failed() {
+					t.Fatal("an apply over a failed cluster succeeded")
+				}
+				w.keeps(uid)
+			}
+			w.applies()
+			if w.liveUID() == uid {
+				t.Fatal("the failed cluster is still there")
+			}
+			w.settled()
+		})
+	}
+	t.Run("kept", func(t *testing.T) {
+		t.Parallel()
+		w := start(t, ownership.Cluster, ownership.UnfinishedRow, ownership.FailedCreate, ownership.TokenProof)
+		uid := w.uid
+		w.set(map[string]any{onFailedAttribute: failedKept})
+		w.applies()
+		w.keeps(uid)
+	})
+	for _, row := range []ownership.Row{ownership.UnfinishedRow, ownership.NoRow} {
+		t.Run("teardown over "+string(row), func(t *testing.T) {
+			t.Parallel()
+			start(t, ownership.Cluster, row, ownership.FailedCreate, ownership.TokenProof).tearsDown()
+		})
+	}
+}
+
+// State was lost before a change was finished, so the cluster has the old
+// value and the configuration the new one.
+func TestOwnershipGroup_LostStateWithAnOpenChange(t *testing.T) {
+	t.Parallel()
+	pool := func(set map[string]any) map[string]any {
+		return map[string]any{"node_pool": map[string]any{"gpu-workers": set}}
+	}
+	for name, change := range map[string]map[string]any{
+		"size":    pool(map[string]any{"node_count": 2}),
+		"labels":  pool(map[string]any{"node_count": 1, "labels": map[string]any{"team": "blue"}}),
+		"version": {"cluster_type": ownedRegionPath + "/compute/cluster-types/gpu-training/versions/33333333-3333-3333-3333-333333333333"},
+		"tags":    {"tags": map[string]any{"team": "blue"}},
+		"groups":  {"security_groups": []any{"guard"}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			w := start(t, ownership.Cluster, ownership.NoRow, ownership.Absent, ownership.TokenProof)
+			w.p.must(http.MethodPost, w.scope()+"/networking/security-groups", map[string]any{
+				"id": "guard", "rules": map[string]any{"ingress": []any{}, "egress": []any{}},
+			})
+			w.p.await(w.scope()+"/networking/security-groups/guard", settledState)
+			w.set(pool(map[string]any{"node_count": 1}))
+			w.set(map[string]any{"cluster_type": ownedRegionPath + "/compute/cluster-types/gpu-training/versions/22222222-2222-2222-2222-222222222222"})
+			w.applies()
+			uid := w.liveUID()
+			w.row = nil
+			w.set(change)
+			w.p.forget()
+			w.applies()
+			w.keeps(uid)
+			if w.sent() == "" {
+				t.Fatal("the takeover didn't send the change")
+			}
+			w.settled()
+		})
+	}
+}
+
+// The configuration has a new token that never reached the platform.
+func TestOwnershipGroup_UnsentToken(t *testing.T) {
+	t.Parallel()
+	t.Run("the row has the cluster", func(t *testing.T) {
+		t.Parallel()
+		start(t, ownership.Cluster, ownership.ReadyRow, ownership.Ready, ownership.OtherToken).tearsDown()
+	})
+	t.Run("the state is lost", func(t *testing.T) {
+		t.Parallel()
+		w := start(t, ownership.Cluster, ownership.NoRow, ownership.Ready, ownership.OtherToken)
+		uid := w.uid
+		done := w.apply()
+		if len(done.planErrs) > 0 || done.row != nil {
+			t.Errorf("want a refusal of the apply and no row, got %q and %+v", done.planErrs, done.row)
+		}
+		containsAll(t, "the refusal", strings.Join(done.applyErrs, "\n"), "Set `create_token` back")
+		if got := w.sent(); got != "" {
+			t.Errorf("sent %q for a cluster with another token", got)
+		}
+		w.keeps(uid)
+		w.set(map[string]any{createTokenAttribute: foreignToken})
+		w.tearsDown()
+	})
+}
+
+// A binding follows the VPC its configuration names, also when that is another
+// VPC than before. It never does so without a word.
+func TestOwnershipGroup_BindingOnAnotherVPC(t *testing.T) {
+	t.Parallel()
+	t.Run("before the plan", func(t *testing.T) {
+		t.Parallel()
+		w := start(t, ownership.VPCSecurityGroups, ownership.ReadyRow, ownership.Another, ownership.NoProof)
+		before := w.boundTo(w.row)
+		done := w.apply()
+		if done.failed() {
+			t.Fatalf("apply failed: %q %q", done.planErrs, done.applyErrs)
+		}
+		containsAll(t, "the plan", strings.Join(done.planWarns, "\n"), before, w.uid, othersGroup)
+		w.settled()
+	})
+	for _, row := range []ownership.Row{ownership.NoRow, ownership.ReadyRow} {
+		t.Run("after the plan with "+string(row), func(t *testing.T) {
+			t.Parallel()
+			w := start(t, ownership.VPCSecurityGroups, row, ownership.Ready, ownership.NoProof)
+			w.set(map[string]any{nameSecurityGroups: []any{"guard", othersGroup}})
+			w.between = func() { w.replaceVPC(); w.p.forget() }
+			done := w.apply()
+			w.between = nil
+			if len(done.planErrs) > 0 || len(done.applyErrs) == 0 {
+				t.Errorf("want an error of the apply, got %q %q", done.planErrs, done.applyErrs)
+			}
+			if got := w.sent(); got != "" {
+				t.Errorf("sent %q to a VPC that no plan showed", got)
+			}
+		})
+	}
+}
+
+func TestOwnershipGroup_TeardownAfterALostState(t *testing.T) {
+	t.Parallel()
+	for _, live := range []ownership.Live{ownership.Creating, ownership.Ready, ownership.Deleting, ownership.Absent} {
+		t.Run(string(live), func(t *testing.T) {
+			t.Parallel()
+			start(t, ownership.Cluster, ownership.NoRow, live, ownership.TokenProof).tearsDown()
+		})
 	}
 }
 

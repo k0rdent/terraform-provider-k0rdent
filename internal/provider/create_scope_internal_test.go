@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -16,12 +17,28 @@ import (
 	"github.com/hashicorp/terraform-plugin-go/tftypes"
 )
 
-// failingCreate answers the create with body and every read with a failed state.
+// absentUntilCreated answers 404 to every read until a create was sent, as the
+// platform does for a free name.
+func absentUntilCreated(t *testing.T, next http.Handler) http.Handler {
+	var created atomic.Bool
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet && !created.Load() {
+			writeTestError(t, w, http.StatusNotFound, "not created yet")
+			return
+		}
+		if r.Method == http.MethodPost {
+			created.Store(true)
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+// failingCreate answers the create with body and every read after it with a failed state.
 func failingCreate(t *testing.T, body map[string]any) *httptest.Server {
 	if body["uid"] == nil {
 		body["uid"] = "00000000-0000-4000-8000-00000000000c"
 	}
-	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	return httptest.NewServer(absentUntilCreated(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		if r.Method == http.MethodPost {
 			body["tags"] = postedTags(t, r)
@@ -30,7 +47,7 @@ func failingCreate(t *testing.T, body map[string]any) *httptest.Server {
 		if err := json.NewEncoder(w).Encode(body); err != nil {
 			t.Errorf("write: %v", err)
 		}
-	}))
+	})))
 }
 
 // A create whose wait fails leaves a tainted row. Its scope has to be in that

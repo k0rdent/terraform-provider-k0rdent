@@ -9,38 +9,22 @@ import (
 	"net/http"
 	"strings"
 	"sync/atomic"
-
-	"github.com/hashicorp/terraform-plugin-framework/diag"
 )
 
-var tagsKey = privateKey[tagProof]{"ownership_digests", "the create token and receipt digests"}
-
-// nextTokenKey holds the digest of a create token from before the write that
-// puts it on the cluster until a read shows it there. An update that stops in
-// between, or loses the answer, would otherwise refuse its own token.
-var nextTokenKey = privateKey[string]{"next_token_digest", "the create token being written"}
 var importingKey = privateKey[bool]{"importing", "the explicit import request"}
 
-func pinCreate(ctx context.Context, p privateWriter, uid, token, receipt string, ds *diag.Diagnostics) {
-	ds.Append(recordUID(ctx, p, uid)...)
-	ds.Append(tagsKey.set(ctx, p, proofFor(token, receipt))...)
-}
-
+// objectPin is the one object a row belongs to. Every read and write of the
+// row checks the ID, UID and scope. The create token only matters until the
+// row has a UID, so nothing here compares it.
 type objectPin struct {
 	target      clusterTarget
 	id, uid     string
 	importID    string
-	proof       tagProof
-	learnToken  bool
-	nextToken   string // The digest of a token this state may have written.
 	updating    bool
 	keptFailure bool
-	// canAdoptOnly is set for a cluster, whose adopt_only also refuses an
-	// object with another token, even after an import.
-	canAdoptOnly bool
 	// refusals counts the answers for this object that checkWire refused:
-	// another identity, scope or receipt. A create's final read that one
-	// refused received another object, which an interrupt mustn't hide.
+	// another identity or scope. A create's final read that one refused
+	// received another object, which an interrupt mustn't hide.
 	refusals atomic.Int32
 	// lost is set once a refused answer showed the object replaced, failed or
 	// going away, so nothing is left to keep.
@@ -48,111 +32,7 @@ type objectPin struct {
 }
 
 func heldPin(ctx context.Context, p privateState, t clusterTarget, id, uid string) *objectPin {
-	if held := heldUID(ctx, p); held != "" {
-		uid = held
-	}
-	proof, ok := tagsKey.get(ctx, p)
-	if !ok {
-		receipt, _ := ownershipReceiptKey.get(ctx, p)
-		proof.Receipt = receiptDigest(receipt)
-	}
-	return &objectPin{target: t, id: id, uid: uid, proof: proof, learnToken: !ok}
-}
-
-// scopedPin falls back to the row's own receipt digest, for a delete planned
-// with no private data.
-func scopedPin(ctx context.Context, p privateState, t clusterTarget, s scopedFields) *objectPin {
-	pin := heldPin(ctx, p, t, s.id, s.uid)
-	pin.proof.Receipt = cmp.Or(pin.proof.Receipt, s.receiptDigest)
-	pin.recallToken(s.tokenDigest)
-	return pin
-}
-
-// recallToken takes the token digest from the row when private data has none.
-func (p *objectPin) recallToken(digest string) {
-	if !p.learnToken || digest == "" {
-		return
-	}
-	p.learnToken = false
-	if digest != tokenDigest("") {
-		p.proof.Token = digest
-	}
-}
-
-// Earlier releases stored only the UID. Bind the first token (including
-// absence) for subsequent reads and retries. A new receipt still means a
-// transfer, even for an owner that never had a receipt.
-func (p *objectPin) matchTags(got tagProof) error {
-	if got.Receipt != p.proof.Receipt {
-		return p.receiptFailure(got.Receipt)
-	}
-	if p.learnToken {
-		p.proof.Token = got.Token
-		p.learnToken = false
-	}
-	if p.nextToken != "" && got.Token == p.nextToken {
-		p.proof.Token = got.Token
-	}
-	if got.Token != p.proof.Token {
-		return fmt.Errorf("the create token changed. The object's %q tag no longer holds the value state recorded. "+
-			"Something outside this state may have replaced the object's tags. "+
-			"Retrying gives the same error until state records the new value. %s", createTokenTag(), p.recoverySteps())
-	}
-	return nil
-}
-
-func (p *objectPin) receiptFailure(got string) error {
-	if got == "" {
-		return p.missingReceipt()
-	}
-	return fmt.Errorf("the create receipt changed. The object's %q tag holds another value than state recorded. %s",
-		derivedOwnershipTag, p.recoverySteps())
-}
-
-func (p *objectPin) missingReceipt() error {
-	return fmt.Errorf("%w. The object's %q tag is gone. Something outside this state may have replaced the object's tags. "+
-		"Retrying gives the same error until the platform reports the original tag or state records the change. %s",
-		errMissingCreateReceipt, derivedOwnershipTag, p.recoverySteps())
-}
-
-// recoverySteps follows a statement of what changed. The provider can't see
-// whether the row is deposed, so the text covers both.
-func (p *objectPin) recoverySteps() string {
-	adoptOnly := ""
-	if p.canAdoptOnly {
-		adoptOnly = "If the configuration sets `adopt_only = true`, remove it before the import. "
-	}
-	return fmt.Sprintf("Another deployment may own the object now, so check before you import or delete it. "+
-		"If one does, leave the object alone and remove it from this state with `terraform state rm <address>`.\n\n"+
-		"If Terraform calls the object deposed, that command also removes the row of the object that replaced it. "+
-		"When nothing else uses the deposed object, delete it outside Terraform and apply again instead. "+
-		"When another deployment owns it, run the command, then import the replacement by its own ID.\n\n"+
-		"To keep managing an object that isn't deposed, import it again. %s%s", adoptOnly, reimportSteps(p.importTarget(), "id"))
-}
-
-// onlyLostTags reports whether the object merely lost ownership tags, its
-// create token among them. A claim needs the live token to match, so nothing
-// planned from what was read can take such an object over. With any token still
-// on it, a replacement could claim it back from another deployment.
-func (p *objectPin) onlyLostTags(got tagProof) bool {
-	return got.Token == "" && (got.Receipt == "" || got.Receipt == p.proof.Receipt)
-}
-
-func (p *objectPin) warnTagsChanged(ds *diag.Diagnostics, summary string, got tagProof) {
-	// A replacement is left out of the promise: the same create token can
-	// take the object back.
-	const refusal = "An update in place is refused until state records the new tags. " +
-		"Don't replace the object until you know who owns it, because a replacement can delete it or take it over. "
-	if p.onlyLostTags(got) {
-		ds.AddWarning(summary, fmt.Sprintf("%q has the UID state recorded, but its %q tag is gone. "+
-			"Something outside this state may have replaced the object's tags. "+
-			"The plan shows what the platform reports. %s%s", p.id, createTokenTag(), refusal, p.recoverySteps()))
-		return
-	}
-	ds.AddWarning(summary, fmt.Sprintf("The %q and %q tags on %q no longer hold what state recorded. "+
-		"State keeps its earlier values, so this plan doesn't show other changes made to the object. "+
-		"To see them, compare `terraform state show <address>` with the object on the platform. %s%s",
-		createTokenTag(), derivedOwnershipTag, p.id, refusal, p.recoverySteps()))
+	return &objectPin{target: t, id: id, uid: cmp.Or(heldUID(ctx, p), uid)}
 }
 
 // importTarget is the import ID, with a placeholder where the row has no ID.
@@ -161,40 +41,51 @@ func (p *objectPin) importTarget() string {
 	return strings.Replace(format, "<id>", cmp.Or(p.id, "<id>"), 1)
 }
 
-// claimable reports whether another address could have claimed the object. A
-// claim needs the object's create token, so one that never had a token has
-// only this owner, and its delete needs no shared store. State from earlier
-// releases doesn't say whether there was one, so it counts as claimable.
-func (p *objectPin) claimable() bool { return p.learnToken || p.proof != tagProof{} }
-
 func (p *objectPin) match(w wireOwner) error {
 	switch {
-	case p.id == "" || p.uid == "":
+	case p.id == "":
 		return errMissingProof
+	case p.uid == "":
+		return errMissingHeldUID(p.importTarget(), "id")
 	case w.ID != p.id:
 		return errors.New("the returned ID does not match the requested ID")
 	case w.UID != p.uid:
 		return p.uidFailure(w.UID)
 	}
-	if err := w.scope(p.target, p.id); err != nil {
-		return err
-	}
-	return p.matchTags(w.proof())
+	return w.scope(p.target, p.id)
 }
 
-type pinUIDError struct{ message string }
+// pinUIDError refuses an answer whose UID isn't the row's. found names the
+// object the answer showed instead, and is empty when it had no UID.
+type pinUIDError struct {
+	message string
+	found   anotherObject
+}
 
 func (e pinUIDError) Error() string { return e.message }
 
+// replacedObject is the other object a write's last check found under the ID.
+func replacedObject(err error, kind string) (anotherObject, bool) {
+	var refused pinUIDError
+	if !errors.As(err, &refused) || refused.found.now == "" {
+		return anotherObject{}, false
+	}
+	refused.found.kind = kind
+	return refused.found, true
+}
+
 func (p *objectPin) uidFailure(got string) error {
 	if got == "" {
-		return pinUIDError{fmt.Sprintf("The platform returned no uid for %q. The provider can't confirm it's the same object. Run `terraform apply -refresh-only`, then retry", p.id)}
+		return pinUIDError{message: fmt.Sprintf("The platform returned no uid for %q. The provider can't confirm it's the same object. Run `terraform apply -refresh-only`, then retry", p.id)}
 	}
 	reason := "The object changed identity"
 	if p.updating {
 		reason += " before the update"
 	}
-	return pinUIDError{fmt.Sprintf("%s. Reading %q found another object under that ID (UID %q, recorded UID %q). Run a fresh plan to reconcile state", reason, p.id, got, p.uid)}
+	return pinUIDError{
+		message: fmt.Sprintf("%s. Reading %q found another object under that ID (UID %q, recorded UID %q). Run a fresh plan to reconcile state", reason, p.id, got, p.uid),
+		found:   anotherObject{id: p.id, held: p.uid, now: got},
+	}
 }
 
 type pinKey struct{}
@@ -278,6 +169,9 @@ func (p *objectPin) checkLifecycle(ctx context.Context, w wireOwner, allow func(
 
 // Check the original JSON too. Some SDK projections omit scope fields.
 func checkWire(ctx context.Context, t clusterTarget, id string, raw []byte, response *http.Response) error {
+	if answer, ok := ctx.Value(legacyAnswerKey{}).(*legacyAnswer); ok {
+		answer.observe(id, raw)
+	}
 	p := watchedPin(ctx)
 	if p == nil || p.id != id {
 		return checkWireAgainst(nil, t, id, raw, response)

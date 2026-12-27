@@ -55,8 +55,9 @@ func (r *instanceGroupResource) createScoped(ctx context.Context, target cluster
 		return
 	}
 
-	// No tags, so no create token: a group found after a lost answer can't be shown to be this one.
+	// No tags, so no create token: only `adopt_uid` can show that an existing group is this one.
 	key, ok := checkedCreateKey(plan.ID, false, instanceGroupKind, &resp.Diagnostics)
+
 	if !ok {
 		return
 	}
@@ -82,6 +83,9 @@ func (r *instanceGroupResource) createScoped(ctx context.Context, target cluster
 
 	held := &heldAnswer[instancegroup.Group]{}
 	create := instanceGroupStates.newCreate(operationCreateInstanceGroup, key, scopedImportID(target))
+	create.waitDeleting = func(ctx context.Context, id string) error {
+		return instanceGroupStates.awaitNameFree(ctx, r.meta.Wait, r.reader(target, id))
+	}
 	create.send = func(ctx context.Context) createAnswer {
 		result, sendErr := managedWrite(ctx, func(ctx context.Context) (behavior.Result[instancegroup.Group], error) {
 			return r.meta.instanceGroupScope().Client.CreateInstanceGroup(ctx, target.region, target.project, body)
@@ -99,7 +103,7 @@ func (r *instanceGroupResource) createScoped(ctx context.Context, target cluster
 	}
 	create.lookup = func(ctx context.Context, id string) createLookup {
 		return held.lookup(ctx, r.reader(target, id), func(found *instancegroup.Group) createLookup {
-			// A generated ID is the group's only proof, so the body must name that ID.
+			// The body must name the ID that was asked for.
 			lookup := namedCreateLookup(found.Id, uidOf(found.Uid))
 			lookup.state = stateString(found.State)
 			return lookup
@@ -110,7 +114,7 @@ func (r *instanceGroupResource) createScoped(ctx context.Context, target cluster
 	create.retryOn = []string{conflictVersion}
 	create.retryWait = r.meta.Wait
 	var last *instancegroup.Group
-	_, ok = createFinish[instanceGroupModel]{
+	createFinish[instanceGroupModel]{
 		target:        target,
 		keepOnTimeout: keepsOnTimeout(plan.OnCreateTimeout),
 		reportWait: func(diags *diag.Diagnostics, summary string, err error) {
@@ -134,10 +138,7 @@ func (r *instanceGroupResource) createScoped(ctx context.Context, target cluster
 			m.SSHAccess = sshAccessWithoutUnknownCredentials(ctx, m.SSHAccess, &diags)
 			return m, diags
 		}),
-	}.run(ctx, create, createRecordingOf(req, resp))
-	if !ok {
-		resp.Diagnostics.Append(markUnprovenCreate(ctx, resp.State, resp.Private, create.importID)...)
-	}
+	}.run(ctx, create, createRecordingOf(r.meta, req, resp))
 	if !resp.State.Raw.IsNull() {
 		resp.Diagnostics.Append(saveFingerprints(ctx, resp.Private, fingerprintsOf(sentKeys(sshAccess)))...)
 	}
@@ -209,8 +210,7 @@ func (r *instanceGroupResource) ops() scopedOps[instanceGroupModel, instancegrou
 
 func (r *instanceGroupResource) opsWithReadMode(mode instanceGroupReadMode, held string) scopedOps[instanceGroupModel, instancegroup.Group] {
 	return scopedOps[instanceGroupModel, instancegroup.Group]{
-		stops: r.names().stops,
-		meta:  r.meta, states: instanceGroupStates, provisioning: "the instance group to finish provisioning",
+		meta: r.meta, states: instanceGroupStates, provisioning: "the instance group to finish provisioning", stops: r.names().stops,
 		reader: func(t clusterTarget, at instanceGroupModel) stateRead[instancegroup.Group] {
 			return r.reader(t, at.ID.ValueString())
 		},
@@ -231,26 +231,39 @@ func (r *instanceGroupResource) readAfterCreate(ctx context.Context, target clus
 	return r.group(target, deleteIdentity{id: id}).read(ctx, prior, groupCreateReadback)
 }
 
-func (r *instanceGroupResource) refuseExisting(ctx context.Context, plan tfsdk.Plan, config tfsdk.Config, diags *diag.Diagnostics) {
-	var missing, present bool
-	found, ok := readPlanned(ctx, r.meta, plan, instanceGroupKind, instanceGroupResourceSuffix, func(target clusterTarget, id string) (string, bool, error) {
-		got, resp, body, err := r.reader(target, id)(ctx)
-		missing = err == nil && isNotFound(resp, body)
-		if err != nil || got == nil {
-			return "", false, err
-		}
-		present = true
-		return stateString(got.State), true, nil
-	})
-	if ok {
-		found.warnReplacing(diags)
+func (r *instanceGroupResource) refuseExisting(ctx context.Context, plan tfsdk.Plan, config tfsdk.Config, diags *diag.Diagnostics) (seen seenCreate) {
+	target, id, ok := plannedTarget(ctx, r.meta, plan)
+	if !ok {
+		return seen
 	}
+	got, resp, body, err := r.reader(target, id)(ctx)
 	check := poolBoundsPlan{meta: r.meta, plan: plan, config: config, countAttr: "size"}
-	if missing {
+	switch {
+	case err == nil && isNotFound(resp, body):
 		check.checkCreatePoolCounts(ctx, "", diags)
-	} else if present {
-		check.warnExistingCreatePoolCounts(ctx, diags)
+		return seen
+	case err != nil || got == nil:
+		return seen
 	}
+	check.warnExistingCreatePoolCounts(ctx, diags)
+	if goingAway(stateString(got.State)) {
+		return seen
+	}
+	live := namedCreateLookup(got.Id, uidOf(got.Uid))
+	live.found, live.state, live.object = true, stateString(got.State), got
+	key, known := plannedKey(ctx, config, id, false, false, diags)
+	seen = seenCreate{key: key, undecided: !known, live: live, importID: scopedImportID(target)(id)}
+	if !known {
+		return seen
+	}
+	if key.proves(id, live) != "" {
+		foundObject{kind: instanceGroupKind, key: key, live: live, takes: "Apply adopts the instance group, " +
+			"scales its pools and updates its display name and description."}.warn(diags)
+		return seen
+	}
+	existing{kind: instanceGroupKind, resourceName: ResourceName(instanceGroupResourceSuffix), target: target, id: id,
+		state: live.state, key: key, live: live}.warnReplacing(diags)
+	return seen
 }
 
 func (r *instanceGroupResource) names() nameView {
@@ -273,7 +286,7 @@ func (r *instanceGroupResource) refusesTakeover(ctx context.Context, p *plannedC
 	settings := []fixedSetting{{path.Root(nameClusterType), clusterTypeRefEquivalent(want.ClusterType.ValueString(), got.ClusterType) != refMismatch}}
 	if users, known := p.sshUsers(ctx, want.SSHAccess); known {
 		keys := clusterResource{resourceConfig: r.resourceConfig}
-		same := keys.claimSSHMatches(ctx, derefOrNil(got.SshAccess), users)
+		same, _ := keys.claimSSHMatches(ctx, derefOrNil(got.SshAccess), users)
 		settings = append(settings, fixedSetting{path.Root(nameSSHAccess), same})
 	}
 	refuseDifferentSettings(&ds, instanceGroupKind, p.decided(ctx, settings...)...)

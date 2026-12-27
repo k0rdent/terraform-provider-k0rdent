@@ -536,7 +536,7 @@ func TestNetworkCreateRefusalSaysWhatToCheck(t *testing.T) {
 			name: "unavailable network create", status: http.StatusServiceUnavailable,
 			message:   "network service temporarily unavailable",
 			guide:     "Wait for the network service to recover, then check the network list for the configured region and project before applying again.",
-			safe:      "Import an existing network only if you can confirm it belongs to this configuration.",
+			safe:      "Take an existing network over with `adopt_uid` only if you can confirm it belongs to this configuration.",
 			forbidden: "Apply again later",
 		},
 	}
@@ -631,5 +631,16 @@ func TestUnauthorizedGuidanceUsesResponseEnvelope(t *testing.T) {
 				t.Errorf("401 guidance = %q, want %q for %s", advice, tc.want, tc.name)
 			}
 		})
+	}
+}
+
+// Another share type replaces the store and deletes its data, so a growth the
+// storage has no room for doesn't advise one.
+func TestAStoreThatCantGrowIsNotToldToChangeItsShareType(t *testing.T) {
+	resp, body := refusal(t, http.StatusConflict, "CONFLICT_BACKEND_CAPACITY_EXCEEDED", "no sellable capacity", true)
+	refused := k0rdent.NewAPIError(resp, body)
+	refused.Operation = operationUpdateFileStore
+	if got := guidanceFor(refused); strings.Contains(got, "share_type") || !strings.Contains(got, "Set a smaller `capacity_gib`") {
+		t.Errorf("the advice reads %q", got)
 	}
 }

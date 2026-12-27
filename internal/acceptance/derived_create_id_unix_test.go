@@ -27,23 +27,25 @@ var (
 type generatedCreateCase struct {
 	name, resource, collection, fields string
 	parent, parentID                   string
-	adoptsExisting, edit               bool
+	edit                               bool
 }
 
-func generatedCreateCases() []generatedCreateCase {
+func generatedCreateCases() []generatedCreateCase { return generatedCreateCasesUnder("acc-derived") }
+
+// generatedCreateCasesUnder starts the names of the parents with prefix.
+func generatedCreateCasesUnder(prefix string) []generatedCreateCase {
 	scope := generatedProjectPath + accProject
 	networks := scope + "/networking/networks"
-	const subnetNetwork = "acc-derived-subnet-network"
-	const peeringOwner = "acc-derived-peering-owner"
+	subnetNetwork, peeringOwner := prefix+"-subnet-network", prefix+"-peering-owner"
 	return []generatedCreateCase{
-		{name: "network", resource: networkType, collection: networks, fields: generatedNetworkFabric, adoptsExisting: true, edit: true},
+		{name: "network", resource: networkType, collection: networks, fields: generatedNetworkFabric, edit: true},
 		{name: "subnet", resource: subnetType, collection: networks + "/" + subnetNetwork + "/subnets",
 			parent: evpnConfig(subnetNetwork, subnetNetwork), parentID: networks + "/" + subnetNetwork,
 			fields: fmt.Sprintf(`  network = %s.test.id
   address_pool = %q
   prefix_length = 24
 `, networkType, "/v1/regions/"+accRegion+"/networking/address-pools/"+accAddressPool)},
-		{name: "security-group", resource: securityGroupType, collection: scope + "/networking/security-groups", adoptsExisting: true, edit: true,
+		{name: "security-group", resource: securityGroupType, collection: scope + "/networking/security-groups", edit: true,
 			fields: `  ingress {
     name = "allow-ssh"
     action = "permit"
@@ -90,20 +92,38 @@ func TestAccGeneratedCreate_ReusesTheFirstIDAfterRunnerLoss(t *testing.T) {
 	}
 }
 
+// applyGeneratedParent makes what the case's object needs, if it needs any.
+func applyGeneratedParent(t *testing.T, c *cliRun, tc generatedCreateCase) {
+	t.Helper()
+	if tc.parent == "" {
+		return
+	}
+	c.write(tc.parent)
+	c.must("apply", "-auto-approve")
+	t.Cleanup(func() {
+		if tc.resource == peeringType {
+			cancelAndRemoveFromFake(t, tc.parentID)
+		} else {
+			removeGeneratedCreateFixture(t, tc.parentID)
+		}
+	})
+}
+
+// requireNoGeneratedRow checks that an apply that didn't finish saved no row
+// for the case's object.
+func requireNoGeneratedRow(t *testing.T, c *cliRun, tc generatedCreateCase) {
+	t.Helper()
+	if tc.parent == "" {
+		requireNoManagedState(t, c)
+	} else if out := c.must("state", "list"); slices.Contains(strings.Fields(out), tc.resource+".test") {
+		t.Fatalf("the apply that didn't finish saved the child:\n%s", out)
+	}
+}
+
 func checkGeneratedCreateRetry(t *testing.T, tc generatedCreateCase) {
 	t.Helper()
 	c := newCLIRun(t)
-	if tc.parent != "" {
-		c.write(tc.parent)
-		c.must("apply", "-auto-approve")
-		t.Cleanup(func() {
-			if tc.resource == peeringType {
-				cancelAndRemoveFromFake(t, tc.parentID)
-			} else {
-				removeGeneratedCreateFixture(t, tc.parentID)
-			}
-		})
-	}
+	applyGeneratedParent(t, c, tc)
 	marker := "acc-derived-create-" + tc.name
 	c.addEnv("TF_VAR_create_token", marker)
 	recorder, admitted := recordGeneratedCreates(t, c, tc.collection)
@@ -112,37 +132,18 @@ func checkGeneratedCreateRetry(t *testing.T, tc generatedCreateCase) {
 	id := killGeneratedCreate(t, c, recorder, admitted, tc.collection)
 	t.Cleanup(func() { removeGeneratedCreateFixture(t, tc.collection+"/"+id) })
 	address := tc.resource + ".test"
-	if tc.parent == "" {
-		requireNoManagedState(t, c)
-	} else if out := c.must("state", "list"); slices.Contains(strings.Fields(out), address) {
-		t.Fatalf("the interrupted apply saved the child before recovery:\n%s", out)
-	}
+	requireNoGeneratedRow(t, c, tc)
 	requireGeneratedCreatePosts(t, recorder, tc.collection, http.StatusCreated)
 	assertGeneratedObjects(t, tc.collection, marker, []string{id})
 
 	display := marker
-	if tc.adoptsExisting && tc.edit {
+	if tc.edit {
 		display += "-edited"
 		c.write(tc.parent + generatedCreateConfig(tc.resource, display, tc.fields, true))
 	}
 	mustSay(t, "plan to recover the interrupted create", c.must("plan", "-no-color"),
 		"An object already exists at the derived ID", "interrupted create")
-	if tc.adoptsExisting {
-		c.must("apply", "-auto-approve")
-	} else {
-		out, code := c.runCode("apply", "-auto-approve", "-no-color")
-		if code != 1 {
-			t.Fatalf("the interrupted create retry exited %d, want import advice and no state:\n%s", code, out)
-		}
-		importID := tc.generatedImportID(id)
-		mustSay(t, "retry requiring import", out, "already exists", "terraform import <address> "+importID)
-		if tc.parent == "" {
-			requireNoManagedState(t, c)
-		} else if state := c.must("state", "list"); slices.Contains(strings.Fields(state), address) {
-			t.Fatalf("the refused retry saved the child:\n%s", state)
-		}
-		c.must("import", address, importID)
-	}
+	c.must("apply", "-auto-approve")
 	requireGeneratedCreatePosts(t, recorder, tc.collection, http.StatusCreated)
 	assertGeneratedObjects(t, tc.collection, marker, []string{id})
 	assertClaimedNetworkMetadata(t, tc.collection+"/"+id, "displayName", display)
@@ -150,18 +151,6 @@ func checkGeneratedCreateRetry(t *testing.T, tc generatedCreateCase) {
 	mustSay(t, "recovered state", out, `id = "`+id+`"`)
 	c.must("plan", "-detailed-exitcode")
 	c.must("destroy", "-auto-approve")
-}
-
-func (tc generatedCreateCase) generatedImportID(id string) string {
-	switch tc.resource {
-	case projectType:
-		return accOrg + "/" + id
-	case subnetType, peeringType:
-		path := strings.Split(tc.collection, "/")
-		return accRegion + "/" + accProject + "/" + path[len(path)-2] + "/" + id
-	default:
-		return accRegion + "/" + accProject + "/" + id
-	}
 }
 
 func TestAccGeneratedCreate_TheSameTokenCreatesAnObjectInEachProject(t *testing.T) {
@@ -207,7 +196,7 @@ func TestAccGeneratedCreate_RefusesAnObjectWhoseTagTokenDiffers(t *testing.T) {
 	if code != 1 {
 		t.Fatalf("retry with a different platform token exited %d, want 1:\n%s", code, out)
 	}
-	mustSay(t, "create with a different platform token", out, "terraform import <address> "+accRegion+"/"+accProject+"/"+id)
+	mustSay(t, "create with a different platform token", out, "already exists", "does not exactly match", setBackToken)
 	requireNoManagedState(t, c)
 	requireGeneratedCreatePosts(t, recorder, collection, http.StatusCreated)
 	assertGeneratedObjects(t, collection, marker, []string{id})
@@ -254,14 +243,22 @@ func TestAccGeneratedCreate_RefusesAnIdenticalWebhookBeforePOST(t *testing.T) {
 	}
 	t.Cleanup(func() { removeGeneratedCreateFixture(t, generatedWebhooks+"/"+existing.ID) })
 	recorder, _ := recordGeneratedCreates(t, c, generatedWebhooks)
-	c.write(webhookConfigFixedSecret(url, []string{ready, deleted}, name))
+	config := webhookConfigFixedSecret(url, []string{ready, deleted}, name)
+	c.write(config)
 	out, code := c.runCode("apply", "-auto-approve")
 	if code != 1 {
 		t.Fatalf("apply with an identical webhook exited %d, want 1:\n%s", code, out)
 	}
-	mustSay(t, "apply with an identical webhook", out, existing.ID, "If the matching subscription is outside Terraform state",
-		"terraform import <address> <subscription-id>", "change `url` or `event_types`")
+	mustSay(t, "apply with an identical webhook", out, "Error: A webhook subscription already has this URL and event types",
+		"No create request was sent", "If the matching subscription belongs to this configuration", adoptLine(existing.ID),
+		"make `url` distinct")
 	requireNoManagedState(t, c)
+	requireGeneratedCreatePosts(t, recorder, generatedWebhooks)
+
+	c.write(inLast(config, "  "+adoptLine(existing.ID)+"\n"))
+	c.must("apply", "-auto-approve")
+	mustSay(t, "state after the takeover", c.must("state", "show", "-no-color", webhookType+".test"), existing.ID)
+	c.step("plan after the takeover", 0, "No changes", "plan", "-detailed-exitcode")
 	requireGeneratedCreatePosts(t, recorder, generatedWebhooks)
 }
 
@@ -272,13 +269,18 @@ func TestAccGeneratedCreate_KeepsAnExistingRandomID(t *testing.T) {
 	c := newCLIRun(t)
 	collection := generatedProjectPath + accProject + "/networking/networks"
 	recorder, admitted := recordGeneratedCreates(t, c, collection)
-	c.write(generatedCreateConfig(networkType, marker, generatedNetworkFabric, false))
+	withoutID := generatedCreateConfig(networkType, marker, generatedNetworkFabric, false)
 	if previous := os.Getenv("TF_ACC_R6_PREVIOUS_PROVIDER_DIR"); previous != "" {
 		writeFile(t, c.rc, devOverridesRC(t, previous))
+		c.write(withoutID)
+	} else {
+		// v0.1.0 made such an ID up. This version needs it spelled out once.
+		c.write(generatedCreateConfig(networkType, marker, "  id = \"tf-0a1b2c3d4e5f6071\"\n"+generatedNetworkFabric, false))
 	}
 	c.must("apply", "-auto-approve")
 	id := admitted.id(t)
 	writeFile(t, c.rc, devOverridesRC(t, builtProvider(t)))
+	c.write(withoutID)
 	c.must("plan", "-detailed-exitcode")
 
 	c.addEnv("TF_VAR_create_token", marker)

@@ -5,32 +5,21 @@ import (
 	"fmt"
 	"strings"
 
-	"github.com/hashicorp/terraform-plugin-framework/path"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
-	"github.com/hashicorp/terraform-plugin-framework/types"
 	"github.com/hashicorp/terraform-plugin-go/tftypes"
 )
 
-// For -replace, Core plans again with null state but passes the first
-// plan's private data. Preserve the ID that an omitted id cannot supply.
-var platformOwnedID = privateKey[string]{"platform_owned_id", "the platform-owned ID"}
-
+// refusePlatformOwned refuses a changed attribute. The delete half refuses a
+// replacement that no change asks for, such as `-replace`: a plan can't tell it
+// from the one that `terraform destroy` makes first.
 func refusePlatformOwned(ctx context.Context, attribute, owned string, sent []string, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse) {
-	if req.Plan.Raw.IsNull() {
-		return
-	}
-	if req.State.Raw.IsNull() {
-		if id, ok := platformOwnedID.get(ctx, req.Private); ok {
-			resp.Diagnostics.AddError("This object is owned by the platform",
-				fmt.Sprintf("Replacing %q without its configured `id` would stop tracking it and create a tenant object. Remove `-replace` to keep the import.", id))
-		}
+	if req.Plan.Raw.IsNull() || req.State.Raw.IsNull() {
 		return
 	}
 	value, ok := platformOwner(ctx, attribute, owned, req.State)
 	if !ok {
 		return
 	}
-	recordPlatformOwnedID(ctx, req, resp)
 	replacing, known := plannedReplacements(ctx, req, resp)
 	var changed []string
 	for _, r := range replacing {
@@ -66,15 +55,4 @@ func refusePlatformOwned(ctx context.Context, attribute, owned string, sent []st
 			"and destroys the rest as usual.",
 			attribute, value, what, undo),
 	)
-}
-
-func recordPlatformOwnedID(ctx context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse) {
-	var configured, id types.String
-	resp.Diagnostics.Append(req.Config.GetAttribute(ctx, path.Root("id"), &configured)...)
-	if configured.IsNull() || configured.IsUnknown() {
-		resp.Diagnostics.Append(req.State.GetAttribute(ctx, path.Root("id"), &id)...)
-		resp.Diagnostics.Append(platformOwnedID.set(ctx, resp.Private, id.ValueString())...)
-	} else {
-		resp.Diagnostics.Append(platformOwnedID.clear(ctx, resp.Private)...)
-	}
 }
