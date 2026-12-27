@@ -74,6 +74,8 @@ jobs:
       # shellcheck comes with the ubuntu-latest image.
       - name: shellcheck the scripts
         run: make shellcheck
+      - name: lint the workflows
+        run: make actionlint
       - name: work out what this event added
         id: range
         env:

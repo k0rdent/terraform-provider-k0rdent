@@ -685,13 +685,23 @@ ACC_REAL_CONFIRM=api.example.com ACC_REAL_CLUSTER_TYPE=<cluster type id> \
   the fake injects a fault on, names an object only the fake seeds, or calls
   the fake's harness.
 - A test that checks what only the fake seeds, such as a project's display
-  name, skips too. On the kind stack some tests still fail for what kind
-  lacks: a VLAN or PKey allocation, a cluster API endpoint, a reservation to
-  scale into, or a routable pool. Read a failure before taking it as a
-  provider bug.
+  name, skips too, and so does one that needs what the landscape doesn't
+  give: a cluster API endpoint on a kind stack, or a PKey the platform
+  allocated, which the API reports on neither backend.
+- A pool a test scales starts empty against a real API, since the API grows
+  a pool with nodes only into an infrastructure reservation. A network's
+  `vlan_id = "auto"` reads back as the API answers it: the fake resolves it,
+  and the API echoes `auto`.
+- On the kind stack `make real-api-stack` builds, run it with the
+  organization's service account, `ACC_REAL_CLUSTER_TYPE=kind-ct-subnets`,
+  `ACC_REAL_WORKER_POOL=worker`, `ACC_REAL_ORGANIZATION=kind`,
+  `ACC_REAL_ADDRESS_POOL=pool-tenant-v4` and
+  `ACC_REAL_GAPS="$REAL_API_WALKTHROUGH_GAPS"`. `kind-ct-subnets` puts its
+  nodes on a VPC with subnets, which is what gives the VPC a default
+  security group and a node an interface for one.
 - The tests that make or read projects need `organizations-admin` on the
   organization. With a credential scoped to the project they fail with a
-  403, so run them again with the organization's.
+  403.
 - Gate S4 still searches the TRACE log for the client secret. The request
   visibility audit reads the fake's log, so it doesn't run.
 - The API allows a credential ten token mints a minute, and each Terraform

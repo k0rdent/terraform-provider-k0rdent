@@ -166,6 +166,113 @@ func configureRealAPI() error {
 // real-API run.
 const countsServed = "it counts the requests the fake served, which only the fake's harness reports"
 
+// resolvedVLAN is what the landscape answers for a network's vlan.id
+// "auto" once it's active. The fake resolves it to a concrete id, the
+// reading of the contract that breaks a provider that writes the answer
+// back into the configured attribute. The API at v1.3.1-rc.2 echoes "auto":
+// its network-create workflow reports only the network's id and status, so
+// nothing writes an allocated VLAN back to the network.
+func resolvedVLAN() string {
+	if realAPI {
+		return "auto"
+	}
+	return "4001"
+}
+
+// poolStart is how many nodes a pool a test scales starts with: fake on the
+// fake, and none on a real API. A real API grows a pool that has nodes only
+// into an infrastructure reservation, and answers 422 "node pool has no
+// reservation and 1 existing node(s); scale-up without a reservation is only
+// supported when the pool has zero nodes" without one, as the contract lists.
+// A stack without hardware has none, and an empty pool grows on any
+// landscape.
+func poolStart(fake int) int {
+	if realAPI {
+		return 0
+	}
+	return fake
+}
+
+// noReservations is whether this run's landscape binds no infrastructure
+// reservation to a pool: a real API whose gaps name no-hosts. The contract
+// refuses with 422 a scale of a pool with no bound reservation, so a pool
+// there can grow from zero but never shrink.
+func noReservations() bool {
+	return realAPI && gapTypes[provider.ResourceName("instance_group")] == "no-hosts"
+}
+
+// noReservationsStep3 is why the pool drift test stops after its plan on such
+// a landscape.
+const noReservationsStep3 = "landscape gap no-hosts: step 3 scales the pool back down, and the platform refuses a scale of a pool with no bound infrastructure reservation, which only a landscape with hosts binds"
+
+// noEndpoint is why a test that needs a cluster's API endpoint skips on a
+// landscape that gives a cluster none. A kind stack runs the API in mock
+// mode, with no control plane behind a cluster, and GET answers the cluster
+// with no controlPlane.endpoint.
+const noEndpoint = "landscape gap: the platform gave cluster %s no API endpoint, as a kind stack in mock mode gives none"
+
+// needsEndpoint skips the test when the platform gave cluster name no API
+// endpoint. A real landscape gives one once the cluster is active.
+func needsEndpoint(t *testing.T, name string) {
+	t.Helper()
+	if !realAPI {
+		return
+	}
+	got, err := readFakeObject(clusterAPIPath(name))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.ControlPlane.Endpoint.URL == "" {
+		skipTest(t, fmt.Sprintf(noEndpoint, name))
+	}
+}
+
+// needsRoutablePool skips the test on a real API whose address pool isn't
+// routable. The contract sets a subnet's gateway only from a routable pool,
+// so `allocate_gateway = true` there gets none, and an import, which infers
+// the setting from the gateway, can't read it back.
+func needsRoutablePool(t *testing.T) {
+	t.Helper()
+	if !realAPI {
+		return
+	}
+	status, body, err := readFake("/v1/regions/" + accRegion + "/networking/address-pools/" + accAddressPool)
+	var pool struct{ Routable bool }
+	if err != nil || status != http.StatusOK || json.Unmarshal(body, &pool) != nil {
+		t.Fatalf("reading address pool %s answered %d: %v %s", accAddressPool, status, err, body)
+	}
+	if !pool.Routable {
+		skipTest(t, fmt.Sprintf("landscape gap: address pool %s isn't routable, and the platform gives a subnet a gateway only from a routable pool; set %s to one", accAddressPool, realAddressPool))
+	}
+}
+
+// needsKeyReads skips the test on a real API when the run's credential can't
+// read the project's SSH key credentials. The provider then refuses, by
+// design, an apply that sets keys on an imported resource, since it can't
+// check them. An organization's service account can't: the platform passes
+// only compute roles from an organization down to its projects.
+func needsKeyReads(t *testing.T) {
+	t.Helper()
+	if !realAPI {
+		return
+	}
+	status, _, err := readFake("/v1/regions/" + accRegion + "/projects/" + accProject + "/credentials/acc-probe")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if status == http.StatusForbidden {
+		skipTest(t, "credential gap: the run's credential can't read the project's SSH key credentials (403); run it with one that holds credentials.metadata.read in the project, such as the project's service account")
+	}
+}
+
+// allocatesPKey is why a test that needs a PKey the platform allocated skips
+// in a real-API run. The fake allocates one on an InfiniBand network, as the
+// contract says UFO does. The API at v1.3.1-rc.2 never reports one it didn't
+// get, on either backend: like a VLAN, nothing writes an allocated PKey back
+// to the network, and the contract says NICo, the backend a cluster's VPC is
+// on, ignores a PKey.
+const allocatesPKey = "it needs a PKey the platform allocated, and the API at v1.3.1-rc.2 reports none it wasn't sent"
+
 // fakeOnly skips the test in a real-API run, with the reason it needs the
 // fake.
 func fakeOnly(t *testing.T, reason string) {

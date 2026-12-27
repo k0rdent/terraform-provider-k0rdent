@@ -69,10 +69,12 @@ func (v tagValidation) git(args ...string) (string, error) {
 	return strings.TrimSpace(string(out)), err
 }
 
-// onOwnHistory is whether commit is on ref's own history: a merge, or a
-// commit made on it. Both branches take merge commits, so every commit on a
-// merged branch is reachable, including one a later commit on that branch
-// undid before review saw the result.
+// onOwnHistory is whether commit is on ref's own history, its first parents.
+// main takes squash merges, and a release branch takes squash merges and
+// backports pushed by fast-forward, so today that's every commit either
+// holds. A merge commit, which older history has, makes every commit of the
+// merged branch reachable, including one a later commit on that branch undid
+// before review saw the result, and only its first parents count.
 func (v tagValidation) onOwnHistory(commit, ref string) bool {
 	history, err := v.git("rev-list", "--first-parent", ref)
 	return err == nil && slices.Contains(strings.Split(history, "\n"), commit)
@@ -179,8 +181,8 @@ func validateTag(v tagValidation) int {
 		// its commits. A pull_request rule doesn't stop the push that creates
 		// a branch, so a branch could start with commits nobody reviewed. The
 		// branch has to start from main's own history, and every commit on its
-		// own history since then has to be the merge of a pull request into
-		// it.
+		// own history since then has to have landed through an approved pull
+		// request into it.
 		var branchPoint, commits string
 		branchPoint, err = v.git("merge-base", "origin/main", "origin/"+branch)
 		if err != nil || !v.onOwnHistory(branchPoint, "origin/main") {
@@ -239,9 +241,12 @@ func validateTag(v tagValidation) int {
 	return 0
 }
 
-// reviewed requires commit to be the merge of a pull request into branch,
-// approved by someone other than its author at the head that merged. The
-// approval has to be of that head: GitHub keeps an approval through later
+// reviewed requires commit to have landed on branch through a pull request
+// into it, approved by someone other than its author at the head that
+// merged. The commit is either the pull request's merge, which a squash
+// merge makes, or one of its commits when its head was pushed to the branch
+// by fast-forward, which is how a backport of several cherry-picks lands.
+// The approval has to be of that head: GitHub keeps an approval through later
 // pushes unless stale reviews are dismissed, so an approval of an earlier head
 // proves nothing about what merged. The rule may have been added, or
 // loosened, after the pull request merged, so this asks anyway.
@@ -255,8 +260,16 @@ func (v tagValidation) reviewed(repo, branch, commit string) int {
 		return p.MergedAt != nil && p.Base.Ref == branch && p.MergeSHA == commit
 	})
 	if i < 0 {
+		var err error
+		if i, err = v.fastForwarded(repo, branch, commit, pulls); err != nil {
+			fmt.Fprintln(v.out, err)
+			return 1
+		}
+	}
+	if i < 0 {
 		return v.refuse("Release branch has an unreviewed commit",
-			"%s on %s is not the merge of a pull request into it. Release from a branch that only takes pull requests.", commit, branch)
+			"%s on %s is not the merge of a pull request into it, or a commit of a merged pull request whose head is on it. "+
+				"Release from a branch that only takes pull requests.", commit, branch)
 	}
 	pull := pulls[i]
 
@@ -286,6 +299,33 @@ func (v tagValidation) reviewed(repo, branch, commit string) int {
 	}
 	return v.refuse("Release branch has an unreviewed commit",
 		"%s on %s merged pull request #%d, whose merged head %s nobody but its author approved.", commit, branch, pull.Number, pull.Head.SHA)
+}
+
+// fastForwarded is the index in pulls of a pull request merged into branch
+// whose head is on the branch's own history and holds commit, one of the
+// pull request's own commits: its head landed by fast-forward. It's -1 when
+// there is none.
+func (v tagValidation) fastForwarded(repo, branch, commit string, pulls []pullRequest) (int, error) {
+	for i, p := range pulls {
+		if p.MergedAt == nil || p.Base.Ref != branch || p.Head.SHA == "" || !v.onOwnHistory(p.Head.SHA, "origin/"+branch) {
+			continue
+		}
+		if _, err := v.git("merge-base", "--is-ancestor", commit, p.Head.SHA); err != nil {
+			continue
+		}
+		var commits []struct {
+			SHA string `json:"sha"`
+		}
+		if err := v.api("repos/"+repo+"/pulls/"+strconv.Itoa(p.Number)+"/commits", true, &commits); err != nil {
+			return -1, err
+		}
+		for _, c := range commits {
+			if c.SHA == commit {
+				return i, nil
+			}
+		}
+	}
+	return -1, nil
 }
 
 // majorGate refuses a tag whose major version is higher than any published

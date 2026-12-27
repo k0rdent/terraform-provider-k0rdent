@@ -67,4 +67,15 @@ expect 1 "the pre-commit hook on a staged token" "$here/scripts/hooks/pre-commit
 
 expect 2 "an unknown argument" "$gate" --bogus
 
+# A cached gitleaks that changed after its download is refused, not run. The
+# runs above filled the cache, and a copy of it is swapped for a stand-in that
+# finds nothing.
+mkdir "$work/tools"
+cp "$TOOLS_BIN"/gitleaks* "$work/tools/"
+for cached in "$work/tools"/gitleaks*; do
+  printf '#!/bin/sh\nexit 0\n' > "$cached"
+  chmod +x "$cached"
+done
+expect 2 "a cached gitleaks that changed" env TOOLS_BIN="$work/tools" "$gate"
+
 echo 'secrets test: PASS'

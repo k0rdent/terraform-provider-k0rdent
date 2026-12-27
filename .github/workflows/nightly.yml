@@ -166,11 +166,12 @@ jobs:
           go run ./internal/tools/release signing-reminder "$RUNNER_TEMP/due"
 
   # A failed scheduled run only emails whoever last touched the schedule, so
-  # nobody else hears of it. One open issue, found by its label, says the
-  # nightly is red. A failure opens it. A later failure edits its body to name
-  # the latest run, and comments only when the set of failing steps changed,
-  # so a red week is one notification, not seven. A pass closes it. A
-  # cancelled or skipped run says nothing either way.
+  # nobody else hears of it. One open issue, found by its label and opened by
+  # this workflow, says the nightly is red. A failure opens it. A later
+  # failure edits its body to name the latest run, and comments only when the
+  # set of failing steps changed, so a red week is one notification, not
+  # seven. A pass closes it. A cancelled or skipped run says nothing either
+  # way.
   report:
     name: report the result
     needs: [demo, signing-key, cli-releases]
@@ -198,12 +199,17 @@ jobs:
           elif [[ "$DEMO" == success && "$SIGNING_KEY" == success && "$CLI_RELEASES" == success ]]; then
             RESULT=success
           fi
-          number="$(gh issue list --state open --label "$label" --json number --jq '.[0].number // empty')"
+          # The oldest open issue with the label that this workflow opened.
+          # Anyone who can label an issue could otherwise have this edit,
+          # comment on or close it. The endpoint lists pull requests too.
+          number="$(gh api "repos/$GH_REPO/issues?state=open&labels=$label&sort=created&direction=asc&per_page=100" \
+            --jq '[.[] | select(.pull_request == null and .user.login == "github-actions[bot]")][0].number // empty')"
           if [[ "$RESULT" == success ]]; then
             [[ -z "$number" ]] || gh issue close "$number" --comment "Passing again: $RUN_URL"
             exit 0
           fi
           [[ "$RESULT" == failure ]] || exit 0
+          # shellcheck disable=SC2016 # $job is a jq variable, not a shell one
           failing="$(gh api "repos/$GH_REPO/actions/runs/$RUN_ID/jobs" --paginate \
             --jq '.jobs[] | select(.conclusion == "failure") | .name as $job
               | (.steps[] | select(.conclusion == "failure") | "\($job): \(.name)")' | sort -u | paste -sd ';' -)"

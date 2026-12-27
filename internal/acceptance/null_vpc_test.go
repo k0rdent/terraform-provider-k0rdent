@@ -413,7 +413,8 @@ func TestAccADefaultSecurityGroupReadAppliesWithOwnerChanges(t *testing.T) {
 	t.Parallel()
 	name := "acc-nullvpc-one-fresh-apply"
 	c := newCLIRun(t)
-	ownerConfig := slowObject(clusterType, name, "live", `create = "2m"`)
+	start := poolStart(2)
+	ownerConfig := strings.Replace(slowObject(clusterType, name, "live", `create = "2m"`), "node_count = 2", fmt.Sprintf("node_count = %d", start), 1)
 	config := ownerConfig + fmt.Sprintf(`
 data %q "owned" {
   id = %s.test.vpc
@@ -435,7 +436,7 @@ output "default_ingress" {
 	if out, ok := c.run("apply", "-auto-approve"); !ok {
 		t.Fatalf("fresh apply failed:\n%s", out)
 	}
-	updated := strings.Replace(config, "node_count = 2", "node_count = 3", 1)
+	updated := strings.Replace(config, fmt.Sprintf("node_count = %d", start), fmt.Sprintf("node_count = %d", start+1), 1)
 	if updated == config {
 		t.Fatal("the owner change didn't replace node_count")
 	}

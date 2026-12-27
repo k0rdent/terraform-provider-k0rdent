@@ -102,11 +102,12 @@ func TestAccSubnetPrefixChangeIsRefused(t *testing.T) {
 func TestAccClusterReplacementNeedsThePermission(t *testing.T) {
 	t.Parallel()
 	const name, renamed = "acc-guard-cluster", "acc-guard-cluster-2"
+	start := poolStart(1)
 	accTest(t, resource.TestCase{
 		ProtoV6ProviderFactories: protoV6,
 		CheckDestroy:             checkGone(clusterType, clusterPath),
 		Steps: []resource.TestStep{
-			{Config: clusterConfig(name, 1)},
+			{Config: clusterConfig(name, start)},
 			{
 				Config:      clusterConfig(renamed, 1),
 				PlanOnly:    true,
@@ -114,7 +115,7 @@ func TestAccClusterReplacementNeedsThePermission(t *testing.T) {
 			},
 			{
 				// A change the platform makes in place is not refused.
-				Config:           strings.Replace(clusterConfig(name, 2), `"acceptance"`, `"renamed"`, 1),
+				Config:           strings.Replace(clusterConfig(name, start+1), `"acceptance"`, `"renamed"`, 1),
 				ConfigPlanChecks: expect(clusterAddr, plancheck.ResourceActionUpdate),
 				Check:            resource.TestCheckResourceAttr(clusterAddr, "display_name", "renamed"),
 			},

@@ -182,13 +182,17 @@ func TestAccSecurityGroupChangePlansOnlyWhatMoves(t *testing.T) {
 func TestAccClusterRenamePlansOnlyTheName(t *testing.T) {
 	t.Parallel()
 	const name = "acc-known-cluster"
+	start := poolStart(2)
 	accTest(t, resource.TestCase{
 		ProtoV6ProviderFactories: protoV6,
 		CheckDestroy:             checkGone(clusterType, clusterPath),
 		Steps: []resource.TestStep{
-			{Config: clusterConfig(name, 2)},
+			{Config: clusterConfig(name, start)},
 			{
-				Config: renamed(clusterConfig(name, 2)),
+				// An endpoint the platform hasn't given is planned unknown,
+				// so it can arrive late, and would move here too.
+				PreConfig: func() { needsEndpoint(t, name) },
+				Config:    renamed(clusterConfig(name, start)),
 				ConfigPlanChecks: updates(clusterAddr,
 					expectOnly(clusterAddr, "display_name"),
 					known(clusterAddr, "state", knownvalue.StringExact("active")),
@@ -198,7 +202,7 @@ func TestAccClusterRenamePlansOnlyTheName(t *testing.T) {
 			},
 			{
 				// A scale does move the total, and says so.
-				Config: renamed(clusterConfig(name, 3)),
+				Config: renamed(clusterConfig(name, start+1)),
 				ConfigPlanChecks: updates(clusterAddr,
 					expectOnly(clusterAddr, "node_pool", "node_count"),
 					unknownAfterApply(clusterAddr, "node_count"),

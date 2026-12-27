@@ -313,6 +313,9 @@ func TestAccAnUpdateWithoutARefreshFillsTheUID(t *testing.T) {
 				t.Fatalf("the state isn't one row:\n%s", pulled)
 			}
 			for _, a := range kind.added {
+				if a == "api_endpoint" && attrs[a] == nil && realAPI {
+					skipTest(t, fmt.Sprintf(noEndpoint, attrs["id"]))
+				}
 				if attrs[a] == nil {
 					t.Fatalf("the create left no %s to take out: %v", a, attrs)
 				}

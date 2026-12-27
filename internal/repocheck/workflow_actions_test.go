@@ -689,8 +689,7 @@ func cliReleaseProblems(ci string, indexes [2][]byte) (problems, passes []string
 // workflow than ci.yml.
 func TestCLIReleasesAreTheNewestTwo(t *testing.T) {
 	if *cliReleaseIndexes == "" {
-		t.Log("not run: make cli-releases-check runs it with -cli-releases")
-		return
+		t.Skip("not run: make cli-releases-check runs it with -cli-releases")
 	}
 	var indexes [2][]byte
 	files := strings.Split(*cliReleaseIndexes, ",")

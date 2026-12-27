@@ -17,6 +17,7 @@ GOLANGCI_LINT_VERSION ?= v2.13.2
 GORELEASER_VERSION    ?= v2.18.2
 TFPLUGINDOCS_VERSION  ?= v0.25.0
 GOVULNCHECK_VERSION   ?= v1.8.0
+ACTIONLINT_VERSION    ?= v1.7.12
 
 # The Go the signed release is built with. release-dispatch.yml, the docs job
 # and the release rehearsal in ci.yml read the same file through setup-go's
@@ -47,7 +48,7 @@ help: ## List targets
 		| awk 'BEGIN {FS = ":.*?## "}; {printf "  \033[36m%-16s\033[0m %s\n", $$1, $$2}'
 
 .PHONY: check
-check: hygiene public-text-check secrets-check doc-commands fmt-check vet lint test client-check docs-check vulncheck changelog-check ## Everything CI runs
+check: hygiene public-text-check secrets-check doc-commands fmt-check vet lint test client-check docs-check vulncheck changelog-check actionlint ## Everything CI runs
 
 .PHONY: vulncheck
 vulncheck: ## Gate S6: reachable known vulnerabilities, under the CI Go and the release Go
@@ -63,12 +64,20 @@ vulncheck: ## Gate S6: reachable known vulnerabilities, under the CI Go and the 
 	# it isn't installed.
 	GOTOOLCHAIN=go$(RELEASE_GO_VERSION) go run golang.org/x/vuln/cmd/govulncheck@$(GOVULNCHECK_VERSION) ./...
 
+.PHONY: actionlint
+actionlint: ## Lint the GitHub workflows: expression injection, types, and shellcheck on run blocks
+	# It runs shellcheck over each run block when shellcheck is on PATH, as it
+	# is on the CI image. Without it, the workflow checks still run and the
+	# shell ones are skipped.
+	go run github.com/rhysd/actionlint/cmd/actionlint@$(ACTIONLINT_VERSION)
+
 .PHONY: build
 build: ## Compile the provider binary
 	go build $(LDFLAGS) -o $(BINARY) .
 
 # Every platform .goreleaser.yaml ships, so a break that only shows on one of
 # them fails a pull request without the full release rehearsal.
+# TestReleasePlatformsAgree in internal/repocheck fails when it differs.
 RELEASE_PLATFORMS := darwin/amd64 darwin/arm64 linux/amd64 linux/arm64 windows/amd64
 
 .PHONY: cross-build
@@ -409,15 +418,15 @@ live-storage-script-test: ## Prove make live-storage keeps KUBE_* away from Terr
 live-kept-vars-test: ## Prove LIVE_KEEP=1 keeps the cluster type and version, and a failed write doesn't cut the cleanup short
 	go test ./internal/realapi/ -count=1 -run '^TestLiveKeep'
 
-# Every tracked script under scripts/ and ci/, at warning and above. Notes are
+# Every tracked shell script, at warning and above. Notes are
 # left out because most are single quotes around text another program
 # expands, which is the point. .shellcheckrc lets -x follow a sourced file
 # relative to the script that sources it. Not part of `check`, because
 # shellcheck isn't a tool every machine has. CI runs it.
-SHELL_SCRIPTS = $(shell git ls-files 'scripts/*.sh' 'scripts/hooks/*' 'ci/*.sh' 'examples/walkthrough/*.sh')
+SHELL_SCRIPTS = $(shell git ls-files 'scripts/*.sh' 'scripts/hooks/*' 'examples/walkthrough/*.sh')
 
 .PHONY: shellcheck
-shellcheck: ## Shellcheck every script under scripts/, ci/ and examples/walkthrough/
+shellcheck: ## Shellcheck every script under scripts/ and examples/walkthrough/
 	shellcheck -x -S warning $(SHELL_SCRIPTS)
 
 .PHONY: docs-check

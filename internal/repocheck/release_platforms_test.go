@@ -1,0 +1,218 @@
+package repocheck
+
+import (
+	"fmt"
+	"go/ast"
+	"go/parser"
+	"go/token"
+	"os"
+	"path/filepath"
+	"regexp"
+	"slices"
+	"strconv"
+	"strings"
+	"testing"
+
+	"go.yaml.in/yaml/v3"
+)
+
+// The release platforms are written three times: the builds .goreleaser.yaml
+// makes, the Makefile's RELEASE_PLATFORMS that make cross-build compiles on
+// every pull request, and releasePlatforms in the release tool, which checks
+// a built release holds one archive for each. A platform added to goreleaser
+// alone fails the release's own validation, but one dropped from the Makefile
+// would only stop being compiled, and nothing would say so. This holds the
+// three to one list.
+
+// goreleaserPlatforms is every os_arch the builds in .goreleaser.yaml make:
+// each build's goos by its goarch, less its ignore entries.
+func goreleaserPlatforms(text string) ([]string, error) {
+	var config struct {
+		Builds []struct {
+			ID      string              `yaml:"id"`
+			Goos    []string            `yaml:"goos"`
+			Goarch  []string            `yaml:"goarch"`
+			Ignore  []map[string]string `yaml:"ignore"`
+			Targets []string            `yaml:"targets"`
+			Goarm   []string            `yaml:"goarm"`
+			Goamd64 []string            `yaml:"goamd64"`
+		} `yaml:"builds"`
+	}
+	if err := yaml.Unmarshal([]byte(text), &config); err != nil {
+		return nil, fmt.Errorf(".goreleaser.yaml: %w", err)
+	}
+	if len(config.Builds) == 0 {
+		return nil, fmt.Errorf(".goreleaser.yaml has no builds")
+	}
+	var platforms []string
+	for _, b := range config.Builds {
+		if len(b.Targets) > 0 || len(b.Goarm) > 0 || len(b.Goamd64) > 0 {
+			return nil, fmt.Errorf(".goreleaser.yaml build %s sets targets, goarm or goamd64, which this check doesn't read", b.ID)
+		}
+		for _, goos := range b.Goos {
+			for _, goarch := range b.Goarch {
+				if slices.ContainsFunc(b.Ignore, func(i map[string]string) bool {
+					return (i["goos"] == "" || i["goos"] == goos) && (i["goarch"] == "" || i["goarch"] == goarch)
+				}) {
+					continue
+				}
+				platforms = append(platforms, goos+"_"+goarch)
+			}
+		}
+	}
+	slices.Sort(platforms)
+	return slices.Compact(platforms), nil
+}
+
+var makePlatforms = regexp.MustCompile(`(?m)^RELEASE_PLATFORMS\s*:?=\s*(.*)$`)
+
+// makefilePlatforms is RELEASE_PLATFORMS, as os_arch.
+func makefilePlatforms(text string) ([]string, error) {
+	m := makePlatforms.FindAllStringSubmatch(text, -1)
+	if len(m) != 1 {
+		return nil, fmt.Errorf("the Makefile sets RELEASE_PLATFORMS %d times, not once", len(m))
+	}
+	var platforms []string
+	for _, p := range strings.Fields(m[0][1]) {
+		platforms = append(platforms, strings.Replace(p, "/", "_", 1))
+	}
+	slices.Sort(platforms)
+	return platforms, nil
+}
+
+// artifactPlatforms is the release tool's releasePlatforms, read from its
+// source: the tool is a main package, so it can't be imported.
+func artifactPlatforms(src string) ([]string, error) {
+	file, err := parser.ParseFile(token.NewFileSet(), "artifacts.go", src, 0)
+	if err != nil {
+		return nil, err
+	}
+	var platforms []string
+	found := false
+	ast.Inspect(file, func(n ast.Node) bool {
+		spec, ok := n.(*ast.ValueSpec)
+		if !ok || len(spec.Names) != 1 || spec.Names[0].Name != "releasePlatforms" || len(spec.Values) != 1 {
+			return true
+		}
+		lit, ok := spec.Values[0].(*ast.CompositeLit)
+		if !ok {
+			return false
+		}
+		found = true
+		for _, e := range lit.Elts {
+			if s, ok := e.(*ast.BasicLit); ok && s.Kind == token.STRING {
+				if v, err := strconv.Unquote(s.Value); err == nil {
+					platforms = append(platforms, v)
+				}
+			}
+		}
+		return false
+	})
+	if !found {
+		return nil, fmt.Errorf("artifacts.go has no releasePlatforms list of strings")
+	}
+	slices.Sort(platforms)
+	return platforms, nil
+}
+
+func releasePlatformProblems(goreleaser, makefile, artifacts string) []string {
+	want, err := goreleaserPlatforms(goreleaser)
+	if err != nil {
+		return []string{err.Error()}
+	}
+	var problems []string
+	for _, c := range []struct {
+		where string
+		read  func(string) ([]string, error)
+		text  string
+	}{
+		{"the Makefile's RELEASE_PLATFORMS", makefilePlatforms, makefile},
+		{"releasePlatforms in internal/tools/release/artifacts.go", artifactPlatforms, artifacts},
+	} {
+		got, err := c.read(c.text)
+		if err != nil {
+			problems = append(problems, err.Error())
+			continue
+		}
+		if !slices.Equal(got, want) {
+			problems = append(problems, fmt.Sprintf("%s is %v, and .goreleaser.yaml builds %v", c.where, got, want))
+		}
+	}
+	return problems
+}
+
+func readReleasePlatformFiles(t *testing.T) (goreleaser, makefile, artifacts string) {
+	t.Helper()
+	root := repoRoot(t)
+	var texts [3]string
+	for i, f := range []string{".goreleaser.yaml", "Makefile", filepath.Join("internal", "tools", "release", "artifacts.go")} {
+		raw, err := os.ReadFile(filepath.Join(root, f)) //nolint:gosec // a file of this repository
+		if err != nil {
+			t.Fatal(err)
+		}
+		texts[i] = string(raw)
+	}
+	return texts[0], texts[1], texts[2]
+}
+
+func TestReleasePlatformsAgree(t *testing.T) {
+	t.Parallel()
+	if problems := releasePlatformProblems(readReleasePlatformFiles(t)); len(problems) > 0 {
+		t.Fatalf("the release platforms differ:\n%s", strings.Join(problems, "\n"))
+	}
+}
+
+// Each drift still fails, one file at a time.
+func TestReleasePlatformsRefuse(t *testing.T) {
+	t.Parallel()
+	goreleaser, makefile, artifacts := readReleasePlatformFiles(t)
+	replace := func(t *testing.T, text, old, new string) string {
+		t.Helper()
+		if !strings.Contains(text, old) {
+			t.Fatalf("no %q to replace", old)
+		}
+		return strings.Replace(text, old, new, 1)
+	}
+	for _, c := range []struct {
+		name                            string
+		goreleaser, makefile, artifacts func(t *testing.T) string
+		want                            string
+	}{
+		{"a platform dropped from the Makefile", nil,
+			func(t *testing.T) string { return replace(t, makefile, " windows/amd64", "") }, nil, "the Makefile's RELEASE_PLATFORMS"},
+		{"a platform added to the Makefile", nil,
+			func(t *testing.T) string {
+				return replace(t, makefile, " windows/amd64", " windows/amd64 windows/arm64")
+			}, nil, "the Makefile's RELEASE_PLATFORMS"},
+		{"a platform dropped from the release tool", nil, nil,
+			func(t *testing.T) string { return replace(t, artifacts, `, "windows_amd64"`, "") }, "releasePlatforms in internal/tools/release/artifacts.go"},
+		{"goreleaser building a platform no other list has",
+			func(t *testing.T) string {
+				return replace(t, goreleaser, "    ignore:\n      - goos: windows\n        goarch: arm64\n", "")
+			}, nil, nil,
+			"and .goreleaser.yaml builds [darwin_amd64 darwin_arm64 linux_amd64 linux_arm64 windows_amd64 windows_arm64]"},
+		{"goreleaser targets this check can't read",
+			func(t *testing.T) string {
+				return replace(t, goreleaser, "    goos:\n", "    targets: [linux_amd64]\n    goos:\n")
+			}, nil, nil,
+			"doesn't read"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			t.Parallel()
+			g, m, a := goreleaser, makefile, artifacts
+			if c.goreleaser != nil {
+				g = c.goreleaser(t)
+			}
+			if c.makefile != nil {
+				m = c.makefile(t)
+			}
+			if c.artifacts != nil {
+				a = c.artifacts(t)
+			}
+			problems := strings.Join(releasePlatformProblems(g, m, a), "\n")
+			if !strings.Contains(problems, c.want) {
+				t.Errorf("want a problem naming %q, got:\n%s", c.want, problems)
+			}
+		})
+	}
+}

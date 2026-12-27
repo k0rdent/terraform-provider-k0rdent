@@ -36,7 +36,10 @@ type fakeGitHub struct {
 	releases string
 	pulls    map[string]string // by commit
 	reviews  map[string]string // by pull request number
-	down     bool
+	commits  map[string]string // by pull request number
+	// commitsDown fails only the pull request commits call.
+	commitsDown bool
+	down        bool
 }
 
 func (f *fakeGitHub) gh(args ...string) ([]byte, error) {
@@ -55,6 +58,12 @@ func (f *fakeGitHub) gh(args ...string) ([]byte, error) {
 	case strings.HasSuffix(path, "/pulls") && strings.Contains(path, "/commits/"):
 		sha := filepath.Base(strings.TrimSuffix(path, "/pulls"))
 		return []byte(cmpOr(f.pulls[sha], "[]")), nil
+	case strings.HasSuffix(path, "/commits") && strings.Contains(path, "/pulls/"):
+		if f.commitsDown {
+			return nil, errors.New("gh: HTTP 502")
+		}
+		n := filepath.Base(strings.TrimSuffix(path, "/commits"))
+		return []byte(cmpOr(f.commits[n], "[]") + "\n[]"), nil
 	case strings.HasSuffix(path, "/reviews"):
 		// Two pages, the way gh --paginate prints them.
 		n := filepath.Base(strings.TrimSuffix(path, "/reviews"))
@@ -148,6 +157,24 @@ func TestTagValidation(t *testing.T) {
 	g("merge", "-q", "--no-ff", "-m", "merge backport3", "backport3")
 	offMain := g("rev-parse", "HEAD")
 	g("tag", "v0.3.1")
+
+	// A backport the way this repository lands one: a pull request of two
+	// cherry-picks, pushed to the release branch by fast-forward, so the
+	// branch holds both commits and only the second is the pull request's
+	// head. Then a commit pushed straight to the branch.
+	g("checkout", "-q", "-b", "release-v0.4.x", "v0.1.0")
+	g("commit", "-q", "--allow-empty", "-m", "pick 1")
+	pick1 := g("rev-parse", "HEAD")
+	g("commit", "-q", "--allow-empty", "-m", "pick 2")
+	pick2 := g("rev-parse", "HEAD")
+	g("tag", "v0.4.1")
+	g("commit", "-q", "--allow-empty", "-m", "pushed straight to the branch")
+	straight := g("rev-parse", "HEAD")
+	g("tag", "v0.4.2")
+	// A later head of the backport that never reached the branch.
+	g("checkout", "-q", "-b", "backport4", pick2)
+	g("commit", "-q", "--allow-empty", "-m", "pick 3")
+	unlanded := g("rev-parse", "HEAD")
 	g("checkout", "-q", "main")
 
 	// The typo from RELEASE.md's major gate: v1.0.0-rc.1 pushed for
@@ -163,10 +190,28 @@ func TestTagValidation(t *testing.T) {
 		f.pulls[sha] = fmt.Sprintf(`[{"number":7,"user":{"login":"author"},"merged_at":"2026-01-01T00:00:00Z","base":{"ref":%q},"merge_commit_sha":%q,"head":{"sha":"h2"}}]`, branch, sha)
 		f.reviews["7"] = fmt.Sprintf(`[{"state":"COMMENTED","user":{"login":"someone"},"commit_id":"h2"},{"state":"APPROVED","user":{"login":%q},"commit_id":%q}]`, approver, approvedHead)
 	}
+	// prFastForward is pull request 9 by "author", holding pick1 and pick2,
+	// merged into release-v0.4.x when its head landed by fast-forward, and
+	// approved by approver at approvedHead.
+	prFastForward := func(f *fakeGitHub, head, approver, approvedHead string, merged bool, commits ...string) {
+		mergedAt := "null"
+		if merged {
+			mergedAt = `"2026-01-01T00:00:00Z"`
+		}
+		pull := fmt.Sprintf(`[{"number":9,"user":{"login":"author"},"merged_at":%s,"base":{"ref":"release-v0.4.x"},"merge_commit_sha":%q,"head":{"sha":%q}}]`, mergedAt, head, head)
+		f.pulls[pick1], f.pulls[pick2] = pull, pull
+		var list []string
+		for _, c := range commits {
+			list = append(list, fmt.Sprintf(`{"sha":%q}`, c))
+		}
+		f.commits["9"] = "[" + strings.Join(list, ",") + "]"
+		f.reviews["9"] = fmt.Sprintf(`[{"state":"APPROVED","user":{"login":%q},"commit_id":%q}]`, approver, approvedHead)
+	}
 	reset := func() *fakeGitHub {
-		f := &fakeGitHub{rules: fullRules, pulls: map[string]string{}, reviews: map[string]string{}}
+		f := &fakeGitHub{rules: fullRules, pulls: map[string]string{}, reviews: map[string]string{}, commits: map[string]string{}}
 		prMerge(f, "release-v0.1.x", merged, "reviewer", "h2")
 		prMerge(f, "release-v0.3.x", offMain, "reviewer", "h2")
+		prFastForward(f, pick2, "reviewer", pick2, true, pick1, pick2)
 		return f
 	}
 	// validate clones origin fresh and runs the validation in the clone. The
@@ -230,6 +275,31 @@ func TestTagValidation(t *testing.T) {
 		{"v0.1.1", "an approval after changes requested, beside another reviewer's changes requested", "",
 			reviews(`[{"state":"CHANGES_REQUESTED","user":{"login":"reviewer"},"commit_id":"h2"},{"state":"APPROVED","user":{"login":"reviewer"},"commit_id":"h2"},{"state":"CHANGES_REQUESTED","user":{"login":"other"},"commit_id":"h2"}]`)},
 		{"v0.1.1", "GitHub's API failing", "HTTP 502", down},
+		{"v0.4.1", "a backport pull request of two commits landed by fast-forward", "", nil},
+		{"v0.4.2", "a commit pushed straight to the branch after a fast-forward backport", "is not the merge of a pull request", nil},
+		{"v0.4.1", "a fast-forwarded commit its pull request doesn't hold", "is not the merge of a pull request",
+			func(f *fakeGitHub) { prFastForward(f, pick2, "reviewer", pick2, true, pick2) }},
+		{"v0.4.1", "a fast-forward backport approved at its first commit only", unreviewed,
+			func(f *fakeGitHub) { prFastForward(f, pick2, "reviewer", pick1, true, pick1, pick2) }},
+		{"v0.4.1", "a fast-forward backport only its author approved", unreviewed,
+			func(f *fakeGitHub) { prFastForward(f, pick2, "author", pick2, true, pick1, pick2) }},
+		{"v0.4.1", "a backport pull request that never merged", "is not the merge of a pull request",
+			func(f *fakeGitHub) { prFastForward(f, pick2, "reviewer", pick2, false, pick1, pick2) }},
+		// The pull request's head isn't what landed: GitHub says it merged,
+		// but its head is a commit the branch doesn't hold.
+		{"v0.4.1", "a pull request whose head isn't on the branch", "is not the merge of a pull request",
+			func(f *fakeGitHub) { prFastForward(f, feature, "reviewer", feature, true, pick1, pick2) }},
+		{"v0.4.1", "an approved head that never reached the branch", "is not the merge of a pull request",
+			func(f *fakeGitHub) { prFastForward(f, unlanded, "reviewer", unlanded, true, pick1, pick2, unlanded) }},
+		// GitHub naming a commit its pull request's head doesn't hold isn't
+		// enough: git has to agree.
+		{"v0.4.2", "a commit after the pull request's head that GitHub lists in it", "is not the merge of a pull request",
+			func(f *fakeGitHub) {
+				prFastForward(f, pick2, "reviewer", pick2, true, pick1, pick2, straight)
+				f.pulls[straight] = f.pulls[pick2]
+			}},
+		{"v0.4.1", "GitHub's pull request commits API failing", "HTTP 502",
+			func(f *fakeGitHub) { f.commitsDown = true }},
 		// The major gate counts only releases this workflow published. The
 		// mistyped v1.0.0-rc.1 is a tag on main and nothing more, so v1.0.0
 		// still needs the decision.
@@ -323,19 +393,16 @@ func TestMajorReleaseGate(t *testing.T) {
 		published := map[string][]string{"v1.0.0": v0, "v2.0.0": v1}[tag]
 		_, out := gate(false, tag, published...)
 		for _, needle := range needles {
-			if !strings.Contains(out, needle) || strings.Contains(out, "RELEASE_ALLOW_MAJOR") {
+			if !strings.Contains(out, needle) || strings.Contains(out, "ALLOW_MAJOR") {
 				t.Errorf("the %s refusal doesn't mention %s, or names internal plumbing\n%s", tag, needle, out)
 			}
 		}
 	}
 
-	// The subcommand reads the override from RELEASE_ALLOW_MAJOR, as the
-	// gate on its own always has.
+	// The gate runs only inside tag, which reads the dispatch's ALLOW_MAJOR.
+	// A subcommand of its own had no caller and read a different variable.
 	var stdout, stderr bytes.Buffer
-	if code := run([]string{"major", "v1.0.0", "v0.1.0"}, env{"RELEASE_ALLOW_MAJOR": "1"}, &stdout, &stderr); code != 0 {
-		t.Errorf("release major with RELEASE_ALLOW_MAJOR=1 exited %d\n%s", code, stderr.String())
-	}
-	if code := run([]string{"major", "v1.0.0", "v0.1.0"}, env{}, &stdout, &stderr); code != 1 {
-		t.Errorf("release major without the override exited %d, want 1", code)
+	if code := run([]string{"major", "v1.0.0", "v0.1.0"}, env{"RELEASE_ALLOW_MAJOR": "1"}, &stdout, &stderr); code != 2 {
+		t.Errorf("release major exited %d, want 2 for no such subcommand\n%s", code, stderr.String())
 	}
 }

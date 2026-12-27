@@ -42,7 +42,9 @@ make demo
 A pull request:
 
 - is approved by a maintainer other than its author
-- has signed commits, and merges with a merge commit
+- has signed commits, and merges as a squash merge. A backport to a release
+  branch can instead be one pull request of several signed cherry-picks,
+  pushed to the branch by fast-forward
 - passes CI
 - adds a `.changelog/<number>.txt` entry when users can see the change, or
   carries the `no-changelog-needed` label. Format:

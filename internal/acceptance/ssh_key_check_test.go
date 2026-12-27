@@ -163,6 +163,7 @@ func (k keyKind) harness(s *terraform.State, action string) error {
 // nodes don't have.
 func TestAccAKeyChangedAfterAnImportReplaces(t *testing.T) {
 	t.Parallel()
+	needsKeyReads(t)
 	eachKeyKind(t, func(t *testing.T, k keyKind) {
 		name := k.prefix + "-import"
 		accTest(t, resource.TestCase{

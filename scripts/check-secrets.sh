@@ -3,9 +3,9 @@
 # Scans for secrets with the gitleaks CLI, under .gitleaks.toml. The CLI and
 # not gitleaks-action, which needs a license on an organization's repos.
 #
-# The pinned release is downloaded once into .tools/bin and its checksum
-# checked against the one written here, so a changed download fails instead
-# of running.
+# The pinned release archive is downloaded once into .tools/bin. Every run
+# checks it against the checksum written here and unpacks it into a new
+# directory, so a changed download or cached copy fails instead of running.
 #
 # Usage:
 #   check-secrets.sh                 every tracked file, as staged in the index
@@ -36,28 +36,33 @@ sha256() {
   if command -v sha256sum >/dev/null 2>&1; then sha256sum "$1"; else shasum -a 256 "$1"; fi | awk '{ print $1 }'
 }
 
-install_gitleaks() {
-  local os arch platform want_sha download_dir got_sha
-  case "$(uname -s)" in Linux) os=linux ;; Darwin) os=darwin ;; *) die "no gitleaks build for $(uname -s)" ;; esac
-  case "$(uname -m)" in x86_64 | amd64) arch=x64 ;; arm64 | aarch64) arch=arm64 ;; *) die "no gitleaks build for $(uname -m)" ;; esac
-  platform="${os}_${arch}"
-  want_sha="$(gitleaks_sha256 "$platform")" || die "no pinned checksum for $platform"
+case "$(uname -s)" in Linux) os=linux ;; Darwin) os=darwin ;; *) die "no gitleaks build for $(uname -s)" ;; esac
+case "$(uname -m)" in x86_64 | amd64) arch=x64 ;; arm64 | aarch64) arch=arm64 ;; *) die "no gitleaks build for $(uname -m)" ;; esac
+platform="${os}_${arch}"
+want_sha="$(gitleaks_sha256 "$platform")" || die "no pinned checksum for $platform"
+name="gitleaks_${GITLEAKS_VERSION}_${platform}.tar.gz"
+archive="${TOOLS_BIN:-$root/.tools/bin}/$name"
 
-  download_dir="$(mktemp -d)"
-  curl -fsSL --retry 3 -o "$download_dir/gitleaks.tar.gz" \
-    "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/gitleaks_${GITLEAKS_VERSION}_${platform}.tar.gz" ||
-    die "couldn't download gitleaks $GITLEAKS_VERSION"
-  got_sha="$(sha256 "$download_dir/gitleaks.tar.gz")"
-  [ "$got_sha" = "$want_sha" ] || die "gitleaks_${GITLEAKS_VERSION}_${platform}.tar.gz has checksum $got_sha, want $want_sha"
+scratch="$(mktemp -d)"
+trap 'rm -rf "$scratch"' EXIT
 
-  tar -xzf "$download_dir/gitleaks.tar.gz" -C "$download_dir" gitleaks || die "couldn't unpack gitleaks"
-  mkdir -p "$(dirname "$bin")"
-  mv "$download_dir/gitleaks" "$bin"
-  rm -rf "$download_dir"
+verify() {
+  local got_sha
+  got_sha="$(sha256 "$1")"
+  [ "$got_sha" = "$want_sha" ] || die "$1 has checksum $got_sha, want $want_sha. Delete it to download it again"
 }
 
-bin="${TOOLS_BIN:-$root/.tools/bin}/gitleaks-$GITLEAKS_VERSION"
-[ -x "$bin" ] || install_gitleaks
+if [ ! -f "$archive" ]; then
+  curl -fsSL --retry 3 -o "$scratch/$name" \
+    "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/$name" ||
+    die "couldn't download gitleaks $GITLEAKS_VERSION"
+  verify "$scratch/$name"
+  mkdir -p "$(dirname "$archive")"
+  mv "$scratch/$name" "$archive"
+fi
+verify "$archive"
+tar -xzf "$archive" -C "$scratch" gitleaks || die "couldn't unpack gitleaks"
+bin="$scratch/gitleaks"
 
 # gitleaks exits 1 on a finding. Any other non-zero exit is gitleaks failing.
 run_gitleaks() {
@@ -75,8 +80,7 @@ case "${1:-}" in
   "")
     # A copy of the index, so untracked files and .tools/ aren't scanned and
     # what's scanned is what would be committed.
-    tree="$(mktemp -d)"
-    trap 'rm -rf "$tree"' EXIT
+    tree="$scratch/tree"
     git checkout-index --all --prefix="$tree/" || die "couldn't copy the tracked files"
     run_gitleaks dir "$tree"
     ;;

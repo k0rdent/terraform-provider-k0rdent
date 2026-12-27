@@ -3,8 +3,6 @@
 //
 //	go run ./internal/tools/release tag
 //	    release-dispatch.yml's tag validation, from its environment
-//	go run ./internal/tools/release major TAG [PUBLISHED_TAG...]
-//	    the major version gate on its own
 //	go run ./internal/tools/release artifacts [DIR]
 //	    the layout, checksums and signature of a built release
 //	go run ./internal/tools/release signing-key public|secret KEYFILE
@@ -44,21 +42,12 @@ func environ(kvs []string) env {
 
 func run(args []string, e env, stdout, stderr io.Writer) int {
 	if len(args) == 0 {
-		fmt.Fprintln(stderr, "usage: release tag|major|artifacts|signing-key|signing-reminder ...")
+		fmt.Fprintln(stderr, "usage: release tag|artifacts|signing-key|signing-reminder ...")
 		return 2
 	}
 	switch args[0] {
 	case "tag":
 		return validateTag(tagValidation{env: e, gh: execGH(e), out: stdout})
-	case "major":
-		if len(args) < 2 {
-			fmt.Fprintln(stderr, "usage: release major TAG [PUBLISHED_TAG...]")
-			return 2
-		}
-		if majorGate(args[1], args[2:], e["RELEASE_ALLOW_MAJOR"] == "1", stdout, stderr) {
-			return 0
-		}
-		return 1
 	case "artifacts":
 		dir := "dist"
 		if len(args) > 1 {
