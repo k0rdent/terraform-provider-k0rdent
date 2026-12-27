@@ -1,0 +1,61 @@
+---
+page_title: "Set up a hardware walkthrough with a local build"
+subcategory: "Walkthroughs"
+description: |-
+  Build the provider from a chosen revision and use it in a dedicated run folder.
+---
+
+# Set up a hardware walkthrough with a local build
+
+Use a local build to test a provider revision in the [hardware walkthrough](walkthrough-hardware.md).
+
+## Build the provider and set the override
+
+From a source checkout, `walkthrough.sh setup` creates a run folder with a
+provider built at the chosen branch or commit. For example,
+`walkthrough.sh setup my-branch` tests that branch.
+
+Then for each run, name a new folder and build into it. Use a branch or
+commit in place of `origin/main` to test that instead. `chmod 700` makes the
+folder yours alone, since whoever can write `bin/` chooses the provider
+Terraform runs with your credential.
+
+```sh
+cd terraform-provider-k0rdent
+git fetch origin
+RUN=~/k0rdent-runs/2026-10-16-main
+mkdir -p $RUN/bin
+chmod 700 $RUN
+git worktree add --detach $RUN/provider origin/main
+cd $RUN/provider
+go build -o $RUN/bin/terraform-provider-k0rdent .
+cp -R examples/walkthrough $RUN/walkthrough
+```
+Last, create `$RUN/terraform.rc` in an editor, for example
+`nano $RUN/terraform.rc`, using the path `echo $RUN/bin` prints:
+
+```text
+provider_installation {
+  # Use the run folder's build instead of downloading the provider.
+  dev_overrides {
+    "k0rdent/k0rdent" = "/Users/you/k0rdent-runs/2026-10-16-main/bin"
+  }
+  # Every other provider installs as usual.
+  direct {}
+}
+```
+See [Build it](build-from-source.md#build-it) for more on the build and the
+override.
+
+## Save the scripts
+
+Save the script blocks as files before running them.
+Use the paths shown relative to the run folder. Then [go to the walkthrough](walkthrough-hardware.md#2-go-to-the-walkthrough).
+
+### `examples/walkthrough/setup.sh`
+
+{{ codefile "text" "examples/walkthrough/setup.sh" }}
+
+### `examples/walkthrough/walkthrough.sh`
+
+{{ codefile "text" "examples/walkthrough/walkthrough.sh" }}

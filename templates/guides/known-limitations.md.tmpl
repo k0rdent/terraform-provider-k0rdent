@@ -363,7 +363,7 @@ has to change to remove it. In short:
   The platform selects which nodes to remove when a pool shrinks.
 - Labels and taints on a node. The cluster resource sets each worker pool's
   `labels` and `taints`, the set the platform keeps for the pool's nodes. See
-  [Pool labels and taints](../resources/kubernetes_cluster.md#pool-labels-and-taints).
+  [Pool labels and taints](worker-pool-metadata.md).
   It reads and writes that set on the platform and never a Node, so Terraform
   can't detect changes on live nodes. A cluster's `tags` don't reach the
   nodes. After scaling or replacing nodes, run

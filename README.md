@@ -96,6 +96,7 @@ output "cluster_types" {
 | [Import](docs/guides/import.md) | Adopting existing objects |
 | [What happens during an apply](docs/guides/apply-lifecycle.md) | Interrupted runs, recovery and replacement |
 | [Remote state](docs/guides/remote-state.md) | Running from a remote backend in a pipeline |
+| [Worker pool labels and taints](docs/guides/worker-pool-metadata.md) | Ownership, drift and upgrades |
 | [ClusterType upgrades](docs/guides/cluster-type-upgrades.md) | Check platform support and move to a newer version |
 | [Hardcoded values](docs/guides/hardcoded-values.md) | Values you still have to write as literals |
 

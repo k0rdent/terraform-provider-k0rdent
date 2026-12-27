@@ -828,6 +828,7 @@ shellcheck: ## Shellcheck every script under scripts/ and examples/walkthrough/
 
 .PHONY: docs-check
 docs-check: $(TFPLUGINDOCS) ## Fail when generated provider documentation or its static assertions are stale
+	@$(MAKE) --no-print-directory changelog CHANGELOG_PUBLISH=1 | diff -u CHANGELOG.md -
 	@$(MAKE) --no-print-directory docs
 	@if ! git diff --quiet -- docs templates || \
 		[ -n "$$(git ls-files --others --exclude-standard -- docs templates)" ]; then \
@@ -859,8 +860,12 @@ changelog-check: ## Refuse a malformed .changelog/ entry. With CHANGELOG_PR and 
 	go run ./internal/tools/changelog -check -prefix $(PROVIDER_NAME)_
 
 .PHONY: changelog
-changelog: ## Print .changelog/ as a CHANGELOG.md section. VERSION=x.y.z, and CHANGELOG_DATE=YYYY-MM-DD for a release
+changelog: ## Render release entries, or the published changelog with CHANGELOG_PUBLISH=1
+ifeq ($(CHANGELOG_PUBLISH),1)
+	@go run ./internal/tools/changelog -prefix $(PROVIDER_NAME)_ -published
+else
 	@go run ./internal/tools/changelog -prefix $(PROVIDER_NAME)_ -version "$(VERSION)" -date "$(CHANGELOG_DATE)" -repo "$(CHANGELOG_REPO)"
+endif
 
 .PHONY: release-snapshot
 # scripts/run-goreleaser.sh fetches goreleaser and syft into a new directory

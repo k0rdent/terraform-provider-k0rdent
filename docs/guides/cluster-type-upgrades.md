@@ -37,7 +37,7 @@ Hosted control planes follow the same workflow and keep their HCPConfig settings
   the pool and key. Set that pool's `labels` or `taints` in `node_pool`,
   whichever carries the key, to a set without it, such as `{}` or `[]`, and
   apply that change. Then retry the upgrade. See
-  [Pool labels and taints](../resources/kubernetes_cluster.md#pool-labels-and-taints).
+  [Pool labels and taints](worker-pool-metadata.md).
 - An upgrade returns HTTP 409 with reason `CONFLICT_STATE` while a node
   replacement on a standalone control plane is incomplete. Ask your platform
   operator to add the replacement node, then retry the upgrade.

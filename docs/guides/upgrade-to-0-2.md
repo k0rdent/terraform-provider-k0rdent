@@ -19,6 +19,8 @@ Check for unexpected creates, deletes and replacements before applying.
 
 ## `resource/k0rdent_kubernetes_cluster`
 
+Set `api_version` or `K0RDENT_API_VERSION` to the full deployed version. Choose a positive `node_count` at creation for pools you expect to grow on a guarded API version.
+
 With provider v0.2.0, an empty worker pool can grow on API v1.3.2-rc.1
 and later supported 1.3.x builds. Among v1.3.2 prereleases, only builds
 tagged `rc.N` with N at least 1 support growth. On earlier 1.3.x builds,
@@ -78,7 +80,7 @@ and continue with the remaining changes. If the live binding moved to a
 different version, a field that the plan edits changed, or an affected pool's
 starting count was missing or changed, create a fresh plan with refresh
 enabled. The provider also stops a multi-step upgrade when the platform
-cannot confirm which execution completed the current step.
+can't confirm which execution completed the current step.
 
 An HTTP 403 with no reason or details can briefly interrupt the wait after a
 cluster create, scale, update, upgrade or delete that the provider sent, or
@@ -199,7 +201,7 @@ stores to be fully removed before the project can be deleted.
 Creating a subscription now fails if the organization already has an
 active subscription with the same URL and event types. For a replacement
 that uses `create_before_destroy`, use a different URL and accept both
-endpoints during the transition. To reuse the URL, remove
+endpoints during the transition. A `create_before_destroy` replacement can keep both subscriptions active during this overlap. To reuse the URL, remove
 `create_before_destroy` and allow a pause between deletion and creation.
 
 **Before**

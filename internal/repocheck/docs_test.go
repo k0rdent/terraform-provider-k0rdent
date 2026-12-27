@@ -21,6 +21,7 @@ func docsStubs(t *testing.T) (string, string) {
 		"go": `#!/bin/sh
 if [ "$1" = env ] && [ "$2" = GOOS ]; then echo linux; exit 0; fi
 if [ "$1" = env ] && [ "$2" = GOARCH ]; then echo amd64; exit 0; fi
+if [ "$1" = run ] && [ "$2" = ./internal/tools/changelog ]; then exec cat CHANGELOG.md; fi
 if [ "$1" = run ]; then exit 0; fi
 if [ "$1" = build ]; then
   while [ "$#" -gt 0 ]; do

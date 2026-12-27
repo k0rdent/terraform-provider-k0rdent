@@ -11,6 +11,7 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+	"text/template"
 	"time"
 
 	"github.com/go-git/go-git/v5"
@@ -455,17 +456,47 @@ func readFile(path string) ([]byte, error) {
 	return root.ReadFile(filepath.Base(path))
 }
 
+// renderPublished keeps the curated release sections while taking shared
+// wording from the numbered entries used to render new releases.
+func renderPublished(dir string, notes []Note) (string, error) {
+	const source = ".published.md"
+	body, err := readFile(filepath.Join(dir, source))
+	if err != nil {
+		return "", err
+	}
+	entry := func(issue, prefix string) (string, error) {
+		var matches []Note
+		for _, note := range notes {
+			if note.Issue == issue && strings.HasPrefix(note.Body, prefix) {
+				matches = append(matches, note)
+			}
+		}
+		if len(matches) != 1 {
+			return "", fmt.Errorf("entry %s.txt has %d notes beginning %q, want one", issue, len(matches), prefix)
+		}
+		return matches[0].Body, nil
+	}
+	tmpl, err := template.New(source).Funcs(template.FuncMap{"entry": entry}).Parse(string(body))
+	if err != nil {
+		return "", err
+	}
+	var out strings.Builder
+	err = tmpl.Execute(&out, nil)
+	return out.String(), err
+}
+
 func main() {
 	var (
-		dir     = flag.String("dir", ".changelog", "the directory of entries")
-		prefix  = flag.String("prefix", "", "the provider's type prefix, which the Makefile gives as $(PROVIDER_NAME)_")
-		doCheck = flag.Bool("check", false, "validate every entry, and the pull request's own when -pr is set")
-		pr      = flag.String("pr", os.Getenv("CHANGELOG_PR"), "the pull request number (default $CHANGELOG_PR)")
-		base    = flag.String("base", os.Getenv("CHANGELOG_BASE"), "the commit the pull request is based on (default $CHANGELOG_BASE)")
-		labelsF = flag.String("labels", os.Getenv("CHANGELOG_LABELS"), "the pull request's labels, a JSON array or a comma-separated list (default $CHANGELOG_LABELS)")
-		version = flag.String("version", "", "the version heading to render, such as 0.2.0")
-		date    = flag.String("date", "", "the release date, YYYY-MM-DD. Without one the section is headed (Unreleased)")
-		repo    = flag.String("repo", "", "the repository URL pull request links go to")
+		dir       = flag.String("dir", ".changelog", "the directory of entries")
+		prefix    = flag.String("prefix", "", "the provider's type prefix, which the Makefile gives as $(PROVIDER_NAME)_")
+		published = flag.Bool("published", false, "render the published changelog")
+		doCheck   = flag.Bool("check", false, "validate every entry, and the pull request's own when -pr is set")
+		pr        = flag.String("pr", os.Getenv("CHANGELOG_PR"), "the pull request number (default $CHANGELOG_PR)")
+		base      = flag.String("base", os.Getenv("CHANGELOG_BASE"), "the commit the pull request is based on (default $CHANGELOG_BASE)")
+		labelsF   = flag.String("labels", os.Getenv("CHANGELOG_LABELS"), "the pull request's labels, a JSON array or a comma-separated list (default $CHANGELOG_LABELS)")
+		version   = flag.String("version", "", "the version heading to render, such as 0.2.0")
+		date      = flag.String("date", "", "the release date, YYYY-MM-DD. Without one the section is headed (Unreleased)")
+		repo      = flag.String("repo", "", "the repository URL pull request links go to")
 	)
 	flag.Parse()
 	if *prefix == "" {
@@ -473,24 +504,20 @@ func main() {
 	}
 
 	if *doCheck {
-		problems := check(*dir, *prefix)
-		pull := strings.TrimSpace(*pr)
-		if pull != "" {
-			if strings.TrimSpace(*base) == "" {
-				fail("CHANGELOG_PR needs CHANGELOG_BASE, the commit the pull request is based on, to tell what it changed")
-			}
-			changes, err := diffChanges(".", strings.TrimSpace(*base), *dir)
-			if err != nil {
-				fail(err.Error())
-			}
-			problems = append(problems, prCheck(pull, labels(*labelsF), changes)...)
-		}
-		failOn(problems, fmt.Sprintf("%d problem(s)", len(problems)))
-		notes, _ := load(*dir, *prefix)
-		fmt.Printf("changelog: %d note(s) in %s, all well formed\n", len(notes), *dir)
+		checkCommand(*dir, *prefix, *pr, *base, *labelsF)
 		return
 	}
 
+	if *published {
+		notes, problems := load(*dir, *prefix)
+		failOn(problems, "fix the entries before rendering them")
+		output, err := renderPublished(*dir, notes)
+		if err != nil {
+			fail(err.Error())
+		}
+		fmt.Print(output)
+		return
+	}
 	if *version == "" || *repo == "" {
 		fail("-version and -repo are required to render")
 	}
@@ -513,6 +540,24 @@ func main() {
 		fail(err.Error())
 	}
 	fmt.Print(render(notes, *version, *date, *repo))
+}
+
+func checkCommand(dir, prefix, pr, base, labelsF string) {
+	problems := check(dir, prefix)
+	pull := strings.TrimSpace(pr)
+	if pull != "" {
+		if strings.TrimSpace(base) == "" {
+			fail("CHANGELOG_PR needs CHANGELOG_BASE, the commit the pull request is based on, to tell what it changed")
+		}
+		changes, err := diffChanges(".", strings.TrimSpace(base), dir)
+		if err != nil {
+			fail(err.Error())
+		}
+		problems = append(problems, prCheck(pull, labels(labelsF), changes)...)
+	}
+	failOn(problems, fmt.Sprintf("%d problem(s)", len(problems)))
+	notes, _ := load(dir, prefix)
+	fmt.Printf("changelog: %d note(s) in %s, all well formed\n", len(notes), dir)
 }
 
 func fail(msg string) {

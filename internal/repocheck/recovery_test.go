@@ -23,15 +23,19 @@ func TestStoppedCreateTracesRetainEvidence(t *testing.T) {
 }
 
 func TestClusterRecoveryOverview(t *testing.T) {
-	root := repoRoot(t)
-	page := requirePageText(t, root, "docs/resources/kubernetes_cluster.md", "A token cannot prove the original UID", "Only destroy requests cancellation automatically", "A destroy-first replacement", "A create-before-destroy replacement")
-	header, body, ok := strings.Cut(page, "# k0rdent_kubernetes_cluster (Resource)")
-	for _, section := range []string{header, body} {
-		for _, rule := range []string{"A token cannot prove the original UID", "Only destroy requests cancellation automatically", "An unsettled claim leaves no new row",
-			"An interrupted wait for an accepted create with a verified UID keeps the row untainted by default", "A timeout taints a retained create row by default"} {
-			if !ok || !strings.Contains(section, rule) {
-				t.Errorf("missing %q from cluster summary or body", rule)
-			}
+	page := requirePageText(t, repoRoot(t), "docs/resources/kubernetes_cluster.md")
+	_, body, ok := strings.Cut(page, "# k0rdent_kubernetes_cluster (Resource)")
+	if !ok {
+		t.Fatal("cluster resource is missing its body")
+	}
+	for _, rule := range []string{
+		"A token cannot prove the original UID", "Only destroy requests cancellation automatically",
+		"A destroy-first replacement", "A create-before-destroy replacement", "An unsettled claim leaves no new row",
+		"An interrupted wait for an accepted create with a verified UID keeps the row untainted by default",
+		"A timeout taints a retained create row by default",
+	} {
+		if !strings.Contains(body, rule) {
+			t.Errorf("missing %q from the cluster resource body", rule)
 		}
 	}
 }

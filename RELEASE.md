@@ -204,12 +204,14 @@ command ignores saved Go settings. Each named test must report a pass.
 
    Then, like any fix, `main` first:
 
-   - Open a pull request to `main` that adds that section under the preamble,
-     above the previous release, and deletes the `.changelog/<number>.txt`
-     files it used. Keep `.changelog/README.md`, and keep any entry the
-     release branch doesn't have. Keep an Unreleased section for the next
-     version. Run `make docs` and include the regenerated Registry release
-     notes in the same pull request.
+   - Open a pull request to `main` that adds that section to
+     `.changelog/.published.md`, above the previous release. Keep an Unreleased
+     section for the next version. Remove the numbered entries used in the
+     final release after including their rendered text in the published source.
+     Keep any entries that the release branch doesn't have.
+   - Run `make changelog CHANGELOG_PUBLISH=1 > CHANGELOG.md` and `make docs`.
+     Include the regenerated changelog and Registry release notes in the
+     same pull request.
    - Backport it to the release branch with `git cherry-pick -x`, so both
      branches carry the same section and neither renders those entries again.
    - A new major also needs a migration in `docs/public-compatibility.md` for
