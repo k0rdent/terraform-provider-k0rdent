@@ -1,0 +1,3 @@
+```release-note:bug
+action/k0rdent_instance_power: Reject power action replies that identify a different instance, region or project
+```

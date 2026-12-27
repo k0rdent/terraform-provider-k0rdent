@@ -5,7 +5,9 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"regexp"
 	"strconv"
+	"strings"
 
 	"github.com/hashicorp/terraform-plugin-framework-timeouts/action/timeouts"
 	"github.com/hashicorp/terraform-plugin-framework-validators/stringvalidator"
@@ -17,6 +19,7 @@ import (
 	"github.com/hashicorp/terraform-plugin-log/tflog"
 
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent"
+	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent/instance"
 )
 
 var (
@@ -35,6 +38,7 @@ type instancePowerModel struct {
 	Region     types.String   `tfsdk:"region"`
 	Project    types.String   `tfsdk:"project"`
 	InstanceID types.String   `tfsdk:"instance_id"`
+	ServerSlug types.String   `tfsdk:"server_slug"`
 	Action     types.String   `tfsdk:"action"`
 	Timeouts   timeouts.Value `tfsdk:"timeouts"`
 }
@@ -65,9 +69,10 @@ func (a *instancePowerAction) Schema(ctx context.Context, _ action.SchemaRequest
 			"platform learns of afterwards, such as the machine's controller refusing it, shows on the `" +
 			ResourceName(instanceDataSourceSuffix) +
 			"` data source as `last_power_action_error`.\n\nA plan that invokes it reads the instance and " +
-			"warns what it will do. After accepting a power action, the platform temporarily refuses " +
+			"warns what it will do. The provider checks the instance again before every attempt. " +
+			"It can retry a rate limit refusal before acceptance. After accepting a power action, the platform temporarily refuses " +
 			"another for the same machine. The action fails, reports the wait time and sends nothing " +
-			"further. It's never sent again on its own: a power action twice isn't the same as once. The " +
+			"further. The provider never repeats an accepted action or one whose outcome is unknown. The " +
 			"action fails without changing anything if the instance is missing or deleted. It also fails if " +
 			"the platform can't confirm ownership of the machine or the machine lacks power control.\n\nBound " +
 			"to a resource with `action_trigger`, it runs each time one of the trigger's `events` happens " +
@@ -84,6 +89,15 @@ func (a *instancePowerAction) Schema(ctx context.Context, _ action.SchemaRequest
 					ResourceName(instancesDataSourceSuffix) + "` data source reports its `id`.",
 				Validators: []validator.String{urlSafeIdentifier, stringvalidator.RegexMatches(instanceIDPattern,
 					"must be inst- and 32 lower-case hex digits, as the instances data source reports it")},
+			},
+			"server_slug": schema.StringAttribute{
+				Optional: true,
+				MarkdownDescription: "An optional check on the machine's registered name. " +
+					"Use `instances[0].server_slug` for the first instance. " +
+					"If you set it, the name must match before each attempt. " +
+					"The provider always checks the instance ID and UID.",
+				Validators: []validator.String{stringvalidator.RegexMatches(regexp.MustCompile(`[\p{L}\p{N}]`),
+					"must contain at least one letter or digit")},
 			},
 			nameAction: schema.StringAttribute{
 				Required: true,
@@ -123,7 +137,7 @@ func (a *instancePowerAction) ModifyPlan(ctx context.Context, req action.ModifyP
 	if resp.Diagnostics.HasError() {
 		return
 	}
-	if data.InstanceID.IsNull() || data.InstanceID.IsUnknown() || data.Action.IsNull() || data.Action.IsUnknown() {
+	if !hasKnownValue(data.InstanceID) || !hasKnownValue(data.Action) || data.ServerSlug.IsUnknown() {
 		return
 	}
 	target, ok := knownTarget(a.meta, data.Region, data.Project)
@@ -131,8 +145,10 @@ func (a *instancePowerAction) ModifyPlan(ctx context.Context, req action.ModifyP
 		return // the invoke reports it
 	}
 	id := data.InstanceID.ValueString()
-	got, err := a.meta.instanceScope().Client.GetInstance(ctx, target.region, target.project, id, nil)
+	run := powerRun{meta: a.meta, target: target, id: id, server: data.ServerSlug.ValueStringPointer()}
+	got, err := run.readTarget(ctx)
 	if err != nil {
+		addAdvisedError(&resp.Diagnostics, "Could not verify the power target", powerTargetAdvice, err)
 		return
 	}
 	resp.Diagnostics.AddWarning(
@@ -160,7 +176,7 @@ func (a *instancePowerAction) Invoke(ctx context.Context, req action.InvokeReque
 	}
 	run := powerRun{
 		meta: a.meta, target: target,
-		id: data.InstanceID.ValueString(), action: data.Action.ValueString(),
+		id: data.InstanceID.ValueString(), server: data.ServerSlug.ValueStringPointer(), action: data.Action.ValueString(),
 		send: resp.SendProgress, diags: &resp.Diagnostics,
 	}
 	run.power(ctx)
@@ -170,6 +186,7 @@ type powerRun struct {
 	meta   *Meta
 	target clusterTarget
 	id     string
+	server *string
 	action string
 	send   func(action.InvokeProgressEvent)
 	diags  *diag.Diagnostics
@@ -185,10 +202,55 @@ func (p powerRun) say(ctx context.Context, format string, args ...any) {
 
 const powerFailed = "Could not send the power action"
 
-func (p powerRun) power(ctx context.Context) {
-	p.say(ctx, "Sending %s to instance %s.", p.action, p.id)
-	got, err := p.meta.instanceScope().Client.ExecuteInstancePowerAction(ctx, p.target.region, p.target.project, p.id, p.action)
+const powerTargetAdvice = "Check the instance ID and any server slug you set, then plan again. No power action was dispatched."
+
+func (p powerRun) readTarget(ctx context.Context) (instance.Observation, error) {
+	result, err := p.meta.instanceScope().Client.GetInstanceWithResponse(ctx, p.target.region, p.target.project, p.id, nil)
 	if err != nil {
+		return instance.Observation{}, err
+	}
+	if err := checkWire(ctx, p.target, p.id, result.Answer.Body, result.Answer.HTTP); err != nil {
+		return instance.Observation{}, err
+	}
+	got := result.Value
+	switch {
+	case deref(got.Id) != p.id || got.Uid == nil || "inst-"+strings.ReplaceAll(got.Uid.String(), "-", "") != p.id:
+		return instance.Observation{}, errors.New("the instance ID and UID do not confirm the requested instance")
+	case p.server != nil && (strings.TrimSpace(*p.server) == "" || deref(got.ServerSlug) != *p.server):
+		return instance.Observation{}, errors.New("the instance does not identify the requested server")
+	}
+	if err := powerLifecycleError(got); err != nil {
+		return instance.Observation{}, err
+	}
+	return got, nil
+}
+
+func powerLifecycleError(got instance.Observation) error {
+	switch {
+	case got.DeletedAt != nil || got.State == nil || !got.State.Valid() || *got.State == k0rdent.InstanceStateUnknown:
+		return errors.New("the instance does not report a live machine")
+	case *got.State == k0rdent.InstanceStateDeleting || *got.State == k0rdent.InstanceStateDeleted || *got.State == k0rdent.InstanceStateDeprovisioning:
+		return errors.New("the instance is being released")
+	case got.Execution != nil && got.Execution.CompletedAt == nil && got.Execution.Type == k0rdent.InstanceExecutionTypeDeprovision:
+		return errors.New("the platform has accepted deprovisioning for the instance")
+	}
+	return nil
+}
+
+func (p powerRun) power(ctx context.Context) {
+	first, err := p.readTarget(ctx)
+	if err != nil {
+		addAdvisedError(p.diags, powerFailed, powerTargetAdvice, err)
+		return
+	}
+	ctx = withPermit(ctx, p.verifyTarget(first))
+	p.say(ctx, "Sending %s to instance %s.", p.action, p.id)
+	got, err := p.sendPower(ctx)
+	if err != nil {
+		if check, ok := errors.AsType[powerTargetError](err); ok {
+			addAdvisedError(p.diags, powerFailed, powerTargetAdvice, check.error)
+			return
+		}
 		addAdvisedError(p.diags, powerFailed, p.refusalAdvice(err), err)
 		return
 	}
@@ -200,6 +262,30 @@ func (p powerRun) power(ctx context.Context) {
 		"The platform doesn't report when the machine gets there.", p.action, p.id, state)
 }
 
+type powerTargetError struct{ error }
+
+func (p powerRun) verifyTarget(first instance.Observation) writePermit {
+	return func(ctx context.Context) error {
+		now, err := p.readTarget(ctx)
+		if err != nil {
+			return powerTargetError{err}
+		}
+		if uidOf(first.ReservationUuid) != uidOf(now.ReservationUuid) ||
+			uidOf(first.InstanceGroupUuid) != uidOf(now.InstanceGroupUuid) ||
+			uidOf(first.ClusterUuid) != uidOf(now.ClusterUuid) ||
+			deref(first.Hostname) != deref(now.Hostname) {
+			return powerTargetError{errors.New("the instance's reservation, owner or host changed before dispatch")}
+		}
+		return nil
+	}
+}
+
+func (p powerRun) sendPower(ctx context.Context) (instance.Observation, error) {
+	return managedWrite(ctx, func(ctx context.Context) (instance.Observation, error) {
+		return p.meta.instanceScope().Client.ExecuteInstancePowerAction(ctx, p.target.region, p.target.project, p.id, p.action)
+	})
+}
+
 func (p powerRun) refusalAdvice(err error) string {
 	apiErr, ok := errors.AsType[*k0rdent.APIError](err)
 	if !ok || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
@@ -209,6 +295,26 @@ func (p powerRun) refusalAdvice(err error) string {
 	switch {
 	case status == 0 || status/100 == 2 || status >= 500:
 		return p.mayHaveLanded()
+	}
+	if advice := p.powerReasonAdvice(apiErr); advice != "" {
+		return advice
+	}
+	switch status {
+	case http.StatusGone:
+		return fmt.Sprintf("Instance `%s` was deleted, so there's no machine to act on, and nothing was sent. "+
+			"Remove the action or point `instance_id` at an instance that exists.", p.id)
+	case http.StatusNotFound:
+		return fmt.Sprintf("There's no instance `%s` in project `%s`, region `%s`, so nothing was sent. Check "+
+			"`instance_id`, and `region` and `project` or the provider's.", p.id, p.target.project, p.target.region)
+	case http.StatusUnauthorized, http.StatusForbidden:
+		return "The platform refused the credential. Nothing was sent. A power action needs a role that may " +
+			"change instances in this project."
+	}
+	return ""
+}
+
+func (p powerRun) powerReasonAdvice(apiErr *k0rdent.APIError) string {
+	switch {
 	case apiErr.HasReason(powerActionInFlight):
 		wait := "the platform's guard interval"
 		if s, ok := retryAfterSeconds(apiErr); ok {
@@ -232,15 +338,6 @@ func (p powerRun) refusalAdvice(err error) string {
 	case apiErr.HasReason(powerTargetUnreachable):
 		return fmt.Sprintf("Instance `%s` exists, but the platform no longer knows the machine it records. "+
 			"Nothing was sent. Read the instance's `state` and `state_message`.", p.id)
-	case status == http.StatusGone:
-		return fmt.Sprintf("Instance `%s` was deleted, so there's no machine to act on, and nothing was sent. "+
-			"Remove the action or point `instance_id` at an instance that exists.", p.id)
-	case status == http.StatusNotFound:
-		return fmt.Sprintf("There's no instance `%s` in project `%s`, region `%s`, so nothing was sent. Check "+
-			"`instance_id`, and `region` and `project` or the provider's.", p.id, p.target.project, p.target.region)
-	case status == http.StatusUnauthorized || status == http.StatusForbidden:
-		return "The platform refused the credential. Nothing was sent. A power action needs a role that may " +
-			"change instances in this project."
 	}
 	return ""
 }

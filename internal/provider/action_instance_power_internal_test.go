@@ -2,14 +2,17 @@ package provider
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/hashicorp/terraform-plugin-framework/action"
+	"github.com/hashicorp/terraform-plugin-go/tfprotov6"
 	"github.com/hashicorp/terraform-plugin-go/tftypes"
 
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent"
@@ -25,40 +28,32 @@ type powerAPI struct {
 	hang          bool
 	withRateLimit bool
 
-	mu    sync.Mutex
-	sent  []string // the action in each power request's path
-	reads int
+	mu      sync.Mutex
+	sent    []string // the action in each power request's path
+	after   func(string, map[string]any)
+	traffic []string
 }
 
 func (a *powerAPI) serve(t *testing.T) *httptest.Server {
 	t.Helper()
 	const path = "/v1/regions/test/projects/test/compute/instances/" + testPowerInstance
-	instance := map[string]any{"id": testPowerInstance, "state": "running", "hostname": "srv-gpu-1"}
+	instance := map[string]any{
+		"id": testPowerInstance, "uid": "fedcba09-8765-4321-fedc-ba0987654321", "state": "running",
+		"hostname": "srv-gpu-1", "serverSlug": "gpu-1", "selfLink": path,
+	}
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		a.mu.Lock()
 		defer a.mu.Unlock()
+		a.traffic = append(a.traffic, r.Method)
+		if a.after != nil {
+			defer a.after(r.Method, instance)
+		}
 		switch {
 		case r.Method == http.MethodGet && r.URL.Path == path:
-			a.reads++
 			writeTestJSON(t, w, http.StatusOK, instance)
 		case r.Method == http.MethodPost && strings.HasPrefix(r.URL.Path, path+"/"):
 			a.sent = append(a.sent, strings.TrimPrefix(r.URL.Path, path+"/"))
-			if a.hang {
-				// Let go after a while, so a client that never gives up
-				// fails the test rather than hanging it.
-				a.mu.Unlock()
-				select {
-				case <-r.Context().Done():
-				case <-time.After(5 * time.Second):
-				}
-				a.mu.Lock()
-				return
-			}
-			if a.refuse != nil {
-				a.refuse(w)
-				return
-			}
-			writeTestJSON(t, w, http.StatusAccepted, instance)
+			a.answerPower(t, w, r, instance)
 		default:
 			writeTestError(t, w, http.StatusNotFound, "not found: instance")
 		}
@@ -67,13 +62,30 @@ func (a *powerAPI) serve(t *testing.T) *httptest.Server {
 	return server
 }
 
-// seen returns what the fake has been sent and how often it was read, under
-// the lock its handler holds: a dropped connection can leave the handler
-// running after the client has given up.
-func (a *powerAPI) seen() (sent []string, reads int) {
+func (a *powerAPI) answerPower(t *testing.T, w http.ResponseWriter, r *http.Request, instance map[string]any) {
+	if a.hang {
+		// Let go after a while, so a client that never gives up
+		// fails the test rather than hanging it.
+		a.mu.Unlock()
+		select {
+		case <-r.Context().Done():
+		case <-time.After(5 * time.Second):
+		}
+		a.mu.Lock()
+		return
+	}
+	if a.refuse != nil {
+		a.refuse(w)
+		return
+	}
+	writeTestJSON(t, w, http.StatusAccepted, instance)
+}
+
+// A dropped connection can leave the handler running after the client returns.
+func (a *powerAPI) seen() []string {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	return append([]string(nil), a.sent...), a.reads
+	return append([]string(nil), a.sent...)
 }
 
 func (a *powerAPI) action(t *testing.T) *instancePowerAction {
@@ -97,7 +109,7 @@ func (a *powerAPI) actionWaiting(t *testing.T, wait time.Duration) *instancePowe
 }
 
 func powerConfig(verb string) map[string]tftypes.Value {
-	return map[string]tftypes.Value{"instance_id": str(testPowerInstance), "action": str(verb)}
+	return map[string]tftypes.Value{"instance_id": str(testPowerInstance), "server_slug": str("gpu-1"), "action": str(verb)}
 }
 
 func (a *powerAPI) invoke(t *testing.T, verb string) invoked {
@@ -144,6 +156,53 @@ func powerRefusal(t *testing.T, status int, reason string, headers map[string]st
 // landedAdvice is what only mayHaveLanded says.
 const landedAdvice = "may or may not have run"
 
+// The original action example supplies just instance_id and action. Validate
+// through the protocol because calling ModifyPlan alone skips required inputs.
+func TestPowerActionUpgradeWithoutServerSlug(t *testing.T) {
+	t.Parallel()
+	api := &powerAPI{}
+	// The plan sees the registered name, but the invocation need not receive it.
+	api.after = func(_ string, row map[string]any) { delete(row, "serverSlug") }
+	act := api.action(t)
+	config := actionConfig(t, act, map[string]tftypes.Value{
+		"instance_id": str(testPowerInstance), "action": str("powerCycle"),
+	})
+	raw, err := tfprotov6.NewDynamicValue(config.Raw.Type(), config.Raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	server, ok := protocolServer(t).(tfprotov6.ActionServer)
+	if !ok {
+		t.Fatal("provider does not support actions")
+	}
+	valid, err := server.ValidateActionConfig(t.Context(), &tfprotov6.ValidateActionConfigRequest{
+		ActionType: ResourceName(instancePowerActionSuffix), Config: &raw,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if errs := diagnosticErrors(valid.Diagnostics); len(errs) != 0 {
+		t.Fatalf("validate: %v", errs)
+	}
+
+	var plan action.ModifyPlanResponse
+	act.ModifyPlan(t.Context(), action.ModifyPlanRequest{Config: config}, &plan)
+	if plan.Diagnostics.HasError() || plan.Diagnostics.WarningsCount() != 1 {
+		t.Fatalf("plan: %v", plan.Diagnostics)
+	}
+	api.checkTraffic(t, "GET")
+
+	var resp action.InvokeResponse
+	act.Invoke(t.Context(), action.InvokeRequest{Config: config}, &resp)
+	if resp.Diagnostics.HasError() {
+		t.Fatalf("invoke: %v", resp.Diagnostics)
+	}
+	api.checkTraffic(t, "GET", "GET", "GET", "POST")
+	if sent := api.seen(); !slices.Equal(sent, []string{"powerCycle"}) {
+		t.Errorf("sent %q, want one powerCycle", sent)
+	}
+}
+
 // An accepted action is sent once, on the path the contract names, and the
 // invoke ends at the 202 without reading the instance again: nothing the
 // platform reports would say the machine got there.
@@ -154,13 +213,11 @@ func TestThePowerActionIsSentOnceAndNotWaitedOn(t *testing.T) {
 	if got.diags.HasError() {
 		t.Fatalf("invoke: %v", got.diags.Errors())
 	}
-	sent, reads := api.seen()
+	sent := api.seen()
 	if len(sent) != 1 || sent[0] != "powerCycle" {
 		t.Errorf("sent %q, want one powerCycle", sent)
 	}
-	if reads != 0 {
-		t.Errorf("read the instance %d times after the 202, want none", reads)
-	}
+	api.checkTraffic(t, "GET", "GET", "POST")
 	said := got.said()
 	for _, want := range []string{"accepted powerCycle", "`running`", "doesn't report when the machine gets there"} {
 		if !strings.Contains(said, want) {
@@ -171,6 +228,29 @@ func TestThePowerActionIsSentOnceAndNotWaitedOn(t *testing.T) {
 
 func TestPowerActionRetriesATransportDeferral(t *testing.T) {
 	t.Parallel()
+	api := deferredPowerAPI(t)
+	got := api.invoke(t, "powerCycle")
+	if got.diags.HasError() {
+		t.Fatalf("invoke after a 429: %v", got.diags.Errors())
+	}
+	sent := api.seen()
+	if len(sent) != 2 || sent[0] != "powerCycle" || sent[1] != "powerCycle" {
+		t.Errorf("sent %q, want two requests for one invocation", sent)
+	}
+	api.checkTraffic(t, "GET", "GET", "POST", "GET", "POST")
+}
+
+func (a *powerAPI) checkTraffic(t *testing.T, want ...string) {
+	t.Helper()
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if !slices.Equal(a.traffic, want) {
+		t.Errorf("traffic %v, want %v", a.traffic, want)
+	}
+}
+
+func deferredPowerAPI(t *testing.T) *powerAPI {
+	t.Helper()
 	deferral := powerRefusal(t, http.StatusTooManyRequests, "", map[string]string{"Retry-After": "0"}, nil)
 	api := &powerAPI{withRateLimit: true}
 	api.refuse = func(w http.ResponseWriter) {
@@ -180,16 +260,122 @@ func TestPowerActionRetriesATransportDeferral(t *testing.T) {
 		}
 		writeTestJSON(t, w, http.StatusAccepted, map[string]any{"id": testPowerInstance})
 	}
-	got := api.invoke(t, "powerCycle")
-	if got.diags.HasError() {
-		t.Fatalf("invoke after a 429: %v", got.diags.Errors())
+	return api
+}
+
+func TestPowerActionApplicationRetry(t *testing.T) {
+	t.Parallel()
+	t.Run("withSlug", func(t *testing.T) { checkPowerApplicationRetry(t, ptr("gpu-1")) })
+	t.Run("withoutSlug", func(t *testing.T) { checkPowerApplicationRetry(t, nil) })
+}
+
+func checkPowerApplicationRetry(t *testing.T, server *string) {
+	t.Helper()
+	api := deferredPowerAPI(t)
+	api.withRateLimit = false
+	api.after = func(method string, row map[string]any) {
+		if method == http.MethodPost {
+			row["reservationUuid"] = "01234567-89ab-cdef-0123-456789abcdef"
+		}
 	}
-	sent, reads := api.seen()
-	if len(sent) != 2 || sent[0] != "powerCycle" || sent[1] != "powerCycle" {
-		t.Errorf("sent %q, want two requests for one invocation", sent)
+	run := powerRun{meta: api.action(t).meta, target: clusterTarget{region: "test", project: "test"},
+		id: testPowerInstance, server: server, action: "powerOff"}
+	if _, err := run.sendPower(t.Context()); !errors.Is(err, errMissingProof) {
+		t.Fatalf("without a permit: %v", err)
 	}
-	if reads != 0 {
-		t.Errorf("read the instance %d times, want no power-state wait", reads)
+	first, err := run.readTarget(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := withPermit(t.Context(), run.verifyTarget(first))
+	_, err = run.sendPower(ctx)
+	if refusal, ok := errors.AsType[*k0rdent.APIError](err); !ok || refusal.StatusCode != http.StatusTooManyRequests {
+		t.Fatalf("want a deferred first attempt, got %v", err)
+	}
+	_, err = run.sendPower(ctx)
+	if refused, ok := errors.AsType[powerTargetError](err); !ok || refused.error == nil {
+		t.Fatalf("want a refused retry, got %v", err)
+	}
+	api.checkTraffic(t, "GET", "GET", "POST", "GET")
+}
+
+func TestPowerActionOwnershipFlip(t *testing.T) {
+	for field, replacement := range map[string]any{
+		"uid":        "01234567-89ab-cdef-0123-456789abcdef",
+		"serverSlug": "gpu-2",
+		"id":         "inst-0123456789abcdef0123456789abcdef",
+		"state":      "deleting",
+		"project":    "other",
+		"selfLink":   "/v1/regions/other/projects/test/compute/instances/" + testPowerInstance,
+		"deletedAt":  "2026-08-01T00:00:00Z",
+		"execution":  map[string]any{"type": "deprovision"},
+	} {
+		for _, when := range []string{"plan", "preflight", "429"} {
+			t.Run(when+"/"+field, func(t *testing.T) {
+				t.Parallel()
+				checkPowerFlip(t, when, field, replacement)
+			})
+		}
+	}
+	for _, field := range []string{"uid", "serverSlug", "state", "id"} {
+		t.Run("missing/"+field, func(t *testing.T) {
+			checkPowerFlip(t, "plan", field, nil)
+		})
+	}
+	for _, field := range []string{"reservationUuid", "instanceGroupUuid", "clusterUuid"} {
+		t.Run("429/"+field, func(t *testing.T) {
+			t.Parallel()
+			checkPowerFlip(t, "429", field, "01234567-89ab-cdef-0123-456789abcdef")
+		})
+	}
+}
+
+func checkPowerFlip(t *testing.T, when, field string, replacement any) {
+	t.Helper()
+	t.Run("withSlug", func(t *testing.T) {
+		checkPowerTarget(t, when, field, replacement, powerConfig("powerOff"))
+	})
+	// Only the configured machine check can detect a change to the slug alone.
+	if field != "serverSlug" {
+		t.Run("withoutSlug", func(t *testing.T) {
+			set := powerConfig("powerOff")
+			delete(set, "server_slug")
+			checkPowerTarget(t, when, field, replacement, set)
+		})
+	}
+}
+
+func checkPowerTarget(t *testing.T, when, field string, replacement any, set map[string]tftypes.Value) {
+	t.Helper()
+	api := &powerAPI{}
+	want := []string{"GET", "GET"}
+	changeAfter := "GET"
+	if when == "429" {
+		api = deferredPowerAPI(t)
+		want = []string{"GET", "GET", "POST", "GET"}
+		changeAfter = "POST"
+	}
+	api.after = func(method string, row map[string]any) {
+		if method == changeAfter {
+			row[field] = replacement
+		}
+	}
+	act := api.action(t)
+	config := actionConfig(t, act, set)
+	if when == "plan" {
+		var plan action.ModifyPlanResponse
+		act.ModifyPlan(t.Context(), action.ModifyPlanRequest{Config: config}, &plan)
+		if plan.Diagnostics.HasError() || plan.Diagnostics.WarningsCount() != 1 {
+			t.Fatal(plan.Diagnostics)
+		}
+		// A saved plan can run in a new provider process.
+		act = &instancePowerAction{meta: testClusterMeta(t, act.meta.Endpoint, time.Minute)}
+	}
+	var resp action.InvokeResponse
+	act.Invoke(t.Context(), action.InvokeRequest{Config: config}, &resp)
+	api.checkTraffic(t, want...)
+	if !resp.Diagnostics.HasError() || !strings.Contains(resp.Diagnostics.Errors()[0].Detail(), "No power action was dispatched") {
+		t.Errorf("expected refusal before dispatch, got %v", resp.Diagnostics)
 	}
 }
 
@@ -259,7 +445,7 @@ func TestAPowerActionPlanWarnsAndSendsNothing(t *testing.T) {
 			t.Errorf("the warning doesn't say %q: %s: %s", want, w.Summary(), w.Detail())
 		}
 	}
-	if sent, _ := api.seen(); len(sent) != 0 {
+	if sent := api.seen(); len(sent) != 0 {
 		t.Errorf("the plan sent %q", sent)
 	}
 }
@@ -313,7 +499,7 @@ func checkPowerRefusal(t *testing.T, refuse func(http.ResponseWriter), want stri
 	if want == landedAdvice && strings.Contains(said, "safe") {
 		t.Errorf("calls invoking again safe:\n%s", said)
 	}
-	if sent, _ := api.seen(); len(sent) != 1 {
+	if sent := api.seen(); len(sent) != 1 {
 		t.Errorf("sent the action %d times, want once", len(sent))
 	}
 }
