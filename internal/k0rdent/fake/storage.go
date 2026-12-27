@@ -609,9 +609,13 @@ func (o *objects) resolveGroupConsumer(entry fakeConsumer, status *fakeConsumerS
 
 	status.networkType = entry.Network.Type
 	if entry.Network.MacAddress != nil || entry.Network.GUID != nil {
-		narrowed, ok := narrowedAddresses(instances, *entry.Network)
-		if !ok {
+		narrowed, matched := narrowedAddresses(instances, *entry.Network)
+		if !matched {
 			return "the selector on " + entry.Ref + " matches no interface on any member of the group"
+		}
+		if len(narrowed) == 0 {
+			return "no member of instance group " + entry.Ref + " carries a grantable IPv4 address yet; " +
+				"attach it once its machines are addressed (group_no_ready_hosts)"
 		}
 		status.addresses, status.narrowed = narrowed, true
 		return ""

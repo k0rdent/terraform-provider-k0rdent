@@ -11,7 +11,11 @@ import (
 )
 
 func TestMain(m *testing.M) {
+	index, hasIndex := os.LookupEnv("GIT_INDEX_FILE")
 	testutil.IsolateGitEnv()
+	if hasIndex {
+		_ = os.Setenv("GIT_INDEX_FILE", index)
+	}
 	os.Exit(m.Run())
 }
 

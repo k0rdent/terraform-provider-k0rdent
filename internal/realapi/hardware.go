@@ -73,8 +73,9 @@ func (hw *hwRun) grow(r *tfRun, dir string) error {
 			continue
 		}
 		pool := slices.Sorted(maps.Keys(pools))[0]
-		if !poolIDShape.MatchString(pool) {
-			return fail("instance group pool %q has an invalid ID, want only lowercase letters, digits and hyphens", pool)
+		if len(pool) > k0rdent.InstanceGroupScaleRequestNodePoolsItemNodePoolMaxLength || !poolNameShape.MatchString(pool) {
+			return fail("instance group pool %q has an invalid name: use up to %d lowercase letters, digits and hyphens, starting with a letter and ending with a letter or digit",
+				pool, k0rdent.InstanceGroupScaleRequestNodePoolsItemNodePoolMaxLength)
 		}
 		p, ok := pools[pool].(map[string]any)
 		if !ok {
@@ -110,7 +111,7 @@ func LandscapeAPIVersion() (version, source string, err error) {
 
 var (
 	labelShape    = regexp.MustCompile(`^[a-z][a-z0-9-]{0,30}$`)
-	poolIDShape   = regexp.MustCompile(`^[a-z0-9-]+$`)
+	poolNameShape = regexp.MustCompile(k0rdent.InstanceGroupScaleRequestNodePoolsItemNodePoolPattern)
 	crashingTF    = regexp.MustCompile(`^Terraform v1\.16\.[0-4]$`)
 	createdLine   = regexp.MustCompile(`(?m)^([a-z0-9]+_[a-z_]*)\.[^:]*: Creation complete`)
 	loopbackHosts = regexp.MustCompile(`^(localhost(:.*)?|127\..*|\[::1\].*)$`)
@@ -204,6 +205,10 @@ func hardware(ctx context.Context, o *output, repo string) (err error) {
 	if err = os.Mkdir(hw.lock, 0o700); err != nil {
 		return fail("another hardware run against %s holds %s (pid %s). If none is running, remove the directory", hw.host, hw.lock, strings.TrimSpace(readText(filepath.Join(hw.lock, "pid"))))
 	}
+	defer func() {
+		_ = os.Remove(filepath.Join(hw.lock, "pid"))
+		_ = os.Remove(hw.lock)
+	}()
 	if err = os.WriteFile(filepath.Join(hw.lock, "pid"), []byte(strconv.Itoa(os.Getpid())+"\n"), 0o600); err != nil {
 		return err
 	}
@@ -234,8 +239,6 @@ func hardware(ctx context.Context, o *output, repo string) (err error) {
 		}
 		hw.cleanup(ctx)
 		hw.summary()
-		_ = os.Remove(filepath.Join(hw.lock, "pid"))
-		_ = os.Remove(hw.lock)
 		if sig := stoppedBy(ctx); sig != nil {
 			err = sig
 		}
@@ -264,7 +267,7 @@ func hardware(ctx context.Context, o *output, repo string) (err error) {
 		envVar("CLIENT_ID"): hw.clientID, envVar("CLIENT_SECRET"): hw.secret}, envVar("REGION"), envVar("PROJECT"), envVar("API_KEY"))
 
 	o.step("The fake: look/ and full-everything")
-	fake, err := start(t.fake, filepath.Join(hw.dir, "fake.log"), "-secrets-file", filepath.Join(hw.dir, "fake-secrets.env"))
+	fake, err := start(ctx, t.fake, filepath.Join(hw.dir, "fake.log"), "-secrets-file", filepath.Join(hw.dir, "fake-secrets.env"))
 	if err != nil {
 		return err
 	}
@@ -273,7 +276,7 @@ func hardware(ctx context.Context, o *output, repo string) (err error) {
 	if err != nil {
 		return err
 	}
-	rec, err := start(t.drift, filepath.Join(hw.dir, "fake.ndjson.log"), "record", "-upstream", fake.url, "-out", filepath.Join(hw.dir, "fake.ndjson"))
+	rec, err := start(ctx, t.drift, filepath.Join(hw.dir, "fake.ndjson.log"), "record", "-upstream", fake.url, "-out", filepath.Join(hw.dir, "fake.ndjson"))
 	if err != nil {
 		return err
 	}
@@ -291,7 +294,7 @@ func hardware(ctx context.Context, o *output, repo string) (err error) {
 	}
 
 	o.step("The landscape: look/ and full-everything on " + hw.host)
-	land, err := start(t.drift, filepath.Join(hw.dir, "real.ndjson.log"), "record", "-upstream", hw.endpoint, "-out", filepath.Join(hw.dir, "real.ndjson"))
+	land, err := start(ctx, t.drift, filepath.Join(hw.dir, "real.ndjson.log"), "record", "-upstream", hw.endpoint, "-out", filepath.Join(hw.dir, "real.ndjson"))
 	if err != nil {
 		return err
 	}
@@ -314,8 +317,7 @@ func hardware(ctx context.Context, o *output, repo string) (err error) {
 		hw.recordSays = "no record written: REAL_API_KEEP=1 skips the destroys, so the run isn't whole"
 		return errors.New(hw.recordSays)
 	}
-	raw := []byte(readText(hw.results))
-	if bytes.Contains(raw, []byte("\nFAIL")) || len(failedSteps(filepath.Join(hw.dir, "fake"))) > 0 || len(failedSteps(filepath.Join(hw.dir, "real"))) > 0 {
+	if !hardwareStepsPassed(o, hw.dir, hw.results) {
 		hw.recordSays = "no record written: a step failed. " + hwRecordFile + " is unchanged"
 		return errors.New(hw.recordSays)
 	}
@@ -339,6 +341,13 @@ func hardware(ctx context.Context, o *output, repo string) (err error) {
 	hw.recordSays = "wrote " + hwRecordFile + ". Commit it."
 	hw.r.result("PASS", "record", "covers: "+strings.Join(covered, " "))
 	return nil
+}
+
+func hardwareStepsPassed(o *output, dir, results string) bool {
+	fakePassed := passed(o, filepath.Join(dir, "fake"), "fake walkthroughs")
+	realPassed := passed(o, filepath.Join(dir, "real"), "hardware walkthroughs")
+	raw := []byte(readText(results))
+	return !bytes.Contains(raw, []byte("\nFAIL")) && fakePassed && realPassed
 }
 
 func (hw *hwRun) covered() []string {
@@ -580,41 +589,16 @@ func (hw *hwRun) landscapeLeft() (left, unread []string) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	defer cancel()
-	r, p := hw.region, hw.project
-	limit := k0rdent.Limit(100)
-	for _, k := range []struct {
-		path, key string
-		call      func(context.Context) (*http.Response, error)
-	}{
-		{"compute/clusters", "clusters", func(ctx context.Context) (*http.Response, error) {
-			return api.ListClusters(ctx, r, p, &k0rdent.ListClustersParams{Limit: &limit})
-		}},
-		{"compute/instance-groups", "instanceGroups", func(ctx context.Context) (*http.Response, error) {
-			return api.ListInstanceGroups(ctx, r, p, &k0rdent.ListInstanceGroupsParams{Limit: &limit})
-		}},
-		{"storage/file-stores", "fileStores", func(ctx context.Context) (*http.Response, error) {
-			return api.ListFileStores(ctx, r, p, &k0rdent.ListFileStoresParams{Limit: &limit})
-		}},
-		{"networking/networks", "networks", func(ctx context.Context) (*http.Response, error) {
-			return api.ListNetworks(ctx, r, p, &k0rdent.ListNetworksParams{Limit: &limit})
-		}},
-		{"networking/security-groups", "securityGroups", func(ctx context.Context) (*http.Response, error) {
-			return api.ListSecurityGroups(ctx, r, p, &k0rdent.ListSecurityGroupsParams{Limit: &limit})
-		}},
-	} {
-		body, err := get(ctx, k.call)
-		var found []map[string]any
-		if err == nil {
-			found, err = rows(body, k.key)
-		}
+	inventory := projectInventory{c: api, region: hw.region, project: hw.project}
+	base := "/v1/regions/" + hw.region + "/projects/" + hw.project + "/"
+	for _, collection := range inventory.collections() {
+		found, err := collection.inventoryList.rows(ctx)
 		if err != nil {
-			unread = append(unread, "could not list "+k.path)
-			continue
+			unread = append(unread, "could not list "+strings.TrimPrefix(collection.path, base))
 		}
 		for _, row := range found {
-			if id := field(row, "id"); strings.HasPrefix(id, hw.id) {
-				_, kind, _ := strings.Cut(k.path, "/")
-				left = append(left, kind+" "+id)
+			if strings.HasPrefix(row.ID, hw.id) {
+				left = append(left, collection.label+" "+row.ID)
 			}
 		}
 	}

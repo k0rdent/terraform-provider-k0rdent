@@ -153,6 +153,33 @@ func TestACreateInADeletingProjectAnswersAsRecorded(t *testing.T) {
 	}
 }
 
+func TestFileStoreOutlivesDeleteByTwoReads(t *testing.T) {
+	s := newState()
+	code, out := in(t, s.createFileStore, http.MethodPost, "r", "p", nil,
+		`{"id":"fs","shareType":"general","capacityGiB":10}`)
+	if code != http.StatusCreated {
+		t.Fatalf("create: %d %v", code, out)
+	}
+	for range settleAfter + 2 {
+		code, out = call(t, s.getFileStore, http.MethodGet, "fs", "")
+		if code == http.StatusOK && out["state"] == "active" {
+			break
+		}
+	}
+	if code, out = call(t, s.deleteFileStore, http.MethodDelete, "fs", ""); code != http.StatusNoContent {
+		t.Fatalf("delete: %d %v", code, out)
+	}
+	for read := 1; read <= 2; read++ {
+		code, out = call(t, s.getFileStore, http.MethodGet, "fs", "")
+		if code != http.StatusOK || out["state"] != "deleting" {
+			t.Errorf("read %d after DELETE: %d %v, want deleting", read, code, out)
+		}
+	}
+	if code, out = call(t, s.getFileStore, http.MethodGet, "fs", ""); code != http.StatusNotFound {
+		t.Errorf("read 3 after DELETE: %d %v, want 404", code, out)
+	}
+}
+
 // testRow is the least a row can be, so the table's own rules can be tested
 // without any one kind's.
 type testRow struct {

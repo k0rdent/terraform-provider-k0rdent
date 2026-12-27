@@ -315,6 +315,8 @@ type BindingWrite struct {
 	// UID is the identity known before the write or confirmed by its accepted reply.
 	// It is retained even when the binding itself cannot be read.
 	UID *uuid.UUID
+	// ReceiptUID is the UID actually present in the decoded receipt.
+	ReceiptUID *uuid.UUID
 	// ReceiptConflict means the accepted reply contradicts the requested VPC or binding.
 	ReceiptConflict error
 }
@@ -342,6 +344,7 @@ func (c BindingClient) SetVPCSecurityGroups(ctx context.Context, region, project
 		result.ReceiptConflict = err
 		return result, answer, err
 	}
+	result.ReceiptUID = observed.Uid
 	if observed.Uid == nil {
 		observed.Uid = expectedUID
 	} else if err := checkBindingUID(expectedUID, observed.Uid, answer, operation); err != nil {

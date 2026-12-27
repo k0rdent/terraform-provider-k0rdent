@@ -1,0 +1,83 @@
+```release-note:breaking-change
+resource/k0rdent_project: A destroy of a project also fails while one of its VPCs still has VPC peerings, naming each one, and when a VPC's peerings can't be listed. Set the provider's `delete_nonempty_projects = true` to delete the project anyway
+```
+
+```release-note:enhancement
+resource/k0rdent_kubernetes_cluster: Report a delete whose answer was lost to a gateway error or a dropped connection, on the first send or a resend, as one that may have run. The error lists any earlier lost answers and says which command to run again: `terraform apply` when the delete came from removing or replacing the cluster, otherwise `terraform destroy`
+```
+
+```release-note:enhancement
+resource/k0rdent_instance_group: Report a delete whose answer was lost to a gateway error or a dropped connection, on the first send or a resend, as one that may have run. The error lists any earlier lost answers and says which command to run again: `terraform apply` when the delete came from removing or replacing the instance group, otherwise `terraform destroy`
+```
+
+```release-note:enhancement
+resource/k0rdent_network: Report a delete whose answer was lost to a gateway error or a dropped connection, on the first send or a resend, as one that may have run. The error lists any earlier lost answers and says which command to run again: `terraform apply` when the delete came from removing or replacing the network, otherwise `terraform destroy`
+```
+
+```release-note:enhancement
+resource/k0rdent_subnet: Report a delete whose answer was lost to a gateway error or a dropped connection, on the first send or a resend, as one that may have run. The error lists any earlier lost answers and says which command to run again: `terraform apply` when the delete came from removing or replacing the subnet, otherwise `terraform destroy`
+```
+
+```release-note:enhancement
+resource/k0rdent_security_group: Report a delete whose answer was lost to a gateway error or a dropped connection, on the first send or a resend, as one that may have run. The error lists any earlier lost answers and says which command to run again: `terraform apply` when the delete came from removing or replacing the security group, otherwise `terraform destroy`
+```
+
+```release-note:enhancement
+resource/k0rdent_vpc_peering: Report a delete whose answer was lost to a gateway error or a dropped connection, on the first send or a resend, as one that may have run. The error lists any earlier lost answers and says which command to run again: `terraform apply` when the delete came from removing or replacing the VPC peering, otherwise `terraform destroy`
+```
+
+```release-note:enhancement
+resource/k0rdent_project: Report a delete whose answer was lost to a gateway error or a dropped connection, on the first send or a resend, as one that may have run. The error lists any earlier lost answers and says which command to run again: `terraform apply` when the delete came from removing or replacing the project, otherwise `terraform destroy`
+```
+
+```release-note:enhancement
+resource/k0rdent_file_store: Report a delete whose answer was lost to a gateway error or a dropped connection, on the first send or a resend, as one that may have run. The error lists any earlier lost answers and says which command to run again: `terraform apply` when the delete came from removing or replacing the file store, otherwise `terraform destroy`
+```
+
+```release-note:enhancement
+resource/k0rdent_webhook_subscription: Report a delete whose answer was lost to a gateway error or a dropped connection, on the first send or a resend, as one that may have run. The error lists any earlier lost answers and says which command to run again: `terraform apply` when the delete came from removing or replacing the subscription, otherwise `terraform destroy`
+```
+
+```release-note:enhancement
+resource/k0rdent_kubernetes_cluster: When a delete wait runs out on a tainted cluster, say to run the same command again, with a new plan in place of a saved one, since a raised `delete` timeout doesn't reach the destroy half of a replacement
+```
+
+```release-note:enhancement
+resource/k0rdent_instance_group: When a delete wait runs out on a tainted instance group, say to run the same command again, with a new plan in place of a saved one, since a raised `delete` timeout doesn't reach the destroy half of a replacement
+```
+
+```release-note:enhancement
+resource/k0rdent_network: When a delete wait runs out on a tainted network, say to run the same command again, with a new plan in place of a saved one, since a raised `delete` timeout doesn't reach the destroy half of a replacement
+```
+
+```release-note:enhancement
+resource/k0rdent_subnet: When a delete wait runs out on a tainted subnet, say to run the same command again, with a new plan in place of a saved one, since a raised `delete` timeout doesn't reach the destroy half of a replacement
+```
+
+```release-note:enhancement
+resource/k0rdent_security_group: When a delete wait runs out on a tainted security group, say to run the same command again, with a new plan in place of a saved one, since a raised `delete` timeout doesn't reach the destroy half of a replacement
+```
+
+```release-note:enhancement
+resource/k0rdent_vpc_peering: When a delete wait runs out on a tainted VPC peering, say to run the same command again, with a new plan in place of a saved one, since a raised `delete` timeout doesn't reach the destroy half of a replacement
+```
+
+```release-note:enhancement
+resource/k0rdent_project: When a delete wait runs out on a tainted project, say to run the same command again, with a new plan in place of a saved one, since a raised `delete` timeout doesn't reach the destroy half of a replacement
+```
+
+```release-note:enhancement
+resource/k0rdent_file_store: When a delete wait runs out on a tainted file store, say to run the same command again, with a new plan in place of a saved one, since a raised `delete` timeout doesn't reach the destroy half of a replacement
+```
+
+```release-note:bug
+resource/k0rdent_kubernetes_cluster: Fail with `The scale could not be confirmed`, naming each pool's node count, when the platform answers a scale without an execution ID and doesn't confirm the requested counts
+```
+
+```release-note:bug
+resource/k0rdent_webhook_subscription: Fix a create the platform accepted but doesn't list yet failing and leaving the subscription tainted. The create now warns, and a refresh keeps the subscription in state for a minute after the create before dropping it as gone
+```
+
+```release-note:bug
+resource/k0rdent_vpc_security_groups: Check the binding again before each attempt to return the VPC to its default security group, resends included, and leave it with a warning when something else changed it meanwhile
+```

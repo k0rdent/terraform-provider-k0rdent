@@ -10,6 +10,7 @@ import (
 	"io"
 	"maps"
 	"net/http"
+	"net/http/httptest"
 	"net/url"
 	"os"
 	"os/exec"
@@ -246,17 +247,26 @@ func (s *kindStack) claim(ctx context.Context) error {
 		return nil
 	}
 	fresh := os.Getenv("REAL_API_FRESH") == "1"
-	if made := s.kubectl("-n", "default", "get", "configmap", kindMarker, "-o", "jsonpath={.data.made-by}"); made == "" {
+	out, markerErr := exec.Command("kubectl", "--context", s.ctx, "-n", "default", "get", "configmap", kindMarker, "-o", "json").Output() //nolint:gosec // the stack's own context
+	var marker struct {
+		Data struct {
+			MadeBy string `json:"made-by"`
+			Reused string `json:"reused"`
+		} `json:"data"`
+	}
+	validMarker := markerErr == nil && json.Unmarshal(out, &marker) == nil &&
+		(marker.Data.Reused == "true" || marker.Data.Reused == "false")
+	if !validMarker || marker.Data.MadeBy != "make real-api-stack" {
 		s.reused = true
 		if fresh {
-			return fail("REAL_API_FRESH=1 deletes only a kind cluster make real-api-stack made, and %s has no %s ConfigMap in its default namespace. If nothing else needs it: kind delete cluster --name %s, then run this again. Or set REAL_API_KIND_CLUSTER to another name", s.cluster, kindMarker, s.cluster)
+			return fail("REAL_API_FRESH=1 deletes only a kind cluster make real-api-stack made, and %s has no valid %s ConfigMap in its default namespace. If nothing else needs it: kind delete cluster --name %s, then run this again. Or set REAL_API_KIND_CLUSTER to another name", s.cluster, kindMarker, s.cluster)
 		}
 		if s.kubectl("get", "deploy", "--all-namespaces", "--field-selector", "metadata.name=compute", "-o", "name") == "" && os.Getenv("REAL_API_KIND_REUSE") != "1" {
 			return fail("kind cluster %s is there already, make real-api-stack didn't make it, and it runs no platform API. Set REAL_API_KIND_CLUSTER to another name, or REAL_API_KIND_REUSE=1 to install into it anyway", s.cluster)
 		}
 		return nil
 	}
-	s.reused = s.kubectl("-n", "default", "get", "configmap", kindMarker, "-o", "jsonpath={.data.reused}") == "true"
+	s.reused = marker.Data.Reused == "true"
 	if !fresh {
 		return nil
 	}
@@ -475,6 +485,11 @@ func call(token, method, u string, body any) (int, []byte, error) {
 // publish creates one object as the administrator, and takes one that's
 // already there: 200 answers a repeat of the same body, 409 a different one.
 func (s *kindStack) publish(what, path string, body any) error {
+	_, _, err := s.publishStatus(what, path, body)
+	return err
+}
+
+func (s *kindStack) publishStatus(what, path string, body any) (int, []byte, error) {
 	code, out, err := call(s.admin, http.MethodPost, s.gw+path, body)
 	switch {
 	case err == nil && code == 201:
@@ -483,9 +498,9 @@ func (s *kindStack) publish(what, path string, body any) error {
 		s.o.good("%s is there already", what)
 	default:
 		fmt.Fprintln(s.o.err, string(out[:min(len(out), 600)]))
-		return fail("publishing %s answered %d (%v). Read %s for the administrator's roles, then run this again", what, code, err, filepath.Join(s.logs, "provision.log"))
+		return code, nil, fail("publishing %s answered %d (%v). Read %s for the administrator's roles, then run this again", what, code, err, filepath.Join(s.logs, "provision.log"))
 	}
-	return nil
+	return code, out, nil
 }
 
 // availableVersions is the id of each of the type's available versions, by
@@ -643,21 +658,51 @@ func (s *kindStack) seed(context.Context) error {
 	return s.otherProject()
 }
 
+func otherProjectRecord(run, kubeContext string) string {
+	return filepath.Join(run, "other-project-"+url.PathEscape(kubeContext)+"-uid")
+}
+
 // otherProject creates the project locked to the second region, or takes the
 // one there, and checks it's in that region.
 func (s *kindStack) otherProject() error {
 	projects := "/v1/regions/global/organizations/" + kindOrg + "/projects"
-	if err := s.publish("project "+kindOtherProject+" in "+kindOtherRegion, projects, map[string]any{
-		"id": kindOtherProject, "displayName": "A project in the second region", "region": kindOtherRegion}); err != nil {
+	status, accepted, err := s.publishStatus("project "+kindOtherProject+" in "+kindOtherRegion, projects, map[string]any{
+		"id": kindOtherProject, "displayName": "A project in the second region", "region": kindOtherRegion})
+	if err != nil {
 		return err
 	}
+	record := otherProjectRecord(s.run, s.ctx)
+	if status == http.StatusCreated {
+		var created struct {
+			UID string `json:"uid"`
+		}
+		if json.Unmarshal(accepted, &created) != nil || created.UID == "" {
+			return fail("the create response for project %s did not confirm its uid", kindOtherProject)
+		}
+		if writeErr := os.WriteFile(record, []byte(created.UID), 0o600); writeErr != nil {
+			return fail("could not record the uid of project %s: %v", kindOtherProject, writeErr)
+		}
+	}
 	code, out, err := call(s.admin, http.MethodGet, s.gw+projects+"/"+kindOtherProject, nil)
-	var p struct{ Region string }
+	var p struct {
+		Region string
+		UID    string `json:"uid"`
+	}
 	if err != nil || code != 200 || json.Unmarshal(out, &p) != nil {
 		return fail("could not read project %s (HTTP %d)", kindOtherProject, code)
 	}
 	if p.Region != kindOtherRegion {
 		return fail("project %s is in region %q, not %s. Delete it, then run this again", kindOtherProject, p.Region, kindOtherRegion)
+	}
+	if p.UID == "" {
+		return fail("project %s has no uid, so the setup cannot prove it owns the project before a later cleanup", kindOtherProject)
+	}
+	recorded, readErr := os.ReadFile(record) //nolint:gosec // the stack's own run directory
+	if readErr != nil {
+		return fail("refusing to reuse project %s without its prior ownership record", kindOtherProject)
+	}
+	if p.UID != strings.TrimSpace(string(recorded)) {
+		return fail("refusing to reuse project %s because its uid does not match this setup's ownership record", kindOtherProject)
 	}
 	return nil
 }
@@ -686,14 +731,27 @@ func (s *kindStack) dropSecondRegion(ctx context.Context) error {
 // provision step nor stack-check finds it.
 func (s *kindStack) dropOtherProject() error {
 	project := "/v1/regions/global/organizations/" + kindOrg + "/projects/" + kindOtherProject
-	code, _, err := call(s.admin, http.MethodGet, s.gw+project, nil)
+	record := otherProjectRecord(s.run, s.ctx)
+	code, out, err := call(s.admin, http.MethodGet, s.gw+project, nil)
 	switch {
 	case err == nil && code == 404:
+		_ = os.Remove(record)
 		return nil
 	case err != nil || code != 200:
 		return fail("could not read project %s (HTTP %d)", kindOtherProject, code)
 	}
-	code, out, err := call(s.admin, http.MethodDelete, s.gw+project, nil)
+	var p struct {
+		Region string
+		UID    string `json:"uid"`
+	}
+	recorded, readErr := os.ReadFile(record) //nolint:gosec // the stack's own run directory
+	if readErr != nil || len(strings.TrimSpace(string(recorded))) == 0 {
+		return fail("could not prove this setup owns project %s because its recorded uid is unavailable", kindOtherProject)
+	}
+	if json.Unmarshal(out, &p) != nil || p.UID != strings.TrimSpace(string(recorded)) || p.Region != kindOtherRegion {
+		return fail("refusing to delete project %s because its uid or region does not match this setup's ownership record", kindOtherProject)
+	}
+	code, out, err = call(s.admin, http.MethodDelete, s.gw+project, nil)
 	if err != nil || (code != 200 && code != 202 && code != 204 && code != 404 && code != 409) {
 		fmt.Fprintln(s.o.err, string(out[:min(len(out), 600)]))
 		return fail("deleting project %s, which an earlier run made for the second region, answered %d (%v). To start clean: REAL_API_FRESH=1 make real-api-stack", kindOtherProject, code, err)
@@ -702,6 +760,7 @@ func (s *kindStack) dropOtherProject() error {
 		code, _, err = call(s.admin, http.MethodGet, s.gw+project, nil)
 		return err == nil && code == 404, 2 * time.Second
 	}) {
+		_ = os.Remove(record)
 		s.o.good("deleted project %s, which an earlier run made for the second region", kindOtherProject)
 		return nil
 	}
@@ -1016,6 +1075,7 @@ func TestRealAPIStackInputs(t *testing.T) {
   *) echo "kind $* must not run" >&2; exit 1 ;;
 esac`)
 	stub(t, bin, "kubectl", `case "$*" in
+  *"get configmap real-api-kind-setup -o json") [ -z "$STUB_MARKER_ERROR" ] || exit 1; printf '%s' "$STUB_MARKER" ;;
   *"jsonpath={.data.made-by}") printf '%s' "$STUB_MADE" ;;
   *"jsonpath={.data.reused}") printf '%s' "$STUB_REUSED" ;;
   *"get deploy"*) [ -z "$STUB_COMPUTE" ] || echo deployment.apps/compute ;;
@@ -1023,7 +1083,7 @@ esac`)
 esac`)
 	setup := func(kv ...string) string {
 		t.Helper()
-		clean(t, append([]string{"PATH", bin + ":" + os.Getenv("PATH"), "REAL_API_SOURCE", src, "STUB_CLUSTER", "", "STUB_MADE", "", "STUB_REUSED", "", "STUB_COMPUTE", ""}, kv...)...)
+		clean(t, append([]string{"PATH", bin + ":" + os.Getenv("PATH"), "REAL_API_SOURCE", src, "STUB_CLUSTER", "", "STUB_MADE", "", "STUB_REUSED", "", "STUB_MARKER", "", "STUB_MARKER_ERROR", "", "STUB_COMPUTE", ""}, kv...)...)
 		_ = os.Remove(deleted)
 		var out bytes.Buffer
 		if err := buildStack(context.Background(), newOutput(&out, &out), repo); err == nil {
@@ -1057,6 +1117,175 @@ esac`)
 		if regions := regexp.MustCompile(`(?m)^ *regions:.*\n`).FindString(values); regions != c.want || !strings.Contains(values, "imageTag: v1.3.0-rc.5") {
 			t.Errorf("REAL_API_SECOND_REGION=%q: installs with regions %q, want %q:\n%s", c.flag, regions, c.want, values)
 		}
+	}
+}
+
+func TestOtherProjectRequiresCreationOrMatchingOwnership(t *testing.T) {
+	for _, tc := range []struct {
+		name                   string
+		status                 int
+		recordedUID, wantError string
+	}{
+		{"created", http.StatusCreated, "", ""},
+		{"created then replaced", http.StatusCreated, "uid-created", "does not match"},
+		{"repeat without a record", http.StatusOK, "", "ownership record"},
+		{"conflict without a record", http.StatusConflict, "", "ownership record"},
+		{"conflict with another uid", http.StatusConflict, "uid-other", "does not match"},
+		{"repeat with a matching record", http.StatusOK, "uid-live", ""},
+		{"conflict with a matching record", http.StatusConflict, "uid-live", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				if r.Method == http.MethodPost {
+					w.WriteHeader(tc.status)
+					if tc.status == http.StatusCreated {
+						uid := cmp.Or(tc.recordedUID, "uid-live")
+						_, _ = fmt.Fprintf(w, `{"uid":%q,"region":%q}`, uid, kindOtherRegion)
+					}
+					return
+				}
+				if encodeErr := json.NewEncoder(w).Encode(map[string]any{"uid": "uid-live", "region": kindOtherRegion}); encodeErr != nil {
+					t.Errorf("writing test response: %v", encodeErr)
+				}
+			}))
+			defer server.Close()
+			run := t.TempDir()
+			if tc.recordedUID != "" {
+				write(t, otherProjectRecord(run, ""), tc.recordedUID)
+			}
+			var out bytes.Buffer
+			s := &kindStack{gw: server.URL, admin: "token", run: run, o: newOutput(&out, &out)}
+			err := s.otherProject()
+			if tc.wantError != "" && (err == nil || !strings.Contains(err.Error(), tc.wantError)) {
+				t.Fatalf("otherProject error = %v, want one containing %q", err, tc.wantError)
+			}
+			if tc.wantError == "" && err != nil {
+				t.Fatalf("otherProject failed: %v", err)
+			}
+			recorded, readErr := os.ReadFile(otherProjectRecord(run, ""))
+			if tc.wantError == "" && (readErr != nil || string(recorded) != "uid-live") {
+				t.Errorf("ownership record = %q, %v, want uid-live", recorded, readErr)
+			}
+		})
+	}
+}
+
+func TestOtherProjectRetriesRead(t *testing.T) {
+	created, read := false, false
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodPost && !created:
+			created = true
+			w.WriteHeader(http.StatusCreated)
+			_, _ = fmt.Fprintf(w, `{"uid":"uid-created","region":%q}`, kindOtherRegion)
+		case r.Method == http.MethodPost:
+			w.WriteHeader(http.StatusConflict)
+		case !read:
+			read = true
+			w.WriteHeader(http.StatusServiceUnavailable)
+		default:
+			_, _ = fmt.Fprintf(w, `{"uid":"uid-created","region":%q}`, kindOtherRegion)
+		}
+	}))
+	t.Cleanup(server.Close)
+	var out bytes.Buffer
+	s := &kindStack{gw: server.URL, admin: "token", run: t.TempDir(), o: newOutput(&out, &out)}
+	if err := s.otherProject(); err == nil || !strings.Contains(err.Error(), "503") {
+		t.Fatalf("initial read error = %v, want 503", err)
+	}
+	if err := s.otherProject(); err != nil {
+		t.Fatalf("setup could not confirm the already created project: %v", err)
+	}
+}
+
+func TestOtherProjectStackRecords(t *testing.T) {
+	run := t.TempDir()
+	var out bytes.Buffer
+	makeStack := func(name string) *kindStack {
+		deleted := false
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			switch {
+			case r.Method == http.MethodPost:
+				w.WriteHeader(http.StatusCreated)
+			case r.Method == http.MethodDelete:
+				deleted = true
+				w.WriteHeader(http.StatusNoContent)
+				return
+			case deleted:
+				w.WriteHeader(http.StatusNotFound)
+				return
+			}
+			_, _ = fmt.Fprintf(w, `{"uid":%q,"region":%q}`, name, kindOtherRegion)
+		}))
+		t.Cleanup(server.Close)
+		return &kindStack{gw: server.URL, ctx: "kind-" + name, admin: "token", run: run, o: newOutput(&out, &out)}
+	}
+	first, second := makeStack("first"), makeStack("second")
+	for _, s := range []*kindStack{first, second} {
+		if err := s.otherProject(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, s := range []*kindStack{first, second} {
+		if err := s.dropOtherProject(); err != nil {
+			t.Errorf("%s lost its project ownership record: %v", s.ctx, err)
+		}
+	}
+}
+
+func TestDropOtherProjectChecksOwnership(t *testing.T) {
+	for _, tc := range []struct {
+		name                 string
+		liveUID, region      string
+		recordedUID          string
+		wantDelete, wantFail bool
+	}{
+		{"matching owner", "uid-own", kindOtherRegion, "uid-own", true, false},
+		{"unrelated UID", "uid-other", kindOtherRegion, "uid-own", false, true},
+		{"wrong region", "uid-own", "local-1", "uid-own", false, true},
+		{"no ownership record", "uid-own", kindOtherRegion, "", false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			deleted := false
+			var calls []string
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				calls = append(calls, r.Method)
+				w.Header().Set("Content-Type", "application/json")
+				switch r.Method {
+				case http.MethodGet:
+					if deleted {
+						w.WriteHeader(http.StatusNotFound)
+						if encodeErr := json.NewEncoder(w).Encode(map[string]any{"error": "gone"}); encodeErr != nil {
+							t.Errorf("writing test response: %v", encodeErr)
+						}
+						return
+					}
+					if encodeErr := json.NewEncoder(w).Encode(map[string]any{"uid": tc.liveUID, "region": tc.region}); encodeErr != nil {
+						t.Errorf("writing test response: %v", encodeErr)
+					}
+				case http.MethodDelete:
+					deleted = true
+					w.WriteHeader(http.StatusNoContent)
+				}
+			}))
+			defer server.Close()
+			run := t.TempDir()
+			if tc.recordedUID != "" {
+				write(t, otherProjectRecord(run, ""), tc.recordedUID)
+			}
+			var out bytes.Buffer
+			s := &kindStack{gw: server.URL, admin: "token", run: run, o: newOutput(&out, &out)}
+			err := s.dropOtherProject()
+			if (err != nil) != tc.wantFail {
+				t.Errorf("dropOtherProject error = %v, want failure %v", err, tc.wantFail)
+			}
+			if deleted != tc.wantDelete {
+				t.Errorf("deleted project = %v, want %v, calls %v", deleted, tc.wantDelete, calls)
+			}
+		})
 	}
 }
 
@@ -1124,18 +1353,38 @@ func (s *kindStack) readSourceManifest() error {
 
 func checkStackFreshBehavior(t *testing.T, setup func(...string) string, reachedInstall func(string, string), deleted string) {
 	t.Helper()
-	for _, kv := range [][]string{{"STUB_COMPUTE", "1"}, {"STUB_MADE", "x", "STUB_REUSED", "true"}} {
+	own := `{"data":{"made-by":"make real-api-stack","reused":"false"}}`
+	for _, kv := range [][]string{{"STUB_COMPUTE", "1"}, {"STUB_MADE", "make real-api-stack", "STUB_REUSED", "true",
+		"STUB_MARKER", `{"data":{"made-by":"make real-api-stack","reused":"true"}}`}} {
 		out := setup(append([]string{"STUB_CLUSTER", "k0rdent-rc5", "REAL_API_FRESH", "1"}, kv...)...)
 		if _, err := os.Stat(deleted); err == nil || !strings.Contains(out, "REAL_API_FRESH=1 deletes only a kind cluster make real-api-stack made") {
 			t.Errorf("REAL_API_FRESH=1 with a cluster it didn't make (%v): not refused:\n%s", kv, out)
 		}
 	}
-	for _, kv := range [][]string{{"STUB_MADE", "x"}, {"STUB_MADE", "x", "STUB_REUSED", "false"}} {
-		out := setup(append([]string{"STUB_CLUSTER", "k0rdent-rc5", "REAL_API_FRESH", "1"}, kv...)...)
-		reachedInstall(fmt.Sprintf("REAL_API_FRESH=1 with its own cluster (%v)", kv), out)
-		if b := []byte(readText(deleted)); string(b) != "delete cluster --name k0rdent-rc5\n" {
-			t.Errorf("REAL_API_FRESH=1 with its own cluster (%v): not deleted:\n%s", kv, out)
-		}
+	for _, tc := range []struct {
+		name   string
+		marker string
+		kv     []string
+	}{
+		{"wrong creator", `{"data":{"made-by":"someone else","reused":"false"}}`, nil},
+		{"missing reused", `{"data":{"made-by":"make real-api-stack"}}`, nil},
+		{"invalid JSON", `{`, nil},
+		{"unreadable marker", own, []string{"STUB_MARKER_ERROR", "1"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			kv := append([]string{"STUB_CLUSTER", "k0rdent-rc5", "REAL_API_FRESH", "1",
+				"STUB_MADE", "make real-api-stack", "STUB_REUSED", "false", "STUB_MARKER", tc.marker}, tc.kv...)
+			out := setup(kv...)
+			if _, err := os.Stat(deleted); err == nil {
+				t.Errorf("%s allowed kind deletion:\n%s", tc.name, out)
+			}
+		})
+	}
+	out := setup("STUB_CLUSTER", "k0rdent-rc5", "REAL_API_FRESH", "1", "STUB_MADE", "make real-api-stack",
+		"STUB_REUSED", "false", "STUB_MARKER", own)
+	reachedInstall("REAL_API_FRESH=1 with its own cluster and an explicit reused=false marker", out)
+	if b := []byte(readText(deleted)); string(b) != "delete cluster --name k0rdent-rc5\n" {
+		t.Errorf("REAL_API_FRESH=1 with its own cluster: not deleted:\n%s", out)
 	}
 	if out := setup("STUB_CLUSTER", "k0rdent-rc5"); !strings.Contains(out, "make real-api-stack didn't make it, and it runs no platform API") {
 		t.Errorf("a cluster it didn't make, running no API: not refused:\n%s", out)

@@ -95,6 +95,13 @@ func run(args []string, stdout, stderr io.Writer) int {
 			red, reset = d.red, d.reset
 		}
 		cliout.New(stderr).Printf("\n%s   ✗ %s%s\n\n", red, err.Error(), reset)
+		var exit *exec.ExitError
+		if errors.As(err, &exit) {
+			if status, ok := exit.Sys().(syscall.WaitStatus); ok && status.Signaled() {
+				return 128 + int(status.Signal())
+			}
+			return exit.ExitCode()
+		}
 		return 1
 	}
 	return 0
@@ -211,20 +218,35 @@ func (d *demo) owned() (endpoint, token string, ok bool) {
 	return strings.TrimSpace(string(raw)), secrets["FAKE_OWNER_TOKEN"], true
 }
 
-func (d *demo) fakeRunning() bool {
+func (d *demo) readyEndpoint() (string, error) {
 	endpoint, token, ok := d.owned()
 	if !ok {
-		return false
+		return "", nil
 	}
-	return fakeserver.Ready(endpoint, token) == http.StatusNoContent
+	status, err := fakeserver.Ready(endpoint, token)
+	if err != nil {
+		return "", die("owner-token readiness check failed: %v; preserving run files", err)
+	}
+	switch status {
+	case http.StatusNoContent:
+		return endpoint, nil
+	case 0:
+		return "", nil
+	default:
+		return "", die("owner-token readiness check failed (HTTP %03d); preserving run files", status)
+	}
 }
 
 func (d *demo) startFake() error {
 	if err := privateDir(d.runDir); err != nil {
 		return err
 	}
-	if d.fakeRunning() {
-		d.endpoint, _, _ = d.owned()
+	endpoint, err := d.readyEndpoint()
+	if err != nil {
+		return err
+	}
+	if endpoint != "" {
+		d.endpoint = endpoint
 		d.good("reusing the fake already listening on " + d.endpoint)
 		return nil
 	}
@@ -241,16 +263,19 @@ func (d *demo) startFake() error {
 	// here reaches the cleanup, which stops it, rather than the fake.
 	fake, err := fakeserver.Start(fakeserver.Options{Bin: bin, SecretsFile: d.secretsFile, URLFile: d.portFile, Log: log, Detach: true, Owned: !d.keep})
 	d.fake = fake
+	var readyErr error
 	if err == nil {
 		if testwait.Retry(context.Background(), 100, 0, func(int) (bool, time.Duration) {
-			return d.fakeRunning(), 100 * time.Millisecond
+			endpoint, endpointErr := d.readyEndpoint()
+			readyErr = endpointErr
+			return endpointErr == nil && endpoint != "", 100 * time.Millisecond
 		}) {
 			d.endpoint, d.started = fake.URL, true
 			d.good("fake control plane listening on " + d.endpoint)
 			d.note("request log: " + d.log)
 			return fake.Release()
 		}
-		err = fake.Kill()
+		err = errors.Join(fake.Kill(), readyErr)
 	}
 	if raw, rerr := os.ReadFile(d.log); rerr == nil {
 		d.errOut.Print(string(raw))
@@ -266,14 +291,23 @@ func (d *demo) stopFake() error {
 		d.note("no owned fake was running")
 		return nil
 	}
-	switch status := fakeserver.Ready(endpoint, token); status {
+	status, err := fakeserver.Ready(endpoint, token)
+	if err != nil {
+		return die("owner-token readiness check failed: %v; preserving run files", err)
+	}
+	switch status {
 	case http.StatusNoContent:
 		// The fake can close the connection before curl sees its reply.
-		if shut := fakeserver.Shutdown(endpoint, token); shut != http.StatusAccepted && shut != 0 {
+		shut, err := fakeserver.Shutdown(endpoint, token)
+		if err != nil {
+			return die("owner-token shutdown failed: %v; preserving run files", err)
+		}
+		if shut != http.StatusAccepted && shut != 0 {
 			return die("the fake rejected owner-token shutdown (HTTP %03d); preserving run files", shut)
 		}
 		if !testwait.Retry(context.Background(), 100, 0, func(int) (bool, time.Duration) {
-			return fakeserver.Ready(endpoint, token) == 0, 100 * time.Millisecond
+			pollStatus, pollErr := fakeserver.Ready(endpoint, token)
+			return pollErr == nil && pollStatus == 0, 100 * time.Millisecond
 		}) {
 			return die("the owned fake is still answering after shutdown; preserving run files")
 		}
@@ -389,6 +423,10 @@ func (d *demo) prepare(seed bool) error {
 }
 
 func (d *demo) setup() (result error) {
+	brokenPipe := make(chan os.Signal, 1)
+	signal.Notify(brokenPipe, syscall.SIGPIPE)
+	defer signal.Stop(brokenPipe)
+
 	d.keep = true
 	if err := d.findTerraform(); err != nil {
 		return err
@@ -406,7 +444,7 @@ func (d *demo) setup() (result error) {
 		return err
 	}
 	d.out.Printf("\nStop it with: %sDEMO_RUN_DIR=%q make demo-down%s\n\n", d.bold, d.runDir, d.reset)
-	return nil
+	return d.out.Err()
 }
 
 func (d *demo) cleanup() error {
@@ -427,10 +465,14 @@ func (d *demo) printEnvOfRunning() error {
 	if err := d.findTerraform(); err != nil {
 		return err
 	}
-	if !d.fakeRunning() {
+	endpoint, err := d.readyEndpoint()
+	if err != nil {
+		return err
+	}
+	if endpoint == "" {
 		return die("no fake is ready for this run directory; start it with make demo-up")
 	}
-	d.endpoint, _, _ = d.owned()
+	d.endpoint = endpoint
 	return d.printEnv()
 }
 
@@ -450,9 +492,7 @@ func (d *demo) session() (result error) {
 		return err
 	}
 	defer func() {
-		if stopErr := d.stopFake(); result == nil {
-			result = stopErr
-		}
+		result = errors.Join(result, d.stopFake())
 	}()
 	stop := d.onSignal(true)
 	defer stop()
@@ -463,8 +503,11 @@ func (d *demo) session() (result error) {
 	d.out.Printf("Run Terraform from a private work directory with -var endpoint=%s.\n\n", d.endpoint)
 	shell := exec.Command("bash", "--noprofile", "--norc", "-i")
 	shell.Env, shell.Stdin, shell.Stdout, shell.Stderr = d.env, os.Stdin, d.stdout, d.stderr
-	var exit *exec.ExitError
-	if err := shell.Run(); err != nil && !errors.As(err, &exit) {
+	if err := shell.Run(); err != nil {
+		var exit *exec.ExitError
+		if errors.As(err, &exit) {
+			return err
+		}
 		return die("could not start bash: %v", err)
 	}
 	return nil

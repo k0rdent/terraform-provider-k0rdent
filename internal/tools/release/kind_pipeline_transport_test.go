@@ -31,13 +31,12 @@ type kindFixtureTarget struct {
 
 func readKindFixtureTarget(e env) (kindFixtureTarget, error) {
 	gateway, err := url.Parse(e["K0RDENT_ENDPOINT"])
-	if err != nil || !kindFixtureLoopback(gateway) || gateway.User != nil || gateway.Path != "" ||
-		gateway.RawQuery != "" || gateway.Fragment != "" {
-		return kindFixtureTarget{}, errors.New("K0RDENT_ENDPOINT must be an explicit loopback kind gateway")
+	if err != nil || !kindGatewayEndpoint(gateway) {
+		return kindFixtureTarget{}, errors.New("K0RDENT_ENDPOINT must be an explicit loopback kind gateway with a port from 8000 to 65345")
 	}
 	port, err := strconv.Atoi(gateway.Port())
-	if err != nil || port < 8000 || port > 65345 {
-		return kindFixtureTarget{}, errors.New("the kind gateway needs a port from 8000 to 65345")
+	if err != nil {
+		return kindFixtureTarget{}, fmt.Errorf("K0RDENT_ENDPOINT has an invalid port: %w", err)
 	}
 	kube, region, project := e["REAL_API_KUBE_CONTEXT"], e["K0RDENT_REGION"], e["K0RDENT_PROJECT"]
 	if !strings.HasPrefix(kube, "kind-") || len(kube) == len("kind-") || !kindFixtureSlug.MatchString(kube) {
@@ -53,19 +52,20 @@ func readKindFixtureTarget(e env) (kindFixtureTarget, error) {
 	}, nil
 }
 
-func kindFixtureLoopback(u *url.URL) bool {
-	if u == nil || u.Scheme != "http" {
-		return false
-	}
-	return kindFixtureLocalHost(u.Hostname())
-}
-
-func kindFixtureLocalHost(host string) bool {
-	return host == loopbackHostname || host == "127.0.0.1" || host == "::1"
-}
-
 func kindFixtureURL(host string, port int) string {
 	return "http://" + net.JoinHostPort(host, strconv.Itoa(port))
+}
+
+func kindFixtureAuthCallbackMatches(expected, callback string) bool {
+	want, wantErr := url.Parse(expected + "/v1/regions/global/auth/callback")
+	got, gotErr := url.Parse(callback)
+	return wantErr == nil && gotErr == nil && sameKindOrigin(want, got) &&
+		got.RawQuery == "" && got.Fragment == "" && got.EscapedPath() == want.EscapedPath()
+}
+
+func sameKindOrigin(want, got *url.URL) bool {
+	return kindFixtureLoopback(want) && kindFixtureLoopback(got) && got.User == nil &&
+		got.Scheme == want.Scheme && got.Port() == want.Port()
 }
 
 func (k *kindFixtureTarget) validate(ctx context.Context, e env) error {
@@ -102,7 +102,7 @@ func (k *kindFixtureTarget) validateCluster(kubectl func(...string) (string, err
 	}
 	callback, err := kubectl("get", "deployment", "auth", "-n", namespace, "-o",
 		`jsonpath={.spec.template.spec.containers[0].env[?(@.name=="AUTH_CALLBACK_URL")].value}`)
-	if err != nil || callback != k.auth+"/v1/regions/global/auth/callback" {
+	if err != nil || !kindFixtureAuthCallbackMatches(k.auth, callback) {
 		return errors.New("the selected kind cluster's auth callback does not match the fixture gateway port")
 	}
 	uid, err := kubectl("get", "namespace", "kube-system", "-o", "jsonpath={.metadata.uid}")
@@ -227,9 +227,12 @@ func (h kindFixtureHTTP) signinStep(ctx context.Context, target kindFixtureTarge
 			return "", token, nil
 		}
 	}
-	address = next.String()
-	if !strings.HasPrefix(address, target.auth+"/") && !strings.HasPrefix(address, target.mock+"/") {
-		return "", "", errors.New("local kind sign-in redirected outside the expected auth and mock ports")
+	for _, endpoint := range []string{target.auth, target.mock} {
+		want, parseErr := url.Parse(endpoint)
+		if parseErr == nil && sameKindOrigin(want, next) {
+			next.Host = want.Host
+			return next.String(), "", nil
+		}
 	}
-	return address, "", nil
+	return "", "", errors.New("local kind sign-in redirected outside the expected auth and mock ports")
 }

@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -526,26 +527,82 @@ func TestLiveTerraformTakesFlagsFirst(t *testing.T) {
 // the cleanup imports it back before its destroy, or the destroy would find
 // nothing and leave the cluster on the landscape.
 func TestLiveCleanupBringsBackAClusterTheImportLeftOut(t *testing.T) {
-	repo := t.TempDir()
-	write(t, filepath.Join(repo, "examples/live/main.tf"), "")
-	bin, calls := t.TempDir(), t.TempDir()
-	stub(t, bin, "go", `case "$1" in env) echo test ;; build) while [ $# -gt 0 ]; do [ "$1" = -o ] && { : > "$2"; break; }; shift; done ;; esac`)
-	tf := stub(t, bin, "tf", `echo "$1" >> "`+calls+`/argv"
+	for _, tc := range []struct {
+		name                 string
+		failRecovery         string
+		wantTail, wantResult string
+	}{
+		{"recovery import fails", "1", "import import", "FAIL  destroy"},
+		{"recovery import succeeds", "0", "import import destroy", "PASS  destroy"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			repo := t.TempDir()
+			write(t, filepath.Join(repo, "examples/live/main.tf"), "")
+			bin, calls := t.TempDir(), t.TempDir()
+			stub(t, bin, "go", `case "$1" in env) echo test ;; build) while [ $# -gt 0 ]; do [ "$1" = -o ] && { : > "$2"; break; }; shift; done ;; esac`)
+			tf := stub(t, bin, "tf", `echo "$1" >> "`+calls+`/argv"
 case "$1" in
   version) echo "Terraform v1.99.0" ;;
   output) case "$*" in *worker_nodes*) printf 0 ;; *project*) printf '{"id":"p1"}' ;; *) echo '{}' ;; esac ;;
-  import) exit 1 ;;
+  import)
+    n=0; [ ! -f "`+calls+`/imports" ] || n=$(cat "`+calls+`/imports")
+    n=$((n+1)); echo "$n" > "`+calls+`/imports"
+    if [ "$n" -eq 1 ] || [ "`+tc.failRecovery+`" = 1 ]; then exit 1; fi
+    ;;
 esac
 exit 0`)
-	t.Setenv("PATH", bin+":"+os.Getenv("PATH"))
-	clean(t, "TF_BIN", tf, provider.EnvVar("ENDPOINT"), "https://example.invalid", provider.EnvVar("REGION"), "r1", provider.EnvVar("PROJECT"), "p1",
-		provider.EnvVar("API_KEY"), "dummy-not-a-secret", "LIVE_CONFIRM", "example.invalid", "LIVE_UPGRADE", "0", "LIVE_MINT_PACE", "0")
-	if code, out := runMain(t, repo, "live", "run"); code == 0 {
-		t.Fatalf("a run whose import failed passed:\n%s", out)
+			t.Setenv("PATH", bin+":"+os.Getenv("PATH"))
+			clean(t, "TF_BIN", tf, provider.EnvVar("ENDPOINT"), "https://example.invalid", provider.EnvVar("REGION"), "r1", provider.EnvVar("PROJECT"), "p1",
+				provider.EnvVar("API_KEY"), "dummy-not-a-secret", "LIVE_CONFIRM", "example.invalid", "LIVE_UPGRADE", "0", "LIVE_MINT_PACE", "0")
+			code, out := runMain(t, repo, "live", "run")
+			if code == 0 {
+				t.Fatalf("a run whose initial import failed passed:\n%s", out)
+			}
+			if tc.failRecovery == "1" {
+				for _, want := range []string{"TF_CLI_CONFIG_FILE=", keptVarsFile, "import", "k0rdent_kubernetes_cluster.live", "r1/p1/", "confirm the import"} {
+					if !strings.Contains(out, want) {
+						t.Errorf("recovery guidance does not contain %q:\n%s", want, out)
+					}
+				}
+				if strings.Contains(out, "check it by hand: cd") {
+					t.Errorf("recovery guidance still recommends a bare destroy:\n%s", out)
+				}
+			}
+			argv := strings.Fields(readText(filepath.Join(calls, "argv")))
+			wantTail := strings.Fields(tc.wantTail)
+			if len(argv) < len(wantTail) || !slices.Equal(argv[len(argv)-len(wantTail):], wantTail) {
+				t.Errorf("cleanup commands = %q, want tail %q", argv, wantTail)
+			}
+			results := readText(filepath.Join(repo, ".live/results.txt"))
+			if !strings.Contains(results, tc.wantResult) {
+				t.Errorf("results do not contain %q:\n%s", tc.wantResult, results)
+			}
+			otherResult := map[string]string{"FAIL  destroy": "PASS  destroy", "PASS  destroy": "FAIL  destroy"}[tc.wantResult]
+			if strings.Contains(results, otherResult) {
+				t.Errorf("results also contain contradictory %q:\n%s", otherResult, results)
+			}
+		})
 	}
-	argv := strings.Fields(readText(filepath.Join(calls, "argv")))
-	if n := len(argv); n < 3 || argv[n-1] != "destroy" || argv[n-2] != "import" || argv[n-3] != "import" {
-		t.Errorf("the cleanup ran %q, want the failed import, an import back, then the destroy", argv)
+}
+
+func TestLiveQuotesRecoveryCommand(t *testing.T) {
+	t.Parallel()
+	home := t.TempDir()
+	work := filepath.Join(home, "working directory")
+	if err := os.Mkdir(work, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	tf := stub(t, t.TempDir(), "tf outside PATH", "exit 1")
+	var out bytes.Buffer
+	l := &live{o: newOutput(&out, &out), bin: tf, dir: work, rc: filepath.Join(home, "cli's config"),
+		runDir: filepath.Join(home, "kept state"), cluster: "example", outOfState: "r1/p1/example"}
+	if l.cleanup(t.Context(), "example.invalid") {
+		t.Fatal("the failed recovery import passed")
+	}
+	want := "cd '" + work + "' && TF_CLI_CONFIG_FILE='" + home + "/cli'\"'\"'s config' '" + tf +
+		"' import -var-file='" + filepath.Join(l.runDir, keptVarsFile) + "' 'k0rdent_kubernetes_cluster.live' 'r1/p1/example'"
+	if !strings.Contains(out.String(), want) {
+		t.Errorf("recovery advice does not contain %s\n%s", want, &out)
 	}
 }
 

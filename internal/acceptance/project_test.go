@@ -407,16 +407,20 @@ data %q "read" {
 
 // callFake sends one request to the fake with a valid token.
 func callFake(method, path string) (int, []byte, error) {
-	token, err := mintFakeToken()
+	return currentAcceptanceAPI().call(method, path)
+}
+
+func (a acceptanceAPI) call(method, path string) (int, []byte, error) {
+	token, err := a.token()
 	if err != nil {
 		return 0, nil, err
 	}
-	req, err := http.NewRequest(method, endpoint+path, nil)
+	req, err := http.NewRequest(method, a.endpoint+path, nil)
 	if err != nil {
 		return 0, nil, err
 	}
 	req.Header.Set("Authorization", "Bearer "+token)
-	resp, err := harnessHTTP.Do(req)
+	resp, err := a.client.Do(req)
 	if err != nil {
 		return 0, nil, err
 	}

@@ -37,7 +37,7 @@ type sourceFile struct {
 	support          bool
 	seed             int
 	crudDeclarations []int
-	crudFunctions    map[string]bool
+	crudIdentities   map[string]bool
 	names, receivers []string
 }
 
@@ -147,12 +147,12 @@ func classifyFile(name string, raw []byte) (sourceFile, error) {
 	if !file.support {
 		base := path.Base(name)
 		file.seed = ownerSeed(base)
-		file.crudFunctions = make(map[string]bool)
+		file.crudIdentities = make(map[string]bool)
 		for _, decl := range crudByDeclaration(decls, firstBucket(fileRules, base)) {
 			file.crudDeclarations = append(file.crudDeclarations, decl.lines)
 			file.RawCRUD += decl.lines
-			if decl.kind == "func" {
-				file.crudFunctions[decl.receiver+"."+decl.name] = true
+			if decl.identity != "" {
+				file.crudIdentities[decl.identity] = true
 			}
 		}
 	}
@@ -214,7 +214,14 @@ func countPages(tree fs.FS, dir string) (int, error) {
 	}
 	count := 0
 	for _, entry := range entries {
-		if strings.HasSuffix(entry.Name(), ".md") || strings.HasSuffix(entry.Name(), ".markdown") {
+		if !strings.HasSuffix(entry.Name(), ".md") && !strings.HasSuffix(entry.Name(), ".markdown") {
+			continue
+		}
+		info, err := entry.Info()
+		if err != nil {
+			return 0, err
+		}
+		if info.Mode().IsRegular() {
 			count++
 		}
 	}

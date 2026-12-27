@@ -1,6 +1,7 @@
 package fakeserver
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -164,35 +165,57 @@ func ReadSecrets(path string) (map[string]string, error) {
 }
 
 // See docs/design/acceptance-api-fixtures.md before changing how the owner token is passed.
-func owner(method, rawURL, token string) int {
+func owner(method, rawURL, token string) (int, error) {
 	u, err := url.Parse(rawURL)
 	if err != nil || u.Scheme != "http" || u.Host == "" || !net.ParseIP(u.Hostname()).IsLoopback() {
-		return 0
+		return 0, fmt.Errorf("invalid loopback HTTP URL %q", rawURL)
 	}
 	// #nosec G204 -- only loopback HTTP URLs reach curl, with the method and URL passed as separate arguments.
-	cmd := exec.Command("curl", "--disable", "-sS", "-X", method, "-A", apiaudit.HarnessUserAgent, "-o", "/dev/null", "-w", "%{http_code}",
+	cmd := exec.Command("curl", "--disable", "--noproxy", "*", "-sS", "-X", method, "-A", apiaudit.HarnessUserAgent, "-o", "/dev/null", "-w", "%{http_code}",
 		"--connect-timeout", "1", "--max-time", "2", "-H", "@-", "--url", rawURL)
 	cmd.Stdin = strings.NewReader("Authorization: Bearer " + token + "\n")
 	out, err := cmd.Output()
-	var exit *exec.ExitError
-	if err != nil && !errors.As(err, &exit) {
-		return 0
+	if err != nil {
+		var exit *exec.ExitError
+		if errors.As(err, &exit) && exit.ExitCode() == 7 {
+			address := net.JoinHostPort(u.Hostname(), cmp.Or(u.Port(), "80"))
+			conn, dialErr := net.DialTimeout("tcp", address, time.Second)
+			if dialErr == nil {
+				_ = conn.Close()
+			}
+			if errors.Is(dialErr, syscall.ECONNREFUSED) {
+				return 0, nil
+			}
+		}
+		return 0, fmt.Errorf("curl %s %s: %w", method, rawURL, err)
 	}
 	code, err := strconv.Atoi(strings.TrimSpace(string(out)))
 	if err != nil {
-		return 0
+		return 0, fmt.Errorf("parse curl HTTP status %q: %w", out, err)
 	}
-	return code
+	if code == 0 {
+		return 0, errors.New("curl returned no HTTP status")
+	}
+	return code, nil
 }
 
-func Ready(url, token string) int {
+func Ready(url, token string) (int, error) {
 	return owner(http.MethodGet, url+"/_harness/ready", token)
 }
 
-func Shutdown(url, token string) int {
-	return owner(http.MethodPost, url+"/_harness/shutdown", token)
+func Shutdown(url, token string) (int, error) {
+	status, err := owner(http.MethodPost, url+"/_harness/shutdown", token)
+	var exit *exec.ExitError
+	if errors.As(err, &exit) && exit.ExitCode() == 52 {
+		return 0, nil
+	}
+	return status, err
 }
 
 func SetEmptyOwnedVPCLists(url, token string, n int) int {
-	return owner(http.MethodPost, fmt.Sprintf("%s/_harness/owned-vpc-list-empty/%d", url, n), token)
+	status, err := owner(http.MethodPost, fmt.Sprintf("%s/_harness/owned-vpc-list-empty/%d", url, n), token)
+	if err != nil {
+		return 0
+	}
+	return status
 }

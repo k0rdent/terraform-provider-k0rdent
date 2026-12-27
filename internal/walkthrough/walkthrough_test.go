@@ -59,7 +59,7 @@ func TestPick(t *testing.T) {
 // and anything without a main.tf.
 func TestDirs(t *testing.T) {
 	t.Parallel()
-	root := t.TempDir()
+	root := filepath.Join(t.TempDir(), "provider [release]")
 	for _, d := range []string{"network", "look", "full", "nodes", "cluster"} {
 		if err := os.MkdirAll(filepath.Join(root, d), 0o700); err != nil {
 			t.Fatal(err)
@@ -73,6 +73,28 @@ func TestDirs(t *testing.T) {
 	}
 	got, err := Dirs(root)
 	if want := []string{"look", "cluster", "full", "full-everything", "network"}; err != nil || !slices.Equal(got, want) {
+		t.Errorf("Dirs = %q, %v, want %q", got, err, want)
+	}
+}
+
+func TestDirsIncludesLinkedExamples(t *testing.T) {
+	t.Parallel()
+	root, target := t.TempDir(), t.TempDir()
+	main := filepath.Join(target, "main.tf")
+	if err := os.WriteFile(main, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for name, path := range map[string]string{
+		"linked": target,
+		"file":   main,
+		"broken": filepath.Join(target, "missing"),
+	} {
+		if err := os.Symlink(path, filepath.Join(root, name)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	got, err := Dirs(root)
+	if want := []string{"look", "linked"}; err != nil || !slices.Equal(got, want) {
 		t.Errorf("Dirs = %q, %v, want %q", got, err, want)
 	}
 }

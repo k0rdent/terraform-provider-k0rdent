@@ -302,9 +302,12 @@ func auditVerdict(audit apiaudit.RequestAudit) bool {
 }
 
 // secretNeedles lists the test credentials gate S4 searches for in logs.
+// Fixed prefixes identify the fake's credentials across runs.
+// The fake kubeconfig carries its token through the ephemeral resource protocol.
 func secretNeedles() []string {
 	return []string{
 		os.Getenv(provider.EnvVar("CLIENT_SECRET")),
+		os.Getenv(provider.EnvVar("API_KEY")),
 		"fake-access-token", // the prefix of the bearer the fake mints
 		"not-a-real-token",  // the credential inside the fake's kubeconfig
 		"k0r_fake_secret_",  // the prefix of the fake's client secrets
@@ -347,7 +350,7 @@ func assertNoSecretInLog(paths ...string) error {
 				continue
 			}
 			if bytes.Contains(body, []byte(secret)) {
-				return fmt.Errorf("the credential %q appears in %s", secret, path)
+				return fmt.Errorf("a credential appears in %s", path)
 			}
 		}
 		if bytes.Contains(body, []byte("Authorization: Bearer ")) {
@@ -424,10 +427,12 @@ func TestGateS4CanFail(t *testing.T) {
 	t.Setenv(provider.EnvVar("CLIENT_SECRET"), "planted-client-secret")
 	marker := "planted-service-account-marker_"
 	t.Setenv(fakeCredentialMarkerEnv, marker)
+	t.Setenv(provider.EnvVar("API_KEY"), "planted-api-key")
 
 	for _, needle := range []string{
 		"planted-client-secret",
 		marker + "issued-credential",
+		"planted-api-key",
 		"fake-access-token-0123",
 		"not-a-real-token",
 		"k0r_fake_secret_0123",
@@ -439,8 +444,11 @@ func TestGateS4CanFail(t *testing.T) {
 		if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
 			t.Fatalf("writing the fixture: %v", err)
 		}
-		if err := assertNoSecretInLog(path); err == nil {
+		err := assertNoSecretInLog(path)
+		if err == nil {
 			t.Errorf("gate S4 passed a log containing %q", needle)
+		} else if strings.Contains(err.Error(), needle) {
+			t.Errorf("gate S4 repeated the matched credential in %q", err)
 		}
 	}
 

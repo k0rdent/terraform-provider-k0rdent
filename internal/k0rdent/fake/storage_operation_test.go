@@ -16,6 +16,9 @@ func TestFileStoreCreateExposesItsOperationUntilItSettles(t *testing.T) {
 	if _, present := created["consumerStatus"]; present {
 		t.Fatalf("store without consumers reported consumerStatus: %v", created)
 	}
+	if created["state"] != "creating" {
+		t.Fatalf("create state = %v, want creating", created["state"])
+	}
 	start := storeOperation(t, created)
 	if start["status"] != "running" || start["executionId"] == nil || start["executionId"] == "" ||
 		start["startedAt"] == nil || start["startedAt"] == "" {
@@ -25,6 +28,7 @@ func TestFileStoreCreateExposesItsOperationUntilItSettles(t *testing.T) {
 		t.Fatalf("still-running create has a completion time: %v", start)
 	}
 
+	sawCreating := false
 	for range settleAfter + 2 {
 		code, body := call(t, s.getFileStore, http.MethodGet, "fs", "")
 		if code != http.StatusOK {
@@ -33,8 +37,23 @@ func TestFileStoreCreateExposesItsOperationUntilItSettles(t *testing.T) {
 		if _, present := body["consumerStatus"]; present {
 			t.Fatalf("store without consumers reported consumerStatus on read: %v", body)
 		}
+		if body["state"] != "creating" && body["state"] != "active" {
+			t.Fatalf("unexpected state during create: %v", body["state"])
+		}
 		if body["state"] != "active" {
+			running := storeOperation(t, body)
+			if running["status"] != "running" || running["executionId"] != start["executionId"] ||
+				running["startedAt"] != start["startedAt"] {
+				t.Fatalf("creating read operation: %v, start: %v", running, start)
+			}
+			if _, present := running["completedAt"]; present {
+				t.Fatalf("creating read has a completion time: %v", running)
+			}
+			sawCreating = true
 			continue
+		}
+		if !sawCreating {
+			t.Fatal("file store settled before a creating read")
 		}
 		checkFileStoreExports(t, body)
 		settled := storeOperation(t, body)

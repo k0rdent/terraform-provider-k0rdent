@@ -195,6 +195,16 @@ vulncheck-binary: ## Known vulnerabilities linked into release binaries, or into
 	done < "$$work/binaries"; \
 	exit $$status
 
+BENCH_SIZES       ?= 10,100,500,1000
+BENCH_PARALLELISM ?= 10,4,32
+BENCH_LATENCY     ?= 3ms
+BENCH_BUDGET      ?=
+.PHONY: bench
+bench: ## Time plan, refresh and apply at 10 to 1000 resources against the fake. BENCH_BUDGET=<file> gates
+	go run ./internal/tools/bench -sizes "$(BENCH_SIZES)" -parallelism "$(BENCH_PARALLELISM)" \
+		-latency "$(BENCH_LATENCY)" -terraform "$(TF_BIN)" -out .bench \
+		$(if $(BENCH_BUDGET),-budget "$(BENCH_BUDGET)")
+
 .PHONY: actionlint
 actionlint: ## Lint the GitHub workflows: expression injection, types, and shellcheck on run blocks
 	# It runs shellcheck over each run block when shellcheck is on PATH, as it
@@ -622,9 +632,7 @@ $(TFPLUGINDOCS):
 
 .PHONY: docs
 docs: $(TFPLUGINDOCS) ## Generate committed provider registry documentation
-	@command -v terraform >/dev/null || { echo "docs: terraform is not on PATH, and tfplugindocs would download one it can't check. Install the pinned one with go run ./internal/tools/repoaudit install-cli terraform VERSION" >&2; exit 1; }
-	$(TFPLUGINDOCS) generate --provider-name $(PROVIDER_NAME)
-	go run ./internal/tools/docsections
+	TF_BIN="$(TF_BIN)" TF_REGISTRY_HOST="$(TF_REGISTRY_HOST)" PROVIDER_NAME="$(PROVIDER_NAME)" scripts/generate-provider-docs.sh "$(TFPLUGINDOCS)"
 
 .PHONY: hygiene
 hygiene: ## Refuse a tree that has grown a cache, an archive or a build output
@@ -662,7 +670,7 @@ secrets-check: ## Scan the tracked files for secrets with the pinned gitleaks
 
 .PHONY: secrets-test
 secrets-test: ## Prove secrets-check fails on a planted token and passes the fake's credentials
-	REPOCHECK_RELEASE_TOOLS=1 go test ./internal/repocheck -count=1 -run '^TestReleaseSecretScan$$'
+	REPOCHECK_RELEASE_TOOLS=1 go test ./internal/repocheck -count=1 -run '^Test(ReleaseSecretScan|PreCommitChecksStagedHygiene)$$'
 
 .PHONY: osv-check
 osv-check: ## Check dependencies and GitHub Actions with the pinned OSV-Scanner
@@ -739,8 +747,8 @@ shellcheck: ## Shellcheck every script under scripts/ and examples/walkthrough/
 
 .PHONY: docs-check
 docs-check: $(TFPLUGINDOCS) ## Fail when generated provider documentation is stale
-	@$(MAKE) --no-print-directory docs; \
-	if ! git diff --quiet -- docs templates || \
+	@$(MAKE) --no-print-directory docs
+	@if ! git diff --quiet -- docs templates || \
 		[ -n "$$(git ls-files --others --exclude-standard -- docs templates)" ]; then \
 		echo "generated provider documentation is stale; run 'make docs' and commit docs/ and templates/"; \
 		git status --short -- docs templates; \

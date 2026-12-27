@@ -3,6 +3,7 @@ package acceptance
 import (
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"strings"
 	"testing"
@@ -182,12 +183,36 @@ func isDefaultGroupOf(project, vpc string) func(string) error {
 	}
 }
 
+type acceptanceAPI struct {
+	endpoint    string
+	client      *http.Client
+	real        bool
+	clusterType string
+	token       func() (string, error)
+}
+
+func currentAcceptanceAPI() acceptanceAPI {
+	return acceptanceAPI{
+		endpoint: endpoint, client: harnessHTTP, real: realAPI, clusterType: clusterTypeRef, token: mintFakeToken,
+	}
+}
+
+func isolatedAcceptanceAPI(endpoint string, client *http.Client) acceptanceAPI {
+	api := acceptanceAPI{endpoint: endpoint, client: client, clusterType: clusterTypeRef}
+	api.token = func() (string, error) { return mintFakeTokenWith(api, "", "") }
+	return api
+}
+
 func readFake(path string) (int, []byte, error) {
-	token, err := mintFakeToken()
+	return currentAcceptanceAPI().read(path)
+}
+
+func (a acceptanceAPI) read(path string) (int, []byte, error) {
+	token, err := a.token()
 	if err != nil {
 		return 0, nil, err
 	}
-	return getFake(path, token)
+	return a.get(path, token)
 }
 
 // readFakeStore reads an API path from the fake's own store, past the bearer
@@ -202,28 +227,24 @@ func readFakeStore(path string) (int, []byte, error) {
 }
 
 func getFake(path, bearer string) (int, []byte, error) {
-	req, err := http.NewRequest(http.MethodGet, endpoint+path, nil)
+	return currentAcceptanceAPI().get(path, bearer)
+}
+
+func (a acceptanceAPI) get(path, bearer string) (int, []byte, error) {
+	req, err := http.NewRequest(http.MethodGet, a.endpoint+path, nil)
 	if err != nil {
 		return 0, nil, err
 	}
 	req.Header.Set("Authorization", "Bearer "+bearer)
 
-	resp, err := harnessHTTP.Do(req)
+	resp, err := a.client.Do(req)
 	if err != nil {
 		return 0, nil, err
 	}
 	defer func() { _ = resp.Body.Close() }()
 
-	body := make([]byte, 0, 512)
-	buf := make([]byte, 512)
-	for {
-		n, rerr := resp.Body.Read(buf)
-		body = append(body, buf[:n]...)
-		if rerr != nil {
-			break
-		}
-	}
-	return resp.StatusCode, body, nil
+	body, err := io.ReadAll(resp.Body)
+	return resp.StatusCode, body, err
 }
 
 // The path builders. One per resource, kept together so the scope order each

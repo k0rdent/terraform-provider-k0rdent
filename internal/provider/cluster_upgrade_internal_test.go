@@ -620,18 +620,23 @@ func TestAnUpgradeWaitsForABusyClusterFirst(t *testing.T) {
 func TestScaleComparesWithThePlatformsCount(t *testing.T) {
 	var mu sync.Mutex
 	var sent []string
+	counts := map[string]int{"workers": 2, "gpus": 1}
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		defer mu.Unlock()
 		if r.Method == http.MethodPost {
 			var req k0rdent.ClusterScaleRequest
 			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 				t.Errorf("scale body: %v", err)
 			}
-			mu.Lock()
 			sent = append(sent, fmt.Sprint(req.NodePools))
-			mu.Unlock()
+			for _, pool := range req.NodePools {
+				counts[pool.Id] = pool.NodeCount
+			}
 		}
 		writeJSON(w, map[string]any{"id": "c1", "clusterType": upgradeTypeRef, "state": "active", "nodePools": []any{
-			map[string]any{"id": "workers", "nodeCount": 2}, map[string]any{"id": "gpus", "nodeCount": 1},
+			map[string]any{"id": "workers", "nodeCount": counts["workers"]},
+			map[string]any{"id": "gpus", "nodeCount": counts["gpus"]},
 		}})
 	}))
 	t.Cleanup(server.Close)
@@ -661,6 +666,8 @@ func TestScaleComparesWithThePlatformsCount(t *testing.T) {
 	if resp.Diagnostics.HasError() {
 		t.Fatalf("update: %v", resp.Diagnostics.Errors())
 	}
+	mu.Lock()
+	defer mu.Unlock()
 	if got := fmt.Sprint(sent); got != "[[{gpus 3}] [{workers 1}]]" {
 		t.Errorf("scale requests = %s, want the increase and the decrease apart", got)
 	}

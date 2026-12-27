@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"net/http/httptest"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -116,6 +117,66 @@ func TestAccCluster_ConfiguredPoolDriftShows(t *testing.T) {
 	})
 }
 
+func TestScaleDriftWaitRequiresRequestedActiveCount(t *testing.T) {
+	const stale = `{"state":"active","nodePools":[{"id":"workers","nodeCount":2}]}`
+	const current = `{ "state" : "active", "nodePools" : [ { "id" : "workers", "nodeCount" : 5 } ] }`
+	for _, tc := range []struct {
+		name, first, later string
+		wantReads          int
+		wantErr            string
+	}{
+		{"stale count", stale, current, 2, ""},
+		{"malformed read then requested count", `{`, current, 2, ""},
+		{"malformed read then stale count", `{`, stale, 10, "unexpected end of JSON input"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var reads int
+			oldEndpoint, oldHTTP, oldReal := endpoint, harnessHTTP, realAPI
+			endpoint, realAPI = "http://scale.invalid", false
+			harnessHTTP = &http.Client{Transport: capacityRoundTrip(func(r *http.Request) (*http.Response, error) {
+				w := httptest.NewRecorder()
+				w.Header().Set("Content-Type", "application/json")
+				switch {
+				case r.Method == http.MethodPost && r.URL.Path == "/v1/regions/global/auth/token":
+					if _, writeErr := w.Write([]byte(`{"access_token":"stand-in"}`)); writeErr != nil {
+						t.Errorf("writing test response: %v", writeErr)
+					}
+				case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/compute/clusters/scale-me/scale"):
+					if _, writeErr := w.Write([]byte(`{}`)); writeErr != nil {
+						t.Errorf("writing test response: %v", writeErr)
+					}
+				case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/compute/clusters/scale-me"):
+					reads++
+					body := tc.later
+					if reads == 1 {
+						body = tc.first
+					}
+					if _, writeErr := w.Write([]byte(body)); writeErr != nil {
+						t.Errorf("writing test response: %v", writeErr)
+					}
+				default:
+					w.WriteHeader(http.StatusNotFound)
+				}
+				return w.Result(), nil
+			})}
+			t.Cleanup(func() { endpoint, harnessHTTP, realAPI = oldEndpoint, oldHTTP, oldReal })
+			t.Setenv("K0RDENT_CLIENT_ID", "")
+			t.Setenv("K0RDENT_CLIENT_SECRET", "")
+
+			err := scaleClusterOutOfBand("scale-me", "workers", 5)
+			if tc.wantErr == "" && err != nil {
+				t.Errorf("after %d reads: %v", reads, err)
+			}
+			if tc.wantErr != "" && (err == nil || !strings.Contains(err.Error(), tc.wantErr)) {
+				t.Errorf("after %d reads: %v, want %q", reads, err, tc.wantErr)
+			}
+			if reads != tc.wantReads {
+				t.Errorf("scale wait stopped after %d reads, want %d", reads, tc.wantReads)
+			}
+		})
+	}
+}
+
 // scaleClusterOutOfBand scales through the API and waits for it to settle, so
 // the next refresh reads the new count rather than one still in flight.
 func scaleClusterOutOfBand(id, pool string, count int) error {
@@ -152,14 +213,30 @@ func scaleClusterOutOfBand(id, pool string, count int) error {
 	}
 	var readErr error
 	if testwait.Retry(context.Background(), tries, 0, func(_ int) (bool, time.Duration) {
-		_, body, err := readFake(path)
+		status, body, err := readFake(path)
 		if err != nil {
 			readErr = err
 			return true, 0
 		}
-		return strings.Contains(string(body), `"state":"active"`), delay
+		if status != http.StatusOK {
+			readErr = fmt.Errorf("read the scaled cluster: HTTP %d", status)
+			return false, delay
+		}
+		var cluster pipelineCluster
+		if err := json.Unmarshal(body, &cluster); err != nil {
+			readErr = fmt.Errorf("read the scaled cluster: %w", err)
+			return false, delay
+		}
+		if cluster.State == "active" && cluster.nodesIn(pool) == count {
+			readErr = nil
+			return true, 0
+		}
+		return false, delay
 	}) {
 		return readErr
+	}
+	if readErr != nil {
+		return fmt.Errorf("%s did not settle after the scale: %w", id, readErr)
 	}
 	return fmt.Errorf("%s did not settle after the scale", id)
 }

@@ -426,7 +426,7 @@ func workersPool(t *testing.T, out map[string]any) map[string]any {
 // scale left the cluster unchanged, it settles `failed` with reason CANCELLED.
 func TestACancelledScaleSettlesActiveUnlessUnconfirmed(t *testing.T) {
 	for _, tc := range []cancelledScaleCase{
-		{"", "active", "", scaleCancelledUnchanged},
+		{"", "active", "", "Scale cancelled, nothing changed."},
 		{scaleCancelUnconfirmed, "failed", "CANCELLED", "the in-flight operation was cancelled"},
 	} {
 		t.Run(tc.state, func(t *testing.T) {

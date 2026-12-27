@@ -41,12 +41,24 @@ func runDemo(t *testing.T, bin, dir, stdin string, mode ...string) (string, bool
 
 func runDemoEnv(t *testing.T, bin, dir, stdin string, env []string, mode ...string) (string, bool) {
 	t.Helper()
+	out, status := runDemoStatus(t, bin, dir, stdin, env, mode...)
+	return out, status == 0
+}
+
+func runDemoStatus(t *testing.T, bin, dir, stdin string, env []string, mode ...string) (string, int) {
+	t.Helper()
 	cmd := exec.Command(bin, mode...)
 	cmd.Dir = "."
 	cmd.Env = append(append(os.Environ(), "DEMO_RUN_DIR="+dir, "TF_BIN=terraform"), env...)
 	cmd.Stdin = strings.NewReader(stdin)
 	out, err := cmd.CombinedOutput()
-	return string(out), err == nil
+	if err == nil {
+		return string(out), 0
+	}
+	if exit, ok := err.(*exec.ExitError); ok {
+		return string(out), exit.ExitCode()
+	}
+	return string(out), 1
 }
 
 // The fake's owner token goes in a header, the readiness check and the
@@ -56,6 +68,53 @@ func TestStopFakeUsesTheOwnerToken(t *testing.T) {
 	t.Parallel()
 	t.Run("acknowledged shutdown", func(t *testing.T) { checkOwnedFakeShutdown(t, false) })
 	t.Run("listener closes before acknowledging shutdown", func(t *testing.T) { checkOwnedFakeShutdown(t, true) })
+}
+
+func TestStopFakePreservesRunFilesWhenCurlFails(t *testing.T) {
+	dir := t.TempDir()
+	curl := filepath.Join(dir, "curl")
+	if err := os.WriteFile(curl, []byte("#!/bin/sh\nexit 2\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", dir)
+
+	d := &demo{runDir: dir, portFile: filepath.Join(dir, "endpoint"), secretsFile: filepath.Join(dir, "fake-secrets.env")}
+	var stdout strings.Builder
+	d.out, d.errOut = cliout.New(&stdout), cliout.New(io.Discard)
+	t.Setenv("TF_BIN", "false")
+	if err := os.WriteFile(d.portFile, []byte("http://127.0.0.1:8080\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	secrets := "FAKE_OWNER_TOKEN='token'\n"
+	for _, name := range []string{"FAKE_CLIENT_ID", "FAKE_CLIENT_SECRET", "FAKE_PROJECT_CLIENT_ID", "FAKE_PROJECT_CLIENT_SECRET"} {
+		secrets += name + "='x'\n"
+	}
+	if err := os.WriteFile(d.secretsFile, []byte(secrets), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, action := range []struct {
+		name string
+		run  func() error
+	}{
+		{"cleanup", d.stopFake},
+		{"startup", d.startFake},
+		{"demo-env", d.printEnvOfRunning},
+	} {
+		t.Run(action.name, func(t *testing.T) {
+			if err := action.run(); err == nil || !strings.Contains(err.Error(), "owner-token readiness check failed: curl") {
+				t.Errorf("got %v, want the owner-token readiness probe error", err)
+			}
+			for _, path := range []string{d.portFile, d.secretsFile} {
+				if _, err := os.Stat(path); err != nil {
+					t.Errorf("run file %s wasn't preserved: %v", filepath.Base(path), err)
+				}
+			}
+		})
+	}
+	if strings.Contains(stdout.String(), "already stopped") {
+		t.Errorf("curl failure was reported as a stopped fake:\n%s", stdout.String())
+	}
 }
 
 func checkOwnedFakeShutdown(t *testing.T, closesFirst bool) {
@@ -102,8 +161,8 @@ func checkOwnedFakeShutdown(t *testing.T, closesFirst bool) {
 	if err := os.WriteFile(d.secretsFile, []byte(secrets), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if !d.fakeRunning() {
-		t.Fatal("a fake answering its owner token wasn't taken as running")
+	if endpoint, err := d.readyEndpoint(); err != nil || endpoint != srv.URL {
+		t.Fatalf("readiness = %q, %v, want %s", endpoint, err, srv.URL)
 	}
 	if err := d.stopFake(); err != nil {
 		t.Fatalf("stopFake: %v\n%s", err, d.stdout)
@@ -146,6 +205,81 @@ func TestRunDirectoryGuards(t *testing.T) {
 	}
 	if out, ok := runDemo(t, bin, missing, "", "bogus"); ok || !strings.Contains(out, "unknown command bogus") {
 		t.Errorf("an unknown mode was accepted: %v\n%s", ok, out)
+	}
+}
+
+type failingWriter struct{ io.Writer }
+
+func (w failingWriter) Write(p []byte) (int, error) {
+	n, err := w.Writer.Write(p)
+	if err != nil {
+		return n, err
+	}
+	return n, os.ErrClosed
+}
+
+func TestDemoUpStopsFakeAfterOutputFailure(t *testing.T) {
+	modcache, err := exec.Command("go", "env", "GOMODCACHE").Output()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("GOMODCACHE", strings.TrimSpace(string(modcache)))
+	dir := filepath.Join(t.TempDir(), "run")
+	t.Setenv("DEMO_RUN_DIR", dir)
+	t.Setenv("TF_BIN", "false")
+	t.Cleanup(func() { _ = run([]string{"down"}, io.Discard, io.Discard) })
+
+	var output strings.Builder
+	status := run([]string{"up"}, failingWriter{&output}, io.Discard)
+	if status != 1 {
+		t.Errorf("up exit = %d, want 1", status)
+	}
+	log, err := os.ReadFile(filepath.Join(dir, "fake.log"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(log), "/_harness/shutdown") {
+		t.Errorf("up didn't request fake shutdown after the output error:\n%s", log)
+	}
+	for _, name := range []string{"endpoint", "fake-secrets.env"} {
+		if _, err := os.Stat(filepath.Join(dir, name)); !os.IsNotExist(err) {
+			t.Errorf("%s remains after the failed up: %v", name, err)
+		}
+	}
+}
+
+func TestDemoUpStopsFakeAfterBrokenStdoutPipe(t *testing.T) {
+	bin := demoBinary(t)
+	dir := filepath.Join(t.TempDir(), "run")
+	t.Cleanup(func() { _, _ = runDemo(t, bin, dir, "", "down") })
+
+	reader, writer, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = writer.Close() }()
+	if closeErr := reader.Close(); closeErr != nil {
+		t.Fatal(closeErr)
+	}
+	var stderr strings.Builder
+	cmd := exec.Command(bin, "up")
+	cmd.Env = append(os.Environ(), "DEMO_RUN_DIR="+dir, "TF_BIN=false")
+	cmd.Stdout, cmd.Stderr = writer, &stderr
+	err = cmd.Run()
+	if exit, ok := err.(*exec.ExitError); !ok || exit.ExitCode() != 1 || !strings.Contains(stderr.String(), "broken pipe") {
+		t.Errorf("up wait result = %v, want exit status 1 and a broken pipe diagnostic", err)
+	}
+	log, err := os.ReadFile(filepath.Join(dir, "fake.log"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(log), "/_harness/shutdown") {
+		t.Error("up did not request fake shutdown after the broken pipe")
+	}
+	for _, name := range []string{"endpoint", "fake-secrets.env"} {
+		if _, err := os.Stat(filepath.Join(dir, name)); !os.IsNotExist(err) {
+			t.Errorf("%s remains after the failed up: %v", name, err)
+		}
 	}
 }
 
@@ -540,6 +674,26 @@ func TestDemoTextMatchesCurrentFake(t *testing.T) {
 			t.Errorf("the demo still contains outdated text %q", outdated)
 		}
 	}
+	planText := strings.Join(strings.Fields(text), " ")
+	for _, want := range []string{"format: uri-reference", "cluster and instance group lists omit their collection keys when empty"} {
+		if !strings.Contains(planText, want) {
+			t.Errorf("the demo plan caveat is missing %q", want)
+		}
+	}
+	guide, err := os.ReadFile("../../../TESTING.md")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(strings.Join(strings.Fields(string(guide)), " "), "drops an empty tag map") {
+		t.Error("TESTING.md still says the fake drops an empty tag map")
+	}
+	design, err := os.ReadFile("../../../docs/design/fake-api-behavior.md")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(design), "`format: uri-reference`") {
+		t.Error("the fake API design guide does not identify the uri-reference format")
+	}
 }
 
 func TestDemoWorkersIsTarget(t *testing.T) {
@@ -580,6 +734,121 @@ func TestDemoWorkersIsTarget(t *testing.T) {
 			for _, line := range lines[:2] {
 				if !strings.Contains(line, tc.want) {
 					t.Errorf("call %q doesn't contain %q", line, tc.want)
+				}
+			}
+		})
+	}
+}
+
+func TestDemoSessionReturnsShellStatus(t *testing.T) {
+	bin := demoBinary(t)
+	modcache, err := exec.Command("go", "env", "GOMODCACHE").Output()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("GOMODCACHE", strings.TrimSpace(string(modcache)))
+	t.Setenv("GOCACHE", "")
+
+	t.Run("shell exit", func(t *testing.T) {
+		dir := filepath.Join(t.TempDir(), "run")
+		t.Cleanup(func() { _, _ = runDemo(t, bin, dir, "", "down") })
+		out, status := runDemoStatus(t, bin, dir, "exit 7\n", nil, "session")
+		if status != 7 || !strings.Contains(out, "stopped the owned fake control plane") {
+			t.Fatalf("session exit = %d, want 7 and a shutdown:\n%s", status, out)
+		}
+	})
+
+	t.Run("shell launch failure", func(t *testing.T) {
+		dir := filepath.Join(t.TempDir(), "run")
+		t.Cleanup(func() { _, _ = runDemo(t, bin, dir, "", "down") })
+		var path []string
+		for _, entry := range filepath.SplitList(os.Getenv("PATH")) {
+			mirror := filepath.Join(t.TempDir(), "bin")
+			if err := os.MkdirAll(mirror, 0o750); err != nil {
+				t.Fatal(err)
+			}
+			entries, err := os.ReadDir(entry)
+			if err != nil {
+				continue
+			}
+			for _, item := range entries {
+				if item.Name() != "bash" {
+					if err := os.Symlink(filepath.Join(entry, item.Name()), filepath.Join(mirror, item.Name())); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
+			path = append(path, mirror)
+		}
+		out, status := runDemoStatus(t, bin, dir, "", []string{"PATH=" + strings.Join(path, string(os.PathListSeparator))}, "session")
+		if status != 1 || !strings.Contains(out, "could not start bash") || !strings.Contains(out, "stopped the owned fake control plane") {
+			t.Fatalf("session launch failure exit = %d:\n%s", status, out)
+		}
+	})
+}
+
+func TestDemoSessionPreservesSignalStatusAndReportsCleanupFailure(t *testing.T) {
+	bin := demoBinary(t)
+	cachePaths, err := exec.Command("go", "env", "GOCACHE", "GOMODCACHE").Output()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cache, modcache, _ := strings.Cut(strings.TrimSpace(string(cachePaths)), "\n")
+	t.Setenv("GOCACHE", cache)
+	t.Setenv("GOMODCACHE", modcache)
+	for _, tc := range []struct {
+		name, stdin      string
+		messages         []string
+		shutdown, status int
+	}{
+		{"signaled shell", "kill -KILL $$\n", []string{"stopped the owned fake control plane"}, http.StatusAccepted, 137},
+		{"shell and cleanup fail", "exit 7\n", []string{"exit status 7", "rejected owner-token shutdown (HTTP 500)"}, http.StatusInternalServerError, 7},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			shutdownDone := make(chan error, 1)
+			srv := httptest.NewUnstartedServer(nil)
+			srv.Config.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.Path {
+				case "/_harness/ready":
+					w.WriteHeader(http.StatusNoContent)
+				case "/_harness/shutdown":
+					w.WriteHeader(tc.shutdown)
+					if tc.shutdown == http.StatusAccepted {
+						go func() { shutdownDone <- srv.Config.Shutdown(context.Background()) }()
+					}
+				default:
+					w.WriteHeader(http.StatusNotFound)
+				}
+			})
+			srv.Start()
+			t.Cleanup(srv.Close)
+			dir := t.TempDir()
+			for name, body := range map[string]string{
+				"endpoint": srv.URL + "\n",
+				"fake-secrets.env": "FAKE_OWNER_TOKEN=x\nFAKE_CLIENT_ID=x\nFAKE_CLIENT_SECRET=x\n" +
+					"FAKE_PROJECT_CLIENT_ID=x\nFAKE_PROJECT_CLIENT_SECRET=x\n",
+			} {
+				if err := os.WriteFile(filepath.Join(dir, name), []byte(body), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			out, status := runDemoStatus(t, bin, dir, tc.stdin, []string{"TF_BIN=false"}, "session")
+			if tc.shutdown == http.StatusAccepted {
+				select {
+				case shutdownErr := <-shutdownDone:
+					if shutdownErr != nil {
+						t.Errorf("shutting down the test server: %v", shutdownErr)
+					}
+				case <-time.After(10 * time.Second):
+					t.Fatal("the demo never called shutdown")
+				}
+			}
+			if status != tc.status {
+				t.Fatalf("session exit = %d, want %d:\n%s", status, tc.status, out)
+			}
+			for _, message := range tc.messages {
+				if !strings.Contains(out, message) {
+					t.Errorf("session output doesn't report %q:\n%s", message, out)
 				}
 			}
 		})

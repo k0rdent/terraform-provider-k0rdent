@@ -53,9 +53,9 @@ var (
 			apiError(w, http.StatusUnprocessableEntity, "INVALID_ARGUMENT", "offset and cursor paging are mutually exclusive")
 		}}}
 
-	clusterList = pager{key: "clusters", offset: offsetRule{offsetContract, refuseWithReason}, omitEmpty: true,
+	clusterList = pager{key: "clusters", offset: offsetRule{offsetContract, refuseWithReason},
 		cursor: &cursorRule{page: 2, cap: 2, size: sizeChecked, maxSize: 500, badSize: sizeRefused422, badToken: tokenRefused400}}
-	instanceGroupList = pager{key: "instanceGroups", offset: offsetRule{offsetContract, refuseWithReason}, omitEmpty: true,
+	instanceGroupList = pager{key: "instanceGroups", offset: offsetRule{offsetContract, refuseWithReason},
 		cursor: &cursorRule{page: 2, cap: 2, size: sizeChecked, maxSize: 500, blankSizeRefused: true,
 			badSize: sizeRefused422, badToken: tokenRefused422}}
 	kubeconfigList = pager{key: "kubeconfigs", count: "total",
@@ -76,12 +76,11 @@ var networkingCursor = cursorRule{page: 2, cap: 2, size: sizeChecked, badSize: s
 var storageCursor = cursorRule{page: 2, size: sizeChecked, badSize: sizeRefused422, badToken: tokenRefused400}
 
 type pager struct {
-	key       string
-	offset    offsetRule
-	cursor    *cursorRule
-	omitEmpty bool
-	count     string
-	maxLimit  int
+	key      string
+	offset   offsetRule
+	cursor   *cursorRule
+	count    string
+	maxLimit int
 }
 
 type offsetStyle int
@@ -157,10 +156,6 @@ func (p pager) whole(w http.ResponseWriter, rows []any) {
 }
 
 func (p pager) writeRows(w http.ResponseWriter, rows []any, total int, next string) {
-	if total == 0 && p.omitEmpty {
-		writeJSON(w, http.StatusOK, map[string]any{})
-		return
-	}
 	body := map[string]any{p.key: rows}
 	if next != "" {
 		body["nextPageToken"] = next

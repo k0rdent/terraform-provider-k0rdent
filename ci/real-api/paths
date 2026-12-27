@@ -20,6 +20,7 @@ fake ci/real-api/peering
 fake ci/real-api/paths
 fake ci/real-api/required-managed-resources
 fake internal/realapi/check.go
+fake internal/realapi/capture.go
 fake internal/realapi/coverage.go
 fake internal/realapi/cli.go
 fake internal/realapi/hardware.go

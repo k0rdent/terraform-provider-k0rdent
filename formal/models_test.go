@@ -34,6 +34,58 @@ type tlc struct {
 	java, jar, out string
 }
 
+func TestFormalOutputIsAbsolute(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "output")
+	if err := os.MkdirAll(dir, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	sentinel := filepath.Join(dir, "sentinel")
+	if err := os.WriteFile(sentinel, []byte("keep"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if _, err := os.Stat(sentinel); err != nil {
+			t.Errorf("the test deleted a pre-existing artifact: %v", err)
+		}
+	})
+	base, err := filepath.Abs(".")
+	if err != nil {
+		t.Fatal(err)
+	}
+	relative, err := filepath.Rel(base, dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("FORMAL_OUT", relative)
+	out := formalOutput(t)
+	if !filepath.IsAbs(out) {
+		t.Fatalf("FORMAL_OUT resolved to %q, want an absolute path", out)
+	}
+	if err := os.WriteFile(filepath.Join(out, "scripts.json"), []byte("{}"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Chdir("../internal/provider")
+	if _, err := os.ReadFile(filepath.Join(out, "scripts.json")); err != nil {
+		t.Fatalf("the provider replay cannot read the output: %v", err)
+	}
+}
+
+func formalOutput(t *testing.T) string {
+	t.Helper()
+	out := os.Getenv("FORMAL_OUT")
+	if out == "" {
+		out = t.TempDir()
+	}
+	abs, err := filepath.Abs(out)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(abs, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	return abs
+}
+
 func newTLC(t *testing.T) tlc {
 	t.Helper()
 	jar := os.Getenv("FORMAL_TLA_JAR")
@@ -47,13 +99,7 @@ func newTLC(t *testing.T) tlc {
 	if got := fmt.Sprintf("%x", sha256.Sum256(body)); got != tlaToolsSHA256 {
 		t.Fatalf("%s has SHA-256 %s, want %s", jar, got, tlaToolsSHA256)
 	}
-	out := os.Getenv("FORMAL_OUT")
-	if out == "" {
-		out = t.TempDir()
-	}
-	if err = os.MkdirAll(out, 0o750); err != nil {
-		t.Fatal(err)
-	}
+	out := formalOutput(t)
 	java := os.Getenv("JAVA_BIN")
 	if java == "" {
 		java = "java"

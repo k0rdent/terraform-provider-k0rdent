@@ -8,6 +8,7 @@ import (
 	"regexp"
 	"runtime"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/hashicorp/hcl/v2/hclwrite"
@@ -871,6 +872,61 @@ func TestAccWebhook_SubscriptionTurnedOffIsReplaced(t *testing.T) {
 			{Config: config, ConfigVariables: vars, PlanOnly: true},
 		},
 	})
+}
+
+func TestAccWebhook_PendingCreateRetryKeepsAcceptedID(t *testing.T) {
+	t.Parallel()
+	fakeOnly(t, "it hides an accepted subscription from one list response")
+	if runtime.GOOS == "windows" {
+		skipTest(t, "the CLI sequence runs on unix")
+	}
+	tr := newLifecycleTrace(t, "pending-webhook-create")
+	var posts atomic.Int64
+	var posted, hidden atomic.Bool
+	tr.setIntercept(func(r *http.Request) func(http.ResponseWriter, *http.Request) {
+		if r.URL.Path != "/v1/regions/global/notifications/webhooks" {
+			return nil
+		}
+		if r.Method == http.MethodPost {
+			posts.Add(1)
+			posted.Store(true)
+		}
+		if r.Method == http.MethodGet && posted.Load() && !hidden.Swap(true) {
+			return func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				if _, writeErr := w.Write([]byte(`{"subscriptions":[]}`)); writeErr != nil {
+					t.Errorf("writing test response: %v", writeErr)
+				}
+			}
+		}
+		return nil
+	})
+	c := tr.c
+	c.write(webhookConfigFixedSecret(webhookURL("pending-create-cli"), nil, "pending-create-cli"))
+	out, ok := c.run("apply", "-auto-approve")
+	if !ok {
+		t.Fatalf("the accepted pending create failed:\n%s", out)
+	}
+	t.Cleanup(func() {
+		if cleanupOut, destroyed := c.run("destroy", "-auto-approve"); !destroyed {
+			t.Errorf("cleanup destroy failed:\n%s", cleanupOut)
+		}
+	})
+	shown, ok := c.run("state", "show", webhookAddr)
+	if !ok {
+		t.Fatalf("reading the accepted id failed:\n%s", shown)
+	}
+	id := regexp.MustCompile(`(?m)^\s+id\s+=\s+"([0-9a-f-]{36})"`).FindStringSubmatch(shown)
+	if id == nil {
+		t.Fatalf("no accepted id in state:\n%s", shown)
+	}
+	out, ok = c.run("plan", "-detailed-exitcode")
+	if !ok || !strings.Contains(out, "No changes.") {
+		t.Fatalf("the next plan did not preserve accepted id %s:\n%s", id[1], out)
+	}
+	if got := posts.Load(); got != 1 {
+		t.Fatalf("the next plan sent %d creates, want 1", got)
+	}
 }
 
 // The same through the CLI, which is the only place the plan's warning shows:

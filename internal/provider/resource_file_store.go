@@ -876,6 +876,13 @@ func (r *fileStoreResource) Delete(ctx context.Context, req resource.DeleteReque
 	}
 	defer cancel()
 	id := state.ID.ValueString()
+	path, err := deleteRequestPath(k0rdent.NewDeleteFileStoreRequest(deleteRequestOrigin(r.meta.Endpoint), target.region, target.project, id,
+		&k0rdent.DeleteFileStoreParams{}))
+	if err != nil {
+		addAPIError(&resp.Diagnostics, "delete the file store", nil, nil, err)
+		return
+	}
+	ctx = watchDeleteAnswers(ctx, path)
 	owned := r.deleteTarget(target, deleteIdentity{id: id, uid: heldUID(ctx, req.Private)})
 
 	live, err := r.awaitDeletable(ctx, owned)
@@ -890,7 +897,7 @@ func (r *fileStoreResource) Delete(ctx context.Context, req resource.DeleteReque
 		tflog.Info(ctx, "the file store is already being deleted, so that delete is waited out rather than sent again",
 			map[string]any{"file_store": id})
 		fileStoreStates.reportDeleteWait(&resp.Diagnostics,
-			fileStoreStates.awaitDeleted(ctx, r.meta.Wait, "the file store to finish deleting", r.reader(target, id)))
+			fileStoreStates.awaitDeleteCurrent(ctx, r.meta.Wait, "the file store to finish deleting", owned.current))
 		return
 	}
 
@@ -907,7 +914,7 @@ func (r *fileStoreResource) Delete(ctx context.Context, req resource.DeleteReque
 
 	gone, err := r.deleteOnceIdle(ctx, target, owned)
 	if err != nil {
-		if !reportFileStoreDelete(&resp.Diagnostics, err) && detached {
+		if !reportFileStoreDelete(ctx, &resp.Diagnostics, err) && detached {
 			addDetachedNote(id, &resp.Diagnostics)
 		}
 		return
@@ -976,13 +983,19 @@ func recordFileStoreDetach(ctx context.Context, fs filestore.FileStore, prior fi
 			"The destroy carries on.\n\n%s", fs.Id, strings.Join(reasons, "\n"))))
 }
 
-func reportFileStoreDelete(diags *diag.Diagnostics, err error) (dropped bool) {
+func reportFileStoreDelete(ctx context.Context, diags *diag.Diagnostics, err error) (dropped bool) {
 	var another anotherObject
-	if !errors.As(err, &another) && deleteLeftUnanswered(err) {
-		addUnansweredDelete(diags, fileStoreStates.name, err)
-		return false
+	if errors.As(err, &another) {
+		return addDeleteError(diags, "Could not delete the file store", err)
 	}
-	return addDeleteError(diags, "Could not delete the file store", err)
+	reportDeleteAnswer(ctx, diags, fileStoreStates.name, err, func() {
+		if deleteLeftUnanswered(err) {
+			addUnansweredDelete(diags, fileStoreStates.name, err)
+			return
+		}
+		dropped = addDeleteError(diags, "Could not delete the file store", err)
+	})
+	return dropped
 }
 
 func addDetachedNote(id string, diags *diag.Diagnostics) {

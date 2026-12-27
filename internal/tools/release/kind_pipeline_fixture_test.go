@@ -47,6 +47,47 @@ func TestKindFixtureRejectsKindNamePointingAtRemoteKubernetes(t *testing.T) {
 	}
 }
 
+func TestKindFixtureMatchesTheAuthCallbackByLoopbackPortAndPath(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name, callback string
+		wantError      bool
+	}{
+		{name: "equivalent loopback", callback: "http://localhost:21083/v1/regions/global/auth/callback"},
+		{name: "different port", callback: "http://localhost:18083/v1/regions/global/auth/callback", wantError: true},
+		{name: "different path", callback: "http://localhost:21083/v1/regions/other/auth/callback", wantError: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			target := kindFixtureTarget{Context: "kind-probe", auth: "http://127.0.0.1:21083"}
+			err := target.validateCluster(func(args ...string) (string, error) {
+				query := strings.Join(args, " ")
+				switch {
+				case strings.HasPrefix(query, "config view"):
+					return "https://127.0.0.1:6443", nil
+				case strings.Contains(query, "configmap real-api-kind-setup"):
+					return "make real-api-stack", nil
+				case strings.Contains(query, "metadata.name=workflow-worker"):
+					return "fixture-namespace", nil
+				case strings.Contains(query, "configmap workflow-config"):
+					return "true", nil
+				case strings.Contains(query, "deployment workflow-worker"):
+					return "1/1", nil
+				case strings.Contains(query, "deployment auth"):
+					return tc.callback, nil
+				case strings.Contains(query, "namespace kube-system"):
+					return "cluster-uid", nil
+				default:
+					t.Fatalf("unexpected query %q", query)
+					return "", nil
+				}
+			})
+			if (err != nil) != tc.wantError || err != nil && !strings.Contains(err.Error(), "auth callback does not match") {
+				t.Fatalf("callback validation error = %v, want error %t", err, tc.wantError)
+			}
+		})
+	}
+}
+
 func TestKindFixtureRejectsAnAuthPortBelongingToAnotherKind(t *testing.T) {
 	t.Parallel()
 	target := kindFixtureTarget{Context: "kind-probe", auth: "http://localhost:21083"}
@@ -138,6 +179,155 @@ func TestKindFixtureUsesAnAlreadyAvailableCatalogVersion(t *testing.T) {
 	}
 }
 
+func TestKindFixtureMachineTypeSelectorsMatchServerTags(t *testing.T) {
+	t.Parallel()
+	var selectorTags map[string][]string
+	var serverTags map[string]string
+	gateway := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/v1/regions/local/infrastructure/machine-types":
+			var body struct {
+				Selector struct {
+					Tags map[string][]string `json:"tags"`
+				} `json:"selector"`
+			}
+			if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+				t.Errorf("decoding machine-type create: %v", err)
+			}
+			selectorTags = body.Selector.Tags
+			w.WriteHeader(http.StatusCreated)
+		case r.Method == http.MethodPost && r.URL.Path == "/v1/regions/local/infrastructure/servers":
+			var body struct {
+				Tags map[string]string `json:"tags"`
+			}
+			if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+				t.Errorf("decoding server create: %v", err)
+			}
+			serverTags = body.Tags
+			w.WriteHeader(http.StatusInternalServerError)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer gateway.Close()
+	fixture := kindPipelineFixture{kindFixtureHTTP: newKindFixtureHTTP(), kindPipelineManifest: kindPipelineManifest{
+		Target: kindFixtureTarget{Gateway: gateway.URL, Region: "local"}, Seed: "1234abcd",
+	}}
+	if err := fixture.publish(t.Context()); err == nil {
+		t.Fatal("publish accepted the intentionally refused server")
+	}
+	for key, want := range map[string]string{kindFixtureTag: fixture.Seed, kindFixtureRunTag: fixture.runNonce} {
+		if got := selectorTags[key]; want == "" || len(got) != 1 || got[0] != want || serverTags[key] != want {
+			t.Errorf("%s: selector tags = %v, server tag = %q, want exactly %q on both", key, got, serverTags[key], want)
+		}
+	}
+	for key, values := range selectorTags {
+		matched := false
+		for _, value := range values {
+			matched = matched || serverTags[key] == value
+		}
+		if !matched {
+			t.Errorf("selector tag %q=%v matches no server tag in %v", key, values, serverTags)
+		}
+	}
+}
+
+func TestKindFixtureCleansUpOnlyCreatedMachineTypes(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name                                     string
+		status                                   int
+		cancelOnPost, ownedOnRead                bool
+		currentRunOnRead, wantLookup, wantDelete bool
+	}{
+		{name: "conflict with a preexisting type", status: http.StatusConflict, ownedOnRead: true},
+		{name: "ambiguous write created an owned type", status: http.StatusInternalServerError, ownedOnRead: true, currentRunOnRead: true, wantLookup: true, wantDelete: true},
+		{name: "canceled write created an owned type", status: http.StatusInternalServerError, cancelOnPost: true, ownedOnRead: true, currentRunOnRead: true, wantLookup: true, wantDelete: true},
+		{name: "ambiguous write found an earlier same-seed type", status: http.StatusInternalServerError, ownedOnRead: true, wantLookup: true},
+		{name: "ambiguous write found another fixture's type", status: http.StatusInternalServerError, wantLookup: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			const seed = "1234abcd"
+			machineType := "/v1/regions/local/infrastructure/machine-types/mt-deep-e2e-" + seed + "-control-plane"
+			deleted := false
+			confirmed := false
+			runNonce := ""
+			var machineTypeDeletes []string
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			gateway := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				switch {
+				case r.Method == http.MethodPost && r.URL.Path == "/v1/regions/local/infrastructure/machine-types":
+					var body struct {
+						Selector struct {
+							Tags map[string][]string `json:"tags"`
+						} `json:"selector"`
+					}
+					if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+						t.Errorf("decoding machine-type create: %v", err)
+					}
+					if values := body.Selector.Tags["tf-kind-pipeline-fixture-run"]; len(values) == 1 {
+						runNonce = values[0]
+					}
+					if tc.cancelOnPost {
+						cancel()
+					}
+					w.WriteHeader(tc.status)
+				case r.Method == http.MethodGet && r.URL.Path == machineType && !deleted:
+					confirmed = true
+					seedTag := "different"
+					if tc.ownedOnRead {
+						seedTag = seed
+					}
+					tags := map[string][]string{kindFixtureTag: {seedTag}}
+					if tc.currentRunOnRead {
+						tags["tf-kind-pipeline-fixture-run"] = []string{runNonce}
+					}
+					if encodeErr := json.NewEncoder(w).Encode(map[string]any{
+						"name": "mt-deep-e2e-1234abcd-control-plane", "selector": map[string]any{"tags": tags},
+					}); encodeErr != nil {
+						t.Errorf("writing test response: %v", encodeErr)
+					}
+				case r.Method == http.MethodDelete && strings.HasPrefix(r.URL.Path, "/v1/regions/local/infrastructure/machine-types/"):
+					machineTypeDeletes = append(machineTypeDeletes, r.URL.Path)
+					if r.URL.Path == machineType {
+						deleted = true
+					}
+					w.WriteHeader(http.StatusAccepted)
+				case r.Method == http.MethodGet && r.URL.Path == "/v1/regions/local/infrastructure/servers":
+					if _, writeErr := w.Write([]byte(`{"servers":[]}`)); writeErr != nil {
+						t.Errorf("writing test response: %v", writeErr)
+					}
+				default:
+					w.WriteHeader(http.StatusNotFound)
+				}
+			}))
+			defer gateway.Close()
+			fixture := kindPipelineFixture{kindFixtureHTTP: newKindFixtureHTTP(), kindPipelineManifest: kindPipelineManifest{
+				Target: kindFixtureTarget{Gateway: gateway.URL, Region: "local"}, Seed: seed,
+			}}
+			if err := fixture.publish(ctx); err == nil {
+				t.Fatal("publish accepted the refused machine type")
+			}
+			if err := fixture.remove(t.Context(), true); err != nil {
+				t.Fatalf("cleanup returned %v", err)
+			}
+			if confirmed != tc.wantLookup {
+				t.Errorf("ownership lookup = %t, want %t", confirmed, tc.wantLookup)
+			}
+			if tc.wantDelete {
+				if len(machineTypeDeletes) != 1 || machineTypeDeletes[0] != machineType {
+					t.Fatalf("deletes = %v, want only %s", machineTypeDeletes, machineType)
+				}
+			} else if len(machineTypeDeletes) != 0 {
+				t.Fatalf("cleanup deleted uncreated machine types: %v", machineTypeDeletes)
+			}
+		})
+	}
+}
+
 func TestKindFixtureConfirmsDeletesAndReportsRetainedTypes(t *testing.T) {
 	t.Parallel()
 	for _, tc := range []struct {
@@ -203,6 +393,25 @@ func TestKindFixtureConfirmsDeletesAndReportsRetainedTypes(t *testing.T) {
 	}
 }
 
+func TestKindFixtureAuthCallbackMatchesOnlyTheCanonicalPath(t *testing.T) {
+	const expected = "http://localhost:8083"
+	for _, tc := range []struct {
+		name, callback string
+		want           bool
+	}{
+		{"canonical", "http://localhost:8083/v1/regions/global/auth/callback", true},
+		{"loopback alias", "http://127.0.0.1:8083/v1/regions/global/auth/callback", true},
+		{"escaped separator", "http://localhost:8083/v1/regions/global/auth%2Fcallback", false},
+		{"different path", "http://localhost:8083/v1/regions/global/auth/complete", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := kindFixtureAuthCallbackMatches(expected, tc.callback); got != tc.want {
+				t.Errorf("callback %q matched = %t, want %t", tc.callback, got, tc.want)
+			}
+		})
+	}
+}
+
 func TestKindFixtureSigninAcceptsBothCallbackDeliveryModes(t *testing.T) {
 	t.Parallel()
 	auth := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
@@ -225,6 +434,100 @@ func TestKindFixtureSigninAcceptsBothCallbackDeliveryModes(t *testing.T) {
 				t.Fatalf("sign-in result = %q, %v, want %q", client.token, err, tc.token)
 			}
 		})
+	}
+}
+
+func TestKindSigninLoopbackAlias(t *testing.T) {
+	t.Parallel()
+	const auth = "http://127.0.0.1:21083"
+	const alias = "http://localhost:21083/v1/regions/global/auth/callback?code=fixture"
+	mock := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, alias, http.StatusFound)
+	}))
+	t.Cleanup(mock.Close)
+	h := newKindFixtureHTTP()
+	next, _, err := h.signinStep(t.Context(), kindFixtureTarget{auth: auth, mock: mock.URL}, mock.URL)
+	if want := auth + "/v1/regions/global/auth/callback?code=fixture"; err != nil || next != want {
+		t.Fatalf("next = %q, err = %v, want %q", next, err, want)
+	}
+}
+
+func TestKindCapacityRejectsMalformedSuccessfulInventory(t *testing.T) {
+	for _, body := range []string{`{"servers":null}`, `{}`} {
+		t.Run(body, func(t *testing.T) {
+			reads := 0
+			gateway := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				reads++
+				if _, writeErr := w.Write([]byte(body)); writeErr != nil {
+					t.Errorf("writing test response: %v", writeErr)
+				}
+			}))
+			defer gateway.Close()
+			fixture := kindPipelineFixture{kindFixtureHTTP: newKindFixtureHTTP(), kindPipelineManifest: kindPipelineManifest{
+				Target: kindFixtureTarget{Gateway: gateway.URL, Region: "local"}, Seed: "1234abcd",
+			}}
+			ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+			defer cancel()
+			if err := fixture.waitServers(ctx); err == nil || !strings.Contains(err.Error(), "servers") {
+				t.Fatalf("capacity polling returned %v, want a server-list error", err)
+			}
+			if reads != 1 {
+				t.Fatalf("malformed successful inventory caused %d reads, want 1", reads)
+			}
+		})
+	}
+}
+
+func TestKindCapacityRetriesTemporaryReadFailure(t *testing.T) {
+	t.Parallel()
+	const seed = "1234abcd"
+	reads := 0
+	gateway := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		reads++
+		if reads == 1 {
+			http.Error(w, "temporary", http.StatusServiceUnavailable)
+			return
+		}
+		servers := make([]map[string]any, 6)
+		for i := range servers {
+			servers[i] = map[string]any{
+				"id": fmt.Sprintf("server-%d", i), "displayName": fmt.Sprintf("pipeline-fixture-%s-%d", seed, i),
+				"tags": map[string]string{kindFixtureTag: seed}, "currentState": "available", "targetState": "available",
+			}
+		}
+		if err := json.NewEncoder(w).Encode(map[string]any{"servers": servers}); err != nil {
+			t.Error(err)
+		}
+	}))
+	defer gateway.Close()
+	fixture := kindPipelineFixture{kindFixtureHTTP: newKindFixtureHTTP(), kindPipelineManifest: kindPipelineManifest{
+		Target: kindFixtureTarget{Gateway: gateway.URL, Region: "local"}, Seed: seed,
+	}}
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	if err := fixture.waitServers(ctx); err != nil || reads != 2 {
+		t.Fatalf("capacity polling returned %v after %d reads, want success after two", err, reads)
+	}
+}
+
+func TestKindCapacityRefusesUnownedInventoryImmediately(t *testing.T) {
+	t.Parallel()
+	reads := 0
+	gateway := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		reads++
+		if err := json.NewEncoder(w).Encode(map[string]any{"servers": []map[string]any{{
+			"id": "server-other", "displayName": "another-server", "tags": map[string]string{kindFixtureTag: "1234abcd"},
+		}}}); err != nil {
+			t.Error(err)
+		}
+	}))
+	defer gateway.Close()
+	fixture := kindPipelineFixture{kindFixtureHTTP: newKindFixtureHTTP(), kindPipelineManifest: kindPipelineManifest{
+		Target: kindFixtureTarget{Gateway: gateway.URL, Region: "local"}, Seed: "1234abcd",
+	}}
+	err := fixture.waitServers(t.Context())
+	if err == nil || !strings.Contains(err.Error(), "outside the fixture") || reads != 1 {
+		t.Fatalf("capacity polling returned %v after %d reads, want immediate ownership refusal", err, reads)
 	}
 }
 

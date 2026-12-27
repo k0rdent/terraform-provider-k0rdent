@@ -199,9 +199,14 @@ resource %q "test" {
 // reports want. Each read is one step of the fake's settle.
 func awaitFakeState(t *testing.T, path, want string) {
 	t.Helper()
+	awaitFakeStateWith(t, currentAcceptanceAPI(), path, want)
+}
+
+func awaitFakeStateWith(t *testing.T, api acceptanceAPI, path, want string) {
+	t.Helper()
 	last := ""
 	if !testwait.Retry(context.WithoutCancel(t.Context()), 200, 0, func(_ int) (bool, time.Duration) {
-		status, body, err := readFake(path)
+		status, body, err := api.read(path)
 		if err != nil {
 			t.Fatal(err)
 		}

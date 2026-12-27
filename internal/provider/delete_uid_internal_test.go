@@ -2,7 +2,9 @@ package provider
 
 import (
 	"cmp"
+	"context"
 	"encoding/json"
+	"fmt"
 	"maps"
 	"net/http"
 	"net/http/httptest"
@@ -90,6 +92,11 @@ func (a *deleteUIDAPI) serve() *httptest.Server {
 	})
 	mux.HandleFunc("GET "+a.c.path, a.serveRead)
 	mux.HandleFunc(a.c.write+" "+a.c.path, a.serveWrite)
+	if a.c.suffix == securityGroupResourceSuffix {
+		mux.HandleFunc("GET "+a.c.path+"/attachments", func(w http.ResponseWriter, _ *http.Request) {
+			writeJSON(w, map[string]any{"attachments": []any{map[string]any{"kind": "cluster", "id": "c1", "state": "active"}}})
+		})
+	}
 	if a.c.lists != "" {
 		mux.HandleFunc("GET "+a.c.lists, a.serveList)
 	}
@@ -533,6 +540,19 @@ func TestADestroyThatNeverHearsBackSaysToRunItAgain(t *testing.T) {
 	}
 }
 
+func TestADestroyReportsAnEarlierLostDeleteAtTheTargetPath(t *testing.T) {
+	for _, c := range deleteUIDCases() {
+		if c.write != http.MethodDelete {
+			continue
+		}
+		t.Run(c.name, func(t *testing.T) {
+			read := heldUntilWritten(deleteView{uid: heldDeleteUID, state: "active"})
+			run := c.destroy(t, read, firstThen(http.StatusBadGateway, http.StatusInternalServerError))
+			run.checkKeptSaying(t, 2, "didn't say whether it took the delete", "502 Bad Gateway", "500 Internal Server Error")
+		})
+	}
+}
+
 func TestADestroyWhoseReadFailsAfterALostAnswerSaysBoth(t *testing.T) {
 	for _, c := range deleteUIDCases() {
 		if c.write != http.MethodDelete {
@@ -561,11 +581,51 @@ func TestADestroyStoppedAfterA429SaysNothingWasDeleted(t *testing.T) {
 		}
 		t.Run(c.name, func(t *testing.T) {
 			run := c.destroy(t, heldUntilWritten(deleteView{fails: true}), firstThen(http.StatusTooManyRequests, http.StatusAccepted))
-			run.checkKeptSaying(t, 1, "before running it", "so nothing was deleted", "429", "the read failed", "terraform destroy` again")
-			if strings.Contains(strings.Join(diagnosticErrors(run.resp.Diagnostics), "\n"), "didn't say whether it took the delete") {
+			run.checkKeptSaying(t, 1, "before running it", "so nothing was deleted", "429", "the read failed")
+			text := strings.Join(diagnosticErrors(run.resp.Diagnostics), "\n")
+			wantAdvice := fmt.Sprintf("The platform turned the delete away with 429 Too Many Requests before running it, "+
+				"and the read before sending it again failed, so nothing was deleted, and the %s stays in state. %s",
+				c.name, retryDeleteCommandAdvice)
+			if got := lastDiagnosticParagraph(text); got != wantAdvice {
+				t.Errorf("stopped-delete advice = %q, want %q", got, wantAdvice)
+			}
+			if strings.Contains(text, "didn't say whether it took the delete") {
 				t.Error("a 429 means the delete never ran, but the error says it may have")
 			}
 		})
+	}
+}
+
+func TestADestroyKeepsEarlierLostAnswerBefore429(t *testing.T) {
+	c := deleteUIDCases()[0]
+	read := func(writes, _ int) deleteView {
+		if writes == 2 {
+			return deleteView{fails: true}
+		}
+		return deleteView{uid: heldDeleteUID, state: "active"}
+	}
+	run := c.destroy(t, read, firstThen(http.StatusBadGateway, http.StatusTooManyRequests))
+	run.checkKeptSaying(t, 2, "502 Bad Gateway", "429 Too Many Requests", "the read failed")
+	if text := strings.Join(diagnosticErrors(run.resp.Diagnostics), "\n"); strings.Contains(text, "so nothing was deleted") {
+		t.Errorf("an earlier lost 502 was erased by the later 429: %s", text)
+	}
+}
+
+func TestADestroyReports429WhenConfirmationIsCancelled(t *testing.T) {
+	active := widgetIn("active")
+	k := deletingWidgets()
+	target := k.deleteTarget(deleteIdentity{}, reads(&active))
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	send := func(context.Context) (*http.Response, []byte, error) {
+		return nil, nil, resendStopped{answered: "the platform answered 429 Too Many Requests to", method: http.MethodDelete,
+			path: "/widget", status: http.StatusTooManyRequests, err: context.Canceled}
+	}
+	var diags diag.Diagnostics
+	got := k.startDelete(ctx, quickWait, "/widget", apiCall("delete the widget"), send, target, &diags)
+	text := diagText(diags)
+	if got != deleteFailed || !strings.Contains(text, "429 Too Many Requests") || !strings.Contains(text, "before running it") {
+		t.Errorf("known 429 refusal was replaced by generic cancellation: result=%d\n%s", got, text)
 	}
 }
 

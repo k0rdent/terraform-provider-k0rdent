@@ -77,6 +77,13 @@ jobs:
       - name: perpetual diff
         if: ${{ !cancelled() && matrix.cli == 'terraform' && steps.install-terraform.outcome == 'success' }}
         run: make test-fake-drift
+      # Hold the published performance figures to the committed budget at
+      # the sizes and parallelism docs/performance.md describes. Terraform
+      # only, since those figures and the budget are Terraform's. Run this
+      # after acceptance on its own condition so a breach names itself.
+      - name: performance budget
+        if: ${{ !cancelled() && matrix.cli == 'terraform' && steps.install-terraform.outcome == 'success' }}
+        run: make bench BENCH_SIZES=100,500,1000 BENCH_PARALLELISM=10 BENCH_BUDGET=internal/tools/bench/budget.json
 
   # The committed release key, read without any secret. It fails when the
   # signing subkey or the parent has under 90 days left, so a red nightly says

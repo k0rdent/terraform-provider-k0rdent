@@ -39,6 +39,7 @@ type clusterAPI struct {
 	url   string
 	caPEM []byte
 	ttl   time.Duration
+	now   func() time.Time
 
 	mu     sync.Mutex
 	tokens map[string]clusterToken
@@ -53,7 +54,7 @@ func startClusterAPI() (*clusterAPI, error) {
 	if err != nil {
 		return nil, err
 	}
-	a := &clusterAPI{url: "https://" + ln.Addr().String(), caPEM: caPEM, ttl: expiringTokenTTL, tokens: map[string]clusterToken{}}
+	a := &clusterAPI{url: "https://" + ln.Addr().String(), caPEM: caPEM, ttl: expiringTokenTTL, now: time.Now, tokens: map[string]clusterToken{}}
 	srv := &http.Server{Handler: a, ReadHeaderTimeout: 10 * time.Second}
 	go func() {
 		if err := srv.Serve(ln); err != nil && err != http.ErrServerClosed {
@@ -68,7 +69,7 @@ func (a *clusterAPI) mint(opaque bool, clusterID string) string {
 	b := make([]byte, 12)
 	_, _ = rand.Read(b)
 	name := "not-a-real-token-" + hex.EncodeToString(b)
-	expires := time.Now().Add(a.ttl)
+	expires := a.now().Add(a.ttl)
 	token := name
 	if !opaque {
 		enc := base64.RawURLEncoding.EncodeToString
@@ -82,6 +83,7 @@ func (a *clusterAPI) mint(opaque bool, clusterID string) string {
 }
 
 // The log identifies the cluster from the issued credential without logging the request path or token.
+// The request audit skips these lines because they omit ua=.
 func (a *clusterAPI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	token := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
 	a.mu.Lock()
@@ -92,7 +94,7 @@ func (a *clusterAPI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		log.Print("cluster-api response unknown-cluster 401 unknown-token")
 		clusterStatus(w, http.StatusUnauthorized, "Unauthorized", "Unauthorized")
 		return
-	case !time.Now().Before(issued.expires):
+	case !a.now().Before(issued.expires):
 		log.Printf("cluster-api response %s 401 expired", issued.clusterPath)
 		clusterStatus(w, http.StatusUnauthorized, "Unauthorized", "Unauthorized")
 		return

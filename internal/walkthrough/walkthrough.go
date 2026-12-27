@@ -154,13 +154,38 @@ func Reader(name, prefix, sshKey string, p Picks) Tfvars {
 }
 
 func Dirs(root string) ([]string, error) {
-	mains, err := filepath.Glob(filepath.Join(root, "*", "main.tf"))
+	entries, err := os.ReadDir(root)
 	if err != nil {
 		return nil, err
 	}
 	dirs := []string{"look"}
-	for _, m := range mains {
-		switch name := filepath.Base(filepath.Dir(m)); name {
+	for _, entry := range entries {
+		dir := filepath.Join(root, entry.Name())
+		if entry.Type()&os.ModeSymlink != 0 {
+			target, err := os.Stat(dir)
+			if os.IsNotExist(err) {
+				continue
+			}
+			if err != nil {
+				return nil, err
+			}
+			if !target.IsDir() {
+				continue
+			}
+		} else if !entry.IsDir() {
+			continue
+		}
+		info, err := os.Stat(filepath.Join(dir, "main.tf"))
+		if os.IsNotExist(err) {
+			continue
+		}
+		if err != nil {
+			return nil, err
+		}
+		if !info.Mode().IsRegular() {
+			continue
+		}
+		switch name := entry.Name(); name {
 		case "look", "nodes":
 		case "full":
 			dirs = append(dirs, name, "full-everything")

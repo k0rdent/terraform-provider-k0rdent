@@ -38,6 +38,9 @@ A normal demo lets the active CLI command finish handling the interrupt and
 starts no further CLI commands. An interactive session shares its process
 tree with the fake for runners that stop child processes when a command exits.
 Interrupting the session or leaving its shell stops the fake.
+The compiled demo command returns the shell's exit status, or 128 plus the
+signal number if a signal killed the shell. `make demo-session` runs the demo
+through `go run`, and Make reports a failed recipe with its own exit status.
 
 ## Import
 

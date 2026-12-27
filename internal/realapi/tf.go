@@ -171,6 +171,8 @@ func (r *tfRun) step(ctx context.Context, name, sub string, args ...string) erro
 	label := filepath.Base(r.dir) + "/" + name
 	f, err := os.Create(log) //nolint:gosec // under the run's own directory
 	if err != nil {
+		appendLine(filepath.Join(r.dir, "steps"), name+" 1")
+		r.result("FAIL", label, err.Error())
 		return err
 	}
 	defer func() { _ = f.Close() }()
@@ -182,6 +184,8 @@ func (r *tfRun) step(ctx context.Context, name, sub string, args ...string) erro
 		r.sayAt("%s started. Log: %s", label, log)
 	}
 	if err = cmd.Start(); err != nil {
+		appendLine(filepath.Join(r.dir, "steps"), name+" 1")
+		r.result("FAIL", label, err.Error())
 		return err
 	}
 	done := make(chan error, 1)

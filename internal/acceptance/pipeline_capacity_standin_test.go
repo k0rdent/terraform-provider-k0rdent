@@ -6,6 +6,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -17,6 +18,23 @@ const (
 )
 
 var standInPath = clusterAPIPath(standInID)
+
+func TestCapacityBlockerWaitsForAcceptedCancel(t *testing.T) {
+	t.Parallel()
+	busy := capacityOwned("creating", "busy-execution")
+	cancelling := strings.Replace(busy, `"executionId":"busy-execution"`, `"executionId":"busy-execution","status":"cancelling"`, 1)
+	b, _ := capacityStandIn(t,
+		capacityGet(200, busy),
+		capacityCancel(t, "busy-execution", http.StatusAccepted),
+		capacityGet(200, cancelling),
+		capacityGet(200, capacityOwned("failed", "busy-execution")),
+		capacityDelete(http.StatusNoContent),
+		capacityGet(http.StatusNotFound, ""),
+	)
+	b.uid, b.last, b.visible = "blocker-uid", "creating", true
+	b.window = 5 * time.Second
+	requireCapacityError(t, b.remove(), "")
+}
 
 type capacityStep struct {
 	method, path string

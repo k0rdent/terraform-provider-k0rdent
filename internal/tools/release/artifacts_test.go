@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
+	"hash/crc32"
 	"os"
 	"path/filepath"
 	"slices"
@@ -150,6 +151,20 @@ func TestReleaseArtifacts(t *testing.T) {
 		{"an archive without its binary", unsigned, func(t *testing.T, dist string) {
 			must(t, os.WriteFile(filepath.Join(dist, zipName("linux_amd64")), zipOf(t, "README.md"), 0o600))
 		}, "does not contain " + providerName + "_v1.2.3"},
+		{"an archive declaring an oversized provider", unsigned, func(t *testing.T, dist string) {
+			var raw bytes.Buffer
+			archive := zip.NewWriter(&raw)
+			entry, err := archive.CreateRaw(&zip.FileHeader{
+				Name: providerName + "_v1.2.3", Method: zip.Store,
+				CompressedSize64: 1, UncompressedSize64: maxProviderBinarySize + 1,
+				CRC32: crc32.ChecksumIEEE([]byte("x")),
+			})
+			must(t, err)
+			_, err = entry.Write([]byte("x"))
+			must(t, err)
+			must(t, archive.Close())
+			must(t, os.WriteFile(filepath.Join(dist, zipName("linux_amd64")), raw.Bytes(), 0o600))
+		}, "uncompressed bytes"},
 		{"a windows binary without .exe", unsigned, func(t *testing.T, dist string) {
 			must(t, os.WriteFile(filepath.Join(dist, zipName("windows_amd64")), zipOf(t, providerName+"_v1.2.3"), 0o600))
 		}, "does not contain " + providerName + "_v1.2.3.exe"},
@@ -163,6 +178,9 @@ func TestReleaseArtifacts(t *testing.T) {
 		}, "expected only " + providerName + "_1.2.3_SHA256SUMS"},
 		{"an archive that doesn't match its checksum", unsigned, func(t *testing.T, dist string) {
 			must(t, os.WriteFile(filepath.Join(dist, zipName("linux_amd64")), zipOf(t, providerName+"_v1.2.3", "extra"), 0o600))
+		}, "don't match their checksum"},
+		{"an SBOM that doesn't match its checksum", unsigned, func(t *testing.T, dist string) {
+			must(t, os.WriteFile(filepath.Join(dist, zipName("darwin_arm64")+".sbom.json"), []byte(`{"altered":true}`), 0o600))
 		}, "don't match their checksum"},
 		{"an SBOM outside the checksums", unsigned, func(t *testing.T, dist string) {
 			path := filepath.Join(dist, providerName+"_1.2.3_SHA256SUMS")
@@ -191,6 +209,37 @@ func TestReleaseArtifacts(t *testing.T) {
 				t.Fatalf("error %v, want one saying %q", err, c.want)
 			}
 		})
+	}
+}
+
+func TestReleaseArtifactsRejectCorruptProvider(t *testing.T) {
+	t.Parallel()
+	dist := releaseDist(t, "1.2.3")
+	name := providerName + "_1.2.3_linux_amd64.zip"
+	var archive bytes.Buffer
+	zw := zip.NewWriter(&archive)
+	header := &zip.FileHeader{Name: providerName + "_v1.2.3", Method: zip.Store}
+	provider, err := zw.CreateHeader(header)
+	must(t, err)
+	_, err = provider.Write([]byte("provider payload that will be corrupted"))
+	must(t, err)
+	readme, err := zw.Create("README.md")
+	must(t, err)
+	_, err = readme.Write([]byte("readme"))
+	must(t, err)
+	must(t, zw.Close())
+	raw := archive.Bytes()
+	offset := bytes.Index(raw, []byte("provider payload that will be corrupted"))
+	if offset < 0 {
+		t.Fatal("stored provider payload not found")
+	}
+	raw[offset] ^= 0xff
+	must(t, os.WriteFile(filepath.Join(dist, name), raw, 0o600))
+	rewriteSums(t, dist, "1.2.3")
+
+	err = validateArtifactsIn(t, dist, env{"REQUIRE_SIGNATURE": "false"})
+	if err == nil || !strings.Contains(err.Error(), "checksum error") {
+		t.Fatalf("error %v, want corrupt provider checksum error", err)
 	}
 }
 

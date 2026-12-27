@@ -46,7 +46,8 @@ capacity waits and the sweep.
 Set `RELEASE_CLI_DIR` to a directory with each pinned binary installed below
 `terraform_<version>/terraform` or `tofu_<version>/tofu`. Use the versions
 in the CI workflow. Set `RELEASE_PROOF_DIR` to a private directory for the
-results and receipts.
+results and receipts. Use a path outside the checkout or a Git-ignored path
+inside it with no tracked files.
 
 For both kind and hardware, set `ACC_REAL_TOKEN_SCOPE_PROJECT` to a second
 project in the same region that the test credential can read. The create-token
@@ -549,9 +550,8 @@ only through `skipTest`, which notes the skip in the record.
 Builds the provider, starts the fake, then applies, re-plans, scales, imports
 and destroys.
 
-- The fake answers like the API does, not with what it was sent: it pins an
-  unversioned cluster type, returns relative paths, adds node pools and drops
-  an empty tag map. So a clean re-plan is a real result.
+- The fake pins an unversioned cluster type, returns relative paths and adds
+  node pools. A clean re-plan exercises these behaviors.
 - Each of those behaviours is described in
   `docs/design/fake-api-behavior.md`.
 
@@ -1004,9 +1004,13 @@ You need:
   acceptance tests that ask for a project in a region it isn't in. No cluster
   serves `local-2`, so the gateway answers 404 for it, and `look/` reads every
   region the stack lists. So `make real-api-check` needs a stack built
-  without it. A run without it takes both out again. The env file names them
-  in `REAL_API_OTHER_REGION` and `REAL_API_OTHER_PROJECT` only when they're
-  there.
+  without it. A run without it takes both out again. Setup records the
+  project's UID in `.live/real-api-kind/other-project-uid` after creating it.
+  It reuses an existing project only when that record matches. An older setup
+  with no record is refused. Verify that you own the project and record its
+  current UID yourself, or delete it and let setup create it again. The env
+  file names them in `REAL_API_OTHER_REGION` and `REAL_API_OTHER_PROJECT`
+  only when they're there.
 - It issues the two service accounts and writes `.live/real-api-kind.env`,
   mode 600, which git ignores. `REAL_API_ENV_FILE` puts it elsewhere.
 - Run it again to restart the port-forwards after Docker or the machine
@@ -1086,8 +1090,10 @@ and the command that removes it. Every name starts with the run's id,
 When every step passes, it writes `ci/real-api/hardware-record.json`: the
 landscape's label, the API version and where it came from, the code hash, the
 build switches and the resources covered. A record names each run that wrote it
-and what that run covered, and runs on the same code merge, so a landscape run
-in pieces still covers it all together. `go run ./internal/tools/realapi
+and what that run covered. Runs on the same code and API merge only under an
+explicit deployment label, so a landscape run in pieces still covers it all
+together. Records under the generic `hardware` label never merge. `go run
+./internal/tools/realapi
 verify-release` prints the union. When it doesn't cover the release's code, or a
 resource kind can't run isn't in it, the release check says so plainly, such as
 `kind only, no hardware for: k0rdent_file_store`.
@@ -1100,7 +1106,7 @@ resource kind can't run isn't in it, the release check says so plainly, such as
 | `K0RDENT_CLIENT_ID`, `K0RDENT_CLIENT_SECRET` | A service account scoped to the organization, with `compute-admin`, `organizations-viewer` and `iam-viewer` |
 | `REAL_API_CLUSTER_TYPE` | A cluster type in the region with a worker pool and hardware free for one control plane, its workers and one host |
 | `REAL_API_VERSION` or `REAL_API_KUBE_CONTEXT` | The landscape's API version, stated, or a kube context to read it from the API's images. The record says which |
-| `REAL_API_LANDSCAPE` | A label for the record, never a host name. Default `hardware` |
+| `REAL_API_LANDSCAPE` | A deployment-specific label for the record, never a host name. Default `hardware`, which is ineligible for merging |
 | `REAL_API_ORGANIZATION` | The organization the quota checks read. Default: the first `look/` lists |
 | `REAL_API_ADDRESS_POOL` | A pool that isn't routable. Default: the first active one |
 | `REAL_API_BUILD_OFF` | Switches to turn off as well, such as `file_store` when the landscape's storage is down, or `cluster vpc_peering` for a run of the instance group alone. The record lists what they leave uncovered |
@@ -1254,9 +1260,6 @@ Five rules keep the suite fast to run and easy to trust:
 
 ## Looks like a failure, isn't
 
-- **`make check` prints a long list under "Places a rename must edit".**
-  That's the name audit listing files. It fails only when a Go file is
-  listed. Check `make check; echo $?`.
 - **"Provider development overrides are in effect"** on every command. The
   local build is in use, as intended.
 - **Don't run `terraform init` with `dev_overrides`.** There's nothing to

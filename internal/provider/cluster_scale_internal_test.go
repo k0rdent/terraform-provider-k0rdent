@@ -114,26 +114,31 @@ func TestScaleInterruptedWhileRefusedSaysSo(t *testing.T) {
 	}
 }
 
-func TestScaleReportsItsTimeoutAtTheJoinedSize(t *testing.T) {
+func TestScaleOutcomeMatchesItsOperation(t *testing.T) {
 	t.Parallel()
-	var body k0rdent.ClusterScaleRequest
-	if err := json.Unmarshal([]byte(`{"nodePools":[{"id":"workers","nodeCount":3}]}`), &body); err != nil {
-		t.Fatal(err)
-	}
+	up, down := poolChanges(map[string]int{"workers": 3, "services": 1}, map[string]int{"workers": 2, "services": 2})
 	for _, tc := range []struct {
 		name, readExecution, status string
+		nodes                       int
 		wantError                   bool
+		omitWriteOperation          bool
 	}{
-		{"own timeout", "scale-1", "failed", true},
-		{"later timeout", "scale-2", "failed", false},
-		{"success", "scale-1", "succeeded", false},
+		{"own timeout", "scale-1", "failed", 2, true, false},
+		{"later timeout", "scale-2", "failed", 2, false, false},
+		{"success", "scale-1", "succeeded", 3, false, false},
+		{"ID-less response and later cancellation", "scale-2", "cancelled", 3, false, true},
+		{"ID-less response with unconfirmed size", "scale-2", "cancelled", 2, true, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			server := scaleResultServer(t, tc.readExecution, tc.status)
+			server, posts := scaleResultServer(t, tc.readExecution, tc.status, tc.omitWriteOperation, tc.nodes)
 			resource := &clusterResource{meta: testClusterMeta(t, server.URL, time.Minute)}
-			diags := resource.scaleOnce(t.Context(), heldTestCluster(resource, ""), body)
-			if diags.HasError() != tc.wantError {
-				t.Fatalf("scale errors = %v, want error %t", diags.Errors(), tc.wantError)
+			requests := []k0rdent.ClusterScaleRequest{up}
+			if tc.wantError {
+				requests = append(requests, down)
+			}
+			diags := resource.scaleEach(t.Context(), heldTestCluster(resource, ""), requests...)
+			if got := posts.Load(); got != 1 || diags.HasError() != tc.wantError {
+				t.Fatalf("scale writes = %d, want 1, errors = %v, want error %t", got, diags.Errors(), tc.wantError)
 			}
 			if tc.wantError && !strings.Contains(diagText(diags), "2 node(s) in `workers` (requested 3)") {
 				t.Errorf("scale diagnostic lacks observed and requested counts: %s", diagText(diags))
@@ -142,8 +147,9 @@ func TestScaleReportsItsTimeoutAtTheJoinedSize(t *testing.T) {
 	}
 }
 
-func scaleResultServer(t *testing.T, execution, status string) *httptest.Server {
+func scaleResultServer(t *testing.T, execution, status string, omitWriteOperation bool, nodes int) (*httptest.Server, *atomic.Int32) {
 	t.Helper()
+	var posts atomic.Int32
 	op := map[string]string{"executionId": execution, "status": status}
 	if status == "failed" {
 		op["reason"] = "TIMEOUT"
@@ -151,21 +157,23 @@ func scaleResultServer(t *testing.T, execution, status string) *httptest.Server 
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
 		switch {
 		case req.Method == http.MethodPost:
-			writeTestJSON(t, w, http.StatusOK, map[string]any{
-				"id": "c1", "state": "scaling",
-				"operation": map[string]string{"executionId": "scale-1", "status": "running"},
-			})
+			posts.Add(1)
+			reply := map[string]any{"id": "c1", "state": "scaling"}
+			if !omitWriteOperation {
+				reply["operation"] = map[string]string{"executionId": "scale-1", "status": "running"}
+			}
+			writeTestJSON(t, w, http.StatusOK, reply)
 		case strings.Contains(req.URL.Path, "/runtime/events"):
 			writeTestJSON(t, w, http.StatusOK, map[string]any{"events": []any{}})
 		default:
 			writeTestJSON(t, w, http.StatusOK, map[string]any{
 				"id": "c1", "state": "active", "operation": op,
-				"nodePools": []map[string]any{{"id": "workers", "nodeCount": 2}},
+				"nodePools": []map[string]any{{"id": "workers", "nodeCount": nodes}},
 			})
 		}
 	}))
 	t.Cleanup(server.Close)
-	return server
+	return server, &posts
 }
 
 func TestAScaleRefusedUnderAnotherUIDIsNotSentAgain(t *testing.T) {

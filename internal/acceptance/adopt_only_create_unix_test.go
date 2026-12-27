@@ -19,7 +19,7 @@ func TestAccCluster_AdoptOnlyCreateChecksPlatformValues(t *testing.T) { //nolint
 	interruptAdoptOnlyCreate(t, lost, path)
 
 	uid := fakeUID(t, path)
-	t.Cleanup(func() { cancelAndRemoveClusterFromFake(t, path) })
+	t.Cleanup(func() { cancelAndRemoveClusterFromFake(t, path, uid) })
 	if err := patchFake(path, `{"displayName":"platform name","description":"platform description"}`); err != nil {
 		t.Fatal(err)
 	}
@@ -43,7 +43,7 @@ func TestAccCluster_PlainCreatePlanNamesPlatformValues(t *testing.T) { //nolint:
 	lost.write(stale)
 	interruptAdoptOnlyCreate(t, lost, path)
 	uid := fakeUID(t, path)
-	t.Cleanup(func() { cancelAndRemoveClusterFromFake(t, path) })
+	t.Cleanup(func() { cancelAndRemoveClusterFromFake(t, path, uid) })
 	if err := patchFake(path, `{"displayName":"platform name"}`); err != nil {
 		t.Fatal(err)
 	}
@@ -103,7 +103,8 @@ func TestAccCluster_PlainCreatePlanNamesEachValue(t *testing.T) { //nolint:paral
 	lost := newCLIRun(t)
 	lost.write(stale)
 	interruptAdoptOnlyCreate(t, lost, path)
-	t.Cleanup(func() { cancelAndRemoveClusterFromFake(t, path) })
+	uid := fakeUID(t, path)
+	t.Cleanup(func() { cancelAndRemoveClusterFromFake(t, path, uid) })
 	if err := patchFake(path, `{"displayName":"platform name","description":"platform description"}`); err != nil {
 		t.Fatal(err)
 	}

@@ -290,12 +290,20 @@ func TestADestroyTimedOutBeforeItsWaitSaysToRunItAgain(t *testing.T) {
 				for _, want := range []string{
 					"The " + k.name + " did not finish deleting",
 					"for the " + k.name + " to be deleted, which is as long as the timeout allows",
-					"run `terraform destroy` again",
+					retryDeleteCommandAdvice,
 					"raise `delete` in the resource's `timeouts` block",
+					"the destroy half of that replacement still reads the old timeout",
 				} {
 					if !strings.Contains(text, want) {
 						t.Errorf("the diagnostic doesn't say %q:\n%s", want, text)
 					}
+				}
+				if strings.Count(text, "if you applied a saved plan") != 0 ||
+					strings.Count(text, "If that command applied a saved plan") != 1 {
+					t.Errorf("the diagnostic should advise using a fresh plan once:\n%s", text)
+				}
+				if strings.Contains(text, "Run `terraform destroy` again instead") || strings.Contains(text, "Run the same command again instead") {
+					t.Errorf("the diagnostic names a command that could be wrong for a replacement:\n%s", text)
 				}
 			})
 		}
@@ -317,7 +325,7 @@ func TestADestroyInterruptedBeforeItsWaitSaysToRunItAgain(t *testing.T) {
 	for _, want := range []string{
 		"The subnet did not finish deleting",
 		"the run was interrupted after",
-		"run `terraform destroy` again",
+		retryDeleteCommandAdvice,
 	} {
 		if !strings.Contains(text, want) {
 			t.Errorf("the diagnostic doesn't say %q:\n%s", want, text)

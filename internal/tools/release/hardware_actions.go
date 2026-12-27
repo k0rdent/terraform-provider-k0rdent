@@ -20,7 +20,10 @@ import (
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/testmatrix"
 )
 
-const hardwareInterruptGrace = 45 * time.Second
+const (
+	hardwareInterruptGrace  = 45 * time.Second
+	releaseUpgradeTestFlags = "TESTACC_FLAGS=-count=1 -timeout 24h -parallel 8 -v"
+)
 
 func (d *hardwareReleaseDriver) run(ctx context.Context, step releaseStep) error {
 	d.current = step
@@ -38,7 +41,7 @@ func (d *hardwareReleaseDriver) run(ctx context.Context, step releaseStep) error
 		command = []string{"live-preflight", "LIVE_CONFIRM=" + d.do["REAL_API_CONFIRM"]}
 	case stepUpgrade:
 		command = []string{"upgrade-test-real", "UPGRADE_CLIS=" + d.binary(step.CLI),
-			"UPGRADE_REAL_CONFIRM=" + d.do["REAL_API_CONFIRM"], "UPGRADE_KEEP=1"}
+			"UPGRADE_REAL_CONFIRM=" + d.do["REAL_API_CONFIRM"], "UPGRADE_KEEP=1", "DIRS=", releaseUpgradeTestFlags}
 	case stepPipeline:
 		version, _, err := realapi.LandscapeAPIVersion()
 		if err != nil {
@@ -51,13 +54,16 @@ func (d *hardwareReleaseDriver) run(ctx context.Context, step releaseStep) error
 			"TESTACC_REAL_PARALLEL=1", "TESTACC_REAL_TIMEOUT=24h", "RUN=^TestAccPipeline"}
 	case stepSmoke:
 		command = []string{"testacc-real", "ACC_REAL_CONFIRM=" + d.do["REAL_API_CONFIRM"],
-			"TESTACC_REAL_PARALLEL=1", "RUN=^TestAccAnAbsoluteClusterTypeCreates$$/^cluster$$"}
+			"TESTACC_REAL_PARALLEL=1", "RUN=^TestAccCluster_AbsoluteClusterTypeCreates$$/^cluster$$"}
 	case stepStorage:
 		if err := checkHardwareStorage(ctx, d.do); err != nil {
 			return err
 		}
 		command = []string{"live-storage", "LIVE_CONFIRM=" + d.do["REAL_API_CONFIRM"], "LIVE_KEEP=0"}
 	case stepRest:
+		if err := checkHardwareStorage(ctx, d.do); err != nil {
+			return err
+		}
 		if err := checkHardwareWalkthroughSize(ctx, d.do); err != nil {
 			return err
 		}
@@ -254,7 +260,7 @@ func requirePipelineScopeProject(e env) error {
 func verifyReleaseTestLog(stage string, log io.Reader, pipeline []string) error {
 	required := map[string][]string{
 		stepPipeline: pipeline,
-		stepSmoke:    {"TestAccAnAbsoluteClusterTypeCreates/cluster"},
+		stepSmoke:    {"TestAccCluster_AbsoluteClusterTypeCreates/cluster"},
 		stepUpgrade:  {testmatrix.PipelineUpgradeTest + "/walkthrough/cluster"},
 	}[stage]
 	if len(required) == 0 {
@@ -267,6 +273,9 @@ func verifyReleaseTestLog(stage string, log io.Reader, pipeline []string) error 
 		line := strings.TrimSpace(lines.Text())
 		if stage == stepPipeline && strings.Contains(line, "landscape gap no-hosts: the scale back to zero is left out") {
 			return errors.New("pipeline reported that scaling back to zero was left out")
+		}
+		if stage == stepUpgrade && strings.Contains(line, "coverage not checked: DIRS runs only some directories") {
+			return errors.New("upgrade ran only part of the walkthrough")
 		}
 		outcome, nameAndTime, ok := strings.Cut(line, ": ")
 		name, _, _ := strings.Cut(nameAndTime, " ")

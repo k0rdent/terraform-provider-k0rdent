@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"io"
 	"maps"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -36,7 +37,7 @@ type server struct {
 	url string
 }
 
-func start(bin, log string, args ...string) (*server, error) {
+func start(ctx context.Context, bin, log string, args ...string) (*server, error) {
 	cmd := exec.Command(bin, args...) //nolint:gosec // a tool this run built
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
@@ -46,17 +47,44 @@ func start(bin, log string, args ...string) (*server, error) {
 	if err != nil {
 		return nil, err
 	}
+	defer f.Close()
 	cmd.Stderr = f
 	if err = cmd.Start(); err != nil {
 		return nil, err
 	}
-	line, err := bufio.NewReader(stdout).ReadString('\n')
-	go drain(stdout)
-	if err != nil {
-		stopProcess(cmd)
-		return nil, fail("%s did not start: %s", filepath.Base(bin), readText(log))
+	type firstLine struct {
+		text string
+		err  error
 	}
-	return &server{cmd: cmd, url: strings.TrimSpace(line)}, nil
+	first := make(chan firstLine, 1)
+	reader := bufio.NewReader(stdout)
+	go func() {
+		line, err := reader.ReadString('\n')
+		first <- firstLine{text: line, err: err}
+	}()
+	timer := time.NewTimer(10 * time.Second)
+	defer timer.Stop()
+	select {
+	case line := <-first:
+		if line.err != nil {
+			stopProcess(cmd)
+			return nil, fail("%s did not start: %s", filepath.Base(bin), readText(log))
+		}
+		announcement := strings.TrimSpace(line.text)
+		u, err := url.Parse(announcement)
+		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" {
+			stopProcess(cmd)
+			return nil, fail("%s did not announce an absolute HTTP or HTTPS URL with a host", filepath.Base(bin))
+		}
+		go drain(reader)
+		return &server{cmd: cmd, url: announcement}, nil
+	case <-ctx.Done():
+		stopProcess(cmd)
+		return nil, fail("%s did not start: %w", filepath.Base(bin), ctx.Err())
+	case <-timer.C:
+		stopProcess(cmd)
+		return nil, fail("%s did not start within 10 seconds: %s", filepath.Base(bin), readText(log))
+	}
 }
 
 func (s *server) stop() {
@@ -328,15 +356,15 @@ func (w walkthroughRun) run(ctx context.Context, name string) error {
 		return err
 	}
 	if w.hw != nil && !w.hw.on("cluster") && w.hw.on("instance_group") {
-		err = r.growAndReplan(ctx, name, dir, w.hw)
+		err = errors.Join(err, r.growAndReplan(ctx, name, dir, w.hw))
 	}
 	if errors.Is(err, errStopped) || ctx.Err() != nil {
 		return errStopped
 	}
 	if w.keep {
-		return nil
+		return err
 	}
-	return r.destroyWalkthrough(ctx, name, dir, w.pick, w.prefix)
+	return errors.Join(err, r.destroyWalkthrough(ctx, name, dir, w.pick, w.prefix))
 }
 
 func (r *tfRun) failStep(step string, err error) {
@@ -404,10 +432,9 @@ func kindGaps(f *walkthrough.Tfvars, dir, d string, sd side) error {
 	return nil
 }
 
-func failedSteps(dir string) []string {
-	raw := []byte(readText(filepath.Join(dir, "steps")))
+func failedStepLines(raw string) []string {
 	var bad []string
-	for _, l := range strings.Split(strings.TrimSpace(string(raw)), "\n") {
+	for _, l := range strings.Split(strings.TrimSpace(raw), "\n") {
 		if name, code, _ := strings.Cut(l, " "); code != "0" && name != "" {
 			bad = append(bad, fmt.Sprintf("%s (exit %s)", name, code))
 		}
@@ -416,13 +443,24 @@ func failedSteps(dir string) []string {
 }
 
 func passed(o *output, dir, label string) bool {
-	if bad := failedSteps(dir); len(bad) > 0 {
+	raw, err := os.ReadFile(filepath.Clean(filepath.Join(dir, "steps")))
+	if err != nil {
+		o.warn("%s: could not read the step journal: %v", label, err)
+		o.warn("logs in %s", dir)
+		return false
+	}
+	steps := strings.TrimSpace(string(raw))
+	if steps == "" {
+		o.warn("%s: the step journal contains no steps", label)
+		o.warn("logs in %s", dir)
+		return false
+	}
+	if bad := failedStepLines(steps); len(bad) > 0 {
 		o.warn("%s: %s", label, strings.Join(bad, " "))
 		o.warn("logs in %s", dir)
 		return false
 	}
-	raw := []byte(readText(filepath.Join(dir, "steps")))
-	o.good("%s: %d steps passed", label, strings.Count(string(raw), "\n"))
+	o.good("%s: %d steps passed", label, strings.Count(steps, "\n")+1)
 	return true
 }
 
@@ -478,7 +516,7 @@ func checkRun(ctx context.Context, o *output, repo string) error {
 	common := map[string]string{"TF_CLI_CONFIG_FILE": t.rc, "TF_IN_AUTOMATION": "1", "TF_VAR_ssh_public_key": strings.TrimSpace(string(pub))}
 
 	o.step("Fake drift: the lifecycle against the fake")
-	fake, err := start(t.fake, filepath.Join(work, "fake.log"), "-kind-storage-exports", "-secrets-file", filepath.Join(work, "fake-secrets.env"))
+	fake, err := start(ctx, t.fake, filepath.Join(work, "fake.log"), "-kind-storage-exports", "-secrets-file", filepath.Join(work, "fake-secrets.env"))
 	if err != nil {
 		return err
 	}
@@ -487,7 +525,7 @@ func checkRun(ctx context.Context, o *output, repo string) error {
 	if err != nil {
 		return err
 	}
-	rec, err := start(t.drift, filepath.Join(work, "fake.ndjson.log"), "record", "-upstream", fake.url, "-out", filepath.Join(work, "fake.ndjson"))
+	rec, err := start(ctx, t.drift, filepath.Join(work, "fake.ndjson.log"), "record", "-upstream", fake.url, "-out", filepath.Join(work, "fake.ndjson"))
 	if err != nil {
 		return err
 	}
@@ -504,7 +542,7 @@ func checkRun(ctx context.Context, o *output, repo string) error {
 	}
 
 	o.step("Fake drift: the lifecycle against the real API")
-	recorder, err := start(t.drift, filepath.Join(work, "real.ndjson.log"), "record", "-upstream", s.endpoint, "-out", filepath.Join(work, "real.ndjson"))
+	recorder, err := start(ctx, t.drift, filepath.Join(work, "real.ndjson.log"), "record", "-upstream", s.endpoint, "-out", filepath.Join(work, "real.ndjson"))
 	if err != nil {
 		return err
 	}

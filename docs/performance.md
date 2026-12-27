@@ -47,9 +47,10 @@ or through `terraform_remote_state`.
 
 ## Figures at `-parallelism=10`
 
-These are historical measurements from the removed `make bench` harness at
-revision `da0afb34`, against the local fake at 3ms a request. The harness no
-longer provides a current regression check for these figures:
+These are historical measurements from `make bench` at revision `da0afb34`,
+against the local fake at 3ms a request. The restored target and nightly run
+provide the current regression check. These figures remain the historical
+baseline, not a measurement of the current build:
 
 | Resources | plan (s) | refresh (s) | apply (s) | destroy (s) |
 | ---: | ---: | ---: | ---: | ---: |

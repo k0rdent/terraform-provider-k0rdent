@@ -46,18 +46,30 @@ func Main(args []string, stdout, stderr io.Writer) int {
 			err = checkRun(ctx, o, repo)
 		case "hardware":
 			err = hardware(ctx, o, repo)
-		case "verify":
-			err = CheckRecord(repo, false, stdout)
-		case "verify-release":
-			err = CheckRecord(cmpOr(arg(1), repo), true, stdout)
+		case "verify", "verify-release":
+			release := arg(0) == "verify-release"
+			var tree string
+			if release {
+				tree = arg(1)
+			}
+			if tree == "" {
+				tree, err = git(repo, "", "rev-parse", "--show-toplevel")
+				if err != nil {
+					break
+				}
+				tree = strings.TrimSuffix(tree, "\n")
+			}
+			err = CheckRecord(tree, release, stdout)
 		case "stack-check":
 			_, err = stackCheck(ctx, o, repo)
 		case "api-version":
 			err = printAPIVersion(o.msg)
+		case "capture-live-fixtures":
+			err = captureLiveFixtures(ctx, o, repo)
 		case "hash":
 			err = printHash(o.msg, arg(1), cmpOr(arg(2), repo))
 		default:
-			err = errors.New("usage: realapi run|hardware|verify|verify-release [TREE]|hash fake|code|fake-list|code-list|hashing [TREE]|stack-check|api-version|live preflight|live run|storage validate|storage run")
+			err = errors.New("usage: realapi run|hardware|verify|verify-release [TREE]|hash fake|code|fake-list|code-list|hashing [TREE]|stack-check|api-version|capture-live-fixtures|live preflight|live run|storage validate|storage run")
 		}
 	}
 	var sig signalled

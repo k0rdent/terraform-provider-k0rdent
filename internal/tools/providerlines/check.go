@@ -12,6 +12,7 @@ import (
 	"go/token"
 	"io"
 	"io/fs"
+	"path"
 	"slices"
 	"strings"
 
@@ -55,8 +56,9 @@ type rewriteScope struct {
 }
 
 type declarationOrigins struct {
-	counted   []string
-	uncounted []string
+	counted    []string
+	uncounted  []string
+	identities map[string]string
 }
 
 type rewriteMove struct {
@@ -75,9 +77,21 @@ func checkRewrite(stdout io.Writer, base, candidate fs.FS) error {
 	}
 	moves := make([]rewriteMove, 0)
 	reclassified := make([]string, 0)
+	candidateCounted := make(map[string]bool)
+	for _, origin := range to {
+		for _, label := range origin.counted {
+			candidateCounted[label] = true
+		}
+	}
 	for hash, old := range from {
 		next := to[hash]
-		move, unchanged := compareRewriteOrigins(old, next)
+		reportable := old
+		reportable.counted = slices.DeleteFunc(slices.Clone(old.counted), func(label string) bool {
+			return candidateCounted[label] && !slices.ContainsFunc(next.uncounted, func(moved string) bool {
+				return path.Dir(moved) == path.Dir(label) && next.identities[moved] == old.identities[label]
+			})
+		})
+		move, unchanged := compareRewriteOrigins(reportable, next)
 		reclassified = append(reclassified, unchanged...)
 		if len(next.counted) < len(old.counted) && len(move.From) > 0 && len(move.To) > 0 {
 			moves = append(moves, move)
@@ -133,7 +147,7 @@ func rewriteInventory(tree fs.FS) (rewriteScope, map[[32]byte]declarationOrigins
 	owned := map[string]map[string]bool{}
 	for _, file := range measured.Files {
 		if file.WeightedCRUD > 0 {
-			owned[file.Path] = file.crudFunctions
+			owned[file.Path] = file.crudIdentities
 		}
 	}
 	origins := map[[32]byte]declarationOrigins{}
@@ -173,11 +187,8 @@ func classifyRewriteFile(tree fs.FS, name string, counted map[string]bool, origi
 	scope.CodeLines[rewriteFileScope(name, raw)] += lines
 	scope.TotalCode += lines
 	for _, decl := range file.Decls {
-		function, ok := decl.(*ast.FuncDecl)
-		if ok && function.Body != nil {
-			if err := registerRewriteFunction(set, function, name, raw, counted, origins); err != nil {
-				return err
-			}
+		if err := registerRewriteDeclaration(decl, name, counted, origins); err != nil {
+			return err
 		}
 	}
 	return nil
@@ -198,23 +209,37 @@ func rewriteFileScope(name string, raw []byte) string {
 	}
 }
 
-func registerRewriteFunction(set *token.FileSet, function *ast.FuncDecl, name string, raw []byte, counted map[string]bool, origins map[[32]byte]declarationOrigins) error {
-	header := raw[set.PositionFor(function.Pos(), false).Offset:set.PositionFor(function.Body.Pos(), false).Offset]
-	info := funcHead.FindSubmatch(header)
-	identity := "." + function.Name.Name
-	if info != nil {
-		identity = string(info[1]) + "." + function.Name.Name
+func registerRewriteDeclaration(decl ast.Decl, name string, counted map[string]bool, origins map[[32]byte]declarationOrigins) error {
+	identity := rewriteDeclarationIdentity(decl)
+	if identity == "" {
+		return nil
 	}
 	var canonical bytes.Buffer
-	if err := printer.Fprint(&canonical, token.NewFileSet(), function.Type); err != nil {
-		return err
-	}
-	if err := printer.Fprint(&canonical, token.NewFileSet(), function.Body); err != nil {
-		return err
+	switch declaration := decl.(type) {
+	case *ast.FuncDecl:
+		if declaration.Body == nil {
+			return nil
+		}
+		if err := printer.Fprint(&canonical, token.NewFileSet(), declaration.Type); err != nil {
+			return err
+		}
+		if err := printer.Fprint(&canonical, token.NewFileSet(), declaration.Body); err != nil {
+			return err
+		}
+	case *ast.GenDecl:
+		if err := printer.Fprint(&canonical, token.NewFileSet(), declaration); err != nil {
+			return err
+		}
+	default:
+		return nil
 	}
 	hash := sha256.Sum256(canonical.Bytes())
 	origin := origins[hash]
-	label := name + ":" + strings.TrimPrefix(identity, ".")
+	if origin.identities == nil {
+		origin.identities = make(map[string]string)
+	}
+	label := name + ":" + identity
+	origin.identities[label] = identity
 	if counted[identity] {
 		origin.counted = append(origin.counted, label)
 	} else {

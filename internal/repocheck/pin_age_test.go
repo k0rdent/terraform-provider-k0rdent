@@ -44,6 +44,7 @@ type pinnedRelease struct {
 	tool, version string
 	released      time.Time
 	shas          []string
+	platformSHAs  map[string]string
 	lines         []int
 }
 
@@ -67,16 +68,21 @@ func readPinnedReleases(raw []byte) ([]*pinnedRelease, []string) {
 		key := f[0] + " " + f[1]
 		r := byKey[key]
 		if r == nil {
-			r = &pinnedRelease{tool: f[0], version: f[1]}
+			r = &pinnedRelease{tool: f[0], version: f[1], platformSHAs: map[string]string{}}
 			byKey[key] = r
 			order = append(order, r)
 		}
 		r.lines = append(r.lines, n)
 		if f[2] != "released" {
+			if _, exists := r.platformSHAs[f[2]]; exists {
+				problems = append(problems, fmt.Sprintf("%s:%d: %s %s has a duplicate checksum for %s", pinFile, n, r.tool, r.version, f[2]))
+				continue
+			}
 			if !regexp.MustCompile(`^[0-9a-f]{64}$`).MatchString(f[3]) {
 				problems = append(problems, fmt.Sprintf("%s:%d isn't 'tool version platform sha256' or 'tool version released TIME'", pinFile, n))
 			}
 			r.shas = append(r.shas, f[3])
+			r.platformSHAs[f[2]] = f[3]
 			continue
 		}
 		t, err := time.Parse(time.RFC3339, f[3])
@@ -288,6 +294,9 @@ func pinUseProblems(files map[string]string, releases []*pinnedRelease) []string
 		}
 		for _, file := range use.files {
 			text := files[file]
+			if r.tool == "syft" && file == "scripts/install-syft.sh" {
+				problems = append(problems, syftPlatformProblems(text, file, r)...)
+			}
 			if !strings.Contains(text, fmt.Sprintf(use.version, r.version)) {
 				problems = append(problems, fmt.Sprintf("%s pins %s %s, and %s doesn't name that version", pinFile, r.tool, r.version, file))
 			}
@@ -310,6 +319,28 @@ func pinUseProblems(files map[string]string, releases []*pinnedRelease) []string
 			case !slices.Contains(pinUses[tool].files, name) && tool != "terraform" && tool != "tofu":
 				problems = append(problems, fmt.Sprintf("%s holds %s's pinned SHA-256 %s, but pinUses names %q for %s", name, tool, m[1], pinUses[tool].files, tool))
 			}
+		}
+	}
+	return problems
+}
+
+var syftPlatformSHA = regexp.MustCompile(`(?m)^[\t ]*([a-z0-9_]+)\)[\t ]*(?:echo ([0-9a-f]{64}) ;;)?`)
+
+func syftPlatformProblems(text, file string, release *pinnedRelease) []string {
+	assigned := map[string]string{}
+	var problems []string
+	for _, match := range syftPlatformSHA.FindAllStringSubmatch(text, -1) {
+		platform := match[1]
+		if _, exists := assigned[platform]; exists {
+			problems = append(problems, fmt.Sprintf("%s: duplicate platform arm %s", file, platform))
+			continue
+		}
+		assigned[platform] = match[2]
+	}
+	for _, platform := range slices.Sorted(maps.Keys(release.platformSHAs)) {
+		want := release.platformSHAs[platform]
+		if got := assigned[platform]; got != want {
+			problems = append(problems, fmt.Sprintf("%s: %s has SHA-256 %s, want %s", file, platform, got, want))
 		}
 	}
 	return problems
@@ -366,6 +397,10 @@ func TestPinnedDownloadsAreDatedRefuse(t *testing.T) {
 		{"an undated pin", pinFile, "zizmor 1.33.1 released 2026-11-22T22:18:39.033769Z\n", "", "pins zizmor 1.33.1 with no 'zizmor 1.33.1 released TIME' line"},
 		{"a new checksum outside the pin file", "scripts/place-manifest.sh", "set -", "# " + strings.Repeat("ab", 32) + "\nset -", "isn't in " + pinFile},
 		{"syft moved in its script only", "scripts/install-syft.sh", "0d6be741479eddd2c8644a288990c04f3df0d609bbc1599a005532a9dff63509", strings.Repeat("1", 64), "doesn't hold that checksum"},
+		{"syft Linux checksums swapped", "scripts/install-syft.sh",
+			"linux_amd64) echo 0d6be741479eddd2c8644a288990c04f3df0d609bbc1599a005532a9dff63509 ;;\n    linux_arm64) echo dc630590c953347789d08f8ebf57c7d8094db89100785fcd94b1cddeac791804 ;;",
+			"linux_amd64) echo dc630590c953347789d08f8ebf57c7d8094db89100785fcd94b1cddeac791804 ;;\n    linux_arm64) echo 0d6be741479eddd2c8644a288990c04f3df0d609bbc1599a005532a9dff63509 ;;",
+			"linux_amd64 has SHA-256"},
 		{"syft's version moved in its script only", "scripts/install-syft.sh", "SYFT_VERSION=1.42.3", "SYFT_VERSION=1.43.0", "doesn't name that version"},
 		{"a pinned checksum used in another file", "Makefile", "\nPROVIDER_NAME", "\n# f95aaa9016dd4e92c7d70691167a6d96dbb5d8acffd61eba1cb4335d364a7840\nPROVIDER_NAME", "but pinUses names [\".github/workflows/ci.yml\"]"},
 		{"a shorter cooldown", ".github/dependabot.yml", "default-days: 7", "default-days: 3", "3-day cooldown"},
@@ -388,6 +423,31 @@ func TestPinnedDownloadsAreDatedRefuse(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestPinnedDownloadsRejectDuplicatePlatforms(t *testing.T) {
+	t.Parallel()
+	first, second := strings.Repeat("1", 64), strings.Repeat("2", 64)
+	pins := "syft 1.0.0 released 2026-01-01T00:00:00Z\n" +
+		"syft 1.0.0 linux_amd64 " + second + "\n"
+	releases, problems := readPinnedReleases([]byte(pins))
+	if len(problems) != 0 || len(releases) != 1 {
+		t.Fatalf("single platform pin should be valid: %v", problems)
+	}
+	t.Run("installer", func(t *testing.T) {
+		installer := "    linux_amd64) echo " + first + " ;;\n" +
+			"    linux_amd64) echo " + second + " ;;\n"
+		problems := syftPlatformProblems(installer, "scripts/install-syft.sh", releases[0])
+		if !anyContains(problems, "duplicate platform arm linux_amd64") {
+			t.Fatalf("checker did not report the duplicate installer platform: %v", problems)
+		}
+	})
+	t.Run("pins", func(t *testing.T) {
+		_, problems := readPinnedReleases([]byte(pins + "syft 1.0.0 linux_amd64 " + second + "\n"))
+		if !anyContains(problems, "duplicate checksum for linux_amd64") {
+			t.Fatalf("checker did not report the duplicate pin platform: %v", problems)
+		}
+	})
 }
 
 // The age rule against a scratch repository: a pin committed six days and
