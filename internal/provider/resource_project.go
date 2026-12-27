@@ -4,11 +4,13 @@ import (
 	"cmp"
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/url"
 
 	"github.com/hashicorp/terraform-plugin-framework-timeouts/resource/timeouts"
 	"github.com/hashicorp/terraform-plugin-framework/diag"
+	"github.com/hashicorp/terraform-plugin-framework/path"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/types"
 
@@ -181,6 +183,9 @@ func (r *projectResource) Delete(ctx context.Context, req resource.DeleteRequest
 		return
 	}
 	identity := deleteIdentity{id: id, uid: heldUID(ctx, req.Private)}
+	if r.names().stops(ctx, req, &resp.Diagnostics) {
+		return
+	}
 	done, ours := r.meta.startDelete(ctx, nameProject, identity, req, resp)
 	defer done()
 	if !ours {
@@ -310,4 +315,32 @@ func matchesProjectRoute(row k0rdent.Project, org, id string) bool {
 		return u.Path == req.URL.Path && u.RawQuery == "" && u.Fragment == ""
 	}
 	return true
+}
+
+func (r *projectResource) names() nameView {
+	at := addressedKind{resourceType: projectResourceSuffix, project: nameOrganizationID}
+	v := viewNames(at, r.meta, projectStates, func(at plannedID) stateRead[k0rdent.Project] {
+		return r.reader(at.project, at.id)
+	}, func(_ plannedID, p *k0rdent.Project) createLookup {
+		l := namedCreateLookup(projectIdentity(*p))
+		l.state = stateString(p.Status)
+		return l
+	})
+	v.importID = func(at plannedID) string { return at.project + "/" + at.id }
+	refuses := func(ctx context.Context, p *plannedCreate, _ plannedID, got *k0rdent.Project) (ds diag.Diagnostics) {
+		region, _ := knownPlanString(ctx, p.plan, nameRegion)
+		refuseProjectTakeover(&ds, *got, p.decided(ctx, fixedSetting{path.Root(nameRegion), !conflicts(deref(got.Region), region)})...)
+		return ds
+	}
+	return comparing(v, projectStates, comparison[k0rdent.Project]{refuses, func(_ context.Context, _ plannedID, got *k0rdent.Project, _ bool) (any, error) {
+		return []any{got.Region, got.Status}, nil
+	}})
+}
+
+func refuseProjectTakeover(ds *diag.Diagnostics, live k0rdent.Project, settings ...fixedSetting) {
+	refuseDifferentSettings(ds, nameProject, settings...)
+	if status := stateString(live.Status); status != string(k0rdent.ProjectStatusActive) {
+		ds.AddError("The project isn't active", redactDiagnosticText(fmt.Sprintf(
+			"The provider found project %q by its create token or `adopt_uid`, and the platform reports it as %q. Nothing was changed.", deref(live.Id), status)))
+	}
 }

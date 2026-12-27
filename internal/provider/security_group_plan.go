@@ -132,6 +132,7 @@ func allAddresses(value types.String) bool {
 }
 
 func (r *securityGroupResource) ModifyPlan(ctx context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse) {
+	defer r.names().plan(ctx, req, resp, seenCreate{})
 	defer r.meta.guardAdoptionPlan(ctx, req, resp)
 	modifyScopePlan(ctx, r.meta, req, resp)
 	_, derived := planScopedDerivedCreateID(ctx, req, resp, r.meta, securityGroupResourceSuffix)

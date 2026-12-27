@@ -9,6 +9,7 @@ import (
 
 	"github.com/hashicorp/terraform-plugin-framework/attr"
 	"github.com/hashicorp/terraform-plugin-framework/diag"
+	"github.com/hashicorp/terraform-plugin-framework/path"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/tfsdk"
 	"github.com/hashicorp/terraform-plugin-framework/types"
@@ -364,4 +365,45 @@ func settledStore(got filestore.FileStore) error {
 		return errors.New("the file store has not settled. Wait before detaching consumers")
 	}
 	return nil
+}
+
+func (r *fileStoreResource) names() nameView {
+	return comparing(viewNames(projectScoped(fileStoreResourceSuffix), r.meta, fileStoreStates, func(at plannedID) stateRead[filestore.FileStore] {
+		return r.reader(at.target(), at.id)
+	}, func(_ plannedID, fs *filestore.FileStore) createLookup {
+		l := namedCreateLookup(fs.Id, uidOf(fs.Uid))
+		l.state = stateString(fs.State)
+		return l
+	}), fileStoreStates, comparison[filestore.FileStore]{refusesFileStoreTakeover, fileStoreTakeoverSettings})
+}
+
+func refusesFileStoreTakeover(ctx context.Context, p *plannedCreate, _ plannedID, got *filestore.FileStore) (ds diag.Diagnostics) {
+	var plan fileStoreModel
+	for name, field := range map[string]any{nameShareType: &plan.ShareType, nameCapacityGiB: &plan.CapacityGiB, nameConsumers: &plan.Consumers} {
+		if p.plan.GetAttribute(ctx, path.Root(name), field).HasError() {
+			p.open = true
+			return nil
+		}
+	}
+	refuseDifferentSettings(&ds, fileStoreKind, p.decided(ctx,
+		fileStoreFixedSetting(plan, fileStoreModel{ShareType: types.StringValue(got.ShareType)}))...)
+	size, asked := path.Root(nameCapacityGiB), plan.CapacityGiB.ValueInt64()
+	if p.decides(ctx, size) && observedSettlement(fileStoreStates, *got).outcome == settled && got.CapacityGiB > asked {
+		ds.AddAttributeError(size, "A takeover can't shrink the file store", redactDiagnosticText(fmt.Sprintf(
+			"The file store %q has %d GiB, and `capacity_gib` is %d. The provider doesn't shrink a settled store. "+
+				"Set `capacity_gib` to %d or more.", got.Id, got.CapacityGiB, asked, got.CapacityGiB)))
+	}
+	if p.decides(ctx, path.Root(nameConsumers)) {
+		ds.Append(grantsRefusedBy(got, configuredRefs(plan.Consumers))...)
+	}
+	return ds
+}
+
+func fileStoreTakeoverSettings(_ context.Context, _ plannedID, got *filestore.FileStore, _ bool) (any, error) {
+	ungrantable := got.ConsumerStatus.UngrantableGroups(sortedKeys(got.ConsumerStatus.ByRef()))
+	return []any{got.ShareType, got.CapacityGiB, observedSettlement(fileStoreStates, *got).outcome, ungrantable}, nil
+}
+
+func fileStoreFixedSetting(plan, have fileStoreModel) fixedSetting {
+	return fixedSetting{path.Root("share_type"), plan.ShareType.Equal(have.ShareType)}
 }

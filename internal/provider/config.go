@@ -507,6 +507,7 @@ type familyCaches struct {
 	vpcTeardown      vpcTeardownMemo
 	pendingVPCOwners sync.Map // clusterTarget scopes with a planned owner create
 
+	heldSizes   sync.Map // pools and sizes of the subnets in state, as subnetNeeds gives them
 	vpcBindings bindingLedger
 
 	webhookList webhookListMemo

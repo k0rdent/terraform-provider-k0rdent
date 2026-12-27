@@ -228,3 +228,30 @@ func (v networkView) createProof(key createKey, id string) string {
 func evpnVLANMatches(want, have networkEVPNModel) bool {
 	return platformVLAN(want.VlanID) || want.VlanID.Equal(have.VlanIDResolved)
 }
+
+func networkFixedSettings(want, have networkModel) []fixedSetting {
+	switch {
+	case want.EVPN != nil && have.EVPN != nil:
+		w, h, at := *want.EVPN, *have.EVPN, path.Root(nameEVPNFabric)
+		return []fixedSetting{
+			{at.AtName("service_type"), knownFabricValueMatches(w.ServiceType, h.ServiceType)},
+			{at.AtName("mtu"), knownFabricValueMatches(w.MTU, h.MTU)},
+			{at.AtName("dhcp_enabled"), knownFabricValueMatches(w.DHCPEnabled, h.DHCPEnabled)},
+			{at.AtName("dns_servers"), knownFabricValueMatches(w.DNSServers, h.DNSServers)},
+			{at.AtName("vlan_id"), evpnVLANMatches(w, h)},
+		}
+	case want.InfiniBand != nil && have.InfiniBand != nil:
+		w, h, at := *want.InfiniBand, *have.InfiniBand, path.Root(nameInfiniBandFabric)
+		return []fixedSetting{
+			{at.AtName(namePartition), knownFabricValueMatches(w.Partition, h.Partition)},
+			{at.AtName("pkey"), knownFabricValueMatches(w.Pkey, h.PkeyAllocated)},
+			{at.AtName("index0"), knownFabricValueMatches(w.Index0, h.Index0)},
+			{at.AtName("ip_over_ib"), knownFabricValueMatches(w.IPOverIB, h.IPOverIB)},
+		}
+	case want.NVLink != nil && have.NVLink != nil:
+		return []fixedSetting{{path.Root(nameNVLinkFabric).AtName(namePartition),
+			knownFabricValueMatches(want.NVLink.Partition, have.NVLink.Partition)}}
+	default:
+		return []fixedSetting{{path.Root("type"), false}}
+	}
+}

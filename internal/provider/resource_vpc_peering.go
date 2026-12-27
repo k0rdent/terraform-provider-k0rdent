@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"slices"
 	"strings"
 
 	"github.com/hashicorp/terraform-plugin-framework/diag"
@@ -15,6 +16,7 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/planmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/stringplanmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/schema/validator"
+	"github.com/hashicorp/terraform-plugin-framework/tfsdk"
 	"github.com/hashicorp/terraform-plugin-framework/types"
 
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent"
@@ -117,6 +119,7 @@ func (r *vpcPeeringResource) Schema(ctx context.Context, _ resource.SchemaReques
 }
 
 func (r *vpcPeeringResource) ModifyPlan(ctx context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse) {
+	defer r.names().plan(ctx, req, resp, seenCreate{})
 	defer r.meta.guardAdoptionPlan(ctx, req, resp)
 	modifyScopePlan(ctx, r.meta, req, resp)
 	_, derived := planScopedDerivedCreateID(ctx, req, resp, r.meta, vpcPeeringResourceSuffix)
@@ -308,6 +311,7 @@ func (r *vpcPeeringResource) Delete(ctx context.Context, req resource.DeleteRequ
 
 func (r *vpcPeeringResource) ops() scopedOps[vpcPeeringModel, k0rdent.VPCPeering] {
 	return scopedOps[vpcPeeringModel, k0rdent.VPCPeering]{
+		stops:          r.names().stops,
 		derivedDeletes: true,
 		meta:           r.meta, states: vpcPeeringStates, provisioning: "this side of the peering to be applied", parent: "vpc", example: "vpc-training/to-inference",
 		reader: func(t clusterTarget, at vpcPeeringModel) stateRead[k0rdent.VPCPeering] {
@@ -392,4 +396,58 @@ func vpcPeeringReader(meta *Meta, target clusterTarget, vpc, id string) stateRea
 	return checkedRead(target, id, sdkHTTPReader(func(ctx context.Context) (*k0rdent.VPCPeering, behavior.Response, error) {
 		return meta.peeringScope().Client.GetVPCPeering(ctx, local, id)
 	}))
+}
+
+func (r *vpcPeeringResource) names() nameView {
+	v := viewNames(nestedUnder("vpc", vpcPeeringResourceSuffix), r.meta, vpcPeeringStates, func(at plannedID) stateRead[k0rdent.VPCPeering] {
+		return vpcPeeringReader(r.meta, at.target(), at.parent, at.id)
+	}, func(_ plannedID, p *k0rdent.VPCPeering) createLookup {
+		return createLookup{token: createTokenOf(p.Tags), uid: uidOf(p.Uid), state: stateString(p.State)}
+	})
+	v.tagged, v.blocked, v.unmet = true, r.sameDirection, r.missingRemoteVPC
+	v.needs = func(ctx context.Context, plan tfsdk.Plan) string { return plannedString(ctx, plan, nameRemoteVPC) }
+	return comparing(v, vpcPeeringStates, comparison[k0rdent.VPCPeering]{r.refusesTakeover, peeringTakeoverSettings})
+}
+
+func (r *vpcPeeringResource) refusesTakeover(ctx context.Context, p *plannedCreate, at plannedID, got *k0rdent.VPCPeering) (ds diag.Diagnostics) {
+	var failed diag.Diagnostics
+	want := decodeModel[vpcPeeringModel](ctx, p.plan.Get, &failed)
+	have, d := r.projectVPCPeering(at.target(), *got, at.parent, want)
+	if failed.Append(d...); failed.HasError() {
+		p.open = true
+		return nil
+	}
+	if p.first && stateString(got.State) != failedState {
+		// The create's own plan sees the peering and leaves `tags_all` unknown.
+		want.TagsAll = types.MapUnknown(types.StringType)
+	}
+	settings := p.decided(ctx, vpcPeeringFixedSettings(at.target(), want, *got, r.keepsTags(want, have))...)
+	if r.meta.defaultTags().unknown {
+		p.open = true
+		settings = slices.DeleteFunc(settings, func(s fixedSetting) bool { return s.at.Equal(path.Root("tags")) })
+	}
+	refuseDifferentSettings(&ds, vpcPeeringKind, settings...)
+	return ds
+}
+
+func peeringTakeoverSettings(_ context.Context, _ plannedID, got *k0rdent.VPCPeering, _ bool) (any, error) {
+	return []any{got.RemoteVpc, got.DisplayName, got.Description, got.Tags}, nil
+}
+
+func vpcPeeringFixedSettings(target clusterTarget, plan vpcPeeringModel, got k0rdent.VPCPeering, keepsTags bool) []fixedSetting {
+	return []fixedSetting{
+		{path.Root(nameRemoteVPC), sameRemoteVPC(target, plan.RemoteVPC.ValueString(), deref(got.RemoteVpc))},
+		{path.Root(nameDisplayName), sameAsConfigured(plan.DisplayName, got.DisplayName)},
+		{path.Root(nameDescription), sameAsConfigured(plan.Description, got.Description)},
+		{path.Root("tags"), keepsTags},
+	}
+}
+
+// keepsTags reports whether the peering can keep its tags, because the next plan
+// wouldn't replace it for them. If a default tag has another value than the
+// peering, that takes a plan that saw the peering and left `tags_all` unknown.
+func (r *vpcPeeringResource) keepsTags(plan, have vpcPeeringModel) bool {
+	defaults := r.meta.defaultTags()
+	return !tagsChangeReplaces(have.Tags, have.TagsAll, plan.Tags, defaults) ||
+		plan.TagsAll.IsUnknown() && defaults.onlyTheyDiffer(stringElements(have.TagsAll), stringElements(plan.Tags))
 }

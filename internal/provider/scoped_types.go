@@ -5,6 +5,7 @@ import (
 
 	"github.com/hashicorp/terraform-plugin-framework-timeouts/resource/timeouts"
 	"github.com/hashicorp/terraform-plugin-framework/diag"
+	"github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/types"
 )
 
@@ -21,7 +22,10 @@ type scopedOps[M scopedModel, B any] struct {
 	derivedDeletes      bool
 	stateTags           func(M) (string, string)
 	objectReceipt       func(B) string
-	refused             func(ctx context.Context, t clusterTarget, at M, diags *diag.Diagnostics)
+	// stops reports a replacement that must not delete, see nameView.
+	stops func(ctx context.Context, req resource.DeleteRequest, diags *diag.Diagnostics) bool
+
+	refused func(ctx context.Context, t clusterTarget, at M, diags *diag.Diagnostics)
 
 	// takesUpdate reports a failed change that the platform's own state guard
 	// lets the next update repair. A kind that sets it also waits for a change

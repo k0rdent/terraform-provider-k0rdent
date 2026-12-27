@@ -18,6 +18,7 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/planmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/stringplanmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/schema/validator"
+	"github.com/hashicorp/terraform-plugin-framework/tfsdk"
 	"github.com/hashicorp/terraform-plugin-framework/types"
 
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent"
@@ -76,8 +77,11 @@ func (r *subnetResource) Schema(ctx context.Context, _ resource.SchemaRequest, r
 			},
 			nameAddressPool: schema.StringAttribute{
 				Required: true,
-				MarkdownDescription: "URI of the regional AddressPool the CIDR is allocated from. " +
-					"Must resolve in the network's region.",
+				MarkdownDescription: "Path of the regional AddressPool the CIDR is allocated from. Use the `self_link` of the `" +
+					ResourceName(addressPoolDataSourceSuffix) + "` or `" + ResourceName(addressPoolsDataSourceSuffix) + "` data source. " +
+					"A new subnet takes `/v1/regions/{region}/networking/address-pools/{id}` or `/v1/regions/{region}/compute/address-pools/{id}`. " +
+					"The plan refuses a full URL, a bare ID, a trailing slash, a query and a fragment. " +
+					"The pool has to be in the network's region.",
 				PlanModifiers: []planmodifier.String{stringplanmodifier.RequiresReplaceIf(replaceSubnetPool, poolChange, poolChange)},
 			},
 			namePrefixLength: schema.Int64Attribute{
@@ -133,6 +137,7 @@ func (r *subnetResource) Schema(ctx context.Context, _ resource.SchemaRequest, r
 }
 
 func (r *subnetResource) ModifyPlan(ctx context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse) {
+	defer r.names().plan(ctx, req, resp, seenCreate{})
 	defer r.meta.guardAdoptionPlan(ctx, req, resp)
 	defer guardPlan(ctx, r, subnetTenantState, req, resp)
 	modifyScopePlan(ctx, r.meta, req, resp)
@@ -255,6 +260,7 @@ func (r *subnetResource) createScoped(ctx context.Context, target clusterTarget,
 }
 
 func (r *subnetResource) Read(ctx context.Context, req resource.ReadRequest, resp *resource.ReadResponse) {
+	noteHeldSize(ctx, r.meta, tfsdk.Plan(req.State))
 	r.ops().Read(ctx, req, resp)
 }
 
@@ -289,6 +295,7 @@ func (r *subnetResource) Delete(ctx context.Context, req resource.DeleteRequest,
 
 func (r *subnetResource) ops() scopedOps[subnetModel, network.Subnet] {
 	return scopedOps[subnetModel, network.Subnet]{
+		stops:          r.names().stops,
 		derivedDeletes: true,
 		meta:           r.meta, states: subnetStates, provisioning: "the subnet's CIDR to be allocated", ownedBy: nameClusterID,
 		parent: nameNetwork, example: "training-fabric/pods",
@@ -356,3 +363,64 @@ func (r *subnetResource) dependencies(region, pool string) []dependency {
 	return []dependency{dependsOn(fmt.Sprintf("the AddressPool %q", id), addressPoolReader(r.meta, poolRegion, id), state,
 		string(k0rdent.AddressPoolStateCreating), string(k0rdent.AddressPoolStateUpdating))}
 }
+
+func (r *subnetResource) names() nameView {
+	v := viewNames(nestedUnder(nameNetwork, subnetResourceSuffix), r.meta, subnetStates, func(at plannedID) stateRead[network.Subnet] {
+		return r.reader(at.target(), at.parent, at.id)
+	}, func(_ plannedID, s *network.Subnet) createLookup {
+		return createLookup{token: subnetCreateToken(s), uid: uidOf(s.Uid), state: stateString(s.State),
+			owner: deref(s.ClusterId), ownedBy: nameClusterID}
+	})
+	v.tagged, v.ownedBy = true, nameClusterID
+	v.needs, v.unmet = subnetNeeds, r.poolWithoutTheSize
+	return comparing(v, subnetStates, comparison[network.Subnet]{refusesSubnetTakeover, subnetTakeoverSettings})
+}
+
+func refusesSubnetTakeover(ctx context.Context, p *plannedCreate, _ plannedID, got *network.Subnet) (ds diag.Diagnostics) {
+	var failed diag.Diagnostics
+	want := decodeModel[subnetModel](ctx, p.plan.Get, &failed)
+	ranges := decodeModel[types.List](ctx, func(ctx context.Context, to any) diag.Diagnostics {
+		return p.config.GetAttribute(ctx, path.Root(nameExcludeRanges), to)
+	}, &failed)
+	var excludes *[]string
+	if p.decides(ctx, path.Root(nameExcludeRanges)) {
+		var d diag.Diagnostics
+		excludes, d = optionalStringList(ctx, ranges)
+		failed.Append(d...)
+	}
+	if failed.HasError() {
+		p.open = true
+		return nil
+	}
+	refuseDifferentSettings(&ds, nameSubnet, p.decided(ctx, subnetFixedSettings(want, excludes, *got)...)...)
+	return ds
+}
+
+func subnetTakeoverSettings(_ context.Context, _ plannedID, got *network.Subnet, _ bool) (any, error) {
+	return []any{got.AddressPool, got.PrefixLength, got.Gateway, got.ExcludeRanges, got.DisplayName, got.Description}, nil
+}
+
+func subnetFixedSettings(plan subnetModel, excludes *[]string, got network.Subnet) []fixedSetting {
+	wantRegion, wantPool, wantOK := addressPoolRef(plan.AddressPool.ValueString(), plan.Region)
+	region, pool, ok := addressPoolRef(deref(got.AddressPool), plan.Region)
+	return []fixedSetting{
+		{path.Root(nameAddressPool), plan.AddressPool.ValueString() == deref(got.AddressPool) ||
+			wantOK && ok && wantRegion == region && wantPool == pool},
+		{path.Root(namePrefixLength), plan.PrefixLength.ValueInt64() == got.PrefixLength},
+		{path.Root(subnetGatewayInput), plan.AllocateGateway.ValueBool() || deref(got.Gateway) == ""},
+		{path.Root(nameExcludeRanges), excludes == nil || sameAddresses(*excludes, got.ExcludeRanges)},
+		{path.Root(nameDisplayName), sameAsConfigured(plan.DisplayName, got.DisplayName)},
+		{path.Root(nameDescription), sameAsConfigured(plan.Description, got.Description)},
+	}
+}
+
+func subnetCreateToken(s *network.Subnet) string {
+	if deref(s.ClusterId) != "" {
+		return ""
+	}
+	return createTokenOf(presentMap(s.Tags))
+}
+
+// subnetFixedSettings compares every setting a subnet has, because the API
+// can't update one. A pool that isn't routable gives no gateway, so only a
+// gateway nobody asked for differs.

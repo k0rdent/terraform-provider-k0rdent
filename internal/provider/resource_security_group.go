@@ -148,6 +148,7 @@ func (r *securityGroupResource) Delete(ctx context.Context, req resource.DeleteR
 
 func (r *securityGroupResource) ops() scopedOps[securityGroupModel, securitygroup.Group] {
 	return scopedOps[securityGroupModel, securitygroup.Group]{
+		stops:          r.names().stops,
 		derivedDeletes: true,
 		// UpdateSecurityGroup takes `active` and `failed`.
 		takesUpdate: func(g securitygroup.Group) bool { return stateString(g.State) == failedState },
@@ -250,4 +251,23 @@ func (r *securityGroupResource) Update(ctx context.Context, req resource.UpdateR
 
 	o.readBack(ctx, target, update.plan, update.prior, securityGroupChange,
 		securityGroupSettleFailure, resp)
+}
+
+func (r *securityGroupResource) names() nameView {
+	owned := string(k0rdent.SecurityGroupOwnerKindVpc)
+	v := viewNames(projectScoped(securityGroupResourceSuffix), r.meta, securityGroupStates, func(at plannedID) stateRead[securitygroup.Group] {
+		return securityGroupReader(r.meta, at.target(), at.id)
+	}, func(at plannedID, g *securitygroup.Group) createLookup {
+		l := createLookup{token: securityGroupCreateToken(g, at.id), uid: uidOf(g.Uid), state: stateString(g.State), ownedBy: nameOwnerKind}
+		if g.IsVPCDefault() {
+			l.owner = owned
+		}
+		return l
+	})
+	v.tagged, v.ownedBy, v.ownedValue = true, nameOwnerKind, owned
+	// The takeover can change every setting of a group, once it has settled.
+	return comparing(v, securityGroupStates, comparison[securitygroup.Group]{
+		func(context.Context, *plannedCreate, plannedID, *securitygroup.Group) diag.Diagnostics { return nil },
+		func(context.Context, plannedID, *securitygroup.Group, bool) (any, error) { return nil, nil },
+	})
 }

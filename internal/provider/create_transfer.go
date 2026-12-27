@@ -3,9 +3,12 @@ package provider
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
 
 	"github.com/hashicorp/terraform-plugin-framework/diag"
+	"github.com/hashicorp/terraform-plugin-framework/path"
+	"github.com/hashicorp/terraform-plugin-framework/types"
 )
 
 func (f createFinish[M]) transfer(ctx context.Context, create convergingCreate, made createdAs, priorReceipt string, recording createRecording) (M, bool) {
@@ -131,4 +134,23 @@ func requireClaimedRead[T any](read stateRead[T]) func(context.Context) error {
 		}
 		return err
 	}
+}
+
+type fixedSetting struct {
+	at   path.Path
+	same bool
+}
+
+// refuseDifferentSettings names every fixed setting of a claimed object that
+// differs from the configuration.
+func refuseDifferentSettings(ds *diag.Diagnostics, kind string, settings ...fixedSetting) {
+	for _, s := range settings {
+		if !s.same {
+			refuseClaimInput(ds, kind, s.at.String(), fmt.Sprintf("The %s has another `%s` than the configuration.", kind, s.at))
+		}
+	}
+}
+
+func sameAsConfigured(want types.String, have *string) bool {
+	return want.ValueString() == deref(have)
 }

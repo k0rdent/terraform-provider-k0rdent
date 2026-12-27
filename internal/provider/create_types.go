@@ -31,6 +31,11 @@ type createLookup struct {
 	token   string
 	uid     string
 	state   string
+	// owner is what the platform made the object for, and ownedBy the attribute
+	// that shows it. Both are empty for a tenant's object.
+	owner, ownedBy string
+	// object is what a plan read, for the comparison in nameView.takeover.
+	object any
 	// bodyID is the ID the read's body names, nil when the kind's lookup doesn't report it.
 	bodyID *string
 	// resp, body and err describe a read that failed. A 404 is found == false with all three empty.
@@ -138,4 +143,13 @@ func (f createFinish[M]) heldAnswer(ctx context.Context, uid string) (M, answerF
 		return none, answerFailure{}, false
 	}
 	return f.held(ctx, uid)
+}
+
+// seenCreate is what a plan found under the name of a create.
+type seenCreate struct {
+	key createKey
+	// undecided is set while `create_token` or `adopt_uid` isn't known.
+	undecided bool
+	live      createLookup
+	importID  string
 }

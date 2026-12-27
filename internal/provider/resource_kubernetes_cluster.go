@@ -36,6 +36,7 @@ func (r *clusterResource) MoveState(context.Context) []resource.StateMover {
 }
 
 func (r *clusterResource) ModifyPlan(ctx context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse) {
+	defer r.names().plan(ctx, req, resp, seenCreate{})
 	defer r.meta.guardAdoptionPlan(ctx, req, resp)
 	ctx = withClusterPlanRead(ctx)
 	ctx = withPoolCatalogPlanRead(ctx)
@@ -142,6 +143,9 @@ func (r *clusterResource) Delete(ctx context.Context, req resource.DeleteRequest
 	// Terraform discards prior private data when it plans a tainted replacement.
 	// The prior attributes still describe the instance being deleted.
 	h := heldCluster{r.meta.Client, target, state.ID.ValueString(), cmp.Or(heldUID(ctx, req.Private), state.UID.ValueString())}
+	if r.names().stops(ctx, req, &resp.Diagnostics) {
+		return
+	}
 	done, ours := r.meta.startDelete(ctx, nameCluster, deleteIdentity{id: h.id, uid: h.uid}, req, resp)
 	defer done()
 	if !ours {

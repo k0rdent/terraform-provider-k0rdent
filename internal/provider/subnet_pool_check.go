@@ -1,10 +1,12 @@
 package provider
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 	"net/http"
 	"net/netip"
+	"strconv"
 	"strings"
 
 	"github.com/hashicorp/terraform-plugin-framework/diag"
@@ -39,8 +41,30 @@ func addressPool(ctx context.Context, m *Meta, region, id string) (k0rdent.Addre
 	})
 }
 
+// platformsSubnetKey tells the second plan of a replacement whose subnet the
+// row is. Terraform plans the create without the prior state.
+var platformsSubnetKey = privateKey[bool]{"platforms_subnet", "that the platform owns the row's subnet"}
+
+// ofThePlatform reports a plan for a row whose subnet a cluster made. The
+// tenant can't replace it, and that refusal says more than one about its pool.
+func ofThePlatform(ctx context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse) bool {
+	if req.State.Raw.IsNull() {
+		owned, _ := platformsSubnetKey.get(ctx, req.Private)
+		resp.Diagnostics.Append(platformsSubnetKey.clear(ctx, resp.Private)...)
+		return owned
+	}
+	_, owned := platformOwner(ctx, nameClusterID, "", req.State)
+	if owned {
+		resp.Diagnostics.Append(platformsSubnetKey.set(ctx, resp.Private, true)...)
+	}
+	return owned
+}
+
 func checkSubnetFitsPool(ctx context.Context, meta *Meta, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse) {
-	if meta == nil || meta.Client == nil || req.Plan.Raw.IsNull() {
+	if req.Plan.Raw.IsNull() || ofThePlatform(ctx, req, resp) {
+		return
+	}
+	if !checkSubnetPoolURI(ctx, req, resp) || meta == nil || meta.Client == nil {
 		return
 	}
 	pool, region, length, ok := plannedSubnetAllocation(ctx, resp.Plan)
@@ -48,6 +72,7 @@ func checkSubnetFitsPool(ctx context.Context, meta *Meta, req resource.ModifyPla
 		return
 	}
 	if !subnetAllocationChanged(ctx, req.State, pool, length) {
+		noteHeldSize(ctx, meta, resp.Plan)
 		return
 	}
 	poolRegion, id, ok := addressPoolRef(pool.ValueString(), region)
@@ -64,7 +89,88 @@ func checkSubnetFitsPool(ctx context.Context, meta *Meta, req resource.ModifyPla
 	if !ok {
 		return
 	}
-	resp.Diagnostics.Append(subnetPoolProblems(id, got, length.ValueInt64())...)
+	problems := subnetPoolProblems(id, got, length.ValueInt64())
+	if _, held := meta.caches.heldSizes.Load(subnetNeeds(ctx, resp.Plan)); held && req.State.Raw.IsNull() {
+		// The pool gave a subnet of this size before, so the platform changed it.
+		// `terraform destroy` makes this plan too. The delete half refuses.
+		appendAsWarnings(&resp.Diagnostics, problems)
+		return
+	}
+	resp.Diagnostics.Append(problems...)
+}
+
+// subnetNeeds is the pool that a subnet comes from and its size, or "" while
+// the plan doesn't know them.
+func subnetNeeds(ctx context.Context, plan tfsdk.Plan) string {
+	pool, region, length, ok := plannedSubnetAllocation(ctx, plan)
+	if !ok {
+		return ""
+	}
+	poolRegion, id, ok := addressPoolRef(pool.ValueString(), region)
+	if !ok {
+		return ""
+	}
+	return fmt.Sprintf("%s/%s/%d", poolRegion, id, length.ValueInt64())
+}
+
+// noteHeldSize remembers the pool and the size of a subnet in state. Terraform
+// plans the create of a replacement without the row.
+func noteHeldSize(ctx context.Context, meta *Meta, row tfsdk.Plan) {
+	if needs := subnetNeeds(ctx, row); needs != "" && meta != nil {
+		meta.caches.heldSizes.Store(needs, struct{}{})
+	}
+}
+
+// poolWithoutTheSize reads the pool again and refuses a size that it doesn't
+// give any more, before a replacement deletes the subnet that has it.
+func (r *subnetResource) poolWithoutTheSize(ctx context.Context, _ plannedID, needs string) (createRefusal, error) {
+	parts := strings.Split(needs, "/")
+	length, err := strconv.ParseInt(parts[len(parts)-1], 10, 64)
+	if err != nil || len(parts) != 3 {
+		return createRefusal{}, fmt.Errorf("the plan's record of the address pool is unreadable: %q", needs)
+	}
+	region, id := parts[0], parts[1]
+	got, resp, raw, err := addressPoolReader(r.meta, region, id)(ctx)
+	switch {
+	case err == nil && got != nil:
+		return refusalOf(subnetPoolProblems(id, *got, length)), nil
+	case isNotFound(resp, raw):
+		return createRefusal{"The subnet's address pool doesn't exist", fmt.Sprintf(
+			"The platform has no address pool %q in region %q. Choose another `address_pool`.", id, region)}, nil
+	case statusOf(resp) == http.StatusForbidden:
+		return createRefusal{}, nil // The caller may use the pool without reading it.
+	}
+	return createRefusal{}, cmp.Or(err, answeredWithout(resp, "address pool"))
+}
+
+// checkSubnetPoolURI refuses a new reference that the API doesn't take, even
+// while the network or prefix length is unknown. A row that names the same pool
+// another way isn't replaced, so its reference goes nowhere.
+func checkSubnetPoolURI(ctx context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse) bool {
+	at := path.Root(nameAddressPool)
+	var pool types.String
+	if resp.Plan.GetAttribute(ctx, at, &pool).HasError() || !hasKnownValue(pool) {
+		return true
+	}
+	held := !req.State.Raw.IsNull()
+	if held {
+		var prior types.String
+		if req.State.GetAttribute(ctx, at, &prior).HasError() || prior.IsNull() || sameSubnetPool(ctx, req.State, prior, pool) {
+			return true
+		}
+	}
+	if _, ok := addresspool.ParseSubnetCreateReference(pool.ValueString()); ok {
+		return true
+	}
+	detail := fmt.Sprintf("Use the pool's `self_link` from the `%s` or `%s` data source. "+
+		"Use the networking or compute address pool path, which starts with a slash and includes the region and pool ID. "+
+		"Omit the scheme, host, trailing slash, query, and fragment.",
+		ResourceName(addressPoolDataSourceSuffix), ResourceName(addressPoolsDataSourceSuffix))
+	if held || heldUID(ctx, req.Private) != "" {
+		detail += "\n\n" + refusedDestroyAdvice
+	}
+	resp.Diagnostics.AddAttributeError(at, "Invalid address_pool URI", detail)
+	return false
 }
 
 func plannedSubnetAllocation(ctx context.Context, plan tfsdk.Plan) (types.String, types.String, types.Int64, bool) {

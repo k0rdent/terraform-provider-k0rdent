@@ -96,3 +96,11 @@ func timeoutMetadataID(key string) func(*http.Response, []byte) string {
 		return ""
 	}
 }
+
+// lookupError is the error of a lookup that failed.
+func lookupError(l createLookup) error {
+	if l.err != nil {
+		return l.err
+	}
+	return responseError(l.resp, l.body)
+}

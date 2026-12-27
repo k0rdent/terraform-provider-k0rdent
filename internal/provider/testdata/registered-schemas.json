@@ -14942,7 +14942,7 @@
           "DeprecationMessage": "",
           "Description": "",
           "Kind": "StringAttribute",
-          "MarkdownDescription": "URI of the regional AddressPool the CIDR is allocated from. Must resolve in the network's region. **Can force replacement** (needs `allow_replace = true`): when the pool changes, except when first recording an omitted pool on a cluster-owned subnet.",
+          "MarkdownDescription": "Path of the regional AddressPool the CIDR is allocated from. Use the `self_link` of the `k0rdent_address_pool` or `k0rdent_address_pools` data source. A new subnet takes `/v1/regions/{region}/networking/address-pools/{id}` or `/v1/regions/{region}/compute/address-pools/{id}`. The plan refuses a full URL, a bare ID, a trailing slash, a query and a fragment. The pool has to be in the network's region. **Can force replacement** (needs `allow_replace = true`): when the pool changes, except when first recording an omitted pool on a cluster-owned subnet.",
           "Optional": false,
           "PlanModifiers": [
             {

@@ -9,6 +9,8 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/tfsdk"
 	"github.com/hashicorp/terraform-plugin-framework/types"
+
+	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent/cluster"
 )
 
 func (r *clusterResource) refuseExisting(ctx context.Context, plan tfsdk.Plan, config tfsdk.Config, diags *diag.Diagnostics) {
@@ -124,4 +126,105 @@ func (h heldCluster) confirmAdoption(ctx context.Context, req *resource.UpdateRe
 		resp.Diagnostics.AddWarning("The adopted cluster is failed", "No create request was sent. Check the failed operation before using this cluster.")
 	}
 	resp.Diagnostics.Append(resp.State.Set(ctx, planOverPrior(plan, state))...)
+}
+
+func (r *clusterResource) names() nameView {
+	v := viewNames(projectScoped(clusterResourceSuffix), r.meta, clusterReadStates, func(at plannedID) stateRead[cluster.Observation] {
+		return heldCluster{client: r.meta.Client, target: at.target(), id: at.id}.reader("read before a replacement")
+	}, func(_ plannedID, c *cluster.Observation) createLookup {
+		return clusterAnswer{cluster: c, uid: uidOf(c.Uid)}.lookup()
+	})
+	v.tagged = true
+	return comparing(v, clusterReadStates, comparison[cluster.Observation]{r.refusesTakeover, r.takeoverSettings})
+}
+
+// refusesTakeover compares what confirmInputs compares, and then what the
+// update after it refuses. It can't share classifyRefChange, because this plan
+// writes private data.
+func (r *clusterResource) refusesTakeover(ctx context.Context, p *plannedCreate, at plannedID, got *cluster.Observation) (ds diag.Diagnostics) {
+	var failed diag.Diagnostics
+	want := decodeModel[clusterModel](ctx, p.plan.Get, &failed)
+	if failed.HasError() {
+		p.open = true
+		return nil
+	}
+	bound, asked := deref(got.ClusterType), want.ClusterType.ValueString()
+	sameVersion := clusterTypeRefEquivalent(asked, bound) != refMismatch
+	settings := []fixedSetting{{path.Root(nameClusterType), bound != "" && (sameVersion || sameClusterType(asked, bound))}}
+	if users, known := p.sshUsers(ctx, want.SSHAccess); known {
+		have, err := r.meta.sshAccessScope().Client.ListClusterSshAccess(ctx, at.region, at.project, at.id)
+		same := sshAccessRouteMissing(err)
+		if err == nil {
+			same = r.claimSSHMatches(ctx, have, users)
+		}
+		settings = append(settings, fixedSetting{path.Root(nameSSHAccess), same})
+	}
+	refuseDifferentSettings(&ds, nameCluster, p.decided(ctx, settings...)...)
+	// `on_failed = "keep"` records a failed cluster as it is.
+	if ds.HasError() || stateString(got.State) == failedState {
+		return ds
+	}
+	if at := path.Root("storage_ceiling_gib"); p.decides(ctx, at) && lowered(storageCeilingOf(got), want.StorageCeilingGiB) {
+		addLoweredCeilingError(&ds, storageCeilingOf(got).ValueInt64(), want.StorageCeilingGiB.ValueInt64())
+	}
+	r.refusesPools(ctx, p, at, got, !sameVersion, &ds)
+	return ds
+}
+
+// refusesPools compares the node counts, and the way to the configured version
+// if the cluster is on another one. The plan shows the nodes that a takeover
+// removes, so fewer nodes are no reason to refuse.
+func (r *clusterResource) refusesPools(ctx context.Context, p *plannedCreate, at plannedID, got *cluster.Observation, upgrades bool, ds *diag.Diagnostics) {
+	counts, known := configuredPoolCounts(ctx, p.config, nameNodeCount)
+	if !known || !p.decides(ctx, path.Root(nameClusterType)) {
+		p.open = true
+		return
+	}
+	live, bound := got.SettledSizes().ByID, deref(got.ClusterType)
+	want, have := writtenPoolSizes(counts, ds), writtenPoolSizes(live, ds)
+	if r.guardsEmptyPoolScale() && r.refusePoolGrowth(want, have, ds, "Apply refuses before changing the cluster.") || ds.HasError() {
+		return
+	}
+	if !upgrades {
+		refusePoolBounds(ctx, r.meta, at.region, bound, counts, live, nameNodeCount, ds)
+		return
+	}
+	asked, _ := knownPlanString(ctx, p.plan, nameClusterType)
+	var unread diag.Diagnostics
+	_, _, refusal, ok := r.checkRoute(ctx, at.target(), asked, bound, have, want, &unread)
+	switch {
+	case !ok:
+		p.open = true
+	case refusal != "":
+		ds.AddAttributeError(path.Root(nameClusterType), versionRefusal, redactDiagnosticText(refusal))
+	}
+}
+
+func writtenPoolSizes(counts map[string]int64, ds *diag.Diagnostics) map[string]int {
+	out := make(map[string]int, len(counts))
+	for id, count := range counts {
+		if n, ok := clusterPoolSizeForWrite(id, count, ds); ok {
+			out[id] = n
+		}
+	}
+	return out
+}
+
+func storageCeilingOf(got *cluster.Observation) types.Int64 {
+	if got.Storage == nil {
+		return types.Int64Null()
+	}
+	return types.Int64Value(got.Storage.CeilingGiB)
+}
+
+func (r *clusterResource) takeoverSettings(ctx context.Context, at plannedID, got *cluster.Observation, users bool) (any, error) {
+	var access any
+	if users {
+		have, err := r.meta.sshAccessScope().Client.ListClusterSshAccess(ctx, at.region, at.project, at.id)
+		if err != nil && !sshAccessRouteMissing(err) {
+			return nil, err
+		}
+		access = r.liveUsers(ctx, have)
+	}
+	return []any{got.ClusterType, storageCeilingOf(got).ValueInt64(), got.SettledSizes().ByID, access}, nil
 }

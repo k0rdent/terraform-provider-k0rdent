@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"context"
 	"net/http"
+	"slices"
 
 	"github.com/hashicorp/terraform-plugin-framework/diag"
 	"github.com/hashicorp/terraform-plugin-framework/path"
@@ -208,7 +209,8 @@ func (r *instanceGroupResource) ops() scopedOps[instanceGroupModel, instancegrou
 
 func (r *instanceGroupResource) opsWithReadMode(mode instanceGroupReadMode, held string) scopedOps[instanceGroupModel, instancegroup.Group] {
 	return scopedOps[instanceGroupModel, instancegroup.Group]{
-		meta: r.meta, states: instanceGroupStates, provisioning: "the instance group to finish provisioning",
+		stops: r.names().stops,
+		meta:  r.meta, states: instanceGroupStates, provisioning: "the instance group to finish provisioning",
 		reader: func(t clusterTarget, at instanceGroupModel) stateRead[instancegroup.Group] {
 			return r.reader(t, at.ID.ValueString())
 		},
@@ -249,4 +251,87 @@ func (r *instanceGroupResource) refuseExisting(ctx context.Context, plan tfsdk.P
 	} else if present {
 		check.warnExistingCreatePoolCounts(ctx, diags)
 	}
+}
+
+func (r *instanceGroupResource) names() nameView {
+	return comparing(viewNames(projectScoped(instanceGroupResourceSuffix), r.meta, instanceGroupStates, func(at plannedID) stateRead[instancegroup.Group] {
+		return r.reader(at.target(), at.id)
+	}, func(_ plannedID, g *instancegroup.Group) createLookup {
+		l := namedCreateLookup(g.Id, uidOf(g.Uid))
+		l.state = stateString(g.State)
+		return l
+	}), instanceGroupStates, comparison[instancegroup.Group]{r.refusesTakeover, r.takeoverSettings})
+}
+
+func (r *instanceGroupResource) refusesTakeover(ctx context.Context, p *plannedCreate, at plannedID, got *instancegroup.Group) (ds diag.Diagnostics) {
+	var failed diag.Diagnostics
+	want := decodeModel[instanceGroupModel](ctx, p.plan.Get, &failed)
+	if failed.HasError() {
+		p.open = true
+		return nil
+	}
+	settings := []fixedSetting{{path.Root(nameClusterType), clusterTypeRefEquivalent(want.ClusterType.ValueString(), got.ClusterType) != refMismatch}}
+	if users, known := p.sshUsers(ctx, want.SSHAccess); known {
+		keys := clusterResource{resourceConfig: r.resourceConfig}
+		same := keys.claimSSHMatches(ctx, derefOrNil(got.SshAccess), users)
+		settings = append(settings, fixedSetting{path.Root(nameSSHAccess), same})
+	}
+	refuseDifferentSettings(&ds, instanceGroupKind, p.decided(ctx, settings...)...)
+	if !ds.HasError() {
+		r.refusesResize(ctx, p, at, want, got, &ds)
+	}
+	return ds
+}
+
+// refusesResize plans the resize that the takeover would send. A pool holds
+// more hosts than configured until `release_instances` names the extra ones.
+func (r *instanceGroupResource) refusesResize(ctx context.Context, p *plannedCreate, at plannedID, want instanceGroupModel, got *instancegroup.Group, ds *diag.Diagnostics) {
+	counts, known := configuredPoolCounts(ctx, p.config, "size")
+	if !known || !p.decides(ctx, path.Root(nameGroupReleaseInstances)) && p.open {
+		p.open = true
+		return
+	}
+	prior, d := instanceGroupState(ctx, *got, want, nil)
+	if d.HasError() {
+		p.open = true
+		return
+	}
+	prior.observedGroup = got
+	resp := &resource.UpdateResponse{}
+	u := groupUpdate{
+		scopedUpdate: scopedUpdate[instanceGroupModel]{ctx: ctx, plan: want, prior: prior, observed: prior, target: at.target()},
+		group:        r.group(at.target(), deleteIdentity{id: at.id, uid: uidOf(got.Uid)}), resp: resp,
+	}
+	sizes, before, d := groupPoolCounts(ctx, want.NodePool, prior.NodePool)
+	resp.Diagnostics.Append(d...)
+	names := groupReleaseIDs(ctx, path.Root(nameGroupReleaseInstances), want.ReleaseInstances, &resp.Diagnostics)
+	if !resp.Diagnostics.HasError() && u.resizes(sizes, before, names) {
+		if u.group.checkSettled(got, poolsToSettle(sizes, before, names)) != nil {
+			p.open = true
+			return
+		}
+		u.planResize(got, sizes, before, names)
+	}
+	ds.Append(resp.Diagnostics.Errors()...)
+	refusePoolBounds(ctx, r.meta, at.region, got.ClusterType, counts, before, "size", ds)
+}
+
+func (r *instanceGroupResource) takeoverSettings(ctx context.Context, _ plannedID, got *instancegroup.Group, users bool) (any, error) {
+	type pool struct {
+		ID            string
+		Desired, Held int64
+		Known         bool
+	}
+	pools := make([]pool, 0, len(got.NodePools))
+	for _, p := range got.NodePools {
+		held, known := heldHosts(p)
+		pools = append(pools, pool{p.NodePool, p.DesiredCount, held, known})
+	}
+	slices.SortFunc(pools, func(a, b pool) int { return cmp.Compare(a.ID, b.ID) })
+	var access any
+	if users {
+		keys := clusterResource{resourceConfig: r.resourceConfig}
+		access = keys.liveUsers(ctx, derefOrNil(got.SshAccess))
+	}
+	return []any{got.ClusterType, pools, access}, nil
 }

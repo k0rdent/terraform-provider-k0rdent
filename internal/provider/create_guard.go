@@ -304,6 +304,8 @@ type ownedCreateAdvice func(diags *diag.Diagnostics, id, importID string, asErro
 type ownedCreate struct {
 	id, owner, importID, token, state string
 	found, platformOwned              bool
+	uid                               string
+	object                            any
 	advise                            ownedCreateAdvice
 }
 

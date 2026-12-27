@@ -2,6 +2,7 @@ package provider
 
 import (
 	"context"
+	"errors"
 	"fmt"
 
 	"github.com/hashicorp/terraform-plugin-framework/diag"
@@ -153,4 +154,49 @@ func (r *vpcPeeringResource) checkRemoteVPC(ctx context.Context, target clusterT
 				"run `terraform destroy` to finish it. Otherwise check the ID or reference the owning cluster or "+
 				"instance group's vpc attribute.", id, at.project, at.region))
 	}
+}
+
+// sameDirection finds a peering under another name that already connects the
+// two VPCs. The platform allows one in each direction.
+func (r *vpcPeeringResource) sameDirection(ctx context.Context, next, own plannedID, remote string) (createRefusal, error) {
+	target := next.target()
+	listed, err := readVPCPeerings(ctx, r.meta, target, next.parent)
+	if page, answered := errors.AsType[pageResponse](err); answered && isNotFound(page.resp, page.body) {
+		return createRefusal{}, nil // A VPC that isn't there yet has no peerings.
+	}
+	for _, peer := range listed {
+		at := next
+		at.id = deref(peer.Id)
+		if at == next || at == own || goingAway(stateString(peer.State)) || !sameRemoteVPC(target, remote, deref(peer.RemoteVpc)) {
+			continue
+		}
+		direction := vpcPeeringDirection{localVPC: next.parent, remoteVPC: deref(peer.RemoteVpc)}
+		return createRefusal{direction.summary(at.id), direction.recoveryAdvice(at.id, nestedScopedImportID(target, next.parent)(at.id))}, nil
+	}
+	return createRefusal{}, err
+}
+
+// missingRemoteVPC refuses a remote VPC in the peering's own project that isn't
+// there. The provider can't read one in another project.
+func (r *vpcPeeringResource) missingRemoteVPC(ctx context.Context, next plannedID, remote string) (createRefusal, error) {
+	target := next.target()
+	at, id, ok := remoteVPCTarget(target, remote)
+	inScope := ok && at == target
+	if !inScope || r.meta == nil || r.meta.Client == nil || vpcTeardownOf(r.meta).held(at, id) {
+		return createRefusal{}, nil
+	}
+	if _, pending := r.meta.caches.pendingVPCOwners.Load(at); pending {
+		return createRefusal{}, nil
+	}
+	return readMissingVPC(ctx, r.meta, at, id)
+}
+
+func readMissingVPC(ctx context.Context, meta *Meta, at clusterTarget, id string) (createRefusal, error) {
+	_, resp, raw, err := vpcReader(meta, at, id)(ctx)
+	if err != nil || !isNotFound(resp, raw) {
+		return createRefusal{}, err
+	}
+	return createRefusal{"Remote VPC not found", fmt.Sprintf("VPC %q does not exist in project %q of region %q. If its owner's teardown started, "+
+		"run `terraform destroy` to finish it. Otherwise check the ID or reference the owning cluster or "+
+		"instance group's vpc attribute.", id, at.project, at.region)}, nil
 }

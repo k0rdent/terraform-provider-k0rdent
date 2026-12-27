@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"fmt"
 	"maps"
+	"regexp"
 
 	"github.com/hashicorp/terraform-plugin-framework/diag"
 	"github.com/hashicorp/terraform-plugin-framework/types"
@@ -14,11 +15,16 @@ import (
 )
 
 type createKey struct {
-	id              string
-	generated       bool
-	derived         bool
-	token           string
-	durableToken    bool
+	id           string
+	generated    bool
+	derived      bool
+	token        string
+	durableToken bool
+	// hasTags says that this kind of object could carry a create token. Only a
+	// plan sets it, since an apply always has a token for such a kind.
+	hasTags bool
+	// adoptUID is `adopt_uid`, the one existing object this create may take over.
+	adoptUID        string
 	reservation     pendingDerivedCreate
 	explicitReceipt string
 }
@@ -126,3 +132,12 @@ type derivedIDScope struct {
 func (s derivedIDScope) derive(token string) string {
 	return sdk.DeriveCreateID(s.target.project, s.target.region, s.resourceType, token)
 }
+
+const (
+	unnamedCreateSummary = "This create needs an `id` or a `create_token`"
+	unnamedCreateReason  = "Without either, the next run couldn't find the object again if this one stops before it saves state."
+	unnamedCreateFix     = "Set `id`, or set `create_token` and the provider derives the ID from it."
+)
+
+// legacyToken is the only form v0.1.0 gives a create token.
+var legacyToken = regexp.MustCompile(`^[0-9a-f]{32}$`)

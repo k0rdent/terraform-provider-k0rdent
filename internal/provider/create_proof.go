@@ -270,3 +270,118 @@ func (c convergingCreate) addUnconfirmed(diags *diag.Diagnostics, sendErr error,
 	}
 	diags.AddError(fmt.Sprintf("Could not confirm the %s was created", c.kind), redactDiagnosticText(detail))
 }
+
+// provenance says why the object is this create's, or why nothing shows that.
+// One of the two is empty.
+func (k createKey) provenance(kind, id string, l createLookup) (proof, cannot string) {
+	if proof = k.proves(id, l); proof != "" {
+		return proof, ""
+	}
+	switch {
+	case l.owner != "":
+		return "", "the platform made it"
+	case l.bodyID != nil && *l.bodyID == "":
+		return "", "the read names no ID"
+	case l.bodyID != nil && *l.bodyID != id:
+		return "", fmt.Sprintf("the read answered with another ID, %q", *l.bodyID)
+	case k.token == "" && k.hasTags:
+		return "", "this configuration sets no `create_token`, so nothing shows that the object is its own"
+	case k.token == "":
+		return "", aKindMidSentence(kind) + " has no tags to carry a create token, and its id was set in configuration"
+	case !k.durableToken:
+		return "", "it carries no create token from this apply"
+	case l.token == "":
+		return "", "it carries no create token, so it cannot exactly match the `create_token` this configuration supplied"
+	default:
+		return "", "its create token does not exactly match the `create_token` this configuration supplied"
+	}
+}
+
+// proves is the proof that the object is this create's, or "". What the
+// platform made for itself is nobody's, whatever it carries.
+func (k createKey) proves(id string, l createLookup) string {
+	switch {
+	case l.owner != "", l.bodyID != nil && *l.bodyID != id:
+		return ""
+	case k.sdkKey().MatchesProof(sdk.CreateIdentity{ID: id, Token: l.token}):
+		return "its create token matches the one this apply sent"
+	case k.provesDerivedID(id, l.token):
+		return "its id is the one derived from the configured create token and scope"
+	case k.adopts(l.uid, l.token):
+		return "its UID is the one in `adopt_uid`"
+	}
+	return ""
+}
+
+// provesDerivedID accepts the ID derived from the token as proof for a kind
+// that has no tags. A kind with tags has to show the token itself.
+func (k createKey) provesDerivedID(id, observedToken string) bool {
+	return k.derived && k.token == "" && id == k.id && observedToken == ""
+}
+
+// unnamedReadAdvice is for a read whose body doesn't name the ID it was asked
+// for. Nothing can prove what it shows, `adopt_uid` included.
+const unnamedReadAdvice = "Nothing can take it over while its read doesn't name this ID. Plan again. If the read stays " +
+	"like that, report it to whoever runs the landscape, or choose another `id`."
+
+// notOursAdvice says what to do about an object under the create's name that
+// nothing shows to be this configuration's.
+func notOursAdvice(kind string, key createKey, l createLookup) string {
+	const elsewhere = "If another configuration or workspace manages it, choose another `id` for this one."
+	if l.bodyID != nil && *l.bodyID != key.id {
+		return unnamedReadAdvice
+	}
+	if key.contradicts(l.token) {
+		return otherTokenAdvice(key.id, l.uid, l.token) + " " + elsewhere
+	}
+	if key.adoptUID != "" && l.uid != "" {
+		return fmt.Sprintf("`adopt_uid` names another %s, with UID %q. This one has UID %q. ", kind, key.adoptUID, l.uid) +
+			adoptAdvice(kind, l.uid, key.durableToken)
+	}
+	return adoptAdvice(kind, l.uid, key.durableToken)
+}
+
+// takeOverAdvice ends a sentence about an object that `adopt_uid` can take over.
+func takeOverAdvice(uid string) string {
+	if uid == "" {
+		return "take it over with `adopt_uid` set to its UID in the resource, and apply again."
+	}
+	return "take it over with this line in the resource, and apply again:\n\n" + adoptLine(uid)
+}
+
+// otherTokenAdvice is for an object with another create token than the
+// configured one. v0.1.0 made one up if none was set. Its user never saw it and
+// can't set it back, so `adopt_uid` is the way then.
+func otherTokenAdvice(id, uid, token string) string {
+	if uid == "" || !legacyToken.MatchString(token) {
+		return "Set `create_token` back to the token this object was made with, if this configuration made it. " +
+			"`adopt_uid` doesn't help while the tokens differ."
+	}
+	return fmt.Sprintf("Version 0.1.0 made up a create token like the one it carries when `create_token` wasn't set. "+
+		"If this configuration made it that way, and no other configuration or workspace manages it, "+
+		"remove `create_token`, put these lines in the resource, and apply again:\n\n    id        = %q\n%s\n\n"+
+		"If this configuration did set that token, set `create_token` back to it.", id, adoptLine(uid))
+}
+
+// adoptAdvice is createRecoveryAdvice for an object whose UID may be unknown.
+func adoptAdvice(kind, uid string, durableToken bool) string {
+	advice := "If another configuration or workspace manages it, choose another `id` for this one. If none does, "
+	advice += takeOverAdvice(uid)
+	if durableToken {
+		return fmt.Sprintf("To recover a run interrupted while creating this %s, pass the same `create_token` "+
+			"it used, with the same `id`, `region`, and `project`. %s", kind, advice)
+	}
+	return advice
+}
+
+// platformOwned is the summary and detail for an object the platform made.
+func platformOwned(kind string, l createLookup, id, importID string) (summary, detail string) {
+	return fmt.Sprintf("The %s %q is owned by the platform", kind, id),
+		redactDiagnosticText(fmt.Sprintf("The platform reports %s %q with `%s` %q, so the platform provisioned "+
+			"it, and the tenant API rejects any write to it or delete of it. Apply refuses a create under this ID and sends nothing. "+
+			"A destroy-first replacement is refused before its delete, and a create-before-destroy replacement at its create. "+
+			"Both keep the row.\n\n"+
+			"If this state holds it, as it does for `terraform apply -replace=<address>`, apply without `-replace`. If it "+
+			"doesn't, you can only track it: import it with `terraform import <address> %s`. Otherwise choose another `id`.",
+			aKindMidSentence(kind), id, l.ownedBy, l.owner, importID))
+}

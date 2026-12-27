@@ -377,3 +377,19 @@ func waitForDeletion[T any](ctx context.Context, cfg waitConfig, what string, re
 		return gone, err
 	})
 }
+
+// awaitNameFree waits until an object that a create found being deleted is gone,
+// or isn't being deleted any more. The create then reads its name again.
+func (k stateKind[T]) awaitNameFree(ctx context.Context, cfg waitConfig, read stateRead[T]) error {
+	cfg.Timeout = k.timeout(cfg)
+	last := ""
+	err := waitFor(ctx, cfg, "the "+k.name+" to finish deleting before create", func(ctx context.Context) (bool, error) {
+		body, gone, err := readWhileDeleting(ctx, read)
+		if gone || err != nil {
+			return gone, err
+		}
+		last, _ = k.state(*body)
+		return !goingAway(last), nil
+	})
+	return withLastState(err, last)
+}

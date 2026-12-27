@@ -184,3 +184,14 @@ func planUnconfiguredClusterMetadata(ctx context.Context, req resource.ModifyPla
 		}
 	}
 }
+
+// lookup is the answer in the terms of a create's proof.
+func (a clusterAnswer) lookup() createLookup {
+	if a.cluster == nil {
+		return createLookup{}
+	}
+	return createLookup{
+		found: true, bodyID: &a.cluster.Id, uid: a.uid,
+		token: createTokenOf(presentMap(a.cluster.Tags)), state: stateString(a.cluster.State),
+	}
+}

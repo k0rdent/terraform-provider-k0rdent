@@ -2,10 +2,12 @@ package provider
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 
 	"github.com/hashicorp/terraform-plugin-framework/diag"
+	"github.com/hashicorp/terraform-plugin-framework/path"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 
 	"github.com/k0rdent/terraform-provider-k0rdent/internal/k0rdent"
@@ -142,6 +144,7 @@ func (r *networkResource) Delete(ctx context.Context, req resource.DeleteRequest
 
 func (r *networkResource) ops() scopedOps[networkModel, networkView] {
 	return scopedOps[networkModel, networkView]{
+		stops:          r.names().stops,
 		derivedDeletes: true,
 		stateTags:      func(m networkModel) (string, string) { return m.createToken, m.receipt },
 		objectReceipt:  func(v networkView) string { return ownershipReceipt(v.Tags) },
@@ -276,4 +279,47 @@ func (r *networkResource) Update(ctx context.Context, req resource.UpdateRequest
 	}
 
 	o.readBack(ctx, target, plan, state, networkSettling, networkSettleChange, resp)
+}
+
+func (r *networkResource) names() nameView {
+	v := viewNames(projectScoped(networkResourceSuffix), r.meta, networkStates, func(at plannedID) stateRead[networkView] {
+		return r.reader(at.target(), at.id)
+	}, func(at plannedID, n *networkView) createLookup {
+		return createLookup{token: n.createProof(createKey{id: at.id, durableToken: true}, at.id), uid: uidOf(n.UID), state: n.State,
+			owner: stateString(n.ClusterID), ownedBy: nameClusterID}
+	})
+	v.tagged, v.ownedBy = true, nameClusterID
+	return comparing(v, networkStates, comparison[networkView]{r.refusesTakeover, r.takeoverSettings})
+}
+
+func (r *networkResource) refusesTakeover(ctx context.Context, p *plannedCreate, _ plannedID, got *networkView) (ds diag.Diagnostics) {
+	var failed diag.Diagnostics
+	want := decodeModel[networkModel](ctx, p.plan.Get, &failed)
+	have, d := r.projectNetwork(ctx, got.Network, want)
+	if failed.Append(d...); failed.HasError() {
+		p.open = true // The plan doesn't know the fabric yet.
+		return nil
+	}
+	settings := networkFixedSettings(want, have)
+	if !settings[0].at.Equal(path.Root("type")) {
+		settings = p.decided(ctx, settings...)
+	}
+	refuseDifferentSettings(&ds, nameNetwork, settings...)
+	return ds
+}
+
+func (r *networkResource) takeoverSettings(ctx context.Context, _ plannedID, got *networkView, _ bool) (any, error) {
+	have, ds := r.projectNetwork(ctx, got.Network, networkModel{})
+	if ds.HasError() {
+		return nil, errors.New(ds.Errors()[0].Detail())
+	}
+	switch {
+	case have.EVPN != nil:
+		return fmt.Sprintf("%s %v", got.Type, *have.EVPN), nil
+	case have.InfiniBand != nil:
+		return fmt.Sprintf("%s %v", got.Type, *have.InfiniBand), nil
+	case have.NVLink != nil:
+		return fmt.Sprintf("%s %v", got.Type, *have.NVLink), nil
+	}
+	return got.Type, nil
 }
